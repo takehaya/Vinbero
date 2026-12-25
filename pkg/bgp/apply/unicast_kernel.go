@@ -153,9 +153,10 @@ func (a *Applier) isHeldUnicast(held map[kernelRoute]struct{}, p netip.Prefix, r
 }
 
 // unicastAffected are the prefixes with a path whose next hop, or a gateway
-// it resolved to at the prefix's last write, is in a network c connected or
-// changed the routes of, found through the indexes; and every prefix with a
-// path when c missed changes.
+// it resolved to at the prefix's last write, is in a network c connected;
+// those with a path whose next hop is in a network c changed the routes of
+// and resolves to other gateways now (resolvesAgain), found through the
+// indexes; and every prefix with a path when c missed changes.
 func (a *Applier) unicastAffected(c netlinkwatch.MainRouteChanges) []netip.Prefix {
 	u := a.unicast
 	u.mu.Lock()
@@ -175,9 +176,16 @@ func (a *Applier) unicastAffected(c netlinkwatch.MainRouteChanges) []netip.Prefi
 			}
 		}
 	}
-	for _, n := range slices.Concat(c.Connected, c.Changed) {
+	for _, n := range c.Connected {
 		u.byHop.within(n, over(&u.byHop))
 		u.byGateway.within(n, over(&u.byGateway))
+	}
+	for _, n := range c.Changed {
+		u.byHop.within(n, func(nh netip.Addr) {
+			if u.resolvesAgain(nh) {
+				over(&u.byHop)(nh)
+			}
+		})
 	}
 	return prefixes
 }

@@ -39,13 +39,15 @@ func defaultResolveIface(name string) (int, error) {
 // and the gateways it was written over when the next hop was resolved.
 //
 // byHop indexes paths by next hop, so a change of the kernel's routes to a
-// network reaches the prefixes behind it (kernelRoutesChanged); byGateway
-// indexes the prefixes by the gateways their next hops resolved to at their
-// last write (gateways): those of the route written, and those of the paths
-// preferred to it that the kernel refused. So a change of the network of such
-// a gateway reaches the routes over it, which the kernel may have removed
-// without a report, and the prefixes that may move back to the path they
-// prefer. resolve
+// network reaches the prefixes behind it (kernelRoutesChanged), and hopVia
+// has, for a next hop in it, the gateways it resolved to when the prefixes
+// over it were last written or looked at, so a change that leaves that as it
+// was reaches none of them. byGateway indexes the prefixes by the gateways
+// their next hops resolved to at their last write (gateways): those of the
+// route written, and those of the paths preferred to it that the kernel
+// refused. So a network connected again reaches the routes over a gateway in
+// it, which the kernel may have removed without a report, and the prefixes
+// that may move back to the path they prefer. resolve
 // is the MainTable that a next hop is resolved over (nil before
 // WatchKernelRoutes and after it stops: the next hop is then the gateway).
 //
@@ -72,6 +74,7 @@ type unicastHeld struct {
 	byHop     hopIndex
 	byGateway hopIndex
 	gateways  map[netip.Prefix][]netip.Addr
+	hopVia    map[netip.Addr][]fib.NextHop
 	resolve   func(netip.Addr) []fib.NextHop
 }
 
@@ -104,6 +107,7 @@ func newUnicastHeld() *unicastHeld {
 		byHop:     newHopIndex(),
 		byGateway: newHopIndex(),
 		gateways:  make(map[netip.Prefix][]netip.Addr),
+		hopVia:    make(map[netip.Addr][]fib.NextHop),
 	}
 }
 
@@ -118,7 +122,7 @@ func (u *unicastHeld) setPath(p netip.Prefix, src bgp.PathSource, nextHop netip.
 		return
 	}
 	if ok {
-		u.byHop.remove(old.nextHop, p)
+		u.unindexPath(old.nextHop, p)
 	}
 	u.byHop.add(nextHop, p)
 }
@@ -126,11 +130,20 @@ func (u *unicastHeld) setPath(p netip.Prefix, src bgp.PathSource, nextHop netip.
 // dropPath forgets src's path for p.
 func (u *unicastHeld) dropPath(p netip.Prefix, src bgp.PathSource) {
 	if old, ok := u.paths[p][src]; ok {
-		u.byHop.remove(old.nextHop, p)
+		u.unindexPath(old.nextHop, p)
 	}
 	delete(u.paths[p], src)
 	if len(u.paths[p]) == 0 {
 		delete(u.paths, p)
+	}
+}
+
+// unindexPath takes a path of p over nh out of byHop, and forgets what nh
+// resolved to with its last path.
+func (u *unicastHeld) unindexPath(nh netip.Addr, p netip.Prefix) {
+	u.byHop.remove(nh, p)
+	if _, ok := u.byHop.prefixes[nh]; !ok {
+		delete(u.hopVia, nh)
 	}
 }
 
@@ -142,6 +155,7 @@ func (u *unicastHeld) forget() {
 	u.byHop.clear()
 	u.byGateway.clear()
 	clear(u.gateways)
+	clear(u.hopVia)
 }
 
 // setInstalled records r as p's route.
@@ -152,13 +166,18 @@ func (u *unicastHeld) dropInstalled(p netip.Prefix) { delete(u.installed, p) }
 
 // setGateways records, after a write of p, the gateways p's next hops
 // resolved to: tried, those of the paths the write tried, and those of the
-// route p has (byGateway).
+// route p has (byGateway). An IPv6 link-local gateway is left out: the kernel
+// takes one on its interface without looking it up, so no route makes it
+// take or refuse one, and every link has a link-local network.
 func (u *unicastHeld) setGateways(p netip.Prefix, tried []fib.NextHop) {
 	for _, gw := range u.gateways[p] {
 		u.byGateway.remove(gw, p)
 	}
 	var gws []netip.Addr
 	for _, nh := range slices.Concat(tried, u.installed[p].via) {
+		if nh.Gw.Is6() && nh.Gw.IsLinkLocalUnicast() {
+			continue
+		}
 		if !slices.Contains(gws, nh.Gw) {
 			gws = append(gws, nh.Gw)
 		}
@@ -174,12 +193,27 @@ func (u *unicastHeld) setGateways(p netip.Prefix, tried []fib.NextHop) {
 }
 
 // resolved are the gateways the kernel route of a prefix over nh goes over
-// now: nil when nh itself is the gateway (unicastRoute).
+// now: nil when nh itself is the gateway (unicastRoute). When they are not
+// those of hopVia, a prefix over nh may be written over them now, and hopVia
+// forgets nh.
 func (u *unicastHeld) resolved(nh netip.Addr) []fib.NextHop {
 	if u.resolve == nil {
 		return nil
 	}
-	return u.resolve(nh)
+	via := u.resolve(nh)
+	if old, ok := u.hopVia[nh]; ok && !slices.Equal(old, via) {
+		delete(u.hopVia, nh)
+	}
+	return via
+}
+
+// resolvesAgain reports whether nh resolves to other gateways than those of
+// hopVia, or hopVia has none for it, and records those it resolves to now.
+func (u *unicastHeld) resolvesAgain(nh netip.Addr) bool {
+	old, ok := u.hopVia[nh]
+	via := u.resolved(nh)
+	u.hopVia[nh] = via
+	return !ok || !slices.Equal(old, via)
 }
 
 // nextHops are the next hops of p's paths, each once, in the order they are

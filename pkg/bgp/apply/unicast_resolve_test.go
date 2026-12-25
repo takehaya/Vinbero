@@ -44,6 +44,9 @@ var (
 	behind   = netip.MustParsePrefix("fd00:ff::/64")
 	router1  = fib.NextHop{Gw: netip.MustParseAddr("fe80::1"), Ifindex: 7}
 	router2  = fib.NextHop{Gw: netip.MustParseAddr("fe80::2"), Ifindex: 8}
+	// routerG is a router with a global address, in routerNet.
+	routerG   = fib.NextHop{Gw: netip.MustParseAddr("fd00:2::2"), Ifindex: 7}
+	routerNet = netip.MustParsePrefix("fd00:2::/64")
 )
 
 func resolvingApplier(t *testing.T) (*Applier, *refusingFib, *fakeResolver) {
@@ -248,52 +251,97 @@ func waitGateways(t *testing.T, p netip.Prefix, gw string) {
 // again, though the next hop is not in that network.
 func TestUnicastResolvedRouteLostUnreported(t *testing.T) {
 	a, kf, r := resolvingApplier(t)
-	r.set(loopback, router1)
+	r.set(loopback, routerG)
 	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
 	kf.removeOutside(sharedPrefix)
 	before := kf.writes
-	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Connected: []netip.Prefix{netip.MustParsePrefix("fe80::/64")}}); err != nil {
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Connected: []netip.Prefix{routerNet}}); err != nil {
 		t.Fatal(err)
 	}
-	wantRoute(t, kf, sharedPrefix, router1)
+	wantRoute(t, kf, sharedPrefix, routerG)
 	if n := kf.writes - before; n != 1 {
 		t.Errorf("writes = %d, want 1", n)
 	}
 }
 
 // A path the prefix prefers, which the kernel refused over the gateway its
-// next hop resolved to, is tried again when the routes of that gateway's
-// network change, though the route written went over another path; the
-// gateways it was refused over leave the index when the prefix goes.
+// next hop resolved to, is tried again when that gateway's network is
+// connected again, though the route written went over another path; the
+// gateways it was refused over leave the index when the prefix goes. An IPv6
+// link-local gateway, which the kernel takes without a lookup, is not indexed:
+// every link's link-local network would reach the prefixes over one.
 func TestUnicastRefusedResolvedPathTriedAgain(t *testing.T) {
-	for _, change := range []string{"connected", "changed"} {
-		t.Run(change, func(t *testing.T) {
-			a, kf, r := resolvingApplier(t)
-			r.set(loopback, router1)
-			kf.refuse[router1.Gw] = true // its network is gone
-			a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
-			a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
-			wantRoute(t, kf, sharedPrefix, fib.NextHop{Gw: hopB})
+	a, kf, r := resolvingApplier(t)
+	r.set(loopback, routerG)
+	kf.refuse[routerG.Gw] = true // its network is gone
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+	wantRoute(t, kf, sharedPrefix, fib.NextHop{Gw: hopB})
 
-			delete(kf.refuse, router1.Gw)
-			network := []netip.Prefix{netip.MustParsePrefix("fe80::/64")}
-			c := netlinkwatch.MainRouteChanges{Changed: network}
-			if change == "connected" {
-				c = netlinkwatch.MainRouteChanges{Connected: network}
-			}
-			if err := a.kernelRoutesChanged(c); err != nil {
-				t.Fatal(err)
-			}
-			wantRoute(t, kf, sharedPrefix, router1)
+	delete(kf.refuse, routerG.Gw)
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Connected: []netip.Prefix{routerNet}}); err != nil {
+		t.Fatal(err)
+	}
+	wantRoute(t, kf, sharedPrefix, routerG)
 
-			a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
-			a.Apply(unicastWithdrawFrom(fromB, sharedPrefix))
-			a.unicast.mu.Lock()
-			defer a.unicast.mu.Unlock()
-			if len(a.unicast.byGateway.prefixes) != 0 || len(a.unicast.gateways) != 0 {
-				t.Errorf("gateways still indexed: %v", a.unicast.gateways)
-			}
-		})
+	r.set(loopback, router1)
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	wantRoute(t, kf, sharedPrefix, router1)
+	a.unicast.mu.Lock()
+	if _, ok := a.unicast.byGateway.prefixes[router1.Gw]; ok || len(a.unicast.gateways) != 0 {
+		t.Errorf("link-local gateway indexed: %v", a.unicast.gateways)
+	}
+	a.unicast.mu.Unlock()
+
+	r.set(loopback, routerG)
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+	a.Apply(unicastWithdrawFrom(fromB, sharedPrefix))
+	a.unicast.mu.Lock()
+	defer a.unicast.mu.Unlock()
+	if len(a.unicast.byGateway.prefixes) != 0 || len(a.unicast.gateways) != 0 || len(a.unicast.hopVia) != 0 {
+		t.Errorf("still indexed: gateways %v, resolutions %v", a.unicast.gateways, a.unicast.hopVia)
+	}
+}
+
+// A change of the routes to a network that leaves what a next hop in it
+// resolves to as it was writes nothing: not the route over it, nor a try of
+// the path a prefix prefers that the kernel refused. A prefix written over
+// another resolution meanwhile is still found when the next hop resolves
+// back.
+func TestUnicastUnchangedResolutionWritesNothing(t *testing.T) {
+	a, kf, r := resolvingApplier(t)
+	r.set(loopback, routerG)
+	kf.refuse[routerG.Gw] = true
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+	other := netip.MustParsePrefix("2001:db8:b::/64")
+	a.Apply(unicastFrom(fromA, other, loopback))
+	changed := func(writes int) {
+		t.Helper()
+		before := kf.writes
+		if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Changed: []netip.Prefix{netip.MustParsePrefix("fd00::/16")}}); err != nil {
+			t.Fatal(err)
+		}
+		if n := kf.writes - before; n != writes {
+			t.Errorf("%d writes, want %d", n, writes)
+		}
+	}
+	changed(2) // what the next hop resolves to is not known yet: both are tried
+	changed(0)
+	changed(0)
+
+	// The table changes, a prefix is written over the new resolution, and the
+	// table changes back before the change is seen.
+	r.set(loopback, router2)
+	third := netip.MustParsePrefix("2001:db8:c::/64")
+	a.Apply(unicastFrom(fromA, third, loopback))
+	wantRoute(t, kf, third, router2)
+	r.set(loopback, routerG)
+	delete(kf.refuse, routerG.Gw)
+	changed(3)
+	for _, p := range []netip.Prefix{sharedPrefix, other, third} {
+		wantRoute(t, kf, p, routerG)
 	}
 }
 
