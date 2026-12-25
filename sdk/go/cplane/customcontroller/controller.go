@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
 )
@@ -117,11 +118,19 @@ func newController(config Config, client *cplane.Client, log func(cplane.LogLeve
 		config.HeadendPrefixes[i] = prefix.Masked()
 	}
 	config.AuxRaw = append([]byte(nil), config.AuxRaw...)
+	if config.advertises() {
+		if err := cplane.CheckAdvertisedMetadata(config.PrefixSIDSubSubTLVs, config.LargeCommunities); err != nil {
+			return nil, fmt.Errorf("the host would refuse every advertisement: %w", err)
+		}
+	}
 	if client == nil {
 		return nil, fmt.Errorf("custom behavior requires a declaration client")
 	}
 	if log == nil {
 		log = func(cplane.LogLevel, string) {}
+	}
+	if len(config.ignored) > 0 {
+		log(cplane.LogWarn, strings.Join(config.ignored, " and ")+" apply only to an advertisement, which this configuration does not make; ignoring them")
 	}
 	if config.ReceiveNone {
 		log(cplane.LogInfo, "headend scope has no IPv4 prefix; accepting no IPv4 routes")

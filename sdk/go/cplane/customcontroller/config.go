@@ -63,6 +63,9 @@ type Config struct {
 	// Otherwise an empty HeadendPrefixes accepts every IPv4 prefix.
 	ReceiveNone bool
 	AuxRaw      []byte
+	// ignored names the keys Resolve read but that the configuration does
+	// not use, for the controller to warn about.
+	ignored []string
 	// HeadendGroups declares the headends under an input policy one group
 	// per prefix (Client.ApplyGroups) rather than as one composition, so a
 	// route change costs the prefixes it touches.
@@ -269,6 +272,9 @@ func (r Routing) resolveAdvertiseMetadata(g cplane.Grants, c *Config) error {
 			c.LargeCommunities = append(c.LargeCommunities, lc)
 		}
 	}
+	if err := cplane.CheckAdvertisedMetadata(c.PrefixSIDSubSubTLVs, c.LargeCommunities); err != nil {
+		return fmt.Errorf("routing: the host would refuse every advertisement: %w", err)
+	}
 	return nil
 }
 
@@ -305,6 +311,10 @@ func (r Routing) resolveReceiveMetadataFilters(c *Config) error {
 //     VRF. It does not default to a granted VRF: the grant also serves
 //     advertisements and decapsulation, which say nothing about where the
 //     received routes' packets enter.
+//   - prefix_sid_sub_sub_tlvs and large_communities go with the
+//     advertisement and are held to the host's limits on it
+//     (cplane.CheckAdvertisedMetadata); a configuration that advertises
+//     nothing ignores them, and the controller warns that it does.
 //
 // A value the configuration gives must lie within the grant on its axis
 // whenever the registration grants anything there. The check is advisory:
@@ -333,6 +343,9 @@ func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 	}
 	c.HeadendGroups = r.HeadendGroups != nil && *r.HeadendGroups
 	advertises := r.Prefix != nil || r.VRF != nil || r.NextHop != nil
+	if !advertises {
+		c.ignored = r.advertiseOnlyKeys()
+	}
 	if !advertises && r.Locator == nil && r.Slot == nil && r.DecapVRF == nil && r.ArgumentLen == nil {
 		return c, nil
 	}
@@ -352,6 +365,19 @@ func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 		return Config{}, err
 	}
 	return c, nil
+}
+
+// advertiseOnlyKeys names the metadata keys present, which only an
+// advertisement uses.
+func (r Routing) advertiseOnlyKeys() []string {
+	var keys []string
+	if r.PrefixSIDSubSubTLVs != nil {
+		keys = append(keys, "routing.prefix_sid_sub_sub_tlvs")
+	}
+	if r.LargeCommunities != nil {
+		keys = append(keys, "routing.large_communities")
+	}
+	return keys
 }
 
 // advertisableBehavior applies the host's rule for an advertised behavior:
