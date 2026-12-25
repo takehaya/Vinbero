@@ -65,13 +65,9 @@ func (e *Exporter) buildEVPNRT5Route(st *vrfState, prefix netip.Prefix) (bgp.EVP
 		NextHop:            e.nextHop,
 		RouterMAC:          st.binding.EVPNRT5.RouterMAC,
 	}
-	if loc, ok := e.locators.Get(st.binding.DefaultLocator); ok {
-		r.L3SIDStructure = bgp.SIDStructure{
-			LocatorBlockLen: loc.BlockLen,
-			LocatorNodeLen:  loc.NodeLen,
-			FunctionLen:     loc.FunctionLen,
-		}
-		if loc.Behavior == locator.BehaviorReplaceCSID {
+	if src, ok := e.l3SourceOf(st); ok {
+		r.L3SIDStructure = src.structure
+		if src.behavior == locator.BehaviorReplaceCSID {
 			r.L3EndpointBehavior = replaceCSIDRT5Behavior(st.binding.EVPNRT5.UseDT46 && st.dt46SID.IsValid(), addr.Is4())
 		}
 	}

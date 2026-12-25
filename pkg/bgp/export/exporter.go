@@ -107,6 +107,8 @@ type vrfState struct {
 	v4SID   netip.Addr
 	v6SID   netip.Addr
 	dt46SID netip.Addr
+	// source is the locator the SIDs were cut from, for a built-in VRF.
+	source sidSource
 	prefixExport
 	evpnRT5Advertised map[bgp.EVPNIPPrefixKey]struct{}
 	// evpnRT5Refused is prefixExport.refused for the EVPN RT5 routes.
@@ -122,6 +124,12 @@ type vrfState struct {
 	// for Symmetric EVPN IRB Dual-TLV RT2 origination (empty Redistribute,
 	// not registered with RouteWatcher, not indexed in byTable).
 	irbOnly bool
+	// irbUsed is set, for a VRF that is not irbOnly, while the symmetric IRB
+	// of a bridge domain uses its SIDs (EnsureIRBL3SIDs), and cleared when
+	// none does any more (ReleaseIRBL3SIDs). A binding that takes
+	// redistribute off such a VRF makes it irbOnly with the same SIDs
+	// (demoteToIRBOnly).
+	irbUsed bool
 }
 
 // underlayState tracks the IPv6 unicast underlay prefixes the main routing
@@ -441,6 +449,11 @@ func (e *Exporter) EnableVRF(b vrfbgp.Binding) (uint32, error) {
 		return table, nil
 	}
 
+	// Read before the SIDs are cut, so a locator registered again meanwhile
+	// makes the next bind mint them again rather than keep them.
+	if loc, ok := e.locators.Get(b.DefaultLocator); ok {
+		st.source = sourceOf(loc)
+	}
 	ref := bindingVRF(b)
 	v4SID, err := e.installEndpointSID(ref, b.DefaultLocator, ifindex, endpointActionDT4)
 	if err != nil {
@@ -591,19 +604,7 @@ func (e *Exporter) disableVRFWithWatch(vrfName string, policy recordPolicy) (uin
 		return 0, false, false
 	}
 	watched := !st.irbOnly
-	e.setDirtyLocked(vrfName, false)
-	keys := slices.SortedFunc(maps.Keys(st.advertised), compareRouteKeys)
-	for i, err := range e.withdrawRoutes(keys) {
-		key := keys[i]
-		if err != nil {
-			e.logger.Warn("withdraw on disable",
-				zap.String("vrf", vrfName), zap.String("prefix", key.Prefix), zap.Error(err))
-			e.addPendingWithdrawLocked(key, pendingWithdrawal{vrf: vrfName, behavior: st.binding.EndpointBehavior})
-			continue
-		}
-		e.deletePendingWithdrawLocked(key)
-	}
-	e.withdrawAllEVPNRT5Locked(st)
+	e.withdrawVRFLocked(vrfName, st)
 	if st.claimed == nil {
 		e.removeEndpointSID(st.v4SID, policy)
 		e.removeEndpointSID(st.v6SID, policy)
@@ -617,6 +618,24 @@ func (e *Exporter) disableVRFWithWatch(vrfName string, policy recordPolicy) (uin
 	delete(e.vrfs, vrfName)
 	e.logger.Info("VRF disabled for auto advertise", zap.String("vrf", vrfName))
 	return st.table, watched, true
+}
+
+// withdrawVRFLocked withdraws every VPN and EVPN RT5 route advertised for
+// st; a withdrawal that fails is kept and retried. The caller holds e.mu.
+func (e *Exporter) withdrawVRFLocked(vrfName string, st *vrfState) {
+	e.setDirtyLocked(vrfName, false)
+	keys := slices.SortedFunc(maps.Keys(st.advertised), compareRouteKeys)
+	for i, err := range e.withdrawRoutes(keys) {
+		key := keys[i]
+		if err != nil {
+			e.logger.Warn("withdraw on disable",
+				zap.String("vrf", vrfName), zap.String("prefix", key.Prefix), zap.Error(err))
+			e.addPendingWithdrawLocked(key, pendingWithdrawal{vrf: vrfName, behavior: st.binding.EndpointBehavior})
+			continue
+		}
+		e.deletePendingWithdrawLocked(key)
+	}
+	e.withdrawAllEVPNRT5Locked(st)
 }
 
 // ActiveServiceSIDs returns the End.DT4 and End.DT6 SIDs currently active for
@@ -749,7 +768,7 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 	// Holding opMu across the remove-then-enable makes this atomic against a
 	// concurrent AddVRF / RemoveVRF for the same VRF.
 	if len(b.Redistribute) == 0 {
-		if e.keepIRBOnlyOnEmptyRedistribute(b) {
+		if e.keepIRBOnlyOnEmptyRedistribute(b) || e.demoteToIRBOnly(b) {
 			return nil
 		}
 		e.removeVRFLocked(b.VRFName, dropPersistedRecords)
@@ -763,16 +782,28 @@ func (e *Exporter) AddVRF(b vrfbgp.Binding) error {
 	if err := e.checkRebind(b); err != nil {
 		return err
 	}
+	irbUsed := e.irbUsedBy(b.VRFName)
 	e.removeVRFLocked(b.VRFName, keepPersistedRecords)
-	return e.enableAndWatch(b, true)
+	if err := e.enableAndWatch(b, true); err != nil {
+		return err
+	}
+	if irbUsed {
+		e.mu.Lock()
+		if st, ok := e.vrfs[b.VRFName]; ok {
+			st.irbUsed = true
+		}
+		e.mu.Unlock()
+	}
+	return nil
 }
 
 // vrfAdvertiseUnchanged reports whether re-enabling b would produce the
 // same VPNv4/VPNv6 advertisements and SIDs as the current state, so AddVRF
 // can skip a needless flap. It compares the binding fields that shape
 // origination first (RD, export RTs, default locator, MaxPrefixes,
-// redistribute set, endpoint behavior) and only resolves the device when
-// those match -- the
+// redistribute set, endpoint behavior), and that the SIDs are still of the
+// default locator as it is registered now (l3SIDsCurrentLocked), and only
+// resolves the device when those match -- the
 // remaining trigger is a VRF netdev recreated under the same name with a
 // new ifindex/table. A transient resolve failure on an otherwise-unchanged
 // binding is treated as unchanged so a momentary netlink error does not
@@ -784,8 +815,9 @@ func (e *Exporter) vrfAdvertiseUnchanged(b vrfbgp.Binding) bool {
 	b = b.Normalize()
 	e.mu.Lock()
 	st, ok := e.vrfs[b.VRFName]
+	sidsCurrent := ok && (b.EndpointBehavior != 0 || e.l3SIDsCurrentLocked(st, b.DefaultLocator))
 	e.mu.Unlock()
-	if !ok || st.irbOnly {
+	if !ok || st.irbOnly || !sidsCurrent {
 		return false
 	}
 	// The SIDs name the VRF object (VRFID). VRFSaved is not compared: a SID
@@ -845,6 +877,18 @@ func (e *Exporter) RemoveVRF(vrfName string) {
 	e.opMu.Lock()
 	defer e.opMu.Unlock()
 	e.removeVRFLocked(vrfName, dropPersistedRecords)
+}
+
+// AdvertisedIfindex returns the ifindex of the VRF device that vrfName's
+// state names (its SIDs decap into it, and its table is the one watched),
+// and 0 when the exporter has no state for vrfName.
+func (e *Exporter) AdvertisedIfindex(vrfName string) uint32 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if st, ok := e.vrfs[vrfName]; ok {
+		return st.ifindex
+	}
+	return 0
 }
 
 func (e *Exporter) removeVRFLocked(vrfName string, policy recordPolicy) {
@@ -988,14 +1032,12 @@ func (e *Exporter) buildVPNRoute(st *vrfState, prefix netip.Prefix) bgp.VPNRoute
 	// it as the argument width of the advertised behavior, and End.DT4 /
 	// End.DT6 use none -- the locator's argument space is layout, not
 	// behavior. A uSID locator thus advertises 32/16/16/0, which is how the
-	// peer recognizes a NEXT-C-SID service SID.
-	if loc, ok := e.locators.Get(st.binding.DefaultLocator); ok {
-		r.SIDStructure = bgp.SIDStructure{
-			LocatorBlockLen: loc.BlockLen,
-			LocatorNodeLen:  loc.NodeLen,
-			FunctionLen:     loc.FunctionLen,
-		}
-		if loc.Behavior == locator.BehaviorReplaceCSID {
+	// peer recognizes a NEXT-C-SID service SID. The locator is the one the
+	// SIDs were cut from, so a locator registered again under the name with
+	// another layout does not describe them until the VRF is bound again.
+	if src, ok := e.l3SourceOf(st); ok {
+		r.SIDStructure = src.structure
+		if src.behavior == locator.BehaviorReplaceCSID {
 			if addr.Is4() {
 				r.EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
 			} else {
