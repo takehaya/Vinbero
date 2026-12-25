@@ -29,11 +29,25 @@ type fakeMaps struct {
 	failAll   bool
 	failLocal bool
 	onSync    func()
+	// onMode runs before each mode write without the lock held; closed
+	// makes every later write fail, as on maps that were closed.
+	onMode func(v4, v6 bool)
+	closed bool
 }
 
 func (m *fakeMaps) SetFibGlobalMode(v4, v6 bool) error {
 	m.mu.Lock()
+	onMode := m.onMode
+	m.mu.Unlock()
+	if onMode != nil {
+		onMode(v4, v6)
+	}
+	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.closed {
+		m.ops = append(m.ops, "write to closed maps")
+		return errors.New("map closed")
+	}
 	if m.failAll || m.failMode && (v4 || v6) {
 		return errors.New("map write refused")
 	}
