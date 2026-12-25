@@ -1155,8 +1155,12 @@ func redistributed(protos map[int]struct{}, r *netlink.Route) (netip.Prefix, boo
 	if _, skip := skippedRouteTypes[r.Type]; skip {
 		return netip.Prefix{}, false
 	}
-	// A nil destination is the default route / a route with no prefix; nothing
-	// specific to advertise.
+	// Both route decoders give a default route the destination 0.0.0.0/0 or
+	// ::/0, so it is redistributed like any other prefix: a static default
+	// in a VRF table is how a PE sends the other PEs of the VPN a default.
+	// The unreachable default Vinbero adds to a VRF table is of protocol
+	// boot, and the underlay leaves /0 out (export). Only a route built
+	// without a destination has none.
 	if r.Dst == nil {
 		return netip.Prefix{}, false
 	}
