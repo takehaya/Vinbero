@@ -178,7 +178,15 @@ func (s *BgpPeerServer) PeerUpdate(ctx context.Context, req *connect.Request[v1.
 	if err := s.requireMgr(); err != nil {
 		return nil, err
 	}
-	pc, err := peerConfigFromProto(req.Msg.GetPeer())
+	in := req.Msg.GetPeer()
+	if paths := req.Msg.GetUpdateMask().GetPaths(); len(paths) > 0 {
+		merged, err := s.maskedPeerUpdateLocked(in, paths)
+		if err != nil {
+			return nil, err
+		}
+		in = merged
+	}
+	pc, err := peerConfigFromProto(in)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
@@ -943,11 +951,7 @@ func peerConfigFromProto(in *v1.BgpPeerConfig) (bgp.PeerConfig, error) {
 		return bgp.PeerConfig{}, err
 	}
 	if len(families) == 0 && pgName == "" {
-		if iface != "" {
-			families = []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast}
-		} else {
-			families = defaultFamiliesForNeighbor(neighbor)
-		}
+		families = defaultPeerFamilies(neighbor, iface)
 	}
 	peerAuth, err := peerAuthFromProto(in.GetAuth())
 	if err != nil {
@@ -1023,6 +1027,16 @@ func parseOptionalAddr(raw string) (string, error) {
 		return "", err
 	}
 	return addr.String(), nil
+}
+
+// defaultPeerFamilies are the families of a peer outside a peer group that
+// names none: IPv4 and IPv6 unicast for an unnumbered peer, the unicast
+// family of its address otherwise.
+func defaultPeerFamilies(neighbor, iface string) []bgp.Family {
+	if iface != "" {
+		return []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast}
+	}
+	return defaultFamiliesForNeighbor(neighbor)
 }
 
 func defaultFamiliesForNeighbor(neighbor string) []bgp.Family {
