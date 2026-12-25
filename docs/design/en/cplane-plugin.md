@@ -962,7 +962,9 @@ built-in service SID's space cannot be stopped. Slot and locator exclusivity are
 enforced at registration. A plugin whose prune or restore failed leaves the running registry
 but keeps its state and claims in the maps, so its slots and locators stay reserved until it
 is forgotten. Otherwise a plugin under another name could take the same grants and collide
-with the leftover state. Prefix scopes are not exclusive. Operators sometimes overlap them on
+with the leftover state. The headend slots its leftover entries point at are reserved with them,
+read from the maps when it is recorded: a narrowing whose prune failed records the narrowed
+scope, and an entry it could not remove still sends packets to a slot it gave up. Prefix scopes are not exclusive. Operators sometimes overlap them on
 purpose, and actual conflicts are arbitrated by per-entry owners and leases.
 
 Locator exclusivity is checked by name. If locators with nested prefixes under different

@@ -936,7 +936,10 @@ plugin や built-in service SID の配下を指す広告を止められないた
 locator の排他はどちらも登録時に拒否します。prune や restore に失敗した plugin は
 running registry から外れますが、state と claim を map に残したままなので、その
 slot と locator も forget されるまで予約し続けます。そうしないと別名の plugin が
-同じ grant を取り、残存 state と衝突するためです。prefix scope は排他にしません。
+同じ grant を取り、残存 state と衝突するためです。残った headend entry が指す slot も、
+記録するときに map から読んで、併せて予約します。prune に失敗した縮小では狭めた
+scope を記録しますが、消せなかった entry は手放した slot へ packet を送り続けるためです。
+prefix scope は排他にしません。
 operator が意図的に重ねることがあり、実際の衝突は per-entry の owner と lease が
 調停します。
 

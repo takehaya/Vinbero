@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -522,13 +523,13 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	}
 	for owner := range owners {
 		if parsed, ok, e := bpf.ParsePluginOwnerTag(string(owner)); e == nil && ok && parsed.IsBundle() {
-			m.recordUnrestored(Registration{Name: parsed.Bundle}, fmt.Errorf("forwarding inventory awaiting plugin registration"))
+			m.recordStopped(Registration{Name: parsed.Bundle}, fmt.Errorf("forwarding inventory awaiting plugin registration"))
 		}
 	}
 	if cfg.Store != nil {
 		for _, u := range cfg.Store.Unloadable() {
 			reg := Registration{Name: u.Name, Input: u.Input, Scope: u.Scope, Behaviors: u.Behaviors}
-			m.recordUnrestored(reg, u.Reason)
+			m.recordStopped(reg, u.Reason)
 			m.reserveInputDelegation(reg)
 		}
 		regs, _ := cfg.Store.List()
@@ -779,6 +780,13 @@ func (m *Manager) heldGrantsExcept(name string) []heldGrants {
 			continue
 		}
 		held = append(held, grantsOf(other+" (unrestored)", u.scope))
+		// The slots its headend entries left in the maps point at can lie
+		// outside that scope: a narrowing whose prune failed records the
+		// narrowed scope, and the entries it could not remove still send
+		// packets to the slots it gave up.
+		if len(u.headendSlots.HeadendV4Slots)+len(u.headendSlots.HeadendV6Slots) > 0 {
+			held = append(held, grantsOf(other+" (headend entries left in the maps)", u.headendSlots))
+		}
 	}
 	m.unrestoredMu.Unlock()
 
@@ -1359,7 +1367,7 @@ func (m *Manager) failPrune(ctx context.Context, reg Registration, p *plugin, re
 			zap.String("plugin", reg.Name), zap.Error(err))
 	}
 
-	m.recordUnrestored(reg, fmt.Errorf("capability or scope reduction could not be applied: %w", cause))
+	m.recordStopped(reg, fmt.Errorf("capability or scope reduction could not be applied: %w", cause))
 	m.logger.Error("could not remove the state a plugin held outside its new capabilities or scope; "+
 		"the plugin is stopped and that state is still installed",
 		zap.String("plugin", reg.Name), zap.Int("removed", removed), zap.Error(cause))
@@ -1459,7 +1467,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 			// state and its claim; an operator who cannot see that has no
 			// way to connect the routes going nowhere to the plugin that
 			// failed to start.
-			m.recordUnrestored(reg, err)
+			m.recordStopped(reg, err)
 			continue
 		}
 		m.clearUnrestored(reg.Name)
@@ -1479,7 +1487,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 		reg := Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}
 		// The record supplies the policy that was read when the manager was
 		// built, if the manifest can no longer be read.
-		reg = m.recordUnrestored(reg, u.Reason)
+		reg = m.recordStopped(reg, u.Reason)
 		// Reserved when the manager was built, unless the manifest could
 		// not be read then. A plugin restored above, whose files went
 		// missing since, holds its own.
@@ -1517,11 +1525,29 @@ type UnrestoredPlugin struct {
 	// one's state is still pinned in the maps. Empty for a manifest that
 	// would not even load, since its scope was never parsed.
 	scope Scope
+	// headendSlots holds the plugin slots the headend entries it left in
+	// the maps point at, as headend v4 and v6 slots, read when it was
+	// recorded after a failure. They stay reserved as its scope does.
+	headendSlots Scope
 }
 
 // recordUnrestored records reg as not restored and returns it with the scope
 // and the input policy of the name's previous record where it has none.
 func (m *Manager) recordUnrestored(reg Registration, cause error) Registration {
+	return m.recordUnrestoredWith(reg, cause, Scope{})
+}
+
+// recordStopped is recordUnrestored for a plugin whose state stays in the
+// maps after a failure: a failed prune, a restore that failed, a manifest
+// that would not load, forwarding state without a manifest. The slots its
+// headend entries point at stay reserved with the record. Reading them
+// lists the headend maps once per family; it runs on those failures only,
+// not on the paths a running plugin takes.
+func (m *Manager) recordStopped(reg Registration, cause error) Registration {
+	return m.recordUnrestoredWith(reg, cause, m.headendSlotsInUse(reg.Name))
+}
+
+func (m *Manager) recordUnrestoredWith(reg Registration, cause error, headendSlots Scope) Registration {
 	m.unrestoredMu.Lock()
 	defer m.unrestoredMu.Unlock()
 	if old, ok := m.unrestored[reg.Name]; ok {
@@ -1533,14 +1559,46 @@ func (m *Manager) recordUnrestored(reg Registration, cause error) Registration {
 		}
 	}
 	m.unrestored[reg.Name] = UnrestoredPlugin{
-		Name:      reg.Name,
-		input:     reg.Input,
-		Behaviors: append([]uint16(nil), reg.Behaviors...),
-		Reason:    cause.Error(),
-		Since:     time.Now(),
-		scope:     reg.Scope,
+		Name:         reg.Name,
+		input:        reg.Input,
+		Behaviors:    append([]uint16(nil), reg.Behaviors...),
+		Reason:       cause.Error(),
+		Since:        time.Now(),
+		scope:        reg.Scope,
+		headendSlots: headendSlots,
 	}
 	return reg
+}
+
+// headendSlotsInUse returns the plugin slots the headend entries owned by
+// name point at, as the headend slots of a scope. A family whose maps
+// cannot be read is left out, and the failure logged: the record still
+// reserves the plugin's scope.
+func (m *Manager) headendSlotsInUse(name string) Scope {
+	var out Scope
+	owner := bpf.OwnerPluginBundle(name)
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		held, err := m.headend.OwnedEntries(owner, af)
+		if err != nil {
+			m.logger.Warn("could not read the headend entries a stopped plugin left; "+
+				"the slots they use are reserved only as far as its scope covers them",
+				zap.String("plugin", name), zap.Error(err))
+			continue
+		}
+		slots := map[uint32]struct{}{}
+		for _, d := range held {
+			if d.Entry != nil && isPluginHeadendSlot(d.Entry.Mode) {
+				slots[uint32(d.Entry.Mode)] = struct{}{}
+			}
+		}
+		sorted := slices.Sorted(maps.Keys(slots))
+		if af == AFv4 {
+			out.HeadendV4Slots = sorted
+		} else {
+			out.HeadendV6Slots = sorted
+		}
+	}
+	return out
 }
 
 func (m *Manager) clearUnrestored(name string) {
@@ -1560,7 +1618,7 @@ func (m *Manager) Unrestored() []UnrestoredPlugin {
 	out := make([]UnrestoredPlugin, 0, len(m.unrestored))
 	for _, u := range m.unrestored {
 		u.Behaviors = slices.Clone(u.Behaviors)
-		u.input, u.scope = nil, Scope{}
+		u.input, u.scope, u.headendSlots = nil, Scope{}, Scope{}
 		out = append(out, u)
 	}
 	m.unrestoredMu.Unlock()

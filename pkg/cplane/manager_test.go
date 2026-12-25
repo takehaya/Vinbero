@@ -2271,6 +2271,70 @@ func TestAnUnrestoredPluginStillReservesItsGrant(t *testing.T) {
 	}
 }
 
+// A narrowing whose prune failed records the narrowed scope, but the entry
+// the prune could not remove still points at the slot the narrowing gave
+// up. That slot stays reserved: a plugin given it would have its program
+// run for the packets that match the entry left behind.
+func TestAFailedPruneReservesTheSlotsOfTheEntriesItLeft(t *testing.T) {
+	store := newTestStore(t)
+	src := newFakeSource()
+	m, ops := newTestManagerWithStoreAndClaims(t, src, store, newFakeClaims())
+	if err := m.Register(context.Background(), Registration{
+		Name: "declare", Module: declareModule(t),
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope(),
+	}); err != nil {
+		t.Fatalf("register wide: %v", err)
+	}
+	if !src.emit("declare", bgp.RouteEvent{Family: bgp.FamilyVPNv4}) {
+		t.Fatal("emit found no handler")
+	}
+	waitDelivered(t, m, "declare")
+	// An entry of the plugin that points at a plugin slot, outside the
+	// narrowed scope, and that the map refuses to delete.
+	slot, _, err := bpf.PluginSlotRange(bpf.MapTypeHeadendV4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.CreateHeadendV4("10.98.0.0/24", &bpf.HeadendEntry{Mode: uint8(slot)}, bpf.OwnerPluginBundle("declare")); err != nil {
+		t.Fatal(err)
+	}
+	ops.failDelete("10.98.0.0/24")
+	var kept []uint32
+	for s := uint32(16); s <= 31; s++ {
+		if s != slot {
+			kept = append(kept, s)
+		}
+	}
+	narrow := mustScope(t, ScopeSpec{
+		Locators: []string{"main", "second", "late"}, VRFs: []string{testVRF},
+		HeadendPrefixes: []string{"10.0.0.0/16"},
+		HeadendV4Slots:  kept, HeadendV6Slots: kept,
+		EndpointSlots: []uint32{32, 33},
+	})
+	if err := m.Register(context.Background(), Registration{
+		Name: "declare", Module: declareModule(t),
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: narrow,
+	}); err == nil {
+		t.Fatal("re-register reported success while state outside the new scope is still installed")
+	}
+	if _, ok := ops.getV4("10.98.0.0/24"); !ok {
+		t.Fatal("the entry the prune could not remove is gone")
+	}
+
+	err = m.Register(context.Background(), Registration{
+		Name: "other", Module: declareModule(t), Capabilities: testCaps(),
+		Scope: mustScope(t, ScopeSpec{
+			Locators: []string{"other-loc"}, VRFs: []string{testVRF},
+			HeadendPrefixes: []string{"10.0.0.0/16"},
+			HeadendV4Slots:  []uint32{slot},
+			EndpointSlots:   []uint32{40},
+		}),
+	})
+	if !errors.Is(err, ErrGrantHeld) {
+		t.Fatalf("the slot a leftover entry points at was granted to another plugin: %v", err)
+	}
+}
+
 // Re-registering a plugin that had failed its prune, this time successfully,
 // clears the unrestored record, so a later Forget cannot delete the now
 // running plugin from the registry without tearing it down.
