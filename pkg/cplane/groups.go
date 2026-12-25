@@ -3,6 +3,7 @@ package cplane
 import (
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
@@ -53,6 +54,15 @@ type groupStore struct {
 	// one. While it is set, the store's groups are not applied in full on
 	// their own (applyApartLocked).
 	unsure bool
+	// settleAfter and settleErr are when the full apply that removes what
+	// a failed apply left may be tried again after it failed, and why it
+	// failed (settleUnsureLocked).
+	settleAfter time.Time
+	settleErr   error
+	// unsureByComposition is set when the apply that made the store
+	// unsure was the composition's: its retry writes again what a full
+	// apply of the store would remove.
+	unsureByComposition bool
 	// sources is the plugin's source tracker, which indexes the groups by
 	// the sources they name; nil for a plugin without an input policy. It
 	// is set when the plugin is built and never changes.
@@ -231,6 +241,64 @@ func (t *groupTxn) commit(stamp headend.Stamp) {
 	s.stamp = stamp
 }
 
+// removing is what the declaration removes: the outputs the replaced
+// groups hold and no group of the declaration names, by family.
+func (t *groupTxn) removing() map[AddressFamily][]headend.ID {
+	out := map[AddressFamily][]headend.ID{}
+	for key := range t.next {
+		if old := t.store.groups[key]; old != nil {
+			for o := range old.headends {
+				if _, named := t.claimed[o]; !named {
+					out[o.af] = append(out[o.af], o.id)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// dropGone takes out of the store's record the outputs the declaration
+// removed and the maps no longer hold under the owner (gone), after its
+// apply failed once it had begun to change the maps. A record of them
+// would make a full apply of the store write them back, and be refused
+// once another owner takes the key. What the owner still holds stays
+// recorded, so a full apply does not have to remove it before anything
+// else, and its removal is retried. An entry whose delete failed after
+// its value went and before its owner record did counts as held, and a
+// full apply writes it back until that removal succeeds. What the declaration names
+// stays as recorded: the failed apply wrote or kept it, and the retry of
+// the declaration writes it. A group left with no outputs goes.
+func (t *groupTxn) dropGone(gone map[headendOutput]bool) {
+	s := t.store
+	for key := range t.next {
+		old := s.groups[key]
+		if old == nil {
+			continue
+		}
+		kept := &outputGroup{context: old.context, sources: old.sources, gen: old.gen, headends: make(map[headendOutput]bpf.HeadendEntry, len(old.headends))}
+		for o, e := range old.headends {
+			if !gone[o] {
+				kept.headends[o] = e
+				continue
+			}
+			if s.byOutput[o] == key {
+				delete(s.byOutput, o)
+			}
+		}
+		switch {
+		case len(kept.headends) == len(old.headends):
+		case len(kept.headends) == 0:
+			s.sources.name(key, old, false)
+			delete(s.groups, key)
+			delete(s.condemned, key)
+		default:
+			// Same sources and stamp: the tracker's index and the
+			// group's condemnations stay as they are.
+			s.groups[key] = kept
+		}
+	}
+}
+
 // install puts one replaced group in place. A replacement stamped after
 // the group's condemnation ends it.
 func (s *groupStore) install(key string, next *outputGroup) {
@@ -266,6 +334,7 @@ func (s *groupStore) condemn(key string, gen uint64) {
 // outside the store. The next declaration is applied in full.
 func (s *groupStore) reset() {
 	s.groups, s.byOutput, s.stamp, s.condemned = nil, nil, 0, nil
+	s.settleAfter, s.settleErr = time.Time{}, nil
 	s.sources.groupsReset()
 }
 
@@ -299,6 +368,7 @@ func (s *groupStore) keepOnly(keep map[string]bool) {
 		delete(s.condemned, key)
 	}
 	s.stamp = 0
+	s.settleAfter, s.settleErr = time.Time{}, nil
 }
 
 // keyed is the keys of the groups a GROUPS declaration made, sorted.

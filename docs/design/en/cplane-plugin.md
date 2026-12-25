@@ -490,10 +490,27 @@ When the groups of one apply are refused together and then applied apart, the ho
 brings the reconciler's record of the plugin up to date, with one full apply if the record
 had expired or been discarded, so that the reconciler checks each group's own entries and not
 the plugin's whole set; if that full apply fails, or the record expires while the groups are applied apart,
-the rest may still be applied in full. It does not do
-this after an apply that failed once it had begun to change the map, until the next apply that
-succeeds or until the plugin's entries are removed: a full apply of the groups it has applied
-would write back entries the failed apply had removed.
+the rest may still be applied in full.
+
+When an apply fails after it began to change the map, the host looks up, one by one in the map,
+the entries that apply was removing, and takes out of the groups' record those the owner no
+longer holds. Kept in the record, they would be written back by a full apply, and once another
+owner takes the key, every later apply would be refused. Only the entries being removed are
+looked up, so the cost does not depend on how many entries the owner has. Entries it could not
+remove stay in the record and their removal is retried. Until the next apply that succeeds or
+until the plugin's entries are removed, the host does not do the full apply before applying
+groups apart: it would remove entries the failed apply wrote for a group it did not apply, and
+that group's own apply right after would write them again. When there is no group to apply in
+the meantime, or no apply wrote to the map, the host does a full apply of what the record
+holds, which removes entries no group's record has. It does not when the apply that failed
+after changing the map was the composition's and that composition is held for retry: that retry
+is a full apply when it succeeds, and writes the entries again when it fails. When this full
+apply fails, it is not tried again until the worker's next retry (15 seconds later), and its
+failure is shown as the group failure meanwhile. It does not count as a failure of a replay's
+removal. This removes the partly written entries of
+a group whose declaration was dropped because its source was withdrawn, or which a replay did
+not declare.
+
 The total of not-yet-applied declarations is capped at the same entry count and byte count as
 one GROUPS transaction. Keys are up to 512 bytes, and a group has up to 1,024 sources.
 

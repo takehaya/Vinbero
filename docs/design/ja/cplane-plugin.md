@@ -476,10 +476,27 @@ group がまとめて拒否されて分けて適用し直すときは、先に r
 します。記録の期限が切れていたか捨てていたときは、全量 apply を 1 回します。これで
 group ごとに reconciler が確かめるのは、plugin の全集合ではなくその group の entry になります。
 この全量 apply が失敗したときや、分けて適用する間に記録の期限が切れたときは、残りの
-group を全量で適用することがあります。map を
-変え始めた後に失敗した apply の後は、次に apply が成功するか plugin の entry を
-取り除くまで、これをしません。適用済みの group の全量 apply が、失敗した apply の
-消した entry を書き戻すためです。まだ適用していない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
+group を全量で適用することがあります。
+
+map を変え始めた後に apply が失敗したときは、その apply が消そうとした entry を
+map で 1 件ずつ確かめ、owner の entry として残っていないものを group の記録から
+外します。記録に残すと、全量 apply がその entry を書き戻し、別の owner がその key を
+取った後は以後の apply がすべて拒否されるためです。確かめるのは消そうとした entry
+だけなので、手間は owner の entry 数によりません。消せなかった entry は記録に残し、
+削除を再試行します。次に apply が成功するか plugin の entry を取り除くまでは、分けて
+適用する前の全量 apply をしません。失敗した apply が、適用できなかった group の
+ために書いた entry をこの全量 apply が消し、すぐ後のその group の apply がまた書く
+ためです。その間に適用する group が無いときや、どの apply も map に書かずに終わった
+ときは、記録どおりの全量 apply をして、どの group の記録にも無い entry を消します。
+ただし、map を変え始めた後に失敗したのが composition の apply で、その composition を
+再試行のために持っている間はしません。その再試行が成功すれば全量 apply になり、
+失敗すれば消した entry をまた書くためです。この全量 apply が失敗したときは、worker の
+次の再試行 (15 秒後) まで試し直さず、その間は失敗を group の失敗として表示し続けます。
+replay の削除の失敗とは数えません。
+宣言が source の取り下げで捨てられた group や replay で宣言されなかった group の
+書きかけの entry は、これで消えます。
+
+まだ適用していない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
 です。key は 512 byte まで、source は group あたり 1,024 個までです。
 
 host が受け取った宣言の commit は、適用できずに残した group があっても成功を
