@@ -147,9 +147,12 @@ type Applier struct {
 	// H.M.GTP4.D_TEID gate in each VRF. mupGateDebt counts the references a
 	// moved session could not release, and mupT1STStale the downlink
 	// entries whose removal failed; the tracked pass retries both.
+	// mupSlots records which session holds each data-plane entry that
+	// sessions of several RDs share.
 	mupMu        sync.Mutex
 	mupT1ST      map[mupT1STKey]*mupSessionState
 	mupT2ST      map[mupT2STKey]*mupSessionState
+	mupSlots     mupSlotTable
 	mupISD       map[mupISDKey]mupISDEntry
 	mupDSD       map[mupDSDKey]mupDSDEntry
 	mupGateRefs  map[mupGateKey]int
