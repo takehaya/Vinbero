@@ -260,6 +260,11 @@ func TestTCBumCopySRHSegmentsLeft(t *testing.T) {
 			if err := h.mapOps.CreateBdPeer(bdID, 0, peer, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
 				t.Fatalf("CreateBdPeer: %v", err)
 			}
+			// The copy is back on its source AC, lo's untagged circuit.
+			ac := &HeadendEntry{Mode: l2, NumSegments: n, SrcAddr: src, Segments: segs, BdId: bdID}
+			if err := h.mapOps.CreateHeadendL2(1, 0, ac, [ESILen]byte{}); err != nil {
+				t.Fatalf("CreateHeadendL2: %v", err)
+			}
 
 			pkt, err := buildSimpleIPv4Packet(net.ParseIP("10.98.0.1").To4(), net.ParseIP("10.97.0.1").To4())
 			if err != nil {

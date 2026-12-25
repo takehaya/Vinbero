@@ -322,9 +322,9 @@ func TestBumProbeAsksEachVRFOfADevice(t *testing.T) {
 
 // tc takes a BUM copy request from skb->cb only on a device the copies are
 // cloned into: the copy device, or the source AC that cb[4] names (without
-// a copy device, or one named while the copy was on its way). Elsewhere the
-// bytes are a qdisc's, GRO's or a veth peer's, and the frame goes on as it
-// is. A request on that device whose slot does
+// a copy device, or one named while the copy was on its way), for that
+// AC's own circuit. Elsewhere the bytes are a qdisc's, GRO's or a veth
+// peer's, and the frame goes on as it is. A request on that device whose slot does
 // not fit in the 16-bit key is dropped, not cut to another slot. The copy
 // leaves without the request, so a veth peer's tc does not take it again.
 func TestTCBumCopyRequestOnlyOnTheCopyDevice(t *testing.T) {
@@ -333,6 +333,11 @@ func TestTCBumCopyRequestOnlyOnTheCopyDevice(t *testing.T) {
 	req := func(ifindex, slot, src uint32) skBuffCtx {
 		return skBuffCtx{Ifindex: ifindex, Cb: [5]uint32{tcCopyMarker, uint32(bumTestBD), slot, bumOuterBDVlan, src}}
 	}
+	// A request on the source AC for another circuit than the AC's own:
+	// another BD, or the VLAN of a circuit with no BD.
+	otherBD, otherVlan := req(e.tenant, 0, e.tenant), req(e.tenant, 0, e.tenant)
+	otherBD.Cb[1] = uint32(bumTestBD) + 1
+	otherVlan.Cb[3] = bumOuterUnicastVlan
 	run := func(ctx skBuffCtx) (uint32, []byte, skBuffCtx) {
 		t.Helper()
 		pkt, err := buildSimpleIPv4Packet(net.ParseIP("10.98.0.1"), net.ParseIP("10.97.0.1"))
@@ -358,6 +363,8 @@ func TestTCBumCopyRequestOnlyOnTheCopyDevice(t *testing.T) {
 	}{
 		{"on a port that is neither the copy device nor the source AC", e.up, req(e.tenant, 0, e.up)},
 		{"on a port that is not the source AC, without a copy device", 0, req(e.up, 0, e.tenant)},
+		{"on the source AC for another BD", 0, otherBD},
+		{"on the source AC for a circuit with no BD", 0, otherVlan},
 	} {
 		must(t, "name the copy device", e.h.mapOps.SetTCBumCopyDevice(c.copyDev))
 		ret, out, _ := run(c.ctx)
@@ -384,14 +391,22 @@ func TestTCBumCopyRequestOnlyOnTheCopyDevice(t *testing.T) {
 }
 
 // A tc-mode BUM copy that tc drops on the copy device is counted in
-// BUM_TC_COPY_DROP: a slot that does not fit the key, and a slot with no
-// peer.
+// BUM_TC_COPY_DROP: a slot that does not fit the key, a slot with no peer,
+// and a slot whose peer the flood leaves out (an RT2 unicast peer, set
+// flood_exclude).
 func TestTCBumCopyDropIsCounted(t *testing.T) {
 	e := newBumOuterEnv(t)
 	e.setVrf(t, 1)
 	must(t, "name the copy device", e.h.mapOps.SetTCBumCopyDevice(e.up))
+	src, _ := ParseIPv6("fc00:e01::1")
+	segs, n, _ := ParseSegments([]string{bumOuterSID})
+	unicast := &HeadendEntry{
+		Mode:        uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
+		NumSegments: n, SrcAddr: src, Segments: segs, FloodExclude: 1,
+	}
+	must(t, "CreateBdPeer", e.h.mapOps.CreateBdPeer(bumTestBD, 4, unicast, [ESILen]byte{}, [IPv6AddrLen]byte{}, false))
 	before := readStatPackets(t, e.h)["BUM_TC_COPY_DROP"]
-	for _, slot := range []uint32{1 << 16, 3} {
+	for _, slot := range []uint32{1 << 16, 3, 4} {
 		pkt, err := buildSimpleIPv4Packet(net.ParseIP("10.98.0.1"), net.ParseIP("10.97.0.1"))
 		if err != nil {
 			t.Fatal(err)
@@ -406,7 +421,7 @@ func TestTCBumCopyDropIsCounted(t *testing.T) {
 			t.Errorf("slot %#x: tc returned %d, want TC_ACT_SHOT", slot, ret)
 		}
 	}
-	if got := readStatPackets(t, e.h)["BUM_TC_COPY_DROP"] - before; got != 2 {
-		t.Errorf("BUM_TC_COPY_DROP rose by %d, want 2", got)
+	if got := readStatPackets(t, e.h)["BUM_TC_COPY_DROP"] - before; got != 3 {
+		t.Errorf("BUM_TC_COPY_DROP rose by %d, want 3", got)
 	}
 }

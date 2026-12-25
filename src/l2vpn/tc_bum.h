@@ -56,22 +56,44 @@ struct {
 // (cb[1]), the flood slot (cb[2]), the circuit's VLAN as XDP read it (cb[3])
 // and the source AC (cb[4]).
 #define TC_CB_COPY_MAGIC 0x564E4243 // "VNBC"
+// The layout before the copy device: the same fields but the source AC,
+// and the copy back on its source AC. A program of that layout runs until a
+// graceful restart replaces it, so its copies in flight then are taken, but
+// only with the BUM metadata of the frame they were cloned from
+// (vinbero_tc_ingress) and for the BD of the AC they are on
+// (tc_cb_names_ac).
+#define TC_CB_ENCAP_MAGIC BUM_META_MARKER
+
+// Whether the request in skb->cb names the circuit of the AC skb is on:
+// {skb->ifindex, cb[3]} is an AC of the BD in cb[1]. A request on an AC can
+// be bytes the sender chose: the qdisc of a veth peer keeps its send time
+// in cb[0] and cb[1] (fq takes it from SO_TXTIME). Held to the AC's own BD,
+// such a request sends the frame to one peer of the BD it was sent into.
+static __always_inline bool tc_cb_names_ac(const struct __sk_buff *skb)
+{
+    struct headend_l2_key k = { .ifindex = skb->ifindex, .vlan_id = (__u16)skb->cb[3] };
+    if (skb->cb[3] > 0xffff)
+        return false;
+    struct headend_entry *l2 = bpf_map_lookup_elem(&headend_l2_map, &k);
+    return headend_should_encaps_l2_any(l2) && l2->bd_id != 0 && l2->bd_id == skb->cb[1];
+}
 
 // Whether skb is a copy tc_dispatch_bum_clones made: it carries the magic
-// and is on a device the copies are cloned into, the copy device or the
+// and is on a device the copies are cloned into: the copy device, or the
 // source AC that cb[4] names (without a copy device, or one named while the
-// copy was on its way). On any other device skb->cb is not this program's
-// request: a qdisc or GRO of this node, or the stack of a veth peer, leaves
-// its own bytes there, and a copy sent on from a node, this one or another,
-// carries no magic (the encapsulation clears it before the redirect). A
-// copy in flight on the copy device while it is unnamed is not taken, and
-// the device, whose peer is down, sends it nowhere.
+// copy was on its way), for the AC's own circuit (tc_cb_names_ac). On any
+// other device skb->cb is not this program's request: a qdisc or GRO of
+// this node, or the stack of a veth peer, leaves its own bytes there, and a
+// copy sent on from a node, this one or another, carries no magic (the
+// encapsulation clears it before the redirect). Nothing but the copies
+// reaches the copy device, whose peer is down. A copy in flight on the copy
+// device while it is unnamed is not taken, and the device sends it nowhere.
 static __always_inline bool tc_cb_is_copy(const struct __sk_buff *skb)
 {
     if (skb->cb[0] != TC_CB_COPY_MAGIC)
         return false;
     if (skb->ifindex == skb->cb[4])
-        return true;
+        return tc_cb_names_ac(skb);
     __u32 key = 0;
     __u32 *dev = bpf_map_lookup_elem(&tc_bum_copy_dev_map, &key);
     return dev && *dev && skb->ifindex == *dev;
@@ -358,6 +380,20 @@ static __noinline int tc_do_single_pe_encap_red(
     struct __sk_buff *skb, __u32 cb_bd_id, __u32 cb_pe_index)
 {
     return tc_do_single_pe_encap_impl(skb, cb_bd_id, cb_pe_index, true);
+}
+
+// Whether the peer in slot index of bd_id is on the Ethernet Segment of the
+// AC {ifindex, vlan}: RFC 9252 split horizon, as tc_bum_clone_slot checks
+// it.
+static __always_inline bool tc_peer_on_ac_segment(__u32 bd_id, __u32 index, __u32 ifindex, __u32 vlan)
+{
+    struct headend_l2_key k = { .ifindex = ifindex, .vlan_id = (__u16)vlan };
+    struct headend_l2_ext_val *src = bpf_map_lookup_elem(&headend_l2_ext_map, &k);
+    if (!src || esi_is_zero(src->esi))
+        return false;
+    struct bd_peer_l2_ext_key ek = { .bd_id = (__u16)bd_id, .index = (__u16)index };
+    struct bd_peer_l2_ext_val *pe = bpf_map_lookup_elem(&bd_peer_l2_ext_map, &ek);
+    return pe && esi_equal(pe->esi, src->esi);
 }
 
 // One flood slot of tc_dispatch_bum_clones: clone the frame to the slot's
