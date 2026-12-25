@@ -44,6 +44,9 @@ func (f *evpnValueFake) DeleteFdbOwned(bd uint16, mac net.HardwareAddr, o bpf.Ow
 	return nil
 }
 func (f *evpnValueFake) ListFdb() (map[bpf.FdbKey]*bpf.FdbEntry, error) { return f.entries, nil }
+func (f *evpnValueFake) GetFdb(bd uint16, mac net.HardwareAddr) (*bpf.FdbEntry, error) {
+	return getFdbIn(f.entries, bd, mac)
+}
 func (f *evpnValueFake) ListBdPeers() (map[bpf.BdPeerKey]*bpf.HeadendEntry, error) {
 	return f.peerEntries, nil
 }

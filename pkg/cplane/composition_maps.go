@@ -25,6 +25,7 @@ type ForwardingMapOps interface {
 	CreateFdbOwned(uint16, net.HardwareAddr, *bpf.FdbEntry, bpf.OwnerTag) error
 	DeleteFdbOwned(uint16, net.HardwareAddr, bpf.OwnerTag) error
 	ListFdbOwners() (map[bpf.FdbKey]bpf.OwnerTag, error)
+	GetFdb(uint16, net.HardwareAddr) (*bpf.FdbEntry, error)
 	CreateBdPeerOwned(uint16, uint16, *bpf.HeadendEntry, [bpf.ESILen]byte, [16]byte, bool, bpf.OwnerTag) error
 	CreateBdPeerAtFreeIndexOwned(uint16, *bpf.HeadendEntry, [bpf.ESILen]byte, [16]byte, bool, bpf.OwnerTag) (uint16, error)
 	DeleteBdPeerOwned(uint16, uint16, bpf.OwnerTag) (bool, error)
@@ -480,12 +481,13 @@ func (s *compositionMaps) pruneStalePeers(
 // writeDesiredEVPN writes the declared peers and their MACs. An entry that
 // cannot be written (a MAC another owner holds, a full peer range) does not
 // stop the others: each is independent, and the joined error makes the
-// caller retry.
+// caller retry. fdbs is the FDB's owners from before the prune.
 func (s *compositionMaps) writeDesiredEVPN(
 	owner bpf.OwnerTag,
 	want map[string]peerDesired,
 	current map[string]bpf.BdPeerKey,
 	updates map[string]string,
+	fdbs map[bpf.FdbKey]bpf.OwnerTag,
 	rs *restoredEVPN,
 ) error {
 	keys := make([]string, 0, len(want))
@@ -501,16 +503,44 @@ func (s *compositionMaps) writeDesiredEVPN(
 			errs = append(errs, err)
 			continue
 		}
-		for _, mac := range p.macs {
-			entry := &bpf.FdbEntry{BdId: p.bd, PeerIndex: pk.Index, IsRemote: 1, IsStatic: 1}
+		errs = append(errs, s.writeDesiredMacs(owner, p, pk, fdbs, rs)...)
+	}
+	return errors.Join(errs...)
+}
+
+// writeDesiredMacs writes the MACs of the declared peer p at its slot pk.
+// A MAC whose FDB entry the owner already holds with exactly that value is
+// not written again: the write would change nothing. One that differs, was
+// removed or is held by nobody yet is written, so an entry changed behind
+// the owner's back is put right by the next apply, as before.
+func (s *compositionMaps) writeDesiredMacs(owner bpf.OwnerTag, p peerDesired, pk bpf.BdPeerKey, fdbs map[bpf.FdbKey]bpf.OwnerTag, rs *restoredEVPN) []error {
+	var errs []error
+	for _, mac := range p.macs {
+		entry := &bpf.FdbEntry{BdId: p.bd, PeerIndex: pk.Index, IsRemote: 1, IsStatic: 1}
+		if !s.fdbHolds(owner, p.bd, mac, entry, fdbs) {
 			if err := s.maps.CreateFdbOwned(p.bd, mac, entry, owner); err != nil {
 				errs = append(errs, fmt.Errorf("FDB entry bd %d %s: %w", p.bd, mac, err))
 				continue
 			}
-			rs.handOverFdb(p.bd, mac)
 		}
+		rs.handOverFdb(p.bd, mac)
 	}
-	return errors.Join(errs...)
+	return errs
+}
+
+// fdbHolds reports whether the FDB entry of mac in bd is owner's and is
+// entry as CreateFdbOwned writes it for a plugin (static, never seen). The
+// entry is read now: the prune may have removed it since fdbs was listed.
+// A failed read answers false, so the entry is written and a real fault is
+// reported by the write.
+func (s *compositionMaps) fdbHolds(owner bpf.OwnerTag, bd uint16, mac net.HardwareAddr, entry *bpf.FdbEntry, fdbs map[bpf.FdbKey]bpf.OwnerTag) bool {
+	var b [6]byte
+	copy(b[:], mac)
+	if fdbs[bpf.FdbKey{BdId: bd, Mac: b}] != owner {
+		return false
+	}
+	got, err := s.maps.GetFdb(bd, mac)
+	return err == nil && got != nil && *got == *entry
 }
 
 // writeDesiredPeer writes the declared peer p of identity key: at the index
@@ -607,7 +637,7 @@ func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, w
 	if !write {
 		return nil
 	}
-	return s.writeDesiredEVPN(owner, want, current, updates, rs)
+	return s.writeDesiredEVPN(owner, want, current, updates, fdbs, rs)
 }
 func (s *compositionMaps) apply(owner bpf.OwnerTag, u []uplinkDesired, e []peerDesired) error {
 	s.mu.Lock()
