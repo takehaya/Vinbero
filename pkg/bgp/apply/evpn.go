@@ -1639,9 +1639,8 @@ type esWrite struct {
 	elected bool
 	// wasElected is whether esElected held esi when the write began.
 	wasElected bool
-	// others are the RT4 member PEs that elections meanwhile counted as
-	// other PEs, against the entry they read.
-	others map[netip.Addr]struct{}
+	// members are the RT4 member PEs the elections meanwhile saw.
+	members map[netip.Addr]struct{}
 }
 
 // operatorWrite runs write, an operator's change of esi in esi_map that
@@ -1652,8 +1651,8 @@ type esWrite struct {
 // holds what write put back, and an election that ran meanwhile is run
 // again, as the put-back undid what it wrote, against the record of an
 // election from another PE's RT4 that the entry put back gives
-// (restoreESElectedLocked); with none, a failed write changes no DF. Otherwise done runs, with whether an election ran. Both
-// run under esMu.
+// (restoreESElectedLocked); with none, a failed write changes no DF.
+// Otherwise done runs, with whether an election ran. Both run under esMu.
 func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, done func(elected bool)) error {
 	a.evpn.esOpMu.Lock()
 	defer a.evpn.esOpMu.Unlock()
@@ -1683,45 +1682,41 @@ func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, done f
 }
 
 // noteESElectionLocked records that election of esi runs while an
-// operator's write of esi is in flight. Caller holds esMu.
+// operator's write of esi is in flight, and the RT4 member PEs it sees.
+// Caller holds esMu.
 func (a *Applier) noteESElectionLocked(esi [bpf.ESILen]byte) {
-	if w := a.evpn.esWriting; w != nil && w.esi == esi {
-		w.elected = true
-	}
-}
-
-// noteESOthersLocked records the other PEs an election of esi counted while
-// an operator's write of esi is in flight. Caller holds esMu.
-func (a *Applier) noteESOthersLocked(esi [bpf.ESILen]byte, others []netip.Addr) {
 	w := a.evpn.esWriting
-	if w == nil || w.esi != esi || len(others) == 0 {
+	if w == nil || w.esi != esi {
 		return
 	}
-	if w.others == nil {
-		w.others = make(map[netip.Addr]struct{}, len(others))
-	}
-	for _, p := range others {
-		w.others[p] = struct{}{}
+	w.elected = true
+	for _, p := range a.otherESMembers(esi, netip.Addr{}) {
+		if w.members == nil {
+			w.members = map[netip.Addr]struct{}{}
+		}
+		w.members[p] = struct{}{}
 	}
 }
 
-// restoreESElectedLocked brings esElected back to what it was before w,
-// a write that failed and was put back: an election meanwhile counted the
-// other PEs against the entry w wrote, and with another local_pe_src_addr
-// this PE's own address was one of them. A PE it counted that is another
-// PE for entry, the entry put back, still marks esi elected, even when its
-// RT4 is gone again. Caller holds esMu.
+// restoreESElectedLocked sets esi's record of an election from another
+// PE's RT4 to what it would be had w, a write that failed and was put back,
+// not been written: an election meanwhile counted the other PEs against
+// the entry w wrote, and with another local_pe_src_addr this PE's own
+// address was one of them, or read no entry. A mark from before w stays,
+// and a member PE an election saw meanwhile that is another PE for entry,
+// the entry put back, marks esi too, even when its RT4 is gone again.
+// Caller holds esMu.
 func (a *Applier) restoreESElectedLocked(w *esWrite, entry *bpf.EsiEntry) {
 	delete(a.evpn.esElected, w.esi)
-	if entry == nil || entry.LocalAttached == 0 {
-		return
-	}
 	if w.wasElected {
 		a.markESElected(w.esi)
 		return
 	}
+	if entry == nil || entry.LocalAttached == 0 {
+		return
+	}
 	local := netip.AddrFrom16(entry.LocalPeSrcAddr)
-	for p := range w.others {
+	for p := range w.members {
 		if p != local {
 			a.markESElected(w.esi)
 			return
@@ -1836,9 +1831,7 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 		return
 	}
 
-	others := a.otherESMembers(esi, local)
-	a.noteESOthersLocked(esi, others)
-	cands := append([]netip.Addr{local}, others...)
+	cands := append([]netip.Addr{local}, a.otherESMembers(esi, local)...)
 	slices.SortFunc(cands, func(x, y netip.Addr) int { return x.Compare(y) })
 
 	df := cands[0]
