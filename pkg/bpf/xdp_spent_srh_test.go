@@ -89,6 +89,23 @@ func TestXDPProgSIDServesTheSRHBehindASpentOne(t *testing.T) {
 		verifyDecapsulated(t, out, innerSrc, innerDst, true)
 	})
 
+	// uN keeps the spent SRH (its DA holds the rest of the list) and pops
+	// it when its shift names another local SID.
+	t.Run("uN hands over to End.DT4", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionUsid("fd00:aaaa:bbbb::/48", actionEndUn, 0, [16]byte{}, usidBlockLenBytes)
+		h.createSidFunctionWithVRF("fd00:aaaa:cccc::/48", actionEndDT4, 0)
+		da := net.ParseIP("fd00:aaaa:bbbb:cccc::")
+		pkt, err := buildEncapsulatedPacket(src, da, []net.IP{da}, 0, innerSrc, innerDst, innerTypeIPv4)
+		must(t, "build the packet", err)
+		pkt = insertSRH(t, pkt, []net.IP{da, b1}, 0)
+		ret, out := h.run(pkt)
+		if ret != XDP_REDIRECT && ret != XDP_PASS {
+			t.Fatalf("action %d, want the decapsulated packet forwarded", ret)
+		}
+		verifyDecapsulated(t, out, innerSrc, innerDst, true)
+	})
+
 	t.Run("a Routing header of another type stays", func(t *testing.T) {
 		h := newXDPTestHelper(t)
 		h.createSidFunction(x.String()+"/128", actionEnd)
