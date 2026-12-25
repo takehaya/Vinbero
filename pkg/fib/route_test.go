@@ -318,22 +318,27 @@ func TestListComplete(t *testing.T) {
 	}
 }
 
-// A route in another table that netlink cannot decode does not fail the
-// listing. An SRv6 route with an HMAC is one.
+// A route that netlink cannot decode does not fail the listing, in the main
+// table, where Vinbero's routes are, or in another. An SRv6 route with an
+// HMAC is one.
 func TestKernelInjector_ListIgnoresUndecodableRoute(t *testing.T) {
-	withTestNetns(t)
-	out, err := exec.Command("ip", "-6", "route", "add", "fd00:cafe::/64", "encap", "seg6", "mode", "encap",
-		"segs", "fd00:9::1", "hmac", "7", "dev", "fibtest0", "table", "100").CombinedOutput()
-	if err != nil {
-		t.Skipf("this host cannot add an SRv6 route with an HMAC: %v: %s", err, out)
-	}
-	inj := NewKernelInjector()
-	prefix := netip.MustParsePrefix("fd00:dead::/64")
-	if err := inj.Add(Route{Prefix: prefix, NextHops: []NextHop{{Gw: netip.MustParseAddr("fd00:f1b::2")}}}); err != nil {
-		t.Fatalf("Add: %v", err)
-	}
-	if got, err := inj.List(); err != nil || len(got) != 1 || got[0].Prefix != prefix {
-		t.Errorf("List = %v, %v; want our route", got, err)
+	for _, table := range []string{"main", "100"} {
+		t.Run(table, func(t *testing.T) {
+			withTestNetns(t)
+			out, err := exec.Command("ip", "-6", "route", "add", "fd00:cafe::/64", "encap", "seg6", "mode", "encap",
+				"segs", "fd00:9::1", "hmac", "7", "dev", "fibtest0", "table", table).CombinedOutput()
+			if err != nil {
+				t.Skipf("this host cannot add an SRv6 route with an HMAC: %v: %s", err, out)
+			}
+			inj := NewKernelInjector()
+			prefix := netip.MustParsePrefix("fd00:dead::/64")
+			if err := inj.Add(Route{Prefix: prefix, NextHops: []NextHop{{Gw: netip.MustParseAddr("fd00:f1b::2")}}}); err != nil {
+				t.Fatalf("Add: %v", err)
+			}
+			if got, err := inj.List(); err != nil || len(got) != 1 || got[0].Prefix != prefix {
+				t.Errorf("List = %v, %v; want our route", got, err)
+			}
+		})
 	}
 }
 

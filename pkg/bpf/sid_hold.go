@@ -44,6 +44,11 @@ func sidHoldable(key *LpmKeyV6) bool { return key.Prefixlen >= minHeldSidPrefixL
 // maps of the collection.
 const SidIdentMapName = "sid_function_ident_map"
 
+// sidIdentReplacingSuffix names the copy of the identity rows a resize pins
+// beside them before it renames it over them (bpffs refuses names with a
+// dot).
+const sidIdentReplacingSuffix = "_new"
+
 // sidIdentBytes bounds a stored identity (with its terminating zero).
 const sidIdentBytes = 128
 
@@ -156,8 +161,8 @@ func (m *MapOperations) replaceSidIdents(old, idents *ebpf.Map, path string, log
 	if err != nil {
 		return fail(fmt.Errorf("copy %s: %w", path, err))
 	}
-	next := path + "_new" // bpffs refuses names with a dot
-	_ = os.Remove(next)   // a pin left by a stop between the two steps below
+	next := path + sidIdentReplacingSuffix
+	_ = os.Remove(next) // a pin left by a stop between the two steps below
 	if err := idents.Pin(next); err != nil {
 		return fail(fmt.Errorf("pin %s: %w", next, err))
 	}

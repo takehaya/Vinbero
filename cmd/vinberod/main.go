@@ -178,11 +178,23 @@ func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *v
 // openCplaneStore opens the control-plane plugin store and reserves durable SID
 // identities before config locators or exporters can allocate. This also
 // protects their addresses when BGP is disabled.
-func openCplaneStore(cfg *config.Config, locatorMgr *locator.Manager, bgpEnabled bool, lg *zap.Logger) (*cplane.Store, error) {
+//
+// A store directory that does not exist and cannot be created holds no
+// plugin, so it does not stop the start: the daemon runs without a store,
+// restores nothing, and storeOff gets the reason, which the plugin RPCs
+// then answer with instead of registering plugins a restart would lose.
+// A store that exists and cannot be read stays fatal.
+func openCplaneStore(cfg *config.Config, locatorMgr *locator.Manager, bgpEnabled bool, storeOff func(error), lg *zap.Logger) (*cplane.Store, error) {
 	if !cfg.Setting.CplanePlugins.Enabled {
 		return nil, nil
 	}
 	store, err := cplane.NewStore(cfg.Setting.CplanePlugins.Path)
+	if errors.Is(err, cplane.ErrStoreNotCreated) {
+		lg.Warn("running without the control-plane plugin store: plugins cannot be registered",
+			zap.String("path", cfg.Setting.CplanePlugins.Path), zap.Error(err))
+		storeOff(err)
+		return nil, nil
+	}
 	if err != nil {
 		return nil, fmt.Errorf("open control-plane plugin store: %w", err)
 	}
@@ -829,7 +841,7 @@ func run(cliCtx *cli.Context) error {
 	// server and the BGP route applier, so locators / VRF bindings created
 	// over RPC are visible to the BGP receive path.
 	locatorMgr := locator.NewManager()
-	cplaneStore, err := openCplaneStore(cfg, locatorMgr, bgpEnabled, lg)
+	cplaneStore, err := openCplaneStore(cfg, locatorMgr, bgpEnabled, xdpPlugins.SetCplaneStoreUnavailable, lg)
 	if err != nil {
 		return err
 	}
@@ -900,6 +912,9 @@ func run(cliCtx *cli.Context) error {
 	if err := srv.StartAsync(); err != nil {
 		return fmt.Errorf("start server: %w", err)
 	}
+	// With pin_maps off, the pins an earlier run left go once the start is
+	// complete: a start that failed before here changed nothing they hold.
+	vin.RemoveStaleControlPins()
 	defer func() {
 		if err := shutdown(srv, lg); err != nil {
 			lg.Error("server shutdown error", zap.Error(err))

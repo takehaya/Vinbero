@@ -239,36 +239,6 @@ func TestReleaseUnclaimedAndPruneInactive(t *testing.T) {
 	}
 }
 
-func TestSweepStaleL2LeavesL3ForGracefulRestart(t *testing.T) {
-	e, _, base := newTestExporter(t)
-	inv := earlierRunSIDs(e, base)
-	dt2 := netip.MustParseAddr("fd00:1:1:14::")
-	dt2m := netip.MustParseAddr("fd00:1:1:15::")
-	inv.entries[dt2.String()+"/128"] = &bpf.SidFunctionEntry{Action: endpointActionDT2U}
-	inv.entries[dt2m.String()+"/128"] = &bpf.SidFunctionEntry{Action: endpointActionDT2M}
-	inv.owners[dt2.String()+"/128"] = bpf.OwnerBuiltin
-	inv.owners[dt2m.String()+"/128"] = bpf.OwnerBuiltin
-
-	installed := MarkInstalledSIDs(inv, e.locators, zap.NewNop())
-	pendingBefore := installed.Pending()
-	if pendingBefore <= 2 {
-		t.Fatalf("expected >2 stale entries (L3 + L2), got %d", pendingBefore)
-	}
-	if removed := installed.SweepStaleL2(); removed != 2 {
-		t.Fatalf("SweepStaleL2 removed %d, want 2", removed)
-	}
-	if !slices.Contains(inv.deleted, dt2.String()+"/128") || !slices.Contains(inv.deleted, dt2m.String()+"/128") || len(inv.deleted) != 2 {
-		t.Fatalf("SweepStaleL2 deleted %v, want only %s and %s", inv.deleted, dt2, dt2m)
-	}
-	if pending := installed.Pending(); pending != pendingBefore-2 {
-		t.Fatalf("SweepStaleL2 left %d pending, want %d L3 entries", pending, pendingBefore-2)
-	}
-	fn14 := uint32(0x14)
-	if _, _, err := e.locators.AllocateSID("LOC1", &fn14); err != nil {
-		t.Fatalf("swept DT2U function 0x14 still occupied: %v", err)
-	}
-}
-
 func TestRebindPreservesServiceSIDs(t *testing.T) {
 	store := &memSIDStore{}
 	locs := locator.NewManager()
@@ -458,7 +428,7 @@ func TestRetainSIDsClaimOrphanKeepsBindingWhenSiblingUsesFunctionRange(t *testin
 	}
 }
 
-func TestSweepStaleL2ReleasesParentOccupiedSlotForSavedEVPNReuse(t *testing.T) {
+func TestSweepStaleReleasesParentOccupiedSlotForSavedEVPNReuse(t *testing.T) {
 	savedSID := netip.MustParseAddr("fd00:1:1:10::")
 	locs := locator.NewManager()
 	if err := locs.Add(&locator.Locator{
@@ -490,8 +460,8 @@ func TestSweepStaleL2ReleasesParentOccupiedSlotForSavedEVPNReuse(t *testing.T) {
 
 	// MarkInstalledSIDs binds CHILD56 and calls Occupy on PARENT48.
 	installed := MarkInstalledSIDs(inv, locs, zap.NewNop())
-	if removed := installed.SweepStaleL2(); removed != 1 {
-		t.Fatalf("SweepStaleL2 removed %d, want 1", removed)
+	if removed := installed.SweepStale(); removed != 1 {
+		t.Fatalf("SweepStale removed %d, want 1", removed)
 	}
 
 	// ReserveTargets for BD on PARENT48 must succeed with the exact saved SID.
@@ -504,7 +474,7 @@ func TestSweepStaleL2ReleasesParentOccupiedSlotForSavedEVPNReuse(t *testing.T) {
 	})
 	got, ok := recs.takeReserved(serviceSIDKey{bdID: 100, action: endpointActionDT2U}, "PARENT48")
 	if !ok || got != savedSID {
-		t.Fatalf("PARENT48 failed to reserve saved EVPN SID after SweepStaleL2: ok=%v got=%v want=%v", ok, got, savedSID)
+		t.Fatalf("PARENT48 failed to reserve saved EVPN SID after SweepStale: ok=%v got=%v want=%v", ok, got, savedSID)
 	}
 }
 
