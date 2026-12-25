@@ -245,15 +245,17 @@ func (v *Vinbero) AttachDevice(name, mode string) (Device, error) {
 	a, err := v.attachLocked(name, mode)
 	if err != nil || a.Config || v.resMgr == nil {
 		// No record of its own, but the attach may have followed a rename.
+		// The device watch renames a under devMu: copy it before letting go.
+		var d Device
+		if err == nil {
+			d = a.Device
+		}
 		synced := v.stateSynced()
 		v.devMu.Unlock()
 		if serr := synced(); serr != nil {
 			v.logger.Warn("persist state after following a renamed device", zap.Error(serr))
 		}
-		if err != nil {
-			return Device{}, err
-		}
-		return a.Device, nil
+		return d, err
 	}
 	d := a.Device
 	saved := v.resMgr.AddDeviceLater(a.Name, a.Mode)
