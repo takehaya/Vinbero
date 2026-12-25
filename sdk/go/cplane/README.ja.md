@@ -297,6 +297,7 @@ BGP の replay は view を空にし、終わりの marker が来るまで、bat
 group を宣言する plugin は、replay が終わるたび (batch に BGP の終わりの marker があるとき) に `CompleteGroups` を呼びます。
 変わった group が無ければ group を渡さずに呼びます。
 呼ばないと、host は replay で宣言されなかった group を残します。
+前述のとおり、その replay で宣言できなかった group があるときは呼びません。
 ゼロ値の view は、replay の marker が届く前でも live の event を受け付けます。
 
 `Pending()` が true のときは、`Range` で望む headend の集合を計算します。

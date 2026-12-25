@@ -34,7 +34,8 @@ func NewOpaqueRouteView() *OpaqueRouteView {
 }
 
 // Replayed reports whether the latest BGP snapshot replay has completed. It
-// is false from a replay's start marker to its end marker.
+// is false before the first replay ends and from each later replay's start
+// marker to its end marker.
 func (v *OpaqueRouteView) Replayed() bool { return v.replayed }
 
 // Apply processes one EventBatch and reports whether the view changed, a BGP

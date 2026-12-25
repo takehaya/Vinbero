@@ -304,7 +304,8 @@ entries can be pruned. With `TrackPrefixes`, `Pending()` names changed prefixes
 only, so a replay that delivered no route leaves it false: a plugin that
 declares groups calls `CompleteGroups` at the end of every replay (when a batch
 holds the BGP end marker), with no groups if none changed, or the host keeps
-the groups the replay did not declare. The zero value accepts live events
+the groups the replay did not declare. As above, it does not call it when a
+group of that replay could not be declared. The zero value accepts live events
 before any replay marker arrives.
 
 When `Pending()` is true, use `Range` to compute your desired headend set. For a
