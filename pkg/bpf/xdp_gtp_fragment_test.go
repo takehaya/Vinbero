@@ -45,6 +45,10 @@ func TestXDPProgHMGtp4DFragmentsGoToTheKernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.createHeadendEntryGTP("192.0.2.0/24", srcAddr, segments, numSegments, 7)
+	// H.M.GTP4.D_TEID: a gate on 192.0.3.0/24 and the session of the TEID.
+	one, n1, _ := ParseSegments([]string{"fc00:a::1"})
+	h.createMupUplinkGate("192.0.3.0/24")
+	h.createMupUplinkSession("192.0.3.100", 0x12345678, 32, srcAddr, one, n1, MupArgsOffsetNone)
 
 	for _, c := range []struct {
 		name    string
@@ -59,27 +63,36 @@ func TestXDPProgHMGtp4DFragmentsGoToTheKernel(t *testing.T) {
 		{"middle fragment", false, true, 185, false},
 		{"last fragment", false, false, 185, false},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			pkt, err := buildGTPUv4Packet(net.ParseIP("10.0.0.1").To4(), net.ParseIP("192.0.2.100").To4(),
-				0x12345678, 9, net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4())
-			if err != nil {
-				t.Fatal(err)
-			}
-			setIPv4Fragment(pkt, ethHeaderLen, c.df, c.mf, c.offset)
-			in := append([]byte(nil), pkt...)
-			ret, out := h.run(pkt)
-			if c.convert {
-				if et := etherTypeOf(out); et != 0x86DD {
-					t.Fatalf("EtherType = %#04x, want 0x86dd (converted to SRv6), action %d", et, ret)
-				}
-				return
-			}
-			if ret != XDP_PASS {
-				t.Fatalf("got %d, want XDP_PASS", ret)
-			}
-			if !bytes.Equal(out, in) {
-				t.Errorf("the fragment was changed:\n got % x\nwant % x", out, in)
-			}
-		})
+		for _, dst := range []string{"192.0.2.100", "192.0.3.100"} {
+			t.Run(c.name+"/"+dst, func(t *testing.T) {
+				gtp4dFragmentCase(t, h, dst, c.df, c.mf, c.offset, c.convert)
+			})
+		}
+	}
+}
+
+// gtp4dFragmentCase sends a GTP-U/IPv4 packet to dst with the fragment
+// fields given: converted when convert, else passed unchanged.
+func gtp4dFragmentCase(t *testing.T, h *xdpTestHelper, dst string, df, mf bool, offset uint16, convert bool) {
+	t.Helper()
+	pkt, err := buildGTPUv4Packet(net.ParseIP("10.0.0.1").To4(), net.ParseIP(dst).To4(),
+		0x12345678, 9, net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4())
+	if err != nil {
+		t.Fatal(err)
+	}
+	setIPv4Fragment(pkt, ethHeaderLen, df, mf, offset)
+	in := append([]byte(nil), pkt...)
+	ret, out := h.run(pkt)
+	if convert {
+		if et := etherTypeOf(out); et != 0x86DD {
+			t.Fatalf("EtherType = %#04x, want 0x86dd (converted to SRv6), action %d", et, ret)
+		}
+		return
+	}
+	if ret != XDP_PASS {
+		t.Fatalf("got %d, want XDP_PASS", ret)
+	}
+	if !bytes.Equal(out, in) {
+		t.Errorf("the fragment was changed:\n got % x\nwant % x", out, in)
 	}
 }
