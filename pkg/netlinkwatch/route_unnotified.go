@@ -140,8 +140,9 @@ func (w *RouteWatcher) pruneEveryInterval(quit <-chan struct{}) {
 }
 
 // followPrunes keeps one subscription open until quit is closed, handing
-// each event to onUpdate and asking for a prune of every table, and calling
-// onSubscribed when it is not nil, each time it is subscribed. A
+// each event to onUpdate and, each time it is subscribed, calling
+// onSubscribed when it is not nil and then asking for a prune of every
+// table. A
 // subscription that ends is opened again after a wait that grows with each
 // failed attempt (netlinksub).
 func followPrunes[U any](w *RouteWatcher, quit <-chan struct{}, st *netlinksub.State, subscribe func(ch chan<- U, done <-chan struct{}) error, onUpdate func(U), onSubscribed func()) {
@@ -155,10 +156,10 @@ func followPrunes[U any](w *RouteWatcher, quit <-chan struct{}, st *netlinksub.S
 			if restored {
 				st.Restored()
 			}
-			w.kickPruneSettled(0)
 			if onSubscribed != nil {
 				onSubscribed()
 			}
+			w.kickPruneSettled(0)
 			ended := forwardUpdates(quit, updates, onUpdate)
 			close(stop)
 			go drain(updates)
@@ -219,12 +220,12 @@ func (w *RouteWatcher) onLinkUpdate(u netlink.LinkUpdate) {
 			w.noteCarrierLost(ifindex)
 			break
 		}
-		w.kickCarrierUp(ifindex)
-		if u.Flags&unix.IFF_RUNNING != 0 {
+		dormant := u.Flags&unix.IFF_RUNNING == 0
+		w.kickCarrierUp(ifindex, dormant)
+		if !dormant {
 			return
 		}
-		// Dormant: IPv4 forwards, and IPv6 marks the routes down, which
-		// heldBack waits the settle delay for as for marks it finds alone.
+		// IPv4 forwards, and IPv6 marks the routes down.
 	default:
 		return
 	}

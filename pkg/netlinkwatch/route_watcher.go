@@ -7,7 +7,6 @@ import (
 	"maps"
 	"net/netip"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/takehaya/vinbero/pkg/fib"
@@ -123,11 +122,8 @@ type RouteWatcher struct {
 	carrierUpAt                map[int]uint64
 	// marksSeen holds when routes of each family through each link with no
 	// event of a loss of carrier were first found marked down (heldBack),
-	// until the link's next event or a live next hop (noteLive). Guarded by
-	// pendingMu.
+	// until the link's next event. Guarded by pendingMu.
 	marksSeen map[linkFamily]time.Time
-	// marksSeenN is len(marksSeen), read without the lock (noteLive).
-	marksSeenN atomic.Int64
 	// settleDelay is the wait before the second prune of an event, and
 	// pruneEvery the interval of the prune of every table (0: none; tests
 	// set them before Start). settleArmed are the second prunes settleTimer
@@ -1144,9 +1140,7 @@ func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]str
 	if !ok {
 		return false
 	}
-	if downLinks(r) == nil {
-		w.noteLive(r)
-	} else {
+	if downLinks(r) != nil {
 		since := w.carrierSeq()
 		if links, state := w.heldBack(r); !w.keepsPrefix(table, prefix, state) {
 			w.noteHeld(table, gen, links, since)

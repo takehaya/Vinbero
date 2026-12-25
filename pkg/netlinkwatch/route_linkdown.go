@@ -92,7 +92,6 @@ const (
 func (w *RouteWatcher) heldBack(r *netlink.Route) ([]int, holdState) {
 	links := downLinks(r)
 	if links == nil {
-		w.noteLive(r)
 		return nil, holdNone
 	}
 	var fresh []int
@@ -110,7 +109,6 @@ func (w *RouteWatcher) heldBack(r *netlink.Route) ([]int, holdState) {
 			}
 			lost = time.Now()
 			w.marksSeen[linkFamily{l, fam}] = lost
-			w.marksSeenN.Store(int64(len(w.marksSeen)))
 			fresh = append(fresh, l)
 		}
 		if time.Since(lost) < w.settleDelay {
@@ -225,34 +223,6 @@ func (w *RouteWatcher) linksWithoutCarrier() map[int]struct{} {
 	return down
 }
 
-// noteLive forgets the marks seen (marksSeen) in r's family on the links
-// of the next hops of r that are not down: those links have carrier for
-// that family. Only a unicast route of a scope wider than host counts: the
-// kernel never marks a local route nor an IPv4 route of scope host, and
-// IPv6 marks the routes of a link that is not oper up (dormant) while IPv4
-// does not. It takes the lock only while marks are noted.
-func (w *RouteWatcher) noteLive(r *netlink.Route) {
-	if w.marksSeenN.Load() == 0 || r.Type != unix.RTN_UNICAST || r.Scope >= netlink.SCOPE_HOST {
-		return
-	}
-	live := make([]int, 0, 1+len(r.MultiPath))
-	if len(r.MultiPath) == 0 && r.Flags&nexthopDown == 0 {
-		live = append(live, r.LinkIndex)
-	}
-	for _, nh := range r.MultiPath {
-		if nh != nil && nh.Flags&nexthopDown == 0 {
-			live = append(live, nh.LinkIndex)
-		}
-	}
-	fam := routeFamily(r)
-	w.pendingMu.Lock()
-	defer w.pendingMu.Unlock()
-	for _, l := range live {
-		delete(w.marksSeen, linkFamily{l, fam})
-	}
-	w.marksSeenN.Store(int64(len(w.marksSeen)))
-}
-
 // linkFamily is a link and an address family (unix.AF_INET or AF_INET6).
 type linkFamily struct {
 	link, family int
@@ -271,7 +241,6 @@ func routeFamily(r *netlink.Route) int {
 func (w *RouteWatcher) forgetMarksLocked(link int) {
 	delete(w.marksSeen, linkFamily{link, unix.AF_INET})
 	delete(w.marksSeen, linkFamily{link, unix.AF_INET6})
-	w.marksSeenN.Store(int64(len(w.marksSeen)))
 }
 
 // carrierSeq returns the count of the carrier events that may have cleared
@@ -358,24 +327,21 @@ func (h *heldIndex) dropLink(link int) {
 }
 
 // noteCarrierLost records when ifindex was first seen without carrier (or
-// down) since it last had carrier. A time recorded while the last event
-// said it had carrier (by heldBack from stale marks, or kept over a
-// resubscription by kickHeldAll) is replaced, so it does not cut the settle
-// delay of this loss short. Nothing is recorded when there is no settle
-// delay, which would hold nothing.
+// down) since it last had carrier, which replaces the marks seen on it.
+// Nothing is recorded when there is no settle delay, which would hold
+// nothing.
 func (w *RouteWatcher) noteCarrierLost(ifindex int) {
 	if ifindex <= 0 {
 		return
 	}
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
-	_, wasUp := w.carrierUpAt[ifindex]
 	delete(w.carrierUpAt, ifindex)
 	w.forgetMarksLocked(ifindex)
 	if w.settleDelay <= 0 {
 		return
 	}
-	if _, ok := w.carrierLost[ifindex]; ok && !wasUp {
+	if _, ok := w.carrierLost[ifindex]; ok {
 		return
 	}
 	if w.carrierLost == nil {
@@ -390,11 +356,25 @@ func (w *RouteWatcher) noteCarrierLost(ifindex int) {
 // A listing under way that held a route through it reads its table again
 // (carrierBackSince); a route read marked later, from an event queued
 // before this one or before the kernel cleared the flags, is not held back
-// yet (heldBack).
-func (w *RouteWatcher) kickCarrierUp(ifindex int) {
+// yet (heldBack). A dormant link (carrier, not running) keeps the time its
+// IPv6 marks were seen, or starts it now: IPv6 marks its routes down while
+// IPv4 forwards, and another event of the link must not start the wait
+// again.
+func (w *RouteWatcher) kickCarrierUp(ifindex int, dormant bool) {
 	w.pendingMu.Lock()
 	delete(w.carrierLost, ifindex)
+	v6 := linkFamily{ifindex, unix.AF_INET6}
+	seen, ok := w.marksSeen[v6]
 	w.forgetMarksLocked(ifindex)
+	if dormant && w.settleDelay > 0 {
+		if !ok {
+			seen = time.Now()
+		}
+		if w.marksSeen == nil {
+			w.marksSeen = make(map[linkFamily]time.Time)
+		}
+		w.marksSeen[v6] = seen
+	}
 	w.carrierUpSeq++
 	if w.carrierUpAt == nil {
 		w.carrierUpAt = make(map[int]uint64)
@@ -425,7 +405,6 @@ func (w *RouteWatcher) kickHeldAll() {
 	w.carrierUpSeq++
 	w.carrierUpAll, w.carrierUpAt = w.carrierUpSeq, nil
 	w.carrierLost, w.marksSeen = nil, nil
-	w.marksSeenN.Store(0)
 	w.pendingMu.Unlock()
 	tables := map[uint32]struct{}{}
 	w.mu.RLock()

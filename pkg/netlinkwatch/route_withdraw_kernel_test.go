@@ -318,3 +318,13 @@ func TestRouteWatcherWithdrawsThePrefixesOfAPortWithoutCarrier_Kernel(t *testing
 	}
 	waitCall(t, sink, "10.33.0.0/24", true)
 }
+
+// A static default route, which the kernel sends without RTA_DST, is
+// redistributed from its route event as 0.0.0.0/0 and ::/0.
+func TestRouteWatcherRedistributesAStaticDefaultRoute_Kernel(t *testing.T) {
+	_, sink := kernelWatch(t, "rtdf0")
+	ip(t, "route", "add", "default", "dev", "rtdf0", "table", "100", "proto", "static")
+	ip(t, "-6", "route", "add", "default", "dev", "rtdf0", "table", "100", "proto", "static")
+	waitCall(t, sink, "0.0.0.0/0", true)
+	waitCall(t, sink, "::/0", true)
+}

@@ -47,6 +47,7 @@ func TestRoutesWhoseNextHopsAreAllDownAreHeldBack(t *testing.T) {
 	t.Run("events", func(t *testing.T) {
 		sink := &fakeSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		t.Cleanup(w.Stop) // no settle timer outlives the test
 		if err := w.RegisterTable(100, []string{"connected", "static"}); err != nil {
 			t.Fatal(err)
 		}
@@ -60,6 +61,7 @@ func TestRoutesWhoseNextHopsAreAllDownAreHeldBack(t *testing.T) {
 	t.Run("listing", func(t *testing.T) {
 		sink := &fakeSink{}
 		w := NewRouteWatcher(sink, zap.NewNop())
+		t.Cleanup(w.Stop) // no settle timer outlives the test
 		w.routeList = func(uint32) ([]netlink.Route, error) { return routes, nil }
 		if err := w.RegisterTable(100, []string{"connected", "static"}); err != nil {
 			t.Fatal(err)
@@ -144,6 +146,7 @@ func TestCarrierLossWithdrawsAndCarrierBackAdvertisesAgain(t *testing.T) {
 	}}
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	t.Cleanup(w.Stop) // no settle timer outlives the test
 	w.settleDelay, w.pruneEvery, w.listSpacing = 0, 0, 0
 	w.routeListFamily = table.list
 	f := startUnnotified(t, w)
@@ -186,6 +189,7 @@ func TestCarrierLossWithinTheSettleDelayWithdrawsNothing(t *testing.T) {
 	table := &carrierTable{routes: []netlink.Route{newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), oif)}}
 	sink := &lockedSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	t.Cleanup(w.Stop) // no settle timer outlives the test
 	w.settleDelay, w.pruneEvery, w.listSpacing = 300*time.Millisecond, 0, 0
 	pruneDone := make(chan struct{}, 16)
 	w.onPruneDone = func() { pruneDone <- struct{}{} }
@@ -224,6 +228,7 @@ func TestCarrierLossWithinTheSettleDelayWithdrawsNothing(t *testing.T) {
 // a deleted link drops its own.
 func TestHeldLinksFollowTheTablesAndLinks(t *testing.T) {
 	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+	t.Cleanup(w.Stop) // no settle timer outlives the test
 	w.settleDelay = 0
 	for _, table := range []uint32{100, 101} {
 		if err := w.RegisterTable(table, []string{"static"}); err != nil {
@@ -268,6 +273,7 @@ func TestARemovalListingFindingAHeldRouteBackReadsItsTableWithAdds(t *testing.T)
 	table.mark(oif, unix.RTNH_F_LINKDOWN)
 	sink := &fakeSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	t.Cleanup(w.Stop) // no settle timer outlives the test
 	w.settleDelay = 0
 	w.routeListFamily = table.list
 	if err := w.RegisterTable(100, []string{"static"}); err != nil {
@@ -308,6 +314,7 @@ func TestARemovalListingFindingAHeldRouteBackReadsItsTableWithAdds(t *testing.T)
 func TestAMarkedRouteThroughALinkWithCarrierWaitsTheSettleDelay(t *testing.T) {
 	sink := &fakeSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	t.Cleanup(w.Stop) // no settle timer outlives the test
 	w.settleDelay = 50 * time.Millisecond
 	if err := w.RegisterTable(100, []string{"static"}); err != nil {
 		t.Fatal(err)
@@ -343,6 +350,7 @@ func TestAWaitingRouteKeepsAnAdvertisedPrefixAndAddsNone(t *testing.T) {
 	}}
 	sink := &fakeSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	t.Cleanup(w.Stop) // no settle timer outlives the test
 	w.settleDelay = time.Hour
 	w.routeListFamily = table.list
 	if err := w.RegisterTable(100, []string{"static"}); err != nil {
@@ -370,6 +378,7 @@ func TestCarrierBackReadsOnlyTheTablesHeldThroughTheLink(t *testing.T) {
 	var mu sync.Mutex
 	sink := &fakeSink{}
 	w := NewRouteWatcher(sink, zap.NewNop())
+	t.Cleanup(w.Stop) // no settle timer outlives the test
 	w.settleDelay = 0
 	w.routeListFamily = func(_ int, table uint32) ([]netlink.Route, error) {
 		mu.Lock()
@@ -404,6 +413,7 @@ func TestCarrierBackReadsOnlyTheTablesHeldThroughTheLink(t *testing.T) {
 func TestAListingNotesHeldLinksAndCatchesCarrierBack(t *testing.T) {
 	newWatcher := func(t *testing.T) *RouteWatcher {
 		w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+		t.Cleanup(w.Stop) // no settle timer outlives the test
 		w.settleDelay = 0
 		if err := w.RegisterTable(100, []string{"static"}); err != nil {
 			t.Fatal(err)
@@ -450,6 +460,7 @@ func TestAListingNotesHeldLinksAndCatchesCarrierBack(t *testing.T) {
 // delay again from the first read that finds them.
 func TestALinkResubscriptionForgetsTheLossesOfCarrier(t *testing.T) {
 	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+	t.Cleanup(w.Stop) // no settle timer outlives the test
 	w.settleDelay = time.Hour
 	w.carrierLost = map[int]time.Time{10: time.Now().Add(-2 * time.Hour)}
 	w.marksSeen = map[linkFamily]time.Time{{12, unix.AF_INET}: time.Now()}
@@ -464,44 +475,6 @@ func TestALinkResubscriptionForgetsTheLossesOfCarrier(t *testing.T) {
 	}
 }
 
-// Marks seen on a link with no event are forgotten when a route through it
-// has a next hop that is not down, and only for that next hop's link; until
-// then the link counts as without carrier for the links a listing keeps.
-func TestMarksSeenAreForgottenOnALiveNextHop(t *testing.T) {
-	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
-	w.settleDelay = time.Hour
-	if err := w.RegisterTable(100, []string{"static"}); err != nil {
-		t.Fatal(err)
-	}
-	marked := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"))
-	marked.MultiPath = []*netlink.NexthopInfo{{LinkIndex: 10, Flags: unix.RTNH_F_LINKDOWN}, {LinkIndex: 11, Flags: unix.RTNH_F_LINKDOWN}}
-	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: marked})
-	if len(w.marksSeen) != 2 {
-		t.Fatalf("marks seen %v, want links 10 and 11", w.marksSeen)
-	}
-	w.held.add(10, 100)
-	w.noteListedHeld(100, tableReg{gen: w.regGen[100], family: unix.AF_UNSPEC, mode: syncAddMissing}, map[int]struct{}{}, w.carrierSeq())
-	if _, noted := w.held.byLink[10][100]; !noted {
-		t.Error("a listing forgot a link whose marks were seen")
-	}
-	oneLive := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.2.0.0/24"))
-	oneLive.MultiPath = []*netlink.NexthopInfo{{LinkIndex: 10, Flags: unix.RTNH_F_LINKDOWN}, {LinkIndex: 11}}
-	oneLive.Type = unix.RTN_UNICAST
-	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: oneLive})
-	if _, ok := w.marksSeen[linkFamily{10, unix.AF_INET}]; !ok || len(w.marksSeen) != 1 {
-		t.Errorf("marks seen %v, want only link 10", w.marksSeen)
-	}
-	live := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.3.0.0/24"), 10)
-	live.Type = unix.RTN_UNICAST
-	w.routeList = func(uint32) ([]netlink.Route, error) { return []netlink.Route{live}, nil }
-	if err := syncTable(w, 100); err != nil {
-		t.Fatal(err)
-	}
-	if len(w.marksSeen) != 0 || w.marksSeenN.Load() != 0 {
-		t.Errorf("marks seen %v after a listing of a live route", w.marksSeen)
-	}
-}
-
 // A loss of carrier after the last event said the link had carrier waits the
 // settle delay anew, even when a time is left from marks read stale or kept
 // over a resubscription; a route event held back just before carrier came
@@ -512,6 +485,7 @@ func TestTheHoldsOfALinkFollowItsLastEvent(t *testing.T) {
 	marked.Flags = unix.RTNH_F_LINKDOWN
 	newWatcher := func(t *testing.T) *RouteWatcher {
 		w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+		t.Cleanup(w.Stop) // no settle timer outlives the test
 		w.settleDelay = time.Second
 		if err := w.RegisterTable(100, []string{"static"}); err != nil {
 			t.Fatal(err)
@@ -564,57 +538,56 @@ func TestTheHoldsOfALinkFollowItsLastEvent(t *testing.T) {
 	})
 }
 
-// Neither a local route, which the kernel never marks, nor a live route of
-// the other family (IPv6 marks the routes of a dormant link, IPv4 does not)
-// forgets the marks seen on a link, so its marked routes are held back once
-// the settle delay has passed.
-func TestMarksSeenStayForALocalRouteOrTheOtherFamily(t *testing.T) {
+// Marks seen on a link with no event of a loss of carrier stay until the
+// link's next event, so routes that the kernel never marks (a local route,
+// an IPv4 route of scope host, a new IPv6 route on a dormant link) cannot
+// start the wait again. A dormant link (carrier, not running) has its
+// tables pruned and starts the wait of its IPv6 routes, and keeps it over
+// its next events, while its IPv4 marks are forgotten.
+func TestMarksSeenStayUntilTheLinksNextEvent(t *testing.T) {
 	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+	t.Cleanup(w.Stop) // no settle timer outlives the test
 	w.settleDelay = 20 * time.Millisecond
-	if err := w.RegisterTable(100, []string{"connected"}); err != nil {
+	if err := w.RegisterTable(100, []string{"connected", "static"}); err != nil {
 		t.Fatal(err)
 	}
-	marked := newRouteWithOif(100, unix.RTPROT_KERNEL, mustIPNet(t, "2001:db8:1::/64"), 10)
+	marked := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "2001:db8:1::/64"), 10)
 	marked.Flags = unix.RTNH_F_LINKDOWN
 	if _, st := w.heldBack(&marked); st != holdWaiting {
 		t.Fatalf("marks first seen: state %d, want waiting", st)
 	}
-	local := newRouteWithOif(100, unix.RTPROT_KERNEL, mustIPNet(t, "2001:db8:1::1/128"), 10)
-	local.Type = unix.RTN_LOCAL
-	v4 := newRouteWithOif(100, unix.RTPROT_KERNEL, mustIPNet(t, "10.1.0.0/24"), 10)
-	v4.Type = unix.RTN_UNICAST
-	for _, r := range []netlink.Route{local, v4} {
-		w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: r})
-	}
+	live := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "2001:db8:2::/64"), 10)
+	live.Type = unix.RTN_UNICAST
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: live})
 	time.Sleep(2 * w.settleDelay)
 	if _, st := w.heldBack(&marked); st != holdHeld {
 		t.Errorf("a marked route a settle delay later: state %d, want held", st)
 	}
-}
 
-// Neither does an IPv4 route of scope host, which the kernel never marks;
-// and a dormant link (carrier, not running) has its tables pruned, as IPv6
-// marks its routes down.
-func TestMarksSeenStayForAHostRouteAndADormantLinkIsPruned(t *testing.T) {
-	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
-	w.settleDelay = time.Hour
-	marked := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.10.0.0/24"), 10)
-	marked.Flags = unix.RTNH_F_LINKDOWN
-	w.heldBack(&marked)
-	host := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.9.0.0/24"), 10)
-	host.Type, host.Scope = unix.RTN_UNICAST, netlink.SCOPE_HOST
-	w.noteLive(&host)
-	if len(w.marksSeen) != 1 {
-		t.Errorf("a host route forgot the marks seen: %v", w.marksSeen)
-	}
 	w.takePending()
 	dormant := carrierEvent(11, true)
 	dormant.Flags &^= unix.IFF_RUNNING
+	w.marksSeen[linkFamily{11, unix.AF_INET}] = time.Now()
 	w.onLinkUpdate(dormant)
 	if _, ok := w.takePending().links[11]; !ok {
 		t.Error("a dormant link was not pruned")
 	}
 	if _, lost := w.carrierLost[11]; lost {
 		t.Error("a dormant link was taken to lose carrier")
+	}
+	if _, ok := w.marksSeen[linkFamily{11, unix.AF_INET}]; ok {
+		t.Error("a dormant link kept its IPv4 marks")
+	}
+	first, ok := w.marksSeen[linkFamily{11, unix.AF_INET6}]
+	if !ok {
+		t.Fatal("a dormant link did not start the wait of its IPv6 routes")
+	}
+	w.onLinkUpdate(dormant)
+	if again := w.marksSeen[linkFamily{11, unix.AF_INET6}]; !again.Equal(first) {
+		t.Error("another event of a dormant link started its IPv6 wait again")
+	}
+	w.onLinkUpdate(carrierEvent(11, true))
+	if _, ok := w.marksSeen[linkFamily{11, unix.AF_INET6}]; ok {
+		t.Errorf("a running link kept marks: %v", w.marksSeen)
 	}
 }
