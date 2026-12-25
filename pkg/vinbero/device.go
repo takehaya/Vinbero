@@ -273,7 +273,7 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 	a.RxVlan, turned = v.applyRxVlanLocked(name, ifindex, rxVlanNew)
 	if err := v.openLinks(a, flags); err != nil {
 		if len(turned) > 0 {
-			v.restoreRxVlanLocked(name, ifindex, turned)
+			v.undoRxVlanLocked(name, ifindex, turned)
 		}
 		return nil, err
 	}
@@ -513,7 +513,7 @@ func (v *Vinbero) detachLocked(name string) (closeErr error, saved func() error,
 	var rawErr error
 	closeErr, rawErr = v.closeLinks(a)
 	v.markNativeIngressLocked(a, false)
-	v.restoreRxVlanLocked(name, a.Ifindex, nil)
+	v.restoreRxVlanLocked(name, a.Ifindex)
 	delete(v.attached, name)
 	if rawErr != nil {
 		v.markUncertainAttachLocked(name, uint32(a.Ifindex))
@@ -670,7 +670,7 @@ func (v *Vinbero) dropLocked(a *deviceAttachment, why string) {
 		v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
 	}
 	v.markNativeIngressLocked(a, false)
-	v.restoreRxVlanLocked(a.Name, a.Ifindex, nil)
+	v.restoreRxVlanLocked(a.Name, a.Ifindex)
 	delete(v.attached, a.Name)
 	v.logger.Info("Dropped stale device", zap.String("device", a.Name), zap.String("reason", why))
 }
@@ -895,7 +895,7 @@ func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
 	}
 	if err != nil {
 		v.markNativeIngressLocked(a, false)
-		v.restoreRxVlanLocked(a.Name, a.Ifindex, nil)
+		v.restoreRxVlanLocked(a.Name, a.Ifindex)
 		delete(v.attached, a.Name)
 		if closeErr != nil {
 			v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))

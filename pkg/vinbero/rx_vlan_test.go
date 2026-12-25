@@ -867,3 +867,89 @@ func TestRxVlan_RestoreLogNamesTheFeatures(t *testing.T) {
 		t.Errorf("features = %v", got)
 	}
 }
+
+// An attach that fails on a device with another tool's XDP program turns
+// back on what it turned off: no XDP link of vinberod's is left there.
+func TestRxVlan_FailedAttachBesideAnotherXDPProgramRestores(t *testing.T) {
+	ops := newFakeLinkOps("eth1")
+	ops.xdpErr = unix.EBUSY
+	v := newTestVinbero(t, ops, "")
+	nic := nicOn()
+	nic.xdp = true
+	withRxVlan(v, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	if _, err := v.AttachDevice("eth1", ""); err == nil {
+		t.Fatal("AttachDevice with a failing XDP attach: want an error")
+	}
+	if !nic.on[featRxVlanCtag] || !nic.on[featRxVlanStag] || len(v.rxBook.Devices) != 0 {
+		t.Errorf("after the failed attach: on %v, records %v", nic.on, v.rxBook.Devices)
+	}
+}
+
+// A record a crash left for another device on the ifindex is not taken
+// over by the device attached there now: its detach turns back on only
+// what was turned off on it.
+func TestRxVlan_AttachDoesNotAdoptAnotherDevicesRecord(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	stale := `{"boot_id":"` + bootID() + `","devices":[{"ifindex":10,"id":"nic-a","name":"eth1","features":["rx-vlan-hw-parse"]}]}`
+	if err := os.WriteFile(statePath+rxVlanSuffix, []byte(stale), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, statePath)
+	nicB := &fakeNIC{on: map[string]bool{featRxVlanStag: true}, fixed: map[string]bool{}, id: "nic-b"}
+	rx := &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nicB}}
+	withRxVlan(v, rx, nil)
+	if _, err := v.AttachDevice("eth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.DetachDevice("eth1"); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"10 rx-vlan-stag-hw-parse off", "10 rx-vlan-stag-hw-parse on"}
+	if !slices.Equal(rx.sets, want) || nicB.on[featRxVlanCtag] {
+		t.Errorf("sets = %v, on %v; want %v", rx.sets, nicB.on, want)
+	}
+}
+
+// A restore that keeps waiting logs its reason once, not on every sweep.
+func TestRxVlan_WaitingRestoreLogsOnce(t *testing.T) {
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, "")
+	nic := nicOn()
+	core, logs := observer.New(zap.InfoLevel)
+	withRxVlan(v, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, core)
+	if _, err := v.AttachDevice("eth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	nic.xdp = true
+	if err := v.DetachDevice("eth1"); err != nil {
+		t.Fatal(err)
+	}
+	v.recheckAllRxVlan()
+	v.recheckAllRxVlan()
+	if n := logs.FilterMessageSnippet("still on the device").Len(); n != 1 {
+		t.Errorf("logged %d times, want once", n)
+	}
+}
+
+// A device that could not be turned off at attach and is later turned off
+// by a recheck is not reported as turned on by someone.
+func TestRxVlan_LaterTurnOffIsNotReportedAsTurnedOn(t *testing.T) {
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, "")
+	nic := nicOn()
+	nic.setErr = unix.EPERM
+	core, logs := observer.New(zap.WarnLevel)
+	withRxVlan(v, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, core)
+	if _, err := v.AttachDevice("eth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	nic.setErr = nil
+	v.recheckAllRxVlan()
+	if nic.anyOn() || device(t, v, "eth1").RxVlan != RxVlanTurnedOff {
+		t.Fatalf("after the recheck: on %v, state %v", nic.on, device(t, v, "eth1").RxVlan)
+	}
+	if n := logs.FilterMessageSnippet("was turned on").Len(); n != 0 {
+		t.Errorf("warnings = %v", logs.All())
+	}
+}

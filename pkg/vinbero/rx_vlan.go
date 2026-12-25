@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 // RxVlanOffload is what the RX VLAN offload of an attached device means for
@@ -62,6 +63,7 @@ type rxVlanRecord struct {
 	ID       string   `json:"id,omitempty"`
 	Name     string   `json:"name"`
 	Features []string `json:"features"`
+	note     string   // the reason last logged for keeping it
 }
 
 // rxVlanBook is what vinberod turned off, kept in a file beside the state
@@ -184,7 +186,12 @@ func (b *rxVlanBook) add(ifindex int, id, name string, names []string) {
 		i = len(b.Devices) - 1
 	}
 	b.Devices[i].Name = name
-	if id != "" {
+	// A record of another device on the ifindex (one a crash left) names
+	// nothing turned off on this one.
+	if id != "" && b.Devices[i].ID != id {
+		if b.Devices[i].ID != "" {
+			b.Devices[i].Features = nil
+		}
 		b.Devices[i].ID = id
 	}
 	for _, n := range names {
@@ -367,10 +374,14 @@ func (v *Vinbero) turnOffRxVlanLocked(name string, ifindex int, r rxVlanReading,
 	if len(turned) == 0 {
 		return after, nil, nil
 	}
-	if prev != rxVlanNew {
+	switch prev {
+	case RxVlanOff, RxVlanTurnedOff:
 		v.logger.Warn("The RX VLAN offload of an attached device was turned on; turned it off again so XDP sees the VLAN tag",
 			zap.String("device", name), zap.Strings("features", turned))
-	} else {
+	case RxVlanOn, RxVlanUnknown:
+		v.logger.Info("Turned off the RX VLAN offload of an attached device that could not be turned off before, so XDP sees the VLAN tag",
+			zap.String("device", name), zap.Strings("features", turned))
+	default:
 		v.logger.Info("Turned off the RX VLAN offload of the device so XDP sees the VLAN tag; it is turned back on when the device leaves the data plane",
 			zap.String("device", name), zap.Strings("features", turned))
 	}
@@ -378,18 +389,32 @@ func (v *Vinbero) turnOffRxVlanLocked(name string, ifindex int, r rxVlanReading,
 }
 
 // restoreRxVlanLocked turns back on what vinberod turned off on a device
-// that left the data plane (only, or every recorded feature when only is
-// nil), and then forgets it. The request sets what the device wants, as
-// the operator's ethtool -K does; a driver that keeps a wanted feature off
-// while another is on (ice) turns it on by itself when it can. The record
-// goes without a change when the ifindex no longer holds the device: the
-// interface is gone, or another one took the ifindex (not a driver's
-// device, or another device or network namespace than the record's). It
-// stays while an XDP program is still on the device (a link whose detach
-// failed, or one a graceful restart left), and when the lookup or the
-// change fails: a later sweep, detach or start tries again. Caller holds
-// v.devMu.
-func (v *Vinbero) restoreRxVlanLocked(name string, ifindex int, only []string) {
+// that left the data plane, and then forgets it. The request sets what the
+// device wants, as the operator's ethtool -K does; a driver that keeps a
+// wanted feature off while another is on (ice) turns it on by itself when
+// it can. The record goes without a change when the ifindex no longer holds
+// the device: the interface is gone, or another one took the ifindex (not
+// a driver's device, or another device or network namespace than the
+// record's). It stays while an XDP program is still on the device (a link
+// whose detach failed, or one a graceful restart left), and when the
+// lookup or the change fails: a later sweep, detach or start tries again,
+// logging only when the reason changes. Caller holds v.devMu.
+func (v *Vinbero) restoreRxVlanLocked(name string, ifindex int) {
+	v.turnBackOnRxVlanLocked(name, ifindex, nil, false)
+}
+
+// undoRxVlanLocked turns back on the features turned that an attach that
+// failed turned off, as restoreRxVlanLocked does but whatever XDP program
+// is on the device: a failed attach leaves no XDP link of its own, so a
+// program there now (another tool's, or one an earlier process left) ran
+// with the offload as it was before. Caller holds v.devMu.
+func (v *Vinbero) undoRxVlanLocked(name string, ifindex int, turned []string) {
+	v.turnBackOnRxVlanLocked(name, ifindex, turned, true)
+}
+
+// turnBackOnRxVlanLocked is restoreRxVlanLocked of only (every recorded
+// feature when nil), with the XDP check unless undo. Caller holds v.devMu.
+func (v *Vinbero) turnBackOnRxVlanLocked(name string, ifindex int, only []string, undo bool) {
 	book := v.rxVlanBookLocked()
 	i := book.find(ifindex)
 	if i < 0 {
@@ -407,27 +432,40 @@ func (v *Vinbero) restoreRxVlanLocked(name string, ifindex int, only []string) {
 	l, err := ops.link(ifindex)
 	switch {
 	case err != nil:
-		v.logger.Warn("looking up a device to turn its RX VLAN offload back on; trying again later",
+		v.noteRxVlanLocked(ifindex, zap.WarnLevel, "looking up a device to turn its RX VLAN offload back on; trying again later",
 			zap.String("device", name), zap.Error(err))
 		return
 	case l.gone || !l.driver || (rec.ID != "" && l.id != rec.ID):
 		book.drop(ifindex, names)
 		v.saveRxVlanLocked()
 		return
-	case l.xdp:
-		v.logger.Info("an XDP program is still on the device; its RX VLAN offload stays off until it is detached",
+	case l.xdp && !undo:
+		v.noteRxVlanLocked(ifindex, zap.InfoLevel, "an XDP program is still on the device; its RX VLAN offload stays off until it is detached",
 			zap.String("device", name), zap.Strings("features", names))
 		return
 	}
 	if err := ops.set(ifindex, names, true); err != nil {
-		v.logger.Warn("turning the RX VLAN offload of a detached device back on; trying again later", zap.String("device", name),
-			zap.Strings("features", names), zap.Error(err))
+		v.noteRxVlanLocked(ifindex, zap.WarnLevel, "turning the RX VLAN offload of a detached device back on; trying again later",
+			zap.String("device", name), zap.Strings("features", names), zap.Error(err))
 		return
 	}
 	book.drop(ifindex, names)
 	v.saveRxVlanLocked()
 	v.logger.Info("Turned the RX VLAN offload of a detached device back on", zap.String("device", name),
 		zap.Strings("features", names))
+}
+
+// noteRxVlanLocked logs why the record of the device stays, unless that is
+// what was logged last for it. Caller holds v.devMu.
+func (v *Vinbero) noteRxVlanLocked(ifindex int, lvl zapcore.Level, msg string, fields ...zap.Field) {
+	b := v.rxVlanBookLocked()
+	if i := b.find(ifindex); i >= 0 {
+		if b.Devices[i].note == msg {
+			return
+		}
+		b.Devices[i].note = msg
+	}
+	v.logger.Log(lvl, msg, fields...)
 }
 
 // restoreUnattachedRxVlanLocked turns back on what vinberod turned off on
@@ -446,7 +484,7 @@ func (v *Vinbero) restoreUnattachedRxVlanLocked() {
 	}
 	for _, r := range records {
 		if !attached[r.Ifindex] {
-			v.restoreRxVlanLocked(r.Name, r.Ifindex, nil)
+			v.restoreRxVlanLocked(r.Name, r.Ifindex)
 		}
 	}
 }
