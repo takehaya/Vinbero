@@ -349,7 +349,11 @@ entry と値が変わった entry を書き、無くなった entry を消し、
 触りません。owner map の全走査もしません。宣言は全量のままなので、plugin
 から見た結果は全量の apply と同じです。headend v4/v6 の宣言と composition の
 headend が対象です。composition の MUP uplink と EVPN の service map は別の
-apply で、この記録は使いません。
+apply で、この記録は使いません。これらの apply は毎回 map から owner の entry
+を読みます。宣言どおりの値をすでに持つ MAC の FDB entry は書き直さず、endpoint
+の gate は、その後ろの uplink がいくつあっても 1 回の apply で 1 回だけ書きます。
+uplink と peer は毎回書き直します。そのため、owner の知らないところで map の
+entry が変わっても、map まで進む次の apply で元に戻ります。
 
 composition は、宣言 (revision を除く) が前回 apply に成功したものと byte
 単位で同じで、そこから導いた値も同じなら、composition としての正規化と検査

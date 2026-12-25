@@ -359,7 +359,11 @@ and leaves identical entries untouched. It does not scan the whole owner map eit
 declaration is still the full set, so from the plugin's side the result is the same as a
 full apply. This covers headend v4/v6 declarations and the composition headend. The
 composition's MUP uplink and EVPN service map are separate applies and do not use this
-record.
+record. They read the owner's entries from the maps on every apply. A MAC whose FDB entry
+already holds the declared value is not written again, and an endpoint gate is written once
+per apply however many uplinks it fronts; uplinks and peers are written again each time. So an
+entry changed in a map behind the owner's back is put right by the next apply that reaches the
+maps.
 
 For a composition, if the declaration (excluding the revision) is byte-for-byte identical
 to the last successfully applied one and the values derived from it are also the same, only
