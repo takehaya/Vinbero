@@ -483,7 +483,24 @@ func (s *Session) lookupPeerGroupCopy(name string) (*bgp.PeerGroupConfig, bool) 
 // For an unnumbered peer whose interface is down or has no IPv6 link-local
 // neighbor yet, AddPeer queues the peer as pending and retries in the
 // background so boot and operator workflows are not blocked by a down link.
+// An unnumbered peer whose interface has more than one link-local neighbor
+// is refused: GoBGP supports only point-to-point links.
 func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
+	return s.addPeer(ctx, p, false)
+}
+
+// AddBootPeer is AddPeer for a neighbor vinberod restores when it starts,
+// from the configuration or the state file. It also queues as pending an
+// unnumbered peer whose interface has more than one link-local neighbor
+// (isUnnumberedNeighborAmbiguousErr), with the reason in its status, so that
+// the neighbour table of one link does not keep the daemon from starting. A
+// configuration that is wrong without looking at the neighbour table still
+// fails as with AddPeer.
+func (s *Session) AddBootPeer(ctx context.Context, p bgp.PeerConfig) error {
+	return s.addPeer(ctx, p, true)
+}
+
+func (s *Session) addPeer(ctx context.Context, p bgp.PeerConfig, queueAmbiguous bool) error {
 	s.adminMu.Lock()
 	defer s.adminMu.Unlock()
 	srv := s.bgpServer()
@@ -520,7 +537,7 @@ func (s *Session) AddPeer(ctx context.Context, p bgp.PeerConfig) error {
 		}
 		return addUnnumberedPeerWithPrime(ctx, srv, peer, p.NeighborInterface)
 	}); err != nil {
-		if !numbered && isUnnumberedPendingErr(err) {
+		if !numbered && (isUnnumberedPendingErr(err) || queueAmbiguous && isUnnumberedNeighborAmbiguousErr(err)) {
 			s.queuePendingUnnumbered(key, p, err)
 			return nil
 		}
@@ -569,7 +586,7 @@ func (s *Session) queuePendingUnnumbered(iface string, p bgp.PeerConfig, cause e
 	s.dynMu.Unlock()
 	s.setPeerDescription(iface, p.Description)
 	s.wakePendingUnnumbered()
-	s.logger.Warn("BGP unnumbered peer neighbor not yet discovered; queued for retry",
+	s.logger.Warn("BGP unnumbered peer neighbor not determined; queued for retry",
 		zap.String("neighbor_interface", iface),
 		zap.String("peer_group", p.PeerGroup),
 		zap.Error(cause),

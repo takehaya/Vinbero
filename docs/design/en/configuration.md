@@ -351,6 +351,17 @@ The default of 64 MiB corresponds to the memory this controller needs for 8,192 
 
 The Hold Time is the smaller of the values the two ends offer in OPEN. On a session where the peer offered 0, KEEPALIVEs are not sent periodically. When the peer offers a shorter Hold Time, KEEPALIVEs are sent at one third of it, regardless of `keepalive_sec`. If you shorten only `hold_time_sec`, an omitted `keepalive_sec` also becomes one third of it, truncated to whole seconds, so `hold_time_sec: 5` gives 1 second. Earlier versions set an omitted `keepalive_sec` to 30 seconds and did not check ranges. As a result, a session with only `hold_time_sec: 9` written, where the peer offered a longer Hold Time, was torn down by the peer when UPDATEs paused for 9 seconds, and a `hold_time_sec` above 65535 was truncated in OPEN. From this version on, out-of-range values and a `keepalive_sec` equal to or greater than `hold_time_sec` stop loading.
 
+### `bgp.peers[].neighbor_interface`
+
+A peer with `neighbor_interface` instead of `neighbor` (an unnumbered peer) peers with the IPv6 link-local neighbour on that interface. The peer's address comes from the Linux neighbour table, so this works only on the point-to-point links GoBGP supports.
+
+A peer whose neighbor cannot be determined does not stop the start: it waits as pending and is added once its neighbor is known. This is the case when:
+
+- the interface is missing or down, or has no link-local address or neighbour entry yet;
+- the interface has two or more link-local neighbour entries that are not FAILED. This happens when the peer is replaced while vinberod is stopped and the old entry stays STALE, or when the peer uses two link-local addresses. `ip -6 neigh flush dev <interface>` removes the old entry.
+
+Once vinberod is running, `vinbero bgp peer add` (PeerAdd) refuses a peer whose interface has two or more link-local neighbour entries, and the peer is not added. A configuration that is wrong without looking at the neighbour table (an MD5 secret that cannot be read, a peer group that does not exist) still stops the start, as before.
+
 ### `bgp.vrf_bindings[]`
 
 Creates the bindings between VRFs and route targets before the BGP sessions start receiving routes. A VRF has one binding. A VRF that uses several families, such as vpnv4 and evpn, lists them all under `families` in a single entry. A configuration with an entry whose `vrf_name` is empty, or with two entries for the same `vrf_name`, stops loading even when BGP is not enabled. This is because the second entry for a VRF would replace the first, and the first entry's route targets would be lost without a warning.

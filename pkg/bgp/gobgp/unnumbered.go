@@ -26,6 +26,7 @@ const (
 	noLinkLocalNeighMsg            = "no ipv6 link-local neighbor found"
 	noLinkLocalAddrMsg             = "no ipv6 link local address"
 	noSuchInterfaceMsg             = "no such network interface"
+	multipleLinkLocalNeighMsg      = "link-local neighbors. only support p2p link"
 )
 
 var unnumberedAddBackoffs = [...]time.Duration{
@@ -71,6 +72,19 @@ func isUnnumberedPendingErr(err error) bool {
 	return strings.Contains(msg, noLinkLocalNeighMsg) ||
 		strings.Contains(msg, noLinkLocalAddrMsg) ||
 		strings.Contains(msg, noSuchInterfaceMsg)
+}
+
+// isUnnumberedNeighborAmbiguousErr reports GoBGP's answer for an interface
+// whose neighbour table holds more than one IPv6 link-local entry that is not
+// FAILED ("found 2 link-local neighbors. only support p2p link"). Like the
+// answers isUnnumberedPendingErr matches, it comes from the kernel's neighbour
+// table at the moment of the lookup, not from the configuration: on a
+// point-to-point link a STALE entry of a peer replaced while vinberod was
+// stopped, or a peer with two link-local addresses, gives it, and it goes away
+// when the extra entry does. PeerAdd still refuses such a peer (AddPeer); a
+// peer restored at start is queued as pending instead (AddBootPeer).
+func isUnnumberedNeighborAmbiguousErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), multipleLinkLocalNeighMsg)
 }
 
 func isInterfaceUp(ifname string) bool {
