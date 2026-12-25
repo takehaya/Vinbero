@@ -366,32 +366,33 @@ func TestXDPBumLearningEvents(t *testing.T) {
 }
 
 // TestXDPBumReportsMACHeldByAnEntry: in an xdp-mode BD, a frame from a
-// local port whose source MAC has an entry the learner may not replace is
-// reported as FDB_EVENT_REMOTE_HELD, once per second per MAC, and the entry
-// stays for the control plane to replace.
+// local port whose source MAC has a remote entry the learner may not
+// replace is reported as FDB_EVENT_REMOTE_HELD, once per second per MAC,
+// and the entry stays for the control plane to replace. Not for a static
+// local entry, nor for a remote one learned from the core when the port is
+// on a segment.
 func TestXDPBumReportsMACHeldByAnEntry(t *testing.T) {
 	src := net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x01} // newTestEthernet's source
 	esi := [ESILen]byte{0, 0xaa, 1}
 	for _, tc := range []struct {
 		name     string
 		entry    FdbEntry
-		attached bool // esi is a segment this PE attaches
+		acOnES   bool // the frame's port is on a segment
 		want     bool
 	}{
 		{name: "a route's remote entry", entry: FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3}, want: true},
+		{name: "a route's remote entry, port on a segment", entry: FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, Esi: esi}, acOnES: true, want: true},
 		{name: "a remote entry learned from the core", entry: FdbEntry{IsRemote: 1, PeerIndex: 3, LastSeen: 1}, want: true},
-		{name: "a static entry on another port", entry: FdbEntry{Oif: 9, IsStatic: 1}, want: true},
-		{name: "a route's entry on a segment of another PE", entry: FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, Esi: esi}, want: true},
+		{name: "a remote entry learned from the core, port on a segment", entry: FdbEntry{IsRemote: 1, PeerIndex: 3, LastSeen: 1}, acOnES: true},
+		{name: "a static entry on another port", entry: FdbEntry{Oif: 9, IsStatic: 1}},
 		{name: "a static entry on this port", entry: FdbEntry{Oif: 1, IsStatic: 1}},
-		{name: "a route's entry on a segment this PE attaches", entry: FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, Esi: esi}, attached: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newXDPBumHelper(t)
 			h.bumAC(1)
 			installFloodDevmaps(t, h.objs)
-			if tc.attached {
-				local, _ := ParseIPv6("fc00::1")
-				must(t, "CreateEsi", h.mapOps.CreateEsi(esi, NewEsiEntry(EsiConfig{LocalAttached: true, LocalPeSrcAddr: local})))
+			if tc.acOnES {
+				must(t, "AC on the segment", h.objs.HeadendL2ExtMap.Put(buildHeadendL2Key(1, 100), &BpfHeadendL2ExtVal{Esi: esi}))
 			}
 			key := buildFdbKey(bumTestBD, src)
 			tc.entry.BdId = bumTestBD

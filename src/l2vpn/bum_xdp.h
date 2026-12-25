@@ -131,10 +131,10 @@ struct {
 // events as the input of EVPN RT2 auto-advertise.
 #define FDB_EVENT_ADD  1
 #define FDB_EVENT_MOVE 2
-// A frame from a local port whose source MAC has an entry the learner may
-// not replace: a route's or another static one, or a remote one learned
-// from the core. The host may have moved here (RFC 7432 section 15): the
-// control plane decides whether the MAC becomes local (pkg/netlinkwatch).
+// A frame from a local port whose source MAC has a remote entry the learner
+// may not replace: a route's, or one learned from the core. The host may
+// have moved here (RFC 7432 section 15): the control plane decides whether
+// the MAC becomes local (pkg/netlinkwatch).
 #define FDB_EVENT_REMOTE_HELD 3
 
 struct fdb_event {
