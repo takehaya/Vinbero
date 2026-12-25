@@ -292,6 +292,15 @@ type evpnTable struct {
 	// each RT4 and by ReelectDF. Only their members are written to
 	// esi_peer_map: the data plane consults no other.
 	esLocal map[[bpf.ESILen]byte]struct{}
+	// esHeld holds the attached ESIs whose DF and members are kept as an
+	// earlier run left them until the first End-of-RIB for EVPN or the
+	// restart sweep, each with the candidates that run left: its DF and
+	// its members (KeepEarlierDF). Guarded by esMu.
+	esHeld map[[bpf.ESILen]byte]*heldES
+	// esPeersUnlisted records that KeepEarlierDF could not list the
+	// members the earlier run left in esi_peer_map; the end of the hold
+	// lists them again. Guarded by esMu.
+	esPeersUnlisted bool
 	// esRefusedForeign records that an RT4 of a segment this PE does not
 	// attach was refused at a limit, and esRefusedLocal the attached
 	// segments that refused one at their own. Neither RT4 is kept: an EVPN
@@ -1631,6 +1640,9 @@ func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, pk evpnPeerKey) {
 // longer attached has its members taken out of esi_peer_map. When an RT4 was refused at a limit while the
 // ESI was not attached, the first read that sees it attached asks for an EVPN
 // replay, which takes it in.
+//
+// The operator wrote the segment, so it is no longer held as an earlier run
+// left it (KeepEarlierDF).
 func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
@@ -1641,6 +1653,19 @@ func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 func (a *Applier) reelectDFLocked(esi [bpf.ESILen]byte) {
 	// The operator wrote the segment: its DF holds again until another
 	// PE's RT4 is there to elect from.
+	delete(a.evpn.esElected, esi)
+	a.endHoldLocked(esi)
+	entry := a.syncESAttachmentLocked(esi)
+	a.electDF(esi, entry)
+}
+
+// ElectRestoredDF does what ReelectDF does for a segment restored from the
+// state file at start, and keeps the hold of KeepEarlierDF.
+func (a *Applier) ElectRestoredDF(esi [bpf.ESILen]byte) {
+	a.evpn.esMu.Lock()
+	defer a.evpn.esMu.Unlock()
+	// The start wrote the segment from the state file: its DF holds again
+	// until another PE's RT4 is there to elect from, as after es create.
 	delete(a.evpn.esElected, esi)
 	entry := a.syncESAttachmentLocked(esi)
 	a.electDF(esi, entry)
@@ -1755,6 +1780,10 @@ func (a *Applier) WriteOperatorES(esi [bpf.ESILen]byte, write func() error) erro
 // run again. When write fails, election goes on as before.
 func (a *Applier) WriteOperatorDF(esi [bpf.ESILen]byte, write func() error) error {
 	return a.operatorWrite(esi, write, func(elected bool) {
+		// The operator's DF is not to be overridden by the earlier run's.
+		if a.endHoldLocked(esi) {
+			a.syncESPeers()
+		}
 		e, err := a.fdbBd.GetEsi(esi)
 		if err != nil {
 			e = nil
@@ -1850,10 +1879,16 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 
 	df := cands[0]
 	msg, warn := "EVPN DF elected", false
-	if op, ok := a.keptOperatorDF(esi, len(cands)); ok {
+	op, opKept := a.keptOperatorDF(esi, len(cands))
+	// Until the hold ends, what the earlier run left counts with the RT4s
+	// received (KeepEarlierDF); the operator's DF stands where the earlier
+	// run had it in force.
+	if opKept && a.keepsOperatorDFLocked(esi, op) {
 		df, msg = netip.AddrFrom16(op), "EVPN DF kept as the operator set it: no RT4 of another PE"
 		// That PE may be down: then no PE of the segment forwards BUM to it.
 		warn = df != local
+	} else if held, ok := a.heldDFLocked(esi, cands); ok {
+		df, msg = held, "EVPN DF elected with the earlier run's candidates until the first End-of-RIB for EVPN"
 	}
 	if err := a.writeDF(esi, df.As16()); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {

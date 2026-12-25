@@ -42,6 +42,7 @@ func TestRemoveControlPins(t *testing.T) {
 	for _, name := range pinnedControlMaps {
 		ours = append(ours, name, name+migratingPinSuffix)
 	}
+	ours = append(ours, pinnedRebuiltMaps...)
 	others := []string{"links", "some_other_map"}
 	for _, name := range append(append([]string{}, ours...), others...) {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
