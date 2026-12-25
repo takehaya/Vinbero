@@ -9,7 +9,7 @@
 #   3. data plane both directions: ce-mh <-> ce-remote over SRv6 EVPN;
 #   4. once every PE floods to the other two PEs' End.DT2M SIDs (RT3), BUM
 #      reaches ce-mh exactly once -- the DF forwards, the non-DF drops
-#      (dt2m_non_df_drop), and split-horizon stops a PE re-flooding the other's
+#      (es_rx_verdict), and split-horizon stops a PE re-flooding the other's
 #      BUM back to the shared CE -- so ce-remote sees no duplicate replies;
 #   5. RT1 aliasing: both PEs advertise per-ES (all-active) + per-EVI A-D, so
 #      pe3 folds ES-1 into one EVPN ECMP group with a member per PE;

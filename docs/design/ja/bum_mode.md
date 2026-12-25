@@ -44,7 +44,7 @@ xdp モードで 1 つの BD に入れられる数（ローカル AC のデバ�
 
 ローカルの既知 unicast は bridge を通さず、FDB の出力ポートへ `bpf_redirect` します（入力ポートと同じなら破棄）。devmap のない BD では、これまでどおり bridge に渡します。
 
-受信側（End.DT2 / End.DT2M の decap 後）: FDB miss のとき、bridge への redirect の代わりに `bum_local_map[bd_id]`（ローカル AC のみ。generic XDP では egress program なし）へ broadcast します。DF と RX split horizon の判定はその前に行われ、変わりません。
+受信側（End.DT2 / End.DT2M の decap 後）: FDB miss のとき、bridge への redirect の代わりに `bum_local_map[bd_id]`（ローカル AC のみ。generic XDP では egress program なし）へ broadcast します。DF と RX split horizon の判定はその前に行われ、変わりません。segment に属さない port と segment の port が混ざる BD や、複数の segment の port を持つ BD で一部の port を外す flood は、tc モードと同じく tc へ渡し、tc が残りの port へ送ります ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon))。
 
 devmap は control plane が `headend_l2_map`、`bd_peer_map`、BD のモードから組み立て直します（HeadendL2 / BdPeer の作成・削除のたび、起動時、経路の変化時）。新しい内側の map を作ってから、外側の map のエントリーを差し替えます。内側の map の大きさは、入れるエントリー数（ローカル AC のデバイスと slot の数）を 2 のべき乗に切り上げた値（最小 4）です。broadcast は DEVMAP_HASH のバケットをすべてたどるので、小さい BD は小さい devmap で済みます。
 

@@ -1,7 +1,8 @@
 // TC ingress entry point — BUM flooding for L2VPN, the hand-over of
 // decapsulated packets whose next hop has no neighbour (core/decap_meta.h),
-// and of redirects to devices that take no XDP redirect
-// (core/xdp_redirect.h).
+// of redirects to devices that take no XDP redirect
+// (core/xdp_redirect.h), and of End.DT2M floods that leave out the ports of
+// some Ethernet Segments (l2vpn/es_filter.h).
 // Included from xdp_prog.c — not compiled standalone.
 // Depends on l2vpn/tc_bum.h (must be included before this file).
 
@@ -35,13 +36,68 @@ static __always_inline __u8 tc_packet_vlan_tags(struct __sk_buff *skb)
 // removed. Told apart up to DECAP_META_MAX_TAGS tags of the frame. A frame
 // sent on as it arrived (DECAP_META_TAGS_KEEP) keeps the tag: it is the
 // frame's own, as in a redirect of generic XDP.
+static __always_inline bool tc_pop_offloaded_tag(struct __sk_buff *skb, __u8 tags)
+{
+    return skb->vlan_present && tags != DECAP_META_TAGS_KEEP && tc_packet_vlan_tags(skb) >= tags &&
+           bpf_skb_vlan_pop(skb);
+}
+
 static __always_inline int tc_send_handed_redirect(struct __sk_buff *skb, __u32 ifindex, __u8 tags)
 {
-    if (skb->vlan_present && tags != DECAP_META_TAGS_KEEP && tc_packet_vlan_tags(skb) >= tags &&
-        bpf_skb_vlan_pop(skb))
+    if (tc_pop_offloaded_tag(skb, tags))
         return TC_ACT_SHOT;
     STATS_INC(STATS_REDIRECT_TC_TX, skb->len);
     return bpf_redirect(ifindex, 0);
+}
+
+// One port of tc_es_flood: a copy out of the port's device, as the frame
+// arrived, unless sh or ndf leaves out the port's segment. A global
+// function on purpose: the verifier checks it once, not once per port.
+// The caller holds no packet pointer across the clone.
+__noinline int tc_es_flood_port(struct __sk_buff *skb, const struct bd_es_port *p, __u64 m)
+{
+    if (!skb || !p)
+        return 0;
+    __u32 es = p->es;
+    if (es < BD_ES_MAX_ESIS && ((ES_MASK_SH(m) >> es) & 1)) {
+        STATS_INC(STATS_SPLIT_HORIZON_RX, skb->len);
+        return 0;
+    }
+    if (es < BD_ES_MAX_ESIS && ((ES_MASK_NDF(m) >> es) & 1)) {
+        STATS_INC(STATS_NON_DF_DROP, skb->len);
+        return 0;
+    }
+    __u32 len = skb->len;
+    if (bpf_clone_redirect(skb, p->ifindex, 0) == 0)
+        STATS_INC(STATS_ES_FLOOD_TC_TX, len);
+    return 0;
+}
+
+// A flood End.DT2M handed over because it must leave out the ports of some
+// Ethernet Segments of its BD (l2vpn/es_filter.h): one copy to each port
+// of the BD's table whose segment the sender's verdicts leave in, from the
+// table and the verdicts as they are now. The frame is the decapsulated
+// one; a tag in skb->vlan_tci that is not the frame's own (the uplink's,
+// taken off by the NIC) is removed as for a handed-over redirect. A BD
+// whose table went since sends nothing.
+static __always_inline int tc_es_flood(struct __sk_buff *skb, const struct decap_meta *dm)
+{
+    __u32 bd_key = dm->ifindex;
+    struct bd_es_ports *t = bpf_map_lookup_elem(&bd_es_port_map, &bd_key);
+    if (!t)
+        return TC_ACT_SHOT;
+    if (tc_pop_offloaded_tag(skb, dm->tags))
+        return TC_ACT_SHOT;
+    struct es_sender sender;
+    __builtin_memcpy(sender.addr, dm->nh.ipv6_nh, IPV6_ADDR_LEN);
+    __u64 m = bd_es_masks(t, bd_key, &sender);
+    __u32 n = t->nports;
+    for (__u32 i = 0; i < BD_ES_MAX_PORTS; i++) {
+        if (i >= n)
+            break;
+        tc_es_flood_port(skb, &t->port[i], m);
+    }
+    return TC_ACT_SHOT;
 }
 
 // Remove the tags in skb->vlan_tci from a packet bpf_redirect_neigh sends,
@@ -82,6 +138,8 @@ int vinbero_tc_ingress(struct __sk_buff *skb)
         // (core/xdp_redirect.h): the frame is final, send it as it is.
         if (dm.kind == DECAP_META_KIND_REDIRECT)
             return tc_send_handed_redirect(skb, dm.ifindex, dm.tags);
+        if (dm.kind == DECAP_META_KIND_ES_FLOOD)
+            return tc_es_flood(skb, &dm);
         if (!tc_pop_neigh_vlan_tags(skb))
             return TC_ACT_SHOT;
         if (dm.kind == DECAP_META_KIND_ADJ)

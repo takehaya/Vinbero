@@ -47,6 +47,11 @@
 // A redirect to a device that takes no XDP redirect (core/xdp_redirect.h):
 // tc sends the frame, as it is, with bpf_redirect to ifindex; nh is unused.
 #define DECAP_META_KIND_REDIRECT 3
+// A flood after End.DT2M that must leave out the ports of some Ethernet
+// Segments (l2vpn/es_filter.h): ifindex holds the bridge domain, nh.ipv6_nh
+// the sending PE's address, tags the frame's own VLAN tags. tc sends one
+// copy to each port of the BD the segments' verdicts leave in.
+#define DECAP_META_KIND_ES_FLOOD 4
 
 // The most VLAN tags of a frame that the hand-over of a redirect tells
 // apart (core/xdp_redirect.h); a frame with more counts as this many.
