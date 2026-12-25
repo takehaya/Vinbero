@@ -264,6 +264,10 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	if len(p.groupDecl) == 0 {
 		p.groupDecl = nil
 	}
+	if sweepRestored && sweepErr == nil {
+		// Every output an earlier run left is declared again or gone.
+		p.groups.left = nil
+	}
 	if sweep && sweepErr == nil && p.inputEpoch == epoch {
 		p.groupEpoch, p.groupComplete = false, false
 		p.groupEpochKeys = nil
@@ -499,6 +503,7 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 		p.groups.stamp = stamp
 		if headend.ChangedMaps(err) {
 			p.groups.unsure = true
+			txn.forgetLeft()
 		}
 		return err
 	}

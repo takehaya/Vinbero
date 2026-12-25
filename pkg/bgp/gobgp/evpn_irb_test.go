@@ -242,12 +242,10 @@ func TestDualTLVRT2_RejectsInvalidInputs(t *testing.T) {
 func TestDualTLVRT2_TwoSpeakerTCPAndSeparateWithdraw(t *testing.T) {
 	ctx := context.Background()
 	const (
-		asn     = 65100
-		pe1Port = 10211
-		pe2Port = 10212
-		rrPort  = 10213
-		mac     = "02:aa:bb:cc:dd:01"
+		asn = 65100
+		mac = "02:aa:bb:cc:dd:01"
 	)
+	pe1Port, pe2Port, rrPort := freePort(t), freePort(t), freePort(t)
 
 	pe1 := NewSession(zap.NewNop())
 	if err := pe1.Start(ctx, bgp.GlobalConfig{LocalASN: asn, RouterID: "10.1.0.1", ListenPort: pe1Port}); err != nil {
@@ -287,7 +285,7 @@ func TestDualTLVRT2_TwoSpeakerTCPAndSeparateWithdraw(t *testing.T) {
 	for _, peer := range []struct {
 		addr string
 		port uint32
-	}{{"127.0.0.1", pe1Port}, {"127.0.0.2", pe2Port}} {
+	}{{"127.0.0.1", uint32(pe1Port)}, {"127.0.0.2", uint32(pe2Port)}} {
 		if err := rr.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
 			Conf: &gobgpapi.PeerConf{NeighborAddress: peer.addr, PeerAsn: asn},
 			Transport: &gobgpapi.Transport{

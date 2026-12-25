@@ -290,6 +290,32 @@ func TestApplier_EVPNAliasingDissolveRepointsMacs(t *testing.T) {
 	}
 }
 
+// A MAC that arrives on an aliased segment while many other {ESI, PE} pairs
+// are indexed must still be indexed: its entry points at the ES peer, and the
+// dissolve finds the entries to point back only through the index. Unindexed,
+// it would keep the freed ES-peer index, which the next segment gets.
+func TestApplier_EVPNAliasingDissolveRepointsMacsOfAManyPairIndex(t *testing.T) {
+	esi := [10]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+	a, fh := aliasSegment(t, esi)
+	for i := 0; i < maxTrackedESIs*maxMembersPerESI; i++ {
+		other := [10]byte{0xee, byte(i >> 8), byte(i)}
+		a.evpn.macsByES[esMemberKey{esi: other, pe: "fd00::9"}] = map[evpnFdbKey]struct{}{}
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN,
+		EVPN: rt2From("65000:100:2", "aa:bb:cc:00:00:01", "fd00:2:2:d2::", "fd00::2", esi)})
+	if fdb := fh.fdb[fdbKey{100, "aa:bb:cc:00:00:01"}]; fdb == nil || !bpf.EsPeerRange.Contains(fdb.PeerIndex) {
+		t.Fatalf("FDB entry = %+v, want it on the ES peer while the segment is aliased", fdb)
+	}
+
+	a.Apply(withdrawn(perEVIAD("65000:100:2", "fd00::2", "fd00:2:2:ad::", esi)))
+	a.Apply(withdrawn(perEVIAD("65000:100:3", "fd00::3", "fd00:3:3:ad::", esi)))
+
+	fdb := fh.fdb[fdbKey{100, "aa:bb:cc:00:00:01"}]
+	if fdb == nil || bpf.EsPeerRange.Contains(fdb.PeerIndex) {
+		t.Errorf("FDB entry = %+v after the dissolve, want repointed to a per-PE peer", fdb)
+	}
+}
+
 func TestApplier_EVPNSharedMacSurvivesOnePEWithdraw(t *testing.T) {
 	// The pre-aliasing defect: two PEs advertise one MAC (all-active
 	// multi-homing, per-PE RDs), the data-plane key {bd, MAC} is shared,

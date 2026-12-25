@@ -430,6 +430,9 @@ type ManagerConfig struct {
 	// drainTicks, when set, drives the drain loop instead of a ticker
 	// every drainInterval (tests).
 	drainTicks <-chan time.Time
+	// localSIDNow, when set, is the local SID tracker's clock, from before
+	// the inventory is read (tests).
+	localSIDNow func() time.Time
 	// EndpointSlotReady reports whether a plugin XDP program is currently
 	// loaded in the given endpoint PROG_ARRAY slot. When non-nil,
 	// ResolveClaimedVRFSID withholds a DecapVRF SID until its slot is ready.
@@ -524,23 +527,14 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	m.localSIDs.grantLease = &m.endtVRFGrantLease
 	m.localSIDs.logger = logger.Named("localsid")
 	m.localSIDs.peerRoutesHeldUntil = cfg.PeerRoutesHeldUntil
+	if cfg.localSIDNow != nil {
+		m.localSIDs.now = cfg.localSIDNow
+	}
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
 	}
-	// A crash during first publication can leave inventory before the
-	// registration manifest exists. Keep those owners visible and their
-	// grants reserved, including when their WASM cannot be loaded.
-	for name, scope := range m.localSIDs.inventoryScopes() {
-		m.recordUnrestored(Registration{Name: name, Scope: scope}, fmt.Errorf("local SID inventory awaiting plugin registration"))
-	}
-	owners, err := services.inventoryOwners()
-	if err != nil {
+	if err := m.recordInventoryOwners(); err != nil {
 		return nil, err
-	}
-	for owner := range owners {
-		if parsed, ok, e := bpf.ParsePluginOwnerTag(string(owner)); e == nil && ok && parsed.IsBundle() {
-			m.recordUnrestored(Registration{Name: parsed.Bundle}, fmt.Errorf("forwarding inventory awaiting plugin registration"))
-		}
 	}
 	if cfg.Store != nil {
 		for _, u := range cfg.Store.Unloadable() {
@@ -562,6 +556,27 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		go m.drainLoop(ticks, stopTicks)
 	}
 	return m, nil
+}
+
+// recordInventoryOwners records the owners of the local SID and forwarding
+// inventories as not restored. A crash during first publication can leave
+// inventory before the registration manifest exists: this keeps those owners
+// visible and their grants reserved, including when their WASM cannot be
+// loaded.
+func (m *Manager) recordInventoryOwners() error {
+	for name, scope := range m.localSIDs.inventoryScopes() {
+		m.recordUnrestored(Registration{Name: name, Scope: scope}, fmt.Errorf("local SID inventory awaiting plugin registration"))
+	}
+	owners, err := m.services.inventoryOwners()
+	if err != nil {
+		return err
+	}
+	for owner := range owners {
+		if parsed, ok, e := bpf.ParsePluginOwnerTag(string(owner)); e == nil && ok && parsed.IsBundle() {
+			m.recordUnrestored(Registration{Name: parsed.Bundle}, fmt.Errorf("forwarding inventory awaiting plugin registration"))
+		}
+	}
+	return nil
 }
 
 // drainInterval is how often draining local SIDs are advanced.

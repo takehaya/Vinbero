@@ -102,27 +102,53 @@ type (
 	mupDSDKey struct{ rd, address string }
 )
 
-// mupISDEntry is an Interwork Segment Discovery route: the prefix it covers, the
-// interwork SID (locator:function) a T1ST whose gNB endpoint falls inside that
-// prefix resolves to, the route-targets that scope which sessions it may
-// resolve -- same-VPN membership, see rtsIntersect -- and where the downlink
-// arguments go in that SID. The layout is derived once per advertisement: a
-// prefix only covers endpoints of its own family, so the prefix's family is
-// the family of every gNB endpoint the ISD resolves.
-type mupISDEntry struct {
+// mupISDPath is one path of an Interwork Segment Discovery route: the prefix
+// it covers, the interwork SID (locator:function) a T1ST whose gNB endpoint
+// falls inside that prefix resolves to, the route-targets that scope which
+// sessions it may resolve -- same-VPN membership, see rtsIntersect -- and
+// where the downlink arguments go in that SID. The layout is derived once per
+// advertisement: a prefix only covers endpoints of its own family, so the
+// prefix's family is the family of every gNB endpoint the ISD resolves.
+type mupISDPath struct {
+	mupPathOrigin
 	prefix netip.Prefix
 	sid    string
 	rts    []string
 	layout mupArgsLayout
 }
 
-// mupDSDEntry is a Direct Segment Discovery route: the MUP segment id it carries,
-// the direct SID (locator:function) a T2ST tagged with that segment id resolves
-// to, and the route-targets that scope resolution to the same VPN (rtsIntersect).
-type mupDSDEntry struct {
+// mupISDEntry is an ISD as the resolution uses it: the path that comes first
+// (see mupPathOrigin), and the other paths of its NLRI.
+type mupISDEntry struct {
+	mupISDPath
+	others []mupISDPath
+}
+
+// mupDSDPath is one path of a Direct Segment Discovery route: the MUP segment
+// id it carries, the direct SID (locator:function) a T2ST tagged with that
+// segment id resolves to, and the route-targets that scope resolution to the
+// same VPN (rtsIntersect).
+type mupDSDPath struct {
+	mupPathOrigin
 	segID uint64
 	sid   string
 	rts   []string
+}
+
+// mupDSDEntry is mupISDEntry for a DSD.
+type mupDSDEntry struct {
+	mupDSDPath
+	others []mupDSDPath
+}
+
+// mupSessionPath is one path of a session route (T1ST or T2ST): the route as
+// the applier uses it and, for a T1ST, the downlink argument layout of its
+// own SID, derived (and a rejection logged) once per advertisement, which
+// applies when no ISD resolves the session.
+type mupSessionPath struct {
+	mupPathOrigin
+	route     bgp.MUPRoute
+	ownLayout mupArgsLayout
 }
 
 // mupSessionState holds a session route (T1ST or T2ST) plus the SID currently
@@ -133,11 +159,16 @@ type mupDSDEntry struct {
 // session is not re-logged on every unrelated discovery-route event (the
 // resolution model re-reconciles every session of a type on each ISD/DSD change).
 type mupSessionState struct {
+	// mupSessionPath is the path of the session's NLRI that comes first:
+	// the session is that path's route. others are the other paths.
+	mupSessionPath
+	others []mupSessionPath
+	// withdrawn records that every path is gone and the session is kept
+	// only until its entry and gate reference are removed. T2ST only.
 	withdrawn bool
 	// A gate can remain held after an uplink create or delete fails. Track it
 	// independently of installedSID so retries do not acquire a second reference.
 	gateHeld     bool
-	route        bgp.MUPRoute
 	installedSID string
 	// installedSrc is the outer IPv6 source the installed entry carries. It can
 	// change while installedSID stays the same (the source locator registered
@@ -172,15 +203,6 @@ type mupSessionState struct {
 	// of the source locator and that this was logged, so the reconciles that
 	// every discovery-route event runs do not log it again.
 	awaitingSource bool
-	// ownLayout is the downlink argument layout of the route's own SID,
-	// derived (and a rejection logged) once per advertisement. It applies
-	// when no ISD resolves the session. T1ST only.
-	ownLayout mupArgsLayout
-	// source is the path the session's route came from, so that a path which
-	// replaces its own earlier advertisement removes the session and one from
-	// another path does so only with the same TEID (dropReplacedMUPT1ST). T1ST
-	// only.
-	source bgp.PathSource
 	// heldBy is the owner of the entry that held the session's data-plane
 	// key when the session was last left unwritten for it (see
 	// mupSlotTable), so that this is logged once.
@@ -197,20 +219,36 @@ type mupSessionState struct {
 	t2stPeers map[mupT2STKey]struct{}
 }
 
-// mupUpsertSession returns the session state for key, creating it when absent.
-// The per-table cap is enforced only for a NEW key (re-advertising an existing
-// session is always honored); ok=false means the table is full and the caller
-// must drop the route. Shared by the T1ST and T2ST apply paths.
-func mupUpsertSession[K comparable](t map[K]*mupSessionState, key K, max int) (*mupSessionState, bool) {
-	if st, ok := t[key]; ok {
-		return st, true
+// putMUPSessionPath records p as its source's path of an existing session.
+// It reports false when the path bound refuses p (logged).
+func (a *Applier) putMUPSessionPath(st *mupSessionState, p mupSessionPath, typ string) bool {
+	dropped, ok := putMUPPath(&st.mupSessionPath, &st.others, p)
+	a.logMUPPathBound(typ, p.route.RD, p.source, droppedMUPPath(dropped), ok)
+	return ok
+}
+
+// droppedMUPPath is the origin of the path putMUPPath pushed out, or nil.
+func droppedMUPPath[P mupPathed](p *P) *mupPathOrigin {
+	if p == nil {
+		return nil
 	}
-	if len(t) >= max {
-		return nil, false
+	o := (*p).pathOrigin()
+	return &o
+}
+
+// logMUPPathBound logs what maxMUPPathsPerKey did to a path from src of a
+// route of rd: refused it (ok false), or pushed out the one dropped names.
+func (a *Applier) logMUPPathBound(typ, rd string, src bgp.PathSource, dropped *mupPathOrigin, ok bool) {
+	switch {
+	case !ok:
+		a.logger.Warn("MUP route has too many paths; dropping path",
+			zap.String("type", typ), zap.String("rd", rd), zap.Stringer("source", src),
+			zap.Int("limit", maxMUPPathsPerKey))
+	case dropped != nil:
+		a.logger.Warn("MUP route has too many paths; dropping the path that comes last",
+			zap.String("type", typ), zap.String("rd", rd), zap.Stringer("source", dropped.source),
+			zap.Int("limit", maxMUPPathsPerKey))
 	}
-	st := &mupSessionState{}
-	t[key] = st
-	return st, true
 }
 
 // Bounds on the remote-controlled MUP tables, mirroring the EVPN applier's
@@ -270,7 +308,7 @@ func rtsIntersect(a, b []string) bool {
 // resolution. Withdraws also bypass it so a route accepted earlier is
 // always torn down. A Manager with no MUP-family binding keeps the
 // historical default-allow.
-func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, withdraw bool) {
+func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
 	a.mupMu.Lock()
 	defer a.mupMu.Unlock()
 	defer a.flushTrackedFailure(&a.mupWriteFailed)
@@ -279,9 +317,9 @@ func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, 
 	if !withdraw && r.Type == bgp.MUPRouteTypeT1ST && r.TEID == 0 {
 		// The MUP draft makes a T1ST with TEID 0 malformed and asks to treat
 		// it as a withdraw (RFC 7606).
-		a.logger.Warn("MUP T1ST with TEID 0 is malformed; removing any previous session",
-			zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix))
-		a.dropReplacedMUPT1ST(r, src)
+		a.logger.Warn("MUP T1ST with TEID 0 is malformed; removing the path's previous route",
+			zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix), zap.Stringer("source", o.source))
+		a.dropMUPT1STPath(mupT1STKey{rd: r.RD, prefix: r.Prefix}, o.source)
 		return
 	}
 	sessionRoute := r.Type == bgp.MUPRouteTypeT1ST || r.Type == bgp.MUPRouteTypeT2ST
@@ -298,42 +336,40 @@ func (a *Applier) applyMUP(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, 
 			if a.replaying.Load() {
 				log = a.logger.Debug
 			}
-			log("MUP route matches no VRF import RT; removing any previous session",
+			log("MUP route matches no VRF import RT; removing the path's previous route",
 				zap.String("type", r.Type.String()),
-				zap.String("rd", r.RD), zap.Strings("rts", r.RTs))
-			if r.Type == bgp.MUPRouteTypeT1ST {
-				a.dropReplacedMUPT1ST(r, src)
-				return
-			}
+				zap.String("rd", r.RD), zap.Strings("rts", r.RTs), zap.Stringer("source", o.source))
 			withdraw = true
 		}
 	}
 	switch r.Type {
 	case bgp.MUPRouteTypeISD:
-		a.applyMUPISD(r, withdraw)
+		a.applyMUPISD(r, o, withdraw)
 	case bgp.MUPRouteTypeDSD:
-		a.applyMUPDSD(r, withdraw)
+		a.applyMUPDSD(r, o, withdraw)
 	case bgp.MUPRouteTypeT1ST:
-		a.applyMUPT1ST(fam, r, src, withdraw)
+		a.applyMUPT1ST(fam, r, o, withdraw)
 	case bgp.MUPRouteTypeT2ST:
-		a.applyMUPT2ST(fam, r, withdraw)
+		a.applyMUPT2ST(fam, r, o, withdraw)
 	default:
 		a.logger.Warn("unknown MUP route type", zap.String("type", r.Type.String()))
 	}
 }
 
-// applyMUPISD records (or removes) an Interwork Segment Discovery route in the
-// resolution table, then re-reconciles every downlink session: an arriving ISD
-// may satisfy a deferred T1ST, a withdrawn one may strand an installed T1ST.
-func (a *Applier) applyMUPISD(r *bgp.MUPRoute, withdraw bool) {
+// applyMUPISD records (or removes) one path of an Interwork Segment Discovery
+// route in the resolution table, then, when the path the resolution uses
+// changed, re-reconciles every downlink session: an arriving ISD may satisfy
+// a deferred T1ST, a withdrawn one may strand an installed T1ST.
+func (a *Applier) applyMUPISD(r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
 	prefix, err := netip.ParsePrefix(r.Prefix)
 	if err != nil {
 		a.logger.Error("parse MUP ISD prefix", zap.String("prefix", r.Prefix), zap.Error(err))
 		return
 	}
 	key := mupISDKey{rd: r.RD, prefix: r.Prefix}
+	var changed bool
 	if withdraw {
-		delete(a.mupISD, key)
+		_, changed = a.dropMUPISDPath(key, o.source)
 	} else if !isUsableSRv6SID(r.SRv6SID) {
 		// A BGP UPDATE is an implicit replace: a re-advertisement whose SID
 		// became unusable (empty, all-zero, or otherwise not a routable
@@ -343,27 +379,65 @@ func (a *Applier) applyMUPISD(r *bgp.MUPRoute, withdraw bool) {
 		// over a path the route no longer backs. An untracked key returns
 		// before the sweep so a flood of unusable advertisements cannot
 		// drive the reconcile-all loop.
-		a.logger.Warn("MUP ISD has no usable SRv6 SID; removing any previous discovery",
-			zap.String("prefix", r.Prefix), zap.String("sid", r.SRv6SID), zap.String("rd", r.RD))
-		if _, tracked := a.mupISD[key]; !tracked {
+		a.logger.Warn("MUP ISD has no usable SRv6 SID; removing the path's previous discovery",
+			zap.String("prefix", r.Prefix), zap.String("sid", r.SRv6SID), zap.String("rd", r.RD),
+			zap.Stringer("source", o.source))
+		var tracked bool
+		if tracked, changed = a.dropMUPISDPath(key, o.source); !tracked {
 			return
 		}
-		delete(a.mupISD, key)
 	} else {
-		if _, exists := a.mupISD[key]; !exists && len(a.mupISD) >= maxMUPDiscoveryRoutes {
-			a.logger.Warn("MUP ISD table full; dropping route",
-				zap.Int("max", maxMUPDiscoveryRoutes),
-				zap.String("rd", r.RD), zap.String("prefix", r.Prefix))
+		layout := mupDownlinkArgsLayout(prefix.Addr().Is4(), r.SIDStructure, r.EndpointBehavior)
+		p := mupISDPath{mupPathOrigin: o, prefix: prefix, sid: r.SRv6SID, rts: slices.Clone(r.RTs), layout: layout}
+		var ok bool
+		if changed, ok = a.putMUPISDPath(key, p); !ok {
 			return
 		}
-		layout := mupDownlinkArgsLayout(prefix.Addr().Is4(), r.SIDStructure, r.EndpointBehavior)
-		a.mupISD[key] = mupISDEntry{prefix: prefix, sid: r.SRv6SID, rts: slices.Clone(r.RTs), layout: layout}
 		a.logMUPISDArgsLayout(r, layout)
 	}
 	a.logger.Info("MUP ISD segment discovery",
 		zap.Bool("withdraw", withdraw), zap.String("rd", r.RD),
-		zap.String("prefix", r.Prefix), zap.String("sid", r.SRv6SID))
-	a.reconcileAllMUPT1STLocked()
+		zap.String("prefix", r.Prefix), zap.String("sid", r.SRv6SID), zap.Stringer("source", o.source))
+	if changed {
+		a.reconcileAllMUPT1STLocked()
+	}
+}
+
+// putMUPISDPath records p as its source's path of the ISD under key. ok is
+// false when a bound refused it (logged); changed reports whether the path
+// the resolution uses changed.
+func (a *Applier) putMUPISDPath(key mupISDKey, p mupISDPath) (changed, ok bool) {
+	e, exists := a.mupISD[key]
+	if !exists {
+		if len(a.mupISD) >= maxMUPDiscoveryRoutes {
+			a.logger.Warn("MUP ISD table full; dropping route",
+				zap.Int("max", maxMUPDiscoveryRoutes),
+				zap.String("rd", key.rd), zap.String("prefix", key.prefix))
+			return false, false
+		}
+		a.mupISD[key] = &mupISDEntry{mupISDPath: p}
+		return true, true
+	}
+	before := e.source
+	dropped, ok := putMUPPath(&e.mupISDPath, &e.others, p)
+	a.logMUPPathBound("ISD", key.rd, p.source, droppedMUPPath(dropped), ok)
+	return ok && (e.source == p.source || e.source != before), ok
+}
+
+// dropMUPISDPath forgets src's path of the ISD under key, and the ISD with
+// its last path. It reports whether src had a path, and whether the path
+// the resolution uses changed.
+func (a *Applier) dropMUPISDPath(key mupISDKey, src bgp.PathSource) (found, changed bool) {
+	e, ok := a.mupISD[key]
+	if !ok {
+		return false, false
+	}
+	first := e.source == src
+	found, empty := dropMUPPath(&e.mupISDPath, &e.others, src)
+	if empty {
+		delete(a.mupISD, key)
+	}
+	return found, found && first
 }
 
 // logMUPISDArgsLayout reports, once per ISD advertisement, where the
@@ -383,30 +457,26 @@ func (a *Applier) logMUPISDArgsLayout(r *bgp.MUPRoute, layout mupArgsLayout) {
 		zap.Uint16("endpoint_behavior", r.EndpointBehavior))
 }
 
-// applyMUPDSD records (or removes) a Direct Segment Discovery route in the
-// resolution table, keyed by its MUP segment id, then re-reconciles every
-// uplink session.
-func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, withdraw bool) {
+// applyMUPDSD records (or removes) one path of a Direct Segment Discovery
+// route in the resolution table, keyed by its MUP segment id, then, when the
+// path the resolution uses changed, re-reconciles every uplink session.
+func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
 	key := mupDSDKey{rd: r.RD, address: r.Address}
+	var changed bool
 	if withdraw {
-		delete(a.mupDSD, key)
+		_, changed = a.dropMUPDSDPath(key, o.source)
 	} else if !isUsableSRv6SID(r.SRv6SID) {
 		// Same implicit-replace rule as ISD: an unusable SID on a
-		// re-advertisement removes the previous discovery, and an
-		// untracked key returns before the reconcile sweep.
-		a.logger.Warn("MUP DSD has no usable SRv6 SID; removing any previous discovery",
-			zap.String("address", r.Address), zap.String("sid", r.SRv6SID), zap.String("rd", r.RD))
-		if _, tracked := a.mupDSD[key]; !tracked {
+		// re-advertisement removes the path's previous discovery, and an
+		// untracked path returns before the reconcile sweep.
+		a.logger.Warn("MUP DSD has no usable SRv6 SID; removing the path's previous discovery",
+			zap.String("address", r.Address), zap.String("sid", r.SRv6SID), zap.String("rd", r.RD),
+			zap.Stringer("source", o.source))
+		var tracked bool
+		if tracked, changed = a.dropMUPDSDPath(key, o.source); !tracked {
 			return
 		}
-		delete(a.mupDSD, key)
 	} else {
-		if _, exists := a.mupDSD[key]; !exists && len(a.mupDSD) >= maxMUPDiscoveryRoutes {
-			a.logger.Warn("MUP DSD table full; dropping route",
-				zap.Int("max", maxMUPDiscoveryRoutes),
-				zap.String("rd", r.RD), zap.String("address", r.Address))
-			return
-		}
 		seg := mupSegID(r)
 		// A same-VPN segment-id collision (two DSDs, same id, different SID)
 		// still resolves deterministically in resolveDirectSID (lowest SID),
@@ -422,12 +492,51 @@ func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, withdraw bool) {
 				}
 			}
 		}
-		a.mupDSD[key] = mupDSDEntry{segID: seg, sid: r.SRv6SID, rts: slices.Clone(r.RTs)}
+		var ok bool
+		p := mupDSDPath{mupPathOrigin: o, segID: seg, sid: r.SRv6SID, rts: slices.Clone(r.RTs)}
+		if changed, ok = a.putMUPDSDPath(key, p); !ok {
+			return
+		}
 	}
 	a.logger.Info("MUP DSD segment discovery",
 		zap.Bool("withdraw", withdraw), zap.String("rd", r.RD),
-		zap.String("address", r.Address), zap.String("sid", r.SRv6SID))
-	a.reconcileAllMUPT2STLocked()
+		zap.String("address", r.Address), zap.String("sid", r.SRv6SID), zap.Stringer("source", o.source))
+	if changed {
+		a.reconcileAllMUPT2STLocked()
+	}
+}
+
+// putMUPDSDPath is putMUPISDPath for a DSD.
+func (a *Applier) putMUPDSDPath(key mupDSDKey, p mupDSDPath) (changed, ok bool) {
+	e, exists := a.mupDSD[key]
+	if !exists {
+		if len(a.mupDSD) >= maxMUPDiscoveryRoutes {
+			a.logger.Warn("MUP DSD table full; dropping route",
+				zap.Int("max", maxMUPDiscoveryRoutes),
+				zap.String("rd", key.rd), zap.String("address", key.address))
+			return false, false
+		}
+		a.mupDSD[key] = &mupDSDEntry{mupDSDPath: p}
+		return true, true
+	}
+	before := e.source
+	dropped, ok := putMUPPath(&e.mupDSDPath, &e.others, p)
+	a.logMUPPathBound("DSD", key.rd, p.source, droppedMUPPath(dropped), ok)
+	return ok && (e.source == p.source || e.source != before), ok
+}
+
+// dropMUPDSDPath is dropMUPISDPath for a DSD.
+func (a *Applier) dropMUPDSDPath(key mupDSDKey, src bgp.PathSource) (found, changed bool) {
+	e, ok := a.mupDSD[key]
+	if !ok {
+		return false, false
+	}
+	first := e.source == src
+	found, empty := dropMUPPath(&e.mupDSDPath, &e.others, src)
+	if empty {
+		delete(a.mupDSD, key)
+	}
+	return found, found && first
 }
 
 // resolveInterworkSID returns the interwork SID for a T1ST and the downlink
@@ -441,7 +550,7 @@ func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, withdraw bool) {
 // iteration order.
 func (a *Applier) resolveInterworkSID(st *mupSessionState, ep netip.Addr) (string, mupArgsLayout) {
 	r := &st.route
-	var best mupISDEntry
+	var best *mupISDEntry
 	var bestKey mupISDKey
 	bestBits := -1
 	for k, e := range a.mupISD {
@@ -508,16 +617,17 @@ func (a *Applier) resolveDirectSID(r *bgp.MUPRoute) string {
 // different TEID replaces the install. Sessions of the same UE prefix under
 // other RDs share the map entry: the one that holds it keeps it, and the
 // others are written when it lets it go (mupSlotTable).
-func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, withdraw bool) {
+//
+// Each path of the NLRI is kept (mupSessionPath), and the session is the
+// route of the one that comes first.
+func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
 	key := mupT1STKey{rd: r.RD, prefix: r.Prefix}
 	if withdraw {
 		// The NLRI's key is {RD, prefix} without the TEID (draft-ietf-bess-
-		// mup-safi-01 §3.1.3), so a withdraw from the path the session came
-		// from removes it whatever TEID it carries: GoBGP has dropped that
-		// path. One that GoBGP makes of a re-advertisement its import policy
-		// refuses carries the new TEID. A withdraw from another path is for
-		// that path's T1ST and removes the session only with its TEID.
-		a.dropReplacedMUPT1ST(r, src)
+		// mup-safi-01 §3.1.3), so a withdraw drops its path whatever TEID it
+		// carries: GoBGP has dropped that path. One that GoBGP makes of a
+		// re-advertisement its import policy refuses carries the new TEID.
+		a.dropMUPT1STPath(key, o.source)
 		return
 	}
 	// Validate the parseable fields once here so a re-reconcile triggered by an
@@ -532,19 +642,9 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSour
 		// still replaces the path's earlier T1ST of the same key, whose
 		// downlink would otherwise stay without a route behind it.
 		a.logger.Error("unusable MUP T1ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
-		a.dropReplacedMUPT1ST(r, src)
+		a.dropMUPT1STPath(key, o.source)
 		return
 	}
-	// Update the route in place on a re-advertise so installedSID is preserved;
-	// reconcile then no-ops when the resolved SID is unchanged (the F-TEID/gate
-	// state must not churn on a BGP refresh or current=true replay).
-	st, ok := mupUpsertSession(a.mupT1ST, key, maxMUPSessions)
-	if !ok {
-		a.logger.Warn("MUP T1ST table full; dropping route",
-			zap.Int("max", maxMUPSessions), zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix))
-		return
-	}
-	a.trackMUPT1ST(key)
 	if r.SRv6SID != "" && !isUsableSRv6SID(r.SRv6SID) {
 		// An unusable own Prefix-SID (e.g. an all-zero "::") is normalized
 		// to the empty fallback: resolution then goes through discovery
@@ -556,25 +656,45 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSour
 		rr.SRv6SID = ""
 		r = &rr
 	}
-	st.route = *r
+	p := mupSessionPath{mupPathOrigin: o, route: *r, ownLayout: a.mupT1STOwnLayout(r, endpoint)}
+	// The session is updated in place on a re-advertise so installedSID is
+	// preserved; reconcile then no-ops when the resolved SID is unchanged
+	// (the data plane must not churn on a BGP refresh or current=true replay).
+	st, ok := a.mupT1ST[key]
+	switch {
+	case !ok && len(a.mupT1ST) >= maxMUPSessions:
+		a.logger.Warn("MUP T1ST table full; dropping route",
+			zap.Int("max", maxMUPSessions), zap.String("rd", r.RD), zap.String("ue_prefix", r.Prefix))
+		return
+	case !ok:
+		st = &mupSessionState{mupSessionPath: p}
+		a.mupT1ST[key] = st
+		a.trackMUPT1ST(key)
+	case !a.putMUPSessionPath(st, p, "T1ST"):
+		return
+	}
 	st.fam = fam
-	st.source = src
-	st.ownLayout = a.mupT1STOwnLayout(r, endpoint)
 	a.reconcileMUPT1STGroup(mupT1STGroupOf(key))
 }
 
-// dropReplacedMUPT1ST removes the session that r, a withdrawn T1ST or an
-// advertised one the applier does not install, replaces. The TEID is not part
-// of the NLRI's key {RD, prefix}, so r replaces what src sent before whatever
-// TEID that had. A session that came from another path stays unless it has
-// r's TEID. The caller holds mupMu.
-func (a *Applier) dropReplacedMUPT1ST(r *bgp.MUPRoute, src bgp.PathSource) {
-	key := mupT1STKey{rd: r.RD, prefix: r.Prefix}
+// dropMUPT1STPath forgets src's path of the T1ST under key: a withdraw, or
+// an advertisement the applier does not install, which replaces what src
+// sent before whatever TEID that had. The session goes with its last path;
+// otherwise it is evaluated again, as the route of the path that comes
+// first now. The caller holds mupMu.
+func (a *Applier) dropMUPT1STPath(key mupT1STKey, src bgp.PathSource) {
 	st, ok := a.mupT1ST[key]
-	if !ok || (st.source != src && st.route.TEID != r.TEID) {
+	if !ok {
 		return
 	}
-	a.removeMUPT1ST(key)
+	found, empty := dropMUPPath(&st.mupSessionPath, &st.others, src)
+	switch {
+	case !found:
+	case empty:
+		a.removeMUPT1ST(key)
+	default:
+		a.reconcileMUPT1STGroup(mupT1STGroupOf(key))
+	}
 }
 
 // removeMUPT1ST uninstalls and forgets the session under key, if any. The
@@ -821,14 +941,15 @@ func mupT1STSourceV4(r *bgp.MUPRoute) (netip.Addr, bool) {
 // mupT2STAnchor returns the UPF IPv4 anchor for a downlink session: the IPv4
 // endpoint of a same-RD T2ST whose TEID prefix matches teid. The longest
 // TEID-prefix match wins; among equals the lexicographically smallest endpoint
-// keeps the choice deterministic across map iteration order.
+// keeps the choice deterministic across map iteration order. A withdrawn
+// session kept only to retry the removal of its entry is no anchor.
 func (a *Applier) mupT2STAnchor(rd string, teid uint32) (netip.Addr, bool) {
 	var (
 		best    netip.Addr
 		bestLen = -1
 	)
-	for key := range a.mupT2ST {
-		if key.rd != rd || key.teidLen > 32 {
+	for key, st := range a.mupT2ST {
+		if key.rd != rd || key.teidLen > 32 || st.withdrawn {
 			continue
 		}
 		ep, err := netip.ParseAddr(key.endpoint)
@@ -1022,22 +1143,36 @@ func (a *Applier) mupT2STDataPlane(endpoint netip.Addr, endpointStr string) mupT
 	}
 }
 
-// applyMUPT2ST records (or withdraws) an uplink session, then reconciles its
-// data-plane install against the current DSD table. fam scopes the uplink
-// instance resolution: the session installs under the instance of the binding
-// whose import RTs matched it (0 = default).
-func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
+// applyMUPT2ST records (or withdraws) one path of an uplink session, then
+// reconciles its data-plane install against the current DSD table. fam scopes
+// the uplink instance resolution: the session installs under the instance of
+// the binding whose import RTs matched it (0 = default). As for a T1ST, the
+// session is the route of the path that comes first, and goes with its last
+// path.
+func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin, withdraw bool) {
 	key := mupT2STKeyOf(r)
 	if withdraw {
 		st, ok := a.mupT2ST[key]
-		if !ok {
+		if !ok || st.withdrawn {
+			return
+		}
+		found, empty := dropMUPPath(&st.mupSessionPath, &st.others, o.source)
+		if !found {
+			return
+		}
+		if !empty {
+			// Another path's route takes over; the key, and so the
+			// anchor it gives a downlink, stay.
+			a.reconcileMUPT2STGroup(mupFTEIDOf(key))
 			return
 		}
 		st.withdrawn = true
-		if (st.installedSID != "" || st.gateHeld) && !a.uninstallMUPT2ST(st) {
-			return
+		// A withdrawn session is no anchor any more (mupT2STAnchor), also
+		// while the removal of its entry fails and is retried: the RD's
+		// downlinks are written again either way.
+		if (st.installedSID == "" && !st.gateHeld) || a.uninstallMUPT2ST(st) {
+			a.forgetMUPT2ST(key)
 		}
-		a.forgetMUPT2ST(key)
 		a.reconcileMUPT1STForGTP4Src(r.RD)
 		return
 	}
@@ -1046,26 +1181,6 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 		// on it, and it is no anchor for the GTP4 source embed.
 		a.logger.Error("unusable MUP T2ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
 		return
-	}
-	// Update the route in place on a re-advertise so installedSID (and the gate
-	// reference it implies) is preserved; reconcile no-ops when the resolved SID
-	// is unchanged, so a BGP refresh never re-acquires the gate.
-	st, ok := mupUpsertSession(a.mupT2ST, key, maxMUPSessions)
-	if !ok {
-		a.logger.Warn("MUP T2ST table full; dropping route",
-			zap.Int("max", maxMUPSessions), zap.String("rd", r.RD), zap.String("endpoint", r.Endpoint))
-		return
-	}
-	a.trackMUPT2ST(key)
-	// A re-advertise can land on a different vrf_id when the bindings moved
-	// underneath it. The session key {rd, endpoint, teid, teidLen} is the
-	// F-TEID key minus the vrf_id, so an installed entry can move without
-	// touching the shared gate; a failed move keeps the session on its old
-	// vrf_id until the next reconcile.
-	// An installed session moves with its group (reconcileMUPT2STGroup), so
-	// that it does not take an entry ahead of a lower RD moving there too.
-	if vrfID, _ := a.mupVRFForRoute(fam, r); st.installedSID == "" {
-		st.instance = vrfID
 	}
 	if r.SRv6SID != "" && !isUsableSRv6SID(r.SRv6SID) {
 		// An unusable own Prefix-SID (e.g. an all-zero "::") is normalized
@@ -1078,9 +1193,39 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 		rr.SRv6SID = ""
 		r = &rr
 	}
-	st.route = *r
-	st.withdrawn = false
+	p := mupSessionPath{mupPathOrigin: o, route: *r}
+	// The session is updated in place on a re-advertise so installedSID (and
+	// the gate reference it implies) is preserved; reconcile no-ops when the
+	// resolved SID is unchanged, so a BGP refresh never re-acquires the gate.
+	st, ok := a.mupT2ST[key]
+	switch {
+	case !ok && len(a.mupT2ST) >= maxMUPSessions:
+		a.logger.Warn("MUP T2ST table full; dropping route",
+			zap.Int("max", maxMUPSessions), zap.String("rd", r.RD), zap.String("endpoint", r.Endpoint))
+		return
+	case !ok:
+		st = &mupSessionState{mupSessionPath: p}
+		a.mupT2ST[key] = st
+		a.trackMUPT2ST(key)
+	case st.withdrawn:
+		// Every earlier path is gone, and the session was kept only to
+		// remove its entry: p is its one path now.
+		st.mupSessionPath, st.others = p, nil
+		st.withdrawn = false
+	case !a.putMUPSessionPath(st, p, "T2ST"):
+		return
+	}
 	st.fam = fam
+	// A re-advertise can land on a different vrf_id when the bindings moved
+	// underneath it. The session key {rd, endpoint, teid, teidLen} is the
+	// F-TEID key minus the vrf_id, so an installed entry can move without
+	// touching the shared gate; a failed move keeps the session on its old
+	// vrf_id until the next reconcile.
+	// An installed session moves with its group (reconcileMUPT2STGroup), so
+	// that it does not take an entry ahead of a lower RD moving there too.
+	if vrfID, _ := a.mupVRFForRoute(fam, &st.route); st.installedSID == "" {
+		st.instance = vrfID
+	}
 	a.reconcileMUPT2STGroup(mupFTEIDOf(key))
 	a.reconcileMUPT1STForGTP4Src(r.RD)
 }
@@ -1218,9 +1363,18 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 	defer a.settleMUPSlotsLocked()
 	a.retryMUPOwnedCleanup()
 	// Sessions no binding accepts go first, so that the entries they free
-	// are free when the others move.
+	// are free when the others move. A session that lost only some of its
+	// paths is written again with the path that comes first now.
+	moved := make(map[mupFTEID]struct{})
 	for key, st := range a.mupT2ST {
-		if _, accepted := a.mupVRFForRoute(st.fam, &st.route); accepted || st.withdrawn {
+		if st.withdrawn {
+			continue
+		}
+		dropped, empty := a.dropUnacceptedMUPPaths(st, "T2ST")
+		if !empty {
+			if dropped {
+				moved[mupFTEIDOf(key)] = struct{}{}
+			}
 			continue
 		}
 		a.logger.Warn("MUP session no longer matches a VRF import RT; removing it",
@@ -1238,7 +1392,6 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 	// session's SID resolvable (resolution is RT-scoped between routes),
 	// but one that waited for another session's entry may find the entry
 	// free in its new VRF.
-	moved := make(map[mupFTEID]struct{})
 	for key, st := range a.mupT2ST {
 		id, _ := a.mupVRFForRoute(st.fam, &st.route)
 		if st.withdrawn || id == st.instance {
@@ -1253,7 +1406,7 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 		a.reconcileMUPT2STGroup(g) // a failed move is retried by reconcileMUPT2ST
 	}
 	for key, st := range a.mupT1ST {
-		if _, accepted := a.mupVRFForRoute(st.fam, &st.route); !accepted {
+		if _, empty := a.dropUnacceptedMUPPaths(st, "T1ST"); empty {
 			a.logger.Warn("MUP session no longer matches a VRF import RT; removing it",
 				zap.String("type", "T1ST"), zap.String("rd", st.route.RD),
 				zap.String("ue_prefix", st.route.Prefix), zap.Strings("rts", st.route.RTs))
@@ -1263,6 +1416,25 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 	// Writes each downlink in the session's current VRF and removes it
 	// from the one it was in.
 	a.reconcileAllMUPT1STLocked()
+}
+
+// dropUnacceptedMUPPaths drops the paths of a session no binding accepts
+// any more, as an UPDATE with their RTs would, and reports whether it
+// dropped any and whether none is left; the session's route is then the
+// last one dropped.
+func (a *Applier) dropUnacceptedMUPPaths(st *mupSessionState, typ string) (dropped, empty bool) {
+	paths, empty := keepMUPPaths(&st.mupSessionPath, &st.others, func(p mupSessionPath) bool {
+		_, accepted := a.mupVRFForRoute(st.fam, &p.route)
+		return accepted
+	})
+	if !empty {
+		for _, p := range paths {
+			a.logger.Info("MUP path no longer matches a VRF import RT; dropping it",
+				zap.String("type", typ), zap.String("rd", p.route.RD),
+				zap.Stringer("source", p.source), zap.Strings("rts", p.route.RTs))
+		}
+	}
+	return len(paths) > 0, empty
 }
 
 // reconcileMUPT1STForGTP4Src re-reconciles rd's downlink sessions after its
