@@ -60,7 +60,7 @@ sudo ./teardown.sh
 PE1, PE2 and PE3 itself (starting daemons by hand beforehand conflicts on their
 ports and state files). `sudo BUM_MODE=xdp ./test.sh` runs the same tests with
 `settings.l2.bum_mode: xdp` (BUM replicated in XDP, see
-`docs/design/en/bum_mode.md`); the default is `tc`. `BUM_MODE=xdp-native` does
+[bum_mode.md](../../docs/design/en/bum_mode.md)); the default is `tc`. `BUM_MODE=xdp-native` does
 the same in native XDP (`device_mode: driver`).
 
 ## What the test verifies
