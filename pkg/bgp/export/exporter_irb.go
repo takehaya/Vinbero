@@ -363,6 +363,7 @@ func (e *Exporter) promoteIRBStateLocked(b vrfbgp.Binding, table uint32) (prevBi
 	st.irbOnly = false
 	if b.EVPNRT5.Enabled && st.evpnRT5Advertised == nil {
 		st.evpnRT5Advertised = make(map[bgp.EVPNIPPrefixKey]struct{})
+		st.evpnRT5Refused = make(map[netip.Prefix]struct{})
 	}
 	e.byTable[table] = st
 	return prevBinding, mintedDT46, obsoleteDT46, nil

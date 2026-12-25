@@ -167,14 +167,15 @@ func (e *Exporter) advertiseEVPNRT5Locked(st *vrfState, p netip.Prefix) (failed 
 		return false
 	}
 	if err := e.evpnRT5.PushEVPNIPPrefix(context.Background(), r); err != nil {
-		e.logger.Error("advertise VRF-local prefix as EVPN RT5",
-			zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.Prefix), zap.Error(err))
+		logAdvertiseError(e.logger, st.evpnRT5Refused, p, "advertise VRF-local prefix as EVPN RT5", err,
+			zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.Prefix))
 		return true
 	}
 	e.deletePendingEVPNRT5WithdrawLocked(key)
 	st.evpnRT5Advertised[key] = struct{}{}
 	st.incPrefixRef(r.Prefix)
 	delete(st.waiting, p)
+	delete(st.evpnRT5Refused, p)
 	e.logger.Info("auto-advertised VRF-local prefix as EVPN RT5",
 		zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.Prefix),
 		zap.String("sid", r.L3SRv6SID))
