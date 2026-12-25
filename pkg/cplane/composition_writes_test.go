@@ -183,17 +183,22 @@ func TestCompositionWritesAnEqualMACOfAnotherOwner(t *testing.T) {
 	}
 }
 
-// A MAC whose entry is gone while its owner record stays, in the BD of a
-// peer that goes, is removed with that peer and written at its new one,
-// as the MACs that point at the peer are.
-func TestCompositionRemovesAnOrphanMACWithAStalePeer(t *testing.T) {
+// A MAC whose entry is gone while its owner record stays, in the BD of the
+// peers that go, is removed once with the first of them and written at
+// its new peer, as the MACs that point at the peers are.
+func TestCompositionRemovesAnOrphanMACOnceWithStalePeers(t *testing.T) {
 	p, maps := evpnUpdateFixture(t)
-	if err := putComposition(p, evpnMACSet(1, 2)); err != nil {
+	first := evpnMACSet(1, 3)
+	first.EvpnForwards[2].RemoteSrc, first.EvpnForwards[2].Segments = "fd00:c::3", []string{"fd00:c::7"}
+	if err := putComposition(p, first); err != nil {
 		t.Fatal(err)
+	}
+	if len(maps.peers) != 2 {
+		t.Fatalf("%d peers, want 2", len(maps.peers))
 	}
 	orphan := fk(100, mustMAC(t, evpnMAC(1)))
 	delete(maps.entries, orphan) // the owner record stays
-	next := evpnMACSet(2, 2)
+	next := evpnMACSet(2, 3)
 	for _, f := range next.EvpnForwards {
 		f.RemoteSrc, f.Segments = "fd00:c::4", []string{"fd00:c::9"}
 	}
@@ -202,11 +207,14 @@ func TestCompositionRemovesAnOrphanMACWithAStalePeer(t *testing.T) {
 	if err := putComposition(p, next); err != nil {
 		t.Fatal(err)
 	}
-	if ops["delete MAC"] != 2 || ops["delete peer"] != 1 || ops["write MAC"] != 2 {
-		t.Fatalf("ops %v, want 2 MACs removed with the one stale peer and written again", ops)
+	if ops["delete MAC"] != 3 || ops["delete peer"] != 2 || ops["write MAC"] != 3 {
+		t.Fatalf("ops %v, want each of 3 MACs removed once with the 2 stale peers and written again", ops)
 	}
-	a, b := maps.entries[fk(100, mustMAC(t, evpnMAC(0)))], maps.entries[orphan]
-	if a == nil || b == nil || a.PeerIndex != b.PeerIndex || maps.fdb[orphan] != p.owner {
-		t.Fatalf("MACs at %+v and %+v, owner %q: want both at the new peer", a, b, maps.fdb[orphan])
+	at := maps.entries[fk(100, mustMAC(t, evpnMAC(0)))]
+	for i := range 3 {
+		k := fk(100, mustMAC(t, evpnMAC(i)))
+		if e := maps.entries[k]; e == nil || at == nil || e.PeerIndex != at.PeerIndex || maps.fdb[k] != p.owner {
+			t.Fatalf("MAC %d at %+v, owner %q: want all at the new peer", i, e, maps.fdb[k])
+		}
 	}
 }
