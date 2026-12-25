@@ -1276,12 +1276,14 @@ install は VRF 名を ifindex へ解決してから grant を書くまでこの
 が解放中の ifindex を指すことがなくなります。install が先なら VrfDelete のチェックが
 grant を見て削除を拒み、VrfDelete が先なら device が消えて install の解決が失敗します。
 この lock は最内側でだけ取り、内側では VRF manager 自身の lock と BPF map しか触らないので
-applyMu や VRF mutation mutex と deadlock しません。VRF mutation mutex をそのまま grant lock に
-流用すると deadlock します。binding 更新は mutation mutex を持ったまま `ReconcileAdvertised`
-で applyMu を取り (mutation mutex から applyMu)、plugin install は applyMu を持ったまま
-mutation mutex を取る (applyMu から mutation mutex) ので、この 2 経路が逆順になるからです。
-VrfDelete 自身は applyMu を取りませんが mutation mutex を binding 側と共有するため、流用すれば
-同じ輪に巻き込まれます。専用の leaf lock はこの逆転に関与しないので安全に閉じられます。
+applyMu や VRF mutation mutex と deadlock しません。VRF mutation mutex は grant lock に流用
+しません。plugin install は applyMu を持ったまま grant lock を取るので、mutation mutex を
+grant lock にすると install が VRF の RPC をすべて待つことになり、mutation mutex を持ったまま
+applyMu を待つ経路があれば deadlock します (mutation mutex から applyMu、applyMu から
+mutation mutex)。binding 更新は mutation mutex の下で applyMu を取りません。mutation mutex を
+放してから `ReconcileAdvertised` で applyMu を取ります。各 plugin の applyMu と GoBGP を待つ間、
+mutation mutex を取る VRF、bridge、CNI、SID port check の RPC を止めないためです。
+専用の leaf lock はこの逆転に関与しないので安全に閉じられます。
 install 側の resolve は manager の記録に加えて kernel の device 実在も照合します。teardown が
 netlink まで済んで state の persist だけ失敗した VrfDelete は error を返して manager に旧記録を
 残すので、manager だけを信じると解放済み ifindex へ grant を書けてしまうためです。
@@ -2410,8 +2412,6 @@ Copilot が行数上限でレビューできないためです。以後の追加
   あるのに無名の producer を共有しています。EVPN の withdraw は producer を
   見ずに path を消すので、名前を付けるだけでは足りません。
 - inventory 導入前の local SID と、再起動を跨ぐ広告の追跡。
-- binding 再導出を RPC の critical section の外へ出す。いま commitBinding は共有
-  mutex を握ったまま全 plugin の経路を再広告します。
 - 起動時に decap-grant map を kernel と突き合わせて stale な grant を刈る
   reconcile (data plane 境界の節)。
 - control plane half と data plane half の identity と readiness の結合

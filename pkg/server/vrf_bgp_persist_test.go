@@ -185,7 +185,7 @@ func TestVrfBgpPersist_SavedBeforePublished(t *testing.T) {
 		_, ok := mgr.Get("t1")
 		visible = append(visible, ok)
 	}
-	if _, opErr := s.bindOne(&v1.VrfBgpBinding{VrfName: "t1", Rd: "65000:1", Families: vpnv4("65000:1")}); opErr != nil {
+	if _, _, opErr := s.bindOne(&v1.VrfBgpBinding{VrfName: "t1", Rd: "65000:1", Families: vpnv4("65000:1")}); opErr != nil {
 		t.Fatal(opErr.Reason)
 	}
 	if !reflect.DeepEqual(visible, []bool{false}) {
@@ -270,7 +270,7 @@ func TestVrfBgpPersist_SaveFailureChangesNothingAndRetrySucceeds(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s, mgr, store, exp := newPersistServer(t)
-			if _, opErr := s.bindOne(&v1.VrfBgpBinding{
+			if _, _, opErr := s.bindOne(&v1.VrfBgpBinding{
 				VrfName: "t1", Rd: "65000:1", DefaultLocator: "LOC1", Redistribute: []string{"static"}, Families: vpnv4("65000:1"),
 			}); opErr != nil {
 				t.Fatal(opErr.Reason)
@@ -328,13 +328,13 @@ func TestVrfBgpPersist_ConfigDeclaredIsNotSaved(t *testing.T) {
 	ctx := context.Background()
 	s, mgr, store, _ := newPersistServer(t)
 	mgr.SetConfigDeclared([]string{"cfg"})
-	if _, opErr := s.bindOne(&v1.VrfBgpBinding{VrfName: "cfg", Rd: "65000:1", Families: vpnv4("65000:1")}); opErr != nil {
+	if _, _, opErr := s.bindOne(&v1.VrfBgpBinding{VrfName: "cfg", Rd: "65000:1", Families: vpnv4("65000:1")}); opErr != nil {
 		t.Fatal(opErr.Reason)
 	}
 	if store.writes != 0 {
 		t.Fatalf("a config binding was saved: %+v", store.last())
 	}
-	if _, opErr := s.bindOne(&v1.VrfBgpBinding{VrfName: "api", Rd: "65000:2", Families: vpnv4("65000:2")}); opErr != nil {
+	if _, _, opErr := s.bindOne(&v1.VrfBgpBinding{VrfName: "api", Rd: "65000:2", Families: vpnv4("65000:2")}); opErr != nil {
 		t.Fatal(opErr.Reason)
 	}
 	if _, err := s.AddRouteTarget(ctx, connect.NewRequest(&v1.AddRouteTargetRequest{
@@ -352,7 +352,7 @@ func TestVrfBgpPersist_ConfigDeclaredIsNotSaved(t *testing.T) {
 	}
 	// A failing file does not stand in the way of a config binding.
 	store.setErr(errors.New("disk full"))
-	if _, opErr := s.bindOne(&v1.VrfBgpBinding{VrfName: "cfg", Rd: "65000:1", Families: vpnv4("65000:1")}); opErr != nil {
+	if _, _, opErr := s.bindOne(&v1.VrfBgpBinding{VrfName: "cfg", Rd: "65000:1", Families: vpnv4("65000:1")}); opErr != nil {
 		t.Fatalf("config binding refused by the state file: %s", opErr.Reason)
 	}
 	if resp := unbindOne(t, s, "cfg"); len(resp.GetErrors()) > 0 {
@@ -410,7 +410,7 @@ func TestVrfBgpPersist_ConcurrentRPCs(t *testing.T) {
 				name := fmt.Sprintf("t%d", (g+i)%5)
 				switch i % 4 {
 				case 0:
-					_, _ = s.bindOne(&v1.VrfBgpBinding{VrfName: name, Rd: fmt.Sprintf("65000:%d", g), Families: vpnv4("65000:1")})
+					_, _, _ = s.bindOne(&v1.VrfBgpBinding{VrfName: name, Rd: fmt.Sprintf("65000:%d", g), Families: vpnv4("65000:1")})
 				case 1:
 					_, _ = s.AddRouteTarget(ctx, connect.NewRequest(&v1.AddRouteTargetRequest{
 						VrfName: name, Family: "vpnv4", RouteTarget: &v1.VrfBgpRouteTarget{Rt: fmt.Sprintf("65000:%d", 100+i), Direction: "both"},

@@ -50,10 +50,13 @@ type BindingGetter interface {
 
 // FdbRegistrar is the FDB-watcher surface the bridge facet lifecycle drives:
 // an attached bridge's MAC learning feeds fdb_map (and EVPN RT2 when auto-
-// advertise is on). *netlinkwatch.FDBWatcher satisfies it; tests use a fake.
+// advertise is on), and a detached bridge domain's learned MACs leave it
+// (ForgetBridgeDomain). *netlinkwatch.FDBWatcher satisfies it; tests use a
+// fake.
 type FdbRegistrar interface {
 	RegisterBridge(ifindex int, bdID uint16)
 	UnregisterBridge(ifindex int)
+	ForgetBridgeDomain(bdID uint16, onPort func(oif uint32) bool) error
 }
 
 // VrfServer is the Connect RPC handler for VrfService: the single VRF
@@ -977,8 +980,12 @@ func (s *VrfServer) bridgeIfindexInUseLocked(vrfName string, ifindex uint32) (in
 // while a SID other than the exporter's own lifecycle SIDs references it, or
 // while a port added at runtime is still enslaved to it),
 // unregisters the FDB watcher, disables EVPN auto-advertise for the bd,
-// clears the facet, and asks for a replay of the EVPN loc-rib so the
-// received routes installed into the bd are removed. Ordering keeps a failed device delete fully retryable —
+// removes the MACs learned on the bridge's ports from fdb_map, clears the
+// facet, and asks for a replay of the EVPN loc-rib so the received routes
+// installed into the bd are removed. Nothing else would remove those MACs
+// once the bridge is unwatched, so a bridge attached later with the same
+// bd_id would forward them to the old ports. When their removal fails, the
+// detach completes and its error says so. Ordering keeps a failed device delete fully retryable —
 // the watcher stays registered and EVPN stays enabled until the delete
 // actually succeeded (the old bridge path unregistered the watcher first and
 // left the bridge unwatched on failure).
@@ -1027,6 +1034,7 @@ func (s *VrfServer) VrfBridgeDetach(
 	if err := s.refuseRuntimeMembers(v.Bridge.Name); err != nil {
 		return nil, err
 	}
+	ports := s.bridgePorts(ifindexes)
 	err = s.bridges.DeleteBridge(v.Bridge.Name)
 	// The delete drops the bridge from the members of the VRF devices that
 	// listed it, also when its record could not be saved.
@@ -1040,6 +1048,7 @@ func (s *VrfServer) VrfBridgeDetach(
 	if s.evpn != nil {
 		s.evpn.Disable(v.Bridge.BdID)
 	}
+	forgetErr := s.fdb.ForgetBridgeDomain(v.Bridge.BdID, ports)
 	s.mgr.RemoveBridge(vrfName)
 	// Receive side: the routes installed into the bridge domain resolved
 	// through this facet. The import filter is unchanged, so nothing else
@@ -1051,7 +1060,55 @@ func (s *VrfServer) VrfBridgeDetach(
 			s.requestReplay([]bgp.Family{bgp.FamilyEVPN})
 		}
 	}
+	if forgetErr != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf(
+			"bridge detached, but the MACs learned on its ports may stay in fdb_map; "+
+				"vinbero fdb flush --yes --keep-static --bd-id %d removes them, and with them the bridge domain's other dynamic entries: %w",
+			v.Bridge.BdID, forgetErr))
+	}
 	return connect.NewResponse(&v1.VrfBridgeDetachResponse{}), nil
+}
+
+// bridgePorts reports which interfaces were the ports of the bridge, under
+// any of its ifindexes brs, just before its deletion: the bridge itself,
+// whose own address the watcher syncs to fdb_map on it, its slaves, and the parent
+// of a VLAN subinterface among them, the port XDP learns a frame of that
+// subinterface on (with the MACs of any other circuit of the bridge domain
+// on that parent: fdb_map does not tell the VLANs apart). A failed read of
+// the interfaces, or an ifindex of the bridge that is not among them any
+// more (the bridge was deleted, or re-created under another ifindex,
+// outside Vinbero, or deleted by an earlier detach that could not save its
+// record), gives nil, which the flush of the detach takes as every port of
+// the bridge domain: the ports the gone bridge had cannot be told then,
+// and leaving a MAC on a port that now serves another bridge domain is
+// worse than learning a circuit's MAC again.
+func (s *VrfServer) bridgePorts(brs []uint32) func(oif uint32) bool {
+	links, err := s.links()
+	if err != nil {
+		s.logger.Warn("read the interfaces before a bridge detach; its flush covers every port of the bridge domain",
+			zap.Uint32s("bridge_ifindexes", brs), zap.Error(err))
+		return nil
+	}
+	ports := make(map[uint32]bool, len(brs))
+	for _, br := range brs {
+		if _, ok := links[br]; !ok {
+			return nil
+		}
+		ports[br] = true
+	}
+	if len(ports) == 0 {
+		return nil
+	}
+	for ifindex, l := range links {
+		if l.Master == 0 || !slices.Contains(brs, l.Master) {
+			continue
+		}
+		ports[ifindex] = true
+		if l.VLANOf != 0 {
+			ports[l.VLANOf] = true
+		}
+	}
+	return func(oif uint32) bool { return ports[oif] }
 }
 
 // runtimeMemberLister reports the ports added to a bridge at runtime

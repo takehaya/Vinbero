@@ -117,7 +117,9 @@ type FDBWatcher struct {
 	// zero value is the kernel.
 	deviceAddr func(ifindex int) (net.HardwareAddr, error)
 	// localMu keeps a reconcile re-announcement from landing after the
-	// withdrawal of the MAC it read.
+	// withdrawal of the MAC it read, and a bridge's FDB entry from being
+	// learned after the bridge domain's local MACs were flushed
+	// (ForgetBridgeDomain).
 	localMu sync.Mutex
 	// claimer lets a local MAC take the place of a route's entry. Nil:
 	// a route's entry always stays. Guarded by mu.
@@ -173,11 +175,50 @@ func (w *FDBWatcher) syncBridge(ifindex int, bdID uint16) {
 	}
 }
 
-// UnregisterBridge removes a bridge from the FDB watch list.
+// UnregisterBridge removes a bridge from the FDB watch list. The MACs it
+// learned stay in fdb_map: the bridge domain may go on under another bridge.
+// A bridge domain that goes away has them removed by ForgetBridgeDomain.
 func (w *FDBWatcher) UnregisterBridge(ifindex int) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.allowed, ifindex)
+}
+
+// ForgetBridgeDomain removes from fdb_map the MACs of bdID learned on the
+// ports onPort accepts (nil: any port), the ports of its bridge, and tells
+// the MAC sinks and the claimer they are gone, as a bridge's RTM_DELNEIGH
+// would. The MACs learned on the bridge domain's other ports, such as an
+// L2 circuit that is no bridge port, stay, and so do remote, static and
+// owned entries. On an error, those removed before it are reported gone
+// too.
+//
+// Call it after every bridge of the bridge domain is unregistered: once
+// nothing watches the bridge, its removal sends no event the watcher
+// takes, so the entries would go only by the fdb_aging_seconds pass, and
+// in a tc-mode bridge domain never without one (ageLocal passes it by once
+// it has no bridge). Meanwhile a bridge attached again with the same bd_id
+// would forward to the old bridge's ports, and EVPN would advertise their
+// MACs again. A replay of the bridge's FDB that read it before the
+// unregistration learns nothing afterwards (learnFromBridge).
+func (w *FDBWatcher) ForgetBridgeDomain(bdID uint16, onPort func(oif uint32) bool) error {
+	if onPort == nil {
+		onPort = func(uint32) bool { return true }
+	}
+	w.localMu.Lock()
+	defer w.localMu.Unlock()
+	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(onPort, func(k bpf.FdbKey) bool { return k.BdId != bdID })
+	w.mu.RLock()
+	sinks := w.snapshotMACSinks()
+	w.mu.RUnlock()
+	for _, k := range gone {
+		mac := net.HardwareAddr(append([]byte(nil), k.Mac[:]...))
+		w.notifyMAC(sinks, bdID, mac, false)
+		w.releaseLocal(bdID, mac)
+	}
+	if err != nil {
+		return fmt.Errorf("flush the local MACs of bridge domain %d: %w", bdID, err)
+	}
+	return nil
 }
 
 // Start begins watching FDB updates in the calling thread's network
@@ -888,7 +929,20 @@ func (w *FDBWatcher) forgetFromBridge(sinks []MACSink, bdID uint16, neigh *netli
 // route on every PE for each port. It is withdrawn in case it was advertised
 // before the bridge took it over. A live entry (claim) may take the place of
 // a route's entry (learnLocal); a device address never does.
+//
+// It learns only while the bridge is still registered under bdID, checked
+// under localMu: a caller read the registration before it listed or
+// received the entry, and a detach in between (ForgetBridgeDomain) must
+// not have an entry of the gone bridge written after its flush.
 func (w *FDBWatcher) learnFromBridge(sinks []MACSink, bdID uint16, n *netlink.Neigh, claim bool) {
+	w.localMu.Lock()
+	defer w.localMu.Unlock()
+	w.mu.RLock()
+	registered, ok := w.allowed[n.MasterIndex]
+	w.mu.RUnlock()
+	if !ok || registered != bdID {
+		return
+	}
 	if w.isDeviceAddress(n) {
 		w.syncAndNotify(nil, bdID, n.HardwareAddr, n.LinkIndex, false)
 		w.notifyMAC(sinks, bdID, n.HardwareAddr, false)

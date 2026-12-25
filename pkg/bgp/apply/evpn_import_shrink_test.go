@@ -159,5 +159,6 @@ func (bridgeOps) RecordedMembers() (vrfs, bridges map[string][]string) { return 
 
 type fdbRegistrar struct{}
 
-func (fdbRegistrar) RegisterBridge(int, uint16) {}
-func (fdbRegistrar) UnregisterBridge(int)       {}
+func (fdbRegistrar) RegisterBridge(int, uint16)                         {}
+func (fdbRegistrar) UnregisterBridge(int)                               {}
+func (fdbRegistrar) ForgetBridgeDomain(uint16, func(uint32) bool) error { return nil }
