@@ -3,6 +3,7 @@ package plugin_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -446,9 +447,15 @@ func TestPluginAuxMarshalErrorSendsNothing(t *testing.T) {
 	}
 }
 
-// The size limit applies to the Go type's in-memory size, padding included,
-// since that is what the C struct occupies.
+// The size limit applies to the size of the C struct T mirrors, padding
+// included. A packed mirror is smaller in C than Go lays it out.
 func TestNewPluginAuxSizeLimit(t *testing.T) {
+	type packedFits struct {
+		A uint8
+		B [31]uint64
+		C [7]byte
+		_ plugin.Packed
+	} // 256 bytes in C; Go adds 7 after A and 1 at the end
 	type paddedFits struct {
 		A uint8
 		B uint64
@@ -459,6 +466,14 @@ func TestNewPluginAuxSizeLimit(t *testing.T) {
 		B uint64
 		C [241]byte
 	} // 257 rounded up to 264; only 250 bytes are data
+	type packedOver struct {
+		_ plugin.Packed
+		A uint8
+		B [32]struct {
+			X uint32
+			Y uint8
+		}
+	} // 1 + 32 * 8 = 257 in C: the elements keep their padding
 
 	tests := []struct {
 		name      string
@@ -468,10 +483,13 @@ func TestNewPluginAuxSizeLimit(t *testing.T) {
 		{"256 bytes", func() { plugin.NewPluginAux[[256]byte](newFakeAuxServer(), "endpoint", 32) }, ""},
 		{"256 bytes including padding", func() { plugin.NewPluginAux[paddedFits](newFakeAuxServer(), "endpoint", 32) }, ""},
 		{"empty struct", func() { plugin.NewPluginAux[struct{}](newFakeAuxServer(), "endpoint", 32) }, ""},
+		{"256 bytes packed, more in Go", func() { plugin.NewPluginAux[packedFits](newFakeAuxServer(), "endpoint", 32) }, ""},
 		{"257 bytes", func() { plugin.NewPluginAux[[257]byte](newFakeAuxServer(), "endpoint", 32) },
 			"PluginAux[T] size 257 exceeds SidAuxPluginRawMax (256)"},
 		{"over the limit only through padding", func() { plugin.NewPluginAux[paddedOver](newFakeAuxServer(), "endpoint", 32) },
 			"PluginAux[T] size 264 exceeds SidAuxPluginRawMax (256)"},
+		{"packed, over the limit through nested padding", func() { plugin.NewPluginAux[packedOver](newFakeAuxServer(), "endpoint", 32) },
+			"PluginAux[T] size 257 exceeds SidAuxPluginRawMax (256)"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -519,4 +537,252 @@ func TestPluginAuxUint64AboveInt64RoundTrip(t *testing.T) {
 			}
 		})
 	}
+}
+
+// flagLimitBTF is the BTF of struct { __u8 flag; __u32 limit; }: the daemon
+// writes limit at byte 4, after three bytes of padding.
+func flagLimitBTF() *btf.Struct {
+	return &btf.Struct{
+		Name: "flag_limit",
+		Size: 8,
+		Members: []btf.Member{
+			{Name: "flag", Type: &btf.Int{Name: "__u8", Size: 1, Encoding: btf.Unsigned}, Offset: 0},
+			{Name: "limit", Type: &btf.Int{Name: "__u32", Size: 4, Encoding: btf.Unsigned}, Offset: 32},
+		},
+	}
+}
+
+// A T whose padding is declared as a _ field reads back what the daemon
+// wrote. Without that field encoding/binary would read limit from byte 1,
+// so Get refuses T instead of returning a wrong value; Alloc still works.
+func TestPluginAuxGetPaddedStruct(t *testing.T) {
+	type declared struct {
+		Flag  uint8 `json:"flag"`
+		_     [3]byte
+		Limit uint32 `json:"limit"`
+	}
+	type implicit struct {
+		Flag  uint8  `json:"flag"`
+		Limit uint32 `json:"limit"`
+	}
+	ctx := context.Background()
+
+	srv := newFakeAuxServer()
+	srv.auxType = flagLimitBTF()
+	good := plugin.NewPluginAux[declared](srv, "endpoint", 32)
+	idx, err := good.Alloc(ctx, declared{Flag: 1, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := good.Get(ctx, idx); err != nil || got != (declared{Flag: 1, Limit: 100}) {
+		t.Errorf("Get with declared padding = (%+v, %v), want {Flag:1 Limit:100}", got, err)
+	}
+
+	bad := plugin.NewPluginAux[implicit](srv, "endpoint", 32)
+	idx, err = bad.Alloc(ctx, implicit{Flag: 1, Limit: 100})
+	if err != nil {
+		t.Fatalf("Alloc with implicit padding: %v", err)
+	}
+	gets := len(srv.gets)
+	got, err := bad.Get(ctx, idx)
+	want := "aux type: field plugin_test.implicit.Limit is at byte 4 in C, but encoding/binary " +
+		"would read it from byte 1; declare the 3 bytes of padding before it as a _ field, " +
+		"at the end of the type of a nested struct or array element when they end it, " +
+		"or declare _ plugin.Packed in T if the C struct is packed"
+	if err == nil || err.Error() != want {
+		t.Fatalf("Get with implicit padding = (%+v, %v), want error %q", got, err, want)
+	}
+	if got != (implicit{}) || len(srv.gets) != gets {
+		t.Errorf("Get returned %+v and made %d RPCs with the layout error, want the zero value and none", got, len(srv.gets)-gets)
+	}
+}
+
+// A packed C struct puts limit right after flag, at byte 1: the daemon
+// writes it there, and a T that declares plugin.Packed reads it from there.
+func TestPluginAuxGetPackedStruct(t *testing.T) {
+	type packed struct {
+		_     plugin.Packed
+		Flag  uint8  `json:"flag"`
+		Limit uint32 `json:"limit"`
+	}
+	ctx := context.Background()
+	srv := newFakeAuxServer()
+	srv.auxType = flagLimitBTF()
+	srv.auxType.Size = 5
+	srv.auxType.Members[1].Offset = 8
+	aux := plugin.NewPluginAux[packed](srv, "endpoint", 32)
+	idx, err := aux.Alloc(ctx, packed{Flag: 1, Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if js := srv.allocs[0].GetJson(); js != `{"flag":1,"limit":100}` {
+		t.Errorf("Alloc sent %s, want the marker left out", js)
+	}
+	if got, err := aux.Get(ctx, idx); err != nil || got != (packed{Flag: 1, Limit: 100}) {
+		t.Errorf("Get = (%+v, %v), want {Flag:1 Limit:100}", got, err)
+	}
+}
+
+// Get decodes the fields of T from the offsets the C struct gives them, at
+// any depth. It refuses, without an RPC and without panicking, every T that
+// encoding/binary would read from other offsets, or could not read at all.
+func TestPluginAuxGetLayout(t *testing.T) {
+	type tail struct {
+		A uint32
+		B uint8
+	} // C: 3 bytes of padding at the end
+	type blankTail struct {
+		A uint32
+		B uint8
+		_ [3]byte
+	}
+	type nested struct {
+		X  uint32
+		In struct {
+			A uint8
+			B uint16
+		}
+	}
+	type afterTail struct {
+		T tail
+		C uint8
+	}
+	type packedOuter struct {
+		_  plugin.Packed
+		X  uint8
+		In struct {
+			A uint8
+			B uint32
+		} // C: struct inner keeps its padding inside a packed struct
+	}
+	type packedAfterTail struct {
+		_ plugin.Packed
+		X uint8
+		T tail
+		C uint8
+	}
+	type afterBlank struct {
+		T tail
+		_ [3]byte // C: a member after the padding of T
+		C uint32
+	}
+	type wide struct {
+		A uint32
+		B uint64
+	}
+	type pad struct {
+		A   uint8
+		pad [3]byte
+		B   uint32
+	}
+	_ = pad{}.pad // binary.Read cannot set this field
+	type withInt struct{ N int }
+	type blankMember struct {
+		A uint8
+		_ uint32 // C: __u32 reserved, at byte 4
+		B uint8
+	}
+
+	le := binary.LittleEndian
+	t.Run("padding only at the end", func(t *testing.T) {
+		raw := le.AppendUint32(nil, 7)
+		checkDecode(t, append(raw, 9, 0xff, 0xff, 0xff), tail{A: 7, B: 9})
+	})
+	t.Run("array of elements with declared padding", func(t *testing.T) {
+		raw := append(le.AppendUint32(nil, 1), 2, 0, 0, 0)
+		raw = append(le.AppendUint32(raw, 3), 4, 0, 0, 0)
+		checkDecode(t, raw, [2]blankTail{{A: 1, B: 2}, {A: 3, B: 4}})
+	})
+	t.Run("padding declared at the end of a nested struct", func(t *testing.T) {
+		type afterDeclared struct {
+			T blankTail
+			C uint32
+		}
+		raw := append(le.AppendUint32(nil, 1), 2, 0xff, 0xff, 0xff)
+		checkDecode(t, le.AppendUint32(raw, 3), afterDeclared{T: blankTail{A: 1, B: 2}, C: 3})
+	})
+	t.Run("embedded struct of an unexported type", func(t *testing.T) {
+		type flat struct {
+			blankTail
+			C uint32
+		}
+		raw := append(le.AppendUint32(nil, 1), 2, 0, 0, 0)
+		checkDecode(t, le.AppendUint32(raw, 3), flat{blankTail: blankTail{A: 1, B: 2}, C: 3})
+	})
+	t.Run("packed struct with a nested struct that declares its padding", func(t *testing.T) {
+		type packed struct {
+			_ plugin.Packed
+			X uint8
+			T blankTail
+			C uint8
+		}
+		raw := append([]byte{1}, le.AppendUint32(nil, 2)...)
+		checkDecode(t, append(raw, 3, 0, 0, 0, 4), packed{X: 1, T: blankTail{A: 2, B: 3}, C: 4})
+	})
+	t.Run("blank of a type with unexported fields", func(t *testing.T) {
+		type hidden struct{ x uint32 }
+		type withHidden struct {
+			A uint32
+			_ hidden
+			B uint32
+		}
+		_ = hidden{}.x
+		raw := le.AppendUint32(le.AppendUint32(nil, 1), 0xffffffff)
+		checkDecode(t, le.AppendUint32(raw, 2), withHidden{A: 1, B: 2})
+	})
+	for _, tc := range []struct {
+		name    string
+		get     func(vinberov1connect.PluginServiceClient) error
+		wantErr string
+	}{
+		{"padding inside a nested struct", getWith[nested],
+			"aux type: field plugin_test.nested.In.B is at byte 6 in C, but encoding/binary would read it from byte 5"},
+		{"field after a struct that ends in padding", getWith[afterTail],
+			"aux type: field plugin_test.afterTail.C is at byte 8 in C, but encoding/binary would read it from byte 5"},
+		{"padding declared after a struct that ends in padding", getWith[afterBlank],
+			"aux type: field plugin_test.afterBlank.C is at byte 12 in C, but encoding/binary would read it from byte 8"},
+		{"elements that end in padding", getWith[[2]tail],
+			"aux type: field [2]plugin_test.tail[1].A is at byte 8 in C, but encoding/binary would read it from byte 5"},
+		{"uint64 after uint32", getWith[wide],
+			"aux type: field plugin_test.wide.B is at byte 8 in C, but encoding/binary would read it from byte 4; " +
+				"declare the 4 bytes of padding before it"},
+		{"padding inside a struct nested in a packed one", getWith[packedOuter],
+			"aux type: field plugin_test.packedOuter.In.B is at byte 5 in C, but encoding/binary would read it from byte 2"},
+		{"field after a struct that ends in padding, in a packed struct", getWith[packedAfterTail],
+			"aux type: field plugin_test.packedAfterTail.C is at byte 9 in C, but encoding/binary would read it from byte 6"},
+		{"blank member that C aligns", getWith[blankMember],
+			"aux type: field plugin_test.blankMember.B is at byte 8 in C, but encoding/binary would read it from byte 5"},
+		{"named unexported padding", getWith[pad],
+			"aux type: field plugin_test.pad.pad is unexported"},
+		{"int field", getWith[withInt],
+			"aux type plugin_test.withInt is not fixed size"},
+		{"slice", getWith[[]uint32], "aux type []uint32 is not fixed size"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A server that fails every call: the layout error must come first.
+			srv := newFakeAuxServer()
+			srv.err = errors.New("RPC made")
+			err := tc.get(srv)
+			if err == nil || !strings.HasPrefix(err.Error(), tc.wantErr) {
+				t.Fatalf("Get error = %v, want one starting %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// checkDecode has Get read raw, laid out as the C struct would be, into T.
+func checkDecode[T comparable](t *testing.T, raw []byte, want T) {
+	t.Helper()
+	slot := make([]byte, bpf.SidAuxPluginRawMax)
+	copy(slot, raw)
+	srv := &rawGetServer{fakeAuxServer: newFakeAuxServer(), raw: slot}
+	got, err := plugin.NewPluginAux[T](srv, "endpoint", 32).Get(context.Background(), 1)
+	if err != nil || got != want {
+		t.Errorf("Get = (%+v, %v), want %+v", got, err, want)
+	}
+}
+
+func getWith[T any](client vinberov1connect.PluginServiceClient) error {
+	_, err := plugin.NewPluginAux[T](client, "endpoint", 32).Get(context.Background(), 1)
+	return err
 }

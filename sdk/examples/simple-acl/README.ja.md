@@ -2,13 +2,14 @@
 
 外側の IPv6 の送信元アドレスが、userspace から書き込む deny-list にあるパケットを drop します。
 この deny-list は BPF の hash map である `acl_deny_map` です。
-それ以外のパケットは、そのまま通します。
+それ以外のパケットは `bpf_tail_call` で vinbero の built-in の End に渡すので、SID は ACL の付いた End として働きます。
+`XDP_PASS` を返すと、パケットは SID を宛先にしたままカーネルへ渡り、その SID を持たないカーネルは処理しません。
 
 この example は次のことを示します。
 
 - VLAN の段数が変わっても verifier の検査を通るように、`CALL_WITH_CONST_L3` で外側の IPv6 ヘッダを読みます。
 - plugin が所有する `BPF_MAP_TYPE_HASH` を定義します。この map は、登録時に vinbero が作り、登録解除のときに削除します。
-- vinbero の SRv6 pipeline と組み合わせます。`sid_endpoint_progs[32]` に登録し、SID をそこに向けます。
+- vinbero の SRv6 pipeline と組み合わせます。`sid_endpoint_progs[32]` に登録して SID をそこに向け、通すパケットは `sid_endpoint_progs` の built-in の End に tail call します。
 
 ## ビルド
 

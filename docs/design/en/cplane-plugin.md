@@ -459,12 +459,17 @@ touching anyone else's key is a different problem, covered in the scope section.
 
 A plugin with an input policy can also declare its headend per group
 (`PLUGIN_APPLY_KIND_GROUPS`). A group is a set of headend entries under a key the plugin
-assigns; the plugin picks the key, such as a route key or a prefix. A transaction names
+assigns; the plugin picks the key, UTF-8 text such as a prefix. The route key of an IP,
+VPN or opaque family is a byte string (a VPN family's starts with the RD), so it is
+formatted, as RD and prefix or in hex, before it is used as a key. A transaction names
 only the groups that changed, and for each group it writes the whole content
 (`PluginGroupReplace`). The host passes the reconciler only the difference from the
 entries that group held before, and does not touch groups that are not named. A group with
 an empty headend disappears. The empty key is the group for the composition headend, so it
-cannot be used. Writing the same key twice in one transaction is refused.
+cannot be used. A key starting with NUL is the host's and is refused. Writing the same key
+twice in one transaction is refused. A group with text that is not valid UTF-8 makes its
+chunk undecodable and fails the whole declaration, so the SDK refuses that group before it
+sends anything.
 
 A group carries an input context and sources. As with composition entries, its entries are
 checked for capability, scope, encoding and VRF against that context. A source is the
@@ -747,6 +752,41 @@ identifier, exceeding `max_paths`, the plugin's `INPUT_INCOMPLETE`, and exceedin
 recorded paths. Even when this fault happens in the middle of a deletion that keeps groups that
 name sources, local SIDs are released after all groups are deleted.
 
+The input comes back when the plugin has taken the whole replay after the fault and that replay
+is published. A live event does not bring it back. When the limit of recorded paths is exceeded,
+the host replays as soon as the deletion is done, as for an input loss. For the other faults the
+cause may still be there, so the host replays after a wait (when a peer advertises a new path
+before it withdraws the old one and exceeds `max_paths` for a moment, for example, the replay
+after the wait brings the input back).
+The wait is 1 second after the first fault, doubles each time a replay fails again, and is at
+most 5 minutes. A fault counts once per replay: a later batch of the failed input that fails
+again does not count. A fault within 1 minute of the publication of the replay that brought the
+input back continues the count, and a fault after that minute, or after an input loss or a trap
+since, starts again from 1 second. When a replay for an input loss or a trap is already waiting,
+the fault neither cancels nor delays it, and an input loss after the fault is replayed at once as
+well.
+
+A plugin that stays over its limit gets one replay every 5 minutes. In one replay the host reads
+the routes of the plugin's families from the rib and makes them events (10,000 events for 10,000
+routes), matches them against the input policy and hands up to `max_paths` paths to the plugin.
+A batch that contains a path over the limit fails without reaching the plugin. After the failure,
+each later batch runs the output deletion again (nothing is left to delete). While the replay waits,
+`delivery_idle` is false.
+
+The host logs the cause as a warning once per fault, and not again when a replay fails again for
+the same cause. When a replay brings the input back, it logs info once. The input fault in the
+plugin's stats (`input_fault`) shows, after the cause, the time until the next replay and the
+number of faults in a row. The input fault of an `INPUT_INCOMPLETE` without a reason is
+`the plugin reported its input incomplete`. The input fault is cleared when a replay starts after the deletion is
+done, and comes back if that replay fails again. A replay that starts before the deletion is done
+cannot be published, so the host replays once more after the deletion. Unless a replay is already
+asked for, that replay waits as one after a replay that failed again (from 1 second after an input
+loss or a trap that followed the replay that brought it back), so a deletion that fails now and then does not cost
+a replay each time. While the deletion is not done and the wait is over, the
+input fault says that the host replays once the outputs are removed. A replay whose reading of the rib fails is retried on its own schedule (100 ms, doubling, at
+most 5 seconds) until a reading succeeds, without the wait of the fault. A plugin the host stopped
+(dead) is not replayed, and its input fault stays the cause it was stopped for.
+
 T_stale is set by the input policy's `stale_seconds`. 0 means 5 seconds, and the allowed range
 is 1 to 30 seconds (only 0 under `STRICT`). It is used both as the grace period for waiting on
 delivery and as the upper limit for keeping affected groups. Registration is refused when
@@ -761,7 +801,8 @@ SID's address only for the hold, so it is safe if the 25 seconds of propagation 
 fit within the hold. With a hold of 0 (the default) nothing is protected, but the 5-second grace
 for waiting on delivery existed before, so up to 5 seconds is allowed. An operator who wants to
 avoid stale forwarding chooses `REMOVE` or `STRICT`. This check assumes the local node's
-setting is the same across the whole domain.
+setting is the same across the whole domain, and that a node keeps its holds through a
+restart, which needs `settings.pin_maps` there ([configuration.md](configuration.md#settingssid_hold_time_sec)).
 
 For an owner with keyed groups, the sweeper runs a full apply every 30 seconds even without a
 declaration, and repairs entries changed outside the reconciler. When the apply fails, it waits
@@ -1120,6 +1161,11 @@ are refused, so a `::/0` catch-all cannot be written.
 
 Narrowing the scope to remove a VRF from the list makes the prune at registration delete that
 VRF's entries. Entries for a VRF that lost its name are also deleted as out of range.
+
+A plugin headend entry has no `args_offset`, so H.M.GTP4.D and H.M.GTP6.D, which write
+Args.Mob.Session into the last SID at that offset, are refused as its mode: with offset 0 the
+arguments would overwrite that SID's locator. Such entries are created with Headendv4Create /
+Headendv6Create.
 
 There is room to later allow "the prefixes of routes delivered to the plugin under its claimed
 behavior" as an element of scope. This is not adopted now. The demux narrows only by family and
@@ -1516,7 +1562,7 @@ sent. Without this, a withdraw that arrived later would delete another producer'
 and the deleted side would stay convinced it is still advertising.
 
 Duplicate advertises are refused too. There is only one path per NLRI, so overwriting would
-discard the UUID of the producer that sent first; when the later sender withdraws, the route
+discard the record of the path the first sender advertised; when the later sender withdraws, the route
 itself disappears, while the first sender, convinced it is still advertising, does not put it
 back. The first sender keeps it, and the refused side is given the reason.
 
@@ -1590,11 +1636,10 @@ A binding's `MaxPrefixes` counts plugin advertisements and auto-advertise advert
 separately. The exporter's route count lives in `pkg/bgp/export` and is not visible from here,
 so a VRF where both run can hold up to each limit.
 
-EVPN, MUP and SR Policy advertises have no producer name. SR Policy and MUP have only one writer
-each, so there is nothing to separate, but EVPN has two, the auto-advertise exporter and operator
-RPCs, which are currently the same anonymous producer. Moreover, an EVPN withdraw deletes the path
-without looking at the producer, so adding a name is not enough; the withdraw side has to be
-rebuilt. This is left as a separate change.
+MUP and SR Policy advertises have no producer name. Their writers are two RPC services each, and
+those refuse each other's routes themselves. EVPN has two writers in the session, the
+auto-advertise exporters and operator RPCs, and both write their EVPN routes through views with
+their producer names, so neither replaces or withdraws the other's route.
 
 The conformance harness checks only the part of scope that can be decided without a daemon.
 Whether a prefix is inside a locator and whether a VRF has a binding depend on daemon state, so
@@ -1689,7 +1734,7 @@ The code of an RPC that refused a registration depends on who should fix what.
 | code | reason for the refusal |
 |---|---|
 | `INVALID_ARGUMENT` | An error in the registration's content. This covers the name, family, module, a config the plugin does not accept, the input policy (a grant without route targets, an unknown family, out-of-range values and so on), and missing capabilities or scope needed for delegation. It will not pass until the content, or the daemon configuration it depends on, is fixed. |
-| `FAILED_PRECONDITION` | Another registration holds what was requested. This covers conflicts over behaviors, slots, locators and delegations, and changes to the input policy of a plugin that is registered or unrestored. Once the holder is `unregister`ed, it is no longer refused for this reason. |
+| `FAILED_PRECONDITION` | Another registration holds what was requested. This covers conflicts over behaviors, slots, locators and delegations, and changes to the input policy of a plugin that is registered or unrestored. Once the holder is `unregister`ed, it is no longer refused for this reason. Every plugin call also answers this when the plugin store directory could not be created at startup; the message names the path, and it lasts until a restart with a usable path ([persistence.md](persistence.md)). |
 | `PERMISSION_DENIED` | Native plugins are disabled by configuration. |
 | `INTERNAL` | A failure that is none of the above. Besides daemon-side failures, this includes a module that could not finish initialization or configure. |
 
@@ -2190,8 +2235,10 @@ The example is in `sdk/examples/cplane-custom-behavior`. It builds its headend f
 does not use reflection, and its compatibility with the generated protobuf types the daemon uses is
 tested.
 The registration is read with `guest.Grants()`, and the configuration is decoded as JSON with `jsonconfig`.
-`jsonconfig` requires `schema_version` and, at every level, refuses unknown keys, keys whose case
-does not match the json name, duplicate keys in the same object, `null`, and multiple JSON values.
+`jsonconfig` requires `schema_version` and, at every level (inside arrays and map values too),
+refuses unknown keys, keys whose case does not match the json name, duplicate keys in the same
+object, `null`, and multiple JSON values. It also refuses more elements than a fixed-length Go array
+holds.
 It uses `encoding/json`, so it is a package separate from the base SDK.
 
 A harness for trying a plugin without a daemon is in `sdk/go/cplaneharness`.

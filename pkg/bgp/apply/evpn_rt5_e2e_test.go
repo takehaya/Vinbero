@@ -109,7 +109,7 @@ func TestEVPNRT5_TwoSpeakerAndRestart(t *testing.T) {
 			}
 		}
 	})
-	vrfBgpSrv := server.NewVrfBgpServer(vrfMgr, nil, nil, nil, nil, nil)
+	vrfBgpSrv := server.NewVrfBgpServer(vrfMgr, nil, nil, nil, nil)
 
 	if err := pe2.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.3", PeerASN: asn, Passive: true,

@@ -140,17 +140,25 @@ func (r *Reconciler) removeGate(af Family, key ID) error {
 
 // PruneUnreferencedMUPGates runs after persistent uplink inventories have seeded
 // their references. gateMu also protects gates held by a live built-in apply.
+// It walks the owner records, not the entries: a record whose entry is gone
+// (a stop between the two deletes, with pinned maps) would otherwise stay
+// and refuse every other owner's headend on that prefix.
 func (r *Reconciler) PruneUnreferencedMUPGates() error {
 	r.gateMu.Lock()
 	defer r.gateMu.Unlock()
 	for _, af := range []Family{AFv4, AFv6} {
-		entries, err := OwnedEntries(r.maps, MUPGateOwner, af)
+		owned, err := ownedIDs(r.maps, MUPGateOwner, af)
 		if err != nil {
 			return err
 		}
-		for _, e := range entries {
-			if len(r.gateRefs[gateID(af, e.VRF, e.TriggerPrefix)]) == 0 {
-				if err = r.remove(af, e.ID(), MUPGateOwner); err != nil {
+		keys := make([]ID, 0, len(owned))
+		for key := range owned {
+			keys = append(keys, key)
+		}
+		sortIDs(keys)
+		for _, key := range keys {
+			if len(r.gateRefs[gateID(af, key.VRF, key.Prefix)]) == 0 {
+				if err = r.remove(af, key, MUPGateOwner); err != nil {
 					return err
 				}
 			}

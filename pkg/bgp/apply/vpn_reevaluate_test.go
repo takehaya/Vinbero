@@ -89,7 +89,8 @@ func (r *fakeRIB) replay(families []bgp.Family) error {
 	return err
 }
 
-// evpnReplay is what the daemon hands the server as its EVPN replay.
+// evpnReplay replays the EVPN routes at once, where the daemon's server
+// asks its replayer for the same replay.
 func (r *fakeRIB) evpnReplay() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -127,7 +128,7 @@ func newVPNLabWithFib(t *testing.T, f fib.Injector) *vpnLab {
 
 	cfg := &config.Config{}
 	cfg.BGP.Global.SourceLocator = sourceLocator
-	srv := server.NewServer(cfg, nil, nil, nil, locs, bindings, nil, nil, nil, nil, a, nil, nil, nil, rib.evpnReplay, rib.replay, logger)
+	srv := server.NewServer(cfg, nil, nil, nil, locs, bindings, nil, nil, nil, nil, a, nil, nil, nil, rib.replay, logger)
 	srv.Setup()
 	ts := httptest.NewServer(srv.Mux())
 	t.Cleanup(ts.Close)

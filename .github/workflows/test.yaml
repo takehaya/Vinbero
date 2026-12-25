@@ -132,8 +132,12 @@ jobs:
           make -C sdk/examples/plugin-custom-cdplane-behavior BPF_CLANG=clang-18
           make -C sdk/examples/plugin-opaque-session BPF_CLANG=clang-18
 
-      # pkg/bpf's TestPluginSlotEquivalence compares these plugins with the
-      # built-in programs, TestPluginFlow_SameVerdictForOneELF parses a
+      # pkg/bpf's TestPluginSlotEquivalence and plugin_slot_forward_test.go
+      # compare these plugins with the built-in programs,
+      # TestPluginSDKMapsAreLinked reads the maps plugin-counter declares,
+      # TestPluginExamplesHandAllowedPacketsToEnd checks
+      # that the ACL and counter examples hand what they allow to the
+      # built-in End, TestPluginFlow_SameVerdictForOneELF parses a
       # negative plugin many times, and
       # TestValidatePluginCollection_ProgramTypeFromELF reads the program type
       # of plugin-counter and of a negative plugin. They skip when their
@@ -143,6 +147,8 @@ jobs:
           make -C sdk/examples/plugin-end BPF_CLANG=clang-18
           make -C sdk/examples/plugin-h-encaps BPF_CLANG=clang-18
           make -C sdk/examples/plugin-counter BPF_CLANG=clang-18
+          make -C sdk/examples/plugin-acl-prefix BPF_CLANG=clang-18
+          make -C sdk/examples/simple-acl BPF_CLANG=clang-18
           make -C sdk/examples/plugin-counter-evil BPF_CLANG=clang-18
 
       # pkg/completion presses TAB in bash, with and without this package, and in
@@ -461,7 +467,9 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          # The runner image has all of these but scapy, whose recommended
+          # packages (matplotlib, scipy, sympy) are 56 MB no example uses.
+          sudo apt-get install -y --no-install-recommends --no-upgrade \
             iproute2 \
             iputils-ping \
             ethtool \
