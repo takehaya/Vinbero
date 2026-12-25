@@ -330,6 +330,8 @@ EVPN (RFC 7432) は、複数拠点の L2 セグメントを 1 つの broadcast d
 
 L3VPN と同じく RD で経路を一意にし、RT で取り込み先を決めます。違いは取り込み先が VRF でなく bridge domain (bd) であることだけです。AFI/SAFI は L2VPN-EVPN (25/70) を使い、service SID は L3VPN と同じく Prefix-SID の L2 Service TLV に載せます。受信時は transposition を戻します。
 
+auto-advertise を有効にする bridge domain には、それぞれ別の RD を付けます (RFC 7432 §7.9 は MAC-VRF ごとに RD を 1 つ持たせます)。RT3 の key は RD と Ethernet Tag 0 だけなので、2 つの bridge domain に同じ RD を付けると、後から有効にした方の RT3 が前の RT3 を置き換えます。remote PE は前の bridge domain へ BUM を送らなくなります。片方を無効にするか別の RD に移すと、その RT3 の取り消しはもう一方の RT3 も消すので、vinberod はもう一方の RT3 を広告し直します。同じ MAC の RT2 も 1 つの key になり、こちらは広告し直しません。vinberod はこの bind を拒否せず、両方を有効にしたまま、後から有効にした bridge domain と RD が重なる bridge domain を warning (`EVPN bridge domains share an RD`) に出します。
+
 ### route type と service SID
 
 EVPN は経路の種類 (route type) で役割が分かれます。Vinbero が扱うのは次の 4 つです。

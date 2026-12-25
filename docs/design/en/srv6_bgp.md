@@ -330,6 +330,8 @@ EVPN (RFC 7432) is an L2VPN that joins the L2 segments of several sites into one
 
 As with L3VPN, the RD makes routes unique and the RT decides where they are imported. The only difference is that routes are imported into a bridge domain (bd) instead of a VRF. The AFI/SAFI is L2VPN-EVPN (25/70), and the service SID goes in the L2 Service TLV of the Prefix-SID, as with L3VPN. Transposition is undone on receipt.
 
+Give each bridge domain with auto-advertise an RD of its own (RFC 7432 Sec. 7.9 gives each MAC-VRF one RD). The key of an RT3 is only the RD and Ethernet Tag 0, so with one RD on two bridge domains the RT3 of the one enabled later replaces the other's. Remote PEs then stop sending BUM to the earlier bridge domain. When one of them is disabled or moved to another RD, the withdrawal of its RT3 takes the other's too, so vinberod advertises the other's RT3 again. RT2s for one MAC share one key too, and those are not advertised again. vinberod does not refuse such a bind: both stay enabled, and a warning (`EVPN bridge domains share an RD`) names the bridge domain enabled later and the one whose RD it shares.
+
 ### Route types and service SIDs
 
 EVPN splits roles by route type. Vinbero handles these four:
