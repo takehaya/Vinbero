@@ -768,6 +768,10 @@ func TestRefusedRebindKeepsTheVRF(t *testing.T) {
 			&device{10, 254}, `vrf "vrf1": routing table 254 is reserved`},
 		{"another VRF's table", func(b *vrfbgp.Binding) { b.RD = "65000:300" },
 			&device{10, 101}, `vrf "vrf1": routing table 101 is already exported by vrf "vrf2"`},
+		// With several faults, the one enabling meets first is reported.
+		{"another VRF's table and an unknown locator and keyword", func(b *vrfbgp.Binding) {
+			b.DefaultLocator, b.Redistribute = "LOCX", []string{"bogus"}
+		}, &device{10, 101}, `vrf "vrf1": routing table 101 is already exported by vrf "vrf2"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, adv, sid := newTestExporter(t)

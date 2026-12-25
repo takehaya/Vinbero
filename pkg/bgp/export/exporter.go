@@ -527,7 +527,15 @@ func (e *Exporter) enableConflictLocked(b vrfbgp.Binding, table uint32) error {
 // can show (a SID that cannot be installed, a table listing that fails)
 // still comes after the teardown.
 func (e *Exporter) checkRebind(b vrfbgp.Binding) error {
+	// In the order enableAndWatch meets them, so a binding with several
+	// faults is refused with the error it was refused with before.
 	_, table, err := e.resolveEnable(b)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	err = e.enableConflictLocked(b, table)
+	e.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -536,12 +544,7 @@ func (e *Exporter) checkRebind(b vrfbgp.Binding) error {
 			return fmt.Errorf("vrf %q: install End.DT4 SID: %w: %q", b.VRFName, locator.ErrLocatorNotFound, b.DefaultLocator)
 		}
 	}
-	if err := netlinkwatch.ValidateRedistribute(b.Redistribute); err != nil {
-		return err
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.enableConflictLocked(b, table)
+	return netlinkwatch.ValidateRedistribute(b.Redistribute)
 }
 
 // enableClaimedLocked registers st, a VRF whose binding names a plugin's
