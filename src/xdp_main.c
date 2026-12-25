@@ -153,10 +153,9 @@ int vinbero_main(struct xdp_md *ctx)
 {
     // The tc ingress program (the decap hand-over, core/decap_meta.h, and
     // tc-mode BUM) and the native xdp-mode BUM devmap egress program trust
-    // metadata, so none may come from outside this program: a frame
-    // redirected in from another XDP program keeps that program's metadata
-    // (see core/xdp_redirect.h).
-    xdp_meta_clear(ctx);
+    // metadata, so none may come from outside this program: it replaces
+    // what the frame arrived with by 4 zero bytes of its own (core/xdp_meta.h).
+    xdp_meta_own(ctx);
 
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;

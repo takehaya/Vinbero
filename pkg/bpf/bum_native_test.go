@@ -35,17 +35,11 @@ func bumMeta(srcIf uint32, seq uint64) []byte {
 func runWithMeta(t *testing.T, prog *ebpf.Program, meta, pkt []byte) (uint32, []byte) {
 	t.Helper()
 	in := append(append([]byte{}, meta...), pkt...)
-	opts := ebpf.RunOptions{
-		Data:    in,
-		DataOut: make([]byte, 1600),
-		Context: xdpMdCtx{Data: uint32(len(meta)), DataEnd: uint32(len(in)), IngressIfindex: 1},
-		Repeat:  1,
-	}
-	ret, err := prog.Run(&opts)
+	ret, out, err := runXDPProg(prog, in, xdpMdCtx{Data: uint32(len(meta)), IngressIfindex: 1})
 	if err != nil {
 		t.Fatalf("test run: %v", err)
 	}
-	return ret, opts.DataOut
+	return ret, out
 }
 
 // In native XDP the ingress program hands each copy its seq in the
