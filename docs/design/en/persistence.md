@@ -298,7 +298,7 @@ With `graceful_restart: true`, while pinned entries and links remain and the dae
 
 The following BGP control state registered through the API is saved in `state.json`, with or without `pin_maps`.
 
-- `runtime_sr_policies`: local SR Policies registered with `SrPolicyCreate` / `SrPolicyUpdate` (including whether `advertise: true` is set). Removed by `SrPolicyDelete`
+- `runtime_sr_policies`: local SR Policies registered with `SrPolicyCreate` / `SrPolicyUpdate` (including whether `advertise: true` is set, and its route targets). Removed by `SrPolicyDelete`
 - `runtime_mup_routes`: local MUP routes registered with `MupCreate` / `MupUpdate` (ISD / DSD / T1ST / T2ST). Removed by `MupDelete`
 - `runtime_bgp_routes`: routes advertised manually through `BgpRouteService` (`bgp advertise-vpn` / `advertise-unicast` / `advertise-sr-policy` / `advertise-evpn-*` / `advertise-mup`). Removed by the matching `bgp withdraw*`
 

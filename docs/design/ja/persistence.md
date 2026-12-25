@@ -298,7 +298,7 @@ auto-advertise の exporter が作った L3 の End.DT4 / End.DT6 と EVPN の E
 
 API から登録した以下の BGP 制御状態は、`pin_maps` の有無にかかわらず `state.json` に保存します。
 
-- `runtime_sr_policies`: `SrPolicyCreate` / `SrPolicyUpdate` で登録した local SR Policy (`advertise: true` の有無を含む)。`SrPolicyDelete` で消えます
+- `runtime_sr_policies`: `SrPolicyCreate` / `SrPolicyUpdate` で登録した local SR Policy (`advertise: true` の有無と route target を含む)。`SrPolicyDelete` で消えます
 - `runtime_mup_routes`: `MupCreate` / `MupUpdate` で登録した local MUP 経路 (ISD / DSD / T1ST / T2ST)。`MupDelete` で消えます
 - `runtime_bgp_routes`: `BgpRouteService` (`bgp advertise-vpn` / `advertise-unicast` / `advertise-sr-policy` / `advertise-evpn-*` / `advertise-mup`) で手動広告した経路。対応する `bgp withdraw*` で消えます
 
