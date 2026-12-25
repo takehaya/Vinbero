@@ -103,6 +103,7 @@ struct dt2m_es {
     const struct bd_es_ports *t;
     __u64 masks;              // bd_es_masks
     struct es_sender sender;
+    struct bd_es_esi bd_esi;  // bd_local_esi_map's segment, for dt2m_es_flood's fallback
 };
 
 // Whether End.DT2M learns the frame's source MAC as remote. Not from a
@@ -116,14 +117,25 @@ static __always_inline bool dt2m_es_learns(const struct dt2m_es *es)
 
 // Hand a flood that must leave out some ports of the BD to tc
 // (DECAP_META_KIND_ES_FLOOD), which sends a copy to each other port. The
-// bridge would flood to all of them. Without room for the metadata the
-// frame is dropped, as a frame left out of the whole BD is.
+// bridge would flood to all of them. Without room for the metadata, the
+// BD's segment decides for all of its ports, as before per-port verdicts:
+// the frame is dropped, or DT2M_ES_FALLBACK sends it on as if no port were
+// left out.
+#define DT2M_ES_FALLBACK (-1)
+
 static __always_inline int dt2m_es_flood(struct xdp_md *ctx, __u16 bd_id, const struct dt2m_es *es)
 {
     __u64 pkt_len = (__u64)((long)ctx->data_end - (long)ctx->data);
     __u8 tags = xdp_frame_vlan_tags(ctx);
-    if (bpf_xdp_adjust_meta(ctx, -(int)sizeof(struct decap_meta)) != 0)
-        return xdp_drop_stat(STATS_ES_FLOOD_META_FAIL, pkt_len);
+    if (bpf_xdp_adjust_meta(ctx, -(int)sizeof(struct decap_meta)) != 0) {
+        STATS_INC(STATS_ES_FLOOD_META_FAIL, pkt_len);
+        int v = es_rx_bd_verdict(&es->bd_esi, bd_id, &es->sender);
+        if (v == ES_RX_SPLIT_HORIZON)
+            return xdp_drop_stat(STATS_SPLIT_HORIZON_RX, pkt_len);
+        if (v == ES_RX_NON_DF)
+            return xdp_drop_stat(STATS_NON_DF_DROP, pkt_len);
+        return DT2M_ES_FALLBACK;
+    }
     void *data = (void *)(long)ctx->data;
     struct decap_meta *m = (void *)(long)ctx->data_meta;
     if ((void *)(m + 1) > data)
@@ -161,8 +173,11 @@ static __always_inline int fdb_forward_l2(
 
     struct fdb_entry *fdb = bpf_map_lookup_elem(&fdb_map, &dk);
     if (!fdb) {
-        if (es && es->t)
-            return dt2m_es_flood(ctx, bd_id, es);
+        if (es && es->t) {
+            int r = dt2m_es_flood(ctx, bd_id, es);
+            if (r != DT2M_ES_FALLBACK)
+                return r;
+        }
         // FDB miss in an xdp-mode BD: flood to the local ACs from XDP.
         int flood = bum_xdp_flood_from_tunnel(ctx, bd_id);
         if (flood >= 0)
@@ -182,8 +197,11 @@ static __always_inline int fdb_forward_l2(
             int v = bd_es_port_verdict(es->t, dst.oif, es->masks);
             // Not a device of the table: its port is not known, so the
             // frame is flooded to the ports left in, as for a miss.
-            if (v == ES_RX_NOT_A_PORT)
-                return dt2m_es_flood(ctx, bd_id, es);
+            if (v == ES_RX_NOT_A_PORT) {
+                int r = dt2m_es_flood(ctx, bd_id, es);
+                if (r != DT2M_ES_FALLBACK)
+                    return r;
+            }
             if (v == ES_RX_SPLIT_HORIZON)
                 return xdp_drop_ctx(ctx, STATS_SPLIT_HORIZON_RX);
             if (v == ES_RX_NON_DF)
@@ -195,8 +213,11 @@ static __always_inline int fdb_forward_l2(
     }
 
     // Remote FDB hit on receiving PE — routing loop or stale entry
-    if (es && es->t)
-        return dt2m_es_flood(ctx, bd_id, es);
+    if (es && es->t) {
+        int r = dt2m_es_flood(ctx, bd_id, es);
+        if (r != DT2M_ES_FALLBACK)
+            return r;
+    }
     int flood = bum_xdp_flood_from_tunnel(ctx, bd_id);
     if (flood >= 0)
         return flood;
@@ -382,6 +403,7 @@ static __always_inline int dt2m_bum_filter(
             }
             es->t = t;
             es->masks = m;
+            __builtin_memcpy(es->bd_esi.esi, lv->esi, ESI_LEN);
             return DT2M_FILTER_CONTINUE;
         }
         // The table is being replaced: the first segment's verdict.

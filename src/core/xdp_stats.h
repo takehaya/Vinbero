@@ -64,7 +64,7 @@ enum stats_counter {
     STATS_REDIRECT_TC_TX     = 45,  // tc: a handed-over redirect sent with bpf_redirect
     // End.DT2M floods that must leave out the ports of some Ethernet Segments, not all ports (l2vpn/es_filter.h).
     STATS_ES_FLOOD_HANDED    = 46,  // handed to tc, which sends a copy to each port left in
-    STATS_ES_FLOOD_META_FAIL = 47,  // dropped: the driver gave no room for XDP metadata
+    STATS_ES_FLOOD_META_FAIL = 47,  // not handed: no room for XDP metadata; the BD's segment decides for all its ports
     STATS_ES_FLOOD_TC_TX     = 48,  // tc: copies sent to the ports left in
     STATS_MAX,
 };

@@ -206,6 +206,17 @@ __noinline __u64 bd_es_masks(const struct bd_es_ports *t, __u32 bd_id, const str
 #define ES_MASK_SH(m)  ((__u32)(m))
 #define ES_MASK_NDF(m) ((__u32)((m) >> 32))
 
+// The verdict for the whole BD of its segment esi (bd_local_esi_map), when
+// a frame that leaves out some ports cannot be handed to tc: what End.DT2M
+// did before per-port verdicts. A global function, so the fallback costs
+// the verifier one check, not one per caller.
+__noinline int es_rx_bd_verdict(const struct bd_es_esi *esi, __u32 bd_id, const struct es_sender *sender)
+{
+    if (!esi || !sender)
+        return ES_RX_FORWARD;
+    return es_rx_verdict(esi->esi, -1, (__u16)bd_id, sender->addr);
+}
+
 // Whether masks m leave out every port of t: it has no port off the
 // segments, and each of its segments is left out.
 static __always_inline bool bd_es_all_left_out(const struct bd_es_ports *t, __u64 m)
