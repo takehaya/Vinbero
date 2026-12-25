@@ -6,9 +6,10 @@
 #include <bpf/bpf_helpers.h>
 
 // The hand-over of a packet whose next hop has no neighbour entry, from the
-// XDP program to the tc ingress program of the same port. Three lookups use
-// it (the kind byte says which, for the counters): the inner lookup after a
-// decap into a VRF, described below; the lookup of a configured adjacency
+// XDP program to the tc ingress program of the same port. Three lookups hand
+// a packet over this way (the kind byte picks tc's counter; the GTP-U one
+// shares the decap kind): the inner lookup after a decap into a VRF,
+// described below; the lookup of a configured adjacency
 // (uA, End.X(REP), End.X-family USD), which the kernel would not repeat
 // either: given the packet, it routes by the destination address, not via
 // the adjacency (endpoint/srv6_endpoint_core.h, endpoint_adj_hand_over);
