@@ -211,19 +211,94 @@ func TestApplier_EVPNDFOperatorSetAfterRT4sWentKeepsIt(t *testing.T) {
 	}
 }
 
-// WriteOperatorDF holds the election lock while it writes, so an RT4 cannot
-// elect between the operator's write of the book and of the map.
-func TestApplier_EVPNDFOperatorWriteExcludesElection(t *testing.T) {
+// The operator's writes wait for the state file, so they run outside the
+// election lock: an RT4 of any segment, this one included, is applied while
+// one is in flight.
+func TestApplier_EVPNDFOperatorWriteDoesNotHoldElection(t *testing.T) {
+	for name, run := range map[string]func(*Applier, [bpf.ESILen]byte, func() error) error{
+		"es create or delete": (*Applier).WriteOperatorES,
+		"es df-set":           (*Applier).WriteOperatorDF,
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, fh := evpnApplier(t)
+			seedLocalEsi(fh, testESI, "fd00:1:1::")
+			a.SetESBook(&fakeDFBook{fh: fh})
+			applied := make(chan struct{})
+			err := run(a, testESI, func() error { // waits for the disk
+				go func() {
+					a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:0:1::")})
+					close(applied)
+				}()
+				select {
+				case <-applied:
+				case <-time.After(5 * time.Second):
+					t.Error("the RT4 waited for the operator's write")
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-applied
+		})
+	}
+}
+
+// An RT4 elected while es create's write was in flight, and the write
+// failed and put the previous entry back, DF included: election runs again,
+// so the DF follows the RT4 and not the entry put back. The same after a
+// failed es delete, while whose write the RT4 found no entry to elect for.
+func TestApplier_EVPNDFElectsAgainAfterAFailedWrite(t *testing.T) {
+	for name, deleted := range map[string]bool{"es create": false, "es delete": true} {
+		t.Run(name, func(t *testing.T) {
+			a, fh := evpnApplier(t)
+			seedLocalEsi(fh, testESI, "fd00:1:1::")
+			a.SetESBook(&fakeDFBook{fh: fh})
+			a.ReelectDF(testESI)
+			prev := *fh.esis[testESI]
+			err := a.WriteOperatorES(testESI, func() error {
+				if deleted {
+					delete(fh.esis, testESI)
+				}
+				a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:0:1::")})
+				fh.esis[testESI] = &prev // the save failed: the entry goes back
+				return errors.New("the state file is not written")
+			})
+			if err == nil {
+				t.Fatal("the failed write's error is lost")
+			}
+			if got := dfAddr(fh, testESI); got != "fd00:0:1::" {
+				t.Errorf("DF = %s after the failed write, want fd00:0:1:: elected from the RT4", got)
+			}
+		})
+	}
+}
+
+// es df-set after RT4s came and went, while an event of the segment
+// elects: it read the old DF, so election runs again once the operator's
+// DF is written, and keeps it.
+func TestApplier_EVPNDFOperatorSetKeepsItOverAnElectionMeanwhile(t *testing.T) {
 	a, fh := evpnApplier(t)
 	seedLocalEsi(fh, testESI, "fd00:1:1::")
-	a.SetESBook(&fakeDFBook{fh: fh})
-	_ = a.WriteOperatorDF(testESI, func() error {
-		if a.evpn.esMu.TryLock() {
-			a.evpn.esMu.Unlock()
-			t.Error("the operator's DF write runs without esMu")
+	book := &fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{}}
+	a.SetESBook(book)
+	a.ReelectDF(testESI)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fc00::1")})
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt4(testESI, "fc00::1")})
+	op := netip.MustParseAddr("fd00:9:9::").As16()
+	if err := a.WriteOperatorDF(testESI, func() error { // es df-set fd00:9:9::
+		book.operator[testESI] = op
+		if _, err := fh.SetEsiDfPe(testESI, op); err != nil {
+			return err
 		}
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt4(testESI, "fc00::1")})
 		return nil
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+		t.Errorf("DF = %s after df-set, want the operator's fd00:9:9::", got)
+	}
 }
 
 // An RT4 that elects while es create gives the segment another

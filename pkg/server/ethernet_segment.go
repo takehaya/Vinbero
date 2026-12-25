@@ -46,13 +46,15 @@ type EthernetSegmentServer struct {
 	// ESI was not yet locally attached), and the applier would not learn
 	// which segments are attached.
 	reElect func(esi [bpf.ESILen]byte)
-	// syncAttachment brings the applier's record of the segment's attachment
-	// in line with esi_map without electing a DF. It runs after a write that
-	// failed and was put back: an RT4 may have read the map in between, and
-	// a failed RPC must not change the DF. nil when BGP is off.
-	syncAttachment func(esi [bpf.ESILen]byte)
-	// operatorDF runs an es df-set or df-clear write under the applier's
-	// election lock and tells it the operator gave the DF again (see
+	// operatorWrite runs an es create or es delete write through the
+	// applier (Applier.WriteOperatorES): DF election goes on while the
+	// state file is written, and after a write that failed and was put back
+	// the applier reads the segment's attachment again (an RT4 may have read
+	// the map in between) and changes the DF only if an RT4 elected
+	// meanwhile. nil when BGP is off.
+	operatorWrite func(esi [bpf.ESILen]byte, write func() error) error
+	// operatorDF runs an es df-set or df-clear write through the applier,
+	// which tells election the operator gave the DF again (see
 	// Applier.WriteOperatorDF). nil when BGP is off.
 	operatorDF func(esi [bpf.ESILen]byte, write func() error) error
 	evpn       EvpnEsHook // RT4 auto-advertise hook; nil when off
@@ -113,9 +115,9 @@ func circuitName(c bpf.EsiCircuit) string {
 	return fmt.Sprintf("%s vlan %d bd %d", dev, c.VlanID, c.BdID)
 }
 
-// SetAttachmentSync installs syncAttachment. Call before serving.
-func (s *EthernetSegmentServer) SetAttachmentSync(f func(esi [bpf.ESILen]byte)) {
-	s.syncAttachment = f
+// SetOperatorWrite installs operatorWrite. Call before serving.
+func (s *EthernetSegmentServer) SetOperatorWrite(f func(esi [bpf.ESILen]byte, write func() error) error) {
+	s.operatorWrite = f
 }
 
 // SetOperatorDFWrite installs operatorDF. Call before serving.
@@ -123,12 +125,13 @@ func (s *EthernetSegmentServer) SetOperatorDFWrite(f func(esi [bpf.ESILen]byte, 
 	s.operatorDF = f
 }
 
-// syncAfterFailure tells the applier to read the segment's attachment again
-// after a write that failed.
-func (s *EthernetSegmentServer) syncAfterFailure(esi [bpf.ESILen]byte) {
-	if s.syncAttachment != nil {
-		s.syncAttachment(esi)
+// writeSegment runs write, a create or delete of esi, through
+// operatorWrite.
+func (s *EthernetSegmentServer) writeSegment(esi [bpf.ESILen]byte, write func() error) error {
+	if s.operatorWrite == nil {
+		return write()
 	}
+	return s.operatorWrite(esi, write)
 }
 
 // SetSegments hands the server the Ethernet Segment book that saves them.
@@ -282,8 +285,7 @@ func (s *EthernetSegmentServer) createOne(e *v1.EthernetSegment) (*v1.EthernetSe
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	if err := s.createEsi(esi, bpf.NewEsiEntry(cfg), e.GetRd()); err != nil {
-		s.syncAfterFailure(esi)
+	if err := s.writeSegment(esi, func() error { return s.createEsi(esi, bpf.NewEsiEntry(cfg), e.GetRd()) }); err != nil {
 		return nil, err
 	}
 	s.afterCreate(esi, cfg, e)
@@ -375,9 +377,13 @@ func (s *EthernetSegmentServer) EsDelete(
 func (s *EthernetSegmentServer) deleteOne(esi [bpf.ESILen]byte) (bool, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	existed, err := s.deleteEsi(esi)
+	var existed bool
+	err := s.writeSegment(esi, func() error {
+		var err error
+		existed, err = s.deleteEsi(esi)
+		return err
+	})
 	if err != nil {
-		s.syncAfterFailure(esi)
 		return false, err
 	}
 	if !existed {

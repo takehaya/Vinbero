@@ -46,8 +46,8 @@ func TestEthernetSegmentServer_CreateAnswersWithMapDF(t *testing.T) {
 	}
 }
 
-// es df-set and es df-clear write through the applier's election lock.
-func TestEthernetSegmentServer_SetDfWritesUnderElectionLock(t *testing.T) {
+// es df-set and es df-clear write through the applier.
+func TestEthernetSegmentServer_SetDfWritesThroughTheApplier(t *testing.T) {
 	m := memEsiMap{}
 	s := NewEthernetSegmentServer(nil, nil, nil, zap.NewNop())
 	esi, _ := bpf.ParseESI("01:00:00:00:00:00:00:00:01:00")
@@ -68,12 +68,12 @@ func TestEthernetSegmentServer_SetDfWritesUnderElectionLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	if calls != 2 {
-		t.Errorf("operator DF writes through the election lock = %d, want 2", calls)
+		t.Errorf("operator DF writes through the applier = %d, want 2", calls)
 	}
 }
 
 // lockCheckingEsiMap fails the test when the DF is written outside the
-// election lock.
+// applier's operatorDF.
 type lockCheckingEsiMap struct {
 	memEsiMap
 	locked *bool
@@ -82,7 +82,7 @@ type lockCheckingEsiMap struct {
 
 func (l lockCheckingEsiMap) SetEsiDfPe(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) (*bpf.EsiEntry, error) {
 	if !*l.locked {
-		l.t.Error("DF written outside the election lock")
+		l.t.Error("DF written outside the applier's operatorDF")
 	}
 	return l.memEsiMap.SetEsiDfPe(esi, df)
 }

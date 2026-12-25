@@ -61,10 +61,10 @@ func (r *recordingES) RDForESI([bpf.ESILen]byte) (string, bool) {
 }
 
 // A create or delete whose save fails reports the error for its ESI and does
-// not advertise, withdraw or elect anything; a DF change reports internal. The
-// applier still reads the segment's attachment again, after the map is put
-// back, so that an RT4 that read the map in between does not leave its record
-// wrong.
+// not advertise, withdraw or elect anything; a DF change reports internal.
+// The write goes through the applier, which sees it fail after the map is
+// put back, so that it reads the segment's attachment again and an RT4 that
+// read the map in between does not leave its record wrong.
 func TestEthernetSegmentServer_SaveFailure(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	res, err := netresource.NewResourceManager(path, zap.NewNop())
@@ -77,9 +77,13 @@ func TestEthernetSegmentServer_SaveFailure(t *testing.T) {
 	synced := 0
 	var sawLocalPE netip.Addr // the local PE address in esi_map at the last resync
 	s := NewEthernetSegmentServer(nil, func([bpf.ESILen]byte) { elected++ }, hook, zap.NewNop())
-	s.SetAttachmentSync(func(esi [bpf.ESILen]byte) {
-		synced++
-		sawLocalPE = netip.AddrFrom16(m[esi].LocalPeSrcAddr)
+	s.SetOperatorWrite(func(esi [bpf.ESILen]byte, write func() error) error {
+		err := write()
+		if err != nil {
+			synced++
+			sawLocalPE = netip.AddrFrom16(m[esi].LocalPeSrcAddr)
+		}
+		return err
 	})
 	s.SetSegments(vinbero.NewEthernetSegments(m, res, zap.NewNop()))
 	es := &v1.EthernetSegment{Esi: "01:00:00:00:00:00:00:00:01:00", LocalAttached: true, LocalPeSrcAddr: "fc00:1::1",

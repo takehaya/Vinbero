@@ -277,6 +277,10 @@ type evpnTable struct {
 	// PE's RT4 since the operator last wrote the segment (ReelectDF). Until
 	// then the DF the operator gave stays (see electDF). Guarded by esMu.
 	esElected map[[bpf.ESILen]byte]struct{}
+	// esWrites holds the ESIs an operator's write is in flight for (see
+	// operatorWrite), and notes whether DF election of one of them ran
+	// since the write began. Guarded by esMu.
+	esWrites  map[[bpf.ESILen]byte]*esWrite
 	esPaths   map[esPathKey]esPeerKey
 	esRefs    map[esPeerKey]int
 	esApplied map[esPeerKey]struct{}
@@ -1605,9 +1609,9 @@ func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, pk evpnPeerKey) {
 // attachment -- is finally acted on. For an unattached ESI it elects nothing.
 //
 // The server calls it after every write of an ESI that succeeded, deletes
-// included, and SyncESAttachment after one that failed, so esLocal follows
-// esi_map: a segment no longer attached has its members taken out of
-// esi_peer_map. When an RT4 was refused at a limit while the
+// included (one that failed is followed up by WriteOperatorES), so esLocal
+// follows esi_map: a segment no longer attached has its members taken out
+// of esi_peer_map. When an RT4 was refused at a limit while the
 // ESI was not attached, the first read that sees it attached asks for an EVPN
 // replay, which takes it in.
 func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
@@ -1620,26 +1624,94 @@ func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 	a.electDF(esi, entry)
 }
 
-// WriteOperatorDF runs write, the operator's change of esi's DF (es df-set,
-// es df-clear), under esMu, so no election runs between the DF it reads
-// from the book and its write, and once the change is written the DF it
-// gives holds again until another PE's RT4 is there to elect from, as after
-// es create. When write fails, election goes on as before.
-func (a *Applier) WriteOperatorDF(esi [bpf.ESILen]byte, write func() error) error {
+// esWrite is an operator's write of one ESI in flight: how many there are
+// and whether DF election of the ESI ran since the first began.
+type esWrite struct {
+	n       int
+	elected bool
+}
+
+// operatorWrite runs write, an operator's change of esi in esi_map that
+// waits for the state file, without esMu: every EVPN route apply takes esMu
+// to elect, and would wait for the disk. An election of esi while write
+// runs is noted. When write fails, esi's attachment is read again, as
+// esi_map holds what write put back, and an election that ran meanwhile is
+// run again, as the put-back undid what it wrote; with none, a failed write
+// changes no DF. Otherwise done runs, with whether an election ran. Both
+// run under esMu.
+func (a *Applier) operatorWrite(esi [bpf.ESILen]byte, write func() error, done func(elected bool)) error {
+	a.evpn.esMu.Lock()
+	if a.evpn.esWrites == nil {
+		a.evpn.esWrites = map[[bpf.ESILen]byte]*esWrite{}
+	}
+	w := a.evpn.esWrites[esi]
+	if w == nil {
+		w = &esWrite{}
+		a.evpn.esWrites[esi] = w
+	}
+	w.n++
+	a.evpn.esMu.Unlock()
+
+	err := write()
+
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
-	if err := write(); err != nil {
+	if w.n--; w.n == 0 {
+		delete(a.evpn.esWrites, esi)
+	}
+	if err != nil {
+		entry := a.syncESAttachmentLocked(esi)
+		if w.elected {
+			a.electDF(esi, entry)
+		}
 		return err
 	}
-	// With RT4s of other PEs election still decides: at the next RT4, or
-	// when they are withdrawn, as after es create.
-	if e, err := a.fdbBd.GetEsi(esi); err == nil && e.LocalAttached != 0 &&
-		len(a.otherESMembers(esi, netip.AddrFrom16(e.LocalPeSrcAddr))) > 0 {
-		a.markESElected(esi)
-		return nil
+	if done != nil {
+		done(w.elected)
 	}
-	delete(a.evpn.esElected, esi)
 	return nil
+}
+
+// noteESElectionLocked records that election of esi runs while an
+// operator's write of esi is in flight. Caller holds esMu.
+func (a *Applier) noteESElectionLocked(esi [bpf.ESILen]byte) {
+	if w := a.evpn.esWrites[esi]; w != nil {
+		w.elected = true
+	}
+}
+
+// WriteOperatorES runs write, the operator's es create or es delete of esi
+// (esi_map and the state file), outside the election lock (see
+// operatorWrite). The server follows a write that succeeded with
+// ReelectDF.
+func (a *Applier) WriteOperatorES(esi [bpf.ESILen]byte, write func() error) error {
+	return a.operatorWrite(esi, write, nil)
+}
+
+// WriteOperatorDF runs write, the operator's change of esi's DF (es df-set,
+// es df-clear), outside the election lock (see operatorWrite). Once the
+// change is written the DF it gives holds again until another PE's RT4 is
+// there to elect from, as after es create. An election that ran while it
+// was written read the DF from the book or the entry in between, so it is
+// run again. When write fails, election goes on as before.
+func (a *Applier) WriteOperatorDF(esi [bpf.ESILen]byte, write func() error) error {
+	return a.operatorWrite(esi, write, func(elected bool) {
+		e, err := a.fdbBd.GetEsi(esi)
+		if err != nil {
+			e = nil
+		}
+		// With RT4s of other PEs election still decides: at the next RT4,
+		// or when they are withdrawn, as after es create.
+		if e != nil && e.LocalAttached != 0 &&
+			len(a.otherESMembers(esi, netip.AddrFrom16(e.LocalPeSrcAddr))) > 0 {
+			a.markESElected(esi)
+		} else {
+			delete(a.evpn.esElected, esi)
+		}
+		if elected {
+			a.electDF(esi, e)
+		}
+	})
 }
 
 // otherESMembers returns the RT4 member PEs of esi other than local, each
@@ -1672,16 +1744,6 @@ func (a *Applier) markESElected(esi [bpf.ESILen]byte) {
 	a.evpn.esElected[esi] = struct{}{}
 }
 
-// SyncESAttachment does what ReelectDF does except elect: it brings the
-// applier's record of whether this PE attaches esi, and so esi_peer_map, in
-// line with esi_map. The server calls it after a write of the segment that
-// failed and was put back, which must not change the DF.
-func (a *Applier) SyncESAttachment(esi [bpf.ESILen]byte) {
-	a.evpn.esMu.Lock()
-	defer a.evpn.esMu.Unlock()
-	a.syncESAttachmentLocked(esi)
-}
-
 // syncESAttachmentLocked reads esi's entry, writes esi_peer_map to match, and
 // asks for the replay a newly attached segment is owed (see attachedLocked).
 // It returns the entry for electDF. Caller holds esMu.
@@ -1707,6 +1769,9 @@ func (a *Applier) syncESAttachmentLocked(esi [bpf.ESILen]byte) *bpf.EsiEntry {
 // esi_map entry as refreshESLocal read it (nil when the read failed). The
 // caller must hold a.evpn.esMu (it reads esMembers).
 func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
+	// Noted also when the entry read is not attached: an operator's write
+	// in flight may have removed the entry it puts back when it fails.
+	a.noteESElectionLocked(esi)
 	if entry == nil || entry.LocalAttached == 0 {
 		return // not locally attached (or unread): membership recorded only, no map write
 	}
