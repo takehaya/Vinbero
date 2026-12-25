@@ -75,6 +75,14 @@ func (f *fakeL2Maps) GetHeadendL2Esi(ifindex uint32, vlan uint16) ([bpf.ESILen]b
 	return f.esi[circuitKey{ifindex, vlan}], nil
 }
 
+func (f *fakeL2Maps) ListHeadendL2() (map[bpf.HeadendL2Key]*bpf.HeadendEntry, error) {
+	out := map[bpf.HeadendL2Key]*bpf.HeadendEntry{}
+	for k, e := range f.entries {
+		out[bpf.HeadendL2Key{Ifindex: k.ifindex, VlanId: k.vlan}] = &e
+	}
+	return out, nil
+}
+
 func (f *fakeL2Maps) HasHeadendL2(ifindex uint32) (bool, error) {
 	if f.failWhere {
 		return false, errors.New("injected lookup failure")
@@ -157,6 +165,8 @@ func newTestCircuits(links map[uint32]LinkID) (*L2Circuits, *fakeL2Maps, *fakeL2
 		l, ok := links[ifindex]
 		return l, ok, nil
 	}
+	c.bridgeVlanPorts = func() (map[portVLAN]bridgeVlanPort, error) { return nil, nil }
+	c.vlanDevice = func(string) (portVLAN, bool, error) { return portVLAN{}, false, nil }
 	return c, m, s
 }
 

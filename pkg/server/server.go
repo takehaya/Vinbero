@@ -545,6 +545,9 @@ func (s *Server) Setup() {
 	}
 	vrfServer.SetLogger(s.logger)
 	vrfServer.SetL2CircuitPorts(s.mapOps.HeadendL2Ports)
+	if s.l2Circuits != nil {
+		vrfServer.SetBridgeMemberCheck(s.l2Circuits.CheckBridgeMembers)
+	}
 	if checker, ok := s.devices.(interface{ AttachedIfindex(string) (uint32, bool) }); ok {
 		vrfServer.SetDeviceAttached(checker.AttachedIfindex)
 	}
