@@ -52,12 +52,18 @@ func (r *Reconciler) writeGate(af Family, key ID, mode uint8) error {
 	if err != nil {
 		return err
 	}
-	if found && current != MUPGateOwner && strings.HasPrefix(string(current), "bgp:") && strings.HasSuffix(string(current), ":mup-gate") {
+	if found && isLegacyMUPGateOwner(current) {
 		if err := r.remove(af, key, current); err != nil {
 			return err
 		}
 	}
 	return r.put(af, key, &bpf.HeadendEntry{Mode: mode}, MUPGateOwner)
+}
+
+// isLegacyMUPGateOwner reports a gate the built-in MUP applier wrote under
+// its own owner before gates were shared.
+func isLegacyMUPGateOwner(o bpf.OwnerTag) bool {
+	return o != MUPGateOwner && strings.HasPrefix(string(o), "bgp:") && strings.HasSuffix(string(o), ":mup-gate")
 }
 
 // SetGateReferences shares a physical endpoint gate of one VRF across
@@ -91,7 +97,11 @@ func (r *Reconciler) SetGateReferences(af Family, vrfID uint32, prefix string, m
 		}
 	}
 	if total > 0 {
-		if err := r.writeGate(af, ID{VRF: vrfID, Prefix: key}, mode); err != nil {
+		// A release while others still hold the gate rewrites it; on a prefix
+		// another owner holds that write is refused, and the lower count still
+		// stands (as removeGate drops the last one).
+		err := r.writeGate(af, ID{VRF: vrfID, Prefix: key}, mode)
+		if err != nil && (!errors.Is(err, bpf.ErrEntryOwnerMismatch) || refs >= held[owner]) {
 			return err
 		}
 	} else if err := r.removeGate(af, ID{VRF: vrfID, Prefix: key}); err != nil {
@@ -110,12 +120,19 @@ func (r *Reconciler) SetGateReferences(af Family, vrfID uint32, prefix string, m
 	return nil
 }
 
-// removeGate deletes the shared gate entry once nobody references it. An
-// entry another owner holds is no gate of ours: a reference kept for it
-// (KeepGateReferences records one even when the write is refused) has nothing
-// to remove, and deleting it again could never succeed.
+// removeGate deletes the shared gate entry once nobody references it, also
+// one still under the built-in applier's own owner from before gates were
+// shared. An entry another owner holds is no gate of ours: a reference kept
+// for it (KeepGateReferences records one even when the write is refused) has
+// nothing to remove, and deleting it again could never succeed.
 func (r *Reconciler) removeGate(af Family, key ID) error {
-	if err := r.remove(af, key, MUPGateOwner); err != nil && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+	owner := MUPGateOwner
+	if current, found, err := getOwner(r.maps, af, key); err != nil {
+		return err
+	} else if found && isLegacyMUPGateOwner(current) {
+		owner = current
+	}
+	if err := r.remove(af, key, owner); err != nil && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
 		return err
 	}
 	return nil
