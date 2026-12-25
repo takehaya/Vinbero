@@ -193,6 +193,15 @@ func TestTheLargestEntriesFitTheLimitTheyHadOnTheWire(t *testing.T) {
 		small.LargeCommunities = append(small.LargeCommunities, lc)
 	}
 	tiny := proto.Clone(small).(*v1.PluginAdvertisedRoute)
+	// The fewest wire bytes such a route can have: short strings, which
+	// still take an allocation each, and zero fields left out.
+	least := &v1.PluginAdvertisedRoute{Family: "vpnv6", Prefix: "::/0", Srv6Sid: "1::", NextHop: "1::", Vrf: "v"}
+	for i := range bgp.MaxLargeCommunities {
+		least.LargeCommunities = append(least.LargeCommunities, &v1.PluginLargeCommunity{GlobalAdmin: uint32(i + 1)})
+	}
+	for i := range bgp.MaxPrefixSIDSubSubTLVs {
+		least.PrefixSidSubSubTlvs = append(least.PrefixSidSubSubTlvs, &v1.PluginPrefixSidSubSubTlv{Type: uint32(i + 2), Value: []byte{1}})
+	}
 	for i := range bgp.MaxPrefixSIDSubSubTLVs {
 		route.PrefixSidSubSubTlvs = append(route.PrefixSidSubSubTlvs, &v1.PluginPrefixSidSubSubTlv{Type: uint32(i + 2), Value: make([]byte, bgp.MaxPrefixSIDSubSubTLVValueBytes)})
 		tiny.PrefixSidSubSubTlvs = append(tiny.PrefixSidSubSubTlvs, &v1.PluginPrefixSidSubSubTlv{Type: uint32(i + 2), Value: []byte{1}})
@@ -205,14 +214,15 @@ func TestTheLargestEntriesFitTheLimitTheyHadOnTheWire(t *testing.T) {
 	}
 	sid := &v1.PluginLocalSid{Name: strings.Repeat("n", 256), Locator: strings.Repeat("l", 256), Slot: 31, AuxRaw: make([]byte, 256), DecapVrf: strings.Repeat("v", 256)}
 	for name, entry := range map[string]*v1.PluginApplyChunk{
-		"headend":                   {HeadendEntries: []*v1.PluginHeadendEntry{headend}},
-		"forwarding headend":        {ForwardingHeadends: []*v1.PluginForwardingHeadend{{Context: strings.Repeat("c", 32), Entry: headend}}},
-		"advertised route":          {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{route}},
-		"route of communities":      {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{small}},
-		"route of small attributes": {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{tiny}},
-		"group":                     {GroupReplaces: []*v1.PluginGroupReplace{group}},
-		"group of many sources":     {GroupReplaces: []*v1.PluginGroupReplace{sparse}},
-		"local SID":                 {LocalSids: []*v1.PluginLocalSid{sid}},
+		"headend":                         {HeadendEntries: []*v1.PluginHeadendEntry{headend}},
+		"forwarding headend":              {ForwardingHeadends: []*v1.PluginForwardingHeadend{{Context: strings.Repeat("c", 32), Entry: headend}}},
+		"advertised route":                {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{route}},
+		"route of communities":            {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{small}},
+		"route of small attributes":       {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{tiny}},
+		"least route of small attributes": {AdvertisedRoutes: []*v1.PluginAdvertisedRoute{least}},
+		"group":                           {GroupReplaces: []*v1.PluginGroupReplace{group}},
+		"group of many sources":           {GroupReplaces: []*v1.PluginGroupReplace{sparse}},
+		"local SID":                       {LocalSids: []*v1.PluginLocalSid{sid}},
 	} {
 		one := marshal(t, entry)
 		twice := proto.Clone(entry).(*v1.PluginApplyChunk)
@@ -228,9 +238,9 @@ func TestTheLargestEntriesFitTheLimitTheyHadOnTheWire(t *testing.T) {
 		}
 		wire, cost := len(two)-len(one), c2-c1
 		t.Logf("%s: %d wire bytes, costs %d (%d in a chunk of its own)", name, wire, cost, c1)
-		// A pending group is charged in a chunk of its own (groupBytes).
-		alone := len(entry.GroupReplaces) > 0 && c1 > 2*len(one)+transactionEntryBytes
-		if cost > 2*wire+transactionEntryBytes || alone {
+		// A chunk may carry one entry, and a pending group is charged in a
+		// chunk of its own (groupBytes).
+		if cost > 2*wire+transactionEntryBytes || c1 > 2*len(one)+transactionEntryBytes {
 			t.Errorf("%s costs %d for %d wire bytes (%d alone for %d), above twice the wire and %d", name, cost, wire, c1, len(one), transactionEntryBytes)
 		}
 	}

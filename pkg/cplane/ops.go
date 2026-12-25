@@ -519,21 +519,21 @@ const (
 // over a hundred decoded.
 //
 // The limit was once on the wire bytes alone: 512 per entry the entry
-// limit allows, never below 16 MiB. An entry the host takes, encoded as a
-// protobuf encoder does, costs at most twice its wire bytes and 4096 more
-// (a headend with ten full-length segments about 1.2 KiB for 514 wire
-// bytes; a route with 32 large communities and 16 sub-sub-TLVs of one
-// byte, the most per wire byte, about 4.8 KiB for 477), so the limit on
-// the cost is twice that wire limit and 4096 per entry: nothing the wire
-// limit took is refused for its size. Only what no encoder sends costs
-// more: unknown fields, which the host ignores, and a group without
-// headends naming small numbers as sources, which the host never hands
-// out. At the default quotas the limit is 48 MiB, 64 MiB for a
-// composition; at the entry ceiling 640 MiB.
+// limit allows, never below 16 MiB. An entry the host takes costs at most
+// twice its wire bytes and 6144 more, in a chunk of its own as well (a
+// headend with ten full-length segments about 1.2 KiB for 514 wire bytes;
+// a route with 32 large communities and 16 sub-sub-TLVs of one byte,
+// among the costliest per wire byte, about 4.7 KiB for 269), so the limit
+// on the cost is twice that wire limit and 6144 per entry: nothing the
+// wire limit took is refused for its size. Only unknown fields, which the
+// host ignores, and a group without headends naming small numbers as
+// sources, where the host hands out only large ones, cost more. At the
+// default quotas the limit is 56 MiB, 80 MiB for a composition; at the
+// entry ceiling 896 MiB.
 const (
 	minTransactionWireBytes   = 16 << 20
 	transactionWireEntryBytes = 512
-	transactionEntryBytes     = 4096
+	transactionEntryBytes     = 6144
 )
 
 // byteLimit is how many bytes a transaction of kind may hold, as

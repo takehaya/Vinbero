@@ -1373,13 +1373,13 @@ local SID の宣言には、plugin が持っている SID の数までも入れ�
 宣言の大きさは、wire の byte 数ではなく、復号したときに host が確保する量で数えます (message
 ごとの構造体、文字列、repeated field の配列)。空の entry は wire では 2 byte でも復号すると
 100 byte を超えるからです。上限は、以前の wire の byte 数での上限 (許される entry 1 件あたり
-512 byte、16 MiB を下回らない) の 2 倍に、entry 1 件あたり 4096 byte を足した大きさです。host が
-受け付ける entry は、protobuf の encoder が書いた形なら、wire の byte 数の 2 倍と 4096 byte の和を
-超えないので (10 個の segment を持つ headend は 514 byte で約 1.2 KiB、wire の 1 byte あたりで最も
-大きい、32 個の large community と 1 byte の sub-sub-TLV 16 個を持つ経路は 477 byte で約 4.8 KiB)、
-以前の上限に収まった宣言は今も収まります。これを超えるのは encoder が書かない形だけです。host が
-読まない未知の field と、host が渡さない小さな数を source に挙げる headend の無い group です。既定の
-quota では 48 MiB、composition は 64 MiB です。host は chunk を復号する前にこの大きさと
+512 byte、16 MiB を下回らない) の 2 倍に、entry 1 件あたり 6144 byte を足した大きさです。host が
+受け付ける entry は、1 つだけで chunk に入れても、wire の byte 数の 2 倍と 6144 byte の和を超えない
+ので (10 個の segment を持つ headend は 514 byte で約 1.2 KiB、wire の 1 byte あたりで最も大きい部類の、
+32 個の large community と 1 byte の sub-sub-TLV 16 個を持つ経路は 269 byte で約 4.7 KiB)、以前の
+上限に収まった宣言は今も収まります。これを超えるのは、host が読まない未知の field と、headend の無い
+group が小さな数を source に挙げるとき (host が渡す source は大きな数だけです) だけです。既定の
+quota では 56 MiB、composition は 80 MiB です。host は chunk を復号する前にこの大きさと
 transaction の有無を調べ、超える chunk は復号せずに拒否します。
 envelope の `max_paths` を送らない古い host と、その field を知らない古い SDK で作った guest では
 既定の 4096 path のままなので、それを超える経路を持つには host と guest の両方をこの版にします。
