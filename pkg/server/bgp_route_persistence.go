@@ -789,7 +789,7 @@ func (s *BgpRouteServer) buildEvpnPrefixRoute(
 		RTs:                slices.Clone(rts),
 		ESI:                esi,
 		EthernetTag:        ethernetTag,
-		Prefix:             pfx.Masked().String(),
+		Prefix:             canonicalPrefix(pfx.String()), // the encoder refuses a mapped one
 		GWIPAddr:           gwIP,
 		L3SRv6SID:          sid,
 		L3EndpointBehavior: endpointBehavior,

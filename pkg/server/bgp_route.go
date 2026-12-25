@@ -1009,10 +1009,19 @@ func (s *BgpRouteServer) withdrawOneEvpnPrefix(ctx context.Context, k *v1.BgpEvp
 	key := bgp.EVPNIPPrefixKey{
 		RD:          canonicalizeRD(s.evpn, k.GetRd()),
 		EthernetTag: k.GetEthernetTag(),
-		Prefix:      pfx.Masked().String(),
+		Prefix:      canonicalPrefix(pfx.String()),
 	}
 	matchPrefix := func(ep netresource.ManagedBgpEvpnPrefix) bool {
 		return canonicalizeRD(s.evpn, ep.RD) == key.RD && ep.EthernetTag == key.EthernetTag && canonicalPrefix(ep.Prefix) == key.Prefix
+	}
+	if pfx.Addr().Is4In6() {
+		// No RT5 is advertised under a mapped prefix; an earlier version may
+		// have saved one, which restore keeps unrestored. Clear that record
+		// without asking the session, which refuses the key.
+		if removed, err := persistBgpDeleteUnrestored(s.persist, &s.persist.unrestored.EvpnPrefix, matchPrefix); err != nil || removed {
+			return err
+		}
+		return fmt.Errorf("EVPN RT5 prefix %q is IPv4-mapped; use its IPv4 form (for /96 and longer) or the plain IPv6 prefix", k.GetPrefix())
 	}
 	prev, hadPrev, prevUn, err := persistBgpDelete(s.persist, s.persist.evpnPrefix, key, &s.persist.unrestored.EvpnPrefix, matchPrefix)
 	if err != nil {
