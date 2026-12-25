@@ -21,8 +21,12 @@ const (
 	auxSchemaVer  = 2
 	// maxSessionArgs is how many arguments fit plugin_raw after the header
 	// (OPAQUE_SESSION_MAX_ARGS in plugin-opaque-session).
-	maxSessionArgs     = 63
-	sidArgBits         = 32
+	maxSessionArgs = 63
+	sidArgBits     = 32
+	// sidArgOffset is the bit where the endpoint reads the argument: it
+	// compares the third 32-bit word of the destination address
+	// (plugin-opaque-session), so LOC:FUNC must be 64 bits long.
+	sidArgOffset       = 64
 	maxGroupsPerCommit = 256
 )
 
@@ -346,6 +350,7 @@ type Controller struct {
 	log           func(cplane.LogLevel, string)
 	view          *cplane.OpaqueRouteView
 	localSID      string
+	sidStructure  cplane.SIDStructure
 	agreedVer     uint8
 	advDirty      bool
 	dirtyPrefixes map[string]struct{}
@@ -377,6 +382,8 @@ const (
 	declLocalSID declKind = 1 << iota
 	declAdvertise
 	declHeadend
+	// declSIDLayout is a local SID whose argument the endpoint cannot read.
+	declSIDLayout
 )
 
 // NewFromConfigure starts the controller from the bytes the host passes to
@@ -550,8 +557,9 @@ func (c *Controller) trackEvents(events []cplane.Event) (sidUpdated, replayEnded
 				if ev.LocalSID.SID != "" {
 					c.awaitSID = false
 				}
-				if c.localSID != ev.LocalSID.SID || (c.redeclareAdv && ev.LocalSID.SID != "") {
+				if c.localSID != ev.LocalSID.SID || c.sidStructure != ev.LocalSID.SIDStructure || (c.redeclareAdv && ev.LocalSID.SID != "") {
 					c.localSID = ev.LocalSID.SID
+					c.sidStructure = ev.LocalSID.SIDStructure
 					c.redeclareAdv = false
 					sidUpdated = true
 				}
@@ -635,8 +643,30 @@ func (c *Controller) failed(kind declKind, msg string) {
 
 func (c *Controller) applied(kind declKind) { c.failing &^= kind }
 
+// sidReadable reports whether the endpoint reads the argument where a peer
+// writes it into the local SID: WithSIDArgument writes it after LOC:FUNC,
+// and the endpoint reads it at sidArgOffset. Advertising another SID would
+// draw traffic the endpoint drops, so it is logged once as an error and
+// the advertisements are withdrawn instead.
+func (c *Controller) sidReadable() bool {
+	st := c.sidStructure
+	at := int(st.LocatorBlockLen) + int(st.LocatorNodeLen) + int(st.FunctionLen)
+	if at == sidArgOffset && st.ArgumentLen >= sidArgBits && st.TranspositionLen == 0 && st.TranspositionOffset == 0 {
+		c.applied(declSIDLayout)
+		return true
+	}
+	if c.failing&declSIDLayout == 0 {
+		c.log(cplane.LogError, fmt.Sprintf("opaque-session local SID %s has SID structure %d/%d/%d/%d (block/node/function/argument): "+
+			"the endpoint reads the %d-bit argument at bit %d, so its locator needs block, node and function lengths that add up to %d; "+
+			"not advertising the local sessions",
+			c.localSID, st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen, st.ArgumentLen, sidArgBits, sidArgOffset, sidArgOffset))
+	}
+	c.failing |= declSIDLayout
+	return false
+}
+
 func (c *Controller) reconcileAdvertise() {
-	if c.localSID == "" || len(c.cfg.LocalSessions) == 0 {
+	if c.localSID == "" || len(c.cfg.LocalSessions) == 0 || !c.sidReadable() {
 		if err := c.client.ApplyAdvertise(nil); err != nil {
 			c.advDirty = !errors.Is(err, cplane.ErrBeginRefused)
 			c.failed(declAdvertise, "opaque-session withdraw: "+err.Error())

@@ -158,8 +158,9 @@ func TestController_BidirectionalAgreementAndMismatch(t *testing.T) {
 	ctrl.Update([]cplane.Event{{
 		Kind: cplane.EventLocalSID,
 		LocalSID: cplane.LocalSIDAllocated{
-			Name: "opaque-session",
-			SID:  "fd00:100:0:10::",
+			Name:         "opaque-session",
+			SID:          "fd00:100:0:10::",
+			SIDStructure: sidStructure,
 		},
 	}})
 	if host.commits[cplane.Kind(3)] != 1 {
@@ -399,8 +400,9 @@ func TestController_GroupsModeIncrementalAndGracefulStartup(t *testing.T) {
 	ctrl.Update([]cplane.Event{{
 		Kind: cplane.EventLocalSID,
 		LocalSID: cplane.LocalSIDAllocated{
-			Name: "opaque-session",
-			SID:  "fd00:100:0:10::",
+			Name:         "opaque-session",
+			SID:          "fd00:100:0:10::",
+			SIDStructure: sidStructure,
 		},
 	}})
 	if host.commits[cplane.Advertise] != advBefore+1 {
@@ -477,8 +479,12 @@ func peerSession(t *testing.T, prefix string, minVer, maxVer uint8) cplane.Event
 	}}
 }
 
+// sidStructure is the structure the host gives the local SID on the 32/16/16
+// locator of the example, with the controller's 32-bit argument.
+var sidStructure = cplane.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 32}
+
 func sidEvent(sid string) cplane.Event {
-	return cplane.Event{Kind: cplane.EventLocalSID, LocalSID: cplane.LocalSIDAllocated{Name: "opaque-session", SID: sid}}
+	return cplane.Event{Kind: cplane.EventLocalSID, LocalSID: cplane.LocalSIDAllocated{Name: "opaque-session", SID: sid, SIDStructure: sidStructure}}
 }
 
 func bgpReplay(events ...cplane.Event) []cplane.Event {
@@ -825,5 +831,40 @@ func TestController_AdvertisesAfterEveryLocalSIDDeclaration(t *testing.T) {
 	ctrl.Tick(1)
 	if !slices.Equal(host.applied, []cplane.Kind{cplane.Groups, cplane.LocalSIDs, cplane.Advertise}) {
 		t.Fatalf("a retried aux declared %v, want the groups, then the local SID and the advertisements", host.applied)
+	}
+}
+
+// The endpoint reads the session argument at bit 64 of the destination. A
+// local SID on a locator whose LOC:FUNC is not 64 bits long would draw
+// traffic the endpoint drops, so the controller withdraws the advertisements
+// and says why once, until a SID it can use arrives.
+func TestController_DoesNotAdvertiseASIDTheEndpointCannotRead(t *testing.T) {
+	host := newFakeHost()
+	var errs []string
+	log := func(level cplane.LogLevel, msg string) {
+		if level == cplane.LogError {
+			errs = append(errs, msg)
+		}
+	}
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wide := sidEvent("fd00:100:0:10::")
+	wide.LocalSID.SIDStructure = cplane.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 32}
+	ctrl.Update([]cplane.Event{wide})
+	if host.commits[cplane.Advertise] != 1 || len(host.last[cplane.Advertise]) != 0 {
+		t.Fatalf("advertise commits = %d with %d bytes, want one withdrawal", host.commits[cplane.Advertise], len(host.last[cplane.Advertise]))
+	}
+	ctrl.Update(bgpReplay())
+	if len(host.last[cplane.Advertise]) != 0 {
+		t.Fatal("advertised the SID at the end of a replay")
+	}
+	if len(errs) != 1 || !strings.Contains(errs[0], "48/16/16/32") || !strings.Contains(errs[0], "bit 64") {
+		t.Fatalf("errors = %q, want one naming the structure and bit 64", errs)
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	if len(host.last[cplane.Advertise]) == 0 {
+		t.Fatal("did not advertise a SID with a 64-bit LOC:FUNC")
 	}
 }
