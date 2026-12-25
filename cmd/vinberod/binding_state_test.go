@@ -49,7 +49,7 @@ func bootBindings(path string, cfg config.VRFsConfig, configBindings []string) (
 			return nil, err
 		}
 	}
-	return &bindingNode{res: res, mgr: mgr, srv: server.NewVrfBgpServer(mgr, nil, nil, nil, nil, nil)}, nil
+	return &bindingNode{res: res, mgr: mgr, srv: server.NewVrfBgpServer(mgr, nil, nil, nil, nil)}, nil
 }
 
 func mustBoot(t *testing.T, path string, configBindings ...string) *bindingNode {

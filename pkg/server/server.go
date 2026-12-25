@@ -55,7 +55,6 @@ type Server struct {
 	esSync       func(esi [bpf.ESILen]byte) // applier ES attachment resync without election; nil when BGP is off
 	mupSrc       MupBindingReconciler       // MUP binding-state reconcile hook; nil when BGP is off
 	irbNeigh     IRBNeighborSyncer          // SVI permanent neighbor sync/clear hook; nil when BGP is off
-	evpnReplay   func()                     // EVPN loc-rib replay (import-surface widened); nil when BGP is off
 	tracked      TrackedReconciler          // writes tracked routes after the source locator is registered; nil when BGP is off
 	vpnReplay    func([]bgp.Family) error   // loc-rib replay (VPN import filter changed, EVPN after the source locator); nil when BGP is off
 	logger       *zap.Logger
@@ -136,7 +135,7 @@ func (s *Server) SetRuntimeStores(locators LocatorStore, segments *vinbero.Ether
 // enabled, or nil otherwise. Taking the concrete type (not the interface)
 // keeps a typed-nil from leaking into srPolicyCtrl, so the FailedPrecondition
 // guard in SrPolicyServer works.
-func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresource.ResourceManager, fdbWatcher *netlinkwatch.FDBWatcher, locatorMgr *locator.Manager, vrfBgpMgr *vrfbgp.Manager, advertiser bgp.RouteAdvertiser, srPolicyAdv bgp.SRPolicyController, evpnAdv bgp.EVPNController, mupAdv bgp.MUPController, srPolicyApplier *apply.Applier, vrfExporter VrfExporter, evpnCoord *EvpnCoordinator, evpnES EvpnEsHook, evpnReplay func(), vpnReplay func([]bgp.Family) error, logger *zap.Logger) *Server {
+func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresource.ResourceManager, fdbWatcher *netlinkwatch.FDBWatcher, locatorMgr *locator.Manager, vrfBgpMgr *vrfbgp.Manager, advertiser bgp.RouteAdvertiser, srPolicyAdv bgp.SRPolicyController, evpnAdv bgp.EVPNController, mupAdv bgp.MUPController, srPolicyApplier *apply.Applier, vrfExporter VrfExporter, evpnCoord *EvpnCoordinator, evpnES EvpnEsHook, vpnReplay func([]bgp.Family) error, logger *zap.Logger) *Server {
 	s := &Server{
 		cfg:         cfg,
 		mapOps:      mapOps,
@@ -151,7 +150,6 @@ func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresourc
 		vrfExporter: vrfExporter,
 		evpnCoord:   evpnCoord,
 		evpnES:      evpnES,
-		evpnReplay:  evpnReplay,
 		vpnReplay:   vpnReplay,
 		logger:      logger,
 		mux:         http.NewServeMux(),
@@ -378,7 +376,8 @@ func (s *Server) Setup() {
 	// One mutation mutex shared by VrfBgpService and VrfService: their
 	// facet<->binding cross-checks are check-then-act across two managers.
 	vrfMu := &sync.Mutex{}
-	vrfBgpServer := NewVrfBgpServer(s.vrfBgpMgr, s.vrfExporter, s.evpnCoord, s.mupSrc, s.evpnReplay, vrfMu)
+	evpnReplay := s.evpnReplayRequest()
+	vrfBgpServer := NewVrfBgpServer(s.vrfBgpMgr, s.vrfExporter, s.evpnCoord, s.mupSrc, vrfMu)
 	// One replayer, and so one retry, serves every trigger: binding changes,
 	// the source locator registration, and tracked writes the applier saw
 	// fail outside a pass of its own. Only the kernel routes have another.
@@ -536,8 +535,11 @@ func (s *Server) Setup() {
 		grantLease = s.cplaneMgr.EndtVRFGrantLease()
 	}
 	s.vrfBgpMgr.VRF().SetLogger(s.logger)
-	vrfServer := NewVrfServer(s.vrfBgpMgr.VRF(), s.mapOps, s.resMgr, s.mapOps, s.vrfBgpMgr, s.resMgr, s.fdbWatcher, s.evpnCoord, s.evpnReplay, vrfMu, grantLease)
+	vrfServer := NewVrfServer(s.vrfBgpMgr.VRF(), s.mapOps, s.resMgr, s.mapOps, s.vrfBgpMgr, s.resMgr, s.fdbWatcher, s.evpnCoord, evpnReplay, vrfMu, grantLease)
 	vrfServer.SetIRBOps(s.resMgr)
+	if s.vrfExporter != nil {
+		vrfServer.SetExporter(s.vrfExporter)
+	}
 	if s.replayer != nil {
 		vrfServer.SetReplayRequest(s.replayer.request)
 	}
