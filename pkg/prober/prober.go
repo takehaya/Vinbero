@@ -4,7 +4,9 @@
 // member's segment list) and terminates at the advertising PE's routable
 // address, so the probe validates the actual SRv6 forwarding path rather
 // than shortest-path reachability. The remote side needs nothing beyond the
-// kernel's ICMPv6 echo handling.
+// kernel's ICMPv6 echo handling, plus seg6_enabled (net.ipv6.conf.all and the
+// interface the probe arrives on) when the probe carries an SRH: Linux drops a
+// packet with an SRH while it is 0, even when Segments Left is 0.
 //
 // A path state flip writes the group's liveness bitmap into ecmp_live_map
 // (one atomic 8-byte swap); the data plane masks its weighted selection

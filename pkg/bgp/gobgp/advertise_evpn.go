@@ -6,7 +6,6 @@ import (
 	"net"
 	"net/netip"
 
-	"github.com/google/uuid"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
@@ -21,7 +20,11 @@ var _ bgp.EVPNController = (*Session)(nil)
 // gobgp path UUID is recorded under the {RD, EthernetTag, MAC, IPAddr} key so a
 // later WithdrawEVPNMac removes that exact path without clobbering sibling
 // MAC-only or dual-stack MAC+IP paths for the same MAC.
-func (s *Session) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
+func (s *Session) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {
+	return s.pushEVPNMacAs(ctx, r, "")
+}
+
+func (s *Session) pushEVPNMacAs(_ context.Context, r bgp.EVPNRoute, producer string) error {
 	srv := s.bgpServer()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
@@ -30,35 +33,14 @@ func (s *Session) PushEVPNMac(_ context.Context, r bgp.EVPNRoute) error {
 	if err != nil {
 		return err
 	}
-	return s.addAndTrack(srv, path, evpnAdvKey(r.RD, r.EthernetTag, r.MAC, r.IPAddr))
+	return s.addAndTrackAs(srv, path, evpnAdvKey(r.RD, r.EthernetTag, r.MAC, r.IPAddr), producer)
 }
 
 // WithdrawEVPNMac removes a previously advertised RT2. Withdrawing one that
-// was never advertised is a no-op so callers can withdraw idempotently.
-func (s *Session) WithdrawEVPNMac(_ context.Context, key bgp.EVPNMACKey) error {
-	srv := s.bgpServer()
-	if srv == nil {
-		return bgp.ErrSessionNotStarted
-	}
-	rk, err := s.canonicalRouteKey(evpnAdvKey(key.RD, key.EthernetTag, key.MAC, key.IPAddr))
-	if err != nil {
-		return err
-	}
-	s.advMu.Lock()
-	defer s.advMu.Unlock()
-	id, ok := s.advertised[rk]
-	if !ok {
-		return nil
-	}
-	// Drop the tracking entry only after gobgp confirms the delete, so a
-	// failed DeletePath leaves the route still withdrawable on retry.
-	if err := srv.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}}); err != nil {
-		return fmt.Errorf("withdraw EVPN RT2 {rd=%s, etag=%d, mac=%s, ip=%s}: %w",
-			key.RD, key.EthernetTag, key.MAC, key.IPAddr, err)
-	}
-	delete(s.advertised, rk)
-	delete(s.producers, rk)
-	return nil
+// was never advertised, or that gobgp withdrew itself because a received RT2
+// took its MAC over, is a no-op so callers can withdraw idempotently.
+func (s *Session) WithdrawEVPNMac(ctx context.Context, key bgp.EVPNMACKey) error {
+	return s.withdrawAs(ctx, evpnAdvKey(key.RD, key.EthernetTag, key.MAC, key.IPAddr), "")
 }
 
 // evpnAdvKey synthesizes the advertised-path tracking key for an RT2. The
@@ -92,9 +74,15 @@ func evpnAdvKey(rd string, etag uint32, mac, ipAddr string) bgp.RouteKey {
 }
 
 // PushEVPNInclusiveMulticast advertises a local EVPN RT3 (Inclusive Multicast)
-// into the BGP RIB. The path UUID is tracked under {RD, EthernetTag} so a
-// later WithdrawEVPNInclusiveMulticast removes that exact path.
-func (s *Session) PushEVPNInclusiveMulticast(_ context.Context, r bgp.EVPNRoute) error {
+// into the BGP RIB. The path is tracked under {RD, EthernetTag} so a later
+// WithdrawEVPNInclusiveMulticast removes that exact path. Pushed again with
+// another next hop, which is the originating router of the NLRI, the new
+// route replaces the old one: the old one is withdrawn first.
+func (s *Session) PushEVPNInclusiveMulticast(ctx context.Context, r bgp.EVPNRoute) error {
+	return s.pushEVPNInclusiveMulticastAs(ctx, r, "")
+}
+
+func (s *Session) pushEVPNInclusiveMulticastAs(_ context.Context, r bgp.EVPNRoute, producer string) error {
 	srv := s.bgpServer()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
@@ -103,38 +91,20 @@ func (s *Session) PushEVPNInclusiveMulticast(_ context.Context, r bgp.EVPNRoute)
 	if err != nil {
 		return err
 	}
-	return s.addAndTrack(srv, path, evpnImetKey(r.RD, r.EthernetTag))
+	return s.addAndTrackAs(srv, path, evpnImetKey(r.RD, r.EthernetTag), producer)
 }
 
 // WithdrawEVPNInclusiveMulticast removes a previously advertised RT3.
 // Withdrawing one never advertised is a no-op.
-func (s *Session) WithdrawEVPNInclusiveMulticast(_ context.Context, key bgp.EVPNMcastKey) error {
-	srv := s.bgpServer()
-	if srv == nil {
-		return bgp.ErrSessionNotStarted
-	}
-	rk, err := s.canonicalRouteKey(evpnImetKey(key.RD, key.EthernetTag))
-	if err != nil {
-		return err
-	}
-	s.advMu.Lock()
-	defer s.advMu.Unlock()
-	id, ok := s.advertised[rk]
-	if !ok {
-		return nil
-	}
-	if err := srv.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}}); err != nil {
-		return fmt.Errorf("withdraw EVPN RT3 {rd=%s, etag=%d}: %w",
-			key.RD, key.EthernetTag, err)
-	}
-	delete(s.advertised, rk)
-	delete(s.producers, rk)
-	return nil
+func (s *Session) WithdrawEVPNInclusiveMulticast(ctx context.Context, key bgp.EVPNMcastKey) error {
+	return s.withdrawAs(ctx, evpnImetKey(key.RD, key.EthernetTag), "")
 }
 
 // evpnImetKey synthesizes the advertised-path tracking key for an RT3
 // (Inclusive Multicast Ethernet Tag). RD goes in the dedicated RD field;
-// Prefix holds only the EthernetTag.
+// Prefix holds only the EthernetTag. The originating router, which the
+// NLRI also holds, is left out: one key is one route, whatever address it
+// is sent from (see withdrawReplacedLocked).
 func evpnImetKey(rd string, etag uint32) bgp.RouteKey {
 	return bgp.RouteKey{
 		Family: bgp.FamilyEVPN,
@@ -384,9 +354,15 @@ func parseUnicastRouterMAC(raw string) (gobgppkt.ExtendedCommunityInterface, err
 }
 
 // PushEVPNEthernetSegment advertises a local EVPN RT4 (Ethernet Segment) into
-// the BGP RIB so peers learn this PE attaches to the segment. The path UUID is
-// tracked under {RD, ESI} for a later withdraw.
-func (s *Session) PushEVPNEthernetSegment(_ context.Context, r bgp.EVPNRoute) error {
+// the BGP RIB so peers learn this PE attaches to the segment. The path is
+// tracked under {RD, ESI} for a later withdraw. Pushed again with another
+// next hop, which is the originating router of the NLRI, the new route
+// replaces the old one, as for an RT3.
+func (s *Session) PushEVPNEthernetSegment(ctx context.Context, r bgp.EVPNRoute) error {
+	return s.pushEVPNEthernetSegmentAs(ctx, r, "")
+}
+
+func (s *Session) pushEVPNEthernetSegmentAs(_ context.Context, r bgp.EVPNRoute, producer string) error {
 	srv := s.bgpServer()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
@@ -395,36 +371,18 @@ func (s *Session) PushEVPNEthernetSegment(_ context.Context, r bgp.EVPNRoute) er
 	if err != nil {
 		return err
 	}
-	return s.addAndTrack(srv, path, evpnEsKey(r.RD, r.ESI))
+	return s.addAndTrackAs(srv, path, evpnEsKey(r.RD, r.ESI), producer)
 }
 
 // WithdrawEVPNEthernetSegment removes a previously advertised RT4. Withdrawing
 // one never advertised is a no-op.
-func (s *Session) WithdrawEVPNEthernetSegment(_ context.Context, key bgp.EVPNESKey) error {
-	srv := s.bgpServer()
-	if srv == nil {
-		return bgp.ErrSessionNotStarted
-	}
-	rk, err := s.canonicalRouteKey(evpnEsKey(key.RD, key.ESI))
-	if err != nil {
-		return err
-	}
-	s.advMu.Lock()
-	defer s.advMu.Unlock()
-	id, ok := s.advertised[rk]
-	if !ok {
-		return nil
-	}
-	if err := srv.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}}); err != nil {
-		return fmt.Errorf("withdraw EVPN RT4 {rd=%s, esi=%x}: %w", key.RD, key.ESI, err)
-	}
-	delete(s.advertised, rk)
-	delete(s.producers, rk)
-	return nil
+func (s *Session) WithdrawEVPNEthernetSegment(ctx context.Context, key bgp.EVPNESKey) error {
+	return s.withdrawAs(ctx, evpnEsKey(key.RD, key.ESI), "")
 }
 
 // evpnEsKey synthesizes the advertised-path tracking key for an RT4. RD goes in
-// the dedicated RD field; Prefix holds only the fixed-width hex ESI.
+// the dedicated RD field; Prefix holds only the fixed-width hex ESI, not the
+// originating router of the NLRI (see evpnImetKey).
 func evpnEsKey(rd string, esi [10]byte) bgp.RouteKey {
 	return bgp.RouteKey{
 		Family: bgp.FamilyEVPN,
@@ -487,7 +445,11 @@ func encodeEVPNEthernetSegmentPath(r bgp.EVPNRoute) (*apiutil.Path, error) {
 // RIB. The EthernetTag selects the form: MAX-ET emits the per-ES route, any
 // other tag the per-EVI route. The path UUID is tracked under
 // {RD, ESI, EthernetTag} for a later withdraw.
-func (s *Session) PushEVPNEthernetAD(_ context.Context, r bgp.EVPNRoute) error {
+func (s *Session) PushEVPNEthernetAD(ctx context.Context, r bgp.EVPNRoute) error {
+	return s.pushEVPNEthernetADAs(ctx, r, "")
+}
+
+func (s *Session) pushEVPNEthernetADAs(_ context.Context, r bgp.EVPNRoute, producer string) error {
 	srv := s.bgpServer()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
@@ -496,33 +458,13 @@ func (s *Session) PushEVPNEthernetAD(_ context.Context, r bgp.EVPNRoute) error {
 	if err != nil {
 		return err
 	}
-	return s.addAndTrack(srv, path, evpnAdKey(r.RD, r.ESI, r.EthernetTag))
+	return s.addAndTrackAs(srv, path, evpnAdKey(r.RD, r.ESI, r.EthernetTag), producer)
 }
 
 // WithdrawEVPNEthernetAD removes a previously advertised RT1. Withdrawing one
 // never advertised is a no-op.
-func (s *Session) WithdrawEVPNEthernetAD(_ context.Context, key bgp.EVPNADKey) error {
-	srv := s.bgpServer()
-	if srv == nil {
-		return bgp.ErrSessionNotStarted
-	}
-	rk, err := s.canonicalRouteKey(evpnAdKey(key.RD, key.ESI, key.EthernetTag))
-	if err != nil {
-		return err
-	}
-	s.advMu.Lock()
-	defer s.advMu.Unlock()
-	id, ok := s.advertised[rk]
-	if !ok {
-		return nil
-	}
-	if err := srv.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}}); err != nil {
-		return fmt.Errorf("withdraw EVPN RT1 {rd=%s, esi=%x, etag=%d}: %w",
-			key.RD, key.ESI, key.EthernetTag, err)
-	}
-	delete(s.advertised, rk)
-	delete(s.producers, rk)
-	return nil
+func (s *Session) WithdrawEVPNEthernetAD(ctx context.Context, key bgp.EVPNADKey) error {
+	return s.withdrawAs(ctx, evpnAdKey(key.RD, key.ESI, key.EthernetTag), "")
 }
 
 // evpnAdKey synthesizes the advertised-path tracking key for an RT1. RD goes
@@ -661,52 +603,54 @@ func (p *ProducerSession) WithdrawEVPNIPPrefix(ctx context.Context, key bgp.EVPN
 	return p.session.withdrawAs(ctx, rk, p.producer)
 }
 
-// evpnProducerSession implements bgp.EVPNController while tagging EVPN RT5
-// advertisements and withdrawals with a producer identity so automated VRF
-// export and operator RPCs cannot overwrite or withdraw each other's routes.
+// evpnProducerSession implements bgp.EVPNController while tagging every EVPN
+// advertisement and withdrawal with a producer identity, so the EVPN exporter
+// and operator RPCs cannot overwrite or withdraw each other's routes.
 type evpnProducerSession struct {
-	session *Session
-	rt5     *ProducerSession
+	session  *Session
+	producer string
+	rt5      *ProducerSession
 }
 
 var _ bgp.EVPNController = (*evpnProducerSession)(nil)
 
 // AsEVPNProducer returns an EVPNController view of this session that names
-// producer on EVPN RT5 advertisements and withdrawals.
+// producer on every EVPN route it advertises, RT1 to RT5, and withdraws
+// only what it advertised.
 func (s *Session) AsEVPNProducer(producer string) bgp.EVPNController {
-	return &evpnProducerSession{session: s, rt5: s.AsProducer(producer)}
+	return &evpnProducerSession{session: s, producer: producer, rt5: s.AsProducer(producer)}
 }
 
 func (e *evpnProducerSession) PushEVPNMac(ctx context.Context, r bgp.EVPNRoute) error {
-	return e.session.PushEVPNMac(ctx, r)
+	return e.session.pushEVPNMacAs(ctx, r, e.producer)
 }
 
 func (e *evpnProducerSession) WithdrawEVPNMac(ctx context.Context, key bgp.EVPNMACKey) error {
-	return e.session.WithdrawEVPNMac(ctx, key)
+	return e.session.withdrawAs(ctx, evpnAdvKey(key.RD, key.EthernetTag, key.MAC, key.IPAddr), e.producer)
 }
 
 func (e *evpnProducerSession) PushEVPNInclusiveMulticast(ctx context.Context, r bgp.EVPNRoute) error {
-	return e.session.PushEVPNInclusiveMulticast(ctx, r)
+	return e.session.pushEVPNInclusiveMulticastAs(ctx, r, e.producer)
 }
 
 func (e *evpnProducerSession) WithdrawEVPNInclusiveMulticast(ctx context.Context, key bgp.EVPNMcastKey) error {
-	return e.session.WithdrawEVPNInclusiveMulticast(ctx, key)
+	return e.session.withdrawAs(ctx, evpnImetKey(key.RD, key.EthernetTag), e.producer)
 }
 
 func (e *evpnProducerSession) PushEVPNEthernetSegment(ctx context.Context, r bgp.EVPNRoute) error {
-	return e.session.PushEVPNEthernetSegment(ctx, r)
+	return e.session.pushEVPNEthernetSegmentAs(ctx, r, e.producer)
 }
 
 func (e *evpnProducerSession) WithdrawEVPNEthernetSegment(ctx context.Context, key bgp.EVPNESKey) error {
-	return e.session.WithdrawEVPNEthernetSegment(ctx, key)
+	return e.session.withdrawAs(ctx, evpnEsKey(key.RD, key.ESI), e.producer)
 }
 
 func (e *evpnProducerSession) PushEVPNEthernetAD(ctx context.Context, r bgp.EVPNRoute) error {
-	return e.session.PushEVPNEthernetAD(ctx, r)
+	return e.session.pushEVPNEthernetADAs(ctx, r, e.producer)
 }
 
 func (e *evpnProducerSession) WithdrawEVPNEthernetAD(ctx context.Context, key bgp.EVPNADKey) error {
-	return e.session.WithdrawEVPNEthernetAD(ctx, key)
+	return e.session.withdrawAs(ctx, evpnAdKey(key.RD, key.ESI, key.EthernetTag), e.producer)
 }
 
 func (e *evpnProducerSession) PushEVPNIPPrefix(ctx context.Context, r bgp.EVPNRoute) error {

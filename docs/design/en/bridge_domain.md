@@ -72,6 +72,8 @@ Frames that arrive on VLAN 100 of eth0 are handled as BD 100. A port of a VRF th
 - With `bd_id: 100`, MAC learning and FDB lookups are enabled. Encapsulation uses the `src_addr` and segments of the BD's peers, so the circuit's `segments` can be left out, and the circuit's `src_addr` and `segments` are not used for encap.
 - If `bd_id` is left out it is 0, and every frame is encapsulated directly with the circuit's `segments`. In this case at least one entry in `segments` is required, and `segments` and `src_addr` must be IPv6 unicast addresses reachable from other nodes (not loopback, link-local, multicast or IPv4-mapped).
 - `bd_id` is 0-65535 and `vlan_id` is 0-4095. Values out of range are rejected rather than truncated into another BD or VLAN. Circuits that an earlier version saved with a `vlan_id` above 4095 can be removed with `hl2 delete`.
+- `src_addr` is the outer source of the frames this PE sends to the peer. `remote_src_addr` is the outer source of the frames the peer sends to this PE, that is, the peer's own `src_addr`. End.DT2 learns the inner source MAC of a frame whose outer source is `remote_src_addr` for this peer, and applies the peer's `esi` to the frame. When it is left out, `src_addr` is used. That is how it worked before the field existed: unless the other PE sends with this PE's `src_addr`, it matches no frame, and unicast to the MACs behind the other PE keeps being flooded. Do not give as `remote_src_addr` a PE whose routes BGP EVPN imports into the same bridge domain, or a PE a plugin installs a peer with MACs for: there is one reverse entry per PE, it belongs to whichever wrote it first, and the later one (this create, the RT2 peer of that PE, or the plugin's peer) is not written.
+- When an operator peer with the same `src_addr`, `segments`, `mode` and `esi` already exists, the create succeeds without taking another flood slot and writes that peer's slot again. The slot's reverse entry is then the request's `remote_src_addr` (`src_addr` when it is left out) alone; a source given before is removed. An identical peer with no owner record, as left in maps pinned by a version that kept none, counts as an operator peer. A client retry, or a setup script run again over maps kept by `pin_maps`, takes no new slot. A peer that an earlier version already put in two slots keeps both: only the lower slot is written again. Remove all of the BD's operator peers with `peer delete --bd-id` and create them again.
 - `mode` is H.Encaps.L2 (the default) or H.Encaps.L2.Red. The dispatcher treats a circuit in any other mode as no circuit at all, so other modes and plugin slots are rejected.
 
 ### ② SidFunctionCreate names the BD to use after decap
@@ -88,7 +90,7 @@ Frames that arrive on VLAN 100 of eth0 are handled as BD 100. A port of a VRF th
 After the SRv6 packet is decapsulated, the destination is looked up in the FDB of BD 100.
 
 - `bd_id` selects the FDB table in which the dst MAC of the inner frame is looked up. It is 0-65535; values out of range are rejected.
-- `bridge_name` is the Linux bridge device to flood the frame on when its destination MAC is not in the FDB.
+- `bridge_name` is the Linux bridge device to flood the frame on when its destination MAC is not in the FDB. It may be left out: an xdp-mode BD floods through its port map. With neither, such a frame is dropped and counted as `L2_NO_FLOOD_DROP` ([why](#why-the-decap-side-needs-a-bridge)).
 
 ### ③ BdPeerCreate registers remote PEs in a BD
 
@@ -97,6 +99,7 @@ After the SRv6 packet is decapsulated, the destination is looked up in the FDB o
   "peers": [{
     "bd_id": 100,
     "src_addr": "fc00:1::1",
+    "remote_src_addr": "fc00:3::3",
     "segments": ["fc00:2::1", "fc00:3::3"]
   }]
 }
@@ -108,7 +111,7 @@ This adds a remote PE to BD 100. When BUM traffic occurs, a copy is sent to ever
 - `segments` is one or more IPv6 addresses. BUM copies are encapsulated with these segments. `segments` and `src_addr` must be IPv6 unicast addresses reachable from other nodes.
 - `mode` is H.Encaps.L2 (the default), H.Encaps.L2.Red, or a headend_l2 plugin slot (16-31). With a slot, unicast to this peer goes through the plugin. There is no check that a plugin is registered in the slot, so until one is, unicast to this peer is discarded. BUM copies are encapsulated with H.Encaps.L2.
 
-The `oif` of a static entry created with `FdbCreate` must be the ifindex of an interface on this host. Static entries are not replaced by learning, so if you write an ifindex that does not exist, frames to that MAC received by End.DT2 are redirected to that ifindex and discarded until the entry is deleted. Unicast frames that come in from a local port are discarded in the same way in an xdp-mode BD that has a devmap. In a tc-mode BD, and in a BD without a devmap, they are passed to the bridge and follow the bridge's forwarding from there. A static entry in BD 0 can be created, because End.DT2 with `bd_id` 0 looks it up.
+The `oif` of a static entry created with `FdbCreate` must be the ifindex of an interface on this host. Static entries are not replaced by learning, so if you write an ifindex that does not exist, frames to that MAC received by End.DT2 are redirected to that ifindex and discarded until the entry is deleted. Unicast frames that come in from a local port are discarded in the same way in an xdp-mode BD that has a devmap. In a tc-mode BD, and in a BD without a devmap, they are passed to the bridge and follow the bridge's forwarding from there. A static entry in BD 0 can be created, because End.DT2 with `bd_id` 0 looks it up. When the interface of a static entry is deleted, vinberod removes the entry (the link watcher, on the deletion or in its next sweep, which runs once a minute while the watch is subscribed) and logs `Removed a static FDB entry of a deleted interface` with the BD, MAC and ifindex, so that learning can take the MAC on a port that exists. This covers the entries `FdbCreate` wrote. A local static entry with no owner, such as one an XDP plugin wrote into `fdb_map`, is removed too when the watcher walks the FDB, which it does once after a start and then only when the interface of an entry it found in that walk or that `FdbCreate` wrote since is deleted. The entries of EVPN and of control-plane plugins are their owners' to remove. An interface created again with the same name has another ifindex, so create the entry again for it.
 
 ## Relationship with the Linux bridge
 
@@ -116,10 +119,10 @@ A BD itself is an ID for scoping the FDB and conceptually needs no Linux bridge.
 
 ### Why the decap side needs a bridge
 
-On an FDB miss, there has to be a way to deliver the decapsulated frame to the local customer ports. Decapsulated frames are received on the uplink (the SRv6 transit interface), so passing them up with XDP_PASS does not get them to the customer ports. With a bridge, they can be flooded to the customer ports that are bridge members.
+On an FDB miss, there has to be a way to deliver the decapsulated frame to the local customer ports. Decapsulated frames are received on the uplink (the SRv6 transit interface), so passing them up with XDP_PASS would not get them to the customer ports. It would hand the tenant's frame to the uplink's own stack instead, as if the underlay had sent it, where a broadcast ARP or a multicast Neighbor Advertisement naming the underlay next hop's address could rewrite this node's neighbour entry for it. Without a bridge, outside an xdp-mode BD, such a frame is therefore dropped and counted as `L2_NO_FLOOD_DROP`; a known unicast to a local FDB entry is still sent to its port. With a bridge, they can be flooded to the customer ports that are bridge members.
 
 ```
-without bridge: decap → XDP_PASS → uplink kernel stack → never reaches the customer port
+without bridge: decap → XDP_DROP (L2_NO_FLOOD_DROP) → never reaches the customer port
 with bridge:    decap → bpf_redirect(bridge_ifindex) → bridge floods → reaches the customer port
 ```
 
@@ -218,6 +221,7 @@ curl -X POST .../HeadendL2Create -d '{
 # register the remote PE (router3) in BD100
 curl -X POST .../BdPeerCreate -d '{
   "peers": [{"bd_id":100, "src_addr":"fc00:1::1",
+    "remote_src_addr":"fc00:3::3",
     "segments":["fc00:2::1","fc00:3::3"]}]
 }'
 
@@ -244,6 +248,7 @@ curl -X POST .../HeadendL2Create -d '{
 }'
 curl -X POST .../BdPeerCreate -d '{
   "peers": [{"bd_id":100, "src_addr":"fc00:3::3",
+    "remote_src_addr":"fc00:1::1",
     "segments":["fc00:2::2","fc00:1::2"]}]
 }'
 ```

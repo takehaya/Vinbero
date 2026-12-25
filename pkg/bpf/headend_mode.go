@@ -71,9 +71,11 @@ func HeadendBuiltinModes(mapType string) []uint32 {
 // cannot use. The dispatcher tail-calls into the map's PROG_ARRAY at the
 // entry's mode, so the mode must be one of the map's built-in programs or
 // a plugin slot, [HeadendPluginBase, HeadendProgMax). Any other mode
-// indexes an empty slot: the tail call fails, and the packet goes on
-// unencapsulated (headend_v4, headend_v6) or is dropped (headend_l2, for a
-// BD peer; a circuit whose mode is not an L2 behavior is skipped before).
+// indexes an empty slot: the tail call fails, and the packet is dropped
+// when the kernel would forward it and otherwise goes on unencapsulated
+// (headend_v4, headend_v6; in a tenant VRF it goes on), or is dropped
+// (headend_l2, for a BD peer; a circuit whose mode is not an L2 behavior is
+// skipped before).
 // Whether a plugin is registered in the slot is not checked: an entry may
 // be written before its plugin. The mode is taken as the uint32 it is on
 // the wire, so a value past the uint8 the map stores is refused instead of
