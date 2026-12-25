@@ -195,8 +195,12 @@ SDK の well-known な typedef である `vinbero_mac_t`、`vinbero_ipv4_t`、`v
 vinbero plugin aux alloc  --map-type endpoint --slot 32 --json '{...}'
 vinbero plugin aux update --map-type endpoint --slot 32 --index 1 --json '{...}'
 vinbero plugin aux get    --map-type endpoint --slot 32 --index 1
+vinbero plugin aux list   --map-type endpoint --slot 32 --match-slot
 vinbero plugin aux free   --map-type endpoint --slot 32 --index 1
+vinbero plugin aux purge  --map-type endpoint --slot 32
 ```
+
+`PluginUnregister` は slot が持つ aux の index を解放しません。`purge` は plugin が登録されていない slot にだけ使え、登録中は `FailedPrecondition` を返すので、`vinbero plugin unregister` の後に実行するか、先に個別の index を `free` してください。SID が参照している index は残して報告され、解放または `purge` されるまでは、その slot に次に登録した plugin が引き継ぎます。
 
 独立 aux の entry は、`settings.pin_maps.enabled` が true でない限り、**daemon の再起動を跨いで保存されません**。
 詳しくは [`docs/design/ja/persistence.md`](../docs/design/ja/persistence.md) を参照してください。

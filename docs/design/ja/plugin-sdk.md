@@ -328,7 +328,7 @@ ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言する�
 
 ### plugin aux (SID 単位の設定値)
 
-SID ごとに異なる設定値を plugin へ渡したい場合、`sid_aux_entry.plugin_raw` (256 バイト) に任意の構造体を置けます。共有 map を増やさず、SID と 1:1 で構成を持てるのが利点です。
+SID ごとに異なる設定値を plugin へ渡したい場合、`sid_aux_entry.plugin_raw` (256 バイト) に任意の構造体を置けます。共有 map を増やさず、SID と 1:1 で構成を持てるのが利点です。plugin aux を読むのは `endpoint` の SID (`sid_function_entry.aux_index`) だけです。`vinbero plugin aux` は `--map-type headend_v4|headend_v6|headend_l2` も受け付けますが、`headend_entry` には `aux_index` が無いため headend entry や BD peer から aux は参照できません。headend の設定は plugin 固有の map に置いてください。
 
 plugin 作者は `struct <program>_aux` という名前で構造体を宣言し、`VINBERO_PLUGIN_AUX_TYPE` マクロで BTF に残します:
 
@@ -354,7 +354,7 @@ VINBERO_PLUGIN(my_plugin)
 }
 ```
 
-CLI からは aux の払い出し経路が 3 つあり、SID 1 件あたりで **どれか 1 つだけ** 指定できます (3-way mutually exclusive、2 つ以上指定すると `InvalidArgument`):
+CLI からは aux の払い出し経路が 3 つあり、SID 1 件あたりでどれか 1 つだけ指定できます。2 つ以上指定すると CLI は送信前に拒否し、RPC の `SidFunctionCreate` はその SID を応答の `errors` (`plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive`) に入れて同じリクエストのほかの SID は作成します。
 
 | フラグ | 挙動 | 用途 |
 |---|---|---|
@@ -392,7 +392,7 @@ SDK は次の well-known typedef/struct を提供しており、encoder はこ�
 
 SDK の prefix 型には `{"prefix_len": 24, "addr": "10.0.0.0"}` の形も使えます。両方の field が必須で、`prefix_len` は IPv4 で 32、IPv6 で 128 までです。`addr` は field の型のとおりに書くので、`vinbero_ipv4_t` / `vinbero_ipv6_t` でなく `__u8` の配列で宣言した `addr` には hex で書きます (`"0a000000"`)。
 
-JSON の payload は 1 つの object です。`null` と、object の後ろに続くデータは拒否します。省いた field は 0 になるので、すべて 0 に戻すときは `{}` を渡します。
+JSON の payload は 1 つの object です。`null` と、object の後ろに続くデータは拒否します。省いた field は 0 になるので、すべて 0 に戻すときは `{}` を渡します。BTF の JSON encoder が扱うのは struct、配列、typedef、`const` / `volatile`、プレーン整数、上の SDK 型で、`enum`、`union`、pointer、bitfield の member は拒否します (`pkg/server/plugin_aux_encode.go`)。`enum`、`union`、pointer を含む `<program>_aux` でも登録は通るので、`--plugin-aux-hex` (`plugin_aux_raw`) で渡すか、JSON を使うなら `enum` を固定幅の整数 (`__u8`、`__u32`) で宣言してください。
 
 登録時の検証は `<program>_aux` の型もたどり、次の ELF を拒否します (`pkg/bpf/plugin_aux_layout.go`)。`plugin validate` でも確かめられます。
 
@@ -402,7 +402,13 @@ JSON の payload は 1 つの object です。`null` と、object の後ろに�
 
 BTF に `<program>_aux` 型が無い場合は raw / index 経路だけが使えます。`plugin_aux_raw` / `plugin_aux_json` / `plugin_aux_index` は 3-way mutually exclusive で、どれも plugin の slot (32..63) の action でだけ受け付けます。
 
-`SidFunctionGet` と `SidFunctionList` は、SID の aux の index を誰の所有かによらず出力専用の `aux_index` で返します。`plugin_aux_index` を返すのは、その SID の plugin の slot が所有する index (`PluginAuxAlloc` が返したもの) のときだけです。`plugin_aux_raw` / `plugin_aux_json` から daemon が割り当てた aux は、index を作成に渡しても所有者の検査で失敗するので、中身を `plugin_aux_raw` で返します (JSON で渡したものも bytes で返ります。渡した長さは記録していないので末尾の 0 の byte は省き、少なくとも 1 byte は返します)。どちらの場合も、この API で作った SID なら Get の結果をそのまま作成に渡せます (control-plane plugin が所有する SID は、これまでどおり所有者の検査で拒否します)。保留中の address では、元の作成が JSON か末尾に 0 の byte を持つ bytes だったとき、Get の結果は別の要求として扱います。
+`SidFunctionGet` と `SidFunctionList` は、誰の所有かによらず出力専用の `aux_index` に SID の aux の index を返し、作成用の aux field は index の所有者に応じて返します。
+
+| SID の aux の作り方 | `Get` / `List` が返す入力用 field | `SidFunctionCreate` にそのまま渡せるか |
+|---|---|---|
+| SID の plugin slot が所有する独立 index (`PluginAuxAlloc` + `plugin_aux_index`) | `plugin_aux_index` | そのまま渡せる |
+| `plugin_aux_raw` または `plugin_aux_json` から daemon が確保した aux | `plugin_aux_raw` (末尾の 0 の byte を省き、最低 1 byte) | 渡せる。ただし保留中のアドレスで元の作成が JSON または末尾 0 の bytes だった場合は別のリクエストとして扱われる |
+| control plane plugin (`LocalSID.AuxRaw`) | どちらも返さない (`aux_index` のみ) | 所有者の検査で拒否される |
 
 ### 独立 aux のライフサイクル (`vinbero plugin aux`)
 
@@ -411,7 +417,7 @@ BTF に `<program>_aux` 型が無い場合は raw / index 経路だけが使え�
 Cplane が `LocalSID.AuxRaw` で作成した aux は host 管理であり、この独立 aux コマンドでは更新できません。
 Cplane plugin の設定を変更し、同名で再登録して反映します。
 
-`--plugin-aux-index` で SID から参照される aux は `sid_aux_map` 上で所有者タグ (`plugin:v1:<mapType>:<slot>` 形式) により保護されており、払い出した slot からしか書き換え / 解放できません。別 slot 経由で触ろうとすると `PermissionDenied` が返ります。SID が参照している間は解放できず、`free` は `FailedPrecondition` を返し、`purge` はその index を残して知らせます。
+`--plugin-aux-index` で SID から参照される aux は `sid_aux_map` 上で所有者タグ (`plugin:v1:<mapType>:<slot>` 形式) により保護されており、払い出した slot からしか書き換え / 解放できません。別 slot 経由で触ろうとすると `PermissionDenied` が返ります。`plugin unregister` は slot の index を解放しません。SID が参照している間は解放できず、`free` は `FailedPrecondition` を返し、`purge` はその index を残して知らせます。`purge` はその slot に plugin が登録されていないときだけ実行でき、登録中は `FailedPrecondition` を返すので、`plugin unregister` の後に実行してください。解放または `purge` されるまでは、その slot に次に登録した plugin が引き継ぎます。
 
 ```bash
 # alloc: slot 32 の owner タグで aux を 1 件払い出し
@@ -429,7 +435,7 @@ vinbero plugin aux get --map-type endpoint --slot 32 --index "$IDX"
 vinbero plugin aux free --map-type endpoint --slot 32 --index "$IDX"
 ```
 
-独立 aux は、`pin_maps: false` では **daemon 再起動で消失**します。`pin_maps: true` では `aux_owner_map` が pin されるので、`RecoverAuxIndices` が owner と index の使用状況を復元し、独立 aux も再起動を跨いで残ります。不要になった index は `vinbero plugin aux free` か `plugin aux purge` で解放します。詳しくは [`persistence.md`](persistence.md) を参照。
+独立 aux は、`settings.pin_maps.enabled: false` (既定) では daemon の再起動で消えます。`settings.pin_maps.enabled: true` では `aux_owner_map` が pin されるので、`RecoverAuxIndices` が owner と index の使用状況を復元し、独立 aux も再起動を跨いで残ります。不要になった index は `vinbero plugin aux free` か、slot の登録を解除した後の `vinbero plugin aux purge` で解放します。詳しくは [`persistence.md`](persistence.md) を参照してください。
 
 ### Go SDK からのタイプ付アクセス (`sdk/go/plugin`)
 

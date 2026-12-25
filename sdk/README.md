@@ -214,8 +214,17 @@ so only the slot that allocated it can touch it:
 vinbero plugin aux alloc  --map-type endpoint --slot 32 --json '{...}'
 vinbero plugin aux update --map-type endpoint --slot 32 --index 1 --json '{...}'
 vinbero plugin aux get    --map-type endpoint --slot 32 --index 1
+vinbero plugin aux list   --map-type endpoint --slot 32 --match-slot
 vinbero plugin aux free   --map-type endpoint --slot 32 --index 1
+vinbero plugin aux purge  --map-type endpoint --slot 32
 ```
+
+`PluginUnregister` does not free the slot's aux indices, and `purge` works
+only on a slot with no registered plugin (returning `FailedPrecondition` while
+one is registered): run `purge` after `vinbero plugin unregister`, or free
+indices individually beforehand. Any index a SID still refers to is kept and
+reported; until freed or purged, the next plugin registered in that slot
+inherits the slot's aux.
 
 Standalone aux entries are **not persisted across daemon restarts**
 unless `settings.pin_maps.enabled` is true —

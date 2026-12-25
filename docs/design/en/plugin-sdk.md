@@ -328,7 +328,7 @@ Maps that an ELF declares on its own, such as `BPF_MAP_TYPE_HASH` / `PERCPU_ARRA
 
 ### Plugin aux (per-SID configuration)
 
-To pass a plugin a setting that differs per SID, put any struct you like in `sid_aux_entry.plugin_raw` (256 bytes). This keeps configuration 1:1 with the SID without adding shared maps.
+To pass a plugin a setting that differs per SID, put any struct you like in `sid_aux_entry.plugin_raw` (256 bytes). This keeps configuration 1:1 with the SID without adding shared maps. Plugin aux is read only by `endpoint` SIDs (`sid_function_entry.aux_index`): although `vinbero plugin aux` accepts `--map-type headend_v4|headend_v6|headend_l2`, `headend_entry` has no `aux_index`, so headend entries and BD peers cannot refer to an aux entry (keep per-instance headend state in a plugin-owned map instead).
 
 The plugin author declares the struct as `struct <program>_aux` and keeps it in BTF with the `VINBERO_PLUGIN_AUX_TYPE` macro:
 
@@ -354,7 +354,7 @@ VINBERO_PLUGIN(my_plugin)
 }
 ```
 
-The CLI has three ways to supply aux, and only one of them can be given per SID. They are 3-way mutually exclusive, and giving two or more returns `InvalidArgument`:
+The CLI has three ways to supply aux, and only one of them can be given per SID. The CLI refuses two or more before it sends the request; over RPC, `SidFunctionCreate` reports a SID with two or more in the response's `errors` list (`plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive`) and still creates the other SIDs of the request:
 
 | Flag | Behavior | Use |
 |---|---|---|
@@ -392,7 +392,7 @@ The SDK provides the following well-known typedefs and structs. The encoder reco
 
 The SDK prefix types also accept the form `{"prefix_len": 24, "addr": "10.0.0.0"}`. Both fields are required, and `prefix_len` goes up to 32 for IPv4 and 128 for IPv6. `addr` is written according to the field's type, so an `addr` declared as a `__u8` array rather than as `vinbero_ipv4_t` / `vinbero_ipv6_t` is written in hex (`"0a000000"`).
 
-The JSON payload is a single object. `null` and any data after the object are rejected. Omitted fields become 0, so pass `{}` to reset everything to 0.
+The JSON payload is a single object. `null` and any data after the object are rejected. Omitted fields become 0, so pass `{}` to reset everything to 0. The BTF JSON encoder supports structs, arrays, typedefs, `const` / `volatile` qualifiers, plain integers and the SDK types above; it refuses `enum`, `union`, pointer and bitfield members (`pkg/server/plugin_aux_encode.go`). An aux struct with `enum`, `union` or pointer fields still passes registration and can be populated with `--plugin-aux-hex` (`plugin_aux_raw`), or declare enum values as fixed-width integers (`__u8`, `__u32`) to use JSON.
 
 At registration, validation also walks the `<program>_aux` type and rejects the following ELFs (`pkg/bpf/plugin_aux_layout.go`). `plugin validate` checks them as well.
 
@@ -402,7 +402,13 @@ At registration, validation also walks the `<program>_aux` type and rejects the 
 
 If the BTF has no `<program>_aux` type, only the raw and index paths are available. `plugin_aux_raw` / `plugin_aux_json` / `plugin_aux_index` are 3-way mutually exclusive, and each is accepted only for an action in a plugin slot (32..63).
 
-`SidFunctionGet` and `SidFunctionList` return the index of a SID's aux in the output-only `aux_index`, whoever owns it. They return `plugin_aux_index` only when the index is owned by the plugin slot of that SID, that is, an index `PluginAuxAlloc` returned. For aux the daemon allocated from `plugin_aux_raw` / `plugin_aux_json`, passing the index to a create would fail the owner check, so they return the contents in `plugin_aux_raw` instead. Aux given as JSON also comes back as bytes, and since the original length is not recorded, trailing zero bytes are left out, with at least 1 byte returned. Either way, for a SID created through this API, the Get result can be passed to a create as it is; SIDs owned by a control-plane plugin are still rejected by the owner check. For a pending address, when the original create used JSON, or bytes ending in zero bytes, the Get result is treated as a different request.
+`SidFunctionGet` and `SidFunctionList` always report a SID's aux index in the output-only `aux_index` field, and populate the create-input aux field according to who owns the index:
+
+| How the SID's aux was created | Input field returned by `Get` / `List` | Reusable in `SidFunctionCreate`? |
+|---|---|---|
+| Standalone index owned by the SID's plugin slot (`PluginAuxAlloc` + `plugin_aux_index`) | `plugin_aux_index` | Yes, as-is |
+| Daemon-allocated from `plugin_aux_raw` or `plugin_aux_json` | `plugin_aux_raw` (trailing zero bytes stripped, at least 1 byte) | Yes (though for a held address originally created from JSON or trailing-zero bytes, `Get`'s bytes count as a different request) |
+| Control-plane plugin (`LocalSID.AuxRaw`) | Neither (`aux_index` only) | Rejected by the owner check |
 
 ### Standalone aux lifecycle (`vinbero plugin aux`)
 
@@ -411,7 +417,7 @@ If the BTF has no `<program>_aux` type, only the raw and index paths are availab
 Aux that a cplane creates with `LocalSID.AuxRaw` is managed by the host, and these standalone aux commands cannot update it.
 To change it, change the cplane plugin's configuration and register the plugin again under the same name.
 
-Aux that a SID refers to through `--plugin-aux-index` is protected in `sid_aux_map` by an owner tag of the form `plugin:v1:<mapType>:<slot>`, and only the slot that allocated it can rewrite or free it. An attempt through another slot returns `PermissionDenied`. It cannot be freed while a SID refers to it: `free` returns `FailedPrecondition`, and `purge` leaves that index in place and reports it.
+Aux that a SID refers to through `--plugin-aux-index` is protected in `sid_aux_map` by an owner tag of the form `plugin:v1:<mapType>:<slot>`, and only the slot that allocated it can rewrite or free it. An attempt through another slot returns `PermissionDenied`. `plugin unregister` does not free the slot's indices. It cannot be freed while a SID refers to it: `free` returns `FailedPrecondition`, and `purge` leaves that index in place and reports it. `purge` works only when no plugin is registered in the slot (returning `FailedPrecondition` otherwise), so run it after `plugin unregister`; until freed or purged, the next plugin registered in that slot inherits the slot's aux.
 
 ```bash
 # alloc: allocate one aux with the owner tag of slot 32
@@ -429,7 +435,7 @@ vinbero plugin aux get --map-type endpoint --slot 32 --index "$IDX"
 vinbero plugin aux free --map-type endpoint --slot 32 --index "$IDX"
 ```
 
-With `pin_maps: false`, standalone aux is lost when the daemon restarts. With `pin_maps: true`, `aux_owner_map` is pinned, so `RecoverAuxIndices` restores the owners and which indices are in use, and standalone aux survives the restart. Free indices you no longer need with `vinbero plugin aux free` or `plugin aux purge`. See [`persistence.md`](persistence.md) for details.
+With `settings.pin_maps.enabled: false` (the default), standalone aux is lost when the daemon restarts. With `settings.pin_maps.enabled: true`, `aux_owner_map` is pinned, so `RecoverAuxIndices` restores the owners and which indices are in use, and standalone aux survives the restart. Free indices you no longer need with `vinbero plugin aux free` or, after unregistering the slot, `vinbero plugin aux purge`. See [`persistence.md`](persistence.md) for details.
 
 ### Typed access from the Go SDK (`sdk/go/plugin`)
 
