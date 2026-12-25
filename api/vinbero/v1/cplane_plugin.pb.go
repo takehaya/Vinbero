@@ -350,7 +350,9 @@ type PluginRoute struct {
 	// Prefix in CIDR form.
 	Prefix string `protobuf:"bytes,7,opt,name=prefix,proto3" json:"prefix,omitempty"`
 	// Srv6Sid is the service SID, already reassembled if the advertisement
-	// used RFC 9252 transposition.
+	// used RFC 9252 transposition. For EVPN it is the L2 service SID of an
+	// RT1, RT2 or RT3 and the L3 service SID of an RT5 (whose prefix is in
+	// prefix); the L3 service SID of an RT2 is only in bgp_path.
 	Srv6Sid string `protobuf:"bytes,8,opt,name=srv6_sid,json=srv6Sid,proto3" json:"srv6_sid,omitempty"`
 	// NextHop as advertised.
 	NextHop string `protobuf:"bytes,9,opt,name=next_hop,json=nextHop,proto3" json:"next_hop,omitempty"`
@@ -370,8 +372,8 @@ type PluginRoute struct {
 	BgpPath *PluginBGPPath `protobuf:"bytes,17,opt,name=bgp_path,json=bgpPath,proto3" json:"bgp_path,omitempty"`
 	// Operator-authorized input memberships; supplied only with input API v1.
 	Contexts []string `protobuf:"bytes,18,rep,name=contexts,proto3" json:"contexts,omitempty"`
-	// SID Structure Sub-Sub-TLV (RFC 9252 Section 3.2.1.1) decoded from the
-	// route's SRv6 service SID, absent when the route carries none.
+	// SID Structure Sub-Sub-TLV (RFC 9252 Section 3.2.1.1) of srv6_sid,
+	// absent when the route carries none.
 	SidStructure *PluginSidStructure `protobuf:"bytes,19,opt,name=sid_structure,json=sidStructure,proto3" json:"sid_structure,omitempty"`
 	// Custom SRv6 Information Sub-Sub-TLVs (types 2-254) decoded from the
 	// route's SRv6 service SID (RFC 9252 Section 2).
