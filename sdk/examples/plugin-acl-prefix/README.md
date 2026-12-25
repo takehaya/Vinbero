@@ -15,7 +15,12 @@ the plugin.
   plugin reads.
 - On each packet, the plugin inspects the outer IPv6 src. If it matches
   `deny_src` at `prefix_len` bits and `action == 1` (DROP), the packet
-  is dropped; otherwise it is passed to the normal SRv6 pipeline.
+  is dropped. Any other packet goes on to vinbero's built-in End through
+  `bpf_tail_call`, which advances the segment list and forwards it, so
+  the SID acts as an End with an ACL in front. Returning `XDP_PASS`
+  instead would hand the packet to the kernel with the SID still its
+  destination, and the kernel, which does not own the SID, would not
+  process it.
 - Two SIDs are created pointing at the same plugin slot but carrying
   different aux rules — this is the whole point of keeping the rule in
   aux rather than in the plugin's own map.
@@ -58,5 +63,5 @@ sudo ip netns exec plgacl-router2 \
   server picks it up via BTF
 - `Makefile` — thin wrapper over `sdk/c/Makefile.plugin`
 - `setup.sh` / `teardown.sh` — three-router netns topology
-- `test.sh` — E2E drop/pass assertions
+- `test.sh` — E2E assertions: the probes through the drop SID get no reply, the probes through the pass SID do
 - `vinbero_config.yaml` — runtime config for the router2 daemon

@@ -107,6 +107,16 @@ func TestEncodeSRPolicyPath_Rejects(t *testing.T) {
 		"no candidate": {
 			Color: 1, Endpoint: netip.MustParseAddr("2001:db8::2"), AdvertiseNextHop: netip.MustParseAddr("2001:db8::1"),
 		},
+		"ipv6 route target": {
+			Color: 1, Endpoint: netip.MustParseAddr("2001:db8::2"), AdvertiseNextHop: netip.MustParseAddr("2001:db8::1"),
+			Candidates: []bgp.CandidatePath{{Distinguisher: 1, SegmentList: []netip.Addr{netip.MustParseAddr("fd00::1")},
+				RouteTargets: []netip.Addr{netip.MustParseAddr("2001:db8::9")}}},
+		},
+		"zero route target": {
+			Color: 1, Endpoint: netip.MustParseAddr("2001:db8::2"), AdvertiseNextHop: netip.MustParseAddr("2001:db8::1"),
+			Candidates: []bgp.CandidatePath{{Distinguisher: 1, SegmentList: []netip.Addr{netip.MustParseAddr("fd00::1")},
+				RouteTargets: []netip.Addr{netip.IPv4Unspecified()}}},
+		},
 	}
 	for name, p := range cases {
 		t.Run(name, func(t *testing.T) {

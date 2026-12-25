@@ -297,7 +297,7 @@ auto-advertise の exporter が作った L3 の End.DT4 / End.DT6 と EVPN の E
 
 API から登録した以下の BGP 制御状態は、`pin_maps` の有無にかかわらず `state.json` に保存します。
 
-- `runtime_sr_policies`: `SrPolicyCreate` / `SrPolicyUpdate` で登録した local SR Policy (`advertise: true` の有無を含む)。`SrPolicyDelete` で消えます
+- `runtime_sr_policies`: `SrPolicyCreate` / `SrPolicyUpdate` で登録した local SR Policy (`advertise: true` の有無と route target を含む)。`SrPolicyDelete` で消えます
 - `runtime_mup_routes`: `MupCreate` / `MupUpdate` で登録した local MUP 経路 (ISD / DSD / T1ST / T2ST)。`MupDelete` で消えます
 - `runtime_bgp_routes`: `BgpRouteService` (`bgp advertise-vpn` / `advertise-unicast` / `advertise-sr-policy` / `advertise-evpn-*` / `advertise-mup`) で手動広告した経路。対応する `bgp withdraw*` で消えます
 
@@ -367,7 +367,7 @@ settings:
 
 pin されるのは map だけで、control plane 側の採番状態は再起動で消えます。`sr_policy_map` の policy_id は applier が in-memory に採番しますが、その id を参照する `headend_*_map` のエントリは pin で生き残ります。素朴に 0 から採番し直すと、生き残ったエントリが指す id を新しい policy に割り当ててしまい、その prefix が無関係な policy の transport SID list に steer されます。BGP が再広告してエントリを上書きするまで誤転送が続きます。
 
-そこで applier は起動時に `HighestSRPolicyIDInUse` で、pin された状態がまだ参照している最大の policy_id を調べ、その上から採番を再開します。参照元は 2 つあります。`sr_policy_map` の key は install 済み policy を示し、`headend_v4/v6_map` のエントリと `ecmp_path_map` の path が持つ policy_id は実際の参照を示します。誤転送を防ぐうえで本質的なのは後者です。policy が withdraw 済みで `sr_policy_map` に entry が無くても、headend 側が id を指したままなら再利用は危険だからです。
+そこで applier は起動時に `HighestSRPolicyIDInUse` で、pin された状態がまだ参照している最大の policy_id を調べ、その上から採番を再開します。参照元は 2 つあります。`sr_policy_map` の key は install 済み policy を示し、`headend_v4/v6_map` のエントリと `ecmp_path_map` の path が持つ policy_id は実際の参照を示します。誤転送を防ぐうえで本質的なのは後者です。policy が withdraw 済みで `sr_policy_map` に entry が無くても、headend 側が id を指したままなら再利用は危険だからです。ECMP group の path はそれぞれ自分の policy_id を持ち、group の headend エントリが写すのは最初の path の policy_id だけなので、2 番目以降の path だけがその id を参照していることがあります。
 
 `graceful_restart` なしでは、生き残った id は使い切りで、対応する policy が再広告されると新しい id を取ります。`graceful_restart` では {color, endpoint} と policy_id の対応を `state.json` に保存し、再び受け取った policy は保存した id を取り戻します。id は uint32 なので枯渇は実質問題になりません。
 

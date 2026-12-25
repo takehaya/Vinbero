@@ -1893,7 +1893,8 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	if exists && cur == heldSidEntry {
 		return false, nil
 	}
-	if exists && m.sidHoldTime > 0 && m.sidIdents != nil {
+	holding := m.sidHoldTime > 0 && m.sidIdents != nil
+	if exists && holding && sidHoldable(key) {
 		if err := m.holdSidLocked(key, cur); err != nil {
 			return false, err
 		}
@@ -1927,6 +1928,10 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 		if existed, err = deleteMapKeyExisted(m.objs.SidFunctionMap, key); err != nil {
 			return false, fmt.Errorf("failed to delete SID function entry: %w", err)
 		}
+	}
+	if existed && holding {
+		m.sidLog().Info("SID shorter than the shortest held prefix deleted at once, not held",
+			zap.String("prefix", triggerPrefix), zap.Int("min_held_prefix_len", minHeldSidPrefixLen))
 	}
 
 	// Plugin-owned aux is NOT freed here — the plugin path (PluginAuxFree
@@ -4739,6 +4744,14 @@ func (m *MapOperations) GetSharedReadOnlyMaps() map[string]*ebpf.Map {
 		// BPF_F_RDONLY_PROG, so the kernel refuses a plugin write structurally,
 		// not only the validator.
 		"plugin_endt_vrf_map": m.objs.PluginEndtVrfMap,
+		// Written only by the control plane (SR Policy applier and RPC); a
+		// headend reads the transport SIDs of a headend_entry's policy_id
+		// here, and a miss means "bare service SID", so a plugin must see
+		// the live map, not an empty copy. Its definition in the data plane
+		// has no BPF_F_RDONLY_PROG yet, so only the validator stops a plugin
+		// write: it refuses every write it finds to an integrity map, but it
+		// cannot follow every pointer (plugin-sdk.md, "known gap").
+		"sr_policy_map": m.objs.SrPolicyMap,
 	}
 }
 
@@ -4803,6 +4816,7 @@ func SharedReadOnlyMapNames() []string {
 		"ecmp_live_map",
 		"service_ingress_map",
 		"plugin_endt_vrf_map",
+		"sr_policy_map",
 	}
 }
 

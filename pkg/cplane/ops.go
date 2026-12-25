@@ -82,6 +82,11 @@ type PluginOps struct {
 	owner                bpf.OwnerTag
 	headend              *headend.Reconciler
 	caps                 wasm.Capabilities
+
+	// recovery is the run of strict input failures and the wait before
+	// the replay one asked for (input_recovery.go). Guarded by mu.
+	recovery inputRecovery
+
 	// behaviors are the endpoint behavior codepoints the registration
 	// claimed, which bound what an advertisement may carry.
 	behaviors []uint16
@@ -1557,7 +1562,7 @@ func (p *PluginOps) BeginInstance() {
 	if p.strictInputs {
 		p.latestComposition = nil
 		if !p.inputCleanupPending {
-			p.inputRecoveryReplay = false
+			p.dropRecoveryRequestLocked()
 		}
 		p.desiredRevision = 0
 		p.appliedRevision = 0
