@@ -298,11 +298,17 @@ func (c *Controller) applyLocalSID(agreedVer uint8) error {
 
 // Update processes a batch of host events and reconciles advertisements,
 // cooperative version agreement, Local SID aux state, and headend entries.
+//
+// The end of a BGP replay advertises again whenever the SID is known. With an
+// input context the host withdraws the advertisements when the input is lost,
+// and discards an advertisement it held for a replay that a new replay
+// replaces; neither comes with a new allocation event when the SID address
+// stays the same. The advertisement is declared after the local SID the
+// replay end declares again, so the host applies them in that order.
 func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 	sidUpdated, replayEnded := c.trackEvents(events)
-	if sidUpdated {
+	if sidUpdated || (replayEnded && c.localSID != "") {
 		c.advDirty = true
-		c.reconcileAdvertise()
 	}
 	if c.view.Apply(events) && c.view.Replayed() {
 		if c.cfg.InputContext != "" {
@@ -310,6 +316,9 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 		} else {
 			c.reconcilePeerRoutes()
 		}
+	}
+	if c.advDirty {
+		c.reconcileAdvertise()
 	}
 	return nil
 }

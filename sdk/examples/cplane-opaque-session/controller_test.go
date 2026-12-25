@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/binary"
 	"net/netip"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
@@ -18,6 +20,8 @@ type fakeHost struct {
 	// refused how many it did refuse.
 	fail    map[cplane.Kind]int
 	refused map[cplane.Kind]int
+	// applied lists the kinds of the commits the host accepted, in order.
+	applied []cplane.Kind
 }
 
 func newFakeHost() *fakeHost {
@@ -56,6 +60,7 @@ func (h *fakeHost) Commit(gen uint64) cplane.Status {
 		return cplane.StatusInvalid
 	}
 	h.commits[kind]++
+	h.applied = append(h.applied, kind)
 	return cplane.StatusOK
 }
 
@@ -180,6 +185,10 @@ func TestController_BidirectionalAgreementAndMismatch(t *testing.T) {
 	if ctrl.agreedVer != 2 {
 		t.Fatalf("agreedVer = %d, want 2", ctrl.agreedVer)
 	}
+	// The end of the replay advertises again under the known SID.
+	if host.commits[cplane.Kind(3)] != 2 {
+		t.Fatalf("advertise commits after the replay = %d, want 2", host.commits[cplane.Kind(3)])
+	}
 	if host.commits[cplane.Kind(1)] != 1 {
 		t.Fatalf("headend_v4 commits = %d, want 1", host.commits[cplane.Kind(1)])
 	}
@@ -216,8 +225,8 @@ func TestController_BidirectionalAgreementAndMismatch(t *testing.T) {
 		Kind:     cplane.EventLocalSID,
 		LocalSID: cplane.LocalSIDAllocated{Name: "opaque-session", SID: ""},
 	}})
-	if host.commits[cplane.Kind(3)] != 2 {
-		t.Fatalf("advertise commits after revocation = %d, want 2", host.commits[cplane.Kind(3)])
+	if host.commits[cplane.Kind(3)] != 3 {
+		t.Fatalf("advertise commits after revocation = %d, want 3", host.commits[cplane.Kind(3)])
 	}
 
 	aux := EncodeAux(1, 2, 0x00001001, 0)
@@ -547,5 +556,36 @@ func TestController_RedeclaresLocalSIDUntilAllocated(t *testing.T) {
 	ctrl.Tick(3)
 	if host.commits[cplane.LocalSIDs] != 2 {
 		t.Fatalf("declared the local SID again after its event (%d)", host.commits[cplane.LocalSIDs])
+	}
+}
+
+// With an input context, the end of each BGP replay advertises again once the
+// SID is known, after declaring the local SID again. The host withdraws the
+// advertisements when the input is lost and discards one held for a replay
+// that a new replay replaces, and a SID allocated again at the same address
+// brings no new event.
+func TestController_AdvertisesAgainAtReplayEnd(t *testing.T) {
+	host := newFakeHost()
+	cfg := strings.Replace(retryConfig, `"max_ver": 2,`, `"max_ver": 2, "input_context": "peer-sessions",`, 1)
+	ctrl, err := NewController([]byte(cfg), &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update(bgpReplay())
+	if host.commits[cplane.Advertise] != 0 {
+		t.Fatalf("advertised %d times before the SID was known", host.commits[cplane.Advertise])
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	if host.commits[cplane.Advertise] != 1 {
+		t.Fatalf("advertise commits after the SID event = %d, want 1", host.commits[cplane.Advertise])
+	}
+	for i := 0; i < 2; i++ {
+		host.applied = nil
+		ctrl.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+		sid := slices.Index(host.applied, cplane.LocalSIDs)
+		adv := slices.Index(host.applied, cplane.Advertise)
+		if sid < 0 || adv < sid {
+			t.Fatalf("replay %d declared %v, want the local SID and then the advertisements", i+1, host.applied)
+		}
 	}
 }
