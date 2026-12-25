@@ -92,6 +92,7 @@ const (
 func (w *RouteWatcher) heldBack(r *netlink.Route) ([]int, holdState) {
 	links := downLinks(r)
 	if links == nil {
+		w.noteLive(r)
 		return nil, holdNone
 	}
 	var fresh []int
@@ -108,6 +109,7 @@ func (w *RouteWatcher) heldBack(r *netlink.Route) ([]int, holdState) {
 			}
 			lost = time.Now()
 			w.marksSeen[l] = lost
+			w.marksSeenN.Store(int64(len(w.marksSeen)))
 			fresh = append(fresh, l)
 		}
 		if time.Since(lost) < w.settleDelay {
@@ -204,15 +206,43 @@ func (w *RouteWatcher) noteListedHeld(table uint32, r tableReg, held map[int]str
 }
 
 // linksWithoutCarrier returns the links whose last event said they lost
-// carrier (carrierLost).
+// carrier (carrierLost) and those whose routes were last seen marked
+// (marksSeen).
 func (w *RouteWatcher) linksWithoutCarrier() map[int]struct{} {
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
-	down := make(map[int]struct{}, len(w.carrierLost))
+	down := make(map[int]struct{}, len(w.carrierLost)+len(w.marksSeen))
 	for l := range w.carrierLost {
 		down[l] = struct{}{}
 	}
+	for l := range w.marksSeen {
+		down[l] = struct{}{}
+	}
 	return down
+}
+
+// noteLive forgets the marks seen (marksSeen) on the links of the next hops
+// of r that are not down: those links have carrier. It takes the lock only
+// while marks are noted.
+func (w *RouteWatcher) noteLive(r *netlink.Route) {
+	if w.marksSeenN.Load() == 0 {
+		return
+	}
+	live := make([]int, 0, 1+len(r.MultiPath))
+	if len(r.MultiPath) == 0 && r.Flags&nexthopDown == 0 {
+		live = append(live, r.LinkIndex)
+	}
+	for _, nh := range r.MultiPath {
+		if nh != nil && nh.Flags&nexthopDown == 0 {
+			live = append(live, nh.LinkIndex)
+		}
+	}
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	for _, l := range live {
+		delete(w.marksSeen, l)
+	}
+	w.marksSeenN.Store(int64(len(w.marksSeen)))
 }
 
 // carrierSeq returns the count of the carrier events that may have cleared
@@ -313,6 +343,7 @@ func (w *RouteWatcher) noteCarrierLost(ifindex int) {
 	_, wasUp := w.carrierUpAt[ifindex]
 	delete(w.carrierUpAt, ifindex)
 	delete(w.marksSeen, ifindex)
+	w.marksSeenN.Store(int64(len(w.marksSeen)))
 	if w.settleDelay <= 0 {
 		return
 	}
@@ -336,6 +367,7 @@ func (w *RouteWatcher) kickCarrierUp(ifindex int) {
 	w.pendingMu.Lock()
 	delete(w.carrierLost, ifindex)
 	delete(w.marksSeen, ifindex)
+	w.marksSeenN.Store(int64(len(w.marksSeen)))
 	w.carrierUpSeq++
 	if w.carrierUpAt == nil {
 		w.carrierUpAt = make(map[int]uint64)
@@ -356,21 +388,16 @@ func (w *RouteWatcher) kickHeldThrough(ifindex int) {
 
 // kickHeldAll has every table with a route held back read again with its
 // adds: a link subscription that starts, or starts again, may have missed
-// carrier coming back on any link, and links that were deleted. A link that
-// lost carrier more than a settle delay ago is forgotten, which holds its
-// routes back as before; one that lost it more recently keeps its time, so
-// the prune of the new subscription does not withdraw a short flap, and the
-// next loss of carrier on it replaces that time, as carrier may have come
-// back meanwhile.
+// carrier coming back on any link. A link that lost carrier keeps its time,
+// so the prune of the new subscription does not withdraw a short flap, and
+// the next loss of carrier on it replaces that time, as carrier may have
+// come back meanwhile. The links whose marks were seen start their wait
+// again when seen again.
 func (w *RouteWatcher) kickHeldAll() {
 	w.pendingMu.Lock()
-	for l, lost := range w.carrierLost {
-		if time.Since(lost) >= w.settleDelay {
-			delete(w.carrierLost, l)
-		}
-	}
 	w.carrierUpSeq++
 	w.carrierUpAll, w.carrierUpAt, w.marksSeen = w.carrierUpSeq, nil, nil
+	w.marksSeenN.Store(0)
 	for l := range w.carrierLost {
 		if w.carrierUpAt == nil {
 			w.carrierUpAt = make(map[int]uint64)
@@ -407,6 +434,7 @@ func (w *RouteWatcher) forgetLink(ifindex int) {
 	delete(w.carrierLost, ifindex)
 	delete(w.carrierUpAt, ifindex)
 	delete(w.marksSeen, ifindex)
+	w.marksSeenN.Store(int64(len(w.marksSeen)))
 	w.pendingMu.Unlock()
 	w.mu.Lock()
 	w.held.dropLink(ifindex)

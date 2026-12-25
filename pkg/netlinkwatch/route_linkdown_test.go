@@ -445,18 +445,53 @@ func TestAListingNotesHeldLinksAndCatchesCarrierBack(t *testing.T) {
 	}
 }
 
-// A link subscription that starts again forgets the links that lost
-// carrier more than a settle delay ago and keeps the times of the others.
-func TestALinkResubscriptionKeepsARecentLossOfCarrier(t *testing.T) {
+// A link subscription that starts again keeps the times of the losses of
+// carrier, which the next loss on each link replaces, and forgets the marks
+// seen.
+func TestALinkResubscriptionKeepsTheLossesOfCarrier(t *testing.T) {
 	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
 	w.settleDelay = time.Second
 	w.carrierLost = map[int]time.Time{10: time.Now(), 11: time.Now().Add(-2 * time.Second)}
+	w.marksSeen = map[int]time.Time{12: time.Now()}
 	w.kickHeldAll()
-	if _, ok := w.carrierLost[10]; !ok {
-		t.Error("a recent loss of carrier was forgotten")
+	if len(w.carrierLost) != 2 || len(w.carrierUpAt) != 2 || len(w.marksSeen) != 0 {
+		t.Errorf("after a resubscription: lost %v, up %v, marks %v", w.carrierLost, w.carrierUpAt, w.marksSeen)
 	}
-	if _, ok := w.carrierLost[11]; ok {
-		t.Error("an old loss of carrier was kept")
+}
+
+// Marks seen on a link with no event are forgotten when a route through it
+// has a next hop that is not down, and only for that next hop's link; until
+// then the link counts as without carrier for the links a listing keeps.
+func TestMarksSeenAreForgottenOnALiveNextHop(t *testing.T) {
+	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+	w.settleDelay = time.Hour
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	marked := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"))
+	marked.MultiPath = []*netlink.NexthopInfo{{LinkIndex: 10, Flags: unix.RTNH_F_LINKDOWN}, {LinkIndex: 11, Flags: unix.RTNH_F_LINKDOWN}}
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: marked})
+	if len(w.marksSeen) != 2 {
+		t.Fatalf("marks seen %v, want links 10 and 11", w.marksSeen)
+	}
+	w.held.add(10, 100)
+	w.noteListedHeld(100, tableReg{gen: w.regGen[100], family: unix.AF_UNSPEC, mode: syncAddMissing}, map[int]struct{}{}, w.carrierSeq())
+	if _, noted := w.held.byLink[10][100]; !noted {
+		t.Error("a listing forgot a link whose marks were seen")
+	}
+	oneLive := newRoute(100, unix.RTPROT_STATIC, mustIPNet(t, "10.2.0.0/24"))
+	oneLive.MultiPath = []*netlink.NexthopInfo{{LinkIndex: 10, Flags: unix.RTNH_F_LINKDOWN}, {LinkIndex: 11}}
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: oneLive})
+	if _, ok := w.marksSeen[10]; !ok || len(w.marksSeen) != 1 {
+		t.Errorf("marks seen %v, want only link 10", w.marksSeen)
+	}
+	live := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.3.0.0/24"), 10)
+	w.routeList = func(uint32) ([]netlink.Route, error) { return []netlink.Route{live}, nil }
+	if err := syncTable(w, 100); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.marksSeen) != 0 || w.marksSeenN.Load() != 0 {
+		t.Errorf("marks seen %v after a listing of a live route", w.marksSeen)
 	}
 }
 
