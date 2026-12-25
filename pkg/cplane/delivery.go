@@ -163,9 +163,10 @@ type worker struct {
 	// same path replaced in the hold. It is not a drop: the plugin is
 	// handed the newer state of the path.
 	onSuperseded func(*v1.PluginEventBatch)
-	// replaceable, when set, reports whether a held live route may be
+	// replaceable, when set, reports whether a held advertisement may be
 	// replaced by a newer event of its path: only one that shows the path
-	// to the plugin may (holdLocked). Unset, any may.
+	// to the plugin may (holdLocked). Unset, any advertisement may; a held
+	// withdrawal never is.
 	replaceable func(*v1.PluginEventBatch) bool
 	// halted reports that the plugin was stopped for good (the restart
 	// limit, a death while taking over): the batches still queued are not
