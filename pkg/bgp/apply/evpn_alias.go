@@ -39,8 +39,11 @@ import (
 const (
 	maxTrackedESADs  = maxTrackedESIs * maxMembersPerESI
 	maxTrackedEviADs = 4096
-	maxTrackedESDest = 1024
 )
+
+// maxTrackedESDest bounds the aliased segments of all bridge domains; a
+// variable so tests can reach it.
+var maxTrackedESDest = 1024
 
 // esGroupIDBase partitions the ecmp group id space: EVPN segment groups
 // allocate at and above it, the VPN prefix table allocates below it, and the
@@ -581,7 +584,7 @@ type esOutcome int
 
 const (
 	esDone    esOutcome = iota // in line with the member set, or not to be aliased
-	esWaiting                  // waits for the source locator or a free peer index, whose arrival leads back here
+	esWaiting                  // waits for the source locator, whose arrival leads back here
 	esFailed                   // a write or teardown failed
 )
 
@@ -589,9 +592,23 @@ const (
 // derived member set (see reconcileESKeyOnce). It reports false when a
 // write or teardown failed. A segment that failed or is waiting for the
 // source locator stays in esPending for the next ReconcileTracked, and a
-// failure is recorded for the retry. Caller holds evpnMu.
+// failure is recorded for the retry. Segments that found no room and were
+// waiting for what this reconcile released are reconciled after it, and a
+// failure of theirs is reported as well. Caller holds evpnMu.
 func (a *Applier) reconcileESKey(dk esDestKey) bool {
-	switch a.reconcileESKeyOnce(dk) {
+	ok := a.recordESOutcome(dk, a.reconcileESKeyOnce(dk))
+	// A failure of a retried segment is reported here too: the tracked
+	// pass counts only what its reconciles return.
+	return a.retryStarvedESLocked() && ok
+}
+
+// recordESOutcome keeps a segment that failed or waits in esPending, and
+// records a failure for the retry. A segment that leaves esPending ends its
+// claim on the room it was to take again -- it took it, was refused, or left
+// -- so the segments waiting for an index of its bridge domain or a table
+// slot are tried again. Caller holds evpnMu.
+func (a *Applier) recordESOutcome(dk esDestKey, outcome esOutcome) bool {
+	switch outcome {
 	case esFailed:
 		a.evpn.esPending[dk] = struct{}{}
 		a.evpn.writeFailed = true
@@ -599,9 +616,41 @@ func (a *Applier) reconcileESKey(dk esDestKey) bool {
 	case esWaiting:
 		a.evpn.esPending[dk] = struct{}{}
 	default:
-		delete(a.evpn.esPending, dk)
+		if _, pending := a.evpn.esPending[dk]; pending {
+			delete(a.evpn.esPending, dk)
+			a.evpn.esStarved.released(dk.bdID, true, true)
+		}
 	}
 	return true
+}
+
+// leaveESDestLocked takes down what a segment without members holds, and
+// hands its ES peer index and table slot to the segments that found no room.
+// A segment that unwound after a failed write, or dissolved for want of the
+// source locator, keeps its claim instead: it takes the room again on its
+// retry, and hands the claim on when it leaves esPending (recordESOutcome).
+// A segment the table refused may have left an index of its bridge domain
+// free behind the bound. Caller holds evpnMu.
+func (a *Applier) leaveESDestLocked(dk esDestKey, d *esDest) esOutcome {
+	s := &a.evpn.esStarved
+	_, tableRefused := s.table[dk]
+	s.forget(dk)
+	if d == nil {
+		// A pending segment hands on its claim when it leaves esPending
+		// (recordESOutcome).
+		if tableRefused {
+			s.released(dk.bdID, true, false)
+		}
+		return esDone
+	}
+	retained := d.retainedPeer
+	if !a.dissolveESDest(dk, d) {
+		return esFailed
+	}
+	// A dest that adopted the earlier run's ES peer leaves it in the map for
+	// the restart sweep, whose replay hands that index out.
+	s.released(dk.bdID, !retained, true)
+	return esDone
 }
 
 // reconcileESKeyOnce does the work of reconcileESKey: group, ES peer, and
@@ -611,20 +660,15 @@ func (a *Applier) reconcileESKeyOnce(dk esDestKey) esOutcome {
 	members := a.collectESMembers(dk)
 	d := a.evpn.esDests[dk]
 	if len(members) == 0 {
-		if d != nil && !a.dissolveESDest(dk, d) {
-			return esFailed
-		}
-		return esDone
+		return a.leaveESDestLocked(dk, d)
 	}
 	src, outcome, ok := a.resolveESEncapSource(dk, d)
 	if !ok {
 		return outcome
 	}
 	if d == nil {
-		var allocated bool
-		d, allocated = a.allocESDest(dk)
-		if !allocated {
-			return esDone
+		if d, outcome = a.allocESDest(dk); d == nil {
+			return outcome
 		}
 	}
 
@@ -744,32 +788,63 @@ func (a *Applier) resolveESEncapSource(dk esDestKey, d *esDest) ([bpf.IPv6AddrLe
 	}
 }
 
-func (a *Applier) allocESDest(dk esDestKey) (*esDest, bool) {
+// allocESDest reserves an ES peer index, a segment table slot and a group id
+// for dk. A segment that finds no room -- the bridge domain's ES peer range or
+// the segment table is full -- is recorded (esStarvation), logged once and
+// reported done: it forwards per PE, and a segment that leaves and frees an
+// index or a slot reconciles it again (retryStarvedESLocked). Until then a
+// further route of the segment does not look again, except in a replay, in
+// that retry or while the segment is pending (a failure keeps the record, so
+// a later refusal is not logged again). The range is looked at first, so a
+// segment refused by the table bound has an index waiting for it. A failure
+// to read bd_peer_map or to get a group id is a failure, which the tracked
+// pass retries. Caller holds evpnMu.
+func (a *Applier) allocESDest(dk esDestKey) (*esDest, esOutcome) {
+	s := &a.evpn.esStarved
+	if _, pending := a.evpn.esPending[dk]; s.starved(dk) && !pending && !s.isRetried(dk) && !a.replaying.Load() {
+		return nil, esDone
+	}
+	rp, retained := a.peekRetainedESPeerLocked(dk)
+	idx := rp.index
+	if !retained {
+		var listed bool
+		if idx, listed = a.freeESPeerIndex(dk.bdID); !listed {
+			return nil, esFailed
+		}
+		if idx >= bpf.EsPeerIndexBase+bpf.MaxEsPeersPerBd {
+			if s.starveRange(dk) {
+				a.logger.Error("EVPN ES peer range full in bridge domain; not aliasing until an index is released",
+					zap.Uint16("bd_id", dk.bdID), zap.Int("max", bpf.MaxEsPeersPerBd))
+			}
+			return nil, esDone
+		}
+	}
 	if len(a.evpn.esDests) >= maxTrackedESDest {
-		a.logger.Warn("EVPN segment table full; not aliasing",
-			zap.Uint16("bd_id", dk.bdID), zap.Int("max", maxTrackedESDest))
-		return nil, false
+		if s.starveTable(dk) {
+			a.logger.Warn("EVPN segment table full; not aliasing until a segment is released",
+				zap.Uint16("bd_id", dk.bdID), zap.Int("max", maxTrackedESDest))
+		}
+		return nil, esDone
 	}
 	id, err := a.evpn.allocESGroupID()
 	if err != nil {
 		a.logger.Error("allocate EVPN ecmp group id", zap.Error(err))
-		return nil, false
+		return nil, esFailed
 	}
-	if rp, ok := a.peekRetainedESPeerLocked(dk); ok {
-		d := &esDest{groupID: id, peerIdx: rp.index, retainedPeer: true, retainedOldGroupID: rp.groupID}
-		a.evpn.esDests[dk] = d
-		return d, true
-	}
-	idx := a.freeESPeerIndex(dk.bdID)
-	if idx >= bpf.EsPeerIndexBase+bpf.MaxEsPeersPerBd {
-		a.logger.Error("EVPN ES peer range full in bridge domain; not aliasing",
-			zap.Uint16("bd_id", dk.bdID))
-		a.evpn.freeGroupIDs = append(a.evpn.freeGroupIDs, id)
-		return nil, false
+	tookWaiting := s.starved(dk) && !s.isRetried(dk)
+	s.forget(dk)
+	if tookWaiting {
+		// A waiting segment took room outside the retry, as its tracked
+		// pass or a replay does: more may be free than it took, so the
+		// next waiting segment gets its turn.
+		s.released(dk.bdID, true, true)
 	}
 	d := &esDest{groupID: id, peerIdx: idx}
+	if retained {
+		d.retainedPeer, d.retainedOldGroupID = true, rp.groupID
+	}
 	a.evpn.esDests[dk] = d
-	return d, true
+	return d, esDone
 }
 
 func esFingerprint(members []esMember, src [bpf.IPv6AddrLen]byte) []string {
@@ -824,8 +899,7 @@ func (a *Applier) unwindFailedESDest(dk esDestKey, d *esDest) esOutcome {
 		return esFailed
 	}
 	a.prober.Unregister(d.groupID)
-	delete(a.evpn.esDests, dk)
-	a.evpn.freeGroupIDs = append(a.evpn.freeGroupIDs, d.groupID)
+	a.releaseESDestLocked(dk, d)
 	return esFailed
 }
 
@@ -848,8 +922,7 @@ func (a *Applier) dissolveESDest(dk esDestKey, d *esDest) bool {
 		return false
 	}
 	a.prober.Unregister(d.groupID)
-	delete(a.evpn.esDests, dk)
-	a.evpn.freeGroupIDs = append(a.evpn.freeGroupIDs, d.groupID)
+	a.releaseESDestLocked(dk, d)
 	a.logger.Info("EVPN segment aliasing dissolved",
 		zap.Uint16("bd_id", dk.bdID), zap.Uint32("group_id", d.groupID))
 	return true
@@ -955,9 +1028,9 @@ func (a *Applier) sweepSegmentMacs(dk esDestKey) bool {
 // real map nor the dest ledger holds for this bridge domain. The ledger
 // matters because a dest kept for a rebuild after a failed reconcile may
 // reserve an index whose map entry was rolled away -- a pure map scan would
-// hand that slot to a second segment. Falls back to the map-only scan when
-// the map cannot be listed.
-func (a *Applier) freeESPeerIndex(bdID uint16) uint16 {
+// hand that slot to a second segment. It reports false when the map cannot
+// be listed.
+func (a *Applier) freeESPeerIndex(bdID uint16) (uint16, bool) {
 	used := make(map[uint16]struct{})
 	for k, d := range a.evpn.esDests {
 		if k.bdID == bdID {
@@ -970,7 +1043,7 @@ func (a *Applier) freeESPeerIndex(bdID uint16) uint16 {
 		// map entry was rolled away, and handing that slot out would let
 		// two segments overwrite each other's ES peer on retry.
 		a.logger.Error("list bd_peers for ES index allocation; deferring aliasing", zap.Error(err))
-		return bpf.EsPeerIndexBase + bpf.MaxEsPeersPerBd
+		return 0, false
 	}
 	for k := range peers {
 		if k.BdId == bdID {
@@ -979,10 +1052,10 @@ func (a *Applier) freeESPeerIndex(bdID uint16) uint16 {
 	}
 	for i := uint16(bpf.EsPeerIndexBase); i < bpf.EsPeerIndexBase+bpf.MaxEsPeersPerBd; i++ {
 		if _, taken := used[i]; !taken {
-			return i
+			return i, true
 		}
 	}
-	return bpf.EsPeerIndexBase + bpf.MaxEsPeersPerBd
+	return bpf.EsPeerIndexBase + bpf.MaxEsPeersPerBd, true
 }
 
 // survivingContrib picks the contribution that takes over the shared {bd, MAC}

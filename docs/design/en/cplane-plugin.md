@@ -655,8 +655,14 @@ period, more may be deleted than when the instance does not change.
 
 When two paths map to the same source handle, the handle is not treated as valid, the groups
 that name it are deleted, and an error is logged once. When the recorded paths exceed 4 times
-`max_paths`, it is treated as input loss, and no source is valid until the next replay
-starts. The composition headend, groups that name no sources, local SIDs and advertisements
+`max_paths` plus 512 (the live events the queue and the hold keep), it is treated as input loss,
+and no source is valid until the next replay starts. A path that no group names, that the plugin
+is not shown and that has no event in flight is not recorded for an event that puts it in no
+context (a route no grant matches), and the host does not queue such an event, so a full queue
+cannot lose the input to it. Such events are recorded and queued as others are while a replay's
+start is queued or the replay is not published yet. They are queued without a record while the
+recorded paths are over the bound, and when the input policy cannot compute the contexts of a path
+the host encoded, so that the worker fails the input on it. The composition headend, groups that name no sources, local SIDs and advertisements
 are outside the scope of this section.
 
 ### Input loss and T_stale
@@ -704,16 +710,20 @@ passes them to the new instance at takeover. Traps are recorded the same way. Gr
 previous instance made deletion targets are deleted before the takeover.
 
 Outputs that name no sources (composition, groups that name no sources, groups restored after
-a daemon restart, service entries, advertisements, local SIDs) are handled strictly as before.
-The host deletes them, and until the deletion finishes it holds cleanup pending and stops
-publication. Under `KEEP` and `REMOVE`, this deletion keeps the headend of groups that name
-sources. Even if the deletion fails, the groups that were to be deleted are removed from the
-record and are not written back by a later full apply. In addition to the worker's timer, the
-sweeper retries this deletion with an interval doubling from 1 second to 15 seconds.
+a daemon restart, service entries, advertisements, local SIDs) are deleted by the host, and
+until the deletion finishes it holds cleanup pending and stops publication. There is one
+exception. After a daemon restart, and only under `KEEP`, this deletion leaves out the headend,
+local SIDs and EVPN entries that the previous run left
+([daemon restart and restored groups](#daemon-restart-and-restored-groups)). Under `KEEP` and
+`REMOVE`, this deletion keeps the headend of groups that name sources. Even if the deletion
+fails, the groups that were to be deleted are removed from the record and are not written back
+by a later full apply. In addition to the worker's timer, the sweeper retries this deletion
+with an interval doubling from 1 second to 15 seconds.
 
 When an instance traps, the transaction is discarded. Under `KEEP` and `REMOVE`, outputs that
 name no sources are deleted, and groups that name sources are kept and declared again in the
-restart's replay. However, if the trapped delivery contained an event that withdraws a source,
+restart's replay. The exception above holds here too: under `KEEP`, what the previous run left
+stays. However, if the trapped delivery contained an event that withdraws a source,
 the groups that name that source are deleted before the restart (see the source withdrawal
 section). Groups the replay has not yet reached are treated as affected from the time of the trap.
 Even if the replay keeps failing, they disappear after T_stale under `KEEP` and at once under
@@ -742,6 +752,13 @@ before all of the owner's outputs are deleted. These are invalid input, an event
 identifier, exceeding `max_paths`, the plugin's `INPUT_INCOMPLETE`, and exceeding the limit of
 recorded paths. Even when this fault happens in the middle of a deletion that keeps groups that
 name sources, local SIDs are released after all groups are deleted.
+A path whose NLRI the host decoded but cannot encode again (a MUP route with octets past its
+fields, for example) keeps the identifier the host derives from the decoded fields; it is in no
+context, and a plugin that was shown the path gets its withdrawal. An event whose encoding failed
+and whose identifier cannot be derived either is not a fault: the plugin could not name its path,
+so the host skips it, live and in a replay, logs a warning (the first and every 1,000th) and counts
+it in `UnnamedRoutes` of the plugin's stats in `Manager.StatsFor`, which the API does not carry.
+Such a live event is not queued, so it is never dropped and cannot fill the queue.
 
 The input comes back when the plugin has taken the whole replay after the fault and that replay
 is published. A live event does not bring it back. When the limit of recorded paths is exceeded,
@@ -757,12 +774,15 @@ since, starts again from 1 second. When a replay for an input loss or a trap is 
 the fault neither cancels nor delays it, and an input loss after the fault is replayed at once as
 well.
 
-A plugin that stays over its limit gets one replay every 5 minutes. In one replay the host reads
+A plugin that stays over its limit gets one replay every 5 minutes. The wait counts from the
+batch that failed, not from the end of its replay, so a replay whose remaining routes take longer
+than the wait is followed by the next one as soon as it ends. In one replay the host reads
 the routes of the plugin's families from the rib and makes them events (10,000 events for 10,000
 routes), matches them against the input policy and hands up to `max_paths` paths to the plugin.
-A batch that contains a path over the limit fails without reaching the plugin. After the failure,
-each later batch runs the output deletion again (nothing is left to delete). While the replay waits,
-`delivery_idle` is false.
+A batch that contains a path over the limit fails without reaching the plugin. The output deletion
+runs once for the failure: the later batches that fail again, and the live events until the next
+replay, delete nothing more, and a replay that fails again runs it once more. A deletion that failed
+is retried until it succeeds. While the replay waits, `delivery_idle` is false.
 
 The host logs the cause as a warning once per fault, and not again when a replay fails again for
 the same cause. When a replay brings the input back, it logs info once. The input fault in the
@@ -862,17 +882,53 @@ states all of the plugin's EVPN entries each time.
   settled. A deletion that fails is tried again every second.
 - Until they are deleted, the kept entries are held beside the declared ones, so for that
   time the owner can hold more forwarding entries than `quotas.max_headend_entries` allows.
-- A flush of the owner (unregistration, registering again while running, input cleanup)
-  deletes the kept entries with the rest.
+- A flush of the owner (unregistration, registering again while running) deletes the kept
+  entries with the rest. Whether an input cleanup keeps them depends on `on_input_loss`, as
+  described next.
+
+When the daemon restarts, the peers send their routes again all at once, and that is when a
+plugin's queue is most likely to overflow. What happens to the outputs the previous run left
+(headend, local SIDs, and the EVPN entries kept under graceful restart) when the queue overflows
+or an instance traps while they exist depends on `on_input_loss`.
+
+| `on_input_loss` | Outputs the previous run left |
+|---|---|
+| `KEEP` (default) | Kept. Only the limits after a restart described above delete them |
+| `REMOVE` | Deleted at once, together with the other outputs that name no sources |
+| `STRICT` | Deleted at once, together with all of the plugin's outputs |
+
+- `KEEP` keeps them because, until the routes have been read again, the host cannot tell whether
+  an output of the previous run is still correct. What the dropped events said is settled by the
+  replay's declaration, as in a restart that loses no input. Dropped events are counted in
+  `dropped_events` and made up for by a replay.
+- Outputs that a declaration naming no sources had taken over are not deleted under `KEEP`
+  either: they go back to the restored state with the value written last. Outputs that such a
+  declaration created in this run are deleted. An output taken over by a group that names
+  sources is handled as part of that group (see the input loss and T_stale section).
+- A kept local SID keeps its address and waits to be declared again, also when a declaration of
+  this run changed its settings at that address. A local SID of the previous run that is draining
+  goes on draining, whichever run began the drain. When a declaration of this run moved a local
+  SID to another address, the SID at the new address is an output of this run.
+- An output of the previous run that a declaration of this run deleted is an output of this run
+  when it is declared again. When everything the previous run left had been taken over and the
+  plugin is registered again while running, the new registration counts all of it as outputs of
+  this run.
+- `KEEP` protects these outputs only for a time. The headend and EVPN entries are protected until
+  the first complete declaration of a replay started after synchronization is settled has been
+  applied, or until 5 seconds after it is settled, whichever comes first. Local SIDs are
+  protected until 5 seconds after it is settled. A queue overflow after that deletes them like
+  the other outputs that name no sources.
+- When the plugin stops, and for faults where the host cannot show correct input, everything is
+  deleted under any setting, including what the previous run left.
 
 There are three limits an operator sees.
 
 - The limit after settlement is fixed at 5 seconds and cannot be changed by configuration.
   Outputs the replay did not declare again within those 5 seconds (including local SIDs not
   yet taken over) disappear for a while and are written again when they are declared.
-- If input is lost, including by a queue overflow, while restored groups or local SIDs not
-  yet taken over exist, the restored groups and those local SIDs disappear together with the
-  other outputs. They do not come back until the replay declares them again.
+- When `on_input_loss` is `REMOVE` or `STRICT`, a queue overflow while outputs of the previous
+  run exist deletes those outputs, and they do not come back until the replay declares them
+  again. Only `KEEP` protects them from the burst of routes after a restart.
 - Only registrations where no plugin of the same name is running take over. Registering
   again, while it is running, a plugin that has restored groups or local SIDs not yet taken
   over deletes the restored groups and the owner's other outputs and rebuilds them from the new
@@ -1316,14 +1372,15 @@ way a grant never points at an ifindex being released. If install comes first, V
 sees the grant and refuses the deletion; if VrfDelete comes first, the device is gone and the
 install's resolution fails.
 This lock is taken only innermost, and inside it only the VRF manager's own lock and BPF maps are
-touched, so it does not deadlock with applyMu or the VRF mutation mutex. Reusing the VRF mutation
-mutex as the grant lock would deadlock. A binding update takes applyMu in `ReconcileAdvertised`
-while holding the mutation mutex (mutation mutex, then applyMu), and a plugin install would take the
-mutation mutex while holding applyMu (applyMu, then mutation mutex), so these two paths run in
-opposite orders.
-VrfDelete itself does not take applyMu, but it shares the mutation mutex with the binding side,
-so reusing it would draw VrfDelete into the same cycle. The dedicated leaf lock takes no part in
-this inversion, so it closes the window safely.
+touched, so it does not deadlock with applyMu or the VRF mutation mutex. The VRF mutation mutex
+is not reused as the grant lock. A plugin install takes the grant lock while holding applyMu, so
+with the mutation mutex in its place an install would wait for every VRF RPC, and a path that
+waits for applyMu while holding the mutation mutex would deadlock with it (mutation mutex, then
+applyMu; applyMu, then mutation mutex). A binding update does not take applyMu under the mutation
+mutex: it releases the mutation mutex before `ReconcileAdvertised` takes applyMu, so that its wait
+for each plugin's applyMu and for GoBGP does not hold up the VRF, bridge, CNI and SID port check
+RPCs, which take the mutation mutex. The dedicated leaf lock takes no part in this inversion, so
+it closes the window safely.
 The install side's resolve checks that the kernel device exists in addition to the manager's
 record. A VrfDelete whose teardown got through netlink but whose state persist failed returns an
 error and leaves the old record in the manager, so trusting only the manager would allow writing
@@ -1404,7 +1461,10 @@ delete and rebuild the entry as before. Declarations that change the locator or 
 hand the name over to a new address with the store enabled, as described for the decap VRF
 above, and delete and rebuild the entry with the store disabled.
 An entry that cannot be found, or that has no owner record, is also rebuilt. In that case it is
-rebuilt without withdrawing the referring advertisements. When re-registration removes the old
+rebuilt without withdrawing the referring advertisements. If the rebuild fails, the SID keeps its
+address, with or without the store: the next declaration withdraws the referring advertisements
+and rebuilds it at the same address.
+When re-registration removes the old
 slot from the scope, it is not a replacement either, because the SID is removed as out of scope
 before the plugin declares it again. To move a slot, re-register with both the old slot and the
 new slot in the scope.
@@ -2492,8 +2552,6 @@ The next candidates are:
   they share an anonymous producer. An EVPN withdraw deletes the path without looking at the producer,
   so adding a name is not enough.
 - Tracking of local SIDs from before the inventory was introduced, and of advertisements across restarts.
-- Moving binding re-derivation out of the RPC critical section. Currently commitBinding
-  re-advertises every plugin's routes while holding the shared mutex.
 - A reconcile at startup that checks the decap-grant map against the kernel and prunes stale grants
   (see the data plane boundary section).
 - Tying together the identity and readiness of the control plane half and the data plane half

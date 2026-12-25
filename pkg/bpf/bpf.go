@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/cilium/ebpf"
@@ -53,6 +54,20 @@ var pinnedControlMaps = []string{
 	// header must not be replayed onto a chain that changed while vinberod
 	// was down.
 	"service_ingress_map",
+}
+
+// pinnedRebuiltMaps are pinned with the control maps but hold what every
+// start builds again: the Ethernet Segments from the state file and their
+// members from RT4s. A graceful restart keeps them so that the DF the
+// earlier run elected and the members it learned stay in force until BGP
+// has delivered the RT4s again; any other start empties or rewrites them
+// (vinbero.NewVinbero). Because nothing is lost with them, a pin whose
+// shape differs from this build is replaced at start
+// (DropIncompatibleRebuiltPins) instead of refusing the load, so neither an
+// upgrade nor a downgrade fails on them.
+var pinnedRebuiltMaps = []string{
+	"esi_map",
+	"esi_peer_map",
 }
 
 //go:generate go run github.com/cilium/ebpf/cmd/bpf2go -cc $BPF_CLANG -cflags $BPF_CFLAGS Bpf ../../src/xdp_prog.c -- -I ../../src -I /usr/include/x86_64-linux-gnu
@@ -231,7 +246,7 @@ func buildCollectionOptions(spec *ebpf.CollectionSpec, cfg *config.Config) (*ebp
 	if err := os.MkdirAll(pinPath, 0o755); err != nil {
 		return nil, "", fmt.Errorf("failed to create pin directory %q: %w", pinPath, err)
 	}
-	for _, name := range pinnedControlMaps {
+	for _, name := range slices.Concat(pinnedControlMaps, pinnedRebuiltMaps) {
 		if ms, ok := spec.Maps[name]; ok {
 			ms.Pinning = ebpf.PinByName
 		}

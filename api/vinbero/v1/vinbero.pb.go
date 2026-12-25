@@ -3962,10 +3962,15 @@ type EthernetSegment struct {
 	LocalAttached bool   `protobuf:"varint,2,opt,name=local_attached,json=localAttached,proto3" json:"local_attached,omitempty"` // true if this PE attaches to the ES
 	// local_pe_src_addr is the IPv6 source this PE uses in H.Encaps.L2 for this
 	// ES. Required when local_attached=true so DF judgement can compare against
-	// df_pe_src_addr. Ignored otherwise.
+	// df_pe_src_addr. With BGP on it must then be a routable IPv6 address (not
+	// IPv4, IPv4-mapped, ::, loopback, link-local or multicast), as DF election
+	// and RT4 need; without BGP any IP address other than ::. Ignored
+	// otherwise.
 	LocalPeSrcAddr string `protobuf:"bytes,3,opt,name=local_pe_src_addr,json=localPeSrcAddr,proto3" json:"local_pe_src_addr,omitempty"`
 	// df_pe_src_addr names the current Designated Forwarder for this ES. Empty
-	// means "no DF configured yet" (all attached PEs forward BUM, DF=implicit).
+	// means "no DF configured yet" (all attached PEs forward BUM, DF=implicit);
+	// otherwise, with BGP on, it is a routable IPv6 address, as
+	// local_pe_src_addr.
 	// With BGP on, a DF given in EsCreate or EsSetDf stays until BGP DF
 	// election receives an RT4 of another PE for the ES (not for an ES with an
 	// rd while EVPN auto-advertise is on, whose DF BGP DF election decides at
@@ -4351,8 +4356,11 @@ type EsSetDfRequest struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	Esi         string `protobuf:"bytes,1,opt,name=esi,proto3" json:"esi,omitempty"`
-	DfPeSrcAddr string `protobuf:"bytes,2,opt,name=df_pe_src_addr,json=dfPeSrcAddr,proto3" json:"df_pe_src_addr,omitempty"` // IPv6 of the PE promoted to DF
+	Esi string `protobuf:"bytes,1,opt,name=esi,proto3" json:"esi,omitempty"`
+	// IPv6 of the PE promoted to DF. With BGP on, a routable address, as
+	// local_pe_src_addr of EthernetSegment, and empty and :: are refused
+	// (EsClearDf clears the DF); without BGP, empty and :: clear it.
+	DfPeSrcAddr string `protobuf:"bytes,2,opt,name=df_pe_src_addr,json=dfPeSrcAddr,proto3" json:"df_pe_src_addr,omitempty"`
 }
 
 func (x *EsSetDfRequest) Reset() {

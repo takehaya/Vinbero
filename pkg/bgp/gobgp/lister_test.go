@@ -18,11 +18,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 )
 
-const (
-	listerPE1ListenPort = 10191 // remote PE (RT2 source, plain gobgp)
-	listerPE2ListenPort = 10192 // Vinbero PE (the ListRoutes side)
-)
-
 // ListRoutes returns peer-learned routes from the loc-rib snapshot, skips
 // this node's own advertisements (which the rib holds but the live watch
 // stream never delivers), and reports ErrSessionNotStarted before Start.
@@ -34,6 +29,9 @@ func TestListRoutes_PeerLearnedOnlyAndLocalOriginSkipped(t *testing.T) {
 	if err := fresh.ListRoutes(bgp.FamilyEVPN, func(bgp.RouteEvent) {}); !errors.Is(err, bgp.ErrSessionNotStarted) {
 		t.Fatalf("ListRoutes before Start: err = %v, want ErrSessionNotStarted", err)
 	}
+
+	listerPE1ListenPort := gobgp.FreePort(t) // remote PE (RT2 source, plain gobgp)
+	listerPE2ListenPort := gobgp.FreePort(t) // Vinbero PE (the ListRoutes side)
 
 	// PE2: the Vinbero session under test.
 	pe2 := gobgp.NewSession(zap.NewNop())
@@ -76,7 +74,7 @@ func TestListRoutes_PeerLearnedOnlyAndLocalOriginSkipped(t *testing.T) {
 	if err := pe1.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
 		Conf: &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65002},
 		Transport: &gobgpapi.Transport{
-			RemoteAddress: "127.0.0.1", RemotePort: listerPE2ListenPort, LocalAddress: "127.0.0.1",
+			RemoteAddress: "127.0.0.1", RemotePort: uint32(listerPE2ListenPort), LocalAddress: "127.0.0.1",
 		},
 		AfiSafis: []*gobgpapi.AfiSafi{{Config: &gobgpapi.AfiSafiConfig{
 			Family: &gobgpapi.Family{Afi: gobgpapi.Family_AFI_L2VPN, Safi: gobgpapi.Family_SAFI_EVPN},

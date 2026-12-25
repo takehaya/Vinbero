@@ -303,6 +303,14 @@ type plugin struct {
 	// asynchronous replay before its goroutine sets snapshotting.
 	// Guarded by Manager.mu.
 	pendingSnapshots int
+	// replaysUnbegun counts the replays launched or running whose start
+	// the worker has not handled yet. Each such replay begins after
+	// whatever asked for it, which is all an input recovery needs, so the
+	// replay a recovery asks for waits until none is left
+	// (repayInputRecoveryLocked): beginInputReplay then drops the request,
+	// or keeps it when the replay cannot publish.
+	// Guarded by Manager.mu.
+	replaysUnbegun int
 	// A failed source read reserves one delayed retry. Live events cannot
 	// bypass this deadline, and stopping the worker cancels the wait.
 	snapshotRetryAt time.Time
@@ -429,6 +437,9 @@ type ManagerConfig struct {
 	// drainTicks, when set, drives the drain loop instead of a ticker
 	// every drainInterval (tests).
 	drainTicks <-chan time.Time
+	// localSIDNow, when set, is the local SID tracker's clock, from before
+	// the inventory is read (tests).
+	localSIDNow func() time.Time
 	// EndpointSlotReady reports whether a plugin XDP program is currently
 	// loaded in the given endpoint PROG_ARRAY slot. When non-nil,
 	// ResolveClaimedVRFSID withholds a DecapVRF SID until its slot is ready.
@@ -522,23 +533,14 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	m.localSIDs.grantLease = &m.endtVRFGrantLease
 	m.localSIDs.logger = logger.Named("localsid")
 	m.localSIDs.peerRoutesHeldUntil = cfg.PeerRoutesHeldUntil
+	if cfg.localSIDNow != nil {
+		m.localSIDs.now = cfg.localSIDNow
+	}
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
 	}
-	// A crash during first publication can leave inventory before the
-	// registration manifest exists. Keep those owners visible and their
-	// grants reserved, including when their WASM cannot be loaded.
-	for name, scope := range m.localSIDs.inventoryScopes() {
-		m.recordUnrestored(Registration{Name: name, Scope: scope}, fmt.Errorf("local SID inventory awaiting plugin registration"))
-	}
-	owners, err := services.inventoryOwners()
-	if err != nil {
+	if err := m.recordInventoryOwners(); err != nil {
 		return nil, err
-	}
-	for owner := range owners {
-		if parsed, ok, e := bpf.ParsePluginOwnerTag(string(owner)); e == nil && ok && parsed.IsBundle() {
-			m.recordStopped(Registration{Name: parsed.Bundle}, fmt.Errorf("forwarding inventory awaiting plugin registration"))
-		}
 	}
 	if cfg.Store != nil {
 		for _, u := range cfg.Store.Unloadable() {
@@ -560,6 +562,27 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		go m.drainLoop(ticks, stopTicks)
 	}
 	return m, nil
+}
+
+// recordInventoryOwners records the owners of the local SID and forwarding
+// inventories as not restored. A crash during first publication can leave
+// inventory before the registration manifest exists: this keeps those owners
+// visible and their grants reserved, including when their WASM cannot be
+// loaded.
+func (m *Manager) recordInventoryOwners() error {
+	for name, scope := range m.localSIDs.inventoryScopes() {
+		m.recordUnrestored(Registration{Name: name, Scope: scope}, fmt.Errorf("local SID inventory awaiting plugin registration"))
+	}
+	owners, err := m.services.inventoryOwners()
+	if err != nil {
+		return err
+	}
+	for owner := range owners {
+		if parsed, ok, e := bpf.ParsePluginOwnerTag(string(owner)); e == nil && ok && parsed.IsBundle() {
+			m.recordStopped(Registration{Name: parsed.Bundle}, fmt.Errorf("forwarding inventory awaiting plugin registration"))
+		}
+	}
+	return nil
 }
 
 // drainInterval is how often draining local SIDs are advanced.
@@ -1864,7 +1887,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 	p := &plugin{name: reg.Name, reg: reg, inst: inst, ops: ops, counters: newCounters(), config: config, compilationCache: cache, cacheLease: lease}
 	onFail := func(err error) { m.instanceFailed(p, err) }
 	if policy != nil {
-		p.input = &inputDelivery{policy: policy, sources: sources}
+		p.input = &inputDelivery{policy: policy, sources: sources, skipped: func(r *v1.PluginRoute) { m.noteUnnamedRoute(p, r) }}
 		onFail = sweepBeforeFail(ops, onFail)
 	}
 	interval := reg.TickInterval
@@ -1925,6 +1948,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 				ops.beginInputReplay()
 				// A replay that began during a cleanup asked for another.
 				m.mu.Lock()
+				m.replayBegunLocked(p)
 				m.armInputRecoveryLocked(p)
 				m.mu.Unlock()
 			}
@@ -2178,10 +2202,17 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	}
 	// A failed tick need not have an outstanding delivery. Reserve recovery
 	// before rebuilding or closing the old instance can expose a false idle.
+	// The restart's replay is reserved as unbegun too: the replay the trap
+	// asks for (handleTrapInput) is that one, so the sweeper must not
+	// launch another meanwhile. The launch counts its own, and this
+	// goroutine is the worker's, so the replay cannot begin before the
+	// reservation goes.
 	p.pendingSnapshots++
+	p.replaysUnbegun++
 	defer func() {
 		m.mu.Lock()
 		p.pendingSnapshots--
+		m.replayBegunLocked(p)
 		m.mu.Unlock()
 	}()
 	p.restarts++
@@ -2304,13 +2335,14 @@ func (m *Manager) handleTrapInput(p *plugin, restarts int, cause error) bool {
 // goroutine. The caller holds m.mu, so stats cannot observe an idle gap.
 func (m *Manager) launchSnapshotLocked(p *plugin, after func()) {
 	p.pendingSnapshots++
+	p.replaysUnbegun++
 	go func() {
 		defer func() {
 			m.mu.Lock()
 			p.pendingSnapshots--
 			m.mu.Unlock()
 		}()
-		m.snapshot(p)
+		m.runSnapshot(p)
 		if after != nil {
 			after()
 		}
@@ -2318,12 +2350,28 @@ func (m *Manager) launchSnapshotLocked(p *plugin, after func()) {
 }
 
 // repayInputRecoveryLocked transfers completed cleanup's replay request to
-// pending delivery atomically with stats. The caller holds m.mu.
+// pending delivery atomically with stats. While a replay launched before
+// has not begun, or a drop owes one that is about to be launched, the
+// request stays: that replay begins after the request was made, and
+// another launched now would leave it unpublished (snapshot owes the
+// next). Every loss owes its replay before it makes the request, and
+// every debt has a repayer to come (deliverLocalSIDs's too). The caller
+// holds m.mu.
 func (m *Manager) repayInputRecoveryLocked(p *plugin) {
-	if m.plugins[p.name] != p || p.isDead() || !p.ops.takeInputRecoveryReplay() {
+	if m.plugins[p.name] != p || p.isDead() || p.replaysUnbegun > 0 || p.worker.owesReplay() || !p.ops.takeInputRecoveryReplay() {
 		return
 	}
 	m.launchSnapshotLocked(p, nil)
+}
+
+// replayBegunLocked records that the worker handled a replay's start, or
+// that a replay ended without one. A recovery request it held back is
+// taken now if it still stands. The caller holds m.mu.
+func (m *Manager) replayBegunLocked(p *plugin) {
+	if p.replaysUnbegun > 0 {
+		p.replaysUnbegun--
+	}
+	m.repayInputRecoveryLocked(p)
 }
 
 // repaySnapshotDebt transfers debt to pending work under the same lock used
@@ -2355,7 +2403,18 @@ const (
 // not run on the BGP watch goroutine.
 func (m *Manager) snapshot(p *plugin) {
 	m.mu.Lock()
+	p.replaysUnbegun++
+	m.mu.Unlock()
+	m.runSnapshot(p)
+}
+
+// runSnapshot is snapshot for a replay counted in replaysUnbegun: the
+// worker's handling of its start ends the count, or runSnapshot does when
+// it queues none.
+func (m *Manager) runSnapshot(p *plugin) {
+	m.mu.Lock()
 	if current := m.plugins[p.name]; current != p || p.ops.generation() != genHolds {
+		m.replayBegunLocked(p)
 		m.mu.Unlock()
 		return
 	}
@@ -2363,6 +2422,7 @@ func (m *Manager) snapshot(p *plugin) {
 		// One is already running. Ask for another afterwards while holding
 		// m.mu so the finishing snapshot's repaySnapshotDebt cannot miss it.
 		p.worker.owe()
+		m.replayBegunLocked(p)
 		m.mu.Unlock()
 		return
 	}
@@ -2370,6 +2430,7 @@ func (m *Manager) snapshot(p *plugin) {
 	for {
 		if m.plugins[p.name] != p || p.isDead() {
 			p.snapshotting = false
+			m.replayBegunLocked(p)
 			m.mu.Unlock()
 			return
 		}
@@ -2385,6 +2446,7 @@ func (m *Manager) snapshot(p *plugin) {
 			timer.Stop()
 			m.mu.Lock()
 			p.snapshotting = false
+			m.replayBegunLocked(p)
 			m.mu.Unlock()
 			return
 		}
@@ -2435,13 +2497,22 @@ func (m *Manager) snapshot(p *plugin) {
 		// the plugin's view stays incomplete and that is worth knowing.
 		m.logger.Warn("cannot rebuild a plugin's view: the event source serves no snapshot",
 			zap.String("plugin", p.name))
+		m.mu.Lock()
+		m.replayBegunLocked(p)
+		m.mu.Unlock()
 		return
 	}
 	// The reset goes first. What follows is the whole of the source, so
 	// anything the plugin still holds from before is either restated here
 	// or was withdrawn while it was not listening -- and a replay cannot
 	// tell it about the second kind.
-	p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP))
+	p.input.tracker().replayQueued()
+	if !p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP)) {
+		p.input.tracker().replayNotQueued()
+		m.mu.Lock()
+		m.replayBegunLocked(p)
+		m.mu.Unlock()
+	}
 	batcher := newSnapshotBatcher(p.worker)
 	err := m.snapshots.SnapshotTo(p.reg.Families, func(ev bgp.RouteEvent) {
 		batcher.add(m.routeBatch(ev))
@@ -2538,7 +2609,15 @@ func (m *Manager) snapshotFor(name string) error {
 	if m.snapshots == nil {
 		return fmt.Errorf("cplane: the event source serves no snapshot")
 	}
+	m.mu.Lock()
+	p.replaysUnbegun++
+	m.mu.Unlock()
+	p.input.tracker().replayQueued()
 	if !p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP)) {
+		p.input.tracker().replayNotQueued()
+		m.mu.Lock()
+		m.replayBegunLocked(p)
+		m.mu.Unlock()
 		return fmt.Errorf("cplane: plugin %q stopped during replay submission", name)
 	}
 	stopped := false
@@ -2749,8 +2828,8 @@ func (m *Manager) handlerFor(name string) bgp.RouteHandler {
 // are due are removed.
 func (m *Manager) sweepSources(p *plugin) time.Duration {
 	if p.input.sources.report() {
-		p.ops.noteStrictInputLoss()
 		p.worker.owe()
+		p.ops.noteStrictInputLoss()
 		m.repaySnapshotDebt(p)
 	}
 	next := p.ops.sweepCondemned(false, false)
@@ -2777,10 +2856,21 @@ func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
 		return false
 	}
 	batch := m.routeBatch(ev)
-	seq := batch.Events[0].Sequence
+	seq, r := batch.Events[0].Sequence, batch.Events[0].Route
+	if p.input != nil && unnamedRoute(r) {
+		// The input skips it (prepareRoute): counted here, it cannot
+		// fill the queue.
+		m.noteUnnamedRoute(p, r)
+		return false
+	}
 	// Seen before it is queued, so a drop still counts.
-	if p.input.tracker().see(batch.Events[0].Route, seq) {
+	gone, unseen := p.input.tracker().see(r, seq)
+	if gone {
 		return true
+	}
+	if unseen {
+		// A route no grant matches, of a path the plugin was not shown.
+		return false
 	}
 	if !p.worker.submitLiveRoute(batch) {
 		m.dropInput(p, batch)
@@ -2791,16 +2881,21 @@ func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
 // dropInput handles every drop of a live event the plugin will never be
 // handed: the live submit's, and the hold's at the end of its drain.
 func (m *Manager) dropInput(p *plugin, batch *v1.PluginEventBatch) {
-	unidentified := false
+	unidentified, identified := false, false
 	for _, ev := range batch.Events {
 		r := ev.GetRoute()
 		p.input.tracker().dropped(r, ev.Sequence)
-		if r == nil {
+		switch {
+		case r == nil:
 			unidentified = true
-			continue
-		}
-		if _, ok := inputSDKRoute(r).BGPKey(); !ok {
-			unidentified = true
+		case unnamedRoute(r):
+			// The worker would have skipped it: nothing is lost.
+		default:
+			if _, ok := inputSDKRoute(r).BGPKey(); ok {
+				identified = true
+			} else {
+				unidentified = true
+			}
 		}
 	}
 	if m.replaced(p) {
@@ -2813,7 +2908,7 @@ func (m *Manager) dropInput(p *plugin, batch *v1.PluginEventBatch) {
 	case p.reg.Input == nil:
 	case unidentified:
 		p.ops.noteStrictInputLoss()
-	default:
+	case identified:
 		p.ops.noteInputLoss()
 	}
 	if m.replaced(p) {
@@ -2823,6 +2918,17 @@ func (m *Manager) dropInput(p *plugin, batch *v1.PluginEventBatch) {
 		return
 	}
 	m.repaySnapshotDebt(p)
+}
+
+// noteUnnamedRoute counts a route the plugin's input skipped because the
+// host could not encode it and cannot name it, and says so at intervals.
+func (m *Manager) noteUnnamedRoute(p *plugin, r *v1.PluginRoute) {
+	n := p.counters.addUnnamed()
+	if n == 1 || n%1000 == 0 {
+		m.logger.Warn("skipped a route the host could not encode and cannot name; the plugin is not shown it",
+			zap.String("plugin", p.name), zap.String("family", r.GetFamily()), zap.String("peer", r.GetPeer()),
+			zap.String("encoding_error", r.GetBgpPath().GetEncodingError()), zap.Uint64("unnamed_routes", n))
+	}
 }
 
 // replaced reports whether the registry holds another generation, or none,
@@ -2863,12 +2969,12 @@ func (m *Manager) replacedUnhandled(p *plugin) {
 	if hook != nil {
 		hook(current)
 	}
+	current.worker.owe()
 	current.ops.noteStrictInputLoss()
 	if m.replaced(current) {
 		m.replacedUnhandled(current)
 		return
 	}
-	current.worker.owe()
 	m.repaySnapshotDebt(current)
 }
 
