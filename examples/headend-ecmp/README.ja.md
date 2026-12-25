@@ -32,7 +32,7 @@ graph LR
 
 ## group の設定方法
 
-ECMP group の本来の書き手は BGP applier で、operator 向け RPC はまだ無いため、この example では `vinbero-ecmpdemo` を使います。`make build` で `out/bin/` にビルドされるデモ用ツールで、daemon の map file descriptor 経由で group テーブルを書きます。
+ECMP group の本来の書き手は BGP applier です。設定済みの group を読む `vinbero hgroup list` と `vinbero hgroup get <group-id>`（`HeadendGroupList` / `HeadendGroupGet`）はありますが、書き込む operator 向け RPC はまだありません。そこでこの example では、`make build` で `out/bin/` に生成されるデモ用ツール `vinbero-ecmpdemo` を使います。daemon の map file descriptor から、global VRF の trigger と group テーブルを直接書き込みます。
 
 ```bash
 # trigger エントリから mode/src を引き継いで 2 path の group を作る
