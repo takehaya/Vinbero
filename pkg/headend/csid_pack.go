@@ -42,8 +42,14 @@ type PackedSegments struct {
 }
 
 // PackSegments encodes segs into 128-bit SRH segment entries according to
-// RFC 9800 Section 6.2:
-//   - Classic SIDs emit verbatim.
+// RFC 9800 Section 6.2, which compresses only SIDs with a C-SID flavor:
+//   - A SID is NEXT-C-SID when its behavior is a NEXT-CSID codepoint and its
+//     structure has a NEXT-C-SID layout (F3216, F4816, F3232) with an
+//     argument length of 0 or 128-LBL-LNL-FL, or when its behavior is unset
+//     (0) and its structure has such a layout with no argument. A SID is
+//     REPLACE-C-SID when its behavior is a REPLACE-CSID codepoint. Every
+//     other SID, a classic End with a uSID-shaped structure included, emits
+//     verbatim.
 //   - Consecutive NEXT-C-SID SIDs sharing (block, LBL, LNL) pack into uSID
 //     containers zero-padded at the tail.
 //   - Consecutive REPLACE-C-SID SIDs sharing (block, LBL, LNL+FL) emit the
@@ -63,7 +69,7 @@ func PackSegments(segs []SegmentSpec, opts PackOptions) (PackedSegments, error) 
 		if err := validatePackSID(i, segs[i].SID); err != nil {
 			return PackedSegments{}, err
 		}
-		switch segs[i].Structure.Classification(segs[i].Behavior) {
+		switch packClass(segs[i]) {
 		case bgp.SIDClassClassic:
 			out = append(out, segs[i].SID)
 			i++
@@ -97,6 +103,29 @@ func effectiveMaxSegments(opts PackOptions) int {
 		return bpf.MaxSegments - 1
 	}
 	return bpf.MaxSegments
+}
+
+// packClass decides which compression subroutine of RFC 9800 Section 6.2
+// handles spec. Only a C-SID flavor makes a SID compressible: the shape of a
+// structure alone does not, because a classic End of a 32/16/16 locator has
+// the same shape as a uSID and does not shift. An unset behavior (0) keeps
+// the operator's structure as the deciding signal, but only for the
+// no-argument form it has always meant.
+func packClass(spec SegmentSpec) bgp.SIDClass {
+	st := spec.Structure
+	switch {
+	case bgp.IsReplaceCSIDBehavior(spec.Behavior):
+		return bgp.SIDClassReplaceCSID
+	case bgp.IsNextCSIDBehavior(spec.Behavior):
+		if st.HasNextCSIDLayout() && (st.ArgumentLen == 0 || st.ValidForCompression()) {
+			return bgp.SIDClassNextCSID
+		}
+	case spec.Behavior == 0:
+		if st.ArgumentLen == 0 && st.HasNextCSIDLayout() {
+			return bgp.SIDClassNextCSID
+		}
+	}
+	return bgp.SIDClassClassic
 }
 
 func validatePackSID(idx int, sid netip.Addr) error {
@@ -140,7 +169,7 @@ func nextCSIDSpecBytes(idx int, spec SegmentSpec) (blockBytes, csidBytes int, ha
 }
 
 func sameNextCSIDRun(spec SegmentSpec, blockBytes, csidBytes int, block []byte) bool {
-	if spec.Structure.Classification(spec.Behavior) != bgp.SIDClassNextCSID {
+	if packClass(spec) != bgp.SIDClassNextCSID {
 		return false
 	}
 	if int(spec.Structure.LocatorBlockLen)/8 != blockBytes || int(spec.Structure.LocatorNodeLen)/8 != csidBytes {
@@ -237,7 +266,7 @@ func validateReplaceCSIDSpec(idx int, spec SegmentSpec) (blockBytes, csidBytes i
 }
 
 func sameReplaceCSIDRun(spec SegmentSpec, blockBytes, csidBytes int, block []byte) bool {
-	if spec.Structure.Classification(spec.Behavior) != bgp.SIDClassReplaceCSID {
+	if packClass(spec) != bgp.SIDClassReplaceCSID {
 		return false
 	}
 	if int(spec.Structure.LocatorBlockLen) != blockBytes*8 {
