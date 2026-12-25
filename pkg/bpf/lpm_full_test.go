@@ -257,7 +257,8 @@ func wantSidKeyIndex(t *testing.T, m *MapOperations) {
 // entry a failed write lost leaves it, so an allocation of its range is no
 // longer refused, and a hold whose marker a take-back lost stays in it, so
 // an allocation of its range is refused, also by an index built after the
-// marker was lost, until the hold is released.
+// marker was lost, and under a live SID that covers it, until the hold is
+// released.
 func TestFullLPM_KeyIndexFollowsLostKeys(t *testing.T) {
 	m := holdOps(t, holdTime, 0)
 	usable := func(rng string, id sidhold.Identity) error {
@@ -298,8 +299,19 @@ func TestFullLPM_KeyIndexFollowsLostKeys(t *testing.T) {
 	if err := createAs(m, held, OwnerRPC, idA); err == nil {
 		t.Fatal("the take-back succeeded through failed writes")
 	}
+	if _, ok, _, _, _ := rows(t, m, held); ok {
+		t.Fatal("want the take-back to have lost the marker")
+	}
 	wantSidKeyIndex(t, m)
 	wantHeld(t, usable("fd00:2:3::/64", idB), idA)
+	// A live SID that covers the key answers a lookup of it; the key is
+	// still held, not live.
+	mustCreateAs(t, m, "fd00:2:3::/48", OwnerRPC, idB)
+	err := usable("fd00:2:3::/64", idB)
+	wantHeld(t, err, idA)
+	if e := (*SIDHeldError)(nil); errors.As(err, &e) && e.Until.IsZero() {
+		t.Fatalf("%v: refused as a live SID, want its hold", err)
+	}
 	m.sidLifecycle.Lock()
 	m.sidKeys = nil // built again, after the marker was lost
 	m.sidLifecycle.Unlock()
