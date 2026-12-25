@@ -1173,10 +1173,11 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	}
 	// A plugin stopped before it took over still holds what it was
 	// granted, as a dead holder does. One that keeps its predecessor's
-	// outputs, without an input policy, holds the behaviors its
+	// outputs -- without an input policy, or with one whose removal
+	// failed and waits for its retry -- holds the behaviors its
 	// predecessor claimed as well: those outputs may carry them.
 	claims := reg.Behaviors
-	if err != nil && p.ops.generation() == genDeadKept {
+	if gen := p.ops.generation(); err != nil && (gen == genDeadKept || gen == genDeadRemoving) {
 		claims = m.keepPredecessorClaims(reg.Name, previousClaims, reg.Behaviors)
 	}
 	m.commitClaims(claims, policy, previousClaims, wasInactive)

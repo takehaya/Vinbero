@@ -333,6 +333,46 @@ func TestDiedTakingOverKeepsWhatThePredecessorHeld(t *testing.T) {
 	}
 }
 
+// With an input policy the owner's state of a plugin that stopped before it
+// took over is removed, and the behaviors the registration drops are
+// released. While that removal fails and waits for its retry, the outputs
+// are still installed: the plugin keeps its predecessor's claims and stays
+// recorded as unrestored, so the slots its entries point at stay reserved.
+func TestDiedTakingOverWithAFailedRemovalKeepsWhatThePredecessorHeld(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "removed", true: "removal failed"}[fail], func(t *testing.T) {
+			m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+			_, r1 := twoRoutes(t, m, src, ops, old)
+			if !slices.Contains(m.rawClaims().Claims(old.name), 0x8001) {
+				t.Fatal("the plugin claims no 0x8001 to drop")
+			}
+			dropped := old.reg
+			dropped.Behaviors = nil
+			succ, release, done := registeringInTheWindow(t, m, src, old, r1, dropped)
+			m.markPluginDead(succ)
+			if fail {
+				ops.failDelete("10.1.0.0/24")
+			}
+			release()
+			stoppedBeforeTakeover(t, <-done)
+			claimed := slices.Contains(m.rawClaims().Claims(old.name), 0x8001)
+			listed := slices.ContainsFunc(m.Unrestored(), func(u UnrestoredPlugin) bool { return u.Name == old.name })
+			if fail {
+				if got := succ.ops.generation(); got != genDeadRemoving {
+					t.Fatalf("state %d, want the removal pending", got)
+				}
+				if !claimed || !listed {
+					t.Fatalf("with the removal pending: claimed %v, listed as unrestored %v; want both", claimed, listed)
+				}
+				return
+			}
+			if claimed || listed {
+				t.Fatalf("after the removal: claimed %v, listed as unrestored %v; want neither", claimed, listed)
+			}
+		})
+	}
+}
+
 // A restore whose new instance stopped before it took over registered the
 // plugin, as a stopped one that holds its state: it is not listed as
 // unrestored as well, which would also keep Forget from removing it.

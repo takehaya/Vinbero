@@ -369,7 +369,8 @@ func (m *Manager) endRegistration(ctx context.Context, p, unstopped *plugin) {
 // registration is in force although its plugin is stopped. The
 // registration is persisted, as a failed prune's is, so a restart restores
 // the grants asked for, and it reports the stop; the caller commits its
-// claims, which the stopped plugin holds. Kept as a holder, p also takes
+// claims, which the stopped plugin holds. A removal that failed leaves the
+// plugin recorded as unrestored until it is registered again. Kept as a holder, p also takes
 // over what old declared to advertise, less what p may not, and a binding
 // edit old or p left owed, as after a takeover.
 func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p, old *plugin) error {
@@ -390,7 +391,13 @@ func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p, old *
 		m.logger.Error("could not persist the registration of a plugin that stopped before it took over",
 			zap.String("plugin", reg.Name), zap.Error(err))
 	}
-	m.clearUnrestored(reg.Name)
+	if p.ops.generation() == genDeadRemoving {
+		// The removal failed and waits for its retry: the slots its
+		// entries point at stay reserved, as a failed prune's do.
+		m.recordStopped(reg, errors.New("the removal of the state of a plugin that stopped before it took over is pending"))
+	} else {
+		m.clearUnrestored(reg.Name)
+	}
 	return fmt.Errorf("cplane: plugin %q: %w; it failed before the previous instance's state was taken over",
 		reg.Name, ErrStoppedBeforeTakeover)
 }
