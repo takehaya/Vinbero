@@ -24,6 +24,11 @@ type Vinbero struct {
 	stopSweep func()
 	// stopAuxRelease does the same for the aux index release.
 	stopAuxRelease func()
+	// stopBumRoutes and stopEncapNeigh stop the xdp BUM route watch and the
+	// encapsulation next-hop keeper and wait for a rebuild or pass in
+	// progress (nil: none runs).
+	stopBumRoutes  func()
+	stopEncapNeigh func()
 
 	cfg       *config.Config
 	obj       *bpf.BpfObjects
@@ -369,12 +374,29 @@ func checkBumXDPKernel(realtimePath string) error {
 }
 
 // StartBumRouteWatch rebuilds the xdp-mode devmaps on routing changes, so a
-// flood slot follows its peer's uplink. A no-op without xdp-mode BDs.
+// flood slot follows its peer's uplink, until ctx is done or Close stops it;
+// Close waits for a rebuild in progress before it closes the maps. A second
+// call replaces the watch the first one started. A no-op without xdp-mode
+// BDs.
 func (v *Vinbero) StartBumRouteWatch(ctx context.Context) error {
 	if v.bumSync == nil {
 		return nil
 	}
-	return v.bumSync.WatchRoutes(ctx, bumRouteDebounce)
+	stop, err := v.bumSync.WatchRoutes(ctx, bumRouteDebounce)
+	if err != nil {
+		return err // the watch running, if any, goes on
+	}
+	stopIfRunning(&v.stopBumRoutes)
+	v.stopBumRoutes = stop
+	return nil
+}
+
+// stopIfRunning calls *stop unless it is nil, and clears it.
+func stopIfRunning(stop *func()) {
+	if *stop != nil {
+		(*stop)()
+		*stop = nil
+	}
 }
 
 const bumRouteDebounce = 200 * time.Millisecond
@@ -449,11 +471,20 @@ func sidHoldSweepInterval(hold time.Duration) time.Duration {
 // StartEncapNeighKeeper keeps the underlay next hop of every encapsulation a
 // managed neighbour (bpf.EncapNeighKeeper), so an encapsulation never waits
 // for other traffic to resolve it. It sweeps once before returning and keeps
-// following map writes, route changes and deleted neighbour entries.
+// following map writes, route changes and deleted neighbour entries until
+// ctx is done or Close stops it; Close waits for a pass in progress before
+// it closes the maps. A second call replaces the keeper the first one
+// started.
 func (v *Vinbero) StartEncapNeighKeeper(ctx context.Context) error {
 	k := bpf.NewEncapNeighKeeper(v.mapOps, v.logger)
 	v.mapOps.SetEncapChangeHook(k.Notify)
-	return k.Run(ctx)
+	stop, err := k.Run(ctx)
+	if err != nil {
+		return err
+	}
+	stopIfRunning(&v.stopEncapNeigh)
+	v.stopEncapNeigh = stop
+	return nil
 }
 
 // StartFibLookupMode follows the network namespace and switches each address
@@ -657,7 +688,10 @@ func (v *Vinbero) GetConfig() *config.Config {
 func (v *Vinbero) Close() error {
 	var errs []error
 
-	// Before the maps close: a sweep in progress finishes first.
+	// Before the maps close: the watches that read and write them stop, and
+	// a rebuild, pass or sweep in progress finishes first.
+	stopIfRunning(&v.stopBumRoutes)
+	stopIfRunning(&v.stopEncapNeigh)
 	if v.stopSweep != nil {
 		v.stopSweep()
 		v.stopSweep = nil

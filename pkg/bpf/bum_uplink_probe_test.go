@@ -1027,11 +1027,11 @@ func TestBumWatchRoutesRebuildsAtStart(t *testing.T) {
 		t.Fatal(err)
 	}
 	cur.Store(upB) // no event announces it
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := s.WatchRoutes(ctx, time.Hour); err != nil {
+	stop, err := s.WatchRoutes(context.Background(), time.Hour)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(stop)
 	if got := devmapEntries(t, h.objs.BumFloodMap, bumTestBD)[BumSlotKeyBase].Ifindex; got != upB {
 		t.Errorf("slot uplink = %d once the watch started, want %d", got, upB)
 	}
@@ -1067,11 +1067,11 @@ func TestBumWatchRoutesSubscribesBeforeItReads(t *testing.T) {
 	h.bumAC(1)
 	createFloodPeer(t, h, 0)
 	during.Store(true)
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	if err := s.WatchRoutes(ctx, 10*time.Millisecond); err != nil {
+	stop, err := s.WatchRoutes(context.Background(), 10*time.Millisecond)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(stop)
 	select {
 	case err := <-routeErr:
 		if err != nil {

@@ -1202,19 +1202,21 @@ func (k *EncapNeighKeeper) hasNexthopsOn(ifindex int) bool {
 }
 
 // Run sweeps once and then follows writes, route changes, deleted entries,
-// carrier changes and the resweep until ctx ends. It subscribes before the
-// sweep reads anything, so a change while the sweep runs reaches the watch,
-// and returns after the sweep; the watch runs in the background.
-func (k *EncapNeighKeeper) Run(ctx context.Context) error {
+// carrier changes and the resweep until ctx ends or stop is called. It
+// subscribes before the sweep reads anything, so a change while the sweep
+// runs reaches the watch, and returns after the sweep; the watch runs in the
+// background. stop returns once a pass or sweep in progress is over and the
+// watch reads no map any more, so the caller calls it before it closes the
+// maps.
+func (k *EncapNeighKeeper) Run(ctx context.Context) (stop func(), err error) {
 	routes, neighs, links, err := k.subscribe()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := k.Sweep(); err != nil {
 		k.logger.Warn("initial encapsulation next-hop sweep incomplete", zap.Error(err))
 	}
-	go k.watch(ctx, routes, neighs, links)
-	return nil
+	return runUntilStopped(ctx, func(ctx context.Context) { k.watch(ctx, routes, neighs, links) }), nil
 }
 
 // subscribe opens the subscriptions the watch follows.

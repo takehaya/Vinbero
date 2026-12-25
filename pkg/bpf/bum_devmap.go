@@ -201,8 +201,8 @@ type BumDevmapSync struct {
 
 // Release empties bum_flood_map (ReleaseBumFlood) for a daemon that stops
 // for good, and keeps every later rebuild from installing a devmap again:
-// the route watch is not joined at shutdown, and a rebuild it ran after the
-// release would close the reference cycle once more.
+// a rebuild after the release, by a mutation or by a route watch that
+// starts after it, would close the reference cycle once more.
 func (s *BumDevmapSync) Release() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1237,18 +1237,34 @@ func (s *BumDevmapSync) SyncAll() error {
 // uplink no longer matches the devmap, so a flood slot follows its peer's
 // uplink and a slot whose route appears late joins. Once subscribed it
 // rebuilds every BD before it returns: a change since the devmaps were first
-// built sent its event to no one. The watch runs until ctx is done.
-func (s *BumDevmapSync) WatchRoutes(ctx context.Context, debounce time.Duration) error {
+// built sent its event to no one. The watch runs until ctx is done or stop
+// is called; stop returns once a rebuild in progress is over and the watch
+// rebuilds nothing more, so the caller calls it before it closes the maps.
+func (s *BumDevmapSync) WatchRoutes(ctx context.Context, debounce time.Duration) (stop func(), err error) {
 	sub, err := s.subscribeRoutes()
 	if err != nil {
-		return fmt.Errorf("subscribe to route updates: %w", err)
+		return nil, fmt.Errorf("subscribe to route updates: %w", err)
 	}
 	s.uplinkResyncRose() // the rebuild below covers the copies dropped so far
 	if err := s.SyncAll(); err != nil {
 		s.logger.Warn("xdp BUM: devmap rebuild at the start of the route watch failed", zap.Error(err))
 	}
-	go s.watchRoutes(ctx, sub, debounce)
-	return nil
+	return runUntilStopped(ctx, func(ctx context.Context) { s.watchRoutes(ctx, sub, debounce) }), nil
+}
+
+// runUntilStopped runs watch on a goroutine of its own until ctx is done or
+// the returned stop is called. stop returns once watch has.
+func runUntilStopped(ctx context.Context, watch func(context.Context)) (stop func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		watch(ctx)
+	}()
+	return func() {
+		cancel()
+		<-done
+	}
 }
 
 // routeSub is the route, nexthop-object and ip-rule subscription. nexthops
