@@ -460,8 +460,8 @@ touching anyone else's key is a different problem, covered in the scope section.
 A plugin with an input policy can also declare its headend per group
 (`PLUGIN_APPLY_KIND_GROUPS`). A group is a set of headend entries under a key the plugin
 assigns; the plugin picks the key, UTF-8 text such as a prefix. A route key is a byte
-string that starts with the RD, so it is formatted, as a prefix or in hex, before it is used
-as a key. A transaction names
+string (a VPN family's starts with the RD), so it is formatted, as RD and prefix or in hex,
+before it is used as a key. A transaction names
 only the groups that changed, and for each group it writes the whole content
 (`PluginGroupReplace`). The host passes the reconciler only the difference from the
 entries that group held before, and does not touch groups that are not named. A group with

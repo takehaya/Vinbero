@@ -1433,8 +1433,9 @@ type PluginGroupReplace struct {
 
 	// Key names the group within the plugin: the plugin's choice, such as a
 	// prefix. It is UTF-8 text like every string here; a BGP route key is raw
-	// bytes and goes in formatted (as a prefix or in hex). The empty key is
-	// the composition's, and a key starting with NUL is refused.
+	// bytes (a VPN family's starts with the RD) and goes in formatted, as RD
+	// and prefix or in hex. The empty key is the composition's, and a key
+	// starting with NUL is refused.
 	Key string `protobuf:"bytes,1,opt,name=key,proto3" json:"key,omitempty"`
 	// Context is the input context the group's outputs are checked against,
 	// as an output of the composition is.

@@ -220,7 +220,7 @@ input policy の下では、`Client.ApplyGroups` が headend を group ごとに
 headend を持たない group は削除されます。
 空の key は予約されています。
 key は NUL で始まらない UTF-8 の文字列です。
-BGP の経路の key は RD から始まる生の byte 列なので、prefix や 16 進の文字列にしてから key に使います。
+BGP の経路の key は生の byte 列 (VPN の family では RD から始まる) なので、RD と prefix や 16 進の文字列にしてから key に使います。
 `Sources` には、その group を作るのに使った各 path の `Route.SourceHandle` を挙げます。
 host は handle を path の識別子から導くので、更新とその withdraw は同じ handle を持ちます。
 

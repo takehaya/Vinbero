@@ -212,8 +212,8 @@ Under an input policy, `Client.ApplyGroups` declares headends per group: each
 `GroupReplace` states one group's whole content under a key the plugin
 chooses, and a declaration names only the groups that changed. A group with no
 headends is deleted; the empty key is reserved. A key is UTF-8 text that does
-not start with NUL: a BGP route key is raw bytes (the RD first), so format it
-(as a prefix or in hex) before using it as a key. `Sources` names the
+not start with NUL: a BGP route key is raw bytes (a VPN family's starts with
+the RD), so format it, as RD and prefix or in hex, before using it as a key. `Sources` names the
 `Route.SourceHandle` of each path the group was built from; the host derives
 the handle from the path's identity, so an update and its withdrawal carry the
 same one.
@@ -238,8 +238,9 @@ transactions, a host failure); the host then replays the plugin's input after
 a delay, and what the plugin declares in that replay stands in for the failed
 commit. A group the client can tell the host would not take (a bad key or
 source list, text that is not valid UTF-8, larger than one chunk, a VRF the
-host does not support) fails with a `GroupError` naming it before anything is sent: leave it out, declare
-the others, and do not state that replay's declaration complete.
+host does not support) fails with a `GroupError` naming it before anything is
+sent: leave it out, declare the others, and do not state that replay's
+declaration complete.
 `RouteView` with `TrackPrefixes` keeps the prefixes whose paths changed since
 the last `Applied` (`ChangedPrefixes`; a replay starts the set again, so at
 its end it names every prefix the view holds) and gives the paths of one

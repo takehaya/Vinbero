@@ -2,6 +2,7 @@ package cplane_test
 
 import (
 	"errors"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -248,12 +249,14 @@ func protowireAppendBytes(b []byte, field int, v []byte) []byte {
 }
 
 // A group the host cannot decode or would refuse as a whole declaration
-// fails before anything is sent: a key starting with NUL, or any of the
-// group's text that is not valid UTF-8, such as a vpnv4 route key used
-// as is (RD 65000:1 is 00 00 fd e8 00 00 00 01, RD 100:1 starts with
-// NUL). The host's protobuf decoding of such a group fails.
+// fails before anything is sent: a key starting with NUL, such as a vpnv4
+// route key used as is (its RD comes first, and every RD type starts with
+// a zero byte), or any of the group's text that is not valid UTF-8, such
+// as an ipv6_unicast route key (fd00::/64 starts with 0xfd). The host's
+// protobuf decoding of such a group fails.
 func TestApplyGroupsRefusesTextTheHostCannotRead(t *testing.T) {
-	routeKey := func(rd []byte) string { return string(append(rd, 24, 10, 1, 0)) }
+	vpnv4Key := string([]byte{0, 0, 0xfd, 0xe8, 0, 0, 0, 1, 10, 1, 0, 0, 24})
+	ipv6Key := string(append(netip.MustParseAddr("fd00::").AsSlice(), 64))
 	entry := cplane.HeadendEntry{TriggerPrefix: "10.1.0.0/24", Segments: []string{"fd00:2::1"}}
 	bad := func(edit func(*cplane.HeadendEntry)) []cplane.HeadendEntry {
 		e := entry
@@ -262,13 +265,13 @@ func TestApplyGroupsRefusesTextTheHostCannotRead(t *testing.T) {
 		return []cplane.HeadendEntry{e}
 	}
 	for name, g := range map[string]cplane.GroupReplace{
-		"rd 65000:1 key": {Key: routeKey([]byte{0, 0, 0xfd, 0xe8, 0, 0, 0, 1}), Headends: []cplane.HeadendEntry{entry}},
-		"rd 100:1 key":   {Key: routeKey([]byte{0, 0, 0, 100, 0, 0, 0, 1}), Headends: []cplane.HeadendEntry{entry}},
-		"context":        {Key: "c", Context: "\xff", Headends: []cplane.HeadendEntry{entry}},
-		"trigger prefix": {Key: "t", Headends: bad(func(e *cplane.HeadendEntry) { e.TriggerPrefix = "10.1.0.0/2\xc0" })},
-		"segment":        {Key: "s", Headends: bad(func(e *cplane.HeadendEntry) { e.Segments[0] = "fd00:\xfe::1" })},
-		"source address": {Key: "a", Headends: bad(func(e *cplane.HeadendEntry) { e.SrcAddr = "\x80" })},
-		"vrf":            {Key: "v", Headends: bad(func(e *cplane.HeadendEntry) { e.VRF = "bl\xffue" })},
+		"vpnv4 route key":        {Key: vpnv4Key, Headends: []cplane.HeadendEntry{entry}},
+		"ipv6_unicast route key": {Key: ipv6Key, Headends: []cplane.HeadendEntry{entry}},
+		"context":                {Key: "c", Context: "\xff", Headends: []cplane.HeadendEntry{entry}},
+		"trigger prefix":         {Key: "t", Headends: bad(func(e *cplane.HeadendEntry) { e.TriggerPrefix = "10.1.0.0/2\xc0" })},
+		"segment":                {Key: "s", Headends: bad(func(e *cplane.HeadendEntry) { e.Segments[0] = "fd00:\xfe::1" })},
+		"source address":         {Key: "a", Headends: bad(func(e *cplane.HeadendEntry) { e.SrcAddr = "\x80" })},
+		"vrf":                    {Key: "v", Headends: bad(func(e *cplane.HeadendEntry) { e.VRF = "bl\xffue" })},
 	} {
 		// The host refuses a NUL key, and cannot unmarshal the others.
 		var decoded v1.PluginGroupReplace

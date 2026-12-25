@@ -12,10 +12,11 @@ import (
 //
 // A group is a set of headend entries under a key the plugin chooses, such
 // as a prefix. The key is text: valid UTF-8, not starting with NUL. A BGP
-// route key is raw bytes (an RD in front), so format it, as a prefix or
-// in hex, before using it as a key. A declaration names only the groups that changed; the host
-// applies the difference to what each one held and leaves the groups it
-// does not name as they are. A group with no headends is deleted.
+// route key is raw bytes (a VPN family's starts with the RD), so format
+// it, as RD and prefix or in hex, before using it as a key. A declaration
+// names only the groups that changed; the host applies the difference to
+// what each one held and leaves the groups it does not name as they are. A
+// group with no headends is deleted.
 //
 // A replay of the plugin's input restates its state. During one, declare
 // every group the plugin wants (as each one's routes arrive, or all at the
@@ -63,9 +64,9 @@ func (e *GroupError) Error() string { return fmt.Sprintf("cplane: group %q: %s",
 // limits, or it failed), the call fails, the host replays the plugin's
 // input after a delay, and what the plugin declares in that replay stands
 // in for the transaction. A group the client can tell the host would not
-// take as it is (no key, a key starting with NUL, text that is not valid
-// UTF-8, a key or a source list over the bounds, larger than one chunk, a
-// VRF the host does not support) fails with a GroupError
+// take as it is (no key, a key starting with NUL, text that is not
+// valid UTF-8, a key or a source list over the bounds, larger than one
+// chunk, a VRF the host does not support) fails with a GroupError
 // before anything is sent: leave that group out and declare the others.
 func (c *Client) ApplyGroups(groups []GroupReplace) error {
 	return c.applyGroups(groups, false)
