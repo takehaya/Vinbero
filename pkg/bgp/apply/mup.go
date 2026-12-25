@@ -821,14 +821,15 @@ func mupT1STSourceV4(r *bgp.MUPRoute) (netip.Addr, bool) {
 // mupT2STAnchor returns the UPF IPv4 anchor for a downlink session: the IPv4
 // endpoint of a same-RD T2ST whose TEID prefix matches teid. The longest
 // TEID-prefix match wins; among equals the lexicographically smallest endpoint
-// keeps the choice deterministic across map iteration order.
+// keeps the choice deterministic across map iteration order. A withdrawn
+// session kept only to retry the removal of its entry is no anchor.
 func (a *Applier) mupT2STAnchor(rd string, teid uint32) (netip.Addr, bool) {
 	var (
 		best    netip.Addr
 		bestLen = -1
 	)
-	for key := range a.mupT2ST {
-		if key.rd != rd || key.teidLen > 32 {
+	for key, st := range a.mupT2ST {
+		if key.rd != rd || key.teidLen > 32 || st.withdrawn {
 			continue
 		}
 		ep, err := netip.ParseAddr(key.endpoint)
@@ -1034,10 +1035,12 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 			return
 		}
 		st.withdrawn = true
-		if (st.installedSID != "" || st.gateHeld) && !a.uninstallMUPT2ST(st) {
-			return
+		// A withdrawn session is no anchor any more (mupT2STAnchor), also
+		// while the removal of its entry fails and is retried: the RD's
+		// downlinks are written again either way.
+		if (st.installedSID == "" && !st.gateHeld) || a.uninstallMUPT2ST(st) {
+			a.forgetMUPT2ST(key)
 		}
-		a.forgetMUPT2ST(key)
 		a.reconcileMUPT1STForGTP4Src(r.RD)
 		return
 	}
