@@ -1815,7 +1815,7 @@ stack を Go で 2 倍にして写すことで伸ばし、call 1 回につき 84
 た。また linear memory の各 page への最初の store は 2 µs ほどの page fault
 を起こします。instance の生涯で page ごとに 1 回だけですが、新しい page に
 store する guest は最大 34 ms 遅れて戻りました。差し引きは数命令で、route composition
-の例への call は、これらが無いときより 3 から 6 % 長くかかりました (3,800
+の例への call は、これらが無いときより 1 から 6 % 長くかかりました (3,800
 session、call ごとに ISD を 1 つ変更)。書き換えた code は位置がずれるので、
 host は DWARF の section を使わず、trap の stack trace は source の行を示しま
 せん。

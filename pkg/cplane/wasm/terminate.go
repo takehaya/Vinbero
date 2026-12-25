@@ -70,7 +70,7 @@ var terminationCheck = []byte{opLoop, blockTypeEmpty, opEnd}
 // instruction: a call of such code stopped by its timeout returned at most
 // 4.6 milliseconds late (2.6 with f64.sqrt, 1.8 with the loads). A charge
 // costs a few instructions inline; a check, once for every FuelPerCheck, is
-// lost in the noise: a call of the route composition example took 3 to 6
+// lost in the noise: a call of the route composition example took 1 to 6
 // percent longer than with neither charges nor checks, and no different
 // with 2^18 or 2^20.
 const FuelPerCheck = 1 << 18

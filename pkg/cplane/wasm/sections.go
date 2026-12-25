@@ -168,8 +168,8 @@ func (s *moduleScan) checkSectionOrder(id byte) error {
 // to hundreds of bytes for every item however short its encoding, and does
 // more for some: it compiles an entry function for every type and declares
 // every global in every function it compiles. In the SDK examples a module
-// holds at most 98 types, 25 imports, 4,132 functions, one table, 8
-// globals, 13 exports, one element segment and 71,643 data segments.
+// holds at most 98 types, 25 imports, 4,133 functions, one table, 8
+// globals, 13 exports, one element segment and 71,761 data segments.
 // Mutable globals cost more still and have a limit of their own,
 // MaxMutableGlobals.
 var sectionItemLimits = map[byte]itemLimit{

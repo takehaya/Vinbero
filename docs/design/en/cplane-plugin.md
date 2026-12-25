@@ -1868,7 +1868,7 @@ outside the guest's code are not counted either. wazero grows the guest's stack 
 copying it, up to about 84 MB in each call with the old copy alive while it copies: a deep recursion of wide frames returned up to 91 ms
 late. And the first store to each page of linear memory takes a page fault of about 2 µs, once in
 the life of an instance: a guest storing to fresh pages returned up to 34 ms late. A charge is a few instructions,
-and a call into the route composition example took 3 to 6 percent longer than without any of this
+and a call into the route composition example took 1 to 6 percent longer than without any of this
 (3,800 sessions, one ISD change per call). The rewritten code is at other offsets, so the host does
 not use DWARF sections, and the stack trace of a trap shows no source lines.
 

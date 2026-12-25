@@ -29,8 +29,9 @@ type Limits struct {
 	// the head of a loop. The host charges a counter at the start of every
 	// function that does not start with a loop and after every call of the
 	// module's own code, and checks when it runs out, and checks after every
-	// call of a host function and before memory.grow, ref.func and every
-	// bulk instruction whose length is not a small constant
+	// call of a host function and before memory.grow, ref.func, every table
+	// instruction that copies, fills, grows or initializes, and every bulk
+	// memory instruction whose length is not a small constant
 	// (terminationCheck), so code without loops is stopped too. A call
 	// that overruns therefore costs the instance, not just the call, and
 	// the plugin is re-instantiated and replayed. Budgets are per call
