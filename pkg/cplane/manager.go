@@ -720,6 +720,11 @@ func (m *Manager) eachPluginUntilStable(fn func(*plugin)) {
 // caller's to fix, so callers can tell it from a daemon failure.
 var ErrPluginNotRegistered = errors.New("plugin is not registered")
 
+// ErrPluginInUse is Forget refusing a plugin that still runs or still holds
+// forwarding or local SID state. Nothing is wrong with the request; the
+// plugin has to be unregistered first, which tears that state down.
+var ErrPluginInUse = errors.New("plugin is in use")
+
 // ErrGrantHeld is a data-plane slot or a locator another plugin already
 // holds. Like a behavior claim, it is the caller's to resolve, so the RPC
 // boundary maps it to a failed-precondition code. A delegation another plugin
@@ -1606,6 +1611,19 @@ func (m *Manager) Forget(name string) error {
 	m.registerMu.Lock()
 	defer m.registerMu.Unlock()
 
+	// A running plugin is refused first, whether or not it is also recorded
+	// unrestored, so a caller is not told that a plugin that runs is gone.
+	// It can be both: a re-registration that published the new instance but
+	// then failed to persist it returns before clearing the old unrestored
+	// record. Forgetting it would release its claim and store entry and drop
+	// it from the registry without tearing the worker down, leaking a running
+	// instance. Unregister stops it cleanly.
+	m.mu.Lock()
+	_, running := m.plugins[name]
+	m.mu.Unlock()
+	if running {
+		return fmt.Errorf("cplane: %w: %q is running; Unregister it rather than Forget", ErrPluginInUse, name)
+	}
 	m.unrestoredMu.Lock()
 	record, held := m.unrestored[name]
 	m.unrestoredMu.Unlock()
@@ -1613,27 +1631,16 @@ func (m *Manager) Forget(name string) error {
 		return fmt.Errorf("cplane: %w: %q is not one that failed to restore",
 			ErrPluginNotRegistered, name)
 	}
-	// A plugin can be both unrestored and running: a re-registration that
-	// published the new instance but then failed to persist it returns before
-	// clearing the old unrestored record. Forgetting it here would release its
-	// claim and store entry and drop it from the registry without tearing the
-	// worker down, leaking a running instance. Refuse and send the operator to
-	// Unregister, which stops it cleanly.
-	m.mu.Lock()
-	_, running := m.plugins[name]
-	m.mu.Unlock()
-	if running {
-		return fmt.Errorf("cplane: plugin %q is running; Unregister it rather than Forget", name)
-	}
 	owners, err := m.services.inventoryOwners()
 	if err != nil {
 		return err
 	}
 	if owners[bpf.OwnerPluginBundle(name)] {
-		return fmt.Errorf("plugin %q holds forwarding inventory; Unregister it to clean up", name)
+		return fmt.Errorf("cplane: %w: %q holds forwarding inventory; Unregister it to clean up", ErrPluginInUse, name)
 	}
 	if owner := bpf.OwnerPluginBundle(name); m.localSIDs.LiveCount(owner) > 0 || m.localSIDs.HoldsDraining(owner) {
-		return fmt.Errorf("cplane: plugin %q still holds local SID inventory; Unregister it to clean up its state", name)
+		return fmt.Errorf("cplane: %w: %q still holds local SID inventory; Unregister it to clean up its state",
+			ErrPluginInUse, name)
 	}
 	if err := m.store.Remove(name); err != nil {
 		return fmt.Errorf("cplane: remove plugin %q from the store: %w", name, err)

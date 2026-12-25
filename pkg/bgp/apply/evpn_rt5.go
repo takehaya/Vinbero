@@ -7,6 +7,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // maxRT5PendingGW bounds the RT5s with a gateway IP. maxRT5GWRT2 bounds the
@@ -269,7 +270,8 @@ func (a *Applier) resolveGWByVRFLocked(gwIP string) map[uint32]rt5GWTarget {
 		if !ok {
 			continue
 		}
-		for _, t := range a.vrfBindings.ImportTargetsForEVPNL3(cand.rts) {
+		targets, _ := a.vrfBindings.ImportTargetsForEVPNL3(cand.rts, "")
+		for _, t := range targets {
 			if prev, exists := bestByVRF[t.ID]; !exists || rt5GWTargetBetter(cand, prev) {
 				bestByVRF[t.ID] = cand
 			}
@@ -292,20 +294,6 @@ func parseEVPNRT5Prefix(raw string) (bgp.Family, string, bool) {
 	return fam, norm, true
 }
 
-func (a *Applier) evpnL3ImportVRFs(rts []string, excluded []uint32) ([]uint32, bool) {
-	targets := a.vrfBindings.ImportTargetsForEVPNL3(rts)
-	if len(targets) == 0 {
-		return nil, false
-	}
-	vrfs := make([]uint32, 0, len(targets))
-	for _, t := range targets {
-		if !slices.Contains(excluded, t.ID) {
-			vrfs = append(vrfs, t.ID)
-		}
-	}
-	return vrfs, true
-}
-
 // ImportVRFsForEVPNL3 returns the VRFs the built-in applier places an EVPN
 // L3 route (RT5 IP Prefix or Dual-TLV RT2 IRB host route) in. The demux uses
 // it to scope plugin-claimed prefix takeovers to the overlapping VRFs only.
@@ -315,14 +303,12 @@ func (a *Applier) ImportVRFsForEVPNL3(r *bgp.EVPNRoute) []uint32 {
 	}
 	switch r.Type {
 	case bgp.EVPNRouteTypeIPPrefix:
-		vrfs, _ := a.evpnL3ImportVRFs(r.RTs, nil)
-		return vrfs
+		return a.evpnL3ImportVRFs(r.RTs, "", nil).vrfs
 	case bgp.EVPNRouteTypeMACIP:
 		if r.IPAddr == "" || r.L3SRv6SID == "" {
 			return nil
 		}
-		vrfs, _ := a.evpnIRBImportVRFs(r.RTs, nil)
-		return vrfs
+		return a.evpnL3ImportVRFs(r.RTs, vrfbgp.EVPNL3HostFamily(r), nil).vrfs
 	default:
 		return nil
 	}
@@ -378,7 +364,9 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 		return
 	}
 
-	vrfs, importAllowed := a.evpnL3ImportVRFs(r.RTs, excluded)
+	imp := a.evpnL3ImportVRFs(r.RTs, "", excluded)
+	a.noteEVPNL3Default(imp, r)
+	vrfs, importAllowed := imp.vrfs, imp.imported
 	if r.GWIPAddr != "" {
 		a.applyEVPNIPPrefixGWLocked(rk, r, fam, prefix, vrfs, importAllowed, llgrStale)
 		return
@@ -510,7 +498,9 @@ func rt2OverlaySID(r *bgp.EVPNRoute) (sid string, reduced bool, ok bool) {
 func (a *Applier) reconcileRT5GWFromRT2Locked(r *bgp.EVPNRoute, src bgp.PathSource, ipStr string, withdraw, llgrStale bool) {
 	k := rt5RT2Key{rd: r.RD, etag: r.EthernetTag, mac: r.MAC, ip: ipStr, source: src}
 	sid, reduced, usable := rt2OverlaySID(r)
-	if withdraw || !usable || len(a.vrfBindings.ImportTargetsForEVPNL3(r.RTs)) == 0 {
+	// The rule of RT5s, as where the gateway is looked up (resolveGWByVRFLocked).
+	targets, _ := a.vrfBindings.ImportTargetsForEVPNL3(r.RTs, "")
+	if withdraw || !usable || len(targets) == 0 {
 		if a.rt5GW.deleteRT2(k) {
 			a.reconcilePendingForGWLocked(ipStr)
 		}

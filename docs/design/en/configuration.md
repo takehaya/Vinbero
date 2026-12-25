@@ -357,6 +357,21 @@ The default of 64 MiB corresponds to the memory this controller needs for 8,192 
 
 The Hold Time is the smaller of the values the two ends offer in OPEN. On a session where the peer offered 0, KEEPALIVEs are not sent periodically. When the peer offers a shorter Hold Time, KEEPALIVEs are sent at one third of it, regardless of `keepalive_sec`. If you shorten only `hold_time_sec`, an omitted `keepalive_sec` also becomes one third of it, truncated to whole seconds, so `hold_time_sec: 5` gives 1 second. Earlier versions set an omitted `keepalive_sec` to 30 seconds and did not check ranges. As a result, a session with only `hold_time_sec: 9` written, where the peer offered a longer Hold Time, was torn down by the peer when UPDATEs paused for 9 seconds, and a `hold_time_sec` above 65535 was truncated in OPEN. From this version on, out-of-range values and a `keepalive_sec` equal to or greater than `hold_time_sec` stop loading.
 
+### `bgp.peers[].neighbor_interface`
+
+A peer with `neighbor_interface` instead of `neighbor` (an unnumbered peer) peers with the IPv6 link-local neighbour on that interface. The peer's address comes from the Linux neighbour table, so this works only on the point-to-point links GoBGP supports.
+
+A peer whose neighbor cannot be determined does not stop the start: it waits as pending and is added once its neighbor is known. This is the case when:
+
+- the interface is missing or down, or has no link-local address or neighbour entry yet;
+- the interface has two or more link-local neighbour entries that are not FAILED. This happens when the peer is replaced while vinberod is stopped and the old entry stays STALE, or when the peer uses two link-local addresses. `ip -6 neigh flush dev <interface>` removes the old entry.
+
+A pending peer appears below the table of `vinbero bgp peer get` and `list` as a line `pending <interface>: <reason>` (`BgpPeerStatus.pending_reason` over Connect RPC). The log gets a warning when the peer becomes pending and when the reason of an error that stays changes, and at no other time. While the link is not ready, the peer is tried every 0.5 seconds. For an error that stays (two or more neighbour entries, an MD5 secret that cannot be read, a TCP-AO keychain or send_id that GoBGP does not have), each try doubles the wait, up to 30 seconds. A change of the settings of the peer or its peer group, and `vinbero bgp peer reset --neighbor <interface>` (a hard reset) try it again at once. When the cause is fixed outside the peer (the old neighbour entry flushed, the secret readable again), this reset tries it again without waiting.
+
+A change to the settings of an unnumbered peer that was added, or to the peer group it belongs to, makes GoBGP look up the neighbor again. If the interface is down or has lost its carrier, the peer goes back to pending, the change is accepted, and the peer is added with the new settings once the link is back. If the session is Established and the link is up but only the neighbour entry is missing (just after a manual flush, or after a carrier loss shorter than the Hold Time), the peer is kept so that its session is not reset, and the change fails. The entry comes back when the next packet (a KEEPALIVE, for example) goes to the peer; the same change sent again after that succeeds.
+
+Once vinberod is running, `vinbero bgp peer add` (PeerAdd) refuses a peer whose interface has two or more link-local neighbour entries, and the peer is not added. A configuration that is wrong without looking at the neighbour table (an MD5 secret that cannot be read, a peer group that does not exist) still stops the start, as before.
+
 ### `bgp.vrf_bindings[]`
 
 Creates the bindings between VRFs and route targets before the BGP sessions start receiving routes. A VRF has one binding. A VRF that uses several families, such as vpnv4 and evpn, lists them all under `families` in a single entry. A configuration with an entry whose `vrf_name` is empty, or with two entries for the same `vrf_name`, stops loading even when BGP is not enabled. This is because the second entry for a VRF would replace the first, and the first entry's route targets would be lost without a warning.
