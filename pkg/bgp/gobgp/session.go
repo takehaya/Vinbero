@@ -720,8 +720,8 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 }
 
 // softResetInAfterUpdate does the inbound soft reset that an update asked for
-// and GoBGP says it needs (the update changed the policy GoBGP holds for the
-// peer). GoBGP's UpdatePeer only reports the need and never reads
+// and GoBGP says it needs (the peer's policy differs from the one GoBGP
+// stored at the peer's last add or update). GoBGP's UpdatePeer only reports the need and never reads
 // DoSoftResetIn, so the reset is done here. The result says whether a reset
 // is still needed; a failed reset wraps bgp.ErrPeerSoftResetFailed, because
 // the update itself is in effect.

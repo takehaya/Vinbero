@@ -341,8 +341,9 @@ const (
 
 // UpdatePeerResult is the outcome of PeerManager.UpdatePeer.
 type UpdatePeerResult struct {
-	// NeedsSoftResetIn is true when the update changed the policy GoBGP
-	// holds for the peer and no inbound soft reset has been done for it yet.
+	// NeedsSoftResetIn is true when GoBGP says the update needs an inbound
+	// soft reset (the peer's policy differs from the one GoBGP stored at the
+	// peer's last add or update) and none has been done for it yet.
 	NeedsSoftResetIn bool
 }
 
