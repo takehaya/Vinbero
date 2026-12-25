@@ -122,10 +122,16 @@ PASSED=0
 FAILED=0
 
 # Test: send IPv6 packets from host1 that trigger router1's seg6 encap rule.
-# The reply never comes back (router2 kernel doesn't own fc00:2::32) so the
-# verification below reads plugin_counter_map directly via bpftool instead.
+# The plugin counts each one and hands it to the built-in End, which
+# forwards it to router3; router3 decapsulates it and the reply comes back.
 print_info "Sending traffic from host1 towards fc00:3::3 (triggers SRv6 encap at router1)..."
-ip netns exec "$ns_host1" ping6 -c 3 -W 2 fc00:3::3 > /dev/null 2>&1 || true
+if ip netns exec "$ns_host1" ping6 -c 3 -W 2 fc00:3::3 > /dev/null 2>&1; then
+    print_success "reply from fc00:3::3 through the plugin SID fc00:2::32"
+    PASSED=$((PASSED + 1))
+else
+    print_error "no reply from fc00:3::3: the plugin SID fc00:2::32 did not forward the packet"
+    FAILED=$((FAILED + 1))
+fi
 
 # stats_map is vinbero's global per-action counter across the XDP entry.
 # Plugin invocations land here too, but so does unrelated traffic (NDP /

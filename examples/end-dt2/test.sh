@@ -75,6 +75,7 @@ print_info "Registering BdPeer on router1..."
 vbctl_rt1 peer create \
   --bd-id 100 \
   --src-addr fc00:1::1 \
+  --remote-src-addr fc00:3::3 \
   --segments fc00:2::1,fc00:3::3
 
 # Also start Vinbero on router3 for H.Encaps.L2 (return path)
@@ -97,6 +98,7 @@ print_info "Registering BdPeer on router3..."
 vbctl_rt3 peer create \
   --bd-id 100 \
   --src-addr fc00:3::3 \
+  --remote-src-addr fc00:1::1 \
   --segments fc00:2::2,fc00:1::2
 
 sleep 1
@@ -147,6 +149,23 @@ else
     # must hold a learned MAC by now. An empty FDB here means MAC learning is
     # broken -> fail instead of masking it with a PASS.
     print_error "FDB API: FAIL (no FDB entries learned after L2VPN traffic)"
+    TESTS_FAILED=$((TESTS_FAILED + 1))
+fi
+
+# End.DT2 learns host1's MAC as a remote entry only through the reverse
+# entry of router3's peer: --remote-src-addr fc00:1::1, the outer source
+# router1 encapsulates with.
+host1_mac=$(ip netns exec "$ns_host1" cat "/sys/class/net/${TOPO_NS_PREFIX}h1rt1.100/address")
+remote_learned=$(echo "$dmac_response" | python3 -c '
+import json, sys
+mac = sys.argv[1].lower()
+print(sum(1 for e in (json.load(sys.stdin) or []) if e.get("bd_id") == 100 and e.get("is_remote") and e.get("mac", "").lower() == mac))
+' "$host1_mac" 2> /dev/null || echo 0)
+if [ "${remote_learned:-0}" -ge 1 ]; then
+    print_success "FDB: router3 learned host1's MAC $host1_mac as a remote entry"
+    TESTS_PASSED=$((TESTS_PASSED + 1))
+else
+    print_error "FDB: router3 did not learn host1's MAC $host1_mac from router1's frames"
     TESTS_FAILED=$((TESTS_FAILED + 1))
 fi
 

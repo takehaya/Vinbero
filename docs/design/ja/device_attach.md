@@ -23,7 +23,7 @@ bpf_link は既定では pin しません。attach は daemon の lifetime に�
 | detach | `DeviceService/DeviceDetach` | `vinbero device detach --name I` |
 | 一覧 | `DeviceService/DeviceList` | `vinbero device list` |
 
-`device list` の `SOURCE` 列は、`internal.devices` 由来なら `config`、RPC で attach したものなら `api` です。
+`device list` の `SOURCE` 列は、`internal.devices` 由来なら `config`、RPC で attach したものなら `api` です。`RX_VLAN_OFFLOAD` 列は [RX VLAN offload](#rx-vlan-offload) で説明します。
 
 | 状況 | 結果 |
 |---|---|
@@ -49,16 +49,17 @@ RPC で attach した device は state file (`settings.state_path`) の `devices
 
 起動時の順序は次のとおりです。
 
-1. `internal.devices` を attach します。失敗すると起動を中止します
-2. `netresource.Reconcile` が VRF と bridge を復元します
-3. state の `devices` を記録された mode で attach し直します
+1. `netresource.Reconcile` が VRF と bridge を復元します
+2. VRF object を復元し、`ingress_vrf_map` と policy を書きます ([vrf.md](vrf.md#永続化と-boot))。前回の BGP applier が書いた entry を片付けます ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))
+3. `internal.devices` を attach します。失敗すると起動を中止します
+4. state の `devices` を記録された mode で attach し直します
 
-3 は fail-closed にしていません。1 つの veth のために node 全体の data plane を止めないためです。
+4 は fail-closed にしていません。1 つの veth のために node 全体の data plane を止めないためです。
 
 - interface が消えている entry (daemon の停止中に pod が消えた、host が再起動した) と mode が不正な entry は、warning を出して state から外します
 - それ以外の理由で attach に失敗した entry は、warning を出して state に残します。一時的な失敗で device を忘れないためです。次の起動で attach し直し、不要なら `DeviceDetach` で記録を消せます
 - `internal.devices` に移った名前の entry は、config が持ち主になるので外します
-- `graceful_restart` では、1 と 3 で pin した link を引き継ぎ、引き継げなかった device だけを新しく attach します。3 の後、どの device にも引き継がれなかった pin (config から外した device、state から外れた device、attach し直せなかった device) を外します。`DeviceDetach` と interface の消滅でも pin を外します
+- `graceful_restart` では、3 と 4 で pin した link を引き継ぎ、引き継げなかった device だけを新しく attach します。4 の後、どの device にも引き継がれなかった pin (config から外した device、state から外れた device、attach し直せなかった device) を外します。`DeviceDetach` と interface の消滅でも pin を外します
 
 state への書き込みに失敗した場合、attach / detach の結果は残したままエラーを返します。attach は retry すれば state も書き直します。detach の retry は、device が既に外れていても state を書き直して成功します。
 
@@ -68,11 +69,36 @@ interface を削除すると kernel は XDP と TCX を外します。daemon の
 
 - daemon は netlink の link イベント (`RTM_DELLINK`) を購読し、attach 中の interface が削除されると、その記録を閉じて state からも外します。bridge から port が外れたときも `RTM_DELLINK` (family `AF_BRIDGE`) が届くので、名前で引き直して interface が本当に無い (または ifindex が変わった) ことを確かめてから外します
 - 同じ契機で、その interface の `headend_l2` entry も消します。entry の key は ifindex で、interface が消えると名前で指定できなくなるためです。attach していない interface の entry も対象です。xdp モードの BUM の devmap もこのとき組み直します。interface の名前を解決できない `HeadendL2Delete` は、対象ごとの `not found` で返します。名前の間違いや rename された interface も同じです。teardown の途中の呼び出し側は `not found` を「既に無い」として扱えます
+- 同じ契機と 1 分ごとの sweep で、`FdbCreate` がその ifindex を `oif` にして書いた静的な FDB entry も消して log に出します。学習がその MAC を存在する port で取れるようにするためです ([bridge_domain.md](bridge_domain.md))
 - 購読が終わった場合 (受信 buffer の溢れなど) は 1 秒待って購読し直し、失敗するたびに待ち時間を倍にします (最大 30 秒)。購読のたびに、まず全 interface を 1 回 dump して消えた記録を外すので、購読していない間の削除も取りこぼしません。log は encap の next hop の keeper と同じく、状態が変わったときだけ出します ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))
-- link の購読と dump に使う netlink の socket は route の family (`NETLINK_ROUTE`) だけです。ほかの family の socket は開かないので、vinberod の起動で `xfrm_user` などの kernel module が読み込まれることはありません
+- link の購読と dump に使う netlink の socket は route の family (`NETLINK_ROUTE`) だけです。そのためにほかの family の socket は開かないので、vinberod の起動で `xfrm_user` などの kernel module が読み込まれることはありません。NIC の RX VLAN offload (下記) は generic netlink の socket (`NETLINK_GENERIC`、`ethtool` family) で読みます。この socket は最初の NIC を attach したときに開きます
 - `DeviceList` は何も変更しません。1 回の dump で interface を引き、消えた interface の記録は一覧から除くだけです
 - `DeviceAttach` は、同じ名前で ifindex が変わった interface (作り直された veth) を見つけると、古い link を閉じて attach し直します
 - `DeviceDetach` は interface が消えていても成功します
+
+## RX VLAN offload
+
+RX VLAN offload (`rx-vlan-hw-parse`。ethtool では `rxvlan` とも呼びます。802.1ad の外側の tag は `rx-vlan-stag-hw-parse`) が有効な NIC は、受け取ったフレームから VLAN tag を外し、フレームとは別に driver へ渡します。すると XDP には tag の無いフレームが見えます。native mode (driver の buffer) でも generic mode (kernel は tag を見る前に program を動かし、tag をフレームに戻しません) でも同じです。data plane はそのフレームを port の untagged のフレームとして分類します。front door は {port, 0} を引くので ([vrf.md](vrf.md#ingress-facet))、フレームは AC {port, 0} の VRF に入り、その AC が無く default-deny が無効なら vrf 0 に入ります。その port の VLAN 付きの AC、L2 headend の circuit、service proxy の戻りには一致しません。802.1ad の offload では、QinQ のフレームが内側の tag で分類されます。generic mode では tag はフレームの外に残ったままなので、program がフレームを送り出すと (XDP_TX、redirect)、program が何を組み立てたかに関わらず kernel が tag を付け直すことがあります。
+
+vinberod は attach する device ごとに offload を次のように扱います。
+
+- XDP と TCX の link を載せる前に、2 つの feature を ethtool netlink で読みます。有効で、device が変更を許すものを無効にし、log に出し、要求の結果に関わらず読み直します (kernel が変更した後に要求が失敗することがあります)。両方を同時に有効にできない driver (ice) は、802.1Q の feature が無効になると、求められている 802.1ad の feature を有効にするので、vinberod はそれも無効にします。graceful restart で program を差し替えられず device を attach し直すときも、新しい XDP の link の前に同じことをします。その後 attach に失敗したら有効に戻します。device に別の XDP の program が載っていても同じです (失敗した attach は自身の XDP の link を残しません)。無効にしたものは、device が data plane から外れるときに有効に戻します。外れるのは `DeviceDetach`、graceful restart でない daemon の停止、graceful restart で attach し直せなかった device、次の起動で attach しなくなった device です。有効に戻すときは、`ethtool -K` と同じく device が求める設定を書きます。operator が先に無効にしていた feature は無効のままです
+- feature を変更できない device (有効のまま固定) と、変更に失敗した device (権限が無い、driver が拒否した) は、これまでどおり attach します。今転送している port は転送を続けます。vinberod は上の結果を述べた warning を出します
+- offload を無効にすると driver の設定が変わります。多くの driver は register の書き込みか firmware の command で反映します (ixgbe、i40e、ice、mlx5、igb、igc、nfp)。ring を作り直す driver や device を reset する driver もあり (bnxt_en、mlx4、e1000e)、その間 port は転送を止めます。attach のときと detach のときの両方です。XDP を attach しただけで offload を無効にする driver はありません
+- device watch は、attach 中の NIC の link 更新のたびに (`ethtool -K eth1 rxvlan on` のような feature の変更でも届きます) と定期の sweep で feature を読み直し、有効に戻されたものを無効にして warning を出します。offload が有効のまま変えられない device の warning は繰り返しません
+- vinberod は無効にしたものを ifindex ごとに、kernel の boot ID と一緒に `<state_path>.rx-vlan-offload` に記録します。lock file と同じく state file ごとの file です。記録は変更の前に書き、feature が有効に戻るか、device が消えるか、要求の後も device の feature が有効なままになるまで消さないので、crash でも要求の失敗でも失われません。要求は device が求める設定を書き、driver が反映に失敗しても kernel はその設定を残します。有効なままの feature について vinberod は求める設定を有効に戻すので、後の device の feature の更新が記録の無いまま無効にすることはなく、次に見るときに driver へもう一度要求します。記録を書けない変更はしません。その device は offload が有効のまま (`on`)、上の warning と一緒に attach します。読めない記録の file は次に見るときに読み直し、それまで上書きしません。読めるまで vinberod は offload を変更しません。kernel の boot ID を読めないときも変更しません。中身が記録でない file は warning を出して捨てます。graceful restart では daemon が止まっても device は attach したまま残り、offload も無効のまま残ります。次の process はこの記録を読み、後の detach で offload を有効に戻します。crash の後は、次の起動が attach し直さない device の offload を有効に戻します。起動がそれらを attach する前に失敗したときは、その停止が有効に戻します。XDP の program がまだ載っている device (detach に失敗した link) の offload は無効のままにし、lookup や要求に失敗した復元も記録に残します。どちらも device watch の sweep がやり直し、理由が変わったときだけ log に出します。記録は device を ifindex で指すので、attach 中に改名された NIC (改名で data plane から外れます) も offload が有効に戻ります。記録には daemon の network namespace と、driver が与えていれば NIC の永続 MAC address も持たせます。その ifindex を今 software の device か別の NIC が持っている記録と、別の network namespace で作った記録は、消すだけです。別の boot の記録は捨てます。reboot の後、driver は自身の既定値で始まるためです
+- software の device (veth、bond、team、vlan、macvlan など link kind を持つ device) は変更せず、log も出しません。その device 自身の feature は tag を外しません。tag がフレームの外にあるのは、フレームを渡す側の device がそこに置いたときです。`tx-vlan-hw-insert` が有効な (既定値) veth の peer や、自身の offload を持つ bond の port がそうです。vinberod はどちらも変更しません。peer が tag 付きのフレームを送る veth では、peer の `tx-vlan-hw-insert` (と `tx-vlan-stag-hw-insert`) を無効にします
+- feature を持たない device (virtio_net、ena、gve など) には何もせず、log も出しません
+
+`vinbero device list` の `RX_VLAN_OFFLOAD` 列 (`Device` の `rx_vlan_offload`) に、attach のとき、または device watch が最後に見たときの状態を出します。
+
+| 値 | 意味 |
+|---|---|
+| `off` | device は tag をフレームに残します |
+| `turned-off` | vinberod が offload を無効にし、detach で有効に戻します |
+| `on` | offload が有効で、vinberod は無効にできませんでした。tag 付きのフレームは tag の無い状態で XDP に届きます |
+| `software` | software の device です。フレームを渡す側の device で決まります |
+| `unknown` | feature を読めませんでした。変更の直後に読めなかったときもこれです (理由は warning に出ます)。そのとき無効にした feature は記録に残ります |
 
 ## bridge member の実行時追加
 
@@ -97,7 +123,7 @@ xdp モードの BUM ([bum_mode.md](bum_mode.md)) の devmap と `bum_tx_map` �
 
 ## 排他
 
-attach の表は `pkg/vinbero` が mutex 1 つで守ります。attach / detach / list / 起動時の再 attach と終了時の一括 detach はこの mutex の下で行い、state file への書き込みもその中で行います。そのため同じ interface への attach と detach が並行しても、kernel と state の順序は入れ替わりません。`DeviceService` の handler は lock を持ちません。
+attach の表は `pkg/vinbero` が mutex 1 つで守ります。attach / detach / list / 起動時の再 attach と終了時の一括 detach はこの mutex の下で行い、memory 上の state の変更もその中で行います。実行時の attach と detach は mutex を放してから state file の書き込みを待つので、その間の attach と detach は 1 回の書き込みにまとまります (attach されていない device の detach のやり直しは mutex の下で書きます)。そのため同じ interface への attach と detach が並行しても、kernel と state の順序は入れ替わりません。`DeviceService` の handler は lock を持ちません。
 
 ## 関連ドキュメント
 

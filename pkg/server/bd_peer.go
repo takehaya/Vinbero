@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math"
+	"slices"
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -29,37 +31,13 @@ func (s *BdPeerServer) BdPeerCreate(
 	}
 
 	for _, peer := range req.Msg.Peers {
-		entry, err := bdPeerEntry(peer)
-		if err != nil {
+		if err := s.createPeer(peer); err != nil {
 			resp.Errors = append(resp.Errors, &v1.OperationError{
 				TriggerPrefix: fmt.Sprintf("bd_%d", peer.BdId),
 				Reason:        err.Error(),
 			})
 			continue
 		}
-		bdID := entry.BdId
-
-		esi, err := bpf.ParseValidESI(peer.Esi)
-		if err != nil {
-			resp.Errors = append(resp.Errors, &v1.OperationError{
-				TriggerPrefix: fmt.Sprintf("bd_%d", peer.BdId),
-				Reason:        err.Error(),
-			})
-			continue
-		}
-
-		// Operator-created peers carry no advertising-PE source, so key the
-		// reverse map on the entry's own SrcAddr (preserving prior behavior).
-		// Probe-and-create runs under one critical section so a concurrent
-		// writer cannot land on the same index and be silently overwritten.
-		if _, err := s.mapOps.CreateBdPeerAtFreeIndex(bdID, entry, esi, entry.SrcAddr, true); err != nil {
-			resp.Errors = append(resp.Errors, &v1.OperationError{
-				TriggerPrefix: fmt.Sprintf("bd_%d", peer.BdId),
-				Reason:        err.Error(),
-			})
-			continue
-		}
-
 		resp.Created = append(resp.Created, peer)
 	}
 
@@ -139,11 +117,19 @@ func (s *BdPeerServer) BdPeerList(
 		Peers: make([]*v1.BdPeer, 0, len(entries)),
 	}
 
-	esiByPeer, err := s.mapOps.ListBdPeerEsi()
+	remotes, err := s.mapOps.ListBdPeerRemotes()
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	// The ESI is kept per slot: the reverse entry of a source holds the
+	// ESI of the peer written last with it, and a BGP peer's is keyed on
+	// the remote PE, not on the peer's own source.
+	exts, err := s.mapOps.ListBdPeerL2Ext()
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 
+	var noESI [bpf.ESILen]byte
 	for key, entry := range entries {
 		if req.Msg.BdId != 0 && uint32(key.BdId) != req.Msg.BdId {
 			continue
@@ -154,13 +140,46 @@ func (s *BdPeerServer) BdPeerList(
 			Segments: bpf.FormatSegments(entry.Segments, entry.NumSegments),
 			Mode:     v1.Srv6HeadendBehavior(entry.Mode),
 		}
-		if esi, ok := esiByPeer[bpf.BdPeerEsiKey{BdId: key.BdId, SrcAddr: entry.SrcAddr}]; ok {
-			peer.Esi = bpf.FormatESI(esi)
+		if srcs := remotes[key]; len(srcs) > 0 {
+			peer.RemoteSrcAddr = bpf.FormatIPv6(slices.MinFunc(srcs, func(a, b [bpf.IPv6AddrLen]byte) int { return bytes.Compare(a[:], b[:]) }))
+		}
+		if ext, ok := exts[key]; ok && ext.Esi != noESI {
+			peer.Esi = bpf.FormatESI(ext.Esi)
 		}
 		resp.Peers = append(resp.Peers, peer)
 	}
 
 	return connect.NewResponse(resp), nil
+}
+
+// createPeer installs one operator peer. The reverse entry, which End.DT2
+// looks the outer source of a received frame up in to learn its inner
+// source MAC and to apply the peer's ESI, is keyed on the peer's
+// remote_src_addr: the source the peer encapsulates with. Without one it is
+// keyed on src_addr, as before the field existed.
+func (s *BdPeerServer) createPeer(peer *v1.BdPeer) error {
+	entry, err := bdPeerEntry(peer)
+	if err != nil {
+		return err
+	}
+	esi, err := bpf.ParseValidESI(peer.Esi)
+	if err != nil {
+		return err
+	}
+	remoteSrc, err := parseSRv6Addr("remote_src_addr", peer.RemoteSrcAddr)
+	if err != nil {
+		return err
+	}
+	if remoteSrc == ([bpf.IPv6AddrLen]byte{}) {
+		remoteSrc = entry.SrcAddr
+	}
+	// Probe-and-create runs under one critical section so a concurrent
+	// writer cannot land on the same index and be silently overwritten. A
+	// peer the operator already created with the same entry and ESI keeps
+	// its slot: a repeated create succeeds without taking another one,
+	// which would send each BUM frame to the peer once more.
+	_, _, err = s.mapOps.CreateOperatorBdPeer(entry.BdId, entry, esi, remoteSrc)
+	return err
 }
 
 // bdPeerFreedReplay is the hook the map operations call when a bridge

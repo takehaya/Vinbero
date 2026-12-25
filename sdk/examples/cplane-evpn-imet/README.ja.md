@@ -10,6 +10,10 @@ RT3 の originator address は MP_REACH の next hop ではありません。
 reflect された同等の path は 1 つにまとまります。
 異なる IMET の候補は曖昧なまま残り、MAC を出力しません。
 1 つの MAC について RT2 の出力が衝突すると、そのすべてを省きます。
+1 つのリモートの PE の RT2 の出力で SID が異なるときは、controller が最後に作った集合 (適用したもの、または `observe_only` の preview) でその PE が持っていた SID の出力を残し、ほかの出力は SID がそろうまで省きます。
+そのため、PE が新しい End.DT2U の SID で RT2 を 1 つずつ送り直す間、まだ送り直していない MAC は古い SID の entry を保ち、送り直した MAC は entry を持たず、最後の RT2 ですべてが新しい SID に移ります。
+SID が異なる出力のなかに適用済みの SID がないリモートの PE には、MAC を出力しません。
+適用済みの SID は controller の instance が覚えているもので、再起動や reload の後の新しい instance は何も覚えていません。
 
 既存の builder の制約により、この例は ESI が 0 で Ethernet Tag が 0 の場合に限られます。
 SID も、RT2 では End.DT2U、RT3 では End.DT2M に限られます。

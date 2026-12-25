@@ -21,6 +21,9 @@ import (
 type VrfExporter interface {
 	AddVRF(b vrfbgp.Binding) error
 	RemoveVRF(vrfName string)
+	// AdvertisedIfindex is the ifindex of the VRF device the exporter's
+	// state for vrfName names, 0 when it has none.
+	AdvertisedIfindex(vrfName string) uint32
 }
 
 // MupBindingReconciler is the runtime hook a binding mutation drives for the
@@ -46,13 +49,6 @@ type VrfBgpServer struct {
 	exporter VrfExporter          // L3VPN auto-advertise hook; nil when off
 	evpn     *EvpnCoordinator     // EVPN BD lifecycle (binding axis); nil when off
 	mupSrc   MupBindingReconciler // MUP binding-state reconcile hook; nil when BGP off
-	// evpnReplay re-applies the EVPN loc-rib through the applier
-	// (apply.Applier.ReplayEVPN over bgp.RouteLister); nil when BGP is off.
-	// commitBinding fires it when a binding's EVPN import surface widens, so
-	// routes dropped fail-closed before the binding could match are rescued.
-	// Failures are logged inside the hook (best-effort: the next peer event
-	// re-delivers anyway).
-	evpnReplay func()
 	// mu serializes a bind/unbind's manager + exporter mutations per call so two
 	// concurrent same-VRF RPCs cannot interleave (the manager Bind/Unbind and the
 	// exporter AddVRF/RemoveVRF are separate registries; the exporter's own opMu
@@ -84,11 +80,11 @@ func (s *VrfBgpServer) SetVrfRefCheck(check func(name string, id uint32) error) 
 
 // NewVrfBgpServer wires the handler. mu is the mutation mutex, shared with
 // VrfServer; nil allocates a private one (tests without a VrfServer).
-func NewVrfBgpServer(mgr *vrfbgp.Manager, exporter VrfExporter, evpn *EvpnCoordinator, mupSrc MupBindingReconciler, evpnReplay func(), mu *sync.Mutex) *VrfBgpServer {
+func NewVrfBgpServer(mgr *vrfbgp.Manager, exporter VrfExporter, evpn *EvpnCoordinator, mupSrc MupBindingReconciler, mu *sync.Mutex) *VrfBgpServer {
 	if mu == nil {
 		mu = &sync.Mutex{}
 	}
-	return &VrfBgpServer{mgr: mgr, exporter: exporter, evpn: evpn, mupSrc: mupSrc, evpnReplay: evpnReplay, mu: mu}
+	return &VrfBgpServer{mgr: mgr, exporter: exporter, evpn: evpn, mupSrc: mupSrc, mu: mu}
 }
 
 // SetCplaneManager installs the plugin manager whose advertisements follow
@@ -265,11 +261,10 @@ func (s *VrfBgpServer) notifyEVPNBindingCommit(prev, updated vrfbgp.Binding, exi
 		// or locators take effect immediately.
 		s.evpn.SyncIRBForL3VRF(updated.VRFName)
 	}
-	if s.evpnReplay != nil && hasNewImportRT(prev, updated, bgp.FamilyEVPN) {
-		if v, ok := s.mgr.VRF().Get(updated.VRFName); ok && v.Bridge != nil {
-			s.evpnReplay()
-		}
-	}
+	// A new EVPN import RT changes the import filter, also for an RT another
+	// VRF imports already, so the binding manager's import-filter hook asks
+	// the replayer for the EVPN replay that rescues the routes received
+	// before (vpnImportFilterHook).
 }
 
 func (s *VrfBgpServer) notifyMUPBindingCommit(prev, updated vrfbgp.Binding, existed bool) {
@@ -370,8 +365,8 @@ func (s *VrfBgpServer) dropRefusedVRF(v vrf.VRF) {
 
 // applyBinding hands updated to the exporter, saves it, hands it to the EVPN
 // coordinator and binds it, undoing the earlier steps when a later one fails.
-// What EVPN auto-advertise would refuse is checked first, so it does not
-// cost the VRF the routes it advertises now. EVPN comes after the save: its
+// What Bind and EVPN auto-advertise would refuse is checked first, so it does
+// not cost the VRF the routes it advertises now. EVPN comes after the save: its
 // failures leave the bridge domain as it was, so neither a state file that
 // cannot be written nor a refused enable touches the RT2s and RT3.
 //
@@ -382,6 +377,12 @@ func (s *VrfBgpServer) dropRefusedVRF(v vrf.VRF) {
 // binding without them is left to notifyBindingCommit, which disables the
 // bridge domain once the binding is committed.
 func (s *VrfBgpServer) applyBinding(updated, prev vrfbgp.Binding, existed bool) error {
+	// What Bind refuses in the binding itself is refused before the
+	// exporter, which withdraws the VRF's routes and deletes its SIDs for a
+	// binding without redistribute.
+	if err := s.mgr.Check(updated); err != nil {
+		return err
+	}
 	evpn := s.evpn != nil && len(updated.ExportRTsForFamily(bgp.FamilyEVPN)) > 0
 	if evpn {
 		if err := s.evpn.Check(updated); err != nil {
@@ -442,24 +443,6 @@ func commitCode(err error) connect.Code {
 		return connect.CodeInternal
 	}
 	return connect.CodeInvalidArgument
-}
-
-// hasNewImportRT reports whether updated declares an import-direction RT
-// under fam that prev did not: the import surface widened, so previously
-// unmatched routes may now match. A removed RT does not count -- shrinking
-// rescues nothing. A brand-new binding (prev is the zero Binding) counts
-// whenever updated imports anything.
-func hasNewImportRT(prev, updated vrfbgp.Binding, fam bgp.Family) bool {
-	had := make(map[string]struct{})
-	for _, rt := range importRTsForFamily(prev, fam) {
-		had[rt] = struct{}{}
-	}
-	for _, rt := range importRTsForFamily(updated, fam) {
-		if _, ok := had[rt]; !ok {
-			return true
-		}
-	}
-	return false
 }
 
 // importRTsForFamily returns the import-direction route targets a binding
