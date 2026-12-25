@@ -81,6 +81,14 @@ type groupReplace struct {
 	sources []uint64
 	v4, v6  []HeadendDesired
 	gen     uint64
+	// keep is outputs the group holds now and keeps as they are, though
+	// v4 and v6 do not name them: the entries a refused group of the same
+	// declaration claims from it (shrinkRemovalsLocked).
+	keep map[headendOutput]bool
+	// shrinks marks a group that only gives up outputs (a removal that
+	// keeps some), nothing else of it changing: its sources and stamp
+	// stay, and so do the tracker's index and the group's condemnations.
+	shrinks bool
 }
 
 // groupTxn is a declaration checked against the store and not yet applied.
@@ -91,6 +99,8 @@ type groupTxn struct {
 	// claimed is every output a replaced group names, by group.
 	claimed map[headendOutput]string
 	changes []headend.Change
+	// shrinks is the replaced groups that only give up outputs.
+	shrinks map[string]bool
 }
 
 // begin checks a declaration replacing the given groups and works out the
@@ -109,6 +119,12 @@ func (s *groupStore) begin(replaces []groupReplace) (*groupTxn, error) {
 			return nil, err
 		}
 		t.next[g.key] = next
+		if g.shrinks && next != nil {
+			if t.shrinks == nil {
+				t.shrinks = map[string]bool{}
+			}
+			t.shrinks[g.key] = true
+		}
 	}
 	t.changes = t.diff()
 	return t, nil
@@ -129,6 +145,9 @@ func (t *groupTxn) build(g groupReplace) (*outputGroup, error) {
 				return nil, err
 			}
 		}
+	}
+	if err := t.keep(out, g); err != nil {
+		return nil, err
 	}
 	if len(out.headends) == 0 {
 		return nil, nil
@@ -165,6 +184,31 @@ func (t *groupTxn) add(out *outputGroup, key string, af AddressFamily, d Headend
 	}
 	t.claimed[o] = key
 	out.headends[o] = *d.Entry
+	return nil
+}
+
+// keep adds the outputs g keeps as they are and does not name, at the
+// value the store holds. Each must be g's now.
+func (t *groupTxn) keep(out *outputGroup, g groupReplace) error {
+	held := t.store.groups[g.key]
+	for o := range g.keep {
+		if _, named := out.headends[o]; named {
+			continue
+		}
+		var e bpf.HeadendEntry
+		ok := held != nil && t.store.byOutput[o] == g.key
+		if ok {
+			e, ok = held.headends[o]
+		}
+		if !ok {
+			return fmt.Errorf("headend %s %s to keep is not held by group %q", o.af, o.id, g.key)
+		}
+		if other, claimed := t.claimed[o]; claimed {
+			return fmt.Errorf("headend %s %s declared by groups %q and %q", o.af, o.id, other, g.key)
+		}
+		t.claimed[o] = g.key
+		out.headends[o] = e
+	}
 	return nil
 }
 
@@ -232,10 +276,19 @@ func (t *groupTxn) commit(stamp headend.Stamp) {
 					delete(s.byOutput, o)
 				}
 			}
-			s.sources.name(key, old, false)
+			if !t.shrinks[key] {
+				s.sources.name(key, old, false)
+			}
 		}
 	}
 	for key, next := range t.next {
+		if t.shrinks[key] {
+			s.groups[key] = next
+			for o := range next.headends {
+				s.byOutput[o] = key
+			}
+			continue
+		}
 		s.install(key, next)
 	}
 	s.stamp = stamp

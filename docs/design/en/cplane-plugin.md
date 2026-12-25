@@ -486,6 +486,14 @@ before publication and during a replay, it is applied at publication. Groups ref
 and groups refused by the reconciler (another owner's key, quota and so on) are kept and
 retried before the next event, while the other groups in the same declaration are applied.
 Groups that hand entries to each other (such as swapping two groups) are applied together.
+When the removal of a group a replay did not declare is refused together with such a group,
+the host shrinks the group to the entries the others name, and its other entries go. The
+removal stays due and is retried. The shrunk group keeps its sources and the point at which it
+was recorded, so it still goes as usual when a source is withdrawn. A declared group is never
+applied in part of what it declared: a group that hands an entry to a refused group stays as it
+was. After an apply that failed once it had begun to change the map, the host does not shrink:
+the shrinking apply would be a full one, removing what the failed apply wrote, which the retry
+would write again.
 When the groups of one apply are refused together and then applied apart, the host first
 brings the reconciler's record of the plugin up to date, with one full apply if the record
 had expired or been discarded, so that the reconciler checks each group's own entries and not

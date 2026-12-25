@@ -58,6 +58,9 @@ type groupDeclared struct {
 	v4, v6       []declaredHeadend
 	removal      bool
 	gen          uint64
+	// keep is, for a removal, the outputs the group holds now and keeps
+	// as they are (shrinkRemovalsLocked).
+	keep map[headendOutput]bool
 }
 
 // mergeGroupsLocked adds a committed GROUPS transaction to what is pending,
@@ -301,7 +304,8 @@ func (p *PluginOps) groupsLiveLocked() bool {
 // left out. The rest are applied together. If the reconciler refuses that,
 // they are applied again in components -- groups that hand entries to each
 // other stay together -- so one refused group (another owner's key, the
-// quota) does not hold back the others.
+// quota) does not hold back the others. In a component that fails, a
+// removal keeps only what the others take from it (shrinkRemovalsLocked).
 func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sweep, sweepRestored bool, declared map[string]bool) (map[string]error, error, bool) {
 	failed := map[string]error{}
 	items := make([]groupDeclared, 0, len(decl))
@@ -349,6 +353,7 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 			continue
 		}
 		wrote = wrote || headend.ChangedMaps(err)
+		wrote = p.shrinkRemovalsLocked(components[i]) || wrote
 		for _, g := range components[i] {
 			if g.removal {
 				sweepErrs = append(sweepErrs, fmt.Errorf("remove group %q the replay did not declare: %w", g.key, err))
@@ -441,8 +446,7 @@ func (p *PluginOps) groupComponents(items []groupDeclared) [][]groupDeclared {
 	}
 	for i := range items {
 		for o := range names[i] {
-			holder, held := p.groups.byOutput[o]
-			if j, in := index[holder]; held && in && j != i && !names[j][o] {
+			if j, ok := p.takesFrom(index, names, i, o); ok {
 				parent[find(i)] = find(j)
 			}
 		}
@@ -461,6 +465,63 @@ func (p *PluginOps) groupComponents(items []groupDeclared) [][]groupDeclared {
 		out = append(out, byRoot[r])
 	}
 	return out
+}
+
+// takesFrom reports the item that holds o now and gives it up, when item
+// i names o: names is each item's outputs, index each item's position by
+// key.
+func (p *PluginOps) takesFrom(index map[string]int, names []map[headendOutput]bool, i int, o headendOutput) (int, bool) {
+	holder, held := p.groups.byOutput[o]
+	j, in := index[holder]
+	return j, held && in && j != i && !names[j][o]
+}
+
+// shrinkRemovalsLocked applies, after the groups of set failed together,
+// each removal in it on its own, keeping as they are only the entries the
+// other groups of set name: they take them when they are applied. So a
+// group refused for its own reason (another owner's key, the quota) does
+// not keep forwarding the entries of a group no declaration names any
+// more. The removal stays due, and the declared groups are left as they
+// are, so a group is never applied in part of what it declared. Not while
+// the store is unsure of the maps: its apply would be a full one, which
+// removes what the failed apply wrote for the declared groups, and their
+// retry would write it again each time. It reports whether an apply failed
+// after it began to change the maps. The caller holds applyMu.
+func (p *PluginOps) shrinkRemovalsLocked(set []groupDeclared) bool {
+	if len(set) < 2 || p.groups.unsure {
+		return false
+	}
+	index := make(map[string]int, len(set))
+	names := make([]map[headendOutput]bool, len(set))
+	for i, g := range set {
+		index[g.key] = i
+		names[i] = groupOutputs(g)
+	}
+	given := make([]map[headendOutput]bool, len(set))
+	for i := range set {
+		for o := range names[i] {
+			j, ok := p.takesFrom(index, names, i, o)
+			if !ok || !set[j].removal {
+				continue
+			}
+			if given[j] == nil {
+				given[j] = map[headendOutput]bool{}
+			}
+			given[j][o] = true
+		}
+	}
+	changed := false
+	for j, g := range set {
+		if !g.removal || len(given[j]) == 0 {
+			continue
+		}
+		g.keep = given[j]
+		if err := p.applyHeadendGroups([]groupDeclared{g}); err != nil {
+			changed = changed || headend.ChangedMaps(err)
+			p.logger.Debug("a group to remove could not be shrunk to the entries a refused group takes from it", zap.String("group", g.key), zap.Error(err))
+		}
+	}
+	return changed
 }
 
 // groupOutputs is the entries g names, by their stored key. An entry whose
@@ -520,7 +581,12 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 				}
 			}
 		}
-		replaces[i] = groupReplace{key: g.key, context: g.context, sources: g.sources, gen: g.gen, v4: resolved[2*i], v6: resolved[2*i+1]}
+		replaces[i] = groupReplace{key: g.key, context: g.context, sources: g.sources, gen: g.gen, v4: resolved[2*i], v6: resolved[2*i+1], keep: g.keep}
+		if old := p.groups.groups[g.key]; g.removal && len(g.keep) > 0 && old != nil {
+			// A removal that keeps some outputs is the group as it is,
+			// with fewer of them.
+			replaces[i].context, replaces[i].sources, replaces[i].gen, replaces[i].shrinks = old.context, old.sources, old.gen, true
+		}
 	}
 	txn, err := p.groups.begin(replaces)
 	if err != nil {

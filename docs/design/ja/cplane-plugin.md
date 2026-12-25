@@ -471,7 +471,14 @@ host は、まだ適用していない group の宣言を key ごとに 1 つ持
 ときに適用し、公開前と replay の間は公開のときに適用します。検査で拒否した
 group と reconciler が拒否した group (他 owner の key、quota など) は残して
 次の event の前に再試行し、同じ宣言のほかの group は適用します。entry を互いに
-渡し合う group (2 つの group の入れ替えなど) は一緒に適用します。1 回の apply の
+渡し合う group (2 つの group の入れ替えなど) は一緒に適用します。replay で宣言
+されなかった group の削除が、拒否された group と一緒になったときは、ほかの group が
+求める entry だけを残してその group を縮め、それ以外の entry を消します。削除は
+済んでいないものとして再試行します。縮めた group の source と記録の時点は元のままなので、
+source が取り下げられれば普段どおり消えます。宣言した group は、宣言の一部だけを
+適用することはしません。拒否された group に entry を渡す group は、そのまま残します。
+map を変え始めた後に失敗した apply の後は、縮めません。縮める apply が全量 apply に
+なり、失敗した apply が書いた entry を消して、再試行がまた書くためです。1 回の apply の
 group がまとめて拒否されて分けて適用し直すときは、先に reconciler の記録を最新に
 します。記録の期限が切れていたか捨てていたときは、全量 apply を 1 回します。これで
 group ごとに reconciler が確かめるのは、plugin の全集合ではなくその group の entry になります。
