@@ -146,6 +146,13 @@ bridgeは `VrfService/VrfBridgeAttach` APIで、VRF オブジェクトの L2 fac
 
 bridge domain の bridge は L2 専用です。IP アドレスも gateway も持たせないでください。bridge device には host の IP 入力経路があり、bridge の port に入った機器 (CNI L2 の pod など) が bridge の MAC 宛にフレームを送ると host stack に届きます。forwarding が有効だと、別 PE の SID 宛や node のアドレス宛のフレームが underlay へ出たり local 配送されたりして、tenant の分離が崩れます。これは「VRF device に enslave されていない AC」の一例です ([vrf.md](vrf.md#local-sid-と-ac))。bridge を tenant の VRF device に enslave しない構成では、bridge device の IP 入力を両 family とも塞いでください (`disable_ipv6`、`ipv4.*.forwarding=0`、`rp_filter=1`、`arp_ignore=8` など)。sysctl だけでは、送信元 0.0.0.0 の broadcast と、予約 group address (`01:80:c2:00:00:0X`) 宛のフレームが残ります。bridge の tc ingress ですべて drop し、port の `group_fwd_mask` を 0xfffd にすると、どちらも止まります。CNI L2 mode はこれを pod の attach 時に自動で設定し、CHECK で検証します。設定の一覧と理由は [cni.md](cni.md#bridge-に-l3-の役割を持たせない-host-stack-の分離) を参照してください。
 
+### data plane が扱えない構成
+
+vinberod は次の 2 つの構成を受け付けますが、data plane はこれらを扱えません。回線 (`HeadendL2Create`) や bridge の member (`VrfBridgeAttach`、`VrfBridgeMemberAdd`) がこの構成を作ったときと、起動時に見つけたものごとに、警告を log に出します。どちらも一部は動くので、拒否はしません。
+
+- **1 つの BD で、同じ port の AC が異なる Ethernet Segment にある**構成。segment にある AC とない AC が混ざる場合も同じです (`HeadendL2Create` の `esi`)。flood のコピーは、port のどの AC 宛てでも届いたフレームのまま port から出るので、split horizon と DF filter は AC ごとに判定できません。remote PE からの BUM フレームは、1 つの segment の判定で、その port のすべての AC に出るか、どれにも出ないかのどちらかになります。そのため、multi-homing の CE に同じフレームが 2 つ届いたり、同じ port の別の AC の先の host には届かなかったりします。segment ごとに AC を別の port に置いてください。警告は `the ACs of one port in a bridge domain are on different Ethernet Segments` で始まります。
+- **AC の VLAN device を bridge の member にする**構成。たとえば AC `{eth0, 100}` に対して `eth0.100` を bridge に入れる場合です。remote PE から届いて decap したフレームは AC の tag 100 を持ったままなので、`eth0.100` から出るときに 2 つ目の tag が付きます。bridge が flood する BUM フレーム (tc の BUM モードではすべて) と、bridge が学習した FDB エントリが `eth0.100` を指している間の既知 unicast がこれに当たります。その port の先の host は、ARP など remote PE からの broadcast を受け取れません。port そのもの (`eth0`) を bridge の member にしてください。警告は `the VLAN device of an L2 headend circuit is a bridge port` で始まります。
+
 ## MAC学習の仕組み
 
 ### ローカル学習で顧客ポートのMACを記録する

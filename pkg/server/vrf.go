@@ -120,7 +120,11 @@ type VrfServer struct {
 	// failure). Nil skips the pre-check.
 	attached func(name string) (uint32, bool)
 	l2Ports  func() ([]uint32, error)
-	logger   *zap.Logger
+	// bridgeMembers is told the ports just made members of a bridge, to
+	// warn about the setups the data plane cannot serve
+	// (vinbero.L2Circuits.CheckBridgeMembers); nil checks nothing.
+	bridgeMembers func(bridge string, members []string)
+	logger        *zap.Logger
 	// mu serializes the mutation handlers' mutate+reconcile(+rollback)
 	// sequence and the device / bridge create+delete flows. SetIngressVrf /
 	// SetIngressPolicy replace the maps with a snapshot-then-rollback strategy
@@ -204,6 +208,12 @@ func (s *VrfServer) SetIRBNeighborSyncer(n IRBNeighborSyncer) {
 // interfaces by ifindex.
 func (s *VrfServer) SetDeviceAttached(fn func(name string) (uint32, bool)) {
 	s.attached = fn
+}
+
+// SetBridgeMemberCheck installs the check that VrfBridgeAttach and
+// VrfBridgeMemberAdd run on the members they enslave.
+func (s *VrfServer) SetBridgeMemberCheck(fn func(bridge string, members []string)) {
+	s.bridgeMembers = fn
 }
 
 // SetL2CircuitPorts installs the lister of the ports that carry an L2
@@ -682,6 +692,7 @@ func (s *VrfServer) VrfBridgeAttach(
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	s.fdb.RegisterBridge(int(attached.Bridge.Ifindex), bdID)
+	s.checkBridgeMembers(attached.Bridge.Name, attached.Bridge.Members)
 	// EVPN facet side: enable only when the binding actually advertises EVPN
 	// (export RTs present) -- an ungated enable could push RT3 with an empty
 	// RT list; this aligns with commitBinding. The coordinator resolves the
@@ -705,6 +716,13 @@ func (s *VrfServer) VrfBridgeAttach(
 		return nil, connect.NewError(connect.CodeInternal, notSaved("bridge attached", err))
 	}
 	return connect.NewResponse(&v1.VrfBridgeAttachResponse{Vrf: vrfToProto(attached)}), nil
+}
+
+// checkBridgeMembers runs the bridge member check, if one is installed.
+func (s *VrfServer) checkBridgeMembers(bridge string, members []string) {
+	if s.bridgeMembers != nil {
+		s.bridgeMembers(bridge, members)
+	}
 }
 
 // VrfBridgeDetach removes the L2 facet: it deletes the kernel bridge (refusing
@@ -816,6 +834,9 @@ func (s *VrfServer) VrfBridgeMemberAdd(
 	v, err := s.changeBridgeMember(req.Msg.GetVrfName(), req.Msg.GetInterfaceName(), true)
 	if err != nil {
 		return nil, err
+	}
+	if v.Bridge != nil {
+		s.checkBridgeMembers(v.Bridge.Name, []string{req.Msg.GetInterfaceName()})
 	}
 	return connect.NewResponse(&v1.VrfBridgeMemberAddResponse{Vrf: vrfToProto(v)}), nil
 }
