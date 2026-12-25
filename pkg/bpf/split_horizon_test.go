@@ -15,6 +15,7 @@ import (
 func TestXDPProgEndDT2MSplitHorizonRX(t *testing.T) {
 	esiA, _ := ParseESI("aa:aa:aa:aa:aa:aa:aa:aa:aa:01") // local ES
 	esiB, _ := ParseESI("bb:bb:bb:bb:bb:bb:bb:bb:bb:01") // remote-only ES
+	esiC, _ := ParseESI("cc:cc:cc:cc:cc:cc:cc:cc:cc:01") // another local ES, no port of the BD on it
 
 	tests := []struct {
 		name         string
@@ -26,6 +27,9 @@ func TestXDPProgEndDT2MSplitHorizonRX(t *testing.T) {
 		{"different ES → forward (PASS: no bridge)", esiB, esiA, XDP_PASS},
 		{"peer single-homing (zero ESI) → forward", [ESILen]byte{}, esiA, XDP_PASS},
 		{"no port of the BD on the ES → forward", esiA, [ESILen]byte{}, XDP_PASS},
+		// The reverse entry holds one ESI per PE: the peer may share the
+		// BD's segment too.
+		{"peer on another local ES → drop", esiC, esiA, XDP_DROP},
 	}
 
 	for _, tc := range tests {
@@ -37,8 +41,10 @@ func TestXDPProgEndDT2MSplitHorizonRX(t *testing.T) {
 			h.createSidFunctionWithBD(triggerSID, actionEndDT2M, bdID)
 
 			// Register local ES
-			if err := h.mapOps.CreateEsi(esiA, NewEsiEntry(EsiConfig{LocalAttached: true})); err != nil {
-				t.Fatalf("CreateEsi: %v", err)
+			for _, esi := range [][ESILen]byte{esiA, esiC} {
+				if err := h.mapOps.CreateEsi(esi, NewEsiEntry(EsiConfig{LocalAttached: true})); err != nil {
+					t.Fatalf("CreateEsi: %v", err)
+				}
 			}
 
 			// The BD's local port, on the case's ES.

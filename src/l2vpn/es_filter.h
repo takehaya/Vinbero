@@ -82,34 +82,9 @@ struct {
 #define ES_RX_FORWARD       0
 #define ES_RX_SPLIT_HORIZON 1
 #define ES_RX_NON_DF        2
+// bd_es_port_verdict: the device is not a port of the table.
+#define ES_RX_NOT_A_PORT    3
 _Static_assert(ES_RX_SPLIT_HORIZON == 1 && ES_RX_NON_DF == 2, "bd_es_masks reads the verdict as bits");
-
-// What a frame from sender may do to the local ports on segment esi. rv_esi
-// is the ESI of the sender's reverse entry in the frame's BD, or NULL
-// without one. A segment this PE
-// does not attach (es create --local-attached) filters nothing. The sender
-// shares the segment when RT4 says so (esi_peer_map) or when its reverse
-// entry carries the segment's ESI (the RT2s it advertised in the BD, or an
-// operator's peer). Otherwise only the DF forwards; no DF set yet fails
-// open.
-static __always_inline int es_rx_verdict(const __u8 esi[ESI_LEN], const __u8 *rv_esi,
-                                         const __u8 sender[IPV6_ADDR_LEN])
-{
-    struct esi_key ek = {};
-    __builtin_memcpy(ek.esi, esi, ESI_LEN);
-    struct esi_entry *e = bpf_map_lookup_elem(&esi_map, &ek);
-    if (!e || !e->local_attached)
-        return ES_RX_FORWARD;
-    struct esi_peer_key pk = {};
-    __builtin_memcpy(pk.esi, esi, ESI_LEN);
-    __builtin_memcpy(pk.src_addr, sender, IPV6_ADDR_LEN);
-    __u8 *present = bpf_map_lookup_elem(&esi_peer_map, &pk);
-    if ((present && *present) || (rv_esi && esi_equal(rv_esi, esi)))
-        return ES_RX_SPLIT_HORIZON;
-    if (!ipv6_is_zero(e->df_pe_src_addr) && !ipv6_equal(e->df_pe_src_addr, e->local_pe_src_addr))
-        return ES_RX_NON_DF;
-    return ES_RX_FORWARD;
-}
 
 static __always_inline struct bd_peer_reverse_val *es_rx_reverse(__u16 bd_id, const __u8 sender[IPV6_ADDR_LEN])
 {
@@ -118,20 +93,61 @@ static __always_inline struct bd_peer_reverse_val *es_rx_reverse(__u16 bd_id, co
     return bpf_map_lookup_elem(&bd_peer_reverse_map, &rk);
 }
 
+// Whether the sender's reverse entry in BD bd_id names a segment this PE
+// attaches (es_rx_verdict).
+static __always_inline bool es_rx_shares(__u16 bd_id, const __u8 sender[IPV6_ADDR_LEN])
+{
+    struct bd_peer_reverse_val *rv = es_rx_reverse(bd_id, sender);
+    return rv && !esi_is_zero(rv->esi) && esi_is_local_attached(rv->esi);
+}
+
 // The sending PE's address, copied out of the packet: what the global
 // functions below take.
 struct es_sender {
     __u8 addr[IPV6_ADDR_LEN];
 };
 
-// The sender as es_rx_segment_verdict takes it, on the stack: a global
-// function may write through a pointer argument, so it cannot take the
-// reverse entry, which programs may only read.
+// What a frame from sender may do to the local ports on segment esi. The
+// sender shares the segment when RT4 says so (esi_peer_map), for a segment
+// this PE attaches (es create --local-attached), or, whatever the segment,
+// when rv_shares: its reverse entry in the frame's BD names a segment this
+// PE attaches (es_rx_shares). That entry holds one ESI per PE, the lowest of
+// the RT2s it advertised in the BD (or an operator's peer), so it cannot
+// tell which of several shared segments the frame came from. Otherwise on a
+// segment this PE attaches only the DF forwards; no DF set yet fails open.
+// rv_shares < 0: not looked up yet, which is done only when RT4 does not
+// decide (in bd_id).
+static __always_inline int es_rx_verdict(const __u8 esi[ESI_LEN], int rv_shares, __u16 bd_id,
+                                         const __u8 sender[IPV6_ADDR_LEN])
+{
+    struct esi_key ek = {};
+    __builtin_memcpy(ek.esi, esi, ESI_LEN);
+    struct esi_entry *e = bpf_map_lookup_elem(&esi_map, &ek);
+    bool attached = e && e->local_attached;
+    if (attached) {
+        struct esi_peer_key pk = {};
+        __builtin_memcpy(pk.esi, esi, ESI_LEN);
+        __builtin_memcpy(pk.src_addr, sender, IPV6_ADDR_LEN);
+        __u8 *present = bpf_map_lookup_elem(&esi_peer_map, &pk);
+        if (present && *present)
+            return ES_RX_SPLIT_HORIZON;
+    }
+    if (rv_shares < 0)
+        rv_shares = es_rx_shares(bd_id, sender);
+    if (rv_shares)
+        return ES_RX_SPLIT_HORIZON;
+    if (!attached)
+        return ES_RX_FORWARD;
+    if (!ipv6_is_zero(e->df_pe_src_addr) && !ipv6_equal(e->df_pe_src_addr, e->local_pe_src_addr))
+        return ES_RX_NON_DF;
+    return ES_RX_FORWARD;
+}
+
+// The sender as es_rx_segment_verdict takes it, on the stack.
 struct es_from {
     __u8 addr[IPV6_ADDR_LEN];
-    __u8 esi[ESI_LEN];        // the ESI of its reverse entry, when has_esi
-    __u8 has_esi;
-    __u8 _pad[5];
+    __u8 rv_shares;           // es_rx_shares
+    __u8 _pad[7];
 };
 
 // es_rx_verdict of one segment of a table. A global function on purpose: in
@@ -143,7 +159,7 @@ __noinline int es_rx_segment_verdict(const struct bd_es_esi *esi, const struct e
 {
     if (!esi || !from)
         return ES_RX_FORWARD;
-    return es_rx_verdict(esi->esi, from->has_esi ? from->esi : NULL, from->addr);
+    return es_rx_verdict(esi->esi, from->rv_shares, 0, from->addr);
 }
 
 // The segments of table t whose ports a frame from sender must not reach,
@@ -158,11 +174,7 @@ __noinline __u64 bd_es_masks(const struct bd_es_ports *t, __u32 bd_id, const str
         return 0;
     struct es_from from = {};
     __builtin_memcpy(from.addr, sender->addr, IPV6_ADDR_LEN);
-    struct bd_peer_reverse_val *rv = es_rx_reverse((__u16)bd_id, sender->addr);
-    if (rv) {
-        __builtin_memcpy(from.esi, rv->esi, ESI_LEN);
-        from.has_esi = 1;
-    }
+    from.rv_shares = es_rx_shares((__u16)bd_id, sender->addr);
     __u32 n = t->nesis;
     __u32 sh = 0, ndf = 0;
     for (__u32 i = 0; i < BD_ES_MAX_ESIS; i++) {
@@ -190,12 +202,13 @@ static __always_inline bool bd_es_all_left_out(const struct bd_es_ports *t, __u6
 }
 
 // The verdict masks m give the port on device ifindex: ES_RX_FORWARD for a
-// device that is not in t (no AC of the BD) or a port on no segment. A
-// global function, as bd_es_masks.
+// port on no segment, ES_RX_NOT_A_PORT for a device that is not in t (such
+// as a VLAN device on a port that the bridge reports a MAC on). A global
+// function, as bd_es_masks.
 __noinline int bd_es_port_verdict(const struct bd_es_ports *t, __u32 ifindex, __u64 m)
 {
     if (!t)
-        return ES_RX_FORWARD;
+        return ES_RX_NOT_A_PORT;
     __u32 n = t->nports;
     for (__u32 i = 0; i < BD_ES_MAX_PORTS; i++) {
         if (i >= n)
@@ -211,7 +224,7 @@ __noinline int bd_es_port_verdict(const struct bd_es_ports *t, __u32 ifindex, __
             return ES_RX_NON_DF;
         return ES_RX_FORWARD;
     }
-    return ES_RX_FORWARD;
+    return ES_RX_NOT_A_PORT;
 }
 
 #endif // ES_FILTER_H

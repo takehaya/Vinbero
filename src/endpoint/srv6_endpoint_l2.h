@@ -105,6 +105,15 @@ struct dt2m_es {
     struct es_sender sender;
 };
 
+// Whether End.DT2M learns the frame's source MAC as remote. Not from a
+// sender that shares a segment of the BD (split horizon): its frame may
+// come from a host on the segment, which is local here. Such frames were
+// dropped before learning when they left out every port.
+static __always_inline bool dt2m_es_learns(const struct dt2m_es *es)
+{
+    return !es || !es->t || !ES_MASK_SH(es->masks);
+}
+
 // Hand a flood that must leave out some ports of the BD to tc
 // (DECAP_META_KIND_ES_FLOOD), which sends a copy to each other port. The
 // bridge would flood to all of them. Without room for the metadata the
@@ -171,6 +180,10 @@ static __always_inline int fdb_forward_l2(
     if (!dst.is_remote) {
         if (es && es->t) {
             int v = bd_es_port_verdict(es->t, dst.oif, es->masks);
+            // Not a device of the table: its port is not known, so the
+            // frame is flooded to the ports left in, as for a miss.
+            if (v == ES_RX_NOT_A_PORT)
+                return dt2m_es_flood(ctx, bd_id, es);
             if (v == ES_RX_SPLIT_HORIZON)
                 return xdp_drop_ctx(ctx, STATS_SPLIT_HORIZON_RX);
             if (v == ES_RX_NON_DF)
@@ -246,7 +259,7 @@ static __always_inline int end_dt2_srh(
         return XDP_DROP;
 
     // 6. Remote MAC learning
-    if (bd_id != 0) {
+    if (bd_id != 0 && dt2m_es_learns(es)) {
         __u16 peer_idx = find_peer_index_by_src(bd_id, &outer_src);
         if (peer_idx != BD_PEER_INDEX_INVALID)
             fdb_learn_remote_mac(inner_eth, bd_id, peer_idx);
@@ -303,7 +316,7 @@ static __always_inline int end_dt2_nosrh(
         return XDP_DROP;
 
     // 5. Remote MAC learning (if BD configured and peer was resolved)
-    if (bd_id != 0 && peer_idx != BD_PEER_INDEX_INVALID)
+    if (bd_id != 0 && peer_idx != BD_PEER_INDEX_INVALID && dt2m_es_learns(es))
         fdb_learn_remote_mac(inner_eth, bd_id, peer_idx);
 
     // 6. FDB forwarding decision
@@ -369,8 +382,7 @@ static __always_inline int dt2m_bum_filter(
         // The table is being replaced: the first segment's verdict.
     }
 
-    struct bd_peer_reverse_val *rv = es_rx_reverse(bd_id, es->sender.addr);
-    int v = es_rx_verdict(lv->esi, rv ? rv->esi : NULL, es->sender.addr);
+    int v = es_rx_verdict(lv->esi, -1, bd_id, es->sender.addr);
     if (v == ES_RX_SPLIT_HORIZON) {
         STATS_INC(STATS_SPLIT_HORIZON_RX, pkt_len);
         return XDP_DROP;

@@ -28,9 +28,9 @@ type bdAC struct {
 // bdLocalEsi is what deriveBdLocalEsi writes for one BD: the ESI of its AC
 // with the lowest key among those on a segment, and, when other ACs share
 // the BD, its ports by segment. ok is false for a BD with no AC on a
-// segment; table is nil when the BD's ports are all on esi, or when they do
-// not fit in a table (overflow), which leaves the verdict of esi for the
-// whole BD.
+// segment; table is nil when the BD's ports are all on esi, or when the
+// per-port filter cannot take them (overflow, the reason), which leaves the
+// verdict of esi for the whole BD.
 type bdLocalEsi struct {
 	ok       bool
 	esi      [ESILen]byte
@@ -41,9 +41,10 @@ type bdLocalEsi struct {
 // planBdLocalEsi derives a BD's bdLocalEsi from its ACs.
 //
 // A port is a device: a flood copy leaves a device as the frame arrived,
-// whichever of its ACs it is for. A device on a segment through any of its
-// ACs in the BD counts as on the segment of the first such AC, so a copy
-// never reaches it where the segment's verdict leaves it out.
+// with the tag the sending AC gave it. That is the frame the bridge sends
+// only when every AC of the BD has the same VLAN ID (docs/design/ja/
+// bum_mode.md), so a BD whose ACs differ in it keeps one verdict. With one
+// VLAN ID, each AC is a device of its own.
 func planBdLocalEsi(acs []bdAC) bdLocalEsi {
 	var zero [ESILen]byte
 	slices.SortFunc(acs, func(a, b bdAC) int {
@@ -58,43 +59,24 @@ func planBdLocalEsi(acs []bdAC) bdLocalEsi {
 	if !slices.ContainsFunc(acs, func(ac bdAC) bool { return ac.esi != out.esi }) {
 		return out
 	}
-	out.table, out.overflow = buildBdEsTable(bdPorts(acs))
+	if slices.ContainsFunc(acs, func(ac bdAC) bool { return ac.key.VlanId != acs[0].key.VlanId }) {
+		out.overflow = "ACs with different VLAN IDs"
+		return out
+	}
+	out.table, out.overflow = buildBdEsTable(acs)
 	return out
 }
 
-// bdPort is one device of a BD and the segment it is on (zero: none).
-type bdPort struct {
-	ifindex uint32
-	esi     [ESILen]byte
-}
-
-// bdPorts groups acs, sorted by key, into devices: a device is on the
-// segment of its first AC that has one.
-func bdPorts(acs []bdAC) []bdPort {
-	var zero [ESILen]byte
-	var ports []bdPort
-	for _, ac := range acs {
-		n := len(ports)
-		if n == 0 || ports[n-1].ifindex != ac.key.Ifindex {
-			ports = append(ports, bdPort{ifindex: ac.key.Ifindex, esi: ac.esi})
-			continue
-		}
-		if ports[n-1].esi == zero {
-			ports[n-1].esi = ac.esi
-		}
-	}
-	return ports
-}
-
-// buildBdEsTable is the port table of ports, or why they do not fit in one.
-func buildBdEsTable(ports []bdPort) (*BpfBdEsPorts, string) {
-	if len(ports) > bdEsMaxPorts {
-		return nil, fmt.Sprintf("%d devices, at most %d", len(ports), bdEsMaxPorts)
+// buildBdEsTable is the port table of acs, one AC per device, or why they
+// do not fit in one.
+func buildBdEsTable(acs []bdAC) (*BpfBdEsPorts, string) {
+	if len(acs) > bdEsMaxPorts {
+		return nil, fmt.Sprintf("%d devices, at most %d", len(acs), bdEsMaxPorts)
 	}
 	var zero [ESILen]byte
-	t := &BpfBdEsPorts{Nports: uint8(len(ports))}
-	for i, p := range ports {
-		t.Port[i].Ifindex = p.ifindex
+	t := &BpfBdEsPorts{Nports: uint8(len(acs))}
+	for i, p := range acs {
+		t.Port[i].Ifindex = p.key.Ifindex
 		t.Port[i].Es = bdEsPortPlain
 		if p.esi == zero {
 			t.Nplain++
@@ -161,9 +143,9 @@ func (m *MapOperations) deriveBdLocalEsi(bd uint16) error {
 		return errors.Join(deleteMapKey(m.objs.BdLocalEsiMap, &bdKey), m.deleteBdEsPorts(bdKey))
 	}
 	if plan.overflow != "" {
-		m.sidLog().Warn("bridge domain mixes ports of an Ethernet Segment with other ports beyond the per-port filter; "+
+		m.sidLog().Warn("bridge domain mixes ports of an Ethernet Segment with other ports the per-port filter cannot take; "+
 			"split horizon and DF follow the first segment for every port",
-			zap.Uint16("bd_id", bd), zap.String("ports", plan.overflow))
+			zap.Uint16("bd_id", bd), zap.String("reason", plan.overflow))
 	}
 	val := BpfBdLocalEsiVal{Esi: plan.esi}
 	if plan.table != nil {

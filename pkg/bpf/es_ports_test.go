@@ -23,9 +23,8 @@ func TestPlanBdLocalEsi(t *testing.T) {
 		t.Fatalf("BD whose ports are all on one segment: %+v, want its ESI and no table", p)
 	}
 
-	// The lowest key on a segment names the BD's ESI; ports are devices,
-	// a device on a segment through any of its ACs is on it.
-	p := planBdLocalEsi([]bdAC{ac(5, 0, plain), ac(3, 200, es2), ac(3, 100, plain), ac(4, 0, es1), ac(6, 0, es2)})
+	// The lowest key on a segment names the BD's ESI.
+	p := planBdLocalEsi([]bdAC{ac(5, 100, plain), ac(3, 100, es2), ac(4, 100, es1), ac(6, 100, es2)})
 	if !p.ok || p.esi != es2 || p.table == nil {
 		t.Fatalf("mixed BD: %+v, want ESI %x and a table", p, es2)
 	}
@@ -51,6 +50,15 @@ func TestPlanBdLocalEsi(t *testing.T) {
 		if got.Es >= tb.Nesis || tb.Esi[got.Es].Esi != w.esi {
 			t.Fatalf("port %d: segment %d, want %x", i, got.Es, w.esi)
 		}
+	}
+
+	// ACs with different VLAN IDs: the copies would carry the sender's tag
+	// where the bridge may rewrite it.
+	if p := planBdLocalEsi([]bdAC{ac(1, 100, es1), ac(2, 200, plain)}); !p.ok || p.esi != es1 || p.table != nil || p.overflow == "" {
+		t.Fatalf("BD with ACs of different VLAN IDs: %+v, want its ESI, no table and the reason", p)
+	}
+	if p := planBdLocalEsi([]bdAC{ac(1, 100, es1), ac(1, 200, plain)}); p.table != nil || p.overflow == "" {
+		t.Fatalf("BD with two VLANs on one device: %+v, want no table and the reason", p)
 	}
 
 	var many []bdAC
@@ -214,6 +222,9 @@ func testDT2MPerPort(t *testing.T, consts map[string]any, noSRH bool) {
 		{name: "unicast to a plain port from a PE on the segment", member: true, oif: 12, want: XDP_REDIRECT},
 		{name: "unicast to the segment's port from a PE on it", member: true, oif: 11, want: XDP_DROP, statName: "SPLIT_HORIZON_RX"},
 		{name: "unicast to the non-DF segment's port", nonDF: true, oif: 11, want: XDP_DROP, statName: "NON_DF_DROP"},
+		// A device the table does not know (a VLAN device on a port, say):
+		// flooded to the ports left in.
+		{name: "unicast to a device that is not a port", member: true, oif: 13, want: XDP_PASS, handed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newXDPTestHelperWithConstants(t, consts)
@@ -248,6 +259,34 @@ func testDT2MPerPort(t *testing.T, consts map[string]any, noSRH bool) {
 				}
 			}
 		})
+	}
+}
+
+// A frame from a PE that shares a segment of the BD, delivered to the other
+// ports, does not teach this PE its source MAC as remote: the host may be
+// on the segment, local here. From a PE that shares none, it does.
+func TestXDPProgEndDT2MLearnsNotFromAPEOnTheSegment(t *testing.T) {
+	src := net.HardwareAddr{0, 0, 0, 0, 0, 1} // the inner frame's source
+	for _, member := range []bool{true, false} {
+		h := newXDPTestHelperWithStats(t)
+		c := newEsPortCase(t, h, [ESILen]byte{0, 0xe1, 1}, [ESILen]byte{})
+		peer := &HeadendEntry{Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: 1, SrcAddr: c.local}
+		must(t, "CreateBdPeer", h.mapOps.CreateBdPeer(100, 0, peer, [ESILen]byte{}, c.sender, true))
+		if member {
+			must(t, "CreateEsiPeer", h.mapOps.CreateEsiPeer(c.es1, c.sender))
+		} else {
+			c.df(t, c.es1, c.other)
+		}
+		// The host is on the segment's port here.
+		must(t, "put the local entry", h.objs.FdbMap.Put(buildFdbKey(100, src), &FdbEntry{Oif: 11, BdId: 100, LastSeen: CurrentKtimeNs()}))
+		if ret, meta := c.run(t, c.frame(t, false)); ret != XDP_PASS || meta == nil {
+			t.Fatalf("member %v: action %d, metadata %x; want a hand-over", member, ret, meta)
+		}
+		var got FdbEntry
+		must(t, "read the entry", h.objs.FdbMap.Lookup(buildFdbKey(100, src), &got))
+		if remote := got.IsRemote != 0; remote == member {
+			t.Fatalf("member %v: entry %+v, want remote %v", member, got, !member)
+		}
 	}
 }
 
