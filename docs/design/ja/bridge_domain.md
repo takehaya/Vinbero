@@ -90,7 +90,7 @@ eth0 の VLAN 100 に入ってきたフレームを BD 100 として扱います
 SRv6パケットをdecapした後、BD 100のFDBで宛先を検索します。
 
 - `bd_id` は、inner frameのdst MACをどのFDBテーブルで引くかを指定します。0-65535 で、範囲外の値は拒否します。
-- `bridge_name` は、FDBに載っていないMAC宛の場合にフレームをfloodするLinux bridgeデバイスです。
+- `bridge_name` は、FDBに載っていないMAC宛の場合にフレームをfloodするLinux bridgeデバイスです。省略できます。xdp モードの BD は port の map で flood します。どちらも無いと、そのフレームは drop して `L2_NO_FLOOD_DROP` に数えます ([理由](#decap側でbridgeが必要な理由))。
 
 ### ③ BdPeerCreate でBDに対向PEを登録する
 
@@ -119,10 +119,10 @@ BD自体はFDBスコーピング用のIDであり、概念としてはLinux brid
 
 ### decap側でbridgeが必要な理由
 
-FDB missのとき、decapしたフレームをローカルの顧客ポートに届ける手段が必要です。decapされたフレームはuplink（SRv6トランジットIF）で受信されるため、そのままXDP_PASSしても顧客ポートには届きません。bridgeがあれば、bridge memberの顧客ポートにfloodできます。
+FDB missのとき、decapしたフレームをローカルの顧客ポートに届ける手段が必要です。decapされたフレームはuplink（SRv6トランジットIF）で受信されるため、そのままXDP_PASSしても顧客ポートには届きません。代わりに tenant のフレームが、underlay から届いたかのように uplink 自身の stack に入り、underlay の next hop のアドレスを名乗る broadcast の ARP や multicast の Neighbor Advertisement が、この node のその neighbour entry を書き換えることがあります。そのため、bridge が無く xdp モードの BD でもなければ、このフレームは drop して `L2_NO_FLOOD_DROP` に数えます。local の FDB entry あての既知のユニキャストは、これまでどおりその port へ送ります。bridgeがあれば、bridge memberの顧客ポートにfloodできます。
 
 ```
-bridge なし: decap → XDP_PASS → uplink の kernel stack → 顧客ポートに届かない
+bridge なし: decap → XDP_DROP (L2_NO_FLOOD_DROP) → 顧客ポートに届かない
 bridge あり: decap → bpf_redirect(bridge_ifindex) → bridge が flood → 顧客ポートに届く
 ```
 
