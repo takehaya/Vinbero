@@ -6,6 +6,7 @@ import (
 	"maps"
 	"time"
 
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
@@ -25,7 +26,9 @@ var linkSweepInterval = time.Minute
 // with them, and so do the static FDB entries the RPC wrote on its ifindex,
 // which learning would never replace. A rename or a new hardware address of
 // an interface with saved circuits is recorded, so the next start still
-// restores them. It watches the network namespace of the calling thread. A subscription that ends (e.g. a
+// restores them. A device that goes down or comes up, or changes its MTU, is
+// handed to the xdp BUM devmap sync (bumMembersChanged). It watches the
+// network namespace of the calling thread. A subscription that ends (e.g. a
 // receive buffer overflow) is opened again after a wait that grows with each
 // failed attempt (netlinksub), and every (re)subscription starts with a
 // sweep over the current interfaces, so a deletion missed in between is
@@ -144,6 +147,7 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 		return
 	}
 	if u.Header.Type == unix.RTM_NEWLINK {
+		v.bumMembersChanged(u.Link)
 		v.bumCopyDevChanged(u.Link)
 		v.bumCopyPeerChanged(h, u.Link)
 		// A rename or a new hardware address of an interface
@@ -199,6 +203,21 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 	}
 }
 
+// bumMembersChanged hands the state of links to the xdp BUM devmap sync,
+// which leaves a device that is down out of its bridge domains' devmaps and
+// puts it back once it is up (bpf.BumDevmapSync.LinksChanged).
+func (v *Vinbero) bumMembersChanged(links ...netlink.Link) {
+	if v.bumSync == nil || len(links) == 0 {
+		return
+	}
+	ms := make([]bpf.MemberLink, 0, len(links))
+	for _, l := range links {
+		a := l.Attrs()
+		ms = append(ms, bpf.MemberLink{Ifindex: uint32(a.Index), Up: a.RawFlags&unix.IFF_UP != 0, MTU: a.MTU})
+	}
+	v.bumSync.LinksChanged(ms...)
+}
+
 func (v *Vinbero) hasAttachment(name string, ifindex int) bool {
 	v.devMu.Lock()
 	a, ok := v.attached[name]
@@ -231,6 +250,7 @@ func (v *Vinbero) sweepLinks(h linkLookup) {
 		v.logger.Warn("device watch: sweep", zap.Error(err))
 		return
 	}
+	v.bumMembersChanged(links...)
 	v.pruneDevices(present)
 	v.forgetStoppedPorts(links)
 	v.pruneHeadendL2(h, present)
