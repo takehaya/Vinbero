@@ -90,11 +90,14 @@ type VrfServer struct {
 	// that adopts a bound VRF's device under a new ifindex hands it the
 	// binding again, so the SIDs it advertises decap into that device.
 	exporter VrfExporter
-	// evpnReplay re-applies the EVPN loc-rib through the applier; nil when
-	// BGP is off. VrfBridgeAttach fires it when the VRF's binding imports
-	// EVPN RTs: the just-attached facet completes the import surface, so
-	// routes dropped fail-closed before the attach are rescued. Failures
-	// are logged inside the hook (best-effort).
+	// evpnReplay asks for a replay of the EVPN loc-rib through the applier
+	// and returns without waiting for it (the server wires the loc-rib
+	// replayer, which runs it off the RPC and outside mu and retries it);
+	// nil when BGP is off. VrfBridgeAttach asks for it when the VRF's
+	// binding imports EVPN RTs, and so does an IRB attach with ARP/ND
+	// suppression: the just-attached facet completes the import surface, so
+	// routes dropped fail-closed before the attach are rescued shortly after
+	// the RPC returns.
 	evpnReplay func()
 	// requestReplay asks the server's loc-rib replayer for a replay of
 	// families, which runs off the RPC and retries a replay that could not
@@ -882,7 +885,7 @@ func (s *VrfServer) VrfBridgeAttach(
 		}
 	}
 	// Receive side: the attach completed the import surface (binding with
-	// EVPN import RTs + facet), so replay the loc-rib to rescue routes that
+	// EVPN import RTs + facet), so ask for a replay of the loc-rib to rescue routes that
 	// were dropped fail-closed while the facet was missing. The import-RT
 	// gate is deliberately separate from the export-RT gate above: a
 	// receive-only PE imports without advertising.

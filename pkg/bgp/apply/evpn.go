@@ -493,8 +493,8 @@ func (a *Applier) applyEVPNL2Locked(ev bgp.RouteEvent) {
 	}
 }
 
-// ReplayEVPN re-applies the current EVPN loc-rib through the receive path.
-// VrfBridgeAttach / commitBinding call it after the EVPN import surface
+// ReplayEVPN re-applies the current EVPN loc-rib through the receive path,
+// as the server's loc-rib replayer does after the EVPN import surface
 // widens (a bridge facet attached, an import RT added): a route that arrived
 // while no binding+facet could match it was dropped fail-closed and the
 // watch stream never re-delivers it, so the rib snapshot is the only way to

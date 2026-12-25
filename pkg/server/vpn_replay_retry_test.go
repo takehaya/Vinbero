@@ -649,7 +649,7 @@ func TestSetupInstallsTheCapacityRetry(t *testing.T) {
 	replayed := make(chan []bgp.Family, 1)
 	cfg := &config.Config{}
 	cfg.InternalConfig.Server.BindAddress = lifecycleAddr
-	s := NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, nil,
+	s := NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil,
 		func(f []bgp.Family) error { replayed <- f; return nil }, zap.NewNop())
 	rec := &capacityRecorder{tracked: make(chan struct{}, 1)}
 	s.tracked = rec

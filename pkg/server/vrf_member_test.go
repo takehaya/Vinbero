@@ -253,7 +253,7 @@ func TestVrfServer_BridgeMembersChecked(t *testing.T) {
 func TestSetupInstallsTheBridgeMemberCheck(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.InternalConfig.Server.BindAddress = lifecycleAddr
-	s := NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, zap.NewNop())
+	s := NewServer(cfg, nil, nil, nil, locator.NewManager(), vrfbgp.NewManager(), nil, nil, nil, nil, nil, nil, nil, nil, nil, zap.NewNop())
 	s.SetL2Circuits(vinbero.NewL2Circuits(nil, nil, nil))
 	s.Setup()
 	if s.vrfSrv == nil || s.vrfSrv.bridgeMembers == nil {
