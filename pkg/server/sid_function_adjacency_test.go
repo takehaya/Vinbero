@@ -7,6 +7,9 @@ import (
 	"strings"
 	"testing"
 
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
@@ -17,7 +20,8 @@ import (
 // plane hands every packet for it to tc, which sends it with
 // bpf_redirect_neigh. Before, the zone was refused and a bare link-local
 // nexthop was accepted: End.X sent its packets the DA's way, and uA and
-// End.X(REP) dropped every packet they forwarded.
+// End.X(REP) dropped every packet they forwarded. A bare link-local nexthop
+// is still accepted, with a warning.
 func TestProtoToEntryLinkLocalAdjacency(t *testing.T) {
 	lo, err := net.InterfaceByName("lo")
 	if err != nil {
@@ -86,20 +90,32 @@ func TestProtoToEntryLinkLocalAdjacency(t *testing.T) {
 		}
 	}
 
-	// An address the data plane never forwards to: uA and End.X(REP) drop
-	// every packet they forward to it, so it is refused. End.X keeps taking
-	// it, as it did: the kernel routes its packets by the DA.
+	// An address the data plane never forwards to is kept with a warning,
+	// as it always was: End.X and a uA that ends its container hand its packets
+	// to the kernel, which routes them by the DA. The unspecified address
+	// and an IPv4 one stay refused.
 	for _, nh := range []string{"fe80::1", "ff02::1", "::1"} {
-		for _, name := range []string{"uA", "End.X(REP)"} {
-			if _, _, err := s.protoToEntry(builders[name](nh, 0)); err == nil || !strings.Contains(err.Error(), "nexthop") {
-				t.Errorf("%s %q: %v, want it refused", name, nh, err)
+		for name, build := range builders {
+			core, logs := observer.New(zap.WarnLevel)
+			ws := NewSidFunctionServer(nil, nil, nil, zap.New(core))
+			_, aux, err := ws.protoToEntry(build(nh, 0))
+			if err != nil {
+				t.Errorf("%s %q: %v, want it kept", name, nh, err)
+				continue
+			}
+			if bpf.SidAuxAdjacencyOif(aux) != 0 || bpf.FormatIPv6(aux.Nexthop.Nexthop) != nh {
+				t.Errorf("%s %q: aux nexthop %s oif %d", name, nh, bpf.FormatIPv6(aux.Nexthop.Nexthop), bpf.SidAuxAdjacencyOif(aux))
+			}
+			if logs.FilterMessageSnippet("never forwards to it").Len() != 1 {
+				t.Errorf("%s %q: no warning, logs %v", name, nh, logs.All())
 			}
 		}
-		_, aux, err := s.protoToEntry(endX(nh, 0))
-		if err != nil {
-			t.Errorf("End.X %q: %v", nh, err)
-		} else if bpf.SidAuxAdjacencyOif(aux) != 0 {
-			t.Errorf("End.X %q: aux oif %d", nh, bpf.SidAuxAdjacencyOif(aux))
+	}
+	for _, nh := range []string{"::", "192.0.2.1", "::ffff:192.0.2.1", "", "x"} {
+		for name, build := range builders {
+			if _, _, err := s.protoToEntry(build(nh, 0)); err == nil {
+				t.Errorf("%s %q: accepted", name, nh)
+			}
 		}
 	}
 }
@@ -140,9 +156,12 @@ func TestOperatorIdentityUnzonesTheNexthop(t *testing.T) {
 }
 
 // End.DX4 and End.DX6 keep their nexthop, the adjacency they send the
-// decapsulated packet to: an IPv4 one for End.DX4, an IPv6 one taken as
-// uA's for End.DX6. Without one there is no aux and the inner packet is
-// looked up on the ingress interface, as before. Before, the nexthop was
+// decapsulated packet to: an IPv4 one for End.DX4, an IPv6 one for End.DX6
+// (a link-local one with its interface). Without one there is no aux and
+// the inner packet is looked up on the ingress interface, as before, and so
+// it is with the unspecified address, which says "no nexthop" as in Linux,
+// and, with a warning, with a nexthop the data plane cannot forward to: a
+// create that works today is not refused. Before, every nexthop was
 // accepted and dropped.
 func TestProtoToEntryEndDXNexthop(t *testing.T) {
 	lo, err := net.InterfaceByName("lo")
@@ -154,11 +173,7 @@ func TestProtoToEntryEndDXNexthop(t *testing.T) {
 		return &v1.SidFunction{Action: action, TriggerPrefix: "fc00:1::d1/128", Nexthop: nh, Oif: oif}
 	}
 	const dx4, dx6 = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX4, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX6
-	for _, action := range []v1.Srv6LocalAction{dx4, dx6} {
-		if _, aux, err := s.protoToEntry(dx(action, "", 0)); err != nil || aux != nil {
-			t.Errorf("%v without a nexthop: aux %v, %v; want none", action, aux, err)
-		}
-	}
+	loIdx := uint32(lo.Index)
 	for _, c := range []struct {
 		action  v1.Srv6LocalAction
 		nh      string
@@ -167,15 +182,19 @@ func TestProtoToEntryEndDXNexthop(t *testing.T) {
 		wantOif uint32
 	}{
 		{dx4, "192.0.2.1", 0, "192.0.2.1", 0},
+		{dx4, "192.0.2.1", 1 << 30, "192.0.2.1", 0},
 		{dx4, "::ffff:192.0.2.1", 0, "192.0.2.1", 0},
+		{dx4, "::ffff:192.0.2.1%lo", 0, "192.0.2.1", 0},
 		{dx6, "fc00:23::1", 0, "fc00:23::1", 0},
-		{dx6, "fe80::1%lo", 0, "fe80::1", uint32(lo.Index)},
-		{dx6, "fe80::1", uint32(lo.Index), "fe80::1", uint32(lo.Index)},
+		{dx6, "fc00:23::1%lo", 0, "fc00:23::1", 0},
+		{dx6, "fc00:23::1", 1 << 30, "fc00:23::1", 0},
+		{dx6, "fe80::1%lo", 0, "fe80::1", loIdx},
+		{dx6, "fe80::1", loIdx, "fe80::1", loIdx},
 	} {
 		sf := dx(c.action, c.nh, c.oif)
 		_, aux, err := s.protoToEntry(sf)
 		if err != nil || aux == nil {
-			t.Errorf("%v %q: aux %v, %v", c.action, c.nh, aux, err)
+			t.Errorf("%v %q oif %d: aux %v, %v", c.action, c.nh, c.oif, aux, err)
 			continue
 		}
 		back := &v1.SidFunction{}
@@ -187,13 +206,35 @@ func TestProtoToEntryEndDXNexthop(t *testing.T) {
 	for _, c := range []struct {
 		action v1.Srv6LocalAction
 		nh     string
+		warn   bool
 	}{
-		{dx4, "fc00:23::1"}, {dx4, "0.0.0.0"}, {dx4, "0.1.2.3"}, {dx4, "224.0.0.1"}, {dx4, "127.0.0.1"},
-		{dx4, "240.0.0.1"}, {dx4, "255.255.255.255"}, {dx4, "::ffff:192.0.2.1%lo"}, {dx4, "x"},
-		{dx6, "192.0.2.1"}, {dx6, "fe80::1"}, {dx6, "ff02::1"}, {dx6, "::1"}, {dx6, "fc00:23::1%lo"},
+		{dx4, "", false}, {dx6, "", false},
+		{dx4, "0.0.0.0", false}, {dx6, "::", false}, {dx4, "::", false}, {dx6, "::%lo", false},
+		{dx4, "fc00:23::1", true}, {dx4, "fe80::1%lo", true}, {dx4, "0.1.2.3", true}, {dx4, "224.0.0.1", true},
+		{dx4, "127.0.0.1", true}, {dx4, "240.0.0.1", true}, {dx4, "255.255.255.255", true},
+		{dx6, "192.0.2.1", true}, {dx6, "::ffff:192.0.2.1", true}, {dx6, "fe80::1", true},
+		{dx6, "ff02::1", true}, {dx6, "::1", true},
 	} {
-		if _, _, err := s.protoToEntry(dx(c.action, c.nh, 0)); err == nil {
-			t.Errorf("%v %q: accepted", c.action, c.nh)
+		core, logs := observer.New(zap.WarnLevel)
+		ws := NewSidFunctionServer(nil, nil, nil, zap.New(core))
+		_, aux, err := ws.protoToEntry(dx(c.action, c.nh, 0))
+		if err != nil || aux != nil {
+			t.Errorf("%v %q: aux %v, %v; want it accepted without one", c.action, c.nh, aux, err)
+		}
+		if got := logs.FilterMessageSnippet("is not kept").Len(); got != map[bool]int{true: 1}[c.warn] {
+			t.Errorf("%v %q: %d warnings, want warn=%v", c.action, c.nh, got, c.warn)
+		}
+	}
+	for _, c := range []struct {
+		action v1.Srv6LocalAction
+		nh     string
+		oif    uint32
+	}{
+		{dx4, "x", 0}, {dx6, "x", 0}, {dx4, "192.0.2.1%lo", 0}, {dx6, "fe80::1%no-such-dev0", 0},
+		{dx6, "fc00:23::1%no-such-dev0", 0}, {dx6, "fe80::1", 1 << 30}, {dx6, "fe80::1%lo", loIdx + 1000},
+	} {
+		if _, _, err := s.protoToEntry(dx(c.action, c.nh, c.oif)); err == nil {
+			t.Errorf("%v %q oif %d: accepted", c.action, c.nh, c.oif)
 		}
 	}
 }
