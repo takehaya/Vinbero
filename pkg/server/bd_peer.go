@@ -174,8 +174,11 @@ func (s *BdPeerServer) createPeer(peer *v1.BdPeer) error {
 		remoteSrc = entry.SrcAddr
 	}
 	// Probe-and-create runs under one critical section so a concurrent
-	// writer cannot land on the same index and be silently overwritten.
-	_, err = s.mapOps.CreateBdPeerAtFreeIndex(entry.BdId, entry, esi, remoteSrc, true)
+	// writer cannot land on the same index and be silently overwritten. A
+	// peer the operator already created with the same entry and ESI keeps
+	// its slot: a repeated create succeeds without taking another one,
+	// which would send each BUM frame to the peer once more.
+	_, _, err = s.mapOps.CreateOperatorBdPeer(entry.BdId, entry, esi, remoteSrc)
 	return err
 }
 

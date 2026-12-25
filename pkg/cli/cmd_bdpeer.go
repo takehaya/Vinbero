@@ -24,7 +24,8 @@ func bdPeerCommand() *cli.Command {
 					"encapsulates with; --src-addr when not given) are forwarded to it. The flood slots are shared\n" +
 					"with the EVPN RT3 (End.DT2M) peers BGP installs and the plugins' flood peers. EVPN RT2\n" +
 					"(End.DT2U) peers do not take a flood slot, so a Bridge Domain reaches 32 remote PEs\n" +
-					"(33 nodes) when no peer is created here. The create fails when all flood slots are in use.",
+					"(33 nodes) when no peer is created here. The create fails when all flood slots are in use.\n" +
+					"A create repeated with the same --src-addr, --segments, --mode and --esi keeps the one slot.",
 				Flags: []cli.Flag{
 					&cli.UintFlag{Name: "bd-id", Required: true, Usage: "Bridge Domain ID"},
 					&cli.StringFlag{Name: "src-addr", Required: true, Usage: "Outer IPv6 source address of the frames this PE sends to the peer"},

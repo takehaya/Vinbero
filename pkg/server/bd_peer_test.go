@@ -113,3 +113,26 @@ func TestBdPeerListShowsEachPeersESI(t *testing.T) {
 		t.Fatalf("ESI by peer = %v, want %v", esiBySegment, want)
 	}
 }
+
+// A BdPeerCreate the operator repeats, as a client retry or a setup script
+// run again over pinned maps does, succeeds and keeps the one peer it
+// created: another slot would get its own copy of every BUM frame.
+func TestBdPeerCreateRepeatedKeepsOnePeer(t *testing.T) {
+	ctx := context.Background()
+	m := headendRPCMapOps(t)
+	s := NewBdPeerServer(m)
+	peer := &v1.BdPeer{BdId: 100, SrcAddr: "fc00:1::1", RemoteSrcAddr: "fc00:3::3", Segments: []string{"fc00:2::1", "fc00:3::3"}, Esi: "01:00:00:00:00:00:00:00:01:00"}
+	for range 2 {
+		resp, err := s.BdPeerCreate(ctx, connect.NewRequest(&v1.BdPeerCreateRequest{Peers: []*v1.BdPeer{peer}}))
+		if err != nil || len(resp.Msg.Errors) != 0 || len(resp.Msg.Created) != 1 {
+			t.Fatalf("create: %v %v", resp, err)
+		}
+	}
+	list, err := s.BdPeerList(ctx, connect.NewRequest(&v1.BdPeerListRequest{BdId: 100}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Msg.Peers) != 1 {
+		t.Fatalf("%d peers after the repeat, want 1: %v", len(list.Msg.Peers), list.Msg.Peers)
+	}
+}

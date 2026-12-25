@@ -24,7 +24,7 @@ The remote PEs of a BD go into `bd_peer_map` under `{bd_id, index}`. The index r
 In both modes, BUM replication looks only at the flood slots (0-31). RT2 peers do not use flood slots. The number of nodes a BD can hold is therefore set by the number of flood slots.
 
 - A BD can have up to 32 remote PEs, or 33 nodes including the local PE. Each remote PE uses one slot per RT3 peer.
-- Peers from `vinbero peer create` and plugin flood peers use the same 32 slots. Every manual peer you create leaves room for one PE fewer.
+- Peers from `vinbero peer create` and plugin flood peers use the same 32 slots. Every manual peer you create leaves room for one PE fewer. Repeating a `peer create` with the same values keeps the one slot.
 - A BD can have up to 64 RT2 peers, one per End.DT2U SID of a remote PE.
 - When no slot is free, `peer create` returns an error. A BGP route is not written, and a warning goes to the log. When a peer in the same range of that BD goes away and frees a slot, vinberod reinstalls all the EVPN routes it has received and writes the routes that did not fit before.
 

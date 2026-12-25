@@ -73,6 +73,7 @@ eth0 の VLAN 100 に入ってきたフレームを BD 100 として扱います
 - `bd_id` を省略すると0となり、全フレームを回線の `segments` で直接encapします。この場合 `segments` は 1 個以上必要で、`segments` と `src_addr` は他の node から届く IPv6 のユニキャストアドレス (loopback、link-local、multicast、IPv4-mapped を除く) に限ります。
 - `bd_id` は 0-65535、`vlan_id` は 0-4095 です。範囲外の値は、切り詰めて別の BD や VLAN にせず拒否します。以前の版が 4095 を超える `vlan_id` で保存した回線は、`hl2 delete` で消せます。
 - `src_addr` は、この PE が peer へ送る frame の outer source です。`remote_src_addr` は、peer からこの PE に届く frame の outer source、つまり peer 側の `src_addr` です。End.DT2 は、outer source が `remote_src_addr` の frame の inner source MAC をこの peer へ学習し、peer の `esi` をその frame に当てます。省略すると `src_addr` を使います。この field が無かったころと同じ動作で、相手の PE がこちらの `src_addr` で送ってこない限り、どの frame にも一致せず、相手側の MAC 宛ての unicast は flood され続けます。
+- `src_addr`、`segments`、`mode`、`esi` が同じ operator の peer がすでにあれば、新しい flood slot を取らずに成功を返し、その peer の slot に書き直します (`remote_src_addr` の逆引きもその slot に向けます)。client の再試行や、`pin_maps` で残った map に設定 script をもう一度流しても、BUM のコピーは 1 つのままです。
 - `mode` は H.Encaps.L2 (省略時) か H.Encaps.L2.Red です。dispatcher はこの 2 つ以外の mode の回線を回線なしとして扱うので、ほかの mode と plugin の slot は拒否します。
 
 ### ② SidFunctionCreate でdecap後のBDを指定する
