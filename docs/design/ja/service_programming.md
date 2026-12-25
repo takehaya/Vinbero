@@ -39,7 +39,7 @@ flush は per-prefix の owner-scoped delete で回します。全 owner の SID
 
 `service_ingress_map` は control plane が書き data plane が読むため read-only partition、`ad_cache_map` は往路の BPF が書くため read-write partition に登録します。`service_return_progs` は plugin から tail call させないため `ValidTailCallMaps` には含めません。容量は `settings.entries.service_ingress.capacity` で両 map まとめて設定します。
 
-`service_ingress_map` は pin します。`ad_cache_map` は pin しません。再起動後の stale な cache header を、変更後の chain に replay しないためです。同じ理由で、同一 SID の再 bind で behavior か inner type が変わるときも、unbind と同じくその circuit の行を消します。内容が同じ再適用では消しません。End.AD は行を学習し直すまで復路の packet を drop するからです。
+`service_ingress_map` は pin します。`ad_cache_map` は pin しません。再起動後の stale な cache header を、変更後の chain に replay しないためです。同じ理由で、proxy SID を作り直すときは、新しい SID の entry を書き込んだあとにその circuit の行を消します。ただし、置き換えた entry が同じ action、同じ circuit、同じ inner type だったときは消しません。行はその entry が受けた往路の packet から学習したものだからです。binding ではなく置き換えた entry で判断するので、前の作成が bind と SID の書き込みの間で止まり、新しい binding と古い entry が残ったときも同じ扱いになります。内容が同じ再適用では行を消しません。End.AD は行を学習し直すまで復路の packet を drop するからです。作成が失敗したときも消しません。古い binding を戻すので、古い entry が行とともに使われ続けます。
 
 ## End.AS 静的 proxy
 
