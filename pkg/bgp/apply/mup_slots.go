@@ -317,27 +317,48 @@ func (a *Applier) reconcileAllMUPT2STLocked() int {
 // settleMUPSlotsLocked evaluates again, in RD order, the sessions of every
 // group one of whose entries was let go, so that the next session of the
 // same key takes it at once. Evaluating them can let another entry go (a
-// session that moves VRF), so it runs until no group is left; each round
-// either moves a session into the entry its route names or leaves it
-// waiting, so it ends. It returns how many writes failed. Every operation
+// session that moves VRF), so it runs until no group is left, evaluating
+// one group at most maxMUPSettleRounds times. It returns how many writes
+// failed. Every operation
 // that takes mupMu and may let an entry go calls it before unlocking.
 func (a *Applier) settleMUPSlotsLocked() int {
 	failed := 0
 	t := &a.mupSlots
+	var rounds1 map[string]int
+	var rounds2 map[mupFTEID]int
 	for len(t.t1stFreed) > 0 || len(t.t2stFreed) > 0 {
 		for g := range t.t1stFreed {
 			delete(t.t1stFreed, g)
-			failed += a.reconcileMUPT1STGroup(g)
+			if settleMUPRound(&rounds1, g) {
+				failed += a.reconcileMUPT1STGroup(g)
+			}
 		}
 		for g := range t.t2stFreed {
 			delete(t.t2stFreed, g)
-			failed += a.reconcileMUPT2STGroup(g)
+			if settleMUPRound(&rounds2, g) {
+				failed += a.reconcileMUPT2STGroup(g)
+			}
 		}
 	}
 	// Drained: a map keeps the room a large batch grew it to, and ranging
 	// over it would cost that much on every later call.
 	t.t1stFreed, t.t2stFreed = nil, nil
 	return failed
+}
+
+// maxMUPSettleRounds bounds how often one settleMUPSlotsLocked evaluates the
+// same group. A group's evaluation takes every entry its own moves free, so
+// a second round is rare; the bound keeps a group whose evaluation does not
+// settle (a session that is written and removed in turn) from holding mupMu.
+// Whatever is left is evaluated by the next operation on the group.
+const maxMUPSettleRounds = 3
+
+func settleMUPRound[G comparable](rounds *map[G]int, g G) bool {
+	if *rounds == nil {
+		*rounds = make(map[G]int)
+	}
+	(*rounds)[g]++
+	return (*rounds)[g] <= maxMUPSettleRounds
 }
 
 // reconcileMUPT1STGroup / reconcileMUPT2STGroup evaluate the sessions of one
