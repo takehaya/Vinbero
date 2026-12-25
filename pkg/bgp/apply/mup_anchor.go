@@ -10,15 +10,15 @@ import (
 // The GTP4 downlink source embed (mupGTP4DownlinkSrc) takes the UPF IPv4
 // anchor of a downlink without a usable IPv4 Source Address from the T2STs of
 // its RD: the IPv4 endpoint of the one whose TEID prefix covers the
-// downlink's TEID, the longest prefix first and the lowest endpoint among
-// equals. mupRDIndex keeps what that choice needs per RD, so that choosing an
-// anchor costs the same however many sessions the RD has, and finding the
-// downlinks whose anchor an uplink changes looks only at those its TEID
-// prefix covers:
+// downlink's TEID, the longest prefix first, and among equals one that is not
+// LLGR_STALE (RFC 9494 §4.4) before a stale one, then the lowest endpoint.
+// mupRDIndex keeps what that choice needs per RD, so that choosing an anchor
+// costs the same however many sessions the RD has, and finding the downlinks
+// whose anchor an uplink changes looks only at those its TEID prefix covers:
 //
 //   - anchors holds the endpoints of the RD's T2STs (withdrawn ones are no
-//     anchor) by TEID prefix, parsed and sorted, so the anchor for a TEID is
-//     the first endpoint of the longest prefix that has one.
+//     anchor) by TEID prefix, parsed and in that order, so the anchor for a
+//     TEID is the first endpoint of the longest prefix that has one.
 //   - seekers holds the downlinks whose source embed looks for an anchor by
 //     the same TEID prefixes, for each prefix length an uplink of the RD has
 //     had, so the downlinks an uplink of one TEID prefix may anchor are one
@@ -32,9 +32,9 @@ type mupRDIndex struct {
 	t1st map[mupT1STKey]struct{}
 	// anchors maps a TEID prefix to the endpoints of the T2STs with that
 	// prefix, one per T2ST (two TEIDs that differ past the prefix length
-	// can share an endpoint), in ascending order. anchorLens counts the
-	// T2STs per prefix length.
-	anchors    map[mupTEIDPrefix][]netip.Addr
+	// can share an endpoint), in the order compareMUPAnchors gives.
+	// anchorLens counts the T2STs per prefix length.
+	anchors    map[mupTEIDPrefix][]mupAnchor
 	anchorLens [33]int
 	// seekTEID is the TEID of each downlink that seeks an anchor; seekers
 	// files them by TEID prefix for each length in seekLens.
@@ -47,6 +47,23 @@ type mupRDIndex struct {
 type mupTEIDPrefix struct {
 	teid uint32
 	bits uint8
+}
+
+// mupAnchor is the endpoint of a T2ST as an anchor, and whether the T2ST
+// is LLGR_STALE.
+type mupAnchor struct {
+	stale bool
+	ep    netip.Addr
+}
+
+func compareMUPAnchors(x, y mupAnchor) int {
+	if x.stale != y.stale {
+		if x.stale {
+			return 1
+		}
+		return -1
+	}
+	return x.ep.Compare(y.ep)
 }
 
 func newMUPTEIDPrefix(teid uint32, bits uint8) mupTEIDPrefix {
@@ -77,8 +94,8 @@ func (a *Applier) dropMUPRDIfEmpty(rd string, x *mupRDIndex) {
 }
 
 // mupT2STAnchor returns the UPF IPv4 anchor for a downlink of rd with the
-// given TEID: the lowest endpoint among the T2STs of the longest TEID prefix
-// that covers it.
+// given TEID: the first endpoint (compareMUPAnchors) among the T2STs of the
+// longest TEID prefix that covers it.
 func (a *Applier) mupT2STAnchor(rd string, teid uint32) (netip.Addr, bool) {
 	x := a.mupByRD[rd]
 	if x == nil {
@@ -94,7 +111,7 @@ func (x *mupRDIndex) anchorFor(teid uint32, minBits uint8) (netip.Addr, bool) {
 			continue
 		}
 		if eps := x.anchors[newMUPTEIDPrefix(teid, uint8(bits))]; len(eps) > 0 {
-			return eps[0], true
+			return eps[0].ep, true
 		}
 	}
 	return netip.Addr{}, false
@@ -120,15 +137,16 @@ func (a *Applier) addMUPT2STAnchor(key mupT2STKey, st *mupSessionState) []mupT1S
 	if !ok || st.anchorFiled {
 		return nil
 	}
-	st.anchorFiled = true
+	st.anchorFiled, st.anchorStale = true, st.llgrStale
 	x := a.mupRD(key.rd, true)
 	if x.anchors == nil {
-		x.anchors = make(map[mupTEIDPrefix][]netip.Addr)
+		x.anchors = make(map[mupTEIDPrefix][]mupAnchor)
 	}
 	p := newMUPTEIDPrefix(key.teid, key.teidLen)
 	eps := x.anchors[p]
-	i, found := slices.BinarySearchFunc(eps, ep, netip.Addr.Compare)
-	x.anchors[p] = slices.Insert(eps, i, ep)
+	an := mupAnchor{stale: st.llgrStale, ep: ep}
+	i, found := slices.BinarySearchFunc(eps, an, compareMUPAnchors)
+	x.anchors[p] = slices.Insert(eps, i, an)
 	x.anchorLens[p.bits]++
 	if i > 0 || found {
 		return nil // the first endpoint of the prefix stays
@@ -144,10 +162,11 @@ func (a *Applier) dropMUPT2STAnchor(key mupT2STKey, st *mupSessionState) []mupT1
 	}
 	st.anchorFiled = false
 	ep, _ := mupT2STAnchorAddr(key)
+	an := mupAnchor{stale: st.anchorStale, ep: ep}
 	x := a.mupRD(key.rd, false)
 	p := newMUPTEIDPrefix(key.teid, key.teidLen)
 	eps := x.anchors[p]
-	i, found := slices.BinarySearchFunc(eps, ep, netip.Addr.Compare)
+	i, found := slices.BinarySearchFunc(eps, an, compareMUPAnchors)
 	if !found {
 		return nil
 	}
@@ -159,11 +178,22 @@ func (a *Applier) dropMUPT2STAnchor(key mupT2STKey, st *mupSessionState) []mupT1
 		x.anchors[p] = eps
 	}
 	var moved []mupT1STKey
-	if i == 0 && (len(eps) == 0 || eps[0] != ep) {
+	if i == 0 && (len(eps) == 0 || eps[0] != an) {
 		moved = a.mupAnchorMoved(key.rd, x, p)
 	}
 	a.dropMUPRDIfEmpty(key.rd, x)
 	return moved
+}
+
+// refileMUPT2STAnchor files a T2ST among its RD's anchors again after the
+// path that comes first changed between LLGR_STALE and fresh. It returns the
+// downlinks whose anchor this changes.
+func (a *Applier) refileMUPT2STAnchor(key mupT2STKey, st *mupSessionState) []mupT1STKey {
+	if !st.anchorFiled || st.anchorStale == st.llgrStale {
+		return nil
+	}
+	moved := a.dropMUPT2STAnchor(key, st)
+	return append(moved, a.addMUPT2STAnchor(key, st)...)
 }
 
 // mupAnchorMoved returns the downlinks of rd that take their anchor from the

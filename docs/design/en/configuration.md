@@ -167,6 +167,10 @@ This option keeps forwarding while vinberod restarts, whether the stop is planne
 |---|---|---|---|
 | `enabled` | bool | `false` | Enable graceful restart |
 | `restart_time_sec` | uint | `120` | Restart Time sent to the peer in the BGP Graceful Restart Capability (1..4095 seconds). A restarted vinberod also uses it as the limit on how long it keeps its previous state while waiting for the peer's End-of-RIB |
+| `families` | list of strings | all | The graceful restart families: built-in families and configured opaque families. When omitted, every one of them |
+| `long_lived.enabled` | bool | `false` | Enable Long-Lived Graceful Restart (RFC 9494). Needs `enabled` |
+| `long_lived.restart_time_sec` | uint | `3600` | Long-lived Stale Time sent to the peer (1..16777215 seconds) |
+| `long_lived.families` | list of strings | all graceful restart families | The families LLGR covers, a subset of `families` |
 
 ```yaml
 settings:
@@ -178,6 +182,8 @@ settings:
 ```
 
 If the peer vinberod enables it too, each side keeps the other's routes while the other restarts.
+
+With `long_lived` on, the routes of a peer whose Restart Time ran out are kept for the Long-lived Stale Time and delivered again marked LLGR_STALE. For every built-in family (`vpnv4`, `vpnv6`, `ipv4_unicast`, `ipv6_unicast`, `sr_policy_ipv6`, `evpn`, `mup_ipv4`, `mup_ipv6`) the applier then prefers a route without the mark to a stale one, as RFC 9494 §4.4 asks, and removes a stale route that carries NO_LLGR. For MUP this also decides which RD's session holds an entry several RDs share ([srv6_bgp.md](srv6_bgp.md#srv6-mup-mobile-user-plane)).
 
 With a neighbor that has `bgp.peers[].passive` set, reconnecting after a restart is left to the peer. Some peers do not connect until the Restart Time has passed; see [graceful restart in srv6_bgp.md](srv6_bgp.md#graceful-restart).
 

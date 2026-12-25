@@ -167,6 +167,10 @@ vinberod を再起動しても (計画した停止でも crash でも)、転送�
 |---|---|---|---|
 | `enabled` | bool | `false` | graceful restart を有効にする |
 | `restart_time_sec` | uint | `120` | BGP の Graceful Restart Capability で相手に伝える Restart Time (1..4095 秒)。再起動した vinberod が、相手の End-of-RIB を待って前回の状態を保つ上限にも使います |
+| `families` | 文字列のリスト | すべて | graceful restart の対象にする family。組み込みの family と設定した opaque family から選びます。省略するとそのすべてです |
+| `long_lived.enabled` | bool | `false` | Long-Lived Graceful Restart (RFC 9494) を有効にする。`enabled` が必要です |
+| `long_lived.restart_time_sec` | uint | `3600` | 相手に伝える Long-lived Stale Time (1..16777215 秒) |
+| `long_lived.families` | 文字列のリスト | graceful restart のすべての family | LLGR の対象にする family。`families` の部分集合です |
 
 ```yaml
 settings:
@@ -178,6 +182,8 @@ settings:
 ```
 
 相手の vinberod も有効にすると、互いの再起動の間、相手の経路を保ちます。
+
+`long_lived` を有効にすると、Restart Time が過ぎた相手の経路を Long-lived Stale Time の間保ち、LLGR_STALE を付けて届け直します。組み込みのすべての family (`vpnv4`、`vpnv6`、`ipv4_unicast`、`ipv6_unicast`、`sr_policy_ipv6`、`evpn`、`mup_ipv4`、`mup_ipv6`) で、applier は RFC 9494 §4.4 のとおり LLGR_STALE の付かない経路を付いた経路より優先し、NO_LLGR の付いた stale の経路は削除します。MUP では、複数の RD が共有するエントリをどの RD のセッションが持つかもこれで決まります ([srv6_bgp.md](srv6_bgp.md#srv6-mup-mobile-user-plane))。
 
 `bgp.peers[].passive` を付けた neighbor とは、再起動の後の再接続を相手に任せます。相手によっては Restart Time が過ぎるまで接続してこないので、[srv6_bgp.md の graceful restart](srv6_bgp.md#graceful-restart) を参照してください。
 
