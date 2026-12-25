@@ -371,7 +371,7 @@ SRv6 の locator を、BGP session が始まる前の起動時に登録します
 | `prefix` | string | — | IPv6 prefix。長さは block と node の bit 数の和 |
 | `block_len` / `node_len` / `function_len` / `argument_len` | uint8 | — | SID 構造の bit 長 |
 | `behavior` | string | `classic` | `classic`、`usid`、`replace_csid` のいずれか |
-| `function_auto_start` / `function_auto_end` | uint32 | `behavior` の既定 (下記) | 自動で渡す function の範囲 (両端を含む)。0 と 0 は自動の割り当てなし。それ以外では、書いていない境界と 0 を書いた境界は 16 または 65534 になる |
+| `function_auto_start` / `function_auto_end` | uint32 | `behavior` の既定 (下記) | 自動で渡す function の範囲 (両端を含む)。0 と 0 は自動の割り当てなし。それ以外で片方の境界を書いたときは、書いていない境界と 0 を書いた境界は 16 または 65534 になる |
 
 どちらも書かない場合、`usid` の locator は LIB の帯 0xE000〜0xFDFF (function が 32 bit なら 0xE0000000〜0xFDFFFFFF) を使います。この帯の function は、0xE000 より下で番号付けした node C-SID と一致しません。`classic` と `replace_csid` は 16〜65534 で、function が 16 bit より狭いときは、その最大値の手前で終わります ([usid.md](usid.md#自動の-function-の範囲-gib--lib))。帯には 7,680 個の function が入ります。それより多く使うノードは、たとえば次のように範囲を書きます。
 

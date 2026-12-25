@@ -371,7 +371,7 @@ Registers SRv6 locators at startup, before the BGP sessions start, so that auto-
 | `prefix` | string | — | IPv6 prefix, block + node bits long |
 | `block_len` / `node_len` / `function_len` / `argument_len` | uint8 | — | Bit lengths of the SID structure |
 | `behavior` | string | `classic` | `classic`, `usid` or `replace_csid` |
-| `function_auto_start` / `function_auto_end` | uint32 | the default of `behavior` (below) | Inclusive bounds of the functions handed out automatically. 0 and 0 mean no automatic allocation. Otherwise a bound not written, or written as 0, is 16 or 65534 |
+| `function_auto_start` / `function_auto_end` | uint32 | the default of `behavior` (below) | Inclusive bounds of the functions handed out automatically. 0 and 0 mean no automatic allocation. Otherwise, when one bound is written, a bound not written or written as 0 is 16 or 65534 |
 
 With neither bound written, a `usid` locator takes the LIB band 0xE000–0xFDFF (0xE0000000–0xFDFFFFFF with a 32-bit function), whose functions cannot equal a node C-SID numbered below 0xE000, and `classic` and `replace_csid` take 16–65534, ending below the largest value of a function narrower than 16 bits ([usid.md](usid.md#automatic-function-range-gib--lib)). The band holds 7,680 functions. A node that needs more writes the range out, for example:
 
