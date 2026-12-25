@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -113,12 +115,25 @@ type manifest struct {
 	SavedAt string `json:"saved_at"`
 }
 
+// ErrStoreNotCreated is what NewStore returns, wrapped, when the store's
+// directory did not exist and could not be created (a read-only file
+// system, a container started without the volume). Such a store holds no
+// plugin, so the caller may run without one; a directory that exists and
+// cannot be read is a different error, because the plugins in it would be
+// lost, and so is a path through a symbolic link whose target is missing
+// (see absentDir).
+var ErrStoreNotCreated = errors.New("cplane store: directory does not exist and cannot be created")
+
 // NewStore opens (creating if needed) the directory a store lives in.
 func NewStore(dir string) (*Store, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("cplane store: empty directory")
 	}
+	missing := absentDir(dir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
+		if missing {
+			return nil, fmt.Errorf("%w: %q: %w", ErrStoreNotCreated, dir, err)
+		}
 		return nil, fmt.Errorf("cplane store: %w", err)
 	}
 	// MkdirAll can create several parent links. Flush those too, including
@@ -141,6 +156,34 @@ func NewStore(dir string) (*Store, error) {
 		return nil, fmt.Errorf("cplane store: %w", err)
 	}
 	return &Store{dir: dir, sids: sids}, nil
+}
+
+// absentDir reports whether dir is missing and could not be anywhere else:
+// its deepest component that exists is a directory or a file, not a
+// symbolic link that leads nowhere. Such a link (to a volume that is not
+// mounted) may name a store that holds plugins, and so does a component
+// that cannot be looked up.
+func absentDir(dir string) bool {
+	dir = filepath.Clean(dir)
+	for p := dir; ; p = filepath.Dir(p) {
+		fi, err := os.Lstat(p)
+		if err == nil {
+			if p == dir {
+				return false
+			}
+			if fi.Mode()&fs.ModeSymlink == 0 {
+				return true
+			}
+			_, err := os.Stat(p)
+			return err == nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return false
+		}
+		if filepath.Dir(p) == p {
+			return false
+		}
+	}
 }
 
 // Dir is where the store keeps its files.

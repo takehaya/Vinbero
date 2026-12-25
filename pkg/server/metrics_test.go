@@ -22,7 +22,7 @@ func TestServer_MetricsEndpointMountedPerInstance(t *testing.T) {
 		srv := NewServer(
 			cfg, nil, nil, nil,
 			locator.NewManager(), vrfbgp.NewManager(),
-			nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+			nil, nil, nil, nil, nil, nil, nil, nil, nil,
 			zap.NewNop(),
 		)
 		srv.Setup()

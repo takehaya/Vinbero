@@ -275,7 +275,7 @@ sequenceDiagram
     V-->>Op: [{mode: H.Encaps, trigger_prefix: "10.0.0.0/24"},<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24"}]
 ```
 
-`mode` accepts only the values for which the map's PROG_ARRAY has a built-in program, plus the plugin slots. Whether a plugin is registered in the slot is not checked, so until one is, packets go on to the kernel without encap. Headendv4 accepts H.Encaps, H.Encaps.Red, H.M.GTP4.D, H.M.GTP4.D (F-TEID) and the plugin slots (16-31). Headendv6 adds H.Insert and H.Insert.Red to these, and its GTP modes are H.M.GTP6.D and its F-TEID version. With UNSPECIFIED, H.Insert for IPv4, an L2 mode and so on, the tail call would fail and packets would go to the kernel without encap, so such requests are rejected at create time. `segments` must be IPv6 unicast addresses that other nodes can reach; IPv4, IPv4-mapped, loopback, link-local and multicast addresses and empty segments are rejected. `src_addr` gets the same check in the modes that write it into the packet as its source. H.Insert and H.Insert.Red keep the packet's own source, and the F-TEID modes use the session's source, so these modes do not write `src_addr` into the packet and only check that it parses as an address. Built-in modes need at least one segment, except the F-TEID modes, which use the session's segments. A plugin slot entry can be created without segments (leave out `--segments` on the CLI). H.Insert also puts the original destination into the SRH, so it allows up to 9 segments. Get returns the entry for exactly the given prefix, and returns NotFound when only an entry for a wider prefix that contains it exists. Delete likewise returns an error starting with `not found` when there is no entry for the prefix.
+`mode` accepts only the values for which the map's PROG_ARRAY has a built-in program, plus the plugin slots. Whether a plugin is registered in the slot is not checked. Until one is, a packet the kernel would forward is dropped and counted as `SLOT_EMPTY_DROP`, so that it does not leave without encap; a packet the kernel does not forward (one to an address of this node, one it has no route for) goes on to the kernel, and so does any packet of an entry in a tenant VRF, which the kernel routes in that VRF ([troubleshooting.md](troubleshooting.md#ingress-vrf--parsing--srh--hop-limit)). Headendv4 accepts H.Encaps, H.Encaps.Red, H.M.GTP4.D, H.M.GTP4.D (F-TEID) and the plugin slots (16-31). Headendv6 adds H.Insert and H.Insert.Red to these, and its GTP modes are H.M.GTP6.D and its F-TEID version. With UNSPECIFIED, H.Insert for IPv4, an L2 mode and so on, the tail call would fail for every packet, so such requests are rejected at create time. `segments` must be IPv6 unicast addresses that other nodes can reach; IPv4, IPv4-mapped, loopback, link-local and multicast addresses and empty segments are rejected. `src_addr` gets the same check in the modes that write it into the packet as its source. H.Insert and H.Insert.Red keep the packet's own source, and the F-TEID modes use the session's source, so these modes do not write `src_addr` into the packet and only check that it parses as an address. Built-in modes need at least one segment, except the F-TEID modes, which use the session's segments. A plugin slot entry can be created without segments (leave out `--segments` on the CLI). H.Insert also puts the original destination into the SRH, so it allows up to 9 segments. Get returns the entry for exactly the given prefix, and returns NotFound when only an entry for a wider prefix that contains it exists. Delete likewise returns an error starting with `not found` when there is no entry for the prefix.
 
 Headend entries are told apart by `{vrf_id, prefix}`. A request without `vrf_name`, List and Flush included, works on the entries of the global VRF (vrf_id 0), and `all_vrfs` selects every VRF. Naming a VRF selects that VRF's entries, and a VRF that does not exist is rejected (no VRF is created). The data plane looks a packet up in the entries of its ingress AC's VRF ([vrf.md](vrf.md#vrfs-of-headend-entries)).
 
@@ -333,7 +333,7 @@ sequenceDiagram
 
 ## End.DX4 / End.DX6 (L3 cross-connect)
 
-An L3 cross-connect that decapsulates SRv6 packets and forwards them directly to a specific next hop, without a VRF.
+An L3 cross-connect that decapsulates SRv6 packets and forwards them directly to a specific next hop, without a VRF. `vrf_name` is not used: a SID given one is still created (it must name an existing device), but it is not stored, and vinberod logs a warning when it creates such a SID. Use End.DT4 / End.DT6 to look the packet up in a VRF's table.
 
 ```mermaid
 sequenceDiagram
@@ -343,11 +343,12 @@ sequenceDiagram
 
     Note over Op,R3: Phase 1: register endpoint SIDs
 
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4}
-    R3-->>R3: write BPF sid_function_map
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4,<br/>nexthop: "192.0.2.1"}
+    R3-->>R3: write aux map (nexthop)<br/>→ write BPF sid_function_map
     R3-->>Op: Created
 
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6,<br/>nexthop: "fc00:34::4"}
+    R3-->>R3: write aux map (nexthop)<br/>→ write BPF sid_function_map
     R3-->>Op: Created
 
     Note over Op,R3: Phase 2: configure headend rules
@@ -359,10 +360,10 @@ sequenceDiagram
     R1-->>Op: Created
 
     Note over Op,R3: Packet flow
-    Note right of R3: End.DX4: SRv6 decap → forward the inner IPv4 by FIB lookup<br/>End.DX6: SRv6 decap → forward the inner IPv6 by FIB lookup
+    Note right of R3: End.DX4: SRv6 decap → send the inner IPv4 to 192.0.2.1<br/>End.DX6: SRv6 decap → send the inner IPv6 to fc00:34::4
 ```
 
-Compared with End.DT4/DT6: the DT behaviors route the destination in a VRF table, while the DX behaviors only do a FIB lookup, with no VRF.
+Compared with End.DT4/DT6: the DT behaviors route the destination in a VRF table, while the DX behaviors send the inner packet to the adjacency `nexthop` names, with no VRF (RFC 8986 Sec.4.4 and 4.5). End.DX4 takes an IPv4 nexthop and End.DX6 an IPv6 one; a link-local End.DX6 nexthop names its interface, as for End.X. The adjacency is looked up as for End.X's USD flavor ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency)): an unresolved neighbour goes to tc, a nexthop without a route is dropped, and an inner packet of the other IP version is dropped. A nexthop the data plane cannot forward to (a link-local one without its interface, a multicast, loopback or reserved one, or one of the other family) is accepted with a warning in the log and not kept, so that the inner packet is looked up on the ingress interface, as without `nexthop` and with `::` or `0.0.0.0` (no nexthop, as in Linux); only a value that is no IP address, or a zone or `oif` that names no interface or two different ones, is refused. Until this change, a nexthop given at create was not kept and such a SID forwarded by that lookup; it sends to the nexthop once it is created again (a SID kept across a restart keeps its earlier entry until then). A DX SID that a daemon of v0.1.1 or earlier created with `plugin_aux_raw` or `plugin_aux_json` must be created again: those bytes would now be read as its nexthop.
 
 ---
 
@@ -377,26 +378,28 @@ sequenceDiagram
 
     Note over Op,V: Basic End.X
 
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1"}
-    V-->>V: parse nexthop → write aux map (nexthop variant)<br/>→ write sid_function_map (aux_index!=0)
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1%eth0"}
+    V-->>V: parse nexthop → eth0 to its ifindex (2)<br/>→ write aux map (nexthop variant, nexthop + oif)<br/>→ write sid_function_map (aux_index!=0)
     V-->>Op: Created
 
     Note over Op,V: End.X with a flavor (PSP: Penultimate Segment Pop)
 
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fe80::2", flavor: PSP}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fc00:12::2", flavor: PSP}
     V-->>V: set the flavor flag → write BPF map
     V-->>Op: Created
 
     Note over Op,V: Check
 
     Op->>V: SidFunctionGet<br/>{trigger_prefix: "fc00:1::a/128"}
-    V-->>Op: {action: End.X, nexthop: "fe80::1",<br/>flavor: NONE}
+    V-->>Op: {action: End.X, nexthop: "fe80::1", oif: 2,<br/>flavor: NONE}
 ```
 
 Flavors:
 - PSP (Penultimate Segment Pop): removes the SRH at SL=1 and forwards the packet
 - USP (Ultimate Segment Pop): removes the SRH at SL=0 and leaves the next header to the kernel
 - USD (Ultimate Segment Decapsulation): at SL=0, removes the whole outer header
+
+A global nexthop is looked up with `bpf_fib_lookup`. A link-local nexthop names its interface, with a zone (`fe80::1%eth0`, or `%2` by ifindex) or with `oif`, and every packet to it is handed to tc, which sends it with `bpf_redirect_neigh` ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency)). Get and List report it as `nexthop` without the zone and `oif` with the ifindex. uA and End.X(REP) take the nexthop the same way. A nexthop the data plane cannot forward to (a link-local one without its interface, a multicast or loopback one) is accepted with a warning in the log, as before: End.X and a uA that is the last uSID of its container hand its packets to the kernel, which sends them along the DA's route, and a uA that shifts, End.X(REP) and the USD flavor drop them. A zone on a global nexthop is refused.
 
 ---
 
@@ -426,6 +429,8 @@ sequenceDiagram
 
 Use case: switching SRv6 policies at a domain boundary (inter-domain SRv6).
 
+The inserted SRH ends at the next segment of the SRH it was put in front of. The policy may end without PSP: a SID that receives an SRH with Segments Left 0 followed by another SRH pops the spent one and serves the one behind it, as RFC 8986 Sec.4.1 goes on to the next header. So the last segment of the inserted policy can be End.DT4, or an End that goes on along the original SRH. This holds for a packet that reaches the SID from the network and for one an End, or a uN shift, on this node hands to it. One spent SRH is popped; a second one behind it is left to the SID's behavior. The C-SID behaviors (uN, uA, uT, REPLACE-CSID), whose DA can still hold segments at Segments Left 0, and plugin SIDs get the packet as it arrived, so a policy that ends at one of them ends with PSP.
+
 Checks at create time: End.B6 accepts only 1 to 9 segments with `H_INSERT` or `H_INSERT_RED`, and End.B6.Encaps only 1 to 10 segments with `H_ENCAPS` or `H_ENCAPS_RED` (`UNSPECIFIED` works as `H_INSERT` / `H_ENCAPS`). For a SID with no segments, too many segments, or a mode the action does not run, the data plane would drop every packet or run in a different mode, so the create fails. End.DX2 requires a non-zero `oif` for the same reason. End.B6.Encaps writes `src_addr` as the source of the outer IPv6 header, so it requires an IPv6 address other than `::`. The End.B6 insert does not read `src_addr`, so it can be left out.
 
 ---
@@ -447,7 +452,7 @@ sequenceDiagram
 
     Note over Op,GW: Uplink: GTP-U/IPv6 → SRv6 (End.M.GTP6.D)
 
-    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>args_offset: 8}
+    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"],<br/>args_offset: 8}
     GW-->>GW: write aux map (gtp6d variant)
     GW-->>Op: Created
 
@@ -466,7 +471,9 @@ sequenceDiagram
     Note over Op,GW: GTP-U ↔ SRv6 conversion Ready
 ```
 
-About `args_offset`: Args.Mob.Session (the TEID and so on) is stored from byte `args_offset` of the 128-bit SID. Args.Mob.Session is 9 bytes for GTP4 (End.M.GTP4.E, H.M.GTP4.D) and 5 bytes for GTP6 (End.M.GTP6.D, End.M.GTP6.D.Di, End.M.GTP6.E, H.M.GTP6.D), so to keep it inside the SID, specify 0-7 for GTP4 and 0-11 for GTP6. The API rejects values outside these ranges. Headend modes that do not write Args.Mob.Session, such as H.Encaps, do not use `args_offset`; Headendv4 accepts 0-15 and Headendv6 0-11. H.M.GTP4.D and H.M.GTP6.D write the arguments into the last SID of `segments` (SRH[0]), and into the outer destination only when there is one segment. The SIDs before it are sent as configured, so they still match a /128 SID. In the example above, the arguments go into `fc00:3::3`, and the destination `fc00:2::1` is left unchanged. End.M.GTP4.E and End.M.GTP6.E read the arguments from their own destination address, so the length of `trigger_prefix` must be at most `args_offset`×8 bits (/56 or shorter for `args_offset` 7, /64 or shorter for 8). End.M.GTP6.D writes the arguments into the last SID (SRH[0]), and into the destination too only when the next SID is the last one. It never writes them into its own SID, so its own SID can be registered as a /128.
+About `args_offset`: Args.Mob.Session (the TEID and so on) is stored from byte `args_offset` of the 128-bit SID. Args.Mob.Session is 9 bytes for GTP4 (End.M.GTP4.E, H.M.GTP4.D) and 5 bytes for GTP6 (End.M.GTP6.D, End.M.GTP6.D.Di, End.M.GTP6.E, H.M.GTP6.D), so to keep it inside the SID, specify 0-7 for GTP4 and 0-11 for GTP6. The API rejects values outside these ranges. End.M.GTP6.D, H.M.GTP4.D and H.M.GTP6.D write the arguments into a SID the packet is sent to, so `args_offset` cannot be omitted for them and 0 is rejected: a SID starts with its locator, and arguments written from byte 0 would overwrite it and send the packet nowhere. End.M.GTP6.D.Di does not read `args_offset`. Headend modes that do not write Args.Mob.Session, such as H.Encaps, do not use `args_offset`; Headendv4 accepts 0-15 and Headendv6 0-11. H.M.GTP4.D and H.M.GTP6.D write the arguments into the last SID of `segments` (SRH[0]), and into the outer destination only when there is one segment. The SIDs before it are sent as configured, so they still match a /128 SID. In the example above, the arguments go into `fc00:3::3`, and the destination `fc00:2::1` is left unchanged. End.M.GTP4.E and End.M.GTP6.E read the arguments from their own destination address, so the length of `trigger_prefix` must be at most `args_offset`×8 bits (/56 or shorter for `args_offset` 7, /64 or shorter for 8). End.M.GTP6.D writes the arguments into the last SID (SRH[0]), and into the destination too only when the next SID is the last one. It never writes them into its own SID, so its own SID can be registered as a /128.
+
+End.M.GTP6.D takes two forms of input. GTP-U/IPv6 without an SRH, sent by a legacy gNB to the SID (RFC 9433 §6.3), is encapsulated into the SR policy given by `segments` from the source `src_addr`, as H.M.GTP6.D does for a headend entry: the destination is the first SID and the arguments go into the last SID. A SID created without `segments` leaves such packets to the kernel, or to an H.M.GTP6.D headend whose prefix covers the SID, as before. GTP-U carried behind an SRH with Segments Left 1 or more is Vinbero's own form: the SID removes the UDP and GTP-U headers and sends the packet to the next SID of that SRH, with or without `segments`. A GTP-U packet behind an SRH with Segments Left 0 is not converted.
 
 ---
 

@@ -23,7 +23,7 @@ graph LR
 3. router2がfc00:2::1でEnd操作を実行（SL減少、次のセグメントへ）
 4. **router3 (Vinbero XDP)** がfc00:3::3でEnd.DX6を実行:
    - 外側IPv6+SRHヘッダを除去
-   - 内側IPv6パケットをFIBルックアップで転送
+   - 内側IPv6パケットをFIBルックアップで転送 (SID に `--nexthop` が無いため。指定するとその adjacency へ送ります)
 5. host2がping6を受信
 
 ## クイックスタート

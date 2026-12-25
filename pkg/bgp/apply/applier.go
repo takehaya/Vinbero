@@ -166,9 +166,9 @@ type Applier struct {
 	// evpnMu and vpnMu.
 	evpnSerialMu sync.Mutex
 	// evpnMu serializes the EVPN receive state (evpnTable.peers/fdb/mcast)
-	// between the GoBGP RouteHandler goroutine (applyEVPN) and the RPC-driven
-	// ReplayEVPN (VrfBridgeAttach / commitBinding re-pull the loc-rib after
-	// the EVPN import surface widens). Same pattern as mupMu.
+	// between the GoBGP RouteHandler goroutine (applyEVPN) and a replay of
+	// the loc-rib (ReplayEVPN, or the server's loc-rib replayer after the
+	// EVPN import surface widens). Same pattern as mupMu.
 	evpnMu sync.Mutex
 	// trackedRetry asks for another ReconcileTracked pass (see
 	// SetTrackedRetry). The receive path and the RPC-driven reconciles use
@@ -317,22 +317,25 @@ func (a *Applier) SetMUPDefaultAllow(allow bool) { a.mupDefaultAllow = allow }
 // BGP-learned prefixes. It is meant for graceful shutdown so those
 // routes do not outlive the process. Nothing stays recorded, so neither a
 // unicast pass still running nor a late withdraw installs a route again after
-// it. Headend map
-// entries are owner-tagged and reconciled separately.
+// it. When the kernel's routes cannot be listed, it removes the routes this
+// run recorded (written, or still to be written or removed) and returns the
+// listing's error, which says that routes outside that record, such as an
+// earlier run's, were not checked. Headend map entries are owner-tagged and
+// reconciled separately.
 func (a *Applier) CleanupFIB() error {
 	a.unicast.mu.Lock()
-	clear(a.unicast.paths)
-	clear(a.unicast.installed)
-	clear(a.unicast.pending)
-	routes, err := a.fib.List()
+	recorded := a.unicast.recordedPrefixesLocked()
+	a.unicast.forget()
 	var errs []error
+	prefixes, err := a.listedUnicast()
 	if err != nil {
-		errs = append(errs, fmt.Errorf("list BGP FIB routes: %w", err))
-	} else {
-		for _, r := range routes {
-			if derr := a.fib.Delete(r.Prefix); derr != nil {
-				errs = append(errs, derr)
-			}
+		prefixes = recorded
+		errs = append(errs, fmt.Errorf("list BGP FIB routes (removing the %d this run recorded; any other is not checked): %w",
+			len(recorded), err))
+	}
+	for _, p := range prefixes {
+		if derr := a.fib.Delete(p); derr != nil {
+			errs = append(errs, derr)
 		}
 	}
 	a.unicast.mu.Unlock()
@@ -340,6 +343,19 @@ func (a *Applier) CleanupFIB() error {
 		errs = append(errs, irbErr)
 	}
 	return errors.Join(errs...)
+}
+
+// listedUnicast are the prefixes of the kernel routes fib.List reports.
+func (a *Applier) listedUnicast() ([]netip.Prefix, error) {
+	routes, err := a.fib.List()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]netip.Prefix, 0, len(routes))
+	for _, r := range routes {
+		out = append(out, r.Prefix)
+	}
+	return out, nil
 }
 
 // Apply is the bgp.RouteHandler entry point.
@@ -849,9 +865,8 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdra
 		a.logger.Error(msg, zap.String("prefix", ur.Prefix), zap.Error(err))
 		return
 	}
-	if nh, ok := u.installed[prefix]; ok {
-		a.logger.Info("unicast route installed",
-			zap.String("prefix", ur.Prefix), zap.Stringer("nexthop", nh))
+	if r, ok := u.installed[prefix]; ok {
+		a.logger.Info("unicast route installed", r.logFields(prefix)...)
 	}
 }
 

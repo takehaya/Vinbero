@@ -218,3 +218,48 @@ func TestSidFunctionDeleteFailedOwnerRowUnbindsCircuit(t *testing.T) {
 		t.Errorf("the removed SID's circuit is still bound")
 	}
 }
+
+// Re-creating an End.AD SID on its circuit with another inner type drops
+// the End.AD cache row, also one a forward packet learned through the old
+// entry between the circuit bind and the SID write. An identical re-apply
+// keeps the row: End.AD drops return packets until it is learned again.
+func TestSidFunctionRebindDropsAdCacheLearnedDuringCreate(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	mapOps := bpf.NewMapOperations(objs)
+	s := NewSidFunctionServer(mapOps, nil, nil, nil)
+	const prefix = "fc00:2::50/128"
+	key := bpf.ServiceIngressKey{Ifindex: 13, VlanId: 0}
+	seed := func() {
+		t.Helper()
+		if err := objs.AdCacheMap.Update(&key, &bpf.AdCacheVal{Valid: 1, HdrLen: 48}, 0); err != nil {
+			t.Fatalf("seed ad cache: %v", err)
+		}
+	}
+	cached := func() bool {
+		var v bpf.AdCacheVal
+		return objs.AdCacheMap.Lookup(&key, &v) == nil
+	}
+	createSid(t, s, adProxy(prefix, 13, 13))
+	seed()
+
+	createSid(t, s, adProxy(prefix, 13, 13))
+	if !cached() {
+		t.Error("an identical re-apply dropped the End.AD cache row")
+	}
+
+	s.afterCircuitBind = func(p string) {
+		if p == prefix {
+			seed() // a forward packet through the old IPv4 entry
+		}
+	}
+	v6 := adProxy(prefix, 13, 13)
+	v6.InnerType = v1.Srv6ProxyInnerType_SRV6_PROXY_INNER_TYPE_IPV6
+	createSid(t, s, v6)
+	if cached() {
+		t.Error("the End.AD cache row learned through the old entry survived the re-create")
+	}
+}

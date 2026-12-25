@@ -27,7 +27,7 @@ graph LR
    - FDB miss → bridge br100にredirectしてfloodする
 6. host2がARP requestを受信し、replyを返す
 
-2回目以降のユニキャストは、FDB学習済みのため直接対向PEにSRv6 encapされます。
+2回目以降のユニキャストは、FDB学習済みのため直接対向PEにSRv6 encapされます。End.DT2 は、frame の outer source が `--remote-src-addr`（相手の PE が encap に使う source）に一致する peer に MAC を学習します。`--remote-src-addr` を付けずに作った peer は自分の `--src-addr` で引かれるので、この構成ではどの frame にも一致しません。
 
 ## クイックスタート
 
@@ -61,7 +61,8 @@ sudo ip netns exec dt2-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
 
 # BdPeer: BD 100のリモートPE（router3）を登録
 sudo ip netns exec dt2-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
-  peer create --bd-id 100 --src-addr fc00:1::1 --segments fc00:2::1,fc00:3::3
+  peer create --bd-id 100 --src-addr fc00:1::1 --remote-src-addr fc00:3::3 \
+  --segments fc00:2::1,fc00:3::3
 ```
 
 ### 3. router3の設定（decap + return path）
@@ -78,7 +79,8 @@ sudo ip netns exec dt2-router3 ../../out/bin/vinbero -s http://127.0.0.1:8083 \
 
 # BdPeer: return path
 sudo ip netns exec dt2-router3 ../../out/bin/vinbero -s http://127.0.0.1:8083 \
-  peer create --bd-id 100 --src-addr fc00:3::3 --segments fc00:2::2,fc00:1::2
+  peer create --bd-id 100 --src-addr fc00:3::3 --remote-src-addr fc00:1::1 \
+  --segments fc00:2::2,fc00:1::2
 ```
 
 ### 4. テスト

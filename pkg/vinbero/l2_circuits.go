@@ -26,6 +26,7 @@ type l2CircuitMaps interface {
 	GetHeadendL2Esi(ifindex uint32, vlanID uint16) ([bpf.ESILen]byte, error)
 	HasHeadendL2(ifindex uint32) (bool, error)
 	DeleteHeadendL2Where(match func(ifindex uint32) bool) (int, error)
+	ListHeadendL2() (map[bpf.HeadendL2Key]*bpf.HeadendEntry, error)
 }
 
 // l2CircuitStore keeps the circuit records. *netresource.ResourceManager
@@ -66,7 +67,14 @@ type L2Circuits struct {
 	// linkByIndex looks an interface up; found is false when there is none.
 	// Tests replace it.
 	linkByIndex func(ifindex uint32) (link LinkID, found bool, err error)
-	logger      *zap.Logger
+	// bridgeVlanPorts lists the VLAN devices that are bridge ports, for the
+	// setup checks (l2_setup_check.go). Tests replace it.
+	bridgeVlanPorts func() (map[portVLAN]bridgeVlanPort, error)
+	// vlanDevice reads the port and VLAN of a VLAN device by name, for
+	// CheckBridgeMembers; found is false for any other link. Tests replace
+	// it.
+	vlanDevice func(name string) (dev portVLAN, found bool, err error)
+	logger     *zap.Logger
 }
 
 // NewL2Circuits returns the circuit book over maps and store. A nil store
@@ -75,7 +83,7 @@ func NewL2Circuits(maps l2CircuitMaps, store l2CircuitStore, logger *zap.Logger)
 	if logger == nil {
 		logger = zap.NewNop()
 	}
-	return &L2Circuits{maps: maps, store: store, linkByIndex: netlinkLinkByIndex, logger: logger}
+	return &L2Circuits{maps: maps, store: store, linkByIndex: netlinkLinkByIndex, bridgeVlanPorts: netlinkBridgeVlanPorts, vlanDevice: netlinkVlanDevice, logger: logger}
 }
 
 func netlinkLinkByIndex(ifindex uint32) (LinkID, bool, error) {
@@ -143,10 +151,21 @@ func indexOfCircuit(recs []netresource.ManagedL2Circuit, ifindex uint32, vlan ui
 // Create writes the circuit and saves it. The entry it replaces, if any, is
 // read first: when the write, the check that the interface still exists or
 // the save fails, the map gets that entry back, so a failed create changes
-// neither the map nor the state file.
+// neither the map nor the state file. A created circuit that is part of a
+// bridge-domain setup the data plane cannot serve is logged
+// (l2_setup_check.go).
 func (c *L2Circuits) Create(ckt L2Circuit) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	err := c.createLocked(ckt)
+	c.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	c.checkSetup(ckt)
+	return nil
+}
+
+func (c *L2Circuits) createLocked(ckt L2Circuit) error {
 	ifindex, vlan := ckt.Link.Ifindex, ckt.VLAN
 	prev, err := c.maps.GetHeadendL2(ifindex, vlan)
 	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {

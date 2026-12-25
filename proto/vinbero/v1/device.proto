@@ -23,6 +23,25 @@ message Device {
   uint32 ifindex = 2; // server-assigned
   string mode = 3; // XDP attach mode: "driver" | "generic" | "offload"
   bool config = 4; // declared in internal.devices: not persisted, and DeviceDetach refuses it
+  RxVlanOffload rx_vlan_offload = 5; // the RX VLAN offload, as of the attach or the device watch's last look
+}
+
+// RxVlanOffload is what the RX VLAN offload of an attached device means for
+// the data plane. A NIC with it on takes the VLAN tag out of each frame it
+// receives, so XDP sees the frame as an untagged one; vinberod turns it off
+// at attach when the device lets it.
+enum RxVlanOffload {
+  RX_VLAN_OFFLOAD_UNSPECIFIED = 0; // not read: the features could not be read, or an older daemon
+  RX_VLAN_OFFLOAD_OFF = 1; // the device leaves the tag in the frame
+  RX_VLAN_OFFLOAD_TURNED_OFF = 2; // vinberod turned it off; it is turned back on when the device leaves the data plane
+  // on, and vinberod could not turn it off (fixed, or the change failed):
+  // tagged frames reach XDP without their tag and are classified as untagged
+  // frames of the port
+  RX_VLAN_OFFLOAD_ON = 3;
+  // a software device (veth, bond, ...): its own feature takes no tag out;
+  // the device that hands it the frames decides (a veth's peer with
+  // tx-vlan-hw-insert, a bond's ports), and vinberod changes neither
+  RX_VLAN_OFFLOAD_SOFTWARE = 4;
 }
 
 message DeviceAttachRequest {

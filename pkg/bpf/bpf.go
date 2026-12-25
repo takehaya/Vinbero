@@ -118,7 +118,7 @@ func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) error 
 			setting:    "headend_l2",
 			capacity:   entries.HeadendL2.Capacity,
 			multiplier: 1,
-			maps:       []string{"headend_l2_map", "headend_l2_ext_map", "bd_local_esi_map"},
+			maps:       []string{"headend_l2_map", "headend_l2_ext_map", "bd_local_esi_map", "bd_es_port_map"},
 		},
 		{
 			setting:    "fdb",
@@ -352,7 +352,8 @@ func endpointBuiltinProgs(objs *BpfObjects) map[uint32]*ebpf.Program {
 
 // HasEndpointBuiltinProgram reports whether a built-in action has a program
 // in sid_endpoint_progs. A SID of any other built-in value tail-calls an
-// empty slot, and its packets go to the kernel unprocessed.
+// empty slot, and its packets are not processed: dropped when the kernel
+// would forward them, handed to the kernel otherwise (slot_empty_verdict).
 func HasEndpointBuiltinProgram(action uint32) bool {
 	_, ok := endpointBuiltinProgs(&BpfObjects{})[action]
 	return ok
