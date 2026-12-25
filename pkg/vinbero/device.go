@@ -347,7 +347,7 @@ func (v *Vinbero) sameInterfaceLocked(a *deviceAttachment, name, mode string) (*
 		v.logger.Debug("look up an attached interface", zap.String("device", a.Name), zap.Error(err))
 	} else if !alive {
 		v.dropLocked(a, "interface is gone; another interface has its ifindex")
-		f.gone = append(f.gone, a)
+		f.forget(a)
 	}
 	_ = v.saveFollowLocked(f) // the caller waits for the state file
 	if !alive && err == nil {

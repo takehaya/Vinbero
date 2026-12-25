@@ -29,17 +29,59 @@ type nameLookup interface {
 // deviceFollow is one pass that follows renames with look, and what the
 // pass changes in the state file: the runtime devices renamed (old name to
 // new), every device renamed, whose runtime ACs follow, and the
-// attachments forgotten because their interface is gone and another took
-// their name.
+// records of the runtime devices forgotten because their interface is
+// gone (and another may have taken their name). The renames and the records
+// go by the name an attachment had when the pass began (origin).
 type deviceFollow struct {
 	look      nameLookup
 	renames   map[string]string
 	acRenames map[string]vrf.InterfaceRename
-	gone      []*deviceAttachment
+	origin    map[*deviceAttachment]string
+	gone      []string
 }
 
 func newDeviceFollow(look nameLookup) *deviceFollow {
-	return &deviceFollow{look: look, renames: map[string]string{}, acRenames: map[string]vrf.InterfaceRename{}}
+	return &deviceFollow{look: look, renames: map[string]string{}, acRenames: map[string]vrf.InterfaceRename{},
+		origin: map[*deviceAttachment]string{}}
+}
+
+// forget records that a, dropped because its interface is gone, leaves the
+// state file under the name it had when the pass began, and without the
+// rename the pass noted for it: a rename that a gone interface was followed
+// by before its deletion must not take its record onto a name another
+// interface has.
+func (f *deviceFollow) forget(a *deviceAttachment) {
+	name := a.Name
+	if from, seen := f.origin[a]; seen {
+		name = from
+		delete(f.renames, from)
+		delete(f.acRenames, from)
+	}
+	if !a.Config {
+		f.gone = append(f.gone, name)
+	}
+}
+
+// note records that a, named old, has the name cur now. An attachment
+// followed twice in one pass (its interface renamed again between two
+// lookups) is renamed once, from the name it had when the pass began: two
+// renames that each give a name to a different interface never meet on
+// one name in the state file.
+func (f *deviceFollow) note(a *deviceAttachment, old, cur string) {
+	from, seen := f.origin[a]
+	if !seen {
+		from = old
+		f.origin[a] = old
+	}
+	delete(f.renames, from)
+	delete(f.acRenames, from)
+	if from == cur {
+		return
+	}
+	f.acRenames[from] = vrf.InterfaceRename{Name: cur, Ifindex: uint32(a.Ifindex)}
+	if !a.Config {
+		f.renames[from] = cur
+	}
 }
 
 // watchLookup is the device watch's nameLookup: it asks with the watch's
@@ -117,14 +159,13 @@ func (v *Vinbero) followLocked(a *deviceAttachment, f *deviceFollow) (bool, erro
 	a.Name = cur
 	v.attached[cur] = a
 	v.noteFormerNameLocked(a, old)
-	f.acRenames[old] = vrf.InterfaceRename{Name: cur, Ifindex: uint32(a.Ifindex)}
+	f.note(a, old, cur)
 	if a.Config {
 		v.logger.Warn("A device of internal.devices was renamed; it stays attached under its new name, "+
 			"and the next start does not find it until internal.devices names it so",
 			zap.String("was", old), zap.String("device", cur), zap.Int("ifindex", a.Ifindex))
 		return true, nil
 	}
-	f.renames[old] = cur
 	v.logger.Info("Attached device follows its interface", zap.String("was", old), zap.String("device", cur),
 		zap.Int("ifindex", a.Ifindex))
 	return true, nil
@@ -167,7 +208,7 @@ func (v *Vinbero) vacateForLocked(name string, f *deviceFollow) error {
 	}
 	if !alive {
 		v.dropLocked(b, "interface is gone; another interface has its name")
-		f.gone = append(f.gone, b)
+		f.forget(b)
 		return nil
 	}
 	if v.attached[name] == b {
@@ -205,13 +246,7 @@ func (v *Vinbero) saveFollowLocked(f *deviceFollow) (saved func()) {
 		waits = append(waits, v.renameACs(f.acRenames))
 	}
 	if v.resMgr != nil && (len(f.renames) > 0 || len(f.gone) > 0) {
-		var gone []string
-		for _, b := range f.gone {
-			if !b.Config {
-				gone = append(gone, b.Name)
-			}
-		}
-		waits = append(waits, v.resMgr.RemoveDevicesLater(gone...), v.resMgr.RenameDevicesLater(f.renames))
+		waits = append(waits, v.resMgr.RemoveDevicesLater(f.gone...), v.resMgr.RenameDevicesLater(f.renames))
 	}
 	return func() {
 		for _, wait := range waits {
@@ -261,7 +296,7 @@ func (v *Vinbero) stateSynced() func() error {
 
 // followRenamedLocked follows the renames of the attached interfaces that
 // do not have the name present (name to ifindex, older than the lock) gives
-// them, and drops those whose interface is gone, into f.gone at once: a
+// them, and drops those whose interface is gone (f.forget) at once: a
 // rename onto the name of one of them, later in the loop, must find the
 // name free and keep the record it takes over. A lookup that fails leaves
 // the attachment as it is, for the next sweep. Caller holds v.devMu.
@@ -276,7 +311,7 @@ func (v *Vinbero) followRenamedLocked(present map[string]int, f *deviceFollow) {
 			v.logger.Debug("device watch: look up an attached interface", zap.String("device", a.Name), zap.Error(err))
 		case !alive:
 			v.dropLocked(a, "interface is gone")
-			f.gone = append(f.gone, a)
+			f.forget(a)
 		}
 	}
 }
