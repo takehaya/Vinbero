@@ -690,15 +690,16 @@ func (x *VrfBgpListResponse) GetBindings() []*VrfBgpBinding {
 }
 
 // UpdateBinding overwrites an existing binding's families and other
-// fields entirely. expected_version is reserved for P2 optimistic
-// concurrency control; in P0 it must be empty.
+// fields entirely (NOT_FOUND when no binding exists).
 type UpdateBindingRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	Binding         *VrfBgpBinding `protobuf:"bytes,1,opt,name=binding,proto3" json:"binding,omitempty"`
-	ExpectedVersion string         `protobuf:"bytes,2,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
+	Binding *VrfBgpBinding `protobuf:"bytes,1,opt,name=binding,proto3" json:"binding,omitempty"`
+	// Must be empty: a non-empty expected_version is refused with
+	// UNIMPLEMENTED until optimistic concurrency control exists.
+	ExpectedVersion string `protobuf:"bytes,2,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
 }
 
 func (x *UpdateBindingRequest) Reset() {
@@ -753,7 +754,7 @@ type UpdateBindingResponse struct {
 	unknownFields protoimpl.UnknownFields
 
 	Binding *VrfBgpBinding `protobuf:"bytes,1,opt,name=binding,proto3" json:"binding,omitempty"`
-	Version string         `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"` // populated in P2; placeholder in P0
+	Version string         `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"` // reserved for optimistic concurrency; always empty today
 }
 
 func (x *UpdateBindingResponse) Reset() {
