@@ -263,10 +263,12 @@ func decodeSegmentList(v *gobgppkt.TunnelEncapSubTLVSRSegmentList) ([]netip.Addr
 			continue // Type I/J/K etc.: unsupported, skip
 		}
 		addr, ok := netip.AddrFromSlice(b.SID)
-		// A transport SID must be an SRv6 (IPv6) SID. A malformed or IPv4
-		// SID makes this whole list unusable -- dropping just that SID
-		// would steer along a path the advertiser never described.
-		if !ok || !addr.Is6() {
+		// A transport SID must be an SRv6 SID another node can be reached
+		// at: a global-scope IPv6 unicast address. A malformed or IPv4 SID,
+		// and ::, ::1, a link-local, multicast or IPv4-mapped address, make
+		// this whole list unusable -- dropping just that SID would steer
+		// along a path the advertiser never described.
+		if !ok || !usableSegmentSID(addr) {
 			return nil, nil, false
 		}
 		segments = append(segments, addr)
@@ -286,6 +288,12 @@ func decodeSegmentList(v *gobgppkt.TunnelEncapSubTLVSRSegmentList) ([]netip.Addr
 		metas = nil
 	}
 	return segments, metas, true
+}
+
+// usableSegmentSID reports whether addr can be a segment of an SRv6 segment
+// list: a global-scope IPv6 unicast address that is not IPv4-mapped.
+func usableSegmentSID(addr netip.Addr) bool {
+	return addr.Is6() && !addr.Is4In6() && addr.IsGlobalUnicast()
 }
 
 func decodeSegmentTypeBMeta(b *gobgppkt.SegmentTypeB) bgp.SRPolicySegmentMeta {

@@ -248,6 +248,8 @@ One SR Policy groups several candidate paths and selects one of them as active. 
 
 When carried over BGP, a candidate is expressed by the NLRI {distinguisher, color, endpoint} and the Tunnel Encapsulation attribute (RFC 9830, SAFI 73). The distinguisher tells apart several originators for the same {color, endpoint}.
 
+A received segment list with a Type B segment whose SID is not a global-scope IPv6 unicast address (an IPv4 SID, or `::`, loopback, link-local, multicast or IPv4-mapped) is not used; the candidate keeps its other lists.
+
 ### Selecting the active path
 
 When the same {color, endpoint} has several candidates, one is selected as active by highest preference first, then strongest origin, then lowest originator, and finally highest distinguisher (RFC 9256 §2.9). A candidate whose segment list is empty, or too long to fit in forwarding, is not selected, and neither is one meant for another headend ([Intended headends](#intended-headends-route-targets-and-no_advertise)).

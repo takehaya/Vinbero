@@ -248,6 +248,8 @@ SR Policy は path の定義で、{color, endpoint} で識別します (RFC 9256
 
 candidate は BGP で運ぶときは NLRI {distinguisher, color, endpoint} と Tunnel Encapsulation 属性で表します (RFC 9830, SAFI 73)。distinguisher は同じ {color, endpoint} に対する複数の出し手を区別します。
 
+受けた segment list に、SID が global scope の IPv6 unicast アドレスでない Type B segment (IPv4 の SID、または `::`、loopback、link-local、multicast、IPv4-mapped) があれば、その list は使わず、candidate はほかの list を残します。
+
 ### active の選び方
 
 同じ {color, endpoint} に複数の candidate があるとき、preference の高い順、次に origin の強い順、次に originator の小さい順、最後に distinguisher の大きい順で active を 1 つ選びます (RFC 9256 §2.9)。segment list が空、または長すぎて転送に乗せられない candidate と、別の headend に宛てた candidate は選びません ([宛先の headend](#宛先の-headend-route-target-と-no_advertise))。
