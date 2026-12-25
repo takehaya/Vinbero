@@ -660,9 +660,9 @@ func TestController_ReceivePrefixesFollowGrantedScope(t *testing.T) {
 	}{
 		{"default to the grant", "", 1, ""},
 		{"wider than the grant", `, "receive_prefixes": ["10.0.0.0/8"]`, 1,
-			"opaque-session receive prefixes outside the granted headend prefixes: 10.0.0.0/8 kept as [10.2.0.0/16]"},
+			"opaque-session receive prefixes outside the granted headend prefixes: 10.0.0.0/8 narrowed to 1 granted prefixes"},
 		{"outside the grant", `, "receive_prefixes": ["10.9.0.0/16"]`, 0,
-			"opaque-session receive prefixes outside the granted headend prefixes: 10.9.0.0/16 kept as []"},
+			"opaque-session receive prefixes outside the granted headend prefixes: 10.9.0.0/16 dropped"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -755,9 +755,10 @@ func TestController_AuxAcceptsEverySessionArgument(t *testing.T) {
 // More distinct arguments than the aux holds still load: the endpoint
 // accepts the first maxSessionArgs and the rest are named in a warning.
 func TestController_TooManySessionArguments(t *testing.T) {
+	const extra = 500
 	var sessions []string
-	for i := 0; i <= maxSessionArgs; i++ {
-		sessions = append(sessions, fmt.Sprintf(`{"prefix": "10.1.%d.0/24", "session_arg": %d}`, i, i+1))
+	for i := 0; i < maxSessionArgs+extra; i++ {
+		sessions = append(sessions, fmt.Sprintf(`{"prefix": "10.%d.%d.0/24", "session_arg": %d}`, 1+i/256, i%256, i+1))
 	}
 	cfg := strings.Replace(retryConfig, `"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 4097}]`,
 		`"local_sessions": [`+strings.Join(sessions, ",")+`]`, 1)
@@ -771,10 +772,13 @@ func TestController_TooManySessionArguments(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ctrl.cfg.args) != maxSessionArgs || !slices.Equal(ctrl.cfg.unaccepted, []uint32{maxSessionArgs + 1}) {
-		t.Fatalf("accepted %d arguments, left out %v", len(ctrl.cfg.args), ctrl.cfg.unaccepted)
+	if len(ctrl.cfg.args) != maxSessionArgs || len(ctrl.cfg.unaccepted) != extra || ctrl.cfg.unaccepted[0] != maxSessionArgs+1 {
+		t.Fatalf("accepted %d arguments, left out %d starting %v", len(ctrl.cfg.args), len(ctrl.cfg.unaccepted), ctrl.cfg.unaccepted[:1])
 	}
-	want := fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for [%d]", maxSessionArgs, maxSessionArgs+1)
+	// The warning names a few and counts the rest: the host refuses a log
+	// line longer than 4096 bytes.
+	want := fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for 64, 65, 66, 67, 68, 69, 70, 71 and %d more",
+		maxSessionArgs, extra-maxLogged)
 	if !slices.Contains(warnings, want) {
 		t.Errorf("warnings %q, want %q", warnings, want)
 	}

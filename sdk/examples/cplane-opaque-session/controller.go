@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
@@ -218,10 +219,30 @@ func parseSessionSpecs(cfg *Config, granted []netip.Prefix) error {
 		kept, whole := clipToScope(p.Masked(), granted)
 		cfg.receive = append(cfg.receive, kept...)
 		if !whole {
-			cfg.clipped = append(cfg.clipped, fmt.Sprintf("%s kept as %v", p.Masked(), kept))
+			cfg.clipped = append(cfg.clipped, describeClip(p.Masked(), kept))
 		}
 	}
 	return nil
+}
+
+// maxLogged bounds how many items one warning names. The host refuses a log
+// line longer than 4096 bytes, which would hide the warning altogether.
+const maxLogged = 8
+
+// someOf joins up to maxLogged items and says how many more there are.
+func someOf(items []string) string {
+	if len(items) <= maxLogged {
+		return strings.Join(items, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(items[:maxLogged], ", "), len(items)-maxLogged)
+}
+
+// describeClip says what clipping kept of a configured receive prefix.
+func describeClip(p netip.Prefix, kept []netip.Prefix) string {
+	if len(kept) == 0 {
+		return p.String() + " dropped"
+	}
+	return fmt.Sprintf("%s narrowed to %d granted prefixes", p, len(kept))
 }
 
 // clipToScope returns the part of p inside the granted headend prefixes, and
@@ -330,12 +351,15 @@ func NewController(raw []byte, grants cplane.Grants, client *cplane.Client, log 
 		return nil, err
 	}
 	if len(cfg.clipped) > 0 {
-		log(cplane.LogWarn, "opaque-session receive prefixes outside the granted headend prefixes: "+
-			strings.Join(cfg.clipped, ", "))
+		log(cplane.LogWarn, "opaque-session receive prefixes outside the granted headend prefixes: "+someOf(cfg.clipped))
 	}
 	if len(cfg.unaccepted) > 0 {
-		log(cplane.LogWarn, fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for %v",
-			maxSessionArgs, cfg.unaccepted))
+		left := make([]string, len(cfg.unaccepted))
+		for i, arg := range cfg.unaccepted {
+			left[i] = strconv.FormatUint(uint64(arg), 10)
+		}
+		log(cplane.LogWarn, fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for %s",
+			maxSessionArgs, someOf(left)))
 	}
 	c := &Controller{
 		cfg:           cfg,

@@ -2,6 +2,7 @@ package opaquecontroller_test
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -832,10 +833,10 @@ func TestReceivePrefixesClippedToGrantedScope(t *testing.T) {
 	}{
 		{"wider than the grant", `["10.0.0.0/8"]`,
 			[]*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1:0:1::")},
-			"opaquecontroller: receive prefixes outside the granted headend prefixes: 10.0.0.0/8 kept as [10.200.0.0/16]"},
+			"opaquecontroller: receive prefixes outside the granted headend prefixes: 10.0.0.0/8 narrowed to 1 granted prefixes"},
 		{"partly outside the grant", `["10.200.1.0/24","10.9.0.0/16"]`,
 			[]*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1:0:1::")},
-			"opaquecontroller: receive prefixes outside the granted headend prefixes: 10.9.0.0/16 kept as []"},
+			"opaquecontroller: receive prefixes outside the granted headend prefixes: 10.9.0.0/16 dropped"},
 		{"inside the grant", `["10.200.0.0/16"]`,
 			[]*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1:0:1::")}, ""},
 	}
@@ -915,4 +916,21 @@ func (h *kindRefusingHost) Begin(kind cplane.Kind) uint64 {
 		return 0
 	}
 	return h.recordingHost.Begin(kind)
+}
+
+// The clipping warning names a few prefixes and counts the rest: the host
+// refuses a log line longer than 4096 bytes, which would hide it.
+func TestClippingWarningStaysShort(t *testing.T) {
+	var receive []string
+	for i := range 300 {
+		receive = append(receive, fmt.Sprintf(`"10.%d.%d.0/24"`, 1+i/256, i%256))
+	}
+	host := &recordingHost{features: allFeatures}
+	_, logs := newController(t, `{"receive_prefixes":[`+strings.Join(receive, ",")+`]}`, receiverGrants, host)
+	want := "opaquecontroller: receive prefixes outside the granted headend prefixes: " +
+		"10.1.0.0/24 dropped, 10.1.1.0/24 dropped, 10.1.2.0/24 dropped, 10.1.3.0/24 dropped, " +
+		"10.1.4.0/24 dropped, 10.1.5.0/24 dropped, 10.1.6.0/24 dropped, 10.1.7.0/24 dropped and 292 more"
+	if len(logs.lines) != 1 || logs.lines[0].msg != want {
+		t.Fatalf("logs %v, want %q", logs.lines, want)
+	}
 }

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/netip"
 	"sort"
-	"strings"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
 )
@@ -65,19 +64,18 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 		return nil, err
 	}
 	if len(cfg.clipped) > 0 {
-		log(cplane.LogWarn, fmt.Sprintf("opaquecontroller: receive prefixes outside the granted headend prefixes: %s",
-			strings.Join(cfg.clipped, ", ")))
+		log(cplane.LogWarn, "opaquecontroller: receive prefixes outside the granted headend prefixes: "+someOf(cfg.clipped))
 	}
 	wantLocal := len(cfg.Sessions) > 0 && cfg.Locator != "" && cfg.EndpointSlot != 0 && hasCap(grants, cplane.CapabilityLocalSID)
 	c := &Controller{
-		cfg:        cfg,
-		grants:     grants,
-		client:     client,
-		log:        log,
-		view:       cplane.NewOpaqueRouteView(),
-		wantLocal:  wantLocal,
-		localOwed:  wantLocal,
-		canAdv:     wantLocal && hasCap(grants, cplane.CapabilityAdvertise),
+		cfg:       cfg,
+		grants:    grants,
+		client:    client,
+		log:       log,
+		view:      cplane.NewOpaqueRouteView(),
+		wantLocal: wantLocal,
+		localOwed: wantLocal,
+		canAdv:    wantLocal && hasCap(grants, cplane.CapabilityAdvertise),
 		// With no receive prefix left the headend set is still declared,
 		// empty, so the headends of an earlier instance under the same
 		// name are removed.
