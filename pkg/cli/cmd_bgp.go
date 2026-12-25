@@ -591,7 +591,7 @@ func mupKeyFlags() []cli.Flag {
 		&cli.StringFlag{Name: "rd", Required: true, Usage: "Route distinguisher"},
 		&cli.StringFlag{Name: "prefix", Usage: "isd segment prefix / t1st UE prefix (CIDR)"},
 		&cli.StringFlag{Name: "address", Usage: "dsd direct-segment endpoint address"},
-		&cli.UintFlag{Name: "teid", Usage: "GTP-U TEID (t1st / t2st)"},
+		&cli.UintFlag{Name: "teid", Usage: "t2st GTP-U TEID (a t1st is keyed on rd + prefix; its TEID is ignored)"},
 		&cli.UintFlag{Name: "teid-len", Value: 32, Usage: "t2st TEID prefix bits"},
 		&cli.StringFlag{Name: "endpoint", Usage: "t2st GTP tunnel endpoint"},
 	}

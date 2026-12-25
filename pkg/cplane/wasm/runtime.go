@@ -145,6 +145,8 @@ type Instance struct {
 	// configuration is reported with.
 	configuring     bool
 	configureReason string
+	// applyLog bounds the warnings a refused apply call writes.
+	applyLog RepeatLog
 
 	// callMu serializes every call into the guest.
 	//
@@ -326,6 +328,7 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 		started: time.Now(),
 		runtime: rt,
 	}
+	inst.applyLog.Allow = inst.logAllowed
 	inst.nowMonotonic = cfg.NowMonotonic
 	if inst.nowMonotonic == nil {
 		inst.nowMonotonic = func() int64 { return monotonicSince(inst.started) }

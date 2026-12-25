@@ -19,6 +19,7 @@
 #include "core/xdp_stats.h"
 #include "core/srv6.h"
 #include "core/srv6_ecmp.h"
+#include "core/ip_hop.h"
 #include "headend/srv6_headend_utils.h"
 #include "headend/srv6_headend.h"
 #include "headend/srv6_encaps.h"
