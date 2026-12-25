@@ -2267,14 +2267,19 @@ func watchIRBFacets(mgr *vrf.Manager, nw neighSVIRegistrar) error {
 }
 
 func resolveEVPNL3InputTarget(vrfBgpMgr *vrfbgp.Manager, ev bgp.RouteEvent) (string, uint16, bool) {
-	targets := vrfBgpMgr.ImportTargetsForEVPNL3(ev.EVPN.RTs)
-	if len(targets) == 0 {
-		return "", 0, false
-	}
-	if targets[0].ID == vrf.GlobalVRFID && vrfBgpMgr.EmptyForFamily(ev.Family) {
+	hostFam := vrfbgp.EVPNL3HostFamily(ev.EVPN)
+	targets, defaultAllow := vrfBgpMgr.ImportTargetsForEVPNL3(ev.EVPN.RTs, hostFam)
+	if defaultAllow {
 		return "", 0, true
 	}
-	return targets[0].Name, 0, true
+	// The applier installs a host route in no bridge-only VRF; an RT5 goes
+	// to every VRF that imports it.
+	for _, t := range targets {
+		if hostFam == "" || !vrfBgpMgr.VRF().IsBridgeOnly(t.Name) {
+			return t.Name, 0, true
+		}
+	}
+	return "", 0, false
 }
 
 func loadVRFEntry(v config.VRFConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vrf.BridgeOps, lg *zap.Logger) error {

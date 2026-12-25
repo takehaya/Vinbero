@@ -111,7 +111,7 @@ XDP の data plane は、受信が headend エントリを引いて H.Encaps し
 - source locator を別の prefix で登録し直したとき: 書き込み済みのエントリも、登録の RPC の中で送信元を新しい prefix に書き換えます。peer が経路を送り直す必要はありません。対象は、L3VPN の ECMP group と trigger、EVPN の RT2 (unicast) と RT3 (BUM) の bd_peer、EVPN aliasing の group と ES peer、MUP の T1ST と T2ST です。EVPN の bd_peer は同じ index のまま書き換えるので、FDB のエントリと BUM の flood の slot は変わりません。MUP T2ST の gate は送信元を持たないので書き換えません。ECMP group を書き換えると liveness の bitmap は初期化されますが、prober は登録し直す時点の down の判定を引き継ぎます。書き換えに失敗したエントリは、後述の再試行で書き直します (その間、bd_peer は元の送信元のまま、aliasing の segment は PE ごとの転送に戻ります)。bd_peer の書き換えは bridge domain ごとにまとめ、BUM の flood の状態はその BD について 1 回だけ作り直します。bd_peer_reverse_map のエントリは相手 PE の送信元を鍵に index と ESI を持つだけで、自分の送信元に依らないので書き換えません。同じ prefix で登録し直した場合は、何も書き換えません。`mup_gtp4_source_prefix` で VRF ごとの送信元を埋め込む GTP4 の T1ST は、locator を使わないので、その送信元のままです。plugin が src_addr を省略して宣言した headend エントリは、宣言したときの送信元のままで、plugin が宣言し直すまで変わりません。
 - source locator の削除: 書き込み済みのエントリは、持っている送信元のまま転送を続けます。削除時に warning を 1 回出します。新しいエントリ (届いた経路の最初の書き込み) は、locator を登録し直すまで書き込みません。送信元を埋め込む GTP4 の T1ST は待たせません。書き込み済みのエントリへの変更は待たせず、そのエントリが持っている送信元で書き込みます。その間に埋め込みが無くなった GTP4 の T1ST は、最後に見た locator のアドレスで書き込み、一度も見ていなければ、持っている送信元で書き込みます。ECMP や aliasing の group から抜けた member はすぐに外れ、MUP の SID の解決し直しや、書き込み済みの PE の背後で新しく学習した MAC もそのまま反映します。送信元が記録されていない aliasing の segment は、PE ごとの転送に戻します。経路が無くなったエントリの撤去も、locator が無くても行います。
 
-> **binding を減らすときの注意**: `vinbero vrf-bgp unbind`、`vrf-bgp rt remove`、`vrf-bgp family remove` などで、vpnv4 / vpnv6 の RT を持つ binding が 1 つも無くなると、その family は default-allow に戻り、受信済みの経路がすべて data plane に入ります。binding が無いノードを起動したときと同じ結果です。このとき vinberod は warning を 1 回出します。ある tenant の経路を外したいだけなら、最後の binding を消す代わりに、残す側の import RT を持つ binding を置いてください。
+> **binding を減らすときの注意**: `vinbero vrf-bgp unbind`、`vrf-bgp rt remove`、`vrf-bgp family remove` などで、vpnv4 / vpnv6 の RT を持つ binding が 1 つも無くなると、その family は default-allow に戻り、受信済みの経路がすべて data plane に入ります。binding が無いノードを起動したときと同じ結果です。このとき vinberod は warning を 1 回出します。EVPN の L3 の経路も、EVPN の RT を持つ最後の binding が無くなると同じになります ([受信した L3 経路のインストール](#受信した-l3-経路のインストール-rt5--rt2-の-host-route))。ある tenant の経路を外したいだけなら、最後の binding を消す代わりに、残す側の import RT を持つ binding を置いてください。
 
 binding の変更による評価し直しは、RPC とは別の goroutine で非同期に行い、RPC はその完了を待ちません。binding の変更は、どの経路で行われても binding の管理側が 1 回ずつ検出するので、後の変更で元に戻った変更も評価し直されます。実行中に届いた要求は次の 1 回にまとめます。評価し直しと、後で述べる loc-rib の受け取り直しで落とした経路は、経路ごとではなく件数で 1 行だけ log に出します。どの VRF も取り込まない VPN と EVPN RT5 の経路で 1 行、どの bridge domain も取り込まない EVPN RT1、RT2、RT3 の経路で別の 1 行です。
 
@@ -382,6 +382,16 @@ flowchart LR
     FDB --> DP
     MC --> DP
 ```
+
+### 受信した L3 経路のインストール (RT5 / RT2 の host route)
+
+RT5 (IP Prefix) と、IP アドレスと L3 service SID を持つ RT2 (Dual-TLV、symmetric IRB) の host route は L3 の経路です。L3VPN の経路と同じく VRF の headend エントリとして install し、bridge facet を必要としません。bridge facet を持ち、kernel device も AC も持たない VRF には host route を入れません。これは経路が届いたときと、EVPN の loc-rib を評価し直すときに判断します。そのような VRF でも、取り込む RT5 は入れます。まだその VRF で packet を引くことはありませんが、最初の device や AC より先に bind した VRF は、その間に届いた RT5 を、device や AC が付いた時点で評価し直さずに route します。
+
+- EVPN の RT を持つ binding が 1 つも無い間は、受信した RT5 と host route をすべて global VRF に install します。vpnv4 / vpnv6 の RT を持つ binding が無い間の L3VPN の経路と同じです。EVPN の RT を持つ最初の binding でこの既定は終わります。bridge facet だけを持つ VRF の binding、つまり L2 だけの EVPN instance の binding でも終わります。EVPN を bridge するだけの PE が、border leaf の default route も含めて、すべての tenant の RT5 と host route を global VRF に install しないようにするためです。後で述べるように vpnv4 / vpnv6 の import RT で host route を取り込む symmetric IRB の L3 VRF は、それだけでは既定を終わらせません。既定が終わると、global VRF にあった経路はそれを取り込む VRF へ移り、ほかは撤去します。EVPN の RT を持つ最後の binding を unbind すると、経路は global VRF に戻ります。どちらのときも EVPN の loc-rib を評価し直し、vinberod は warning を出します。既定が終わった後に EVPN import RT を持つ VRF がどれも bridge facet だけを持つとき (L2 だけの EVI の binding で終わったときなど) は、RT5 はそれらの VRF に入りますが、device か AC が付くまでそこで packet を引くことはありません。warning はそのことを言い、それらの VRF の名前を挙げます。既定が効いている間は、global VRF に install する最初の経路についても、既定が始まるたびに 1 度 warning を出します。
+- RT5 は、その RT のどれかを EVPN import RT に持つ binding の VRF すべてに入れます。
+- host route も同じ VRF に入れます。加えて、EVPN import RT を持たない binding の VRF が symmetric IRB の bridge domain の L3 VRF なら、IPv4 の host route をその vpnv4 import RT で、IPv6 の host route をその vpnv6 import RT で取り込みます。これは auto-advertise がそのような bridge domain の配下の host の RT2 に付ける RT と同じ規則です。その RT2 には bridge domain の EVPN export RT と、L3 VRF の EVPN export RT、L3 VRF が持たなければその vpnv4 と vpnv6 の export RT が付きます。L3 VRF を同じ形で bind した Vinbero の PE 同士は、EVPN RT でも vpnv4 / vpnv6 の RT だけでも、L3 VRF を bind した family の IP の host route を互いに install します (vpnv6 の RT だけで bind した L3 VRF は、その RT で IPv4 の host route を取り込みません)。EVPN import RT も、そこへ route する symmetric IRB facet も持たない VRF は、vpnv4 / vpnv6 の RT で EVPN の経路を取り込みません。RT2 に別の RT を付ける PE (L3 VNI の RT を付ける FRR など) から取り込むには、その RT を L3 VRF の EVPN import RT にします。
+- symmetric IRB facet の attach と detach は、その L3 VRF が vpnv4 / vpnv6 の import RT で host route を取り込むとき、EVPN の loc-rib を評価し直します。その VRF の vpnv4 / vpnv6 の import RT を変えたときも同じです。
+- L3 SID を持つのに、route する VRF のどれにも host route が入らない RT2 は、経路ごとではなく RT の組ごとに 1 度 warning を出します。EVPN の loc-rib を評価し直すたびに、もう 1 度出します。
 
 ### EVPN の経路を複数の neighbor から受けた場合
 
