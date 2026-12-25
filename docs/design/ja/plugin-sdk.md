@@ -245,7 +245,7 @@ RO の 28 本のうち 24 本は `BPF_F_RDONLY_PROG` 付きで作ります。こ
 
 **起動時の load**: 登録の記録から load し直すときにも、この節と「戻りの契約」の規則 (RO map への書き込み、種類をまたぐ tail call、`SEC("xdp")` 以外の program など) を検査します。更新の前に、記録してある plugin を `vinbero plugin validate --type <種類>` で確かめてください。
 
-**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、aux の判別が読みます)、`fdb_map`、`headend_l2_ext_map`、`sr_policy_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。閉じるには構造の変更が要ります (たとえば plugin から戻った後の built-in が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
+**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、aux の判別が読みます)、`fdb_map`、`headend_l2_ext_map`、`sr_policy_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。どの program も書かない `sr_policy_map` は、定義に `BPF_F_RDONLY_PROG` を付ければ閉じます。ほかの map では構造の変更が要ります (たとえば plugin から戻った後の built-in が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
 
 ### headend map の key
 

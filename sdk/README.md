@@ -235,7 +235,8 @@ layout (it is decoded from the on-wire raw bytes via
 - `examples/plugin-acl-prefix/` - source-prefix ACL driven by aux
   (`vinbero_ipv6_prefix_t`), three-router E2E demo
 - `examples/simple-acl/` - IPv6 source ACL via hash map,
-  `CALL_WITH_CONST_L3` helper demo (build + validate only)
+  `CALL_WITH_CONST_L3` helper demo; `pkg/bpf/plugin_slot_forward_test.go`
+  runs it
 - `examples/plugin-end/` - SRv6 End written as an endpoint plugin, with the
   packet rewritten in a subprogram; compared with the built-in End by
   `pkg/bpf/plugin_slot_bench_test.go`

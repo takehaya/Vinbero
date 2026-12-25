@@ -223,7 +223,7 @@ wire 上の raw bytes から `encoding/binary` で decode されるためです�
 - `examples/plugin-counter/` は、aux で増分を決めるパケットカウンタで、3 台のルータによる E2E のデモです。
 - `examples/plugin-acl-prefix/` は、aux (`vinbero_ipv6_prefix_t`) で動く source prefix の ACL で、3 台のルータによる E2E のデモです。
 - `examples/simple-acl/` は、hash map による IPv6 の source の ACL で、`CALL_WITH_CONST_L3` helper のデモです。
-  ビルドと検証だけを行います。
+  `pkg/bpf/plugin_slot_forward_test.go` が実行して確かめます。
 - `examples/plugin-end/` は、SRv6 End を endpoint の plugin として書き、パケットの書き換えを subprogram で行う例です。
   `pkg/bpf/plugin_slot_bench_test.go` が built-in の End と比べます。
 - `examples/plugin-h-encaps/` は、IPv4 の SRv6 H.Encaps を headend_v4 の plugin として書いた例です。

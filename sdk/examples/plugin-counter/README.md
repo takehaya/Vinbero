@@ -93,6 +93,10 @@ sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8
 # Point the SID at the plugin
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
   sid create --trigger-prefix fc00:2::32/128 --action 32
+
+# Point router1's encap route at the plugin SID
+sudo ip netns exec plgcnt-router1 ip -6 route replace fc00:3::/64 \
+  encap seg6 mode encap segs fc00:2::32,fc00:3::3 dev plgcnt-rt1rt2
 ```
 
 ### 3. Test
