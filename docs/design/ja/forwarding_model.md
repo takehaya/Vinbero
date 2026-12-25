@@ -161,7 +161,7 @@ vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifinde
 - パケットを書き換えて送る behavior (End、End.T、End.AN、End.X、uN と uA の shift、REPLACE-CSID) は、出口へ redirect する前に tag を取り除きます。uA と End.X(REP) が adjacency の neighbour を解決できずに tc へ渡すフレーム、H.Insert と End.B6 の SRH の挿入、End.AM の service への転送と service からの戻りも同じです。
 - パケットを書き換えて送る behavior が、経路が無いなどの理由で FIB の lookup の後に kernel へ渡すフレームは、tag を付けたまま渡します。kernel は入口の VLAN の device でフレームを受け取ります。decap した後のフレームと、tc へ渡すフレームには tag がありません。
 - service からの戻りの L3 の回線は、tag が 1 つまでのフレームを処理します。QinQ のフレームが届くと、payload の型が合わないフレームとして kernel に渡します。
-- GTP-U を外す headend (H.M.GTP4.D、H.M.GTP6.D) は、H.Encaps と同じく、外側の IP、UDP、GTP-U のヘッダと一緒に tag を取り除きます。変換したフレームを kernel へ渡すときも tag はありません。End.M.GTP6.D は、パケットを書き換えて送るほかの behavior と同じく、redirect する前に tag を取り除き、kernel へ渡すフレームには tag を付けたまま渡します。End.M.GTP4.E と End.M.GTP6.E は外側の IPv6 ヘッダと一緒に tag を取り除くので、組み立てた GTP-U のフレームには tc や kernel へ渡すときも tag がありません。kernel はそのフレームを、入口の VLAN の device ではなく親の device で受け取ります。
+- GTP-U を外す headend (H.M.GTP4.D、H.M.GTP6.D) は、H.Encaps と同じく、外側の IP、UDP、GTP-U のヘッダと一緒に tag を取り除きます。変換したフレームを kernel へ渡すときも tag はありません。End.M.GTP6.D は、SRH の後ろの GTP-U については、パケットを書き換えて送るほかの behavior と同じく、redirect する前に tag を取り除き、kernel へ渡すフレームには tag を付けたまま渡します。SRH の無い GTP-U は H.M.GTP6.D と同じく変換し、外側のヘッダと一緒に tag を取り除きます。End.M.GTP4.E と End.M.GTP6.E は外側の IPv6 ヘッダと一緒に tag を取り除くので、組み立てた GTP-U のフレームには tc や kernel へ渡すときも tag がありません。kernel はそのフレームを、入口の VLAN の device ではなく親の device で受け取ります。
 - フレーム全体を運ぶ L2 の headend と Ethernet 型の service の戻りの回線は対象外で、tag もフレームの一部として運びます。
 
 ## default と explicit という共通パターン

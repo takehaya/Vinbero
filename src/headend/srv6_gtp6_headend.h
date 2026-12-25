@@ -80,6 +80,10 @@ static __always_inline int gtp6_d_build_srv6_policy(
     __u8 inner_proto;
     if (detect_inner_proto((void *)ip6h + strip_len, data_end, &inner_proto) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
+    // At least the inner IP header, as End.M.GTP6.D's SRv6 form asks.
+    __u16 inner_min = inner_proto == IPPROTO_IPV6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr);
+    if (inner_total_len < inner_min)
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     int srh_len = 8 + (16 * pol->num_segments);
     int add_len = (int)sizeof(struct ipv6hdr) + srh_len;

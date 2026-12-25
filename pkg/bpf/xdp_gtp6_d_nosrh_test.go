@@ -120,6 +120,18 @@ func TestXDPProgEndMGtp6DWithoutSRHLeftAlone(t *testing.T) {
 			t.Errorf("DA = %v, want the H.Encaps segment fd00:e1::1", got)
 		}
 	})
+	// To the GTP-U port but not a G-PDU (an Echo Request): the SID runs and
+	// hands it to the kernel as it was (S10-S11).
+	t.Run("Echo Request", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionGTP6DPolicy(sid+"/128", 8, "fd00:200::1", []string{"fd00:d1::100"})
+		pkt := gtpu(t)
+		pkt[ethHeaderLen+ipv6HeaderLen+8+1] = 1 // GTP-U message type: Echo Request
+		in := append([]byte(nil), pkt...)
+		if ret, out := h.run(pkt); ret != XDP_PASS || !bytes.Equal(out, in) {
+			t.Fatalf("got %d, changed %v; want XDP_PASS and the packet as it was", ret, !bytes.Equal(out, in))
+		}
+	})
 	t.Run("not GTP-U", func(t *testing.T) {
 		h := newXDPTestHelper(t)
 		h.createSidFunctionGTP6DPolicy(sid+"/128", 8, "fd00:200::1", []string{"fd00:d1::100"})
@@ -174,9 +186,10 @@ func TestXDPProgEndMGtp6DWithoutSRHFlowLabel(t *testing.T) {
 	}
 }
 
-// A GTP-U/IPv6 packet whose Payload Length runs past the frame is dropped
-// by the build End.M.GTP6.D and H.M.GTP6.D share, instead of leaving with a
-// Payload Length that counts bytes it does not have.
+// A GTP-U/IPv6 packet whose Payload Length runs past the frame, or ends
+// before a whole inner IP header, is dropped by the build End.M.GTP6.D and
+// H.M.GTP6.D share, instead of leaving with a Payload Length that counts
+// bytes it does not have or a truncated inner packet.
 func TestXDPProgGtp6DPayloadLengthPastFrame(t *testing.T) {
 	h := newXDPTestHelperWithStats(t)
 	h.createSidFunctionGTP6DPolicy("fc00:1::d6/128", 8, "fd00:200::1", []string{"fd00:d1::100"})
@@ -190,12 +203,17 @@ func TestXDPProgGtp6DPayloadLengthPastFrame(t *testing.T) {
 			must(t, "build", err)
 			pl := binary.BigEndian.Uint16(pkt[ethHeaderLen+4:])
 			binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], pl+8)
+			short := append([]byte(nil), pkt...)
+			// A Payload Length that ends inside the inner IPv4 header.
+			binary.BigEndian.PutUint16(short[ethHeaderLen+4:], pl-gtpInnerLen+10)
 			delta := statDelta(t, h)
-			if ret, _ := h.run(pkt); ret != XDP_DROP {
-				t.Fatalf("got %d, want XDP_DROP", ret)
+			for _, p := range [][]byte{pkt, short} {
+				if ret, _ := h.run(p); ret != XDP_DROP {
+					t.Fatalf("got %d, want XDP_DROP", ret)
+				}
 			}
-			if got := delta("GTP_DROP"); got != 1 {
-				t.Errorf("GTP_DROP +%d, want +1", got)
+			if got := delta("GTP_DROP"); got != 2 {
+				t.Errorf("GTP_DROP +%d, want +2", got)
 			}
 		})
 	}
