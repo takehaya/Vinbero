@@ -621,10 +621,8 @@ func (a *Applier) reconcileESKeyOnce(dk esDestKey) esOutcome {
 		return outcome
 	}
 	if d == nil {
-		var allocated bool
-		d, allocated = a.allocESDest(dk)
-		if !allocated {
-			return esDone
+		if d, outcome = a.allocESDest(dk); d == nil {
+			return outcome
 		}
 	}
 
@@ -744,32 +742,40 @@ func (a *Applier) resolveESEncapSource(dk esDestKey, d *esDest) ([bpf.IPv6AddrLe
 	}
 }
 
-func (a *Applier) allocESDest(dk esDestKey) (*esDest, bool) {
+// allocESDest reserves a group id and an ES peer index for dk. A segment that
+// finds no room -- the bridge domain's ES peer range or the segment table is
+// full -- is reported done: it forwards per PE. A failure to read bd_peer_map
+// or to get a group id is a failure, which the tracked pass retries. Caller
+// holds evpnMu.
+func (a *Applier) allocESDest(dk esDestKey) (*esDest, esOutcome) {
 	if len(a.evpn.esDests) >= maxTrackedESDest {
 		a.logger.Warn("EVPN segment table full; not aliasing",
 			zap.Uint16("bd_id", dk.bdID), zap.Int("max", maxTrackedESDest))
-		return nil, false
+		return nil, esDone
 	}
 	id, err := a.evpn.allocESGroupID()
 	if err != nil {
 		a.logger.Error("allocate EVPN ecmp group id", zap.Error(err))
-		return nil, false
+		return nil, esFailed
 	}
 	if rp, ok := a.peekRetainedESPeerLocked(dk); ok {
 		d := &esDest{groupID: id, peerIdx: rp.index, retainedPeer: true, retainedOldGroupID: rp.groupID}
 		a.evpn.esDests[dk] = d
-		return d, true
+		return d, esDone
 	}
-	idx := a.freeESPeerIndex(dk.bdID)
-	if idx >= bpf.EsPeerIndexBase+bpf.MaxEsPeersPerBd {
+	idx, listed := a.freeESPeerIndex(dk.bdID)
+	if !listed || idx >= bpf.EsPeerIndexBase+bpf.MaxEsPeersPerBd {
+		a.evpn.freeGroupIDs = append(a.evpn.freeGroupIDs, id)
+		if !listed {
+			return nil, esFailed
+		}
 		a.logger.Error("EVPN ES peer range full in bridge domain; not aliasing",
 			zap.Uint16("bd_id", dk.bdID))
-		a.evpn.freeGroupIDs = append(a.evpn.freeGroupIDs, id)
-		return nil, false
+		return nil, esDone
 	}
 	d := &esDest{groupID: id, peerIdx: idx}
 	a.evpn.esDests[dk] = d
-	return d, true
+	return d, esDone
 }
 
 func esFingerprint(members []esMember, src [bpf.IPv6AddrLen]byte) []string {
@@ -955,9 +961,9 @@ func (a *Applier) sweepSegmentMacs(dk esDestKey) bool {
 // real map nor the dest ledger holds for this bridge domain. The ledger
 // matters because a dest kept for a rebuild after a failed reconcile may
 // reserve an index whose map entry was rolled away -- a pure map scan would
-// hand that slot to a second segment. Falls back to the map-only scan when
-// the map cannot be listed.
-func (a *Applier) freeESPeerIndex(bdID uint16) uint16 {
+// hand that slot to a second segment. It reports false when the map cannot
+// be listed.
+func (a *Applier) freeESPeerIndex(bdID uint16) (uint16, bool) {
 	used := make(map[uint16]struct{})
 	for k, d := range a.evpn.esDests {
 		if k.bdID == bdID {
@@ -970,7 +976,7 @@ func (a *Applier) freeESPeerIndex(bdID uint16) uint16 {
 		// map entry was rolled away, and handing that slot out would let
 		// two segments overwrite each other's ES peer on retry.
 		a.logger.Error("list bd_peers for ES index allocation; deferring aliasing", zap.Error(err))
-		return bpf.EsPeerIndexBase + bpf.MaxEsPeersPerBd
+		return 0, false
 	}
 	for k := range peers {
 		if k.BdId == bdID {
@@ -979,10 +985,10 @@ func (a *Applier) freeESPeerIndex(bdID uint16) uint16 {
 	}
 	for i := uint16(bpf.EsPeerIndexBase); i < bpf.EsPeerIndexBase+bpf.MaxEsPeersPerBd; i++ {
 		if _, taken := used[i]; !taken {
-			return i
+			return i, true
 		}
 	}
-	return bpf.EsPeerIndexBase + bpf.MaxEsPeersPerBd
+	return bpf.EsPeerIndexBase + bpf.MaxEsPeersPerBd, true
 }
 
 // survivingContrib picks the contribution that takes over the shared {bd, MAC}
