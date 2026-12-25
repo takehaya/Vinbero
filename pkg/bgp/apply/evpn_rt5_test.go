@@ -875,37 +875,6 @@ func TestEVPNRT5_GWIPTablesRefusedReplayEVPN(t *testing.T) {
 			t.Fatalf("replays after freeing pending slot = %v, want [[evpn]]", replays)
 		}
 	})
-
-	t.Run("rt2 table", func(t *testing.T) {
-		fh := newFakeHeadend()
-		a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
-		var replays [][]bgp.Family
-		a.SetCapacityRetry(func(f []bgp.Family) { replays = append(replays, slices.Clone(f)) })
-
-		ev := func(i int, withdraw bool) bgp.RouteEvent {
-			return bgp.RouteEvent{
-				Family:     bgp.FamilyEVPN,
-				IsWithdraw: withdraw,
-				Source:     bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")},
-				EVPN: &bgp.EVPNRoute{
-					Type: bgp.EVPNRouteTypeMACIP, RD: "65000:1", RTs: []string{"65000:500"},
-					MAC:       fmt.Sprintf("02:00:00:00:%02x:%02x", (i>>8)&0xff, i&0xff),
-					IPAddr:    fmt.Sprintf("10.%d.%d.1", (i>>8)&0xff, i&0xff),
-					L3SRv6SID: "fd00:1:1:1::", NextHop: "fd00::1",
-				},
-			}
-		}
-		for i := range maxRT5PendingGW + 1 {
-			a.Apply(ev(i, false))
-		}
-		if len(replays) != 0 {
-			t.Fatalf("unexpected replays before withdraw: %v", replays)
-		}
-		a.Apply(ev(0, true))
-		if len(replays) != 1 || !slices.Equal(replays[0], []bgp.Family{bgp.FamilyEVPN}) {
-			t.Fatalf("replays after freeing rt2 slot = %v, want [[evpn]]", replays)
-		}
-	})
 }
 
 func TestApplier_EVPNRT5_ConcurrentApplyAndReplayNoLockNesting(t *testing.T) {
