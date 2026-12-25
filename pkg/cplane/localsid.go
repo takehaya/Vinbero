@@ -120,7 +120,8 @@ type AllocatedSID struct {
 	// restored marks a record loaded from a previous daemon run's inventory
 	// and stays true even after adoptRestoredDrains confirms its pinned entry,
 	// so PeerRoutesHeldUntil still protects it from retiring while graceful-
-	// restart peers may still route to it.
+	// restart peers may still route to it. What a declaration changes at the
+	// same address keeps the mark.
 	restored bool
 	// awaitingRedeclare marks a persistent SID kept across a live strict-input
 	// config replacement so expireRestored bounds its lifetime if the
@@ -714,6 +715,49 @@ func (l *LocalSIDSet) ReleaseOwner(owner bpf.OwnerTag) error {
 // each SID removal so concurrent strict input-loss escalation can stop a
 // sparing release before any local SID is removed ahead of sourced headends.
 func (l *LocalSIDSet) ReleaseOwnerIf(owner bpf.OwnerTag, allow func() bool) error {
+	return l.releaseOwnerIf(owner, allow, false)
+}
+
+// ReleaseNotLeftIf is ReleaseOwnerIf but for the SIDs an earlier run of the
+// daemon left (leftByEarlierRun). A current one waits to be declared again,
+// as after the restart, so expireRestored bounds it, and so does a held
+// drain; the other drains go on draining.
+func (l *LocalSIDSet) ReleaseNotLeftIf(owner bpf.OwnerTag, allow func() bool) error {
+	return l.releaseOwnerIf(owner, allow, true)
+}
+
+// leftByEarlierRun reports whether got was loaded from the inventory at
+// start, or still waits to be declared again.
+func (a AllocatedSID) leftByEarlierRun() bool {
+	return a.restored || a.fromInventory || a.awaitingRedeclare
+}
+
+// leftAt reports whether an earlier run's SID is at the address sid.
+func (a AllocatedSID) leftAt(sid netip.Addr) bool {
+	return a.restored && a.SID == sid
+}
+
+// toRelease is owner's current SIDs and the sorted names of those a release
+// removes. With keepLeft the ones an earlier run left are not among them and
+// wait to be declared again (ReleaseNotLeftIf).
+func (l *LocalSIDSet) toRelease(owner bpf.OwnerTag, keepLeft bool) (map[string]AllocatedSID, []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	current := l.live[owner]
+	names := make([]string, 0, len(current))
+	for name, got := range current {
+		if keepLeft && got.leftByEarlierRun() {
+			got.awaitingRedeclare = true
+			current[name] = got
+			continue
+		}
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return current, names
+}
+
+func (l *LocalSIDSet) releaseOwnerIf(owner bpf.OwnerTag, allow func() bool, keepLeft bool) error {
 	l.opMu.Lock()
 	defer l.opMu.Unlock()
 	if allow != nil && !allow() {
@@ -727,14 +771,7 @@ func (l *LocalSIDSet) ReleaseOwnerIf(owner bpf.OwnerTag, allow func() bool) erro
 			return err
 		}
 	}
-	l.mu.Lock()
-	current := l.live[owner]
-	names := make([]string, 0, len(current))
-	for name := range current {
-		names = append(names, name)
-	}
-	l.mu.Unlock()
-	sort.Strings(names)
+	current, names := l.toRelease(owner, keepLeft)
 
 	var firstErr error
 	for _, name := range names {
@@ -770,7 +807,7 @@ func (l *LocalSIDSet) ReleaseOwnerIf(owner bpf.OwnerTag, allow func() bool) erro
 		l.mu.Unlock()
 	}
 	if allow == nil || allow() {
-		if err := l.releaseDrainingIf(owner, allow); err != nil && firstErr == nil {
+		if err := l.releaseDrainingIf(owner, allow, keepLeft); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

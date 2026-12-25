@@ -573,6 +573,11 @@ func (t *sourceTracker) seenContextsLocked(r *v1.PluginRoute, path *sourcePath, 
 	return contexts, true
 }
 
+// keepsOnLoss reports whether the policy's on_input_loss is keep.
+func (t *sourceTracker) keepsOnLoss() bool {
+	return t != nil && t.policy.perGroup && !t.policy.removeOnLoss
+}
+
 // condemnLocked condemns each group naming h in a context the event does
 // not put it in. The caller holds t.mu.
 func (t *sourceTracker) condemnLocked(h uint64, path *sourcePath, contexts []string, seq uint64) bool {

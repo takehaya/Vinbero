@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -21,6 +22,15 @@ import (
 // decided (graceful restart's synchronization, or the start itself without
 // it), then until the first complete declaration of a replay begun after
 // the decision, and never longer than restoredHoldAfterDecision after it.
+//
+// The peers deliver their routes again as fast as they can after a restart,
+// so that is when a plugin's queue overflows. A lost input says nothing
+// about what an earlier run left that the restart had not left open: with
+// on_input_loss keep, its cleanup leaves all of it to the bounds above
+// (keepsLeftLocked), the headends, the local SIDs (LocalSIDSet.
+// ReleaseNotLeftIf) and the EVPN entries (compositionMaps.flushNotLeft)
+// alike. What a declaration naming no source had taken over since is given
+// back: it is restored again until a declaration takes it over once more.
 
 // restoredHoldAfterDecision bounds how long restored groups stay after
 // the restart is decided, whatever the replays did: the bound a condemned
@@ -41,9 +51,36 @@ func restoredKey(o headendOutput) string {
 
 func isRestoredKey(key string) bool { return strings.HasPrefix(key, restoredPrefix) }
 
+// giveBackLeft makes restored groups of the outputs an earlier run left
+// that groups naming no source took over since. No entry changes: each
+// keeps the value it has.
+func (s *groupStore) giveBackLeft() {
+	if len(s.left) == 0 {
+		return
+	}
+	given := map[string]*outputGroup{}
+	for key, g := range s.groups {
+		if isRestoredKey(key) || len(g.sources) > 0 {
+			continue
+		}
+		for o, e := range g.headends {
+			if _, ok := s.left[o]; !ok {
+				continue
+			}
+			delete(g.headends, o)
+			back := restoredKey(o)
+			given[back] = &outputGroup{headends: map[headendOutput]bpf.HeadendEntry{o: e}}
+			s.byOutput[o] = back
+		}
+	}
+	maps.Copy(s.groups, given)
+}
+
 // restoredState is when the restored groups of a plugin go. Guarded by
 // the plugin's mu.
 type restoredState struct {
+	// kept: the plugin started over state an earlier run left, and kept it.
+	kept bool
 	// decided: the restart is decided, at epoch (the input epoch then) and
 	// at (the time then).
 	decided bool
@@ -110,13 +147,14 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool
 	}
 	p.headend.ForgetApplied(p.owner)
 	p.groups.reset()
-	p.groups.groups, p.groups.byOutput = map[string]*outputGroup{}, map[headendOutput]string{}
+	p.groups.groups, p.groups.byOutput, p.groups.left = map[string]*outputGroup{}, map[headendOutput]string{}, map[headendOutput]struct{}{}
 	if adoptGroups {
 		if err := p.adoptRestoredHeadendsLocked(); err != nil {
 			return removed, err
 		}
 	}
 	p.mu.Lock()
+	p.restoredState.kept = true
 	// RestartDecided may have decided between the caller's reading of the
 	// decision and this: a decision once made stays.
 	if decided && !p.restoredState.decided {
@@ -149,6 +187,7 @@ func (p *PluginOps) adoptRestoredHeadendsLocked() error {
 			key := restoredKey(o)
 			p.groups.groups[key] = &outputGroup{headends: map[headendOutput]bpf.HeadendEntry{o: *e.Entry}}
 			p.groups.byOutput[o] = key
+			p.groups.left[o] = struct{}{}
 		}
 	}
 	// The maps' entries become the reconciler's record, so the replay's
@@ -195,7 +234,7 @@ func (p *PluginOps) decideRestored(now time.Time) bool {
 	if !p.restoredState.decided {
 		p.decideRestoredLocked(now)
 	}
-	if held && p.groups.sources != nil {
+	if (held || len(p.groups.left) > 0) && p.groups.sources != nil {
 		p.groups.sources.wake()
 	}
 	return held
@@ -203,7 +242,16 @@ func (p *PluginOps) decideRestored(now time.Time) bool {
 
 // decideRestoredLocked: the caller holds p.mu.
 func (p *PluginOps) decideRestoredLocked(now time.Time) {
-	p.restoredState = restoredState{decided: true, epoch: p.inputEpoch, at: now}
+	p.restoredState.decided, p.restoredState.epoch, p.restoredState.at = true, p.inputEpoch, now
+}
+
+// keepsLeftLocked reports whether the cleanup of a lost input that is not
+// strict keeps what an earlier run left: with on_input_loss keep, until the
+// bound after the restart's decision. The caller holds applyMu and p.mu.
+func (p *PluginOps) keepsLeftLocked(now time.Time) bool {
+	st := p.restoredState
+	return st.kept && p.groups.sources.keepsOnLoss() &&
+		(!st.decided || now.Before(st.at.Add(p.restoredHold())))
 }
 
 // restoredSweepDueLocked reports whether an epoch's sweep removes the
@@ -230,7 +278,7 @@ func (p *PluginOps) expireRestored() time.Duration {
 	p.mu.Lock()
 	st, removes := p.restoredState, p.gen.removesOwnerState()
 	p.mu.Unlock()
-	if (len(keys) == 0 && !unadoptedSIDs && !evpn) || !st.decided {
+	if (len(keys) == 0 && !unadoptedSIDs && !evpn && len(p.groups.left) == 0) || !st.decided {
 		return 0
 	}
 	if !removes {
@@ -241,6 +289,8 @@ func (p *PluginOps) expireRestored() time.Duration {
 	if wait := st.at.Add(p.restoredHold()).Sub(now); wait > 0 {
 		return wait
 	}
+	// From here on a lost input keeps none of it (keepsLeftLocked).
+	p.groups.left = nil
 	retry := false
 	if len(keys) > 0 {
 		items := make([]groupDeclared, 0, len(keys))
@@ -292,6 +342,9 @@ func (p *PluginOps) flushServicesLocked() error {
 		return nil
 	}
 	if p.takeoverKeepsEVPN {
+		p.mu.Lock()
+		p.restoredState.kept = true
+		p.mu.Unlock()
 		return p.services.holdRestoredEVPN(p.owner, p.delegatesBridgeDomain)
 	}
 	return p.services.flush(p.owner)

@@ -600,16 +600,23 @@ func (l *LocalSIDSet) removeDraining(owner bpf.OwnerTag, got AllocatedSID) error
 }
 
 func (l *LocalSIDSet) releaseDraining(owner bpf.OwnerTag) error {
-	return l.releaseDrainingIf(owner, nil)
+	return l.releaseDrainingIf(owner, nil, false)
 }
 
 // releaseDrainingIf removes every draining SID of owner while allow (when
-// non-nil) continues to return true.
-func (l *LocalSIDSet) releaseDrainingIf(owner bpf.OwnerTag, allow func() bool) error {
+// non-nil) continues to return true. With keepLeft the ones an earlier run
+// left stay (ReleaseNotLeftIf).
+func (l *LocalSIDSet) releaseDrainingIf(owner bpf.OwnerTag, allow func() bool, keepLeft bool) error {
 	var firstErr error
+	if keepLeft {
+		l.awaitLeftDrains(owner)
+	}
 	for _, got := range l.drainsOf(owner) {
 		if allow != nil && !allow() {
 			break
+		}
+		if keepLeft && got.leftByEarlierRun() {
+			continue
 		}
 		// A write that failed for an earlier drain stops the rest.
 		if err := l.catchUp(); err != nil {
@@ -620,6 +627,18 @@ func (l *LocalSIDSet) releaseDrainingIf(owner bpf.OwnerTag, allow func() bool) e
 		}
 	}
 	return firstErr
+}
+
+// awaitLeftDrains makes owner's held drains an earlier run left wait for
+// their name's declaration again: without it expireRestored lets them drain.
+func (l *LocalSIDSet) awaitLeftDrains(owner bpf.OwnerTag) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := range l.draining[owner] {
+		if got := &l.draining[owner][i]; got.drain.phase == drainHeld && got.leftByEarlierRun() {
+			got.awaitingRedeclare = true
+		}
+	}
 }
 
 // MarkRoutesReplayed records that owner's routes have been applied in this

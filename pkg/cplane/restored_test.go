@@ -179,25 +179,6 @@ func TestRestoreRemovesOutOfScopeHeadends(t *testing.T) {
 	}
 }
 
-// Rule 5: a queue loss while restored groups are held removes them with
-// every other output, as an input loss removes everything of the plugin.
-func TestQueueLossRemovesRestoredGroups(t *testing.T) {
-	r := newRestartRig(t, customGroupsConfig, 0)
-	_, p := r.restart(t, r.firstRun(t), true)
-	if !installed(r.ops, "10.1.9.0/24") {
-		t.Fatal("the restored group was not kept")
-	}
-	ev := vpnPath(t, "10.1.0.0/24", "fd00:2::2")
-	release := fillQueue(t, r.src, p, ev)
-	dropped := p.worker.droppedCount()
-	r.src.emit("custom-behavior", ev)
-	if p.worker.droppedCount() == dropped {
-		t.Fatal("the event was not dropped")
-	}
-	release()
-	waitFor(t, "the restored group to go with the loss", func() bool { return !installed(r.ops, "10.1.9.0/24") })
-}
-
 // Rule 6: a replay begun before the decision does not remove the
 // restored groups, though it states completeness; the decision owes
 // another replay after it. Here that one states nothing, so the restored
