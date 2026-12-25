@@ -15,11 +15,13 @@ option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 // existing SID / headend entries. Automatic advertisement of local state
 // is a Phase 2 follow-up.
 //
-// A withdraw of a key nobody advertises succeeds. A VPN, unicast or EVPN
-// withdraw of a route that another producer of the speaker advertises
-// (auto-advertise, a control-plane plugin) leaves the route advertised and
-// is an error of that key, naming the producer, unless it removed the
-// operator's own saved record of the route.
+// A withdraw of a key nobody advertises succeeds, except a T2ST withdraw
+// (BgpWithdrawMup) whose RD, endpoint and TEID match a route of another
+// teid_len, which is an error as for MupDelete (mup.proto). A VPN, unicast
+// or EVPN withdraw of a route that another producer of the speaker
+// advertises (auto-advertise, a control-plane plugin) leaves the route
+// advertised and is an error of that key, naming the producer, unless it
+// removed the operator's own saved record of the route.
 //
 // Only meaningful when vinberod runs with --bgp-enabled.
 service BgpRouteService {
