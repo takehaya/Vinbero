@@ -136,18 +136,32 @@ func hasAddr(addrs []string, want string) bool {
 	return false
 }
 
-// A start whose IRB reconcile fails after the IPv4 step (IPv6 is off on the
-// bridge) leaves the anycast IPv4 address the previous run put there.
+// failIPv6 makes the kernel refuse an IPv6 address on the link: an MTU
+// below IPv6's minimum (1280) takes the link's IPv6 device away, and an
+// address add then fails. That is past checkIRBBridgeOpen, which refuses a
+// bridge with disable_ipv6 set before anything changes.
+func failIPv6(t *testing.T, name string) {
+	t.Helper()
+	l, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetMTU(l, 1000); err != nil {
+		t.Fatalf("set the MTU of %s: %v", name, err)
+	}
+}
+
+// A start whose IRB reconcile fails after the IPv4 step (the bridge cannot
+// take IPv6 addresses) leaves the anycast IPv4 address the previous run
+// put there.
 func TestIRB_FailedStartKeepsTheAddressThatWasThere(t *testing.T) {
 	_, statePath := irbTestSetup(t)
-	if err := os.WriteFile("/proc/sys/net/ipv6/conf/br100/disable_ipv6", []byte("1"), 0o644); err != nil {
-		t.Fatalf("disable_ipv6: %v", err)
-	}
+	failIPv6(t, "br100")
 	if !hasAddr(linkAddrs(t, "br100", netlink.FAMILY_V4), "10.10.0.1/24") {
 		t.Fatal("setup: the anycast IPv4 address is not on the bridge")
 	}
 	if _, err := restart(t, statePath); err == nil {
-		t.Fatal("Reconcile succeeded with IPv6 off on the bridge")
+		t.Fatal("Reconcile succeeded on a bridge that refuses IPv6 addresses")
 	}
 	if got := linkAddrs(t, "br100", netlink.FAMILY_V4); !hasAddr(got, "10.10.0.1/24") {
 		t.Fatalf("the failed start removed 10.10.0.1/24, which was on the bridge before it: %v", got)
@@ -176,11 +190,9 @@ func TestIRB_FailedFirstAttachKeepsTheOperatorsAddress(t *testing.T) {
 	if err := netlink.AddrAdd(br, v4); err != nil {
 		t.Fatalf("AddrAdd: %v", err)
 	}
-	if err := os.WriteFile("/proc/sys/net/ipv6/conf/br100/disable_ipv6", []byte("1"), 0o644); err != nil {
-		t.Fatalf("disable_ipv6: %v", err)
-	}
+	failIPv6(t, "br100")
 	if err := m.ConfigureIRB("br100", "tenant-a", "02:00:00:00:01:00", "10.10.0.1/24", "2001:db8:10::1/64", "evi-100", "symmetric", false); err == nil {
-		t.Fatal("ConfigureIRB succeeded with IPv6 off on the bridge")
+		t.Fatal("ConfigureIRB succeeded on a bridge that refuses IPv6 addresses")
 	}
 	if got := linkAddrs(t, "br100", netlink.FAMILY_V4); !hasAddr(got, "10.10.0.1/24") {
 		t.Fatalf("the failed attach removed the operator's 10.10.0.1/24: %v", got)
