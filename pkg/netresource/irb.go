@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/vishvananda/netlink"
@@ -276,12 +277,8 @@ func (m *ResourceManager) applyIRBNetlink(
 	}
 
 	// Lock BR_SET_MAC_ADDR before enslaving so bridge MAC stays fixed across
-	// port churn. Only a MAC that differs is set: the kernel answers every
-	// set, of the same MAC too, with NETDEV_CHANGEADDR, on which ARP and ND
-	// flush the bridge's neighbours, the permanent SVI neighbours that a
-	// restart keeps included. A bridge that has the anycast MAC already got
-	// it from an earlier set, which locked it.
-	if !slices.Equal(prevMAC, params.mac) {
+	// port churn (needMACSet).
+	if needMACSet(bridgeName, prevMAC, params.mac) {
 		if err := netlink.LinkSetHardwareAddr(brLink, params.mac); err != nil {
 			return nil, fmt.Errorf("set hardware addr on bridge %s: %w", bridgeName, err)
 		}
@@ -312,6 +309,35 @@ func (m *ResourceManager) applyIRBNetlink(
 		return nil, err
 	}
 	return rollback, nil
+}
+
+// macAssignType reads how the device's MAC was assigned (NET_ADDR_*);
+// tests replace it.
+var macAssignType = func(name string) (int, error) {
+	b, err := os.ReadFile(filepath.Join("/sys/class/net", name, "addr_assign_type"))
+	if err != nil {
+		return 0, err
+	}
+	return strconv.Atoi(strings.TrimSpace(string(b)))
+}
+
+// netAddrSet is NET_ADDR_SET: the MAC was set, which locks a bridge's MAC
+// (br_stp_recalculate_bridge_id leaves it alone across port churn).
+const netAddrSet = 3
+
+// needMACSet reports whether the bridge needs the anycast MAC set. The
+// kernel answers every set, of the same MAC too, with NETDEV_CHANGEADDR, on
+// which ARP and ND flush the bridge's neighbours, the permanent SVI
+// neighbours that a restart keeps included. So a bridge that has the MAC
+// already is set only when its MAC was not set (it came from a port, and
+// would follow the ports). When that cannot be read, the set is skipped:
+// the bridge got the anycast MAC from an earlier set in all but that case.
+func needMACSet(bridge string, cur, want net.HardwareAddr) bool {
+	if !slices.Equal(cur, want) {
+		return true
+	}
+	t, err := macAssignType(bridge)
+	return err == nil && t != netAddrSet
 }
 
 // enslaveBridgeToVRF moves the bridge to the L3 VRF and returns the undo.

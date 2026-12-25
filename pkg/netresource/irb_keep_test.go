@@ -406,3 +406,31 @@ func TestIRB_StartDropsTheIRBOfAGoneBridge(t *testing.T) {
 		t.Fatalf("the state file keeps the IRB of the gone bridge: %+v", irbs)
 	}
 }
+
+// The anycast MAC is set when it differs, or when the bridge has it from a
+// port (not locked); a bridge whose MAC was set, or whose assign type
+// cannot be read, is left alone.
+func TestIRB_NeedMACSet(t *testing.T) {
+	a, _ := net.ParseMAC("02:00:00:00:01:00")
+	b, _ := net.ParseMAC("02:00:00:00:02:00")
+	for _, c := range []struct {
+		name    string
+		cur     net.HardwareAddr
+		assign  int
+		readErr error
+		wantSet bool
+	}{
+		{"differs", b, netAddrSet, nil, true},
+		{"same, set", a, netAddrSet, nil, false},
+		{"same, from a port", a, 0, nil, true},
+		{"same, unreadable", a, 0, errors.New("no sysfs"), false},
+	} {
+		old := macAssignType
+		macAssignType = func(string) (int, error) { return c.assign, c.readErr }
+		got := needMACSet("br100", c.cur, a)
+		macAssignType = old
+		if got != c.wantSet {
+			t.Errorf("%s: needMACSet = %v, want %v", c.name, got, c.wantSet)
+		}
+	}
+}
