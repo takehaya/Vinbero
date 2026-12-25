@@ -182,6 +182,37 @@ func TestDownlinkAcceptsUnsignalledArgumentLength(t *testing.T) {
 		t.Fatal("configured offset that differs from the SID structure accepted")
 	}
 }
+
+// A SID with a 4-bit locator and a 4-bit function takes the GTP4 arguments
+// at byte 1, so the endpoint rewrites its second byte: fe00:: with
+// 172.16.0.1 starts feac::, a link-local address the host refuses as a
+// segment. The pair fails to build instead of reaching the composition.
+func TestDownlinkRefusesArgumentsThatLeaveNoNodeAddress(t *testing.T) {
+	a := ST1Selector().Project(entry(bgp.NewMUPType1SessionTransformedRoute(rd(), prefix("10.0.0.1/32"), teid(256), 9, addr("172.16.0.1"), nil))).Value
+	for _, tc := range []struct {
+		sid, endpoint string
+		ok            bool
+	}{
+		{"fe00::", "172.16.0.1", false}, // feac:: is link local
+		{"fe00::", "64.16.0.1", true},   // fe40:: is not
+	} {
+		attr := bgp.NewPathAttributePrefixSID(bgp.NewSRv6ServiceTLV(bgp.TLVTypeSRv6L3Service, bgp.NewSRv6InformationSubTLV(addr(tc.sid), bgp.ENDM_GTP4E, bgp.NewSRv6SIDStructureSubSubTLV(4, 0, 4, 72, 0, 0))))
+		b := ISDSelector().Project(entry(bgp.NewMUPInterworkSegmentDiscoveryRoute(rd(), prefix("0.0.0.0/0")), attr))
+		if b.State != resolve.Present {
+			t.Fatalf("projection %v", b)
+		}
+		s := a
+		s.Endpoint = addr(tc.endpoint)
+		out, err := BuildDownlink(resolve.Pair[ST1, ISD]{Left: s, Right: b.Value, Context: "mobile"}, DownlinkContext{Source: addr("fd00:feed::1"), ArgsOffset: 1})
+		if tc.ok != (err == nil) {
+			t.Fatalf("endpoint %s: out=%+v err=%v, want ok=%t", tc.endpoint, out, err, tc.ok)
+		}
+		if !tc.ok && !strings.Contains(err.Error(), "not an SRv6 node address") {
+			t.Fatalf("endpoint %s: err=%v", tc.endpoint, err)
+		}
+	}
+}
+
 func event(t *testing.T, n *bgp.MUPNLRI, peer string, attrs ...bgp.PathAttributeInterface) cplane.Event {
 	t.Helper()
 	raw, err := n.Serialize()

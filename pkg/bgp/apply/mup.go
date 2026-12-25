@@ -142,7 +142,7 @@ type mupSessionState struct {
 	// installedSrc is the outer IPv6 source the installed entry carries. It can
 	// change while installedSID stays the same (the source locator registered
 	// again under another prefix, or for T1ST the GTP4 source embed following
-	// the T2ST anchor, see mupGTP4DownlinkSrc), so both reconciles'
+	// its anchor, see mupGTP4DownlinkSrc), so both reconciles'
 	// short-circuits compare both.
 	installedSrc [16]byte
 	// fam is the route's MUP family (mup_ipv4 / mup_ipv6), kept so the
@@ -163,9 +163,10 @@ type mupSessionState struct {
 	headendVRF  uint32
 	deferLogged bool
 	// locatorSrc is the source-locator address the session was last written
-	// with (zero if never). While the locator is missing a changed SID is
-	// written with it. It differs from installedSrc when the GTP4 embed
-	// supplied the source.
+	// with, or for a downlink written with the GTP4 embed the one last seen
+	// (zero if never). While the locator is missing a changed SID is written
+	// with it, or with installedSrc when it is zero. It differs from
+	// installedSrc when the GTP4 embed supplied the source.
 	locatorSrc [16]byte
 	// awaitingSource records that the session could not be written for lack
 	// of the source locator and that this was logged, so the reconciles that
@@ -221,14 +222,19 @@ const (
 )
 
 // mupSegIDNone is the sentinel value mupSegID returns when the BGP MUP Extended
-// Community is absent. A genuinely-zero segment id is indistinguishable from
-// absent and therefore cannot drive DSD resolution (it falls back to the route's
-// own SID), which is acceptable: 0 is not a valid advertised segment id here.
+// Community is absent. A genuinely-zero segment id of the 2-octet AS form is
+// indistinguishable from absent and therefore cannot drive DSD resolution (it
+// falls back to the route's own SID), which is acceptable: 0 is not a valid
+// advertised segment id here.
 const mupSegIDNone uint64 = 0
 
-// mupSegID packs the two halves of a BGP MUP Extended Community segment id into
-// one comparable key (see mupSegIDNone for the absent case).
-func mupSegID(s2 uint16, s4 uint32) uint64 { return uint64(s2)<<32 | uint64(s4) }
+// mupSegID packs a route's Direct Segment Identifier, its sub-type and its
+// six octets, into one comparable key (see mupSegIDNone for the absent case).
+// The sub-type gives the value's format (draft-ietf-bess-mup-safi-01 §3.2),
+// so the same six octets in two forms are two segments.
+func mupSegID(r *bgp.MUPRoute) uint64 {
+	return uint64(r.SegmentIDType)<<48 | uint64(r.SegmentID2)<<32 | uint64(r.SegmentID4)
+}
 
 // rtsIntersect reports whether two route-target lists share at least one
 // RT. MUP segment-discovery and session routes resolve against each other
@@ -401,7 +407,7 @@ func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, withdraw bool) {
 				zap.String("rd", r.RD), zap.String("address", r.Address))
 			return
 		}
-		seg := mupSegID(r.SegmentID2, r.SegmentID4)
+		seg := mupSegID(r)
 		// A same-VPN segment-id collision (two DSDs, same id, different SID)
 		// still resolves deterministically in resolveDirectSID (lowest SID),
 		// but the operator should know about the ambiguity.
@@ -409,7 +415,8 @@ func (a *Applier) applyMUPDSD(r *bgp.MUPRoute, withdraw bool) {
 			for ek, ev := range a.mupDSD {
 				if ek.address != r.Address && rtsIntersect(ev.rts, r.RTs) && ev.segID == seg && ev.sid != r.SRv6SID {
 					a.logger.Warn("MUP DSD segment-id collision; resolution is deterministic but ambiguous",
-						zap.String("rd", r.RD), zap.Uint64("segment_id", seg),
+						zap.String("rd", r.RD), zap.Uint8("segment_id_type", r.SegmentIDType),
+						zap.Uint64("segment_id", seg&(1<<48-1)),
 						zap.String("address", r.Address), zap.String("other_address", ek.address))
 					break
 				}
@@ -472,7 +479,7 @@ func mupISDBefore(sid string, k mupISDKey, bestSID string, best mupISDKey) bool 
 // pick deterministically -- the lexicographically lowest SID -- so a
 // benign duplicate cannot make the F-TEID flap across reconciles.
 func (a *Applier) resolveDirectSID(r *bgp.MUPRoute) string {
-	seg := mupSegID(r.SegmentID2, r.SegmentID4)
+	seg := mupSegID(r)
 	if seg == mupSegIDNone {
 		return r.SRv6SID
 	}
@@ -504,18 +511,13 @@ func (a *Applier) resolveDirectSID(r *bgp.MUPRoute) string {
 func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSource, withdraw bool) {
 	key := mupT1STKey{rd: r.RD, prefix: r.Prefix}
 	if withdraw {
-		st, ok := a.mupT1ST[key]
-		if !ok {
-			return
-		}
-		// Ignore a withdraw whose TEID does not match the installed session: it is
-		// for a superseded T1ST that a newer advertise on the same UE prefix already
-		// replaced. Tearing down here would remove the active downlink (the bug the
-		// {RD,prefix}-only key would otherwise hide).
-		if st.route.TEID != r.TEID {
-			return
-		}
-		a.removeMUPT1ST(key)
+		// The NLRI's key is {RD, prefix} without the TEID (draft-ietf-bess-
+		// mup-safi-01 §3.1.3), so a withdraw from the path the session came
+		// from removes it whatever TEID it carries: GoBGP has dropped that
+		// path. One that GoBGP makes of a re-advertisement its import policy
+		// refuses carries the new TEID. A withdraw from another path is for
+		// that path's T1ST and removes the session only with its TEID.
+		a.dropReplacedMUPT1ST(r, src)
 		return
 	}
 	// Validate the parseable fields once here so a re-reconcile triggered by an
@@ -525,8 +527,12 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSour
 		return
 	}
 	endpoint, err := netip.ParseAddr(r.Endpoint)
-	if err != nil {
-		a.logger.Error("parse MUP T1ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
+	if err != nil || endpoint.IsUnspecified() {
+		// The unspecified address names no gNB to send GTP-U to. The route
+		// still replaces the path's earlier T1ST of the same key, whose
+		// downlink would otherwise stay without a route behind it.
+		a.logger.Error("unusable MUP T1ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
+		a.dropReplacedMUPT1ST(r, src)
 		return
 	}
 	// Update the route in place on a re-advertise so installedSID is preserved;
@@ -557,11 +563,11 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, src bgp.PathSour
 	a.reconcileMUPT1STGroup(mupT1STGroupOf(key))
 }
 
-// dropReplacedMUPT1ST removes the session that r, an advertised T1ST the
-// applier does not install, replaces. The TEID is not part of the NLRI's key
-// {RD, prefix}, so an advertisement replaces the one src sent before whatever
+// dropReplacedMUPT1ST removes the session that r, a withdrawn T1ST or an
+// advertised one the applier does not install, replaces. The TEID is not part
+// of the NLRI's key {RD, prefix}, so r replaces what src sent before whatever
 // TEID that had. A session that came from another path stays unless it has
-// r's TEID, as for a withdraw. The caller holds mupMu.
+// r's TEID. The caller holds mupMu.
 func (a *Applier) dropReplacedMUPT1ST(r *bgp.MUPRoute, src bgp.PathSource) {
 	key := mupT1STKey{rd: r.RD, prefix: r.Prefix}
 	st, ok := a.mupT1ST[key]
@@ -654,6 +660,11 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 		if src, ok = a.mupEncapSource(st, "ue_prefix", r.Prefix); !ok {
 			return true
 		}
+	} else if loc, err := a.encapSource(); err == nil {
+		// Should the embed go away (a re-advertisement without the Source
+		// Address, a withdrawn T2ST anchor) while the source locator is
+		// missing, the downlink is rewritten with this (mupEncapSource).
+		st.locatorSrc = loc
 	}
 	if st.installedSID == composed && st.installedSrc == src && st.headendVRF == vrfID {
 		return true // already programmed with this SID and source, in this VRF
@@ -765,13 +776,17 @@ func (a *Applier) mupGTP4SrcPrefixForRD(rd string) (netip.Prefix, bool) {
 // session per RFC 9433 §6.6: the source prefix of the session RD's VRF
 // binding with the session's UPF IPv4 anchor embedded immediately after the
 // prefix bits, so the peer GW's End.M.GTP4.E extracts it as the GTP-U outer
-// IPv4 source (v4src_position = prefix length). The anchor is the IPv4
-// endpoint of a same-RD T2ST whose TEID prefix covers this session's TEID —
-// the controller distributes the UPF N3 address as session state, so no
-// extra config names it here. ok=false (the caller keeps the plain
-// locator-derived encap source) when no binding carries a prefix for the RD,
-// the session is not GTP4, or no anchor is known yet; a later T2ST or
-// binding mutation re-reconciles the session (see applyMUPT2ST and
+// IPv4 source (v4src_position = prefix length). The anchor is the T1ST's own
+// IPv4 Source Address when it carries a usable one (draft-ietf-bess-mup-safi-01
+// §3.3.9 makes it the source of the SRv6 header; §3.1.5.3, written for the
+// Source Address TLV, lets an IPv4 source be placed in a configured IPv6
+// prefix). Otherwise it is the IPv4 endpoint of a same-RD T2ST whose TEID
+// prefix covers this session's TEID, which finds the UPF only where the
+// controller's T2ST TEIDs cover the downlink's (the gNB assigns the downlink
+// TEID, the UPF the uplink one). An IPv6 Source Address is not used. ok=false (the caller keeps the
+// plain locator-derived encap source) when no binding carries a prefix for
+// the RD, the session is not GTP4, or no anchor is known yet; a later T2ST
+// or binding mutation re-reconciles the session (see applyMUPT2ST and
 // ReconcileMUPGTP4SrcForRD).
 func (a *Applier) mupGTP4DownlinkSrc(r *bgp.MUPRoute, endpoint netip.Addr) ([16]byte, bool) {
 	var zero [16]byte
@@ -782,11 +797,25 @@ func (a *Applier) mupGTP4DownlinkSrc(r *bgp.MUPRoute, endpoint netip.Addr) ([16]
 	if !ok {
 		return zero, false
 	}
-	anchor, ok := a.mupT2STAnchor(r.RD, r.TEID)
+	anchor, ok := mupT1STSourceV4(r)
+	if !ok {
+		anchor, ok = a.mupT2STAnchor(r.RD, r.TEID)
+	}
 	if !ok {
 		return zero, false
 	}
 	return embedV4AfterPrefix(pfx, anchor), true
+}
+
+// mupT1STSourceV4 returns a T1ST's Source Address when it is an IPv4 global
+// unicast address (private ones included), the only kind a UPF sends GTP-U
+// from: not unspecified, loopback, link-local, multicast or broadcast.
+func mupT1STSourceV4(r *bgp.MUPRoute) (netip.Addr, bool) {
+	src, err := netip.ParseAddr(r.Source)
+	if err != nil || !src.Is4() || !src.IsGlobalUnicast() {
+		return netip.Addr{}, false
+	}
+	return src, true
 }
 
 // mupT2STAnchor returns the UPF IPv4 anchor for a downlink session: the IPv4
@@ -918,8 +947,14 @@ func (a *Applier) retryMUPT1STStale() int {
 func (a *Applier) mupEncapSource(st *mupSessionState, key, value string) ([16]byte, bool) {
 	src, err := a.encapSource()
 	if err != nil {
+		// An entry already written changes with a source it can carry: the
+		// locator's it was written with or saw last, else the one it holds
+		// (a downlink that only ever had the GTP4 embed).
 		if st.installedSID != "" && st.locatorSrc != ([16]byte{}) {
 			return st.locatorSrc, true
+		}
+		if st.installedSID != "" && st.installedSrc != ([16]byte{}) {
+			return st.installedSrc, true
 		}
 		if st.installedSID == "" && !st.awaitingSource {
 			st.awaitingSource = true
@@ -1006,8 +1041,10 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, withdraw bool) {
 		a.reconcileMUPT1STForGTP4Src(r.RD)
 		return
 	}
-	if _, err := netip.ParseAddr(r.Endpoint); err != nil {
-		a.logger.Error("parse MUP T2ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
+	if ep, err := netip.ParseAddr(r.Endpoint); err != nil || ep.IsUnspecified() {
+		// The unspecified address names no UPF: the data plane keys no uplink
+		// on it, and it is no anchor for the GTP4 source embed.
+		a.logger.Error("unusable MUP T2ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
 		return
 	}
 	// Update the route in place on a re-advertise so installedSID (and the gate
@@ -1230,10 +1267,11 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 
 // reconcileMUPT1STForGTP4Src re-reconciles rd's downlink sessions after its
 // T2ST table changed. Only relevant when rd's binding carries a GTP4 source
-// prefix: the embedded source follows the session's same-RD T2ST anchor
-// (mupGTP4DownlinkSrc), so a T2ST arriving after its T1ST upgrades the
-// install, and a withdraw reverts it to the plain encap source. Reconcile
-// no-ops on sessions whose SID and source are unchanged. Gating on the
+// prefix: the embedded source of a session without an IPv4 Source Address
+// follows its same-RD T2ST anchor (mupGTP4DownlinkSrc), so a T2ST arriving
+// after its T1ST upgrades the install, and a withdraw reverts it to the
+// plain encap source. Reconcile no-ops on sessions whose SID and source are
+// unchanged, such as those whose anchor is their own Source Address. Gating on the
 // prefix here is safe: an embed-installed session whose prefix later
 // disappears is reverted by ReconcileMUPGTP4SrcForRD (the binding-mutation
 // hook), not by this T2ST-driven path.
@@ -1461,13 +1499,17 @@ func (a *Applier) programMUPT2STUplink(st *mupSessionState, dp mupT2STDataPlane,
 }
 
 // uninstallMUPT2ST removes an uplink session's F-TEID entry and releases its
-// endpoint gate reference. A failure retains the state and dependency for retry.
+// endpoint gate reference. A failure retains the state and dependency for
+// retry; an entry another owner holds counts as removed.
 func (a *Applier) uninstallMUPT2ST(st *mupSessionState) bool {
 	r := &st.route
 	endpoint, _ := netip.ParseAddr(r.Endpoint)
 	dp := a.mupT2STDataPlane(endpoint, r.Endpoint)
 	if st.installedSID != "" {
-		if err := dp.uplinkDelete(st.instance, r.Endpoint, r.TEID, r.TEIDLen, bpf.OwnerBGPMUP(a.localASN, r.RD)); err != nil {
+		// An entry another owner holds now is not this session's to remove
+		// (as for a downlink, removeMUPT1STEntry).
+		err := dp.uplinkDelete(st.instance, r.Endpoint, r.TEID, r.TEIDLen, bpf.OwnerBGPMUP(a.localASN, r.RD))
+		if err != nil && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
 			a.logger.Error("withdraw MUP T2ST uplink entry; retaining gate",
 				zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
 			return a.mupFailed()

@@ -52,6 +52,7 @@ type Server struct {
 	evpnCoord    *EvpnCoordinator           // EVPN RT2/RT3 BD lifecycle (device + binding axes); nil when off
 	evpnES       EvpnEsHook                 // EVPN RT4 auto-advertise ES hook; nil when off
 	esReElectDF  func(esi [bpf.ESILen]byte) // applier DF re-election; nil when BGP is off
+	esSync       func(esi [bpf.ESILen]byte) // applier ES attachment resync without election; nil when BGP is off
 	mupSrc       MupBindingReconciler       // MUP binding-state reconcile hook; nil when BGP is off
 	irbNeigh     IRBNeighborSyncer          // SVI permanent neighbor sync/clear hook; nil when BGP is off
 	evpnReplay   func()                     // EVPN loc-rib replay (import-surface widened); nil when BGP is off
@@ -157,6 +158,7 @@ func NewServer(cfg *config.Config, mapOps *bpf.MapOperations, resMgr *netresourc
 	if srPolicyApplier != nil {
 		s.srPolicyCtrl = srPolicyApplier
 		s.esReElectDF = srPolicyApplier.ReelectDF
+		s.esSync = srPolicyApplier.SyncESAttachment
 		s.mupSrc = srPolicyApplier
 		s.irbNeigh = srPolicyApplier
 		s.tracked = srPolicyApplier
@@ -499,6 +501,7 @@ func (s *Server) Setup() {
 	if s.segments != nil {
 		esServer.SetSegments(s.segments)
 	}
+	esServer.SetAttachmentSync(s.esSync)
 	path, handler = vinberov1connect.NewEthernetSegmentServiceHandler(esServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered EthernetSegmentService", zap.String("path", path))

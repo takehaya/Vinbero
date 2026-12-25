@@ -92,7 +92,7 @@ func TestInputEnvelopeStartsWithItsVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, payload := range [][]byte{nil, []byte(`{"schema_version":1}`)} {
-		data, err := policy.configure(payload, 0)
+		data, err := policy.configure(payload, 0, true)
 		if err != nil || len(data) == 0 || data[0] != 0x08 {
 			t.Fatalf("envelope %x, %v: want it to start with the version field", data, err)
 		}

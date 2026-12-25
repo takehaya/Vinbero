@@ -363,15 +363,36 @@ func parseInputPolicy(raw *v1.CplaneInputPolicy, families []bgp.Family) (*inputP
 
 // configure wraps the operator's payload in the input envelope. callTimeoutMs
 // is zero where no call timeout is to be sent (see envelopeCallTimeoutMs).
-func (p *inputPolicy) configure(payload []byte, callTimeoutMs uint32) ([]byte, error) {
+// With mupOutput, each context also states the scope normalizeMupUplink
+// checks an uplink against, so a guest can leave out an uplink the host
+// would refuse together with the rest of its composition.
+func (p *inputPolicy) configure(payload []byte, callTimeoutMs uint32, mupOutput bool) ([]byte, error) {
 	if p == nil {
 		return payload, nil
 	}
 	cfg := &v1.PluginInputConfig{Version: 1, Payload: payload, Codec: bgp.BGPPathCodec, MaxPaths: uint32(p.maxPaths), CallTimeoutMs: callTimeoutMs}
 	for _, c := range p.contexts {
-		cfg.Contexts = append(cfg.Contexts, &v1.PluginInputContext{Name: c.spec.Name, Families: c.families})
+		ctx := &v1.PluginInputContext{Name: c.spec.Name, Families: c.families}
+		if mupOutput {
+			ctx.MupOutput = c.mupOutputScope()
+		}
+		cfg.Contexts = append(cfg.Contexts, ctx)
 	}
 	return proto.Marshal(cfg)
+}
+
+// mupOutputScope is the context's uplink scope in the form the envelope
+// carries it: masked endpoint prefixes and TEID prefixes as decimal
+// "value/bits".
+func (c *inputContext) mupOutputScope() *v1.PluginMupOutputScope {
+	out := &v1.PluginMupOutputScope{DelegateMupTypes: slices.Clone(c.spec.DelegateMupTypes)}
+	for _, e := range c.endpoints {
+		out.EndpointPrefixes = append(out.EndpointPrefixes, e.String())
+	}
+	for _, t := range c.teids {
+		out.TeidPrefixes = append(out.TeidPrefixes, fmt.Sprintf("%d/%d", t.value, t.bits))
+	}
+	return out
 }
 func inputSDKRoute(r *v1.PluginRoute) sdk.Route {
 	out := sdk.Route{

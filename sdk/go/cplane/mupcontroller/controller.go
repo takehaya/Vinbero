@@ -37,13 +37,23 @@ type Controller struct {
 	observeOnly bool
 	client      CompositionClient
 	log         func(cplane.LogLevel, string)
+	// scope bounds what a controller with a client writes; leftOut holds
+	// the keys the last revision left out for it.
+	scope   outputScope
+	leftOut map[string]bool
 	// Only successful writes (or previews) advance this revision. Failed writes
 	// are rebuilt from the current ready view on the next event or tick.
 	handledRevision uint64
 }
 
 // New configures one controller. A nil client permits observation only.
-func New(input cplane.InputConfig, client CompositionClient, log func(cplane.LogLevel, string)) (*Controller, error) {
+// grants is what the registration granted (guest.Grants in WASM). A
+// controller with a client leaves out of its composition the sessions
+// whose entries the grants, or the context's MUP output scope in input, do
+// not allow, since the host refuses a composition holding any of them. A
+// controller without a client writes nothing, so it does not read grants
+// and counts every buildable entry.
+func New(input cplane.InputConfig, grants cplane.Grants, client CompositionClient, log func(cplane.LogLevel, string)) (*Controller, error) {
 	var config operatorConfig
 	d := json.NewDecoder(bytes.NewReader(input.Payload))
 	d.DisallowUnknownFields()
@@ -96,7 +106,8 @@ func New(input cplane.InputConfig, client CompositionClient, log func(cplane.Log
 	}
 	return &Controller{engine: engine, down: down, up: up,
 		downContext: mup.DownlinkContext{Source: source, ArgsOffset: *config.ArgsOffset},
-		observeOnly: observeOnly, client: client, log: log}, nil
+		observeOnly: observeOnly, client: client, log: log,
+		scope: newOutputScope(input, config.Context, grants)}, nil
 }
 
 // Update applies a batch and reconciles the latest complete route view.
@@ -161,6 +172,9 @@ func (c *Controller) reconcile() {
 	set.Uplinks = unambiguousOutputs(set.Uplinks, func(u cplane.MUPUplink) string {
 		return fmt.Sprintf("%s/%d/%d", u.Endpoint, u.TEID, u.TEIDBits)
 	}, c.log)
+	if c.client != nil {
+		c.dropOutOfScope(&set)
+	}
 	if !c.observeOnly {
 		if err := c.client.ApplyComposition(set); err != nil {
 			c.log(cplane.LogWarn, fmt.Sprintf("revision %d apply failed: %v", set.Revision, err))
@@ -168,7 +182,7 @@ func (c *Controller) reconcile() {
 		}
 	}
 	c.handledRevision = status.Revision
-	c.log(cplane.LogInfo, fmt.Sprintf("revision %d observe_only=%t headends=%d uplinks=%d", set.Revision, c.observeOnly, len(set.Headends), len(set.Uplinks)))
+	c.log(cplane.LogInfo, fmt.Sprintf("revision %d observe_only=%t headends=%d uplinks=%d out_of_scope=%d", set.Revision, c.observeOnly, len(set.Headends), len(set.Uplinks), len(c.leftOut)))
 }
 
 // Different NLRIs can build the same forwarding key. Preserve result order,

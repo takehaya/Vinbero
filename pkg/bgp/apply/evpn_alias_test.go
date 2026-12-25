@@ -165,6 +165,32 @@ func TestApplier_EVPNAliasingSingleActiveNotAliased(t *testing.T) {
 	}
 }
 
+// PE2 says Single-Active and PE3 All-Active on one segment, as while the
+// segment changes mode. A MAC behind PE2 goes to PE2: a group of PE3 alone
+// would send it to a PE that may not forward on the segment. The segment is
+// aliased again once PE2 says All-Active.
+func TestApplier_EVPNAliasingMixedModeSegmentNotAliased(t *testing.T) {
+	const mac = "aa:bb:cc:00:00:01"
+	esi := [10]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+	a, fh := evpnApplier(t)
+	a.Apply(perESAD("fd00::2", esi, true))
+	a.Apply(perESAD("fd00::3", esi, false))
+	a.Apply(perEVIAD("65000:100:3", "fd00::3", "fd00:3:3:ad::", esi))
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN,
+		EVPN: rt2From("65000:100:2", mac, "fd00:2:2:d2::", "fd00::2", esi)})
+	if len(fh.ecmpGroups) != 0 {
+		t.Errorf("a segment with a Single-Active PE was aliased: %v", fh.ecmpGroups)
+	}
+	if got := macSID(t, fh, mac).String(); got != "fd00:2:2:d2::" {
+		t.Fatalf("MAC behind the Single-Active PE forwards to %s, want its own SID fd00:2:2:d2::", got)
+	}
+	a.Apply(perESAD("fd00::2", esi, false))
+	a.Apply(perEVIAD("65000:100:2", "fd00::2", "fd00:2:2:ad::", esi))
+	if n := esGroupSize(fh); n != 2 {
+		t.Errorf("group of %d once every PE says All-Active, want 2", n)
+	}
+}
+
 func TestApplier_EVPNAliasingNeedsPerESAD(t *testing.T) {
 	// A per-EVI A-D alone (no per-ES attachment declared) must not alias.
 	esi := [10]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
