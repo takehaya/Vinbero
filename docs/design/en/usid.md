@@ -233,6 +233,7 @@ Registration checks the following.
 - A prefix whose node CSID is 0 is rejected. For uA, function CSID 0 is rejected too
 - A uN with a nexthop is rejected
 - uA's nexthop must be an IPv6 address. It is parsed with `netip.ParseAddr`, and IPv4 literals, IPv4-mapped notation and the unspecified address are rejected
+- A link-local uA nexthop names its interface (`fe80::1%eth0`, or `oif`), and a zone on any other nexthop is rejected. One the data plane cannot forward to (link-local without an interface, multicast, loopback) is accepted with a warning in the log, as for End.X ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency))
 
 uA consumes a 16-bit function CSID, so if a uSID locator contains its prefix, the CSID is reserved in that locator's allocator. Without the reservation, the same CSID could also be allocated to a service SID, and the /128 would win over the /64 in the LPM and replace uA's terminal behavior. Such a collision raises no error at registration and shows up only as misforwarding in the data plane, which makes it hard to track down. The reservation is released when the SID is deleted and when a create is rolled back. A uA registered outside every uSID locator has nothing to collide with, so it is not reserved.
 
