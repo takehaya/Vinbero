@@ -636,7 +636,7 @@ cplane plugin が書いた entry (`PluginEvpnForward`) は、次のように扱�
 
 - plugin の restore では、input policy がその plugin に委譲している bridge domain の FDB entry と peer を残します。ほかの bridge domain のものは消し、MUP の uplink も消します。
 - 宣言は、宣言にある MAC を同じ場所に書き直します。前回の FDB entry は、この書き込みが成功した時点で、宣言が引き取ったものとして扱います。宣言した peer は、内容が同じ前回の peer の index に書くので、そこを指す前回の FDB entry はそのまま転送を続けます。SID list を変えた peer は、元の peer を指す前回の FDB entry のうち、どの宣言にも無いものがある間は、別の index に書きます。宣言から外れた peer も、そのような entry が指している間は残します。ただし、plugin がこの起動で書いた MAC は、その peer から消します。掃除までは、宣言に無い前回の entry を消しません。
-- 掃除の後、plugin に入力を replay します。その replay の最初の完全な宣言で、どの宣言も引き取らなかった前回の entry を消します。replay がどうなっても、掃除の 5 秒後には消します。宣言にあっても、まだ書き込めていない前回の FDB entry (新しい peer の index に空きが無い場合など) は、このとき一緒に消し、宣言の再試行で書きます。どの宣言も引き取らなかった前回の peer は、それをまだ指している plugin の FDB entry とともに消します。[復元した group](cplane-plugin.md#daemon-の再起動と復元した-group) と同じ規則です。
+- 掃除の後、plugin に入力を replay します。その replay の最初の完全な宣言で、どの宣言も引き取らなかった前回の entry を消します。replay がどうなっても、掃除の後、5 秒か T_stale (plugin の `stale_seconds`) の長いほうがたてば消します。宣言にあっても、まだ書き込めていない前回の FDB entry (新しい peer の index に空きが無い場合など) は、このとき一緒に消し、宣言の再試行で書きます。どの宣言も引き取らなかった前回の peer は、それをまだ指している plugin の FDB entry とともに消します。[復元した group](cplane-plugin.md#daemon-の再起動と復元した-group) と同じ規則です。
 
 次の限界があります。
 
