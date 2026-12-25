@@ -259,52 +259,6 @@ func TestHeldLinksFollowTheTablesAndLinks(t *testing.T) {
 	}
 }
 
-// Carrier that comes back unnoticed is caught by the next listing of both
-// families that only removes (a dual-stack table with other prefixes): it
-// finds the noted route no longer marked and has the table read again with
-// its adds.
-func TestARemovalListingFindingAHeldRouteBackReadsItsTableWithAdds(t *testing.T) {
-	const oif = 10
-	table := &carrierTable{routes: []netlink.Route{
-		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), oif),
-		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.2.0.0/24"), oif+1),
-		newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "2001:db8:2::/64"), oif+1),
-	}}
-	table.mark(oif, unix.RTNH_F_LINKDOWN)
-	sink := &fakeSink{}
-	w := NewRouteWatcher(sink, zap.NewNop())
-	t.Cleanup(w.Stop) // no settle timer outlives the test
-	w.settleDelay = 0
-	w.routeListFamily = table.list
-	if err := w.RegisterTable(100, []string{"static"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.resync(); err != nil {
-		t.Fatal(err)
-	}
-	if len(sink.calls) != 2 || len(w.held.byLink[oif]) != 1 {
-		t.Fatalf("calls %v, held %v: want the prefixes of the other link advertised and the link noted", sink.calls, w.held.byLink)
-	}
-	sink.calls = nil
-	table.mark(oif, 0) // carrier back, its event missed
-	w.kickPruneAll()
-	if err := w.pruneGone(); err != nil {
-		t.Fatal(err)
-	}
-	if len(sink.calls) != 0 {
-		t.Fatalf("a removal-only listing delivered %v", sink.calls)
-	}
-	if err := w.pruneGone(); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(sink.calls, []sinkCall{call("10.1.0.0/24", true)}) {
-		t.Fatalf("the read after it delivered %v", sink.calls)
-	}
-	if len(w.held.byLink) != 0 {
-		t.Errorf("link still noted after its table was read with adds: %v", w.held.byLink)
-	}
-}
-
 // A route found marked through a link with no event of a loss of carrier
 // (an event queued before carrier came back, or marks read before the
 // kernel cleared them) waits the settle delay: it adds no prefix, and when
@@ -406,10 +360,10 @@ func TestCarrierBackReadsOnlyTheTablesHeldThroughTheLink(t *testing.T) {
 	}
 }
 
-// noteListedHeld has a table read again with its adds when a listing of
-// both families that adds nothing (a prune or a recheck) finds a noted link
-// without a held route, or when carrier came back on a link it held a route
-// through after it took its count; a listing that adds forgets the link.
+// A listing of both families that adds forgets a noted link it found no
+// held route through, and one that does not (a prune or a recheck) keeps
+// it; carrier that came back on a link it held a route through after it
+// took its count has the table read again with its adds.
 func TestAListingNotesHeldLinksAndCatchesCarrierBack(t *testing.T) {
 	newWatcher := func(t *testing.T) *RouteWatcher {
 		w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
@@ -430,8 +384,8 @@ func TestAListingNotesHeldLinksAndCatchesCarrierBack(t *testing.T) {
 		r := tableReg{gen: w.regGen[100], family: unix.AF_UNSPEC, mode: mode}
 		w.noteListedHeld(100, r, map[int]struct{}{}, w.carrierSeq())
 		adds := mode == syncAddMissing || mode == syncAddAll
-		if got := readAgain(w); got == adds {
-			t.Errorf("mode %d: read again %v", mode, got)
+		if readAgain(w) {
+			t.Errorf("mode %d: read again", mode)
 		}
 		if _, noted := w.held.byLink[10][100]; noted == adds {
 			t.Errorf("mode %d: link noted %v", mode, noted)
@@ -530,10 +484,6 @@ func TestTheHoldsOfALinkFollowItsLastEvent(t *testing.T) {
 		w.noteListedHeld(100, tableReg{gen: w.regGen[100], family: unix.AF_UNSPEC, mode: syncAddMissing}, map[int]struct{}{}, w.carrierSeq())
 		if _, noted := w.held.byLink[10][100]; !noted {
 			t.Error("a listing forgot a link still without carrier")
-		}
-		w.noteListedHeld(100, tableReg{gen: w.regGen[100], family: unix.AF_UNSPEC, mode: syncRemove}, map[int]struct{}{}, w.carrierSeq())
-		if p := w.takePending(); p.up != nil {
-			t.Errorf("a prune read again a table for a link still without carrier: %+v", p)
 		}
 	})
 }

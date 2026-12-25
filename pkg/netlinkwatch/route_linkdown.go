@@ -21,9 +21,9 @@ import (
 // are noted per link and table in held, and carrier coming back on the link
 // has those tables read again with their adds (kickCarrierUp). A listing
 // under way then reads its table again when it held a route through the
-// link (carrierBackSince). A listing that only removes and finds a noted
-// route no longer marked has its table read again with its adds, so carrier
-// that came back unnoticed is caught then as well.
+// link (carrierBackSince). Carrier that comes back unnoticed (a link
+// subscription that overflowed) is caught when the subscription starts
+// again (kickHeldAll), and by the reconcile every minute.
 //
 // A link that comes back within a settle delay costs no update: a route
 // through a link that lost carrier less than w.settleDelay ago is not held
@@ -161,21 +161,17 @@ func (w *RouteWatcher) noteHeld(table uint32, gen uint64, links []int, since uin
 }
 
 // noteListedHeld records the links of the routes a listing of table under r
-// held back (held). A listing of both families read every route of the
-// table. A noted link of table it found no held route through is kept while
-// the link is still without carrier: its route may be gone, or skipped by a
-// dump of a table that changes, and carrier coming back reads the table
-// once more either way. Another such link is forgotten by a listing that
-// adds; one that does not (a prune or a recheck) has the table read again
-// with its adds instead, since carrier came back on the link without the
-// watcher seeing it. Carrier coming back on a link of held
-// after the listing took since has the table read again too. The walk
-// covers only the links noted for table.
+// held back (held). A listing of both families that adds read every route
+// of the table and delivered what it found, so it forgets a noted link of
+// table it found no held route through, unless the link is still without
+// carrier: its route may be gone, or skipped by a dump of a table that
+// changes, and carrier coming back reads the table once more either way.
+// Carrier coming back on a link of held after the listing took since has
+// the table read again. The walk covers only the links noted for table.
 func (w *RouteWatcher) noteListedHeld(table uint32, r tableReg, held map[int]struct{}, since uint64) {
-	adds := r.mode == syncAddMissing || r.mode == syncAddAll
-	readAgain := false
+	forget := r.family == unix.AF_UNSPEC && (r.mode == syncAddMissing || r.mode == syncAddAll)
 	var down map[int]struct{}
-	if r.family == unix.AF_UNSPEC {
+	if forget {
 		down = w.linksWithoutCarrier()
 	}
 	w.mu.Lock()
@@ -183,26 +179,20 @@ func (w *RouteWatcher) noteListedHeld(table uint32, r tableReg, held map[int]str
 		w.mu.Unlock()
 		return
 	}
-	if r.family == unix.AF_UNSPEC {
+	if forget {
 		for l := range w.held.byTable[table] {
-			if _, ok := held[l]; ok {
-				continue
+			_, ok := held[l]
+			_, isDown := down[l]
+			if !ok && !isDown {
+				w.held.remove(l, table)
 			}
-			if _, isDown := down[l]; isDown {
-				continue
-			}
-			if !adds {
-				readAgain = true
-				continue
-			}
-			w.held.remove(l, table)
 		}
 	}
 	for l := range held {
 		w.held.add(l, table)
 	}
 	w.mu.Unlock()
-	if readAgain || w.carrierBackSince(held, since) {
+	if w.carrierBackSince(held, since) {
 		w.kickAddBack(map[uint32]struct{}{table: {}})
 	}
 }
