@@ -158,6 +158,9 @@ type vpnDest struct {
 	// failure is retried by the tracked pass's own series, not at every
 	// removal.
 	waitsForRoom bool
+	// failure is how the last write or removal failed, so that one failing
+	// the same way at every pass is logged once.
+	failure failureNote
 	// groupWritten and triggerWritten record that a write of the group or
 	// the trigger succeeded and the entry has not been removed since, so
 	// removing it frees room in the data plane.
@@ -739,8 +742,8 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	for _, m := range ms {
 		entry, err := buildHeadendEntryFrom(src, m.sid, m.reduced)
 		if err != nil {
-			a.logger.Error("build ECMP member",
-				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.String("sid", m.sid), zap.Error(err))
+			d.failure.log(a.logger, "build ECMP member", err,
+				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.String("sid", m.sid))
 			return true
 		}
 		if m.steer != nil {
@@ -764,8 +767,8 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		}
 	}
 	if err := a.vpnGroups.ecmp.PutEcmpGroup(d.groupID, paths, owner); err != nil {
-		a.logger.Error("install ECMP group",
-			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID), zap.Error(err))
+		d.failure.log(a.logger, "install ECMP group", err,
+			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID))
 		// A failed replace can leave mixed-generation path slots behind (the
 		// bpf layer does not roll back). The prober's registration -- and any
 		// bitmap it wrote -- describes the OLD layout; over mixed slots its
@@ -802,8 +805,8 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// way the group's first path would, steering included.
 	trigger, err := buildHeadendEntryFrom(src, ms[0].sid, ms[0].reduced)
 	if err != nil {
-		a.logger.Error("build ECMP trigger",
-			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
+		d.failure.log(a.logger, "build ECMP trigger", err,
+			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix))
 		return true
 	}
 	if ms[0].steer != nil {
@@ -812,15 +815,16 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	trigger.GroupId = d.groupID
 	if err := a.createTrigger(dk.vrf, dk.family, dk.prefix, trigger); err != nil {
 		// An entry another owner holds (an operator's headend for the same
-		// VRF and prefix) refuses every retry the same way: room freed
-		// elsewhere does not ask for a pass for it.
-		a.logger.Error("install ECMP trigger",
-			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
+		// VRF and prefix) refuses every retry the same way: it is logged
+		// once, and room freed elsewhere does not ask for a pass for it.
+		d.failure.log(a.logger, "install ECMP trigger", err,
+			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix))
 		d.waitsForRoom = roomCanCure(err)
 		return a.vpnFailed()
 	}
 	d.installed = fingerprint
 	d.waitsForRoom = false
+	d.failure.clear()
 	d.setTrigger(ms[0])
 	d.stampOnly(ms)
 	a.releaseHeldPolicies(d, nil)
@@ -908,8 +912,8 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// installed-fingerprint shortcut over that partially removed state.
 	d.installed, d.groupLayout = nil, nil
 	if err := a.deleteTrigger(dk.vrf, dk.family, dk.prefix); err != nil {
-		a.logger.Error("withdraw VPN trigger",
-			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Error(err))
+		d.failure.log(a.logger, "withdraw VPN trigger", err,
+			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix))
 		// The old trigger still may reference this ID. Keep the group and
 		// its tracking until a later withdrawal or replacement can retry;
 		// reusing its ID for another prefix would redirect the old traffic.
@@ -929,8 +933,8 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// registration outlives the group delete attempt: if the delete fails
 	// the group keeps forwarding, and it should keep its liveness guard.
 	if err := a.vpnGroups.ecmp.DeleteEcmpGroup(d.groupID, owner); err != nil {
-		a.logger.Error("delete ECMP group",
-			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID), zap.Error(err))
+		d.failure.log(a.logger, "delete ECMP group", err,
+			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID))
 		if d.groupWritten && !d.groupDeleteAsked {
 			d.groupDeleteAsked = a.vpnGroups.deleteFailed(err)
 		}

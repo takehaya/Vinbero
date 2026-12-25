@@ -146,7 +146,8 @@ type Applier struct {
 	// mupGateRefs counts how many uplink sessions share each endpoint's
 	// H.M.GTP4.D_TEID gate in each VRF. mupGateDebt counts the references a
 	// moved session could not release, and mupT1STStale the downlink
-	// entries whose removal failed; the tracked pass retries both.
+	// entries whose removal failed, with how it last failed; the tracked pass
+	// retries both.
 	// mupSlots records which session holds each data-plane entry that
 	// sessions of several RDs share.
 	mupMu        sync.Mutex
@@ -157,7 +158,7 @@ type Applier struct {
 	mupDSD       map[mupDSDKey]mupDSDEntry
 	mupGateRefs  map[mupGateKey]int
 	mupGateDebt  map[mupGateKey]int
-	mupT1STStale map[mupT1STEntry]struct{}
+	mupT1STStale map[mupT1STEntry]failureNote
 	mupRecovery  *mupStartupRecovery
 	mupRetained  *retainedMUPState
 	// evpnSerialMu orders EVPN live delivery (applyEVPN) and ReplayEVPN as a
@@ -235,7 +236,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		mupDSD:       make(map[mupDSDKey]mupDSDEntry),
 		mupGateRefs:  make(map[mupGateKey]int),
 		mupGateDebt:  make(map[mupGateKey]int),
-		mupT1STStale: make(map[mupT1STEntry]struct{}),
+		mupT1STStale: make(map[mupT1STEntry]failureNote),
 		unicast:      newUnicastHeld(),
 		irbNeigh:     netlinkIRBNeighOps{},
 		resolveIface: defaultResolveIface,

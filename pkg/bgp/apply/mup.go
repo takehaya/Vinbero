@@ -162,6 +162,9 @@ type mupSessionState struct {
 	// installedSID is set. T1ST only.
 	headendVRF  uint32
 	deferLogged bool
+	// failure is how the session's last write or removal failed, so that one
+	// failing the same way at every pass is logged once.
+	failure failureNote
 	// locatorSrc is the source-locator address the session was last written
 	// with, or for a downlink written with the GTP4 embed the one last seen
 	// (zero if never). While the locator is missing a changed SID is written
@@ -671,17 +674,18 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 	}
 	entry, err := buildHeadendEntryFrom(src, composed, false)
 	if err != nil {
-		a.logger.Error("build MUP T1ST headend entry",
-			zap.String("ue_prefix", r.Prefix), zap.Error(err))
+		st.failure.log(a.logger, "build MUP T1ST headend entry", err,
+			zap.String("ue_prefix", r.Prefix))
 		return true
 	}
 
 	createHeadend, _ := a.mupT1STHeadendFns(uePrefix)
 	if err := createHeadend(vrfID, r.Prefix, entry, owner); err != nil {
-		a.logger.Error("install MUP T1ST headend",
-			zap.Uint32("vrf_id", vrfID), zap.String("ue_prefix", r.Prefix), zap.Error(err))
+		st.failure.log(a.logger, "install MUP T1ST headend", err,
+			zap.Uint32("vrf_id", vrfID), zap.String("ue_prefix", r.Prefix))
 		return a.mupFailed()
 	}
+	st.failure.clear()
 	a.mupSlots.holdT1ST(slot, owner, key)
 	a.adoptRetainedMUPT1STLocked(vrfID, r.Prefix, owner)
 	// The entry is this session's again: an earlier failed removal of the
@@ -748,9 +752,9 @@ func (a *Applier) composeMUPT1ST(st *mupSessionState, endpoint netip.Addr) (stri
 		composed, err = bpf.ComposeGTP4ArgsSID(base, layout.offset, r.Endpoint, r.TEID, r.QFI, r.RQI)
 	}
 	if err != nil {
-		a.logger.Error("compose MUP T1ST interwork SID",
+		st.failure.log(a.logger, "compose MUP T1ST interwork SID", err,
 			zap.String("ue_prefix", r.Prefix), zap.String("sid", base),
-			zap.String("endpoint", r.Endpoint), zap.Error(err))
+			zap.String("endpoint", r.Endpoint))
 		if st.installedSID != "" {
 			a.uninstallMUPT1ST(st)
 		}
@@ -915,9 +919,10 @@ func (a *Applier) removeMUPT1STEntry(e mupT1STEntry) bool {
 	_, deleteHeadend := a.mupT1STHeadendFns(uePrefix)
 	// An entry another owner holds now is not this session's to remove.
 	if err := deleteHeadend(e.vrf, e.prefix, e.owner); err != nil && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
-		a.logger.Error("withdraw MUP T1ST headend; retrying",
-			zap.Uint32("vrf_id", e.vrf), zap.String("ue_prefix", e.prefix), zap.Error(err))
-		a.mupT1STStale[e] = struct{}{}
+		n := a.mupT1STStale[e]
+		n.log(a.logger, "withdraw MUP T1ST headend; retrying", err,
+			zap.Uint32("vrf_id", e.vrf), zap.String("ue_prefix", e.prefix))
+		a.mupT1STStale[e] = n
 		a.mupFailed()
 		return false
 	}
@@ -1120,8 +1125,8 @@ func (a *Applier) rekeyMUPT2ST(st *mupSessionState, inst uint32) bool {
 	// The entry moves as it is written; a new source is the reconcile's job.
 	entry, err := buildHeadendEntryFrom(st.installedSrc, st.installedSID, false)
 	if err != nil {
-		a.logger.Error("re-key MUP T2ST uplink entry (keeping old instance)",
-			zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
+		st.failure.log(a.logger, "re-key MUP T2ST uplink entry (keeping old instance)", err,
+			zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID))
 		return true
 	}
 	entry.ArgsOffset = bpf.MupArgsOffsetNone
@@ -1130,20 +1135,21 @@ func (a *Applier) rekeyMUPT2ST(st *mupSessionState, inst uint32) bool {
 	moveGate := st.gateHeld && newGate != st.gateVRF
 	if moveGate {
 		if err := a.acquireMUPGate(newGate, dp.gatePrefix, dp.gateMode, gateOwner, dp.createGate); err != nil {
-			a.logger.Error("re-key MUP T2ST gate (keeping old instance)",
-				zap.String("endpoint", r.Endpoint), zap.Uint32("vrf_id", newGate), zap.Error(err))
+			st.failure.log(a.logger, "re-key MUP T2ST gate (keeping old instance)", err,
+				zap.String("endpoint", r.Endpoint), zap.Uint32("vrf_id", newGate))
 			return a.mupFailed()
 		}
 	}
 	if err := dp.uplinkCreate(inst, r.Endpoint, r.TEID, r.TEIDLen, entry, owner); err != nil {
-		a.logger.Error("re-key MUP T2ST uplink entry (keeping old instance)",
+		st.failure.log(a.logger, "re-key MUP T2ST uplink entry (keeping old instance)", err,
 			zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID),
-			zap.Uint32("instance", inst), zap.Error(err))
+			zap.Uint32("instance", inst))
 		if moveGate && !a.releaseMUPGate(newGate, dp.gatePrefix, gateOwner, dp.deleteGate) {
 			a.oweMUPGateRelease(mupGateKey{vrf: newGate, prefix: dp.gatePrefix})
 		}
 		return a.mupFailed()
 	}
+	st.failure.clear()
 	a.mupSlots.holdT2ST(mupT2STSlot{instance: inst, fteid: fteid}, owner, key)
 	a.adoptRetainedMUPT2STLocked(inst, endpoint, r.TEID, r.TEIDLen, owner)
 	if err := dp.uplinkDelete(st.instance, r.Endpoint, r.TEID, r.TEIDLen, owner); err != nil {
@@ -1368,8 +1374,8 @@ func (a *Applier) reconcileMUPT2ST(key mupT2STKey) bool {
 	// lookup key.
 	entry, err := buildHeadendEntryFrom(src, sid, false)
 	if err != nil {
-		a.logger.Error("build MUP T2ST uplink entry",
-			zap.String("endpoint", r.Endpoint), zap.Error(err))
+		st.failure.log(a.logger, "build MUP T2ST uplink entry", err,
+			zap.String("endpoint", r.Endpoint))
 		return true
 	}
 	entry.ArgsOffset = bpf.MupArgsOffsetNone
@@ -1465,10 +1471,11 @@ func (a *Applier) programMUPT2STUplink(st *mupSessionState, dp mupT2STDataPlane,
 		// source locator moved): re-Put the F-TEID entry. The gate already
 		// exists and its ref-count is unchanged.
 		if err := dp.uplinkCreate(st.instance, r.Endpoint, r.TEID, r.TEIDLen, entry, owner); err != nil {
-			a.logger.Error("re-Put MUP T2ST uplink entry",
-				zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
+			st.failure.log(a.logger, "re-Put MUP T2ST uplink entry", err,
+				zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID))
 			return a.mupFailed()
 		}
+		st.failure.clear()
 		a.mupSlots.holdT2ST(mupT2STSlot{instance: st.instance, fteid: newMUPFTEID(endpoint, r.TEID, r.TEIDLen)}, owner, mupT2STKeyOf(r))
 		a.adoptRetainedMUPT2STLocked(st.instance, endpoint, r.TEID, r.TEIDLen, owner)
 		return true
@@ -1479,20 +1486,21 @@ func (a *Applier) programMUPT2STUplink(st *mupSessionState, dp mupT2STDataPlane,
 	if !st.gateHeld {
 		gateVRF := a.mupHeadendVRF(st.instance)
 		if err := a.acquireMUPGate(gateVRF, dp.gatePrefix, dp.gateMode, gateOwner, dp.createGate); err != nil {
-			a.logger.Error("install MUP T2ST gate",
-				zap.Uint32("vrf_id", gateVRF), zap.String("endpoint", r.Endpoint), zap.Error(err))
+			st.failure.log(a.logger, "install MUP T2ST gate", err,
+				zap.Uint32("vrf_id", gateVRF), zap.String("endpoint", r.Endpoint))
 			return a.mupFailed()
 		}
 		st.gateHeld, st.gateVRF = true, gateVRF
 	}
 	if err := dp.uplinkCreate(st.instance, r.Endpoint, r.TEID, r.TEIDLen, entry, owner); err != nil {
-		a.logger.Error("install MUP T2ST uplink entry",
-			zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
+		st.failure.log(a.logger, "install MUP T2ST uplink entry", err,
+			zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID))
 		if a.releaseMUPGate(st.gateVRF, dp.gatePrefix, gateOwner, dp.deleteGate) {
 			st.gateHeld = false
 		}
 		return a.mupFailed()
 	}
+	st.failure.clear()
 	a.mupSlots.holdT2ST(mupT2STSlot{instance: st.instance, fteid: newMUPFTEID(endpoint, r.TEID, r.TEIDLen)}, owner, mupT2STKeyOf(r))
 	a.adoptRetainedMUPT2STLocked(st.instance, endpoint, r.TEID, r.TEIDLen, owner)
 	return true
@@ -1510,10 +1518,11 @@ func (a *Applier) uninstallMUPT2ST(st *mupSessionState) bool {
 		// (as for a downlink, removeMUPT1STEntry).
 		err := dp.uplinkDelete(st.instance, r.Endpoint, r.TEID, r.TEIDLen, bpf.OwnerBGPMUP(a.localASN, r.RD))
 		if err != nil && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
-			a.logger.Error("withdraw MUP T2ST uplink entry; retaining gate",
-				zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Error(err))
+			st.failure.log(a.logger, "withdraw MUP T2ST uplink entry; retaining gate", err,
+				zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID))
 			return a.mupFailed()
 		}
+		st.failure.clear()
 		a.adoptRetainedMUPT2STLocked(st.instance, endpoint, r.TEID, r.TEIDLen, bpf.OwnerBGPMUP(a.localASN, r.RD))
 		a.mupSlots.releaseT2ST(mupT2STSlot{instance: st.instance, fteid: newMUPFTEID(endpoint, r.TEID, r.TEIDLen)},
 			bpf.OwnerBGPMUP(a.localASN, r.RD))

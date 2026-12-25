@@ -3,9 +3,12 @@ package apply
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -21,6 +24,11 @@ func errMapFull(name string) error {
 // errTrieFull is the error a full LPM trie's update returns.
 func errTrieFull(name string) error {
 	return fmt.Errorf("failed to put %s entry: %w", name, unix.ENOSPC)
+}
+
+// errorLogs counts the Error-level lines with message msg.
+func errorLogs(logs *observer.ObservedLogs, msg string) int {
+	return logs.FilterLevelExact(zapcore.ErrorLevel).FilterMessage(msg).Len()
 }
 
 // Only a write that found a map full waits for room. A trigger refused because
@@ -76,5 +84,81 @@ func TestSRPolicyTable_WriteFailingForAnotherCauseAsksForNoRoom(t *testing.T) {
 				t.Errorf("room-freed hook fired %d times after a removal, want %d", freed, tc.want)
 			}
 		})
+	}
+}
+
+// A write that fails the same way at every tracked pass is logged at Error
+// once, and again when its error changes or after it succeeded once.
+func TestVPNGroup_TriggerFailureIsLoggedOncePerCause(t *testing.T) {
+	fh := newFakeHeadend()
+	core, logs := observer.New(zapcore.DebugLevel)
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core))
+	const msg = "install ECMP trigger"
+	fh.createErr = fmt.Errorf("create headend: %w", bpf.ErrEntryOwnerMismatch)
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	for range 3 {
+		if err := a.ReconcileTracked(); err == nil {
+			t.Fatal("ReconcileTracked succeeded although the trigger write fails")
+		}
+	}
+	if n := errorLogs(logs, msg); n != 1 {
+		t.Fatalf("%q logged %d times over a failure that repeats, want 1", msg, n)
+	}
+	fh.createErr = errors.New("headend map busy")
+	_ = a.ReconcileTracked()
+	_ = a.ReconcileTracked()
+	if n := errorLogs(logs, msg); n != 2 {
+		t.Fatalf("%q logged %d times after the error changed, want 2", msg, n)
+	}
+	fh.createErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	fh.createErr = errors.New("headend map busy")
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:2", "fd00:1:1:b::", "fd00::2", false))
+	if n := errorLogs(logs, msg); n != 3 {
+		t.Errorf("%q logged %d times for a failure after a success, want 3", msg, n)
+	}
+}
+
+func TestSRPolicyTable_WriteFailureIsLoggedOncePerCause(t *testing.T) {
+	fm := newFakePolicyMap()
+	core, logs := observer.New(zapcore.DebugLevel)
+	tbl := newSRPolicyTable(fm, zap.New(core))
+	const msg = "upsert sr_policy_map entry"
+	fm.upsertErr = errors.New("sr_policy_map busy")
+	tbl.apply(policy(200, "2001:db8::1", bgpCand(1, 100, "fd00:2::")), testSource, false)
+	for range 3 {
+		if n := tbl.retryFailed(); n != 1 {
+			t.Fatalf("retryFailed = %d, want 1", n)
+		}
+	}
+	if n := errorLogs(logs, msg); n != 1 {
+		t.Fatalf("%q logged %d times over a failure that repeats, want 1", msg, n)
+	}
+	fm.upsertErr = errMapFull("sr_policy_map")
+	tbl.retryFailed()
+	if n := errorLogs(logs, msg); n != 2 {
+		t.Errorf("%q logged %d times after the error changed, want 2", msg, n)
+	}
+}
+
+// A MUP uplink whose entry another owner holds fails at every tracked pass
+// the same way, and is logged once.
+func TestMUPT2ST_WriteFailureIsLoggedOncePerCause(t *testing.T) {
+	dp := newMUPOwnedUplinkFake()
+	src := netip.MustParseAddr("fd00:1:1::").As16()
+	entry, _ := buildHeadendEntryFrom(src, "fd00:2:2:a::", false)
+	_ = dp.CreateMupUplinkV4Owned(0, "192.0.2.100", 0x100, 32, entry, bpf.OwnerPluginBundle("operator"))
+	d := newDupRDApplier(t, dp)
+	const msg = "install MUP T2ST uplink entry"
+	d.Apply(dupT2ST("65100:2", false))
+	for range 3 {
+		if err := d.ReconcileTracked(); err == nil {
+			t.Fatal("ReconcileTracked succeeded although the uplink write fails")
+		}
+	}
+	if n := errorLogs(d.logs, msg); n != 1 {
+		t.Errorf("%q logged %d times over a failure that repeats, want 1", msg, n)
 	}
 }

@@ -150,8 +150,10 @@ type policyState struct {
 	probeTransport []netip.Addr
 	// waitsForRoom records that the key is in srPolicyTable.failed because
 	// its write found sr_policy_map full (roomCanCure), so a removal may let
-	// it succeed.
+	// it succeed. failure is how its last write or removal failed, logged
+	// once while it keeps failing that way.
 	waitsForRoom bool
+	failure      failureNote
 }
 
 // setPath records src's path for candidate cid, in place of the one src sent
@@ -420,6 +422,7 @@ func (t *srPolicyTable) roomWaitingLocked() bool {
 func (t *srPolicyTable) settledLocked(key policyKey, st *policyState) {
 	delete(t.failed, key)
 	st.waitsForRoom = false
+	st.failure.clear()
 }
 
 // notifyRoomFreed fires the room-freed hook. Must be called without t.mu
@@ -581,8 +584,8 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 	_, hasRetained := t.retainedMapIDs[st.id]
 	if st.installed != nil || hasRetained {
 		if err := t.mapOps.DeleteSRPolicy(st.id); err != nil {
-			t.logger.Error("gc: delete sr_policy_map entry",
-				zap.Uint32("policy_id", st.id), zap.Error(err))
+			st.failure.log(t.logger, "gc: delete sr_policy_map entry", err,
+				zap.Uint32("policy_id", st.id))
 			// Keep the state (and its id) so the stale map entry is never
 			// orphaned under a reused id. The tracked pass (retryFailed),
 			// or the graceful restart sweep for a retained id, retries.
@@ -622,8 +625,8 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 		// fall back to their bare service SID (lookup-miss).
 		if st.installed != nil {
 			if err := t.mapOps.DeleteSRPolicy(st.id); err != nil {
-				t.logger.Error("delete sr_policy_map entry",
-					zap.Uint32("policy_id", st.id), zap.Error(err))
+				st.failure.log(t.logger, "delete sr_policy_map entry", err,
+					zap.Uint32("policy_id", st.id))
 				// The old transport stays in the map; retryFailed removes it.
 				t.failed[key] = struct{}{}
 				st.waitsForRoom = false
@@ -662,8 +665,8 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 	}
 	if installedChanged {
 		if err := t.mapOps.UpsertSRPolicy(st.id, packed); err != nil {
-			t.logger.Error("upsert sr_policy_map entry",
-				zap.Uint32("policy_id", st.id), zap.Error(err))
+			st.failure.log(t.logger, "upsert sr_policy_map entry", err,
+				zap.Uint32("policy_id", st.id))
 			// The map keeps what it held (the earlier transport, or no
 			// entry, so the routes go to their service SID); retryFailed
 			// writes it again.
