@@ -82,8 +82,9 @@ type messageWalk struct {
 	// merged holds the payloads of each singular message field, which the
 	// decoder merges into one message: it decodes as their concatenation.
 	merged [countedFields][]byte
-	// unknown is the bytes the decoder keeps as unknown fields.
-	unknown int
+	// unknown is the length and capacity of the bytes the decoder keeps
+	// as unknown fields.
+	unknown struct{ n, c int }
 }
 
 // field charges one field occurrence: record is its tag and value, tag
@@ -91,10 +92,11 @@ type messageWalk struct {
 func (w *messageWalk) field(num protowire.Number, typ protowire.Type, record []byte, tag int) error {
 	fd := w.md.Fields().ByNumber(num)
 	if fd == nil || !wireTypeFits(fd, typ) {
-		// Appended to the message's unknown bytes, which grow as a
-		// slice does: a field it does not define, or one whose wire type
-		// it does not take.
-		w.unknown += len(record)
+		// Appended to the message's unknown bytes, the tag and then the
+		// value, each growing the slice as append does: a field it does
+		// not define, or one whose wire type it does not take.
+		w.appendUnknown(tag)
+		w.appendUnknown(len(record) - tag)
 		return nil
 	}
 	value := record[tag:]
@@ -112,6 +114,20 @@ func (w *messageWalk) field(num protowire.Number, typ protowire.Type, record []b
 		w.grow(fd, num, typ, elements)
 	}
 	return nil
+}
+
+// appendUnknown charges an append of k bytes to the unknown bytes.
+func (w *messageWalk) appendUnknown(k int) {
+	u := &w.unknown
+	if k <= 0 {
+		return
+	}
+	if u.n+k > u.c {
+		alloc, usable := allocSize(nextCap(u.n+k, u.c), false)
+		w.cost += alloc
+		u.c = usable
+	}
+	u.n += k
 }
 
 // merge adds the payload of one occurrence of a singular message field.
@@ -133,6 +149,9 @@ func (w *messageWalk) grow(fd protoreflect.FieldDescriptor, num protowire.Number
 	}
 	l := &w.lists[num]
 	if isPacked(fd, typ) {
+		if elements == 0 {
+			return // an empty record leaves the slice alone
+		}
 		// Each packed record reallocates the slice to exactly its new
 		// length (make, not append), copying what it held: records of one
 		// value each cost the square of their number.
@@ -164,9 +183,6 @@ func (w *messageWalk) finish() (int, error) {
 			return 0, err
 		}
 		w.cost += c
-	}
-	if w.unknown > 0 {
-		w.cost += growthCost(w.unknown, 1, false)
 	}
 	return w.cost, nil
 }
@@ -239,19 +255,6 @@ func elementSize(fd protoreflect.FieldDescriptor) (int, bool) {
 		return 24, true
 	}
 	return 8, false
-}
-
-// growthCost is what a slice of k elements of size bytes allocates when
-// it is grown one append at a time: every array it outgrows and the last,
-// as the runtime grows and rounds it.
-func growthCost(k, size int, scan bool) int {
-	total := 0
-	for c := 0; c < k; {
-		alloc, usable := allocSize(nextCap(c+1, c)*size, scan)
-		total += alloc
-		c = usable / size
-	}
-	return total
 }
 
 // nextCap is the capacity append grows a slice of capacity old to when it

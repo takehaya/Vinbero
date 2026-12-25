@@ -105,6 +105,36 @@ func TestChunkCostBoundsWhatDecodingAllocates(t *testing.T) {
 		wrongType = protowire.AppendBytes(protowire.AppendTag(wrongType, 8, protowire.BytesType), nil)
 	}
 	cases["desired_revision as bytes"] = wrongType
+	// Unknown fields of sizes that make the unknown bytes jump past their
+	// doubling, in every entry of a chunk.
+	var odd []byte
+	for _, total := range []int{22, 40, 56, 225, 352, 485} {
+		before := len(odd)
+		odd = protowire.AppendTag(odd, 15, protowire.BytesType)
+		value := total - before - 2
+		if value > 127 {
+			value--
+		}
+		odd = protowire.AppendBytes(odd, make([]byte, value))
+	}
+	var oddEntries []byte
+	for range 1000 {
+		oddEntries = protowire.AppendBytes(protowire.AppendTag(oddEntries, 1, protowire.BytesType), odd)
+	}
+	cases["entries with odd unknown fields"] = oddEntries
+	// An empty packed record between unpacked sources.
+	group = protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), "k")
+	for i := range 257 {
+		if i == 144 {
+			group = protowire.AppendBytes(protowire.AppendTag(group, 3, protowire.BytesType), nil)
+		}
+		group = protowire.AppendVarint(protowire.AppendTag(group, 3, protowire.VarintType), 0)
+	}
+	var groupsWithEmptyRecord []byte
+	for range 1000 {
+		groupsWithEmptyRecord = protowire.AppendBytes(protowire.AppendTag(groupsWithEmptyRecord, 9, protowire.BytesType), group)
+	}
+	cases["groups with an empty packed record"] = groupsWithEmptyRecord
 	// A singular message given many times, which the decoder merges:
 	// their segments grow one slice.
 	var entry []byte
