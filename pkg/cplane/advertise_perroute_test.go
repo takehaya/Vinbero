@@ -207,3 +207,82 @@ func TestAnOpaqueRouteHeldThroughAFailedPublicationIsAdvertisedLater(t *testing.
 		t.Fatalf("%d declarations pending after the route went out", n)
 	}
 }
+
+// Two opaque routes whose NLRIs differ only past the family's key bytes are
+// one key on the wire, so a declaration naming both declares one key twice
+// and is refused whole, as two unicast routes of one prefix are, rather than
+// accepted with one of them waiting for ever.
+func TestTwoOpaqueRoutesOfOneKeyAreRefused(t *testing.T) {
+	spec := registerTestSliceSessionFamily(t)
+	bindings := testBindings()
+	blue, _ := bindings.Get(testVRF)
+	blue.Families = map[bgp.Family]vrfbgp.FamilyPolicy{
+		spec.Name: {RouteTargets: []vrfbgp.RouteTarget{{RT: testRD, Direction: vrfbgp.DirectionBoth}}},
+	}
+	bindings.set(testVRF, blue)
+	scope := testScope()
+	scope.OpaqueFamilies = []string{string(spec.Name)}
+	set := NewAdvertiseSet(&fakeOpaqueAdvertiser{fakeAdvertiser: &fakeAdvertiser{}}, NewLeases())
+	caps, err := wasm.ParseCapabilities([]string{"advertise"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, err := NewPluginOps(PluginOpsConfig{
+		Owner: ownerA, Headend: newFakeHeadendOps(), Leases: NewLeases(), Advertise: set,
+		Capabilities: caps, Guard: NewGuard(scope, testLocators(), bindings),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var routes []*v1.PluginAdvertisedRoute
+	for _, arg := range []uint32{1, 2} {
+		nlri, err := opaquecontroller.EncodeSliceSessionNLRI(opaquecontroller.SliceSessionNLRI{
+			Prefix: netip.MustParsePrefix("10.200.1.0/24"), QFI: 5, SessionArg: arg,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		routes = append(routes, &v1.PluginAdvertisedRoute{
+			Family: string(spec.Name), Vrf: testVRF, NextHop: "fd00:1::1", OpaqueNlri: nlri,
+		})
+	}
+	if err := ops.Publish(); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	err = declareAdvertise(t, ops, routes...)
+	if err == nil || acceptedWaiting(err) {
+		t.Fatalf("commit: err = %v, want the declaration refused", err)
+	}
+	if n := set.LiveCount(ownerA); n != 0 {
+		t.Fatalf("the plugin originates %d routes from a refused declaration", n)
+	}
+}
+
+// A declaration staged before the publication was taken as far as the
+// plugin knows, so one the host refuses at the publication is held and
+// counted pending, not dropped: the plugin is never told of the refusal.
+// A newer declaration of its kind replaces it.
+func TestAStagedDeclarationRefusedAtThePublicationIsHeld(t *testing.T) {
+	ops, set, _ := advertiseOps(t, NewLeases())
+	ops.quotas.MaxAdvertisedRoutes = 1
+	ops.mu.Lock()
+	ops.published = false
+	ops.mu.Unlock()
+	if err := declareAdvertise(t, ops, declaredVPNRoute("10.0.1.0/24"), declaredVPNRoute("10.0.2.0/24")); err != nil {
+		t.Fatalf("a commit before publication: %v", err)
+	}
+	if err := ops.Publish(); err == nil {
+		t.Fatal("the publication applied a declaration over the quota")
+	}
+	if n := ops.PendingDeclarations(); n != 1 {
+		t.Fatalf("%d declarations pending, want the refused one held", n)
+	}
+	ops.quotas.MaxAdvertisedRoutes = 2
+	ops.RetryPending()
+	if got := livePrefixes(set, ownerA); len(got) != 2 {
+		t.Fatalf("after the quota grew the plugin originates %v, want both routes", got)
+	}
+	if n := ops.PendingDeclarations(); n != 0 {
+		t.Fatalf("%d declarations pending after the held one applied", n)
+	}
+}

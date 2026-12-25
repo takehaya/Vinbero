@@ -988,11 +988,15 @@ auto-exporter や operator の service SID も同一 locator 内に確保され�
 
 host は ADVERTISE の宣言を plugin が書いたままの形で保持し、経路を 1 つずつ wire の経路と
 照合します。宣言全体を拒否して前の宣言を残すのは、宣言そのものが誤っているときです。
-解釈できない経路、同じ key の経路が 2 つあるとき、scope の外 (family、VRF)、claim して
-いない endpoint behavior、quota、宣言の時点で binding の上限を超えるとき、encoder が拒む
-経路がこれに当たります。経路を出せない理由が plugin の外の状態にあるときは、宣言を
+解釈できない経路、同じ key の経路が 2 つあるとき (family の key の byte より後だけが違う
+opaque の NLRI は同じ key です)、scope の外 (family、VRF)、claim していない endpoint
+behavior、quota、宣言の時点で binding の上限を超えるとき、opaque の NLRI に RD を書いた
+ときがこれに当たります。経路を出せない理由が plugin の外の状態にあるときは、宣言を
 受け付け、その経路だけを待たせます。VRF の binding がない、locator が登録されていない、
-SID を plugin が持っていない、key を別の producer が持っている、BGP が拒む、などです。
+SID を plugin が持っていない、key を別の producer が持っている、binding の値を入れた経路を
+BGP か encoder が拒む、などです。公開前に staged になった宣言は commit で 0 を返している
+ので、公開の時点で拒否したときは host が保持し、worker の timer で再試行して、適用できるか
+新しい宣言に置き換わるまで `pending_declarations` に数えます。
 
 commit はこのとき 4 を返し、宣言した経路の数、待っている経路の数と、その理由を log に
 残します。受け付けた宣言は前の宣言を置き換えており、待っている経路は出せるようになった

@@ -1017,12 +1017,17 @@ section.
 
 The host keeps an ADVERTISE declaration as the plugin wrote it and reconciles its routes one by
 one against the routes on the wire. It refuses the declaration as a whole, and keeps the previous
-one, when the declaration itself is wrong: a route it cannot parse, two routes with the same key,
-a route outside the scope (family, VRF), an endpoint behavior the plugin did not claim, the quota,
-more routes than the binding's limit at the time of the declaration, or a route the encoder
-refuses. When a route cannot go out because of state outside the plugin, the host accepts the
+one, when the declaration itself is wrong: a route it cannot parse, two routes with the same key
+(two opaque routes whose NLRIs differ only after the family's key bytes have one key), a route
+outside the scope (family, VRF), an endpoint behavior the plugin did not claim, the quota, more
+routes than the binding's limit at the time of the declaration, or an RD written into an opaque
+NLRI. When a route cannot go out because of state outside the plugin, the host accepts the
 declaration and only that route waits: the VRF has no binding, the locator is not registered,
-the plugin does not hold the SID, another producer holds the key, BGP refuses it, and so on.
+the plugin does not hold the SID, another producer holds the key, BGP or the encoder refuses it
+once the binding's values are filled in, and so on. A declaration staged before the plugin was
+published returned 0 at its commit, so when the host refuses it at the publication it holds it,
+retries it with the worker's timer and counts it in `pending_declarations` until it applies or a
+newer declaration replaces it.
 
 The commit then returns 4 and logs how many routes were declared, how many wait, and why. The
 accepted declaration has replaced the previous one, and the host advertises a waiting route once

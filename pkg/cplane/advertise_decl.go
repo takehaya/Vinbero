@@ -3,8 +3,10 @@ package cplane
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 
 	"go.uber.org/zap"
 
@@ -75,12 +77,30 @@ func (p *PluginOps) checkAdvertiseDeclLocked(routes []AdvertisedRoute) error {
 		if err := p.checkAdvertisedRouteLocked(r); err != nil {
 			return err
 		}
-		if _, dup := seen[r.id()]; dup {
+		id := declaredKey(r)
+		if _, dup := seen[id]; dup {
 			return fmt.Errorf("advertise: %s %s declared twice in VRF %q", r.Family, r.Prefix, r.VRF)
 		}
-		seen[r.id()] = struct{}{}
+		seen[id] = struct{}{}
 	}
 	return p.guard.checkAdvertiseSet(routes)
+}
+
+// declaredKey names r within a declaration as its key names it on the wire,
+// with the VRF in place of the RD: two opaque routes whose NLRIs differ only
+// past the family's key bytes are one route to BGP, so declaring both is
+// declaring one key twice. An NLRI that does not frame is named by all of its
+// bytes (id); the resolution refuses it.
+func declaredKey(r AdvertisedRoute) string {
+	spec, ok := bgp.LookupOpaqueFamily(r.Family)
+	if !ok {
+		return r.id()
+	}
+	key, err := bgp.FrameOpaqueBytes(spec, r.OpaqueNLRI)
+	if err != nil {
+		return r.id()
+	}
+	return strings.Join([]string{string(r.Family), r.VRF, "opaque:" + hex.EncodeToString(key)}, "\x1f")
 }
 
 // checkAdvertisedRouteLocked is the part of checkAdvertiseDeclLocked for one
@@ -158,11 +178,12 @@ func (p *PluginOps) withdrawAllLocked(ctx context.Context) error {
 	return p.advertise.WithdrawOwner(ctx, p.owner)
 }
 
-// unownedKey names a route whose SID is not the plugin's any more, by its
-// family, prefix and SID and not its RD, so a live route and the declared one
-// it came from agree.
+// unownedKey names a route whose SID is not the plugin's any more, by the
+// route it is (id, which leaves the RD out) and its SID, so a live route and
+// the declared one it came from agree, and two opaque routes on one SID are
+// told apart by their NLRIs.
 func unownedKey(r AdvertisedRoute) string {
-	return r.Family.String() + "\x1f" + r.Prefix + "\x1f" + r.SRv6SID
+	return r.id() + "\x1f" + r.SRv6SID
 }
 
 // keepDeclaredLocked drops from advertiseDecl the routes keep refuses, so a
