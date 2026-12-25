@@ -198,6 +198,14 @@ type modelState struct {
 	// heldAdv is an ADVERTISE declaration held for retry (devWhole).
 	heldAdv     *mDecl
 	heldAdvAddr map[string]netip.Addr
+	// frozen, when not nil, is the wire an ADVERTISE declaration that a
+	// refused composition superseded may still hold (devRefusedSupersedes,
+	// devRefusedRebuild): a re-derivation only withdraws, and advertises
+	// nothing, until the refused composition is gone and a retry or a
+	// binding edit re-derives the declaration again. freezePending asks
+	// for it to be taken from what the step left on the wire.
+	frozen        map[string]string
+	freezePending bool
 	// The daemon's side.
 	bound      map[string]string // VRF -> RD; absent is unbound
 	scope      map[string]bool
@@ -251,6 +259,9 @@ func (s *modelState) clone() *modelState {
 	c.parked = cloneMap(s.parked)
 	c.sidParked = cloneMap(s.sidParked)
 	c.vagueKeys = cloneMap(s.vagueKeys)
+	if s.frozen != nil {
+		c.frozen = cloneMap(s.frozen)
+	}
 	return &c
 }
 
@@ -316,10 +327,15 @@ func (s *modelState) applyStaged(d mDecl, addr map[string]netip.Addr, staged boo
 			if s.strict {
 				s.held, s.heldAddr, s.heldNewer = &d, cloneMap(addr), true
 			}
-			if s.today.has(devRefusedSupersedes) {
+			if s.today.has(devRefusedSupersedes) && s.strict {
 				// The refused commit is newer than the ADVERTISE
-				// declaration held for retry, which turns stale.
+				// declaration held for retry, which turns stale, and
+				// than the standing one, whose re-derivations only
+				// withdraw from now on.
 				s.heldAdv = nil
+				if s.hasStanding && !s.fromComp && s.frozen == nil {
+					s.freezePending = true
+				}
 			}
 			return
 		}
@@ -500,6 +516,7 @@ func (s *modelState) refusesForwarding(d mDecl) bool {
 func (s *modelState) accept(d mDecl, addr map[string]netip.Addr) {
 	s.fromComp = d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
 	s.compUnowned, s.compForgotten, s.sidParked = false, false, nil
+	s.frozen, s.freezePending = nil, false
 	if !s.compFailed {
 		s.vague, s.vagueKeys = false, nil
 		s.fwdVague = s.fwdVague && !s.fromComp
@@ -533,16 +550,65 @@ func (s *modelState) editBinding(vrf, rd string) {
 	if s.seen == nil {
 		s.rebuildForgotten()
 		s.sidParked = nil
+		s.thaw()
+	}
+	if s.seen == nil && s.today.has(devRefusedRebuild) && s.held != nil && s.heldNewer && s.acceptsHeld() {
+		// The edit rebuilds from the held composition, which the edit
+		// lets through now.
+		s.applyHeld()
 	}
 	if s.seen == nil && ((s.today.has(devRefusedRebuild) && s.held != nil && s.heldNewer) ||
 		(s.today.has(devRebuildUnowned) && s.fromComp && s.compUnowned)) {
 		// The edit rebuilds the composition -- the refused one held for
 		// retry, or one naming a SID the plugin no longer owns -- which
-		// fails after the routes were withdrawn.
-		s.standing, s.compValid = nil, false
+		// fails after the routes were withdrawn. An earlier ADVERTISE
+		// declaration stays, its routes off until it is re-derived once
+		// the refused composition is gone.
+		if s.fromComp || !s.hasStanding {
+			s.standing, s.compValid = nil, false
+		} else {
+			s.frozen, s.freezePending, s.compValid = map[string]string{}, false, false
+		}
 	}
 	if s.seen == nil {
 		s.resolve()
+	}
+}
+
+// acceptsHeld reports whether the held composition would be accepted now.
+func (s *modelState) acceptsHeld() bool {
+	return !s.refuses(*s.held) && !(s.today.has(devWhole) && s.waits(*s.held, s.heldAddr))
+}
+
+// applyHeld applies the held composition.
+func (s *modelState) applyHeld() {
+	d, addr := *s.held, s.heldAddr
+	s.held = nil
+	s.accept(d, addr)
+	s.fwd = slices.Clone(d.fwd)
+	s.compValid = true
+}
+
+// thaw ends a freeze once no refused composition is held: the retry of the
+// edit, or the edit, re-derives the declaration again.
+func (s *modelState) thaw() {
+	if s.held == nil {
+		s.frozen, s.freezePending = nil, false
+	}
+}
+
+// observed takes what the model reads of the step's outcome: the wire a
+// freeze keeps, from the routes the model wanted that are still there.
+func (s *modelState) observed(st modelStep) {
+	if !s.freezePending {
+		return
+	}
+	s.freezePending = false
+	s.frozen = map[string]string{}
+	for key, sid := range s.wire {
+		if st.wire[key] == sid {
+			s.frozen[key] = sid
+		}
 	}
 }
 
@@ -589,6 +655,7 @@ func (s *modelState) clear() {
 	s.standing, s.hasStanding, s.fromComp, s.fwd, s.held, s.heldAdv, s.heldSID, s.sidParked = nil, true, false, nil, nil, nil, nil, nil
 	s.compValid, s.compCommitted, s.seen, s.parked = false, false, nil, nil
 	s.compForgotten = false
+	s.frozen, s.freezePending = nil, false
 	s.heldNewer, s.compUnowned, s.compFailed, s.vague, s.fwdVague, s.vagueKeys = false, false, false, false, false, nil
 }
 
@@ -725,6 +792,13 @@ func (s *modelState) expected() map[string]string {
 		}
 		out[key] = pick.sid
 	}
+	if s.frozen != nil && !s.fromComp {
+		for key, sid := range out {
+			if s.frozen[key] != sid {
+				delete(out, key)
+			}
+		}
+	}
 	return out
 }
 
@@ -754,6 +828,12 @@ func (s *modelState) publish(now sidAddrs) {
 		if d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
 			addrs[i] = now
 		}
+		if s.today.has(devRefusedSupersedes) && s.strict && d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE &&
+			slices.ContainsFunc(staged[i+1:], func(c mDecl) bool { return c.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION }) {
+			// A composition committed after it, refused or not, makes it
+			// stale.
+			continue
+		}
 		s.applyStaged(d, addrs[i], true)
 	}
 }
@@ -775,6 +855,7 @@ func (s *modelState) retry() {
 		// The stopped edit is retried once it would not wait.
 		s.parked = nil
 	}
+	s.thaw()
 	if s.heldSID != nil && s.live() {
 		d, addr := *s.heldSID, s.heldSIDAddr
 		s.applyStaged(d, addr, true)
@@ -784,11 +865,8 @@ func (s *modelState) retry() {
 		s.heldAdv = nil
 		s.applyStaged(d, addr, true)
 	}
-	if s.held != nil && s.live() && !s.refuses(*s.held) && !(s.today.has(devWhole) && s.waits(*s.held, s.heldAddr)) {
-		d, addr := *s.held, s.heldAddr
-		s.held = nil
-		s.accept(d, addr)
-		s.fwd = slices.Clone(d.fwd)
+	if s.held != nil && s.live() && s.acceptsHeld() {
+		s.applyHeld()
 	}
 }
 
@@ -1572,6 +1650,7 @@ func (tr modelTrace) check(events []int, today deviationSet) []modelProblem {
 			s.dropFailedHold(step.prevWire)
 		}
 		ev.model(s, step.obs)
+		s.observed(step)
 		if ev.check != nil {
 			if what := ev.check(step); what != "" {
 				out = append(out, modelProblem{check: "real", step: i, what: what})
@@ -1968,6 +2047,39 @@ func parseSequence(t *testing.T, events string) []int {
 	return out
 }
 
+// TestAdvertiseModelOne runs the sequence VINBERO_ADVERTISE_MODEL_SEQ names
+// (event names joined by " -> ", "strict: " in front for the world with an
+// input policy) and logs every step: the calls, the wire, and the model's
+// wire under the deviations VINBERO_ADVERTISE_MODEL_DEV (a bit mask, 0 by
+// default).
+func TestAdvertiseModelOne(t *testing.T) {
+	seq := os.Getenv("VINBERO_ADVERTISE_MODEL_SEQ")
+	if seq == "" {
+		t.Skip("VINBERO_ADVERTISE_MODEL_SEQ names no sequence")
+	}
+	strict := false
+	if len(seq) > 8 && seq[:8] == "strict: " {
+		strict, seq = true, seq[8:]
+	} else if len(seq) > 7 && seq[:7] == "plain: " {
+		seq = seq[7:]
+	}
+	dev, _ := strconv.Atoi(os.Getenv("VINBERO_ADVERTISE_MODEL_DEV"))
+	events := parseSequence(t, seq)
+	tr := traceReal(t, strict, events)
+	s := newModelState(strict, deviationSet(dev), tr.addr)
+	s.settle()
+	for i, e := range events {
+		st := tr.steps[i]
+		modelEvents[e].model(s, st.obs)
+		s.observed(st)
+		s.settle()
+		t.Logf("step %d %s\n  calls %+v\n  real  %v fwd %v\n  model %v fwd %v standing %+v fromComp %v held %v heldAdv %v", i, modelEvents[e].name, st.calls, st.wire, st.fwd, s.wire, s.fwd, s.standing, s.fromComp, s.held != nil, s.heldAdv != nil)
+	}
+	t.Logf("settled real %v fwd %v", tr.settled.wire, tr.settled.fwd)
+	run := runModel(t, strict, events, true)
+	t.Logf("problems %+v explained by %b", run.problems, run.explainedBy)
+}
+
 // --- known deviations ------------------------------------------------------
 
 // deviation is a rule today's code follows instead of the promise. The model
@@ -2042,7 +2154,9 @@ var knownDeviations = []deviation{
 			"a producer without a lease holds a key -> advertise A2 -> failures stop -> " +
 			"the producer without a lease lets go -> retry"},
 	{id: "C-169", name: "refused rebuild", doc: "ja:1005-1006", what: "while a refused composition is held for retry, a binding edit rebuilds from it: " +
-		"the plugin's routes, also those of an earlier ADVERTISE declaration, are withdrawn, and the rebuild fails",
+		"the plugin's routes, also those of an earlier ADVERTISE declaration, are withdrawn, and the rebuild fails. The " +
+		"ADVERTISE declaration's routes come back at the retry or edit after the refused composition is gone (a replay " +
+		"began); once the edit lets the held composition through, the rebuild applies it",
 		strict: true, repro: "compose C1 -> compose out of scope -> vpn-a new RD"},
 	{id: "new", name: "rebuild unowned", doc: "ja:1015-1016", what: "a binding edit or a drain deadline rebuilds a composition as a whole, which fails while one of " +
 		"its routes names a SID the plugin released or that drained: every route of the composition goes, not only that one",
@@ -2055,8 +2169,9 @@ var knownDeviations = []deviation{
 		"and withdraws the composition's routes; its forwarding stays (docs/design/ja/cplane-plugin.md, 適用し直す " +
 		"composition がないとき)",
 		strict: true, repro: "compose C2 -> replay begins -> publish -> vpn-a new RD"},
-	{id: "new", name: "refused supersedes", what: "a composition commit that is refused makes an older ADVERTISE declaration held for retry stale, " +
-		"and the retry drops it",
+	{id: "new", name: "refused supersedes", what: "a composition commit that is refused makes an older ADVERTISE declaration held for retry, or staged " +
+		"before it, stale, and the retry or the publication drops it; the standing ADVERTISE declaration is superseded " +
+		"too, so a binding edit or its retry only withdraws what moved or was unbound until the refused composition is gone",
 		strict: true, repro: "advertise of 10.1 fails -> advertise A1 -> compose out of scope"},
 }
 
