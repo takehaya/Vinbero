@@ -31,9 +31,10 @@ const (
 	EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE    EsiRedundancyMode = 2
 	// Recorded but not implemented: the data plane forwards as in ALL_ACTIVE.
 	// A non-DF PE stops only BUM toward the segment, as in ALL_ACTIVE, and
-	// still forwards known unicast in both directions. Remote PEs avoid
-	// aliasing only when a per-ES RT1 with the Single-Active bit is advertised
-	// by hand (bgp advertise-evpn-ad --single-active).
+	// still forwards known unicast in both directions. Vinbero advertises no
+	// RT1 itself; remote PEs alias only to RT1s advertised by hand, and a
+	// per-ES RT1 with the Single-Active bit (bgp advertise-evpn-ad
+	// --single-active) stops them aliasing to the segment.
 	EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE EsiRedundancyMode = 3
 )
 
