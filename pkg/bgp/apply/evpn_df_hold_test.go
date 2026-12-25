@@ -227,7 +227,7 @@ func TestKeepEarlierDF_OtherEarlierMembersStayWhenTheDFWithdraws(t *testing.T) {
 	fh.esPeers[m] = struct{}{}
 	a.evpn.esMu.Lock()
 	a.evpn.esApplied[m] = struct{}{}
-	a.evpn.esHeld[testESI][m.source] = struct{}{}
+	a.evpn.esHeld[testESI].cands[m.source] = struct{}{}
 	a.evpn.esMu.Unlock()
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt4(testESI, "fd00:2:2::")})
@@ -352,5 +352,52 @@ func TestKeepEarlierDF_OperatorWrittenHigherDFIsNotHeld(t *testing.T) {
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:f:f::")})
 	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
 		t.Errorf("DF = %s with every RT4 back, want this PE fd00:9:9:: (fd00:f:f:: is higher)", got)
+	}
+}
+
+// The operator's DF the earlier run had in force, as no RT4 of another PE
+// came, stays in force across the restart: it is not a candidate this PE,
+// lower, could win over, and this PE does not forward beside it. Once RT4s
+// of other PEs arrive, election decides as at any time, without it.
+func TestKeepEarlierDF_OperatorDFInForceStays(t *testing.T) {
+	fh := newFakeHeadend()
+	seedLocalEsi(fh, testESI, "fd00:9:9::")
+	fh.esis[testESI].DfPeSrcAddr = netip.MustParseAddr("fd00:f:f::").As16()
+	vm := vrfbgp.NewManager()
+	a := NewApplier(heldDFDP{fakeHeadend: fh}, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	a.SetESBook(&fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{
+		testESI: netip.MustParseAddr("fd00:f:f::").As16(),
+	}})
+	a.KeepEarlierDF([][bpf.ESILen]byte{testESI})
+	a.ElectRestoredDF(testESI)
+	if got := dfAddr(fh, testESI); got != "fd00:f:f::" {
+		t.Errorf("DF = %s while held, want the operator's fd00:f:f::", got)
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:a:a::")})
+	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+		t.Errorf("DF = %s after the RT4 of fd00:a:a::, want this PE fd00:9:9:: (fd00:f:f:: is no member)", got)
+	}
+}
+
+// An operator's DF below this PE that is no member does not count as a
+// candidate once RT4s of other PEs arrive: the earlier run would not have
+// elected it then either.
+func TestKeepEarlierDF_LowerOperatorDFIsNoCandidate(t *testing.T) {
+	fh := newFakeHeadend()
+	seedLocalEsi(fh, testESI, "fd00:9:9::")
+	fh.esis[testESI].DfPeSrcAddr = netip.MustParseAddr("fd00:1:1::").As16()
+	vm := vrfbgp.NewManager()
+	a := NewApplier(heldDFDP{fakeHeadend: fh}, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	a.SetESBook(&fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{
+		testESI: netip.MustParseAddr("fd00:1:1::").As16(),
+	}})
+	a.KeepEarlierDF([][bpf.ESILen]byte{testESI})
+	a.ElectRestoredDF(testESI)
+	if got := dfAddr(fh, testESI); got != "fd00:1:1::" {
+		t.Errorf("DF = %s while held with no RT4, want the operator's fd00:1:1::", got)
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:a:a::")})
+	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+		t.Errorf("DF = %s after the RT4 of fd00:a:a::, want this PE fd00:9:9::", got)
 	}
 }

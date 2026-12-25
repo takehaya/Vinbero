@@ -56,28 +56,57 @@ func (a *Applier) KeepEarlierDF(esis [][bpf.ESILen]byte) {
 		zap.Int("segments", len(a.evpn.esHeld)), zap.Int("members", len(a.evpn.esApplied)))
 }
 
-// holdEarlierLocked holds esi with the earlier run's candidates: its DF in
-// esi_map and its members taken in from esi_peer_map (esApplied, bounded by
-// the map). A segment that cannot be read is elected as at any start.
-// Caller holds esMu.
+// heldES is what the earlier run left for a held segment: the DF in
+// esi_map, and the candidates the election counts with the RT4s received.
+type heldES struct {
+	df    [bpf.IPv6AddrLen]byte
+	cands map[[bpf.IPv6AddrLen]byte]struct{}
+}
+
+// holdEarlierLocked holds esi with what the earlier run left: its members
+// taken in from esi_peer_map (esApplied, bounded by the map) and its DF in
+// esi_map. That DF counts as a candidate unless it is the DF the operator
+// recorded, which the operator's rule keeps or not as at any start (see
+// electDF): it is not one an election chose. A segment that cannot be read
+// is elected as at any start. Caller holds esMu.
 func (a *Applier) holdEarlierLocked(esi [bpf.ESILen]byte) {
 	entry, err := a.fdbBd.GetEsi(esi)
 	if err != nil {
 		return
 	}
-	earlier := map[[bpf.IPv6AddrLen]byte]struct{}{}
-	if df := entry.DfPeSrcAddr; df != ([bpf.IPv6AddrLen]byte{}) && df != entry.LocalPeSrcAddr {
-		earlier[df] = struct{}{}
+	h := &heldES{df: entry.DfPeSrcAddr, cands: map[[bpf.IPv6AddrLen]byte]struct{}{}}
+	if df := entry.DfPeSrcAddr; df != ([bpf.IPv6AddrLen]byte{}) && df != entry.LocalPeSrcAddr && !a.isOperatorDFLocked(esi, df) {
+		h.cands[df] = struct{}{}
 	}
 	for p := range a.evpn.esApplied {
 		if p.esi == esi {
-			earlier[p.source] = struct{}{}
+			h.cands[p.source] = struct{}{}
 		}
 	}
 	if a.evpn.esHeld == nil {
-		a.evpn.esHeld = make(map[[bpf.ESILen]byte]map[[bpf.IPv6AddrLen]byte]struct{})
+		a.evpn.esHeld = make(map[[bpf.ESILen]byte]*heldES)
 	}
-	a.evpn.esHeld[esi] = earlier
+	a.evpn.esHeld[esi] = h
+}
+
+// isOperatorDFLocked reports whether df is the DF the operator recorded for
+// esi, as the book keeps it. Caller holds esMu.
+func (a *Applier) isOperatorDFLocked(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) bool {
+	if a.evpn.esBook == nil {
+		return false
+	}
+	op, ok := a.evpn.esBook.OperatorDF(esi)
+	return ok && op == df
+}
+
+// keepsOperatorDFLocked reports whether electDF writes op, the DF the
+// operator's rule keeps (keptOperatorDF): always when esi is not held, and
+// while it is held only when the earlier run left op as the DF, as the
+// rule kept it then. Otherwise the earlier run elected over it, and the
+// hold decides. Caller holds esMu.
+func (a *Applier) keepsOperatorDFLocked(esi [bpf.ESILen]byte, op [bpf.IPv6AddrLen]byte) bool {
+	h, held := a.evpn.esHeld[esi]
+	return !held || h.df == op
 }
 
 // adoptEarlierESPeersLocked records the members the earlier run left in
@@ -104,7 +133,11 @@ func (a *Applier) adoptEarlierESPeersLocked(inv esPeerInventory) bool {
 // esEarlierLocked reports whether peer is a candidate the earlier run left
 // for its held segment (KeepEarlierDF). Caller holds esMu.
 func (a *Applier) esEarlierLocked(peer esPeerKey) bool {
-	_, ok := a.evpn.esHeld[peer.esi][peer.source]
+	h, held := a.evpn.esHeld[peer.esi]
+	if !held {
+		return false
+	}
+	_, ok := h.cands[peer.source]
 	return ok
 }
 
@@ -112,12 +145,12 @@ func (a *Applier) esEarlierLocked(peer esPeerKey) bool {
 // (this PE and the RT4 members, sorted) and the candidates the earlier run
 // left. It is false when esi is not held. Caller holds esMu.
 func (a *Applier) heldDFLocked(esi [bpf.ESILen]byte, cands []netip.Addr) (netip.Addr, bool) {
-	earlier, held := a.evpn.esHeld[esi]
+	h, held := a.evpn.esHeld[esi]
 	if !held {
 		return netip.Addr{}, false
 	}
 	df := cands[0]
-	for src := range earlier {
+	for src := range h.cands {
 		if e := netip.AddrFrom16(src); e.Compare(df) < 0 {
 			df = e
 		}
@@ -145,7 +178,7 @@ func (a *Applier) forgetEarlierLocked(peer esPeerKey) {
 	if a.evpn.esRefs[peer] > 0 || !a.esEarlierLocked(peer) {
 		return
 	}
-	delete(a.evpn.esHeld[peer.esi], peer.source)
+	delete(a.evpn.esHeld[peer.esi].cands, peer.source)
 	a.logger.Info("graceful restart: a PE the earlier run had on an Ethernet Segment withdrew its RT4; it no longer counts until the hold ends",
 		zap.String("pe", netip.AddrFrom16(peer.source).String()))
 }
