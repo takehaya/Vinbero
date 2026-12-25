@@ -3,8 +3,8 @@
 ## 前提条件
 
 - Linux kernel 6.6 以上 (XDP と、TC の program を attach する TCX を使います)。修正 "bpf: Handle in-place update for full LPM trie correctly" の無い kernel (6.6.66 より前の 6.6、6.7〜6.11、6.12.5 より前の 6.12) は、満杯の LPM trie の entry の書き換えを拒みます。その kernel で `sid_function_map`、headend の map、MUP の uplink の map が満杯のときは、entry を消してから書き直すので、その間その prefix への packet は、それを覆う entry に一致するか、どれにも一致しません
-- Go 1.21 以上
-- Docker (BPF コード生成用)
+- Go 1.25.5 以上。先に `mise` を導入すると、`make install-dev-pkg` で指定の toolchain が入ります
+- Docker (`src/` を変更して commit 済みの BPF object を `make bpf-gen` で生成し直すときのみ)
 - root 権限 (eBPF 操作に必要)
 
 ## インストール
@@ -14,11 +14,11 @@ git clone https://github.com/takehaya/Vinbero.git
 cd Vinbero
 make install-dev-pkg
 make install-build-tools
-make bpf-gen
+# make bpf-gen            # src/ を変更したときのみ
 make build
 ```
 
-ビルドが完了すると `out/bin/vinberod` (デーモン) と `out/bin/vinbero` (CLI) が生成されます。
+ビルドすると `out/bin/` に `vinberod` (daemon)、`vinbero` (CLI)、`vinbero-cni` (CNI plugin)、`vinbero-ecmpdemo` (ECMP デモ用ツール) の 4 つが生成されます。`vinbero-cni` は `/opt/cni/bin/vinbero` として配置します ([cni.md](cni.md))。
 
 ## 最小限の設定ファイル
 
@@ -71,12 +71,16 @@ export VINBERO_SERVER=http://localhost:8080
 | `hl2` (`headend-l2`) | L2 フレームの Headend (H.Encaps.L2) 管理 |
 | `peer` (`bd-peer`) | Bridge Domain のリモート PE (BUM flood 先) 管理 |
 | `vrf` | VRF 管理 (kernel VRF device / L2 bridge facet / ingress AC) |
+| `device` | interface の data plane への実行時 attach / detach |
+| `locator` (`loc`) | SRv6 locator 管理 |
+| `vrf-bgp` (`vbgp`) | VRF や bridge domain と BGP route target の紐付け |
+| `bgp` | BGP peer、policy、認証、BFD、ローカル経路の管理 |
 | `fdb` | FDB エントリ管理 (L2VPN の MAC テーブル) |
 | `vt` (`vlan-table`) | VLAN cross-connect (End.DX2V) テーブル |
 | `stats` | XDP 統計表示 (global + per-slot) |
-| `plugin` | カスタム BPF plugin の validate / register / unregister |
+| `plugin` | BPF plugin の validate / register / unregister と `plugin cplane` による control plane plugin 管理 |
 
-グローバルフラグ: `--json` で JSON 出力に切替可。
+残りのコマンド (`es`、`sr-policy`、`mup`、`headend-group`、`prober`、`completion`) は `vinbero --help` で確認できます。グローバルフラグ `--json` を付けると JSON 出力に切り替わります。
 
 ## L2VPN (P2MP) のセットアップ例
 
@@ -168,9 +172,80 @@ vinbero vrf delete --name vrf100   # → OK (device と identity が消える)
 
 VRF オブジェクトの設計 (facet、lifecycle、default-deny) は [vrf.md](vrf.md) を参照してください。
 
+## BGP による L3VPN / EVPN のセットアップ例
+
+`vinberod` は `--bgp-enabled` を付けて起動するとプロセス内で GoBGP を動かします。このフラグを省くと、起動時に `bgp.*` の検証だけを行い BGP speaker は動きません。`bgp.global.listen_port` の既定値は `-1` で着信 TCP を待たないため、相手から接続を受ける構成では `listen_port: 179` を設定します。起動前に IPv4 / IPv6 の forwarding (`sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1`) を有効にします。対向 PE の loopback (`next_hop`) への経路は送信元を自分の loopback にするため `src` 付きで入れます。対向 locator prefix への underlay 経路も入れておきます。
+
+PE 1 の設定例です。PE 2 では `router_id`、`next_hop`、locator の `prefix`、`peers[].neighbor` をその PE の値に変えます。
+
+```yaml
+internal:
+  devices: [eth0, eth1, eth2] # eth0: underlay、eth1: L3 顧客側、eth2: L2 顧客側
+  bpf:
+    device_mode: generic
+  server:
+    bind: "127.0.0.1:8080"
+bgp:
+  global:
+    local_asn: 65000
+    router_id: "10.0.0.1"
+    listen_port: 179          # 既定の -1 は TCP で listen しない
+    source_locator: LOC1
+    auto_advertise: true      # VRF の経路を VPNv4/VPNv6 で広告する
+    evpn_auto_advertise: true # bridge の FDB と flood 用 SID を EVPN RT2/RT3 で広告する
+    next_hop: "2001:db8::1"   # この PE の loopback IPv6
+  locators:
+    - name: LOC1
+      prefix: fd00:1::/48
+      block_len: 32
+      node_len: 16
+      function_len: 16
+      argument_len: 64
+  peers:
+    - neighbor: "2001:db8::2"
+      peer_asn: 65000
+      families: [vpnv4, evpn]
+```
+
+`--bgp-enabled` を付けて `vinberod` を起動し、L3 VRF (`vrf100`) と L2 の bridge domain (`evi-100`、`bd_id 100`) に BGP の route target を紐付けます。
+
+```bash
+sudo ./out/bin/vinberod --bgp-enabled -c vinbero.yml
+
+# L3VPN: vrf100 を作り、eth1 を AC に登録して VPNv4 の RT を紐付け、static 経路を入れる
+vinbero vrf create --name vrf100 --table-id 100 --members eth1 --enable-l3mdev-rule
+vinbero vrf ac-add --vrf vrf100 --interface eth1
+vinbero vrf-bgp bind \
+  --vrf vrf100 \
+  --rd 65000:1 \
+  --default-locator LOC1 \
+  --redistribute static \
+  --rt vpnv4:65000:100:both
+sudo ip route replace 192.0.2.0/24 dev eth1 table 100 proto static
+
+# EVPN: bridge br100 (BD 100) を付け、eth2 のフレームを BD 100 に入れて EVPN の RT を紐付ける
+vinbero vrf bridge-attach --vrf evi-100 --name br100 --bd-id 100 --members eth2
+vinbero hl2 create --interface eth2 --vlan-id 0 --src-addr fd00:1::1 --bd-id 100
+vinbero vrf-bgp bind \
+  --vrf evi-100 \
+  --rd 65000:101 \
+  --default-locator LOC1 \
+  --rt evpn:65000:101:both
+
+# BGP セッション、binding、自動採番された service SID、取り込んだ転送エントリを確認する
+vinbero bgp peer list
+vinbero vrf-bgp list
+vinbero sid list
+vinbero hv4 list --vrf vrf100
+vinbero peer list --bd-id 100
+vinbero fdb list
+```
+
+`auto_advertise` と `evpn_auto_advertise` を有効にすると、`vinberod` は `LOC1` から End.DT4 / End.DT6 と End.DT2 / End.DT2M の service SID を採番します。そのうえで `vrf100` の `proto static` 経路と `br100` で学習した MAC を広告します (`redistribute static` の対象は `proto static` 付き経路のみ)。対向 PE から受け取った VPNv4 経路や EVPN RT2/RT3 も、RT の一致する VRF と bridge domain に入ります。VRF と `bgp.vrf_bindings` は `vinbero.yml` に直接書くこともできます。詳細は [srv6_bgp.md](srv6_bgp.md) と [cni.md](cni.md#vinberod-側に必要な設定) を参照してください。
+
 ## plugin: カスタム XDP 機能の追加
 
-plugin は `sid_endpoint_progs` の slot 32-63 / `headend_v{4,6}_progs` の slot 16-31 に動的ロードできます。ビルドとコンテキストの詳細は [plugin-sdk.md](plugin-sdk.md) 参照。
+plugin は `sid_endpoint_progs` の slot 32-63 と、`headend_v{4,6}_progs` および `headend_l2_progs` の slot 16-31 に実行時ロードできます。ビルドとコンテキストの詳細は [plugin-sdk.md](plugin-sdk.md) を参照してください。
 
 ```bash
 # ローカル検証 (サーバ不要 / CI 向き)

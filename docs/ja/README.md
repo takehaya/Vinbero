@@ -36,6 +36,8 @@ XDP plugin と WASM の control plane plugin を使うと、`vinberod` を再ビ
 - [永続化と再起動時の挙動](../design/ja/persistence.md)
 - [Device の実行時 attach](../design/ja/device_attach.md)
 - [API 利用シーケンス](../design/ja/api_sequence.md)
+- [実例: Graceful restart](../../examples/graceful-restart/README.ja.md)
+- [実例: Device の実行時 attach](../../examples/device-attach/README.ja.md)
 
 ### BGP と VPN
 
@@ -55,6 +57,7 @@ XDP plugin と WASM の control plane plugin を使うと、`vinberod` を再ビ
 
 - [CNI plugin](../design/ja/cni.md)
 - [CNI plugin の L3 mode](../../examples/cni-l3/README.ja.md)
+- [CNI plugin の L2 mode](../../examples/cni-l2/README.ja.md)
 - [相互接続ラボの使い方](../../examples/interop-clab/README.ja.md)
 - [2 拠点の SRv6 L3VPN（Vinbero ⇄ FRR）](../../examples/interop-clab/scenarios/l3vpn-2site/README.ja.md)
 
