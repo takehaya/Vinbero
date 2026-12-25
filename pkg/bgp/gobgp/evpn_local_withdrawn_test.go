@@ -1,0 +1,176 @@
+package gobgp
+
+import (
+	"context"
+	"net"
+	"net/netip"
+	"testing"
+	"time"
+
+	gobgpapi "github.com/osrg/gobgp/v4/api"
+	"github.com/osrg/gobgp/v4/pkg/apiutil"
+	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+)
+
+// Loopback ports of the two speakers of the tests in this file. Above 1024,
+// so no privilege is needed, and apart from the other tests' ports.
+const (
+	mobilityRemotePort = 10291
+	mobilityLocalPort  = 10292
+)
+
+// localEVPNNLRIs lists the NLRIs of the EVPN paths srv originated itself.
+func localEVPNNLRIs(t *testing.T, srv *gobgpsrv.BgpServer) map[string]struct{} {
+	t.Helper()
+	out := make(map[string]struct{})
+	err := srv.ListPath(apiutil.ListPathRequest{
+		TableType: gobgpapi.TableType_TABLE_TYPE_GLOBAL,
+		Family:    gobgppkt.RF_EVPN,
+	}, func(nlri gobgppkt.NLRI, paths []*apiutil.Path) {
+		for _, p := range paths {
+			if !p.PeerAddress.IsValid() {
+				out[nlri.String()] = struct{}{}
+			}
+		}
+	})
+	if err != nil {
+		t.Fatalf("ListPath: %v", err)
+	}
+	return out
+}
+
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for %s", what)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// peerWithRemoteEVPN starts s and a plain gobgp speaker that peers with it
+// over loopback in the EVPN family, and returns the remote speaker.
+func peerWithRemoteEVPN(t *testing.T, s *Session) *gobgpsrv.BgpServer {
+	t.Helper()
+	ctx := context.Background()
+	if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: mobilityLocalPort}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Stop(ctx) })
+	if err := s.AddPeer(ctx, bgp.PeerConfig{
+		Neighbor: "127.0.0.1", PeerASN: 65001, HoldTimeSec: 90, KeepaliveSec: 30,
+		Families: []bgp.Family{bgp.FamilyEVPN},
+	}); err != nil {
+		t.Fatalf("AddPeer: %v", err)
+	}
+	remote := gobgpsrv.NewBgpServer()
+	go remote.Serve()
+	t.Cleanup(remote.Stop)
+	if err := remote.StartBgp(ctx, &gobgpapi.StartBgpRequest{
+		Global: &gobgpapi.Global{Asn: 65001, RouterId: "10.0.0.1", ListenPort: mobilityRemotePort},
+	}); err != nil {
+		t.Fatalf("remote StartBgp: %v", err)
+	}
+	if err := remote.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
+		Conf: &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65002},
+		Transport: &gobgpapi.Transport{
+			RemoteAddress: "127.0.0.1", RemotePort: mobilityLocalPort, LocalAddress: "127.0.0.1",
+		},
+		AfiSafis: []*gobgpapi.AfiSafi{{Config: &gobgpapi.AfiSafiConfig{
+			Family: &gobgpapi.Family{Afi: gobgpapi.Family_AFI_L2VPN, Safi: gobgpapi.Family_SAFI_EVPN},
+		}}},
+	}}); err != nil {
+		t.Fatalf("remote AddPeer: %v", err)
+	}
+	waitUntil(t, "the EVPN session to come up", func() bool {
+		peers, err := s.Peers(ctx)
+		return err == nil && len(peers) == 1 && peers[0].SessionState == "established"
+	})
+	return remote
+}
+
+// TestWithdrawEVPNMacAfterGoBGPWithdrewIt covers an RT2 gobgp withdraws
+// itself: a remote PE advertises the MAC with another ESI and a higher MAC
+// Mobility sequence number (RFC 7432 section 15), and gobgp withdraws the
+// local RT2 for it. The session's withdraw of that RT2 must succeed and
+// forget it, so the MAC can be advertised again later.
+func TestWithdrawEVPNMacAfterGoBGPWithdrewIt(t *testing.T) {
+	s := newTestSession(t)
+	remote := peerWithRemoteEVPN(t, s)
+	srv := s.bgpServer()
+	ctx := context.Background()
+
+	local := bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeMACIP, RD: "65000:100", RTs: []string{"65000:100"},
+		MAC: "02:00:00:00:00:10", SRv6SID: "fd00:2::10", NextHop: "2001:db8::2",
+	}
+	key := bgp.EVPNMACKey{RD: local.RD, MAC: local.MAC}
+	if err := s.PushEVPNMac(ctx, local); err != nil {
+		t.Fatalf("PushEVPNMac: %v", err)
+	}
+	ourNLRI := "[type:macadv][rd:65000:100][etag:0][mac:02:00:00:00:00:10]"
+	if _, ok := localEVPNNLRIs(t, srv)[ourNLRI]; !ok {
+		t.Fatalf("local RT2 %s not in the RIB", ourNLRI)
+	}
+
+	// The remote PE took the MAC over behind a multi-homed segment.
+	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 200)
+	nlri := gobgppkt.NewEVPNNLRI(gobgppkt.EVPN_ROUTE_TYPE_MAC_IP_ADVERTISEMENT, &gobgppkt.EVPNMacIPAdvertisementRoute{
+		RD:               rd,
+		ESI:              gobgppkt.EthernetSegmentIdentifier{Type: gobgppkt.ESI_ARBITRARY, Value: []byte{0, 0, 0, 0, 0, 0, 0, 0, 7}},
+		MacAddressLength: 48,
+		MacAddress:       net.HardwareAddr{0x02, 0, 0, 0, 0, 0x10},
+		Labels:           []uint32{0},
+	})
+	ecs := gobgppkt.NewPathAttributeExtendedCommunities([]gobgppkt.ExtendedCommunityInterface{
+		gobgppkt.NewTwoOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 65000, 100, true),
+		gobgppkt.NewMacMobilityExtended(5, false),
+	})
+	mpReach, err := gobgppkt.NewPathAttributeMpReachNLRI(gobgppkt.RF_EVPN,
+		[]gobgppkt.PathNLRI{{NLRI: nlri}}, netip.MustParseAddr("2001:db8::1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remote.AddPath(apiutil.AddPathRequest{Paths: []*apiutil.Path{{
+		Family: gobgppkt.RF_EVPN, Nlri: nlri,
+		Attrs: []gobgppkt.PathAttributeInterface{gobgppkt.NewPathAttributeOrigin(0), ecs, mpReach},
+	}}}); err != nil {
+		t.Fatalf("remote AddPath: %v", err)
+	}
+	waitUntil(t, "gobgp to withdraw the local RT2 for the remote one", func() bool {
+		_, ok := localEVPNNLRIs(t, srv)[ourNLRI]
+		return !ok
+	})
+
+	if err := s.WithdrawEVPNMac(ctx, key); err != nil {
+		t.Fatalf("WithdrawEVPNMac of an RT2 gobgp withdrew: %v", err)
+	}
+	rk, _ := s.canonicalRouteKey(evpnAdvKey(key.RD, 0, key.MAC, ""))
+	s.advMu.Lock()
+	_, tracked := s.advertised[rk]
+	s.advMu.Unlock()
+	if tracked {
+		t.Fatal("the session still tracks the RT2 after its withdraw succeeded")
+	}
+
+	// The host is back and took the MAC over again: the RT2 goes out with a
+	// higher sequence number, and a withdraw removes it.
+	local.MobilitySeq = 6
+	if err := s.PushEVPNMac(ctx, local); err != nil {
+		t.Fatalf("PushEVPNMac again: %v", err)
+	}
+	if _, ok := localEVPNNLRIs(t, srv)[ourNLRI]; !ok {
+		t.Fatal("RT2 advertised again is not in the RIB")
+	}
+	if err := s.WithdrawEVPNMac(ctx, key); err != nil {
+		t.Fatalf("WithdrawEVPNMac: %v", err)
+	}
+	if _, ok := localEVPNNLRIs(t, srv)[ourNLRI]; ok {
+		t.Fatal("RT2 still in the RIB after its withdraw")
+	}
+}

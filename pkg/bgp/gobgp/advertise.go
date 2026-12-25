@@ -168,16 +168,22 @@ func (s *Session) withdrawAs(_ context.Context, key bgp.RouteKey, producer strin
 	}
 	// Drop the tracking entry only after gobgp confirms the delete, so a
 	// failed DeletePath leaves the route still withdrawable on retry.
-	if err := deleteLocalPath(srv, key, id); err != nil {
+	if err := s.deleteLocalPathLocked(srv, key, id); err != nil {
 		return fmt.Errorf("withdraw %s: %w", key.Prefix, err)
 	}
-	delete(s.advertised, key)
-	delete(s.producers, key)
+	s.forgetLocked(key)
 	return nil
 }
 
-// deleteLocalPath removes the local path advertised under key, whose
-// gobgp UUID is id.
+// forgetLocked drops the tracking of key. The caller holds s.advMu.
+func (s *Session) forgetLocked(key bgp.RouteKey) {
+	delete(s.advertised, key)
+	delete(s.producers, key)
+	delete(s.withdrawals, key)
+}
+
+// deleteLocalPathLocked removes the local path advertised under key, whose
+// gobgp UUID is id. The caller holds s.advMu.
 //
 // gobgp finds a path by UUID by walking its whole RIB, every family, for
 // each UUID it matches, so withdrawing the routes of a VRF one by one costs
@@ -185,9 +191,17 @@ func (s *Session) withdrawAs(_ context.Context, key bgp.RouteKey, producer strin
 // names its NLRI, so it is withdrawn by that path instead, at a cost that
 // does not depend on the RIB. gobgp keeps one local path per NLRI, and the
 // session lets only the producer holding a key withdraw it, so the path is
-// the one the key's UUID names. Other families go by UUID.
-func deleteLocalPath(srv *gobgpsrv.BgpServer, key bgp.RouteKey, id uuid.UUID) error {
+// the one the key's UUID names. An EVPN key goes by the NLRI it was
+// advertised with, for the same cost and for one more reason: gobgp
+// withdraws a local RT2 itself when a received one takes its MAC over (RFC
+// 7432 section 15), and then no longer finds it by UUID, so a withdraw by
+// UUID would fail for good. By NLRI, the withdraw of a path gobgp already
+// removed changes nothing and succeeds. Other families go by UUID.
+func (s *Session) deleteLocalPathLocked(srv *gobgpsrv.BgpServer, key bgp.RouteKey, id uuid.UUID) error {
 	if path, ok := withdrawPath(key); ok {
+		return srv.DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{path}})
+	}
+	if path, ok := s.withdrawals[key]; ok {
 		return srv.DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{path}})
 	}
 	return srv.DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}})
@@ -280,8 +294,7 @@ func (s *Session) withdrawManyAs(_ context.Context, keys []bgp.RouteKey, produce
 	err := srv.DeletePath(apiutil.DeletePathRequest{Paths: paths})
 	if err == nil {
 		for _, i := range batch {
-			delete(s.advertised, canon[i])
-			delete(s.producers, canon[i])
+			s.forgetLocked(canon[i])
 		}
 		return errs
 	}
@@ -320,11 +333,10 @@ func (s *Session) ownedKeyLocked(key bgp.RouteKey, producer string, errp *error)
 // deleteTrackedLocked withdraws the tracked route under the canonical key
 // and forgets it once gobgp has. The caller holds s.advMu.
 func (s *Session) deleteTrackedLocked(srv *gobgpsrv.BgpServer, key bgp.RouteKey) error {
-	if err := deleteLocalPath(srv, key, s.advertised[key]); err != nil {
+	if err := s.deleteLocalPathLocked(srv, key, s.advertised[key]); err != nil {
 		return fmt.Errorf("withdraw %s: %w", key.Prefix, err)
 	}
-	delete(s.advertised, key)
-	delete(s.producers, key)
+	s.forgetLocked(key)
 	return nil
 }
 
@@ -393,6 +405,9 @@ func (s *Session) addAndTrackAs(srv *gobgpsrv.BgpServer, path *apiutil.Path, key
 		return fmt.Errorf("advertise %s: %w", key.Prefix, resps[0].Error)
 	}
 	s.advertised[key] = resps[0].UUID
+	if key.Family == bgp.FamilyEVPN {
+		s.withdrawals[key] = &apiutil.Path{Family: path.Family, Nlri: path.Nlri, Withdrawal: true}
+	}
 	return nil
 }
 
