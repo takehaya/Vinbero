@@ -1545,12 +1545,11 @@ binding の `MaxPrefixes` は、plugin の広告と auto-advertise の広告を�
 数えます。exporter の経路数は `pkg/bgp/export` の側にあってここからは見えない
 ためで、両方が動く VRF はそれぞれの上限まで持てます。
 
-EVPN と MUP と SR Policy の advertise は producer 名を持ちません。SR Policy と
-MUP は書き手が 1 つしか無いので分けるものがありませんが、EVPN は
-auto-advertise の exporter と operator の RPC の 2 つがあり、いまは同じ無名の
-producer です。さらに EVPN の withdraw は producer を見ずに path を消すので、
-名前を付けるだけでは足りず withdraw 側の作り直しが要ります。別の変更として
-残しています。
+MUP と SR Policy の advertise は producer 名を持ちません。書き手はどちらも
+2 つの RPC service で、互いの経路をそれぞれが拒否します。EVPN は session の
+中に auto-advertise の exporter と operator の RPC の 2 つの書き手があり、
+どちらも producer 名を持つ view を通して EVPN 経路を書くので、互いの経路を
+置き換えも取り消しもしません。
 
 conformance harness は scope のうち daemon 無しで判定できる部分だけを見ます。
 prefix が locator に含まれるかと、VRF に binding があるかは daemon の状態に

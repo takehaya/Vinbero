@@ -290,9 +290,10 @@ func initBGPControlPlane(
 	// no typed nil leaks into an interface when BGP is disabled.
 	bc.session = gobgp.NewSession(lg)
 	// The operator's own advertisements, made over RPC, originate under a
-	// producer name of their own. The SR Policy, EVPN and MUP controllers
-	// stay on the bare session: each has a single writer today, so there is
-	// nothing for a name to separate them from.
+	// producer name of their own, VPN and EVPN alike: the exporters write
+	// the same NLRIs under ProducerExport. The SR Policy and MUP controllers
+	// stay on the bare session: their RPC services are their only writers
+	// and refuse each other's routes themselves.
 	bc.advertiser = bc.session.AsProducer(gobgp.ProducerOperator)
 	bc.srPolicyAdv = bc.session
 	bc.evpnAdv = bc.session.AsEVPNProducer(gobgp.ProducerOperator)
@@ -370,8 +371,12 @@ func initEVPNExporter(
 	if !cfg.BGP.Global.EVPNAutoAdvertise {
 		return
 	}
+	// Under its own producer name, for the reason the VRF exporter has one:
+	// an operator's RT2, RT3 or RT4 for the same NLRI is refused rather than
+	// silently replaced, and an operator withdraw does not remove the
+	// exporter's route.
 	bc.evpnExporter = export.NewEVPNExporter(
-		bc.session,
+		bc.session.AsEVPNProducer(gobgp.ProducerExport),
 		vin.GetMapOperations(),
 		locatorMgr,
 		cfg.BGP.Global.NextHop,
