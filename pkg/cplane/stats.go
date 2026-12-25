@@ -260,7 +260,7 @@ func (m *Manager) statsFor(p *plugin) PluginStats {
 
 	quarantined, snapshots, since, memoryPeak := p.counters.snapshot()
 	owner := p.ops.Owner()
-	ready, fault, cleanup := p.ops.InputState()
+	ready, fault, cleanup := p.ops.inputStateForStats()
 	desired, applied, failure := p.ops.OutputState()
 	forwarding, inventoryErr := p.ops.services.forwardingCount(owner)
 	for _, af := range []AddressFamily{AFv4, AFv6} {
