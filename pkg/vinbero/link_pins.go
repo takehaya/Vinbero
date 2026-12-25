@@ -184,6 +184,14 @@ const progArrayDir = "progs"
 // bumFloodPin is the name bum_flood_map is pinned under in a generation.
 const bumFloodPin = "bum_flood_map"
 
+// The names esi_map and esi_peer_map are pinned under in a generation, so
+// that a later process can tell whether the pinned ones it opened are those
+// the programs still attached run with (segmentPinsLive).
+const (
+	esiMapPin     = "esi_map"
+	esiPeerMapPin = "esi_peer_map"
+)
+
 // progArrays are the collection's tail-call tables (PROG_ARRAY), by name.
 func progArrays(maps any) map[string]*ebpf.Map {
 	out := map[string]*ebpf.Map{}
@@ -204,21 +212,24 @@ func progArrays(maps any) map[string]*ebpf.Map {
 //     process attached keeps its tail calls once the process is gone only
 //     so: the kernel empties a PROG_ARRAY when its last user reference
 //     closes, and every tail call then fails.
-//   - In xdp BUM mode with pin_maps (bumFlood), bum_flood_map. Its inner
+//   - In xdp BUM mode with pin_maps, bum_flood_map. Its inner
 //     devmaps hold bum_remote_egress, which uses bum_flood_map, a reference
 //     cycle nothing in the kernel breaks (bpf.ReleaseBumFlood). Close breaks
 //     it on a stop; the pin lets a later process break it for a process that
 //     crashed, or whose programs it took over under graceful restart.
+//   - Under graceful restart with pin_maps, esi_map and esi_peer_map, which
+//     are pinned by name too. They name the maps this load's programs use,
+//     for segmentPinsLive.
 //
 // A later process releases the generation once no program of it is attached
 // (dropEarlierGenerations). It reports whether everything asked for is
 // pinned; when something is not, it pins nothing.
-func (v *Vinbero) pinGeneration(tailCalls, bumFlood bool) bool {
+func (v *Vinbero) pinGeneration(tailCalls, pinMaps bool) bool {
 	pins := map[string]*ebpf.Map{}
 	if tailCalls {
 		pins = progArrays(v.obj.BpfMaps)
 	}
-	if bumFlood && v.bumSync != nil {
+	if pinMaps && v.bumSync != nil {
 		pins[bumFloodPin] = v.obj.BumFloodMap
 	}
 	if len(pins) == 0 {
@@ -245,7 +256,32 @@ func (v *Vinbero) pinGeneration(tailCalls, bumFlood bool) bool {
 		return false
 	}
 	v.gen = gen
+	if tailCalls && pinMaps {
+		v.pinSegmentMaps(dir)
+	}
 	return true
+}
+
+// pinSegmentMaps pins esi_map and esi_peer_map in this load's generation dir
+// as well, for segmentPinsLive. They keep their pins by name: each is
+// pinned through a clone, as Pin moves the pin of a map that has one. When
+// they cannot be pinned, the next graceful restart elects the DF and learns
+// the members again, as any start does.
+func (v *Vinbero) pinSegmentMaps(dir string) {
+	for name, m := range map[string]*ebpf.Map{esiMapPin: v.obj.EsiMap, esiPeerMapPin: v.obj.EsiPeerMap} {
+		c, err := m.Clone()
+		if err == nil {
+			err = c.Pin(filepath.Join(dir, name))
+			_ = c.Close()
+		}
+		if err != nil {
+			v.logger.Warn("graceful restart: the Ethernet Segment maps are not pinned with this load; "+
+				"the next graceful restart elects the DF again and learns the members again", zap.String("map", name), zap.Error(err))
+			_ = os.Remove(filepath.Join(dir, esiMapPin))
+			_ = os.Remove(filepath.Join(dir, esiPeerMapPin))
+			return
+		}
+	}
 }
 
 // generation names this process's load: the id of its XDP entry program.
@@ -259,6 +295,54 @@ func (v *Vinbero) generation() (string, error) {
 		return "", errors.New("the kernel reports no program id")
 	}
 	return strconv.FormatUint(uint64(id), 10), nil
+}
+
+// segmentPinsLive reports whether the esi_map and esi_peer_map pinned by
+// name under pinPath are the ones a program an earlier process left
+// attached runs with: the generation of a pinned XDP link pinned these
+// very maps (pinGeneration). They are not after a start without graceful
+// restart, nor after a run of a build that did not pin them (a downgrade
+// and an upgrade again leave pins nothing has written since). When the
+// links cannot be read it reports false: the maps are then built again, as
+// at any start.
+func segmentPinsLive(linkPinDir, pinPath string, logger *zap.Logger) bool {
+	live, err := liveGenerations(linkPinDir)
+	if err != nil {
+		logger.Warn("graceful restart: reading the pinned links; the Ethernet Segments' DF and members are elected again", zap.Error(err))
+		return false
+	}
+	for gen := range live {
+		dir := filepath.Join(linkPinDir, progArrayDir, gen)
+		if samePinnedMap(filepath.Join(dir, esiMapPin), filepath.Join(pinPath, esiMapPin)) &&
+			samePinnedMap(filepath.Join(dir, esiPeerMapPin), filepath.Join(pinPath, esiPeerMapPin)) {
+			return true
+		}
+	}
+	return false
+}
+
+// samePinnedMap reports whether the pins at a and b are one map.
+func samePinnedMap(a, b string) bool {
+	ida, aok := pinnedMapID(a)
+	idb, bok := pinnedMapID(b)
+	return aok && bok && ida == idb
+}
+
+func pinnedMapID(path string) (ebpf.MapID, bool) {
+	m, err := ebpf.LoadPinnedMap(path, nil)
+	if err != nil {
+		return 0, false
+	}
+	defer func() { _ = m.Close() }()
+	return mapID(m)
+}
+
+func mapID(m *ebpf.Map) (ebpf.MapID, bool) {
+	info, err := m.Info()
+	if err != nil {
+		return 0, false
+	}
+	return info.ID()
 }
 
 // keepGenerations is what a drop of the earlier generations keeps: this

@@ -60,7 +60,8 @@ func TestE2E_GracefulRestartSweepsAfterEndOfRIB(t *testing.T) {
 		t.Fatalf("the restarted applier removed an earlier trigger at construction: %v", err)
 	}
 
-	sp := startSpeaker(t)
+	ports := newGRPorts(t)
+	sp := startSpeaker(t, ports)
 	t.Cleanup(func() { _ = sp.Stop(ctx) })
 	d := demux.New(sp, sp, zap.NewNop())
 	if _, err := d.RegisterBuiltin("applier", nil, applier.Apply); err != nil {
@@ -83,7 +84,7 @@ func TestE2E_GracefulRestartSweepsAfterEndOfRIB(t *testing.T) {
 	t.Cleanup(d.Stop)
 	rs.Arm()
 
-	h := startHelper(t, true)
+	h := startHelper(t, ports, true)
 	addHelperRoute(t, h, "10.9.1.0/24")
 	addHelperPeer(t, sp, &bgp.GracefulRestart{RestartTimeSec: 120, Families: []bgp.Family{bgp.FamilyVPNv4}, Restarting: true})
 

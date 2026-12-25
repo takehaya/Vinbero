@@ -1,20 +1,21 @@
 // Devmap egress program for xdp-mode BUM replication.
 // Included from xdp_prog.c — not compiled standalone.
 //
-// One program, bum_remote_egress, sits on every remote flood slot entry of
-// every BD devmap (bum_flood_map), and on the local AC entries whose device
-// is also the uplink of a slot of the BD. The copies it sees of one frame
-// are identical, and all copies headed for one device also share the egress
-// device, so the program cannot tell from the copy which peer it is for.
-// It takes that from the frame's plan instead (bum_xdp.h): it finds the
-// device's item, takes its next slot and builds that peer's H.Encaps.L2
-// headers; once the slots are used up, one more copy leaves unchanged when
-// the device is also a local AC. The plan also supplies the source AC and
-// the BD, so the copy itself is not parsed.
-// In native XDP the program sits on every entry of both BD devmaps and of
-// bum_tx_map (core/xdp_redirect.h): it passes the frames without BUM
-// metadata through untouched, and a copy for a device without slot entries
-// is that local AC's.
+// One program, bum_remote_egress, sits on every entry of both BD devmaps
+// (bum_flood_map, bum_local_map): the remote flood slots and the local ACs.
+// The copies it sees of one frame are identical, and all copies headed for
+// one device also share the egress device, so the program cannot tell from
+// the copy which peer it is for. It takes that from the frame's plan
+// instead (bum_xdp.h): it finds the device's item, takes its next slot and
+// builds that peer's H.Encaps.L2 headers; once the slots are used up, one
+// more copy leaves unchanged when the device is also a local AC. The plan
+// also supplies the source AC and the BD, so the copy itself is not parsed.
+// The copy back to the source AC is dropped. A copy of a flood after decap
+// leaves as it is: in native XDP it carries no BUM metadata, in generic XDP
+// its plan says so (plan.decap).
+// In native XDP the program sits on every entry of bum_tx_map too
+// (core/xdp_redirect.h), and passes the frames without BUM metadata through
+// untouched.
 //
 // The program contains no tail call (see the single-call-site invariant in
 // dispatch/l2_headend.c), and it returns XDP_PASS to transmit: XDP_REDIRECT
@@ -90,7 +91,8 @@ static __always_inline int bum_egress_encap(struct xdp_md *ctx, struct headend_e
 //
 // Generic XDP runs the devmap programs of a broadcast on the ingress CPU,
 // synchronously, before that CPU takes another frame: the copy is from the
-// CPU's latest AC-side BUM frame. Native XDP runs them at the end of the
+// CPU's latest broadcast, an AC-side BUM frame or a flood after decap, whose
+// plan says which. Native XDP runs them at the end of the
 // NAPI poll, and the copy carries its seq in the metadata, which is
 // stripped here so the frame leaves without it.
 static __always_inline int bum_egress_frame(struct xdp_md *ctx, __u64 *seq, __u32 *src_if)
@@ -149,6 +151,52 @@ static __always_inline struct bum_plan_uplink *bum_find_plan_uplink(
     return NULL;
 }
 
+#define BUM_EGRESS_SLOT (-1)
+
+// Take the copy's slot from its uplink's item in the plan: returns
+// BUM_EGRESS_SLOT with the item's slot set in *slots and the copy's place
+// among them in *idx, or the verdict on a copy that has no slot.
+static __always_inline int bum_egress_take_slot(struct bum_plan *plan, __u32 ingress_if, __u32 egress_if,
+                                                __u64 pkt_len, __u32 *slots, __u32 *idx)
+{
+    struct bum_plan_uplink *up = bum_find_plan_uplink(plan, egress_if);
+    // The devmap holds one entry per peer behind the uplink, plus the
+    // device's local AC entry when it is an AC of the BD too; the plan
+    // lists fewer slots when split horizon or flood_exclude removed some.
+    // The copies are identical, so which one becomes the local copy does
+    // not matter: the first one past the slots. The copies beyond that are
+    // surplus. The broadcast includes the ingress device
+    // (bum_xdp_broadcast), and its first copy past the slots is the source
+    // AC's own (item.local is 0 there): dropped, and not counted.
+    // A device without an item is a local AC, and the copy leaves as is,
+    // unless it is the source AC's own. It can also be the
+    // uplink of a slot entry the plan does not cover: the plan read the
+    // BD's slots from bum_slots_map while a rebuild rewrote them, and a
+    // read of that value is not one load. Such a copy must not leave
+    // unencapsulated, so a device that is no AC of the BD drops it.
+    if (!up) {
+        if (egress_if == ingress_if)
+            return XDP_DROP;
+        if (!bum_is_local_ac(plan->bd_id, egress_if)) {
+            STATS_INC(STATS_BUM_PLAN_SURPLUS, pkt_len);
+            return XDP_DROP;
+        }
+        return XDP_PASS;
+    }
+    __u32 i = up->next_idx++;
+    if (i >= up->n) {
+        if (i == up->n && up->local)
+            return XDP_PASS;
+        if (i == up->n && egress_if == ingress_if)
+            return XDP_DROP;
+        STATS_INC(STATS_BUM_PLAN_SURPLUS, pkt_len);
+        return XDP_DROP;
+    }
+    *slots = up->slots;
+    *idx = i;
+    return BUM_EGRESS_SLOT;
+}
+
 static __noinline int bum_remote_egress_body(struct xdp_md *ctx, __u64 seq, __u32 ingress_if, __u32 egress_if)
 {
     void *data = (void *)(long)ctx->data;
@@ -159,6 +207,9 @@ static __noinline int bum_remote_egress_body(struct xdp_md *ctx, __u64 seq, __u3
     struct bum_plan *plan = bpf_map_lookup_elem(&bum_plan_ring, &k);
     if (!plan)
         goto drop;
+    // Generic XDP: a copy of a flood after decap, to a local AC.
+    if (plan->decap && plan->seq == seq)
+        return XDP_PASS;
     // The plan must be this frame's: same number, same source AC, same
     // length. A mismatch means the copy outlived its plan; sending it with
     // another frame's slot list could deliver it to the wrong peers.
@@ -167,34 +218,10 @@ static __noinline int bum_remote_egress_body(struct xdp_md *ctx, __u64 seq, __u3
         return XDP_DROP;
     }
 
-    struct bum_plan_uplink *up = bum_find_plan_uplink(plan, egress_if);
-    // The devmap holds one entry per peer behind the uplink, plus the
-    // device's local AC entry when it is an AC of the BD too; the plan
-    // lists fewer slots when split horizon or flood_exclude removed some.
-    // The copies are identical, so which one becomes the local copy does
-    // not matter: the first one past the slots. The copies beyond that are
-    // surplus, among them the ingress AC's own when the broadcast had to
-    // include the ingress device (item.local is 0 there).
-    // A device without an item is a local AC whose entry carries this
-    // program (native XDP), and the copy leaves as is. It can also be the
-    // uplink of a slot entry the plan does not cover: the plan read the
-    // BD's slots from bum_slots_map while a rebuild rewrote them, and a
-    // read of that value is not one load. Such a copy must not leave
-    // unencapsulated, so a device that is no AC of the BD drops it.
-    if (!up) {
-        if (egress_if == ingress_if || !bum_is_local_ac(plan->bd_id, egress_if)) {
-            STATS_INC(STATS_BUM_PLAN_SURPLUS, pkt_len);
-            return XDP_DROP;
-        }
-        return XDP_PASS;
-    }
-    __u32 idx = up->next_idx++;
-    if (idx >= up->n) {
-        if (idx == up->n && up->local)
-            return XDP_PASS;
-        STATS_INC(STATS_BUM_PLAN_SURPLUS, pkt_len);
-        return XDP_DROP;
-    }
+    __u32 slots = 0, idx = 0;
+    int verdict = bum_egress_take_slot(plan, ingress_if, egress_if, pkt_len, &slots, &idx);
+    if (verdict != BUM_EGRESS_SLOT)
+        return verdict;
 
     // Kernels without "bpf: Run generic devmap egress prog on private skb"
     // hand every copy of a broadcast the same packet buffer, and the
@@ -208,7 +235,7 @@ static __noinline int bum_remote_egress_body(struct xdp_md *ctx, __u64 seq, __u3
         return XDP_DROP;
     }
 
-    int slot = bum_plan_nth_slot(up->slots, idx);
+    int slot = bum_plan_nth_slot(slots, idx);
     if (slot < 0)
         goto drop;
     __u32 src_if = plan->src_ifindex;

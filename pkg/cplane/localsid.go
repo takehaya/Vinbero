@@ -220,7 +220,9 @@ type LocalSIDSet struct {
 	behind bool
 	// rehook holds, per owner, the decap VRFs whose change hook must run
 	// again: the hook that was to advertise a held drain again, after a
-	// failed one withdrew it, failed too (runDrainHook). Under mu.
+	// failed one withdrew it, failed too (runDrainHook), or the hook for a
+	// drain that stopped or started answering DecapSID failed
+	// (notifyEndedDrains). Under mu.
 	rehook map[bpf.OwnerTag]map[string]bool
 	// now is the clock drain deadlines are set by. Never nil.
 	now func() time.Time
@@ -419,21 +421,17 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 	}
 	auxIndex, err := l.install(owner, got.SID, prefixLen, want, got.generation)
 	if err != nil {
-		if errors.Is(err, errInstallEntryStranded) {
-			strandedGot := got
-			strandedGot.Structure = st
-			strandedGot.argumentLen = want.ArgumentLen
-			strandedGot.prefixLen = prefixLen
-			strandedGot.stranded = true
-			strandedGot.auxIndex = 0
-			l.mu.Lock()
-			current[name] = strandedGot
-			l.mu.Unlock()
-			return AllocatedSID{}, err
-		}
-		l.alloc.ReleaseSID(got.SID)
+		// The address stays the name's, stranded, for the next declaration
+		// to install again: routes that kept naming it across an update in
+		// place (unchangedAddresses) must not follow it to another owner.
+		strandedGot := got
+		strandedGot.Structure = st
+		strandedGot.argumentLen = want.ArgumentLen
+		strandedGot.prefixLen = prefixLen
+		strandedGot.stranded = true
+		strandedGot.auxIndex = 0
 		l.mu.Lock()
-		delete(current, name)
+		current[name] = strandedGot
 		l.mu.Unlock()
 		return AllocatedSID{}, err
 	}

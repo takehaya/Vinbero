@@ -14,6 +14,10 @@ type ManagedState struct {
 	VRFs    []ManagedVrf    `json:"vrfs"`
 	Bridges []ManagedBridge `json:"bridges"`
 	IRBs    []ManagedIRB    `json:"irbs,omitempty"`
+	// UnreachablePending are the unreachable defaults a VRF create, adopt or
+	// startup reconcile was about to add when this was saved
+	// (PendingUnreachable). Absent while none is.
+	UnreachablePending []PendingUnreachable `json:"unreachable_default_pending,omitempty"`
 	// Devices are the interfaces attached to the data plane at runtime
 	// (DeviceAttach). internal.devices entries are not recorded here.
 	Devices []ManagedDevice `json:"devices,omitempty"`

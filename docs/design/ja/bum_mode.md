@@ -9,7 +9,7 @@ Bridge Domain（BD）の BUM（broadcast、未知 unicast、multicast）フレ�
 
 `tc` は、下の copy device を除いて、これまでと同じ動作です。`xdp` を設定しない限り、xdp モードの命令列も動きません（`bum_xdp_enabled` 定数が 0 のとき、xdp モードの分岐は verifier が取り除きます）。
 
-tc モードは、BUM フレームのリモートへのコピーを vinberod が作る copy device (`vinbero-bum`) の ingress に clone し、そこで encap して uplink へ送ります。copy device には XDP の program が無いので、コピーが XDP の program をもう一度通ることはありません。仕組みと、copy device を作れないときの動作は [fdb_vrf.md](fdb_vrf.md#bum転送) を参照してください。
+tc モードは、BUM フレームのリモートへのコピーを vinberod が作る copy device (`vinbero-bum`) の ingress に clone し、そこで encap して uplink へ送ります。copy device には XDP の program が無いので、コピーが XDP の program をもう一度通ることはありません。tc はコピーの要求を、copy device の上か、要求が名指す送信元の AC (copy device が無いときのコピーの行き先) の上でだけ `skb->cb` から読み、コピーを送る前に消します。そのため、veth で直接つないだ 2 つの node は、generic XDP でも、相手のコピーを要求として受け取りません。仕組みと、copy device を作れないときの動作は [fdb_vrf.md](fdb_vrf.md#bum転送) を参照してください。
 
 ## flood slot と BD の node 数
 
@@ -37,14 +37,14 @@ xdp モードで 1 つの BD に入れられる数（ローカル AC のデバ�
 送信側（AC から入った BUM）:
 
 1. XDP の L2 headend がいつもどおり送信元 MAC を学習し、宛先が multicast か FDB miss なら、BD の devmap（`bum_flood_map[bd_id]`）で broadcast します。
-2. devmap のメンバーはローカル AC（key は ifindex）と、リモートの flood slot（key は `0x80000000 | 組み立て番号 << 8 | index`。後述）です。slot のエントリーの値は、その peer へ向かう uplink の ifindex と egress program です。egress program は全エントリー共通の 1 本（`bum_remote_egress`）です。同じ uplink の先に peer が k 個あれば、その uplink のエントリーも k 個になり、broadcast はその uplink 向けに k 個のコピーを作ります。ローカル AC のエントリーは program を持ちません。ただし、AC のデバイスがその BD の slot の uplink でもある場合（AC と uplink が同じポート）は、そのエントリーにも同じ egress program を付けます（後述）。native XDP では、すべてのエントリーに付けます（「native XDP」の節）。
+2. devmap のメンバーはローカル AC（key は ifindex）と、リモートの flood slot（key は `0x80000000 | 組み立て番号 << 8 | index`。後述）です。slot のエントリーの値は、その peer へ向かう uplink の ifindex と egress program です。egress program は全エントリー共通の 1 本（`bum_remote_egress`）です。同じ uplink の先に peer が k 個あれば、その uplink のエントリーも k 個になり、broadcast はその uplink 向けに k 個のコピーを作ります。ローカル AC のエントリーにも、generic XDP でも native XDP でも、同じ egress program を付けます。送信元の AC へ戻るコピーを、この program が破棄します（手順 4）。native XDP では、どのみちすべてのエントリーに要ります（「native XDP」の節）。
 3. ingress program は broadcast の直前に、そのフレームの複製計画（以下 plan）を CPU ごとのリングに書きます（次節）。
-4. `bpf_redirect_map(BPF_F_BROADCAST | BPF_F_EXCLUDE_INGRESS)` で broadcast します。入力ポートが、送る slot の uplink でもある場合だけは `BPF_F_EXCLUDE_INGRESS` を付けません（付けると、そのポートへのリモートのコピーも除かれるため）。plan を書くときに引いた devmap をそのまま使うので、control plane が devmap を差し替えている最中でも、plan と broadcast が別々の版を見ることはありません。
+4. `bpf_redirect_map(BPF_F_BROADCAST)` で、`BPF_F_EXCLUDE_INGRESS` を付けずに broadcast します。入力ポートにもコピーが 1 つ行き、egress program がそれを破棄します。このフラグは入力ポートの上位の device も除きます。そのポートの上の VLAN device で、BD の別の AC であるものや uplink であるものです。そうした device が 8 個を超えると、カーネルは broadcast 全体を断り (`get_upper_ifindexes`)、そのフレームのコピーはすべて失われます。テナントごとに VLAN device を作る trunk では、9 個の VLAN でそうなります。そのため、AC から入る BUM フレーム 1 つにつき、自分のポートへのコピーが 1 つ増えます。generic XDP では、ローカルのコピーも egress program を通るので、カーネルはそのコピーに clone ではなく専用のバッファを用意します（2 つ後の節）。plan を書くときに引いた devmap をそのまま使うので、control plane が devmap を差し替えている最中でも、plan と broadcast が別々の版を見ることはありません。
 5. egress program はコピーごとに、plan から自分の uplink の項目を探して次の slot を 1 つ取り、`bd_peer_map[{bd_id, slot}]` の peer へ H.Encaps.L2（.Red）をかけて、FIB の結果で MAC を書き換えます。
 
 ローカルの既知 unicast は bridge を通さず、FDB の出力ポートへ `bpf_redirect` します（入力ポートと同じなら破棄）。devmap のない BD では、これまでどおり bridge に渡します。
 
-受信側（End.DT2 / End.DT2M の decap 後）: FDB miss のとき、bridge への redirect の代わりに `bum_local_map[bd_id]`（ローカル AC のみ。generic XDP では egress program なし）へ broadcast します。DF と RX split horizon の判定はその前に行われ、変わりません。segment に属さない port と segment の port が混ざる BD や、複数の segment の port を持つ BD で一部の port を外す flood は、tc モードと同じく tc へ渡し、tc が残りの port へ送ります ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon))。
+受信側（End.DT2 / End.DT2M の decap 後）: FDB miss のとき、bridge への redirect の代わりに `bum_local_map[bd_id]`（ローカル AC のみ）へ broadcast します。そのエントリーにも egress program が付いていて、これらのコピーをそのまま送ります。native XDP ではコピーに BUM の metadata が無く、generic XDP では ingress program がその flood について decap 後のものだと示す plan (`decap`) を書くからです。DF と RX split horizon の判定はその前に行われ、変わりません。segment に属さない port と segment の port が混ざる BD や、複数の segment の port を持つ BD で一部の port を外す flood は、tc モードと同じく tc へ渡し、tc が残りの port へ送ります ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon))。
 
 devmap は control plane が `headend_l2_map`、`bd_peer_map`、BD のモードから組み立て直します（HeadendL2 / BdPeer の作成・削除のたび、起動時、経路の変化時）。新しい内側の map を作ってから、外側の map のエントリーを差し替えます。内側の map の大きさは、入れるエントリー数（ローカル AC のデバイスと slot の数）を 2 のべき乗に切り上げた値（最小 4）です。broadcast は DEVMAP_HASH のバケットをすべてたどるので、小さい BD は小さい devmap で済みます。
 
@@ -67,7 +67,7 @@ xdp モードの BD では kernel の bridge が MAC を学習しないため、
 
 | map | 型 | 中身 |
 |---|---|---|
-| `bum_seq` | `PERCPU_ARRAY`（1 エントリー、u64） | CPU ごとの通し番号。AC から入った BUM フレーム 1 つごとに `seq = (*p)++` |
+| `bum_seq` | `PERCPU_ARRAY`（1 エントリー、u64） | CPU ごとの通し番号。AC から入った BUM フレーム 1 つごとに `seq = (*p)++`。generic XDP では decap 後の flood ごとにも数える（その plan は `decap` を示すだけ） |
 | `bum_plan_ring` | `PERCPU_ARRAY`（1024 エントリー、各 128 バイト） | `seq & 1023` の位置に、そのフレームの plan |
 
 plan の中身は次のとおりです。
@@ -82,10 +82,10 @@ egress program の手順は次のとおりです。
 
 1. 担当する `seq` と送信元 AC を決めます。generic XDP では、この CPU の最新の seq（`bum_seq` の値 − 1）と `ctx->ingress_ifindex` です。native XDP では、コピーが運ぶ metadata から読みます（後述）。
 2. `bum_plan_ring[seq & 1023]` を引き、plan の `seq`、送信元 AC、フレーム長がコピーと一致するか確かめます。一致しなければ破棄し、`BUM_PLAN_STALE` を数えます。
-3. `ctx->egress_ifindex` で uplink の項目を探し、`idx = next_idx++` とします。項目がなければ、slot のエントリーがないデバイス、つまりローカル AC へのコピーなので、そのまま `XDP_PASS` で送ります（ローカル AC のエントリーにも program を付ける native XDP で起きます）。ただし、そのデバイスが送信元 AC のとき（送り返さないため）と、BD のローカル AC（flood の devmap の key）でないときは破棄し、`BUM_PLAN_SURPLUS` を数えます。後者は、plan が組み立て直しの最中に読んだ slot の集合から漏れた slot のコピーで、encap せずに uplink へ出してはいけないためです。
+3. `ctx->egress_ifindex` で uplink の項目を探し、`idx = next_idx++` とします。項目がなければ、slot のエントリーがないデバイス、つまりローカル AC へのコピーなので、そのまま `XDP_PASS` で送ります。ただし、そのデバイスが送信元 AC なら、コピーは自分のフレームが戻ってきたものなので、数えずに破棄します。BD のローカル AC（flood の devmap の key）でないときは破棄し、`BUM_PLAN_SURPLUS` を数えます。それは、plan が組み立て直しの最中に読んだ slot の集合から漏れた slot のコピーで、encap せずに uplink へ出してはいけないためです。
 4. `idx < n` なら、集合の `idx` 番目の slot の peer へ encap し、FIB の出力先がエントリーの uplink と一致することを確かめてから、`XDP_PASS` で送ります。
 5. `idx == n` で `local` が 1 なら、そのデバイスのローカル AC へのコピーとして、そのまま `XDP_PASS` で送ります。コピーはどれも同じなので、どのコピーをローカル用にしても結果は変わりません。
-6. それ以外は破棄し、`BUM_PLAN_SURPLUS` を数えます。devmap のエントリーは uplink の先の peer の数だけあるので、split horizon や `flood_exclude` で ingress が除いた分だけコピーが余ります。入力ポートを除かずに broadcast したときの、送信元 AC 自身へのコピーもここで破棄されます。
+6. それ以外は破棄し、`BUM_PLAN_SURPLUS` を数えます。devmap のエントリーは uplink の先の peer の数だけあるので、split horizon や `flood_exclude` で ingress が除いた分だけコピーが余ります。入力ポートが uplink でもあるときは、slot を使い切った後の最初のコピーが送信元 AC 自身へのもの（そこでは `local` は 0）で、数えずに破棄します。
 
 ### 「最新の seq」で足りる理由
 
@@ -103,9 +103,9 @@ native XDP は redirect したフレームを CPU と出力デバイスごとの
 
 native XDP の bulk queue には、もう 1 つ性質があります。queue は flush のあと最初に入ったフレームの devmap program を記録し、poll の終わりまで、その queue のフレーム全部にその program を実行します（`bq_enqueue`）。program のないフレームが先に入ると、その poll のそのデバイスへの BUM のコピーは egress program を通らず、リモートへのコピーは encap されないまま出てしまいます。逆に program のある queue に入ったローカルへのコピーは、リモートへのコピーと区別できなければいけません。これを防ぐため、xdp モードを native XDP で動かすときは、BD の devmap が送るデバイスの queue で、常に egress program が動くようにします。
 
-- 2 つの BD devmap（`bum_flood_map`、`bum_local_map`）のすべてのエントリーに、ローカル AC のものも含めて egress program を付けます。program は metadata のないフレーム（decap 後の flood のコピー）をそのまま送ります。metadata のあるコピーは plan で振り分けます。slot のエントリーがないデバイスへのコピーはそのデバイスのローカル AC へのもので、metadata を取り除いてそのまま送ります。
+- 2 つの BD devmap（`bum_flood_map`、`bum_local_map`）のすべてのエントリーに、ローカル AC のものも含めて egress program を付けます。program は BUM の metadata のないフレーム（decap 後の flood のコピー）をそのまま送ります。metadata のあるコピーは plan で振り分けます。slot のエントリーがないデバイスへのコピーはそのデバイスのローカル AC へのもので、metadata を取り除いてそのまま送ります。
 - BD の devmap が送るデバイス（ローカル AC と slot の uplink）への redirect は、すべて `bum_tx_map`（ifindex → {デバイス、`bum_remote_egress`}）を通ります。メインの program の redirect は全部 `xdp_redirect_dev` を使い、`bum_tx_map` にある出力デバイスにはこの map で、それ以外には `bpf_redirect` で送ります。XDP の redirect を受けない device は、この map を引く前に tc へ渡します ([forwarding_model.md](forwarding_model.md#xdp-の-redirect-を受けない-device-への転送))。tc へ渡したフレームは queue に入りません。egress program は metadata のないフレーム（unicast）をそのまま送ります。control plane は、BD の devmap を入れる前に、その devmap が送るデバイスを `bum_tx_map` に加えます。加えたデバイスは取り除きません（どの BD も使わなくなったデバイスへのフレームが、egress program を 1 回通るだけです）。
-- ingress program は、届いたフレームの metadata を最初に消します。他のホストの native XDP から redirect されたフレームは、その program の metadata を持ったまま届くことがあるためです。
+- ingress program は、届いたフレームの metadata を最初に自分の 4 bytes の 0 に置き換えます ([forwarding_model.md](forwarding_model.md))。他のホストの native XDP から redirect されたフレームは、その program の metadata を持ったまま届くことがあるためです。
 - この決まりがあるので、あるデバイスが AC と uplink を兼ねていても（同じ BD でも、別々の BD でも）、そのデバイスの queue に入るフレームはすべて egress program を通ります。BD の組み立ての順番によらず、program のないコピーが混ざることはありません。
 - 新しいデバイスを `bum_tx_map` に加えたときは、BD の devmap を入れる前に 10 ms 待ちます。加える直前に、そのデバイスへ program なしで redirect した NAPI poll が終わるのを待つためです。全 BD を組み立て直すときは、全 BD のデバイスを先に加えて 1 回だけ待ちます。XDP の program を付ける前（起動時の組み立て）は待ちません。
 - `bum_tx_map`（256 エントリー）にデバイスを加えられない BD には devmap を作らず、tc モードで動かします（警告と `BUM_XDP_FALLBACK`）。
@@ -220,3 +220,5 @@ settings:
 | `BUM_XDP_META_FAIL` | native XDP で、AC のドライバーが metadata を書かせず、BUM フレームを tc モードの経路へ回した（`BUM_XDP_FALLBACK` にも数える） |
 
 split horizon で落としたコピーは、TC モードと同じ `SPLIT_HORIZON_TX` に数えます。
+
+tc モードは、失ったコピーを 2 つのカウンタに数えます。`BUM_TC_CLONE_FAIL` は、`bpf_clone_redirect` が作れなかった、または届けられなかった clone の数です。`BUM_TC_COPY_DROP` は、tc が copy device の上、または送信元の AC に戻った先で破棄したコピーの数です。BD や slot が範囲外、slot に peer が無いか flood が外す peer (`flood_exclude`、送信元の AC の Ethernet Segment) である、tc が受け取らなかったコピー ([fdb_vrf.md](fdb_vrf.md#bum転送))、tag が 3 つ以上ある、外側のヘッダーを置く場所が無い、外側のヘッダーの route や解決済みの neighbour が無い、のどれかです。tc モードの clone は 1 つずつカーネルの CPU ごとの backlog (`netif_rx`) を通ります。backlog は、その CPU のすべての device で合わせて `net.core.netdev_max_backlog` 個 (既定は 1000) のパケットを持てます。1 つのフレームは flood の peer 1 つにつき 1 つの場所を使うので、peer が 32 ある BD に 64 フレームがまとめて来ると、2048 の場所が要ります。入りきらない分はカーネルが破棄し、その clone を `BUM_TC_CLONE_FAIL` に数えます。同じ backlog を通るその CPU のほかの device (veth、tun、RPS を使う NIC) のフレームも、backlog が埋まっている間に来たものは一緒に失われます (`/proc/net/softnet_stat` の 2 列目)。flood の peer が 16 以上なら、`netdev_max_backlog` を上げるか、xdp モードを使ってください。

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -23,9 +24,11 @@ func TestEsiPeerMapContract(t *testing.T) {
 	if binary.Size(BpfEsiPeerKey{}) != 32 || binary.Size(EsiKey{}) != 16 || binary.Size(EsiEntry{}) != 40 || binary.Size(BdPeerReverseVal{}) != 16 {
 		t.Fatal("ESI membership changed an existing map ABI")
 	}
-	for _, name := range pinnedControlMaps {
-		if name == "esi_peer_map" {
-			t.Fatal("RT4 membership must be rebuilt with the unpinned ES state")
+	// Pinned with esi_map as state every start can build again: a pin of
+	// another layout is replaced, not refused (pinnedRebuiltMaps).
+	for _, name := range []string{"esi_map", "esi_peer_map"} {
+		if slices.Contains(pinnedControlMaps, name) || !slices.Contains(pinnedRebuiltMaps, name) {
+			t.Fatalf("%s must be pinned as rebuilt state, not as a control map", name)
 		}
 	}
 	if _, ok := SharedReadOnlyMapNamesSet()["esi_peer_map"]; !ok {

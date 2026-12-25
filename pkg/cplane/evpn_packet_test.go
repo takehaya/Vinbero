@@ -158,10 +158,17 @@ func evpnPacketLifecycle(t *testing.T, onWire bool) {
 				// Local source-MAC learning may create an unowned FDB entry. It cannot
 				// authorize the distinct destination MAC or create a remote peer.
 				ctx := struct{ Data, DataEnd, DataMeta, IngressIfindex, RxQueueIndex, EgressIfindex uint32 }{DataEnd: uint32(len(frame)), IngressIfindex: uint32(ingress)}
-				opts := ebpf.RunOptions{Data: append([]byte(nil), frame...), DataOut: make([]byte, 2048), Context: ctx, Repeat: 1}
+				ctxOut := ctx
+				opts := ebpf.RunOptions{Data: append([]byte(nil), frame...), DataOut: make([]byte, 2048), Context: ctx, ContextOut: &ctxOut, Repeat: 1}
 				action, err := objects.VinberoMain.Run(&opts)
 				if err != nil {
 					t.Fatalf("BPF_PROG_TEST_RUN %s: %v", stage, err)
+				}
+				// The test run returns the metadata in front of the frame:
+				// take off the 4 zero bytes vinbero_main writes on entry
+				// (src/core/xdp_meta.h).
+				if ctxOut.Data == 4 && binary.NativeEndian.Uint32(opts.DataOut[:4]) == 0 {
+					opts.DataOut = opts.DataOut[4:]
 				}
 				if present {
 					// FIB resolution follows encapsulation. With no underlay route

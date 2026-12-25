@@ -69,6 +69,24 @@ func TestDaemonWatchersTieTheACsToTheDevices(t *testing.T) {
 	}
 }
 
+// The daemon keeps the closed VRF tables' unreachable defaults: without the
+// check a route flushed by hand would leave the table open until the next
+// start.
+func TestDaemonWatchersKeepTheUnreachableDefaults(t *testing.T) {
+	body, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, watchers, ok := strings.Cut(string(body), "\nfunc startDaemonWatchers(")
+	if !ok {
+		t.Fatal("startDaemonWatchers not found in main.go")
+	}
+	watchers, _, _ = strings.Cut(watchers, "\n}\n")
+	if !strings.Contains(watchers, "\n\tvin.StartUnreachableDefaultKeeper(ctx)\n") {
+		t.Error("startDaemonWatchers does not call vin.StartUnreachableDefaultKeeper(ctx)")
+	}
+}
+
 // startBGPRuntime starts the kernel main-table route watch unconditionally
 // (so ipv6_unicast peers added or updated dynamically via BgpPeerService are
 // covered too), registered after CleanupFIB and before routeDemux.Stop so

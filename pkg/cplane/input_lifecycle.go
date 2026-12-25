@@ -34,8 +34,10 @@ func (p *PluginOps) beginInputReplay() {
 	p.inputEpoch++
 	p.inputReady = false
 	p.inputReplaying = true
-	// A strict failure from here on is a failure of this replay.
+	// A strict failure from here on is a failure of this replay, and
+	// cleans up once more (failInputAs).
 	p.replayBeganLocked()
+	p.inputCleanedStrictly = false
 	// A failed cleanup must finish before a replay can authorize new writes.
 	// This replay cannot publish then: another is asked for, unless one is
 	// asked for already (the cleanup may have failed again after the
@@ -74,6 +76,7 @@ func (p *PluginOps) markInputReady() error {
 	}
 	p.inputReady = true
 	p.inputReplaying = false
+	p.inputCleanedStrictly = false
 	p.noteRecoveredLocked(time.Now())
 	return nil
 }
@@ -185,6 +188,12 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 		p.applyMu.Unlock()
 		return nil
 	}
+	// A strict cleanup since the replay began removed every output, and
+	// none was written since: this failure owes no cleanup. The later
+	// batches of a replay that failed, and the live events after it, fail
+	// again one by one; each would otherwise read both headend maps under
+	// the apply lock all plugins share.
+	cleaned := p.inputCleanedStrictly && !p.inputCleanupPending
 	p.inputCleanupStrict = p.inputCleanupStrict || strict
 	p.inputReady = false
 	p.inputReplaying = false
@@ -199,18 +208,25 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 	case recoverAfterWait:
 		p.askRecoveryAfterStrictFailureLocked(reason, time.Now())
 	}
-	p.inputCleanupPending = true
+	if cleaned {
+		p.inputCleanupStrict = false
+	} else {
+		p.inputCleanupPending = true
+	}
 	p.inputEpoch++
 	p.open = map[uint64]*applyTxn{}
 	p.pending = nil
 	p.staged = nil
 	p.startGroupEpochLocked()
-	strict = p.inputCleanupStrict
+	strict = p.inputCleanupStrict || cleaned
 	p.mu.Unlock()
 	if strict {
 		p.groups.sources.inputFailedStrictly()
 	}
 	p.applyMu.Unlock()
+	if cleaned {
+		return nil
+	}
 	return p.cleanupInput()
 }
 
@@ -304,6 +320,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 	p.inputCleanupPending = err != nil || again
 	if err == nil && strict {
 		p.inputCleanupStrict = false
+		p.inputCleanedStrictly = true
 	}
 	p.mu.Unlock()
 	owed := err

@@ -295,6 +295,7 @@ func TestReplayBeganDuringACleanupAsksForAnother(t *testing.T) {
 	p.recovery.delay, p.recovery.maxDelay = time.Hour, 4*time.Hour
 	p.mu.Unlock()
 	f.failV6Inventory = true
+	oweCleanupAgain(p)
 	p.RetryPending()
 	if _, _, pending := p.InputState(); !pending {
 		t.Fatal("the cleanup did not fail")
@@ -371,6 +372,15 @@ func TestStrictInputFailureWarningNamesAFailedRemoval(t *testing.T) {
 	}
 }
 
+// oweCleanupAgain makes the input cleanup owed again after the replay that
+// recovers the input was taken, without a failure that asks for one: the
+// state a cleanup owed to the end of a handover leaves.
+func oweCleanupAgain(p *PluginOps) {
+	p.mu.Lock()
+	p.inputCleanupPending = true
+	p.mu.Unlock()
+}
+
 // takeReplayThenFailCleanup takes the replay asked for once the cleanup
 // is done, then begins it while a cleanup that failed again is owed.
 func takeReplayThenFailCleanup(t *testing.T, p *PluginOps, f *serviceFake) {
@@ -383,6 +393,7 @@ func takeReplayThenFailCleanup(t *testing.T, p *PluginOps, f *serviceFake) {
 		t.Fatal("the replay was not asked for")
 	}
 	f.failV6Inventory = true
+	oweCleanupAgain(p)
 	p.RetryPending()
 	f.failV6Inventory = false
 	p.beginInputReplay()
