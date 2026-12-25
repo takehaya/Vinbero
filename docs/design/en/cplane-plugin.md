@@ -776,7 +776,8 @@ SID's address only for the hold, so it is safe if the 25 seconds of propagation 
 fit within the hold. With a hold of 0 (the default) nothing is protected, but the 5-second grace
 for waiting on delivery existed before, so up to 5 seconds is allowed. An operator who wants to
 avoid stale forwarding chooses `REMOVE` or `STRICT`. This check assumes the local node's
-setting is the same across the whole domain.
+setting is the same across the whole domain, and that a node keeps its holds through a
+restart, which needs `settings.pin_maps` there ([configuration.md](configuration.md#settingssid_hold_time_sec)).
 
 For an owner with keyed groups, the sweeper runs a full apply every 30 seconds even without a
 declaration, and repairs entries changed outside the reconciler. When the apply fails, it waits
@@ -1540,7 +1541,7 @@ sent. Without this, a withdraw that arrived later would delete another producer'
 and the deleted side would stay convinced it is still advertising.
 
 Duplicate advertises are refused too. There is only one path per NLRI, so overwriting would
-discard the UUID of the producer that sent first; when the later sender withdraws, the route
+discard the record of the path the first sender advertised; when the later sender withdraws, the route
 itself disappears, while the first sender, convinced it is still advertising, does not put it
 back. The first sender keeps it, and the refused side is given the reason.
 
@@ -1712,7 +1713,7 @@ The code of an RPC that refused a registration depends on who should fix what.
 | code | reason for the refusal |
 |---|---|
 | `INVALID_ARGUMENT` | An error in the registration's content. This covers the name, family, module, a config the plugin does not accept, the input policy (a grant without route targets, an unknown family, out-of-range values and so on), and missing capabilities or scope needed for delegation. It will not pass until the content, or the daemon configuration it depends on, is fixed. |
-| `FAILED_PRECONDITION` | Another registration holds what was requested. This covers conflicts over behaviors, slots, locators and delegations, and changes to the input policy of a plugin that is registered or unrestored. Once the holder is `unregister`ed, it is no longer refused for this reason. |
+| `FAILED_PRECONDITION` | Another registration holds what was requested. This covers conflicts over behaviors, slots, locators and delegations, and changes to the input policy of a plugin that is registered or unrestored. Once the holder is `unregister`ed, it is no longer refused for this reason. Every plugin call also answers this when the plugin store directory could not be created at startup; the message names the path, and it lasts until a restart with a usable path ([persistence.md](persistence.md)). |
 | `PERMISSION_DENIED` | Native plugins are disabled by configuration. |
 | `INTERNAL` | A failure that is none of the above. Besides daemon-side failures, this includes a module that could not finish initialization or configure. |
 
@@ -2213,8 +2214,10 @@ The example is in `sdk/examples/cplane-custom-behavior`. It builds its headend f
 does not use reflection, and its compatibility with the generated protobuf types the daemon uses is
 tested.
 The registration is read with `guest.Grants()`, and the configuration is decoded as JSON with `jsonconfig`.
-`jsonconfig` requires `schema_version` and, at every level, refuses unknown keys, keys whose case
-does not match the json name, duplicate keys in the same object, `null`, and multiple JSON values.
+`jsonconfig` requires `schema_version` and, at every level (inside arrays and map values too),
+refuses unknown keys, keys whose case does not match the json name, duplicate keys in the same
+object, `null`, and multiple JSON values. It also refuses more elements than a fixed-length Go array
+holds.
 It uses `encoding/json`, so it is a package separate from the base SDK.
 
 A harness for trying a plugin without a daemon is in `sdk/go/cplaneharness`.

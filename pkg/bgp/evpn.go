@@ -63,6 +63,19 @@ type EVPNController interface {
 	WithdrawEVPNIPPrefix(ctx context.Context, key EVPNIPPrefixKey) error
 }
 
+// EVPNMACBatchWithdrawer and EVPNIPPrefixBatchWithdrawer are EVPN
+// advertisers that also withdraw several MAC/IP (RT2) or IP Prefix (RT5)
+// routes in one call, as BatchWithdrawer does for VPN routes. Each returns
+// one error per key, in the order of keys: nil where the single withdraw
+// would have returned nil.
+type EVPNMACBatchWithdrawer interface {
+	WithdrawEVPNMacs(ctx context.Context, keys []EVPNMACKey) []error
+}
+
+type EVPNIPPrefixBatchWithdrawer interface {
+	WithdrawEVPNIPPrefixes(ctx context.Context, keys []EVPNIPPrefixKey) []error
+}
+
 // EVPNRoute is a decoded BGP EVPN NLRI (AFI 25 / SAFI 70).
 type EVPNRoute struct {
 	Type        EVPNRouteType

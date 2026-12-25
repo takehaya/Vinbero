@@ -221,9 +221,12 @@ v, _   := aux.Get(ctx, idx)
 _       = aux.Free(ctx, idx)
 ```
 
-`MyAuxStruct` must be a fixed-size, little-endian, C-struct compatible
+`MyAuxStruct` must be a fixed-size, host-byte-order, C-struct compatible
 layout (it is decoded from the on-wire raw bytes via
-`encoding/binary`).
+`encoding/binary`, which reads the fields packed). Declare the padding
+the C struct has before a member as a `_` field (the mirror of a packed
+C struct declares a `_ plugin.Packed` field instead); `Get` returns an
+error for a type with padding before a field.
 
 ## Directories
 
