@@ -60,7 +60,8 @@ func changeInPlace(s inPlaceSteps, oldIdx uint32, slot uint8, aux *SidAuxEntry, 
 // one and never finds the SID missing. The new aux is written at a new index
 // and, for a decap SID (grantIfindex non-zero), the grant for that index is
 // written next; only then is the dispatch entry replaced under the same key,
-// which readers see as one change. The old index is released after
+// which readers see as one change (on an older kernel with a full map, a
+// delete and a write, putLPM). The old index is released after
 // AuxReleaseGrace by ReleaseDueAux, which vinberod calls on a timer. An index
 // left allocated by a stop is freed by CollectUnreferencedBuiltinAux at the
 // next start. It returns the new aux index (0 when aux is nil).

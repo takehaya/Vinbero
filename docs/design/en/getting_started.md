@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Linux kernel 6.6 or later (Vinbero uses XDP, and TCX to attach its TC program)
+- Linux kernel 6.6 or later (Vinbero uses XDP, and TCX to attach its TC program). A kernel without the fix "bpf: Handle in-place update for full LPM trie correctly" (6.6 before 6.6.66, 6.7 to 6.11, 6.12 before 6.12.5) refuses to change an entry of a full LPM trie. When `sid_function_map`, a headend map or a MUP uplink map is full there, Vinbero changes an entry by deleting it and writing it again, so for that moment packets to its prefix match a covering entry or none
 - Go 1.21 or later
 - Docker (for generating the BPF code)
 - Root privileges (needed for eBPF operations)
