@@ -1057,9 +1057,13 @@ func (s *VrfServer) VrfBridgeDetach(
 // of a VLAN subinterface among them, the port XDP learns a frame of that
 // subinterface on (with the MACs of any other circuit of the bridge domain
 // on that parent: fdb_map does not tell the VLANs apart). A failed read of
-// the interfaces gives nil, which the flush of the detach takes as every
-// port of the bridge domain: leaving a MAC on a port that now serves
-// another bridge domain is worse than learning a circuit's MAC again.
+// the interfaces, or an ifindex of the bridge that is not among them any
+// more (the bridge was deleted, or re-created under another ifindex,
+// outside Vinbero, or deleted by an earlier detach that could not save its
+// record), gives nil, which the flush of the detach takes as every port of
+// the bridge domain: the ports the gone bridge had cannot be told then,
+// and leaving a MAC on a port that now serves another bridge domain is
+// worse than learning a circuit's MAC again.
 func (s *VrfServer) bridgePorts(brs []uint32) func(oif uint32) bool {
 	links, err := s.links()
 	if err != nil {
@@ -1069,7 +1073,13 @@ func (s *VrfServer) bridgePorts(brs []uint32) func(oif uint32) bool {
 	}
 	ports := make(map[uint32]bool, len(brs))
 	for _, br := range brs {
+		if _, ok := links[br]; !ok {
+			return nil
+		}
 		ports[br] = true
+	}
+	if len(ports) == 0 {
+		return nil
 	}
 	for ifindex, l := range links {
 		if l.Master == 0 || !slices.Contains(brs, l.Master) {

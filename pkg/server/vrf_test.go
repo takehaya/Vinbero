@@ -1327,15 +1327,15 @@ func TestVrfServer_BridgeDetachFlushesTheBridgesPorts(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("VrfBridgeAttach: %v", err)
 	}
-	s.links = func() (vrf.Links, error) {
-		return vrf.Links{
-			5: {Name: "eth5", Master: 42},
-			6: {Name: "eth6.10", Master: 42, VLANOf: 7, VLANID: 10},
-			7: {Name: "eth6"},
-			8: {Name: "eth8"},
-			9: {Name: "eth9", Master: 43},
-		}, nil
+	links := vrf.Links{
+		42: {Name: "br100"},
+		5:  {Name: "eth5", Master: 42},
+		6:  {Name: "eth6.10", Master: 42, VLANOf: 7, VLANID: 10},
+		7:  {Name: "eth6"},
+		8:  {Name: "eth8"},
+		9:  {Name: "eth9", Master: 43},
 	}
+	s.links = func() (vrf.Links, error) { return links, nil }
 	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"})); err != nil {
 		t.Fatalf("VrfBridgeDetach: %v", err)
 	}
@@ -1359,6 +1359,63 @@ func TestVrfServer_BridgeDetachFlushesTheBridgesPorts(t *testing.T) {
 	}
 	if fdb.forgotPorts != nil {
 		t.Error("without the interfaces, the flush did not cover every port")
+	}
+
+	// A bridge no longer among the interfaces has no ports to tell.
+	if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	s.links = func() (vrf.Links, error) { return vrf.Links{8: {Name: "eth8"}}, nil }
+	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"})); err != nil {
+		t.Fatalf("VrfBridgeDetach: %v", err)
+	}
+	if fdb.forgotPorts != nil {
+		t.Error("with the bridge gone, the flush did not cover every port")
+	}
+
+	// A bridge re-created outside Vinbero under another ifindex: the old
+	// one's ports cannot be told any more, so every port is flushed.
+	if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	s.resolve = resolveAlso(map[string]uint32{"br100": 43}, nil)
+	s.links = func() (vrf.Links, error) {
+		return vrf.Links{43: {Name: "br100"}, 5: {Name: "eth5", Master: 43}, 8: {Name: "eth8"}}, nil
+	}
+	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"})); err != nil {
+		t.Fatalf("VrfBridgeDetach: %v", err)
+	}
+	if fdb.forgotPorts != nil {
+		t.Error("with the recorded bridge gone, the flush did not cover every port")
+	}
+
+	// The recorded bridge renamed and another one made under its name: the
+	// ports of both are flushed.
+	if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	s.links = func() (vrf.Links, error) {
+		return vrf.Links{
+			42: {Name: "br100-old"}, 43: {Name: "br100"},
+			5: {Name: "eth5", Master: 42}, 9: {Name: "eth9", Master: 43}, 8: {Name: "eth8"},
+		}, nil
+	}
+	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"})); err != nil {
+		t.Fatalf("VrfBridgeDetach: %v", err)
+	}
+	if fdb.forgotPorts == nil {
+		t.Fatal("the flush of a renamed bridge got no port filter")
+	}
+	for oif, want := range map[uint32]bool{42: true, 43: true, 5: true, 9: true, 8: false} {
+		if got := fdb.forgotPorts(oif); got != want {
+			t.Errorf("renamed bridge: flush of port %d = %v, want %v", oif, got, want)
+		}
 	}
 }
 
