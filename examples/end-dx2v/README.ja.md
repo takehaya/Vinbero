@@ -6,7 +6,7 @@ Vinbero XDPによるSRv6 End.DX2V (Decapsulation and VLAN L2 cross-connect) の�
 
 End.DX2V は外側のIPv6+SRHを除去したあと、内側L2フレームのVLAN IDを見て出力ポートを選ぶVLAN単位のクロスコネクトです。この example はVLAN 100と200を同じ物理ポートへ振り分けます。
 
-L2VPNは双方向ともH.Encaps.L2が必要なため、Vinberoはrouter1とrouter3の両方で動きます。router1が往路をencap、router3がEnd.DX2Vでdecap兼VLANクロスコネクト、戻り方向はrouter3がencapしてrouter1がdecapします。
+往路と復路の H.Encaps.L2 のため、Vinbero は router1 と router3 で動きます。router1 が往路を encap し、router3 が End.DX2V で decap と VLAN クロスコネクトを行って復路も encap します。復路（`fc00:1::2`）の decap は、`setup.sh` が router1 に設定した Linux native の End.DX2 が担います。
 
 ## トポロジー
 

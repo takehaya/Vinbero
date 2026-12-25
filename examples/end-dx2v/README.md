@@ -9,10 +9,10 @@ End.DX2V strips the outer IPv6 + SRH and then picks the output port from the
 VLAN ID of the inner L2 frame, giving a per-VLAN cross-connect. This example
 maps VLAN 100 and VLAN 200 onto the same physical port.
 
-An L2VPN needs H.Encaps.L2 in both directions, so Vinbero runs on router1 and
-router3: router1 encapsulates the forward direction, router3 decapsulates and
-cross-connects with End.DX2V, and the return direction is encapsulated by
-router3 and decapsulated by router1.
+Vinbero runs on router1 and router3 for H.Encaps.L2 in both directions:
+router1 encapsulates the forward path, router3 decapsulates and cross-connects
+with End.DX2V and encapsulates the return path, and router1 decapsulates the
+return path (`fc00:1::2`) with Linux native End.DX2 configured by `setup.sh`.
 
 ## Topology
 

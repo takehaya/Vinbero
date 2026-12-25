@@ -53,6 +53,8 @@ sudo ip netns exec dt2-router3 ../../out/bin/vinberod -c vinbero_router3.yaml &
 
 ### 2. router1の設定（forward path）
 
+`--bd-id` を指定した回線では BD peer の segment list で encap するため、`hl2 create` の `--segments` は使われません（省略もできます）。復路（`fc00:1::2`）の decap は、`setup.sh` が router1 に設定した Linux native の End.DX2 が担います。
+
 ```bash
 # H.Encaps.L2: VLAN 100 → BD 100 → SRv6 encap
 sudo ip netns exec dt2-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \

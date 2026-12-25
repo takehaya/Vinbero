@@ -57,7 +57,7 @@ sudo ip netns exec p2m-router4 ../../out/bin/vinberod -c vinbero_pe3.yaml &
 
 ### 3. PE設定
 
-`peer create` の peer は、それぞれ Bridge Domain の flood slot 32 個のうち 1 つを使います。1 つの Bridge Domain が flood するリモート PE は 32 台（計 33 node）までです。slot は BGP が入れる EVPN の RT3 の peer と共有します（[bum_mode.md](../../docs/design/ja/bum_mode.md)）。
+`peer create` の peer は、それぞれ Bridge Domain の flood slot 32 個のうち 1 つを使います。1 つの Bridge Domain が flood するリモート PE は 32 台（計 33 node）までです。slot は BGP が入れる EVPN の RT3 の peer と共有します（[bum_mode.md](../../docs/design/ja/bum_mode.md)）。`--bd-id` を指定した回線では `hl2 create` の `--segments` ではなく BD peer の segment list で encap します。PE1（`router1`）は、`setup.sh` が設定した Linux native の End.DX2 で復路（`fc00:1::2`）を decap します。
 
 ```bash
 # PE1: H.Encaps.L2 + BdPeer（PE2とPE3の2つ）
@@ -111,7 +111,7 @@ sudo ip netns exec p2m-host2 ping -c 3 -I p2m-h2rt3.100 172.16.100.3
 
 ### 再起動
 
-`test.sh` は PE1 を map の pin (専用の bpffs の `/run/vinbero_p2mp_bpffs/pe1`) と専用の state ファイルで動かします。最後に PE1 の vinberod を kill し、pin した `headend_l2_map` を消してから起動し直します。実行時に attach した AC と HeadendL2 エントリは state ファイルから、BD peer は pin した map から戻り、何も設定し直さずに BUM のコピーと ping が通ります。
+`test.sh` は PE1 を map の pin（専用の bpffs `/run/vinbero_p2mp_bpffs/pe1`）と専用の state ファイルで動かします。最後に PE1 の vinberod を kill し、pin した `headend_l2_map` を消してから起動し直します。実行時に attach した AC と HeadendL2 エントリは state ファイルから、BD peer は pin した map から戻ります（[persistence.md](../../docs/design/ja/persistence.md)）。何も設定し直さずに BUM のコピーと ping が通ります。
 
 ### 5. クリーンアップ
 ```bash
