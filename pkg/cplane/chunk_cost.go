@@ -92,10 +92,11 @@ type messageWalk struct {
 func (w *messageWalk) field(num protowire.Number, typ protowire.Type, record []byte, tag int) error {
 	fd := w.md.Fields().ByNumber(num)
 	if fd == nil || !wireTypeFits(fd, typ) {
-		// Appended to the message's unknown bytes, the tag and then the
-		// value, each growing the slice as append does: a field it does
-		// not define, or one whose wire type it does not take.
-		w.appendUnknown(tag)
+		// Appended to the message's unknown bytes, the tag (written anew,
+		// in its shortest form) and then the value, each growing the slice
+		// as append does: a field it does not define, or one whose wire
+		// type it does not take.
+		w.appendUnknown(protowire.SizeTag(num))
 		w.appendUnknown(len(record) - tag)
 		return nil
 	}

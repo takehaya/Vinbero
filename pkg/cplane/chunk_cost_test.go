@@ -122,6 +122,18 @@ func TestChunkCostBoundsWhatDecodingAllocates(t *testing.T) {
 		oddEntries = protowire.AppendBytes(protowire.AppendTag(oddEntries, 1, protowire.BytesType), odd)
 	}
 	cases["entries with odd unknown fields"] = oddEntries
+	// The same with a tag padded to five bytes, which the decoder writes
+	// again in one.
+	padded := []byte{0xfa, 0x80, 0x80, 0x80, 0x00}
+	padded = protowire.AppendBytes(padded, make([]byte, 30))
+	for _, n := range []int{91, 57, 42, 27} {
+		padded = protowire.AppendBytes(protowire.AppendTag(padded, 15, protowire.BytesType), make([]byte, n))
+	}
+	var paddedEntries []byte
+	for range 1000 {
+		paddedEntries = protowire.AppendBytes(protowire.AppendTag(paddedEntries, 1, protowire.BytesType), padded)
+	}
+	cases["entries with a padded unknown tag"] = paddedEntries
 	// An empty packed record between unpacked sources.
 	group = protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), "k")
 	for i := range 257 {
