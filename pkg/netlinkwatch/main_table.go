@@ -98,17 +98,18 @@ type mainUpdate struct {
 }
 
 // mainRoute is one route of a prefix. protocol, scope and prefsrc tell
-// apart IPv4 routes of one metric that differ in those only. nhid is set for
-// a route over a nexthop object, whose next hops the kernel spells out in its
-// events and listings unless net.ipv4.nexthop_compat_mode is off; without
-// them it has no next hop the copy knows, and is not resolved over.
+// apart IPv4 routes of one metric that differ in those only. nhid is the
+// nexthop object a route goes over (0 for none), whose next hops the kernel
+// spells out in its events and listings unless net.ipv4.nexthop_compat_mode
+// is off; without them it has no next hop the copy knows, and is not
+// resolved over.
 //
 // The fields have the widths of the kernel's, which keeps a route of one next
 // hop, with its map entry, to about 230 bytes rather than 280.
 type mainRoute struct {
 	metric               uint32
+	nhid                 uint32
 	typ, protocol, scope uint8
-	nhid                 bool
 	prefsrc              netip.Addr
 	hops                 []mainHop
 }
@@ -244,7 +245,7 @@ func (r *mainRoute) resolvable() bool {
 // gateway, with an encapsulation or not, not over a nexthop object, not
 // learnt from a router advertisement.
 func (r *mainRoute) ecmp() bool {
-	return r.typ == unix.RTN_UNICAST && !r.nhid && r.protocol != unix.RTPROT_RA && len(r.hops) > 0 &&
+	return r.typ == unix.RTN_UNICAST && r.nhid == 0 && r.protocol != unix.RTPROT_RA && len(r.hops) > 0 &&
 		!slices.ContainsFunc(r.hops, func(h mainHop) bool { return !h.gw.IsValid() })
 }
 
@@ -459,15 +460,18 @@ func metricRange(rs []mainRoute, metric uint32) (i, j int) {
 // first route of its metric (NLM_F_REPLACE), after the last one
 // (NLM_F_APPEND), or before the first. A route the copy has already, as
 // after a listing that the event came before, stays where it is: the kernel
-// refuses a second one.
+// refuses a second one. A route over a nexthop object that is replaced
+// stays where it is too: the kernel sends it again with NLM_F_REPLACE, and
+// it takes the place of the route over that object (nexthopRoute).
 func (t *mainState) addIPv4Locked(p netip.Prefix, r mainRoute, nlflags uint16) {
 	rs := t.routes[p]
 	n := len(rs)
 	i, j := metricRange(rs, r.metric)
 	switch {
 	case nlflags&unix.NLM_F_REPLACE != 0 && i < j:
-		t.countLinks(rs[i], -1)
-		rs[i] = r
+		k := i + max(0, ipv4NexthopRoute(rs[i:j], r))
+		t.countLinks(rs[k], -1)
+		rs[k] = r
 	case slices.ContainsFunc(rs[i:j], func(e mainRoute) bool { return sameIPv4Route(e, r) }):
 		return
 	case nlflags&unix.NLM_F_APPEND != 0:
@@ -477,6 +481,42 @@ func (t *mainState) addIPv4Locked(p netip.Prefix, r mainRoute, nlflags uint16) {
 	}
 	t.putLocked(p, rs, n)
 	t.countLinks(r, 1)
+}
+
+// nexthopRoute is the index in rs, the routes of r's metric, of the route
+// over r's nexthop object that is like r (like), or -1. The kernel sends each
+// route over a nexthop object that is replaced in place again, with
+// NLM_F_REPLACE, as a program's replace of the first route of a metric is
+// sent, and the route stays where it is. A program's replace by a route the
+// kernel has already over that object changes nothing and sends nothing,
+// unless the two differ only in what the copy does not keep (route metrics
+// such as the MTU, realms): the kernel then replaces the first route of the
+// metric, and the copy the one over the object.
+func nexthopRoute(rs []mainRoute, r mainRoute, like func(mainRoute) bool) int {
+	if r.nhid == 0 {
+		return -1
+	}
+	return slices.IndexFunc(rs, func(e mainRoute) bool { return e.nhid == r.nhid && like(e) })
+}
+
+// ipv4NexthopRoute is nexthopRoute for IPv4, among the routes like r
+// (sameIPv4Attrs): the one of r's type, or for r reported as a blackhole
+// route, the first not reported so yet, as the kernel sends each route over
+// an object that turned blackhole again, in order; else the first.
+func ipv4NexthopRoute(rs []mainRoute, r mainRoute) int {
+	like := func(e mainRoute) bool { return sameIPv4Attrs(e, r) }
+	first := nexthopRoute(rs, r, like)
+	if first < 0 {
+		return -1
+	}
+	pick := func(e mainRoute) bool { return like(e) && e.typ == r.typ }
+	if r.typ == unix.RTN_BLACKHOLE {
+		pick = func(e mainRoute) bool { return like(e) && e.typ != unix.RTN_BLACKHOLE }
+	}
+	if k := nexthopRoute(rs, r, pick); k >= 0 {
+		return k
+	}
+	return first
 }
 
 // removeIPv4Locked removes the first of p's routes that is r.
@@ -492,8 +532,26 @@ func (t *mainState) removeIPv4Locked(p netip.Prefix, r mainRoute) {
 // sameIPv4Route reports whether a and b are one IPv4 route of a metric: the
 // kernel keeps a route of a metric once, by all it holds of the route.
 func sameIPv4Route(a, b mainRoute) bool {
-	return a.typ == b.typ && a.protocol == b.protocol && a.scope == b.scope && a.prefsrc == b.prefsrc &&
-		a.nhid == b.nhid && slices.EqualFunc(a.hops, b.hops, sameIPv4Hop)
+	return sameIPv4Attrs(a, b) && sameObject(a, b, sameIPv4Hop)
+}
+
+// sameIPv4Attrs reports whether a and b have the same type, protocol, scope
+// and preferred source. The kernel reports a route over a blackhole nexthop
+// object as a blackhole route, whatever its own type, so when one of two
+// routes over the same object is reported so, their types tell nothing; the
+// kernel holds routes of other types over one object apart.
+func sameIPv4Attrs(a, b mainRoute) bool {
+	sameType := a.typ == b.typ ||
+		a.nhid != 0 && a.nhid == b.nhid && (a.typ == unix.RTN_BLACKHOLE || b.typ == unix.RTN_BLACKHOLE)
+	return sameType && a.protocol == b.protocol && a.scope == b.scope && a.prefsrc == b.prefsrc
+}
+
+// sameObject reports whether a and b go over the same nexthop object, or,
+// over none, over the same next hops (same). The next hops of a route over an
+// object are the object's, which change under it without a route event when
+// a member of a group is deleted, so they do not tell routes apart.
+func sameObject(a, b mainRoute, same func(a, b mainHop) bool) bool {
+	return a.nhid == b.nhid && (a.nhid != 0 || slices.EqualFunc(a.hops, b.hops, same))
 }
 
 func sameIPv4Hop(a, b mainHop) bool {
@@ -502,11 +560,13 @@ func sameIPv4Hop(a, b mainHop) bool {
 
 // addIPv6Locked adds r to p's routes as the kernel does. A route that can be
 // a sibling (ecmp) takes the place of the siblings of its metric, as the
-// event of one has the next hops of all of them; any other takes the place
-// of the route of its metric over the same next hops, which the kernel holds
-// once. NLM_F_REPLACE replaces the first route of the metric that is a
-// sibling, or not, as r is, or the first one when none is. Otherwise r goes
-// after the routes of its metric.
+// event of one has the next hops of all of them. Any other that the copy
+// has already, over the same nexthop object, or over none and the same next
+// hops (sameObject), stays as it is: the kernel holds it once, so its event
+// came before a listing that has it. NLM_F_REPLACE replaces the first route
+// of the metric that is a sibling, or not, as r is, or the first one when
+// none is; a route over a nexthop object replaces the route over that object
+// (nexthopRoute). Otherwise r goes after the routes of its metric.
 func (t *mainState) addIPv6Locked(p netip.Prefix, r mainRoute, nlflags uint16) {
 	if r.ecmp() {
 		// An event of a sibling has its next hop first, a listing the first
@@ -520,8 +580,20 @@ func (t *mainState) addIPv6Locked(p netip.Prefix, r mainRoute, nlflags uint16) {
 		if nlflags&unix.NLM_F_REPLACE != 0 || r.ecmp() {
 			return e.ecmp() == r.ecmp()
 		}
-		return !e.ecmp() && sameIPv6Hops(e, r)
+		return !e.ecmp() && sameObject(e, r, sameHop)
 	})
+	if k >= 0 && nlflags&unix.NLM_F_REPLACE == 0 && !r.ecmp() {
+		return // the kernel refuses a second one: the event came before a listing that has it
+	}
+	if nlflags&unix.NLM_F_REPLACE != 0 {
+		if o := nexthopRoute(rs[i:j], r, func(mainRoute) bool { return true }); o >= 0 {
+			// A program's replace by a route over an object that a later route
+			// of the metric goes over already, which the kernel puts in place
+			// of the first route of r's kind, is taken for that object's
+			// replace.
+			k = o
+		}
+	}
 	if k < 0 && nlflags&unix.NLM_F_REPLACE != 0 && i < j {
 		k = 0 // with none of r's kind, the kernel replaces the first route of the metric
 	}
@@ -538,8 +610,9 @@ func (t *mainState) addIPv6Locked(p netip.Prefix, r mainRoute, nlflags uint16) {
 // removeIPv6Locked removes r from p's routes. The event of a removed sibling
 // has the next hop of that sibling only, which leaves the siblings' route;
 // the route goes when none is left. Any other route is removed whole: the one
-// of r's metric that is not a sibling and goes over r's next hops, or, for r
-// without any (as a blackhole route is), the first of r's type.
+// of r's metric that is not a sibling and goes over r's nexthop object, or
+// over none and r's next hops (sameObject), or, for r without any next hop
+// (as a blackhole route is), the first of r's type.
 func (t *mainState) removeIPv6Locked(p netip.Prefix, r mainRoute) {
 	rs := t.routes[p]
 	i, j := metricRange(rs, r.metric)
@@ -547,7 +620,7 @@ func (t *mainState) removeIPv6Locked(p netip.Prefix, r mainRoute) {
 		if r.ecmp() {
 			return e.ecmp()
 		}
-		return !e.ecmp() && e.typ == r.typ && (len(r.hops) == 0 || sameIPv6Hops(e, r))
+		return !e.ecmp() && e.typ == r.typ && (len(r.hops) == 0 && e.nhid == r.nhid || sameObject(e, r, sameHop))
 	})
 	if k < 0 {
 		return
@@ -575,8 +648,6 @@ func compareHops(a, b mainHop) int {
 	}
 	return cmp.Compare(a.ifindex, b.ifindex)
 }
-
-func sameIPv6Hops(a, b mainRoute) bool { return slices.EqualFunc(a.hops, b.hops, sameHop) }
 
 func sameHop(a, b mainHop) bool { return a.gw == b.gw && a.ifindex == b.ifindex }
 
@@ -724,7 +795,7 @@ func changedPrefixes(a, b map[netip.Prefix][]mainRoute) []netip.Prefix {
 }
 
 func sameRoute(a, b mainRoute) bool {
-	return a.metric == b.metric && sameIPv4Route(a, b) && slices.Equal(a.hops, b.hops)
+	return a.metric == b.metric && a.typ == b.typ && sameIPv4Route(a, b) && slices.Equal(a.hops, b.hops)
 }
 
 // prefixes are the prefixes of the table (tests).

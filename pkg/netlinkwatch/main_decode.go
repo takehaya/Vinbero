@@ -27,10 +27,12 @@ type mainMsg struct {
 	prefsrc  netip.Addr
 	metric   int
 	// encap is set when the route (not one of its multipath next hops) has an
-	// encapsulation, onlink when it has RTNH_F_ONLINK, nhid when it goes over
-	// a nexthop object. A multipath next hop with either has opaque set.
-	encap, onlink, nhid bool
-	hops                []mainHop
+	// encapsulation, onlink when it has RTNH_F_ONLINK. A multipath next hop
+	// with either has opaque set. nhid is the nexthop object the route goes
+	// over, 0 for none.
+	encap, onlink bool
+	nhid          uint32
+	hops          []mainHop
 }
 
 // decodeMainMsg decodes a route message. It reports false for a message of
@@ -103,7 +105,9 @@ func (msg *mainMsg) decodeAttr(typ uint16, v []byte, dst *netip.Addr, single *ma
 	case unix.RTA_ENCAP:
 		msg.encap = true
 	case rtaNHID:
-		msg.nhid = true
+		var id int
+		id, err = uint32Of(v)
+		msg.nhid = uint32(id)
 	case unix.RTA_MULTIPATH:
 		err = msg.decodeMultipath(v)
 	}
