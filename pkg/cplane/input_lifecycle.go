@@ -35,7 +35,7 @@ func (p *PluginOps) beginInputReplay() {
 	p.inputReady = false
 	p.inputReplaying = true
 	// A strict failure from here on is a failure of this replay.
-	p.recovery.failedSince = false
+	p.replayBeganLocked()
 	// A failed cleanup must finish before a replay can authorize new writes.
 	// This replay cannot publish then: another is asked for, unless one is
 	// asked for already (the cleanup may have failed again after the

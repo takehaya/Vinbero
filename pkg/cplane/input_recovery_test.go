@@ -78,7 +78,7 @@ func TestStrictInputFailureRecoversOnceTheCausePasses(t *testing.T) {
 	if n := strictFailureWarnings(logs); n != 1 {
 		t.Fatalf("%d warnings for one strict failure, want 1", n)
 	}
-	if logs.FilterMessageSnippet("input was replayed whole after a strict input failure").Len() != 1 {
+	if logs.FilterMessageSnippet("input was replayed whole after an input failure").Len() != 1 {
 		t.Fatal("the recovery was not logged")
 	}
 	if recoveryFailures(p) == 0 {
@@ -331,7 +331,7 @@ func TestStrictInputRecoveryQuietMinute(t *testing.T) {
 	fail := func(at time.Time) int {
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		p.recovery.failedSince = false // a replay began
+		p.replayBeganLocked()
 		p.askRecoveryAfterStrictFailureLocked("input: max_paths exceeded", at)
 		return p.recovery.failures
 	}
@@ -368,5 +368,73 @@ func TestStrictInputFailureWarningNamesAFailedRemoval(t *testing.T) {
 	})
 	if n := strictFailureWarnings(logs); n != 0 {
 		t.Fatalf("%d warnings said every output was removed while one was left", n)
+	}
+}
+
+// takeReplayThenFailCleanup takes the replay asked for once the cleanup
+// is done, then begins it while a cleanup that failed again is owed.
+func takeReplayThenFailCleanup(t *testing.T, p *PluginOps, f *serviceFake) {
+	t.Helper()
+	p.RetryPending()
+	p.mu.Lock()
+	p.recovery.at = time.Now()
+	p.mu.Unlock()
+	if !p.takeInputRecoveryReplay() {
+		t.Fatal("the replay was not asked for")
+	}
+	f.failV6Inventory = true
+	p.RetryPending()
+	f.failV6Inventory = false
+	p.beginInputReplay()
+	if _, _, pending := p.InputState(); !pending {
+		t.Fatal("the replay did not begin during a cleanup")
+	}
+}
+
+// A replay that began during a cleanup and then fails for a new cause
+// names that cause once.
+func TestReplayBeganDuringACleanupNamesANewCause(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := p.failInput("input: max_paths exceeded"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.takeStrictFailureNotice(); !ok {
+		t.Fatal("the first failure was not named")
+	}
+	takeReplayThenFailCleanup(t, p, f)
+	_ = p.failInput("input: missing path identity")
+	n, ok := p.takeStrictFailureNotice()
+	if !ok || n.reason != "input: missing path identity" {
+		t.Fatalf("notice %+v, %v; want the new cause named", n, ok)
+	}
+	_ = p.failInput("input: missing path identity")
+	if _, ok := p.takeStrictFailureNotice(); ok {
+		t.Fatal("a later batch named the cause again")
+	}
+}
+
+// A lost input whose replay began during a cleanup waits like a failed
+// replay, but is not called a strict failure.
+func TestReplayBeganDuringACleanupAfterALossIsNotStrict(t *testing.T) {
+	p, f := compositionOps(t)
+	p.noteInputLoss()
+	takeReplayThenFailCleanup(t, p, f)
+	if _, fault, _ := p.inputStateForStats(); strings.Contains(fault, "strict") {
+		t.Fatalf("fault %q calls a lost input a strict failure", fault)
+	}
+	p.RetryPending()
+	p.mu.Lock()
+	p.recovery.at = time.Now()
+	p.mu.Unlock()
+	if !p.takeInputRecoveryReplay() {
+		t.Fatal("no replay was asked for after the cleanup")
+	}
+	p.beginInputReplay()
+	if err := p.finishInputReplay(); err != nil {
+		t.Fatal(err)
+	}
+	reason, failures, ok := p.takeRecovered()
+	if !ok || reason != "delivery queue lost input" || failures != 1 {
+		t.Fatalf("recovered %q after %d, %v; want the lost input named", reason, failures, ok)
 	}
 }

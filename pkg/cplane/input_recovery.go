@@ -53,8 +53,13 @@ type inputRecovery struct {
 	// failures counts the strict failures in a row, at most one per
 	// replay.
 	failures int
-	// failedSince: a strict failure since the last replay began.
+	// failedSince: a strict failure since the last replay began, or the
+	// replay began while the cleanup was owed (replayCannotPublishLocked).
 	failedSince bool
+	// uncaused: failedSince only because the replay began while the
+	// cleanup was owed; the first strict failure of the replay is still
+	// a cause to name.
+	uncaused bool
 	// at is when the replay that inputRecoveryReplay asks for may start;
 	// zero for a replay asked for at once.
 	at time.Time
@@ -107,6 +112,10 @@ func (p *PluginOps) askRecoveryAfterStrictFailureLocked(reason string, now time.
 	if r.failedSince {
 		// A later batch of the input that already failed: the failure
 		// asked for its replay, which may be taken and about to begin.
+		if r.uncaused && r.logged != reason {
+			r.logged, r.notice = reason, true
+		}
+		r.uncaused = false
 		return
 	}
 	immediate := p.inputRecoveryReplay && r.at.IsZero()
@@ -131,14 +140,24 @@ func (p *PluginOps) askRecoveryAfterStrictFailureLocked(reason string, now time.
 // then must not start a replay each time. The caller holds p.mu.
 func (p *PluginOps) replayCannotPublishLocked(now time.Time) {
 	r := &p.recovery
-	r.failedSince = true
+	r.failedSince, r.uncaused = true, true
 	if !r.recoveredAt.IsZero() && now.Sub(r.recoveredAt) >= inputRecoveryQuiet {
 		r.failures = 0
+	}
+	if r.failures == 0 {
+		// A run that no strict failure began: a lost input.
+		r.logged = p.inputFault
 	}
 	r.recoveredAt = time.Time{}
 	r.failures++
 	p.inputRecoveryReplay = true
 	r.at = now.Add(r.wait(r.failures))
+}
+
+// replayBeganLocked starts the count of a replay's strict failures. The
+// caller holds p.mu.
+func (p *PluginOps) replayBeganLocked() {
+	p.recovery.failedSince, p.recovery.uncaused = false, false
 }
 
 // noteRecoveredLocked ends the failures of a run when a replay made the
@@ -213,7 +232,7 @@ func (p *PluginOps) inputStateForStats() (ready bool, fault string, cleanup bool
 	fault = p.inputFault
 	r := &p.recovery
 	if fault != "" && p.inputRecoveryReplay && !r.at.IsZero() && !p.gen.dead() {
-		fault += fmt.Sprintf("; the host replays the input in %s (strict input failure %d in a row)",
+		fault += fmt.Sprintf("; the host replays the input in %s (failure %d in a row)",
 			max(time.Until(r.at), 0).Round(time.Second), r.failures)
 	}
 	return p.inputReady, fault, p.inputCleanupPending
@@ -280,7 +299,7 @@ func (m *Manager) cancelInputRecoveryLocked(p *plugin) {
 // strict failure.
 func (m *Manager) noteInputRecovered(p *plugin) {
 	if reason, failures, ok := p.ops.takeRecovered(); ok {
-		m.logger.Info("a plugin's input was replayed whole after a strict input failure",
+		m.logger.Info("a plugin's input was replayed whole after an input failure",
 			zap.String("plugin", p.name), zap.String("reason", reason), zap.Int("failures_in_a_row", failures))
 	}
 }
