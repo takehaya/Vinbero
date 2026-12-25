@@ -25,9 +25,10 @@
 //   strip_len = IPv6 + UDP + GTP-U
 //   add_len   = IPv6 + SRH
 //   delta     = strip_len + VLAN tags - add_len
-// Unlike End.M.GTP6.D (a SID-triggered endpoint that strips GTP-U carried
-// *inside* an SRv6 packet), this is a headend that intercepts a raw GTP-U/IPv6
-// tunnel by its outer IPv6 destination.
+// This is a headend that intercepts a raw GTP-U/IPv6 tunnel by its outer IPv6
+// destination. End.M.GTP6.D runs the same build for a raw GTP-U/IPv6 packet
+// to its own SID, with the policy bound to the SID, and strips GTP-U carried
+// inside an SRv6 packet on its other path.
 
 // gtp6_d_policy is the SR policy a GTP-U/IPv6 packet is encapsulated into:
 // a headend entry's (H.M.GTP6.D) or the policy bound to an End.M.GTP6.D SID.
@@ -64,6 +65,12 @@ static __always_inline int gtp6_d_build_srv6_policy(
     // The outer IPv6 payload_len covers UDP + GTP-U + inner; after stripping
     // UDP + GTP-U the remainder is the inner packet.
     __u16 old_payload = bpf_ntohs(ip6h->payload_len);
+    // The frame must hold that payload, or the new Payload Length would
+    // count bytes the frame does not have. Compared as scalars, as in
+    // End.M.GTP6.D: the 6.x verifiers keep no bounds on a byte-swapped value.
+    __u32 frame_payload = (__u32)((char *)data_end - (char *)(ip6h + 1));
+    if (old_payload > frame_payload)
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
     __u16 strip_after_ip6 = sizeof(struct udphdr) + gtp_info->hdr_total_len;
     if (strip_after_ip6 >= old_payload)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);

@@ -58,7 +58,7 @@ message SidFunction {
   string vrf_name = 10; // VRF device name, resolved to an ifindex for the FIB lookup (End.T/DT4/DT6/DT46: optional; uT and END_T_REPLACE: required)
   uint32 bd_id = 11; // Bridge Domain ID (End.DT2: FDB scope for MAC learning)
   string bridge_name = 12; // Bridge device name (End.DT2: redirect target on FDB miss)
-  repeated string segments = 13; // Policy segment list (End.B6/End.B6.Encaps), IPv6 addresses other than ::
+  repeated string segments = 13; // Policy segment list (End.B6/End.B6.Encaps/End.M.GTP6.D), IPv6 addresses other than ::
   Srv6HeadendBehavior headend_mode = 14; // Policy mode: H_INSERT or H_INSERT_RED (End.B6), H_ENCAPS or H_ENCAPS_RED (End.B6.Encaps)
   uint32 args_offset = 15; // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions)
   string gtp_v4_src_addr = 16; // GTP4 outer IPv4 source address (End.M.GTP4.E)

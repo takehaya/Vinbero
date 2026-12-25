@@ -157,7 +157,7 @@ static __always_inline int process_srv6_decap_nosrh(
     if (sid_entry_is_held(entry))
         return XDP_DROP;
 
-    if (!nosrh_dispatchable(entry->action, nh) && !nosrh_gtp6_d_bound(entry, nh))
+    if (!nosrh_dispatchable(entry->action, nh) && !nosrh_gtp6_d_bound(ctx, entry, ip6h))
         return XDP_PASS;
 
     if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_NOSRH, nh, entry->action) == 0)

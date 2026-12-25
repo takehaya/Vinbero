@@ -41,7 +41,7 @@ func TestProtoToEntry_Gtp6dPolicy(t *testing.T) {
 		{"policy with headend_mode", gtp6d, segs, "fd00:200::1",
 			v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS, nil, "", "takes no headend_mode"},
 		{"eleven segments", gtp6d, slices.Repeat([]string{"fd00:d1::100"}, 11), "fd00:200::1", 0, nil, "", "too many segments"},
-		{"bad segment", gtp6d, []string{"10.0.0.1"}, "fd00:200::1", 0, nil, "", "segment"},
+		{"bad segment", gtp6d, []string{"10.0.0.1"}, "fd00:200::1", 0, nil, "", "segment 0"},
 		{"D.Di binds no policy", gtp6di, segs, "fd00:200::1", 0, nil, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

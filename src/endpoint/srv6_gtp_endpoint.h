@@ -322,6 +322,13 @@ static __always_inline int process_end_m_gtp6_d_nosrh(
     if ((void *)(eth + 1) > data_end)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
+    // The outer flow label, as for H.M.GTP6.D: the endpoint dispatch does
+    // not hash, so hash the received GTP-U/IPv6 header here, and the build
+    // mixes the TEID in (headend_ctx_flow_label).
+    struct tailcall_ctx *tctx = tailcall_ctx_read();
+    if (tctx)
+        tctx->flow_hash = ecmp_flow_hash_v6(ctx, ip6h, l3_offset);
+
     struct gtp6_d_policy pol = {
         .src_addr = aux->gtp6d.src_addr,
         .segments = aux->gtp6d.segments,

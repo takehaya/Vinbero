@@ -46,14 +46,19 @@ static __always_inline int nosrh_dispatchable(__u8 action, __u8 nh)
            nh == IPPROTO_IPIP || nh == IPPROTO_IPV6 || nh == IPPROTO_ETHERNET;
 }
 
-// Whether a GTP-U/IPv6 packet without an SRH (Next Header nh, UDP) runs the
-// End.M.GTP6.D of entry: only when the SID has an SR policy bound, which it
-// encapsulates the packet into (RFC 9433 §6.3). Without one, the packet goes
-// on as before to the headend stage, where a covering H.M.GTP6.D entry may
+// Whether a packet without an SRH runs the End.M.GTP6.D of entry: a UDP
+// packet to the GTP-U port (2152), and only when the SID has an SR policy
+// bound, which it encapsulates the packet into (RFC 9433 §6.3). Any other
+// packet goes on as before to the headend stage, where a covering entry may
 // take it, or to the kernel: the tail-called program could not hand it back.
-static __always_inline int nosrh_gtp6_d_bound(const struct sid_function_entry *entry, __u8 nh)
+// ip6h is checked against data_end by the caller.
+static __always_inline int nosrh_gtp6_d_bound(
+    struct xdp_md *ctx, const struct sid_function_entry *entry, struct ipv6hdr *ip6h)
 {
-    if (entry->action != SRV6_LOCAL_ACTION_END_M_GTP6_D || nh != IPPROTO_UDP || !entry->aux_index)
+    if (entry->action != SRV6_LOCAL_ACTION_END_M_GTP6_D || ip6h->nexthdr != IPPROTO_UDP || !entry->aux_index)
+        return 0;
+    __be16 *dport = (__be16 *)((void *)(ip6h + 1) + 2); // udphdr.dest
+    if ((void *)(dport + 1) > (void *)(long)ctx->data_end || *dport != bpf_htons(2152))
         return 0;
     __u32 idx = entry->aux_index;
     struct sid_aux_entry *aux = bpf_map_lookup_elem(&sid_aux_map, &idx);

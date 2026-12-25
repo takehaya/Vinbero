@@ -102,6 +102,24 @@ func TestXDPProgEndMGtp6DWithoutSRHLeftAlone(t *testing.T) {
 		ret, out := h.run(pkt)
 		verifyGTPHeadendOutput(t, ret, in, out, 1)
 	})
+	// A UDP packet to another port does not run the SID: it still reaches
+	// a headend whose prefix covers the SID, here an H.Encaps.
+	t.Run("not GTP-U, under an H.Encaps prefix", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionGTP6DPolicy(sid+"/128", 8, "fd00:200::1", []string{"fd00:d1::100"})
+		src, _ := ParseIPv6("fd00:200::1")
+		segs, n, _ := ParseSegments([]string{"fd00:e1::1"})
+		h.createHeadendEntry("fc00:1::/64", src, [16]byte{}, segs, n, false)
+		pkt := gtpu(t)
+		binary.BigEndian.PutUint16(pkt[ethHeaderLen+ipv6HeaderLen+2:], 2153) // destination port
+		ret, out := h.run(pkt)
+		if ret == XDP_DROP || etherTypeOf(out) != 0x86DD {
+			t.Fatalf("got %d, EtherType %#04x", ret, etherTypeOf(out))
+		}
+		if got := outPktDA(t, out); !got.Equal(net.ParseIP("fd00:e1::1")) {
+			t.Errorf("DA = %v, want the H.Encaps segment fd00:e1::1", got)
+		}
+	})
 	t.Run("not GTP-U", func(t *testing.T) {
 		h := newXDPTestHelper(t)
 		h.createSidFunctionGTP6DPolicy(sid+"/128", 8, "fd00:200::1", []string{"fd00:d1::100"})
@@ -133,5 +151,52 @@ func TestXDPProgEndMGtp6DPolicyKeepsSRv6Form(t *testing.T) {
 	locator := net.IPNet{IP: next, Mask: net.CIDRMask(64, 128)}
 	if got := outPktDA(t, out); !locator.Contains(got) {
 		t.Errorf("DA = %v, want the next SID %v", got, next)
+	}
+}
+
+// The outer flow label of a converted packet carries the flow's entropy, as
+// for H.M.GTP6.D: the received header's hash with the TEID mixed in, so two
+// sessions of one gNB get different labels.
+func TestXDPProgEndMGtp6DWithoutSRHFlowLabel(t *testing.T) {
+	h := newXDPTestHelper(t)
+	sid := "fc00:1::d6"
+	h.createSidFunctionGTP6DPolicy(sid+"/128", 8, "fd00:200::1", []string{"fd00:d1::100", "fd00:d2::200"})
+	label := func(teid uint32) uint32 {
+		pkt, err := buildGTPUv6Packet(net.ParseIP("2001:db8:1::9"), net.ParseIP(sid), teid, 9,
+			net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4())
+		must(t, "build", err)
+		_, out := h.run(pkt)
+		return binary.BigEndian.Uint32(out[ethHeaderLen:]) & 0xFFFFF
+	}
+	a, b := label(0x11111111), label(0x22222222)
+	if a == 0 || b == 0 || a == b {
+		t.Errorf("flow labels %#x and %#x: want two different non-zero labels", a, b)
+	}
+}
+
+// A GTP-U/IPv6 packet whose Payload Length runs past the frame is dropped
+// by the build End.M.GTP6.D and H.M.GTP6.D share, instead of leaving with a
+// Payload Length that counts bytes it does not have.
+func TestXDPProgGtp6DPayloadLengthPastFrame(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	h.createSidFunctionGTP6DPolicy("fc00:1::d6/128", 8, "fd00:200::1", []string{"fd00:d1::100"})
+	src, _ := ParseIPv6("fd00:200::1")
+	segs, n, _ := ParseSegments([]string{"fd00:d1::100"})
+	h.createHeadendEntryGTP6("2001:db8:e1::/64", src, segs, n, 8)
+	for _, dst := range []string{"fc00:1::d6", "2001:db8:e1::1"} {
+		t.Run(dst, func(t *testing.T) {
+			pkt, err := buildGTPUv6Packet(net.ParseIP("2001:db8:1::9"), net.ParseIP(dst), 0x12345678, 9,
+				net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4())
+			must(t, "build", err)
+			pl := binary.BigEndian.Uint16(pkt[ethHeaderLen+4:])
+			binary.BigEndian.PutUint16(pkt[ethHeaderLen+4:], pl+8)
+			delta := statDelta(t, h)
+			if ret, _ := h.run(pkt); ret != XDP_DROP {
+				t.Fatalf("got %d, want XDP_DROP", ret)
+			}
+			if got := delta("GTP_DROP"); got != 1 {
+				t.Errorf("GTP_DROP +%d, want +1", got)
+			}
+		})
 	}
 }
