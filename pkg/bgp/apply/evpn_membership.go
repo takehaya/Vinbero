@@ -1,8 +1,10 @@
 package apply
 
 import (
+	"errors"
 	"net/netip"
 
+	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -48,10 +50,14 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 	r := ev.EVPN
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
+	// Read for every event, a duplicate or a withdrawal too, so a replay
+	// brings esLocal back in line after a read that failed.
+	entry, local := a.refreshESLocal(r.ESI)
 	defer func() {
 		a.syncESPeers()
-		a.electDF(r.ESI)
+		a.electDF(r.ESI, entry)
 	}()
+	defer a.handESReplayOwedLocked()
 	k := esRouteKey(ev)
 	addr, err := netip.ParseAddr(r.NextHop)
 	valid := err == nil && addr.Is6() && !addr.Is4In6() &&
@@ -64,15 +70,7 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 		if !ev.IsWithdraw && valid && old == peer {
 			return // still retry failed map operations in the deferred sync
 		}
-		delete(a.evpn.esPaths, k)
-		a.evpn.esRefs[old]--
-		if a.evpn.esRefs[old] == 0 {
-			delete(a.evpn.esRefs, old)
-			delete(a.evpn.esMembers[old.esi], netip.AddrFrom16(old.source).String())
-			if len(a.evpn.esMembers[old.esi]) == 0 {
-				delete(a.evpn.esMembers, old.esi)
-			}
-		}
+		a.removeESPathLocked(k, old)
 	}
 	if ev.IsWithdraw {
 		return
@@ -81,13 +79,13 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 		a.logger.Warn("EVPN RT4 has invalid ESI or IPv6 member; skipping", zap.String("rd", r.RD), zap.String("pe", r.NextHop))
 		return
 	}
-	members := a.evpn.esMembers[r.ESI]
-	if len(a.evpn.esPaths) >= maxESPaths ||
-		(members == nil && len(a.evpn.esMembers) >= maxTrackedESIs) ||
-		(a.evpn.esRefs[peer] == 0 && len(members) >= maxMembersPerESI) {
-		a.logger.Warn("EVPN RT4 membership limit reached; skipping", zap.String("rd", r.RD), zap.String("pe", r.NextHop))
+	if !a.esAdmits(peer, local) {
+		a.esRefusedLocked(r.ESI, local)
+		a.logger.Warn("EVPN RT4 membership limit reached; skipping; an EVPN replay takes it in when there is room",
+			zap.String("rd", r.RD), zap.String("pe", r.NextHop), zap.Bool("local_segment", local))
 		return
 	}
+	members := a.evpn.esMembers[r.ESI]
 	if members == nil {
 		members = make(map[string]struct{})
 		a.evpn.esMembers[r.ESI] = members
@@ -97,14 +95,151 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 	a.evpn.esRefs[peer]++
 }
 
+// removeESPathLocked removes path k of peer from the membership. Caller holds
+// esMu.
+func (a *Applier) removeESPathLocked(k esPathKey, peer esPeerKey) {
+	delete(a.evpn.esPaths, k)
+	a.esPathRemovedLocked(peer.esi)
+	a.evpn.esRefs[peer]--
+	if a.evpn.esRefs[peer] > 0 {
+		return
+	}
+	delete(a.evpn.esRefs, peer)
+	delete(a.evpn.esMembers[peer.esi], netip.AddrFrom16(peer.source).String())
+	if len(a.evpn.esMembers[peer.esi]) == 0 {
+		delete(a.evpn.esMembers, peer.esi)
+	}
+}
+
+// esAdmits reports whether a new path of peer may be recorded. A segment this
+// PE attaches (local) is held only to its own limits, the members and the paths
+// per member, so the RT4s of other segments cannot crowd out its peers and keep
+// them out of DF election and esi_peer_map. Any other segment is also held to
+// the limits of the whole table, which the attached ones count toward. Caller
+// holds esMu.
+func (a *Applier) esAdmits(peer esPeerKey, local bool) bool {
+	members := a.evpn.esMembers[peer.esi]
+	refs := a.evpn.esRefs[peer]
+	if refs == 0 && len(members) >= maxMembersPerESI {
+		return false
+	}
+	if local {
+		return refs < maxPathsPerESMember
+	}
+	return len(a.evpn.esPaths) < maxESPaths &&
+		(members != nil || len(a.evpn.esMembers) < maxTrackedESIs)
+}
+
+// esRefusedLocked records an RT4 of esi refused at a limit, for an EVPN replay
+// to take in when there is room (see evpnTable.esRefusedForeign). Caller holds
+// esMu.
+func (a *Applier) esRefusedLocked(esi [bpf.ESILen]byte, local bool) {
+	if local {
+		a.evpn.esRefusedLocal[esi] = struct{}{}
+		return
+	}
+	a.evpn.esRefusedForeign = true
+}
+
+// esPathRemovedLocked owes an EVPN replay when a path of an attached segment
+// that refused an RT4 is removed: the room it frees may take that RT4, such as
+// the new address of a member whose old one was held until now. Caller holds
+// esMu.
+func (a *Applier) esPathRemovedLocked(esi [bpf.ESILen]byte) {
+	if _, refused := a.evpn.esRefusedLocal[esi]; !refused {
+		return
+	}
+	delete(a.evpn.esRefusedLocal, esi)
+	a.evpn.esReplayOwed = true
+}
+
+// refreshESLocal reads esi's entry from esi_map, records in esLocal whether
+// this PE attaches the segment, and returns the entry (nil when there is none
+// or the read failed) and that. A failed read other than a missing entry keeps
+// what was recorded, so a transient error does not take the segment's members
+// out of esi_peer_map; the next RT4 of the segment, a replay or ReelectDF reads
+// again. DF election uses the same entry, so the two cannot disagree. Caller
+// holds esMu.
+func (a *Applier) refreshESLocal(esi [bpf.ESILen]byte) (*bpf.EsiEntry, bool) {
+	entry, err := a.fdbBd.GetEsi(esi)
+	switch {
+	case err == nil && entry != nil && entry.LocalAttached != 0:
+		a.attachedLocked(esi)
+		return entry, true
+	case err != nil && !errors.Is(err, ebpf.ErrKeyNotExist):
+		a.logger.Warn("read EVPN ES attachment; keeping the last one read", zap.Error(err))
+		_, local := a.evpn.esLocal[esi]
+		return nil, local
+	}
+	if _, was := a.evpn.esLocal[esi]; was {
+		delete(a.evpn.esLocal, esi)
+		if _, refused := a.evpn.esRefusedLocal[esi]; refused {
+			// Room that comes back while it is detached asks for nothing:
+			// attaching it again does.
+			delete(a.evpn.esRefusedLocal, esi)
+			a.evpn.esRefusedForeign = true
+		}
+		a.forgetDetachedOverLimitLocked(esi)
+	}
+	return entry, false
+}
+
+// attachedLocked records that this PE attaches esi. The first time it is seen
+// attached after an RT4 was refused while it was not, an EVPN replay is owed:
+// the refused RT4 may be of this segment. Whichever read sees it first, es
+// create's or the next RT4's after a read that failed, owes it. Caller holds
+// esMu.
+func (a *Applier) attachedLocked(esi [bpf.ESILen]byte) {
+	if _, was := a.evpn.esLocal[esi]; was {
+		return
+	}
+	a.evpn.esLocal[esi] = struct{}{}
+	if a.evpn.esRefusedForeign {
+		a.evpn.esRefusedForeign = false
+		a.evpn.esReplayOwed = true
+	}
+}
+
+// forgetDetachedOverLimitLocked removes the membership of esi, a segment this
+// PE no longer attaches, when the table is over the limits other segments are
+// held to: it was taken in past them only because it was attached, and keeping
+// it would let attaching and detaching segments grow the table without bound.
+// It counts as refused, so attaching the segment again replays it. The walk
+// runs only when a segment is detached. Caller holds esMu.
+func (a *Applier) forgetDetachedOverLimitLocked(esi [bpf.ESILen]byte) {
+	if _, tracked := a.evpn.esMembers[esi]; !tracked ||
+		(len(a.evpn.esMembers) <= maxTrackedESIs && len(a.evpn.esPaths) <= maxESPaths) {
+		return
+	}
+	for k, peer := range a.evpn.esPaths {
+		if peer.esi == esi {
+			a.removeESPathLocked(k, peer)
+		}
+	}
+	a.evpn.esRefusedForeign = true
+}
+
+// handESReplayOwedLocked asks the capacity retry for the EVPN replay
+// esReplayOwed records. Until the retry is installed the debt stays, and
+// SetCapacityRetry hands it over. Caller holds esMu.
+func (a *Applier) handESReplayOwedLocked() {
+	f := a.onCapacityFreed.Load()
+	if !a.evpn.esReplayOwed || f == nil {
+		return
+	}
+	a.evpn.esReplayOwed = false
+	(*f)([]bgp.Family{bgp.FamilyEVPN})
+}
+
 // syncESPeers separates desired membership from successful map writes. Failed
 // creates/deletes remain pending and retry on the next RT4, replay or ReelectDF.
 // The map is unpinned and has no other writer; it does not contain unicast peer
 // indexes. Even failed deletions cannot grow this applied ledger without bound.
-// Caller holds esMu.
+// Only the members of segments this PE attaches (esLocal) are written; those
+// of a segment that is no longer attached are deleted. Caller holds esMu.
 func (a *Applier) syncESPeers() {
 	for peer := range a.evpn.esApplied {
-		if a.evpn.esRefs[peer] != 0 {
+		if a.esPeerWanted(peer) {
 			continue
 		}
 		if err := a.fdbBd.DeleteEsiPeer(peer.esi, peer.source); err != nil {
@@ -114,7 +249,7 @@ func (a *Applier) syncESPeers() {
 		delete(a.evpn.esApplied, peer)
 	}
 	for peer := range a.evpn.esRefs {
-		if _, applied := a.evpn.esApplied[peer]; applied {
+		if _, applied := a.evpn.esApplied[peer]; applied || !a.esPeerWanted(peer) {
 			continue
 		}
 		if len(a.evpn.esApplied) >= maxESPaths {
@@ -127,4 +262,14 @@ func (a *Applier) syncESPeers() {
 		}
 		a.evpn.esApplied[peer] = struct{}{}
 	}
+}
+
+// esPeerWanted reports whether peer belongs in esi_peer_map: an RT4 path names
+// it and this PE attaches its segment. Caller holds esMu.
+func (a *Applier) esPeerWanted(peer esPeerKey) bool {
+	if a.evpn.esRefs[peer] == 0 {
+		return false
+	}
+	_, local := a.evpn.esLocal[peer.esi]
+	return local
 }

@@ -239,6 +239,7 @@ RPCs return success only when both `esi_map` and state.json were written.
 
 - Create (including overwrite): writes the map, then saves. If the save fails, the map is put back to its state before the create and a per-ESI error is returned. DF re-election and the RT4 advertisement happen after the save succeeds
 - Delete: deletes from the map, then saves. If the save fails, the entry is written back and an error is returned. The RT4 withdrawal happens after the save succeeds
+- After a create or delete whose save failed, the BGP applier reads the segment from the map again and elects no DF itself, because an RT4 received in between may have seen the entry that was put back
 - `df-set` / `df-clear`: rewrite the DF in the map, then save. If the save fails, the previous DF is put back and `internal` is returned
 
 `esi_map` is not pinned, so if the daemon is killed between the map write and the save, the next startup begins with the contents of state.json. A create that did not return success does not come back, and a delete that did not return success is undone.

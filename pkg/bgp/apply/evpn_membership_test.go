@@ -2,10 +2,12 @@ package apply
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 func esPath(rd, peer string, pathID uint32) bgp.RouteEvent {
@@ -84,6 +86,7 @@ func TestEVPNMembershipNextHopReplacementAndInvalidation(t *testing.T) {
 
 func TestEVPNMembershipMapFailuresRetry(t *testing.T) {
 	a, f := evpnApplier(t)
+	seedLocalEsi(f, testESI, "fd00:3::")
 	ev := esPath("65000:1", "192.0.2.1", 1)
 	f.esPeerCreateErr = errors.New("map full")
 	a.Apply(ev)
@@ -122,18 +125,26 @@ func TestEVPNMembershipIndependentOfMAC(t *testing.T) {
 	a, f := evpnApplier(t)
 	ev := esPath("65000:1", "192.0.2.1", 1)
 	a.Apply(ev) // no local attachment yet: no invented local ES/DF
-	if len(f.esPeers) != 1 || len(f.esis) != 0 {
+	// Recorded, but not written: the data plane consults the members of
+	// attached segments only.
+	if len(a.evpn.esMembers[testESI]) != 1 || len(f.esPeers) != 0 || len(f.esis) != 0 {
 		t.Fatal("RT4 must only populate independent membership")
 	}
 	mac := &bgp.EVPNRoute{Type: bgp.EVPNRouteTypeMACIP, RD: "65000:1", MAC: "02:00:00:00:00:01", ESI: testESI}
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: mac, IsWithdraw: true})
-	if len(f.esPeers) != 1 {
+	if len(a.evpn.esMembers[testESI]) != 1 {
 		t.Fatal("RT2 withdraw changed RT4 membership")
 	}
 	seedLocalEsi(f, testESI, "fd00:3::")
 	a.ReelectDF(testESI)
-	if dfAddr(f, testESI) != "fd00:2::" {
-		t.Fatal("late attach lost membership")
+	if dfAddr(f, testESI) != "fd00:2::" || len(f.esPeers) != 1 {
+		t.Fatalf("late attach lost membership: peers=%v", f.esPeers)
+	}
+	// Detaching takes the members out of esi_peer_map again.
+	delete(f.esis, testESI)
+	a.ReelectDF(testESI)
+	if len(f.esPeers) != 0 || len(a.evpn.esMembers[testESI]) != 1 {
+		t.Fatalf("detach left members in esi_peer_map or forgot them: peers=%v", f.esPeers)
 	}
 }
 
@@ -149,14 +160,294 @@ func TestEVPNMembershipPathLimit(t *testing.T) {
 	a.evpn.esRefs[peer] = maxESPaths
 	a.evpn.esMembers[testESI] = map[string]struct{}{"fd00:2::": {}}
 	a.Apply(esPath("65000:1", "192.0.2.1", maxESPaths))
-	if len(a.evpn.esPaths) != maxESPaths || a.evpn.esRefs[peer] != maxESPaths || len(f.esPeers) != 1 {
+	if len(a.evpn.esPaths) != maxESPaths || a.evpn.esRefs[peer] != maxESPaths || len(f.esPeers) != 0 {
 		t.Fatal("duplicate-member paths bypassed path quota")
 	}
 	// Existing paths remain replaceable at the limit.
 	ev := esPath("65000:1", "192.0.2.1", 0)
 	ev.EVPN.NextHop = "fd00:4::"
 	a.Apply(ev)
-	if len(a.evpn.esPaths) != maxESPaths || len(f.esPeers) != 2 {
+	if _, ok := a.evpn.esMembers[testESI]["fd00:4::"]; len(a.evpn.esPaths) != maxESPaths || !ok {
 		t.Fatal("replacement blocked at quota")
+	}
+}
+
+// foreignESI is the i-th of the segments this PE does not attach.
+func foreignESI(i int) [bpf.ESILen]byte {
+	return [bpf.ESILen]byte{0, 0, 0, 0, 0, 0, 0, byte(i >> 8), byte(i), 0x77}
+}
+
+// fillForeignSegments records an RT4 for maxTrackedESIs segments this PE does
+// not attach, which fills the table.
+func fillForeignSegments(a *Applier) {
+	for i := 0; i < maxTrackedESIs; i++ {
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(foreignESI(i), "fd00:7::1")})
+	}
+}
+
+// replayRT4s re-applies evs as an EVPN replay from the loc-rib would.
+func replayRT4s(t *testing.T, a *Applier, evs ...bgp.RouteEvent) {
+	t.Helper()
+	if err := a.ReplayEVPN(func(h bgp.RouteHandler) error {
+		for _, ev := range evs {
+			h(ev)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// replayAsks counts the EVPN replays the applier asks the capacity retry for.
+func replayAsks(a *Applier) *int {
+	n := new(int)
+	a.SetCapacityRetry(func(fams []bgp.Family) {
+		if len(fams) == 1 && fams[0] == bgp.FamilyEVPN {
+			*n++
+		}
+	})
+	return n
+}
+
+// The RT4s of other segments fill the table. The RT4 of the segment's other PE
+// still enters DF election and esi_peer_map; otherwise both PEs would elect
+// themselves and forward BUM to the CE. The table keeps its bound for the
+// segments this PE does not attach.
+func TestEVPNMembershipLocalSegmentPastTableLimit(t *testing.T) {
+	a, f := evpnApplier(t)
+	fillForeignSegments(a)
+	if len(a.evpn.esMembers) != maxTrackedESIs {
+		t.Fatalf("precondition: %d segments tracked", len(a.evpn.esMembers))
+	}
+	seedLocalEsi(f, testESI, "fd00:3::")
+	a.ReelectDF(testESI)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2::")})
+	peer := esPeerKey{esi: testESI, source: netip.MustParseAddr("fd00:2::").As16()}
+	if _, ok := f.esPeers[peer]; !ok || dfAddr(f, testESI) != "fd00:2::" {
+		t.Fatalf("RT4 of an attached segment refused at the table limit: DF %s, member written %v", dfAddr(f, testESI), ok)
+	}
+	if len(f.esPeers) != 1 {
+		t.Fatalf("members of segments this PE does not attach written: %d entries", len(f.esPeers))
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(foreignESI(maxTrackedESIs), "fd00:7::1")})
+	if _, ok := a.evpn.esMembers[foreignESI(maxTrackedESIs)]; ok {
+		t.Fatal("a segment this PE does not attach was tracked past the table limit")
+	}
+	// The path limit of the table does not hold it either. Only the ledger
+	// is filled, as in TestEVPNMembershipPathLimit.
+	filler := esPeerKey{esi: foreignESI(0), source: netip.MustParseAddr("fd00:7::1").As16()}
+	for i := 0; len(a.evpn.esPaths) < maxESPaths; i++ {
+		a.evpn.esPaths[esRouteKey(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(foreignESI(0), "fd00:7::1"),
+			Source: bgp.PathSource{PathID: uint32(i + 1)}})] = filler
+		a.evpn.esRefs[filler]++
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:1::")})
+	if dfAddr(f, testESI) != "fd00:1::" {
+		t.Fatalf("RT4 of an attached segment refused at the path limit of the table: DF %s", dfAddr(f, testESI))
+	}
+	// An attached segment is held to its own limits: paths per member.
+	for i := 0; i < maxPathsPerESMember+4; i++ {
+		a.Apply(esPath(fmt.Sprintf("65000:%d", i+10), "192.0.2.9", 1))
+	}
+	if n := a.evpn.esRefs[peer]; n != maxPathsPerESMember {
+		t.Fatalf("member of an attached segment holds %d paths, want %d", n, maxPathsPerESMember)
+	}
+}
+
+// An RT4 refused at the table limit before its segment is attached is not
+// kept: attaching the segment asks for an EVPN replay, which takes it in. The
+// replay is handed over when the capacity retry is installed later.
+func TestEVPNMembershipRefusedRT4TakenInAtAttach(t *testing.T) {
+	a, f := evpnApplier(t)
+	fillForeignSegments(a)
+	ev := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2::")}
+	a.Apply(ev)
+	if _, ok := a.evpn.esMembers[testESI]; ok {
+		t.Fatal("precondition: RT4 of a segment not attached taken past the table limit")
+	}
+	seedLocalEsi(f, testESI, "fd00:3::")
+	a.ReelectDF(testESI)
+	asks := replayAsks(a)
+	if *asks != 1 {
+		t.Fatalf("attach after a refused RT4 asked for %d EVPN replays, want 1", *asks)
+	}
+	replayRT4s(t, a, ev)
+	if dfAddr(f, testESI) != "fd00:2::" || len(f.esPeers) != 1 {
+		t.Fatalf("replay did not take the refused RT4 in: DF %s, esi_peer_map %v", dfAddr(f, testESI), f.esPeers)
+	}
+	// Nothing refused since: attaching another segment asks for nothing.
+	seedLocalEsi(f, foreignESI(0), "fd00:3::")
+	a.ReelectDF(foreignESI(0))
+	if *asks != 1 {
+		t.Fatalf("attach with nothing refused asked for a replay (%d)", *asks)
+	}
+}
+
+// A segment with the most members it may have refuses a new address of one of
+// them while the old one is still held (say until End-of-RIB after a restart).
+// Removing the old one asks for an EVPN replay, which takes the new one in.
+func TestEVPNMembershipMemberCapRetriedWhenRoomReturns(t *testing.T) {
+	a, f := evpnApplier(t)
+	seedLocalEsi(f, testESI, "fd00:ff::1")
+	asks := replayAsks(a)
+	var evs []bgp.RouteEvent
+	for i := 0; i < maxMembersPerESI; i++ {
+		ev := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, fmt.Sprintf("fd00:10::%x", i+1))}
+		a.Apply(ev)
+		evs = append(evs, ev)
+	}
+	moved := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fc00::1")}
+	moved.EVPN.RD = "65000:2" // the new address comes in another NLRI
+	a.Apply(moved)
+	if _, ok := a.evpn.esMembers[testESI]["fc00::1"]; ok || *asks != 0 {
+		t.Fatalf("precondition: new address taken past the member limit (asks %d)", *asks)
+	}
+	old := evs[0]
+	old.IsWithdraw = true
+	a.Apply(old)
+	if *asks != 1 {
+		t.Fatalf("room on the segment asked for %d EVPN replays, want 1", *asks)
+	}
+	replayRT4s(t, a, append(evs[1:], moved)...)
+	peer := esPeerKey{esi: testESI, source: netip.MustParseAddr("fc00::1").As16()}
+	if _, ok := f.esPeers[peer]; !ok || dfAddr(f, testESI) != "fc00::1" {
+		t.Fatalf("replay did not take the new address in: DF %s", dfAddr(f, testESI))
+	}
+}
+
+// A refusal on an attached segment outlives detaching it: room that comes back
+// while it is detached asks for nothing, and attaching it again asks for the
+// replay.
+func TestEVPNMembershipRefusalSurvivesDetach(t *testing.T) {
+	a, f := evpnApplier(t)
+	seedLocalEsi(f, testESI, "fd00:ff::1")
+	asks := replayAsks(a)
+	var evs []bgp.RouteEvent
+	for i := 0; i < maxMembersPerESI; i++ {
+		ev := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, fmt.Sprintf("fd00:10::%x", i+1))}
+		a.Apply(ev)
+		evs = append(evs, ev)
+	}
+	moved := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fc00::1")}
+	moved.EVPN.RD = "65000:2"
+	a.Apply(moved)
+	delete(f.esis, testESI)
+	a.ReelectDF(testESI)
+	old := evs[0]
+	old.IsWithdraw = true
+	a.Apply(old)
+	if *asks != 0 {
+		t.Fatalf("room on a detached segment asked for %d replays", *asks)
+	}
+	seedLocalEsi(f, testESI, "fd00:ff::1")
+	a.ReelectDF(testESI)
+	if *asks != 1 {
+		t.Fatalf("attaching after a refusal asked for %d EVPN replays, want 1", *asks)
+	}
+	replayRT4s(t, a, append(evs[1:], moved)...)
+	if dfAddr(f, testESI) != "fc00::1" {
+		t.Fatalf("replay did not take the refused address in: DF %s", dfAddr(f, testESI))
+	}
+}
+
+// A segment taken in past the table limits because it was attached is
+// forgotten when it is detached while the table is over them, so attaching
+// and detaching segments cannot grow the table without bound. Attaching it
+// again asks for the replay that takes it back in.
+func TestEVPNMembershipDetachOverLimitForgets(t *testing.T) {
+	a, f := evpnApplier(t)
+	fillForeignSegments(a)
+	seedLocalEsi(f, testESI, "fd00:3::")
+	ev := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2::")}
+	a.Apply(ev)
+	if len(a.evpn.esMembers) != maxTrackedESIs+1 {
+		t.Fatalf("precondition: %d segments tracked", len(a.evpn.esMembers))
+	}
+	asks := replayAsks(a)
+	delete(f.esis, testESI)
+	a.ReelectDF(testESI)
+	if _, ok := a.evpn.esMembers[testESI]; ok || len(a.evpn.esMembers) != maxTrackedESIs || len(f.esPeers) != 0 {
+		t.Fatalf("detached segment kept past the table limit: %d tracked, %d written", len(a.evpn.esMembers), len(f.esPeers))
+	}
+	seedLocalEsi(f, testESI, "fd00:3::")
+	a.ReelectDF(testESI)
+	if *asks != 1 {
+		t.Fatalf("attaching again asked for %d EVPN replays, want 1", *asks)
+	}
+	replayRT4s(t, a, ev)
+	if dfAddr(f, testESI) != "fd00:2::" {
+		t.Fatalf("replay did not take the segment back in: DF %s", dfAddr(f, testESI))
+	}
+}
+
+// A read of esi_map that fails keeps what was read before. The next RT4 of the
+// segment, a duplicate included as a replay delivers it, reads again, so the
+// attachment and esi_peer_map come back in line.
+func TestEVPNMembershipFailedAttachmentReadRecovers(t *testing.T) {
+	a, f := evpnApplier(t)
+	ev := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2::")}
+	a.Apply(ev)
+	seedLocalEsi(f, testESI, "fd00:3::")
+	f.esiGetErr = errors.New("transient")
+	a.ReelectDF(testESI)
+	f.esiGetErr = nil
+	if len(f.esPeers) != 0 {
+		t.Fatal("precondition: members written without reading the attachment")
+	}
+	replayRT4s(t, a, ev)
+	if len(f.esPeers) != 1 || dfAddr(f, testESI) != "fd00:2::" {
+		t.Fatalf("replay after a failed read: esi_peer_map %v, DF %s", f.esPeers, dfAddr(f, testESI))
+	}
+	// A failed read on an attached segment keeps its members.
+	f.esiGetErr = errors.New("transient")
+	a.ReelectDF(testESI)
+	f.esiGetErr = nil
+	if len(f.esPeers) != 1 {
+		t.Fatal("a failed read took the members of an attached segment out")
+	}
+}
+
+// An RT4 refused before its segment was attached is owed a replay by the first
+// read that sees the segment attached: here not es create's, which failed,
+// but that of the next RT4 of the segment.
+func TestEVPNMembershipRefusedRT4ReplayedAfterFailedAttachRead(t *testing.T) {
+	a, f := evpnApplier(t)
+	fillForeignSegments(a)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2::")})
+	asks := replayAsks(a)
+	seedLocalEsi(f, testESI, "fd00:3::")
+	f.esiGetErr = errors.New("transient")
+	a.ReelectDF(testESI)
+	f.esiGetErr = nil
+	if *asks != 0 {
+		t.Fatalf("precondition: a failed read asked for %d replays", *asks)
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:4::")})
+	if *asks != 1 {
+		t.Fatalf("the first read that saw the segment attached asked for %d EVPN replays, want 1", *asks)
+	}
+}
+
+// SyncESAttachment follows esi_map like ReelectDF but elects nothing, so a DF
+// the operator set is left as it is.
+//
+// Nor does it ask for a replay, which would elect, unless the segment is newly
+// attached: an RT4 of another segment refused at the table limit does not
+// make a failed write of an attached segment replay the routes.
+func TestEVPNMembershipSyncAttachmentDoesNotElect(t *testing.T) {
+	a, f := evpnApplier(t)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2::")})
+	seedLocalEsi(f, testESI, "fd00:3::")
+	f.esis[testESI].DfPeSrcAddr = netip.MustParseAddr("fd00:9::").As16()
+	a.SyncESAttachment(testESI)
+	if len(f.esPeers) != 1 || dfAddr(f, testESI) != "fd00:9::" {
+		t.Fatalf("SyncESAttachment: esi_peer_map %v, DF %s (want the operator's fd00:9::)", f.esPeers, dfAddr(f, testESI))
+	}
+	fillForeignSegments(a)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(foreignESI(maxTrackedESIs), "fd00:7::1")})
+	asks := replayAsks(a)
+	a.SyncESAttachment(testESI)
+	if *asks != 0 || dfAddr(f, testESI) != "fd00:9::" {
+		t.Fatalf("SyncESAttachment of an attached segment asked for %d replays, DF %s", *asks, dfAddr(f, testESI))
 	}
 }
