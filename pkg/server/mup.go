@@ -503,8 +503,6 @@ func (s *MupServer) deleteOneLocked(ctx context.Context, b *routeBatch, r *v1.Bg
 	return nil
 }
 
-// removePersistedLocked removes the route of key and its unrestored records
-// from memory for the batch b, and returns what it removed.
 // hasMUPRouteAnywhere reports whether this service or BgpRouteService holds
 // a route under key, restored or not.
 func (s *MupServer) hasMUPRouteAnywhere(key mupLocalKey) bool {
@@ -539,6 +537,8 @@ func t2stOtherTEIDLen(r *v1.BgpMupRoute, mr bgp.MUPRoute, stored func(mupLocalKe
 	return nil
 }
 
+// removePersistedLocked removes the route of key and its unrestored records
+// from memory for the batch b, and returns what it removed.
 func (s *MupServer) removePersistedLocked(b *routeBatch, key mupLocalKey) (bgp.MUPRoute, bool, []netresource.ManagedMupRoute) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
