@@ -36,6 +36,8 @@ XDP plugins and WASM control-plane plugins add processing without rebuilding `vi
 - [Persistence and restart behavior](../design/en/persistence.md)
 - [Runtime device attach](../design/en/device_attach.md)
 - [API call sequences](../design/en/api_sequence.md)
+- [Example: graceful restart](../../examples/graceful-restart/README.md)
+- [Example: runtime device attach](../../examples/device-attach/README.md)
 
 ### BGP and VPNs
 
@@ -55,6 +57,7 @@ XDP plugins and WASM control-plane plugins add processing without rebuilding `vi
 
 - [CNI plugin](../design/en/cni.md)
 - [CNI plugin, L3 mode](../../examples/cni-l3/README.md)
+- [CNI plugin, L2 mode](../../examples/cni-l2/README.md)
 - [Using the interop labs](../../examples/interop-clab/README.md)
 - [Two-site SRv6 L3VPN (Vinbero ⇄ FRR)](../../examples/interop-clab/scenarios/l3vpn-2site/README.md)
 
