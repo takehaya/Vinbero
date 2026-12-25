@@ -343,7 +343,6 @@ func TestReconcileWarnsAmbiguousMACOnceAndKeepsCoalescedMAC(t *testing.T) {
 	want := []string{
 		"ambiguous MAC: 02:00:00:00:00:01",
 		"ambiguous remote peer: 2001:db8::2",
-		"ambiguous remote peer: 2001:db8::2",
 		fmt.Sprintf("revision %d observe_only=false static_macs=1", set.Revision),
 	}
 	if !reflect.DeepEqual(logs.entries, want) {
@@ -420,5 +419,56 @@ func TestReconcileApplyFailureRetriesWithLogs(t *testing.T) {
 	c.Tick(3)
 	if len(r.sets) != count {
 		t.Fatal("retried a handled revision")
+	}
+}
+
+// A PE that changes its End.DT2U SID re-sends its RT2s one by one. Until the
+// last one arrives its MACs keep the static entries with the segments last
+// handed over; the re-sent MACs come in with the new SID once all agree. A
+// MAC that later returns to an old SID is the one left out.
+func TestSIDChangeKeepsThePeersMACsUntilTheRemoteAgrees(t *testing.T) {
+	r := &recorder{}
+	c := newController(t, r)
+	macs := []string{"02:00:00:00:00:01", "02:00:00:00:00:02", "02:00:00:00:00:03", "02:00:00:00:00:04"}
+	resend := func(sid string, which ...int) {
+		events := make([]cplane.Event, 0, len(which))
+		for _, i := range which {
+			events = append(events, fixtureMAC(t, false, uint32(10+i), "2001:db8::1", sid, 0, macs[i]))
+		}
+		c.Update(events)
+	}
+	segments := func(set cplane.Composition) map[string]string {
+		got := map[string]string{}
+		for _, entry := range set.EVPN {
+			got[entry.MAC] = entry.Segments[0]
+		}
+		return got
+	}
+	imet := fixture(t, true, 8, "2001:db8::1", "fd00:3::1", 0)
+	c.Update(replay(imet,
+		fixtureMAC(t, false, 10, "2001:db8::1", "fd00:2::1", 0, macs[0]),
+		fixtureMAC(t, false, 11, "2001:db8::1", "fd00:2::1", 0, macs[1]),
+		fixtureMAC(t, false, 12, "2001:db8::1", "fd00:2::1", 0, macs[2]),
+		fixtureMAC(t, false, 13, "2001:db8::1", "fd00:2::1", 0, macs[3]),
+	))
+	latest(t, r, 4)
+	resend("fd00:2::9", 0)
+	if got := segments(latest(t, r, 3)); got[macs[0]] != "" || got[macs[3]] != "fd00:2::1" {
+		t.Fatalf("after the first re-sent RT2: %v, want the other three MACs on the old SID", got)
+	}
+	resend("fd00:2::9", 1, 2)
+	if got := segments(latest(t, r, 1)); got[macs[3]] != "fd00:2::1" {
+		t.Fatalf("after three re-sent RT2s: %v, want the last MAC on the old SID", got)
+	}
+	resend("fd00:2::9", 3)
+	got := segments(latest(t, r, 4))
+	for _, mac := range macs {
+		if got[mac] != "fd00:2::9" {
+			t.Fatalf("after every RT2 was re-sent: %v, want all four on the new SID", got)
+		}
+	}
+	resend("fd00:2::1", 0)
+	if got := segments(latest(t, r, 3)); got[macs[0]] != "" || got[macs[1]] != "fd00:2::9" {
+		t.Fatalf("a MAC back on the old SID: %v, want it alone left out", got)
 	}
 }
