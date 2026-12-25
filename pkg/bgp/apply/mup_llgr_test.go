@@ -181,3 +181,37 @@ func TestApplyMUP_T1ST_GTP4AnchorAfterABindingChangeLeavesOnlyAStalePath(t *test
 		t.Fatalf("src = %v, want the fresh 172.16.0.2 once 172.16.0.1 has only its stale path", got)
 	}
 }
+
+// A stale session keeps the entry while the fresh session that would take
+// it has no source to write it with: the key is not left without an entry.
+func TestApplyMUP_StaleSessionKeepsTheEntryWhileTheFreshOneCannotWrite(t *testing.T) {
+	for _, uplink := range []bool{false, true} {
+		dp := newMUPOwnedUplinkFake()
+		lm := testLocatorManager(t)
+		a := NewApplier(dp, lm, vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+		a.SetTrackedRetry(func() {})
+		ev := func(rd string) bgp.RouteEvent {
+			if uplink {
+				return dupT2ST(rd, false)
+			}
+			return dupT1ST(rd, 0x100, false)
+		}
+		owner := func() bpf.OwnerTag {
+			if uplink {
+				return dp.uplinkOwner("192.0.2.100", 0x100, 32)
+			}
+			o, _ := downlinkTEID(t, dp.fakeHeadend)
+			return o
+		}
+		a.Apply(ev("65100:1"))
+		if err := lm.Delete("LOC1", true); err != nil {
+			t.Fatalf("delete locator: %v", err)
+		}
+		a.Apply(stale(ev("65100:1")))
+		a.Apply(ev("65100:2"))
+		_ = a.ReconcileTracked()
+		if got := owner(); got != bpf.OwnerBGPMUP(65000, "65100:1") {
+			t.Errorf("uplink=%v: entry owner %q while the fresh session has no source locator, want the stale 65100:1 to keep it", uplink, got)
+		}
+	}
+}

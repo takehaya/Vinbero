@@ -114,3 +114,39 @@ func TestMUPGR_TakenOverEntryGoesWithItsSession(t *testing.T) {
 		t.Fatalf("ReconcileTracked: %v", err)
 	}
 }
+
+// An uplink that took over the earlier run's entry and then moves to another
+// VRF removes that entry and writes its own there.
+func TestMUPGR_TakenOverUplinkMovesVRF(t *testing.T) {
+	const asn = 65000
+	owner := bpf.OwnerBGPMUP(asn, "65000:100")
+	earlier, _ := buildHeadendEntryFrom(netip.MustParseAddr("fd00:1:1::").As16(), "fd00:2:2:a::", false)
+	gateEntry := &bpf.HeadendEntry{Mode: uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID)}
+	vm := vrfbgp.NewManager()
+	rebindMUP(t, vm, map[string][]string{"vrf-a": {"100:1"}, "vrf-b": {"100:2"}})
+	vrfA, _ := vm.VRF().IDForName("vrf-a")
+	vrfB, _ := vm.VRF().IDForName("vrf-b")
+	dp := newMUPGRFake()
+	_ = dp.CreateHeadendV4In(vrfA, "192.0.2.10/32", gateEntry, bpf.OwnerBGPMUPGate(asn))
+	_ = dp.CreateMupUplinkV4Owned(vrfA, "192.0.2.10", 0x10, 32, earlier, owner)
+	a := NewApplier(dp, testLocatorManager(t), vm, &fakeFib{}, "LOC1", asn, zap.NewNop(), WithGracefulRestart())
+	a.SetTrackedRetry(func() {})
+	dp.createErr = errors.New("transient")
+	a.Apply(withRTs(bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+		Type: bgp.MUPRouteTypeT2ST, RD: "65000:100", Endpoint: "192.0.2.10",
+		TEID: 0x10, TEIDLen: 32, SRv6SID: "fd00:2:2:c::",
+	}}, "100:1", "100:2"))
+	_, _ = a.SweepRetained()
+	if dp.mupUplink[mupUplinkKey{vrfA, "192.0.2.10", 0x10, 32}] != earlier {
+		t.Fatal("the sweep removed the earlier uplink of a session delivered again")
+	}
+	dp.createErr = nil
+	rebindMUP(t, vm, map[string][]string{"vrf-a": {"100:9"}, "vrf-b": {"100:2"}})
+	a.ReconcileMUPUplinkInstances()
+	if dp.mupUplink[mupUplinkKey{vrfA, "192.0.2.10", 0x10, 32}] != nil {
+		t.Error("the earlier uplink stayed in the VRF its session left")
+	}
+	if e := dp.mupUplink[mupUplinkKey{vrfB, "192.0.2.10", 0x10, 32}]; e == nil || netip.AddrFrom16(e.DstAddr) != netip.MustParseAddr("fd00:2:2:c::") {
+		t.Error("the session did not write its uplink in the VRF it moved to")
+	}
+}

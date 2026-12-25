@@ -1272,6 +1272,16 @@ func (a *Applier) rekeyMUPT2ST(st *mupSessionState, inst uint32) bool {
 			zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Uint32("vrf_id", inst))
 		return true
 	}
+	if st.installedSID == mupEarlierRunSID {
+		// The earlier run's entry the session took over carries an SID it
+		// does not know, so it cannot be moved: it goes, and the session
+		// writes its own in the new instance.
+		if !a.uninstallMUPT2ST(st) {
+			return false
+		}
+		st.instance = inst
+		return true
+	}
 	// The entry moves as it is written; a new source is the reconcile's job.
 	entry, err := buildHeadendEntryFrom(st.installedSrc, st.installedSID, false)
 	if err != nil {

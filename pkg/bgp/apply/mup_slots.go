@@ -311,17 +311,19 @@ func compareMUPSessions(x, y *mupSessionState, rdX, rdY string) int {
 // with a session that is not stale: the entry goes to the fresh one, as
 // RFC 9494 §4.4 makes a stale route least preferred. Otherwise the session
 // that holds an entry keeps it. mupT1STYields and mupT2STYields return the
-// owner of a fresh session of the group that would write the entry the
-// stale session st wants (the same VRF, and an SID that resolves), if any.
-// The group is the sessions of the same data-plane key under other RDs,
-// so this does not grow with the table.
+// owner of the first fresh session of the group, in group order, that would
+// write the entry the stale session st wants: the same VRF, an SID that
+// resolves, and a source to write it with. A fresh session that could not
+// write it would leave the key without an entry. The group is the sessions
+// of the same data-plane key under other RDs, so this does not grow with
+// the table.
 func (a *Applier) mupT1STYields(key mupT1STKey, st *mupSessionState, vrfID uint32) (bpf.OwnerTag, bool) {
 	if !st.llgrStale {
 		return "", false
 	}
-	for k := range st.t1stPeers {
+	for _, k := range a.mupT1STGroupKeys(mupT1STGroupOf(key)) {
 		p := a.mupT1ST[k]
-		if k == key || p == nil || p.llgrStale {
+		if k == key || p.llgrStale {
 			continue
 		}
 		inst, _ := a.mupVRFForRoute(p.fam, &p.route)
@@ -329,7 +331,10 @@ func (a *Applier) mupT1STYields(key mupT1STKey, st *mupSessionState, vrfID uint3
 			continue
 		}
 		ep, _ := netip.ParseAddr(p.route.Endpoint)
-		if base, layout := a.resolveInterworkSID(p, ep); base != "" && layout.err == nil {
+		if base, layout := a.resolveInterworkSID(p, ep); base == "" || layout.err != nil {
+			continue
+		}
+		if _, embedded := a.mupGTP4DownlinkSrc(&p.route, ep); embedded || a.mupHasEncapSource() {
 			return a.mupSessionOwner(p), true
 		}
 	}
@@ -337,12 +342,12 @@ func (a *Applier) mupT1STYields(key mupT1STKey, st *mupSessionState, vrfID uint3
 }
 
 func (a *Applier) mupT2STYields(key mupT2STKey, st *mupSessionState) (bpf.OwnerTag, bool) {
-	if !st.llgrStale {
+	if !st.llgrStale || !a.mupHasEncapSource() {
 		return "", false
 	}
-	for k := range st.t2stPeers {
+	for _, k := range a.mupT2STGroupKeys(mupFTEIDOf(key)) {
 		p := a.mupT2ST[k]
-		if k == key || p == nil || p.withdrawn || p.llgrStale {
+		if k == key || p.withdrawn || p.llgrStale {
 			continue
 		}
 		if inst, accepted := a.mupVRFForRoute(p.fam, &p.route); !accepted || inst != st.instance {
@@ -353,6 +358,13 @@ func (a *Applier) mupT2STYields(key mupT2STKey, st *mupSessionState) (bpf.OwnerT
 		}
 	}
 	return "", false
+}
+
+// mupHasEncapSource reports whether a session that has not been written
+// yet has an outer source to write with (mupEncapSource).
+func (a *Applier) mupHasEncapSource() bool {
+	_, err := a.encapSource()
+	return err == nil
 }
 
 // mupT1STGroupKeys returns the sessions of one downlink group in the order
