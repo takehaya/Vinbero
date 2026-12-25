@@ -517,7 +517,8 @@ func (s *Session) reconcileListedPeerGroupMembersLocked(
 ) error {
 	var errs []error
 	for _, p := range members {
-		addr := canonicalPeerAddr(resolvedAPIPeerAddr(p))
+		liveAddr := resolvedAPIPeerAddr(p)
+		addr := canonicalPeerAddr(liveAddr)
 		if addr == "" {
 			continue
 		}
@@ -525,7 +526,7 @@ func (s *Session) reconcileListedPeerGroupMembersLocked(
 		if merr == nil {
 			continue
 		}
-		if s.peerLeftGoBGP(ctx, srv, addr) {
+		if s.peerLeftGoBGP(ctx, srv, liveAddr) {
 			s.logger.Debug("peer group member left GoBGP during the update",
 				zap.String("peer_group", pg.Name), zap.String("peer", addr), zap.Error(merr))
 			continue
@@ -561,11 +562,17 @@ func (s *Session) reconcilePeerGroupMemberLocked(
 	return errors.Join(errs...)
 }
 
-// peerLeftGoBGP reports whether no peer with key addr is in GoBGP now. A
-// failed lookup counts as present, so its caller keeps the error it had.
-func (s *Session) peerLeftGoBGP(ctx context.Context, srv *gobgpsrv.BgpServer, addr string) bool {
-	live, err := s.lookupAPIPeer(context.WithoutCancel(ctx), srv, addr)
-	return err == nil && live == nil
+// peerLeftGoBGP reports whether no peer at liveAddr, the address as GoBGP
+// reported it, is in GoBGP now. It asks for that address alone: unlike
+// resolveLivePeer it never lists every peer, so many members leaving at once
+// cost no more than one lookup each. A failed lookup counts as present, so
+// its caller keeps the error it had.
+func (s *Session) peerLeftGoBGP(ctx context.Context, srv *gobgpsrv.BgpServer, liveAddr string) bool {
+	found := false
+	err := srv.ListPeer(context.WithoutCancel(ctx), &gobgpapi.ListPeerRequest{Address: liveAddr}, func(*gobgpapi.Peer) {
+		found = true
+	})
+	return err == nil && !found
 }
 
 func (s *Session) applyEffectiveMemberPolicyLocked(
@@ -1273,7 +1280,7 @@ func (s *Session) reapplyDynamicPeerPolicy(ctx context.Context, srv *gobgpsrv.Bg
 	applied := false
 	for _, dir := range [...]bgp.PolicyDirection{bgp.PolicyDirectionImport, bgp.PolicyDirectionExport} {
 		if err := s.applyEffectiveMemberPolicyLocked(ctx, srv, pg, resolvedCanon, dir); err != nil {
-			if s.peerLeftGoBGP(ctx, srv, resolvedCanon) {
+			if s.peerLeftGoBGP(ctx, srv, resolved) {
 				// Queued again when it connects again.
 				return
 			}
@@ -1290,7 +1297,7 @@ func (s *Session) reapplyDynamicPeerPolicy(ctx context.Context, srv *gobgpsrv.Bg
 		Address:   resolved,
 		Soft:      true,
 		Direction: gobgpapi.ResetPeerRequest_DIRECTION_BOTH,
-	}); err != nil && !s.peerLeftGoBGP(ctx, srv, resolvedCanon) {
+	}); err != nil && !s.peerLeftGoBGP(ctx, srv, resolved) {
 		s.logger.Warn("failed to soft-reset dynamic neighbor after policy reapply",
 			zap.String("peer", resolvedCanon), zap.Error(err))
 	}
