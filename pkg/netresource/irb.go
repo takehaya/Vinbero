@@ -51,6 +51,10 @@ func parseIRBNetlinkParams(anycastMAC, anycastIPv4, anycastIPv6 string) (irbNetl
 // Anycast MAC (locking BR_SET_MAC_ADDR), enslaves the bridge to l3VRFName, brings
 // it up before configuring Anycast IPv4/IPv6 addresses (IFA_F_NODAD on IPv6),
 // disables ICMP redirects best-effort, and persists the ManagedIRB record.
+// When the record cannot be written, the bridge and the record in memory are
+// put back as they were before the call, and the error says so: a record that
+// stayed in memory would be written by the next save and attached at the next
+// start, although the attach was reported as failed.
 func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode string, arpNdSuppression bool) error {
 	params, err := parseIRBNetlinkParams(anycastMAC, anycastIPv4, anycastIPv6)
 	if err != nil {
@@ -67,7 +71,8 @@ func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycas
 		origMAC = brLink.Attrs().HardwareAddr.String()
 	}
 
-	if err := m.applyIRBNetlink(brLink, vrfLink, params, had, tracked.AnycastIPv4, tracked.AnycastIPv6); err != nil {
+	undo, err := m.applyIRBNetlink(brLink, vrfLink, params, had, tracked.AnycastIPv4, tracked.AnycastIPv6)
+	if err != nil {
 		return err
 	}
 
@@ -82,9 +87,9 @@ func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycas
 		ArpNdSuppression: arpNdSuppression,
 		OriginalMAC:      origMAC,
 	}
-	g := m.upsertIRBInState(rec)
-	if err := m.waitDurable(g); err != nil {
-		return fmt.Errorf("persist state after configuring IRB on bridge %s: %w", bridgeName, err)
+	if err := m.saveSwapped(swapIRB(bridgeName, &rec), "IRB on bridge "+bridgeName); err != nil {
+		undo()
+		return fmt.Errorf("%w (bridge %s is back as it was before the IRB attach; retry it)", err, bridgeName)
 	}
 	m.logger.Info("Configured IRB on bridge",
 		zap.String("bridge", bridgeName),
@@ -95,18 +100,26 @@ func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycas
 
 // TeardownIRB removes managed Anycast IPv4/IPv6 addresses, unenslaves bridgeName
 // from its VRF master, restores the saved original MAC when present, and deletes
-// the ManagedIRB state record.
+// the ManagedIRB state record. When the deletion cannot be written, the record
+// stays and the IRB is put back on the bridge, so the kernel, memory and the
+// file keep agreeing.
 func (m *ResourceManager) TeardownIRB(bridgeName string) error {
 	tracked, had := m.GetIRBByBridge(bridgeName)
 	if !had {
 		return nil
 	}
-	if err := m.teardownIRBNetlink(tracked); err != nil {
+	changed, err := m.teardownIRBNetlink(tracked)
+	if err != nil {
 		return err
 	}
-	g := m.deleteIRBFromState(bridgeName)
-	if err := m.waitDurable(g); err != nil {
-		return fmt.Errorf("persist state after tearing down IRB on bridge %s: %w", bridgeName, err)
+	if err := m.saveSwapped(swapIRB(bridgeName, nil), "IRB on bridge "+bridgeName); err != nil {
+		if !changed {
+			return err
+		}
+		if _, rerr := m.applyIRBRecord(&tracked); rerr != nil {
+			return fmt.Errorf("%w; putting the IRB back on bridge %s failed too: %v", err, bridgeName, rerr)
+		}
+		return fmt.Errorf("%w (the IRB is back on bridge %s; retry the detach)", err, bridgeName)
 	}
 	m.logger.Info("Tore down IRB on bridge", zap.String("bridge", bridgeName))
 	return nil
@@ -134,18 +147,25 @@ func (m *ResourceManager) GetIRBByBridge(bridgeName string) (ManagedIRB, bool) {
 }
 
 func (m *ResourceManager) reconcileIRBLocked(irb *ManagedIRB) error {
+	_, err := m.applyIRBRecord(irb)
+	return err
+}
+
+// applyIRBRecord puts a recorded IRB on its bridge and returns the undo of
+// what it changed. It fills in the original MAC when the record has none.
+func (m *ResourceManager) applyIRBRecord(irb *ManagedIRB) (func(), error) {
 	params, err := parseIRBNetlinkParams(irb.AnycastMAC, irb.AnycastIPv4, irb.AnycastIPv6)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	brLink, vrfLink, err := lookupIRBLinks(irb.BridgeName, irb.L3VRF)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if irb.OriginalMAC == "" && len(brLink.Attrs().HardwareAddr) == 6 {
 		irb.OriginalMAC = brLink.Attrs().HardwareAddr.String()
 	}
-	return m.applyIRBNetlink(brLink, vrfLink, params, true, "", "")
+	return m.applyIRBNetlink(brLink, vrfLink, params, true, irb.AnycastIPv4, irb.AnycastIPv6)
 }
 
 func lookupIRBLinks(bridgeName, l3VRFName string) (netlink.Link, netlink.Link, error) {
@@ -171,12 +191,12 @@ func (m *ResourceManager) applyIRBNetlink(
 	params irbNetlinkParams,
 	alreadyTracked bool,
 	prevIPv4, prevIPv6 string,
-) error {
+) (undo func(), err error) {
 	bridgeName := brLink.Attrs().Name
 	vrfIdx := vrfLink.Attrs().Index
 	prevMaster := brLink.Attrs().MasterIndex
 	if !alreadyTracked && prevMaster != 0 && prevMaster != vrfIdx {
-		return fmt.Errorf("bridge %s is already enslaved to master ifindex %d", bridgeName, prevMaster)
+		return nil, fmt.Errorf("bridge %s is already enslaved to master ifindex %d", bridgeName, prevMaster)
 	}
 
 	prevMAC := append(net.HardwareAddr(nil), brLink.Attrs().HardwareAddr...)
@@ -195,7 +215,7 @@ func (m *ResourceManager) applyIRBNetlink(
 	// it from an earlier set, which locked it.
 	if !slices.Equal(prevMAC, params.mac) {
 		if err := netlink.LinkSetHardwareAddr(brLink, params.mac); err != nil {
-			return fmt.Errorf("set hardware addr on bridge %s: %w", bridgeName, err)
+			return nil, fmt.Errorf("set hardware addr on bridge %s: %w", bridgeName, err)
 		}
 		if len(prevMAC) == 6 {
 			rollbackSteps = append(rollbackSteps, func() { _ = netlink.LinkSetHardwareAddr(brLink, prevMAC) })
@@ -207,23 +227,23 @@ func (m *ResourceManager) applyIRBNetlink(
 	masterUndo, err := enslaveBridgeToVRF(brLink, vrfLink, prevMaster)
 	if err != nil {
 		rollback()
-		return err
+		return nil, err
 	}
 	if masterUndo != nil {
 		rollbackSteps = append(rollbackSteps, masterUndo)
 	}
 	if err := netlink.LinkSetUp(brLink); err != nil {
 		rollback()
-		return fmt.Errorf("set bridge %s up: %w", bridgeName, err)
+		return nil, fmt.Errorf("set bridge %s up: %w", bridgeName, err)
 	}
 
 	m.disableBridgeRedirects(bridgeName)
 
 	if err := replaceIRBAddrs(brLink, params, prevIPv4, prevIPv6, &rollbackSteps); err != nil {
 		rollback()
-		return err
+		return nil, err
 	}
-	return nil
+	return rollback, nil
 }
 
 func enslaveBridgeToVRF(brLink, vrfLink netlink.Link, prevMaster int) (func(), error) {
@@ -321,43 +341,45 @@ func parseAnycastAddr(cidr string) (*netlink.Addr, error) {
 	return addr, nil
 }
 
-func (m *ResourceManager) teardownIRBNetlink(tracked ManagedIRB) error {
+// teardownIRBNetlink takes the IRB off its bridge and reports whether it
+// changed the bridge: one already gone, or of another kind, is left alone.
+func (m *ResourceManager) teardownIRBNetlink(tracked ManagedIRB) (changed bool, err error) {
 	brLink, err := netlink.LinkByName(tracked.BridgeName)
 	switch {
 	case errors.As(err, &netlink.LinkNotFoundError{}):
 		m.logger.Warn("IRB bridge already absent; removing state entry only", zap.String("bridge", tracked.BridgeName))
-		return nil
+		return false, nil
 	case err != nil:
-		return fmt.Errorf("bridge %s lookup: %w", tracked.BridgeName, err)
+		return false, fmt.Errorf("bridge %s lookup: %w", tracked.BridgeName, err)
 	}
 	if _, ok := brLink.(*netlink.Bridge); !ok {
 		m.logger.Warn("link with IRB bridge name is not a bridge; removing state entry only",
 			zap.String("bridge", tracked.BridgeName), zap.String("type", brLink.Type()))
-		return nil
+		return false, nil
 	}
 	if tracked.AnycastIPv4 != "" {
 		if err := delAddrCIDR(brLink, tracked.AnycastIPv4); err != nil {
-			return fmt.Errorf("delete anycast_ipv4 %s from %s: %w", tracked.AnycastIPv4, tracked.BridgeName, err)
+			return false, fmt.Errorf("delete anycast_ipv4 %s from %s: %w", tracked.AnycastIPv4, tracked.BridgeName, err)
 		}
 	}
 	if tracked.AnycastIPv6 != "" {
 		if err := delAddrCIDR(brLink, tracked.AnycastIPv6); err != nil {
-			return fmt.Errorf("delete anycast_ipv6 %s from %s: %w", tracked.AnycastIPv6, tracked.BridgeName, err)
+			return false, fmt.Errorf("delete anycast_ipv6 %s from %s: %w", tracked.AnycastIPv6, tracked.BridgeName, err)
 		}
 	}
 	if brLink.Attrs().MasterIndex != 0 {
 		if err := netlink.LinkSetNoMaster(brLink); err != nil {
-			return fmt.Errorf("unenslave bridge %s: %w", tracked.BridgeName, err)
+			return false, fmt.Errorf("unenslave bridge %s: %w", tracked.BridgeName, err)
 		}
 	}
 	if tracked.OriginalMAC != "" {
 		if origHW, err := net.ParseMAC(tracked.OriginalMAC); err == nil && len(origHW) == 6 {
 			if err := netlink.LinkSetHardwareAddr(brLink, origHW); err != nil {
-				return fmt.Errorf("restore MAC on bridge %s: %w", tracked.BridgeName, err)
+				return false, fmt.Errorf("restore MAC on bridge %s: %w", tracked.BridgeName, err)
 			}
 		}
 	}
-	return nil
+	return true, nil
 }
 
 func (m *ResourceManager) disableBridgeRedirects(bridgeName string) {
@@ -389,28 +411,27 @@ func delAddrCIDR(link netlink.Link, cidr string) error {
 	return nil
 }
 
-func (m *ResourceManager) upsertIRBInState(rec ManagedIRB) uint64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	for i := range m.state.IRBs {
-		if m.state.IRBs[i].BridgeName == rec.BridgeName {
-			m.state.IRBs[i] = rec
-			return m.stageLocked()
+// swapIRB is the saveSwapped swap that sets the record of bridgeName to rec,
+// or deletes it when rec is nil. The new list is a copy: the undo gives the
+// state the previous one back unchanged.
+func swapIRB(bridgeName string, rec *ManagedIRB) func(*ManagedState) (func(), bool) {
+	return func(s *ManagedState) (func(), bool) {
+		prev := s.IRBs
+		idx := slices.IndexFunc(prev, func(irb ManagedIRB) bool { return irb.BridgeName == bridgeName })
+		next := slices.Clone(prev)
+		switch {
+		case rec == nil && idx < 0:
+			return func() {}, false
+		case rec == nil:
+			next = slices.Delete(next, idx, idx+1)
+		case idx >= 0 && prev[idx] == *rec:
+			return func() {}, false
+		case idx >= 0:
+			next[idx] = *rec
+		default:
+			next = append(next, *rec)
 		}
+		s.IRBs = next
+		return func() { s.IRBs = prev }, true
 	}
-	m.state.IRBs = append(m.state.IRBs, rec)
-	return m.stageLocked()
-}
-
-func (m *ResourceManager) deleteIRBFromState(bridgeName string) uint64 {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	filtered := m.state.IRBs[:0]
-	for _, irb := range m.state.IRBs {
-		if irb.BridgeName != bridgeName {
-			filtered = append(filtered, irb)
-		}
-	}
-	m.state.IRBs = filtered
-	return m.stageLocked()
 }

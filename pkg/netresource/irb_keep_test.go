@@ -1,6 +1,7 @@
 package netresource
 
 import (
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -130,7 +131,6 @@ func hasAddr(addrs []string, want string) bool {
 	return false
 }
 
-
 // A start whose IRB reconcile fails after the IPv4 step (IPv6 is off on the
 // bridge) leaves the anycast IPv4 address the previous run put there.
 func TestIRB_FailedStartKeepsTheAddressThatWasThere(t *testing.T) {
@@ -199,4 +199,106 @@ func TestIRB_FailedChangeRestoresThePriorAddress(t *testing.T) {
 	if !hasAddr(got, "10.10.0.1/24") || hasAddr(got, "10.20.0.1/24") {
 		t.Fatalf("after the failed change: %v, want [10.10.0.1/24]", got)
 	}
+}
+
+// irbOnBridge reports the bridge's master, MAC and non-link-local addresses.
+func irbOnBridge(t *testing.T) (master int, mac string, addrs []string) {
+	t.Helper()
+	br, err := netlink.LinkByName("br100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return br.Attrs().MasterIndex, br.Attrs().HardwareAddr.String(), linkAddrs(t, "br100", netlink.FAMILY_ALL)
+}
+
+// An IRB attach whose record cannot be written leaves the bridge and the
+// record in memory as they were before it, so no later save writes the
+// record of an attach that was reported as failed.
+func TestIRB_FailedWriteUndoesTheAttach(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root (netns)")
+	}
+	withTestNetns(t)
+	m := newTestManager(t)
+	if _, err := m.CreateVrf("tenant-a", 100, nil, nil, false); err != nil {
+		t.Fatalf("CreateVrf: %v", err)
+	}
+	if _, err := m.CreateBridge("br100", 100, nil, "evi-100"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	master, mac, addrs := irbOnBridge(t)
+	fail := true
+	writeHook(t, func([]byte) error {
+		if fail {
+			return errors.New("disk full")
+		}
+		return nil
+	})
+	if err := m.ConfigureIRB("br100", "tenant-a", "02:00:00:00:01:00", "10.10.0.1/24", "2001:db8:10::1/64", "evi-100", "symmetric", false); err == nil {
+		t.Fatal("ConfigureIRB succeeded with the state write failing")
+	}
+	if _, had := m.GetIRBByBridge("br100"); had {
+		t.Fatal("the failed attach left its record in memory")
+	}
+	gotMaster, gotMAC, gotAddrs := irbOnBridge(t)
+	if gotMaster != master || gotMAC != mac || len(gotAddrs) != len(addrs) {
+		t.Fatalf("bridge after the failed attach: master %d MAC %s addresses %v, want %d %s %v",
+			gotMaster, gotMAC, gotAddrs, master, mac, addrs)
+	}
+	fail = false
+	if err := m.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if irbs := newManagerAt(t, m.statePath).ListIRBs(); len(irbs) != 0 {
+		t.Fatalf("the next save wrote the failed attach's record: %+v", irbs)
+	}
+}
+
+// A changed attach whose record cannot be written keeps the previous record
+// and the previous addresses on the bridge.
+func TestIRB_FailedWriteKeepsThePreviousIRB(t *testing.T) {
+	m, _ := irbTestSetup(t)
+	before, _ := m.GetIRBByBridge("br100")
+	writeHook(t, func([]byte) error { return errors.New("disk full") })
+	if err := m.ConfigureIRB("br100", "tenant-a", "02:00:00:00:02:00", "10.20.0.1/24", "2001:db8:20::1/64", "evi-100", "asymmetric", true); err == nil {
+		t.Fatal("ConfigureIRB succeeded with the state write failing")
+	}
+	if after, _ := m.GetIRBByBridge("br100"); after != before {
+		t.Fatalf("record after the failed change: %+v, want %+v", after, before)
+	}
+	_, mac, addrs := irbOnBridge(t)
+	if mac != "02:00:00:00:01:00" || !hasAddr(addrs, "10.10.0.1/24") || !hasAddr(addrs, "2001:db8:10::1/64") ||
+		hasAddr(addrs, "10.20.0.1/24") || hasAddr(addrs, "2001:db8:20::1/64") {
+		t.Fatalf("bridge after the failed change: MAC %s addresses %v", mac, addrs)
+	}
+}
+
+// A detach whose record deletion cannot be written keeps the record and
+// puts the IRB back on the bridge.
+func TestIRB_FailedWriteUndoesTheDetach(t *testing.T) {
+	m, _ := irbTestSetup(t)
+	vrfLink, err := netlink.LinkByName("tenant-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeHook(t, func([]byte) error { return errors.New("disk full") })
+	if err := m.TeardownIRB("br100"); err == nil {
+		t.Fatal("TeardownIRB succeeded with the state write failing")
+	}
+	if _, had := m.GetIRBByBridge("br100"); !had {
+		t.Fatal("the failed detach dropped the record in memory")
+	}
+	master, mac, addrs := irbOnBridge(t)
+	if master != vrfLink.Attrs().Index || mac != "02:00:00:00:01:00" || !hasAddr(addrs, "10.10.0.1/24") || !hasAddr(addrs, "2001:db8:10::1/64") {
+		t.Fatalf("bridge after the failed detach: master %d MAC %s addresses %v", master, mac, addrs)
+	}
+}
+
+func newManagerAt(t *testing.T, statePath string) *ResourceManager {
+	t.Helper()
+	m, err := NewResourceManager(statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
 }
