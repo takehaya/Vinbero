@@ -200,23 +200,37 @@ func (t *mupSlotTable) releaseT2ST(s mupT2STSlot, owner bpf.OwnerTag) {
 	t.freeT2ST(s.fteid)
 }
 
-// trackMUPT1ST / trackMUPT2ST add a newly tracked session to its group.
+// trackMUPT1ST / trackMUPT2ST add a newly tracked session to its group and
+// to its RD's index (mupRDIndex). trackMUPT2ST returns the downlinks whose
+// GTP4 source anchor the new uplink changes.
 func (a *Applier) trackMUPT1ST(key mupT1STKey) {
-	a.mupT1ST[key].t1stPeers = addToSet(&a.mupSlots.t1stGroups, mupT1STGroupOf(key), key)
+	st := a.mupT1ST[key]
+	st.t1stPeers = addToSet(&a.mupSlots.t1stGroups, mupT1STGroupOf(key), key)
+	a.indexMUPT1ST(key, st)
 }
 
-func (a *Applier) trackMUPT2ST(key mupT2STKey) {
-	a.mupT2ST[key].t2stPeers = addToSet(&a.mupSlots.t2stGroups, mupFTEIDOf(key), key)
+func (a *Applier) trackMUPT2ST(key mupT2STKey) []mupT1STKey {
+	st := a.mupT2ST[key]
+	st.t2stPeers = addToSet(&a.mupSlots.t2stGroups, mupFTEIDOf(key), key)
+	return a.addMUPT2STAnchor(key, st)
 }
 
 // forgetMUPT1ST / forgetMUPT2ST stop tracking a session. Its entry, if it
 // held one, was let go before (or is retried apart from the session).
 func (a *Applier) forgetMUPT1ST(key mupT1STKey) {
+	if st, ok := a.mupT1ST[key]; ok {
+		a.unindexMUPT1ST(key, st)
+	}
 	delete(a.mupT1ST, key)
 	removeFromSet(a.mupSlots.t1stGroups, mupT1STGroupOf(key), key)
 }
 
 func (a *Applier) forgetMUPT2ST(key mupT2STKey) {
+	if st, ok := a.mupT2ST[key]; ok {
+		// A forgotten session was withdrawn first (withdrawMUPT2ST), so
+		// its anchor is gone already.
+		a.dropMUPT2STAnchor(key, st)
+	}
 	delete(a.mupT2ST, key)
 	removeFromSet(a.mupSlots.t2stGroups, mupFTEIDOf(key), key)
 }

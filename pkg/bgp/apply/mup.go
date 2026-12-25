@@ -3,6 +3,7 @@ package apply
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -217,6 +218,12 @@ type mupSessionState struct {
 	// sessions that share its data-plane key, itself included.
 	t1stPeers map[mupT1STKey]struct{}
 	t2stPeers map[mupT2STKey]struct{}
+	// anchorFiled records that a T2ST is among its RD's anchors
+	// (mupRDIndex). seeking and seekTEID record how a T1ST is filed among
+	// its RD's downlinks that seek an anchor.
+	anchorFiled bool
+	seeking     bool
+	seekTEID    uint32
 }
 
 // putMUPSessionPath records p as its source's path of an existing session.
@@ -737,8 +744,8 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 	if !ok {
 		return true
 	}
+	a.reseekMUPT1ST(key, st)
 	r := &st.route
-	uePrefix, _ := netip.ParsePrefix(r.Prefix) // validated in applyMUPT1ST
 	endpoint, _ := netip.ParseAddr(r.Endpoint) // validated in applyMUPT1ST
 
 	composed, offset, ok := a.composeMUPT1ST(st, endpoint)
@@ -796,6 +803,7 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 		return true
 	}
 
+	uePrefix, _ := netip.ParsePrefix(r.Prefix) // validated in applyMUPT1ST
 	createHeadend, _ := a.mupT1STHeadendFns(uePrefix)
 	if err := createHeadend(vrfID, r.Prefix, entry, owner); err != nil {
 		a.logger.Error("install MUP T1ST headend",
@@ -936,38 +944,6 @@ func mupT1STSourceV4(r *bgp.MUPRoute) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	return src, true
-}
-
-// mupT2STAnchor returns the UPF IPv4 anchor for a downlink session: the IPv4
-// endpoint of a same-RD T2ST whose TEID prefix matches teid. The longest
-// TEID-prefix match wins; among equals the lexicographically smallest endpoint
-// keeps the choice deterministic across map iteration order. A withdrawn
-// session kept only to retry the removal of its entry is no anchor.
-func (a *Applier) mupT2STAnchor(rd string, teid uint32) (netip.Addr, bool) {
-	var (
-		best    netip.Addr
-		bestLen = -1
-	)
-	for key, st := range a.mupT2ST {
-		if key.rd != rd || key.teidLen > 32 || st.withdrawn {
-			continue
-		}
-		ep, err := netip.ParseAddr(key.endpoint)
-		if err != nil || !ep.Is4() {
-			continue
-		}
-		var mask uint32
-		if key.teidLen > 0 {
-			mask = ^uint32(0) << (32 - key.teidLen)
-		}
-		if (teid & mask) != (key.teid & mask) {
-			continue
-		}
-		if int(key.teidLen) > bestLen || (int(key.teidLen) == bestLen && ep.Less(best)) {
-			best, bestLen = ep, int(key.teidLen)
-		}
-	}
-	return best, bestLen >= 0
 }
 
 // embedV4AfterPrefix places the 32 bits of v4 immediately after the prefix
@@ -1166,14 +1142,14 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 			a.reconcileMUPT2STGroup(mupFTEIDOf(key))
 			return
 		}
-		st.withdrawn = true
 		// A withdrawn session is no anchor any more (mupT2STAnchor), also
-		// while the removal of its entry fails and is retried: the RD's
-		// downlinks are written again either way.
+		// while the removal of its entry fails and is retried: the
+		// downlinks it anchored are written again either way.
+		moved := a.withdrawMUPT2ST(key, st)
 		if (st.installedSID == "" && !st.gateHeld) || a.uninstallMUPT2ST(st) {
 			a.forgetMUPT2ST(key)
 		}
-		a.reconcileMUPT1STForGTP4Src(r.RD)
+		a.reconcileMUPT1STGroupsOf(moved)
 		return
 	}
 	if ep, err := netip.ParseAddr(r.Endpoint); err != nil || ep.IsUnspecified() {
@@ -1197,6 +1173,10 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 	// The session is updated in place on a re-advertise so installedSID (and
 	// the gate reference it implies) is preserved; reconcile no-ops when the
 	// resolved SID is unchanged, so a BGP refresh never re-acquires the gate.
+	// Only a session that arrives, or comes back, changes the anchors of
+	// the RD's downlinks: the key is the anchor, and another path of the
+	// same key changes nothing there.
+	var moved []mupT1STKey
 	st, ok := a.mupT2ST[key]
 	switch {
 	case !ok && len(a.mupT2ST) >= maxMUPSessions:
@@ -1206,12 +1186,13 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 	case !ok:
 		st = &mupSessionState{mupSessionPath: p}
 		a.mupT2ST[key] = st
-		a.trackMUPT2ST(key)
+		moved = a.trackMUPT2ST(key)
 	case st.withdrawn:
 		// Every earlier path is gone, and the session was kept only to
 		// remove its entry: p is its one path now.
 		st.mupSessionPath, st.others = p, nil
 		st.withdrawn = false
+		moved = a.addMUPT2STAnchor(key, st)
 	case !a.putMUPSessionPath(st, p, "T2ST"):
 		return
 	}
@@ -1227,7 +1208,15 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 		st.instance = vrfID
 	}
 	a.reconcileMUPT2STGroup(mupFTEIDOf(key))
-	a.reconcileMUPT1STForGTP4Src(r.RD)
+	a.reconcileMUPT1STGroupsOf(moved)
+}
+
+// withdrawMUPT2ST marks a session whose every path is gone. It is kept
+// only until its entry and gate reference are removed, and is no anchor
+// from now on: it returns the downlinks whose anchor that changes.
+func (a *Applier) withdrawMUPT2ST(key mupT2STKey, st *mupSessionState) []mupT1STKey {
+	st.withdrawn = true
+	return a.dropMUPT2STAnchor(key, st)
 }
 
 // rekeyMUPT2ST moves an installed uplink session's F-TEID entry to a new
@@ -1371,7 +1360,8 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 		a.logger.Warn("MUP session no longer matches a VRF import RT; removing it",
 			zap.String("type", "T2ST"), zap.String("rd", st.route.RD),
 			zap.String("endpoint", st.route.Endpoint), zap.Strings("rts", st.route.RTs))
-		st.withdrawn = true
+		// Every downlink is evaluated below, those it anchored too.
+		a.withdrawMUPT2ST(key, st)
 		if (st.installedSID == "" && !st.gateHeld) || a.uninstallMUPT2ST(st) {
 			a.forgetMUPT2ST(key)
 		}
@@ -1428,36 +1418,15 @@ func (a *Applier) dropUnacceptedMUPPaths(st *mupSessionState, typ string) bool {
 	return empty
 }
 
-// reconcileMUPT1STForGTP4Src re-reconciles rd's downlink sessions after its
-// T2ST table changed. Only relevant when rd's binding carries a GTP4 source
-// prefix: the embedded source of a session without an IPv4 Source Address
-// follows its same-RD T2ST anchor (mupGTP4DownlinkSrc), so a T2ST arriving
-// after its T1ST upgrades the install, and a withdraw reverts it to the
-// plain encap source. Reconcile no-ops on sessions whose SID and source are
-// unchanged, such as those whose anchor is their own Source Address. Gating on the
-// prefix here is safe: an embed-installed session whose prefix later
-// disappears is reverted by ReconcileMUPGTP4SrcForRD (the binding-mutation
-// hook), not by this T2ST-driven path.
-func (a *Applier) reconcileMUPT1STForGTP4Src(rd string) {
-	if _, ok := a.mupGTP4SrcPrefixForRD(rd); !ok {
-		return
-	}
-	a.reconcileMUPT1STOfRDLocked(rd)
-}
-
 // reconcileMUPT1STOfRDLocked re-reconciles rd's downlink sessions, each with
 // its group, so that one does not take a free entry ahead of a lower RD's
 // session waiting for it (see mupSlotTable).
 func (a *Applier) reconcileMUPT1STOfRDLocked(rd string) {
-	groups := make(map[string]struct{})
-	for k := range a.mupT1ST {
-		if k.rd == rd {
-			groups[mupT1STGroupOf(k)] = struct{}{}
-		}
+	x := a.mupRD(rd, false)
+	if x == nil {
+		return
 	}
-	for g := range groups {
-		a.reconcileMUPT1STGroup(g)
-	}
+	a.reconcileMUPT1STGroupsOf(slices.Collect(maps.Keys(x.t1st)))
 }
 
 // ReconcileMUPGTP4SrcForRD re-reconciles every installed T1ST downlink under
