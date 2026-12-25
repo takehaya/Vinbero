@@ -34,6 +34,10 @@ type ManagedSrPolicy struct {
 	Segments    []string                     `json:"segments"`
 	SegmentMeta []ManagedSrPolicySegmentMeta `json:"segment_meta,omitempty"`
 	Advertise   bool                         `json:"advertise,omitempty"`
+	// RouteTargets are the BGP Identifiers of the headends the advertisement
+	// is for. A record without them, as an earlier release wrote, is
+	// advertised with NO_ADVERTISE.
+	RouteTargets []string `json:"route_targets,omitempty"`
 }
 
 func (p *ManagedSrPolicy) UnmarshalJSON(data []byte) error {
@@ -158,6 +162,8 @@ type ManagedBgpSrPolicy struct {
 	Segments      []string                     `json:"segments"`
 	SegmentMeta   []ManagedSrPolicySegmentMeta `json:"segment_meta,omitempty"`
 	NextHop       string                       `json:"next_hop"`
+	// RouteTargets: as in ManagedSrPolicy.
+	RouteTargets []string `json:"route_targets,omitempty"`
 }
 
 func (r *ManagedBgpSrPolicy) UnmarshalJSON(data []byte) error {
@@ -333,6 +339,7 @@ func cloneSrPolicies(in []ManagedSrPolicy) []ManagedSrPolicy {
 	for i, p := range in {
 		p.Segments = slices.Clone(p.Segments)
 		p.SegmentMeta = slices.Clone(p.SegmentMeta)
+		p.RouteTargets = slices.Clone(p.RouteTargets)
 		out[i] = p
 	}
 	return out
@@ -371,6 +378,7 @@ func cloneBgpRoutes(in *ManagedBgpRoutes) *ManagedBgpRoutes {
 		for i, r := range in.SrPolicy {
 			r.Segments = slices.Clone(r.Segments)
 			r.SegmentMeta = slices.Clone(r.SegmentMeta)
+			r.RouteTargets = slices.Clone(r.RouteTargets)
 			out.SrPolicy[i] = r
 		}
 	}

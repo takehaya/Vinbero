@@ -327,6 +327,7 @@ func (s *BgpRouteServer) advertiseOneSrPolicy(ctx context.Context, p *v1.BgpSrPo
 		Segments:      slices.Clone(p.GetSegments()),
 		SegmentMeta:   segmentMetaToManaged(policy.Candidates[0].SegmentMeta),
 		NextHop:       p.GetNextHop(),
+		RouteTargets:  addrStrings(policy.Candidates[0].RouteTargets),
 	}
 	matchPol := func(sp netresource.ManagedBgpSrPolicy) bool {
 		return sp.Color == key.Color && canonicalAddr(sp.Endpoint) == key.Endpoint.String() && sp.Distinguisher == key.Distinguisher
@@ -1044,5 +1045,5 @@ func protoToAdvertiseSRPolicy(p *v1.BgpSrPolicy) (bgp.SRPolicy, error) {
 	if err != nil {
 		return bgp.SRPolicy{}, err
 	}
-	return advertiseSRPolicyFromFields(p.GetColor(), p.GetEndpoint(), p.GetDistinguisher(), p.GetPreference(), p.GetSegments(), meta, p.GetNextHop())
+	return advertiseSRPolicyFromFields(p.GetColor(), p.GetEndpoint(), p.GetDistinguisher(), p.GetPreference(), p.GetSegments(), meta, p.GetNextHop(), p.GetRouteTargets())
 }
