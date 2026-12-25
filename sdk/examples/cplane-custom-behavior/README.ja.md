@@ -97,7 +97,7 @@ identity が一致しないときは、登録を明示的に更新する必要�
 両方のビルドをリポジトリの root で確認するには、次を実行します。
 
 ```sh
-make cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer
+make cplane-parity-wasm
 VINBERO_CPLANE_PARITY=1 go test -race ./pkg/cplane/native
 VINBERO_CPLANE_PARITY=1 go test -race ./pkg/cplane -run 'TestExample|TestNativeCustomBehaviorIntegration'
 ```

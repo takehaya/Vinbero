@@ -111,7 +111,7 @@ Persisted native registrations must match the rebuilt daemon's source identity; 
 To check both builds from the repository root:
 
 ```sh
-make cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer
+make cplane-parity-wasm
 VINBERO_CPLANE_PARITY=1 go test -race ./pkg/cplane/native
 VINBERO_CPLANE_PARITY=1 go test -race ./pkg/cplane -run 'TestExample|TestNativeCustomBehaviorIntegration'
 ```
