@@ -111,9 +111,10 @@ static __always_inline int process_end_as(
 // decapsulation (process_end_as) makes before it changes the packet.
 // End.AD makes it before it writes the cache: a packet with another Next
 // Header, which the decap then drops, must not leave its header there, or
-// the return path would replay a Next Header that does not match the
-// payload the service hands back. (Other drops after the write, of a short
-// payload or by the FIB, leave a header whose Next Header still matches.)
+// every packet the service hands back would mismatch the cached Next Header
+// and be dropped by the return path (svc_ad_payload_matches) until a good
+// forward packet seeds the row again. (Other drops after the write, of a
+// short payload or by the FIB, leave a header whose Next Header matches.)
 static __always_inline int svc_inner_nexthdr_ok(const struct sid_aux_entry *aux,
                                                 const struct ipv6_sr_hdr *srh)
 {

@@ -9,8 +9,9 @@ import (
 // End.AD checks the SRH's Next Header against the payload type it serves
 // before it writes the return cache (src/endpoint/srv6_endpoint_proxy.h,
 // svc_inner_nexthdr_ok). A packet the decapsulation then drops must leave
-// the cache as it was: otherwise the return path replays its header, and the
-// service's packets leave with a Next Header that does not match them.
+// the cache as it was: otherwise the return path holds its header, and the
+// service's packets, which do not match its Next Header, are dropped until
+// a good forward packet seeds the row again.
 func TestXDPProgEndADMismatchedPayloadLeavesTheCache(t *testing.T) {
 	sid := net.ParseIP("fc00:adad::1")
 	for _, c := range []struct {
@@ -64,5 +65,43 @@ func TestXDPProgEndADMismatchedPayloadLeavesTheCache(t *testing.T) {
 					after.Hdr[:after.HdrLen], seeded.Hdr[:seeded.HdrLen])
 			}
 		})
+	}
+}
+
+// The End.AD return path replays the cached header only over a payload of
+// the type its SRH's Next Header names (src/dispatch/service_return.c,
+// svc_ad_payload_matches). The front door checks only the EtherType, so an
+// IPv6 packet behind EtherType 0x0800 on an IPv4 circuit is dropped instead
+// of leaving under Next Header 4.
+func TestXDPProgEndADReturnRefusesAMismatchedPayload(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	sid := net.ParseIP("fc00:adad::1")
+	h.createSidFunctionEndAD(sid.String()+"/128", &SidAuxService{
+		IfaceOut: 1, IfaceIn: 1, VlanIn: 7, InnerType: SvcInnerIPv4,
+		Flags: SvcAuxFStaticMac, Dmac: [6]byte{0x02, 0, 0, 0, 0, 0x61}, Smac: [6]byte{0x02, 0, 0, 0, 0, 0x62},
+	})
+	_, err := h.mapOps.CreateServiceIngress(1, 7, &ServiceIngressEntry{Behavior: SvcRetAD, InnerTypeMask: SvcInnerIPv4})
+	must(t, "create service ingress", err)
+	fwd, err := buildSRv6PacketWithInnerIPv4(net.ParseIP("fc00::1"), sid,
+		[]net.IP{net.ParseIP("fc00:3::3"), sid}, 1, net.ParseIP("10.0.0.1"), net.ParseIP("172.0.2.1"))
+	must(t, "build", err)
+	if ret, _ := h.run(fwd); ret != XDP_REDIRECT {
+		t.Fatalf("forward: ret %d, want XDP_REDIRECT", ret)
+	}
+
+	back, err := buildVlanTaggedIPv6Packet(7, net.ParseIP("2001:db8:42::1"), net.ParseIP("2001:db8:41::1"))
+	must(t, "build return packet", err)
+	back[16], back[17] = 0x08, 0x00 // an IPv6 packet behind EtherType 0x0800
+	want := append([]byte(nil), back...)
+	delta := statDelta(t, h)
+	ret, out := h.runOnIfindex(back, 1)
+	if ret != XDP_DROP {
+		t.Fatalf("ret %d, want XDP_DROP", ret)
+	}
+	if got := delta("SERVICE_PROXY_DROP"); got != 1 {
+		t.Errorf("SERVICE_PROXY_DROP +%d, want +1", got)
+	}
+	if !bytes.Equal(out[:len(want)], want) {
+		t.Errorf("the cached header was replayed:\n got % x\nwant % x", out[:len(want)], want)
 	}
 }

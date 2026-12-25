@@ -55,7 +55,7 @@ flush は per-prefix の owner-scoped delete で回します。全 owner の SID
 
 End.AS と同じ構造ですが、CACHE を静的設定でなく往路のパケットから学習します。往路は endpoint の標準処理 (SL 減算、DA 更新) を outer に行ったあと、前置できる完成形の outer IPv6 + SRH を `ad_cache_map` に IFACE-IN circuit 単位で保存します。復路は cache を前置して payload_len を再計算するだけです。
 
-SL == 0 と reduced encap (SRH 無し) は drop します。次 segment が無い、または DA が proxy SID 自身になるため、有効な return 状態を構成できないためです。SRH は segments-only に限ります。`hdrlen == (first_segment + 1) * 2` で検証し、TLV や padding を含む SRH は cache を触る前に drop します。TLV 付き SRH を range 検査だけで通すと、cache row を無効化したまま copy に失敗して復路を恒久停止させる 1 パケット DoS になります。SRH の Next Header が SID の扱う payload の種類 (IPv4 は 4、IPv6 は 41、Ethernet は 143) でないパケットも、cache を触る前に drop します。どのみち decap で drop されるパケットであり、そのヘッダを cache すると、復路はサービスのパケットに合わない Next Header を付けて送るためです。
+SL == 0 と reduced encap (SRH 無し) は drop します。次 segment が無い、または DA が proxy SID 自身になるため、有効な return 状態を構成できないためです。SRH は segments-only に限ります。`hdrlen == (first_segment + 1) * 2` で検証し、TLV や padding を含む SRH は cache を触る前に drop します。TLV 付き SRH を range 検査だけで通すと、cache row を無効化したまま copy に失敗して復路を恒久停止させる 1 パケット DoS になります。SRH の Next Header が SID の扱う payload の種類 (IPv4 は 4、IPv6 は 41、Ethernet は 143) でないパケットも、cache を触る前に drop します。どのみち decap で drop されるパケットであり、そのヘッダが cache に入ると、復路はその Next Header に合わないサービスのパケットを、正しい往路のパケットが cache を書き直すまで drop するためです。復路も、cache した SRH の Next Header に合わないパケットを drop します。L3 の回線では、front door が EtherType しか確かめないので、IP の version がその Next Header の示すものでないパケットを、Ethernet の回線では、Next Header が Ethernet (143) でなければどのフレームも drop します。
 
 ### update-skip
 
@@ -100,7 +100,7 @@ IPv4 の link-local (169.254.0.0/16) 宛てと subnet の directed broadcast 宛
 
 ## 信頼境界
 
-IFACE-IN のサービスは信頼境界の外側として扱います。復路の length clamp はこの前提に基づきます。AM の DA 検証はこの前提には基づかず、End.AM は復元する DA についてサービスを信頼します ([End.AM](#endam-masquerading-proxy))。加えて proxy SID は SR domain 内からのみ到達できる前提です。End.AD は往路のパケットから outer を丸ごと cache するため、domain 外から proxy SID 宛のパケットを届けられると cache を任意の segment list で上書きできます。RFC 8754 のドメイン境界 filtering で SID prefix 宛の外部トラフィックを落とす運用が前提になります。
+IFACE-IN のサービスは信頼境界の外側として扱います。復路の length clamp はこの前提に基づき、IP の version はサービスが書くので、End.AD が復路の payload を cache した Next Header と照らす検査も同じです。AM の DA 検証はこの前提には基づかず、End.AM は復元する DA についてサービスを信頼します ([End.AM](#endam-masquerading-proxy))。加えて proxy SID は SR domain 内からのみ到達できる前提です。End.AD は往路のパケットから outer を丸ごと cache するため、domain 外から proxy SID 宛のパケットを届けられると cache を任意の segment list で上書きできます。RFC 8754 のドメイン境界 filtering で SID prefix 宛の外部トラフィックを落とす運用が前提になります。
 
 ## End.AN SR-aware native
 
