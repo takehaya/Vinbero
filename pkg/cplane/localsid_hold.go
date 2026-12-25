@@ -153,20 +153,6 @@ func (l *LocalSIDSet) stampInventory() {
 	}
 }
 
-// ownHeldKey reports whether got's key is held for got's own identity.
-func (l *LocalSIDSet) ownHeldKey(owner bpf.OwnerTag, got AllocatedSID) bool {
-	h, ok := l.sids.(sidHoldOps)
-	if !ok {
-		return false
-	}
-	id, err := l.identityOf(owner, got.Name, got.decapVRF, got.generation)
-	if err != nil {
-		return false
-	}
-	own, err := h.SidHeldForInstall(got.dispatchPrefix(), owner, id)
-	return err == nil && own
-}
-
 // checkReinstall checks, before got's entry is removed to install want at
 // target, what the install will meet (R16p-4): the decap VRF must
 // resolve, a moved prefix must be available, and at the same prefix no

@@ -83,3 +83,9 @@ func (m *MapOperations) StampSidIdentity(prefix string, owner OwnerTag, id sidho
 	}
 	return true, nil
 }
+
+// IsHeldSidEntry reports whether e is the held marker a removal leaves at a
+// held key: it dispatches nothing and names no owner.
+func IsHeldSidEntry(e SidFunctionEntry) bool {
+	return e == heldSidEntry
+}

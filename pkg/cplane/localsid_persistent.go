@@ -449,16 +449,17 @@ func (l *LocalSIDSet) removePersistentEntry(owner bpf.OwnerTag, got AllocatedSID
 		return fmt.Errorf("local sid %q at %s: %w", got.Name, prefix, bpf.ErrEntryOwnerMismatch)
 	}
 	if !owned {
-		if l.ownHeldKey(owner, got) {
-			// Removed already: a removal held it and stopped before the
-			// inventory dropped the record (R16p-3). The install takes it back.
-			return nil
-		}
 		entry, exists, err := l.exactSIDEntry(prefix)
 		if err != nil {
 			return err
 		}
-		if !exists {
+		if !exists || (entry != nil && bpf.IsHeldSidEntry(*entry)) {
+			// Removed already. A held key is the marker a removal left:
+			// it held the SID and stopped before the inventory dropped the
+			// record (R16p-3). Nothing of got is left there whoever the
+			// hold is for, so it is not resolved against got's decap VRF,
+			// which may be gone by now; an install there meets the hold
+			// itself, and takes back only its own.
 			return nil
 		}
 		// Only a durable install attempt can identify ownerless state.

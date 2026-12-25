@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"errors"
 	"fmt"
 	"testing"
 )
@@ -104,5 +105,47 @@ func TestStaleSIDsStopAtAFailedInventoryWrite(t *testing.T) {
 	}
 	if _, ok := f.maps.entryFor(byName(got, "b").dispatchPrefix()); !ok {
 		t.Fatal("a removal ran while the inventory was behind")
+	}
+}
+
+// A plugin drops a decap SID while removals hold: the entry is replaced by
+// the held marker, but the inventory write that drops the record fails.
+// The VRF the SID decapped into is deleted before the removal is tried
+// again. The retry finds the held marker, counts the SID as removed and
+// drops the record, without resolving the VRF that is gone.
+func TestHeldSIDIsRemovedAgainAfterItsVRFWent(t *testing.T) {
+	objs := holdObjects(t)
+	m := holdMapOps(t, objs, true)
+	store := newTestStore(t)
+	vrfUp := true
+	resolve := func(string) (uint32, error) {
+		if vrfUp {
+			return 7, nil
+		}
+		return 0, errors.New("no VRF")
+	}
+	set := persistentSet(t, store, inventoryAllocator(t), m, m, resolve)
+	got, _, err := set.Apply(ownerA, []LocalSID{{Name: "x", Locator: "main", Slot: 33, DecapVRF: "blue"}}, unlimited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefix := got[0].dispatchPrefix()
+	store.sids.write = scriptedInventoryWrites("fail")
+	if _, _, err := set.Apply(ownerA, nil, unlimited); err == nil {
+		t.Fatal("the removal reported success although its record was not dropped")
+	}
+	if !heldKeys(t, m)[prefix] {
+		t.Fatal("the removal did not hold the SID")
+	}
+
+	vrfUp = false
+	if _, _, err := set.Apply(ownerA, nil, unlimited); err != nil {
+		t.Fatalf("removing the held SID again: %v", err)
+	}
+	if set.HasUnadopted(ownerA) || len(set.inventoryRecords("", "")) != 0 {
+		t.Errorf("the record outlives the removal: %+v", set.inventoryRecords("", ""))
+	}
+	if !heldKeys(t, m)[prefix] {
+		t.Error("the hold ended with the record")
 	}
 }
