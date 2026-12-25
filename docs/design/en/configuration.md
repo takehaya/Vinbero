@@ -117,7 +117,7 @@ The 5 minutes do not grow while data keeps arriving. On HTTP/2, a connection who
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `level` | enum | `info` | `debug` / `info` / `warn` / `error` |
-| `format` | enum | `text` | `text` / `json` |
+| `format` | enum | `text` | `text` / `json`. Both carry the level, the logger name and, from `error` up, the stack trace (the `level`, `logger` and `stacktrace` keys in JSON). Any other value uses `text` and logs a warning, whatever the `level` |
 | `no_color` | bool | `false` | Disable colored output (for the journal and the like) |
 | `add_caller` | bool | `false` | Add the caller file:line (for debugging) |
 

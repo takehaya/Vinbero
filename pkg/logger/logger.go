@@ -15,19 +15,32 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
+// NewLogger builds the daemon's logger on stderr from internal.logger. Both
+// formats carry the level, the logger name and, from error up, the stack
+// trace. A format other than text or json is logged with a warning and the
+// text format is used.
 func NewLogger(cfg config.LoggerConfig) (*zap.Logger, func(context.Context) error, error) {
+	return newLogger(cfg, zapcore.AddSync(os.Stderr))
+}
+
+func newLogger(cfg config.LoggerConfig, ws zapcore.WriteSyncer) (*zap.Logger, func(context.Context) error, error) {
 	encCfg := zapcore.EncoderConfig{
 		TimeKey:        "ts",
 		LevelKey:       "level",
+		NameKey:        "logger",
 		MessageKey:     "msg",
 		CallerKey:      "caller",
+		StacktraceKey:  "stacktrace",
 		EncodeTime:     func(t time.Time, enc zapcore.PrimitiveArrayEncoder) { enc.AppendString(t.Format(time.RFC3339)) },
 		EncodeDuration: zapcore.StringDurationEncoder,
 		EncodeCaller:   zapcore.ShortCallerEncoder,
+		EncodeName:     zapcore.FullNameEncoder,
 	}
 
 	var enc zapcore.Encoder
-	if strings.ToLower(cfg.Format) == "json" {
+	format := strings.ToLower(cfg.Format)
+	if format == "json" {
+		encCfg.EncodeLevel = zapcore.LowercaseLevelEncoder
 		enc = zapcore.NewJSONEncoder(encCfg)
 	} else {
 		if cfg.NoColor || runtime.GOOS == "windows" {
@@ -43,7 +56,6 @@ func NewLogger(cfg config.LoggerConfig) (*zap.Logger, func(context.Context) erro
 		return nil, nil, err
 	}
 
-	ws := zapcore.AddSync(os.Stderr)
 	core := zapcore.NewCore(enc, ws, level)
 
 	opts := []zap.Option{
@@ -55,6 +67,10 @@ func NewLogger(cfg config.LoggerConfig) (*zap.Logger, func(context.Context) erro
 	}
 
 	lg := zap.New(core, opts...)
+	if format != "" && format != "text" && format != "json" {
+		// Past the level, so that level: error does not hide the typo.
+		zap.New(zapcore.NewCore(enc, ws, zapcore.DebugLevel)).Warn("unknown internal.logger.format; logging in the text format", zap.String("format", cfg.Format))
+	}
 
 	cleanup := func(_ context.Context) error {
 		if err := lg.Sync(); err != nil {
