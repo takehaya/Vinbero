@@ -467,7 +467,9 @@ jobs:
       - name: Install test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          # The runner image has all of these but scapy, whose recommended
+          # packages (matplotlib, scipy, sympy) are 56 MB no example uses.
+          sudo apt-get install -y --no-install-recommends --no-upgrade \
             iproute2 \
             iputils-ping \
             ethtool \
