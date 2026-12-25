@@ -21,6 +21,9 @@ type fakePolicyMap struct {
 	deletes   []uint32
 	current   map[uint32][]netip.Addr // id -> last transport written (nil = deleted)
 	deleteErr error
+	// upsertErr, when set, makes UpsertSRPolicy fail and leave the map as
+	// it was, as a full sr_policy_map does for a new key.
+	upsertErr error
 	// highestInUse models what a restart would find still referenced in the
 	// pinned maps; highestErr models that read failing.
 	highestInUse uint32
@@ -38,6 +41,9 @@ func newFakePolicyMap() *fakePolicyMap {
 
 func (f *fakePolicyMap) UpsertSRPolicy(id uint32, transport []netip.Addr) error {
 	f.upserts = append(f.upserts, upsertCall{id, transport})
+	if f.upsertErr != nil {
+		return f.upsertErr
+	}
 	f.current[id] = transport
 	return nil
 }

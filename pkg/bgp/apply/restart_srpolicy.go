@@ -23,6 +23,13 @@ type srPolicyInventory interface {
 	ListSRPolicyIDs() ([]uint32, error)
 }
 
+// srPolicyRefInventory adds the policy_ids the headend triggers and ECMP
+// paths refer to. *bpf.MapOperations satisfies it.
+type srPolicyRefInventory interface {
+	srPolicyInventory
+	ReferencedSRPolicyIDs() (map[uint32]struct{}, error)
+}
+
 func formatPolicyKey(k policyKey) string {
 	return strconv.FormatUint(uint64(k.color), 10) + "/" + k.endpoint.Unmap().String()
 }
@@ -185,6 +192,127 @@ func (t *srPolicyTable) inventoryRetainedMapIDsLocked() {
 	}
 }
 
+// removeEarlierRun removes, on a start without graceful restart, the
+// sr_policy_map entries an earlier run left. Their policy ids were numbered
+// in memory and no {color, endpoint} of this run gets them back (allocation
+// resumes above them), so with pinned maps each restart would otherwise leave
+// one entry per policy until the map is full. It runs in NewApplier after the
+// boot purge removed the earlier run's triggers and the applier removed its
+// ECMP groups, before any route arrives. An entry a headend trigger or an
+// ECMP path still refers to is in use and stays. A removal that fails is
+// retried by the tracked pass (sweepRetained, through retainedMapIDs), and so
+// is the whole removal when the maps could not be read (retryEarlierRun).
+func (t *srPolicyTable) removeEarlierRun() {
+	if _, ok := t.mapOps.(srPolicyRefInventory); !ok {
+		return
+	}
+	read, failed := t.removeEarlierEntries()
+	if !read {
+		t.mu.Lock()
+		t.earlierPending = true
+		t.mu.Unlock()
+	}
+	t.notifyWriteFailed(!read || failed > 0)
+}
+
+// retryEarlierRun runs removeEarlierEntries again from the tracked pass while
+// the maps could not be read for it. It reports 1 while they still cannot,
+// and otherwise the removals that failed: the sweep that retries them
+// (through retainedMapIDs) has already run in this pass, so the pass must
+// count them to be asked for again.
+func (t *srPolicyTable) retryEarlierRun() int {
+	t.mu.Lock()
+	pending := t.earlierPending
+	t.mu.Unlock()
+	if !pending {
+		return 0
+	}
+	read, failed := t.removeEarlierEntries()
+	if !read {
+		return 1
+	}
+	t.mu.Lock()
+	t.earlierPending = false
+	t.mu.Unlock()
+	return failed
+}
+
+// removeEarlierEntries deletes every sr_policy_map entry that no policy of
+// this run owns and no headend trigger or ECMP path refers to. A reference
+// written after the references were read is to a policy of this run (it took
+// its id under t.mu), so it is owned. It reports whether the maps could be
+// read, and how many removals failed.
+func (t *srPolicyTable) removeEarlierEntries() (read bool, failed int) {
+	inv := t.mapOps.(srPolicyRefInventory)
+	ids, err := inv.ListSRPolicyIDs()
+	if err != nil {
+		t.logger.Warn("list sr_policy_map entries of the earlier run; retrying", zap.Error(err))
+		return false, 0
+	}
+	refs, err := inv.ReferencedSRPolicyIDs()
+	t.mu.Lock()
+	if err != nil {
+		// What is in use is unknown: remove nothing, and allocate above
+		// what is there.
+		t.raiseNextIDLocked(ids, nil)
+		t.mu.Unlock()
+		t.logger.Warn("list the SR Policy ids headend entries refer to; earlier sr_policy_map entries stay, retrying", zap.Error(err))
+		return false, 0
+	}
+	// Allocation stays above every id found, removed or not, also when
+	// reading the highest id in use failed in newSRPolicyTable.
+	t.raiseNextIDLocked(ids, refs)
+	removed, kept, failed := t.removeUnreferencedLocked(ids, refs)
+	t.mu.Unlock()
+	if removed+kept+failed > 0 {
+		t.logger.Info("removed sr_policy_map entries of the earlier run",
+			zap.Int("removed", removed), zap.Int("in_use", kept), zap.Int("failed", failed))
+	}
+	return true, failed
+}
+
+// raiseNextIDLocked makes the allocator hand out ids above every id in ids
+// and refs. Caller holds t.mu.
+func (t *srPolicyTable) raiseNextIDLocked(ids []uint32, refs map[uint32]struct{}) {
+	for _, id := range ids {
+		t.nextID = max(t.nextID, id)
+	}
+	for id := range refs {
+		t.nextID = max(t.nextID, id)
+	}
+}
+
+// removeUnreferencedLocked deletes the ids that no policy of this run owns
+// and refs does not hold, and keeps the ones whose delete failed for the
+// retry. Caller holds t.mu.
+func (t *srPolicyTable) removeUnreferencedLocked(ids []uint32, refs map[uint32]struct{}) (removed, kept, failed int) {
+	owned := make(map[uint32]struct{}, len(t.byKey))
+	for _, st := range t.byKey {
+		owned[st.id] = struct{}{}
+	}
+	for _, id := range ids {
+		if _, mine := owned[id]; mine || id == 0 {
+			continue
+		}
+		if _, used := refs[id]; used {
+			kept++
+			continue
+		}
+		if err := t.mapOps.DeleteSRPolicy(id); err != nil {
+			t.logger.Error("delete sr_policy_map entry of the earlier run",
+				zap.Uint32("policy_id", id), zap.Error(err))
+			if t.retainedMapIDs == nil {
+				t.retainedMapIDs = make(map[uint32]struct{})
+			}
+			t.retainedMapIDs[id] = struct{}{}
+			failed++
+			continue
+		}
+		removed++
+	}
+	return removed, kept, failed
+}
+
 func (t *srPolicyTable) markDirty() {
 	if t.persister != nil {
 		t.persister.trigger()
@@ -234,14 +362,15 @@ func (t *srPolicyTable) sweepRetained() (removed, failed int, errs []error) {
 	}
 	clear(t.retainedIDs)
 
-	stateByID := make(map[uint32]*policyState, len(t.byKey))
-	for _, st := range t.byKey {
+	keyByID := make(map[uint32]policyKey, len(t.byKey))
+	for k, st := range t.byKey {
 		if st.id != 0 {
-			stateByID[st.id] = st
+			keyByID[st.id] = k
 		}
 	}
 	for id := range t.retainedMapIDs {
-		if st := stateByID[id]; st != nil && st.installed != nil {
+		k, adopted := keyByID[id]
+		if adopted && t.byKey[k].installed != nil {
 			delete(t.retainedMapIDs, id)
 			continue
 		}
@@ -253,6 +382,7 @@ func (t *srPolicyTable) sweepRetained() (removed, failed int, errs []error) {
 			continue
 		}
 		delete(t.retainedMapIDs, id)
+		t.freed = true
 		removed++
 	}
 
@@ -269,6 +399,16 @@ func (t *srPolicyTable) sweepRetained() (removed, failed int, errs []error) {
 	t.mu.Unlock()
 	p.trigger()
 	return removed, failed, errs
+}
+
+// notifyRoomFreedIfWaiting fires the room-freed hook when an entry was
+// removed outside the tracked pass (by SweepRetained) while a key waits for a
+// write or a removal that failed. Must be called without t.mu held.
+func (t *srPolicyTable) notifyRoomFreedIfWaiting() {
+	t.mu.Lock()
+	freed := t.takeRoomFreedLocked()
+	t.mu.Unlock()
+	t.notifyRoomFreed(freed)
 }
 
 func (t *srPolicyTable) hasPendingSweep() bool {
