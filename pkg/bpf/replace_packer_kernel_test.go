@@ -472,3 +472,102 @@ func TestReplaceCSID_PackerPlainEndTail(t *testing.T) {
 		t.Fatalf("decapsulated packet has no inner IPv4 to %s", innerDst)
 	}
 }
+
+// TestNextCSID_PackerPlainEndTail walks the list the packer builds for two
+// uN SIDs followed by a classic End of the same block and node length,
+// [C{1,2,E}] (RFC 9800 Section 6.2, S10-S14), through Vinbero's endpoints:
+// each uN shifts the container, which leaves exactly E's SID in the DA, E
+// (End, installed at /128) moves on to the service SID, and End.DT4
+// decapsulates.
+func TestNextCSID_PackerPlainEndTail(t *testing.T) {
+	objs, err := bpf.ReadCollection(map[string]any{"enable_stats": uint8(1)}, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs root): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	setupReplaceForwardingEnv(t)
+	mapOps := bpf.NewMapOperations(objs)
+
+	uN := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}
+	end := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16}
+	n1, n2 := netip.MustParseAddr("fc00:0:1::"), netip.MustParseAddr("fc00:0:2::")
+	e := netip.MustParseAddr("fc00:0:3:1::")
+	serviceSID := netip.MustParseAddr("fd00:9:9::1")
+	packed, err := headend.PackSegments([]headend.SegmentSpec{
+		{SID: n1, Structure: uN, Behavior: 0x002B},
+		{SID: n2, Structure: uN, Behavior: 0x002B},
+		{SID: e, Structure: end, Behavior: 0x0001},
+	}, headend.PackOptions{ForSRPolicyTransport: true})
+	if err != nil {
+		t.Fatalf("PackSegments: %v", err)
+	}
+	container := netip.MustParseAddr("fc00:0:1:2:3:1::")
+	if len(packed.Segments) != 1 || packed.Segments[0] != container {
+		t.Fatalf("packed = %v, want [%s]", packed.Segments, container)
+	}
+
+	const pid = uint32(41)
+	if err := mapOps.UpsertSRPolicy(pid, packed.Segments); err != nil {
+		t.Fatalf("UpsertSRPolicy: %v", err)
+	}
+	t.Cleanup(func() { _ = mapOps.DeleteSRPolicy(pid) })
+	var segs [bpf.MaxSegments][bpf.IPv6AddrLen]uint8
+	segs[0] = serviceSID.As16()
+	he := &bpf.HeadendEntry{
+		Mode:        uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS),
+		NumSegments: 1,
+		PolicyId:    pid,
+		SrcAddr:     netip.MustParseAddr("fc00::1").As16(),
+		Segments:    segs,
+	}
+	if err := mapOps.CreateHeadendV4("192.0.2.0/24", he, bpf.OwnerRPC); err != nil {
+		t.Fatalf("CreateHeadendV4: %v", err)
+	}
+	t.Cleanup(func() { _ = mapOps.DeleteHeadendV4("192.0.2.0/24", bpf.OwnerRPC) })
+
+	innerSrc, innerDst := net.ParseIP("10.0.0.1").To4(), net.ParseIP("192.0.2.100").To4()
+	ret, pkt := runXDP(t, objs.VinberoMain, buildTestIPv4Packet(t, innerSrc, innerDst, []byte("next-end-tail")))
+	if ret != bpf.XDP_REDIRECT || packetOuterDA(t, pkt) != container {
+		t.Fatalf("headend: action %d DA %s, want XDP_REDIRECT to %s", ret, packetOuterDA(t, pkt), container)
+	}
+	if err := mapOps.DeleteHeadendV4("192.0.2.0/24", bpf.OwnerRPC); err != nil {
+		t.Fatalf("DeleteHeadendV4: %v", err)
+	}
+
+	hop := func(prefix string, action vinberov1.Srv6LocalAction, aux *bpf.SidAuxEntry, want netip.Addr) {
+		t.Helper()
+		entry := &bpf.SidFunctionEntry{Action: uint8(action)}
+		if err := mapOps.CreateSidFunction(prefix, entry, aux, bpf.OwnerRPC); err != nil {
+			t.Fatalf("CreateSidFunction(%s): %v", prefix, err)
+		}
+		ret, pkt = runXDP(t, objs.VinberoMain, pkt)
+		if err := mapOps.DeleteSidFunction(prefix, bpf.OwnerRPC); err != nil {
+			t.Fatalf("DeleteSidFunction(%s): %v", prefix, err)
+		}
+		if ret != bpf.XDP_REDIRECT {
+			t.Fatalf("%s %s: action %d, want XDP_REDIRECT", action, prefix, ret)
+		}
+		if got := packetOuterDA(t, pkt); got != want {
+			t.Fatalf("%s %s: DA %s, want %s", action, prefix, got, want)
+		}
+	}
+	hop("fc00:0:1::/48", vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, bpf.NewSidAuxUsid([16]byte{}, 4),
+		netip.MustParseAddr("fc00:0:2:3:1::"))
+	hop("fc00:0:2::/48", vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN, bpf.NewSidAuxUsid([16]byte{}, 4), e)
+	hop(e.String()+"/128", vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, nil, serviceSID)
+
+	svcPrefix := serviceSID.String() + "/128"
+	dt4 := &bpf.SidFunctionEntry{Action: uint8(vinberov1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4)}
+	if err := mapOps.CreateSidFunction(svcPrefix, dt4, bpf.NewSidAuxL3Vrf(0), bpf.OwnerRPC); err != nil {
+		t.Fatalf("CreateSidFunction(End.DT4): %v", err)
+	}
+	ret, pkt = runXDP(t, objs.VinberoMain, pkt)
+	_ = mapOps.DeleteSidFunction(svcPrefix, bpf.OwnerRPC)
+	if ret != bpf.XDP_PASS && ret != bpf.XDP_REDIRECT {
+		t.Fatalf("End.DT4 action = %d, want XDP_PASS or XDP_REDIRECT", ret)
+	}
+	ip4, ok := gopacket.NewPacket(pkt, layers.LayerTypeEthernet, gopacket.Default).Layer(layers.LayerTypeIPv4).(*layers.IPv4)
+	if !ok || !ip4.DstIP.Equal(innerDst) {
+		t.Fatalf("decapsulated packet has no inner IPv4 to %s", innerDst)
+	}
+}

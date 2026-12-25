@@ -51,7 +51,12 @@ type PackedSegments struct {
 //     other SID, a classic End with a uSID-shaped structure included, emits
 //     verbatim.
 //   - Consecutive NEXT-C-SID SIDs sharing (block, LBL, LNL) pack into uSID
-//     containers zero-padded at the tail. A run of either flavor ends after
+//     containers zero-padded at the tail. A SID without the flavor that
+//     follows the run is packed into its last container when its behavior
+//     ignores the argument, it has the run's block and node length, its
+//     node and function fit the rest of the container and its argument is
+//     zero (S10-S14), so the shift before it yields exactly that SID. A
+//     run of either flavor ends after
 //     an End.LBS or End.XLBS SID. A NEXT-C-SID SID that cannot be
 //     split into uSIDs (a zero node or function, or bits set beyond its
 //     function) emits verbatim.
@@ -250,11 +255,48 @@ func packNextCSIDRun(segs []SegmentSpec, start int, out *[]netip.Addr) (int, boo
 		appendSegment(raw, hasFunc)
 		end++
 	}
+	if end < len(segs) && !isLocatorBlockSwap(segs[end-1].Behavior) {
+		used := blockBytes + usedSlots*csidBytes
+		if tail, ok := nextRunTail(segs[end], blockBytes, csidBytes, firstRaw[:blockBytes], 16-used); ok {
+			copy(container[used:], tail)
+			end++
+		}
+	}
 	if usedSlots > 0 {
 		*out = append(*out, netip.AddrFrom16(container))
 	}
 	emitted := len(*out) - startOut
 	return end, emitted < (end - start)
+}
+
+// nextRunTail reports whether spec, the SID right after a NEXT-C-SID run,
+// is packed into the run's last container (RFC 9800 Section 6.2, S10-S14),
+// and returns its Locator-Node and Function bytes when it is. Its behavior
+// must be one that ignores the argument; its block and node length must be
+// the run's, its node and function must fit the free bytes of the
+// container, and its node must be non-zero and its argument zero. The
+// endpoint before it then shifts the container to exactly spec's SID, so
+// spec's node matches it as installed. The container ends there: spec does
+// not shift, so the SID after it starts a new entry.
+func nextRunTail(spec SegmentSpec, blockBytes, csidBytes int, block []byte, free int) ([]byte, bool) {
+	st := spec.Structure
+	if !ignoresArgument(spec.Behavior) || validatePackSID(0, spec.SID) != nil ||
+		int(st.LocatorBlockLen) != blockBytes*8 || int(st.LocatorNodeLen) != csidBytes*8 ||
+		st.FunctionLen%8 != 0 ||
+		int(st.LocatorBlockLen)+int(st.LocatorNodeLen)+int(st.FunctionLen)+int(st.ArgumentLen) > 128 {
+		return nil, false
+	}
+	tailBytes := csidBytes + int(st.FunctionLen)/8
+	if tailBytes > free {
+		return nil, false
+	}
+	raw := spec.SID.As16()
+	if !bytes.Equal(raw[:blockBytes], block) ||
+		allZeroBytes(raw[blockBytes:blockBytes+csidBytes]) ||
+		!allZeroBytes(raw[blockBytes+tailBytes:]) {
+		return nil, false
+	}
+	return raw[blockBytes : blockBytes+tailBytes], true
 }
 
 func validateReplaceCSIDSpec(idx int, spec SegmentSpec) (blockBytes, csidBytes int, raw [16]byte, err error) {

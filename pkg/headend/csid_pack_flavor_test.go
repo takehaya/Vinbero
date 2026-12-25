@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 // Behavior codepoints used below (RFC 8986 and RFC 9800 Table 1).
@@ -95,10 +96,10 @@ func TestPackSegments_OnlyCSIDFlavorSIDsCompress(t *testing.T) {
 			want: addrs("fc00:0:1::", "fc00:0:2::"),
 		},
 		{
-			name: "a classic End ends a NEXT-C-SID run",
+			name: "a classic End that ends a NEXT-C-SID run is packed into its container",
 			segs: append(specsOf(f3216Node, behaviorEndNextCSID, "fc00:0:1::", "fc00:0:2::"),
 				specsOf(f3216Func, behaviorEnd, "fc00:0:3:1::")...),
-			want: addrs("fc00:0:1:2::", "fc00:0:3:1::"),
+			want: addrs("fc00:0:1:2:3:1::"),
 		},
 	}
 	for _, tc := range cases {
@@ -360,5 +361,104 @@ func TestPackSegments_RunEndsAfterLocatorBlockSwap(t *testing.T) {
 				t.Fatalf("got %v, want %v", got.Segments, tc.want)
 			}
 		})
+	}
+}
+
+// The SID right after a NEXT-C-SID run is packed into the run's last
+// container (RFC 9800 Section 6.2, S10-S14) when the shift before it leaves
+// exactly that SID in the DA.
+func TestPackSegments_NextRunEndsWithPlainSID(t *testing.T) {
+	f3216Func := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16}
+	f3216Node := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}
+	f3216FuncArg := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 64}
+	run := func(sids ...string) []SegmentSpec { return specsOf(f3216Node, behaviorEndNextCSID, sids...) }
+	end := func(st bgp.SIDStructure, behavior uint16, sid string) []SegmentSpec {
+		return specsOf(st, behavior, sid)
+	}
+	cat := func(parts ...[]SegmentSpec) []SegmentSpec { return slices.Concat(parts...) }
+
+	for _, tc := range []struct {
+		name string
+		segs []SegmentSpec
+		want []netip.Addr
+	}{
+		{
+			name: "the SID after the folded one starts a new entry",
+			segs: cat(run("fc00:0:1::", "fc00:0:2::"), end(f3216Func, behaviorEnd, "fc00:0:3:1::"), run("fc00:0:4::")),
+			want: addrs("fc00:0:1:2:3:1::", "fc00:0:4::"),
+		},
+		{
+			name: "End.X with its argument length",
+			segs: cat(run("fc00:0:1::"), end(f3216FuncArg, behaviorEndX, "fc00:0:2:e002::")),
+			want: addrs("fc00:0:1:2:e002::"),
+		},
+		{
+			name: "node and function fill the container exactly",
+			segs: cat(run("fc00:0:1::", "fc00:0:2::", "fc00:0:3::", "fc00:0:4::"), end(f3216Func, behaviorEnd, "fc00:0:5:1::")),
+			want: addrs("fc00:0:1:2:3:4:5:1"),
+		},
+		{
+			name: "node and function do not fit the container",
+			segs: cat(run("fc00:0:1::", "fc00:0:2::", "fc00:0:3::", "fc00:0:4::", "fc00:0:5::"), end(f3216Func, behaviorEnd, "fc00:0:6:1::")),
+			want: addrs("fc00:0:1:2:3:4:5:0", "fc00:0:6:1::"),
+		},
+		{
+			name: "argument not zero",
+			segs: cat(run("fc00:0:1::"), end(f3216FuncArg, behaviorEnd, "fc00:0:2:1::7")),
+			want: addrs("fc00:0:1::", "fc00:0:2:1::7"),
+		},
+		{
+			name: "bits beyond the stated function",
+			segs: cat(run("fc00:0:1::"), end(f3216Func, behaviorEnd, "fc00:0:2:1:5::")),
+			want: addrs("fc00:0:1::", "fc00:0:2:1:5::"),
+		},
+		{
+			name: "other block",
+			segs: cat(run("fc00:0:1::"), end(f3216Func, behaviorEnd, "fc00:1:2:1::")),
+			want: addrs("fc00:0:1::", "fc00:1:2:1::"),
+		},
+		{
+			name: "other node length",
+			segs: cat(run("fc00:0:1::"), end(bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 32}, behaviorEnd, "fc00:0:2:1::")),
+			want: addrs("fc00:0:1::", "fc00:0:2:1::"),
+		},
+		{
+			name: "End.DT2M, which reads its argument",
+			segs: cat(run("fc00:0:1::"), end(f3216Func, 0x0018, "fc00:0:2:1::")),
+			want: addrs("fc00:0:1::", "fc00:0:2:1::"),
+		},
+		{
+			name: "a run that ends at End.LBS",
+			segs: cat(end(f3216Node, 0x0060, "fc00:0:1::"), end(f3216Func, behaviorEnd, "fc00:0:2:1::")),
+			want: addrs("fc00:0:1::", "fc00:0:2:1::"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := PackSegments(tc.segs, PackOptions{ForSRPolicyTransport: true})
+			if err != nil {
+				t.Fatalf("PackSegments: %v", err)
+			}
+			if !slices.Equal(got.Segments, tc.want) {
+				t.Fatalf("got %v, want %v", got.Segments, tc.want)
+			}
+		})
+	}
+
+	// At the transport limit: groups of two uN and a classic End fit one
+	// entry each only when the End is folded.
+	var segs []SegmentSpec
+	var want []netip.Addr
+	limit := bpf.MaxSegments - 1
+	for g := 1; g <= limit; g++ {
+		segs = cat(segs, run(fmt.Sprintf("fc00:0:%x::", 3*g), fmt.Sprintf("fc00:0:%x::", 3*g+1)),
+			end(f3216Func, behaviorEnd, fmt.Sprintf("fc00:0:%x:1::", 3*g+2)))
+		want = append(want, netip.MustParseAddr(fmt.Sprintf("fc00:0:%x:%x:%x:1::", 3*g, 3*g+1, 3*g+2)))
+	}
+	got, err := PackSegments(segs, PackOptions{ForSRPolicyTransport: true})
+	if err != nil {
+		t.Fatalf("PackSegments at the limit: %v", err)
+	}
+	if !slices.Equal(got.Segments, want) {
+		t.Fatalf("got %v, want %v", got.Segments, want)
 	}
 }
