@@ -81,6 +81,11 @@ func TestMainRouteChange(t *testing.T) {
 			t.Errorf("%s: change = %+v, want %+v", name, got, want)
 		}
 	}
+	ll := route(unix.RTM_NEWROUTE, unix.RTPROT_KERNEL, func(r *netlink.Route) { r.Dst, r.LinkIndex = mustIPNet(t, "fe80::/64"), 4 })
+	want := MainRouteChanges{Connected: []netip.Prefix{netip.MustParsePrefix("fe80::/64")}, LinkLocal: []int{4}}
+	if got := mainRouteChange(ll); !reflect.DeepEqual(got, want) {
+		t.Errorf("link-local network connected: change = %+v, want %+v", got, want)
+	}
 }
 
 func byAddr(a, b netip.Prefix) int { return a.Addr().Compare(b.Addr()) }
@@ -93,7 +98,7 @@ func TestWatchMainRoutesHandles(t *testing.T) {
 	netlinksub.MinDelay = 300 * time.Millisecond
 
 	calls, release := make(chan MainRouteChanges), make(chan error)
-	stop, err := WatchMainRoutes(t.Context(), zap.NewNop(), func(c MainRouteChanges) error {
+	stop, err := WatchMainRoutes(t.Context(), zap.NewNop(), nil, func(c MainRouteChanges) error {
 		calls <- c
 		return <-release
 	})
@@ -209,7 +214,8 @@ func TestWatchMainRoutesSubscribesAgain(t *testing.T) {
 		t.Helper()
 		select {
 		case <-w.wake:
-			return w.take()
+			c, _, _ := w.take()
+			return c
 		case <-time.After(5 * time.Second):
 			t.Fatal("no change reported")
 			return MainRouteChanges{}

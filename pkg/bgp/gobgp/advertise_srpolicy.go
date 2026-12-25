@@ -71,7 +71,8 @@ func srPolicyAdvKey(color uint32, endpoint netip.Addr, distinguisher uint32) bgp
 // It is the inverse of decodeSRPolicy: the {distinguisher, color, endpoint}
 // NLRI plus an SR Policy Tunnel Encapsulation attribute (Tunnel Type 15)
 // carrying the Preference (type 12) and a single Segment List (type 128) of
-// Type B (SRv6) segments. The next hop rides in MP_REACH_NLRI.
+// Type B (SRv6) segments, with the route targets of the candidate or else
+// NO_ADVERTISE (srPolicyReachAttr). The next hop rides in MP_REACH_NLRI.
 func encodeSRPolicyPath(p bgp.SRPolicy) (*apiutil.Path, error) {
 	if len(p.Candidates) != 1 {
 		return nil, fmt.Errorf("SR Policy advertisement needs exactly one candidate path, got %d", len(p.Candidates))
@@ -124,12 +125,46 @@ func encodeSRPolicyPath(p bgp.SRPolicy) (*apiutil.Path, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build MP_REACH_NLRI: %w", err)
 	}
+	reach, err := srPolicyReachAttr(cp.RouteTargets)
+	if err != nil {
+		return nil, err
+	}
 	attrs := []gobgppkt.PathAttributeInterface{
 		gobgppkt.NewPathAttributeOrigin(0),
+		reach,
 		tunnel,
 		mpReach,
 	}
 	return &apiutil.Path{Family: gobgppkt.RF_SR_POLICY_IPv6, Nlri: nlri, Attrs: attrs}, nil
+}
+
+// srPolicyReachAttr is the attribute that says which headends an SR Policy
+// is for. RFC 9830 Section 4.2.1 has a receiver treat an SR Policy update
+// with neither the NO_ADVERTISE community nor an IPv4-address-format Route
+// Target as malformed, so every advertisement carries one of them:
+//   - route targets naming the intended headends by BGP Identifier (Section
+//     4.1), which lets route reflectors carry the policy to them;
+//   - otherwise NO_ADVERTISE: the policy is sent directly to the headend
+//     (Section 4.1), and a receiver does not pass it on (Section 4.2.3).
+//
+// The Local Administrator field of a route target is 0; RFC 9830 matches
+// only the address.
+func srPolicyReachAttr(rts []netip.Addr) (gobgppkt.PathAttributeInterface, error) {
+	if len(rts) == 0 {
+		return gobgppkt.NewPathAttributeCommunities([]uint32{uint32(gobgppkt.COMMUNITY_NO_ADVERTISE)}), nil
+	}
+	ecs := make([]gobgppkt.ExtendedCommunityInterface, 0, len(rts))
+	for _, rt := range rts {
+		if !rt.Is4() || rt.IsUnspecified() {
+			return nil, fmt.Errorf("SR Policy route target must be a headend's BGP Identifier (a non-zero IPv4 address): %s", rt)
+		}
+		ec, err := gobgppkt.NewIPv4AddressSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, rt, 0, true)
+		if err != nil {
+			return nil, fmt.Errorf("SR Policy route target %s: %w", rt, err)
+		}
+		ecs = append(ecs, ec)
+	}
+	return gobgppkt.NewPathAttributeExtendedCommunities(ecs), nil
 }
 
 // segmentTypeBBFlag is the RFC 9830 Section 2.4.4.2.13 B-Flag indicating that
