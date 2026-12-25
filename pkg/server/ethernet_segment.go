@@ -319,6 +319,9 @@ func (s *EthernetSegmentServer) afterCreate(esi [bpf.ESILen]byte, cfg bpf.EsiCon
 	if !cfg.LocalAttached {
 		s.warnCircuitsLeft(esi, "created as not attached")
 	}
+	if e.RedundancyMode == v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE {
+		s.logger.Warn(vinbero.SingleActiveWarning, zap.String("esi", e.Esi))
+	}
 	// If EVPN auto-advertise is on and this ES is locally attached with an RD,
 	// originate its RT4 (Ethernet Segment route) for DF election, from the
 	// local_pe_src_addr this PE elects with. Non-fatal: the ES data-plane

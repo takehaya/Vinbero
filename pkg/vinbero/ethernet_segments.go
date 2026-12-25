@@ -94,6 +94,10 @@ func (s *EthernetSegments) WriteDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byt
 	return err
 }
 
+// SingleActiveWarning is logged for a segment created or restored in
+// SINGLE_ACTIVE mode, which the data plane does not implement.
+const SingleActiveWarning = "Ethernet Segment in SINGLE_ACTIVE mode forwards as ALL_ACTIVE: a non-DF PE stops only BUM toward the segment and still forwards known unicast in both directions; the mode is recorded only"
+
 // segmentRecord is the saved form of the entry esi_map holds for esi.
 func segmentRecord(esi [bpf.ESILen]byte, e *bpf.EsiEntry, rd string) netresource.ManagedEthernetSegment {
 	var zero [bpf.IPv6AddrLen]byte
@@ -314,6 +318,9 @@ func (s *EthernetSegments) restore() error {
 			return fmt.Errorf("restore the Ethernet Segment %s: %w", r.ESI, err)
 		}
 		s.recordDFLocked(esi, entry.DfPeSrcAddr)
+		if entry.RedundancyMode == uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE) {
+			s.logger.Warn(SingleActiveWarning, zap.String("esi", r.ESI))
+		}
 	}
 	if len(recs) > 0 {
 		s.logger.Info("Ethernet Segments restored from the state file", zap.Int("segments", len(recs)))

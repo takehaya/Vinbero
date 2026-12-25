@@ -372,3 +372,28 @@ func TestEthernetSegmentsOperatorDF(t *testing.T) {
 	}
 	want("after delete", s, [bpf.IPv6AddrLen]byte{}, false)
 }
+
+// A SINGLE_ACTIVE segment of the state file is restored with a warning that
+// it forwards as ALL_ACTIVE.
+func TestEthernetSegmentsRestoreWarnsSingleActive(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	res, err := netresource.NewResourceManager(path, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := res.SaveEthernetSegments([]netresource.ManagedEthernetSegment{
+		{ESI: "01:00:00:00:00:00:00:00:01:00", RedundancyMode: "ESI_REDUNDANCY_MODE_ALL_ACTIVE"},
+		{ESI: "01:00:00:00:00:00:00:00:02:00", RedundancyMode: "ESI_REDUNDANCY_MODE_SINGLE_ACTIVE"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	m := fakeEsiMap{}
+	if err := NewEthernetSegments(m, res, zap.New(core)).restore(); err != nil {
+		t.Fatal(err)
+	}
+	w := logs.FilterMessage(SingleActiveWarning).All()
+	if len(m) != 2 || len(w) != 1 || w[0].ContextMap()["esi"] != "01:00:00:00:00:00:00:00:02:00" {
+		t.Errorf("map = %v, warnings = %+v", m, logs.All())
+	}
+}

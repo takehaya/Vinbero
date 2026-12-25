@@ -551,6 +551,11 @@ enum EsiRedundancyMode {
   ESI_REDUNDANCY_MODE_UNSPECIFIED = 0;
   ESI_REDUNDANCY_MODE_SINGLE_HOMING = 1;
   ESI_REDUNDANCY_MODE_ALL_ACTIVE = 2;
+  // Recorded but not implemented: the data plane forwards as in ALL_ACTIVE.
+  // A non-DF PE stops only BUM toward the segment, as in ALL_ACTIVE, and
+  // still forwards known unicast in both directions. Remote PEs avoid
+  // aliasing only when a per-ES RT1 with the Single-Active bit is advertised
+  // by hand (bgp advertise-evpn-ad --single-active).
   ESI_REDUNDANCY_MODE_SINGLE_ACTIVE = 3;
 }
 
@@ -568,6 +573,8 @@ message EthernetSegment {
   // election receives an RT4 of another PE for the ES; EsCreate and EsList
   // return the DF esi_map holds.
   string df_pe_src_addr = 4;
+  // redundancy_mode is recorded and listed; no forwarding reads it (see
+  // ESI_REDUNDANCY_MODE_SINGLE_ACTIVE).
   EsiRedundancyMode redundancy_mode = 5;
   // rd is the route distinguisher for this Ethernet Segment's RT4 (Ethernet
   // Segment route). When set together with local_attached=true and EVPN

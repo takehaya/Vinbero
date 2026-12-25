@@ -29,6 +29,11 @@ const (
 	EsiRedundancyMode_ESI_REDUNDANCY_MODE_UNSPECIFIED   EsiRedundancyMode = 0
 	EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_HOMING EsiRedundancyMode = 1
 	EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE    EsiRedundancyMode = 2
+	// Recorded but not implemented: the data plane forwards as in ALL_ACTIVE.
+	// A non-DF PE stops only BUM toward the segment, as in ALL_ACTIVE, and
+	// still forwards known unicast in both directions. Remote PEs avoid
+	// aliasing only when a per-ES RT1 with the Single-Active bit is advertised
+	// by hand (bgp advertise-evpn-ad --single-active).
 	EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE EsiRedundancyMode = 3
 )
 
@@ -3933,7 +3938,9 @@ type EthernetSegment struct {
 	// With BGP on, a DF given in EsCreate or EsSetDf stays until BGP DF
 	// election receives an RT4 of another PE for the ES; EsCreate and EsList
 	// return the DF esi_map holds.
-	DfPeSrcAddr    string            `protobuf:"bytes,4,opt,name=df_pe_src_addr,json=dfPeSrcAddr,proto3" json:"df_pe_src_addr,omitempty"`
+	DfPeSrcAddr string `protobuf:"bytes,4,opt,name=df_pe_src_addr,json=dfPeSrcAddr,proto3" json:"df_pe_src_addr,omitempty"`
+	// redundancy_mode is recorded and listed; no forwarding reads it (see
+	// ESI_REDUNDANCY_MODE_SINGLE_ACTIVE).
 	RedundancyMode EsiRedundancyMode `protobuf:"varint,5,opt,name=redundancy_mode,json=redundancyMode,proto3,enum=vinbero.v1.EsiRedundancyMode" json:"redundancy_mode,omitempty"`
 	// rd is the route distinguisher for this Ethernet Segment's RT4 (Ethernet
 	// Segment route). When set together with local_attached=true and EVPN

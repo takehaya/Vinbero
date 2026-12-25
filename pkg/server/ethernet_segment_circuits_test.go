@@ -82,3 +82,22 @@ func TestEthernetSegmentServer_WarnsAboutCircuitsLeft(t *testing.T) {
 		t.Errorf("warning for a segment without circuits: %v", w)
 	}
 }
+
+// A SINGLE_ACTIVE segment is created, with a warning that it forwards as
+// ALL_ACTIVE; an ALL_ACTIVE one gives none.
+func TestEthernetSegmentServer_WarnsSingleActive(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	s := NewEthernetSegmentServer(nil, nil, nil, zap.New(core))
+	s.SetSegments(vinbero.NewEthernetSegments(memEsiMap{}, nil, zap.NewNop()))
+	for _, mode := range []v1.EsiRedundancyMode{v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE, v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE} {
+		e := &v1.EthernetSegment{Esi: "01:00:00:00:00:00:00:00:01:00", LocalAttached: true, LocalPeSrcAddr: "fc00:1::1", RedundancyMode: mode}
+		resp, err := s.EsCreate(context.Background(), connect.NewRequest(&v1.EsCreateRequest{Entries: []*v1.EthernetSegment{e}}))
+		if err != nil || len(resp.Msg.Created) != 1 {
+			t.Fatalf("create %v: %v %+v", mode, err, resp.Msg.Errors)
+		}
+		warned := logs.FilterMessage(vinbero.SingleActiveWarning).TakeAll()
+		if want := mode == v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE; (len(warned) == 1) != want {
+			t.Errorf("%v: %d warnings, want one: %v", mode, len(warned), want)
+		}
+	}
+}
