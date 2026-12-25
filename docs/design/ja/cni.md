@@ -29,7 +29,7 @@ pod netns                              node (host netns)
 ```
 
 - pod 側には IPAM のアドレスを /32 で付けます。IPAM が返した prefix (例: /16) と IPAM の `routes` は、どこにも付けない gateway `169.254.1.1` 経由の経路にします (`onlink`)。gateway の neighbour は host veth の MAC で permanent に置くので、pod は ARP を出しません。host veth には作成時にランダムな locally-administered unicast MAC (`IFLA_ADDRESS`、`NET_ADDR_SET`) を明示して付け、systemd-udev の既定の `MACAddressPolicy=persistent` が作成後に MAC を書き換えないようにします。primary network の default route には触れません。IPAM が `0.0.0.0/0` を返すと ADD は失敗し、primary の経路と同じ宛先の経路も置き換えずに失敗させます
-- host 側の veth は VRF device に enslave します。同じ node の pod 間は kernel の VRF table で折り返します。VRF は vinberod が `VrfCreate` か config の `vrfs.entries[]` で作るので、`internal.bpf.fib_lookup_tbid` が `off` でなく kernel が `BPF_FIB_LOOKUP_TBID` に対応していれば、table は IPv4 / IPv6 の unreachable default で終わります ([vrf.md](vrf.md#kernel-device-facet)、[テナントの分離](#テナントの分離))。この unreachable default がある間、pod が net1 に送った宛先が VRF table にも headend の表にも無ければ、node の kernel が止めて ICMP unreachable を返し、main table には進みません
+- host 側の veth は VRF device に enslave します。同じ node の pod 間は kernel の VRF table で折り返します。VRF は vinberod が `VrfCreate` か config の `vrfs.entries[]` で作るので、config の `vrfs.entries[]` が `no_unreachable_default` を指定せず、`internal.bpf.fib_lookup_tbid` が `off` でなく、kernel が `BPF_FIB_LOOKUP_TBID` に対応していれば、table は IPv4 / IPv6 の unreachable default で終わります ([vrf.md](vrf.md#kernel-device-facet)、[テナントの分離](#テナントの分離))。この unreachable default がある間、pod が net1 に送った宛先が VRF table にも headend の表にも無ければ、node の kernel が止めて ICMP unreachable を返し、main table には進みません
 - host 側に pod の /32 を `proto static` で VRF table に入れます。vinberod の route watcher は redistribute `static` が RTPROT_STATIC だけを拾うので、これが VPNv4 広告の起点になります。pod の permanent neighbour も入れ、End.DT4 の decap 後の `bpf_fib_lookup` が NO_NEIGH に落ちないようにします。binding の `endpoint_behavior` に control plane plugin の codepoint を書くと、同じ /32 を End.DT4 の SID ではなく plugin の SID で広告します ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。CNI plugin の動作は変わりません
 - host veth は `DeviceAttach` で XDP / TC に載せ、`VrfAcAdd` で VRF の ingress AC にします
 - MTU は既定で 1436 です。1500 の underlay から外側 IPv6 header (40) と SID 1 つの SRH (8 + 16) を引いた値です
@@ -267,7 +267,7 @@ iptables -t nat -I POSTROUTING 1 -o vb+ -j RETURN
 ## 導入
 
 1. 各 node を [上記](#node-の準備) のとおり準備します
-2. `make build` で生成される `out/bin/vinbero-cni`、または release の `vinbero-cni` binary を、各 node に `/opt/cni/bin/vinbero` として置きます (`type` の値が binary 名)。`scripts/install_vinbero.sh` が入れるのは `vinberod` と `vinbero` だけで、この binary は DaemonSet の initContainer で配る形を想定しています
+2. `make build` で生成される `out/bin/vinbero-cni` を、各 node に `/opt/cni/bin/vinbero` として置きます (`type` の値が binary 名)。v0.1.1 より後の release では `vinbero-cni_<version>_linux_amd64` としても配布します。それまでは build してください。`scripts/install_vinbero.sh` が入れるのは `vinberod` と `vinbero` だけで、この binary は DaemonSet の initContainer で配る形を想定しています
 3. vinberod を host network で `--bgp-enabled` を付けて動かし、上の設定を入れます
 4. NAD を作ります
 
@@ -295,7 +295,7 @@ pod は `k8s.v1.cni.cncf.io/networks: tenant-a` の annotation で接続しま�
 NAD ごとに VRF が分かれ、pod の通信は次のように VRF の中に閉じます。
 
 - pod の /32 は NAD の `tableId` の VRF table に入り、permanent neighbour は pod ごとの host veth に付きます
-- host veth はその VRF の AC なので、pod が net1 に送った packet は、その VRF の headend entry だけで引かれます。一致しなければ、global VRF も別の VRF も引かずに kernel へ渡し、kernel はその VRF table を引きます。table に無い宛先は unreachable default で止まります。kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合と `internal.bpf.fib_lookup_tbid: "off"` の場合は unreachable default が入らず、table に無い宛先は main table へ進みます ([vrf.md](vrf.md#encap-の外側の経路))
+- host veth はその VRF の AC なので、pod が net1 に送った packet は、その VRF の headend entry だけで引かれます。一致しなければ、global VRF も別の VRF も引かずに kernel へ渡し、kernel はその VRF table を引きます。table に無い宛先は unreachable default で止まります。config の `vrfs.entries[]` がその VRF に `no_unreachable_default` を指定した場合、kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合、`internal.bpf.fib_lookup_tbid: "off"` の場合は unreachable default が入らず、table に無い宛先は main table へ進みます ([vrf.md](vrf.md#encap-の外側の経路))
 - 別の node の pod の /32 は、受信した経路の RT がその VRF の import RT に一致したときだけ、その VRF の headend entry になります
 
 そのため pod が net1 で届くのは、同じ VRF の pod (同じ node なら VRF table で、別の node なら SRv6 で) と、その VRF が import した経路の宛先です。VRF table が unreachable default で終わらない上の場合は、main table の宛先にも届きます。NET_ADMIN を持つ pod が net1 経由の経路を足しても、別の VRF の pod へは encap されません。tenant の AC から来た packet は node の local SID も使えないので、別の VRF の End.DT4 の SID を宛先にしても decap されません ([vrf.md](vrf.md#local-sid-と-ac))。
