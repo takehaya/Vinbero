@@ -310,7 +310,7 @@ func (t *MainTable) mayHoldIPv4(ifindex int, src netip.Addr) (over, from bool) {
 		if !ok || u.typ != unix.RTM_NEWROUTE {
 			continue
 		}
-		from = from || src.IsValid() && r.prefsrc == src
+		from = from || src.IsValid() && r.prefsrc == src && r.protocol != unix.RTPROT_KERNEL
 		over = over || r.over(ifindex)
 	}
 	return over, from
@@ -702,9 +702,12 @@ func (t *mainState) putLocked(p netip.Prefix, rs []mainRoute, before int) {
 }
 
 // countLinks counts r, n times, by the interfaces of its next hops and by its
-// preferred source.
+// preferred source. The kernel's own routes (RTPROT_KERNEL), the routes to
+// the network of each address, are not counted by their source: the kernel
+// removes or replaces them with an event when the address is deleted, so
+// they do not have the copy listed again for a VIP of a network of its own.
 func (t *mainState) countLinks(r mainRoute, n int) {
-	if r.prefsrc.IsValid() {
+	if r.prefsrc.IsValid() && r.protocol != unix.RTPROT_KERNEL {
 		addCount(t.srcs, r.prefsrc, n)
 	}
 	for _, h := range r.hops {

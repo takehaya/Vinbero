@@ -242,6 +242,14 @@ func (w *mainRouteWatch) markAddrDeleted(ifindex int) {
 	w.addrGone[ifindex] = time.Now()
 }
 
+// forgetAddrDeleted forgets the IPv4 address deletions of a link that a
+// lookup found an address on (lookUpAddrs).
+func (w *mainRouteWatch) forgetAddrDeleted(ifindex int) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.addrGone, ifindex)
+}
+
 // overDownLink reports whether one of hops, of a route of family fam, goes
 // over a link set down or deleted lately, or for IPv4 over one that lost an
 // IPv4 address lately (markAddrDeleted), whose routes the kernel removes
