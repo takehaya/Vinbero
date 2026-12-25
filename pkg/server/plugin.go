@@ -98,6 +98,9 @@ type PluginServer struct {
 	// daemon was built without them, in which case those RPCs answer
 	// Unimplemented rather than pretending to work.
 	cplane CplaneManager
+	// cplaneStoreErr is why the configured plugin store could not be
+	// created; nil when there is one or none was configured.
+	cplaneStoreErr error
 }
 
 func NewPluginServer(mapOps *bpf.MapOperations, bpfConstants map[string]any, roEnforce bpf.ROEnforceMode, logger *zap.Logger) *PluginServer {

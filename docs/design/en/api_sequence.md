@@ -452,7 +452,7 @@ sequenceDiagram
 
     Note over Op,GW: Uplink: GTP-U/IPv6 → SRv6 (End.M.GTP6.D)
 
-    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>args_offset: 8}
+    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"],<br/>args_offset: 8}
     GW-->>GW: write aux map (gtp6d variant)
     GW-->>Op: Created
 
@@ -472,6 +472,8 @@ sequenceDiagram
 ```
 
 About `args_offset`: Args.Mob.Session (the TEID and so on) is stored from byte `args_offset` of the 128-bit SID. Args.Mob.Session is 9 bytes for GTP4 (End.M.GTP4.E, H.M.GTP4.D) and 5 bytes for GTP6 (End.M.GTP6.D, End.M.GTP6.D.Di, End.M.GTP6.E, H.M.GTP6.D), so to keep it inside the SID, specify 0-7 for GTP4 and 0-11 for GTP6. The API rejects values outside these ranges. End.M.GTP6.D, H.M.GTP4.D and H.M.GTP6.D write the arguments into a SID the packet is sent to, so `args_offset` cannot be omitted for them and 0 is rejected: a SID starts with its locator, and arguments written from byte 0 would overwrite it and send the packet nowhere. End.M.GTP6.D.Di does not read `args_offset`. Headend modes that do not write Args.Mob.Session, such as H.Encaps, do not use `args_offset`; Headendv4 accepts 0-15 and Headendv6 0-11. H.M.GTP4.D and H.M.GTP6.D write the arguments into the last SID of `segments` (SRH[0]), and into the outer destination only when there is one segment. The SIDs before it are sent as configured, so they still match a /128 SID. In the example above, the arguments go into `fc00:3::3`, and the destination `fc00:2::1` is left unchanged. End.M.GTP4.E and End.M.GTP6.E read the arguments from their own destination address, so the length of `trigger_prefix` must be at most `args_offset`×8 bits (/56 or shorter for `args_offset` 7, /64 or shorter for 8). End.M.GTP6.D writes the arguments into the last SID (SRH[0]), and into the destination too only when the next SID is the last one. It never writes them into its own SID, so its own SID can be registered as a /128.
+
+End.M.GTP6.D takes two forms of input. GTP-U/IPv6 without an SRH, sent by a legacy gNB to the SID (RFC 9433 §6.3), is encapsulated into the SR policy given by `segments` from the source `src_addr`, as H.M.GTP6.D does for a headend entry: the destination is the first SID and the arguments go into the last SID. A SID created without `segments` leaves such packets to the kernel, or to an H.M.GTP6.D headend whose prefix covers the SID, as before. GTP-U carried behind an SRH with Segments Left 1 or more is Vinbero's own form: the SID removes the UDP and GTP-U headers and sends the packet to the next SID of that SRH, with or without `segments`. A GTP-U packet behind an SRH with Segments Left 0 is not converted.
 
 ---
 
