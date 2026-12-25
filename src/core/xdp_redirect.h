@@ -21,6 +21,7 @@
 #include <stdbool.h>
 #include <linux/if_ether.h>
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
 
 #include "core/xdp_stats.h"
 #include "core/decap_meta.h"
