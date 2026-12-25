@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
@@ -1518,8 +1519,13 @@ func TestVrfBgpBind_FiresEvpnReplayOnImportSurface(t *testing.T) {
 
 // fakeCplane counts ReconcileAdvertised calls; the rest of CplaneManager is
 // inert. It stands in for the plugin manager so the binding-to-plugin
-// re-derivation wiring can be asserted.
-type fakeCplane struct{ reconciles int }
+// re-derivation wiring can be asserted. With vrfMu set, it also counts the
+// calls made while that lock was held.
+type fakeCplane struct {
+	reconciles int
+	vrfMu      *sync.Mutex
+	underLock  int
+}
 
 func (f *fakeCplane) Register(context.Context, cplane.Registration) error { return nil }
 func (f *fakeCplane) Unregister(context.Context, string) error            { return nil }
@@ -1528,8 +1534,18 @@ func (f *fakeCplane) Stats() []cplane.PluginStats                         { retu
 func (f *fakeCplane) StatsFor(string) (cplane.PluginStats, bool)          { return cplane.PluginStats{}, false }
 func (f *fakeCplane) Unrestored() []cplane.UnrestoredPlugin               { return nil }
 func (f *fakeCplane) Forget(string) error                                 { return nil }
-func (f *fakeCplane) ReconcileAdvertised(context.Context)                 { f.reconciles++ }
-func (f *fakeCplane) EndtVRFGrantLease() *sync.Mutex                      { return nil }
+func (f *fakeCplane) ReconcileAdvertised(context.Context) {
+	f.reconciles++
+	if f.vrfMu == nil {
+		return
+	}
+	if !f.vrfMu.TryLock() {
+		f.underLock++
+		return
+	}
+	f.vrfMu.Unlock()
+}
+func (f *fakeCplane) EndtVRFGrantLease() *sync.Mutex { return nil }
 
 // A binding edit and an unbind both re-derive plugin advertisements, since a
 // plugin route takes its RD, RTs and cap from the binding. Without this wiring
@@ -1565,6 +1581,83 @@ func TestVrfBgpBindAndUnbindReconcilePluginAdvertisements(t *testing.T) {
 	}
 	if cp.reconciles != afterUnbind {
 		t.Errorf("an unbind that removed nothing still reconciled (%d -> %d)", afterUnbind, cp.reconciles)
+	}
+}
+
+// Re-deriving what the plugins advertise waits for each plugin's apply lock
+// and for GoBGP, so no binding RPC does it while holding the VRF lock, which
+// every VRF, bridge, CNI and SID port check RPC takes. A batch of binds
+// re-derives once, after the last of them.
+func TestVrfBgpBindingEditsReconcilePluginsOutsideTheVrfLock(t *testing.T) {
+	vrfMu := &sync.Mutex{}
+	cp := &fakeCplane{vrfMu: vrfMu}
+	s := NewVrfBgpServer(vrfbgp.NewManager(), &fakeVrfExporter{}, nil, nil, nil, vrfMu)
+	s.SetCplaneManager(cp)
+	ctx := context.Background()
+	binding := func(name string) *v1.VrfBgpBinding {
+		return &v1.VrfBgpBinding{
+			VrfName: name, Rd: "65100:200", DefaultLocator: "LOC1",
+			Families: map[string]*v1.VrfBgpFamily{"vpnv4": vpnTestRT("65000:200", "both")},
+		}
+	}
+	rt := &v1.VrfBgpRouteTarget{Rt: "65000:201", Direction: "import"}
+	calls := []struct {
+		name string
+		call func() error
+	}{
+		{"VrfBgpBind", func() error {
+			resp, err := s.VrfBgpBind(ctx, connect.NewRequest(&v1.VrfBgpBindRequest{
+				Bindings: []*v1.VrfBgpBinding{binding("vrf1"), binding("vrf2")},
+			}))
+			if err == nil && len(resp.Msg.GetErrors()) != 0 {
+				err = fmt.Errorf("%v", resp.Msg.GetErrors())
+			}
+			return err
+		}},
+		{"UpdateBinding", func() error {
+			_, err := s.UpdateBinding(ctx, connect.NewRequest(&v1.UpdateBindingRequest{Binding: binding("vrf1")}))
+			return err
+		}},
+		{"BatchModifyRouteTargets", func() error {
+			_, err := s.BatchModifyRouteTargets(ctx, connect.NewRequest(&v1.BatchModifyRouteTargetsRequest{
+				VrfName: "vrf1",
+				Ops:     []*v1.RouteTargetOp{{Kind: v1.RouteTargetOp_KIND_ADD, Family: "vpnv4", RouteTarget: rt}},
+			}))
+			return err
+		}},
+		{"AddRouteTarget", func() error {
+			_, err := s.AddRouteTarget(ctx, connect.NewRequest(&v1.AddRouteTargetRequest{
+				VrfName: "vrf2", Family: "vpnv4", RouteTarget: rt,
+			}))
+			return err
+		}},
+		{"VrfBgpUnbind", func() error {
+			_, err := s.VrfBgpUnbind(ctx, connect.NewRequest(&v1.VrfBgpUnbindRequest{VrfNames: []string{"vrf1", "vrf2"}}))
+			return err
+		}},
+	}
+	for _, c := range calls {
+		before := cp.reconciles
+		if err := c.call(); err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got := cp.reconciles - before; got != 1 {
+			t.Errorf("%s re-derived the plugin routes %d times, want 1", c.name, got)
+		}
+	}
+	if cp.underLock != 0 {
+		t.Errorf("%d of %d re-derivations ran while the VRF lock was held", cp.underLock, cp.reconciles)
+	}
+
+	// An edit that commits nothing re-derives nothing.
+	before := cp.reconciles
+	if _, err := s.AddRouteTarget(ctx, connect.NewRequest(&v1.AddRouteTargetRequest{
+		VrfName: "vrf1", Family: "vpnv4", RouteTarget: rt,
+	})); connect.CodeOf(err) != connect.CodeNotFound {
+		t.Fatalf("AddRouteTarget on an unbound VRF: %v, want NotFound", err)
+	}
+	if cp.reconciles != before {
+		t.Errorf("a refused edit re-derived the plugin routes")
 	}
 }
 

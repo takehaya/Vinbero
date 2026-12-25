@@ -1246,14 +1246,15 @@ way a grant never points at an ifindex being released. If install comes first, V
 sees the grant and refuses the deletion; if VrfDelete comes first, the device is gone and the
 install's resolution fails.
 This lock is taken only innermost, and inside it only the VRF manager's own lock and BPF maps are
-touched, so it does not deadlock with applyMu or the VRF mutation mutex. Reusing the VRF mutation
-mutex as the grant lock would deadlock. A binding update takes applyMu in `ReconcileAdvertised`
-while holding the mutation mutex (mutation mutex, then applyMu), and a plugin install would take the
-mutation mutex while holding applyMu (applyMu, then mutation mutex), so these two paths run in
-opposite orders.
-VrfDelete itself does not take applyMu, but it shares the mutation mutex with the binding side,
-so reusing it would draw VrfDelete into the same cycle. The dedicated leaf lock takes no part in
-this inversion, so it closes the window safely.
+touched, so it does not deadlock with applyMu or the VRF mutation mutex. The VRF mutation mutex
+is not reused as the grant lock. A plugin install takes the grant lock while holding applyMu, so
+with the mutation mutex in its place an install would wait for every VRF RPC, and a path that
+waits for applyMu while holding the mutation mutex would deadlock with it (mutation mutex, then
+applyMu; applyMu, then mutation mutex). A binding update does not take applyMu under the mutation
+mutex: it releases the mutation mutex before `ReconcileAdvertised` takes applyMu, so that its wait
+for each plugin's applyMu and for GoBGP does not hold up the VRF, bridge, CNI and SID port check
+RPCs, which take the mutation mutex. The dedicated leaf lock takes no part in this inversion, so
+it closes the window safely.
 The install side's resolve checks that the kernel device exists in addition to the manager's
 record. A VrfDelete whose teardown got through netlink but whose state persist failed returns an
 error and leaves the old record in the manager, so trusting only the manager would allow writing
@@ -2377,8 +2378,6 @@ The next candidates are:
   they share an anonymous producer. An EVPN withdraw deletes the path without looking at the producer,
   so adding a name is not enough.
 - Tracking of local SIDs from before the inventory was introduced, and of advertisements across restarts.
-- Moving binding re-derivation out of the RPC critical section. Currently commitBinding
-  re-advertises every plugin's routes while holding the shared mutex.
 - A reconcile at startup that checks the decap-grant map against the kernel and prunes stale grants
   (see the data plane boundary section).
 - Tying together the identity and readiness of the control plane half and the data plane half
