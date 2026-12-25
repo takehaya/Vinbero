@@ -1000,7 +1000,7 @@ func (s *BgpRouteServer) withdrawOneEvpnPrefix(ctx context.Context, k *v1.BgpEvp
 	key := bgp.EVPNIPPrefixKey{
 		RD:          canonicalizeRD(s.evpn, k.GetRd()),
 		EthernetTag: k.GetEthernetTag(),
-		Prefix:      pfx.Masked().String(),
+		Prefix:      canonicalPrefix(pfx.String()),
 	}
 	matchPrefix := func(ep netresource.ManagedBgpEvpnPrefix) bool {
 		return canonicalizeRD(s.evpn, ep.RD) == key.RD && ep.EthernetTag == key.EthernetTag && canonicalPrefix(ep.Prefix) == key.Prefix

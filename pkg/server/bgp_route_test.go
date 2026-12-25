@@ -973,3 +973,30 @@ func TestBgpRoute_EvpnPrefixRefusesNonUnicastRouterMAC(t *testing.T) {
 		})
 	}
 }
+
+// A mapped prefix shorter than /96 masks to a plain IPv6 prefix (/0 to
+// ::/0). The RPC keeps it as given, so the encoder still sees, and refuses,
+// the mapped form, and a withdraw of it does not name a real ::/0.
+func TestBgpRoute_EvpnPrefixKeepsMappedPrefixUnmasked(t *testing.T) {
+	fe := &fakeEvpnAdv{}
+	s := NewBgpRouteServer(&fakeAdvertiser{}, nil, fe, nil, nil, nil)
+	if _, err := s.BgpAdvertiseEvpnPrefix(context.Background(), connect.NewRequest(&v1.BgpAdvertiseEvpnPrefixRequest{
+		Prefixes: []*v1.BgpEvpnPrefix{{
+			Rd: "65000:100", RouteTargets: []string{"65000:200"},
+			Prefix: "::ffff:10.0.0.1/0", Sid: "fd00:1:1:40::", NextHop: "2001:db8::1",
+		}},
+	})); err != nil {
+		t.Fatalf("BgpAdvertiseEvpnPrefix: %v", err)
+	}
+	if len(fe.prefixPushed) != 1 || fe.prefixPushed[0].Prefix != "::ffff:10.0.0.1/0" {
+		t.Fatalf("pushed %+v, want the prefix ::ffff:10.0.0.1/0 as given", fe.prefixPushed)
+	}
+	if _, err := s.BgpWithdrawEvpnPrefix(context.Background(), connect.NewRequest(&v1.BgpWithdrawEvpnPrefixRequest{
+		Keys: []*v1.BgpEvpnPrefixKey{{Rd: "65000:100", Prefix: "::ffff:10.0.0.1/0"}},
+	})); err != nil {
+		t.Fatalf("BgpWithdrawEvpnPrefix: %v", err)
+	}
+	if len(fe.prefixWithdrawn) != 1 || fe.prefixWithdrawn[0].Prefix != "::ffff:10.0.0.1/0" {
+		t.Errorf("withdrawn %+v, want the key ::ffff:10.0.0.1/0, not ::/0", fe.prefixWithdrawn)
+	}
+}
