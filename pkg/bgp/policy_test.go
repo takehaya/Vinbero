@@ -159,7 +159,7 @@ func TestRoutePolicyNormalize_ConditionsAndActions(t *testing.T) {
 					Med:            &MedModAction{Op: MedModAdd, Value: -50},
 					AsPrepend:      &AsPrependAction{ASN: 0, Repeat: 3},
 					Community:      &CommunityModAction{Op: CommunityModAdd, Values: []string{"65001:100", "no-export"}},
-					ExtCommunity:   &CommunityModAction{Op: CommunityModReplace, Values: []string{"rt:65001:100", "rt:1.0:100", "rt:65536:100", "soo:4294967295:1", "rt:0.65000:1", "rt:192.0.2.1:10", "rt:2001:db8::1:10", "soo:65001:200", "encap:gre", "lb:65001:1000", "valid"}},
+					ExtCommunity:   &CommunityModAction{Op: CommunityModReplace, Values: []string{"rt:65001:100", "rt:1.0:100", "rt:65536:100", "soo:4294967295:1", "rt:0.65000:1", "rt:065000:1", "rt:070000:01", "rt:192.0.2.1:10", "rt:2001:db8::1:10", "soo:65001:200", "encap:gre", "lb:65001:1000", "valid"}},
 					LargeCommunity: &CommunityModAction{Op: CommunityModRemove, Values: []string{"^65001:.*:100$"}},
 					NextHop:        "self",
 				},
@@ -242,8 +242,11 @@ func TestRoutePolicyNormalize_ConditionsAndActions(t *testing.T) {
 		{"ext_community add 4-octet ASN with a 32-bit value", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
 			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:65536:65536"}}},
 		}}}},
-		{"ext_community add 4-octet ASN with a leading zero", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
-			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:065536:1"}}},
+		{"ext_community add dotted ASN with a 32-bit value", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
+			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:1.0:65536"}}},
+		}}}},
+		{"ext_community add IPv4-mapped IPv6 administrator", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
+			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:::ffff:192.0.2.1:1"}}},
 		}}}},
 		{"ext_community add ASN beyond 32 bits", RoutePolicy{Name: "p", Statements: []PolicyStatement{{
 			Name: "10", Actions: PolicyActions{ExtCommunity: &CommunityModAction{Op: CommunityModAdd, Values: []string{"rt:4294967296:1"}}},

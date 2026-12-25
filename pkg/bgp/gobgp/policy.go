@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
 )
 
 func gobgpStatementName(policyName, stmtName string) string {
@@ -607,7 +608,7 @@ func definedSetToAPI(d bgp.DefinedSet) *gobgpapi.DefinedSet {
 // the anchored, escaped text of that value: rt:^1\.4464:100$. Any other
 // pattern is a regular expression the operator wrote and goes unchanged.
 func extCommunityPatternToAPI(p string) string {
-	sub, text, ok := gobgpExtCommunityText(p)
+	sub, text, ok := gobgpExtCommunityText(bgp.ExactExtCommunityValue(p))
 	if !ok {
 		return p
 	}
@@ -618,17 +619,16 @@ func extCommunityPatternToAPI(p string) string {
 // replace. GoBGP parses 70000:100 as a 2-octet AS cut to 16 bits, so a
 // 4-octet AS goes in the dotted form it parses as one.
 func extCommunityValueToAPI(v string) string {
-	sub, text, ok := gobgpExtCommunityText(v)
+	sub, text, ok := gobgpExtCommunityText(bgp.ExtCommunityActionValue(v))
 	if !ok {
 		return v
 	}
 	return sub + ":" + text
 }
 
-// gobgpExtCommunityText returns the text GoBGP prints the one value of an
-// rt: or soo: pattern in, and false for a pattern that names no one value.
-func gobgpExtCommunityText(p string) (subtype, text string, ok bool) {
-	sub, id, exact := bgp.ExactExtCommunityValue(p)
+// gobgpExtCommunityText returns the text GoBGP prints a parsed rt: or soo:
+// value in, and false when there is no value.
+func gobgpExtCommunityText(sub string, id vpnid.ID, exact bool) (subtype, text string, ok bool) {
 	if !exact {
 		return "", "", false
 	}

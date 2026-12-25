@@ -964,10 +964,13 @@ func validateExtCommunityValue(s string) error {
 	}
 	switch strings.ToLower(prefix) {
 	case "rt", "soo":
-		if _, _, exact := ExactExtCommunityValue(s); exact {
-			return nil
+		if strings.Count(val, ":") > 1 {
+			return validateExtCommunityIPv6AdminLocal(s, val)
 		}
-		return validateExtCommunityAdminLocal(s, val)
+		if _, err := vpnid.Parse(val); err != nil {
+			return fmt.Errorf("invalid ext_community %q: %w", s, err)
+		}
+		return nil
 	case "encap":
 		if _, ok := validEncapTunnels[val]; !ok {
 			return fmt.Errorf("invalid encap ext_community %q", s)
@@ -980,42 +983,22 @@ func validateExtCommunityValue(s string) error {
 	}
 }
 
-func validateExtCommunityAdminLocal(full, val string) error {
+// validateExtCommunityIPv6AdminLocal checks an rt: or soo: value whose
+// administrator is an IPv6 address (RFC 5701), which vpnid does not take.
+func validateExtCommunityIPv6AdminLocal(full, val string) error {
 	idx := strings.LastIndexByte(val, ':')
-	if idx <= 0 || idx == len(val)-1 {
-		return fmt.Errorf("invalid ext_community %q: want <admin>:<local>", full)
-	}
 	admin, local := val[:idx], val[idx+1:]
-	if addr, err := netip.ParseAddr(admin); err == nil && addr.Zone() == "" && !addr.Is4In6() {
-		if addr.Is6() {
-			canon := addr.String()
-			if !isHexASCII(admin[0]) || !isHexASCII(admin[len(admin)-1]) ||
-				!isHexASCII(canon[0]) || !isHexASCII(canon[len(canon)-1]) {
-				return fmt.Errorf("invalid ext_community %q: IPv6 address must start and end with a hex digit", full)
-			}
-		}
-		if _, err := strconv.ParseUint(local, 10, 16); err != nil {
-			return fmt.Errorf("invalid ext_community %q: local admin must fit uint16", full)
-		}
-		return nil
+	addr, err := netip.ParseAddr(admin)
+	if err != nil || !addr.Is6() || addr.Zone() != "" || addr.Is4In6() || local == "" {
+		return fmt.Errorf("invalid ext_community %q: want <AS>:<local>, <IPv4>:<local> or <IPv6>:<local>", full)
 	}
-	if hi, lo, dotted := strings.Cut(admin, "."); dotted {
-		if _, err := strconv.ParseUint(hi, 10, 16); err != nil {
-			return fmt.Errorf("invalid ext_community %q: 4-octet ASN high half out of uint16 range", full)
-		}
-		if _, err := strconv.ParseUint(lo, 10, 16); err != nil {
-			return fmt.Errorf("invalid ext_community %q: 4-octet ASN low half out of uint16 range", full)
-		}
-		if _, err := strconv.ParseUint(local, 10, 16); err != nil {
-			return fmt.Errorf("invalid ext_community %q: local admin for 4-octet ASN must fit uint16", full)
-		}
-		return nil
+	canon := addr.String()
+	if !isHexASCII(admin[0]) || !isHexASCII(admin[len(admin)-1]) ||
+		!isHexASCII(canon[0]) || !isHexASCII(canon[len(canon)-1]) {
+		return fmt.Errorf("invalid ext_community %q: IPv6 address must start and end with a hex digit", full)
 	}
-	if _, err := strconv.ParseUint(admin, 10, 16); err != nil {
-		return fmt.Errorf("invalid ext_community %q: 2-octet ASN out of uint16 range (use dotted high.low:local for 4-octet ASNs)", full)
-	}
-	if _, err := strconv.ParseUint(local, 10, 32); err != nil {
-		return fmt.Errorf("invalid ext_community %q: local admin must fit uint32", full)
+	if _, err := strconv.ParseUint(local, 10, 16); err != nil {
+		return fmt.Errorf("invalid ext_community %q: local admin must fit uint16", full)
 	}
 	return nil
 }
@@ -1056,10 +1039,11 @@ var (
 	reExtCommunityExactShape = regexp.MustCompile(`^[0-9]+(\.[0-9]+)*:[0-9]+$`)
 )
 
-// ExactExtCommunityValue reports whether an rt: or soo: ext_community value
+// ExactExtCommunityValue reports whether an rt: or soo: ext_community pattern
 // names one value written as vinbero prints route targets (65000:100,
 // 70000:100, 1.4464:100, 0.65000:100, 192.0.2.1:100), and returns its
-// subtype as written and the parsed value.
+// subtype as written and the parsed value. A leading zero makes it no such
+// pattern: ^065000:1$ never matched, and must not start to.
 //
 // GoBGP reads a defined set entry or a removal value as a regular expression
 // of the text it prints, which spells a 4-octet AS in the dotted form
@@ -1068,6 +1052,17 @@ var (
 // regular expression, an IPv6 address, an lb: or encap: value) goes to GoBGP
 // as written.
 func ExactExtCommunityValue(s string) (subtype string, id vpnid.ID, ok bool) {
+	return parseExtCommunityID(s, true)
+}
+
+// ExtCommunityActionValue is ExactExtCommunityValue for an add or replace
+// value, which names a value rather than matching text: leading zeros are
+// dropped, as in other route targets written outside a binding.
+func ExtCommunityActionValue(s string) (subtype string, id vpnid.ID, ok bool) {
+	return parseExtCommunityID(s, false)
+}
+
+func parseExtCommunityID(s string, strict bool) (string, vpnid.ID, bool) {
 	sub, val, found := strings.Cut(s, ":")
 	if !found {
 		return "", vpnid.ID{}, false
@@ -1077,7 +1072,7 @@ func ExactExtCommunityValue(s string) (subtype string, id vpnid.ID, ok bool) {
 	default:
 		return "", vpnid.ID{}, false
 	}
-	if !reExtCommunityExactShape.MatchString(val) || vpnid.ValidateRouteTarget(val) != nil {
+	if !reExtCommunityExactShape.MatchString(val) || (strict && vpnid.ValidateRouteTarget(val) != nil) {
 		return "", vpnid.ID{}, false
 	}
 	id, err := vpnid.Parse(val)
