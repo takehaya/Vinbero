@@ -385,8 +385,9 @@ func collectDesiredEVPN(desired []peerDesired) (map[string]peerDesired, map[bpf.
 
 // deletePeerMacs removes the owner's FDB entries that point at the peer pk,
 // which is about to go: the ones the declaration keeps are written again at
-// their own peer. entries is the FDB as it is now; a MAC that is not in it
-// (an owner record whose entry is gone) is removed too.
+// their own peer, so one an earlier run left stays so (leftFdb). entries is
+// the FDB as it is now; a MAC that is not in it (an owner record whose entry
+// is gone) is removed too.
 func (s *compositionMaps) deletePeerMacs(owner bpf.OwnerTag, pk bpf.BdPeerKey, fdbs map[bpf.FdbKey]bpf.OwnerTag, entries map[bpf.FdbKey]*bpf.FdbEntry, rs *restoredEVPN) error {
 	var errs []error
 	for fk, fo := range fdbs {
@@ -424,9 +425,12 @@ func (s *compositionMaps) pruneStaleEVPN(
 		if _, keep := macWant[fk]; !keep {
 			if err := s.maps.DeleteFdbOwned(fk.BdId, net.HardwareAddr(fk.Mac[:]), owner); err != nil {
 				errs = append(errs, err)
+				continue
 			}
+			rs.removedFdb(fk)
 		}
 	}
+	rs.forgetGoneFdb(owner, fdbs, macWant)
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
@@ -465,8 +469,11 @@ func (s *compositionMaps) pruneStalePeers(
 			// Restored FDB entries no declaration took over still forward
 			// over it: it is restored again, and goes with them.
 			rs.peers[pk] = struct{}{}
-		} else if _, err := s.maps.DeleteBdPeerOwned(pk.BdId, pk.Index, owner); err != nil {
-			return err
+		} else {
+			if _, err := s.maps.DeleteBdPeerOwned(pk.BdId, pk.Index, owner); err != nil {
+				return err
+			}
+			rs.removedPeer(pk)
 		}
 		for k, v := range current {
 			if v == pk {
@@ -644,6 +651,24 @@ func (s *compositionMaps) flush(owner bpf.OwnerTag) error {
 		s.fdbRemoved()
 	}
 	return nil
+}
+
+// flushNotLeft removes what owner holds but the EVPN entries an earlier run
+// of the daemon left: those no declaration took over, and those one did,
+// which are restored again.
+func (s *compositionMaps) flushNotLeft(owner bpf.OwnerTag) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.giveBackLeft(owner); err != nil {
+		return err
+	}
+	if err := s.applyUplinks(owner, nil, true); err != nil {
+		return err
+	}
+	return s.applyEVPN(owner, nil, true)
 }
 
 func countOwner[K comparable](entries map[K]bpf.OwnerTag, owner bpf.OwnerTag) int {

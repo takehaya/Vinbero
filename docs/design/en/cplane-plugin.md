@@ -694,16 +694,20 @@ passes them to the new instance at takeover. Traps are recorded the same way. Gr
 previous instance made deletion targets are deleted before the takeover.
 
 Outputs that name no sources (composition, groups that name no sources, groups restored after
-a daemon restart, service entries, advertisements, local SIDs) are handled strictly as before.
-The host deletes them, and until the deletion finishes it holds cleanup pending and stops
-publication. Under `KEEP` and `REMOVE`, this deletion keeps the headend of groups that name
-sources. Even if the deletion fails, the groups that were to be deleted are removed from the
-record and are not written back by a later full apply. In addition to the worker's timer, the
-sweeper retries this deletion with an interval doubling from 1 second to 15 seconds.
+a daemon restart, service entries, advertisements, local SIDs) are deleted by the host, and
+until the deletion finishes it holds cleanup pending and stops publication. There is one
+exception. After a daemon restart, and only under `KEEP`, this deletion leaves out the headend,
+local SIDs and EVPN entries that the previous run left
+([daemon restart and restored groups](#daemon-restart-and-restored-groups)). Under `KEEP` and
+`REMOVE`, this deletion keeps the headend of groups that name sources. Even if the deletion
+fails, the groups that were to be deleted are removed from the record and are not written back
+by a later full apply. In addition to the worker's timer, the sweeper retries this deletion
+with an interval doubling from 1 second to 15 seconds.
 
 When an instance traps, the transaction is discarded. Under `KEEP` and `REMOVE`, outputs that
 name no sources are deleted, and groups that name sources are kept and declared again in the
-restart's replay. However, if the trapped delivery contained an event that withdraws a source,
+restart's replay. The exception above holds here too: under `KEEP`, what the previous run left
+stays. However, if the trapped delivery contained an event that withdraws a source,
 the groups that name that source are deleted before the restart (see the source withdrawal
 section). Groups the replay has not yet reached are treated as affected from the time of the trap.
 Even if the replay keeps failing, they disappear after T_stale under `KEEP` and at once under
@@ -862,17 +866,53 @@ states all of the plugin's EVPN entries each time.
   settled. A deletion that fails is tried again every second.
 - Until they are deleted, the kept entries are held beside the declared ones, so for that
   time the owner can hold more forwarding entries than `quotas.max_headend_entries` allows.
-- A flush of the owner (unregistration, registering again while running, input cleanup)
-  deletes the kept entries with the rest.
+- A flush of the owner (unregistration, registering again while running) deletes the kept
+  entries with the rest. Whether an input cleanup keeps them depends on `on_input_loss`, as
+  described next.
+
+When the daemon restarts, the peers send their routes again all at once, and that is when a
+plugin's queue is most likely to overflow. What happens to the outputs the previous run left
+(headend, local SIDs, and the EVPN entries kept under graceful restart) when the queue overflows
+or an instance traps while they exist depends on `on_input_loss`.
+
+| `on_input_loss` | Outputs the previous run left |
+|---|---|
+| `KEEP` (default) | Kept. Only the limits after a restart described above delete them |
+| `REMOVE` | Deleted at once, together with the other outputs that name no sources |
+| `STRICT` | Deleted at once, together with all of the plugin's outputs |
+
+- `KEEP` keeps them because, until the routes have been read again, the host cannot tell whether
+  an output of the previous run is still correct. What the dropped events said is settled by the
+  replay's declaration, as in a restart that loses no input. Dropped events are counted in
+  `dropped_events` and made up for by a replay.
+- Outputs that a declaration naming no sources had taken over are not deleted under `KEEP`
+  either: they go back to the restored state with the value written last. Outputs that such a
+  declaration created in this run are deleted. An output taken over by a group that names
+  sources is handled as part of that group (see the input loss and T_stale section).
+- A kept local SID keeps its address and waits to be declared again, also when a declaration of
+  this run changed its settings at that address. A local SID of the previous run that is draining
+  goes on draining, whichever run began the drain. When a declaration of this run moved a local
+  SID to another address, the SID at the new address is an output of this run.
+- An output of the previous run that a declaration of this run deleted is an output of this run
+  when it is declared again. When everything the previous run left had been taken over and the
+  plugin is registered again while running, the new registration counts all of it as outputs of
+  this run.
+- `KEEP` protects these outputs only for a time. The headend and EVPN entries are protected until
+  the first complete declaration of a replay started after synchronization is settled has been
+  applied, or until 5 seconds after it is settled, whichever comes first. Local SIDs are
+  protected until 5 seconds after it is settled. A queue overflow after that deletes them like
+  the other outputs that name no sources.
+- When the plugin stops, and for faults where the host cannot show correct input, everything is
+  deleted under any setting, including what the previous run left.
 
 There are three limits an operator sees.
 
 - The limit after settlement is fixed at 5 seconds and cannot be changed by configuration.
   Outputs the replay did not declare again within those 5 seconds (including local SIDs not
   yet taken over) disappear for a while and are written again when they are declared.
-- If input is lost, including by a queue overflow, while restored groups or local SIDs not
-  yet taken over exist, the restored groups and those local SIDs disappear together with the
-  other outputs. They do not come back until the replay declares them again.
+- When `on_input_loss` is `REMOVE` or `STRICT`, a queue overflow while outputs of the previous
+  run exist deletes those outputs, and they do not come back until the replay declares them
+  again. Only `KEEP` protects them from the burst of routes after a restart.
 - Only registrations where no plugin of the same name is running take over. Registering
   again, while it is running, a plugin that has restored groups or local SIDs not yet taken
   over deletes the restored groups and the owner's other outputs and rebuilds them from the new

@@ -229,6 +229,7 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...), decapVRF: want.DecapVRF,
 		argumentLen: want.ArgumentLen, prefixLen: prefixLen,
 		reservation: reservation, stranded: true, generation: generation,
+		restored: got.leftAt(sid),
 	})
 	if err != nil {
 		return AllocatedSID{}, false, err
