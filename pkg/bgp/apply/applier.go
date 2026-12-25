@@ -503,6 +503,9 @@ func (a *Applier) SetEarlierFDBRemoved(f func()) {
 // hold vpnMu.
 func (a *Applier) flushVPNFreedLocked() {
 	t := a.vpnGroups
+	if a.rt5GW.takeReplayOwed() {
+		t.replay[bgp.FamilyEVPN] = struct{}{}
+	}
 	if a.replaying.Load() {
 		return
 	}
