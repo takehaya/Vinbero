@@ -688,7 +688,9 @@ func (a *Applier) composeMUPT1ST(st *mupSessionState, endpoint netip.Addr) (stri
 			a.uninstallMUPT1ST(st)
 		}
 		// Log the deferral only on the transition into it, not on every unrelated
-		// ISD/DSD event that re-reconciles this still-deferred session.
+		// ISD/DSD event that re-reconciles this still-deferred session. A wait
+		// for another session's entry after it is a new one (logMUPStandby).
+		st.heldBy = ""
 		if !st.deferLogged {
 			a.logger.Info("MUP T1ST downlink deferred (no interwork SID yet)",
 				zap.String("ue_prefix", r.Prefix), zap.String("endpoint", r.Endpoint))
@@ -1320,6 +1322,7 @@ func (a *Applier) deferMUPT2STNoSID(st *mupSessionState) bool {
 		return a.mupFailed()
 	}
 	// Log the deferral only on the transition into it (see reconcileMUPT1ST).
+	st.heldBy = ""
 	if !st.deferLogged {
 		a.logger.Info("MUP T2ST uplink deferred (no direct SID yet)",
 			zap.String("endpoint", st.route.Endpoint), zap.Uint32("teid", st.route.TEID))

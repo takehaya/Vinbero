@@ -934,3 +934,31 @@ func TestApplyMUP_T2ST_WaitingSessionReleasesGateWithoutLocator(t *testing.T) {
 		t.Fatalf("gate references in vrf-x = %d with no uplink there", n)
 	}
 }
+
+// A waiting session whose SID stops resolving and resolves again logs its
+// new wait for the entry.
+func TestApplyMUP_StandbyLoggedAgainAfterDeferral(t *testing.T) {
+	const msg = "not installed while another session holds the same data-plane entry"
+	unusable := func(ev bgp.RouteEvent) bgp.RouteEvent {
+		ev.MUP.SRv6SID = "::" // no SID resolves
+		return ev
+	}
+	for _, tc := range []struct {
+		name string
+		ev   func(rd string) bgp.RouteEvent
+	}{
+		{"T1ST", func(rd string) bgp.RouteEvent { return dupT1ST(rd, 0x100, false) }},
+		{"T2ST", func(rd string) bgp.RouteEvent { return dupT2ST(rd, false) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newDupRDApplier(t, newMUPOwnedUplinkFake())
+			d.Apply(tc.ev("65100:1"))
+			d.Apply(tc.ev("65100:2"))
+			d.Apply(unusable(tc.ev("65100:2")))
+			d.Apply(tc.ev("65100:2"))
+			if n := d.logs.FilterMessageSnippet(msg).Len(); n != 2 {
+				t.Fatalf("standby logged %d times, want 2", n)
+			}
+		})
+	}
+}
