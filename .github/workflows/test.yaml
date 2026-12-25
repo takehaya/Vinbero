@@ -55,6 +55,7 @@ jobs:
     needs: gate
     if: ${{ !cancelled() && needs.gate.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -94,6 +95,8 @@ jobs:
   unit-test:
     name: Unit Test
     runs-on: ubuntu-24.04
+    # Above go test's own -timeout, whose output names the test that hangs.
+    timeout-minutes: 45
     needs: build
     # An explicit condition: the implicit success() also checks the
     # skipped gate job behind build and would skip this job.
@@ -190,6 +193,7 @@ jobs:
   unit-test-cplane:
     name: Unit Test (cplane ${{ matrix.shard }}/${{ strategy.job-total }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     needs: build
     # An explicit condition: the implicit success() also checks the
     # skipped gate job behind build and would skip this job.
@@ -249,6 +253,7 @@ jobs:
   unit-test-cplane-harness:
     name: Unit Test (cplane harness)
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     needs: build
     # An explicit condition: the implicit success() also checks the
     # skipped gate job behind build and would skip this job.
@@ -274,6 +279,7 @@ jobs:
   sdk-archive-verify:
     name: SDK Archive Verify
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     needs: build
     # An explicit condition: the implicit success() also checks the
     # skipped gate job behind build and would skip this job.
@@ -304,6 +310,7 @@ jobs:
     needs: gate
     if: ${{ !cancelled() && needs.gate.outputs.run != 'false' }}
     runs-on: ubuntu-24.04
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -355,6 +362,9 @@ jobs:
   integration-test:
     name: Integration Test - ${{ matrix.example }}${{ matrix.bum_mode != 'tc' && format(' (bum_mode {0})', matrix.bum_mode) || '' }}
     runs-on: ubuntu-24.04
+    # The longest example takes about 11 minutes; without a bound a runner that
+    # stalls holds the job for 6 hours.
+    timeout-minutes: 25
     needs: build
     # An explicit condition: the implicit success() also checks the
     # skipped gate job behind build and would skip this job.
