@@ -220,7 +220,7 @@ input policy の下では、`Client.ApplyGroups` が headend を group ごとに
 headend を持たない group は削除されます。
 空の key は予約されています。
 key は NUL で始まらない UTF-8 の文字列です。
-IP と VPN の family の BGP の経路の key は生の byte 列 (VPN の family では RD から始まる) なので、RD と prefix や 16 進の文字列にしてから key に使います。
+IP、VPN、opaque の family の BGP の経路の key は生の byte 列 (VPN の family では RD から始まる) なので、RD と prefix や 16 進の文字列にしてから key に使います。
 `Sources` には、その group を作るのに使った各 path の `Route.SourceHandle` を挙げます。
 host は handle を path の識別子から導くので、更新とその withdraw は同じ handle を持ちます。
 
@@ -293,7 +293,7 @@ EVPN と MUP は別の NLRI の識別子が必要なので、この view では�
 BGP の replay は view を空にし、終わりの marker が来るまで、batch と tick をまたいで `Pending()` を抑えます。
 ほかの source の marker は、これを変えません。
 `TrackPrefixes` を使わない場合は、空のまま完了した replay も pending になるので、古い headend の entry を prune できます。
-`TrackPrefixes` を使う場合の `Pending()` は変わった prefix だけを表すので、view が保持する経路を 1 つも渡さなかった replay の後は false のままです。
+`TrackPrefixes` を使う場合の `Pending()` は変わった prefix だけを表すので、prefix を 1 つも変えなかった replay (view が保持する経路を 1 つも渡さなかった replay など) の後は false のままです。
 group を宣言する plugin は、replay が終わるたび (batch に BGP の終わりの marker があるとき) に `CompleteGroups` を呼びます。
 変わった group が無ければ group を渡さずに呼びます。
 呼ばないと、host は replay で宣言されなかった group を残します。

@@ -11,12 +11,13 @@ import (
 // GroupReplace is one group's whole content in a groups declaration.
 //
 // A group is a set of headend entries under a key the plugin chooses, such
-// as a prefix. The key is text: valid UTF-8, not starting with NUL. An IP
-// or VPN family's BGP route key is raw bytes (a VPN family's starts with
-// the RD), so format it, as RD and prefix or in hex, before using it as a
-// key. A declaration names only the groups that changed; the host applies
-// the difference to what each one held and leaves the groups it does not
-// name as they are. A group with no headends is deleted.
+// as a prefix. The key is text: valid UTF-8, not starting with NUL. A BGP
+// route key (Route.OpaqueRouteKey, an IP or VPN family's BGPPath.RouteKey)
+// is raw bytes (a VPN family's starts with the RD), so format it, as RD
+// and prefix or in hex, before using it as a key. A declaration names only
+// the groups that changed; the host applies the difference to what each
+// one held and leaves the groups it does not name as they are. A group
+// with no headends is deleted.
 //
 // A replay of the plugin's input restates its state. During one, declare
 // every group the plugin wants (as each one's routes arrive, or all at the

@@ -212,8 +212,8 @@ Under an input policy, `Client.ApplyGroups` declares headends per group: each
 `GroupReplace` states one group's whole content under a key the plugin
 chooses, and a declaration names only the groups that changed. A group with no
 headends is deleted; the empty key is reserved. A key is UTF-8 text that does
-not start with NUL: an IP or VPN family's BGP route key is raw bytes (a VPN
-family's starts with the RD), so format it, as RD and prefix or in hex, before
+not start with NUL: a BGP route key of an IP, VPN or opaque family is raw
+bytes (a VPN family's starts with the RD), so format it, as RD and prefix or in hex, before
 using it as a key. `Sources` names the
 `Route.SourceHandle` of each path the group was built from; the host derives
 the handle from the path's identity, so an update and its withdrawal carry the
@@ -302,10 +302,11 @@ replay clears the view and suppresses `Pending()` across batches and ticks until
 its end marker. Markers for other sources do not alter it. Without
 `TrackPrefixes`, an empty completed replay is pending too, so stale headend
 entries can be pruned. With `TrackPrefixes`, `Pending()` names changed prefixes
-only, so a replay that delivered no route the view keeps leaves it false: a plugin that
-declares groups calls `CompleteGroups` at the end of every replay (when a batch
-holds the BGP end marker), with no groups if none changed, or the host keeps
-the groups the replay did not declare. As above, it does not call it when a
+only, so a replay that changed no prefix (one that delivered no route the
+view keeps, say) leaves it false: a plugin that declares groups calls
+`CompleteGroups` at the end of every replay (when a batch holds the BGP end
+marker), with no groups if none changed, or the host keeps the groups the
+replay did not declare. As above, it does not call it when a
 group of that replay could not be declared. The zero value accepts live events
 before any replay marker arrives.
 

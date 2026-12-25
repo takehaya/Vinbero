@@ -445,8 +445,9 @@ owner と lease が扱うのは同じ key の奪い合いだけです。他人�
 
 input policy を持つ plugin は、headend を group 単位でも宣言できます
 (`PLUGIN_APPLY_KIND_GROUPS`)。group は plugin が key を付けた headend の集合で、
-key は prefix など plugin が選ぶ UTF-8 の文字列です。IP と VPN の family の経路の key は byte 列
-(VPN の family では RD から始まる) なので、RD と prefix や 16 進の文字列にしてから使います。1 つの transaction で名前を
+key は prefix など plugin が選ぶ UTF-8 の文字列です。IP、VPN、opaque の family の
+経路の key は byte 列 (VPN の family では RD から始まる) なので、RD と prefix や
+16 進の文字列にしてから使います。1 つの transaction で名前を
 挙げるのは変わった group だけで、各 group について中身の全体
 (`PluginGroupReplace`) を書きます。host はその group が前に持っていた entry
 との差分だけを reconciler に渡し、名前の無い group には触りません。headend が

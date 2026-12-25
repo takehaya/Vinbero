@@ -304,7 +304,13 @@ func TestApplyGroupsRefusesTextTheHostCannotRead(t *testing.T) {
 		host := &chunkHost{}
 		client := &cplane.Client{Host: host}
 		var refused *cplane.GroupError
-		if err := client.CompleteGroups([]cplane.GroupReplace{{Key: "ok"}, g}); !errors.As(err, &refused) || refused.Key != g.Key {
+		// The reason tells these checks from a later one, such as the VRF
+		// support this host lacks.
+		want := "not valid UTF-8"
+		if strings.HasPrefix(g.Key, "\x00") {
+			want = "NUL"
+		}
+		if err := client.CompleteGroups([]cplane.GroupReplace{{Key: "ok"}, g}); !errors.As(err, &refused) || refused.Key != g.Key || !strings.Contains(refused.Reason, want) {
 			t.Errorf("%s: %v", name, err)
 		}
 		if len(host.kinds) != 0 {
