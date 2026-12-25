@@ -439,8 +439,9 @@ func applierOptions(cfg *config.Config, headendReconciler *headend.Reconciler, r
 	opts := []apply.Option{
 		apply.WithHeadendWriter(headendReconciler),
 		// A plugin's claimed behaviors never reach the applier, so the
-		// behaviors it recognizes are Vinbero's own.
-		apply.WithBuiltinEndpointBehaviors(gobgp.BuiltinEndpointBehaviors()),
+		// behaviors it recognizes are Vinbero's own and the NEXT-CSID
+		// service behaviors a uSID PE advertises.
+		apply.WithBuiltinEndpointBehaviors(gobgp.RecognizedEndpointBehaviors()),
 	}
 	if resMgr != nil {
 		opts = append(opts, apply.WithSRPolicyIDStore(resMgr))
@@ -1103,6 +1104,9 @@ func startBGPRuntime(
 	// SID. Vinbero's own behaviors are not claimable.
 	claimRegistry := demux.NewClaimRegistry(gobgp.BuiltinEndpointBehaviors())
 	routeDemux.SetClaimRegistry(claimRegistry)
+	// A claimed codepoint on a SID the demux does not divert on (the L3 SID
+	// of an IRB RT2) is the plugin's, not the IANA behavior of that value.
+	bc.applier.SetClaimedEndpointBehaviors(claimRegistry.IsClaimed)
 	// A claimed VPN path takes its prefix from the applier only in the VRFs
 	// that import it; another tenant's route for the same prefix is still the
 	// applier's.
