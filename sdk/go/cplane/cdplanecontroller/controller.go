@@ -23,14 +23,25 @@ type endpoint struct {
 
 // New validates the entire JSON configuration before making declarations.
 // Native and WASM call this same adapter; the host forwards configuration bytes
-// and the adapter's host supplies the registration's grants.
+// and the adapter's host supplies the registration's grants. An input policy
+// is not supported: the host then passes the input envelope instead of the
+// JSON configuration, and New refuses it.
 func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, string)) (*customcontroller.Controller, error) {
+	if inputEnvelope(data) {
+		return nil, fmt.Errorf("this controller does not support input policies: register it without --input-policy")
+	}
 	config, err := decodeConfig(data, grants)
 	if err != nil {
 		return nil, err
 	}
 	return customcontroller.NewWithConfig(config, client, log)
 }
+
+// inputEnvelope tells the input envelope the host passes under an input
+// policy from a JSON configuration: the envelope is a protobuf message whose
+// first field is its version, a varint (tag byte 0x08), which no JSON text
+// starts with.
+func inputEnvelope(data []byte) bool { return len(data) > 0 && data[0] == 0x08 }
 
 // decodeConfig shares the routing object and its grant defaults with
 // customcontroller. A local SID here always carries the endpoint policy and
