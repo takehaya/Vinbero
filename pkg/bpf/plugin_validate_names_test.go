@@ -60,18 +60,28 @@ func TestValidatePlugin_LooksUpEachBTFNameOnce(t *testing.T) {
 	}
 
 	// Each call to its own flavour of k: every name is new, and each lookup
-	// by name would still go over all the flavours of k.
-	flavours := make(asm.Instructions, 0, n+2)
-	for i := range n {
+	// by name would still go over all the flavours of k. The analysis of so
+	// many calls takes a while of its own with the race detector and atomic
+	// coverage, so it is compared with the same calls on BTF that has k once.
+	flavours := make(asm.Instructions, 0, n/4+2)
+	for i := range n / 4 {
 		flavours = append(flavours, kfuncCall(fmt.Sprintf("k___%d", i)))
 	}
 	flavours = append(flavours, asm.Mov.Imm(asm.R0, 0), asm.Return())
-	start = time.Now()
-	if err := checkROWrites(&ebpf.ProgramSpec{Name: "p", Instructions: flavours}, spec, roSet()); err != nil {
-		t.Fatal(err)
+	analyze := func(types *btf.Spec) time.Duration {
+		start := time.Now()
+		coll := &ebpf.CollectionSpec{Types: types, Maps: map[string]*ebpf.MapSpec{}}
+		if err := checkROWrites(&ebpf.ProgramSpec{Name: "p", Instructions: flavours}, coll, roSet()); err != nil {
+			t.Fatal(err)
+		}
+		return time.Since(start)
 	}
-	if took := time.Since(start); took > time.Second {
-		t.Errorf("%d calls of kfuncs of different names took %v", n, took)
+	single := buildBTFSpec(t, []btf.Type{
+		ksyms(&btf.Func{Name: "k", Type: &btf.FuncProto{Return: &btf.Int{Name: "u32", Size: 4}}, Linkage: btf.ExternFunc}),
+	})
+	alone := analyze(single)
+	if took := analyze(types); took > 3*alone+200*time.Millisecond {
+		t.Errorf("%d calls of kfuncs of different names took %v, and %v on BTF without shared names", n/4, took, alone)
 	}
 }
 
