@@ -46,6 +46,20 @@ static __always_inline int nosrh_dispatchable(__u8 action, __u8 nh)
            nh == IPPROTO_IPIP || nh == IPPROTO_IPV6 || nh == IPPROTO_ETHERNET;
 }
 
+// Whether a GTP-U/IPv6 packet without an SRH (Next Header nh, UDP) runs the
+// End.M.GTP6.D of entry: only when the SID has an SR policy bound, which it
+// encapsulates the packet into (RFC 9433 §6.3). Without one, the packet goes
+// on as before to the headend stage, where a covering H.M.GTP6.D entry may
+// take it, or to the kernel: the tail-called program could not hand it back.
+static __always_inline int nosrh_gtp6_d_bound(const struct sid_function_entry *entry, __u8 nh)
+{
+    if (entry->action != SRV6_LOCAL_ACTION_END_M_GTP6_D || nh != IPPROTO_UDP || !entry->aux_index)
+        return 0;
+    __u32 idx = entry->aux_index;
+    struct sid_aux_entry *aux = bpf_map_lookup_elem(&sid_aux_map, &idx);
+    return aux && aux->gtp6d.num_segments != 0;
+}
+
 // Write headend context. Caller must pass DISPATCH_HEADEND_V4/V6/L2 so the
 // epilogue can select the right stats map. `slot` is the tail-call index
 // (= entry->mode). `flow_hash` is the inner flow hash for outer flow-label

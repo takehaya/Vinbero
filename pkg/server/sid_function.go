@@ -1615,13 +1615,7 @@ func (s *SidFunctionServer) buildActionAux(
 		return buildGtp4eAux(sidFunc)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI:
-		// End.M.GTP6.D writes the arguments into the last SID, never its
-		// own DA, so its trigger prefix may be a /128.
-		argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_D / END_M_GTP6_D_DI", 5, false)
-		if err != nil {
-			return nil, err
-		}
-		return bpf.NewSidAuxGtp6d(argsOffset), nil
+		return buildGtp6dAux(action, sidFunc)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E:
 		return buildGtp6eAux(sidFunc)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
@@ -1657,6 +1651,37 @@ func buildL2Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
 		bridgeIfindex = idx
 	}
 	return bpf.NewSidAuxL2(uint16(sidFunc.BdId), bridgeIfindex), nil
+}
+
+// buildGtp6dAux builds the aux of End.M.GTP6.D and End.M.GTP6.D.Di. Both
+// write the arguments into the last SID, never their own DA, so the trigger
+// prefix may be a /128. segments bind End.M.GTP6.D to SR Policy B and
+// src_addr to its source S (RFC 9433 §6.3): a GTP-U/IPv6 packet without an
+// SRH to the SID is then encapsulated into B. Without segments the SID takes
+// only GTP-U inside an SRv6 packet, and src_addr is not used, as before.
+func buildGtp6dAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_D / END_M_GTP6_D_DI", 5, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(sidFunc.Segments) == 0 || action != v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D {
+		return bpf.NewSidAuxGtp6d(argsOffset), nil
+	}
+	if sidFunc.HeadendMode != v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_UNSPECIFIED {
+		return nil, fmt.Errorf("END_M_GTP6_D takes no headend_mode: its policy is always encapsulated as H.M.GTP6.D")
+	}
+	if srcAddrOmitted(sidFunc.SrcAddr) {
+		return nil, fmt.Errorf("END_M_GTP6_D with segments requires src_addr, the IPv6 source of the encapsulation")
+	}
+	srcAddr, err := parseIPv6Address("END_M_GTP6_D src_addr", sidFunc.SrcAddr)
+	if err != nil {
+		return nil, err
+	}
+	segments, numSegments, err := parseSIDSegments(sidFunc.Segments)
+	if err != nil {
+		return nil, fmt.Errorf("END_M_GTP6_D segments: %w", err)
+	}
+	return bpf.NewSidAuxGtp6dPolicy(argsOffset, srcAddr, segments, numSegments), nil
 }
 
 func buildGtp6eAux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
@@ -2207,7 +2232,12 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 		}
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI:
-		sf.ArgsOffset = uint32(aux.Nexthop.Nexthop[0])
+		argsOffset, srcAddr, segments, numSegments := bpf.SidAuxGtp6dData(aux)
+		sf.ArgsOffset = uint32(argsOffset)
+		if numSegments > 0 {
+			sf.Segments = bpf.FormatSegments(segments, numSegments)
+			sf.SrcAddr = bpf.FormatIPv6(srcAddr)
+		}
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E:
 		argsOffset, srcAddr, dstAddr := bpf.SidAuxGtp6eData(aux)
 		sf.ArgsOffset = uint32(argsOffset)

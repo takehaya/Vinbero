@@ -15,6 +15,7 @@
 #include "headend/srv6_headend_utils.h"
 #include "core/srv6_fib.h"
 #include "endpoint/srv6_gtp_encap.h" // gtp_e_save_macs, gtp_e_fib_action
+#include "headend/srv6_gtp6_headend.h" // gtp6_d_parse, gtp6_d_build_srv6_policy
 
 // ========== End.M.GTP6.D: GTP-U/IPv6 → SRv6 (RFC 9433) ==========
 
@@ -285,6 +286,49 @@ static __always_inline int process_end_m_gtp6_d(
         new_ip6h->hop_limit++;
         return XDP_PASS;
     }
+}
+
+// GTP-U/IPv6 without an SRH, destined to the SID (RFC 9433 §6.3, the form a
+// legacy gNB sends): the IPv6, UDP and GTP-U headers are replaced with a new
+// IPv6 header and an SRH of the SR Policy B bound to the SID, from its
+// source S, with Args.Mob.Session in SRH[0], as H.M.GTP6.D does for a
+// headend entry. A packet that is not GTP-U (S10-S11) goes to the kernel,
+// and so does any packet to a SID with no policy bound.
+//
+// Receives: [Eth][tags?][IPv6(DA=SID)][UDP:2152][GTP-U(+ext)][Inner IP]
+// Produces: [Eth][IPv6(DA=first SID of B)][SRH(B, Args.Mob.Session in SRH[0])][Inner IP]
+static __always_inline int process_end_m_gtp6_d_nosrh(
+    struct xdp_md *ctx,
+    struct ipv6hdr *ip6h,
+    __u8 nexthdr,
+    struct sid_function_entry *entry,
+    struct sid_aux_entry *aux,
+    __u16 l3_offset)
+{
+    if (!aux || aux->gtp6d.num_segments == 0)
+        return XDP_PASS;
+
+    struct gtpu_parsed gtp_info = {};
+    int ret = gtp6_d_parse(ctx, ip6h, &gtp_info);
+    if (ret != 0)
+        return ret;
+
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    // The check of ip6h behind it implies this one to the compiler, not to
+    // the verifier, which knows ip6h by another pointer: keep it.
+    asm volatile("" : "+r"(data));
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end)
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
+
+    struct gtp6_d_policy pol = {
+        .src_addr = aux->gtp6d.src_addr,
+        .segments = aux->gtp6d.segments,
+        .num_segments = aux->gtp6d.num_segments,
+        .args_offset = aux->gtp6d.args_offset,
+    };
+    return gtp6_d_build_srv6_policy(ctx, eth, ip6h, &pol, &gtp_info, l3_offset, /*patch_args=*/1, 0);
 }
 
 // ========== End.M.GTP6.D.Di: GTP-U/IPv6 → SRv6 Drop-In (RFC 9433) ==========

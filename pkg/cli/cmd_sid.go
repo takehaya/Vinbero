@@ -36,7 +36,7 @@ func sidFunctionCommand() *cli.Command {
 					&cli.StringFlag{Name: "nexthop", Usage: "Next-hop IPv6 address (for End.X)"},
 					&cli.UintFlag{Name: "oif", Usage: "Output interface index (required for End.DX2)"},
 					&cli.StringFlag{Name: "flavor", Usage: "SRv6 flavor (PSP, USP, USD)"},
-					&cli.StringFlag{Name: "segments", Usage: "Policy segment list, comma-separated IPv6 (End.B6: 1 to 9, End.B6.Encaps: 1 to 10)"},
+					&cli.StringFlag{Name: "segments", Usage: "Policy segment list, comma-separated IPv6 (End.B6: 1 to 9, End.B6.Encaps and End.M.GTP6.D: 1 to 10)"},
 					&cli.StringFlag{Name: "headend-mode", Usage: "Policy mode: H_INSERT or H_INSERT_RED for End.B6, H_ENCAPS or H_ENCAPS_RED for End.B6.Encaps"},
 					&cli.UintFlag{Name: "args-offset", Usage: "Args.Mob.Session byte offset in the SID: 0..7 for END_M_GTP4_E, 0..11 for END_M_GTP6_D/END_M_GTP6_D_DI/END_M_GTP6_E (END_M_GTP4_E/END_M_GTP6_E need a trigger prefix of at most offset*8 bits, e.g. /56 for 7)"},
 					&cli.StringFlag{Name: "gtp-v4-src-addr", Usage: "GTP4 outer IPv4 source address (for End.M.GTP4.E)"},

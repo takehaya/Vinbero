@@ -216,7 +216,8 @@ int tailcall_endpoint_end_x(struct xdp_md *ctx)
 }
 DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6, process_end_b6_insert)
 DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6_encaps, process_end_b6_encaps)
-DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_m_gtp6_d, process_end_m_gtp6_d)
+DEFINE_ENDPOINT_LOCALSID_AUX_DUAL(tailcall_endpoint_end_m_gtp6_d,
+                                  process_end_m_gtp6_d, process_end_m_gtp6_d_nosrh)
 
 // ========== Pattern B: localsid + aux + SRH/no-SRH dual-path ==========
 //
