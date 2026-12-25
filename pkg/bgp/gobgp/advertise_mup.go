@@ -36,23 +36,29 @@ func (s *Session) WithdrawMUPDSD(ctx context.Context, key bgp.MUPDSDKey) error {
 }
 
 // PushMUPT1ST advertises a Type-1 Session Transformed route (per-UE downlink).
+// The path is tracked under {RD, Prefix}, the NLRI key, so pushing a new TEID
+// for a prefix replaces the path of the old one.
 func (s *Session) PushMUPT1ST(_ context.Context, r bgp.MUPRoute) error {
-	return s.pushMUP(encodeMUPT1STPath, r, mupT1STAdvKey(r.RD, r.Prefix, r.TEID))
+	return s.pushMUP(encodeMUPT1STPath, r, mupT1STAdvKey(r.RD, r.Prefix))
 }
 
 // WithdrawMUPT1ST removes a previously advertised T1ST.
 func (s *Session) WithdrawMUPT1ST(ctx context.Context, key bgp.MUPT1STKey) error {
-	return s.Withdraw(ctx, mupT1STAdvKey(key.RD, key.Prefix, key.TEID))
+	return s.Withdraw(ctx, mupT1STAdvKey(key.RD, key.Prefix))
 }
 
 // PushMUPT2ST advertises a Type-2 Session Transformed route (aggregate uplink).
+// The TEID past its TEIDLen high-order bits is not part of the NLRI, so it is
+// cleared before the route is encoded and tracked: two TEIDs that differ only
+// there are one path.
 func (s *Session) PushMUPT2ST(_ context.Context, r bgp.MUPRoute) error {
+	r.TEID = bgp.MaskT2STTEID(r.TEID, r.TEIDLen)
 	return s.pushMUP(encodeMUPT2STPath, r, mupT2STAdvKey(r.RD, r.Endpoint, r.TEID, r.TEIDLen))
 }
 
 // WithdrawMUPT2ST removes a previously advertised T2ST.
 func (s *Session) WithdrawMUPT2ST(ctx context.Context, key bgp.MUPT2STKey) error {
-	return s.Withdraw(ctx, mupT2STAdvKey(key.RD, key.Endpoint, key.TEID, key.TEIDLen))
+	return s.Withdraw(ctx, mupT2STAdvKey(key.RD, key.Endpoint, bgp.MaskT2STTEID(key.TEID, key.TEIDLen), key.TEIDLen))
 }
 
 // pushMUP encodes r with enc and adds the path to the RIB under rk.
@@ -79,8 +85,8 @@ func mupDSDKey(rd, address string) bgp.RouteKey {
 	return bgp.RouteKey{Family: bgp.FamilyMUPIPv4, RD: rd, Prefix: "mup-dsd:" + address}
 }
 
-func mupT1STAdvKey(rd, prefix string, teid uint32) bgp.RouteKey {
-	return bgp.RouteKey{Family: bgp.FamilyMUPIPv4, RD: rd, Prefix: fmt.Sprintf("mup-t1st:%s:%d", prefix, teid)}
+func mupT1STAdvKey(rd, prefix string) bgp.RouteKey {
+	return bgp.RouteKey{Family: bgp.FamilyMUPIPv4, RD: rd, Prefix: "mup-t1st:" + prefix}
 }
 
 func mupT2STAdvKey(rd, endpoint string, teid uint32, teidLen uint8) bgp.RouteKey {
@@ -100,7 +106,8 @@ func teidToAddr(teid uint32) netip.Addr {
 // The behavior identifies the SRv6 endpoint function the receiver should
 // associate with the SID: ISD carries the GW's interwork-segment behavior
 // (`ENDM_GTP4E` for IPv4 underlay, `ENDM_GTP6E` for IPv6), DSD carries the
-// PE's decap behavior (`END_DT4` / `END_DT6`). On receive Vinbero keeps the
+// PE's decap behavior (`END_DT4` / `END_DT6` / `END_DT46`, the one of the SID
+// function in MUPRoute.EndpointBehavior). On receive Vinbero keeps the
 // field with the SID (MUPRoute.EndpointBehavior), and other MUP-aware
 // implementations key off it to choose an install path,
 // so reporting `END_DT4` for an ISD prevents the PE-side downlink H.Encaps
@@ -212,11 +219,15 @@ func encodeMUPDSDPath(r bgp.MUPRoute) (*apiutil.Path, error) {
 		return nil, fmt.Errorf("parse DSD address %q: %w", r.Address, err)
 	}
 	nlri := gobgppkt.NewMUPDirectSegmentDiscoveryRoute(rd, addr)
-	// DSD advertises the PE's decap SID; mirror the address family with the
-	// matching End.DT* function.
-	behavior := gobgppkt.END_DT4
-	if addr.Is6() {
-		behavior = gobgppkt.END_DT6
+	// DSD advertises the PE's decap SID with the End.DT* behavior of the SID
+	// function that executes it (EndpointBehavior). A route that does not
+	// name one mirrors the address family with End.DT4 or End.DT6.
+	behavior := gobgppkt.SRBehavior(r.EndpointBehavior)
+	if behavior == 0 {
+		behavior = gobgppkt.END_DT4
+		if addr.Is6() {
+			behavior = gobgppkt.END_DT6
+		}
 	}
 	return mupFinishPath(nlri, r, true, behavior)
 }

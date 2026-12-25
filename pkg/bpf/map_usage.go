@@ -75,35 +75,65 @@ func (m *MapOperations) ReadMapUsage() ([]MapUsage, error) {
 	return out, errors.Join(errs...)
 }
 
+// mapWalkRounds bounds a count's BPF_MAP_GET_NEXT_KEY calls at this many
+// times max_entries: room for the walk to start over a few times.
+const mapWalkRounds = 4
+
+// measureMapUsage counts the keys of m with BPF_MAP_GET_NEXT_KEY. When the
+// key a step starts from was deleted meanwhile, the kernel goes on from the
+// map's first key, so the walk can return a key again; it counts each key
+// once. A key deleted after it was counted still counts, so under churn the
+// count can pass what the map holds at any one time, but never what it held
+// during the walk. A walk that keeps starting over is given up after
+// mapWalkRounds times max_entries steps, and a count above max_entries is
+// refused: both are errors, as is a failed step.
+//
+// The set of keys seen is as large as the map: this is a count of the whole
+// table, read once per scrape.
 func measureMapUsage(name string, m *ebpf.Map) (MapUsage, error) {
 	info, err := m.Info()
 	if err != nil {
 		return MapUsage{}, fmt.Errorf("%s info: %w", name, err)
 	}
-	cur := make([]byte, info.KeySize)
-	next := make([]byte, info.KeySize)
-	var prev any
-	count := 0
-	for {
-		err := m.NextKey(prev, next)
-		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			break
-		}
-		if err != nil {
-			return MapUsage{}, fmt.Errorf("%s next_key: %w", name, err)
-		}
-		if uint64(count) >= uint64(info.MaxEntries) {
-			return MapUsage{}, fmt.Errorf("%s next_key: exceeded max_entries (%d) due to concurrent map churn", name, info.MaxEntries)
-		}
-		count++
-		cur, next = next, cur
-		prev = cur
+	count, err := countMapKeys(m, int(info.KeySize), uint64(info.MaxEntries))
+	if err != nil {
+		return MapUsage{}, fmt.Errorf("%s next_key: %w", name, err)
 	}
 	return MapUsage{
 		Name:       name,
 		Entries:    count,
 		MaxEntries: info.MaxEntries,
 	}, nil
+}
+
+// errMapChurn is a count measureMapUsage gave up on (see there).
+var errMapChurn = errors.New("concurrent map churn")
+
+// countMapKeys counts the distinct keys a walk of m returns (see
+// measureMapUsage).
+func countMapKeys(m *ebpf.Map, keySize int, maxEntries uint64) (int, error) {
+	cur := make([]byte, keySize)
+	next := make([]byte, keySize)
+	seen := make(map[string]struct{})
+	var prev any
+	for steps := uint64(0); ; steps++ {
+		err := m.NextKey(prev, next)
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return len(seen), nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		if steps >= mapWalkRounds*maxEntries {
+			return 0, fmt.Errorf("%w: the walk started over too often", errMapChurn)
+		}
+		seen[string(next)] = struct{}{}
+		if uint64(len(seen)) > maxEntries {
+			return 0, fmt.Errorf("%w: more keys than max_entries (%d)", errMapChurn, maxEntries)
+		}
+		cur, next = next, cur
+		prev = cur
+	}
 }
 
 func measureAuxMapUsage(auxMap, ownerMap *ebpf.Map) (MapUsage, error) {

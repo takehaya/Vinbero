@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -422,5 +423,44 @@ func TestBgpPolicyServer_RollsBackGoBGPOnPersistFailure(t *testing.T) {
 	}
 	if _, ok := ctrl.assignments[key]; !ok {
 		t.Fatal("ctrl assignment not rolled back on delete")
+	}
+}
+
+func TestBgpPolicyServer_RefusesExtCommunityThatMatchesNoRoute(t *testing.T) {
+	ctx := context.Background()
+	srv := NewBgpPolicyServer(newFakePolicyController(), nil, zap.NewNop())
+	putSet := func(list ...string) error {
+		_, err := srv.BgpDefinedSetPut(ctx, connect.NewRequest(&v1.BgpDefinedSetPutRequest{
+			DefinedSet: &v1.BgpDefinedSet{Type: v1.BgpDefinedSetType_BGP_DEFINED_SET_TYPE_EXT_COMMUNITY, Name: "ec", List: list},
+		}))
+		return err
+	}
+	putRemove := func(values ...string) error {
+		_, err := srv.BgpPolicyPut(ctx, connect.NewRequest(&v1.BgpPolicyPutRequest{
+			Policy: &v1.BgpRoutePolicy{Name: "p", Statements: []*v1.BgpPolicyStatement{{
+				Name: "10",
+				Actions: &v1.BgpPolicyActions{
+					Disposition:  v1.BgpRouteDisposition_BGP_ROUTE_DISPOSITION_ACCEPT,
+					ExtCommunity: &v1.BgpCommunityModAction{Op: v1.BgpCommunityModOp_BGP_COMMUNITY_MOD_OP_REMOVE, Values: values},
+				},
+			}}},
+		}))
+		return err
+	}
+	// rt:1.4464:70000 is no valid value, but its dot is a wildcard of the
+	// regular expression GoBGP makes of it, and it is not refused.
+	if err := putSet("rt:70000:100", "rt:1.4464:200", `rt:^1\.4464:.*$`, "rt:1.4464:70000"); err != nil {
+		t.Fatalf("put set of 4-octet AS route targets: %v", err)
+	}
+	if err := putRemove("rt:70000:100"); err != nil {
+		t.Fatalf("put policy removing rt:70000:100: %v", err)
+	}
+	for _, e := range []string{"rt:70000:70000", "rt:4294967296:1", "rt:4294967296", "rt:065000:1"} {
+		if err := putSet("rt:65000:1", e); connect.CodeOf(err) != connect.CodeInvalidArgument || !strings.Contains(err.Error(), "matches no route") {
+			t.Errorf("put set entry %q: err = %v, want InvalidArgument matches no route", e, err)
+		}
+		if err := putRemove(e); connect.CodeOf(err) != connect.CodeInvalidArgument || !strings.Contains(err.Error(), "matches no route") {
+			t.Errorf("put removal %q: err = %v, want InvalidArgument matches no route", e, err)
+		}
 	}
 }
