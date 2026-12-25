@@ -59,7 +59,7 @@ func esCommand() *cli.Command {
 			},
 			{
 				Name:  "delete",
-				Usage: "Delete Ethernet Segments by ESI",
+				Usage: "Delete Ethernet Segments by ESI (delete their L2 circuits first: circuits left with the ESI are treated as single-homed, without DF or split-horizon, and vinberod logs a warning)",
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "esi", Required: true, Usage: "ESI to delete"},
 				},

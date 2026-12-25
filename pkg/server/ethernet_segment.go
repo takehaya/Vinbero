@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 
 	"connectrpc.com/connect"
@@ -27,8 +28,17 @@ type EvpnEsHook interface {
 	RDForESI(esi [bpf.ESILen]byte) (string, bool)
 }
 
+// esCircuitLister finds the L2 headend circuits on a segment.
+// *bpf.MapOperations satisfies it.
+type esCircuitLister interface {
+	HeadendL2OnEsi(esi [bpf.ESILen]byte) ([]bpf.EsiCircuit, error)
+}
+
 type EthernetSegmentServer struct {
 	mapOps *bpf.MapOperations
+	// circuits finds the circuits a segment change leaves without their
+	// segment (warnCircuitsLeft); nil checks nothing.
+	circuits esCircuitLister
 	// reElect re-runs BGP DF election for an ESI after each write of it that
 	// succeeded, deletes included. It is nil when the in-process BGP speaker
 	// is disabled. Without it, an RT4 that arrived before `es create` would
@@ -59,7 +69,47 @@ type EthernetSegmentServer struct {
 }
 
 func NewEthernetSegmentServer(mapOps *bpf.MapOperations, reElect func(esi [bpf.ESILen]byte), evpn EvpnEsHook, logger *zap.Logger) *EthernetSegmentServer {
-	return &EthernetSegmentServer{mapOps: mapOps, reElect: reElect, evpn: evpn, logger: logger}
+	s := &EthernetSegmentServer{mapOps: mapOps, reElect: reElect, evpn: evpn, logger: logger}
+	if mapOps != nil {
+		s.circuits = mapOps
+	}
+	return s
+}
+
+// warnCircuitsLeft warns when L2 headend circuits carry esi while esi_map no
+// longer says this PE attaches it (es delete, or es create with
+// local_attached=false). The data plane then treats them as single-homed:
+// no DF and no split-horizon check, so a non-DF PE forwards BUM to the
+// multi-homed CE and sends its frames back to the other PEs. Nothing is
+// refused: deleting a segment before its circuits is a teardown order that
+// works once the circuits are gone too.
+func (s *EthernetSegmentServer) warnCircuitsLeft(esi [bpf.ESILen]byte, change string) {
+	if s.circuits == nil {
+		return
+	}
+	cs, err := s.circuits.HeadendL2OnEsi(esi)
+	if err != nil {
+		s.logger.Warn("could not check the L2 circuits of the Ethernet Segment", zap.String("esi", bpf.FormatESI(esi)), zap.Error(err))
+		return
+	}
+	if len(cs) == 0 {
+		return
+	}
+	names := make([]string, 0, len(cs))
+	for _, c := range cs {
+		names = append(names, circuitName(c))
+	}
+	s.logger.Warn("Ethernet Segment "+change+" while L2 circuits still carry its ESI: they get no DF or split-horizon check and forward BUM as single-homed; delete the circuits or create the segment again as attached",
+		zap.String("esi", bpf.FormatESI(esi)), zap.Strings("circuits", names))
+}
+
+// circuitName names a circuit by its interface, VLAN and bridge domain.
+func circuitName(c bpf.EsiCircuit) string {
+	dev := fmt.Sprintf("ifindex %d", c.Ifindex)
+	if ifc, err := net.InterfaceByIndex(int(c.Ifindex)); err == nil {
+		dev = ifc.Name
+	}
+	return fmt.Sprintf("%s vlan %d bd %d", dev, c.VlanID, c.BdID)
 }
 
 // SetAttachmentSync installs syncAttachment. Call before serving.
@@ -266,6 +316,9 @@ func (s *EthernetSegmentServer) afterCreate(esi [bpf.ESILen]byte, cfg bpf.EsiCon
 	if s.reElect != nil {
 		s.reElect(esi)
 	}
+	if !cfg.LocalAttached {
+		s.warnCircuitsLeft(esi, "created as not attached")
+	}
 	// If EVPN auto-advertise is on and this ES is locally attached with an RD,
 	// originate its RT4 (Ethernet Segment route) for DF election, from the
 	// local_pe_src_addr this PE elects with. Non-fatal: the ES data-plane
@@ -333,6 +386,7 @@ func (s *EthernetSegmentServer) deleteOne(esi [bpf.ESILen]byte) (bool, error) {
 	if s.evpn != nil {
 		s.evpn.DisableES(esi)
 	}
+	s.warnCircuitsLeft(esi, "deleted")
 	return true, nil
 }
 
