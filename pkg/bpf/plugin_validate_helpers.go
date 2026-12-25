@@ -268,14 +268,13 @@ var helperWrittenArgs = map[asm.BuiltinFunc]helperArgs{
 // writtenArgs returns the arguments through which the call in may write.
 // A call to another BPF function writes nothing by itself: its body is
 // scanned. A kfunc can write through any argument it has (kfuncArgs). listed is
-// false for a kfunc and for a helper that is not in helperWrittenArgs. coll is
-// the ELF the program is from, or nil.
-func writtenArgs(in asm.Instruction, coll *ebpf.CollectionSpec) (args helperArgs, listed bool) {
+// false for a kfunc and for a helper that is not in helperWrittenArgs.
+func (f *pluginFlow) writtenArgs(in asm.Instruction) (args helperArgs, listed bool) {
 	if in.IsFunctionCall() {
 		return argsNone, true
 	}
 	if in.IsKfuncCall() {
-		return kfuncArgs(in.Reference(), coll), false
+		return kfuncArgs(f.kfuncPrototype(in.Reference())), false
 	}
 	if in.IsBuiltinCall() {
 		if args, ok := helperWrittenArgs[asm.BuiltinFunc(in.Constant)]; ok {
@@ -319,24 +318,50 @@ func isBloomFilter(spec *ebpf.MapSpec) bool {
 	return spec != nil && spec.Type == ebpf.BloomFilter
 }
 
-// kfuncPrototype returns the prototype of the kfunc name in the plugin's BTF,
-// which the loader compares with the kernel's, or nil when there is none.
-func kfuncPrototype(name string, coll *ebpf.CollectionSpec) *btf.FuncProto {
-	if coll == nil || coll.Types == nil || name == "" {
+// kfuncPrototype returns the prototype of the kfunc name, which the loader
+// compares with the kernel's, or nil when there is none. The prototypes are
+// collected at the first call of an analysis, not looked up by name each
+// time: a lookup goes over every type whose name is the same up to its last
+// "___", and a program can call a different flavour of one name at every
+// instruction.
+func (f *pluginFlow) kfuncPrototype(name string) *btf.FuncProto {
+	if f.coll == nil || f.coll.Types == nil || name == "" {
 		return nil
 	}
-	var fn *btf.Func
-	if err := coll.Types.TypeByName(name, &fn); err != nil {
-		return nil
+	if f.kfuncs == nil {
+		f.kfuncs = kfuncPrototypes(f.coll.Types)
 	}
-	proto, _ := fn.Type.(*btf.FuncProto)
-	return proto
+	return f.kfuncs[name]
 }
 
-// kfuncReturnsNumber reports whether the kfunc name returns a number or
-// nothing, and not a pointer.
-func kfuncReturnsNumber(name string, coll *ebpf.CollectionSpec) bool {
-	proto := kfuncPrototype(name, coll)
+// kfuncPrototypes returns, by name, the prototype of each kfunc declared in
+// .ksyms. The loader takes a call to one of these names for a kfunc call and
+// checks that function against the kernel's; it leaves any other call as it
+// is, and a function of that name elsewhere in the BTF says nothing about
+// it. A name declared twice has none.
+func kfuncPrototypes(types *btf.Spec) map[string]*btf.FuncProto {
+	protos := make(map[string]*btf.FuncProto)
+	var ksyms *btf.Datasec
+	if types.TypeByName(".ksyms", &ksyms) != nil {
+		return protos
+	}
+	for _, v := range ksyms.Vars {
+		fn, ok := v.Type.(*btf.Func)
+		if !ok {
+			continue
+		}
+		if _, twice := protos[fn.Name]; twice {
+			protos[fn.Name] = nil
+			continue
+		}
+		protos[fn.Name], _ = fn.Type.(*btf.FuncProto)
+	}
+	return protos
+}
+
+// kfuncReturnsNumber reports whether the kfunc of prototype proto returns a
+// number or nothing, and not a pointer.
+func kfuncReturnsNumber(proto *btf.FuncProto) bool {
 	if proto == nil {
 		return false
 	}
@@ -347,12 +372,11 @@ func kfuncReturnsNumber(name string, coll *ebpf.CollectionSpec) bool {
 	return false
 }
 
-// kfuncArgs returns the registers that hold the arguments of the kfunc name, by
-// its prototype. The others hold whatever the program last had there: clang
+// kfuncArgs returns the registers that hold the arguments of a kfunc, by its
+// prototype proto. The others hold whatever the program last had there: clang
 // leaves a function's own arguments in place until it needs the registers.
 // Without a prototype all five count.
-func kfuncArgs(name string, coll *ebpf.CollectionSpec) helperArgs {
-	proto := kfuncPrototype(name, coll)
+func kfuncArgs(proto *btf.FuncProto) helperArgs {
 	if proto == nil {
 		return argsAll
 	}

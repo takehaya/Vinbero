@@ -134,6 +134,14 @@ func TestHeadendEntryAddressesMustBeUsable(t *testing.T) {
 		{"H.Insert.Red keeps the packet's source", uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT_RED), ten[:1], "::1", true},
 		{"F-TEID takes the session's source", uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D_TEID), ten[:1], "::1", true},
 		{"H.Insert with an IPv4 source", hInsert, ten[:1], "192.0.2.1", false},
+		// RFC 9800 Section 4.2: a later segment may be a packed REPLACE-C-SID
+		// container, which can read as any address.
+		{"container ::1 after the first", 0, []string{"fd00::1", "::1"}, "fd00::99", true},
+		{"container ff01: after the first", 0, []string{"fd00::1", "ff01:8:7:6:5:4:3:2"}, "fd00::99", true},
+		{"container ::ffff:x:y after the first", 0, []string{"fd00::1", "::ffff:0.3.0.2"}, "fd00::99", true},
+		{"container as the first", 0, []string{"::1", "fd00::1"}, "fd00::99", false},
+		{"unspecified after the first", 0, []string{"fd00::1", "::"}, "fd00::99", false},
+		{"IPv4 after the first", 0, []string{"fd00::1", "192.0.2.1"}, "fd00::99", false},
 	} {
 		_, _, err := DecodeHeadendEntry(&v1.PluginHeadendEntry{
 			TriggerPrefix: "2001:db8::/32", Segments: tc.segments, Mode: tc.mode, SrcAddr: tc.src,

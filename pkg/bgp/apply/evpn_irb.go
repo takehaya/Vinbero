@@ -86,19 +86,52 @@ func (netlinkIRBNeighOps) ListPermanentLearnedNeigh(sviIfindex int) (map[netip.A
 	}
 	out := make(map[netip.Addr]net.HardwareAddr)
 	for _, n := range neighs {
-		if (n.State&netlink.NUD_PERMANENT) == 0 || (n.Flags&netlink.NTF_EXT_LEARNED) == 0 {
-			continue
+		if addr, mac, ok := permanentLearnedNeigh(n); ok {
+			out[addr] = mac
 		}
-		if n.Family != unix.AF_INET && n.Family != unix.AF_INET6 {
-			continue
-		}
-		addr, ok := netip.AddrFromSlice(n.IP)
-		if !ok || len(n.HardwareAddr) != 6 {
-			continue
-		}
-		out[addr.Unmap()] = append(net.HardwareAddr(nil), n.HardwareAddr...)
 	}
 	return out, nil
+}
+
+// ListAllPermanentLearnedNeigh returns the permanent extern_learn IPv4 and
+// IPv6 neighbours of every device of the network namespace, by ifindex:
+// one dump per family.
+func (netlinkIRBNeighOps) ListAllPermanentLearnedNeigh() (map[int]map[netip.Addr]net.HardwareAddr, error) {
+	out := make(map[int]map[netip.Addr]net.HardwareAddr)
+	for _, family := range []int{unix.AF_INET, unix.AF_INET6} {
+		neighs, err := netlink.NeighList(0, family)
+		if err != nil {
+			return nil, err
+		}
+		for _, n := range neighs {
+			addr, mac, ok := permanentLearnedNeigh(n)
+			if !ok {
+				continue
+			}
+			if out[n.LinkIndex] == nil {
+				out[n.LinkIndex] = make(map[netip.Addr]net.HardwareAddr)
+			}
+			out[n.LinkIndex][addr] = mac
+		}
+	}
+	return out, nil
+}
+
+// permanentLearnedNeigh returns the address and MAC of n if it is an IPv4
+// or IPv6 entry with NUD_PERMANENT and NTF_EXT_LEARNED, as
+// SetPermanentNeigh writes it.
+func permanentLearnedNeigh(n netlink.Neigh) (netip.Addr, net.HardwareAddr, bool) {
+	if (n.State&netlink.NUD_PERMANENT) == 0 || (n.Flags&netlink.NTF_EXT_LEARNED) == 0 {
+		return netip.Addr{}, nil, false
+	}
+	if n.Family != unix.AF_INET && n.Family != unix.AF_INET6 {
+		return netip.Addr{}, nil, false
+	}
+	addr, ok := netip.AddrFromSlice(n.IP)
+	if !ok || len(n.HardwareAddr) != 6 {
+		return netip.Addr{}, nil, false
+	}
+	return addr.Unmap(), append(net.HardwareAddr(nil), n.HardwareAddr...), true
 }
 
 type irbNeighDPKey struct {

@@ -177,6 +177,13 @@ static __always_inline int endpoint_fib_redirect_nexthop(struct endpoint_ctx *ec
 // SRv6 Flavor Helpers (PSP, USP, USD)
 // ========================================================================
 
+// The headers endpoint_strip_srh_len puts back after the strip.
+struct strip_saved {
+    struct ethhdr eth;
+    __u32 vlan[2];
+    struct ipv6hdr ip6h;
+};
+
 // Strip SRH from packet, preserving Ethernet + IPv6 headers
 //   1. Save Eth + IPv6 header to stack
 //   2. Shorten the frame by the SRH's length via adjust_head(+)
@@ -190,11 +197,16 @@ static __always_inline int endpoint_fib_redirect_nexthop(struct endpoint_ctx *ec
 //
 // Returns: 0 on success, -1 on failure
 // Note: After success, caller must re-fetch all pointers from ctx->data
-static __always_inline int endpoint_strip_srh(struct endpoint_ctx *ectx)
+//
+// inner_nexthdr and srh_len are the SRH's next header and its length in
+// bytes; saved is room on the caller's stack, for one that has several
+// copies of the strip (endpoint_pop_spent_srh).
+static __always_inline int endpoint_strip_srh_len(
+    struct xdp_md *ctx, __u16 l3_off, __u8 inner_nexthdr, __u32 srh_len,
+    struct strip_saved *saved)
 {
-    void *data = (void *)(long)ectx->ctx->data;
-    void *data_end = (void *)(long)ectx->ctx->data_end;
-    __u16 l3_off = ectx->l3_offset;
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
 
     // The barrier keeps the checks below in the program. A caller that has
     // checked the IPv6 header at a variable offset from data makes them
@@ -211,29 +223,22 @@ static __always_inline int endpoint_strip_srh(struct endpoint_ctx *ectx)
         return -1;
 
     // Save Eth header (always 14 bytes)
-    struct ethhdr saved_eth;
-    __builtin_memcpy(&saved_eth, eth, sizeof(saved_eth));
+    __builtin_memcpy(&saved->eth, eth, sizeof(saved->eth));
 
     // Save VLAN tag(s) between Eth and IPv6 (0, 4, or 8 bytes)
-    __u32 saved_vlan[2];
-    save_vlan_tags(saved_vlan, data, data_end, l3_off);
+    save_vlan_tags(saved->vlan, data, data_end, l3_off);
 
     // Save IPv6 header
-    struct ipv6hdr saved_ip6h;
-    __builtin_memcpy(&saved_ip6h, ip6h, sizeof(saved_ip6h));
+    __builtin_memcpy(&saved->ip6h, ip6h, sizeof(saved->ip6h));
 
-    // Save SRH metadata before stripping
-    __u8 inner_nexthdr = ectx->srh->nexthdr;
-    int srh_len = 8 + (ectx->srh->hdrlen * 8);
-
-    if (bpf_ntohs(saved_ip6h.payload_len) < srh_len)
+    if (bpf_ntohs(saved->ip6h.payload_len) < srh_len)
         return -1; // the packet ends inside the SRH
-    if (bpf_xdp_adjust_head(ectx->ctx, srh_len))
+    if (bpf_xdp_adjust_head(ctx, srh_len))
         return -1;
 
     // Re-fetch pointers
-    data = (void *)(long)ectx->ctx->data;
-    data_end = (void *)(long)ectx->ctx->data_end;
+    data = (void *)(long)ctx->data;
+    data_end = (void *)(long)ctx->data_end;
 
     eth = data;
     if ((void *)(eth + 1) > data_end)
@@ -244,18 +249,25 @@ static __always_inline int endpoint_strip_srh(struct endpoint_ctx *ectx)
         return -1;
 
     // Restore Eth header
-    __builtin_memcpy(eth, &saved_eth, sizeof(saved_eth));
+    __builtin_memcpy(eth, &saved->eth, sizeof(saved->eth));
 
     // Restore VLAN tag(s)
-    if (restore_vlan_tags(saved_vlan, (void *)eth, data_end, l3_off) != 0)
+    if (restore_vlan_tags(saved->vlan, (void *)eth, data_end, l3_off) != 0)
         return -1;
 
     // Restore IPv6 header with updated nexthdr and payload_len
-    __builtin_memcpy(ip6h, &saved_ip6h, sizeof(saved_ip6h));
+    __builtin_memcpy(ip6h, &saved->ip6h, sizeof(saved->ip6h));
     ip6h->nexthdr = inner_nexthdr;
     ip6h->payload_len = bpf_htons(bpf_ntohs(ip6h->payload_len) - srh_len);
 
     return 0;
+}
+
+static __always_inline int endpoint_strip_srh(struct endpoint_ctx *ectx)
+{
+    struct strip_saved saved;
+    return endpoint_strip_srh_len(ectx->ctx, ectx->l3_offset, ectx->srh->nexthdr,
+                                  8 + ((__u32)ectx->srh->hdrlen << 3), &saved);
 }
 
 // endpoint_strip_srh with a locally built context, for callers outside
@@ -318,11 +330,12 @@ static __noinline __attribute__((unused)) int endpoint_pop_spent_srh(struct xdp_
     // One call per offset (0, 1 or 2 VLAN tags), as CALL_WITH_CONST_L3 does:
     // a caller may hold l3_offset as a variable (End.AM's return path), and
     // the verifier cannot follow the strip with one.
+    struct strip_saved saved;
     if (l3_offset == ETH_HLEN + 4)
-        return endpoint_strip_srh_at(ctx, ip6h, srh, NULL, ETH_HLEN + 4);
+        return endpoint_strip_srh_len(ctx, ETH_HLEN + 4, IPPROTO_ROUTING, len, &saved);
     if (l3_offset == ETH_HLEN + 8)
-        return endpoint_strip_srh_at(ctx, ip6h, srh, NULL, ETH_HLEN + 8);
-    return endpoint_strip_srh_at(ctx, ip6h, srh, NULL, ETH_HLEN);
+        return endpoint_strip_srh_len(ctx, ETH_HLEN + 8, IPPROTO_ROUTING, len, &saved);
+    return endpoint_strip_srh_len(ctx, ETH_HLEN, IPPROTO_ROUTING, len, &saved);
 }
 
 // Handle USD flavor: decapsulate inner packet at SL=0
