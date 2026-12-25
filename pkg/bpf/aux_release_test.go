@@ -397,3 +397,22 @@ func TestReleaseDueAux_FreesTheIndexOfAnEntryNotPutBack(t *testing.T) {
 			n, m.AuxIndexOwner(oldIdx), m.AuxIndexOwner(uint32(entry.AuxIndex)))
 	}
 }
+
+// An upsert releases the builtin index of the entry it replaces as a
+// removal does: the grant goes before the index is freed, so the next SID
+// the index is handed to does not inherit the old decap VRF.
+func TestCreateSidFunction_UpsertWithdrawsTheSupersededGrant(t *testing.T) {
+	const prefix = "fd00:1:a14:17::1/128"
+	m, idx, _ := releaseOps(t, prefix)
+	entry := &SidFunctionEntry{Action: 33}
+	if err := m.CreateSidFunction(prefix, entry, NewSidAuxPluginRaw([]byte{2}), releaseOwner); err != nil {
+		t.Fatal(err)
+	}
+	if uint32(entry.AuxIndex) == idx {
+		t.Fatalf("the upsert kept aux index %d", idx)
+	}
+	if m.AuxIndexOwner(idx) != "" || granted(t, m, idx) {
+		t.Fatalf("superseded index %d: owner %q, granted %v; want it free without its grant",
+			idx, m.AuxIndexOwner(idx), granted(t, m, idx))
+	}
+}
