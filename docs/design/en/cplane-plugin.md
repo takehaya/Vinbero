@@ -2236,6 +2236,19 @@ fails, and the next retry takes over. This decision is the same regardless of th
 `graceful_restart` settings. The aux index and VRF ifindex are not stored; they are recomputed from the
 current entry and VRF.
 
+The pinned entry is taken over only while it carries the identity the record resolves to now: its
+identity row names the plugin, the SID name, the generation and the decap VRF as a VRF object (name
+and vrf_id). A VRF deleted and made again under the same name while the daemon was down is another VRF,
+and an identity recorded as unknown names no one. Such a SID is not taken over, rewritten in place or
+installed again at its address, where packets peers still send on stale routes for the old VRF would be
+decapped into the new one. Its name moves to a new generation's address, as in a handover, and the
+plugin is told the new address in a LOCAL_SID event; the old entry is removed, and held for its old
+identity when `sid_hold_time_sec` is set. A draining SID whose VRF no longer resolves or whose identity
+changed is not taken over either; it is removed once peers no longer hold routes from before the
+restart. A SID that cannot be applied (its locator or VRF is gone) still fails the declaration, but the
+other restored SIDs the declaration repeats unchanged are taken over regardless of name order, so they
+keep forwarding with their grants while the plugin keeps declaring the failing one.
+
 This takeover works only for plugins without an input policy. For a plugin with an input policy, once
 restore gets as far as registration, there is no previous generation, so the scope prune becomes a
 flush: all state, local SIDs included, is deleted once and rebuilt by the declarations after the replay.
@@ -2253,7 +2266,10 @@ Once the dependency is registered, the plugin's tick or next declaration retries
 With pinning enabled, `sid_function_owner_map` is also saved along with the dispatch. A leftover entry
 without an owner record is removed and recreated only when it matches the exact /128, slot and flavor
 of the restored inventory. Entries of another owner and ownerless entries with different content are
-not changed. A new allocation that collides with an existing entry is refused before the inventory is
+not changed. When another owner's entry (an operator's SID created with `trigger_prefix` while the
+recorded entry was gone) sits at a recorded address, the plugin's declaration moves that name to a new
+generation's address, and removing the name or unregistering the plugin drops the record; both leave
+that entry as it is. A held address at a recorded prefix counts as removed whoever it is held for. A new allocation that collides with an existing entry is refused before the inventory is
 written.
 
 An allocation is put into the map only after the inventory's atomic write and the file / directory

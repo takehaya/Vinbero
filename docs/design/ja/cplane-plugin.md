@@ -2182,6 +2182,18 @@ map は pin しないので、再起動の後は空だからです。一致し�
 `pin_maps` や `graceful_restart` の設定に関係なく同じです。aux index と VRF ifindex は
 保存せず、現在の entry と VRF から求め直します。
 
+pin した entry を引き継ぐのは、記録から今求めた identity をその entry が持つ間だけです。
+identity の行が、plugin、SID の名前、generation、VRF の object (名前と vrf_id) としての decap 先の
+VRF を指している必要があります。daemon の停止中に削除して同じ名前で作り直した VRF は別の VRF で、
+unknown と記録した identity は誰も指しません。このような SID は、引き継ぎも、その場での書き換えも、
+同じ address への入れ直しもしません。peer が古い VRF の stale な経路でまだ送ってくる packet が、新しい
+VRF へ decap されるからです。名前は handover と同じく新しい generation の address へ移り、plugin には
+新しい address を LOCAL_SID の event で伝えます。古い entry は撤去し、`sid_hold_time_sec` を設定して
+いれば古い identity のために保留します。VRF が解決できなくなったか identity が変わった drain 中の SID も
+引き継がず、peer が再起動前の経路を持たなくなった後で撤去します。適用できない SID (locator や VRF が
+無くなった) があると宣言は失敗しますが、宣言が変えずに繰り返す他の復元済み SID は名前の順に関係なく
+引き継ぐので、plugin が失敗する SID を宣言し続ける間も grant を持って転送を続けます。
+
 この引き継ぎが効くのは、input policy を持たない plugin だけです。input policy を持つ
 plugin は、restore が登録まで進むと、前の generation が無いので scope の prune が flush に
 なり、local SID を含む状態をいったん全部消してから、replay の後の宣言で作り直します。その間、
@@ -2197,6 +2209,10 @@ End-of-RIB より先に BGP に入れるためです。restore に失敗した p
 pin 有効時は `sid_function_owner_map` も dispatch とともに保存します。owner 記録が
 無い残存 entry は、復元済み inventory の exact /128 と slot・flavor が一致した場合だけ
 撤去・再作成します。別 owner の entry や内容の異なる ownerless entry は変更しません。
+記録した address に別 owner の entry (記録した entry が無い間に operator が `trigger_prefix` で作った
+SID) があるときは、plugin の宣言はその名前を新しい generation の address へ移し、名前を外すか plugin の
+登録を解除すると記録を消します。どちらもその entry には触れません。記録した prefix が保留中なら、
+誰のための保留でも撤去済みとみなします。
 新規割り当てで既存 entry に衝突した場合は、inventory を作る前に拒否します。
 
 割り当ては inventory の atomic write と file / directory の fsync が成功してから
