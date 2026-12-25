@@ -626,6 +626,9 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	if txn.composition != nil {
 		held += compositionCount(txn.composition)
 	}
+	if err := groupOverEntryLimit(msg.GetGroupReplaces(), p.entryLimit(txn.kind)); err != nil {
+		return fmt.Errorf("apply put: transaction %d: %w", generation, err)
+	}
 	if limit := p.entryLimit(txn.kind); len(txn.entries)+len(txn.routes)+len(txn.sids)+held+declared > limit {
 		return fmt.Errorf("apply put: transaction %d would hold %d entries, limit %d",
 			generation, len(txn.entries)+len(txn.routes)+len(txn.sids)+held+declared, limit)

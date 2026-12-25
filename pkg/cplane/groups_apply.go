@@ -718,6 +718,22 @@ func eachGroup(items []groupDeclared) [][]groupDeclared {
 	return sets
 }
 
+// groupOverEntryLimit names a group that alone counts more than limit, a
+// transaction's entry limit: no transaction can carry it, and the reason
+// a refusal shows names it rather than only the transaction's total.
+func groupOverEntryLimit(groups []*v1.PluginGroupReplace, limit int) error {
+	for _, g := range groups {
+		if n := groupsCount([]*v1.PluginGroupReplace{g}); n > limit {
+			key := g.GetKey()
+			if len(key) > maxGroupKeyBytes {
+				key = key[:maxGroupKeyBytes]
+			}
+			return fmt.Errorf("group %q alone holds %d entries, limit %d", key, n, limit)
+		}
+	}
+	return nil
+}
+
 // groupsCount is what group replaces count against the entry limits: each
 // group's headends, and one for a group with none.
 func groupsCount(groups []*v1.PluginGroupReplace) int {

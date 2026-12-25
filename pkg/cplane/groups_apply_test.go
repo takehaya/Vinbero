@@ -523,6 +523,27 @@ func TestGroupsRetireKeepsTheHandoffClean(t *testing.T) {
 	}
 }
 
+// A group that alone holds more entries than a transaction may is named,
+// with the limit, in the refusal its put returns and in the output state:
+// declaring it again cannot succeed, and the transaction's total alone does
+// not say which group to fix.
+func TestGroupsOverTheEntryLimitAloneIsNamed(t *testing.T) {
+	p, _ := compositionOps(t)
+	p.beginInputReplay()
+	p.maxEntries = 3
+	err := putGroups(p, grp("small", [2]byte{1, 1}), grp("big", [2]byte{2, 2}, [2]byte{3, 3}, [2]byte{4, 4}, [2]byte{5, 5}))
+	want := `group "big" alone holds 4 entries, limit 3`
+	if err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("put of a group over the entry limit: %v, want %q", err, want)
+	}
+	if _, _, failure := p.OutputState(); !strings.Contains(failure, want) {
+		t.Errorf("output state %q does not name the group", failure)
+	}
+	if len(p.groupDecl) != 0 {
+		t.Errorf("a refused transaction left pending groups %v", p.groupDecl)
+	}
+}
+
 // Pending bytes count each group as a transaction charges a chunk
 // carrying it alone, what decoding it costs included.
 func TestGroupsPendingBytesCountFraming(t *testing.T) {

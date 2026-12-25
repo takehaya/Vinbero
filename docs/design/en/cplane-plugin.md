@@ -544,7 +544,9 @@ cleared when the replay starts. If receiving still fails after 5 replays in a ro
 stops replaying, logs an error once, and also shows in the output status that it stopped
 replaying. Once the host receives the declarations of a replay done later for another reason
 (input loss, instance restart, registration), the stopped-replaying state ends. When the
-plugin aborts a transaction itself, there is no replay.
+plugin aborts a transaction itself, there is no replay. When one group alone holds more
+entries than a transaction may, the reason the put fails names the group's key and the limit:
+declaring that group again cannot succeed.
 
 A replay restates all of the plugin's state. During a replay, the plugin declares every group
 it wants to keep. It may declare as each route arrives or all at once at the end of the

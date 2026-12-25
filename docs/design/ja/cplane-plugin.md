@@ -526,6 +526,8 @@ plugin の入力を replay し直し、その replay で plugin が宣言した�
 1 回 log に出し、出力の状態にも replay をやめたことを出します。その後に別の理由 (入力の
 喪失、instance の再起動、登録) で行った replay の宣言を受け取れば、replay を
 やめた状態は終わります。plugin が自分で transaction を abort したときは replay しません。
+1 つの group だけで transaction の entry の上限を超えるときは、put の失敗の理由に
+その group の key と上限を出します。この group は何度宣言しても受け取れません。
 
 replay は plugin の状態を全部言い直すものです。plugin は replay の間に、残し
 たい group をすべて宣言します。経路が届くたびに宣言しても、replay の終わりに
