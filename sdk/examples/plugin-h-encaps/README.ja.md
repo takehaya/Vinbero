@@ -7,14 +7,16 @@ built-in の H.Encaps がパケットごとに行う手順を、同じ順に実�
 built-in と同じく、encap は subprogram の中で行います。
 
 この plugin は、同じ処理で plugin の slot と built-in の program を比べるためにあります。
-`pkg/bpf/plugin_slot_bench_test.go` は、出力が built-in の H.Encaps と byte 単位で一致することを確かめ、両方の時間を測ります。
+`pkg/bpf/plugin_slot_bench_test.go` は、FIB が解決しないときの出力が built-in の H.Encaps と byte 単位で一致することを確かめ、両方の時間を測ります。
+FIB が解決するときにカーネルへ渡すパケットは、`pkg/bpf/plugin_slot_forward_test.go` が確かめます。
 
 built-in の H.Encaps との違いは次のとおりです。
 
 - SR Policy の steering はしません。policy (color) を持つ headend の entry は drop されます。
 - redirect はしません。
   plugin は `bpf_redirect` を呼べないので、FIB が最初の segment を解決すると、パケットはカーネルへ渡り、カーネルが転送します。
-  built-in は XDP から redirect します。
+  built-in は next hop の MAC address を書いて XDP から redirect します。
+  plugin は frame の MAC address を変えません。自分宛てでない frame はカーネルが捨てるからです。
 
 ## ビルドと登録
 

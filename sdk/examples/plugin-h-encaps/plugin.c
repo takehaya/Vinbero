@@ -14,7 +14,8 @@
 //   - No SR Policy steering. A headend entry with a policy_id is dropped.
 //   - No redirect. A plugin cannot call bpf_redirect (ForbiddenHelpers), so
 //     when the FIB resolves the first segment the packet goes to the
-//     kernel, which forwards it. The built-in redirects it from XDP instead.
+//     kernel, which forwards it. The built-in redirects it from XDP instead,
+//     with the next hop's MAC addresses; the plugin leaves the frame's own.
 
 #include <linux/types.h>
 #include <linux/bpf.h>
@@ -124,8 +125,14 @@ static __noinline int plugin_h_encaps_encap(struct xdp_md *ctx, struct ethhdr *s
     __builtin_memcpy(eth, saved_eth, sizeof(*eth));
     eth->h_proto = bpf_htons(ETH_P_IPV6);
 
+    // A resolved lookup writes the next hop's MAC addresses, and the frame
+    // must not carry them to the kernel: addressed to another host, it would
+    // be dropped as PACKET_OTHERHOST instead of forwarded. So the lookup
+    // writes them into a scratch header and the frame keeps the addresses it
+    // came in with.
+    struct ethhdr next_hop;
     __u32 oif;
-    int fib = srv6_fib_lookup_encap(ctx, outer, eth, &oif, args->vrf_id);
+    int fib = srv6_fib_lookup_encap(ctx, outer, &next_hop, &oif, args->vrf_id);
     return fib == FIB_RESULT_DROP ? XDP_DROP : XDP_PASS;
 }
 
