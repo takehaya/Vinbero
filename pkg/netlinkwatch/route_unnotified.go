@@ -213,7 +213,7 @@ func (w *RouteWatcher) onLinkUpdate(u netlink.LinkUpdate) {
 	case unix.RTM_DELLINK:
 		w.noteLinkFlags(ifindex, forwarding)
 	case unix.RTM_NEWLINK:
-		if !w.noteLinkFlags(ifindex, u.Flags) {
+		if !w.noteLinkFlags(ifindex, linkFlags(u.Link, u.Flags)) {
 			return
 		}
 	default:

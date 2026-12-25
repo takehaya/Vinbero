@@ -123,8 +123,7 @@ type RouteWatcher struct {
 	// each link (heldBack). Guarded by pendingMu.
 	linkDown   map[linkFamily]time.Time
 	downTables map[int]map[uint32]struct{}
-	// linkList lists the links (listLinks; nil: never).
-	linkList func() ([]netlink.Link, error)
+	linkList   func() ([]netlink.Link, error) // listLinks; nil: never
 	// settleDelay is the wait before the second prune of an event, and
 	// pruneEvery the interval of the prune of every table (0: none; tests
 	// set them before Start). settleArmed are the second prunes settleTimer
@@ -312,9 +311,7 @@ func (w *RouteWatcher) Start(ctx context.Context) error {
 		_ = linkNs.Close()
 		return err
 	}
-	// Before the first resync, so a route through a port down already
-	// waits and adds nothing.
-	w.listLinks()
+	w.listLinks() // before the first resync: ports down add nothing
 	w.wg.Go(func() {
 		defer func() { _ = ns.Close() }()
 		w.follow(ctx, ns, updates, stop)

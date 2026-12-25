@@ -361,3 +361,23 @@ func TestADormantPortHoldsBackOnlyItsIPv6Routes(t *testing.T) {
 		t.Errorf("a dormant port delivered %v, want its IPv4 route only", sink.calls)
 	}
 }
+
+// A bridge without carrier (no local port forwards) keeps the routes
+// through it: IRB reaches the remote hosts of its bridge domain.
+func TestABridgeWithoutCarrierKeepsItsRoutes(t *testing.T) {
+	sink := &fakeSink{}
+	w := newDownWatcher(t, sink)
+	u := carrierEvent(10, false)
+	u.Link = &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Index: 10}}
+	w.onLinkUpdate(u)
+	w.linkList = func() ([]netlink.Link, error) {
+		return []netlink.Link{&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Index: 11, RawFlags: unix.IFF_UP}}}, nil
+	}
+	w.listLinks()
+	for _, oif := range []int{10, 11} {
+		w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: unicast(t, unix.RTPROT_KERNEL, "10.1.0.0/24", oif)})
+	}
+	if len(sink.calls) != 2 {
+		t.Errorf("routes through bridges without carrier delivered %v", sink.calls)
+	}
+}

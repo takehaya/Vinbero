@@ -24,13 +24,20 @@ import (
 // always finds the tables to read again with their adds.
 
 // linkFamily is a link and an address family (unix.AF_INET or AF_INET6).
-type linkFamily struct {
-	link, family int
-}
+type linkFamily struct{ link, family int }
 
-// forwarding are the flags of a link that forwards both families; a link
-// deleted or gone from a listing is taken as such.
+// forwarding are the flags of a link that forwards (or is gone).
 const forwarding = unix.IFF_UP | unix.IFF_RUNNING | unix.IFF_LOWER_UP
+
+// linkFlags returns the flags of l to decide from: a bridge counts as
+// forwarding, as its carrier says only whether a local port forwards, and
+// IRB through it still reaches the remote hosts of its bridge domain.
+func linkFlags(l netlink.Link, flags uint32) uint32 {
+	if l != nil && l.Type() == "bridge" {
+		return forwarding
+	}
+	return flags
+}
 
 // downFamilies reports whether IPv4 and IPv6 do not forward through a link
 // of flags (ifi_flags).
@@ -51,7 +58,7 @@ const (
 )
 
 // routeLinks returns the links of a unicast route out of this host, or nil
-// (a local, host or blackhole route, a nexthop object).
+// (a local, host or blackhole route).
 func routeLinks(r *netlink.Route) []int {
 	if r.Type != unix.RTN_UNICAST || r.Scope >= netlink.SCOPE_HOST {
 		return nil
@@ -177,7 +184,7 @@ func (w *RouteWatcher) listLinks() {
 	for _, l := range links {
 		a := l.Attrs()
 		seen[a.Index] = struct{}{}
-		tables, _ := w.setLinkFlagsLocked(a.Index, a.RawFlags, now)
+		tables, _ := w.setLinkFlagsLocked(a.Index, linkFlags(l, a.RawFlags), now)
 		maps.Copy(back, tables)
 	}
 	for k := range w.linkDown {
