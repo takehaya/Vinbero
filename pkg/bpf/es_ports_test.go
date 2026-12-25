@@ -218,7 +218,8 @@ func testDT2MPerPort(t *testing.T, consts map[string]any, noSRH bool) {
 	}{
 		{name: "flood from a PE on the segment", member: true, want: XDP_PASS, handed: true},
 		{name: "flood into a non-DF segment", nonDF: true, want: XDP_PASS, handed: true},
-		{name: "flood with nothing left out", want: XDP_PASS},
+		// No bridge and no port map in the BD: nowhere to flood to.
+		{name: "flood with nothing left out", want: XDP_DROP, statName: "L2_NO_FLOOD_DROP"},
 		{name: "unicast to a plain port from a PE on the segment", member: true, oif: 12, want: XDP_REDIRECT},
 		{name: "unicast to the segment's port from a PE on it", member: true, oif: 11, want: XDP_DROP, statName: "SPLIT_HORIZON_RX"},
 		{name: "unicast to the non-DF segment's port", nonDF: true, oif: 11, want: XDP_DROP, statName: "NON_DF_DROP"},

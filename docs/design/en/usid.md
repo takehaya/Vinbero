@@ -63,7 +63,7 @@ flowchart TD
     G -->|no| GATE{"inner proto is<br/>IPIP / IPv6 / Ethernet?"}
     GATE -->|yes| TC
     GATE -->|no| PASS0
-    TC["tail call sid_endpoint_progs[entry->action]<br/>XDP_PASS if the slot is empty"] -->|"slot 26 / 27 / 28"| AUX[("sid_aux_map[aux_index]<br/>usid variant")]
+    TC["tail call sid_endpoint_progs[entry->action]<br/>slot empty: drop what the kernel would forward"] -->|"slot 26 / 27 / 28"| AUX[("sid_aux_map[aux_index]<br/>usid variant")]
     TC -->|"other slots"| OTHER["existing End-family behaviors<br/>(outside this figure)"]
     AUX -->|"block_len_bytes / csid_len_bytes<br/>none of F3216 / F4816 / F3232"| DROP["XDP_DROP"]
     AUX --> ARG{"Argument = 0?"}

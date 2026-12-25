@@ -269,8 +269,8 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 //
 // The mode indexes the headend PROG_ARRAY of the family, so a number
 // outside what is there is an entry that looks installed and tail-calls
-// into an empty slot: the packet goes on unencapsulated and nothing says
-// why. A plugin may name one of vinbero's own behaviors of that family --
+// into an empty slot: the packet is dropped (SLOT_EMPTY_DROP) or goes on
+// unencapsulated, and nothing in the entry says why. A plugin may name one of vinbero's own behaviors of that family --
 // ordinary encapsulation is the common case -- or one of the slots
 // reserved for plugins, where its own data-plane half lives. Anything
 // else, H.Insert on IPv4 or an L2 mode among them, is a mistake worth

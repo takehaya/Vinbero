@@ -49,6 +49,19 @@ static __always_inline int ipv6_srh_follows(const struct ipv6hdr *ip6h, const vo
            srh->type == IPV6_SRCRT_TYPE_4;
 }
 
+// An IPv4 or IPv6 payload behind the IPv6 header, without an SRH, at an L2
+// SID (End.DX2, End.DX2V, End.DT2, End.DT2M), which takes an Ethernet frame only
+// (nosrh_dispatchable admits the tunnel payloads to its slot). The kernel
+// gets it when it is for this node, as RFC 8986 Sec.4.1.1 lets local
+// configuration process an upper-layer header: a tunnel device of the
+// kernel's own with the SID as its address, say. When the kernel would
+// forward it instead, unchanged towards the route covering the SID, it is
+// dropped as DECAP_PROTO_DROP, as an SRH with such a payload is.
+static __always_inline int l2_nosrh_not_a_frame(struct xdp_md *ctx, __u16 l3_offset)
+{
+    return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
+}
+
 // Initialize endpoint context and perform common SL checks
 // Returns:
 //   0: Success, context initialized
@@ -258,6 +271,45 @@ static __always_inline int endpoint_strip_srh_at(
     ectx.data_end = (void *)(long)ctx->data_end;
     ectx.l3_offset = l3_offset;
     return endpoint_strip_srh(&ectx);
+}
+
+// A spent SRH (Segments Left 0) with another SRH behind it: one that a
+// policy inserted (End.B6.Insert, H.Insert) and whose last segment's node
+// did not pop (no PSP). With Segments Left 0, RFC 8986 Sec.4.1 (S02) goes on
+// to the next header: the SRH the policy was inserted in front of, which
+// the SID of the DA serves. The spent SRH is popped, as USP would pop it,
+// so that every behavior finds that SRH right behind the IPv6 header. One
+// is popped; a spent SRH behind it is left to the behavior. The C-SID
+// behaviors (uN, uA, uT, REPLACE-CSID) are not served this way: at Segments
+// Left 0 their DA can still hold segments of the list. Nor is a plugin's
+// slot (END_BPF and the slots at ENDPOINT_PLUGIN_BASE), which reads the
+// packet as it arrived.
+//
+// Returns 0 when the packet is ready for the SID's behavior, popped or not,
+// and -1 when the pop failed (drop it, as SRH_INVALID_DROP). Pointers into
+// the packet are stale after a pop. unused: see srv6_fib_kernel_verdict.
+static __noinline __attribute__((unused)) int endpoint_pop_spent_srh(struct xdp_md *ctx, __u16 l3_offset, __u32 action)
+{
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    if (action >= SRV6_LOCAL_ACTION_END_UN || action == SRV6_LOCAL_ACTION_END_BPF)
+        return 0;
+    if (l3_offset > 22)
+        return 0;
+    struct ipv6hdr *ip6h = data + l3_offset;
+    if ((void *)(ip6h + 1) > data_end || ip6h->nexthdr != IPPROTO_ROUTING)
+        return 0;
+    struct ipv6_sr_hdr *srh = (struct ipv6_sr_hdr *)(ip6h + 1);
+    if ((void *)srh + 8 > data_end)
+        return 0;
+    if (srh->type != IPV6_SRCRT_TYPE_4 || srh->segments_left != 0 ||
+        srh->nexthdr != IPPROTO_ROUTING)
+        return 0;
+    __u32 len = 8 + ((__u32)srh->hdrlen << 3);
+    struct ipv6_sr_hdr *next = (void *)srh + len;
+    if ((void *)next + 8 > data_end || next->type != IPV6_SRCRT_TYPE_4)
+        return 0;
+    return endpoint_strip_srh_at(ctx, ip6h, srh, NULL, l3_offset);
 }
 
 // Handle USD flavor: decapsulate inner packet at SL=0
@@ -623,6 +675,9 @@ static __always_inline int endpoint_local_redispatch(
             *out_action = XDP_PASS;
             return 1;
         }
+    } else if (endpoint_pop_spent_srh(ctx, l3_offset, next->action) != 0) {
+        *out_action = xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
+        return 1;
     }
     endpoint_handoff(ctx, next, l3_offset, dispatch, inner);
     return 1; // the hand-off failed: fail closed
