@@ -35,18 +35,26 @@ type BgpRouteServer struct {
 	persist               *bgpRoutePersistence
 	mupConflictCheck      func(mupLocalKey) bool
 	srPolicyConflictCheck func(uint32, netip.Addr) bool
+	// mupFollowing holds the advertised MUP routes whose route targets
+	// follow their binding (FollowBindingRouteTargets). Guarded by opMu.
+	mupFollowing mupFollowIndex[bgp.MUPRoute]
+	// mupSIDs holds the advertised ISDs and DSDs by their SID
+	// (FollowSidFunctions). Guarded by opMu.
+	mupSIDs mupSIDIndex[bgp.MUPRoute]
 }
 
 func NewBgpRouteServer(advertiser bgp.RouteAdvertiser, srPolicy bgp.SRPolicyController, evpn bgp.EVPNController, mup bgp.MUPController, vrfBindings *vrfbgp.Manager, locators *locator.Manager) *BgpRouteServer {
 	return &BgpRouteServer{
-		advertiser:  advertiser,
-		srPolicy:    srPolicy,
-		evpn:        evpn,
-		mup:         mup,
-		vrfBindings: vrfBindings,
-		locators:    locators,
-		opMu:        &sync.Mutex{},
-		persist:     newBgpRoutePersistence(),
+		advertiser:   advertiser,
+		srPolicy:     srPolicy,
+		evpn:         evpn,
+		mup:          mup,
+		vrfBindings:  vrfBindings,
+		locators:     locators,
+		opMu:         &sync.Mutex{},
+		persist:      newBgpRoutePersistence(),
+		mupFollowing: make(mupFollowIndex[bgp.MUPRoute]),
+		mupSIDs:      newMupSIDIndex[bgp.MUPRoute](),
 	}
 }
 
@@ -323,6 +331,7 @@ func (s *BgpRouteServer) advertiseOneSrPolicy(ctx context.Context, p *v1.BgpSrPo
 		Segments:      slices.Clone(p.GetSegments()),
 		SegmentMeta:   segmentMetaToManaged(policy.Candidates[0].SegmentMeta),
 		NextHop:       p.GetNextHop(),
+		RouteTargets:  addrStrings(policy.Candidates[0].RouteTargets),
 	}
 	matchPol := func(sp netresource.ManagedBgpSrPolicy) bool {
 		return sp.Color == key.Color && canonicalAddr(sp.Endpoint) == key.Endpoint.String() && sp.Distinguisher == key.Distinguisher
@@ -1040,5 +1049,5 @@ func protoToAdvertiseSRPolicy(p *v1.BgpSrPolicy) (bgp.SRPolicy, error) {
 	if err != nil {
 		return bgp.SRPolicy{}, err
 	}
-	return advertiseSRPolicyFromFields(p.GetColor(), p.GetEndpoint(), p.GetDistinguisher(), p.GetPreference(), p.GetSegments(), meta, p.GetNextHop())
+	return advertiseSRPolicyFromFields(p.GetColor(), p.GetEndpoint(), p.GetDistinguisher(), p.GetPreference(), p.GetSegments(), meta, p.GetNextHop(), p.GetRouteTargets())
 }

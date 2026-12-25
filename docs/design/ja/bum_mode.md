@@ -24,7 +24,7 @@ BD のリモート PE は `bd_peer_map` の `{bd_id, index}` に入ります。i
 どちらのモードも、BUM の複製では flood slot（0〜31）だけを見ます。RT2 の peer は flood slot を使いません。そのため、1 つの BD に入る node 数は flood slot の数で決まります。
 
 - 1 BD のリモート PE は 32 台まで、ローカルの PE を含めて 33 node までです。リモート PE は RT3 の peer ごとに slot を 1 つ使います。
-- `vinbero peer create` の peer と plugin の flood peer も同じ 32 slot を使います。手動の peer を作ると、その数だけ入る PE が減ります。
+- `vinbero peer create` の peer と plugin の flood peer も同じ 32 slot を使います。手動の peer を作ると、その数だけ入る PE が減ります。同じ内容の `peer create` を繰り返しても、slot は 1 つのままです。
 - RT2 の peer は BD あたり 64 個までです（リモート PE の End.DT2U SID ごとに 1 個）。
 - 空きがないとき、`peer create` はエラーを返します。BGP の経路は書き込まず、警告をログに出します。その BD の同じ範囲で peer が消えて空きができると、vinberod は受信済みの EVPN 経路をすべて入れ直し、入らなかった経路を書き込みます。
 
@@ -44,7 +44,7 @@ xdp モードで 1 つの BD に入れられる数（ローカル AC のデバ�
 
 ローカルの既知 unicast は bridge を通さず、FDB の出力ポートへ `bpf_redirect` します（入力ポートと同じなら破棄）。devmap のない BD では、これまでどおり bridge に渡します。
 
-受信側（End.DT2 / End.DT2M の decap 後）: FDB miss のとき、bridge への redirect の代わりに `bum_local_map[bd_id]`（ローカル AC のみ。generic XDP では egress program なし）へ broadcast します。DF と RX split horizon の判定はその前に行われ、変わりません。
+受信側（End.DT2 / End.DT2M の decap 後）: FDB miss のとき、bridge への redirect の代わりに `bum_local_map[bd_id]`（ローカル AC のみ。generic XDP では egress program なし）へ broadcast します。DF と RX split horizon の判定はその前に行われ、変わりません。segment に属さない port と segment の port が混ざる BD や、複数の segment の port を持つ BD で一部の port を外す flood は、tc モードと同じく tc へ渡し、tc が残りの port へ送ります ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon))。
 
 devmap は control plane が `headend_l2_map`、`bd_peer_map`、BD のモードから組み立て直します（HeadendL2 / BdPeer の作成・削除のたび、起動時、経路の変化時）。新しい内側の map を作ってから、外側の map のエントリーを差し替えます。内側の map の大きさは、入れるエントリー数（ローカル AC のデバイスと slot の数）を 2 のべき乗に切り上げた値（最小 4）です。broadcast は DEVMAP_HASH のバケットをすべてたどるので、小さい BD は小さい devmap で済みます。
 
@@ -59,7 +59,7 @@ xdp モードで正しく扱えない BD には、control plane は devmap を�
 
 このような BD は、BUM も既知 unicast も TC モードと同じ経路（TC の複製と bridge）を通り、BUM は `BUM_XDP_FALLBACK` に数えます。理由は、状態が変わったときに 1 回、警告としてログに出します。構成が直れば、次の組み立てで xdp モードに戻ります。MAC 学習の通知（次段落）は、その間も XDP の学習から出ます。
 
-xdp モードの BD では kernel の bridge が MAC を学習しないため、XDP の学習（新規・移動）を ring buffer（`fdb_event_rb`）で通知し、EVPN RT2 の自動広告に使います。その BD の bridge の FDB 通知は無視します。取りこぼしは FDB エージングの周期で `fdb_map` から補います。tc モードの BD では、bridge が持っているローカルの MAC は bridge が自分のエージング（既定 300 秒）で消し、その通知で RT2 を取り下げます。bridge が持っていない MAC（remote だけと通信するホストを XDP が学習し直したもの）は `fdb_aging_seconds: 0` のときも 300 秒使われなければ消えて RT2 を取り下げます。xdp モードの BD の MAC は bridge に載らないので、`fdb_aging_seconds: 0` のときは、vinberod が 30 秒ごとに、その BD のローカルの MAC のうち 300 秒使われていないものを消して RT2 を取り下げ、あわせて取りこぼしを補います。
+xdp モードの BD では kernel の bridge が MAC を学習しないため、XDP の学習（新規・移動。2 つの port を行き来する MAC が ring buffer を埋めないよう、移動は CPU ごとに 1 秒に 64 回まで）と、学習で置き換えられない remote のエントリを持つ MAC のローカルの port からのフレーム（MAC ごとに 1 秒に 1 回まで、[srv6_bgp.md](srv6_bgp.md)）を ring buffer（`fdb_event_rb`）で通知し、EVPN RT2 の自動広告に使います。その BD の bridge の FDB 通知は無視します。取りこぼしは FDB エージングの周期で `fdb_map` から補います。tc モードの BD では、bridge が持っているローカルの MAC は bridge が自分のエージング（既定 300 秒）で消し、その通知で RT2 を取り下げます。bridge が持っていない MAC（remote だけと通信するホストを XDP が学習し直したもの）は `fdb_aging_seconds: 0` のときも 300 秒使われなければ消えて RT2 を取り下げます。xdp モードの BD の MAC は bridge に載らないので、`fdb_aging_seconds: 0` のときは、vinberod が 30 秒ごとに、その BD のローカルの MAC のうち 300 秒使われていないものを消して RT2 を取り下げ、あわせて取りこぼしを補います。
 
 ### 複製計画（plan）
 
@@ -136,12 +136,13 @@ egress program も、念のため共有を検出します。コピーの `ctx->d
 - native XDP では、AC のドライバーが XDP の metadata を扱えること（tc モードの VNBU マーカーと同じ条件。扱えないドライバーでは、BUM フレームは tc モードの経路へ回り、`BUM_XDP_META_FAIL` を数えます。tc モードと同じく、リモートへのコピーは作られず、bridge のローカルの flood だけになります）と、redirect 先のデバイスがすべて XDP の redirect を受けられること（ドライバーが `ndo_xdp_xmit` を持つこと。veth は相手側に XDP program があるか GRO が有効なこと）が必要です。BD の devmap は XDP でだけ送り、XDP の redirect を受けない device を tc へ渡す仕組み ([forwarding_model.md](forwarding_model.md#xdp-の-redirect-を受けない-device-への転送)) は使いません。BD の devmap が送るデバイス（AC と uplink）への unicast の redirect もすべて egress program を 1 回通るので、そのぶん少し遅くなります。
 - native XDP では、同じホストの vinbero 以外の XDP program から、BD の devmap が送るデバイスへ `bpf_redirect` しないでください。`bum_tx_map` を通らない redirect は、上の決まりを破ります。vinbero の plugin は `bpf_redirect` を呼べない（読み込み時の検査で拒否されます）ので、この心配はありません。
 - flood の対象は BD の HeadendL2 で登録した AC だけです。bridge の他のポートや bridge 自身には届きません。
-- AC の VLAN tag は、ローカルへのコピーでも既知 unicast でもリモートへのコピーでも、そのまま運びます。BD のすべての AC が同じ VLAN ID なら、これは bridge と同じ結果です（bridge のメンバーがポートそのものでも、ポート上の VLAN デバイスでも）。VLAN ID の違う AC が混ざる BD では、フレームが他の AC でどう見えるべきかは bridge の構成で決まります（ポート上の VLAN デバイスをメンバーにすれば、bridge は tag を付け替えます）。同じポートの別の VLAN どうしも、bridge を通らなければ届きません。そこで、このような BD は tc モードで動かします（前述）。
+- AC の VLAN tag は、ローカルへのコピーでも既知 unicast でもリモートへのコピーでも、そのまま運びます。BD のすべての AC が同じ VLAN ID なら、bridge のメンバーがポートそのものであるときの bridge と同じ結果です。どちらのモードでも、AC の VLAN デバイスを bridge のメンバーにしないでください。リモートの PE から届いたフレームは AC の tag を持ったままなので、VLAN デバイスから出るときに 2 つ目の tag が付きます（[bridge_domain.md](bridge_domain.md#data-plane-が扱えない構成)）。VLAN ID の違う AC が混ざる BD では、フレームが他の AC でどう見えるべきかは bridge の構成で決まり、同じポートの別の VLAN どうしも、bridge を通らなければ届きません。そこで、このような BD は tc モードで動かします（前述）。
 - devmap は 1 BD あたり 256 エントリー（ローカル AC のデバイスとリモートの slot 32 個までの合計）、flood slot の uplink は 1 BD あたり 8 個、xdp モードの BD は 4096 個までです。収まらない BD は tc モードで動かします。
 - `bum_plan_ring` は CPU ごとに 128 KiB（128 バイト × 1024）を使います。`bum_slots_map`（512 KiB）と `bd_flood_slots_map`（256 KiB）は CPU 数によりません。
 - egress program は出力デバイスを変えられません。FIB の結果が devmap の uplink と違うコピーは破棄し、`BUM_UPLINK_MISMATCH` を数えます。control plane が uplink をどう決め、変化にどう追従するかは「ECMP の underlay」の節を参照してください。
 - egress program は、next hop の neighbour エントリーが解決していないコピーを kernel に渡して解決させることができません（メインの program は `XDP_PASS` で渡します）。そこで control plane は、devmap を組み立てるたびに、各 slot の uplink の next hop（経路の gateway、on-link なら peer 自身）を managed の neighbour エントリー（`NTF_EXT_MANAGED`、`ip neigh` の `managed extern_learn`）にします。kernel は、通信がなくてもこのエントリーを解決し、解決したまま保ちます。next hop が応答しない間も定期的に解決を試みます（`extern_learn` は、失敗中のエントリーを neighbour の GC に消させないために付けます）。静的なエントリー（permanent、noarp）はそのままにします。managed にしたエントリーは protocol 241 を持ち（`ip neigh show proto 241`）、slot が使わなくなっても、vinberod が止まっても残ります。まだ解決していないコピーは破棄し、`BUM_EGRESS_NO_NEIGH` を数えます。
 - uplink の MTU は「内側フレーム + 外側 IPv6 + SRH」以上にしてください（devmap の MTU 確認は encap 前の長さで行われます）。
+- generic XDP では、devmap による broadcast は kernel が受け付けない最初のメンバーで止まります。down したデバイス（`IFF_UP` が無い）と、MTU がフレームより小さいデバイスです。devmap でそれより後のメンバーにはコピーが届かず、`BUM_XDP_FLOOD` はそのフレームを数えたままです。そこで generic XDP では、control plane は down した AC と slot の uplink を BD の devmap から外し、device watch が up に戻ったのを見たときに戻します。こうして外した slot は、uplink を解決できない slot と同じようにログに出ます。`graceful_restart` で vinberod が止まっている間は devmap を組み立て直さないので、停止中に up になったメンバーにコピーが届くのは次の起動からで、停止中に down になったメンバーは、次の起動まで、それより後のメンバーへの broadcast を止めます。carrier を失っただけでは broadcast は止まりません。MTU はこの方法では扱えないので、BD の AC はすべて同じ MTU にし、uplink はそれに encap の分を足した値以上にしてください（前の項目）。BD のいずれかの AC より MTU の小さいメンバーがあると、vinberod は両方を挙げた警告を 1 回ログに出します。native XDP は受け付けないメンバーを飛ばすので、フレームが届かないのはそのメンバーだけです。native XDP の devmap は、down したメンバーも外しません。
 - native XDP では、BUM フレーム 1 つのリモートへのコピー（slot の数だけ）が、uplink の XDP の送信キューにまとめて入ります。kernel は NAPI poll の終わりの flush で受け側を起こすので、1 回の poll で多くの BUM フレームを受けると、コピーが送り先のキューに収まらないことがあります。veth の受け側のリングは 256 フレームで、slot 32 個の BD なら BUM フレーム 8 つ分です。収まらないコピーは kernel が破棄し、送り側の veth の `ethtool -S` の `tx_queue_<n>_xdp_xmit_errors` に数えます。vinbero の統計では、egress program が encap したところで `BUM_EGRESS_TX` に数えたままです。
 - BD の flood devmap はリモートの slot に egress program を持ち、egress program は `bum_flood_map` を使うので、互いの参照が輪になります。devmap と map of maps には、`PROG_ARRAY` のように最後の user reference で中身を空にする仕組みが kernel に無いため、そのままでは vinberod が終わった後も、map と program（CPU ごとの `bum_plan_ring` を含み、1 回あたり約 2 MB）が残ります。vinberod は停止のときに `bum_flood_map` を空にして輪を切ります。`pin_maps` を有効にしていれば、load ごとの `bum_flood_map` を `<pin_maps.path>/links/progs/<id>/` に pin するので、crash した vinberod の分も次の起動で空にして外します。輪ができる前に見つけられるよう、pin は flood devmap を作る前に済ませます。pin に失敗した load は flood devmap を作らず、xdp モードの BD も tc の経路で複製します (`BUM_XDP_FALLBACK` で数えます)。`pin_maps` が無効で crash したときは、host を再起動するまで残ります。`graceful_restart` では、停止しても program が attach したまま devmap で flood するので空にしません。次の vinberod が、その load の program がどの device でも動かなくなった時点で空にします。program を差し替えた後、`graceful_restart` を無効にした起動、pin した link がどれもその load を使っていない起動 (起動の途中で失敗した load の分) がこれにあたります ([persistence.md](persistence.md#xdp-program-の-attach))。空にできなかった load の pin は残し、次の起動がもう一度試します。
 

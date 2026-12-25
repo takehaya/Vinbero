@@ -4,39 +4,113 @@
 // Included from xdp_prog.c — not compiled standalone.
 // Depends on headend/srv6_encaps_l2.h (must be included before this file).
 
+// Take one event of a per-CPU budget (fdb_held_budget_map or
+// fdb_move_budget_map) of at most limit events per
+// FDB_HELD_EVENT_INTERVAL_NS. false when the budget is spent.
+static __always_inline bool fdb_event_budget_take(void *budget_map, __u64 now, __u32 limit)
+{
+    __u32 zero = 0;
+    struct fdb_held_budget *b = bpf_map_lookup_elem(budget_map, &zero);
+    if (!b)
+        return false;
+    if (now >= b->start + FDB_HELD_EVENT_INTERVAL_NS) {
+        b->start = now;
+        b->sent = 0;
+    }
+    if (b->sent >= limit)
+        return false;
+    b->sent++;
+    return true;
+}
+
+// Report a local frame from port (ifindex, vlan_id) whose source MAC has a
+// remote entry the learner may not replace (FDB_EVENT_REMOTE_HELD), at most
+// once per FDB_HELD_EVENT_INTERVAL_NS per MAC and FDB_HELD_EVENTS_PER_CPU
+// per interval on each CPU: the control plane takes the MAC over or lets
+// the entry stand. A remote entry this PE learned from the core (dynamic)
+// is not reported for a port on a segment: a host on the segment also
+// reaches this PE through the other PE of the segment, whose frames would
+// turn the entry back into a remote one each time. Such an entry is left to
+// ageing (with fdb_aging_seconds above 0).
+static __always_inline void fdb_report_held(const struct fdb_key *key, __u32 ifindex, __u16 vlan_id,
+                                            bool dynamic)
+{
+    if (dynamic) {
+        struct headend_l2_key ac = { .ifindex = ifindex, .vlan_id = vlan_id };
+        struct headend_l2_ext_val *x = bpf_map_lookup_elem(&headend_l2_ext_map, &ac);
+        if (x && !esi_is_zero(x->esi))
+            return;
+    }
+    __u64 now = bpf_ktime_get_ns();
+    __u64 *last = bpf_map_lookup_elem(&fdb_held_event_map, key);
+    if (last && now < *last + FDB_HELD_EVENT_INTERVAL_NS)
+        return;
+    // More held MACs than the map holds would each be new again with every
+    // frame: the budget bounds what they send.
+    if (!fdb_event_budget_take(&fdb_held_budget_map, now, FDB_HELD_EVENTS_PER_CPU))
+        return;
+    if (last)
+        *last = now;
+    else
+        bpf_map_update_elem(&fdb_held_event_map, key, &now, BPF_ANY);
+    bum_fdb_event_emit(key->bd_id, key->mac, ifindex, FDB_EVENT_REMOTE_HELD);
+}
+
 static __always_inline void fdb_learn_source(
     struct xdp_md *ctx,
     struct ethhdr *eth,
     __u16 bd_id,
-    __u8 bum_mode)
+    __u8 bum_mode,
+    __u16 vlan_id)
 {
+    // A group address (the I/G bit) names no single host: as an entry it
+    // would send the BD's broadcast or multicast to one port. The remote
+    // learner, the control plane and the kernel bridge refuse it too.
+    if (eth->h_source[0] & 0x01)
+        return;
     struct fdb_key key = { .bd_id = bd_id };
     __builtin_memcpy(key.mac, eth->h_source, ETH_ALEN);
     struct fdb_entry *existing = bpf_map_lookup_elem(&fdb_map, &key);
     if (!existing) {
+        if (fdb_learn_full(bd_id))
+            return;
         struct fdb_entry learn_val = {
             .oif = ctx->ingress_ifindex,
             .last_seen = bpf_ktime_get_ns(),
         };
-        if (bpf_map_update_elem(&fdb_map, &key, &learn_val, BPF_NOEXIST) == 0 &&
-            bum_mode == BUM_MODE_XDP)
+        if (bpf_map_update_elem(&fdb_map, &key, &learn_val, BPF_NOEXIST) != 0)
+            return;
+        fdb_learn_counted(bd_id);
+        if (bum_mode == BUM_MODE_XDP)
             bum_fdb_event_emit(key.bd_id, eth->h_source, ctx->ingress_ifindex, FDB_EVENT_ADD);
         return;
     }
 
     union fdb_forward old = fdb_read_forward(existing);
-    if (old.is_static)
+    // In an xdp-mode BD no bridge sees the frame: report it when a remote
+    // entry stands in the learner's way. A static local entry is an
+    // operator's, which the control plane does not take over either.
+    if (old.is_static) {
+        if (bum_mode == BUM_MODE_XDP && old.is_remote)
+            fdb_report_held(&key, ctx->ingress_ifindex, vlan_id, false);
         return;
+    }
     if (!old.is_remote && old.oif != ctx->ingress_ifindex) {
         union fdb_forward next = { .oif = ctx->ingress_ifindex };
         if (fdb_replace_forward(existing, old, next)) {
-            existing->last_seen = bpf_ktime_get_ns();
-            if (bum_mode == BUM_MODE_XDP)
+            __u64 now = bpf_ktime_get_ns();
+            existing->last_seen = now;
+            if (bum_mode == BUM_MODE_XDP &&
+                fdb_event_budget_take(&fdb_move_budget_map, now, FDB_MOVE_EVENTS_PER_CPU))
                 bum_fdb_event_emit(key.bd_id, eth->h_source, ctx->ingress_ifindex,
                                    FDB_EVENT_MOVE);
         }
-    } else if (!old.is_remote || !bd_peer_index_is_es(old.peer_index)) {
+    } else if (!old.is_remote) {
         existing->last_seen = bpf_ktime_get_ns();
+    } else if (!bd_peer_index_is_es(old.peer_index) && bum_mode == BUM_MODE_XDP) {
+        // A local frame is no sign of the remote host: last_seen stays, so
+        // the entry of a host that moved here ages out while it sends.
+        fdb_report_held(&key, ctx->ingress_ifindex, vlan_id, true);
     }
 }
 
@@ -98,7 +172,7 @@ static __always_inline struct headend_entry *try_bd_peer_lookup(
     // tc unless settings.l2 put this BD in xdp mode (see l2vpn/bum_xdp.h).
     __u8 bum_mode = bum_bd_mode(bd_id);
 
-    fdb_learn_source(ctx, eth, bd_id, bum_mode);
+    fdb_learn_source(ctx, eth, bd_id, bum_mode, vlan_id);
 
     if (eth->h_dest[0] & 0x01) {
         *out_action = fdb_flood_from_ac(ctx, bd_id, bum_mode, vlan_id);

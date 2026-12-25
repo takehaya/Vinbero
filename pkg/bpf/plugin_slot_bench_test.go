@@ -10,7 +10,8 @@ package bpf
 // the FIB resolves, a plugin hands the packet to the kernel. In
 // BPF_PROG_TEST_RUN the FIB never resolves (TestMain runs the package in an
 // empty network namespace), so built-in and plugin take the same path and
-// return XDP_PASS. plugin-end also rewrites the packet in a subprogram, as
+// return XDP_PASS. plugin_slot_forward_test.go checks what a plugin hands
+// the kernel when the FIB resolves. plugin-end also rewrites the packet in a subprogram, as
 // the plugin validator requires, which costs it one BPF-to-BPF call the
 // built-in End does not make.
 //

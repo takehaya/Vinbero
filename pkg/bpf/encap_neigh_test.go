@@ -1352,3 +1352,34 @@ func TestEncapNeighKeeperMainTableUnreadable(t *testing.T) {
 		t.Error("the rule's next hop was not made managed")
 	}
 }
+
+// A lasting failure to resolve several destinations is logged once, not
+// again by every retry pass and resweep: each builds its destinations from
+// a map range, and the joined error followed that order.
+func TestKeeperLogsALastingResolveFailureOnce(t *testing.T) {
+	var main []netlink.Route
+	var walk []netip.Addr
+	for i := range 8 {
+		walk = append(walk, netip.MustParseAddr(fmt.Sprintf("fc00:%x::1", i+1)))
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	nt := &fakeNeighTable{entries: map[string]netlink.Neigh{}}
+	k, _ := newFakeKeeper(t, &main, &walk, nt, zap.New(core))
+	// Every rule lookup fails the same way (not a reject route), so every
+	// destination stays unresolved and is tried again.
+	k.res.ruleGet = func(net.IP) ([]netlink.Route, error) { return nil, unix.ENOBUFS }
+	count := func() int {
+		return logs.FilterMessage("cannot resolve the next hop of some encapsulation destinations").Len()
+	}
+	_, _ = k.Sweep()
+	if len(k.unresolved) != len(walk) {
+		t.Fatalf("unresolved = %d, want %d", len(k.unresolved), len(walk))
+	}
+	for range 20 {
+		_ = k.pass()
+		_, _ = k.Sweep()
+	}
+	if count() != 1 {
+		t.Errorf("the same lasting failure was logged %d times, want once", count())
+	}
+}

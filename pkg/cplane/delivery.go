@@ -10,6 +10,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
 )
 
@@ -82,6 +83,8 @@ type worker struct {
 	handler      func(ctx context.Context, batch []byte) ([]byte, error)
 	onFail       func(err error)
 	onStatus     func(*v1.PluginEventStatus)
+	// statusLog bounds the warnings about the statuses the plugin returns.
+	statusLog wasm.RepeatLog
 	// tick fires the plugin's periodic callback. It runs on this
 	// goroutine like everything else, so a tick can never overlap an event
 	// batch inside the guest.
@@ -612,10 +615,11 @@ func (w *worker) deliver(batch *v1.PluginEventBatch) bool {
 		w.onStatus(&v1.PluginEventStatus{})
 		return true
 	}
+	status = w.boundStatus(status, len(batch.Events))
 	var msg v1.PluginEventStatus
 	if err := proto.Unmarshal(status, &msg); err != nil {
-		w.logger.Warn("plugin returned an undecodable status",
-			zap.String("plugin", w.name), zap.Error(err))
+		w.statusLog.Warn(w.logger, "plugin returned an undecodable status", err.Error(),
+			zap.String("plugin", w.name))
 		// The guest handled the batch successfully. Ignore the malformed
 		// report, including any partially decoded fields, without losing
 		// a replay completion or counting this call as a runtime failure.

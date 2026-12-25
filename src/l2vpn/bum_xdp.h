@@ -131,6 +131,11 @@ struct {
 // events as the input of EVPN RT2 auto-advertise.
 #define FDB_EVENT_ADD  1
 #define FDB_EVENT_MOVE 2
+// A frame from a local port whose source MAC has a remote entry the learner
+// may not replace: a route's, or one learned from the core. The host may
+// have moved here (RFC 7432 section 15): the control plane decides whether
+// the MAC becomes local (pkg/netlinkwatch).
+#define FDB_EVENT_REMOTE_HELD 3
 
 struct fdb_event {
     __u16 bd_id;
@@ -146,6 +151,92 @@ struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 256 * 1024);
 } fdb_event_rb SEC(".maps");
+
+// When FDB_EVENT_REMOTE_HELD was last sent for a MAC of a BD: every frame
+// of a host that moved here meets its entry, and one event per
+// FDB_HELD_EVENT_INTERVAL_NS is enough for the control plane, which takes
+// the MAC over or lets the entry stand. An evicted MAC is reported again
+// with its next frame.
+#define FDB_HELD_EVENT_INTERVAL_NS 1000000000ULL
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, struct fdb_key);
+    __type(value, __u64);     // bpf_ktime_get_ns of the last event
+    __uint(max_entries, 4096);
+} fdb_held_event_map SEC(".maps");
+
+// Held reports a CPU sends per FDB_HELD_EVENT_INTERVAL_NS at most: with more
+// held MACs than fdb_held_event_map holds, each would be new with every
+// frame. The ones left out are reported with a later frame.
+#define FDB_HELD_EVENTS_PER_CPU 64
+
+struct fdb_held_budget {
+    __u64 start;              // bpf_ktime_get_ns of the interval's start
+    __u32 sent;
+    __u32 _pad;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct fdb_held_budget);
+} fdb_held_budget_map SEC(".maps");
+
+// FDB_EVENT_MOVE reports a CPU sends per FDB_HELD_EVENT_INTERVAL_NS at most,
+// in a budget of their own so that a MAC flapping between two ports (a loop,
+// a duplicated MAC) neither fills fdb_event_rb, which would hold back the
+// adds of every BD, nor silences the held reports. The entry moves all the
+// same; a move left out changes nothing the control plane advertises (an RT2
+// names no port), and the reconciliation re-announces every local MAC.
+#define FDB_MOVE_EVENTS_PER_CPU 64
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct fdb_held_budget);
+} fdb_move_budget_map SEC(".maps");
+
+// Per-BD cap on the dynamic entries of fdb_map, opt-in
+// (settings.l2.bridge_domains[].max_learned_macs). fdb_map is one hash for
+// every BD, so without a cap one circuit sending from many source MACs can
+// fill it for all of them. Only a BD with a cap has an entry. count is the
+// BD's dynamic entries: a learner adds one for each entry it inserts, the
+// control plane takes off each one it removes, and recounts them every 30
+// seconds. A cap is soft: CPUs that learn at the same moment, and additions
+// made while the control plane writes count, may take a BD some entries
+// over until the recount.
+struct fdb_learn_cap {
+    __u32 limit;
+    __u32 count;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, __u32);
+    __type(value, struct fdb_learn_cap);
+    __uint(max_entries, BUM_MAX_BDS);
+} fdb_learn_cap_map SEC(".maps");
+
+// Whether bd_id has reached its cap, so a learner must not insert a new
+// entry. Asked only before an insert, never for an entry that exists.
+static __always_inline bool fdb_learn_full(__u16 bd_id)
+{
+    __u32 k = bd_id;
+    struct fdb_learn_cap *c = bpf_map_lookup_elem(&fdb_learn_cap_map, &k);
+    return c && c->count >= c->limit;
+}
+
+// Count an entry a learner inserted into bd_id against its cap.
+static __always_inline void fdb_learn_counted(__u16 bd_id)
+{
+    __u32 k = bd_id;
+    struct fdb_learn_cap *c = bpf_map_lookup_elem(&fdb_learn_cap_map, &k);
+    if (c)
+        __sync_fetch_and_add(&c->count, 1);
+}
 
 // ===== Per-frame replication plan =====
 //

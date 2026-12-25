@@ -151,7 +151,7 @@ func TestXDPBumTCFallbackMode(t *testing.T) {
 		t.Errorf("BUM_XDP_FLOOD = %d, want 0", n)
 	}
 
-	// After decap: the bridge path (here: no bridge, so XDP_PASS).
+	// After decap: the bridge path (here: no bridge, so dropped).
 	h.createSidFunctionWithBD("fd00:1:100::10/128", actionEndDT2M, bumTestBD)
 	installDevmap(t, h.objs.BumLocalMap)
 	enc, err := buildL2EncapsulatedPacket(
@@ -162,8 +162,11 @@ func TestXDPBumTCFallbackMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ret, _ := h.run(enc); ret != XDP_PASS {
-		t.Fatalf("after decap: action = %d, want XDP_PASS", ret)
+	if ret, _ := h.run(enc); ret != XDP_DROP {
+		t.Fatalf("after decap: action = %d, want XDP_DROP", ret)
+	}
+	if n := statCount(t, h.mapOps, "L2_NO_FLOOD_DROP"); n != 1 {
+		t.Errorf("L2_NO_FLOOD_DROP = %d, want 1", n)
 	}
 	if n := statCount(t, h.mapOps, "BUM_XDP_FALLBACK"); n != 1 {
 		t.Errorf("BUM_XDP_FALLBACK = %d, want 1", n)
@@ -270,9 +273,12 @@ func TestXDPBumFloodFromTunnel(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// No devmap: the bridge path (here: no bridge, so XDP_PASS).
-	if ret, _ := h.run(pkt); ret != XDP_PASS {
-		t.Fatalf("without a devmap: action = %d, want XDP_PASS", ret)
+	// No devmap: the bridge path (here: no bridge, so dropped).
+	if ret, _ := h.run(pkt); ret != XDP_DROP {
+		t.Fatalf("without a devmap: action = %d, want XDP_DROP", ret)
+	}
+	if n := statCount(t, h.mapOps, "L2_NO_FLOOD_DROP"); n != 1 {
+		t.Errorf("L2_NO_FLOOD_DROP = %d, want 1", n)
 	}
 	if n := statCount(t, h.mapOps, "BUM_XDP_FALLBACK"); n != 1 {
 		t.Errorf("BUM_XDP_FALLBACK = %d, want 1", n)
@@ -351,6 +357,63 @@ func TestXDPBumLearningEvents(t *testing.T) {
 		}
 	})
 
+	// A MAC flapping between two ports sends one move per frame: a CPU
+	// reports a bounded number per second, so the ring keeps room for the
+	// adds of other BDs. A move left out still moves the entry, and the
+	// reconciliation lists the MAC as local, which is all an RT2 says.
+	t.Run("a CPU that spent its move budget moves the entry without a report", func(t *testing.T) {
+		h := newXDPBumHelper(t)
+		h.bumAC(1)
+		installFloodDevmaps(t, h.objs)
+		key := buildFdbKey(bumTestBD, src)
+		must(t, "put the entry on port 9", h.objs.FdbMap.Put(key, &FdbEntry{Oif: 9, BdId: bumTestBD, LastSeen: 1}))
+		n, err := ebpf.PossibleCPU()
+		must(t, "count CPUs", err)
+		spent := make([]BpfFdbHeldBudget, n)
+		for i := range spent {
+			spent[i] = BpfFdbHeldBudget{Start: CurrentKtimeNs(), Sent: 64}
+		}
+		must(t, "spend the budget", h.objs.FdbMoveBudgetMap.Put(uint32(0), spent))
+		rd := drainFdbEvents(t, h.objs)
+
+		h.run(vlanFrame(t, bcast))
+		if ev, ok := nextFdbEvent(t, rd); ok {
+			t.Fatalf("spent budget: got %+v, want no event", ev)
+		}
+		var got FdbEntry
+		must(t, "read the entry", h.objs.FdbMap.Lookup(key, &got))
+		if got.Oif != 1 || got.IsRemote != 0 {
+			t.Fatalf("entry %+v, want it moved to port 1", got)
+		}
+		local, err := h.mapOps.ListLocalDynamicFdb(bumTestBD)
+		must(t, "list the local MACs", err)
+		if macs := local[bumTestBD]; len(macs) != 1 || macs[0].String() != src.String() {
+			t.Fatalf("reconciliation lists %v, want %s", local, src)
+		}
+
+		// The held reports have a budget of their own.
+		other := net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x02}
+		must(t, "a route holds another MAC", h.objs.FdbMap.Put(buildFdbKey(bumTestBD, other),
+			&FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, BdId: bumTestBD}))
+		frame := vlanFrame(t, bcast)
+		copy(frame[6:12], other)
+		h.run(frame)
+		if ev, ok := nextFdbEvent(t, rd); !ok || ev.Kind != FdbEventRemoteHeld {
+			t.Fatalf("held report with the move budget spent: event %+v (ok=%v), want REMOTE_HELD", ev, ok)
+		}
+
+		// In the next interval the MAC's next move is reported.
+		for i := range spent {
+			spent[i].Start = CurrentKtimeNs() - 2_000_000_000
+		}
+		must(t, "start a new interval", h.objs.FdbMoveBudgetMap.Put(uint32(0), spent))
+		must(t, "the MAC is on port 9 again", h.objs.FdbMap.Put(key, &FdbEntry{Oif: 9, BdId: bumTestBD, LastSeen: 1}))
+		h.run(vlanFrame(t, bcast))
+		if ev, ok := nextFdbEvent(t, rd); !ok || ev.Kind != FdbEventMove || ev.Oif != 1 {
+			t.Fatalf("new interval: event %+v (ok=%v), want MOVE to oif 1", ev, ok)
+		}
+	})
+
 	t.Run("tc mode reports nothing", func(t *testing.T) {
 		h := newXDPTestHelper(t)
 		h.bumAC(1)
@@ -359,6 +422,113 @@ func TestXDPBumLearningEvents(t *testing.T) {
 		if _, err := h.mapOps.GetFdb(bumTestBD, src); err != nil {
 			t.Fatalf("tc mode still learns: %v", err)
 		}
+		if ev, ok := nextFdbEvent(t, rd); ok {
+			t.Fatalf("tc mode must not emit events: got %+v", ev)
+		}
+	})
+}
+
+// TestXDPBumReportsMACHeldByAnEntry: in an xdp-mode BD, a frame from a
+// local port whose source MAC has a remote entry the learner may not
+// replace is reported as FDB_EVENT_REMOTE_HELD, once per second per MAC,
+// and the entry stays for the control plane to replace. Not for a static
+// local entry, nor for a remote one learned from the core when the port is
+// on a segment.
+func TestXDPBumReportsMACHeldByAnEntry(t *testing.T) {
+	src := net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x01} // newTestEthernet's source
+	esi := [ESILen]byte{0, 0xaa, 1}
+	for _, tc := range []struct {
+		name   string
+		entry  FdbEntry
+		acOnES bool // the frame's port is on a segment
+		want   bool
+	}{
+		{name: "a route's remote entry", entry: FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3}, want: true},
+		{name: "a route's remote entry, port on a segment", entry: FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, Esi: esi}, acOnES: true, want: true},
+		{name: "a remote entry learned from the core", entry: FdbEntry{IsRemote: 1, PeerIndex: 3, LastSeen: 1}, want: true},
+		{name: "a remote entry learned from the core, port on a segment", entry: FdbEntry{IsRemote: 1, PeerIndex: 3, LastSeen: 1}, acOnES: true},
+		{name: "a static entry on another port", entry: FdbEntry{Oif: 9, IsStatic: 1}},
+		{name: "a static entry on this port", entry: FdbEntry{Oif: 1, IsStatic: 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newXDPBumHelper(t)
+			h.bumAC(1)
+			installFloodDevmaps(t, h.objs)
+			if tc.acOnES {
+				must(t, "AC on the segment", h.objs.HeadendL2ExtMap.Put(buildHeadendL2Key(1, 100), &BpfHeadendL2ExtVal{Esi: esi}))
+			}
+			key := buildFdbKey(bumTestBD, src)
+			tc.entry.BdId = bumTestBD
+			must(t, "put the entry", h.objs.FdbMap.Put(key, &tc.entry))
+			rd := drainFdbEvents(t, h.objs)
+
+			h.run(vlanFrame(t, bcast))
+			ev, ok := nextFdbEvent(t, rd)
+			if !tc.want {
+				if ok {
+					t.Fatalf("got %+v, want no event", ev)
+				}
+				return
+			}
+			if !ok || ev.Kind != FdbEventRemoteHeld || ev.BdID != bumTestBD || ev.MAC.String() != src.String() || ev.Oif != 1 {
+				t.Fatalf("event %+v (ok=%v), want REMOTE_HELD bd %d mac %s oif 1", ev, ok, bumTestBD, src)
+			}
+			var got FdbEntry
+			must(t, "read the entry", h.objs.FdbMap.Lookup(key, &got))
+			if got.IsRemote != tc.entry.IsRemote || got.Oif != tc.entry.Oif || got.IsStatic != tc.entry.IsStatic {
+				t.Fatalf("entry %+v, want it to stay %+v", got, tc.entry)
+			}
+
+			// The next frame within the interval is not reported.
+			h.run(vlanFrame(t, bcast))
+			if ev, ok := nextFdbEvent(t, rd); ok {
+				t.Fatalf("second frame: got %+v, want none within the interval", ev)
+			}
+			// Once the interval has passed, it is.
+			past := CurrentKtimeNs() - 2_000_000_000
+			must(t, "age the last report", h.objs.FdbHeldEventMap.Put(key, past))
+			h.run(vlanFrame(t, bcast))
+			if ev, ok := nextFdbEvent(t, rd); !ok || ev.Kind != FdbEventRemoteHeld {
+				t.Fatalf("after the interval: event %+v (ok=%v), want REMOTE_HELD", ev, ok)
+			}
+		})
+	}
+
+	t.Run("a CPU that spent its budget reports nothing", func(t *testing.T) {
+		h := newXDPBumHelper(t)
+		h.bumAC(1)
+		installFloodDevmaps(t, h.objs)
+		must(t, "put the entry", h.objs.FdbMap.Put(buildFdbKey(bumTestBD, src),
+			&FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, BdId: bumTestBD}))
+		n, err := ebpf.PossibleCPU()
+		must(t, "count CPUs", err)
+		spent := make([]BpfFdbHeldBudget, n)
+		for i := range spent {
+			spent[i] = BpfFdbHeldBudget{Start: CurrentKtimeNs(), Sent: 64}
+		}
+		must(t, "spend the budget", h.objs.FdbHeldBudgetMap.Put(uint32(0), spent))
+		rd := drainFdbEvents(t, h.objs)
+		h.run(vlanFrame(t, bcast))
+		if ev, ok := nextFdbEvent(t, rd); ok {
+			t.Fatalf("spent budget: got %+v, want no event", ev)
+		}
+		for i := range spent {
+			spent[i].Start = CurrentKtimeNs() - 2_000_000_000
+		}
+		must(t, "start a new interval", h.objs.FdbHeldBudgetMap.Put(uint32(0), spent))
+		h.run(vlanFrame(t, bcast))
+		if ev, ok := nextFdbEvent(t, rd); !ok || ev.Kind != FdbEventRemoteHeld {
+			t.Fatalf("new interval: event %+v (ok=%v), want REMOTE_HELD", ev, ok)
+		}
+	})
+
+	t.Run("tc mode reports nothing", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.bumAC(1)
+		must(t, "put the entry", h.objs.FdbMap.Put(buildFdbKey(bumTestBD, src),
+			&FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, BdId: bumTestBD}))
+		rd := drainFdbEvents(t, h.objs)
+		h.run(vlanFrame(t, bcast))
 		if ev, ok := nextFdbEvent(t, rd); ok {
 			t.Fatalf("tc mode must not emit events: got %+v", ev)
 		}

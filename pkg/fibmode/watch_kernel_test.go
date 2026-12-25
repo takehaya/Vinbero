@@ -102,7 +102,8 @@ func TestWatcherKernel(t *testing.T) {
 	defer cancel()
 	before := userNetlinkSockets(t)
 	w := New(m, zap.NewNop())
-	if err := w.Start(ctx); err != nil {
+	stop, err := w.Start(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, m, true, true, "fresh namespace")
@@ -152,6 +153,8 @@ func TestWatcherKernel(t *testing.T) {
 	ip(t, "route", "add", "local", "10.201.0.0/16", "dev", "lo", "table", "local")
 	waitFor(t, m, false, true, "local route to a prefix")
 
-	cancel()
-	waitFor(t, m, false, false, "watcher stopped")
+	stop()
+	if v4, v6 := m.mode(); v4 || v6 {
+		t.Errorf("after stop returned: mode IPv4=%v IPv6=%v, want the full lookup for both", v4, v6)
+	}
 }

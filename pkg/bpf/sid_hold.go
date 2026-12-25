@@ -27,9 +27,27 @@ import (
 // until it is configured: then a removal deletes as before, and the
 // identity rows are written but refuse nothing.
 
+// minHeldSidPrefixLen is the shortest SID whose removal is held. The held
+// marker drops every vrf 0 IPv6 packet its key covers that no longer SID
+// matches, so a hold of ::/0 or of a short prefix would drop the traffic
+// to every address under it, SRv6 or not, for the whole hold. The SIDs of
+// the usual locators are /48 or longer (the uN, uT and End.LBS of an F3216
+// uSID locator are /48); a shorter SID, which a classic locator with a
+// short prefix or a REPLACE-C-SID locator with a short block can give, is
+// deleted at once at any hold time.
+const minHeldSidPrefixLen = 48
+
+// sidHoldable reports whether the removal of the SID at key is held.
+func sidHoldable(key *LpmKeyV6) bool { return key.Prefixlen >= minHeldSidPrefixLen }
+
 // SidIdentMapName is the pin name of the identity rows, next to the pinned
 // maps of the collection.
 const SidIdentMapName = "sid_function_ident_map"
+
+// sidIdentReplacingSuffix names the copy of the identity rows a resize pins
+// beside them before it renames it over them (bpffs refuses names with a
+// dot).
+const sidIdentReplacingSuffix = "_new"
 
 // sidIdentBytes bounds a stored identity (with its terminating zero).
 const sidIdentBytes = 128
@@ -143,8 +161,8 @@ func (m *MapOperations) replaceSidIdents(old, idents *ebpf.Map, path string, log
 	if err != nil {
 		return fail(fmt.Errorf("copy %s: %w", path, err))
 	}
-	next := path + "_new" // bpffs refuses names with a dot
-	_ = os.Remove(next)   // a pin left by a stop between the two steps below
+	next := path + sidIdentReplacingSuffix
+	_ = os.Remove(next) // a pin left by a stop between the two steps below
 	if err := idents.Pin(next); err != nil {
 		return fail(fmt.Errorf("pin %s: %w", next, err))
 	}
@@ -305,10 +323,7 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 
 // coveringHold refuses an install under a held key of another identity.
 func (m *MapOperations) coveringHold(key *LpmKeyV6, p *sidInstall) error {
-	for held := range m.sidHolds {
-		if held.Prefixlen >= key.Prefixlen || !lpmKeyCovers(&held, key) {
-			continue
-		}
+	for _, held := range m.heldKeysCovering(key) {
 		row, hasRow, err := m.sidIdentRow(&held)
 		if err != nil {
 			return err
@@ -340,27 +355,23 @@ func (m *MapOperations) SidAddressUsable(fn netip.Prefix, owner OwnerTag, id sid
 	named := id != sidhold.Anonymous
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	for held := range m.sidHolds {
-		if held.Prefixlen < rng.Prefixlen && lpmKeyCovers(&held, rng) {
-			if err := m.refuseUnlessNamed(&held, want, named, true); err != nil {
-				return err
-			}
-		}
-	}
-	var key LpmKeyV6
-	var entry SidFunctionEntry
-	iter := m.objs.SidFunctionMap.Iterate()
-	for iter.Next(&key, &entry) {
-		if key.Prefixlen < rng.Prefixlen || !lpmKeyCovers(rng, &key) {
-			continue
-		}
-		k := key
-		if err := m.refuseUnlessNamed(&k, want, named, entry == heldSidEntry); err != nil {
+	for _, held := range m.heldKeysCovering(rng) {
+		if err := m.refuseUnlessNamed(&held, want, named, true); err != nil {
 			return err
 		}
 	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("failed to iterate SID function map: %w", err)
+	keys, err := m.sidKeysLocked()
+	if err != nil {
+		return fmt.Errorf("failed to read the SID function keys: %w", err)
+	}
+	for _, key := range keys.Subnets(sidKeyPrefix(rng)) {
+		var entry SidFunctionEntry
+		if err := m.objs.SidFunctionMap.Lookup(&key, &entry); err != nil {
+			return fmt.Errorf("failed to read SID function %s: %w", lpmKeyV6ToString(&key), err)
+		}
+		if err := m.refuseUnlessNamed(&key, want, named, entry == heldSidEntry); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -492,7 +503,11 @@ func (m *MapOperations) putSidEntry(key *LpmKeyV6, e *SidFunctionEntry) error {
 			return err
 		}
 	}
-	return m.objs.SidFunctionMap.Put(key, e)
+	if err := m.objs.SidFunctionMap.Put(key, e); err != nil {
+		return err
+	}
+	m.sidKeyPut(key)
+	return nil
 }
 
 // auxReferencedAt reads the entry now at key and reports whether it refers
@@ -525,6 +540,7 @@ func (m *MapOperations) holdSidLocked(key *LpmKeyV6, cur SidFunctionEntry) error
 	if err := m.objs.SidFunctionMap.Put(key, &heldSidEntry); err != nil {
 		return fmt.Errorf("hold SID function entry: %w", err)
 	}
+	m.sidKeyPut(key)
 	m.sidHolds[*key] = m.sidNow().Add(m.sidHoldTime)
 	// H15: under the SID lock, the marker write that just succeeded is the
 	// read of the entry; it no longer refers to this index.
@@ -556,6 +572,7 @@ func (m *MapOperations) endSidHoldLocked(key *LpmKeyV6) error {
 		if err := deleteMapKey(m.objs.SidFunctionMap, key); err != nil {
 			return fmt.Errorf("delete held SID: %w", err)
 		}
+		m.sidKeyDeleted(key)
 	}
 	delete(m.sidHolds, *key)
 	return m.deleteSidIdentRow(key)
@@ -665,8 +682,10 @@ func (m *MapOperations) staleSidRows(all map[LpmKeyV6]bool) (idents, owners []Lp
 // rows that mean nothing (a row it cannot delete is logged: H5 rows are
 // deleted again before a create at their key, or at the next start) and
 // starts a full hold for every held key; with a zero hold time it ends
-// them. An error means the held keys are not known, or one could not be
-// ended: the start must not go on.
+// them, and it ends a held key shorter than minHeldSidPrefixLen at any
+// hold time (left by an earlier version). holds counts the holds it starts,
+// not the ones it ends. An error means the held keys are not known, or one
+// could not be ended: the start must not go on.
 func (m *MapOperations) RecoverSidHolds() (holds, stale int, err error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
@@ -689,15 +708,16 @@ func (m *MapOperations) RecoverSidHolds() (holds, stale int, err error) {
 		m.sidLog().Warn("SID rows left by a stop not all deleted", zap.Error(rowErrs))
 	}
 	for i := range held {
-		if m.sidHoldTime > 0 {
+		if m.sidHoldTime > 0 && sidHoldable(&held[i]) {
 			m.sidHolds[held[i]] = m.sidNow().Add(m.sidHoldTime)
+			holds++
 			continue
 		}
 		if err := m.endSidHoldLocked(&held[i]); err != nil {
-			return len(held), 0, fmt.Errorf("end the hold of %s: %w", lpmKeyV6ToString(&held[i]), err)
+			return holds, 0, fmt.Errorf("end the hold of %s: %w", lpmKeyV6ToString(&held[i]), err)
 		}
 	}
-	return len(held), len(idents) + len(owners), nil
+	return holds, len(idents) + len(owners), nil
 }
 
 // sidCapacityError adds, for a full map, the counts of live and held keys
@@ -724,10 +744,18 @@ func (m *MapOperations) sidCapacityError(what string, err error) error {
 // next call; an identity row it cannot delete is removed before the next
 // create at its key or at the next start. The errors are returned joined.
 func (m *MapOperations) EndExpiredSidHolds() (int, error) {
+	ended, err := m.EndExpiredSidHoldPrefixes()
+	return len(ended), err
+}
+
+// EndExpiredSidHoldPrefixes is EndExpiredSidHolds returning the prefixes of
+// the holds it ended: the end of a hold can change which SID function covers
+// an address under it.
+func (m *MapOperations) EndExpiredSidHoldPrefixes() ([]string, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
 	now := m.sidNow()
-	ended := 0
+	var ended []string
 	var errs error
 	for key, until := range m.sidHolds {
 		if now.Before(until) {
@@ -737,7 +765,7 @@ func (m *MapOperations) EndExpiredSidHolds() (int, error) {
 			errs = errors.Join(errs, fmt.Errorf("end the hold of %s: %w", lpmKeyV6ToString(&key), err))
 			continue
 		}
-		ended++
+		ended = append(ended, lpmKeyV6ToString(&key))
 	}
 	return ended, errs
 }

@@ -22,7 +22,7 @@ The FDB map layout remains 32 bytes, so existing pinned maps do not need migrati
 
 `headend_v4_map` and `headend_v6_map` are keyed by `struct headend_v4_key` and `struct headend_v6_key`: `{prefixlen, instance, addr}`, where `instance` is the vrf_id in big-endian and `prefixlen` counts its 32 bits ahead of the address prefix.
 The data plane looks a packet up in its ingress VRF (`tailcall_ctx.vrf_id`, 0 for a port with no access circuit) and never again in another VRF, so a lookup on a packet's destination uses `prefixlen` 64 (IPv4) or 160 (IPv6) with `instance` set to that vrf_id.
-`<vinbero/maps.h>` declares every shared map, so build data-plane plugins against these headers (`VINBERO_SDK_VERSION` 6): registration refuses an ELF whose headend map key has another type or size, and the kernel refuses any store into the read-only shared maps except `fdb_map`, `headend_l2_ext_map` and `tailcall_ctx_map` (see the plugin SDK design notes).
+`<vinbero/maps.h>` declares every shared map, so build data-plane plugins against these headers (`VINBERO_SDK_VERSION` 6): registration refuses an ELF whose headend map key has another type or size, and the kernel refuses any store into the read-only shared maps except `fdb_map`, `headend_l2_ext_map`, `tailcall_ctx_map` and `sr_policy_map`, where only the load-time validator stops a store (see the plugin SDK design notes).
 See [plugin-sdk.md](../docs/design/en/plugin-sdk.md#headend-map-keys) for a lookup example and the raw key layout.
 
 ## Slot ranges
@@ -221,9 +221,12 @@ v, _   := aux.Get(ctx, idx)
 _       = aux.Free(ctx, idx)
 ```
 
-`MyAuxStruct` must be a fixed-size, little-endian, C-struct compatible
+`MyAuxStruct` must be a fixed-size, host-byte-order, C-struct compatible
 layout (it is decoded from the on-wire raw bytes via
-`encoding/binary`).
+`encoding/binary`, which reads the fields packed). Declare the padding
+the C struct has before a member as a `_` field (the mirror of a packed
+C struct declares a `_ plugin.Packed` field instead); `Get` returns an
+error for a type with padding before a field.
 
 ## Directories
 
@@ -235,7 +238,8 @@ layout (it is decoded from the on-wire raw bytes via
 - `examples/plugin-acl-prefix/` - source-prefix ACL driven by aux
   (`vinbero_ipv6_prefix_t`), three-router E2E demo
 - `examples/simple-acl/` - IPv6 source ACL via hash map,
-  `CALL_WITH_CONST_L3` helper demo (build + validate only)
+  `CALL_WITH_CONST_L3` helper demo; `pkg/bpf/plugin_slot_forward_test.go`
+  runs it
 - `examples/plugin-end/` - SRv6 End written as an endpoint plugin, with the
   packet rewritten in a subprogram; compared with the built-in End by
   `pkg/bpf/plugin_slot_bench_test.go`

@@ -47,6 +47,7 @@ var integrityMapNames = map[string]struct{}{
 	"tailcall_ctx_map":      {},
 	"sid_aux_map":           {},
 	"sid_function_map":      {},
+	"sr_policy_map":         {}, // Steering of every route on a policy; no BPF_F_RDONLY_PROG.
 	MapNameSidEndpointProgs: {},
 	MapNameHeadendV4Progs:   {},
 	MapNameHeadendV6Progs:   {},
@@ -559,7 +560,7 @@ func (c *roCheck) checkCall(idx int, in asm.Instruction, st *flowState, entryBod
 		return
 	}
 	someBloom := peeksSomeBloomFilter(in, c.coll, c.flow.mapNames(r1))
-	written, listed := writtenArgs(in, c.coll)
+	written, listed := c.flow.writtenArgs(in)
 	mutates := in.IsBuiltinCall() && isMapMutateHelper(asm.BuiltinFunc(in.Constant))
 	for r := asm.R1; r <= asm.R5; r++ {
 		if !written.has(r) {

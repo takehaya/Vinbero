@@ -559,9 +559,9 @@ func TestTransactionByteLimitFollowsTheEntryLimit(t *testing.T) {
 	for _, tc := range []struct {
 		quota, override, want int
 	}{
-		{0, 0, 16 << 20},
-		{131072, 0, 131072 * 512},
-		{-1, 0, 131072 * 512},
+		{0, 0, 2*(16<<20) + 4096*transactionEntryBytes},
+		{131072, 0, 2*131072*512 + 131072*transactionEntryBytes},
+		{-1, 0, 2*131072*512 + 131072*transactionEntryBytes},
 		{131072, 4096, 4096},
 	} {
 		ops, err := NewPluginOps(PluginOpsConfig{

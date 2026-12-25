@@ -114,6 +114,16 @@ type RouteWatcher struct {
 	// pendingMode is what the pending prune delivers besides removals:
 	// syncAddMissing for kickReconcileAll, syncAddAll for kickResyncAll.
 	pendingMode syncMode
+	// pendingUp are the tables the pending prune reads with their adds
+	// (syncAddMissing), as a link they hold a route held back through
+	// forwards again (route_linkdown.go).
+	pendingUp map[uint32]struct{}
+	// linkDown holds since when each link does not forward each family,
+	// and downTables the tables with a route held back or waiting through
+	// each link (heldBack). Guarded by pendingMu.
+	linkDown   map[linkFamily]time.Time
+	downTables map[int]map[uint32]struct{}
+	linkList   func() ([]netlink.Link, error) // listLinks; nil: never
 	// settleDelay is the wait before the second prune of an event, and
 	// pruneEvery the interval of the prune of every table (0: none; tests
 	// set them before Start). settleArmed are the second prunes settleTimer
@@ -183,6 +193,7 @@ func NewRouteWatcher(sink RouteSink, logger *zap.Logger) *RouteWatcher {
 		done:      make(chan struct{}),
 
 		linkSubscribe:    netlink.LinkSubscribeWithOptions,
+		linkList:         defaultLinkList,
 		addrSubscribe:    netlink.AddrSubscribeWithOptions,
 		nexthopSubscribe: subscribeNexthops,
 		linkGone:         make(chan struct{}, 1),
@@ -264,6 +275,7 @@ func (w *RouteWatcher) UnregisterTable(table uint32) {
 	delete(w.added, table)
 	delete(w.regGen, table)
 	w.mu.Unlock()
+	w.forgetDownTable(table)
 }
 
 // Start subscribes to route updates in the calling thread's network
@@ -277,7 +289,8 @@ func (w *RouteWatcher) UnregisterTable(table uint32) {
 // prefix only once the table holds no redistributed route for it
 // (recheckRemoved). A link deleted or set down, a deleted IPv4 address and a
 // deleted nexthop object make it remove the prefixes whose route the kernel
-// dropped with them without an RTM_DELROUTE (followUnnotified). These
+// dropped with them without an RTM_DELROUTE (followUnnotified), and holds
+// back the routes through links without carrier (route_linkdown.go). These
 // listings read whole tables, so after one, the next waits until four times
 // as long as it took has passed (at most 10 seconds), and handles the events
 // of that time together (listingGate): a removal on a large table can wait
@@ -298,6 +311,7 @@ func (w *RouteWatcher) Start(ctx context.Context) error {
 		_ = linkNs.Close()
 		return err
 	}
+	w.listLinks() // before the first resync: ports down add nothing
 	w.wg.Go(func() {
 		defer func() { _ = ns.Close() }()
 		w.follow(ctx, ns, updates, stop)
@@ -308,6 +322,9 @@ func (w *RouteWatcher) Start(ctx context.Context) error {
 	})
 	return nil
 }
+
+// defaultLinkList is the linkList of a new watcher (tests replace it).
+var defaultLinkList = netlink.LinkList
 
 // deletedLinkIndex extracts the interface's ifindex from a link event,
 // returning 0 when unavailable (which falls back to a full prune of all
@@ -371,6 +388,11 @@ func (w *RouteWatcher) kickPruneLink(ifindex int) {
 		}
 	}
 	w.pendingMu.Unlock()
+	w.signalPrune()
+}
+
+// signalPrune wakes follow for the prune asked for.
+func (w *RouteWatcher) signalPrune() {
 	select {
 	case w.linkGone <- struct{}{}:
 	default:
@@ -383,19 +405,21 @@ func (w *RouteWatcher) takePendingLinks() (map[int]struct{}, bool) {
 }
 
 // pendingPrune is a prune asked for: the links whose routes may be gone (or
-// all), and what it delivers besides removals (kickPruneAs).
+// all), what it delivers besides removals (kickPruneAs), and the tables it
+// reads with their adds (kickAddBack).
 type pendingPrune struct {
 	links map[int]struct{}
 	all   bool
 	mode  syncMode
+	up    map[uint32]struct{}
 }
 
 // takePending takes the prune asked for so far.
 func (w *RouteWatcher) takePending() pendingPrune {
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
-	p := pendingPrune{links: w.pendingLinks, all: w.pendingAll, mode: w.pendingMode}
-	w.pendingLinks, w.pendingAll, w.pendingMode = nil, false, syncRemove
+	p := pendingPrune{links: w.pendingLinks, all: w.pendingAll, mode: w.pendingMode, up: w.pendingUp}
+	w.pendingLinks, w.pendingAll, w.pendingMode, w.pendingUp = nil, false, syncRemove, nil
 	return p
 }
 
@@ -599,7 +623,7 @@ func (w *RouteWatcher) resyncOnce(listing *netlinksub.Listing) <-chan time.Time 
 // before the adds. A table whose listing fails is left as it is, and the
 // error is returned for a retry.
 func (w *RouteWatcher) resync() error {
-	return w.listTables(syncAddAll, nil, true)
+	return w.listTables(syncAddAll, nil, true, nil)
 }
 
 // pruneGone is resync without the adds: it removes the prefixes whose route
@@ -616,7 +640,7 @@ func (w *RouteWatcher) pruneGone() error {
 
 // prune is pruneGone for a prune already taken.
 func (w *RouteWatcher) prune(p pendingPrune) error {
-	err := w.listTables(p.mode, p.links, p.all)
+	err := w.listTables(p.mode, p.links, p.all, p.up)
 	if w.onPruneDone != nil {
 		w.onPruneDone()
 	}
@@ -807,12 +831,21 @@ type tableReg struct {
 	order  []netip.Prefix
 }
 
-// listTables is resync (syncAddAll) and pruneGone.
-func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, all bool) error {
+// listTables is resync (syncAddAll) and pruneGone. The tables of up are
+// read whole, with at least the adds of syncAddMissing; a prune asked for
+// only them (kickAddBack) reads no other table.
+func (w *RouteWatcher) listTables(mode syncMode, deletedLinks map[int]struct{}, all bool, up map[uint32]struct{}) error {
 	w.mu.RLock()
 	tables := make(map[uint32]tableReg, len(w.watched))
 	for t, p := range w.watched {
 		fam := unix.AF_UNSPEC
+		if _, back := up[t]; back {
+			tables[t] = tableReg{protos: p, gen: w.regGen[t], family: fam, mode: max(mode, syncAddMissing)}
+			continue
+		}
+		if mode == syncRemove && !all && len(deletedLinks) == 0 && len(up) > 0 {
+			continue
+		}
 		if mode == syncRemove {
 			var needed bool
 			fam, needed = w.pruneFamilyLocked(t, deletedLinks, all)
@@ -919,12 +952,15 @@ func addPresent(dst, src map[netip.Prefix]map[int]struct{}) {
 
 // listPresent lists the redistributed prefixes of one table and of r's
 // family, each with the outgoing interface indices of its routes, from a
-// dump of family dump.
+// dump of family dump. A route held back (heldBack) gives no prefix.
 func (w *RouteWatcher) listPresent(table uint32, r tableReg, dump int) (map[netip.Prefix]map[int]struct{}, error) {
 	present := map[netip.Prefix]map[int]struct{}{}
 	err := w.eachTableRoute(dump, table, func(route *netlink.Route) {
 		p, ok := redistributed(r.protos, route)
 		if !ok || !prefixMatchesFamily(p, r.family) {
+			return
+		}
+		if !w.keepsPrefix(table, p, w.heldBack(table, p, route)) {
 			return
 		}
 		if present[p] == nil {
@@ -1093,10 +1129,13 @@ func (w *RouteWatcher) noteRemoved(table uint32, gen uint64, protos map[int]stru
 // noteRemoved and recheckRemoved instead). A route checked against a
 // registration that was replaced meanwhile is dropped: the new one may not
 // redistribute its protocol, and would then drop its removal. It reports
-// whether the route is redistributed.
+// whether the route is forwarded (not held back, heldBack).
 func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]struct{}, r *netlink.Route) bool {
 	prefix, ok := redistributed(protos, r)
 	if !ok {
+		return false
+	}
+	if !w.keepsPrefix(table, prefix, w.heldBack(table, prefix, r)) {
 		return false
 	}
 	w.sendRouteAs(table, gen, prefix, true, routeOifs(r))
@@ -1116,8 +1155,9 @@ func redistributed(protos map[int]struct{}, r *netlink.Route) (netip.Prefix, boo
 	if _, skip := skippedRouteTypes[r.Type]; skip {
 		return netip.Prefix{}, false
 	}
-	// A nil destination is the default route / a route with no prefix; nothing
-	// specific to advertise.
+	// Both decoders give a default route 0.0.0.0/0 or ::/0, so a static
+	// default is redistributed (a PE sending the VPN a default); Vinbero's
+	// unreachable default is protocol boot. Only a built route lacks Dst.
 	if r.Dst == nil {
 		return netip.Prefix{}, false
 	}
