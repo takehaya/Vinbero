@@ -44,28 +44,30 @@ func (t MUPRouteType) String() string {
 // AS form only.
 //
 // RTsFromBinding marks a local route whose RTs are its VRF binding's export
-// route targets rather than its own; it is not encoded, and a received route
-// never has it.
+// route targets rather than its own, and NextHopFromDaemon one whose NextHop
+// is the daemon's bgp.global.next_hop rather than its own. Neither is
+// encoded, and a received route never has them.
 type MUPRoute struct {
-	Type             MUPRouteType
-	RD               string
-	RTs              []string
-	RTsFromBinding   bool
-	Prefix           string
-	Address          string
-	TEID             uint32
-	TEIDLen          uint8
-	QFI              uint8
-	RQI              uint8
-	Endpoint         string
-	Source           string
-	SegmentID2       uint16
-	SegmentID4       uint32
-	SegmentIDType    uint8
-	SRv6SID          string
-	NextHop          string
-	SIDStructure     SIDStructure
-	EndpointBehavior uint16
+	Type              MUPRouteType
+	RD                string
+	RTs               []string
+	RTsFromBinding    bool
+	NextHopFromDaemon bool
+	Prefix            string
+	Address           string
+	TEID              uint32
+	TEIDLen           uint8
+	QFI               uint8
+	RQI               uint8
+	Endpoint          string
+	Source            string
+	SegmentID2        uint16
+	SegmentID4        uint32
+	SegmentIDType     uint8
+	SRv6SID           string
+	NextHop           string
+	SIDStructure      SIDStructure
+	EndpointBehavior  uint16
 }
 
 // The Direct Segment Identifier sub-types of the BGP MUP Extended Community

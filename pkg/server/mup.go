@@ -290,8 +290,9 @@ func (s *MupServer) disabledErr() error {
 
 func (s *MupServer) finalizeMUPRoute(mr bgp.MUPRoute) (bgp.MUPRoute, error) {
 	mr.RD = canonicalizeRD(s.advertiser, mr.RD)
-	if mr.NextHop == "" {
+	if mr.NextHop == "" || mr.NextHopFromDaemon {
 		mr.NextHop = s.nextHop
+		mr.NextHopFromDaemon = true
 	}
 	if _, err := bgp.ValidateIPv6NextHop(mr.NextHop); err != nil {
 		return bgp.MUPRoute{}, fmt.Errorf("bgp.global.next_hop %v (or set --next-hop)", err)
@@ -552,8 +553,15 @@ func (s *MupServer) MupList(
 	return connect.NewResponse(&v1.MupListResponse{Routes: out}), nil
 }
 
+// managedMupFromRoute returns the record that saves mr. The defaults filled
+// in at advertisement are saved as unset, so a restart fills them again from
+// what the daemon has then: no route targets when they follow the binding,
+// and no next hop when it is the daemon's.
 func managedMupFromRoute(mr bgp.MUPRoute) netresource.ManagedMupRoute {
 	rts, from := managedMupRouteTargets(mr)
+	if mr.NextHopFromDaemon {
+		mr.NextHop = ""
+	}
 	return netresource.ManagedMupRoute{
 		RouteType:        mr.Type.String(),
 		RD:               mr.RD,
