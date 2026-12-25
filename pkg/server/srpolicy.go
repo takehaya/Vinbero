@@ -658,12 +658,14 @@ func snapshotToProto(snap *apply.SRPolicySnapshot) *v1.SrPolicyEntry {
 			segs[j] = sid.String()
 		}
 		cands = append(cands, &v1.SrPolicyCandidate{
-			Origin:        originToProto(c.Origin),
-			Distinguisher: c.Distinguisher,
-			Preference:    c.Preference,
-			Segments:      segs,
-			SegmentMeta:   segmentMetaToProto(c.SegmentMeta),
-			Active:        c.Active,
+			Origin:            originToProto(c.Origin),
+			Distinguisher:     c.Distinguisher,
+			Preference:        c.Preference,
+			Segments:          segs,
+			SegmentMeta:       segmentMetaToProto(c.SegmentMeta),
+			Active:            c.Active,
+			RouteTargets:      addrStrings(c.RouteTargets),
+			NotForThisHeadend: c.NotForThisHeadend,
 		})
 	}
 	return &v1.SrPolicyEntry{

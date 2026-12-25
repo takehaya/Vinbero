@@ -2,6 +2,7 @@ package gobgp
 
 import (
 	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
@@ -439,5 +440,59 @@ func TestDecodeSRPolicy_Originator(t *testing.T) {
 				t.Errorf("originator = %+v, want %+v", got, tc.want)
 			}
 		})
+	}
+}
+
+// The route targets a received SR Policy names its headends by are its
+// transitive IPv4-address-specific Route Targets; one of another format or a
+// non-transitive one cannot name a BGP Identifier. NO_ADVERTISE is read too.
+// A candidate is for this headend when its route targets name the speaker's
+// BGP Identifier or it has none (RFC 9830 Section 4.2.2).
+func TestDecodeSRPolicy_RouteTargetsAndNoAdvertise(t *testing.T) {
+	ip4 := func(sub gobgppkt.ExtendedCommunityAttrSubType, addr string, transitive bool) gobgppkt.ExtendedCommunityInterface {
+		t.Helper()
+		c, err := gobgppkt.NewIPv4AddressSpecificExtended(sub, netip.MustParseAddr(addr), 7, transitive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	p := srPolicyPath(t, 1, 100, "2001:db8::2", segList(t, 1, "fd00::1"))
+	p.Attrs = append(p.Attrs,
+		gobgppkt.NewPathAttributeExtendedCommunities([]gobgppkt.ExtendedCommunityInterface{
+			ip4(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, "192.0.2.12", true),
+			ip4(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, "192.0.2.11", true),
+			ip4(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, "192.0.2.13", false),
+			ip4(gobgppkt.EC_SUBTYPE_ROUTE_ORIGIN, "192.0.2.14", true),
+			gobgppkt.NewTwoOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 65000, 100, true),
+		}),
+		gobgppkt.NewPathAttributeCommunities([]uint32{0xfde80001, uint32(gobgppkt.COMMUNITY_NO_ADVERTISE)}),
+	)
+	got := decodeSRPolicy(p)
+	if got == nil || len(got.Candidates) != 1 {
+		t.Fatalf("decodeSRPolicy = %+v", got)
+	}
+	cp := got.Candidates[0]
+	want := []netip.Addr{netip.MustParseAddr("192.0.2.11"), netip.MustParseAddr("192.0.2.12")}
+	if !slices.Equal(cp.RouteTargets, want) || !cp.NoAdvertise {
+		t.Errorf("route targets %v, NO_ADVERTISE %v; want %v and true", cp.RouteTargets, cp.NoAdvertise, want)
+	}
+
+	for _, tc := range []struct {
+		id    string
+		other bool
+	}{{"192.0.2.12", false}, {"192.0.2.13", true}, {"192.0.2.14", true}} {
+		pol := *got
+		pol.Candidates = slices.Clone(got.Candidates)
+		markSRPolicyHeadend(&pol, netip.MustParseAddr(tc.id))
+		if pol.Candidates[0].NotForThisHeadend != tc.other {
+			t.Errorf("speaker %s: NotForThisHeadend = %v, want %v", tc.id, pol.Candidates[0].NotForThisHeadend, tc.other)
+		}
+	}
+
+	bare := decodeSRPolicy(srPolicyPath(t, 1, 100, "2001:db8::2", segList(t, 1, "fd00::1")))
+	markSRPolicyHeadend(bare, netip.MustParseAddr("192.0.2.12"))
+	if c := bare.Candidates[0]; c.RouteTargets != nil || c.NoAdvertise || c.NotForThisHeadend {
+		t.Errorf("without route targets or NO_ADVERTISE: %+v, want usable here", c)
 	}
 }

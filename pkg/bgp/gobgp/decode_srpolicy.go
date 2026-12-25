@@ -40,6 +40,7 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 	}
 	preference, lists := decodeSRPolicyTunnel(p.Attrs)
 	llgrStale, _ := decodeLLGRCommunities(p.Attrs)
+	rts, noAdvertise := decodeSRPolicyReach(p.Attrs)
 	cand := bgp.CandidatePath{
 		Origin:        bgp.OriginBGP,
 		Originator:    srPolicyOriginator(p),
@@ -47,6 +48,8 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 		Preference:    preference,
 		SegmentLists:  lists,
 		LLGRStale:     llgrStale,
+		RouteTargets:  rts,
+		NoAdvertise:   noAdvertise,
 	}
 	// SegmentList is the single-list view every current consumer reads: the
 	// first usable list, which is also what gets programmed until weighted
@@ -59,6 +62,43 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 		Color:      nlri.Color,
 		Endpoint:   endpoint,
 		Candidates: []bgp.CandidatePath{cand},
+	}
+}
+
+// decodeSRPolicyReach returns the headends an SR Policy path is for: the
+// addresses of its IPv4-address-specific Route Targets, sorted and without
+// duplicates, which RFC 9830 Section 4.2.2 matches against the receiver's
+// BGP Identifier (route targets of another format cannot name one), and
+// whether it carries NO_ADVERTISE.
+func decodeSRPolicyReach(attrs []gobgppkt.PathAttributeInterface) ([]netip.Addr, bool) {
+	var rts []netip.Addr
+	noAdvertise := false
+	for _, a := range attrs {
+		switch attr := a.(type) {
+		case *gobgppkt.PathAttributeCommunities:
+			noAdvertise = noAdvertise || slices.Contains(attr.Value, uint32(gobgppkt.COMMUNITY_NO_ADVERTISE))
+		case *gobgppkt.PathAttributeExtendedCommunities:
+			for _, c := range attr.Value {
+				ip4, ok := c.(*gobgppkt.IPv4AddressSpecificExtended)
+				if ok && ip4.IsTransitive && ip4.SubType == gobgppkt.EC_SUBTYPE_ROUTE_TARGET {
+					rts = append(rts, ip4.IPv4)
+				}
+			}
+		}
+	}
+	slices.SortFunc(rts, netip.Addr.Compare)
+	return slices.Compact(rts), noAdvertise
+}
+
+// markSRPolicyHeadend sets NotForThisHeadend on the candidate paths of a
+// received SR Policy whose route targets do not name id, this speaker's BGP
+// Identifier (RFC 9830 Section 4.2.2).
+func markSRPolicyHeadend(p *bgp.SRPolicy, id netip.Addr) {
+	if p == nil {
+		return
+	}
+	for i := range p.Candidates {
+		p.Candidates[i].NotForThisHeadend = !bgp.ForHeadend(p.Candidates[i].RouteTargets, id)
 	}
 }
 

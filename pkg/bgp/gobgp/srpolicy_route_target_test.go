@@ -151,3 +151,93 @@ func TestSession_SRPolicyCarriesNoAdvertiseOrRouteTargets(t *testing.T) {
 		t.Errorf("with route targets: communities %#x, route targets %v; want no NO_ADVERTISE and %v", comms, rts, want)
 	}
 }
+
+const (
+	srpRTHeadendSenderPort = 10303
+	srpRTHeadendPort       = 10304
+)
+
+// A headend (Session with BGP Identifier 192.0.2.12) receives three
+// candidates of one SR Policy: one whose route target names it, one for
+// another headend, and one with NO_ADVERTISE. Both the live stream and the
+// RIB snapshot mark only the one for the other headend (RFC 9830 Section
+// 4.2.2).
+func TestSession_ReceivedSRPolicyForAnotherHeadendIsMarked(t *testing.T) {
+	ctx := context.Background()
+	start := func(id string, port int32, peerPort uint16) *gobgp.Session {
+		t.Helper()
+		s := gobgp.NewSession(zap.NewNop())
+		if err := s.Start(ctx, bgp.GlobalConfig{LocalASN: 65000, RouterID: id, ListenPort: port}); err != nil {
+			t.Fatalf("Start %s: %v", id, err)
+		}
+		t.Cleanup(func() { _ = s.Stop(ctx) })
+		if err := s.AddPeer(ctx, bgp.PeerConfig{
+			Neighbor: "127.0.0.1", RemotePort: peerPort, PeerASN: 65000,
+			HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1,
+			Families: []bgp.Family{bgp.FamilySRPolicyIPv6},
+		}); err != nil {
+			t.Fatalf("AddPeer %s: %v", id, err)
+		}
+		return s
+	}
+	headend := start("192.0.2.12", srpRTHeadendPort, srpRTHeadendSenderPort)
+	var mu sync.Mutex
+	live := map[uint32]bgp.CandidatePath{}
+	cancel, err := headend.Subscribe(bgp.FamilySRPolicyIPv6, func(ev bgp.RouteEvent) {
+		if ev.SRPolicy == nil || ev.IsWithdraw {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range ev.SRPolicy.Candidates {
+			live[c.Distinguisher] = c
+		}
+	})
+	if err != nil {
+		t.Fatalf("Subscribe: %v", err)
+	}
+	t.Cleanup(cancel)
+	snd := start("192.0.2.1", srpRTHeadendSenderPort, srpRTHeadendPort)
+	waitFor(t, "SR Policy session ESTABLISHED", 30*time.Second, func() bool {
+		peers, err := snd.Peers(ctx)
+		return err == nil && len(peers) == 1 && peers[0].SessionState == "established"
+	})
+
+	for _, p := range []bgp.SRPolicy{
+		srpRTPolicy(1, "192.0.2.12", "192.0.2.13"),
+		srpRTPolicy(2, "192.0.2.11"),
+		srpRTPolicy(3),
+	} {
+		if err := snd.PushPolicy(ctx, p); err != nil {
+			t.Fatalf("PushPolicy dist %d: %v", p.Candidates[0].Distinguisher, err)
+		}
+	}
+	waitFor(t, "three SR Policy candidates at the headend", 15*time.Second, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(live) == 3
+	})
+
+	listed := map[uint32]bgp.CandidatePath{}
+	if err := headend.ListRoutes(bgp.FamilySRPolicyIPv6, func(ev bgp.RouteEvent) {
+		for _, c := range ev.SRPolicy.Candidates {
+			listed[c.Distinguisher] = c
+		}
+	}); err != nil {
+		t.Fatalf("ListRoutes: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for name, got := range map[string]map[uint32]bgp.CandidatePath{"live": live, "listed": listed} {
+		if len(got) != 3 {
+			t.Fatalf("%s candidates = %+v, want 3", name, got)
+		}
+		if got[1].NotForThisHeadend || !got[2].NotForThisHeadend || got[3].NotForThisHeadend {
+			t.Errorf("%s NotForThisHeadend = {1: %v, 2: %v, 3: %v}, want only 2", name,
+				got[1].NotForThisHeadend, got[2].NotForThisHeadend, got[3].NotForThisHeadend)
+		}
+		if !got[3].NoAdvertise || got[1].NoAdvertise {
+			t.Errorf("%s NoAdvertise = {1: %v, 3: %v}, want only 3", name, got[1].NoAdvertise, got[3].NoAdvertise)
+		}
+	}
+}

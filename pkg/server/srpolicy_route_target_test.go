@@ -11,6 +11,8 @@ import (
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/apply"
 	"github.com/takehaya/vinbero/pkg/netresource"
 )
 
@@ -131,5 +133,26 @@ func TestSrPolicyServer_RouteTargets(t *testing.T) {
 	}
 	if len(adv2.pushed) != 1 || !slices.Equal(adv2.pushed[0].Candidates[0].RouteTargets, want) {
 		t.Fatalf("restored pushed = %+v, want route targets %v", adv2.pushed, want)
+	}
+}
+
+// SrPolicyList shows a candidate's route targets and whether it is for
+// another headend, which says why such a candidate is never active.
+func TestSrPolicyServer_ListShowsCandidateForAnotherHeadend(t *testing.T) {
+	ctrl := &fakeSRPolicyCtrl{list: []apply.SRPolicySnapshot{{
+		Color: 100, Endpoint: netip.MustParseAddr("2001:db8::2"), PolicyID: 5,
+		Candidates: []apply.CandidateSnapshot{{
+			Origin: bgp.OriginBGP, Preference: 200, SegmentList: addrs("fd00:2::1"),
+			RouteTargets: addrs("192.0.2.11"), NotForThisHeadend: true,
+		}},
+	}}}
+	s := NewSrPolicyServer(ctrl, nil, "", 0)
+	resp, err := s.SrPolicyList(context.Background(), connect.NewRequest(&v1.SrPolicyListRequest{}))
+	if err != nil {
+		t.Fatalf("SrPolicyList: %v", err)
+	}
+	c := resp.Msg.Entries[0].Candidates[0]
+	if !slices.Equal(c.RouteTargets, []string{"192.0.2.11"}) || !c.NotForThisHeadend || c.Active {
+		t.Errorf("candidate = %+v, want route targets [192.0.2.11], not for this headend, not active", c)
 	}
 }

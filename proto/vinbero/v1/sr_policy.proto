@@ -70,6 +70,8 @@ message SrPolicyCandidate {
   repeated string segments = 4;
   bool active = 5; // True for the path whose transport is written in sr_policy_map.
   repeated SrPolicySegmentMeta segment_meta = 6; // Optional per-segment SRv6 behavior & structure metadata.
+  repeated string route_targets = 7; // BGP Identifiers of the headends the path is for (IPv4-address Route Targets; for a local path, those it is advertised with).
+  bool not_for_this_headend = 8; // A received path whose route_targets name other headends only (RFC 9830 Section 4.2.2): kept, never active.
 }
 
 // SrPolicyEntry is the full state of one {color, endpoint} policy.
