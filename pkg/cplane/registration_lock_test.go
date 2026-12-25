@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
 
 // stalledReplaySource is a fakeSource whose rib replay stops after its
@@ -180,4 +181,60 @@ func TestCompileRunsOutsideTheRegistrationLock(t *testing.T) {
 		t.Fatal("Close waited for a compile")
 	}
 	unstall()
+}
+
+// A plugin's commit that waits for another plugin's reconcile does not
+// spend its call budget on the wait. Counted, a wait longer than the budget
+// failed a call whose commit was then applied: the instance was rebuilt,
+// the restart counted, and with an input policy its outputs were removed
+// until the replay published them again.
+func TestCommitWaitingForAnotherReconcileKeepsTheInstance(t *testing.T) {
+	src := newFakeSource()
+	m, _ := newTestManager(t, src, newFakeClaims())
+	if err := m.Register(context.Background(), Registration{
+		Name: "declare", Module: declareModule(t),
+		Capabilities: testCaps(), Scope: testScope(),
+		Limits: wasm.Limits{CallTimeout: 100 * time.Millisecond},
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	waitDelivered(t, m, "declare")
+
+	m.mu.Lock()
+	p := m.plugins["declare"]
+	m.mu.Unlock()
+	// Another reconcile takes the lock as the call starts and holds it for
+	// longer than the budget. Taken here, on the worker, the lock is not
+	// what the worker waits for before the call.
+	released := make(chan struct{})
+	var once sync.Once
+	call := p.worker.handler
+	p.worker.handler = func(ctx context.Context, raw []byte) ([]byte, error) {
+		once.Do(func() {
+			m.applyMu.Lock()
+			go func() {
+				time.Sleep(500 * time.Millisecond)
+				m.applyMu.Unlock()
+				close(released)
+			}()
+		})
+		return call(ctx, raw)
+	}
+	if !src.emit("declare", bgp.RouteEvent{Family: bgp.FamilyVPNv4}) {
+		t.Fatal("no subscription to emit to")
+	}
+	select {
+	case <-released:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the event did not reach the plugin")
+	}
+	waitDelivered(t, m, "declare")
+
+	stats, ok := m.StatsFor("declare")
+	if !ok {
+		t.Fatal("no stats for the plugin")
+	}
+	if stats.Restarts != 0 {
+		t.Fatalf("a call whose commit waited for another reconcile was failed: %d restarts", stats.Restarts)
+	}
 }

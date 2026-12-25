@@ -1,0 +1,100 @@
+package wasm
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+)
+
+func doneWithin(ctx context.Context, d time.Duration) bool {
+	select {
+	case <-ctx.Done():
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// A budget ends after its timeout of running time. A pause stops that time,
+// and once resumed the budget ends after what remained of it; the parent's
+// end ends it too.
+func TestCallBudgetCountsOnlyRunningTime(t *testing.T) {
+	ctx, cancel := NewCallBudget(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if !doneWithin(ctx, 5*time.Second) || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("budget did not run out: %v", ctx.Err())
+	}
+
+	ctx, cancel = NewCallBudget(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	resume := PauseBudget(ctx)
+	inner := PauseBudget(ctx)
+	if doneWithin(ctx, 300*time.Millisecond) {
+		t.Fatalf("a paused budget ran out: %v", ctx.Err())
+	}
+	inner()
+	if doneWithin(ctx, 200*time.Millisecond) {
+		t.Fatal("a budget still paused once ran out")
+	}
+	began := time.Now()
+	resume()
+	resume() // a second resume of one pause does nothing
+	if !doneWithin(ctx, 5*time.Second) || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("a resumed budget did not run out: %v", ctx.Err())
+	}
+	if waited := time.Since(began); waited > 5*time.Second {
+		t.Fatalf("a resumed budget took %s", waited)
+	}
+
+	parent, stop := context.WithCancel(context.Background())
+	ctx, cancel = NewCallBudget(parent, time.Hour)
+	defer cancel()
+	stop()
+	if !doneWithin(ctx, 5*time.Second) || !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("budget outlived its parent: %v", ctx.Err())
+	}
+	if PauseBudget(context.Background()) == nil {
+		t.Fatal("PauseBudget without a budget returned nil")
+	}
+}
+
+// waitingOps is recordingOps whose commit first waits for wait, pausing the
+// budget when pauses is set, as the manager does while another plugin's
+// reconcile holds the lock it needs.
+type waitingOps struct {
+	recordingOps
+	wait   time.Duration
+	pauses bool
+}
+
+func (w *waitingOps) ApplyCommitPausing(gen uint64, pause func() func()) error {
+	resume := func() {}
+	if w.pauses {
+		resume = pause()
+	}
+	time.Sleep(w.wait)
+	resume()
+	return w.ApplyCommit(gen)
+}
+
+// A commit that waits for others does not spend the guest's budget on the
+// wait: the call returns normally. A commit whose time counts still ends
+// the call as a timeout.
+func TestCommitWaitIsLeftOutOfTheCallBudget(t *testing.T) {
+	for _, pauses := range []bool{true, false} {
+		ops := &waitingOps{wait: 300 * time.Millisecond, pauses: pauses}
+		inst := mustInstantiate(t, "apply", Config{Ops: ops, Limits: Limits{CallTimeout: 100 * time.Millisecond}})
+		_, err := inst.HandleEvents(context.Background(), []byte("x"))
+		_, _, commits, _ := ops.snapshot()
+		if len(commits) != 1 {
+			t.Fatalf("pauses=%v: commits %v, want one", pauses, commits)
+		}
+		if pauses && err != nil {
+			t.Fatalf("a call whose commit waited for others failed: %v", err)
+		}
+		if !pauses && !errors.Is(err, ErrCallTimeout) {
+			t.Fatalf("a call whose commit took its budget returned %v, want ErrCallTimeout", err)
+		}
+	}
+}

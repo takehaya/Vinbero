@@ -185,7 +185,7 @@ func (i *Instance) call(ctx context.Context, fn func() error) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, i.timeout)
+	callCtx, cancel := wasm.NewCallBudget(ctx, i.timeout)
 	defer cancel()
 	i.host.active = callCtx
 	defer func() {

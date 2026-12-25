@@ -285,7 +285,7 @@ Sets where control-plane plugins ([cplane-plugin.md](cplane-plugin.md)) are stor
 | `quotas.max_local_sids` | `256` | Number of local SIDs one plugin can allocate. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | Maximum size of a WASM module to load |
 | `limits.max_memory_pages` | `1024` (64 MiB) | Limit on WASM linear memory, in 64 KiB pages. The maximum is 65536 (4 GiB); larger values are rejected at startup |
-| `limits.call_timeout_ms` | `2000` | Time limit for one call into the guest. When it is exceeded, the instance is recreated |
+| `limits.call_timeout_ms` | `2000` | Time limit for one call into the guest: the guest's code and the host's work for it, not the time a commit waits for another plugin's reconcile. When it is exceeded, the instance is recreated |
 | `limits.max_buffer_bytes` | `4194304` (4 MiB) | Maximum size of one event batch or return value |
 
 ```yaml

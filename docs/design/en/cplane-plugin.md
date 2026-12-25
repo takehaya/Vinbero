@@ -1560,11 +1560,19 @@ proportional to the declaration's size. What can be skipped is the syscalls to B
 owner lookup, rewrite).
 
 A full apply takes time proportional to the map size. Reconciles are serialized across plugins
-by applyMu, and a guest's call budget also counts time spent waiting on the host, so with a large
-map and many plugins, a plugin can exhaust its own budget while waiting for a neighbor's
-reconcile and lose its instance. Exceeding the budget converges by recreating the instance, so
-forwarding is preserved, but the isolation is incomplete. When running many plugins in an
-environment with large maps, raise the call budget to a value matching the map's scale.
+by applyMu. The time a plugin's commit waits for applyMu, while another plugin's reconcile or
+the host's own repair holds it, is not counted in the plugin's call budget, so a slow neighbor
+does not cost it its instance. What bounds that wait is the reconcile holding the lock: the
+host's work on one declaration, bounded by the entry limits of a transaction and the size of the
+maps it scans, not the waiting plugin's `call_timeout_ms`. A call can therefore last longer in
+wall time than `call_timeout_ms`. The budget still counts the guest's own code and the host's
+work on the plugin's own declaration, including its own full apply, so with large maps raise the
+call budget to a value matching the map's scale. Without the pause, a plugin whose budget a
+host wait used up lost its instance, and an instance lost this way does not preserve forwarding
+under an input policy: as after a trap (above), the outputs that name no sources, under `STRICT`
+all outputs, are deleted until the restart's replay publishes. The budget counts only the wait
+for applyMu: a reconcile that waits on another lock inside it, such as the headend writer the
+built-in appliers share, still counts that wait.
 
 A binding's `MaxPrefixes` counts plugin advertisements and auto-advertise advertisements
 separately. The exporter's route count lives in `pkg/bgp/export` and is not visible from here,
@@ -1840,7 +1848,9 @@ Refresh, for example from another plugin's `unregister`.
 
 wazero has no fuel metering. The only way to stop a running guest is to cancel its context, and that
 closes the module. So exceeding the budget loses the whole instance, not only the call. That is why the
-budget is per call.
+budget is per call. The budget counts the time the call runs, the guest's code and the host functions it
+calls, except the time a commit waits for applyMu, which other plugins' reconciles hold (see Known
+limitations): the host stops the budget for that wait and starts it again with what remained.
 
 wazero notices the cancel when the host's call into the guest starts and when it returns, and in
 between, inside compiled guest code, only at the head of a loop. Compiled guest code cannot be

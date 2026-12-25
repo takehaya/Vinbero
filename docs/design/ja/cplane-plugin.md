@@ -1505,12 +1505,21 @@ daemon の設定項目にはしていません。
 への syscall (走査、owner の lookup、書き直し) です。
 
 全量 apply の時間は map の大きさに比例します。reconcile は plugin をまたいで
-applyMu で直列化され、guest の call budget は host を待つ時間も数えるので、
-大きな map と多数の plugin が揃うと、隣の plugin の reconcile を待つ間に自分
-の budget が尽きて instance を失うことがあります。budget 超過は instance を
-作り直して収束するので転送は保たれますが、隔離としては不完全です。map が
-大きい環境で plugin を多数動かす場合は、call budget を map の規模に見合う値
-に上げてください。
+applyMu で直列化されます。plugin の commit が applyMu を待つ時間、つまりほかの
+plugin の reconcile や host 自身の修復がそれを持っている間は、その plugin の
+call budget に数えません。そのため、遅い隣の plugin のせいで instance を失う
+ことはありません。この待ちを抑えるのは lock を持つ reconcile です。それは
+1 つの宣言に対する host の処理で、transaction の entry の上限と走査する map の
+大きさで抑えられ、待つ側の `call_timeout_ms` では抑えられません。したがって、
+呼び出しが実時間で `call_timeout_ms` より長くかかることがあります。budget は
+guest 自身の code と、その plugin 自身の宣言に対する host の処理 (自身の全量
+apply を含む) は数え続けるので、map が大きい環境では call budget を map の
+規模に見合う値に上げてください。この停止が無かったときは、host での待ちで
+budget を使い切った plugin が instance を失い、input policy の下ではそれで
+転送も保たれませんでした。trap の後 (前述) と同じく、source を挙げない出力が、
+`STRICT` ではすべての出力が、restart の replay が公開するまで削除されるため
+です。budget が除くのは applyMu の待ちだけです。reconcile の中でほかの lock
+(built-in の applier と共有する headend の writer など) を待つ時間は数えます。
 
 binding の `MaxPrefixes` は、plugin の広告と auto-advertise の広告を別々に
 数えます。exporter の経路数は `pkg/bgp/export` の側にあってここからは見えない
@@ -1778,7 +1787,10 @@ built-in に届きません。
 wazero に fuel metering はありません。走っている guest を止める手段は
 context の cancel だけで、それは module を閉じます。よって budget 超過は
 call ではなく instance を失います。budget を call 単位にしているのはその
-ためです。
+ためです。budget は呼び出しが走る時間、つまり guest の code とそれが呼ぶ
+host の関数を数えますが、commit がほかの plugin の reconcile の持つ applyMu
+を待つ時間は除きます (既知の限界を参照)。host はその待ちの間 budget を止め、
+残りから再開します。
 
 wazero が cancel に気付くのは、host から guest への call の始まりと戻りのほ
 かは、compile 済みの guest の code の中では loop の先頭だけです。compile 済

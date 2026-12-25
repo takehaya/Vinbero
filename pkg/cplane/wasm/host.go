@@ -227,11 +227,11 @@ func (i *Instance) hostApplyPut(_ context.Context, mod api.Module, generation in
 
 // hostApplyCommit reconciles what the transaction accumulated. This is the
 // only point at which a plugin's declaration reaches the data plane.
-func (i *Instance) hostApplyCommit(_ context.Context, generation int64) int32 {
+func (i *Instance) hostApplyCommit(ctx context.Context, generation int64) int32 {
 	if generation <= 0 {
 		return StatusInvalid
 	}
-	if err := i.ops.ApplyCommit(uint64(generation)); err != nil {
+	if err := ApplyCommit(ctx, i.ops, uint64(generation)); err != nil {
 		i.logger.Warn("plugin apply_commit failed", zap.Error(err))
 		return commitStatus(err)
 	}

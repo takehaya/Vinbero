@@ -22,7 +22,9 @@ type Limits struct {
 	MaxModuleBytes int
 	// MaxMemoryPages caps linear memory, in 64 KiB pages.
 	MaxMemoryPages uint32
-	// CallTimeout bounds one call into the guest.
+	// CallTimeout bounds one call into the guest: the time the guest's
+	// code runs and the host works for it, but not the time a commit waits
+	// for another plugin's reconcile or the host's own (PausingCommitter).
 	//
 	// wazero has no fuel metering: the only way to stop a running guest is
 	// to cancel its context, which closes the module. wazero notices that at
@@ -109,6 +111,24 @@ type HostOps interface {
 	ApplyCommit(generation uint64) error
 	// ApplyAbort discards an open transaction.
 	ApplyAbort(generation uint64)
+}
+
+// PausingCommitter is a HostOps whose commit may wait for work of other
+// plugins or of the host before it applies. It calls pause before such a
+// wait and the function pause returns after it, so the call budget does not
+// count the wait.
+type PausingCommitter interface {
+	ApplyCommitPausing(generation uint64, pause func() (resume func())) error
+}
+
+// ApplyCommit commits through ops for a call running under ctx. Through a
+// PausingCommitter, the time the commit waits for others is left out of the
+// call's budget.
+func ApplyCommit(ctx context.Context, ops HostOps, generation uint64) error {
+	if pc, ok := ops.(PausingCommitter); ok {
+		return pc.ApplyCommitPausing(generation, func() func() { return PauseBudget(ctx) })
+	}
+	return ops.ApplyCommit(generation)
 }
 
 // Instance is one running plugin module.
@@ -649,7 +669,7 @@ func (i *Instance) freeGuest(ctx context.Context, ptr, length uint32) {
 // module, which is why a timeout is reported as an instance-level failure.
 func (i *Instance) callContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	i.stderr.reset()
-	callCtx, cancel := context.WithTimeout(ctx, i.limits.CallTimeout)
+	callCtx, cancel := NewCallBudget(ctx, i.limits.CallTimeout)
 	previous := i.activeCall
 	i.activeCall = callCtx
 	return callCtx, func() {
