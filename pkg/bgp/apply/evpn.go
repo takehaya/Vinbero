@@ -312,11 +312,10 @@ type evpnTable struct {
 	esRefusedForeign bool
 	esRefusedLocal   map[[bpf.ESILen]byte]struct{}
 	esReplayOwed     bool
-	// macsByES indexes the MACs each PE taught us on each Ethernet Segment.
-	// It exists for mass withdraw (RFC 7432 §8.2): when a PE withdraws its
-	// per-ES Ethernet A-D route it is saying the whole segment is gone, and
-	// waiting for a withdrawal per MAC would keep blackholing traffic for as
-	// long as that takes. Guarded by evpnMu, like fdb itself.
+	// macsByES indexes the installed MACs each PE taught us on each Ethernet
+	// Segment, so a segment that dissolves finds every entry that may point
+	// at its ES peer (segmentMacs). Mass withdraw (RFC 7432 §8.2) goes by
+	// rt2ByES. Guarded by evpnMu, like fdb itself.
 	macsByES map[esMemberKey]map[evpnFdbKey]struct{}
 
 	// Aliasing state (see evpn_alias.go), guarded by evpnMu like fdb.
@@ -1365,7 +1364,10 @@ func (a *Applier) deleteLearnedAt(indexes map[bpf.BdPeerKey]struct{}) (map[bpf.B
 // indexMACByES records that one PE taught this MAC on a multi-homed segment,
 // so a per-ES withdraw can find it. A single-homed MAC (all-zero ESI) or one
 // with no identifiable PE is not indexed: neither can be converged off a
-// segment failure.
+// segment failure. Every multi-homed MAC of the fdb ledger is indexed, with no
+// cap of its own: the index is how a dissolving segment finds the entries
+// that point at its ES peer (segmentMacs), and each {ESI, PE} pair holds at
+// least one ledger MAC, so the ledger already bounds it.
 func (a *Applier) indexMACByES(fk evpnFdbKey, st evpnFdbState) {
 	var zeroESI [bpf.ESILen]byte
 	if st.esi == zeroESI || st.pe == "" {
@@ -1374,11 +1376,6 @@ func (a *Applier) indexMACByES(fk evpnFdbKey, st evpnFdbState) {
 	k := esMemberKey{esi: st.esi, pe: st.pe}
 	macs := a.evpn.macsByES[k]
 	if macs == nil {
-		if len(a.evpn.macsByES) >= maxTrackedESIs*maxMembersPerESI {
-			a.logger.Warn("EVPN ES MAC index full; mass withdraw will not cover this segment",
-				zap.String("pe", st.pe))
-			return
-		}
 		macs = make(map[evpnFdbKey]struct{})
 		a.evpn.macsByES[k] = macs
 	}
