@@ -24,6 +24,10 @@ working as a network with nothing but plugins.
    the address to the plugin in an event. The plugin chooses the name; the host
    chooses the value. A plugin that comes back with its memory lost and declares
    the same name gets the same address back.
+   The host counts an address as told once the plugin has been handed the event. An event the full
+   queue refused, or one dropped from the hold of a replay, is sent again before the next batch or on
+   the worker's retry timer without a new declaration, so a plugin that declares its SIDs once still
+   learns their addresses; it may then get the same event twice.
    This stability holds only while the same name is declared again from the same locator.
    It survives recreating the instance and a same-name upgrade; a declaration with a
    different locator is assigned a new address. It survives a daemon restart only when

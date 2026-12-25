@@ -1638,11 +1638,11 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 	// publication -- which happens after the worker exists -- so the reply
 	// is queued rather than lost.
 	var built *plugin
-	onLocalSIDs := func(sids []AllocatedSID) bool {
+	onLocalSIDs := func(sids []AllocatedSID, handed, lost func()) bool {
 		if built == nil {
 			return false
 		}
-		return m.deliverLocalSIDs(built, sids)
+		return m.deliverLocalSIDs(built, sids, handed, lost)
 	}
 
 	ops, err := NewPluginOps(PluginOpsConfig{
@@ -1661,7 +1661,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 		Quotas:            m.quotas,
 		Advertise:         m.advertise,
 		LocalSIDs:         m.localSIDs,
-		OnLocalSIDs:       onLocalSIDs,
+		OnLocalSIDNotice:  onLocalSIDs,
 		StrictInputs:      policy != nil,
 	})
 	if err != nil {
@@ -1707,6 +1707,7 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 				m.retryForwardingCleanup()
 			}
 			ops.RetryPending()
+			ops.RetryLocalSIDNotices()
 			ops.sweepCondemned(false, true)
 			m.mu.Lock()
 			m.repayInputRecoveryLocked(p)
@@ -2409,10 +2410,11 @@ func (m *Manager) endOfReplayBatch(source string) *v1.PluginEventBatch {
 // the only way it learns what to advertise. Delivery is queued like any
 // other event, which keeps it in order behind whatever else the plugin is
 // being told.
-// It reports whether the batch was queued. A dropped one is not repaired
-// by a later snapshot -- the rib replays routes, not SID allocations -- so
-// the caller has to know not to record these as delivered.
-func (m *Manager) deliverLocalSIDs(p *plugin, sids []AllocatedSID) bool {
+// It reports whether the batch was queued; handed or lost runs once it was
+// given to the plugin or never will be. A dropped one is not repaired by a
+// later snapshot -- the rib replays routes, not SID allocations -- so the
+// caller records an address as told only once it was handed.
+func (m *Manager) deliverLocalSIDs(p *plugin, sids []AllocatedSID, handed, lost func()) bool {
 	events := make([]*v1.PluginEvent, 0, len(sids))
 	for _, s := range sids {
 		events = append(events, &v1.PluginEvent{
@@ -2427,12 +2429,13 @@ func (m *Manager) deliverLocalSIDs(p *plugin, sids []AllocatedSID) bool {
 		})
 	}
 	if len(events) == 0 {
+		handed()
 		return true
 	}
 	// Queued without blocking: this runs inside the guest call that
 	// declared the set, and waiting on the queue the same worker drains
 	// would deadlock.
-	return p.worker.submit(&v1.PluginEventBatch{Events: events})
+	return p.worker.submitNotice(&v1.PluginEventBatch{Events: events}, handed, lost)
 }
 
 // routeBatch wraps one route event as a batch for delivery.

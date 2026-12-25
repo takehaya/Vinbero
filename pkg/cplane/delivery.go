@@ -38,7 +38,11 @@ const maxDrainRounds = 8
 type delivery struct {
 	batch    *v1.PluginEventBatch
 	complete func()
-	live     bool
+	// lost, when set, is called once a delivery with a batch will not be
+	// handed to the plugin after all: dropped from the hold, refused by its
+	// preparation or the guest, or left behind by a stopped worker.
+	lost func()
+	live bool
 	// claimed is marked once the worker dequeues the delivery or abandon()
 	// drains it from the queue, so sentToQueue only reports deliveries that
 	// landed in the queue after abandon() already ran.
@@ -217,7 +221,7 @@ func (w *worker) submitDelivery(next delivery) bool {
 		// snapshot: the view this one is building is already stale.
 		w.dropped++
 		w.processed++
-		w.oweLocked()
+		w.oweRouteLocked(next)
 		w.mu.Unlock()
 		return false
 	}
@@ -228,7 +232,7 @@ func (w *worker) submitDelivery(next delivery) bool {
 	default:
 		w.dropped++
 		w.processed++ // it will never be delivered; do not wait for it
-		w.oweLocked()
+		w.oweRouteLocked(next)
 		dropped := w.dropped
 		w.mu.Unlock()
 		// Logged at intervals rather than per drop: a plugin that has
@@ -293,7 +297,9 @@ func (w *worker) run() {
 				ok = false
 				w.reportUnrun(next)
 			default:
-				ok = w.deliverBatch(next.batch)
+				if ok = w.deliverBatch(next.batch); !ok && next.lost != nil {
+					next.lost()
+				}
 			}
 			if ok && next.complete != nil {
 				next.complete()
@@ -599,6 +605,15 @@ func (w *worker) owe() {
 	w.oweLocked()
 }
 
+// oweRouteLocked owes a snapshot for a dropped delivery, unless its sender
+// sends it again itself (it has lost set: a LOCAL_SID notice, which the
+// rib's replay would not repeat anyway).
+func (w *worker) oweRouteLocked(d delivery) {
+	if d.lost == nil {
+		w.oweLocked()
+	}
+}
+
 func (w *worker) oweLocked() {
 	w.owesSnapshot = true
 	w.snapshotEpoch++
@@ -673,7 +688,7 @@ func (w *worker) endSnapshot() {
 		default:
 			w.dropped++
 			w.processed++
-			w.oweLocked()
+			w.oweRouteLocked(next)
 			lost = append(lost, next)
 		}
 	}
@@ -681,6 +696,9 @@ func (w *worker) endSnapshot() {
 	w.holding = false
 	w.mu.Unlock()
 	for _, next := range lost {
+		if next.lost != nil {
+			next.lost()
+		}
 		w.reportDrop(next)
 	}
 	for _, next := range unrun {
@@ -691,6 +709,9 @@ func (w *worker) endSnapshot() {
 // reportUnrun reports a delivery the stopped worker accepted and will
 // never run: a live route as a drop, anything else as unhandled.
 func (w *worker) reportUnrun(d delivery) {
+	if d.lost != nil {
+		d.lost()
+	}
 	if d.live && d.batch != nil {
 		w.reportDrop(d)
 		return
@@ -750,6 +771,14 @@ func (w *worker) enqueueBlocking(next delivery) bool {
 		w.mu.Unlock()
 		return false
 	}
+}
+
+// submitNotice queues a batch the rib's replay does not repeat, without
+// blocking: handed runs once the plugin was given it, lost once it will
+// not be. It reports whether the batch was accepted; when it was not,
+// neither runs.
+func (w *worker) submitNotice(batch *v1.PluginEventBatch, handed, lost func()) bool {
+	return w.submitDelivery(delivery{batch: batch, complete: handed, lost: lost})
 }
 
 func (w *worker) submitCompletion(batch *v1.PluginEventBatch, complete func()) bool {
