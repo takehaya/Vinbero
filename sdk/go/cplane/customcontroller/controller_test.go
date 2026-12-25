@@ -35,7 +35,7 @@ func (h *recordingHost) Commit(id uint64) cplane.Status {
 	}
 	return cplane.StatusOK
 }
-func (*recordingHost) Abort(uint64)                {}
+func (*recordingHost) Abort(uint64) {}
 
 func TestJSONConfigurationMatchesTypedDeclarations(t *testing.T) {
 	data := []byte(`{"schema_version":1,"routing":{"behavior":32770,"locator":"main","prefix":"10.7.0.1/24",
