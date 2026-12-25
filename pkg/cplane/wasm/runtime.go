@@ -494,7 +494,7 @@ func (i *Instance) initialize(ctx context.Context) error {
 	}
 	callCtx, cancel := i.callContext(ctx)
 	defer cancel()
-	if _, err := fn.Call(callCtx); err != nil {
+	if _, err := fn.Call(callCtx); callFailed(callCtx, err) {
 		return fmt.Errorf("wasm: %s: %w", ExportInitialize, i.classify(callCtx, err))
 	}
 	return nil
@@ -510,7 +510,7 @@ func (i *Instance) checkABIVersion(ctx context.Context) error {
 	callCtx, cancel := i.callContext(ctx)
 	defer cancel()
 	res, err := fn.Call(callCtx)
-	if err != nil {
+	if callFailed(callCtx, err) {
 		return fmt.Errorf("%w: %s: %w", ErrAdmission, ExportABIVersion, i.classify(callCtx, err))
 	}
 	if len(res) == 0 {
@@ -597,7 +597,7 @@ func (i *Instance) Tick(ctx context.Context, nowNs int64) error {
 	}
 	callCtx, cancel := i.callContext(ctx)
 	defer cancel()
-	if _, err := fn.Call(callCtx, uint64(nowNs)); err != nil {
+	if _, err := fn.Call(callCtx, uint64(nowNs)); callFailed(callCtx, err) {
 		return fmt.Errorf("wasm: %s: %w", ExportOnTick, i.classify(callCtx, err))
 	}
 	return nil
@@ -623,7 +623,7 @@ func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []by
 			return 0, fmt.Errorf("module exports no %s", ExportAlloc)
 		}
 		res, err := allocFn.Call(callCtx, uint64(len(buf)))
-		if err != nil {
+		if callFailed(callCtx, err) {
 			return 0, fmt.Errorf("alloc: %w", i.classify(callCtx, err))
 		}
 		if len(res) == 0 || res[0] == 0 {
@@ -638,7 +638,7 @@ func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []by
 
 	i.stderr.reset()
 	res, err := fn.Call(callCtx, uint64(ptr), uint64(len(buf)))
-	if err != nil {
+	if callFailed(callCtx, err) {
 		return 0, i.classify(callCtx, err)
 	}
 	if len(res) == 0 {
@@ -690,10 +690,22 @@ func (i *Instance) sleep(ns int64) {
 	}
 }
 
+// callFailed reports whether a call into the guest failed: it returned an
+// error, or it returned after its budget ran out. wazero closes the module
+// when the budget ends, on a goroutine of its own, so a guest that returns
+// just then can return normally from a call that was already over; that
+// call is a timeout too, and classify reports it as one.
+func callFailed(callCtx context.Context, err error) bool {
+	return err != nil || callCtx.Err() != nil
+}
+
 // classify turns a wazero error into ErrCallTimeout when the deadline is
 // what stopped it, so the caller can tell "this plugin is too slow" from
 // "this plugin trapped".
 func (i *Instance) classify(callCtx context.Context, err error) error {
+	if err == nil {
+		err = callCtx.Err()
+	}
 	err = i.stderr.annotate(err)
 	if callCtx.Err() != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 		return fmt.Errorf("%w after %s: %w", ErrCallTimeout, i.limits.CallTimeout, err)

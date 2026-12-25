@@ -1833,7 +1833,12 @@ call ではなく instance を失います。budget を call 単位にしてい�
 ためです。budget は呼び出しが走る時間、つまり guest の code とそれが呼ぶ
 host の関数を数えますが、commit がほかの plugin の reconcile の持つ applyMu
 を待つ時間は除きます (既知の限界を参照)。host はその待ちの間 budget を止め、
-残りから再開します。
+残りから再開します。budget が尽きると wazero は別の goroutine で module を閉じる
+ので、guest はちょうどその時に host の関数を呼ぶことも、戻ることもできます。
+host は budget の尽きた呼び出しからの `apply_begin`、`apply_put`、`apply_commit`
+を拒み、そのような commit が指す transaction を捨てます。そのため、budget の後に
+guest が宣言したものは data plane に届きません。guest が正常に戻っても、host は
+その呼び出しを budget を超えたものとして報告します。
 
 wazero が cancel に気付くのは、host から guest への call の始まりと戻りのほ
 かは、compile 済みの guest の code の中では loop の先頭だけです。compile 済

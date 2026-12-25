@@ -1896,6 +1896,11 @@ closes the module. So exceeding the budget loses the whole instance, not only th
 budget is per call. The budget counts the time the call runs, the guest's code and the host functions it
 calls, except the time a commit waits for applyMu, which other plugins' reconciles hold (see Known
 limitations): the host stops the budget for that wait and starts it again with what remained.
+wazero closes the module on a goroutine of its own when the budget ends, so the guest can still call a
+host function, or return, just then. The host refuses `apply_begin`, `apply_put` and `apply_commit` from a
+call whose budget has ended, and discards the transaction such a commit names, so nothing a guest declares
+after its budget reaches the data plane, and it reports such a call as one that exceeded its budget even
+when the guest returned normally.
 
 wazero notices the cancel when the host's call into the guest starts and when it returns, and in
 between, inside compiled guest code, only at the head of a loop. Compiled guest code cannot be

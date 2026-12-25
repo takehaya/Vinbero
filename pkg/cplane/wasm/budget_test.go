@@ -98,3 +98,24 @@ func TestCommitWaitIsLeftOutOfTheCallBudget(t *testing.T) {
 		}
 	}
 }
+
+// A guest that sleeps until its budget ran out and then commits does not
+// reach the data plane, and its call is a timeout whichever of the guest's
+// return and the module's close comes first.
+func TestCommitAfterTheBudgetRanOutIsRefused(t *testing.T) {
+	// The close races the guest's return, so one run may not see the late
+	// commit: before the fix, about two runs in three of this loop applied
+	// it and returned success.
+	for range 20 {
+		ops := &recordingOps{}
+		inst := mustInstantiate(t, "sleepcommit", Config{Ops: ops, Limits: Limits{CallTimeout: 5 * time.Millisecond}})
+		_, err := inst.HandleEvents(context.Background(), []byte("x"))
+		_, _, commits, _ := ops.snapshot()
+		if len(commits) != 0 {
+			t.Fatalf("a commit after the budget ran out applied: commits %v", commits)
+		}
+		if !errors.Is(err, ErrCallTimeout) {
+			t.Fatalf("a call that committed after its budget returned %v, want ErrCallTimeout", err)
+		}
+	}
+}
