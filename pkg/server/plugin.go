@@ -276,7 +276,10 @@ func (s *PluginServer) buildPluginMapReplacements(
 			usedRW = append(usedRW, name)
 			continue
 		}
-		ownedMaps = append(ownedMaps, name)
+		// The name is the ELF's BTF name, which nothing checks; one that
+		// is not UTF-8 would make every PluginList response that lists the
+		// plugin unencodable.
+		ownedMaps = append(ownedMaps, strings.ToValidUTF8(name, "\uFFFD"))
 	}
 	sort.Strings(usedRO)
 	sort.Strings(usedRW)
