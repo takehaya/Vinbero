@@ -121,8 +121,10 @@ precondition before pinging — a slow settle cannot cause a spurious
 - XDP attaches in **generic** mode — containerlab veth links have no
   native XDP.
 - `vinbero/vinbero.yml` declares the source locator `LOC1` (`behavior: usid`)
-  under `bgp.locators` so it is registered at startup before BGP receives
-  routes (creating it over RPC in `start.sh` would race the BGP session). The
+  under `bgp.locators`, so it is registered at startup and FRR's first routes
+  are installed as they arrive. Creating it over RPC in `start.sh` would work
+  too: registering the source locator installs the routes received while it
+  was missing, within that RPC. The
   `core/`, `frr/` and `vinbero/` `start.sh` scripts and `frr/frr.conf` carry
   the remaining setup glue — VRF creation order, loopback-sourced iBGP, the
   static `fd00:100:1::/48` route (in `frr.conf`) that FRR validates the SRv6

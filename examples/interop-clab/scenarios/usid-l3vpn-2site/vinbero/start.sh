@@ -97,8 +97,8 @@ for i in $(seq 1 30); do
 done
 
 # The SRv6 source locator LOC1 is registered at startup from
-# vinbero.yml's `bgp.locators`: creating it over RPC here would race the
-# BGP session, which starts receiving before the RPC server is up.
+# vinbero.yml's `bgp.locators`, so routes FRR sends before this point are
+# installed as they arrive; no `locator create` is needed here.
 
 # The return-path VRF, as a first-class VRF object: the kernel device on
 # table 100 plus the l3mdev rule, with the vrf_id allocated alongside. The

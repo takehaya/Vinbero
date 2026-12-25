@@ -54,10 +54,10 @@ bgp:
     # Locator supplying the SRv6 encap source for routes learned from
     # FRR; registered at startup below.
     source_locator: "LOC1"
-  # Registered before the BGP session and RIB replay start: a locator
-  # created over RPC after boot can lose the race against FRR's first
-  # UPDATE, and the applier has no re-reconcile on locator addition --
-  # the route would stay missing until the next UPDATE.
+  # Registered at startup, before the BGP session comes up, so FRR's
+  # first UPDATE is installed as it arrives. A locator created over RPC
+  # after boot works too: registering the source locator writes the
+  # routes received while it was missing within that RPC.
   # fd00:100:1::/48 == Vinbero's uSID locator (block fd00:100/32, node
   # uSID 0x0001; a uSID locator requires a non-zero node CSID). Service
   # SIDs minted from it are zero-padded /128 micro-SIDs and advertise
