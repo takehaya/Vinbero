@@ -1131,6 +1131,11 @@ are refused, so a `::/0` catch-all cannot be written.
 Narrowing the scope to remove a VRF from the list makes the prune at registration delete that
 VRF's entries. Entries for a VRF that lost its name are also deleted as out of range.
 
+A plugin headend entry has no `args_offset`, so H.M.GTP4.D and H.M.GTP6.D, which write
+Args.Mob.Session into the last SID at that offset, are refused as its mode: with offset 0 the
+arguments would overwrite that SID's locator. Such entries are created with Headendv4Create /
+Headendv6Create.
+
 There is room to later allow "the prefixes of routes delivered to the plugin under its claimed
 behavior" as an element of scope. This is not adopted now. The demux narrows only by family and
 claim without looking at import RTs, so the delivered set is wider than what the built-in
