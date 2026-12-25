@@ -276,3 +276,78 @@ func TestPackSegments_ReplaceRunEndsWithPlainSID(t *testing.T) {
 		})
 	}
 }
+
+// End.LBS and End.XLBS move the rest of the sequence onto their target block
+// (RFC 9800 Section 7), so a run ends after them.
+func TestPackSegments_RunEndsAfterLocatorBlockSwap(t *testing.T) {
+	f3216Node := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}
+	f3216NodeArg := bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, ArgumentLen: 80}
+	const (
+		endLBSNext  uint16 = 0x0060
+		endXLBSNext uint16 = 0x0061
+		endLBSRepl  uint16 = 0x008C
+		endXLBSRepl uint16 = 0x008D
+	)
+	for _, tc := range []struct {
+		name string
+		segs []SegmentSpec
+		want []netip.Addr
+	}{
+		{
+			name: "End.LBS with NEXT-CSID",
+			segs: append(specsOf(f3216NodeArg, endLBSNext, "fc00:0:1::"),
+				specsOf(f3216NodeArg, behaviorEndNextCSID, "fc00:0:2::", "fc00:0:3::")...),
+			want: addrs("fc00:0:1::", "fc00:0:2:3::"),
+		},
+		{
+			name: "End.XLBS with NEXT-CSID inside a run",
+			segs: append(append(specsOf(f3216Node, behaviorEndNextCSID, "fc00:0:1::"),
+				specsOf(f3216Node, endXLBSNext, "fc00:0:2::")...),
+				specsOf(f3216Node, behaviorEndNextCSID, "fc00:0:3::")...),
+			want: addrs("fc00:0:1:2::", "fc00:0:3::"),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := PackSegments(tc.segs, PackOptions{})
+			if err != nil {
+				t.Fatalf("PackSegments: %v", err)
+			}
+			if !slices.Equal(got.Segments, tc.want) {
+				t.Fatalf("got %v, want %v", got.Segments, tc.want)
+			}
+		})
+	}
+
+	lbs := func(csid uint32, behavior uint16) SegmentSpec {
+		s := tailReplace(csid)
+		s.Behavior = behavior
+		return s
+	}
+	plainEnd := SegmentSpec{SID: tailSID(tailBlock, 0x22220001, 0), Structure: tailStruct, Behavior: behaviorEnd}
+	for _, tc := range []struct {
+		name string
+		segs []SegmentSpec
+		want []netip.Addr
+	}{
+		{
+			name: "End.LBS with REPLACE-CSID first",
+			segs: []SegmentSpec{lbs(0x11110001, endLBSRepl), tailReplace(0x11110002)},
+			want: []netip.Addr{tailSID(tailBlock, 0x11110001, 0), netip.IPv6Unspecified(), tailSID(tailBlock, 0x11110002, 0)},
+		},
+		{
+			name: "End.XLBS with REPLACE-CSID inside a run, then a plain End",
+			segs: []SegmentSpec{tailReplace(0x11110001), lbs(0x11110002, endXLBSRepl), plainEnd},
+			want: []netip.Addr{tailSID(tailBlock, 0x11110001, 0), container32(0, 0, 0, 0x11110002), plainEnd.SID},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := PackSegments(tc.segs, PackOptions{})
+			if err != nil {
+				t.Fatalf("PackSegments: %v", err)
+			}
+			if !slices.Equal(got.Segments, tc.want) {
+				t.Fatalf("got %v, want %v", got.Segments, tc.want)
+			}
+		})
+	}
+}

@@ -51,7 +51,8 @@ type PackedSegments struct {
 //     other SID, a classic End with a uSID-shaped structure included, emits
 //     verbatim.
 //   - Consecutive NEXT-C-SID SIDs sharing (block, LBL, LNL) pack into uSID
-//     containers zero-padded at the tail. A NEXT-C-SID SID that cannot be
+//     containers zero-padded at the tail. A run of either flavor ends after
+//     an End.LBS or End.XLBS SID. A NEXT-C-SID SID that cannot be
 //     split into uSIDs (a zero node or function, or bits set beyond its
 //     function) emits verbatim.
 //   - Consecutive REPLACE-C-SID SIDs sharing (block, LBL, LNL+FL) emit the
@@ -150,6 +151,19 @@ func allZeroBytes(b []byte) bool {
 	return true
 }
 
+// isLocatorBlockSwap reports whether code is End.LBS or End.XLBS with the
+// NEXT-CSID or REPLACE-CSID flavor (RFC 9800 Section 7). Such an endpoint
+// moves the rest of the C-SID sequence onto its target block, so the
+// following SIDs no longer share its container even when they share its
+// block.
+func isLocatorBlockSwap(code uint16) bool {
+	switch code {
+	case 0x0060, 0x0061, 0x008C, 0x008D:
+		return true
+	}
+	return false
+}
+
 // nextCSIDParts splits a NEXT-C-SID SID into its block and uSIDs. ok is
 // false when the SID cannot be compressed as its structure describes: a
 // zero node or function uSID, or bits set beyond the function (an argument,
@@ -227,7 +241,7 @@ func packNextCSIDRun(segs []SegmentSpec, start int, out *[]netip.Addr) (int, boo
 
 	appendSegment(firstRaw, firstHasFunc)
 	end := start + 1
-	for end < len(segs) {
+	for end < len(segs) && !isLocatorBlockSwap(segs[end-1].Behavior) {
 		hasFunc, raw, ok := nextCSIDRunMember(segs[end], blockBytes, csidBytes, firstRaw[:blockBytes])
 		if !ok {
 			break
@@ -350,7 +364,8 @@ func packReplaceCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool
 		}
 	}
 	end := start + 1
-	for end < len(segs) && sameReplaceCSIDRun(segs[end], blockBytes, csidBytes, firstRaw[:blockBytes]) {
+	for end < len(segs) && !isLocatorBlockSwap(segs[end-1].Behavior) &&
+		sameReplaceCSIDRun(segs[end], blockBytes, csidBytes, firstRaw[:blockBytes]) {
 		_, _, raw, err := validateReplaceCSIDSpec(end, segs[end])
 		if err != nil {
 			return end, false, err
@@ -360,7 +375,7 @@ func packReplaceCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool
 	}
 	runLen := end - start
 	endsWithTail := false
-	if end < len(segs) {
+	if end < len(segs) && !isLocatorBlockSwap(segs[end-1].Behavior) {
 		if raw, ok := replaceRunTail(segs[start], segs[end], blockBytes, csidBytes); ok {
 			put(raw)
 			end++
