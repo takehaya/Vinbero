@@ -13,9 +13,10 @@ restart it checks that:
 
 - while vinberod is down, FRR keeps pe-tokyo's route and marks it stale (a
   peer that is not a graceful restart helper removes it);
-- no ping was lost (the `RESULT` line also gives the longest gap between
-  replies and the seconds from the new daemon's start to its sweep of the
-  state the earlier run left);
+- no ping was lost, excluding the last 25 requests (50 ms) that may still be
+  in flight when the probe is stopped (the `RESULT` line also gives the
+  longest gap between replies and the seconds from the new daemon's start to
+  its sweep of the state the earlier run left);
 - the new vinberod swept that state on FRR's End-of-RIB (a sweep because
   `restart_time_sec` (60) ran out fails the check);
 - FRR holds pe-tokyo's route again and no longer marks it stale;
