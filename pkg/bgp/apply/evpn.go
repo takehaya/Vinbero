@@ -117,6 +117,21 @@ type evpnPeerState struct {
 	// keeps evpnTable.reversePeers in step). Flood peers leave both unset.
 	esis map[[bpf.ESILen]byte]int
 	rsrc [bpf.IPv6AddrLen]byte
+	// unsure marks a unicast peer a write of failed since it was last
+	// written in full: the rollback may have failed too, so what its
+	// entries hold is not known, and the next RT2 behind it (writeEVPNPeer)
+	// or the tracked pass (retryEVPNRoutes) writes it again whatever the
+	// fields above say. Flood peers leave it unset.
+	unsure bool
+}
+
+// holds reports whether the unicast peer st was last written, in full, with
+// the encapsulation source src and mode reduced, the ESI esi in its side
+// entry and its reverse entry keyed on rsrc, so that writing it with them
+// again would change nothing. A peer to be removed (refs 0) holds nothing:
+// its removal may have taken parts of it.
+func (st *evpnPeerState) holds(src [bpf.IPv6AddrLen]byte, reduced bool, esi [bpf.ESILen]byte, rsrc [bpf.IPv6AddrLen]byte) bool {
+	return st.refs > 0 && !st.unsure && st.src == src && st.reduced == reduced && st.esi == esi && st.rsrc == rsrc
 }
 
 // evpnReverseKey is a bd_peer_reverse_map entry: there is one per remote PE
@@ -884,22 +899,28 @@ func (a *Applier) writeEVPNPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
 	rk := evpnReverseKey{bdID: bdID, rsrc: rsrc}
 	esi := a.reverseESI(rk, r.ESI)
 	if st, tracked := a.evpn.peers[pk]; tracked {
-		// The PE already has a peer in this BD: refresh it in place and bump
-		// the reference count.
-		if err := a.fdbBd.CreateBdPeerOwned(bdID, st.index, entry, esi, rsrc, true, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
-			a.failEVPNReverseWrite(rk, pk)
-			a.logger.Error("install EVPN bd_peer",
-				zap.Uint16("bd_id", bdID), zap.Error(err))
-			return esFailed
+		// The PE already has a peer in this BD: refresh it in place if
+		// what it carries changes, and bump the reference count. Most RT2s
+		// behind a PE change nothing, and each write takes a dozen map
+		// operations under the lock every bd_peer writer shares. The
+		// reverse entry is left to the settlement that follows
+		// (acquireEVPNPeer).
+		if !st.holds(entry.SrcAddr, reduced, esi, rsrc) {
+			if err := a.fdbBd.CreateBdPeerOwned(bdID, st.index, entry, esi, rsrc, true, bpf.OwnerBGPEVPN(a.localASN)); err != nil {
+				a.failEVPNReverseWrite(rk, pk)
+				a.logger.Error("install EVPN bd_peer",
+					zap.Uint16("bd_id", bdID), zap.Error(err))
+				return esFailed
+			}
+			st.src, st.esi, st.reduced, st.unsure = entry.SrcAddr, esi, reduced, false
+			a.evpn.setEVPNPeerRemoteSrc(pk, st, rsrc)
+			a.evpn.reverse[rk] = evpnReverseState{holder: pk, esi: esi}
 		}
 		if st.refs == 0 {
 			st.esis = nil // a peer whose removal failed has no RT2 behind it
 		}
 		st.addESI(r.ESI)
 		st.refs++
-		st.src, st.esi, st.reduced = entry.SrcAddr, esi, reduced
-		a.evpn.setEVPNPeerRemoteSrc(pk, st, rsrc)
-		a.evpn.reverse[rk] = evpnReverseState{holder: pk, esi: esi}
 		return esDone
 	}
 	if idx, adopted := a.takeRetainedUnicastPeerLocked(pk); adopted {
@@ -1099,7 +1120,7 @@ func (a *Applier) writeEVPNReverse(rk evpnReverseKey, pk evpnPeerKey, st *evpnPe
 		a.evpn.writeFailed = true
 		return false
 	}
-	st.esi = esi
+	st.esi, st.unsure = esi, false
 	a.evpn.reverse[rk] = evpnReverseState{holder: pk, esi: esi}
 	return true
 }
@@ -1110,10 +1131,14 @@ func (a *Applier) writeEVPNReverse(rk evpnReverseKey, pk evpnPeerKey, st *evpnPe
 // write through the peer the entry already pointed at, at that peer's index,
 // leaves it on that index or removes it, so the record keeps the peer and
 // marks the ESI stale; any other write may have moved the entry to pk's
-// index, so the record goes. Either way a settlement is owed to rk. Caller
-// holds evpnMu.
+// index, so the record goes. Either way a settlement is owed to rk, and pk,
+// if tracked, is written again by the next RT2 behind it or the tracked
+// pass (unsure). Caller holds evpnMu.
 func (a *Applier) failEVPNReverseWrite(rk evpnReverseKey, pk evpnPeerKey) {
 	a.evpn.reverseOwed[rk] = struct{}{}
+	if st := a.evpn.peers[pk]; st != nil {
+		st.unsure = true
+	}
 	if rec, ok := a.evpn.reverse[rk]; ok && rec.holder == pk {
 		rec.stale = true
 		a.evpn.reverse[rk] = rec
@@ -1155,10 +1180,11 @@ func (a *Applier) refreshEVPNPeerESIs(rk evpnReverseKey, esi [bpf.ESILen]byte, l
 			a.logger.Error("rewrite EVPN bd_peer with the ESI of its PE",
 				zap.Uint16("bd_id", rk.bdID), zap.Uint16("index", updates[i].Index), zap.Error(err))
 			a.evpn.writeFailed = true
+			states[i].unsure = true
 			ok = false
 			continue
 		}
-		states[i].esi = esi
+		states[i].esi, states[i].unsure = esi, false
 	}
 	return ok
 }
@@ -1981,11 +2007,14 @@ func (a *Applier) retryEVPNRoutes() int {
 		}
 	}
 	reverse := maps.Clone(a.evpn.reverseOwed)
-	var doomed []evpnPeerKey
+	var doomed, unsure []evpnPeerKey
 	for pk, st := range a.evpn.peers {
-		if st.refs == 0 {
+		switch {
+		case st.refs == 0:
 			doomed = append(doomed, pk)
 			reverse[evpnReverseKey{bdID: pk.bdID, rsrc: st.rsrc}] = struct{}{}
+		case st.unsure:
+			unsure = append(unsure, pk)
 		}
 	}
 	// A peer to be removed may hold a reverse entry other peers still need:
@@ -2010,7 +2039,42 @@ func (a *Applier) retryEVPNRoutes() int {
 	}
 	_, unsettled := a.settleEVPNReverses(maps.Clone(a.evpn.reverseOwed))
 	failed += unsettled
+	failed += a.repairUnsureEVPNPeers(unsure)
 	failed += a.retryIRBNeighborsLocked()
+	return failed
+}
+
+// repairUnsureEVPNPeers writes the unsure unicast peers keys that are still
+// unsure again in full, with the reverse entry of their PE source and the ESI
+// it carries, so a peer a failed write left in doubt does not wait for an RT2
+// that may never come. A peer whose reverse entry the settlement still owes
+// is left to the next settlement, which may write through it. A peer is
+// written with the current encapsulation source when there is one. It
+// returns how many could not be written. Caller holds evpnMu, after the
+// pass's settlement.
+func (a *Applier) repairUnsureEVPNPeers(keys []evpnPeerKey) int {
+	failed := 0
+	for _, pk := range keys {
+		st := a.evpn.peers[pk]
+		if st == nil || st.refs == 0 || !st.unsure {
+			continue
+		}
+		rk := evpnReverseKey{bdID: pk.bdID, rsrc: st.rsrc}
+		if _, owed := a.evpn.reverseOwed[rk]; owed {
+			continue
+		}
+		// With the source it should have: a rewrite for a moved locator
+		// may have failed and left the slot empty, which an in-place
+		// rewrite cannot fill.
+		old := st.src
+		if src, err := a.encapSource(); err == nil {
+			st.src = src
+		}
+		if !a.writeEVPNReverse(rk, pk, st, a.reverseESI(rk, [bpf.ESILen]byte{})) {
+			st.src = old
+			failed++
+		}
+	}
 	return failed
 }
 
@@ -2106,13 +2170,18 @@ func (a *Applier) rewriteEVPNPeers(src [bpf.IPv6AddrLen]byte) int {
 		// once for all of its peers.
 		errs := a.fdbBd.UpdateBdPeersOwned(bdID, updates, owner)
 		for i, err := range errs {
+			st := peersByBD[bdID][i]
 			if err != nil {
 				a.logger.Error("rewrite EVPN bd_peer with the new encap source",
 					zap.Uint16("bd_id", bdID), zap.Uint16("index", updates[i].Index), zap.Error(err))
+				// A unicast peer may be asked for its old source again
+				// (the locator goes, or comes back): the failed write
+				// must not pass for one that holds it.
+				st.unsure = st.unsure || updates[i].Entry.FloodExclude != 0
 				failed++
 				continue
 			}
-			peersByBD[bdID][i].src = src
+			st.src = src
 		}
 	}
 	return failed
