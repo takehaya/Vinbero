@@ -538,6 +538,8 @@ For GTP4 downlink, the outer IPv6 source also carries the outer IPv4 source of t
 
 On the egress side, End.M.GTP4.E / End.M.GTP6.E accept, besides encap with an SRH, single-SID packets in the reduced encap that omits the SRH (RFC 8986 §4.1.1), for interop with senders that use H.Encaps reduced.
 
+On the ingress side, H.M.GTP4.D and H.M.GTP4.D_TEID convert only GTP-U/IPv4 packets that are not fragmented. An IPv4 fragment (More Fragments set or a nonzero Fragment Offset) goes to the kernel as it arrived: the first fragment holds only part of the inner packet, and a later one starts with bytes of the inner packet, which the UE chooses and can make look like a UDP and GTP-U header with any TEID. Keep the N3 MTU large enough that the gNB does not fragment GTP-U: the inner MTU plus 36 bytes (IPv4, UDP and GTP-U headers), or 44 with the PDU Session Container. Over IPv6 a fragment carries a Fragment header, so H.M.GTP6.D does not parse it either.
+
 For the interop test setup see `examples/interop-clab/scenarios/mup-2site`. It emulates MUP-C, MUP-GW, MUP-PE, a gNB and a DN; the controller advertises T1ST/T2ST without SIDs, each gateway/PE advertises ISD/DSD with SIDs, and the test verifies that GTP-U ⇄ SRv6 works in both directions through resolution alone. It also asserts that the downlink outer source embeds the UPF anchor with the per-VRF prefix, and that the TEID and QFI of the downlink GTP-U reaching the gNB equal the T1ST's values.
 
 ```mermaid

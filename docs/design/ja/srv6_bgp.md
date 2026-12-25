@@ -538,6 +538,8 @@ GTP4 の downlink では、outer IPv6 の送信元が GTP-U の外側 IPv4 送�
 
 egress 側の End.M.GTP4.E / End.M.GTP6.E は、SRH 付きの encap に加えて、SRH を省いた reduced encap (RFC 8986 §4.1.1) の単一 SID パケットも受理します。H.Encaps reduced で出す送信側との interop のためです。
 
+ingress 側の H.M.GTP4.D と H.M.GTP4.D_TEID が変換するのは、分割されていない GTP-U/IPv4 パケットだけです。IPv4 の fragment (More Fragments が立つか、Fragment Offset が 0 でないもの) は、届いたまま kernel へ渡します。先頭の fragment は内側パケットの一部しか持たず、それより後の fragment は内側パケットの byte 列で始まります。その byte 列は UE が決めるので、任意の TEID を持つ UDP と GTP-U のヘッダに見せかけられます。gNB が GTP-U を分割しないよう、N3 の MTU は内側の MTU に 36 byte (IPv4、UDP、GTP-U のヘッダ)、PDU Session Container があれば 44 byte を足した値以上にしてください。IPv6 の fragment には Fragment header が付くので、H.M.GTP6.D もこれを解析しません。
+
 interop の検証構成は `examples/interop-clab/scenarios/mup-2site` を参照してください。MUP-C・MUP-GW・MUP-PE・gNB・DN を模し、controller が SID なしの T1ST/T2ST を、各 gateway/PE が SID 付きの ISD/DSD を広報して、解決だけで双方向の GTP-U ⇄ SRv6 が通ることを検証します。downlink の outer 送信元が per-VRF prefix で UPF anchor を embed していることと、gNB に届く downlink GTP-U の TEID と QFI が T1ST の値と一致することも、ここで assert します。
 
 ```mermaid
