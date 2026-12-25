@@ -73,6 +73,8 @@ func TestRxVlan_Kernel(t *testing.T) {
 	}
 
 	// Turned on again while attached: the watch turns it off.
+	defer func(d time.Duration) { linkSweepInterval = d }(linkSweepInterval)
+	linkSweepInterval = time.Hour
 	if err := v.WatchDevices(); err != nil {
 		t.Fatalf("WatchDevices: %v", err)
 	}
@@ -86,15 +88,19 @@ func TestRxVlan_Kernel(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.close()
-	if err := c.setFeatures(d.Ifindex, []string{featRxVlanCtag}, true); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for len(rxVlanOn(t, "rxa0")) != 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the watch did not turn the offload off again")
+	// Twice: the first may meet the sweep the watch starts with; the
+	// second, with the periodic sweep an hour away, only the link update.
+	for _, feat := range []string{featRxVlanCtag, featRxVlanStag} {
+		if err := c.setFeatures(d.Ifindex, []string{feat}, true); err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(20 * time.Millisecond)
+		deadline := time.Now().Add(5 * time.Second)
+		for len(rxVlanOn(t, "rxa0")) != 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("the watch did not turn %s off again", feat)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
 
 	if err := v.DetachDevice("rxa0"); err != nil {

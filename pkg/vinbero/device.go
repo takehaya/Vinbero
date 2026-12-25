@@ -267,12 +267,16 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 	}
 
 	a := &deviceAttachment{Device: Device{Name: name, Ifindex: ifindex, Mode: mode, Config: fromConfig}}
+	// Before XDP sees the first frame. A driver may rebuild its rings for
+	// the change. A failed attach turns back on what this one turned off.
+	var turned []string
+	a.RxVlan, turned = v.applyRxVlanLocked(name, ifindex, rxVlanNew)
 	if err := v.openLinks(a, flags); err != nil {
+		if len(turned) > 0 {
+			v.restoreRxVlanLocked(name, ifindex, turned)
+		}
 		return nil, err
 	}
-	// Once the device is attached: a failed attach leaves its offload as
-	// it was. A driver may rebuild its rings for the change.
-	a.RxVlan, _ = v.applyRxVlanLocked(name, ifindex, rxVlanNew)
 	if v.attached == nil {
 		v.attached = make(map[string]*deviceAttachment)
 	}
@@ -509,7 +513,7 @@ func (v *Vinbero) detachLocked(name string) (closeErr error, saved func() error,
 	var rawErr error
 	closeErr, rawErr = v.closeLinks(a)
 	v.markNativeIngressLocked(a, false)
-	v.restoreRxVlanLocked(name, a.Ifindex)
+	v.restoreRxVlanLocked(name, a.Ifindex, nil)
 	delete(v.attached, name)
 	if rawErr != nil {
 		v.markUncertainAttachLocked(name, uint32(a.Ifindex))
@@ -666,7 +670,7 @@ func (v *Vinbero) dropLocked(a *deviceAttachment, why string) {
 		v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
 	}
 	v.markNativeIngressLocked(a, false)
-	v.restoreRxVlanLocked(a.Name, a.Ifindex)
+	v.restoreRxVlanLocked(a.Name, a.Ifindex, nil)
 	delete(v.attached, a.Name)
 	v.logger.Info("Dropped stale device", zap.String("device", a.Name), zap.String("reason", why))
 }
@@ -889,7 +893,7 @@ func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
 	}
 	if err != nil {
 		v.markNativeIngressLocked(a, false)
-		v.restoreRxVlanLocked(a.Name, a.Ifindex)
+		v.restoreRxVlanLocked(a.Name, a.Ifindex, nil)
 		delete(v.attached, a.Name)
 		if closeErr != nil {
 			v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
@@ -911,7 +915,7 @@ func (v *Vinbero) closeAllDevices() error {
 	err := v.closeAttachments(false, slices.Collect(maps.Values(v.attached))...)
 	for _, a := range v.attached {
 		if !a.kept {
-			v.restoreRxVlanLocked(a.Name, a.Ifindex)
+			v.restoreRxVlanLocked(a.Name, a.Ifindex, nil)
 		}
 	}
 	clear(v.attached)

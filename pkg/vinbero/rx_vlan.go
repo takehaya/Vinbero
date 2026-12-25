@@ -3,17 +3,11 @@ package vinbero
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 
-	"github.com/vishvananda/netlink"
-	"github.com/vishvananda/netns"
 	"go.uber.org/zap"
-	"golang.org/x/sys/unix"
 )
 
 // RxVlanOffload is what the RX VLAN offload of an attached device means for
@@ -57,183 +51,34 @@ func (s RxVlanOffload) String() string {
 	return "unknown"
 }
 
-// rxVlanReading is the RX VLAN offload of a device.
-type rxVlanReading struct {
-	// software: the device has a link kind (veth, bond, vlan, ...); no NIC
-	// takes the tag out on it, and on and fixed are not read.
-	software bool
-	// on are the rxVlanFeatures in effect; fixed are those of them the
-	// device does not let change.
-	on, fixed []string
-}
-
-// rxVlanOps is the kernel surface of the RX VLAN offload handling. Tests
-// replace it.
-type rxVlanOps interface {
-	read(ifindex int) (rxVlanReading, error)
-	set(ifindex int, names []string, on bool) error
-}
-
-// kernelRxVlanOps reads and changes the features in the network namespace
-// the daemon was made in (NewVinbero), also from the device watch's
-// goroutine, whose thread may be in another one. Its sockets open on first
-// use: the route one to tell a NIC from a software device, the generic one
-// only for a NIC.
-type kernelRxVlanOps struct {
-	ns netns.NsHandle
-	mu sync.Mutex
-	h  *netlink.Handle // NETLINK_ROUTE
-	c  *ethtoolConn
-}
-
-// driverDevice reports whether the kernel's offload applies to the link: a
-// device a driver registered without a link kind (a NIC, or a virtual NIC
-// such as virtio_net). Tests widen it to a veth.
-var driverDevice = func(l netlink.Link) bool { return l.Type() == "device" }
-
-func (k *kernelRxVlanOps) handle() (*netlink.Handle, error) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.h == nil {
-		h, err := netlink.NewHandleAt(k.ns, unix.NETLINK_ROUTE)
-		if err != nil {
-			return nil, fmt.Errorf("open netlink in the daemon's network namespace: %w", err)
-		}
-		k.h = h
-	}
-	return k.h, nil
-}
-
-func (k *kernelRxVlanOps) conn() (*ethtoolConn, error) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.c == nil {
-		c, err := openEthtoolConn(k.ns)
-		if err != nil {
-			return nil, err
-		}
-		k.c = c
-	}
-	return k.c, nil
-}
-
-func (k *kernelRxVlanOps) close() {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.h != nil {
-		k.h.Close()
-		k.h = nil
-	}
-	if k.c != nil {
-		k.c.close()
-		k.c = nil
-	}
-	_ = k.ns.Close()
-}
-
-func (k *kernelRxVlanOps) read(ifindex int) (rxVlanReading, error) {
-	h, err := k.handle()
-	if err != nil {
-		return rxVlanReading{}, err
-	}
-	l, err := h.LinkByIndex(ifindex)
-	if err != nil {
-		return rxVlanReading{}, fmt.Errorf("look up ifindex %d: %w", ifindex, err)
-	}
-	if !driverDevice(l) {
-		return rxVlanReading{software: true}, nil
-	}
-	c, err := k.conn()
-	if err != nil {
-		return rxVlanReading{}, err
-	}
-	f, err := c.readFeatures(ifindex)
-	if err != nil {
-		return rxVlanReading{}, err
-	}
-	var r rxVlanReading
-	for _, name := range rxVlanFeatures {
-		if !f.active[name] {
-			continue
-		}
-		r.on = append(r.on, name)
-		if !f.changeable(name) {
-			r.fixed = append(r.fixed, name)
-		}
-	}
-	return r, nil
-}
-
-func (k *kernelRxVlanOps) set(ifindex int, names []string, on bool) error {
-	c, err := k.conn()
-	if err != nil {
-		return err
-	}
-	return c.setFeatures(ifindex, names, on)
-}
-
-// rxVlanOps returns the kernel surface NewVinbero set, or the tests'
-// replacement. A Vinbero made without either (a test that replaces only the
-// link layer, whose ifindexes are made up and may name a real NIC of the
-// host) gets none.
-func (v *Vinbero) rxVlanOps() rxVlanOps {
-	if v.rxOps != nil {
-		return v.rxOps
-	}
-	return noRxVlanOps{}
-}
-
-// openRxVlanOps binds the kernel surface to the network namespace of the
-// calling thread: NewVinbero's, the daemon's. When that cannot be read,
-// every read fails, and each attach warns that the offload is unknown.
-func openRxVlanOps() rxVlanOps {
-	ns, err := netns.Get()
-	if err != nil {
-		return failedRxVlanOps{fmt.Errorf("read the daemon's network namespace: %w", err)}
-	}
-	return &kernelRxVlanOps{ns: ns}
-}
-
-// failedRxVlanOps fails every read and change with err.
-type failedRxVlanOps struct{ err error }
-
-func (f failedRxVlanOps) read(int) (rxVlanReading, error) { return rxVlanReading{}, f.err }
-func (f failedRxVlanOps) set(int, []string, bool) error   { return f.err }
-
-// closeRxVlanOps releases the kernel surface, if NewVinbero opened one.
-func (v *Vinbero) closeRxVlanOps() {
-	if k, ok := v.rxOps.(*kernelRxVlanOps); ok {
-		k.close()
-	}
-}
-
-// noRxVlanOps reads every device as a software one and changes nothing.
-type noRxVlanOps struct{}
-
-func (noRxVlanOps) read(int) (rxVlanReading, error) { return rxVlanReading{software: true}, nil }
-func (noRxVlanOps) set(int, []string, bool) error   { return errors.New("no RX VLAN offload surface") }
-
-// rxVlanRecord names the features vinberod turned off on one device.
+// rxVlanRecord names the features vinberod turned off on one device. The
+// ifindex names the device: within one boot and network namespace the
+// kernel does not give it to another interface unless asked to, and a
+// rename keeps it. The name is for the logs.
 type rxVlanRecord struct {
-	Name     string   `json:"name"`
 	Ifindex  int      `json:"ifindex"`
+	Name     string   `json:"name"`
 	Features []string `json:"features"`
 }
 
-// rxVlanBook is what vinberod turned off, kept in a file next to the state
+// rxVlanBook is what vinberod turned off, kept in a file beside the state
 // file so that a later process turns it back on: one that takes the devices
-// over under graceful restart, and one that starts after a crash. The
-// records are of one boot of the kernel: after a reboot the drivers start
-// with their own defaults, and a record left from before names nothing
-// vinberod changed.
+// over under graceful restart, and one that starts after a crash. A record
+// is written before the change it names and removed only once the feature
+// is back on or its device is gone, so neither a crash nor a failed request
+// loses it. The records are of one boot of the kernel: after a reboot the
+// drivers start with their own defaults, and a record left from before
+// names nothing vinberod changed.
 type rxVlanBook struct {
 	BootID  string         `json:"boot_id"`
 	Devices []rxVlanRecord `json:"devices"`
 	path    string         // "" keeps the records in memory
 }
 
-// rxVlanFile is the name of the book's file, next to the state file.
-const rxVlanFile = "rx-vlan-offload.json"
+// rxVlanSuffix makes the book's file name from the state file's: one per
+// state file, as the lock file is, so daemons that share a directory keep
+// their own.
+const rxVlanSuffix = ".rx-vlan-offload"
 
 // bootID names this boot of the kernel; tests replace it.
 var bootID = func() string {
@@ -257,7 +102,7 @@ func (v *Vinbero) rxVlanBookLocked() *rxVlanBook {
 	if b.path != "" || v.resMgr == nil {
 		return b
 	}
-	b.path = filepath.Join(filepath.Dir(v.resMgr.StatePath()), rxVlanFile)
+	b.path = v.resMgr.StatePath() + rxVlanSuffix
 	if len(b.Devices) > 0 {
 		defer v.saveRxVlanLocked()
 	}
@@ -275,7 +120,7 @@ func (v *Vinbero) rxVlanBookLocked() *rxVlanBook {
 			zap.String("file", b.path), zap.Error(err))
 	case saved.BootID == b.BootID && b.BootID != "":
 		for _, r := range saved.Devices {
-			b.add(r.Name, r.Ifindex, r.Features)
+			b.add(r.Ifindex, r.Name, r.Features)
 		}
 	default:
 		v.logger.Info("the RX VLAN offload records are of an earlier boot; dropping them", zap.String("file", b.path))
@@ -283,25 +128,26 @@ func (v *Vinbero) rxVlanBookLocked() *rxVlanBook {
 	return b
 }
 
-func (b *rxVlanBook) find(name string, ifindex int) int {
-	return slices.IndexFunc(b.Devices, func(r rxVlanRecord) bool { return r.Name == name && r.Ifindex == ifindex })
+func (b *rxVlanBook) find(ifindex int) int {
+	return slices.IndexFunc(b.Devices, func(r rxVlanRecord) bool { return r.Ifindex == ifindex })
 }
 
 // features returns what vinberod turned off on the device.
-func (b *rxVlanBook) features(name string, ifindex int) []string {
-	if i := b.find(name, ifindex); i >= 0 {
+func (b *rxVlanBook) features(ifindex int) []string {
+	if i := b.find(ifindex); i >= 0 {
 		return b.Devices[i].Features
 	}
 	return nil
 }
 
 // add records names as turned off on the device.
-func (b *rxVlanBook) add(name string, ifindex int, names []string) {
-	i := b.find(name, ifindex)
+func (b *rxVlanBook) add(ifindex int, name string, names []string) {
+	i := b.find(ifindex)
 	if i < 0 {
-		b.Devices = append(b.Devices, rxVlanRecord{Name: name, Ifindex: ifindex})
+		b.Devices = append(b.Devices, rxVlanRecord{Ifindex: ifindex})
 		i = len(b.Devices) - 1
 	}
+	b.Devices[i].Name = name
 	for _, n := range names {
 		if !slices.Contains(b.Devices[i].Features, n) {
 			b.Devices[i].Features = append(b.Devices[i].Features, n)
@@ -309,14 +155,16 @@ func (b *rxVlanBook) add(name string, ifindex int, names []string) {
 	}
 }
 
-// remove drops the record of the device and reports whether there was one.
-func (b *rxVlanBook) remove(name string, ifindex int) bool {
-	i := b.find(name, ifindex)
+// drop forgets names on the device, and the device once none is left.
+func (b *rxVlanBook) drop(ifindex int, names []string) {
+	i := b.find(ifindex)
 	if i < 0 {
-		return false
+		return
 	}
-	b.Devices = slices.Delete(b.Devices, i, i+1)
-	return true
+	b.Devices[i].Features = slices.DeleteFunc(b.Devices[i].Features, func(n string) bool { return slices.Contains(names, n) })
+	if len(b.Devices[i].Features) == 0 {
+		b.Devices = slices.Delete(b.Devices, i, i+1)
+	}
 }
 
 // save writes the book; an empty one removes the file.
@@ -341,6 +189,9 @@ func (b *rxVlanBook) save() error {
 	return os.Rename(tmp, b.path)
 }
 
+// saveRxVlanLocked writes the book. A write that fails is logged and the
+// change goes on: this process still turns the offload back on, only a
+// later one may not. Caller holds v.devMu.
 func (v *Vinbero) saveRxVlanLocked() {
 	if err := v.rxVlanBookLocked().save(); err != nil {
 		v.logger.Warn("recording the RX VLAN offload vinberod turned off; a later process may not turn it back on",
@@ -360,17 +211,14 @@ const rxVlanNew RxVlanOffload = -1
 // forwarding. The warnings come when the answer changes, not on every
 // recheck. Caller holds v.devMu.
 func (v *Vinbero) applyRxVlanLocked(name string, ifindex int, prev RxVlanOffload) (RxVlanOffload, []string) {
-	ops := v.rxVlanOps()
-	r, err := ops.read(ifindex)
+	r, err := v.rxVlanOps().read(ifindex)
 	if err != nil {
-		if prev == RxVlanUnknown {
-			return RxVlanUnknown, nil
+		if prev != RxVlanUnknown {
+			v.logger.Warn("reading the RX VLAN offload of a device; if it takes the VLAN tag out, tagged frames reach the data plane as untagged ones",
+				zap.String("device", name), zap.Error(err))
 		}
-		v.logger.Warn("reading the RX VLAN offload of a device; if it takes the VLAN tag out, tagged frames reach the data plane as untagged ones",
-			zap.String("device", name), zap.Error(err))
 		return RxVlanUnknown, nil
 	}
-	book := v.rxVlanBookLocked()
 	if r.software {
 		return RxVlanSoftware, nil
 	}
@@ -384,98 +232,142 @@ func (v *Vinbero) applyRxVlanLocked(name string, ifindex int, prev RxVlanOffload
 			return RxVlanOn, nil
 		}
 		v.logger.Warn("the device takes the VLAN tag out of the frames it receives and vinberod cannot turn that off: "+
-			"its tagged frames reach the data plane as untagged ones, classified by the untagged AC of the port "+
-			"({port, vlan 0}: its VRF, or vrf 0 without one and with default_deny off) instead of by their VLAN, "+
-			"and no L2 headend circuit or AC with a VLAN on the port matches them",
+			"its tagged frames reach the data plane without their tag, classified by the untagged AC of the port "+
+			"({port, vlan 0}: its VRF, or vrf 0 without one and with default_deny off) or a QinQ frame by its inner tag, "+
+			"and no L2 headend circuit or AC with their VLAN on the port matches them",
 			zap.String("device", name), zap.Strings("features_on", r.on), zap.Strings("fixed", r.fixed))
 		return RxVlanOn, turned
 	}
-	if len(book.features(name, ifindex)) > 0 {
+	if len(v.rxVlanBookLocked().features(ifindex)) > 0 {
 		return RxVlanTurnedOff, turned
 	}
 	return RxVlanOff, turned
 }
 
-// turnOffRxVlanLocked turns off the features turn of the device read as r,
-// records the ones that went off, and returns the device's offload as it
-// reads afterwards with those features. When the change or the read after
-// it fails, every feature that was on counts as fixed. prev is as for
-// applyRxVlanLocked: a device already known to keep the offload on is tried
-// again without a new warning. Caller holds v.devMu.
+// turnOffRxVlanLocked turns off the features turn of the device read as r
+// and returns the device's offload as it reads afterwards, with the
+// features that went off. The record comes first, so a crash right after
+// the change still leaves it. A failed change counts every feature that
+// was on as fixed; a read that fails after the change counts the requested
+// ones as off and keeps them recorded. prev is as for applyRxVlanLocked: a
+// device already known to keep the offload on is tried again without a new
+// warning. Caller holds v.devMu.
 func (v *Vinbero) turnOffRxVlanLocked(name string, ifindex int, r rxVlanReading, turn []string, prev RxVlanOffload) (rxVlanReading, []string) {
 	ops := v.rxVlanOps()
-	before := rxVlanReading{on: r.on, fixed: r.on}
+	book := v.rxVlanBookLocked()
+	had := slices.Clone(book.features(ifindex))
+	book.add(ifindex, name, turn)
+	v.saveRxVlanLocked()
+	notHad := func(names []string) []string {
+		return slices.DeleteFunc(slices.Clone(names), func(n string) bool { return slices.Contains(had, n) })
+	}
 	if err := ops.set(ifindex, turn, false); err != nil {
+		book.drop(ifindex, notHad(turn))
+		v.saveRxVlanLocked()
 		if prev != RxVlanOn {
 			v.logger.Warn("turning off the RX VLAN offload of a device", zap.String("device", name), zap.Error(err))
 		}
-		return before, nil
+		return rxVlanReading{on: r.on, fixed: r.on}, nil
 	}
 	after, err := ops.read(ifindex)
 	if err != nil {
 		v.logger.Warn("reading the RX VLAN offload of a device after turning it off", zap.String("device", name), zap.Error(err))
-		after = before
+		after = rxVlanReading{on: r.fixed, fixed: r.fixed}
 	}
-	var turned []string
+	var turned, kept []string
 	for _, n := range turn {
-		if !slices.Contains(after.on, n) {
+		if slices.Contains(after.on, n) {
+			kept = append(kept, n)
+		} else {
 			turned = append(turned, n)
 		}
 	}
-	// A feature the device did not let go stays on: it counts as fixed.
-	for _, n := range after.on {
-		if !slices.Contains(after.fixed, n) {
-			after.fixed = append(after.fixed, n)
+	// A feature the device did not let go stays on: it counts as fixed,
+	// and its record goes.
+	if len(kept) > 0 {
+		book.drop(ifindex, notHad(kept))
+		v.saveRxVlanLocked()
+		for _, n := range kept {
+			if !slices.Contains(after.fixed, n) {
+				after.fixed = append(after.fixed, n)
+			}
 		}
 	}
 	if len(turned) == 0 {
 		return after, nil
 	}
-	v.rxVlanBookLocked().add(name, ifindex, turned)
-	v.saveRxVlanLocked()
-	msg := "Turned off the RX VLAN offload of the device so XDP sees the VLAN tag; it is turned back on when the device leaves the data plane"
 	if prev != rxVlanNew {
-		msg = "The RX VLAN offload of an attached device was turned on; turned it off again so XDP sees the VLAN tag"
-		v.logger.Warn(msg, zap.String("device", name), zap.Strings("features", turned))
+		v.logger.Warn("The RX VLAN offload of an attached device was turned on; turned it off again so XDP sees the VLAN tag",
+			zap.String("device", name), zap.Strings("features", turned))
 	} else {
-		v.logger.Info(msg, zap.String("device", name), zap.Strings("features", turned))
+		v.logger.Info("Turned off the RX VLAN offload of the device so XDP sees the VLAN tag; it is turned back on when the device leaves the data plane",
+			zap.String("device", name), zap.Strings("features", turned))
 	}
 	return after, turned
 }
 
 // restoreRxVlanLocked turns back on what vinberod turned off on a device
-// leaving the data plane, and forgets it. Only a device that still has its
-// name and ifindex gets it back: an interface that is gone, or was made
-// again, starts with its driver's defaults. Caller holds v.devMu.
-func (v *Vinbero) restoreRxVlanLocked(name string, ifindex int) {
+// that left the data plane (only, or every recorded feature when only is
+// nil), and then forgets it. The record goes without a change when the
+// ifindex no longer holds a driver's device: the interface is gone, or
+// another one took the ifindex. It stays while an XDP program is still on
+// the device (a link whose detach failed, or one a graceful restart left),
+// and when the lookup or the change fails: a later sweep, detach or start
+// tries again. Caller holds v.devMu.
+func (v *Vinbero) restoreRxVlanLocked(name string, ifindex int, only []string) {
 	book := v.rxVlanBookLocked()
-	names := book.features(name, ifindex)
-	if names == nil {
+	names := book.features(ifindex)
+	if only != nil {
+		names = slices.DeleteFunc(slices.Clone(only), func(n string) bool { return !slices.Contains(names, n) })
+	}
+	if len(names) == 0 {
 		return
 	}
-	book.remove(name, ifindex)
-	v.saveRxVlanLocked()
-	if now, err := v.linkOps().ifindex(name); err != nil || now != ifindex {
+	ops := v.rxVlanOps()
+	l, err := ops.link(ifindex)
+	switch {
+	case err != nil:
+		v.logger.Warn("looking up a device to turn its RX VLAN offload back on; trying again later",
+			zap.String("device", name), zap.Error(err))
+		return
+	case l.gone || !l.driver:
+		book.drop(ifindex, names)
+		v.saveRxVlanLocked()
+		return
+	case l.xdp:
+		v.logger.Info("an XDP program is still on the device; its RX VLAN offload stays off until it is detached",
+			zap.String("device", name), zap.Strings("features", names))
 		return
 	}
-	if err := v.rxVlanOps().set(ifindex, names, true); err != nil {
-		v.logger.Warn("turning the RX VLAN offload of a detached device back on", zap.String("device", name),
+	if err := ops.set(ifindex, names, true); err != nil {
+		v.logger.Warn("turning the RX VLAN offload of a detached device back on; trying again later", zap.String("device", name),
 			zap.Strings("features", names), zap.Error(err))
 		return
 	}
+	book.drop(ifindex, names)
+	v.saveRxVlanLocked()
 	v.logger.Info("Turned the RX VLAN offload of a detached device back on", zap.String("device", name),
 		zap.Strings("features", names))
 }
 
-// restoreUnattachedRxVlanLocked turns back on what an earlier process
-// turned off on the devices this start did not attach: removed from the
-// config or from the state, or not attached again. Caller holds v.devMu.
+// restoreUnattachedRxVlanLocked turns back on what vinberod turned off on
+// the devices that are not attached: those an earlier process attached and
+// this one did not attach again (removed from the config or from the
+// state), and those whose restore failed before. The records are few: one
+// per NIC vinberod changed. Caller holds v.devMu.
 func (v *Vinbero) restoreUnattachedRxVlanLocked() {
-	for _, r := range slices.Clone(v.rxVlanBookLocked().Devices) {
-		if a, ok := v.attached[r.Name]; ok && a.Ifindex == r.Ifindex {
-			continue
+	records := slices.Clone(v.rxVlanBookLocked().Devices)
+	if len(records) == 0 {
+		return
+	}
+	attached := make(map[int]bool, len(v.attached))
+	for _, a := range v.attached {
+		attached[a.Ifindex] = true
+	}
+	for _, r := range records {
+		if !attached[r.Ifindex] {
+			v.restoreRxVlanLocked(r.Name, r.Ifindex, nil)
 		}
-		v.restoreRxVlanLocked(r.Name, r.Ifindex)
 	}
 }
 
@@ -501,12 +393,14 @@ func (v *Vinbero) recheckRxVlan(name string, ifindex int) {
 }
 
 // recheckAllRxVlan rechecks every attached device but the software ones,
-// for the device watch's periodic sweep. The walk reads the kernel only for
-// the NICs, few on any node; the veths of pods are skipped.
+// and retries the restores that failed, for the device watch's periodic
+// sweep. It reads the kernel only for the NICs and the records, few on any
+// node; the veths of pods are skipped.
 func (v *Vinbero) recheckAllRxVlan() {
 	v.devMu.Lock()
 	defer v.devMu.Unlock()
 	for _, a := range v.attached {
 		v.recheckRxVlanLocked(a)
 	}
+	v.restoreUnattachedRxVlanLocked()
 }

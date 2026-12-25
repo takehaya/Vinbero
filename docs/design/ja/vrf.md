@@ -51,7 +51,7 @@ data plane は XDP 入口で ingress front door を 1 回だけ通します。`i
 - `VrfAcAdd` で足した AC は `state.json` に記録し、再起動後に元の VRF へ戻します。interface が消えていれば上と同じく、印の無い AC は warning を出して飛ばして記録を残し、印の付いた AC は外します。不要になった記録は `vinbero vrf ac-remove --vrf <name> --interface <ifname>` で消します。config が同じ AC を宣言すると config の AC として扱い (印も外れます)、別の VRF に宣言されていれば config の VRF に移します。
 - AC はちょうど 1 つの VRF に属します。別 VRF が持つ AC の追加は拒否されます (map の衝突キーを作らせない)。
 - default-deny を有効にすると、どの VRF にも分類されない AC のパケットを drop (または pass) します。underlay/control interface を通すには `global` VRF に AC を足します。
-- key の VLAN は、XDP から見たフレームの中の tag です。RX VLAN offload が有効な NIC は XDP の前に tag を外すので、その tag 付きのフレームは {ifindex, 0} で引かれます。vinberod は device を attach するとき、device が許せば offload を無効にし、できなければ warning を出します ([device_attach.md](device_attach.md#rx-vlan-offload))
+- key の VLAN は、XDP から見たフレームの中の tag です。RX VLAN offload が有効な NIC は XDP の前に tag を外すので、その tag 付きのフレームは tag 無しで引かれます。{ifindex, 0} で引かれ、外側の tag を外された QinQ のフレームは内側の tag で引かれます。vinberod は device を attach するとき、device が許せば offload を無効にし、できなければ warning を出します ([device_attach.md](device_attach.md#rx-vlan-offload))
 - front door は {ifindex, vlan} を完全一致で引きます。AC の無い {ifindex, vlan} は、default-deny が有効なら `deny_action` に従います。以下は default-deny が無効な場合です。
   - tag 付きのフレームの {ifindex, vlan} に AC が無く、同じ port の untagged 側 ({ifindex, 0}) が tenant VRF の AC なら、そのフレームは vrf 0 になりません。operator がその {ifindex, vlan} に設定した service proxy の戻り (IFACE-IN) か L2 headend の circuit だけが受け取れ、どちらも無ければ L3 や SID の処理の前に drop します。tenant が未使用の VLAN tag を付けて vrf 0 に入るのを防ぐためです
   - untagged 側が underlay (AC が無いか `global` の AC) の trunk では、AC の無い tag は vrf 0 になります

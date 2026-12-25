@@ -2,6 +2,7 @@ package vinbero
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,19 +23,43 @@ type fakeNIC struct {
 	on       map[string]bool
 	fixed    map[string]bool
 	setErr   error
+	xdp      bool // an XDP program is on it
+	// readErr fails the reads; readErrAfterSet the reads after a change.
+	readErr, readErrAfterSet error
+	changed                  bool
+	// onSet runs before each change.
+	onSet func()
 }
 
 // fakeRxVlanOps keeps the offload of the fake devices by ifindex; a device
-// it does not know offers no RX VLAN feature.
+// it does not know offers no RX VLAN feature, and reads as gone.
 type fakeRxVlanOps struct {
-	nics map[int]*fakeNIC
-	sets []string // "<ifindex> <features> on|off", in order
+	nics    map[int]*fakeNIC
+	sets    []string // "<ifindex> <features> on|off", in order
+	linkErr error
+}
+
+func (f *fakeRxVlanOps) link(ifindex int) (rxVlanLink, error) {
+	if f.linkErr != nil {
+		return rxVlanLink{}, f.linkErr
+	}
+	n, ok := f.nics[ifindex]
+	if !ok {
+		return rxVlanLink{gone: true}, nil
+	}
+	return rxVlanLink{driver: !n.software, xdp: n.xdp}, nil
 }
 
 func (f *fakeRxVlanOps) read(ifindex int) (rxVlanReading, error) {
 	n, ok := f.nics[ifindex]
 	if !ok {
 		return rxVlanReading{}, nil
+	}
+	if n.readErr != nil {
+		return rxVlanReading{}, n.readErr
+	}
+	if n.changed && n.readErrAfterSet != nil {
+		return rxVlanReading{}, n.readErrAfterSet
 	}
 	if n.software {
 		return rxVlanReading{software: true}, nil
@@ -54,9 +79,13 @@ func (f *fakeRxVlanOps) read(ifindex int) (rxVlanReading, error) {
 func (f *fakeRxVlanOps) set(ifindex int, names []string, on bool) error {
 	n := f.nics[ifindex]
 	f.sets = append(f.sets, strings.Join([]string{strconv.Itoa(ifindex), strings.Join(names, ","), onOff(on)}, " "))
+	if n.onSet != nil {
+		n.onSet()
+	}
 	if n.setErr != nil {
 		return n.setErr
 	}
+	n.changed = true
 	for _, name := range names {
 		if !n.fixed[name] {
 			n.on[name] = on
@@ -111,7 +140,7 @@ func TestRxVlan_TurnedOffAtAttachAndBackOnAtDetach(t *testing.T) {
 	if got := device(t, v, "eth1").RxVlan; got != RxVlanTurnedOff {
 		t.Errorf("listed state = %v", got)
 	}
-	if _, err := os.Stat(filepath.Join(dir, rxVlanFile)); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "state.json"+rxVlanSuffix)); err != nil {
 		t.Errorf("no record of what vinberod turned off: %v", err)
 	}
 	if err := v.DetachDevice("eth1"); err != nil {
@@ -120,7 +149,7 @@ func TestRxVlan_TurnedOffAtAttachAndBackOnAtDetach(t *testing.T) {
 	if !nic.on[featRxVlanCtag] || !nic.on[featRxVlanStag] {
 		t.Errorf("after detach: %v, want both back on", nic.on)
 	}
-	if _, err := os.Stat(filepath.Join(dir, rxVlanFile)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(dir, "state.json"+rxVlanSuffix)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("record left after detach: %v", err)
 	}
 }
@@ -285,7 +314,7 @@ func TestRxVlan_StartRestoresDevicesNotAttachedAgain(t *testing.T) {
 	nic20 := &fakeNIC{on: map[string]bool{}, fixed: map[string]bool{}}
 
 	v2 := newTestVinbero(t, ops, statePath)
-	rx2 := &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic1, 11: nic2, 20: nic20}}
+	rx2 := &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic1, 20: nic20}}
 	withRxVlan(v2, rx2, nil)
 	if err := v2.AttachConfigDevices(); err != nil {
 		t.Fatal(err)
@@ -296,7 +325,7 @@ func TestRxVlan_StartRestoresDevicesNotAttachedAgain(t *testing.T) {
 	if !slices.Equal(rx2.sets, []string{"10 rx-vlan-hw-parse,rx-vlan-stag-hw-parse on"}) {
 		t.Errorf("sets = %v, want eth1's features back on and nothing on the gone eth2", rx2.sets)
 	}
-	if _, err := os.Stat(filepath.Join(filepath.Dir(statePath), rxVlanFile)); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(statePath + rxVlanSuffix); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("records left: %v", err)
 	}
 }
@@ -378,11 +407,160 @@ func TestRxVlan_GoneInterfaceIsOnlyForgotten(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(ops.ifindexes, "eth1")
+	delete(rx.nics, 10)
 	v.pruneDevices(map[string]int{})
 	if len(rx.sets) != 1 {
 		t.Errorf("sets = %v, want only the turn-off at attach", rx.sets)
 	}
 	if len(v.rxBook.Devices) != 0 {
 		t.Errorf("records left: %v", v.rxBook.Devices)
+	}
+}
+
+// The record is on disk before the change it names: a crash right after the
+// change still leaves it for the next start.
+func TestRxVlan_RecordBeforeTheChange(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, statePath)
+	nic := nicOn()
+	recorded := false
+	nic.onSet = func() {
+		if !recorded {
+			_, err := os.Stat(statePath + rxVlanSuffix)
+			recorded = err == nil
+		}
+	}
+	withRxVlan(v, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	if _, err := v.AttachDevice("eth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	if !recorded {
+		t.Fatal("the offload was changed before its record was written")
+	}
+}
+
+// A read that fails after a successful change keeps the record: the
+// detach still turns the offload back on.
+func TestRxVlan_ReadFailingAfterTheChangeKeepsTheRecord(t *testing.T) {
+	ops := newFakeLinkOps("eth1")
+	v := newTestVinbero(t, ops, "")
+	nic := nicOn()
+	nic.readErrAfterSet = errors.New("transient")
+	withRxVlan(v, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	if _, err := v.AttachDevice("eth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	nic.readErrAfterSet = nil
+	v.recheckAllRxVlan()
+	if got := device(t, v, "eth1").RxVlan; got != RxVlanTurnedOff {
+		t.Errorf("state after the recheck = %v, want turned-off", got)
+	}
+	if err := v.DetachDevice("eth1"); err != nil {
+		t.Fatal(err)
+	}
+	if !nic.on[featRxVlanCtag] || !nic.on[featRxVlanStag] {
+		t.Errorf("after detach: %v, want both back on", nic.on)
+	}
+}
+
+// A restore that cannot be made now -- the lookup or the change fails, or
+// an XDP program is still on the device -- keeps the record, and the
+// periodic sweep makes it later.
+func TestRxVlan_RestoreRetriedBySweep(t *testing.T) {
+	for _, tc := range []string{"lookup fails", "change fails", "xdp still on"} {
+		t.Run(tc, func(t *testing.T) {
+			ops := newFakeLinkOps("eth1")
+			v := newTestVinbero(t, ops, "")
+			nic := nicOn()
+			rx := &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}
+			withRxVlan(v, rx, nil)
+			if _, err := v.AttachDevice("eth1", ""); err != nil {
+				t.Fatal(err)
+			}
+			switch tc {
+			case "lookup fails":
+				rx.linkErr = errors.New("transient")
+			case "change fails":
+				nic.setErr = errors.New("transient")
+			case "xdp still on":
+				nic.xdp = true
+			}
+			if err := v.DetachDevice("eth1"); err != nil {
+				t.Fatal(err)
+			}
+			if nic.anyOn() || len(v.rxBook.Devices) != 1 {
+				t.Fatalf("after the detach: on %v, records %v; want off and kept", nic.on, v.rxBook.Devices)
+			}
+			rx.linkErr, nic.setErr, nic.xdp = nil, nil, false
+			v.recheckAllRxVlan()
+			if !nic.on[featRxVlanCtag] || !nic.on[featRxVlanStag] || len(v.rxBook.Devices) != 0 {
+				t.Errorf("after the sweep: on %v, records %v; want both on and none", nic.on, v.rxBook.Devices)
+			}
+		})
+	}
+}
+
+// An attached NIC that is renamed leaves the data plane (its name is gone)
+// and gets its offload back: the record names the device by ifindex. A
+// software device that took the ifindex of a gone NIC is not changed.
+func TestRxVlan_RestoreByIfindex(t *testing.T) {
+	ops := newFakeLinkOps("eth1", "eth2")
+	v := newTestVinbero(t, ops, "")
+	nic1, nic2 := nicOn(), nicOn()
+	rx := &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic1, 11: nic2}}
+	withRxVlan(v, rx, nil)
+	for _, n := range []string{"eth1", "eth2"} {
+		if _, err := v.AttachDevice(n, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	delete(ops.ifindexes, "eth1")
+	ops.ifindexes["uplink0"] = 10
+	delete(ops.ifindexes, "eth2")
+	veth := &fakeNIC{software: true, on: map[string]bool{}, fixed: map[string]bool{}}
+	rx.nics[11] = veth
+	v.pruneDevices(maps.Clone(ops.ifindexes))
+	if !nic1.on[featRxVlanCtag] || !nic1.on[featRxVlanStag] {
+		t.Errorf("the renamed NIC: %v, want both back on", nic1.on)
+	}
+	if len(veth.on) != 0 || len(v.rxBook.Devices) != 0 {
+		t.Errorf("the software device on the gone NIC's ifindex: %v, records %v", veth.on, v.rxBook.Devices)
+	}
+}
+
+// A failed attach turns back on what it turned off.
+func TestRxVlan_FailedAttachRestores(t *testing.T) {
+	ops := newFakeLinkOps("eth1")
+	ops.xdpErr = errors.New("no XDP")
+	v := newTestVinbero(t, ops, "")
+	nic := nicOn()
+	withRxVlan(v, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	if _, err := v.AttachDevice("eth1", ""); err == nil {
+		t.Fatal("AttachDevice with a failing XDP attach: want an error")
+	}
+	if !nic.on[featRxVlanCtag] || !nic.on[featRxVlanStag] || len(v.rxBook.Devices) != 0 {
+		t.Errorf("after the failed attach: on %v, records %v", nic.on, v.rxBook.Devices)
+	}
+}
+
+// Daemons whose state files share a directory keep separate records.
+func TestRxVlan_RecordPerStateFile(t *testing.T) {
+	dir := t.TempDir()
+	ops := newFakeLinkOps("eth1")
+	nic := nicOn()
+	a := newTestVinbero(t, ops, filepath.Join(dir, "a.json"))
+	withRxVlan(a, &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}, nil)
+	if _, err := a.AttachDevice("eth1", ""); err != nil {
+		t.Fatal(err)
+	}
+	b := newTestVinbero(t, ops, filepath.Join(dir, "b.json"))
+	rxB := &fakeRxVlanOps{nics: map[int]*fakeNIC{10: nic}}
+	withRxVlan(b, rxB, nil)
+	if err := b.ReconcileDevices(); err != nil {
+		t.Fatal(err)
+	}
+	if len(rxB.sets) != 0 || nic.anyOn() {
+		t.Errorf("the other daemon changed the device: sets %v, on %v", rxB.sets, nic.on)
 	}
 }
