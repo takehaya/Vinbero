@@ -164,27 +164,49 @@ func TestCompositionRemovesEachMACOfStalePeersOnce(t *testing.T) {
 	}
 }
 
-// An entry that has the declared value but not the owner's record is
-// written as before: a missing record is put back, and another owner's
-// record refuses the write.
-func TestCompositionWritesAnEqualMACWithoutTheOwnersRecord(t *testing.T) {
-	for _, other := range []bpf.OwnerTag{"", "plugin:other"} {
-		p, maps := evpnUpdateFixture(t)
-		if err := putComposition(p, evpnMACSet(1, 2)); err != nil {
-			t.Fatal(err)
-		}
-		k := fk(100, mustMAC(t, evpnMAC(0)))
-		if other == "" {
-			delete(maps.fdb, k)
-		} else {
-			maps.fdb[k] = other
-		}
-		err := putComposition(p, evpnMACSet(2, 3))
-		if other == "" && (err != nil || maps.fdb[k] != p.owner) {
-			t.Fatalf("missing record: apply = %v, owner %q, want the record put back", err, maps.fdb[k])
-		}
-		if other != "" && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
-			t.Fatalf("another owner's record: apply = %v, want %v", err, bpf.ErrEntryOwnerMismatch)
-		}
+// An entry that has the declared value under another owner's record is
+// written as before, and the write is refused.
+func TestCompositionWritesAnEqualMACOfAnotherOwner(t *testing.T) {
+	p, maps := evpnUpdateFixture(t)
+	if err := putComposition(p, evpnMACSet(1, 2)); err != nil {
+		t.Fatal(err)
+	}
+	k := fk(100, mustMAC(t, evpnMAC(0)))
+	maps.fdb[k] = "plugin:other"
+	writes := map[string]int{}
+	maps.after = func(op string) { writes[op]++ }
+	if err := putComposition(p, evpnMACSet(2, 3)); !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+		t.Fatalf("apply = %v, want %v", err, bpf.ErrEntryOwnerMismatch)
+	}
+	if writes["write MAC"] != 2 {
+		t.Fatalf("wrote %d MAC entries, want 2: the other owner's and the new one (%v)", writes["write MAC"], writes)
+	}
+}
+
+// A MAC whose entry is gone while its owner record stays, in the BD of a
+// peer that goes, is removed with that peer and written at its new one,
+// as the MACs that point at the peer are.
+func TestCompositionRemovesAnOrphanMACWithAStalePeer(t *testing.T) {
+	p, maps := evpnUpdateFixture(t)
+	if err := putComposition(p, evpnMACSet(1, 2)); err != nil {
+		t.Fatal(err)
+	}
+	orphan := fk(100, mustMAC(t, evpnMAC(1)))
+	delete(maps.entries, orphan) // the owner record stays
+	next := evpnMACSet(2, 2)
+	for _, f := range next.EvpnForwards {
+		f.RemoteSrc, f.Segments = "fd00:c::4", []string{"fd00:c::9"}
+	}
+	ops := map[string]int{}
+	maps.after = func(op string) { ops[op]++ }
+	if err := putComposition(p, next); err != nil {
+		t.Fatal(err)
+	}
+	if ops["delete MAC"] != 2 || ops["delete peer"] != 1 || ops["write MAC"] != 2 {
+		t.Fatalf("ops %v, want 2 MACs removed with the one stale peer and written again", ops)
+	}
+	a, b := maps.entries[fk(100, mustMAC(t, evpnMAC(0)))], maps.entries[orphan]
+	if a == nil || b == nil || a.PeerIndex != b.PeerIndex || maps.fdb[orphan] != p.owner {
+		t.Fatalf("MACs at %+v and %+v, owner %q: want both at the new peer", a, b, maps.fdb[orphan])
 	}
 }
