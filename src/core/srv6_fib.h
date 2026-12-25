@@ -157,7 +157,9 @@ static __always_inline __u32 srv6_fib_dev_flags(__u32 ifindex, __u8 family, cons
 // kernel without BPF_FIB_LOOKUP_TBID (fib_lookup_tbid 0) a tenant packet takes
 // the ingress-device lookup too, and the VRF tables are left open.
 //
-// Every IPv6 lookup goes through here: the XDP path (srv6_fib_lookup_v6_core,
+// Every IPv6 lookup of a next hop goes through here (the headend's check of
+// an expiring packet, headend_expired, makes the kernel's own lookup
+// instead): the XDP path (srv6_fib_lookup_v6_core,
 // which takes its flags from srv6_fib_dev_flags, and srv6_fib_lookup_outer),
 // the BUM copies of both paths and the control plane's uplink probe
 // (bum_uplink_probe), so a change to the inputs reaches each of them. A BUM
