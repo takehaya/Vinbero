@@ -8,7 +8,7 @@
 
 ## l3vpn-2site との差分
 
-- **vinbero/vinbero.yml**: `bgp.locators` が `LOC1` を静的に宣言する。BGP セッションが経路を受け始める前に `bgp.global.source_locator` を登録しておくためで、exporter が bind 時に `default_locator` を解決する `start.sh` の `vrf-cust` bind 時点にも `LOC1` がそろっている。`bgp.global.auto_advertise: true`。`bgp.global.next_hop` は PE の loopback にする。locator base は subnet-router anycast アドレスなので、受信側 PE が local 扱いして転送が壊れる。
+- **vinbero/vinbero.yml**: `bgp.locators` が `LOC1` を静的に宣言する。BGP セッションが経路を受け始める前に `bgp.global.source_locator` を登録しておくためで、exporter が bind 時に `default_locator` を解決する `start.sh` の `vrf-cust` bind 時点にも `LOC1` がそろっている。`bgp.global.auto_advertise: true`。`bgp.global.next_hop` は PE の loopback にする。locator base を next hop にすると、subnet-router anycast アドレスなので受信側 PE が local 扱いして転送が壊れる。
 - **vinbero/start.sh**: `vbctl sid create` / `bgp advertise-vpn` がない。`vrf-cust` を `vbctl vrf-bgp bind` (`--rd`、`--rt`、`--default-locator`、`--redistribute static`) で bind する。顧客経路は `proto static` で追加し、`redistribute: [static]` allowlist が転送するようにする (素の `ip route` は `RTPROT_BOOT` で、casual な経路が VPN に漏れるのを避けるため除外される)。
 - **vinbero/start.sh** は `eth2` (ce-tokyo 側の口) を `vrf-cust` の access circuit にもする (`vbctl vrf ac-add`)。受信した VPN 経路は import する VRF に入り、パケットは入ってきた AC の VRF で引かれるので、AC が無いと ce-tokyo のパケットは global VRF で引かれて miss する。`eth2` は `vrf-cust` に enslave していないので、`vrf-cust` に経路が無いパケットは kernel に渡され、main table で引かれる。`test.sh` は `10.2.0.0/24` を `headend-v4 list --vrf vrf-cust` で確認し、global VRF に無いことも確認する。
 - **frr/start.sh**: SID ごとの `/128` 経路は不要である。自動採番される End.DT4 SID `fd00:100:0:10::`（function `0x10`、最初の自動割り当て）も `frr.conf` の静的経路 `fd00:100::/48` に含まれるため、ルーティングの変更は要らない。
