@@ -141,7 +141,7 @@ func KeepNeighResolved(ifindex uint32, ip net.IP) error {
 type BumDevmapSync struct {
 	mu        sync.Mutex // serializes rebuilds: a stale read must not overwrite a newer one
 	objs      *BpfObjects
-	egress    *ebpf.Program // bum_remote_egress, shared by every remote slot entry
+	egress    *ebpf.Program // bum_remote_egress, shared by every entry of both BD devmaps
 	innerSpec *ebpf.MapSpec
 	modeOf    func(bdID uint16) uint8
 	uplink    UplinkResolver
@@ -269,7 +269,8 @@ func NewBumDevmapSync(objs *BpfObjects, modeOf func(uint16) uint8, uplink Uplink
 // frame sent to a device the BUM devmaps send to must carry the same
 // program, bum_remote_egress:
 //
-//   - every entry of both BD devmaps carries it, local ACs included; it
+//   - every entry of both BD devmaps carries it, local ACs included, as in
+//     generic XDP; it
 //     sends the copies without BUM metadata (post-decap flood) unchanged,
 //     and tells local copies from remote ones with the plan;
 //   - every such device, AC or uplink, has a bum_tx_map entry carrying it,
@@ -714,20 +715,12 @@ func (s *BumDevmapSync) forgetIncludedLocked(bdID uint16, left map[uint16]struct
 // left out, and the build is redone once it is back (devmapsCurrentLocked);
 // a device that is there but could not be added fails the build.
 func (s *BumDevmapSync) populateBDDevmapsLocked(bdID uint16, ifindexes []uint32, slots []bumSlot, b *bdBuild) error {
-	uplinks := make(map[uint32]struct{}, len(slots))
-	for _, sl := range slots {
-		uplinks[sl.uplink] = struct{}{}
-	}
 	for _, ifindex := range ifindexes {
-		v := devmapVal{Ifindex: ifindex}
-		if s.native {
-			v.ProgFD = uint32(s.egress.FD())
-		}
+		// Every entry carries the egress program, which drops the copy back
+		// to the source AC: the broadcast includes the ingress device.
+		v := devmapVal{Ifindex: ifindex, ProgFD: uint32(s.egress.FD())}
 		err := b.local.Put(ifindex, v)
 		if err == nil {
-			if _, both := uplinks[ifindex]; both {
-				v.ProgFD = uint32(s.egress.FD())
-			}
 			err = b.flood.Put(ifindex, v)
 		}
 		if err == nil {
@@ -821,7 +814,7 @@ func (s *BumDevmapSync) buildBDLocked(bdID uint16, acs []bumAC, hasIRB bool, see
 
 // newBDDevmapsLocked creates and fills a BD's devmaps.
 func (s *BumDevmapSync) newBDDevmapsLocked(bdID uint16, ifindexes []uint32, slots []bumSlot, want devmapKey) (*bdBuild, error) {
-	if (len(slots) > 0 || s.native) && s.egress == nil {
+	if s.egress == nil {
 		return nil, fmt.Errorf("bd %d: bum_remote_egress is not loaded", bdID)
 	}
 	floodSpec := s.innerSpec.Copy()
@@ -1586,8 +1579,8 @@ func (m *MapOperations) resyncBumAll() {
 }
 
 // ReleaseBumFlood empties bum_flood_map and returns how many bridge domains
-// it removed. Each inner flood devmap holds bum_remote_egress on its remote
-// slots, and bum_remote_egress uses bum_flood_map: a reference cycle. A
+// it removed. Each inner flood devmap holds bum_remote_egress on every
+// entry, and bum_remote_egress uses bum_flood_map: a reference cycle. A
 // PROG_ARRAY is emptied by the kernel when its last user reference closes,
 // but a devmap and a map of maps have no such hook, so without this the
 // collection's flood maps, its egress program and the maps that program uses

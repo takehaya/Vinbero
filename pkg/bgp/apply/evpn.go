@@ -308,6 +308,15 @@ type evpnTable struct {
 	// each RT4 and by ReelectDF. Only their members are written to
 	// esi_peer_map: the data plane consults no other.
 	esLocal map[[bpf.ESILen]byte]struct{}
+	// esHeld holds the attached ESIs whose DF and members are kept as an
+	// earlier run left them until the first End-of-RIB for EVPN or the
+	// restart sweep, each with the candidates that run left: its DF and
+	// its members (KeepEarlierDF). Guarded by esMu.
+	esHeld map[[bpf.ESILen]byte]*heldES
+	// esPeersUnlisted records that KeepEarlierDF could not list the
+	// members the earlier run left in esi_peer_map; the end of the hold
+	// lists them again. Guarded by esMu.
+	esPeersUnlisted bool
 	// esRefusedForeign records that an RT4 of a segment this PE does not
 	// attach was refused at a limit, and esRefusedLocal the attached
 	// segments that refused one at their own. Neither RT4 is kept: an EVPN
@@ -319,11 +328,10 @@ type evpnTable struct {
 	esRefusedForeign bool
 	esRefusedLocal   map[[bpf.ESILen]byte]struct{}
 	esReplayOwed     bool
-	// macsByES indexes the MACs each PE taught us on each Ethernet Segment.
-	// It exists for mass withdraw (RFC 7432 §8.2): when a PE withdraws its
-	// per-ES Ethernet A-D route it is saying the whole segment is gone, and
-	// waiting for a withdrawal per MAC would keep blackholing traffic for as
-	// long as that takes. Guarded by evpnMu, like fdb itself.
+	// macsByES indexes the installed MACs each PE taught us on each Ethernet
+	// Segment, so a segment that dissolves finds every entry that may point
+	// at its ES peer (segmentMacs). Mass withdraw (RFC 7432 §8.2) goes by
+	// rt2ByES. Guarded by evpnMu, like fdb itself.
 	macsByES map[esMemberKey]map[evpnFdbKey]struct{}
 
 	// Aliasing state (see evpn_alias.go), guarded by evpnMu like fdb.
@@ -371,6 +379,9 @@ type evpnTable struct {
 	esPending  map[esDestKey]struct{}
 	esSrc      [bpf.IPv6AddrLen]byte
 	esSrcValid bool
+	// esStarved holds the segments that found no ES peer index or segment
+	// table slot, for the release of one to reconcile again.
+	esStarved esStarvation
 	// routePending holds the RT2s and RT3s a write failed for, for the next
 	// ReconcileTracked to sync again.
 	routePending map[evpnRouteKey]struct{}
@@ -1414,7 +1425,10 @@ func (a *Applier) deleteLearnedAt(indexes map[bpf.BdPeerKey]struct{}) (map[bpf.B
 // indexMACByES records that one PE taught this MAC on a multi-homed segment,
 // so a per-ES withdraw can find it. A single-homed MAC (all-zero ESI) or one
 // with no identifiable PE is not indexed: neither can be converged off a
-// segment failure.
+// segment failure. Every multi-homed MAC of the fdb ledger is indexed, with no
+// cap of its own: the index is how a dissolving segment finds the entries
+// that point at its ES peer (segmentMacs), and each {ESI, PE} pair holds at
+// least one ledger MAC, so the ledger already bounds it.
 func (a *Applier) indexMACByES(fk evpnFdbKey, st evpnFdbState) {
 	var zeroESI [bpf.ESILen]byte
 	if st.esi == zeroESI || st.pe == "" {
@@ -1423,11 +1437,6 @@ func (a *Applier) indexMACByES(fk evpnFdbKey, st evpnFdbState) {
 	k := esMemberKey{esi: st.esi, pe: st.pe}
 	macs := a.evpn.macsByES[k]
 	if macs == nil {
-		if len(a.evpn.macsByES) >= maxTrackedESIs*maxMembersPerESI {
-			a.logger.Warn("EVPN ES MAC index full; mass withdraw will not cover this segment",
-				zap.String("pe", st.pe))
-			return
-		}
 		macs = make(map[evpnFdbKey]struct{})
 		a.evpn.macsByES[k] = macs
 	}
@@ -1689,6 +1698,9 @@ func (a *Applier) withdrawEVPNMcast(mk evpnMcastKey, pk evpnPeerKey) {
 // longer attached has its members taken out of esi_peer_map. When an RT4 was refused at a limit while the
 // ESI was not attached, the first read that sees it attached asks for an EVPN
 // replay, which takes it in.
+//
+// The operator wrote the segment, so it is no longer held as an earlier run
+// left it (KeepEarlierDF).
 func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 	a.evpn.esMu.Lock()
 	defer a.evpn.esMu.Unlock()
@@ -1699,6 +1711,19 @@ func (a *Applier) ReelectDF(esi [bpf.ESILen]byte) {
 func (a *Applier) reelectDFLocked(esi [bpf.ESILen]byte) {
 	// The operator wrote the segment: its DF holds again until another
 	// PE's RT4 is there to elect from.
+	delete(a.evpn.esElected, esi)
+	a.endHoldLocked(esi)
+	entry := a.syncESAttachmentLocked(esi)
+	a.electDF(esi, entry)
+}
+
+// ElectRestoredDF does what ReelectDF does for a segment restored from the
+// state file at start, and keeps the hold of KeepEarlierDF.
+func (a *Applier) ElectRestoredDF(esi [bpf.ESILen]byte) {
+	a.evpn.esMu.Lock()
+	defer a.evpn.esMu.Unlock()
+	// The start wrote the segment from the state file: its DF holds again
+	// until another PE's RT4 is there to elect from, as after es create.
 	delete(a.evpn.esElected, esi)
 	entry := a.syncESAttachmentLocked(esi)
 	a.electDF(esi, entry)
@@ -1813,6 +1838,10 @@ func (a *Applier) WriteOperatorES(esi [bpf.ESILen]byte, write func() error) erro
 // run again. When write fails, election goes on as before.
 func (a *Applier) WriteOperatorDF(esi [bpf.ESILen]byte, write func() error) error {
 	return a.operatorWrite(esi, write, func(elected bool) {
+		// The operator's DF is not to be overridden by the earlier run's.
+		if a.endHoldLocked(esi) {
+			a.syncESPeers()
+		}
 		e, err := a.fdbBd.GetEsi(esi)
 		if err != nil {
 			e = nil
@@ -1908,10 +1937,16 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 
 	df := cands[0]
 	msg, warn := "EVPN DF elected", false
-	if op, ok := a.keptOperatorDF(esi, len(cands)); ok {
+	op, opKept := a.keptOperatorDF(esi, len(cands))
+	// Until the hold ends, what the earlier run left counts with the RT4s
+	// received (KeepEarlierDF); the operator's DF stands where the earlier
+	// run had it in force.
+	if opKept && a.keepsOperatorDFLocked(esi, op) {
 		df, msg = netip.AddrFrom16(op), "EVPN DF kept as the operator set it: no RT4 of another PE"
 		// That PE may be down: then no PE of the segment forwards BUM to it.
 		warn = df != local
+	} else if held, ok := a.heldDFLocked(esi, cands); ok {
+		df, msg = held, "EVPN DF elected with the earlier run's candidates until the first End-of-RIB for EVPN"
 	}
 	if err := a.writeDF(esi, df.As16()); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {

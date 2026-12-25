@@ -22,13 +22,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-// Non-standard listen ports so the EVPN E2E can run alongside the VPNv4
-// one without colliding on the loopback.
-const (
-	evpnPE1ListenPort = 10181 // remote PE (RT2 source, plain gobgp)
-	evpnPE2ListenPort = 10182 // Vinbero PE (RT2 sink, gobgp.Session + Applier)
-)
-
 const (
 	evpnBDID      = uint16(100)
 	evpnMAC       = "aa:bb:cc:00:00:01"
@@ -86,6 +79,9 @@ func TestE2E_EVPNRT2ToFdbAndBdPeer(t *testing.T) {
 	applier := apply.NewApplier(mapOps, locMgr, vm,
 		noFIB{}, "LOC1", 65002, zap.NewNop())
 
+	evpnPE1ListenPort := gobgp.FreePort(t) // remote PE (RT2 source, plain gobgp)
+	evpnPE2ListenPort := gobgp.FreePort(t) // Vinbero PE (RT2 sink, gobgp.Session + Applier)
+
 	// Vinbero PE (PE2): the code under test.
 	pe2 := gobgp.NewSession(zap.NewNop())
 	if err := pe2.Start(ctx, bgp.GlobalConfig{
@@ -115,7 +111,7 @@ func TestE2E_EVPNRT2ToFdbAndBdPeer(t *testing.T) {
 	if err := pe1.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
 		Conf: &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65002},
 		Transport: &gobgpapi.Transport{
-			RemoteAddress: "127.0.0.1", RemotePort: evpnPE2ListenPort, LocalAddress: "127.0.0.1",
+			RemoteAddress: "127.0.0.1", RemotePort: uint32(evpnPE2ListenPort), LocalAddress: "127.0.0.1",
 		},
 		AfiSafis: []*gobgpapi.AfiSafi{{Config: &gobgpapi.AfiSafiConfig{
 			Family: &gobgpapi.Family{Afi: gobgpapi.Family_AFI_L2VPN, Safi: gobgpapi.Family_SAFI_EVPN},
@@ -190,15 +186,13 @@ func TestE2E_EVPNRT2ToFdbAndBdPeer(t *testing.T) {
 	}
 }
 
-// RT3 uses its own ports, bridge domain, and route target so it never shares
+// RT3 uses its own bridge domain and route target so it never shares
 // bd_peer_map slots with the RT2 test above (the BPF maps persist for the
 // process).
 const (
-	evpnRT3PE1ListenPort = 10183
-	evpnRT3PE2ListenPort = 10184
-	evpnRT3BDID          = uint16(200)
-	evpnRT3ImportRT      = "65000:200"
-	evpnDT2MSID          = "fd00:2:2:24::" // remote PE's End.DT2M flood SID
+	evpnRT3BDID     = uint16(200)
+	evpnRT3ImportRT = "65000:200"
+	evpnDT2MSID     = "fd00:2:2:24::" // remote PE's End.DT2M flood SID
 )
 
 // TestE2E_EVPNRT3ToBdPeer is the E2 end-to-end test: a remote PE advertises an
@@ -239,6 +233,7 @@ func TestE2E_EVPNRT3ToBdPeer(t *testing.T) {
 	applier := apply.NewApplier(mapOps, locMgr, vm,
 		noFIB{}, "LOC1", 65002, zap.NewNop())
 
+	evpnRT3PE1ListenPort, evpnRT3PE2ListenPort := gobgp.FreePort(t), gobgp.FreePort(t)
 	pe2 := gobgp.NewSession(zap.NewNop())
 	if err := pe2.Start(ctx, bgp.GlobalConfig{
 		LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: evpnRT3PE2ListenPort,
@@ -266,7 +261,7 @@ func TestE2E_EVPNRT3ToBdPeer(t *testing.T) {
 	if err := pe1.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
 		Conf: &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65002},
 		Transport: &gobgpapi.Transport{
-			RemoteAddress: "127.0.0.1", RemotePort: evpnRT3PE2ListenPort, LocalAddress: "127.0.0.1",
+			RemoteAddress: "127.0.0.1", RemotePort: uint32(evpnRT3PE2ListenPort), LocalAddress: "127.0.0.1",
 		},
 		AfiSafis: []*gobgpapi.AfiSafi{{Config: &gobgpapi.AfiSafiConfig{
 			Family: &gobgpapi.Family{Afi: gobgpapi.Family_AFI_L2VPN, Safi: gobgpapi.Family_SAFI_EVPN},
@@ -332,12 +327,6 @@ func TestE2E_EVPNRT3ToBdPeer(t *testing.T) {
 	}
 }
 
-// Ports for the replay-rescue E2E (distinct so it can run alongside the others).
-const (
-	evpnRescuePE1ListenPort = 10193
-	evpnRescuePE2ListenPort = 10194
-)
-
 // TestE2E_EVPNReplayRescuesEarlyRoute pins the rescue composition the daemon
 // wires in main.go (Session.ListRoutes into Applier.ReplayEVPN): an RT2 that
 // arrives while the binding's VRF has no bridge facet is dropped fail-closed
@@ -376,6 +365,7 @@ func TestE2E_EVPNReplayRescuesEarlyRoute(t *testing.T) {
 	applier := apply.NewApplier(mapOps, locMgr, vm,
 		noFIB{}, "LOC1", 65002, zap.NewNop())
 
+	evpnRescuePE1ListenPort, evpnRescuePE2ListenPort := gobgp.FreePort(t), gobgp.FreePort(t)
 	pe2 := gobgp.NewSession(zap.NewNop())
 	if err := pe2.Start(ctx, bgp.GlobalConfig{
 		LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: evpnRescuePE2ListenPort,
@@ -403,7 +393,7 @@ func TestE2E_EVPNReplayRescuesEarlyRoute(t *testing.T) {
 	if err := pe1.AddPeer(ctx, &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
 		Conf: &gobgpapi.PeerConf{NeighborAddress: "127.0.0.1", PeerAsn: 65002},
 		Transport: &gobgpapi.Transport{
-			RemoteAddress: "127.0.0.1", RemotePort: evpnRescuePE2ListenPort, LocalAddress: "127.0.0.1",
+			RemoteAddress: "127.0.0.1", RemotePort: uint32(evpnRescuePE2ListenPort), LocalAddress: "127.0.0.1",
 		},
 		AfiSafis: []*gobgpapi.AfiSafi{{Config: &gobgpapi.AfiSafiConfig{
 			Family: &gobgpapi.Family{Afi: gobgpapi.Family_AFI_L2VPN, Safi: gobgpapi.Family_SAFI_EVPN},

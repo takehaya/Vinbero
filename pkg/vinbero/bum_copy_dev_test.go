@@ -201,6 +201,15 @@ func TestBumCopyDev_GracefulRestart(t *testing.T) {
 	}
 	core, logs := observer.New(zap.InfoLevel)
 	v2.logger = zap.New(core)
+	// The earlier programs on the ACs clone into the copy device until
+	// theirs are replaced: this process's program there must find the
+	// device named when it starts, or it does not take their copies.
+	var namedAtReplace uint32
+	ops.onReplace = func(name string) {
+		if name == "tc:99" {
+			namedAtReplace = v2.bumNamed
+		}
+	}
 	if err := v2.TakeOverPrograms(); err != nil {
 		t.Fatalf("TakeOverPrograms: %v", err)
 	}
@@ -215,6 +224,9 @@ func TestBumCopyDev_GracefulRestart(t *testing.T) {
 	}
 	if v2.bumDev == nil || v2.bumDev.taken || v2.bumNamed != 99 {
 		t.Fatalf("copy device after TakeOverPrograms: %+v, named %d", v2.bumDev, v2.bumNamed)
+	}
+	if namedAtReplace != 99 {
+		t.Errorf("copy device named %d when its program was replaced, want 99", namedAtReplace)
 	}
 }
 
