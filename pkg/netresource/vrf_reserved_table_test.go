@@ -175,6 +175,7 @@ func TestReconcileReservedTableRemovalFails(t *testing.T) {
 		}
 		return nil
 	}
+	ipv6UnreachableEverywhere(t)
 	path := filepath.Join(t.TempDir(), "state.json")
 	state := `{"bridges":[],"vrfs":[` +
 		`{"name":"vrf-d","table_id":253,"members":[],"enable_l3mdev_rule":false,"ifindex":0,"unreachable_default_added":["ipv4","ipv6"]},` +

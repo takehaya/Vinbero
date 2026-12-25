@@ -12,13 +12,13 @@ import (
 // pinned maps the boot purge then edits. run is one long sequence, so the
 // order is checked in its source.
 func TestRunLocksTheInstanceFirst(t *testing.T) {
-	inOrder(t, runSource(t), "vinbero.LockInstance(cfg, lg)", "defer lock.Release()", "bpf.PinnedStateExists(cfg)", "vinbero.NewVinbero(cfg, lg)")
+	inOrder(t, runSource(t), "vinbero.LockInstance(cfg, lg)", "defer lock.Release()", "bpf.PinnedStateExists(cfg)", "vinbero.NewVinbero(cfg, lg")
 }
 
 // With pin_maps off, run removes the control maps an earlier run left
 // pinned, and only once its start is complete: the RPC server listens.
 func TestRunRemovesStalePinsOnceStarted(t *testing.T) {
-	inOrder(t, runSource(t), "vinbero.NewVinbero(cfg, lg)", "srv.StartAsync()", "vin.RemoveStaleControlPins()", "<-ctx.Done()")
+	inOrder(t, runSource(t), "vinbero.NewVinbero(cfg, lg", "srv.StartAsync()", "vin.RemoveStaleControlPins()", "<-ctx.Done()")
 }
 
 // runSource is the source of run in main.go.

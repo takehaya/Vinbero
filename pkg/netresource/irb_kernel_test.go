@@ -78,8 +78,9 @@ func (noopBindings) Get(string) (vrfbgp.Binding, bool) { return vrfbgp.Binding{}
 
 type noopFdb struct{}
 
-func (noopFdb) RegisterBridge(int, uint16) {}
-func (noopFdb) UnregisterBridge(int)       {}
+func (noopFdb) RegisterBridge(int, uint16)                         {}
+func (noopFdb) UnregisterBridge(int)                               {}
+func (noopFdb) ForgetBridgeDomain(uint16, func(uint32) bool) error { return nil }
 
 func hasRouteInTable(t *testing.T, table int, family int, wantCIDR string) bool {
 	t.Helper()

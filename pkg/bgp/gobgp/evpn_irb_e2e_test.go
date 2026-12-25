@@ -27,11 +27,9 @@ import (
 )
 
 const (
-	evpnIRBPE1ListenPort = 10197
-	evpnIRBPE2ListenPort = 10198
-	evpnIRBBDID          = uint16(150)
-	evpnIRBL2RT          = "65000:150"
-	evpnIRBL3RT          = "65000:250"
+	evpnIRBBDID = uint16(150)
+	evpnIRBL2RT = "65000:150"
+	evpnIRBL3RT = "65000:250"
 )
 
 type l3mdevKeeperRecorder struct {
@@ -142,6 +140,7 @@ func TestLiveEVPNIRB_TwoPE(t *testing.T) {
 
 	// Start both GoBGP speakers in the host netns BEFORE switching the test
 	// thread into the isolated kernel netns so TCP 127.0.0.1 peers reliably.
+	evpnIRBPE1ListenPort, evpnIRBPE2ListenPort := gobgp.FreePort(t), gobgp.FreePort(t)
 	pe1 := gobgp.NewSession(zap.NewNop())
 	if err := pe1.Start(ctx, bgp.GlobalConfig{
 		LocalASN: 65001, RouterID: "10.0.150.1", ListenPort: evpnIRBPE1ListenPort,
@@ -206,7 +205,7 @@ func TestLiveEVPNIRB_TwoPE(t *testing.T) {
 		t.Fatalf("PE2 AddPeer: %v", err)
 	}
 	if err := pe1.AddPeer(ctx, bgp.PeerConfig{
-		Neighbor: "127.0.0.1", PeerASN: 65002, RemotePort: evpnIRBPE2ListenPort,
+		Neighbor: "127.0.0.1", PeerASN: 65002, RemotePort: uint16(evpnIRBPE2ListenPort),
 		HoldTimeSec: 90, KeepaliveSec: 30,
 		Families: []bgp.Family{bgp.FamilyEVPN},
 	}); err != nil {
@@ -477,11 +476,10 @@ func TestLiveEVPNIRB_AsymmetricTwoPE(t *testing.T) {
 	}
 	ctx := context.Background()
 
+	pe1Port, pe2Port := gobgp.FreePort(t), gobgp.FreePort(t)
 	const (
-		pe1Port = 10207
-		pe2Port = 10208
-		bdID    = uint16(160)
-		l2RT    = "65000:160"
+		bdID = uint16(160)
+		l2RT = "65000:160"
 	)
 
 	objsPE1, err := bpf.ReadCollection(nil, nil)
@@ -656,7 +654,7 @@ func TestLiveEVPNIRB_AsymmetricTwoPE(t *testing.T) {
 		t.Fatalf("PE2 AddPeer: %v", err)
 	}
 	if err := pe1.AddPeer(ctx, bgp.PeerConfig{
-		Neighbor: "127.0.0.1", PeerASN: 65012, RemotePort: pe2Port,
+		Neighbor: "127.0.0.1", PeerASN: 65012, RemotePort: uint16(pe2Port),
 		HoldTimeSec: 90, KeepaliveSec: 30,
 		Families: []bgp.Family{bgp.FamilyEVPN},
 	}); err != nil {

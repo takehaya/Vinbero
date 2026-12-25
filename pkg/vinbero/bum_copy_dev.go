@@ -217,7 +217,7 @@ func (v *Vinbero) openBumCopyDevLocked() {
 
 // openBumCopyDevErrLocked is openBumCopyDevLocked. A link taken over from
 // an earlier process still runs its program, with its maps: the device is
-// named to the data plane once this process's program runs on it
+// named to the data plane right before this process's program replaces it
 // (takeOverBumCopyDevLocked), and until then the copies of this process's
 // TC programs go back into their AC. Under graceful restart a link that
 // cannot be pinned is not used: the devices' pinned programs would outlive
@@ -285,28 +285,38 @@ func (v *Vinbero) nameBumCopyDev(ifindex uint32) error {
 	return nil
 }
 
-// takeOverBumCopyDevLocked puts this process's TC program on the copy
-// device's link taken over from an earlier process, then names the device
-// to the data plane. When the replacement fails, the link is detached and
-// attached anew; when that fails too, the copies stay in their AC. Caller
-// holds v.devMu.
+// takeOverBumCopyDevLocked names the copy device to the data plane, then
+// puts this process's TC program on the device's link taken over from an
+// earlier process. Named first: the earlier programs on the ACs still clone
+// into the device, and this process's program there takes a copy only on
+// the device its map names (src/l2vpn/tc_bum.h). No TC program of this
+// process clones into the device before it is named
+// (takeOverBumCopyDevFirstLocked). When the replacement fails, the name is
+// taken back and the link is detached and attached anew; when that fails
+// too, the copies stay in their AC. Caller holds v.devMu.
 func (v *Vinbero) takeOverBumCopyDevLocked() error {
 	d := v.bumDev
 	if d == nil || !d.taken {
 		return nil
 	}
+	var nameErr error
+	if !d.unusable {
+		nameErr = v.nameBumCopyDev(uint32(d.ifindex))
+	}
 	err := v.linkOps().replace(d.tc, pinTCX)
 	if err == nil {
 		d.taken = false
-		if d.unusable {
-			return nil
+		return nameErr
+	}
+	if v.bumNamed != 0 {
+		if uerr := v.nameBumCopyDev(0); uerr != nil {
+			v.logger.Warn("send the tc BUM copies back into their AC", zap.Error(uerr))
 		}
-		return v.nameBumCopyDev(uint32(d.ifindex))
 	}
 	v.logger.Warn("graceful restart: replacing the TC program of the copy device failed; attaching it again",
 		zap.String("device", bumCopyDevName), zap.Error(err))
-	// Not named to the data plane yet (openBumCopyDevErrLocked): the
-	// copies are in their AC meanwhile.
+	// The name is taken back (above) until openBumCopyDevErrLocked names
+	// the new link: the copies are in their AC meanwhile.
 	v.bumDev = nil
 	if cerr := v.closeLink(d.tc, true); cerr != nil {
 		return fmt.Errorf("graceful restart: detach the copy device's link taken over: %w", cerr)

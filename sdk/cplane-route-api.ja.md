@@ -54,6 +54,7 @@ View は path を、peer と ADD-PATH ID を含む、host が渡す識別子で 
 属性が置き換わると、置き換え後の値を decode する前に古い値を削除します。
 不正な形式の属性を持つ path は隔離されます。
 識別子が欠けているか budget を超えると、次に完全な replay が来るまで入力全体が無効になります。この replay は host が待ちを置いて自分で始めます。
+host が decode できても encode し直せない path は、decode した値から host が識別子を求められればその識別子を保ちます。この path はどの context にも入らないので、plugin に渡していた path には後述の key だけの withdraw が届きます。識別子も求められない path は渡されず、入力を無効にもしません。host はその path を log に出し、数を数えます (`Manager.StatsFor` が返す plugin の stats の `UnnamedRoutes`。API では返しません)。
 path が最後の許可された context を失うと、host は key だけの withdraw を送り、新しい属性は明かしません。
 `Range` は、その callback の間だけ読み取り専用で借りた packet model を渡します。
 `gobgppath.Encode` は、serialize の前にそれをコピーします。

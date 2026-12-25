@@ -3,6 +3,7 @@ package netresource
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -292,6 +293,7 @@ func TestOpenHeldTablesLocked(t *testing.T) {
 		}
 		return nil
 	}
+	ipv6UnreachableEverywhere(t)
 	left := map[uint32]bool{}
 	listTableRoutes = func(table uint32, family int) ([]netlink.Route, error) {
 		if left[table] && family == netlink.FAMILY_V4 {
@@ -392,5 +394,47 @@ func TestOpenHeldTablesLocked(t *testing.T) {
 	}
 	if count("VRF table left open") != 2 || count("cannot leave a VRF table open") != 1 {
 		t.Errorf("fourth call: logs %v", logs.All())
+	}
+}
+
+// The check that a table is open reads past a route on the host that the
+// netlink library cannot decode (a seg6 encapsulation with an HMAC TLV), and
+// a table the kernel does not have is open.
+func TestUnreachableDefaultLeftReadsPastAnHMACRoute(t *testing.T) {
+	if _, err := exec.LookPath("ip"); err != nil {
+		t.Skip("needs iproute2 for the HMAC key")
+	}
+	withTestNetns(t)
+	// Run on this locked thread, so in the test's namespace.
+	ip := func(stdin, args string) {
+		t.Helper()
+		cmd := exec.Command("ip", strings.Fields(args)...)
+		cmd.Stdin = strings.NewReader(stdin)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Skipf("ip %v: %v: %s", args, err, out)
+		}
+	}
+	ip("", "link add d0 type dummy")
+	ip("", "link set d0 up")
+	ip("secret\n", "sr hmac set 7 sha256")
+	ip("", "-6 route add fc00:5::/64 encap seg6 mode encap segs fc00::1 hmac 7 via fe80::6 dev d0 table 610")
+	ip("", "-6 route add fc00:5::/64 encap seg6 mode encap segs fc00::1 hmac 7 via fe80::6 dev d0")
+	if _, err := netlink.RouteListFiltered(netlink.FAMILY_V6, &netlink.Route{Table: 610}, netlink.RT_FILTER_TABLE); err == nil {
+		t.Skip("the netlink library decodes a seg6 HMAC route now")
+	}
+	addOperatorUnreachable(t, 610)
+	if err := unreachableDefaultLeft(610); err == nil || !strings.Contains(err.Error(), "still has an unreachable default") {
+		t.Errorf("unreachableDefaultLeft with the routes there = %v, want them found", err)
+	}
+	for _, f := range []string{familyIPv4, familyIPv6} {
+		if err := netlink.RouteDel(unreachableDefault(610, f)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := unreachableDefaultLeft(610); err != nil {
+		t.Errorf("unreachableDefaultLeft with the routes gone = %v, want nil", err)
+	}
+	if err := unreachableDefaultLeft(611); err != nil {
+		t.Errorf("unreachableDefaultLeft of a table the kernel does not have = %v, want nil", err)
 	}
 }

@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"errors"
 	"maps"
 	"net"
 	"net/netip"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/fib"
@@ -18,11 +21,21 @@ import (
 )
 
 // fakeResolver stands for the MainTable: the gateways each next hop resolves
-// to, none when it is the gateway itself, and the next hops held.
+// to, none when it is the gateway itself, and the next hops held. With
+// unfilled set, it has no routes yet (Waits); with fillOnResolve, it has them
+// from the next Resolve on, as a copy filled while a write resolves.
 type fakeResolver struct {
-	mu   sync.Mutex
-	via  map[netip.Addr][]fib.NextHop
-	held map[netip.Addr]int
+	mu            sync.Mutex
+	via           map[netip.Addr][]fib.NextHop
+	held          map[netip.Addr]int
+	unfilled      bool
+	fillOnResolve bool
+}
+
+func (r *fakeResolver) Waits(netip.Addr) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.unfilled
 }
 
 func (r *fakeResolver) Hold(nh netip.Addr) {
@@ -42,6 +55,10 @@ func (r *fakeResolver) Release(nh netip.Addr) {
 func (r *fakeResolver) Resolve(nh netip.Addr) []fib.NextHop {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.fillOnResolve {
+		r.unfilled = false
+		return nil // resolved before the copy was filled
+	}
 	return slices.Clone(r.via[nh])
 }
 
@@ -455,4 +472,145 @@ func TestHopIndex(t *testing.T) {
 	if got := in("::/0"); !slices.Equal(got, []string{"::ffff:10.0.0.1", "fd00:1::1"}) {
 		t.Errorf("left = %v", got)
 	}
+}
+
+// Routes that arrive before the copy of the main table is filled, over next
+// hops the kernel refuses as gateways, log no error or warning each and are
+// left to the listing that fills it, not to the unicast pass. The routes
+// written after it share one line, and a prefix whose next hop is refused
+// still is logged with its prefix and goes to the pass; one that went over a
+// less preferred path meanwhile, and stays on it, gets the warning then.
+func TestUnicastAwaitingCopyNotLogged(t *testing.T) {
+	core, logs := observer.New(zapcore.DebugLevel)
+	kf := newRefusingFib()
+	stray := netip.MustParseAddr("fd00:fe::1") // resolves over nothing
+	kf.refuse[loopback], kf.refuse[stray] = true, true
+	a := newUnicastApplier(t, kf, false, zap.New(core))
+	r := &fakeResolver{via: map[netip.Addr][]fib.NextHop{}, held: map[netip.Addr]int{}, unfilled: true}
+	a.setNextHopResolver(r)
+	requests := countRetryRequests(a)
+	var resolving, refused []netip.Prefix
+	for i := range 20 {
+		p := netip.PrefixFrom(netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0xa, byte(i)}), 64)
+		nh := loopback
+		if i%5 == 0 {
+			nh, refused = stray, append(refused, p)
+		} else {
+			resolving = append(resolving, p)
+		}
+		a.Apply(unicastFrom(fromA, p, nh))
+	}
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB)) // installed over the connected path meanwhile
+	wantRoute(t, kf, sharedPrefix, fib.NextHop{Gw: hopB})
+	fallback := netip.MustParsePrefix("2001:db8:f::/64") // prefers stray, stays over hopB
+	a.Apply(unicastFrom(fromA, fallback, stray))
+	a.Apply(unicastFrom(fromB, fallback, hopB))
+	wantRoute(t, kf, fallback, fib.NextHop{Gw: hopB})
+	if n := logs.FilterLevelExact(zapcore.ErrorLevel).Len() + logs.FilterLevelExact(zapcore.WarnLevel).Len(); n != 0 {
+		t.Fatalf("%d error or warning lines before the copy is filled: %v", n, logs.All())
+	}
+	if err := a.ReconcileUnicast(); err != nil || requests.Load() != 0 {
+		t.Fatalf("ReconcileUnicast = %v after %d requests, want nil and none: the fill writes them", err, requests.Load())
+	}
+	for _, p := range slices.Concat(resolving, refused) {
+		if pending, _ := unicastState(a, p); !pending {
+			t.Fatalf("%s is not pending", p)
+		}
+	}
+
+	r.mu.Lock()
+	r.unfilled = false
+	r.mu.Unlock()
+	r.set(loopback, router1)
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Changed: []netip.Prefix{netip.MustParsePrefix("::/0")}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range slices.Concat(resolving, []netip.Prefix{sharedPrefix}) {
+		wantRoute(t, kf, p, router1)
+	}
+	installs := logs.FilterMessage("install unicast route").FilterLevelExact(zapcore.ErrorLevel).All()
+	var logged []string
+	for _, e := range installs {
+		logged = append(logged, e.ContextMap()["prefix"].(string))
+	}
+	var want []string
+	for _, p := range refused {
+		want = append(want, p.String())
+	}
+	slices.Sort(logged)
+	slices.Sort(want)
+	if !slices.Equal(logged, want) {
+		t.Errorf("install errors logged for %v, want for %v", logged, want)
+	}
+	if n := logs.FilterMessage("wrote unicast routes again after a change of the kernel's routes").Len(); n != 1 {
+		t.Errorf("%d summary lines, want 1", n)
+	}
+	warned := logs.FilterMessage("unicast route installed over a less preferred path").FilterLevelExact(zapcore.WarnLevel).All()
+	if len(warned) != 1 || warned[0].ContextMap()["prefix"] != fallback.String() {
+		t.Errorf("less preferred path warnings %v, want one for %s", warned, fallback)
+	}
+	wantRoute(t, kf, fallback, fib.NextHop{Gw: hopB})
+	var tw *TrackedWriteError
+	if err := a.ReconcileUnicast(); !errors.As(err, &tw) || tw.Unicast != len(refused) || requests.Load() == 0 {
+		t.Errorf("ReconcileUnicast = %v after %d requests, want the %d refused prefixes pending for the pass", err, requests.Load(), len(refused))
+	}
+}
+
+// A prefix that awaits the copy of the main table and is withdrawn, when the
+// kernel's delete fails, is left to the unicast pass, which removes it.
+func TestUnicastAwaitingCopyWithdrawFails(t *testing.T) {
+	kf := newRefusingFib()
+	kf.refuse[loopback] = true
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	a.setNextHopResolver(&fakeResolver{via: map[netip.Addr][]fib.NextHop{}, held: map[netip.Addr]int{}, unfilled: true})
+	requests := countRetryRequests(a)
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	kf.set(func(f *kernelFib) { f.failDeletes = -1 })
+	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+	if pending, _ := unicastState(a, sharedPrefix); !pending || requests.Load() != 1 {
+		t.Fatalf("after the failed delete: pending %v, %d retry requests; want pending and one", pending, requests.Load())
+	}
+	var tw *TrackedWriteError
+	if err := a.ReconcileUnicast(); !errors.As(err, &tw) || tw.Unicast != 1 {
+		t.Fatalf("ReconcileUnicast = %v, want the pending removal", err)
+	}
+	kf.set(func(f *kernelFib) { f.failDeletes = 0 })
+	if err := a.ReconcileUnicast(); err != nil {
+		t.Fatalf("ReconcileUnicast after the kernel recovered = %v", err)
+	}
+	if pending, _ := unicastState(a, sharedPrefix); pending {
+		t.Error("still pending")
+	}
+}
+
+// A copy filled while a write resolves its next hop, before the kernel
+// refuses it, still leaves the prefix awaiting: the listing that filled the
+// copy writes it again.
+func TestUnicastAwaitingCopyFilledDuringWrite(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	kf := newRefusingFib()
+	kf.refuse[loopback] = true
+	a := newUnicastApplier(t, kf, false, zap.New(core))
+	r := &fakeResolver{via: map[netip.Addr][]fib.NextHop{}, held: map[netip.Addr]int{}, unfilled: true, fillOnResolve: true}
+	a.setNextHopResolver(r)
+	requests := countRetryRequests(a)
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	if n := logs.Len(); n != 0 || requests.Load() != 0 {
+		t.Errorf("%d warning or error lines, %d retry requests; want none: %v", n, requests.Load(), logs.All())
+	}
+	a.unicast.mu.Lock()
+	_, awaiting := a.unicast.awaiting[sharedPrefix]
+	a.unicast.mu.Unlock()
+	if !awaiting {
+		t.Fatal("the prefix does not await the fill")
+	}
+	r.mu.Lock()
+	r.fillOnResolve = false
+	r.mu.Unlock()
+	r.set(loopback, router1)
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Changed: []netip.Prefix{netip.MustParsePrefix("::/0")}}); err != nil {
+		t.Fatal(err)
+	}
+	wantRoute(t, kf, sharedPrefix, router1)
 }

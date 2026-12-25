@@ -86,7 +86,7 @@ func globalPathCount(t *testing.T, srv *gobgpsrv.BgpServer, f gobgppkt.Family) i
 // withdrawal reaches a neighbor, which no longer holds the route, and the
 // session no longer tracks it.
 func TestWithdrawRemovesTheRouteAtANeighborInEveryFamily(t *testing.T) {
-	const port = 10261
+	port := freePort(t)
 	opaque := bgp.Family("test_opaque_withdraw_neighbor")
 	spec := opaqueTestSpec(opaque)
 	registerOpaqueTestFamily(t, spec)
@@ -115,7 +115,7 @@ func TestWithdrawRemovesTheRouteAtANeighborInEveryFamily(t *testing.T) {
 		apis = append(apis, f.api)
 	}
 	s := startWithdrawSpeaker(t, port, vfams)
-	nb := withdrawNeighbor(t, port, apis)
+	nb := withdrawNeighbor(t, uint32(port), apis)
 	waitEstablishedWithNeighbor(t, s)
 	ctx := context.Background()
 

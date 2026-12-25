@@ -28,13 +28,14 @@ func TestPeerOps_CRUD_SoftUpdate_EnableDisable_Reset(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
+	port1, port2 := freePort(t), freePort(t)
 	s1 := NewSession(zap.NewNop())
 	s2 := NewSession(zap.NewNop())
-	if err := s1.Start(ctx, bgp.GlobalConfig{LocalASN: 65101, RouterID: "192.0.2.1", ListenPort: 11179, DeferListen: true}); err != nil {
+	if err := s1.Start(ctx, bgp.GlobalConfig{LocalASN: 65101, RouterID: "192.0.2.1", ListenPort: port1, DeferListen: true}); err != nil {
 		t.Fatalf("s1.Start: %v", err)
 	}
 	defer func() { _ = s1.Stop(context.Background()) }()
-	if err := s2.Start(ctx, bgp.GlobalConfig{LocalASN: 65102, RouterID: "192.0.2.2", ListenPort: 11180, DeferListen: true}); err != nil {
+	if err := s2.Start(ctx, bgp.GlobalConfig{LocalASN: 65102, RouterID: "192.0.2.2", ListenPort: port2, DeferListen: true}); err != nil {
 		t.Fatalf("s2.Start: %v", err)
 	}
 	defer func() { _ = s2.Stop(context.Background()) }()
@@ -43,7 +44,7 @@ func TestPeerOps_CRUD_SoftUpdate_EnableDisable_Reset(t *testing.T) {
 		Neighbor:        "127.0.0.1",
 		PeerASN:         65102,
 		Description:     "initial-desc",
-		RemotePort:      11180,
+		RemotePort:      uint16(port2),
 		HoldTimeSec:     30,
 		KeepaliveSec:    10,
 		ConnectRetrySec: 1,
