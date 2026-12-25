@@ -2257,7 +2257,9 @@ func (m *Manager) runSnapshot(p *plugin) {
 	// anything the plugin still holds from before is either restated here
 	// or was withdrawn while it was not listening -- and a replay cannot
 	// tell it about the second kind.
+	p.input.tracker().replayQueued()
 	if !p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP)) {
+		p.input.tracker().replayNotQueued()
 		m.mu.Lock()
 		m.replayBegunLocked(p)
 		m.mu.Unlock()
@@ -2355,7 +2357,9 @@ func (m *Manager) snapshotFor(name string) error {
 	m.mu.Lock()
 	p.replaysUnbegun++
 	m.mu.Unlock()
+	p.input.tracker().replayQueued()
 	if !p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP)) {
+		p.input.tracker().replayNotQueued()
 		m.mu.Lock()
 		m.replayBegunLocked(p)
 		m.mu.Unlock()
@@ -2568,8 +2572,13 @@ func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
 	batch := m.routeBatch(ev)
 	seq := batch.Events[0].Sequence
 	// Seen before it is queued, so a drop still counts.
-	if p.input.tracker().see(batch.Events[0].Route, seq) {
+	gone, unseen := p.input.tracker().see(batch.Events[0].Route, seq)
+	if gone {
 		return true
+	}
+	if unseen {
+		// A route no grant matches, of a path the plugin was not shown.
+		return false
 	}
 	if !p.worker.submitLiveRoute(batch) {
 		m.dropInput(p, batch)

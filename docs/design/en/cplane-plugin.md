@@ -634,8 +634,14 @@ period, more may be deleted than when the instance does not change.
 
 When two paths map to the same source handle, the handle is not treated as valid, the groups
 that name it are deleted, and an error is logged once. When the recorded paths exceed 4 times
-`max_paths`, it is treated as input loss, and no source is valid until the next replay
-starts. The composition headend, groups that name no sources, local SIDs and advertisements
+`max_paths` plus 512 (the live events the queue and the hold keep), it is treated as input loss,
+and no source is valid until the next replay starts. A path that no group names, that the plugin
+is not shown and that has no event in flight is not recorded for an event that puts it in no
+context (a route no grant matches), and the host does not queue such an event, so a full queue
+cannot lose the input to it. Such events are recorded and queued as others are while a replay's
+start is queued or the replay is not published yet. They are queued without a record while the
+recorded paths are over the bound, and when the input policy cannot compute the contexts of a path
+the host encoded, so that the worker fails the input on it. The composition headend, groups that name no sources, local SIDs and advertisements
 are outside the scope of this section.
 
 ### Input loss and T_stale

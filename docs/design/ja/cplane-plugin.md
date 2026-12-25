@@ -616,8 +616,15 @@ instance が替わらないときより多く消すことがあります。
 
 2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
 それを挙げる group を消し、error を 1 回 log に出します。記録する path が
-`max_paths` の 4 倍を超えたときは入力を失ったものとして扱い、次の replay が
-始まるまで有効な source はありません。composition の headend、source を挙げ
+`max_paths` の 4 倍に 512 (queue と hold が保つ live の event の数) を足した数を
+超えたときは入力を失ったものとして扱い、次の replay が始まるまで有効な source は
+ありません。どの group も挙げず、plugin に渡しておらず、処理中の event も無い path
+は、どの context にも入れない event (どの grant にも合わない経路) では記録せず、
+その event を queue にも入れません。そのため、queue があふれてもこのような event で
+入力を失うことはありません。ただし、replay の開始が queue にある間と公開前の replay の間は、
+このような event もほかの event と同じく記録して queue に入れます。記録する path が上限を
+超えている間と、host が encode できた path の context を input policy が求められないときは、
+記録せずに queue に入れます (後者では worker が入力を失敗させます)。composition の headend、source を挙げ
 ない group、local SID、広告は、この節の対象外です。
 
 ### 入力の喪失と T_stale
