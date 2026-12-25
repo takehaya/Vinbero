@@ -80,9 +80,9 @@ func TestL2CircuitsCreateWarnsMixedSegmentPort(t *testing.T) {
 	}
 }
 
-// A create of an AC with a VLAN warns when the VLAN device of that VLAN on
-// the same port is a bridge port; an AC without a VLAN, another VLAN, or a
-// VLAN device on another port does not.
+// A create of an AC with a VLAN in a BD warns when the VLAN device of that
+// VLAN on the same port is a bridge port; an AC without a VLAN, another
+// VLAN, a VLAN device on another port, or an AC of BD 0 does not.
 func TestL2CircuitsCreateWarnsBridgedVlanDevice(t *testing.T) {
 	l1 := LinkID{Name: "eth1", Ifindex: 11, MAC: macA}
 	l2 := LinkID{Name: "eth2", Ifindex: 12, MAC: macB}
@@ -94,6 +94,7 @@ func TestL2CircuitsCreateWarnsBridgedVlanDevice(t *testing.T) {
 		circuitOn(l1, 0, 10, [bpf.ESILen]byte{}),
 		circuitOn(l1, 200, 10, [bpf.ESILen]byte{}),
 		circuitOn(l2, 100, 10, [bpf.ESILen]byte{}),
+		circuitOn(l1, 100, 0, [bpf.ESILen]byte{}),
 	} {
 		if err := c.Create(ckt); err != nil {
 			t.Fatal(err)
@@ -139,8 +140,8 @@ func TestL2CircuitsCheckSetupsAtStart(t *testing.T) {
 }
 
 // A VLAN device made a bridge port warns when its port and VLAN carry an
-// AC, and not for another VLAN, a link that is no VLAN device, or a failed
-// read.
+// AC in a BD, and not for another VLAN, an AC of BD 0, a link that is no
+// VLAN device, or a failed read.
 func TestL2CircuitsCheckBridgeMembers(t *testing.T) {
 	l1 := LinkID{Name: "eth1", Ifindex: 11, MAC: macA}
 	c, _, logs := observedCircuits(t, map[uint32]LinkID{11: l1}, nil)
@@ -150,15 +151,19 @@ func TestL2CircuitsCheckBridgeMembers(t *testing.T) {
 			return portVLAN{11, 100}, true, nil
 		case "eth1.200":
 			return portVLAN{11, 200}, true, nil
+		case "eth1.300":
+			return portVLAN{11, 300}, true, nil
 		case "broken":
 			return portVLAN{}, false, errors.New("injected")
 		}
 		return portVLAN{}, false, nil
 	}
-	if err := c.Create(circuitOn(l1, 100, 10, [bpf.ESILen]byte{})); err != nil {
-		t.Fatal(err)
+	for _, ckt := range []L2Circuit{circuitOn(l1, 100, 10, [bpf.ESILen]byte{}), circuitOn(l1, 300, 0, [bpf.ESILen]byte{})} {
+		if err := c.Create(ckt); err != nil {
+			t.Fatal(err)
+		}
 	}
-	c.CheckBridgeMembers("br10", []string{"eth1.200", "veth0", "broken"})
+	c.CheckBridgeMembers("br10", []string{"eth1.200", "eth1.300", "veth0", "broken"})
 	if got := warningsWith(logs, vlanWarning); len(got) != 0 {
 		t.Fatalf("warned for %v", got)
 	}

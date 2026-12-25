@@ -159,11 +159,11 @@ func (c *L2Circuits) warnBridgedVlanDevice(ac l2AC, dev bridgeVlanPort) {
 // port in ckt's BD only. The VLAN device check, for an AC with a VLAN,
 // reads the host's links. A failed read is logged and checks nothing.
 func (c *L2Circuits) checkSetup(ckt L2Circuit) {
-	if ckt.VLAN != 0 {
-		c.checkBridgedVlanDevices([]l2AC{{ifindex: ckt.Link.Ifindex, vlan: ckt.VLAN}})
-	}
 	if ckt.Entry == nil || ckt.Entry.BdId == 0 {
 		return
+	}
+	if ckt.VLAN != 0 {
+		c.checkBridgedVlanDevices([]l2AC{{ifindex: ckt.Link.Ifindex, vlan: ckt.VLAN, bd: ckt.Entry.BdId}})
 	}
 	k := l2PortKey{ckt.Entry.BdId, ckt.Link.Ifindex}
 	acs, err := headendL2ACs(c.maps, func(key bpf.HeadendL2Key, e *bpf.HeadendEntry) bool {
@@ -178,8 +178,9 @@ func (c *L2Circuits) checkSetup(ckt L2Circuit) {
 	}
 }
 
-// checkBridgedVlanDevices warns for each of acs with a VLAN whose VLAN
-// device is a bridge port.
+// checkBridgedVlanDevices warns for each of acs in a BD with a VLAN whose
+// VLAN device is a bridge port. A circuit of BD 0 sends what it decaps to
+// its port, past any bridge, and is left out.
 func (c *L2Circuits) checkBridgedVlanDevices(acs []l2AC) {
 	ports, err := c.bridgeVlanPorts()
 	if err != nil {
@@ -187,7 +188,7 @@ func (c *L2Circuits) checkBridgedVlanDevices(acs []l2AC) {
 		return
 	}
 	for _, ac := range acs {
-		if dev, ok := ports[portVLAN{ac.ifindex, ac.vlan}]; ok && ac.vlan != 0 {
+		if dev, ok := ports[portVLAN{ac.ifindex, ac.vlan}]; ok && ac.vlan != 0 && ac.bd != 0 {
 			c.warnBridgedVlanDevice(ac, dev)
 		}
 	}
@@ -222,7 +223,7 @@ func (c *L2Circuits) CheckSetups() {
 }
 
 // CheckBridgeMembers warns for each of members, just made ports of bridge,
-// that is the VLAN device of a port and VLAN that carry an AC. It reads
+// that is the VLAN device of a port and VLAN that carry an AC in a BD. It reads
 // each member and looks its AC up by key, whatever the number of ACs.
 func (c *L2Circuits) CheckBridgeMembers(bridge string, members []string) {
 	for _, name := range members {
@@ -234,10 +235,14 @@ func (c *L2Circuits) CheckBridgeMembers(bridge string, members []string) {
 		if !found {
 			continue
 		}
-		if _, err := c.maps.GetHeadendL2(dev.ifindex, dev.vlan); err != nil {
+		entry, err := c.maps.GetHeadendL2(dev.ifindex, dev.vlan)
+		if err != nil {
 			if !errors.Is(err, ebpf.ErrKeyNotExist) {
 				c.logger.Warn("bridge VLAN port check skipped", zap.String("interface", name), zap.Error(err))
 			}
+			continue
+		}
+		if entry == nil || entry.BdId == 0 {
 			continue
 		}
 		c.warnBridgedVlanDevice(l2AC{ifindex: dev.ifindex, vlan: dev.vlan}, bridgeVlanPort{name: name, bridge: bridge})
