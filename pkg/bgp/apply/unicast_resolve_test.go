@@ -1,0 +1,244 @@
+package apply
+
+import (
+	"net"
+	"net/netip"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
+
+	"github.com/takehaya/vinbero/pkg/fib"
+	"github.com/takehaya/vinbero/pkg/netlinkwatch"
+)
+
+// fakeResolver stands for the MainTable: the gateways each next hop resolves
+// to, none when it is the gateway itself.
+type fakeResolver struct {
+	mu  sync.Mutex
+	via map[netip.Addr][]fib.NextHop
+}
+
+func (r *fakeResolver) resolve(nh netip.Addr) []fib.NextHop {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.via[nh])
+}
+
+func (r *fakeResolver) set(nh netip.Addr, via ...fib.NextHop) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(via) == 0 {
+		delete(r.via, nh)
+		return
+	}
+	r.via[nh] = via
+}
+
+var (
+	loopback = netip.MustParseAddr("fd00:ff::1") // a peer's loopback behind a router
+	behind   = netip.MustParsePrefix("fd00:ff::/64")
+	router1  = fib.NextHop{Gw: netip.MustParseAddr("fe80::1"), Ifindex: 7}
+	router2  = fib.NextHop{Gw: netip.MustParseAddr("fe80::2"), Ifindex: 8}
+)
+
+func resolvingApplier(t *testing.T) (*Applier, *refusingFib, *fakeResolver) {
+	t.Helper()
+	kf := newRefusingFib()
+	kf.refuse[loopback] = true // not directly connected
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	r := &fakeResolver{via: map[netip.Addr][]fib.NextHop{}}
+	a.setNextHopResolver(r.resolve)
+	return a, kf, r
+}
+
+func wantRoute(t *testing.T, kf *refusingFib, p netip.Prefix, want ...fib.NextHop) {
+	t.Helper()
+	kf.mu.Lock()
+	defer kf.mu.Unlock()
+	r, ok := kf.routes[p]
+	if !ok || !slices.Equal(r.NextHops, want) {
+		t.Fatalf("kernel route of %s present %v over %+v, want over %+v", p, ok, r.NextHops, want)
+	}
+}
+
+// A next hop the main table reaches over a router is resolved to the router,
+// on its interface, and the route follows the route it resolves over: it
+// moves when that route does, and only then; when the next hop does not
+// resolve any more, the route written stays and the prefix is pending until it
+// resolves again. A next hop in a connected network is the gateway as before.
+func TestUnicastNextHopResolved(t *testing.T) {
+	a, kf, r := resolvingApplier(t)
+	requests := countRetryRequests(a)
+	r.set(loopback, router1)
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	wantRoute(t, kf, sharedPrefix, router1)
+
+	connected := netip.MustParsePrefix("2001:db8:a::/64")
+	a.Apply(unicastFrom(fromA, connected, hopA))
+	wantRoute(t, kf, connected, fib.NextHop{Gw: hopA})
+
+	change := func(networks []string, writes int) {
+		t.Helper()
+		var c netlinkwatch.MainRouteChanges
+		for _, n := range networks {
+			c.Changed = append(c.Changed, netip.MustParsePrefix(n))
+		}
+		before := kf.writes
+		if err := a.kernelRoutesChanged(c); err != nil {
+			t.Fatalf("kernelRoutesChanged = %v", err)
+		}
+		if n := kf.writes - before; n != writes {
+			t.Errorf("writes after a change of %v = %d, want %d", networks, n, writes)
+		}
+	}
+	change([]string{behind.String(), "fd00:1::/64"}, 0) // resolves as before
+
+	r.set(loopback, router2, router1)
+	change([]string{"fd00:fe::/64"}, 0) // not where the next hop is
+	change([]string{behind.String()}, 1)
+	wantRoute(t, kf, sharedPrefix, router2, router1)
+
+	r.set(loopback)
+	change([]string{"fd00::/16"}, 1)
+	wantRoute(t, kf, sharedPrefix, router2, router1)
+	if pending, _ := unicastState(a, sharedPrefix); !pending || requests.Load() != 1 {
+		t.Errorf("pending %v with %d retry requests, want pending and one request", pending, requests.Load())
+	}
+
+	r.set(loopback, router1)
+	change([]string{"fd00:ff::1/128"}, 1)
+	wantRoute(t, kf, sharedPrefix, router1)
+	if pending, _ := unicastState(a, sharedPrefix); pending {
+		t.Error("still pending once the next hop resolves")
+	}
+}
+
+// A change of the routes behind one next hop writes the prefixes over that
+// next hop, however many prefixes go over others.
+func TestUnicastResolveChangeReachesItsPrefixesOnly(t *testing.T) {
+	a, kf, r := resolvingApplier(t)
+	r.set(loopback, router1)
+	for i := range 500 {
+		a.Apply(unicastFrom(fromA, netip.PrefixFrom(netip.AddrFrom16([16]byte{0x20, 0x01, 0x0d, 0xb8, 0xa, byte(i >> 8), byte(i)}), 64), hopA))
+	}
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	other := netip.MustParsePrefix("2001:db8:b::/64")
+	a.Apply(unicastFrom(fromB, other, loopback))
+	a.Apply(unicastFrom(fromA, other, hopA)) // preferred: the route goes over hopA
+
+	r.set(loopback, router2)
+	var written []netip.Prefix
+	before := kf.writes
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Changed: []netip.Prefix{behind}}); err != nil {
+		t.Fatal(err)
+	}
+	for p, rt := range kf.routes {
+		if slices.Equal(rt.NextHops, []fib.NextHop{router2}) {
+			written = append(written, p)
+		}
+	}
+	if n := kf.writes - before; n != 1 || !slices.Equal(written, []netip.Prefix{sharedPrefix}) {
+		t.Errorf("%d writes, routes over the new gateway %v; want one, of %s", n, written, sharedPrefix)
+	}
+	a.Apply(unicastWithdrawFrom(fromA, other))
+	wantRoute(t, kf, other, router2)
+
+	// Forgotten paths leave the index.
+	a.Apply(unicastWithdrawFrom(fromB, other))
+	a.Apply(unicastWithdrawFrom(fromA, sharedPrefix))
+	a.unicast.mu.Lock()
+	_, indexed := a.unicast.byHop.prefixes[loopback]
+	a.unicast.mu.Unlock()
+	if indexed {
+		t.Error("the next hop is still indexed after its last path went")
+	}
+}
+
+// A route held over the gateways its next hop resolved to counts as held
+// only while the kernel holds it over each of them.
+func TestUnicastResolvedRouteRestored(t *testing.T) {
+	a, kf, r := resolvingApplier(t)
+	r.set(loopback, router1, router2)
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	connected := netlinkwatch.MainRouteChanges{Connected: []netip.Prefix{behind}}
+	before := kf.writes
+	if err := a.kernelRoutesChanged(connected); err != nil || kf.writes != before {
+		t.Fatalf("kernelRoutesChanged = %v with %d writes, want none: the kernel holds the route", err, kf.writes-before)
+	}
+	kf.mu.Lock()
+	kf.routes[sharedPrefix] = fib.Route{Prefix: sharedPrefix, NextHops: []fib.NextHop{router1}}
+	kf.mu.Unlock()
+	if err := a.kernelRoutesChanged(connected); err != nil {
+		t.Fatal(err)
+	}
+	wantRoute(t, kf, sharedPrefix, router1, router2)
+}
+
+// Against the kernel: a next hop behind a router, which the kernel refuses as
+// a gateway, is installed over the router, also for the route to the next hop
+// itself, which never resolves over its own route; it moves with the route
+// it resolves over. A next hop in a connected network is the gateway.
+func TestUnicastNextHopBehindRouter_Kernel(t *testing.T) {
+	dev := inTestNetns(t)
+	connect(t, dev)
+	router := net.ParseIP("fd00:1::2")
+	igp := &netlink.Route{LinkIndex: dev.Attrs().Index, Dst: mustNet(t, "fd00:ff::/48"), Gw: router, Protocol: unix.RTPROT_STATIC, Priority: 20}
+	if err := netlink.RouteAdd(igp); err != nil {
+		t.Fatal(err)
+	}
+	a := newUnicastApplier(t, fib.NewKernelInjector(), false, zap.NewNop())
+	stop, err := a.WatchKernelRoutes(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	self := netip.PrefixFrom(loopback, 128)
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	a.Apply(unicastFrom(fromA, self, loopback))
+	a.Apply(unicastFrom(fromA, netip.MustParsePrefix("2001:db8:a::/64"), hopA))
+	waitGateways(t, sharedPrefix, "fd00:1::2")
+	waitGateways(t, self, "fd00:1::2")
+	waitGateways(t, netip.MustParsePrefix("2001:db8:a::/64"), hopA.String())
+
+	igp.Gw = net.ParseIP("fd00:1::3")
+	if err := netlink.RouteReplace(igp); err != nil {
+		t.Fatal(err)
+	}
+	waitGateways(t, sharedPrefix, "fd00:1::3")
+	waitGateways(t, self, "fd00:1::3")
+}
+
+func mustNet(t *testing.T, s string) *net.IPNet {
+	t.Helper()
+	_, n, err := net.ParseCIDR(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// waitGateways waits until the kernel holds Vinbero's route to p over the
+// gateway gw.
+func waitGateways(t *testing.T, p netip.Prefix, gw string) {
+	t.Helper()
+	want := netip.MustParseAddr(gw)
+	var got []fib.Route
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		routes, err := fib.NewKernelInjector().List()
+		if err != nil {
+			continue
+		}
+		got = routes
+		for _, r := range routes {
+			if r.Prefix == p && len(r.NextHops) == 1 && r.NextHops[0].Gw == want {
+				return
+			}
+		}
+	}
+	t.Fatalf("kernel routes %+v, want %s over %s", got, p, gw)
+}

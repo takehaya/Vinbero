@@ -4,31 +4,55 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"github.com/takehaya/vinbero/pkg/fib"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 )
 
 // WatchKernelRoutes writes unicast routes again when the kernel's main table
 // changes under them, until stop is called. BGP does not send a route again
 // because the kernel dropped it, which it does when the route's interface goes
-// down. Call it before routes arrive.
+// down. It also keeps the copy of the main table that next hops are resolved
+// over (buildUnicastRoute), and moves a route when the route its next hop
+// resolves over changes. Call it before routes arrive.
 func (a *Applier) WatchKernelRoutes(ctx context.Context) (stop func(), err error) {
-	return netlinkwatch.WatchMainRoutes(ctx, a.logger, a.kernelRoutesChanged)
+	table := netlinkwatch.NewMainTable()
+	a.setNextHopResolver(table.Resolve)
+	stopWatch, err := netlinkwatch.WatchMainRoutes(ctx, a.logger, table, a.kernelRoutesChanged)
+	if err != nil {
+		a.setNextHopResolver(nil)
+		return nil, err
+	}
+	return func() {
+		stopWatch()
+		a.setNextHopResolver(nil)
+	}, nil
+}
+
+func (a *Applier) setNextHopResolver(resolve func(netip.Addr) []fib.NextHop) {
+	a.unicast.mu.Lock()
+	defer a.unicast.mu.Unlock()
+	a.unicast.resolve = resolve
 }
 
 // kernelRoutesChanged writes the routes that c says are gone, and those that c
-// may have made possible or have hidden the loss of (unicastAffected). Of the
-// latter it writes a pending prefix again, and leaves alone any other whose
-// route the kernel still holds, so a change that is reported again, as after a
-// lost subscription, causes no write for those. When the kernel's routes cannot
-// be listed it returns the error, and writes only where c connected a network:
-// pending prefixes, and those that can move to a path they prefer. The other
-// pending prefixes have their own retries.
+// may have made possible, moved or have hidden the loss of (unicastAffected).
+// Of the latter it writes a pending prefix again, and a prefix whose next hop
+// resolves to other gateways now, and leaves alone any other whose route the
+// kernel still holds, so a change that is reported again, as after a lost
+// subscription, causes no write for those. The kernel's routes are listed only
+// when c connected a network or missed changes, which is when a route may be
+// gone without a report. When they cannot be listed it returns the error, and
+// after missed changes writes only behind the networks c names: pending
+// prefixes, those that can move to a path they prefer, and those whose next
+// hop resolves to other gateways. The other pending prefixes have their own
+// retries.
 //
 // One log line sums up the outcome, since one interface can carry many
 // prefixes; a prefix that is gone and whose network is connected again can be
@@ -52,9 +76,11 @@ func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
 	var listErr error
 	if prefixes := a.unicastAffected(c); len(prefixes) > 0 {
 		var held map[kernelRoute]struct{}
-		held, listErr = a.heldUnicast()
+		if c.Missed || len(c.Connected) > 0 {
+			held, listErr = a.heldUnicast()
+		}
 		if listErr != nil && c.Missed {
-			prefixes = a.unicastAffected(netlinkwatch.MainRouteChanges{Connected: c.Connected})
+			prefixes = a.unicastAffected(netlinkwatch.MainRouteChanges{Connected: c.Connected, Changed: c.Changed})
 		}
 		for _, p := range prefixes {
 			wrote, err := a.restoreUnicast(p, held)
@@ -72,8 +98,9 @@ func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
 }
 
 // heldUnicast are the routes the kernel holds, by each next hop. Both the
-// specific (prefix, gw, ifindex) tuple (for zoned link-local next hops) and
-// the wildcard ifindex=0 tuple (for global next hops) are indexed.
+// specific (prefix, gw, ifindex) tuple (for zoned link-local next hops and
+// resolved gateways) and the wildcard ifindex=0 tuple (for global next hops)
+// are indexed.
 func (a *Applier) heldUnicast() (map[kernelRoute]struct{}, error) {
 	routes, err := a.fib.List()
 	if err != nil {
@@ -96,10 +123,19 @@ type kernelRoute struct {
 	ifindex int
 }
 
-func (a *Applier) isHeldUnicast(held map[kernelRoute]struct{}, p netip.Prefix, nh netip.Addr) bool {
+// isHeldUnicast reports whether the kernel holds p's route r: over each of
+// the gateways r was resolved to, on their interfaces, or over r's next hop.
+func (a *Applier) isHeldUnicast(held map[kernelRoute]struct{}, p netip.Prefix, r unicastRoute) bool {
 	if held == nil {
 		return true
 	}
+	if len(r.via) > 0 {
+		return !slices.ContainsFunc(r.via, func(nh fib.NextHop) bool {
+			_, ok := held[kernelRoute{p, nh.Gw, nh.Ifindex}]
+			return !ok
+		})
+	}
+	nh := r.hop
 	if zone := nh.Zone(); zone != "" {
 		resolve := a.resolveIface
 		if resolve == nil {
@@ -116,42 +152,39 @@ func (a *Applier) isHeldUnicast(held map[kernelRoute]struct{}, p netip.Prefix, n
 	return ok
 }
 
-// unicastAffected are the prefixes with a path whose next hop c connected, and
+// unicastAffected are the prefixes with a path whose next hop is in a network
+// c connected or changed the routes of, found through the next hop index, and
 // every prefix with a path when c missed changes.
 func (a *Applier) unicastAffected(c netlinkwatch.MainRouteChanges) []netip.Prefix {
-	if len(c.Connected) == 0 && !c.Missed {
-		return nil
-	}
-	connected := func(nh netip.Addr) bool {
-		bare := nh.WithZone("")
-		return slices.ContainsFunc(c.Connected, func(n netip.Prefix) bool { return n.Contains(bare) })
-	}
 	u := a.unicast
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	hops := make(map[netip.Addr]bool) // many prefixes share few next hops
+	if c.Missed {
+		return slices.Collect(maps.Keys(u.paths))
+	}
+	seen := make(map[netip.Prefix]struct{})
 	var prefixes []netip.Prefix
-	for p, paths := range u.paths {
-		for _, up := range paths {
-			nh := up.nextHop
-			yes, known := hops[nh]
-			if !known {
-				yes = c.Missed || connected(nh)
-				hops[nh] = yes
-			}
-			if yes {
+	add := func(nh netip.Addr) {
+		for p := range u.byHop.prefixes[nh] {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
 				prefixes = append(prefixes, p)
-				break
 			}
+		}
+	}
+	for _, networks := range [2][]netip.Prefix{c.Connected, c.Changed} {
+		for _, n := range networks {
+			u.byHop.within(n, add)
 		}
 	}
 	return prefixes
 }
 
-// restoreUnicast writes p's route if it is missing or pending, or moves it to a
-// more preferred path the kernel takes now, and reports whether it wrote one.
-// held is nil when what the kernel holds is not known; the route last written
-// then counts as held.
+// restoreUnicast writes p's route if it is missing or pending, or if its next
+// hop resolves to other gateways now, or moves it to a more preferred path
+// the kernel takes now, and reports whether it wrote one. held is nil when
+// what the kernel holds is not known; the route last written then counts as
+// held.
 func (a *Applier) restoreUnicast(p netip.Prefix, held map[kernelRoute]struct{}) (wrote bool, err error) {
 	u := a.unicast
 	u.mu.Lock()
@@ -159,10 +192,10 @@ func (a *Applier) restoreUnicast(p netip.Prefix, held map[kernelRoute]struct{}) 
 	if len(u.paths[p]) == 0 {
 		return false, nil // withdrawn since the caller listed p
 	}
-	nh, installed := u.installed[p]
+	r, installed := u.installed[p]
 	_, pending := u.pending[p]
-	if installed && !pending && a.isHeldUnicast(held, p, nh) {
-		return a.moveToPreferredLocked(p, nh)
+	if installed && !pending && a.isHeldUnicast(held, p, r) && slices.Equal(r.via, u.resolved(r.hop)) {
+		return a.moveToPreferredLocked(p, r.hop)
 	}
 	err = a.writeUnicastLocked(p)
 	return err == nil, err
@@ -178,7 +211,7 @@ func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, er
 		if hop == nh {
 			break
 		}
-		r, err := a.buildUnicastRoute(p, hop)
+		r, via, err := a.buildUnicastRoute(p, hop)
 		if err != nil {
 			refused = append(refused, fmt.Errorf("next hop %s: %w", hop, err))
 			continue
@@ -186,7 +219,7 @@ func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, er
 		err = a.fib.Add(r)
 		switch {
 		case err == nil:
-			a.unicastInstalledLocked(p, hop, refused)
+			a.unicastInstalledLocked(p, unicastRoute{hop: hop, via: via}, refused)
 			return true, nil
 		case gatewayRefused(err):
 			refused = append(refused, fmt.Errorf("next hop %s: %w", hop, err))
