@@ -45,11 +45,15 @@ func boundStatusResults(raw []byte, limit int) ([]byte, int, error) {
 // boundStatus is the status the worker decodes: raw with at most one
 // result per event of the batch and one for the batch as a whole, such as
 // the INPUT_INCOMPLETE the SDK's resolver adds when its work budget runs
-// out. A malformed status is returned as it is, for the decoder to refuse.
+// out. A malformed status is not decoded at all, as the decoder would
+// refuse it only after it had allocated everything before the fault: it is
+// ignored like any status the decoder refuses.
 func (w *worker) boundStatus(raw []byte, events int) []byte {
 	bounded, dropped, err := boundStatusResults(raw, events+1)
 	if err != nil {
-		return raw
+		w.statusLog.Warn(w.logger, "plugin returned an undecodable status", err.Error(),
+			zap.String("plugin", w.name))
+		return nil
 	}
 	if dropped > 0 {
 		w.statusLog.WarnAs(w.logger, "plugin returned more results than it was given events",

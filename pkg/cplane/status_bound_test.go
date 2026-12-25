@@ -64,6 +64,31 @@ func TestWorkerDecodesNoMoreResultsThanEvents(t *testing.T) {
 	}
 }
 
+// A malformed status is ignored without being decoded: the decoder would
+// allocate every result before the fault at its end.
+func TestAMalformedStatusIsNotDecoded(t *testing.T) {
+	raw, err := proto.Marshal(manyResults(1000, v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw = append(raw, 0x0a)
+	got := make(chan int, 1)
+	w := &worker{name: "p", logger: zap.NewNop(),
+		handler:  func(context.Context, []byte) ([]byte, error) { return raw, nil },
+		onStatus: func(st *v1.PluginEventStatus) { got <- len(st.GetResults()) }}
+	if !w.deliver(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{Sequence: 1}}}) {
+		t.Fatal("a handled batch with a malformed status counted as a failure")
+	}
+	if n := <-got; n != 0 {
+		t.Fatalf("the manager was given %d results of a malformed status", n)
+	}
+	w.onStatus = func(*v1.PluginEventStatus) {}
+	batch := &v1.PluginEventBatch{Events: []*v1.PluginEvent{{Sequence: 1}}}
+	if allocs := testing.AllocsPerRun(5, func() { w.deliver(batch) }); allocs > 100 {
+		t.Fatalf("a malformed status of 1000 results allocated %v times", allocs)
+	}
+}
+
 // Quarantined events of a batch are counted and said in one line.
 func TestQuarantinedEventsOfABatchAreOneLine(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
