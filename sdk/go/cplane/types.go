@@ -175,7 +175,9 @@ const (
 type EventResult struct {
 	Sequence    uint64
 	Disposition Disposition
-	Reason      string
+	// Reason is a note for the daemon's log. EncodeResults sends it as
+	// valid UTF-8.
+	Reason string
 }
 
 type Kind uint32

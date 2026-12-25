@@ -445,12 +445,16 @@ owner と lease が扱うのは同じ key の奪い合いだけです。他人�
 
 input policy を持つ plugin は、headend を group 単位でも宣言できます
 (`PLUGIN_APPLY_KIND_GROUPS`)。group は plugin が key を付けた headend の集合で、
-key は経路の key や prefix など plugin が選びます。1 つの transaction で名前を
+key は prefix など plugin が選ぶ UTF-8 の文字列です。IP、VPN、opaque の family の
+経路の key は byte 列 (VPN の family では RD から始まる) なので、RD と prefix や
+16 進の文字列にしてから使います。1 つの transaction で名前を
 挙げるのは変わった group だけで、各 group について中身の全体
 (`PluginGroupReplace`) を書きます。host はその group が前に持っていた entry
 との差分だけを reconciler に渡し、名前の無い group には触りません。headend が
 空の group は消えます。空の key は composition の headend の group なので使え
-ません。1 つの transaction で同じ key を 2 回書くと拒否します。
+ません。NUL で始まる key は host が使うので拒否します。1 つの transaction で同じ
+key を 2 回書くと拒否します。UTF-8 でない文字列を含む group は chunk ごと復号
+できず、宣言の全体が失敗するので、SDK は送る前にその group を拒否します。
 
 group には input context と source を書きます。entry は composition の entry と
 同じく、その context について capability、scope、encode、VRF を検査します。
