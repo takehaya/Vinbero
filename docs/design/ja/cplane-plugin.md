@@ -866,7 +866,7 @@ stdout も filesystem も無いので log が無いと plugin 作者に調査手
 `log` は 1 行 4096 byte までで、1 秒に 64 行を超える分は捨て、捨てた数を次の秒に 1 行で出します。
 `apply_begin`、`apply_put`、`apply_commit` を host が拒否したときの warning も、種類ごとに
 最初の 1 回と error が変わったときに出し、同じ error が続く間は数えて 1 分に 1 回だけ
-その数 (`repeated`) とともに出します。error が変わった行には、その前の error のうち出さなかった数 (`unlogged_before`) を付けます。数字 (transaction の番号や件数) だけが違う error は同じ error とみなします。error が変わったときの行は `log` と同じ上限に数え、
+その数 (`repeated`) とともに出します。error が変わった行には、前の行の後に出さなかった失敗の数 (`unlogged_before`) を付けます。数字 (transaction の番号や件数) だけが違う error は同じ error とみなします。error が変わったときの行は `log` と同じ上限に数え、
 plugin が決めた文字列を引用するときは 512 byte で切ります。
 
 daemon では `on_tick` と `now_monotonic` が起動時からの同じ clock を共有し、

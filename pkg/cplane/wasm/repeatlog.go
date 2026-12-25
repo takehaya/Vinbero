@@ -67,8 +67,9 @@ func (r *RepeatLog) WarnAs(logger *zap.Logger, what, key, msg string, fields ...
 	fields = append(fields, zap.String(key, msg))
 	switch {
 	case unlogged > 0 && changed:
-		// Not this failure's count: the failures before it, of an earlier
-		// message, that were not logged.
+		// Not this message's repeats: the failures of this kind not
+		// logged since the previous line, of the message that line had
+		// or of changed ones the budget left out.
 		fields = append(fields, zap.Int("unlogged_before", unlogged))
 	case unlogged > 0:
 		fields = append(fields, zap.Int("repeated", unlogged))
