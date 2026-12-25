@@ -323,38 +323,39 @@ func TestApplier_EVPNDFOperatorSetKeepsItOverAnElectionMeanwhile(t *testing.T) {
 	}
 }
 
-// Two es df-set of one segment at once: the first one's elections, its
-// own follow-up included, are not the second one's, so the second's DF is
-// not elected over at once.
-func TestApplier_EVPNDFOverlappingOperatorWritesKeepTheirOwnElections(t *testing.T) {
+// The operator's writes run one at a time: a second write that begins while
+// the first is in flight does not take over its record of the elections
+// meanwhile, so when the first fails it still elects again for the RT4 that
+// came during it.
+func TestApplier_EVPNDFOperatorWritesRunOneAtATime(t *testing.T) {
 	a, fh := evpnApplier(t)
 	seedLocalEsi(fh, testESI, "fd00:1:1::")
-	book := &fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{}}
-	a.SetESBook(book)
-	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
-	aDone, bDone := make(chan struct{}), make(chan error)
-	y := netip.MustParseAddr("fd00:2:2::").As16()
-	if err := a.WriteOperatorDF(testESI, func() error { // es df-set fd00:9:9::
-		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:2:2::")})
+	a.SetESBook(&fakeDFBook{fh: fh})
+	a.ReelectDF(testESI)
+	prev := *fh.esis[testESI]
+	other := [bpf.ESILen]byte{0x01, 9}
+	firstDone, secondDone := make(chan struct{}), make(chan error)
+	err := a.WriteOperatorES(testESI, func() error {
 		go func() {
-			bDone <- a.WriteOperatorDF(testESI, func() error { // es df-set fd00:2:2::
-				<-aDone // its save waits for the first one's
-				book.operator[testESI] = y
-				_, err := fh.SetEsiDfPe(testESI, y)
-				return err
+			secondDone <- a.WriteOperatorES(other, func() error {
+				<-firstDone // its save waits for the first one's
+				return nil
 			})
 		}()
 		time.Sleep(50 * time.Millisecond) // the second one begins meanwhile
-		return nil
-	}); err != nil {
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:0:1::")})
+		fh.esis[testESI] = &prev // the save failed: the entry goes back
+		return errors.New("the state file is not written")
+	})
+	close(firstDone)
+	if err == nil {
+		t.Fatal("the failed write's error is lost")
+	}
+	if err := <-secondDone; err != nil {
 		t.Fatal(err)
 	}
-	close(aDone)
-	if err := <-bDone; err != nil {
-		t.Fatal(err)
-	}
-	if got := dfAddr(fh, testESI); got != "fd00:2:2::" {
-		t.Errorf("DF = %s after the second df-set, want its fd00:2:2:: until the next RT4", got)
+	if got := dfAddr(fh, testESI); got != "fd00:0:1::" {
+		t.Errorf("DF = %s after the failed write, want fd00:0:1:: elected from the RT4", got)
 	}
 }
 

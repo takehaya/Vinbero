@@ -278,7 +278,8 @@ type evpnTable struct {
 	// then the DF the operator gave stays (see electDF). Guarded by esMu.
 	esElected map[[bpf.ESILen]byte]struct{}
 	// esOpMu makes the operator's writes (operatorWrite) one at a time,
-	// each with its follow-up election. Election never takes it.
+	// each with the election it runs again after it, so that esWriting is
+	// the one write in flight. Election never takes it.
 	esOpMu sync.Mutex
 	// esWriting is the operator's write in flight, nil when there is none.
 	// Guarded by esMu.
