@@ -314,6 +314,12 @@ func (s *BgpRouteServer) HasMupRoute(key mupLocalKey) bool {
 	return false
 }
 
+// hasMUPRouteAnywhere reports whether this service or MupService holds a
+// route under key, restored or not.
+func (s *BgpRouteServer) hasMUPRouteAnywhere(key mupLocalKey) bool {
+	return s.HasMupRoute(key) || (s.mupConflictCheck != nil && s.mupConflictCheck(key))
+}
+
 func (s *BgpRouteServer) HasSrPolicy(key bgp.SRPolicyKey) bool {
 	s.persist.mu.RLock()
 	defer s.persist.mu.RUnlock()

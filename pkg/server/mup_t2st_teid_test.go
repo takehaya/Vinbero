@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -62,5 +63,73 @@ func TestMupServer_RestoreCollapsesT2STTEIDsPastPrefix(t *testing.T) {
 	}
 	if listed := mupListRoutes(t, s); len(listed) != 1 {
 		t.Errorf("MupList = %v, want one row", listed)
+	}
+}
+
+// A delete or a withdraw of a T2ST under another teid_len than the route's
+// matches no route and removes nothing, so it is an error that names the
+// route's teid_len, not a success. A T2ST nobody created is still deleted
+// without error. The TEID is the route's as MupList shows it.
+func TestMupT2STDeleteUnderAnotherTEIDLenIsAnError(t *testing.T) {
+	ctx := context.Background()
+	t2st := func(teidLen uint32) *v1.BgpMupRoute {
+		return &v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "192.0.2.1", Teid: 0x12345600, TeidLen: teidLen, SegmentId2: 65000, SegmentId4: 1, NextHop: mupTestNH}
+	}
+	adv := &fakeMUPController{}
+	s := NewMupServer(adv, mupTestNH, 0, nil, nil)
+	mupCreate(t, s, t2st(24))
+	resp, err := s.MupDelete(ctx, connect.NewRequest(&v1.MupDeleteRequest{Routes: []*v1.BgpMupRoute{t2st(0), t2st(16)}}))
+	if err != nil || len(resp.Msg.Errors) != 2 || !strings.Contains(resp.Msg.Errors[0].Reason, "teid_len 24") {
+		t.Fatalf("MupDelete under teid_len 0 and 16: %v %v, want two errors naming teid_len 24", err, resp.Msg.GetErrors())
+	}
+	if got := mupListRoutes(t, s); len(got) != 1 {
+		t.Fatalf("MupList = %v, want the route still there", got)
+	}
+	other := t2st(24)
+	other.Endpoint = "192.0.2.2"
+	if resp, err := s.MupDelete(ctx, connect.NewRequest(&v1.MupDeleteRequest{Routes: []*v1.BgpMupRoute{other, t2st(24)}})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("MupDelete of a route nobody created and of the route: %v %v", err, resp.Msg.GetErrors())
+	}
+	if got := mupListRoutes(t, s); len(got) != 0 {
+		t.Errorf("MupList = %v, want none", got)
+	}
+
+	badv := &fakeMUPController{}
+	bs := NewBgpRouteServer(&fakeAdvertiser{}, nil, nil, badv, nil, nil)
+	if r, err := bs.BgpAdvertiseMup(ctx, connect.NewRequest(&v1.BgpAdvertiseMupRequest{Routes: []*v1.BgpMupRoute{t2st(24)}})); err != nil || len(r.Msg.Errors) != 0 {
+		t.Fatalf("BgpAdvertiseMup: %v %v", err, r.Msg.GetErrors())
+	}
+	wd, err := bs.BgpWithdrawMup(ctx, connect.NewRequest(&v1.BgpWithdrawMupRequest{Routes: []*v1.BgpMupRoute{t2st(32)}}))
+	if err != nil || len(wd.Msg.Errors) != 1 || len(wd.Msg.Withdrawn) != 0 || len(badv.wdT2ST) != 0 {
+		t.Errorf("BgpWithdrawMup under teid_len 32: %v errors %v withdrawn %v, want one error and nothing withdrawn", err, wd.Msg.GetErrors(), badv.wdT2ST)
+	}
+
+	// The route of the other service is found too: MupDelete under the
+	// wrong teid_len of a route BgpAdvertiseMup advertised removes nothing.
+	s.SetConflictCheck(bs.HasMupRoute)
+	if resp, err := s.MupDelete(ctx, connect.NewRequest(&v1.MupDeleteRequest{Routes: []*v1.BgpMupRoute{t2st(32)}})); err != nil || len(resp.Msg.Errors) != 1 {
+		t.Errorf("MupDelete under teid_len 32 of BgpRouteService's route: %v %v, want one error", err, resp.Msg.GetErrors())
+	}
+}
+
+// A T2ST whose TEID prefix is shorter and covers another's TEID is another
+// route, not the same route under a mistyped teid_len: deleting the longer
+// one again once it is gone, or a TEID never created under a teid_len 0
+// route, still succeeds.
+func TestMupT2STDeleteAgainBesideACoveringRouteSucceeds(t *testing.T) {
+	ctx := context.Background()
+	t2st := func(teid, teidLen uint32) *v1.BgpMupRoute {
+		return &v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "192.0.2.1", Teid: teid, TeidLen: teidLen, SegmentId2: 65000, SegmentId4: 1, NextHop: mupTestNH}
+	}
+	s := NewMupServer(&fakeMUPController{}, mupTestNH, 0, nil, nil)
+	mupCreate(t, s, t2st(0x12340000, 16), t2st(0x12345600, 24), t2st(0, 0))
+	for range 2 {
+		resp, err := s.MupDelete(ctx, connect.NewRequest(&v1.MupDeleteRequest{Routes: []*v1.BgpMupRoute{t2st(0x12345600, 24), t2st(0x9abcdef0, 32)}}))
+		if err != nil || len(resp.Msg.Errors) != 0 {
+			t.Fatalf("MupDelete: %v %v, want no error", err, resp.Msg.GetErrors())
+		}
+	}
+	if got := mupListRoutes(t, s); len(got) != 2 {
+		t.Errorf("MupList = %v, want the /16 and the /0 routes", got)
 	}
 }

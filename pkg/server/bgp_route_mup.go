@@ -300,6 +300,11 @@ func (s *BgpRouteServer) withdrawOneMup(ctx context.Context, r *v1.BgpMupRoute) 
 	if err != nil {
 		return err
 	}
+	if !hadPrev && len(prevUn) == len(s.persist.unrestored.Mup) {
+		if err := t2stOtherTEIDLen(r, mr, s.hasMUPRouteAnywhere); err != nil {
+			return err
+		}
+	}
 	if err := withdrawMUPRoute(ctx, s.mup, mr); err != nil {
 		if hadPrev || len(prevUn) != len(s.persist.unrestored.Mup) {
 			if rbErr := persistBgpReinsert(s.persist, s.persist.mup, key, prev, hadPrev, &s.persist.unrestored.Mup, prevUn); rbErr != nil {
