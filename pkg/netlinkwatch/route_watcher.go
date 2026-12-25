@@ -125,8 +125,9 @@ type RouteWatcher struct {
 }
 
 // removedRoutes are the prefixes of one table whose route an RTM_DELROUTE
-// or a replacement removed, and the links of those routes, waiting for
-// recheckRemoved to read the table.
+// or a replacement removed, and the links of those routes (of the route
+// that replaced it, for a replacement: the kernel names no other), waiting
+// for recheckRemoved to read the table.
 type removedRoutes struct {
 	reg      tableReg
 	prefixes map[netip.Prefix]struct{}
@@ -617,12 +618,13 @@ func (w *RouteWatcher) prune(p pendingPrune) error {
 // prefixes, and delivers as removed only the prefixes delivered as added
 // for which the table holds no redistributed route any more. Another route
 // of the prefix (a second metric, a remaining next hop of an IPv6 multipath
-// route) keeps it: the kernel forwards on it,
-// and it sends no event that would add the prefix again. The kernel sends
-// an IPv4 RTM_DELROUTE before it takes the route out of the table, which a
-// dump can read without waiting for it, so a prefix the listing keeps may be
-// kept by the removed route itself: the links of the removed routes are
-// pruned again a settle delay later (pruneLater). A table whose listing
+// route) keeps it: the kernel forwards on it, and it sends no event that
+// would add the prefix again. The kernel sends an IPv4 RTM_DELROUTE before
+// it takes the route out of the table, which a dump can read without
+// waiting for it, so a prefix the listing keeps may be kept by the removed
+// route itself: the links of the removed routes are pruned again a settle
+// delay later (pruneLater). A replacement is notified once the replaced
+// route is gone, and its links are those of the route that replaced it. A table whose listing
 // fails keeps its prefixes, and the error is returned so a resync, which
 // removes those whose route is gone, follows.
 func (w *RouteWatcher) recheckRemoved() error {
