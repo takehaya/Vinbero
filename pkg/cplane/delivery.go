@@ -563,6 +563,23 @@ func (w *worker) caughtUp() bool {
 	return w.submitted == w.processed
 }
 
+// reserve counts a batch not submitted yet, so caughtUp stays false until
+// settle: a replay queued from a goroutine of its own reserves before the
+// call that started it returns, and settles once it has queued all it
+// replays.
+func (w *worker) reserve() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.submitted++
+}
+
+// settle ends what reserve counted.
+func (w *worker) settle() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.processed++
+}
+
 // idle also excludes a held or incomplete replay. An empty queue alone is
 // insufficient: all discarded batches count as processed and may owe a replay.
 func (w *worker) idle() bool {

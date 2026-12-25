@@ -1149,7 +1149,18 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	}
 
 	if m.snapshots != nil {
-		m.snapshot(p)
+		// The replay runs on a goroutine of its own, as a restart's does,
+		// not under registerMu: it waits for room in the queue of a plugin
+		// that may be slow, for as long as the rib takes to replay, and an
+		// Unregister, a Forget, another registration or Close would wait
+		// behind it. Reserved under m.mu before this registration's own
+		// reservation goes, so no stats read sees the plugin idle between,
+		// and in the worker until the replay has queued all it replays, so
+		// WaitIdle and WaitRestored after Register still cover it.
+		m.mu.Lock()
+		p.worker.reserve()
+		m.launchSnapshotLocked(p, p.worker.settle)
+		m.mu.Unlock()
 	} else {
 		m.publish(p, inst)
 	}

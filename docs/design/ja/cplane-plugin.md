@@ -182,6 +182,11 @@ replay は plugin ごとに 1 本だけ走らせます。2 本が 1 つの queue
 返します。
 snapshot の配送は drop せず block します。replay は BGP watch goroutine
 ではないので block してよく、一部を落とすと目的そのものを損ねるためです。
+登録時の replay も含めて、replay は専用の goroutine で走らせます。遅い plugin
+への replay は rib の分だけ queue の空きを待ちますが、その間、登録の lock は
+持ちません。unregister、forget、ほかの登録、daemon の停止はこの lock を取るので、
+どれも replay を待ちません。Register は rib を積み終えるのを待たずに戻ります。
+`Manager.WaitIdle` と `Manager.WaitRestored` はその replay も待ちます。
 snapshot も live と同じ queue を通し、replay の間に届いた live event は
 worker が保留して、snapshot と end of replay を積み終えてから流します。
 rib を走査している間に同じ NLRI の update が queue に割り込めないので、

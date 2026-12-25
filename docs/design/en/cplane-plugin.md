@@ -188,6 +188,11 @@ by definition slow, so starting a replay per drop would also pile them up. A req
 arrives during a run sets the debt again and is served after the run completes.
 Snapshot delivery blocks instead of dropping. Replay is not the BGP watch goroutine, so
 it may block, and dropping part of it would defeat its purpose.
+It runs on a goroutine of its own, the replay at registration too. A replay to a slow plugin
+waits for room in its queue for as long as the rib takes, and the registration lock that
+unregister, forget, another registration and the daemon's stop take is not held meanwhile, so
+none of them waits for it. Register returns without waiting for the rib to be queued;
+`Manager.WaitIdle` and `Manager.WaitRestored` still wait for that replay.
 Snapshots go through the same queue as live events. Live events that arrive during a
 replay are held by the worker and flushed after the snapshot and end of replay have been
 enqueued. While the rib is being scanned, an update for the same NLRI cannot cut into the
