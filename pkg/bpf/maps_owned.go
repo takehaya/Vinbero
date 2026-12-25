@@ -280,6 +280,116 @@ func (m *MapOperations) CreateBdPeerAtFreeIndexOwned(bdID uint16, entry *Headend
 	defer m.resyncBum(bdID)
 	m.bdPeerLifecycle.Lock()
 	defer m.bdPeerLifecycle.Unlock()
+	return m.createBdPeerAtFreeIndexLocked(bdID, entry, esi, remoteSrc, writeReverse, owner)
+}
+
+// CreateOperatorBdPeer installs an operator (OwnerRPC) peer with its reverse
+// entry, as CreateBdPeerAtFreeIndex does, unless an operator peer with the
+// same entry (source, segments, mode) and ESI already holds a slot of the
+// range in bdID. That slot is then written again in place, with remoteSrc as
+// its only reverse entry, and its index is returned with created false. So a
+// retried create, or a configuration run again over pinned maps, keeps one
+// slot per peer: each slot gets its own copy of every BUM frame. A slot with
+// no owner record counts as the operator's, as one left in pinned maps by a
+// version without owner records is. The search reads the range's slots, at
+// most MaxBumNexthops for an operator peer, which is a flood peer.
+func (m *MapOperations) CreateOperatorBdPeer(bdID uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte) (index uint16, created bool, err error) {
+	defer m.notifyBdPeerFreed()
+	defer m.resyncBum(bdID)
+	m.bdPeerLifecycle.Lock()
+	defer m.bdPeerLifecycle.Unlock()
+	if entry == nil {
+		return 0, false, errors.New("nil BD peer entry")
+	}
+	index, found, err := m.findSameBdPeerLocked(bdID, entry, esi, OwnerRPC)
+	if err != nil {
+		return 0, false, err
+	}
+	if found {
+		return index, false, m.rewriteOperatorBdPeerLocked(bdID, index, entry, esi, remoteSrc)
+	}
+	index, err = m.createBdPeerAtFreeIndexLocked(bdID, entry, esi, remoteSrc, true, OwnerRPC)
+	return index, err == nil, err
+}
+
+// rewriteOperatorBdPeerLocked writes the operator peer at index again with
+// remoteSrc as its only reverse entry: the other reverse entries an earlier
+// create of the slot named (a source given before, or src_addr from before
+// remote_src_addr) are drained first, so a source corrected by a repeated
+// create no longer teaches MACs for this peer. The entry of remoteSrc is
+// overwritten, never drained, so frames from it keep finding the peer.
+// The drained entries are put back when the write fails. The caller holds
+// bdPeerLifecycle.
+func (m *MapOperations) rewriteOperatorBdPeerLocked(bdID, index uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte) error {
+	if err := m.checkBdPeerReverseOwnerLocked(bdID, index, remoteSrc, OwnerRPC); err != nil {
+		return err
+	}
+	restoreReverse, err := m.drainBdPeerReverseExceptLocked(bdID, index, &remoteSrc)
+	if err != nil {
+		return err
+	}
+	err = m.createBdPeerOwnedLocked(bdID, index, entry, esi, remoteSrc, true, OwnerRPC)
+	if err == nil {
+		return nil
+	}
+	if rerr := restoreReverse(); rerr != nil {
+		err = fmt.Errorf("%w (restoring the drained reverse entries also failed: %v)", err, rerr)
+	}
+	return err
+}
+
+// findSameBdPeerLocked returns the lowest index of entry's range in bdID
+// whose slot holds the same forward entry and ESI, owned by owner or by no
+// one. The caller holds bdPeerLifecycle.
+func (m *MapOperations) findSameBdPeerLocked(bdID uint16, entry *HeadendEntry, esi [ESILen]byte, owner OwnerTag) (uint16, bool, error) {
+	r := PeerRangeFor(entry)
+	for i := r.Base; i < r.End(); i++ {
+		key := &BdPeerKey{BdId: bdID, Index: i}
+		tag, ok, err := m.bdPeerOwners.Lookup(key)
+		if err != nil {
+			return 0, false, fmt.Errorf("bd %d peer %d owner: %w", bdID, i, err)
+		}
+		if ok && tag != owner {
+			continue
+		}
+		same, err := m.bdPeerSlotHoldsLocked(bdID, i, entry, esi)
+		if err != nil || same {
+			return i, same, err
+		}
+	}
+	return 0, false, nil
+}
+
+// bdPeerSlotHoldsLocked reports whether the slot index of bdID holds entry
+// with ESI esi: the forward entry equal, and the ESI ext entry equal to esi
+// (absent for the all-zero ESI). The caller holds bdPeerLifecycle.
+func (m *MapOperations) bdPeerSlotHoldsLocked(bdID, index uint16, entry *HeadendEntry, esi [ESILen]byte) (bool, error) {
+	var cur HeadendEntry
+	err := m.objs.BdPeerMap.Lookup(&BdPeerKey{BdId: bdID, Index: index}, &cur)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("bd %d peer %d: %w", bdID, index, err)
+	}
+	if cur != *entry {
+		return false, nil
+	}
+	var ext BpfBdPeerL2ExtVal
+	err = m.objs.BdPeerL2ExtMap.Lookup(&BpfBdPeerL2ExtKey{BdId: bdID, Index: index}, &ext)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return esi == [ESILen]byte{}, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("bd %d peer %d ESI: %w", bdID, index, err)
+	}
+	return ext.Esi == esi, nil
+}
+
+// createBdPeerAtFreeIndexLocked is CreateBdPeerAtFreeIndexOwned for a
+// caller that holds bdPeerLifecycle and defers notifyBdPeerFreed and
+// resyncBum.
+func (m *MapOperations) createBdPeerAtFreeIndexLocked(bdID uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool, owner OwnerTag) (uint16, error) {
 	r := PeerRangeFor(entry)
 	rk := bdPeerRangeKey{bd: bdID, base: r.Base}
 	index, ok := m.findFreeBdPeerIndexLocked(bdID, r)
@@ -296,6 +406,7 @@ func (m *MapOperations) CreateBdPeerAtFreeIndexOwned(bdID uint16, entry *Headend
 	}
 	return index, m.createBdPeerOwnedLocked(bdID, index, entry, esi, remoteSrc, writeReverse, owner)
 }
+
 func (m *MapOperations) DeleteBdPeerOwned(bdID, index uint16, owner OwnerTag) (bool, error) {
 	defer m.notifyBdPeerFreed()
 	defer m.resyncBum(bdID)

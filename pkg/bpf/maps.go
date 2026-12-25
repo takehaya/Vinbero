@@ -279,8 +279,9 @@ type MapOperations struct {
 	// DeleteBdPeer's reverse-map scan interleaved with a concurrent
 	// CreateBdPeer could delete the new peer's forward entry while leaving
 	// its reverse entry dangling. Probe+create atomicity comes from
-	// CreateBdPeerAtFreeIndex, which every writer (the server RPC path and
-	// the BGP applier alike) uses for new slots, so index allocation never
+	// CreateBdPeerAtFreeIndexOwned, which every writer (the server RPC path
+	// through CreateOperatorBdPeer, the BGP applier and the plugins) uses
+	// for new slots, so index allocation never
 	// races across writers even though they share the index ranges; bare
 	// FindFreeBdPeerIndex answers are stale by the time the lock is
 	// dropped and must not feed a separate create.
@@ -3985,6 +3986,12 @@ func (m *MapOperations) DeleteBdPeer(bdID, index uint16) (bool, error) {
 }
 
 func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() error, error) {
+	return m.drainBdPeerReverseExceptLocked(bdID, index, nil)
+}
+
+// drainBdPeerReverseExceptLocked is drainBdPeerReverseLocked that leaves the
+// entry of the source keep in place (nil: none).
+func (m *MapOperations) drainBdPeerReverseExceptLocked(bdID, index uint16, keep *[IPv6AddrLen]byte) (func() error, error) {
 	type drained struct {
 		key BdPeerReverseKey
 		val BdPeerReverseVal
@@ -4008,7 +4015,7 @@ func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() err
 	var rVal BdPeerReverseVal
 	iter := m.objs.BdPeerReverseMap.Iterate()
 	for iter.Next(&rKey, &rVal) {
-		if rKey.BdId == bdID && rVal.Index == index {
+		if rKey.BdId == bdID && rVal.Index == index && (keep == nil || rKey.SrcAddr != *keep) {
 			matching = append(matching, drained{key: rKey, val: rVal})
 		}
 	}
@@ -5073,30 +5080,6 @@ func (m *MapOperations) resolvePluginMap(mapType string) (*ebpf.Map, uint32, uin
 	default:
 		return nil, 0, 0, fmt.Errorf("unknown plugin map type: %s", mapType)
 	}
-}
-
-// BdPeerEsiKey identifies a (BD, src_addr) pair for the caller-side
-// ESI lookup table returned by ListBdPeerEsi.
-type BdPeerEsiKey struct {
-	BdId    uint16
-	SrcAddr [IPv6AddrLen]uint8
-}
-
-// ListBdPeerEsi returns a per-peer ESI table built from bd_peer_reverse_map.
-func (m *MapOperations) ListBdPeerEsi() (map[BdPeerEsiKey][ESILen]byte, error) {
-	result := make(map[BdPeerEsiKey][ESILen]byte)
-	var key BdPeerReverseKey
-	var val BdPeerReverseVal
-	iter := m.objs.BdPeerReverseMap.Iterate()
-	for iter.Next(&key, &val) {
-		k := BdPeerEsiKey{BdId: key.BdId}
-		copy(k.SrcAddr[:], key.SrcAddr[:])
-		result[k] = val.Esi
-	}
-	if err := iter.Err(); err != nil {
-		return nil, fmt.Errorf("failed to iterate bd_peer_reverse_map: %w", err)
-	}
-	return result, nil
 }
 
 // ===== Ethernet Segment (ESI) Map Operations =====

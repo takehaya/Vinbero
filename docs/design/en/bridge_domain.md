@@ -72,6 +72,8 @@ Frames that arrive on VLAN 100 of eth0 are handled as BD 100. A port of a VRF th
 - With `bd_id: 100`, MAC learning and FDB lookups are enabled. Encapsulation uses the `src_addr` and segments of the BD's peers, so the circuit's `segments` can be left out, and the circuit's `src_addr` and `segments` are not used for encap.
 - If `bd_id` is left out it is 0, and every frame is encapsulated directly with the circuit's `segments`. In this case at least one entry in `segments` is required, and `segments` and `src_addr` must be IPv6 unicast addresses reachable from other nodes (not loopback, link-local, multicast or IPv4-mapped).
 - `bd_id` is 0-65535 and `vlan_id` is 0-4095. Values out of range are rejected rather than truncated into another BD or VLAN. Circuits that an earlier version saved with a `vlan_id` above 4095 can be removed with `hl2 delete`.
+- `src_addr` is the outer source of the frames this PE sends to the peer. `remote_src_addr` is the outer source of the frames the peer sends to this PE, that is, the peer's own `src_addr`. End.DT2 learns the inner source MAC of a frame whose outer source is `remote_src_addr` for this peer, and applies the peer's `esi` to the frame. When it is left out, `src_addr` is used. That is how it worked before the field existed: unless the other PE sends with this PE's `src_addr`, it matches no frame, and unicast to the MACs behind the other PE keeps being flooded. Do not give as `remote_src_addr` a PE whose routes BGP EVPN imports into the same bridge domain, or a PE a plugin installs a peer with MACs for: there is one reverse entry per PE, it belongs to whichever wrote it first, and the later one (this create, the RT2 peer of that PE, or the plugin's peer) is not written.
+- When an operator peer with the same `src_addr`, `segments`, `mode` and `esi` already exists, the create succeeds without taking another flood slot and writes that peer's slot again. The slot's reverse entry is then the request's `remote_src_addr` (`src_addr` when it is left out) alone; a source given before is removed. An identical peer with no owner record, as left in maps pinned by a version that kept none, counts as an operator peer. A client retry, or a setup script run again over maps kept by `pin_maps`, takes no new slot. A peer that an earlier version already put in two slots keeps both: only the lower slot is written again. Remove all of the BD's operator peers with `peer delete --bd-id` and create them again.
 - `mode` is H.Encaps.L2 (the default) or H.Encaps.L2.Red. The dispatcher treats a circuit in any other mode as no circuit at all, so other modes and plugin slots are rejected.
 
 ### ② SidFunctionCreate names the BD to use after decap
@@ -97,6 +99,7 @@ After the SRv6 packet is decapsulated, the destination is looked up in the FDB o
   "peers": [{
     "bd_id": 100,
     "src_addr": "fc00:1::1",
+    "remote_src_addr": "fc00:3::3",
     "segments": ["fc00:2::1", "fc00:3::3"]
   }]
 }
@@ -218,6 +221,7 @@ curl -X POST .../HeadendL2Create -d '{
 # register the remote PE (router3) in BD100
 curl -X POST .../BdPeerCreate -d '{
   "peers": [{"bd_id":100, "src_addr":"fc00:1::1",
+    "remote_src_addr":"fc00:3::3",
     "segments":["fc00:2::1","fc00:3::3"]}]
 }'
 
@@ -244,6 +248,7 @@ curl -X POST .../HeadendL2Create -d '{
 }'
 curl -X POST .../BdPeerCreate -d '{
   "peers": [{"bd_id":100, "src_addr":"fc00:3::3",
+    "remote_src_addr":"fc00:1::1",
     "segments":["fc00:2::2","fc00:1::2"]}]
 }'
 ```
