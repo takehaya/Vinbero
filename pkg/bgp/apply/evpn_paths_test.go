@@ -415,7 +415,7 @@ func TestEVPNPerESAttachmentCountsEveryPath(t *testing.T) {
 }
 
 // One of two per-ES routes of a PE says Single-Active: the segment is not
-// aliased until that route goes, over the other PE either.
+// aliased, not even over the other PE, until that route goes.
 func TestEVPNPerESSingleActiveOnAnyPath(t *testing.T) {
 	a, fh := aliasSegment(t, evpnTestESI)
 	single := perESAD("fd00::2", evpnTestESI, true).EVPN
