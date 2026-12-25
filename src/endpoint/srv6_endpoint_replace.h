@@ -200,7 +200,8 @@ static __always_inline int replace_handle_terminal(
     if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
         (srh->nexthdr == IPPROTO_IPIP || srh->nexthdr == IPPROTO_IPV6)) {
         if (is_endx)
-            *out_action = endpoint_handle_usd_nexthop(ctx, ip6h, srh, aux, l3_offset);
+            *out_action = endpoint_handle_usd_nexthop(ctx, ip6h, srh, aux, l3_offset,
+                                                      ADJ_DECAP_ANY);
         else
             // End.T(REP) decaps into its VRF table; a plain End(REP)
             // aux has a zero leading word and falls back to ingress.

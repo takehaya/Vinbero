@@ -343,11 +343,12 @@ sequenceDiagram
 
     Note over Op,R3: Phase 1: register endpoint SIDs
 
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4}
-    R3-->>R3: write BPF sid_function_map
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4,<br/>nexthop: "192.0.2.1"}
+    R3-->>R3: write aux map (nexthop)<br/>→ write BPF sid_function_map
     R3-->>Op: Created
 
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6,<br/>nexthop: "fc00:34::4"}
+    R3-->>R3: write aux map (nexthop)<br/>→ write BPF sid_function_map
     R3-->>Op: Created
 
     Note over Op,R3: Phase 2: configure headend rules
@@ -359,10 +360,10 @@ sequenceDiagram
     R1-->>Op: Created
 
     Note over Op,R3: Packet flow
-    Note right of R3: End.DX4: SRv6 decap → forward the inner IPv4 by FIB lookup<br/>End.DX6: SRv6 decap → forward the inner IPv6 by FIB lookup
+    Note right of R3: End.DX4: SRv6 decap → send the inner IPv4 to 192.0.2.1<br/>End.DX6: SRv6 decap → send the inner IPv6 to fc00:34::4
 ```
 
-Compared with End.DT4/DT6: the DT behaviors route the destination in a VRF table, while the DX behaviors only do a FIB lookup, with no VRF.
+Compared with End.DT4/DT6: the DT behaviors route the destination in a VRF table, while the DX behaviors send the inner packet to the adjacency `nexthop` names, with no VRF (RFC 8986 Sec.4.4 and 4.5). End.DX4 takes an IPv4 nexthop and End.DX6 an IPv6 one; a link-local End.DX6 nexthop names its interface, as for End.X. The adjacency is looked up as for End.X's USD flavor ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency)): an unresolved neighbour goes to tc, a nexthop without a route is dropped, and an inner packet of the other IP version is dropped. End.DX4 refuses a nexthop that is not an IPv4 unicast address, and End.DX6 what uA refuses; both used to accept and ignore any value. Without `nexthop` the inner packet is looked up on the ingress interface, as before. Until this change, a nexthop given at create was not kept and such a SID forwarded by that lookup; it sends to the nexthop once it is created again (a SID kept across a restart keeps its earlier entry until then).
 
 ---
 

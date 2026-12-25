@@ -371,8 +371,9 @@ static __always_inline int sid_entry_is_held(const struct sid_function_entry *e)
 // as it stays within the cap.
 struct sid_aux_entry {
     union {
-        // End.X, End.DX2: nexthop address (DX2 stores OIF in first 4 bytes).
-        // oif is the egress device of a link-local End.X nexthop, 0 for a
+        // End.X, End.DX6, End.DX2, End.DX4: nexthop address (DX2 stores OIF
+        // and DX4 its IPv4 nexthop in the first 4 bytes).
+        // oif is the egress device of a link-local End.X or End.DX6 nexthop, 0 for a
         // nexthop the FIB resolves; it sits at the offset of usid.oif so
         // uA's classic End.X fall-through reads either view (SID_AUX_ADJ_OIF_OFF).
         struct {

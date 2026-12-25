@@ -138,3 +138,62 @@ func TestOperatorIdentityUnzonesTheNexthop(t *testing.T) {
 		t.Error("another nexthop has the same identity")
 	}
 }
+
+// End.DX4 and End.DX6 keep their nexthop, the adjacency they send the
+// decapsulated packet to: an IPv4 one for End.DX4, an IPv6 one taken as
+// uA's for End.DX6. Without one there is no aux and the inner packet is
+// looked up on the ingress interface, as before. Before, the nexthop was
+// accepted and dropped.
+func TestProtoToEntryEndDXNexthop(t *testing.T) {
+	lo, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Fatalf("lo: %v", err)
+	}
+	s := newProtoToEntryServer()
+	dx := func(action v1.Srv6LocalAction, nh string, oif uint32) *v1.SidFunction {
+		return &v1.SidFunction{Action: action, TriggerPrefix: "fc00:1::d1/128", Nexthop: nh, Oif: oif}
+	}
+	const dx4, dx6 = v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX4, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX6
+	for _, action := range []v1.Srv6LocalAction{dx4, dx6} {
+		if _, aux, err := s.protoToEntry(dx(action, "", 0)); err != nil || aux != nil {
+			t.Errorf("%v without a nexthop: aux %v, %v; want none", action, aux, err)
+		}
+	}
+	for _, c := range []struct {
+		action  v1.Srv6LocalAction
+		nh      string
+		oif     uint32
+		wantNh  string
+		wantOif uint32
+	}{
+		{dx4, "192.0.2.1", 0, "192.0.2.1", 0},
+		{dx4, "::ffff:192.0.2.1", 0, "192.0.2.1", 0},
+		{dx6, "fc00:23::1", 0, "fc00:23::1", 0},
+		{dx6, "fe80::1%lo", 0, "fe80::1", uint32(lo.Index)},
+		{dx6, "fe80::1", uint32(lo.Index), "fe80::1", uint32(lo.Index)},
+	} {
+		sf := dx(c.action, c.nh, c.oif)
+		_, aux, err := s.protoToEntry(sf)
+		if err != nil || aux == nil {
+			t.Errorf("%v %q: aux %v, %v", c.action, c.nh, aux, err)
+			continue
+		}
+		back := &v1.SidFunction{}
+		s.populateSidProtoFromAux(back, sf.TriggerPrefix, c.action, aux)
+		if back.Nexthop != c.wantNh || back.Oif != c.wantOif {
+			t.Errorf("%v %q: Get reports nexthop %q oif %d, want %q %d", c.action, c.nh, back.Nexthop, back.Oif, c.wantNh, c.wantOif)
+		}
+	}
+	for _, c := range []struct {
+		action v1.Srv6LocalAction
+		nh     string
+	}{
+		{dx4, "fc00:23::1"}, {dx4, "0.0.0.0"}, {dx4, "0.1.2.3"}, {dx4, "224.0.0.1"}, {dx4, "127.0.0.1"},
+		{dx4, "240.0.0.1"}, {dx4, "255.255.255.255"}, {dx4, "::ffff:192.0.2.1%lo"}, {dx4, "x"},
+		{dx6, "192.0.2.1"}, {dx6, "fe80::1"}, {dx6, "ff02::1"}, {dx6, "::1"}, {dx6, "fc00:23::1%lo"},
+	} {
+		if _, _, err := s.protoToEntry(dx(c.action, c.nh, 0)); err == nil {
+			t.Errorf("%v %q: accepted", c.action, c.nh)
+		}
+	}
+}

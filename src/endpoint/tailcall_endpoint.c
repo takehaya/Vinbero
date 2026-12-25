@@ -102,15 +102,18 @@ static __always_inline int endpoint_nosrh_usd(struct xdp_md *ctx,
     return nosrh_decap_and_fib_on(ctx, fib_ifindex, nh, l3_off);
 }
 
-// No-SRH USD decap towards an adjacency (End.X family): look the nexthop
+// No-SRH USD decap towards an adjacency (End.X family), and End.DX4 and
+// End.DX6 with a nexthop (want_proto, see ADJ_DECAP_ANY): look the nexthop
 // up on the still-encapsulated packet (the MACs ride through the decap's
 // eth save/restore), strip the outer IPv6, and redirect out of the
 // resolved interface. An unresolved neighbour hands the exposed packet to
 // tc; any other unresolved result drops it before the decap.
 static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
                                                const struct sid_aux_entry *adj_aux,
-                                               __u8 nh, __u16 l3_off)
+                                               __u8 nh, __u16 l3_off, __u8 want_proto)
 {
+    if (want_proto != ADJ_DECAP_ANY && nh != want_proto)
+        return xdp_drop_ctx(ctx, STATS_DECAP_PROTO_DROP);
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct ethhdr *eth = data;
@@ -123,14 +126,12 @@ static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
         return XDP_DROP;
 
     // The exposed packet starts right behind the outer IPv6 header: take
-    // its IPv6 source for the resolver, and refuse to expose a truncated
-    // inner header (the decap would otherwise emit a bare Ethernet frame).
-    const void *inner_src6 = NULL;
+    // its source for the resolver, and refuse to expose a truncated inner
+    // header (the decap would otherwise emit a bare Ethernet frame).
     void *inner = ip6h + 1;
     if (nh == IPPROTO_IPV6) {
         if (inner + sizeof(struct ipv6hdr) > data_end)
             return XDP_DROP;
-        inner_src6 = &((struct ipv6hdr *)inner)->saddr;
     } else if (nh == IPPROTO_IPIP) {
         if (inner + sizeof(struct iphdr) > data_end)
             return XDP_DROP;
@@ -139,7 +140,7 @@ static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
     }
 
     struct bpf_fib_lookup adj = {};
-    int r = endpoint_resolve_adjacency(ctx, eth, inner_src6, adj_aux, &adj);
+    int r = endpoint_resolve_adjacency_for(ctx, eth, inner, nh, want_proto, adj_aux, &adj);
     if (r == ADJ_UNUSABLE)
         return XDP_DROP;
 
@@ -202,7 +203,7 @@ int tailcall_endpoint_end_x(struct xdp_md *ctx)
             (tctx->inner_proto == IPPROTO_IPIP ||
              tctx->inner_proto == IPPROTO_IPV6))
             TAILCALL_RETURN(ctx,nosrh_decap_and_adj(ctx, aux,
-                                                    tctx->inner_proto, l3_off));
+                                                    tctx->inner_proto, l3_off, ADJ_DECAP_ANY));
         TAILCALL_RETURN(ctx,XDP_PASS);
     }
 
@@ -278,8 +279,12 @@ int tailcall_endpoint_end_dx4(struct xdp_md *ctx)
     TAILCALL_BUILTIN_AUX_LOOKUP(tctx, aux);
 
     if (tctx->dispatch_type == DISPATCH_NOSRH) {
+        // A configured nexthop (End.DX4 aux) is the adjacency; without
+        // one the ingress lookup, or a plugin's VRF grant.
+        if (aux)
+            TAILCALL_RETURN(ctx,nosrh_decap_and_adj(ctx, aux, tctx->inner_proto, l3_off, IPPROTO_IPIP));
         __u32 fib_ifindex;
-        if (resolve_decap_vrf(&tctx->sid_entry, aux, ctx, &fib_ifindex) != 0)
+        if (resolve_decap_vrf(&tctx->sid_entry, NULL, ctx, &fib_ifindex) != 0)
             TAILCALL_RETURN(ctx,XDP_DROP);
         if (CALL_WITH_CONST_L3(l3_off, srv6_decap_nosrh, ctx, IPPROTO_IPIP, tctx->inner_proto) != 0)
             TAILCALL_RETURN(ctx,XDP_DROP);
@@ -291,7 +296,7 @@ int tailcall_endpoint_end_dx4(struct xdp_md *ctx)
     struct ipv6_sr_hdr *srh;
     TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);
 
-    int action = CALL_WITH_CONST_L3(l3_off, process_end_dx4, ctx, ip6h, srh, &tctx->sid_entry);
+    int action = CALL_WITH_CONST_L3(l3_off, process_end_dx4, ctx, ip6h, srh, &tctx->sid_entry, aux);
     TAILCALL_RETURN(ctx,action);
 }
 
@@ -305,8 +310,12 @@ int tailcall_endpoint_end_dx6(struct xdp_md *ctx)
     TAILCALL_BUILTIN_AUX_LOOKUP(tctx, aux);
 
     if (tctx->dispatch_type == DISPATCH_NOSRH) {
+        // A configured nexthop (End.DX6 aux) is the adjacency; without
+        // one the ingress lookup, or a plugin's VRF grant.
+        if (aux)
+            TAILCALL_RETURN(ctx,nosrh_decap_and_adj(ctx, aux, tctx->inner_proto, l3_off, IPPROTO_IPV6));
         __u32 fib_ifindex;
-        if (resolve_decap_vrf(&tctx->sid_entry, aux, ctx, &fib_ifindex) != 0)
+        if (resolve_decap_vrf(&tctx->sid_entry, NULL, ctx, &fib_ifindex) != 0)
             TAILCALL_RETURN(ctx,XDP_DROP);
         if (CALL_WITH_CONST_L3(l3_off, srv6_decap_nosrh, ctx, IPPROTO_IPV6, tctx->inner_proto) != 0)
             TAILCALL_RETURN(ctx,XDP_DROP);
@@ -318,7 +327,7 @@ int tailcall_endpoint_end_dx6(struct xdp_md *ctx)
     struct ipv6_sr_hdr *srh;
     TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);
 
-    int action = CALL_WITH_CONST_L3(l3_off, process_end_dx6, ctx, ip6h, srh, &tctx->sid_entry);
+    int action = CALL_WITH_CONST_L3(l3_off, process_end_dx6, ctx, ip6h, srh, &tctx->sid_entry, aux);
     TAILCALL_RETURN(ctx,action);
 }
 
@@ -596,7 +605,7 @@ static __always_inline int end_replace_tailcall(struct xdp_md *ctx, int is_endx)
     if (action == USID_RET_USD_NOSRH) {
         if (is_endx)
             return nosrh_decap_and_adj(ctx, aux,
-                                       tctx->inner_proto, l3_off);
+                                       tctx->inner_proto, l3_off, ADJ_DECAP_ANY);
         return nosrh_decap_and_fib(ctx, aux, tctx->inner_proto, l3_off);
     }
     return action;
@@ -633,7 +642,7 @@ int tailcall_endpoint_end_ua(struct xdp_md *ctx)
     // packet over the adjacency.
     if (action == USID_RET_USD_NOSRH)
         TAILCALL_RETURN(ctx,nosrh_decap_and_adj(ctx, aux,
-                                                tctx->inner_proto, l3_off));
+                                                tctx->inner_proto, l3_off, ADJ_DECAP_ANY));
     TAILCALL_RETURN(ctx,action);
 }
 

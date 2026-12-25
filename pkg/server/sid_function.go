@@ -1734,8 +1734,42 @@ func (s *SidFunctionServer) buildActionAux(
 		return bpf.NewSidAuxService(svc), nil
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AN:
 		return buildEndAnAux(sidFunc)
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX4,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX6:
+		return buildDxAux(action, sidFunc)
 	}
 	return nil, nil
+}
+
+// buildDxAux builds the adjacency of End.DX4 and End.DX6 (RFC 8986 Sec.4.5
+// and 4.4): the data plane decapsulates and sends the inner packet to that
+// nexthop, an IPv4 one for End.DX4 and for End.DX6 an IPv6 one, taken as
+// uA's (a link-local one with its interface). Without a nexthop there is no
+// aux, and the inner packet is looked up on the ingress interface.
+func buildDxAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	if sidFunc.Nexthop == "" {
+		return nil, nil
+	}
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX6 {
+		adj, err := parseUsableAdjacency("END_DX6", sidFunc.Nexthop, sidFunc.Oif)
+		if err != nil {
+			return nil, err
+		}
+		return bpf.SidAuxSetAdjacencyOif(bpf.NewSidAuxNexthop(adj.nexthop), adj.oif), nil
+	}
+	a, err := netip.ParseAddr(sidFunc.Nexthop)
+	zoned := a.Zone() != ""
+	a = a.Unmap() // which drops a zone
+	if err != nil || zoned || !a.Is4() || !ipv4UnicastNexthop(a.As4()) {
+		return nil, fmt.Errorf("END_DX4 requires an IPv4 unicast nexthop, got %q", sidFunc.Nexthop)
+	}
+	return bpf.NewSidAuxDx4Nexthop(a.As4()), nil
+}
+
+// ipv4UnicastNexthop refuses what no IPv4 adjacency can be: "this network"
+// (0.0.0.0/8), loopback, multicast, reserved (240.0.0.0/4) and broadcast.
+func ipv4UnicastNexthop(a [4]byte) bool {
+	return a[0] != 0 && a[0] != 127 && a[0] < 224
 }
 
 func buildL2Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
@@ -2289,6 +2323,11 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 		populateReplaceProto(sf, action, aux)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2:
 		sf.Oif = binary.NativeEndian.Uint32(aux.Nexthop.Nexthop[:4])
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX4:
+		sf.Nexthop = netip.AddrFrom4(bpf.SidAuxDx4NexthopData(aux)).String()
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX6:
+		sf.Nexthop = bpf.FormatIPv6(aux.Nexthop.Nexthop)
+		sf.Oif = bpf.SidAuxAdjacencyOif(aux)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX2V:
 		sf.TableId = uint32(bpf.SidAuxDx2vData(aux))
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2,

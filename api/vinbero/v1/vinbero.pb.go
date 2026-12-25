@@ -93,6 +93,10 @@ func (EsiRedundancyMode) EnumDescriptor() ([]byte, []int) {
 //     with bpf_redirect_neigh. uA and End.X(REP) refuse a link-local nexthop
 //     without one and a multicast or loopback nexthop, which they never
 //     forward to.
+//   - End.DX4, End.DX6: nexthop (optional): the adjacency the decapsulated
+//     packet is sent to, IPv4 for End.DX4 and IPv6 for End.DX6 (a link-local
+//     one with its interface, as for End.X). Without it the inner packet is
+//     looked up on the ingress interface.
 //   - End.M.GTP6.E: src_addr + dst_addr (required, IPv6 addresses of the outer header)
 //   - End/End.T: basic SRv6 transit, no extra fields needed
 type SidFunction struct {
@@ -104,11 +108,11 @@ type SidFunction struct {
 	TriggerPrefix  string              `protobuf:"bytes,2,opt,name=trigger_prefix,json=triggerPrefix,proto3" json:"trigger_prefix,omitempty"`                                 // IPv6 CIDR that activates this SID (e.g., "fc00:1::1/128")
 	SrcAddr        string              `protobuf:"bytes,3,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"`                                                   // Source address for encapsulation
 	DstAddr        string              `protobuf:"bytes,4,opt,name=dst_addr,json=dstAddr,proto3" json:"dst_addr,omitempty"`                                                   // Destination address override
-	Nexthop        string              `protobuf:"bytes,5,opt,name=nexthop,proto3" json:"nexthop,omitempty"`                                                                  // Next-hop for cross-connect functions (End.X, uA, End.X(REP)); a link-local one with its interface, fe80::1%eth0
+	Nexthop        string              `protobuf:"bytes,5,opt,name=nexthop,proto3" json:"nexthop,omitempty"`                                                                  // Next-hop for cross-connect functions (End.X, uA, End.X(REP), End.DX6; End.DX4: IPv4); a link-local IPv6 one with its interface, fe80::1%eth0
 	Flavor         Srv6LocalFlavor     `protobuf:"varint,6,opt,name=flavor,proto3,enum=vinbero.v1.Srv6LocalFlavor" json:"flavor,omitempty"`                                   // SRv6 flavor: PSP, USP, USD
 	ArgSrcOffset   uint32              `protobuf:"varint,7,opt,name=arg_src_offset,json=argSrcOffset,proto3" json:"arg_src_offset,omitempty"`                                 // Bit offset for source in SID Args
 	ArgDstOffset   uint32              `protobuf:"varint,8,opt,name=arg_dst_offset,json=argDstOffset,proto3" json:"arg_dst_offset,omitempty"`                                 // Bit offset for destination in SID Args
-	Oif            uint32              `protobuf:"varint,9,opt,name=oif,proto3" json:"oif,omitempty"`                                                                         // Output interface index (End.DX2: direct L2 output, required; End.X, uA, End.X(REP): the interface of a link-local nexthop, ignored with any other)
+	Oif            uint32              `protobuf:"varint,9,opt,name=oif,proto3" json:"oif,omitempty"`                                                                         // Output interface index (End.DX2: direct L2 output, required; End.X, uA, End.X(REP), End.DX6: the interface of a link-local nexthop, ignored with any other)
 	VrfName        string              `protobuf:"bytes,10,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`                                                  // VRF device name, resolved to an ifindex for the FIB lookup (End.T/DT4/DT6/DT46: optional; uT and END_T_REPLACE: required)
 	BdId           uint32              `protobuf:"varint,11,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`                                                          // Bridge Domain ID (End.DT2: FDB scope for MAC learning)
 	BridgeName     string              `protobuf:"bytes,12,opt,name=bridge_name,json=bridgeName,proto3" json:"bridge_name,omitempty"`                                         // Bridge device name (End.DT2: redirect target on FDB miss)

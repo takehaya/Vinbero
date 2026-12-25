@@ -101,32 +101,46 @@ static __always_inline int decap_and_fib_v6(
 // Decapsulation Endpoint Functions (End.DX2/4/6, End.DT4/6/46)
 // ========================================================================
 
-// End.DX4: Decap to IPv4 cross-connect (RFC 8986 Section 4.6)
+// End.DX4: Decap to IPv4 cross-connect (RFC 8986 Section 4.5). With a
+// configured nexthop (aux, an IPv4 address in the first 4 bytes of its
+// nexthop) the exposed packet goes to that adjacency (S03), as End.X's USD
+// does; without one it is looked up on the ingress interface.
 static __always_inline int process_end_dx4(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
     struct ipv6_sr_hdr *srh,
     struct sid_function_entry *entry,
+    struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
-    // Built-in DX keeps its ingress lookup. A plugin must use the same
-    // trusted VRF grant as DT, never its raw aux or an ingress fallback.
+    if (aux && srh->segments_left == 0)
+        return endpoint_handle_usd_nexthop(ctx, ip6h, srh, aux, l3_offset, IPPROTO_IPIP);
+    // Built-in DX without a nexthop keeps its ingress lookup. A plugin
+    // (whose aux the lookup nulls) must use the same trusted VRF grant as
+    // DT, never its raw aux or an ingress fallback.
     __u32 fib_ifindex;
     if (resolve_decap_vrf(entry, NULL, ctx, &fib_ifindex) != 0)
         return XDP_DROP;
     return decap_and_fib_v4(ctx, srh, fib_ifindex, l3_offset);
 }
 
-// End.DX6: Decap to IPv6 cross-connect (RFC 8986 Section 4.5)
+// End.DX6: Decap to IPv6 cross-connect (RFC 8986 Section 4.4). With a
+// configured nexthop (aux, laid out as End.X's: a link-local one with its
+// oif) the exposed packet goes to that adjacency (S03); without one it is
+// looked up on the ingress interface.
 static __always_inline int process_end_dx6(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
     struct ipv6_sr_hdr *srh,
     struct sid_function_entry *entry,
+    struct sid_aux_entry *aux,
     __u16 l3_offset)
 {
-    // Built-in DX keeps its ingress lookup. A plugin must use the same
-    // trusted VRF grant as DT, never its raw aux or an ingress fallback.
+    if (aux && srh->segments_left == 0)
+        return endpoint_handle_usd_nexthop(ctx, ip6h, srh, aux, l3_offset, IPPROTO_IPV6);
+    // Built-in DX without a nexthop keeps its ingress lookup. A plugin
+    // (whose aux the lookup nulls) must use the same trusted VRF grant as
+    // DT, never its raw aux or an ingress fallback.
     __u32 fib_ifindex;
     if (resolve_decap_vrf(entry, NULL, ctx, &fib_ifindex) != 0)
         return XDP_DROP;

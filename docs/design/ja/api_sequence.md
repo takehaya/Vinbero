@@ -343,11 +343,12 @@ sequenceDiagram
 
     Note over Op,R3: Phase 1: Endpoint SID登録
 
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4}
-    R3-->>R3: BPF sid_function_map 書き込み
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4,<br/>nexthop: "192.0.2.1"}
+    R3-->>R3: aux map (nexthop) 書き込み<br/>→ BPF sid_function_map 書き込み
     R3-->>Op: Created
 
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6,<br/>nexthop: "fc00:34::4"}
+    R3-->>R3: aux map (nexthop) 書き込み<br/>→ BPF sid_function_map 書き込み
     R3-->>Op: Created
 
     Note over Op,R3: Phase 2: Headend ルール設定
@@ -359,10 +360,10 @@ sequenceDiagram
     R1-->>Op: Created
 
     Note over Op,R3: パケットフロー
-    Note right of R3: End.DX4: SRv6 decap → 内部IPv4をFIB lookupで転送<br/>End.DX6: SRv6 decap → 内部IPv6をFIB lookupで転送
+    Note right of R3: End.DX4: SRv6 decap → 内部IPv4を192.0.2.1へ送る<br/>End.DX6: SRv6 decap → 内部IPv6をfc00:34::4へ送る
 ```
 
-**End.DT4/DT6 との違い:** DT系はVRFテーブルで宛先をルーティング、DX系はVRFなしでFIB lookupのみ。
+**End.DT4/DT6 との違い:** DT系はVRFテーブルで宛先をルーティング、DX系はVRFを使わず、`nexthop` が指す adjacency へ内側のパケットを送ります (RFC 8986 Sec.4.4、4.5)。End.DX4 は IPv4 の nexthop を、End.DX6 は IPv6 の nexthop を取ります。End.DX6 の link-local の nexthop は、End.X と同じく interface を指定します。adjacency は End.X の USD flavor と同じように引きます ([adjacency への転送](forwarding_model.md#adjacency-への転送))。neighbour が未解決なら tc へ渡し、経路の無い nexthop と、もう一方の IP version の内側パケットは drop します。End.DX4 は IPv4 のユニキャストアドレスでない nexthop を、End.DX6 は uA と同じものを拒否します。どちらも以前はどの値も受け付けて使いませんでした。`nexthop` が無ければ、従来どおり内側のパケットを入口の interface で引きます。この変更の前は、作成時に指定した nexthop を保存せず、その SID もこの lookup で転送していました。作成し直した時点から nexthop へ送ります (再起動をまたいで残った SID は、それまで以前の entry のままです)。
 
 ---
 
