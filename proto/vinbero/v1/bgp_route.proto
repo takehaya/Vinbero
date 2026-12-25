@@ -7,15 +7,17 @@ import "vinbero/v1/sr_policy.proto";
 
 option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 
-// BgpRouteService advertises and withdraws BGP routes through the
-// in-process BGP speaker. Phase 1e exposes operator-explicit
-// advertisement: the caller supplies the full route (prefix, RD, route
-// targets, SRv6 SID, next hop), or a full SR Policy (color, endpoint,
-// transport segments, preference, next hop), rather than deriving it from
-// existing SID / headend entries. Automatic advertisement of local state
-// is a Phase 2 follow-up.
+// BgpRouteService advertises and withdraws BGP routes that the caller
+// supplies in full (VPN, IPv6 unicast, SR Policy, EVPN RT1-RT5, and MUP)
+// through the in-process BGP speaker. Local state (VRF prefixes, underlay
+// prefixes, EVPN RT2/RT3/RT4/RT5) is advertised automatically when
+// bgp.global.auto_advertise, bgp.global.evpn_auto_advertise, or
+// bgp.global.underlay_redistribute is configured, and SrPolicyService /
+// MupService manage persistent local SR Policies and MUP routes; do not
+// manage the same route NLRI through both BgpRouteService and an automatic
+// or managed path.
 //
-// Only meaningful when vinberod runs with --bgp-enabled.
+// Requires --bgp-enabled; otherwise the RPCs return FailedPrecondition.
 service BgpRouteService {
   rpc BgpAdvertiseVpn(BgpAdvertiseVpnRequest) returns (BgpAdvertiseVpnResponse);
   rpc BgpAdvertiseUnicast(BgpAdvertiseUnicastRequest) returns (BgpAdvertiseUnicastResponse);
