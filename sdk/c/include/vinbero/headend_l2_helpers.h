@@ -168,12 +168,15 @@ static __always_inline int vinbero_l2_dst_peer_esi(const struct xdp_md *ctx, __u
 }
 
 /* RFC 7432 §8.5 / RFC 9252: is this PE the Designated Forwarder for the
- * BD's local Ethernet Segment? Mirrors src/endpoint/srv6_endpoint_l2.h
- * ::dt2m_non_df_drop so plugins observe the same DF state the built-in
- * BUM filter uses. Returns true only when:
+ * BD's local Ethernet Segment? Mirrors the DF half of
+ * src/l2vpn/es_filter.h::es_rx_verdict so plugins observe the same DF
+ * state the built-in BUM filter uses. Returns true only when:
  *
  *   1. bd_local_esi_map[bd_id] resolves to a non-zero ESI (BD has a
- *      local ES configured).
+ *      local ES configured). In a BD whose ports are on more than one
+ *      segment, or partly on none, this is the segment of its AC on a
+ *      segment with the lowest (ifindex, VLAN); the built-in filter
+ *      decides per port.
  *   2. That ESI is registered in esi_map with local_attached=1
  *      (this PE actually attaches to the ES).
  *   3. esi_map[esi].df_pe_src_addr is set (DF election has completed —
