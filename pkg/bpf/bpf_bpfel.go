@@ -506,6 +506,7 @@ type BpfMapSpecs struct {
 	EsiMap                 *ebpf.MapSpec `ebpf:"esi_map"`
 	EsiPeerMap             *ebpf.MapSpec `ebpf:"esi_peer_map"`
 	FdbEventRb             *ebpf.MapSpec `ebpf:"fdb_event_rb"`
+	FdbHeldEventMap        *ebpf.MapSpec `ebpf:"fdb_held_event_map"`
 	FdbMap                 *ebpf.MapSpec `ebpf:"fdb_map"`
 	FdbOwnerMap            *ebpf.MapSpec `ebpf:"fdb_owner_map"`
 	FibGlobalModeMap       *ebpf.MapSpec `ebpf:"fib_global_mode_map"`
@@ -608,6 +609,7 @@ type BpfMaps struct {
 	EsiMap                 *ebpf.Map `ebpf:"esi_map"`
 	EsiPeerMap             *ebpf.Map `ebpf:"esi_peer_map"`
 	FdbEventRb             *ebpf.Map `ebpf:"fdb_event_rb"`
+	FdbHeldEventMap        *ebpf.Map `ebpf:"fdb_held_event_map"`
 	FdbMap                 *ebpf.Map `ebpf:"fdb_map"`
 	FdbOwnerMap            *ebpf.Map `ebpf:"fdb_owner_map"`
 	FibGlobalModeMap       *ebpf.Map `ebpf:"fib_global_mode_map"`
@@ -680,6 +682,7 @@ func (m *BpfMaps) Close() error {
 		m.EsiMap,
 		m.EsiPeerMap,
 		m.FdbEventRb,
+		m.FdbHeldEventMap,
 		m.FdbMap,
 		m.FdbOwnerMap,
 		m.FibGlobalModeMap,

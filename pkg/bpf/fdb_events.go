@@ -14,8 +14,8 @@ import (
 // remote or static entry the XDP learner may not replace (a host that moved
 // here from another PE). The FDB watcher has the route applier give up the
 // entry it holds (MAC Mobility) and writes the local one. The data plane
-// does not send it yet; until it does, an xdp-mode bridge domain learns such
-// a MAC only once the remote entry is gone.
+// sends it at most once a second per MAC (fdb_held_event_map), and not for
+// a remote entry on a segment this PE attaches.
 const (
 	FdbEventAdd        uint8 = 1
 	FdbEventMove       uint8 = 2

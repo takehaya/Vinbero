@@ -365,6 +365,84 @@ func TestXDPBumLearningEvents(t *testing.T) {
 	})
 }
 
+// TestXDPBumReportsMACHeldByAnEntry: in an xdp-mode BD, a frame from a
+// local port whose source MAC has an entry the learner may not replace is
+// reported as FDB_EVENT_REMOTE_HELD, once per second per MAC, and the entry
+// stays for the control plane to replace.
+func TestXDPBumReportsMACHeldByAnEntry(t *testing.T) {
+	src := net.HardwareAddr{0x00, 0x00, 0x00, 0x00, 0x00, 0x01} // newTestEthernet's source
+	esi := [ESILen]byte{0, 0xaa, 1}
+	for _, tc := range []struct {
+		name     string
+		entry    FdbEntry
+		attached bool // esi is a segment this PE attaches
+		want     bool
+	}{
+		{name: "a route's remote entry", entry: FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3}, want: true},
+		{name: "a remote entry learned from the core", entry: FdbEntry{IsRemote: 1, PeerIndex: 3, LastSeen: 1}, want: true},
+		{name: "a static entry on another port", entry: FdbEntry{Oif: 9, IsStatic: 1}, want: true},
+		{name: "a route's entry on a segment of another PE", entry: FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, Esi: esi}, want: true},
+		{name: "a static entry on this port", entry: FdbEntry{Oif: 1, IsStatic: 1}},
+		{name: "a route's entry on a segment this PE attaches", entry: FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, Esi: esi}, attached: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newXDPBumHelper(t)
+			h.bumAC(1)
+			installFloodDevmaps(t, h.objs)
+			if tc.attached {
+				local, _ := ParseIPv6("fc00::1")
+				must(t, "CreateEsi", h.mapOps.CreateEsi(esi, NewEsiEntry(EsiConfig{LocalAttached: true, LocalPeSrcAddr: local})))
+			}
+			key := buildFdbKey(bumTestBD, src)
+			tc.entry.BdId = bumTestBD
+			must(t, "put the entry", h.objs.FdbMap.Put(key, &tc.entry))
+			rd := drainFdbEvents(t, h.objs)
+
+			h.run(vlanFrame(t, bcast))
+			ev, ok := nextFdbEvent(t, rd)
+			if !tc.want {
+				if ok {
+					t.Fatalf("got %+v, want no event", ev)
+				}
+				return
+			}
+			if !ok || ev.Kind != FdbEventRemoteHeld || ev.BdID != bumTestBD || ev.MAC.String() != src.String() || ev.Oif != 1 {
+				t.Fatalf("event %+v (ok=%v), want REMOTE_HELD bd %d mac %s oif 1", ev, ok, bumTestBD, src)
+			}
+			var got FdbEntry
+			must(t, "read the entry", h.objs.FdbMap.Lookup(key, &got))
+			if got.IsRemote != tc.entry.IsRemote || got.Oif != tc.entry.Oif || got.IsStatic != tc.entry.IsStatic {
+				t.Fatalf("entry %+v, want it to stay %+v", got, tc.entry)
+			}
+
+			// The next frame within the interval is not reported.
+			h.run(vlanFrame(t, bcast))
+			if ev, ok := nextFdbEvent(t, rd); ok {
+				t.Fatalf("second frame: got %+v, want none within the interval", ev)
+			}
+			// Once the interval has passed, it is.
+			past := CurrentKtimeNs() - 2_000_000_000
+			must(t, "age the last report", h.objs.FdbHeldEventMap.Put(key, past))
+			h.run(vlanFrame(t, bcast))
+			if ev, ok := nextFdbEvent(t, rd); !ok || ev.Kind != FdbEventRemoteHeld {
+				t.Fatalf("after the interval: event %+v (ok=%v), want REMOTE_HELD", ev, ok)
+			}
+		})
+	}
+
+	t.Run("tc mode reports nothing", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.bumAC(1)
+		must(t, "put the entry", h.objs.FdbMap.Put(buildFdbKey(bumTestBD, src),
+			&FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 3, BdId: bumTestBD}))
+		rd := drainFdbEvents(t, h.objs)
+		h.run(vlanFrame(t, bcast))
+		if ev, ok := nextFdbEvent(t, rd); ok {
+			t.Fatalf("tc mode must not emit events: got %+v", ev)
+		}
+	})
+}
+
 // ===== replication plan and devmap egress program =====
 //
 // BPF_PROG_TEST_RUN does not perform the broadcast, so a test plays both

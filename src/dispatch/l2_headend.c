@@ -4,6 +4,26 @@
 // Included from xdp_prog.c — not compiled standalone.
 // Depends on headend/srv6_encaps_l2.h (must be included before this file).
 
+// Report a local frame whose source MAC has an entry the learner may not
+// replace (FDB_EVENT_REMOTE_HELD), at most once per
+// FDB_HELD_EVENT_INTERVAL_NS per MAC. A remote entry on a segment this PE
+// attaches is the host's other link, not a move, and is not reported.
+static __always_inline void fdb_report_held(const struct fdb_key *key, const struct fdb_entry *entry,
+                                            __u32 ifindex)
+{
+    if (!esi_is_zero(entry->esi) && esi_is_local_attached(entry->esi))
+        return;
+    __u64 now = bpf_ktime_get_ns();
+    __u64 *last = bpf_map_lookup_elem(&fdb_held_event_map, key);
+    if (last && now - *last < FDB_HELD_EVENT_INTERVAL_NS)
+        return;
+    if (last)
+        *last = now;
+    else
+        bpf_map_update_elem(&fdb_held_event_map, key, &now, BPF_ANY);
+    bum_fdb_event_emit(key->bd_id, key->mac, ifindex, FDB_EVENT_REMOTE_HELD);
+}
+
 static __always_inline void fdb_learn_source(
     struct xdp_md *ctx,
     struct ethhdr *eth,
@@ -25,8 +45,14 @@ static __always_inline void fdb_learn_source(
     }
 
     union fdb_forward old = fdb_read_forward(existing);
-    if (old.is_static)
+    // In an xdp-mode BD no bridge sees the frame: report it when the entry
+    // stands in the learner's way. A static entry on this very port is
+    // where the host is.
+    if (old.is_static) {
+        if (bum_mode == BUM_MODE_XDP && (old.is_remote || old.oif != ctx->ingress_ifindex))
+            fdb_report_held(&key, existing, ctx->ingress_ifindex);
         return;
+    }
     if (!old.is_remote && old.oif != ctx->ingress_ifindex) {
         union fdb_forward next = { .oif = ctx->ingress_ifindex };
         if (fdb_replace_forward(existing, old, next)) {
@@ -37,6 +63,8 @@ static __always_inline void fdb_learn_source(
         }
     } else if (!old.is_remote || !bd_peer_index_is_es(old.peer_index)) {
         existing->last_seen = bpf_ktime_get_ns();
+        if (old.is_remote && bum_mode == BUM_MODE_XDP)
+            fdb_report_held(&key, existing, ctx->ingress_ifindex);
     }
 }
 
