@@ -315,3 +315,45 @@ func TestApplyMUP_PathsPerKeyBound(t *testing.T) {
 		t.Errorf("%d sessions, %d uplinks after every kept path was withdrawn", len(a.mupT2ST), len(fh.mupUplink))
 	}
 }
+
+// A binding change that drops a session's first path, leaving the session in
+// the same VRF, writes it again as the route of the path that comes first now.
+func TestApplyMUP_BindingChangeRewritesSessionInItsVRF(t *testing.T) {
+	const (
+		rd   = "65100:1"
+		upf  = "192.0.2.100"
+		teid = uint32(0x100)
+	)
+	bind := func(vm *vrfbgp.Manager, rts ...string) {
+		pol := vrfbgp.FamilyPolicy{}
+		for _, rt := range rts {
+			pol.RouteTargets = append(pol.RouteTargets, vrfbgp.RouteTarget{RT: rt, Direction: vrfbgp.DirectionImport})
+		}
+		if err := vm.Bind(vrfbgp.Binding{VRFName: "vrf-a", Families: map[bgp.Family]vrfbgp.FamilyPolicy{bgp.FamilyMUPIPv4: pol}}); err != nil {
+			t.Fatalf("Bind: %v", err)
+		}
+	}
+	vm := vrfbgp.NewManager()
+	bind(vm, "100:1", "100:2")
+	id, _ := vm.VRF().IDForName("vrf-a")
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	via1 := fromPath(mupT2ST(rd, upf, teid, 32, 0, 0, "fd00:3:3:c::"), mupRR1, false, false)
+	via1.MUP.RTs = []string{"100:1"}
+	via2 := fromPath(mupT2ST(rd, upf, teid, 32, 0, 0, "fd00:3:3:d::"), mupRR2, false, false)
+	via2.MUP.RTs = []string{"100:2"}
+	a.Apply(via1)
+	a.Apply(via2)
+	if err := vm.Unbind("vrf-a"); err != nil {
+		t.Fatalf("Unbind: %v", err)
+	}
+	bind(vm, "100:2")
+	if got, _ := vm.VRF().IDForName("vrf-a"); got != id {
+		t.Fatalf("vrf-a got id %d again, was %d", got, id)
+	}
+	a.ReconcileMUPUplinkInstances()
+	e := fh.mupUplink[mupUplinkKey{id, upf, teid, 32}]
+	if e == nil || netip.AddrFrom16(e.Segments[0]).String() != "fd00:3:3:d::" {
+		t.Errorf("uplink = %+v, want rr2's SID fd00:3:3:d:: in vrf-a", e)
+	}
+}
