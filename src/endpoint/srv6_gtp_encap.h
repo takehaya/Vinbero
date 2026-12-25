@@ -81,7 +81,7 @@ static __always_inline int gtp_e_fib_action(
 // Receives: [Eth][IPv6(DA=SID)][SRH?][Inner IP]
 // Produces: [Eth][IPv4][UDP:2152][GTP-U(E=1)][PDU Session Container][Inner IP]
 //
-// 1. Verify SL == 0 (last segment) when SRH is present
+// 1. Verify SL == 0 (last segment) when SRH is present, else drop
 // 2. Decode Args.Mob.Session from DA → gtp4_dst, TEID, QFI, RQI
 // 3. Strip outer IPv6 (+ SRH if present) → [Eth][Inner IP]
 // 4. Prepend IPv4 + UDP + GTP-U + PDU Session Container
@@ -267,9 +267,10 @@ static __always_inline int process_end_m_gtp4_e(
 {
     if (!aux) return XDP_DROP;
 
-    // SL must be 0 (we are the last segment).
+    // End.M.GTP4.E ends the segment list: RFC 9433 §6.6 S02-S03 discard a
+    // packet with Segments Left != 0.
     if (srh->segments_left != 0)
-        return XDP_PASS;
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     struct gtp4e_args args;
     if (gtp4e_parse_args(ctx, ip6h, aux, &args) != 0)

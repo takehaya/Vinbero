@@ -88,7 +88,8 @@ func (EsiRedundancyMode) EnumDescriptor() ([]byte, []int) {
 //     H_ENCAPS or H_ENCAPS_RED; UNSPECIFIED runs H_INSERT or H_ENCAPS; End.B6.Encaps
 //     requires src_addr, the IPv6 source of the outer header, which End.B6 does not use)
 //   - End.X: nexthop (required, an IPv6 address)
-//   - End.M.GTP6.E: src_addr + dst_addr (required, IPv6 addresses of the outer header)
+//   - End.M.GTP6.E: src_addr + dst_addr (required, IPv6 addresses of the outer header;
+//     a packet with Segments Left 1 goes to its SRH[0] instead of dst_addr)
 //   - End/End.T: basic SRv6 transit, no extra fields needed
 type SidFunction struct {
 	state         protoimpl.MessageState

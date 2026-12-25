@@ -347,7 +347,8 @@ static __always_inline int process_end_m_gtp6_d_di(
 // QFI before TEID with QFI in the high 6 bits -- see srv6_gtp.h):
 //   byte 0: flags = (QFI << 2) | (R << 1) | U
 //   bytes 1-4: TEID (big-endian)
-// Outer IPv6 src/dst come from the auxiliary entry, not from the SID.
+// Outer IPv6 src/dst come from the auxiliary entry, not from the SID; with
+// Segments Left 1 the destination is SRH[0] (gtp6e_dst_from_srh).
 struct gtp6e_args {
     __u32 teid;
     __u8 qfi;
@@ -386,6 +387,25 @@ static __always_inline int gtp6e_parse_args(
 
     __builtin_memcpy(out->src_addr, aux->gtp6e.src_addr, 16);
     __builtin_memcpy(out->dst_addr, aux->gtp6e.dst_addr, 16);
+    return 0;
+}
+
+// RFC 9433 §6.5 S01 (upper-layer processing): with Segments Left 1, the gNB
+// address is SRH[0], the last segment, behind this SID. It replaces the aux
+// destination in out. Returns 0, or -1 when the SRH holds no SRH[1] (this
+// SID) or the packet is shorter than SRH[0].
+static __always_inline int gtp6e_dst_from_srh(
+    struct xdp_md *ctx,
+    struct ipv6_sr_hdr *srh,
+    struct gtp6e_args *out)
+{
+    void *data_end = (void *)(long)ctx->data_end;
+    if (!srh_has_segment(srh, 1))
+        return -1;
+    __u8 *seg0 = (__u8 *)srh + 8;
+    if ((void *)(seg0 + IPV6_ADDR_LEN) > data_end)
+        return -1;
+    __builtin_memcpy(out->dst_addr, seg0, IPV6_ADDR_LEN);
     return 0;
 }
 
@@ -454,7 +474,11 @@ static __always_inline int gtp6e_build_and_redirect(
     return gtp_e_fib_action(ctx, new_eth, ret, &p);
 }
 
-// SRH-present (RFC 9433 §6.2 nominal) variant.
+// SRH-present variant. RFC 9433 §6.5 makes End.M.GTP6.E the penultimate
+// SID: Segments Left 1, the gNB in SRH[0] (S02-S03 discard any other
+// value). Vinbero also takes Segments Left 0, this SID being the last one,
+// with the gNB from the SID's aux, as for the reduced encap below: one gNB
+// per SID, an extension of its own. Segments Left 2 or more is dropped.
 static __always_inline int process_end_m_gtp6_e(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
@@ -465,13 +489,15 @@ static __always_inline int process_end_m_gtp6_e(
 {
     if (!aux) return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
-    // SL must be 0 (we are the last segment).
-    if (srh->segments_left != 0)
-        return XDP_PASS;
+    __u8 sl = srh->segments_left;
+    if (sl > 1)
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     struct gtp6e_args args;
     if (gtp6e_parse_args(ctx, ip6h, aux, &args) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
+    if (sl == 1 && gtp6e_dst_from_srh(ctx, srh, &args) != 0)
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     __u8 rx_macs[2 * ETH_ALEN];
     if (gtp_e_save_macs(ctx, rx_macs) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
