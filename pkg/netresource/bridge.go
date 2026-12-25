@@ -13,9 +13,10 @@ import (
 // persists it. A tracked bridge gets the members its record lists along with
 // the requested ones (planRecorded), also when its device is gone and this
 // call makes a new one. On a persist failure the kernel device and the
-// in-memory record are NOT rolled back: the error is returned so the caller
-// sees the divergence, a retry re-adopts and converges, and the next
-// successful persist writes the whole state anyway.
+// in-memory record are NOT rolled back: the ifindex is returned with the
+// error (as CreateVrf does), so the caller can attach the facet the record
+// already names and report the divergence; a retry re-adopts and converges,
+// and the next successful persist writes the whole state anyway.
 //
 // A create or adopt that fails before that gives every member it moved back
 // to the master it had, and removes the bridge it made.
@@ -58,7 +59,7 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 	}
 	g := m.ensureBridgeInState(name, bdID, plan, ifindex, ownerVRF)
 	if err := m.waitDurable(g); err != nil {
-		return 0, fmt.Errorf("persist state after %s bridge %s: %w", done, name, err)
+		return ifindex, fmt.Errorf("persist state after %s bridge %s: %w", done, name, err)
 	}
 	if existing == nil {
 		m.logger.Info("Created bridge",

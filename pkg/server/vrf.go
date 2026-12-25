@@ -863,9 +863,12 @@ func (s *VrfServer) VrfBridgeAttach(
 		BdID:    bdID,
 		Members: br.GetMembers(),
 	}, s.bridges)
-	if err != nil {
+	if err != nil && attached.Bridge == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	// From here on the facet is attached, also when only the bridge's
+	// record was not written: the attach finishes and reports that.
+	unsaved := err
 	s.fdb.RegisterBridge(int(attached.Bridge.Ifindex), bdID)
 	s.checkBridgeMembers(attached.Bridge.Name, attached.Bridge.Members)
 	followErr := s.followBridgeLocked(vrfName, prevIfindex, attached)
@@ -888,8 +891,15 @@ func (s *VrfServer) VrfBridgeAttach(
 			s.evpnReplay()
 		}
 	}
-	if err := s.mgr.Save(); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, notSaved("bridge attached", err))
+	if err := s.mgr.Save(); unsaved == nil {
+		unsaved = err
+	}
+	if unsaved != nil {
+		err := notSaved("bridge attached", unsaved)
+		if followErr != nil {
+			err = fmt.Errorf("%w; and %w", err, followErr)
+		}
+		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	if followErr != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("bridge attached, but %w", followErr))
