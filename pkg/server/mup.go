@@ -378,13 +378,11 @@ func (s *MupServer) checkCapLocked(key mupLocalKey) error {
 func (s *MupServer) setPersistedLocked(b *routeBatch, key mupLocalKey, mr bgp.MUPRoute) {
 	s.mu.Lock()
 	prev, hadPrev := s.routes[key]
-	prevUnrestored := s.unrestored
-	s.unrestored = dropUnrestoredMup(s.unrestored, s.advertiser, key)
+	dropUnrestored(b, &s.mu, &s.unrestored, matchMupKey(s.advertiser, key))
 	s.setRouteLocked(key, mr)
 	s.mu.Unlock()
 	b.change(func() {
 		s.mu.Lock()
-		s.unrestored = prevUnrestored
 		if hadPrev {
 			s.setRouteLocked(key, prev)
 		} else {
@@ -426,29 +424,16 @@ func (s *MupServer) snapshotManagedLocked() []netresource.ManagedMupRoute {
 	return out
 }
 
-func dropUnrestoredMup(in []netresource.ManagedMupRoute, adv any, key mupLocalKey) []netresource.ManagedMupRoute {
-	kept, _ := splitUnrestoredMup(in, adv, key)
-	return kept
-}
-
-// splitUnrestoredMup splits in into the records whose key is not key and
-// those whose key is.
-func splitUnrestoredMup(in []netresource.ManagedMupRoute, adv any, key mupLocalKey) (kept, removed []netresource.ManagedMupRoute) {
-	if len(in) == 0 {
-		return in, nil
-	}
-	kept = make([]netresource.ManagedMupRoute, 0, len(in))
-	for _, rec := range in {
-		if mr, err := parseManagedMUPRoute(rec); err == nil {
-			mr.RD = canonicalizeRD(adv, mr.RD)
-			if mupKeyFor(mr) == key {
-				removed = append(removed, rec)
-				continue
-			}
+// matchMupKey selects the records of the MUP route key.
+func matchMupKey(adv any, key mupLocalKey) func(netresource.ManagedMupRoute) bool {
+	return func(rec netresource.ManagedMupRoute) bool {
+		mr, err := parseManagedMUPRoute(rec)
+		if err != nil {
+			return false
 		}
-		kept = append(kept, rec)
+		mr.RD = canonicalizeRD(adv, mr.RD)
+		return mupKeyFor(mr) == key
 	}
-	return kept, removed
 }
 
 func (s *MupServer) MupCreate(
@@ -519,19 +504,14 @@ func (s *MupServer) removePersistedLocked(b *routeBatch, key mupLocalKey) (bgp.M
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, existed := s.routes[key]
-	prevUnrestored := s.unrestored
-	nextUnrestored, removed := splitUnrestoredMup(s.unrestored, s.advertiser, key)
-	if !existed && len(removed) == 0 {
-		return bgp.MUPRoute{}, false, nil
+	removed := dropUnrestored(b, &s.mu, &s.unrestored, matchMupKey(s.advertiser, key))
+	if !existed {
+		return bgp.MUPRoute{}, false, removed
 	}
 	s.deleteRouteLocked(key)
-	s.unrestored = nextUnrestored
 	b.change(func() {
 		s.mu.Lock()
-		if existed {
-			s.setRouteLocked(key, prev)
-		}
-		s.unrestored = prevUnrestored
+		s.setRouteLocked(key, prev)
 		s.mu.Unlock()
 	}, nil)
 	return prev, existed, removed

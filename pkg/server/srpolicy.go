@@ -182,15 +182,13 @@ func (s *SrPolicyServer) upsertOneLocked(ctx context.Context, b *routeBatch, def
 		}
 	}
 	s.mu.Lock()
-	prevUnrestored := s.unrestored
-	s.unrestored = dropUnrestoredSrPolicy(s.unrestored, key)
+	dropUnrestored(b, &s.mu, &s.unrestored, matchSrPolicyKey(key))
 	s.saved[key] = rec
 	s.mu.Unlock()
 
 	advertised := def.GetAdvertise() && advErr == nil
 	b.change(func() {
 		s.mu.Lock()
-		s.unrestored = prevUnrestored
 		if hadPrev {
 			s.saved[key] = prev
 		} else {
@@ -245,35 +243,12 @@ func (s *SrPolicyServer) saveLocked() error {
 	return s.store.SaveRuntimeSrPolicies(snap)
 }
 
-func hasUnrestoredSrPolicy(in []netresource.ManagedSrPolicy, key srPolicyLocalKey) bool {
-	for _, rec := range in {
-		if ep, err := netip.ParseAddr(rec.Endpoint); err == nil && rec.Color == key.color && ep == key.endpoint {
-			return true
-		}
+// matchSrPolicyKey selects the records of the SR Policy key.
+func matchSrPolicyKey(key srPolicyLocalKey) func(netresource.ManagedSrPolicy) bool {
+	return func(rec netresource.ManagedSrPolicy) bool {
+		ep, err := netip.ParseAddr(rec.Endpoint)
+		return err == nil && rec.Color == key.color && ep == key.endpoint
 	}
-	return false
-}
-
-func dropUnrestoredSrPolicy(in []netresource.ManagedSrPolicy, key srPolicyLocalKey) []netresource.ManagedSrPolicy {
-	kept, _ := splitUnrestoredSrPolicy(in, key)
-	return kept
-}
-
-// splitUnrestoredSrPolicy splits in into the records whose key is not key
-// and those whose key is.
-func splitUnrestoredSrPolicy(in []netresource.ManagedSrPolicy, key srPolicyLocalKey) (kept, removed []netresource.ManagedSrPolicy) {
-	if len(in) == 0 {
-		return in, nil
-	}
-	kept = make([]netresource.ManagedSrPolicy, 0, len(in))
-	for _, rec := range in {
-		if ep, err := netip.ParseAddr(rec.Endpoint); err == nil && rec.Color == key.color && ep == key.endpoint {
-			removed = append(removed, rec)
-			continue
-		}
-		kept = append(kept, rec)
-	}
-	return kept, removed
 }
 
 // srPolicyAdvertiseKey is the BGP SR Policy NLRI key for advertising or
@@ -376,24 +351,18 @@ func (s *SrPolicyServer) deleteOneLocked(ctx context.Context, b *routeBatch, key
 	}
 	inCtrl := s.ctrl.HasLocalSRPolicy(key.GetColor(), endpoint)
 	s.mu.Lock()
-	inUnrestored := hasUnrestoredSrPolicy(s.unrestored, k)
-	prev, hadPrev := s.saved[k]
-	prevUnrestored := s.unrestored
-	if !inCtrl && !inUnrestored {
+	removed := dropUnrestored(b, &s.mu, &s.unrestored, matchSrPolicyKey(k))
+	if !inCtrl && len(removed) == 0 {
 		s.mu.Unlock()
 		return errNoLocalSrPolicy
 	}
-	var removed []netresource.ManagedSrPolicy
-	s.unrestored, removed = splitUnrestoredSrPolicy(s.unrestored, k)
+	prev, hadPrev := s.saved[k]
 	delete(s.saved, k)
 	s.mu.Unlock()
-	if hadPrev || inUnrestored {
+	if hadPrev {
 		b.change(func() {
 			s.mu.Lock()
-			s.unrestored = prevUnrestored
-			if hadPrev {
-				s.saved[k] = prev
-			}
+			s.saved[k] = prev
 			s.mu.Unlock()
 		}, nil)
 	}

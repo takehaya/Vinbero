@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -33,6 +34,9 @@ type routeBatch struct {
 	resave  []int
 	claimed map[any]int
 	aliases []routeAlias
+	// owned holds the unrestored lists (dropUnrestored) the request has a
+	// copy of its own of.
+	owned map[any]struct{}
 }
 
 // routeAlias is an entry that names the key of an earlier entry of a
@@ -92,6 +96,55 @@ func (b *routeBatch) sameAs(of int, result func(error) error) {
 // reinserted says that the running after put its entry's record back, so
 // the records are saved again.
 func (b *routeBatch) reinserted() { b.resave = append(b.resave, b.cur) }
+
+// dropUnrestored removes the records match selects from *list, a table's
+// unrestored records, for the batch b and returns them. The caller holds mu,
+// which guards *list.
+//
+// The first entry of the request that removes a record keeps *list as it
+// was and gives the request a copy of its own, which this entry and the
+// later ones filter in place; a failed save puts back the list kept. A
+// request so holds two copies of the list at most, whatever its entries
+// match, where keeping the list as each entry found it held one copy per
+// entry until the save. The list goes back as it was, order and all: the
+// order is the saved file's, and among the records of one MUP route key a
+// restart keeps the last one that restores (restoreLastOf).
+func dropUnrestored[V any](b *routeBatch, mu sync.Locker, list *[]V, match func(V) bool) []V {
+	first := slices.IndexFunc(*list, match)
+	if first < 0 {
+		return nil
+	}
+	if _, ok := b.owned[list]; ok {
+		// The entry made a change, so it reports a failed save; the first
+		// entry's change puts the list back.
+		b.change(func() {}, nil)
+	} else {
+		before := *list
+		*list = slices.Clone(before)
+		if b.owned == nil {
+			b.owned = make(map[any]struct{})
+		}
+		b.owned[list] = struct{}{}
+		b.change(func() {
+			mu.Lock()
+			*list = before
+			mu.Unlock()
+		}, nil)
+	}
+	l := *list
+	kept := l[:first]
+	var removed []V
+	for _, v := range l[first:] {
+		if match(v) {
+			removed = append(removed, v)
+			continue
+		}
+		kept = append(kept, v)
+	}
+	clear(l[len(kept):])
+	*list = kept
+	return removed
+}
 
 // runRouteBatch applies items under opMu, one call of apply each, and saves
 // the records once (save). It returns the error of each item, in order. An

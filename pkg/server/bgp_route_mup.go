@@ -200,14 +200,7 @@ func (s *BgpRouteServer) advertiseOneMupLocked(ctx context.Context, b *routeBatc
 		return err
 	}
 	rec := managedMupFromRoute(mr)
-	matchMup := func(m netresource.ManagedMupRoute) bool {
-		pmr, err := parseManagedMUPRoute(m)
-		if err != nil {
-			return false
-		}
-		pmr.RD = canonicalizeRD(s.mup, pmr.RD)
-		return mupKeyFor(pmr) == key
-	}
+	matchMup := matchMupKey(s.mup, key)
 	persistBgpUpsert(b, s.persist, s.persist.mup, key, rec, &s.persist.unrestored.Mup, matchMup,
 		func(ctx context.Context, key mupLocalKey, prev netresource.ManagedMupRoute, hadPrev bool) error {
 			if !hadPrev {
@@ -244,14 +237,7 @@ func (s *BgpRouteServer) withdrawOneMupLocked(ctx context.Context, b *routeBatch
 	if s.mupConflictCheck != nil && s.mupConflictCheck(key) {
 		return fmt.Errorf("MUP route %s is managed by MupService; use MupDelete", mupRouteID(r))
 	}
-	matchMup := func(m netresource.ManagedMupRoute) bool {
-		pmr, err := parseManagedMUPRoute(m)
-		if err != nil {
-			return false
-		}
-		pmr.RD = canonicalizeRD(s.mup, pmr.RD)
-		return mupKeyFor(pmr) == key
-	}
+	matchMup := matchMupKey(s.mup, key)
 	d := persistBgpDelete(b, s.persist, s.persist.mup, key, &s.persist.unrestored.Mup, matchMup)
 	withdrawAfterSave(b, d, func(ctx context.Context) error {
 		if err := withdrawMUPRoute(ctx, s.mup, mr); err != nil {

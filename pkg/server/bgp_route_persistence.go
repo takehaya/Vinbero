@@ -110,30 +110,6 @@ func persistAppendUnrestored[V any](p *bgpRoutePersistence, dst *[]V, vals ...V)
 	p.mu.Unlock()
 }
 
-func filterOut[V any](in []V, match func(V) bool) []V {
-	if len(in) == 0 || match == nil {
-		return in
-	}
-	var out []V
-	changed := false
-	for i, v := range in {
-		if match(v) {
-			if !changed {
-				out = append(out, in[:i]...)
-				changed = true
-			}
-			continue
-		}
-		if changed {
-			out = append(out, v)
-		}
-	}
-	if !changed {
-		return in
-	}
-	return out
-}
-
 // persistBgpUpsert sets the record of key in memory for the batch b and
 // drops the unrestored records match selects. rollback puts BGP back to prev
 // (withdraws key when !hadPrev) when the batch's save fails. The caller
@@ -141,13 +117,11 @@ func filterOut[V any](in []V, match func(V) bool) []V {
 func persistBgpUpsert[K comparable, V any](b *routeBatch, p *bgpRoutePersistence, m map[K]V, key K, val V, unrestored *[]V, match func(V) bool, rollback func(ctx context.Context, key K, prev V, hadPrev bool) error) {
 	p.mu.Lock()
 	prev, hadPrev := m[key]
-	prevUnrestored := *unrestored
-	*unrestored = filterOut(prevUnrestored, match)
+	dropUnrestored(b, &p.mu, unrestored, match)
 	m[key] = val
 	p.mu.Unlock()
 	b.change(func() {
 		p.mu.Lock()
-		*unrestored = prevUnrestored
 		if hadPrev {
 			m[key] = prev
 		} else {
@@ -203,26 +177,14 @@ func persistBgpDelete[K comparable, V any](b *routeBatch, p *bgpRoutePersistence
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	d.prev, d.hadPrev = m[key]
-	prevUnrestored := *unrestored
-	next := filterOut(prevUnrestored, match)
-	if len(next) != len(prevUnrestored) {
-		for _, v := range prevUnrestored {
-			if match(v) {
-				d.removed = append(d.removed, v)
-			}
-		}
-	}
-	if !d.changed() {
+	d.removed = dropUnrestored(b, &p.mu, unrestored, match)
+	if !d.hadPrev {
 		return d
 	}
 	delete(m, key)
-	*unrestored = next
 	b.change(func() {
 		p.mu.Lock()
-		if d.hadPrev {
-			m[key] = d.prev
-		}
-		*unrestored = prevUnrestored
+		m[key] = d.prev
 		p.mu.Unlock()
 	}, nil)
 	return d
@@ -248,18 +210,7 @@ func withdrawAfterSave[K comparable, V any](b *routeBatch, d bgpDeletion[K, V], 
 func persistBgpDeleteUnrestored[V any](b *routeBatch, p *bgpRoutePersistence, unrestored *[]V, match func(V) bool) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	prevUnrestored := *unrestored
-	nextUnrestored := filterOut(prevUnrestored, match)
-	if len(nextUnrestored) == len(prevUnrestored) {
-		return false
-	}
-	*unrestored = nextUnrestored
-	b.change(func() {
-		p.mu.Lock()
-		*unrestored = prevUnrestored
-		p.mu.Unlock()
-	}, nil)
-	return true
+	return len(dropUnrestored(b, &p.mu, unrestored, match)) > 0
 }
 
 // saveRoutes saves the records of every route as memory holds them. The
