@@ -724,3 +724,48 @@ func TestSidHold_FailedAuxWriteReadsTheEntry(t *testing.T) {
 		}
 	}
 }
+
+// A SID shorter than /48 is deleted at once at any hold time: its held
+// marker would drop every vrf 0 IPv6 packet under it that matches no longer
+// SID, SRv6 or not. A /48 (an F3216 uN) is still held, and so is a held
+// short key that a start finds only with a zero hold time.
+func TestSidHold_ShortPrefixIsNotHeld(t *testing.T) {
+	m := holdOps(t, holdTime, 0)
+	const def, short, un = "::/0", "fd00::/16", "fd00:1:5::/48"
+	for _, p := range []string{def, short, un} {
+		mustCreateAs(t, m, p, OwnerRPC, idA)
+		if err := m.DeleteSidFunction(p, OwnerRPC); err != nil {
+			t.Fatalf("delete %s: %v", p, err)
+		}
+	}
+	for _, p := range []string{def, short} {
+		if _, ok, owner, _, hasRow := rows(t, m, p); ok || owner != "" || hasRow {
+			t.Errorf("%s: entry %v, owner %q, row %v after the removal, want none", p, ok, owner, hasRow)
+		}
+		if _, held := m.sidHolds[*mustKey(t, p)]; held {
+			t.Errorf("%s: held", p)
+		}
+		if err := createAs(m, p, OwnerRPC, idB); err != nil {
+			t.Errorf("%s: another identity cannot install it again: %v", p, err)
+		}
+	}
+	if entry, ok, _, id, _ := rows(t, m, un); !ok || entry != heldSidEntry || id != idA {
+		t.Errorf("%s: entry %+v (%v), identity %q, want held for %q", un, entry, ok, id, idA)
+	}
+
+	// A held ::/0 left by an earlier version ends at start.
+	m2 := holdOps(t, holdTime, 0)
+	mustCreateAs(t, m2, def, OwnerRPC, idA)
+	if err := m2.objs.SidFunctionMap.Put(mustKey(t, def), &heldSidEntry); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := m2.RecoverSidHolds(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _, _, hasRow := rows(t, m2, def); ok || hasRow {
+		t.Errorf("held %s stays after start (entry %v, row %v)", def, ok, hasRow)
+	}
+	if _, held := m2.sidHolds[*mustKey(t, def)]; held {
+		t.Errorf("held %s restarted its hold", def)
+	}
+}

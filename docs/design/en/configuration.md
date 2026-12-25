@@ -211,6 +211,8 @@ settings:
 
 The number of seconds a deleted SID's address is held for the owner that installed the SID. Packets that arrive at a held address are dropped, and only the same owner can install a SID at that address again. You can list holds with `vinbero sid hold list` and end one with `vinbero sid hold release`. With `0`, a deleted address is freed at once, and holds left by the previous run are also ended at startup.
 
+A SID whose prefix is shorter than /48 is never held: it is freed at once at any value, and a hold of one left by an earlier version is ended at startup. A held address drops every IPv6 packet of the default VRF under it that no longer SID matches, so a hold of `::/0` or of another short prefix would drop traffic to addresses that are not SIDs of this node, SRv6 or not. A locator gives no SID shorter than /48 (the uN, uT and End.LBS of an F3216 uSID locator are /48).
+
 When you set a value other than `0`, the allocations that avoid held addresses are those done by BGP, EVPN, `vinbero sid create --locator-ref`, and plugins allocating SIDs from a locator. Instead of using an address held for another owner, they allocate the next function value. A request that names a function value is rejected with a message saying that the address is held.
 
 The owner of a plugin's SID is determined by the plugin name, the SID name and the decap target VRF; the plugin module is not part of the owner. A plugin registered again under the same name therefore gets back the addresses held for the previous plugin, even if its module has changed.
