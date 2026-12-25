@@ -4,6 +4,9 @@
 // This file must be included AFTER xdp_map.h (needs map declarations).
 // xdp_tailcall.h defines the struct/constants; this file provides the helpers.
 
+#include <linux/ipv6.h>
+#include <bpf/bpf_endian.h>
+
 #include "core/xdp_tailcall.h"
 #include "core/xdp_stats.h"
 
