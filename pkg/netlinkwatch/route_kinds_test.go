@@ -23,8 +23,9 @@ type routeKind struct {
 
 // routeKinds are the routes the kernel adds next to the addresses of a VRF
 // port and device, and those an operator adds, with what is advertised of
-// each: broadcast, anycast and multicast routes and link-local and
-// multicast prefixes are left out, local and blackhole routes are not.
+// each: broadcast, anycast and multicast routes and IPv6 link-local and
+// multicast prefixes are left out, local and blackhole routes and IPv4
+// link-local prefixes are not.
 var routeKinds = []routeKind{
 	{name: "connected IPv4 subnet", proto: unix.RTPROT_KERNEL, typ: unix.RTN_UNICAST, cidr: "10.1.1.0/24", kept: true},
 	{name: "local IPv4 address", proto: unix.RTPROT_KERNEL, typ: unix.RTN_LOCAL, cidr: "10.1.1.1/32", kept: true},
@@ -40,7 +41,11 @@ var routeKinds = []routeKind{
 	{name: "IPv6 link-local subnet", proto: unix.RTPROT_KERNEL, typ: unix.RTN_UNICAST, cidr: "fe80::/64"},
 	{name: "local IPv6 link-local address", proto: unix.RTPROT_KERNEL, typ: unix.RTN_LOCAL, cidr: "fe80::1/128"},
 	{name: "link-local anycast", proto: unix.RTPROT_KERNEL, typ: unix.RTN_ANYCAST, cidr: "fe80::/128"},
-	{name: "IPv4 link-local subnet", proto: unix.RTPROT_KERNEL, typ: unix.RTN_UNICAST, cidr: "169.254.0.0/16"},
+	{name: "connected IPv4 link-local /16", proto: unix.RTPROT_KERNEL, typ: unix.RTN_UNICAST, cidr: "169.254.0.0/16", kept: true},
+	{name: "connected IPv4 link-local /30", proto: unix.RTPROT_KERNEL, typ: unix.RTN_UNICAST, cidr: "169.254.10.0/30", kept: true},
+	{name: "local IPv4 link-local address", proto: unix.RTPROT_KERNEL, typ: unix.RTN_LOCAL, cidr: "169.254.10.1/32", kept: true},
+	{name: "IPv4 link-local broadcast", proto: unix.RTPROT_KERNEL, typ: unix.RTN_BROADCAST, cidr: "169.254.10.3/32"},
+	{name: "static IPv4 link-local host", proto: unix.RTPROT_STATIC, typ: unix.RTN_UNICAST, cidr: "169.254.169.254/32", kept: true},
 	{name: "static unicast IPv4 multicast prefix", proto: unix.RTPROT_STATIC, typ: unix.RTN_UNICAST, cidr: "224.0.0.0/4"},
 	{name: "static unicast IPv6 multicast prefix", proto: unix.RTPROT_STATIC, typ: unix.RTN_UNICAST, cidr: "ff02::/16"},
 	{name: "IPv4-mapped IPv6 prefix", proto: unix.RTPROT_STATIC, typ: unix.RTN_UNICAST, cidr: "::ffff:10.0.0.0/120"},
@@ -113,6 +118,39 @@ func TestTableListingLeavesOutNonUnicastRoutes(t *testing.T) {
 	}
 }
 
+// A route of each kind that is redistributed is withdrawn when it is
+// deleted and no route is left for its prefix.
+func TestRouteEventsWithdrawKeptKindsOnRemoval(t *testing.T) {
+	for _, k := range routeKinds {
+		if !k.kept {
+			continue
+		}
+		t.Run(k.name, func(t *testing.T) {
+			sink := &fakeSink{}
+			w := NewRouteWatcher(sink, zap.NewNop())
+			t.Cleanup(w.Stop)
+			w.routeListFamily = func(int, uint32) ([]netlink.Route, error) { return nil, nil }
+			if err := w.RegisterTable(100, []string{"connected", "static"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := syncTable(w, 100); err != nil {
+				t.Fatal(err)
+			}
+			r := k.route(t)
+			w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: r})
+			w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_DELROUTE, Route: r})
+			if err := w.recheckRemoved(); err != nil {
+				t.Fatal(err)
+			}
+			prefix := netip.MustParsePrefix(k.cidr)
+			want := []sinkCall{{table: 100, prefix: prefix, added: true}, {table: 100, prefix: prefix, added: false}}
+			if !slices.Equal(sink.calls, want) {
+				t.Errorf("sink got %v, want %v", sink.calls, want)
+			}
+		})
+	}
+}
+
 func comparePrefix(a, b netip.Prefix) int {
 	if c := a.Addr().Compare(b.Addr()); c != 0 {
 		return c
@@ -164,8 +202,9 @@ func TestRemovalOfAPrefixWithOneSkippedAndOneKeptRoute(t *testing.T) {
 	}
 }
 
-// inSkippedPrefix takes the prefixes within a link-local or multicast range,
-// and not those that only cover one.
+// inSkippedPrefix takes the prefixes within the IPv6 link-local range or a
+// multicast range, and not those that only cover one nor IPv4 link-local
+// prefixes.
 func TestInSkippedPrefix(t *testing.T) {
 	for cidr, want := range map[string]bool{
 		"fe80::/10":          true,
@@ -176,7 +215,8 @@ func TestInSkippedPrefix(t *testing.T) {
 		"ff00::/8":           true,
 		"ff02::1/128":        true,
 		"::/0":               false,
-		"169.254.1.0/24":     true,
+		"169.254.1.0/24":     false,
+		"169.254.169.254/32": false,
 		"169.0.0.0/8":        false,
 		"239.1.1.1/32":       true,
 		"224.0.0.0/3":        false,

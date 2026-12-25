@@ -32,7 +32,7 @@ type RouteSink interface {
 // the default protocol for an unqualified `ip route add`, is intentionally
 // excluded so a casually-added route does not leak into the VPN. Of the
 // routes of these protocols, redistributed leaves out the broadcast, anycast
-// and multicast ones and the link-local and multicast prefixes.
+// and multicast ones and the IPv6 link-local and the multicast prefixes.
 var protocolNames = map[string][]int{
 	"connected": {unix.RTPROT_KERNEL},
 	"static":    {unix.RTPROT_STATIC},
@@ -1091,7 +1091,7 @@ func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]str
 // redistributed returns the prefix of a route the table's registration
 // redistributes: one of a protocol of the allowlist protos, of a type that
 // reaches a destination of its own (skippedRouteTypes), whose prefix is not
-// link-local or multicast (skippedPrefixes). It is the one check of every
+// IPv6 link-local or multicast (skippedPrefixes). It is the one check of every
 // route the watcher adds, keeps or removes, so the underlay, the built-in
 // VPN and EVPN RT5 and the claimed exports all leave out the same routes.
 func redistributed(protos map[int]struct{}, r *netlink.Route) (netip.Prefix, bool) {
@@ -1130,15 +1130,17 @@ var skippedRouteTypes = map[int]struct{}{
 	unix.RTN_MULTICAST: {},
 }
 
-// skippedPrefixes are the link-local and multicast ranges. A route whose
-// prefix lies within one is never redistributed, whatever its type: the
-// kernel adds fe80::/64 (unicast) and the local route of each port's
-// link-local address, and an address in 169.254.0.0/16 gets a connected
-// route like any other. Such an address means nothing beyond its link, and
-// a receiver that took ff00::/8 into its headend map would encapsulate the
-// Neighbor Solicitations of its own CEs.
+// skippedPrefixes are the IPv6 link-local range and the multicast ranges. A
+// route whose prefix lies within one is never redistributed, whatever its
+// type: the kernel adds fe80::/64 (unicast) and the local route of each
+// port's link-local address. Such an address means nothing beyond its link,
+// and a receiver that took ff00::/8 into its headend map would encapsulate
+// the Neighbor Solicitations of its own CEs. IPv4 169.254.0.0/16 is not
+// among them: inside a VRF it is ordinary unicast (a static route to a
+// metadata address, a /30 on a tunnel), which the headend encapsulates like
+// any other prefix, and the kernel adds no route in it on its own; its
+// broadcast routes stay out by their type.
 var skippedPrefixes = []netip.Prefix{
-	netip.MustParsePrefix("169.254.0.0/16"),
 	netip.MustParsePrefix("224.0.0.0/4"),
 	netip.MustParsePrefix("fe80::/10"),
 	netip.MustParsePrefix("ff00::/8"),

@@ -287,7 +287,7 @@ End.DT4/DT6/DT46 は decap 後に `bpf_fib_lookup(ifindex=VRF device)` で per-V
 
 data plane の lookup キーはあくまで ifindex です (kernel FIB の要求)。vrf_id と ifindex の両方を 1 つの VRF が持つことで、operator からは 1 つのオブジェクトに見えます。
 
-kernel は VRF の port と VRF device に付けた address の経路を、この table に入れます。BGP binding の `redistribute: [connected]` が広報するのは、そのうち subnet の経路と address 自身の local の経路です。VRF device に付けた IPv4 の /32 も広報します。IPv4 の broadcast address、IPv6 の anycast address と `ff00::/8` の経路、link-local と multicast の範囲の prefix (`fe80::/64` など) は広報しません ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。
+kernel は VRF の port と VRF device に付けた address の経路を、この table に入れます。BGP binding の `redistribute: [connected]` が広報するのは、そのうち subnet の経路と address 自身の local の経路です。VRF device に付けた IPv4 の /32 も広報します。IPv4 の broadcast address、IPv6 の anycast address と `ff00::/8` の経路、IPv6 の link-local と multicast の範囲の prefix (`fe80::/64` など) は広報しません。IPv4 の link-local の範囲 (`169.254.0.0/16`) の prefix は、ほかの unicast の prefix と同じように広報します ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。
 
 ### l3mdev rule
 

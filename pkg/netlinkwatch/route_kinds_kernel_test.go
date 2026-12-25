@@ -11,9 +11,11 @@ import (
 // port and device, the subnets and the addresses themselves are
 // redistributed, the /32 on the VRF device (which has only a local route)
 // included, and the IPv4 broadcast, the IPv6 anycast and multicast routes
-// and the link-local prefixes are not. A static blackhole is. A static
-// route to the broadcast address is advertised, and removed with it although
-// the kernel's broadcast route of the address is left.
+// and the IPv6 link-local prefixes are not. A static blackhole is, and so are
+// IPv4 link-local prefixes: a connected /30 and a static /32, withdrawn when
+// they go. A static route to the broadcast address is advertised, and
+// removed with it although the kernel's broadcast route of the address is
+// left.
 func TestRouteWatcherRedistributesTheUnicastRoutesOfAVRF_Kernel(t *testing.T) {
 	l, sink := kernelWatch(t, "rtkind0")
 	// A forwarding host adds the IPv6 subnet-router anycast routes.
@@ -28,7 +30,10 @@ func TestRouteWatcherRedistributesTheUnicastRoutesOfAVRF_Kernel(t *testing.T) {
 	ip(t, "-6", "addr", "add", "2001:db8:1::1/64", "dev", "rtkind0", "nodad")
 	ip(t, "addr", "add", "10.9.9.9/32", "dev", "rtkvrf")
 	ip(t, "route", "add", "blackhole", "10.50.0.0/24", "table", "100", "proto", "static")
-	for _, cidr := range []string{"10.1.1.0/24", "10.1.1.1/32", "10.9.9.9/32", "2001:db8:1::/64", "2001:db8:1::1/128", "10.50.0.0/24"} {
+	ip(t, "addr", "add", "169.254.10.1/30", "dev", "rtkind0")
+	ip(t, "route", "add", "169.254.169.254/32", "dev", "rtkind0", "table", "100", "proto", "static")
+	for _, cidr := range []string{"10.1.1.0/24", "10.1.1.1/32", "10.9.9.9/32", "2001:db8:1::/64", "2001:db8:1::1/128", "10.50.0.0/24",
+		"169.254.10.0/30", "169.254.10.1/32", "169.254.169.254/32"} {
 		waitCall(t, sink, cidr, true)
 	}
 	marker(t, sink, l.Attrs().Index, "10.29.0.1/32", "10.29.0.2/32")
@@ -37,7 +42,7 @@ func TestRouteWatcherRedistributesTheUnicastRoutesOfAVRF_Kernel(t *testing.T) {
 			t.Errorf("%s delivered as added", call.prefix)
 		}
 	}
-	for _, cidr := range []string{"10.1.1.255/32", "2001:db8:1::/128", "ff00::/8", "fe80::/64", "fe80::/128"} {
+	for _, cidr := range []string{"10.1.1.255/32", "169.254.10.3/32", "2001:db8:1::/128", "ff00::/8", "fe80::/64", "fe80::/128"} {
 		if slices.Contains(sink.get(), sinkCall{table: 100, prefix: netip.MustParsePrefix(cidr), added: true}) {
 			t.Errorf("%s delivered as added", cidr)
 		}
@@ -47,6 +52,12 @@ func TestRouteWatcherRedistributesTheUnicastRoutesOfAVRF_Kernel(t *testing.T) {
 	waitCall(t, sink, "10.1.1.255/32", true)
 	ip(t, "route", "del", "10.1.1.255/32", "dev", "rtkind0", "table", "100", "proto", "static", "metric", "100")
 	waitCall(t, sink, "10.1.1.255/32", false)
+
+	ip(t, "route", "del", "169.254.169.254/32", "dev", "rtkind0", "table", "100", "proto", "static")
+	waitCall(t, sink, "169.254.169.254/32", false)
+	ip(t, "addr", "del", "169.254.10.1/30", "dev", "rtkind0")
+	waitCall(t, sink, "169.254.10.0/30", false)
+	waitCall(t, sink, "169.254.10.1/32", false)
 }
 
 // Replacing a static route with one of protocol boot, which is not
