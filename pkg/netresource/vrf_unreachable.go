@@ -6,6 +6,7 @@ import (
 	"net"
 	"slices"
 
+	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -83,12 +84,27 @@ func (m *ResourceManager) ensureUnreachableDefault(tableID uint32) ([]string, er
 }
 
 // removeUnreachableFamilies removes the unreachable defaults of the given
-// families from the table. One already gone is not an error; any other
-// failure is logged and returned.
+// families from the table. One already gone is not an error, and neither is
+// an IPv6 default at the metric that is not an unreachable route: the kernel
+// does not compare the type of an IPv6 route it deletes, so that route, put
+// there in place of the unreachable default, is looked up and left alone
+// (ipv6UnreachableAtMetric). Any other failure is logged and returned.
 func (m *ResourceManager) removeUnreachableFamilies(tableID uint32, families []string) error {
 	var errs []error
 	for _, family := range families {
 		r := unreachableDefault(tableID, family)
+		if family == familyIPv6 {
+			there, err := m.ipv6UnreachableAtMetric(tableID)
+			if err != nil {
+				m.logger.Warn("cannot remove an unreachable default",
+					zap.Uint32("table_id", tableID), zap.String("family", family), zap.Error(err))
+				errs = append(errs, fmt.Errorf("remove unreachable default %s from table %d: %w", r.Dst, tableID, err))
+				continue
+			}
+			if !there {
+				continue
+			}
+		}
 		if err := routeDel(r); err != nil && !errors.Is(err, unix.ESRCH) {
 			m.logger.Warn("cannot remove an unreachable default",
 				zap.Uint32("table_id", tableID), zap.String("family", family), zap.Error(err))
@@ -96,6 +112,49 @@ func (m *ResourceManager) removeUnreachableFamilies(tableID uint32, families []s
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// listTableRoutesNoEncap lists one family of a table's routes, the table
+// only (netlinksub.ListTableRoutesNoEncap); tests replace it.
+var listTableRoutesNoEncap = netlinksub.ListTableRoutesNoEncap
+
+// ipv6UnreachableAtMetric reports whether the IPv6 default of the table at
+// the unreachable default's metric and protocol is an unreachable route. It
+// is false when there is none, and false with an info line when another
+// route is there: the operator's, which a delete must not take. It reads the
+// table's IPv6 routes, once per removal: a removal comes with a delete, an
+// opt-out or a table held open, not with a route.
+func (m *ResourceManager) ipv6UnreachableAtMetric(table uint32) (bool, error) {
+	var routes []netlink.Route
+	var err error
+	for range dumpAttempts {
+		if routes, err = listTableRoutesNoEncap(netlink.FAMILY_V6, table); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			break
+		}
+	}
+	switch {
+	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.EOPNOTSUPP), errors.Is(err, unix.EAFNOSUPPORT):
+		return false, nil // no such table, or no IPv6 on the host
+	case err != nil:
+		return false, fmt.Errorf("list the IPv6 routes of table %d: %w", table, err)
+	}
+	for _, r := range routes {
+		if r.Priority != unreachableDefaultMetric || r.Protocol != unix.RTPROT_BOOT {
+			continue
+		}
+		if r.Dst != nil {
+			if ones, _ := r.Dst.Mask.Size(); ones != 0 {
+				continue
+			}
+		}
+		if r.Type == unix.RTN_UNREACHABLE {
+			return true, nil
+		}
+		m.logger.Info("the IPv6 default at the unreachable default's metric is another route; it is left in the table",
+			zap.Uint32("table_id", table), zap.Int("type", r.Type))
+		return false, nil
+	}
+	return false, nil
 }
 
 // listVrfDevices returns the kernel's VRF devices; tests replace it.

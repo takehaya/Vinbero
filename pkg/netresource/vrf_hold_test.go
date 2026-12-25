@@ -292,6 +292,7 @@ func TestOpenHeldTablesLocked(t *testing.T) {
 		}
 		return nil
 	}
+	ipv6UnreachableEverywhere(t)
 	left := map[uint32]bool{}
 	listTableRoutes = func(table uint32, family int) ([]netlink.Route, error) {
 		if left[table] && family == netlink.FAMILY_V4 {
