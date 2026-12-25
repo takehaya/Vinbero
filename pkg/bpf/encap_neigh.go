@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -354,8 +355,13 @@ type resolution struct {
 
 // resolve returns the next hops of each destination. When the main table
 // cannot be read, the rule lookups still give theirs, and every destination
-// is partial.
+// is partial. The destinations are looked up in address order, whatever
+// order dsts has, so the same failures give the same error text: the
+// callers build dsts from map ranges, and warnOnce logs a lasting failure
+// once only while its text stays the same.
 func (r resolver) resolve(dsts []netip.Addr) (*resolution, error) {
+	dsts = slices.Clone(dsts)
+	slices.SortFunc(dsts, netip.Addr.Compare)
 	res := &resolution{
 		targets: make(map[netip.Addr][]NeighTarget, len(dsts)),
 		partial: map[netip.Addr]struct{}{}, failed: map[netip.Addr]struct{}{},

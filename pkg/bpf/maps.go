@@ -1687,7 +1687,7 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 		}
 		return err
 	}
-	m.releaseSupersededBuiltinAux(plan.superseded, entry.AuxIndex)
+	m.releaseSupersededBuiltinAux(key, plan.superseded, entry.AuxIndex)
 	return nil
 }
 
@@ -1794,21 +1794,16 @@ func (m *MapOperations) sidAlias(key *LpmKeyV6) (LpmKeyV6, SidFunctionEntry, boo
 	return k, e, false, nil
 }
 
-// releaseSupersededBuiltinAux frees the aux index an upsert left behind.
-// Plugin-owned indices are left alone: the owner check inside
-// WithOwnerLocked fails for them, and their lifecycle belongs to the
-// PluginAux RPCs. newIdx guards the case where nothing actually changed.
-func (m *MapOperations) releaseSupersededBuiltinAux(oldIdx, newIdx uint16) {
+// releaseSupersededBuiltinAux releases the aux index an upsert of the entry
+// at key left behind (releaseReplacedAux): its decap-VRF grant is withdrawn
+// before the index is freed. Plugin-owned indices are left alone; their
+// lifecycle belongs to the PluginAux RPCs. newIdx guards the case where
+// nothing actually changed. The caller holds sidLifecycle.
+func (m *MapOperations) releaseSupersededBuiltinAux(key *LpmKeyV6, oldIdx, newIdx uint16) {
 	if oldIdx == 0 || oldIdx == newIdx {
 		return
 	}
-	idx := uint32(oldIdx)
-	_ = m.auxAlloc.WithOwnerLocked(idx, AuxOwnerBuiltin, func() error {
-		var zero SidAuxEntry
-		_ = m.objs.SidAuxMap.Put(idx, &zero)
-		m.auxAlloc.freeOwnerLocked(idx)
-		return nil
-	})
+	m.releaseReplacedAux(key, uint32(oldIdx))
 }
 
 // CreateSidFunctionWithAuxIndex binds a SID function entry to an aux index
@@ -1862,7 +1857,7 @@ func (m *MapOperations) createSidFunctionWithAuxIndex(triggerPrefix string, entr
 	}); err != nil {
 		return err
 	}
-	m.releaseSupersededBuiltinAux(plan.superseded, entry.AuxIndex)
+	m.releaseSupersededBuiltinAux(key, plan.superseded, entry.AuxIndex)
 	return nil
 }
 

@@ -268,7 +268,7 @@ settings:
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |
 | `ecmp_group.capacity` | `1024` | `ecmp_group_map` / owner / live (`ecmp_path_map` is 8 times this) |
 | `service_ingress.capacity` | `1024` | `service_ingress_map` and `ad_cache_map` (both keyed by proxy circuit) |
-| `max_segments` | `10` | Maximum length of an SRv6 segment list |
+| `max_segments` | `10` | Has no effect: a segment list holds at most 10 segments, fixed when the data plane is built. Another value is accepted, and vinberod logs a warning at start |
 
 ```yaml
 settings:
@@ -277,7 +277,6 @@ settings:
       capacity: 8192
     fdb:
       capacity: 65536
-    max_segments: 10
 ```
 
 ### `settings.cplane_plugins.*`

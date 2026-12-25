@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"slices"
 	"time"
 
 	"go.uber.org/zap"
@@ -57,6 +58,28 @@ func (m *MapOperations) releaseAuxAt(key *LpmKeyV6, idx uint32, due time.Time) {
 func (m *MapOperations) releaseAux(key *LpmKeyV6, idx uint32) {
 	m.releaseAuxAt(key, idx, m.sidNow())
 	m.releaseQueuedAux(func(r auxRelease) bool { return r.idx == idx })
+}
+
+// releaseReplacedAux releases idx, which the entry at key referred to until
+// an upsert put another index in its place, at once. A builtin index is
+// handed to one entry only, and a start reserves one that several entries
+// of an earlier version refer to (RecoverAuxIndices), so no other entry
+// refers to it; unlike releaseAux this adds no count of every entry's
+// references to the upsert. Only a builtin index is released, grant first.
+// A record of idx already queued (from an earlier release that failed)
+// goes, so that it cannot free the index after it was handed out again. A
+// release whose grant cannot be withdrawn is logged and queued for
+// ReleaseDueAux. The caller holds sidLifecycle.
+func (m *MapOperations) releaseReplacedAux(key *LpmKeyV6, idx uint32) {
+	if m.auxAlloc.OwnerOf(idx) != AuxOwnerBuiltin {
+		return
+	}
+	m.auxReleases = slices.DeleteFunc(m.auxReleases, func(r auxRelease) bool { return r.idx == idx })
+	copied := *key
+	r := auxRelease{idx: idx, key: &copied}
+	if !m.tryReleaseAux(&r) {
+		m.auxReleases = append(m.auxReleases, r)
+	}
 }
 
 // ReleaseDueAux releases the queued aux indices whose time has come and
