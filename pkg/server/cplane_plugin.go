@@ -264,7 +264,7 @@ func (s *PluginServer) CplanePluginForget(
 			errors.New("control-plane plugins are not enabled on this daemon"))
 	}
 	if err := s.cplane.Forget(req.Msg.GetName()); err != nil {
-		return nil, connect.NewError(connect.CodeNotFound, err)
+		return nil, cplaneRPCError(err)
 	}
 	return connect.NewResponse(&v1.CplanePluginForgetResponse{}), nil
 }
@@ -326,9 +326,11 @@ func cplaneRPCError(err error) error {
 	case errors.Is(err, cplane.ErrLeaseHeld),
 		errors.Is(err, cplane.ErrGrantHeld),
 		errors.Is(err, cplane.ErrInputPolicyHeld),
+		errors.Is(err, cplane.ErrPluginInUse),
 		errors.Is(err, demux.ErrBehaviorHeld):
 		// Nothing is wrong with the request; something else holds what it
-		// asked for, and the caller decides what gives.
+		// asked for, or the plugin a Forget names still runs or holds
+		// state, and the caller decides what gives.
 		return connect.NewError(connect.CodeFailedPrecondition, err)
 	case errors.Is(err, cplane.ErrPluginNotRegistered):
 		return connect.NewError(connect.CodeNotFound, err)

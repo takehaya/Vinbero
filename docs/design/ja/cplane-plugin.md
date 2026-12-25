@@ -1431,6 +1431,10 @@ service SID として自分の owner で install します。plugin が同じ pr
   登録を落とせます。local SID や転送 state の inventory が残る plugin の forget は
   拒否するので、その場合は unregister を使います。forget は map に残った state には
   触れません。それが何のためのものかを daemon は知らないためです。
+  RPC は、plugin が動いているか、そうした inventory を持つ間は `FAILED_PRECONDITION`、
+  unrestored の plugin でない名前には `NOT_FOUND`、store が plugin の名前として受け付けない
+  名前 (store の directory に手で置いた manifest) には `INVALID_ARGUMENT`、store からの
+  削除など daemon 側が失敗したときは `INTERNAL` を返します。
 
 - claim を取った時点で、rib の中にその behavior を持つ経路があれば、
   built-in applier に withdraw として配り直します。claim は本来これから

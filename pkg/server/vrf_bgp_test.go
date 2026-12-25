@@ -1469,10 +1469,13 @@ func TestVrfBgpBind_EVPNImportSurfaceAsksForAnEVPNReplay(t *testing.T) {
 	step("export RT added", 3)
 }
 
-// fakeCplane counts ReconcileAdvertised calls; the rest of CplaneManager is
-// inert. It stands in for the plugin manager so the binding-to-plugin
-// re-derivation wiring can be asserted.
-type fakeCplane struct{ reconciles int }
+// fakeCplane counts ReconcileAdvertised calls and answers Forget with
+// forgetErr; the rest of CplaneManager is inert. It stands in for the plugin
+// manager so the binding-to-plugin re-derivation wiring can be asserted.
+type fakeCplane struct {
+	reconciles int
+	forgetErr  error
+}
 
 func (f *fakeCplane) Register(context.Context, cplane.Registration) error { return nil }
 func (f *fakeCplane) Unregister(context.Context, string) error            { return nil }
@@ -1480,7 +1483,7 @@ func (f *fakeCplane) List() []string                                      { retu
 func (f *fakeCplane) Stats() []cplane.PluginStats                         { return nil }
 func (f *fakeCplane) StatsFor(string) (cplane.PluginStats, bool)          { return cplane.PluginStats{}, false }
 func (f *fakeCplane) Unrestored() []cplane.UnrestoredPlugin               { return nil }
-func (f *fakeCplane) Forget(string) error                                 { return nil }
+func (f *fakeCplane) Forget(string) error                                 { return f.forgetErr }
 func (f *fakeCplane) ReconcileAdvertised(context.Context)                 { f.reconciles++ }
 func (f *fakeCplane) EndtVRFGrantLease() *sync.Mutex                      { return nil }
 

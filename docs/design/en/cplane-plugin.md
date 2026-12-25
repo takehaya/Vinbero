@@ -1484,6 +1484,10 @@ So taking and releasing claims is matched against the flow of routes.
   claims, delegations and store registration. Forget of a plugin that still has an inventory of
   local SIDs or forwarding state is refused; use unregister in that case. Forget does not touch
   state left in the maps, because the daemon does not know what it is for.
+  The RPC answers `FAILED_PRECONDITION` while the plugin runs or holds such an inventory,
+  `NOT_FOUND` for a name that is not an unrestored plugin, `INVALID_ARGUMENT` for a name the
+  store does not accept as a plugin name (a manifest put into the store directory by hand),
+  and `INTERNAL` when the daemon fails, for example to remove the plugin from the store.
 
 - When a claim is taken, any routes in the rib with that behavior are redelivered to the
   built-in applier as withdraws. A claim by itself only decides where routes that arrive from
