@@ -2384,10 +2384,15 @@ func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 	// tell it about the second kind.
 	p.input.tracker().replayQueued()
 	if !p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP)) {
+		// The worker stopped: an unregistration, a replacement or Close
+		// came first, which for a registration's replay no longer waits
+		// for it. Nothing of the rib would reach the plugin, so none is
+		// read.
 		p.input.tracker().replayNotQueued()
 		m.mu.Lock()
 		m.replayBegunLocked(p)
 		m.mu.Unlock()
+		return
 	}
 	batcher := newSnapshotBatcher(p.worker)
 	err := m.snapshots.SnapshotTo(p.reg.Families, func(ev bgp.RouteEvent) {

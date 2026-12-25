@@ -320,3 +320,22 @@ func commitAfterAWait(t *testing.T, p *PluginOps, kind v1.PluginApplyKind, chunk
 	p.applyMu.Unlock()
 	return <-done
 }
+
+// A replay whose start the worker refuses, because an unregistration, a
+// replacement or Close stopped it first, reads none of the rib: nothing it
+// read would reach the plugin. Its count of unbegun replays ends.
+func TestAReplayToAStoppedWorkerReadsNoRib(t *testing.T) {
+	m, src, _, p := sourcesManager(t, customInputPolicy(1, 0))
+	before := snapshotCount(src)
+	p.worker.close()
+	m.snapshot(p)
+	if n := snapshotCount(src) - before; n != 0 {
+		t.Fatalf("a replay to a stopped worker read the rib %d times", n)
+	}
+	m.mu.Lock()
+	left := p.replaysUnbegun
+	m.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d replays counted unbegun after the refused start", left)
+	}
+}
