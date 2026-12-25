@@ -84,7 +84,7 @@ func (EsiRedundancyMode) EnumDescriptor() ([]byte, []int) {
 // SidFunction represents a single SRv6 Endpoint function configuration.
 // The action field determines which optional fields are relevant:
 //   - End.DT4/DT6/DT46: vrf_name (VRF-aware FIB lookup)
-//   - uT (END_UT): trigger_prefix (/48) + vrf_name (required; shift-and-forward in the VRF table)
+//   - uT (END_UT): trigger_prefix (block + node, e.g. /48) + vrf_name (required; shift-and-forward in the VRF table)
 //   - End.T(REP) (END_T_REPLACE): trigger_prefix (block + C-SID) + usid_block_len + vrf_name (required; REPLACE walk in the VRF table)
 //   - End.DT2: bd_id + bridge_name (L2 FDB lookup + bridge flood on miss)
 //   - End.DX2: oif (required; direct L2 output to specific interface)
@@ -137,24 +137,26 @@ type SidFunction struct {
 	PluginAuxRaw   []byte              `protobuf:"bytes,18,opt,name=plugin_aux_raw,json=pluginAuxRaw,proto3" json:"plugin_aux_raw,omitempty"`                                 // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Mutually exclusive with plugin_aux_json and plugin_aux_index (giving two or more reports the SID in SidFunctionCreateResponse.errors and creates the other SIDs of the request). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report the bytes of an aux the daemon allocated, whichever field they came in, without trailing zero bytes (one byte is kept).
 	PluginAuxJson  string              `protobuf:"bytes,19,opt,name=plugin_aux_json,json=pluginAuxJson,proto3" json:"plugin_aux_json,omitempty"`                              // Plugin-defined auxiliary payload as JSON; server encodes via plugin BTF. Mutually exclusive with plugin_aux_raw and plugin_aux_index. Requires a plugin action (EndpointPluginBase..EndpointProgMax-1).
 	PluginAuxIndex uint32              `protobuf:"varint,20,opt,name=plugin_aux_index,json=pluginAuxIndex,proto3" json:"plugin_aux_index,omitempty"`                          // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw and plugin_aux_json. Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report it only for an index the SID's plugin slot owns (see aux_index).
-	// Allocate the SID from a registered locator pool. Mutually exclusive
-	// with trigger_prefix: requests that set both fields are rejected with
-	// a per-entry error, and requests that set neither are likewise
-	// rejected at the SidFunctionCreate boundary. The materialized
-	// trigger_prefix (which List / Get report regardless of how the entry
-	// was created) is action-dependent: classic actions mint a full /128
-	// service SID from locator.prefix + locator_ref.function; uN / uT take
-	// the uSID locator's own prefix (no function -- locator_ref.function is
-	// rejected); uA and the 32-bit REPLACE-CSID behaviors mint a function
-	// CSID and materialize block + node + function as a /64 (the allocation
-	// doubles as the uSID claim). uN/uA/uT, the LBS aliases, and the
-	// REPLACE behaviors require a usid-behavior locator. For the
-	// function-minting actions only (uA, End.XLBS, and the REPLACE
-	// behaviors) with locator_ref.function omitted, every create mints a
-	// fresh function -- a retried request is NOT idempotent and installs a
-	// second SID; pin the function (or reuse the returned trigger_prefix)
-	// for idempotent upserts. uN/uT/End.LBS always resolve to the locator
-	// prefix itself, so their retries are ordinary upserts of one key.
+	// Allocate the SID from a registered locator pool. When
+	// locator_ref.function is omitted on a function-allocating action
+	// (classic/plugin actions, uA, End.XLBS, and the REPLACE behaviors), each
+	// SidFunctionCreate allocates a fresh function and installs another SID --
+	// a retried request is NOT idempotent. Reuse the returned trigger_prefix
+	// for idempotent upserts (or pin locator_ref.function on uA, End.XLBS,
+	// and the REPLACE behaviors; uN, uT, and End.LBS carry no function and
+	// always upsert the locator prefix itself).
+	//
+	// Mutually exclusive with trigger_prefix: setting both or neither reports
+	// the entry in SidFunctionCreateResponse.errors. The materialized
+	// trigger_prefix (which Get / List report) depends on the action:
+	//   - classic and plugin actions: /128 service SID from locator.prefix +
+	//     function;
+	//   - uN / uT / End.LBS (USID locator required; locator_ref.function
+	//     rejected): the locator's /(block_len + node_len) prefix;
+	//   - uA / End.XLBS (USID locator) and the REPLACE behaviors
+	//     (REPLACE_CSID locator, or USID locator with node_len +
+	//     function_len == 32): mint a function C-SID and materialize
+	//     /(block_len + node_len + function_len), claiming the C-SID.
 	LocatorRef *LocatorRef `protobuf:"bytes,21,opt,name=locator_ref,json=locatorRef,proto3,oneof" json:"locator_ref,omitempty"`
 	// End.M.GTP4.E: extract the GTP-U outer IPv4 source from the outer IPv6
 	// source address at this bit position (0..96, RFC 9433 §6.6) instead of
@@ -184,18 +186,20 @@ type SidFunction struct {
 	// (up to 63 ASCII characters). SidFunctionList then doubles as the
 	// service registration point for NF discovery.
 	ServiceName *string `protobuf:"bytes,28,opt,name=service_name,json=serviceName,proto3,oneof" json:"service_name,omitempty"`
-	// uN / uA / uT (NEXT-C-SID, RFC 9800): locator block length in bits.
-	// Only the F3216 structure (32) is supported today; omitted defaults to
-	// 32. The trigger_prefix must cover exactly block + node for uN / uT
-	// (e.g. /48) and block + node + function for uA (e.g. /64); uA reuses
-	// nexthop. For END_REPLACE / END_X_REPLACE / END_T_REPLACE this is the
-	// REPLACE-CSID locator block length instead: required, byte-aligned,
-	// and block + csid_len must not exceed 120 bits.
+	// NEXT-C-SID (uN / uA / uT, END_LBS / END_XLBS, RFC 9800): locator block
+	// length in bits, 32 (default) or 48; supported layouts with csid_len are
+	// F3216 (32/16), F4816 (48/16), and F3232 (32/32). trigger_prefix covers
+	// block + node for uN / uT / END_LBS and block + node + function for
+	// uA / END_XLBS. For REPLACE-C-SID (END_REPLACE / END_X_REPLACE /
+	// END_T_REPLACE, END_LBS_REPLACE / END_XLBS_REPLACE): the locator block
+	// length in bits, required unless derived from locator_ref, byte-aligned,
+	// with block + csid_len <= 120.
 	UsidBlockLen *uint32 `protobuf:"varint,29,opt,name=usid_block_len,json=usidBlockLen,proto3,oneof" json:"usid_block_len,omitempty"`
-	// END_REPLACE / END_X_REPLACE / END_T_REPLACE (RFC 9800 Sec.4.2): the
-	// C-SID length (LNFL) in bits, 32 (default) or 16. The trigger_prefix
-	// must cover exactly block + C-SID; END_X_REPLACE reuses nexthop, and
-	// END_T_REPLACE requires vrf_name (the walk's FIB context).
+	// C-SID length in bits (RFC 9800). For NEXT-C-SID (uN / uA / uT,
+	// END_LBS / END_XLBS): 16 (default) or 32 (with usid_block_len 32). For
+	// REPLACE-C-SID (END_REPLACE / END_X_REPLACE / END_T_REPLACE,
+	// END_LBS_REPLACE / END_XLBS_REPLACE, Sec.4.2): 32 (default) or 16;
+	// trigger_prefix covers block + csid_len.
 	CsidLen *uint32 `protobuf:"varint,30,opt,name=csid_len,json=csidLen,proto3,oneof" json:"csid_len,omitempty"`
 	// END_LBS / END_XLBS / END_LBS_REPLACE / END_XLBS_REPLACE (RFC 9800
 	// Sec.7): the target locator block as an IPv6 prefix (e.g.
