@@ -299,7 +299,10 @@ type Controller struct {
 	// wantAgreed (sidOwed), and without an input context the headend set
 	// (headendOwed). The local SID is also declared again until its first
 	// allocation event arrives (awaitSID), so an event the host could not
-	// queue is not lost for good.
+	// queue is not lost for good. An advertisement or headend set the host
+	// refuses to open is not retried at Tick: the host does that for a
+	// capability not granted, or for advertisements the daemon cannot
+	// originate.
 	wantAgreed  uint8
 	sidOwed     bool
 	awaitSID    bool
