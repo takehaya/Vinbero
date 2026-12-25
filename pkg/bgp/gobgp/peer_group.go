@@ -497,24 +497,75 @@ func (s *Session) reconcilePeerGroupMembersLocked(
 	}); err != nil {
 		return fmt.Errorf("list members: %w", err)
 	}
+	return s.reconcileListedPeerGroupMembersLocked(ctx, srv, pg, members, liveAdminDown)
+}
+
+// reconcileListedPeerGroupMembersLocked reconciles the members of pg that one
+// ListPeer returned. A dynamic neighbor can leave GoBGP after that ListPeer:
+// GoBGP deletes it when its session ends, and the eviction worker deletes it
+// without adminMu. The calls made for it then fail ("not found peer",
+// "doesn't exist"); a member that is no longer in GoBGP has nothing left to
+// reconcile, so its errors are dropped instead of failing the update. A static
+// member cannot leave meanwhile: every path that deletes one holds adminMu.
+// Callers hold adminMu and policyMu.
+func (s *Session) reconcileListedPeerGroupMembersLocked(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	pg bgp.PeerGroupConfig,
+	members []*gobgpapi.Peer,
+	liveAdminDown map[string]bool,
+) error {
 	var errs []error
 	for _, p := range members {
 		addr := canonicalPeerAddr(resolvedAPIPeerAddr(p))
 		if addr == "" {
 			continue
 		}
-		if wantDown, ok := liveAdminDown[addr]; ok {
-			if err := s.reconcilePeerAdminState(ctx, srv, addr, p, wantDown); err != nil {
-				errs = append(errs, fmt.Errorf("reconcile admin state %s: %w", addr, err))
-			}
+		merr := s.reconcilePeerGroupMemberLocked(ctx, srv, pg, addr, p, liveAdminDown)
+		if merr == nil {
+			continue
 		}
-		for _, dir := range [...]bgp.PolicyDirection{bgp.PolicyDirectionImport, bgp.PolicyDirectionExport} {
-			if err := s.applyEffectiveMemberPolicyLocked(ctx, srv, pg, addr, dir); err != nil {
-				errs = append(errs, fmt.Errorf("reconcile %s policy %s: %w", dir, addr, err))
-			}
+		if s.peerLeftGoBGP(ctx, srv, addr) {
+			s.logger.Debug("peer group member left GoBGP during the update",
+				zap.String("peer_group", pg.Name), zap.String("peer", addr), zap.Error(merr))
+			continue
+		}
+		errs = append(errs, merr)
+	}
+	return errors.Join(errs...)
+}
+
+// reconcilePeerGroupMemberLocked restores the admin state the update wants for
+// the member at addr (when liveAdminDown has it) and applies its effective
+// import and export policy, joining the errors of both. Callers hold adminMu
+// and policyMu.
+func (s *Session) reconcilePeerGroupMemberLocked(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	pg bgp.PeerGroupConfig,
+	addr string,
+	p *gobgpapi.Peer,
+	liveAdminDown map[string]bool,
+) error {
+	var errs []error
+	if wantDown, ok := liveAdminDown[addr]; ok {
+		if err := s.reconcilePeerAdminState(ctx, srv, addr, p, wantDown); err != nil {
+			errs = append(errs, fmt.Errorf("reconcile admin state %s: %w", addr, err))
+		}
+	}
+	for _, dir := range [...]bgp.PolicyDirection{bgp.PolicyDirectionImport, bgp.PolicyDirectionExport} {
+		if err := s.applyEffectiveMemberPolicyLocked(ctx, srv, pg, addr, dir); err != nil {
+			errs = append(errs, fmt.Errorf("reconcile %s policy %s: %w", dir, addr, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// peerLeftGoBGP reports whether no peer with key addr is in GoBGP now. A
+// failed lookup counts as present, so its caller keeps the error it had.
+func (s *Session) peerLeftGoBGP(ctx context.Context, srv *gobgpsrv.BgpServer, addr string) bool {
+	live, err := s.lookupAPIPeer(context.WithoutCancel(ctx), srv, addr)
+	return err == nil && live == nil
 }
 
 func (s *Session) applyEffectiveMemberPolicyLocked(
