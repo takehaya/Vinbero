@@ -235,7 +235,24 @@ func (s *VrfServer) SetLogger(lg *zap.Logger) {
 // TrySave on the paths without one (a rollback, the policy RPC).
 func (s *VrfServer) reconcile() error {
 	_, err := s.mgr.ReconcileLater(s.resolve, s.prog)
+	s.facetsChanged()
 	return err
+}
+
+// facetObserver is the part of *vrfbgp.Manager told about changes of VRF
+// facets and ACs, which decide which VRFs import EVPN L3 routes.
+type facetObserver interface {
+	VRFFacetsChanged()
+}
+
+// facetsChanged tells the binding manager that a facet or an AC may have
+// changed, so it re-evaluates the EVPN loc-rib and warns when that changed
+// which VRFs import EVPN L3 routes (vrfbgp.Manager.VRFFacetsChanged). Every
+// change of a device, bridge or IRB facet or of an AC reconciles or calls it.
+func (s *VrfServer) facetsChanged() {
+	if o, ok := s.bindings.(facetObserver); ok {
+		o.VRFFacetsChanged()
+	}
 }
 
 // notSaved is the error of a change that is in effect, in memory and in the
@@ -356,6 +373,7 @@ func (s *VrfServer) createOne(in *v1.Vrf) (*vrf.VRF, *v1.OperationError) {
 	if err != nil && created.Device == nil {
 		return fail(err.Error())
 	}
+	s.facetsChanged()
 	// Also when only the device's record was not written (the device is in
 	// place and holds its ports): the VRF's id is then recorded with the
 	// store, so the next write that succeeds has it.
@@ -446,6 +464,7 @@ func (s *VrfServer) VrfDelete(
 			resp.Errors = append(resp.Errors, opErr)
 		}
 	}
+	s.facetsChanged()
 	return connect.NewResponse(resp), nil
 }
 
@@ -712,6 +731,7 @@ func (s *VrfServer) VrfBridgeAttach(
 			s.evpnReplay()
 		}
 	}
+	s.facetsChanged()
 	if err := s.mgr.Save(); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, notSaved("bridge attached", err))
 	}
@@ -789,6 +809,7 @@ func (s *VrfServer) VrfBridgeDetach(
 			s.requestReplay([]bgp.Family{bgp.FamilyEVPN})
 		}
 	}
+	s.facetsChanged()
 	return connect.NewResponse(&v1.VrfBridgeDetachResponse{}), nil
 }
 

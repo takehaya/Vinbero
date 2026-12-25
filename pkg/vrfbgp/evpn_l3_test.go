@@ -2,6 +2,7 @@ package vrfbgp
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -193,5 +194,59 @@ func TestImportTargetsForEVPNL3_IRBL3VRFEndsDefault(t *testing.T) {
 	}
 	if got, allow := m.ImportTargetsForEVPNL3([]string{"65000:10"}, ""); allow || len(got) != 0 {
 		t.Errorf("RT5: targets %v (default-allow %v), want none", targetNames(got), allow)
+	}
+}
+
+// A change of VRF facets that moves the EVPN L3 default reaches the import
+// filter hook through VRFFacetsChanged; one that changes nothing does not.
+func TestVRFFacetsChanged_ReportsEVPNKeyChanges(t *testing.T) {
+	m := NewManager()
+	var changes []ImportFilterChange
+	m.SetImportFilterHook(func(cs []ImportFilterChange) { changes = append(changes, cs...) })
+	if _, err := m.VRF().SetBridge("evi100", vrf.Bridge{Name: "br100", BdID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Bind(evpnBinding("evi100", "65000:100")); err != nil {
+		t.Fatal(err)
+	}
+	changes = nil
+	m.VRFFacetsChanged()
+	if len(changes) != 0 {
+		t.Fatalf("no facet change: reported %+v", changes)
+	}
+	if _, err := m.VRF().SetDevice("evi100", vrf.Device{TableID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	m.VRFFacetsChanged()
+	if len(changes) != 1 || changes[0].Family != bgp.FamilyEVPN ||
+		!strings.HasSuffix(changes[0].Before, ImportFilterEVPNL3DefaultAllow) || strings.HasSuffix(changes[0].After, ImportFilterEVPNL3DefaultAllow) {
+		t.Fatalf("evi100 got a device: reported %+v, want the end of the EVPN L3 default", changes)
+	}
+}
+
+// A Bind reports from the EVPN key last reported, so a facet change that was
+// not reported yet is reported with it rather than lost.
+func TestImportFilterHook_BindReportsAnUnreportedFacetChange(t *testing.T) {
+	m := NewManager()
+	var changes []ImportFilterChange
+	m.SetImportFilterHook(func(cs []ImportFilterChange) { changes = append(changes, cs...) })
+	for i, name := range []string{"evi100", "evi200"} {
+		if _, err := m.VRF().SetBridge(name, vrf.Bridge{Name: "br" + name, BdID: uint16(100 + i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.Bind(evpnBinding("evi100", "65000:100")); err != nil {
+		t.Fatal(err)
+	}
+	// evi100 gets an AC, so it routes; nobody calls VRFFacetsChanged.
+	if _, err := m.VRF().AddAC("evi100", vrf.AC{Interface: "eth0"}); err != nil {
+		t.Fatal(err)
+	}
+	changes = nil
+	if err := m.Bind(evpnBinding("evi200", "65000:200")); err != nil {
+		t.Fatal(err)
+	}
+	if len(changes) != 1 || !strings.HasSuffix(changes[0].Before, ImportFilterEVPNL3DefaultAllow) || strings.HasSuffix(changes[0].After, ImportFilterEVPNL3DefaultAllow) {
+		t.Fatalf("reported %+v, want one change that ends the EVPN L3 default", changes)
 	}
 }

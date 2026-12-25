@@ -71,4 +71,14 @@ func TestApplier_EVPNIRB_UnimportedHostRouteLoggedOncePerRTSet(t *testing.T) {
 	if n := logs.FilterMessageSnippet("no L3 VRF imports").Len(); n != 2 {
 		t.Errorf("%d warnings for 7 RT2s of 2 route target sets, want 2", n)
 	}
+	// A replay follows a change of the import filter: the set is reported again.
+	if err := a.ReplayEVPN(func(h bgp.RouteHandler) error {
+		h(irbHostRT2("10.10.0.40", "65000:100", "65000:99"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := logs.FilterMessageSnippet("no L3 VRF imports").Len(); n != 3 {
+		t.Errorf("after a replay: %d warnings, want 3", n)
+	}
 }

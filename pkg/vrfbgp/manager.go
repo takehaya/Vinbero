@@ -509,7 +509,13 @@ type Manager struct {
 	// and the vrf.Manager.ShapeGen it was counted at.
 	gen    uint64
 	evpnL3 atomic.Pointer[evpnL3Count]
-	vrf    *vrf.Manager
+	// evpnKey is the ImportFilterKey of FamilyEVPN last reported to (or,
+	// with evpnKeyKnown false, not yet taken for) the import filter hook, so
+	// that a change of VRF facets between two reports is reported as well
+	// (VRFFacetsChanged). Guarded by mu.
+	evpnKey      string
+	evpnKeyKnown bool
+	vrf          *vrf.Manager
 	// onImportFilterChange, set once before use and read under mu, is told
 	// about every Bind or Unbind that changed a family's ImportFilterKey.
 	onImportFilterChange func([]ImportFilterChange)
@@ -619,6 +625,29 @@ func (m *Manager) SetImportFilterHook(fn func([]ImportFilterChange)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.onImportFilterChange = fn
+	m.evpnKeyKnown = false
+}
+
+// VRFFacetsChanged tells the manager that VRF facets or ACs may have
+// changed: a bridge, device or IRB facet, or a VRF's first or last AC. They
+// decide which VRFs import EVPN L3 routes, so the EVPN import filter key can
+// change with no Bind or Unbind. When it did since the last report, the
+// import filter hook is told, as for a binding change. The caller is the
+// VRF service after each such change.
+func (m *Manager) VRFFacetsChanged() {
+	m.mu.Lock()
+	hook := m.onImportFilterChange
+	if hook == nil {
+		m.mu.Unlock()
+		return
+	}
+	before, known := m.evpnKey, m.evpnKeyKnown
+	after := m.evpnImportFilterKeyLocked()
+	m.evpnKey, m.evpnKeyKnown = after, true
+	m.mu.Unlock()
+	if known && after != before {
+		hook([]ImportFilterChange{{Family: bgp.FamilyEVPN, Before: before, After: after}})
+	}
 }
 
 // mutateLocked applies mutate, which may only change the families declared
@@ -648,11 +677,19 @@ func (m *Manager) mutateLocked(mutate func(), affected ...Binding) {
 	before := make([]string, len(families))
 	for i, fam := range families {
 		before[i] = m.importFilterKeyLocked(fam)
+		if fam == bgp.FamilyEVPN && m.evpnKeyKnown {
+			// What changed with the VRF facets since the last report.
+			before[i] = m.evpnKey
+		}
 	}
 	mutate()
 	var changes []ImportFilterChange
 	for i, fam := range families {
-		if after := m.importFilterKeyLocked(fam); after != before[i] {
+		after := m.importFilterKeyLocked(fam)
+		if fam == bgp.FamilyEVPN {
+			m.evpnKey, m.evpnKeyKnown = after, true
+		}
+		if after != before[i] {
 			changes = append(changes, ImportFilterChange{Family: fam, Before: before[i], After: after})
 		}
 	}

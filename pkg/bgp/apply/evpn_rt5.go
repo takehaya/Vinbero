@@ -7,7 +7,6 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
-	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -198,26 +197,6 @@ func parseEVPNRT5Prefix(raw string) (bgp.Family, string, bool) {
 	return fam, norm, true
 }
 
-// evpnL3ImportVRFs returns the VRFs an RT5 with route targets rts goes to,
-// without those in excluded (claimed by a plugin), and whether some VRF that
-// routes imports it. A bridge-only VRF is skipped as for the host routes of
-// RT2s (evpnIRBImportVRFs): no packet is looked up in it.
-func (a *Applier) evpnL3ImportVRFs(rts []string, excluded []uint32) ([]uint32, bool) {
-	targets, _ := a.vrfBindings.ImportTargetsForEVPNL3(rts, "")
-	vrfs := make([]uint32, 0, len(targets))
-	imported := false
-	for _, t := range targets {
-		if t.ID != vrf.GlobalVRFID && a.vrfBindings.VRF().IsBridgeOnly(t.Name) {
-			continue
-		}
-		imported = true
-		if !slices.Contains(excluded, t.ID) {
-			vrfs = append(vrfs, t.ID)
-		}
-	}
-	return vrfs, imported
-}
-
 // ImportVRFsForEVPNL3 returns the VRFs the built-in applier places an EVPN
 // L3 route (RT5 IP Prefix or Dual-TLV RT2 IRB host route) in. The demux uses
 // it to scope plugin-claimed prefix takeovers to the overlapping VRFs only.
@@ -227,14 +206,12 @@ func (a *Applier) ImportVRFsForEVPNL3(r *bgp.EVPNRoute) []uint32 {
 	}
 	switch r.Type {
 	case bgp.EVPNRouteTypeIPPrefix:
-		vrfs, _ := a.evpnL3ImportVRFs(r.RTs, nil)
-		return vrfs
+		return a.evpnL3ImportVRFs(r.RTs, "", nil).vrfs
 	case bgp.EVPNRouteTypeMACIP:
 		if r.IPAddr == "" || r.L3SRv6SID == "" {
 			return nil
 		}
-		vrfs, _, _ := a.evpnIRBImportVRFs(r.RTs, vrfbgp.EVPNL3HostFamily(r), nil)
-		return vrfs
+		return a.evpnL3ImportVRFs(r.RTs, vrfbgp.EVPNL3HostFamily(r), nil).vrfs
 	default:
 		return nil
 	}
@@ -292,7 +269,9 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 		return
 	}
 
-	vrfs, importAllowed := a.evpnL3ImportVRFs(r.RTs, excluded)
+	imp := a.evpnL3ImportVRFs(r.RTs, "", excluded)
+	a.noteEVPNL3Default(imp, r)
+	vrfs, importAllowed := imp.vrfs, imp.imported
 	if r.GWIPAddr != "" {
 		a.applyEVPNIPPrefixGWLocked(rk, r, fam, prefix, vrfs, importAllowed, llgrStale)
 		return

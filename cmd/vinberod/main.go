@@ -2159,13 +2159,16 @@ func watchIRBFacets(mgr *vrf.Manager, nw neighSVIRegistrar) error {
 
 func resolveEVPNL3InputTarget(vrfBgpMgr *vrfbgp.Manager, ev bgp.RouteEvent) (string, uint16, bool) {
 	targets, defaultAllow := vrfBgpMgr.ImportTargetsForEVPNL3(ev.EVPN.RTs, vrfbgp.EVPNL3HostFamily(ev.EVPN))
-	if len(targets) == 0 {
-		return "", 0, false
-	}
 	if defaultAllow {
 		return "", 0, true
 	}
-	return targets[0].Name, 0, true
+	// The applier installs EVPN L3 routes in no bridge-only VRF.
+	for _, t := range targets {
+		if !vrfBgpMgr.VRF().IsBridgeOnly(t.Name) {
+			return t.Name, 0, true
+		}
+	}
+	return "", 0, false
 }
 
 func loadVRFEntry(v config.VRFConfig, mgr *vrf.Manager, dev vrf.DeviceOps, br vrf.BridgeOps, lg *zap.Logger) error {

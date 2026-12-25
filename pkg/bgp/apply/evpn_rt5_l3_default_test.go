@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/vrf"
@@ -47,5 +49,38 @@ func TestApplier_EVPNRT5_L2OnlyBindingKeepsGlobalDefaultAndSkipsBridgeOnlyVRF(t 
 	}
 	if fh.v4created["10.30.0.0/24"] != nil {
 		t.Error("RT5 placed in the global VRF after an L3 VRF was bound")
+	}
+}
+
+// An EVPN L3 route installed in the global VRF by the default is logged once
+// each time the default begins, not once per route.
+func TestApplier_EVPNL3DefaultLoggedOncePerStart(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	vm := vrfbgp.NewManager()
+	a := NewApplier(newFakeHeadend(), testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.New(core))
+	rt5 := func(pfx string) bgp.RouteEvent {
+		return evpnRT5Event(pfx, "65000:2", "fd00:1:1:10::", "fd00::1", []string{"65000:999"}, false)
+	}
+	warned := func() int { return logs.FilterMessageSnippet("installed in the global VRF").Len() }
+	a.Apply(rt5("10.1.0.0/24"))
+	a.Apply(rt5("10.2.0.0/24"))
+	if n := warned(); n != 1 {
+		t.Fatalf("two RT5s under the default: %d warnings, want 1", n)
+	}
+	if _, err := vm.VRF().SetDevice("tenant", vrf.Device{TableID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Bind(vrfbgp.Binding{VRFName: "tenant", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+		bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:10", Direction: vrfbgp.DirectionImport}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	a.Apply(rt5("10.3.0.0/24"))
+	if err := vm.Unbind("tenant"); err != nil {
+		t.Fatal(err)
+	}
+	a.Apply(rt5("10.4.0.0/24"))
+	if n := warned(); n != 2 {
+		t.Errorf("after the default ended and began again: %d warnings, want 2", n)
 	}
 }

@@ -515,6 +515,11 @@ func (a *Applier) applyEVPNL2Locked(ev bgp.RouteEvent) {
 func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 	a.evpnSerialMu.Lock()
 	defer a.evpnSerialMu.Unlock()
+	// A replay follows a change of the import filter: an RT2 host route no
+	// VRF takes is reported again (noteIRBHostRouteUnimported).
+	a.vpnMu.Lock()
+	a.irbUnimported = nil
+	a.vpnMu.Unlock()
 	var rt5Events []bgp.RouteEvent
 	var rt2GWEvents []bgp.RouteEvent
 	a.evpnMu.Lock()
