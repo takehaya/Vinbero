@@ -17,6 +17,11 @@ import (
 // sends the link event before it removes the routes, and an IPv4 dump does
 // not wait for that.
 //
+// A link event can be read before the event of a route over that link that
+// was added just before, which then goes into the copy after the kernel
+// removed it. So a route over a link set down or deleted lately also has the
+// table listed again, and so does a listing that still holds one (listAgain).
+//
 // Other removals without an event, of the IPv4 routes of a link that loses
 // its last IPv4 address and of the routes over a deleted nexthop object, are
 // not followed: the copy keeps such a route until the program that added it
@@ -67,7 +72,12 @@ func (w *mainRouteWatch) readLinks(ctx context.Context, updates <-chan netlink.L
 			if !ok {
 				return
 			}
-			if linkChanged(u, up) && w.table.HasLink(int(u.Index)) {
+			if !linkChanged(u, up) {
+				continue
+			}
+			i := int(u.Index)
+			w.markLink(i, u.Header.Type == unix.RTM_DELLINK || u.Flags&unix.IFF_UP == 0)
+			if w.table.HasLink(i, false) {
 				w.requestListing()
 			}
 		}

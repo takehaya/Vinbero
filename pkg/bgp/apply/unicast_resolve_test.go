@@ -242,3 +242,64 @@ func waitGateways(t *testing.T, p netip.Prefix, gw string) {
 	}
 	t.Fatalf("kernel routes %+v, want %s over %s", got, p, gw)
 }
+
+// A route over a resolved gateway that the kernel removed without a report,
+// with its link, is written again when the gateway's network is connected
+// again, though the next hop is not in that network.
+func TestUnicastResolvedRouteLostUnreported(t *testing.T) {
+	a, kf, r := resolvingApplier(t)
+	r.set(loopback, router1)
+	a.Apply(unicastFrom(fromA, sharedPrefix, loopback))
+	kf.removeOutside(sharedPrefix)
+	before := kf.writes
+	if err := a.kernelRoutesChanged(netlinkwatch.MainRouteChanges{Connected: []netip.Prefix{netip.MustParsePrefix("fe80::/64")}}); err != nil {
+		t.Fatal(err)
+	}
+	wantRoute(t, kf, sharedPrefix, router1)
+	if n := kf.writes - before; n != 1 {
+		t.Errorf("writes = %d, want 1", n)
+	}
+}
+
+// The index finds the addresses in a network, each zone of one, and forgets
+// an address with its last prefix.
+func TestHopIndex(t *testing.T) {
+	x := newHopIndex()
+	p, q := netip.MustParsePrefix("2001:db8:1::/64"), netip.MustParsePrefix("2001:db8:2::/64")
+	addrs := []string{"fe80::1%a", "fe80::1%b", "fd00::1", "fd00:1::1", "10.0.0.1", "::ffff:10.0.0.1"}
+	for _, s := range addrs {
+		x.add(netip.MustParseAddr(s), p)
+	}
+	x.add(netip.MustParseAddr("fd00::1"), q)
+	in := func(n string) []string {
+		var out []string
+		x.within(netip.MustParsePrefix(n), func(a netip.Addr) { out = append(out, a.String()) })
+		slices.Sort(out)
+		return out
+	}
+	for n, want := range map[string][]string{
+		"fe80::/64":         {"fe80::1%a", "fe80::1%b"},
+		"fd00::/16":         {"fd00:1::1", "fd00::1"},
+		"fd00::1/128":       {"fd00::1"},
+		"10.0.0.0/8":        {"10.0.0.1"},
+		"::ffff:0.0.0.0/96": {"::ffff:10.0.0.1"},
+		"192.0.2.0/24":      nil,
+	} {
+		if got := in(n); !slices.Equal(got, want) {
+			t.Errorf("within(%s) = %v, want %v", n, got, want)
+		}
+	}
+	x.remove(netip.MustParseAddr("fe80::1%a"), p)
+	x.remove(netip.MustParseAddr("fd00::1"), p)
+	if got := in("fe80::/10"); !slices.Equal(got, []string{"fe80::1%b"}) {
+		t.Errorf("after one zone went: %v", got)
+	}
+	if got := in("fd00::1/128"); !slices.Equal(got, []string{"fd00::1"}) {
+		t.Errorf("fd00::1 still has a prefix: %v", got)
+	}
+	x.remove(netip.MustParseAddr("fd00::1"), q)
+	x.remove(netip.MustParseAddr("fe80::1%b"), p)
+	if got := in("::/0"); !slices.Equal(got, []string{"::ffff:10.0.0.1", "fd00:1::1"}) {
+		t.Errorf("left = %v", got)
+	}
+}

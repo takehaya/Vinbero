@@ -3,25 +3,29 @@ package apply
 import (
 	"net/netip"
 	"slices"
+
+	"github.com/gaissmai/bart"
 )
 
-// hopIndex are the prefixes with a path over each next hop, and the next hops
-// in address order, so that the prefixes behind a network whose routes
-// changed are found without going through every prefix.
+// hopIndex are the prefixes that go over each address (a next hop, or a
+// gateway a next hop resolved to), and the addresses in a prefix trie, so
+// that the prefixes behind a network whose routes changed are found without
+// going through every prefix or every address.
 type hopIndex struct {
-	// prefixes counts, for each next hop, the paths of each prefix over it.
+	// prefixes counts, for each address, the paths or routes of each prefix
+	// over it.
 	prefixes map[netip.Addr]map[netip.Prefix]int
-	// order are the keys of prefixes by address (netip.Addr.Compare): the
-	// next hops in a network are next to each other in it, with an address
-	// in several zones once per zone.
-	order []netip.Addr
+	// zones are the keys of prefixes at each address without its zone.
+	zones map[netip.Addr][]netip.Addr
+	// tree holds each address without its zone as a host prefix.
+	tree bart.Table[struct{}]
 }
 
 func newHopIndex() hopIndex {
-	return hopIndex{prefixes: make(map[netip.Addr]map[netip.Prefix]int)}
+	return hopIndex{prefixes: make(map[netip.Addr]map[netip.Prefix]int), zones: make(map[netip.Addr][]netip.Addr)}
 }
 
-// add records a path of p over nh.
+// add records that p goes over nh once more.
 func (x *hopIndex) add(nh netip.Addr, p netip.Prefix) {
 	if !nh.IsValid() {
 		return
@@ -30,13 +34,16 @@ func (x *hopIndex) add(nh netip.Addr, p netip.Prefix) {
 	if ps == nil {
 		ps = make(map[netip.Prefix]int)
 		x.prefixes[nh] = ps
-		i, _ := slices.BinarySearchFunc(x.order, nh, netip.Addr.Compare)
-		x.order = slices.Insert(x.order, i, nh)
+		bare := nh.WithZone("")
+		if len(x.zones[bare]) == 0 {
+			x.tree.Insert(netip.PrefixFrom(bare, bare.BitLen()), struct{}{})
+		}
+		x.zones[bare] = append(x.zones[bare], nh)
 	}
 	ps[p]++
 }
 
-// remove forgets a path of p over nh.
+// remove records that p goes over nh once less.
 func (x *hopIndex) remove(nh netip.Addr, p netip.Prefix) {
 	ps := x.prefixes[nh]
 	if ps == nil {
@@ -50,21 +57,25 @@ func (x *hopIndex) remove(nh netip.Addr, p netip.Prefix) {
 		return
 	}
 	delete(x.prefixes, nh)
-	if i, ok := slices.BinarySearchFunc(x.order, nh, netip.Addr.Compare); ok {
-		x.order = slices.Delete(x.order, i, i+1)
+	bare := nh.WithZone("")
+	x.zones[bare] = slices.DeleteFunc(x.zones[bare], func(a netip.Addr) bool { return a == nh })
+	if len(x.zones[bare]) == 0 {
+		delete(x.zones, bare)
+		x.tree.Delete(netip.PrefixFrom(bare, bare.BitLen()))
 	}
 }
 
-// within calls fn with each next hop in network n, whatever its zone.
+// within calls fn with each address in network n, once per zone.
 func (x *hopIndex) within(n netip.Prefix, fn func(nh netip.Addr)) {
-	n = n.Masked()
-	i, _ := slices.BinarySearchFunc(x.order, n.Addr(), netip.Addr.Compare)
-	for ; i < len(x.order) && n.Contains(x.order[i].WithZone("")); i++ {
-		fn(x.order[i])
+	for host := range x.tree.Subnets(n.Masked()) {
+		for _, nh := range x.zones[host.Addr()] {
+			fn(nh)
+		}
 	}
 }
 
 func (x *hopIndex) clear() {
 	clear(x.prefixes)
-	x.order = x.order[:0]
+	clear(x.zones)
+	x.tree = bart.Table[struct{}]{}
 }

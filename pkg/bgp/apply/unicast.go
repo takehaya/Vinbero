@@ -39,7 +39,10 @@ func defaultResolveIface(name string) (int, error) {
 // and the gateways it was written over when the next hop was resolved.
 //
 // byHop indexes paths by next hop, so a change of the kernel's routes to a
-// network reaches the prefixes behind it (kernelRoutesChanged), and resolve
+// network reaches the prefixes behind it (kernelRoutesChanged); byGateway
+// indexes the installed routes by the gateways their next hop resolved to,
+// so a network connected again reaches the routes over a gateway in it, which
+// the kernel may have removed without a report. resolve
 // is the MainTable that a next hop is resolved over (nil before
 // WatchKernelRoutes and after it stops: the next hop is then the gateway).
 //
@@ -64,6 +67,7 @@ type unicastHeld struct {
 	installed map[netip.Prefix]unicastRoute
 	pending   map[netip.Prefix]struct{}
 	byHop     hopIndex
+	byGateway hopIndex
 	resolve   func(netip.Addr) []fib.NextHop
 }
 
@@ -94,6 +98,7 @@ func newUnicastHeld() *unicastHeld {
 		installed: make(map[netip.Prefix]unicastRoute),
 		pending:   make(map[netip.Prefix]struct{}),
 		byHop:     newHopIndex(),
+		byGateway: newHopIndex(),
 	}
 }
 
@@ -102,10 +107,14 @@ func (u *unicastHeld) setPath(p netip.Prefix, src bgp.PathSource, nextHop netip.
 	if u.paths[p] == nil {
 		u.paths[p] = make(map[bgp.PathSource]unicastPath)
 	}
-	if old, ok := u.paths[p][src]; ok {
+	old, ok := u.paths[p][src]
+	u.paths[p][src] = unicastPath{nextHop: nextHop, llgrStale: llgrStale}
+	if ok && old.nextHop == nextHop {
+		return
+	}
+	if ok {
 		u.byHop.remove(old.nextHop, p)
 	}
-	u.paths[p][src] = unicastPath{nextHop: nextHop, llgrStale: llgrStale}
 	u.byHop.add(nextHop, p)
 }
 
@@ -126,6 +135,28 @@ func (u *unicastHeld) forget() {
 	clear(u.installed)
 	clear(u.pending)
 	u.byHop.clear()
+	u.byGateway.clear()
+}
+
+// setInstalled records r as p's route.
+func (u *unicastHeld) setInstalled(p netip.Prefix, r unicastRoute) {
+	u.dropInstalled(p)
+	u.installed[p] = r
+	for _, nh := range r.via {
+		u.byGateway.add(nh.Gw, p)
+	}
+}
+
+// dropInstalled forgets p's route.
+func (u *unicastHeld) dropInstalled(p netip.Prefix) {
+	old, ok := u.installed[p]
+	if !ok {
+		return
+	}
+	for _, nh := range old.via {
+		u.byGateway.remove(nh.Gw, p)
+	}
+	delete(u.installed, p)
 }
 
 // resolved are the gateways the kernel route of a prefix over nh goes over
@@ -195,7 +226,7 @@ func (a *Applier) unicastPendingLocked(p netip.Prefix) {
 // a.unicast.mu.
 func (a *Applier) removeUnicastLocked(p netip.Prefix) error {
 	u := a.unicast
-	delete(u.installed, p)
+	u.dropInstalled(p)
 	if err := a.fib.Delete(p); err != nil {
 		a.unicastPendingLocked(p)
 		return err
@@ -239,7 +270,7 @@ func (a *Applier) unicastInstalledLocked(p netip.Prefix, r unicastRoute, refused
 			zap.Stringer("nexthop", r.hop), zap.Error(errors.Join(refused...)))
 	}
 	delete(a.unicast.pending, p)
-	a.unicast.installed[p] = r
+	a.unicast.setInstalled(p, r)
 }
 
 // buildUnicastRoute builds the kernel FIB route for p over nextHop, and

@@ -44,10 +44,11 @@ type mainRouteWatch struct {
 	ns     netns.NsHandle
 	logger *zap.Logger
 	sub    *netlinksub.State
-	// linkSub follows the link subscription (followLinks).
-	linkSub *netlinksub.State
-	handle  func(MainRouteChanges) error
-	wake    chan struct{}
+	// linkSub and tableSub follow the link subscription (followLinks) and
+	// the route subscription the table is kept from (followTable).
+	linkSub, tableSub *netlinksub.State
+	handle            func(MainRouteChanges) error
+	wake              chan struct{}
 	// table is the copy of the main table kept for resolving next hops, nil
 	// when none is kept.
 	table *MainTable
@@ -58,6 +59,10 @@ type mainRouteWatch struct {
 	mu                       sync.Mutex
 	gone, connected, changed map[netip.Prefix]struct{}
 	missed, relist           bool
+	// down are the links an event set down or deleted, with when, so that a
+	// route over one that the copy takes in later has the table listed again
+	// (see followLinks).
+	down map[int]time.Time
 }
 
 // WatchMainRoutes calls handle with the changes of the IPv4 and IPv6 main
@@ -85,10 +90,9 @@ func WatchMainRoutes(ctx context.Context, logger *zap.Logger, table *MainTable, 
 		_ = ns.Close()
 		return nil, err
 	}
-	var links <-chan netlink.LinkUpdate
-	var linksEnd chan struct{}
+	var start []func(context.Context)
 	if table != nil {
-		if links, linksEnd, err = w.subscribeLinks(); err != nil {
+		if start, err = w.subscribeCopy(); err != nil {
 			close(end)
 			go drain(updates)
 			_ = ns.Close()
@@ -103,8 +107,8 @@ func WatchMainRoutes(ctx context.Context, logger *zap.Logger, table *MainTable, 
 		_ = ns.Close()
 	}
 	wg.Go(func() { w.follow(ctx, updates, end) })
-	if table != nil {
-		wg.Go(func() { w.followLinks(ctx, links, linksEnd) })
+	for _, f := range start {
+		wg.Go(func() { f(ctx) })
 	}
 	entered := make(chan error, 1)
 	wg.Go(func() {
@@ -130,6 +134,8 @@ func newMainRouteWatch(ns netns.NsHandle, logger *zap.Logger, handle func(MainRo
 		logger:      logger,
 		sub:         netlinksub.New(logger, "main table routes"),
 		linkSub:     netlinksub.New(logger, "main table links"),
+		tableSub:    netlinksub.New(logger, "main table copy"),
+		down:        make(map[int]time.Time),
 		handle:      handle,
 		wake:        make(chan struct{}, 1),
 		settleDelay: defaultSettleDelay,
@@ -180,13 +186,7 @@ func (w *mainRouteWatch) record(ctx context.Context, updates <-chan netlink.Rout
 			if !ok {
 				return
 			}
-			c := mainRouteChange(u)
-			if w.table != nil {
-				if p, ok := w.table.Update(u); ok {
-					c.Changed = []netip.Prefix{p}
-				}
-			}
-			w.add(c)
+			w.add(mainRouteChange(u))
 		}
 	}
 }
@@ -276,8 +276,10 @@ func (w *mainRouteWatch) take() (MainRouteChanges, bool) {
 // run calls handle with the recorded changes until ctx ends. The call that makes
 // up for a failed one keeps its time, whatever changes arrive before. Before
 // a call with Missed set, and one a link change asked for, the table is
-// listed again; a link change asks for a second listing settleDelay later.
-// A listing that fails is made up for as a failed call is.
+// listed again; a link change asks for a second listing settleDelay after
+// the last one asked for, and so does a listing that still holds a route
+// over a link set down (listAgain). A listing that fails is made up for as a
+// failed call is.
 func (w *mainRouteWatch) run(ctx context.Context) {
 	listing := netlinksub.NewListing(w.logger, "main table routes")
 	var again, settle <-chan time.Time
@@ -289,7 +291,7 @@ func (w *mainRouteWatch) run(ctx context.Context) {
 			return
 		case <-w.wake:
 			c, relist = w.take()
-			if relist && settle == nil {
+			if relist {
 				settle = time.After(w.settleDelay)
 			}
 		case <-settle:
@@ -300,7 +302,11 @@ func (w *mainRouteWatch) run(ctx context.Context) {
 		}
 		var listErr error
 		if relist || c.Missed {
-			listErr = w.listAgain(&c)
+			var recheck bool
+			recheck, listErr = w.listAgain(&c)
+			if recheck && settle == nil {
+				settle = time.After(w.settleDelay)
+			}
 		}
 		if err := errors.Join(listErr, w.handle(c)); err != nil && again == nil {
 			again = listing.Result(err)
@@ -309,56 +315,3 @@ func (w *mainRouteWatch) run(ctx context.Context) {
 		}
 	}
 }
-
-// listFirst fills the table before WatchMainRoutes returns. When the listing
-// fails, the first call of handle has Missed set, and lists it again.
-func (w *mainRouteWatch) listFirst() {
-	if w.table == nil {
-		return
-	}
-	var c MainRouteChanges
-	if err := w.listAgain(&c); err != nil {
-		w.logger.Warn("list the main routing table; next hops are given to the kernel unresolved until it is listed", zap.Error(err))
-		w.add(MainRouteChanges{Missed: true})
-	}
-}
-
-// listAgain lists the table into w.table, and adds to c the prefixes whose
-// routes the listing changed.
-func (w *mainRouteWatch) listAgain(c *MainRouteChanges) error {
-	if w.table == nil {
-		return nil
-	}
-	w.table.beginListing()
-	routes, encapUnknown, err := listMainRoutes()
-	c.Changed = append(c.Changed, w.table.endListing(routes, err == nil, encapUnknown)...)
-	return err
-}
-
-// listMainRoutes lists the IPv4 and IPv6 routes of the main table. When the
-// library cannot decode a route, such as one whose seg6 encapsulation carries
-// an HMAC TLV, the routes are read without their encapsulations, and
-// encapUnknown is set.
-func listMainRoutes() (routes []netlink.Route, encapUnknown bool, err error) {
-	for range listAttempts {
-		routes, err = netlinksub.ListTableRoutes(unix.AF_UNSPEC, unix.RT_TABLE_MAIN)
-		if err == nil {
-			return routes, false, nil
-		}
-		if errors.Is(err, netlink.ErrDumpInterrupted) {
-			continue
-		}
-		routes, err = netlinksub.ListTableRoutesNoEncap(unix.AF_UNSPEC, unix.RT_TABLE_MAIN)
-		if err == nil {
-			return routes, true, nil
-		}
-		if !errors.Is(err, netlink.ErrDumpInterrupted) {
-			break
-		}
-	}
-	return nil, false, fmt.Errorf("list the main routing table: %w", err)
-}
-
-// listAttempts bounds how often listMainRoutes reads the table while the
-// kernel interrupts the dump, which it does when the table changes meanwhile.
-const listAttempts = 5

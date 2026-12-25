@@ -153,8 +153,9 @@ func (a *Applier) isHeldUnicast(held map[kernelRoute]struct{}, p netip.Prefix, r
 }
 
 // unicastAffected are the prefixes with a path whose next hop is in a network
-// c connected or changed the routes of, found through the next hop index, and
-// every prefix with a path when c missed changes.
+// c connected or changed the routes of, and those whose route goes over a
+// gateway in a network c connected, found through the indexes; and every
+// prefix with a path when c missed changes.
 func (a *Applier) unicastAffected(c netlinkwatch.MainRouteChanges) []netip.Prefix {
 	u := a.unicast
 	u.mu.Lock()
@@ -164,18 +165,21 @@ func (a *Applier) unicastAffected(c netlinkwatch.MainRouteChanges) []netip.Prefi
 	}
 	seen := make(map[netip.Prefix]struct{})
 	var prefixes []netip.Prefix
-	add := func(nh netip.Addr) {
-		for p := range u.byHop.prefixes[nh] {
-			if _, ok := seen[p]; !ok {
-				seen[p] = struct{}{}
-				prefixes = append(prefixes, p)
+	over := func(x *hopIndex) func(netip.Addr) {
+		return func(addr netip.Addr) {
+			for p := range x.prefixes[addr] {
+				if _, ok := seen[p]; !ok {
+					seen[p] = struct{}{}
+					prefixes = append(prefixes, p)
+				}
 			}
 		}
 	}
-	for _, networks := range [2][]netip.Prefix{c.Connected, c.Changed} {
-		for _, n := range networks {
-			u.byHop.within(n, add)
-		}
+	for _, n := range slices.Concat(c.Connected, c.Changed) {
+		u.byHop.within(n, over(&u.byHop))
+	}
+	for _, n := range c.Connected {
+		u.byGateway.within(n, over(&u.byGateway))
 	}
 	return prefixes
 }
@@ -250,7 +254,7 @@ func (a *Applier) kernelRouteGone(p netip.Prefix) (bool, error) {
 	if len(u.paths[p]) == 0 {
 		return false, nil
 	}
-	delete(u.installed, p)
+	u.dropInstalled(p)
 	err := a.writeUnicastLocked(p)
 	return err == nil, err
 }
