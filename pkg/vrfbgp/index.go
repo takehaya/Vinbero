@@ -141,9 +141,6 @@ func (m *Manager) importersLocked(rts []string, fam bgp.Family, fn func(name str
 // The caller holds m.mu for writing.
 func (m *Manager) putLocked(b Binding) {
 	m.gen++
-	// A write outside mutateLocked (Restore) is not reported: the next
-	// report starts from what it finds.
-	m.evpnKeyKnown = false
 	m.index.remove(b.VRFName)
 	m.bindings[b.VRFName] = b
 	m.index.add(b)
@@ -153,7 +150,6 @@ func (m *Manager) putLocked(b Binding) {
 // for writing.
 func (m *Manager) deleteLocked(name string) {
 	m.gen++
-	m.evpnKeyKnown = false
 	m.index.remove(name)
 	delete(m.bindings, name)
 }

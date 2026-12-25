@@ -152,8 +152,9 @@ func TestImportTargetsForEVPNL3_DefaultEndsOnlyWithAnL3Binding(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("the L3 VRF unbound", true, global)
-	want := []string{"import:evi100=65000:100" + ImportFilterEVPNL3DefaultAllow,
-		"import:evi100=65000:100,tenant=65000:10", "import:evi100=65000:100" + ImportFilterEVPNL3DefaultAllow}
+	evi := "evi100" + ImportFilterBridgeOnly + "=65000:100"
+	want := []string{"import:" + evi + ImportFilterEVPNL3DefaultAllow,
+		"import:" + evi + ",tenant=65000:10", "import:" + evi + ImportFilterEVPNL3DefaultAllow}
 	if !slices.Equal(keys, want) {
 		t.Errorf("EVPN import filter keys after each change %q, want %q", keys, want)
 	}
@@ -249,4 +250,57 @@ func TestImportFilterHook_BindReportsAnUnreportedFacetChange(t *testing.T) {
 	if len(changes) != 1 || !strings.HasSuffix(changes[0].Before, ImportFilterEVPNL3DefaultAllow) || strings.HasSuffix(changes[0].After, ImportFilterEVPNL3DefaultAllow) {
 		t.Fatalf("reported %+v, want one change that ends the EVPN L3 default", changes)
 	}
+}
+
+// The hook is installed after the bindings at a start: the first facet
+// change after it, a bind of a family other than EVPN or L3VPN before it, and
+// a second EVPN-bound VRF that stops being bridge-only while the default is
+// already over are all reported.
+func TestVRFFacetsChanged_ReportsAfterStartAndOtherBindsAndBridgeOnlyFlips(t *testing.T) {
+	m := irbPE(t, Binding{RD: "65000:10", ImportRTs: []string{"65000:10"}})
+	m.VRF().RemoveIRB("evi100")
+	if _, err := m.VRF().AddAC("evi100", vrf.AC{Interface: "eth0"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.VRF().SetBridge("evi200", vrf.Bridge{Name: "br200", BdID: 200}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Bind(evpnBinding("evi200", "65000:200")); err != nil {
+		t.Fatal(err)
+	}
+	var changes []ImportFilterChange
+	m.SetImportFilterHook(func(cs []ImportFilterChange) {
+		for _, c := range cs {
+			if c.Family == bgp.FamilyEVPN {
+				changes = append(changes, c)
+			}
+		}
+	})
+	expect := func(step string) {
+		t.Helper()
+		if len(changes) != 1 {
+			t.Errorf("%s: %d EVPN changes reported (%+v), want 1", step, len(changes), changes)
+		}
+		changes = nil
+	}
+	if _, err := m.VRF().SetIRB("evi100", vrf.IRB{L3VRF: "tenant", AnycastMAC: "02:00:00:00:01:00", AnycastIPv4: "10.10.0.1/24"}); err != nil {
+		t.Fatal(err)
+	}
+	m.VRFFacetsChanged()
+	expect("first IRB attach after the hook is installed")
+
+	if err := m.Bind(Binding{VRFName: "mup", Families: map[bgp.Family]FamilyPolicy{
+		bgp.FamilyMUPIPv4: {RouteTargets: []RouteTarget{{RT: "65000:7", Direction: DirectionImport}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	m.VRF().RemoveIRB("evi100")
+	m.VRFFacetsChanged()
+	expect("IRB detach after a MUP-only bind")
+
+	if _, err := m.VRF().AddAC("evi200", vrf.AC{Interface: "eth1"}); err != nil {
+		t.Fatal(err)
+	}
+	m.VRFFacetsChanged()
+	expect("first AC of the bridge-only evi200 while the default is over")
 }

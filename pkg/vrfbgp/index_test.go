@@ -99,9 +99,13 @@ func walkImportFilterKey(m *Manager, fam bgp.Family) string {
 	defer m.mu.RUnlock()
 	var pairs []string
 	for _, b := range m.bindings {
+		name := b.VRFName
+		if fam == bgp.FamilyEVPN && m.vrf.IsBridgeOnly(name) {
+			name += ImportFilterBridgeOnly
+		}
 		for _, rt := range b.Families[fam].RouteTargets {
 			if rt.imports() {
-				pairs = append(pairs, b.VRFName+"="+rt.RT)
+				pairs = append(pairs, name+"="+rt.RT)
 			}
 		}
 	}

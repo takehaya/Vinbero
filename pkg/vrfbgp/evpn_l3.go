@@ -3,6 +3,7 @@ package vrfbgp
 import (
 	"net/netip"
 	"slices"
+	"strings"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/vrf"
@@ -121,14 +122,31 @@ func (m *Manager) irbHostRouteImportPairsLocked() []string {
 // of an RT2 goes to the global VRF (ImportTargetsForEVPNL3).
 const ImportFilterEVPNL3DefaultAllow = ";l3=allow"
 
+// ImportFilterBridgeOnly follows the name of a bridge-only VRF in the
+// ImportFilterKey of FamilyEVPN, so a VRF that becomes bridge-only, or
+// stops being so, changes the key.
+const ImportFilterBridgeOnly = "(bridge-only)"
+
 // evpnImportFilterKeyLocked is ImportFilterKey(FamilyEVPN): every VRF and
-// route target that imports EVPN routes, those an IRB L3 VRF takes host
-// routes by under vpnv4 / vpnv6 included, and
+// route target that imports EVPN routes, marked ImportFilterBridgeOnly for a
+// bridge-only VRF (which takes RT2s and RT3s but no L3 route), those an IRB
+// L3 VRF takes host routes by under vpnv4 / vpnv6, and
 // ImportFilterEVPNL3DefaultAllow while EVPN L3 routes are default-allow.
 // RT2s and RT3s have no default-allow (they fail closed without a bridged
 // binding), so there is no other. The caller holds m.mu.
 func (m *Manager) evpnImportFilterKeyLocked() string {
-	key := "import:" + m.importPairsLocked(bgp.FamilyEVPN, m.irbHostRouteImportPairsLocked()...)
+	pairs := m.irbHostRouteImportPairsLocked()
+	for rt, names := range m.index.imports[bgp.FamilyEVPN] {
+		for name := range names {
+			if m.vrf.IsBridgeOnly(name) {
+				pairs = append(pairs, name+ImportFilterBridgeOnly+"="+rt)
+			} else {
+				pairs = append(pairs, name+"="+rt)
+			}
+		}
+	}
+	slices.Sort(pairs)
+	key := "import:" + strings.Join(slices.Compact(pairs), ",")
 	if m.evpnL3DefaultAllowLocked() {
 		key += ImportFilterEVPNL3DefaultAllow
 	}
