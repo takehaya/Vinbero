@@ -9,6 +9,7 @@ import (
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -250,3 +251,102 @@ func TestVrfServer_CreateResyncsIRBOnARecreatedL3VRF(t *testing.T) {
 	}
 }
 
+// A re-attach that adopts the bridge under a new ifindex (it was re-created
+// outside Vinbero) moves the FDB watcher and the IRB's SVI neighbour watch
+// to the new ifindex and lets go of the old one, which the kernel may give
+// to another device, and sets the IRB up again on the new bridge.
+func TestVrfServer_BridgeReattachMovesWatchersToARecreatedBridge(t *testing.T) {
+	s, bridges, fdb, _, events := newTestVrfServerBridge(nil)
+	neigh := &fakeNeighReg{}
+	irbs := &fakeIRBOps{}
+	prog := &fakeProgrammer{}
+	s.prog = prog
+	s.SetIRBOps(irbs)
+	s.SetNeighWatcher(neigh)
+	ctx := context.Background()
+	attach := func() {
+		t.Helper()
+		if _, err := s.VrfBridgeAttach(ctx, connect.NewRequest(&v1.VrfBridgeAttachRequest{
+			VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+		})); err != nil {
+			t.Fatalf("VrfBridgeAttach: %v", err)
+		}
+	}
+	if _, err := s.VrfCreate(ctx, connect.NewRequest(&v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "tenant-a", TableId: 100}}})); err != nil {
+		t.Fatalf("VrfCreate: %v", err)
+	}
+	attach()
+	if _, err := s.VrfIrbAttach(ctx, connect.NewRequest(&v1.VrfIrbAttachRequest{
+		VrfName: "evi-100",
+		Irb:     &v1.VrfIrb{L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24"},
+	})); err != nil {
+		t.Fatalf("VrfIrbAttach: %v", err)
+	}
+	if neigh.registered[42] != 100 {
+		t.Fatalf("SVI watch = %v, want 42", neigh.registered)
+	}
+	// The same ifindex: nothing is let go.
+	attach()
+	if slices.Contains(*events, "unregister:42") || slices.Contains(neigh.unregistered, 42) {
+		t.Fatalf("a re-attach at the same ifindex let go of it: %v, %v", *events, neigh.unregistered)
+	}
+	irbs.configured = nil
+	bridges.ifindexes["br100"] = 77
+	attach()
+	if len(irbs.configured) != 1 || !strings.HasPrefix(irbs.configured[0], "br100:tenant-a:") {
+		t.Fatalf("IRB configured again = %v, want br100 into tenant-a", irbs.configured)
+	}
+	if len(prog.irbGateways) != 1 {
+		t.Fatalf("IRB gateways = %v, want one", prog.irbGateways)
+	}
+	for _, gw := range prog.irbGateways {
+		if gw.SviIfindex != 77 {
+			t.Fatalf("IRB gateway = %+v, want the SVI at 77", gw)
+		}
+	}
+	if fdb.byBd[100] != 77 || !slices.Contains(*events, "unregister:42") {
+		t.Fatalf("FDB watch: %v, events %v; want 77 registered and 42 let go", fdb.byBd, *events)
+	}
+	if neigh.registered[77] != 100 || !slices.Contains(neigh.unregistered, 42) {
+		t.Fatalf("SVI watch: registered %v, unregistered %v; want 77 and 42 let go", neigh.registered, neigh.unregistered)
+	}
+}
+
+// When the kernel already gave the old ifindex to another managed bridge,
+// the re-attach leaves that bridge's FDB watch alone; its own SVI watch on
+// the old ifindex goes, since the other bridge has no IRB.
+func TestVrfServer_BridgeReattachKeepsAnotherBridgesWatch(t *testing.T) {
+	s, bridges, _, _, events := newTestVrfServerBridge(nil)
+	neigh := &fakeNeighReg{}
+	s.SetIRBOps(&fakeIRBOps{})
+	s.SetNeighWatcher(neigh)
+	if _, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{Vrfs: []*v1.Vrf{{Name: "tenant-a", TableId: 100}}})); err != nil {
+		t.Fatalf("VrfCreate: %v", err)
+	}
+	attach := func() {
+		t.Helper()
+		if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+			VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+		})); err != nil {
+			t.Fatalf("VrfBridgeAttach: %v", err)
+		}
+	}
+	attach()
+	if _, err := s.VrfIrbAttach(context.Background(), connect.NewRequest(&v1.VrfIrbAttachRequest{
+		VrfName: "evi-100",
+		Irb:     &v1.VrfIrb{L3Vrf: "tenant-a", AnycastMac: "02:00:00:00:01:00", AnycastIpv4: "10.10.0.1/24"},
+	})); err != nil {
+		t.Fatalf("VrfIrbAttach: %v", err)
+	}
+	bridges.ifindexes["br100"] = 77
+	if _, err := s.mgr.SetBridge("evi-200", vrf.Bridge{Name: "br200", BdID: 200, Ifindex: 42}); err != nil {
+		t.Fatalf("SetBridge: %v", err)
+	}
+	attach()
+	if slices.Contains(*events, "unregister:42") {
+		t.Fatalf("events = %v: the re-attach let go of br200's ifindex", *events)
+	}
+	if !slices.Contains(neigh.unregistered, 42) || neigh.registered[77] != 100 {
+		t.Fatalf("SVI watch: registered %v, unregistered %v; want 77 and 42 let go", neigh.registered, neigh.unregistered)
+	}
+}

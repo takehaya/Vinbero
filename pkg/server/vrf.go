@@ -854,6 +854,10 @@ func (s *VrfServer) VrfBridgeAttach(
 			fmt.Errorf("bridge.bd_id %d out of range (1..%d)", br.GetBdId(), math.MaxUint16))
 	}
 	bdID := uint16(br.GetBdId())
+	var prevIfindex uint32
+	if prev, ok := s.mgr.Get(vrfName); ok && prev.Bridge != nil {
+		prevIfindex = prev.Bridge.Ifindex
+	}
 	attached, err := s.mgr.AttachBridge(vrfName, vrf.Bridge{
 		Name:    br.GetName(),
 		BdID:    bdID,
@@ -864,6 +868,7 @@ func (s *VrfServer) VrfBridgeAttach(
 	}
 	s.fdb.RegisterBridge(int(attached.Bridge.Ifindex), bdID)
 	s.checkBridgeMembers(attached.Bridge.Name, attached.Bridge.Members)
+	followErr := s.followBridgeLocked(vrfName, prevIfindex, attached)
 	// EVPN facet side: enable only when the binding actually advertises EVPN
 	// (export RTs present) -- an ungated enable could push RT3 with an empty
 	// RT list; this aligns with commitBinding. The coordinator resolves the
@@ -886,6 +891,9 @@ func (s *VrfServer) VrfBridgeAttach(
 	if err := s.mgr.Save(); err != nil {
 		return nil, connect.NewError(connect.CodeInternal, notSaved("bridge attached", err))
 	}
+	if followErr != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("bridge attached, but %w", followErr))
+	}
 	return connect.NewResponse(&v1.VrfBridgeAttachResponse{Vrf: vrfToProto(attached)}), nil
 }
 
@@ -894,6 +902,44 @@ func (s *VrfServer) checkBridgeMembers(bridge string, members []string) {
 	if s.bridgeMembers != nil {
 		s.bridgeMembers(bridge, members)
 	}
+}
+
+// followBridgeLocked moves what follows the bridge by ifindex when a
+// re-attach adopted the bridge under another ifindex than the facet had
+// (it was re-created outside Vinbero): the FDB watcher and the IRB's SVI
+// neighbour watch let go of the old ifindex, which the kernel may give to
+// another device, and an IRB facet is set up again on the new bridge
+// (reapplyIRBsLocked). Caller holds s.mu.
+func (s *VrfServer) followBridgeLocked(vrfName string, prevIfindex uint32, attached vrf.VRF) error {
+	if prevIfindex == 0 || attached.Bridge == nil || attached.Bridge.Ifindex == prevIfindex {
+		return nil
+	}
+	// The kernel may have given the old ifindex to another managed bridge
+	// already: its FDB watch, and its SVI watch if it has an IRB, are its
+	// own.
+	inUse, irbInUse := s.bridgeIfindexInUseLocked(vrfName, prevIfindex)
+	if !inUse {
+		s.fdb.UnregisterBridge(int(prevIfindex))
+	}
+	if attached.IRB != nil && s.neigh != nil && !irbInUse {
+		s.neigh.UnregisterSVI(int(prevIfindex))
+	}
+	if attached.IRB == nil {
+		return nil
+	}
+	return s.reapplyIRBsLocked([]string{vrfName})
+}
+
+// bridgeIfindexInUseLocked reports whether the bridge facet of a VRF other
+// than vrfName has ifindex, and whether that VRF has an IRB facet. It walks
+// the VRFs once, on a bridge re-attach. Caller holds s.mu.
+func (s *VrfServer) bridgeIfindexInUseLocked(vrfName string, ifindex uint32) (inUse, withIRB bool) {
+	for _, v := range s.mgr.List() {
+		if v.Name != vrfName && v.Bridge != nil && v.Bridge.Ifindex == ifindex {
+			return true, v.IRB != nil
+		}
+	}
+	return false, false
 }
 
 // VrfBridgeDetach removes the L2 facet: it deletes the kernel bridge (refusing
