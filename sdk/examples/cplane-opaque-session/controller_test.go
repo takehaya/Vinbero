@@ -14,6 +14,10 @@ type fakeHost struct {
 	active  map[uint64]cplane.Kind
 	staged  map[uint64][][]byte
 	commits map[cplane.Kind]int
+	// fail is how many more commits of each kind the host refuses, and
+	// refused how many it did refuse.
+	fail    map[cplane.Kind]int
+	refused map[cplane.Kind]int
 }
 
 func newFakeHost() *fakeHost {
@@ -21,6 +25,8 @@ func newFakeHost() *fakeHost {
 		active:  make(map[uint64]cplane.Kind),
 		staged:  make(map[uint64][][]byte),
 		commits: make(map[cplane.Kind]int),
+		fail:    make(map[cplane.Kind]int),
+		refused: make(map[cplane.Kind]int),
 	}
 }
 
@@ -42,9 +48,14 @@ func (h *fakeHost) Put(gen uint64, chunk []byte) cplane.Status {
 
 func (h *fakeHost) Commit(gen uint64) cplane.Status {
 	kind := h.active[gen]
-	h.commits[kind]++
 	delete(h.active, gen)
 	delete(h.staged, gen)
+	if h.fail[kind] > 0 {
+		h.fail[kind]--
+		h.refused[kind]++
+		return cplane.StatusInvalid
+	}
+	h.commits[kind]++
 	return cplane.StatusOK
 }
 
@@ -416,5 +427,125 @@ func TestNewFromConfigure_UnwrapsInputEnvelope(t *testing.T) {
 	}
 	if ctrl.cfg.InputContext != "peer-sessions" {
 		t.Fatalf("InputContext = %q, want peer-sessions", ctrl.cfg.InputContext)
+	}
+}
+
+const retryConfig = `{
+	"schema_version": 1,
+	"family": "slice_session",
+	"behavior": 32770,
+	"locator": "LOC1",
+	"slot": 32,
+	"decap_vrf": "vrf-cust",
+	"headend_vrf": "vrf-cust",
+	"headend_src": "fd00:100::",
+	"next_hop": "2001:db8:ff::1",
+	"min_ver": 1,
+	"max_ver": 2,
+	"local_sessions": [{"prefix": "10.1.0.0/24", "session_arg": 4097}],
+	"receive_prefixes": ["10.2.0.0/24"]
+}`
+
+func peerSession(t *testing.T, prefix string, minVer, maxVer uint8) cplane.Event {
+	t.Helper()
+	p := netip.MustParsePrefix(prefix)
+	nlri, err := EncodeOpaqueSessionNLRI(OpaqueSessionNLRI{Prefix: p, MinVer: minVer, MaxVer: maxVer, SessionArg: 0x2002})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := p.Addr().As4()
+	return cplane.Event{Kind: cplane.EventRoute, Route: cplane.Route{
+		Family:           "slice_session",
+		OpaqueNLRI:       nlri,
+		OpaqueRouteKey:   []byte{a[0], a[1], a[2], a[3], byte(p.Bits())},
+		SRv6SID:          "fd00:200:0:10::",
+		EndpointBehavior: 32770,
+		SIDStructure:     cplane.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 32},
+	}}
+}
+
+func sidEvent(sid string) cplane.Event {
+	return cplane.Event{Kind: cplane.EventLocalSID, LocalSID: cplane.LocalSIDAllocated{Name: "opaque-session", SID: sid}}
+}
+
+func bgpReplay(events ...cplane.Event) []cplane.Event {
+	out := []cplane.Event{{Kind: cplane.EventStartOfReplay, ReplaySource: cplane.BGPSource}}
+	out = append(out, events...)
+	return append(out, cplane.Event{Kind: cplane.EventEndOfReplay, ReplaySource: cplane.BGPSource})
+}
+
+// Without an input context, a refused headend set is declared again at the
+// next Tick rather than waiting for the next route change.
+func TestController_RetriesRefusedHeadends(t *testing.T) {
+	host := newFakeHost()
+	ctrl, err := NewController([]byte(retryConfig), &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	host.fail[cplane.HeadendV4] = 1
+	ctrl.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+	if host.refused[cplane.HeadendV4] != 1 || host.commits[cplane.HeadendV4] != 0 {
+		t.Fatalf("headend sets refused %d, applied %d, want one refused", host.refused[cplane.HeadendV4], host.commits[cplane.HeadendV4])
+	}
+	ctrl.Tick(1)
+	if host.commits[cplane.HeadendV4] != 1 {
+		t.Fatalf("headend sets applied after a tick = %d, want 1", host.commits[cplane.HeadendV4])
+	}
+	ctrl.Tick(2)
+	if host.commits[cplane.HeadendV4] != 1 {
+		t.Fatalf("declared the applied headend set again (%d)", host.commits[cplane.HeadendV4])
+	}
+}
+
+// A refused aux update keeps the agreed version owed: the next Tick declares
+// the local SID again with it, so the endpoint stops accepting traffic
+// under a version range that no longer overlaps.
+func TestController_RetriesRefusedAgreedVersion(t *testing.T) {
+	host := newFakeHost()
+	ctrl, err := NewController([]byte(retryConfig), &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	ctrl.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+	if ctrl.agreedVer != 2 {
+		t.Fatalf("agreedVer = %d, want 2", ctrl.agreedVer)
+	}
+	host.fail[cplane.LocalSIDs] = 1
+	ctrl.Update([]cplane.Event{peerSession(t, "10.2.0.0/24", 3, 3)})
+	if host.refused[cplane.LocalSIDs] != 1 || ctrl.agreedVer != 2 {
+		t.Fatalf("aux refused %d times, agreedVer %d, want one refusal and 2 kept", host.refused[cplane.LocalSIDs], ctrl.agreedVer)
+	}
+	before := host.commits[cplane.LocalSIDs]
+	ctrl.Tick(1)
+	if ctrl.agreedVer != 0 || host.commits[cplane.LocalSIDs] != before+1 {
+		t.Fatalf("after a tick agreedVer = %d with %d local SID commits, want 0 and %d", ctrl.agreedVer, host.commits[cplane.LocalSIDs], before+1)
+	}
+	ctrl.Tick(2)
+	if host.commits[cplane.LocalSIDs] != before+1 {
+		t.Fatalf("declared the applied aux again (%d local SID commits)", host.commits[cplane.LocalSIDs])
+	}
+}
+
+// The local SID is declared again at each Tick until its allocation event
+// arrives, so a declaration refused after configure, or an event the host
+// could not queue, is repeated.
+func TestController_RedeclaresLocalSIDUntilAllocated(t *testing.T) {
+	host := newFakeHost()
+	ctrl, err := NewController([]byte(retryConfig), &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host.fail[cplane.LocalSIDs] = 1
+	ctrl.Tick(1)
+	ctrl.Tick(2)
+	if host.refused[cplane.LocalSIDs] != 1 || host.commits[cplane.LocalSIDs] != 2 {
+		t.Fatalf("local SID sets refused %d, applied %d, want 1 and 2", host.refused[cplane.LocalSIDs], host.commits[cplane.LocalSIDs])
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	ctrl.Tick(3)
+	if host.commits[cplane.LocalSIDs] != 2 {
+		t.Fatalf("declared the local SID again after its event (%d)", host.commits[cplane.LocalSIDs])
 	}
 }

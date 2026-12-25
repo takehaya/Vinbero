@@ -205,7 +205,28 @@ type Controller struct {
 	inputWait     bool
 	sawPeerRoutes bool
 	redeclareAdv  bool
+
+	// A declaration that failed stays owed and is declared again at the
+	// next Tick, until the host applies it: the local SID with the aux of
+	// wantAgreed (sidOwed), and without an input context the headend set
+	// (headendOwed). The local SID is also declared again until its first
+	// allocation event arrives (awaitSID), so an event the host could not
+	// queue is not lost for good.
+	wantAgreed  uint8
+	sidOwed     bool
+	awaitSID    bool
+	headendOwed bool
+	failing     declKind
 }
+
+// declKind names one kind of declaration, to say its failure once.
+type declKind uint8
+
+const (
+	declLocalSID declKind = 1 << iota
+	declAdvertise
+	declHeadend
+)
 
 // NewFromConfigure starts the controller from the bytes the host passes to
 // configure: raw JSON without an input policy, or an input-policy envelope
@@ -241,6 +262,7 @@ func NewController(raw []byte, client *cplane.Client, log func(cplane.LogLevel, 
 		log:           log,
 		view:          cplane.NewOpaqueRouteView(),
 		dirtyPrefixes: make(map[string]struct{}),
+		awaitSID:      true,
 	}
 	if err := c.applyLocalSID(cfg.InitialAgreedVer); err != nil {
 		return nil, fmt.Errorf("declare local sid: %w", err)
@@ -256,6 +278,8 @@ func (c *Controller) expectedArg() uint32 {
 }
 
 func (c *Controller) applyLocalSID(agreedVer uint8) error {
+	c.wantAgreed = agreedVer
+	c.sidOwed = true
 	sids := []cplane.LocalSID{{
 		Name:        c.cfg.LocalSIDName,
 		Locator:     c.cfg.Locator,
@@ -268,6 +292,7 @@ func (c *Controller) applyLocalSID(agreedVer uint8) error {
 		return err
 	}
 	c.agreedVer = agreedVer
+	c.sidOwed = false
 	return nil
 }
 
@@ -294,6 +319,9 @@ func (c *Controller) trackEvents(events []cplane.Event) (sidUpdated, replayEnded
 		switch ev.Kind {
 		case cplane.EventLocalSID:
 			if ev.LocalSID.Name == c.cfg.LocalSIDName {
+				if ev.LocalSID.SID != "" {
+					c.awaitSID = false
+				}
 				if c.localSID != ev.LocalSID.SID || (c.redeclareAdv && ev.LocalSID.SID != "") {
 					c.localSID = ev.LocalSID.SID
 					c.redeclareAdv = false
@@ -344,20 +372,49 @@ func decodePrefixKey(key []byte) (netip.Prefix, bool) {
 	return netip.PrefixFrom(addr, int(key[4])).Masked(), true
 }
 
-// Tick retries advertisement when an earlier ApplyAdvertise failed transiently.
+// Tick declares again what the host has not applied yet: the local SID and
+// its aux, the advertisements, and without an input context the headend set.
 func (c *Controller) Tick(_ int64) {
+	if c.sidOwed || c.awaitSID {
+		c.retryLocalSID()
+	}
 	if c.advDirty {
 		c.reconcileAdvertise()
 	}
+	if c.headendOwed && c.view.Replayed() {
+		c.reconcilePeerRoutes()
+	}
 }
+
+func (c *Controller) retryLocalSID() {
+	if err := c.applyLocalSID(c.wantAgreed); err != nil {
+		c.failed(declLocalSID, "opaque-session local sid: "+err.Error())
+		return
+	}
+	c.applied(declLocalSID)
+}
+
+// failed logs a failed declaration, at warning level the first time since
+// the kind last applied and at debug level while it keeps being retried.
+func (c *Controller) failed(kind declKind, msg string) {
+	level := cplane.LogWarn
+	if c.failing&kind != 0 {
+		level = cplane.LogDebug
+	}
+	c.failing |= kind
+	c.log(level, msg)
+}
+
+func (c *Controller) applied(kind declKind) { c.failing &^= kind }
 
 func (c *Controller) reconcileAdvertise() {
 	if c.localSID == "" || len(c.cfg.LocalSessions) == 0 {
 		if err := c.client.ApplyAdvertise(nil); err != nil {
-			c.log(cplane.LogWarn, "opaque-session withdraw: "+err.Error())
+			c.failed(declAdvertise, "opaque-session withdraw: "+err.Error())
 			return
 		}
 		c.advDirty = false
+		c.applied(declAdvertise)
 		return
 	}
 	routes := make([]cplane.AdvertisedRoute, 0, len(c.cfg.LocalSessions))
@@ -369,7 +426,9 @@ func (c *Controller) reconcileAdvertise() {
 			SessionArg: s.SessionArg,
 		})
 		if err != nil {
+			// parseConfig accepted only IPv4 prefixes, so a retry would fail the same way.
 			c.log(cplane.LogError, err.Error())
+			c.advDirty = false
 			return
 		}
 		routes = append(routes, cplane.AdvertisedRoute{
@@ -381,10 +440,11 @@ func (c *Controller) reconcileAdvertise() {
 		})
 	}
 	if err := c.client.ApplyAdvertise(routes); err != nil {
-		c.log(cplane.LogWarn, "opaque-session advertise: "+err.Error())
+		c.failed(declAdvertise, "opaque-session advertise: "+err.Error())
 		return
 	}
 	c.advDirty = false
+	c.applied(declAdvertise)
 }
 
 func (c *Controller) reconcilePeerRoutes() {
@@ -447,9 +507,10 @@ func (c *Controller) syncAgreedVer(bestAgreed uint8, entryCount int, force bool)
 	}
 	changed := bestAgreed != c.agreedVer
 	if err := c.applyLocalSID(bestAgreed); err != nil {
-		c.log(cplane.LogWarn, "opaque-session update aux: "+err.Error())
+		c.failed(declLocalSID, "opaque-session update aux: "+err.Error())
 		return
 	}
+	c.applied(declLocalSID)
 	if changed {
 		c.log(cplane.LogInfo, fmt.Sprintf("opaque-session agreed_ver=%d entries=%d", bestAgreed, entryCount))
 	}
@@ -571,8 +632,12 @@ func (c *Controller) applyHeadends(byPrefix map[string]evaluatedRoute) {
 		entries = append(entries, byPrefix[k].entry)
 	}
 	if err := c.client.ApplyHeadendV4(entries); err != nil {
-		c.log(cplane.LogWarn, "opaque-session headend_v4: "+err.Error())
+		c.headendOwed = true
+		c.failed(declHeadend, "opaque-session headend_v4: "+err.Error())
+		return
 	}
+	c.headendOwed = false
+	c.applied(declHeadend)
 }
 
 func sortedKeys(m map[string]evaluatedRoute) []string {
