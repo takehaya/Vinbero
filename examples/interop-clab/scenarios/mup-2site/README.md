@@ -54,20 +54,27 @@ SRv6 locators:
 - **T2ST → DSD** (uplink): mup-gw resolves the T2ST's direct SID from the DSD
   carrying the same MUP segment id (`1:2`) → `fd00:d:0:1::`.
 
-RD / RT layout: RDs are per-advertiser (RFC 4364 §4.2) and only make routes
-unique — the controller's sessions carry `65100:1`, mup-gw's ISD `65100:11`,
-mup-pe's DSD `65100:12`. VPN membership is decided by RT alone (RFC 4364
-§4.3): `100:2000` is the downlink VPN (T1ST + ISD), `100:6000` the uplink VPN
-(T2ST + DSD), so both resolutions above cross RDs (RT-scoped). mup-pe binds
-its VRF at runtime (`vbctl vrf-bgp bind`) with both RTs as `mup_ipv4` imports,
-which activates the session-route import filter (discovery routes bypass it);
-importing the uplink RT is what feeds the T2ST to mup-pe as the RFC 9433 §6.6
-UPF anchor. The sessions therefore belong to mup-pe's VRF (`vrf-cust`): the
-T1ST downlink is a headend entry of `vrf-cust`, and mup-pe's DN port (`eth2`)
-is an access circuit of `vrf-cust` (`vbctl vrf ac-add` in
-`mup-pe/start.sh`), so the DN's packets are looked up there. mup-gw has no
-MUP binding, so its sessions are accepted by default-allow and its gate and
-F-TEID entries are in the global VRF.
+VPN membership and SID resolution are RT-scoped across RDs (RFC 4364 §4.3),
+while `mup_gtp4_source_prefix` is looked up by the received session's RD:
+
+| Advertiser | Route | RD | RT |
+|---|---|---|---|
+| `mup-c` | T1ST (downlink session) | `65100:1` | `100:2000` |
+| `mup-c` | T2ST (uplink session) | `65100:1` | `100:6000` |
+| `mup-gw` | ISD (downlink discovery) | `65100:11` | `100:2000` |
+| `mup-pe` | DSD (uplink discovery) | `65100:12` | `100:6000` |
+
+- `mup-pe` binds `vrf-cust` at runtime (`vbctl vrf-bgp bind`) with both RTs as
+  `mup_ipv4` imports, activating the session-route import filter (discovery
+  routes are not subject to it), and makes the DN port (`eth2`) an access
+  circuit of `vrf-cust` (`vbctl vrf ac-add`). Importing `100:6000` feeds the
+  T2ST to `mup-pe` as the RFC 9433 §6.6 UPF anchor, and the T1ST downlink is
+  installed as a headend entry of `vrf-cust`. The binding's `--rd` must match
+  the controller's session RD (`65100:1`): `mup_gtp4_source_prefix` is chosen
+  from the unique VRF binding whose `rd` equals the session's RD, not from the
+  importing VRF, and a duplicated RD disables embedding.
+- `mup-gw` has no MUP binding, so sessions are accepted by default-allow and
+  its gate and F-TEID entries are installed in the global VRF.
 
 Resolution is order-independent: a session that arrives before its discovery
 route is deferred and installed once the route appears, and withdrawing the
@@ -84,21 +91,23 @@ direction it does not face stays deferred or dormant.
   `End.DT4` decaps into the DN VRF. DN receives the inner packet `10.1.0.1 →
   10.0.0.1`.
 - **Downlink** `DN → gNB`: DN sends to the UE `10.1.0.1`. mup-pe's H.Encaps
-  (UE prefix → interwork SID `fd00:a:0:100::` with `Args.Mob.Session(gNB, TEID,
-  QFI)` at offset 7) sends SRv6 toward mup-gw, whose `End.M.GTP4.E`
-  (`fd00:a:0:100::/56`, args offset 7) reads the args and emits GTP-U/IPv4
-  toward the gNB. The interwork SID is the 48-bit locator `fd00:a::/48`, one
-  function byte (`01`) and a zero 72-bit argument, and mup-gw's ISD advertises
-  that layout as its SID Structure, 32/16/8/72, taken from the `End.M.GTP4.E`
-  rather than from the locator's 32/16/16/64. mup-pe derives the argument
-  offset from that structure (32+16+8 bits = byte 7) rather than assuming it.
-  gNB receives GTP-U (UDP/2152) with
-  the session TEID and QFI, sourced from the UPF N3 anchor (`172.16.0.254`).
-  The outer IPv6 source embeds that anchor (the same-RD T2ST endpoint) right after
-  mup-pe's per-VRF `mup_gtp4_source_prefix` (`fd00:d::/64`, RFC 9433 §6.6) →
-  `fd00:d::ac10:fe:0:0`, and mup-gw's `End.M.GTP4.E` extracts it back at the
-  same bit position (`--gtp-v4-src-position 64`), so the anchor travels the
-  whole embed → extract chain.
+  (UE prefix → interwork SID `fd00:a:0:100::` with `Args.Mob.Session(gNB, QFI,
+  TEID)` at offset 7) sends SRv6 toward mup-gw, whose `End.M.GTP4.E`
+  (`fd00:a:0:100::/56`, args offset 7) reads the arguments and emits
+  GTP-U/IPv4 (UDP/2152) toward the gNB with the session TEID and QFI, sourced
+  from the UPF N3 anchor (`172.16.0.254`).
+  - The interwork SID combines the 48-bit locator `fd00:a::/48`, one function
+    byte (`01`) and a zero 72-bit argument. mup-gw's ISD advertises that layout
+    as SID Structure `32/16/8/72` (derived from `End.M.GTP4.E` rather than the
+    locator's `32/16/16/64`), and mup-pe derives argument offset byte 7
+    (`32+16+8` bits) from it.
+  - For the outer IPv6 source (RFC 9433 §6.6), mup-pe embeds the UPF IPv4
+    anchor right after `mup_gtp4_source_prefix` (`fd00:d::/64` on the binding
+    with session RD `65100:1`) → `fd00:d::ac10:fe:0:0`, and mup-gw's
+    `End.M.GTP4.E` extracts it at `--gtp-v4-src-position 64`. The anchor is the
+    T1ST's own IPv4 Source Address when it carries a global unicast one, and
+    otherwise (as here) the IPv4 endpoint of a same-RD T2ST whose TEID prefix
+    covers the session's TEID (`172.16.0.254`).
 
 `test.sh` first checks that the alpine nodes have the tools the checks run
 with: tcpdump on dn, and python3 and tcpdump on gnb. The nodes fetch them

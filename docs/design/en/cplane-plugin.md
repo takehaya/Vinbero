@@ -163,6 +163,13 @@ RIB scan results. `builtinView` serializes state transitions and callback calls 
 the existing lock. The delivery history is a record of what was decided to pass to the
 callback; it does not show that the kernel was updated. VPN uses family / prefix and
 other families use the NLRI as the aggregation key, through the same transition logic.
+While no path of a group is claimed, an event decides only its own path, so its cost does
+not grow with the number of paths of its prefix (one prefix in many VRFs arrives as one path
+per RD). The claims of the other paths are read again at the group's next event after a
+claim or delegation changes, on Refresh, and on a RIB rescan that finds a claimed path.
+While a delegation matcher is installed (the control-plane plugin manager installs one for
+every plugin registered with an input policy) every event reads them, because a matcher can
+depend on configuration the demux does not see, such as a VRF's import route targets.
 
 The demux enforces two rules.
 
@@ -352,7 +359,11 @@ and leaves identical entries untouched. It does not scan the whole owner map eit
 declaration is still the full set, so from the plugin's side the result is the same as a
 full apply. This covers headend v4/v6 declarations and the composition headend. The
 composition's MUP uplink and EVPN service map are separate applies and do not use this
-record.
+record. They read the owner's entries from the maps on every apply. A MAC whose FDB entry
+already holds the declared value is not written again, and an endpoint gate is written once
+per apply however many uplinks it fronts; uplinks and peers are written again each time. So an
+entry changed in a map behind the owner's back is put right by the next apply that reaches the
+maps.
 
 For a composition, if the declaration (excluding the revision) is byte-for-byte identical
 to the last successfully applied one and the values derived from it are also the same, only
@@ -1417,6 +1428,10 @@ deleting it. It writes the new aux to another aux index, writes that index's gra
 SID, and then rewrites the entry of the same key with the new slot and aux index. Rewriting one
 key of an LPM trie happens at once from the reader's point of view, so a packet is processed with
 either the old pair or the new pair, and there is no instant when the SID cannot be found. The
+exception is a full `sid_function_map` on a kernel that refuses to change an entry of a full LPM
+trie ([getting_started.md](getting_started.md#prerequisites)): the host deletes the entry and
+writes it again, and if that write fails, writes the old entry back (if that fails too, the SID has
+no entry and the change returns an error). The
 address does not change either, so routes using that SID are not withdrawn. The old aux index may
 still be in use by packets that have finished reading the entry, so the host waits 1 second,
 deletes the grant, and then releases it. If the release fails, the index and the SID's prefix are

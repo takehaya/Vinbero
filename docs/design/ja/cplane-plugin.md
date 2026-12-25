@@ -156,6 +156,12 @@ withdraw、claim 巻き戻し、RIB 走査結果から順序付きの配送 acti
 `builtinView` は既存の lock 内で状態遷移と callback 呼び出しを直列化します。
 配送履歴は callback へ渡す判断の記録であり、kernel への反映成功を示しません。
 VPN は family / prefix、他 family は NLRI を集約キーとして同じ遷移処理を使います。
+group のどの path も claim されていない間、event は自分の path だけを決めるので、
+その費用は prefix の path 数に比例して増えません（多数の VRF にある 1 つの prefix は RD ごとに 1 つの path として届きます）。
+ほかの path の claim は、claim か delegation が変わった後の group の次の event、Refresh、
+claim された path を見つけた RIB 再走査で読み直します。
+delegation の matcher が設定されている間は、毎回の event で読み直します（control-plane plugin manager は input policy 付きで登録された plugin ごとに 1 つ設定します）。
+matcher は VRF の import route target のように demux から見えない設定に依存しうるためです。
 
 demux が引き受ける規則は 2 つです。
 
@@ -343,7 +349,11 @@ entry と値が変わった entry を書き、無くなった entry を消し、
 触りません。owner map の全走査もしません。宣言は全量のままなので、plugin
 から見た結果は全量の apply と同じです。headend v4/v6 の宣言と composition の
 headend が対象です。composition の MUP uplink と EVPN の service map は別の
-apply で、この記録は使いません。
+apply で、この記録は使いません。これらの apply は毎回 map から owner の entry
+を読みます。宣言どおりの値をすでに持つ MAC の FDB entry は書き直さず、endpoint
+の gate は、その後ろの uplink がいくつあっても 1 回の apply で 1 回だけ書きます。
+uplink と peer は毎回書き直します。そのため、owner の知らないところで map の
+entry が変わっても、map まで進む次の apply で元に戻ります。
 
 composition は、宣言 (revision を除く) が前回 apply に成功したものと byte
 単位で同じで、そこから導いた値も同じなら、composition としての正規化と検査
@@ -1366,7 +1376,10 @@ bytes か slot だけを変えて宣言し直すと、host は dispatch entry �
 新しい aux を別の aux index に書き、decap SID ならその index の grant を書いてから、同じ
 key の entry を新しい slot と aux index に書き換えます。LPM trie の 1 key の書き換えは
 読む側から見て一度に起きるので、packet は古い組か新しい組のどちらかで処理され、SID が
-見つからない瞬間はありません。address も変わらないので、その SID を使う経路は withdraw
+見つからない瞬間はありません。例外は、満杯の LPM trie の entry の書き換えを拒む kernel
+([getting_started.md](getting_started.md#前提条件)) で `sid_function_map` が満杯のときで、host は
+entry を消してから書き直し、書き直しに失敗すると古い entry を書き戻します (それにも失敗すると、SID は
+entry の無いままになり、変更は error を返します)。address も変わらないので、その SID を使う経路は withdraw
 しません。古い aux index は、entry を読み終えた packet がまだ使っているかもしれないので
 1 秒待ち、grant を消してから解放します。解放に失敗すると、その index と SID の prefix を
 log に出し、解放できるまで約 0.1 秒ごとに試します。それまで grant が残るので、その VRF の
