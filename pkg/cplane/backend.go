@@ -85,17 +85,25 @@ func envelopeCallTimeoutMs(reg Registration) uint32 {
 	return uint32(min(ms, math.MaxUint32))
 }
 
-// inputEnvelope is the configure blob of reg. The call timeout is left out
-// when it alone would take the blob past the instance's buffer limit, so a
-// registration whose envelope fitted before the field was sent still
-// registers and restores; its guest then keeps the work bound of a host that
-// does not send the timeout.
+// inputEnvelope is the configure blob of reg. The contexts' MUP output
+// scope, and then the call timeout, are left out when they would take the
+// blob past the instance's buffer limit, so a registration whose envelope
+// fitted before those fields were sent still registers and restores. Its
+// guest then works as under a host that does not send what was left out:
+// without the scope it cannot leave out an uplink outside the context's
+// ST2 delegation, endpoint or TEID scope, and without the timeout it keeps the work bound
+// that grows with its View.
 func inputEnvelope(policy *inputPolicy, reg Registration) ([]byte, error) {
-	config, err := policy.configure(reg.Config, envelopeCallTimeoutMs(reg))
+	timeout := envelopeCallTimeoutMs(reg)
+	config, err := policy.configure(reg.Config, timeout, true)
 	if err != nil || len(config) <= envelopeBufferLimit(reg) {
 		return config, err
 	}
-	return policy.configure(reg.Config, 0)
+	config, err = policy.configure(reg.Config, timeout, false)
+	if err != nil || len(config) <= envelopeBufferLimit(reg) {
+		return config, err
+	}
+	return policy.configure(reg.Config, 0, false)
 }
 
 // envelopeBufferLimit is the most bytes the runtime hands the guest's
