@@ -53,6 +53,7 @@ message SrPolicyDef {
   uint32 preference = 4; // Candidate path preference; 0 means the RFC default of 100.
   bool advertise = 5; // When true, also advertise this policy into BGP (SAFI 73, origin local) using bgp.global.next_hop; default false = local steering only.
   repeated SrPolicySegmentMeta segment_meta = 6; // Optional per-segment SRv6 behavior & structure metadata (empty or 1:1 with segments).
+  repeated string route_targets = 7; // With advertise: BGP Identifiers (IPv4) of the headends the advertisement is for, sent as Route Targets; empty -> the advertisement carries NO_ADVERTISE (see BgpSrPolicy). Requires advertise.
 }
 
 // SrPolicyKey identifies a policy for deletion / lookup.
@@ -69,6 +70,8 @@ message SrPolicyCandidate {
   repeated string segments = 4;
   bool active = 5; // True for the path whose transport is written in sr_policy_map.
   repeated SrPolicySegmentMeta segment_meta = 6; // Optional per-segment SRv6 behavior & structure metadata.
+  repeated string route_targets = 7; // Received path: the BGP Identifiers its IPv4-address Route Targets name. Empty for a local path.
+  bool not_for_this_headend = 8; // Received path with Route Targets none of which is this node's BGP Identifier (RFC 9830 Section 4.2.2): kept, never active.
 }
 
 // SrPolicyEntry is the full state of one {color, endpoint} policy.
