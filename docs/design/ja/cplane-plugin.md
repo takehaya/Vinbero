@@ -1453,6 +1453,10 @@ service SID として自分の owner で install します。plugin が同じ pr
   登録を落とせます。local SID や転送 state の inventory が残る plugin の forget は
   拒否するので、その場合は unregister を使います。forget は map に残った state には
   触れません。それが何のためのものかを daemon は知らないためです。
+  RPC は、plugin が動いているか、そうした inventory を持つ間は `FAILED_PRECONDITION`、
+  unrestored の plugin でない名前には `NOT_FOUND`、store が plugin の名前として受け付けない
+  名前 (store の directory に手で置いた manifest) には `INVALID_ARGUMENT`、store からの
+  削除など daemon 側が失敗したときは `INTERNAL` を返します。
 
 - claim を取った時点で、rib の中にその behavior を持つ経路があれば、
   built-in applier に withdraw として配り直します。claim は本来これから
@@ -1673,7 +1677,7 @@ capability が何であれ観測と log だけをする plugin として起動�
 | `INVALID_ARGUMENT` | 登録の内容の誤り。名前、family、module、plugin が受け付けない config、input policy (route target の無い grant、未知の family、範囲外の値など)、委譲に要る capability や scope の不足が当たる。内容か、それが前提とする daemon の設定を直さない限り通らない。 |
 | `FAILED_PRECONDITION` | 要求したものを別の登録が持っている。behavior、slot、locator、委譲の衝突と、登録されている、または unrestored の plugin の input policy の変更が当たる。持っている側を `unregister` すれば、この理由では拒否されなくなる。起動時に plugin store の directory を作れなかったときも、plugin のすべての呼び出しがこれを返す。message は path を示し、使える path で再起動するまで続く ([persistence.md](persistence.md))。 |
 | `PERMISSION_DENIED` | native plugin が設定で無効になっている。 |
-| `INTERNAL` | 上のどれでもない失敗。daemon 側の失敗のほか、module が初期化や configure を最後まで実行できなかった場合も含む。 |
+| `INTERNAL` | 上のどれでもない失敗。daemon 側の失敗のほか、module や native controller が panic や call の期限切れなどで初期化や configure を最後まで実行できなかった場合も含む。 |
 
 登録の検査は、要求の内容 (family、input policy、scope) を先に見て、backend を最後に
 見て、その後でほかの plugin との衝突を見ます。native を無効にした daemon でも、内容の誤りはその誤りとして返ります。

@@ -1509,6 +1509,10 @@ So taking and releasing claims is matched against the flow of routes.
   claims, delegations and store registration. Forget of a plugin that still has an inventory of
   local SIDs or forwarding state is refused; use unregister in that case. Forget does not touch
   state left in the maps, because the daemon does not know what it is for.
+  The RPC answers `FAILED_PRECONDITION` while the plugin runs or holds such an inventory,
+  `NOT_FOUND` for a name that is not an unrestored plugin, `INVALID_ARGUMENT` for a name the
+  store does not accept as a plugin name (a manifest put into the store directory by hand),
+  and `INTERNAL` when the daemon fails, for example to remove the plugin from the store.
 
 - When a claim is taken, any routes in the rib with that behavior are redelivered to the
   built-in applier as withdraws. A claim by itself only decides where routes that arrive from
@@ -1735,7 +1739,7 @@ The code of an RPC that refused a registration depends on who should fix what.
 | `INVALID_ARGUMENT` | An error in the registration's content. This covers the name, family, module, a config the plugin does not accept, the input policy (a grant without route targets, an unknown family, out-of-range values and so on), and missing capabilities or scope needed for delegation. It will not pass until the content, or the daemon configuration it depends on, is fixed. |
 | `FAILED_PRECONDITION` | Another registration holds what was requested. This covers conflicts over behaviors, slots, locators and delegations, and changes to the input policy of a plugin that is registered or unrestored. Once the holder is `unregister`ed, it is no longer refused for this reason. Every plugin call also answers this when the plugin store directory could not be created at startup; the message names the path, and it lasts until a restart with a usable path ([persistence.md](persistence.md)). |
 | `PERMISSION_DENIED` | Native plugins are disabled by configuration. |
-| `INTERNAL` | A failure that is none of the above. Besides daemon-side failures, this includes a module that could not finish initialization or configure. |
+| `INTERNAL` | A failure that is none of the above. Besides daemon-side failures, this includes a module or a native controller that could not finish initialization or configure, for example by a panic or by overrunning the call deadline. |
 
 The registration checks look at the request's content (family, input policy, scope) first and the
 backend after it, and only then check conflicts with other plugins. Even on a daemon with native disabled,
