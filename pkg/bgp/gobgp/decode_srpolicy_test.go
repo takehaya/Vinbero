@@ -496,3 +496,38 @@ func TestDecodeSRPolicy_RouteTargetsAndNoAdvertise(t *testing.T) {
 		t.Errorf("without route targets or NO_ADVERTISE: %+v, want usable here", c)
 	}
 }
+
+// A Route Target of another format than IPv4 address names no BGP
+// Identifier, but a path that carries one has route targets, so it is not
+// for this headend unless an IPv4-address one names it (RFC 9830 Section
+// 4.2.2). A non-transitive community of the same sub-type is no Route
+// Target.
+func TestDecodeSRPolicy_OtherFormatRouteTargetIsNotForThisHeadend(t *testing.T) {
+	id := netip.MustParseAddr("192.0.2.12")
+	nonTransitive, err := gobgppkt.NewIPv4AddressSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, id, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		ec    gobgppkt.ExtendedCommunityInterface
+		other bool
+	}{
+		{"two-octet AS", gobgppkt.NewTwoOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 65000, 100, true), true},
+		{"four-octet AS", gobgppkt.NewFourOctetAsSpecificExtended(gobgppkt.EC_SUBTYPE_ROUTE_TARGET, 4200000001, 100, true), true},
+		{"non-transitive IPv4 address", nonTransitive, false},
+	} {
+		p := srPolicyPath(t, 1, 100, "2001:db8::2", segList(t, 1, "fd00::1"))
+		p.Attrs = append(p.Attrs,
+			gobgppkt.NewPathAttributeExtendedCommunities([]gobgppkt.ExtendedCommunityInterface{tc.ec}),
+			gobgppkt.NewPathAttributeCommunities([]uint32{uint32(gobgppkt.COMMUNITY_NO_ADVERTISE)}),
+		)
+		got := decodeSRPolicy(p)
+		markSRPolicyHeadend(got, id)
+		c := got.Candidates[0]
+		if c.OtherRouteTargets != tc.other || c.NotForThisHeadend != tc.other || c.RouteTargets != nil {
+			t.Errorf("%s: OtherRouteTargets=%v NotForThisHeadend=%v RouteTargets=%v, want %v %v none",
+				tc.name, c.OtherRouteTargets, c.NotForThisHeadend, c.RouteTargets, tc.other, tc.other)
+		}
+	}
+}

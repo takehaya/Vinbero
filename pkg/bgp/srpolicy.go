@@ -88,6 +88,11 @@ type CandidatePath struct {
 	// candidate without one carries the NO_ADVERTISE community instead, so
 	// it reaches only the peers it is sent to directly.
 	RouteTargets []netip.Addr
+	// OtherRouteTargets is set on a received candidate path that carries a
+	// Route Target of another format than IPv4 address. It cannot name a BGP
+	// Identifier, but it still makes the path one with route targets (RFC
+	// 9830 Section 4.2.2).
+	OtherRouteTargets bool
 	// NoAdvertise is set on a received candidate path that carries the
 	// NO_ADVERTISE community.
 	NoAdvertise bool
@@ -97,14 +102,17 @@ type CandidatePath struct {
 	NotForThisHeadend bool
 }
 
-// ForHeadend reports whether a candidate path with route targets rts is
-// meant for the headend whose BGP Identifier is id: it names no headend, or
-// names id among them (RFC 9830 Section 4.2.2). A received candidate path
-// with neither route targets nor NO_ADVERTISE, which Section 4.2.1 calls
-// malformed, is taken as meant for every headend, as earlier releases sent
-// their SR Policies so.
-func ForHeadend(rts []netip.Addr, id netip.Addr) bool {
-	return len(rts) == 0 || slices.Contains(rts, id)
+// ForHeadend reports whether the candidate path is meant for the headend
+// whose BGP Identifier is id: it carries no Route Target, or one of its
+// IPv4-address Route Targets is id (RFC 9830 Section 4.2.2). A received
+// candidate path with neither route targets nor NO_ADVERTISE, which Section
+// 4.2.1 calls malformed, is taken as meant for every headend, as earlier
+// releases sent their SR Policies so.
+func (c CandidatePath) ForHeadend(id netip.Addr) bool {
+	if len(c.RouteTargets) == 0 && !c.OtherRouteTargets {
+		return true
+	}
+	return slices.Contains(c.RouteTargets, id)
 }
 
 // MaxSRPolicyRouteTargets bounds the route targets of an advertised SR

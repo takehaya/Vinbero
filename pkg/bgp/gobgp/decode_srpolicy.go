@@ -40,16 +40,17 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 	}
 	preference, lists := decodeSRPolicyTunnel(p.Attrs)
 	llgrStale, _ := decodeLLGRCommunities(p.Attrs)
-	rts, noAdvertise := decodeSRPolicyReach(p.Attrs)
+	rts, otherRTs, noAdvertise := decodeSRPolicyReach(p.Attrs)
 	cand := bgp.CandidatePath{
-		Origin:        bgp.OriginBGP,
-		Originator:    srPolicyOriginator(p),
-		Distinguisher: nlri.Distinguisher,
-		Preference:    preference,
-		SegmentLists:  lists,
-		LLGRStale:     llgrStale,
-		RouteTargets:  rts,
-		NoAdvertise:   noAdvertise,
+		Origin:            bgp.OriginBGP,
+		Originator:        srPolicyOriginator(p),
+		Distinguisher:     nlri.Distinguisher,
+		Preference:        preference,
+		SegmentLists:      lists,
+		LLGRStale:         llgrStale,
+		RouteTargets:      rts,
+		OtherRouteTargets: otherRTs,
+		NoAdvertise:       noAdvertise,
 	}
 	// SegmentList is the single-list view every current consumer reads: the
 	// first usable list, which is also what gets programmed until weighted
@@ -68,26 +69,49 @@ func decodeSRPolicy(p *apiutil.Path) *bgp.SRPolicy {
 // decodeSRPolicyReach returns the headends an SR Policy path is for: the
 // addresses of its IPv4-address-specific Route Targets, sorted and without
 // duplicates, which RFC 9830 Section 4.2.2 matches against the receiver's
-// BGP Identifier (route targets of another format cannot name one), and
-// whether it carries NO_ADVERTISE.
-func decodeSRPolicyReach(attrs []gobgppkt.PathAttributeInterface) ([]netip.Addr, bool) {
+// BGP Identifier; whether it carries a Route Target of another format, which
+// cannot name one; and whether it carries NO_ADVERTISE.
+func decodeSRPolicyReach(attrs []gobgppkt.PathAttributeInterface) ([]netip.Addr, bool, bool) {
 	var rts []netip.Addr
-	noAdvertise := false
+	otherRTs, noAdvertise := false, false
 	for _, a := range attrs {
 		switch attr := a.(type) {
 		case *gobgppkt.PathAttributeCommunities:
 			noAdvertise = noAdvertise || slices.Contains(attr.Value, uint32(gobgppkt.COMMUNITY_NO_ADVERTISE))
 		case *gobgppkt.PathAttributeExtendedCommunities:
 			for _, c := range attr.Value {
-				ip4, ok := c.(*gobgppkt.IPv4AddressSpecificExtended)
-				if ok && ip4.IsTransitive && ip4.SubType == gobgppkt.EC_SUBTYPE_ROUTE_TARGET {
-					rts = append(rts, ip4.IPv4)
+				ip4, isRT := routeTarget(c)
+				switch {
+				case ip4.IsValid():
+					rts = append(rts, ip4)
+				case isRT:
+					otherRTs = true
 				}
 			}
 		}
 	}
 	slices.SortFunc(rts, netip.Addr.Compare)
-	return slices.Compact(rts), noAdvertise
+	return slices.Compact(rts), otherRTs, noAdvertise
+}
+
+// routeTarget reports whether c is a Route Target (a transitive two-octet
+// AS, IPv4 address or four-octet AS specific community of sub-type 2), and
+// returns its address when it is of the IPv4-address format.
+func routeTarget(c gobgppkt.ExtendedCommunityInterface) (netip.Addr, bool) {
+	typ, sub := c.GetTypes()
+	if sub != gobgppkt.EC_SUBTYPE_ROUTE_TARGET {
+		return netip.Addr{}, false
+	}
+	switch typ {
+	case gobgppkt.EC_TYPE_TRANSITIVE_IP4_SPECIFIC:
+		if ip4, ok := c.(*gobgppkt.IPv4AddressSpecificExtended); ok {
+			return ip4.IPv4, true
+		}
+		return netip.Addr{}, true
+	case gobgppkt.EC_TYPE_TRANSITIVE_TWO_OCTET_AS_SPECIFIC, gobgppkt.EC_TYPE_TRANSITIVE_FOUR_OCTET_AS_SPECIFIC:
+		return netip.Addr{}, true
+	}
+	return netip.Addr{}, false
 }
 
 // markSRPolicyHeadend sets NotForThisHeadend on the candidate paths of a
@@ -98,7 +122,7 @@ func markSRPolicyHeadend(p *bgp.SRPolicy, id netip.Addr) {
 		return
 	}
 	for i := range p.Candidates {
-		p.Candidates[i].NotForThisHeadend = !bgp.ForHeadend(p.Candidates[i].RouteTargets, id)
+		p.Candidates[i].NotForThisHeadend = !p.Candidates[i].ForHeadend(id)
 	}
 }
 
