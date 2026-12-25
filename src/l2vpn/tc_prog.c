@@ -8,8 +8,9 @@
 SEC("tc")
 int vinbero_tc_ingress(struct __sk_buff *skb)
 {
-    // Mode 2: Encap — clone returned to self with PE info in cb[]
-    if (skb->cb[0] == TC_CB_ENCAP_MAGIC) {
+    // Mode 2: Encap — a clone Mode 1 made, on the copy device or back on
+    // its source AC, with its request in cb[] (l2vpn/tc_bum.h)
+    if (tc_cb_is_copy(skb)) {
         struct bd_peer_key pk = { .bd_id = (__u16)skb->cb[1], .index = (__u16)skb->cb[2] };
         struct headend_entry *pe = bpf_map_lookup_elem(&bd_peer_map, &pk);
         if (pe && pe->mode == SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED)
@@ -30,7 +31,7 @@ int vinbero_tc_ingress(struct __sk_buff *skb)
         return bpf_redirect_neigh(dm.ifindex, &dm.nh, sizeof(dm.nh), 0);
     }
 
-    // Mode 1: Dispatch — XDP wrote BUM meta, clone to self for each PE
+    // Mode 1: Dispatch — XDP wrote BUM meta, clone for each PE
     __u16 vlan_id;
     if (!tc_read_bum_meta(skb, &vlan_id))
         return TC_ACT_OK;

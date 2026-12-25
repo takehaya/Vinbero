@@ -48,6 +48,23 @@ type fakeLinkOps struct {
 	// calls lists every attach ("attach xdp:<ifindex>") and replace
 	// ("replace tc:<ifindex>") in order.
 	calls []string
+	// copyDev is the ifindex of the copy device; 0 has none, and making
+	// one fails. copyCreated reports it made by bumCopyDev; removed counts
+	// its removals.
+	copyDev     int
+	copyCreated bool
+	removed     int
+	// copyOthers counts other programs on the copy device's tc ingress;
+	// copyMarked marks the interface named vinbero-bum as a copy device;
+	// copyDetached detaches its TCX link behind vinberod's back.
+	copyOthers   int
+	copyMarked   bool
+	copyDetached bool
+	// linkLocked, when set, reports whether the caller holds v.devMu
+	// while it reads the copy device's TCX link; unlockedReads counts
+	// the reads without it.
+	linkLocked    func() bool
+	unlockedReads int
 }
 
 func newFakeLinkOps(names ...string) *fakeLinkOps {
@@ -102,6 +119,38 @@ func (f *fakeLinkOps) replace(l link.Link, kind string) error {
 	}
 	f.replaced = append(f.replaced, l.(*fakeLink).name)
 	f.calls = append(f.calls, "replace "+l.(*fakeLink).name)
+	return nil
+}
+
+func (f *fakeLinkOps) bumCopyDev() (int, bool, error) {
+	if f.copyDev == 0 {
+		return 0, false, errors.New("no copy device in this test")
+	}
+	return f.copyDev, f.copyCreated, nil
+}
+
+func (f *fakeLinkOps) bumCopyDevPrograms(ifindex int) (int, error) {
+	return f.open[fmt.Sprintf("tc:%d", ifindex)] + f.copyOthers, nil
+}
+
+func (f *fakeLinkOps) bumCopyLinkAttached(_ link.Link, ifindex int) (bool, error) {
+	if f.linkLocked != nil && !f.linkLocked() {
+		f.unlockedReads++
+	}
+	return !f.copyDetached && f.open[fmt.Sprintf("tc:%d", ifindex)] > 0, nil
+}
+
+func (f *fakeLinkOps) bumCopyDevMarked(ifindex int) bool {
+	if i, ok := f.ifindexes[bumCopyDevName]; ok && f.copyMarked && i == ifindex {
+		return true
+	}
+	return f.copyDev != 0 && ifindex == f.copyDev
+}
+
+func (f *fakeLinkOps) removeBumCopyDev(ifindex int) error {
+	if ifindex == f.copyDev {
+		f.removed++
+	}
 	return nil
 }
 

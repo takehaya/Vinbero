@@ -19,7 +19,7 @@ graph LR
 **Packet walk (host1 to host2, first ARP):**
 1. host1 broadcasts an ARP request on VLAN 100
 2. router1 (Vinbero XDP) recognises the BUM frame and hands it to TC with XDP_PASS
-3. router1 (TC) clones to self and sends one SRv6-encapsulated copy per remote PE
+3. router1 (TC) clones the frame once per remote PE into its copy device, which sends one SRv6-encapsulated copy per remote PE
    - VLAN materialization restores the VLAN tag on the inner frame
 4. router2 transits the SRH with End
 5. router3 (Vinbero XDP) runs End.DT2:

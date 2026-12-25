@@ -22,7 +22,7 @@ graph LR
 **Test scenarios:**
 
 1. BUM P2MP flood: when host1 broadcasts an ARP request, PE1's TC
-   clone-to-self sends one SRv6-encapsulated copy to PE2 and one to PE3
+   clones it through the copy device and sends one SRv6-encapsulated copy to PE2 and one to PE3
 2. Bridge multi-port flood: after PE2's End.DT2 decapsulates, bridge br100
    floods to both host2 and host3
 3. Local L2: host2 and host3 sit on the same bridge and talk directly

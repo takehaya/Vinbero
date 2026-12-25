@@ -107,4 +107,4 @@ Each PE (see `pe-*/start.sh` and `pe-*/vinbero.yml`):
 
 A received RT2 installs `fdb_map[bd, peer-MAC] → bd_peer(End.DT2U SID)` so the
 XDP headend H.Encaps.L2's unicast frames toward it; a received RT3 installs a
-flood `bd_peer(End.DT2M SID)` that the TC clone-to-self BUM path replicates to.
+flood `bd_peer(End.DT2M SID)` that the TC BUM path replicates to, one clone per peer.

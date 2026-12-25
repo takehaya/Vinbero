@@ -138,6 +138,8 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 		return
 	}
 	if u.Header.Type == unix.RTM_NEWLINK {
+		v.bumCopyDevChanged(u.Link)
+		v.bumCopyPeerChanged(h, u.Link)
 		// A rename or a new hardware address of an interface
 		// with L2 headend circuits.
 		if v.l2 != nil {
@@ -152,6 +154,9 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 		return
 	}
 	name, ifindex := u.Attrs().Name, u.Attrs().Index
+	if v.bumCopyDevDeleted(ifindex) {
+		return
+	}
 	attached := v.hasAttachment(name, ifindex)
 	hasL2 := v.hasHeadendL2(uint32(ifindex))
 	if !attached && !hasL2 {
@@ -208,6 +213,7 @@ func (v *Vinbero) sweepLinks(h linkLookup) {
 	}
 	v.pruneDevices(present)
 	v.pruneHeadendL2(h, present)
+	v.sweepBumCopyDev(h)
 }
 
 // linkDeleted forgets the attachment on a deleted interface. An attachment

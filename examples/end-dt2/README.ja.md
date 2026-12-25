@@ -18,7 +18,7 @@ graph LR
 **パケットの流れ（host1 → host2、初回ARP）:**
 1. host1がVLAN 100でARP broadcastを送信する
 2. router1（Vinbero XDP）がBUMフレームを検出し、XDP_PASSでTCに渡す
-3. router1（TC）がclone-to-selfで各リモートPEにSRv6 encapしたコピーを送出する
+3. router1（TC）がリモートPEごとにフレームを copy device へ clone し、各リモートPEにSRv6 encapしたコピーを送出する
    - VLAN materializationでinner frameにVLAN tagを復元する
 4. router2がEndでSRH transitする
 5. router3（Vinbero XDP）がEnd.DT2を実行する

@@ -30,6 +30,8 @@ const (
 	tqBD   = uint16(310)
 	tqVlan = 100
 	tqSID  = "fc00:b10::1"
+	// tqSIDs holds every SID behind the uplink.
+	tqSIDs = "fc00:b10::/64"
 )
 
 var (
@@ -46,10 +48,38 @@ type tcBumVlanLive struct {
 	ceFd     int
 	ceIfidx  int
 	rmFd     int
+	ac       netlink.Link
+	src      [16]byte
 	segments [10][16]byte
+	nsegs    uint8
 }
 
-func newTCBumVlanLive(t *testing.T) *tcBumVlanLive {
+func newTCBumVlanLive(t *testing.T, xdpMode link.XDPAttachFlags, copyDev bool) *tcBumVlanLive {
+	t.Helper()
+	l := newTCBumLive(t, xdpMode, copyDev)
+	l.e.h.createHeadendL2Entry(uint32(l.ac.Attrs().Index), tqVlan, l.src, l.segments, l.nsegs, tqBD)
+	l.e.h.createHeadendL2Entry(uint32(l.ac.Attrs().Index), 0, l.src, l.segments, l.nsegs, tqBD)
+	l.addPeer(tqBD, 0)
+	return l
+}
+
+// addPeer adds the flood peer index of bd: the SID behind the uplink.
+func (l *tcBumVlanLive) addPeer(bd, index uint16) {
+	l.t.Helper()
+	peer := &HeadendEntry{
+		Mode:        uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
+		NumSegments: l.nsegs, SrcAddr: l.src, Segments: l.segments,
+	}
+	must(l.t, "CreateBdPeer", l.e.h.mapOps.CreateBdPeer(bd, index, peer, [ESILen]byte{}, [IPv6AddrLen]byte{}, false))
+}
+
+// newTCBumLive builds the namespaces and the node's port (vinbero_main in
+// the XDP mode xdpMode, vinbero_tc_ingress on TCX) and uplink, with no
+// circuit. With copyDev the copies go through a copy device, as vinberod
+// sets one up (pkg/vinbero/bum_copy_dev.go): one end of a veth pair whose
+// other end is down, with vinbero_tc_ingress on TCX; without, each copy is
+// cloned back into the port.
+func newTCBumLive(t *testing.T, xdpMode link.XDPAttachFlags, copyDev bool) *tcBumVlanLive {
 	t.Helper()
 	e := newLiveNode(t)
 	l := &tcBumVlanLive{t: t, e: e}
@@ -74,31 +104,40 @@ func newTCBumVlanLive(t *testing.T) *tcBumVlanLive {
 		LinkIndex: up.Attrs().Index, Family: netlink.FAMILY_V6, State: netlink.NUD_PERMANENT,
 		IP: nh, HardwareAddr: tqMACrm,
 	}))
-	_, sids, _ := net.ParseCIDR("fc00:b10::/64")
+	_, sids, _ := net.ParseCIDR(tqSIDs)
 	must(t, "route to the SID", netlink.RouteAdd(&netlink.Route{Dst: sids, Gw: nh, LinkIndex: up.Attrs().Index}))
 
 	x, err := link.AttachXDP(link.XDPOptions{
-		Program: e.h.objs.VinberoMain, Interface: ac.Attrs().Index, Flags: link.XDPDriverMode,
+		Program: e.h.objs.VinberoMain, Interface: ac.Attrs().Index, Flags: xdpMode,
 	})
-	must(t, "attach XDP (native) to the port", err)
+	must(t, "attach XDP to the port", err)
 	t.Cleanup(func() { _ = x.Close() })
 	tc, err := link.AttachTCX(link.TCXOptions{
 		Program: e.h.objs.VinberoTcIngress, Attach: ebpf.AttachTCXIngress, Interface: ac.Attrs().Index,
 	})
 	must(t, "attach TCX ingress to the port", err)
 	t.Cleanup(func() { _ = tc.Close() })
+	if copyDev {
+		must(t, "add the copy device", netlink.LinkAdd(&netlink.Veth{
+			LinkAttrs: netlink.LinkAttrs{Name: "tq-cp"}, PeerName: "tq-cpp",
+		}))
+		cp, err := netlink.LinkByName("tq-cp")
+		must(t, "look up the copy device", err)
+		t.Cleanup(func() { _ = netlink.LinkDel(cp) })
+		must(t, "up the copy device", netlink.LinkSetUp(cp))
+		ctc, err := link.AttachTCX(link.TCXOptions{
+			Program: e.h.objs.VinberoTcIngress, Attach: ebpf.AttachTCXIngress, Interface: cp.Attrs().Index,
+		})
+		must(t, "attach TCX ingress to the copy device", err)
+		t.Cleanup(func() { _ = ctc.Close() })
+		must(t, "name the copy device", e.h.mapOps.SetTCBumCopyDevice(uint32(cp.Attrs().Index)))
+	}
 
-	src, _ := ParseIPv6("fc00:b0::1")
+	l.ac = ac
+	l.src, _ = ParseIPv6("fc00:b0::1")
 	segs, n, err := ParseSegments([]string{tqSID})
 	must(t, "segments", err)
-	l.segments = segs
-	e.h.createHeadendL2Entry(uint32(ac.Attrs().Index), tqVlan, src, segs, n, tqBD)
-	e.h.createHeadendL2Entry(uint32(ac.Attrs().Index), 0, src, segs, n, tqBD)
-	peer := &HeadendEntry{
-		Mode:        uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
-		NumSegments: n, SrcAddr: src, Segments: segs,
-	}
-	must(t, "CreateBdPeer", e.h.mapOps.CreateBdPeer(tqBD, 0, peer, [ESILen]byte{}, [IPv6AddrLen]byte{}, false))
+	l.segments, l.nsegs = segs, n
 
 	l.ceFd, l.ceIfidx = l.packetSocket(l.ce, "tq-ce", false)
 	l.rmFd, _ = l.packetSocket(l.rm, "tq-rm", true)
@@ -138,6 +177,7 @@ func (l *tcBumVlanLive) send(t *testing.T, frame []byte) {
 // outer IPv6 Payload Length, and the VLAN tag the kernel carried outside the
 // packet (outerTagged).
 type tqCopy struct {
+	sid         net.IP
 	inner       []byte
 	payloadLen  int
 	outerTagged bool
@@ -145,11 +185,11 @@ type tqCopy struct {
 }
 
 // copies drains the remote socket until the copy of the frame from the
-// source MAC until arrived or wait passed, and returns every copy to the SID
-// it saw; t is the running (sub)test.
+// source MAC until arrived or wait passed, and returns every copy to a SID
+// behind the uplink it saw; t is the running (sub)test.
 func (l *tcBumVlanLive) copies(t *testing.T, until net.HardwareAddr, wait time.Duration) []tqCopy {
 	t.Helper()
-	sid := net.ParseIP(tqSID)
+	_, sids, _ := net.ParseCIDR(tqSIDs)
 	innerOff := ethHeaderLen + ipv6HeaderLen + srhBaseLen + ipv6AddrLen
 	var got []tqCopy
 	buf := make([]byte, 65536)
@@ -163,10 +203,11 @@ func (l *tcBumVlanLive) copies(t *testing.T, until net.HardwareAddr, wait time.D
 		}
 		f := buf[:n]
 		if n < innerOff+ethHeaderLen || binary.BigEndian.Uint16(f[12:14]) != unix.ETH_P_IPV6 ||
-			!net.IP(f[ethHeaderLen+24:ethHeaderLen+40]).Equal(sid) {
+			!sids.Contains(net.IP(f[ethHeaderLen+24:ethHeaderLen+40])) {
 			continue
 		}
 		c := tqCopy{
+			sid:        bytes.Clone(f[ethHeaderLen+24 : ethHeaderLen+40]),
 			inner:      bytes.Clone(f[innerOff:]),
 			payloadLen: int(binary.BigEndian.Uint16(f[ethHeaderLen+4 : ethHeaderLen+6])),
 		}
@@ -224,7 +265,22 @@ func tqFrame(src net.HardwareAddr, tags ...[2]uint16) []byte {
 // with more than two tags is not copied, rather than sent with its third
 // tag on the SRv6 packet.
 func TestTCBumCopyKeepsTheFrameTagsLive(t *testing.T) {
-	l := newTCBumVlanLive(t)
+	for _, m := range []struct {
+		name    string
+		flags   link.XDPAttachFlags
+		copyDev bool
+	}{
+		{"native", link.XDPDriverMode, false},
+		{"native with a copy device", link.XDPDriverMode, true},
+		{"generic with a copy device", link.XDPGenericMode, true},
+	} {
+		t.Run(m.name, func(t *testing.T) {
+			testTCBumCopyKeepsTheFrameTags(t, newTCBumVlanLive(t, m.flags, m.copyDev))
+		})
+	}
+}
+
+func testTCBumCopyKeepsTheFrameTags(t *testing.T, l *tcBumVlanLive) {
 	const (
 		q  = unix.ETH_P_8021Q
 		ad = unix.ETH_P_8021AD
@@ -277,4 +333,72 @@ func TestTCBumCopyKeepsTheFrameTagsLive(t *testing.T) {
 			}
 		}
 	})
+}
+
+// The copies of a frame on a tagged circuit of a tc-mode BD reach the peer
+// in generic XDP as in native XDP, with default-deny on and no untagged
+// circuit on the port. Through the copy device they do not pass
+// vinbero_main again: the stack has moved their tag out of the packet by
+// then, so vinbero_main would take them for frames of the port's untagged
+// circuit, which default-deny drops, or which another customer's circuit
+// {port, 0} with no BD would encapsulate to its own peer.
+func TestTCBumCopyOfTaggedCircuitLive(t *testing.T) {
+	for _, m := range []struct {
+		name  string
+		flags link.XDPAttachFlags
+	}{{"generic", link.XDPGenericMode}, {"native", link.XDPDriverMode}} {
+		t.Run(m.name, func(t *testing.T) {
+			l := newTCBumLive(t, m.flags, true)
+			ac := uint32(l.ac.Attrs().Index)
+			l.e.h.createHeadendL2Entry(ac, tqVlan, l.src, l.segments, l.nsegs, tqBD)
+			l.addPeer(tqBD, 0)
+			must(t, "ingress VRF of the circuit", l.e.h.mapOps.SetIngressVrf(map[IngressACKey]uint32{
+				{Ifindex: ac, VlanId: tqVlan}: 0,
+			}))
+			must(t, "default-deny", l.e.h.mapOps.SetIngressPolicy(true, true, 0))
+
+			check := func(t *testing.T, src net.HardwareAddr) {
+				t.Helper()
+				frame := tqFrame(src, [2]uint16{unix.ETH_P_8021Q, tqVlan})
+				l.send(t, frame)
+				got := l.copies(t, src, 3*time.Second)
+				got = append(got, l.copies(t, nil, 200*time.Millisecond)...)
+				var n int
+				for _, c := range got {
+					if !bytes.Equal(c.inner[6:12], src) {
+						continue
+					}
+					n++
+					if !c.sid.Equal(net.ParseIP(tqSID)) {
+						t.Errorf("a copy went to %s, not to the BD's peer %s", c.sid, tqSID)
+						continue
+					}
+					if c.outerTagged {
+						t.Errorf("the SRv6 packet left the uplink with VLAN tag 0x%04x", c.outerTCI)
+					}
+					if !bytes.Equal(c.inner, frame) {
+						t.Errorf("inner frame\n got %x\nwant %x", c.inner, frame)
+					}
+				}
+				if n != 1 {
+					t.Errorf("%d copies of the frame reached the uplink, want 1\n%s", n, l.stats())
+				}
+			}
+			t.Run("default-deny", func(t *testing.T) {
+				check(t, net.HardwareAddr{0x02, 0xce, 0, 0, 1, 1})
+			})
+
+			// Another customer's point-to-point circuit on {port, 0}, to a
+			// SID of its own behind the same uplink.
+			other, n, err := ParseSegments([]string{"fc00:b10::2"})
+			must(t, "segments", err)
+			l.e.h.createHeadendL2Entry(ac, 0, l.src, other, n, 0)
+			must(t, "ingress VRF of both circuits", l.e.h.mapOps.SetIngressVrf(map[IngressACKey]uint32{
+				{Ifindex: ac, VlanId: tqVlan}: 0, {Ifindex: ac, VlanId: 0}: 0,
+			}))
+			t.Run("untagged circuit of another customer", func(t *testing.T) {
+				check(t, net.HardwareAddr{0x02, 0xce, 0, 0, 1, 2})
+			})
+		})
+	}
 }
