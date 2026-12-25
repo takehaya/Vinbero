@@ -165,7 +165,10 @@ type Manager struct {
 	// ifindexExists tells a deleted interface from a renamed one
 	// (IfindexExists; tests replace it).
 	ifindexExists func(ifindex uint32) (bool, error)
-	logger        *zap.Logger
+	// portCheck tells whether the data plane is still on the interface of
+	// an ifindex (SetPortCheck); nil when nothing tells. Guarded by mu.
+	portCheck func(ifindex uint32) (bool, error)
+	logger    *zap.Logger
 	// store receives the persistent state on Save; nil until SetStore. dirty
 	// says the state changed since the last successful Save, guarded by mu.
 	// saveMu spans the snapshot and the write so an older snapshot cannot
@@ -1811,8 +1814,9 @@ func (m *Manager) noteSkipped(snaps []acSnapshot, res resolvedACs) {
 // whose entry ac keeps or the error that fails the reconcile. A
 // config-declared AC that never resolved, at start, or one the API is
 // adding is a mistake to report. An AC whose interface is still there under
-// another name, or may be, must keep its port: without its entry the port's
-// packets would be classified into the global VRF. A runtime AC keeps the
+// another name, with the data plane on it (SetPortCheck), or may be, must
+// keep its port: without its entry the port's packets would be classified
+// into the global VRF. A runtime AC keeps the
 // ifindex it had, with a warning, so that one rename does not fail every
 // AC and policy change; a config-declared one fails the reconcile, which
 // leaves ingress_vrf_map as it is.
@@ -1825,6 +1829,9 @@ func (m *Manager) mayBeGone(s acSnapshot, ac AC, goneErr error) (uint32, error) 
 		return 0, goneErr
 	}
 	exists, err := m.ifindexExists(last)
+	if check := m.portChecker(); exists && err == nil && check != nil {
+		exists, err = check(last)
+	}
 	switch {
 	case s.runtime[ac] && (exists || err != nil):
 		return last, nil
@@ -1835,6 +1842,24 @@ func (m *Manager) mayBeGone(s acSnapshot, ac AC, goneErr error) (uint32, error) 
 	default:
 		return 0, fmt.Errorf("%w; ifindex %d, which it had, still exists under another name", goneErr, last)
 	}
+}
+
+// SetPortCheck sets what tells whether the data plane is still on the
+// interface of an ifindex (vinbero.Vinbero.HoldsPort). An AC whose name no
+// interface has keeps the port of the ifindex it last had only while check
+// says so too, besides the ifindex existing: an interface that took the
+// ifindex of a deleted one is not the AC's. Without it, the ifindex
+// existing is enough.
+func (m *Manager) SetPortCheck(check func(ifindex uint32) (bool, error)) {
+	m.mu.Lock()
+	m.portCheck = check
+	m.mu.Unlock()
+}
+
+func (m *Manager) portChecker() func(ifindex uint32) (bool, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.portCheck
 }
 
 // warnRenamed warns once per rename that a runtime AC keeps the port of

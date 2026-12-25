@@ -180,6 +180,21 @@ func (v *Vinbero) linkOnLocked(a *deviceAttachment) (bool, error) {
 	return v.linkOps().xdpLinkOn(a.xdp, a.Ifindex)
 }
 
+// HoldsPort reports whether vinberod's XDP is on interface ifindex: an
+// attachment of it is recorded and its XDP link is still on it, or a
+// detach, rollback or reconcile of it failed (AttachedIfindex). An AC
+// whose interface has another name keeps its port only then
+// (vrf.Manager.SetPortCheck): an interface that took the ifindex of a
+// deleted one is another port.
+func (v *Vinbero) HoldsPort(ifindex uint32) (bool, error) {
+	v.devMu.Lock()
+	defer v.devMu.Unlock()
+	if a, ok := v.byIfindex[int(ifindex)]; ok {
+		return v.linkOnLocked(a)
+	}
+	return slices.Contains(slices.Collect(maps.Values(v.uncertainAttach)), ifindex), nil
+}
+
 // noteFormerNameLocked remembers that a had the name old before its
 // interface was renamed, so that AttachedIfindex still answers for it
 // (an AC that names the interface so). A former name points only at the
