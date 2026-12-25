@@ -174,8 +174,10 @@ plugin が同名で宣言するとロード時に vinbero の実 map に差し�
 
 | カテゴリ | map 例 | 用途 | plugin の扱い |
 |---|---|---|---|
-| **Read-Only** (24 本) | `sid_function_map`, `sid_aux_map`, `headend_v4_map`, `headend_v6_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `headend_l2_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_map`, `esi_peer_map`, `bd_peer_l2_ext_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `dx2v_map`, `tailcall_ctx_map`, `ingress_vrf_map`, `ingress_policy_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_live_map`, `service_ingress_map`, `plugin_endt_vrf_map` | ルーティング / BD / ESI などの制御状態 | 読み取りのみ。`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map` 以外の 21 本は kernel が書き込みを拒否する (下記) |
+| **Read-Only** (25 本) | `sid_function_map`, `sid_aux_map`, `headend_v4_map`, `headend_v6_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `headend_l2_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_map`, `esi_peer_map`, `bd_peer_l2_ext_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `dx2v_map`, `tailcall_ctx_map`, `ingress_vrf_map`, `ingress_policy_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_live_map`, `service_ingress_map`, `plugin_endt_vrf_map`, `sr_policy_map` | ルーティング / BD / ESI / SR Policy などの制御状態 | 読み取りのみ。`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map`、`sr_policy_map` 以外の 21 本は kernel が書き込みを拒否する (下記) |
 | **Read-Write** (13 本) | `scratch_map`, `stats_map`, `slot_stats_endpoint`, `slot_stats_headend_v4`, `slot_stats_headend_v6`, `slot_stats_headend_l2`, `slot_stats_service_return`, `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `ad_cache_map`, `service_return_progs` | 統計 / scratch / cache / PROG_ARRAY | `scratch_map` は 1 パケットの処理中の作業領域として書き込み可。`stats_map` と `slot_stats_*` は vinbero 全体の統計で、書くのは `tailcall_epilogue` だけ (検査は通るが、直接書くと `vinbero stats show` の値が壊れる)。PROG_ARRAY は `bpf_tail_call` 専用で、`service_return_progs` へは tail call できない。plugin の状態は独自の map に置く |
+
+`<vinbero/maps.h>` が宣言する map のうち、owner tag (`aux_owner_map` と `*_owner_map`) は差し替えません。control plane が entry の持ち主を記録する map で、plugin の中では plugin 自身の空の map になるので、読まないでください。
 
 plugin ELF が RO カテゴリの map に write 命令 (`BPF_ST` / `BPF_STX` / `BPF_ATOMIC`) か、map に書く helper の呼び出しを含んでいると、Phase 2 の asm レベル静的検証 (`pkg/bpf/plugin_validate.go::checkROWrites`) が **load 前に検出**します。検査は、pointer がどの map を指し得るかを制御フローに沿って求めます (`pkg/bpf/plugin_dataflow.go`)。`bpf_map_lookup_elem` の戻り値、register 間の移動と加減算、stack への退避、BPF-to-BPF 関数の引数と戻り値を追い、分岐の合流点では両方の経路の map を合わせます。どれか 1 つの経路でも RO map を指し得る書き込みは拒否します。loader が CO-RE の再配置で offset を書き換える stack の読み書きは、どの位置か分からないものとして扱います。定数は値として追い (64 bit の即値も、symbol や CO-RE の再配置が付いていなければ定数です。定数どうしの四則演算、shift、論理演算の結果も定数です。符号拡張の `mov` と符号付きの除算は値を追いません)、定数どうしを比べる分岐は通る側だけを見ます。8 byte より短い単位で stack に退避した定数と、経路によって違う定数が合流した後の値は、定数として追いません。`bpf_map_lookup_elem` の結果を 0 と比べた分岐では、stack に退避した同じ値の写しも 0 か pointer かが決まります。stack の 1 つの位置にしか向かない pointer を通した store は、`R10` からの store と同じくその位置の前の値を置き換えます。pointer の入った位置の一部 (`__u32` の半分など) に書くと、kernel と同じくその位置は数値になります。pointer どうしの差、整数の `__kconfig` 変数、BTF の宣言で整数を返す kfunc の戻り値、pointer を返す helper (lookup、`bpf_ringbuf_reserve`、socket や storage を返すものなど) 以外の helper の戻り値、kptr を持たない値の map から 8 byte で読んだ値は数値です。`bpf_map_lookup_elem` の結果を 0 と比べた後の pointer と、stack や関数への pointer は 0 ではないので、`__noinline` の関数に渡した先でも、0 と比べる分岐は 0 でない側だけを見ます。callback を受け取る helper (`bpf_loop`、`bpf_for_each_map_elem`、`bpf_timer_set_callback`、`bpf_find_vma`、`bpf_user_ringbuf_drain`) のほかは、引数の register に関数のアドレスが残っていても、その関数を呼ばないものとして扱います。kernel が数値にする演算 (加減算と `mov` 以外の演算、32 bit の演算、byte order の変換) の結果も数値で、pointer から値の分からない数値を引いた結果は元の map を指す pointer です。byte order の変換は定数を定数のまま変えます。helper が stack に書く範囲は、長さの引数が定数なら、その長さまでです。大きさの決まった出力 (`bpf_check_mtu` の `mtu_len`、`bpf_strtol` の結果、dynptr) は、その大きさまでです。queue や stack の map の `bpf_map_peek_elem` / `bpf_map_pop_elem` は、map の値の大きさまで書きます (map-in-map なら中の map の値の大きさ。大きさが分からなければ、退避した pointer をすべて未解決にします)。一度も書いていない stack の位置から読む値は、kernel と同じく数値です。このため、`__noinline` の関数に `&p` を渡して pointer を入れさせる書き方を通します。map や stack から 8 byte より短い単位で読んだ値は数値です。どこか分からない stack の位置に書いた数値は、stack から読むどの値にも数値として加わるだけで、退避した pointer を未解決にはしません。加わるのは、その store より前に読む値にもです。context から読んだ値と、helper が stack に書いた byte は pointer でもあり得るものとして扱うので、どこか分からない位置に書くと、退避した pointer を未解決にします。このため、そのような store のある program では、stack に退避して読み戻した定数を定数として追いません。`bpf_ringbuf_reserve` が返すのは、渡した ring buffer の中の memory です。callback は、どの呼び出しにどの関数が渡り得るかを関数ごとに区別します。区別するのは、program がアドレスを取る関数のうち、命令の並びで先に出てくる 63 個までです。それより後の関数は、どの callback にもなり得るものとして扱います。このため、64 個目以降の関数を callback にして呼び出し元の関数の stack への pointer を渡すと、callback が呼び出し元の関数自身でもあり得るので、呼び出し元の関数を、自分の stack への pointer を渡して自分を呼ぶ関数として拒否することがあります。
 
@@ -214,7 +216,7 @@ plugin 独自の map-in-map (`ARRAY_OF_MAPS` / `HASH_OF_MAPS`) の `.values` に
 
 #### kernel が拒否する RO map
 
-RO の 24 本のうち、vinbero 自身の program が書かない 21 本は `BPF_F_RDONLY_PROG` 付きで作ります。この flag の map には、どの BPF program も書けません。verifier が map の値への store と atomic、値を書く helper の引数、`bpf_map_update_elem` / `bpf_map_delete_elem` を拒否します (`write into map forbidden`)。pointer の出どころは verifier が正確に追うので、上の静的検査が解決できない書き方 (kfunc が返した pointer を subprogram で書くなど) でも止まります。control plane の syscall からの書き込みは今までどおりできます。
+RO の 25 本のうち 21 本は `BPF_F_RDONLY_PROG` 付きで作ります。この flag の map には、どの BPF program も書けません。verifier が map の値への store と atomic、値を書く helper の引数、`bpf_map_update_elem` / `bpf_map_delete_elem` を拒否します (`write into map forbidden`)。pointer の出どころは verifier が正確に追うので、上の静的検査が解決できない書き方 (kfunc が返した pointer を subprogram で書くなど) でも止まります。control plane の syscall からの書き込みは今までどおりできます。
 
 例外があります。結果を書き込む引数を、読み取りの引数として宣言している helper です。kernel はこの引数に上の flag の map の値が渡されても拒否せず、helper が map の値に書きます。
 
@@ -225,11 +227,11 @@ RO の 24 本のうち、vinbero 自身の program が書かない 21 本は `BP
 | `bpf_check_mtu` | `mtu_len` | 6.6 |
 | `bpf_strtol`、`bpf_strtoul` | `res` | 6.6 |
 
-これを止めるのは上の静的検査で、RO の 24 本のどれかの値をこれらの引数に渡す plugin を拒否します。integrity map でない map については、ほかの書き込みと同じく `ro_enforce=warn` では log に残すだけです。
+これを止めるのは上の静的検査で、RO の 25 本のどれかの値をこれらの引数に渡す plugin を拒否します。integrity map でない map については、ほかの書き込みと同じく `ro_enforce=warn` では log に残すだけです。
 
-残る 3 本 (`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map`) は vinbero 自身の program が書くので flag を付けられず、plugin の書き込みを止めるのは静的検査だけです。
+残る 4 本のうち `fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map` は vinbero 自身の program が書くので flag を付けられません。`sr_policy_map` は flag なしで作り、pin しています。4 本とも、plugin の書き込みを止めるのは静的検査だけです。
 
-**破壊的な変更**: 21 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 3 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上の表の helper による書き込みだけになります。out-of-tree の plugin は次のように直します。
+**破壊的な変更**: 21 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 4 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上の表の helper による書き込みだけになります。out-of-tree の plugin は次のように直します。
 
 - 21 本の map に書かない。plugin 自身の状態は、ELF で独自に宣言した map (登録時に新規作成されます) に置きます。
 - control plane に変えてほしい状態は、cplane plugin の宣言や RPC で control plane に渡します。
@@ -237,7 +239,7 @@ RO の 24 本のうち、vinbero 自身の program が書かない 21 本は `BP
 
 **起動時の load**: 登録の記録から load し直すときにも、この節と「戻りの契約」の規則 (RO map への書き込み、種類をまたぐ tail call、`SEC("xdp")` 以外の program など) を検査します。更新の前に、記録してある plugin を `vinbero plugin validate --type <種類>` で確かめてください。
 
-**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、aux の判別が読みます)、`fdb_map`、`headend_l2_ext_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。閉じるには構造の変更が要ります (たとえば plugin から戻った後の built-in が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
+**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、aux の判別が読みます)、`fdb_map`、`headend_l2_ext_map`、`sr_policy_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。閉じるには構造の変更が要ります (たとえば plugin から戻った後の built-in が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
 
 ### headend map の key
 

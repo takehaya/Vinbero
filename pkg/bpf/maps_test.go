@@ -54,6 +54,65 @@ func TestSharedMapNamesStatic(t *testing.T) {
 	}
 }
 
+// pluginUnlinkedSDKMaps are the maps <vinbero/maps.h> declares that the
+// loader does not replace with vinbero's own: a plugin gets an empty map of
+// its own for each, and the header tells plugins not to read them.
+var pluginUnlinkedSDKMaps = map[string]string{
+	"aux_owner_map":           "owner tags, read only by the control plane",
+	"sid_function_owner_map":  "owner tags, read only by the control plane",
+	"headend_v4_owner_map":    "owner tags, read only by the control plane",
+	"headend_v6_owner_map":    "owner tags, read only by the control plane",
+	"ecmp_group_owner_map":    "owner tags, read only by the control plane",
+	"mup_uplink_v4_owner_map": "owner tags, read only by the control plane",
+	"mup_uplink_v6_owner_map": "owner tags, read only by the control plane",
+	"fdb_owner_map":           "owner tags, read only by the control plane",
+	"bd_peer_owner_map":       "owner tags; only the built-in RX learning reads it",
+}
+
+// Every map a plugin built from <vinbero/maps.h> declares is linked to the
+// live map vinbero fills, except the listed owner tags. A map the header
+// declares that is in neither shared list reaches the plugin as an empty
+// copy, and a lookup in it misses forever: sr_policy_map did, so a headend
+// plugin read every policy as withdrawn and sent its packets to the bare
+// service SID.
+func TestPluginSDKMapsAreLinked(t *testing.T) {
+	const object = "../../sdk/examples/plugin-counter/plugin.o"
+	spec, err := ebpf.LoadCollectionSpec(object)
+	if errors.Is(err, os.ErrNotExist) {
+		t.Skip("build the plugin fixture: make -C sdk/examples/plugin-counter")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	daemon, err := LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	shared := SharedReadOnlyMapNamesSet()
+	for _, n := range SharedReadWriteMapNames() {
+		shared[n] = struct{}{}
+	}
+	for name := range spec.Maps {
+		if strings.HasPrefix(name, ".") || name == "plugin_counter_map" {
+			continue // the plugin's constants and its own counter
+		}
+		if _, ok := daemon.Maps[name]; !ok {
+			t.Errorf("the SDK header declares %q, which vinbero does not have", name)
+		}
+		_, linked := shared[name]
+		_, unlinked := pluginUnlinkedSDKMaps[name]
+		switch {
+		case linked && unlinked:
+			t.Errorf("%q is shared but listed as unlinked", name)
+		case !linked && !unlinked:
+			t.Errorf("the SDK header declares %q, but the loader gives a plugin an empty copy of it", name)
+		}
+	}
+	if _, ok := integrityMapNames["sr_policy_map"]; !ok {
+		t.Error("sr_policy_map has no BPF_F_RDONLY_PROG, so a plugin write must be refused even with ro_enforce=warn")
+	}
+}
+
 // TestSharedMapPartitioning verifies that every map returned by the
 // plugin-visible getters is classified into exactly one of RO / RW. Both the
 // validator (plugin_validate_btf.go) and PluginRegister rely on this
