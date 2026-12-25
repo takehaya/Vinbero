@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -268,5 +269,32 @@ func TestCompositionPruneKeepsMovedMACsPastAFailedFDBRemoval(t *testing.T) {
 	}
 	if !hasFdb(f, restoredMACA) || !hasFdb(f, restoredMACB) {
 		t.Errorf("the moved MACs lost their FDB entries: A %t, B %t", hasFdb(f, restoredMACA), hasFdb(f, restoredMACB))
+	}
+}
+
+// Under graceful restart, the replay after the decision whose uplink cannot
+// be written still takes over the restored FDB entries it names: the sweep
+// of restored entries that follows does not remove them.
+func TestRestoredEVPNTakenOverDespiteAnUplink(t *testing.T) {
+	f := earlierEVPNComposition(t)
+	p := restartedEVPNOps(t, f, true)
+	if !p.decideRestored(time.Now()) {
+		t.Fatal("the decision found no restored entries")
+	}
+	p.beginInputReplay()
+	publishComposition(t, p)
+	f.uplinks[serviceKey(7, "192.0.2.1", 256, 32)] = bpf.OwnerRPC
+	m := evpnSet(1, evpnForward(restoredMACA, restoredPE2), evpnForward(restoredMACB, restoredPE2), evpnForward(restoredMACC, restoredPE3))
+	m.MupUplinks = desiredComposition(1).MupUplinks
+	if err := putComposition(p, m); err == nil {
+		t.Fatal("the refused uplink was not reported")
+	}
+	for _, mac := range []string{restoredMACA, restoredMACB, restoredMACC} {
+		if !hasFdb(f, mac) {
+			t.Errorf("the restored FDB entry %s the declaration names was removed", mac)
+		}
+	}
+	if p.services.holdsRestoredEVPN(p.owner) {
+		t.Error("restored entries are left that the declaration took over")
 	}
 }
