@@ -19,34 +19,26 @@
 // encoder and the BPF data plane's in-memory layout (BPF maps are
 // host-endian by ABI). T must therefore:
 //
-//   - Be fixed size (no slices, maps, pointers, strings, and no int, uint
-//     or uintptr: use the sized integer types).
-//   - Match the C struct field order exactly.
-//   - Use JSON tags (`json:"..."`) that match the BTF field names.
-//   - Declare every padding byte the C struct has before a member as a
-//     blank (_) field, so that no field of T follows padding. The daemon
+//   - Be fixed size: no slices, maps, pointers or strings, and no int,
+//     uint or uintptr (use the sized integer types).
+//   - Match the C struct field order, with JSON tags (`json:"..."`) that
+//     match the BTF field names, and name every padding field _:
+//     binary.Read cannot set a named unexported field.
+//   - Declare the padding C puts before a member as a _ field. The daemon
 //     writes each member at its C offset, while encoding/binary reads the
-//     fields of T packed: for C {__u8 flag; __u32 limit;} the Go struct
-//     needs `Flag uint8; _ [3]byte; Limit uint32`. The padding at the very
-//     end of T needs nothing. A nested struct that ends in padding needs a _
-//     field for it when anything follows, best at the end of its type: a _
-//     field right after the nested struct (or after a zero-size field that C
-//     aligns) is taken as exactly that padding, so a reserved C member there
-//     needs the padding declared in the type first. An array element that ends in padding needs it at the end of
-//     the element type. An embedded struct without a json name is flattened,
-//     as encoding/json sends its fields. A
-//     padding field must be named _, since encoding/binary cannot set a
-//     named unexported field. The mirror of a C struct declared
-//     __attribute__((packed)) has no padding and declares `_ Packed`
-//     instead.
-//   - Mirror a C struct whose size, padding included, is
-//     <= 256 (SidAuxPluginRawMax). NewPluginAux panics at construction
-//     time if this is violated (judged by unsafe.Sizeof(T) when Get cannot
-//     decode T).
+//     fields packed: for C {__u8 flag; __u32 limit;} T is
+//     `Flag uint8; _ [3]byte; Limit uint32`. A nested struct or array
+//     element that ends in padding declares it at the end of its own type.
+//     The mirror of a C struct declared __attribute__((packed)) declares
+//     `_ Packed` instead; the structs nested in it keep their padding.
+//   - Have unsafe.Sizeof(T), or with _ Packed the sum of its fields' sizes,
+//     <= 256 (SidAuxPluginRawMax). NewPluginAux panics otherwise.
 //
-// Get returns an error, before any RPC, for a T that breaks the first or
-// the fourth rule, judged by the alignment the BPF target gives each field
-// (a field of n bytes at a multiple of n); Alloc and Update are unaffected.
+// Get returns an error, before any RPC, for a T that is not fixed size,
+// has a named unexported field or leaves C padding undeclared. It finds
+// undeclared padding by comparing the offset of each field in Go's layout,
+// which on the 64-bit hosts controllers run on is the C layout, with the
+// offset encoding/binary reads it from. Alloc and Update are unaffected.
 //
 // Plugins that cannot meet these constraints should use the raw-bytes
 // variants (PluginAuxAllocRequest.Raw) and marshal themselves.

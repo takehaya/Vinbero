@@ -407,7 +407,14 @@ v, _ := aux.Get(ctx, idx)  // binary.Read で復元
 _    = aux.Free(ctx, idx)
 ```
 
-`Alloc` / `Update` は `json.Marshal` → サーバ BTF で C レイアウトに encode、`Get` は raw bytes を `binary.Read(NativeEndian)` で復元します。T は BTF 型と同じ **固定サイズ・host byte order・C 互換** のレイアウトである必要があります。サーバは各 member を C の offset に書き込みますが、`binary.Read` は field を詰めて読むので、C struct で member の前にある padding は、上の例のように T の `_` field として宣言します。T の末尾の padding は不要です。入れ子の struct が padding で終わり、その後に何かが続くときは、その padding の `_` field が要ります。置き場所は struct の型の末尾が確実です。struct の直後に置いた `_` field は、ちょうどその padding とみなされます。配列の要素が padding で終わるときは、要素の型の末尾に置きます。`__attribute__((packed))` を付けた C struct に対応する型は、代わりに `_ plugin.Packed` field を宣言します。member の前に padding がある T (BPF target が各 field に与える alignment で判定します)、名前の付いた非公開の field、`int` のように固定サイズでない型には、`Get` がエラーを返します (`sdk/go/plugin/doc.go` に制約明記)。
+`Alloc` / `Update` は `json.Marshal` → サーバ BTF で C レイアウトに encode、`Get` は raw bytes を `binary.Read(NativeEndian)` で復元します。T は次の 4 つの規則に従います。
+
+- 固定サイズであること。slice、map、pointer、string は使えず、`int`、`uint`、`uintptr` も使えません。
+- field は C struct と同じ順に並べ、JSON tag は BTF の member 名に合わせ、padding の field の名前は `_` にすること。`binary.Read` は名前の付いた非公開の field を設定できません。
+- C が member の前に置く padding は、上の例のように `_` field として宣言すること。サーバは各 member を C の offset に書き込みますが、`binary.Read` は field を詰めて読みます。入れ子の struct や配列の要素が padding で終わるときは、その型の末尾で宣言します。`__attribute__((packed))` を付けた C struct に対応する型は、代わりに `_ plugin.Packed` field を宣言します。その中に入れ子にした struct は padding を保ちます。
+- 256 byte (`SidAuxPluginRawMax`) 以下であること。`_ plugin.Packed` を宣言した型では field の大きさの合計で判定します。超えると `NewPluginAux` が panic します。
+
+固定サイズでない T、名前の付いた非公開の field を持つ T、C の padding を宣言していない T には、`Get` が RPC の前にエラーを返します。padding の宣言漏れは、Go の layout での各 field の offset と、`binary.Read` が読む offset を比べて見つけます。controller が動く 64 bit の host では、Go の layout は C の layout と同じです。制約は `sdk/go/plugin/doc.go` にも書いてあります。
 
 ### 制約事項
 

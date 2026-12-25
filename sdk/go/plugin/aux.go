@@ -32,10 +32,10 @@ type PluginAux[T any] struct {
 
 // NewPluginAux binds a PluginAux helper to a specific (map_type, slot) pair.
 // The owner tag server-side is derived from this pair, so all subsequent
-// calls on the same PluginAux target the same plugin slot. Panics if the
-// C struct T mirrors is larger than SidAuxPluginRawMax (Go's own size of T
-// when Get cannot decode T) — that is a programming error the caller should
-// fix at compile time, not at runtime in production.
+// calls on the same PluginAux target the same plugin slot. Panics if T
+// is larger than SidAuxPluginRawMax (the sum of its fields' sizes when T
+// declares _ Packed) — that is a programming error the caller should fix at
+// compile time, not at runtime in production.
 func NewPluginAux[T any](client vinberov1connect.PluginServiceClient, mapType string, slot uint32) *PluginAux[T] {
 	t := reflect.TypeOf((*T)(nil)).Elem()
 	size, layoutErr := decodeLayout(t)
