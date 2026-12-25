@@ -136,3 +136,45 @@ func TestBdPeerCreateRepeatedKeepsOnePeer(t *testing.T) {
 		t.Fatalf("%d peers after the repeat, want 1: %v", len(list.Msg.Peers), list.Msg.Peers)
 	}
 }
+
+// BdPeerDelete removes the operator's peers of a bridge domain and leaves
+// the flood peers BGP holds there (IMET peers) in place without reporting
+// them: they are not the operator's to delete, as in BdPeerFlush.
+func TestBdPeerDeleteSkipsPeersOfAnotherOwner(t *testing.T) {
+	ctx := context.Background()
+	m := headendRPCMapOps(t)
+	s := NewBdPeerServer(m)
+	op := &v1.BdPeer{BdId: 100, SrcAddr: "fc00:1::1", Segments: []string{"fc00:3::3"}, Mode: v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2}
+	if resp, err := s.BdPeerCreate(ctx, connect.NewRequest(&v1.BdPeerCreateRequest{Peers: []*v1.BdPeer{op}})); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("create: %v %v", resp, err)
+	}
+	for _, seg := range []string{"fc00:4::4", "fc00:5::5", "fc00:6::6"} {
+		entry, err := bdPeerEntry(&v1.BdPeer{BdId: 100, SrcAddr: "fc00:1::1", Segments: []string{seg}, Mode: v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.CreateBdPeerAtFreeIndexOwned(100, entry, [bpf.ESILen]byte{}, mustIPv6(t, seg), true, bpf.OwnerBGPEVPN(65000)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	resp, err := s.BdPeerDelete(ctx, connect.NewRequest(&v1.BdPeerDeleteRequest{BdIds: []uint32{100}}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Msg.Errors) != 0 || !slices.Equal(resp.Msg.DeletedBdIds, []uint32{100}) {
+		t.Fatalf("delete = %v, want bd 100 deleted and no errors", resp.Msg)
+	}
+	list, err := s.BdPeerList(ctx, connect.NewRequest(&v1.BdPeerListRequest{BdId: 100}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var left []string
+	for _, p := range list.Msg.Peers {
+		left = append(left, p.Segments[0])
+	}
+	slices.Sort(left)
+	if want := []string{"fc00:4::4", "fc00:5::5", "fc00:6::6"}; !slices.Equal(left, want) {
+		t.Fatalf("peers left = %v, want the BGP peers %v", left, want)
+	}
+}
