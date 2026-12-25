@@ -17,7 +17,11 @@ func init() {
 			if err != nil {
 				return err
 			}
-			next, err := mupcontroller.New(input, client, guest.Log)
+			grants, err := outputGrants()
+			if err != nil {
+				return err
+			}
+			next, err := mupcontroller.New(input, grants, client, guest.Log)
 			if err == nil {
 				current = next
 			}

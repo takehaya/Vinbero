@@ -110,6 +110,17 @@ uplink は自分の endpoint の `/32` を共有の MUP gate としても claim 
 どちらの list も絞り込む前に、成功した builder の生の出力はすべてこの衝突の検査に加わります。
 controller はどちらかの出力の種類を優先せず、claim したものをすべて除きます。
 builder の profile の検査に通らない組も除くので、その組の前の出力は次の完全な集合で取り下げられます。
+
+host は、登録の grants の外の entry を 1 つでも含む composition を全体で拒否するので、書き込み用のビルドはそうした entry を除きます。
+grants は `guest.Grants()` で読み、context の MUP の出力の scope (委譲された route type、`endpoint_prefixes`、`teid_prefixes`) は configure の envelope から読みます。
+trigger prefix が headend の scope の外にある downlink を除きます。uplink は、`mup` の capability がないとき、endpoint の `/32` の gate が headend の scope の外にあるとき、ST2 が委譲されていないとき、endpoint か TEID が context の scope の外にあるときに除きます。
+集合の残りは適用されるので、`--headend-prefix` の外の UE の session を 1 つの peer が広告しても、ほかの session の withdraw や新しい session は止まりません。
+この検査は上の衝突の検査の後に行うので、scope が広ければ曖昧として除かれる entry を取り込むことはありません。
+除いた entry は、最初に除いたときに log に出し、除いたままの revision ごとには出しません。revision の log は、除いたものすべての数を `out_of_scope` として数えます。
+host が plugin から受け取る log は 1 秒に 64 行までなので、1 つの revision が新たに除く entry が 8 個を超えるときは、controller は 8 個を log に出し、残りは 1 行で数を出します。
+grants は instance の間は変わりません。scope を広げて登録し直すと新しい instance が始まり、その replay でそれらの session が入ります。
+MUP の出力の scope を送らない host や、それを入れると envelope が `max_buffer_bytes` を超える場合は、ST2 の委譲、endpoint、TEID の検査はこれまでどおり host に任せます。
+観測用のビルドは client を持たないので grants を読まず、組み立てられる entry をすべて数えます。
 最初の profile は GTP4 の ST1+ISD と ST2+DSD に対応し、ST2+ISD と GTP6 の書き込みには対応していません。
 Direct Segment community が無い場合、重複している場合、対応していない場合は、値が 0 の有効な community とは区別します。
 

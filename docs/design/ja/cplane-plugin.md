@@ -1295,6 +1295,12 @@ MUP と EVPN の context input envelope には grants を入れていません�
 operator の payload です。
 grants は context 登録の plugin も同じ関数で読めるので、envelope の形式は
 変えずに済みます。
+ただし context ごとに、MUP の出力の scope (`PluginInputContext.mup_output`) も入れます。context が
+委譲する MUP の route type と、`endpoint_prefixes` と `teid_prefixes` で、MUP の uplink を制限し、
+grants には含まれない値です。host は grants かこの scope の外の entry を 1 つでも含む composition を
+全体で拒否するので、MUP の composition の controller はそうした entry を除き、最初に除いたときに
+log に出して (1 つの revision で 8 個を超える分は数だけ)、残りを適用します。envelope がこの field を入れると `max_buffer_bytes` を超えるときは、
+host は call timeout より先にこの field を外し、guest は ST2 の委譲、endpoint、TEID の検査を host に任せます。
 
 context の grant の `route_targets` は、binding の RT と[同じ形](srv6_bgp.md#rd-と-rt-の書き方)で
 書きます。host は、経路の extended communities 属性にある 8 byte の値と比べます。IPv6 address を
