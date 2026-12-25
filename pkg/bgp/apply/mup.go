@@ -1067,9 +1067,11 @@ func (a *Applier) mupEncapSource(st *mupSessionState, key, value string) ([16]by
 		if st.installedSID != "" && st.installedSrc != ([16]byte{}) {
 			return st.installedSrc, true
 		}
-		if st.installedSID == "" && !st.awaitingSource {
+		if !st.awaitingSource {
+			// Also a session that has only the entry the earlier run
+			// wrote for it (mupEarlierRunSID).
 			st.awaitingSource = true
-			a.logger.Warn("MUP session not installed until the source locator is registered",
+			a.logger.Warn("MUP session not written until the source locator is registered",
 				zap.String(key, value), zap.Error(err))
 		}
 		return src, false
