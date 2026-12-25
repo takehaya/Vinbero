@@ -392,6 +392,17 @@ type evpnTable struct {
 	// peer (removeLearnedBehind).
 	learnedBehind   map[bpf.BdPeerKey]struct{}
 	learnedDangling bool
+	// learnedLater is set while applyEVPN applies one route event: the
+	// peers it removes share one walk of the FDB, which it makes before it
+	// lets go of evpnMu (drainLearnedBehind). Only for one event: until the
+	// walk, another writer of the unicast range (a plugin) may be given a
+	// freed index, and would get known unicast for the MACs learned behind
+	// it.
+	learnedLater bool
+	// learnedNoted records that a removal was put off while learnedLater
+	// was set: only then does drainLearnedBehind walk. One owed from before
+	// waits for the tracked pass or the next free index.
+	learnedNoted bool
 	// replayOwed is set when the restart sweep removed a bd_peer of the
 	// earlier run and the replay that follows has not been asked for yet
 	// (handEVPNReplayOwedLocked).
@@ -511,7 +522,9 @@ func (a *Applier) applyEVPN(ev bgp.RouteEvent) {
 		return
 	}
 	a.evpnMu.Lock()
+	a.evpn.learnedLater = true
 	a.applyEVPNL2Locked(ev)
+	a.drainLearnedBehind()
 	a.flushTrackedFailure(&a.evpn.writeFailed)
 	a.evpnMu.Unlock()
 	if ev.EVPN.Type == bgp.EVPNRouteTypeMACIP {
@@ -1244,8 +1257,16 @@ func (a *Applier) removeEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnPe
 			return false
 		}
 	}
-	a.noteLearnedBehind(pk.bdID, st.index)
-	a.removeLearnedBehind()
+	if a.evpn.peers[pk] == st {
+		// Only a unicast peer has a reverse entry, so only behind one
+		// did the data plane learn MACs.
+		a.noteLearnedBehind(pk.bdID, st.index)
+		if a.evpn.learnedLater {
+			a.evpn.learnedNoted = true
+		} else {
+			a.removeLearnedBehind()
+		}
+	}
 	a.forgetEVPNPeer(peers, pk, st)
 	return true
 }
@@ -1262,19 +1283,32 @@ func (a *Applier) forgetEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnPe
 	delete(peers, pk)
 }
 
-// noteLearnedBehind records that the applier removed the bd_peer at index
-// of bdID. The MACs the data plane learned behind it must go before the
-// index is handed out again: one left there is sent to whichever peer
+// noteLearnedBehind records that the applier removed the unicast bd_peer at
+// index of bdID. The MACs the data plane learned behind it must go before
+// the index is handed out again: one left there is sent to whichever peer
 // holds the index next. Each removal of a peer is followed by
-// removeLearnedBehind, and acquireEVPNPeer takes no free index while a
-// removal is still owed. (Only a peer with a reverse entry has MACs learned
-// behind it, and the applier writes those in acquireEVPNPeer alone.) Caller
+// removeLearnedBehind, at once or, while learnedLater is set, once for all
+// the removals of the route event (drainLearnedBehind), and acquireEVPNPeer
+// takes no free index while a removal is still owed. (Only a peer with a
+// reverse entry has MACs learned behind it, and the applier writes those in
+// acquireEVPNPeer alone: a flood peer or a segment's peer has none.) Caller
 // holds evpnMu.
 func (a *Applier) noteLearnedBehind(bdID, index uint16) {
 	if a.evpn.learnedBehind == nil {
 		a.evpn.learnedBehind = make(map[bpf.BdPeerKey]struct{})
 	}
 	a.evpn.learnedBehind[bpf.BdPeerKey{BdId: bdID, Index: index}] = struct{}{}
+}
+
+// drainLearnedBehind ends the deferral learnedLater asked for: the learned
+// MACs of the peers removed meanwhile go, with one walk of the FDB. Caller
+// holds evpnMu.
+func (a *Applier) drainLearnedBehind() {
+	noted := a.evpn.learnedNoted
+	a.evpn.learnedLater, a.evpn.learnedNoted = false, false
+	if noted {
+		a.removeLearnedBehind()
+	}
 }
 
 // removeLearnedBehind removes the learned FDB entries (remote, no owner,

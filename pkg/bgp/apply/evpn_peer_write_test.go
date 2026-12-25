@@ -18,6 +18,7 @@ type peerWriteCounter struct {
 	rewrites  int
 	fdbWalks  int
 	breakNext bool
+	listErr   error // ListFdb fails with it while set
 }
 
 func (c *peerWriteCounter) CreateBdPeerOwned(bdID, index uint16, e *bpf.HeadendEntry, esi [bpf.ESILen]byte, remoteSrc [bpf.IPv6AddrLen]byte, writeReverse bool, owner bpf.OwnerTag) error {
@@ -32,6 +33,9 @@ func (c *peerWriteCounter) CreateBdPeerOwned(bdID, index uint16, e *bpf.HeadendE
 
 func (c *peerWriteCounter) ListFdb() (map[bpf.FdbKey]*bpf.FdbEntry, error) {
 	c.fdbWalks++
+	if c.listErr != nil {
+		return nil, c.listErr
+	}
 	return c.fakeHeadend.ListFdb()
 }
 
@@ -120,5 +124,101 @@ func TestEVPNPeerAFailedWriteEmptiedIsWrittenByTheNextRT2(t *testing.T) {
 	install(rt2("aa:bb:cc:00:00:05", sid1))
 	if _, ok := dp.bdPeers[key]; !ok {
 		t.Errorf("after a failed write emptied bd_peer %d, the next RT2 behind it did not write it again", p1.index)
+	}
+}
+
+// Removing a flood peer does not walk the FDB: no reverse entry points at
+// one, so the data plane learned no MAC behind it.
+func TestEVPNFloodPeerRemovalDoesNotWalkTheFDB(t *testing.T) {
+	a, dp := peerWriteApplier(t)
+	const pes = 16
+	route := func(i int) *bgp.EVPNRoute {
+		r := rt3(fmt.Sprintf("fd00:2:%x:24::", i+1))
+		r.RD = fmt.Sprintf("65000:%d", 1000+i)
+		return r
+	}
+	for i := range pes {
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: route(i)})
+	}
+	if len(dp.bdPeers) != pes {
+		t.Fatalf("%d flood peers installed, want %d", len(dp.bdPeers), pes)
+	}
+	dp.fdbWalks = 0
+	for i := range pes {
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: route(i)})
+	}
+	if len(dp.bdPeers) != 0 {
+		t.Fatalf("%d flood peers left", len(dp.bdPeers))
+	}
+	if dp.fdbWalks != 0 {
+		t.Errorf("removing %d flood peers walked the FDB %d times, want 0", pes, dp.fdbWalks)
+	}
+}
+
+// The unicast peers one event removes share one walk of the FDB, and the
+// MACs the data plane learned behind each of them go.
+func TestEVPNUnicastPeersOneEventRemovesShareOneWalk(t *testing.T) {
+	a, dp := peerWriteApplier(t)
+	esi := [bpf.ESILen]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+	sids := []string{"fd00:2:2:d1::", "fd00:2:2:d2::"}
+	for i, sid := range sids {
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2FromES(fmt.Sprintf("aa:bb:cc:00:00:%02x", i), sid, "fd00::2", esi)})
+	}
+	learned := make([]fdbKey, len(sids))
+	for i, sid := range sids {
+		st := a.evpn.peers[evpnPeerKey{bdID: 100, sid: sid}]
+		if st == nil {
+			t.Fatalf("no peer for %s", sid)
+		}
+		learned[i] = fdbKey{100, fmt.Sprintf("aa:bb:cc:00:01:%02x", i)}
+		dp.fdb[learned[i]] = &bpf.FdbEntry{BdId: 100, IsRemote: 1, PeerIndex: st.index}
+	}
+	dp.fdbWalks = 0
+	a.Apply(perESWithdraw("fd00::2", esi))
+	if len(dp.bdPeers) != 0 {
+		t.Fatalf("the per-ES withdraw left %d peers", len(dp.bdPeers))
+	}
+	for _, k := range learned {
+		if _, ok := dp.fdb[k]; ok {
+			t.Errorf("learned MAC %s behind a removed peer is still there", k.mac)
+		}
+	}
+	if dp.fdbWalks != 1 {
+		t.Errorf("removing %d unicast peers in one event walked the FDB %d times, want 1", len(sids), dp.fdbWalks)
+	}
+	if a.evpn.learnedLater || a.evpn.learnedNoted {
+		t.Error("the event left the removals put off for the next caller")
+	}
+}
+
+// A removal of learned MACs still owed from an earlier event (the FDB could
+// not be read) does not make every later event read the FDB: only an event
+// that removed a peer itself does, and the tracked pass.
+func TestEVPNOwedLearnedRemovalDoesNotWalkPerEvent(t *testing.T) {
+	a, dp := peerWriteApplier(t)
+	const gone, stays = "fd00:2:2:d1::", "fd00:3:3:d1::"
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2("aa:bb:cc:00:00:01", gone)})
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2("aa:bb:cc:00:00:02", stays)})
+	idx := a.evpn.peers[evpnPeerKey{bdID: 100, sid: gone}].index
+	dp.fdb[fdbKey{100, "aa:bb:cc:00:01:01"}] = &bpf.FdbEntry{BdId: 100, IsRemote: 1, PeerIndex: idx}
+	dp.listErr = errors.New("injected FDB listing failure")
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: rt2("aa:bb:cc:00:00:01", gone)})
+	if len(a.evpn.learnedBehind) == 0 {
+		t.Fatal("the failed removal of the learned MAC is not owed")
+	}
+
+	dp.fdbWalks = 0
+	for i := range 20 {
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2(fmt.Sprintf("aa:bb:cc:00:02:%02x", i), stays)})
+	}
+	if dp.fdbWalks != 0 {
+		t.Errorf("20 RT2s behind a PE whose peer is written read the FDB %d times, want 0", dp.fdbWalks)
+	}
+	dp.listErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked: %v", err)
+	}
+	if _, ok := dp.fdb[fdbKey{100, "aa:bb:cc:00:01:01"}]; ok || len(a.evpn.learnedBehind) != 0 {
+		t.Error("the tracked pass did not remove the learned MAC still owed")
 	}
 }

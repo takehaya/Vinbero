@@ -887,8 +887,8 @@ func (a *Applier) teardownESDest(dk esDestKey, d *esDest) bool {
 			a.logger.Warn("delete EVPN ES peer (slot already free)",
 				zap.Uint16("bd_id", dk.bdID), zap.Uint16("index", d.peerIdx), zap.Error(err))
 		}
-		a.noteLearnedBehind(dk.bdID, d.peerIdx)
-		a.removeLearnedBehind()
+		// No reverse entry points at a segment's peer, so the data plane
+		// learned no MAC behind it.
 	}
 	if err := a.ecmp.DeleteEcmpGroup(d.groupID, a.esGroupOwner()); err != nil {
 		a.logger.Error("delete EVPN aliasing group",
