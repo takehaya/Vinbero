@@ -287,8 +287,8 @@ static __always_inline int endpoint_strip_srh_at(
 //
 // Returns 0 when the packet is ready for the SID's behavior, popped or not,
 // and -1 when the pop failed (drop it, as SRH_INVALID_DROP). Pointers into
-// the packet are stale after a pop.
-static __noinline int endpoint_pop_spent_srh(struct xdp_md *ctx, __u16 l3_offset, __u32 action)
+// the packet are stale after a pop. unused: see srv6_fib_kernel_verdict.
+static __noinline __attribute__((unused)) int endpoint_pop_spent_srh(struct xdp_md *ctx, __u16 l3_offset, __u32 action)
 {
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;

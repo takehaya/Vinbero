@@ -442,8 +442,10 @@ static __always_inline int srv6_fib_redirect_v4(
 // ingress port, ip rules and a VRF port's l3mdev table included. is_v4
 // names the family of the header at l3_offset.
 //
-// __noinline keeps the lookup's parameters off the caller's stack.
-static __noinline int srv6_fib_kernel_verdict(struct xdp_md *ctx, __u32 l3_offset, __u32 is_v4,
+// __noinline keeps the lookup's parameters off the caller's stack; unused
+// spares the SDK's plugins, which include this header, an unused-function
+// error.
+static __noinline __attribute__((unused)) int srv6_fib_kernel_verdict(struct xdp_md *ctx, __u32 l3_offset, __u32 is_v4,
                                               enum stats_counter drop_stat)
 {
     void *data = (void *)(long)ctx->data;
