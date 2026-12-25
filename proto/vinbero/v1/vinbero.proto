@@ -503,6 +503,13 @@ message BdPeer {
   // to the peer are encapsulated by vinbero.
   Srv6HeadendBehavior mode = 4;
   string esi = 5; // RFC 7432 Ethernet Segment Identifier this peer attaches to (empty=single-homing)
+  // Outer IPv6 source of the frames this PE receives from the peer: the
+  // peer's own encap source, not src_addr. End.DT2 forwards the MACs it
+  // learns from frames with this source to the peer, and applies the peer's
+  // ESI to them. Empty: src_addr is used, as before this field existed.
+  // In BdPeerList, the source the peer's reverse entry holds (empty when it
+  // has none).
+  string remote_src_addr = 6;
 }
 
 message BdPeerCreateRequest {
