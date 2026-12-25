@@ -324,7 +324,9 @@ func TestProtoToEntry_Gtp4eSrcConfig(t *testing.T) {
 // the 16-byte SID, the uint32 is checked before it narrows to the aux byte
 // (263 must not wrap to 7), and End.M.GTP4.E / End.M.GTP6.E refuse a
 // trigger prefix longer than args_offset*8, which would cover argument bits.
-// End.M.GTP6.D writes the arguments into the last SID, so its /128 stays.
+// End.M.GTP6.D writes the arguments into the last SID, so its /128 stays,
+// and it refuses offset 0, which would overwrite that SID's locator.
+// End.M.GTP6.D.Di never reads the offset and keeps 0.
 func TestProtoToEntry_GtpArgsOffset(t *testing.T) {
 	s := newProtoToEntryServer()
 	const (
@@ -352,9 +354,12 @@ func TestProtoToEntry_GtpArgsOffset(t *testing.T) {
 		{"GTP6.E /64 at offset 8", gtp6e, "fc00:1::/64", 8, ""},
 		{"GTP6.E /65 at offset 8", gtp6e, "fc00:1::/65", 8, "must be /64 or shorter"},
 		{"GTP6.E /128 at offset 8", gtp6e, "fc00:1::1/128", 8, "must be /64 or shorter"},
+		{"GTP6.D offset 0", gtp6d, "fc00:1::1/128", 0, "END_M_GTP6_D requires args_offset"},
+		{"GTP6.D /128 offset 1", gtp6d, "fc00:1::1/128", 1, ""},
 		{"GTP6.D /128 offset 11", gtp6d, "fc00:1::1/128", 11, ""},
 		{"GTP6.D offset 12", gtp6d, "fc00:1::1/128", 12, "args_offset 12 out of range (0..11)"},
 		{"GTP6.D offset 263", gtp6d, "fc00:1::1/128", 263, "args_offset 263 out of range (0..11)"},
+		{"GTP6.D.Di offset 0", gtp6di, "fc00:1::1/128", 0, ""},
 		{"GTP6.D.Di /128 offset 11", gtp6di, "fc00:1::1/128", 11, ""},
 		{"GTP6.D.Di offset 12", gtp6di, "fc00:1::1/128", 12, "args_offset 12 out of range (0..11)"},
 	}
@@ -391,14 +396,22 @@ func TestProtoToEntry_GtpArgsOffset(t *testing.T) {
 }
 
 // TestHeadendv4ArgsOffsetBounds: H.M.GTP4.D writes the 9-byte GTP4
-// Args.Mob.Session, so the headend accepts offsets 0..7 only (the data
-// plane drops a larger one).
+// Args.Mob.Session into the last SID, so the headend accepts offsets 1..7
+// only: the data plane drops a larger one, and 0 overwrites the SID's
+// locator.
 func TestHeadendv4ArgsOffsetBounds(t *testing.T) {
 	s := NewHeadendv4Server(nil, nil)
 	for _, tc := range []struct {
 		offset uint32
-		ok     bool
-	}{{0, true}, {7, true}, {8, false}, {15, false}, {263, false}} {
+		errSub string // empty: accepted
+	}{
+		{0, "H_M_GTP4_D requires args_offset"},
+		{1, ""},
+		{7, ""},
+		{8, "args_offset must be 1-7"},
+		{15, "args_offset must be 1-7"},
+		{263, "args_offset must be 1-7"},
+	} {
 		_, err := s.protoToEntry(&v1.Headendv4{
 			Mode:          v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D,
 			TriggerPrefix: "10.0.0.0/24",
@@ -406,11 +419,54 @@ func TestHeadendv4ArgsOffsetBounds(t *testing.T) {
 			Segments:      []string{"fc00:3::3"},
 			ArgsOffset:    tc.offset,
 		})
-		if tc.ok && err != nil {
+		if tc.errSub == "" && err != nil {
 			t.Errorf("args_offset %d: unexpected error %v", tc.offset, err)
 		}
-		if !tc.ok && (err == nil || !strings.Contains(err.Error(), "args_offset must be 0-7")) {
-			t.Errorf("args_offset %d: want the 0-7 error, got %v", tc.offset, err)
+		if tc.errSub != "" && (err == nil || !strings.Contains(err.Error(), tc.errSub)) {
+			t.Errorf("args_offset %d: want an error containing %q, got %v", tc.offset, tc.errSub, err)
+		}
+	}
+}
+
+// TestHeadendv6ArgsOffsetBounds: H.M.GTP6.D writes the 5-byte GTP6
+// Args.Mob.Session into the last SID, so it accepts offsets 1..11; 0 would
+// overwrite that SID's locator. The modes that do not write the arguments
+// keep 0.
+func TestHeadendv6ArgsOffsetBounds(t *testing.T) {
+	const (
+		encaps    = v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS
+		gtp6d     = v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D
+		gtp6dTEID = v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D_TEID
+	)
+	s := NewHeadendv6Server(nil, nil)
+	for _, tc := range []struct {
+		mode   v1.Srv6HeadendBehavior
+		offset uint32
+		errSub string // empty: accepted
+	}{
+		{gtp6d, 0, "H_M_GTP6_D requires args_offset"},
+		{gtp6d, 1, ""},
+		{gtp6d, 11, ""},
+		{gtp6d, 12, "args_offset must be 0-11"},
+		{encaps, 0, ""},
+		{gtp6dTEID, 0, ""},
+	} {
+		h := &v1.Headendv6{
+			Mode:          tc.mode,
+			TriggerPrefix: "2001:db8::/64",
+			SrcAddr:       "fc00:1::1",
+			Segments:      []string{"fc00:3::3"},
+			ArgsOffset:    tc.offset,
+		}
+		if tc.mode == gtp6dTEID {
+			h.Segments = nil
+		}
+		_, err := s.protoToEntry(h)
+		if tc.errSub == "" && err != nil {
+			t.Errorf("%s args_offset %d: unexpected error %v", tc.mode, tc.offset, err)
+		}
+		if tc.errSub != "" && (err == nil || !strings.Contains(err.Error(), tc.errSub)) {
+			t.Errorf("%s args_offset %d: want an error containing %q, got %v", tc.mode, tc.offset, tc.errSub, err)
 		}
 	}
 }

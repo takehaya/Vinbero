@@ -213,6 +213,9 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 	if err := validateHeadendMode(declared, af); err != nil {
 		return "", nil, fmt.Errorf("headend entry for %q: %w", in.GetTriggerPrefix(), err)
 	}
+	if err := refuseArgsOffsetMode(declared); err != nil {
+		return "", nil, fmt.Errorf("headend entry for %q: %w", in.GetTriggerPrefix(), err)
+	}
 	if limit := bpf.MaxHeadendSegments(declared); len(segments) > limit {
 		return "", nil, fmt.Errorf("headend entry for %q declares %d segments, limit %d for mode %d",
 			in.GetTriggerPrefix(), len(segments), limit, declared)
@@ -263,6 +266,22 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 	}
 	entry.SrcAddr = src.As16()
 	return trigger, entry, nil
+}
+
+// refuseArgsOffsetMode refuses H.M.GTP4.D and H.M.GTP6.D. They write
+// Args.Mob.Session into the last SID at the entry's args_offset, which a
+// PluginHeadendEntry has no field for, so the entry would carry 0 and the
+// arguments would overwrite that SID's locator: every packet routed
+// nowhere. The F-TEID modes take the offset from the session entry and
+// stay accepted.
+func refuseArgsOffsetMode(mode uint32) error {
+	switch v1.Srv6HeadendBehavior(mode) {
+	case v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D,
+		v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D:
+		return fmt.Errorf("mode %s needs an args_offset, which a plugin headend entry cannot set "+
+			"(0 would overwrite the last SID's locator); create it with Headendv4Create / Headendv6Create", v1.Srv6HeadendBehavior(mode))
+	}
+	return nil
 }
 
 // validateHeadendMode refuses a mode the data plane has nothing behind.

@@ -1107,6 +1107,11 @@ headend の宣言を拒否するので、`::/0` の catch-all は書けません
 scope を縮めて VRF を list から外すと、登録時の prune がその VRF の entry を
 消します。名前を失った VRF の entry も範囲外として消します。
 
+plugin の headend entry には `args_offset` が無いので、最後の SID のその位置に
+Args.Mob.Session を書く H.M.GTP4.D と H.M.GTP6.D は mode として拒否します。
+offset 0 で書くと、その SID の locator が上書きされるからです。これらの entry は
+Headendv4Create / Headendv6Create で作ります。
+
 将来は「claim した behavior で自分に配送された経路の prefix」を scope の
 要素として並べられるようにする余地を残しています。いまは採っていません。
 demux の絞り込みが family と claim だけで import RT を見ないため配送集合が
