@@ -357,6 +357,21 @@ host は module が宣言するほかのものも compile の前に読みます�
 
 Hold Time は、両端が OPEN で申し出た値の小さいほうになります。相手が 0 を申し出た session では、KEEPALIVE を定期的に送りません。相手が短い Hold Time を申し出たときは、`keepalive_sec` によらずその 3 分の 1 の間隔で KEEPALIVE を送ります。`hold_time_sec` だけを短くした場合も、省略した `keepalive_sec` はその 3 分の 1 (秒未満は切り捨て、`hold_time_sec: 5` なら 1 秒) になります。以前の版は省略された `keepalive_sec` を 30 秒とし、範囲を検査しませんでした。そのため、`hold_time_sec: 9` だけを書き、相手がそれより長い Hold Time を申し出た session は、UPDATE が 9 秒途切れると相手に切られ、65535 を超える `hold_time_sec` は OPEN で切り詰められていました。範囲を外れる値と、`hold_time_sec` 以上の `keepalive_sec` は、この版から読み込みで止まります。
 
+### `bgp.peers[].neighbor_interface`
+
+`neighbor` の代わりに `neighbor_interface` を書いた peer (unnumbered peer) は、その interface の IPv6 link-local の neighbour を相手にします。相手の address は Linux の neighbour table から決めるので、GoBGP が扱える point-to-point link でだけ使えます。
+
+相手が決まらない peer は、起動を止めずに pending として待たせ、決まった時点で追加します。次の場合がこれにあたります。
+
+- interface が無いか down している。link-local address や neighbour entry がまだ無い。
+- FAILED でない link-local の neighbour entry が 2 つ以上ある。vinberod を止めている間に相手を入れ替えると、古い entry が STALE のまま残ってこうなります。相手が link-local address を 2 つ使っている場合も同じです。古い entry は `ip -6 neigh flush dev <interface>` で消せます。
+
+pending の peer は、`vinbero bgp peer get` と `list` の表の下に `pending <interface>: <理由>` の行として出ます (Connect RPC では `BgpPeerStatus.pending_reason`)。log には、pending にしたときと、続く error の理由が変わったときだけ warning を出します。link の準備を待つ間は 0.5 秒ごとに試します。理由が続く error (neighbour entry が 2 つ以上ある、MD5 の secret が読めない、GoBGP に TCP-AO の keychain や send_id が無いなど) のときは、試すたびに間隔を倍にして 30 秒まで延ばします。peer やその peer group の設定を変えたときと、`vinbero bgp peer reset --neighbor <interface>` (hard reset) のときは、すぐに試し直します。古い neighbour entry を消したときや secret を読めるように戻したときなど、peer の外で原因を直したときは、この reset で待ち時間を待たずに試し直せます。
+
+追加済みの unnumbered peer の設定や、その peer が属す peer group を変えるときも、GoBGP は相手を引き直します。interface が down しているか carrier を失っていれば、peer を pending に戻して変更を受け付け、link が戻ったところで新しい設定で追加します。session が Established で、link が up のまま neighbour entry だけが無いとき (手で flush した直後や、Hold Time より短い carrier の断の後) は、session を切らないように peer を残し、変更をエラーにします。entry は相手へ次に packet (KEEPALIVE など) を送ったときに戻り、その後に同じ変更を送り直せば通ります。
+
+起動したあとの `vinbero bgp peer add` (PeerAdd) では、neighbour entry が 2 つ以上ある interface の peer はエラーになり、追加されません。neighbour table を見なくても誤りとわかる設定 (読めない MD5 の secret や、無い peer group など) は、以前と同じく起動を止めます。
+
 ### `bgp.vrf_bindings[]`
 
 VRF と route target の binding を、BGP session が経路を受け取り始める前に作ります。1 つの VRF の binding は 1 つです。vpnv4 と evpn のように複数の family を使う VRF は、1 つの entry の `families` にまとめて書きます。`vrf_name` が空の entry と、同じ `vrf_name` の entry が 2 つある設定は、BGP を有効にしていなくても読み込みで止まります。同じ VRF の 2 つ目の entry は 1 つ目を置き換えてしまい、1 つ目の route target が警告なしに失われるからです。

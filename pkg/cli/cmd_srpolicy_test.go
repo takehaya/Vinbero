@@ -50,13 +50,18 @@ func TestSrPolicyCommands(t *testing.T) {
 }
 
 // A policy without a candidate path yet shows one placeholder row; one with
-// candidates shows a row per candidate with the active one starred.
+// candidates shows a row per candidate with the active one starred, and the
+// segment lists a candidate cannot use with why.
 func TestSrPolicyList(t *testing.T) {
 	list := &rpc[v1.SrPolicyListRequest, v1.SrPolicyListResponse]{procedure: vinberov1connect.SrPolicyServiceSrPolicyListProcedure,
 		resp: &v1.SrPolicyListResponse{Entries: []*v1.SrPolicyEntry{
 			{Color: 100, Endpoint: "fc00:2::1", PolicyId: 7, Candidates: []*v1.SrPolicyCandidate{
 				{Origin: v1.SrPolicyOrigin_SR_POLICY_ORIGIN_LOCAL, Preference: 200, Segments: []string{"fd00:2::1", "fd00:2::2"}, Active: true},
 				{Origin: v1.SrPolicyOrigin_SR_POLICY_ORIGIN_BGP, Preference: 100, Segments: []string{"fd00:3::1"}},
+				{Origin: v1.SrPolicyOrigin_SR_POLICY_ORIGIN_BGP, Distinguisher: 2, Preference: 150, InvalidSegmentLists: []string{
+					"segment list 1: segment 2 is of Type A, an SR-MPLS label, which an SRv6 headend cannot carry",
+					"segment list 2: its weight is 0",
+				}},
 			}},
 			{Color: 200, Endpoint: "fc00:3::1", PolicyId: 8},
 		}}}
@@ -66,9 +71,10 @@ func TestSrPolicyList(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRows(t, out, []map[string]string{
-		{"COLOR": "100", "ENDPOINT": "fc00:2::1", "POLICY_ID": "7", "ORIGIN": "LOCAL", "PREF": "200", "ACTIVE": "*", "SEGMENTS": "fd00:2::1,fd00:2::2"},
-		{"COLOR": "100", "ENDPOINT": "fc00:2::1", "POLICY_ID": "7", "ORIGIN": "BGP", "PREF": "100", "ACTIVE": "", "SEGMENTS": "fd00:3::1"},
-		{"COLOR": "200", "ENDPOINT": "fc00:3::1", "POLICY_ID": "8", "ORIGIN": "-", "PREF": "-", "ACTIVE": "-", "SEGMENTS": "(awaiting candidate)"},
+		{"COLOR": "100", "ENDPOINT": "fc00:2::1", "POLICY_ID": "7", "ORIGIN": "LOCAL", "PREF": "200", "ACTIVE": "*", "SEGMENTS": "fd00:2::1,fd00:2::2", "INVALID_LISTS": ""},
+		{"COLOR": "100", "ENDPOINT": "fc00:2::1", "POLICY_ID": "7", "ORIGIN": "BGP", "PREF": "100", "ACTIVE": "", "SEGMENTS": "fd00:3::1", "INVALID_LISTS": ""},
+		{"COLOR": "100", "ENDPOINT": "fc00:2::1", "POLICY_ID": "7", "ORIGIN": "BGP", "PREF": "150", "ACTIVE": "", "SEGMENTS": "", "INVALID_LISTS": "segment list 1: segment 2 is of Type A, an SR-MPLS label, which an SRv6 headend cannot carry; segment list 2: its weight is 0"},
+		{"COLOR": "200", "ENDPOINT": "fc00:3::1", "POLICY_ID": "8", "ORIGIN": "-", "PREF": "-", "ACTIVE": "-", "SEGMENTS": "(awaiting candidate)", "INVALID_LISTS": "-"},
 	})
 	checkJSON(t, run, list.resp.Entries, "srp", "list")
 }

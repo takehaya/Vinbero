@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -27,85 +28,44 @@ func warningsWith(logs *observer.ObservedLogs, text string) []observer.LoggedEnt
 	return logs.FilterMessageSnippet(text).TakeAll()
 }
 
-const (
-	mixedWarning = "on different Ethernet Segments"
-	vlanWarning  = "VLAN device of an L2 headend circuit is a bridge port"
-)
+const vlanWarning = "VLAN device of an L2 headend circuit is a bridge port"
 
-// A create warns when it leaves ACs of one port in a BD on different
-// segments, or on a segment and on none, and not otherwise: ACs of one
-// segment on a port, segments on ports of their own, a port shared by two
-// BDs, and BD 0 are what split horizon and the DF filter can serve.
-func TestL2CircuitsCreateWarnsMixedSegmentPort(t *testing.T) {
-	var none [bpf.ESILen]byte
-	l1 := LinkID{Name: "eth1", Ifindex: 11, MAC: macA}
-	l2 := LinkID{Name: "eth2", Ifindex: 12, MAC: macB}
-	links := map[uint32]LinkID{11: l1, 12: l2}
-	cases := []struct {
-		name string
-		acs  []L2Circuit
-		warn bool
-	}{
-		{"two segments on one port", []L2Circuit{circuitOn(l1, 100, 10, esi1), circuitOn(l1, 200, 10, esi2)}, true},
-		{"a segment and none on one port", []L2Circuit{circuitOn(l1, 100, 10, esi1), circuitOn(l1, 200, 10, none)}, true},
-		{"none then a segment on one port", []L2Circuit{circuitOn(l1, 100, 10, none), circuitOn(l1, 200, 10, esi1)}, true},
-		{"one segment on one port", []L2Circuit{circuitOn(l1, 100, 10, esi1), circuitOn(l1, 200, 10, esi1)}, false},
-		{"segments on ports of their own", []L2Circuit{circuitOn(l1, 100, 10, esi1), circuitOn(l2, 100, 10, esi2)}, false},
-		{"one port in two BDs", []L2Circuit{circuitOn(l1, 100, 10, esi1), circuitOn(l1, 200, 20, esi2)}, false},
-		{"BD 0", []L2Circuit{circuitOn(l1, 100, 0, esi1), circuitOn(l1, 200, 0, esi2)}, false},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			c, _, logs := observedCircuits(t, links, nil)
-			for _, ckt := range tc.acs {
-				if err := c.Create(ckt); err != nil {
-					t.Fatal(err)
-				}
-			}
-			got := warningsWith(logs, mixedWarning)
-			if tc.warn != (len(got) == 1) {
-				t.Fatalf("warnings %v, want one: %v", got, tc.warn)
-			}
-			if !tc.warn {
-				return
-			}
-			f := got[0].ContextMap()
-			if fmt.Sprint(f["bd_id"]) != "10" || f["interface"] != "eth1" {
-				t.Errorf("fields %v", f)
-			}
-			if acs := fmt.Sprint(f["acs"]); !strings.Contains(acs, "vlan 100: ") || !strings.Contains(acs, "vlan 200: ") {
-				t.Errorf("acs %s, want both", acs)
-			}
-		})
-	}
-}
-
-// A create of an AC with a VLAN in a BD warns when the VLAN device of that
-// VLAN on the same port is a bridge port; an AC without a VLAN, another
-// VLAN, a VLAN device on another port, or an AC of BD 0 does not.
-func TestL2CircuitsCreateWarnsBridgedVlanDevice(t *testing.T) {
+// The circuits a request created warn when the VLAN device of an AC's VLAN
+// on the same port is a bridge port; an AC without a VLAN, another VLAN, a
+// VLAN device on another port, or an AC of BD 0 does not. The links are
+// read once per request, and not for a request without an AC that could
+// warn. The warning tells the BUM modes apart: an xdp-mode BD floods to the
+// ACs' ports from XDP, and only the frames that fall back reach the bridge.
+func TestL2CircuitsCheckCreatedWarnsBridgedVlanDevice(t *testing.T) {
 	l1 := LinkID{Name: "eth1", Ifindex: 11, MAC: macA}
 	l2 := LinkID{Name: "eth2", Ifindex: 12, MAC: macB}
 	ports := map[portVLAN]bridgeVlanPort{{11, 100}: {name: "eth1.100", bridge: "br10"}}
 	links := map[uint32]LinkID{11: l1, 12: l2}
 
 	c, _, logs := observedCircuits(t, links, ports)
-	for _, ckt := range []L2Circuit{
-		circuitOn(l1, 0, 10, [bpf.ESILen]byte{}),
-		circuitOn(l1, 200, 10, [bpf.ESILen]byte{}),
-		circuitOn(l2, 100, 10, [bpf.ESILen]byte{}),
-		circuitOn(l1, 100, 0, [bpf.ESILen]byte{}),
-	} {
-		if err := c.Create(ckt); err != nil {
-			t.Fatal(err)
+	dumps := 0
+	c.bridgeVlanPorts = func() (map[portVLAN]bridgeVlanPort, error) {
+		dumps++
+		return ports, nil
+	}
+	create := func(ckts ...L2Circuit) {
+		t.Helper()
+		for _, ckt := range ckts {
+			if err := c.Create(ckt); err != nil {
+				t.Fatal(err)
+			}
 		}
+		c.CheckCreated(ckts)
 	}
-	if got := warningsWith(logs, vlanWarning); len(got) != 0 {
-		t.Fatalf("warned for %v", got)
+	create(circuitOn(l1, 0, 10, [bpf.ESILen]byte{}), circuitOn(l1, 100, 0, [bpf.ESILen]byte{}))
+	if dumps != 0 {
+		t.Fatalf("%d link dumps for ACs without a VLAN or a BD, want none", dumps)
 	}
-	if err := c.Create(circuitOn(l1, 100, 10, [bpf.ESILen]byte{})); err != nil {
-		t.Fatal(err)
+	create(circuitOn(l1, 200, 10, [bpf.ESILen]byte{}), circuitOn(l2, 100, 10, [bpf.ESILen]byte{}), circuitOn(l2, 300, 10, [bpf.ESILen]byte{}))
+	if got := warningsWith(logs, vlanWarning); len(got) != 0 || dumps != 1 {
+		t.Fatalf("warned for %v after %d link dumps, want none after one", got, dumps)
 	}
+	create(circuitOn(l1, 100, 10, [bpf.ESILen]byte{}))
 	got := warningsWith(logs, vlanWarning)
 	if len(got) != 1 {
 		t.Fatalf("warnings %v, want one", got)
@@ -114,28 +74,49 @@ func TestL2CircuitsCreateWarnsBridgedVlanDevice(t *testing.T) {
 	if f["interface"] != "eth1" || fmt.Sprint(f["vlan"]) != "100" || f["vlan_device"] != "eth1.100" || f["bridge"] != "br10" {
 		t.Errorf("fields %v", f)
 	}
+	if msg := got[0].Message; !strings.Contains(msg, "in tc BUM mode every BUM frame") ||
+		!strings.Contains(msg, "in xdp BUM mode the frames that fall back to the bridge") {
+		t.Errorf("warning %q does not tell the BUM modes apart", msg)
+	}
 }
 
 // At start every such setup in the maps is warned about once, including
-// ACs with no record in the state file.
+// ACs with no record in the state file: the VLAN device here, and the BD's
+// ports on segments by the data plane's check, which runs once. A create
+// leaves the segments to the data plane, which warns as it derives the BD.
 func TestL2CircuitsCheckSetupsAtStart(t *testing.T) {
 	l1 := LinkID{Name: "eth1", Ifindex: 11, MAC: macA}
 	ports := map[portVLAN]bridgeVlanPort{{11, 100}: {name: "eth1.100", bridge: "br10"}}
 	c, m, logs := observedCircuits(t, map[uint32]LinkID{11: l1}, ports)
-	for _, ckt := range []L2Circuit{circuitOn(l1, 100, 10, esi1), circuitOn(l1, 200, 10, esi2)} {
-		if err := m.CreateHeadendL2(ckt.Link.Ifindex, ckt.VLAN, ckt.Entry, ckt.ESI); err != nil {
-			t.Fatal(err)
-		}
+	if err := c.Create(circuitOn(l1, 200, 10, esi1)); err != nil {
+		t.Fatal(err)
+	}
+	if m.bdChecks != 0 || logs.Len() != 0 {
+		t.Fatalf("a create ran %d BD checks and logged %v", m.bdChecks, logs.All())
+	}
+	ckt := circuitOn(l1, 100, 10, esi2)
+	if err := m.CreateHeadendL2(ckt.Link.Ifindex, ckt.VLAN, ckt.Entry, ckt.ESI); err != nil {
+		t.Fatal(err)
 	}
 	c.CheckSetups()
-	if got := warningsWith(logs, mixedWarning); len(got) != 1 {
-		t.Errorf("segment warnings %v, want one", got)
+	if m.bdChecks != 1 {
+		t.Errorf("%d BD checks, want one", m.bdChecks)
 	}
 	if got := warningsWith(logs, vlanWarning); len(got) != 1 {
 		t.Errorf("VLAN device warnings %v, want one", got)
 	}
-	if n := logs.Len(); n != 2 {
-		t.Errorf("%d warnings, want 2", n)
+	if n := logs.Len(); n != 1 {
+		t.Errorf("%d warnings, want 1", n)
+	}
+
+	// A BD check that fails is logged and the VLAN check still runs.
+	m.failBdCheck = true
+	c.CheckSetups()
+	if got := warningsWith(logs, "bridge-domain segment check skipped"); len(got) != 1 {
+		t.Errorf("skip warnings %v, want one", got)
+	}
+	if got := warningsWith(logs, vlanWarning); len(got) != 2 {
+		t.Errorf("VLAN device warnings %v after a failed BD check, want a second one", got)
 	}
 }
 
@@ -175,5 +156,35 @@ func TestL2CircuitsCheckBridgeMembers(t *testing.T) {
 	f := got[0].ContextMap()
 	if f["interface"] != "eth1" || fmt.Sprint(f["vlan"]) != "100" || f["vlan_device"] != "eth1.100" || f["bridge"] != "br10" {
 		t.Errorf("fields %v", f)
+	}
+}
+
+// A link dump the kernel interrupts is read again, up to linkDumpAttempts
+// times; another error is not.
+func TestBridgeVlanPortsRetriesInterruptedDump(t *testing.T) {
+	br := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Index: 5, Name: "br10"}}
+	vlan := &netlink.Vlan{LinkAttrs: netlink.LinkAttrs{Index: 6, Name: "eth1.100", ParentIndex: 11, MasterIndex: 5}, VlanId: 100}
+	dumpFailing := func(failures int, err error) (func() ([]netlink.Link, error), *int) {
+		calls := 0
+		return func() ([]netlink.Link, error) {
+			calls++
+			if calls <= failures {
+				return nil, err
+			}
+			return []netlink.Link{br, vlan}, nil
+		}, &calls
+	}
+	list, calls := dumpFailing(linkDumpAttempts-1, netlink.ErrDumpInterrupted)
+	ports, err := bridgeVlanPortsOf(list)
+	if err != nil || *calls != linkDumpAttempts || ports[portVLAN{11, 100}] != (bridgeVlanPort{name: "eth1.100", bridge: "br10"}) {
+		t.Fatalf("after %d interrupted dumps: %v, %v after %d calls", linkDumpAttempts-1, ports, err, *calls)
+	}
+	list, calls = dumpFailing(linkDumpAttempts, netlink.ErrDumpInterrupted)
+	if _, err := bridgeVlanPortsOf(list); !errors.Is(err, netlink.ErrDumpInterrupted) || *calls != linkDumpAttempts {
+		t.Fatalf("every dump interrupted: %v after %d calls, want the error after %d", err, *calls, linkDumpAttempts)
+	}
+	list, calls = dumpFailing(1, errors.New("injected"))
+	if _, err := bridgeVlanPortsOf(list); err == nil || *calls != 1 {
+		t.Fatalf("another error: %v after %d calls, want it after one", err, *calls)
 	}
 }
