@@ -82,8 +82,8 @@ func (p *Plugin) add(args *skel.CmdArgs, op *opRecorder) (*current.Result, error
 	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
 	ctx := withHeldLock(context.Background(), lock)
-	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
 	daemon := p.Daemon(conf.Server)
+	defer func() { op.swept(p.sweepOrphans(ctx, store, daemon, args.ContainerID, args.IfName)) }()
 	u := undoFor(Attachment{}, conf, args, false)
 
 	if err := p.undoPrevious(ctx, daemon, store, conf, args); err != nil {
@@ -465,7 +465,8 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	defer store.releaseAttachment(lock, args.ContainerID, args.IfName)
 	op.lockHeld()
 	ctx := withHeldLock(context.Background(), lock)
-	defer func() { op.swept(p.sweepOrphans(ctx, store, args.ContainerID, args.IfName)) }()
+	daemon := p.Daemon(conf.Server)
+	defer func() { op.swept(p.sweepOrphans(ctx, store, daemon, args.ContainerID, args.IfName)) }()
 	a, ok, _, err := readRecord(store, args, conf)
 	if err != nil {
 		return err
@@ -478,7 +479,7 @@ func (p *Plugin) del(args *skel.CmdArgs, op *opRecorder) error {
 	if !ok {
 		undoIt = p.teardownUnrecorded
 	}
-	withoutDaemon, err := undoIt(ctx, p.Daemon(conf.Server), store, a, u)
+	withoutDaemon, err := undoIt(ctx, daemon, store, a, u)
 	if withoutDaemon {
 		op.withoutDaemon()
 	}
