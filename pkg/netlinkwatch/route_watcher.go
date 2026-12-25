@@ -1136,9 +1136,12 @@ func (w *RouteWatcher) deliverRoute(table uint32, gen uint64, protos map[int]str
 	if !ok {
 		return false
 	}
-	if links, back := w.heldBack(r); back {
-		w.noteHeld(table, gen, links)
-		return false
+	if downLinks(r) != nil {
+		since := w.carrierSeq()
+		if links, back := w.heldBack(r); back {
+			w.noteHeld(table, gen, links, since)
+			return false
+		}
 	}
 	w.sendRouteAs(table, gen, prefix, true, routeOifs(r))
 	return true

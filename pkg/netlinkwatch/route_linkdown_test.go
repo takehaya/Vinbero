@@ -425,3 +425,62 @@ func TestALinkResubscriptionKeepsARecentLossOfCarrier(t *testing.T) {
 		t.Error("an old loss of carrier was kept")
 	}
 }
+
+// A loss of carrier after the last event said the link had carrier waits the
+// settle delay anew, even when a time is left from marks read stale or kept
+// over a resubscription; a route event held back just before carrier came
+// back reads its table again; and a listing that adds keeps a noted link
+// still without carrier, whose route a dump may have skipped.
+func TestTheHoldsOfALinkFollowItsLastEvent(t *testing.T) {
+	marked := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)
+	marked.Flags = unix.RTNH_F_LINKDOWN
+	newWatcher := func(t *testing.T) *RouteWatcher {
+		w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+		w.settleDelay = time.Second
+		if err := w.RegisterTable(100, []string{"static"}); err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	t.Run("stale marks", func(t *testing.T) {
+		w := newWatcher(t)
+		w.onLinkUpdate(carrierEvent(10, true))
+		if _, held := w.heldBack(&marked); held {
+			t.Fatal("marks read after carrier came back held the route back")
+		}
+		w.carrierLost[10] = time.Now().Add(-time.Hour) // the marks were stale
+		w.onLinkUpdate(carrierEvent(10, false))
+		if _, held := w.heldBack(&marked); held {
+			t.Error("a new loss of carrier was held back at once")
+		}
+	})
+	t.Run("resubscription", func(t *testing.T) {
+		w := newWatcher(t)
+		w.carrierLost = map[int]time.Time{10: time.Now()}
+		w.kickHeldAll()
+		w.carrierLost[10] = time.Now().Add(-time.Hour) // carrier came back unseen
+		w.onLinkUpdate(carrierEvent(10, false))
+		if _, held := w.heldBack(&marked); held {
+			t.Error("a loss of carrier after a resubscription was held back at once")
+		}
+	})
+	t.Run("event", func(t *testing.T) {
+		w := newWatcher(t)
+		since := w.carrierSeq()
+		w.onLinkUpdate(carrierEvent(10, true))
+		w.takePending()
+		w.noteHeld(100, w.regGen[100], []int{10}, since)
+		if _, ok := w.takePending().up[100]; !ok {
+			t.Error("a route held back just before carrier came back does not read its table again")
+		}
+	})
+	t.Run("skipped", func(t *testing.T) {
+		w := newWatcher(t)
+		w.held.add(10, 100)
+		w.carrierLost = map[int]time.Time{10: time.Now().Add(-time.Hour)}
+		w.noteListedHeld(100, tableReg{gen: w.regGen[100], family: unix.AF_UNSPEC, mode: syncAddMissing}, map[int]struct{}{}, w.carrierSeq())
+		if _, noted := w.held.byLink[10][100]; !noted {
+			t.Error("a listing forgot a link still without carrier")
+		}
+	})
+}

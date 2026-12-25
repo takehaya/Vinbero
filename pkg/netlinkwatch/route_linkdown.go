@@ -101,22 +101,30 @@ func (w *RouteWatcher) heldBack(r *netlink.Route) ([]int, bool) {
 
 // noteHeld records under the table's registration gen that table holds a
 // route held back through each of links, so carrier coming back on one of
-// them has the table read again.
-func (w *RouteWatcher) noteHeld(table uint32, gen uint64, links []int) {
+// them has the table read again; carrier that came back on one after the
+// count since was taken, before heldBack, has it read at once.
+func (w *RouteWatcher) noteHeld(table uint32, gen uint64, links []int, since uint64) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	if w.regGen[table] != gen {
+		w.mu.Unlock()
 		return
 	}
+	set := make(map[int]struct{}, len(links))
 	for _, l := range links {
 		w.held.add(l, table)
+		set[l] = struct{}{}
+	}
+	w.mu.Unlock()
+	if w.carrierBackSince(set, since) {
+		w.kickAddBack(map[uint32]struct{}{table: {}})
 	}
 }
 
 // noteListedHeld records the links of the routes a listing of table under r
 // held back (held). A listing of both families read every route of the
 // table: one that adds forgets the links of table it found no held route
-// through, and one that does not (a prune or a recheck) has the table read
+// through, except those still without carrier, as a dump of a table that
+// changes can skip a route; one that does not (a prune or a recheck) has the table read
 // again with its adds instead, since carrier came back on such a link
 // without the watcher seeing it. Carrier coming back on a link of held
 // after the listing took since has the table read again too. The walk
@@ -124,6 +132,7 @@ func (w *RouteWatcher) noteHeld(table uint32, gen uint64, links []int) {
 func (w *RouteWatcher) noteListedHeld(table uint32, r tableReg, held map[int]struct{}, since uint64) {
 	adds := r.mode == syncAddMissing || r.mode == syncAddAll
 	readAgain := false
+	down := w.linksWithoutCarrier()
 	w.mu.Lock()
 	if w.regGen[table] != r.gen {
 		w.mu.Unlock()
@@ -138,7 +147,9 @@ func (w *RouteWatcher) noteListedHeld(table uint32, r tableReg, held map[int]str
 				readAgain = true
 				continue
 			}
-			w.held.remove(l, table)
+			if _, isDown := down[l]; !isDown {
+				w.held.remove(l, table)
+			}
 		}
 	}
 	for l := range held {
@@ -148,6 +159,18 @@ func (w *RouteWatcher) noteListedHeld(table uint32, r tableReg, held map[int]str
 	if readAgain || w.carrierBackSince(held, since) {
 		w.kickAddBack(map[uint32]struct{}{table: {}})
 	}
+}
+
+// linksWithoutCarrier returns the links whose last event said they lost
+// carrier (carrierLost).
+func (w *RouteWatcher) linksWithoutCarrier() map[int]struct{} {
+	w.pendingMu.Lock()
+	defer w.pendingMu.Unlock()
+	down := make(map[int]struct{}, len(w.carrierLost))
+	for l := range w.carrierLost {
+		down[l] = struct{}{}
+	}
+	return down
 }
 
 // carrierSeq returns the count of the carrier events that may have cleared
@@ -234,19 +257,23 @@ func (h *heldIndex) dropLink(link int) {
 }
 
 // noteCarrierLost records when ifindex was first seen without carrier (or
-// down) since it last had carrier. Nothing is recorded when there is no
-// settle delay, which would hold nothing.
+// down) since it last had carrier. A time recorded while the last event
+// said it had carrier (by heldBack from stale marks, or kept over a
+// resubscription by kickHeldAll) is replaced, so it does not cut the settle
+// delay of this loss short. Nothing is recorded when there is no settle
+// delay, which would hold nothing.
 func (w *RouteWatcher) noteCarrierLost(ifindex int) {
 	if ifindex <= 0 {
 		return
 	}
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
+	_, wasUp := w.carrierUpAt[ifindex]
 	delete(w.carrierUpAt, ifindex)
 	if w.settleDelay <= 0 {
 		return
 	}
-	if _, ok := w.carrierLost[ifindex]; ok {
+	if _, ok := w.carrierLost[ifindex]; ok && !wasUp {
 		return
 	}
 	if w.carrierLost == nil {
@@ -288,7 +315,9 @@ func (w *RouteWatcher) kickHeldThrough(ifindex int) {
 // carrier coming back on any link, and links that were deleted. A link that
 // lost carrier more than a settle delay ago is forgotten, which holds its
 // routes back as before; one that lost it more recently keeps its time, so
-// the prune of the new subscription does not withdraw a short flap.
+// the prune of the new subscription does not withdraw a short flap, and the
+// next loss of carrier on it replaces that time, as carrier may have come
+// back meanwhile.
 func (w *RouteWatcher) kickHeldAll() {
 	w.pendingMu.Lock()
 	for l, lost := range w.carrierLost {
@@ -298,6 +327,12 @@ func (w *RouteWatcher) kickHeldAll() {
 	}
 	w.carrierUpSeq++
 	w.carrierUpAll, w.carrierUpAt = w.carrierUpSeq, nil
+	for l := range w.carrierLost {
+		if w.carrierUpAt == nil {
+			w.carrierUpAt = make(map[int]uint64)
+		}
+		w.carrierUpAt[l] = w.carrierUpSeq
+	}
 	w.pendingMu.Unlock()
 	tables := map[uint32]struct{}{}
 	w.mu.RLock()
