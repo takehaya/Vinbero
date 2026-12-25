@@ -1146,15 +1146,14 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 
 	err = m.handOver(ctx, reg, p, old, preserveInput)
 	windowEnded = true
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrStoppedBeforeTakeover) {
 		return err
 	}
-	m.exposeCommittedClaims(previousClaims, reg.Behaviors, wasInactive)
-
-	if (m.claims != nil && len(reg.Behaviors) > 0) || (policy != nil && policy.hasDelegation()) {
-		if r, ok := m.source.(BuiltinRetractor); ok {
-			r.RetractClaimedFromBuiltins()
-		}
+	// A plugin stopped before it took over still holds what it was
+	// granted, as a dead holder does.
+	m.commitClaims(reg, policy, previousClaims, wasInactive)
+	if err != nil {
+		return err
 	}
 
 	if m.snapshots != nil {
@@ -1179,6 +1178,17 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		zap.Int("behaviors", len(reg.Behaviors)),
 		zap.Strings("capabilities", reg.Capabilities.Names()))
 	return nil
+}
+
+// commitClaims makes a registration's claims the ones in force and keeps
+// the built-in appliers off what it claims or has delegated.
+func (m *Manager) commitClaims(reg Registration, policy *inputPolicy, previousClaims []uint16, wasInactive bool) {
+	m.exposeCommittedClaims(previousClaims, reg.Behaviors, wasInactive)
+	if (m.claims != nil && len(reg.Behaviors) > 0) || (policy != nil && policy.hasDelegation()) {
+		if r, ok := m.source.(BuiltinRetractor); ok {
+			r.RetractClaimedFromBuiltins()
+		}
+	}
 }
 
 // takeOverOwnerState decides what a new generation does with the state
