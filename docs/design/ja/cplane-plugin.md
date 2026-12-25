@@ -716,9 +716,10 @@ source を挙げる group を残す削除の途中でこの障害が起きたと
 上限を超えたままの plugin は、5 分ごとに 1 回 replay を受けます。replay 1 回では、
 host が rib からその plugin の family の経路を読んで event にし (10,000 経路なら
 10,000 個)、input policy で照合し、`max_paths` 個までの path を plugin に渡します。
-上限を超える path を含む batch は plugin に渡さずに失敗させます。失敗した後は、
-後続の batch ごとに出力の削除をやり直します (削除するものは残っていません)。replay を待つ間は
-`delivery_idle` が false です。
+上限を超える path を含む batch は plugin に渡さずに失敗させます。出力の削除は
+失敗した入力につき 1 回です。また失敗する後続の batch と、次の replay までの live の event
+では削除をやり直さず、replay がまた失敗したときにもう 1 回削除します。失敗した削除は
+成功するまでやり直します。replay を待つ間は `delivery_idle` が false です。
 
 host は原因を障害ごとに 1 回 warning として log に出します。同じ原因で replay が
 また失敗しても出しません。replay で入力が戻ると info を 1 回出します。plugin の

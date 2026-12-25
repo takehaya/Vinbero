@@ -739,9 +739,10 @@ well.
 A plugin that stays over its limit gets one replay every 5 minutes. In one replay the host reads
 the routes of the plugin's families from the rib and makes them events (10,000 events for 10,000
 routes), matches them against the input policy and hands up to `max_paths` paths to the plugin.
-A batch that contains a path over the limit fails without reaching the plugin. After the failure,
-each later batch runs the output deletion again (nothing is left to delete). While the replay waits,
-`delivery_idle` is false.
+A batch that contains a path over the limit fails without reaching the plugin. The output deletion
+runs once for the failure: the later batches that fail again, and the live events until the next
+replay, delete nothing more, and a replay that fails again runs it once more. A deletion that failed
+is retried until it succeeds. While the replay waits, `delivery_idle` is false.
 
 The host logs the cause as a warning once per fault, and not again when a replay fails again for
 the same cause. When a replay brings the input back, it logs info once. The input fault in the
