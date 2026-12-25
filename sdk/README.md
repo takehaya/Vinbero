@@ -269,6 +269,21 @@ error for a type with padding before a field.
   `pkg/bpf/plugin_slot_bench_test.go`
 - `examples/plugin-h-encaps/` - SRv6 H.Encaps of IPv4 written as a
   headend_v4 plugin; compared with the built-in H.Encaps by the same test
+- `examples/plugin-counter-l2/` - per-BD packet counter in a `headend_l2`
+  slot, handing off to built-in H.Encaps.L2
+- `examples/plugin-custom-sh/` - TX-side EVPN split-horizon filter in a
+  `headend_l2` slot using `<vinbero/headend_l2_helpers.h>`
+- `examples/plugin-custom-behavior/` - data-plane half of an
+  operator-defined endpoint behavior paired with `examples/cplane-custom-behavior/`,
+  handing off to built-in End.DT4 through a VRF grant
+- `examples/plugin-custom-cdplane-behavior/` - outer IPv6 source-prefix
+  endpoint policy in BTF aux paired with `examples/cplane-custom-cdplane-behavior/`,
+  handing off to built-in End.DT4
+- `examples/plugin-opaque-session/` - 32-bit SID argument check against
+  session parameters in raw aux paired with `examples/cplane-opaque-session/`,
+  handing off to built-in End.DT4
+- `examples/plugin-counter-evil/` and `examples/plugin-slot-evil/` -
+  negative validator fixtures checked by `make sdk-test-negative`
 
 ## Observability
 
@@ -278,7 +293,7 @@ error for a type with padding before a field.
   vinbero plugin list --type endpoint  # filter by PROG_ARRAY
   vinbero plugin list -v               # expand owned / shared RO / shared RW maps
   ```
-- Per-action global counters (RX / PASS / DROP / REDIRECT / ABORTED):
+- Global XDP and TC counters (the five per-action totals RX / PASS / DROP / REDIRECT / ABORTED, followed by split-horizon, BUM, decap, hand-over and drop-reason counters):
   ```
   vinbero stats show
   ```

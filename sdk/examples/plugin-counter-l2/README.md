@@ -1,6 +1,6 @@
 # plugin-counter-l2
 
-A minimal L2 headend plugin for Vinbero SDK v3 and later.
+A minimal L2 headend plugin. The `headend_l2` slot was added in Vinbero SDK v3; build the plugin against the current headers (v5 or later, `VINBERO_SDK_VERSION` 6), because older headers declare shared maps with superseded key and value sizes that registration refuses.
 It is registered in one of the `headend_l2_progs` plugin slots, 16-31, which by convention is slot 16.
 The dispatcher calls it right after BD forwarding decides to encapsulate towards a remote peer whose mode is this slot.
 

@@ -235,7 +235,13 @@ member の前に padding がある型には、`Get` がエラーを返します�
 - `examples/plugin-end/` は、SRv6 End を endpoint の plugin として書き、パケットの書き換えを subprogram で行う例です。
   `pkg/bpf/plugin_slot_bench_test.go` が built-in の End と比べます。
 - `examples/plugin-h-encaps/` は、IPv4 の SRv6 H.Encaps を headend_v4 の plugin として書いた例です。
-  同じテストが built-in の H.Encaps と比べます。
+  同じテストが組み込みの H.Encaps と比べます。
+- `examples/plugin-counter-l2/` は、`headend_l2` の slot で BD ごとにフレームを数え、組み込みの H.Encaps.L2 に渡す例です。
+- `examples/plugin-custom-sh/` は、`<vinbero/headend_l2_helpers.h>` を使って `headend_l2` の slot で送信側の EVPN split horizon を行う例です。
+- `examples/plugin-custom-behavior/` は、`examples/cplane-custom-behavior/` と対になる独自 endpoint behavior の data plane 側で、VRF grant を通じて組み込みの End.DT4 に渡します。
+- `examples/plugin-custom-cdplane-behavior/` は、`examples/cplane-custom-cdplane-behavior/` と対になり、BTF aux の外側 IPv6 送信元 prefix の条件を通ったパケットを組み込みの End.DT4 に渡す例です。
+- `examples/plugin-opaque-session/` は、`examples/cplane-opaque-session/` と対になり、raw aux の session 引数と一致する 32 bit の SID 引数を持つパケットを組み込みの End.DT4 に渡す例です。
+- `examples/plugin-counter-evil/` と `examples/plugin-slot-evil/` は、`make sdk-test-negative` が検証する負の例です。
 
 ## 観測
 
@@ -245,7 +251,7 @@ member の前に padding がある型には、`Get` がエラーを返します�
   vinbero plugin list --type endpoint  # PROG_ARRAY で絞り込む
   vinbero plugin list -v               # owned / shared RO / shared RW の map を展開する
   ```
-- action ごとの全体のカウンタ (RX / PASS / DROP / REDIRECT / ABORTED) を表示します。
+- 全体の XDP / TC カウンタ (先頭 5 件の action ごとの合計 RX / PASS / DROP / REDIRECT / ABORTED と、split horizon、BUM、decap、hand-over、drop 理由ごとのカウンタ) を表示します。
   ```
   vinbero stats show
   ```

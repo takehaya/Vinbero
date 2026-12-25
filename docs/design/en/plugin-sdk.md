@@ -515,6 +515,30 @@ vinbero -s http://127.0.0.1:8080 \
 
 Registrations are recorded in `xdp-plugins/` in the same directory as the state file, and the daemon loads the same ELF into the same slot again every time it starts. Unregistering removes the record too ([persistence.md](persistence.md#plugin-registration)).
 
+### Replacing a registered plugin
+
+Registering into an occupied slot replaces the program in place (`BPF_ANY`) with no `plugin unregister` step:
+
+1. Validate the new ELF locally with `vinbero plugin validate --prog plugin.o --program <name> --type <kind>`.
+2. Run `vinbero plugin register` with the same `--type` and `--index`.
+3. Confirm the active program and maps with `vinbero plugin list -v`.
+
+SIDs, headend entries, BD peers and standalone aux indices owned by the slot stay in place across the replacement. Maps owned by the plugin ELF are created fresh, so owned counters and tables restart empty. The `xdp-plugins/` record is replaced atomically and restored to the previous record if loading fails.
+
+### Empty slots
+
+A plugin slot is empty before a plugin is registered in it, after `plugin unregister`, or when startup fails to reload a recorded plugin (logged as `could not load a recorded XDP plugin again; its slot stays empty`, `an XDP plugin record could not be read; its slot stays empty` or `an XDP plugin registration did not complete before the daemon stopped; its slot stays empty until it is registered again`). When BGP auto-advertise is enabled, `plugin unregister` on an `endpoint` slot reconciles and withdraws exported routes for VRFs whose claimed SIDs dispatch to that slot before removing the program.
+
+Packets that match an entry pointing at an empty slot are handled as follows:
+
+| Entry / dispatch | Fate when the slot is empty |
+|---|---|
+| `endpoint` SID (from ingress, SRH or no-SRH) | Dropped (`SLOT_EMPTY_DROP`) when the kernel would forward the packet as it arrived; otherwise continues past the SID stage (a covering global-VRF headend entry may encapsulate it, else `XDP_PASS` to the kernel) |
+| `endpoint` SID (re-dispatched from an earlier local SID) | Dropped (`LOCAL_HANDOFF_DROP`) |
+| `headend_v4` / `headend_v6` (global VRF) | Dropped (`SLOT_EMPTY_DROP`) when the kernel would forward it unencapsulated; otherwise `XDP_PASS` to the kernel |
+| `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` to the kernel, which routes it in the tenant's VRF; symmetric-IRB packets are dropped (`PKT_PARSE_DROP`) |
+| `headend_l2` (known unicast to a BD peer whose mode is the slot) | Dropped (`PKT_PARSE_DROP`); BUM copies to that peer still use built-in H.Encaps.L2 |
+
 ### Listing registered plugins (`plugin list`)
 
 ```bash
@@ -540,18 +564,20 @@ endpoint  32    plugin_counter  plugin_counter_aux  2026-04-23T10:15:00Z
 
 For packet capture and debugging, the external tool [xdp-ninja](https://github.com/takehaya/xdp-ninja) is recommended.
 
-### `stats_map` (vinbero-wide per-action totals)
+### `stats_map` (vinbero-wide global counters)
 
-With `enable_stats: true` in `vinbero.yml`, per-action stats (`RX_PACKETS` / `PASS` / `DROP` / `REDIRECT` / `ABORTED`) accumulate in `stats_map`. View them with `vinbero stats show`:
+With `enable_stats: true` in `vinbero.yml`, `vinbero stats show` prints all counters in `stats_map`: the first five are the per-action totals (`RX_PACKETS` / `PASS` / `DROP` / `REDIRECT` / `ABORTED`), followed by vinbero's other global XDP and TC counters (split horizon, BUM, decapsulation, adjacency, hand-over and drop reasons):
 
 ```bash
 vinbero stats show
-# COUNTER     PACKETS  BYTES
-# RX_PACKETS  ...
-# PASS        ...
-# DROP        ...
-# REDIRECT    ...
-# ABORTED     ...
+# COUNTER            PACKETS  BYTES
+# RX_PACKETS         ...
+# PASS               ...
+# DROP               ...
+# REDIRECT           ...
+# ABORTED            ...
+# SPLIT_HORIZON_TX   ...
+# ...
 ```
 
 These are per-action totals over every packet that passed the XDP entry, not the number of calls per plugin. Background IPv6 packets such as NDP, RA and MLD are added to the same counters. A packet that a plugin sends on with `XDP_PASS` or another action is counted here too; the plugin ELF's `enable_stats` is also rewritten at load time.
@@ -598,3 +624,9 @@ Since Phase 1c, the `PluginList` RPC returns the names of the owned maps declare
 - `sdk/examples/simple-acl/`: an IPv6 source address deny-list (hash map). Shows the `CALL_WITH_CONST_L3` helper macro. `pkg/bpf/plugin_slot_forward_test.go` checks that it hands what it allows to the built-in End
 - `sdk/examples/plugin-end/`: SRv6 End written as an endpoint plugin, an example of putting the packet rewrite in a subprogram. `pkg/bpf/plugin_slot_bench_test.go` compares its output with the built-in End and times it, and `pkg/bpf/plugin_slot_forward_test.go` checks what it hands the kernel when the FIB resolves
 - `sdk/examples/plugin-h-encaps/`: IPv4 H.Encaps written as a headend_v4 plugin. The same two tests compare it with the built-in H.Encaps
+- `sdk/examples/plugin-counter-l2/`: per-BD packet counter in a `headend_l2` slot, handing off to built-in H.Encaps.L2
+- `sdk/examples/plugin-custom-sh/`: TX-side EVPN split-horizon filter in a `headend_l2` slot using `<vinbero/headend_l2_helpers.h>`
+- `sdk/examples/plugin-custom-behavior/`: data-plane half of an operator-defined SRv6 endpoint behavior paired with `sdk/examples/cplane-custom-behavior/`, handing off to built-in End.DT4 through a VRF grant
+- `sdk/examples/plugin-custom-cdplane-behavior/`: outer IPv6 source-prefix endpoint policy in BTF aux paired with `sdk/examples/cplane-custom-cdplane-behavior/`, handing off to built-in End.DT4
+- `sdk/examples/plugin-opaque-session/`: 32-bit SID argument check against negotiated session parameters in raw aux paired with `sdk/examples/cplane-opaque-session/`, handing off to built-in End.DT4
+- `sdk/examples/plugin-counter-evil/` and `sdk/examples/plugin-slot-evil/`: negative validator fixtures checked by `make sdk-test-negative`

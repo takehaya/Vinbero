@@ -515,6 +515,30 @@ vinbero -s http://127.0.0.1:8080 \
 
 登録は state file と同じ directory の `xdp-plugins/` に記録し、daemon は起動のたびに同じ ELF を同じ slot に load し直します。解除すると記録も消えます ([persistence.md](persistence.md#plugin-登録))。
 
+### 登録済み plugin の差し替え
+
+すでに登録されている slot に登録すると、`plugin unregister` を挟まずにその場で program が差し替わります (`BPF_ANY`)。
+
+1. 新しい ELF を `vinbero plugin validate --prog plugin.o --program <name> --type <kind>` で検証する。
+2. 同じ `--type` と `--index` で `vinbero plugin register` を実行する。
+3. `vinbero plugin list -v` で稼働中の program と map を確かめる。
+
+その slot を指す SID、headend entry、BD peer と、slot が所有する独立 aux の index はそのまま残ります。plugin の ELF が所有する map は新しく作られるので、独自カウンタや table は空から始まります。`xdp-plugins/` の記録は原子的に置き換わり、load に失敗したときは前の記録に戻ります。
+
+### 空の slot に向かうパケット
+
+plugin を登録する前、`plugin unregister` の後、または起動時に記録からの再 load に失敗したときは、plugin の slot は空になります。再 load に失敗すると、`could not load a recorded XDP plugin again; its slot stays empty`、`an XDP plugin record could not be read; its slot stays empty`、または `an XDP plugin registration did not complete before the daemon stopped; its slot stays empty until it is registered again` がログに出ます。BGP の auto-advertise が有効な場合、`endpoint` の slot への `plugin unregister` は program 削除の前に、その slot に向かう claimed SID を持つ VRF の広告経路を撤回します。
+
+空の slot を指す entry に一致したパケットの扱いは次のとおりです。
+
+| entry / dispatch | slot が空のときの扱い |
+|---|---|
+| `endpoint` の SID (入口からの dispatch、SRH の有無を問わない) | 到着したままのパケットを kernel が転送する場合は drop (`SLOT_EMPTY_DROP`)。それ以外は続く global VRF の headend 判定に進み、一致すれば encap、無ければ `XDP_PASS` で kernel へ渡す |
+| `endpoint` の SID (前の local SID からの再 dispatch) | drop (`LOCAL_HANDOFF_DROP`) |
+| `headend_v4` / `headend_v6` (global VRF) | encap 無しのパケットを kernel が転送する場合は drop (`SLOT_EMPTY_DROP`)。それ以外は `XDP_PASS` で kernel へ |
+| `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` で kernel へ渡し、tenant の VRF で経路を引く。symmetric IRB のパケットは drop (`PKT_PARSE_DROP`) |
+| `headend_l2` (mode がその slot の BD peer への既知 unicast) | drop (`PKT_PARSE_DROP`)。同じ peer への BUM の複製は組み込みの H.Encaps.L2 で送られる |
+
 ### 登録済み plugin の一覧 (`plugin list`)
 
 ```bash
@@ -540,18 +564,20 @@ endpoint  32    plugin_counter  plugin_counter_aux  2026-04-23T10:15:00Z
 
 パケットキャプチャやデバッグには外部ツール [xdp-ninja](https://github.com/takehaya/xdp-ninja) を推奨します。
 
-### `stats_map` (vinbero 全体の per-action 集計)
+### `stats_map` (vinbero 全体のカウンタ)
 
-`vinbero.yml` で `enable_stats: true` にすると `stats_map` に per-action 統計 (`RX_PACKETS` / `PASS` / `DROP` / `REDIRECT` / `ABORTED`) が蓄積されます。`vinbero stats show` で参照:
+`vinbero.yml` で `enable_stats: true` にすると、`vinbero stats show` は `stats_map` の全カウンタを表示します。先頭 5 件は action ごとの合計 (`RX_PACKETS` / `PASS` / `DROP` / `REDIRECT` / `ABORTED`) で、続けて split horizon、BUM、decapsulation、adjacency、hand-over、drop 理由ごとの全体カウンタが並びます。
 
 ```bash
 vinbero stats show
-# COUNTER     PACKETS  BYTES
-# RX_PACKETS  ...
-# PASS        ...
-# DROP        ...
-# REDIRECT    ...
-# ABORTED     ...
+# COUNTER            PACKETS  BYTES
+# RX_PACKETS         ...
+# PASS               ...
+# DROP               ...
+# REDIRECT           ...
+# ABORTED            ...
+# SPLIT_HORIZON_TX   ...
+# ...
 ```
 
 これは「XDP 入口を抜けた全パケットの per-action 合計」で、**plugin ごとの呼び出し回数ではありません**。NDP / RA / MLD 等の背景 IPv6 パケットも同じ counter に加算されます。plugin 経由で `XDP_PASS` 等した場合もここに乗ります (plugin ELF の `enable_stats` もロード時に書き換えられます)。
@@ -597,4 +623,10 @@ Phase 1c で `PluginList` RPC が plugin ELF 内で宣言された owned map 名
 - `sdk/examples/plugin-acl-prefix/` : 外側 IPv6 src の prefix マッチ ACL。`vinbero_ipv6_prefix_t` を aux で渡し、同一 plugin slot を複数 SID で使い分ける E2E デモ
 - `sdk/examples/simple-acl/` : IPv6 ソースアドレス deny-list (hash map)。`CALL_WITH_CONST_L3` のヘルパーマクロ使用例。通すパケットを builtin の End に渡すことを `pkg/bpf/plugin_slot_forward_test.go` が確かめます
 - `sdk/examples/plugin-end/` : SRv6 End を endpoint plugin として書いたもの。パケットの書き換えを subprogram に置く例。`pkg/bpf/plugin_slot_bench_test.go` が builtin の End と出力を比べ、時間を測ります。FIB が解決するときにカーネルへ渡すパケットは `pkg/bpf/plugin_slot_forward_test.go` が確かめます
-- `sdk/examples/plugin-h-encaps/` : IPv4 の H.Encaps を headend_v4 plugin として書いたもの。同じ 2 つの test が builtin の H.Encaps と比べます
+- `sdk/examples/plugin-h-encaps/` : IPv4 の H.Encaps を headend_v4 plugin として書いたもの。同じ 2 つの test が組み込みの H.Encaps と比べます
+- `sdk/examples/plugin-counter-l2/` : `headend_l2` の slot で BD ごとにフレームを数え、組み込みの H.Encaps.L2 に渡す例
+- `sdk/examples/plugin-custom-sh/` : `<vinbero/headend_l2_helpers.h>` を使い、`headend_l2` の slot で送信側の EVPN split horizon を行う例
+- `sdk/examples/plugin-custom-behavior/` : `sdk/examples/cplane-custom-behavior/` と対になる独自 SRv6 endpoint behavior の data plane 側で、VRF grant を通じて組み込みの End.DT4 に渡す例
+- `sdk/examples/plugin-custom-cdplane-behavior/` : `sdk/examples/cplane-custom-cdplane-behavior/` と対になり、BTF aux の外側 IPv6 送信元 prefix の条件を通ったパケットを組み込みの End.DT4 に渡す例
+- `sdk/examples/plugin-opaque-session/` : `sdk/examples/cplane-opaque-session/` と対になり、raw aux の session 引数と一致する 32 bit の SID 引数を持つパケットを組み込みの End.DT4 に渡す例
+- `sdk/examples/plugin-counter-evil/`、`sdk/examples/plugin-slot-evil/` : `make sdk-test-negative` が検証する負の例
