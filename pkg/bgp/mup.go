@@ -33,6 +33,15 @@ func (t MUPRouteType) String() string {
 }
 
 // MUPRoute is a decoded BGP MUP NLRI (SAFI 85, 3GPP-5G).
+//
+// SegmentID2 and SegmentID4 hold the six octets of the Direct Segment
+// Identifier of the BGP MUP Extended Community (draft-ietf-bess-mup-safi-01
+// §3.2), split after the second octet, and SegmentIDType its sub-type, which
+// gives the format: MUPSegmentID2OctetAS (SegmentID2 is the AS and SegmentID4
+// the local administrator), MUPSegmentIDIPv4Address or MUPSegmentID4OctetAS
+// (a 4-octet global and a 2-octet local administrator). All three are zero
+// when the route carries none. A route Vinbero advertises carries the 2-octet
+// AS form only.
 type MUPRoute struct {
 	Type             MUPRouteType
 	RD               string
@@ -47,11 +56,20 @@ type MUPRoute struct {
 	Source           string
 	SegmentID2       uint16
 	SegmentID4       uint32
+	SegmentIDType    uint8
 	SRv6SID          string
 	NextHop          string
 	SIDStructure     SIDStructure
 	EndpointBehavior uint16
 }
+
+// The Direct Segment Identifier sub-types of the BGP MUP Extended Community
+// (draft-ietf-bess-mup-safi-01 §3.2), MUPRoute.SegmentIDType.
+const (
+	MUPSegmentID2OctetAS    uint8 = 0x00
+	MUPSegmentIDIPv4Address uint8 = 0x01
+	MUPSegmentID4OctetAS    uint8 = 0x02
+)
 
 // Family returns the address family (FamilyMUPIPv4 / FamilyMUPIPv6) the
 // route belongs to, derived from its mobile-user-plane address field.
