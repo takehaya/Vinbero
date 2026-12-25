@@ -194,7 +194,9 @@ func (a *Applier) sweepPendingMUPUplinks(recovery *mupStartupRecovery) map[mupGa
 		} else {
 			err = a.mupUplink.DeleteMupUplinkV6Owned(k.instance, k.endpoint.String(), k.teid, k.bits, k.owner)
 		}
-		if err != nil {
+		// An entry another owner holds is no remnant of ours any more, and
+		// removing it again cannot succeed (as in sweepRetainedMUPLocked).
+		if err != nil && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
 			a.logger.Error("MUP startup cleanup; retaining gate", zap.Error(err))
 			// The remnant forwards through the gate of its own instance's VRF.
 			dp := a.mupT2STDataPlane(k.endpoint, k.endpoint.String())
