@@ -1736,8 +1736,8 @@ under an input policy: as after a trap (above), the outputs that name no sources
 all outputs, are deleted until the restart's replay publishes. The budget counts only the wait
 for applyMu: a reconcile that waits on another lock inside it, such as the headend writer the
 built-in appliers share, still counts that wait. A commit whose budget had ended by the time
-applyMu was free (its time ran out just as the wait began) applies nothing: the call is a timeout,
-and the instance is recreated without having applied it.
+applyMu was free (its time ran out just as the wait began) applies nothing itself and is not held
+for retry: the call is a timeout, and the instance is recreated.
 
 A binding's `MaxPrefixes` counts plugin advertisements and auto-advertise advertisements
 separately. The exporter's route count lives in `pkg/bgp/export` and is not visible from here,

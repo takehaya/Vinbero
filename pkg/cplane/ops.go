@@ -904,9 +904,13 @@ func (p *PluginOps) ApplyCommit(generation uint64) error {
 // which every plugin of the manager and the host's own repairs take, and
 // that wait is the work of others: pause, when not nil, stops the budget
 // for it. The reconcile itself counts. A budget that ended by the time
-// the wait did leaves the commit unapplied and not held for retry
+// the wait did makes the commit apply nothing and hold nothing for retry
 // (errBudgetEnded): the call is a timeout and the instance restarts, and
 // applying first would restart it over a declaration it just applied.
+// What it recorded before the wait stays recorded, so a host rebuild of
+// the composition that held applyMu meanwhile may have applied it; the
+// restart's cleanup treats that as it treats a budget that ends during
+// the reconcile itself.
 func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func() bool) error {
 	p.mu.Lock()
 	txn, ok := p.open[generation]
