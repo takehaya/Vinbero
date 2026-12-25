@@ -47,7 +47,7 @@ vinbero stats slot reset
 | `VLAN_UNMAPPED_DROP` | テナント VRF に属するポートに未登録の VLAN タグが到着した、または End.DX2V で内側フレームが非 VLAN タグ / VLAN テーブル未登録だった | 必要な VLAN を `vinbero vrf ac-add`、`vinbero hl2 create`、または `vinbero vt create` で登録する |
 | `PKT_PARSE_DROP` | パケット長不足、必須 aux 欠落、`bpf_xdp_adjust_head` 失敗、segment 数の不正で破棄した | 入力フレームの MTU・VLAN タグ長と、対象 SID / Headend エントリの aux 設定を確認する |
 | `SRH_INVALID_DROP` | SRH の `segments_left > first_segment + 1` (reduced SRH を含む範囲超過)、`hdrlen` 不足、または PSP/USP の SRH 除去に失敗した | 送信元ノードが生成した SRH の `Hdr Ext Len`・`Last Entry`・`Segments Left` を確認する |
-| `HOP_LIMIT_DROP` | トランジット SID (End / End.X / End.T / uN / uA / uT / REPLACE / End.M.GTP6.D)、End.X USD の内側パケット、End.DT4/DT6/DT46、End.DX4/DX6、USD が VRF で引いた内側パケット、または L3 headend が encap するパケットのうち入口の kernel の table が宛先へ転送しないもので Hop Limit / TTL が 1 以下だった | ルーティングループの有無と送信側の初期 Hop Limit / TTL を確認する |
+| `HOP_LIMIT_DROP` | Hop Limit / TTL が 1 以下だった。対象は、トランジット SID (End / End.X / End.T / uN / uA / uT / REPLACE / End.B6.Insert / End.B6.Encaps / End.AD / End.AM / End.M.GTP6.D)、End.X USD の内側パケット、End.DT4/DT6/DT46、End.DX4/DX6、USD が SID を結び付けた device (VRF device など) で引いた内側パケット、End.AS や End.AD の復路の回線で service が返したパケット、L3 headend が encap するパケットのうち、入口の kernel の table での経路が blackhole、unreachable、prohibit (VRF の unreachable default など) か encap する経路のもの | ルーティングループの有無と送信側の初期 Hop Limit / TTL を確認する |
 
 ### Headend 外側カプセル化 / ECMP
 

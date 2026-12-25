@@ -16,6 +16,7 @@
 #include "headend/srv6_insert.h"
 #include "headend/srv6_encaps.h"
 #include "core/xdp_map.h"
+#include "core/ip_hop.h"
 
 // End.B6.Insert / End.B6.Insert.Red (RFC 8986 Section 4.12)
 //
@@ -59,6 +60,15 @@ static __noinline int end_b6_insert_core(
         DEBUG_PRINT("End.B6.Insert: Invalid SL\n");
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     }
+
+    // RFC 8986 S05-S07 and S11: the segment list advances, so this node is
+    // a hop on the path, as for End (endpoint_common_processing, whose
+    // comment covers the missing ICMPv6 Time Exceeded). The hop stands for a
+    // packet that leaves by a redirect, and for an encapsulated one handed
+    // to the kernel, which forwards the new outer header; an inserted one
+    // handed to the kernel gets it back (do_h_insert_impl).
+    if (ipv6_spend_hop(ip6h) != 0)
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
 
     if (endpoint_update_da(&ectx) != 0) {
         DEBUG_PRINT("End.B6.Insert: Failed to update DA\n");
@@ -147,6 +157,15 @@ static __noinline int end_b6_encaps_core(
         DEBUG_PRINT("End.B6.Encaps: Invalid SL\n");
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     }
+
+    // RFC 8986 S05-S07 and S11: the segment list advances, so this node is
+    // a hop on the path, as for End (endpoint_common_processing, whose
+    // comment covers the missing ICMPv6 Time Exceeded). The hop stands for a
+    // packet that leaves by a redirect, and for an encapsulated one handed
+    // to the kernel, which forwards the new outer header; an inserted one
+    // handed to the kernel gets it back (do_h_insert_impl).
+    if (ipv6_spend_hop(ip6h) != 0)
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
 
     if (endpoint_update_da(&ectx) != 0) {
         DEBUG_PRINT("End.B6.Encaps: Failed to update DA\n");

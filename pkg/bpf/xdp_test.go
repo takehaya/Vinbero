@@ -3768,10 +3768,15 @@ func TestXDPProgEndADForwardAndReplay(t *testing.T) {
 
 	// Hop-limit wobble within the margin must not rewrite the cache;
 	// beyond the margin it must.
+	// The cache holds the outer header after the hop End.AD spends.
+	fwdHop := fwd[14+7]
 	seedHop := val.Hdr[7]
+	if seedHop != fwdHop-1 || val.HopLimit != seedHop {
+		t.Fatalf("cached hop limit = %d (row %d), want %d", seedHop, val.HopLimit, fwdHop-1)
+	}
 	within := make([]byte, len(fwd))
 	copy(within, fwd)
-	within[14+7] = seedHop - 1 // outer hop limit, margin is 2
+	within[14+7] = fwdHop - 1 // outer hop limit, margin is 2
 	if ret, _ := h.run(within); ret != XDP_REDIRECT {
 		t.Fatalf("within-margin forward: expected XDP_REDIRECT, got %d", ret)
 	}
@@ -3805,7 +3810,7 @@ func TestXDPProgEndADForwardAndReplay(t *testing.T) {
 
 	beyond := make([]byte, len(fwd))
 	copy(beyond, fwd)
-	beyond[14+7] = seedHop - 10
+	beyond[14+7] = fwdHop - 10
 	if ret, _ := h.run(beyond); ret != XDP_REDIRECT {
 		t.Fatalf("beyond-margin forward: expected XDP_REDIRECT, got %d", ret)
 	}
@@ -4250,6 +4255,10 @@ func TestXDPProgEndAMForwardAndReturn(t *testing.T) {
 	if out[14+6] != 43 {
 		t.Fatalf("SRH stripped: nexthdr = %d", out[14+6])
 	}
+	// The forward path spends the outer hop.
+	if out[14+7] != fwd[14+7]-1 {
+		t.Fatalf("hop limit towards the service = %d, want %d", out[14+7], fwd[14+7]-1)
+	}
 
 	// Return: the service hands the same packet back on the circuit.
 	// De-masquerading restores DA = Segment List[SL=1] = fc00:4::4.
@@ -4268,6 +4277,11 @@ func TestXDPProgEndAMForwardAndReturn(t *testing.T) {
 	}
 	if out2[18+40+3] != 1 {
 		t.Fatalf("return must not consume SL: got %d", out2[18+40+3])
+	}
+	// Handed to the kernel, which spends a hop of it again: the return
+	// gives back the one the forward path spent.
+	if out2[18+7] != fwd[14+7] {
+		t.Fatalf("hop limit handed to the kernel = %d, want %d", out2[18+7], fwd[14+7])
 	}
 }
 
