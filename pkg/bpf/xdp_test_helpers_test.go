@@ -90,16 +90,47 @@ func newXDPTestHelperWithConstants(tb testing.TB, constants map[string]any) *xdp
 
 func (h *xdpTestHelper) run(pkt []byte) (uint32, []byte) {
 	h.t.Helper()
-	opts := ebpf.RunOptions{
-		Data:    pkt,
-		DataOut: make([]byte, 1500),
-		Repeat:  1,
-	}
-	ret, err := h.objs.VinberoMain.Run(&opts)
+	ret, out, err := runXDPProg(h.objs.VinberoMain, pkt, xdpMdCtx{})
 	if err != nil {
 		h.t.Fatalf("Failed to run BPF program: %v", err)
 	}
-	return ret, opts.DataOut
+	return ret, out
+}
+
+// ownPassMetaLen is the metadata vinbero_main writes on entry, which stays
+// in front of the frame unless a hand-over or a BUM marker replaces it: 4
+// zero bytes (src/core/xdp_meta.h).
+const ownPassMetaLen = 4
+
+// runXDPProg runs prog once on ctx.Data bytes of metadata followed by the
+// frame, both in pkt, and returns its action and output. The test run
+// returns the metadata the program leaves in front of the frame; the 4 zero
+// bytes of ownPassMetaLen are taken off, so the caller sees the frame, and
+// any other metadata (BUM, a hand-over) stays in front of it.
+func runXDPProg(prog *ebpf.Program, pkt []byte, ctx xdpMdCtx) (uint32, []byte, error) {
+	return runXDPProgN(prog, pkt, ctx, 1)
+}
+
+// runXDPProgN is runXDPProg with repeat runs in one test run.
+func runXDPProgN(prog *ebpf.Program, pkt []byte, ctx xdpMdCtx, repeat uint32) (uint32, []byte, error) {
+	ctx.DataEnd = uint32(len(pkt))
+	var ctxOut xdpMdCtx
+	opts := ebpf.RunOptions{
+		Data:       pkt,
+		DataOut:    make([]byte, 1600),
+		Context:    ctx,
+		ContextOut: &ctxOut,
+		Repeat:     repeat,
+	}
+	ret, err := prog.Run(&opts)
+	if err != nil {
+		return 0, nil, err
+	}
+	out := opts.DataOut
+	if ctxOut.Data == ownPassMetaLen && len(out) >= ownPassMetaLen && bytes.Equal(out[:ownPassMetaLen], make([]byte, ownPassMetaLen)) {
+		out = out[ownPassMetaLen:]
+	}
+	return ret, out, nil
 }
 
 // xdpMdCtx mirrors struct xdp_md for BPF_PROG_TEST_RUN's ctx_in. The kernel
@@ -121,18 +152,11 @@ type xdpMdCtx struct {
 // behaviors keyed on the ingress AC (the ingress front door's vrf_id lookup).
 func (h *xdpTestHelper) runOnIfindex(pkt []byte, ifindex uint32) (uint32, []byte) {
 	h.t.Helper()
-	ctx := xdpMdCtx{DataEnd: uint32(len(pkt)), IngressIfindex: ifindex}
-	opts := ebpf.RunOptions{
-		Data:    pkt,
-		DataOut: make([]byte, 1500),
-		Context: ctx,
-		Repeat:  1,
-	}
-	ret, err := h.objs.VinberoMain.Run(&opts)
+	ret, out, err := runXDPProg(h.objs.VinberoMain, pkt, xdpMdCtx{IngressIfindex: ifindex})
 	if err != nil {
 		h.t.Fatalf("Failed to run BPF program with ingress_ifindex=%d: %v", ifindex, err)
 	}
-	return ret, opts.DataOut
+	return ret, out
 }
 
 // buildPlainIPv4 builds a plain Ethernet/IPv4/ICMP packet (no VLAN) that

@@ -405,15 +405,14 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 
 			// Step 1 (TX H.Encaps.L2.Red): run VLAN frame through PE2's real XDP program.
 			innerFrame := buildVlanTaggedIPv4Frame(t, tc.vlanID, macLearned, macPE1)
-			txOpts := ebpf.RunOptions{Data: innerFrame, DataOut: make([]byte, 1500), Repeat: 1}
-			txRet, err := pe2.objs.VinberoMain.Run(&txOpts)
+			txRet, txOut, err := runVinberoMain(pe2.objs.VinberoMain, innerFrame)
 			if err != nil {
 				t.Fatalf("PE2 BPF_PROG_TEST_RUN: %v", err)
 			}
 			if txRet != bpf.XDP_DROP && txRet != bpf.XDP_REDIRECT {
 				t.Fatalf("PE2 encap action = %d, want XDP_DROP or XDP_REDIRECT", txRet)
 			}
-			encapPkt := txOpts.DataOut
+			encapPkt := txOut
 			if len(encapPkt) != ethHeaderLen+ipv6HeaderLen+len(innerFrame) {
 				t.Fatalf("H.Encaps.L2.Red no-SRH len = %d, want %d", len(encapPkt), ethHeaderLen+ipv6HeaderLen+len(innerFrame))
 			}
@@ -432,15 +431,14 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 
 			// Step 2 (RX End.DT2 no-SRH decap + bd_peer_reverse_map MAC learning): feed PE2's
 			// encapsulated no-SRH packet into PE1's real XDP program.
-			rxOpts := ebpf.RunOptions{Data: encapPkt, DataOut: make([]byte, 1500), Repeat: 1}
-			rxRet, err := pe1.objs.VinberoMain.Run(&rxOpts)
+			rxRet, rxOut, err := runVinberoMain(pe1.objs.VinberoMain, encapPkt)
 			if err != nil {
 				t.Fatalf("PE1 End.DT2 BPF_PROG_TEST_RUN: %v", err)
 			}
 			if rxRet != bpf.XDP_REDIRECT {
 				t.Fatalf("PE1 End.DT2 action = %d, want XDP_REDIRECT", rxRet)
 			}
-			if !bytes.Equal(rxOpts.DataOut, innerFrame) {
+			if !bytes.Equal(rxOut, innerFrame) {
 				t.Errorf("PE1 End.DT2 decapsulated frame does not match original inner Ethernet frame")
 			}
 			learnedFdb, err := pe1.mapOps.GetFdb(tc.bdID, macLearned)
@@ -463,8 +461,7 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 			// Before local ES attachment: End.DT2M decapsulates and floods. The BD has
 			// neither a bridge nor a port map here, so the flood itself drops the frame
 			// (L2_NO_FLOOD_DROP), not the split-horizon filter in front of it.
-			bumFloodOpts := ebpf.RunOptions{Data: bumEncap, DataOut: make([]byte, 1500), Repeat: 1}
-			bumFloodRet, err := pe1.objs.VinberoMain.Run(&bumFloodOpts)
+			bumFloodRet, bumFloodOut, err := runVinberoMain(pe1.objs.VinberoMain, bumEncap)
 			if err != nil {
 				t.Fatalf("PE1 End.DT2M flood BPF_PROG_TEST_RUN: %v", err)
 			}
@@ -473,7 +470,7 @@ func TestE2E_EVPNUSID_RoundTripAndDataPlane(t *testing.T) {
 				t.Fatalf("PE1 End.DT2M (single-homed) action = %d, flooded %d, split-horizon %d; want XDP_DROP at the flood (1, 0)",
 					bumFloodRet, flooded, filtered)
 			}
-			if !bytes.Equal(bumFloodOpts.DataOut, bumFrame) {
+			if !bytes.Equal(bumFloodOut, bumFrame) {
 				t.Errorf("PE1 End.DT2M decapsulated BUM frame does not match original")
 			}
 

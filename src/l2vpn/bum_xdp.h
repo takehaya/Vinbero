@@ -304,10 +304,10 @@ static __always_inline void bum_fdb_event_emit(__u16 bd_id, const __u8 *mac, __u
 }
 
 // Native XDP: hand the frame's seq and source AC to the copies.
-// vinbero_main has cleared any metadata the frame arrived with.
+// It replaces the 4 bytes vinbero_main left (core/xdp_meta.h).
 static __always_inline int bum_xdp_meta_write(struct xdp_md *ctx, __u64 seq, __u32 src_if)
 {
-    if (bpf_xdp_adjust_meta(ctx, -(int)sizeof(struct bum_xdp_meta)))
+    if (xdp_meta_set_len(ctx, (int)sizeof(struct bum_xdp_meta)))
         return -1;
     struct bum_xdp_meta *m = (void *)(long)ctx->data_meta;
     if ((void *)(m + 1) > (void *)(long)ctx->data)
