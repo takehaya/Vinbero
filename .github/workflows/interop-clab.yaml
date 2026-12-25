@@ -13,6 +13,10 @@ on:
     paths:
       - 'examples/interop-clab/**'
       - 'pkg/bgp/**'
+      # Route-target bindings (vrf-bgp bind, l3vpn-2site-auto) and EVPN ESI
+      # handling go over the wire to FRR.
+      - 'pkg/vrfbgp/**'
+      - 'pkg/evpn/**'
       - 'pkg/prober/**'
       - 'pkg/config/config.go'
       - 'cmd/vinberod/**'
@@ -36,6 +40,8 @@ on:
     paths:
       - 'examples/interop-clab/**'
       - 'pkg/bgp/**'
+      - 'pkg/vrfbgp/**'
+      - 'pkg/evpn/**'
       - 'pkg/prober/**'
       - 'pkg/config/config.go'
       - 'cmd/vinberod/**'
