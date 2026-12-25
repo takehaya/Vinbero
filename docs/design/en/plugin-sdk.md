@@ -393,20 +393,21 @@ From a custom controller, the `PluginAux[T]` generic wrapper in the `github.com/
 ```go
 import "github.com/takehaya/vinbero/sdk/go/plugin"
 
+// C: struct my_plugin_aux { __u8 flag; __u32 limit; };
 type MyPluginAux struct {
-    Limit uint32
-    _     [4]byte
-    // (same fixed-size layout as the C struct, LittleEndian)
+    Flag  uint8   `json:"flag"`
+    _     [3]byte // the C padding before limit
+    Limit uint32  `json:"limit"`
 }
 
 aux := plugin.NewPluginAux[MyPluginAux](client, "endpoint", 32)
-idx, _ := aux.Alloc(ctx, MyPluginAux{Limit: 100})
+idx, _ := aux.Alloc(ctx, MyPluginAux{Flag: 1, Limit: 100})
 _    = aux.Update(ctx, idx, MyPluginAux{Limit: 200})
 v, _ := aux.Get(ctx, idx)  // decoded with binary.Read
 _    = aux.Free(ctx, idx)
 ```
 
-`Alloc` / `Update` run `json.Marshal` and the server encodes the result into the C layout using BTF; `Get` decodes the raw bytes with `binary.Read(LittleEndian)`. T must have a fixed-size, LittleEndian, C-compatible layout that matches the BTF type. `sdk/go/plugin/doc.go` spells out the constraints.
+`Alloc` / `Update` run `json.Marshal` and the server encodes the result into the C layout using BTF; `Get` decodes the raw bytes with `binary.Read(NativeEndian)`. T must have a fixed-size, C-compatible layout in host byte order that matches the BTF type. The server writes each member at its C offset, while `binary.Read` reads the fields packed, so every padding byte the C struct has before a member is declared as a `_` field in T, as in the example above. Padding at the very end of T needs none. A nested struct that ends in padding needs a `_` field for it when anything follows, best at the end of its type: a `_` field right after the nested struct is taken as exactly that padding. An array element that ends in padding needs it at the end of the element type. The mirror of a C struct declared `__attribute__((packed))` declares a `_ plugin.Packed` field instead. `Get` returns an error for a T with padding before a field, judged by the alignment the BPF target gives each field, a named unexported field, or a type that is not fixed size, such as `int`. `sdk/go/plugin/doc.go` spells out the constraints.
 
 ### Constraints
 
