@@ -502,6 +502,12 @@ would write back entries the failed apply had removed.
 The total of not-yet-applied declarations is capped at the same entry count and byte count as
 one GROUPS transaction. Keys are up to 512 bytes, and a group has up to 1,024 sources.
 
+Groups applied apart go in the order of the entries each set adds to what the plugin holds,
+fewest first (an entry a set takes over from a restored group adds none): removals and groups
+that shrink free their entries before a group that grows is checked against the quota. A replay that replaces every group of a plugin at its quota then
+applies the new groups that fit, instead of having every addition refused while the old entries
+are still there and nothing left until the retry.
+
 A commit of a declaration the host received returns success even if some groups could not be
 applied and were kept; the kept groups are named in the plugin's output status (output
 failure). The plugin does not resend the same declaration. A commit fails only when the host
