@@ -75,7 +75,7 @@ func TestInputCatalogAndFiltering(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	wire, e := p.configure([]byte("payload"), 0)
+	wire, e := p.configure([]byte("payload"), 0, true)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -490,7 +490,7 @@ func TestInputConfigCarriesMaxPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire, err := p.configure(nil, 0)
+	wire, err := p.configure(nil, 0, true)
 	if err != nil {
 		t.Fatal(err)
 	}

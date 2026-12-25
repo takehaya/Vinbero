@@ -77,7 +77,7 @@ func benchmarkCompositionUpdates(b *testing.B, profile string) {
 		b.Fatal("VINBERO_CPLANE_BACKEND must be native or wasm")
 	}
 	ops := &benchmarkOps{}
-	cfg := wasm.Config{Name: "composition-bench", Ops: ops, ConfigBlob: configuration(false), Capabilities: wasm.Capabilities{wasm.CapMUP: {}},
+	cfg := wasm.Config{Name: "composition-bench", Ops: ops, ConfigBlob: configuration(false), Grants: compositionGrants, Capabilities: wasm.Capabilities{wasm.CapMUP: {}},
 		Limits: wasm.Limits{MaxMemoryPages: benchmarkMemoryPages(b)}}
 	if mode == "wasm" {
 		if path := os.Getenv("VINBERO_CPLANE_WASM"); path != "" {

@@ -25,7 +25,7 @@ func TestControllerHeadendSupporters(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r := &recorder{}
 			var logs []string
-			c, err := New(inputConfig(`,"observe_only":false`), r, func(_ cplane.LogLevel, s string) { logs = append(logs, s) })
+			c, err := New(inputConfig(`,"observe_only":false`), testGrants, r, func(_ cplane.LogLevel, s string) { logs = append(logs, s) })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -59,7 +59,7 @@ func TestControllerUplinkOutputKeys(t *testing.T) {
 	for _, conflict := range []bool{false, true} {
 		t.Run(map[bool]string{false: "equivalent", true: "conflicting"}[conflict], func(t *testing.T) {
 			r := &recorder{}
-			c, err := New(inputConfig(`,"observe_only":false`), r, nil)
+			c, err := New(inputConfig(`,"observe_only":false`), testGrants, r, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -94,7 +94,7 @@ func TestControllerSharedGateClaims(t *testing.T) {
 		for _, reverse := range []bool{false, true} {
 			t.Run(name+map[bool]string{false: "/forward", true: "/reverse"}[reverse], func(t *testing.T) {
 				r := &recorder{}
-				c, err := New(inputConfig(`,"observe_only":false`), r, nil)
+				c, err := New(inputConfig(`,"observe_only":false`), testGrants, r, nil)
 				if err != nil {
 					t.Fatal(err)
 				}

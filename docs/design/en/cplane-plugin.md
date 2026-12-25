@@ -1339,8 +1339,14 @@ The MUP and EVPN context input envelopes do not include grants. What an envelope
 context assignment by which the host narrows routes, the maximum number of paths the host passes
 at once (the input policy's `max_paths`; default 4096, maximum 65536), the call timeout of a WASM
 instance, and the operator's payload.
-A plugin registered with contexts can read grants through the same function, so the envelope
-format need not change.
+A plugin registered with contexts reads grants through the same function, so the envelope does
+not repeat them.
+Each context also states its MUP output scope (`PluginInputContext.mup_output`): the MUP route
+types it delegates and its `endpoint_prefixes` and `teid_prefixes`, which bound MUP uplinks and are
+not in the grants. The host refuses a whole composition with one entry outside the grants or this
+scope, so the MUP composition controller leaves such entries out, logs each the first time it is
+left out (beyond eight in one revision, only their number), and applies the rest. The host leaves the field out before the call timeout when the envelope would pass
+`max_buffer_bytes` with it; the guest then leaves the ST2 delegation, endpoint and TEID checks to the host.
 
 A context grant's `route_targets` are written in the
 [same form](srv6_bgp.md#writing-rd-and-rt) as a binding's RTs. The host compares them with the

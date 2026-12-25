@@ -40,7 +40,8 @@ func serviceForBuild(v resolve.Value[gobgppath.ServiceSID]) (gobgppath.ServiceSI
 // BuildDownlink encodes RFC 9433's GTP4 Args.Mob.Session into the selected
 // ISD SID. A missing/invalid SID rejects this pair, never selects another ISD.
 // The ISD must carry a SID Structure that ArgsOffset accepts for the GTP4
-// argument area at ctx.ArgsOffset.
+// argument area at ctx.ArgsOffset, and the SID with the arguments written in
+// must still be an SRv6 node address, as the host requires of a segment.
 func BuildDownlink(pair resolve.Pair[ST1, ISD], ctx DownlinkContext) (cplane.ForwardingHeadend, error) {
 	var out cplane.ForwardingHeadend
 	s, d := pair.Left, pair.Right
@@ -82,7 +83,15 @@ func BuildDownlink(pair resolve.Pair[ST1, ISD], ctx DownlinkContext) (cplane.For
 	copy(bytes[offset:offset+4], endpoint[:])
 	bytes[offset+4] = (s.QFI << 2) | (ctx.RQI << 1)
 	binary.BigEndian.PutUint32(bytes[offset+5:offset+9], s.TEID)
-	return cplane.ForwardingHeadend{Context: pair.Context, Entry: cplane.HeadendEntry{TriggerPrefix: s.Prefix.Masked().String(), Segments: []string{netip.AddrFrom16(bytes).String()}, SrcAddr: ctx.Source.String(), Mode: 2}}, nil // H.Encaps wire enum.
+	// The arguments can rewrite the SID's leading bits when its locator and
+	// function are short (fe00:: with arguments at byte 1 becomes link
+	// local). The host refuses a segment that is not an SRv6 node address
+	// together with the rest of the composition, so this pair fails here.
+	segment := netip.AddrFrom16(bytes)
+	if !usableIP(segment) {
+		return out, fmt.Errorf("GTP4 arguments make the segment %s, which is not an SRv6 node address", segment)
+	}
+	return cplane.ForwardingHeadend{Context: pair.Context, Entry: cplane.HeadendEntry{TriggerPrefix: s.Prefix.Masked().String(), Segments: []string{segment.String()}, SrcAddr: ctx.Source.String(), Mode: 2}}, nil // H.Encaps wire enum.
 }
 
 // BuildUplink targets the DSD's direct decapsulation SID. The host's MUP
