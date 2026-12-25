@@ -540,6 +540,27 @@ func TestController_RetriesRefusedAgreedVersion(t *testing.T) {
 	}
 }
 
+// An aux update that is still owed when the negotiation moves back to the
+// version last applied is replaced by that version, not applied later over it.
+func TestController_OwedAgreedVersionFollowsNegotiation(t *testing.T) {
+	host := newFakeHost()
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	host.fail[cplane.LocalSIDs] = 1
+	ctrl.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+	if ctrl.agreedVer != 0 || !ctrl.sidOwed {
+		t.Fatalf("agreedVer = %d (owed %v), want 0 with version 2 owed", ctrl.agreedVer, ctrl.sidOwed)
+	}
+	ctrl.Update([]cplane.Event{peerSession(t, "10.2.0.0/24", 3, 3)})
+	ctrl.Tick(1)
+	if ctrl.agreedVer != 0 || ctrl.sidOwed {
+		t.Fatalf("after the peer moved to an incompatible range, agreedVer = %d (owed %v), want 0 applied", ctrl.agreedVer, ctrl.sidOwed)
+	}
+}
+
 // The local SID is declared again at each Tick until its allocation event
 // arrives, so a declaration refused after configure, or an event the host
 // could not queue, is repeated.

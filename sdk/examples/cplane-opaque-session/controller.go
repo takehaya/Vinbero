@@ -548,7 +548,7 @@ func (c *Controller) reconcileGroups(replayEnded bool) {
 	} else if replayEnded {
 		// On recovery replay after input loss, re-declare the Local SID even
 		// when keeping InitialAgreedVer before peer routes arrive.
-		c.syncAgreedVer(c.agreedVer, len(byPrefix), true)
+		c.syncAgreedVer(c.wantAgreed, len(byPrefix), true)
 	}
 	if replayEnded || c.restating {
 		c.restating = false
@@ -584,8 +584,11 @@ func (c *Controller) collectEvaluated() (map[string]evaluatedRoute, uint8) {
 	return byPrefix, bestAgreed
 }
 
+// syncAgreedVer declares the local SID with bestAgreed in its aux. An aux
+// still owed is declared with bestAgreed even when it equals the version last
+// applied: the owed one was negotiated before it and must not be applied after.
 func (c *Controller) syncAgreedVer(bestAgreed uint8, entryCount int, force bool) {
-	if !force && bestAgreed == c.agreedVer {
+	if !force && !c.sidOwed && bestAgreed == c.agreedVer {
 		return
 	}
 	changed := bestAgreed != c.agreedVer
