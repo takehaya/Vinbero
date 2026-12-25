@@ -1006,7 +1006,11 @@ func (s *VrfServer) VrfBridgeDetach(
 	if err := s.refuseRuntimeMembers(v.Bridge.Name); err != nil {
 		return nil, err
 	}
-	if err := s.bridges.DeleteBridge(v.Bridge.Name); err != nil {
+	err = s.bridges.DeleteBridge(v.Bridge.Name)
+	// The delete drops the bridge from the members of the VRF devices that
+	// listed it, also when its record could not be saved.
+	s.mgr.SyncMembers(s.bridges)
+	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("delete bridge: %w", err))
 	}
 	for _, ifindex := range ifindexes {

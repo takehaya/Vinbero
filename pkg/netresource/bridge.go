@@ -92,8 +92,16 @@ func (m *ResourceManager) adoptBridgeDevice(link netlink.Link, name string, plan
 	return uint32(link.Attrs().Index), nil
 }
 
+// DeleteBridge deletes the kernel bridge and its record. The interfaces
+// that go with the device (the bridge and the VLAN, VXLAN or other devices
+// the kernel deletes with it) are also dropped from the members of every
+// other record, with a warning: a VRF that listed one would fail to enslave
+// it at the next start. A bridge already gone outside Vinbero, or whose name
+// another kind of device has now, drops only its own name: what went with it
+// is not known.
 func (m *ResourceManager) DeleteBridge(name string) error {
 	link, err := netlink.LinkByName(name)
+	var gone []memberPort
 	switch {
 	case err == nil:
 		// Mirror the adopt path's type check: if the managed bridge vanished
@@ -103,16 +111,25 @@ func (m *ResourceManager) DeleteBridge(name string) error {
 		if _, ok := link.(*netlink.Bridge); !ok {
 			m.logger.Warn("link with this name is not a bridge device; removing state entry only",
 				zap.String("name", name), zap.String("type", link.Type()))
+			// The name is another device's now: a record listing it must not
+			// move that device into a VRF at the next start.
+			gone = []memberPort{{name: name}}
 			break
+		}
+		before, err := listLinksRetried()
+		if err != nil {
+			return fmt.Errorf("bridge %s: list the interfaces: %w", name, err)
 		}
 		if err := netlink.LinkDel(link); err != nil {
 			return fmt.Errorf("delete bridge %s: %w", name, err)
 		}
+		gone = m.linksGoneWith(name, link, before)
 	case errors.As(err, &netlink.LinkNotFoundError{}):
 		// The device is already gone (e.g. removed with raw `ip link del`).
 		// Fall through to drop the state entry, so a vanished device does not
 		// leave an undeletable record behind — delete is idempotent.
 		m.logger.Warn("bridge device already absent; removing state entry only", zap.String("name", name))
+		gone = []memberPort{{name: name}}
 	default:
 		return fmt.Errorf("bridge %s lookup: %w", name, err)
 	}
@@ -125,6 +142,7 @@ func (m *ResourceManager) DeleteBridge(name string) error {
 		}
 	}
 	m.state.Bridges = filtered
+	m.dropGoneMembersLocked(name, gone)
 	g := m.stageLocked()
 	m.mu.Unlock()
 
@@ -218,4 +236,77 @@ func (m *ResourceManager) createBridgeNetlink(name string, plan *memberPlan) (ui
 		return fail(err)
 	}
 	return uint32(link.Attrs().Index), nil
+}
+
+// listLinksRetried lists the host's interfaces, tried again while the
+// kernel interrupts the dump (an interface changed while it ran).
+func listLinksRetried() ([]netlink.Link, error) {
+	var err error
+	for range dumpAttempts {
+		var links []netlink.Link
+		if links, err = netlink.LinkList(); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			return links, err
+		}
+	}
+	return nil, err
+}
+
+// linksGoneWith returns, as member ports, the bridge and the interfaces of
+// before that no longer exist after its delete: the kernel deletes the
+// devices stacked on a bridge (a VLAN, a VXLAN on it) with it. An interface
+// deleted by someone else at the same moment is counted too; it is gone
+// either way. One whose name an interface has again by now (deleted and
+// made again in between) is not: the records keep it. The listings are an
+// operator's bridge detach, not a per-packet or per-route path. If the
+// second listing fails, only the bridge counts.
+func (m *ResourceManager) linksGoneWith(name string, bridge netlink.Link, before []netlink.Link) []memberPort {
+	bridgePort := memberPort{name: name, link: bridge}
+	after, err := listLinksRetried()
+	if err != nil {
+		m.logger.Warn("bridge deleted, but the interfaces deleted with it cannot be listed; only the bridge leaves the member records",
+			zap.String("name", name), zap.Error(err))
+		return []memberPort{bridgePort}
+	}
+	left := make(map[int]bool, len(after))
+	for _, l := range after {
+		left[l.Attrs().Index] = true
+	}
+	var gone []memberPort
+	for _, l := range before {
+		if left[l.Attrs().Index] {
+			continue
+		}
+		p := memberPort{name: l.Attrs().Name, link: l}
+		if l.Attrs().Index == bridge.Attrs().Index {
+			p = bridgePort
+		}
+		if _, err := netlink.LinkByName(p.name); err == nil {
+			continue // made again under the name
+		}
+		gone = append(gone, p)
+	}
+	return gone
+}
+
+// dropGoneMembersLocked drops the interfaces that went with the device
+// from the members of every other record. The caller holds m.mu and stages
+// the change.
+func (m *ResourceManager) dropGoneMembersLocked(device string, gone []memberPort) {
+	for _, l := range m.memberListsLocked() {
+		if l.device == device {
+			continue
+		}
+		for _, p := range gone {
+			names := []string{p.name}
+			if p.link != nil {
+				names = p.names()
+			}
+			before := len(*l.names)
+			*l.names = slices.DeleteFunc(*l.names, func(n string) bool { return slices.Contains(names, n) })
+			if len(*l.names) != before {
+				m.logger.Warn("member interface deleted with its device; dropped from the record",
+					zap.String("member", p.name), zap.String("device", device), zap.String("record", l.device))
+			}
+		}
+	}
 }

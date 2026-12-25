@@ -233,9 +233,12 @@ type fakeServerBridgeOps struct {
 	deleteErr         error
 	deleteDropsRecord bool  // DeleteBridge removes the in-memory record before returning deleteErr
 	persistErr        error // CreateBridge makes and records the bridge, then fails to save
-	memberErr         error
-	events            *[]string
-	members           map[string][]string // the record, by bridge
+	// vrfMembers is the VRF devices' record; DeleteBridge drops the bridge
+	// from it, as the resource manager does.
+	vrfMembers map[string][]string
+	memberErr  error
+	events     *[]string
+	members    map[string][]string // the record, by bridge
 	// runtime and runtimeErr answer EnslavedRuntimeMembers.
 	runtime    map[string][]string
 	runtimeErr error
@@ -267,7 +270,13 @@ func (f *fakeServerBridgeOps) RecordedMembers() (vrfs, bridges map[string][]stri
 	for name, members := range f.members {
 		bridges[name] = slices.Clone(members)
 	}
-	return nil, bridges
+	if f.vrfMembers != nil {
+		vrfs = map[string][]string{}
+		for name, members := range f.vrfMembers {
+			vrfs[name] = slices.Clone(members)
+		}
+	}
+	return vrfs, bridges
 }
 
 func (f *fakeServerBridgeOps) DeleteBridge(name string) error {
@@ -279,6 +288,9 @@ func (f *fakeServerBridgeOps) DeleteBridge(name string) error {
 	}
 	*f.events = append(*f.events, "delete:"+name)
 	delete(f.members, name)
+	for vrfName, members := range f.vrfMembers {
+		f.vrfMembers[vrfName] = slices.DeleteFunc(members, func(n string) bool { return n == name })
+	}
 	return nil
 }
 
@@ -1263,6 +1275,27 @@ func TestVrfServer_BridgeDetach(t *testing.T) {
 	}
 	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "ghost"})); connect.CodeOf(err) != connect.CodeNotFound {
 		t.Errorf("unknown vrf: code = %v, want NotFound", connect.CodeOf(err))
+	}
+}
+
+// A detached bridge that was a member of a VRF device leaves that VRF's
+// members, in the record and in what the server shows.
+func TestVrfServer_BridgeDetachDropsTheBridgeFromVrfMembers(t *testing.T) {
+	s, bridges, _, _, _ := newTestVrfServerBridge(nil)
+	bridges.vrfMembers = map[string][]string{"red": {"br100", "eth1"}}
+	if _, err := s.mgr.SetDevice("red", vrf.Device{TableID: 100, Ifindex: 100, Members: []string{"br100", "eth1"}}); err != nil {
+		t.Fatalf("SetDevice: %v", err)
+	}
+	if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	if _, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"})); err != nil {
+		t.Fatalf("VrfBridgeDetach: %v", err)
+	}
+	if v, _ := s.mgr.Get("red"); v.Device == nil || !slices.Equal(v.Device.Members, []string{"eth1"}) {
+		t.Fatalf("red after the detach = %+v, want members [eth1]", v.Device)
 	}
 }
 

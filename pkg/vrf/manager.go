@@ -1000,6 +1000,13 @@ func validateDeviceName(name string) error {
 	return nil
 }
 
+// SyncMembers sets the members of every device and bridge facet to what
+// rec records, after a change in rec that no facet call made (a bridge
+// delete drops the bridge from the members of the VRF devices).
+func (m *Manager) SyncMembers(rec MemberRecorder) {
+	m.syncMembers(rec)
+}
+
 // syncMembers makes every device and bridge facet list the members rec has
 // for it. All of them, because a port that moves into one device leaves the
 // record of another; and after a failed call too, because one whose record
