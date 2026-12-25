@@ -62,6 +62,16 @@ func TestApplier_EVPNL3DefaultLoggedOncePerStart(t *testing.T) {
 	if n := warned(); n != 1 {
 		t.Fatalf("two RT5s under the default: %d warnings, want 1", n)
 	}
+	// A re-evaluation while the default holds does not log it again.
+	if err := a.ReplayEVPN(func(h bgp.RouteHandler) error {
+		h(rt5("10.1.0.0/24"))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n := warned(); n != 1 {
+		t.Fatalf("after a replay under the default: %d warnings, want 1", n)
+	}
 	if _, err := vm.VRF().SetDevice("tenant", vrf.Device{TableID: 100}); err != nil {
 		t.Fatal(err)
 	}
@@ -101,9 +111,13 @@ func TestApplier_EVPNRT5_OnlyBridgeOnlyImportersLoggedOncePerRTSet(t *testing.T)
 	a := NewApplier(newFakeHeadend(), testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.New(core))
 	for _, pfx := range []string{"10.1.0.0/24", "10.2.0.0/24", "10.3.0.0/24"} {
 		a.Apply(evpnRT5Event(pfx, "65000:2", "fd00:1:1:10::", "fd00::1", []string{"65000:100"}, false))
+		// The same with a GW IP, which takes the overlay-index path.
+		gw := evpnRT5Event(pfx, "65000:3", "fd00:1:1:10::", "fd00::1", []string{"65000:100"}, false)
+		gw.EVPN.GWIPAddr = "10.9.0.1"
+		a.Apply(gw)
 	}
 	if n := logs.FilterMessageSnippet("imported only by VRFs with a bridge facet").Len(); n != 1 {
-		t.Errorf("3 RT5s of one RT set: %d warnings, want 1", n)
+		t.Errorf("6 RT5s of one RT set: %d warnings, want 1", n)
 	}
 	if n := logs.FilterMessageSnippet("matches no VRF import RT").Len(); n != 0 {
 		t.Errorf("%d import-denied warnings, want 0", n)

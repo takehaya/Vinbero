@@ -118,17 +118,17 @@ func (m *Manager) irbHostRouteImportPairsLocked() []string {
 	return pairs
 }
 
-// EVPNImporters reports which VRFs import EVPN routes by an import route
-// target: routes says one of them routes (it is not bridge-only, or it is
-// the L3 VRF of a Symmetric IRB bridge domain taking host routes by vpnv4 /
-// vpnv6 import RTs), bridgeOnly lists, sorted, the bridge-only ones, which
-// take RT2s and RT3s but no L3 route. The import filter hook uses it to say
-// why the EVPN L3 default ended. It walks the EVPN import index: call it on
-// a binding change, not per route.
+// EVPNImporters reports which VRFs import EVPN routes by an EVPN import
+// route target: routes says one of them routes (it is not bridge-only) and
+// so takes RT5s, bridgeOnly lists, sorted, the bridge-only ones, which take
+// RT2s and RT3s but no L3 route. The L3 VRF of a Symmetric IRB bridge domain
+// that takes host routes by vpnv4 / vpnv6 import RTs takes no RT5 and is not
+// counted. The import filter hook uses it to say what the end of the EVPN L3
+// default leaves. It walks the EVPN import index: call it on a binding
+// change, not per route.
 func (m *Manager) EVPNImporters() (routes bool, bridgeOnly []string) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	routes = len(m.irbHostRouteImportPairsLocked()) > 0
 	for _, names := range m.index.imports[bgp.FamilyEVPN] {
 		for name := range names {
 			if m.vrf.IsBridgeOnly(name) {

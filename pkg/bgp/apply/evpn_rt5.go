@@ -273,7 +273,7 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 	a.noteEVPNL3Default(imp, r)
 	vrfs, importAllowed := imp.vrfs, imp.imported
 	if r.GWIPAddr != "" {
-		a.applyEVPNIPPrefixGWLocked(rk, r, fam, prefix, vrfs, importAllowed, llgrStale)
+		a.applyEVPNIPPrefixGWLocked(rk, r, fam, prefix, imp, llgrStale)
 		return
 	}
 	a.deleteRT5PendingLocked(rk)
@@ -305,11 +305,14 @@ func (a *Applier) applyEVPNIPPrefix(r *bgp.EVPNRoute, src bgp.PathSource, withdr
 	a.placeVPNRoute(rk, path, vrfs)
 }
 
-func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fam bgp.Family, prefix string, vrfs []uint32, importAllowed, llgrStale bool) {
-	if !importAllowed {
+func (a *Applier) applyEVPNIPPrefixGWLocked(rk vpnRouteKey, r *bgp.EVPNRoute, fam bgp.Family, prefix string, imp evpnL3Import, llgrStale bool) {
+	vrfs := imp.vrfs
+	if !imp.imported {
 		a.deleteRT5PendingLocked(rk)
 		a.removeVPNRoute(rk, nil)
-		a.logRT5Diagnostic(r, prefix, vpnImportDenied)
+		if !imp.bridgeOnly { // else logged once per RT set (noteRT5OnlyBridgeOnly)
+			a.logRT5Diagnostic(r, prefix, vpnImportDenied)
+		}
 		return
 	}
 	gw, err := netip.ParseAddr(r.GWIPAddr)

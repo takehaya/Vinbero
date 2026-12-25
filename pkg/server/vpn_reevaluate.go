@@ -59,9 +59,9 @@ type evpnImporters interface {
 // route targets: every received RT5 and host route of an RT2 is installed in
 // the global VRF (vrfbgp.Manager.ImportTargetsForEVPNL3). RT2s and RT3s fail
 // closed without a bridged binding, so EVPN has no other default. When the
-// end leaves no VRF that routes importing EVPN routes, as when the first
-// EVPN binding is that of an L2-only EVI, the warning says so and names the
-// bridge-only VRFs.
+// end leaves no VRF that routes with an EVPN import RT, as when the first
+// EVPN binding is that of an L2-only EVI, no RT5 is installed any more: the
+// warning says so and names the bridge-only VRFs.
 func warnEVPNL3DefaultChange(c vrfbgp.ImportFilterChange, logger *zap.Logger, evpn evpnImporters) {
 	before := c.Before == vrfbgp.ImportFilterDefaultAllow
 	after := c.After == vrfbgp.ImportFilterDefaultAllow
@@ -75,10 +75,10 @@ func warnEVPNL3DefaultChange(c vrfbgp.ImportFilterChange, logger *zap.Logger, ev
 			logger.Warn("a VRF binding declares EVPN route targets now; the RT5s and RT2 host routes installed in the global VRF move to the VRFs whose import RTs they match, and the others are removed")
 			return
 		}
-		logger.Warn("a VRF binding declares EVPN route targets now, but no VRF that routes imports EVPN routes "+
+		logger.Warn("a VRF binding declares EVPN route targets now, but no VRF that routes has an EVPN import RT "+
 			"(a bridge-only VRF, with a bridge facet and neither a device nor ACs, takes no L3 route): "+
-			"RT5s and RT2 host routes are no longer installed in the global VRF, and those installed there are removed; "+
-			"bind an EVPN import RT to the VRF that should take the L3 routes",
+			"no RT5 is installed any more, nor an RT2 host route that no symmetric IRB L3 VRF takes by its vpnv4 / vpnv6 import RTs, "+
+			"and those in the global VRF are removed; bind an EVPN import RT to the VRF that should take the L3 routes",
 			zap.Strings("bridge_only_vrfs", bridgeOnly))
 	case !before && after:
 		logger.Warn("no VRF binding declares EVPN route targets any more; every received RT5 and RT2 host route is installed in the global VRF again")

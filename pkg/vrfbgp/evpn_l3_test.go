@@ -107,9 +107,9 @@ func TestImportFilterKey_EVPNFollowsIRBL3VPNImportRTs(t *testing.T) {
 // The binding of a bridge-only VRF ends the default that places EVPN L3
 // routes in the global VRF, as every binding with an EVPN route target does:
 // a PE that only bridges EVPN installs no tenant's RT5 or host route in its
-// global VRF. EVPNImporters says then that no VRF that routes imports EVPN
-// routes; the L3 VRF of a symmetric IRB that takes host routes by vpnv4 RTs
-// is one that does, but alone it does not end the default.
+// global VRF. EVPNImporters says then that no VRF that routes has an EVPN
+// import RT, also with the L3 VRF of a symmetric IRB that takes host routes
+// by vpnv4 RTs, which takes no RT5 and alone does not end the default.
 func TestImportTargetsForEVPNL3_BridgeOnlyBindingEndsDefault(t *testing.T) {
 	m := NewManager()
 	if _, err := m.VRF().SetBridge("evi100", vrf.Bridge{Name: "br100", BdID: 100, Ifindex: 50}); err != nil {
@@ -140,8 +140,8 @@ func TestImportTargetsForEVPNL3_BridgeOnlyBindingEndsDefault(t *testing.T) {
 	if err := m.Bind(Binding{VRFName: "tenant", RD: "65000:10", ImportRTs: []string{"65000:10"}}); err != nil {
 		t.Fatal(err)
 	}
-	if routes, bridgeOnly := m.EVPNImporters(); !routes || !slices.Equal(bridgeOnly, []string{"evi100"}) {
-		t.Errorf("with the IRB L3 VRF: EVPNImporters = %v, %v; want true, [evi100]", routes, bridgeOnly)
+	if routes, bridgeOnly := m.EVPNImporters(); routes || !slices.Equal(bridgeOnly, []string{"evi100"}) {
+		t.Errorf("with the IRB L3 VRF: EVPNImporters = %v, %v; want false (it takes no RT5), [evi100]", routes, bridgeOnly)
 	}
 	if err := m.Unbind("evi100"); err != nil {
 		t.Fatal(err)
