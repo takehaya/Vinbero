@@ -8,6 +8,7 @@ import (
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	gobgpsrv "github.com/osrg/gobgp/v4/pkg/server"
+	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
@@ -31,6 +32,7 @@ func (s *Session) Subscribe(filter bgp.Family, handler bgp.RouteHandler) (func()
 	cbs := gobgpsrv.WatchEventMessageCallbacks{
 		OnPathUpdate: func(paths []*apiutil.Path, _ time.Time) {
 			for _, p := range paths {
+				s.warnRT5WithESIAndGW(p)
 				ev, ok := pathToRouteEvent(p)
 				if !ok {
 					continue // family Vinbero does not consume
@@ -79,6 +81,18 @@ func (s *Session) Subscribe(filter bgp.Family, handler bgp.RouteHandler) (func()
 	return cancel, nil
 }
 
+// warnRT5WithESIAndGW logs, once per received route, an RT5 that
+// pathToRouteEvent hands on as a withdraw because it carries both an ESI and
+// a GW IP Address. The rib snapshot (ListRoutes) skips such a route without a
+// line of its own, as the watch has already reported it.
+func (s *Session) warnRT5WithESIAndGW(p *apiutil.Path) {
+	if p.Withdrawal || !evpnRT5HasESIAndGW(p) {
+		return
+	}
+	s.logger.Warn("EVPN RT5 carries both a non-zero ESI and a GW IP address; treating it as a withdraw (RFC 9136 Sec. 3.2)",
+		zap.String("peer", p.PeerAddress.String()), zap.String("nlri", p.Nlri.String()))
+}
+
 // endOfRIBEvent converts the End-of-RIB marker a peer sent into a Vinbero
 // RouteEvent. A family Vinbero does not consume, or a marker without a
 // peer, returns ok=false.
@@ -105,6 +119,13 @@ func pathToRouteEventWithMetadata(p *apiutil.Path, bestKnown bool) (bgp.RouteEve
 	fam, ok := apiFamilyToVinbero(p.Family)
 	if !ok {
 		return bgp.RouteEvent{}, false
+	}
+	if !p.Withdrawal && evpnRT5HasESIAndGW(p) {
+		// RFC 9136 Sec. 3.2: treat it as a withdraw, which also takes back
+		// an earlier valid route of the same NLRI that this one replaced.
+		w := *p
+		w.Withdrawal = true
+		p = &w
 	}
 	llgrStale, noLLGR := decodeLLGRCommunities(p.Attrs)
 	ev := bgp.RouteEvent{

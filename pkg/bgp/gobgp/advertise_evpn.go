@@ -787,6 +787,12 @@ func encodeEVPNIPPrefixPath(r bgp.EVPNRoute) (*apiutil.Path, bgp.RouteKey, error
 	if err != nil {
 		return nil, bgp.RouteKey{}, err
 	}
+	if r.ESI != ([10]byte{}) && !gw.IsUnspecified() {
+		// RFC 9136 Sec. 3.2: the ESI and the GW IP Address name the
+		// overlay index and must not both be non-zero; a receiver treats
+		// such a route as a withdraw.
+		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5 cannot carry both a non-zero ESI and gw_ip_addr %q", r.GWIPAddr)
+	}
 	if r.L3SRv6SID == "" && (!gw.IsValid() || gw.IsUnspecified()) {
 		return nil, bgp.RouteKey{}, fmt.Errorf("EVPN RT5 requires either L3 SRv6 SID or non-unspecified GW IP address")
 	}
