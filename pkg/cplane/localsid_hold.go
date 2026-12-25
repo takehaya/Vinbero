@@ -177,15 +177,25 @@ func (l *LocalSIDSet) checkReinstall(owner bpf.OwnerTag, want LocalSID, got Allo
 	return nil
 }
 
-// identityMoved reports whether what got's prefix holds of got -- its live
-// entry, or the held marker its removal left -- carries another identity
-// than got's record resolves to now: the decap VRF was deleted and made
-// again under its name (another vrf_id), or the identity was unknown (its
-// VRF had no saved vrf_id, or an earlier version installed it with no row
-// and stamping could not name it). It is false when that cannot be told:
-// without identity rows, with a decap VRF that does not resolve (the
-// install refuses that), or with nothing of got at the prefix.
+// identityMoved reports whether got's prefix holds something other than got
+// under the identity got's record resolves to now: another owner's SID (an
+// operator's trigger_prefix, made while got's entry was gone), or got's own
+// entry or the held marker its removal left, under another identity -- the
+// decap VRF was deleted and made again under its name (another vrf_id), or
+// the identity was unknown (its VRF had no saved vrf_id, or an earlier
+// version installed it with no row and stamping could not name it). It is
+// false when that cannot be told: without identity rows, with a decap VRF
+// that does not resolve (the install refuses that), or with nothing at the
+// prefix.
 func (l *LocalSIDSet) identityMoved(owner bpf.OwnerTag, got AllocatedSID) (bool, error) {
+	if l.sids == nil {
+		return false, nil
+	}
+	prefix := got.dispatchPrefix()
+	ours, err := l.ownEntryOrHold(owner, prefix)
+	if err != nil || ours != entryOwn {
+		return ours == entryOther, err
+	}
 	h, ok := l.sids.(sidHoldOps)
 	if !ok {
 		return false, nil
@@ -194,10 +204,6 @@ func (l *LocalSIDSet) identityMoved(owner bpf.OwnerTag, got AllocatedSID) (bool,
 	if err != nil {
 		return false, nil
 	}
-	prefix := got.dispatchPrefix()
-	if ours, err := l.ownEntryOrHold(owner, prefix); err != nil || !ours {
-		return false, err
-	}
 	names, kept, err := h.SidRowNames(prefix, owner, id)
 	if err != nil {
 		return false, fmt.Errorf("local sid %q: read the identity of %s: %w", got.Name, prefix, err)
@@ -205,21 +211,35 @@ func (l *LocalSIDSet) identityMoved(owner bpf.OwnerTag, got AllocatedSID) (bool,
 	return kept && !names, nil
 }
 
-// ownEntryOrHold reports whether prefix holds owner's live entry or the
-// held marker.
-func (l *LocalSIDSet) ownEntryOrHold(owner bpf.OwnerTag, prefix string) (bool, error) {
+// entryAt is what ownEntryOrHold found at a prefix.
+type entryAt int
+
+const (
+	entryNone  entryAt = iota // nothing, or an entry with no owner
+	entryOwn                  // the owner's live entry, or the held marker
+	entryOther                // another owner's live entry
+)
+
+// ownEntryOrHold tells what prefix holds for owner.
+func (l *LocalSIDSet) ownEntryOrHold(owner bpf.OwnerTag, prefix string) (entryAt, error) {
 	actual, owned, err := l.sids.GetSidFunctionOwner(prefix)
 	if err != nil {
-		return false, err
+		return entryNone, err
 	}
 	if owned {
-		return actual == owner, nil
+		if actual == owner {
+			return entryOwn, nil
+		}
+		return entryOther, nil
 	}
 	entry, exists, err := l.exactSIDEntry(prefix)
 	if err != nil {
-		return false, err
+		return entryNone, err
 	}
-	return exists && entry != nil && bpf.IsHeldSidEntry(*entry), nil
+	if exists && entry != nil && bpf.IsHeldSidEntry(*entry) {
+		return entryOwn, nil
+	}
+	return entryNone, nil
 }
 
 // identityKept reports whether the identity row at prefix names the install

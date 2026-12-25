@@ -507,7 +507,15 @@ func (l *LocalSIDSet) removePersistentEntry(owner bpf.OwnerTag, got AllocatedSID
 		return err
 	}
 	if owned && actual != owner {
-		return fmt.Errorf("local sid %q at %s: %w", got.Name, prefix, bpf.ErrEntryOwnerMismatch)
+		// Another owner installed a SID at the recorded address (an
+		// operator's trigger_prefix, made while the record's own entry
+		// was gone). Nothing of got is there, and that SID is not got's
+		// to remove: an install of got's name moves to a new address
+		// (identityMoved).
+		l.logger.Warn("a local SID's recorded address holds another owner's SID; leaving it",
+			zap.String("owner", string(owner)), zap.String("name", got.Name), zap.String("prefix", prefix),
+			zap.String("entry_owner", string(actual)))
+		return nil
 	}
 	if !owned {
 		entry, exists, err := l.exactSIDEntry(prefix)

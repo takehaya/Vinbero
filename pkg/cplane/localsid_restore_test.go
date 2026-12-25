@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 // grantOf is the VRF ifindex granted to the aux index of sid, and whether
@@ -309,5 +310,70 @@ func TestRestoredSIDOfAGoneVRFIsNotHandedOver(t *testing.T) {
 	}
 	if _, ok := f.maps.entryFor(before[0].dispatchPrefix()); ok {
 		t.Error("the old SID's entry is still installed")
+	}
+}
+
+// While a restored SID's entry is gone (pinned maps off, so a restart
+// keeps only the inventory and its reservations), an operator creates a
+// SID with trigger_prefix at the recorded address. The plugin's
+// declaration does not touch the operator's SID: the name moves to a new
+// address, the SID after it in name order is still installed, and the
+// plugin can unregister, all with the operator's SID left as it was.
+func TestRestoredSIDLeavesAnOperatorSIDAtItsAddress(t *testing.T) {
+	f := newRestartFixture(t)
+	want := []LocalSID{{Name: "a", Locator: "main", Slot: 33}, {Name: "z", Locator: "main", Slot: 34}}
+	before := f.apply(want)
+	for _, got := range before {
+		if err := f.maps.DeleteSidFunction(got.dispatchPrefix(), ownerA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.start()
+	operator := &bpf.SidFunctionEntry{Action: 1}
+	recorded := byName(before, "a").dispatchPrefix()
+	if err := f.maps.CreateSidFunctionAs(recorded, operator, nil, bpf.OwnerRPC, sidhold.Operator("aa")); err != nil {
+		t.Fatal(err)
+	}
+
+	got, _, err := f.set.Apply(ownerA, want, unlimited)
+	if err != nil {
+		t.Fatalf("declaring with an operator SID at a recorded address: %v", err)
+	}
+	if a := byName(got, "a"); a.SID == byName(before, "a").SID || a.generation != 1 {
+		t.Errorf("a = %s generation %d, want a new generation's address", a.SID, a.generation)
+	}
+	if _, ok := f.maps.entryFor(byName(got, "z").dispatchPrefix()); !ok {
+		t.Error("the later SID was not installed")
+	}
+	if err := f.set.ReleaseOwner(ownerA); err != nil {
+		t.Fatalf("unregistering: %v", err)
+	}
+	if e, ok := f.maps.entryFor(recorded); !ok || *e != *operator {
+		t.Errorf("operator SID after unregistering: %+v %v", e, ok)
+	}
+}
+
+// The plugin unregisters before declaring again: its record at the
+// address the operator's SID took is dropped, and that SID is left.
+func TestUnregisterLeavesAnOperatorSIDAtARecordedAddress(t *testing.T) {
+	f := newRestartFixture(t)
+	before := f.apply([]LocalSID{{Name: "a", Locator: "main", Slot: 33}})
+	recorded := before[0].dispatchPrefix()
+	if err := f.maps.DeleteSidFunction(recorded, ownerA); err != nil {
+		t.Fatal(err)
+	}
+	f.start()
+	operator := &bpf.SidFunctionEntry{Action: 1}
+	if err := f.maps.CreateSidFunctionAs(recorded, operator, nil, bpf.OwnerRPC, sidhold.Operator("aa")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.set.ReleaseOwner(ownerA); err != nil {
+		t.Fatalf("unregistering: %v", err)
+	}
+	if n := len(f.set.inventoryRecords("", "")); n != 0 {
+		t.Errorf("%d records left", n)
+	}
+	if e, ok := f.maps.entryFor(recorded); !ok || *e != *operator {
+		t.Errorf("operator SID after unregistering: %+v %v", e, ok)
 	}
 }
