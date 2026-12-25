@@ -46,6 +46,13 @@ The aux index is read from the pinned entry, and the VRF ifindex is computed aga
 is missing or corrupt, startup is refused. With the store disabled, SID names live only in memory.
 For details, see [Local SIDs and daemon restart](cplane-plugin.md#local-sids-and-daemon-restart).
 
+If the store directory does not exist and cannot be created (a read-only file system, a container started without
+the volume), vinberod logs a warning and runs without the store: nothing is restored, and the control-plane plugin
+RPCs answer `failed_precondition` with an error that names the path, so no plugin is registered that a restart would
+lose. A store directory that exists stops the start when it cannot be opened (read, or written on its first use),
+because the plugins in it would be lost, and so does a path through a symbolic link whose target is missing (a volume
+that is not mounted there).
+
 The ResourceManager in `pkg/netresource/manager.go`:
 1. reads `state.json` at startup and checks the recorded Bridge / VRF devices over netlink
    - if there is a record of a VRF with table 253–255, it stops startup first ([vrf.md](vrf.md#kernel-device-facet)). In that case it does not make the decision in the next item either, and leaves the recorded members unchanged
