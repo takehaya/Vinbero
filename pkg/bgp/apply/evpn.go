@@ -1629,14 +1629,20 @@ func (a *Applier) syncESAttachmentLocked(esi [bpf.ESILen]byte) *bpf.EsiEntry {
 	return entry
 }
 
-// electDF runs the RFC 8584 default DF election for an ESI and writes the
-// winner to esi_map. It is a no-op unless this PE locally attaches the ESI. The
-// candidate set is the union of the RT4-advertised member PE sources and this
-// PE's own local source; sorted numerically, the DF is index (ETag mod N).
-// ELAN uses a single Ethernet Tag (0), so this picks the lowest PE in the
-// ordered list -- deterministic and identical across PEs that see the same
-// membership. entry is esi's esi_map entry as refreshESLocal read it (nil when
-// the read failed). The caller must hold a.evpn.esMu (it reads esMembers).
+// electDF elects the DF of an ESI and writes the winner to esi_map. It is a
+// no-op unless this PE locally attaches the ESI. The candidate set is the union
+// of the RT4 next hops of the member PEs and this PE's own local source; the
+// DF is the numerically lowest of them, for the whole segment -- deterministic
+// and identical across PEs that see the same membership. esi_map holds one DF
+// per ESI. This is not the default DF election of RFC 7432 section 8.5, which
+// orders the candidates by the RT4's Originating Router's IP Address and
+// elects per VLAN V the candidate with ordinal (V mod N). The two agree only
+// when every RT4 carries the same IPv6 address as originating IP and next hop
+// and V mod N is 0 for the value each other PE uses as V (the service VLAN, or
+// in some implementations the EVI or a configured ID), so a segment shared with
+// another implementation can end up with two DFs or none. entry is esi's
+// esi_map entry as refreshESLocal read it (nil when the read failed). The
+// caller must hold a.evpn.esMu (it reads esMembers).
 func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 	if entry == nil || entry.LocalAttached == 0 {
 		return // not locally attached (or unread): membership recorded only, no map write
@@ -1670,8 +1676,7 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 	}
 	slices.SortFunc(cands, func(x, y netip.Addr) int { return x.Compare(y) })
 
-	const etag = 0 // ELAN: single Ethernet Tag
-	df := cands[etag%len(cands)]
+	df := cands[0]
 	if _, err := a.fdbBd.SetEsiDfPe(esi, df.As16()); err != nil {
 		a.logger.Error("set EVPN DF",
 			zap.String("df", df.String()), zap.Error(err))
