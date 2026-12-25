@@ -14,6 +14,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/vinbero"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // sharedEsiMap is esi_map in memory, shared by the applier and the
@@ -167,6 +168,27 @@ func TestApplier_EVPNDFKeepsOperatorDFUntilRT4(t *testing.T) {
 	a.ReelectDF(testESI) // es create again
 	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
 		t.Errorf("DF = %s after the operator writes the segment again, want fd00:9:9::", got)
+	}
+}
+
+// A kept DF that is another PE is logged at Warn: when that PE is down, no
+// PE forwards BUM to the segment. One that is this PE is not.
+func TestApplier_EVPNDFWarnsWhenKeptDFIsAnotherPE(t *testing.T) {
+	for _, tc := range []struct {
+		operator string
+		warns    int
+	}{{"fd00:9:9::", 1}, {"fd00:1:1::", 0}} {
+		a, fh := evpnApplier(t)
+		core, logs := observer.New(zap.WarnLevel)
+		a.logger = zap.New(core)
+		seedLocalEsi(fh, testESI, "fd00:1:1::")
+		a.SetESBook(&fakeDFBook{fh: fh, operator: map[[bpf.ESILen]byte][bpf.IPv6AddrLen]byte{
+			testESI: netip.MustParseAddr(tc.operator).As16(),
+		}})
+		a.ReelectDF(testESI)
+		if got := logs.FilterMessageSnippet("EVPN DF kept").Len(); got != tc.warns {
+			t.Errorf("operator DF %s: %d warnings, want %d", tc.operator, got, tc.warns)
+		}
 	}
 }
 

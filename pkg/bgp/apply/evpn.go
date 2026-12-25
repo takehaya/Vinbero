@@ -1790,9 +1790,11 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 	slices.SortFunc(cands, func(x, y netip.Addr) int { return x.Compare(y) })
 
 	df := cands[0]
-	msg := "EVPN DF elected"
+	msg, warn := "EVPN DF elected", false
 	if op, ok := a.keptOperatorDF(esi, len(cands)); ok {
 		df, msg = netip.AddrFrom16(op), "EVPN DF kept as the operator set it: no RT4 of another PE"
+		// That PE may be down: then no PE of the segment forwards BUM to it.
+		warn = df != local
 	}
 	if err := a.writeDF(esi, df.As16()); err != nil {
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -1802,6 +1804,11 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 		}
 		a.logger.Error("set EVPN DF",
 			zap.String("df", df.String()), zap.Error(err))
+		return
+	}
+	if warn {
+		a.logger.Warn("EVPN DF kept as the operator set it, another PE, while no RT4 of another PE is there: this PE forwards no BUM to the segment; if that PE is down, give the DF with es df-set or es df-clear",
+			zap.String("esi", bpf.FormatESI(esi)), zap.String("df", df.String()))
 		return
 	}
 	a.logger.Info(msg,
