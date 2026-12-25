@@ -16,18 +16,20 @@ See the [Plugin SDK documentation](../../../docs/design/en/plugin-sdk.md) for ho
 
 ```mermaid
 graph LR
-    host1[host1<br/>172.0.1.1] -->|IPv4| router1[router1<br/>H.Encaps]
-    router1 -->|SRv6| router2[router2 / Vinbero XDP<br/>SID: fc00:2::32<br/>Plugin Counter]
-    router2 -->|SRv6| router3[router3<br/>End]
-    router3 -->|IPv4| host2[host2<br/>172.0.2.1]
+    host1[host1<br/>fc00:101::1] -->|IPv6| router1[router1<br/>H.Encaps]
+    router1 -->|SRv6| router2[router2 / Vinbero XDP<br/>SID: fc00:2::32<br/>Plugin Counter + End]
+    router2 -->|SRv6| router3[router3<br/>fc00:3::3, decap]
 ```
 
 Packets flow in this order:
-1. host1 sends a ping.
+1. host1 sends a ping6 to fc00:3::3.
 2. router1 encapsulates it with Linux's native H.Encaps, using the Segment List [fc00:2::32, fc00:3::3].
 3. router2 (Vinbero XDP) tail-calls into the plugin at fc00:2::32.
-   - `plugin_counter` counts the packet and returns XDP_PASS.
-4. The kernel stack carries out the rest of the SRv6 processing.
+   - `plugin_counter` counts the packet and tail-calls vinbero's built-in End in `sid_endpoint_progs`.
+   - End advances the segment list to fc00:3::3 and forwards the packet to router3.
+4. router3 owns fc00:3::3 and the segment list has ended, so its kernel decapsulates the packet and answers the ping.
+
+The plugin does not return `XDP_PASS`: that would hand the packet to router2's kernel with fc00:2::32 still its destination, and the kernel, which does not own the SID, would not process it.
 
 ## Plugin implementation
 
@@ -46,7 +48,9 @@ VINBERO_PLUGIN(plugin_counter)
     if (counter)
         __sync_fetch_and_add(counter, 1);
 
-    return XDP_PASS;
+    // Hand the packet to the built-in End.
+    bpf_tail_call(ctx, &sid_endpoint_progs, SRV6_LOCAL_ACTION_END);
+    return XDP_DROP;
 }
 ```
 
@@ -89,6 +93,10 @@ sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8
 # Point the SID at the plugin
 sudo ip netns exec plgcnt-router2 ../../../out/bin/vinbero -s http://127.0.0.1:8082 \
   sid create --trigger-prefix fc00:2::32/128 --action 32
+
+# Point router1's encap route at the plugin SID
+sudo ip netns exec plgcnt-router1 ip -6 route replace fc00:3::/64 \
+  encap seg6 mode encap segs fc00:2::32,fc00:3::3 dev plgcnt-rt1rt2
 ```
 
 ### 3. Test

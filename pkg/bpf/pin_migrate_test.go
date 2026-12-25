@@ -22,9 +22,15 @@ import (
 // validator alone keeps plugins from writing them.
 var programWrittenReadOnlyMaps = []string{"fdb_map", "headend_l2_ext_map", "tailcall_ctx_map"}
 
+// unflaggedReadOnlyMaps are the shared read-only maps no program writes
+// that are still created without BPF_F_RDONLY_PROG. The validator refuses a
+// plugin write to them as integrity maps, whatever ro_enforce says.
+var unflaggedReadOnlyMaps = []string{"sr_policy_map"}
+
 // Every map plugins may read but not write carries BPF_F_RDONLY_PROG, so the
 // kernel refuses a plugin's store however the plugin derives the pointer;
-// only the maps vinbero's programs write are left to the validator.
+// only the maps vinbero's programs write, and the listed unflagged ones,
+// are left to the validator.
 func TestReadOnlyMapsCarryRdonlyProg(t *testing.T) {
 	spec, err := LoadBpf()
 	if err != nil {
@@ -37,8 +43,12 @@ func TestReadOnlyMapsCarryRdonlyProg(t *testing.T) {
 			continue
 		}
 		flagged := ms.Flags&unix.BPF_F_RDONLY_PROG != 0
-		if written := slices.Contains(programWrittenReadOnlyMaps, name); flagged == written {
-			t.Errorf("%s: BPF_F_RDONLY_PROG=%v, want %v", name, flagged, !written)
+		unflagged := slices.Contains(programWrittenReadOnlyMaps, name) || slices.Contains(unflaggedReadOnlyMaps, name)
+		if flagged == unflagged {
+			t.Errorf("%s: BPF_F_RDONLY_PROG=%v, want %v", name, flagged, !unflagged)
+		}
+		if _, integrity := integrityMapNames[name]; slices.Contains(unflaggedReadOnlyMaps, name) && !integrity {
+			t.Errorf("%s has no BPF_F_RDONLY_PROG and is not an integrity map: a plugin write would only be warned about", name)
 		}
 	}
 }

@@ -12,7 +12,8 @@
 //   - No flavors. A SID with PSP, USP or USD is dropped.
 //   - No redirect. A plugin cannot call bpf_redirect (ForbiddenHelpers), so
 //     when the FIB resolves the next segment the packet goes to the kernel,
-//     which forwards it. The built-in redirects it from XDP instead.
+//     which forwards it. The built-in redirects it from XDP instead, with
+//     the next hop's MAC addresses; the plugin leaves the frame's own.
 //   - The packet is changed in a subprogram (plugin_end_process). The
 //     plugin validator refuses a store in the entry body whose target it
 //     cannot resolve to a map, and a store into the packet is one, so a
@@ -32,20 +33,23 @@
 #include "core/srv6_fib.h"
 
 // The FIB lookup on the new destination. A drop stays a drop; anything
-// else goes to the kernel, which also forwards a resolved packet.
+// else goes to the kernel, which also forwards a resolved packet. A
+// resolved lookup writes the next hop's MAC addresses, and the frame must
+// not carry them to the kernel: addressed to another host, it would be
+// dropped as PACKET_OTHERHOST instead of forwarded. So the lookup writes
+// them into a scratch header and the frame keeps the addresses it came in
+// with.
 static __always_inline int plugin_end_forward(struct xdp_md *ctx, __u16 l3_offset)
 {
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
-    struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end)
-        return XDP_DROP;
     struct ipv6hdr *ip6h = data + l3_offset;
     if ((void *)(ip6h + 1) > data_end)
         return XDP_DROP;
 
+    struct ethhdr next_hop;
     __u32 oif;
-    int fib = srv6_fib_lookup_v6_core(ctx, ip6h, eth, &oif, &ip6h->daddr,
+    int fib = srv6_fib_lookup_v6_core(ctx, ip6h, &next_hop, &oif, &ip6h->daddr,
                                       ctx->ingress_ifindex);
     return fib == FIB_RESULT_DROP ? XDP_DROP : XDP_PASS;
 }
