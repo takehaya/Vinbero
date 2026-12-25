@@ -7,8 +7,11 @@ import (
 	"testing"
 
 	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netlink/nl"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
+
+	"github.com/takehaya/vinbero/pkg/netlinksub"
 )
 
 // routeKind is one kind of route a VRF table can hold, and whether
@@ -285,5 +288,32 @@ func TestRouteReplacedByOneNotRedistributed(t *testing.T) {
 				t.Errorf("sink got %v, want %v", sink.calls, tc.want)
 			}
 		})
+	}
+}
+
+// A static default route, which the kernel sends without RTA_DST, is
+// redistributed as 0.0.0.0/0 or ::/0 (a PE sending the VPN a default); the
+// unreachable default of protocol boot that Vinbero adds to a VRF table is not.
+func TestDefaultRouteIsRedistributed(t *testing.T) {
+	protos := map[int]struct{}{unix.RTPROT_STATIC: {}}
+	for _, tc := range []struct {
+		family, proto, typ int
+		want               string
+	}{
+		{family: unix.AF_INET, proto: unix.RTPROT_STATIC, typ: unix.RTN_UNICAST, want: "0.0.0.0/0"},
+		{family: unix.AF_INET6, proto: unix.RTPROT_STATIC, typ: unix.RTN_UNICAST, want: "::/0"},
+		{family: unix.AF_INET, proto: unix.RTPROT_BOOT, typ: unix.RTN_UNREACHABLE},
+		{family: unix.AF_INET6, proto: unix.RTPROT_BOOT, typ: unix.RTN_UNREACHABLE},
+	} {
+		msg := nl.NewRtMsg()
+		msg.Family, msg.Protocol, msg.Type, msg.Table = uint8(tc.family), uint8(tc.proto), uint8(tc.typ), 100
+		r, ok, err := netlinksub.DecodeRoute(msg.Serialize())
+		if err != nil || !ok {
+			t.Fatalf("DecodeRoute: %v %v", ok, err)
+		}
+		p, ok := redistributed(protos, &r)
+		if got := map[bool]string{true: p.String()}[ok]; got != tc.want {
+			t.Errorf("default route of family %d, protocol %d: redistributed %q, want %q", tc.family, tc.proto, got, tc.want)
+		}
 	}
 }

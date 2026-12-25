@@ -353,3 +353,45 @@ func copyMapEntries(from, to *ebpf.Map) error {
 	}
 	return nil
 }
+
+// RemoveControlPins removes, at a start with pin_maps off, the control maps
+// an earlier run with pin_maps on left pinned under PinPath: the collection's
+// (pinnedControlMaps and pinnedRebuiltMaps), the SID identity rows (SidIdentMapName), and the
+// copies a migration that stopped half way left beside them. This run keeps
+// its maps unpinned, so what it changes never reaches those pins, and a later
+// start with pin_maps on would otherwise take them back as the state of two
+// runs ago. A program still attached through a pinned link keeps the maps it
+// was loaded with; only their names go. It returns the names it removed.
+// Nothing else under PinPath is touched: the links/ directory has its own
+// handling (NewVinbero), and a name this package did not pin is not its own.
+// The caller holds the pin directory's lock (LockInstance), so no other
+// vinberod uses these pins, and calls it only once its start is complete
+// (Vinbero.RemoveStaleControlPins).
+func RemoveControlPins(cfg *config.Config) ([]string, error) {
+	if cfg == nil || cfg.Setting.PinMaps.Enabled {
+		return nil, nil
+	}
+	// A pin that cannot be removed does not keep the others: a later start
+	// with pin_maps on adopts whichever pins are left, so the fewer the
+	// better.
+	dir := PinPath(cfg)
+	names := make([]string, 0, 2*len(pinnedControlMaps)+2)
+	for _, name := range pinnedControlMaps {
+		names = append(names, name, name+migratingPinSuffix)
+	}
+	names = append(names, pinnedRebuiltMaps...)
+	names = append(names, SidIdentMapName, SidIdentMapName+sidIdentReplacingSuffix)
+	var removed []string
+	var errs error
+	for _, name := range names {
+		err := os.Remove(filepath.Join(dir, name))
+		switch {
+		case err == nil:
+			removed = append(removed, name)
+		case !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ENOTDIR):
+			// ENOTDIR: the path is not a directory, so nothing is pinned there.
+			errs = errors.Join(errs, err)
+		}
+	}
+	return removed, errs
+}

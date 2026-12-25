@@ -133,7 +133,7 @@ func TestVrfServer_BridgeDetachChecksTheBridgeTheNameHoldsNow(t *testing.T) {
 // was re-created outside Vinbero) hands the binding to the exporter again,
 // which re-makes the SIDs it advertises on the new ifindex. A failed
 // hand-over is reported with the VRF, and a create repeated at the same
-// ifindex retries it.
+// ifindex retries it and only logs a refusal.
 func TestVrfServer_CreateMovesAutoAdvertiseToARecreatedDevice(t *testing.T) {
 	s, _, dev := newTestVrfServerFull()
 	exp := &fakeVrfExporter{}
@@ -184,7 +184,14 @@ func TestVrfServer_CreateMovesAutoAdvertiseToARecreatedDevice(t *testing.T) {
 	if len(m.Created) != 1 || len(m.Errors) != 1 || !strings.Contains(m.Errors[0].Reason, "locator gone") {
 		t.Fatalf("failed hand-over: %+v, want the VRF and an error naming the cause", m)
 	}
-	// Repeating the create at the same ifindex retries the hand-over.
+	// Repeating the create at the same ifindex retries the hand-over. A
+	// refusal there is not the create's: it is logged, and the create
+	// succeeds.
+	dev.next = 2
+	refused := func() int { return logs.FilterMessageSnippet("auto-advertise refuses the binding").Len() }
+	if m := create(); len(m.Errors) != 0 || len(m.Created) != 1 || m.Created[0].GetIfindex() != 102 || refused() != 1 {
+		t.Fatalf("repeated create, still refused: %+v, %d warnings; want the VRF, no error and one warning", m, refused())
+	}
 	exp.addErr = nil
 	dev.next = 2
 	if m := create(); len(m.Errors) != 0 || m.Created[0].GetIfindex() != 102 || exp.enabled["blue"].RD != "65000:1" {
@@ -349,4 +356,64 @@ func TestVrfServer_BridgeReattachKeepsAnotherBridgesWatch(t *testing.T) {
 	if !slices.Contains(neigh.unregistered, 42) || neigh.registered[77] != 100 {
 		t.Fatalf("SVI watch: registered %v, unregistered %v; want 77 and 42 let go", neigh.registered, neigh.unregistered)
 	}
+}
+
+// A create at the ifindex the record has still reports a refusal that
+// leaves auto-advertise off the device: the exporter still advertising on
+// the old ifindex after an earlier create moved the device, or a refusal
+// that disabled a VRF it advertised. A refusal that leaves the VRF
+// advertised on the device is only logged.
+func TestVrfServer_RepeatedCreateReportsARefusalThatLeavesTheDevice(t *testing.T) {
+	binding := vrfbgp.Binding{VRFName: "blue", RD: "65000:1", DefaultLocator: "LOC1", Redistribute: []string{"static"}}
+	setup := func(t *testing.T) (*VrfServer, *fakeVrfExporter, *fakeVrfDeviceOps, func() *v1.VrfCreateResponse) {
+		t.Helper()
+		s, _, dev := newTestVrfServerFull()
+		exp := &fakeVrfExporter{ifindex: map[string]uint32{}}
+		s.SetExporter(exp)
+		create := func() *v1.VrfCreateResponse {
+			t.Helper()
+			resp, err := s.VrfCreate(context.Background(), connect.NewRequest(&v1.VrfCreateRequest{
+				Vrfs: []*v1.Vrf{{Name: "blue", TableId: 100}},
+			}))
+			if err != nil {
+				t.Fatalf("VrfCreate: %v", err)
+			}
+			return resp.Msg
+		}
+		if m := create(); len(m.Errors) != 0 { // ifindex 100
+			t.Fatalf("first create: %+v", m)
+		}
+		s.bindings.(*fakeBindings).bindings = map[string]vrfbgp.Binding{"blue": binding}
+		exp.enabled = map[string]vrfbgp.Binding{"blue": binding}
+		exp.ifindex["blue"] = 100
+		return s, exp, dev, create
+	}
+
+	t.Run("still on the old ifindex", func(t *testing.T) {
+		_, exp, dev, create := setup(t)
+		exp.addErr, exp.keepOnErr = fmt.Errorf("locator gone"), true
+		if m := create(); len(m.Errors) != 1 || m.Created[0].GetIfindex() != 101 { // the device was re-created
+			t.Fatalf("create at a new ifindex: %+v, want the error", m)
+		}
+		dev.next = 1
+		if m := create(); len(m.Errors) != 1 || !strings.Contains(m.Errors[0].Reason, "locator gone") {
+			t.Fatalf("repeated create: %+v, want the error while the exporter is on ifindex 100", m)
+		}
+	})
+	t.Run("disabled by the refusal", func(t *testing.T) {
+		_, exp, dev, create := setup(t)
+		exp.addErr = fmt.Errorf("install End.DT4 SID: full")
+		dev.next = 0
+		if m := create(); len(m.Errors) != 1 || m.Created[0].GetIfindex() != 100 {
+			t.Fatalf("create: %+v, want the error of a refusal that disabled the VRF", m)
+		}
+	})
+	t.Run("kept on the device", func(t *testing.T) {
+		_, exp, dev, create := setup(t)
+		exp.addErr, exp.keepOnErr = fmt.Errorf("locator gone"), true
+		dev.next = 0
+		if m := create(); len(m.Errors) != 0 {
+			t.Fatalf("create: %+v, want no error while the exporter advertises on ifindex 100", m)
+		}
+	})
 }

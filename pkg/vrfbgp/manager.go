@@ -557,18 +557,9 @@ func (m *Manager) VRF() *vrf.Manager { return m.vrf }
 // global VRF (id 0). The two locks are independent (Ensure takes vrf.Manager's,
 // not held here), so ordering them this way is free of deadlock.
 func (m *Manager) Bind(b Binding) error {
-	if b.VRFName == "" {
-		return ErrEmptyVRFName
-	}
-	if _, err := ParseEndpointBehavior(uint32(b.EndpointBehavior)); err != nil {
-		return err
-	}
-	evpnRT5, err := ParseEVPNRT5Config(b.EVPNRT5)
+	evpnRT5, err := checkBinding(b)
 	if err != nil {
 		return err
-	}
-	if b.EndpointBehavior != 0 && evpnRT5.Enabled {
-		return fmt.Errorf("vrfbgp: vrf %q: evpn_rt5.enabled cannot be combined with endpoint_behavior (claimed SID)", b.VRFName)
 	}
 	b.EVPNRT5 = evpnRT5
 	// VRF identity is independent of the binding's lifetime.
@@ -587,6 +578,34 @@ func (m *Manager) Bind(b Binding) error {
 	prev := m.bindings[b.VRFName]
 	m.mutateLocked(func() { m.putLocked(b) }, prev, b)
 	return nil
+}
+
+// Check returns the error Bind refuses b with for a fault of b itself, and
+// changes nothing. A caller that acts on b before it binds it (the exporter
+// withdraws the VRF's routes for a binding without redistribute) checks it
+// first, so a binding Bind would refuse costs nothing.
+func (m *Manager) Check(b Binding) error {
+	_, err := checkBinding(b)
+	return err
+}
+
+// checkBinding is the check of Bind and Check. It returns b's EVPN RT5
+// configuration normalized.
+func checkBinding(b Binding) (EVPNRT5Config, error) {
+	if b.VRFName == "" {
+		return EVPNRT5Config{}, ErrEmptyVRFName
+	}
+	if _, err := ParseEndpointBehavior(uint32(b.EndpointBehavior)); err != nil {
+		return EVPNRT5Config{}, err
+	}
+	evpnRT5, err := ParseEVPNRT5Config(b.EVPNRT5)
+	if err != nil {
+		return EVPNRT5Config{}, err
+	}
+	if b.EndpointBehavior != 0 && evpnRT5.Enabled {
+		return EVPNRT5Config{}, fmt.Errorf("vrfbgp: vrf %q: evpn_rt5.enabled cannot be combined with endpoint_behavior (claimed SID)", b.VRFName)
+	}
+	return evpnRT5, nil
 }
 
 // Unbind removes the binding for vrfName. The VRF object itself is left intact
@@ -693,7 +712,9 @@ func (m *Manager) BindingByRD(rd string) (Binding, bool) {
 	return Binding{}, false
 }
 
-// List returns a snapshot of every binding.
+// List returns a snapshot of every binding, sorted by VRF name, so a walk
+// over it (the boot loops that enable auto-advertise and reserve saved
+// SIDs) goes in the same order on every start.
 func (m *Manager) List() []Binding {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -701,6 +722,7 @@ func (m *Manager) List() []Binding {
 	for _, b := range m.bindings {
 		out = append(out, m.StampSaved(b))
 	}
+	slices.SortFunc(out, func(a, b Binding) int { return strings.Compare(a.VRFName, b.VRFName) })
 	return out
 }
 

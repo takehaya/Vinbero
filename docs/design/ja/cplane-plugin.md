@@ -750,8 +750,9 @@ message は設定の名前と許す値を示します。
 を hold の間だけ止めるので、伝搬にかかる 25 秒と T_stale が hold に収まれば安全
 です。hold が 0 (既定) のときは何も守れませんが、配送を待つ 5 秒の猶予は以前から
 あるので、5 秒までは許します。古い転送を避けたい operator は `REMOVE` または
-`STRICT` を選びます。この検査は、自 node の設定を domain 全体で同じものとみなして
-います。
+`STRICT` を選びます。この検査は、自 node の設定を domain 全体で同じものとみなし、
+node が再起動しても保留を続けるものとみなしています。再起動を越えて保留を続けるには、
+その node で `settings.pin_maps` が要ります ([configuration.md](configuration.md#settingssid_hold_time_sec))。
 
 keyed group を持つ owner には、宣言が無くても sweeper が 30 秒ごとに全量 apply
 をして、reconciler の外で変わった entry を直します。apply が失敗したときは、次の
@@ -1484,7 +1485,7 @@ session 側で producer を記録し、withdraw は自分が出した経路に�
 生きた経路を消し、消された側は広告し続けているつもりのままになります。
 
 重複した advertise も拒否します。1 NLRI に 1 path しか無いので、上書きは
-先に出した producer の UUID を捨てることになり、後から出した側が withdraw
+先に出した producer の path の記録を捨てることになり、後から出した側が withdraw
 すると経路自体が消えるのに、先に出した側は広告中のつもりで戻しません。
 先に出した方が保持し、拒否された側には理由を返します。
 
@@ -1649,7 +1650,7 @@ capability が何であれ観測と log だけをする plugin として起動�
 | code | 拒否の理由 |
 |---|---|
 | `INVALID_ARGUMENT` | 登録の内容の誤り。名前、family、module、plugin が受け付けない config、input policy (route target の無い grant、未知の family、範囲外の値など)、委譲に要る capability や scope の不足が当たる。内容か、それが前提とする daemon の設定を直さない限り通らない。 |
-| `FAILED_PRECONDITION` | 要求したものを別の登録が持っている。behavior、slot、locator、委譲の衝突と、登録されている、または unrestored の plugin の input policy の変更が当たる。持っている側を `unregister` すれば、この理由では拒否されなくなる。 |
+| `FAILED_PRECONDITION` | 要求したものを別の登録が持っている。behavior、slot、locator、委譲の衝突と、登録されている、または unrestored の plugin の input policy の変更が当たる。持っている側を `unregister` すれば、この理由では拒否されなくなる。起動時に plugin store の directory を作れなかったときも、plugin のすべての呼び出しがこれを返す。message は path を示し、使える path で再起動するまで続く ([persistence.md](persistence.md))。 |
 | `PERMISSION_DENIED` | native plugin が設定で無効になっている。 |
 | `INTERNAL` | 上のどれでもない失敗。daemon 側の失敗のほか、module が初期化や configure を最後まで実行できなかった場合も含む。 |
 
@@ -2159,7 +2160,7 @@ headend を組み立て、input policy が無いときは適用失敗後に tick
 登録内容は `guest.Grants()` で読み、設定は `jsonconfig` で JSON として decode します。
 `jsonconfig` は `schema_version` を必須とし、未知の key、大文字小文字が json 名と
 一致しない key、同じ object 内で重複した key、`null`、複数の JSON 値を、どの階層でも
-拒否します。`encoding/json` を使うので base SDK とは別 package にしています。
+(配列の中と map の値の中でも) 拒否します。固定長の Go の配列より多い要素も拒否します。`encoding/json` を使うので base SDK とは別 package にしています。
 
 daemon 無しで試すための harness が `sdk/go/cplaneharness` にあります。
 daemon と同じ runtime を回し、capability 面だけ記録用に差し替えます。

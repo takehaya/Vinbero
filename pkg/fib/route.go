@@ -24,6 +24,8 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+
+	"github.com/takehaya/vinbero/pkg/netlinksub"
 )
 
 // routeProtocol marks every FIB entry Vinbero installs as BGP-originated.
@@ -197,19 +199,21 @@ func (*KernelInjector) Delete(prefix netip.Prefix) error {
 	return nil
 }
 
+// List reads the main table in one dump of both families and decodes only
+// where each route sends a packet (netlinksub), so a route of another
+// program that the netlink library cannot decode, such as a seg6
+// encapsulation with an HMAC TLV, does not fail the listing. Vinbero's own
+// routes carry no encapsulation.
 func (*KernelInjector) List() ([]Route, error) {
 	nlRoutes, err := listComplete(func() ([]netlink.Route, error) {
-		// Without RT_FILTER_TABLE netlink skips the other tables before it
-		// decodes their routes. With it, a route it cannot decode in any
-		// table fails the whole listing.
-		return netlink.RouteListFiltered(netlink.FAMILY_ALL, ownedRoute(nil), netlink.RT_FILTER_PROTOCOL)
+		return netlinksub.ListTableProtocolRoutesNoEncap(netlink.FAMILY_ALL, unix.RT_TABLE_MAIN, routeProtocol)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("fib: list routes: %w", err)
 	}
 	out := make([]Route, 0, len(nlRoutes))
 	for i := range nlRoutes {
-		// netlink has no filter for the metric.
+		// The kernel has no filter for the metric.
 		if nlRoutes[i].Priority != RouteMetric {
 			continue
 		}

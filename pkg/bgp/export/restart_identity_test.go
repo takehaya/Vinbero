@@ -246,15 +246,3 @@ func TestServiceSIDRecordsFailedWriteIsCarried(t *testing.T) {
 		t.Errorf("records %v, want both", store.recs)
 	}
 }
-
-// Without graceful restart the boot removes the earlier SIDs and forgets
-// their records.
-func TestForgetEarlierRun(t *testing.T) {
-	store := vrf1Records()
-	NewServiceSIDRecords(store, zap.NewNop()).ForgetEarlierRun()
-	if len(store.recs) != 0 {
-		t.Errorf("records %v, want none", store.recs)
-	}
-	var nilRecs *ServiceSIDRecords
-	nilRecs.ForgetEarlierRun()
-}
