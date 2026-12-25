@@ -351,11 +351,10 @@ func (a *Applier) removeUnicastLocked(p netip.Prefix) error {
 // tell what the kernel holds. A route written before stays meanwhile, since
 // removing it could leave an announced prefix without one for longer than the
 // failure lasts. When it takes one, that ends what was pending for p, unless
-// the write over a next hop p prefers failed for another reason than the
-// kernel refusing its gateway (a full socket buffer, a timeout): p then stays
-// pending over the route written, so the unicast pass tries that next hop
-// again, which no change of the kernel's routes would. Callers hold
-// a.unicast.mu.
+// the write over a next hop p prefers failed in a way the same write can get
+// past (writeRetryable: a full socket buffer, a timeout): p then stays pending
+// over the route written, so the unicast pass tries that next hop again, which
+// no change of the kernel's routes would. Callers hold a.unicast.mu.
 func (a *Applier) installUnicastLocked(p netip.Prefix) error {
 	var refused []error
 	var tried []fib.NextHop
@@ -370,7 +369,7 @@ func (a *Applier) installUnicastLocked(p netip.Prefix) error {
 		tried = append(tried, via...)
 		if err := a.fib.Add(r); err != nil {
 			refused = append(refused, fmt.Errorf("next hop %s: %w", nh, err))
-			retry = retry || !gatewayRefused(err)
+			retry = retry || writeRetryable(err)
 			continue
 		}
 		a.unicastInstalledLocked(p, unicastRoute{hop: nh, via: via}, refused, retry)

@@ -233,6 +233,9 @@ func TestUnicastTransientFailureIsRetried(t *testing.T) {
 				if n := logs.FilterMessage("pending unicast route installed").Len(); n != 0 {
 					t.Errorf("%d lines that the pending route was installed, want none while it waits", n)
 				}
+				if requests.Load() != 1 {
+					t.Errorf("%d requests for the pass, want the first one only", requests.Load())
+				}
 				delete(kf.fail, hopA)
 				want := hopA
 				if end == "refused" {
@@ -254,6 +257,40 @@ func TestUnicastTransientFailureIsRetried(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A retry over the same route is warned about again when its errors change:
+// here a third path, preferred to the one written, that fails too.
+func TestUnicastRetryWarnsWhenCauseChanges(t *testing.T) {
+	fromC := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8:ff::1")}
+	kf := newRefusingFib()
+	core, logs := observer.New(zapcore.WarnLevel)
+	a := newUnicastApplier(t, kf, false, zap.New(core))
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+	kf.fail[hopA] = unix.ENOBUFS
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	kf.fail[hopC] = unix.ETIMEDOUT
+	a.Apply(unicastFrom(fromC, sharedPrefix, hopC))
+	_ = a.ReconcileUnicast()
+	wantGateway(t, kf, hopB)
+	if n := logs.FilterMessage("unicast route installed over a less preferred path").Len(); n != 2 {
+		t.Errorf("%d warnings, want one per set of errors (2)", n)
+	}
+}
+
+// An error the same write fails with again, such as one the netlink library
+// raises before the kernel sees the route, is not retried: the prefix goes
+// over the next path and is not pending, as with a refused gateway.
+func TestUnicastLastingFailureIsNotRetried(t *testing.T) {
+	kf := newRefusingFib()
+	a := newUnicastApplier(t, kf, false, zap.NewNop())
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+	kf.fail[hopA] = errors.New("gateway, source, and destination ip are not the same IP family")
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	wantGateway(t, kf, hopB)
+	if pending, _ := unicastState(a, sharedPrefix); pending {
+		t.Error("pending after an error a retry cannot get past")
 	}
 }
 
