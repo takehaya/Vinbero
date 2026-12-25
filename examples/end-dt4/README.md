@@ -62,12 +62,11 @@ phase of `test.sh` shows the difference once Vinbero manages the VRF:
 - `vinbero vrf create --name vrf100 --table-id 100` adopts the device and
   adds an IPv4 and an IPv6 `unreachable default` to table 100. The same
   packets now stop in the VRF table
-- the kernel seg6 route in table 100 that carried host2 to host1 needs the
-  main table for its outer header too, so Vinbero takes over:
-  `vinbero hv4 create --vrf vrf100` encapsulates the packets from the
-  vrf100 AC (a packet is looked up in the headend entries of its ingress
-  VRF, so the entry is made in vrf100), and their outer header is looked
-  up in the main table
+- the kernel seg6 route in table 100 that carried host2 to host1 also needs
+  the main table for its outer header, so Vinbero encapsulates that direction
+  instead. Packets are matched against the headend entries of their ingress
+  VRF, so `vinbero hv4 create --vrf vrf100` creates the entry in `vrf100`,
+  and XDP looks up the outer header in the main table
 - host1 to host2 (End.DT4 into vrf100) keeps working
 - router3 keeps the encapsulation's underlay next hop (router2, reached
   through a static route) as a managed neighbour. The test deletes that
@@ -78,11 +77,17 @@ phase of `test.sh` shows the difference once Vinbero manages the VRF:
 
 The fifth phase restarts vinberod with `internal.bpf.fib_lookup_tbid: "off"`,
 which makes it behave as on a kernel whose `bpf_fib_lookup` lacks
-`BPF_FIB_LOOKUP_TBID`: every encapsulation takes the ingress lookup, so the
-VRF tables stay open. The restart gives back the unreachable defaults of
-table 100, host2 to host1 is encapsulated again (its outer header reaches
-the main table through the open table), and host2's packets to the remote
-SID get through the kernel again.
+`BPF_FIB_LOOKUP_TBID`: every encapsulation uses the ingress-device lookup, so
+VRF tables stay open.
+
+- Without `pin_maps`, only the `vrf100` VRF object and its AC return from
+  `state.json` ([persistence.md](../../docs/design/en/persistence.md)), and
+  the restart removes the `unreachable default` routes from table 100.
+- The BPF maps start empty, so `test.sh` re-registers the End.DT4 SID and the
+  `vrf100` `hv4` entry over the API.
+- host2 to host1 is encapsulated again (its outer header reaches the main
+  table through the open table), End.DT4 from host1 to host2 keeps working,
+  and host2's packets to the remote SID fall through to the main table again.
 
 ## Quick start
 

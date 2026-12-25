@@ -40,11 +40,15 @@ XDPがテナントの口からkernelへ渡したパケットは、kernelのVRF t
 
 - host2は、host1宛ての通信をrouter1のEnd.DX4のSID `fc00:1::1` へカプセル化して送ります。これは別のPEのSIDで、router3ではmain tableにしか経路がありません。Vinberoがvrf100を管理する前は、パケットはmain tableへ進んでhost1に届きます
 - `vinbero vrf create --name vrf100 --table-id 100` でdeviceをadoptすると、table 100にIPv4とIPv6の `unreachable default` が入ります。同じパケットはVRF tableで止まります
-- host2からhost1への通信を運んでいたtable 100のkernelのseg6 routeも、外側のヘッダをmain tableで引く必要があるので、Vinberoが代わりにカプセル化します。`vinbero hv4 create --vrf vrf100` で、vrf100のACから来たパケットをカプセル化し、外側のヘッダはmain tableで引きます。パケットは入口のVRFのheadendエントリで引かれるので、エントリはvrf100に作ります
+- host2 から host1 への通信を運んでいた table 100 の kernel の seg6 route も外側のヘッダを main table で引く必要があるので、Vinbero が代わりにカプセル化します。パケットは入口の VRF の headend エントリで引かれるため、`vinbero hv4 create --vrf vrf100` でエントリを `vrf100` に作ると、XDP が外側のヘッダを main table で引きます
 - host1からhost2への通信（vrf100へのEnd.DT4）は変わらず届きます
 - router3は、カプセル化の外側のnext hop（静的経路で届くrouter2）をmanagedのneighbourとして保ちます。テストはそのneighbourのエントリーを消し、host2のpingだけを送ります。ほかの通信が無くても、pingは再び届きます。続いて経路をrouter2の別のアドレス（まだエントリーが無いもの）に移し、pingが再び届くことを確かめます
 
-5番目のフェーズでは、vinberodを `internal.bpf.fib_lookup_tbid: "off"` で起動し直します。`bpf_fib_lookup` が `BPF_FIB_LOOKUP_TBID` を受け付けないkernelと同じ動きになり、すべてのカプセル化が入口で経路を引くので、VRFのtableは閉じません。再起動でtable 100のunreachable defaultが外れ、host2からhost1へのカプセル化は開いたtableを通ってmain tableで外側の経路を引いて再び届き、host2から別のPEのSIDへのパケットもkernel経由で再び届きます。
+5 番目のフェーズでは、`internal.bpf.fib_lookup_tbid: "off"` を付けて vinberod を再起動します。`bpf_fib_lookup` が `BPF_FIB_LOOKUP_TBID` を持たない kernel と同じ動きになり、カプセル化がすべて入口の device で経路を引くため、VRF の table は開いたままになります。
+
+- `pin_maps` は無効なので、`state.json` から戻るのは `vrf100` の VRF オブジェクトとその AC だけです（[persistence.md](../../docs/design/ja/persistence.md)）。再起動時に table 100 の `unreachable default` は外れます。
+- BPF map は空で立ち上がるため、`test.sh` は End.DT4 の SID と `vrf100` の `hv4` エントリを API から登録し直します。
+- host2 から host1 へのカプセル化は開いた table を通って main table で外側の経路を引いて届き、host1 から host2 への End.DT4 も動き、host2 から別の PE の SID へのパケットも再び main table へ抜けて届きます。
 
 ## クイックスタート
 
