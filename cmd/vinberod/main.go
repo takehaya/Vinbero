@@ -2450,6 +2450,7 @@ func configToLocator(lc config.LocatorConfig) (*locator.Locator, error) {
 			return nil, err
 		}
 	}
+	start, end := configFunctionAutoRange(lc, behavior)
 	return &locator.Locator{
 		Name:              lc.Name,
 		Prefix:            prefix,
@@ -2458,9 +2459,33 @@ func configToLocator(lc config.LocatorConfig) (*locator.Locator, error) {
 		FunctionLen:       lc.FunctionLen,
 		ArgumentLen:       lc.ArgumentLen,
 		Behavior:          behavior,
-		FunctionAutoStart: lc.FunctionAutoStart,
-		FunctionAutoEnd:   lc.FunctionAutoEnd,
+		FunctionAutoStart: start,
+		FunctionAutoEnd:   end,
 	}, nil
+}
+
+// configFunctionAutoRange returns the automatic range of a config locator:
+// the default of its behavior when neither bound is written, no automatic
+// allocation for 0 and 0 written out, and otherwise the bounds written. An
+// unwritten bound, or one written as 0, takes 16 or 65534: earlier versions
+// read a written 0 as unwritten, so a locator that names a bound keeps the
+// range it had.
+func configFunctionAutoRange(lc config.LocatorConfig, behavior locator.Behavior) (uint32, uint32) {
+	s, e := lc.FunctionAutoStart, lc.FunctionAutoEnd
+	if s == nil && e == nil {
+		return locator.DefaultFunctionAutoRange(behavior, lc.FunctionLen)
+	}
+	if s != nil && e != nil && *s == 0 && *e == 0 {
+		return 0, 0
+	}
+	start, end := locator.ClassicFunctionAutoStart, locator.ClassicFunctionAutoEnd
+	if s != nil && *s != 0 {
+		start = *s
+	}
+	if e != nil && *e != 0 {
+		end = *e
+	}
+	return start, end
 }
 
 func loadConfig(path string) (*config.Config, error) {

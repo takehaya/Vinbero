@@ -10,6 +10,7 @@ import (
 
 	"connectrpc.com/connect"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/config"
@@ -365,7 +366,7 @@ func TestSavedLocators_ReplaceCSIDRoundTrip(t *testing.T) {
 	cfgLocs := []config.LocatorConfig{{
 		Name: "CFG-REP", Prefix: "fd00:aabb:ccdd:1111::/64",
 		BlockLen: 48, NodeLen: 16, FunctionLen: 16, ArgumentLen: 48,
-		Behavior: "replace-csid", FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
+		Behavior: "replace-csid", FunctionAutoStart: proto.Uint32(1), FunctionAutoEnd: proto.Uint32(0xfffe),
 	}}
 	n := mustBootLocators(t, path, locatorBoot{configLocators: cfgLocs, bgp: true})
 	if reason := n.create(t, &v1.Locator{
