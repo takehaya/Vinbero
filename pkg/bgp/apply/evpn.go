@@ -1635,9 +1635,9 @@ func (a *Applier) syncESAttachmentLocked(esi [bpf.ESILen]byte) *bpf.EsiEntry {
 // DF is the numerically lowest of them, for the whole segment -- deterministic
 // and identical across PEs that see the same membership. This is not the
 // default DF election of RFC 7432 section 8.5, which elects per VLAN V the
-// candidate with ordinal (V mod N): the two agree only for untagged circuits
-// (V = 0), so a tagged segment shared with another implementation can end up
-// with two DFs or none. esi_map holds one DF per ESI. entry is esi's esi_map
+// candidate with ordinal (V mod N): the two agree only where V mod N is 0
+// (untagged circuits, V = 0, among them), so a tagged segment shared with
+// another implementation can end up with two DFs or none. esi_map holds one DF per ESI. entry is esi's esi_map
 // entry as refreshESLocal read it (nil when the read failed). The caller must
 // hold a.evpn.esMu (it reads esMembers).
 func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {

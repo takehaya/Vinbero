@@ -7,7 +7,9 @@ an SRv6 EVPN L2VPN (ELAN) in which one customer is **dual-homed**. `ce-mh`
 attaches to both `pe1` and `pe2` through a shared Ethernet Segment (ES-1); `pe3`
 is the remote PE for the single-homed `ce-remote`. `pe1` and `pe2` advertise the
 segment as a BGP EVPN RT4 (Ethernet Segment route, AFI 25 / SAFI 70) carrying an
-ES-Import route target, each independently runs the RFC 8584 default DF election,
+ES-Import route target, each independently runs DF election (the lowest PE
+address of the segment, see
+[srv6_bgp.md](../../../../docs/design/en/srv6_bgp.md#multi-homing-rt4--df-election--split-horizon)),
 and they agree on a single Designated Forwarder. Combined with split-horizon,
 this keeps BUM traffic from reaching the dual-homed CE more than once and stops a
 forwarding loop — multi-homing signalled entirely by BGP EVPN, with no separate
@@ -46,8 +48,7 @@ the outer header.
    ES-1 as an RT4 with the ES-Import RT `00:00:00:00:00:01` and their own encap
    source as the next hop. Each PE collects the candidate set
    {`fd00:100::`, `fd00:200::`} from the received RT4 plus its local source and
-   runs the RFC 8584 ordinal election (`ETag mod N`, ELAN ETag 0 → lowest
-   source). Both independently elect **`fd00:100::` (pe1)** as DF — the election
+   elects the lowest source. Both independently elect **`fd00:100::` (pe1)** as DF — the election
    is deterministic and agrees across PEs.
 2. **MAC exchange over RT2.** `pe3` learns `ce-mh`'s MAC and both `pe1`/`pe2`
    learn `ce-remote`'s MAC over RT2 (a `fdb_map` remote entry toward the peer's
@@ -77,7 +78,7 @@ the outer header.
 ## Scope
 
 RT1 (Ethernet A-D: aliasing + mass withdraw) + RT4 (Ethernet Segment) +
-RFC 8584 DF election + Local-Bias / static-DF split-horizon, layered on the RT2
+DF election + Local-Bias / static-DF split-horizon, layered on the RT2
 (unicast) + RT3 (Inclusive Multicast / BUM flood) core from
 [evpn-2site](../evpn-2site/). `ALL_ACTIVE` redundancy — required for aliasing;
 BUM stays DF-gated. The customer hosts resolve ARP dynamically over the flood.

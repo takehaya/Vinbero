@@ -223,7 +223,7 @@ type esAdvert struct {
 }
 
 // EnableES advertises an EVPN RT4 (Ethernet Segment route) for a locally-attached
-// Ethernet Segment so peers run RFC 8584 DF election with this PE as a candidate.
+// Ethernet Segment so peers run DF election with this PE as a candidate.
 // The RT4 names this PE by localPE, the segment's local_pe_src_addr: it is the
 // originating router's IP and the next hop, because every PE of the segment
 // elects the DF over the RT4 next hops of the others and its own
