@@ -7,7 +7,6 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/google/uuid"
 	gobgpapi "github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
@@ -187,35 +186,59 @@ func TestAdvertisementFailurePreservesOwnership(t *testing.T) {
 	}
 }
 
-// A route withdrawn by its UUID (any family but VPN and IPv6 unicast)
-// stays tracked, under its owner, when GoBGP fails to delete it.
-func TestFailedWithdrawByUUIDPreservesOwnership(t *testing.T) {
+// A route of any family is withdrawn by its NLRI: one GoBGP no longer
+// holds is gone, so the withdrawal succeeds and forgets it, and one GoBGP
+// fails to delete stays tracked, under its owner.
+func TestWithdrawByPathOfAnOpaqueRoute(t *testing.T) {
 	name := bgp.Family("test_opaque_failed_withdraw")
 	registerOpaqueTestFamily(t, opaqueTestSpec(name))
 	s := newTestSession(t)
 	startTestSession(t, s)
 	nlri := opaqueTestNLRI(t)
 	owner := s.AsProducer("owner")
-	if err := owner.AdvertiseOpaque(context.Background(), bgp.OpaqueRoute{Family: name, NLRI: nlri, NextHop: "2001:db8::1"}); err != nil {
-		t.Fatalf("AdvertiseOpaque: %v", err)
-	}
 	key := bgp.RouteKey{Family: name, OpaqueKey: hex.EncodeToString(nlri[:8])}
-	s.advMu.Lock()
-	id, ok := s.advertised[key]
-	s.advMu.Unlock()
-	if !ok {
-		t.Fatal("the route is not tracked")
+	advertise := func() *apiutil.Path {
+		t.Helper()
+		if err := owner.AdvertiseOpaque(context.Background(), bgp.OpaqueRoute{Family: name, NLRI: nlri, NextHop: "2001:db8::1"}); err != nil {
+			t.Fatalf("AdvertiseOpaque: %v", err)
+		}
+		s.advMu.Lock()
+		defer s.advMu.Unlock()
+		wp, ok := s.withdrawals[key]
+		if !ok {
+			t.Fatal("the route is not tracked")
+		}
+		return wp
 	}
-	// Remove the actual path behind the ledger to force a GoBGP delete error.
-	if err := s.bgpServer().DeletePath(apiutil.DeletePathRequest{UUIDs: []uuid.UUID{id}}); err != nil {
+
+	// Remove the actual path behind the ledger.
+	if err := s.bgpServer().DeletePath(apiutil.DeletePathRequest{Paths: []*apiutil.Path{advertise()}}); err != nil {
 		t.Fatal(err)
 	}
+	if err := owner.Withdraw(context.Background(), key); err != nil {
+		t.Fatalf("withdrawal of a route GoBGP already removed: %v", err)
+	}
+	s.advMu.Lock()
+	_, tracked := s.advertised[key]
+	_, owned := s.producers[key]
+	s.advMu.Unlock()
+	if tracked || owned {
+		t.Fatal("a withdrawn route is still tracked")
+	}
+
+	// A record GoBGP refuses (no family) makes the delete fail.
+	wp := advertise()
+	broken := &apiutil.Path{Nlri: wp.Nlri, Withdrawal: true}
+	s.advMu.Lock()
+	s.withdrawals[key] = broken
+	id := s.advertised[key]
+	s.advMu.Unlock()
 	if err := owner.Withdraw(context.Background(), key); err == nil {
-		t.Fatal("withdrawal of a missing UUID unexpectedly succeeded")
+		t.Fatal("a withdrawal GoBGP refused unexpectedly succeeded")
 	}
 	s.advMu.Lock()
 	defer s.advMu.Unlock()
-	if s.advertised[key] != id || s.producers[key] != "owner" {
-		t.Fatalf("failed withdrawal changed the live UUID or owner")
+	if s.withdrawals[key] != broken || s.advertised[key] != id || s.producers[key] != "owner" {
+		t.Fatalf("failed withdrawal changed the live path or owner")
 	}
 }

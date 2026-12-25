@@ -8,11 +8,18 @@
 //   - "schema_version" must be present and equal to the version the plugin
 //     implements;
 //   - every key must match a json field name of the target exactly, at every
-//     nesting level (encoding/json alone would match case-insensitively);
+//     nesting level, inside arrays and map values too (encoding/json alone
+//     would match case-insensitively);
 //   - a key may appear only once per object (encoding/json alone would let
 //     the later one win, merging nested objects);
 //   - null is rejected anywhere, because encoding/json would otherwise give
-//     the field its zero value silently.
+//     the field its zero value silently;
+//   - a fixed-length Go array takes at most its length of elements
+//     (encoding/json alone would drop the rest); fewer leave the remaining
+//     elements zero, as a missing key does.
+//
+// A type with its own UnmarshalJSON method is left to check its own keys and
+// length; null and repeated keys are refused inside it too.
 //
 // It uses only encoding/json and reflect, which work under standard Go and
 // TinyGo. It lives outside the base cplane package, which avoids reflection.
@@ -69,6 +76,9 @@ type frame struct {
 	wantKey bool
 	keys    map[string]bool
 	typ     reflect.Type
+	elem    reflect.Type // a map object's value type, whatever the key
+	limit   int          // the most elements an array may hold; -1 for any number
+	count   int          // elements of an array seen so far
 	key     string       // the object key whose value comes next
 	value   reflect.Type // type of the value after key
 	path    string       // where this object or array sits, for messages
@@ -115,7 +125,8 @@ func checkKeys(data []byte, target reflect.Type) error {
 
 // scanKey consumes token in key position. A closing brace ends the object;
 // otherwise token is the key, which must be new and, when top.typ is not nil,
-// name a field of top.typ. It returns the stack with the closed frame removed.
+// name a field of top.typ. In a map object, every key's value has the map's
+// value type. It returns the stack with the closed frame removed.
 func scanKey(stack []frame, token json.Token) ([]frame, error) {
 	top := &stack[len(stack)-1]
 	if token == json.Delim('}') {
@@ -127,7 +138,7 @@ func scanKey(stack []frame, token json.Token) ([]frame, error) {
 		return nil, fmt.Errorf("configuration: duplicate key %q", path)
 	}
 	top.keys[key] = true
-	top.key, top.value = key, nil
+	top.key, top.value = key, top.elem
 	if top.typ != nil {
 		field, ok := fieldType(top.typ, key)
 		if !ok {
@@ -148,14 +159,19 @@ func scanValue(stack []frame, token json.Token) ([]frame, error) {
 	valueType, path := top.typ, top.path+"[]"
 	if top.object {
 		valueType, path = top.value, join(top.path, top.key)
+	} else if token != json.Delim(']') {
+		if top.count++; top.limit >= 0 && top.count > top.limit {
+			return nil, fmt.Errorf("configuration: %q takes at most %d elements", top.path, top.limit)
+		}
 	}
 	switch token {
 	case nil:
 		return nil, errors.New("configuration: null values are not supported")
 	case json.Delim('{'):
-		return append(stack, frame{object: true, wantKey: true, keys: map[string]bool{}, typ: structType(valueType), path: path}), nil
+		return append(stack, frame{object: true, wantKey: true, keys: map[string]bool{},
+			typ: structType(valueType), elem: mapElem(valueType), path: path}), nil
 	case json.Delim('['):
-		return append(stack, frame{typ: elemType(valueType), path: path}), nil
+		return append(stack, frame{typ: elemType(valueType), limit: arrayLen(valueType), path: path}), nil
 	case json.Delim(']'):
 		return valueDone(stack[:len(stack)-1]), nil
 	default:
@@ -171,7 +187,19 @@ func valueDone(stack []frame) []frame {
 	return stack
 }
 
+var unmarshalerType = reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()
+
+// deref returns the type encoding/json decodes a value of type t into, or
+// nil when that type decodes itself with UnmarshalJSON: its JSON is then its
+// own to check.
 func deref(t reflect.Type) reflect.Type {
+	if t = derefPointer(t); t != nil && reflect.PointerTo(t).Implements(unmarshalerType) {
+		return nil
+	}
+	return t
+}
+
+func derefPointer(t reflect.Type) reflect.Type {
 	for t != nil && t.Kind() == reflect.Pointer {
 		t = t.Elem()
 	}
@@ -185,11 +213,35 @@ func structType(t reflect.Type) reflect.Type {
 	return nil
 }
 
+// embeddedStruct returns the struct an embedded field of type t contributes
+// fields from. Its UnmarshalJSON, if any, does not matter here: had the outer
+// struct gained it, the outer struct would decode itself and not be checked.
+func embeddedStruct(t reflect.Type) reflect.Type {
+	if t = derefPointer(t); t != nil && t.Kind() == reflect.Struct {
+		return t
+	}
+	return nil
+}
+
 func elemType(t reflect.Type) reflect.Type {
 	if t = deref(t); t != nil && (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) {
 		return t.Elem()
 	}
 	return nil
+}
+
+func mapElem(t reflect.Type) reflect.Type {
+	if t = deref(t); t != nil && t.Kind() == reflect.Map {
+		return t.Elem()
+	}
+	return nil
+}
+
+func arrayLen(t reflect.Type) int {
+	if t = deref(t); t != nil && t.Kind() == reflect.Array {
+		return t.Len()
+	}
+	return -1
 }
 
 // fieldType finds the field encoding/json would decode key into, requiring
@@ -203,7 +255,7 @@ func fieldType(t reflect.Type, key string) (reflect.Type, bool) {
 			continue
 		}
 		if f.Anonymous && name == "" {
-			if embedded := structType(f.Type); embedded != nil {
+			if embedded := embeddedStruct(f.Type); embedded != nil {
 				if field, ok := fieldType(embedded, key); ok {
 					return field, true
 				}
