@@ -122,6 +122,8 @@ type (
 		RD     string
 		Prefix string
 	}
+	// MUPT2STKey holds the TEID prefix: TEID's TEIDLen high-order bits
+	// (MaskT2STTEID); the bits past TEIDLen are not part of the key.
 	MUPT2STKey struct {
 		RD       string
 		Endpoint string
@@ -129,6 +131,17 @@ type (
 		TEIDLen  uint8
 	}
 )
+
+// MaskT2STTEID clears the bits of teid past its teidLen high-order ones.
+// A T2ST carries a TEID prefix (draft-ietf-bess-mup-safi-01 §3.1.4): the
+// receiver reads only the first teidLen bits, so two TEIDs that differ past
+// them name one route. teidLen 0 gives 0, and one above 32 keeps every bit.
+func MaskT2STTEID(teid uint32, teidLen uint8) uint32 {
+	if teidLen >= 32 {
+		return teid
+	}
+	return teid & ^(^uint32(0) >> teidLen)
+}
 
 // MUPController advertises Vinbero's local BGP MUP routes (SAFI 85).
 type MUPController interface {

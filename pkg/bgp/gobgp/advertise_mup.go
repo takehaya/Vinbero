@@ -48,13 +48,17 @@ func (s *Session) WithdrawMUPT1ST(ctx context.Context, key bgp.MUPT1STKey) error
 }
 
 // PushMUPT2ST advertises a Type-2 Session Transformed route (aggregate uplink).
+// The TEID past its TEIDLen high-order bits is not part of the NLRI, so it is
+// cleared before the route is encoded and tracked: two TEIDs that differ only
+// there are one path.
 func (s *Session) PushMUPT2ST(_ context.Context, r bgp.MUPRoute) error {
+	r.TEID = bgp.MaskT2STTEID(r.TEID, r.TEIDLen)
 	return s.pushMUP(encodeMUPT2STPath, r, mupT2STAdvKey(r.RD, r.Endpoint, r.TEID, r.TEIDLen))
 }
 
 // WithdrawMUPT2ST removes a previously advertised T2ST.
 func (s *Session) WithdrawMUPT2ST(ctx context.Context, key bgp.MUPT2STKey) error {
-	return s.Withdraw(ctx, mupT2STAdvKey(key.RD, key.Endpoint, key.TEID, key.TEIDLen))
+	return s.Withdraw(ctx, mupT2STAdvKey(key.RD, key.Endpoint, bgp.MaskT2STTEID(key.TEID, key.TEIDLen), key.TEIDLen))
 }
 
 // pushMUP encodes r with enc and adds the path to the RIB under rk.

@@ -117,6 +117,10 @@ func parseMUPRoute(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
 	return canonicalizeMUPRoute(mr), nil
 }
 
+// canonicalizeMUPRoute writes the key fields of mr in one form, so two
+// spellings of one NLRI are one route: the prefix with its host bits clear,
+// the address in its short form, and a T2ST's TEID with the bits past its
+// TEID prefix length clear (the NLRI carries only the first teid_len bits).
 func canonicalizeMUPRoute(mr bgp.MUPRoute) bgp.MUPRoute {
 	switch mr.Type {
 	case bgp.MUPRouteTypeISD:
@@ -127,6 +131,7 @@ func canonicalizeMUPRoute(mr bgp.MUPRoute) bgp.MUPRoute {
 		mr.Prefix = canonicalPrefix(mr.Prefix)
 	case bgp.MUPRouteTypeT2ST:
 		mr.Endpoint = canonicalAddr(mr.Endpoint)
+		mr.TEID = bgp.MaskT2STTEID(mr.TEID, mr.TEIDLen)
 	}
 	return mr
 }

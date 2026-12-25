@@ -201,7 +201,7 @@ func TestMupServer_PushFailureNotStored(t *testing.T) {
 func TestMupServer_DeleteWithdrawsAndDrops(t *testing.T) {
 	adv := &fakeMUPController{}
 	s := NewMupServer(adv, mupTestNH, 0, nil, nil)
-	t2st := &v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "2001:db8::9", Teid: 200, TeidLen: 24}
+	t2st := &v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "2001:db8::9", Teid: 0xc8000000, TeidLen: 24}
 	mupCreate(t, s, t2st)
 	resp, err := s.MupDelete(context.Background(), connect.NewRequest(&v1.MupDeleteRequest{Routes: []*v1.BgpMupRoute{t2st}}))
 	if err != nil {
@@ -213,8 +213,8 @@ func TestMupServer_DeleteWithdrawsAndDrops(t *testing.T) {
 	if len(adv.wdT2ST) != 1 {
 		t.Fatalf("delete must withdraw the t2st route; wdT2ST=%d", len(adv.wdT2ST))
 	}
-	if k := adv.wdT2ST[0]; k.RD != "65000:1" || k.Endpoint != "2001:db8::9" || k.TEID != 200 || k.TEIDLen != 24 {
-		t.Errorf("withdraw key = %+v, want {65000:1, 2001:db8::9, 200, 24}", k)
+	if k := adv.wdT2ST[0]; k.RD != "65000:1" || k.Endpoint != "2001:db8::9" || k.TEID != 0xc8000000 || k.TEIDLen != 24 {
+		t.Errorf("withdraw key = %+v, want {65000:1, 2001:db8::9, 0xc8000000, 24}", k)
 	}
 	if got := mupListRoutes(t, s); len(got) != 0 {
 		t.Errorf("the deleted route must be dropped from the table; List=%d", len(got))
@@ -292,7 +292,7 @@ func TestMupServer_ListRoundTrips(t *testing.T) {
 		&v1.BgpMupRoute{RouteType: "isd", Rd: "65000:1", Prefix: "172.16.0.0/24"},
 		&v1.BgpMupRoute{RouteType: "dsd", Rd: "65000:1", Address: "10.0.0.1"},
 		&v1.BgpMupRoute{RouteType: "t1st", Rd: "65000:1", Prefix: "10.0.0.2/32", Teid: 100, Qfi: 5, Rqi: 1},
-		&v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "2001:db8::9", Teid: 200, TeidLen: 24, SegmentId2: 7},
+		&v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "2001:db8::9", Teid: 0xc8000000, TeidLen: 24, SegmentId2: 7},
 	)
 	byType := map[string]*v1.BgpMupRoute{}
 	for _, r := range mupListRoutes(t, s) {

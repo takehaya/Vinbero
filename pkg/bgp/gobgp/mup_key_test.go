@@ -93,6 +93,54 @@ func TestPushMUPT1STReplacesTEID(t *testing.T) {
 	}
 }
 
+// A T2ST NLRI carries the first teid_len bits of the TEID only, so two TEIDs
+// that differ past them are one route: the second push replaces the path of
+// the first, and a withdraw under either TEID removes it. A teid_len of 20
+// ends inside the third TEID byte, which the NLRI carries whole.
+func TestPushMUPT2STMasksTEIDPastPrefix(t *testing.T) {
+	ctx := context.Background()
+	s := newTestSession(t)
+	startTestSession(t, s)
+	r := bgp.MUPRoute{RD: "65000:1", Endpoint: "192.0.2.1", TEID: 0x12345000, TEIDLen: 20, NextHop: "2001:db8::1"}
+	if err := s.PushMUPT2ST(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	r.TEID = 0x12345FFF
+	if err := s.PushMUPT2ST(ctx, r); err != nil {
+		t.Fatal(err)
+	}
+	if n := countLocalPaths(t, s); n != 1 || len(s.advertised) != 1 {
+		t.Fatalf("after two TEIDs of one prefix: %d paths in the RIB, tracked %v; want one of each", n, s.advertised)
+	}
+	if _, ok := s.advertised[mupT2STAdvKey("65000:1", "192.0.2.1", 0x12345000, 20)]; !ok {
+		t.Errorf("tracked %v, want the key of TEID 0x12345000/20", s.advertised)
+	}
+	if err := s.WithdrawMUPT2ST(ctx, bgp.MUPT2STKey{RD: "65000:1", Endpoint: "192.0.2.1", TEID: 0x123450AB, TEIDLen: 20}); err != nil {
+		t.Fatal(err)
+	}
+	if n := countLocalPaths(t, s); n != 0 || len(s.advertised) != 0 {
+		t.Errorf("after the withdrawal: %d paths in the RIB, tracked %v", n, s.advertised)
+	}
+}
+
+func TestMaskT2STTEID(t *testing.T) {
+	for _, tc := range []struct {
+		teid uint32
+		len  uint8
+		want uint32
+	}{
+		{0x123456FF, 24, 0x12345600},
+		{0x12345FFF, 20, 0x12345000},
+		{0xFFFFFFFF, 1, 0x80000000},
+		{0xFFFFFFFF, 0, 0},
+		{0xFFFFFFFF, 32, 0xFFFFFFFF},
+	} {
+		if got := bgp.MaskT2STTEID(tc.teid, tc.len); got != tc.want {
+			t.Errorf("MaskT2STTEID(%#x, %d) = %#x, want %#x", tc.teid, tc.len, got, tc.want)
+		}
+	}
+}
+
 func TestRDString(t *testing.T) {
 	if got := rdString(nil); got != "" {
 		t.Errorf("rdString(nil) = %q, want empty", got)

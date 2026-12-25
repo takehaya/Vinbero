@@ -330,7 +330,7 @@ message BgpMupRoute {
   repeated string route_targets = 3;
   string prefix = 4; // isd segment prefix / t1st UE prefix (CIDR)
   string address = 5; // dsd direct-segment endpoint address
-  uint32 teid = 6; // t1st exact TEID / t2st TEID-prefix value
+  uint32 teid = 6; // t1st exact TEID / t2st TEID-prefix value (bits past teid_len are cleared)
   uint32 teid_len = 7; // t2st significant TEID prefix bits (t1st: 32)
   uint32 qfi = 8; // t1st QoS Flow Identifier
   uint32 rqi = 9; // t1st Reflective QoS Indicator

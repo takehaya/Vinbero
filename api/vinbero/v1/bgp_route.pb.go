@@ -2801,7 +2801,7 @@ type BgpMupRoute struct {
 	RouteTargets []string `protobuf:"bytes,3,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`
 	Prefix       string   `protobuf:"bytes,4,opt,name=prefix,proto3" json:"prefix,omitempty"`                             // isd segment prefix / t1st UE prefix (CIDR)
 	Address      string   `protobuf:"bytes,5,opt,name=address,proto3" json:"address,omitempty"`                           // dsd direct-segment endpoint address
-	Teid         uint32   `protobuf:"varint,6,opt,name=teid,proto3" json:"teid,omitempty"`                                // t1st exact TEID / t2st TEID-prefix value
+	Teid         uint32   `protobuf:"varint,6,opt,name=teid,proto3" json:"teid,omitempty"`                                // t1st exact TEID / t2st TEID-prefix value (bits past teid_len are cleared)
 	TeidLen      uint32   `protobuf:"varint,7,opt,name=teid_len,json=teidLen,proto3" json:"teid_len,omitempty"`           // t2st significant TEID prefix bits (t1st: 32)
 	Qfi          uint32   `protobuf:"varint,8,opt,name=qfi,proto3" json:"qfi,omitempty"`                                  // t1st QoS Flow Identifier
 	Rqi          uint32   `protobuf:"varint,9,opt,name=rqi,proto3" json:"rqi,omitempty"`                                  // t1st Reflective QoS Indicator
