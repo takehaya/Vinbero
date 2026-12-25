@@ -406,7 +406,12 @@ func (s *compositionMaps) deletePeerMacs(owner bpf.OwnerTag, pk bpf.BdPeerKey, f
 // pruneStaleEVPN removes the owner's FDB entries the declaration does not
 // name, then its peers the declaration does not keep, each with the FDB
 // entries that point at it. The restored entries no declaration took over
-// (rs) stay.
+// (rs) stay. When the declaration names no MAC (a flush), an FDB entry
+// that cannot be removed keeps only the peer it points at
+// (pruneStalePeers). A declaration that names MACs stops at the first
+// failure instead: removing a stale peer removes the MACs the declaration
+// moves to another peer, which are written again only after a prune that
+// succeeded.
 func (s *compositionMaps) pruneStaleEVPN(
 	owner bpf.OwnerTag,
 	fdbs map[bpf.FdbKey]bpf.OwnerTag,
@@ -427,7 +432,8 @@ func (s *compositionMaps) pruneStaleEVPN(
 			}
 		}
 	}
-	if len(errs) > 0 {
+	goOn := len(macWant) == 0
+	if len(errs) > 0 && !goOn {
 		return errors.Join(errs...)
 	}
 	var stale []bpf.BdPeerKey
@@ -436,37 +442,47 @@ func (s *compositionMaps) pruneStaleEVPN(
 			stale = append(stale, pk)
 		}
 	}
-	if len(stale) == 0 {
-		return nil
+	if len(stale) > 0 {
+		errs = append(errs, s.pruneStalePeers(owner, stale, fdbs, current, rs, goOn))
 	}
-	return s.pruneStalePeers(owner, stale, fdbs, current, rs)
+	return errors.Join(errs...)
 }
 
 // pruneStalePeers removes the owner's peers the declaration does not keep
-// (stale), each with the FDB entries that point at it.
+// (stale), each with the FDB entries that point at it. With goOn, a peer
+// whose FDB entries or own removal fail stays and the others go on;
+// without it, the first failure stops the prune (pruneStaleEVPN).
 func (s *compositionMaps) pruneStalePeers(
 	owner bpf.OwnerTag,
 	stale []bpf.BdPeerKey,
 	fdbs map[bpf.FdbKey]bpf.OwnerTag,
 	current map[string]bpf.BdPeerKey,
 	rs *restoredEVPN,
+	goOn bool,
 ) error {
 	entries, err := s.maps.ListFdb()
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, pk := range stale {
 		// The owner's other FDB entries that point at the peer go either
 		// way: the declaration no longer names the peer for them.
 		if err := s.deletePeerMacs(owner, pk, fdbs, entries, rs); err != nil {
-			return err
+			if errs = append(errs, err); !goOn {
+				break
+			}
+			continue
 		}
 		if rs.fdbPointsAt(pk, entries) {
 			// Restored FDB entries no declaration took over still forward
 			// over it: it is restored again, and goes with them.
 			rs.peers[pk] = struct{}{}
 		} else if _, err := s.maps.DeleteBdPeerOwned(pk.BdId, pk.Index, owner); err != nil {
-			return err
+			if errs = append(errs, err); !goOn {
+				break
+			}
+			continue
 		}
 		for k, v := range current {
 			if v == pk {
@@ -474,7 +490,7 @@ func (s *compositionMaps) pruneStalePeers(
 			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // writeDesiredEVPN writes the declared peers and their MACs. An entry that

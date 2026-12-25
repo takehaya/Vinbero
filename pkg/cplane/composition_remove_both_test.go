@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"errors"
 	"net"
 	"testing"
 
@@ -179,5 +180,93 @@ func TestCompositionWritesEVPNDespiteAnUplink(t *testing.T) {
 	}
 	if len(f.fdb) != 1 || len(f.peers) != 1 {
 		t.Errorf("%d FDB entries and %d peers written, want 1 and 1", len(f.fdb), len(f.peers))
+	}
+}
+
+// failOneFdb is serviceFake with the removal of one FDB entry failing.
+type failOneFdb struct {
+	*serviceFake
+	key bpf.FdbKey
+}
+
+func (f *failOneFdb) DeleteFdbOwned(bd uint16, mac net.HardwareAddr, o bpf.OwnerTag) error {
+	if fk(bd, mac) == f.key {
+		return errors.New("FDB delete failed")
+	}
+	return f.serviceFake.DeleteFdbOwned(bd, mac, o)
+}
+
+// A flush whose removal of one FDB entry fails keeps only the peer that
+// entry points at: the other peers and their entries go. The peers are
+// pruned in map order, so the flush runs several times to meet both.
+func TestFlushKeepsOnlyThePeerOfAnFDBEntryItCannotRemove(t *testing.T) {
+	for range 16 {
+		flushKeepsOnlyThePeerOfAnFDBEntryItCannotRemove(t)
+	}
+}
+
+func flushKeepsOnlyThePeerOfAnFDBEntryItCannotRemove(t *testing.T) {
+	t.Helper()
+	f := newServiceFake()
+	owner := bpf.OwnerPluginBundle("compose")
+	entry := &bpf.HeadendEntry{NumSegments: 1, FloodExclude: 1}
+	mac1, _ := net.ParseMAC("02:00:00:00:00:01")
+	mac2, _ := net.ParseMAC("02:00:00:00:00:02")
+	var peers [2]bpf.BdPeerKey
+	for i, bm := range []struct {
+		bd  uint16
+		mac net.HardwareAddr
+	}{{100, mac1}, {200, mac2}} {
+		idx, err := f.CreateBdPeerAtFreeIndexOwned(bm.bd, entry, [bpf.ESILen]byte{}, [16]byte{}, false, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.CreateFdbOwned(bm.bd, bm.mac, &bpf.FdbEntry{BdId: bm.bd, PeerIndex: idx, IsRemote: 1}, owner); err != nil {
+			t.Fatal(err)
+		}
+		peers[i] = bpf.BdPeerKey{BdId: bm.bd, Index: idx}
+	}
+	maps := &failOneFdb{serviceFake: f, key: fk(100, mac1)}
+	r, err := headend.NewReconciler(maps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := newCompositionMaps(maps, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.flush(owner); err == nil {
+		t.Fatal("the failed FDB removal was not reported")
+	}
+	if _, ok := f.peers[peers[1]]; ok {
+		t.Error("the peer of bridge domain 200 stays though nothing that failed points at it")
+	}
+	if _, ok := f.fdb[fk(200, mac2)]; ok {
+		t.Error("the FDB entry of bridge domain 200 stays")
+	}
+	if _, ok := f.peers[peers[0]]; !ok {
+		t.Error("the peer an FDB entry that could not be removed points at was removed")
+	}
+}
+
+// A declaration that moves MACs to another peer and whose removal of an
+// unrelated FDB entry fails keeps the old peers: removing them would take
+// the moved MACs along, and they are written only after a prune that
+// succeeded.
+func TestCompositionPruneKeepsMovedMACsPastAFailedFDBRemoval(t *testing.T) {
+	f := earlierEVPNComposition(t)
+	p := compositionOpsOn(t, f)
+	publishComposition(t, p)
+	if err := putComposition(p, evpnSet(1, evpnForward(restoredMACA, restoredPE2), evpnForward(restoredMACB, restoredPE2), evpnForward(restoredMACC, restoredPE3))); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := net.ParseMAC(restoredMACC)
+	p.services.maps = &failOneFdb{serviceFake: f, key: fk(100, c)}
+	const pe4 = "fd00:c::4"
+	if err := putComposition(p, evpnSet(2, evpnForward(restoredMACA, pe4), evpnForward(restoredMACB, pe4))); err == nil {
+		t.Fatal("the failed FDB removal was not reported")
+	}
+	if !hasFdb(f, restoredMACA) || !hasFdb(f, restoredMACB) {
+		t.Errorf("the moved MACs lost their FDB entries: A %t, B %t", hasFdb(f, restoredMACA), hasFdb(f, restoredMACB))
 	}
 }

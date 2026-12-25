@@ -700,11 +700,14 @@ The host deletes them, and until the deletion finishes it holds cleanup pending 
 publication. Under `KEEP` and `REMOVE`, this deletion keeps the headend of groups that name
 sources. Even if the deletion fails, the groups that were to be deleted are removed from the
 record and are not written back by a later full apply. A MUP uplink that cannot be deleted does
-not keep the EVPN FDB entries and BD peers forwarding, and service entries that cannot be
-deleted do not keep the headends: the others are deleted all the same, and the deletion
-reports the failure. The other flushes (unregistration, a narrowed scope) do the same, and so
-does a composition for its uplinks and EVPN entries, whether it removes them or writes them.
-In addition to the worker's timer, the
+not keep the EVPN FDB entries and BD peers forwarding, an FDB entry that cannot be deleted keeps
+only the BD peer it points at, and service entries that cannot be deleted do not keep the
+headends: the others are deleted all the same, and the deletion reports the failure. The other
+flushes (unregistration, a narrowed scope) do the same. A composition prunes the uplinks and
+the EVPN entries it no longer names apart, and when an uplink cannot be written it still writes
+its EVPN entries. Within its EVPN entries, though, an FDB entry that cannot be deleted keeps the
+stale BD peers until the retry: deleting a peer deletes the MACs the composition moves to
+another peer, and those are written only after a prune that succeeded. In addition to the worker's timer, the
 sweeper retries this deletion with an interval doubling from 1 second to 15 seconds.
 
 When an instance traps, the transaction is discarded. Under `KEEP` and `REMOVE`, outputs that

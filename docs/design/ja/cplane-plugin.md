@@ -679,10 +679,13 @@ source を挙げない出力 (composition、source を挙げない group、daemo
 host はこれらを消し、消し終えるまで cleanup を保留にして公開を止めます。`KEEP` と
 `REMOVE` では、この削除は source を挙げる group の headend を残します。削除が
 失敗しても、消すはずだった group は記録から外し、後の全量 apply で書き戻しません。
-MUP の uplink を消せなくても EVPN の FDB entry と BD peer は消し、service entry を
-消せなくても headend は消します。ほかのものは消したうえで、失敗を返します。ほかの flush
-(登録の解除、scope の縮小) も同じです。composition も、uplink と EVPN の entry を消すときも
-書くときも同じように扱います。
+MUP の uplink を消せなくても EVPN の FDB entry と BD peer は消します。FDB entry を
+消せないときに残すのは、その entry が指す BD peer だけです。service entry を消せなくても
+headend は消します。ほかのものは消したうえで、失敗を返します。ほかの flush (登録の解除、
+scope の縮小) も同じです。composition は、挙げなくなった uplink と EVPN の entry を別々に
+消し、uplink を書けないときも EVPN の entry は書きます。ただし EVPN の entry の中では、
+FDB entry を消せないと、古い BD peer を再試行まで残します。peer を消すと composition が
+別の peer へ移す MAC も消え、その MAC は prune が成功した後にしか書かないためです。
 この削除は、worker の timer に加えて sweeper も 1 秒から 15 秒まで間隔を倍に
 しながら再試行します。
 
