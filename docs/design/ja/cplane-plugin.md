@@ -724,7 +724,11 @@ host は原因を障害ごとに 1 回 warning として log に出します。�
 また失敗しても出しません。replay で入力が戻ると info を 1 回出します。plugin の
 stats の入力障害 (`input_fault`) には、原因の後に次の replay までの時間と、続けて
 起きた障害の数を示します。reason の無い `INPUT_INCOMPLETE` の入力障害は
-`the plugin reported its input incomplete` です。削除を終えた後に replay を始めると入力障害は消え、その replay がまた
+`the plugin reported its input incomplete` です。1 つの status に `INPUT_INCOMPLETE` の result が
+いくつあっても、入力障害は 1 回で、原因は最初の result の reason (512 byte で切る) です。
+host は status を復号する前に、result を渡した event の数までに切ります。`QUARANTINE` の
+result はその数を数え (`quarantined`)、batch ごとに 1 行にまとめ、同じ reason が続く間は
+1 分に 1 回だけ出します。削除を終えた後に replay を始めると入力障害は消え、その replay がまた
 失敗すると戻ります。削除を終える前に始めた replay は公開できないので、削除を終えた後に
 もう一度 replay します。すでに replay を求めていなければ、この replay は、また失敗した
 replay の後と同じだけ待ちます (入力を戻した replay の後に入力の喪失や trap があったときは

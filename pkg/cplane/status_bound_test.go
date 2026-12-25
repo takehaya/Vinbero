@@ -1,0 +1,92 @@
+package cplane
+
+import (
+	"context"
+	"testing"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+	"google.golang.org/protobuf/proto"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+)
+
+func manyResults(n int, d v1.PluginEventDisposition) *v1.PluginEventStatus {
+	st := &v1.PluginEventStatus{}
+	for i := range n {
+		st.Results = append(st.Results, &v1.PluginEventResult{Sequence: uint64(i + 1), Disposition: d, Reason: "bad route"})
+	}
+	return st
+}
+
+// A status is cut to one result per event before it is decoded.
+func TestStatusKeepsOneResultPerEvent(t *testing.T) {
+	raw, err := proto.Marshal(manyResults(200_000, v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bounded, dropped, err := boundStatusResults(raw, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st v1.PluginEventStatus
+	if err := proto.Unmarshal(bounded, &st); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Results) != 2 || dropped != 200_000-2 || st.Results[1].GetSequence() != 2 {
+		t.Fatalf("kept %d results, left out %d", len(st.Results), dropped)
+	}
+	if _, _, err := boundStatusResults([]byte{0x0a, 0x05}, 1); err == nil {
+		t.Fatal("a truncated status was accepted")
+	}
+}
+
+// The worker hands the manager no more results than the batch had events.
+func TestWorkerDecodesNoMoreResultsThanEvents(t *testing.T) {
+	raw, err := proto.Marshal(manyResults(1000, v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(chan int, 1)
+	w := &worker{name: "p", logger: zap.NewNop(),
+		handler:  func(context.Context, []byte) ([]byte, error) { return raw, nil },
+		onStatus: func(st *v1.PluginEventStatus) { got <- len(st.GetResults()) }}
+	w.deliver(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{Sequence: 1}, {Sequence: 2}, {Sequence: 3}}})
+	if n := <-got; n != 3 {
+		t.Fatalf("the manager was given %d results for 3 events", n)
+	}
+}
+
+// Quarantined events of a batch are counted and said in one line.
+func TestQuarantinedEventsOfABatchAreOneLine(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	m := &Manager{logger: zap.New(core)}
+	p := &plugin{name: "p", counters: newCounters()}
+	m.reportStatus(p, manyResults(1000, v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE))
+	m.reportStatus(p, manyResults(1000, v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE))
+	if q, _, _, _ := p.counters.snapshot(); q != 2000 {
+		t.Fatalf("quarantined = %d, want 2000", q)
+	}
+	if logs.Len() != 1 {
+		t.Fatalf("two batches of 1000 quarantined events wrote %d lines, want 1", logs.Len())
+	}
+}
+
+// INPUT_INCOMPLETE results of one status fail the input once: each failure
+// removes the outputs again under the lock every plugin shares.
+func TestInputIncompleteResultsOfAStatusFailTheInputOnce(t *testing.T) {
+	m, _, _ := customInputManager(t, BackendNative, customInputPolicy(1, 2))
+	m.mu.Lock()
+	p := m.plugins["custom-behavior"]
+	m.mu.Unlock()
+	p.ops.mu.Lock()
+	before := p.ops.inputEpoch
+	p.ops.mu.Unlock()
+	m.reportStatus(p, manyResults(1000, v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE))
+	p.ops.mu.Lock()
+	after := p.ops.inputEpoch
+	p.ops.mu.Unlock()
+	if after-before != 1 {
+		t.Fatalf("one status failed the input %d times", after-before)
+	}
+}

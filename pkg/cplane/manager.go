@@ -274,6 +274,8 @@ type plugin struct {
 	replayed bool
 	// counters holds this plugin's observable statistics.
 	counters *counters
+	// statusLog bounds the lines its statuses cost the log (reportStatus).
+	statusLog wasm.RepeatLog
 	// snapshotting is set while a rib replay is in flight for this plugin.
 	//
 	// Replays must not overlap. Two of them push into one queue with no
@@ -2441,27 +2443,46 @@ func (m *Manager) delivered(p *plugin, status *v1.PluginEventStatus) {
 }
 
 // reportStatus records what a plugin said about the events it was given.
+//
+// The status holds at most one result per event of the batch
+// (boundStatusResults). Its INPUT_INCOMPLETE results fail the input once,
+// with the reason of the first: each failure would remove the same
+// outputs again under applyMu and count as another failure in a row.
+// Its QUARANTINE results are counted, and said in one line for the batch.
 func (m *Manager) reportStatus(p *plugin, status *v1.PluginEventStatus) {
+	var incomplete, quarantine *v1.PluginEventResult
+	quarantined := 0
 	for _, r := range status.GetResults() {
-		if r.GetDisposition() == v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE && p.reg.Input != nil {
-			reason := r.GetReason()
-			if reason == "" {
-				reason = "the plugin reported its input incomplete"
+		switch r.GetDisposition() {
+		case v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_INPUT_INCOMPLETE:
+			if incomplete == nil {
+				incomplete = r
 			}
-			if err := m.failInputStrictly(p, reason); err != nil {
-				m.logger.Warn("input cleanup pending", zap.String("plugin", p.name), zap.Error(err))
+		case v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE:
+			if quarantine == nil {
+				quarantine = r
 			}
+			quarantined++
 		}
-		if r.GetDisposition() == v1.PluginEventDisposition_PLUGIN_EVENT_DISPOSITION_QUARANTINE {
-			// The plugin declined this event on purpose. Recording it is
-			// the whole value of having a polite refusal: the alternative
-			// signal is a trap, which costs the instance and repeats.
-			p.counters.addQuarantined(1)
-			m.logger.Warn("plugin quarantined an event",
-				zap.String("plugin", p.name),
-				zap.Uint64("sequence", r.GetSequence()),
-				zap.String("reason", r.GetReason()))
+	}
+	if incomplete != nil && p.reg.Input != nil {
+		reason := wasm.Truncate(incomplete.GetReason(), wasm.MaxQuotedBytes)
+		if reason == "" {
+			reason = "the plugin reported its input incomplete"
 		}
+		if err := m.failInputStrictly(p, reason); err != nil {
+			p.statusLog.Warn(m.logger, "input cleanup pending", err.Error(), zap.String("plugin", p.name))
+		}
+	}
+	if quarantine != nil {
+		// The plugin declined these events on purpose. Recording it is
+		// the whole value of having a polite refusal: the alternative
+		// signal is a trap, which costs the instance and repeats.
+		p.counters.addQuarantined(quarantined)
+		p.statusLog.WarnAs(m.logger, "plugin quarantined events", "reason", quarantine.GetReason(),
+			zap.String("plugin", p.name),
+			zap.Uint64("sequence", quarantine.GetSequence()),
+			zap.Int("events", quarantined))
 	}
 }
 

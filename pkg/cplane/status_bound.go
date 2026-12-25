@@ -1,0 +1,61 @@
+package cplane
+
+import (
+	"fmt"
+
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/protowire"
+)
+
+// statusResultsField is the field number of PluginEventStatus.results.
+const statusResultsField protowire.Number = 1
+
+// boundStatusResults keeps at most limit results of an encoded
+// PluginEventStatus, before it is decoded, and reports how many it left
+// out. A result reports one event, so a status with more results than the
+// batch had events says nothing more about them; decoding every one first
+// would let a guest make the host allocate a result for every two bytes
+// of a status the buffer limit admits.
+func boundStatusResults(raw []byte, limit int) ([]byte, int, error) {
+	kept := 0
+	dropped := 0
+	out := raw[:0:0]
+	rest := raw
+	for len(rest) > 0 {
+		num, typ, n := protowire.ConsumeTag(rest)
+		if n < 0 {
+			return nil, 0, fmt.Errorf("status: %w", protowire.ParseError(n))
+		}
+		m := protowire.ConsumeFieldValue(num, typ, rest[n:])
+		if m < 0 {
+			return nil, 0, fmt.Errorf("status: %w", protowire.ParseError(m))
+		}
+		field := rest[:n+m]
+		rest = rest[n+m:]
+		if num == statusResultsField && typ == protowire.BytesType {
+			if kept >= limit {
+				dropped++
+				continue
+			}
+			kept++
+		}
+		out = append(out, field...)
+	}
+	return out, dropped, nil
+}
+
+// boundStatus is the status the worker decodes: raw with at most one
+// result per event of the batch. A malformed status is returned as it is,
+// for the decoder to refuse.
+func (w *worker) boundStatus(raw []byte, events int) []byte {
+	bounded, dropped, err := boundStatusResults(raw, events)
+	if err != nil {
+		return raw
+	}
+	if dropped > 0 {
+		w.statusLog.WarnAs(w.logger, "plugin returned more results than it was given events",
+			"reason", "one result per event is kept", zap.String("plugin", w.name),
+			zap.Int("events", events), zap.Int("results_left_out", dropped))
+	}
+	return bounded
+}

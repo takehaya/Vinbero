@@ -28,13 +28,15 @@ const MaxQuotedBytes = 512
 // plugin whose failures differ every time is held to the rate of its own
 // log lines.
 type RepeatLog struct {
-	// Allow is the plugin's log budget. Nil allows every changed message.
+	// Allow is the plugin's log budget. Nil gives the RepeatLog a budget
+	// of its own, as large as a plugin's.
 	Allow func() bool
 	// Now replaces time.Now in tests.
 	Now func() time.Time
 
-	mu   sync.Mutex
-	last map[string]*repeatState
+	mu     sync.Mutex
+	last   map[string]*repeatState
+	budget LogBudget
 }
 
 type repeatState struct {
@@ -48,12 +50,17 @@ type repeatState struct {
 // Warn logs one failure of kind what with message msg, as RepeatLog says,
 // writing the message truncated to MaxQuotedBytes under the key "error".
 func (r *RepeatLog) Warn(logger *zap.Logger, what, msg string, fields ...zap.Field) {
+	r.WarnAs(logger, what, "error", msg, fields...)
+}
+
+// WarnAs is Warn writing the message under key.
+func (r *RepeatLog) WarnAs(logger *zap.Logger, what, key, msg string, fields ...zap.Field) {
 	msg = Truncate(msg, MaxQuotedBytes)
 	repeated, ok := r.note(what, msg)
 	if !ok {
 		return
 	}
-	fields = append(fields, zap.String("error", msg))
+	fields = append(fields, zap.String(key, msg))
 	if repeated > 0 {
 		fields = append(fields, zap.Int("repeated", repeated))
 	}
@@ -80,7 +87,11 @@ func (r *RepeatLog) note(what, msg string) (int, bool) {
 	}
 	switch {
 	case s.at.IsZero() || s.msg != msg:
-		if r.Allow != nil && !r.Allow() {
+		allow := r.Allow
+		if allow == nil {
+			allow = r.budget.Allow
+		}
+		if !allow() {
 			s.repeated++
 			return 0, false
 		}
@@ -91,6 +102,30 @@ func (r *RepeatLog) note(what, msg string) (int, bool) {
 	repeated := s.repeated
 	s.msg, s.at, s.repeated = msg, at, 0
 	return repeated, true
+}
+
+// LogBudget is a log budget of its own for lines the host writes about a
+// plugin outside its runtime: as many lines a second as the runtime lets
+// the plugin write.
+type LogBudget struct {
+	mu     sync.Mutex
+	window time.Time
+	count  int
+}
+
+// Allow reports whether one more line may be written now.
+func (b *LogBudget) Allow() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := time.Now()
+	if now.Sub(b.window) >= logInterval {
+		b.window, b.count = now, 0
+	}
+	if b.count >= logBurst {
+		return false
+	}
+	b.count++
+	return true
 }
 
 // Truncate cuts s to at most n bytes at a rune boundary, and says so when

@@ -747,7 +747,11 @@ The host logs the cause as a warning once per fault, and not again when a replay
 the same cause. When a replay brings the input back, it logs info once. The input fault in the
 plugin's stats (`input_fault`) shows, after the cause, the time until the next replay and the
 number of faults in a row. The input fault of an `INPUT_INCOMPLETE` without a reason is
-`the plugin reported its input incomplete`. The input fault is cleared when a replay starts after the deletion is
+`the plugin reported its input incomplete`. However many `INPUT_INCOMPLETE` results one status
+holds, the input fails once, for the reason of the first result (cut at 512 bytes). Before it
+decodes a status the host cuts its results to the number of events it delivered. `QUARANTINE`
+results are counted (`quarantined`) and logged in one line per batch, at most once a minute while
+the same reason repeats. The input fault is cleared when a replay starts after the deletion is
 done, and comes back if that replay fails again. A replay that starts before the deletion is done
 cannot be published, so the host replays once more after the deletion. Unless a replay is already
 asked for, that replay waits as one after a replay that failed again (from 1 second after an input
