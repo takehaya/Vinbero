@@ -82,3 +82,28 @@ func TestApplier_EVPNIRB_UnimportedHostRouteLoggedOncePerRTSet(t *testing.T) {
 		t.Errorf("after a replay: %d warnings, want 3", n)
 	}
 }
+
+// A PE that only bridges the segment gets the host routes a symmetric IRB
+// elsewhere advertises in its RT2s, and is not told to bind an L3 VRF for
+// them. An RT2 that no VRF of it imports at all is still reported.
+func TestApplier_EVPNIRB_BridgingOnlyPEIsNotToldToBindAnL3VRF(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	vm := vrfbgp.NewManager()
+	if _, err := vm.VRF().SetBridge("evi-100", vrf.Bridge{Name: "br100", BdID: 100, Ifindex: 50}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Bind(vrfbgp.Binding{VRFName: "evi-100", Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+		bgp.FamilyEVPN: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionImport}}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	a := NewApplier(newFakeHeadend(), testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.New(core))
+	a.Apply(irbHostRT2("10.10.0.20", "65000:100", "65000:10"))
+	if n := logs.FilterMessageSnippet("no L3 VRF imports").Len(); n != 0 {
+		t.Errorf("%d warnings on a PE that only bridges the segment, want 0", n)
+	}
+	a.Apply(irbHostRT2("10.20.0.20", "65000:200", "65000:10"))
+	if n := logs.FilterMessageSnippet("no L3 VRF imports").Len(); n != 1 {
+		t.Errorf("%d warnings for an RT2 no VRF imports, want 1", n)
+	}
+}

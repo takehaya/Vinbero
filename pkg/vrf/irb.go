@@ -307,6 +307,14 @@ func (m *Manager) IsSymmetricIRBL3(name string) bool {
 	return m.symIRBL3[name] > 0
 }
 
+// HasSymmetricIRB reports whether any VRF has a Symmetric IRB facet with an
+// L3 VRF.
+func (m *Manager) HasSymmetricIRB() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.symIRBL3) > 0
+}
+
 // IRBReferencingL3VRF returns the sorted names of VRFs whose IRB facet targets l3VRFName.
 func (m *Manager) IRBReferencingL3VRF(l3VRFName string) []string {
 	m.mu.RLock()

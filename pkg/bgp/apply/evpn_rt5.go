@@ -498,7 +498,9 @@ func rt2OverlaySID(r *bgp.EVPNRoute) (sid string, reduced bool, ok bool) {
 func (a *Applier) reconcileRT5GWFromRT2Locked(r *bgp.EVPNRoute, src bgp.PathSource, ipStr string, withdraw, llgrStale bool) {
 	k := rt5RT2Key{rd: r.RD, etag: r.EthernetTag, mac: r.MAC, ip: ipStr, source: src}
 	sid, reduced, usable := rt2OverlaySID(r)
-	if withdraw || !usable || len(a.vrfBindings.ImportTargetsForEVPNL3(r.RTs)) == 0 {
+	// The rule of RT5s, as where the gateway is looked up (resolveGWByVRFLocked).
+	targets, _ := a.vrfBindings.ImportTargetsForEVPNL3(r.RTs, "")
+	if withdraw || !usable || len(targets) == 0 {
 		if a.rt5GW.deleteRT2(k) {
 			a.reconcilePendingForGWLocked(ipStr)
 		}

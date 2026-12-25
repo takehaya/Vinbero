@@ -196,6 +196,8 @@ type evpnL3Import struct {
 	// defaultAllow says vrfs is the global VRF because no binding declares
 	// EVPN route targets (vrfbgp.Manager.ImportTargetsForEVPNL3).
 	defaultAllow bool
+	// bridged says a bridge-only VRF imports it and was skipped.
+	bridged bool
 }
 
 // evpnL3ImportVRFs returns where an RT5 (hostFam "") or the host route of
@@ -209,6 +211,7 @@ func (a *Applier) evpnL3ImportVRFs(rts []string, hostFam bgp.Family, excluded []
 	out := evpnL3Import{defaultAllow: defaultAllow}
 	for _, t := range targets {
 		if hostFam != "" && t.ID != vrf.GlobalVRFID && a.vrfBindings.VRF().IsBridgeOnly(t.Name) {
+			out.bridged = true
 			continue
 		}
 		out.imported = true
@@ -336,7 +339,9 @@ func (a *Applier) applyEVPNIRBHostRouteLocked(r *bgp.EVPNRoute, src bgp.PathSour
 		return
 	}
 	imp := a.evpnL3ImportVRFs(r.RTs, fam, excluded)
-	if !imp.imported {
+	// A PE that only bridges the segment wants no host route: a symmetric
+	// IRB elsewhere sends them, with their L3 VRF's route targets too.
+	if !imp.imported && (!imp.bridged || a.vrfBindings.VRF().HasSymmetricIRB()) {
 		a.noteIRBHostRouteUnimported(r)
 	}
 	a.noteEVPNL3Default(imp, r)
