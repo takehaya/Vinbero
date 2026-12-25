@@ -414,8 +414,8 @@ func newLiveHelperLogger() *zap.Logger {
 	return zap.New(zapcore.NewTee(warnCore, stderr))
 }
 
-// loggedPeers returns the "peer" field of each warning the helper's Session
-// logged with msg, in order.
+// loggedPeers returns the "peer" field (or else the "peer_group" field) of
+// each warning the helper's Session logged with msg, in order.
 func loggedPeers(msg string) []string {
 	if helperWarnLogs == nil {
 		return nil
@@ -424,6 +424,8 @@ func loggedPeers(msg string) []string {
 	for _, e := range helperWarnLogs.FilterMessage(msg).All() {
 		if p, ok := e.ContextMap()["peer"].(string); ok {
 			peers = append(peers, p)
+		} else if g, ok := e.ContextMap()["peer_group"].(string); ok {
+			peers = append(peers, g)
 		}
 	}
 	return peers

@@ -128,6 +128,9 @@ SDK_ALL_DIRS := $(patsubst %/Makefile,%,$(SDK_EXAMPLES))
 # sdk-test-negative, which expects validate to fail.
 SDK_NEGATIVE_DIRS := sdk/examples/plugin-counter-evil sdk/examples/plugin-slot-evil
 SDK_EXAMPLE_DIRS := $(filter-out $(SDK_NEGATIVE_DIRS),$(SDK_ALL_DIRS))
+# The C plugin examples that must pass validation; sdk-archive-verify builds
+# each against the tarball's headers alone.
+SDK_PLUGIN_DIRS := $(filter-out $(SDK_NEGATIVE_DIRS),$(patsubst %/plugin.c,%,$(wildcard sdk/examples/*/plugin.c)))
 
 .PHONY: install-sdk sdk-build sdk-test sdk-test-negative sdk-clean
 install-sdk: ## Install plugin SDK headers into $(SDK_PREFIX)/include/vinbero
@@ -186,7 +189,7 @@ sdk-archive: sdk-stage ## Build SDK tarball into out/
 
 .PHONY: sdk-archive-verify
 sdk-archive-verify: sdk-archive build ## Verify tarball end-to-end
-	./scripts/sdk_archive_verify.sh $(SDK_TARBALL)
+	./scripts/sdk_archive_verify.sh $(SDK_TARBALL) $(SDK_PLUGIN_DIRS)
 
 ## Docs:
 # The documentation site has a Japanese book in build/site/ja/ and an English
@@ -338,6 +341,11 @@ cplane-custom-cdplane-behavior: ## Build the JSON-configured custom Cplane and D
 	cd sdk/examples/cplane-custom-cdplane-behavior && \
 		GOTOOLCHAIN=go$(CPLANE_ARTIFACT_GO) GOOS=wasip1 GOARCH=wasm $(GOCMD) build -mod=readonly -buildmode=c-shared -trimpath \
 			-buildvcs=false -ldflags="-s -w" -o ../../../out/cplane-custom-cdplane-behavior.wasm .
+
+# Every wasm module the controller and native parity tests of pkg/cplane/...
+# load; with VINBERO_CPLANE_PARITY=1 a missing one fails the test.
+.PHONY: cplane-parity-wasm
+cplane-parity-wasm: cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior ## build every wasm module the cplane parity tests load
 
 .PHONY: cplane-opaque-session
 cplane-opaque-session: ## Build the bidirectional custom opaque BGP session WASM controller

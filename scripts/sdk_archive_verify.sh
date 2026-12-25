@@ -3,7 +3,14 @@
 # Layout assertions match docs/plan/plugin-sdk-3-tarball-distribution.md §2.
 set -euo pipefail
 
-TARBALL="${1:?usage: sdk_archive_verify.sh <tarball>}"
+# Each example directory holds a plugin.c whose program is named after the
+# directory (plugin-counter: plugin_counter); the Makefile passes every C
+# plugin example that must pass validation.
+TARBALL="${1:?usage: sdk_archive_verify.sh <tarball> <example dir>...}"
+shift
+[ $# -gt 0 ] || { echo "usage: sdk_archive_verify.sh <tarball> <example dir>..." >&2; exit 2; }
+EXAMPLES=()
+for d in "$@"; do EXAMPLES+=("$(CDPATH='' cd -- "$d" && pwd)"); done
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -81,11 +88,11 @@ fi
 #    path or a missing/collapsed core header fails the build immediately.
 #    MAKEFILE_PLUGIN points at the template shipped inside the tarball so the
 #    in-tree relative include (../../c/Makefile.plugin) is bypassed.
-EXAMPLES_SRC="${EXAMPLES_SRC:-$ROOT/sdk/examples}"
-for ex in plugin-counter simple-acl plugin-counter-l2 plugin-custom-sh plugin-custom-cdplane-behavior plugin-end plugin-h-encaps; do
+for src in "${EXAMPLES[@]}"; do
+  ex=$(basename "$src")
   exdir="$WORK/examples/$ex"
   mkdir -p "$exdir"
-  cp "$EXAMPLES_SRC/$ex/Makefile" "$EXAMPLES_SRC/$ex/plugin.c" "$exdir/"
+  cp "$src/Makefile" "$src/plugin.c" "$exdir/"
   echo "[verify] building $ex (repo source, tarball headers)"
   make -C "$exdir" \
     VINBERO_SDK_ROOT="$WORK/prefix/include" \
@@ -103,26 +110,11 @@ if [ ! -x "$VBCTL" ]; then
   echo "vinbero CLI not found at $VBCTL — run 'make build' first" >&2
   exit 1
 fi
-"$VBCTL" plugin validate \
-  --prog "$WORK/examples/plugin-counter/plugin.o" \
-  --program plugin_counter
-"$VBCTL" plugin validate \
-  --prog "$WORK/examples/simple-acl/plugin.o" \
-  --program simple_acl
-"$VBCTL" plugin validate \
-  --prog "$WORK/examples/plugin-counter-l2/plugin.o" \
-  --program plugin_counter_l2
-"$VBCTL" plugin validate \
-  --prog "$WORK/examples/plugin-custom-sh/plugin.o" \
-  --program plugin_custom_sh
-"$VBCTL" plugin validate \
-  --prog "$WORK/examples/plugin-custom-cdplane-behavior/plugin.o" \
-  --program plugin_custom_cdplane_behavior
-"$VBCTL" plugin validate \
-  --prog "$WORK/examples/plugin-end/plugin.o" \
-  --program plugin_end
-"$VBCTL" plugin validate \
-  --prog "$WORK/examples/plugin-h-encaps/plugin.o" \
-  --program plugin_h_encaps
+for src in "${EXAMPLES[@]}"; do
+  ex=$(basename "$src")
+  "$VBCTL" plugin validate \
+    --prog "$WORK/examples/$ex/plugin.o" \
+    --program "$(echo "$ex" | tr - _)"
+done
 
 echo "[verify] OK"

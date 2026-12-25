@@ -64,6 +64,42 @@ func (m *ResourceManager) dropDevices(names []string) (g uint64, dropped bool) {
 	return m.stageLocked(), true
 }
 
+// RenameDevicesLater gives recorded devices the new names of their
+// interfaces (old name to new), all in one change, so two interfaces that
+// swapped names keep their records. A record already under a new name and
+// not renamed itself is dropped: its interface no longer has that name.
+// It returns the wait for the write, or for the changes made so far
+// (Synced) when no record changed.
+func (m *ResourceManager) RenameDevicesLater(renames map[string]string) func() error {
+	m.mu.Lock()
+	taken := make(map[string]bool, len(renames))
+	for _, to := range renames {
+		taken[to] = true
+	}
+	changed := false
+	devices := make([]ManagedDevice, 0, len(m.state.Devices))
+	for _, d := range m.state.Devices {
+		to, renamed := renames[d.Name]
+		switch {
+		case renamed:
+			d.Name = to
+		case taken[d.Name]:
+			changed = true
+			continue
+		}
+		changed = changed || renamed
+		devices = append(devices, d)
+	}
+	if !changed {
+		m.mu.Unlock()
+		return m.Synced()
+	}
+	m.state.Devices = devices
+	g := m.stageLocked()
+	m.mu.Unlock()
+	return m.waitFor(g, fmt.Sprintf("renaming devices %v", renames))
+}
+
 // ListDevices returns a copy of the recorded runtime devices.
 func (m *ResourceManager) ListDevices() []ManagedDevice {
 	m.mu.RLock()
