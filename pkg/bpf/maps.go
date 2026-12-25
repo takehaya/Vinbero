@@ -5291,6 +5291,9 @@ func (m *MapOperations) GetEsi(esi [ESILen]byte) (*EsiEntry, error) {
 
 // SetEsiDfPe replaces the df_pe_src_addr of an existing ES. Pass an all-zero
 // dfAddr to clear the DF. Returns ErrKeyNotExist if the ESI isn't registered.
+// It reads the entry and writes it back: callers that race a create or
+// delete of the segment serialize with it (vinbero.EthernetSegments' lock).
+// The write only updates, so a delete in between is not undone.
 func (m *MapOperations) SetEsiDfPe(esi [ESILen]byte, dfAddr [IPv6AddrLen]byte) (*EsiEntry, error) {
 	entry, err := m.GetEsi(esi)
 	if err != nil {
@@ -5298,7 +5301,7 @@ func (m *MapOperations) SetEsiDfPe(esi [ESILen]byte, dfAddr [IPv6AddrLen]byte) (
 	}
 	entry.DfPeSrcAddr = dfAddr
 	key := &EsiKey{Esi: esi}
-	if err := m.objs.EsiMap.Put(key, entry); err != nil {
+	if err := m.objs.EsiMap.Update(key, entry, ebpf.UpdateExist); err != nil {
 		return nil, fmt.Errorf("failed to update esi entry: %w", err)
 	}
 	return entry, nil

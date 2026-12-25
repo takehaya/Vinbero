@@ -29,6 +29,12 @@ const (
 	EsiRedundancyMode_ESI_REDUNDANCY_MODE_UNSPECIFIED   EsiRedundancyMode = 0
 	EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_HOMING EsiRedundancyMode = 1
 	EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE    EsiRedundancyMode = 2
+	// Recorded but not implemented: the data plane forwards as in ALL_ACTIVE.
+	// A non-DF PE stops only BUM toward the segment, as in ALL_ACTIVE, and
+	// still forwards known unicast in both directions. Vinbero advertises no
+	// RT1 itself; remote PEs alias only to RT1s advertised by hand, and a
+	// per-ES RT1 with the Single-Active bit (bgp advertise-evpn-ad
+	// --single-active) stops them aliasing to the segment.
 	EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE EsiRedundancyMode = 3
 )
 
@@ -3944,7 +3950,14 @@ type EthernetSegment struct {
 	LocalPeSrcAddr string `protobuf:"bytes,3,opt,name=local_pe_src_addr,json=localPeSrcAddr,proto3" json:"local_pe_src_addr,omitempty"`
 	// df_pe_src_addr names the current Designated Forwarder for this ES. Empty
 	// means "no DF configured yet" (all attached PEs forward BUM, DF=implicit).
-	DfPeSrcAddr    string            `protobuf:"bytes,4,opt,name=df_pe_src_addr,json=dfPeSrcAddr,proto3" json:"df_pe_src_addr,omitempty"`
+	// With BGP on, a DF given in EsCreate or EsSetDf stays until BGP DF
+	// election receives an RT4 of another PE for the ES (not for an ES with an
+	// rd while EVPN auto-advertise is on, whose DF BGP DF election decides at
+	// EsCreate, at start and on each RT4); EsCreate and EsList return the DF
+	// esi_map holds.
+	DfPeSrcAddr string `protobuf:"bytes,4,opt,name=df_pe_src_addr,json=dfPeSrcAddr,proto3" json:"df_pe_src_addr,omitempty"`
+	// redundancy_mode is recorded and listed; no forwarding reads it (see
+	// ESI_REDUNDANCY_MODE_SINGLE_ACTIVE).
 	RedundancyMode EsiRedundancyMode `protobuf:"varint,5,opt,name=redundancy_mode,json=redundancyMode,proto3,enum=vinbero.v1.EsiRedundancyMode" json:"redundancy_mode,omitempty"`
 	// rd is the route distinguisher for this Ethernet Segment's RT4 (Ethernet
 	// Segment route). When set together with local_attached=true and EVPN
