@@ -837,6 +837,65 @@ func TestApplyMUP_T1ST_GTP4SourceEmbed(t *testing.T) {
 	}
 }
 
+// A T1ST's own IPv4 Source Address is the anchor the GTP4 embed uses
+// (draft-ietf-bess-mup-safi-01 §3.3.9, §3.1.5.3): the gNB's TEID of the
+// downlink and the UPF's TEID of the uplink usually differ, so no T2ST
+// matches it. Without a usable IPv4 Source the same-RD T2ST that covers the
+// TEID still gives the anchor, and an IPv6 Source is not used.
+func TestApplyMUP_T1ST_GTP4SourceEmbedFromT1STSource(t *testing.T) {
+	const (
+		rd       = "65000:100"
+		uePrefix = "10.1.0.1/32"
+		gnb      = "172.16.0.1"
+	)
+	plainSrc := netip.MustParsePrefix("fd00:1:1::/48").Masked().Addr().As16()
+	for _, tc := range []struct {
+		name   string
+		source string
+		t2st   []bgp.MUPRoute
+		want   [16]byte
+	}{
+		{"own source, no T2ST", "192.0.2.7", nil, netip.MustParseAddr("2001:cafe:0:1:c000:207::").As16()},
+		{"own source over a T2ST with the same TEID", "192.0.2.7",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
+			netip.MustParseAddr("2001:cafe:0:1:c000:207::").As16()},
+		{"own source, two UPFs aggregate the TEID", "172.16.0.9",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.5", TEID: 0, TEIDLen: 0}, {Endpoint: "172.16.0.9", TEID: 0, TEIDLen: 0}},
+			netip.MustParseAddr("2001:cafe:0:1:ac10:9::").As16()},
+		{"no source, T2ST with another TEID", "",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x9000, TEIDLen: 32}}, plainSrc},
+		{"no source, T2ST covering the TEID", "",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
+			netip.MustParseAddr("2001:cafe:0:1:ac10:fe::").As16()},
+		{"IPv6 source falls back to the T2ST", "2001:db8::7",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
+			netip.MustParseAddr("2001:cafe:0:1:ac10:fe::").As16()},
+		{"unspecified source falls back to the T2ST", "0.0.0.0",
+			[]bgp.MUPRoute{{Endpoint: "172.16.0.254", TEID: 0x100, TEIDLen: 32}},
+			netip.MustParseAddr("2001:cafe:0:1:ac10:fe::").As16()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fh := newFakeHeadend()
+			a := newMUPApplierWithGTP4Src(t, fh, rd, "2001:cafe:0:1::/64")
+			for _, r := range tc.t2st {
+				r.Type, r.RD = bgp.MUPRouteTypeT2ST, rd
+				a.Apply(bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &r})
+			}
+			a.Apply(bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+				Type: bgp.MUPRouteTypeT1ST, RD: rd, Prefix: uePrefix, Endpoint: gnb,
+				TEID: 0x100, TEIDLen: 32, QFI: 9, Source: tc.source, SRv6SID: "fd00:2:2:b::",
+			}})
+			entry := fh.v4created[uePrefix]
+			if entry == nil {
+				t.Fatal("downlink not installed")
+			}
+			if entry.SrcAddr != tc.want {
+				t.Errorf("src = %v, want %v", netip.AddrFrom16(entry.SrcAddr), netip.AddrFrom16(tc.want))
+			}
+		})
+	}
+}
+
 // The embed honors a non-zero source-prefix: with a /64 prefix the anchor
 // occupies bits 64..95 (v4src_position 64 on the peer GW).
 func TestApplyMUP_T1ST_GTP4SourceEmbed_Position64(t *testing.T) {

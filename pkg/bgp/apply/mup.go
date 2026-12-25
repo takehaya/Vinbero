@@ -142,7 +142,7 @@ type mupSessionState struct {
 	// installedSrc is the outer IPv6 source the installed entry carries. It can
 	// change while installedSID stays the same (the source locator registered
 	// again under another prefix, or for T1ST the GTP4 source embed following
-	// the T2ST anchor, see mupGTP4DownlinkSrc), so both reconciles'
+	// its anchor, see mupGTP4DownlinkSrc), so both reconciles'
 	// short-circuits compare both.
 	installedSrc [16]byte
 	// fam is the route's MUP family (mup_ipv4 / mup_ipv6), kept so the
@@ -760,13 +760,16 @@ func (a *Applier) mupGTP4SrcPrefixForRD(rd string) (netip.Prefix, bool) {
 // session per RFC 9433 §6.6: the source prefix of the session RD's VRF
 // binding with the session's UPF IPv4 anchor embedded immediately after the
 // prefix bits, so the peer GW's End.M.GTP4.E extracts it as the GTP-U outer
-// IPv4 source (v4src_position = prefix length). The anchor is the IPv4
-// endpoint of a same-RD T2ST whose TEID prefix covers this session's TEID —
-// the controller distributes the UPF N3 address as session state, so no
-// extra config names it here. ok=false (the caller keeps the plain
-// locator-derived encap source) when no binding carries a prefix for the RD,
-// the session is not GTP4, or no anchor is known yet; a later T2ST or
-// binding mutation re-reconciles the session (see applyMUPT2ST and
+// IPv4 source (v4src_position = prefix length). The anchor is the T1ST's own
+// IPv4 Source Address when it carries one (draft-ietf-bess-mup-safi-01
+// §3.3.9 makes it the source of the SRv6 header, and §3.1.5.3 lets an IPv4
+// one be placed in a configured IPv6 prefix). Otherwise it is the IPv4
+// endpoint of a same-RD T2ST whose TEID prefix covers this session's TEID,
+// which finds the UPF only where the controller gives both routes the same
+// TEID. An IPv6 Source Address is not used. ok=false (the caller keeps the
+// plain locator-derived encap source) when no binding carries a prefix for
+// the RD, the session is not GTP4, or no anchor is known yet; a later T2ST
+// or binding mutation re-reconciles the session (see applyMUPT2ST and
 // ReconcileMUPGTP4SrcForRD).
 func (a *Applier) mupGTP4DownlinkSrc(r *bgp.MUPRoute, endpoint netip.Addr) ([16]byte, bool) {
 	var zero [16]byte
@@ -777,11 +780,25 @@ func (a *Applier) mupGTP4DownlinkSrc(r *bgp.MUPRoute, endpoint netip.Addr) ([16]
 	if !ok {
 		return zero, false
 	}
-	anchor, ok := a.mupT2STAnchor(r.RD, r.TEID)
+	anchor, ok := mupT1STSourceV4(r)
+	if !ok {
+		anchor, ok = a.mupT2STAnchor(r.RD, r.TEID)
+	}
 	if !ok {
 		return zero, false
 	}
 	return embedV4AfterPrefix(pfx, anchor), true
+}
+
+// mupT1STSourceV4 returns a T1ST's Source Address when it is a usable IPv4
+// address: not unspecified, multicast or broadcast, which no UPF sends
+// GTP-U from.
+func mupT1STSourceV4(r *bgp.MUPRoute) (netip.Addr, bool) {
+	src, err := netip.ParseAddr(r.Source)
+	if err != nil || !src.Is4() || src.IsUnspecified() || src.IsMulticast() || src == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
+		return netip.Addr{}, false
+	}
+	return src, true
 }
 
 // mupT2STAnchor returns the UPF IPv4 anchor for a downlink session: the IPv4
@@ -1225,10 +1242,11 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 
 // reconcileMUPT1STForGTP4Src re-reconciles rd's downlink sessions after its
 // T2ST table changed. Only relevant when rd's binding carries a GTP4 source
-// prefix: the embedded source follows the session's same-RD T2ST anchor
-// (mupGTP4DownlinkSrc), so a T2ST arriving after its T1ST upgrades the
-// install, and a withdraw reverts it to the plain encap source. Reconcile
-// no-ops on sessions whose SID and source are unchanged. Gating on the
+// prefix: the embedded source of a session without an IPv4 Source Address
+// follows its same-RD T2ST anchor (mupGTP4DownlinkSrc), so a T2ST arriving
+// after its T1ST upgrades the install, and a withdraw reverts it to the
+// plain encap source. Reconcile no-ops on sessions whose SID and source are
+// unchanged, such as those whose anchor is their own Source Address. Gating on the
 // prefix here is safe: an embed-installed session whose prefix later
 // disappears is reverted by ReconcileMUPGTP4SrcForRD (the binding-mutation
 // hook), not by this T2ST-driven path.
