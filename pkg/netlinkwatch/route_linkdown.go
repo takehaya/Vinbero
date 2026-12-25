@@ -158,6 +158,28 @@ func (w *RouteWatcher) noteHeld(table uint32, gen uint64, links []int, since uin
 	if w.carrierBackSince(set, since) {
 		w.kickAddBack(map[uint32]struct{}{table: {}})
 	}
+	w.readHeldLater(links)
+}
+
+// readHeldLater has the tables held through each of links whose last event
+// said it has carrier (no carrierLost) read with their adds a settle delay
+// later: the event noted may be older than that, and the marks it carries
+// cleared since, after the read that the first sight of them asked for.
+func (w *RouteWatcher) readHeldLater(links []int) {
+	if w.settleDelay <= 0 {
+		return
+	}
+	w.pendingMu.Lock()
+	var unconfirmed []int
+	for _, l := range links {
+		if _, lost := w.carrierLost[l]; !lost {
+			unconfirmed = append(unconfirmed, l)
+		}
+	}
+	w.pendingMu.Unlock()
+	for _, l := range unconfirmed {
+		time.AfterFunc(w.settleDelay, func() { w.kickHeldThrough(l) })
+	}
 }
 
 // noteListedHeld records the links of the routes a listing of table under r
@@ -327,6 +349,7 @@ func (w *RouteWatcher) noteCarrierLost(ifindex int) {
 	w.pendingMu.Lock()
 	defer w.pendingMu.Unlock()
 	delete(w.carrierUpAt, ifindex)
+	delete(w.dormant, ifindex)
 	w.forgetMarksLocked(ifindex)
 	if w.settleDelay <= 0 {
 		return
@@ -346,20 +369,27 @@ func (w *RouteWatcher) noteCarrierLost(ifindex int) {
 // A listing under way that held a route through it reads its table again
 // (carrierBackSince); a route read marked later, from an event queued
 // before this one or before the kernel cleared the flags, is not held back
-// yet (heldBack). A dormant link (carrier, not running) keeps the time its
-// IPv6 marks were seen, or starts it now: IPv6 marks its routes down while
-// IPv4 forwards, and another event of the link must not start the wait
-// again.
+// yet (heldBack). A dormant link (carrier, not running) starts the wait of
+// its IPv6 routes, which IPv6 marks down while IPv4 forwards, and keeps it
+// over its next events while it stays dormant (dormant), not a time seen
+// before it was.
 func (w *RouteWatcher) kickCarrierUp(ifindex int, dormant bool) {
 	w.pendingMu.Lock()
 	delete(w.carrierLost, ifindex)
 	v6 := linkFamily{ifindex, unix.AF_INET6}
 	seen, ok := w.marksSeen[v6]
+	_, wasDormant := w.dormant[ifindex]
 	w.forgetMarksLocked(ifindex)
-	if dormant && w.settleDelay > 0 {
-		if !ok {
+	if !dormant {
+		delete(w.dormant, ifindex)
+	} else if w.settleDelay > 0 {
+		if !ok || !wasDormant {
 			seen = time.Now()
 		}
+		if w.dormant == nil {
+			w.dormant = make(map[int]struct{})
+		}
+		w.dormant[ifindex] = struct{}{}
 		if w.marksSeen == nil {
 			w.marksSeen = make(map[linkFamily]time.Time)
 		}
@@ -394,7 +424,7 @@ func (w *RouteWatcher) kickHeldAll() {
 	w.pendingMu.Lock()
 	w.carrierUpSeq++
 	w.carrierUpAll, w.carrierUpAt = w.carrierUpSeq, nil
-	w.carrierLost, w.marksSeen = nil, nil
+	w.carrierLost, w.marksSeen, w.dormant = nil, nil, nil
 	w.pendingMu.Unlock()
 	tables := map[uint32]struct{}{}
 	w.mu.RLock()
@@ -424,6 +454,7 @@ func (w *RouteWatcher) forgetLink(ifindex int) {
 	w.pendingMu.Lock()
 	delete(w.carrierLost, ifindex)
 	delete(w.carrierUpAt, ifindex)
+	delete(w.dormant, ifindex)
 	w.forgetMarksLocked(ifindex)
 	w.pendingMu.Unlock()
 	w.mu.Lock()

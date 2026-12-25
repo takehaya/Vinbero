@@ -541,3 +541,36 @@ func TestMarksSeenStayUntilTheLinksNextEvent(t *testing.T) {
 		t.Errorf("a running link kept marks: %v", w.marksSeen)
 	}
 }
+
+// A route event held back through a link whose last event said it has
+// carrier reads its table again a settle delay later, even when the marks
+// of the link were first seen longer ago; and a link that goes dormant
+// again after running starts the wait of its IPv6 routes anew.
+func TestStaleMarksAfterCarrierBackWaitAgain(t *testing.T) {
+	w := NewRouteWatcher(&fakeSink{}, zap.NewNop())
+	t.Cleanup(w.Stop) // no settle timer outlives the test
+	w.settleDelay = 20 * time.Millisecond
+	if err := w.RegisterTable(100, []string{"static"}); err != nil {
+		t.Fatal(err)
+	}
+	w.onLinkUpdate(carrierEvent(10, true))
+	w.marksSeen = map[linkFamily]time.Time{{10, unix.AF_INET}: time.Now().Add(-time.Hour)}
+	w.takePending()
+	stale := newRouteWithOif(100, unix.RTPROT_STATIC, mustIPNet(t, "10.1.0.0/24"), 10)
+	stale.Flags = unix.RTNH_F_LINKDOWN
+	w.handleRouteUpdate(netlink.RouteUpdate{Type: unix.RTM_NEWROUTE, Route: stale})
+	eventually(t, "the read of the table", func() bool {
+		w.pendingMu.Lock()
+		defer w.pendingMu.Unlock()
+		_, ok := w.pendingUp[100]
+		return ok
+	})
+
+	w.marksSeen[linkFamily{11, unix.AF_INET6}] = time.Now().Add(-time.Hour) // left from a stale read
+	dormant := carrierEvent(11, true)
+	dormant.Flags &^= unix.IFF_RUNNING
+	w.onLinkUpdate(dormant)
+	if seen := w.marksSeen[linkFamily{11, unix.AF_INET6}]; time.Since(seen) > time.Minute {
+		t.Error("a link that went dormant kept a time seen before it did")
+	}
+}

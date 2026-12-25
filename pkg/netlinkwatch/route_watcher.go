@@ -124,6 +124,9 @@ type RouteWatcher struct {
 	// event of a loss of carrier were first found marked down (heldBack),
 	// until the link's next event. Guarded by pendingMu.
 	marksSeen map[linkFamily]time.Time
+	// dormant holds the links whose last event said they have carrier and
+	// are not running. Guarded by pendingMu.
+	dormant map[int]struct{}
 	// settleDelay is the wait before the second prune of an event, and
 	// pruneEvery the interval of the prune of every table (0: none; tests
 	// set them before Start). settleArmed are the second prunes settleTimer
