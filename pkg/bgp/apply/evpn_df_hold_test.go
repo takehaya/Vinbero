@@ -231,7 +231,8 @@ func TestKeepEarlierDF_ListsTheMembersAgainAtTheEnd(t *testing.T) {
 // DF the state file records for the operator: this PE, elected DF before
 // the restart, keeps forwarding BUM to the segment until the hold ends,
 // instead of handing the DF to the recorded PE before any RT4 is back. Once
-// the hold ends with no RT4 of another PE, the operator's DF holds again.
+// the hold ends, with no RT4 of another PE received since the start, the
+// operator's DF holds again.
 func TestKeepEarlierDF_HeldDFStandsOverTheOperatorDF(t *testing.T) {
 	fh := newFakeHeadend()
 	seedLocalEsi(fh, testESI, "fd00:9:9::")
@@ -310,5 +311,22 @@ func TestElectRestoredDF_OperatorDFHoldsAgain(t *testing.T) {
 	a.ElectRestoredDF(testESI)
 	if got := dfAddr(fh, testESI); got != "fd00:2:2::" {
 		t.Errorf("DF = %s after the restored election, want the operator's fd00:2:2::", got)
+	}
+}
+
+// A DF above this PE in esi_map was written by the operator (es df-set),
+// not elected: the hold does not keep it over the election, which here has
+// every RT4 and elects this PE.
+func TestKeepEarlierDF_OperatorWrittenHigherDFIsNotHeld(t *testing.T) {
+	fh := newFakeHeadend()
+	seedLocalEsi(fh, testESI, "fd00:9:9::")
+	fh.esis[testESI].DfPeSrcAddr = netip.MustParseAddr("fd00:f:f::").As16()
+	vm := vrfbgp.NewManager()
+	a := NewApplier(heldDFDP{fakeHeadend: fh}, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	a.KeepEarlierDF([][bpf.ESILen]byte{testESI})
+	a.ElectRestoredDF(testESI)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt4(testESI, "fd00:f:f::")})
+	if got := dfAddr(fh, testESI); got != "fd00:9:9::" {
+		t.Errorf("DF = %s with every RT4 back, want this PE fd00:9:9:: (fd00:f:f:: is higher)", got)
 	}
 }

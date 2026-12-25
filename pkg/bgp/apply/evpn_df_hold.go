@@ -25,8 +25,8 @@ var _ esPeerInventory = (*bpf.MapOperations)(nil)
 //
 // Until then an election writes the DF it elects from the RT4s it has when
 // that is another PE, and the DF the earlier run elected where it would
-// make this PE the DF in place of another PE: an RT4 of a lower PE may
-// still be on its way. (A partial candidate set can be wrong only by
+// make this PE the DF in place of a lower PE: that PE's RT4 may still be on
+// its way (see heldDFLocked). (A partial candidate set can be wrong only by
 // electing this PE too early: this PE forwards BUM only as the DF.) The
 // members the earlier run wrote stay in esi_peer_map, those of the RT4s
 // received are added, and the end of the hold removes the ones no RT4
@@ -93,16 +93,31 @@ func (a *Applier) esHeldLocked(esi [bpf.ESILen]byte) bool {
 	return held
 }
 
-// heldDFLocked returns the DF electDF writes for a held esi instead of df,
-// the DF it elected: the DF the earlier run elected when df is this PE and
-// that one is another PE. ok is false when df stands. Caller holds esMu.
+// heldDFLocked returns the DF electDF writes for esi while the hold
+// decides it, and true; false when it does not, and electDF goes on as at
+// any time. The hold decides when the DF the earlier run left is none, this
+// PE or a PE lower than this one, which is what an election can choose (the
+// lowest candidate): then the DF it elected (df) stands when it is another
+// PE, and the earlier run's DF does where df is this PE. A DF above this PE
+// was written by the operator, not elected; the hold does not keep it.
+// Caller holds esMu.
 func (a *Applier) heldDFLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry, df netip.Addr) (netip.Addr, bool) {
 	earlier, held := a.evpn.esHeld[esi]
-	if !held || df != netip.AddrFrom16(entry.LocalPeSrcAddr) ||
-		earlier == [bpf.IPv6AddrLen]byte{} || earlier == entry.LocalPeSrcAddr {
+	if !held {
 		return df, false
 	}
-	return netip.AddrFrom16(earlier), true
+	local := netip.AddrFrom16(entry.LocalPeSrcAddr)
+	if earlier == [bpf.IPv6AddrLen]byte{} || earlier == entry.LocalPeSrcAddr {
+		return df, true
+	}
+	e := netip.AddrFrom16(earlier)
+	if e.Compare(local) > 0 {
+		return df, false
+	}
+	if df == local {
+		return e, true
+	}
+	return df, true
 }
 
 // endHoldLocked ends esi's hold for an operator's write of the segment (es

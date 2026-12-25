@@ -1756,14 +1756,14 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 	df := cands[0]
 	msg := "EVPN DF elected"
 	op, opKept := a.keptOperatorDF(esi, len(cands))
-	switch {
-	case a.esHeldLocked(esi):
-		// What the earlier run elected stands over this PE and over the
-		// recorded operator DF until the hold ends (KeepEarlierDF).
-		if held, ok := a.heldDFLocked(esi, entry, df); ok {
-			df, msg = held, "EVPN DF kept as the earlier run elected it until the first End-of-RIB for EVPN"
+	// What the earlier run elected stands over this PE and over the
+	// recorded operator DF until the hold ends (KeepEarlierDF).
+	if held, ok := a.heldDFLocked(esi, entry, df); ok {
+		if held != df {
+			msg = "EVPN DF kept as the earlier run elected it until the first End-of-RIB for EVPN"
 		}
-	case opKept:
+		df = held
+	} else if opKept {
 		df, msg = netip.AddrFrom16(op), "EVPN DF kept as the operator set it: no RT4 of another PE"
 	}
 	if err := a.writeDF(esi, df.As16()); err != nil {
