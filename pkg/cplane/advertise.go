@@ -393,13 +393,27 @@ func (a *AdvertiseSet) originateOne(ctx context.Context, adv Advertiser, owner b
 		}
 	}
 	if err := a.originate(ctx, adv, route); err != nil {
-		a.releaseUnoriginated([]string{k}, current, owner)
+		a.releaseOneUnoriginated(k, current, owner)
 		return fmt.Errorf("advertise: %s %s: %w", route.Family, route.Prefix, err)
 	}
 	a.mu.Lock()
 	current[k] = route
 	a.mu.Unlock()
 	return nil
+}
+
+// releaseOneUnoriginated is releaseUnoriginated for one key, without a copy
+// of the owner's live routes.
+func (a *AdvertiseSet) releaseOneUnoriginated(k string, current map[string]AdvertisedRoute, owner bpf.OwnerTag) {
+	if a.leases == nil {
+		return
+	}
+	a.mu.Lock()
+	_, live := current[k]
+	a.mu.Unlock()
+	if !live {
+		a.leases.Release(LeaseAdvertise, k, owner)
+	}
 }
 
 // originateDesired advertises the declared routes in sorted-key order and

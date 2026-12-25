@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -332,5 +333,87 @@ func TestARetryAdvertisesOnlyTheRoutesNotOnTheWire(t *testing.T) {
 	}
 	if n := set.LiveCount(ownerA); n != unchanged {
 		t.Fatalf("the plugin originates %d routes, want the %d unchanged ones", n, unchanged)
+	}
+}
+
+// A re-registration without an input policy takes over a route that waits
+// for a SID its predecessor was never given: the declaration naming it was
+// accepted, so the successor's next local SID apply advertises it, as the
+// predecessor's would have.
+func TestATakeoverKeepsARouteWaitingForItsSID(t *testing.T) {
+	old, set, _ := advertiseOps(t, NewLeases())
+	early := declaredVPNRoute("10.6.0.0/24")
+	early.Srv6Sid = "fd00:1::2" // the fake allocator's next address
+	if err := declareAdvertise(t, old, declaredVPNRoute("10.7.0.0/24"), early); !acceptedWaiting(err) {
+		t.Fatalf("commit: err = %v, want it accepted with a route waiting", err)
+	}
+	old.retire()
+	succ, err := NewPluginOps(PluginOpsConfig{
+		Owner: old.owner, Headend: newFakeHeadendOps(), Leases: NewLeases(), Advertise: set,
+		LocalSIDs: old.localSIDs, Capabilities: testCaps(), Guard: old.guard,
+	})
+	if err != nil {
+		t.Fatalf("ops: %v", err)
+	}
+	succ.applyMu = old.applyMu
+	if err := succ.Publish(); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	succ.inheritAdvertiseDeclInScope(old)
+	if err := commitLocalSIDs(t, succ,
+		&v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33},
+		&v1.PluginLocalSid{Name: "t", Locator: "main", Slot: 33}); err != nil {
+		t.Fatalf("local SIDs: %v", err)
+	}
+	if got := livePrefixes(set, ownerA); len(got) != 2 || got["10.6.0.0/24"] == "" {
+		t.Fatalf("after the SID was allocated the successor originates %v, want both routes", got)
+	}
+}
+
+// A local SID declaration and an ADVERTISE declaration staged together are
+// applied in commit order at the publication: the local SID apply does not
+// advertise, from the declaration the ADVERTISE one replaces, a route that
+// waited for its SID and that the newer declaration leaves out.
+func TestALocalSIDApplyDoesNotAdvertiseFromAReplacedDeclaration(t *testing.T) {
+	ops, set, _ := advertiseOps(t, NewLeases())
+	adv := set.adv.(*fakeAdvertiser)
+	early := declaredVPNRoute("10.6.0.0/24")
+	early.Srv6Sid = "fd00:1::2"
+	if err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24"), early); !acceptedWaiting(err) {
+		t.Fatalf("commit: err = %v, want it accepted with a route waiting", err)
+	}
+	ops.mu.Lock()
+	ops.published = false
+	ops.mu.Unlock()
+	if err := commitLocalSIDs(t, ops,
+		&v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33},
+		&v1.PluginLocalSid{Name: "t", Locator: "main", Slot: 33}); err != nil {
+		t.Fatalf("staged local SIDs: %v", err)
+	}
+	if err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24")); err != nil {
+		t.Fatalf("staged advertise: %v", err)
+	}
+	if err := ops.Publish(); err != nil {
+		t.Fatalf("publish: %v", err)
+	}
+	adv.mu.Lock()
+	defer adv.mu.Unlock()
+	for _, r := range adv.advertise {
+		if r.Prefix == "10.6.0.0/24" {
+			t.Fatalf("advertised 10.6.0.0/24, which the newer declaration leaves out")
+		}
+	}
+}
+
+// A commit's error names a bounded number of the routes that fail, however
+// many fail.
+func TestJoinBoundedCountsTheRest(t *testing.T) {
+	var errs []error
+	for i := range 20 {
+		errs = append(errs, fmt.Errorf("route %d", i))
+	}
+	got := joinBounded(errs).Error()
+	if want := fmt.Sprintf("and %d more", 20-maxWaitReasons); !strings.HasSuffix(got, want) || strings.Contains(got, "route 19") {
+		t.Fatalf("joined: %q, want the first %d and %q", got, maxWaitReasons, want)
 	}
 }

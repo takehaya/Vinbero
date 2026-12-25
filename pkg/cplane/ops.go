@@ -75,8 +75,11 @@ type PluginOps struct {
 	// advertiseWaitReason says why the first routes counted in
 	// advertiseWaiting wait, when it is not a failure a retry brings back.
 	// Guarded by applyMu.
-	advertiseWaitReason        error
-	lastDesired                map[v1.PluginApplyKind]uint64
+	advertiseWaitReason error
+	lastDesired         map[v1.PluginApplyKind]uint64
+	// advertiseRefusedSeq is the newest ADVERTISE commit refused when it
+	// was made (newerAdvertiseCommittedLocked).
+	advertiseRefusedSeq        uint64
 	latestComposition          *applyTxn
 	strictInputs               bool
 	inputReady, inputReplaying bool
@@ -950,6 +953,11 @@ func (p *PluginOps) ApplyCommit(generation uint64) error {
 		if p.strictInputs {
 			p.holdForRetry(txn)
 		}
+		if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && !acceptedWaiting(err) {
+			p.mu.Lock()
+			p.advertiseRefusedSeq = txn.seq
+			p.mu.Unlock()
+		}
 		return err
 	}
 	return nil
@@ -1180,9 +1188,10 @@ func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
 // given is out of date. A route that cannot go out is retried
 // (advertiseReconcileOwed); it does not fail the local SID set. Nothing is
 // re-derived from a declaration a composition committed since replaced.
-// Called with applyMu held.
+// Nor from one a newer ADVERTISE commit replaces, which its own apply, or
+// the publication, applies next. Called with applyMu held.
 func (p *PluginOps) reconcileAfterLocalSIDsLocked() {
-	if p.advertise == nil || !p.advertiseDeclHeld || p.declSupersededLocked() {
+	if p.advertise == nil || !p.advertiseDeclHeld || p.declSupersededLocked() || p.newerAdvertiseCommittedLocked() {
 		return
 	}
 	p.keepDeclaredLocked(func(r AdvertisedRoute) bool {
@@ -1194,6 +1203,17 @@ func (p *PluginOps) reconcileAfterLocalSIDsLocked() {
 	if err != nil {
 		p.logger.Debug("a plugin's advertisements could not all be re-derived after its local SID set applied", zap.Error(err))
 	}
+}
+
+// newerAdvertiseCommittedLocked reports whether an ADVERTISE declaration was
+// committed after the kept one and is still to be applied, as one staged
+// before the publication is; not one refused at its commit, which the plugin
+// was told of (advertiseRefusedSeq). Called with applyMu held; it takes p.mu.
+func (p *PluginOps) newerAdvertiseCommittedLocked() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	last := p.lastDesired[v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE]
+	return last > p.advertiseDeclSeq && last != p.advertiseRefusedSeq
 }
 
 func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {
@@ -2333,7 +2353,7 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode reconcil
 		p.noteSIDsBoundLocked(now)
 		p.advertiseWaitReason = errors.Join(waits...)
 	}
-	return withdrawnPrefixes(held, now), errors.Join(errs...)
+	return withdrawnPrefixes(held, now), joinBounded(errs)
 }
 
 // noteSIDsBoundLocked records the routes on the wire as advertised with
@@ -2430,6 +2450,22 @@ func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, mode recon
 // maxWaitReasons bounds the reasons a re-derivation keeps for the routes
 // that wait, which a commit returns to the plugin.
 const maxWaitReasons = 8
+
+// joinBounded joins the first maxWaitReasons of errs and counts the rest, so
+// a commit's error and the log lines that quote it stay the same size however
+// many routes fail.
+func joinBounded(errs []error) error {
+	var kept []error
+	for _, err := range errs {
+		if err != nil {
+			kept = append(kept, err)
+		}
+	}
+	if len(kept) <= maxWaitReasons {
+		return errors.Join(kept...)
+	}
+	return errors.Join(append(kept[:maxWaitReasons:maxWaitReasons], fmt.Errorf("and %d more", len(kept)-maxWaitReasons))...)
+}
 
 // routeWait says why a declared route is not advertised now.
 type routeWait int
@@ -2609,13 +2645,13 @@ func (p *PluginOps) applyReconciledLocked(ctx context.Context, keep, held []Adve
 			continue
 		}
 		if err := p.reconcileStopLocked(); err != nil {
-			return p.advertise.LiveRoutes(p.owner), errors.Join(append(errs, err)...)
+			return p.advertise.LiveRoutes(p.owner), joinBounded(append(errs, err))
 		}
 		if err := p.advertise.advertiseOne(ctx, p.owner, r); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	return p.advertise.LiveRoutes(p.owner), errors.Join(errs...)
+	return p.advertise.LiveRoutes(p.owner), joinBounded(errs)
 }
 
 // withdrawUnchangedLocked keeps of held only the routes keep declares as they

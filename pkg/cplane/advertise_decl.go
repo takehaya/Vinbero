@@ -382,17 +382,22 @@ func (p *PluginOps) inheritAdvertiseDecl(old *PluginOps) {
 // inheritAdvertiseDeclInScope is inheritAdvertiseDecl for a plugin
 // without an input policy whose takeover pruned what p's capabilities or
 // scope no longer cover. A route p may not advertise -- without the
-// capability, outside its scope, or naming a SID or a behavior that is not
-// p's -- is left out, so a later re-registration that allows it again does
-// not put it back without a declaration. What only a binding refuses stays:
-// a binding edit decides that.
+// capability, outside its scope, naming a behavior p did not claim, or a
+// SID that left p after the route went out -- is left out, so a later
+// re-registration that allows it again does not put it back without a
+// declaration. What only a binding refuses stays: a binding edit decides
+// that. So does a route waiting for a SID p was not given yet: the
+// declaration that names it was accepted, and p's next local SID apply
+// decides it.
 func (p *PluginOps) inheritAdvertiseDeclInScope(old *PluginOps) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	bound := old.advertiseSIDBound
 	p.inheritAdvertiseDeclLocked(old)
 	if !p.advertiseDeclHeld {
 		return
 	}
+	liveSIDs := p.liveSIDKeys()
 	p.keepDeclaredLocked(func(r AdvertisedRoute) bool {
 		if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil {
 			return false
@@ -404,8 +409,15 @@ func (p *PluginOps) inheritAdvertiseDeclInScope(old *PluginOps) {
 				return false
 			}
 		}
-		_, err := p.bindOwnedAdvertisementSID(r, false)
-		return err == nil
+		if CheckAdvertisedBehavior(r, p.behaviors) != nil {
+			return false
+		}
+		if _, err := p.bindOwnedAdvertisementSID(r, false); err != nil {
+			_, wasBound := bound[unownedKey(r)]
+			_, live := liveSIDs[unownedKey(r)]
+			return !wasBound && !live
+		}
+		return true
 	})
 	p.advertisedIndependently = p.advertisedIndependently && len(p.advertiseDecl) > 0
 }

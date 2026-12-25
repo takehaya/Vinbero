@@ -893,7 +893,8 @@ What the host provides. All are imported from the `vinbero` module.
 
 `apply_commit` returns 0 when it applied the declaration, and 1 to 3 when it did not (2 for
 a refusal because another owner holds a key or a quota is spent). It returns 4 when it accepted an
-ADVERTISE declaration whose routes cannot all be advertised yet
+ADVERTISE declaration whose routes cannot all be advertised yet, or whose withdrawal of a route it
+leaves out failed and is retried by the host
 ([What an ADVERTISE declaration is accepted by](#what-an-advertise-declaration-is-accepted-by)).
 An SDK that does not know 4 takes it for a failure and declares again; applying the same
 declaration again does not change the wire.
