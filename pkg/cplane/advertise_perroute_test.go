@@ -478,3 +478,74 @@ func TestABindingEditDoesNotAdvertiseFromADeclarationAHeldOneReplaces(t *testing
 		t.Fatalf("the plugin originates %v, with 10.7.0.0/24 from the declaration the held one replaces", got)
 	}
 }
+
+// A local SID declaration and a newer ADVERTISE declaration both refused at
+// the publication are held, and retried in no set order. Retried first, the
+// local SID set does not advertise, from the declaration the held one
+// replaces, a route that waited for the SID it allocates.
+func TestARetriedLocalSIDApplyDoesNotAdvertiseFromADeclarationAHeldOneReplaces(t *testing.T) {
+	for trial := range 16 {
+		ops, set, _ := advertiseOps(t, NewLeases())
+		early := declaredVPNRoute("10.6.0.0/24")
+		early.Srv6Sid = "fd00:1::2"
+		if err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24"), early); !acceptedWaiting(err) {
+			t.Fatalf("commit: err = %v, want it accepted with a route waiting", err)
+		}
+		ops.quotas.MaxAdvertisedRoutes, ops.quotas.MaxLocalSIDs = 1, 1
+		ops.mu.Lock()
+		ops.published = false
+		ops.mu.Unlock()
+		if err := commitLocalSIDs(t, ops,
+			&v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33},
+			&v1.PluginLocalSid{Name: "t", Locator: "main", Slot: 33}); err != nil {
+			t.Fatalf("staged local SIDs: %v", err)
+		}
+		if err := declareAdvertise(t, ops, declaredVPNRoute("10.0.1.0/24"), declaredVPNRoute("10.0.2.0/24")); err != nil {
+			t.Fatalf("staged advertise: %v", err)
+		}
+		if err := ops.Publish(); err == nil {
+			t.Fatal("the publication applied declarations over the quotas")
+		}
+		ops.quotas.MaxLocalSIDs = 2
+		ops.RetryPending()
+		if got := livePrefixes(set, ownerA); got["10.6.0.0/24"] != "" {
+			t.Fatalf("trial %d: the plugin originates %v, with 10.6.0.0/24 from the declaration the held one replaces", trial, got)
+		}
+	}
+}
+
+// A binding edit while a newer declaration is held only withdraws, and stays
+// owed: once the held declaration goes without being applied -- a newer
+// commit refused when it is made drops it -- the retry puts back the routes
+// of the kept declaration the edit took away.
+func TestABindingEditStaysOwedWhileANewerDeclarationIsHeld(t *testing.T) {
+	ops, set, bindings := advertiseOps(t, NewLeases())
+	if err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24")); err != nil {
+		t.Fatalf("declare: %v", err)
+	}
+	ops.quotas.MaxAdvertisedRoutes = 1
+	ops.mu.Lock()
+	ops.published = false
+	ops.mu.Unlock()
+	if err := declareAdvertise(t, ops, declaredVPNRoute("10.0.1.0/24"), declaredVPNRoute("10.0.2.0/24")); err != nil {
+		t.Fatalf("staged advertise: %v", err)
+	}
+	if err := ops.Publish(); err == nil {
+		t.Fatal("the publication applied a declaration over the quota")
+	}
+	blue, _ := bindings.Get(testVRF)
+	bindings.remove(testVRF)
+	_, _ = ops.ReconcileAdvertised(t.Context())
+	bindings.set(testVRF, blue)
+	_, _ = ops.ReconcileAdvertised(t.Context())
+	if got := livePrefixes(set, ownerA); len(got) != 0 {
+		t.Fatalf("while the newer declaration is held the plugin originates %v", got)
+	}
+	if err := declareAdvertise(t, ops, declaredVPNRoute("10.0.3.0/24"), declaredVPNRoute("10.0.4.0/24")); err == nil || acceptedWaiting(err) {
+		t.Fatalf("commit over the quota: err = %v, want it refused", err)
+	}
+	ops.RetryPending()
+	if got := livePrefixes(set, ownerA); got["10.7.0.0/24"] == "" {
+		t.Fatalf("after the held declaration went the plugin originates %v, want 10.7.0.0/24 back", got)
+	}
+}

@@ -232,8 +232,11 @@ func (p *PluginOps) reconcileBindingAdvertisedLocked(ctx context.Context) (int, 
 		// may leave out what the kept one declares: the edit only takes
 		// away what the bindings refuse or moved until it applies, which
 		// re-derives it.
+		// The edit stays owed, so the kept declaration is re-derived in
+		// full if the held one goes without applying (a newer commit or a
+		// restart drops it).
 		n, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{withdrawOnly: true})
-		p.setAdvertiseReconcileOwed(err != nil)
+		p.setAdvertiseReconcileOwed(true)
 		return n, err
 	}
 	// Routes a rebuild still owes withdrawing are not the plugin's to keep,

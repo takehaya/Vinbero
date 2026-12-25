@@ -82,6 +82,9 @@ type PluginOps struct {
 	// ones a Publish is applying, 0 outside one
 	// (newerAdvertiseCommittedLocked). Guarded by mu.
 	publishingAdvertise uint64
+	// retrying is the held declarations a RetryPending is applying, nil
+	// outside one (newerAdvertiseCommittedLocked). Guarded by mu.
+	retrying map[v1.PluginApplyKind]*applyTxn
 	// appliedSIDs is the plugin's local SID addresses after its last local
 	// SID apply (reconcileAfterLocalSIDsLocked). Guarded by applyMu.
 	appliedSIDs                map[netip.Addr]struct{}
@@ -866,10 +869,17 @@ func (p *PluginOps) RetryPending() {
 	}
 	pending := p.pending
 	p.pending = nil
+	// Still to be applied while they are retried, as held ones are
+	// (newerAdvertiseCommittedLocked).
+	p.retrying = pending
 	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.retrying = nil
+		p.mu.Unlock()
+	}()
 	for _, txn := range pending {
-		if err := p.applyTransaction(txn); err != nil && !acceptedWaiting(err) {
-			p.holdRefused(txn)
+		if err := p.retryHeld(txn); err != nil {
 			// Said once at a level an operator watches, then quietly.
 			// A declaration naming something that does not exist retries
 			// forever; the first line is what connects the missing thing
@@ -890,6 +900,21 @@ func (p *PluginOps) RetryPending() {
 	p.retryRebuildWithdraw()
 	p.retryAdvertiseReconcile()
 	p.retryPendingGroups()
+}
+
+// retryHeld applies a declaration held for retry, and holds it again if it
+// is refused once more, under one hold of applyMu: a binding edit in between
+// would find no newer declaration held. A declaration accepted with routes
+// waiting is not held again. Called without applyMu.
+func (p *PluginOps) retryHeld(txn *applyTxn) error {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	err := p.applyTransactionLocked(txn)
+	if err != nil && !acceptedWaiting(err) {
+		p.holdRefused(txn)
+		return err
+	}
+	return nil
 }
 
 // notePendingFailure reports whether this is the first failure of its kind
@@ -1233,14 +1258,19 @@ func (p *PluginOps) reconcileAfterLocalSIDsLocked(allocated []AllocatedSID) {
 
 // newerAdvertiseHeldLocked reports whether an ADVERTISE declaration committed
 // after the kept one is held for retry (holdRefused), refused at the
-// publication. A binding edit then only withdraws: the held one may leave out
-// what the kept one declares, for as long as it is refused. Called with
-// applyMu held; it takes p.mu.
+// publication, or being retried. A binding edit then only withdraws: the
+// held one may leave out what the kept one declares, for as long as it is
+// refused. Called with applyMu held; it takes p.mu.
 func (p *PluginOps) newerAdvertiseHeldLocked() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	held := p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE]
-	return held != nil && held.seq > p.advertiseDeclSeq
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE
+	for _, held := range []*applyTxn{p.pending[kind], p.retrying[kind]} {
+		if held != nil && held.seq > p.advertiseDeclSeq {
+			return true
+		}
+	}
+	return false
 }
 
 // newerAdvertiseCommittedLocked reports whether an ADVERTISE declaration
@@ -1254,8 +1284,10 @@ func (p *PluginOps) newerAdvertiseCommittedLocked() bool {
 	if p.publishingAdvertise > p.advertiseDeclSeq {
 		return true
 	}
-	if held := p.pending[kind]; held != nil && held.seq > p.advertiseDeclSeq {
-		return true
+	for _, held := range []*applyTxn{p.pending[kind], p.retrying[kind]} {
+		if held != nil && held.seq > p.advertiseDeclSeq {
+			return true
+		}
 	}
 	for _, txn := range p.staged {
 		if txn.kind == kind && txn.seq > p.advertiseDeclSeq {
