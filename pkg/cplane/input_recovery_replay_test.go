@@ -1,7 +1,11 @@
 package cplane
 
 import (
+	"errors"
+	"sync"
 	"testing"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
 
 // A dropped live event launches a replay and asks for the recovery of the
@@ -72,5 +76,56 @@ func TestInputRecoveryWaitsForTheOwedReplay(t *testing.T) {
 	}
 	if p.ops.inputRecoveryPending() {
 		t.Fatal("the recovery request outlived the replay that served it")
+	}
+}
+
+// A trap asks for the replay its restart launches. From the trap on, that
+// replay counts as unbegun, so the sweeper, woken by the cleanup, does not
+// launch a second one before the restart's.
+func TestTrapReservesTheRestartReplay(t *testing.T) {
+	m, src, ops, p, r0 := lossSources(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP)
+	entered, gate := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	ops.mu.Lock()
+	ops.beforeDelete = func(prefix string) {
+		if prefix == "10.1.8.0/24" {
+			once.Do(func() {
+				close(entered)
+				<-gate
+			})
+		}
+	}
+	ops.mu.Unlock()
+	var trapped sync.Once
+	script(t, p, func(_ *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error) {
+		var err error
+		trapped.Do(func() { err = errors.New("injected trap") })
+		if err != nil {
+			return nil, err
+		}
+		return call()
+	})
+	before := snapshotCount(src)
+	src.emit("custom-behavior", r0)
+	waitEntered(t, entered)
+	m.mu.Lock()
+	reserved := p.replaysUnbegun
+	m.mu.Unlock()
+	close(gate)
+	if reserved == 0 {
+		t.Fatal("the restart's replay is not reserved while the trap is handled")
+	}
+	waitFor(t, "the restart", func() bool {
+		st, _ := m.StatsFor("custom-behavior")
+		return st.DeliveryIdle && st.InputReady
+	})
+	if n := snapshotCount(src) - before; n != 1 {
+		t.Fatalf("%d replays for one trap, want 1", n)
+	}
+	m.mu.Lock()
+	left := p.replaysUnbegun
+	m.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d replays counted unbegun after the restart", left)
 	}
 }

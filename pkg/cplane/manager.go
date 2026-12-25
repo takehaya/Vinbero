@@ -1977,10 +1977,17 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	}
 	// A failed tick need not have an outstanding delivery. Reserve recovery
 	// before rebuilding or closing the old instance can expose a false idle.
+	// The restart's replay is reserved as unbegun too: the replay the trap
+	// asks for (handleTrapInput) is that one, so the sweeper must not
+	// launch another meanwhile. The launch counts its own, and this
+	// goroutine is the worker's, so the replay cannot begin before the
+	// reservation goes.
 	p.pendingSnapshots++
+	p.replaysUnbegun++
 	defer func() {
 		m.mu.Lock()
 		p.pendingSnapshots--
+		m.replayBegunLocked(p)
 		m.mu.Unlock()
 	}()
 	p.restarts++
