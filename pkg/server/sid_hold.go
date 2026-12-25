@@ -40,6 +40,9 @@ func (s *SidFunctionServer) SidHoldRelease(
 		ReleasedTriggerPrefixes: make([]string, 0),
 		Errors:                  make([]*v1.OperationError, 0),
 	}
+	// A held address hides the shorter SID functions that cover it, so its
+	// end can change the function covering a route's SID.
+	defer s.followSidFunctions(ctx, req.Msg.TriggerPrefixes...)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, prefix := range req.Msg.TriggerPrefixes {

@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -158,19 +159,33 @@ func TestCreateOneSidFunctionRollback(t *testing.T) {
 	})
 
 	t.Run("circuit bound to another SID", func(t *testing.T) {
-		other, err := s.buildServiceIngress(endASFunction("fc00:2::199/128", 103, "fc00:3::3"))
-		if err != nil {
+		if err := s.createOneSidFunction(endASFunction("fc00:2::199/128", 103, "fc00:3::3")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := ops.CreateServiceIngress(103, 0, other); err != nil {
-			t.Fatal(err)
-		}
-		err = s.createOneSidFunction(endASFunction("fc00:2::103/128", 103, "fc00:3::3"))
+		err := s.createOneSidFunction(endASFunction("fc00:2::103/128", 103, "fc00:3::3"))
 		if err == nil || err.Error() != "iface_in 103 vlan 0 is already bound to another proxy segment" {
 			t.Fatalf("err = %v", err)
 		}
 		if e, _ := ops.GetSidFunction("fc00:2::103/128"); e != nil {
 			t.Error("entry written")
+		}
+	})
+
+	t.Run("circuit bound by a SID that is gone is taken over", func(t *testing.T) {
+		// vinberod stopped between the bind and the SID write: the
+		// circuit names a SID that does not exist.
+		orphan, err := s.buildServiceIngress(endASFunction("fc00:2::198/128", 106, "fc00:3::3"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ops.CreateServiceIngress(106, 0, orphan); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.createOneSidFunction(endASFunction("fc00:2::106/128", 106, "fc00:3::3")); err != nil {
+			t.Fatalf("create over an orphan binding: %v", err)
+		}
+		if got := bound(106); got == nil || got.Sid != netip.MustParseAddr("fc00:2::106").As16() {
+			t.Errorf("circuit 106 = %+v, want the new SID", got)
 		}
 	})
 

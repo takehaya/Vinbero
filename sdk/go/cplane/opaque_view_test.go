@@ -81,3 +81,24 @@ func TestClientRefusesOpaqueNLRIWithoutFeature(t *testing.T) {
 		t.Fatalf("expected fail-closed refusal before Begin, got %d begins", rec.begins)
 	}
 }
+
+// A replay to a running instance empties the view at its start and reports
+// a change, with Replayed false until its end: what the doc tells a plugin
+// to check before it declares from Routes.
+func TestOpaqueRouteViewReplayLaterEmptiesUntilItsEnd(t *testing.T) {
+	v := cplane.NewOpaqueRouteView()
+	rk := []byte{0x01, 0x00, 0x01, 0x0a, 0xc8, 0x01, 0x00}
+	route := cplane.Event{Kind: cplane.EventRoute, Route: cplane.Route{Family: "slice_session_v4", Peer: "127.0.0.1", OpaqueNLRI: rk, OpaqueRouteKey: rk}}
+	start := cplane.Event{Kind: cplane.EventStartOfReplay, ReplaySource: cplane.BGPSource}
+	end := cplane.Event{Kind: cplane.EventEndOfReplay, ReplaySource: cplane.BGPSource}
+	v.Apply([]cplane.Event{start, route, end})
+	if !v.Apply([]cplane.Event{start}) || v.Replayed() || len(v.Routes()) != 0 {
+		t.Fatalf("after a later start: replayed %t, %d routes", v.Replayed(), len(v.Routes()))
+	}
+	if !v.Apply([]cplane.Event{route}) || v.Replayed() {
+		t.Fatal("a route during the replay ended it")
+	}
+	if !v.Apply([]cplane.Event{end}) || !v.Replayed() || len(v.Routes()) != 1 {
+		t.Fatalf("after the end: replayed %t, %d routes", v.Replayed(), len(v.Routes()))
+	}
+}

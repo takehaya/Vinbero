@@ -213,6 +213,9 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 	if err := validateHeadendMode(declared, af); err != nil {
 		return "", nil, fmt.Errorf("headend entry for %q: %w", in.GetTriggerPrefix(), err)
 	}
+	if err := refuseArgsOffsetMode(declared); err != nil {
+		return "", nil, fmt.Errorf("headend entry for %q: %w", in.GetTriggerPrefix(), err)
+	}
 	if limit := bpf.MaxHeadendSegments(declared); len(segments) > limit {
 		return "", nil, fmt.Errorf("headend entry for %q declares %d segments, limit %d for mode %d",
 			in.GetTriggerPrefix(), len(segments), limit, declared)
@@ -227,8 +230,11 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 		if err != nil {
 			return "", nil, fmt.Errorf("segment %d of %q: %w", i, in.GetTriggerPrefix(), err)
 		}
-		if !bpf.IsSRv6NodeAddr(addr) {
-			return "", nil, fmt.Errorf("segment %d of %q (%s) is not an IPv6 node address", i, in.GetTriggerPrefix(), s)
+		// The first segment is the outer destination; a later one may be
+		// a packed REPLACE-C-SID container (bpf.IsSRv6Segment).
+		if !bpf.IsSRv6Segment(i, addr) {
+			return "", nil, fmt.Errorf("segment %d of %q (%s) is not an IPv6 node address or, after the first, a packed C-SID container",
+				i, in.GetTriggerPrefix(), s)
 		}
 		entry.Segments[i] = addr.As16()
 	}
@@ -265,12 +271,28 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 	return trigger, entry, nil
 }
 
+// refuseArgsOffsetMode refuses H.M.GTP4.D and H.M.GTP6.D. They write
+// Args.Mob.Session into the last SID at the entry's args_offset, which a
+// PluginHeadendEntry has no field for, so the entry would carry 0 and the
+// arguments would overwrite that SID's locator: every packet routed
+// nowhere. The F-TEID modes take the offset from the session entry and
+// stay accepted.
+func refuseArgsOffsetMode(mode uint32) error {
+	switch v1.Srv6HeadendBehavior(mode) {
+	case v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D,
+		v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D:
+		return fmt.Errorf("mode %s needs an args_offset, which a plugin headend entry cannot set "+
+			"(0 would overwrite the last SID's locator); create it with Headendv4Create / Headendv6Create", v1.Srv6HeadendBehavior(mode))
+	}
+	return nil
+}
+
 // validateHeadendMode refuses a mode the data plane has nothing behind.
 //
 // The mode indexes the headend PROG_ARRAY of the family, so a number
 // outside what is there is an entry that looks installed and tail-calls
-// into an empty slot: the packet goes on unencapsulated and nothing says
-// why. A plugin may name one of vinbero's own behaviors of that family --
+// into an empty slot: the packet is dropped (SLOT_EMPTY_DROP) or goes on
+// unencapsulated, and nothing in the entry says why. A plugin may name one of vinbero's own behaviors of that family --
 // ordinary encapsulation is the common case -- or one of the slots
 // reserved for plugins, where its own data-plane half lives. Anything
 // else, H.Insert on IPv4 or an L2 mode among them, is a mistake worth

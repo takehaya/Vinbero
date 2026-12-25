@@ -275,7 +275,7 @@ sequenceDiagram
     V-->>Op: [{mode: H.Encaps, trigger_prefix: "10.0.0.0/24"},<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24"}]
 ```
 
-`mode` は、その map の PROG_ARRAY に built-in の program がある値と、plugin の slot だけを受け付けます。slot に plugin が登録されているかは検査しないので、登録するまでパケットは encap されずに kernel へ進みます。Headendv4 は H.Encaps、H.Encaps.Red、H.M.GTP4.D、H.M.GTP4.D (F-TEID) と plugin の slot (16-31)、Headendv6 はこれに H.Insert と H.Insert.Red を加え、GTP は H.M.GTP6.D とその F-TEID 版です。UNSPECIFIED、IPv4 の H.Insert、L2 の mode などを書くと、tail call が失敗してパケットは encap されずに kernel へ進むので、作成の時点で拒否します。`segments` は他の node から届く IPv6 のユニキャストアドレスに限り、IPv4、IPv4-mapped、loopback、link-local、multicast のアドレスと空の segment を拒否します。`src_addr` も、packet の送信元に書く mode では同じ検査をします。H.Insert と H.Insert.Red は packet の送信元を残し、F-TEID の mode は session の送信元を使うので、`src_addr` を packet に書かず、アドレスとして読めることだけを検査します。built-in の mode は segment を 1 個以上必要とし、例外は session の segment を使う F-TEID の mode です。plugin の slot は segment なしでも作れます (CLI では `--segments` を省略します)。H.Insert は SRH に元の宛先も入るので 9 個までです。Get は指定した prefix そのものの entry を返し、それを含む広い prefix の entry しか無ければ NotFound を返します。Delete も、その prefix の entry が無ければ `not found` で始まる error を返します。
+`mode` は、その map の PROG_ARRAY に built-in の program がある値と、plugin の slot だけを受け付けます。slot に plugin が登録されているかは検査しません。登録するまで、kernel が転送するパケットは encap されずに出て行かないよう drop し、`SLOT_EMPTY_DROP` に数えます。kernel が転送しないパケット (この node のアドレスあて、経路の無い宛先) と、tenant の VRF の entry のパケットは kernel へ進み、後者は kernel がその VRF で経路を引きます ([troubleshooting.md](troubleshooting.md#ingress-vrf--パース--srh--hop-limit))。Headendv4 は H.Encaps、H.Encaps.Red、H.M.GTP4.D、H.M.GTP4.D (F-TEID) と plugin の slot (16-31)、Headendv6 はこれに H.Insert と H.Insert.Red を加え、GTP は H.M.GTP6.D とその F-TEID 版です。UNSPECIFIED、IPv4 の H.Insert、L2 の mode などを書くと、どのパケットでも tail call が失敗するので、作成の時点で拒否します。`segments` の先頭は outer の宛先なので、他の node から届く IPv6 のユニキャストアドレスに限り、IPv4、IPv4-mapped、loopback、link-local、multicast のアドレスを拒否します。2 個目以降は SRH に入るだけで、RFC 9800 では packed format の REPLACE-C-SID container でもよく、その 128 bit はこれらのどのアドレスにも読めるので、IPv6 であることだけを求め、IPv4、`::`、zone 付きを拒否します。空の segment は拒否します。`src_addr` も、packet の送信元に書く mode では同じ検査をします。H.Insert と H.Insert.Red は packet の送信元を残し、F-TEID の mode は session の送信元を使うので、`src_addr` を packet に書かず、アドレスとして読めることだけを検査します。built-in の mode は segment を 1 個以上必要とし、例外は session の segment を使う F-TEID の mode です。plugin の slot は segment なしでも作れます (CLI では `--segments` を省略します)。H.Insert は SRH に元の宛先も入るので 9 個までです。Get は指定した prefix そのものの entry を返し、それを含む広い prefix の entry しか無ければ NotFound を返します。Delete も、その prefix の entry が無ければ `not found` で始まる error を返します。
 
 headend の entry は `{vrf_id, prefix}` で区別されます。`vrf_name` を省略した要求は、List と Flush を含めて global VRF (vrf_id 0) の entry を扱い、全 VRF は `all_vrfs` で指定します。名前を指定するとその VRF の entry になり、存在しない VRF は拒否します (VRF は作りません)。data plane はパケットを入口の AC の VRF の entry で引きます ([vrf.md](vrf.md#headend-entry-の-vrf))。
 
@@ -333,7 +333,7 @@ sequenceDiagram
 
 ## End.DX4 / End.DX6 (L3クロスコネクト)
 
-VRFを使わずに、SRv6パケットをdecapして直接特定の次ホップへ転送するL3クロスコネクト。
+VRFを使わずに、SRv6パケットをdecapして直接特定の次ホップへ転送するL3クロスコネクト。`vrf_name` は使いません。付けても SID は作られますが (存在する device の名前に限ります)、保存されず、vinberod はそのような SID を作ったときに警告をログに出します。VRF の table で引くには End.DT4 / End.DT6 を使います。
 
 ```mermaid
 sequenceDiagram
@@ -343,11 +343,12 @@ sequenceDiagram
 
     Note over Op,R3: Phase 1: Endpoint SID登録
 
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4}
-    R3-->>R3: BPF sid_function_map 書き込み
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::10/128", action: End.DX4,<br/>nexthop: "192.0.2.1"}
+    R3-->>R3: aux map (nexthop) 書き込み<br/>→ BPF sid_function_map 書き込み
     R3-->>Op: Created
 
-    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6}
+    Op->>R3: SidFunctionCreate<br/>{trigger_prefix: "fc00:3::20/128", action: End.DX6,<br/>nexthop: "fc00:34::4"}
+    R3-->>R3: aux map (nexthop) 書き込み<br/>→ BPF sid_function_map 書き込み
     R3-->>Op: Created
 
     Note over Op,R3: Phase 2: Headend ルール設定
@@ -359,10 +360,10 @@ sequenceDiagram
     R1-->>Op: Created
 
     Note over Op,R3: パケットフロー
-    Note right of R3: End.DX4: SRv6 decap → 内部IPv4をFIB lookupで転送<br/>End.DX6: SRv6 decap → 内部IPv6をFIB lookupで転送
+    Note right of R3: End.DX4: SRv6 decap → 内部IPv4を192.0.2.1へ送る<br/>End.DX6: SRv6 decap → 内部IPv6をfc00:34::4へ送る
 ```
 
-**End.DT4/DT6 との違い:** DT系はVRFテーブルで宛先をルーティング、DX系はVRFなしでFIB lookupのみ。
+**End.DT4/DT6 との違い:** DT系はVRFテーブルで宛先をルーティング、DX系はVRFを使わず、`nexthop` が指す adjacency へ内側のパケットを送ります (RFC 8986 Sec.4.4、4.5)。End.DX4 は IPv4 の nexthop を、End.DX6 は IPv6 の nexthop を取ります。End.DX6 の link-local の nexthop は、End.X と同じく interface を指定します。adjacency は End.X の USD flavor と同じように引きます ([adjacency への転送](forwarding_model.md#adjacency-への転送))。neighbour が未解決なら tc へ渡し、経路の無い nexthop と、もう一方の IP version の内側パケットは drop します。data plane が転送できない nexthop (interface の無い link-local のもの、multicast、loopback、予約済みのもの、もう一方の family のもの) は警告を log に残して受け付けますが保存せず、`nexthop` が無いときや `::`、`0.0.0.0` (Linux と同じく nexthop 無しの意味) のときと同じく内側のパケットを入口の interface で引き、拒否するのは IP アドレスでない値と、実在しない interface か互いに違う interface を指す zone と `oif` だけです。この変更の前は、作成時に指定した nexthop を保存せず、その SID もこの lookup で転送していました。作成し直した時点から nexthop へ送ります (再起動をまたいで残った SID は、それまで以前の entry のままです)。v0.1.1 以前の daemon が `plugin_aux_raw` か `plugin_aux_json` を付けて作った DX の SID は、作成し直してください。その bytes を nexthop として読むからです。
 
 ---
 
@@ -377,26 +378,28 @@ sequenceDiagram
 
     Note over Op,V: 基本的な End.X
 
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1"}
-    V-->>V: nexthop パース → aux map (nexthop variant) 書き込み<br/>→ sid_function_map 書き込み (aux_index!=0)
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::a/128", action: End.X,<br/>nexthop: "fe80::1%eth0"}
+    V-->>V: nexthop パース → eth0 を ifindex (2) に解決<br/>→ aux map (nexthop variant、nexthop と oif) 書き込み<br/>→ sid_function_map 書き込み (aux_index!=0)
     V-->>Op: Created
 
     Note over Op,V: Flavor付き End.X（PSP: Penultimate Segment Pop）
 
-    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fe80::2", flavor: PSP}
+    Op->>V: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::b/128", action: End.X,<br/>nexthop: "fc00:12::2", flavor: PSP}
     V-->>V: flavor フラグ設定 → BPF map書き込み
     V-->>Op: Created
 
     Note over Op,V: 確認
 
     Op->>V: SidFunctionGet<br/>{trigger_prefix: "fc00:1::a/128"}
-    V-->>Op: {action: End.X, nexthop: "fe80::1",<br/>flavor: NONE}
+    V-->>Op: {action: End.X, nexthop: "fe80::1", oif: 2,<br/>flavor: NONE}
 ```
 
 **Flavor一覧:**
 - PSP (Penultimate Segment Pop): SL=1の時にSRHを除去して転送
 - USP (Ultimate Segment Pop): SL=0の時にSRHを除去し、次のヘッダの処理をkernelに任せる
 - USD (Ultimate Segment Decapsulation): SL=0の時に外部ヘッダごと除去
+
+global の nexthop は `bpf_fib_lookup` で引きます。link-local の nexthop には interface を zone (`fe80::1%eth0`、ifindex なら `%2`) か `oif` で指定し、そこへのパケットは毎回 tc へ渡して `bpf_redirect_neigh` で送ります ([adjacency への転送](forwarding_model.md#adjacency-への転送))。Get と List は、zone を外した `nexthop` と ifindex の `oif` を返します。uA と End.X(REP) も nexthop を同じように受け取ります。data plane が転送できない nexthop (interface の無い link-local のもの、multicast と loopback のもの) は、従来どおり警告を log に残して受け付けます。End.X と、container の最後の uSID の uA はそのパケットを kernel へ渡して DA の経路で届け、shift する uA、End.X(REP)、USD flavor は drop します。global の nexthop に付けた zone は拒否します。
 
 ---
 
@@ -426,6 +429,8 @@ sequenceDiagram
 
 **ユースケース:** ドメイン境界でのSRv6ポリシーの切り替え（inter-domain SRv6）
 
+挿入した SRH は、その前に置かれた SRH の次の segment で終わります。policy は PSP なしで終えてもかまいません。Segments Left 0 の SRH の後ろに別の SRH がある packet を受けた SID は、RFC 8986 Sec.4.1 が次の header へ進むとおり、使い終えた SRH を除いて後ろの SRH を処理します。そのため、挿入した policy の最後の segment は End.DT4 でも、元の SRH に沿って進む End でもかまいません。network から届いた packet でも、この node の End や uN の shift が渡した packet でも同じです。除くのは使い終えた SRH 1 つで、その後ろの 2 つ目は SID の behavior に任せます。Segments Left 0 でも DA に segment が残りうる C-SID の behavior (uN、uA、uT、REPLACE-CSID) と plugin の SID には、届いたままの packet を渡すので、これらで終わる policy は PSP で終えます。
+
 作成時の検査: End.B6 は 1〜9 個の segment と `H_INSERT` か `H_INSERT_RED`、End.B6.Encaps は 1〜10 個の segment と `H_ENCAPS` か `H_ENCAPS_RED` だけを受け付ける (`UNSPECIFIED` は `H_INSERT` / `H_ENCAPS` として動く)。segment が無い、多すぎる、または action が実行しない mode の SID は data plane がすべての packet を捨てるか別の mode で動くので、作成を失敗させる。End.DX2 も同じ理由で 0 でない `oif` を必須とする。End.B6.Encaps は `src_addr` を外側の IPv6 header の送信元に書くので、IPv6 address (`::` 以外) を必須とする。End.B6 の insert は `src_addr` を読まないので、省略してよい。
 
 ---
@@ -447,7 +452,7 @@ sequenceDiagram
 
     Note over Op,GW: Uplink: GTP-U/IPv6 → SRv6 (End.M.GTP6.D)
 
-    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>args_offset: 8}
+    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"],<br/>args_offset: 8}
     GW-->>GW: aux map (gtp6d variant) 書き込み
     GW-->>Op: Created
 
@@ -466,7 +471,9 @@ sequenceDiagram
     Note over Op,GW: GTP-U ↔ SRv6 変換 Ready
 ```
 
-**args_offsetについて:** SIDの128ビット中、`args_offset` バイト目から Args.Mob.Session (TEID等) を格納します。Args.Mob.Session は GTP4 (End.M.GTP4.E、H.M.GTP4.D) が 9 バイト、GTP6 (End.M.GTP6.D、End.M.GTP6.D.Di、End.M.GTP6.E、H.M.GTP6.D) が 5 バイトで、SID に収まる範囲として GTP4 は 0-7、GTP6 は 0-11 を指定します。範囲外の値は API が拒否します。H.Encaps など Args.Mob.Session を書かない headend の mode は `args_offset` を使わず、Headendv4 は 0-15、Headendv6 は 0-11 を受け付けます。H.M.GTP4.D と H.M.GTP6.D は引数を `segments` の最後の SID (SRH[0]) に書き、外側の宛先には segment が 1 つのときだけ書きます。それより前の SID は設定した値のまま送るので、/128 の SID にも一致します。上の例では `fc00:3::3` に引数が入り、宛先の `fc00:2::1` は変わりません。End.M.GTP4.E と End.M.GTP6.E は自身の宛先アドレスから引数を読むので、`trigger_prefix` の長さは `args_offset`×8 ビット以下にします (`args_offset` 7 なら /56 以下、8 なら /64 以下)。End.M.GTP6.D は引数を最後の SID (SRH[0]) に書き、次の SID が最後の SID のときだけ宛先にも書きます。自身の SID には書かないので、自身の SID は /128 で登録できます。
+**args_offsetについて:** SIDの128ビット中、`args_offset` バイト目から Args.Mob.Session (TEID等) を格納します。Args.Mob.Session は GTP4 (End.M.GTP4.E、H.M.GTP4.D) が 9 バイト、GTP6 (End.M.GTP6.D、End.M.GTP6.D.Di、End.M.GTP6.E、H.M.GTP6.D) が 5 バイトで、SID に収まる範囲として GTP4 は 0-7、GTP6 は 0-11 を指定します。範囲外の値は API が拒否します。End.M.GTP6.D、H.M.GTP4.D、H.M.GTP6.D は引数を送り先の SID に書くので、`args_offset` は省略できず、0 も拒否されます。SID の先頭は locator なので、0 から書くと locator が上書きされ、パケットはどこにも届きません。End.M.GTP6.D.Di は `args_offset` を読みません。H.Encaps など Args.Mob.Session を書かない headend の mode は `args_offset` を使わず、Headendv4 は 0-15、Headendv6 は 0-11 を受け付けます。H.M.GTP4.D と H.M.GTP6.D は引数を `segments` の最後の SID (SRH[0]) に書き、外側の宛先には segment が 1 つのときだけ書きます。それより前の SID は設定した値のまま送るので、/128 の SID にも一致します。上の例では `fc00:3::3` に引数が入り、宛先の `fc00:2::1` は変わりません。End.M.GTP4.E と End.M.GTP6.E は自身の宛先アドレスから引数を読むので、`trigger_prefix` の長さは `args_offset`×8 ビット以下にします (`args_offset` 7 なら /56 以下、8 なら /64 以下)。End.M.GTP6.D は引数を最後の SID (SRH[0]) に書き、次の SID が最後の SID のときだけ宛先にも書きます。自身の SID には書かないので、自身の SID は /128 で登録できます。
+
+End.M.GTP6.D が受け取る入力には 2 つの形があります。従来の gNB が SID 宛てに送る SRH の無い GTP-U/IPv6 (RFC 9433 §6.3) は、H.M.GTP6.D が headend の entry に対して行うのと同じく、`segments` の SR policy に `src_addr` を送信元として encap します。宛先は最初の SID で、引数は最後の SID に入ります。`segments` を指定せずに作った SID は、これまでどおり、そのようなパケットを kernel へ渡すか、SID を含む prefix の H.M.GTP6.D の headend に任せます。Segments Left が 1 以上の SRH の後ろに GTP-U を運ぶ形は Vinbero 独自のもので、SID は UDP と GTP-U のヘッダを取り除き、その SRH の次の SID へ送ります。これは `segments` の有無によりません。Segments Left が 0 の SRH の後ろの GTP-U は変換しません。
 
 ---
 

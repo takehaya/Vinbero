@@ -86,11 +86,18 @@ type VrfServer struct {
 	neigh    NeighRegistrar
 	irbNeigh IRBNeighborSyncer
 	evpn     *EvpnCoordinator // nil unless EVPN auto-advertise is on
-	// evpnReplay re-applies the EVPN loc-rib through the applier; nil when
-	// BGP is off. VrfBridgeAttach fires it when the VRF's binding imports
-	// EVPN RTs: the just-attached facet completes the import surface, so
-	// routes dropped fail-closed before the attach are rescued. Failures
-	// are logged inside the hook (best-effort).
+	// exporter is the L3VPN auto-advertise hook (nil when off): a create
+	// that adopts a bound VRF's device under a new ifindex hands it the
+	// binding again, so the SIDs it advertises decap into that device.
+	exporter VrfExporter
+	// evpnReplay asks for a replay of the EVPN loc-rib through the applier
+	// and returns without waiting for it (the server wires the loc-rib
+	// replayer, which runs it off the RPC and outside mu and retries it);
+	// nil when BGP is off. VrfBridgeAttach asks for it when the VRF's
+	// binding imports EVPN RTs, and so does an IRB attach with ARP/ND
+	// suppression: the just-attached facet completes the import surface, so
+	// routes dropped fail-closed before the attach are rescued shortly after
+	// the RPC returns.
 	evpnReplay func()
 	// requestReplay asks the server's loc-rib replayer for a replay of
 	// families, which runs off the RPC and retries a replay that could not
@@ -162,6 +169,11 @@ type VrfServer struct {
 // must not block.
 func (s *VrfServer) SetReplayRequest(request func([]bgp.Family)) {
 	s.requestReplay = request
+}
+
+// SetExporter installs the L3VPN auto-advertise hook; nil leaves it off.
+func (s *VrfServer) SetExporter(exp VrfExporter) {
+	s.exporter = exp
 }
 
 // SetPolicyStore installs what saves the policy VrfSetPolicy sets. It writes
@@ -286,7 +298,9 @@ func (s *VrfServer) reconcileOrRollback(undo func() error) error {
 // object from the start. The request is the kernel facet only: acs and vrf_id
 // are server-owned and must be unset. No ingress reconcile is needed (no AC
 // changed), but a VRF that had ACs before its device may now need the
-// l3mdev rule, so the keeper is told.
+// l3mdev rule, so the keeper is told. A bound VRF's binding goes to
+// auto-advertise again, which moves it onto a device found under a new
+// ifindex (followDeviceLocked).
 func (s *VrfServer) VrfCreate(
 	_ context.Context,
 	req *connect.Request[v1.VrfCreateRequest],
@@ -346,6 +360,10 @@ func (s *VrfServer) createOne(in *v1.Vrf) (*vrf.VRF, *v1.OperationError) {
 	if err := s.refuseL2CircuitMembers(in); err != nil {
 		return fail(err.Error())
 	}
+	var prevIfindex uint32
+	if prev, ok := s.mgr.Get(in.GetName()); ok && prev.Device != nil {
+		prevIfindex = prev.Device.Ifindex
+	}
 	created, err := s.mgr.CreateDevice(in.GetName(), vrf.Device{
 		TableID:              in.GetTableId(),
 		Members:              in.GetMembers(),
@@ -362,10 +380,153 @@ func (s *VrfServer) createOne(in *v1.Vrf) (*vrf.VRF, *v1.OperationError) {
 	if serr := s.mgr.Save(); err == nil {
 		err = serr
 	}
+	var reasons []string
 	if err != nil {
-		return &created, &v1.OperationError{TriggerPrefix: in.GetName(), Reason: notSaved("created", err).Error()}
+		reasons = append(reasons, notSaved("created", err).Error())
+	}
+	if created.Device != nil {
+		if ferr := s.followDeviceLocked(in.GetName(), prevIfindex, created.Device.Ifindex); ferr != nil {
+			reasons = append(reasons, ferr.Error())
+		}
+	}
+	if len(reasons) > 0 {
+		return &created, &v1.OperationError{TriggerPrefix: in.GetName(), Reason: strings.Join(reasons, "; ")}
 	}
 	return &created, nil
+}
+
+// followDeviceLocked keeps what Vinbero advertises and programs for a VRF
+// on its device. A bound VRF's binding goes to the exporter again on every
+// create: the exporter compares the binding and the device's ifindex with
+// what it advertises and does nothing when they match, so a create repeated
+// after a failed hand-over retries it; a refusal the create did not cause
+// is logged, not returned (handOverBindingLocked). When the create
+// adopted the device under another ifindex than the record had (the device
+// was re-created outside Vinbero, or the VRF had no device facet), the
+// exporter's
+// End.DT4/DT6/DT46 SIDs were made with the old ifindex, and their decap
+// would go to a missing device or to whichever device has that ifindex now:
+// the exporter re-makes them and re-sends the VRF's routes once, as a
+// re-bind does. The IRB facets that use the VRF as their L3 VRF are set up
+// again on the new device (reapplyIRBsLocked), which also re-makes their
+// IRB-only SIDs. SIDs and plugin decap grants made outside the exporter are
+// not rewritten: a warning names the first of each left on the old
+// ifindex. Caller holds s.mu.
+func (s *VrfServer) followDeviceLocked(name string, prevIfindex, ifindex uint32) error {
+	if ifindex == 0 {
+		return nil
+	}
+	var errs []error
+	if err := s.handOverBindingLocked(name, prevIfindex, ifindex); err != nil {
+		errs = append(errs, err)
+	}
+	if ifindex == prevIfindex {
+		return wrapCreated(errs)
+	}
+	if err := s.reapplyIRBsLocked(s.mgr.IRBReferencingL3VRF(name)); err != nil {
+		errs = append(errs, err)
+	}
+	if prevIfindex != 0 {
+		s.warnLeftOnIfindex(name, prevIfindex, ifindex)
+	}
+	return wrapCreated(errs)
+}
+
+// handOverBindingLocked hands the binding of VRF name, if it has one, to
+// the exporter, if auto-advertise is on, for a create that found the device
+// at ifindex and the record at prevIfindex. A refusal is returned when the
+// create moved the device, or when it leaves the exporter advertising the
+// VRF on another ifindex or no longer advertising it. Otherwise the create
+// did not cause it (a binding restored at startup that could not be
+// enabled, or one the exporter keeps advertising on this device), and it is
+// logged. Caller holds s.mu.
+func (s *VrfServer) handOverBindingLocked(name string, prevIfindex, ifindex uint32) error {
+	if s.exporter == nil {
+		return nil
+	}
+	b, bound := s.bindings.Get(name)
+	if !bound {
+		return nil
+	}
+	before := s.exporter.AdvertisedIfindex(name)
+	err := s.exporter.AddVRF(b)
+	if err == nil {
+		return nil
+	}
+	if ifindex != prevIfindex || (before != 0 && s.exporter.AdvertisedIfindex(name) != ifindex) {
+		return fmt.Errorf("auto advertise is not on the device's ifindex %d (repeat the create or vrf-bgp bind): %w", ifindex, err)
+	}
+	s.logger.Warn("auto-advertise refuses the binding of the VRF; bind it again once what it names is in place",
+		zap.String("vrf", name), zap.Uint32("ifindex", ifindex), zap.Error(err))
+	return nil
+}
+
+// wrapCreated is the error of a create whose device is in place but whose
+// follow-up steps failed; nil for none.
+func wrapCreated(errs []error) error {
+	if len(errs) == 0 {
+		return nil
+	}
+	return fmt.Errorf("created, but %w", errors.Join(errs...))
+}
+
+// reapplyIRBsLocked sets up again the IRB facets of the VRFs evis after a
+// device they use was re-created outside Vinbero, as a repeated
+// VrfIrbAttach does: ConfigureIRB gives the bridge its anycast MAC and
+// addresses and enslaves it to the L3 VRF, a reconcile writes the IRB
+// gateways, which carry the SVI's and the L3 VRF's ifindex, and the SVI
+// neighbour watch and the EVPN IRB state follow (syncIRBAfterAttachLocked).
+// Caller holds s.mu.
+func (s *VrfServer) reapplyIRBsLocked(evis []string) error {
+	var errs []error
+	var synced []vrf.VRF
+	for _, name := range evis {
+		v, ok := s.mgr.Get(name)
+		if !ok || v.Bridge == nil || v.IRB == nil {
+			continue
+		}
+		if s.irbs != nil {
+			irb := *v.IRB
+			if err := s.irbs.ConfigureIRB(v.Bridge.Name, irb.L3VRF, irb.AnycastMAC, irb.AnycastIPv4, irb.AnycastIPv6, name, irb.Mode, irb.ArpNdSuppression); err != nil {
+				errs = append(errs, fmt.Errorf("vrf %q: configure the IRB: %w", name, err))
+			}
+		}
+		synced = append(synced, v)
+	}
+	if len(synced) == 0 {
+		return nil
+	}
+	if err := s.reconcile(); err != nil {
+		errs = append(errs, fmt.Errorf("program the IRB gateways: %w", err))
+	}
+	// The reconcile may have recorded the removal of ACs gone with their
+	// interface; no save of the caller follows it.
+	s.mgr.TrySave()
+	for _, v := range synced {
+		s.syncIRBAfterAttachLocked(v.Name, v, v.IRB)
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("the IRB on the re-created device is not set up again (repeat vrf irb-attach): %w", errors.Join(errs...))
+	}
+	return nil
+}
+
+// warnLeftOnIfindex warns about a SID and a plugin decap grant that still
+// reference prevIfindex, the ifindex VRF name's device had before it was
+// re-created as ifindex. They are left as they are: the operator or the
+// plugin made them and re-makes them.
+func (s *VrfServer) warnLeftOnIfindex(name string, prevIfindex, ifindex uint32) {
+	lg := s.logger.With(zap.String("vrf", name), zap.Uint32("old_ifindex", prevIfindex), zap.Uint32("ifindex", ifindex))
+	if ref, err := findVrfReference(s.sids, prevIfindex); err != nil {
+		lg.Warn("VRF device re-created: could not check the SIDs on its old ifindex", zap.Error(err))
+	} else if ref != "" {
+		lg.Warn("VRF device re-created: a SID still decaps into its old ifindex", zap.String("sid", ref))
+	}
+	if auxIdx, granted, err := s.sids.EndtVRFGrantReferences(prevIfindex); err != nil {
+		lg.Warn("VRF device re-created: could not check the plugin decap grants on its old ifindex", zap.Error(err))
+	} else if granted {
+		lg.Warn("VRF device re-created: a plugin decap grant still points at its old ifindex", zap.Uint32("aux_index", auxIdx))
+	}
 }
 
 // refuseL2CircuitMembers refuses a create that would put a port carrying an
@@ -499,7 +660,10 @@ func (s *VrfServer) deleteOne(name string) (deleted bool, opErr *v1.OperationErr
 			abort()
 		}
 	}()
-	ifindex := s.deleteIfindexLocked(name, v)
+	ifindexes, err := s.deleteIfindexesLocked(name, v)
+	if err != nil {
+		return fail(fmt.Sprintf("failed to check SID references: %v", err))
+	}
 	// Hold the grant lease across the grant-reference check and the device
 	// teardown below. A plugin's decap-grant install takes the same lock across
 	// its VRF resolve and grant write, so a grant cannot appear for this
@@ -513,8 +677,10 @@ func (s *VrfServer) deleteOne(name string) (deleted bool, opErr *v1.OperationErr
 		s.grantLease.Lock()
 		defer s.grantLease.Unlock()
 	}
-	if reason := s.sidReferenceRefusalLocked(ifindex); reason != "" {
-		return fail(reason)
+	for _, ifindex := range ifindexes {
+		if reason := s.sidReferenceRefusalLocked(ifindex); reason != "" {
+			return fail(reason)
+		}
 	}
 	if reason := s.tearDownVrfLocked(name, v); reason != "" {
 		return fail(reason)
@@ -546,18 +712,44 @@ func (s *VrfServer) deleteRefusalLocked(name string, v vrf.VRF) string {
 	return ""
 }
 
-// deleteIfindexLocked returns the ifindex the SID reference check of a
-// delete runs on (0: none). A deviceless VRF can still shadow a same-named
-// raw kernel device that SIDs reference, so fall back to a best-effort name
-// resolve. Caller holds s.mu.
-func (s *VrfServer) deleteIfindexLocked(name string, v vrf.VRF) uint32 {
-	var ifindex uint32
+// deleteIfindexesLocked returns the ifindexes the SID reference check of a
+// delete runs on. For a VRF with a device facet they are the recorded
+// ifindex and the one the name resolves to now (deviceIfindexes): the two
+// differ after the device was re-created outside Vinbero, and the delete
+// goes by name. A deviceless VRF can still shadow a same-named raw kernel
+// device that SIDs reference, so its name is resolved best-effort; nothing
+// is deleted for it. Caller holds s.mu.
+func (s *VrfServer) deleteIfindexesLocked(name string, v vrf.VRF) ([]uint32, error) {
 	if v.Device != nil {
-		ifindex = v.Device.Ifindex
-	} else if resolved, err := s.resolve(name); err == nil {
-		ifindex = resolved
+		return s.deviceIfindexes(name, v.Device.Ifindex)
 	}
-	return ifindex
+	if resolved, err := s.resolve(name); err == nil && resolved != 0 {
+		return []uint32{resolved}, nil
+	}
+	return nil, nil
+}
+
+// deviceIfindexes returns the ifindex recorded for a device Vinbero manages
+// and, when it differs, the ifindex its name resolves to now. A delete of
+// the device goes by name, so it removes the second one; a reference check
+// on the recorded one alone would pass for a SID made after the device was
+// re-created outside Vinbero and leave that SID on a missing device. A
+// lookup that fails other than with "no such interface" is returned: it
+// cannot rule out the device the delete would remove.
+func (s *VrfServer) deviceIfindexes(name string, recorded uint32) ([]uint32, error) {
+	var out []uint32
+	if recorded != 0 {
+		out = append(out, recorded)
+	}
+	current, err := s.resolve(name)
+	switch {
+	case errors.Is(err, vrf.ErrInterfaceGone):
+	case err != nil:
+		return nil, fmt.Errorf("look up device %q: %w", name, err)
+	case current != 0 && current != recorded:
+		out = append(out, current)
+	}
+	return out, nil
 }
 
 // sidReferenceRefusalLocked returns why a VRF device at ifindex cannot be
@@ -683,16 +875,24 @@ func (s *VrfServer) VrfBridgeAttach(
 			fmt.Errorf("bridge.bd_id %d out of range (1..%d)", br.GetBdId(), math.MaxUint16))
 	}
 	bdID := uint16(br.GetBdId())
+	var prevIfindex uint32
+	if prev, ok := s.mgr.Get(vrfName); ok && prev.Bridge != nil {
+		prevIfindex = prev.Bridge.Ifindex
+	}
 	attached, err := s.mgr.AttachBridge(vrfName, vrf.Bridge{
 		Name:    br.GetName(),
 		BdID:    bdID,
 		Members: br.GetMembers(),
 	}, s.bridges)
-	if err != nil {
+	if err != nil && attached.Bridge == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	// From here on the facet is attached, also when only the bridge's
+	// record was not written: the attach finishes and reports that.
+	unsaved := err
 	s.fdb.RegisterBridge(int(attached.Bridge.Ifindex), bdID)
 	s.checkBridgeMembers(attached.Bridge.Name, attached.Bridge.Members)
+	followErr := s.followBridgeLocked(vrfName, prevIfindex, attached)
 	// EVPN facet side: enable only when the binding actually advertises EVPN
 	// (export RTs present) -- an ungated enable could push RT3 with an empty
 	// RT list; this aligns with commitBinding. The coordinator resolves the
@@ -703,7 +903,7 @@ func (s *VrfServer) VrfBridgeAttach(
 		}
 	}
 	// Receive side: the attach completed the import surface (binding with
-	// EVPN import RTs + facet), so replay the loc-rib to rescue routes that
+	// EVPN import RTs + facet), so ask for a replay of the loc-rib to rescue routes that
 	// were dropped fail-closed while the facet was missing. The import-RT
 	// gate is deliberately separate from the export-RT gate above: a
 	// receive-only PE imports without advertising.
@@ -712,8 +912,18 @@ func (s *VrfServer) VrfBridgeAttach(
 			s.evpnReplay()
 		}
 	}
-	if err := s.mgr.Save(); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, notSaved("bridge attached", err))
+	if err := s.mgr.Save(); unsaved == nil {
+		unsaved = err
+	}
+	if unsaved != nil {
+		err := notSaved("bridge attached", unsaved)
+		if followErr != nil {
+			err = fmt.Errorf("%w; and %w", err, followErr)
+		}
+		return nil, connect.NewError(connect.CodeInternal, err)
+	}
+	if followErr != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("bridge attached, but %w", followErr))
 	}
 	return connect.NewResponse(&v1.VrfBridgeAttachResponse{Vrf: vrfToProto(attached)}), nil
 }
@@ -723,6 +933,44 @@ func (s *VrfServer) checkBridgeMembers(bridge string, members []string) {
 	if s.bridgeMembers != nil {
 		s.bridgeMembers(bridge, members)
 	}
+}
+
+// followBridgeLocked moves what follows the bridge by ifindex when a
+// re-attach adopted the bridge under another ifindex than the facet had
+// (it was re-created outside Vinbero): the FDB watcher and the IRB's SVI
+// neighbour watch let go of the old ifindex, which the kernel may give to
+// another device, and an IRB facet is set up again on the new bridge
+// (reapplyIRBsLocked). Caller holds s.mu.
+func (s *VrfServer) followBridgeLocked(vrfName string, prevIfindex uint32, attached vrf.VRF) error {
+	if prevIfindex == 0 || attached.Bridge == nil || attached.Bridge.Ifindex == prevIfindex {
+		return nil
+	}
+	// The kernel may have given the old ifindex to another managed bridge
+	// already: its FDB watch, and its SVI watch if it has an IRB, are its
+	// own.
+	inUse, irbInUse := s.bridgeIfindexInUseLocked(vrfName, prevIfindex)
+	if !inUse {
+		s.fdb.UnregisterBridge(int(prevIfindex))
+	}
+	if attached.IRB != nil && s.neigh != nil && !irbInUse {
+		s.neigh.UnregisterSVI(int(prevIfindex))
+	}
+	if attached.IRB == nil {
+		return nil
+	}
+	return s.reapplyIRBsLocked([]string{vrfName})
+}
+
+// bridgeIfindexInUseLocked reports whether the bridge facet of a VRF other
+// than vrfName has ifindex, and whether that VRF has an IRB facet. It walks
+// the VRFs once, on a bridge re-attach. Caller holds s.mu.
+func (s *VrfServer) bridgeIfindexInUseLocked(vrfName string, ifindex uint32) (inUse, withIRB bool) {
+	for _, v := range s.mgr.List() {
+		if v.Name != vrfName && v.Bridge != nil && v.Bridge.Ifindex == ifindex {
+			return true, v.IRB != nil
+		}
+	}
+	return false, false
 }
 
 // VrfBridgeDetach removes the L2 facet: it deletes the kernel bridge (refusing
@@ -761,20 +1009,34 @@ func (s *VrfServer) VrfBridgeDetach(
 	if s.evpn != nil {
 		selfSIDs = s.evpn.SIDsForBD(v.Bridge.BdID)
 	}
-	ref, err := findBridgeReference(s.sids, v.Bridge.Ifindex, selfSIDs)
+	// The delete below goes by name: check the bridge the name holds now
+	// too, which is another one when it was re-created outside Vinbero.
+	ifindexes, err := s.deviceIfindexes(v.Bridge.Name, v.Bridge.Ifindex)
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to check SID references: %w", err))
 	}
-	if ref != "" {
-		return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("bridge is referenced by SID %s", ref))
+	for _, ifindex := range ifindexes {
+		ref, err := findBridgeReference(s.sids, ifindex, selfSIDs)
+		if err != nil {
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("failed to check SID references: %w", err))
+		}
+		if ref != "" {
+			return nil, connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("bridge is referenced by SID %s", ref))
+		}
 	}
 	if err := s.refuseRuntimeMembers(v.Bridge.Name); err != nil {
 		return nil, err
 	}
-	if err := s.bridges.DeleteBridge(v.Bridge.Name); err != nil {
+	err = s.bridges.DeleteBridge(v.Bridge.Name)
+	// The delete drops the bridge from the members of the VRF devices that
+	// listed it, also when its record could not be saved.
+	s.mgr.SyncMembers(s.bridges)
+	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("delete bridge: %w", err))
 	}
-	s.fdb.UnregisterBridge(int(v.Bridge.Ifindex))
+	for _, ifindex := range ifindexes {
+		s.fdb.UnregisterBridge(int(ifindex))
+	}
 	if s.evpn != nil {
 		s.evpn.Disable(v.Bridge.BdID)
 	}

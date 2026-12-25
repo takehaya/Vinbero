@@ -186,7 +186,8 @@ func TestReconcile_AdoptConverges(t *testing.T) {
 func TestCreateBridge_PersistFailurePropagates(t *testing.T) {
 	withTestNetns(t)
 	m := newTestManager(t)
-	if _, err := m.CreateBridge("br-pf", 400, nil, ""); err != nil {
+	created, err := m.CreateBridge("br-pf", 400, nil, "")
+	if err != nil {
 		t.Fatalf("CreateBridge: %v", err)
 	}
 	// Make the rename step unable to win: the state path becomes a directory.
@@ -196,8 +197,10 @@ func TestCreateBridge_PersistFailurePropagates(t *testing.T) {
 	if err := os.Mkdir(m.statePath, 0755); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
-	if _, err := m.CreateBridge("br-pf", 400, nil, ""); err == nil {
-		t.Fatal("CreateBridge with a failing persist must return the error")
+	// The bridge is in place and recorded: its ifindex comes with the error,
+	// so the caller can attach the facet the record names.
+	if ifindex, err := m.CreateBridge("br-pf", 400, nil, ""); err == nil || ifindex != created {
+		t.Fatalf("CreateBridge with a failing persist = %d, %v; want %d and the error", ifindex, err, created)
 	}
 	if err := m.DeleteBridge("br-pf"); err == nil {
 		t.Fatal("DeleteBridge with a failing persist must return the error")

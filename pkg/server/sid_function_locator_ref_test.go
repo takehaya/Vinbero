@@ -175,7 +175,7 @@ func TestResolveLocatorRef_FeedsProtoToEntry(t *testing.T) {
 	mgr := usidLocator(t, "loc1", "fd00:aaaa:b002::/48")
 	s := lrefServer(t, mgr)
 	sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "loc1", nil)
-	sf.Nexthop = "fe80::1"
+	sf.Nexthop = "fc00:23::1"
 	if _, err := s.resolveLocatorRef(sf); err != nil {
 		t.Fatalf("resolveLocatorRef: %v", err)
 	}
@@ -220,7 +220,7 @@ func TestResolveLocatorRef_F4816AndF3232EndToEnd(t *testing.T) {
 			sf: func() *v1.SidFunction {
 				fn := uint32(0x0200)
 				sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "f4816", &fn)
-				sf.Nexthop = "fe80::1"
+				sf.Nexthop = "fc00:23::1"
 				return sf
 			}(),
 			wantTrigger: "fc00:1:2:100:200::/80",
@@ -237,7 +237,7 @@ func TestResolveLocatorRef_F4816AndF3232EndToEnd(t *testing.T) {
 			sf: func() *v1.SidFunction {
 				fn := uint32(0x0002_0003)
 				sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "f3232", &fn)
-				sf.Nexthop = "fe80::1"
+				sf.Nexthop = "fc00:23::1"
 				return sf
 			}(),
 			wantTrigger: "fc00:0:1:1:2:3::/96",
@@ -306,7 +306,7 @@ func TestLocatorRefUA_CreateUpsertDelete(t *testing.T) {
 	fn := uint32(0xd004)
 	mk := func() *v1.SidFunction {
 		sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "loc1", &fn)
-		sf.Nexthop = "fe80::1"
+		sf.Nexthop = "fc00:23::1"
 		return sf
 	}
 	if err := s.createOneSidFunction(mk()); err != nil {
@@ -433,7 +433,7 @@ func TestResolveLocatorRef_ReplaceCSIDLocator16And32(t *testing.T) {
 
 	t.Run("16-bit BehaviorReplaceCSID END_X_REPLACE derives block 48 and csid 16", func(t *testing.T) {
 		sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE, "rep16", u32(0x1234))
-		sf.Nexthop = "fe80::1"
+		sf.Nexthop = "fc00:23::1"
 		release, err := s.resolveLocatorRef(sf)
 		if err != nil {
 			t.Fatalf("resolveLocatorRef: %v", err)

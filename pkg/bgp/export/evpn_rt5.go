@@ -65,13 +65,9 @@ func (e *Exporter) buildEVPNRT5Route(st *vrfState, prefix netip.Prefix) (bgp.EVP
 		NextHop:            e.nextHop,
 		RouterMAC:          st.binding.EVPNRT5.RouterMAC,
 	}
-	if loc, ok := e.locators.Get(st.binding.DefaultLocator); ok {
-		r.L3SIDStructure = bgp.SIDStructure{
-			LocatorBlockLen: loc.BlockLen,
-			LocatorNodeLen:  loc.NodeLen,
-			FunctionLen:     loc.FunctionLen,
-		}
-		if loc.Behavior == locator.BehaviorReplaceCSID {
+	if src, ok := e.l3SourceOf(st); ok {
+		r.L3SIDStructure = src.structure
+		if src.behavior == locator.BehaviorReplaceCSID {
 			r.L3EndpointBehavior = replaceCSIDRT5Behavior(st.binding.EVPNRT5.UseDT46 && st.dt46SID.IsValid(), addr.Is4())
 		}
 	}
@@ -167,14 +163,15 @@ func (e *Exporter) advertiseEVPNRT5Locked(st *vrfState, p netip.Prefix) (failed 
 		return false
 	}
 	if err := e.evpnRT5.PushEVPNIPPrefix(context.Background(), r); err != nil {
-		e.logger.Error("advertise VRF-local prefix as EVPN RT5",
-			zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.Prefix), zap.Error(err))
+		logAdvertiseError(e.logger, st.evpnRT5Refused, p, "advertise VRF-local prefix as EVPN RT5", err,
+			zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.Prefix))
 		return true
 	}
 	e.deletePendingEVPNRT5WithdrawLocked(key)
 	st.evpnRT5Advertised[key] = struct{}{}
 	st.incPrefixRef(r.Prefix)
 	delete(st.waiting, p)
+	delete(st.evpnRT5Refused, p)
 	e.logger.Info("auto-advertised VRF-local prefix as EVPN RT5",
 		zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.Prefix),
 		zap.String("sid", r.L3SRv6SID))
@@ -224,8 +221,10 @@ func (e *Exporter) withdrawAllEVPNRT5Locked(st *vrfState) {
 	if e.evpnRT5 == nil || len(st.evpnRT5Advertised) == 0 {
 		return
 	}
-	for key := range st.evpnRT5Advertised {
-		if err := e.evpnRT5.WithdrawEVPNIPPrefix(context.Background(), key); err != nil {
+	keys := slices.Collect(maps.Keys(st.evpnRT5Advertised))
+	for i, err := range e.withdrawEVPNRT5s(keys) {
+		key := keys[i]
+		if err != nil {
 			e.logger.Warn("withdraw EVPN RT5 on disable",
 				zap.String("vrf", st.binding.VRFName), zap.String("prefix", key.Prefix), zap.Error(err))
 			e.addPendingEVPNRT5WithdrawLocked(key, st.binding.VRFName)
@@ -233,6 +232,23 @@ func (e *Exporter) withdrawAllEVPNRT5Locked(st *vrfState) {
 		}
 		e.deletePendingEVPNRT5WithdrawLocked(key)
 	}
+}
+
+// withdrawEVPNRT5s withdraws the RT5s of keys and returns one error per key,
+// in the order of keys. An advertiser that can withdraw several in one call
+// (bgp.EVPNIPPrefixBatchWithdrawer, as the gobgp session does) gets them all
+// at once, as withdrawRoutes does for VPN routes.
+func (e *Exporter) withdrawEVPNRT5s(keys []bgp.EVPNIPPrefixKey) []error {
+	if bw, ok := e.evpnRT5.(bgp.EVPNIPPrefixBatchWithdrawer); ok {
+		if errs := bw.WithdrawEVPNIPPrefixes(context.Background(), keys); len(errs) == len(keys) {
+			return errs
+		}
+	}
+	errs := make([]error, len(keys))
+	for i, key := range keys {
+		errs[i] = e.evpnRT5.WithdrawEVPNIPPrefix(context.Background(), key)
+	}
+	return errs
 }
 
 func (e *Exporter) canonicalEVPNIPPrefixKey(key bgp.EVPNIPPrefixKey) bgp.EVPNIPPrefixKey {

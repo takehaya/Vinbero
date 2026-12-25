@@ -263,6 +263,9 @@ func prepareFamilySets(ops MapOps, sets []familySet, quota int, held heldCount) 
 		if err := prepareFamilySet(ops, &sets[i], &present); err != nil {
 			return err
 		}
+		if err := enforceCapacity(ops, sets[i].af, len(sets[i].keys)); err != nil {
+			return err
+		}
 		total += len(sets[i].keys)
 	}
 	if quota < 0 {
@@ -329,6 +332,33 @@ func countUndeclaredHeld(held heldCount, present [2]bool) (int, error) {
 		total += n
 	}
 	return total, nil
+}
+
+// CapacityOps reports how many entries each headend map holds at most.
+// *bpf.MapOperations satisfies it. A backend without it is not checked.
+type CapacityOps interface {
+	HeadendV4Capacity() int
+	HeadendV6Capacity() int
+}
+
+// enforceCapacity refuses an owner holding more entries of a family than
+// its map can hold, whatever its quota, before anything is written. The
+// map is shared by every writer, so such a set could only be written in
+// part, filling the map for all of them on the way, and its every retry
+// would write the same part again.
+func enforceCapacity(ops MapOps, af Family, n int) error {
+	c, ok := ops.(CapacityOps)
+	if !ok {
+		return nil
+	}
+	capacity, what := c.HeadendV4Capacity(), "headend v4 entries (the map's capacity)"
+	if af == AFv6 {
+		capacity, what = c.HeadendV6Capacity(), "headend v6 entries (the map's capacity)"
+	}
+	if capacity > 0 && n > capacity {
+		return &ownership.QuotaError{What: what, Declared: n, Quota: capacity}
+	}
+	return nil
 }
 
 // enforceEntryQuota refuses a total above quota.
@@ -797,3 +827,5 @@ func deleteHeadend(ops MapOps, af Family, key ID, owner bpf.OwnerTag) error {
 	}
 	return v.DeleteHeadendV4In(key.VRF, key.Prefix, owner)
 }
+
+var _ CapacityOps = (*bpf.MapOperations)(nil)
