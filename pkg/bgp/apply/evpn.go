@@ -269,6 +269,9 @@ type evpnTable struct {
 	// only successful writes, retaining failures for a later retry.
 	esMembers map[[bpf.ESILen]byte]map[string]struct{}
 	esMu      sync.Mutex
+	// esBook is where electDF writes the DF (see esDFBook); nil writes
+	// esi_map directly. Guarded by esMu.
+	esBook    esDFBook
 	esPaths   map[esPathKey]esPeerKey
 	esRefs    map[esPeerKey]int
 	esApplied map[esPeerKey]struct{}
@@ -1672,13 +1675,41 @@ func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {
 
 	const etag = 0 // ELAN: single Ethernet Tag
 	df := cands[etag%len(cands)]
-	if _, err := a.fdbBd.SetEsiDfPe(esi, df.As16()); err != nil {
+	if err := a.writeDF(esi, df.As16()); err != nil {
 		a.logger.Error("set EVPN DF",
 			zap.String("df", df.String()), zap.Error(err))
 		return
 	}
 	a.logger.Info("EVPN DF elected",
 		zap.String("df", df.String()), zap.Int("candidates", len(cands)))
+}
+
+// esDFBook is the book of the Ethernet Segments the operator made
+// (*vinbero.EthernetSegments). DF election writes the DF it elects through
+// it, under the lock the book's creates and deletes take: written straight
+// to esi_map, the read and write of the entry could put back an entry a
+// create replaced in between (an old local_pe_src_addr) or one a delete
+// removed.
+type esDFBook interface {
+	WriteDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) error
+}
+
+// SetESBook installs the Ethernet Segment book DF election writes through.
+// Call before the BGP session starts and before serving. Without one,
+// election writes esi_map directly.
+func (a *Applier) SetESBook(b esDFBook) {
+	a.evpn.esMu.Lock()
+	defer a.evpn.esMu.Unlock()
+	a.evpn.esBook = b
+}
+
+// writeDF writes the elected DF of esi. Caller holds esMu.
+func (a *Applier) writeDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) error {
+	if a.evpn.esBook != nil {
+		return a.evpn.esBook.WriteDF(esi, df)
+	}
+	_, err := a.fdbBd.SetEsiDfPe(esi, df)
+	return err
 }
 
 // buildL2HeadendEntryFrom assembles an H.Encaps.L2 entry that encapsulates the

@@ -312,6 +312,11 @@ func initBGPControlPlane(
 		applierOptions(cfg, headendReconciler, vin.GetResourceManager())...,
 	)
 	bc.applier.SetMUPDefaultAllow(cfg.BGP.Global.MupDefaultAllow)
+	// DF election writes through the Ethernet Segment book, under the lock
+	// its creates and deletes take.
+	if es := vin.EthernetSegments(); es != nil {
+		bc.applier.SetESBook(es)
+	}
 	// The config vrf_bindings were registered before the applier existed,
 	// so program the uplink instance state (ifindex map) once here; later
 	// runtime mutations re-drive it through the VrfBgpService hook.

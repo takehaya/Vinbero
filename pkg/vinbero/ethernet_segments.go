@@ -51,6 +51,18 @@ func NewEthernetSegments(maps esiMaps, store esStore, logger *zap.Logger) *Ether
 	return &EthernetSegments{maps: maps, store: store, logger: logger}
 }
 
+// WriteDF writes the designated forwarder the BGP DF election chose into
+// esi's entry, and records nothing. It runs under the lock the segment's
+// creates and deletes take, so the read and write of the entry cannot put
+// back one a create replaced or a delete removed in between. It wraps
+// ebpf.ErrKeyNotExist when there is no such segment.
+func (s *EthernetSegments) WriteDF(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, err := s.maps.SetEsiDfPe(esi, df)
+	return err
+}
+
 // segmentRecord is the saved form of the entry esi_map holds for esi.
 func segmentRecord(esi [bpf.ESILen]byte, e *bpf.EsiEntry, rd string) netresource.ManagedEthernetSegment {
 	var zero [bpf.IPv6AddrLen]byte
