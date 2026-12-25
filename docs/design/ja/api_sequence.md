@@ -452,7 +452,7 @@ sequenceDiagram
 
     Note over Op,GW: Uplink: GTP-U/IPv6 → SRv6 (End.M.GTP6.D)
 
-    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>args_offset: 8}
+    Op->>GW: SidFunctionCreate<br/>{trigger_prefix: "fc00:1::6d/128",<br/>action: End.M.GTP6.D,<br/>src_addr: "fc00:1::1",<br/>segments: ["fc00:2::1","fc00:3::3"],<br/>args_offset: 8}
     GW-->>GW: aux map (gtp6d variant) 書き込み
     GW-->>Op: Created
 
@@ -472,6 +472,8 @@ sequenceDiagram
 ```
 
 **args_offsetについて:** SIDの128ビット中、`args_offset` バイト目から Args.Mob.Session (TEID等) を格納します。Args.Mob.Session は GTP4 (End.M.GTP4.E、H.M.GTP4.D) が 9 バイト、GTP6 (End.M.GTP6.D、End.M.GTP6.D.Di、End.M.GTP6.E、H.M.GTP6.D) が 5 バイトで、SID に収まる範囲として GTP4 は 0-7、GTP6 は 0-11 を指定します。範囲外の値は API が拒否します。End.M.GTP6.D、H.M.GTP4.D、H.M.GTP6.D は引数を送り先の SID に書くので、`args_offset` は省略できず、0 も拒否されます。SID の先頭は locator なので、0 から書くと locator が上書きされ、パケットはどこにも届きません。End.M.GTP6.D.Di は `args_offset` を読みません。H.Encaps など Args.Mob.Session を書かない headend の mode は `args_offset` を使わず、Headendv4 は 0-15、Headendv6 は 0-11 を受け付けます。H.M.GTP4.D と H.M.GTP6.D は引数を `segments` の最後の SID (SRH[0]) に書き、外側の宛先には segment が 1 つのときだけ書きます。それより前の SID は設定した値のまま送るので、/128 の SID にも一致します。上の例では `fc00:3::3` に引数が入り、宛先の `fc00:2::1` は変わりません。End.M.GTP4.E と End.M.GTP6.E は自身の宛先アドレスから引数を読むので、`trigger_prefix` の長さは `args_offset`×8 ビット以下にします (`args_offset` 7 なら /56 以下、8 なら /64 以下)。End.M.GTP6.D は引数を最後の SID (SRH[0]) に書き、次の SID が最後の SID のときだけ宛先にも書きます。自身の SID には書かないので、自身の SID は /128 で登録できます。
+
+End.M.GTP6.D が受け取る入力には 2 つの形があります。従来の gNB が SID 宛てに送る SRH の無い GTP-U/IPv6 (RFC 9433 §6.3) は、H.M.GTP6.D が headend の entry に対して行うのと同じく、`segments` の SR policy に `src_addr` を送信元として encap します。宛先は最初の SID で、引数は最後の SID に入ります。`segments` を指定せずに作った SID は、これまでどおり、そのようなパケットを kernel へ渡すか、SID を含む prefix の H.M.GTP6.D の headend に任せます。Segments Left が 1 以上の SRH の後ろに GTP-U を運ぶ形は Vinbero 独自のもので、SID は UDP と GTP-U のヘッダを取り除き、その SRH の次の SID へ送ります。これは `segments` の有無によりません。Segments Left が 0 の SRH の後ろの GTP-U は変換しません。
 
 ---
 

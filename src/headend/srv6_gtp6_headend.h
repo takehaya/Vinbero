@@ -25,20 +25,30 @@
 //   strip_len = IPv6 + UDP + GTP-U
 //   add_len   = IPv6 + SRH
 //   delta     = strip_len + VLAN tags - add_len
-// Unlike End.M.GTP6.D (a SID-triggered endpoint that strips GTP-U carried
-// *inside* an SRv6 packet), this is a headend that intercepts a raw GTP-U/IPv6
-// tunnel by its outer IPv6 destination.
+// This is a headend that intercepts a raw GTP-U/IPv6 tunnel by its outer IPv6
+// destination. End.M.GTP6.D runs the same build for a raw GTP-U/IPv6 packet
+// to its own SID, with the policy bound to the SID, and strips GTP-U carried
+// inside an SRv6 packet on its other path.
 
-// gtp6_d_build_srv6 performs the transform once the GTP-U header is parsed.
-// patch_args != 0 writes the GTP6 Args.Mob.Session (TEID + QFI/RQI, 5 bytes;
-// the gNB IPv6 is not carried in the SID) at entry->args_offset of the last
-// SID, and of the DA too when the list has one SID. The F-TEID
+// gtp6_d_policy is the SR policy a GTP-U/IPv6 packet is encapsulated into:
+// a headend entry's (H.M.GTP6.D) or the policy bound to an End.M.GTP6.D SID.
+struct gtp6_d_policy {
+    const __u8 *src_addr;
+    __u8 (*segments)[IPV6_ADDR_LEN];
+    __u8 num_segments;
+    __u8 args_offset;
+};
+
+// gtp6_d_build_srv6_policy performs the transform once the GTP-U header is
+// parsed. patch_args != 0 writes the GTP6 Args.Mob.Session (TEID + QFI/RQI,
+// 5 bytes; the gNB IPv6 is not carried in the SID) at pol->args_offset of
+// the last SID, and of the DA too when the list has one SID. The F-TEID
 // uplink toward a plain direct (End.DT6) SID passes patch_args=0.
-static __always_inline int gtp6_d_build_srv6(
+static __always_inline int gtp6_d_build_srv6_policy(
     struct xdp_md *ctx,
     struct ethhdr *eth,
     struct ipv6hdr *ip6h,
-    struct headend_entry *entry,
+    const struct gtp6_d_policy *pol,
     struct gtpu_parsed *gtp_info,
     __u16 l3_offset,
     int patch_args,
@@ -46,7 +56,7 @@ static __always_inline int gtp6_d_build_srv6(
 {
     void *data_end = (void *)(long)ctx->data_end;
 
-    if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
+    if (pol->num_segments < 1 || pol->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
     struct ethhdr saved_eth;
@@ -55,6 +65,12 @@ static __always_inline int gtp6_d_build_srv6(
     // The outer IPv6 payload_len covers UDP + GTP-U + inner; after stripping
     // UDP + GTP-U the remainder is the inner packet.
     __u16 old_payload = bpf_ntohs(ip6h->payload_len);
+    // The frame must hold that payload, or the new Payload Length would
+    // count bytes the frame does not have. Compared as scalars, as in
+    // End.M.GTP6.D: the 6.x verifiers keep no bounds on a byte-swapped value.
+    __u32 frame_payload = (__u32)((char *)data_end - (char *)(ip6h + 1));
+    if (old_payload > frame_payload)
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
     __u16 strip_after_ip6 = sizeof(struct udphdr) + gtp_info->hdr_total_len;
     if (strip_after_ip6 >= old_payload)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
@@ -64,8 +80,12 @@ static __always_inline int gtp6_d_build_srv6(
     __u8 inner_proto;
     if (detect_inner_proto((void *)ip6h + strip_len, data_end, &inner_proto) != 0)
         return xdp_drop_ctx(ctx, STATS_GTP_DROP);
+    // At least the inner IP header, as End.M.GTP6.D's SRv6 form asks.
+    __u16 inner_min = inner_proto == IPPROTO_IPV6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr);
+    if (inner_total_len < inner_min)
+        return xdp_drop_ctx(ctx, STATS_GTP_DROP);
 
-    int srh_len = 8 + (16 * entry->num_segments);
+    int srh_len = 8 + (16 * pol->num_segments);
     int add_len = (int)sizeof(struct ipv6hdr) + srh_len;
     // The VLAN tags in front of the L3 header go too, as H.Encaps reclaims
     // them: the new outer header starts right after the Ethernet header, and
@@ -75,8 +95,8 @@ static __always_inline int gtp6_d_build_srv6(
     __u32 teid = gtp_info->teid;
     __u8 qfi = gtp_info->qfi;
     __u8 rqi = gtp_info->rqi;
-    __u8 args_offset = entry->args_offset;
-    __u8 num_segments = entry->num_segments;
+    __u8 args_offset = pol->args_offset;
+    __u8 num_segments = pol->num_segments;
 
     // Single adjust_head: replace IPv6+UDP+GTP-U with IPv6+SRH.
     if (bpf_xdp_adjust_head(ctx, delta))
@@ -109,20 +129,20 @@ static __always_inline int gtp6_d_build_srv6(
     outer_ip6h->payload_len = bpf_htons(srh_len + inner_total_len);
     outer_ip6h->nexthdr = IPPROTO_ROUTING;
     outer_ip6h->hop_limit = 64;
-    __builtin_memcpy(&outer_ip6h->saddr, entry->src_addr, sizeof(struct in6_addr));
-    __builtin_memcpy(&outer_ip6h->daddr, &entry->segments[0], sizeof(struct in6_addr));
+    __builtin_memcpy(&outer_ip6h->saddr, pol->src_addr, sizeof(struct in6_addr));
+    __builtin_memcpy(&outer_ip6h->daddr, &pol->segments[0], sizeof(struct in6_addr));
 
     // Build SRH
     srh->nexthdr = inner_proto;
     srh->hdrlen = (srh_len >> 3) - 1;
     srh->type = IPV6_SRCRT_TYPE_4;
-    srh->segments_left = entry->num_segments - 1;
-    srh->first_segment = entry->num_segments - 1;
+    srh->segments_left = pol->num_segments - 1;
+    srh->first_segment = pol->num_segments - 1;
     srh->flags = 0;
     srh->tag = 0;
 
     void *srh_segments = (void *)srh + 8;
-    if (copy_segments_to_srh(srh_segments, data_end, entry->segments, entry->num_segments) != 0)
+    if (copy_segments_to_srh(srh_segments, data_end, pol->segments, pol->num_segments) != 0)
         return XDP_DROP;
 
     // Write the GTP6 Args.Mob.Session (5 bytes: QFI/RQI + TEID, RFC 9433 §6.1
@@ -156,6 +176,26 @@ static __always_inline int gtp6_d_build_srv6(
     new_eth->h_proto = bpf_htons(ETH_P_IPV6);
 
     return srv6_fib_redirect_encap(ctx, outer_ip6h, new_eth, vrf_id);
+}
+
+// gtp6_d_build_srv6 is gtp6_d_build_srv6_policy with a headend entry's policy.
+static __always_inline int gtp6_d_build_srv6(
+    struct xdp_md *ctx,
+    struct ethhdr *eth,
+    struct ipv6hdr *ip6h,
+    struct headend_entry *entry,
+    struct gtpu_parsed *gtp_info,
+    __u16 l3_offset,
+    int patch_args,
+    __u32 vrf_id)
+{
+    struct gtp6_d_policy pol = {
+        .src_addr = entry->src_addr,
+        .segments = entry->segments,
+        .num_segments = entry->num_segments,
+        .args_offset = entry->args_offset,
+    };
+    return gtp6_d_build_srv6_policy(ctx, eth, ip6h, &pol, gtp_info, l3_offset, patch_args, vrf_id);
 }
 
 // gtp6_d_parse validates the GTP-U/IPv6 packet and parses its header. Returns 0
