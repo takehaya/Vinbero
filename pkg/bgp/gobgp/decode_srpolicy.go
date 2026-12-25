@@ -239,8 +239,9 @@ func decodeSRPolicyTunnel(attrs []gobgppkt.PathAttributeInterface) (uint32, []bg
 		// the path (RFC 7606 attribute discard), so such a path arrives here
 		// without its tunnel.
 		return preference, nil, []bgp.InvalidSegmentList{{Reason: "the path carries no SR Policy tunnel: " +
-			"its Tunnel Encapsulation attribute is absent, or was discarded as malformed or " +
-			"carrying a segment of Type C to K, which the BGP decoder does not read"}}
+			"its Tunnel Encapsulation attribute is absent, has no SR Policy tunnel, or was discarded as " +
+			"malformed or carrying a segment of Type C to K, which the BGP decoder does not read " +
+			"(the preference shown is the default)"}}
 	}
 	var lists []bgp.WeightedSegmentList
 	var invalid []bgp.InvalidSegmentList

@@ -74,7 +74,7 @@ func TestSrPolicyList(t *testing.T) {
 		{"COLOR": "100", "ENDPOINT": "fc00:2::1", "POLICY_ID": "7", "ORIGIN": "LOCAL", "PREF": "200", "ACTIVE": "*", "SEGMENTS": "fd00:2::1,fd00:2::2", "INVALID_LISTS": ""},
 		{"COLOR": "100", "ENDPOINT": "fc00:2::1", "POLICY_ID": "7", "ORIGIN": "BGP", "PREF": "100", "ACTIVE": "", "SEGMENTS": "fd00:3::1", "INVALID_LISTS": ""},
 		{"COLOR": "100", "ENDPOINT": "fc00:2::1", "POLICY_ID": "7", "ORIGIN": "BGP", "PREF": "150", "ACTIVE": "", "SEGMENTS": "", "INVALID_LISTS": "segment list 1: segment 2 is of Type A, an SR-MPLS label, which an SRv6 headend cannot carry; segment list 2: its weight is 0"},
-		{"COLOR": "200", "ENDPOINT": "fc00:3::1", "POLICY_ID": "8", "ORIGIN": "-", "PREF": "-", "ACTIVE": "-", "SEGMENTS": "(awaiting candidate)", "INVALID_LISTS": ""},
+		{"COLOR": "200", "ENDPOINT": "fc00:3::1", "POLICY_ID": "8", "ORIGIN": "-", "PREF": "-", "ACTIVE": "-", "SEGMENTS": "(awaiting candidate)", "INVALID_LISTS": "-"},
 	})
 	checkJSON(t, run, list.resp.Entries, "srp", "list")
 }

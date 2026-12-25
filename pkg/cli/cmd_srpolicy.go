@@ -190,7 +190,7 @@ func srPolicyCommand() *cli.Command {
 						if len(e.Candidates) == 0 {
 							rows = append(rows, []string{
 								fmt.Sprintf("%d", e.Color), e.Endpoint, fmt.Sprintf("%d", e.PolicyId),
-								"-", "-", "-", "(awaiting candidate)", "",
+								"-", "-", "-", "(awaiting candidate)", "-",
 							})
 							continue
 						}

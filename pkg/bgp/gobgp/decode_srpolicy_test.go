@@ -248,8 +248,21 @@ func TestDecodeSRPolicy_TypeJOnTheWireLeavesTheCandidateInvalid(t *testing.T) {
 		t.Fatalf("parse error = %v, want an attribute discard", err)
 	}
 	upd := msg.Body.(*gobgppkt.BGPUpdate)
-	got := &apiutil.Path{Family: gobgppkt.RF_SR_POLICY_IPv6, Nlri: p.Nlri, Attrs: upd.PathAttributes}
-	cp := decodeSRPolicy(got).Candidates[0]
+	var nlri gobgppkt.NLRI
+	for _, a := range upd.PathAttributes {
+		if mp, ok := a.(*gobgppkt.PathAttributeMpReachNLRI); ok && len(mp.Value) == 1 {
+			nlri = mp.Value[0].NLRI
+		}
+	}
+	if nlri == nil {
+		t.Fatalf("parsed UPDATE kept no SR Policy NLRI: %v", upd.PathAttributes)
+	}
+	got := &apiutil.Path{Family: gobgppkt.RF_SR_POLICY_IPv6, Nlri: nlri, Attrs: upd.PathAttributes}
+	pol := decodeSRPolicy(got)
+	if pol == nil || pol.Color != 100 || pol.Endpoint != netip.MustParseAddr("2001:db8::2") {
+		t.Fatalf("decodeSRPolicy = %+v, want the policy of color 100 to 2001:db8::2", pol)
+	}
+	cp := pol.Candidates[0]
 	if len(cp.SegmentList) != 0 || len(cp.SegmentLists) != 0 {
 		t.Errorf("segments = %v, want none", cp.SegmentList)
 	}
