@@ -1638,8 +1638,8 @@ func (a *Applier) syncESAttachmentLocked(esi [bpf.ESILen]byte) *bpf.EsiEntry {
 // orders the candidates by the RT4's Originating Router's IP Address and
 // elects per VLAN V the candidate with ordinal (V mod N). The two agree only
 // when every RT4 carries the same IPv6 address as originating IP and next hop
-// and V mod N is 0 (untagged circuits, V = 0, among them), so a segment shared
-// with another implementation can end up with two DFs or none. entry is esi's
+// and V mod N is 0 for the service VLAN each other PE uses, so a segment
+// shared with another implementation can end up with two DFs or none. entry is esi's
 // esi_map entry as refreshESLocal read it (nil when the read failed). The
 // caller must hold a.evpn.esMu (it reads esMembers).
 func (a *Applier) electDF(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) {

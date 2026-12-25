@@ -97,7 +97,7 @@ fi
 
 # --- 2. DF election: pe1 and pe2 agree DF = pe1 (lowest encap source) -------
 echo ""
-echo "[2] DF election (RFC 8584; lowest PE source wins)"
+echo "[2] DF election (lowest PE source wins)"
 # Assert the DF_PE column on both PEs equals fd00:100:: (pe1). Both PEs run the
 # election independently, so agreement proves they computed the same result.
 if retry df_is "$PE1" "$DF_SRC"; then
