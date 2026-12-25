@@ -83,7 +83,7 @@ inner はサービス由来で信頼境界の外側です。この変更前は l
 
 往路は SL を減算して DA を Segment List[0] (最終 segment) に書き換え、SRH を残したままサービスへ渡します。inner は L3 のみです。配送は静的 MAC 必須です。masquerade 後の DA は chain の最終宛先を指すため、FIB lookup するとサービスを素通りするためです。
 
-復路は in-packet の SRH から DA を Segment List[SL] に復元して FIB へ渡します。SL は変更しません。復元後の DA はパケットごとに SRH から決まり、どの map にもありません。そのため vinberod は、この DA の underlay の next hop を managed の neighbour にできません ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))。IFACE-IN が閉じた VRF table の VRF device に enslave されていると、neighbour が未解決のパケットは kernel に渡っても VRF table で止まります。その next hop の neighbour は、ほかの通信で解決されている必要があります。書き換え前に DA が Segment List[0] であることを確認します。往路の masquerade が必ず DA = Segment List[0] を書くので、それ以外の DA を持つパケットはこの proxy を通っていません。検証を省くと、IFACE-IN にパケットを置ける者による任意宛先注入 primitive になります。
+復路は in-packet の SRH から DA を Segment List[SL] に復元して FIB へ渡します。SL は変更しません。復元後の DA はパケットごとに SRH から決まり、どの map にもありません。そのため vinberod は、この DA の underlay の next hop を managed の neighbour にできません ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))。IFACE-IN が閉じた VRF table の VRF device に enslave されていると、neighbour が未解決のパケットは kernel に渡っても VRF table で止まります。その next hop の neighbour は、ほかの通信で解決されている必要があります。書き換え前に DA が Segment List[0] であることを確認します。往路の masquerade が必ず DA = Segment List[0] を書くので、それ以外の DA を持つパケットはこの proxy を通っていません。この検証は masquerade の形でないパケットを断るだけで、サービスに対する防御にはなりません。比べる 2 つの値はどちらもサービスが書くので、DA = Segment List[0] = V、SL 0 (あるいは好きな segment list) で送るサービスは検証を通り、パケットは SR domain の Segment List[SL] (別の tenant の SID を含みます) へ転送されます。そのため End.AM は、復元する DA についてサービスを信頼します。サービスを信頼できないときは、復路で segment list をパケットではなく SID の設定や cache から取る End.AS か End.AD を使うか、回線のパケットが届いてよい SID を filter で絞ってください。
 
 ## fail-closed 方針
 
@@ -100,7 +100,7 @@ IPv4 の link-local (169.254.0.0/16) 宛てと subnet の directed broadcast 宛
 
 ## 信頼境界
 
-IFACE-IN のサービスは信頼境界の外側として扱います。復路の length clamp と AM の DA 検証はこの前提に基づきます。加えて proxy SID は SR domain 内からのみ到達できる前提です。End.AD は往路のパケットから outer を丸ごと cache するため、domain 外から proxy SID 宛のパケットを届けられると cache を任意の segment list で上書きできます。RFC 8754 のドメイン境界 filtering で SID prefix 宛の外部トラフィックを落とす運用が前提になります。
+IFACE-IN のサービスは信頼境界の外側として扱います。復路の length clamp はこの前提に基づきます。AM の DA 検証はこの前提には基づかず、End.AM は復元する DA についてサービスを信頼します ([End.AM](#endam-masquerading-proxy))。加えて proxy SID は SR domain 内からのみ到達できる前提です。End.AD は往路のパケットから outer を丸ごと cache するため、domain 外から proxy SID 宛のパケットを届けられると cache を任意の segment list で上書きできます。RFC 8754 のドメイン境界 filtering で SID prefix 宛の外部トラフィックを落とす運用が前提になります。
 
 ## End.AN SR-aware native
 

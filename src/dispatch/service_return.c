@@ -319,12 +319,14 @@ int tailcall_service_return_am(struct xdp_md *ctx)
     void *data_end = (void *)(long)ctx->data_end;
     void *seg_base = (void *)srh + 8;
 
-    // De-masquerade only frames this proxy actually masqueraded. Forward
+    // De-masquerade only frames in the masqueraded form. Forward
     // masquerading always writes DA = Segment List[0]; a frame whose DA is
-    // anything else never traversed this proxy, so refuse to rewrite it —
-    // otherwise a compromised (or misconfigured) service NIC could hand us
-    // an arbitrary SRH and turn de-masquerade into an unauthenticated
-    // "set DA = segments[SL], redirect" primitive into the SR domain.
+    // anything else never traversed this proxy, so refuse to rewrite it.
+    // This is not a defence against the service: it writes both the DA and
+    // the segment list, so a service that sends DA = Segment List[0] = V
+    // passes and its packet is forwarded to Segment List[SL]. End.AM trusts
+    // its service for the restored DA (docs/design/en/service_programming.md,
+    // "End.AM masquerading proxy").
     struct in6_addr expect;
     if (copy_segment_by_index(&expect, seg_base, data_end, 0) != 0)
         TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
