@@ -852,10 +852,12 @@ func TestPruneRemovesLocalSIDsOutsideANarrowedScope(t *testing.T) {
 	}
 }
 
-// B3: a declaration that fails must not raise the applied-sequence mark, or
-// an older declaration of the same kind still waiting to be retried is
-// silently dropped as stale.
-func TestAFailedApplyDoesNotVoidAPendingOne(t *testing.T) {
+// A later declaration of the same kind replaces the one held for retry even
+// when it fails: the plugin was told it failed and declares again, and the
+// retry must not apply the older set it replaced. (A failed apply still does
+// not raise the applied-sequence mark: TestAFailedCommitDropsTheOlderHeldDeclaration
+// and the retry below show that the mark is the commit's, not the apply's.)
+func TestAFailedCommitReplacesThePendingOne(t *testing.T) {
 	alloc := &fakeAllocator{failOn: "late"}
 	sids := newFakeSIDOps()
 	set := NewLocalSIDSet(alloc, sids, nil, nil)
@@ -891,8 +893,7 @@ func TestAFailedApplyDoesNotVoidAPendingOne(t *testing.T) {
 	}
 
 	// A later declaration of the same kind fails too (its allocation also
-	// names the failing locator). Before the fix this stamped the sequence
-	// mark and voided the pending one.
+	// names the failing locator).
 	gen2, _ := ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID))
 	chunk2, _ := proto.Marshal(&v1.PluginApplyChunk{LocalSids: []*v1.PluginLocalSid{
 		{Name: "svc", Locator: "late", Slot: 34},
@@ -904,14 +905,18 @@ func TestAFailedApplyDoesNotVoidAPendingOne(t *testing.T) {
 		t.Fatal("a second failing declaration reported success")
 	}
 
-	// The locator starts working; the retry must now apply the pending
-	// declaration rather than treat it as stale.
+	if n := ops.PendingDeclarations(); n != 0 {
+		t.Fatalf("pending = %d after a newer commit, want none", n)
+	}
+
+	// The locator starts working; the retry applies neither declaration:
+	// the older one was replaced, and the plugin was told the newer failed.
 	alloc.mu.Lock()
 	alloc.failOn = ""
 	alloc.mu.Unlock()
 	ops.RetryPending()
-	if got := sids.installs; got == 0 {
-		t.Fatal("the pending declaration was lost: nothing installed after the locator recovered")
+	if got := sids.installs; got != 0 {
+		t.Fatalf("the retry installed %d SIDs of a declaration a newer commit replaced", got)
 	}
 }
 

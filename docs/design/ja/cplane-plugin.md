@@ -1773,9 +1773,11 @@ built-in に届きません。
   も同じで、交代中の宣言は保留し、instantiate が失敗したら適用しません。
   これが無いと、起動に失敗した instance の空宣言が前の instance の state を
   prune したまま残ります。
-- 宣言には commit 順の番号を振り、同じ kind でより新しい宣言が適用済みなら
-  古い方は適用しません。宣言は集合そのものの宣言なので、retry や staged の
-  drain で古い集合が新しい集合を上書きするのを防ぎます。
+- 宣言には commit 順の番号を振り、同じ kind でより新しい宣言を commit したら
+  古い方は適用しません。新しい宣言の適用が失敗しても同じで、再試行を待って
+  いた古い宣言は捨てます。宣言は集合そのものの宣言なので、retry や staged の
+  drain で古い集合が新しい集合を上書きするのを防ぎます。新しい宣言が失敗した
+  ことは plugin に返すので、plugin が宣言し直します。
 - publication は worker が end of replay と保留した live event を処理し終えた
   後の host 側 barrier で行います。EOR の成功だけでは公開しません。
   snapshot 対応の source では登録時の replay の有無によらず manager 自身の

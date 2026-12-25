@@ -1834,9 +1834,11 @@ Refresh, for example from another plugin's `unregister`.
   same: declarations during the swap are held, and if instantiate fails they are not applied.
   Without this, the empty declaration of an instance that failed to start would remain, having
   pruned the previous instance's state.
-- Declarations are numbered in commit order, and if a newer declaration of the same kind has been
-  applied, the older one is not applied. A declaration declares the set itself, so this keeps a
-  retry or a staged drain from overwriting a newer set with an older one.
+- Declarations are numbered in commit order, and once a newer declaration of the same kind is
+  committed, the older one is not applied. That holds when the newer one fails to apply too: an
+  older declaration waiting for a retry is discarded. A declaration declares the set itself, so this
+  keeps a retry or a staged drain from overwriting a newer set with an older one. The plugin is told
+  that the newer declaration failed, and declares again.
 - Publication happens at a host-side barrier after the worker has processed end of replay and the
   held live events. A successful EOR alone does not publish.
   For sources that support snapshots, the manager uses its own snapshot regardless of whether there

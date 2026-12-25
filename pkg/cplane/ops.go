@@ -718,6 +718,10 @@ func (p *PluginOps) holdForRetry(txn *applyTxn) {
 	if held, ok := p.pending[txn.kind]; ok && held.seq > txn.seq {
 		return
 	}
+	// A newer commit of the kind replaced it meanwhile (recordCommitLocked).
+	if txn.seq < p.lastDesired[txn.kind] {
+		return
+	}
 	p.pending[txn.kind] = txn
 }
 
@@ -881,16 +885,18 @@ func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
 	// rather than trusting the order it happens to run in.
 	p.commits++
 	txn.seq = p.commits
-	if p.strictInputs {
-		if p.lastDesired == nil {
-			p.lastDesired = map[v1.PluginApplyKind]uint64{}
-		}
-		p.lastDesired[txn.kind] = txn.seq
-		delete(p.pending, txn.kind)
-		if txn.composition != nil {
-			p.desiredRevision = txn.composition.DesiredRevision
-			p.latestComposition = txn
-		}
+	// The newest commit of a kind replaces what is held for retry of it,
+	// whether or not it applies: a plugin told that the newer declaration
+	// failed declares again, and a retry of the older one would put back a
+	// set it replaced.
+	if p.lastDesired == nil {
+		p.lastDesired = map[v1.PluginApplyKind]uint64{}
+	}
+	p.lastDesired[txn.kind] = txn.seq
+	delete(p.pending, txn.kind)
+	if p.strictInputs && txn.composition != nil {
+		p.desiredRevision = txn.composition.DesiredRevision
+		p.latestComposition = txn
 	}
 	published := p.published && (!p.strictInputs || p.inputReady)
 	if !published {
@@ -1438,7 +1444,7 @@ func chunkSize(msg *v1.PluginApplyChunk) int {
 func (p *PluginOps) isStale(txn *applyTxn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady || txn.seq < p.lastDesired[txn.kind])) || (txn.seq != 0 && txn.seq < p.lastApplied[txn.kind]) ||
+	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady)) || txn.seq < p.lastDesired[txn.kind] || (txn.seq != 0 && txn.seq < p.lastApplied[txn.kind]) ||
 		p.supersededByComposition(txn)
 }
 
