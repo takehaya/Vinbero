@@ -90,7 +90,7 @@ func TestSRPolicyReplaceCSID_WireRoundTrip(t *testing.T) {
 	}
 
 	// Verify RFC 9830 B-Flag (0x10) is set on segments with SRv6EBS and clear on the Classic segment.
-	subTLVs := srPolicyTunnelSubTLVs(path.Attrs)
+	subTLVs, _ := findSRPolicyTunnel(path.Attrs)
 	var segList *gobgppkt.TunnelEncapSubTLVSRSegmentList
 	for _, st := range subTLVs {
 		if sl, ok := st.(*gobgppkt.TunnelEncapSubTLVSRSegmentList); ok {

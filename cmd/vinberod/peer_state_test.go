@@ -39,7 +39,7 @@ func (r *recordingBootSession) PutPeerGroup(_ context.Context, pg bgp.PeerGroupC
 	return nil
 }
 
-func (r *recordingBootSession) AddPeer(_ context.Context, p bgp.PeerConfig) error {
+func (r *recordingBootSession) AddBootPeer(_ context.Context, p bgp.PeerConfig) error {
 	r.events = append(r.events, "peer:"+p.Key())
 	return nil
 }

@@ -94,6 +94,22 @@ static __always_inline int svc_return_spend_hop(void *l3, void *data_end)
     return 0;
 }
 
+// Whether the payload the service hands back on an End.AD circuit is of the
+// type nexthdr, the Next Header of the cached SRH, names. The front door
+// checks only the frame's EtherType against the circuit's type, and the
+// service writes the IP version behind it: an IPv6 packet behind EtherType
+// 0x0800 must not leave under Next Header 4. l3 is the payload at l3_off; an
+// Ethernet circuit (l3_off 0) carries a whole frame.
+static __always_inline int svc_ad_payload_matches(__u8 nexthdr, __u16 l3_off, void *l3, void *data_end)
+{
+    if (l3_off == 0)
+        return nexthdr == IPPROTO_ETHERNET;
+    if (l3 + 1 > data_end)
+        return 0;
+    __u8 ver = (*(__u8 *)l3) >> 4;
+    return (ver == 4 && nexthdr == IPPROTO_IPIP) || (ver == 6 && nexthdr == IPPROTO_IPV6);
+}
+
 // End.AM spent the outer hop on the forward path (process_end_am), and the
 // return path forwards the header as the service hands it back. A packet the
 // return hands to the kernel is forwarded by the kernel, which spends a hop
@@ -244,6 +260,12 @@ int tailcall_service_return_ad(struct xdp_md *ctx)
         TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
     __u16 payload_total = frame_len - l3_off; // Ethernet circuit: the whole frame
 
+    // The cached SRH's Next Header (hdr[40], behind the 40-byte IPv6 header)
+    // names the payload the forward path delivered; the service must hand
+    // back the same type, or the replayed header would mislabel it.
+    if (!svc_ad_payload_matches(val->hdr[40], l3_off, data + l3_off, data_end))
+        TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
+
     // Re-derive the outer flow label from the inner flow before the header is
     // prepended (the cached outer carries a zeroed flow label). Computed here
     // while the inner still sits at l3_off, ahead of the headroom grow below.
@@ -358,12 +380,14 @@ int tailcall_service_return_am(struct xdp_md *ctx)
     void *data_end = (void *)(long)ctx->data_end;
     void *seg_base = (void *)srh + 8;
 
-    // De-masquerade only frames this proxy actually masqueraded. Forward
+    // De-masquerade only frames in the masqueraded form. Forward
     // masquerading always writes DA = Segment List[0]; a frame whose DA is
-    // anything else never traversed this proxy, so refuse to rewrite it —
-    // otherwise a compromised (or misconfigured) service NIC could hand us
-    // an arbitrary SRH and turn de-masquerade into an unauthenticated
-    // "set DA = segments[SL], redirect" primitive into the SR domain.
+    // anything else never traversed this proxy, so refuse to rewrite it.
+    // This is not a defence against the service: it writes both the DA and
+    // the segment list, so a service that sends DA = Segment List[0] = V
+    // passes and its packet is forwarded to Segment List[SL]. End.AM trusts
+    // its service for the restored DA (docs/design/en/service_programming.md,
+    // "End.AM masquerading proxy").
     struct in6_addr expect;
     if (copy_segment_by_index(&expect, seg_base, data_end, 0) != 0)
         TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SERVICE_PROXY_DROP));
