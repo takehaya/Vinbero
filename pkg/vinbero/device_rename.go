@@ -1,0 +1,274 @@
+package vinbero
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+
+	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
+)
+
+// An attachment is the interface it was made on, which is its ifindex: a
+// rename (ip link set eth1 name cust1) keeps the ifindex and the XDP and
+// TCX links on it, so the data plane keeps forwarding. vinberod follows the
+// new name: the attachment and the state record of a runtime device take
+// it, so that the device watch does not take the interface for gone, and
+// the next start attaches it under the name it has.
+
+// nameLookup looks interfaces up: name gives the name an ifindex has now,
+// and ifindex the interface a name (also an altname) is of now; both return
+// ErrNoInterface when there is none.
+type nameLookup interface {
+	name(ifindex int) (string, error)
+	ifindex(name string) (int, error)
+}
+
+// deviceFollow is one pass that follows renames with look, and what the
+// pass changes in the state file: the runtime devices renamed (old name to
+// new), and the attachments forgotten because their interface is gone and
+// another took their name.
+type deviceFollow struct {
+	look    nameLookup
+	renames map[string]string
+	gone    []*deviceAttachment
+}
+
+func newDeviceFollow(look nameLookup) *deviceFollow {
+	return &deviceFollow{look: look, renames: map[string]string{}}
+}
+
+// watchLookup is the device watch's nameLookup: it asks with the watch's
+// handle, which is in the network namespace the watch watches, whatever
+// thread runs it.
+type watchLookup struct{ h linkLookup }
+
+func (w watchLookup) name(ifindex int) (string, error) {
+	l, err := w.h.LinkByIndex(ifindex)
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return "", fmt.Errorf("%w: ifindex %d", ErrNoInterface, ifindex)
+	}
+	if err != nil {
+		return "", fmt.Errorf("look up interface %d: %w", ifindex, err)
+	}
+	return l.Attrs().Name, nil
+}
+
+func (w watchLookup) ifindex(name string) (int, error) {
+	l, err := w.h.LinkByName(name)
+	if errors.As(err, &netlink.LinkNotFoundError{}) {
+		return 0, fmt.Errorf("%w: %s", ErrNoInterface, name)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("look up interface %s: %w", name, err)
+	}
+	return l.Attrs().Index, nil
+}
+
+// stillNamed reports whether a's name, which is not the name of its
+// interface, still is another name (altname) of it: an attachment made
+// under an altname keeps it.
+func (f *deviceFollow) stillNamed(a *deviceAttachment) (bool, error) {
+	idx, err := f.look.ifindex(a.Name)
+	if errors.Is(err, ErrNoInterface) {
+		return false, nil
+	}
+	return err == nil && idx == a.Ifindex, err
+}
+
+// followLocked gives a the name its interface has now, unless a's name is
+// still another name of the interface (an altname). It reports false
+// when the interface is gone, and returns the error of a lookup that says
+// nothing about that. An attachment under the new name belongs to an
+// interface that no longer has it: it follows its own interface first (two
+// interfaces swapped names) or, when that is gone, is dropped. Each
+// attachment is taken out of the name map before it looks for its new name,
+// so a chain of renames ends. Caller holds v.devMu.
+func (v *Vinbero) followLocked(a *deviceAttachment, f *deviceFollow) (bool, error) {
+	cur, err := f.look.name(a.Ifindex)
+	if errors.Is(err, ErrNoInterface) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if cur == a.Name {
+		return true, nil
+	}
+	if named, err := f.stillNamed(a); named || err != nil {
+		return named, err
+	}
+	// Another interface may have taken a deleted one's ifindex (one moved
+	// in from another network namespace keeps its own): it is a's only
+	// while a's XDP link is on it.
+	if on, err := v.linkOnLocked(a); !on || err != nil {
+		return false, err
+	}
+	old := a.Name
+	delete(v.attached, old)
+	if err := v.vacateForLocked(cur, f); err != nil {
+		v.attached[old] = a
+		return false, err
+	}
+	a.Name = cur
+	v.attached[cur] = a
+	v.noteFormerNameLocked(a, old)
+	if a.Config {
+		v.logger.Warn("A device of internal.devices was renamed; it stays attached under its new name, "+
+			"and the next start does not find it until internal.devices names it so",
+			zap.String("was", old), zap.String("device", cur), zap.Int("ifindex", a.Ifindex))
+		return true, nil
+	}
+	f.renames[old] = cur
+	v.logger.Info("Attached device follows its interface", zap.String("was", old), zap.String("device", cur),
+		zap.Int("ifindex", a.Ifindex))
+	return true, nil
+}
+
+// linkOnLocked reports whether a's XDP link is still on a's ifindex: the
+// kernel takes it off an interface that is deleted. Caller holds v.devMu.
+func (v *Vinbero) linkOnLocked(a *deviceAttachment) (bool, error) {
+	if a.xdp == nil {
+		return true, nil
+	}
+	return v.linkOps().xdpLinkOn(a.xdp, a.Ifindex)
+}
+
+// noteFormerNameLocked remembers that a had the name old before its
+// interface was renamed, so that AttachedIfindex still answers for it
+// (an AC that names the interface so). Caller holds v.devMu.
+func (v *Vinbero) noteFormerNameLocked(a *deviceAttachment, old string) {
+	if v.formerNames == nil {
+		v.formerNames = make(map[string]*deviceAttachment)
+	}
+	delete(v.formerNames, a.Name)
+	v.formerNames[old] = a
+	if !slices.Contains(a.formerNames, old) {
+		a.formerNames = append(a.formerNames, old)
+	}
+}
+
+// vacateForLocked moves the attachment under name, whose interface no
+// longer has it, out of the way: it follows its interface's new name, or is
+// dropped when that is gone. Caller holds v.devMu.
+func (v *Vinbero) vacateForLocked(name string, f *deviceFollow) error {
+	b, ok := v.attached[name]
+	if !ok {
+		return nil
+	}
+	alive, err := v.followLocked(b, f)
+	if err != nil {
+		return err
+	}
+	if !alive {
+		v.dropLocked(b, "interface is gone; another interface has its name")
+		f.gone = append(f.gone, b)
+		return nil
+	}
+	if v.attached[name] == b {
+		// The names changed again between the two lookups.
+		return fmt.Errorf("interface %s changed its name while its attachment was renamed", name)
+	}
+	return nil
+}
+
+// saveFollowLocked writes what f changed to the state file: the forgotten
+// records go first, so a rename to a forgotten name keeps its own. Caller
+// holds v.devMu and calls saved after letting go of it.
+func (v *Vinbero) saveFollowLocked(f *deviceFollow) (saved func()) {
+	if v.resMgr == nil || len(f.renames) == 0 && len(f.gone) == 0 {
+		return func() {}
+	}
+	var gone []string
+	for _, b := range f.gone {
+		if !b.Config {
+			gone = append(gone, b.Name)
+		}
+	}
+	waits := []func() error{v.resMgr.RemoveDevicesLater(gone...), v.resMgr.RenameDevicesLater(f.renames)}
+	return func() {
+		for _, wait := range waits {
+			if err := wait(); err != nil {
+				v.logger.Warn("persist state after following renamed devices", zap.Error(err))
+			}
+		}
+	}
+}
+
+// vacateNameLocked moves a, whose name another interface has now, out of
+// the way of an attach or detach under that name: an interface renamed
+// while attached keeps its links under its new name, and the links of one
+// that is gone are closed. A lookup that fails, or names that changed again
+// meanwhile, fail the call, which must not take a working device off the
+// data plane. The caller waits for the state file (stateSynced). Caller
+// holds v.devMu.
+func (v *Vinbero) vacateNameLocked(a *deviceAttachment) error {
+	name := a.Name
+	f := newDeviceFollow(v.linkOps())
+	alive, err := v.followLocked(a, f)
+	if err != nil {
+		return fmt.Errorf("check whether the interface attached as %s was renamed: %w", name, err)
+	}
+	if !alive {
+		// The interface was deleted and a new one took its name. The old
+		// links point at a device that no longer exists; the record of
+		// the name stays, for the new interface.
+		v.dropLocked(a, "interface was recreated")
+	}
+	_ = v.saveFollowLocked(f)
+	if v.attached[name] == a {
+		return fmt.Errorf("the names of interface %s changed while it was looked up; try again", name)
+	}
+	return nil
+}
+
+// stateSynced returns the wait for what is staged in the state file so far,
+// for a call that may have staged a followed rename without a record of its
+// own to wait for. Caller holds v.devMu and waits after letting go of it.
+func (v *Vinbero) stateSynced() func() error {
+	if v.resMgr == nil {
+		return func() error { return nil }
+	}
+	return v.resMgr.Synced()
+}
+
+// followRenamedLocked follows the renames of the attached interfaces that
+// do not have the name present (name to ifindex, older than the lock) gives
+// them, and drops those whose interface is gone, into f.gone at once: a
+// rename onto the name of one of them, later in the loop, must find the
+// name free and keep the record it takes over. A lookup that fails leaves
+// the attachment as it is, for the next sweep. Caller holds v.devMu.
+func (v *Vinbero) followRenamedLocked(present map[string]int, f *deviceFollow) {
+	for _, a := range slices.Collect(maps.Values(v.attached)) {
+		if idx, ok := present[a.Name]; ok && idx == a.Ifindex || v.byIfindex[a.Ifindex] != a {
+			continue // as the dump says, or dropped by a follow before
+		}
+		alive, err := v.followLocked(a, f)
+		switch {
+		case err != nil:
+			v.logger.Debug("device watch: look up an attached interface", zap.String("device", a.Name), zap.Error(err))
+		case !alive:
+			v.dropLocked(a, "interface is gone")
+			f.gone = append(f.gone, a)
+		}
+	}
+}
+
+// followRename follows a rename of the attached interface ifindex that a
+// link update reports. A deleted interface is left to the deletion.
+func (v *Vinbero) followRename(h linkLookup, ifindex int, name string) {
+	v.devMu.Lock()
+	a, ok := v.byIfindex[ifindex]
+	if !ok || a.Name == name {
+		v.devMu.Unlock()
+		return
+	}
+	f := newDeviceFollow(watchLookup{h})
+	if _, err := v.followLocked(a, f); err != nil {
+		v.logger.Warn("device watch: follow a renamed interface", zap.String("device", a.Name), zap.Error(err))
+	}
+	saved := v.saveFollowLocked(f)
+	v.devMu.Unlock()
+	saved()
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 )
 
 // Errors AttachDevice / DetachDevice return; the RPC layer maps them to
@@ -63,11 +64,17 @@ type deviceAttachment struct {
 	// kept: both links are pinned (graceful restart), so the device stays
 	// on the data plane when the daemon stops.
 	kept bool
+	// formerNames are the names the device had before renames vinberod
+	// followed (Vinbero.formerNames).
+	formerNames []string
 }
 
 // deviceLinkOps is the kernel surface of a device attach. Tests replace it.
 type deviceLinkOps interface {
 	ifindex(name string) (int, error)
+	// name returns the name interface ifindex has now; ErrNoInterface
+	// when there is none.
+	name(ifindex int) (string, error)
 	// links returns every interface, name to ifindex, in one dump.
 	links() (map[string]int, error)
 	attachXDP(ifindex int, flags link.XDPAttachFlags) (link.Link, error)
@@ -90,6 +97,8 @@ type deviceLinkOps interface {
 	bumCopyLinkAttached(l link.Link, ifindex int) (bool, error)
 	// removeBumCopyDev deletes the copy device at ifindex.
 	removeBumCopyDev(ifindex int) error
+	// xdpLinkOn reports whether the XDP link l is still on ifindex.
+	xdpLinkOn(l link.Link, ifindex int) (bool, error)
 }
 
 type kernelLinkOps struct{ v *Vinbero }
@@ -108,6 +117,29 @@ func (k kernelLinkOps) ifindex(name string) (int, error) {
 		return 0, fmt.Errorf("look up interface %s: %w", name, err)
 	}
 	return l.Attrs().Index, nil
+}
+
+// name asks with SIOCGIFNAME, which takes no rtnl_lock.
+func (k kernelLinkOps) name(ifindex int) (string, error) {
+	n, err := vrf.IfindexName(uint32(ifindex))
+	if errors.Is(err, unix.ENODEV) {
+		return "", fmt.Errorf("%w: ifindex %d", ErrNoInterface, ifindex)
+	}
+	if err != nil {
+		return "", fmt.Errorf("look up interface %d: %w", ifindex, err)
+	}
+	return n, nil
+}
+
+// xdpLinkOn reads the link: the kernel reports ifindex 0 for an XDP link
+// whose interface was deleted.
+func (k kernelLinkOps) xdpLinkOn(l link.Link, ifindex int) (bool, error) {
+	info, err := l.Info()
+	if err != nil {
+		return false, fmt.Errorf("read the XDP link of ifindex %d: %w", ifindex, err)
+	}
+	xdp := info.XDP()
+	return xdp != nil && int(xdp.Ifindex) == ifindex, nil
 }
 
 func (k kernelLinkOps) links() (map[string]int, error) {
@@ -209,15 +241,20 @@ func (v *Vinbero) AttachConfigDevices() error {
 func (v *Vinbero) AttachDevice(name, mode string) (Device, error) {
 	v.devMu.Lock()
 	a, err := v.attachLocked(name, mode)
-	if err != nil {
+	if err != nil || a.Config || v.resMgr == nil {
+		// No record of its own, but the attach may have followed a rename.
+		synced := v.stateSynced()
 		v.devMu.Unlock()
-		return Device{}, err
+		if serr := synced(); serr != nil {
+			v.logger.Warn("persist state after following a renamed device", zap.Error(serr))
+		}
+		if err != nil {
+			return Device{}, err
+		}
+		return a.Device, nil
 	}
 	d := a.Device
-	saved := func() error { return nil }
-	if !a.Config && v.resMgr != nil {
-		saved = v.resMgr.AddDeviceLater(a.Name, a.Mode)
-	}
+	saved := v.resMgr.AddDeviceLater(a.Name, a.Mode)
 	v.devMu.Unlock()
 	return d, saved()
 }
@@ -261,9 +298,11 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 			}
 			return a, nil
 		}
-		// The interface was deleted and a new one took its name. The old
-		// links point at a device that no longer exists.
-		v.dropLocked(a, "interface was recreated")
+		// Another interface has the name now: a's was renamed, or deleted
+		// and a new one took its name.
+		if err := v.vacateNameLocked(a); err != nil {
+			return nil, err
+		}
 	}
 
 	a := &deviceAttachment{Device: Device{Name: name, Ifindex: ifindex, Mode: mode, Config: fromConfig}}
@@ -277,10 +316,7 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 		}
 		return nil, err
 	}
-	if v.attached == nil {
-		v.attached = make(map[string]*deviceAttachment)
-	}
-	v.attached[name] = a
+	v.putAttachedLocked(a)
 	v.markNativeIngressLocked(a, true)
 	delete(v.uncertainAttach, name)
 	v.logger.Info("Attached device", zap.String("device", name), zap.Int("ifindex", ifindex),
@@ -514,7 +550,7 @@ func (v *Vinbero) detachLocked(name string) (closeErr error, saved func() error,
 	closeErr, rawErr = v.closeLinks(a)
 	v.markNativeIngressLocked(a, false)
 	v.restoreRxVlanLocked(name, a.Ifindex)
-	delete(v.attached, name)
+	v.removeAttachedLocked(a)
 	if rawErr != nil {
 		v.markUncertainAttachLocked(name, uint32(a.Ifindex))
 	} else {
@@ -615,7 +651,8 @@ func (v *Vinbero) markUncertainAttachLocked(name string, ifindex uint32) {
 // AttachedIfindex reports whether name may currently have Vinbero's XDP data
 // plane attached, along with its tracked ifindex (0 if unknown). It returns
 // (0, false) only when Vinbero has neither an active attachment nor an
-// unconfirmed detach, rollback, or reconcile failure for name.
+// unconfirmed detach, rollback, or reconcile failure for name, nor an
+// attachment whose interface had the name before a rename it followed.
 func (v *Vinbero) AttachedIfindex(name string) (uint32, bool) {
 	v.devMu.Lock()
 	defer v.devMu.Unlock()
@@ -624,6 +661,10 @@ func (v *Vinbero) AttachedIfindex(name string) (uint32, bool) {
 	}
 	if idx, ok := v.uncertainAttach[name]; ok {
 		return idx, true
+	}
+	// A name the device had before a rename vinberod followed.
+	if a, ok := v.formerNames[name]; ok {
+		return uint32(a.Ifindex), true
 	}
 	return 0, false
 }
@@ -634,15 +675,42 @@ func (v *Vinbero) isConfigDevice(name string) bool {
 }
 
 // alive reports whether the interface the attachment was made on still
-// carries its name. Only a definite answer counts as gone (no interface by
-// that name, or one with another ifindex): a failed lookup must not take a
-// working device off the data plane.
+// exists, under whatever name: a rename keeps the ifindex and the links on
+// it. Only a definite answer counts as gone (no interface has the ifindex):
+// a failed lookup must not take a working device off the data plane.
 func (v *Vinbero) alive(a *deviceAttachment) bool {
-	ifindex, err := v.linkOps().ifindex(a.Name)
-	if err != nil {
-		return !errors.Is(err, ErrNoInterface)
+	_, err := v.linkOps().name(a.Ifindex)
+	return !errors.Is(err, ErrNoInterface)
+}
+
+// putAttachedLocked records a under its name and its ifindex. Caller holds
+// v.devMu.
+func (v *Vinbero) putAttachedLocked(a *deviceAttachment) {
+	if v.attached == nil {
+		v.attached = make(map[string]*deviceAttachment)
 	}
-	return ifindex == a.Ifindex
+	if v.byIfindex == nil {
+		v.byIfindex = make(map[int]*deviceAttachment)
+	}
+	v.attached[a.Name] = a
+	v.byIfindex[a.Ifindex] = a
+	delete(v.formerNames, a.Name)
+}
+
+// removeAttachedLocked forgets a under its name and its ifindex. Caller
+// holds v.devMu.
+func (v *Vinbero) removeAttachedLocked(a *deviceAttachment) {
+	if v.attached[a.Name] == a {
+		delete(v.attached, a.Name)
+	}
+	if v.byIfindex[a.Ifindex] == a {
+		delete(v.byIfindex, a.Ifindex)
+	}
+	for _, n := range a.formerNames {
+		if v.formerNames[n] == a {
+			delete(v.formerNames, n)
+		}
+	}
 }
 
 // markNativeIngressLocked keeps a's port in the data plane's set of ports
@@ -671,24 +739,30 @@ func (v *Vinbero) dropLocked(a *deviceAttachment, why string) {
 	}
 	v.markNativeIngressLocked(a, false)
 	v.restoreRxVlanLocked(a.Name, a.Ifindex)
-	delete(v.attached, a.Name)
+	v.removeAttachedLocked(a)
 	v.logger.Info("Dropped stale device", zap.String("device", a.Name), zap.String("reason", why))
 }
 
 // ListDevices returns the attached devices sorted by name. It changes
 // nothing: an attachment whose interface is gone is left out of the answer,
-// and the link watcher (WatchDevices) forgets it. A failed interface dump
-// lists every attachment.
+// and the link watcher (WatchDevices) forgets it. An attachment is listed
+// under its name, which the link watcher moves to the new name of a renamed
+// interface, as it does the state record. A failed interface dump lists
+// every attachment.
 func (v *Vinbero) ListDevices() []Device {
 	present, err := v.linkOps().links()
 	if err != nil {
 		v.logger.Warn("list devices: interface dump failed; listing every attachment", zap.Error(err))
 	}
+	live := make(map[int]bool, len(present))
+	for _, idx := range present {
+		live[idx] = true
+	}
 	v.devMu.Lock()
 	defer v.devMu.Unlock()
 	out := make([]Device, 0, len(v.attached))
 	for _, a := range v.attached {
-		if idx, ok := present[a.Name]; present != nil && (!ok || idx != a.Ifindex) {
+		if present != nil && !live[a.Ifindex] {
 			continue
 		}
 		out = append(out, a.Device)
@@ -741,6 +815,10 @@ func (v *Vinbero) ReconcileDevices() error {
 	// cannot be written must not keep the daemon from starting either.
 	if err := v.resMgr.RemoveDevices(drop...); err != nil {
 		v.logger.Warn("Reconcile: persist state after dropping devices", zap.Error(err))
+	}
+	// An attach may have followed a renamed device with nothing dropped.
+	if err := v.resMgr.Synced()(); err != nil {
+		v.logger.Warn("Reconcile: persist state after following renamed devices", zap.Error(err))
 	}
 	// Every device of this start is attached now, the config's included.
 	v.sweepUnattachedPinsLocked(true)
@@ -896,7 +974,7 @@ func (v *Vinbero) reattachLocked(a *deviceAttachment) error {
 	if err != nil {
 		v.markNativeIngressLocked(a, false)
 		v.restoreRxVlanLocked(a.Name, a.Ifindex)
-		delete(v.attached, a.Name)
+		v.removeAttachedLocked(a)
 		if closeErr != nil {
 			v.markUncertainAttachLocked(a.Name, uint32(a.Ifindex))
 		}
@@ -920,5 +998,7 @@ func (v *Vinbero) closeAllDevices() error {
 	maps.DeleteFunc(v.attached, func(_ string, a *deviceAttachment) bool { return !a.kept })
 	v.restoreUnattachedRxVlanLocked()
 	clear(v.attached)
+	clear(v.byIfindex)
+	clear(v.formerNames)
 	return errors.Join(err, v.closeBumCopyDevLocked())
 }

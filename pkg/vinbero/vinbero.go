@@ -25,14 +25,21 @@ type Vinbero struct {
 	// stopAuxRelease does the same for the aux index release.
 	stopAuxRelease func()
 
-	cfg       *config.Config
-	obj       *bpf.BpfObjects
-	mapOps    *bpf.MapOperations
-	devices   []net.Interface // internal.devices, resolved at startup
-	devMu     sync.Mutex      // guards attached
-	attached  map[string]*deviceAttachment
-	devOps    deviceLinkOps // nil = the kernel; tests replace it
-	stopWatch func()        // stops WatchDevices; guarded by devMu
+	cfg      *config.Config
+	obj      *bpf.BpfObjects
+	mapOps   *bpf.MapOperations
+	devices  []net.Interface // internal.devices, resolved at startup
+	devMu    sync.Mutex      // guards attached and byIfindex
+	attached map[string]*deviceAttachment
+	// byIfindex holds the same attachments by the ifindex of their
+	// interface, which a rename does not change (putAttachedLocked).
+	byIfindex map[int]*deviceAttachment
+	// formerNames holds attachments by the names their interfaces had
+	// before renames vinberod followed, for AttachedIfindex; a name goes
+	// once an attachment has it again or the attachment goes.
+	formerNames map[string]*deviceAttachment
+	devOps      deviceLinkOps // nil = the kernel; tests replace it
+	stopWatch   func()        // stops WatchDevices; guarded by devMu
 	// stopRedirectWatch stops WatchRedirectTargets; guarded by devMu.
 	stopRedirectWatch func()
 	// bumDev is the device the tc BUM copies are cloned into; nil without
