@@ -124,3 +124,26 @@ func TestListing(t *testing.T) {
 		t.Errorf("the success after a failure logged %d times, want 1", n)
 	}
 }
+
+// A subscription that worked starts the wait over: an owner that reports
+// each end with Failed (the redirect-target watch does) waits MinDelay after
+// a subscription that was restored, not the wait the earlier failures had
+// grown to. Without it, after four such ends every later one waited MaxDelay.
+func TestRestoredStartsTheWaitOver(t *testing.T) {
+	s := New(zap.NewNop(), "netdev")
+	end := errors.New("netdev dump: interrupted")
+	for i := range 8 {
+		s.Restored()
+		if d := s.Failed(end); d != MinDelay {
+			t.Fatalf("end %d after a restored subscription waits %v, want %v", i+1, d, MinDelay)
+		}
+	}
+	// Failures with no subscription in between still double.
+	var waits []time.Duration
+	for range 3 {
+		waits = append(waits, s.Failed(end))
+	}
+	if want := []time.Duration{2 * MinDelay, 4 * MinDelay, 8 * MinDelay}; waits[0] != want[0] || waits[1] != want[1] || waits[2] != want[2] {
+		t.Errorf("waits %v, want %v", waits, want)
+	}
+}

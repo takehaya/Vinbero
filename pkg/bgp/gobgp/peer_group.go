@@ -536,24 +536,82 @@ func (s *Session) reconcilePeerGroupMembersLocked(
 	}); err != nil {
 		return fmt.Errorf("list members: %w", err)
 	}
+	return s.reconcileListedPeerGroupMembersLocked(ctx, srv, pg, members, liveAdminDown)
+}
+
+// reconcileListedPeerGroupMembersLocked reconciles the members of pg that one
+// ListPeer returned. A dynamic neighbor can leave GoBGP after that ListPeer:
+// GoBGP deletes it when its session ends, and the eviction worker deletes it
+// without adminMu. The calls made for it then fail ("not found peer",
+// "doesn't exist"); a member that is no longer in GoBGP has nothing left to
+// reconcile, so its errors are dropped instead of failing the update. A static
+// member cannot leave meanwhile: every path that deletes one holds adminMu.
+// Callers hold adminMu and policyMu.
+func (s *Session) reconcileListedPeerGroupMembersLocked(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	pg bgp.PeerGroupConfig,
+	members []*gobgpapi.Peer,
+	liveAdminDown map[string]bool,
+) error {
 	var errs []error
 	for _, p := range members {
-		addr := canonicalPeerAddr(resolvedAPIPeerAddr(p))
+		liveAddr := resolvedAPIPeerAddr(p)
+		addr := canonicalPeerAddr(liveAddr)
 		if addr == "" {
 			continue
 		}
-		if wantDown, ok := liveAdminDown[addr]; ok {
-			if err := s.reconcilePeerAdminState(ctx, srv, addr, p, wantDown); err != nil {
-				errs = append(errs, fmt.Errorf("reconcile admin state %s: %w", addr, err))
-			}
+		merr := s.reconcilePeerGroupMemberLocked(ctx, srv, pg, addr, p, liveAdminDown)
+		if merr == nil {
+			continue
 		}
-		for _, dir := range [...]bgp.PolicyDirection{bgp.PolicyDirectionImport, bgp.PolicyDirectionExport} {
-			if err := s.applyEffectiveMemberPolicyLocked(ctx, srv, pg, addr, dir); err != nil {
-				errs = append(errs, fmt.Errorf("reconcile %s policy %s: %w", dir, addr, err))
-			}
+		if s.peerLeftGoBGP(ctx, srv, liveAddr) {
+			s.logger.Debug("peer group member left GoBGP during the update",
+				zap.String("peer_group", pg.Name), zap.String("peer", addr), zap.Error(merr))
+			continue
+		}
+		errs = append(errs, merr)
+	}
+	return errors.Join(errs...)
+}
+
+// reconcilePeerGroupMemberLocked restores the admin state the update wants for
+// the member at addr (when liveAdminDown has it) and applies its effective
+// import and export policy, joining the errors of both. Callers hold adminMu
+// and policyMu.
+func (s *Session) reconcilePeerGroupMemberLocked(
+	ctx context.Context,
+	srv *gobgpsrv.BgpServer,
+	pg bgp.PeerGroupConfig,
+	addr string,
+	p *gobgpapi.Peer,
+	liveAdminDown map[string]bool,
+) error {
+	var errs []error
+	if wantDown, ok := liveAdminDown[addr]; ok {
+		if err := s.reconcilePeerAdminState(ctx, srv, addr, p, wantDown); err != nil {
+			errs = append(errs, fmt.Errorf("reconcile admin state %s: %w", addr, err))
+		}
+	}
+	for _, dir := range [...]bgp.PolicyDirection{bgp.PolicyDirectionImport, bgp.PolicyDirectionExport} {
+		if err := s.applyEffectiveMemberPolicyLocked(ctx, srv, pg, addr, dir); err != nil {
+			errs = append(errs, fmt.Errorf("reconcile %s policy %s: %w", dir, addr, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// peerLeftGoBGP reports whether no peer at liveAddr, the address as GoBGP
+// reported it, is in GoBGP now. It asks for that address alone: unlike
+// resolveLivePeer it never lists every peer, so many members leaving at once
+// cost no more than one lookup each. A failed lookup counts as present, so
+// its caller keeps the error it had.
+func (s *Session) peerLeftGoBGP(ctx context.Context, srv *gobgpsrv.BgpServer, liveAddr string) bool {
+	found := false
+	err := srv.ListPeer(context.WithoutCancel(ctx), &gobgpapi.ListPeerRequest{Address: liveAddr}, func(*gobgpapi.Peer) {
+		found = true
+	})
+	return err == nil && !found
 }
 
 func (s *Session) applyEffectiveMemberPolicyLocked(
@@ -1064,10 +1122,12 @@ func peerGroupPolicyAssignment(dir bgp.PolicyDirection, names []string, def bgp.
 	}
 }
 
-// startDynamicPeerWatcher subscribes to GoBGP WatchPeer() events and runs a
-// dedicated async eviction worker goroutine so over-cap dynamic peers are
-// disconnected via DeletePeer without ever blocking OnPeerUpdate (which would
-// deadlock GoBGP's mgmtOperation loop).
+// startDynamicPeerWatcher subscribes to GoBGP WatchPeer() events and runs
+// three workers apart from OnPeerUpdate (which must never block, or it would
+// deadlock GoBGP's mgmtOperation loop): the eviction worker disconnects
+// over-cap and failed dynamic peers via DeletePeer, the policy worker
+// reapplies per-neighbor policy assignments, and the pending unnumbered
+// worker retries unnumbered peers that wait for their link.
 func (s *Session) startDynamicPeerWatcher(srv *gobgpsrv.BgpServer) error {
 	watchCtx, cancel := context.WithCancel(context.Background())
 	evictCh := make(chan dynamicEvictReq, dynamicEvictQueueSize)
@@ -1094,10 +1154,14 @@ func (s *Session) startDynamicPeerWatcher(srv *gobgpsrv.BgpServer) error {
 		return fmt.Errorf("watch peer events: %w", err)
 	}
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		s.runDynamicEvictionWorker(watchCtx, srv, evictCh, policyWake)
+		s.runDynamicEvictionWorker(watchCtx, srv, evictCh)
+	}()
+	go func() {
+		defer wg.Done()
+		s.runDynamicPolicyWorker(watchCtx, srv, policyWake)
 	}()
 	go func() {
 		defer wg.Done()
@@ -1147,7 +1211,10 @@ func (s *Session) wakeDynamicPolicy() {
 	}
 }
 
-func (s *Session) runDynamicEvictionWorker(ctx context.Context, srv *gobgpsrv.BgpServer, evictCh <-chan dynamicEvictReq, policyWake <-chan struct{}) {
+// runDynamicEvictionWorker deletes over-cap and failed dynamic neighbors. It
+// takes no Session lock, so an eviction never waits behind a peer, peer
+// group or policy operation.
+func (s *Session) runDynamicEvictionWorker(ctx context.Context, srv *gobgpsrv.BgpServer, evictCh <-chan dynamicEvictReq) {
 	for {
 		select {
 		case <-ctx.Done():
@@ -1157,6 +1224,18 @@ func (s *Session) runDynamicEvictionWorker(ctx context.Context, srv *gobgpsrv.Bg
 				return
 			}
 			s.processDynamicEvict(ctx, srv, req)
+		}
+	}
+}
+
+// runDynamicPolicyWorker reapplies per-neighbor policy assignments to newly
+// admitted dynamic neighbors. It waits for adminMu, so it runs apart from
+// the eviction worker.
+func (s *Session) runDynamicPolicyWorker(ctx context.Context, srv *gobgpsrv.BgpServer, policyWake <-chan struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
 		case <-policyWake:
 			if ctx.Err() != nil {
 				return
@@ -1191,16 +1270,20 @@ func (s *Session) drainDynamicPolicyReapply(ctx context.Context, srv *gobgpsrv.B
 // in s.assignments onto a newly admitted dynamic peer (whose GoBGP policy was
 // rebuilt from its PeerGroup on connect/reconnect) and triggers a soft reset
 // so both directions immediately enforce the override.
+//
+// Its GoBGP calls get no deadline of their own. They wait in GoBGP's
+// management loop whatever their context says, and ListPeer checks the
+// context only once it has the peers, so a deadline would bound nothing and
+// only turn a late answer into a dropped reapply: one that started before
+// the wait for adminMu dropped the reapply that waited behind a peer or peer
+// group operation of 2 s or more. ctx ends when the watcher stops.
 func (s *Session) reapplyDynamicPeerPolicy(ctx context.Context, srv *gobgpsrv.BgpServer, canon string) {
-	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-
 	s.adminMu.Lock()
 	defer s.adminMu.Unlock()
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
 
-	if s.bgpServer() != srv {
+	if s.bgpServer() != srv || ctx.Err() != nil {
 		return
 	}
 	_, hasImp := s.assignments[bgp.PolicyAssignmentKey{Target: canon, Direction: bgp.PolicyDirectionImport}]
@@ -1208,8 +1291,15 @@ func (s *Session) reapplyDynamicPeerPolicy(ctx context.Context, srv *gobgpsrv.Bg
 	if !hasImp && !hasExp {
 		return
 	}
-	live, resolved, err := s.resolveLivePeer(reqCtx, srv, canon, false)
-	if err != nil || live == nil || !isDynamicAPIPeer(live) {
+	live, resolved, err := s.resolveLivePeer(ctx, srv, canon, false)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.logger.Warn("failed to look up dynamic neighbor for per-peer policy reapply",
+				zap.String("peer", canon), zap.Error(err))
+		}
+		return
+	}
+	if live == nil || !isDynamicAPIPeer(live) {
 		return
 	}
 	if resolved == "" {
@@ -1228,7 +1318,11 @@ func (s *Session) reapplyDynamicPeerPolicy(ctx context.Context, srv *gobgpsrv.Bg
 	}
 	applied := false
 	for _, dir := range [...]bgp.PolicyDirection{bgp.PolicyDirectionImport, bgp.PolicyDirectionExport} {
-		if err := s.applyEffectiveMemberPolicyLocked(reqCtx, srv, pg, resolvedCanon, dir); err != nil {
+		if err := s.applyEffectiveMemberPolicyLocked(ctx, srv, pg, resolvedCanon, dir); err != nil {
+			if s.peerLeftGoBGP(ctx, srv, resolved) {
+				// Queued again when it connects again.
+				return
+			}
 			s.logger.Warn("failed to reapply per-peer policy on dynamic neighbor",
 				zap.String("peer", resolvedCanon), zap.String("direction", string(dir)), zap.Error(err))
 			continue
@@ -1238,11 +1332,11 @@ func (s *Session) reapplyDynamicPeerPolicy(ctx context.Context, srv *gobgpsrv.Bg
 	if !applied {
 		return
 	}
-	if err := srv.ResetPeer(reqCtx, &gobgpapi.ResetPeerRequest{
+	if err := srv.ResetPeer(ctx, &gobgpapi.ResetPeerRequest{
 		Address:   resolved,
 		Soft:      true,
 		Direction: gobgpapi.ResetPeerRequest_DIRECTION_BOTH,
-	}); err != nil {
+	}); err != nil && !s.peerLeftGoBGP(ctx, srv, resolved) {
 		s.logger.Warn("failed to soft-reset dynamic neighbor after policy reapply",
 			zap.String("peer", resolvedCanon), zap.Error(err))
 	}

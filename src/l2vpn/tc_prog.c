@@ -128,9 +128,10 @@ int vinbero_tc_ingress(struct __sk_buff *skb)
     }
 
     // A packet whose next hop has no neighbour entry, after a decap into a
-    // VRF or on a configured adjacency: the XDP program handed over the
-    // lookup's egress and next hop (core/decap_meta.h). The kernel resolves
-    // the neighbour and sends it.
+    // VRF, on a configured adjacency or towards the gNB of End.M.GTP4.E /
+    // End.M.GTP6.E: the XDP program handed over the lookup's egress and next
+    // hop (core/decap_meta.h). The kernel resolves the neighbour and sends
+    // it.
     struct decap_meta dm;
     if (tc_read_decap_meta(skb, &dm)) {
         tc_clear_decap_meta(skb);

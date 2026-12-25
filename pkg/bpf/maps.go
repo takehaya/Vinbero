@@ -1091,11 +1091,48 @@ func NewSidAuxGtp4e(argsOffset uint8, gtpV4SrcAddr [IPv4AddrLen]uint8, v4srcFrom
 	return entry
 }
 
-// NewSidAuxGtp6d creates an aux entry for End.M.GTP6.D
+// NewSidAuxGtp6d creates an aux entry for End.M.GTP6.D with no SR policy
+// bound: a GTP-U packet without an SRH to the SID goes to the kernel.
 func NewSidAuxGtp6d(argsOffset uint8) *SidAuxEntry {
 	entry := &SidAuxEntry{}
 	entry.Nexthop.Nexthop[0] = argsOffset
 	return entry
+}
+
+// The gtp6d variant of the aux union (src/core/xdp_prog.h): args_offset,
+// num_segments, 6 bytes of padding, src_addr, segments.
+const (
+	gtp6dNumSegmentsOff = 1
+	gtp6dSrcAddrOff     = 8
+	gtp6dSegmentsOff    = gtp6dSrcAddrOff + IPv6AddrLen
+	gtp6dLen            = gtp6dSegmentsOff + MaxSegments*IPv6AddrLen
+)
+
+// NewSidAuxGtp6dPolicy creates an aux entry for End.M.GTP6.D bound to the SR
+// Policy B segments[:numSegments] and the source srcAddr (RFC 9433 §6.3),
+// into which a GTP-U/IPv6 packet without an SRH to the SID is encapsulated.
+func NewSidAuxGtp6dPolicy(argsOffset uint8, srcAddr [IPv6AddrLen]uint8, segments [MaxSegments][IPv6AddrLen]uint8, numSegments uint8) *SidAuxEntry {
+	entry := NewSidAuxGtp6d(argsOffset)
+	raw := (*[gtp6dLen]byte)(unsafe.Pointer(entry))
+	raw[gtp6dNumSegmentsOff] = numSegments
+	copy(raw[gtp6dSrcAddrOff:gtp6dSegmentsOff], srcAddr[:])
+	for i := range segments {
+		copy(raw[gtp6dSegmentsOff+i*IPv6AddrLen:], segments[i][:])
+	}
+	return entry
+}
+
+// SidAuxGtp6dData extracts the End.M.GTP6.D variant: numSegments 0 means
+// no policy is bound.
+func SidAuxGtp6dData(entry *SidAuxEntry) (argsOffset uint8, srcAddr [IPv6AddrLen]uint8, segments [MaxSegments][IPv6AddrLen]uint8, numSegments uint8) {
+	raw := (*[gtp6dLen]byte)(unsafe.Pointer(entry))
+	argsOffset = raw[0]
+	numSegments = raw[gtp6dNumSegmentsOff]
+	copy(srcAddr[:], raw[gtp6dSrcAddrOff:gtp6dSegmentsOff])
+	for i := range segments {
+		copy(segments[i][:], raw[gtp6dSegmentsOff+i*IPv6AddrLen:])
+	}
+	return
 }
 
 // NewSidAuxGtp6e creates an aux entry for End.M.GTP6.E
@@ -2266,7 +2303,7 @@ func (m *MapOperations) sidSnapshotLocked(prefix string, entry SidFunctionEntry)
 
 // ===== Stats Map Operations =====
 
-const StatsMax = 52
+const StatsMax = 53
 
 var StatsCounterName = [StatsMax]string{
 	"RX_PACKETS", "PASS", "DROP", "REDIRECT", "ABORTED",
@@ -2285,6 +2322,7 @@ var StatsCounterName = [StatsMax]string{
 	"REDIRECT_TC_HANDED", "REDIRECT_TC_META_FAIL", "REDIRECT_TC_TX",
 	"ES_FLOOD_HANDED", "ES_FLOOD_META_FAIL", "ES_FLOOD_TC_TX",
 	"SLOT_EMPTY_DROP", "SEGMENTS_LEFT_DROP", "L2_NO_FLOOD_DROP",
+	"LOCAL_HANDOFF_DROP",
 }
 
 type AggregatedStats struct {
