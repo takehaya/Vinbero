@@ -1,0 +1,207 @@
+package apply
+
+import (
+	"errors"
+	"net/netip"
+	"sync/atomic"
+	"testing"
+
+	"go.uber.org/zap"
+
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
+)
+
+// srPolicyRefDP is srPolicyGRDP that also reports the policy ids the headend
+// triggers and ECMP paths refer to.
+type srPolicyRefDP struct {
+	*srPolicyGRDP
+	refs    map[uint32]struct{}
+	refsErr error
+}
+
+func (d *srPolicyRefDP) ReferencedSRPolicyIDs() (map[uint32]struct{}, error) {
+	return d.refs, d.refsErr
+}
+
+// A start without graceful restart removes the sr_policy_map entries the
+// earlier run left, keeps one a headend entry still refers to, and has the
+// tracked pass retry a removal that failed. Without it every restart with
+// pinned maps leaves one entry per policy behind until the map is full.
+func TestNewApplier_RemovesEarlierRunSRPolicies(t *testing.T) {
+	dp := &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{5: {}}}
+	stale := []netip.Addr{netip.MustParseAddr("fc00:dead::1")}
+	for _, id := range []uint32{3, 5, 8} {
+		dp.policies[id] = stale
+	}
+	dp.delErr[8] = errors.New("transient delete error")
+
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+	var asked atomic.Int32
+	a.SetTrackedRetry(func() { asked.Add(1) })
+
+	if _, ok := dp.policies[3]; ok {
+		t.Fatalf("unreferenced sr_policy_map[3] of the earlier run was not removed")
+	}
+	if _, ok := dp.policies[5]; !ok {
+		t.Fatalf("sr_policy_map[5], which a headend entry refers to, was removed")
+	}
+	if asked.Load() == 0 {
+		t.Fatalf("a failed removal asked for no tracked pass")
+	}
+	var twe *TrackedWriteError
+	if err := a.ReconcileTracked(); !errors.As(err, &twe) || twe.SRPolicy != 1 {
+		t.Fatalf("tracked pass with the removal failing = %v, want one failure", err)
+	}
+	delete(dp.delErr, 8)
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("tracked pass: %v", err)
+	}
+	if _, ok := dp.policies[8]; ok {
+		t.Fatalf("sr_policy_map[8] still present after the tracked pass")
+	}
+	if _, ok := dp.policies[5]; !ok {
+		t.Fatalf("the tracked pass removed sr_policy_map[5], which is in use")
+	}
+	if id := a.srPolicy.reserveID(100, netip.MustParseAddr("2001:db8::1")); id <= 8 {
+		t.Fatalf("new policy id %d, want one above the earlier run's ids", id)
+	}
+}
+
+// When the references cannot be read, what is in use is unknown and nothing
+// is removed.
+func TestNewApplier_KeepsEarlierSRPoliciesWhenReferencesUnknown(t *testing.T) {
+	dp := &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refsErr: errors.New("iterate failed")}
+	dp.policies[3] = []netip.Addr{netip.MustParseAddr("fc00:dead::1")}
+
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+	if _, ok := dp.policies[3]; !ok {
+		t.Fatalf("sr_policy_map[3] removed although the references could not be read")
+	}
+}
+
+// Under graceful restart the earlier run's entries stay for the routes BGP
+// delivers again; the restart sweep removes the rest.
+func TestNewApplier_GracefulRestartKeepsEarlierSRPolicies(t *testing.T) {
+	dp := &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{}}
+	dp.policies[3] = []netip.Addr{netip.MustParseAddr("fc00:dead::1")}
+
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(),
+		WithGracefulRestart())
+	t.Cleanup(a.Close)
+	if _, ok := dp.policies[3]; !ok {
+		t.Fatalf("sr_policy_map[3] removed at a graceful restart before the sweep")
+	}
+}
+
+// srPolicyNoHighestDP fails to read the highest id in use.
+type srPolicyNoHighestDP struct{ *srPolicyRefDP }
+
+func (d *srPolicyNoHighestDP) HighestSRPolicyIDInUse() (uint32, error) {
+	return 0, errors.New("iterate failed")
+}
+
+// When the highest id in use could not be read, the startup inventory still
+// keeps new ids above the earlier run's entries and the ids still referred
+// to.
+func TestNewApplier_EarlierRunInventoryRaisesIDs(t *testing.T) {
+	dp := &srPolicyNoHighestDP{&srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{12: {}}}}
+	dp.policies[3] = []netip.Addr{netip.MustParseAddr("fc00:dead::1")}
+
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+	if id := a.srPolicy.reserveID(100, netip.MustParseAddr("2001:db8::1")); id <= 12 {
+		t.Fatalf("new policy id %d, want one above the referenced id 12", id)
+	}
+}
+
+// With neither the highest id nor the references readable, the earlier
+// run's entries stay and new ids go above them.
+func TestNewApplier_EarlierRunInventoryRaisesIDsWithoutReferences(t *testing.T) {
+	dp := &srPolicyNoHighestDP{&srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refsErr: errors.New("iterate failed")}}
+	dp.policies[9] = []netip.Addr{netip.MustParseAddr("fc00:dead::1")}
+
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+	if _, ok := dp.policies[9]; !ok {
+		t.Fatalf("sr_policy_map[9] removed although the references could not be read")
+	}
+	if id := a.srPolicy.reserveID(100, netip.MustParseAddr("2001:db8::1")); id <= 9 {
+		t.Fatalf("new policy id %d, want one above 9", id)
+	}
+}
+
+// A failed read of the highest id in use still keeps allocation above the
+// ids read before the failure.
+func TestSRPolicyTable_PartialHighestKeepsFloor(t *testing.T) {
+	fm := newFakePolicyMap()
+	fm.highestInUse, fm.highestErr = 5, errors.New("iterate ecmp path map")
+	tbl := newSRPolicyTable(fm, zap.NewNop())
+	if id := tbl.ref(100, netip.MustParseAddr("2001:db8::2")); id <= 5 {
+		t.Fatalf("new policy id %d, want one above 5", id)
+	}
+}
+
+// When the references could not be read at startup, the tracked pass reads
+// them again and removes the earlier run's entries then, leaving the entries
+// of this run's policies alone.
+func TestNewApplier_EarlierRunRemovalRetriedAfterReadFailure(t *testing.T) {
+	dp := &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{}, refsErr: errors.New("iterate failed")}
+	dp.policies[3] = []netip.Addr{netip.MustParseAddr("fc00:dead::1")}
+
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+	var asked atomic.Int32
+	a.SetTrackedRetry(func() { asked.Add(1) })
+	if asked.Load() == 0 {
+		t.Fatalf("the failed read asked for no tracked pass")
+	}
+	ep := netip.MustParseAddr("2001:db8::1")
+	a.ApplyLocalSRPolicy(LocalSRPolicy(5, ep, oneSeg("fd00:1::"), 0), false)
+	mine := a.srPolicy.idOf(5, ep)
+
+	var twe *TrackedWriteError
+	if err := a.ReconcileTracked(); !errors.As(err, &twe) || twe.SRPolicy != 1 {
+		t.Fatalf("tracked pass with the read failing = %v, want one failure", err)
+	}
+	dp.refsErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("tracked pass: %v", err)
+	}
+	if _, ok := dp.policies[3]; ok {
+		t.Fatalf("sr_policy_map[3] of the earlier run still present")
+	}
+	if _, ok := dp.policies[mine]; !ok {
+		t.Fatalf("sr_policy_map[%d] of this run's policy removed", mine)
+	}
+}
+
+// When the tracked pass that reads the references again then fails to remove
+// an entry, it reports that failure, so the retry goes on until the removal
+// succeeds; the restart sweep, which retries it later, has already run in
+// that pass.
+func TestNewApplier_EarlierRunRemovalFailingAfterReadRetry(t *testing.T) {
+	dp := &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{}, refsErr: errors.New("iterate failed")}
+	dp.policies[3] = []netip.Addr{netip.MustParseAddr("fc00:dead::1")}
+
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+	dp.refsErr = nil
+	dp.delErr[3] = errors.New("transient delete error")
+
+	var twe *TrackedWriteError
+	if err := a.ReconcileTracked(); !errors.As(err, &twe) || twe.SRPolicy != 1 {
+		t.Fatalf("tracked pass with the removal failing = %v, want one SR Policy failure", err)
+	}
+	if _, ok := dp.policies[3]; !ok {
+		t.Fatalf("sr_policy_map[3] gone although its removal failed")
+	}
+	delete(dp.delErr, 3)
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("tracked pass: %v", err)
+	}
+	if _, ok := dp.policies[3]; ok {
+		t.Fatalf("sr_policy_map[3] of the earlier run still present")
+	}
+}
