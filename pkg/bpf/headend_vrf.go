@@ -21,6 +21,7 @@ func scanVRF[K comparable, PK headendKey[K]](m *ebpf.Map) func(uint32, func(any,
 			return nil
 		}
 		return eachKey(m, func(key *K) bool {
+			headendVRFScanStepHook(m, key)
 			if PK(key).vrf() != vrfID {
 				return true
 			}
@@ -75,54 +76,66 @@ type HeadendVRFRefs struct {
 
 // HeadendVRFRefs counts what vrfID holds in the headend maps under keys an
 // API can name. A malformed key (an impossible prefix length) is not
-// counted: no API lists or removes it, and PurgeHeadendVRFs takes it.
+// counted: no API lists or removes it, and PurgeHeadendVRFs takes it. The
+// maps are read without headendLifecycle, each owner record right after
+// its key, and each key counts once, even when a walk starts again from
+// the first key because the key it stood on was deleted.
 func (m *MapOperations) HeadendVRFRefs(vrfID uint32) (HeadendVRFRefs, error) {
 	refs := HeadendVRFRefs{Entries: map[OwnerTag]int{}, OwnerOnly: map[OwnerTag]int{}}
 	for _, f := range m.headendFamilies() {
-		live := map[any]struct{}{}
-		var scanErr error
-		if err := f.main(vrfID, func(key any, prefixOK bool) bool {
-			live[keyOf(key)] = struct{}{}
-			if !prefixOK {
-				return true // no API lists or removes it; it goes with the VRF
-			}
-			owner, ok, err := f.ownerMap.Lookup(key)
-			if err != nil {
-				scanErr = err
-				return false
-			}
-			if !ok {
-				owner = ""
-			}
-			refs.Entries[owner]++
-			return true
-		}); err != nil {
+		live, entries, err := vrfKeyOwners(f.main, f.ownerMap, vrfID)
+		if err != nil {
 			return refs, fmt.Errorf("scan headend_%s: %w", f.family, err)
 		}
-		if scanErr != nil {
-			return refs, fmt.Errorf("scan headend_%s owners: %w", f.family, scanErr)
-		}
-		if err := f.owners(vrfID, func(key any, prefixOK bool) bool {
-			if _, ok := live[keyOf(key)]; ok || !prefixOK {
-				return true
-			}
-			owner, ok, err := f.ownerMap.Lookup(key)
-			if err != nil {
-				scanErr = err
-				return false
-			}
-			if ok {
-				refs.OwnerOnly[owner]++
-			}
-			return true
-		}); err != nil {
+		_, records, err := vrfKeyOwners(f.owners, f.ownerMap, vrfID)
+		if err != nil {
 			return refs, fmt.Errorf("scan headend_%s owners: %w", f.family, err)
 		}
-		if scanErr != nil {
-			return refs, fmt.Errorf("scan headend_%s owners: %w", f.family, scanErr)
+		for _, o := range entries {
+			if !o.recorded {
+				o.owner = "" // an entry with no owner record
+			}
+			refs.Entries[o.owner]++
+		}
+		for k, o := range records {
+			if _, ok := live[k]; ok || !o.recorded {
+				continue // its entry is there: counted with it, or malformed
+			}
+			refs.OwnerOnly[o.owner]++
 		}
 	}
 	return refs, nil
+}
+
+// keyOwner is the owner record of a key, read when a walk met the key.
+type keyOwner struct {
+	owner    OwnerTag
+	recorded bool
+}
+
+// vrfKeyOwners walks the keys of vrfID that scan meets and returns each
+// once, by key value: all of them, and the owner record of each one with
+// a well-formed prefix, read right after its key.
+func vrfKeyOwners(scan func(uint32, func(any, bool) bool) error, owners *entryOwnerMap, vrfID uint32) (map[any]struct{}, map[any]keyOwner, error) {
+	all, wellFormed := map[any]struct{}{}, map[any]keyOwner{}
+	var lookupErr error
+	err := scan(vrfID, func(key any, prefixOK bool) bool {
+		all[keyOf(key)] = struct{}{}
+		if !prefixOK {
+			return true
+		}
+		owner, ok, err := owners.Lookup(key)
+		if err != nil {
+			lookupErr = fmt.Errorf("owners: %w", err)
+			return false
+		}
+		wellFormed[keyOf(key)] = keyOwner{owner: owner, recorded: ok}
+		return true
+	})
+	if err == nil {
+		err = lookupErr
+	}
+	return all, wellFormed, err
 }
 
 // keyOf dereferences a key pointer for use as a map key.
@@ -196,6 +209,16 @@ func purgeHeadendVRFs[K comparable, PK headendKey[K]](main *ebpf.Map, owners *en
 		removed[PK(&key).vrf()]++
 	}
 	return removed, nil
+}
+
+// headendVRFScanStep, set only by tests, runs at each key of the walks of
+// HeadendVRFRefs and HeadendVRFInUse, with the map walked and the key.
+var headendVRFScanStep func(m *ebpf.Map, key any)
+
+func headendVRFScanStepHook(m *ebpf.Map, key any) {
+	if headendVRFScanStep != nil {
+		headendVRFScanStep(m, key)
+	}
 }
 
 // HighestVRFIDInUse returns the largest vrf_id stored in a map keyed by
