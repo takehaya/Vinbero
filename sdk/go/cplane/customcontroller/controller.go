@@ -32,6 +32,10 @@ type Controller struct {
 	// restating is set while the call that ends a replay runs: its groups
 	// declaration restates every prefix. See declareGroups.
 	restating bool
+
+	// skipped counts the routes of one Update batch left out for a segment
+	// that cannot be declared; the first few are logged one by one.
+	skipped int
 }
 
 // maxGroupsPerDeclaration is how many groups one commit carries.
@@ -148,10 +152,14 @@ func (c *Controller) Tick(int64) {
 const maxSteeringLogsPerBatch = 4
 
 func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
+	c.skipped = 0
 	c.routes.Update(events)
+	if c.skipped > maxSteeringLogsPerBatch {
+		c.log(cplane.LogWarn, fmt.Sprintf("skipped %d more routes whose segment cannot be declared", c.skipped-maxSteeringLogsPerBatch))
+	}
 	logged := 0
 	for _, ev := range events {
-		if logged < maxSteeringLogsPerBatch && ev.Kind == cplane.EventRoute && !ev.Route.Withdraw && c.acceptsRoute(ev.Route) {
+		if logged < maxSteeringLogsPerBatch && ev.Kind == cplane.EventRoute && !ev.Route.Withdraw && c.steers(ev.Route) {
 			c.log(cplane.LogInfo, "steering "+ev.Route.Prefix)
 			logged++
 		}
@@ -195,7 +203,35 @@ func (c *Controller) localSIDs() []cplane.LocalSID {
 	}}
 }
 
+// acceptsRoute is the route view's filter. A path is kept only when its
+// segment can be declared, so the path chosen for a prefix is always one
+// that can be: a preferred path with a SID the host refuses, or one the
+// configured argument cannot be written into, does not hide a usable one.
+// A path that stops being usable leaves the view, as on a withdrawal.
 func (c *Controller) acceptsRoute(r cplane.Route) bool {
+	if !c.matchesRoute(r) {
+		return false
+	}
+	if _, err := c.segment(r); err != nil {
+		c.skipped++
+		if c.skipped <= maxSteeringLogsPerBatch {
+			c.log(cplane.LogWarn, fmt.Sprintf("skipping a path for %s: %v", r.Prefix, err))
+		}
+		return false
+	}
+	return true
+}
+
+// steers tells whether the view keeps r, without logging.
+func (c *Controller) steers(r cplane.Route) bool {
+	if !c.matchesRoute(r) {
+		return false
+	}
+	_, err := c.segment(r)
+	return err == nil
+}
+
+func (c *Controller) matchesRoute(r cplane.Route) bool {
 	if r.Family != "vpnv4" || r.EndpointBehavior != c.config.Behavior || r.SRv6SID == "" {
 		return false
 	}
@@ -419,8 +455,8 @@ func (c *Controller) group(prefix string) cplane.GroupReplace {
 	if !haveBest {
 		return g
 	}
-	seg, ok := c.resolveSegment(prefix, best)
-	if !ok {
+	seg, err := c.segment(best)
+	if err != nil {
 		return g
 	}
 	if len(best.Contexts) > 0 {
@@ -454,8 +490,9 @@ func (c *Controller) headendEntries() []cplane.HeadendEntry {
 	return entries
 }
 
-// One forwarding entry per prefix. Keep all input paths, then choose one
-// deterministically by RD, peer and ADD-PATH ID. This example does not implement
+// One forwarding entry per prefix. Keep every input path whose segment can
+// be declared (acceptsRoute), then choose one deterministically by RD, peer
+// and ADD-PATH ID. This example does not implement
 // BGP best-path selection; another plugin can choose its own policy here.
 // Under a policy the entry is declared in the first input context of the
 // chosen path, in the host's order; without one routes carry no context.
@@ -479,8 +516,8 @@ func (c *Controller) forwarding() []cplane.ForwardingHeadend {
 	set := make([]cplane.ForwardingHeadend, 0, len(prefixes))
 	for _, prefix := range prefixes {
 		route := chosen[prefix].route
-		seg, ok := c.resolveSegment(prefix, route)
-		if !ok {
+		seg, err := c.segment(route)
+		if err != nil {
 			continue
 		}
 		h := cplane.ForwardingHeadend{Entry: cplane.HeadendEntry{TriggerPrefix: prefix, Segments: []string{seg}, SrcAddr: c.config.HeadendSource, VRF: c.config.HeadendVRF}}
@@ -492,28 +529,27 @@ func (c *Controller) forwarding() []cplane.ForwardingHeadend {
 	return set
 }
 
-// resolveSegment is the segment of prefix's headend entry. A route whose
-// segment the host would refuse is skipped: the host refuses a whole
-// declaration with one such entry, so a single peer's route would otherwise
-// stop the additions and withdrawals of every other.
-func (c *Controller) resolveSegment(prefix string, route cplane.Route) (string, bool) {
+// segment is the segment of route's headend entry, or why it has none: a
+// SID that does not parse, an argument that cannot be written into it, or a
+// result that is not an SRv6 node address. The host refuses a whole
+// declaration with one such entry, so acceptsRoute keeps such paths out of
+// the view. It depends only on the route and the configuration, so a path
+// the view holds always has one.
+func (c *Controller) segment(route cplane.Route) (string, error) {
 	seg, err := netip.ParseAddr(route.SRv6SID)
 	if err != nil {
-		c.log(cplane.LogWarn, fmt.Sprintf("skipping %s: invalid SRv6 SID %q: %v", prefix, route.SRv6SID, err))
-		return "", false
+		return "", fmt.Errorf("invalid SRv6 SID %q: %w", route.SRv6SID, err)
 	}
 	if c.config.HeadendArgumentLen > 0 {
 		seg, err = cplane.WithSIDArgument(seg, route.SIDStructure, uint8(c.config.HeadendArgumentLen), c.config.HeadendArgument)
 		if err != nil {
-			c.log(cplane.LogWarn, fmt.Sprintf("skipping %s: %v", prefix, err))
-			return "", false
+			return "", err
 		}
 	}
 	if !seg.Is6() || seg.Is4In6() || seg.Zone() != "" || !seg.IsGlobalUnicast() {
-		c.log(cplane.LogWarn, fmt.Sprintf("skipping %s: segment %s is not an SRv6 node address", prefix, seg))
-		return "", false
+		return "", fmt.Errorf("segment %s is not an SRv6 node address", seg)
 	}
-	return seg.String(), true
+	return seg.String(), nil
 }
 
 // The example has no overlapping open transactions. In ABI 1 an optional kind
