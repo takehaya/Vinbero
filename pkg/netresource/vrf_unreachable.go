@@ -611,8 +611,12 @@ func (m *ResourceManager) recordTableOpened(table uint32, c L2CircuitOnTable, fa
 }
 
 // listTableRoutes lists a table's routes of one family; tests replace it.
+// It reads only what says where a route sends a packet
+// (netlinksub.ListTableRoutesNoEncap), so a route on the host whose
+// encapsulation the netlink library cannot decode, such as a seg6 one with
+// an HMAC TLV, does not fail the listing.
 var listTableRoutes = func(table uint32, family int) ([]netlink.Route, error) {
-	return netlink.RouteListFiltered(family, &netlink.Route{Table: int(table)}, netlink.RT_FILTER_TABLE)
+	return netlinksub.ListTableRoutesNoEncap(family, table)
 }
 
 // dumpAttempts is how many times a route dump the kernel interrupted (a
@@ -637,6 +641,9 @@ func listTableRoutesRetried(table uint32, family int) ([]netlink.Route, error) {
 func unreachableDefaultLeft(table uint32) error {
 	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
 		routes, err := listTableRoutesRetried(table, family)
+		if errors.Is(err, unix.ENOENT) {
+			continue // no such table
+		}
 		if err != nil {
 			if family == netlink.FAMILY_V6 && (errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EAFNOSUPPORT)) {
 				continue // no IPv6 on the host
@@ -647,7 +654,10 @@ func unreachableDefaultLeft(table uint32) error {
 			if r.Type != unix.RTN_UNREACHABLE {
 				continue
 			}
-			if ones, _ := r.Dst.Mask.Size(); r.Dst == nil || ones == 0 {
+			if r.Dst == nil {
+				return fmt.Errorf("table %d still has an unreachable default", table)
+			}
+			if ones, _ := r.Dst.Mask.Size(); ones == 0 {
 				return fmt.Errorf("table %d still has an unreachable default (%s)", table, r.Dst)
 			}
 		}
