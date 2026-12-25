@@ -120,7 +120,7 @@ binding の変更による評価し直しは、RPC とは別の goroutine で非
 受け取り直し、locator の登録、受信経路の処理で data plane への書き込みや撤去に失敗した場合は、同じ goroutine が再試行します (unicast の kernel の経路は、別の goroutine が再試行します)。再試行の中身は、失敗に必要なものだけです。
 
 - applier が追跡している状態 (L3VPN の ECMP group、MUP のセッション、EVPN の bd_peer の書き換えと aliasing の segment、sr_policy_map の SR Policy の entry) の書き込みや撤去の失敗は、追跡している状態を書き直す処理だけをもう一度行います。loc-rib は読み直しません。受信経路の処理で起きた失敗も、ここに入ります。graceful restart の掃除で消せなかった前回の VPN の trigger と ECMP group の撤去も、ここでやり直します。
-- IPv6 unicast の prefix は、kernel への書き込みか撤去に失敗すると書き直し待ちになり、unicast の kernel の経路だけを書き直す処理で書き直します。kernel にまだ経路が無い prefix の最初の書き込みも、claim していた plugin が経路を手放した後の書き込みも同じです。書き直す時点で、どこかの peer が経路を広告していればその経路を書き込み、どの peer も広告していなければ撤去します。書き直し待ちは、書き込みか撤去が成功するまで続きます。
+- IPv6 unicast の prefix は、kernel への書き込みか撤去に失敗すると書き直し待ちになり、unicast の kernel の経路だけを書き直す処理で書き直します。kernel にまだ経路が無い prefix の最初の書き込みも、claim していた plugin が経路を手放した後の書き込みも同じです。書き直す時点で、どこかの peer が経路を広告していればその経路を書き込み、どの peer も広告していなければ撤去します。書き直し待ちは、書き込みか撤去が成功するまで続きます。一時的な失敗で優先度の低い経路を書き込んだ prefix ([IPv6 unicast の経路を複数の peer から受けた場合](#ipv6-unicast-の経路を複数の-peer-から受けた場合)) では、それより優先する経路を書き込めるか、kernel がそれらを受け付けないと分かるまで続きます。
   - 経路を書き込めない間も、kernel に前の経路があれば消しません。gobgp は変わらない経路を送り直さないので、消すと、広告されている prefix の経路が無いままになりえます。graceful restart で前回の起動が残した経路も、受け直した prefix のものは書き込めるまで残します。
   - 再試行の回数、間隔、止まった後の 5 分は、ほかの family と別に数えます。next hop に届かない経路は peer が広告している限り失敗し続けうるので、一緒に数えると、L3VPN、MUP、EVPN の再試行まで止まったままになるためです。binding の変更や locator の登録では、unicast の経路を書き直しません。
   - 書き直しに失敗しても、prefix ごとには log に出しません。1 回の処理につき 1 行の error に、失敗した数と最後の失敗の内容を出します。
@@ -136,7 +136,7 @@ L3VPN の ECMP group や trigger を消したときに、書き込みに失敗�
 IPv6 unicast の経路は kernel の FIB に入れます。経路は peer ごと (ADD-PATH では path ごと) に覚え、prefix ごとに 1 本を選んで書き込みます。複数の peer の経路を multipath にはしません。
 
 - 選ぶ順は、peer のアドレスの小さい順、同じ peer なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH、MED は見ません。
-- 選んだ経路の next hop を kernel が受け付けなければ、次の経路を試します。次の経路を書き込めたときは warning を出します。選んだ経路の書き込みが、kernel が next hop を受け付けないこと以外の理由 (socket buffer の不足や timeout など) で失敗したときは、書き込んだ経路のまま書き直し待ちにもなり、unicast の kernel の経路だけを書き直す処理で選んだ経路をもう一度試します。kernel の経路が変わることを待っても、試し直す機会は来ないためです。失敗が続く間、warning は繰り返し出しません。
+- 選んだ経路の next hop を kernel が受け付けなければ、次の経路を試します。次の経路を書き込めたときは warning を出します。書き込んだ経路より優先する経路の書き込みが、kernel が next hop を受け付けないこと以外の理由 (socket buffer の不足や timeout など) で失敗したときは、書き込んだ経路のまま書き直し待ちにもなり、unicast の kernel の経路だけを書き直す処理だけが優先する経路をもう一度試します。kernel の経路が変わることを待っても、試し直す機会は来ないためです。試し直しが前回と同じ経路、同じ error で終わる間は warning を繰り返し出さず、その処理の error の行に最後の error を出します。
 - 使っている経路が withdraw されると、残りの経路へ切り替えます。kernel の経路を消すのは、最後の経路が withdraw されたときだけです。withdraw の後も、いちばん優先する経路を使ったままなら、kernel には書き込みません (書き直し待ちの prefix は書き直します)。
 - plugin が経路の 1 つを claim すると、同じ prefix のほかの peer の経路も applier には渡らず、kernel の経路は消えます。claim された経路が無くなると、残りの経路を書き込みます。
 

@@ -3,6 +3,7 @@ package apply
 import (
 	"errors"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"go.uber.org/zap"
@@ -184,51 +185,75 @@ func TestUnicastRefusedNextHopUsesOtherPeer(t *testing.T) {
 
 // A write over the preferred next hop that fails for another reason than a
 // gateway the kernel refuses (here a full socket buffer) leaves the prefix on
-// the next hop written and pending, so the unicast pass moves it back once the
-// write succeeds, though neither an UPDATE nor a change of the kernel's routes
-// comes. The passes that leave it as it was do not log it again.
-func TestUnicastTransientFailureReturnsToPreferred(t *testing.T) {
-	for name, fail := range map[string]func(a *Applier){
-		"on an UPDATE": func(a *Applier) { a.Apply(unicastFrom(fromA, sharedPrefix, hopA)) },
-		"on a rewrite after the kernel removed the route": func(a *Applier) {
+// the next hop written and pending, so the unicast pass tries the preferred one
+// again, though neither an UPDATE nor a change of the kernel's routes comes. A
+// pass that ends as the one before it did shows the cause in its summary line
+// and is not warned about again. Once the preferred write succeeds, the prefix
+// is back on it; once the kernel refuses that gateway instead, the prefix
+// stays where it is and waits for a change of the kernel's routes.
+func TestUnicastTransientFailureIsRetried(t *testing.T) {
+	triggers := map[string]func(t *testing.T, a *Applier){
+		"on an UPDATE": func(_ *testing.T, a *Applier) { a.Apply(unicastFrom(fromA, sharedPrefix, hopA)) },
+		"on a rewrite after the kernel removed the route": func(t *testing.T, a *Applier) {
 			if _, err := a.kernelRouteGone(sharedPrefix); err != nil {
 				t.Fatalf("kernelRouteGone = %v", err)
 			}
 		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			kf := newRefusingFib()
-			core, logs := observer.New(zapcore.WarnLevel)
-			a := newUnicastApplier(t, kf, false, zap.New(core))
-			requests := countRetryRequests(a)
-			a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
-			if name != "on an UPDATE" {
-				a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
-			}
-			kf.fail[hopA] = unix.ENOBUFS
-			fail(a)
-			wantGateway(t, kf, hopB)
-			if pending, _ := unicastState(a, sharedPrefix); !pending || requests.Load() != 1 {
-				t.Fatalf("pending %v, requests %d; want pending and 1 request", pending, requests.Load())
-			}
-			var tw *TrackedWriteError
-			if err := a.ReconcileUnicast(); !errors.As(err, &tw) || tw.Unicast != 1 {
-				t.Fatalf("ReconcileUnicast = %v with the preferred write still failing, want 1 unicast prefix", err)
-			}
-			wantGateway(t, kf, hopB)
-			const warn = "unicast route installed over a less preferred path"
-			if n := logs.FilterMessage(warn).Len(); n != 1 {
-				t.Errorf("%d warnings %q, want 1", n, warn)
-			}
-			delete(kf.fail, hopA)
-			if err := a.ReconcileUnicast(); err != nil {
-				t.Fatalf("ReconcileUnicast = %v", err)
-			}
-			wantGateway(t, kf, hopA)
-			if pending, _ := unicastState(a, sharedPrefix); pending {
-				t.Error("pending after the preferred next hop was written")
-			}
-		})
+	}
+	const warn = "unicast route installed over a less preferred path"
+	for name, trigger := range triggers {
+		for _, end := range []string{"written", "refused"} {
+			t.Run(name+", then "+end, func(t *testing.T) {
+				kf := newRefusingFib()
+				core, logs := observer.New(zapcore.InfoLevel)
+				a := newUnicastApplier(t, kf, false, zap.New(core))
+				requests := countRetryRequests(a)
+				a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+				if name != "on an UPDATE" {
+					a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+				}
+				kf.fail[hopA] = unix.ENOBUFS
+				trigger(t, a)
+				wantGateway(t, kf, hopB)
+				if pending, _ := unicastState(a, sharedPrefix); !pending || requests.Load() != 1 {
+					t.Fatalf("pending %v, requests %d; want pending and 1 request", pending, requests.Load())
+				}
+				var tw *TrackedWriteError
+				if err := a.ReconcileUnicast(); !errors.As(err, &tw) || tw.Unicast != 1 {
+					t.Fatalf("ReconcileUnicast = %v with the preferred write still failing, want 1 unicast prefix", err)
+				}
+				wantGateway(t, kf, hopB)
+				if n := logs.FilterMessage(warn).Len(); n != 1 {
+					t.Errorf("%d warnings %q, want 1", n, warn)
+				}
+				summary := logs.FilterMessage("write pending unicast routes").All()
+				if len(summary) != 1 || !strings.Contains(summary[0].ContextMap()["last_error"].(string), unix.ENOBUFS.Error()) {
+					t.Errorf("pass summary %v, want one line with the cause %v", summary, unix.ENOBUFS)
+				}
+				if n := logs.FilterMessage("pending unicast route installed").Len(); n != 0 {
+					t.Errorf("%d lines that the pending route was installed, want none while it waits", n)
+				}
+				delete(kf.fail, hopA)
+				want := hopA
+				if end == "refused" {
+					kf.refuse[hopA] = true
+					want = hopB
+				}
+				if err := a.ReconcileUnicast(); err != nil {
+					t.Fatalf("ReconcileUnicast = %v", err)
+				}
+				wantGateway(t, kf, want)
+				if pending, _ := unicastState(a, sharedPrefix); pending {
+					t.Error("pending after the pass ended the retry")
+				}
+				if end == "refused" {
+					w := logs.FilterMessage(warn).All()
+					if len(w) != 2 || w[1].ContextMap()["retry"] != false {
+						t.Errorf("warnings %v, want a second one without retry", w)
+					}
+				}
+			})
+		}
 	}
 }
 

@@ -96,7 +96,7 @@ func TestCleanupFIB(t *testing.T) {
 				held.installed[p] = unicastRoute{hop: netip.MustParseAddr("fd00:1::2")}
 			}
 			for _, p := range tc.pending {
-				held.pending[p] = struct{}{}
+				held.pending[p] = nil
 			}
 			err := (&Applier{fib: f, unicast: held}).CleanupFIB()
 			if tc.wantErr == nil {
