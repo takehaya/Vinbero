@@ -308,7 +308,7 @@ type SrPolicyCandidate struct {
 	Distinguisher uint32                 `protobuf:"varint,2,opt,name=distinguisher,proto3" json:"distinguisher,omitempty"`
 	Preference    uint32                 `protobuf:"varint,3,opt,name=preference,proto3" json:"preference,omitempty"`
 	Segments      []string               `protobuf:"bytes,4,rep,name=segments,proto3" json:"segments,omitempty"`
-	Active        bool                   `protobuf:"varint,5,opt,name=active,proto3" json:"active,omitempty"`                             // True for the currently selected best path.
+	Active        bool                   `protobuf:"varint,5,opt,name=active,proto3" json:"active,omitempty"`                             // True for the path whose transport is written in sr_policy_map.
 	SegmentMeta   []*SrPolicySegmentMeta `protobuf:"bytes,6,rep,name=segment_meta,json=segmentMeta,proto3" json:"segment_meta,omitempty"` // Optional per-segment SRv6 behavior & structure metadata.
 }
 

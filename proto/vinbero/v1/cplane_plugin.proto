@@ -487,6 +487,28 @@ message PluginInputConfig {
 message PluginInputContext {
   string name = 1;
   repeated string families = 2;
+  // What the context lets a MUP uplink in the plugin's composition name,
+  // as the input policy states it. The host refuses a whole composition
+  // that holds one uplink outside it, so a guest leaves such an uplink out
+  // instead. The host sends it, empty when the context delegates nothing,
+  // unless the envelope would pass the buffer limit with it. An older host
+  // leaves it out too; in either case the guest cannot tell.
+  PluginMupOutputScope mup_output = 3;
+}
+
+// PluginMupOutputScope is the part of an input context's grant that bounds
+// MUP uplink output. Like PluginGrants it is advisory: the host checks
+// every uplink against the same policy whatever the guest makes of it.
+message PluginMupOutputScope {
+  // The MUP route types (3=ST1, 4=ST2) whose built-in processing the
+  // context delegates. An uplink needs ST2 among them.
+  repeated uint32 delegate_mup_types = 1;
+  // The prefixes an uplink's GTP endpoint must fall in, masked.
+  repeated string endpoint_prefixes = 2;
+  // The TEID prefixes, as "value/bits" with value in decimal and masked to
+  // bits. An uplink's TEID prefix must be at least as long as one of them
+  // and agree with it on its bits.
+  repeated string teid_prefixes = 3;
 }
 
 // PluginGrants is what the registration granted, as the guest reads it

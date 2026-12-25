@@ -118,7 +118,7 @@ func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) error 
 			setting:    "headend_l2",
 			capacity:   entries.HeadendL2.Capacity,
 			multiplier: 1,
-			maps:       []string{"headend_l2_map", "headend_l2_ext_map", "bd_local_esi_map"},
+			maps:       []string{"headend_l2_map", "headend_l2_ext_map", "bd_local_esi_map", "bd_es_port_map"},
 		},
 		{
 			setting:    "fdb",

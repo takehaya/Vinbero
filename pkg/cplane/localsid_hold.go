@@ -18,6 +18,7 @@ type sidHoldOps interface {
 	SidAddressUsable(fn netip.Prefix, owner bpf.OwnerTag, id sidhold.Identity) error
 	SidHeldForInstall(prefix string, owner bpf.OwnerTag, id sidhold.Identity) (bool, error)
 	StampSidIdentity(prefix string, owner bpf.OwnerTag, id sidhold.Identity) (bool, error)
+	SidRowNames(prefix string, owner bpf.OwnerTag, id sidhold.Identity) (names, kept bool, err error)
 }
 
 // usableSIDAllocator and usableReservedSIDAllocator are the allocations that
@@ -153,20 +154,6 @@ func (l *LocalSIDSet) stampInventory() {
 	}
 }
 
-// ownHeldKey reports whether got's key is held for got's own identity.
-func (l *LocalSIDSet) ownHeldKey(owner bpf.OwnerTag, got AllocatedSID) bool {
-	h, ok := l.sids.(sidHoldOps)
-	if !ok {
-		return false
-	}
-	id, err := l.identityOf(owner, got.Name, got.decapVRF, got.generation)
-	if err != nil {
-		return false
-	}
-	own, err := h.SidHeldForInstall(got.dispatchPrefix(), owner, id)
-	return err == nil && own
-}
-
 // checkReinstall checks, before got's entry is removed to install want at
 // target, what the install will meet (R16p-4): the decap VRF must
 // resolve, a moved prefix must be available, and at the same prefix no
@@ -188,4 +175,90 @@ func (l *LocalSIDSet) checkReinstall(owner bpf.OwnerTag, want LocalSID, got Allo
 		return fmt.Errorf("local sid %s: %w", target, err)
 	}
 	return nil
+}
+
+// identityMoved reports whether got's prefix holds something other than got
+// under the identity got's record resolves to now: another owner's SID (an
+// operator's trigger_prefix, made while got's entry was gone), or got's own
+// entry or the held marker its removal left, under another identity -- the
+// decap VRF was deleted and made again under its name (another vrf_id), or
+// the identity was unknown (its VRF had no saved vrf_id, or an earlier
+// version installed it with no row and stamping could not name it). It is
+// false when that cannot be told: without identity rows, with a decap VRF
+// that does not resolve (the install refuses that), or with nothing at the
+// prefix.
+func (l *LocalSIDSet) identityMoved(owner bpf.OwnerTag, got AllocatedSID) (bool, error) {
+	if l.sids == nil {
+		return false, nil
+	}
+	prefix := got.dispatchPrefix()
+	ours, err := l.ownEntryOrHold(owner, prefix)
+	if err != nil || ours != entryOwn {
+		return ours == entryOther, err
+	}
+	h, ok := l.sids.(sidHoldOps)
+	if !ok {
+		return false, nil
+	}
+	id, err := l.identityOf(owner, got.Name, got.decapVRF, got.generation)
+	if err != nil {
+		return false, nil
+	}
+	names, kept, err := h.SidRowNames(prefix, owner, id)
+	if err != nil {
+		return false, fmt.Errorf("local sid %q: read the identity of %s: %w", got.Name, prefix, err)
+	}
+	return kept && !names, nil
+}
+
+// entryAt is what ownEntryOrHold found at a prefix.
+type entryAt int
+
+const (
+	entryNone  entryAt = iota // nothing, or an entry with no owner
+	entryOwn                  // the owner's live entry, or the held marker
+	entryOther                // another owner's live entry
+)
+
+// ownEntryOrHold tells what prefix holds for owner.
+func (l *LocalSIDSet) ownEntryOrHold(owner bpf.OwnerTag, prefix string) (entryAt, error) {
+	actual, owned, err := l.sids.GetSidFunctionOwner(prefix)
+	if err != nil {
+		return entryNone, err
+	}
+	if owned {
+		if actual == owner {
+			return entryOwn, nil
+		}
+		return entryOther, nil
+	}
+	entry, exists, err := l.exactSIDEntry(prefix)
+	if err != nil {
+		return entryNone, err
+	}
+	if exists && entry != nil && bpf.IsHeldSidEntry(*entry) {
+		return entryOwn, nil
+	}
+	return entryNone, nil
+}
+
+// identityKept reports whether the identity row at prefix names the install
+// of want by owner at generation, with want's decap VRF as it resolves now:
+// what is pinned there may be taken as want's. A decap VRF that does not
+// resolve keeps nothing, since nothing can be granted for it. Without
+// identity rows the pinned entry alone decides, as before them.
+func (l *LocalSIDSet) identityKept(owner bpf.OwnerTag, prefix string, want LocalSID, generation uint32) (bool, error) {
+	id, err := l.identityOf(owner, want.Name, want.DecapVRF, generation)
+	if err != nil {
+		return false, nil
+	}
+	h, ok := l.sids.(sidHoldOps)
+	if !ok {
+		return true, nil
+	}
+	names, kept, err := h.SidRowNames(prefix, owner, id)
+	if err != nil {
+		return false, fmt.Errorf("read the identity of %s: %w", prefix, err)
+	}
+	return names || !kept, nil
 }

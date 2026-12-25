@@ -45,7 +45,7 @@ func TestViewHoldsWhatTheHostDelivers(t *testing.T) {
 			input := inputConfig(`,"observe_only":false`)
 			input.MaxPaths = tc.maxPaths
 			r := &recorder{}
-			c, err := New(input, r, func(cplane.LogLevel, string) {})
+			c, err := New(input, testGrants, r, func(cplane.LogLevel, string) {})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -90,7 +90,7 @@ func TestDefaultWorkHoldsTheLargestView(t *testing.T) {
 			input.MaxPaths = cplane.MaxInputPaths
 			input.CallTimeoutMs = tc.timeout
 			r := &recorder{}
-			c, err := New(input, r, func(cplane.LogLevel, string) {})
+			c, err := New(input, testGrants, r, func(cplane.LogLevel, string) {})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -136,7 +136,7 @@ func TestCopiesOfAWidelyAdvertisedISD(t *testing.T) {
 			input := inputConfig(`,"observe_only":false`)
 			input.CallTimeoutMs = tc.timeout
 			r := &recorder{}
-			c, err := New(input, r, func(cplane.LogLevel, string) {})
+			c, err := New(input, testGrants, r, func(cplane.LogLevel, string) {})
 			if err != nil {
 				t.Fatal(err)
 			}

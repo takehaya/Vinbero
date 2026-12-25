@@ -53,7 +53,7 @@ func (l *LocalSIDSet) adoptPinned(owner bpf.OwnerTag, got AllocatedSID, want Loc
 	if !readable || !got.fromInventory || got.SID != sid || got.prefixLen != prefixLen || !got.sameDeclaration(want) {
 		return AllocatedSID{}, false, nil
 	}
-	auxIndex, ok, err := l.pinnedAsDeclared(reader, owner, got.dispatchPrefix(), want)
+	auxIndex, ok, err := l.pinnedAsDeclared(reader, owner, got.dispatchPrefix(), want, got.generation)
 	if err != nil {
 		return AllocatedSID{}, false, fmt.Errorf("local sid %q: read the entry an earlier run installed: %w", want.Name, err)
 	}
@@ -79,10 +79,13 @@ func (l *LocalSIDSet) adoptPinned(owner bpf.OwnerTag, got AllocatedSID, want Loc
 }
 
 // pinnedAsDeclared reports whether prefix holds, under owner, exactly the
-// dispatch entry and aux entry install would write for want, and returns
-// the aux index it carries. An ownerless entry is never adopted: only the
-// remove path knows how to recover one.
-func (l *LocalSIDSet) pinnedAsDeclared(reader pinnedAuxReader, owner bpf.OwnerTag, prefix string, want LocalSID) (uint32, bool, error) {
+// dispatch entry and aux entry install would write for want at generation,
+// and returns the aux index it carries. The entry's identity row must name
+// that install with want's decap VRF as it resolves now (identityKept): a
+// VRF deleted and made again under its name is another VRF, and a grant
+// would bind the entry to it. An ownerless entry is never adopted: only
+// the remove path knows how to recover one.
+func (l *LocalSIDSet) pinnedAsDeclared(reader pinnedAuxReader, owner bpf.OwnerTag, prefix string, want LocalSID, generation uint32) (uint32, bool, error) {
 	actual, owned, err := l.sids.GetSidFunctionOwner(prefix)
 	if err != nil {
 		return 0, false, err
@@ -101,6 +104,9 @@ func (l *LocalSIDSet) pinnedAsDeclared(reader pinnedAuxReader, owner bpf.OwnerTa
 	plain.AuxIndex = 0
 	if plain != (bpf.SidFunctionEntry{Action: uint8(want.Slot)}) {
 		return 0, false, nil
+	}
+	if kept, err := l.identityKept(owner, prefix, want, generation); err != nil || !kept {
+		return 0, false, err
 	}
 	auxIndex := uint32(entry.AuxIndex)
 	if len(want.AuxRaw) == 0 && want.DecapVRF == "" {

@@ -2156,7 +2156,7 @@ func (m *MapOperations) sidSnapshotLocked(prefix string, entry SidFunctionEntry)
 
 // ===== Stats Map Operations =====
 
-const StatsMax = 46
+const StatsMax = 49
 
 var StatsCounterName = [StatsMax]string{
 	"RX_PACKETS", "PASS", "DROP", "REDIRECT", "ABORTED",
@@ -2173,6 +2173,7 @@ var StatsCounterName = [StatsMax]string{
 	"DECAP_PROTO_DROP", "USID_DROP", "REPLACE_CSID_DROP", "GTP_DROP",
 	"SERVICE_PROXY_DROP", "L2_HAIRPIN_DROP",
 	"REDIRECT_TC_HANDED", "REDIRECT_TC_META_FAIL", "REDIRECT_TC_TX",
+	"ES_FLOOD_HANDED", "ES_FLOOD_META_FAIL", "ES_FLOOD_TC_TX",
 }
 
 type AggregatedStats struct {
@@ -2871,7 +2872,8 @@ func (m *MapOperations) DeleteSRPolicy(policyID uint32) error {
 }
 
 // HighestSRPolicyIDInUse returns the largest policy_id the persisted data
-// plane still refers to, or 0 when nothing does.
+// plane still refers to, or 0 when nothing does. With an error it returns
+// the largest id read before the failure.
 //
 // It exists for restart. sr_policy_map and the headend maps are pinned, so
 // after vinberod restarts the old entries keep forwarding while the control
@@ -2882,11 +2884,11 @@ func (m *MapOperations) DeleteSRPolicy(policyID uint32) error {
 // Seeding the allocator above this value keeps ids disjoint from whatever
 // survived.
 //
-// Both sources matter. The headend maps give the ids that are actually
-// referenced, which is the correctness requirement: reassigning one of them
-// mis-steers live traffic. sr_policy_map adds the ids that hold an
-// installed transport list, so a new policy does not overwrite a surviving
-// one that no entry happens to reference yet.
+// Both sources matter. The headend maps and the ECMP paths give the ids
+// that are actually referenced, which is the correctness requirement:
+// reassigning one of them mis-steers live traffic. sr_policy_map adds the
+// ids that hold an installed transport list, so a new policy does not
+// overwrite a surviving one that no entry happens to reference yet.
 func (m *MapOperations) HighestSRPolicyIDInUse() (uint32, error) {
 	var highest uint32
 	raise := func(id uint32) {
@@ -2902,33 +2904,48 @@ func (m *MapOperations) HighestSRPolicyIDInUse() (uint32, error) {
 		raise(policyID)
 	}
 	if err := iter.Err(); err != nil {
-		return 0, fmt.Errorf("iterate sr_policy_map: %w", err)
+		return highest, fmt.Errorf("iterate sr_policy_map: %w", err)
 	}
 
-	// Iterate the headend maps directly rather than through ListHeadendV*:
-	// this runs at startup against maps that may be large and pinned, and
-	// only one number is wanted, so materializing every entry into a
+	// Iterate the maps directly rather than through ListHeadendV*: this
+	// runs at startup against maps that may be large and pinned, and only
+	// one number is wanted, so materializing every entry into a
 	// string-keyed map would be pure waste. Every VRF's entries count.
-	var entry HeadendEntry
+	if err := m.eachSRPolicyRef(raise); err != nil {
+		return highest, err
+	}
+	return highest, nil
+}
 
+// eachSRPolicyRef calls f with the policy_id of every entry of headend_v4/v6_map
+// (every VRF) and ecmp_path_map, 0 included.
+func (m *MapOperations) eachSRPolicyRef(f func(uint32)) error {
+	var entry HeadendEntry
 	var k4 HeadendV4Key
-	iter = m.objs.HeadendV4Map.Iterate()
+	iter := m.objs.HeadendV4Map.Iterate()
 	for iter.Next(&k4, &entry) {
-		raise(entry.PolicyId)
+		f(entry.PolicyId)
 	}
 	if err := iter.Err(); err != nil {
-		return 0, fmt.Errorf("iterate headend v4 map: %w", err)
+		return fmt.Errorf("iterate headend v4 map: %w", err)
 	}
-
 	var k6 HeadendV6Key
 	iter = m.objs.HeadendV6Map.Iterate()
 	for iter.Next(&k6, &entry) {
-		raise(entry.PolicyId)
+		f(entry.PolicyId)
 	}
 	if err := iter.Err(); err != nil {
-		return 0, fmt.Errorf("iterate headend v6 map: %w", err)
+		return fmt.Errorf("iterate headend v6 map: %w", err)
 	}
-	return highest, nil
+	var pk EcmpPathKey
+	iter = m.objs.EcmpPathMap.Iterate()
+	for iter.Next(&pk, &entry) {
+		f(entry.PolicyId)
+	}
+	if err := iter.Err(); err != nil {
+		return fmt.Errorf("iterate ecmp path map: %w", err)
+	}
+	return nil
 }
 
 // ListSRPolicyIDs returns every policy_id currently stored in sr_policy_map.
@@ -2944,6 +2961,23 @@ func (m *MapOperations) ListSRPolicyIDs() ([]uint32, error) {
 		return nil, fmt.Errorf("iterate sr_policy_map: %w", err)
 	}
 	return ids, nil
+}
+
+// ReferencedSRPolicyIDs returns every non-zero policy_id a headend entry
+// refers to: the triggers of headend_v4/v6_map of every VRF and the ECMP
+// paths of ecmp_path_map, which the XDP program composes with sr_policy_map.
+// An sr_policy_map entry none of them names forwards nothing.
+func (m *MapOperations) ReferencedSRPolicyIDs() (map[uint32]struct{}, error) {
+	refs := make(map[uint32]struct{})
+	err := m.eachSRPolicyRef(func(id uint32) {
+		if id != 0 {
+			refs[id] = struct{}{}
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	return refs, nil
 }
 
 // GetSRPolicy returns the transport SID list installed for policyID, or
@@ -3310,8 +3344,8 @@ func (m *MapOperations) DeleteEcmpLive(groupID uint32) error {
 
 // CreateHeadendL2 adds a headend L2 entry to the map (keyed by port + VLAN).
 // esi is the 10-byte RFC 7432 ESI of this local AC; all-zero means
-// single-homing and skips the side-table write. The BD's local ESI is derived
-// from its ACs (see deriveBdLocalEsi).
+// single-homing and skips the side-table write. The BD's local ESI and port
+// table are derived from its ACs (see deriveBdLocalEsi).
 func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *HeadendEntry, esi [ESILen]byte) error {
 	defer m.encapWrote(headendDst(entry)...)
 	key := buildHeadendL2Key(ifindex, vlanID)
@@ -3338,11 +3372,25 @@ func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *He
 	} else if err := deleteMapKey(m.objs.HeadendL2ExtMap, key); err != nil {
 		errs = append(errs, fmt.Errorf("failed to delete headend L2 ESI ext: %w", err))
 	}
-	// A plain AC that was already plain cannot change the BD's ESI.
-	if esi != zero || hadESI {
+	// A plain AC that was already plain changes nothing in a BD without a
+	// port on a segment; in one with such a port it can make the BD's
+	// ports mixed, or no longer.
+	if esi != zero || hadESI || m.anyBdLocalEsi(touched) {
 		errs = append(errs, m.settleBdLocalEsi(touched...))
 	}
 	return errors.Join(errs...)
+}
+
+// anyBdLocalEsi reports whether one of bds has a port on a segment (an entry
+// in bd_local_esi_map), or cannot tell.
+func (m *MapOperations) anyBdLocalEsi(bds []uint16) bool {
+	for _, bd := range bds {
+		var v BpfBdLocalEsiVal
+		if err := m.objs.BdLocalEsiMap.Lookup(uint32(bd), &v); !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return true
+		}
+	}
+	return false
 }
 
 // DeleteHeadendL2 removes a headend L2 entry from the map. The BD's local ESI
@@ -3402,47 +3450,6 @@ func (m *MapOperations) settleBdLocalEsi(bds ...uint16) error {
 		delete(m.bdLocalEsiPending, bd)
 	}
 	return errors.Join(errs...)
-}
-
-// deriveBdLocalEsi sets bd_local_esi_map[bd] to the ESI of the BD's AC on a
-// segment with the lowest key, or removes it when none is on a segment. It is
-// the one rule for every change, so a plain AC created or removed never
-// flips the result. The caller holds headendL2Lifecycle.
-func (m *MapOperations) deriveBdLocalEsi(bd uint16) error {
-	var (
-		key    HeadendL2Key
-		entry  HeadendEntry
-		first  HeadendL2Key
-		chosen bool
-		esi    [ESILen]byte
-	)
-	iter := m.objs.HeadendL2Map.Iterate()
-	for iter.Next(&key, &entry) {
-		if entry.BdId != bd {
-			continue
-		}
-		var ext BpfHeadendL2ExtVal
-		if err := m.objs.HeadendL2ExtMap.Lookup(&key, &ext); err != nil {
-			if errors.Is(err, ebpf.ErrKeyNotExist) {
-				continue
-			}
-			return fmt.Errorf("read headend_l2 ESI ext for bd %d: %w", bd, err)
-		}
-		if !chosen || key.Ifindex < first.Ifindex || (key.Ifindex == first.Ifindex && key.VlanId < first.VlanId) {
-			chosen, first, esi = true, key, ext.Esi
-		}
-	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("scan headend_l2 for bd %d: %w", bd, err)
-	}
-	bdKey := uint32(bd)
-	if !chosen {
-		return deleteMapKey(m.objs.BdLocalEsiMap, &bdKey)
-	}
-	if err := m.objs.BdLocalEsiMap.Put(&bdKey, &BpfBdLocalEsiVal{Esi: esi}); err != nil {
-		return fmt.Errorf("failed to put bd_local_esi entry: %w", err)
-	}
-	return nil
 }
 
 // HasHeadendL2 reports whether headend_l2_map holds any entry for ifindex,
@@ -4728,6 +4735,14 @@ func (m *MapOperations) GetSharedReadOnlyMaps() map[string]*ebpf.Map {
 		// BPF_F_RDONLY_PROG, so the kernel refuses a plugin write structurally,
 		// not only the validator.
 		"plugin_endt_vrf_map": m.objs.PluginEndtVrfMap,
+		// Written only by the control plane (SR Policy applier and RPC); a
+		// headend reads the transport SIDs of a headend_entry's policy_id
+		// here, and a miss means "bare service SID", so a plugin must see
+		// the live map, not an empty copy. Its definition in the data plane
+		// has no BPF_F_RDONLY_PROG yet, so only the validator stops a plugin
+		// write: it refuses every write it finds to an integrity map, but it
+		// cannot follow every pointer (plugin-sdk.md, "known gap").
+		"sr_policy_map": m.objs.SrPolicyMap,
 	}
 }
 
@@ -4792,6 +4807,7 @@ func SharedReadOnlyMapNames() []string {
 		"ecmp_live_map",
 		"service_ingress_map",
 		"plugin_endt_vrf_map",
+		"sr_policy_map",
 	}
 }
 

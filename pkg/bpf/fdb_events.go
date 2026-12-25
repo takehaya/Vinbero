@@ -11,11 +11,12 @@ import (
 
 // FDB event kinds, matching FDB_EVENT_* in src/l2vpn/bum_xdp.h.
 // FdbEventRemoteHeld is a frame from a local port whose source MAC has a
-// remote or static entry the XDP learner may not replace (a host that moved
-// here from another PE). The FDB watcher has the route applier give up the
-// entry it holds (MAC Mobility) and writes the local one. The data plane
-// does not send it yet; until it does, an xdp-mode bridge domain learns such
-// a MAC only once the remote entry is gone.
+// remote entry the XDP learner may not replace (a host that moved here from
+// another PE). The FDB watcher writes the local entry over one learned from
+// the core, and has the route applier give up a route's entry (MAC
+// Mobility) first. The data plane sends it at most once a second per MAC
+// (fdb_held_event_map) and 64 times a second per CPU, and for an entry
+// learned from the core only on a port on no segment.
 const (
 	FdbEventAdd        uint8 = 1
 	FdbEventMove       uint8 = 2

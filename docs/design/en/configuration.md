@@ -213,7 +213,7 @@ The number of seconds a deleted SID's address is held for the owner that install
 
 When you set a value other than `0`, the allocations that avoid held addresses are those done by BGP, EVPN, `vinbero sid create --locator-ref`, and plugins allocating SIDs from a locator. Instead of using an address held for another owner, they allocate the next function value. A request that names a function value is rejected with a message saying that the address is held.
 
-The owner of a plugin's SID is determined by the plugin name, the SID name and the decap target VRF; the plugin module is not part of the owner. A plugin registered again under the same name therefore gets back the addresses held for the previous plugin, even if its module has changed.
+The owner of a plugin's SID is determined by the plugin name, the SID name and the decap target VRF; the plugin module is not part of the owner. A plugin registered again under the same name therefore gets back the addresses held for the previous plugin, even if its module has changed. The decap target VRF is a VRF object: a VRF deleted and made again under the same name is another owner, so a plugin SID that decapped into the old one is not taken back, and the plugin's declaration gets a new address.
 
 | Type | Default | Range |
 |---|---|---|

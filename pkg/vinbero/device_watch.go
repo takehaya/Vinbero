@@ -146,6 +146,8 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 			a := u.Attrs()
 			v.l2.follow(LinkID{Name: a.Name, Ifindex: uint32(a.Index), MAC: a.HardwareAddr})
 		}
+		// A feature change (ethtool -K) also comes as RTM_NEWLINK.
+		v.recheckRxVlan(u.Attrs().Name, u.Attrs().Index)
 		return
 	}
 	// The deletion is confirmed with a lookup before the
@@ -214,6 +216,7 @@ func (v *Vinbero) sweepLinks(h linkLookup) {
 	v.pruneDevices(present)
 	v.pruneHeadendL2(h, present)
 	v.sweepBumCopyDev(h)
+	v.recheckAllRxVlan()
 }
 
 // linkDeleted forgets the attachment on a deleted interface. An attachment

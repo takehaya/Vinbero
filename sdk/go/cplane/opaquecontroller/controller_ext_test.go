@@ -2,7 +2,9 @@ package opaquecontroller_test
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,11 +21,15 @@ import (
 type recordingHost struct {
 	features uint64
 	decls    []declaration
+	// fail is how many more commits of each kind the host refuses, as it
+	// does a set naming a VRF with no BGP binding yet.
+	fail map[cplane.Kind]int
 }
 
 type declaration struct {
-	kind cplane.Kind
-	data []byte
+	kind    cplane.Kind
+	data    []byte
+	refused bool
 }
 
 func (h *recordingHost) Begin(kind cplane.Kind) uint64 {
@@ -35,9 +41,17 @@ func (h *recordingHost) Put(id uint64, data []byte) cplane.Status {
 	h.decls[id-1].data = append(h.decls[id-1].data, data...)
 	return cplane.StatusOK
 }
-func (*recordingHost) Commit(uint64) cplane.Status { return cplane.StatusOK }
-func (*recordingHost) Abort(uint64)                {}
-func (h *recordingHost) Features() uint64          { return h.features }
+func (h *recordingHost) Commit(id uint64) cplane.Status {
+	kind := h.decls[id-1].kind
+	if h.fail[kind] > 0 {
+		h.fail[kind]--
+		h.decls[id-1].refused = true
+		return cplane.StatusInvalid
+	}
+	return cplane.StatusOK
+}
+func (*recordingHost) Abort(uint64)       {}
+func (h *recordingHost) Features() uint64 { return h.features }
 
 // declared decodes every declaration of kind, in order, as the daemon would.
 func (h *recordingHost) declared(t *testing.T, kind cplane.Kind) []*v1.PluginApplyChunk {
@@ -130,8 +144,10 @@ func TestNewDeclaresParameterizedLocalSID(t *testing.T) {
 			newController(t, tc.config, tc.grants, host)
 			decls := host.declared(t, cplane.LocalSIDs)
 			if tc.want == nil {
-				if len(host.decls) != 0 {
-					t.Fatalf("New declared %d sets, want none", len(host.decls))
+				for _, d := range decls {
+					if len(d.LocalSids) != 0 {
+						t.Fatalf("New declared local SIDs %v, want none", d.LocalSids)
+					}
 				}
 				return
 			}
@@ -143,6 +159,74 @@ func TestNewDeclaresParameterizedLocalSID(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A kind the registration grants but the configuration leaves unused is
+// declared empty, advertisements first, so re-registering under the same name
+// with fewer sessions withdraws what the earlier instance declared.
+func TestNewClearsUnusedKinds(t *testing.T) {
+	headendOnly := withGrants(senderGrants, func(g *cplane.Grants) { g.Capabilities = []string{cplane.CapabilityHeadend} })
+	tests := []struct {
+		name   string
+		config string
+		grants cplane.Grants
+		want   []cplane.Kind
+	}{
+		{"no sessions", `{"locator":"main","endpoint_slot":40}`, senderGrants, []cplane.Kind{cplane.Advertise, cplane.LocalSIDs}},
+		{"no locator to allocate from", `{"endpoint_slot":40,"sessions":[{"prefix":"10.0.0.0/8"}]}`,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Locators = []string{"main", "backup"} }),
+			[]cplane.Kind{cplane.Advertise, cplane.LocalSIDs}},
+		{"local_sid not granted", senderConfig,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Capabilities = []string{cplane.CapabilityAdvertise} }),
+			[]cplane.Kind{cplane.Advertise}},
+		{"advertise not granted", `{"locator":"main","endpoint_slot":40}`,
+			withGrants(senderGrants, func(g *cplane.Grants) { g.Capabilities = []string{cplane.CapabilityLocalSID} }),
+			[]cplane.Kind{cplane.LocalSIDs}},
+		{"neither granted", `{}`, headendOnly, nil},
+		{"sessions to originate", senderConfig, senderGrants, []cplane.Kind{cplane.LocalSIDs}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &recordingHost{features: allFeatures}
+			newController(t, tc.config, tc.grants, host)
+			var kinds []cplane.Kind
+			for _, d := range host.decls {
+				kinds = append(kinds, d.kind)
+			}
+			if !slices.Equal(kinds, tc.want) {
+				t.Fatalf("New declared kinds %v, want %v", kinds, tc.want)
+			}
+			for _, chunk := range host.declared(t, cplane.Advertise) {
+				if len(chunk.AdvertisedRoutes) != 0 {
+					t.Errorf("advertised %v, want an empty set", chunk.AdvertisedRoutes)
+				}
+			}
+		})
+	}
+}
+
+// A host that refuses to open a kind the plugin does not hold has nothing of
+// that kind to clear, so the refusal does not fail the configuration.
+func TestNewClearingRefusedIsNotAnError(t *testing.T) {
+	host := &refusingHost{recordingHost: recordingHost{features: allFeatures}}
+	c, err := opaquecontroller.New([]byte(`{}`), cplane.Grants{OpaqueFamilies: []string{"slice_session_v4"}}, &cplane.Client{Host: host}, nil)
+	if err != nil || c == nil {
+		t.Fatalf("New = (%v, %v), want a controller", c, err)
+	}
+	if host.begins != 2 {
+		t.Fatalf("New opened %d declarations, want the advertisement and local SID clears", host.begins)
+	}
+}
+
+// refusingHost refuses to open every declaration.
+type refusingHost struct {
+	recordingHost
+	begins int
+}
+
+func (h *refusingHost) Begin(cplane.Kind) uint64 {
+	h.begins++
+	return 0
 }
 
 func withGrants(g cplane.Grants, f func(*cplane.Grants)) cplane.Grants {
@@ -247,7 +331,7 @@ func TestAdvertiseFollowsLocalSID(t *testing.T) {
 }
 
 func TestAdvertiseDefaultsAndGating(t *testing.T) {
-	sessions := `"sessions":[{"prefix":"10.9.0.0/16","qfi":1,"session_arg":2}]`
+	sessions := `"locator":"main","endpoint_slot":40,"sessions":[{"prefix":"10.9.0.0/16","qfi":1,"session_arg":2}]`
 	tests := []struct {
 		name       string
 		config     string
@@ -298,8 +382,9 @@ func TestAdvertiseDefaultsAndGating(t *testing.T) {
 }
 
 var receiverGrants = cplane.Grants{
-	Capabilities:   []string{cplane.CapabilityHeadend},
-	OpaqueFamilies: []string{"slice_session_v4"},
+	Capabilities:    []string{cplane.CapabilityHeadend},
+	OpaqueFamilies:  []string{"slice_session_v4"},
+	HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.200.0.0/16")},
 }
 
 const receiverConfig = `{"behavior":65360,"receive_prefixes":["10.200.0.0/16"],"receive_vrf":"vpn-b","headend_src_addr":"2001:db8::10"}`
@@ -537,8 +622,8 @@ func TestHeadendGating(t *testing.T) {
 		c, _ := newController(t, receiverConfig,
 			withGrants(receiverGrants, func(g *cplane.Grants) { g.Capabilities = []string{cplane.CapabilityAdvertise} }), host)
 		c.Update([]cplane.Event{route(t), replayEvent(cplane.EventEndOfReplay)})
-		if len(host.decls) != 0 {
-			t.Fatalf("declared %d sets without the headend capability", len(host.decls))
+		if sets := headendSets(t, host); len(sets) != 0 {
+			t.Fatalf("declared %d headend sets without the headend capability", len(sets))
 		}
 	})
 	t.Run("no IPv4 receive scope", func(t *testing.T) {
@@ -546,8 +631,18 @@ func TestHeadendGating(t *testing.T) {
 		c, _ := newController(t, `{"behavior":65360}`,
 			withGrants(receiverGrants, func(g *cplane.Grants) { g.HeadendPrefixes = []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")} }), host)
 		c.Update([]cplane.Event{route(t), replayEvent(cplane.EventEndOfReplay)})
-		if len(host.decls) != 0 {
-			t.Fatalf("declared %d sets with no IPv4 prefix to receive", len(host.decls))
+		if sets := headendSets(t, host); len(sets) != 1 || len(sets[0]) != 0 {
+			t.Fatalf("headend sets %v with no IPv4 prefix to receive, want one empty set", sets)
+		}
+	})
+	t.Run("no receive prefix inside the grants", func(t *testing.T) {
+		// Re-registered with receive prefixes the grants do not hold: the
+		// earlier instance's headends are removed with an empty set.
+		host := &recordingHost{features: allFeatures}
+		c, _ := newController(t, `{"behavior":65360,"receive_prefixes":["10.9.0.0/16"]}`, receiverGrants, host)
+		c.Update([]cplane.Event{route(t), replayEvent(cplane.EventEndOfReplay)})
+		if sets := headendSets(t, host); len(sets) != 1 || len(sets[0]) != 0 {
+			t.Fatalf("headend sets %v, want one empty set", sets)
 		}
 	})
 	t.Run("end of a non-BGP replay", func(t *testing.T) {
@@ -602,5 +697,240 @@ func TestNilLogFunction(t *testing.T) {
 	})
 	if len(host.decls) != 0 {
 		t.Fatalf("declared %d sets into the global VRF", len(host.decls))
+	}
+}
+
+// count is how many declarations of kind were sent and how many of them the
+// host applied.
+func (h *recordingHost) count(kind cplane.Kind) (sent, applied int) {
+	for _, d := range h.decls {
+		if d.kind == kind {
+			sent++
+			if !d.refused {
+				applied++
+			}
+		}
+	}
+	return sent, applied
+}
+
+// A refused advertisement stays owed: Tick declares it again, saying the
+// failure once at warning level, until the host applies it, and then stops.
+func TestAdvertiseRetriedUntilApplied(t *testing.T) {
+	host := &recordingHost{features: allFeatures, fail: map[cplane.Kind]int{cplane.Advertise: 2}}
+	c, logs := newController(t, senderConfig, senderGrants, host)
+	c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00:1:1:40::")})
+	if sent, applied := host.count(cplane.Advertise); sent != 1 || applied != 0 {
+		t.Fatalf("advertisements sent %d, applied %d, want one refused", sent, applied)
+	}
+	c.Tick(1)
+	c.Tick(2)
+	if sent, applied := host.count(cplane.Advertise); sent != 3 || applied != 1 {
+		t.Fatalf("after two ticks, advertisements sent %d, applied %d, want 3 and 1", sent, applied)
+	}
+	c.Tick(3)
+	c.Update(nil)
+	if sent, _ := host.count(cplane.Advertise); sent != 3 {
+		t.Fatalf("declared the applied advertisement again (%d sets)", sent)
+	}
+	if adv := host.declared(t, cplane.Advertise); len(adv[2].AdvertisedRoutes) != 2 {
+		t.Fatalf("retried advertisement %v, want both sessions", adv[2].AdvertisedRoutes)
+	}
+	var warns, debugs int
+	for _, line := range logs.lines {
+		if strings.HasPrefix(line.msg, "opaquecontroller advertise: ") {
+			switch line.level {
+			case cplane.LogWarn:
+				warns++
+			case cplane.LogDebug:
+				debugs++
+			}
+		}
+	}
+	if warns != 1 || debugs != 1 {
+		t.Errorf("logged %d warnings and %d debug lines for two failures, want one of each: %v", warns, debugs, logs.lines)
+	}
+}
+
+// A refused headend set is declared again at the next Tick, but not while a
+// new BGP replay is still running.
+func TestHeadendRetriedUntilApplied(t *testing.T) {
+	host := &recordingHost{features: allFeatures, fail: map[cplane.Kind]int{cplane.HeadendV4: 1}}
+	c, _ := newController(t, receiverConfig, receiverGrants, host)
+	route := routeEvent(sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg))
+	c.Update([]cplane.Event{route, replayEvent(cplane.EventEndOfReplay)})
+	if sent, applied := host.count(cplane.HeadendV4); sent != 1 || applied != 0 {
+		t.Fatalf("headend sets sent %d, applied %d, want one refused", sent, applied)
+	}
+	c.Tick(1)
+	sets := headendSets(t, host)
+	if sent, applied := host.count(cplane.HeadendV4); sent != 2 || applied != 1 ||
+		!protoSliceEqual(sets[1], []*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1:0:1::")}) {
+		t.Fatalf("after a tick, headend sets sent %d, applied %d (%v), want the entry applied", sent, applied, sets)
+	}
+	c.Tick(2)
+	if sent, _ := host.count(cplane.HeadendV4); sent != 2 {
+		t.Fatalf("declared the applied headend set again (%d sets)", sent)
+	}
+
+	host.fail[cplane.HeadendV4] = 1
+	c.Update([]cplane.Event{routeEvent(sessionRoute(t, "10.200.2.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg))})
+	c.Update([]cplane.Event{replayEvent(cplane.EventStartOfReplay), route})
+	c.Tick(3)
+	if sent, applied := host.count(cplane.HeadendV4); sent != 3 || applied != 1 {
+		t.Fatalf("during a replay, headend sets sent %d, applied %d, want the refused one only", sent, applied)
+	}
+	c.Update([]cplane.Event{replayEvent(cplane.EventEndOfReplay)})
+	if sent, applied := host.count(cplane.HeadendV4); sent != 4 || applied != 2 {
+		t.Fatalf("at the replay end, headend sets sent %d, applied %d, want 4 and 2", sent, applied)
+	}
+}
+
+// The local SID is declared again at each Tick until its allocation event
+// arrives, so an allocation refused after configure, or an event the host
+// could not queue, is repeated.
+func TestLocalSIDRedeclaredUntilAllocated(t *testing.T) {
+	host := &recordingHost{features: allFeatures}
+	c, logs := newController(t, senderConfig, senderGrants, host)
+	if sent, _ := host.count(cplane.LocalSIDs); sent != 1 {
+		t.Fatalf("New declared %d local SID sets, want 1", sent)
+	}
+	host.fail = map[cplane.Kind]int{cplane.LocalSIDs: 1}
+	c.Tick(1)
+	c.Tick(2)
+	if sent, applied := host.count(cplane.LocalSIDs); sent != 3 || applied != 2 {
+		t.Fatalf("local SID sets sent %d, applied %d, want 3 and 2", sent, applied)
+	}
+	if !logs.has(cplane.LogWarn, "opaquecontroller local sid: ") {
+		t.Errorf("logs %v, want the local SID warning", logs.lines)
+	}
+	c.Update([]cplane.Event{localSIDEvent("another-plugin-sid", "fd00:1:1:99::")})
+	c.Tick(3)
+	if sent, _ := host.count(cplane.LocalSIDs); sent != 4 {
+		t.Fatalf("another SID's event stopped the redeclaration (%d sets)", sent)
+	}
+	c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00:1:1:40::")})
+	c.Tick(4)
+	if sent, _ := host.count(cplane.LocalSIDs); sent != 4 {
+		t.Fatalf("declared the local SID again after its event (%d sets)", sent)
+	}
+	for _, d := range host.declared(t, cplane.LocalSIDs) {
+		if !protoSliceEqual(d.LocalSids, []*v1.PluginLocalSid{{Name: "slice-session", Locator: "main", Slot: 40, ArgumentLen: 32}}) {
+			t.Errorf("declared local SIDs %v, want the configured one", d.LocalSids)
+		}
+	}
+}
+
+// Configured receive prefixes are clipped to the granted headend prefixes:
+// the host refuses a whole headend set when one entry falls outside them, so
+// one session outside them would otherwise stop every headend update.
+func TestReceivePrefixesClippedToGrantedScope(t *testing.T) {
+	tests := []struct {
+		name    string
+		receive string
+		want    []*v1.PluginHeadendEntry
+		wantLog string
+	}{
+		{"wider than the grant", `["10.0.0.0/8"]`,
+			[]*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1:0:1::")},
+			"opaquecontroller: receive prefixes outside the granted headend prefixes: 10.0.0.0/8 narrowed to 1 granted prefixes"},
+		{"partly outside the grant", `["10.200.1.0/24","10.9.0.0/16"]`,
+			[]*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1:0:1::")},
+			"opaquecontroller: receive prefixes outside the granted headend prefixes: 10.9.0.0/16 dropped"},
+		{"inside the grant", `["10.200.0.0/16"]`,
+			[]*v1.PluginHeadendEntry{entry("10.200.1.0/24", "fd00:1:1:1:0:1::")}, ""},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			host := &recordingHost{features: allFeatures}
+			c, logs := newController(t, `{"behavior":65360,"receive_vrf":"vpn-b","headend_src_addr":"2001:db8::10","receive_prefixes":`+tc.receive+`}`,
+				receiverGrants, host)
+			c.Update([]cplane.Event{
+				routeEvent(sessionRoute(t, "10.200.1.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)),
+				routeEvent(sessionRoute(t, "10.9.0.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)),
+				replayEvent(cplane.EventEndOfReplay),
+			})
+			sets := headendSets(t, host)
+			if len(sets) != 1 || !protoSliceEqual(sets[0], tc.want) {
+				t.Fatalf("headend sets %v, want one set %v", sets, tc.want)
+			}
+			if tc.wantLog == "" && len(logs.lines) != 0 {
+				t.Errorf("unexpected logs: %v", logs.lines)
+			}
+			if tc.wantLog != "" && !logs.has(cplane.LogWarn, tc.wantLog) {
+				t.Errorf("logs %v, want a warning %q", logs.lines, tc.wantLog)
+			}
+		})
+	}
+}
+
+// A declaration the host refuses to open is for a kind the registration does
+// not grant, which no retry changes, so Tick does not repeat it.
+func TestRefusedBeginIsNotRetried(t *testing.T) {
+	host := &kindRefusingHost{recordingHost: recordingHost{features: allFeatures}, refuse: map[cplane.Kind]bool{}}
+	grants := withGrants(senderGrants, func(g *cplane.Grants) {
+		g.Capabilities = nil // unknown: every kind is tried
+		g.HeadendPrefixes = []netip.Prefix{netip.MustParsePrefix("10.200.0.0/16")}
+	})
+	config := `{"behavior":65360,"locator":"main","vrf":"vpn-a","endpoint_slot":40,"argument_len":32,
+		"sessions":[{"prefix":"10.200.1.0/24","qfi":5,"session_arg":1}],"receive_vrf":"vpn-b"}`
+	c := mustNew(t, config, grants, host)
+	host.refuse = map[cplane.Kind]bool{cplane.Advertise: true, cplane.HeadendV4: true, cplane.LocalSIDs: true}
+	c.Tick(1)
+	c.Update([]cplane.Event{
+		localSIDEvent("slice-session", "fd00:1:1:40::"),
+		routeEvent(sessionRoute(t, "10.200.2.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)),
+		replayEvent(cplane.EventEndOfReplay),
+	})
+	refusedOnce := host.refusals
+	c.Tick(2)
+	c.Tick(3)
+	c.Update(nil)
+	if host.refusals != refusedOnce {
+		t.Fatalf("opened %d more refused declarations after the first refusal of each kind", host.refusals-refusedOnce)
+	}
+	if refusedOnce != 3 {
+		t.Fatalf("refused %d declarations, want one of each kind", refusedOnce)
+	}
+}
+
+func mustNew(t *testing.T, config string, grants cplane.Grants, host cplane.Host) *opaquecontroller.Controller {
+	t.Helper()
+	c, err := opaquecontroller.New([]byte(config), grants, &cplane.Client{Host: host}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// kindRefusingHost refuses to open declarations of the kinds in refuse.
+type kindRefusingHost struct {
+	recordingHost
+	refuse   map[cplane.Kind]bool
+	refusals int
+}
+
+func (h *kindRefusingHost) Begin(kind cplane.Kind) uint64 {
+	if h.refuse[kind] {
+		h.refusals++
+		return 0
+	}
+	return h.recordingHost.Begin(kind)
+}
+
+// The clipping warning names a few prefixes and counts the rest: the host
+// refuses a log line longer than 4096 bytes, which would hide it.
+func TestClippingWarningStaysShort(t *testing.T) {
+	var receive []string
+	for i := range 300 {
+		receive = append(receive, fmt.Sprintf(`"10.%d.%d.0/24"`, 1+i/256, i%256))
+	}
+	host := &recordingHost{features: allFeatures}
+	_, logs := newController(t, `{"receive_prefixes":[`+strings.Join(receive, ",")+`]}`, receiverGrants, host)
+	want := "opaquecontroller: receive prefixes outside the granted headend prefixes: " +
+		"10.1.0.0/24 dropped, 10.1.1.0/24 dropped, 10.1.2.0/24 dropped, 10.1.3.0/24 dropped, " +
+		"10.1.4.0/24 dropped, 10.1.5.0/24 dropped, 10.1.6.0/24 dropped, 10.1.7.0/24 dropped and 292 more"
+	if len(logs.lines) != 1 || logs.lines[0].msg != want {
+		t.Fatalf("logs %v, want %q", logs.lines, want)
 	}
 }

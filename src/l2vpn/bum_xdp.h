@@ -131,6 +131,11 @@ struct {
 // events as the input of EVPN RT2 auto-advertise.
 #define FDB_EVENT_ADD  1
 #define FDB_EVENT_MOVE 2
+// A frame from a local port whose source MAC has a remote entry the learner
+// may not replace: a route's, or one learned from the core. The host may
+// have moved here (RFC 7432 section 15): the control plane decides whether
+// the MAC becomes local (pkg/netlinkwatch).
+#define FDB_EVENT_REMOTE_HELD 3
 
 struct fdb_event {
     __u16 bd_id;
@@ -146,6 +151,38 @@ struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 256 * 1024);
 } fdb_event_rb SEC(".maps");
+
+// When FDB_EVENT_REMOTE_HELD was last sent for a MAC of a BD: every frame
+// of a host that moved here meets its entry, and one event per
+// FDB_HELD_EVENT_INTERVAL_NS is enough for the control plane, which takes
+// the MAC over or lets the entry stand. An evicted MAC is reported again
+// with its next frame.
+#define FDB_HELD_EVENT_INTERVAL_NS 1000000000ULL
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, struct fdb_key);
+    __type(value, __u64);     // bpf_ktime_get_ns of the last event
+    __uint(max_entries, 4096);
+} fdb_held_event_map SEC(".maps");
+
+// Held reports a CPU sends per FDB_HELD_EVENT_INTERVAL_NS at most: with more
+// held MACs than fdb_held_event_map holds, each would be new with every
+// frame. The ones left out are reported with a later frame.
+#define FDB_HELD_EVENTS_PER_CPU 64
+
+struct fdb_held_budget {
+    __u64 start;              // bpf_ktime_get_ns of the interval's start
+    __u32 sent;
+    __u32 _pad;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct fdb_held_budget);
+} fdb_held_budget_map SEC(".maps");
 
 // ===== Per-frame replication plan =====
 //

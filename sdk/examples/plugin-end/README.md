@@ -8,14 +8,18 @@ packet goes to the kernel.
 
 It exists to compare a plugin slot with the built-in program on the same
 work: `pkg/bpf/plugin_slot_bench_test.go` checks that its output matches
-the built-in End byte for byte and times both.
+the built-in End byte for byte when the FIB does not resolve, and times
+both. `pkg/bpf/plugin_slot_forward_test.go` checks the packet it hands the
+kernel when the FIB does resolve.
 
 Where it differs from the built-in End:
 
 - No flavors. A SID with PSP, USP or USD is dropped.
 - No redirect. A plugin cannot call `bpf_redirect`, so when the FIB resolves
   the next segment the packet goes to the kernel, which forwards it. The
-  built-in redirects it from XDP.
+  built-in redirects it from XDP with the next hop's MAC addresses. The
+  plugin leaves the frame's own, because the kernel drops a frame
+  addressed to another host.
 - No re-dispatch. The built-in runs the next segment's behavior when that
   segment is another SID of the node; the plugin looks it up in the FIB.
 - The packet is rewritten in a subprogram (`plugin_end_process`). The plugin

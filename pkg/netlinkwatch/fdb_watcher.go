@@ -350,9 +350,10 @@ func (w *FDBWatcher) learnLocal(bdID uint16, mac net.HardwareAddr, oif uint32, c
 }
 
 // StartXDPEvents delivers XDP-learned local MACs to the MAC sinks as adds.
-// The data plane already wrote the fdb_map entry, so nothing is synced
-// here; aging withdraws them through the usual ageAndWithdraw path. The
-// source is closed on Stop.
+// For an add or a move the data plane already wrote the fdb_map entry, so
+// nothing is synced; for FdbEventRemoteHeld the local entry is written here
+// once the remote one gives way. Aging withdraws them through the usual
+// ageAndWithdraw path. The source is closed on Stop.
 func (w *FDBWatcher) StartXDPEvents(src FdbEventSource) {
 	w.wg.Go(func() {
 		<-w.done
