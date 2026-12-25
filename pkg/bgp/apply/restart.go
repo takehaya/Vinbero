@@ -514,6 +514,16 @@ func (a *Applier) triggerStillOursLocked(dk vpnDestKey) bool {
 	return ok && owner == bpf.OwnerBGPVPN(a.localASN, "")
 }
 
+// hasRetainedTriggerLocked reports whether the earlier run's trigger at dk is
+// still recorded. Callers hold vpnMu.
+func (a *Applier) hasRetainedTriggerLocked(dk vpnDestKey) bool {
+	if a.retained == nil {
+		return false
+	}
+	_, ok := a.retained.triggers[vpnDestKey{vrf: dk.vrf, family: dk.family, prefix: canonicalPrefix(dk.prefix)}]
+	return ok
+}
+
 // retainedTriggerUnaskedLocked reports whether the earlier run's trigger at dk
 // is still recorded and no failed removal of it has counted as room that may
 // be freed yet. Callers hold vpnMu.

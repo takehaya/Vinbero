@@ -162,3 +162,31 @@ func TestMUPT2ST_WriteFailureIsLoggedOncePerCause(t *testing.T) {
 		t.Errorf("%q logged %d times over a failure that repeats, want 1", msg, n)
 	}
 }
+
+// A prefix whose trigger another owner holds (an operator's headend for the
+// same VRF and prefix) is retired when its last path goes: the entry is not
+// this applier's to remove, so it stays, and the group and the destination go.
+func TestVPNGroup_WithdrawRetiresAPrefixWhoseTriggerAnotherOwnerHolds(t *testing.T) {
+	fh := newFakeHeadend()
+	operator := &bpf.HeadendEntry{Mode: 2}
+	fh.v4created["10.1.0.0/24"] = operator
+	fh.v4owners["10.1.0.0/24"] = bpf.OwnerRPC
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	if len(fh.ecmpGroups) != 1 {
+		t.Fatalf("ECMP groups = %v, want the prefix's group written", fh.ecmpGroups)
+	}
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if len(a.vpnGroups.dests) != 0 {
+		t.Errorf("destinations after the withdraw = %d, want 0", len(a.vpnGroups.dests))
+	}
+	if len(fh.ecmpGroups) != 0 {
+		t.Errorf("ECMP groups after the withdraw = %v, want none", fh.ecmpGroups)
+	}
+	if fh.v4created["10.1.0.0/24"] != operator || fh.v4owners["10.1.0.0/24"] != bpf.OwnerRPC {
+		t.Error("the operator's headend entry was touched")
+	}
+	if err := a.ReconcileTracked(); err != nil {
+		t.Errorf("ReconcileTracked = %v, want nothing left to do", err)
+	}
+}

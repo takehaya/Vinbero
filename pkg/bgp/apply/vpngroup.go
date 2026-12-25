@@ -911,7 +911,14 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// unchanged re-advertisement must rebuild both instead of taking the
 	// installed-fingerprint shortcut over that partially removed state.
 	d.installed, d.groupLayout = nil, nil
-	if err := a.deleteTrigger(dk.vrf, dk.family, dk.prefix); err != nil {
+	err := a.deleteTrigger(dk.vrf, dk.family, dk.prefix)
+	// A refusal for another owner of a trigger neither this run nor the
+	// earlier one wrote (an operator's headend held the same VRF and prefix
+	// all along) leaves nothing of this applier's: that entry names none of
+	// its groups, and removing it again cannot succeed. One this applier
+	// wrote may still name the group, so its refusal keeps the group.
+	neverOurs := errors.Is(err, bpf.ErrEntryOwnerMismatch) && !d.triggerWritten && !a.hasRetainedTriggerLocked(dk)
+	if err != nil && !neverOurs {
 		d.failure.log(a.logger, "withdraw VPN trigger", err,
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix))
 		// The old trigger still may reference this ID. Keep the group and
