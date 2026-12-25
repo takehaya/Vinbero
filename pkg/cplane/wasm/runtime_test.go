@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // The fixtures are checked-in WebAssembly built from the .wat sources
@@ -577,6 +578,48 @@ func TestRefusedConfigureCarriesTheGuestsReason(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `unknown key "colr"`) {
 		t.Fatalf("error = %q, want the guest's reason", err)
+	}
+}
+
+// A free that fails leaves the delivery a success, and is logged as a
+// warning: it may have closed the module, and the next call then fails
+// for a reason no other line records.
+func TestFailedFreeIsAWarning(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	inst := mustInstantiate(t, "freetrap", Config{Logger: zap.New(core)})
+	if _, err := inst.HandleEvents(context.Background(), []byte{1, 2, 3}); err != nil {
+		t.Fatalf("handle events: %v", err)
+	}
+	if logs.FilterMessage("plugin free failed").Len() != 1 {
+		t.Fatalf("warnings = %v, want one for the failed free", logs.All())
+	}
+}
+
+// A free that fails on every call is logged within the plugin's log budget.
+func TestFailedFreeWarningsSpendTheLogBudget(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	inst := mustInstantiate(t, "freetrap", Config{Logger: zap.New(core)})
+	for range 2 * logBurst {
+		if _, err := inst.HandleEvents(context.Background(), []byte{1}); err != nil {
+			t.Fatalf("handle events: %v", err)
+		}
+	}
+	if n := logs.FilterMessage("plugin free failed").Len(); n > logBurst {
+		t.Fatalf("%d warnings for %d failed frees, budget %d", n, 2*logBurst, logBurst)
+	}
+}
+
+// A call that runs out of time closes the module; the free of its input
+// buffer that follows is not reported as a failed free, since the call's
+// own error already names the cause.
+func TestTimedOutCallLogsNoFailedFree(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	inst := mustInstantiate(t, "spin", Config{Logger: zap.New(core), Limits: Limits{CallTimeout: 50 * time.Millisecond}})
+	if _, err := inst.HandleEvents(context.Background(), []byte("x")); !errors.Is(err, ErrCallTimeout) {
+		t.Fatalf("error = %v, want ErrCallTimeout", err)
+	}
+	if n := logs.FilterMessage("plugin free failed").Len(); n != 0 {
+		t.Fatalf("%d failed-free warnings for a call that timed out", n)
 	}
 }
 

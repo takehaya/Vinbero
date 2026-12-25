@@ -614,9 +614,16 @@ func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []by
 
 // freeGuest returns a region to the guest allocator, best effort: the call
 // is already over, and a failing free is worth a log rather than turning a
-// successful delivery into an error.
+// successful delivery into an error. The log is a warning: a free that runs
+// out of time or exits closes the module, and the next call into it fails
+// with no word of the free.
 func (i *Instance) freeGuest(ctx context.Context, ptr, length uint32) {
 	if ptr == 0 || length == 0 {
+		return
+	}
+	// A call that ran out of time or exited has closed the module already;
+	// the free then fails for the call's reason, which the call reports.
+	if i.mod.IsClosed() {
 		return
 	}
 	freeFn := i.mod.ExportedFunction(ExportFree)
@@ -625,8 +632,16 @@ func (i *Instance) freeGuest(ctx context.Context, ptr, length uint32) {
 	}
 	callCtx, cancel := i.callContext(ctx)
 	defer cancel()
-	if _, err := freeFn.Call(callCtx, uint64(ptr), uint64(length)); err != nil {
-		i.logger.Debug("plugin free failed", zap.Error(i.classify(callCtx, err)))
+	_, err := freeFn.Call(callCtx, uint64(ptr), uint64(length))
+	if err == nil {
+		return
+	}
+	// A free that closed the module is logged whatever the budget, since
+	// it happens once per module. Any other failure spends the plugin's
+	// log budget: a free that fails on every call must not cost a line
+	// per call.
+	if i.mod.IsClosed() || i.logAllowed() {
+		i.logger.Warn("plugin free failed", zap.String("plugin", i.name), zap.Error(i.classify(callCtx, err)))
 	}
 }
 
