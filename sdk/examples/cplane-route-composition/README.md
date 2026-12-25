@@ -145,7 +145,7 @@ Adding or upgrading native implementations requires rebuilding the daemon.
 To check both builds from the repository root:
 
 ```sh
-make cplane-route-composition cplane-route-composition-observer
+make cplane-parity-wasm
 VINBERO_CPLANE_PARITY=1 go test ./pkg/cplane/native
 ```
 
