@@ -975,3 +975,28 @@ func TestApplyMUP_StandbyLoggedAgainAfterDeferral(t *testing.T) {
 		}
 	})
 }
+
+// A withdrawn T2ST whose F-TEID entry another owner holds by then (after a
+// purge, say) has no entry to remove: the session goes with its gate, and
+// it is not retried or reported for ever.
+func TestApplyMUP_T2ST_WithdrawOfEntryAnotherOwnerHolds(t *testing.T) {
+	dp := newMUPOwnedUplinkFake()
+	d := newDupRDApplier(t, dp)
+	d.Apply(dupT2ST("65000:7", false))
+	if dp.uplinkOwner("192.0.2.100", 0x100, 32) == "" {
+		t.Fatal("uplink not installed")
+	}
+	other := bpf.OwnerPluginBundle("other")
+	dp.uplinkV4Owners[mupV4MapKey(0, "192.0.2.100", 0x100, 32)] = other
+	d.Apply(dupT2ST("65000:7", true))
+	d.noFailure(t)
+	if len(d.mupT2ST) != 0 {
+		t.Errorf("withdrawn session kept: %d", len(d.mupT2ST))
+	}
+	if dp.v4created["192.0.2.100/32"] != nil {
+		t.Error("gate left after the only session went")
+	}
+	if got := dp.uplinkOwner("192.0.2.100", 0x100, 32); got != other {
+		t.Errorf("owner = %q, want %q", got, other)
+	}
+}

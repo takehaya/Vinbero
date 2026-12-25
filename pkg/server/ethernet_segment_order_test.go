@@ -96,3 +96,60 @@ func TestEthernetSegmentServer_CreateAdvertisesTheAddressItWrote(t *testing.T) {
 		t.Errorf("RT4 advertised from %s, but esi_map holds local_pe_src_addr %s", advertised, inMap)
 	}
 }
+
+// Every write of a segment reaches the applier, after the map is written: the
+// applier writes the RT4 members of attached segments only to esi_peer_map,
+// so it must learn of a detach (an upsert to local_attached=false, a delete)
+// as well as of an attach.
+func TestEthernetSegmentServer_EveryWriteReachesTheApplier(t *testing.T) {
+	res, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := memEsiMap{}
+	const esiStr = "01:00:00:00:00:00:00:00:02:00"
+	esi, err := bpf.ParseESI(esiStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var seen []bool // whether esi_map said attached when the applier was called
+	reElect := func(got [bpf.ESILen]byte) {
+		if got != esi {
+			t.Errorf("reElect(%x), want %x", got, esi)
+		}
+		e, ok := m[got]
+		seen = append(seen, ok && e.LocalAttached != 0)
+	}
+	s := NewEthernetSegmentServer(nil, reElect, nil, zap.NewNop())
+	s.SetSegments(vinbero.NewEthernetSegments(m, res, zap.NewNop()))
+	create := func(attached bool) {
+		e := &v1.EthernetSegment{Esi: esiStr, LocalAttached: attached,
+			RedundancyMode: v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_ALL_ACTIVE}
+		if attached {
+			e.LocalPeSrcAddr = "fc00:1::1"
+		}
+		resp, err := s.EsCreate(context.Background(), connect.NewRequest(&v1.EsCreateRequest{Entries: []*v1.EthernetSegment{e}}))
+		if err != nil || len(resp.Msg.Errors) != 0 {
+			t.Fatalf("create attached=%v: %v %+v", attached, err, resp)
+		}
+	}
+	del := func() {
+		if _, err := s.EsDelete(context.Background(), connect.NewRequest(&v1.EsDeleteRequest{Esis: []string{esiStr}})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create(true)
+	create(false)
+	create(true)
+	del()
+	del() // nothing to delete: nothing changed, no call
+	want := []bool{true, false, true, false}
+	if len(seen) != len(want) {
+		t.Fatalf("applier called %d times (%v), want %d (%v)", len(seen), seen, len(want), want)
+	}
+	for i := range want {
+		if seen[i] != want[i] {
+			t.Errorf("call %d saw attached=%v, want %v", i, seen[i], want[i])
+		}
+	}
+}

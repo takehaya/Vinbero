@@ -266,6 +266,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 	} else {
 		a.srPolicy.initGracefulRestart(a.srPolicyStore, false)
 		a.resetMUPOwned()
+		a.flushTrackedFailure(&a.mupWriteFailed)
 		a.resetEVPNGroups()
 		a.vpnGroups.reset()
 		a.reserveTriggerGroups(dp)
@@ -438,7 +439,9 @@ func (a *Applier) SetTrackedRetry(f func()) {
 // took the room), so f is called with no family and asks for the tracked
 // pass. Or a removal made room for VPN routes a bound refused, which are not
 // tracked: f is called with their families and asks for a replay of those,
-// which runs the tracked pass after it. Either way the work runs now, not at
+// which runs the tracked pass after it. An RT4 refused at a membership limit
+// asks for an EVPN replay the same way, once there is room for it (see
+// evpnTable.esRefusedForeign). Either way the work runs now, not at
 // the end of a retry cool-down. f must not block or call back into the
 // applier. What was freed before it is set is handed to f when it is set.
 func (a *Applier) SetCapacityRetry(f func(replay []bgp.Family)) {
@@ -449,6 +452,9 @@ func (a *Applier) SetCapacityRetry(f func(replay []bgp.Family)) {
 	a.evpnMu.Lock()
 	a.handEVPNReplayOwedLocked()
 	a.evpnMu.Unlock()
+	a.evpn.esMu.Lock()
+	a.handESReplayOwedLocked()
+	a.evpn.esMu.Unlock()
 }
 
 // SetEarlierFDBRemoved installs what the applier calls after the restart

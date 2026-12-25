@@ -670,13 +670,15 @@ func (a *Applier) mupT2STMoveTarget(st *mupSessionState) (uint32, bool) {
 // reconcileTrackedMUPLocked is the MUP part of ReconcileTracked: it writes
 // again what failed, evaluates every session and returns how many writes or
 // removals still fail. A downlink entry whose removal failed during the
-// pass (mupT1STStale) counts too, wherever it failed.
+// pass (mupT1STStale) counts too, wherever it failed, and so does what the
+// owned cleanup still has to remove, such as the uplink entry a session that
+// moved to another VRF in this pass left in the old one.
 func (a *Applier) reconcileTrackedMUPLocked() int {
 	a.retryMUPOwnedCleanup()
 	a.retryMUPT1STStale()
 	failed := a.payMUPGateDebt() + a.retrySweepRetainedMUPLocked()
 	failed += a.reconcileAllMUPT1STLocked() + a.reconcileAllMUPT2STLocked() + a.settleMUPSlotsLocked()
-	return failed + len(a.mupT1STStale)
+	return failed + len(a.mupT1STStale) + a.mupOwnedCleanupLeft()
 }
 
 // logMUPStandby logs once, when it starts or the holder's owner changes,
