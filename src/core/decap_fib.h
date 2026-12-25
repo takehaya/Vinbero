@@ -25,6 +25,19 @@
 // towards its service only: it hands over NO_NEIGH, so the kernel resolves
 // the service-facing next hop, and drops the other results, which the
 // kernel would deliver locally or route elsewhere.
+//
+// The inner packet is forwarded by this node, so it spends one hop of its
+// lifetime (TTL, Hop Limit) when it leaves by the redirect or the tc
+// hand-over, which bypass the kernel's forwarding (core/ip_hop.h), and not
+// when it is passed to the kernel, which spends the hop itself. A packet
+// that would leave so but whose lifetime would expire here is not
+// forwarded: after an ingress lookup it goes to the kernel, which answers
+// with an ICMP Time Exceeded (an ICMPv6 one for IPv6) as a Linux router
+// does; after a lookup on a VRF device, which the kernel cannot repeat, it
+// is dropped and counted under HOP_LIMIT_DROP. Any other answer is handled
+// as above whatever the lifetime. A service proxy's payload does not spend
+// a hop on its way to the service: the proxy accounts the hop when the
+// service hands the packet back (dispatch/service_return.c).
 
 #include <linux/types.h>
 #include <linux/if_ether.h>
@@ -36,6 +49,7 @@
 #include "core/xdp_stats.h"
 #include "core/xdp_redirect.h"
 #include "core/decap_meta.h"
+#include "core/ip_hop.h"
 
 // The lookup p did not resolve a next hop with its MAC: hand the packet to
 // the kernel where that keeps it in the lookup's table, else drop it.
@@ -100,6 +114,28 @@ static __always_inline int decap_fib_action(
     return xdp_redirect_dev(ctx, p->ifindex);
 }
 
+// The inner packet would leave this node but its lifetime would expire
+// here: hand it to the kernel when the lookup ran on the ingress port (the
+// kernel's lookup of the passed packet is the same one, and its forwarding
+// answers with the Time Exceeded), else drop it.
+static __always_inline int decap_fib_expired(struct xdp_md *ctx, __u32 fib_ifindex)
+{
+    if (fib_ifindex != ctx->ingress_ifindex)
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
+    STATS_INC(STATS_DECAP_KERNEL, ctx->data_end - ctx->data);
+    return XDP_PASS;
+}
+
+// Whether the lookup's answer ret sends the packet out of this node without
+// the kernel's forwarding: a redirect, or the tc hand-over of an unresolved
+// neighbour after a lookup on a VRF device (decap_fib_unresolved).
+static __always_inline bool decap_fib_leaves(struct xdp_md *ctx, int ret, __u32 fib_ifindex)
+{
+    if (ret == BPF_FIB_LKUP_RET_SUCCESS)
+        return true;
+    return ret == BPF_FIB_LKUP_RET_NO_NEIGH && fib_ifindex != ctx->ingress_ifindex;
+}
+
 static __always_inline int decap_fib_forward_v4_impl(
     struct xdp_md *ctx,
     struct ethhdr *eth,
@@ -109,6 +145,8 @@ static __always_inline int decap_fib_forward_v4_impl(
 {
     struct bpf_fib_lookup p = {};
     int ret = srv6_fib_lookup_v4_params(ctx, &p, iph, fib_ifindex);
+    if (!neigh_only && decap_fib_leaves(ctx, ret, fib_ifindex) && ipv4_spend_hop(iph) != 0)
+        return decap_fib_expired(ctx, fib_ifindex);
     return decap_fib_action(ctx, eth, ret, &p, fib_ifindex, neigh_only);
 }
 
@@ -119,9 +157,11 @@ static __always_inline int decap_fib_forward_v6_impl(
     __u32 fib_ifindex,
     bool neigh_only)
 {
-    struct bpf_fib_lookup p = {};
+    struct bpf_fib_lookup p = { .flowinfo = ipv6_flow_label(ip6h) };
     srv6_fib_v6_params_set(&p, &ip6h->saddr, &ip6h->daddr, srv6_fib_dev(fib_ifindex), 0);
     int ret = bpf_fib_lookup(ctx, &p, sizeof(p), srv6_fib_dev_flags(fib_ifindex, AF_INET6, p.ipv6_dst));
+    if (!neigh_only && decap_fib_leaves(ctx, ret, fib_ifindex) && ipv6_spend_hop(ip6h) != 0)
+        return decap_fib_expired(ctx, fib_ifindex);
     return decap_fib_action(ctx, eth, ret, &p, fib_ifindex, neigh_only);
 }
 

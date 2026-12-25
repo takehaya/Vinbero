@@ -6,40 +6,64 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
 
-// A detached bridge domain's learned MACs leave fdb_map, and the sinks and
-// the claimer hear that each is gone, as from the bridge's RTM_DELNEIGH,
-// which the watcher no longer takes once the bridge is unregistered. Another
-// bridge domain's MACs stay.
+// A detached bridge domain's MACs learned on its bridge's ports leave
+// fdb_map, and the sinks and the claimer hear that each is gone, as from
+// the bridge's RTM_DELNEIGH, which the watcher no longer takes once the
+// bridge is unregistered. Another bridge domain's MACs and those on other
+// ports stay.
 func TestForgetBridgeDomainFlushesItsLearnedMACs(t *testing.T) {
 	sink := &fakeMACSink{}
 	w, ops := newSinkTestWatcher(sink)
 	claimer := &fakeClaimer{}
 	w.SetLocalMACClaimer(claimer)
-	a := net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}
-	b := net.HardwareAddr{0xaa, 0, 0, 0, 0, 2}
-	other := net.HardwareAddr{0xaa, 0, 0, 0, 0, 3}
-	ops.local = map[uint16][]net.HardwareAddr{100: {a, b}, 200: {other}}
+	key := func(bd uint16, last byte) bpf.FdbKey {
+		return bpf.FdbKey{BdId: bd, Mac: [6]byte{0xaa, 0, 0, 0, 0, last}}
+	}
+	ops.onPort = map[uint32][]bpf.FdbKey{
+		3: {key(100, 1), key(200, 3)}, // a bridge port, also a port of bridge domain 200
+		4: {key(100, 2)},              // a bridge port
+		5: {key(100, 4)},              // a circuit of bridge domain 100 that is no bridge port
+	}
 
 	w.UnregisterBridge(10)
-	if err := w.ForgetBridgeDomain(100, nil); err != nil {
+	if err := w.ForgetBridgeDomain(100, func(oif uint32) bool { return oif == 3 || oif == 4 }); err != nil {
 		t.Fatalf("ForgetBridgeDomain: %v", err)
 	}
-	if want := []string{a.String(), b.String()}; !slices.Equal(ops.flushed, want) {
-		t.Errorf("flushed = %v, want %v", ops.flushed, want)
+	want := map[uint32][]bpf.FdbKey{3: {key(200, 3)}, 4: nil, 5: {key(100, 4)}}
+	for oif, keys := range want {
+		if !slices.Equal(ops.onPort[oif], keys) {
+			t.Errorf("port %d keeps %v, want %v", oif, ops.onPort[oif], keys)
+		}
 	}
-	if got := ops.local[200]; len(got) != 1 {
-		t.Errorf("bridge domain 200 lost its MACs: %v", ops.local)
+	gone := []string{"aa:00:00:00:00:01", "aa:00:00:00:00:02"}
+	var got []string
+	for _, e := range sink.events {
+		if e.bdID != 100 || e.added {
+			t.Errorf("sink event %+v, want a removal in bridge domain 100", e)
+		}
+		got = append(got, e.mac)
 	}
-	want := []macEvent{{100, a.String(), false}, {100, b.String(), false}}
-	if !slices.Equal(sink.events, want) {
-		t.Errorf("sink events = %+v, want %+v", sink.events, want)
+	slices.Sort(got)
+	if !slices.Equal(got, gone) {
+		t.Errorf("sink heard %v gone, want %v", got, gone)
 	}
-	if _, released := claimer.snapshot(); !slices.Equal(released, []string{a.String(), b.String()}) {
-		t.Errorf("claimer released %v, want both MACs", released)
+	_, released := claimer.snapshot()
+	slices.Sort(released)
+	if !slices.Equal(released, gone) {
+		t.Errorf("claimer released %v, want %v", released, gone)
+	}
+
+	// Without a port filter, every port of the bridge domain is flushed.
+	if err := w.ForgetBridgeDomain(100, nil); err != nil {
+		t.Fatalf("ForgetBridgeDomain(nil): %v", err)
+	}
+	if len(ops.onPort[5]) != 0 || len(ops.onPort[3]) != 1 {
+		t.Errorf("after a flush of every port: %v, want only bridge domain 200's entry", ops.onPort)
 	}
 }
 
@@ -47,24 +71,14 @@ func TestForgetBridgeDomainFlushesItsLearnedMACs(t *testing.T) {
 func TestForgetBridgeDomainReportsAFailedFlush(t *testing.T) {
 	sink := &fakeMACSink{}
 	w, ops := newSinkTestWatcher(sink)
-	a := net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}
-	w.mapOps = &flushErrOps{fakeFdbMapOps: ops, removed: []net.HardwareAddr{a}, err: errors.New("boom")}
+	ops.onPort = map[uint32][]bpf.FdbKey{3: {{BdId: 100, Mac: [6]byte{0xaa, 0, 0, 0, 0, 1}}}}
+	ops.portErr = errors.New("boom")
 	if err := w.ForgetBridgeDomain(100, nil); err == nil {
 		t.Fatal("a failed flush returned no error")
 	}
-	if want := []macEvent{{100, a.String(), false}}; !slices.Equal(sink.events, want) {
+	if want := []macEvent{{100, "aa:00:00:00:00:01", false}}; !slices.Equal(sink.events, want) {
 		t.Errorf("sink events = %+v, want %+v", sink.events, want)
 	}
-}
-
-type flushErrOps struct {
-	*fakeFdbMapOps
-	removed []net.HardwareAddr
-	err     error
-}
-
-func (f *flushErrOps) FlushLearnedLocalFdb(uint16, func(uint32) bool) ([]net.HardwareAddr, error) {
-	return f.removed, f.err
 }
 
 // A replay of a bridge's FDB that listed it before the bridge was detached

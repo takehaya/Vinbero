@@ -21,7 +21,9 @@ type fakeFdbMapOps struct {
 	aged      []bpf.AgedFdbEntry            // returned by AgeFdbEntries (the entries it removed)
 	local     map[uint16][]net.HardwareAddr // returned by ListLocalDynamicFdb (XDP-learned MACs)
 	gone      map[string]bool               // MACs LocalFdbSeen reports as no longer in fdb_map
-	flushed   []string                      // mac.String() of each MAC FlushLearnedLocalFdb removed
+	onPort    map[uint32][]bpf.FdbKey       // learned local entries per port, for DeleteLearnedFdbOnPorts
+	portErr   error                         // returned by DeleteLearnedFdbOnPorts after its removals
+	full      []uint16                      // returned by RecountLearnedFdb
 }
 
 func (f *fakeFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, _ uint32, _ bool) (bool, error) {
@@ -56,23 +58,35 @@ func (f *fakeFdbMapOps) AgeLocalFdbEntries(_ uint64, inBD func(uint16) bool, kee
 	}
 	return out, nil
 }
-
-// FlushLearnedLocalFdb removes the bridge domain's XDP-learned MACs; the
-// fake's MACs have no port, so onPort is not consulted.
-func (f *fakeFdbMapOps) FlushLearnedLocalFdb(bdID uint16, _ func(uint32) bool) ([]net.HardwareAddr, error) {
-	flushed := f.local[bdID]
-	delete(f.local, bdID)
-	for _, mac := range flushed {
-		f.flushed = append(f.flushed, mac.String())
-	}
-	return flushed, nil
-}
 func (f *fakeFdbMapOps) ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error) {
 	if bdID == 0 {
 		return f.local, nil
 	}
 	return map[uint16][]net.HardwareAddr{bdID: f.local[bdID]}, nil
 }
+
+func (f *fakeFdbMapOps) DeleteLearnedFdbOnPorts(lost func(uint32) bool, keep func(bpf.FdbKey) bool) ([]bpf.FdbKey, error) {
+	var out []bpf.FdbKey
+	for oif, keys := range f.onPort {
+		if !lost(oif) {
+			continue
+		}
+		var kept []bpf.FdbKey
+		for _, k := range keys {
+			if keep(k) {
+				kept = append(kept, k)
+			} else {
+				out = append(out, k)
+			}
+		}
+		f.onPort[oif] = kept
+	}
+	return out, f.portErr
+}
+
+func (f *fakeFdbMapOps) RecountLearnedFdb() ([]uint16, error) { return f.full, nil }
+
+func (f *fakeFdbMapOps) FdbLearnFull(bdID uint16) bool { return slices.Contains(f.full, bdID) }
 
 type macEvent struct {
 	bdID  uint16

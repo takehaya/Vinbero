@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 )
@@ -302,5 +303,63 @@ func TestBdPeerRemoteInventory(t *testing.T) {
 	}
 	if len(remotes) != 0 {
 		t.Fatalf("a deleted peer still lists remotes: %v", remotes)
+	}
+}
+
+// A plugin's first write of an uplink looks for an untagged entry at its
+// key in a few lookups. It used to walk the map, so the first sync of n
+// sessions grew with the square of n, all of it under controlLifecycle.
+func TestOwnedMupUplinkFirstWriteDoesNotWalkTheMap(t *testing.T) {
+	if !lpmNextKeyExact() {
+		t.Skip("NextKey of this kernel is not exact: a key it finds is confirmed by a walk")
+	}
+	const n, writes = 4000, 200
+	newMap := func(typ ebpf.MapType, key, value uint32) *ebpf.Map {
+		spec := &ebpf.MapSpec{Type: typ, KeySize: key, ValueSize: value, MaxEntries: n + writes + 16}
+		if typ == ebpf.LPMTrie {
+			spec.Flags = 1
+		}
+		m, err := ebpf.NewMap(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = m.Close() })
+		return m
+	}
+	o := &BpfObjects{}
+	o.MupUplinkV4Map = newMap(ebpf.LPMTrie, uint32(binary.Size(MupUplinkV4Key{})), uint32(binary.Size(HeadendEntry{})))
+	o.MupUplinkV4OwnerMap = newMap(ebpf.Hash, uint32(binary.Size(MupUplinkV4Key{})), auxOwnerTagBytes)
+	m := &MapOperations{objs: o, mupUplinkV4Owners: newEntryOwnerMap(o.MupUplinkV4OwnerMap)}
+	for i := range n {
+		if err := m.CreateMupUplinkV4Owned(7, "192.0.2.1", uint32(i), 32, &HeadendEntry{}, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+	}
+	walk := fastestOf3(func() {
+		if err := eachKey(o.MupUplinkV4Map, func(*MupUplinkV4Key) bool { return true }); err != nil {
+			t.Fatal(err)
+		}
+	})
+	owner := OwnerPluginBundle("routes")
+	start := time.Now()
+	for i := range writes {
+		if err := m.CreateMupUplinkV4Owned(7, "192.0.2.2", uint32(i), 32, &HeadendEntry{}, owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	took := time.Since(start)
+	t.Logf("%d first writes %v, one walk of %d keys %v", writes, took, n, walk)
+	if took > 10*walk {
+		t.Errorf("%d first writes in a map of %d took %.1f walks", writes, n, float64(took)/float64(walk))
+	}
+	// An untagged entry at the key still refuses, one that only covers it
+	// does not.
+	key, _ := buildMupUplinkV4Key(7, "192.0.2.3", 0, 16)
+	if err := o.MupUplinkV4Map.Put(key, &HeadendEntry{}); err != nil {
+		t.Fatal(err)
+	}
+	requireOwnerMismatch(t, m.CreateMupUplinkV4Owned(7, "192.0.2.3", 0, 16, &HeadendEntry{}, owner))
+	if err := m.CreateMupUplinkV4Owned(7, "192.0.2.3", 5, 32, &HeadendEntry{}, owner); err != nil {
+		t.Fatalf("a key an untagged entry only covers: %v", err)
 	}
 }

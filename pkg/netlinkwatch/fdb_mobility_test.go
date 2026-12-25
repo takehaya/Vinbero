@@ -116,6 +116,22 @@ func TestFDBWatcherLocalMACClaimsARoutesEntry(t *testing.T) {
 	}
 }
 
+// In a BD at its learning cap no new entry is written, so a route's entry is
+// not claimed: it would only be removed and written back with every report.
+func TestFDBWatcherDoesNotClaimInABDAtItsCap(t *testing.T) {
+	mac := net.HardwareAddr{0xaa, 0, 0, 0, 0, 1}
+	sink := &fakeMACSink{}
+	w, ops, c := newMobilityTestWatcher(t, sink, mac)
+	ops.full = []uint16{100}
+	w.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_NEWNEIGH, Neigh: bridgeNeigh(mac)})
+	if claims, _ := c.snapshot(); len(claims) != 0 {
+		t.Errorf("claims %v, want none at the cap", claims)
+	}
+	if len(ops.created) != 0 || len(sink.events) != 0 {
+		t.Errorf("local entries %v, sink events %+v; want none", ops.created, sink.events)
+	}
+}
+
 // A replay of the bridge FDB does not claim a route's entry: the bridge may
 // still hold a host that has since moved to another PE.
 func TestFDBWatcherReplayDoesNotClaim(t *testing.T) {

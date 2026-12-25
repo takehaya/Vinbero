@@ -125,3 +125,19 @@ func IsSRv6NodeAddr(a netip.Addr) bool {
 	return a.Is6() && !a.Is4In6() && a.Zone() == "" && !a.IsUnspecified() &&
 		!a.IsMulticast() && !a.IsLoopback() && !a.IsLinkLocalUnicast()
 }
+
+// IsSRv6Segment reports whether a can be segment i of a headend entry's
+// list, in the order the entry stores it. Segment 0 is the outer
+// destination and must name a node (IsSRv6NodeAddr). Any later segment
+// only travels in the SRH, where RFC 9800 Section 4.2 lets an entry be
+// either an IPv6 address or a REPLACE-C-SID container in packed format.
+// A container's 128 bits can read as any address (::1, ::ffff:x:y, or ones
+// starting with ff or fe80), so such a segment needs only 16 bytes that
+// are there: an IPv4 address, :: and one with a zone (which the 16 stored
+// bytes lose) are refused.
+func IsSRv6Segment(i int, a netip.Addr) bool {
+	if i == 0 {
+		return IsSRv6NodeAddr(a)
+	}
+	return a.Is6() && a.Zone() == "" && !a.IsUnspecified()
+}

@@ -3,7 +3,6 @@ package bpf
 import (
 	"errors"
 	"net"
-	"slices"
 	"sync"
 	"testing"
 
@@ -276,56 +275,49 @@ func TestXDPProgLearnedFdbBGPReplacement(t *testing.T) {
 	}
 }
 
-// Flushing a bridge domain's learned local entries removes only those on the
-// ports named: another bridge domain's, another port's, the remote, static
-// and owned entries stay.
-func TestFlushLearnedLocalFdbRemovesOnlyTheBridgeDomainsLearnedEntries(t *testing.T) {
+// Only the unowned dynamic local entries on a lost port go; static, remote,
+// owned entries, those keep keeps (a tc-mode bridge holds them) and those
+// of other ports stay.
+func TestDeleteLearnedFdbOnPortsRemovesOnlyLearnedLocalEntries(t *testing.T) {
 	m := newOwnedTestMaps(t)
 	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, b} }
-	put := func(bd uint16, mac net.HardwareAddr, e FdbEntry) {
-		t.Helper()
-		e.BdId = bd
-		if err := m.objs.FdbMap.Put(buildFdbKey(bd, mac), &e); err != nil {
+	entries := map[byte]FdbEntry{
+		1: {Oif: 5, BdId: 100, LastSeen: 1},                    // learned on the lost port
+		2: {Oif: 5, BdId: 200, LastSeen: 1},                    // the same port in another BD
+		3: {Oif: 6, BdId: 100, LastSeen: 1},                    // another port
+		4: {Oif: 5, BdId: 100, IsStatic: 1},                    // an operator's static entry
+		5: {IsRemote: 1, PeerIndex: 7, BdId: 100, LastSeen: 1}, // remote
+		7: {Oif: 5, BdId: 100, LastSeen: 1},                    // the bridge holds it
+	}
+	for b, e := range entries {
+		e := e
+		if err := m.objs.FdbMap.Put(buildFdbKey(e.BdId, mac(b)), &e); err != nil {
 			t.Fatal(err)
 		}
 	}
-	put(100, mac(1), FdbEntry{Oif: 3, LastSeen: 1})
-	put(100, mac(2), FdbEntry{Oif: 4, LastSeen: 1})
-	put(200, mac(1), FdbEntry{Oif: 3, LastSeen: 1})
-	put(100, mac(3), FdbEntry{IsRemote: 1, PeerIndex: 7, LastSeen: 1})
-	put(100, mac(4), FdbEntry{Oif: 3, IsStatic: 1})
-	put(100, mac(6), FdbEntry{Oif: 8, LastSeen: 1})
-	if err := m.CreateFdbOwned(100, mac(5), &FdbEntry{Oif: 3}, OwnerRPC); err != nil {
+	if err := m.CreateFdbOwned(100, mac(6), &FdbEntry{Oif: 5, LastSeen: 1}, OwnerRPC); err != nil {
 		t.Fatal(err)
 	}
-
-	flushed, err := m.FlushLearnedLocalFdb(100, func(oif uint32) bool { return oif == 3 || oif == 4 })
+	held := *buildFdbKey(100, mac(7))
+	removed, err := m.DeleteLearnedFdbOnPorts(func(oif uint32) bool { return oif == 5 }, func(k FdbKey) bool { return k == held })
 	if err != nil {
-		t.Fatalf("FlushLearnedLocalFdb: %v", err)
+		t.Fatal(err)
 	}
-	got := make([]string, 0, len(flushed))
-	for _, f := range flushed {
-		got = append(got, f.String())
+	got := map[FdbKey]bool{}
+	for _, k := range removed {
+		got[k] = true
 	}
-	slices.Sort(got)
-	if want := []string{mac(1).String(), mac(2).String()}; !slices.Equal(got, want) {
-		t.Fatalf("flushed %v, want %v", got, want)
+	want := map[FdbKey]bool{*buildFdbKey(100, mac(1)): true, *buildFdbKey(200, mac(2)): true}
+	if len(got) != len(want) || !got[*buildFdbKey(100, mac(1))] || !got[*buildFdbKey(200, mac(2))] {
+		t.Fatalf("removed %v, want %v", removed, want)
 	}
-	for _, k := range []struct {
-		bd   uint16
-		mac  net.HardwareAddr
-		gone bool
-	}{{100, mac(1), true}, {100, mac(2), true}, {200, mac(1), false}, {100, mac(3), false}, {100, mac(4), false}, {100, mac(5), false}, {100, mac(6), false}} {
-		_, err := m.GetFdb(k.bd, k.mac)
-		if gone := err != nil; gone != k.gone {
-			t.Errorf("bd %d %s: gone = %v, want %v", k.bd, k.mac, gone, k.gone)
+	for b, e := range entries {
+		_, err := m.GetFdb(e.BdId, mac(b))
+		if gone := err != nil; gone != (b <= 2) {
+			t.Errorf("entry %d %+v: gone %v", b, e, gone)
 		}
 	}
-	// Without a port filter, every port's learned entries go.
-	if flushed, err := m.FlushLearnedLocalFdb(100, nil); err != nil || len(flushed) != 1 || flushed[0].String() != mac(6).String() {
-		t.Errorf("flush of every port: %v %v, want [%s]", flushed, err, mac(6))
-	}
-	if _, err := m.FlushLearnedLocalFdb(0, nil); err == nil {
-		t.Error("a flush of bridge domain 0 was accepted")
+	if _, err := m.GetFdb(100, mac(6)); err != nil {
+		t.Errorf("the owned entry was removed: %v", err)
 	}
 }
