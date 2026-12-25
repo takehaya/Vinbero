@@ -243,55 +243,80 @@ func TestCommitWaitingForAnotherReconcileKeepsTheInstance(t *testing.T) {
 }
 
 // A commit whose call budget ends while it waits for another reconcile
-// applies nothing: the call is a timeout and its instance restarts, and
-// a commit applied first would restart it over what it just applied. One
-// whose budget still runs when the lock is free applies.
+// applies nothing and, with an input policy, is not held for retry either:
+// the call is a timeout and its instance restarts, and a commit applied
+// first would restart it over what it just applied. One whose budget still
+// runs when the lock is free applies.
 func TestCommitWhoseBudgetEndedDuringTheWaitAppliesNothing(t *testing.T) {
-	for _, running := range []bool{false, true} {
-		maps := newFakeHeadendOps()
-		p := vrfPluginOps(t, maps, nil, ScopeSpec{HeadendPrefixes: []string{"10.0.0.0/8"}})
-		g, err := p.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4))
-		if err != nil {
-			t.Fatal(err)
-		}
-		chunk, err := proto.Marshal(&v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{headendIn("", "10.1.0.0/16", "fd00:a::1")}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := p.ApplyPut(g, chunk); err != nil {
-			t.Fatal(err)
-		}
-		// Another reconcile holds the lock until the commit has paused.
-		p.applyMu.Lock()
-		paused := make(chan struct{})
-		pause := func() func() bool {
-			close(paused)
-			return func() bool { return running }
-		}
-		done := make(chan error, 1)
-		go func() { done <- p.ApplyCommitPausing(g, pause) }()
-		select {
-		case <-paused:
-		case <-time.After(10 * time.Second):
-			t.Fatal("the commit did not pause while the lock was held")
-		}
-		p.applyMu.Unlock()
-		err = <-done
-		applied := len(sortedV4(maps))
-		if running {
-			if err != nil || applied != 1 {
-				t.Fatalf("a commit whose budget still ran: err %v, %d entries applied, want 1", err, applied)
+	for _, strict := range []bool{false, true} {
+		for _, running := range []bool{false, true} {
+			p, kind, chunk, applied := budgetWaitOps(t, strict)
+			err := commitAfterAWait(t, p, kind, chunk, running)
+			switch {
+			case running && (err != nil || applied() == 0):
+				t.Fatalf("strict=%v: a commit whose budget still ran: err %v, %d entries applied", strict, err, applied())
+			case running:
+				continue
+			case !errors.Is(err, errBudgetEnded):
+				t.Fatalf("strict=%v: a commit whose budget ended during the wait returned %v, want errBudgetEnded", strict, err)
+			case applied() != 0:
+				t.Fatalf("strict=%v: a commit whose budget ended during the wait applied %d entries", strict, applied())
 			}
-			continue
-		}
-		if !errors.Is(err, errBudgetEnded) {
-			t.Fatalf("a commit whose budget ended during the wait returned %v, want errBudgetEnded", err)
-		}
-		if applied != 0 {
-			t.Fatalf("a commit whose budget ended during the wait applied %d entries", applied)
-		}
-		if n := p.PendingDeclarations(); n != 0 {
-			t.Fatalf("%d declarations held for retry after the budget ended", n)
+			if n := p.PendingDeclarations(); n != 0 {
+				t.Fatalf("strict=%v: %d declarations held for retry after the budget ended", strict, n)
+			}
+			p.RetryPending()
+			if n := applied(); n != 0 {
+				t.Fatalf("strict=%v: a retry applied %d entries of a commit whose budget ended", strict, n)
+			}
 		}
 	}
+}
+
+// budgetWaitOps is a published PluginOps, the kind and chunk of a
+// declaration it may commit, and how many headend entries are applied.
+// strict gives it an input policy whose input is ready, and a composition
+// to declare.
+func budgetWaitOps(t *testing.T, strict bool) (*PluginOps, v1.PluginApplyKind, *v1.PluginApplyChunk, func() int) {
+	t.Helper()
+	if strict {
+		p, f := compositionOps(t)
+		return p, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION, desiredComposition(1), func() int { return len(f.v4) }
+	}
+	maps := newFakeHeadendOps()
+	p := vrfPluginOps(t, maps, nil, ScopeSpec{HeadendPrefixes: []string{"10.0.0.0/8"}})
+	chunk := &v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{headendIn("", "10.1.0.0/16", "fd00:a::1")}}
+	return p, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4, chunk, func() int { return len(sortedV4(maps)) }
+}
+
+// commitAfterAWait commits chunk while another reconcile holds the lock
+// until the commit has paused; resume reports running.
+func commitAfterAWait(t *testing.T, p *PluginOps, kind v1.PluginApplyKind, chunk *v1.PluginApplyChunk, running bool) error {
+	t.Helper()
+	g, err := p.ApplyBegin(uint32(kind))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := proto.Marshal(chunk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ApplyPut(g, b); err != nil {
+		t.Fatal(err)
+	}
+	p.applyMu.Lock()
+	paused := make(chan struct{})
+	pause := func() func() bool {
+		close(paused)
+		return func() bool { return running }
+	}
+	done := make(chan error, 1)
+	go func() { done <- p.ApplyCommitPausing(g, pause) }()
+	select {
+	case <-paused:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the commit did not pause while the lock was held")
+	}
+	p.applyMu.Unlock()
+	return <-done
 }
