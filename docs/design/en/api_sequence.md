@@ -426,6 +426,8 @@ sequenceDiagram
 
 Use case: switching SRv6 policies at a domain boundary (inter-domain SRv6).
 
+The inserted SRH ends at the next segment of the SRH it was put in front of. The policy may end without PSP: a SID that receives an SRH with Segments Left 0 followed by another SRH pops the spent one and serves the one behind it, as RFC 8986 Sec.4.1 goes on to the next header. So the last segment of the inserted policy can be End.DT4, or an End that goes on along the original SRH. This holds for a packet that reaches the SID from the network and for one an End on this node hands to it. One spent SRH is popped; a second one behind it is left to the SID's behavior. The C-SID behaviors (uN, uA, uT, REPLACE-CSID), whose DA can still hold segments at Segments Left 0, and plugin SIDs get the packet as it arrived, so a policy that ends at one of them ends with PSP.
+
 Checks at create time: End.B6 accepts only 1 to 9 segments with `H_INSERT` or `H_INSERT_RED`, and End.B6.Encaps only 1 to 10 segments with `H_ENCAPS` or `H_ENCAPS_RED` (`UNSPECIFIED` works as `H_INSERT` / `H_ENCAPS`). For a SID with no segments, too many segments, or a mode the action does not run, the data plane would drop every packet or run in a different mode, so the create fails. End.DX2 requires a non-zero `oif` for the same reason. End.B6.Encaps writes `src_addr` as the source of the outer IPv6 header, so it requires an IPv6 address other than `::`. The End.B6 insert does not read `src_addr`, so it can be left out.
 
 ---

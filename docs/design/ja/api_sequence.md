@@ -426,6 +426,8 @@ sequenceDiagram
 
 **ユースケース:** ドメイン境界でのSRv6ポリシーの切り替え（inter-domain SRv6）
 
+挿入した SRH は、その前に置かれた SRH の次の segment で終わります。policy は PSP なしで終えてもかまいません。Segments Left 0 の SRH の後ろに別の SRH がある packet を受けた SID は、RFC 8986 Sec.4.1 が次の header へ進むとおり、使い終えた SRH を除いて後ろの SRH を処理します。そのため、挿入した policy の最後の segment は End.DT4 でも、元の SRH に沿って進む End でもかまいません。network から届いた packet でも、この node の End が渡した packet でも同じです。除くのは使い終えた SRH 1 つで、その後ろの 2 つ目は SID の behavior に任せます。Segments Left 0 でも DA に segment が残りうる C-SID の behavior (uN、uA、uT、REPLACE-CSID) と plugin の SID には、届いたままの packet を渡すので、これらで終わる policy は PSP で終えます。
+
 作成時の検査: End.B6 は 1〜9 個の segment と `H_INSERT` か `H_INSERT_RED`、End.B6.Encaps は 1〜10 個の segment と `H_ENCAPS` か `H_ENCAPS_RED` だけを受け付ける (`UNSPECIFIED` は `H_INSERT` / `H_ENCAPS` として動く)。segment が無い、多すぎる、または action が実行しない mode の SID は data plane がすべての packet を捨てるか別の mode で動くので、作成を失敗させる。End.DX2 も同じ理由で 0 でない `oif` を必須とする。End.B6.Encaps は `src_addr` を外側の IPv6 header の送信元に書くので、IPv6 address (`::` 以外) を必須とする。End.B6 の insert は `src_addr` を読まないので、省略してよい。
 
 ---

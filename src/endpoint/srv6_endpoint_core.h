@@ -260,6 +260,45 @@ static __always_inline int endpoint_strip_srh_at(
     return endpoint_strip_srh(&ectx);
 }
 
+// A spent SRH (Segments Left 0) with another SRH behind it: one that a
+// policy inserted (End.B6.Insert, H.Insert) and whose last segment's node
+// did not pop (no PSP). With Segments Left 0, RFC 8986 Sec.4.1 (S02) goes on
+// to the next header: the SRH the policy was inserted in front of, which
+// the SID of the DA serves. The spent SRH is popped, as USP would pop it,
+// so that every behavior finds that SRH right behind the IPv6 header. One
+// is popped; a spent SRH behind it is left to the behavior. The C-SID
+// behaviors (uN, uA, uT, REPLACE-CSID) are not served this way: at Segments
+// Left 0 their DA can still hold segments of the list. Nor is a plugin's
+// slot (END_BPF and the slots at ENDPOINT_PLUGIN_BASE), which reads the
+// packet as it arrived.
+//
+// Returns 0 when the packet is ready for the SID's behavior, popped or not,
+// and -1 when the pop failed (drop it, as SRH_INVALID_DROP). Pointers into
+// the packet are stale after a pop.
+static __noinline int endpoint_pop_spent_srh(struct xdp_md *ctx, __u16 l3_offset, __u32 action)
+{
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    if (action >= SRV6_LOCAL_ACTION_END_UN || action == SRV6_LOCAL_ACTION_END_BPF)
+        return 0;
+    if (l3_offset > 22)
+        return 0;
+    struct ipv6hdr *ip6h = data + l3_offset;
+    if ((void *)(ip6h + 1) > data_end || ip6h->nexthdr != IPPROTO_ROUTING)
+        return 0;
+    struct ipv6_sr_hdr *srh = (struct ipv6_sr_hdr *)(ip6h + 1);
+    if ((void *)srh + 8 > data_end)
+        return 0;
+    if (srh->type != IPV6_SRCRT_TYPE_4 || srh->segments_left != 0 ||
+        srh->nexthdr != IPPROTO_ROUTING)
+        return 0;
+    __u32 len = 8 + ((__u32)srh->hdrlen << 3);
+    struct ipv6_sr_hdr *next = (void *)srh + len;
+    if ((void *)next + 8 > data_end || next->type != IPV6_SRCRT_TYPE_4)
+        return 0;
+    return endpoint_strip_srh_at(ctx, ip6h, srh, NULL, l3_offset);
+}
+
 // Handle USD flavor: decapsulate inner packet at SL=0
 // Performs full decap (strip Eth+IPv6+SRH) and FIB redirect on inner packet
 static __always_inline int endpoint_handle_usd(
@@ -539,6 +578,9 @@ static __always_inline int endpoint_local_redispatch(
             *out_action = XDP_PASS;
             return 1;
         }
+    } else if (endpoint_pop_spent_srh(ctx, l3_offset, next->action) != 0) {
+        *out_action = xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
+        return 1;
     }
     endpoint_handoff(ctx, next, l3_offset, dispatch, inner);
     return 1; // the hand-off failed: fail closed

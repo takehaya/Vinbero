@@ -249,6 +249,8 @@ static __always_inline int process_srv6_localsid(
     // SID removed from it.
     if (sid_entry_is_held(entry))
         return XDP_DROP;
+    if (endpoint_pop_spent_srh(ctx, l3_offset, entry->action) != 0)
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_LOCALSID, 0, entry->action) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, entry->action);
