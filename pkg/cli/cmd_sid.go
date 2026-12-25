@@ -28,7 +28,7 @@ func sidFunctionCommand() *cli.Command {
 					&cli.StringFlag{Name: "action", Required: true, Usage: "Endpoint action (e.g., END_DT4, END_DT2)"},
 					&cli.StringFlag{Name: "locator-ref", Usage: "Mint the trigger prefix from this locator instead of --trigger-prefix (classic actions: /128 service SID; uN/uT/END_LBS: the locator prefix; uA/END_XLBS and the 32-bit REPLACE-CSID actions incl. the LBS aliases: a /64 with an allocated function CSID)"},
 					&cli.UintFlag{Name: "locator-function", Usage: "Pin the function value minted via --locator-ref (omit for auto-allocation, which mints a fresh CSID per create; not applicable to uN/uT/END_LBS)"},
-					&cli.StringFlag{Name: "vrf-name", Usage: "VRF device name (for End.DT4/DT6/DT46, uT, and END_T_REPLACE)"},
+					&cli.StringFlag{Name: "vrf-name", Usage: "VRF device name (for End.DT4/DT6/DT46, uT, and END_T_REPLACE; End.DX4/DX6 ignore it)"},
 					&cli.UintFlag{Name: "bd-id", Usage: "Bridge Domain ID (for End.DT2)"},
 					&cli.StringFlag{Name: "bridge-name", Usage: "Bridge device name (for End.DT2)"},
 					&cli.StringFlag{Name: "src-addr", Usage: "Source IPv6 address"},

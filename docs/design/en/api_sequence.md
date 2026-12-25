@@ -333,7 +333,7 @@ sequenceDiagram
 
 ## End.DX4 / End.DX6 (L3 cross-connect)
 
-An L3 cross-connect that decapsulates SRv6 packets and forwards them directly to a specific next hop, without a VRF.
+An L3 cross-connect that decapsulates SRv6 packets and forwards them directly to a specific next hop, without a VRF. `vrf_name` is not used: a SID given one is still created (it must name an existing device), but it is not stored, and vinberod logs a warning when it creates such a SID. Use End.DT4 / End.DT6 to look the packet up in a VRF's table.
 
 ```mermaid
 sequenceDiagram

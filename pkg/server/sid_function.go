@@ -131,6 +131,7 @@ func (s *SidFunctionServer) SidFunctionCreate(
 		return nil, err
 	}
 	s.warnSIDPorts(resp.Created)
+	s.warnIgnoredDXVrfName(resp.Created)
 	return connect.NewResponse(resp), nil
 }
 
@@ -206,6 +207,36 @@ func (s *SidFunctionServer) warnSIDPorts(created []*v1.SidFunction) {
 		"and into main without it; make each port an AC of its VRF (vbctl vrf ac-add / vrfs.entries[].acs) "+
 		"or take it out of the VRF device",
 		zap.Strings("sids", sids), zap.Strings("ports", names))
+}
+
+// warnIgnoredDXVrfName names the created End.DX4 and End.DX6 SIDs that
+// were given a vrf_name. Neither behavior stores it or looks the
+// decapsulated packet up in a VRF. Such SIDs are accepted because they
+// forward today; the warning says that the field does nothing.
+func (s *SidFunctionServer) warnIgnoredDXVrfName(created []*v1.SidFunction) {
+	var sids []string
+	for _, f := range created {
+		if ignoresDXVrfName(f) {
+			sids = append(sids, sidFunctionErrorIdentifier(f))
+		}
+	}
+	if len(sids) == 0 {
+		return
+	}
+	s.logger.Warn("End.DX4 / End.DX6 SIDs were created with vrf_name, which they ignore: "+
+		"they do not look the decapsulated packet up in a VRF; use End.DT4 / End.DT6 for that",
+		zap.Strings("sids", sids))
+}
+
+// ignoresDXVrfName reports an End.DX4 or End.DX6 that sets vrf_name,
+// which neither behavior reads.
+func ignoresDXVrfName(f *v1.SidFunction) bool {
+	switch f.GetAction() {
+	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX4,
+		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DX6:
+		return f.GetVrfName() != ""
+	}
+	return false
 }
 
 // takesVRFPortPackets reports a local SID that looks a packet up on the

@@ -333,7 +333,7 @@ sequenceDiagram
 
 ## End.DX4 / End.DX6 (L3クロスコネクト)
 
-VRFを使わずに、SRv6パケットをdecapして直接特定の次ホップへ転送するL3クロスコネクト。
+VRFを使わずに、SRv6パケットをdecapして直接特定の次ホップへ転送するL3クロスコネクト。`vrf_name` は使いません。付けても SID は作られますが (存在する device の名前に限ります)、保存されず、vinberod はそのような SID を作ったときに警告をログに出します。VRF の table で引くには End.DT4 / End.DT6 を使います。
 
 ```mermaid
 sequenceDiagram
