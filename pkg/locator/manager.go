@@ -396,6 +396,12 @@ func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, re
 // them, and released when the call returns so they remain available once the
 // other locator frees that address.
 func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string) (netip.Addr, Binding, error) {
+	if e.loc.FunctionAutoStart == 0 && e.loc.FunctionAutoEnd == 0 {
+		// 0 and 0 mean no automatic allocation. The allocator would still
+		// hand out function 0 of a locator that does not reserve it.
+		return netip.Addr{}, Binding{}, fmt.Errorf("%w: locator %q has no automatic range (function_auto_start and function_auto_end are 0); name the function, or set function_auto_start / function_auto_end",
+			ErrPoolExhausted, locatorName)
+	}
 	var skipped []uint32
 	defer func() {
 		for _, fn := range skipped {

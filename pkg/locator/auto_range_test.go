@@ -272,3 +272,31 @@ func TestManager_ExhaustedRangeNamesTheSetting(t *testing.T) {
 		}
 	}
 }
+
+// A locator whose range is 0 and 0 hands out nothing automatically, function
+// 0 of a classic locator included, and still takes a function named for it.
+func TestManager_ZeroRangeHandsOutNothing(t *testing.T) {
+	m := NewManager()
+	c := Locator{Name: "C", Prefix: netip.MustParsePrefix("fd00:3::/48"), BlockLen: 32, NodeLen: 16, FunctionLen: 16,
+		ArgumentLen: 64, Behavior: BehaviorClassic}
+	if err := m.Add(&c); err != nil {
+		t.Fatalf("Add: %v", err)
+	}
+	if sid, _, err := m.AllocateSID("C", nil); !errors.Is(err, ErrPoolExhausted) {
+		t.Fatalf("automatic allocation from a 0-0 locator: %s, %v; want ErrPoolExhausted", sid, err)
+	}
+	fn := uint32(0)
+	if sid, _, err := m.AllocateSID("C", &fn); err != nil || sid != netip.MustParseAddr("fd00:3::") {
+		t.Fatalf("function 0 named: %s, %v", sid, err)
+	}
+	// A REPLACE-C-SID locator whose node bits are not zero does not reserve
+	// function 0 either.
+	r := Locator{Name: "R", Prefix: netip.MustParsePrefix("fd00:4:1::/48"), BlockLen: 32, NodeLen: 16, FunctionLen: 16,
+		Behavior: BehaviorReplaceCSID}
+	if err := m.Add(&r); err != nil {
+		t.Fatalf("Add REPLACE-C-SID: %v", err)
+	}
+	if sid, _, err := m.AllocateSID("R", nil); !errors.Is(err, ErrPoolExhausted) {
+		t.Fatalf("automatic allocation from a 0-0 REPLACE-C-SID locator: %s, %v; want ErrPoolExhausted", sid, err)
+	}
+}

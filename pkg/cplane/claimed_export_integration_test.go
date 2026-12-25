@@ -97,7 +97,7 @@ func TestClaimedVRFExportIntegrationWithManager(t *testing.T) {
 	if err := locMgr.Add(&locator.Locator{
 		Name: "main", Prefix: netip.MustParsePrefix("fd00:1::/48"),
 		BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
-		Behavior: locator.BehaviorClassic,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
 	}); err != nil {
 		t.Fatalf("register locator: %v", err)
 	}
