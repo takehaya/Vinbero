@@ -290,7 +290,7 @@ static __always_inline int usid_forward(struct xdp_md *ctx, const struct sid_aux
     if ((void *)(ip6h + 1) > data_end)
         return XDP_DROP;
 
-    struct bpf_fib_lookup p = {};
+    struct bpf_fib_lookup p = { .flowinfo = ipv6_flow_label(ip6h) };
     srv6_fib_v6_params_set(&p, &ip6h->saddr, dst ? dst : &ip6h->daddr,
                            srv6_fib_dev(fib_ifindex), 0);
     int ret = bpf_fib_lookup(ctx, &p, sizeof(p),

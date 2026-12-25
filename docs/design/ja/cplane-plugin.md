@@ -733,7 +733,11 @@ host は原因を障害ごとに 1 回 warning として log に出します。�
 また失敗しても出しません。replay で入力が戻ると info を 1 回出します。plugin の
 stats の入力障害 (`input_fault`) には、原因の後に次の replay までの時間と、続けて
 起きた障害の数を示します。reason の無い `INPUT_INCOMPLETE` の入力障害は
-`the plugin reported its input incomplete` です。削除を終えた後に replay を始めると入力障害は消え、その replay がまた
+`the plugin reported its input incomplete` です。1 つの status に `INPUT_INCOMPLETE` の result が
+いくつあっても、入力障害は 1 回で、原因は最初の result の reason (512 byte で切る) です。
+host は status を復号する前に、result を渡した event の数に 1 を足した数までに切ります (足した 1 つは、SDK の resolver が work の予算を使い切ったときに各 event の result の後に加える `INPUT_INCOMPLETE` のような、batch 全体の result の分です)。最初の `INPUT_INCOMPLETE` は、この数を超えた位置にあっても残します。`QUARANTINE` の
+result はその数を数え (`quarantined`)、batch ごとに 1 行にまとめ、同じ reason が続く間は
+1 分に 1 回だけ出します。削除を終えた後に replay を始めると入力障害は消え、その replay がまた
 失敗すると戻ります。削除を終える前に始めた replay は公開できないので、削除を終えた後に
 もう一度 replay します。すでに replay を求めていなければ、この replay は、また失敗した
 replay の後と同じだけ待ちます (入力を戻した replay の後に入力の喪失や trap があったときは
@@ -868,6 +872,12 @@ host が提供するもの。すべて `vinbero` module から import します�
 stdout も filesystem も無いので log が無いと plugin 作者に調査手段があり
 ません。clock が無いと liveness 系のロジックが書けません。それ以外の
 非決定入力は必要になるまで足しません。
+
+`log` は 1 行 4096 byte までで、1 秒に 64 行を超える分は捨て、捨てた数を次の秒に 1 行で出します。
+`apply_begin`、`apply_put`、`apply_commit` を host が拒否したときの warning も、種類ごとに
+最初の 1 回と error が変わったときに出し、同じ error が続く間は数えて 1 分に 1 回だけ
+その数 (`repeated`) とともに出します。error が変わった行には、前の行の後に出さなかった失敗の数 (`unlogged_before`) を付けます。数字 (transaction の番号や件数) だけが違う error は同じ error とみなします。error が変わったときの行は `log` と同じ上限に数え、
+plugin が決めた文字列を引用するときは 512 byte で切ります。
 
 daemon では `on_tick` と `now_monotonic` が起動時からの同じ clock を共有し、
 instance を作り直しても原点を変えません。harness では `Tick(elapsed)` で
@@ -1375,7 +1385,18 @@ transaction) に入れられる entry の数は、その宣言が数えられる
 quota の合計です。下限は 4096、上限は 131072 で、無制限の quota でも 1 回の宣言はこの上限までです。
 local SID の宣言には、plugin が持っている SID の数までも入れられます。quota を下げた後も、
 持っている集合を宣言し直せるようにするためです。
-宣言の大きさは許される entry 1 件あたり 512 byte (wire の大きさ) までで、16 MiB を下回りません。
+宣言の大きさは、wire の byte 数ではなく、復号したときに host が確保する量で数えます (message
+ごとの構造体、文字列、repeated field の配列)。空の entry は wire では 2 byte でも復号すると
+100 byte を超えるからです。上限は、以前の wire の byte 数での上限 (許される entry 1 件あたり
+512 byte、16 MiB を下回らない) の 2 倍に、entry 1 件あたり 6144 byte を足した大きさです。host が
+受け付ける entry は、protobuf の encoder が書いた形なら、1 つだけで chunk に入れても、wire の byte 数の
+2 倍と 6144 byte の和を超えないので (10 個の segment を持つ headend は 514 byte で約 1.2 KiB、wire の
+1 byte あたりで最も大きい部類の、32 個の large community と 1 byte の sub-sub-TLV 16 個を持つ経路は
+269 byte で約 4.6 KiB)、以前の上限に収まった宣言は今も収まります。これを超えるのは、encoder が書かない形
+(host が読まない未知の field、2 回以上書いた field、いくつもの record に分けた packed の値) と、headend の
+無い group が小さな数を source に挙げるとき (host が渡す source は大きな数だけです) だけです。既定の
+quota では 56 MiB、composition は 80 MiB です。host は chunk を復号する前にこの大きさと
+transaction の有無を調べ、超える chunk は復号せずに拒否します。
 envelope の `max_paths` を送らない古い host と、その field を知らない古い SDK で作った guest では
 既定の 4096 path のままなので、それを超える経路を持つには host と guest の両方をこの版にします。
 envelope の call timeout がないとき、つまり古い host や、それを知らない SDK で作った guest では、

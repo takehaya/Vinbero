@@ -433,10 +433,15 @@ func TestXDPProgIRB_NoPerCPUFlagLeak(t *testing.T) {
 	otherMAC := net.HardwareAddr{0x02, 0x11, 0x22, 0x33, 0x44, 0x55}
 	srcAddr, segs := setupIRBEnv(t, h, 100, 100, 7, gwMAC)
 
-	// Install a global-VRF (vrf_id=0) L3 headend entry for untagged traffic on ifindex 1.
+	// Install global-VRF (vrf_id=0) headend entries for untagged traffic on
+	// ifindex 1 whose mode is an empty plugin slot: the tail call fails, and
+	// the dispatcher hands a normal packet to the kernel unchanged but drops
+	// an IRB-routed one, so the verdict tells whether irb_routed leaked. (A
+	// built-in L3 encapsulation spends the hop either way.)
 	h.headendVRFs = nil
-	h.createHeadendEntry("198.51.100.0/24", srcAddr, [16]byte{}, segs, 1, true)
-	h.createHeadendEntry("2001:db8:99::/64", srcAddr, [16]byte{}, segs, 1, false)
+	emptySlot := vinberov1.Srv6HeadendBehavior(20)
+	h.createHeadendEntryWithMode("198.51.100.0/24", srcAddr, [16]byte{}, segs, 1, true, emptySlot)
+	h.createHeadendEntryWithMode("2001:db8:99::/64", srcAddr, [16]byte{}, segs, 1, false, emptySlot)
 
 	// First packet: VLAN-100 IRB-routed (sets per-CPU tctx->irb_routed = 1).
 	irbPkt := buildIRBEthIPv4(t, hostMAC, gwMAC, 100, net.ParseIP("10.10.0.10"), net.ParseIP("10.20.0.20"), 64, 1)
@@ -447,11 +452,11 @@ func TestXDPProgIRB_NoPerCPUFlagLeak(t *testing.T) {
 	}
 
 	// Second packet immediately on the SAME OS thread/CPU: normal non-IRB L3 headend.
-	// Must NOT decrement TTL (tctx->irb_routed must have been reset to 0).
+	// Must go to the kernel unchanged (tctx->irb_routed must have been reset to 0).
 	normal4 := buildIRBEthIPv4(t, hostMAC, otherMAC, 0, net.ParseIP("192.0.2.1"), net.ParseIP("198.51.100.1"), 64, 2)
-	_, out2 := h.runOnIfindex(normal4, 1)
-	if got := out2[innerOff+8]; got != 64 {
-		t.Fatalf("second (non-IRB IPv4) packet TTL = %d, want 64 (stale irb_routed leaked!)", got)
+	ret2, out2 := h.runOnIfindex(normal4, 1)
+	if ret2 != XDP_PASS || !bytes.Equal(out2[:len(normal4)], normal4) {
+		t.Fatalf("second (non-IRB IPv4) packet: ret=%d, TTL %d, want XDP_PASS unchanged (stale irb_routed leaked!)", ret2, out2[ethHeaderLen+8])
 	}
 
 	// Repeat with IPv6: IRB then normal L3 headend.
@@ -461,9 +466,9 @@ func TestXDPProgIRB_NoPerCPUFlagLeak(t *testing.T) {
 		t.Fatalf("third (IRB IPv6) packet HopLimit = %d, want 63", got)
 	}
 	normal6 := buildIRBEthIPv6(t, hostMAC, otherMAC, 0, net.ParseIP("2001:db8:1::1"), net.ParseIP("2001:db8:99::1"), 64)
-	_, out4 := h.runOnIfindex(normal6, 1)
-	if got := out4[innerOff+7]; got != 64 {
-		t.Fatalf("fourth (non-IRB IPv6) packet HopLimit = %d, want 64 (stale irb_routed leaked!)", got)
+	ret4, out4 := h.runOnIfindex(normal6, 1)
+	if ret4 != XDP_PASS || !bytes.Equal(out4[:len(normal6)], normal6) {
+		t.Fatalf("fourth (non-IRB IPv6) packet: ret=%d, HopLimit %d, want XDP_PASS unchanged (stale irb_routed leaked!)", ret4, out4[ethHeaderLen+7])
 	}
 }
 

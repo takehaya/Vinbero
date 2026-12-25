@@ -328,8 +328,10 @@ func (s *BgpRouteServer) HasSrPolicy(key bgp.SRPolicyKey) bool {
 	return false
 }
 
-// Restore re-advertises saved operator BGP routes at startup without
-// re-writing the state file.
+// Restore re-advertises saved operator BGP routes at startup. It writes the
+// state file only when it changed how a MUP route is saved: records of one
+// key collapsed into one, or a record of an earlier version
+// (adoptLegacyMupRouteTargets).
 func (s *BgpRouteServer) Restore(ctx context.Context, saved *netresource.ManagedBgpRoutes) error {
 	if saved == nil || saved.Empty() {
 		return nil
@@ -338,9 +340,31 @@ func (s *BgpRouteServer) Restore(ctx context.Context, saved *netresource.Managed
 	defer s.opMu.Unlock()
 	var errs []error
 	errs = append(errs, s.restoreVPNAndUnicast(ctx, saved)...)
-	errs = append(errs, s.restoreSrPolicyAndMup(ctx, saved)...)
+	policyErrs, rewrite := s.restoreSrPolicyAndMup(ctx, saved)
+	errs = append(errs, policyErrs...)
 	errs = append(errs, s.restoreEVPN(ctx, saved)...)
+	if rewrite {
+		if err := s.saveRestoredLocked(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// saveRestoredLocked writes the restored routes back when the restore changed
+// how they are saved. Caller holds s.opMu.
+func (s *BgpRouteServer) saveRestoredLocked() error {
+	s.persist.mu.Lock()
+	snap := s.persist.snapshot()
+	store := s.persist.store
+	s.persist.mu.Unlock()
+	if store == nil {
+		return nil
+	}
+	if err := store.SaveRuntimeBgpRoutes(snap); err != nil {
+		return fmt.Errorf("save restored bgp routes: %w", err)
+	}
+	return nil
 }
 
 func (s *BgpRouteServer) restoreVPNAndUnicast(ctx context.Context, saved *netresource.ManagedBgpRoutes) []error {
@@ -382,7 +406,9 @@ func (s *BgpRouteServer) restoreVPNAndUnicast(ctx context.Context, saved *netres
 	return errs
 }
 
-func (s *BgpRouteServer) restoreSrPolicyAndMup(ctx context.Context, saved *netresource.ManagedBgpRoutes) []error {
+// restoreSrPolicyAndMup also reports whether the MUP records have to be
+// saved again (saveRestoredLocked).
+func (s *BgpRouteServer) restoreSrPolicyAndMup(ctx context.Context, saved *netresource.ManagedBgpRoutes) ([]error, bool) {
 	var errs []error
 	if s.srPolicy == nil {
 		persistAppendUnrestored(s.persist, &s.persist.unrestored.SrPolicy, saved.SrPolicy...)
@@ -405,27 +431,67 @@ func (s *BgpRouteServer) restoreSrPolicyAndMup(ctx context.Context, saved *netre
 			persistRecordRestored(s.persist, s.persist.srPolicy, key, r)
 		}
 	}
+	mupErrs, rewrite := s.restoreMup(ctx, saved.Mup)
+	return append(errs, mupErrs...), rewrite
+}
+
+// restoreMup re-advertises the saved MUP routes and reports whether their
+// records have to be saved again (saveRestoredLocked).
+func (s *BgpRouteServer) restoreMup(ctx context.Context, saved []netresource.ManagedMupRoute) ([]error, bool) {
 	if s.mup == nil {
-		persistAppendUnrestored(s.persist, &s.persist.unrestored.Mup, saved.Mup...)
-	} else {
-		for _, r := range saved.Mup {
-			mr, err := parseManagedMUPRoute(r)
-			if err == nil {
-				rawRD := mr.RD
-				mr.RD = canonicalizeRD(s.mup, mr.RD)
-				mr.RTs = fillMUPExportRTsWithRD(mr, rawRD, s.vrfBindings)
-				mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
-				err = pushMUPRoute(ctx, s.mup, mr)
-			}
-			if err != nil {
-				persistAppendUnrestored(s.persist, &s.persist.unrestored.Mup, r)
-				errs = append(errs, fmt.Errorf("restore bgp mup %s: %w", managedMupID(r), err))
-				continue
-			}
-			persistRecordRestored(s.persist, s.persist.mup, mupKeyFor(mr), managedMupFromRoute(mr))
-		}
+		persistAppendUnrestored(s.persist, &s.persist.unrestored.Mup, saved...)
+		return nil, false
 	}
-	return errs
+	var errs []error
+	rewrite := false
+	for _, group := range groupSavedMUP(saved, s.mup) {
+		i, groupErrs := restoreLastOf(group, func(r netresource.ManagedMupRoute) error {
+			return s.restoreOneMup(ctx, r)
+		})
+		errs = append(errs, groupErrs...)
+		if i < 0 {
+			continue
+		}
+		logDroppedMUP(s.layout.logger, group[:i], group[i])
+		rewrite = rewrite || i > 0 || isLegacyMupRecordWithRTs(group[i])
+	}
+	return errs, rewrite
+}
+
+// restoreOneMup re-advertises one saved route; one that fails is kept
+// unrestored.
+func (s *BgpRouteServer) restoreOneMup(ctx context.Context, r netresource.ManagedMupRoute) error {
+	mr, err := s.mupRouteFromRecord(r)
+	if err == nil {
+		err = pushMUPRoute(ctx, s.mup, mr)
+	}
+	if err != nil {
+		persistAppendUnrestored(s.persist, &s.persist.unrestored.Mup, r)
+		return fmt.Errorf("restore bgp mup %s: %w", managedMupID(r), err)
+	}
+	key := mupKeyFor(mr)
+	persistRecordRestored(s.persist, s.persist.mup, key, managedMupFromRoute(mr))
+	s.recordAdvertisedMupLocked(key, mr)
+	return nil
+}
+
+// mupRouteFromRecord rebuilds the route a saved BgpAdvertiseMup record
+// advertises.
+func (s *BgpRouteServer) mupRouteFromRecord(rec netresource.ManagedMupRoute) (bgp.MUPRoute, error) {
+	return s.mupRouteFromRecordWith(rec, s.layout)
+}
+
+// mupRouteFromRecordWith is mupRouteFromRecord deriving the SID attributes
+// with layout.
+func (s *BgpRouteServer) mupRouteFromRecordWith(rec netresource.ManagedMupRoute, layout mupSIDLayout) (bgp.MUPRoute, error) {
+	mr, err := parseManagedMUPRoute(rec)
+	if err != nil {
+		return bgp.MUPRoute{}, err
+	}
+	mr = adoptLegacyMupRouteTargets(rec, mr, s.vrfBindings)
+	mr.RD = canonicalizeRD(s.mup, mr.RD)
+	mr = resolveMUPRouteTargets(mr, s.vrfBindings)
+	return fillMUPSIDAttrs(mr, s.locators, layout), nil
 }
 
 func (s *BgpRouteServer) restoreEVPN(ctx context.Context, saved *netresource.ManagedBgpRoutes) []error {
@@ -752,12 +818,14 @@ func (s *BgpRouteServer) buildEvpnPrefixRoute(
 
 func (s *BgpRouteServer) rollbackBgpMup(ctx context.Context, cur bgp.MUPRoute, prev netresource.ManagedMupRoute, hadPrev bool) error {
 	if hadPrev {
-		if mr, err := parseManagedMUPRoute(prev); err == nil {
-			rawRD := mr.RD
-			mr.RD = canonicalizeRD(s.mup, mr.RD)
-			mr.RTs = fillMUPExportRTsWithRD(mr, rawRD, s.vrfBindings)
-			mr.SIDStructure = fillMUPSIDStructure(mr, s.locators, s.layout)
-			return pushMUPRoute(ctx, s.mup, mr)
+		if mr, err := s.mupRouteFromRecord(prev); err == nil {
+			if err := pushMUPRoute(ctx, s.mup, mr); err != nil {
+				return err
+			}
+			// The route targets of a route that follows its binding are
+			// read again here, so record what went out.
+			s.recordAdvertisedMupLocked(mupKeyFor(mr), mr)
+			return nil
 		}
 	}
 	return withdrawMUPRoute(ctx, s.mup, cur)

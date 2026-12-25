@@ -192,7 +192,7 @@ func (i *Instance) hostApplyBegin(ctx context.Context, kind int32) int64 {
 	}
 	gen, err := i.ops.ApplyBegin(uint32(kind))
 	if err != nil {
-		i.logger.Warn("plugin apply_begin failed", zap.Int32("kind", kind), zap.Error(err))
+		i.applyLog.Warn(i.logger, "plugin apply_begin failed", err.Error(), zap.Int32("kind", kind))
 		return 0
 	}
 	return int64(gen)
@@ -205,7 +205,11 @@ func (i *Instance) hostApplyPut(ctx context.Context, mod api.Module, generation 
 	if generation <= 0 || ctx.Err() != nil {
 		return StatusInvalid
 	}
-	if length < 0 || int(length) > i.limits.MaxBufferBytes {
+	if length < 0 {
+		return StatusInvalid
+	}
+	if int(length) > i.limits.MaxBufferBytes {
+		RefusePut(i.ops, &i.applyLog, i.logger, uint64(generation), int(length), i.limits.MaxBufferBytes)
 		return StatusInvalid
 	}
 	var chunk []byte
@@ -219,7 +223,7 @@ func (i *Instance) hostApplyPut(ctx context.Context, mod api.Module, generation 
 		chunk = append([]byte(nil), raw...)
 	}
 	if err := i.ops.ApplyPut(uint64(generation), chunk); err != nil {
-		i.logger.Warn("plugin apply_put failed", zap.Error(err))
+		i.applyLog.Warn(i.logger, "plugin apply_put failed", err.Error())
 		return StatusInvalid
 	}
 	return StatusOK
@@ -238,11 +242,11 @@ func (i *Instance) hostApplyCommit(ctx context.Context, generation int64) int32 
 	}
 	if err := ctx.Err(); err != nil {
 		i.ops.ApplyAbort(uint64(generation))
-		i.logger.Warn("plugin apply_commit after its call ended", zap.Error(err))
+		i.applyLog.Warn(i.logger, "plugin apply_commit after its call ended", err.Error())
 		return StatusInternal
 	}
 	if err := ApplyCommit(ctx, i.ops, uint64(generation)); err != nil {
-		i.logger.Warn("plugin apply_commit failed", zap.Error(err))
+		i.applyLog.Warn(i.logger, "plugin apply_commit failed", err.Error())
 		return commitStatus(err)
 	}
 	return StatusOK
