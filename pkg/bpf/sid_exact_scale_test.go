@@ -82,3 +82,44 @@ func TestSidExactReadDoesNotWalkTheMap(t *testing.T) {
 		t.Errorf("%d exact reads in a map of %d took %.1f walks", 2*reads, count, float64(took)/float64(walk))
 	}
 }
+
+// A removal with a hold time frees the builtin aux of the SID once the
+// held marker is written, in a few lookups. It used to count the aux
+// references of every entry, a walk per removal on top of the exact read.
+func TestSidHeldRemovalDoesNotWalkTheMap(t *testing.T) {
+	if !lpmNextKeyExact() {
+		t.Skip("NextKey of this kernel is not exact: an exact read that hits walks the keys")
+	}
+	const n, removals = 4000, 200
+	m := sidScaleOps(t, n)
+	m.sidHoldTime = holdTime
+	nh := nexthopBytes(t, "fe80::1")
+	prefix := func(i int) string { return fmt.Sprintf("fd00:9:0:2::%x/128", i+1) }
+	idx := make([]uint32, removals)
+	for i := range removals {
+		if err := m.CreateSidFunctionAs(prefix(i), &SidFunctionEntry{Action: actionEndX}, NewSidAuxNexthop(nh), OwnerRPC, idA); err != nil {
+			t.Fatal(err)
+		}
+		idx[i] = uint32(auxIndexOf(t, m, prefix(i)))
+	}
+	count, walk := sidWalk(t, m)
+	start := time.Now()
+	for i := range removals {
+		if err := m.DeleteSidFunction(prefix(i), OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+	}
+	took := time.Since(start)
+	t.Logf("%d held removals %v, one walk of %d keys %v", removals, took, count, walk)
+	for i := range removals {
+		if e, ok, err := m.exactSidFunctionEntry(mustKey(t, prefix(i))); err != nil || !ok || e != heldSidEntry {
+			t.Fatalf("%s: %+v %v %v, want the held marker", prefix(i), e, ok, err)
+		}
+		if owner := m.auxAlloc.OwnerOf(idx[i]); owner != "" {
+			t.Fatalf("aux %d of %s still owned by %q after its removal", idx[i], prefix(i), owner)
+		}
+	}
+	if took > 10*walk {
+		t.Errorf("%d held removals in a map of %d took %.1f walks", removals, count, float64(took)/float64(walk))
+	}
+}
