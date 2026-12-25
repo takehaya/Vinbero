@@ -308,6 +308,24 @@ API から登録した以下の BGP 制御状態は、`pin_maps` の有無にか
 - 作成・更新 RPC で `state.json` への保存に失敗した場合は、メモリ・applier・GoBGP の変更をロールバックして item ごとのエラーを返します。削除・withdraw RPC では `state.json` からの削除に失敗すると BGP 経路を withdraw せずにエラーを返します
 - これらの field にこの版が知らないキーが含まれる場合、他の runtime record と同じく起動を拒否します
 
+### runtime の BGP peer・policy・IRB
+
+API から登録した BGP の peer と policy の状態、および IRB も、`pin_maps` の有無にかかわらず `state.json` に保存します。
+
+- `runtime_bgp_peers`、`runtime_bgp_peer_groups`、`runtime_bgp_dynamic_neighbors`: `PeerAdd` / `PeerUpdate`、`PeerGroupPut`、`DynamicNeighborAdd` で追加した peer、peer group、dynamic neighbor の範囲。`PeerEnable` / `PeerDisable` で設定した admin state も含みます。`PeerDelete`、`PeerGroupDelete`、`DynamicNeighborDelete` で消えます。認証は参照 (`file:` / `env:`) として保存し、secret そのものは保存しません
+- `runtime_tcp_ao_keychains`: `TcpAoKeychainPut` で登録した TCP-AO keychain と、その master key への参照。`TcpAoKeychainDelete` で消えます
+- `runtime_bgp_defined_sets`、`runtime_bgp_policies`、`runtime_bgp_policy_assignments`: `BgpPolicyService` で登録した defined set、route policy、policy assignment
+- `irbs`: `VrfIrbAttach` で bridge domain に付けた IRB (L3 VRF、anycast gateway の MAC とアドレス、mode、ARP / ND suppression)。`VrfIrbDetach` で消えます
+
+挙動は次のとおりです。
+
+- BGP の記録は `--bgp-enabled` で起動したときだけ、GoBGP speaker の起動後、listen の前に復元します。順序は defined set、policy、policy assignment、続いて keychain、peer group、peer、dynamic neighbor の範囲です。`--bgp-enabled` なしで起動したときは、これらの field をそのまま保持します。IRB は毎回の起動で、使う bridge と VRF の後に復元します
+- BGP の peer、peer group、dynamic neighbor の範囲、keychain、defined set、policy、policy assignment のうち、config file が同じ名前、アドレス、prefix で宣言するようになったものは config から取り、保存済みの記録は警告を出して消します
+- 使えない記録があると起動を拒否します。この版が知らないキー、parse できない値、peer group や keychain が存在しない peer、peer や peer group が使う `send_id` を持たない keychain、解決できない認証の参照、存在しない defined set や policy を参照する policy、設定できない IRB です。エラーは記録を示すので、`state.json` で直すか消してから起動し直してください。こうした状態を保存する変更は API が拒否します。`TcpAoKeychainPut` は peer や peer group が使う `send_id` を落とす key を拒否し (GoBGP にまだ入っていない pending の unnumbered peer も含みます)、`TcpAoKeychainDelete` は使用中の keychain を拒否します
+- runtime の peer への RPC が失敗したときは、GoBGP も記録の内容に戻します。GoBGP が変更を受け付けた後で、その後の手順 (policy の override、admin state を待つ 2 秒) が失敗した場合です。失敗した `PeerAdd` は peer を GoBGP から消し直し、失敗した `PeerUpdate` は前の設定を、失敗した `PeerEnable` / `PeerDisable` は前の admin state を戻します。戻すのにも失敗したときはエラーを log に出します。失敗した `PeerUpdate` の間に GoBGP から消え、足し直せなかった peer は記録も消えます。config で宣言した peer への `PeerEnable` / `PeerDisable` は何も保存せず、失敗しても admin state は GoBGP にあるままです。`PeerAdd` は、実行中に client が待つのをやめても最後まで行います
+- policy assignment の変更の後の soft reset が失敗した場合 (間に dynamic neighbor の session が切れた場合など)、変更そのものは効いているので保存し、RPC は reset のエラーを返します。reset は `vinbero bgp peer reset --neighbor <peer> --direction soft-in` (または `soft-out`) でやり直してください。global の assignment では peer ごとに行います
+- これらの field より古い vinberod (v0.1.1 以前) は、これらを読まず、次に `state.json` を書くときに消します。そうした downgrade の前に `state.json` の写しを取ってください
+
 ### 1 つの host で複数の vinberod
 
 1 つの host で複数の vinberod を動かすときは、`settings.state_path` をそれぞれ別にします。`settings.pin_maps.path` も別にします。`pin_maps` を無効にしていても、起動時にこの path の下の `links/` に残った link を外すためです (`graceful_restart` が無効のとき)。同じ file を共有すると、ほかの daemon の回線を自分の interface と照合して消し、ほかの daemon の locator、Ethernet Segment、policy を自分のものとして戻します (examples は daemon ごとに別の file を使います)。plugin の記録も別にします。XDP / TC plugin の記録は state file と同じ directory の `xdp-plugins/` に置くので、plugin を登録する daemon では `settings.state_path` を directory から分けます。control-plane plugin の記録は `settings.cplane_plugins.path` で分けます。この 2 つの directory には lock を取りません。
