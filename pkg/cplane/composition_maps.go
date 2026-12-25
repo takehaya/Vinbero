@@ -631,19 +631,21 @@ func (s *compositionMaps) flush(owner bpf.OwnerTag) error {
 		s.flushOwesReplay[owner] = struct{}{}
 	}
 	delete(s.restored, owner)
-	s.mu.Unlock()
-	if err := s.apply(owner, nil, nil); err != nil {
-		// The entries may still be there; the flush that removes them asks.
-		return err
-	}
-	s.mu.Lock()
+	// Both are removed: an uplink that cannot be removed does not keep the
+	// FDB entries and BD peers forwarding until its removal succeeds.
+	uplinkErr := s.applyUplinks(owner, nil, false)
+	evpnErr := s.applyEVPN(owner, nil, false)
 	_, owed := s.flushOwesReplay[owner]
-	delete(s.flushOwesReplay, owner)
+	if evpnErr == nil {
+		delete(s.flushOwesReplay, owner)
+	}
 	s.mu.Unlock()
-	if owed && s.fdbRemoved != nil {
+	// With evpnErr the entries may still be there; the flush that removes
+	// them asks.
+	if owed && evpnErr == nil && s.fdbRemoved != nil {
 		s.fdbRemoved()
 	}
-	return nil
+	return errors.Join(uplinkErr, evpnErr)
 }
 
 func countOwner[K comparable](entries map[K]bpf.OwnerTag, owner bpf.OwnerTag) int {
@@ -742,8 +744,6 @@ func (s *compositionMaps) prune(owner bpf.OwnerTag, u []uplinkDesired, e []peerD
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.applyUplinks(owner, u, false); err != nil {
-		return err
-	}
-	return s.applyEVPN(owner, e, false)
+	// Both are pruned, as in flush.
+	return errors.Join(s.applyUplinks(owner, u, false), s.applyEVPN(owner, e, false))
 }
