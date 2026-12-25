@@ -82,6 +82,9 @@ type SidFunctionServer struct {
 	// afterCircuitRead runs between the proxy circuit read and the delete
 	// in removeOneSidFunction; nil outside tests.
 	afterCircuitRead func(prefix string)
+	// afterCircuitBind runs between the proxy circuit bind and the SID
+	// write in createOneSidFunction; nil outside tests.
+	afterCircuitBind func(prefix string)
 	// vrfPorts lists the VRF member ports whose packets local SIDs take
 	// (vrf.Manager.SIDPortsWithoutAC); nil checks nothing.
 	vrfPorts     func() ([]vrf.SIDPort, error)
@@ -321,22 +324,34 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 	// draft's one-proxy-per-IFACE-IN rule is enforced atomically
 	// (CreateServiceIngress uses a no-exist update). The defer unbinds it
 	// again when any later step fails.
+	rebound := false
 	if isProxyAction(v1.Srv6LocalAction(entry.Action)) {
-		unbind, err := s.bindProxyCircuit(sidFunc)
+		unbind, changed, err := s.bindProxyCircuit(sidFunc)
 		if err != nil {
 			return err
 		}
+		rebound = changed
 		defer func() {
 			if !committed {
 				unbind()
 			}
 		}()
 	}
+	if s.afterCircuitBind != nil {
+		s.afterCircuitBind(sidFunc.TriggerPrefix)
+	}
 
 	if err := s.writeSidFunction(sidFunc, entry, aux, id); err != nil {
 		return err
 	}
 	committed = true
+
+	// The bind dropped the End.AD cache row of a changed binding, but until
+	// the write above the old entry still took forward packets and could
+	// learn the row again with its old header. Drop it once more.
+	if rebound {
+		_ = s.mapOps.DeleteAdCache(sidFunc.GetIfaceIn(), uint16(sidFunc.GetVlanIn()))
+	}
 
 	// The uA that used to live here is gone, so its function CSID goes back
 	// to the locator pool.
@@ -359,17 +374,18 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 // bindProxyCircuit binds the return circuit of the proxy SID sidFunc and
 // returns how to undo the bind: a fresh bind is unbound, a same-SID re-bind
 // restores the previous binding instead of leaving the circuit
-// half-updated.
-func (s *SidFunctionServer) bindProxyCircuit(sidFunc *v1.SidFunction) (func(), error) {
+// half-updated. changed reports a binding replaced by a different one
+// (bpf.ServiceIngressChanged).
+func (s *SidFunctionServer) bindProxyCircuit(sidFunc *v1.SidFunction) (undo func(), changed bool, err error) {
 	ingress, err := s.buildServiceIngress(sidFunc)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	ifaceIn := sidFunc.GetIfaceIn()
 	vlanIn := uint16(sidFunc.GetVlanIn())
 	prev, err := s.mapOps.CreateServiceIngress(ifaceIn, vlanIn, ingress)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	return func() {
 		if prev == nil {
@@ -377,7 +393,7 @@ func (s *SidFunctionServer) bindProxyCircuit(sidFunc *v1.SidFunction) (func(), e
 		} else {
 			_ = s.mapOps.RestoreServiceIngress(ifaceIn, vlanIn, prev)
 		}
-	}, nil
+	}, prev != nil && bpf.ServiceIngressChanged(prev, ingress), nil
 }
 
 // writeSidFunction writes the SID entry of sidFunc owned by the RPC and

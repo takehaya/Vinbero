@@ -1278,9 +1278,13 @@ func SidAuxB6PolicyData(entry *SidAuxEntry) *HeadendEntry {
 // attempt by a different SID is a conflict while that SID is a proxy on
 // this circuit. A binding whose SID is not (a crash between the bind and
 // the SID write, or an unbind that failed) belongs to nobody and is taken
-// over the same way, and the End.AD cache row learned for it is dropped.
-// The callers serialize binds (SidFunctionServer.mu), so the owner cannot
-// appear between the check and the update.
+// over the same way. The callers serialize binds (SidFunctionServer.mu),
+// so the owner cannot appear between the check and the update.
+//
+// An End.AD cache row learned on the circuit is dropped whenever the
+// binding changes (another SID, behavior or inner type): its outer header
+// was learned for the old binding. An identical re-apply keeps it, because
+// End.AD drops return packets while the row is missing.
 func (m *MapOperations) CreateServiceIngress(ifindex uint32, vlanID uint16, entry *ServiceIngressEntry) (*ServiceIngressEntry, error) {
 	defer m.encapWrote(serviceIngressDst(entry)...)
 	key := ServiceIngressKey{Ifindex: ifindex, VlanId: vlanID}
@@ -1309,10 +1313,24 @@ func (m *MapOperations) CreateServiceIngress(ifindex uint32, vlanID uint16, entr
 	if err := m.objs.ServiceIngressMap.Update(&key, entry, ebpf.UpdateAny); err != nil {
 		return nil, fmt.Errorf("failed to update service ingress entry: %w", err)
 	}
-	if existing.Sid != entry.Sid {
+	if ServiceIngressChanged(&existing, entry) {
 		_ = m.objs.AdCacheMap.Delete(&key)
 	}
 	return &existing, nil
+}
+
+// ServiceIngressChanged reports whether next binds a circuit differently
+// from prev in a way that makes an End.AD cache row learned for prev stale:
+// another SID, behavior or inner type.
+func ServiceIngressChanged(prev, next *ServiceIngressEntry) bool {
+	return prev.Sid != next.Sid || prev.Behavior != next.Behavior || prev.InnerTypeMask != next.InnerTypeMask
+}
+
+// DeleteAdCache drops the End.AD cache row of the circuit {ifindex, vlan};
+// a missing row is no error.
+func (m *MapOperations) DeleteAdCache(ifindex uint32, vlanID uint16) error {
+	key := ServiceIngressKey{Ifindex: ifindex, VlanId: vlanID}
+	return deleteMapKey(m.objs.AdCacheMap, &key)
 }
 
 // proxySIDOwnsCircuit reports whether the SID sid is a proxy SID (End.AS,

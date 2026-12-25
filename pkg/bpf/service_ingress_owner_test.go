@@ -104,3 +104,38 @@ func TestServiceIngressTakesOverBindingWithoutOwner(t *testing.T) {
 		})
 	}
 }
+
+// A same-SID re-bind that changes the behavior or the inner type drops the
+// End.AD cache row: its outer header was learned for the old binding (an
+// IPv4 next header on an IPv6 circuit). An identical re-apply keeps it,
+// because End.AD drops return packets until the row is learned again.
+func TestServiceIngressRebindDropsStaleAdCache(t *testing.T) {
+	h := newXDPTestHelper(t)
+	const sid = "fc00:52::a"
+	cases := []struct {
+		name     string
+		behavior uint8
+		mask     uint8
+		kept     bool
+	}{
+		{"identical", SvcRetAD, SvcInnerIPv4, true},
+		{"inner type", SvcRetAD, SvcInnerIPv6, false},
+		{"behavior", SvcRetAM, SvcInnerIPv4, false},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ifindex := uint32(560 + i)
+			t.Cleanup(func() { _ = h.mapOps.DeleteServiceIngress(ifindex, 0) })
+			if _, err := h.mapOps.CreateServiceIngress(ifindex, 0, proxyIngress(sid, SvcRetAD, SvcInnerIPv4)); err != nil {
+				t.Fatalf("bind: %v", err)
+			}
+			seedAdCache(t, h, ifindex, 0)
+			if _, err := h.mapOps.CreateServiceIngress(ifindex, 0, proxyIngress(sid, tc.behavior, tc.mask)); err != nil {
+				t.Fatalf("re-bind: %v", err)
+			}
+			if got := hasAdCache(h, ifindex, 0); got != tc.kept {
+				t.Errorf("End.AD cache row kept = %v, want %v", got, tc.kept)
+			}
+		})
+	}
+}

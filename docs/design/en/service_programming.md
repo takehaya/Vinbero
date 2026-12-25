@@ -39,7 +39,7 @@ flush works through per-prefix, owner-scoped deletes. Collecting the circuits of
 
 `service_ingress_map` is written by the control plane and read by the data plane, so it is registered in the read-only partition; `ad_cache_map` is written by the forward-path BPF, so it is registered in the read-write partition. `service_return_progs` is not in `ValidTailCallMaps`, so that plugins cannot tail-call into it. `settings.entries.service_ingress.capacity` sets the capacity of both maps together.
 
-`service_ingress_map` is pinned. `ad_cache_map` is not pinned, so that stale cached headers are not replayed into a chain that changed across a restart.
+`service_ingress_map` is pinned. `ad_cache_map` is not pinned, so that stale cached headers are not replayed into a chain that changed across a restart. For the same reason, a re-bind of the same SID that changes its behavior or inner type drops the circuit's row, as an unbind does; an identical re-apply keeps it, because End.AD drops return packets until the row is learned again.
 
 ## End.AS static proxy
 
