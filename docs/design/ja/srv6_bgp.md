@@ -359,7 +359,7 @@ flowchart LR
 
 ### EVPN の経路を複数の neighbor から受けた場合
 
-route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だけ届きます。applier は RT1 (per-ES と per-EVI)、RT2、RT3 の経路を neighbor ごと (ADD-PATH では path ごと) に覚えます。RT2 と RT3 は、NLRI ごとに 1 本を選んで data plane に反映します。RT1 は選ばずに、すべての経路を数えます。per-ES の経路がどれか 1 本でも PE を指している間、その PE を segment に接続しているものとして扱い、per-EVI の経路が指す PE のうち接続しているものを aliasing の member にします。RT4 も neighbor ごとに数えます。
+route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だけ届きます。applier は RT1 (per-ES と per-EVI)、RT2、RT3 の経路を neighbor ごと (ADD-PATH では path ごと) に覚えます。RT2 と RT3 は、NLRI ごとに 1 本を選んで data plane に反映します。RT1 は選ばずに、すべての経路を数えます。per-ES の経路がどれか 1 本でも PE を指している間、その PE を segment に接続しているものとして扱い、per-EVI の経路が指す PE のうち接続しているものを aliasing の member にします。ただし、segment の per-ES の経路のどれかが Single-Active と言っていれば、どの PE のものであっても aliasing しません ([ecmp.md](./ecmp.md) を参照)。RT4 も neighbor ごとに数えます。
 
 - 選ぶ順は、neighbor のアドレスの小さい順、同じ neighbor なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH、MED は見ません。
 - 選んだ経路が withdraw されると、残りの経路へ切り替えます。切り替えでは、新しい bd_peer を用意し、RT2 なら FDB エントリを書き換えてから、古い bd_peer を外します。bd_peer の index が満杯のときなど、選んだ経路の bd_peer を用意できない間は、次の順の経路を使います。どの経路も用意できなければ、古い bd_peer を外して index を空けてからもう一度試します。ただし、RT2 の経路が古い bd_peer と同じ SID を指していて、その bd_peer の書き直しに失敗したときは、古い状態を残し、追跡している状態を書き直す処理でやり直します。古い bd_peer を外すと、作り直しに source locator が要り、locator が無い間は MAC を失うためです。FDB エントリ、flood 用 bd_peer、aliasing の member を撤去するのは、最後の経路が withdraw されたときだけです。gobgp は残った経路を送り直さないので、applier が覚えておきます。bd_peer を外すときは、data plane がその bd_peer の背後で学習した remote の MAC も、index を別の bd_peer に渡す前に消します。残すと、同じ index に入る別の bd_peer へ既知 unicast が届くためです。

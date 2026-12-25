@@ -436,7 +436,7 @@ func (a *Applier) syncEVPNPerES(k evpnRouteKey, src bgp.PathSource, old, r *bgp.
 	was := esMemberKey{esi: k.esi, pe: withdrawnPE}
 	if old != nil {
 		was.pe = old.NextHop
-		delete(a.evpn.esAD[was], id)
+		a.evpn.dropESAD(was, id)
 	}
 	leaves := was.pe != "" && k.esi != [bpf.ESILen]byte{} && len(a.evpn.esAD[was]) == 0 && (r == nil || r.NextHop != was.pe)
 	_, marked := a.evpn.esWithdrawn[was]
@@ -481,15 +481,42 @@ func (a *Applier) markDeparted(m esMemberKey) {
 // withdrawal had taken away come back with it: BGP does not send their
 // unchanged RT2s again.
 func (a *Applier) attachES(m esMemberKey, id esADPath, singleActive, llgrStale bool) {
-	if a.evpn.esAD[m] == nil {
-		a.evpn.esAD[m] = make(map[esADPath]esADEntry)
-	}
-	a.evpn.esAD[m][id] = esADEntry{singleActive: singleActive, llgrStale: llgrStale}
+	a.evpn.putESAD(m, id, esADEntry{singleActive: singleActive, llgrStale: llgrStale})
 	_, returned := a.evpn.esWithdrawn[m]
 	delete(a.evpn.esWithdrawn, m)
 	a.reconcileESDestsForESI(m.esi)
 	if returned {
 		a.syncRT2sOver(m)
+	}
+}
+
+// putESAD records path id's entry e for m in esAD and keeps esSingleActive.
+// Caller holds evpnMu.
+func (t *evpnTable) putESAD(m esMemberKey, id esADPath, e esADEntry) {
+	t.dropESAD(m, id)
+	if t.esAD[m] == nil {
+		t.esAD[m] = make(map[esADPath]esADEntry)
+	}
+	t.esAD[m][id] = e
+	if e.singleActive {
+		t.esSingleActive[m.esi]++
+	}
+}
+
+// dropESAD removes path id's entry for m from esAD, if it has one, and keeps
+// esSingleActive. It leaves an empty map for m, which the caller removes.
+// Caller holds evpnMu.
+func (t *evpnTable) dropESAD(m esMemberKey, id esADPath) {
+	e, ok := t.esAD[m][id]
+	if !ok {
+		return
+	}
+	delete(t.esAD[m], id)
+	if !e.singleActive {
+		return
+	}
+	if t.esSingleActive[m.esi]--; t.esSingleActive[m.esi] <= 0 {
+		delete(t.esSingleActive, m.esi)
 	}
 }
 

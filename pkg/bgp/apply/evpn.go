@@ -300,6 +300,11 @@ type evpnTable struct {
 	// {bd, ESI}, and macContribs the RT2 ledger entries sharing one data-plane
 	// {bd, MAC} key.
 	esAD map[esMemberKey]map[esADPath]esADEntry
+	// esSingleActive counts, per ESI, the paths in esAD that set the
+	// Single-Active bit, whichever PE they attach: one is enough to keep the
+	// whole segment from being aliased (see collectESMembers). Kept by
+	// putESAD and dropESAD.
+	esSingleActive map[[bpf.ESILen]byte]int
 	// perESRoutes and perEVIRoutes count the Ethernet A-D NLRIs in paths.
 	perESRoutes  int
 	perEVIRoutes int
@@ -413,6 +418,7 @@ func newEVPNTable() *evpnTable {
 		mobility:         newMobilityTable(),
 		esLocal:          make(map[[bpf.ESILen]byte]struct{}),
 		esRefusedLocal:   make(map[[bpf.ESILen]byte]struct{}),
+		esSingleActive:   make(map[[bpf.ESILen]byte]int),
 	}
 }
 
