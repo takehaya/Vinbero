@@ -1425,11 +1425,12 @@ set can be declared again after the quota is lowered.
 A declaration's size is not its wire size but what the host allocates to decode it (the struct of each
 message, strings, and the arrays of repeated fields), because an empty entry is 2 bytes on the wire and
 over 100 decoded. The limit is twice the earlier limit on the wire size (512 bytes per allowed entry,
-never below 16 MiB) plus 6144 bytes per entry. An entry the host takes, even alone in a chunk, costs no
-more than twice its wire size plus 6144 bytes (a headend with ten segments is about 1.2 KiB for 514
-bytes; a route with 32 large communities and 16 sub-sub-TLVs of 1 byte, among the costliest per wire
-byte, about 4.7 KiB for 269), so a declaration within the earlier limit is still within it. Only
-unknown fields, which the host does not read, and a group without headends naming small numbers as
+never below 16 MiB) plus 6144 bytes per entry. An entry the host takes, in the form a protobuf encoder
+writes, even alone in a chunk, costs no more than twice its wire size plus 6144 bytes (a headend with ten
+segments is about 1.2 KiB for 514 bytes; a route with 32 large communities and 16 sub-sub-TLVs of 1 byte,
+among the costliest per wire byte, about 4.6 KiB for 269), so a declaration within the earlier limit is
+still within it. Only forms no encoder writes (unknown fields, which the host does not read, a field given
+more than once, packed values split over records) and a group without headends naming small numbers as
 sources (the host hands out only large ones) cost more. At the default quotas the limit is 56 MiB,
 80 MiB for a composition. The host checks this size and that the transaction exists before it decodes
 a chunk, and refuses a chunk over the limit without decoding it.

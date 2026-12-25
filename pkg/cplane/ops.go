@@ -519,15 +519,17 @@ const (
 // over a hundred decoded.
 //
 // The limit was once on the wire bytes alone: 512 per entry the entry
-// limit allows, never below 16 MiB. An entry the host takes costs at most
-// twice its wire bytes and 6144 more, in a chunk of its own as well (a
-// headend with ten full-length segments about 1.2 KiB for 514 wire bytes;
-// a route with 32 large communities and 16 sub-sub-TLVs of one byte,
-// among the costliest per wire byte, about 4.7 KiB for 269), so the limit
-// on the cost is twice that wire limit and 6144 per entry: nothing the
-// wire limit took is refused for its size. Only unknown fields, which the
-// host ignores, and a group without headends naming small numbers as
-// sources, where the host hands out only large ones, cost more. At the
+// limit allows, never below 16 MiB. An entry the host takes, in the form
+// a protobuf encoder writes, costs at most twice its wire bytes and 6144
+// more, in a chunk of its own as well (a headend with ten full-length
+// segments about 1.2 KiB for 514 wire bytes; a route with 32 large
+// communities and 16 sub-sub-TLVs of one byte, among the costliest per
+// wire byte, about 4.6 KiB for 269), so the limit on the cost is twice
+// that wire limit and 6144 per entry: nothing the wire limit took is
+// refused for its size. Only forms no encoder writes (unknown fields, a
+// field given more than once, packed values split over records) and a
+// group without headends naming small numbers as sources, where the host
+// hands out only large ones, cost more. At the
 // default quotas the limit is 56 MiB, 80 MiB for a composition; at the
 // entry ceiling 896 MiB.
 const (

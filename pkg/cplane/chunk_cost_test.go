@@ -172,12 +172,13 @@ func TestChunkCostBoundsWhatDecodingAllocates(t *testing.T) {
 	}
 }
 
-// Every entry as large as the host takes, of each kind, costs at most
-// twice its wire bytes and transactionEntryBytes more. So a declaration
-// within the earlier limit on its wire bytes is within the limit on its
-// cost (byteLimit), and nothing that limit took is refused now, but for
-// unknown fields, which the host ignores, and groups without headends
-// naming small numbers as sources, which the host never hands out.
+// Every entry as large as the host takes, of each kind, in the form an
+// encoder writes, costs at most twice its wire bytes and
+// transactionEntryBytes more. So a declaration within the earlier limit on
+// its wire bytes is within the limit on its cost (byteLimit), and nothing
+// that limit took is refused now, but for forms no encoder writes and
+// groups without headends naming small numbers as sources, which the host
+// never hands out.
 func TestTheLargestEntriesFitTheLimitTheyHadOnTheWire(t *testing.T) {
 	seg := strings.Repeat("ffff:", 7) + "ffff"
 	headend := &v1.PluginHeadendEntry{TriggerPrefix: "2001:db8:ffff:ffff:ffff:ffff:ffff:0/112", SrcAddr: seg, Vrf: strings.Repeat("v", 15), Mode: 31}
