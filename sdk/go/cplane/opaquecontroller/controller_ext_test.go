@@ -630,8 +630,18 @@ func TestHeadendGating(t *testing.T) {
 		c, _ := newController(t, `{"behavior":65360}`,
 			withGrants(receiverGrants, func(g *cplane.Grants) { g.HeadendPrefixes = []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")} }), host)
 		c.Update([]cplane.Event{route(t), replayEvent(cplane.EventEndOfReplay)})
-		if len(host.decls) != 0 {
-			t.Fatalf("declared %d sets with no IPv4 prefix to receive", len(host.decls))
+		if sets := headendSets(t, host); len(sets) != 1 || len(sets[0]) != 0 {
+			t.Fatalf("headend sets %v with no IPv4 prefix to receive, want one empty set", sets)
+		}
+	})
+	t.Run("no receive prefix inside the grants", func(t *testing.T) {
+		// Re-registered with receive prefixes the grants do not hold: the
+		// earlier instance's headends are removed with an empty set.
+		host := &recordingHost{features: allFeatures}
+		c, _ := newController(t, `{"behavior":65360,"receive_prefixes":["10.9.0.0/16"]}`, receiverGrants, host)
+		c.Update([]cplane.Event{route(t), replayEvent(cplane.EventEndOfReplay)})
+		if sets := headendSets(t, host); len(sets) != 1 || len(sets[0]) != 0 {
+			t.Fatalf("headend sets %v, want one empty set", sets)
 		}
 	})
 	t.Run("end of a non-BGP replay", func(t *testing.T) {

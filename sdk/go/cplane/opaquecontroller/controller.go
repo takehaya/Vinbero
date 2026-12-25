@@ -78,7 +78,10 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 		wantLocal:  wantLocal,
 		localOwed:  wantLocal,
 		canAdv:     wantLocal && hasCap(grants, cplane.CapabilityAdvertise),
-		canHeadend: hasCap(grants, cplane.CapabilityHeadend) && len(cfg.receive) > 0,
+		// With no receive prefix left the headend set is still declared,
+		// empty, so the headends of an earlier instance under the same
+		// name are removed.
+		canHeadend: hasCap(grants, cplane.CapabilityHeadend),
 	}
 	if !c.canAdv && hasCap(grants, cplane.CapabilityAdvertise) {
 		if err := ignoreRefused(c.client.ApplyAdvertise(nil)); err != nil {

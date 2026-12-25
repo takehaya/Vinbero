@@ -204,9 +204,6 @@ func clipToScope(p netip.Prefix, granted []netip.Prefix) ([]netip.Prefix, bool) 
 }
 
 func (c Config) allowsReceive(p netip.Prefix) bool {
-	if len(c.receive) == 0 {
-		return true
-	}
 	for _, allowed := range c.receive {
 		if allowed.Addr().Is4() && p.Bits() >= allowed.Bits() && allowed.Contains(p.Addr()) {
 			return true
