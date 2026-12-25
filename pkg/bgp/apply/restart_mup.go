@@ -363,7 +363,7 @@ func (a *Applier) takeOverEarlierMUPT1STLocked(e mupT1STEntry) bool {
 		}
 		st.installedSID, st.headendVRF = mupEarlierRunSID, e.vrf
 		a.mupSlots.holdT1ST(mupT1STSlot{vrf: e.vrf, prefix: e.prefix}, e.owner, k)
-		a.logger.Info("graceful restart: the MUP T1ST downlink of the earlier run stays until its session, delivered again, writes it",
+		a.logger.Info("graceful restart: the earlier run's MUP T1ST downlink passes to its session, received again but not written yet",
 			zap.Uint32("vrf_id", e.vrf), zap.String("ue_prefix", e.prefix))
 		a.reconcileMUPT1STGroup(e.prefix)
 		return true
@@ -404,7 +404,7 @@ func (a *Applier) takeOverEarlierMUPT2STLocked(rk mupRecoveryKey) bool {
 		}
 		st.instance, st.installedSID = rk.instance, mupEarlierRunSID
 		a.mupSlots.holdT2ST(mupT2STSlot{instance: rk.instance, fteid: g}, rk.owner, k)
-		a.logger.Info("graceful restart: the MUP T2ST uplink of the earlier run stays until its session, delivered again, writes it",
+		a.logger.Info("graceful restart: the earlier run's MUP T2ST uplink passes to its session, received again but not written yet",
 			zap.Uint32("instance", rk.instance), zap.Stringer("endpoint", rk.endpoint), zap.Uint32("teid", rk.teid))
 		a.reconcileMUPT2STGroup(g)
 		return true

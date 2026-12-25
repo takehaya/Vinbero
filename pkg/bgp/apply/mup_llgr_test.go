@@ -215,3 +215,41 @@ func TestApplyMUP_StaleSessionKeepsTheEntryWhileTheFreshOneCannotWrite(t *testin
 		}
 	}
 }
+
+// A fresh session installed in another VRF that moves to the stale
+// session's entry takes it, also while the source locator is missing: it
+// writes with the source it was written with before.
+func TestApplyMUP_StaleSessionGivesTheEntryToAFreshOneMovingInWithoutLocator(t *testing.T) {
+	for _, uplink := range []bool{false, true} {
+		dp := newMUPOwnedUplinkFake()
+		vm := vrfbgp.NewManager()
+		rebindMUP(t, vm, map[string][]string{"vrf-a": {"100:1"}, "vrf-b": {"100:2"}})
+		vrfA, _ := vm.VRF().IDForName("vrf-a")
+		lm := testLocatorManager(t)
+		a := NewApplier(dp, lm, vm, &fakeFib{}, "LOC1", 65000, zap.NewNop())
+		a.SetTrackedRetry(func() {})
+		ev := func(rd, rt string) bgp.RouteEvent {
+			if uplink {
+				return withRTs(dupT2ST(rd, false), rt)
+			}
+			return withRTs(dupT1ST(rd, 0x100, false), rt)
+		}
+		owner := func() bpf.OwnerTag {
+			if uplink {
+				return dp.uplinkOwnerIn(vrfA, "192.0.2.100", 0x100, 32)
+			}
+			return dp.v4owners[fakeHeadendKey(vrfA, "10.1.0.1/32")]
+		}
+		a.Apply(ev("65100:1", "100:1"))
+		a.Apply(ev("65100:2", "100:2"))
+		a.Apply(stale(ev("65100:1", "100:1")))
+		if err := lm.Delete("LOC1", true); err != nil {
+			t.Fatalf("delete locator: %v", err)
+		}
+		rebindMUP(t, vm, map[string][]string{"vrf-a": {"100:1", "100:2"}, "vrf-b": {"100:9"}})
+		a.ReconcileMUPUplinkInstances()
+		if got := owner(); got != bpf.OwnerBGPMUP(65000, "65100:2") {
+			t.Errorf("uplink=%v: entry in vrf-a owned by %q, want the fresh 65100:2 that moved in", uplink, got)
+		}
+	}
+}

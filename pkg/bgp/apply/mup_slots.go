@@ -334,7 +334,7 @@ func (a *Applier) mupT1STYields(key mupT1STKey, st *mupSessionState, vrfID uint3
 		if base, layout := a.resolveInterworkSID(p, ep); base == "" || layout.err != nil {
 			continue
 		}
-		if _, embedded := a.mupGTP4DownlinkSrc(&p.route, ep); embedded || a.mupHasEncapSource() {
+		if _, embedded := a.mupGTP4DownlinkSrc(&p.route, ep); embedded || a.mupHasEncapSource(p) {
 			return a.mupSessionOwner(p), true
 		}
 	}
@@ -342,7 +342,7 @@ func (a *Applier) mupT1STYields(key mupT1STKey, st *mupSessionState, vrfID uint3
 }
 
 func (a *Applier) mupT2STYields(key mupT2STKey, st *mupSessionState) (bpf.OwnerTag, bool) {
-	if !st.llgrStale || !a.mupHasEncapSource() {
+	if !st.llgrStale {
 		return "", false
 	}
 	for _, k := range a.mupT2STGroupKeys(mupFTEIDOf(key)) {
@@ -353,18 +353,21 @@ func (a *Applier) mupT2STYields(key mupT2STKey, st *mupSessionState) (bpf.OwnerT
 		if inst, accepted := a.mupVRFForRoute(p.fam, &p.route); !accepted || inst != st.instance {
 			continue
 		}
-		if a.resolveDirectSID(&p.route) != "" {
+		if a.resolveDirectSID(&p.route) != "" && a.mupHasEncapSource(p) {
 			return a.mupSessionOwner(p), true
 		}
 	}
 	return "", false
 }
 
-// mupHasEncapSource reports whether a session that has not been written
-// yet has an outer source to write with (mupEncapSource).
-func (a *Applier) mupHasEncapSource() bool {
-	_, err := a.encapSource()
-	return err == nil
+// mupHasEncapSource reports whether session p has an outer source to write
+// with: the source locator's, or for a session written before the one it
+// was written with (mupEncapSource).
+func (a *Applier) mupHasEncapSource(p *mupSessionState) bool {
+	if _, err := a.encapSource(); err == nil {
+		return true
+	}
+	return p.installedSID != "" && (p.locatorSrc != [16]byte{} || p.installedSrc != [16]byte{})
 }
 
 // mupT1STGroupKeys returns the sessions of one downlink group in the order
