@@ -22,7 +22,10 @@ func sharedHeadend(t *testing.T, maps HeadendMapOps) *headend.Reconciler {
 	return r
 }
 
-func TestSharedHeadendRejectsConflictBeforePruning(t *testing.T) {
+// A set that names another owner's key is refused: nothing is created or
+// changed, and the other owner's entry stays. The entry the set no longer
+// names is removed all the same, because nothing declares it any more.
+func TestSharedHeadendRejectsConflictButPrunesOmissions(t *testing.T) {
 	for _, pinned := range []bool{false, true} {
 		t.Run(fmt.Sprintf("pinned=%t", pinned), func(t *testing.T) {
 			maps := newFakeHeadendOps()
@@ -38,11 +41,15 @@ func TestSharedHeadendRejectsConflictBeforePruning(t *testing.T) {
 				t.Fatal(err)
 			}
 			res, err := r.ApplySet(ownerA, AFv4, desire("10.0.2.0/24"), unlimited)
-			if (!errors.Is(err, bpf.ErrEntryOwnerMismatch) && !errors.Is(err, ErrLeaseHeld)) || res.Total() != 0 {
-				t.Fatalf("conflict = %+v, %v; want refusal before mutation", res, err)
+			if !errors.Is(err, bpf.ErrEntryOwnerMismatch) && !errors.Is(err, ErrLeaseHeld) {
+				t.Fatalf("conflict = %+v, %v; want a refusal", res, err)
 			}
-			if got := maps.v4Owners(); got["10.0.1.0/24"] != ownerA || got["10.0.2.0/24"] != bpf.OwnerBuiltin {
-				t.Fatalf("conflict changed working routes: %v", got)
+			if res.Created != 0 || res.Updated != 0 || res.Pruned != 1 {
+				t.Fatalf("conflict = %+v; want only the omitted 10.0.1.0/24 pruned", res)
+			}
+			got := maps.v4Owners()
+			if _, kept := got["10.0.1.0/24"]; kept || got["10.0.2.0/24"] != bpf.OwnerBuiltin {
+				t.Fatalf("after the refusal: %v", got)
 			}
 		})
 	}
