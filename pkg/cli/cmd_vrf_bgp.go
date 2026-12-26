@@ -634,9 +634,6 @@ func splitRTAndDirection(s string) (rt, direction string, err error) {
 	}
 }
 
-// renderFamilies returns a one-line summary "fam=[rt(dir),rt(dir);...]"
-// for `vrf-bgp list`. Families are sorted alphabetically; RTs keep their
-// server-supplied registration order.
 // printPendingFamilies prints why each family marked pending in the table
 // has no effect.
 func printPendingFamilies(bindings []*v1.VrfBgpBinding) {
@@ -654,6 +651,9 @@ func printPendingFamilies(bindings []*v1.VrfBgpBinding) {
 	}
 }
 
+// renderFamilies returns a one-line summary "fam=[rt(dir),rt(dir);...]"
+// for `vrf-bgp list`. Families are sorted alphabetically; RTs keep their
+// server-supplied registration order.
 func renderFamilies(in map[string]*v1.VrfBgpFamily) string {
 	if len(in) == 0 {
 		return "-"
