@@ -86,7 +86,7 @@ func (EsiRedundancyMode) EnumDescriptor() ([]byte, []int) {
 //   - End.DT4/DT6/DT46: vrf_name (VRF-aware FIB lookup)
 //   - uT (END_UT): trigger_prefix (block + node, e.g. /48) + vrf_name (required; shift-and-forward in the VRF table)
 //   - End.T(REP) (END_T_REPLACE): trigger_prefix (block + C-SID) + usid_block_len + vrf_name (required; REPLACE walk in the VRF table)
-//   - End.DT2: bd_id + bridge_name (L2 FDB lookup + bridge flood on miss)
+//   - End.DT2/DT2M: bd_id + bridge_name (L2 FDB lookup + bridge flood on miss)
 //   - End.DX2: oif (required; direct L2 output to specific interface)
 //   - End.DX2V: table_id (VLAN cross-connect table scope)
 //   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding; End.B6 takes
@@ -127,8 +127,8 @@ type SidFunction struct {
 	ArgDstOffset   uint32              `protobuf:"varint,8,opt,name=arg_dst_offset,json=argDstOffset,proto3" json:"arg_dst_offset,omitempty"`                                 // Bit offset for destination in SID Args
 	Oif            uint32              `protobuf:"varint,9,opt,name=oif,proto3" json:"oif,omitempty"`                                                                         // Output interface index (End.DX2: direct L2 output, required; End.X, uA, End.X(REP), End.DX6: the interface of a link-local nexthop, ignored with any other)
 	VrfName        string              `protobuf:"bytes,10,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`                                                  // VRF device name, resolved to an ifindex for the FIB lookup (End.T/DT4/DT6/DT46: optional; uT and END_T_REPLACE: required)
-	BdId           uint32              `protobuf:"varint,11,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`                                                          // Bridge Domain ID (End.DT2: FDB scope for MAC learning)
-	BridgeName     string              `protobuf:"bytes,12,opt,name=bridge_name,json=bridgeName,proto3" json:"bridge_name,omitempty"`                                         // Bridge device name (End.DT2: redirect target on FDB miss)
+	BdId           uint32              `protobuf:"varint,11,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`                                                          // Bridge Domain ID (End.DT2/DT2M: FDB scope for MAC learning)
+	BridgeName     string              `protobuf:"bytes,12,opt,name=bridge_name,json=bridgeName,proto3" json:"bridge_name,omitempty"`                                         // Bridge device name (End.DT2/DT2M: FDB miss and flood redirect target)
 	Segments       []string            `protobuf:"bytes,13,rep,name=segments,proto3" json:"segments,omitempty"`                                                               // Policy segment list (End.B6/End.B6.Encaps/End.M.GTP6.D), IPv6 addresses other than ::
 	HeadendMode    Srv6HeadendBehavior `protobuf:"varint,14,opt,name=headend_mode,json=headendMode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"headend_mode,omitempty"` // Policy mode: H_INSERT or H_INSERT_RED (End.B6), H_ENCAPS or H_ENCAPS_RED (End.B6.Encaps)
 	ArgsOffset     uint32              `protobuf:"varint,15,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"`                                        // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions)
@@ -140,11 +140,18 @@ type SidFunction struct {
 	// Allocate the SID from a registered locator pool. When
 	// locator_ref.function is omitted on a function-allocating action
 	// (classic/plugin actions, uA, End.XLBS, and the REPLACE behaviors), each
-	// SidFunctionCreate allocates a fresh function and installs another SID --
-	// a retried request is NOT idempotent. Reuse the returned trigger_prefix
-	// for idempotent upserts (or pin locator_ref.function on uA, End.XLBS,
-	// and the REPLACE behaviors; uN, uT, and End.LBS carry no function and
-	// always upsert the locator prefix itself).
+	// SidFunctionCreate allocates a fresh function; a retry can install another
+	// SID, but End.AS, End.AD and End.AM reject a different SID on the same
+	// live return circuit. uN, uT and End.LBS carry no function and always
+	// upsert the locator prefix itself.
+	//
+	// With locator_ref the locator determines usid_block_len and csid_len. To
+	// retry explicitly, pin locator_ref.function on uA, End.XLBS and the
+	// REPLACE behaviors; or clear locator_ref, repeat the returned
+	// trigger_prefix and, for a uSID or REPLACE action, the resolved lengths.
+	// An explicit NEXT-C-SID defaults to block 32 / C-SID 16; an explicit
+	// REPLACE-C-SID needs a positive byte-aligned usid_block_len and defaults
+	// to a 32-bit C-SID (so a /64 from a 48/16 locator is refused without it).
 	//
 	// Mutually exclusive with trigger_prefix: setting both or neither reports
 	// the entry in SidFunctionCreateResponse.errors. The materialized
@@ -1252,9 +1259,10 @@ type Headendv4 struct {
 	// 0); any other name must be an existing VRF, and a request naming an
 	// unknown one is refused (no VRF is created). Responses leave it empty
 	// for the global VRF. The data plane matches a packet against the
-	// entries of its VRF (its ingress access circuit's VRF, an IRB bridge's
-	// target L3 VRF, or the global VRF on a port without an AC) and does not
-	// fall back to the global VRF.
+	// entries of its classified ingress VRF or an IRB bridge's target L3 VRF,
+	// without falling back to the global VRF; with ingress classification off,
+	// or an ordinary permitted miss, ingress is the global VRF. Under
+	// default-deny an unmapped port is passed or dropped before this lookup.
 	VrfName string `protobuf:"bytes,7,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`
 	// vrf_id is the VRF's id, server-assigned and set in responses. A
 	// request may leave it 0 or repeat the id vrf_name resolves to.
@@ -1895,9 +1903,10 @@ type Headendv6 struct {
 	// 0); any other name must be an existing VRF, and a request naming an
 	// unknown one is refused (no VRF is created). Responses leave it empty
 	// for the global VRF. The data plane matches a packet against the
-	// entries of its VRF (its ingress access circuit's VRF, an IRB bridge's
-	// target L3 VRF, or the global VRF on a port without an AC) and does not
-	// fall back to the global VRF.
+	// entries of its classified ingress VRF or an IRB bridge's target L3 VRF,
+	// without falling back to the global VRF; with ingress classification off,
+	// or an ordinary permitted miss, ingress is the global VRF. Under
+	// default-deny an unmapped port is passed or dropped before this lookup.
 	VrfName string `protobuf:"bytes,7,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`
 	// vrf_id is the VRF's id, server-assigned and set in responses. A
 	// request may leave it 0 or repeat the id vrf_name resolves to.
