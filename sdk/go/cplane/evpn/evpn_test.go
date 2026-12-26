@@ -127,3 +127,25 @@ func TestUnsupportedEVPNProfiles(t *testing.T) {
 		t.Fatal("duplicate next hop accepted")
 	}
 }
+
+// RFC 9252 Sec. 3.1: a receiver ignores the SID Flags and uses the first SID
+// Information Sub-TLV; the built-in EVPN applier installs such a route too.
+func TestStaticMACUsesTheFirstSIDAndIgnoresItsFlags(t *testing.T) {
+	entry := fixture(t, false)
+	first := bgp.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:2::1"), bgp.END_DT2U)
+	first.Flags = 0x80
+	second := bgp.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00:3::1"), bgp.END_DT2U)
+	for i, a := range entry.Path.Attributes {
+		if _, ok := a.(*bgp.PathAttributePrefixSID); ok {
+			entry.Path.Attributes[i] = bgp.NewPathAttributePrefixSID(bgp.NewSRv6ServiceTLV(bgp.TLVTypeSRv6L2Service, first, second))
+		}
+	}
+	rt2 := RT2Selector().Project(entry)
+	if rt2.State != resolve.Present {
+		t.Fatal(rt2)
+	}
+	out, err := BuildStaticMAC(rt2.Value, "l2", netip.MustParseAddr("fd00:feed::1"))
+	if err != nil || out.Segments[0] != "fd00:2::1" {
+		t.Fatalf("static: %+v %v", out, err)
+	}
+}

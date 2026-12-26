@@ -27,8 +27,11 @@ func TestServiceSIDStrictProfile(t *testing.T) {
 	if got.Address.String() != "fd00::1" {
 		t.Fatal("SID projection borrows packet memory")
 	}
-	if _, err := ReadServiceSID(attrs(makeInfo(), makeInfo()), bgp.TLVTypeSRv6L3Service); !errors.Is(err, ErrAmbiguousSID) {
-		t.Fatalf("duplicate SID %v", err)
+	// RFC 9252 Sec. 3.1: a receiver SHOULD use the first Information Sub-TLV.
+	second := makeInfo()
+	second.SID = netip.MustParseAddr("fd00::2").AsSlice()
+	if got, err := ReadServiceSID(attrs(makeInfo(), second), bgp.TLVTypeSRv6L3Service); err != nil || got.Address.String() != "fd00::1" {
+		t.Fatalf("two SIDs: %+v %v, want the first", got, err)
 	}
 	if _, err := ReadServiceSID(attrs(makeInfo()), bgp.TLVTypeSRv6L2Service); !errors.Is(err, ErrMissingSID) {
 		t.Fatalf("wrong service type %v", err)
@@ -139,12 +142,20 @@ func TestServiceSIDMalformedInputs(t *testing.T) {
 			t.Fatalf("short SID %v", err)
 		}
 	})
+	// RFC 9252 Sec. 3.1: the receiver ignores the SID Flags.
 	t.Run("flags set", func(t *testing.T) {
 		info := makeInfo()
 		info.Flags = 1
 		got, err := ReadServiceSID(attrsFor(info), bgp.TLVTypeSRv6L3Service)
-		if !errors.Is(err, ErrUnsupportedSID) || got.Address.String() != "fd00::1" || got.Flags != 1 {
+		if err != nil || got.Address.String() != "fd00::1" || got.Flags != 1 {
 			t.Fatalf("got %+v, %v", got, err)
+		}
+	})
+	t.Run("invalid first SID", func(t *testing.T) {
+		first := makeInfo()
+		first.SID = make([]byte, 16)
+		if _, err := ReadServiceSID(attrsFor(first, makeInfo()), bgp.TLVTypeSRv6L3Service); !errors.Is(err, ErrInvalidSID) {
+			t.Fatalf("a later SID stood in for an invalid first one: %v", err)
 		}
 	})
 	t.Run("nil SID structure", func(t *testing.T) {

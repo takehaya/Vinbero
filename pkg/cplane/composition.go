@@ -489,6 +489,13 @@ func validatePrefixSIDAttribute(x *gp.PathAttributePrefixSID, family bgp.Family,
 	if !ok {
 		return fmt.Errorf("single SID information required")
 	}
+	// AdvertisedRoute has no field for the SID Flags, and
+	// gobgppath.ReadServiceSID ignores them as a receiver does (RFC 9252
+	// Sec. 3.1), so a flagged SID is refused here rather than advertised
+	// without its flags.
+	if info.Flags != 0 {
+		return fmt.Errorf("unsupported SID flags")
+	}
 	return extractPrefixSIDSubSubTLVs(info.SubSubTLVs, r)
 }
 

@@ -28,11 +28,13 @@ type ServiceSID struct {
 	HasStructure bool
 }
 
-// ReadServiceSID accepts exactly one service SID and optional SID Structure,
-// from the first SRv6 Service TLV of serviceType: RFC 9252 Sec. 7 says every
-// later one MUST be ignored. This profile has no MPLS-label input:
-// transposition is explicitly unsupported. Unknown TLVs are retained by
-// Path, but are not interpreted by this helper.
+// ReadServiceSID reads the service SID and its optional SID Structure from
+// the first SRv6 SID Information Sub-TLV of the first SRv6 Service TLV of
+// serviceType: RFC 9252 Sec. 7 says every later Service TLV MUST be ignored,
+// and Sec. 3.1 that a receiver ignores the SID Flags, which ServiceSID.Flags
+// still reports, and SHOULD use the first Information Sub-TLV. This profile
+// has no MPLS-label input: transposition is explicitly unsupported. Unknown
+// TLVs are retained by Path, but are not interpreted by this helper.
 func ReadServiceSID(attrs []bgp.PathAttributeInterface, serviceType bgp.TLVType) (ServiceSID, error) {
 	var scan serviceSIDScan
 	for _, a := range attrs {
@@ -47,21 +49,18 @@ func ReadServiceSID(attrs []bgp.PathAttributeInterface, serviceType bgp.TLVType)
 			return scan.result, err
 		}
 	}
-	if scan.count == 0 {
+	if !scan.found {
 		return ServiceSID{}, ErrMissingSID
-	}
-	if scan.count != 1 {
-		return ServiceSID{}, ErrAmbiguousSID
 	}
 	return scan.result, scan.firstErr
 }
 
-// serviceSIDScan keeps the first Information Sub-TLV result while counting
-// every Information Sub-TLV in the first Service TLV of the requested type.
+// serviceSIDScan keeps the result of the first Information Sub-TLV in the
+// first Service TLV of the requested type.
 type serviceSIDScan struct {
 	result      ServiceSID
 	firstErr    error
-	count       int
+	found       bool // an Information Sub-TLV has been read
 	seenService bool // the first Service TLV of the type has been read
 }
 
@@ -85,20 +84,17 @@ func (s *serviceSIDScan) readServiceSIDInTLVs(tlvs []bgp.PrefixSIDTLVInterface, 
 	return nil
 }
 
-// readServiceSIDInSubTLVs records the Information Sub-TLVs of one Service
-// TLV, keeping the first result and error.
+// readServiceSIDInSubTLVs records the first Information Sub-TLV of one
+// Service TLV, with its error.
 func (s *serviceSIDScan) readServiceSIDInSubTLVs(subTLVs []bgp.PrefixSIDTLVInterface) {
 	for _, sub := range subTLVs {
 		info, ok := sub.(*bgp.SRv6InformationSubTLV)
 		if !ok {
 			continue
 		}
-		s.count++
-		sid, err := readSIDInformation(info)
-		if s.count == 1 {
-			s.result = sid
-			s.firstErr = err
-		}
+		s.result, s.firstErr = readSIDInformation(info)
+		s.found = true
+		return
 	}
 }
 
@@ -112,9 +108,6 @@ func readSIDInformation(info *bgp.SRv6InformationSubTLV) (ServiceSID, error) {
 		return out, ErrInvalidSID
 	}
 	out.Address, out.Behavior, out.Flags = addr, info.EndpointBehavior, info.Flags
-	if info.Flags != 0 {
-		return out, fmt.Errorf("%w: flags", ErrUnsupportedSID)
-	}
 	structure, hasStructure, err := readSIDStructure(info.SubSubTLVs)
 	if hasStructure {
 		out.Structure = structure
