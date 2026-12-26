@@ -195,7 +195,7 @@ VPN 経路と IPv6 unicast 経路は、BGP に渡す前に値を検査します�
 
 REPLACE-CSID locator では、exporter は service SID の prefix を登録してから経路を広告し、経路を取り消してから prefix を消します。VPNv4、VPNv6、EVPN RT5、対称 IRB の RT2 に載せる 2 つの SID、RT2 と RT3 の End.DT2U と End.DT2M が対象です。prefix 長は LBL + LNL + FL です。[RFC 9800 §6.1](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.1) の圧縮条件に従い、128 からこの和を引いた値を argument 長として広告します。NEXT-CSID と classic の service SID は従来どおり /128 で登録し、argument 長は 0 です。
 
-運用者が経路を広告しても service SID は登録されません。広告の前に function までの prefix を明示して対応する End.DT の entry を登録してください。広告時と再広告時には function までの prefix と、container index が取り得る 4 通りまたは 8 通りの宛先を確認します。別の service に届く宛先があれば、argument 長を 0 にします。再起動時には exporter も pin 済みの prefix を引き継ぐ前に同じ確認を行い、argument が 0 の宛先が別の entry に一致するときは、別の SID を割り当てます。[更新と旧版への切り戻し](persistence.md#auto-advertise-の-service-sid) も参照してください。
+運用者が経路を広告しても service SID は登録されません。広告の前に function までの prefix を明示して対応する End.DT の entry を登録してください。広告時と再広告時には function までの prefix と、container index が取り得る 4 通りまたは 8 通りの宛先を確認します。別の service に届く宛先があれば、argument 長を 0 にします。再起動時には exporter も pin 済みの prefix を引き継ぐ前に同じ確認を行い、argument が 0 の宛先が別の entry に一致するときは、別の SID を割り当てます。[更新と旧版への切り戻し](persistence.md#auto-advertise-の-service-sid) も参照してください。運用者が広告した経路は保存され、起動時に再び広告されます。そのとき同じ NLRI の経路を exporter がすでに広告していれば (bridge domain や Ethernet Segment の RT2、RT3、RT4)、保存された経路は warning を出して未復元のまま残り、広告されません。対応する `bgp withdraw-evpn-*` で取り消すか、exporter がその key を手放した後に広告し直してください。
 
 binding の `redistribute` は、指定した kernel の protocol の経路だけを広報します。
 
