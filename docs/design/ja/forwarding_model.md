@@ -50,7 +50,7 @@ flowchart TD
 
 End、End.T、End.AN、End.M.GTP6.D は、segment を進めた後の DA がこのノードの local SID なら、FIB を引かずにその SID の behavior へ tail call します。policy の最初の segment がこのノードの SID のときの End.B6 と、global VRF の IFACE-IN で受けた End.AS、End.AD、End.AM の復路も同じです ([service_programming.md](service_programming.md#このノードの次の-segment))。segment list が `[このノードの End, このノードの End.DT4]` のような場合です。自ノード宛ての DA を FIB で引くと、kernel に渡るか、経路に従ってノードの外へ出てしまい、次の SID の behavior が動かないためです。自ノードの PSP で SRH を取り除き、後ろに別の SRH が無ければ、次の SID には SRH の無いパケットとして渡します。その payload が IPv4、IPv6、Ethernet のいずれでもなく、次の SID が uSID でも REPLACE-C-SID でもなければ、behavior を動かさずに kernel へ渡します。behavior を動かす条件は SRH の無いパケットが外から届いたときと同じですが、外から届いたパケットと違い、headend の表は引きません。uN の shift と REPLACE-CSID の advance も同じように引き直します ([usid.md](usid.md))。End.X は adjacency へ送る behavior なので、次の segment が自ノードの SID でも引き直しません。こうして動かす SID ごとに tail call を 1 回使います。次の SID が撤去のため保持中のときや、引き渡しに失敗したとき (kernel が 1 パケットに許す tail call は 33 回まで、または slot に program が無い) はパケットを捨て、`LOCAL_HANDOFF_DROP` を数えます。uN の shift では `USID_DROP` を数えます。
 
-L3 headend の段階に進んだパケットは、front door が決めた `vrf_id` (symmetric IRB では IRB の L3 VRF) を使って `headend_v4/v6_map` を `{vrf_id, prefix}` で引きます。tenant VRF のパケットはその VRF の entry だけに一致し、一致しなくても global VRF を引き直しません。AC の無い入口のパケットは global VRF (`vrf_id` 0) を引きます。BGP applier は取り込んだ VPN 経路を各 import 先 VRF に書き、RPC と plugin は指定した VRF (省略時は global VRF、[vrf.md](vrf.md#headend-entry-の-vrf)) に書くため、同じ prefix でも VRF ごとに別の転送先を持てます。一致した entry が ECMP group への参照のこともあります。パケットの flow hash が重み付きで live な path を 1 本選び、フォールバックの segments を持たない参照が解決できないときはパケットを drop します (`ECMP_DEAD_DROP`、[ecmp.md](ecmp.md))。
+L3 headend の段階に進んだパケットは、front door が決めた `vrf_id` (symmetric IRB では IRB の L3 VRF) を使って `headend_v4/v6_map` を `{vrf_id, prefix}` で引きます。tenant VRF のパケットはその VRF の entry だけに一致し、一致しなくても global VRF を引き直しません。AC の無い入口のパケットは global VRF (`vrf_id` 0) を引きます。BGP applier は取り込んだ VPN 経路を各 import 先 VRF に書き、RPC と plugin は指定した VRF (省略時は global VRF、[vrf.md](vrf.md#headend-entry-の-vrf)) に書くため、同じ prefix でも VRF ごとに別の転送先を持てます。一致した entry が ECMP group への参照のこともあります。パケットの flow hash が live な path を優先して重み付きで 1 本選び、フォールバックの segments を持たない参照が解決できないときはパケットを drop します (`ECMP_DEAD_DROP`、[ecmp.md](ecmp.md))。
 
 一致した entry が H.Encaps なら service SID へ encap し、color が付いていれば `sr_policy_map` を `policy_id` で引いて transport SID を前置します。MUP の gate なら `mup_uplink_v4/v6_map` を `{vrf_id, endpoint, TEID}` で引いて direct SID を得るため、複数の VRF が同じ N3 endpoint と TEID 空間を使っても衝突しません。headend に一致しなかったパケットは kernel へ渡し (`XDP_PASS`)、入口が VRF device に enslave されていれば kernel の VRF table が引きます。Vinbero が管理する VRF の table は unreachable default で終わるので、table に無い宛先は main table へ進みません。
 
@@ -60,7 +60,7 @@ entry の mode が外側ヘッダを次のように決めます。
 |---|---|
 | 送信元アドレス | entry の `src_addr` (H.Encaps、H.Encaps.Red)、パケット自身の送信元 (H.Insert、H.Insert.Red)、session の送信元 (F-TEID の headend mode) |
 | 宛先と segment list | entry の `segments`。H.Insert と H.Insert.Red は既存の SRH の前に新しい SRH を挿入し、color が付いていれば `sr_policy_map` の transport list を前置 |
-| next hop | 外側宛先を入口 interface で main table に対して引く FIB lookup (下の表) |
+| next hop | 外側宛先を main table に対して引く FIB lookup (下の表) |
 
 外側の IPv6 ヘッダの next hop は、パケットの VRF と kernel の対応に応じて次のように main table を引きます ([vrf.md](vrf.md#encap-の外側の経路)、[vrf.md](vrf.md#ip-rule-と-fib-lookup-のコスト))。
 
