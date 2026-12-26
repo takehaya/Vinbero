@@ -358,7 +358,7 @@ func (p *PluginOps) startKeptLocked(old *PluginOps, now time.Time) error {
 		}
 	}
 	p.keptServices = outputHolds[serviceOutput]{}
-	return p.services.selectServices(p.owner, compositionDesired{}, func(key serviceOutput, _ bool) bool {
+	return p.services.selectServices(p.owner, compositionDesired{}, nil, func(key serviceOutput, _ bool) bool {
 		p.keptServices.carry(key, old.keptServices, now)
 		return true
 	}, false)
@@ -436,7 +436,7 @@ func (p *PluginOps) expireKept() time.Duration {
 	})
 	removed("service entries", p.keptServices.expire(&b, func(due map[serviceOutput]bool) error {
 		d, _ := pending()
-		return p.services.selectServices(p.owner, d, func(key serviceOutput, match bool) bool {
+		return p.services.selectServices(p.owner, d, due, func(key serviceOutput, match bool) bool {
 			if due[key] && match {
 				delete(due, key)
 				b.wait(restoredRetryEvery)

@@ -2832,3 +2832,55 @@ func TestStalePendingGroupCannotExtendAHeadendHold(t *testing.T) {
 	p.expireKept()
 	wantOwned(t, p, f)
 }
+
+type expiryInventory struct {
+	*serviceFake
+	uplinks, fdbs, peers int
+}
+
+func (m *expiryInventory) ListMupUplinkV4Owners() (map[bpf.MupUplinkV4Key]bpf.OwnerTag, error) {
+	m.uplinks++
+	return m.serviceFake.ListMupUplinkV4Owners()
+}
+
+func (m *expiryInventory) ListFdbOwners() (map[bpf.FdbKey]bpf.OwnerTag, error) {
+	m.fdbs++
+	return m.serviceFake.ListFdbOwners()
+}
+
+func (m *expiryInventory) ListBdPeerOwners() (map[bpf.BdPeerKey]bpf.OwnerTag, error) {
+	m.peers++
+	return m.serviceFake.ListBdPeerOwners()
+}
+
+func TestKeptServicesReadOnlyTheMapsDueAtExpiry(t *testing.T) {
+	old, f := compositionOps(t)
+	c := desiredComposition(1)
+	c.ForwardingHeadends = nil
+	if err := putComposition(old, c); err != nil {
+		t.Fatal(err)
+	}
+	p := takeOverComposition(t, old, f)
+	p.beginInputReplay()
+	if err := putComposition(p, c); err != nil {
+		t.Fatal(err)
+	}
+	for _, uplink := range []bool{true, false} {
+		for key := range p.keptServices {
+			since := time.Now()
+			if (key.uplink != "") == uplink {
+				since = since.Add(-p.restoredHold())
+			}
+			p.keptServices[key] = since
+		}
+		m := &expiryInventory{serviceFake: f}
+		p.services.maps = m
+		if p.expireKept() != restoredRetryEvery || len(p.keptServices) != 3 {
+			t.Fatal("expected the matching entries to stay until the next check")
+		}
+		if uplink && (m.uplinks != 1 || m.fdbs != 0 || m.peers != 0) ||
+			!uplink && (m.uplinks != 0 || m.fdbs != 1 || m.peers != 1) {
+			t.Errorf("uplink due %t: read uplinks %d, FDB %d, peers %d", uplink, m.uplinks, m.fdbs, m.peers)
+		}
+	}
+}

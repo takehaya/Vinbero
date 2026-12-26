@@ -425,7 +425,7 @@ func (p *PluginOps) pruneAndReleaseSIDsLocked(strict bool, left leftOutputs, err
 func (p *PluginOps) flushServicesNotLeftLocked(left leftOutputs) error {
 	switch {
 	case left.replaced && len(p.keptServices) > 0:
-		return p.services.selectServices(p.owner, compositionDesired{}, func(key serviceOutput, _ bool) bool {
+		return p.services.selectServices(p.owner, compositionDesired{}, nil, func(key serviceOutput, _ bool) bool {
 			_, kept := p.keptServices[key]
 			return kept
 		}, left.restored)

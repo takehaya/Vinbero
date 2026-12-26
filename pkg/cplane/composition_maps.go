@@ -967,14 +967,29 @@ type serviceOutput struct {
 // expiry and input cleanup consult. Restored EVPN entries have their own
 // sweep. keepUplinks has already removed any legacy GTP6 ownership.
 // At expiry, keep also learns whether the pending composition names this
-// entry with its installed value. Each map is listed at most once.
-func (s *compositionMaps) selectServices(owner bpf.OwnerTag, pending compositionDesired, keep func(serviceOutput, bool) bool, giveBack bool) error {
+// entry with its installed value. A nil due map selects both kinds of
+// service. At expiry, list only the maps with a deadline to check.
+func (s *compositionMaps) selectServices(owner bpf.OwnerTag, pending compositionDesired, due map[serviceOutput]bool, keep func(serviceOutput, bool) bool, giveBack bool) error {
 	if s == nil || s.maps == nil {
 		return nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	uplinkErr := s.selectUplinksLocked(owner, pending.uplinks, keep)
+	uplinks, evpn := due == nil, due == nil
+	for key := range due {
+		if key.uplink != "" {
+			uplinks = true
+		} else {
+			evpn = true
+		}
+	}
+	var uplinkErr error
+	if uplinks {
+		uplinkErr = s.selectUplinksLocked(owner, pending.uplinks, keep)
+	}
+	if !evpn {
+		return uplinkErr
+	}
 	if giveBack {
 		if err := s.giveBackLeft(owner); err != nil {
 			return errors.Join(uplinkErr, err)
