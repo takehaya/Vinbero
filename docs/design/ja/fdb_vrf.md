@@ -69,7 +69,7 @@ FDBウォッチャー（補助）
 
 ### BUM転送
 
-既定の `tc` mode (`settings.l2.bum_mode: tc`。XDP の devmap で flood する `xdp` mode は [bum_mode.md](bum_mode.md) を参照) では、XDP は 1 パケットに 1 つの action しか返せないため、BUM フレームの複製を TC BPF に渡します。TC は peer の登録されている flood 用 slot ごとに 1 コピーを作り、`flood_exclude` の付いた peer (RT2 の unicast 専用 peer) と、送信元 AC と同じ Ethernet Segment の peer には送りません。peer の無い slot にも送りません。フレームが BUM の metadata を持てないときは TC はコピーを作らず、bridge のローカル flood だけが残ります。devmap がまだ無い xdp mode の BD (まだ用意していない、または control plane が xdp mode で扱えない BD) は、BUM を TC の複製に、ローカルユニキャストを bridge に任せます (tc mode と同じです)。devmap があれば、xdp mode はローカルユニキャストを別の port へ転送し、受信 port 自身で学習した MAC 宛てのフレームは drop します (`L2_HAIRPIN_DROP`)。
+既定の `tc` mode (`settings.l2.bum_mode: tc`。XDP の devmap で flood する `xdp` mode は [bum_mode.md](bum_mode.md) を参照) では、XDP は 1 パケットに 1 つの action しか返せないため、BUM フレームの複製を TC BPF に渡します。TC は peer の登録されている flood 用 slot ごとに 1 コピーを作り、`flood_exclude` の付いた peer と、送信元 AC と同じ Ethernet Segment の peer には送りません。peer の無い slot にも送りません。フレームが BUM の metadata を持てないときは TC はコピーを作らず、bridge のローカル flood だけが残ります。devmap がまだ無い xdp mode の BD (まだ用意していない、または control plane が xdp mode で扱えない BD) は、BUM を TC の複製に、ローカルユニキャストを bridge に任せます (tc mode と同じです)。devmap があれば、xdp mode はローカルユニキャストを別の port へ転送し、受信 port 自身で学習した MAC 宛てのフレームは drop します (`L2_HAIRPIN_DROP`)。
 
 処理の流れは以下の通りです。
 1. XDPがBUMフレームを検出し、`bpf_xdp_adjust_meta` で vlan_id をメタデータに書き込んでXDP_PASSする
