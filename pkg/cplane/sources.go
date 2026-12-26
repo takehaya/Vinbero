@@ -156,6 +156,9 @@ type sourcePath struct {
 	// handedGen is the generation the plugin was first handed this value in:
 	// a group checked before it was declared from another one.
 	handedGen uint64
+	// changed is the last change handed, even a return to prior during
+	// replay. Unlike handedGen it never goes back.
+	changed uint64
 	// prior is what the plugin was handed when the replay under way began,
 	// which emptied handed. No group is applied until the replay is
 	// published, so the installed ones were declared from prior, or from
@@ -1034,13 +1037,12 @@ func (t *sourceTracker) handLocked(key sdk.BGPPathKey, seq uint64, contexts []st
 	if path == nil {
 		return lost
 	}
-	switch {
-	case path.handed != nil && path.handedDigest == digest && path.handedKey == contextKey:
-	case path.prior.is(contextKey, digest):
-		path.handedGen = path.prior.gen
-	default:
+	if path.handed == nil || path.handedDigest != digest || path.handedKey != contextKey {
 		t.gen++
-		path.handedGen = t.gen
+		path.changed, path.handedGen = t.gen, t.gen
+		if path.prior.is(contextKey, digest) {
+			path.handedGen = path.prior.gen
+		}
 	}
 	path.handed, path.handedKey, path.handedDigest = contexts, contextKey, digest
 	if path.lostSeq != 0 && seq > path.lostSeq && (t.replayStart > path.lostSeq || path.seen != nil && path.seen.seq == seq) {
@@ -1249,6 +1251,29 @@ func (t *sourceTracker) declarable(g *v1.PluginGroupReplace) (ok bool, gen uint6
 	return len(g.Headends) == 0 || len(g.Sources) == 0 || t.liveLocked(g.Sources, g.Context), t.gen
 }
 
+// applyStamp checks that the sources still have their values at commit.
+// Stamp the replacement now: a withdrawal since commit may have condemned
+// the old group for a source the replacement does not name.
+func (t *sourceTracker) applyStamp(pg *pendingGroup) (bool, uint64) {
+	g := pg.g
+	if t == nil || len(g.Headends) == 0 || len(g.Sources) == 0 {
+		return t.declarable(g)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	newer := func(m lossMark) bool { return m.gen > pg.gen }
+	if !t.liveLocked(g.Sources, g.Context) || slices.ContainsFunc(t.traps, newer) {
+		return false, 0
+	}
+	for _, h := range g.Sources {
+		path := t.paths[h]
+		if max(path.changed, path.left[g.Context], path.outGen) > pg.gen || slices.ContainsFunc(path.losses, newer) {
+			return false, 0
+		}
+	}
+	return true, t.gen
+}
+
 // name records the sources of a group the store holds, or forgets them.
 // A group installed after an event took one of its sources, which the
 // demux could not condemn as it was not named yet, is condemned at once.
@@ -1260,6 +1285,14 @@ func (t *sourceTracker) name(key string, g *outputGroup, add bool) {
 	t.mu.Lock()
 	t.nameLocked(key, g, add)
 	stale := add && !t.closed && t.staleLocked(key, g)
+	// During the write a withdrawal can still target the old group's
+	// key. Advance past it only after checking this group's own paths,
+	// including any loss or trap since the apply check.
+	if add && !t.closed && !stale && g.gen < t.gen && !slices.ContainsFunc(g.sources, func(h uint64) bool {
+		return t.paths[h].changed > g.gen
+	}) {
+		g.gen, t.stamps[key] = t.gen, t.gen
+	}
 	t.mu.Unlock()
 	if stale {
 		t.wake()

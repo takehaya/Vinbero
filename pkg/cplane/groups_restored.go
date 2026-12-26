@@ -525,7 +525,7 @@ func (p *PluginOps) expireUnadoptedSIDsLocked(due func(AllocatedSID) bool) bool 
 // before their first apply writes them: a start that finds the mark adopts
 // the owner's headends. A failed write is retried at the next apply; until
 // then a restart flushes, as without the mark. The caller holds applyMu.
-func (p *PluginOps) markGroupsLocked(decl map[string]*v1.PluginGroupReplace) {
+func (p *PluginOps) markGroupsLocked(decl map[string]*pendingGroup) {
 	if p.groupsMarked || p.markGroups == nil || len(decl) == 0 {
 		return
 	}

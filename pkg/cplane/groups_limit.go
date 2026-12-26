@@ -221,10 +221,10 @@ func (g oversizedGroup) declarable(t *sourceTracker) bool {
 
 // checkOversizedLocked also bounds the diagnostic records independently
 // of the entries the host actually takes. The caller holds p.mu.
-func (p *PluginOps) checkOversizedLocked(txn *applyTxn, seen map[string]bool, kept []*v1.PluginGroupReplace) error {
+func (p *PluginOps) checkOversizedLocked(txn *applyTxn, seen map[string]bool, kept []*pendingGroup) error {
 	n := len(p.oversized)
-	for _, g := range kept {
-		if _, ok := p.oversized[g.Key]; ok {
+	for _, pg := range kept {
+		if _, ok := p.oversized[pg.g.Key]; ok {
 			n--
 		}
 	}
