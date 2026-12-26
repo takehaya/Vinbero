@@ -21,7 +21,8 @@
  * roughly: the program must call tailcall_epilogue or bpf_tail_call, and each
  * exit must come within 64 instructions after such a call in the object file.
  * A direct `return XDP_DROP;` near another path's call passes, and the packets
- * that take it are missing from the stats. VINBERO_PLUGIN(name) below is the
+ * that take it are missing from the action and slot counters (RX_PACKETS
+ * still counts them). VINBERO_PLUGIN(name) below is the
  * way to have every packet counted.
  */
 
