@@ -33,6 +33,7 @@ type bootBGPPolicyPlan struct {
 }
 
 type bootPolicySession interface {
+	GuardDynamicPolicyAtBoot(bgp.PolicyDirection)
 	PutDefinedSet(ctx context.Context, set bgp.DefinedSet) error
 	PutPolicy(ctx context.Context, policy bgp.RoutePolicy) error
 	SetPolicyAssignment(ctx context.Context, assignment bgp.PolicyAssignment, softReset bool) error
@@ -231,6 +232,11 @@ func applyBootBGPPolicies(ctx context.Context, session bootPolicySession, plan *
 	for _, p := range plan.allPolicies {
 		if err := session.PutPolicy(ctx, p); err != nil {
 			return fmt.Errorf("apply boot policy %q: %w", p.Name, err)
+		}
+	}
+	for key := range plan.pendingAssignments {
+		if key.Target != bgp.PolicyTargetGlobal {
+			session.GuardDynamicPolicyAtBoot(key.Direction)
 		}
 	}
 	for _, a := range plan.allAssignments {

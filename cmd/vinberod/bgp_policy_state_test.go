@@ -26,6 +26,8 @@ type recordingPolicyBootSession struct {
 	events []string
 }
 
+func (*recordingPolicyBootSession) GuardDynamicPolicyAtBoot(bgp.PolicyDirection) {}
+
 func (r *recordingPolicyBootSession) PutDefinedSet(_ context.Context, set bgp.DefinedSet) error {
 	r.events = append(r.events, "defined_set:"+string(set.Type)+"/"+set.Name)
 	return nil

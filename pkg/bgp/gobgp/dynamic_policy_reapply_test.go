@@ -182,3 +182,58 @@ func TestDynamicNeighborEvictionDoesNotWaitForPolicyReapply(t *testing.T) {
 	}
 	t.Fatal("over-cap dynamic neighbor 127.0.0.22 not evicted while a policy reapply waited for adminMu")
 }
+
+// The first update must already be filtered while the watcher is waiting
+// for adminMu to apply a pending assignment to the newly created peer.
+func TestPendingDynamicAssignmentBeforeReapply(t *testing.T) {
+	ctx := context.Background()
+	hub := NewSession(zap.NewNop())
+	port := freeLocalTCPPort(t)
+	if err := hub.Start(ctx, bgp.GlobalConfig{LocalASN: 65480, RouterID: "198.51.100.80", ListenPort: int32(port), DeferListen: true}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = hub.Stop(ctx) })
+	const addr = "127.0.0.21"
+	a := bgp.PolicyAssignment{Target: addr, Direction: bgp.PolicyDirectionImport, DefaultAction: bgp.RouteDispositionReject}
+	hub.GuardDynamicPolicyAtBoot(a.Direction)
+	if err := hub.SetPolicyAssignment(ctx, a, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.PutPeerGroup(ctx, bgp.PeerGroupConfig{Name: "accept", Families: []bgp.Family{bgp.FamilyIPv4Unicast}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.AddDynamicNeighbor(ctx, bgp.DynamicNeighborConfig{Prefix: "127.0.0.0/24", PeerGroup: "accept", AllowOpenImport: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hub.StartListening(ctx); err != nil {
+		t.Fatal(err)
+	}
+	func() {
+		hub.adminMu.Lock()
+		defer hub.adminMu.Unlock()
+		cl := startReapplyClient(t, 65481, addr, port)
+		waitRawEstablished(t, hub, addr)
+		if err := advertiseHelperIPv4Unicast(cl, "10.93.1.0/24", addr); err != nil {
+			t.Fatal(err)
+		}
+		for end := time.Now().Add(time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			if hubHasIPv4Prefix(hub, "10.93.1.0/24") {
+				t.Fatal("peer's route imported before policy reapply")
+			}
+		}
+	}()
+	if err := hub.DeletePolicyAssignment(ctx, addr, a.Direction, true); err != nil {
+		t.Fatal(err)
+	}
+	other := startReapplyClient(t, 65482, "127.0.0.22", port)
+	waitRawEstablished(t, hub, "127.0.0.22")
+	if err := advertiseHelperIPv4Unicast(other, "10.93.2.0/24", "127.0.0.22"); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+		if hubHasIPv4Prefix(hub, "10.93.1.0/24") && hubHasIPv4Prefix(hub, "10.93.2.0/24") {
+			return
+		}
+	}
+	t.Fatal("existing and new peers must both import after deletion")
+}
