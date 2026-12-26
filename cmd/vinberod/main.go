@@ -1822,14 +1822,14 @@ func warnPassiveGracefulRestart(peers []bgp.PeerConfig, peerGroups []bgp.PeerGro
 		warnPassiveGRNeighbor(p, pgIndex, zap.String("neighbor", p.Key()), lg)
 	}
 	for _, dn := range ranges {
-		// A range neighbor negotiates graceful restart only for the
-		// families of its peer group: a group without families sends no
-		// tuple.
+		// With no group families, the range supplies the transport
+		// address for the same unicast default as a numbered peer.
 		pg, ok := pgIndex[dn.PeerGroup]
-		if !ok || len(pg.Families) == 0 {
+		prefix, err := netip.ParsePrefix(dn.Prefix)
+		if !ok || err != nil {
 			continue
 		}
-		member := bgp.PeerConfig{PeerGroup: pg.Name, GracefulRestart: pg.GracefulRestart}
+		member := bgp.PeerConfig{Neighbor: prefix.Addr().String(), PeerGroup: pg.Name, GracefulRestart: pg.GracefulRestart}
 		warnPassiveGRNeighbor(member, pgIndex, zap.String("dynamic_neighbor_prefix", dn.Prefix), lg)
 	}
 }

@@ -451,7 +451,7 @@ func defaultPeerFamilies(p bgp.PeerConfig, pg *bgp.PeerGroupConfig) []bgp.Family
 		return p.Families
 	}
 	if pg != nil {
-		if p.GracefulRestart != nil || p.AddPathsSet || p.AddPathsReceive || (pg.AddPathsReceive && len(pg.Families) == 0) {
+		if p.GracefulRestart != nil || p.AddPathsSet || p.AddPathsReceive || (len(pg.Families) == 0 && (pg.AddPathsReceive || pg.GracefulRestart != nil)) {
 			if len(pg.Families) > 0 {
 				return pg.Families
 			}

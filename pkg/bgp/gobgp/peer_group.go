@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -317,6 +318,10 @@ func memberNeedsGroupRefresh(live *gobgpapi.Peer, member bgp.PeerConfig, prev, n
 		return false
 	}
 	if prevExplicit != nextExplicit {
+		return true
+	}
+	// An explicit AFI/SAFI list also carries inherited per-family GR.
+	if member.GracefulRestart == nil && !reflect.DeepEqual(prev.GracefulRestart, next.GracefulRestart) {
 		return true
 	}
 	wantFams := effectivePeerFamilies(member, next)
@@ -787,7 +792,7 @@ func (s *Session) AddDynamicNeighbor(ctx context.Context, dn bgp.DynamicNeighbor
 	name := dynamicGroupName(pg.Name, parsedPrefix)
 	if !s.dynamicGroups[name] {
 		pg.Name = name
-		if err := withAPIPeerGroup(pg, func(group *gobgpapi.PeerGroup) error {
+		if err := withDynamicPeerGroup(pg, func(group *gobgpapi.PeerGroup) error {
 			return srv.AddPeerGroup(ctx, &gobgpapi.AddPeerGroupRequest{PeerGroup: group})
 		}); err != nil {
 			return fmt.Errorf("add dynamic peer group %q: %w", norm.PeerGroup, err)
@@ -1053,6 +1058,19 @@ func dynamicGroupName(name string, prefix netip.Prefix) string {
 	return name + "/v6"
 }
 
+// GoBGP defaults an empty family list after copying the group. Supply
+// the same unicast family here so it carries the GR and ADD-PATH settings.
+func withDynamicPeerGroup(pg bgp.PeerGroupConfig, fn func(*gobgpapi.PeerGroup) error) error {
+	if len(pg.Families) == 0 && (pg.GracefulRestart != nil || pg.AddPathsReceive) {
+		family := bgp.FamilyIPv6Unicast
+		if strings.HasSuffix(pg.Name, "/v4") {
+			family = bgp.FamilyIPv4Unicast
+		}
+		pg.Families = []bgp.Family{family}
+	}
+	return withAPIPeerGroup(pg, fn)
+}
+
 func publicGroupName(name string) string {
 	group, _, _ := strings.Cut(name, "/")
 	return group
@@ -1068,7 +1086,7 @@ func (s *Session) updateDynamicGroupsLocked(ctx context.Context, srv *gobgpsrv.B
 		if !exists {
 			continue
 		}
-		if err := withAPIPeerGroup(dynamic, func(group *gobgpapi.PeerGroup) error {
+		if err := withDynamicPeerGroup(dynamic, func(group *gobgpapi.PeerGroup) error {
 			_, err := srv.UpdatePeerGroup(ctx, &gobgpapi.UpdatePeerGroupRequest{PeerGroup: group})
 			return err
 		}); err != nil {
