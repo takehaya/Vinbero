@@ -114,7 +114,7 @@ func (c *Controller) checkDirections() error {
 		rx = checkReceive(c.cfg, c.grants)
 	}
 	if c.canAdv {
-		tx = checkAdvertise(c.cfg, c.grants)
+		tx = checkAdvertise(c.cfg, c.grants, c.log)
 	}
 	if (!receive || rx != nil) && (!c.canAdv || tx != nil) {
 		if len(c.cfg.invalid) > 0 {

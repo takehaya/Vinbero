@@ -76,7 +76,7 @@ type Config struct {
 }
 
 // OpaqueSessionNLRI is the 12-byte wire schema carried in the custom (AFI, SAFI)
-// opaque NLRI. Bytes 0..4 (IPv4 prefix + prefix length) form the 5-byte primary key.
+// opaque NLRI. Bytes 0..4 (IPv4 prefix + prefix length) form the key when key_bytes is 5.
 type OpaqueSessionNLRI struct {
 	Prefix     netip.Prefix
 	MinVer     uint8
@@ -201,7 +201,7 @@ func (cfg *Config) checkDirections(g cplane.Grants, inputErr error, log func(cpl
 	if !cfg.allocates && (cfg.advertises || !cfg.receives) {
 		tx = errors.New("opaque-session config: local SID requires locator, slot and the local_sid grant")
 	} else if cfg.advertises {
-		tx = checkAdvertise(*cfg, g)
+		tx = checkAdvertise(*cfg, g, log)
 	}
 	if (!cfg.receives || rx != nil) && (!cfg.advertises || tx != nil) {
 		if len(cfg.invalid) > 0 {
@@ -246,13 +246,8 @@ func checkReceive(cfg Config, g cplane.Grants) error {
 	return nil
 }
 
-// checkAdvertise checks what goes into every advertisement. The host needs
-// a next hop, advertises only a behavior the registration claims (or 0,
-// the family default), and refuses an advertisement set that declares one
-// route twice. The family frames a route's key from the NLRI's first five
-// bytes (the prefix and its length), so two local sessions with one prefix
-// make the same route whatever their session arguments are.
-func checkAdvertise(cfg Config, g cplane.Grants) error {
+// Only the host knows how many bytes the family uses as its route key.
+func checkAdvertise(cfg Config, g cplane.Grants, log func(cplane.LogLevel, string)) error {
 	if cfg.NextHop == "" {
 		return errors.New("opaque-session config: next_hop is required to advertise local_sessions")
 	}
@@ -263,12 +258,12 @@ func checkAdvertise(cfg Config, g cplane.Grants) error {
 		return fmt.Errorf("opaque-session config: behavior 0x%04X is advertised but not claimed by the registration, "+
 			"and the host advertises only a claimed behavior: register with --behavior 0x%04X", cfg.Behavior, cfg.Behavior)
 	}
-	seen := make(map[netip.Prefix]bool, len(cfg.LocalSessions))
+	counts := make(map[netip.Prefix]int, len(cfg.LocalSessions))
 	for _, s := range cfg.LocalSessions {
-		if seen[s.parsed] {
-			return fmt.Errorf("opaque-session config: local session %s appears twice; the family keys a route on its prefix, so the host refuses advertisements that repeat one", s.parsed)
+		counts[s.parsed]++
+		if counts[s.parsed] == 2 {
+			log(cplane.LogWarn, fmt.Sprintf("opaque-session: sessions for %s are one route if the family key ends at the prefix", s.parsed))
 		}
-		seen[s.parsed] = true
 	}
 	return nil
 }

@@ -164,16 +164,8 @@ func checkReceive(cfg Config, g cplane.Grants) error {
 	return nil
 }
 
-// checkAdvertise checks what goes into every advertisement. The host needs
-// a next hop and advertises only a behavior the registration claims (or 0,
-// the family default); it refuses an advertisement set that declares one
-// route twice. The family frames a route's key from the route type, the RD
-// and the prefix (KeyBytes 15 of the 20-byte NLRI), so two sessions with
-// one prefix make the same route whatever their QFI and argument are. A
-// receiver refuses a SID whose argument is narrower than the 32-bit session
-// argument, so argument_len must be 0 (the SID itself, no argument) or at
-// least 32.
-func checkAdvertise(cfg Config, g cplane.Grants) error {
+// Only the host knows how many bytes the family uses as its route key.
+func checkAdvertise(cfg Config, g cplane.Grants, log func(cplane.LogLevel, string)) error {
 	if cfg.NextHop == "" {
 		return fmt.Errorf("opaquecontroller: next_hop is required to advertise sessions")
 	}
@@ -188,12 +180,12 @@ func checkAdvertise(cfg Config, g cplane.Grants) error {
 		return fmt.Errorf("opaquecontroller: argument_len %d cannot carry the %d-bit session argument; use 0 or at least %d",
 			cfg.ArgumentLen, sessionArgBits, sessionArgBits)
 	}
-	seen := make(map[netip.Prefix]bool, len(cfg.Sessions))
-	for _, sess := range cfg.Sessions {
-		if seen[sess.prefix] {
-			return fmt.Errorf("opaquecontroller: session %s appears twice; the family keys a route on its prefix, so the host refuses advertisements that repeat one", sess.prefix)
+	counts := make(map[netip.Prefix]int, len(cfg.Sessions))
+	for _, s := range cfg.Sessions {
+		counts[s.prefix]++
+		if counts[s.prefix] == 2 {
+			log(cplane.LogWarn, fmt.Sprintf("opaquecontroller: sessions for %s are one route if the family key ends at the prefix", s.prefix))
 		}
-		seen[sess.prefix] = true
 	}
 	return nil
 }

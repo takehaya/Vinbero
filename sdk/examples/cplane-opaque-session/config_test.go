@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 
@@ -41,10 +42,6 @@ func TestNewController_RefusesSettingsTheHostAlwaysRefuses(t *testing.T) {
 		"unclaimed behavior":     {withKeys(t, map[string]string{"behavior": "32771"}, ""), "behavior 0x8003 is advertised but not claimed"},
 		"headend_vrf outside the grant": {withKeys(t, map[string]string{"headend_vrf": `"vrf-other"`}, ""),
 			"headend_vrf vrf-other is outside the registration's VRFs (vrf-cust)"},
-		"repeated local session": {withKeys(t, map[string]string{"local_sessions": `[{"prefix": "10.1.0.0/24", "session_arg": 1},
-			{"prefix": "10.1.0.9/24", "session_arg": 1}]`}, ""), "local session 10.1.0.0/24 appears twice"},
-		"one prefix with two arguments": {withKeys(t, map[string]string{"local_sessions": `[{"prefix": "10.1.0.0/24", "session_arg": 1},
-			{"prefix": "10.1.0.0/24", "session_arg": 2}]`}, ""), "local session 10.1.0.0/24 appears twice"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			host := newFakeHost()
@@ -278,5 +275,24 @@ func TestIndependentDirections(t *testing.T) {
 				t.Fatalf("warnings %v", warnings)
 			}
 		})
+	}
+}
+
+func TestRepeatedPrefix(t *testing.T) {
+	cfg := withKeys(t, map[string]string{"local_sessions": `[{"prefix":"10.1.0.0/24","session_arg":1},{"prefix":"10.1.0.9/24","session_arg":2}]`}, "")
+	h := newFakeHost()
+	var warnings []string
+	log := func(level cplane.LogLevel, msg string) {
+		if level == cplane.LogWarn {
+			warnings = append(warnings, msg)
+		}
+	}
+	c, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: h}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Update([]cplane.Event{sidEvent("fd00:100:0:1::")})
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "10.1.0.0/24") || bytes.Count(h.last[cplane.Advertise], []byte{10, 1, 0, 0, 24}) != 2 {
+		t.Fatalf("warnings %v, advertisement %x", warnings, h.last[cplane.Advertise])
 	}
 }
