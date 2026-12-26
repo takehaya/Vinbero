@@ -109,9 +109,16 @@ func (r AdvertisedRoute) key() string {
 // routes that resolve to one key.
 func (r AdvertisedRoute) id() string {
 	nlri := r.OpaqueNLRI
-	if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok && spec.HasRD && spec.RDOffset+8 <= len(nlri) {
-		nlri = append([]byte(nil), nlri...)
-		clear(nlri[spec.RDOffset : spec.RDOffset+8])
+	if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok {
+		// Only the framed key identifies the route. Its attributes can
+		// change while withdrawal under the previous RD is still pending.
+		if spec.HasRD && spec.RDOffset+8 <= len(nlri) {
+			nlri = slices.Clone(nlri)
+			clear(nlri[spec.RDOffset : spec.RDOffset+8])
+		}
+		if key, err := bgp.FrameOpaqueBytes(spec, nlri); err == nil {
+			return strings.Join([]string{string(r.Family), r.VRF, "opaque:" + hex.EncodeToString(key)}, "\x1f")
+		}
 	}
 	return strings.Join([]string{string(r.Family), r.VRF, r.Prefix, hex.EncodeToString(nlri)}, "\x1f")
 }

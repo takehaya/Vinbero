@@ -269,6 +269,20 @@ func TestTwoOpaqueRoutesOfOneKeyAreRefused(t *testing.T) {
 	if n := set.LiveCount(ownerA); n != 0 {
 		t.Fatalf("the plugin originates %d routes from a refused declaration", n)
 	}
+
+	// Changing only the session argument still moves the same route.
+	// The fake refuses withdrawals with an empty prefix (opaque keys).
+	if err := declareAdvertise(t, ops, routes[0]); err != nil {
+		t.Fatal(err)
+	}
+	blue.RD = "65000:987"
+	bindings.set(testVRF, blue)
+	if err := declareAdvertise(t, ops, routes[1]); !acceptedWaiting(err) {
+		t.Fatalf("RD change: %v", err)
+	}
+	if got := set.LiveRoutes(ownerA); len(got) != 1 || got[0].RD == blue.RD {
+		t.Fatalf("old withdrawal failed, got %+v, want only the original RD", got)
+	}
 }
 
 // A declaration staged before the publication was taken as far as the

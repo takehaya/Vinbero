@@ -3,10 +3,8 @@ package cplane
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
 
 	"go.uber.org/zap"
 
@@ -77,30 +75,13 @@ func (p *PluginOps) checkAdvertiseDeclLocked(routes []AdvertisedRoute) error {
 		if err := p.checkAdvertisedRouteLocked(r); err != nil {
 			return err
 		}
-		id := declaredKey(r)
+		id := r.id()
 		if _, dup := seen[id]; dup {
 			return fmt.Errorf("advertise: %s %s declared twice in VRF %q", r.Family, r.Prefix, r.VRF)
 		}
 		seen[id] = struct{}{}
 	}
 	return p.guard.checkAdvertiseSet(routes)
-}
-
-// declaredKey names r within a declaration as its key names it on the wire,
-// with the VRF in place of the RD: two opaque routes whose NLRIs differ only
-// past the family's key bytes are one route to BGP, so declaring both is
-// declaring one key twice. An NLRI that does not frame is named by all of its
-// bytes (id); the resolution refuses it.
-func declaredKey(r AdvertisedRoute) string {
-	spec, ok := bgp.LookupOpaqueFamily(r.Family)
-	if !ok {
-		return r.id()
-	}
-	key, err := bgp.FrameOpaqueBytes(spec, r.OpaqueNLRI)
-	if err != nil {
-		return r.id()
-	}
-	return strings.Join([]string{string(r.Family), r.VRF, "opaque:" + hex.EncodeToString(key)}, "\x1f")
 }
 
 // checkAdvertisedRouteLocked is the part of checkAdvertiseDeclLocked for one
