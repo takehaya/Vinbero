@@ -562,8 +562,15 @@ plugin の入力を replay し直し、その replay で plugin が宣言した�
 1 回 log に出し、出力の状態にも replay をやめたことを出します。その後に別の理由 (入力の
 喪失、instance の再起動、登録) で行った replay の宣言を受け取れば、replay を
 やめた状態は終わります。plugin が自分で transaction を abort したときは replay しません。
-1 つの group だけで transaction の entry の上限を超えるときは、put の失敗の理由に
-その group の key と上限を出します。この group は何度宣言しても受け取れません。
+
+1 つの group だけで transaction の entry 数か byte 数の上限を超えるときは、
+host はその group の headend を復号せずに読み飛ばします。commit のときに
+出力の状態に key、entry 数または byte 数と上限を表示し、ほかの group は普段どおり
+適用します。同じ key の保留中の宣言は破棄し、前に適用した entry は残します。
+replay ではその key を宣言済みとして扱います。この失敗で入力を replay し直すことは
+ありません。上限に収まる宣言で置き換えるか、次の replay が始まると表示が消えます。
+この記録の件数は、transaction ごと、plugin ごとに、それぞれ transaction 1 つ分の
+entry 数を上限とします。残りの group は合わせて上限に収めてください。
 
 replay は plugin の状態を全部言い直すものです。plugin は replay の間に、残し
 たい group をすべて宣言します。経路が届くたびに宣言しても、replay の終わりに

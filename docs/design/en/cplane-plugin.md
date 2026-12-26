@@ -585,9 +585,15 @@ cleared when the replay starts. If receiving still fails after 5 replays in a ro
 stops replaying, logs an error once, and also shows in the output status that it stopped
 replaying. Once the host receives the declarations of a replay done later for another reason
 (input loss, instance restart, registration), the stopped-replaying state ends. When the
-plugin aborts a transaction itself, there is no replay. When one group alone holds more
-entries than a transaction may, the reason the put fails names the group's key and the limit:
-declaring that group again cannot succeed.
+plugin aborts a transaction itself, there is no replay.
+
+If one group alone exceeds the transaction's entry or byte limit, the host skips that group
+before decoding its headends. At commit, the host reports the key, count and limit in the
+output status and applies the other groups as usual. It drops any pending replacement for
+that key and keeps the group's last applied entries. The key still counts as declared for the
+replay. The host does not replay the input for this failure. A replacement that fits or a new
+replay clears the message. The host keeps at most one transaction's entry limit of these
+diagnostics per transaction and per plugin. The remaining groups must still fit together.
 
 A replay restates all of the plugin's state. During a replay, the plugin declares every group
 it wants to keep. It may declare as each route arrives or all at once at the end of the

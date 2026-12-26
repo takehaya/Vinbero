@@ -1,0 +1,214 @@
+package cplane
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"google.golang.org/protobuf/encoding/protowire"
+)
+
+// An oversized group cannot be applied even in a transaction of its own.
+// Keep just its key and the reason, so its siblings can be applied without
+// asking the plugin to send the same declaration again.
+type oversizedGroup struct {
+	key          string
+	count, limit int
+	unit         string
+}
+
+type checkedChunk struct {
+	raw       []byte
+	size      int
+	oversized []oversizedGroup
+}
+
+// splitGroups runs after chunkCost validated the wire records, before
+// decoding allocates any entries. Only a record that alone exceeds a
+// transaction limit can be left out. The rest still have to fit together.
+func (c *checkedChunk) splitGroups(entries, bytes int) error {
+	// Even an empty headend takes a tag and a length.
+	if len(c.raw)/2 <= entries && c.size <= bytes {
+		return nil
+	}
+	var kept []byte
+	start := 0
+	for pos := 0; pos < len(c.raw); {
+		num, typ, n := protowire.ConsumeField(c.raw[pos:])
+		record := c.raw[pos : pos+n]
+		pos += n
+		if num != 9 || typ != protowire.BytesType { // PluginApplyChunk.group_replaces
+			continue
+		}
+		g, err := oversizedRecord(record, entries, bytes, c.size)
+		if err != nil {
+			return err
+		}
+		if g.key == "" {
+			continue
+		}
+		if len(c.oversized) >= entries {
+			return fmt.Errorf("too many oversized groups, limit %d", entries)
+		}
+		c.oversized = append(c.oversized, g)
+		kept = append(kept, c.raw[start:pos-n]...)
+		start = pos
+	}
+	if len(c.oversized) == 0 {
+		return nil
+	}
+	c.raw = append(kept, c.raw[start:]...)
+	c.size = 0
+	if len(c.raw) == 0 {
+		return nil
+	}
+	var err error
+	c.size, err = chunkCost(c.raw)
+	return err
+}
+
+// oversizedRecord measures one group as a chunk by itself, including
+// framing. The last key on the wire wins, as in proto.Unmarshal.
+func oversizedRecord(record []byte, entries, bytes, total int) (oversizedGroup, error) {
+	var g oversizedGroup
+	if len(record)/2 <= entries && total <= bytes {
+		return g, nil
+	}
+	_, _, tag := protowire.ConsumeTag(record)
+	raw, _ := protowire.ConsumeBytes(record[tag:])
+	payload := raw
+	var key []byte
+	count := 0
+	for len(raw) > 0 {
+		num, typ, n := protowire.ConsumeField(raw)
+		if typ == protowire.BytesType {
+			switch num {
+			case 1: // PluginGroupReplace.key
+				_, _, tag := protowire.ConsumeTag(raw)
+				key, _ = protowire.ConsumeBytes(raw[tag:])
+			case 4: // PluginGroupReplace.headends
+				count++
+			}
+		}
+		raw = raw[n:]
+	}
+	if count > entries {
+		g.count, g.limit, g.unit = count, entries, "entries"
+	} else if total > bytes {
+		size, err := chunkCost(record)
+		if err != nil {
+			return g, err
+		}
+		if size > bytes {
+			g.count, g.limit, g.unit = size, bytes, "bytes"
+		}
+	}
+	if g.unit == "" {
+		return g, nil
+	}
+	if err := checkSkippedGroup(payload); err != nil {
+		return g, err
+	}
+	if len(key) > maxGroupKeyBytes {
+		return g, fmt.Errorf("invalid oversized group key of %d bytes, limit %d", len(key), maxGroupKeyBytes)
+	}
+	g.key = string(key)
+	return g, checkGroup(&v1.PluginGroupReplace{Key: g.key})
+}
+
+// An oversized record bypasses Unmarshal. Check the strings and packed
+// sources here so a malformed declaration still fails as a whole. The
+// cost walk already checked the boundaries of the fields and messages.
+func checkSkippedGroup(raw []byte) error {
+	sources := 0
+	for len(raw) > 0 {
+		num, typ, n := protowire.ConsumeTag(raw)
+		raw = raw[n:]
+		size := protowire.ConsumeFieldValue(num, typ, raw)
+		field := raw[:size]
+		raw = raw[size:]
+		if num == 3 && typ == protowire.VarintType {
+			sources++
+		}
+		if typ != protowire.BytesType {
+			continue
+		}
+		value, _ := protowire.ConsumeBytes(field)
+		switch num {
+		case 1, 2:
+			if !utf8.Valid(value) {
+				return fmt.Errorf("invalid UTF-8 in group")
+			}
+		case 3:
+			for len(value) > 0 {
+				_, n := protowire.ConsumeVarint(value)
+				if n < 0 {
+					return protowire.ParseError(n)
+				}
+				value = value[n:]
+				sources++
+			}
+		case 4:
+			if err := checkSkippedHeadend(value); err != nil {
+				return err
+			}
+		}
+	}
+	if sources > maxGroupSources {
+		return fmt.Errorf("group names %d sources, limit %d", sources, maxGroupSources)
+	}
+	return nil
+}
+
+func checkSkippedHeadend(raw []byte) error {
+	for len(raw) > 0 {
+		num, typ, n := protowire.ConsumeTag(raw)
+		raw = raw[n:]
+		if typ == protowire.BytesType && (num == 1 || num == 2 || num == 3 || num == 5) {
+			value, _ := protowire.ConsumeBytes(raw)
+			if !utf8.Valid(value) {
+				return fmt.Errorf("invalid UTF-8 in group headend")
+			}
+		}
+		raw = raw[protowire.ConsumeFieldValue(num, typ, raw):]
+	}
+	return nil
+}
+
+// checkOversizedLocked also bounds the diagnostic records independently
+// of the entries the host actually takes. The caller holds p.mu.
+func (p *PluginOps) checkOversizedLocked(txn *applyTxn, seen map[string]bool, kept []*v1.PluginGroupReplace) error {
+	n := len(p.oversized)
+	for _, g := range kept {
+		if _, ok := p.oversized[g.Key]; ok {
+			n--
+		}
+	}
+	for _, g := range txn.oversized {
+		if seen[g.key] {
+			return fmt.Errorf("group %q declared twice", g.key)
+		}
+		seen[g.key] = true
+		if _, ok := p.oversized[g.key]; !ok {
+			n++
+		}
+	}
+	if limit := p.entryLimit(v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS); n > limit {
+		return &pendingLimitError{fmt.Sprintf("too many oversized groups, limit %d", limit)}
+	}
+	return nil
+}
+
+// oversizedFailuresLocked reports failures until the key is replaced or
+// the next replay restates the groups. The caller holds p.mu.
+func (p *PluginOps) oversizedFailuresLocked() string {
+	var reasons []string
+	for _, key := range slices.Sorted(maps.Keys(p.oversized)) {
+		g := p.oversized[key]
+		reasons = append(reasons, fmt.Sprintf("group %q alone holds %d %s, limit %d", key, g.count, g.unit, g.limit))
+	}
+	return strings.Join(reasons, "\n")
+}

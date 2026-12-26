@@ -98,6 +98,15 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 		entries += groupsCount([]*v1.PluginGroupReplace{g})
 		bytes += keptBytes[len(keptBytes)-1]
 	}
+	if err := p.checkOversizedLocked(txn, seen, kept); err != nil {
+		return err
+	}
+	for _, g := range txn.oversized {
+		if old := p.groupDecl[g.key]; old != nil {
+			entries -= old.entries
+			bytes -= old.bytes
+		}
+	}
 	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS
 	if limit := p.entryLimit(kind); entries > limit {
 		return &pendingLimitError{fmt.Sprintf("pending groups would hold %d entries, limit %d", entries, limit)}
@@ -108,7 +117,15 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 	if p.groupDecl == nil {
 		p.groupDecl = make(map[string]*pendingGroup, len(kept))
 	}
+	for _, g := range txn.oversized {
+		p.dropPendingGroupLocked(g.key)
+		if p.oversized == nil {
+			p.oversized = map[string]oversizedGroup{}
+		}
+		p.oversized[g.key] = g
+	}
 	for i, g := range kept {
+		delete(p.oversized, g.Key)
 		p.groupDecl[g.Key] = &pendingGroup{g: g, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: keptBytes[i]}
 		if p.groupEpoch {
 			if p.groupEpochKeys == nil {
@@ -183,6 +200,7 @@ func (p *PluginOps) dropPendingGroupLocked(key string) {
 // are being removed. The caller holds p.mu.
 func (p *PluginOps) clearGroupsLocked() {
 	p.groupDecl = nil
+	p.oversized = nil
 	p.groupEntries, p.groupBytes = 0, 0
 	p.groupEpoch, p.groupComplete = false, false
 	p.groupEpochKeys = nil
@@ -257,6 +275,11 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	var declared map[string]bool
 	if sweep {
 		declared = maps.Clone(p.groupEpochKeys)
+		// An oversized replacement still names its group. Leave its
+		// last applied entries in place until a replacement fits.
+		for key := range p.oversized {
+			declared[key] = true
+		}
 	}
 	sweepRestored := sweep && p.restoredSweepDueLocked(epoch)
 	p.mu.Unlock()
@@ -777,22 +800,6 @@ func eachGroup(items []groupDeclared) [][]groupDeclared {
 		sets[i] = items[i : i+1]
 	}
 	return sets
-}
-
-// groupOverEntryLimit names a group that alone counts more than limit, a
-// transaction's entry limit: no transaction can carry it, and the reason
-// a refusal shows names it rather than only the transaction's total.
-func groupOverEntryLimit(groups []*v1.PluginGroupReplace, limit int) error {
-	for _, g := range groups {
-		if n := groupsCount([]*v1.PluginGroupReplace{g}); n > limit {
-			key := g.GetKey()
-			if len(key) > maxGroupKeyBytes {
-				key = key[:maxGroupKeyBytes]
-			}
-			return fmt.Errorf("group %q alone holds %d entries, limit %d", key, n, limit)
-		}
-	}
-	return nil
 }
 
 // groupsCount is what group replaces count against the entry limits: each

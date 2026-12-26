@@ -128,6 +128,7 @@ type PluginOps struct {
 	groupEpochKeys           map[string]bool
 	groupComplete            bool
 	groupFailure             string
+	oversized                map[string]oversizedGroup
 	// groupRefused is why the host did not take a GROUPS transaction since
 	// the current replay began ("" when it took them all), groupRefusalNew
 	// whether the manager has yet to hear of it. refusal is what the output
@@ -249,10 +250,11 @@ type applyTxn struct {
 	bytes int
 	// entries carry the VRF name each declares; it is resolved to an id
 	// when the set is applied, as locators are.
-	entries []declaredHeadend
-	routes  []AdvertisedRoute
-	sids    []LocalSID
-	groups  []*v1.PluginGroupReplace
+	entries   []declaredHeadend
+	routes    []AdvertisedRoute
+	sids      []LocalSID
+	groups    []*v1.PluginGroupReplace
+	oversized []oversizedGroup
 	// complete is a GROUPS transaction's statement that the plugin has
 	// declared every group it wants since its last replay began.
 	complete bool
@@ -630,12 +632,13 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	// The transaction and the cost of the chunk are checked before it is
 	// decoded: decoding is what allocates, and a chunk is refused for
 	// what it would cost, not after the host has paid for it.
-	size, err := p.chunkFits(generation, chunk)
+	checked, err := p.chunkFits(generation, chunk)
 	if err != nil {
 		return err
 	}
 	var msg v1.PluginApplyChunk
-	if err := proto.Unmarshal(chunk, &msg); err != nil {
+	size := checked.size
+	if err := proto.Unmarshal(checked.raw, &msg); err != nil {
 		return fmt.Errorf("apply put: decode chunk: %w", err)
 	}
 
@@ -650,9 +653,6 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	if txn.composition != nil {
 		held += compositionCount(txn.composition)
 	}
-	if err := groupOverEntryLimit(msg.GetGroupReplaces(), p.entryLimit(txn.kind)); err != nil {
-		return fmt.Errorf("apply put: transaction %d: %w", generation, err)
-	}
 	if limit := p.entryLimit(txn.kind); len(txn.entries)+len(txn.routes)+len(txn.sids)+held+declared > limit {
 		return fmt.Errorf("apply put: transaction %d would hold %d entries, limit %d",
 			generation, len(txn.entries)+len(txn.routes)+len(txn.sids)+held+declared, limit)
@@ -666,6 +666,10 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	}
 
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+		if limit := p.entryLimit(txn.kind); len(txn.oversized)+len(checked.oversized) > limit {
+			return fmt.Errorf("apply put: too many oversized groups, limit %d", limit)
+		}
+		txn.oversized = append(txn.oversized, checked.oversized...)
 		txn.groups = append(txn.groups, msg.GroupReplaces...)
 		txn.complete = txn.complete || msg.GroupsComplete
 		txn.bytes += size
@@ -712,7 +716,7 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 
 // chunkFits measures a chunk for an open transaction without decoding it,
 // and refuses one the transaction cannot take.
-func (p *PluginOps) chunkFits(generation uint64, chunk []byte) (int, error) {
+func (p *PluginOps) chunkFits(generation uint64, chunk []byte) (checkedChunk, error) {
 	p.mu.Lock()
 	txn, ok := p.open[generation]
 	var kind v1.PluginApplyKind
@@ -722,16 +726,22 @@ func (p *PluginOps) chunkFits(generation uint64, chunk []byte) (int, error) {
 	}
 	p.mu.Unlock()
 	if !ok {
-		return 0, fmt.Errorf("apply put: no open transaction %d", generation)
+		return checkedChunk{}, fmt.Errorf("apply put: no open transaction %d", generation)
 	}
 	size, err := chunkCost(chunk)
 	if err != nil {
-		return 0, fmt.Errorf("apply put: %w", err)
+		return checkedChunk{}, fmt.Errorf("apply put: %w", err)
 	}
-	if limit := p.byteLimit(kind); held+size > limit {
-		return 0, fmt.Errorf("apply put: transaction %d would hold %d bytes, limit %d", generation, held+size, limit)
+	c := checkedChunk{raw: chunk, size: size}
+	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+		if err := c.splitGroups(p.entryLimit(kind), p.byteLimit(kind)); err != nil {
+			return checkedChunk{}, fmt.Errorf("apply put: %w", err)
+		}
 	}
-	return size, nil
+	if limit := p.byteLimit(kind); held+c.size > limit {
+		return checkedChunk{}, fmt.Errorf("apply put: transaction %d would hold %d bytes, limit %d", generation, held+c.size, limit)
+	}
+	return c, nil
 }
 
 // Publish applies whatever the plugin declared before it was registered,
