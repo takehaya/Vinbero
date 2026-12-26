@@ -1546,7 +1546,8 @@ the plugin's choice; doing so lets the operator notice the mistake at registrati
 When a WASM guest's `configure` returns nonzero, the registration is refused with
 `INVALID_ARGUMENT`, and the error carries the last warning or error line the guest logged
 during `configure` (the Go SDK logs the error `Configure` returned), as valid UTF-8 of at most 512 bytes, whether
-or not the log's rate limit let it through, with control characters turned into spaces. A
+or not the log's rate limit let it through, with control and format characters and line
+and paragraph separators turned into spaces. A
 `configure` that traps or runs out of time is `INTERNAL`, and its error carries the same line.
 A native controller's error is carried as it is.
 

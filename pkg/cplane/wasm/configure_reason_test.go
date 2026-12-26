@@ -23,7 +23,7 @@ func TestTrappedConfigureCarriesTheGuestsReason(t *testing.T) {
 
 // Control characters in the guest's reason do not reach the operator.
 func TestConfigureReasonHasNoControlCharacters(t *testing.T) {
-	if got := cutReason("bad\nkey\x1b[2J", false); strings.ContainsAny(got, "\n\x1b") {
-		t.Fatalf("cutReason kept control characters: %q", got)
+	if got := cutReason("bad\nkey\x1b[2J\u202eyek\u2028\u200b", false); strings.ContainsAny(got, "\n\x1b\u202e\u2028\u200b") {
+		t.Fatalf("cutReason kept control, format or separator characters: %q", got)
 	}
 }

@@ -142,13 +142,14 @@ func (i *Instance) noteConfigureReason(mod api.Module, level, ptr, length int32)
 	i.configureReason = cutReason(string(raw), n < int(length))
 }
 
-// cutReason makes s valid UTF-8 without control characters, which become
-// spaces, and at most MaxQuotedBytes long, cut on a rune boundary
+// cutReason makes s valid UTF-8 without control, format or line and
+// paragraph separator characters, which become spaces (a terminal moves,
+// clears or reorders text for them), and at most MaxQuotedBytes long, cut on a rune boundary
 // and ending in "..." when anything was left out. The reason reaches the
 // operator's terminal in an RPC error, not only a log that escapes it.
 func cutReason(s string, cut bool) string {
 	s = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
 			return ' '
 		}
 		return r
