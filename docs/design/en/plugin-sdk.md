@@ -169,7 +169,7 @@ The server and `plugin validate` check the sizes in an ELF before handing it to 
 | Total of what the parser copies on each reference (expanded size) | 128 MiB |
 | Total of symbol and `.kconfig` variable names the parser looks up by name ((relocations plus instructions) × longest symbol name, relocations × total length of `.kconfig` variable names) | 4 GiB |
 
-The expanded-size budget counts what the parser copies per reference (names, code and global variable types; `static` and hidden variables are not turned into variables), so the larger an ELF's `.BTF`, the fewer global variables it can hold: with an 18 KB `.BTF`, each one counts for about 60 KB. Only names that the parser, validator or server looks up by name are capped at 512 types per name (a Linux 7.0 kernel's BTF has at most 272); other names are unbounded because clang names each `bpf_printk` format string in a function `f` as `f.____fmt.N` (`f._`). Exact cost factors are in the comments of `pkg/bpf/plugin_elf.go`.
+The expanded-size budget counts what the parser copies on each reference: section, symbol and type names, the section name in each `.BTF.ext` header, CO-RE access strings, the code of each program and the type of each global variable. Section and symbol names count at the longest one, type names, `.BTF.ext` section names and CO-RE access strings at their referenced length, code at the size of the executable sections, and types at the size of `.BTF` decoded from its numbers of types, members and parameters, so a `.BTF` with more of those leaves room for fewer global variables: with an 18 KB `.BTF`, each one counts for about 60 KB. A `.BTF` that grows only in its string table does not change this charge. `static` and hidden variables are not turned into variables and are not counted. The lookup budget counts one relocation per 16 bytes of `SHT_REL` and one instruction per 8 bytes of executable section. Exact cost factors are in the comments of `pkg/bpf/plugin_elf.go`. Only names that the parser, validator or server looks up by name are capped at 512 types per name (a Linux 7.0 kernel's BTF has at most 272); other names are unbounded because clang names each `bpf_printk` format string in a function `f` as `f.____fmt.N` (`f._`).
 
 The following ELFs are also rejected.
 
@@ -180,7 +180,7 @@ The following ELFs are also rejected.
 - There is more than one `.BTF`, `.BTF.ext` or `.maps`.
 - The ELF is not 64-bit.
 
-The bundled examples have ELFs under 100 KB, a `.BTF` under 18 KB, and copies totalling under 2 MiB. ELFs built to be as heavy as the limits allow, with deep type chains or with 16 MiB of relocations, each used about 250 MB of memory to parse, plus up to 128 MiB of copies. The server processes registrations one at a time.
+The bundled examples have ELFs under 100 KB, a `.BTF` under 18 KB, and copies totalling under 2 MiB. ELFs built to be as heavy as the limits allow, with deep type chains or with 16 MiB of relocations, each used about 250 MB of memory to parse, plus up to 128 MiB of copies. An ELF that combines all of these has not been measured. The server processes registrations one at a time.
 
 #### Static-analysis limits
 

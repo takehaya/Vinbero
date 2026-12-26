@@ -169,7 +169,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin --type endpoint
 | parser が参照のたびに複製するものの合計 (展開後の大きさ) | 128 MiB |
 | parser が名前で引く symbol と `.kconfig` の変数名の合計 ((relocation と命令の数) × 最も長い symbol 名、relocation の数 × `.kconfig` の変数名の合計) | 4 GiB |
 
-展開後の大きさの上限は、parser が参照ごとに複製する名前、コード、グローバル変数の型を見積もります。変数にならない `static` や hidden の変数は数えません。このため `.BTF` が大きい ELF ほど置けるグローバル変数は減り、18 KB の `.BTF` では 1 個あたり約 60 KB に相当します。同じ名前の型を 512 個までに限るのは、parser・validator・server が名前で引く型だけです (Linux 7.0 の kernel 全体の BTF でも最大 272 個)。clang が関数 `f` の中の `bpf_printk` の書式文字列に付ける `f.____fmt.N` (`f._`) のように、名前で引かれない型は制限対象外です。見積もりの係数は `pkg/bpf/plugin_elf.go` のコメントにあります。
+展開後の大きさの上限は、parser が参照ごとに複製するものを見積もります。section 名、symbol 名、型名、`.BTF.ext` の section 名、CO-RE の access 文字列、各 program のコード、各グローバル変数の型です。section 名と symbol 名は最も長いものを、型名、`.BTF.ext` の section 名、CO-RE の access 文字列は参照先の長さを、コードは実行可能な section の大きさを、型は `.BTF` を型・member・引数の数から decode した大きさを数えます。型・member・引数が多い `.BTF` ほど置けるグローバル変数は減り、18 KB の `.BTF` では 1 個あたり約 60 KB に相当します。文字列 table だけが長くなった `.BTF` では、この値は変わりません。変数にならない `static` や hidden の変数は数えません。名前検索の見積もりは、`SHT_REL` の 16 byte を再配置 1 件、実行可能な section の 8 byte を 1 命令と数えます。見積もりの係数は `pkg/bpf/plugin_elf.go` のコメントにあります。同じ名前の型を 512 個までに限るのは、parser・validator・server が名前で引く型だけです (Linux 7.0 の kernel 全体の BTF でも最大 272 個)。clang が関数 `f` の中の `bpf_printk` の書式文字列に付ける `f.____fmt.N` (`f._`) のように、名前で引かれない型は制限対象外です。
 
 次の ELF も拒否します。
 
@@ -180,7 +180,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin --type endpoint
 - `.BTF`、`.BTF.ext`、`.maps` のどれかが 2 つ以上ある。
 - 64 bit の ELF でない。
 
-付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満、複製の合計が 2 MiB 未満です。上限の範囲で最も重くなるように作った ELF は、深い型の連鎖でも 16 MiB の relocation でも、それぞれ parse に約 250 MB のメモリを使い、さらに最大 128 MiB の複製が加わります。サーバーは登録を 1 件ずつ処理します。
+付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満、複製の合計が 2 MiB 未満です。上限の範囲で最も重くなるように作った ELF は、深い型の連鎖でも 16 MiB の relocation でも、それぞれ parse に約 250 MB のメモリを使い、さらに最大 128 MiB の複製が加わります。これらをすべて組み合わせた ELF は測定していません。サーバーは登録を 1 件ずつ処理します。
 
 #### 静的解析の上限
 
