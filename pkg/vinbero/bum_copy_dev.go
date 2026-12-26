@@ -82,6 +82,10 @@ func (k kernelLinkOps) bumCopyDev() (ifindex int, created bool, err error) {
 	return l.Attrs().Index, created, nil
 }
 
+// bumCopyLinkByName is netlink.LinkByName; a test replaces it to fail the
+// lookup that follows the veth create.
+var bumCopyLinkByName = netlink.LinkByName
+
 // addBumCopyDev makes the copy device's veth pair and marks it. The kernel
 // takes no alias in the request that makes a device, so the alias is set
 // right after, on a veth that has none yet.
@@ -90,8 +94,11 @@ func addBumCopyDev() (netlink.Link, error) {
 	if err := netlink.LinkAdd(veth); err != nil {
 		return nil, fmt.Errorf("add veth %s: %w", bumCopyDevName, err)
 	}
-	l, err := netlink.LinkByName(bumCopyDevName)
+	l, err := bumCopyLinkByName(bumCopyDevName)
 	if err != nil {
+		// The veth is there, but without its alias nothing owns it: every
+		// later start would refuse it and fall back to the source AC.
+		_ = netlink.LinkDel(veth)
 		return nil, fmt.Errorf("look up %s: %w", bumCopyDevName, err)
 	}
 	if l.Type() != "veth" || l.Attrs().Alias != "" {

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
@@ -21,6 +22,19 @@ func checkVrfTable(tableID uint32) error {
 		return fmt.Errorf("table %d is reserved by the kernel (253 default, 254 main, 255 local) and cannot be a VRF's table", tableID)
 	}
 	return nil
+}
+
+// refuseTemplateName refuses a device name with a '%' that a create is about
+// to make: the kernel reads it as a format template ("%d" becomes a number),
+// so the device would be made under another name and the lookup by the name
+// asked for would fail. Only a create is checked, after the lookup that
+// adopts an existing device (which may carry the name as an altname) and
+// never for a stored record, so a name that exists keeps working.
+func refuseTemplateName(kind, name string) error {
+	if !strings.ContainsRune(name, '%') {
+		return nil
+	}
+	return fmt.Errorf("%s %s: the kernel reads a '%%' in a new device name as a format template (a number replaces it), so the device would not have that name; use a name without '%%'", kind, name)
 }
 
 // CreateVrf creates (or idempotently adopts) the kernel VRF device and
@@ -71,6 +85,11 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 	if recorded {
 		if err := m.planRecorded(&plan, name, self, tracked.Members, false); err != nil {
 			return 0, fmt.Errorf("VRF %s: %w", name, err)
+		}
+	}
+	if existing == nil && !recorded {
+		if err := refuseTemplateName("VRF", name); err != nil {
+			return 0, err
 		}
 	}
 

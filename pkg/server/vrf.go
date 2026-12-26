@@ -1040,7 +1040,13 @@ func (s *VrfServer) VrfBridgeDetach(
 	// listed it, also when its record could not be saved.
 	s.mgr.SyncMembers(s.bridges)
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("delete bridge: %w", err))
+		// A bridge an IRB still names cannot be deleted; the error says which
+		// detach frees it, so it is a precondition, not an internal failure.
+		code := connect.CodeInternal
+		if errors.Is(err, netresource.ErrIRBInUse) {
+			code = connect.CodeFailedPrecondition
+		}
+		return nil, connect.NewError(code, fmt.Errorf("delete bridge: %w", err))
 	}
 	for _, ifindex := range ifindexes {
 		s.fdb.UnregisterBridge(int(ifindex))
