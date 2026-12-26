@@ -65,8 +65,10 @@ entry (`docs/design/en/plugin-sdk.md`).
 When an `endpoint` plugin hands a packet to a built-in slot of
 `sid_endpoint_progs`, the built-in ignores the plugin SID's own
 `sid_aux_entry`, so behaviors that require their own aux (`End.X`, `End.DX2`,
-`End.DX2V`, `End.DT2`, `End.DT2M`, `End.B6*`, `End.M.GTP4.E`, `End.M.GTP6.E`,
-service proxies, uSID and `REPLACE-CSID`) drop the packet. Built-in L3 decapsulation
+`End.DX2V`, `End.DT2`, `End.DT2M`, `End.M.GTP4.E`, `End.M.GTP6.E`, service
+proxies, uSID and `REPLACE-CSID`) drop the packet. `End.B6` and `End.B6.Encaps`
+drop only when an SRH is present, and otherwise pass the packet to the kernel.
+Built-in L3 decapsulation
 (`End.DT4`, `End.DT6`, `End.DT46`, `End.DX4`, `End.DX6`) reads the
 decapsulation VRF only from `plugin_endt_vrf_map`, which only a control-plane
 plugin allocating a local SID with `decap_vrf` populates; without that grant
