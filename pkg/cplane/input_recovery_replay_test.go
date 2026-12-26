@@ -81,22 +81,29 @@ func TestInputRecoveryWaitsForTheOwedReplay(t *testing.T) {
 	}
 }
 
-// A local SID batch dropped on a full queue owes a replay, and the
-// recovery of a failed input waits for it. The drop launches that replay,
-// which serves the recovery too.
-func TestLocalSIDDropRepaysItsReplay(t *testing.T) {
+// A local SID batch dropped on a full queue owes no replay: the rib
+// replays routes, not SID allocations, and the host sends the batch again
+// itself. So it does not hold back the recovery of a failed input, which
+// runs its one replay.
+func TestLocalSIDDropOwesNoReplay(t *testing.T) {
 	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
 	_, r1 := twoRoutes(t, m, src, ops, p)
 	release := fillQueue(t, src, p, r1)
 	before := snapshotCount(src)
 	p.ops.mu.Lock()
-	p.ops.recovery.delay, p.ops.recovery.maxDelay = time.Hour, time.Hour // no recovery replay of its own
+	p.ops.recovery.delay, p.ops.recovery.maxDelay = time.Millisecond, time.Millisecond
 	p.ops.mu.Unlock()
 	if err := m.failInputStrictly(p, "injected"); err != nil {
 		t.Fatal(err)
 	}
-	if m.deliverLocalSIDs(p, []AllocatedSID{{Name: "x", SID: netip.MustParseAddr("fc00::1")}}) {
+	if m.deliverLocalSIDs(p, []AllocatedSID{{Name: "x", SID: netip.MustParseAddr("fc00::1")}}, func() {}, func() {}) {
 		t.Fatal("the local SID batch was not dropped")
+	}
+	p.worker.mu.Lock()
+	owes := p.worker.owesSnapshot
+	p.worker.mu.Unlock()
+	if owes {
+		t.Fatal("the dropped local SID batch owes a replay")
 	}
 	release()
 	waitFor(t, "the recovery of the failed input", func() bool {
@@ -104,7 +111,7 @@ func TestLocalSIDDropRepaysItsReplay(t *testing.T) {
 		return st.DeliveryIdle && st.InputReady
 	})
 	if n := snapshotCount(src) - before; n != 1 {
-		t.Fatalf("%d replays for one failure and one debt, want 1", n)
+		t.Fatalf("%d replays for one failure, want 1", n)
 	}
 }
 

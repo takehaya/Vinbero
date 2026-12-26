@@ -24,6 +24,10 @@ working as a network with nothing but plugins.
    the address to the plugin in an event. The plugin chooses the name; the host
    chooses the value. A plugin that comes back with its memory lost and declares
    the same name gets the same address back.
+   The host counts an address as told once the plugin has been handed the event. An event the full
+   queue refused, or one dropped from the hold of a replay, is sent again before the next batch or on
+   the worker's retry timer without a new declaration, so a plugin that declares its SIDs once still
+   learns their addresses; it may then get the same event twice.
    This stability holds only while the same name is declared again from the same locator.
    It survives recreating the instance and a same-name upgrade; a declaration with a
    different locator is assigned a new address. It survives a daemon restart only when
@@ -184,7 +188,8 @@ Delivery runs in a worker goroutine per plugin. The demux handler runs in the BG
 watch goroutine, whose contract is that it must not block. A single plugin using its
 whole call budget would stall every consumer, the built-in applier included, so the
 handler enqueues and returns. Whatever overflows the queue is dropped and counted.
-`Manager.DroppedEvents` shows the count.
+`Manager.DroppedEvents` shows the count. A LOCAL_SID notice the queue refuses is not
+counted: the host sends it again before the next batch.
 
 A drop leaves a hole in the plugin's view. For a consumer that declares a desired set
 this is worse than delay: its next declaration prunes what it cannot see. So a drop is
@@ -213,6 +218,17 @@ view converges there. Events that do not fit in the queue when the hold is relea
 also dropped and go back to snapshot debt, so while overload persists, this convergence is
 postponed to the next replay. Nothing overtakes, but the view of a plugin that overflows
 constantly stays behind.
+The hold keeps one event per path, the newest: an event of a path whose held event shows the path to
+the plugin (an advertisement that, under an input policy, matches a context) replaces it, and takes
+the place of the newer one, so the plugin is handed each path's newest state in the order the newest
+events arrived and never an intermediate state the newest replaced. A held withdrawal, or a route the
+policy matches to no context, keeps its place and the newer event takes one of its own: moving the
+newest event behind other paths' events would show the path in between and could take the plugin
+past `max_paths` where the arrival order did not. A path whose attributes change many times during a
+long replay therefore holds one place of the hold's 256, and only more changing paths than that
+overflow it; a path that is withdrawn and advertised again holds one more place per withdrawal. A replay the hold overflowed is not published, and the
+next one waits 100 ms, doubling up to 5 s while replays keep ending that way, rather than starting
+at once under the same churn.
 
 A replay begins with a start of replay event. A replay can state what exists but not what
 has gone away. A route withdrawn while the plugin was not listening does not appear in the
@@ -1965,7 +1981,11 @@ Refresh, for example from another plugin's `unregister`.
   replay, by a successful delivery or a successful tick. Deliveries in the middle of a replay (such as
   the start marker) do not count, so a plugin that fails every time on a replayed route also stops at
   the limit.
+  Failures of the periodic callback are also counted on their own, reset only by a successful tick of an instance that has had its replay, so
+  a plugin whose every tick fails stops at the limit even though it handles the events in between;
+  stats show the larger of the two counts as `restarts`.
   A plugin without an input policy keeps its state after it stops.
+  The events still queued when it stops are not handed to the stopped instance, and a WASM instance refuses every call after one that trapped or ran out of time: the failed call left its memory undefined, so a stopped plugin declares nothing more.
   Advertisements and headend after a stop are fail-static and do not reflect later network changes.
   For a short failure this is safer than removal, but left for long it keeps advertising stale
   routes. The daemon cannot make this decision, so it is handed back to the operator. A stopped plugin

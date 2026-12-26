@@ -274,6 +274,12 @@ type plugin struct {
 	worker           *worker
 	cancel           func()
 	restarts         int
+	// tickFailures counts the periodic callback's consecutive failures
+	// (m.mu). Only a successful tick resets it: a plugin whose tick always
+	// fails still handles the events between two ticks, and each of those
+	// resets restarts, so restarts alone would never reach maxRestarts and
+	// the instance would be rebuilt and replayed every tick.
+	tickFailures int
 	// replayed is set once the current instance has been replayed the rib
 	// and published (m.mu). Until then a successful delivery does not reset
 	// restarts: the replay's own markers succeed even for an instance that
@@ -1710,11 +1716,11 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 	// publication -- which happens after the worker exists -- so the reply
 	// is queued rather than lost.
 	var built *plugin
-	onLocalSIDs := func(sids []AllocatedSID) bool {
+	onLocalSIDs := func(sids []AllocatedSID, handed, lost func()) bool {
 		if built == nil {
 			return false
 		}
-		return m.deliverLocalSIDs(built, sids)
+		return m.deliverLocalSIDs(built, sids, handed, lost)
 	}
 
 	ops, err := NewPluginOps(PluginOpsConfig{
@@ -1733,7 +1739,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 		Quotas:            m.quotas,
 		Advertise:         m.advertise,
 		LocalSIDs:         m.localSIDs,
-		OnLocalSIDs:       onLocalSIDs,
+		OnLocalSIDNotice:  onLocalSIDs,
 		StrictInputs:      policy != nil,
 	})
 	if err != nil {
@@ -1778,12 +1784,16 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 				m.retryForwardingCleanup()
 			}
 			ops.RetryPending()
+			ops.RetryLocalSIDNotices()
 			ops.sweepCondemned(false, true)
 			m.mu.Lock()
 			m.repayInputRecoveryLocked(p)
 			m.mu.Unlock()
 		})
 
+	// What is still queued when the plugin is stopped goes nowhere: a
+	// stopped plugin's instance is not called again.
+	p.worker.halted = p.isDead
 	if policy != nil {
 		p.worker.maxBatchEvents = policy.maxBatchEvents
 		p.worker.maxBatchBytes = reg.Limits.MaxBufferBytes
@@ -1797,6 +1807,12 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 		p.worker.contextBytes = proto.Size(contexts)
 		p.worker.afterBatch = ops.sweepDelivered
 		p.worker.onDrop = func(batch *v1.PluginEventBatch) { m.dropInput(p, batch) }
+		p.worker.onSuperseded = func(batch *v1.PluginEventBatch) {
+			sources.superseded(batch.Events[0].GetSequence())
+		}
+		p.worker.replaceable = func(batch *v1.PluginEventBatch) bool {
+			return policy.shows(batch.Events[0].GetRoute())
+		}
 		p.worker.onUnhandled = func() { m.replacedUnhandled(p) }
 		p.input.sweeper = startSweeper(func() time.Duration { return m.sweepSources(p) })
 		sources.wake = p.input.sweeper.wake
@@ -2060,7 +2076,10 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 		m.mu.Unlock()
 	}()
 	p.restarts++
-	restarts := p.restarts
+	if errors.As(cause, new(tickFailure)) {
+		p.tickFailures++
+	}
+	restarts := max(p.restarts, p.tickFailures)
 	reg := p.reg
 	m.mu.Unlock()
 
@@ -2352,6 +2371,7 @@ func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 	// both the EOR and all held live events, so an incomplete drain cannot
 	// prune inherited state through an earlier EOR completion.
 	replayOK := false
+	readOK := false
 	defer func() {
 		p.worker.endSnapshot()
 		p.worker.submitBarrier(func() {
@@ -2359,8 +2379,20 @@ func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 				m.publish(p, inst)
 			}
 		})
+		// A replay whose hold overflowed is not published and owes the
+		// next one, which would otherwise start at once under the same
+		// churn and end the same way, rebuilding the plugin's view
+		// back to back: the next one waits, longer each time.
+		overflowed := p.worker.takeHoldOverflow()
 		m.mu.Lock()
 		p.snapshotting = false
+		if readOK {
+			if overflowed {
+				p.backOffSnapshotLocked()
+			} else {
+				p.snapshotBackoff = 0
+			}
+		}
 		m.mu.Unlock()
 		// A drop while this one was running left the view incomplete
 		// again. Repay it now rather than waiting for an event that may
@@ -2404,12 +2436,7 @@ func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 		// opportunity rather than leaving the plugin to prune what it
 		// could not see.
 		m.mu.Lock()
-		if p.snapshotBackoff == 0 {
-			p.snapshotBackoff = snapshotRetryMin
-		} else {
-			p.snapshotBackoff = min(p.snapshotBackoff*2, snapshotRetryMax)
-		}
-		p.snapshotRetryAt = time.Now().Add(p.snapshotBackoff)
+		p.backOffSnapshotLocked()
 		m.mu.Unlock()
 		p.worker.owe()
 		m.logger.Warn("replaying the rib to a plugin failed",
@@ -2418,14 +2445,25 @@ func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 	}
 	m.mu.Lock()
 	p.snapshotRetryAt = time.Time{}
-	p.snapshotBackoff = 0
 	m.mu.Unlock()
+	readOK = true
 	p.worker.submitCompletion(m.endOfReplayBatch(ReplaySourceBGP), func() {
 		replayOK = true
 	})
 	p.counters.addSnapshot()
 	m.logger.Info("replayed the rib to a plugin",
 		zap.String("plugin", p.name), zap.Int("routes", count))
+}
+
+// backOffSnapshotLocked makes the next replay wait, twice as long as the
+// last wait up to snapshotRetryMax. The caller holds m.mu.
+func (p *plugin) backOffSnapshotLocked() {
+	if p.snapshotBackoff == 0 {
+		p.snapshotBackoff = snapshotRetryMin
+	} else {
+		p.snapshotBackoff = min(p.snapshotBackoff*2, snapshotRetryMax)
+	}
+	p.snapshotRetryAt = time.Now().Add(p.snapshotBackoff)
 }
 
 // publish is called on the worker after its replay barrier. An end marker
@@ -2521,19 +2559,29 @@ func (m *Manager) tick(p *plugin) error {
 		return nil
 	}
 	if err := inst.Tick(context.Background(), m.nowMonotonic()); err != nil {
-		return err
+		return tickFailure{err}
 	}
 	// A successful tick shows a replayed instance working, as a delivery
 	// does: a plugin that only ticks must not have its rare failures
-	// add up over its lifetime.
+	// add up over its lifetime. It also ends a run of failed ticks, but
+	// only once the instance holds its replay: a tick that fails on what
+	// the plugin holds succeeds on the empty instance a failure left.
 	m.mu.Lock()
 	if p.inst == inst && p.replayed {
+		p.tickFailures = 0
 		p.restarts = 0
 	}
 	m.mu.Unlock()
 	m.repairRefusedGroups(p)
 	return nil
 }
+
+// tickFailure is a failure of the periodic callback, which instanceFailed
+// counts in tickFailures as well as in restarts.
+type tickFailure struct{ err error }
+
+func (e tickFailure) Error() string { return e.err.Error() }
+func (e tickFailure) Unwrap() error { return e.err }
 
 func (m *Manager) nowMonotonic() int64 { return int64(time.Since(m.started)) }
 
@@ -2573,10 +2621,11 @@ func (m *Manager) endOfReplayBatch(source string) *v1.PluginEventBatch {
 // the only way it learns what to advertise. Delivery is queued like any
 // other event, which keeps it in order behind whatever else the plugin is
 // being told.
-// It reports whether the batch was queued. A dropped one is not repaired
-// by a later snapshot -- the rib replays routes, not SID allocations -- so
-// the caller has to know not to record these as delivered.
-func (m *Manager) deliverLocalSIDs(p *plugin, sids []AllocatedSID) bool {
+// It reports whether the batch was queued; handed or lost runs once it was
+// given to the plugin or never will be. A dropped one is not repaired by a
+// later snapshot -- the rib replays routes, not SID allocations -- so the
+// caller records an address as told only once it was handed.
+func (m *Manager) deliverLocalSIDs(p *plugin, sids []AllocatedSID, handed, lost func()) bool {
 	events := make([]*v1.PluginEvent, 0, len(sids))
 	for _, s := range sids {
 		events = append(events, &v1.PluginEvent{
@@ -2591,23 +2640,13 @@ func (m *Manager) deliverLocalSIDs(p *plugin, sids []AllocatedSID) bool {
 		})
 	}
 	if len(events) == 0 {
+		handed()
 		return true
 	}
 	// Queued without blocking: this runs inside the guest call that
 	// declared the set, and waiting on the queue the same worker drains
 	// would deadlock.
-	if p.worker.submit(&v1.PluginEventBatch{Events: events}) {
-		return true
-	}
-	// A drop from a full queue owes a replay that nothing else repays,
-	// and the recovery of a failed input waits for it
-	// (repayInputRecoveryLocked). The replay does not carry these
-	// addresses; a plugin that declares again on the routes it is handed
-	// is sent them then, as they are not recorded as told. Repaid from a
-	// goroutine of its own: this runs under the plugin's apply locks,
-	// which are taken after m.mu.
-	go m.repaySnapshotDebt(p)
-	return false
+	return p.worker.submitNotice(&v1.PluginEventBatch{Events: events}, handed, lost)
 }
 
 // routeBatch wraps one route event as a batch for delivery.

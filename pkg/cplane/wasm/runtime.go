@@ -94,6 +94,10 @@ var (
 	ErrCallTimeout = errors.New("wasm: call exceeded its budget")
 	// ErrClosed means the instance was closed.
 	ErrClosed = errors.New("wasm: instance closed")
+	// ErrFailed means an earlier call into the guest trapped or ran out of
+	// time. The guest's memory is whatever the failed call left, so the
+	// instance is not called again and must be re-instantiated.
+	ErrFailed = errors.New("wasm: instance failed in an earlier call")
 )
 
 // HostOps is what a plugin can reach through host functions. The runtime
@@ -177,7 +181,13 @@ type Instance struct {
 	// activeCall is used by WASI sleep, whose wazero hook has no context
 	// parameter. It is set only during initialization or under callMu.
 	activeCall context.Context
-	stderr     guestStderr
+	// failure is the first error a call into the guest returned (a trap or
+	// an expired budget). Once set, HandleEvents and Tick refuse with
+	// ErrFailed rather than run the guest on memory the failure left
+	// undefined. Written by classify, which runs during initialization or
+	// under callMu, and read under callMu.
+	failure error
+	stderr  guestStderr
 
 	// memoryPages and memoryMaxPages are sampled on the calling goroutine
 	// after each call into the guest and read from any goroutine.
@@ -558,6 +568,9 @@ func (i *Instance) configure(ctx context.Context, blob []byte) error {
 func (i *Instance) HandleEvents(ctx context.Context, batch []byte) ([]byte, error) {
 	i.callMu.Lock()
 	defer i.callMu.Unlock()
+	if err := i.refuseAfterFailure(ExportHandleEvents); err != nil {
+		return nil, err
+	}
 	fn := i.mod.ExportedFunction(ExportHandleEvents)
 	if fn == nil {
 		return nil, fmt.Errorf("wasm: module exports no %s", ExportHandleEvents)
@@ -596,6 +609,9 @@ func (i *Instance) HandleEvents(ctx context.Context, batch []byte) ([]byte, erro
 func (i *Instance) Tick(ctx context.Context, nowNs int64) error {
 	i.callMu.Lock()
 	defer i.callMu.Unlock()
+	if err := i.refuseAfterFailure(ExportOnTick); err != nil {
+		return err
+	}
 	fn := i.mod.ExportedFunction(ExportOnTick)
 	if fn == nil {
 		return nil
@@ -606,6 +622,15 @@ func (i *Instance) Tick(ctx context.Context, nowNs int64) error {
 		return fmt.Errorf("wasm: %s: %w", ExportOnTick, i.classify(callCtx, err))
 	}
 	return nil
+}
+
+// refuseAfterFailure refuses a call into a guest an earlier call left
+// failed. The caller holds callMu.
+func (i *Instance) refuseAfterFailure(export string) error {
+	if i.failure == nil {
+		return nil
+	}
+	return fmt.Errorf("wasm: %s: %w: %w", export, ErrFailed, i.failure)
 }
 
 // callWithBuffer copies buf into guest memory, calls fn(ptr, len), and
@@ -653,10 +678,12 @@ func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []by
 }
 
 // freeGuest returns a region to the guest allocator, best effort: the call
-// is already over, and a failing free is worth a log rather than turning a
-// successful delivery into an error.
+// is already over, so a failing free is logged rather than returned. Like
+// any failed call it leaves the instance failed, and the next call is
+// refused. After a call that failed, the guest is not called at all: its
+// allocator is in whatever state the trap left it.
 func (i *Instance) freeGuest(ctx context.Context, ptr, length uint32) {
-	if ptr == 0 || length == 0 {
+	if ptr == 0 || length == 0 || i.failure != nil {
 		return
 	}
 	freeFn := i.mod.ExportedFunction(ExportFree)
@@ -707,13 +734,20 @@ func callFailed(callCtx context.Context, err error) bool {
 // classify turns a wazero error into ErrCallTimeout when the deadline is
 // what stopped it, so the caller can tell "this plugin is too slow" from
 // "this plugin trapped".
+//
+// Every error it classifies came out of the guest, so it also marks the
+// instance failed: a trap can stop the guest in the middle of its allocator
+// or of a host call, and nothing it holds can be trusted afterwards.
 func (i *Instance) classify(callCtx context.Context, err error) error {
 	if err == nil {
 		err = callCtx.Err()
 	}
 	err = i.stderr.annotate(err)
 	if callCtx.Err() != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("%w after %s: %w", ErrCallTimeout, i.limits.CallTimeout, err)
+		err = fmt.Errorf("%w after %s: %w", ErrCallTimeout, i.limits.CallTimeout, err)
+	}
+	if i.failure == nil {
+		i.failure = err
 	}
 	return err
 }
