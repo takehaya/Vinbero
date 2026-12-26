@@ -392,3 +392,85 @@ func TestFlushNotLeftRemovesEVPNDespiteAnUplink(t *testing.T) {
 		t.Errorf("the loss left %d FDB entries, %d peers and %d uplinks, want 0, 0 and 1", len(f.fdb), len(f.peers), len(f.uplinks))
 	}
 }
+
+func floodForward(pe string) *v1.PluginEvpnForward {
+	f := evpnForward("", pe)
+	f.Flood = true
+	return f
+}
+
+// A composition that replaces its flood peer and drops an uplink whose
+// removal fails keeps the old peer: the new one is written only after a
+// prune that succeeded, and removing the old one would leave none.
+func TestCompositionKeepsAReplacedFloodPeerPastAFailedUplinkRemoval(t *testing.T) {
+	p, f := compositionOps(t)
+	m := evpnSet(1, floodForward(restoredPE2))
+	m.MupUplinks = desiredComposition(1).MupUplinks
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	f.failFTDelete = true
+	if err := putComposition(p, evpnSet(2, floodForward("fd00:c::4"))); err == nil {
+		t.Fatal("the failed uplink removal was not reported")
+	}
+	if len(f.peers) != 1 {
+		t.Errorf("%d BD peers while the uplink cannot be removed, want the old one", len(f.peers))
+	}
+	f.failFTDelete = false
+	p.RetryPending()
+	if len(f.peers) != 1 || len(f.uplinks) != 0 {
+		t.Errorf("after the retry: %d BD peers and %d uplinks, want 1 and 0", len(f.peers), len(f.uplinks))
+	}
+}
+
+// A composition whose uplink removal fails still removes the FDB entries it
+// no longer names; it keeps its stale peers until the retry.
+func TestCompositionRemovesUnnamedMACsPastAFailedUplinkRemoval(t *testing.T) {
+	f := earlierEVPNComposition(t)
+	p := compositionOpsOn(t, f)
+	publishComposition(t, p)
+	m := evpnSet(1, evpnForward(restoredMACA, restoredPE2), evpnForward(restoredMACB, restoredPE2), evpnForward(restoredMACC, restoredPE3))
+	m.MupUplinks = desiredComposition(1).MupUplinks
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	f.failFTDelete = true
+	if err := putComposition(p, evpnSet(2, evpnForward(restoredMACA, restoredPE2))); err == nil {
+		t.Fatal("the failed uplink removal was not reported")
+	}
+	if !hasFdb(f, restoredMACA) || hasFdb(f, restoredMACB) || hasFdb(f, restoredMACC) || len(f.peers) != 2 {
+		t.Errorf("FDB A %t, B %t, C %t and %d BD peers, want only A and both peers",
+			hasFdb(f, restoredMACA), hasFdb(f, restoredMACB), hasFdb(f, restoredMACC), len(f.peers))
+	}
+	f.failFTDelete = false
+	p.RetryPending()
+	if len(f.fdb) != 1 || len(f.peers) != 1 || len(f.uplinks) != 0 {
+		t.Errorf("after the retry: %d FDB entries, %d BD peers, %d uplinks, want 1, 1 and 0", len(f.fdb), len(f.peers), len(f.uplinks))
+	}
+}
+
+// A composition that names peers but no MAC, and whose removal of an old
+// FDB entry fails, keeps its stale peers: its new peer is written only
+// after a prune that succeeded.
+func TestCompositionOfPeersKeepsStalePeersPastAFailedFDBRemoval(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := putComposition(p, evpnSet(1, evpnForward(restoredMACA, restoredPE2), floodForward(restoredPE3))); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.fdb) != 1 || len(f.peers) != 2 {
+		t.Fatalf("before: %d FDB entries and %d BD peers, want 1 and 2", len(f.fdb), len(f.peers))
+	}
+	a, _ := net.ParseMAC(restoredMACA)
+	p.services.maps = &failOneFdb{serviceFake: f, key: fk(100, a)}
+	if err := putComposition(p, evpnSet(2, floodForward("fd00:c::4"))); err == nil {
+		t.Fatal("the failed FDB removal was not reported")
+	}
+	if len(f.peers) != 2 {
+		t.Errorf("%d BD peers while the FDB entry cannot be removed, want both old ones", len(f.peers))
+	}
+	p.services.maps = f
+	p.RetryPending()
+	if len(f.fdb) != 0 || len(f.peers) != 1 {
+		t.Errorf("after the retry: %d FDB entries and %d BD peers, want 0 and 1", len(f.fdb), len(f.peers))
+	}
+}
