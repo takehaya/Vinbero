@@ -43,6 +43,8 @@ vinbero stats slot reset
 
 `stats show` の `DROP` や `PASS` が増えている場合は、以下の原因別カウンタでどの経路が発火したかを特定します。これらのグローバルカウンタと slot 別カウンタは、HTTP サーバの `GET /metrics` ([configuration.md](configuration.md)) からも Prometheus 形式 (`vinbero_xdp_packets_total{counter}`、`vinbero_xdp_bytes_total{counter}`、`vinbero_xdp_slot_packets_total{map_type,slot,name}`) で取得できます。
 
+NEXT の argument が 0 になったパケットや service SID の畳み込みについては、[C-SID のパケット数](usid.md#c-sid-のパケット数)を参照してください。
+
 ## 3. 統計カウンタ一覧と対処
 
 ### 全体アクション
