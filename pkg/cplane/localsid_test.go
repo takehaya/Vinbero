@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
 	"sync"
 	"testing"
 
@@ -760,11 +759,8 @@ func TestLocalSIDSweepsLeftoversFromAPreviousRun(t *testing.T) {
 	}
 }
 
-// The daemon keeps the function of every installed SID from new
-// allocations at start, so the sweep that deletes a previous run's leftover
-// gives the function back -- but only after the delete succeeded, and never
-// for an address a live SID still holds at another prefix length.
-func TestLocalSIDSweepReleasesLeftoverFunctions(t *testing.T) {
+// A leftover has no reservation in this run, even after a partial sweep.
+func TestLocalSIDSweepLeavesNewReservationsAlone(t *testing.T) {
 	alloc := &fakeAllocator{}
 	sids := newFakeSIDOps()
 	set := NewLocalSIDSet(alloc, sids, nil, nil)
@@ -777,18 +773,14 @@ func TestLocalSIDSweepReleasesLeftoverFunctions(t *testing.T) {
 	if _, _, err := set.Apply(ownerA, []LocalSID{{Name: "svc-a", Locator: "main", Slot: 33}}, unlimited); err == nil {
 		t.Fatal("the sweep's failed delete was not reported")
 	}
-	if !slices.Equal(alloc.released, []netip.Addr{netip.MustParseAddr("fd00:9::1")}) {
-		t.Fatalf("released %v, want only fd00:9::1 (fd00:9::3 was not deleted)", alloc.released)
+	if len(alloc.released) != 0 {
+		t.Fatalf("released another caller's reservations: %v", alloc.released)
 	}
-
-	// An address a live SID holds is never released, whatever prefix the
-	// swept entry had.
-	alloc.released = nil
-	held := map[netip.Addr]struct{}{netip.MustParseAddr("fd00:1::1"): {}}
-	set.releaseSweptAddress("fd00:1::1/128", held, map[netip.Addr]int{netip.MustParseAddr("fd00:1::1"): 1})
-	set.releaseSweptAddress("fd00:9::5/128", held, map[netip.Addr]int{netip.MustParseAddr("fd00:9::5"): 1})
-	if !slices.Equal(alloc.released, []netip.Addr{netip.MustParseAddr("fd00:9::5")}) {
-		t.Fatalf("released %v, want only fd00:9::5", alloc.released)
+	if _, ok := sids.entryFor("fd00:9::1/128"); ok {
+		t.Fatal("first entry survived")
+	}
+	if _, ok := sids.entryFor("fd00:9::3/128"); !ok {
+		t.Fatal("failed delete lost the entry")
 	}
 }
 

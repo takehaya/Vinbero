@@ -65,12 +65,12 @@ func TestXDPProgHeadendRefusesEndpointContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	stale := struct {
-		Mode, NumSegments uint8
-		PadPolicy         uint16
-		PolicyID          uint32
-		SrcAddr, DstAddr  [16]uint8
-		Segments          [10][16]uint8
-	}{NumSegments: 2}
+		Mode, NumSegments      uint8
+		FoldCsidLen, FoldSlots uint8
+		PolicyID               uint32
+		SrcAddr, DstAddr       [16]uint8
+		Segments               [10][16]uint8
+	}{NumSegments: 2, FoldCsidLen: 2, FoldSlots: 0x42}
 	copy(stale.SrcAddr[:], net.ParseIP("fd00::1"))
 	copy(stale.Segments[0][:], net.ParseIP("fd00:a::1"))
 	copy(stale.Segments[1][:], net.ParseIP("fd00:b::1"))

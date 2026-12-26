@@ -362,12 +362,13 @@ func TestRetainSIDsClaimOrphanSweptAndReleased(t *testing.T) {
 		t.Fatal("expected orphaned earlier-run SIDs when locator is absent")
 	}
 
-	// Locator is registered before Sweep and binds the pre-existing orphan SID.
+	// Registration before Sweep sees the orphan through the index.
+	locs.SetSIDIndex(inv)
 	addClassicLocator(t, locs, "LOC1", "fd00:1:1::/48")
 	orphanSID := netip.MustParseAddr("fd00:1:1:10::")
 	fn := uint32(0x10)
-	if _, _, err := locs.AllocateSID("LOC1", &fn); err != nil {
-		t.Fatalf("bind orphan SID: %v", err)
+	if _, _, err := locs.AllocateSID("LOC1", &fn); err == nil {
+		t.Fatal("allocated orphan SID")
 	}
 	r.ClaimOrphan(orphanSID)
 
@@ -411,8 +412,9 @@ func TestRetainSIDsClaimOrphanKeepsBindingWhenSiblingUsesFunctionRange(t *testin
 		t.Fatalf("Add(USID1): %v", err)
 	}
 	fn := uint32(0xe010)
-	if _, _, err := locs.AllocateSID("USID1", &fn); err != nil {
-		t.Fatalf("bind uSID fn 0xe010: %v", err)
+	locs.SetSIDIndex(inv)
+	if _, _, err := locs.AllocateSID("USID1", &fn); err == nil {
+		t.Fatal("allocated orphan SID")
 	}
 	r.ClaimOrphan(orphanSID)
 
@@ -423,8 +425,20 @@ func TestRetainSIDsClaimOrphanKeepsBindingWhenSiblingUsesFunctionRange(t *testin
 		t.Fatalf("orphan %s not deleted by Sweep (deleted=%v)", orphanSID, inv.deleted)
 	}
 	// Sibling uA at fd00:4:4:e010:2::/128 still occupies function range 0xe010.
-	if _, _, err := locs.AllocateSID("USID1", &fn); err == nil {
-		t.Fatalf("expected fn 0xe010 to remain bound while sibling %s exists", siblingPrefix)
+	usable := func(fn netip.Prefix) error {
+		for prefix := range inv.entries {
+			if fn.Contains(netip.MustParsePrefix(prefix).Addr()) {
+				return bpf.ErrSIDHeld
+			}
+		}
+		return nil
+	}
+	if _, _, err := locs.AllocateUsableSID("USID1", &fn, usable); err == nil {
+		t.Fatal("allocated function containing the sibling")
+	}
+	delete(inv.entries, siblingPrefix)
+	if _, _, err := locs.AllocateUsableSID("USID1", &fn, usable); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -458,7 +472,7 @@ func TestSweepStaleReleasesParentOccupiedSlotForSavedEVPNReuse(t *testing.T) {
 		aux: map[uint32]*bpf.SidAuxEntry{},
 	}
 
-	// MarkInstalledSIDs binds CHILD56 and calls Occupy on PARENT48.
+	// Both locators see the installed address through the index.
 	installed := MarkInstalledSIDs(inv, locs, zap.NewNop())
 	if removed := installed.SweepStale(); removed != 1 {
 		t.Fatalf("SweepStale removed %d, want 1", removed)
@@ -473,8 +487,8 @@ func TestSweepStaleReleasesParentOccupiedSlotForSavedEVPNReuse(t *testing.T) {
 		{VRF: "vrf-l2", BdID: 100, Action: endpointActionDT2U, LocatorName: "PARENT48"},
 	})
 	got, ok := recs.takeReserved(serviceSIDKey{bdID: 100, action: endpointActionDT2U}, "PARENT48")
-	if !ok || got != savedSID {
-		t.Fatalf("PARENT48 failed to reserve saved EVPN SID after SweepStale: ok=%v got=%v want=%v", ok, got, savedSID)
+	if !ok || got.sid != savedSID {
+		t.Fatalf("PARENT48 failed to reserve saved EVPN SID after SweepStale: ok=%v got=%v want=%v", ok, got.sid, savedSID)
 	}
 }
 

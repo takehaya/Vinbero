@@ -1383,3 +1383,33 @@ func TestKeeperLogsALastingResolveFailureOnce(t *testing.T) {
 		t.Errorf("the same lasting failure was logged %d times, want once", count())
 	}
 }
+
+// A directly connected underlay resolves the outer destination itself.
+// The combined DA is different from both the service and the transport.
+func TestEncapFoldedDestination(t *testing.T) {
+	h := newXDPTestHelper(t)
+	e := foldRoute("fd00:1:3:4::", 2, 0x42)
+	f := PolicyFold{Offset: 8, KindCSID: 2, BlockLen: 4}
+	var notified []netip.Addr
+	h.mapOps.SetEncapChangeHook(func(dsts []netip.Addr) { notified = append(notified, dsts...) })
+	installFold(t, h, e, f, "fd00:1:1:2::")
+	want := netip.MustParseAddr("fd00:1:1:2:3:4::")
+	if !slices.Contains(notified, want) {
+		t.Errorf("write missed %s: %v", want, notified)
+	}
+	second := foldRoute("fd00:1:7:8::", 2, 0x42)
+	if err := h.mapOps.PutEcmpGroup(17, []EcmpPath{{Entry: &second, Weight: 1}}, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.mapOps.UpsertSRPolicyWithFold(1, []netip.Addr{netip.MustParseAddr("fd00:1:5:6::")}, f); err != nil {
+		t.Fatal(err)
+	}
+	got, err := h.mapOps.EncapDestinations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(got, want) || !slices.Contains(got, netip.MustParseAddr("fd00:1:5:6:3:4::")) ||
+		!slices.Contains(got, netip.MustParseAddr("fd00:1:5:6:7:8::")) {
+		t.Fatalf("resweep after replacement: %v", got)
+	}
+}

@@ -152,11 +152,10 @@ struct dx2v_entry {
 struct headend_entry {
     __u8 mode;                              // srv6_headend_behavior enum
     __u8 num_segments;                      // Number of segments (1-10)
-    // Keep policy_id 4-byte aligned so the bpf2go-generated Go struct (which
-    // cannot represent an unaligned __u32 in a packed layout) matches this C
-    // layout byte-for-byte; without this pad Go inserts 2 bytes here and every
-    // following field is offset by 2 across the maps.go memcpy.
-    __u16 _pad_policy;
+    // Zero-initialize the entire entry. These former padding bytes keep
+    // policy_id aligned. Zero disables service SID folding (SDK through v7).
+    __u8 fold_csid_len;                     // C-SID bytes, bit 7 for REPLACE
+    __u8 fold_slots;                        // block bytes in high nibble, slot count in low
     __u32 policy_id;                        // SR Policy steering ref (0 = none)
     __u8 src_addr[IPV6_ADDR_LEN];           // Outer IPv6 source address
     __u8 dst_addr[IPV6_ADDR_LEN];           // Unused for H.Encaps (reserved)
@@ -169,7 +168,7 @@ struct headend_entry {
     // this entry for ecmp_path_map[{group_id, selected}] before the tail
     // call; this entry's own segments then serve as the fallback path when
     // the group is momentarily unresolvable (update skew). Placed last at
-    // offset 204 so the field is 4-byte aligned (see _pad_policy comment)
+    // offset 204 so the field is 4-byte aligned
     // and every existing zero-initialized entry stays single-path.
     __u32 group_id;
 } __attribute__((packed));
@@ -235,8 +234,12 @@ struct mup_uplink_v6_key {
 // to its bare service SID. Written by the BGP applier, one entry per policy.
 struct sr_policy_value {
     __u8 len;                                  // transport SID count (1..MAX_SEGMENTS-1)
-    __u8 _pad[3];
-    __u8 segs[MAX_SEGMENTS][IPV6_ADDR_LEN];    // transport SIDs (active candidate)
+    __u8 fold_off;                             // end of NEXT prefix / start of REPLACE suffix
+    __u8 fold_kind_csid;                       // same encoding as fold_csid_len
+    __u8 fold_block_len;                       // high nibble: 1-based REPLACE run start
+    // Transport SIDs. The last slot is never sent. Bytes 4..11 of it
+    // hold the native-endian publication serial (0 for old writers).
+    __u8 segs[MAX_SEGMENTS][IPV6_ADDR_LEN];
 } __attribute__((packed));
 
 // ========== Service programming (draft-ietf-spring-srv6-service-programming) ==========

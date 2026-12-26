@@ -111,12 +111,13 @@ func TestMarkInstalledSIDs(t *testing.T) {
 	if !slices.Equal(stale(s), []string{"fd00:1:1:10::"}) {
 		t.Fatalf("stale exporter SIDs %v, want only fd00:1:1:10:: (the unreadable one stays in use, the reserved one is its holder's)", stale(s))
 	}
-	// An operator's sid delete releases through the binding marking recorded.
+	delete(f.owners, "fd00:1:1:11::/128")
 	m.ReleaseSID(netip.MustParseAddr("fd00:1:1:11::"))
 	if !free(t, m, 0x11) {
 		t.Error("the operator SID's function was not released by its delete path")
 	}
 	// The holder of a function reserved before marking keeps it.
+	delete(f.owners, "fd00:1:1:14::/128")
 	m.ReleaseSID(netip.MustParseAddr("fd00:1:1:14::"))
 	if !free(t, m, 0x14) {
 		t.Error("marking took over a function another holder had reserved")
@@ -132,16 +133,15 @@ func stale(s *InstalledSIDs) []string {
 	return out
 }
 
-// Row 3: a map that cannot be listed marks nothing; allocation goes on as
-// before.
+// A failed inventory listing does not disable the allocation check.
 func TestMarkInstalledSIDsListFailure(t *testing.T) {
 	f := newInstalledFake()
 	f.owners["fd00:1:1:10::/128"] = bpf.OwnerBuiltin
 	f.listErr = errors.New("map unreadable")
 	m := installedLocators(t)
 	s := MarkInstalledSIDs(f, m, zap.NewNop())
-	if !free(t, m, 0x10) || len(s.stale) != 0 || s.SweepStale() != 0 {
-		t.Fatal("a failed listing marked or swept something")
+	if free(t, m, 0x10) || len(s.stale) != 0 || s.SweepStale() != 0 {
+		t.Fatal("a failed listing allowed reuse or a sweep")
 	}
 }
 
@@ -264,6 +264,13 @@ func TestSweepStaleKeepsASharedAddress(t *testing.T) {
 		if free(t, m, 0x10) {
 			t.Errorf("gone=%v: the function was released while fd00:1:1:10::/112 is still installed", gone)
 		}
+		if gone {
+			continue
+		}
+		delete(f.owners, "fd00:1:1:10::/112")
+		if !free(t, m, 0x10) {
+			t.Error("the function is still in use after the last entry's delete")
+		}
 	}
 }
 
@@ -271,8 +278,7 @@ func TestSweepStaleKeepsASharedAddress(t *testing.T) {
 // replaced after start (a forced locator re-create can hand its address to a
 // new SID, which CreateSidFunction then upserts) is neither deleted nor
 // released by the sweep: it is not this run's leftover any more, and the
-// address may be another SID's now. Its function stays in use until the
-// next start.
+// address may be another SID's now. Only the replacement still holds a function.
 func TestSweepStaleLeavesARemovedOrReplacedEntry(t *testing.T) {
 	f := newInstalledFake()
 	f.owners["fd00:1:1:10::/128"] = bpf.OwnerBuiltin
@@ -285,8 +291,8 @@ func TestSweepStaleLeavesARemovedOrReplacedEntry(t *testing.T) {
 	if n := s.SweepStale(); n != 0 || len(f.deleted) != 0 {
 		t.Fatalf("SweepStale removed %d (%v), want nothing", n, f.deleted)
 	}
-	if free(t, m, 0x10) || free(t, m, 0x11) {
-		t.Fatal("a removed or replaced entry's function was released")
+	if !free(t, m, 0x10) || free(t, m, 0x11) {
+		t.Fatal("only the removed entry should be free")
 	}
 }
 
@@ -344,4 +350,13 @@ func TestSweepStaleBothReplaceKeys(t *testing.T) {
 	if _, _, err := m.AllocateSID("outer", &fn); err != nil {
 		t.Fatalf("outer function not released: %v", err)
 	}
+}
+
+func (f *installedFake) SIDAtAddress(sid netip.Addr) (bool, bool, bool, error) {
+	for prefix := range f.owners {
+		if p, err := netip.ParsePrefix(prefix); err == nil && p.Masked().Addr() == sid {
+			return true, false, false, nil
+		}
+	}
+	return false, false, false, nil
 }

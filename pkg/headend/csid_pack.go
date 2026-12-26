@@ -431,6 +431,7 @@ func (p *packer) packReplaceCSIDRun(segs []SegmentSpec, start int) (int, bool, e
 			// A terminator leaves the whole entry free. A compatible
 			// service could take K-1 there without a full restart.
 			p.Fold = replaceFold((pos+1)*csidBytes, csidBytes, blockBytes)
+			p.Fold.BlockIndex = uint8(startOut)
 		}
 		if pos == k-1 {
 			if runLen > 1 && clean {
@@ -480,6 +481,10 @@ func (p *packer) splitFullRuns(limit int) {
 		out = append(out, netip.AddrFrom16(last), split.restart, netip.AddrFrom16(spill))
 		if split.fold {
 			p.Fold = replaceFold(16-split.width, split.width, split.block)
+			p.Fold.BlockIndex = uint8(len(out) - 2)
+		} else if p.Fold.KindCSID&bpf.FoldReplace != 0 {
+			// Each earlier restart adds one entry before the final run.
+			p.Fold.BlockIndex++
 		}
 		start = split.at + 2
 	}

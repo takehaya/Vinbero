@@ -158,14 +158,22 @@ func (m *ResourceManager) RuntimeLocators() []ManagedLocator {
 }
 
 // SaveRuntimeLocators records the locators made over the API and writes the
-// state file. Like SaveRuntimeVrfBindings, a failed write puts the previous
-// record back, and an equal record is written only after a failed write.
+// state file. A failure before rename restores the previous record. Once
+// the rename commits, a directory sync failure is reported as a warning.
 func (m *ResourceManager) SaveRuntimeLocators(locs []ManagedLocator) error {
 	c := slices.Clone(locs)
 	if len(c) == 0 {
 		c = nil
 	}
-	return saveReverting(m, func(s *ManagedState) *[]ManagedLocator { return &s.RuntimeLocators }, c, "locators")
+	wait, err := m.writeSwapped(func(s *ManagedState) (func(), bool) {
+		prev := s.RuntimeLocators
+		s.RuntimeLocators = c
+		return func() { s.RuntimeLocators = prev }, !slices.Equal(prev, c)
+	}, "locators", true)
+	if wait != nil {
+		return wait()
+	}
+	return err
 }
 
 // DropRuntimeLocators records the locators with some the boot dropped, and
