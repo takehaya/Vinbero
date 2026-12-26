@@ -142,6 +142,12 @@ message EvpnRt5Config {
 // binding root.
 message VrfBgpFamily {
   repeated VrfBgpRouteTarget route_targets = 1;
+  // Output only: set for a family of a binding saved from the API that this
+  // start does not have (an opaque family no longer in
+  // bgp.global.opaque_families, or one without has_rd). The family and its
+  // route targets are kept in the state file and take effect at the first
+  // start that has the family; RemoveFamily removes it.
+  optional string pending_reason = 2;
 }
 
 // VrfBgpRouteTarget is one route-target entry under one AF.

@@ -121,6 +121,7 @@ state.json フォーマットは内部実装扱いで、手編集は非推奨で
 - 復元は BGP の有無に関係なく行い、BGP session の起動、経路の受信、auto-advertise、plugin の復元より前に終えます。最初に受信した経路から、復元した binding で import 先を決めます
 - binding が名前を挙げる VRF は、config が宣言しなくなっても、その vrf_id のまま残ります
 - binding が `default_locator` に挙げる locator は、API で登録したものも binding の後、auto-advertise を始める前に戻るので ([locator](#locator))、保存した binding はそのまま auto-advertise を始めます
+- この起動に無い family (`bgp.global.opaque_families` から消えた opaque family や、`has_rd` を外した opaque family) を挙げる binding は、その family ごと戻し、warning を 1 つ出します。その family は効かず、state.json に残り、`vinbero vrf-bgp list` は理由を添えて `pending` と示します。その family がある最初の起動から効きます。`vrf-bgp family remove` で消せます。`vrf-bgp update` は binding の family を送り直すので、pending の family がある間は拒否されます。先にその family を消してください
 - `endpoint_behavior` に plugin の codepoint を持つ binding は、plugin が SID を宣言し直すまで経路を広報しません ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。plugin の復元は binding の復元より後で、BGP の neighbor を足す前です
 - 保存した binding の auto-advertise を有効にできない場合 (挙げる locator が無い: config に負けて捨てた、locator を保存しない版の state.json から起動した、など) は、warning を出して起動を続けます。binding は残り、auto-advertise だけが止まります。locator を登録してから、同じ内容で `vinbero vrf-bgp bind` を実行すると広告を始めます。config の binding では、VPN の経路 (`redistribute`) の auto-advertise を有効にできなければ起動を止めます。EVPN auto-advertise は、どちらの binding でも warning を出して起動を続けます ([vrf.md](vrf.md))
 

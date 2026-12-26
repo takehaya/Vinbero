@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
 // BindingStore keeps the bindings made over the API across restarts. The
@@ -58,12 +60,15 @@ func (m *Manager) Restored(vrfName string) bool {
 // their RD and route targets are put in canonical form, since an earlier
 // version saved them as they were typed. It runs at boot, before the bindings
 // are shared. A record that could not have been saved (no name, a name twice
-// or already bound, an unknown family or direction, legacy lists that
-// disagree with the families, an endpoint behavior outside the range a
-// binding may name) is refused rather than repaired, like the rest of the
-// state file. RD and route-target strings are not checked: an earlier version
-// stored some unchecked, and refusing them would stop a start the previous
-// run accepted. Each binding's VRF is Ensured, as Bind does.
+// or already bound, a built-in family a binding cannot name, an unknown
+// direction, legacy lists that disagree with the families, an endpoint
+// behavior outside the range a binding may name) is refused rather than
+// repaired, like the rest of the state file. RD and route-target strings are
+// not checked: an earlier version stored some unchecked, and refusing them
+// would stop a start the previous run accepted. Nor is any other family: one
+// this run does not have (PendingFamilyReason) may be an opaque family the
+// config had when it was saved, and is restored as saved, with no effect
+// until a start has it again. Each binding's VRF is Ensured, as Bind does.
 func (m *Manager) Restore(bindings []Binding) error {
 	seen := make(map[string]struct{}, len(bindings))
 	out := make([]Binding, 0, len(bindings))
@@ -117,8 +122,13 @@ func restorable(b Binding) (Binding, error) {
 	}
 	b.EVPNRT5 = evpnRT5
 	for fam, fp := range b.Families {
-		if err := ValidateFamily(string(fam)); err != nil {
-			return Binding{}, err
+		// A built-in family a binding cannot name was never saved. Any
+		// other name may be an opaque family the config had when the
+		// binding was saved: it is restored, pending (PendingFamilyReason).
+		if bgp.IsBuiltinFamily(fam) {
+			if err := ValidateFamily(string(fam)); err != nil {
+				return Binding{}, err
+			}
 		}
 		for _, rt := range fp.RouteTargets {
 			if d := rt.Direction; d != DirectionImport && d != DirectionExport && d != DirectionBoth {
@@ -140,6 +150,19 @@ func restorable(b Binding) (Binding, error) {
 	n.ImportRTs = slices.Clone(b.ImportRTs)
 	n.ExportRTs = slices.Clone(b.ExportRTs)
 	return n, nil
+}
+
+// PendingFamilyReason returns why fam of a binding has no effect in this
+// run, or "" when it has. Only a binding restored from the state file can
+// hold such a family: one saved while an opaque family was in
+// bgp.global.opaque_families with has_rd keeps it after the family left
+// the config or lost has_rd, and no route of it reaches the binding. The
+// family takes effect again at the first start that has it.
+func PendingFamilyReason(fam bgp.Family) string {
+	if ValidateFamily(string(fam)) == nil {
+		return ""
+	}
+	return fmt.Sprintf("family %q is not a family this run can bind (an opaque family needs bgp.global.opaque_families with has_rd: true); it takes effect at the first start that has it", fam)
 }
 
 func sameSet(a, b []string) bool {

@@ -150,6 +150,21 @@ func savedBindingVRFs(res *netresource.ResourceManager) []string {
 	return names
 }
 
+// warnPendingBindingFamilies logs one warning for each family of a restored
+// binding that this run does not have (vrfbgp.PendingFamilyReason). The
+// binding is restored with the family, which stays in the state file and
+// takes effect at the first start that has it.
+func warnPendingBindingFamilies(bindings []vrfbgp.Binding, lg *zap.Logger) {
+	for _, b := range bindings {
+		for fam := range b.Families {
+			if reason := vrfbgp.PendingFamilyReason(fam); reason != "" {
+				lg.Warn("a VRF binding saved from the API names a family this run does not have; the binding is restored and the family stays in the state file, pending",
+					zap.String("vrf", b.VRFName), zap.String("family", string(fam)), zap.String("reason", reason))
+			}
+		}
+	}
+}
+
 // restoreBindings brings the bindings made over the API back and starts
 // saving them. The config file wins: a saved binding of a VRF the config
 // binds is dropped, from memory and from the state file, so it does not come
@@ -174,6 +189,7 @@ func restoreBindings(mgr *vrfbgp.Manager, saved []vrfbgp.Binding, configNames []
 	if err := mgr.Restore(kept); err != nil {
 		return fmt.Errorf("%w (repair the state file, settings.state_path, and restart)", err)
 	}
+	warnPendingBindingFamilies(kept, lg)
 	mgr.SetConfigDeclared(configNames)
 	mgr.SetStore(store)
 	if dropped > 0 {
