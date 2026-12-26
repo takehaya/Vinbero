@@ -268,6 +268,7 @@ func TestEVPNRandomRoutesMatchTheDataPlane(t *testing.T) {
 					}
 					a.Apply(ev)
 					twin.Apply(ev)
+					checkEVPNIndexes(t, a)
 					if rng.IntN(mode.settle) != 0 {
 						return
 					}
@@ -309,7 +310,7 @@ func TestEVPNRandomRoutesMatchTheDataPlane(t *testing.T) {
 				e := a.evpn
 				for name, n := range map[string]int{
 					"paths": len(e.paths), "peers": len(e.peers), "fdb": len(e.fdb), "mcast": len(e.mcast), "floods": len(e.floods),
-					"macsByES": len(e.macsByES), "rt2ByES": len(e.rt2ByES), "esAD": len(e.esAD), "esSingleActive": len(e.esSingleActive), "eviAD": len(e.eviAD), "esDests": len(e.esDests),
+					"macsByES": len(e.macsByES), "rt2ByES": len(e.rt2ByES), "esAD": len(e.esAD), "esSingleActive": len(e.esSingleActive), "eviAD": len(e.eviAD), "eviADByES": len(e.eviADByES), "esDests": len(e.esDests),
 					"macContribs": len(e.macContribs), "fdbFrom": len(e.fdbFrom), "esPending": len(e.esPending),
 					"routePending": len(e.routePending), "places": len(e.places), "fdbUnknown": len(e.fdbUnknown), "perESRoutes": e.perESRoutes, "perEVIRoutes": e.perEVIRoutes,
 				} {
@@ -319,5 +320,26 @@ func TestEVPNRandomRoutesMatchTheDataPlane(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// checkEVPNIndexes compares each index of the EVPN table with what a full
+// walk of the table it indexes finds.
+func checkEVPNIndexes(t *testing.T, a *Applier) {
+	t.Helper()
+	walked := map[[bpf.ESILen]byte]map[uint16]map[evpnEviADKey]struct{}{}
+	for ak, st := range a.evpn.eviAD {
+		if walked[ak.esi] == nil {
+			walked[ak.esi] = map[uint16]map[evpnEviADKey]struct{}{}
+		}
+		if walked[ak.esi][st.bdID] == nil {
+			walked[ak.esi][st.bdID] = map[evpnEviADKey]struct{}{}
+		}
+		walked[ak.esi][st.bdID][ak] = struct{}{}
+	}
+	if !maps.EqualFunc(a.evpn.eviADByES, walked, func(x, y map[uint16]map[evpnEviADKey]struct{}) bool {
+		return maps.EqualFunc(x, y, maps.Equal)
+	}) {
+		t.Fatalf("eviADByES %v, a walk of eviAD finds %v", a.evpn.eviADByES, walked)
 	}
 }
