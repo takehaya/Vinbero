@@ -1000,14 +1000,6 @@ func parseSIDSegments(segs []string) ([bpf.MaxSegments][bpf.IPv6AddrLen]uint8, u
 	return bpf.ParseSegments(segs)
 }
 
-// usidClaimAction reports whether an action takes its function from a uSID
-// or REPLACE-CSID locator rather than from the locator that builds its
-// address (bpf.SidActionClaimsCSID). The claim is keyed on the locator's own
-// 16-bit function field, which is conservative for 32-bit C-SIDs.
-func usidClaimAction(a v1.Srv6LocalAction) bool {
-	return bpf.SidActionClaimsCSID(uint8(a))
-}
-
 // claimLocatorFunction protects a direct create until the map write.
 // A fresh uA must not sit behind a service SID at its address. An exact
 // RPC upsert may coexist with a sibling installed since its first create.
@@ -1018,7 +1010,7 @@ func (s *SidFunctionServer) claimLocatorFunction(sf *v1.SidFunction) (func(), er
 		return noop, nil
 	}
 	p = p.Masked()
-	claiming := usidClaimAction(sf.GetAction())
+	claiming := bpf.SidActionClaimsCSID(uint8(sf.GetAction()))
 	loc, fn, ok := locator.ClaimLocator(s.locatorMgr.List(), p.Addr(), claiming)
 	if !ok {
 		return noop, nil

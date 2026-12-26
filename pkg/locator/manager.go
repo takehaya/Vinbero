@@ -341,47 +341,6 @@ func (m *Manager) LocatorOfSID(sid netip.Addr) (Locator, bool) {
 	return m.findByContainingLocked(sid)
 }
 
-// Occupy marks function in use in the locator named name without recording a
-// binding, so nothing but a restart or ReleaseOccupied releases it. It is for
-// a function that an installed SID uses through a nested locator
-// (export.MarkInstalledSIDs): the binding goes to one locator, the others only
-// keep it from allocation.
-func (m *Manager) Occupy(name string, function uint32) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	e, ok := m.entries[name]
-	if !ok || e.deleting {
-		return fmt.Errorf("%w: %q", ErrLocatorNotFound, name)
-	}
-	if _, err := e.alloc.Allocate(&function); err != nil {
-		return err
-	}
-	m.noteFunctionLocked(e, function)
-	return nil
-}
-
-// ReleaseOccupied frees a function previously taken with Occupy in name, as
-// long as no active binding in name or durable reservation holds that SID.
-func (m *Manager) ReleaseOccupied(name string, function uint32) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	e, ok := m.entries[name]
-	if !ok {
-		return
-	}
-	sid, err := e.loc.BuildSID(function)
-	if err != nil {
-		return
-	}
-	if _, reserved := m.reservedSIDs[sid]; reserved {
-		return
-	}
-	if b, bound := m.bindings.Lookup(sid); bound && b.LocatorName == name && b.Function == function {
-		return
-	}
-	e.alloc.Release(function)
-}
-
 // List returns a snapshot of every registered locator.
 func (m *Manager) List() []Locator {
 	m.mu.RLock()

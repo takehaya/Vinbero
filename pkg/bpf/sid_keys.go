@@ -151,6 +151,7 @@ type indexedSID struct {
 // pools. Count a live address only once, regardless of prefix length or
 // how many siblings share it. The counts have no owner or release path
 // outside the index. A held key stays in the trie for identity checks.
+// A /128 with arbitrary low bits can add up to 32 distinct count entries.
 type sidKeyIndex struct {
 	bart.Table[indexedSID]
 	counts       [129]map[netip.Prefix]sidCounts

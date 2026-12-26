@@ -188,13 +188,3 @@ func entryGone(sidOps interface {
 	_, ok := entries[prefix]
 	return !ok
 }
-
-func byAddress(entries map[string]*bpf.SidFunctionEntry) map[netip.Addr][]string {
-	out := make(map[netip.Addr][]string, len(entries))
-	for prefix := range entries {
-		if p, err := netip.ParsePrefix(prefix); err == nil {
-			out[p.Masked().Addr()] = append(out[p.Masked().Addr()], prefix)
-		}
-	}
-	return out
-}

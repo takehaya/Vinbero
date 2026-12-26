@@ -156,7 +156,13 @@ func retainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 		return r
 	}
 	dropped := make(map[netip.Addr]struct{})
-	sharing := byAddress(entries)
+	sharing := make(map[netip.Addr][]string, len(entries))
+	for prefix := range entries {
+		if p, err := netip.ParsePrefix(prefix); err == nil {
+			addr := p.Masked().Addr()
+			sharing[addr] = append(sharing[addr], prefix)
+		}
+	}
 	for sid, prefixes := range sharing {
 		key, ok := exporterKey(inv, entries, prefixes)
 		if !ok || (recordedReplaceOnly && !r.recordedReplace(sid, key)) {

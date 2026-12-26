@@ -2080,7 +2080,7 @@ func TestAddLocatorAndClaim_NestedNonCanonicalDoesNotStealCanonicalOwner(t *test
 	}
 
 	// Enclosing /48 locator (function_len=24, bits 48..71) CAN canonically
-	// reproduce sidPrefix (fn = 0x010002), so it must bind (not merely Occupy) it.
+	// reproduce sidPrefix (fn = 0x010002), so BindingOf must report it.
 	parentLoc := &locator.Locator{
 		Name:              "parent48",
 		Prefix:            netip.MustParsePrefix("fd00:3:3::/48"),
