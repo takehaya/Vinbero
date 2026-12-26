@@ -515,7 +515,7 @@ Settings shared by several peers. A peer that names a group takes the group's se
 |---|---|---|---|
 | `name` | string | — | Required, and unique |
 | `peer_asn` | uint32 | — | The members' AS |
-| `description` | string | — | Free text shown in the peer group's own status; it is not copied to the members, whose status shows their own `description` |
+| `description` | string | — | Free text kept on the peer group and returned by `PeerGroupList` (`vinbero bgp peer-group list --json`). It is not copied to the members, whose status shows their own `description` |
 | `local_address` | string | — | Source address of the members' sessions |
 | `hold_time_sec` | uint32 | `90` | 3..65535 |
 | `keepalive_sec` | uint32 | a third of `hold_time_sec` | Must be smaller than it |

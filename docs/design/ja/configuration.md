@@ -515,7 +515,7 @@ session 1 つ分の BFD です。
 |---|---|---|---|
 | `name` | string | — | 必須で、重複できません |
 | `peer_asn` | uint32 | — | 所属する peer の AS |
-| `description` | string | — | peer group 自身の status に出す自由な文章。所属する peer には渡さず、peer の status は自分の `description` を出します |
+| `description` | string | — | peer group に持つ自由な文章で、`PeerGroupList` が返します (`vinbero bgp peer-group list --json` で出ます)。所属する peer には渡さず、peer の status は自分の `description` を出します |
 | `local_address` | string | — | 所属する peer の session の送信元 address |
 | `hold_time_sec` | uint32 | `90` | 3..65535 |
 | `keepalive_sec` | uint32 | `hold_time_sec` の 3 分の 1 | `hold_time_sec` より小さくします |
