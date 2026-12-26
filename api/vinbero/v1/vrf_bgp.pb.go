@@ -96,7 +96,8 @@ type VrfBgpBinding struct {
 	Redistribute   []string `protobuf:"bytes,7,rep,name=redistribute,proto3" json:"redistribute,omitempty"`                           // "connected"/"static" protocols auto-advertised; empty = receive-only
 	MaxPrefixes    uint32   `protobuf:"varint,8,opt,name=max_prefixes,json=maxPrefixes,proto3" json:"max_prefixes,omitempty"`         // cap on auto-advertised prefixes for this VRF; 0 = unlimited
 	// Primary form. Maps family name to its per-family RT policy.
-	// family key is one of: "vpnv4", "vpnv6", "evpn", "mup_ipv4", "mup_ipv6".
+	// family key is one of: "vpnv4", "vpnv6", "evpn", "mup_ipv4", "mup_ipv6",
+	// or a registered RD-bearing (has_rd=true) opaque family.
 	Families map[string]*VrfBgpFamily `protobuf:"bytes,9,rep,name=families,proto3" json:"families,omitempty" protobuf_key:"bytes,1,opt,name=key,proto3" protobuf_val:"bytes,2,opt,name=value,proto3"`
 	// RFC 9433 6.6 GTP4 downlink source-embed prefix for MUP T1ST routes
 	// received under this binding's rd: the downlink outer IPv6 source
@@ -690,15 +691,16 @@ func (x *VrfBgpListResponse) GetBindings() []*VrfBgpBinding {
 }
 
 // UpdateBinding overwrites an existing binding's families and other
-// fields entirely. expected_version is reserved for P2 optimistic
-// concurrency control; in P0 it must be empty.
+// fields entirely (NOT_FOUND when no binding exists).
 type UpdateBindingRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	Binding         *VrfBgpBinding `protobuf:"bytes,1,opt,name=binding,proto3" json:"binding,omitempty"`
-	ExpectedVersion string         `protobuf:"bytes,2,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
+	Binding *VrfBgpBinding `protobuf:"bytes,1,opt,name=binding,proto3" json:"binding,omitempty"`
+	// Must be empty: a non-empty expected_version is refused with
+	// UNIMPLEMENTED until optimistic concurrency control exists.
+	ExpectedVersion string `protobuf:"bytes,2,opt,name=expected_version,json=expectedVersion,proto3" json:"expected_version,omitempty"`
 }
 
 func (x *UpdateBindingRequest) Reset() {
@@ -753,7 +755,7 @@ type UpdateBindingResponse struct {
 	unknownFields protoimpl.UnknownFields
 
 	Binding *VrfBgpBinding `protobuf:"bytes,1,opt,name=binding,proto3" json:"binding,omitempty"`
-	Version string         `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"` // populated in P2; placeholder in P0
+	Version string         `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"` // reserved for optimistic concurrency; always empty today
 }
 
 func (x *UpdateBindingResponse) Reset() {

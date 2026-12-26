@@ -62,6 +62,31 @@ func hasL3mdevRule(t *testing.T, family int) bool {
 	return slices.Contains(prefs, l3mdevRulePriority)
 }
 
+// A create for a tracked VRF on another table is refused with the steps that
+// work: deleting the kernel device alone does not change the record, and the
+// next start makes the device again from it.
+func TestCreateVrfOnAnotherTableNamesTheRepair(t *testing.T) {
+	m := newTestManager(t)
+	m.mu.Lock()
+	m.state.VRFs = append(m.state.VRFs, ManagedVrf{Name: "vrf-t", TableID: 100})
+	m.mu.Unlock()
+	_, err := m.CreateVrf("vrf-t", 200, nil, nil, false)
+	if err == nil {
+		t.Fatal("CreateVrf of a tracked VRF on another table: want an error")
+	}
+	if strings.Contains(err.Error(), "state file") {
+		t.Errorf("the repair must preserve route ownership until delete: %v", err)
+	}
+	rest := err.Error()
+	for _, step := range []string{"start with table 100", "remove all references to vrf-t", "vinbero vrf delete --name vrf-t", "change the config to table 200"} {
+		var found bool
+		_, rest, found = strings.Cut(rest, step)
+		if !found {
+			t.Fatalf("missing or out-of-order repair step %q in %q", step, err)
+		}
+	}
+}
+
 // The l3mdev rule installs for both families and is idempotent. The released
 // netlink Rule API cannot express FRA_L3MDEV (its plain-rule fallback was a
 // wrong `lookup <n>` rule for v4 and an EINVAL for v6), so this pins the raw

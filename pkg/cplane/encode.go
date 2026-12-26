@@ -62,20 +62,16 @@ func EncodeRouteEvent(ev bgp.RouteEvent) *v1.PluginRoute {
 		out.Prefix = ev.Unicast.Prefix
 		out.NextHop = ev.Unicast.NextHop
 	case ev.EVPN != nil:
-		e := ev.EVPN
-		out.Rd = e.RD
-		out.Srv6Sid = e.SRv6SID
-		out.NextHop = e.NextHop
-		out.RouteTargets = append(out.RouteTargets, e.RTs...)
-		out.Mac = e.MAC
-		out.IpAddr = e.IPAddr
-		out.EthernetTag = e.EthernetTag
-		esi := e.ESI
-		out.Esi = append([]byte(nil), esi[:]...)
-		out.SidStructure = encodeSIDStructure(e.SIDStructure)
+		encodeEVPNRoute(out, ev.EVPN)
 	case ev.MUP != nil:
 		out.Rd = ev.MUP.RD
 		out.Prefix = ev.MUP.Prefix
+		// An ISD has no label to fold transposed bits back from, so its
+		// SID is kept as sent; srv6_sid holds only a reassembled SID.
+		if ev.MUP.SIDStructure.TranspositionLen == 0 {
+			out.Srv6Sid = ev.MUP.SRv6SID
+		}
+		out.NextHop = ev.MUP.NextHop
 		out.RouteTargets = append(out.RouteTargets, ev.MUP.RTs...)
 		out.SidStructure = encodeSIDStructure(ev.MUP.SIDStructure)
 	case ev.SRPolicy != nil:
@@ -96,6 +92,29 @@ func EncodeRouteEvent(ev bgp.RouteEvent) *v1.PluginRoute {
 	}
 	encodeRouteMetadata(out, ev)
 	return out
+}
+
+// encodeEVPNRoute fills the flattened fields of an EVPN route. The service
+// SID is the one the route type carries: the L2 service SID of RT1, RT2 and
+// RT3, and the L3 service SID of RT5, which has no other. An RT2 that also
+// carries an L3 service SID keeps it in bgp_path only.
+func encodeEVPNRoute(out *v1.PluginRoute, e *bgp.EVPNRoute) {
+	out.Rd = e.RD
+	out.NextHop = e.NextHop
+	out.RouteTargets = append(out.RouteTargets, e.RTs...)
+	out.Color = e.Color
+	out.Mac = e.MAC
+	out.IpAddr = e.IPAddr
+	out.EthernetTag = e.EthernetTag
+	esi := e.ESI
+	out.Esi = append([]byte(nil), esi[:]...)
+	out.Srv6Sid = e.SRv6SID
+	out.SidStructure = encodeSIDStructure(e.SIDStructure)
+	if e.Type == bgp.EVPNRouteTypeIPPrefix {
+		out.Prefix = e.Prefix
+		out.Srv6Sid = e.L3SRv6SID
+		out.SidStructure = encodeSIDStructure(e.L3SIDStructure)
+	}
 }
 
 func encodeRouteMetadata(out *v1.PluginRoute, ev bgp.RouteEvent) {

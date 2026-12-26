@@ -12,6 +12,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vrf"
+	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -483,5 +484,52 @@ func TestLoadVRFs_IRBOnClosedBridgeDoesNotStopTheStart(t *testing.T) {
 	irbOps = &fakeBootIRBOps{err: errors.New("boom")}
 	if err := loadVRFs(cfg, vrf.NewManager(), fakeBootDeviceOps{}, fakeBootBridgeOps{}, irbOps, zap.NewNop()); err == nil {
 		t.Fatal("loadVRFs went on past an IRB failure of another kind")
+	}
+}
+
+// The config is applied after the records are restored. Both passes must
+// allow a bridge whose MTU is too low for IPv6, even on the first attach.
+func TestSeedAndLoadVRFs_IRBWithoutIPv6(t *testing.T) {
+	withBootNetns(t)
+	lg := zap.NewNop()
+	path := filepath.Join(t.TempDir(), "state.json")
+	cfg := config.VRFsConfig{Entries: []config.VRFConfig{{
+		Name: "blue", TableID: 100,
+		Bridge: &config.VRFBridgeConfig{Name: "br100", BdID: 100},
+		IRB: &config.VRFIRBConfig{
+			L3VRF: "blue", Mode: "symmetric", AnycastMAC: "02:00:00:00:01:00",
+			AnycastIPv4: "10.10.0.1/24", AnycastIPv6: "2001:db8:10::1/64",
+		},
+	}}}
+	br := &netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br100"}}
+	if err := netlink.LinkAdd(br); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetMTU(br, 1000); err != nil {
+		t.Fatal(err)
+	}
+	for _, boot := range []string{"config only", "record and config"} {
+		res, err := netresource.NewResourceManager(path, lg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := res.Reconcile(); err != nil {
+			t.Fatalf("%s: reconcile: %v", boot, err)
+		}
+		mgr := vrf.NewManager()
+		if err := seedAndLoadVRFs(cfg, mgr, res, lg); err != nil {
+			t.Fatalf("%s: seedAndLoadVRFs: %v", boot, err)
+		}
+		v, ok := mgr.Get("blue")
+		if !ok || v.IRB == nil || v.IRB.AnycastIPv6 != cfg.Entries[0].IRB.AnycastIPv6 {
+			t.Fatalf("%s: missing IRB or IPv6 address: %+v", boot, v.IRB)
+		}
+		addrs, err := netlink.AddrList(br, netlink.FAMILY_V4)
+		if err != nil || len(addrs) != 1 || addrs[0].IPNet.String() != v.IRB.AnycastIPv4 {
+			t.Fatalf("%s: IPv4 addresses %v, error %v", boot, addrs, err)
+		}
+		if _, err := mgr.AttachIRB("blue", *v.IRB, res); !errors.Is(err, vrf.ErrIRBConfigure) {
+			t.Fatalf("%s: explicit attach: got %v, want an IPv6 configuration error", boot, err)
+		}
 	}
 }

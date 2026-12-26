@@ -84,9 +84,9 @@ func (EsiRedundancyMode) EnumDescriptor() ([]byte, []int) {
 // SidFunction represents a single SRv6 Endpoint function configuration.
 // The action field determines which optional fields are relevant:
 //   - End.DT4/DT6/DT46: vrf_name (VRF-aware FIB lookup)
-//   - uT (END_UT): trigger_prefix (/48) + vrf_name (required; shift-and-forward in the VRF table)
+//   - uT (END_UT): trigger_prefix (block + node, e.g. /48) + vrf_name (required; shift-and-forward in the VRF table)
 //   - End.T(REP) (END_T_REPLACE): trigger_prefix (block + C-SID) + usid_block_len + vrf_name (required; REPLACE walk in the VRF table)
-//   - End.DT2: bd_id + bridge_name (L2 FDB lookup + bridge flood on miss)
+//   - End.DT2/DT2M: bd_id + bridge_name (L2 FDB lookup + bridge flood on miss)
 //   - End.DX2: oif (required; direct L2 output to specific interface)
 //   - End.DX2V: table_id (VLAN cross-connect table scope)
 //   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding; End.B6 takes
@@ -127,34 +127,43 @@ type SidFunction struct {
 	ArgDstOffset   uint32              `protobuf:"varint,8,opt,name=arg_dst_offset,json=argDstOffset,proto3" json:"arg_dst_offset,omitempty"`                                 // Bit offset for destination in SID Args
 	Oif            uint32              `protobuf:"varint,9,opt,name=oif,proto3" json:"oif,omitempty"`                                                                         // Output interface index (End.DX2: direct L2 output, required; End.X, uA, End.X(REP), End.DX6: the interface of a link-local nexthop, ignored with any other)
 	VrfName        string              `protobuf:"bytes,10,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`                                                  // VRF device name, resolved to an ifindex for the FIB lookup (End.T/DT4/DT6/DT46: optional; uT and END_T_REPLACE: required)
-	BdId           uint32              `protobuf:"varint,11,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`                                                          // Bridge Domain ID (End.DT2: FDB scope for MAC learning)
-	BridgeName     string              `protobuf:"bytes,12,opt,name=bridge_name,json=bridgeName,proto3" json:"bridge_name,omitempty"`                                         // Bridge device name (End.DT2: redirect target on FDB miss)
+	BdId           uint32              `protobuf:"varint,11,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`                                                          // Bridge Domain ID (End.DT2/DT2M: FDB scope for MAC learning)
+	BridgeName     string              `protobuf:"bytes,12,opt,name=bridge_name,json=bridgeName,proto3" json:"bridge_name,omitempty"`                                         // Bridge device name (End.DT2/DT2M: FDB miss and flood redirect target)
 	Segments       []string            `protobuf:"bytes,13,rep,name=segments,proto3" json:"segments,omitempty"`                                                               // Policy segment list (End.B6/End.B6.Encaps/End.M.GTP6.D), IPv6 addresses other than ::
 	HeadendMode    Srv6HeadendBehavior `protobuf:"varint,14,opt,name=headend_mode,json=headendMode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"headend_mode,omitempty"` // Policy mode: H_INSERT or H_INSERT_RED (End.B6), H_ENCAPS or H_ENCAPS_RED (End.B6.Encaps)
 	ArgsOffset     uint32              `protobuf:"varint,15,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"`                                        // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions)
 	GtpV4SrcAddr   string              `protobuf:"bytes,16,opt,name=gtp_v4_src_addr,json=gtpV4SrcAddr,proto3" json:"gtp_v4_src_addr,omitempty"`                               // GTP4 outer IPv4 source address (End.M.GTP4.E)
 	TableId        uint32              `protobuf:"varint,17,opt,name=table_id,json=tableId,proto3" json:"table_id,omitempty"`                                                 // VLAN table ID (End.DX2V: VLAN cross-connect scope)
-	PluginAuxRaw   []byte              `protobuf:"bytes,18,opt,name=plugin_aux_raw,json=pluginAuxRaw,proto3" json:"plugin_aux_raw,omitempty"`                                 // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report the bytes of an aux the daemon allocated, whichever field they came in, without trailing zero bytes (one byte is kept).
-	PluginAuxJson  string              `protobuf:"bytes,19,opt,name=plugin_aux_json,json=pluginAuxJson,proto3" json:"plugin_aux_json,omitempty"`                              // Plugin-defined auxiliary payload as JSON; server encodes via plugin BTF. Mutually exclusive with plugin_aux_raw. Requires a plugin action, like plugin_aux_raw.
-	PluginAuxIndex uint32              `protobuf:"varint,20,opt,name=plugin_aux_index,json=pluginAuxIndex,proto3" json:"plugin_aux_index,omitempty"`                          // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw / plugin_aux_json. Requires action >= EndpointPluginBase. Get / List report it only for an index the SID's plugin slot owns (see aux_index).
-	// Allocate the SID from a registered locator pool. Mutually exclusive
-	// with trigger_prefix: requests that set both fields are rejected with
-	// a per-entry error, and requests that set neither are likewise
-	// rejected at the SidFunctionCreate boundary. The materialized
-	// trigger_prefix (which List / Get report regardless of how the entry
-	// was created) is action-dependent: classic actions mint a full /128
-	// service SID from locator.prefix + locator_ref.function; uN / uT take
-	// the uSID locator's own prefix (no function -- locator_ref.function is
-	// rejected); uA and the 32-bit REPLACE-CSID behaviors mint a function
-	// CSID and materialize block + node + function as a /64 (the allocation
-	// doubles as the uSID claim). uN/uA/uT, the LBS aliases, and the
-	// REPLACE behaviors require a usid-behavior locator. For the
-	// function-minting actions only (uA, End.XLBS, and the REPLACE
-	// behaviors) with locator_ref.function omitted, every create mints a
-	// fresh function -- a retried request is NOT idempotent and installs a
-	// second SID; pin the function (or reuse the returned trigger_prefix)
-	// for idempotent upserts. uN/uT/End.LBS always resolve to the locator
-	// prefix itself, so their retries are ordinary upserts of one key.
+	PluginAuxRaw   []byte              `protobuf:"bytes,18,opt,name=plugin_aux_raw,json=pluginAuxRaw,proto3" json:"plugin_aux_raw,omitempty"`                                 // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Mutually exclusive with plugin_aux_json and plugin_aux_index (giving two or more reports the SID in SidFunctionCreateResponse.errors and creates the other SIDs of the request). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report the bytes of an aux the daemon allocated, whichever field they came in, without trailing zero bytes (one byte is kept).
+	PluginAuxJson  string              `protobuf:"bytes,19,opt,name=plugin_aux_json,json=pluginAuxJson,proto3" json:"plugin_aux_json,omitempty"`                              // Plugin-defined auxiliary payload as JSON; server encodes via plugin BTF. Mutually exclusive with plugin_aux_raw and plugin_aux_index. Requires a plugin action (EndpointPluginBase..EndpointProgMax-1).
+	PluginAuxIndex uint32              `protobuf:"varint,20,opt,name=plugin_aux_index,json=pluginAuxIndex,proto3" json:"plugin_aux_index,omitempty"`                          // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw and plugin_aux_json. Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report it only for an index the SID's plugin slot owns (see aux_index).
+	// Allocate the SID from a registered locator pool. When
+	// locator_ref.function is omitted on a function-allocating action
+	// (classic/plugin actions, uA, End.XLBS, and the REPLACE behaviors), each
+	// SidFunctionCreate allocates a fresh function; a retry can install another
+	// SID, but End.AS, End.AD and End.AM reject a different SID on the same
+	// live return circuit. uN, uT and End.LBS carry no function and always
+	// upsert the locator prefix itself.
+	//
+	// With locator_ref the locator determines usid_block_len and csid_len. To
+	// retry explicitly, pin locator_ref.function on uA, End.XLBS and the
+	// REPLACE behaviors; or clear locator_ref, repeat the returned
+	// trigger_prefix and, for a uSID or REPLACE action, the resolved lengths.
+	// An explicit NEXT-C-SID defaults to block 32 / C-SID 16; an explicit
+	// REPLACE-C-SID needs a positive byte-aligned usid_block_len and defaults
+	// to a 32-bit C-SID (so a /64 from a 48/16 locator is refused without it).
+	//
+	// Mutually exclusive with trigger_prefix: setting both or neither reports
+	// the entry in SidFunctionCreateResponse.errors. The materialized
+	// trigger_prefix (which Get / List report) depends on the action:
+	//   - classic and plugin actions: /128 service SID from locator.prefix +
+	//     function;
+	//   - uN / uT / End.LBS (USID locator required; locator_ref.function
+	//     rejected): the locator's /(block_len + node_len) prefix;
+	//   - uA / End.XLBS (USID locator) and the REPLACE behaviors
+	//     (REPLACE_CSID locator, or USID locator with node_len +
+	//     function_len == 32): mint a function C-SID and materialize
+	//     /(block_len + node_len + function_len), claiming the C-SID.
 	LocatorRef *LocatorRef `protobuf:"bytes,21,opt,name=locator_ref,json=locatorRef,proto3,oneof" json:"locator_ref,omitempty"`
 	// End.M.GTP4.E: extract the GTP-U outer IPv4 source from the outer IPv6
 	// source address at this bit position (0..96, RFC 9433 §6.6) instead of
@@ -184,18 +193,20 @@ type SidFunction struct {
 	// (up to 63 ASCII characters). SidFunctionList then doubles as the
 	// service registration point for NF discovery.
 	ServiceName *string `protobuf:"bytes,28,opt,name=service_name,json=serviceName,proto3,oneof" json:"service_name,omitempty"`
-	// uN / uA / uT (NEXT-C-SID, RFC 9800): locator block length in bits.
-	// Only the F3216 structure (32) is supported today; omitted defaults to
-	// 32. The trigger_prefix must cover exactly block + node for uN / uT
-	// (e.g. /48) and block + node + function for uA (e.g. /64); uA reuses
-	// nexthop. For END_REPLACE / END_X_REPLACE / END_T_REPLACE this is the
-	// REPLACE-CSID locator block length instead: required, byte-aligned,
-	// and block + csid_len must not exceed 120 bits.
+	// NEXT-C-SID (uN / uA / uT, END_LBS / END_XLBS, RFC 9800): locator block
+	// length in bits, 32 (default) or 48; supported layouts with csid_len are
+	// F3216 (32/16), F4816 (48/16), and F3232 (32/32). trigger_prefix covers
+	// block + node for uN / uT / END_LBS and block + node + function for
+	// uA / END_XLBS. For REPLACE-C-SID (END_REPLACE / END_X_REPLACE /
+	// END_T_REPLACE, END_LBS_REPLACE / END_XLBS_REPLACE): the locator block
+	// length in bits, required unless derived from locator_ref, byte-aligned,
+	// with block + csid_len <= 120.
 	UsidBlockLen *uint32 `protobuf:"varint,29,opt,name=usid_block_len,json=usidBlockLen,proto3,oneof" json:"usid_block_len,omitempty"`
-	// END_REPLACE / END_X_REPLACE / END_T_REPLACE (RFC 9800 Sec.4.2): the
-	// C-SID length (LNFL) in bits, 32 (default) or 16. The trigger_prefix
-	// must cover exactly block + C-SID; END_X_REPLACE reuses nexthop, and
-	// END_T_REPLACE requires vrf_name (the walk's FIB context).
+	// C-SID length in bits (RFC 9800). For NEXT-C-SID (uN / uA / uT,
+	// END_LBS / END_XLBS): 16 (default) or 32 (with usid_block_len 32). For
+	// REPLACE-C-SID (END_REPLACE / END_X_REPLACE / END_T_REPLACE,
+	// END_LBS_REPLACE / END_XLBS_REPLACE, Sec.4.2): 32 (default) or 16;
+	// trigger_prefix covers block + csid_len.
 	CsidLen *uint32 `protobuf:"varint,30,opt,name=csid_len,json=csidLen,proto3,oneof" json:"csid_len,omitempty"`
 	// END_LBS / END_XLBS / END_LBS_REPLACE / END_XLBS_REPLACE (RFC 9800
 	// Sec.7): the target locator block as an IPv6 prefix (e.g.
@@ -1247,8 +1258,11 @@ type Headendv4 struct {
 	// {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
 	// 0); any other name must be an existing VRF, and a request naming an
 	// unknown one is refused (no VRF is created). Responses leave it empty
-	// for the global VRF. The data plane looks up the global VRF only, so an
-	// entry of another VRF is stored, listed and removable but not used.
+	// for the global VRF. The data plane matches a packet against the
+	// entries of its classified ingress VRF or an IRB bridge's target L3 VRF,
+	// without falling back to the global VRF; with ingress classification off,
+	// or an ordinary permitted miss, ingress is the global VRF. Under
+	// default-deny an unmapped port is passed or dropped before this lookup.
 	VrfName string `protobuf:"bytes,7,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`
 	// vrf_id is the VRF's id, server-assigned and set in responses. A
 	// request may leave it 0 or repeat the id vrf_name resolves to.
@@ -1888,8 +1902,11 @@ type Headendv6 struct {
 	// {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
 	// 0); any other name must be an existing VRF, and a request naming an
 	// unknown one is refused (no VRF is created). Responses leave it empty
-	// for the global VRF. The data plane looks up the global VRF only, so an
-	// entry of another VRF is stored, listed and removable but not used.
+	// for the global VRF. The data plane matches a packet against the
+	// entries of its classified ingress VRF or an IRB bridge's target L3 VRF,
+	// without falling back to the global VRF; with ingress classification off,
+	// or an ordinary permitted miss, ingress is the global VRF. Under
+	// default-deny an unmapped port is passed or dropped before this lookup.
 	VrfName string `protobuf:"bytes,7,opt,name=vrf_name,json=vrfName,proto3" json:"vrf_name,omitempty"`
 	// vrf_id is the VRF's id, server-assigned and set in responses. A
 	// request may leave it 0 or repeat the id vrf_name resolves to.
@@ -3667,7 +3684,10 @@ type BdPeerDeleteRequest struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	BdIds []uint32 `protobuf:"varint,1,rep,packed,name=bd_ids,json=bdIds,proto3" json:"bd_ids,omitempty"` // Delete all peers for these BD IDs
+	// Delete the operator's peers of these BD IDs. The flood peers that BGP
+	// (IMET routes) or a plugin installed stay and are not errors, as with
+	// BdPeerFlush.
+	BdIds []uint32 `protobuf:"varint,1,rep,packed,name=bd_ids,json=bdIds,proto3" json:"bd_ids,omitempty"`
 }
 
 func (x *BdPeerDeleteRequest) Reset() {
@@ -6354,8 +6374,8 @@ type SlotStatsEntry struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	MapType string `protobuf:"bytes,1,opt,name=map_type,json=mapType,proto3" json:"map_type,omitempty"` // "endpoint" | "headend_v4" | "headend_v6"
-	Slot    uint32 `protobuf:"varint,2,opt,name=slot,proto3" json:"slot,omitempty"`                     // 0-63 (endpoint) / 0-31 (headend)
+	MapType string `protobuf:"bytes,1,opt,name=map_type,json=mapType,proto3" json:"map_type,omitempty"` // "endpoint" | "headend_v4" | "headend_v6" | "headend_l2" | "service_return"
+	Slot    uint32 `protobuf:"varint,2,opt,name=slot,proto3" json:"slot,omitempty"`                     // 0-63 (endpoint) / 0-31 (headend_*) / 0-7 (service_return)
 	Name    string `protobuf:"bytes,3,opt,name=name,proto3" json:"name,omitempty"`
 	Packets uint64 `protobuf:"varint,4,opt,name=packets,proto3" json:"packets,omitempty"`
 	Bytes   uint64 `protobuf:"varint,5,opt,name=bytes,proto3" json:"bytes,omitempty"`
@@ -6433,7 +6453,7 @@ type StatsSlotShowRequest struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	MapTypes     []string `protobuf:"bytes,1,rep,name=map_types,json=mapTypes,proto3" json:"map_types,omitempty"`              // empty = all three types
+	MapTypes     []string `protobuf:"bytes,1,rep,name=map_types,json=mapTypes,proto3" json:"map_types,omitempty"`              // empty = all five types
 	IncludeEmpty bool     `protobuf:"varint,2,opt,name=include_empty,json=includeEmpty,proto3" json:"include_empty,omitempty"` // include packets==0 slots (default: hide)
 }
 
@@ -6535,7 +6555,7 @@ type StatsSlotResetRequest struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	MapTypes []string `protobuf:"bytes,1,rep,name=map_types,json=mapTypes,proto3" json:"map_types,omitempty"` // empty = reset all three types
+	MapTypes []string `protobuf:"bytes,1,rep,name=map_types,json=mapTypes,proto3" json:"map_types,omitempty"` // empty = reset all five types
 }
 
 func (x *StatsSlotResetRequest) Reset() {

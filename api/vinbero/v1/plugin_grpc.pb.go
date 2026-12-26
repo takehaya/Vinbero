@@ -55,10 +55,13 @@ type PluginServiceClient interface {
 	// Zero the entry and release the index back to the allocator. Refused
 	// with FailedPrecondition while a SID refers to the index.
 	PluginAuxFree(ctx context.Context, in *PluginAuxFreeRequest, opts ...grpc.CallOption) (*PluginAuxFreeResponse, error)
-	// Free every aux index owned by (map_type, slot). Use after
-	// PluginUnregister to release indices that were not freed by
-	// PluginAuxFree before the slot was retired. An index a SID still refers
-	// to is kept and reported.
+	// Free every aux index owned by (map_type, slot) that no SID refers to.
+	// Refused with FailedPrecondition while a plugin is registered in the
+	// slot: call PluginUnregister first. A successful purge reports the kept,
+	// SID-referenced indices in in_use_indices; if another index fails to
+	// free, the RPC returns INTERNAL naming the kept indices and the earlier
+	// frees stand. A plugin registered again in the slot inherits the indices
+	// still owned by it, including those kept after a purge.
 	PluginAuxPurge(ctx context.Context, in *PluginAuxPurgeRequest, opts ...grpc.CallOption) (*PluginAuxPurgeResponse, error)
 	// Enumerate aux indices currently owned by the given filter. Empty
 	// filter returns all live indices.
@@ -245,10 +248,13 @@ type PluginServiceServer interface {
 	// Zero the entry and release the index back to the allocator. Refused
 	// with FailedPrecondition while a SID refers to the index.
 	PluginAuxFree(context.Context, *PluginAuxFreeRequest) (*PluginAuxFreeResponse, error)
-	// Free every aux index owned by (map_type, slot). Use after
-	// PluginUnregister to release indices that were not freed by
-	// PluginAuxFree before the slot was retired. An index a SID still refers
-	// to is kept and reported.
+	// Free every aux index owned by (map_type, slot) that no SID refers to.
+	// Refused with FailedPrecondition while a plugin is registered in the
+	// slot: call PluginUnregister first. A successful purge reports the kept,
+	// SID-referenced indices in in_use_indices; if another index fails to
+	// free, the RPC returns INTERNAL naming the kept indices and the earlier
+	// frees stand. A plugin registered again in the slot inherits the indices
+	// still owned by it, including those kept after a purge.
 	PluginAuxPurge(context.Context, *PluginAuxPurgeRequest) (*PluginAuxPurgeResponse, error)
 	// Enumerate aux indices currently owned by the given filter. Empty
 	// filter returns all live indices.
