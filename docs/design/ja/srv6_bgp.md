@@ -188,7 +188,7 @@ VPN 経路と IPv6 unicast 経路は、BGP に渡す前に値を検査します�
 - VPN 経路の family は `vpnv4` か `vpnv6` だけです。
 - prefix は family と同じ address family で書きます。VPNv4 は IPv4、VPNv6 と IPv6 unicast は IPv6 で、IPv4-mapped 表記 (`::ffff:10.0.0.0/120` など) は受け付けません。NLRI には address family を示す情報がないので、食い違った prefix は peer で別の prefix として読まれるか、UPDATE の解釈に失敗して session が切れます。取り消しの鍵の prefix も同じように検査し、合わなければエラーにします。
 - 経路に付ける service SID は global scope の IPv6 unicast address です。IPv4、IPv4-mapped 表記、`::`、loopback、link-local、multicast は受け付けません。zone は wire に載らないので、zone を除いて検査します。MUP の経路と opaque family の経路の SID にも同じ検査をします。
-- next hop は、受信側が受け取らない値だけを拒否します。空、multicast、`0.0.0.0` 以外の `0.0.0.0/8` と `240.0.0.0/4` の IPv4 address (受信側が不正な next hop として経路を捨てます)、zone 付きの `::` と `::ffff:0.0.0.0` (GoBGP は session の address に置き換えず、未指定 address のまま送ります) です。IPv4-mapped 表記は IPv4 address として検査し、zone は wire に載らないので除いて検査します。IPv4、loopback、link-local の next hop は受け付けます。`::` と `0.0.0.0` は、GoBGP が session ごとにその local address に置き換えます。MUP の経路にも同じ検査をします。auto-advertise、`MupService`、SR Policy の next hop は、これまでどおり global scope の IPv6 unicast address に限ります。
+- next hop は、受信側が受け取らない値だけを拒否します。空、multicast、`0.0.0.0` 以外の `0.0.0.0/8` と `240.0.0.0/4` の IPv4 address (受信側が不正な next hop として経路を捨てます)、zone 付きの `::` と `::ffff:0.0.0.0` (GoBGP は session の address に置き換えず、未指定 address のまま送ります) です。IPv4-mapped 表記は IPv4 address として検査し、zone は wire に載らないので除いて検査します。IPv4、loopback、link-local の next hop は受け付けます。`::` と `0.0.0.0` は、GoBGP が session ごとにその local address に置き換えます。MUP の経路にも同じ検査をします。auto-advertise、`MupService`、SR Policy の next hop は、これまでどおり global scope の IPv6 unicast address に限ります。`bgp advertise-evpn-*` や plugin が渡す EVPN 経路の next hop は、IPv4-mapped でも `::` でもない IPv6 address でなければなりません。peer が送れない loopback、link-local、multicast の next hop はそのまま広報し、vinberod は route type と address ごとに多くても 1 回 warning を出します。
 - EVPN RT5 (`vinbero bgp advertise-evpn-prefix`) は、0 でない ESI と GW IP address を併せて持つ経路を受け付けません。どちらも prefix の解決に使う overlay index を示すもので、RFC 9136 §3.2 は両方を同時に 0 でなくすることを禁じ、そうした経路を受信側は withdraw として扱うためです。Vinbero も、ESI と GW IP address を併せて持つ RT5 を受信すると、data plane と plugin には withdraw として渡し、同じ peer から同じ NLRI (ADD-PATH ではその path) で前に受けた経路を取り消して、経路ごとに warning を 1 行出します。GoBGP の RIB にはその経路が残るので、best path に選ばれればほかの peer へは広報されます。IPv4-mapped 表記の prefix (`::ffff:10.0.0.0/120` など) も、VPNv6 と同じく受け付けません。IPv6 の prefix として出ますが、Vinbero の受信側は address を IPv4 に戻すと長さが合わず、prefix を読めないためです。mask すると IPv4-mapped でなくなる prefix (`::ffff:10.0.0.1/0` は `::/0` になります) も、mask する前の形で検査します。IPv4-mapped の prefix を鍵にした取り消しは、以前の版が保存して起動時に広報しなかった記録を消すだけで、BGP の経路には触れません。そうした記録が無ければ拒否します。以前の版が保存した手動の RT5 のうち今は拒否するものは、起動時に広報せず、warning を出して state file に残します。
 
 広報は VRF ごとに行います。auto-advertise は binding の VRF の kernel table を見て、その VRF の RD、export RT、その VRF の End.DT4/DT6 の SID で経路を出します。2 つの VRF が同じ prefix を持っていても、RD が違えば別の経路として広報され、受信側では RT で別々の VRF に入ります。同じ RD を 2 つの VRF に付けると、同じ prefix の経路は BGP で 1 つになるので、VRF ごとに別の RD を使います。
@@ -272,6 +272,7 @@ netlink の strict filtering が使えないと、1 つの table の確認でも
 
 経路の購読が切れたら再購読し、監視対象の全 table を読み直します。
 経路の event を decode できないときは、全件の再通知と、時間を置いた撤回の確認を要求します。
+ほかのプロセスが経路の group に送った message はどの table も変えないので、それでは読み直しません。
 実行中に `redistribute` を指定した binding を追加すると、その table の読み込みがバックグラウンドで始まります。
 広報条件が変わらない再 bind では、進行中の読み込み結果をそのまま使います。
 
@@ -307,7 +308,14 @@ session が Established になったとき、vinberod は、peer と交換した
 
 - 同じ prefix に経路が複数あるとき、kernel は metric の小さいものを使います。metric を指定せずに入れた IPv6 の経路は 1024 なので、BGP の経路が優先します。BGP の経路を withdraw すると、残っている経路に戻ります。metric が 986 より小さい経路があれば、そちらが優先します。
 - main table の metric 986 を、ほかのプログラムの経路に使わないでください。IPv4 でも IPv6 でも、protocol が `bgp` でなくても同じです。vinberod は、protocol `bgp` の経路を自分の経路と見なして消します。それ以外の protocol の経路も、同じ prefix の経路を書くときに置き換えることがあります。
-- `graceful_restart` を使わないときは、停止で自分の経路を消します。自分の経路は main table を読んで見つけます。netlink library の decode できないほかのプログラムの経路 (HMAC 付きの seg6 encapsulation など) があっても読めます。それでも読めないときは、この実行で記録した経路 (書いた経路と、書き直し待ちや撤去待ちの経路) を消し、ほかの経路を確かめられなかったことを log に出します。そのほかの経路と、crash や撤去の失敗で残った経路は、次に BGP を有効にして起動したときに、経路を受け取る前に消します。`graceful_restart` での扱いは [persistence.md](persistence.md#graceful-restart) にあります。
+- `graceful_restart` を使わないときは、停止で自分の経路を消します。
+  netlink library が decode できないほかのプログラムの経路 (HMAC 付きの seg6 encapsulation など) があっても、main table から経路の一覧を取得できます。
+  ほかのプログラムが table を変えている間は経路を取りこぼすことがあるため、まだ削除を試みていない自分の経路が見つからなくなるまで一覧を取り直します。
+  一覧の取得は最大 5 回で、kernel が中断の印を付けた dump はやり直すため、1 回の取得につき最大 5 回、合計で最大 25 回 dump します。
+  この実行で記録した経路 (書いた経路と、書き直し待ちや撤去待ちの経路) は、どの一覧にも載っていなくても削除を試みます。
+  削除を試みるのは各 prefix につき 1 回で、最後の一覧の取得に失敗したときは warning を log に出します。
+  一覧からの取りこぼしや crash、撤去の失敗で残った経路は、次に BGP を有効にして起動したときに、経路を受け取る前に削除を試みます。
+  `graceful_restart` での扱いは [persistence.md](persistence.md#graceful-restart) にあります。
 - metric 986 を付ける前の版が書いた IPv6 の経路は、metric が 1024 です。別のプログラムの経路と見分けられないので、この版は消しません。残っていると、同じ prefix の BGP の経路を withdraw した後に使われます。前の版は、crash したとき、停止で撤去しきれなかったとき、`graceful_restart` を使っていたときに経路を残します。撤去しきれなかったことが log に出ない場合もあるので、前の版から更新したときは必ず `ip -6 route show proto bgp metric 1024` で確かめ、前の版が書いた経路を手で消してください。
 - `ipv6_unicast` を受信する vinberod と同じ netns で、BGP を有効にした別の vinberod を動かす構成には対応しません。どちらの vinberod の経路かは見分けられず、一方の起動や停止で他方の経路が消えるためです。別の vinberod が `ipv6_unicast` を受信しなくても同じです。
 
