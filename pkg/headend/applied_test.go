@@ -604,10 +604,10 @@ func TestFullSetOnlyRemovesAboveQuota(t *testing.T) {
 }
 
 func TestOverQuotaMalformedSetLeavesBothFamiliesAlone(t *testing.T) {
-	m := newCountedMaps()
+	m := &cappedMaps{countedMaps: newCountedMaps(), v4: 1}
 	r, _ := newRecordingReconciler(t, m)
-	mustApply(t, r, ownerA, declare(1, 2), 2)
-	_, err := r.ApplySets(ownerA, declare(1, 2, 3)[1:], []Desired{{TriggerPrefix: "invalid", Entry: entry(1)}}, 1)
+	mustApply(t, r, ownerA, declare(1), -1)
+	_, err := r.ApplySets(ownerA, declare(1, 2, 3)[1:], []Desired{{TriggerPrefix: "invalid", Entry: entry(1)}}, -1)
 	if _, _, ok := m.v4Entry("10.0.0.1/32"); err == nil || !ok {
 		t.Fatal("malformed declaration removed a working entry")
 	}
