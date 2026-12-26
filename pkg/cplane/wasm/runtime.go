@@ -723,9 +723,14 @@ func (i *Instance) freeGuest(ctx context.Context, ptr, length uint32) {
 	}
 	callCtx, cancel := i.callContext(ctx)
 	defer cancel()
-	if _, err := freeFn.Call(callCtx, uint64(ptr), uint64(length)); err != nil {
-		i.logger.Warn("plugin free failed", zap.Error(i.classify(callCtx, fmt.Errorf("%s: %w", ExportFree, err))))
+	_, err := freeFn.Call(callCtx, uint64(ptr), uint64(length))
+	if !callFailed(callCtx, err) {
+		return
 	}
+	if err == nil {
+		err = callCtx.Err()
+	}
+	i.logger.Warn("plugin free failed", zap.Error(i.classify(callCtx, fmt.Errorf("%s: %w", ExportFree, err))))
 }
 
 // callContext applies the per-call budget. Cancelling it closes the
