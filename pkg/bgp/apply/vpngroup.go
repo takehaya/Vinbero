@@ -3,6 +3,7 @@ package apply
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 
@@ -25,6 +26,12 @@ import (
 const (
 	maxTrackedVPNDests = 4096
 	maxPathsPerDest    = 32
+	// refusedReplayBatch is the room a retirement waits for before it asks
+	// for the replay of routes refused a destination, when more were
+	// refused than there is room for: a table held at maxTrackedVPNDests
+	// then reads the loc-rib once per refusedReplayBatch retirements, not
+	// at each (see roomAfterRetire).
+	refusedReplayBatch = 64
 )
 
 // vpnDestKey is what paths aggregate onto: one ECMP group per {VRF, family,
@@ -232,6 +239,15 @@ type vpnGroupTable struct {
 	// now: a replay of their loc-rib delivers those routes again.
 	refused map[bgp.Family]struct{}
 	replay  map[bgp.Family]struct{}
+	// dropped counts the refusals of a new destination since their
+	// families were last asked to be replayed. The first is logged with
+	// its prefix, and the request logs how many there were, so a replay
+	// that refuses the same prefixes again logs one line, not one each.
+	// droppedDests are the destinations refused meanwhile and not written
+	// since, up to refusedReplayBatch of them: roomAfterRetire waits for
+	// as many free slots.
+	dropped      int
+	droppedDests map[vpnDestKey]struct{}
 }
 
 // stuckHold is what in the data plane may hold a path whose removal from a
@@ -521,6 +537,13 @@ func (t *vpnGroupTable) upsert(dk vpnDestKey, pk vpnPathKey, p *vpnPath) (*vpnDe
 	if !ok {
 		if d = t.newDest(dk); d == nil {
 			t.refused[pk.replayFamily(dk.family)] = struct{}{}
+			t.dropped++
+			if t.droppedDests == nil {
+				t.droppedDests = make(map[vpnDestKey]struct{})
+			}
+			if len(t.droppedDests) < refusedReplayBatch {
+				t.droppedDests[dk] = struct{}{}
+			}
 			return nil, nil, false
 		}
 	}
@@ -556,9 +579,11 @@ func (d *vpnDest) markRefused(fam bgp.Family) {
 // newDest starts tracking dk, or returns nil when a bound refuses it.
 func (t *vpnGroupTable) newDest(dk vpnDestKey) *vpnDest {
 	if len(t.dests) >= maxTrackedVPNDests {
-		t.logger.Warn("VPN destination table full; dropping prefix",
-			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix),
-			zap.Int("limit", maxTrackedVPNDests))
+		if t.dropped == 0 {
+			t.logger.Warn("VPN destination table full; dropping prefix, and further ones without a line each until there is room",
+				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix),
+				zap.Int("limit", maxTrackedVPNDests))
+		}
 		return nil
 	}
 	id, err := t.allocID()
@@ -569,6 +594,7 @@ func (t *vpnGroupTable) newDest(dk vpnDestKey) *vpnDest {
 	}
 	d := &vpnDest{groupID: id, paths: make(map[vpnPathKey]*vpnPath)}
 	t.dests[dk] = d
+	delete(t.droppedDests, dk)
 	return d
 }
 
@@ -615,11 +641,27 @@ func (t *vpnGroupTable) roomAfterMove(dk vpnDestKey) {
 
 // roomAfterRetire records, after a destination was retired, the families
 // whose routes were refused a destination: there is a free slot and id now.
+// When more destinations were refused than there are free slots, it waits
+// for as many, or for refusedReplayBatch of them, so that each replay takes
+// in a batch of the refused routes and a table held at its limit does not
+// read the loc-rib at every retirement.
 func (t *vpnGroupTable) roomAfterRetire() {
-	for f := range t.refused {
+	if len(t.refused) == 0 {
+		return
+	}
+	free := maxTrackedVPNDests - len(t.dests)
+	if free < len(t.droppedDests) {
+		return
+	}
+	families := slices.Sorted(maps.Keys(t.refused))
+	t.logger.Warn("VPN routes were dropped for want of a destination; replaying their families now that there is room",
+		zap.Int("dropped", t.dropped), zap.Int("free", free), zap.Any("families", families))
+	for _, f := range families {
 		t.replay[f] = struct{}{}
 	}
 	clear(t.refused)
+	clear(t.droppedDests)
+	t.dropped = 0
 }
 
 // remove drops one path. It returns the destination when one still exists,

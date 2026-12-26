@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -1583,5 +1585,76 @@ func TestVPNGroup_DeleteAfterTheEntryIsWrittenAgainAsksAgain(t *testing.T) {
 				t.Errorf("capacity retry asked for %d times after a failed delete of the entry written again, want 2", asked)
 			}
 		})
+	}
+}
+
+// Past maxTrackedVPNDests, a retirement replays the refused family only once
+// there is room for the refused prefixes or for a batch of them, so a table
+// held at its limit does not read the loc-rib at every retirement. The
+// refusals log one line per replay, not one per prefix.
+func TestVPNGroup_RefusedPrefixesReplayedInBatches(t *testing.T) {
+	core, logs := observer.New(zapcore.WarnLevel)
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core))
+	var asked [][]bgp.Family
+	a.SetCapacityRetry(func(f []bgp.Family) { asked = append(asked, f) })
+	prefix := func(i int) string { return fmt.Sprintf("10.%d.%d.0/24", i/256, i%256) }
+	for i := range maxTrackedVPNDests {
+		a.Apply(vpnEvent(prefix(i), "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	}
+	refuse := func() {
+		for i := range 2 * refusedReplayBatch {
+			a.Apply(vpnEvent(fmt.Sprintf("11.0.%d.0/24", i), "65000:1", "fd00:1:1:a::", "fd00::1", false))
+		}
+	}
+	refuse()
+	if n := logs.FilterMessageSnippet("destination table full").Len(); n != 1 {
+		t.Fatalf("%d warnings for %d refused prefixes, want 1", n, 2*refusedReplayBatch)
+	}
+	for i := range refusedReplayBatch - 1 {
+		a.Apply(vpnEvent(prefix(i), "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	}
+	if len(asked) != 0 {
+		t.Fatalf("asked for %d replays with %d slots free and more refused, want none yet", len(asked), refusedReplayBatch-1)
+	}
+	a.Apply(vpnEvent(prefix(refusedReplayBatch-1), "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if len(asked) != 1 || !slices.Equal(asked[0], []bgp.Family{bgp.FamilyVPNv4}) {
+		t.Fatalf("asked for %v with a batch of slots free, want one replay of vpnv4", asked)
+	}
+	if n := logs.FilterMessageSnippet("dropped for want of a destination").Len(); n != 1 {
+		t.Fatalf("%d summary lines, want 1", n)
+	}
+	refuse() // what the replay delivers again: a batch fits, the rest is refused
+	if n := logs.FilterMessageSnippet("destination table full").Len(); n != 2 {
+		t.Fatalf("%d warnings after the replay refused prefixes again, want 2 in all", n)
+	}
+}
+
+// The wait counts refused destinations, not refused paths: a prefix refused
+// over two PEs, and delivered again while the table is full, still needs one
+// free slot, and a refused prefix written since needs none.
+func TestVPNGroup_RefusedPrefixCountsOnce(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	var asked [][]bgp.Family
+	a.SetCapacityRetry(func(f []bgp.Family) { asked = append(asked, f) })
+	for i := range maxTrackedVPNDests {
+		a.Apply(vpnEvent(fmt.Sprintf("10.%d.%d.0/24", i/256, i%256), "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	}
+	for range 3 {
+		a.Apply(vpnEvent("11.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+		a.Apply(vpnEvent("11.0.0.0/24", "65000:2", "fd00:2:2:a::", "fd00::2", false))
+	}
+	// Another refused prefix takes a slot an UPDATE finds free: it needs
+	// none any more.
+	a.Apply(vpnEvent("11.0.1.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if len(asked) != 0 {
+		t.Fatalf("asked for %v with one slot free for two refused prefixes, want nothing yet", asked)
+	}
+	a.Apply(vpnEvent("11.0.1.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	a.Apply(vpnEvent("10.0.1.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if len(asked) != 1 {
+		t.Fatalf("asked for %v with one slot free for the one refused prefix, want one replay", asked)
 	}
 }
