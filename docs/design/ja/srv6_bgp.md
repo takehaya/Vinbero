@@ -246,7 +246,7 @@ binding の `endpoint_behavior` は、auto-advertise が経路に付ける servi
 
 ### auto-advertise が kernel の table に追従するしくみ
 
-auto-advertise は経路の event を購読してから、監視対象の kernel の table を一覧で読みます。
+auto-advertise は経路の event を購読してから、監視対象の kernel の経路表を読みます。
 経路の追加は event が届き次第、`max_prefixes` と後述の carrier の条件に従って処理します。
 一覧の読み込み中に届いた event は、読み終えてから処理します。
 
@@ -255,27 +255,25 @@ auto-advertise は経路の event を購読してから、監視対象の kernel
 | 経路が削除されたか、広報対象外の経路に置き換わった | 待ち行列の event を処理してから、その table で該当するアドレス family の経路を一覧で読みます。撤回を検討するのは該当する prefix だけです。同じ prefix に広報対象の経路がほかに残っていれば広報を続けます。 |
 | device が down になった、削除された、または carrier を失った | その link を通る経路を追跡している table を確認します。kernel が経路の event を送らずに経路を消すことがあるためです。 |
 | IPv4 アドレスか nexthop object が削除された、または link、アドレス、nexthop のいずれかの購読を再開した | 追跡中の経路があるすべての table を確認します。 |
-| event を取りこぼした | 毎分、監視対象の全 table の確認を要求するタイマーが動きます。広報漏れも確認します。 |
+| event を取りこぼした | 毎分、タイマーが監視対象の全 table について経路の消失と広報漏れの確認を要求します。 |
 
 上の確認を伴う link、アドレス、nexthop の event では、1〜2 秒後にも再確認を要求します。
 IPv4 の削除通知は経路が消える前に届くことがあるため、削除対象の prefix がまだ見えるときも再確認を予約します。
 
-event による確認と定期確認はまとめて行うことがあります。
+event とタイマーが要求した確認は、まとめて行うことがあります。
 通常は全 table を通じて、前回の確認にかかった時間の 4 倍 (最大 10 秒) 待ってから次の確認を始めます。
-再購読、一覧の読み直し、新しい binding の同期に進む前には、保留中の確認を先に済ませます。
-このためタイマーの間隔は撤回までの時間の上限ではありません。
-netlink の strict filtering が使えないと、1 つの table の確認でも全 table を読むことがあります。
+再購読、一覧の読み込みの再試行、新しい binding の同期に進む前には、待たずに保留中の確認を済ませます。
+この待ち時間には読み込み自体の時間は含まれないので、タイマーの間隔は撤回までの時間の上限ではありません。
 
 見つからない prefix があれば、IPv4 と IPv6 の両方を読み直します。
 2 回とも見つからなかった prefix だけを撤回します。
-追加の通知には最後の一覧だけを使うので、最初の一覧にだけあった prefix は plugin に SID を問い合わせ直さずに広報を続けます。
-読み込みに失敗した table からは何も撤回しません。
-[間隔を空けて再試行](vrf.md#encap-の-next-hop-の-neighbour)し、エラーが変わったときに `netlink listing incomplete; retrying` を記録します。
+読み込みに失敗した table からは何も撤回せず、[間隔を空けて再試行](vrf.md#encap-の-next-hop-の-neighbour)します。
+netlink の strict filtering が使えないと、1 つの table の確認でも全 table を読むことがあります。
 
 経路の購読が切れたら再購読し、監視対象の全 table を読み直します。
-経路の event を decode できないときも、全件の再通知と、時間を置いた撤回の確認を要求します。
-binding を追加すると、その table の一覧を読みます。
-再 bind で前の読み込み結果を捨てるのは、広報条件が変わって table の登録を差し替えたときだけです。
+経路の event を decode できないときは、全件の再通知と、時間を置いた撤回の確認を要求します。
+実行中に `redistribute` を指定した binding を追加すると、その table の読み込みがバックグラウンドで始まります。
+広報条件が変わらない再 bind では、進行中の読み込み結果をそのまま使います。
 
 **carrier が落ちたとき**は、転送できる next hop がなくても kernel に経路が残ることがあります。
 Vinbero は link の event を追い、起動時と再購読時には全 link を読みます。

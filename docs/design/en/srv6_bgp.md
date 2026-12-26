@@ -255,27 +255,25 @@ Events queued during a listing wait until it finishes.
 | A route is deleted or replaced by an ineligible route | After processing queued events, Vinbero lists the affected address family in that table. Only the affected prefixes are at risk of withdrawal. Another eligible route for the same prefix keeps it advertised. |
 | A device goes down, disappears or loses carrier | Vinbero checks tables with tracked routes through that link. The kernel can remove routes without sending a route event. |
 | An IPv4 address or a nexthop object is deleted, or a link, address or nexthop subscription restarts | Vinbero checks all watched tables with tracked routes. |
-| An event is missed | A timer requests a check of every watched table once a minute, including a search for missing advertisements. |
+| An event is missed | Every minute a timer requests a check of all watched tables for missing routes and missing advertisements. |
 
 Link, address and nexthop events that trigger these checks also request a follow-up after 1 to 2 seconds.
 An IPv4 deletion event can arrive before the route disappears, so Vinbero also schedules a follow-up if the deleted prefix still appears.
 
-Event and periodic checks can run together.
-The usual wait between checks is four times the duration of the previous check, capped at 10 seconds across all tables.
+Checks requested by events and timers can merge.
+They share a wait of four times the previous check's duration, capped at 10 seconds.
 Pending checks run early before resubscription, a listing retry or synchronization of a new binding.
-The timers do not bound the time to withdrawal.
+The wait excludes the time to read the tables, so the timers give no deadline for withdrawal.
+
+A missing prefix triggers a second listing across both address families.
+Vinbero withdraws the prefix only if both listings miss it.
+A failed listing withdraws nothing from that table and is [retried with backoff](vrf.md#neighbours-of-encap-next-hops).
 Without strict netlink filtering, even a single-table request can scan all tables.
 
-Vinbero confirms missing prefixes by listing both address families again.
-It withdraws a prefix only if both listings miss it.
-Only the final listing supplies additions, so a prefix seen only in the first keeps its advertisement without a plugin SID refresh.
-A failed listing withdraws nothing from that table.
-Vinbero retries with [backoff](vrf.md#neighbours-of-encap-next-hops) and logs `netlink listing incomplete; retrying` when the error changes.
-
 If the route subscription ends, Vinbero subscribes again and lists every watched table.
-A route event it cannot decode requests the same full replay and a delayed check for withdrawals.
-A new binding triggers a listing of its table.
-A rebind discards an earlier listing only if it changes the advertisement and replaces the table registration.
+If it cannot decode a route event, it requests a full replay and a delayed check for withdrawals.
+Adding a binding with `redistribute` at runtime starts a listing of its table in the background.
+An unchanged rebind leaves that listing in effect.
 
 **Carrier loss** can leave a route in the kernel without a working next hop.
 Vinbero tracks link events and reads all links at startup and on resubscription.
