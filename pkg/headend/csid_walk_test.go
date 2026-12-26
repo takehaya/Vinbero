@@ -235,6 +235,14 @@ func checkFoldedService(t *testing.T, specs []SegmentSpec, packed PackedSegments
 	replace := f.KindCSID&bpf.FoldReplace != 0
 	if replace {
 		start -= width
+		if int(f.BlockIndex) >= len(packed.Segments)-1 {
+			t.Fatalf("missing full SID before %v: %+v", packed.Segments, f)
+		}
+		base := packed.Segments[f.BlockIndex].As16()
+		raw := last.SID.As16()
+		if !slices.Equal(base[:block], raw[:block]) || !zeroField(base[block+width:]) {
+			t.Fatalf("wrong REPLACE run start in %v: %+v", packed.Segments, f)
+		}
 	}
 	if block != int(f.BlockLen) || width == 0 || start < 0 || start+width > 16 {
 		t.Fatalf("invalid fold %+v after %+v", f, last)

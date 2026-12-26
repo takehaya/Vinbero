@@ -345,6 +345,18 @@ For compatibility, the packer can still omit an all-zero argument for a behavior
 If the final entry at SRH index 0 represents several segments, a PSP endpoint immediately before that container pops the SRH when it loads the container ([RFC 9800 §6.3, rule 2](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.3)).
 The remaining NEXT shifts can proceed without the SRH.
 
+For a VPN route with one service SID, the headend checks each packet for room in the SR Policy's last container.
+For example, appending the F3216 service SID `fd00:1:3:4::` to two uN hops packed as `fd00:1:1:2::` gives the destination `fd00:1:1:2:3:4::`.
+The whole path fits in one container, so H.Encaps.Red omits the SRH.
+H.Encaps keeps it.
+With several containers, the PSP rule above also applies to a final NEXT container that includes the service SID.
+
+The block length, block bytes and C-SID width must match, and the free area in the copied container must be all zero.
+NEXT appends the advertised node, function and argument together if they fit in a whole number of slots and all bits beyond them are zero.
+REPLACE checks the block against the full SID at the start of the run and puts the node and function in the next free slot, position K-1 for a trailing `::`.
+This requires an End.DT4, End.DT6 or End.DT46 that accepts the index, advertises the entire remaining space as AL and has a zero argument.
+Otherwise the service SID follows as a full 128-bit entry.
+
 A REPLACE sequence of 1+mK SIDs ends at index 0.
 To follow it with a full SID, the packer can restart the sequence at the penultimate SID and put the last C-SID at K-1 in a fresh container.
 For K=4 and five SIDs A through E, the result in forwarding order is A, [0,0,C,B], D, [0,0,0,E].

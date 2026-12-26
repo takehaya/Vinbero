@@ -325,6 +325,17 @@ The raw keys that `bpftool map dump` shows have the same form. On a little-endia
 
 This key is defined in the `VINBERO_SDK_VERSION` 5 and later headers. At registration, validation checks that the BTF key type names of the `headend_v4_map` / `headend_v6_map` a plugin declares are `headend_v4_key` / `headend_v6_key`, and otherwise rejects the plugin with an error that asks you to update the headers. For an ELF without BTF, the map replacement at load time (`MapReplacements`) still rejects a key of the wrong size. `<vinbero/maps.h>` declares every shared map, so rebuild any plugin that includes it with the v5 or later headers.
 
+In SDK v8, zero-initialize the whole `struct headend_entry`, including padding, even when passing it to a built-in headend by tail call.
+The two bytes formerly called `_pad_policy` now hold `fold_csid_len` and `fold_slots`.
+Leave them zero to disable service SID folding.
+Stray values can change the encapsulation of the packet the plugin hands off.
+The headend leaves the shared SR Policy unchanged.
+The struct size and all other field offsets match v7.
+
+A plugin or direct map writer that sets `policy_id` must own the reference for as long as the entry can forward.
+Copying an ID from a BGP route does not acquire a reference.
+The BGP applier can reuse that ID after it withdraws the last candidate and releases the last route.
+
 ### Plugin-owned maps
 
 Maps that an ELF declares on its own, such as `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY`, are created fresh at registration, with the initial contents the ELF declares. See `acl_deny_map` in `sdk/examples/simple-acl/`. `vinbero plugin list -v` shows how each map was classified at registration (owned / shared RO / shared RW).

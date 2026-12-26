@@ -19,7 +19,17 @@ group の定義は 3 つの map に分かれます。書き手ごとに map を�
 
 `headend_entry` には `group_id` フィールドが増えています。0 が sentinel で、従来どおりの単一 path エントリとして動きます。非ゼロなら dispatcher が group を解決し、選ばれた path の `headend_entry` を通常の tail call へ流します。path 側のエントリは書き込み時に `group_id` を 0 に強制するので、group が group を参照することはありません。
 
-path が `headend_entry` そのものを値に持つため、path ごとに異なる mode、src_addr、policy_id を持てます。color 付き経路の SR Policy 合成 (`resolve_sr_policy`) も path 単位でそのまま機能します。
+ECMP の各 member は `headend_entry` に mode、src_addr、policy_id と service SID の畳み込みに必要な情報を持ちます。
+経路を受け取った時点で SR Policy がなくてもこの情報を記録し、SID Structure の変更で値が変われば member と fallback 用の entry を書き直します。
+`resolve_sr_policy` は member を選んだ後で、その policy の最後の [C-SID container](usid.md) に service SID が入るかを調べます。
+policy の変更は `sr_policy_map` の 1 件の更新で済みます。
+probe の宛先は引き続き PE のアドレスなので、データと probe で SRH の有無が異なることがあります。
+
+NEXT の container が 1 つだけなら、service SID を畳み込むと外側の宛先が変わります。
+underlay の経路が on-link の場合、[neighbour の管理処理](vrf.md) はその宛先自体を隣接解決する必要があります。
+headend を書くときに policy があれば、畳み込んだ宛先も通知します。
+後から policy が届いたり変わったりすると、30 秒ごとの全件の再同期で新しい宛先を拾います。
+それまでは、新しい on-link の neighbour が必要なパケットが落ちることがあります。
 
 ## 選択ロジック
 
@@ -75,7 +85,7 @@ config の `settings.entries.ecmp_group.capacity` が `ecmp_group_map`、`ecmp_g
 
 plugin の shared map partition では `ecmp_group_map`、`ecmp_path_map`、`ecmp_live_map` の 3 つとも read-only に分類しています。liveness は userspace の prober だけが書く control plane 所有の状態で、plugin に書かせると prober が指示していない reroute を強制できてしまいます。将来 BPF 側 (たとえば TX エラー起点) で liveness bit を落とす実装が入る時点で `ecmp_live_map` を read-write へ再分類します。
 
-ECMP の追加で `headend_entry` と `tailcall_ctx` のサイズが変わったため (SDK v4 での plugin ABI 変更)、SDK v3 以前のヘッダでコンパイルした plugin ELF は、`PluginRegister` の MapReplacements のサイズ検査より前に、共有 map の BTF 検査で拒否されることがあります (古い headend のキー型 `lpm_key_v4` などがここで弾かれます)。plugin は現在のヘッダ (`VINBERO_SDK_VERSION` 7) で再コンパイルしてください。
+ECMP の追加で `headend_entry` と `tailcall_ctx` のサイズが変わったため (SDK v4 での plugin ABI 変更)、SDK v3 以前のヘッダでコンパイルした plugin ELF は、`PluginRegister` の MapReplacements のサイズ検査より前に、共有 map の BTF 検査で拒否されることがあります (古い headend のキー型 `lpm_key_v4` などがここで弾かれます)。plugin は現在のヘッダ (`VINBERO_SDK_VERSION` 8) で再コンパイルしてください。
 
 ## BGP path identity
 

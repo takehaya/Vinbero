@@ -328,7 +328,18 @@ sr_policy_map が書き込みを拒んだとき (満杯のときなど) も、SR
 
 ### 転送時の合成
 
-転送のときに初めて、transport と service SID を合成します。policy_id があれば transport テーブルを引き、その transport segment の並びの末尾に、経路自身の service SID をつなげます。これが実際にパケットへ載せる segment list です (RFC 9252 §8)。
+転送時に policy_id で transport を引き、その末尾に経路の service SID をつなげます (RFC 9252 §8)。
+最後の [C-SID container](usid.md) に service SID が収まる場合は、両者を 1 つの entry に詰めます。
+pin した map に畳み込みの情報がない経路や policy が残っていれば、従来どおり別々の entry を使います。
+旧版に戻すと、旧版は追加の情報を読み飛ばします。
+
+headend は service SID を入れる場所を確保するため、policy の最後の slot に transport SID を置きません。
+vinberod は書き込むたびに、この slot の先頭から 4〜11 byte 目 (0 起点) に新しい通し番号を記録します。
+畳み込むときは、XDP がコピーの前後に同じ policy ID を引き、通し番号が変わっていないことを確かめます。
+通し番号が 0 の旧版の entry では、コピーした transport と詰め方の情報を、同じ ID で引き直した値と照らし合わせます。
+食い違っていれば読み直します。
+4 回とも食い違った場合は、有効な policy を迂回しないよう、そのパケットを破棄します。
+policy 自体が見つからない場合は、従来どおり service SID に直接送ります。
 
 更新後も `vinbero sr-policy list` には元の SID が並びます。
 パケット上では [C-SID の詰め方](usid.md) が変わり、転送列の 1 entry に入る SID が増える場合があります。

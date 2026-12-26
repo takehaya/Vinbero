@@ -46,8 +46,8 @@ func TestXDPProgSRPolicyCompose(t *testing.T) {
 		if err := h.mapOps.CreateHeadendV4("192.0.2.0/24", newEntry(policyID), OwnerRPC); err != nil {
 			t.Fatalf("CreateHeadendV4: %v", err)
 		}
-		// An old writer clears the pad. The same objects must forward
-		// identically after a new writer sets the three fold bytes.
+		// The service has no fold metadata. Only packing information
+		// and the serial may change between these two publications.
 		var before, after BpfSrPolicyValue
 		if err := h.mapOps.UpsertSRPolicy(policyID, transport); err != nil {
 			t.Fatal(err)
@@ -55,8 +55,8 @@ func TestXDPProgSRPolicyCompose(t *testing.T) {
 		if err := h.mapOps.objs.SrPolicyMap.Lookup(uint32(policyID), &before); err != nil {
 			t.Fatal(err)
 		}
-		if before.Pad != [3]byte{} {
-			t.Fatalf("old writer: %v", before.Pad)
+		if before.FoldOff|before.FoldKindCsid|before.FoldBlockLen != 0 {
+			t.Fatalf("old writer: %v", before)
 		}
 		fold := PolicyFold{Offset: 8, KindCSID: 2, BlockLen: 4}
 		if err := h.mapOps.UpsertSRPolicyWithFold(policyID, transport, fold); err != nil {
@@ -65,9 +65,14 @@ func TestXDPProgSRPolicyCompose(t *testing.T) {
 		if err := h.mapOps.objs.SrPolicyMap.Lookup(uint32(policyID), &after); err != nil {
 			t.Fatal(err)
 		}
-		before.Pad = [3]byte{8, 2, 4}
+		// All policy publications share the same sequence.
+		if before.Segs[MaxSegments-1] == after.Segs[MaxSegments-1] {
+			t.Fatal("publication reused the previous serial")
+		}
+		before.Segs[MaxSegments-1] = after.Segs[MaxSegments-1]
+		before.FoldOff, before.FoldKindCsid, before.FoldBlockLen = 8, 2, 4
 		if before != after {
-			t.Fatalf("policy changed beyond pad: %+v vs %+v", before, after)
+			t.Fatalf("unexpected policy change: %+v vs %+v", before, after)
 		}
 
 		pkt, err := buildSimpleIPv4Packet(pktSrc, pktDst)

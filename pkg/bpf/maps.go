@@ -2570,7 +2570,7 @@ func (m *MapOperations) CreateHeadendV4(triggerPrefix string, entry *HeadendEntr
 // CreateHeadendV4In is CreateHeadendV4 for the entry of triggerPrefix in
 // VRF vrfID. The same prefix in two VRFs is two entries with their own owners.
 func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, entry *HeadendEntry, owner OwnerTag) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWrote(m.headendDsts(entry)...)
 	key, err := BuildHeadendV4Key(vrfID, triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
@@ -3004,7 +3004,7 @@ func (m *MapOperations) CreateHeadendV6(triggerPrefix string, entry *HeadendEntr
 // CreateHeadendV6In is CreateHeadendV6 for the entry of triggerPrefix in
 // VRF vrfID. The same prefix in two VRFs is two entries with their own owners.
 func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, entry *HeadendEntry, owner OwnerTag) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWrote(m.headendDsts(entry)...)
 	key, err := BuildHeadendV6Key(vrfID, triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
@@ -3093,18 +3093,23 @@ func (m *MapOperations) ListHeadendV6IDs() (map[HeadendID]*HeadendEntry, error) 
 // holds the C-SID width, with the high bit set for REPLACE.
 type PolicyFold struct {
 	Offset, KindCSID, BlockLen uint8
+	// BlockIndex names the full SID starting the final REPLACE run.
+	BlockIndex uint8
 }
 
 const FoldReplace uint8 = 0x80
 
 // UpsertSRPolicy installs (or atomically replaces) the transport SID list
 // shared by every headend entry whose policy_id == policyID. The XDP
-// headend prepends these SIDs to each route's own service SID. The write
-// is value-atomic, so a policy change never exposes a torn segment list,
-// and it is O(1) regardless of how many routes steer onto the policy.
+// headend prepends these SIDs to each route's own service SID. The update
+// is O(1) regardless of how many routes steer onto the policy.
 func (m *MapOperations) UpsertSRPolicy(policyID uint32, transport []netip.Addr) error {
 	return m.UpsertSRPolicyWithFold(policyID, transport, PolicyFold{})
 }
+
+// Use one sequence across policy IDs because a preallocated element can
+// move between keys. Start a new daemon above recent pinned publications.
+var policySerial = uint64(time.Now().UnixNano())
 
 // UpsertSRPolicyWithFold writes the transport and its fold boundary together.
 // The three reserved bytes are zero on older maps and ignored by older readers.
@@ -3125,7 +3130,15 @@ func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []neti
 	}
 	var val BpfSrPolicyValue
 	val.Len = uint8(len(transport))
-	val.Pad = [3]byte{fold.Offset, fold.KindCSID, fold.BlockLen}
+	val.FoldOff, val.FoldKindCsid, val.FoldBlockLen = fold.Offset, fold.KindCSID, fold.BlockLen
+	if fold.KindCSID&FoldReplace != 0 {
+		// Packed entries have no locator block. Identify its full SID,
+		// reserving zero for policies written without this information.
+		if int(fold.BlockIndex)+1 >= len(transport) {
+			return fmt.Errorf("sr_policy %d: no packed container after REPLACE block index %d", policyID, fold.BlockIndex)
+		}
+		val.FoldBlockLen |= (fold.BlockIndex + 1) << 4
+	}
 	for i, sid := range transport {
 		// Is6 already covers IPv4-mapped IPv6 (Is4In6 implies Is6), so this
 		// single check rejects only genuine IPv4 SIDs, matching the decode
@@ -3135,6 +3148,9 @@ func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []neti
 		}
 		val.Segs[i] = sid.As16()
 	}
+	// The service reserves the last slot. At offset 152 the serial is
+	// naturally aligned for a single XDP load. Old readers stop at Len.
+	binary.NativeEndian.PutUint64(val.Segs[MaxSegments-1][4:12], atomic.AddUint64(&policySerial, 1))
 	if err := m.objs.SrPolicyMap.Put(policyID, &val); err != nil {
 		return fmt.Errorf("put sr_policy_map[%d]: %w", policyID, err)
 	}
@@ -3197,33 +3213,23 @@ func (m *MapOperations) HighestSRPolicyIDInUse() (uint32, error) {
 	return highest, nil
 }
 
-// eachSRPolicyRef calls f with the policy_id of every entry of headend_v4/v6_map
-// (every VRF) and ecmp_path_map, 0 included.
+// eachSRPolicyRef visits the references that can reach the built-in
+// headends, including L2 circuits and peers that opt into folding.
 func (m *MapOperations) eachSRPolicyRef(f func(uint32)) error {
 	var entry HeadendEntry
-	var k4 HeadendV4Key
-	iter := m.objs.HeadendV4Map.Iterate()
-	for iter.Next(&k4, &entry) {
-		f(entry.PolicyId)
+	for _, mp := range []*ebpf.Map{m.objs.HeadendV4Map, m.objs.HeadendV6Map, m.objs.EcmpPathMap} {
+		if err := iterateValues(mp, &entry, func() { f(entry.PolicyId) }); err != nil {
+			return err
+		}
 	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate headend v4 map: %w", err)
-	}
-	var k6 HeadendV6Key
-	iter = m.objs.HeadendV6Map.Iterate()
-	for iter.Next(&k6, &entry) {
-		f(entry.PolicyId)
-	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate headend v6 map: %w", err)
-	}
-	var pk EcmpPathKey
-	iter = m.objs.EcmpPathMap.Iterate()
-	for iter.Next(&pk, &entry) {
-		f(entry.PolicyId)
-	}
-	if err := iter.Err(); err != nil {
-		return fmt.Errorf("iterate ecmp path map: %w", err)
+	for _, mp := range []*ebpf.Map{m.objs.HeadendL2Map, m.objs.BdPeerMap} {
+		if err := iterateValues(mp, &entry, func() {
+			if entry.NumSegments == 1 && entry.FoldSlots != 0 {
+				f(entry.PolicyId)
+			}
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -3244,8 +3250,7 @@ func (m *MapOperations) ListSRPolicyIDs() ([]uint32, error) {
 }
 
 // ReferencedSRPolicyIDs returns every non-zero policy_id a headend entry
-// refers to: the triggers of headend_v4/v6_map of every VRF and the ECMP
-// paths of ecmp_path_map, which the XDP program composes with sr_policy_map.
+// refers to across VRFs, ECMP paths, L2 circuits and BD peers.
 // An sr_policy_map entry none of them names forwards nothing.
 func (m *MapOperations) ReferencedSRPolicyIDs() (map[uint32]struct{}, error) {
 	refs := make(map[uint32]struct{})
@@ -3303,7 +3308,7 @@ type EcmpPath struct {
 // letting them mask freshly installed paths would starve those paths until
 // the prober's next write. The prober re-registers after a group change.
 func (m *MapOperations) PutEcmpGroup(groupID uint32, paths []EcmpPath, owner OwnerTag) error {
-	defer m.encapWrote(ecmpPathDsts(paths)...)
+	defer m.encapWrote(m.ecmpPathDsts(paths)...)
 	if err := validateEcmpGroup(groupID, paths); err != nil {
 		return err
 	}
@@ -3402,7 +3407,7 @@ func (m *MapOperations) trimReplacedEcmpGroup(groupID uint32, n int) error {
 // without touching its siblings or the group info. pathIndex must already
 // be covered by the group's num_paths; use PutEcmpGroup to grow or shrink.
 func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEntry, requester OwnerTag) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWrote(m.headendDsts(entry)...)
 	if groupID == EcmpGroupNone {
 		return fmt.Errorf("ecmp group id 0 is the no-group sentinel")
 	}
@@ -3627,7 +3632,7 @@ func (m *MapOperations) DeleteEcmpLive(groupID uint32) error {
 // single-homing and skips the side-table write. The BD's local ESI and port
 // table are derived from its ACs (see deriveBdLocalEsi).
 func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *HeadendEntry, esi [ESILen]byte) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWrote(m.headendDsts(entry)...)
 	key := buildHeadendL2Key(ifindex, vlanID)
 	touched := []uint16{entry.BdId}
 	defer func() { m.resyncBum(touched...) }() // after the unlock below
@@ -4153,7 +4158,7 @@ func (m *MapOperations) CreateBdPeer(bdID, index uint16, entry *HeadendEntry, es
 }
 
 func (m *MapOperations) createBdPeerLocked(bdID, index uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWrote(m.headendDsts(entry)...)
 	// Snapshot whatever the slot holds before touching it: a create is
 	// also the refresh path for an already-installed peer, and a partial
 	// failure must put the PREVIOUS state back, not roll forward to an

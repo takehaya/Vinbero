@@ -11,6 +11,7 @@
 #define HEADEND_L2_BODY(fn_name)                                              \
     struct tailcall_ctx *tctx = tailcall_ctx_read_headend();                  \
     if (!tctx) TAILCALL_RETURN(ctx, XDP_DROP);                                \
+    resolve_sr_policy(&tctx->headend, true);                                  \
     void *data = (void *)(long)ctx->data;                                     \
     void *data_end = (void *)(long)ctx->data_end;                             \
     __u16 l2_frame_len = (__u16)(data_end - data);                            \

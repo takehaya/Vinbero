@@ -16,44 +16,143 @@
 #include <linux/ip.h>
 #include "core/srv6_fib.h"
 
-// resolve_sr_policy applies color-based SR Policy steering (RFC 9252 §8).
-// When entry->policy_id is set and sr_policy_map has a transport list for
-// it, it rewrites *entry in place into the effective entry whose segment
-// list is <transport SIDs> ++ <entry's service SID(s)>. Otherwise (no
-// steering, lookup miss = withdrawn policy, or composed list too long) it
-// leaves entry unchanged so the route encaps to its bare service SID -- the
-// fallback path. The transport is shared per policy in the map, so a policy
-// change is one map write and never rewrites this route's entry.
-//
-// entry is the per-CPU tail-call context's copy (&tctx->headend), which the
-// dispatcher writes for every packet and nothing reads after this program,
-// so composing there needs no copy on the stack. A 208-byte copy there made
-// the deepest call chain of the H.Encaps programs 480 bytes, and kernels
-// before 6.1.191 and 6.6.14 count a variable-offset read of that copy below
-// its real offset (by the fixed part of the pointer alone), which pushed the
-// chain past the verifier's 512-byte limit.
-static __always_inline void resolve_sr_policy(struct headend_entry *entry)
+// Mask the first bytes of a network-order 64-bit word.
+static __always_inline __u64 fold_prefix_mask(__u64 len, int from)
 {
-    if (entry->policy_id == 0)
-        return;
-    // A malformed service SID list (num_segments out of range) must not be
-    // composed: with num_segments==0 the transport alone would form a valid
-    // composed entry whose service SID is missing, and that bypasses the
-    // caller's num_segments check. Leave the entry unchanged so
-    // do_h_encaps_* validates the original count and DROPs it.
-    if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
-        return;
-    __u32 pid = entry->policy_id;
-    struct sr_policy_value *pol = bpf_map_lookup_elem(&sr_policy_map, &pid);
-    if (!pol)
-        return; // policy absent/withdrawn -> bare service SID
-    __u8 tlen = pol->len;
-    if (tlen < 1 || tlen > MAX_SEGMENTS)
-        return;
-    __u16 total = (__u16)tlen + (__u16)entry->num_segments;
-    if (total < 1 || total > MAX_SEGMENTS)
-        return; // composed list would overflow the SRH -> fall back
+    if (len <= from)
+        return 0;
+    if (len >= from + 8)
+        return ~0ULL;
+    return bpf_cpu_to_be64(~0ULL << ((from + 8 - len) * 8));
+}
 
+// A stale boundary can leave a zero gap even when all the destination
+// bytes are free. The packer never leaves an empty slot between hops.
+static __always_inline bool fold_adjacent(const __u8 *last, __u64 off,
+                                         __u64 width, bool replace)
+{
+    if (replace && off == IPV6_ADDR_LEN)
+        return true; // the entire terminator is free
+    __u64 prev = replace ? off : off - width;
+    if (prev > IPV6_ADDR_LEN - 2)
+        return false;
+    if (last[prev] || last[prev + 1])
+        return true;
+    return width == 4 && prev <= IPV6_ADDR_LEN - 4 &&
+           (last[prev + 2] || last[prev + 3]);
+}
+
+// The dispatcher has already selected the ECMP member. Both the
+// transport and the service now live in this packet's private copy,
+// including the full SID that supplies a REPLACE sequence's block.
+// Never check for space in the hash and then copy from it again: a
+// preallocated element can be recycled while we hold its address.
+// A global subprogram lets the verifier check the fold just once across
+// the VLAN branches and the different lengths of the unrolled copy.
+__noinline int fold_service_sid(struct headend_entry *entry, __u64 idx,
+                                __u64 off, __u64 kind, __u64 block_info)
+{
+    if (!entry || idx >= MAX_SEGMENTS - 1 || !off || off > IPV6_ADDR_LEN ||
+        entry->fold_csid_len != kind)
+        return 0;
+    __u64 width = kind & 0x7f;
+    __u64 block = block_info & 15;
+    __u64 slots = entry->fold_slots & 15;
+    if ((width != 2 && width != 4) || !block || block != entry->fold_slots >> 4 || !slots)
+        return 0;
+
+    __u8 *service = entry->segments[idx + 1];
+    __u8 *last = entry->segments[idx];
+    __u8 *base = last;
+    __u64 size = slots * width;
+    bool replace = kind & 0x80;
+    if (replace) {
+        __u64 start = (block_info >> 4) - 1;
+        if (start >= MAX_SEGMENTS - 1 || start >= idx || slots != 1 || off < width || off % width)
+            return 0;
+        base = entry->segments[start];
+    } else if (off < block + width || off + size > IPV6_ADDR_LEN ||
+               (off - block) % width) {
+        return 0;
+    }
+    if (!fold_adjacent(last, off, width, replace))
+        return 0;
+    #pragma unroll
+    for (int i = 0; i < IPV6_ADDR_LEN; i += 8) {
+        __u64 a, b, value;
+        __builtin_memcpy(&a, base + i, 8);
+        __builtin_memcpy(&b, service + i, 8);
+        __builtin_memcpy(&value, last + i, 8);
+        if ((a ^ b) & fold_prefix_mask(block, i))
+            return 0;
+        __u64 prefix = fold_prefix_mask(off, i);
+        if (value & (replace ? prefix : ~prefix))
+            return 0;
+    }
+
+    // REPLACE fills from K-1 down (off=16 for an empty terminator).
+    // NEXT appends the entire suffix including any advertised argument.
+    __u64 dst = replace ? off - width : off;
+    if (block + size > IPV6_ADDR_LEN || dst + size > IPV6_ADDR_LEN)
+        return 0;
+    // The bounds above keep both offsets inside the address. Mask the
+    // indexes too so 6.1 can see the bound after variable arithmetic.
+    #pragma unroll
+    for (int i = 0; i < IPV6_ADDR_LEN; i += 2) {
+        if (i < size) {
+            last[(dst + i) & 15] = service[(block + i) & 15];
+            last[(dst + i + 1) & 15] = service[(block + i + 1) & 15];
+        }
+    }
+    return 1;
+}
+
+// The last slot is outside the transport list. Its serial is aligned
+// at map offset 152. Read it once, even though the struct is packed.
+static __always_inline __u64 policy_serial(const struct sr_policy_value *pol)
+{
+    return *(const volatile __u64 *)&pol->segs[MAX_SEGMENTS - 1][4];
+}
+
+// Older pinned policies have no serial.
+// A replacement can keep the descriptor and change both halves of a
+// container. Check all copied transport bytes against the new lookup.
+__noinline int transport_matches(const struct headend_entry *entry,
+                                 const struct sr_policy_value *pol, __u64 n)
+{
+    if (!entry || !pol)
+        return 0;
+    #pragma unroll
+    for (int i = 0; i < MAX_SEGMENTS - 1; i++) {
+        if (i >= n)
+            break;
+        __u64 a[2], b[2];
+        __builtin_memcpy(a, entry->segments[i], IPV6_ADDR_LEN);
+        __builtin_memcpy(b, pol->segs[i], IPV6_ADDR_LEN);
+        if (a[0] != b[0] || a[1] != b[1])
+            return 0;
+    }
+    return 1;
+}
+
+static __always_inline bool policy_matches(const struct headend_entry *entry,
+                                           const struct sr_policy_value *pol,
+                                           __u64 serial, __u8 n, __u8 off,
+                                           __u8 kind, __u8 block)
+{
+    if (!pol || policy_serial(pol) != serial)
+        return false;
+    if (serial)
+        return true;
+    return pol->len == n && pol->fold_off == off &&
+           pol->fold_kind_csid == kind && pol->fold_block_len == block &&
+           transport_matches(entry, pol, n);
+}
+
+static __always_inline void prepend_transport(struct headend_entry *entry,
+                                               const struct sr_policy_value *pol,
+                                               __u8 tlen, __u16 total)
+{
     // Move the service SIDs up by tlen, highest index first, so each source
     // is read before a lower destination overwrites it; then write the
     // transport below them. Destination index k is constant per unrolled
@@ -72,8 +171,101 @@ static __always_inline void resolve_sr_policy(struct headend_entry *entry)
         if (k < tlen)
             __builtin_memcpy(entry->segments[k], pol->segs[k], IPV6_ADDR_LEN);
     }
+}
+
+// compose_sr_policy applies color-based SR Policy steering (RFC 9252 §8).
+// When entry->policy_id is set and sr_policy_map has a transport list for
+// it, it rewrites *entry in place into the effective entry whose segment
+// list is the transport followed by the service, sharing a final container
+// when possible. With no steering, a missing policy or too many segments it
+// leaves entry unchanged so the route encaps to its bare service SID -- the
+// fallback path. The transport is shared per policy in the map, so a policy
+// change is one map write and never rewrites this route's entry.
+//
+// entry is the per-CPU tail-call context's copy (&tctx->headend), which the
+// dispatcher writes for every packet and nothing reads after this program,
+// so composing there needs no full copy on the stack. A 208-byte copy made
+// the deepest call chain of the H.Encaps programs 480 bytes, and kernels
+// before 6.1.191 and 6.6.14 count a variable-offset read of that copy below
+// its real offset (by the fixed part of the pointer alone), which pushed the
+// chain past the verifier's 512-byte limit.
+// This global subprogram verifies once across all three VLAN offsets.
+// Return a scalar (1 for composition) as required by the 6.1 verifier.
+__noinline int compose_sr_policy(struct headend_entry *entry, bool l2)
+{
+    if (!entry || !entry->policy_id || (l2 && (entry->num_segments != 1 || !entry->fold_slots)))
+        return 0;
+    // A malformed service SID list (num_segments out of range) must not be
+    // composed: with num_segments==0 the transport alone would form a valid
+    // composed entry whose service SID is missing, and that bypasses the
+    // caller's num_segments check. Leave the entry unchanged so
+    // do_h_encaps_* validates the original count and DROPs it.
+    if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
+        return 0;
+    __u32 pid = entry->policy_id;
+    struct sr_policy_value *pol = bpf_map_lookup_elem(&sr_policy_map, &pid);
+    if (!pol)
+        return 0; // policy absent/withdrawn -> bare service SID
+    bool can_fold = entry->num_segments == 1 && entry->fold_slots;
+    __u64 serial = 0;
+    if (can_fold) {
+        // A recycled pointer may already show a publication still being
+        // written. Obtain the copy source by ID after reading its serial,
+        // then check for the same publication again after the copy.
+        serial = policy_serial(pol);
+        if (serial) {
+            pol = bpf_map_lookup_elem(&sr_policy_map, &pid);
+            if (!pol || policy_serial(pol) != serial)
+                return -1;
+        }
+    }
+    __u8 tlen = pol->len;
+    if (tlen < 1 || tlen > MAX_SEGMENTS)
+        return 0;
+    __u16 total = (__u16)tlen + (__u16)entry->num_segments;
+    if (total > MAX_SEGMENTS)
+        return 0; // composed list would overflow the SRH -> fall back
+
+    __u8 saved[IPV6_ADDR_LEN];
+    if (can_fold || l2)
+        __builtin_memcpy(saved, entry->segments[0], IPV6_ADDR_LEN);
+    __u8 off = pol->fold_off, kind = pol->fold_kind_csid, block = pol->fold_block_len;
+    prepend_transport(entry, pol, tlen, total);
+    // An unlinked element can already belong to a different policy.
+    // Look up the ID again after the copy and retry on disagreement.
+    if (can_fold) {
+        const struct sr_policy_value *check = bpf_map_lookup_elem(&sr_policy_map, &pid);
+        if (!policy_matches(entry, check, serial, tlen, off, kind, block)) {
+            __builtin_memcpy(entry->segments[0], saved, IPV6_ADDR_LEN);
+            return -1;
+        }
+    }
+    if (can_fold && fold_service_sid(entry, tlen - 1, off, kind, block)) {
+        total = tlen;
+    } else if (l2) {
+        // L2 previously ignored policy_id. Keep the original single
+        // service SID unless the circuit opted into a successful fold.
+        __builtin_memcpy(entry->segments[0], saved, IPV6_ADDR_LEN);
+        return 0;
+    }
     entry->num_segments = (__u8)total;
     entry->policy_id = 0; // composed entry is terminal; never re-resolve
+    return 1;
+}
+
+// A lookup miss still takes the bare service path. Repeatedly seeing
+// inconsistent copies is different: never bypass a live policy. Leave
+// an invalid count so all six wrappers drop before changing the packet.
+static __always_inline void resolve_sr_policy(struct headend_entry *entry, bool l2)
+{
+    if (!entry->policy_id)
+        return;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        if (compose_sr_policy(entry, l2) >= 0)
+            return;
+    }
+    entry->num_segments = 0;
 }
 
 // Unified H.Encaps / H.Encaps.Red core implementation (RFC 8986 Section 5.1)
@@ -235,7 +427,7 @@ static __always_inline int do_h_encaps_v4(
     struct xdp_md *ctx, struct ethhdr *eth, struct iphdr *iph,
     struct headend_entry *entry, __u32 vrf_id, __u16 l3_offset)
 {
-    resolve_sr_policy(entry);
+    resolve_sr_policy(entry, false);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
@@ -250,7 +442,7 @@ static __always_inline int do_h_encaps_v6(
     struct xdp_md *ctx, struct ethhdr *eth, struct ipv6hdr *inner_ip6h,
     struct headend_entry *entry, __u32 vrf_id, __u16 l3_offset)
 {
-    resolve_sr_policy(entry);
+    resolve_sr_policy(entry, false);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
@@ -265,7 +457,7 @@ static __always_inline int do_h_encaps_red_v4(
     struct xdp_md *ctx, struct ethhdr *eth, struct iphdr *iph,
     struct headend_entry *entry, __u32 vrf_id, __u16 l3_offset)
 {
-    resolve_sr_policy(entry);
+    resolve_sr_policy(entry, false);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
@@ -280,7 +472,7 @@ static __always_inline int do_h_encaps_red_v6(
     struct xdp_md *ctx, struct ethhdr *eth, struct ipv6hdr *inner_ip6h,
     struct headend_entry *entry, __u32 vrf_id, __u16 l3_offset)
 {
-    resolve_sr_policy(entry);
+    resolve_sr_policy(entry, false);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 

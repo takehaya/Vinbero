@@ -19,7 +19,17 @@ A group is defined across three maps. Giving each writer its own map makes each 
 
 `headend_entry` has gained a `group_id` field. 0 is the sentinel, and such an entry works as a single-path entry, as before. If it is non-zero, the dispatcher resolves the group and sends the `headend_entry` of the chosen path into the usual tail call. Entries on the path side have `group_id` forced to 0 when written, so a group never refers to another group.
 
-Since a path holds a full `headend_entry` as its value, each path can have its own mode, src_addr and policy_id. SR Policy composition for colored routes (`resolve_sr_policy`) also works per path, unchanged.
+Each ECMP member carries its own mode, src_addr, policy_id and service SID folding information in `headend_entry`.
+The applier records this information even before the policy arrives and rewrites the member and fallback entry when a change in SID Structure changes the values.
+After member selection, `resolve_sr_policy` checks whether the service SID fits in that policy's last [C-SID container](usid.md).
+A policy change takes one update to `sr_policy_map`.
+Probes still target the PE address, so a probe can carry an SRH even when the data packet has none.
+
+A service folded into the only NEXT container changes the outer destination.
+For an on-link underlay route, the [neighbour keeper](vrf.md) needs the neighbour for that exact address.
+A headend write supplies the combined address if the policy is present.
+If the policy arrives or changes later, the keeper discovers the new address at its next full resync (every 30 seconds).
+Until then, traffic that needs a new on-link neighbour may be dropped.
 
 ## Selection logic
 
@@ -75,7 +85,7 @@ The owner tag uses the same mechanism as the other headend maps and is recorded 
 
 In the plugin shared map partition, all three of `ecmp_group_map`, `ecmp_path_map` and `ecmp_live_map` are classified as read-only. Liveness is control-plane-owned state that only the userspace prober writes; letting plugins write it would let them force reroutes the prober never asked for. If an implementation that clears liveness bits on the BPF side (for example, triggered by TX errors) is added in the future, `ecmp_live_map` will be reclassified as read-write at that point.
 
-Adding ECMP changed the sizes of `headend_entry` and `tailcall_ctx` (plugin ABI break in SDK v4). A plugin ELF built against SDK v3 or older headers can fail the shared-map BTF check in `PluginRegister` before the MapReplacements value-size check (an old headend key type such as `lpm_key_v4` is rejected there); recompile plugins against the current headers (`VINBERO_SDK_VERSION` 7).
+Adding ECMP changed the sizes of `headend_entry` and `tailcall_ctx` (plugin ABI break in SDK v4). A plugin ELF built against SDK v3 or older headers can fail the shared-map BTF check in `PluginRegister` before the MapReplacements value-size check (an old headend key type such as `lpm_key_v4` is rejected there); recompile plugins against the current headers (`VINBERO_SDK_VERSION` 8).
 
 ## BGP path identity
 
