@@ -274,6 +274,13 @@ static __always_inline int process_srv6_decap_nosrh(
     if (sid_entry_is_held(entry))
         return XDP_DROP;
 
+    // A classic binding SID with a non-tunnel payload must still reach
+    // the headend lookup. A tail call returning PASS would bypass it.
+    if (entry->action == SRV6_LOCAL_ACTION_END_B6_ENCAPS &&
+        !(entry->flavor & B6_CSID_FLAG) &&
+        nh != IPPROTO_IPIP && nh != IPPROTO_IPV6 && nh != IPPROTO_ETHERNET)
+        return XDP_PASS;
+
     if (!nosrh_dispatchable(entry->action, nh) && !nosrh_gtp6_d_bound(ctx, entry, ip6h))
         return XDP_PASS;
 
@@ -312,7 +319,7 @@ static __always_inline int process_srv6_localsid(
     // SID removed from it.
     if (sid_entry_is_held(entry))
         return XDP_DROP;
-    if (endpoint_pop_spent_srh(ctx, l3_offset, entry->action) != 0)
+    if (endpoint_pop_spent_srh(ctx, l3_offset, entry) != 0)
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_LOCALSID, 0, entry->action) == 0)

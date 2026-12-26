@@ -203,7 +203,7 @@ static __always_inline enum usid_loop_result usid_relookup_and_dispatch(
     // A spent SRH an inserted policy left in front of the one next serves
     // (endpoint_pop_spent_srh). da is stale after a pop and not read again.
     if (dispatch_type == DISPATCH_LOCALSID &&
-        endpoint_pop_spent_srh(ctx, l3_offset, next->action) != 0) {
+        endpoint_pop_spent_srh(ctx, l3_offset, next) != 0) {
         STATS_INC(STATS_SRH_INVALID_DROP, ctx->data_end - ctx->data);
         return USID_LOOP_DROP;
     }

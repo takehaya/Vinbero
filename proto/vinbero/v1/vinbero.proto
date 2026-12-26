@@ -39,6 +39,8 @@ service SidFunctionService {
 //   - End.DT2/DT2M: bd_id + bridge_name (L2 FDB lookup + bridge flood on miss)
 //   - End.DX2: oif (required; direct L2 output to specific interface)
 //   - End.DX2V: table_id (VLAN cross-connect table scope)
+//   - END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE: End.B6.Encaps policy plus
+//     usid_block_len and csid_len as for uA or END_REPLACE respectively.
 //   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding; End.B6 takes
 //     1 to 9 segments and H_INSERT or H_INSERT_RED, End.B6.Encaps 1 to 10 segments and
 //     H_ENCAPS or H_ENCAPS_RED; UNSPECIFIED runs H_INSERT or H_ENCAPS; End.B6.Encaps
@@ -86,14 +88,14 @@ message SidFunction {
 
   // Allocate the SID from a registered locator pool. When
   // locator_ref.function is omitted on a function-allocating action
-  // (classic/plugin actions, uA, End.XLBS, and the REPLACE behaviors), each
+  // (classic/plugin actions, uA, uB6, End.XLBS, and the REPLACE behaviors), each
   // SidFunctionCreate allocates a fresh function; a retry can install another
   // SID, but End.AS, End.AD and End.AM reject a different SID on the same
   // live return circuit. uN, uT and End.LBS carry no function and always
   // upsert the locator prefix itself.
   //
   // With locator_ref the locator determines usid_block_len and csid_len. To
-  // retry explicitly, pin locator_ref.function on uA, End.XLBS and the
+  // retry explicitly, pin locator_ref.function on uA, uB6, End.XLBS and the
   // REPLACE behaviors; or clear locator_ref, repeat the returned
   // trigger_prefix and, for a uSID or REPLACE action, the resolved lengths.
   // An explicit NEXT-C-SID defaults to block 32 / C-SID 16; an explicit
@@ -107,7 +109,7 @@ message SidFunction {
   //     function;
   //   - uN / uT / End.LBS (USID locator required; locator_ref.function
   //     rejected): the locator's /(block_len + node_len) prefix;
-  //   - uA / End.XLBS (USID locator) and the REPLACE behaviors
+  //   - uA / End.XLBS / END_B6_ENCAPS_NEXT (USID locator) and the REPLACE behaviors
   //     (REPLACE_CSID locator, or USID locator with node_len +
   //     function_len == 32): mint a function C-SID and materialize
   //     /(block_len + node_len + function_len), claiming the C-SID.
@@ -148,15 +150,16 @@ message SidFunction {
   // length in bits, 32 (default) or 48; supported layouts with csid_len are
   // F3216 (32/16), F4816 (48/16), and F3232 (32/32). trigger_prefix covers
   // block + node for uN / uT / END_LBS and block + node + function for
-  // uA / END_XLBS. For REPLACE-C-SID (END_REPLACE / END_X_REPLACE /
+  // uA / END_XLBS / END_B6_ENCAPS_NEXT. For REPLACE-C-SID (END_B6_ENCAPS_REPLACE,
+  // END_REPLACE / END_X_REPLACE /
   // END_T_REPLACE, END_LBS_REPLACE / END_XLBS_REPLACE): the locator block
   // length in bits, required unless derived from locator_ref, byte-aligned,
   // with block + csid_len <= 120.
   optional uint32 usid_block_len = 29;
 
   // C-SID length in bits (RFC 9800). For NEXT-C-SID (uN / uA / uT,
-  // END_LBS / END_XLBS): 16 (default) or 32 (with usid_block_len 32). For
-  // REPLACE-C-SID (END_REPLACE / END_X_REPLACE / END_T_REPLACE,
+  // END_LBS / END_XLBS, END_B6_ENCAPS_NEXT): 16 (default) or 32 (with usid_block_len 32). For
+  // REPLACE-C-SID (END_B6_ENCAPS_REPLACE, END_REPLACE / END_X_REPLACE / END_T_REPLACE,
   // END_LBS_REPLACE / END_XLBS_REPLACE, Sec.4.2): 32 (default) or 16;
   // trigger_prefix covers block + csid_len.
   optional uint32 csid_len = 30;

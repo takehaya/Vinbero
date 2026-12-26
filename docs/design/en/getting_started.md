@@ -66,7 +66,7 @@ Main commands:
 
 | Command | Purpose |
 |---|---|
-| `sid` (`sid-function`) | Manage SRv6 endpoint functions (End / End.DT4 / End.DT2 / ...) |
+| `sid` (`sid-function`) | Manage SRv6 endpoint functions (End / End.DT4 / End.DT2 / [END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE](usid.md) / ...) |
 | `hv4` / `hv6` (`headend-v4/-v6`) | Manage headends (encap) triggered by IPv4/IPv6 |
 | `hl2` (`headend-l2`) | Manage the headend for L2 frames (H.Encaps.L2) |
 | `peer` (`bd-peer`) | Manage the remote PEs of a Bridge Domain (BUM flood targets) |

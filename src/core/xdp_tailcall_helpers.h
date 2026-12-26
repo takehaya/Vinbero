@@ -52,13 +52,15 @@ static __always_inline int tailcall_ctx_write_sid(
 
 // Whether a packet without an SRH (DISPATCH_NOSRH) whose IPv6 Next Header
 // is nh runs the behavior `action`. NEXT-C-SID and REPLACE-CSID process any
-// upper-layer protocol without an SRH (RFC 9800 Sec.4.1); every other
+// upper-layer protocol without an SRH. Slot 11 checks for NEXT in its
+// aux (the front door excludes classic B6 for non-tunnels). Every other
 // behavior only a tunnel payload, which the behavior decapsulates or drops.
 // A packet this refuses carries the SID's upper-layer header and is not the
 // SID's to process.
 static __always_inline int nosrh_dispatchable(__u8 action, __u8 nh)
 {
-    return action == SRV6_LOCAL_ACTION_END_UN ||
+    return action == SRV6_LOCAL_ACTION_END_B6_ENCAPS ||
+           action == SRV6_LOCAL_ACTION_END_UN ||
            action == SRV6_LOCAL_ACTION_END_UA ||
            action == SRV6_LOCAL_ACTION_END_UT ||
            action == SRV6_LOCAL_ACTION_END_REPLACE ||

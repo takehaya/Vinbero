@@ -477,7 +477,7 @@ func (s *SidFunctionServer) unbindSupersededCircuit(sidFunc *v1.SidFunction, ent
 
 func isReplaceLocatorAction(action v1.Srv6LocalAction) bool {
 	switch action {
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
+	case b6Replace, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS_REPLACE,
@@ -513,7 +513,7 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 ) (func(), error) {
 	noop := func() {}
 	name := sidFunc.GetLocatorRef().GetName()
-	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA ||
+	if action == b6Next || action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA ||
 		action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS {
 		if err := applyUsidLocatorShape(sidFunc, loc, name); err != nil {
 			return noop, err
@@ -719,7 +719,7 @@ func (s *SidFunctionServer) resolveLocatorRefFor(sidFunc *v1.SidFunction, id sid
 		sidFunc.TriggerPrefix = loc.Prefix.String()
 		return noop, nil
 
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
+	case b6Next, b6Replace, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
@@ -1274,28 +1274,33 @@ func remapLbsSidFunction(sidFunc *v1.SidFunction) (*v1.SidFunction, string, erro
 
 func validateSidActionFields(sidFunc *v1.SidFunction) error {
 	action := v1.Srv6LocalAction(sidFunc.Action)
+	if isB6CSID(action) {
+		if err := validateB6CSIDFields(sidFunc); err != nil {
+			return err
+		}
+	}
 	if sidFunc.UsidBlockLen != nil {
 		switch action {
-		case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
+		case b6Next, b6Replace, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
 		default:
-			return fmt.Errorf("usid_block_len is only valid for END_UN / END_UA / END_UT / END_REPLACE / END_X_REPLACE / END_T_REPLACE")
+			return fmt.Errorf("usid_block_len is only valid for END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE / END_UN / END_UA / END_UT / END_REPLACE / END_X_REPLACE / END_T_REPLACE")
 		}
 	}
 	if sidFunc.CsidLen != nil {
 		switch action {
-		case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
+		case b6Next, b6Replace, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
 		default:
-			return fmt.Errorf("csid_len is only valid for END_UN / END_UA / END_UT / END_LBS / END_XLBS / END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_LBS_REPLACE / END_XLBS_REPLACE")
+			return fmt.Errorf("csid_len is only valid for END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE / END_UN / END_UA / END_UT / END_LBS / END_XLBS / END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_LBS_REPLACE / END_XLBS_REPLACE")
 		}
 	}
 	switch sidFunc.Flavor {
@@ -1338,7 +1343,7 @@ func validateSidActionFields(sidFunc *v1.SidFunction) error {
 // anything at or past EndpointProgMax that is not a mapped alias. A plugin
 // slot is accepted before its plugin is registered, as it was.
 func validateSidAction(action v1.Srv6LocalAction) error {
-	if isPluginAction(action) || action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE ||
+	if isPluginAction(action) || isB6CSID(action) || action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE ||
 		bpf.HasEndpointBuiltinProgram(uint32(action)) {
 		return nil
 	}
@@ -1387,7 +1392,7 @@ func validateUsidTriggerPrefix(action v1.Srv6LocalAction, triggerPrefix string, 
 	if !p.Addr().Is6() || p.Addr().Is4In6() {
 		return fmt.Errorf("trigger_prefix must be an IPv6 prefix, got %q", triggerPrefix)
 	}
-	isUA := action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA
+	isUA := action == b6Next || action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA
 	if err := checkUsidPrefixBits(isUA, p.Bits(), format); err != nil {
 		return err
 	}
@@ -1398,7 +1403,7 @@ func validateUsidTriggerPrefix(action v1.Srv6LocalAction, triggerPrefix string, 
 		return fmt.Errorf("uSID node CSID must be non-zero (0 is the container terminator)")
 	}
 	if isUA && bytesAllZero(p16[blockBytes+csidBytes:blockBytes+2*csidBytes]) {
-		return fmt.Errorf("uA function CSID must be non-zero (0 is the container terminator)")
+		return fmt.Errorf("function CSID must be non-zero (0 is the container terminator)")
 	}
 	return nil
 }
@@ -1407,7 +1412,7 @@ func checkUsidPrefixBits(isUA bool, gotBits int, format locator.CSIDFormat) erro
 	if isUA {
 		wantBits := int(format.FunctionPrefixBits())
 		if gotBits != wantBits {
-			return fmt.Errorf("uA trigger_prefix must be /%d (block + node + function), got /%d", wantBits, gotBits)
+			return fmt.Errorf("trigger_prefix must be /%d (block + node + function), got /%d", wantBits, gotBits)
 		}
 		return nil
 	}
@@ -1684,6 +1689,8 @@ func (s *SidFunctionServer) buildActionAux(
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS:
 		return s.buildB6Aux(sidFunc)
+	case b6Next, b6Replace:
+		return s.buildB6CSIDAux(sidFunc, entry)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM:
@@ -2414,6 +2421,7 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 		sf.DstAddr = bpf.FormatIPv6(dstAddr)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS:
+		reportB6CSID(sf, aux)
 		policy := bpf.SidAuxB6PolicyData(aux)
 		sf.Segments = bpf.FormatSegments(policy.Segments, policy.NumSegments)
 		sf.HeadendMode = v1.Srv6HeadendBehavior(policy.Mode)

@@ -66,7 +66,7 @@ export VINBERO_SERVER=http://localhost:8080
 
 | コマンド | 役割 |
 |---|---|
-| `sid` (`sid-function`) | SRv6 endpoint function 管理 (End / End.DT4 / End.DT2 / ...) |
+| `sid` (`sid-function`) | SRv6 endpoint function 管理 (End / End.DT4 / End.DT2 / [END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE](usid.md) / ...) |
 | `hv4` / `hv6` (`headend-v4/-v6`) | IPv4/IPv6 trigger の Headend (encap) 管理 |
 | `hl2` (`headend-l2`) | L2 フレームの Headend (H.Encaps.L2) 管理 |
 | `peer` (`bd-peer`) | Bridge Domain のリモート PE (BUM flood 先) 管理 |

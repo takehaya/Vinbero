@@ -161,7 +161,7 @@ type sidKeyIndex struct {
 func (idx *sidKeyIndex) put(key *LpmKeyV6, entry SidFunctionEntry) {
 	p := sidKeyPrefix(key)
 	before := idx.count(p.Addr())
-	idx.Insert(p, indexedSID{key: *key, held: entry == heldSidEntry, csid: SidActionClaimsCSID(entry.Action)})
+	idx.Insert(p, indexedSID{key: *key, held: entry == heldSidEntry, csid: entry.claimsCSID()})
 	idx.updateCounts(p.Addr(), before)
 }
 

@@ -216,7 +216,48 @@ int tailcall_endpoint_end_x(struct xdp_md *ctx)
     TAILCALL_RETURN(ctx,action);
 }
 DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6, process_end_b6_insert)
-DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6_encaps, process_end_b6_encaps)
+SEC("xdp")
+int tailcall_endpoint_end_b6_encaps(struct xdp_md *ctx)
+{
+    struct tailcall_ctx *tctx = tailcall_ctx_read_endpoint();
+    if (!tctx) TAILCALL_RETURN(ctx, XDP_DROP);
+    TAILCALL_BOUND_L3OFF(tctx, l3_off);
+    TAILCALL_BUILTIN_AUX_LOOKUP(tctx, aux);
+    struct ethhdr *eth;
+    struct ipv6hdr *ip6h;
+    struct ipv6_sr_hdr *srh;
+    int action;
+    if (tctx->dispatch_type == DISPATCH_NOSRH) {
+        if (!(tctx->sid_entry.flavor & B6_CSID_FLAG))
+            TAILCALL_RETURN(ctx, XDP_PASS);
+        if (!aux)
+            TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP));
+        // Without an SRH REPLACE ignores the index (RFC 9800 Sec.4.2).
+        if (aux->b6_csid.kind == B6_REPLACE)
+            TAILCALL_RETURN(ctx, XDP_PASS);
+        if (aux->b6_csid.kind != B6_NEXT)
+            TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_USID_DROP));
+        ip6h = (void *)(long)ctx->data + l3_off;
+        if ((void *)(ip6h + 1) > (void *)(long)ctx->data_end)
+            TAILCALL_RETURN(ctx, XDP_DROP);
+        action = b6_next(ctx, ip6h, aux);
+        if (action == B6_USE_SRH) {
+            usid_count_end(ctx, tctx);
+            TAILCALL_RETURN(ctx, XDP_PASS);
+        }
+    } else {
+        TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);
+        if (!aux)
+            TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP));
+        action = b6_advance(ctx, ip6h, srh, aux, tctx);
+    }
+    if (action != B6_ADVANCED)
+        TAILCALL_RETURN(ctx, action);
+    action = CALL_WITH_CONST_L3(l3_off, end_b6_encaps_core, ctx, &aux->b6_policy);
+    if (action == ENCAP_BUILT)
+        action = endpoint_run_built_local(ctx, ETH_HLEN);
+    TAILCALL_RETURN(ctx, action);
+}
 
 // ========== Pattern B: localsid + aux + SRH/no-SRH dual-path ==========
 //
