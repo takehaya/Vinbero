@@ -154,7 +154,8 @@ func (s *BgpPeerServer) SeedPendingBootState(peers, groups, dynamicNeighbors, he
 // pending policy assignment of it, once no such assignment is left: a peer
 // there takes the admin state of its record, and an address without one is
 // admitted by the dynamic neighbor ranges again (deleting it drops the
-// exclusion and nothing else).
+// exclusion and nothing else). The address of a pending peer stays closed
+// by the pending peer.
 func (s *BgpPeerServer) ReleaseHeldPeer(ctx context.Context, addr string) error {
 	s.peerMu.Lock()
 	defer s.peerMu.Unlock()
@@ -162,11 +163,14 @@ func (s *BgpPeerServer) ReleaseHeldPeer(ctx context.Context, addr string) error 
 		return nil
 	}
 	delete(s.heldPeers, addr)
+	if _, pending := s.pendingPeers[addr]; pending {
+		return nil
+	}
 	p, ok := s.runtimePeers[addr]
 	if !ok {
 		p, ok = s.configPeers[addr]
 	}
-	if _, pending := s.pendingPeers[addr]; ok && !pending {
+	if ok {
 		if p.AdminDown {
 			return nil
 		}

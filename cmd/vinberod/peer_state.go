@@ -143,13 +143,18 @@ func prepareBootBGPPeers(
 		runtimeKeychains:        rtKCs,
 		allKeychains:            append(append([]auth.TcpAoKeychainSpec(nil), cfgKCs...), rtKCs...),
 	}
-	installed := policies.installedPolicyNames()
-	plan.pendRuntimeRecords(installed, lg)
-	if policies != nil {
-		plan.heldPeers = policies.heldPeers
+	var installed map[string]struct{}
+	if len(rtPGs)+len(rtPeers)+len(rtDNs) > 0 || policies != nil && len(policies.pendingPolicies) > 0 {
+		installed = policies.installedPolicyNames()
 	}
-	if err := checkConfigPeerGroupPolicies(cfgPGs, installed); err != nil {
-		return nil, err
+	plan.pendRuntimeRecords(installed, lg)
+	if policies != nil && len(policies.heldPeers) > 0 {
+		plan.holdPeers(policies.heldPeers)
+	}
+	if policies != nil && len(policies.pendingPolicies) > 0 {
+		if err := checkConfigPeerGroupPolicies(cfgPGs, installed); err != nil {
+			return nil, err
+		}
 	}
 	if err := checkConfigRefsToPendingGroups(cfgPeers, cfgDNs, plan.pendingPeerGroups); err != nil {
 		return nil, err
@@ -244,11 +249,26 @@ func (plan *bootBGPPeerPlan) pendRuntimeRecords(policies map[string]struct{}, lg
 	warnPendingRuntimeRecords("BGP dynamic neighbor", "prefix", plan.pendingDynamicNeighbors, lg)
 }
 
+// holdPeers keeps each address that a pending policy assignment names
+// closed as a pending peer is: a peer there is added administratively down,
+// so no restart waits for it either, and an address without a peer is
+// excluded from the dynamic ranges. BgpPeerServer refuses to change the
+// peer and opens the address (ReleaseHeldPeer).
+func (plan *bootBGPPeerPlan) holdPeers(held map[string]string) {
+	plan.heldPeers = held
+	for i := range plan.allPeers {
+		if _, ok := held[plan.allPeers[i].Key()]; ok {
+			plan.allPeers[i].AdminDown = true
+		}
+	}
+}
+
 // checkConfigPeerGroupPolicies refuses the start before the speaker is up when
-// a peer group of the config names a policy this start does not install: a
-// saved policy left pending, or one that is not defined anywhere. GoBGP would
-// refuse the group later, with an error that does not say why. A nil set
-// means no policy plan was made, and nothing is checked.
+// a saved policy is pending and a peer group of the config names a policy
+// this start does not install. GoBGP would refuse the group later, with an
+// error that does not say the policy may be pending; with no pending policy
+// it is left to GoBGP, as before. A nil set means no policy plan was made,
+// and nothing is checked.
 func checkConfigPeerGroupPolicies(groups []bgp.PeerGroupConfig, installed map[string]struct{}) error {
 	if installed == nil {
 		return nil
@@ -570,17 +590,12 @@ func applyBootBGPPeersThenListen(
 			return err
 		}
 	}
-	// An address that a pending policy assignment names is kept closed as a
-	// pending peer is: a peer there is added administratively down, and an
-	// address without a peer is excluded from the dynamic ranges. BgpPeerServer
-	// refuses to change the peer and opens the address (ReleaseHeldPeer).
+	// An address of heldPeers without a peer (holdPeers) is excluded from the
+	// dynamic ranges.
 	held := maps.Clone(plan.heldPeers)
 	for _, p := range plan.allPeers {
 		if len(held) > 0 {
-			if _, ok := held[p.Key()]; ok {
-				p.AdminDown = true
-				delete(held, p.Key())
-			}
+			delete(held, p.Key())
 		}
 		if err := session.AddBootPeer(ctx, p); err != nil {
 			return err

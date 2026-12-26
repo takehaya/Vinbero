@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -113,5 +114,49 @@ func TestBgpPeerServer_PendingBootRecords(t *testing.T) {
 		Peer: &v1.BgpPeerConfig{Neighbor: "198.51.100.8", PeerGroup: "waiting"},
 	})); err != nil {
 		t.Fatalf("PeerAdd into the installed group: %v", err)
+	}
+}
+
+// releaseRecorder records the peers ReleaseHeldPeer changes in GoBGP.
+type releaseRecorder struct {
+	bgp.PeerManager
+	calls []string
+}
+
+func (r *releaseRecorder) EnablePeer(_ context.Context, addr string) error {
+	r.calls = append(r.calls, "enable:"+addr)
+	return nil
+}
+
+func (r *releaseRecorder) DeletePeer(_ context.Context, addr string) error {
+	r.calls = append(r.calls, "delete:"+addr)
+	return nil
+}
+
+// Opening the address of a pending policy assignment enables the peer of a
+// record there, drops the exclusion of an address without a peer, and leaves
+// the address of a pending peer to that peer's own hold.
+func TestBgpPeerServer_ReleaseHeldPeer(t *testing.T) {
+	ctx := context.Background()
+	rec := &releaseRecorder{}
+	resMgr, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewBgpPeerServer(rec, resMgr, zap.NewNop())
+	srv.SeedBootState(nil, []bgp.PeerConfig{
+		{Neighbor: "192.0.2.1", PeerASN: 65001},
+		{Neighbor: "192.0.2.2", PeerASN: 65002, AdminDown: true},
+		{Neighbor: "192.0.2.3", PeerGroup: "gone"},
+	}, nil, nil)
+	held := map[string]string{"192.0.2.1": "held", "192.0.2.2": "held", "192.0.2.3": "held", "192.0.2.4": "held"}
+	srv.SeedPendingBootState(map[string]string{"192.0.2.3": `peer group "gone" is gone`}, nil, nil, held)
+	for _, addr := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.4"} {
+		if err := srv.ReleaseHeldPeer(ctx, addr); err != nil {
+			t.Fatalf("ReleaseHeldPeer(%s): %v", addr, err)
+		}
+	}
+	if want := []string{"enable:192.0.2.1", "delete:192.0.2.4"}; !slices.Equal(rec.calls, want) {
+		t.Fatalf("GoBGP calls %v, want %v", rec.calls, want)
 	}
 }

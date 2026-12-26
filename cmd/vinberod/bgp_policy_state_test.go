@@ -166,6 +166,11 @@ func TestPrepareBootBGPPolicies_SavedRecordsNamingWhatIsGoneWaitPending(t *testi
 		if !slices.Equal(sess.events, want) || !slices.Equal(sess.excluded, wantExcluded) {
 			t.Errorf("config peer %s: boot %v, excluded %v; want %v, %v", peer, sess.events, sess.excluded, want, wantExcluded)
 		}
+		// A graceful restart does not wait for End-of-RIB from the held peer.
+		waits, _ := restartWaits(peerPlan.allPeers, nil, nil, zap.NewNop())
+		if held := peer == "192.0.2.9"; held != (len(waits) == 0) {
+			t.Errorf("config peer %s: restart waits for %+v", peer, waits)
+		}
 	}
 	if len(plan.runtimePolicies) != 2 || len(plan.runtimeAssignments) != 4 {
 		t.Errorf("runtime records %d/%d, want all 2/4 kept for the state file", len(plan.runtimePolicies), len(plan.runtimeAssignments))
