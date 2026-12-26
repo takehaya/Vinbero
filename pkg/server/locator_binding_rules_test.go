@@ -188,3 +188,60 @@ func TestSidRules_SharedAddressReleasesWithItsLastEntry(t *testing.T) {
 		free(t, s)
 	})
 }
+
+// A locator add takes the function of an installed entry of any prefix
+// length, and the entry's own delete gives it back.
+func TestSidRules_LocatorAddClaimsAShortEntryUntilItsDelete(t *testing.T) {
+	ops := sidRuleMapOps(t)
+	mgr := locator.NewManager()
+	s := NewSidFunctionServer(ops, nil, mgr, zap.NewNop())
+	const prefix = "fd00:aaaa:b002:c001::/64"
+	if err := s.createOneSidFunction(&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: prefix}); err != nil {
+		t.Fatalf("create the /64 END: %v", err)
+	}
+	t.Cleanup(func() { _ = s.deleteOneSidFunction(prefix) })
+	loc := sidRuleUsidLocator()
+	if err := s.AddLocatorAndClaim(&loc); err != nil {
+		t.Fatalf("create the locator: %v", err)
+	}
+	fn := uint32(0xc001)
+	if _, _, err := mgr.AllocateSID("loc1", &fn); err == nil {
+		t.Fatal("the /64 entry's function was not claimed")
+	}
+	if err := s.deleteOneSidFunction(prefix); err != nil {
+		t.Fatalf("delete the /64 END: %v", err)
+	}
+	if _, _, err := mgr.AllocateSID("loc1", &fn); err != nil {
+		t.Fatalf("the delete did not release the function taken in at the locator add: %v", err)
+	}
+}
+
+// A locator nested under the one that owns a SID's binding keeps the
+// function in use for that address, and gives it back with the SID.
+func TestSidRules_NestedOccupationGoesBackWithTheSID(t *testing.T) {
+	ops := sidRuleMapOps(t)
+	mgr := usidLocator(t, "loc1", "fd00:aaaa:b002::/48")
+	s := NewSidFunctionServer(ops, nil, mgr, zap.NewNop())
+	const uA = "fd00:aaaa:b002:c001::/64"
+	if err := s.createOneSidFunction(uaSidFunction(uA)); err != nil {
+		t.Fatalf("create the uA: %v", err)
+	}
+	outer := locator.Locator{
+		Name: "outer", Prefix: netip.MustParsePrefix("fd00:aaaa::/32"),
+		BlockLen: 32, NodeLen: 0, FunctionLen: 32, ArgumentLen: 64,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 1, FunctionAutoEnd: 0xffff,
+	}
+	if err := s.AddLocatorAndClaim(&outer); err != nil {
+		t.Fatalf("create the outer locator: %v", err)
+	}
+	outerFn := uint32(0xb002c001)
+	if _, _, err := mgr.AllocateSID("outer", &outerFn); err == nil {
+		t.Fatal("the outer locator did not keep the uA's function from allocation")
+	}
+	if err := s.deleteOneSidFunction(uA); err != nil {
+		t.Fatalf("delete the uA: %v", err)
+	}
+	if _, _, err := mgr.AllocateSID("outer", &outerFn); err != nil {
+		t.Fatalf("the outer locator's occupation outlived the SID: %v", err)
+	}
+}

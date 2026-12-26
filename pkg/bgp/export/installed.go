@@ -149,7 +149,7 @@ func (s *InstalledSIDs) mark(prefix string, entry *bpf.SidFunctionEntry) bool {
 		if !ok {
 			continue
 		}
-		if err := s.locators.Occupy(loc.Name, ofn); err == nil {
+		if err := s.locators.OccupyAt(sid, loc.Name, ofn); err == nil {
 			occupied = append(occupied, occupiedFunc{locatorName: loc.Name, fn: ofn})
 		}
 	}
@@ -263,12 +263,14 @@ func (s *InstalledSIDs) SweepStale() int {
 		}
 		delete(s.stale, sid)
 		n++
-		if othersAt(sharing[sid], prefix) {
+		b, bound := s.locators.BindingOf(sid)
+		if !bound {
 			continue
 		}
-		s.locators.ReleaseSID(sid)
-		for _, occ := range st.occupied {
-			s.locators.ReleaseOccupied(occ.locatorName, occ.fn)
+		if s.locators.ReleaseOrRetarget(sid, b, otherPrefixes(sharing[sid], prefix)) {
+			for _, occ := range st.occupied {
+				s.locators.ReleaseOccupied(occ.locatorName, occ.fn)
+			}
 		}
 	}
 	if n > 0 {
@@ -342,13 +344,16 @@ func byAddress(entries map[string]*bpf.SidFunctionEntry) map[netip.Addr][]string
 	return out
 }
 
-// othersAt reports whether any prefix other than self is installed at an
-// address.
-func othersAt(prefixes []string, self string) bool {
-	for _, p := range prefixes {
-		if p != self {
-			return true
+// otherPrefixes returns the prefixes other than self, parsed.
+func otherPrefixes(prefixes []string, self string) []netip.Prefix {
+	var out []netip.Prefix
+	for _, raw := range prefixes {
+		if raw == self {
+			continue
+		}
+		if p, err := netip.ParsePrefix(raw); err == nil {
+			out = append(out, p)
 		}
 	}
-	return false
+	return out
 }

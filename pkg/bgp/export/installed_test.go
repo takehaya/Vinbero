@@ -264,6 +264,22 @@ func TestSweepStaleKeepsASharedAddress(t *testing.T) {
 		if free(t, m, 0x10) {
 			t.Errorf("gone=%v: the function was released while fd00:1:1:10::/112 is still installed", gone)
 		}
+		if gone {
+			continue
+		}
+		// The binding moved to the entry that remains, so its own delete
+		// releases the function.
+		addr := netip.MustParseAddr("fd00:1:1:10::")
+		b, ok := m.BindingOf(addr)
+		if !ok || b.Prefix.Bits() != 112 {
+			t.Fatalf("binding = %+v, want it moved to fd00:1:1:10::/112", b)
+		}
+		if !m.ReleaseOrRetarget(addr, b, nil) {
+			t.Fatal("releasing the moved binding did not free the function")
+		}
+		if !free(t, m, 0x10) {
+			t.Error("the function is still in use after the last entry's delete")
+		}
 	}
 }
 

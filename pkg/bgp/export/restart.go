@@ -245,8 +245,12 @@ func (r *RetainedSIDs) removeNow(sid netip.Addr) bool {
 	if !r.delete(sid) {
 		return false
 	}
-	if sharing, err := entriesByAddress(r.inv); err == nil && !othersAt(sharing[sid], sid.String()+"/128") {
-		r.locators.ReleaseSID(sid)
+	sharing, err := entriesByAddress(r.inv)
+	if err != nil {
+		return true
+	}
+	if b, bound := r.locators.BindingOf(sid); bound {
+		r.locators.ReleaseOrRetarget(sid, b, otherPrefixes(sharing[sid], sid.String()+"/128"))
 	}
 	return true
 }
@@ -509,7 +513,7 @@ func (r *RetainedSIDs) sweepKeptLocked() int {
 // functions in O(1) without rescanning the BPF map for each removed SID.
 type sweepShareIndex struct {
 	prefixes map[string]struct{}
-	byAddr   map[netip.Addr]int
+	byAddr   map[netip.Addr]map[string]struct{}
 	byRange  map[netip.Prefix]int
 	locs     []locator.Locator
 }
@@ -524,7 +528,7 @@ func buildSweepShareIndex(inv sidInventory, locators *locator.Manager) *sweepSha
 	}
 	idx := &sweepShareIndex{
 		prefixes: make(map[string]struct{}, len(entries)),
-		byAddr:   make(map[netip.Addr]int, len(entries)),
+		byAddr:   make(map[netip.Addr]map[string]struct{}, len(entries)),
 		byRange:  make(map[netip.Prefix]int, len(entries)),
 		locs:     locators.List(),
 	}
@@ -535,7 +539,10 @@ func buildSweepShareIndex(inv sidInventory, locators *locator.Manager) *sweepSha
 			continue
 		}
 		addr := p.Masked().Addr()
-		idx.byAddr[addr]++
+		if idx.byAddr[addr] == nil {
+			idx.byAddr[addr] = make(map[string]struct{})
+		}
+		idx.byAddr[addr][prefix] = struct{}{}
 		for i := range idx.locs {
 			if idx.locs[i].Prefix.Contains(addr) {
 				idx.byRange[idx.locs[i].FunctionRange(addr)]++
@@ -547,19 +554,36 @@ func buildSweepShareIndex(inv sidInventory, locators *locator.Manager) *sweepSha
 
 func (idx *sweepShareIndex) releaseCheckAndDrop(sid netip.Addr, locators *locator.Manager) bool {
 	self := sid.String() + "/128"
+	if atAddr := idx.byAddr[sid]; atAddr != nil {
+		delete(atAddr, self)
+		if len(atAddr) == 0 {
+			delete(idx.byAddr, sid)
+		}
+	}
 	if _, existed := idx.prefixes[self]; existed {
 		delete(idx.prefixes, self)
-		idx.byAddr[sid]--
 		for i := range idx.locs {
 			if idx.locs[i].Prefix.Contains(sid) {
 				idx.byRange[idx.locs[i].FunctionRange(sid)]--
 			}
 		}
 	}
-	if idx.byAddr[sid] > 0 {
+	b, bound := locators.BindingOf(sid)
+	if rest := idx.byAddr[sid]; len(rest) > 0 {
+		// Another entry at the address still uses the function: move the
+		// binding to it, so its own delete releases it.
+		if bound {
+			prefixes := make([]netip.Prefix, 0, len(rest))
+			for raw := range rest {
+				if p, err := netip.ParsePrefix(raw); err == nil {
+					prefixes = append(prefixes, p)
+				}
+			}
+			locators.ReleaseOrRetarget(sid, b, prefixes)
+		}
 		return true
 	}
-	if b, bound := locators.BindingOf(sid); bound {
+	if bound {
 		if loc, ok := locators.Get(b.LocatorName); ok {
 			if idx.byRange[loc.FunctionRange(sid)] > 0 {
 				return true

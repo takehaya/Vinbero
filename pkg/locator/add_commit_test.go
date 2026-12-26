@@ -54,6 +54,35 @@ func TestManager_AddAndCommit(t *testing.T) {
 		}
 	})
 
+	t.Run("an occupation goes back with the owner's binding", func(t *testing.T) {
+		m := NewManager()
+		if _, err := m.AddAndCommit(addCommitLocator(), nil, nil); err != nil {
+			t.Fatalf("add the owner: %v", err)
+		}
+		ownerFn := uint32(0xc001)
+		sid, _, err := m.AllocateSID("loc1", &ownerFn)
+		if err != nil {
+			t.Fatalf("allocate the owner's SID: %v", err)
+		}
+		// A locator that contains the address but cannot hold its binding.
+		outer := &Locator{
+			Name: "outer", Prefix: netip.MustParsePrefix("fd00:aaaa::/32"),
+			BlockLen: 32, NodeLen: 0, FunctionLen: 32, ArgumentLen: 64,
+			Behavior: BehaviorClassic, FunctionAutoStart: 1, FunctionAutoEnd: 0xffff,
+		}
+		outerFn := uint32(0xb002c001)
+		if _, err := m.AddAndCommit(outer, []SIDClaim{{Function: outerFn}}, nil); err != nil {
+			t.Fatalf("add the outer locator: %v", err)
+		}
+		if _, _, err := m.AllocateSID("outer", &outerFn); !errors.Is(err, ErrFunctionInUse) {
+			t.Fatalf("the outer locator's function is free: err = %v", err)
+		}
+		m.ReleaseSID(sid)
+		if _, _, err := m.AllocateSID("outer", &outerFn); err != nil {
+			t.Fatalf("the occupation outlived the binding: %v", err)
+		}
+	})
+
 	t.Run("claims are in use and bound", func(t *testing.T) {
 		m := NewManager()
 		claims := []SIDClaim{
@@ -86,11 +115,11 @@ func TestManager_AddAndCommit(t *testing.T) {
 		// releases only while it is still the recorded one.
 		wrong := recorded
 		wrong.Function = 0xc002
-		if m.ReleaseBinding(want, wrong) {
-			t.Error("ReleaseBinding released a binding that is not the recorded one")
+		if m.ReleaseOrRetarget(want, wrong, nil) {
+			t.Error("ReleaseOrRetarget released a binding that is not the recorded one")
 		}
-		if !m.ReleaseBinding(want, recorded) {
-			t.Error("ReleaseBinding did not release the recorded binding")
+		if !m.ReleaseOrRetarget(want, recorded, nil) {
+			t.Error("ReleaseOrRetarget did not release the recorded binding")
 		}
 		freed := uint32(0xc001)
 		if _, _, err := m.AllocateSID("loc1", &freed); err != nil {

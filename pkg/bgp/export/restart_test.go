@@ -323,6 +323,19 @@ func TestRetainedSweepKeepsASharedFunction(t *testing.T) {
 	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err == nil {
 		t.Fatal("the swept SID's function was released while fd00:1:1:12::/64 is still installed")
 	}
+	// The binding moved to the entry that remains, so its own delete
+	// releases the function.
+	addr := netip.MustParseAddr("fd00:1:1:12::")
+	b, ok := e.locators.BindingOf(addr)
+	if !ok || b.Prefix.Bits() != 64 {
+		t.Fatalf("binding = %+v, want it moved to fd00:1:1:12::/64", b)
+	}
+	if !e.locators.ReleaseOrRetarget(addr, b, nil) {
+		t.Fatal("releasing the moved binding did not free the function")
+	}
+	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err != nil {
+		t.Errorf("the function is still in use after the last entry's delete: %v", err)
+	}
 }
 
 // recreateLOC1 deletes LOC1 with force and creates it again with prefix,

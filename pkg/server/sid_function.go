@@ -1130,11 +1130,7 @@ func (s *SidFunctionServer) releaseFunctionAt(addr netip.Addr, bound locator.Bin
 	if !known {
 		return
 	}
-	if len(rest) == 0 {
-		s.locatorMgr.ReleaseBinding(addr, bound)
-		return
-	}
-	s.locatorMgr.RetargetBinding(addr, bound, rest[0].Bits())
+	s.locatorMgr.ReleaseOrRetarget(addr, bound, rest)
 }
 
 // removeOneSidFunction removes one SID and unbinds its proxy return
@@ -2780,12 +2776,8 @@ func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, cands []loc
 	if err != nil || built != sid {
 		return 0, false, false
 	}
-	// Only /128 entries and claiming actions release their binding on
-	// SidFunctionDelete; a shorter non-claiming prefix must occupy without
-	// creating a binding no delete would release.
-	if !claiming && p.Bits() != 128 {
-		return fn, false, true
-	}
+	// The binding records the entry's own prefix, so a delete of any prefix
+	// releases it; a second entry at the address finds the binding taken.
 	_, hasBinding := s.locatorMgr.BindingOf(sid)
 	return fn, !hasBinding, true
 }
