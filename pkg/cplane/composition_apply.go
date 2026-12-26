@@ -154,7 +154,10 @@ func (p *PluginOps) finishForwardingLocked() error {
 	goal := p.forward
 	current := p.composed && p.advertiseDeclSeq == goal.txn.seq
 	var err error
-	if p.advertise != nil && (current || p.index != nil && len(p.index.withdrawing) > 0) {
+	// A partial SID withdrawal can invalidate the index, including the
+	// record of withdrawals a later ADVERTISE could not finish. Rebuild
+	// it from the declaration and live routes before permitting a prune.
+	if p.advertise != nil && p.advertiseDeclHeld && (current || p.index == nil || len(p.index.withdrawing) > 0) {
 		_, err = p.reconcileAdvertisedLocked(context.Background(), reconcileMode{fromDecl: true, replaces: true})
 		if p.index == nil || len(p.index.withdrawing) == 0 {
 			err = nil

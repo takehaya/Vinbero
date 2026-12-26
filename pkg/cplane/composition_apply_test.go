@@ -198,3 +198,35 @@ func TestCompositionRetryClearsForwardingFailureWhileARouteWaits(t *testing.T) {
 		t.Fatalf("after recovery: desired %d, applied %d, failure %q", desired, applied, failure)
 	}
 }
+
+func TestCompositionPruneWaitsAcrossAPartialSIDWithdrawal(t *testing.T) {
+	p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	f := p.services.maps.(*serviceFake)
+	m.DesiredRevision = 2
+	m.ForwardingHeadends = desiredComposition(2).ForwardingHeadends
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	adv.failWithdraw = "10.7.0.0/24"
+	if err := putComposition(p, &v1.PluginApplyChunk{DesiredRevision: 3}); !acceptedWaiting(err) {
+		t.Fatalf("composition: %v", err)
+	}
+	if err := declareAdvertise(t, p, strictRoute("10.9.0.0/24")); !acceptedWaiting(err) {
+		t.Fatalf("advertise: %v", err)
+	}
+	if err := commitLocalSIDs(t, p); err == nil {
+		t.Fatal("expected a partial SID withdrawal")
+	}
+	if p.index != nil || p.advertise.LiveCount(p.owner) != 1 {
+		t.Fatal("expected one stale route after invalidation")
+	}
+	p.RetryPending()
+	if len(f.v4) != 1 {
+		t.Fatal("forwarding pruned before the old route was withdrawn")
+	}
+	adv.failWithdraw = ""
+	p.RetryPending()
+	if len(f.v4) != 0 {
+		t.Fatal("forwarding not pruned after withdrawal")
+	}
+}
