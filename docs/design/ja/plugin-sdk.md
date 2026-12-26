@@ -583,7 +583,7 @@ endpoint  32    plugin_counter  plugin_counter_aux  2026-04-23T10:15:00Z
 
 ### `stats_map` (vinbero 全体のカウンタ)
 
-`vinbero.yml` で `enable_stats: true` にすると、`vinbero stats show` は `stats_map` の全カウンタを表示します。`RX_PACKETS` は入口で 1 回数え、続く 4 件が action ごとの合計 (`PASS` / `DROP` / `REDIRECT` / `ABORTED`) です。その後に split horizon、BUM、decapsulation、adjacency、hand-over、drop 理由ごとの全体カウンタが並びます。
+`vinbero.yml` で `enable_stats: true` にすると、`vinbero stats show` は `stats_map` の全カウンタを表示します。`RX_PACKETS` は入口で 1 回数え、続く 4 件が action ごとの合計 (`PASS` / `DROP` / `REDIRECT` / `ABORTED`) です。その後に split horizon、BUM、decapsulation、adjacency、hand-over、[C-SID の処理](usid.md)、drop 理由ごとの全体カウンタが並びます。
 
 ```bash
 vinbero stats show

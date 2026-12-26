@@ -40,7 +40,7 @@ func (l *LocalSIDSet) updateInPlace(owner bpf.OwnerTag, got AllocatedSID, want L
 	}
 	updated := got
 	updated.slot, updated.auxRaw = want.Slot, append([]byte(nil), want.AuxRaw...)
-	updated.awaitingRedeclare = false
+	updated.declaredAgain()
 	if l.inventory != nil {
 		records := l.inventoryRecords("", "")
 		for i := range records {

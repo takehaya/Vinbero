@@ -472,7 +472,7 @@ func (l *LocalSIDSet) applyDrainsLocked(owner bpf.OwnerTag, to map[drainKey]drai
 			ended = append(ended, got.decapVRF)
 		}
 		got.drain = next
-		got.awaitingRedeclare = false
+		got.declaredAgain()
 	}
 	return ended
 }
@@ -600,22 +600,22 @@ func (l *LocalSIDSet) removeDraining(owner bpf.OwnerTag, got AllocatedSID) error
 }
 
 func (l *LocalSIDSet) releaseDraining(owner bpf.OwnerTag) error {
-	return l.releaseDrainingIf(owner, nil, false)
+	return l.releaseDrainingIf(owner, nil, nil)
 }
 
 // releaseDrainingIf removes every draining SID of owner while allow (when
-// non-nil) continues to return true. With keepLeft the ones an earlier run
-// left stay (ReleaseNotLeftIf).
-func (l *LocalSIDSet) releaseDrainingIf(owner bpf.OwnerTag, allow func() bool, keepLeft bool) error {
+// non-nil) continues to return true. The ones keep names, if any, stay
+// (ReleaseNotLeftIf, ReleaseNotAwaitedIf).
+func (l *LocalSIDSet) releaseDrainingIf(owner bpf.OwnerTag, allow func() bool, keep func(AllocatedSID) bool) error {
 	var firstErr error
-	if keepLeft {
-		l.awaitLeftDrains(owner)
+	if keep != nil {
+		l.awaitDrains(owner, keep)
 	}
 	for _, got := range l.drainsOf(owner) {
 		if allow != nil && !allow() {
 			break
 		}
-		if keepLeft && got.leftByEarlierRun() {
+		if keep != nil && keep(got) {
 			continue
 		}
 		// A write that failed for an earlier drain stops the rest.
@@ -629,13 +629,13 @@ func (l *LocalSIDSet) releaseDrainingIf(owner bpf.OwnerTag, allow func() bool, k
 	return firstErr
 }
 
-// awaitLeftDrains makes owner's held drains an earlier run left wait for
-// their name's declaration again: without it expireRestored lets them drain.
-func (l *LocalSIDSet) awaitLeftDrains(owner bpf.OwnerTag) {
+// awaitDrains makes owner's held drains keep names wait for their name's
+// declaration again: without it expireRestored lets them drain.
+func (l *LocalSIDSet) awaitDrains(owner bpf.OwnerTag, keep func(AllocatedSID) bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for i := range l.draining[owner] {
-		if got := &l.draining[owner][i]; got.drain.phase == drainHeld && got.leftByEarlierRun() {
+		if got := &l.draining[owner][i]; got.drain.phase == drainHeld && keep(*got) {
 			got.awaitingRedeclare = true
 		}
 	}
@@ -654,10 +654,16 @@ func (l *LocalSIDSet) MarkRoutesReplayed(owner bpf.OwnerTag) {
 // SID no longer owned is still named: the caller re-resolves the owner's
 // routes, which drops those naming it.
 func (l *LocalSIDSet) drainStep(owner bpf.OwnerTag, now time.Time, named func(netip.Addr) bool) (bool, error) {
+	return l.drainWithHeadends(owner, now, named, nil)
+}
+
+// drainWithHeadends is drainStep for a plugin which can still hold a
+// headend targeting a SID already in its grace period.
+func (l *LocalSIDSet) drainWithHeadends(owner bpf.OwnerTag, now time.Time, named func(netip.Addr) bool, beforeRemove func(netip.Addr) error) (bool, error) {
 	l.mu.Lock()
 	replayed := !l.awaitReplay[owner]
 	l.mu.Unlock()
-	return l.drainStepAs(owner, now, named, replayed)
+	return l.drainStepAs(owner, now, named, replayed, beforeRemove)
 }
 
 // sampleNow returns the later of floor and l.now(), so delays from lock
@@ -672,7 +678,7 @@ func (l *LocalSIDSet) sampleNow(floor time.Time) time.Time {
 
 // drainStepAs is drainStep with replayed given: whether an empty route set
 // from named means that no route names a SID.
-func (l *LocalSIDSet) drainStepAs(owner bpf.OwnerTag, now time.Time, named func(netip.Addr) bool, replayed bool) (bool, error) {
+func (l *LocalSIDSet) drainStepAs(owner bpf.OwnerTag, now time.Time, named func(netip.Addr) bool, replayed bool, beforeRemove func(netip.Addr) error) (bool, error) {
 	l.opMu.Lock()
 	defer l.opMu.Unlock()
 	if err := l.catchUp(); err != nil {
@@ -691,11 +697,18 @@ func (l *LocalSIDSet) drainStepAs(owner bpf.OwnerTag, now time.Time, named func(
 	}
 	for _, got := range l.drainsOf(owner) {
 		now = l.sampleNow(now)
-		again, err := l.stepDrain(owner, got, drainEvent{
+		ev := drainEvent{
 			kind: evTick, now: now, named: named(got.SID),
 			replayed: replayed && !got.fromInventory, decap: got.decapVRF != "",
 			peerHeld: got.restored && now.Before(l.peerRoutesHeldUntil),
-		})
+		}
+		if _, action := got.drain.next(ev); action == actRemove && beforeRemove != nil {
+			if err := beforeRemove(got.SID); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+		}
+		again, err := l.stepDrain(owner, got, ev)
 		reresolve = reresolve || again
 		if err != nil {
 			errs = append(errs, err)
@@ -847,7 +860,7 @@ func (l *LocalSIDSet) DrainingOwners() []bpf.OwnerTag {
 // reservation for as long as the owner does not run.
 func (l *LocalSIDSet) DrainWithoutRoutes(owner bpf.OwnerTag, now time.Time) error {
 	gone := l.removeRestoredWithoutEntry(owner)
-	_, err := l.drainStepAs(owner, now, func(netip.Addr) bool { return false }, false)
+	_, err := l.drainStepAs(owner, now, func(netip.Addr) bool { return false }, false, nil)
 	return errors.Join(gone, err)
 }
 

@@ -8,7 +8,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
-func TestMUPObserverReplacementClearsInheritedOutput(t *testing.T) {
+func TestMUPObserverReplacementEndsKeptOutputAtTheBound(t *testing.T) {
 	for _, backend := range []string{BackendNative, BackendWASM} {
 		for _, observe := range []string{`,"observe_only":true`, ""} {
 			mode := "explicit"
@@ -26,8 +26,8 @@ func TestMUPObserverReplacementClearsInheritedOutput(t *testing.T) {
 	}
 }
 
-// The observer does not submit an empty desired set; the manager must remove
-// inherited state when the opaque business configuration changes.
+// The observer does not submit an empty desired set; the manager removes what
+// the writer left once the time to declare it again has passed.
 func observerReplacement(t *testing.T, source *compositionSource, reg Registration, config, observe string) {
 	t.Helper()
 	maps := newServiceFake()
@@ -62,13 +62,20 @@ func observerReplacement(t *testing.T, source *compositionSource, reg Registrati
 	if count() == 0 {
 		t.Fatal("writer installed no output")
 	}
+	written := count()
 	reg.Config = []byte(config + observe + `}`)
 	if err = manager.Register(context.Background(), reg); err != nil {
 		t.Fatal(err)
 	}
 	idle()
+	// It cannot tell the host that it wants nothing, so what the writer
+	// left goes at the bound, and not before.
+	if count() != written {
+		t.Fatalf("%d of the writer's %d entries left before the bound", count(), written)
+	}
+	passKeptBound(t, manager, reg.Name)
 	if count() != 0 {
-		t.Fatalf("observer inherited %d forwarding entries", count())
+		t.Fatalf("observer kept %d forwarding entries past the bound", count())
 	}
 	withdrawal := source.rib[1]
 	withdrawal.IsWithdraw = true

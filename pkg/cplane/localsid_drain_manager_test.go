@@ -297,3 +297,34 @@ func TestPluginStartWaitsForARoutelessDrainStep(t *testing.T) {
 		t.Fatalf("drain %s, want expired by the one step taken before the plugin ran", got)
 	}
 }
+
+// Registering a plugin without an input policy again keeps its draining SID
+// although an event the old instance accepted was never handed to it: the
+// new instance's replay brings what the event said.
+func TestReplacementKeepsADrainPastAnUndeliveredEvent(t *testing.T) {
+	for _, undelivered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("undelivered=%t", undelivered), func(t *testing.T) {
+			d := newDrainManager(t)
+			// The move that began the drain queued a LOCAL_SID notice.
+			waitDelivered(t, d.m, d.reg.Name)
+			if undelivered {
+				d.m.mu.Lock()
+				w := d.m.plugins[d.reg.Name].worker
+				d.m.mu.Unlock()
+				w.mu.Lock()
+				w.holding = true
+				w.mu.Unlock()
+				if !w.submit(&v1.PluginEventBatch{}) {
+					t.Fatal("event not accepted")
+				}
+			}
+			if err := d.m.Register(context.Background(), d.reg); err != nil {
+				t.Fatal(err)
+			}
+			waitDelivered(t, d.m, d.reg.Name)
+			if _, serves := d.f.maps.entryFor(d.old.dispatchPrefix()); !serves || !d.m.localSIDs.HoldsDraining(d.owner) {
+				t.Fatalf("the draining SID %s went with the registration (entry %v)", d.old.SID, serves)
+			}
+		})
+	}
+}

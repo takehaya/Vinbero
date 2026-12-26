@@ -224,7 +224,7 @@ func TestLateDropStopsAtASuccessfulUnregistration(t *testing.T) {
 			if _, fault, pending := c.ops.InputState(); fault != "" || pending {
 				t.Fatalf("the late loss left fault %q, cleanup pending %t", fault, pending)
 			}
-			if c.ops.hasStrictInputFault() {
+			if !c.ops.leavesKeepable() {
 				t.Fatal("the next registration would flush over the late loss")
 			}
 		})
@@ -250,7 +250,7 @@ func TestLateDropStopsAtTheFlushOfAChangedRegistration(t *testing.T) {
 	if err := m.Register(context.Background(), reg); err != nil {
 		t.Fatal(err)
 	}
-	if b.ops.hasStrictInputFault() {
+	if !b.ops.leavesKeepable() {
 		t.Fatal("setup: b left work undone, so the registration flushed for that")
 	}
 	c := current(m)
@@ -335,14 +335,14 @@ func TestLossAfterAFailedUnregistrationMakesTheTakeoverFlush(t *testing.T) {
 	if err := m.Unregister(context.Background(), p.name); err == nil {
 		t.Fatal("an unregistration whose flush failed succeeded")
 	}
-	if p.ops.hasStrictInputFault() {
+	if !p.ops.leavesKeepable() {
 		t.Fatal("setup: the takeover flushes without a loss")
 	}
 	p.worker.onDrop(m.routeBatch(vpnPath(t, "10.1.0.0/24", "fd00:2::99")))
 	if _, fault, pending := p.ops.InputState(); fault != "" || pending {
 		t.Fatalf("the loss left fault %q, cleanup pending %t", fault, pending)
 	}
-	if !p.ops.hasStrictInputFault() {
+	if p.ops.leavesKeepable() {
 		t.Fatal("a registration would keep what the failed unregistration left")
 	}
 }

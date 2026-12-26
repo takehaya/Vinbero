@@ -582,7 +582,7 @@ For packet capture and debugging, the external tool [xdp-ninja](https://github.c
 
 ### `stats_map` (vinbero-wide global counters)
 
-With `enable_stats: true` in `vinbero.yml`, `vinbero stats show` prints all counters in `stats_map`: `RX_PACKETS` counts ingress once, the next four are the per-action totals (`PASS` / `DROP` / `REDIRECT` / `ABORTED`), and vinbero's other global XDP and TC counters follow (split horizon, BUM, decapsulation, adjacency, hand-over and drop reasons):
+With `enable_stats: true` in `vinbero.yml`, `vinbero stats show` prints all counters in `stats_map`: `RX_PACKETS` counts ingress once, the next four are the per-action totals (`PASS` / `DROP` / `REDIRECT` / `ABORTED`), and vinbero's other global XDP and TC counters follow (split horizon, BUM, decapsulation, adjacency, hand-over, [C-SID processing](usid.md) and drop reasons):
 
 ```bash
 vinbero stats show
