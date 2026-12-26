@@ -32,7 +32,7 @@ func claimAgain(t *testing.T, locs *locator.Manager, sids ...netip.Addr) {
 	t.Helper()
 	loc, _ := locs.Get("LOC1")
 	for _, sid := range sids {
-		fn, ok := canonicalFunction(&loc, sid)
+		fn, ok := loc.CanonicalFunction(sid)
 		if !ok {
 			t.Fatalf("%s is not a SID of LOC1", sid)
 		}

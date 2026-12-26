@@ -325,6 +325,18 @@ struct headend_entry *he = bpf_map_lookup_elem(&headend_v4_map, &key);
 
 この key は `VINBERO_SDK_VERSION` 5 以降の header で定義されています。登録時の検証は、plugin が宣言した `headend_v4_map` / `headend_v6_map` の BTF key 型名が `headend_v4_key` / `headend_v6_key` であることを確かめ、違えば header の更新を促すエラーで拒否します。BTF の無い ELF でも、key サイズが合わなければロード時の map 差し替え (`MapReplacements`) が拒否します。`<vinbero/maps.h>` は共有 map をすべて宣言するので、これを include する plugin は v5 以降の header でビルドし直してください。
 
+SDK v8 では、`struct headend_entry` を作るときに padding を含めて全体を 0 で初期化してください。
+組み込みの headend に tail call で渡す場合も同じです。
+旧 `_pad_policy` の 2 byte を `fold_csid_len` と `fold_slots` に使います。
+0 のままなら service SID を畳み込みません。
+ここに値が残ると、その plugin が渡したパケットのカプセル化が変わることがあります。
+共有する SR Policy は書き換えません。
+構造体の大きさとほかの field の位置は v7 と同じです。
+
+plugin や map を直接書く処理で `policy_id` を設定する場合は、その entry が転送に使われる間、policy への参照を保持してください。
+BGP 経路から ID を写すだけでは参照数は増えません。
+最後の候補を取り下げて最後の経路が参照を手放すと、BGP の applier はその ID を再利用できます。
+
 ### plugin 固有 map
 
 ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言すると、登録時に ELF の宣言する初期値で新規作成されます。`sdk/examples/simple-acl/` の `acl_deny_map` 参照。登録時の分類結果 (owned / shared RO / shared RW) は `vinbero plugin list -v` で確認できます。
@@ -571,7 +583,7 @@ endpoint  32    plugin_counter  plugin_counter_aux  2026-04-23T10:15:00Z
 
 ### `stats_map` (vinbero 全体のカウンタ)
 
-`vinbero.yml` で `enable_stats: true` にすると、`vinbero stats show` は `stats_map` の全カウンタを表示します。`RX_PACKETS` は入口で 1 回数え、続く 4 件が action ごとの合計 (`PASS` / `DROP` / `REDIRECT` / `ABORTED`) です。その後に split horizon、BUM、decapsulation、adjacency、hand-over、drop 理由ごとの全体カウンタが並びます。
+`vinbero.yml` で `enable_stats: true` にすると、`vinbero stats show` は `stats_map` の全カウンタを表示します。`RX_PACKETS` は入口で 1 回数え、続く 4 件が action ごとの合計 (`PASS` / `DROP` / `REDIRECT` / `ABORTED`) です。その後に split horizon、BUM、decapsulation、adjacency、hand-over、[C-SID の処理](usid.md)、drop 理由ごとの全体カウンタが並びます。
 
 ```bash
 vinbero stats show

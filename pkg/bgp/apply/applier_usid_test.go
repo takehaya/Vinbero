@@ -151,3 +151,62 @@ func TestApplier_StructureFlipReprogramsToReducedEncap(t *testing.T) {
 		t.Errorf("after structure flip entry = %+v, want H_ENCAPS_RED", entry)
 	}
 }
+
+// A structure-only update must reach both copies, even before a policy exists.
+func TestServiceFoldReconcile(t *testing.T) {
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	e := vpnEvent("192.0.2.0/24", "65000:1", "fd00:1:3:4::", "2001:db8::2", false)
+	e.VPN.Color = 17
+	e.VPN.SIDStructure = bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16}
+	for _, tc := range []struct{ arg, width, slots uint8 }{
+		{0, 2, 0x42}, {16, 2, 0x43}, {32, 2, 0x44}, {31, 0, 0},
+	} {
+		e.VPN.SIDStructure.ArgumentLen = tc.arg
+		a.Apply(e)
+		tr := fh.v4created[e.VPN.Prefix]
+		if tr == nil || tr.PolicyId == 0 || tr.FoldCsidLen != tc.width || tr.FoldSlots != tc.slots {
+			t.Fatalf("AL %d: trigger %+v", tc.arg, tr)
+		}
+		m := fh.ecmpGroups[tr.GroupId][0].Entry
+		if m.FoldCsidLen != tc.width || m.FoldSlots != tc.slots {
+			t.Fatalf("AL %d: member %+v", tc.arg, m)
+		}
+	}
+	e.VPN.EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
+	e.VPN.SIDStructure.ArgumentLen = 64
+	a.Apply(e)
+	tr := fh.v4created[e.VPN.Prefix]
+	m := fh.ecmpGroups[tr.GroupId][0].Entry
+	if tr.FoldCsidLen != 0x84 || tr.FoldSlots != 0x41 || m.FoldCsidLen != 0x84 || m.FoldSlots != 0x41 {
+		t.Fatalf("REPLACE trigger %+v member %+v", tr, m)
+	}
+	a.srPolicy.apply(policy(17, e.VPN.NextHop, makeReplaceCandidate(1, 100, 1, 2)), testSource, false)
+	if fh.v4created[e.VPN.Prefix] != tr || fh.ecmpGroups[tr.GroupId][0].Entry != m {
+		t.Fatal("policy change rewrote the route")
+	}
+}
+
+func TestServiceFoldAdvertisedSuffix(t *testing.T) {
+	route := bgp.VPNRoute{SRv6SID: "fd00:1:3:4:5::", SIDStructure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16}}
+	check := func(kind, slots uint8) {
+		t.Helper()
+		path, _ := selectVPNPath(&route, true)
+		if path == nil || path.foldKind != kind || path.foldSlots != slots {
+			t.Fatalf("%+v: got %+v", route, path)
+		}
+	}
+	check(0, 0) // nonzero bytes past the function
+	route.SIDStructure.ArgumentLen = 16
+	check(2, 0x43)
+	route.EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
+	check(0, 0) // no full argument
+	route.SIDStructure.ArgumentLen = 64
+	check(0, 0) // the argument is in use
+	route.SRv6SID = "fd00:1:3:4::"
+	check(0x84, 0x41)
+	route.SRv6SID = "fd00:1::"
+	check(0, 0)
+	route.SIDStructure.LocatorBlockLen = 240
+	check(0, 0)
+}

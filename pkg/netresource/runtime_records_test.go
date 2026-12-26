@@ -236,3 +236,26 @@ func TestServiceSIDs_RoundTrip(t *testing.T) {
 		t.Errorf("service_sids is still written: %s", data)
 	}
 }
+
+func TestRuntimeLocatorsKeepRenamedState(t *testing.T) {
+	m := newCommitManager(t)
+	calls := 0
+	writeHook(t, func(data []byte) error {
+		calls++
+		if err := writeFileAtomic(m.statePath, data); err != nil {
+			return err
+		}
+		return errStateRenamed
+	})
+	for _, want := range [][]ManagedLocator{sampleLocators(), sampleLocators(), nil} {
+		if err := m.SaveRuntimeLocators(want); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(m.RuntimeLocators(), want) || !reflect.DeepEqual(reload(t, m.statePath).RuntimeLocators(), want) {
+			t.Fatal("memory and renamed state diverged")
+		}
+	}
+	if calls != 3 {
+		t.Fatalf("writes=%d, want a retry after directory sync failed", calls)
+	}
+}

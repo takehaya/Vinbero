@@ -76,14 +76,25 @@ enum stats_counter {
     STATS_BUM_TC_COPY_DROP   = 53,  // tc: a copy dropped: a BD or slot out of range, a peer the flood leaves out, too many tags, no room for the headers, no route or neighbour for the outer header, or a copy not taken (l2vpn/tc_prog.c)
     STATS_BUM_TC_CLONE_FAIL  = 54,  // tc: a copy bpf_clone_redirect did not make or deliver (copy device gone, or the CPU's backlog full)
     STATS_HOP_LIMIT_KERNEL   = 55,  // passed to kernel: a VLAN-tagged packet an L3 headend would let expire (headend_expired)
+    // C-SID events, once per packet even across endpoint tail calls.
+    STATS_CSID_END           = 56,  // NEXT argument zero, use the base behavior
+    STATS_CSID_FOLD          = 57,  // service SID packed into the final transport container
+    STATS_CSID_FOLD_FALLBACK = 58,  // candidate failed the publication or copy checks
     STATS_MAX,
 };
 
-// Per-CPU statistics entry
+// Per-CPU array values are aligned. Packing this pair makes clang update
+// each counter one byte at a time instead of using 64-bit loads and stores.
 struct stats_entry {
     __u64 packets;
     __u64 bytes;
-} __attribute__((packed));
+};
+
+_Static_assert(sizeof(struct stats_entry) == 16 &&
+               __builtin_offsetof(struct stats_entry, packets) == 0 &&
+               __builtin_offsetof(struct stats_entry, bytes) == 8,
+               "stats_entry must match the two u64 fields read by Go");
+_Static_assert(_Alignof(struct stats_entry) == 8, "stats_entry must stay aligned");
 
 // Per-CPU statistics map (always defined, usage is conditional)
 struct {

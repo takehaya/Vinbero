@@ -179,7 +179,7 @@ The nexthop sits at offset 0, so uA's fall-through can pass the aux to `process_
 
 ## Control plane
 
-The figure shows who writes what into the tables the data plane looks up. Solid lines are writes and dashed lines are reads. Of the boxes in the figure, only `locator.Manager` is an in-memory userspace structure instead of a BPF map. It holds the allocator that prevents duplicate CSIDs, and the binding ledger.
+Solid lines show writes and dashed lines show reads. The userspace allocator in `locator.Manager` tracks reservations and checks the index of `sid_function_map` keys before issuing a function.
 
 ```mermaid
 flowchart LR
@@ -188,21 +188,19 @@ flowchart LR
     OP --> RPC2["LocatorService<br/>LocatorCreate"]
 
     RPC1 --> VAL["protoToEntry<br/>validates prefix length / node CSID / function CSID<br/>nexthop / usid_block_len"]
-    VAL --> CLAIM["claimUsidFunction<br/>reserves uA's function CSID"]
+    VAL --> CLAIM["claimLocatorFunction<br/>reserves the function the entry's address names"]
     VAL --> PUT["MapOperations.CreateSidFunction"]
 
-    RPCD --> DEL["deleteOneSidFunction<br/>checks the claim's owner, then releases it"]
-    DEL --> MGR
-    DEL --> DPUT["MapOperations.DeleteSidFunction"]
+    RPCD --> DEL["removeOneSidFunction"]
+    MGR -.->|"check prefixes at the address"| SFM
+    DEL --> DPUT["MapOperations.RemoveSidFunction"]
     DPUT --> SFM
-    DEL -.->|"check the claim's owner"| SFM
 
-    RPC2 --> ADD["AddLocatorAndClaim<br/>Add and reconcile in one critical section"]
+    RPC2 --> ADD["AddLocatorAndClaim<br/>publish the locator after saving"]
 
-    CLAIM --> MGR["locator.Manager<br/>allocator + binding ledger<br/>(in-memory)"]
+    CLAIM --> MGR["locator.Manager<br/>allocator and reservations"]
     ADD --> MGR
-    ADD -.->|"scan existing uA"| SFM
-    CLAIM -.->|"check the claim's owner"| SFM
+    ADD -.->|"scan existing SIDs"| SFM
 
     PUT --> SFM[("sid_function_map (LPM)<br/>prefix → action + aux_index")]
     PUT --> SAM[("sid_aux_map<br/>usid variant: nexthop + block_len_bytes + csid_len_bytes")]
@@ -262,7 +260,7 @@ uN / uA / uT, the LBS family and the REPLACE family can be registered from a `lo
 
 `End.M.GTP4.E` and `End.M.GTP6.E` accept only an explicit `trigger_prefix` of at most `args_offset × 8` bits: a `locator_ref` would allocate a `/128`, which their DA check rejects at every permitted offset, and the create rolls back.
 
-Omitting `locator_ref.function` allocates a different C-SID on each call and is not idempotent; pin `function` for an upsert of the same `uA` / `End.XLBS` or REPLACE prefix (`uN`, `uT` and `End.LBS` take no function). A pinned function on a `/128` action is not an upsert: repeating the create fails with `ErrFunctionInUse`, because only the function-prefix branch recognizes the entry's own claim. Deleting a SID returns its allocated function to the locator pool once no entry remains at that address, and a `usid` locator cannot be deleted without `force` while any installed SID has the locator's exact prefix as its trigger, whatever its action. For a `locator_ref` registration that allocation also serves as the uSID claim, so the server does not claim it a second time.
+Automatic allocation selects a new function on each call. Pin `locator_ref.function` to update the same prefix (`uN`, `uT` and `End.LBS` take no function). For `uA`, `End.XLBS` and REPLACE, the operator can update an existing operator entry at that exact prefix. For a `/128`, a retry must also match the request identity recorded for that entry. A hold marker cannot establish a live entry. A SID triggered by the exact prefix of a `usid` locator prevents deletion of that locator without `force`, regardless of action.
 
 Registration checks the following.
 
@@ -273,7 +271,7 @@ Registration checks the following.
 - uA's nexthop must be an IPv6 address. It is parsed with `netip.ParseAddr`, and IPv4 literals, IPv4-mapped notation and the unspecified address are rejected
 - A link-local uA nexthop names its interface (`fe80::1%eth0`, or `oif`), and a zone on any other nexthop is rejected. One the data plane cannot forward to (link-local without an interface, multicast, loopback) is accepted with a warning in the log, as for End.X ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency))
 
-uA consumes a 16-bit function CSID, so if a uSID locator contains its prefix, the CSID is reserved in that locator's allocator. Without the reservation, the same CSID could also be allocated to a service SID, and the /128 would win over the /64 in the LPM and replace uA's terminal behavior. Such a collision raises no error at registration and shows up only as misforwarding in the data plane, which makes it hard to track down. The reservation is released when the SID is deleted and when a create is rolled back. A uA registered outside every uSID locator has nothing to collide with, so it is not reserved.
+For example, a service SID allocated at the address of an F3216 uA would win the longest prefix match with its `/128` over the uA’s `/64`. Terminal packets would miss the uA. An entry at an address the locator builds therefore occupies that function regardless of action. Creating a new uA or REPLACE prefix while another SID uses that address is refused. An existing operator prefix can still be updated before and after restart, even when another length shares the address.
 
 ### CLI
 
@@ -345,6 +343,18 @@ For compatibility, the packer can still omit an all-zero argument for a behavior
 If the final entry at SRH index 0 represents several segments, a PSP endpoint immediately before that container pops the SRH when it loads the container ([RFC 9800 §6.3, rule 2](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.3)).
 The remaining NEXT shifts can proceed without the SRH.
 
+For a VPN route with one service SID, the headend checks each packet for room in the SR Policy's last container.
+For example, appending the F3216 service SID `fd00:1:3:4::` to two uN hops packed as `fd00:1:1:2::` gives the destination `fd00:1:1:2:3:4::`.
+The whole path fits in one container, so H.Encaps.Red omits the SRH.
+H.Encaps keeps it.
+With several containers, the PSP rule above also applies to a final NEXT container that includes the service SID.
+
+The block length, block bytes and C-SID width must match, and the free area in the copied container must be all zero.
+NEXT appends the advertised node, function and argument together if they fit in a whole number of slots and all bits beyond them are zero.
+REPLACE checks the block against the full SID at the start of the run and puts the node and function in the next free slot, position K-1 for a trailing `::`.
+This requires an End.DT4, End.DT6 or End.DT46 that accepts the index, advertises the entire remaining space as AL and has a zero argument.
+Otherwise the service SID follows as a full 128-bit entry.
+
 A REPLACE sequence of 1+mK SIDs ends at index 0.
 To follow it with a full SID, the packer can restart the sequence at the penultimate SID and put the last C-SID at K-1 in a fresh container.
 For K=4 and five SIDs A through E, the result in forwarding order is A, [0,0,C,B], D, [0,0,0,E].
@@ -372,6 +382,20 @@ The receiving side decodes the peer's SID Structure into the route, and the appl
 The check does not exclude transposition. FRR transposes the function uSID into the VPN label even with `format usid-f3216`, so transposition cannot serve as a mark of uSID. The decoder folds the label back before the applier runs, so the installed SID is always the full micro-SID. With this relaxation, classic transposed 32/16/16/0 routes (FRR's classic locators have the same shape) also become H.Encaps.Red. RFC 8986, however, allows omitting the SRH for a single segment whatever the SID's origin, and the interop lab has confirmed that FRR's End.DT4 decapsulates an encap without an SRH.
 
 Interop with a third-party implementation is verified in `examples/interop-clab/scenarios/usid-l3vpn-2site/`. An FRR 10.2.1 usid-f3216 locator and a Vinbero uSID locator peer over iBGP, and the scenario checks label folding, the installation of H.Encaps.Red, ping in both directions, and, with tcpdump, that the wire carries no SRH in the Vinbero → FRR direction.
+
+## C-SID packet counters
+
+With `settings.enable_stats: true`, run `vinbero stats show`. Each counter counts a packet at most once, even across tail calls or if forwarding later fails.
+
+To estimate shifts, check the uN, uT, uA and REPLACE slots in `vinbero stats slot show`, keeping in mind that each invocation can perform zero or more shifts.
+
+| Counter | When it increases |
+|---|---|
+| `CSID_END` | The NEXT argument was zero. The endpoint applied the base behavior, including upper-layer processing without an SRH. A zero REPLACE index can advance to another container and does not count. |
+| `CSID_FOLD` | The L3 headend packed the service SID into the last transport container of the SR Policy. |
+| `CSID_FOLD_FALLBACK` | The service SID passed the initial checks, but the headend could not verify the policy version or the copied container. It appended the service SID as a separate segment. |
+
+A missing policy, incompatible blocks or too little room detected in the initial check raise neither fold counter. The byte count uses the frame length at the first occurrence of each event, before encapsulation for the two fold counters.
 
 ## Operational constraints
 

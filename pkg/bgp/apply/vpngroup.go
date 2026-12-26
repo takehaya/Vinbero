@@ -88,8 +88,9 @@ type vpnPath struct {
 	// reduced marks a NEXT-C-SID service SID (the peer's SID Structure
 	// was uSID-shaped): the encap uses H.Encaps.Red, which emits no SRH
 	// for the single-SID case.
-	reduced bool
-	steer   *policyKey
+	reduced             bool
+	foldKind, foldSlots uint8
+	steer               *policyKey
 	// nh is the advertising PE's BGP next hop, the destination the
 	// liveness prober terminates this path's probe at.
 	nh string
@@ -702,7 +703,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// different SR Policies stay steered after aggregation.
 	paths := make([]bpf.EcmpPath, 0, len(ms))
 	for _, m := range ms {
-		entry, err := buildHeadendEntryFrom(src, m.sid, m.reduced)
+		entry, err := m.headendEntry(src)
 		if err != nil {
 			d.failure.log(a.logger, "build ECMP member", err,
 				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.String("sid", m.sid))
@@ -762,7 +763,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 
 	// The trigger mirrors the first member so the fallback forwards the same
 	// way the group's first path would, steering included.
-	trigger, err := buildHeadendEntryFrom(src, ms[0].sid, ms[0].reduced)
+	trigger, err := ms[0].headendEntry(src)
 	if err != nil {
 		d.failure.log(a.logger, "build ECMP trigger", err,
 			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix))
@@ -967,4 +968,14 @@ func (a *Applier) createTrigger(vrfID uint32, fam bgp.Family, prefix string, ent
 // deleteTrigger removes the trigger entry of vrfID.
 func (a *Applier) deleteTrigger(vrfID uint32, fam bgp.Family, prefix string) error {
 	return a.deleteHeadend(vrfID, fam, prefix, bpf.OwnerBGPVPN(a.localASN, ""))
+}
+
+// The group member and the trigger used during an update must agree.
+func (m *vpnPath) headendEntry(src [16]byte) (*bpf.HeadendEntry, error) {
+	entry, err := buildHeadendEntryFrom(src, m.sid, m.reduced)
+	if err != nil {
+		return nil, err
+	}
+	entry.FoldCsidLen, entry.FoldSlots = m.foldKind, m.foldSlots
+	return entry, nil
 }

@@ -391,11 +391,19 @@ sr_policy_map が書き込みを拒んだとき (満杯のときなど) も、SR
 
 ### 転送時の合成
 
-転送のときに初めて、transport と service SID を合成します。policy_id があれば transport テーブルを引き、その transport segment の並びの末尾に、経路自身の service SID をつなげます。これが実際にパケットへ載せる segment list です (RFC 9252 §8)。
+転送時に policy_id で transport を引き、その末尾に経路の service SID をつなげます (RFC 9252 §8)。
+最後の [C-SID container](usid.md) に service SID が収まる場合は、両者を 1 つの entry に詰めます。
+pin した map に畳み込みの情報がない経路や policy が残っていれば、従来どおり別々の entry を使います。
+旧版に戻すと、旧版は追加の情報を読み飛ばします。
+
+service SID を畳み込む余地のある policy には、未使用の 10 番目の slot の先頭から 4〜11 byte 目 (0 起点) に通し番号を記録します。
+畳み込める候補に限り、XDP はコピーの前後に計 2 回、同じ policy を引いて通し番号を確かめます。
+classic End の SID も NEXT の container と同じ位置が 0 になりうるので、詰め方の情報と転送列が同じ書き込みのものかを確かめるためです。
+通し番号がないか途中で変わった場合や、コピーした block や空き領域が条件を満たさない場合は、転送列の後ろに service SID を独立した entry として追加します。
+policy 自体が見つからない場合は、従来どおり service SID に直接送ります。
 
 更新後も `vinbero sr-policy list` には元の SID が並びます。
 パケット上では [C-SID の詰め方](usid.md) が変わり、転送列の 1 entry に入る SID が増える場合があります。
-service SID は引き続き単独の entry に入ります。
 policy を変更すると、転送列と最後の container の空き位置をまとめて `sr_policy_map` に 1 回書き込みます。
 経路の書き直しはありません。
 予約済みの 3 byte は古い版では読み飛ばし、書くときは 0 を入れます。

@@ -88,6 +88,7 @@ type LocalSID struct {
 
 // AllocatedSID is what a declared local SID turned into.
 type AllocatedSID struct {
+	binding   locator.Binding
 	Name      string
 	SID       netip.Addr
 	Locator   string
@@ -443,7 +444,7 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 		return AllocatedSID{}, err
 	}
 	updated := AllocatedSID{
-		Name: name, SID: got.SID, Locator: want.Locator, Structure: st,
+		binding: got.binding, Name: name, SID: got.SID, Locator: want.Locator, Structure: st,
 		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...),
 		decapVRF: want.DecapVRF, argumentLen: want.ArgumentLen, prefixLen: prefixLen, auxIndex: auxIndex,
 	}
@@ -452,6 +453,18 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 	l.mu.Unlock()
 	_ = l.changed(updated.decapVRF, nil)
 	return updated, nil
+}
+
+// Only the allocation returned to this writer can be released after a
+// forced locator replacement. Older allocators use address-only releases.
+func (l *LocalSIDSet) releaseAllocation(sid netip.Addr, b locator.Binding) {
+	if a, ok := l.alloc.(interface {
+		ReleaseBinding(netip.Addr, locator.Binding)
+	}); ok {
+		a.ReleaseBinding(sid, b)
+		return
+	}
+	l.alloc.ReleaseSID(sid)
 }
 
 func (l *LocalSIDSet) allocateAndInstall(
@@ -464,7 +477,7 @@ func (l *LocalSIDSet) allocateAndInstall(
 	if err != nil {
 		return AllocatedSID{}, err
 	}
-	sid, err := l.allocateSID(owner, want)
+	sid, binding, err := l.allocateSID(owner, want)
 	if err != nil {
 		return AllocatedSID{}, fmt.Errorf("local sid %q: allocate from %q: %w", name, want.Locator, err)
 	}
@@ -473,18 +486,18 @@ func (l *LocalSIDSet) allocateAndInstall(
 		if errors.Is(err, errInstallEntryStranded) {
 			l.mu.Lock()
 			current[name] = AllocatedSID{
-				Name: name, SID: sid, Locator: want.Locator, Structure: st,
+				binding: binding, Name: name, SID: sid, Locator: want.Locator, Structure: st,
 				slot: want.Slot, decapVRF: want.DecapVRF,
 				argumentLen: want.ArgumentLen, prefixLen: prefixLen, stranded: true,
 			}
 			l.mu.Unlock()
 			return AllocatedSID{}, err
 		}
-		l.alloc.ReleaseSID(sid)
+		l.releaseAllocation(sid, binding)
 		return AllocatedSID{}, err
 	}
 	allocated := AllocatedSID{
-		Name: name, SID: sid, Locator: want.Locator, Structure: st,
+		binding: binding, Name: name, SID: sid, Locator: want.Locator, Structure: st,
 		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...),
 		decapVRF: want.DecapVRF, argumentLen: want.ArgumentLen, prefixLen: prefixLen, auxIndex: auxIndex,
 	}
@@ -677,17 +690,6 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 	for _, got := range l.draining[owner] {
 		held[got.dispatchPrefix()] = struct{}{}
 	}
-	heldAddrs := make(map[netip.Addr]struct{})
-	for _, byName := range l.live {
-		for _, got := range byName {
-			heldAddrs[got.SID] = struct{}{}
-		}
-	}
-	for _, drains := range l.draining {
-		for _, got := range drains {
-			heldAddrs[got.SID] = struct{}{}
-		}
-	}
 	l.mu.Unlock()
 
 	entries, err := l.sids.ListSidFunctions()
@@ -695,12 +697,8 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 		return fmt.Errorf("local sid: list existing entries: %w", err)
 	}
 	prefixes := make([]string, 0, len(entries))
-	remaining := make(map[netip.Addr]int, len(entries))
 	for prefix := range entries {
 		prefixes = append(prefixes, prefix)
-		if p, err := netip.ParsePrefix(prefix); err == nil {
-			remaining[p.Masked().Addr()]++
-		}
 	}
 	sort.Strings(prefixes)
 
@@ -718,7 +716,9 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 		if err := l.sids.DeleteSidFunction(prefix, owner); err != nil {
 			return fmt.Errorf("local sid: sweep %s: %w", prefix, err)
 		}
-		l.releaseSweptAddress(prefix, heldAddrs, remaining)
+		// Leftovers have no allocation in this run. Removing the key
+		// updates the index. A reservation now at its address is another
+		// caller's, possibly taken just after the delete.
 	}
 
 	// Marked done only now. Setting it up front would turn one transient
@@ -729,26 +729,6 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 	l.swept[owner] = true
 	l.mu.Unlock()
 	return nil
-}
-
-// releaseSweptAddress gives back the function of a swept leftover entry,
-// which the daemon kept from new allocations at start because the entry was
-// installed (export.MarkInstalledSIDs). The function stays in use while a
-// live SID holds the address or another installed entry is still at it (a
-// different prefix length); remaining counts the entries left at each
-// address. The allocator ignores an address it has no binding for or that
-// is reserved.
-func (l *LocalSIDSet) releaseSweptAddress(prefix string, heldAddrs map[netip.Addr]struct{}, remaining map[netip.Addr]int) {
-	p, err := netip.ParsePrefix(prefix)
-	if err != nil || l.alloc == nil {
-		return
-	}
-	addr := p.Masked().Addr()
-	remaining[addr]--
-	if _, held := heldAddrs[addr]; held || remaining[addr] > 0 {
-		return
-	}
-	l.alloc.ReleaseSID(addr)
 }
 
 // ReleaseOwner removes every local SID an owner holds. It is what
@@ -1117,7 +1097,7 @@ func (l *LocalSIDSet) remove(owner bpf.OwnerTag, got AllocatedSID) error {
 	if err := l.removeEntry(owner, got); err != nil {
 		return err
 	}
-	l.alloc.ReleaseSID(got.SID)
+	l.releaseAllocation(got.SID, got.binding)
 	return nil
 }
 

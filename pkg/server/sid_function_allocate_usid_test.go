@@ -158,22 +158,12 @@ func TestAllocateUsidFunctionPrefix_PinnedOwnClaim(t *testing.T) {
 		t.Errorf("the rollback of a re-resolved prefix released the live claim: %v", err)
 	}
 
-	// The claim lookup reads the SID map; with the map closed it fails.
-	if err := s.deleteOneSidFunction(prefix); err != nil {
-		t.Fatalf("delete: %v", err)
-	}
-	if _, _, err := mgr.AllocateSID("loc1", &fn); err != nil {
-		t.Fatalf("hold the function: %v", err)
-	}
+	// A closed map cannot prove a live upsert.
 	if err := objs.Close(); err != nil {
 		t.Fatal(err)
 	}
-	failing := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "loc1", &fn)
-	release, err = s.allocateUsidFunctionPrefix(failing, loc, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, &fn, nil)
-	if release == nil || err == nil || errors.Is(err, locator.ErrFunctionInUse) || failing.TriggerPrefix != "" {
-		t.Fatalf("failed claim lookup: err = %v, trigger = %q, want the lookup error and no trigger", err, failing.TriggerPrefix)
-	}
-	if got := err.Error(); len(got) < 19 || got[:19] != "list SID functions:" {
-		t.Errorf("err = %q, want the lookup error unwrapped by the locator name", got)
+	closed := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "loc1", &fn)
+	if _, err := s.allocateUsidFunctionPrefix(closed, loc, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, &fn, nil); err == nil {
+		t.Fatal("accepted retry without a readable entry")
 	}
 }

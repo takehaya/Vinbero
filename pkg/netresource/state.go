@@ -340,6 +340,8 @@ func WriteFileAtomic(path string, data []byte) error {
 	return writeFileAtomic(path, data)
 }
 
+var errStateRenamed = errors.New("state file replaced but directory sync failed")
+
 // writeFileAtomic writes data to path through a same-directory temp file and
 // a rename, fsyncing both the file and the directory. A crash or an ENOSPC
 // mid-write leaves the previous file intact instead of a truncated one --
@@ -378,9 +380,12 @@ func writeFileAtomic(path string, data []byte) error {
 	}
 	// fsync the directory so the rename itself survives a crash.
 	d, err := os.Open(dir)
-	if err != nil {
-		return err
+	if err == nil {
+		defer func() { _ = d.Close() }()
+		err = d.Sync()
 	}
-	defer func() { _ = d.Close() }()
-	return d.Sync()
+	if err != nil {
+		return fmt.Errorf("%w: %w", errStateRenamed, err)
+	}
+	return nil
 }
