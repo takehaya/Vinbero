@@ -359,3 +359,34 @@ func TestEVPNPeerSlotWaitsForLearnedMACs(t *testing.T) {
 		t.Fatalf("after cleanup, plugin got index %d, err %v, freed notices %d", idx, err, calls)
 	}
 }
+
+// A segment still covers the MACs of departed PEs until the last per-EVI
+// route goes. Retry a failed teardown with all their peers still installed.
+func TestEVPNRetriedSegmentTeardownSharesOneFDBWalk(t *testing.T) {
+	a, dp := peerWriteApplier(t)
+	keep := segPE{3}
+	a.Apply(evpnFrom(evpnPeerA, keep.perES()))
+	a.Apply(evpnFrom(evpnPeerA, keep.perEVI()))
+	for i := 4; i < 12; i++ {
+		pe := segPE{i}
+		a.Apply(evpnFrom(evpnPeerA, pe.perES()))
+		a.Apply(evpnFrom(evpnPeerA, pe.host(pe.rd(), fmt.Sprintf("aa:bb:cc:00:00:%02x", i))))
+		a.Apply(evpnWithdrawFrom(evpnPeerA, pe.perES()))
+	}
+	dp.fdbDelErr = errors.New("busy")
+	a.Apply(evpnWithdrawFrom(evpnPeerA, keep.perEVI()))
+	if len(a.evpn.peers) != 8 || len(a.evpn.esPending) != 1 {
+		t.Fatalf("setup peers=%d pending=%d", len(a.evpn.peers), len(a.evpn.esPending))
+	}
+	dp.fdbDelErr = nil
+	dp.fdbWalks = 0
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	if len(dp.bdPeers) != 0 || len(dp.fdb) != 0 {
+		t.Fatal("state remains")
+	}
+	if dp.fdbWalks != 1 {
+		t.Errorf("retry of segment teardown removed 8 unicast peers and walked the FDB %d times, want 1", dp.fdbWalks)
+	}
+}
