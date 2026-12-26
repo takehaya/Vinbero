@@ -342,4 +342,18 @@ func checkEVPNIndexes(t *testing.T, a *Applier) {
 	}) {
 		t.Fatalf("eviADByES %v, a walk of eviAD finds %v", a.evpn.eviADByES, walked)
 	}
+	macs := map[esDestKey]map[evpnFdbKey]struct{}{}
+	for fk, st := range a.evpn.fdb {
+		if st.esi == ([bpf.ESILen]byte{}) || st.pe == "" {
+			continue
+		}
+		k := esDestKey{bdID: st.bdID, esi: st.esi}
+		if macs[k] == nil {
+			macs[k] = map[evpnFdbKey]struct{}{}
+		}
+		macs[k][fk] = struct{}{}
+	}
+	if !maps.EqualFunc(a.evpn.macsByES, macs, maps.Equal) {
+		t.Fatalf("macsByES %v, a walk of fdb finds %v", a.evpn.macsByES, macs)
+	}
 }

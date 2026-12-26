@@ -342,11 +342,13 @@ type evpnTable struct {
 	esRefusedForeign bool
 	esRefusedLocal   map[[bpf.ESILen]byte]struct{}
 	esReplayOwed     bool
-	// macsByES indexes the installed MACs each PE taught us on each Ethernet
-	// Segment, so a segment that dissolves finds every entry that may point
-	// at its ES peer (segmentMacs). Mass withdraw (RFC 7432 §8.2) goes by
-	// rt2ByES. Guarded by evpnMu, like fdb itself.
-	macsByES map[esMemberKey]map[evpnFdbKey]struct{}
+	// macsByES indexes the installed MACs the PEs taught us on each
+	// Ethernet Segment, by bridge domain and ESI, so a segment that
+	// dissolves finds every entry that may point at its ES peer
+	// (segmentMacs) without a walk of the other segments. Mass withdraw (RFC
+	// 7432 §8.2) goes by rt2ByES. Kept by indexMACByES. Guarded by evpnMu,
+	// like fdb itself.
+	macsByES map[esDestKey]map[evpnFdbKey]struct{}
 
 	// Aliasing state (see evpn_alias.go), guarded by evpnMu like fdb.
 	// esAD records the per-ES Ethernet A-D paths that attach each PE to a
@@ -471,7 +473,7 @@ func newEVPNTable() *evpnTable {
 		fdb:         make(map[evpnFdbKey]evpnFdbState),
 		mcast:       make(map[evpnMcastKey]evpnMcastState),
 		floods:      make(map[evpnPeerKey]*evpnPeerState),
-		macsByES:    make(map[esMemberKey]map[evpnFdbKey]struct{}),
+		macsByES:    make(map[esDestKey]map[evpnFdbKey]struct{}),
 		esMembers:   make(map[[bpf.ESILen]byte]map[string]struct{}),
 		esPaths:     make(map[esPathKey]esPeerKey),
 		esRefs:      make(map[esPeerKey]int),
@@ -752,7 +754,7 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 		a.dropEVPNMac(fk, prev, false)
 	}
 	a.evpn.fdb[fk] = st
-	a.indexMACByES(fk, st)
+	a.indexMACByES(fk, st, true)
 	if a.evpn.macContribs[mk] == nil {
 		a.evpn.macContribs[mk] = make(map[evpnFdbKey]struct{})
 	}
@@ -1497,36 +1499,27 @@ func (a *Applier) deleteLearnedAt(indexes map[bpf.BdPeerKey]struct{}) (map[bpf.B
 	return left, removed, true
 }
 
-// indexMACByES records that one PE taught this MAC on a multi-homed segment,
-// so a per-ES withdraw can find it. A single-homed MAC (all-zero ESI) or one
-// with no identifiable PE is not indexed: neither can be converged off a
-// segment failure. Every multi-homed MAC of the fdb ledger is indexed, with no
-// cap of its own: the index is how a dissolving segment finds the entries
-// that point at its ES peer (segmentMacs), and each {ESI, PE} pair holds at
-// least one ledger MAC, so the ledger already bounds it.
-func (a *Applier) indexMACByES(fk evpnFdbKey, st evpnFdbState) {
+// indexMACByES records, when in is true, that one PE taught this MAC on a
+// multi-homed segment in its bridge domain, and drops the record otherwise.
+// A single-homed MAC (all-zero ESI) or one with no identifiable PE is not
+// indexed: neither can be converged off a segment failure. Every multi-homed
+// MAC of the fdb ledger is indexed, with no cap of its own: the index is how a
+// dissolving segment finds the entries that point at its ES peer
+// (segmentMacs), and each {bridge domain, ESI} key holds at least one ledger
+// MAC, so the ledger already bounds it.
+func (a *Applier) indexMACByES(fk evpnFdbKey, st evpnFdbState, in bool) {
 	var zeroESI [bpf.ESILen]byte
 	if st.esi == zeroESI || st.pe == "" {
 		return
 	}
-	k := esMemberKey{esi: st.esi, pe: st.pe}
+	k := esDestKey{bdID: st.bdID, esi: st.esi}
 	macs := a.evpn.macsByES[k]
-	if macs == nil {
-		macs = make(map[evpnFdbKey]struct{})
-		a.evpn.macsByES[k] = macs
-	}
-	macs[fk] = struct{}{}
-}
-
-// unindexMACByES drops one MAC from the segment index.
-func (a *Applier) unindexMACByES(fk evpnFdbKey, st evpnFdbState) {
-	var zeroESI [bpf.ESILen]byte
-	if st.esi == zeroESI || st.pe == "" {
-		return
-	}
-	k := esMemberKey{esi: st.esi, pe: st.pe}
-	macs := a.evpn.macsByES[k]
-	if macs == nil {
+	if in {
+		if macs == nil {
+			macs = make(map[evpnFdbKey]struct{})
+			a.evpn.macsByES[k] = macs
+		}
+		macs[fk] = struct{}{}
 		return
 	}
 	delete(macs, fk)
@@ -1634,7 +1627,7 @@ func (a *Applier) dropEVPNMac(fk evpnFdbKey, st evpnFdbState, gone bool) {
 			}
 		}
 	}
-	a.unindexMACByES(fk, st)
+	a.indexMACByES(fk, st, false)
 	a.removeIRBNeighContribLocked(fk, st)
 	a.releaseEVPNMacPeer(st)
 }

@@ -1121,14 +1121,9 @@ func (a *Applier) fdbTargetIndex(st evpnFdbState) (uint16, bool) {
 // and remove others in the index.
 func (a *Applier) segmentMacs(dk esDestKey) []evpnFdbKey {
 	var out []evpnFdbKey
-	for k, macs := range a.evpn.macsByES {
-		if k.esi != dk.esi {
-			continue
-		}
-		for fk := range macs {
-			if st, ok := a.evpn.fdb[fk]; ok && st.bdID == dk.bdID {
-				out = append(out, fk)
-			}
+	for fk := range a.evpn.macsByES[dk] {
+		if _, ok := a.evpn.fdb[fk]; ok {
+			out = append(out, fk)
 		}
 	}
 	slices.SortFunc(out, func(x, y evpnFdbKey) int {
