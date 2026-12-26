@@ -379,7 +379,7 @@ controller、build の toolchain、host で値は変わるので、実際の値�
 
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
-| `ro_enforce` | string | `warn` | `warn` は共有の読み取り専用 map への書き込みを log に出して plugin を読み込むが、integrity map (SID の table、`tailcall_ctx_map`、FDB と BD peer の map、PROG_ARRAY) への書き込みは、このキーによらず拒否する。`enforce` はどちらも拒否する。ほかの値は warning を出して `warn` として扱う |
+| `ro_enforce` | string | `warn` | `PluginRegister` が、validator の見つけた書き込みをどう扱うか。`warn` は log に出して登録を続けるが、`BPF_F_RDONLY_PROG` を持つ共有の読み取り専用 map 24 個への書き込みは kernel が拒否するので、読み込めるのは `headend_l2_ext_map` と、[plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-map) に並ぶ helper 経由の書き込みだけです。integrity map (`sid_function_map`、`sid_aux_map`、`tailcall_ctx_map`、`fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`esi_peer_map`、`mup_uplink_v4_map`、`mup_uplink_v6_map`、`sr_policy_map` と dispatch の PROG_ARRAY 4 つ) への書き込みは、このキーによらず拒否します。`enforce` はどちらの登録も拒否します。ほかの値は warning を出して `warn` として扱います |
 
 `vinbero plugin validate` は、このキーによらず常に `enforce` として報告します ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-map))。
 
@@ -396,8 +396,8 @@ speaker 自身の identity と、何を originate するかの設定です。
 | `listen_port` | int32 | `-1` | 相手からの session を受ける TCP の port。`-1` は listener を開かず、host の BGP daemon と同居して自分からだけ接続します。`0` は 179 です。listener は設定した peer を追加した後に開きます |
 | `source_locator` | string | — | BGP が入れた headend の SRv6 encap の外側の送信元を base から与える locator の名前。prober が `next_hop` を読まないときの送信元にもなります。locator より先に受けた経路は、登録された時点で書きます |
 | `auto_advertise` | bool | `false` | binding の `redistribute` が選ぶ VRF 内の経路を、`BgpRouteService` の呼び出しなしで広告する |
-| `evpn_auto_advertise` | bool | `false` | ローカルで学習した bridge の MAC (RT2) と、bridge domain の RT3 / RT4 を、RPC なしで広告する |
-| `next_hop` | string | — | exporter が originate する経路の BGP next hop。EVPN の RT4 だけは、どの PE も DF の候補を同じ順に並べられるよう、Ethernet Segment の `local_pe_src_addr` を使います。この PE 自身の、local な interface に付いた address です。`auto_advertise` では必須で、広告に使える IPv6 address が無いと exporter は起動しません。EVPN でも、これが無いと bridge domain を有効にできませんが、起動時はその失敗を log に出して node の残りは起動します。IPv4、`::`、loopback、link-local、multicast は拒否し、locator の base は使えません |
+| `evpn_auto_advertise` | bool | `false` | ローカルで学習した bridge の MAC (RT2)、bridge domain の RT3、`rd` を持つ local attached の Ethernet Segment ごとの RT4 を、RPC なしで広告する |
+| `next_hop` | string | — | exporter が originate する経路の BGP next hop。EVPN の RT4 だけは、どの PE も DF の候補を同じ順に並べられるよう、Ethernet Segment の `local_pe_src_addr` を使います。この PE 自身の、local な interface に付いた address です。`auto_advertise` では必須で、広告に使える IPv6 address が無いと exporter は起動しません。EVPN auto-advertise でも、これが無いと bridge domain を有効にできませんが、起動時はその失敗を log に出して node の残りは起動します。IPv4、`::`、loopback、link-local、multicast は拒否し、locator の base は使えません |
 | `underlay_redistribute` | 文字列の list | 空 | main table の IPv6 prefix を IPv6 unicast として広告する protocol。`connected` (kernel の経路) と `static` (`RTPROT_STATIC` だけ。`ip route add` をそのまま使うと `RTPROT_BOOT` になり、広告しません)。空なら underlay の広告はしません。`auto_advertise` のときだけ効きます |
 | `underlay_max_prefixes` | uint32 | `0` | 広告する underlay の prefix の上限。0 で無制限 |
 | `sr_policy_max_policies` | uint32 | `0` | `SrPolicyService` が持つ local の SR Policy の上限。0 で無制限。超える作成は、このキーを示す error で失敗します |
@@ -421,7 +421,7 @@ bgp:
 
 ### `bgp.global.opaque_families[]`
 
-NLRI を control-plane plugin が定義する family です。session の開始前に GoBGP へ登録するので、`families` の list と graceful restart のキーから名前で指定でき、RD を持つ family は `vrf_bindings` からも指定できます。
+NLRI を control-plane plugin が定義する family です。session の開始前に GoBGP へ登録するので、`families` の list、policy の statement の `conditions.families`、graceful restart のキーから名前で指定でき、RD を持つ family は `vrf_bindings` からも指定できます。
 
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
@@ -494,7 +494,7 @@ session 1 つ分の TCP-MD5 か TCP-AO です。secret は参照だけを書き�
 | `tcp_ao_keychain` | string | — | `bgp.tcp_ao_keychains[]` の entry の名前。`tcp_ao` では必須です |
 | `tcp_ao_send_id` | uint32 | `0` | この peer が送信に使う key (0..255) |
 
-mode ごとに書ける field は決まっています。`none` は secret も keychain も取らず、`md5` は `md5_password_ref` だけ、`tcp_ao` は keychain と send ID だけです。peer group と違う mode は、どちらも mode を書いたときにだけ衝突し、send ID が 0 の `tcp_ao` の peer は、send ID が 0 でない group と衝突します。secret は session の開始前に読み、読めなければ起動を止めます。pending の peer だけは待ち続け、その理由で再試行します。
+mode ごとに書ける field は決まっています。`none` は secret も keychain も取らず、`md5` は `md5_password_ref` だけ、`tcp_ao` は keychain と send ID だけで、ほかの mode に書いた send ID は無視します。peer group と違う mode は、どちらも `md5` か `tcp_ao` を書いたときに衝突します。`mode: none` や `auth` の無い peer は、group の認証を切るのではなく、group の mode と secret を引き継ぎます。send ID が 0 の `tcp_ao` の peer は、send ID が 0 でない group と衝突します。secret は session の開始前に読み、読めなければ起動を止めます。pending の peer だけは待ち続け、その理由で再試行します。
 
 ### `bgp.peers[].bfd.*`
 
@@ -515,7 +515,7 @@ session 1 つ分の BFD です。
 |---|---|---|---|
 | `name` | string | — | 必須で、重複できません |
 | `peer_asn` | uint32 | — | 所属する peer の AS |
-| `description` | string | — | 所属する peer の status に出す自由な文章 |
+| `description` | string | — | peer group 自身の status に出す自由な文章。所属する peer には渡さず、peer の status は自分の `description` を出します |
 | `local_address` | string | — | 所属する peer の session の送信元 address |
 | `hold_time_sec` | uint32 | `90` | 3..65535 |
 | `keepalive_sec` | uint32 | `hold_time_sec` の 3 分の 1 | `hold_time_sec` より小さくします |
@@ -593,7 +593,7 @@ policy が照合する名前付きの集合です。runtime では同じもの�
 
 ### `bgp.policy_assignments[]`
 
-どの session に、どちらの向きで、どの policy を当てるかです。runtime では同じものを `BgpPolicyAssignmentSet` で書きます。
+どの session に (または全体に)、どちらの向きで、どの policy を当てるかです。runtime では同じものを `BgpPolicyAssignmentSet` で書きます。
 
 | キー | 型 | 説明 |
 |---|---|---|
@@ -612,7 +612,7 @@ VRF と route target の binding を、BGP session が経路を受け取り始�
 |---|---|---|---|
 | `vrf_name` | string | — | binding が属する VRF。必須で、ファイルの中で重複できません |
 | `rd` | string | — | auto-advertise が originate する経路の route distinguisher。auto-advertise には必須で、受信だけの binding は省略できます |
-| `default_locator` | string | — | VRF の service SID を作る locator。auto-advertise と EVPN には必須です |
+| `default_locator` | string | — | VRF の service SID を作る locator。auto-advertise では `endpoint_behavior` が plugin の SID を指す場合を除いて必須で、EVPN auto-advertise でも必須です。受信だけの binding は省略できます |
 | `families.<name>.route_targets[].rt` | string | — | その family の route target。`<name>` は `vpnv4`、`vpnv6`、`evpn`、`mup_ipv4`、`mup_ipv6`、または RD を持つ opaque family です |
 | `families.<name>.route_targets[].direction` | string | both | `import`、`export`、`both`。空は `both` です |
 | `import_rts` / `export_rts` | 文字列の list | 空 | 旧形式の平らな書き方。`vpnv4` と `vpnv6` にだけ展開するので、EVPN の binding は `families` で書きます。`families` とは併用できません |

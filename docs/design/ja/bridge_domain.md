@@ -176,7 +176,7 @@ SRv6パケット → End.DT2 decap → inner frame:
 
 次にこのMACへのユニキャストが来たら、BUM floodせずに直接PE3へSRv6 encapします。
 
-End.DT2 が遠くの MAC を学習するのは、フレームの外側の送信元が、その BD の peer の逆引きの key と一致したときだけです。key は peer の `remote_src_addr`、省略時は `src_addr` です (上の ③)。EVPN の peer は、広告する PE のアドレスが key になります。`peer create` で作った operator の peer は、要求の `remote_src_addr` に相手の送信元を書かない限り自分の `src_addr` が key なので、相手が自分のアドレスで送ってくる場合は `remote_src_addr` を書いてください。書かないと何も学習せず、相手側の MAC 宛てのユニキャストは全 peer への flood のままです。
+End.DT2 が遠くの MAC を学習するのは、フレームの外側の送信元が、その BD の peer の逆引きの key と一致したときだけです。key は peer の `remote_src_addr`、省略時は `src_addr` です (上の ③)。EVPN の peer の key は、広告する SRv6 SID から作る locator の base (その外側の送信元) で、BGP next hop ではありません。`peer create` で作った operator の peer は、要求の `remote_src_addr` に相手の送信元を書かない限り自分の `src_addr` が key なので、相手が自分のアドレスで送ってくる場合は `remote_src_addr` を書いてください。書かないと何も学習せず、相手側の MAC 宛てのユニキャストは全 peer への flood のままです。
 
 ### 学習の保護
 

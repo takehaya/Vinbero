@@ -176,7 +176,7 @@ SRv6 packet → End.DT2 decap → inner frame:
 
 The next time unicast to this MAC arrives, it is SRv6-encapsulated straight to PE3 instead of being flooded as BUM.
 
-End.DT2 learns a remote MAC only when the outer source of the frame is the reverse key of a peer of the BD: that peer's `remote_src_addr`, or its `src_addr` when `remote_src_addr` is left out (③ above). An EVPN peer is keyed on the advertising PE's address. An operator peer made with `peer create` is keyed on its own `src_addr` unless the request names the far PE's source in `remote_src_addr`, so set `remote_src_addr` whenever the far PE sends with its own address; otherwise nothing is learned and unicast to the far side keeps being flooded to every peer.
+End.DT2 learns a remote MAC only when the outer source of the frame is the reverse key of a peer of the BD: that peer's `remote_src_addr`, or its `src_addr` when `remote_src_addr` is left out (③ above). An EVPN peer is keyed on the locator base derived from the SRv6 SID it advertises (its outer source), not on its BGP next hop. An operator peer made with `peer create` is keyed on its own `src_addr` unless the request names the far PE's source in `remote_src_addr`, so set `remote_src_addr` whenever the far PE sends with its own address; otherwise nothing is learned and unicast to the far side keeps being flooded to every peer.
 
 ### Protecting what was learned
 

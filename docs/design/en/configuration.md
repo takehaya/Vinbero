@@ -379,7 +379,7 @@ How `PluginRegister` treats a plugin that the validator finds writing a map the 
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `ro_enforce` | string | `warn` | `warn` logs a write to a shared read-only map and still loads the plugin, but a write to an integrity map (the SID tables, `tailcall_ctx_map`, the FDB and BD peer maps, the PROG_ARRAYs) is refused whatever this key says. `enforce` refuses both. Any other value logs a warning and acts as `warn` |
+| `ro_enforce` | string | `warn` | What `PluginRegister` does with a write the validator finds. `warn` logs it and lets the registration go on, but the kernel still rejects a write to the 24 shared read-only maps that carry `BPF_F_RDONLY_PROG`, so only `headend_l2_ext_map`, and writes through the helpers listed in [plugin-sdk.md](plugin-sdk.md#ro-maps-enforced-by-the-kernel), still load. A write to an integrity map (`sid_function_map`, `sid_aux_map`, `tailcall_ctx_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_peer_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `sr_policy_map` and the four dispatch PROG_ARRAYs) is refused whatever this key says. `enforce` refuses every such registration. Any other value logs a warning and acts as `warn` |
 
 `vinbero plugin validate` always reports as with `enforce`, whatever this key says ([plugin-sdk.md](plugin-sdk.md#ro-maps-enforced-by-the-kernel)).
 
@@ -396,8 +396,8 @@ The speaker's own identity and the switches for what it originates.
 | `listen_port` | int32 | `-1` | TCP port for inbound sessions. `-1` opens no listener, so the daemon coexists with a host BGP daemon and only dials out; `0` is 179. The listener opens after the configured peers are added |
 | `source_locator` | string | — | Name of the locator whose base is the outer source of the SRv6 encap for BGP-installed headends, and the prober's fallback source. A route received before the locator exists is written once it is registered |
 | `auto_advertise` | bool | `false` | Advertise the VRF-local prefixes that a binding's `redistribute` selects, without a `BgpRouteService` call |
-| `evpn_auto_advertise` | bool | `false` | Advertise locally learned bridge MACs (RT2) and the RT3/RT4 of a bridge domain without an RPC |
-| `next_hop` | string | — | IPv6 next hop on the routes the exporters originate, except the EVPN RT4, which names the Ethernet Segment's `local_pe_src_addr` so that every PE orders the DF candidates the same way. It is this PE's own address, on a local interface. Required when `auto_advertise` is on: the exporter refuses to start without a routable IPv6 address. Without one a bridge domain cannot be enabled for EVPN either, though at boot that failure is logged and the rest of the node starts. IPv4, `::`, loopback, link-local and multicast are refused, and it must not be a locator base |
+| `evpn_auto_advertise` | bool | `false` | Advertise locally learned bridge MACs (RT2), the RT3 of a bridge domain, and the RT4 of each locally attached Ethernet Segment that has an `rd`, without an RPC |
+| `next_hop` | string | — | IPv6 next hop on the routes the exporters originate, except the EVPN RT4, which names the Ethernet Segment's `local_pe_src_addr` so that every PE orders the DF candidates the same way. It is this PE's own address, on a local interface. Required when `auto_advertise` is on: the exporter refuses to start without a routable IPv6 address. Without one a bridge domain cannot be enabled for EVPN auto-advertise either, though at boot that failure is logged and the rest of the node starts. IPv4, `::`, loopback, link-local and multicast are refused, and it must not be a locator base |
 | `underlay_redistribute` | list of strings | empty | Protocols whose main-table IPv6 prefixes are advertised as IPv6 unicast: `connected` (kernel routes) and `static` (`RTPROT_STATIC` only; an unqualified `ip route add` uses `RTPROT_BOOT` and is not advertised). Empty means no underlay advertisement. Applied only with `auto_advertise` |
 | `underlay_max_prefixes` | uint32 | `0` | Cap on the underlay prefixes advertised. 0 means unlimited |
 | `sr_policy_max_policies` | uint32 | `0` | Cap on the local SR Policies `SrPolicyService` holds. 0 means unlimited; a create past it fails with a message naming this key |
@@ -421,7 +421,7 @@ With `auto_advertise`, a binding without `redistribute` is receive-only, and one
 
 ### `bgp.global.opaque_families[]`
 
-A family whose NLRI a control-plane plugin defines. It is registered with GoBGP before the session starts, so `families` lists and the graceful restart keys can name it, and a `vrf_bindings` entry can when the family carries an RD.
+A family whose NLRI a control-plane plugin defines. It is registered with GoBGP before the session starts, so `families` lists, a policy statement's `conditions.families` and the graceful restart keys can name it, and a `vrf_bindings` entry can when the family carries an RD.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
@@ -494,7 +494,7 @@ TCP-MD5 or TCP-AO for one session. Secrets are referenced, never written here.
 | `tcp_ao_keychain` | string | — | Name of a `bgp.tcp_ao_keychains[]` entry. Required with `tcp_ao` |
 | `tcp_ao_send_id` | uint32 | `0` | The key this peer sends with (0..255) |
 
-Each mode takes only its own fields: `none` takes neither a secret nor a keychain, `md5` takes only `md5_password_ref`, and `tcp_ao` takes only the keychain and the send ID. A peer cannot use a different mode from its peer group when both name one, and a `tcp_ao` peer whose send ID is 0 conflicts with a group whose send ID is not 0. The secret is read before the session starts; one that cannot be read stops the start, while a peer that is already pending keeps waiting and retries with that reason.
+Each mode takes only its own fields: `none` takes neither a secret nor a keychain, `md5` takes only `md5_password_ref`, and `tcp_ao` takes only the keychain and the send ID; a send ID written under another mode is ignored. A peer cannot use a different authentication mode from its peer group when both name one (`md5` and `tcp_ao` conflict), and `mode: none` or no `auth` block does not turn the group's authentication off: the peer takes the group's mode and secret. A `tcp_ao` peer whose send ID is 0 conflicts with a group whose send ID is not 0. The secret is read before the session starts; one that cannot be read stops the start, while a peer that is already pending keeps waiting and retries with that reason.
 
 ### `bgp.peers[].bfd.*`
 
@@ -515,7 +515,7 @@ Settings shared by several peers. A peer that names a group takes the group's se
 |---|---|---|---|
 | `name` | string | — | Required, and unique |
 | `peer_asn` | uint32 | — | The members' AS |
-| `description` | string | — | Free text shown in the members' status |
+| `description` | string | — | Free text shown in the peer group's own status; it is not copied to the members, whose status shows their own `description` |
 | `local_address` | string | — | Source address of the members' sessions |
 | `hold_time_sec` | uint32 | `90` | 3..65535 |
 | `keepalive_sec` | uint32 | a third of `hold_time_sec` | Must be smaller than it |
@@ -612,7 +612,7 @@ Creates the bindings between VRFs and route targets before the BGP sessions star
 |---|---|---|---|
 | `vrf_name` | string | — | The VRF the binding belongs to. Required, and unique in the file |
 | `rd` | string | — | Route distinguisher for the routes auto-advertise originates. Required for auto-advertise; a receive-only binding may leave it out |
-| `default_locator` | string | — | Locator that mints the VRF's service SIDs. Required for auto-advertise and for EVPN |
+| `default_locator` | string | — | Locator that mints the VRF's service SIDs. Required for auto-advertise unless `endpoint_behavior` names a plugin's SID, and for EVPN auto-advertise; a receive-only binding may leave it out |
 | `families.<name>.route_targets[].rt` | string | — | A route target of that family. `<name>` is `vpnv4`, `vpnv6`, `evpn`, `mup_ipv4`, `mup_ipv6` or an opaque family that carries an RD |
 | `families.<name>.route_targets[].direction` | string | both | `import`, `export` or `both`; empty means `both` |
 | `import_rts` / `export_rts` | list of strings | empty | The legacy flat form. It expands to `vpnv4` and `vpnv6` only, so an EVPN binding needs `families`. Cannot be combined with `families` |
