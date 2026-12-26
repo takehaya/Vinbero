@@ -343,15 +343,8 @@ func TestSweepStaleBothReplaceKeys(t *testing.T) {
 	f.owners["fd00:1:1:10::/128"] = bpf.OwnerBuiltin
 	f.owners["fd00:1:1:10::/64"] = bpf.OwnerBuiltin
 	s := MarkInstalledSIDs(f, m, zap.NewNop())
-	var changed []netip.Addr
-	records := &ServiceSIDRecords{}
-	records.SetServiceChangeHook(func(sid netip.Addr) { changed = append(changed, sid) })
-	s.SetServiceSIDRecords(records)
 	if n := s.SweepStale(); n != 2 {
 		t.Fatalf("swept %d", n)
-	}
-	if !slices.Equal(changed, []netip.Addr{netip.MustParseAddr("fd00:1:1:10::")}) {
-		t.Fatalf("service changes %v, want one for the function prefix", changed)
 	}
 	fn := uint32(0x10010)
 	if _, _, err := m.AllocateSID("outer", &fn); err != nil {

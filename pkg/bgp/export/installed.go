@@ -25,11 +25,10 @@ type InstalledSIDOps interface {
 // InstalledSIDs remembers the exact keys of earlier exporter entries
 // awaiting a sweep. Allocation reads the current SID index independently.
 type InstalledSIDs struct {
-	mu      sync.Mutex
-	sidOps  InstalledSIDOps
-	logger  *zap.Logger
-	stale   map[netip.Prefix]staleEntry
-	records *ServiceSIDRecords
+	mu     sync.Mutex
+	sidOps InstalledSIDOps
+	logger *zap.Logger
+	stale  map[netip.Prefix]staleEntry
 }
 
 // staleEntry is what a stale exporter SID's entry held when it was marked;
@@ -103,17 +102,6 @@ func (s *InstalledSIDs) KeepUnbound() {
 	maps.DeleteFunc(s.stale, func(_ netip.Prefix, st staleEntry) bool { return st.unbound })
 }
 
-// SetServiceSIDRecords connects the sweep to the same route refresh as
-// the exporters. A retry of the initial sweep can already be running.
-func (s *InstalledSIDs) SetServiceSIDRecords(records *ServiceSIDRecords) {
-	if s == nil {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.records = records
-}
-
 // SweepStale deletes the earlier run's exporter SIDs nothing took back and
 // releases their functions, and returns how many it removed. A function is
 // released only after its entry was deleted; one whose delete failed stays
@@ -144,9 +132,6 @@ func (s *InstalledSIDs) SweepStale() int {
 		}
 		return sids[i].Addr().Less(sids[j].Addr())
 	})
-	// The host and prefix of an interrupted migration are consecutive.
-	// Refresh the address once, after both removals have been attempted.
-	changed := sids[:0]
 	n := 0
 	for _, p := range sids {
 		sid := p.Addr()
@@ -162,13 +147,8 @@ func (s *InstalledSIDs) SweepStale() int {
 			continue
 		}
 		delete(s.stale, p)
-		if len(changed) == 0 || changed[len(changed)-1].Addr() != sid {
-			changed = append(changed, p)
-		}
 		n++
-	}
-	for _, p := range changed {
-		s.records.serviceChanged(serviceKey{prefix: p})
+
 	}
 	if n > 0 {
 		s.logger.Info("removed the earlier run's exporter SIDs nothing took back", zap.Int("sids", n))

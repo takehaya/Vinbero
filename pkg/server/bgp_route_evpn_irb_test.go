@@ -285,27 +285,6 @@ func TestBgpRoute_DualTLVEvpnMac_ReplaceCSIDAttrsAndRestore(t *testing.T) {
 		t.Fatalf("Restore: %v", err)
 	}
 	checkPushed("restore", fe2.pushed)
-
-	// Only the first MAC uses this L3 SID. A service reinstall must
-	// preserve the other TLV and leave the two unrelated MACs alone.
-	srv := &Server{bgpRouteSrv: s2, mupSrv: NewMupServer(nil, "", 0, nil, locs)}
-	p := netip.MustParsePrefix("fd00:aabb:ccdd:1111:20::/80")
-	delete(installed.entries, p)
-	srv.FollowServiceSID(p.Addr())
-	if len(fe2.pushed) != 4 || fe2.pushed[3].L3SIDStructure.ArgumentLen != 0 || fe2.pushed[3].SIDStructure != wantStruct {
-		t.Fatalf("L3 fallback after restore: %+v", fe2.pushed)
-	}
-	l2 := netip.MustParsePrefix("fd00:aabb:ccdd:1111:10::/80")
-	delete(installed.entries, l2)
-	srv.FollowServiceSID(l2.Addr())
-	if len(fe2.pushed) != 7 {
-		t.Fatalf("L2 fallback pushed %d MACs, want 3", len(fe2.pushed)-4)
-	}
-	for _, r := range fe2.pushed[4:] {
-		if r.SIDStructure.ArgumentLen != 0 {
-			t.Fatalf("L2 fallback: %+v", r)
-		}
-	}
 }
 
 func TestReplaceServiceOperatorHostShadowsPrefix(t *testing.T) {

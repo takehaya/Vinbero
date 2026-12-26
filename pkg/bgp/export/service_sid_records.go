@@ -79,35 +79,12 @@ type ServiceSIDStore interface {
 // same VRF or bridge domain and locator. A nil *ServiceSIDRecords records
 // nothing.
 type ServiceSIDRecords struct {
-	mu              sync.Mutex
-	store           ServiceSIDStore
-	logger          *zap.Logger
-	recs            map[netip.Addr]ServiceSIDRecord
-	byKey           map[serviceSIDKey]map[netip.Addr]struct{}
-	reserved        map[serviceSIDKey]reservedServiceSID
-	onServiceChange func(netip.Addr)
-}
-
-// SetServiceChangeHook registers the operator route handler before export
-// starts. The hook runs outside the records and SID map locks, but under
-// the exporter's lock and must not call back into the exporter.
-func (r *ServiceSIDRecords) SetServiceChangeHook(f func(netip.Addr)) {
-	r.onServiceChange = f
-}
-
-// A saved address may come back at /128. Conversely a prefix installed
-// during a rebind may be removed again if a later step fails. Recheck
-// operator routes on both changes, including rollback and restart sweep.
-func (r *ServiceSIDRecords) serviceChanged(k serviceKey) {
-	// An orphan or a stale key may have no recorded layout. Recheck
-	// hosts too in that case: a locator may have returned before the
-	// sweep, and a DSD takes its endpoint behavior from the host.
-	if r == nil || r.onServiceChange == nil || !k.prefix.IsValid() {
-		return
-	}
-	if !k.layout.Prefix.IsValid() || k.prefix.Bits() < 128 || k.layout.Behavior == locator.BehaviorReplaceCSID {
-		r.onServiceChange(k.prefix.Addr())
-	}
+	mu       sync.Mutex
+	store    ServiceSIDStore
+	logger   *zap.Logger
+	recs     map[netip.Addr]ServiceSIDRecord
+	byKey    map[serviceSIDKey]map[netip.Addr]struct{}
+	reserved map[serviceSIDKey]reservedServiceSID
 }
 
 // NewServiceSIDRecords loads the records of the earlier run from store.
@@ -278,21 +255,14 @@ func (r *ServiceSIDRecords) ReleaseUnclaimed(locators *locator.Manager) {
 	if r == nil {
 		return
 	}
-	var released []netip.Addr
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if locators != nil {
 		for _, res := range r.reserved {
 			locators.ReleaseBinding(res.sid, res.binding)
-			released = append(released, res.sid)
 		}
 	}
 	clear(r.reserved)
-	r.mu.Unlock()
-	// Operator routes may already have been restored using the
-	// reservation's locator rather than the longest matching one.
-	for _, sid := range released {
-		r.serviceChanged(serviceKey{prefix: hostKey(sid)})
-	}
 }
 
 // PruneInactive forgets every record whose SID is not in active and writes
@@ -389,7 +359,6 @@ func allocatePreferredOrNewUsable(
 			return res.sid, res.binding, nil
 		}
 		locators.ReleaseBinding(res.sid, res.binding)
-		records.serviceChanged(serviceKey{prefix: hostKey(res.sid)})
 	} else if saved, ok := records.lookupPreferred(key); ok {
 		if loc, ok := locators.Get(locatorName); ok {
 			if fn, ok := loc.CanonicalFunction(saved); ok {

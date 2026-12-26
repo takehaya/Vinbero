@@ -923,10 +923,6 @@ func run(cliCtx *cli.Context) error {
 	}
 
 	srv := server.NewServer(cfg, vin.GetMapOperations(), vin.GetResourceManager(), vin.GetFDBWatcher(), locatorMgr, vrfBgpMgr, bc.advertiser, bc.srPolicyAdv, bc.evpnAdv, bc.mupAdv, bc.applier, bc.vrfExp, bc.evpnCoord, bc.evpnES, vpnReplay, lg)
-	if bc.serviceSIDRecords != nil {
-		bc.serviceSIDRecords.SetServiceChangeHook(srv.FollowServiceSID)
-		bc.installedSIDs.SetServiceSIDRecords(bc.serviceSIDRecords)
-	}
 	srv.SetNeighWatcher(vin.GetNeighWatcher())
 	srv.SetDeviceAttacher(vin)
 	// The local MUP routes take attributes from the SID function covering
