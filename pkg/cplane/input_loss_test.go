@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -2723,4 +2724,39 @@ func TestLossBeforePruningLeavesTheReplayUnpublished(t *testing.T) {
 	}
 	p.sweepCondemned(false, false)
 	wantOwned(t, p, f, "10.1.0.0/24/1")
+}
+
+func TestCleanupDoesNotExtendTStale(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, f, d := lossOps(t, lossKeep)
+		a, b := lossRoute(t, "fd00:2::1"), lossRoute(t, "fd00:2::2")
+		tr := d.sources
+		tr.see(a, 1)
+		installVPNGroup(t, p, handVPNRoute(t, d, a, 1))
+		if err := putGroups(p, vpnGroup("no-source", "vpn", "10.1.9.0/24")); err != nil {
+			t.Fatal(err)
+		}
+		f.beforeDelete = func(prefix string) {
+			if prefix == "10.1.9.0/24" {
+				time.Sleep(3 * time.Second)
+			}
+		}
+		tr.see(b, 2)
+		tr.dropped(b, 2)
+		p.noteInputLoss()
+		// The two wakeups coalesced while the worker was blocked. No more input.
+		s := startSweeper(func() time.Time {
+			next := p.sweepCondemned(false, false)
+			if !next.IsZero() {
+				time.Sleep(time.Second) // other work before the timer is reset
+			}
+			return next
+		})
+		defer s.close()
+		tr.wake = s.wake
+		s.wake()
+		time.Sleep(tr.stale + time.Millisecond)
+		synctest.Wait()
+		wantOwned(t, p, f)
+	})
 }

@@ -1536,9 +1536,9 @@ func (t *sourceTracker) noteRemoval(now time.Time, failed int, err error) {
 	t.logger.Debug("a group naming a source that is no longer live still cannot be removed", zap.Error(err))
 }
 
-// nextWake is how long until a condemnation or a retry is due, zero when
+// nextWake is when a condemnation or a retry is due, zero when
 // none is waiting.
-func (t *sourceTracker) nextWake(now time.Time) time.Duration {
+func (t *sourceTracker) nextWake() time.Time {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var next time.Time
@@ -1558,10 +1558,7 @@ func (t *sourceTracker) nextWake(now time.Time) time.Duration {
 			next = at
 		}
 	}
-	if next.IsZero() {
-		return 0
-	}
-	return max(next.Sub(now), time.Millisecond)
+	return next
 }
 
 // pendingRemovals is how many condemned groups are still installed.
