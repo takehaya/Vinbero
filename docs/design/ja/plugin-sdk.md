@@ -226,7 +226,7 @@ pointer がどこを指し得るかは、制御フローに沿って追います
 - context から読んだ値と、helper が stack に書いた byte は、pointer かもしれないものとして扱います。
 - callback として区別するのは、program が address を取る関数のうち、命令の順で最初の 63 個だけです。それより後の関数はどれでもあり得るものとして扱うので、64 個目以降の関数を callback にして呼び出し元の stack の pointer を渡すと、自分自身を呼ぶ関数として拒否されることがあります。
 
-`vinbero plugin validate` は常に拒否します。server では `settings.validate.ro_enforce` で、書き込みを log に残して load する `warn` (既定) と、登録を拒否する `enforce` を選びます。**integrity map** に届き得る書き込みと、entry の本体で経路によっては書き込み先を求められない store は、`warn` でも登録できません。integrity map は dispatch と scope の検査が中身を信頼する共有 map (`pkg/bpf/plugin_validate.go`) です。該当するのは `fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`esi_peer_map`、`mup_uplink_v4_map`、`mup_uplink_v6_map`、`tailcall_ctx_map`、`sid_aux_map`、`sid_function_map`、`sr_policy_map`、および 4 本の plugin 用 `PROG_ARRAY` (`sid_endpoint_progs`、`headend_v4_progs`、`headend_v6_progs`、`headend_l2_progs`) です。
+`vinbero plugin validate` は常に拒否します。server では `settings.validate.ro_enforce` で、書き込みを log に残して load する `warn` (既定) と、登録を拒否する `enforce` を選びます。**integrity map** に届き得る書き込みと、entry の本体で経路によっては書き込み先を求められない store は、`warn` でも登録できません。integrity map は dispatch と scope の検査が中身を信頼する read-only の共有 map (`pkg/bpf/plugin_validate.go`) です。該当するのは `fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`esi_peer_map`、`mup_uplink_v4_map`、`mup_uplink_v6_map`、`tailcall_ctx_map`、`sid_aux_map`、`sid_function_map`、`sr_policy_map` です。4 本の plugin 用 `PROG_ARRAY` は read-only ではないので、この検査の対象外です。宣言した中身と tail call は別に検査します。
 
 この検査が拒否する書き方と、その代わりの書き方を次の表に挙げます。厳密な規則は `pkg/bpf/plugin_dataflow.go` のコメントにあります。
 
