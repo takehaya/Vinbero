@@ -10,10 +10,10 @@
  * (sid_function_map / sid_aux_map / fdb_map / headend_*_map /
  * sr_policy_map / stats_map) as read-only; writing corrupts the data plane
  * or stats observed by user space. scratch_map is per-CPU and safe for
- * transient buffering. sr_policy_map does not carry BPF_F_RDONLY_PROG
- * yet: unlike the other maps no vinbero program writes, only the
- * load-time validator refuses a plugin store into it, and it cannot follow
- * every pointer (plugin-sdk.md, "known gap"). Earlier vinbero
+ * transient buffering. sr_policy_map and headend_l2_ext_map do not carry
+ * BPF_F_RDONLY_PROG: no vinbero program writes either, so only the
+ * load-time validator refuses a plugin store into them, and it cannot
+ * follow every pointer (plugin-sdk.md, "known gap"). Earlier vinbero
  * versions gave a plugin an empty sr_policy_map of its own; a plugin that
  * wrote into that copy is now refused at registration.
  *

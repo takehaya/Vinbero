@@ -75,10 +75,10 @@
  *       BPF_F_RDONLY_PROG, so the kernel verifier refuses any plugin
  *       store into them, under either ro_enforce setting. Only fdb_map
  *       and tailcall_ctx_map (which vinbero's programs write),
- *       headend_l2_ext_map (read-only in BPF, but passed by value
- *       pointer to the global tc_bum_clone_slot, which the verifier
- *       refuses with the flag) and sr_policy_map (linked without the
- *       flag: see maps.h) are left to the load-time validator.
+ *       headend_l2_ext_map (no program writes it; its value pointer
+ *       goes to the global tc_bum_clone_slot) and sr_policy_map
+ *       (linked without the flag: see maps.h) are left to the
+ *       load-time validator.
  *       BREAKING for plugins that write one of the 24 maps:
  *       they fail PluginRegister with "write into map forbidden". Plugin
  *       ELFs built against v5 headers that do not write them still load:
