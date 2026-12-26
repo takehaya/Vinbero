@@ -441,7 +441,10 @@ func (s *modelState) expected() map[string]string {
 
 // publish applies what was staged. A LOCAL_SID set is allocated then, so
 // it takes the addresses the plugin is told at the publication (now); the
-// routes keep the addresses the plugin wrote.
+// routes keep the addresses the plugin wrote. ADVERTISE and COMPOSITION
+// both state the routes, so only the newer of the two staged ones does: an
+// older ADVERTISE is not applied, and an older composition only writes its
+// forwarding.
 func (s *modelState) publish(now sidAddrs) {
 	if s.dead || (s.strict && (s.fault || s.cleanupOwed)) {
 		return
@@ -450,13 +453,39 @@ func (s *modelState) publish(now sidAddrs) {
 
 	staged, addrs := s.staged, s.stagedAddr
 	s.staged, s.stagedAddr = nil, nil
+	newest := -1
 	for i, d := range staged {
-		if d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
+		if d.kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
+			newest = i
+		}
+	}
+	for i, d := range staged {
+		switch {
+		case d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
 			addrs[i] = now
+		case i == newest:
+		case d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
+			s.applyForwarding(d, addrs[i])
+			continue
+		default:
+			continue
 		}
 		s.apply(d, addrs[i])
-
 	}
+}
+
+// applyForwarding is a composition that a newer route declaration
+// supersedes: its forwarding is written, or held for retry if refused,
+// and its routes are not taken.
+func (s *modelState) applyForwarding(d mDecl, addr map[string]netip.Addr) {
+	if s.refuses(d) {
+		if s.strict {
+			s.held, s.heldAddr, s.heldNewer = &d, cloneMap(addr), false
+		}
+		return
+	}
+	s.held = nil
+	s.fwd = slices.Clone(d.fwd)
 }
 
 // retry is what RetryPending reaches: the held composition, and an input
@@ -825,6 +854,10 @@ type modelEvent struct {
 	// check, if set, is what the real side must have done in the step,
 	// independent of the model ("" when it did).
 	check func(st modelStep) string
+	// between: the step passes a state the model does not keep, such as
+	// the RD of an edit the plugin commits during, so checkPassing does
+	// not apply.
+	between bool
 }
 
 func commitEvent(name, id string, d mDecl) modelEvent {
@@ -951,7 +984,7 @@ var modelEvents = []modelEvent{
 			s.releaseSIDs()
 			s.dead = true
 		}},
-	{name: "composition during an RD edit", id: "E18", strict: true,
+	{name: "composition during an RD edit", id: "E18", strict: true, between: true,
 		real:  func(w *modelWorld) { w.commitDuringEdit(declC2, mVRFA, mRDA2) },
 		model: func(s *modelState, o modelObs) { s.editThenCommit(mVRFA, mRDA2, declC2, o.addr) }},
 	{name: "locator second removed", id: "E19",
@@ -1219,7 +1252,7 @@ func (tr modelTrace) check(events []int) []modelProblem {
 		}
 		s.settle()
 
-		out = append(out, checkStep(step, before, s, left, i)...)
+		out = append(out, checkStep(step, before, s, left, i, !ev.between)...)
 		for key := range left.keys {
 			// A failed key that is on neither side is left behind by
 			// nothing.
@@ -1302,7 +1335,7 @@ func (l modelLeft) note(calls []modelCall) {
 	}
 }
 
-func checkStep(st modelStep, before, s *modelState, l modelLeft, step int) []modelProblem {
+func checkStep(st modelStep, before, s *modelState, l modelLeft, step int, passing bool) []modelProblem {
 	var out []modelProblem
 	add := func(check, f string, args ...any) {
 		out = append(out, modelProblem{check: check, step: step, what: fmt.Sprintf(f, args...)})
@@ -1336,7 +1369,22 @@ func checkStep(st modelStep, before, s *modelState, l modelLeft, step int) []mod
 		}
 	}
 	checkOrder(st.calls, before, s, prevWire, add)
+	if passing && quiet && !anyFailed(st.calls) {
+		checkPassing(st.calls, before, s, prevWire, add)
+	}
 	return out
+}
+
+// checkPassing: in a step where nothing fails, a route of the plugin goes out
+// only if the model wants it before or after the step. One advertised and
+// replaced within the step is a declaration the step superseded.
+func checkPassing(calls []modelCall, before, s *modelState, prevWire map[string]string, add func(string, string, ...any)) {
+	for _, c := range calls {
+		if c.op != "advertise" || c.sid == bSID || prevWire[c.key] == c.sid || before.wire[c.key] == c.sid || s.wire[c.key] == c.sid {
+			continue
+		}
+		add("passing route", "%s %s advertised though no state wants it", c.key, c.sid)
+	}
 }
 
 func checkOrder(calls []modelCall, before, s *modelState, prevWire map[string]string, add func(string, string, ...any)) {
@@ -1529,6 +1577,12 @@ var modelSequences = []struct {
 		"advertise A1 -> local SIDs s2 moved -> drain deadline -> local SIDs s1 s2 -> unbind vpn-b -> bind vpn-b"},
 	{"an RD edit across a re-registration", false,
 		"advertise A1 -> re-register, vpn-a new RD in the handover -> publish -> vpn-a old RD"},
+	{"a staged ADVERTISE older than a staged composition does not go out at the publication", true,
+		"compose C1 -> replay begins -> advertise none -> compose C1 -> publish"},
+	{"a staged composition older than a staged ADVERTISE writes its forwarding and not its routes", true,
+		"replay begins -> compose C1 -> advertise A1 -> publish"},
+	{"the same with the ADVERTISE first", true,
+		"replay begins -> advertise A1 -> compose C1 -> publish"},
 }
 
 // parseSequence reads event names joined by " -> ".

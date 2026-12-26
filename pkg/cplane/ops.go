@@ -45,10 +45,12 @@ type PluginOps struct {
 	serviceEntries int
 	routeWake      chan struct{}
 	lastDesired    map[v1.PluginApplyKind]uint64
-	// publishingAdvertise is the newest ADVERTISE commit among the staged
-	// ones a Publish is applying, 0 outside one
-	// (newerAdvertiseCommittedLocked). Guarded by mu.
-	publishingAdvertise uint64
+	// publishingAdvertise and publishingComposition are the newest
+	// ADVERTISE and COMPOSITION commits among the staged ones a Publish is
+	// applying, 0 outside one. Both kinds state the owner's routes, so the
+	// older of the two staged statements does not take them
+	// (newerAdvertiseCommittedLocked, isStale). Guarded by mu.
+	publishingAdvertise, publishingComposition uint64
 	// retrying is the held declarations a RetryPending is applying, nil
 	// outside one (newerAdvertiseCommittedLocked). Guarded by mu.
 	retrying map[v1.PluginApplyKind]*applyTxn
@@ -771,14 +773,17 @@ func (p *PluginOps) Publish() error {
 	staged := p.staged
 	p.staged = nil
 	for _, txn := range staged {
-		if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
+		switch txn.kind {
+		case v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE:
 			p.publishingAdvertise = max(p.publishingAdvertise, txn.seq)
+		case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
+			p.publishingComposition = max(p.publishingComposition, txn.seq)
 		}
 	}
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
-		p.publishingAdvertise = 0
+		p.publishingAdvertise, p.publishingComposition = 0, 0
 		p.mu.Unlock()
 	}()
 
@@ -1690,7 +1695,7 @@ func (p *PluginOps) isStale(txn *applyTxn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady)) || txn.seq < p.lastDesired[txn.kind] || (txn.seq != 0 && (txn.seq < p.lastApplied[txn.kind] || txn.seq < p.clearOrder.Load())) ||
-		(txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && txn.seq != 0 && txn.seq < p.advertiseDeclSeq)
+		(txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && txn.seq != 0 && (txn.seq < p.advertiseDeclSeq || txn.seq < p.publishingComposition))
 }
 
 // markApplied records this transaction as the newest of its kind, once its

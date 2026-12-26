@@ -129,13 +129,24 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	goal.skipWarning = p.forward != nil && p.forward.done && reflect.DeepEqual(p.forward.desired.peers, d.peers)
 	p.forward = goal
 	p.forwardPending.Store(true)
-	if !p.advertiseDeclHeld || p.advertiseDeclSeq < txn.seq {
+	if (!p.advertiseDeclHeld || p.advertiseDeclSeq < txn.seq) && !p.newerAdvertisePublishingLocked(txn.seq) {
 		p.holdAdvertiseDeclLocked(d.routes, txn.seq)
 		p.routeHoldsForLocked(txn)
 		p.composed = true
 	}
 	p.markApplied(txn)
 	return p.finishForwardingLocked()
+}
+
+// newerAdvertisePublishingLocked reports whether the Publish under way
+// applies an ADVERTISE committed after seq. A composition staged before it
+// then writes its forwarding and leaves the routes to that declaration, as
+// it would had the ADVERTISE been applied first. Called with applyMu held;
+// it takes p.mu.
+func (p *PluginOps) newerAdvertisePublishingLocked(seq uint64) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.publishingAdvertise > seq
 }
 
 // Guest revisions start over at each instance. A refresh of inherited
