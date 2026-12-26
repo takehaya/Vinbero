@@ -289,7 +289,7 @@ This is a breaking change. Writes to the 25 maps fail registration even with `ro
 
 - Do not write to the 25 maps. Keep the plugin's own state in maps the ELF declares itself, which are created fresh at registration.
 - If you want the control plane to change some state, pass it to the control plane through cplane plugin declarations or RPCs.
-- A plugin built with the headers of an older SDK can still be registered as it is, because the loader matches the flags and capacity of the shared map declarations to the real maps before replacing them. Only plugins that contain writes are rejected.
+- A plugin built with the headers of an older SDK can still be registered as it is, because the loader matches the flags and capacity of the shared map declarations to the real maps before replacing them. Only plugins that contain writes are rejected. The verifier can count passing a value pointer of such a map to a global (non-static `__noinline`) function as a write, so such a plugin can be rejected too.
 
 When plugins are loaded again from their registration records at startup, the rules of this section and of "Return contract" are checked too: writes to RO maps, tail calls across kinds, programs other than `SEC("xdp")` and so on. Before upgrading, check the recorded plugins with `vinbero plugin validate --type <kind>`.
 

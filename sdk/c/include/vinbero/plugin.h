@@ -78,7 +78,7 @@
  *       and tailcall_ctx_map (which vinbero's programs write),
  *       headend_l2_ext_map (no vinbero program writes it; its value pointer
  *       goes to the global tc_bum_clone_slot) and sr_policy_map
- *       (linked without the flag: see maps.h) are left to the
+ *       (linked without the flag until v8) are left to the
  *       load-time validator.
  *       BREAKING for plugins that write one of the 24 maps:
  *       they fail PluginRegister with "write into map forbidden". Plugin
@@ -110,7 +110,10 @@
  *       sr_policy_map is declared with BPF_F_RDONLY_PROG too, so the
  *       kernel verifier refuses a plugin store into it as into the other
  *       read-only maps. ELFs built against older headers still load: the
- *       loader gives their declaration the live flags.
+ *       loader gives their declaration the live flags. The verifier can
+ *       count a value pointer passed to a global (non-static __noinline)
+ *       function as a write, so an ELF that passes one of sr_policy_map to
+ *       such a function of its own can be refused now.
  *
  * Version bumps are additive unless a bump note above says BREAKING.
  * Plugins compiled against an older SDK remain valid across additive
