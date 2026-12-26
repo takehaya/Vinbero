@@ -588,23 +588,18 @@ func (a *Applier) collectESMembers(dk esDestKey) []esMember {
 // state for the segment: a per-ES A-D arriving or leaving changes member
 // eligibility in all of them. A failure is recorded by reconcileESKey.
 func (a *Applier) reconcileESDestsForESI(esi [bpf.ESILen]byte) {
-	seen := make(map[uint16]struct{})
-	for _, bdID := range slices.Collect(maps.Keys(a.evpn.eviADByES[esi])) {
-		seen[bdID] = struct{}{}
-		a.reconcileESKey(esDestKey{bdID: bdID, esi: esi})
-	}
 	// Also visit dests whose eviAD state is already gone: a dissolve that
 	// had to stop halfway (sweep failure) survives with no per-EVI entry
-	// left to find it, and this is its retry path.
-	for dk := range a.evpn.esDests {
-		if dk.esi != esi {
-			continue
+	// left to find it, and this is its retry path. Both sets are taken
+	// before the first reconcile, which may change either.
+	bds := slices.Collect(maps.Keys(a.evpn.eviADByES[esi]))
+	for bdID := range a.evpn.esDestsByES[esi] {
+		if _, ok := a.evpn.eviADByES[esi][bdID]; !ok {
+			bds = append(bds, bdID)
 		}
-		if _, dup := seen[dk.bdID]; dup {
-			continue
-		}
-		seen[dk.bdID] = struct{}{}
-		a.reconcileESKey(dk)
+	}
+	for _, bdID := range bds {
+		a.reconcileESKey(esDestKey{bdID: bdID, esi: esi})
 	}
 }
 
@@ -873,8 +868,29 @@ func (a *Applier) allocESDest(dk esDestKey) (*esDest, esOutcome) {
 	if retained {
 		d.retainedPeer, d.retainedOldGroupID = true, rp.groupID
 	}
-	a.evpn.esDests[dk] = d
+	a.setESDest(dk, d)
 	return d, esDone
+}
+
+// setESDest records d as the dest of dk, or forgets dk's when d is nil, and
+// keeps esDestsByES in line. Caller holds evpnMu.
+func (a *Applier) setESDest(dk esDestKey, d *esDest) {
+	if d != nil {
+		a.evpn.esDests[dk] = d
+		bds := a.evpn.esDestsByES[dk.esi]
+		if bds == nil {
+			bds = make(map[uint16]struct{})
+			a.evpn.esDestsByES[dk.esi] = bds
+		}
+		bds[dk.bdID] = struct{}{}
+		return
+	}
+	delete(a.evpn.esDests, dk)
+	bds := a.evpn.esDestsByES[dk.esi]
+	delete(bds, dk.bdID)
+	if len(bds) == 0 {
+		delete(a.evpn.esDestsByES, dk.esi)
+	}
 }
 
 func esFingerprint(members []esMember, src [bpf.IPv6AddrLen]byte) []string {

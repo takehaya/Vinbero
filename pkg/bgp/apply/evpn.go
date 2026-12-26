@@ -369,8 +369,12 @@ type evpnTable struct {
 	// eviADByES indexes eviAD by ESI and bridge domain, so the reconcile of
 	// one segment finds its per-EVI A-D routes without a walk of those of
 	// every segment. Kept by setEviAD.
-	eviADByES   map[[bpf.ESILen]byte]map[uint16]map[evpnEviADKey]struct{}
-	esDests     map[esDestKey]*esDest
+	eviADByES map[[bpf.ESILen]byte]map[uint16]map[evpnEviADKey]struct{}
+	esDests   map[esDestKey]*esDest
+	// esDestsByES indexes esDests by ESI, so the reconcile of one segment
+	// finds its dests that outlived their per-EVI A-D routes without a walk
+	// of those of every segment. Kept by setESDest.
+	esDestsByES map[[bpf.ESILen]byte]map[uint16]struct{}
 	macContribs map[macDPKey]map[evpnFdbKey]struct{}
 	// fdbFrom names the contribution each FDB entry is from: of those a path
 	// still asks for, the one with the latest place. A MAC that is not in it has
@@ -484,6 +488,7 @@ func newEVPNTable() *evpnTable {
 		eviAD:       make(map[evpnEviADKey]eviADState),
 		eviADByES:   make(map[[bpf.ESILen]byte]map[uint16]map[evpnEviADKey]struct{}),
 		esDests:     make(map[esDestKey]*esDest),
+		esDestsByES: make(map[[bpf.ESILen]byte]map[uint16]struct{}),
 		macContribs: make(map[macDPKey]map[evpnFdbKey]struct{}),
 		fdbFrom:     make(map[macDPKey]evpnFdbKey),
 		fdbUnknown:  make(map[macDPKey]struct{}),
