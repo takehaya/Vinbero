@@ -990,14 +990,44 @@ func parseIPv6Address(who, raw string) ([16]uint8, error) {
 }
 
 // parseSIDSegments parses the segment list of an End.B6 policy or an End.AS
-// cache, each segment checked by parseIPv6Address.
+// cache. The first segment is the outer destination and is checked by
+// parseIPv6Address. A later one travels only in the SRH, where it may be a
+// packed REPLACE-C-SID container whose bits read as any address, ::ffff:x:y
+// among them (bpf.IsSRv6Segment): only an IPv4 address, :: and a zone are
+// refused there.
 func parseSIDSegments(segs []string) ([bpf.MaxSegments][bpf.IPv6AddrLen]uint8, uint8, error) {
 	for i, seg := range segs {
-		if _, err := parseIPv6Address(fmt.Sprintf("segment %d", i), seg); err != nil {
+		if err := checkSIDSegment(i, seg); err != nil {
 			return [bpf.MaxSegments][bpf.IPv6AddrLen]uint8{}, 0, err
 		}
 	}
 	return bpf.ParseSegments(segs)
+}
+
+// formatSIDSegments writes the segments that parseSIDSegments read, so that
+// a SID's Get can be sent back to Create. A packed container that reads as
+// ::ffff:x:y stays in that form; bpf.FormatSegments (net.IP) would write
+// it as an IPv4 address, which a segment refuses.
+func formatSIDSegments(segs [bpf.MaxSegments][bpf.IPv6AddrLen]uint8, n uint8) []string {
+	count := min(int(n), bpf.MaxSegments)
+	out := make([]string, 0, count)
+	for i := range count {
+		out = append(out, netip.AddrFrom16(segs[i]).String())
+	}
+	return out
+}
+
+// checkSIDSegment checks segment i of parseSIDSegments.
+func checkSIDSegment(i int, seg string) error {
+	who := fmt.Sprintf("segment %d", i)
+	if i == 0 {
+		_, err := parseIPv6Address(who, seg)
+		return err
+	}
+	if a, err := netip.ParseAddr(seg); err != nil || !bpf.IsSRv6Segment(i, a) {
+		return fmt.Errorf("%s must be an IPv6 address or a packed C-SID container, got %q", who, seg)
+	}
+	return nil
 }
 
 // claimLocatorFunction protects a direct create until the map write.
@@ -2341,7 +2371,7 @@ func (s *SidFunctionServer) populateServiceProto(sf *v1.SidFunction, prefix stri
 			err = errors.New("the circuit is bound to another SID")
 		}
 		if err == nil {
-			sf.Segments = bpf.FormatSegments(ing.Encap.Segments, ing.Encap.NumSegments)
+			sf.Segments = formatSIDSegments(ing.Encap.Segments, ing.Encap.NumSegments)
 			sf.SrcAddr = bpf.FormatIPv6(ing.Encap.SrcAddr)
 		} else {
 			s.logger.Warn("END_AS SID has no return-circuit binding (its static CACHE is unreadable)",
@@ -2404,7 +2434,7 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 		argsOffset, srcAddr, segments, numSegments := bpf.SidAuxGtp6dData(aux)
 		sf.ArgsOffset = uint32(argsOffset)
 		if numSegments > 0 {
-			sf.Segments = bpf.FormatSegments(segments, numSegments)
+			sf.Segments = formatSIDSegments(segments, numSegments)
 			sf.SrcAddr = bpf.FormatIPv6(srcAddr)
 		}
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E:
@@ -2415,7 +2445,7 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS:
 		policy := bpf.SidAuxB6PolicyData(aux)
-		sf.Segments = bpf.FormatSegments(policy.Segments, policy.NumSegments)
+		sf.Segments = formatSIDSegments(policy.Segments, policy.NumSegments)
 		sf.HeadendMode = v1.Srv6HeadendBehavior(policy.Mode)
 		sf.SrcAddr = bpf.FormatIPv6(policy.SrcAddr)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
