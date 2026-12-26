@@ -635,6 +635,55 @@ func replaceLocator(t *testing.T, e *EVPNExporter, moved *locator.Locator) {
 	}
 }
 
+// Re-registering a locator drops its reservations. The installed keys
+// still identify both functions, even when the new /56 uses only 8 bits.
+func TestApplyBDAfterLocatorReadd(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		changeLayout bool
+	}{
+		{"same layout", false},
+		{"different layout with the same functions", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, adv, sid := newTestEVPNExporter(t)
+			ops := &hookSidOps{fakeSidOps: sid}
+			e.sidOps = ops
+			e.locators.SetSIDIndex(ops)
+			b := evpnTestBinding()
+			if enabled, err := e.ApplyBD(b, 100, 10); err != nil || !enabled {
+				t.Fatalf("first ApplyBD = %v, %v", enabled, err)
+			}
+			before := e.SIDsForBD(100)
+			loc, _ := e.locators.Get("LOC1")
+			if tc.changeLayout {
+				loc.Prefix = netip.MustParsePrefix("fd00:1:1::/56")
+				loc.NodeLen, loc.FunctionLen, loc.FunctionAutoEnd = 24, 8, 0xfe
+			}
+			replaceLocator(t, e, &loc)
+			enabled, err := e.ApplyBD(b, 100, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := e.SIDsForBD(100)
+			if enabled != tc.changeLayout || len(after) != 2 {
+				t.Fatalf("re-enabled=%v, SIDs before=%v after=%v", enabled, before, after)
+			}
+			if !tc.changeLayout {
+				if !slices.Equal(before, after) || len(sid.deleted) != 0 || len(adv.withdrawnMcast) != 0 {
+					t.Errorf("unchanged bind replaced SIDs or withdrew RT3: before=%v after=%v deleted=%v withdrawals=%v", before, after, sid.deleted, adv.withdrawnMcast)
+				}
+				return
+			}
+			for _, p := range before {
+				if slices.Contains(after, p) || !slices.Contains(sid.deleted, p) {
+					t.Errorf("old SID %s was not replaced: SIDs=%v deleted=%v", p, after, sid.deleted)
+				}
+			}
+		})
+	}
+}
+
 // A locator force-deleted and registered again with the same prefix after
 // the enable drops the allocation of the bridge domain's SIDs. Binding the
 // same binding again then installs SIDs the locator counts as allocated and

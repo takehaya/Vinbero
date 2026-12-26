@@ -506,17 +506,15 @@ func (e *EVPNExporter) ApplyBD(b vrfbgp.Binding, bdID uint16, bridgeIfindex uint
 	if err != nil {
 		return false, err
 	}
-	locPrefix := loc.Prefix.Masked()
 	// Idempotent re-enable: if the BD is already enabled and nothing that affects
 	// its advertisements changed, skip the disable + SID re-mint + RT3 re-advertise
 	// that would otherwise flap the bridge domain's routes for no change. A
 	// VrfBgpBind re-binds the same VRF on every call, so without this an unchanged
 	// re-bind would withdraw and re-originate RT3 + every RT2 and rewrite
-	// sid_function_map each time. SIDs whose allocation a forced locator
-	// delete dropped are not kept: the locator would no longer count them.
+	// sid_function_map each time.
 	prior, ok := e.bds[bdID]
 	sidsKept := ok && bdSIDsUnchanged(prior, b, bridgeIfindex, loc) &&
-		e.sidsAllocated(b.DefaultLocator, locPrefix, prior.sid, prior.dt2mSID)
+		e.sidsAllocated(loc, prior.sid, prior.dt2mSID)
 	if sidsKept && bdAdvertiseUnchanged(prior, b, bridgeIfindex, loc) {
 		e.refreshBDLocked(bdID, prior, b)
 		return false, nil
@@ -602,26 +600,34 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		zap.String("dt2u_sid", st.sidStr), zap.String("dt2m_sid", st.dt2mSIDStr))
 }
 
-// sidsLocator returns b's default locator as it is now, and an error unless
-// every SID is still allocated from it: the locator was then deleted, and
-// maybe registered again, while they were allocated. A locator registered
-// again under the same name and a prefix that covers the SIDs does not count:
-// its deletion dropped their allocations. The caller holds e.mu.
+// sidsLocator checks that the current locator still accounts for both
+// SIDs with their original layout. The caller holds e.mu.
 func (e *EVPNExporter) sidsLocator(b vrfbgp.Binding, sids ...netip.Addr) (locator.Locator, error) {
 	loc, ok := e.locators.Get(b.DefaultLocator)
-	if ok && e.sidsAllocated(b.DefaultLocator, loc.Prefix.Masked(), sids...) {
+	if ok && e.sidsAllocated(loc, sids...) {
 		return loc, nil
 	}
 	return locator.Locator{}, fmt.Errorf("vrf %q: locator %q was deleted while its SIDs were allocated; bind again", b.VRFName, b.DefaultLocator)
 }
 
-// sidsAllocated reports whether the locator manager records every sid as
-// allocated from the locator named name, and each lies in prefix.
-func (e *EVPNExporter) sidsAllocated(name string, prefix netip.Prefix, sids ...netip.Addr) bool {
-	return !slices.ContainsFunc(sids, func(sid netip.Addr) bool {
+// A forced delete drops the reservation. If the locator is registered
+// again with the same layout, the index can still identify the installed
+// function, but a new reservation belongs to another allocation.
+func (e *EVPNExporter) sidsAllocated(loc locator.Locator, sids ...netip.Addr) bool {
+	for _, sid := range sids {
+		k := e.keys.key(sid)
+		if !loc.SameSIDLayout(k.layout) || !loc.Prefix.Contains(sid) {
+			return false
+		}
 		bound, ok := e.locators.BindingOf(sid)
-		return !ok || bound.LocatorName != name || !prefix.Contains(sid) || bound != e.keys.key(sid).binding
-	})
+		if !ok || bound.LocatorName != loc.Name || bound.Function != k.binding.Function {
+			return false
+		}
+		if bound != k.binding && e.locators.Reserved(sid) {
+			return false
+		}
+	}
+	return true
 }
 
 func evpnL2BehaviorForLocator(behavior locator.Behavior, replaceCode uint16) uint16 {

@@ -37,7 +37,6 @@ type BridgeResolver interface {
 type retainedSID struct {
 	key     serviceKey
 	locator string
-	layout  locator.Locator
 	action  uint8
 	ifindex uint32
 	vrf     string
@@ -196,7 +195,7 @@ func (r *RetainedSIDs) retain(inv sidInventory, key serviceKey, entry *bpf.SidFu
 		dropped[sid] = struct{}{}
 		return
 	}
-	key.binding = rs.key.binding
+	key.binding, key.layout = rs.key.binding, rs.key.layout
 	rs.key = key
 	if key.prefix.Bits() != 128 {
 		loc, _ := r.locators.Get(rs.locator)
@@ -371,7 +370,7 @@ func (r *RetainedSIDs) reserve(inv sidInventory, sid netip.Addr, entry *bpf.SidF
 	if err != nil {
 		return retainedSID{}, fmt.Errorf("reserve function %d of locator %q: %w", fn, loc.Name, err)
 	}
-	rs := retainedSID{key: serviceKey{binding: binding}, locator: loc.Name, layout: loc, action: entry.Action, auxIndex: entry.AuxIndex}
+	rs := retainedSID{key: serviceKey{binding: binding, layout: loc}, locator: loc.Name, action: entry.Action, auxIndex: entry.AuxIndex}
 	if isL2ServiceAction(entry.Action) {
 		rs.bdID, rs.ifindex = bpf.SidAuxL2Data(aux)
 	} else {
@@ -407,7 +406,7 @@ func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uin
 // Check both keys of an interrupted move before adopting either one.
 func (r *RetainedSIDs) takeBackLocked(sid netip.Addr, k retainedSID, inst serviceInstall, id sidhold.Identity) bool {
 	loc, ok := r.locators.Get(k.locator)
-	if !ok || !loc.SameSIDLayout(k.layout) {
+	if !ok || !loc.SameSIDLayout(k.key.layout) {
 		return false
 	}
 	// A re-registered locator of the same layout can still serve the

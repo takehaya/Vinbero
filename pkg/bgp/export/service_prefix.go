@@ -16,6 +16,7 @@ import (
 // has since been replaced. During an interrupted upgrade both keys can exist.
 type serviceKey struct {
 	binding  locator.Binding
+	layout   locator.Locator // locator used to install or retain this SID
 	prefix   netip.Prefix
 	alsoHost bool
 	shadowed bool // an indexed argument reaches another service
@@ -123,7 +124,7 @@ func (s serviceInstall) install(key serviceSIDKey, name string, id sidhold.Ident
 		s.locators.ReleaseBinding(sid, binding)
 		return netip.Addr{}, err
 	}
-	k := serviceKey{prefix: p, binding: binding}
+	k := serviceKey{prefix: p, binding: binding, layout: loc}
 	if p.Bits() < 128 {
 		// A normal stop or a non-GR sweep may have left a held /128.
 		if err := s.retireHost(&k, id); err != nil {
