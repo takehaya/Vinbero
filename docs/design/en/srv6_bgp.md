@@ -246,30 +246,49 @@ On the receiving side, routes with such a codepoint go to the plugin that claims
 
 ### How auto-advertise follows the kernel table
 
-auto-advertise keeps the advertised routes equal to the routes of the binding's kernel table that pass the filters above. It learns of changes from kernel events and corrects itself by reading the table again. Additions go out at once, as far as `max_prefixes` and the carrier rule below allow. A withdrawal waits until a read of the table confirms that no advertised route is left for the prefix.
+Auto-advertise subscribes to route events before listing the watched kernel tables.
+It processes additions as events arrive, subject to `max_prefixes` and the carrier check below.
+Events queued during a listing wait until it finishes.
 
-| Change in the kernel table | When the advertisement follows |
+| Change | What Vinbero checks |
 |---|---|
-| A route is added | At once, unless `max_prefixes` holds the prefix back or its port has no carrier (below) |
-| A route is deleted (RTM_DELROUTE), or replaced (NLM_F_REPLACE) by one that is not advertised | After a read of the table. The prefix is withdrawn only when no advertised route is left for it; another route of the same prefix (a higher metric, the rest of an IPv6 multipath route) keeps it advertised. The kernel can send an IPv4 RTM_DELROUTE before it takes the route out, so a kept prefix is read again one to two seconds later |
-| The kernel deletes routes without an event: the routes of a device that is deleted or set down, the routes through a device that lost its last IPv4 address, the routes that use a deleted nexthop object or one whose device lost carrier, and on some kernels the routes whose preferred source was a deleted address | After the link event, and after an IPv4 address or a nexthop object is deleted: the tables with advertised prefixes through that link (every such table for the address or nexthop event) are read at once and again one to two seconds later, and every table is read when one of these subscriptions starts again. These reads only withdraw what is gone; the remaining routes are not advertised again, except the prefix of a route held back while its port had no carrier (below) |
-| Anything no event showed in time | Within a minute: every table is read once a minute. This read also advertises again a prefix the table holds but that is not advertised |
+| A route is deleted or replaced by an ineligible route | After processing queued events, Vinbero lists the affected address family in that table. Only the affected prefixes are at risk of withdrawal. Another eligible route for the same prefix keeps it advertised. |
+| A device goes down, disappears or loses carrier | Vinbero checks tables with tracked routes through that link. The kernel can remove routes without sending a route event. |
+| An IPv4 address or a nexthop object is deleted, or a link, address or nexthop subscription restarts | Vinbero checks all watched tables with tracked routes. |
+| An event is missed | A timer requests a check of every watched table once a minute, including a search for missing advertisements. |
 
-A prefix that keeps a route after a delete or a replace is handed to the advertisement again as present, and one withdrawn before as removed, so it is reviewed like after any other kernel route event: the exporter asks a plugin for its SID again.
+Link, address and nexthop events that trigger these checks also request a follow-up after 1 to 2 seconds.
+An IPv4 deletion event can arrive before the route disappears, so Vinbero also schedules a follow-up if the deleted prefix still appears.
 
-A static route does not come back when its device is set up again; this is the kernel's behaviour, and the advertisement follows it.
+Event and periodic checks can run together.
+The usual wait between checks is four times the duration of the previous check, capped at 10 seconds across all tables.
+Pending checks run early before resubscription, a listing retry or synchronization of a new binding.
+The timers do not bound the time to withdrawal.
+Without strict netlink filtering, even a single-table request can scan all tables.
 
-Three rules keep a read from withdrawing a route that is still there:
+Vinbero confirms missing prefixes by listing both address families again.
+It withdraws a prefix only if both listings miss it.
+Only the final listing supplies additions, so a prefix seen only in the first keeps its advertisement without a plugin SID refresh.
+A failed listing withdraws nothing from that table.
+Vinbero retries with [backoff](vrf.md#neighbours-of-encap-next-hops) and logs `netlink listing incomplete; retrying` when the error changes.
 
-- A read that misses an advertised prefix is repeated, and the prefix is withdrawn only when the second read misses it too. A dump of a table that changes while it is read can skip a route.
-- A read that fails withdraws nothing. It is retried with the same backoff as a resubscription, and the warning `netlink listing incomplete; retrying` is logged only when the error changes.
-- When the event subscription ends (a receive buffer overflow, for example), auto-advertise subscribes again with the same backoff and logging as the encap next-hop keeper ([vrf.md](vrf.md#neighbours-of-encap-next-hops)) and reads every table. It withdraws the prefixes that have gone first and then advertises the new ones, so that `max_prefixes` slots free up before they are used. An event the netlink library cannot decode does not end the subscription: it is reported as an error, and every table is read the same way.
+If the route subscription ends, Vinbero subscribes again and lists every watched table.
+A route event it cannot decode requests the same full replay and a delayed check for withdrawals.
+A new binding triggers a listing of its table.
+A rebind discards an earlier listing only if it changes the advertisement and replaces the table registration.
 
-Each of these reads covers a whole table, so its cost grows with the size of the table. After one, the next waits until four times as long as it took has passed, at most 10 seconds, and the withdrawals asked for meanwhile are handled together. Additions are not put off by that wait; a route event that arrives during a pass is handled after it. The wait follows the last read whatever table it covered, so with one large table a withdrawal in a small one can also wait up to 10 seconds.
+**Carrier loss** can leave a route in the kernel without a working next hop.
+Vinbero tracks link events and reads all links at startup and on resubscription.
+An active port forwards IPv4 with `IFF_RUNNING` or `IFF_LOWER_UP` and IPv6 with `IFF_RUNNING`.
+If no next hop forwards the route's address family, Vinbero holds back new advertisements through those ports.
+It keeps existing advertisements for at least one second.
+A subsequent check withdraws the prefix if no eligible route remains.
+When forwarding resumes, Vinbero checks the affected tables for routes to advertise, including new ones.
+A static route that the kernel removed when a device went down must be added again.
 
-A VRF bound at run time has its table read the same way; if it is bound again before that read finishes, the result of the earlier read is discarded and the table is read with the new `redistribute`. A route the netlink library cannot decode as a whole, such as one with an SRv6 encapsulation that carries an HMAC TLV, does not make the read of its table fail.
-
-When a port loses carrier, the kernel keeps the routes through it in the table and sends no route event, neither then nor when carrier comes back. auto-advertise therefore follows the state of each port, from the link notifications and from a read of all links when vinberod starts and each time the link subscription starts. A port forwards IPv4 while it is up and has carrier (`IFF_RUNNING` or `IFF_LOWER_UP`), and IPv6 while it is up and running (`IFF_RUNNING`), so a dormant port forwards IPv4 only. A unicast route whose next hops all go through ports that do not forward its family is treated as a route the table does not hold once each of these ports has been so for 1 second (the wait before the second read). During that second the route keeps a prefix that is advertised but advertises none. The notification of the loss of carrier has the tables read at once and 1 to 2 seconds later, and the second read withdraws each prefix that has only such routes left. Carrier that comes back within 1 second therefore sends no BGP update, and a loss that lasts past the second read sends one withdrawal and, when carrier comes back, one advertisement for each prefix whose routes all go through the port. When a notification or a read of all links finds the port forwarding again, or gone, auto-advertise reads again the tables that had such routes and advertises their prefixes, including a route added in the meantime. A port without carrier since before vinberod started advertises nothing through it. A multipath route keeps its prefix while one of its next hops goes through a port that forwards, and so does another route of the prefix. Local routes, routes of scope host, routes without a next-hop device (such as blackhole routes) and routes through a bridge are advertised whatever the carrier: a bridge has no carrier while none of its ports forwards, and IRB through it still reaches the remote hosts of its bridge domain. The underlay advertisement of the main table's IPv6 prefixes and the advertisement of a VRF with a plugin's SID behave the same.
+Local routes, host-scope routes, routes without a next-hop device and routes through a bridge are exempt from the carrier check.
+A bridge can still reach remote hosts over IRB when none of its local ports forward.
+The same rules apply to underlay IPv6 and routes advertised with a plugin SID.
 
 ### VPNv4 routes and Extended Next Hop Encoding
 
