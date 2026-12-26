@@ -121,6 +121,24 @@ func IsHeldSidEntry(e SidFunctionEntry) bool {
 	return e == heldSidEntry
 }
 
+// CanAdoptServiceSID rejects a known identity change, even when the
+// kernel has reused the VRF device's ifindex. Older service entries
+// without an identity row are verified by their retained record and aux.
+func (m *MapOperations) CanAdoptServiceSID(prefix string, id sidhold.Identity) (bool, error) {
+	key, err := buildLpmKeyV6(prefix)
+	if err != nil {
+		return false, err
+	}
+	want, err := sidIdentRowFor(OwnerBuiltin, id)
+	if err != nil {
+		return false, err
+	}
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	row, found, err := m.sidIdentRow(key)
+	return !found || row.names(want), err
+}
+
 // CheckServiceSIDRange excludes the old host key from a migration's
 // allocation check. Its device and record were checked during adoption,
 // even on versions that stored no identity row.

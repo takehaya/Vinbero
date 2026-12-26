@@ -385,10 +385,9 @@ func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uin
 	defer r.mu.Unlock()
 	for sid, k := range r.kept {
 		if k.vrf == vrf && k.locator == locatorName && k.ifindex == ifindex && k.action == action && r.boundTo(sid, locatorName) {
-			inst.migrate(sid, &k, id)
-			inst.keys[sid] = k.key
-			delete(r.kept, sid)
-			r.adopted[sid] = k
+			if !r.takeBackLocked(sid, k, inst, id) {
+				continue
+			}
 			r.logger.Info("graceful restart: service SID of the earlier run kept",
 				zap.String("sid", sid.String()), zap.String("vrf", vrf),
 				zap.Uint32("vrf_ifindex", ifindex), zap.Uint8("action", action))
@@ -396,6 +395,28 @@ func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uin
 		}
 	}
 	return netip.Addr{}, false
+}
+
+// A VRF can be recreated with the same name and device number.
+// Check both keys of an interrupted move before adopting either one.
+func (r *RetainedSIDs) takeBackLocked(sid netip.Addr, k retainedSID, inst serviceInstall, id sidhold.Identity) bool {
+	loc, _ := r.locators.Get(k.locator)
+	check, ok := r.sidOps.(interface {
+		CanAdoptServiceSID(string, sidhold.Identity) (bool, error)
+	})
+	if ok && loc.Behavior == locator.BehaviorReplaceCSID {
+		for _, p := range k.key.prefixes() {
+			if same, err := check.CanAdoptServiceSID(p, id); err != nil || !same {
+				r.logger.Warn("cannot verify retained REPLACE service SID identity; allocating another SID", zap.String("prefix", p), zap.Error(err))
+				return false
+			}
+		}
+	}
+	inst.migrate(sid, &k, id)
+	inst.keys[sid] = k.key
+	delete(r.kept, sid)
+	r.adopted[sid] = k
+	return true
 }
 
 // boundTo reports whether sid is still bound to the locator named
@@ -422,10 +443,9 @@ func (r *RetainedSIDs) adoptL2(bdID uint16, locatorName string, bridgeIfindex ui
 	defer r.mu.Unlock()
 	for sid, k := range r.kept {
 		if k.bdID == bdID && k.locator == locatorName && k.ifindex == bridgeIfindex && k.action == action && r.boundTo(sid, locatorName) {
-			inst.migrate(sid, &k, id)
-			inst.keys[sid] = k.key
-			delete(r.kept, sid)
-			r.adopted[sid] = k
+			if !r.takeBackLocked(sid, k, inst, id) {
+				continue
+			}
 			r.logger.Info("graceful restart: L2 service SID of the earlier run kept",
 				zap.String("sid", sid.String()), zap.Uint16("bd_id", bdID),
 				zap.Uint32("bridge_ifindex", bridgeIfindex), zap.Uint8("action", action))

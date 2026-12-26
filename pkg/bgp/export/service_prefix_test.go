@@ -302,3 +302,32 @@ func TestReplaceServiceFailedHoldRemoval(t *testing.T) {
 		t.Fatalf("left %v %v", entries, err)
 	}
 }
+
+func TestReplaceServiceRejectsRecreatedVRF(t *testing.T) {
+	ops := holdOpsForExport(t)
+	b := testBinding()
+	id := sidhold.VRF(bindingVRF(b), endpointActionDT4)
+	if err := ops.CreateSidFunctionAs(repSID+"/128", &bpf.SidFunctionEntry{Action: endpointActionDT4}, bpf.NewSidAuxL3Vrf(10), bpf.OwnerBuiltin, id); err != nil {
+		t.Fatal(err)
+	}
+	locs := replaceCSIDLocatorManager(t, "LOC1")
+	recs := savedService(repSID, endpointActionDT4)
+	r := RetainRecordedReplaceSIDs(ops, locs, recs, mapResolver{"vrf1": 10}, zap.NewNop())
+	e := newHoldExporter(ops, locs)
+	e.SetRetainedSIDs(r)
+	e.SetServiceSIDRecords(recs)
+	b.VRFID++
+	if _, err := e.EnableVRF(b); err != nil {
+		t.Fatal(err)
+	}
+	if st := e.vrfs["vrf1"]; st.v4SID.String() == repSID || st.v6SID.String() == repSID {
+		t.Fatalf("a recreated VRF took back %s", repSID)
+	}
+	if r.Sweep() != 1 {
+		t.Fatal("old identity was not swept")
+	}
+	holds, err := ops.ListSidHolds()
+	if err != nil || len(holds) != 1 || holds[0].Identity != id {
+		t.Fatalf("old hold: %+v %v", holds, err)
+	}
+}
