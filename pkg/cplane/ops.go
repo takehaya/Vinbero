@@ -1379,6 +1379,9 @@ func (p *PluginOps) applyStandingRoutesLocked() error {
 }
 
 func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
+	if err := p.countServicesLocked(); err != nil {
+		return err
+	}
 	af := AFv4
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6 {
 		af = AFv6

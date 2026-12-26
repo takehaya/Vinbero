@@ -778,6 +778,12 @@ func countOwner[K comparable](entries map[K]bpf.OwnerTag, owner bpf.OwnerTag) in
 // forwardingCount uses persistent owner reservations, including failed deletions.
 // Shared gates and peer reverse entries are dependencies, not extra quota units.
 func (s *compositionMaps) forwardingCount(owner bpf.OwnerTag) (int, error) {
+	return s.combinedCount(owner, compositionDesired{})
+}
+
+// combinedCount counts the union while failed withdrawals hold old keys.
+// Several declarations can refer to the same peer, MAC or uplink.
+func (s *compositionMaps) combinedCount(owner bpf.OwnerTag, d compositionDesired) (int, error) {
 	if s == nil || s.maps == nil {
 		return 0, nil
 	}
@@ -802,7 +808,34 @@ func (s *compositionMaps) forwardingCount(owner bpf.OwnerTag) (int, error) {
 	if err != nil {
 		return n, err
 	}
-	return n + countOwner(peers, owner), nil
+	n += countOwner(peers, owner)
+	if d.serviceCount == 0 {
+		return n, nil
+	}
+	want, macs, err := collectDesiredEVPN(d.peers)
+	if err != nil {
+		return n, err
+	}
+	for key := range want {
+		if pk, ok := s.peers[owner][key]; !ok || peers[pk] != owner {
+			n++
+		}
+	}
+	for key := range macs {
+		if fdb[key] != owner {
+			n++
+		}
+	}
+	uplinks := map[string]bool{}
+	for _, u := range d.uplinks {
+		uplinks[u.key()] = true
+	}
+	for k, o := range v4 {
+		if o == owner {
+			delete(uplinks, ownedUplink(k).key())
+		}
+	}
+	return n + len(uplinks), nil
 }
 
 // inventoryOwners includes main-map deletion failures whose owner reservation

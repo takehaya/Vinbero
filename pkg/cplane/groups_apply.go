@@ -495,11 +495,17 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 	if err != nil {
 		return err
 	}
-	quota := p.headendQuota()
+	var quota int
 	if _, composition := txn.next[""]; composition && p.forward != nil {
 		quota = p.remainingQuota(p.forward.desired.serviceCount)
-	} else if err := p.checkReservedLocked(txn); err != nil {
-		return err
+	} else {
+		if err := p.checkReservedLocked(txn); err != nil {
+			return err
+		}
+		if err := p.countServicesLocked(); err != nil {
+			return err
+		}
+		quota = p.headendQuota()
 	}
 	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, quota, txn.full)
 	if err != nil {

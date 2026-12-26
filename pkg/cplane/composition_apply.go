@@ -201,6 +201,7 @@ func (p *PluginOps) finishForwardingLocked() error {
 func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
 	d := goal.desired
 	goal.pruned = true
+	p.serviceEntries = -1
 	if err := p.services.prune(p.owner, d.uplinks, d.peers); err != nil {
 		return err
 	}
@@ -217,7 +218,7 @@ func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
 	if sweep && p.services.holdsRestoredEVPN(p.owner) {
 		err = errors.Join(err, p.sweepRestoredEVPNLocked())
 	}
-	if err == nil {
+	if err == nil && !p.services.holdsRestoredEVPN(p.owner) {
 		p.serviceEntries = d.serviceCount
 	}
 	return err
@@ -313,7 +314,11 @@ func (p *PluginOps) addForwardingLocked(goal *forwardingGoal) error {
 			}
 		}
 	}
-	n := len(p.groups.byOutput) + len(d.v4) + len(d.v6) + d.serviceCount + p.serviceEntries
+	services, err := p.services.combinedCount(p.owner, d)
+	if err != nil {
+		return err
+	}
+	n := len(p.groups.byOutput) + len(d.v4) + len(d.v6) + services
 	if old := p.groups.groups[""]; old != nil {
 		n -= len(old.headends)
 	}
@@ -326,6 +331,7 @@ func (p *PluginOps) addForwardingLocked(goal *forwardingGoal) error {
 	if d.serviceCount == 0 {
 		return nil
 	}
+	p.serviceEntries = -1
 	s := p.services
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -333,4 +339,17 @@ func (p *PluginOps) addForwardingLocked(goal *forwardingGoal) error {
 		return err
 	}
 	return s.updateEVPN(p.owner, d.peers, true, false)
+}
+
+// A partial service write or a restored inventory invalidates the count.
+// Refresh it once before the next independent headend or group apply.
+func (p *PluginOps) countServicesLocked() error {
+	if p.serviceEntries >= 0 {
+		return nil
+	}
+	n, err := p.services.forwardingCount(p.owner)
+	if err == nil {
+		p.serviceEntries = n
+	}
+	return err
 }

@@ -89,3 +89,34 @@ func TestCompositionWithdrawalHoldsOnlyThePrune(t *testing.T) {
 		t.Fatal("failed to finish pruning")
 	}
 }
+
+func TestCompositionCountsRetainedMACsWhileWithdrawalFails(t *testing.T) {
+	p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24", "10.8.0.0/24")
+	p.quotas.MaxHeadendEntries = 3
+	f := p.services.maps.(*serviceFake)
+	routes := m.BgpAdvertisements
+	m.DesiredRevision = 2
+	m.BgpAdvertisements = routes[:1]
+	m.EvpnForwards = desiredComposition(2).EvpnForwards
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	adv.failWithdraw = "10.7.0.0/24"
+	m.DesiredRevision = 3
+	m.BgpAdvertisements = routes[1:]
+	m.EvpnForwards[0].Mac = "02:00:00:00:00:02"
+	if err := putComposition(p, m); !acceptedWaiting(err) {
+		t.Fatalf("withdrawal: %v", err)
+	}
+	if len(f.fdb) != 2 || len(f.peers) != 1 {
+		t.Fatalf("got %d MACs and %d peers, want both MACs and one shared peer", len(f.fdb), len(f.peers))
+	}
+	if putGroupsKept(t, p, grp("another", [2]byte{2, 1})) == "" {
+		t.Fatal("group used the retained MAC's quota")
+	}
+	adv.failWithdraw = ""
+	p.RetryPending()
+	if len(f.fdb) != 1 || len(f.v4) != 1 {
+		t.Fatal("group did not use the quota freed by pruning")
+	}
+}
