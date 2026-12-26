@@ -297,7 +297,9 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		a.resetMUPOwned()
 		a.flushTrackedFailure(&a.mupWriteFailed)
 		a.resetEVPNGroups()
-		a.vpnGroups.reset()
+		if a.vpnGroups.reset() {
+			a.trackedRetry.ask()
+		}
 		a.reserveTriggerGroups(dp)
 		// After the groups, whose paths may name a policy id, are gone.
 		a.srPolicy.removeEarlierRun()

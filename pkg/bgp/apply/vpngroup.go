@@ -215,6 +215,10 @@ type vpnGroupTable struct {
 	// Applier.SweepRetained.
 	retain      bool
 	retainedIDs []uint32
+	// staleIDs are the earlier run's groups a start without graceful
+	// restart could not delete (reset); the tracked pass deletes them
+	// again (retryStaleGroupsLocked).
+	staleIDs []uint32
 	// freed records that a group or trigger was removed since the holder of
 	// vpnMu last looked (Applier.flushVPNFreedLocked): a destination whose
 	// write failed for want of room may now be written.
@@ -385,7 +389,10 @@ func (t *vpnGroupTable) groupOwner() bpf.OwnerTag {
 // triggers keep forwarding over every path, and their ids are recorded for
 // the sweep. New groups are allocated above them, so none of them is handed
 // to another prefix while a trigger may still name it.
-func (t *vpnGroupTable) reset() {
+// reset takes stock of the earlier run's groups at construction: it keeps them
+// under graceful restart, and deletes them otherwise. It reports whether a
+// deletion failed, so that the tracked pass is asked for.
+func (t *vpnGroupTable) reset() bool {
 	owners, err := t.ecmp.ListEcmpGroupOwners()
 	if err != nil {
 		t.logger.Error("list ecmp group owners; stale groups may be left behind", zap.Error(err))
@@ -401,7 +408,8 @@ func (t *vpnGroupTable) reset() {
 			continue
 		}
 		if err := t.ecmp.DeleteEcmpGroup(id, mine); err != nil {
-			t.logger.Error("sweep stale ecmp group", zap.Uint32("group_id", id), zap.Error(err))
+			t.logger.Error("sweep stale ecmp group; retrying", zap.Uint32("group_id", id), zap.Error(err))
+			t.staleIDs = append(t.staleIDs, id)
 			continue
 		}
 		t.logger.Info("swept ecmp group left by a previous run", zap.Uint32("group_id", id))
@@ -415,7 +423,7 @@ func (t *vpnGroupTable) reset() {
 	groups, err := t.ecmp.ListEcmpGroups()
 	if err != nil {
 		t.logger.Error("list ecmp groups; id allocation may collide with surviving groups", zap.Error(err))
-		return
+		return len(t.staleIDs) > 0
 	}
 	for id := range groups {
 		// The partition at esGroupIDBase belongs to the EVPN segment groups
@@ -432,6 +440,53 @@ func (t *vpnGroupTable) reset() {
 		t.logger.Info("resuming ecmp group id allocation above surviving groups",
 			zap.Uint32("highest_in_use", t.nextID))
 	}
+	return len(t.staleIDs) > 0
+}
+
+// retryStaleGroupsLocked deletes again the earlier run's groups that the start
+// could not (vpnGroupTable.reset), and returns how many still fail. An id a
+// destination of this run holds is this run's group by now, written over the
+// earlier one, and is left to it. Once the last is gone, the sr_policy_map
+// entries of the earlier run that only their paths named are unreferenced,
+// and the SR Policy table's retry removes them as the start does
+// (removeEarlierRun). Callers hold vpnMu.
+func (a *Applier) retryStaleGroupsLocked() int {
+	t := a.vpnGroups
+	if len(t.staleIDs) == 0 {
+		return 0
+	}
+	inUse := make(map[uint32]struct{}, len(t.dests))
+	for _, d := range t.dests {
+		inUse[d.groupID] = struct{}{}
+	}
+	owner := t.groupOwner()
+	var kept []uint32
+	for _, id := range t.staleIDs {
+		if _, ok := inUse[id]; ok {
+			continue
+		}
+		err := t.ecmp.DeleteEcmpGroup(id, owner)
+		switch {
+		case errors.Is(err, bpf.ErrEntryOwnerMismatch):
+			t.logger.Warn("an ECMP group of the earlier run has another owner by now; leaving it",
+				zap.Uint32("group_id", id), zap.Error(err))
+		case err != nil:
+			kept = append(kept, id)
+			t.logger.Debug("sweep stale ecmp group", zap.Uint32("group_id", id), zap.Error(err))
+		default:
+			t.logger.Info("swept ecmp group left by a previous run", zap.Uint32("group_id", id))
+			t.freed = true
+		}
+	}
+	t.staleIDs = kept
+	if len(kept) == 0 {
+		if _, ok := a.srPolicy.mapOps.(srPolicyRefInventory); ok {
+			a.srPolicy.mu.Lock()
+			a.srPolicy.earlierPending = true
+			a.srPolicy.mu.Unlock()
+		}
+	}
+	return len(kept)
 }
 
 // reserveID keeps allocID off id, which a trigger left in place names. The
@@ -829,6 +884,7 @@ func (a *Applier) ReconcileTracked() error {
 		}
 	}
 	vpnFailed += a.retrySweepRetainedLocked()
+	vpnFailed += a.retryStaleGroupsLocked()
 	a.vpnGroups.tracking = false
 	// Reported by the return value; nothing for flushTrackedFailure. A
 	// destination visited before this pass freed room asks for another.

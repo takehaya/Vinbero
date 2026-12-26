@@ -8,6 +8,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -203,5 +204,42 @@ func TestNewApplier_EarlierRunRemovalFailingAfterReadRetry(t *testing.T) {
 	}
 	if _, ok := dp.policies[3]; ok {
 		t.Fatalf("sr_policy_map[3] of the earlier run still present")
+	}
+}
+
+// An earlier run's ECMP group that a start without graceful restart could
+// not delete is deleted by the tracked pass, which the start asks for, and
+// so then is the sr_policy_map entry only its paths named.
+func TestNewApplier_RetriesEarlierRunGroupDelete(t *testing.T) {
+	dp := &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{5: {}}}
+	dp.policies[5] = []netip.Addr{netip.MustParseAddr("fc00:dead::1")}
+	dp.ecmpGroups = map[uint32][]bpf.EcmpPath{7: {{}}} // its path names sr_policy_map[5] (refs)
+	dp.ecmpOwners[7] = bpf.OwnerBGPVPNGroup(65000)
+	dp.delEcmpErr = errors.New("transient delete error")
+
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+	var asked atomic.Int32
+	a.SetTrackedRetry(func() { asked.Add(1) })
+	if asked.Load() == 0 {
+		t.Fatal("a failed delete of an earlier run's group asked for no tracked pass")
+	}
+	var twe *TrackedWriteError
+	if err := a.ReconcileTracked(); !errors.As(err, &twe) || twe.VPN != 1 {
+		t.Fatalf("tracked pass with the delete failing = %v, want one VPN failure", err)
+	}
+	if _, ok := dp.policies[5]; !ok {
+		t.Fatal("sr_policy_map[5] removed while the earlier group's path names it")
+	}
+	dp.delEcmpErr = nil
+	dp.refs = map[uint32]struct{}{} // the group's path was the reference
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("tracked pass: %v", err)
+	}
+	if _, ok := dp.ecmpGroups[7]; ok {
+		t.Fatal("the earlier run's group 7 is still there after the tracked pass")
+	}
+	if _, ok := dp.policies[5]; ok {
+		t.Fatal("sr_policy_map[5], which only the deleted group named, is still there")
 	}
 }
