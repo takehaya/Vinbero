@@ -251,7 +251,7 @@ func (w *LocalPrefixWatcher) subscribe() (*nl.NetlinkSocket, error) {
 	if err != nil {
 		return nil, fmt.Errorf("subscribe to local prefixes: %w", err)
 	}
-	if err := s.SetReceiveBufferSize(1<<20, false); err != nil {
+	if err := netlinksub.SetReceiveBuffer(s, 1<<20); err != nil {
 		s.Close()
 		return nil, err
 	}

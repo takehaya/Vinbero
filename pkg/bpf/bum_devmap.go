@@ -1314,8 +1314,9 @@ func subscribeRouteEvents(st *netlinksub.State) (*routeSub, error) {
 		done:     make(chan struct{}),
 	}
 	err := netlink.RouteSubscribeWithOptions(r.routes, r.done, netlink.RouteSubscribeOptions{
-		ErrorCallback: func(err error) { r.onError(st, err) },
-		ReceiveBufferSize: 1 << 20, // a full table load must not overflow it
+		ErrorCallback:          func(err error) { r.onError(st, err) },
+		ReceiveBufferSize:      1 << 20, // a full table load must not overflow it
+		ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(),
 	})
 	if err != nil {
 		close(r.done)
@@ -1330,7 +1331,7 @@ func subscribeRouteEvents(st *netlinksub.State) (*routeSub, error) {
 		close(r.done)
 		return nil, fmt.Errorf("subscribe to nexthop updates: %w", err)
 	}
-	if err := nh.SetReceiveBufferSize(1<<20, false); err != nil {
+	if err := netlinksub.SetReceiveBuffer(nh, 1<<20); err != nil {
 		st.OnError(fmt.Errorf("grow the nexthop socket's buffer: %w", err))
 	}
 	go func() {

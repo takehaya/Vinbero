@@ -92,7 +92,7 @@ func (w *RouteWatcher) followUnnotified(ctx context.Context, ns netns.NsHandle) 
 		wg.Go(func() {
 			w.enterSubscriptionNetns(ns)
 			followPrunes(w, quit, w.linkSt, func(ch chan<- netlink.LinkUpdate, done <-chan struct{}) error {
-				return sub(ch, done, netlink.LinkSubscribeOptions{ReceiveBufferSize: 1 << 20, ErrorCallback: w.linkSt.OnError})
+				return sub(ch, done, netlink.LinkSubscribeOptions{ReceiveBufferSize: 1 << 20, ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(), ErrorCallback: w.linkSt.OnError})
 			}, w.onLinkUpdate, w.listLinks)
 		})
 	}
@@ -100,7 +100,7 @@ func (w *RouteWatcher) followUnnotified(ctx context.Context, ns netns.NsHandle) 
 		wg.Go(func() {
 			w.enterSubscriptionNetns(ns)
 			followPrunes(w, quit, w.addrSt, func(ch chan<- netlink.AddrUpdate, done <-chan struct{}) error {
-				return sub(ch, done, netlink.AddrSubscribeOptions{ReceiveBufferSize: 1 << 20, ErrorCallback: w.addrSt.OnError})
+				return sub(ch, done, netlink.AddrSubscribeOptions{ReceiveBufferSize: 1 << 20, ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(), ErrorCallback: w.addrSt.OnError})
 			}, w.onAddrUpdate, nil)
 		})
 	}
@@ -301,7 +301,7 @@ func subscribeNexthops(ch chan<- nexthopUpdate, done <-chan struct{}, o subscrib
 	if err != nil {
 		return err
 	}
-	if err := s.SetReceiveBufferSize(1<<20, false); err != nil {
+	if err := netlinksub.SetReceiveBuffer(s, 1<<20); err != nil {
 		s.Close()
 		return err
 	}

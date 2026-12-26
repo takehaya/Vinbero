@@ -233,8 +233,9 @@ func (w *NeighWatcher) subscribeNeigh() (<-chan netlink.NeighUpdate, chan struct
 	updates := make(chan netlink.NeighUpdate, 256)
 	stop := make(chan struct{})
 	if err := w.subscribe(updates, stop, netlink.NeighSubscribeOptions{
-		ErrorCallback:     w.subSt.OnError,
-		ReceiveBufferSize: 1 << 20,
+		ErrorCallback:          w.subSt.OnError,
+		ReceiveBufferSize:      1 << 20,
+		ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(),
 	}); err != nil {
 		close(stop)
 		return nil, nil, fmt.Errorf("subscribe to neighbor updates: %w", err)

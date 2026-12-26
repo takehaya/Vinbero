@@ -166,9 +166,10 @@ func newMainRouteWatch(ns netns.NsHandle, logger *zap.Logger, handle func(MainRo
 func (w *mainRouteWatch) subscribe() (<-chan netlink.RouteUpdate, chan struct{}, error) {
 	updates, end := make(chan netlink.RouteUpdate, 256), make(chan struct{})
 	if err := netlink.RouteSubscribeWithOptions(updates, end, netlink.RouteSubscribeOptions{
-		Namespace:         &w.ns,
-		ReceiveBufferSize: 1 << 20,
-		ErrorCallback:     w.sub.OnError,
+		Namespace:              &w.ns,
+		ReceiveBufferSize:      1 << 20,
+		ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(),
+		ErrorCallback:          w.sub.OnError,
 	}); err != nil {
 		close(end)
 		return nil, nil, fmt.Errorf("subscribe to the main routing table: %w", err)

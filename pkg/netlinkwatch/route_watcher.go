@@ -433,8 +433,9 @@ func (w *RouteWatcher) subscribeRoutes() (<-chan netlink.RouteUpdate, chan struc
 	if err := w.subscribe(updates, stop, netlink.RouteSubscribeOptions{
 		// A larger socket buffer reduces the chance of an ENOBUFS overflow
 		// during a route-churn burst.
-		ReceiveBufferSize: 1 << 20,
-		ErrorCallback:     w.onRouteSubError,
+		ReceiveBufferSize:      1 << 20,
+		ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(),
+		ErrorCallback:          w.onRouteSubError,
 	}); err != nil {
 		close(stop)
 		return nil, nil, fmt.Errorf("subscribe to route updates: %w", err)
