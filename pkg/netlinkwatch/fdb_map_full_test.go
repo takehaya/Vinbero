@@ -72,7 +72,7 @@ func TestFdbMapFullFromTheDefaultAgeingPass(t *testing.T) {
 }
 
 // A bridge sync the full map refused (E2BIG) warns once, however many MACs it
-// turns away; another error stays at debug.
+// turns away.
 func TestFdbMapFullFromBridgeSyncWarnsOnce(t *testing.T) {
 	ops := &fakeFdbMapOps{createErr: unix.E2BIG}
 	w, logs := fullTestWatcher(ops, 1024)
@@ -86,10 +86,13 @@ func TestFdbMapFullFromBridgeSyncWarnsOnce(t *testing.T) {
 	if _, ok := warns[0].ContextMap()["entries"]; ok {
 		t.Errorf("the bridge-sync warning reports an entry count nothing measured: %v", warns[0].ContextMap())
 	}
+}
 
-	ops.createErr = unix.ENOMEM
+func TestFdbMapOtherErrorsDoNotWarnFull(t *testing.T) {
+	w, logs := fullTestWatcher(&fakeFdbMapOps{createErr: unix.ENOMEM}, 1024)
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
 	w.syncAndNotify(nil, 10, mac, 1, false)
-	if n := logs.FilterMessageSnippet(fdbFullLog).Len(); n != 1 {
-		t.Fatalf("other errors changed the full-state log count to %d, want 1", n)
+	if n := logs.FilterMessageSnippet(fdbFullLog).Len(); n != 0 {
+		t.Fatalf("ENOMEM triggered %d full-map warnings, want none", n)
 	}
 }
