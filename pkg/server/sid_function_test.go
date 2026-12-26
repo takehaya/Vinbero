@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1177,7 +1178,7 @@ func TestProtoToEntry_Lbs(t *testing.T) {
 			TriggerPrefix: "fd00:aaaa:b002:c001::/64", Nexthop: "fc00:23::1",
 			TargetBlock: str("fd77:7777:7777:7777::/64"),
 		}
-		release, err := srv.claimUsidFunction(sf)
+		release, err := srv.claimLocatorFunction(sf)
 		if err != nil {
 			t.Fatalf("claim: %v", err)
 		}
@@ -1506,11 +1507,11 @@ func uaSidFunction(prefix string) *v1.SidFunction {
 // allocator would hand the same CSID to a service SID, whose /128 wins the
 // LPM match over the uA /64 and silently replaces the uA's terminal
 // behavior.
-func TestClaimUsidFunction_BlocksServiceSIDCollision(t *testing.T) {
+func TestClaimLocatorFunction_BlocksServiceSIDCollision(t *testing.T) {
 	mgr := usidLocator(t, "loc1", "fd00:aaaa:b002::/48")
 	s := NewSidFunctionServer(nil, nil, mgr, nil)
 
-	release, err := s.claimUsidFunction(uaSidFunction("fd00:aaaa:b002:c001::/64"))
+	release, err := s.claimLocatorFunction(uaSidFunction("fd00:aaaa:b002:c001::/64"))
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
@@ -1527,7 +1528,7 @@ func TestClaimUsidFunction_BlocksServiceSIDCollision(t *testing.T) {
 	}
 }
 
-func TestClaimUsidFunction_RejectsCSIDTakenByServiceSID(t *testing.T) {
+func TestClaimLocatorFunction_RejectsCSIDTakenByServiceSID(t *testing.T) {
 	mgr := usidLocator(t, "loc1", "fd00:aaaa:b002::/48")
 	s := NewSidFunctionServer(nil, nil, mgr, nil)
 
@@ -1535,7 +1536,7 @@ func TestClaimUsidFunction_RejectsCSIDTakenByServiceSID(t *testing.T) {
 	if _, _, err := mgr.AllocateSID("loc1", &fn); err != nil {
 		t.Fatalf("service SID allocation: %v", err)
 	}
-	if _, err := s.claimUsidFunction(uaSidFunction("fd00:aaaa:b002:c001::/64")); err == nil {
+	if _, err := s.claimLocatorFunction(uaSidFunction("fd00:aaaa:b002:c001::/64")); err == nil {
 		t.Fatal("uA registration on a CSID already held by a service SID must fail")
 	}
 }
@@ -1578,7 +1579,7 @@ func TestSidFunctionCreate_UAReclaimIsIdempotent(t *testing.T) {
 // as uA: a locator-ref service SID minted at the same function value is
 // a /128 inside their prefix. The claim must cover them end to end --
 // collision blocked, re-create idempotent, released on delete.
-func TestClaimUsidFunction_ReplaceActions(t *testing.T) {
+func TestClaimLocatorFunction_ReplaceActions(t *testing.T) {
 	u32 := func(v uint32) *uint32 { return &v }
 	replaceSid := func(action v1.Srv6LocalAction, nexthop string) *v1.SidFunction {
 		sf := &v1.SidFunction{
@@ -1593,7 +1594,7 @@ func TestClaimUsidFunction_ReplaceActions(t *testing.T) {
 	t.Run("End(REP) claim blocks a service SID", func(t *testing.T) {
 		mgr := usidLocator(t, "loc1", "fd00:aaaa:b002::/48")
 		s := NewSidFunctionServer(nil, nil, mgr, nil)
-		release, err := s.claimUsidFunction(replaceSid(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE, ""))
+		release, err := s.claimLocatorFunction(replaceSid(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE, ""))
 		if err != nil {
 			t.Fatalf("claim: %v", err)
 		}
@@ -1613,7 +1614,7 @@ func TestClaimUsidFunction_ReplaceActions(t *testing.T) {
 		// a locator-allocated service SID.
 		mgr := usidLocator(t, "loc1", "fd00:aaaa:b002::/48")
 		s := NewSidFunctionServer(nil, nil, mgr, nil)
-		release, err := s.claimUsidFunction(replaceSid(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE, ""))
+		release, err := s.claimLocatorFunction(replaceSid(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE, ""))
 		if err != nil {
 			t.Fatalf("claim: %v", err)
 		}
@@ -1631,7 +1632,7 @@ func TestClaimUsidFunction_ReplaceActions(t *testing.T) {
 		if _, _, err := mgr.AllocateSID("loc1", &fn); err != nil {
 			t.Fatalf("service SID allocation: %v", err)
 		}
-		if _, err := s.claimUsidFunction(replaceSid(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE, "fc00:23::1")); err == nil {
+		if _, err := s.claimLocatorFunction(replaceSid(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE, "fc00:23::1")); err == nil {
 			t.Fatal("registration on a CSID already held by a service SID must fail")
 		}
 	})
@@ -1701,7 +1702,7 @@ func TestClaimUsidFunction_ReplaceActions(t *testing.T) {
 
 // uN carries no function, and a uA outside every uSID locator has no
 // allocator to collide with. Both are silent no-ops.
-func TestClaimUsidFunction_NoOpCases(t *testing.T) {
+func TestClaimLocatorFunction_NoOpCases(t *testing.T) {
 	mgr := usidLocator(t, "loc1", "fd00:aaaa:b002::/48")
 	s := NewSidFunctionServer(nil, nil, mgr, nil)
 
@@ -1709,10 +1710,10 @@ func TestClaimUsidFunction_NoOpCases(t *testing.T) {
 		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
 		TriggerPrefix: "fd00:aaaa:b002::/48",
 	}
-	if _, err := s.claimUsidFunction(un); err != nil {
+	if _, err := s.claimLocatorFunction(un); err != nil {
 		t.Fatalf("uN claim: %v", err)
 	}
-	if _, err := s.claimUsidFunction(uaSidFunction("fd00:bbbb:b002:c001::/64")); err != nil {
+	if _, err := s.claimLocatorFunction(uaSidFunction("fd00:bbbb:b002:c001::/64")); err != nil {
 		t.Fatalf("uA outside any locator: %v", err)
 	}
 	// Neither took a function out of loc1.
@@ -1758,10 +1759,11 @@ func TestDeleteSidFunction_KeepsForeignLocatorClaim(t *testing.T) {
 	}
 }
 
-// Replacing a uA with another action is an upsert, so nothing else releases
-// its function CSID: the claim helper only claims for uA, and the eventual
-// delete sees a non-uA entry. The replacement itself has to hand it back.
-func TestSidFunctionCreate_UAReplacedByOtherActionReleasesCSID(t *testing.T) {
+// Replacing a uA with another action is an upsert at the same prefix: the
+// function stays with the entry, because the replacement holds the address
+// just as the uA did and releasing it would let a service SID be minted
+// there and shadow it. Deleting the entry releases it.
+func TestSidFunctionCreate_ReplacingAUAKeepsItsFunction(t *testing.T) {
 	objs, err := bpf.ReadCollection(nil, nil)
 	if err != nil {
 		t.Skipf("BPF collection load failed (needs sudo): %v", err)
@@ -1774,9 +1776,6 @@ func TestSidFunctionCreate_UAReplacedByOtherActionReleasesCSID(t *testing.T) {
 	if err := s.createOneSidFunction(uaSidFunction(prefix)); err != nil {
 		t.Fatalf("create uA: %v", err)
 	}
-	t.Cleanup(func() { _ = s.deleteOneSidFunction(prefix) })
-
-	// Same prefix, different action.
 	if err := s.createOneSidFunction(&v1.SidFunction{
 		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
 		TriggerPrefix: prefix,
@@ -1785,8 +1784,14 @@ func TestSidFunctionCreate_UAReplacedByOtherActionReleasesCSID(t *testing.T) {
 	}
 
 	fn := uint32(0xc001)
+	if _, _, err := mgr.AllocateSID("loc1", &fn); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("the function of the SID at %s was released while the entry is installed: err = %v", prefix, err)
+	}
+	if err := s.deleteOneSidFunction(prefix); err != nil {
+		t.Fatalf("delete: %v", err)
+	}
 	if _, _, err := mgr.AllocateSID("loc1", &fn); err != nil {
-		t.Fatalf("the replaced uA's CSID leaked: %v", err)
+		t.Fatalf("the function was not released when the entry was deleted: %v", err)
 	}
 }
 
@@ -1794,7 +1799,7 @@ func TestSidFunctionCreate_UAReplacedByOtherActionReleasesCSID(t *testing.T) {
 // behavior-agnostic longest match, so the claim has to pick the enclosing
 // uSID locator itself -- otherwise it silently skips and that allocator
 // reissues the CSID as a service SID.
-func TestClaimUsidFunction_PicksTheUsidLocatorUnderNesting(t *testing.T) {
+func TestClaimLocatorFunction_PicksTheUsidLocatorUnderNesting(t *testing.T) {
 	mgr := usidLocator(t, "usid", "fd00:aaaa:b002::/48")
 	classic := &locator.Locator{
 		Name:              "classic",
@@ -1812,7 +1817,7 @@ func TestClaimUsidFunction_PicksTheUsidLocatorUnderNesting(t *testing.T) {
 	}
 	s := NewSidFunctionServer(nil, nil, mgr, nil)
 
-	if _, err := s.claimUsidFunction(uaSidFunction("fd00:aaaa:b002:c001::/64")); err != nil {
+	if _, err := s.claimLocatorFunction(uaSidFunction("fd00:aaaa:b002:c001::/64")); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
 	fn := uint32(0xc001)
@@ -2006,8 +2011,8 @@ func TestAddLocatorAndClaim_ClaimsPreexistingCanonicalSIDs(t *testing.T) {
 		t.Fatalf("canonical uSID /128 0xc010 not claimed: err = %v", err)
 	}
 
-	// A non-/128 non-uA canonical entry must occupy the function without
-	// creating a binding that DeleteLocatorGuarded(..., false) cannot release.
+	// A non-claiming entry shorter than /128 holds the function through a
+	// binding of its own prefix, which its delete releases.
 	if err := s.createOneSidFunction(&v1.SidFunction{
 		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
 		TriggerPrefix: "fd00:2:2:20::/64",
@@ -2075,7 +2080,7 @@ func TestAddLocatorAndClaim_NestedNonCanonicalDoesNotStealCanonicalOwner(t *test
 	}
 
 	// Enclosing /48 locator (function_len=24, bits 48..71) CAN canonically
-	// reproduce sidPrefix (fn = 0x010002), so it must bind (not merely Occupy) it.
+	// reproduce sidPrefix (fn = 0x010002), so BindingOf must report it.
 	parentLoc := &locator.Locator{
 		Name:              "parent48",
 		Prefix:            netip.MustParsePrefix("fd00:3:3::/48"),
@@ -2193,7 +2198,8 @@ func TestAddLocatorAndClaimReplaceServicePrefix(t *testing.T) {
 	if err := s.AddLocatorAndClaim(&locator.Locator{Name: "r", Prefix: netip.MustParsePrefix("fd00:1:1::/48"), BlockLen: 32, NodeLen: 16, FunctionLen: 16, Behavior: locator.BehaviorReplaceCSID, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe}); err != nil {
 		t.Fatal(err)
 	}
-	if len(claimed) != 1 || claimed[0].String() != "fd00:1:1:10::" {
+	slices.SortFunc(claimed, netip.Addr.Compare)
+	if len(claimed) != 2 || claimed[0].String() != "fd00:1:1:10::" || claimed[1].String() != "fd00:1:1:11::" {
 		t.Fatalf("claimed %v", claimed)
 	}
 }

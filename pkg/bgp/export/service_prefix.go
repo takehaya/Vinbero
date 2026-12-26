@@ -15,6 +15,8 @@ import (
 // Keep the actual key through rollback and withdrawal, even if the locator
 // has since been replaced. During an interrupted upgrade both keys can exist.
 type serviceKey struct {
+	binding  locator.Binding
+	layout   locator.Locator // locator used to install or retain this SID
 	prefix   netip.Prefix
 	alsoHost bool
 	shadowed bool // an indexed argument reaches another service
@@ -45,10 +47,16 @@ func (m serviceInstalls) structure(sid netip.Addr, st bgp.SIDStructure) bgp.SIDS
 	return st
 }
 
-func (m serviceInstalls) remove(ops SidOps, sid netip.Addr) error {
+func (m serviceInstalls) remove(ops SidOps, sid netip.Addr, logger *zap.Logger) error {
 	for _, p := range m.key(sid).prefixes() {
 		if err := ops.DeleteSidFunction(p, bpf.OwnerBuiltin); err != nil {
-			return err
+			inv, ok := ops.(interface {
+				ListSidFunctions() (map[string]*bpf.SidFunctionEntry, error)
+			})
+			if !ok || !entryGone(inv, p) {
+				return err
+			}
+			logger.Warn("service SID removed but cleanup failed", zap.String("prefix", p), zap.Error(err))
 		}
 	}
 	return nil
@@ -97,7 +105,7 @@ func (s serviceInstall) install(key serviceSIDKey, name string, id sidhold.Ident
 	if prior != nil {
 		usable = notIn(usable, prior.sid, prior.dt2mSID)
 	}
-	sid, err := allocatePreferredOrNewUsable(s.locators, s.records, key, name, usable)
+	sid, binding, err := allocatePreferredOrNewUsable(s.locators, s.records, key, name, usable)
 	if err != nil {
 		return netip.Addr{}, err
 	}
@@ -113,17 +121,17 @@ func (s serviceInstall) install(key serviceSIDKey, name string, id sidhold.Ident
 		err = s.ops.CreateSidFunctionAs(p.String(), &bpf.SidFunctionEntry{Action: key.action}, aux, bpf.OwnerBuiltin, id)
 	}
 	if err != nil {
-		s.locators.ReleaseSID(sid)
+		s.locators.ReleaseBinding(sid, binding)
 		return netip.Addr{}, err
 	}
-	k := serviceKey{prefix: p}
+	k := serviceKey{prefix: p, binding: binding, layout: loc}
 	if p.Bits() < 128 {
 		// A normal stop or a non-GR sweep may have left a held /128.
 		if err := s.retireHost(&k, id); err != nil {
 			s.warn(sid, err)
 			if err := s.restoreHost(sid, key.action, aux, id); err != nil {
-				if delErr := s.ops.DeleteSidFunction(p.String(), bpf.OwnerBuiltin); delErr == nil {
-					s.locators.ReleaseSID(sid)
+				if delErr := (serviceInstalls{sid: k}).remove(s.ops, sid, s.logger); delErr == nil {
+					s.locators.ReleaseBinding(sid, binding)
 				}
 				return netip.Addr{}, err
 			}
@@ -164,7 +172,7 @@ func (s serviceInstall) migrate(sid netip.Addr, k *retainedSID, id sidhold.Ident
 			return
 		}
 		k.auxIndex = entry.AuxIndex
-		k.key = serviceKey{prefix: p, alsoHost: true}
+		k.key.prefix, k.key.alsoHost = p, true
 	}
 	if !k.key.alsoHost {
 		// A restart after creating the prefix can still find a hold.

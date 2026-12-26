@@ -2,6 +2,8 @@ package export
 
 import (
 	"errors"
+	"go.uber.org/zap"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -58,6 +60,7 @@ func TestDisableVRFReleasesTheFunctionOfAPartialDelete(t *testing.T) {
 	e, _, _ := newTestExporter(t)
 	ops := newListingSidOps()
 	e.sidOps = ops
+	e.locators.SetSIDIndex(ops)
 	if _, err := e.EnableVRF(testBinding()); err != nil {
 		t.Fatalf("EnableVRF: %v", err)
 	}
@@ -80,6 +83,7 @@ func TestDisableVRFPartialDeleteKeepsTheFunctionOfASharedAddress(t *testing.T) {
 	e, _, _ := newTestExporter(t)
 	ops := newListingSidOps()
 	e.sidOps = ops
+	e.locators.SetSIDIndex(ops)
 	if _, err := e.EnableVRF(testBinding()); err != nil {
 		t.Fatalf("EnableVRF: %v", err)
 	}
@@ -90,6 +94,10 @@ func TestDisableVRFPartialDeleteKeepsTheFunctionOfASharedAddress(t *testing.T) {
 	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err == nil {
 		t.Error("function 0x10 released while another entry is installed at its address")
 	}
+	delete(ops.entries, "fd00:1:1:10::/64")
+	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err != nil {
+		t.Fatal("last sibling gone", err)
+	}
 }
 
 // The same for a bridge domain's End.DT2U / End.DT2M SIDs.
@@ -97,6 +105,7 @@ func TestDisableBDReleasesTheFunctionOfAPartialDelete(t *testing.T) {
 	e, _, _ := newTestEVPNExporter(t)
 	ops := newListingSidOps()
 	e.sidOps = ops
+	e.locators.SetSIDIndex(ops)
 	if err := e.EnableBD(evpnTestBinding(), 100, 10); err != nil {
 		t.Fatalf("EnableBD: %v", err)
 	}
@@ -121,6 +130,7 @@ func TestEnableBDRollbackPartialDeleteIsNotStranded(t *testing.T) {
 	ops.failOnCall = 2 // the DT2M install fails
 	ops.partial["fd00:1:1:10::/128"] = true
 	e.sidOps = ops
+	e.locators.SetSIDIndex(ops)
 	err := e.EnableBD(evpnTestBinding(), 100, 10)
 	if err == nil {
 		t.Fatal("EnableBD should fail when the DT2M install fails")
@@ -134,7 +144,22 @@ func TestEnableBDRollbackPartialDeleteIsNotStranded(t *testing.T) {
 	}
 }
 
-// The daemon's SidOps can list the map, so removedDespiteError looks.
-var _ interface {
-	ListSidFunctions() (map[string]*bpf.SidFunctionEntry, error)
-} = (*bpf.MapOperations)(nil)
+func (f *listingSidOps) SIDAtAddress(sid netip.Addr) (bool, bool, bool, error) {
+	for p := range f.entries {
+		if netip.MustParsePrefix(p).Masked().Addr() == sid {
+			return true, false, false, nil
+		}
+	}
+	return false, false, false, nil
+}
+
+func TestServiceRemovalContinuesAfterHostOwnerFailure(t *testing.T) {
+	p := netip.MustParsePrefix("fd00:1:1:10::/64")
+	host := hostKey(p.Addr()).String()
+	ops := newListingSidOps()
+	ops.entries[host], ops.entries[p.String()], ops.partial[host] = true, true, true
+	keys := serviceInstalls{p.Addr(): {prefix: p, alsoHost: true}}
+	if err := keys.remove(ops, p.Addr(), zap.NewNop()); err != nil || len(ops.entries) != 0 {
+		t.Fatalf("remaining %v, err %v", ops.entries, err)
+	}
+}

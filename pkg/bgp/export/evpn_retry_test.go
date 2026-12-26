@@ -506,6 +506,16 @@ func (h *hookSidOps) CreateSidFunctionAs(prefix string, entry *bpf.SidFunctionEn
 	return h.fakeSidOps.CreateSidFunctionAs(prefix, entry, aux, owner, id)
 }
 
+func (h *hookSidOps) SIDAtAddress(sid netip.Addr) (bool, bool, bool, error) {
+	p := hostKey(sid).String()
+	for _, c := range h.created {
+		if c.prefix == p && !slices.Contains(h.deleted, p) {
+			return true, false, false, nil
+		}
+	}
+	return false, false, false, nil
+}
+
 // A locator deleted and registered again while an enable allocates its SIDs
 // does not leave the bridge domain with SIDs of two prefixes, with the
 // prefix it was read with, or with SIDs the locator no longer counts as
@@ -513,14 +523,23 @@ func (h *hookSidOps) CreateSidFunctionAs(prefix string, entry *bpf.SidFunctionEn
 // and the next one takes the new locator.
 func TestApplyBDRefusesSIDsOfALocatorReplacedMeanwhile(t *testing.T) {
 	for _, moved := range []locator.Locator{
+		{Prefix: netip.MustParsePrefix("fd00:1:1::/56"), BlockLen: 32, NodeLen: 24, FunctionLen: 8, ArgumentLen: 64},
 		{Prefix: netip.MustParsePrefix("fd00:9:9::/48"), BlockLen: 32, NodeLen: 16, ArgumentLen: 64},
 		{Prefix: netip.MustParsePrefix("fd00:1::/32"), BlockLen: 16, NodeLen: 16, ArgumentLen: 80},
 	} {
 		t.Run(moved.Prefix.String(), func(t *testing.T) {
 			e, _, sid := newTestEVPNExporter(t)
-			moved.Name, moved.FunctionLen = "LOC1", 16
+			moved.Name = "LOC1"
+			if moved.FunctionLen == 0 {
+				moved.FunctionLen = 16
+			}
 			moved.Behavior, moved.FunctionAutoStart, moved.FunctionAutoEnd = locator.BehaviorClassic, 0x10, 0xfffe
-			e.sidOps = &hookSidOps{fakeSidOps: sid, onCreate: func() { replaceLocator(t, e, &moved) }}
+			ops := &hookSidOps{fakeSidOps: sid, onCreate: func() { replaceLocator(t, e, &moved) }}
+			if moved.FunctionLen == 8 {
+				moved.FunctionAutoEnd = 0xfe
+				e.locators.SetSIDIndex(ops)
+			}
+			e.sidOps = ops
 			b := evpnTestBinding()
 			if _, err := e.ApplyBD(b, 100, 10); err == nil {
 				t.Fatalf("ApplyBD succeeded with SIDs %v", e.SIDsForBD(100))
@@ -613,6 +632,55 @@ func replaceLocator(t *testing.T, e *EVPNExporter, moved *locator.Locator) {
 	}
 	if err := e.locators.Add(moved); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Re-registering a locator drops its reservations. The installed keys
+// still identify both functions, even when the new /56 uses only 8 bits.
+func TestApplyBDAfterLocatorReadd(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		changeLayout bool
+	}{
+		{"same layout", false},
+		{"different layout with the same functions", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, adv, sid := newTestEVPNExporter(t)
+			ops := &hookSidOps{fakeSidOps: sid}
+			e.sidOps = ops
+			e.locators.SetSIDIndex(ops)
+			b := evpnTestBinding()
+			if enabled, err := e.ApplyBD(b, 100, 10); err != nil || !enabled {
+				t.Fatalf("first ApplyBD = %v, %v", enabled, err)
+			}
+			before := e.SIDsForBD(100)
+			loc, _ := e.locators.Get("LOC1")
+			if tc.changeLayout {
+				loc.Prefix = netip.MustParsePrefix("fd00:1:1::/56")
+				loc.NodeLen, loc.FunctionLen, loc.FunctionAutoEnd = 24, 8, 0xfe
+			}
+			replaceLocator(t, e, &loc)
+			enabled, err := e.ApplyBD(b, 100, 10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after := e.SIDsForBD(100)
+			if enabled != tc.changeLayout || len(after) != 2 {
+				t.Fatalf("re-enabled=%v, SIDs before=%v after=%v", enabled, before, after)
+			}
+			if !tc.changeLayout {
+				if !slices.Equal(before, after) || len(sid.deleted) != 0 || len(adv.withdrawnMcast) != 0 {
+					t.Errorf("unchanged bind replaced SIDs or withdrew RT3: before=%v after=%v deleted=%v withdrawals=%v", before, after, sid.deleted, adv.withdrawnMcast)
+				}
+				return
+			}
+			for _, p := range before {
+				if slices.Contains(after, p) || !slices.Contains(sid.deleted, p) {
+					t.Errorf("old SID %s was not replaced: SIDs=%v deleted=%v", p, after, sid.deleted)
+				}
+			}
+		})
 	}
 }
 

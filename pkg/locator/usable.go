@@ -34,14 +34,13 @@ func (a allocation) functionRange() netip.Prefix { return a.layout.FunctionRange
 func (m *Manager) allocate(name string, requested *uint32) (allocation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	sid, b, err := m.allocateSIDLocked(name, requested)
+	sid, b, err := m.allocateSIDLocked(name, requested, true)
 	if err != nil {
 		return allocation{}, err
 	}
 	e := m.entries[name]
-	m.nextCheck++
-	m.checking[sid] = m.nextCheck
-	return allocation{sid: sid, binding: b, layout: *e.loc, entry: e, check: m.nextCheck}, nil
+	m.checking[sid] = b.generation
+	return allocation{sid: sid, binding: b, layout: *e.loc, entry: e, check: b.generation}, nil
 }
 
 // endCheckLocked stops listing a's SID as being checked, unless another
@@ -65,7 +64,7 @@ func (m *Manager) registered(a allocation) bool {
 func (m *Manager) keep(a allocation) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.entries[a.binding.LocatorName] != a.entry {
+	if m.entries[a.binding.LocatorName] != a.entry || m.checking[a.sid] != a.check {
 		return false
 	}
 	m.endCheckLocked(a)
@@ -79,10 +78,10 @@ func (m *Manager) keep(a allocation) bool {
 func (m *Manager) release(a allocation) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.endCheckLocked(a)
-	if m.entries[a.binding.LocatorName] != a.entry {
+	if m.entries[a.binding.LocatorName] != a.entry || m.checking[a.sid] != a.check {
 		return
 	}
+	m.endCheckLocked(a)
 	if _, reserved := m.reservedSIDs[a.sid]; reserved {
 		return
 	}
@@ -225,7 +224,7 @@ func (m *Manager) reserve(key string, a allocation) (netip.Addr, SIDReservation,
 		}
 		return sid, r, true, err
 	}
-	if m.entries[a.binding.LocatorName] != a.entry {
+	if m.entries[a.binding.LocatorName] != a.entry || m.checking[a.sid] != a.check {
 		return netip.Addr{}, SIDReservation{}, false, nil
 	}
 	m.endCheckLocked(a)

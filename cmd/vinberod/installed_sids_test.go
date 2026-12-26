@@ -121,3 +121,12 @@ func TestMarkInstalledSIDsRetriesAFailedSweepWithoutGracefulRestart(t *testing.T
 		t.Fatalf("deleted %v", ops.deleted)
 	}
 }
+
+func (f *leftoverSIDOps) SIDAtAddress(sid netip.Addr) (bool, bool, bool, error) {
+	for prefix := range f.owners {
+		if p, err := netip.ParsePrefix(prefix); err == nil && p.Masked().Addr() == sid {
+			return true, false, false, nil
+		}
+	}
+	return false, false, false, nil
+}

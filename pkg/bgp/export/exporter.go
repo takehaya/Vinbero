@@ -1082,20 +1082,18 @@ func (e *Exporter) removeEndpointSID(sid netip.Addr, policy recordPolicy) {
 		delete(e.keys, sid)
 		return
 	}
-	if err := e.keys.remove(e.sidOps, sid); err != nil {
-		if !removedDespiteError(e.sidOps, sid) {
-			// The entry may still be installed: keep its function from the
-			// next allocation, as removeL2SID does. It stays in use until a
-			// restart.
-			e.logger.Warn("delete Endpoint SID; keeping its function allocated", zap.String("sid", sid.String()), zap.Error(err))
-			return
-		}
-		e.logger.Warn("delete Endpoint SID failed after the entry was removed; releasing its function",
-			zap.String("sid", sid.String()), zap.Error(err))
+	if err := e.keys.remove(e.sidOps, sid, e.logger); err != nil {
+
+		// The entry may still be installed: keep its function from the
+		// next allocation, as removeL2SID does. It stays in use until a
+		// restart.
+		e.logger.Warn("delete Endpoint SID; keeping its function allocated", zap.String("sid", sid.String()), zap.Error(err))
+		return
 	}
+	binding := e.keys.key(sid).binding
 	delete(e.keys, sid)
 	if policy == dropPersistedRecords {
 		e.records.drop(sid)
 	}
-	e.locators.ReleaseSID(sid)
+	e.locators.ReleaseBinding(sid, binding)
 }

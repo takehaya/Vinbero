@@ -316,12 +316,17 @@ func TestRetainedSweepKeepsASharedFunction(t *testing.T) {
 	inv.entries["fd00:1:1:12::/64"] = &bpf.SidFunctionEntry{Action: endpointActionDT4}
 	inv.owners["fd00:1:1:12::/64"] = bpf.OwnerRPC
 	r := retainEarlierRun(e, inv)
+	MarkInstalledSIDs(inv, e.locators, e.logger)
 	if n := r.Sweep(); n != 3 {
 		t.Fatalf("Sweep removed %d, want the 3 earlier SIDs no VRF took back", n)
 	}
 	fn := uint32(0x12)
 	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err == nil {
 		t.Fatal("the swept SID's function was released while fd00:1:1:12::/64 is still installed")
+	}
+	delete(inv.entries, "fd00:1:1:12::/64")
+	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err != nil {
+		t.Errorf("the function is still in use after the last entry's delete: %v", err)
 	}
 }
 
@@ -337,6 +342,9 @@ func recreateLOC1(t *testing.T, locs *locator.Manager, prefix string) {
 		t.Fatal(err)
 	}
 	loc.Prefix = netip.MustParsePrefix(prefix)
+	if loc.Prefix.Bits() == 56 {
+		loc.NodeLen, loc.FunctionLen, loc.FunctionAutoEnd = 24, 8, 254
+	}
 	if err := locs.Add(&loc); err != nil {
 		t.Fatal(err)
 	}
@@ -352,10 +360,11 @@ func recreateLOC1(t *testing.T, locs *locator.Manager, prefix string) {
 func TestRetainSIDsAdoptOnlyFromTheLocatorThatBindsThem(t *testing.T) {
 	for _, tc := range []struct {
 		name, prefix string
-		claim, adopt bool
+		adopt        bool
 	}{
-		{"another prefix", "fd00:2:2::/48", false, false},
-		{"same prefix, taken in again", "fd00:1:1::/48", true, true},
+		{"another prefix", "fd00:2:2::/48", false},
+		{"same addresses, new layout", "fd00:1:1::/56", false},
+		{"same prefix, taken in again", "fd00:1:1::/48", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, adv, base := newTestExporter(t)
@@ -367,13 +376,7 @@ func TestRetainSIDsAdoptOnlyFromTheLocatorThatBindsThem(t *testing.T) {
 			}
 			e.DisableVRF("vrf1")
 			recreateLOC1(t, e.locators, tc.prefix)
-			if tc.claim {
-				for _, fn := range []uint32{0x10, 0x11, 0x12} {
-					if _, _, err := e.locators.AllocateSID("LOC1", &fn); err != nil {
-						t.Fatalf("take in %#x: %v", fn, err)
-					}
-				}
-			}
+			e.locators.SetSIDIndex(inv)
 			adv.advertised = nil
 			if _, err := e.EnableVRF(testBinding()); err != nil {
 				t.Fatalf("EnableVRF again: %v", err)
@@ -401,4 +404,22 @@ func TestRetainSIDsAdoptOnlyFromTheLocatorThatBindsThem(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (f *inventorySidOps) DeleteSidFunction(prefix string, owner bpf.OwnerTag) error {
+	if err := f.fakeSidOps.DeleteSidFunction(prefix, owner); err != nil {
+		return err
+	}
+	delete(f.entries, prefix)
+	delete(f.owners, prefix)
+	return nil
+}
+
+func (f *inventorySidOps) SIDAtAddress(sid netip.Addr) (bool, bool, bool, error) {
+	for prefix := range f.entries {
+		if p, err := netip.ParsePrefix(prefix); err == nil && p.Masked().Addr() == sid {
+			return true, false, false, nil
+		}
+	}
+	return false, false, false, nil
 }
