@@ -123,7 +123,7 @@ func (p *PluginOps) retryForwarding() {
 	ready := p.gen.followsBindings() && !p.bindingEditWaitsLocked()
 	p.mu.Unlock()
 	if ready && p.forward != nil && !p.forward.done {
-		if err := p.refreshForwardingLocked(); err != nil {
+		if err := p.refreshForwardingLocked(); err != nil && !p.forward.done {
 			p.mu.Lock()
 			p.outputFailure = err.Error()
 			p.mu.Unlock()

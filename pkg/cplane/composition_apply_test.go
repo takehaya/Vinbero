@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"bytes"
+	"errors"
 	"net/netip"
 	"testing"
 
@@ -60,8 +61,19 @@ func TestCompositionCountsServicesAgainstGroupsAndHeadends(t *testing.T) {
 	if putGroupsKept(t, p, grp("another", [2]byte{2, 1})) == "" {
 		t.Fatal("group spent the quota already used by services")
 	}
-	if err := putChunk(p, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4, &v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{headendIn("", "10.0.0.2/32", "fd00:a::1"), headendIn("", "10.0.0.3/32", "fd00:a::1")}}); err == nil {
-		t.Fatal("headends spent the quota already used by services")
+	// A plugin with a context policy cannot open HEADEND transactions.
+	// Check the family set path against the same service inventory.
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4
+	entries, err := p.decodeChunkHeadends(kind, []*v1.PluginHeadendEntry{headendIn("", "10.0.0.2/32", "fd00:a::1"), headendIn("", "10.0.0.3/32", "fd00:a::1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.applyMu.Lock()
+	err = p.applyHeadendTxnLocked(&applyTxn{kind: kind, entries: entries})
+	p.applyMu.Unlock()
+	var quota *QuotaError
+	if !errors.As(err, &quota) {
+		t.Fatalf("expected a headend quota refusal, got %v", err)
 	}
 }
 
@@ -161,5 +173,28 @@ func TestCompositionChecksTheNextHopBeforeAcceptance(t *testing.T) {
 				t.Fatal("working route changed before forwarding")
 			}
 		})
+	}
+}
+
+func TestCompositionRetryClearsForwardingFailureWhileARouteWaits(t *testing.T) {
+	p, _, m, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	bindings := p.guard.bindings.(*fakeBindingSource)
+	blue, _ := bindings.Get(testVRF)
+	bindings.remove(testVRF)
+	f := p.services.maps.(*serviceFake)
+	f.failOn = "10.0.0.1/32"
+	m.DesiredRevision++
+	m.ForwardingHeadends = desiredComposition(2).ForwardingHeadends
+	if err := putComposition(p, m); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	f.failOn = ""
+	p.RetryPending()
+	bindings.set(testVRF, blue)
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if desired, applied, failure := p.OutputState(); desired != applied || failure != "" || p.PendingDeclarations() != 0 {
+		t.Fatalf("after recovery: desired %d, applied %d, failure %q", desired, applied, failure)
 	}
 }
