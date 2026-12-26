@@ -220,7 +220,16 @@ func (p *PluginOps) inheritGroups(old *PluginOps) {
 // group the host cannot apply stays pending and is retried; the others are
 // applied.
 func (p *PluginOps) applyPendingGroups() error {
-	p.applyMu.Lock()
+	return p.applyPendingGroupsPausing(nil)
+}
+
+// applyPendingGroupsPausing is applyPendingGroups for a live commit; pause
+// is lockApply's. A budget that ended during the wait applies nothing
+// (errBudgetEnded); the declaration stays pending like one that failed.
+func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
+	if !p.lockApply(pause) {
+		return errBudgetEnded
+	}
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	sweep, epoch := p.groupSweepDueLocked(), p.inputEpoch
@@ -635,9 +644,14 @@ func groupsCount(groups []*v1.PluginGroupReplace) int {
 }
 
 // retryPendingGroups is RetryPending's part for groups: said once at a
-// level an operator watches, then quietly.
-func (p *PluginOps) retryPendingGroups() {
-	err := p.applyPendingGroups()
+// level an operator watches, then quietly. pause is lockApply's.
+func (p *PluginOps) retryPendingGroups(pause func() func() bool) {
+	err := p.applyPendingGroupsPausing(pause)
+	if errors.Is(err, errBudgetEnded) {
+		// Not a failure of the declaration: the call ended, and the
+		// restart it leads to restates the groups.
+		return
+	}
 	if err == nil {
 		p.mu.Lock()
 		delete(p.reportedPending, v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS)

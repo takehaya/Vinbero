@@ -19,7 +19,6 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/demux"
-	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
@@ -72,18 +71,11 @@ func TestL4OpaqueFamilyWasmRouteReflectorE2E(t *testing.T) {
 	spec := registerTestSliceSessionFamily(t)
 	wasmBytes := buildOpaquePluginWasm(t)
 
-	portA := reserveFreeLoopbackPort(t)
-	portB := reserveFreeLoopbackPort(t)
-
 	// --- PE-A BGP session (vpnv4 + slice_session_v4) ---
-	sessA := gobgp.NewSession(zap.NewNop())
-	if err := sessA.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65000, RouterID: "10.0.0.1", ListenPort: portA,
+	sessA, portA := startBGPWithFreePort(t, ctx, bgp.GlobalConfig{
+		LocalASN: 65000, RouterID: "10.0.0.1",
 		OpaqueFamilies: []bgp.OpaqueFamilySpec{spec},
-	}); err != nil {
-		t.Fatalf("PE-A Start: %v", err)
-	}
-	t.Cleanup(func() { _ = sessA.Stop(ctx) })
+	}, 0)
 	if err := sessA.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65000, Passive: true,
 		HoldTimeSec: 90, KeepaliveSec: 30, Families: []bgp.Family{bgp.FamilyVPNv4, spec.Name},
@@ -92,14 +84,10 @@ func TestL4OpaqueFamilyWasmRouteReflectorE2E(t *testing.T) {
 	}
 
 	// --- PE-B BGP session (vpnv4 + slice_session_v4) ---
-	sessB := gobgp.NewSession(zap.NewNop())
-	if err := sessB.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65000, RouterID: "10.0.0.2", ListenPort: portB,
+	sessB, portB := startBGPWithFreePort(t, ctx, bgp.GlobalConfig{
+		LocalASN: 65000, RouterID: "10.0.0.2",
 		OpaqueFamilies: []bgp.OpaqueFamilySpec{spec},
-	}); err != nil {
-		t.Fatalf("PE-B Start: %v", err)
-	}
-	t.Cleanup(func() { _ = sessB.Stop(ctx) })
+	}, 0)
 	if err := sessB.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65000, Passive: true,
 		HoldTimeSec: 90, KeepaliveSec: 30, Families: []bgp.Family{bgp.FamilyVPNv4, spec.Name},

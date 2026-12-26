@@ -182,8 +182,10 @@ func (i *Instance) Close(context.Context) error {
 	return nil
 }
 
-// call never launches a detached goroutine. Expiry is observed at host calls and
-// after the controller returns, and cannot undo already committed host writes.
+// call runs the controller on the calling goroutine; only the budget's timer
+// fires on one of its own, and it only ends the budget. Expiry is observed at
+// host calls and after the controller returns, and cannot undo already
+// committed host writes.
 func (i *Instance) call(ctx context.Context, fn func() error) (err error) {
 	if i.closed {
 		return ErrClosed
@@ -191,7 +193,7 @@ func (i *Instance) call(ctx context.Context, fn func() error) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	callCtx, cancel := context.WithTimeout(ctx, i.timeout)
+	callCtx, cancel := wasm.NewCallBudget(ctx, i.timeout)
 	defer cancel()
 	i.host.active = callCtx
 	defer func() {

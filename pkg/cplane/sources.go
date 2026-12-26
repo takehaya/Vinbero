@@ -69,6 +69,8 @@ type sourceTracker struct {
 	// named is each source's groups and their context, for the groups the
 	// store holds.
 	named map[uint64]map[string]string
+	// stamps is each such group's stamp (outputGroup.gen).
+	stamps map[string]uint64
 	// condemned holds withdrawal/context-removal condemnations tied to a
 	// delivery sequence; lossCondemned holds input-loss and trap condemnations
 	// indexed by group key for O(1) coalescing per affected group.
@@ -151,7 +153,16 @@ type sourcePath struct {
 	handed       []string
 	handedKey    string
 	handedDigest [32]byte
-	seen         *seenEvent
+	// handedGen is the generation the plugin was first handed this value in:
+	// a group checked before it was declared from another one.
+	handedGen uint64
+	// prior is what the plugin was handed when the replay under way began,
+	// which emptied handed. No group is applied until the replay is
+	// published, so the installed ones were declared from prior, or from
+	// something older. Nil when the plugin was not shown the path then, and
+	// when no replay is under way.
+	prior *handedState
+	seen  *seenEvent
 	// lastSeq is the newest live event see recorded for the path: a
 	// dropped event older than it is superseded (dropped).
 	lastSeq uint64
@@ -234,6 +245,17 @@ type seenEvent struct {
 	withdraw   bool
 }
 
+type handedState struct {
+	contextKey string
+	digest     [32]byte
+	gen        uint64
+}
+
+// is reports whether the plugin was handed exactly this value.
+func (p *handedState) is(contextKey string, digest [32]byte) bool {
+	return p != nil && p.digest == digest && p.contextKey == contextKey
+}
+
 type droppedEvent struct {
 	seq        uint64
 	contextKey string
@@ -287,7 +309,7 @@ func newSourceTracker(policy *inputPolicy, logger *zap.Logger) *sourceTracker {
 	return &sourceTracker{
 		policy: policy, logger: logger, limit: sourcePathsPerMaxPath*policy.maxPaths + sourcePathsInFlight, stale: stale,
 		handle: sourceHandle, wake: func() {},
-		paths: map[uint64]*sourcePath{}, named: map[uint64]map[string]string{},
+		paths: map[uint64]*sourcePath{}, named: map[uint64]map[string]string{}, stamps: map[string]uint64{},
 	}
 }
 
@@ -637,14 +659,14 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 			wasLost := path.lostSeq != 0
 			path.lostSeq = seq
 			path.equalDrop = nil
-			found = t.lostLocked(h, path, time.Now(), wasLost) || found
+			found = t.lostLocked(h, path, path.seen.dropped(), wasLost) || found
 		} else if s := path.seen; s != nil && s.seq == seq {
-			path.equalDrop = &droppedEvent{
-				seq:        seq,
-				contextKey: s.contextKey,
-				digest:     s.digest,
-				shown:      s.shown(),
-				at:         time.Now(),
+			path.equalDrop = s.dropped()
+			if s.shown() && t.declaredFromLocked(path) != nil {
+				// The plugin has the value, but the drop puts off what it
+				// has not applied yet: a group declared from another value
+				// is out of date.
+				found = t.lostLocked(h, path, path.equalDrop, false) || found
 			}
 		}
 	}
@@ -657,12 +679,17 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 // differs reports whether seq is the newest event seen for the path and
 // tells the plugin something other than what it was handed. An event that
 // puts the path in no context tells it nothing when it was not shown the
-// path either.
+// path either. While a replay has not handed the path yet, what the plugin
+// was handed before it counts. The replay's copy is then compared with the
+// drop (hand), and a replay that does not hand the path loses it (published).
 func (p *sourcePath) differs(seq uint64) bool {
 	s := p.seen
 	if s == nil || s.seq != seq {
 		// Superseded: the newer event is what the plugin will be handed.
 		return false
+	}
+	if p.handed == nil && p.prior != nil && s.shown() {
+		return !p.prior.is(s.contextKey, s.digest)
 	}
 	if !s.shown() || p.handed == nil {
 		return s.shown() != (p.handed != nil)
@@ -673,21 +700,60 @@ func (p *sourcePath) differs(seq uint64) bool {
 // shown reports whether the event puts its path in a context.
 func (s *seenEvent) shown() bool { return !s.withdraw && len(s.contexts) > 0 }
 
-// lostLocked affects every group naming h after an input loss: each is
-// condemned, stamped now and tied to no delivery. With on_input_loss
-// REMOVE the condemnation is due at once; with KEEP it becomes due at
-// T_stale. A declaration of the group applied after the plugin was handed
-// the path's current state carries a newer stamp and is spared. The caller
-// holds t.mu.
-func (t *sourceTracker) lostLocked(h uint64, path *sourcePath, at time.Time, wasLost bool) bool {
+// dropped is the record of the event, dropped now.
+func (s *seenEvent) dropped() *droppedEvent {
+	return &droppedEvent{seq: s.seq, contextKey: s.contextKey, digest: s.digest, shown: s.shown(), at: time.Now()}
+}
+
+// declaredFromLocked is the value an installed group naming the path was
+// declared from if it was checked in or after that value's generation: what
+// the plugin was handed last or, as no group is applied while a replay is
+// unpublished, what it was handed before the replay. Nil when there is none.
+// The caller holds t.mu.
+func (t *sourceTracker) declaredFromLocked(path *sourcePath) *handedState {
+	if t.unpublished {
+		return path.prior
+	}
+	if len(path.handed) == 0 {
+		return nil
+	}
+	return &handedState{contextKey: path.handedKey, digest: path.handedDigest, gen: path.handedGen}
+}
+
+// lostLocked affects the groups naming h after the drop ed: each is
+// condemned, tied to no delivery. With on_input_loss REMOVE the condemnation
+// is due at once; with KEEP it becomes due at T_stale. A declaration of the
+// group applied after the plugin was handed the path's current state carries
+// a newer stamp and is spared. So are the groups declared from the very value
+// that was dropped: they are up to date, even if the plugin must be handed
+// the path again. The caller holds t.mu.
+func (t *sourceTracker) lostLocked(h uint64, path *sourcePath, ed *droppedEvent, wasLost bool) bool {
+	if from := t.declaredFromLocked(path); !t.unordered && ed.shown && from.is(ed.contextKey, ed.digest) {
+		// Only a group checked before the plugin was handed this value is
+		// out of date. One not indexed yet is judged by the mark
+		// (lostSinceLocked).
+		gen := from.gen
+		if !slices.ContainsFunc(path.losses, func(m lossMark) bool { return m.gen >= gen && !m.at.After(ed.at) }) {
+			// Once per value: a mark that covers these groups is as good,
+			// and the marks are few (maxLossMarks).
+			path.losses = recordLossMark(path.losses, gen, ed.at, t.stale, wasLost)
+		}
+		return t.condemnLostLocked(func(yield func(string) bool) {
+			for key := range t.named[h] {
+				if t.stamps[key] < gen && !yield(key) {
+					return
+				}
+			}
+		}, gen, ed.at)
+	}
 	t.gen++
-	path.losses = recordLossMark(path.losses, t.gen, at, t.stale, wasLost)
+	path.losses = recordLossMark(path.losses, t.gen, ed.at, t.stale, wasLost)
 	for name := range t.inherited[h] {
 		// The path's record, and its loss marks with it, may be gone by
 		// the adoption.
-		t.takeOutLocked(condemnation{key: name, at: at, due: t.policy.removeOnLoss, loss: true})
+		t.takeOutLocked(condemnation{key: name, at: ed.at, due: t.policy.removeOnLoss, loss: true})
 	}
-	return t.affectLocked(maps.Keys(t.named[h]), at)
+	return t.condemnLostLocked(maps.Keys(t.named[h]), t.gen, ed.at)
 }
 
 // takeOutLocked keeps c for the adoption. A group a due record removes
@@ -770,7 +836,7 @@ func (t *sourceTracker) affectAll() {
 		now := time.Now()
 		t.gen++
 		t.traps = recordLossMark(t.traps, t.gen, now, t.stale, false)
-		affected = t.affectLocked(maps.Keys(keys), now)
+		affected = t.condemnLostLocked(maps.Keys(keys), t.gen, now)
 	}
 	t.mu.Unlock()
 	if affected {
@@ -778,13 +844,13 @@ func (t *sourceTracker) affectAll() {
 	}
 }
 
-// affectLocked condemns the groups keys with the loss numbered t.gen at
-// now, tied to no delivery: due at once under REMOVE, at T_stale under
-// KEEP. The caller holds t.mu and advanced t.gen for the loss.
-func (t *sourceTracker) affectLocked(keys iter.Seq[string], now time.Time) bool {
+// condemnLostLocked condemns the groups keys checked before gen for a loss at
+// now, tied to no delivery: due at once under REMOVE, at T_stale under KEEP.
+// The caller holds t.mu.
+func (t *sourceTracker) condemnLostLocked(keys iter.Seq[string], gen uint64, now time.Time) bool {
 	any := false
 	for key := range keys {
-		t.putLossCondemnationLocked(key, t.gen, now, t.policy.removeOnLoss)
+		t.putLossCondemnationLocked(key, gen, now, t.policy.removeOnLoss)
 		any = true
 	}
 	return any
@@ -959,6 +1025,14 @@ func (t *sourceTracker) handLocked(key sdk.BGPPathKey, seq uint64, contexts []st
 		path = t.newPathLocked(h, key)
 	}
 	t.collideLocked(path, key)
+	switch {
+	case path.handed != nil && path.handedDigest == digest && path.handedKey == contextKey:
+	case path.prior.is(contextKey, digest):
+		path.handedGen = path.prior.gen
+	default:
+		t.gen++
+		path.handedGen = t.gen
+	}
 	path.handed, path.handedKey, path.handedDigest = contexts, contextKey, digest
 	if path.lostSeq != 0 && seq > path.lostSeq && (t.replayStart > path.lostSeq || path.seen != nil && path.seen.seq == seq) {
 		// Current: the newest live event, or anything a replay that began
@@ -1017,7 +1091,7 @@ func (t *sourceTracker) lostEqualDropLocked(h uint64, path *sourcePath) bool {
 	wasLost := path.lostSeq != 0
 	path.lostSeq = ed.seq
 	path.equalDrop = nil
-	return t.lostLocked(h, path, ed.at, wasLost)
+	return t.lostLocked(h, path, ed, wasLost)
 }
 
 // markLeft records gen in marks for each of the contexts a path left.
@@ -1034,7 +1108,7 @@ func markLeft(marks map[string]uint64, left []string, gen uint64) map[string]uin
 // forgetLocked drops a path the tracker has nothing to say about. The
 // caller holds t.mu.
 func (t *sourceTracker) forgetLocked(h uint64, path *sourcePath) {
-	if path.handed == nil && path.seen == nil && !path.collided && path.lostSeq == 0 && path.equalDrop == nil {
+	if path.handed == nil && path.prior == nil && path.seen == nil && !path.collided && path.lostSeq == 0 && path.equalDrop == nil {
 		delete(t.paths, h)
 	}
 }
@@ -1059,9 +1133,15 @@ func (t *sourceTracker) beginReplay(seq uint64) {
 		return
 	}
 	defer t.mu.Unlock()
+	// A replay that begins before the last one was published finds the
+	// groups declared before that one: prior stays.
+	restarted := t.unpublished
 	t.replayStart, t.overflowed = seq, false
 	t.unpublished, t.unordered = true, false
 	for h, path := range t.paths {
+		if !restarted && len(path.handed) > 0 {
+			path.prior = &handedState{contextKey: path.handedKey, digest: path.handedDigest, gen: path.handedGen}
+		}
 		path.handed, path.handedKey = nil, ""
 		t.forgetLocked(h, path)
 	}
@@ -1090,6 +1170,12 @@ func (t *sourceTracker) published(groups map[string]*outputGroup) (unshown []str
 		}
 		if path.equalDrop != nil && path.equalDrop.seq < t.replayStart {
 			path.equalDrop = nil
+		}
+		path.prior = nil
+		if ed := path.equalDrop; ed != nil && ed.shown && path.handed == nil {
+			// Dropped with the value the plugin had before the replay, which
+			// did not hand it again.
+			t.lostEqualDropLocked(h, path)
 		}
 		t.forgetLocked(h, path)
 	}
@@ -1220,8 +1306,12 @@ func (t *sourceTracker) lostSinceLocked(key string, g *outputGroup) bool {
 func (t *sourceTracker) nameLocked(key string, g *outputGroup, add bool) {
 	if !add {
 		delete(t.lossCondemned, key)
-	} else if c, ok := t.lossCondemned[key]; ok && c.gen <= g.gen {
-		delete(t.lossCondemned, key)
+		delete(t.stamps, key)
+	} else {
+		t.stamps[key] = g.gen
+		if c, ok := t.lossCondemned[key]; ok && c.gen <= g.gen {
+			delete(t.lossCondemned, key)
+		}
 	}
 	for _, h := range g.sources {
 		if !add {
@@ -1245,7 +1335,7 @@ func (t *sourceTracker) groupsReset() {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.named = map[uint64]map[string]string{}
+	t.named, t.stamps = map[uint64]map[string]string{}, map[string]uint64{}
 	t.condemned = nil
 	t.lossCondemned = nil
 	t.failed = 0
