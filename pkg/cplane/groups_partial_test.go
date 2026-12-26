@@ -281,7 +281,8 @@ func (m *unreadableRemoval) GetHeadendV4OwnerIn(v uint32, prefix string) (bpf.Ow
 	return owner, held, err
 }
 
-func TestGroupsRecheckAfterFailedOwnerLookup(t *testing.T) {
+func failedRemovalLookup(t *testing.T) (*PluginOps, *serviceFake) {
+	t.Helper()
 	p, f := compositionOps(t)
 	m := &unreadableRemoval{serviceFake: f}
 	r, err := headend.NewReconciler(m, nil)
@@ -303,6 +304,22 @@ func TestGroupsRecheckAfterFailedOwnerLookup(t *testing.T) {
 	if err := f.CreateHeadendV4("10.0.0.1/32", groupEntry(9), bpf.OwnerRPC); err != nil {
 		t.Fatal(err)
 	}
+	return p, f
+}
+
+func TestGroupsRecheckBeforeSparingCleanup(t *testing.T) {
+	p, f := failedRemovalLookup(t)
+	p.applyMu.Lock()
+	errs := p.pruneHeadendsExceptLocked(false, false)
+	p.applyMu.Unlock()
+	if len(errs) > 0 {
+		t.Fatalf("cleanup after ownership changed: %v", errs)
+	}
+	wantOwned(t, p, f)
+}
+
+func TestGroupsRecheckAfterFailedOwnerLookup(t *testing.T) {
+	p, f := failedRemovalLookup(t)
 	putGroupsKept(t, p, grp("a", [2]byte{1, 1}), grp("b", [2]byte{2, 2}))
 	wantOwned(t, p, f, "10.0.0.2/32/2")
 }

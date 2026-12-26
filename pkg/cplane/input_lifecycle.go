@@ -394,6 +394,11 @@ var errStrictCleanupOwed = errors.New("a strict input loss arrived during the cl
 func (p *PluginOps) pruneHeadendsExceptLocked(strict, keepsLeft bool) []error {
 	var keep map[string]bool
 	if !strict {
+		// A full apply of the kept groups must not restore an entry
+		// whose deletion we have not been able to confirm yet.
+		if err := p.recheckRemovedLocked(); err != nil {
+			return []error{err}
+		}
 		if keepsLeft {
 			p.groups.giveBackLeft()
 		}
