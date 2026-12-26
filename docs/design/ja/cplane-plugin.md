@@ -460,7 +460,7 @@ snapshot での回復は plugin の入力を作り直すもので、記録とは
 記録を持たない `headend.ApplySet` と `cplane.ApplyHeadendSet` は、常に全量
 apply です。
 
-同一 key を 2 owner が書く状況は宣言時に fail-closed で弾きます。desired
+headend では書き込みの前に key ごとに所有権を確かめます。desired
 set は owner ごとに差分を取るので、2 owner が同じ key を宣言すると互いに
 自分の集合としては一貫した view を持ったまま 1 つの map entry を奪い合い
 ます。BPF map については per-entry owner map が最終的な enforcement で、
@@ -1074,10 +1074,9 @@ plugin は VRF 名だけを宣言し、RD と RT は host が binding から埋�
 構造として消え、RD の表記揺れを scope 側で正規化する必要も無くなります。
 宣言に RD や RT が入っていたら、黙って無視せず拒否します。
 
-binding が受信専用で RD を持たない場合は、その VRF への広告を拒否します。
-operator が選んでいない RD で経路を出すことになるためです。同じく、binding が
-その family の export RT を 1 つも持たない場合も拒否します。RT が空だと誰も
-import しない経路になり、成功したように見えて誰にも届かないためです。
+ADVERTISE では、binding が受信専用で RD を持たない場合や、その family の export RT が
+ない場合は、その経路の広告を保留します。host が operator に代わって RD を選ぶことは
+できず、RT が空ではどの peer も経路を import しないためです。
 
 RT の導出が決めるのは経路を誰が import するかで、経路が実際にどこへ向かうかは
 prefix-SID TLV の SRv6 SID が決めます。導出だけでは、VRF blue に scope された
@@ -1106,11 +1105,12 @@ BGP か encoder が拒む、などです。公開前に staged になった宣�
 新しい宣言に置き換わるまで `pending_declarations` に数えます。保持している間の binding の変更は、
 それが置き換える宣言の経路を withdraw するだけで、戻しません。
 
-commit はこのとき 4 を返し、宣言した経路の数、待っている経路の数と、その理由を log に
+公開後の commit で宣言を受け付け、待つ経路があるときは 4 を返し、宣言した経路の数、待っている経路の数と、その理由を log に
 残します。受け付けた宣言は前の宣言を置き換えており、待っている経路は出せるようになった
 時点で host が広告するので、plugin は宣言し直す必要がありません。binding がない経路は
 binding が変わった時点で、SID を持っていない経路は plugin が次に local SID の宣言を適用
-した時点で照合し直します。key を別の producer が持っているとき、BGP が拒んだとき、
+した時点で照合し直します。その時点でも SID を持っていなければ、その経路を宣言から除きます。
+key を別の producer が持っているとき、BGP が拒んだとき、
 locator が登録されていないときは worker の timer で再試行します。待っている経路がある間は、
 経路の数によらず plugin ごとに 1 つとして stats の `pending_declarations` に数えます。
 1 つの経路の withdraw や広告が失敗しても、残りの経路の照合は止まりません。

@@ -478,7 +478,7 @@ applied in full from an empty state.
 `headend.ApplySet` and `cplane.ApplyHeadendSet`, which keep no record, always do a full
 apply.
 
-Two owners writing the same key is refused fail-closed at declaration time. A desired set is
+For headend entries the host checks ownership before writing any declared key. A desired set is
 diffed per owner, so if two owners declare the same key, each keeps a view that is consistent
 as its own set while they fight over one map entry. For BPF maps, the per-entry owner map is
 the final enforcement; the lease is the front line that refuses early and names the other
@@ -1008,7 +1008,7 @@ What the host provides. All are imported from the `vinbero` module.
 a refusal because another owner holds a key or a quota is spent). It returns 4 when it accepted an
 ADVERTISE declaration whose routes cannot all be advertised yet, or whose withdrawal of a route it
 leaves out failed and is retried by the host
-([What an ADVERTISE declaration is accepted by](#what-an-advertise-declaration-is-accepted-by)).
+([How the host accepts an ADVERTISE declaration](#how-the-host-accepts-an-advertise-declaration)).
 An SDK that does not know 4 takes it for a failure and declares again; applying the same
 declaration again does not change the wire.
 
@@ -1111,10 +1111,9 @@ inject routes into a VRF it is not bound to by attaching an extra RT. With deriv
 route disappears by construction, and the scope side no longer needs to normalize variant RD
 notations. A declaration that contains an RD or RT is refused, not silently ignored.
 
-If a binding is receive-only and has no RD, advertisements into that VRF are refused, because
-the route would go out with an RD the operator did not choose. Likewise, if a binding has no
-export RT for that family, the advertisement is refused. With empty RTs the route would be
-imported by no one, and it would look successful while reaching nobody.
+An ADVERTISE route waits if its binding is receive-only and has no RD, or if the family has
+no export RT. The host cannot choose an RD for the operator, and no peer would import the
+route with empty RTs.
 
 RT derivation decides who imports a route; where the route leads is decided by the SRv6
 SID in the prefix-SID TLV. With derivation alone, a plugin scoped to VRF blue could
@@ -1129,7 +1128,7 @@ a SID not yet allocated is not advertised; it waits, and is matched again when t
 applies a local SID declaration. Why the next hop and the segments within a grant are not constrained is summarized in the next
 section.
 
-### What an ADVERTISE declaration is accepted by
+### How the host accepts an ADVERTISE declaration
 
 The host keeps an ADVERTISE declaration as the plugin wrote it and reconciles its routes one by
 one against the routes on the wire. It refuses the declaration as a whole, and keeps the previous
@@ -1146,11 +1145,12 @@ retries it with the worker's timer and counts it in `pending_declarations` until
 newer declaration replaces it. While it is held, a binding edit only withdraws routes of the
 declaration it replaces, and puts none back.
 
-The commit then returns 4 and logs how many routes were declared, how many wait, and why. The
+A live commit accepted with routes waiting returns 4 and logs the counts and reasons. The
 accepted declaration has replaced the previous one, and the host advertises a waiting route once
 it can go out, so the plugin need not declare again. A route without a binding is matched again
 when the binding changes, and a route whose SID the plugin does not hold when the plugin next
-applies a local SID declaration. When another producer holds the key, BGP refuses the route or
+applies a local SID declaration. If the plugin still lacks the SID, the host drops that route
+from the declaration. When another producer holds the key, BGP refuses the route or
 the locator is not registered, the worker's timer retries it. While any route waits, the plugin
 counts once in the stats' `pending_declarations`, whatever the number of routes. A withdrawal or
 advertisement that fails for one route does not stop the reconcile of the rest.
