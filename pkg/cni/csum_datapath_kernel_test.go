@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -115,10 +116,14 @@ func TestKernelEncapPodTSO(t *testing.T) {
 	for _, keep := range []bool{false, true} {
 		t.Run(fmt.Sprintf("txChecksumOffload=%v", keep), func(t *testing.T) {
 			env := newCsdpEnv(t, keep)
-			before := env.podRetrans(t)
+			before := env.tcpCounters(t)
 			env.sendTCP(t, csdpTargets[0].dst, 64<<10)
-			retrans := env.podRetrans(t) - before
 			frames := env.capture.stop(t)
+			counters := env.tcpCounters(t)
+			for name, v := range before {
+				counters[name] -= v
+			}
+			retrans := counters["RetransSegs"]
 			maxLen, n := 0, 0
 			for _, f := range frames {
 				if f.proto == "TCP" {
@@ -126,14 +131,16 @@ func TestKernelEncapPodTSO(t *testing.T) {
 					maxLen = max(maxLen, f.frameLen)
 				}
 			}
-			t.Logf("64 KiB: %d TCP frames on the underlay, largest %d bytes, %d segments retransmitted by the pod", n, maxLen, retrans)
+			t.Logf("64 KiB: %d TCP frames on the underlay, largest %d bytes, TCP counters %v", n, maxLen, counters)
 			if maxLen > 1514 {
 				t.Errorf("a %d-byte frame left on a 1500-byte underlay", maxLen)
 			}
-			// With TSO off the pod sends MSS-sized segments, which the
-			// redirect never refuses for size.
-			if !keep && retrans != 0 {
-				t.Errorf("the pod retransmitted %d segments with TSO off", retrans)
+			// A tail loss probe can repeat data or a FIN before the ACK
+			// reaches the pod. Even a real loss after the underlay tap
+			// shows up twice there. In this single connection, require
+			// the receiver to have seen a duplicate for every retransmit.
+			if !keep && retrans != counters["TCPDSACKOldSent"] {
+				t.Errorf("TSO off: pod retransmissions (%d) differ from receiver duplicate reports (%d)", retrans, counters["TCPDSACKOldSent"])
 			}
 		})
 	}
@@ -472,32 +479,55 @@ func (e *csdpEnv) sendTCP(t *testing.T, dst string, size int) {
 	}
 }
 
-// podRetrans reads the pod's TCP RetransSegs.
-func (e *csdpEnv) podRetrans(t *testing.T) int {
+// tcpCounters reads the sender's TCP statistics and the receiver's
+// duplicate reports. Use the calling thread's view in each namespace.
+func (e *csdpEnv) tcpCounters(t *testing.T) map[string]uint64 {
 	t.Helper()
-	snmp, err := inNetns(e.podNS, func() ([]byte, error) { return os.ReadFile("/proc/thread-self/net/snmp") })
-	if err != nil {
-		t.Fatal(err)
+	counters := make(map[string]uint64)
+	read := func(ns, file, group string, names ...string) {
+		t.Helper()
+		raw, err := inNetns(ns, func() ([]byte, error) {
+			return os.ReadFile("/proc/thread-self/net/" + file)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := readTCPFields(raw, group, names, counters); err != nil {
+			t.Fatalf("%s %s: %v", ns, file, err)
+		}
 	}
-	var names []string
-	for line := range strings.Lines(string(snmp)) {
-		f := strings.Fields(line)
-		if len(f) == 0 || f[0] != "Tcp:" {
+	read(e.podNS, "snmp", "Tcp:", "RetransSegs")
+	read(e.podNS, "netstat", "TcpExt:", "TCPLossProbes", "TCPTimeouts", "TCPDSACKRecv",
+		"TCPSpuriousRTOs", "TCPFastRetrans", "TCPLostRetransmit", "TCPSynRetrans")
+	read(e.rcvNS, "netstat", "TcpExt:", "TCPDSACKOldSent")
+	return counters
+}
+
+func readTCPFields(raw []byte, group string, names []string, counters map[string]uint64) error {
+	var header []string
+	for line := range strings.Lines(string(raw)) {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != group {
 			continue
 		}
-		if names == nil {
-			names = f
+		if header == nil {
+			header = fields
 			continue
 		}
-		for i, n := range names {
-			if n == "RetransSegs" && i < len(f) {
-				v, _ := strconv.Atoi(f[i])
-				return v
+		for _, name := range names {
+			i := slices.Index(header, name)
+			if i < 0 || i >= len(fields) {
+				return fmt.Errorf("%s missing %s", group, name)
 			}
+			v, err := strconv.ParseUint(fields[i], 10, 64)
+			if err != nil {
+				return fmt.Errorf("%s %s: %w", group, name, err)
+			}
+			counters[name] = v
 		}
+		return nil
 	}
-	t.Fatal("no Tcp RetransSegs in the pod's snmp")
-	return 0
+	return fmt.Errorf("missing %s counters", group)
 }
 
 // inNetns runs fn on a thread in the namespace at path. A socket fn makes
