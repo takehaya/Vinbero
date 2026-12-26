@@ -109,6 +109,8 @@ static __always_inline int slot_empty_verdict(struct xdp_md *ctx, __u32 l3_offse
 // operator's, a plugin's or a MUP gate's entry, then the local prefix, then
 // the imported route.
 //
+// Skip the local trie unless vinberod marked this entry as covering a
+// local prefix. A stale mark after withdrawal only costs a lookup.
 // The local value is the local prefix's own key prefixlen L. The headend map
 // is looked up again with the key cut to L (L - 1 when the entry wins the
 // tie): the lookup returns the same entry exactly when that entry is not
@@ -166,7 +168,7 @@ static __always_inline int process_headend_v4(
     struct headend_entry *entry = bpf_map_lookup_elem(&headend_v4_map, &key);
     if (!entry)
         return XDP_PASS;
-    if (local_prefix_takes_v4(&key, entry))
+    if ((entry->flags & HEADEND_FLAG_COVERS_LOCAL) && local_prefix_takes_v4(&key, entry))
         return XDP_PASS;
 
     // Hashed for every headend packet (not only grouped ones): the hash also
@@ -207,7 +209,7 @@ static __always_inline int process_headend_v6(
     struct headend_entry *entry = bpf_map_lookup_elem(&headend_v6_map, &key);
     if (!entry)
         return XDP_PASS;
-    if (local_prefix_takes_v6(&key, entry))
+    if ((entry->flags & HEADEND_FLAG_COVERS_LOCAL) && local_prefix_takes_v6(&key, entry))
         return XDP_PASS;
 
     __u32 flow_hash = ecmp_flow_hash_v6(ctx, ip6h, l3_offset);

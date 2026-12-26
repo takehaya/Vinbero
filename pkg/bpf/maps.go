@@ -282,6 +282,8 @@ type MapOperations struct {
 	// holds it for one walk. The operator RPCs and the BGP and plugin
 	// reconcilers share no lock above this layer.
 	headendLifecycle sync.Mutex
+	localMu          sync.Mutex // protects only the index, never held over a map operation
+	locals           map[uint32]*bart.Lite
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
@@ -2554,6 +2556,8 @@ func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, en
 	if err != nil {
 		return err
 	}
+	prefix := netip.PrefixFrom(netip.AddrFrom4(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
+	entry = m.withLocalCover(vrfID, prefix, entry)
 	return putMainAndOwner(m.objs.HeadendV4Map, m.headendV4Owners, key, entry, owner, alreadyOwned, "headend v4", nil, m)
 }
 
@@ -2986,6 +2990,8 @@ func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, en
 	if err != nil {
 		return err
 	}
+	prefix := netip.PrefixFrom(netip.AddrFrom16(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
+	entry = m.withLocalCover(vrfID, prefix, entry)
 	return putMainAndOwner(m.objs.HeadendV6Map, m.headendV6Owners, key, entry, owner, alreadyOwned, "headend v6", nil, m)
 }
 

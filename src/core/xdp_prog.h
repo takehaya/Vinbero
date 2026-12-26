@@ -187,6 +187,9 @@ struct headend_entry {
 // routes it writes; an entry without it (an operator's, a plugin's, a MUP
 // gate, or one written by an earlier build) wins that tie.
 #define HEADEND_FLAG_YIELDS_LOCAL  0x02
+// The entry may cover a local prefix, including an exact match. Cleared
+// only when the headend writer replaces the entry.
+#define HEADEND_FLAG_COVERS_LOCAL  0x04
 
 // Sentinel for headend_entry.args_offset meaning "do not patch Args.Mob.Session".
 // Used by the F-TEID uplink behavior (H.M.GTP4.D_TEID): when the resolved
