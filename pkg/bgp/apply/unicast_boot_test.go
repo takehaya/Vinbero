@@ -191,6 +191,25 @@ func TestCleanupFIBRemovesRecordedRouteAListingMissed(t *testing.T) {
 	}
 }
 
+// A partial listing can leave an earlier run's route behind. If every
+// subsequent attempt fails, report that failure and still remove each
+// recorded prefix once, including the one the listing missed.
+func TestCleanupFIBReportsFailedRelist(t *testing.T) {
+	f := &partialFib{kernelFib: newKernelFib()}
+	a := newUnicastApplier(t, f, false, zap.NewNop())
+	p := netip.MustParsePrefix("2001:db8:1::/48")
+	q := netip.MustParsePrefix("2001:db8:2::/48")
+	announceUnicast(a, p)
+	announceUnicast(a, q)
+	f.plan = []string{"miss one", "fail", "fail", "fail", "fail"}
+	if err := a.CleanupFIB(); err == nil {
+		t.Error("CleanupFIB lost the final listing error")
+	}
+	if f.has(p) || f.has(q) || f.deleteCount() != 2 {
+		t.Errorf("after CleanupFIB: %s %v, %s %v, deletes %d; want both gone after two deletes", p, f.has(p), q, f.has(q), f.deleteCount())
+	}
+}
+
 // The graceful restart sweep that lists the routes again holds the unicast
 // lock for one removal at a time, so an announcement that arrives meanwhile
 // is written before the sweep has removed every route it found.

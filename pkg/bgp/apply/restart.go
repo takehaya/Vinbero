@@ -180,21 +180,15 @@ const bootListAttempts = 5
 // until take finds nothing left to remove in one or bootListAttempts
 // listings ran: a listing can miss routes while another program changes the
 // table without the kernel marking the dump interrupted. A listing that
-// failed is followed by another. It returns the error of the last listing
-// when none succeeded; one that fails after a listing that succeeded only
-// leaves what that listing missed, as a single listing did.
+// failed is followed by another. Report a failed final attempt even if an
+// earlier listing succeeded, since that listing may have missed a route.
 func (a *Applier) listUntilNoneLeft(take func([]fib.Route) bool) error {
 	var err error
-	listed := false
 	for range bootListAttempts {
-		routes, lerr := a.fib.List()
-		if lerr != nil {
-			if !listed {
-				err = lerr
-			}
+		var routes []fib.Route
+		if routes, err = a.fib.List(); err != nil {
 			continue
 		}
-		listed, err = true, nil
 		if !take(routes) {
 			break
 		}
