@@ -75,7 +75,7 @@ config の `settings.entries.ecmp_group.capacity` が `ecmp_group_map`、`ecmp_g
 
 plugin の shared map partition では `ecmp_group_map`、`ecmp_path_map`、`ecmp_live_map` の 3 つとも read-only に分類しています。liveness は userspace の prober だけが書く control plane 所有の状態で、plugin に書かせると prober が指示していない reroute を強制できてしまいます。将来 BPF 側 (たとえば TX エラー起点) で liveness bit を落とす実装が入る時点で `ecmp_live_map` を read-write へ再分類します。
 
-ECMP の追加で `headend_entry` と `tailcall_ctx` のサイズが変わったため (SDK v4 での plugin ABI 変更)、SDK v3 以前のヘッダでコンパイルした plugin ELF は `PluginRegister` の MapReplacements 互換検査で拒否されます。plugin は現在のヘッダ (`VINBERO_SDK_VERSION` 6) で再コンパイルしてください。
+ECMP の追加で `headend_entry` と `tailcall_ctx` のサイズが変わったため (SDK v4 での plugin ABI 変更)、SDK v3 以前のヘッダでコンパイルした plugin ELF は、`PluginRegister` の MapReplacements のサイズ検査より前に、共有 map の BTF 検査で拒否されることがあります (古い headend のキー型 `lpm_key_v4` などがここで弾かれます)。plugin は現在のヘッダ (`VINBERO_SDK_VERSION` 6) で再コンパイルしてください。
 
 ## BGP path identity
 

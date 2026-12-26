@@ -75,7 +75,7 @@ The owner tag uses the same mechanism as the other headend maps and is recorded 
 
 In the plugin shared map partition, all three of `ecmp_group_map`, `ecmp_path_map` and `ecmp_live_map` are classified as read-only. Liveness is control-plane-owned state that only the userspace prober writes; letting plugins write it would let them force reroutes the prober never asked for. If an implementation that clears liveness bits on the BPF side (for example, triggered by TX errors) is added in the future, `ecmp_live_map` will be reclassified as read-write at that point.
 
-Adding ECMP changed the sizes of `headend_entry` and `tailcall_ctx` (plugin ABI break in SDK v4). Plugin ELFs compiled against SDK v3 or older headers fail the MapReplacements value-size check in `PluginRegister`; recompile plugins against the current headers (`VINBERO_SDK_VERSION` 6).
+Adding ECMP changed the sizes of `headend_entry` and `tailcall_ctx` (plugin ABI break in SDK v4). A plugin ELF built against SDK v3 or older headers can fail the shared-map BTF check in `PluginRegister` before the MapReplacements value-size check (an old headend key type such as `lpm_key_v4` is rejected there); recompile plugins against the current headers (`VINBERO_SDK_VERSION` 6).
 
 ## BGP path identity
 
