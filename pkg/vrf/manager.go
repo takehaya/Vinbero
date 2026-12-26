@@ -151,8 +151,12 @@ type Manager struct {
 	mapping map[bpf.IngressACKey]uint32
 	byName  map[string]*VRF
 	byID    map[uint32]string
-	nextID  uint32
-	policy  Policy
+	// byBd is the VRF whose bridge facet has each bd_id (a bd belongs to one
+	// VRF), so IRBInfoForBD does not walk every VRF for each MAC+IP RT2. It
+	// is kept in step with the bridge facets under mu.
+	byBd   map[uint16]string
+	nextID uint32
+	policy Policy
 	// runtimeACs are the ACs added over the API that have resolved at least
 	// once (MarkRuntimeAC). Unlike a config-declared AC, one whose interface
 	// is already gone at start is skipped by Reconcile, and they are what
@@ -647,6 +651,9 @@ func (m *Manager) deleteLocked(name string, v *VRF) {
 	m.noteIRBLocked(v.IRB, -1)
 	if v.Device != nil {
 		m.noteTableLocked(v.Device.TableID, v.ID, false)
+	}
+	if v.Bridge != nil {
+		delete(m.byBd, v.Bridge.BdID)
 	}
 	delete(m.byName, name)
 	delete(m.byID, v.ID)
@@ -1268,6 +1275,13 @@ func (m *Manager) SetBridge(name string, b Bridge) (VRF, error) {
 	bb := b
 	bb.Members = append([]string(nil), b.Members...)
 	bb.ConfigMembers = append([]string(nil), b.ConfigMembers...)
+	if old := v.Bridge; old != nil && old.BdID != bb.BdID {
+		delete(m.byBd, old.BdID)
+	}
+	if m.byBd == nil {
+		m.byBd = make(map[uint16]string)
+	}
+	m.byBd[bb.BdID] = name
 	v.Bridge = &bb
 	return v.clone(), nil
 }
@@ -1434,6 +1448,7 @@ func (m *Manager) RemoveBridge(name string) (removed bool) {
 	if !ok || v.Bridge == nil {
 		return false
 	}
+	delete(m.byBd, v.Bridge.BdID)
 	v.Bridge = nil
 	return true
 }

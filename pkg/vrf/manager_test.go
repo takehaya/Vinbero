@@ -1988,3 +1988,30 @@ func TestTableObserver(t *testing.T) {
 		t.Fatalf("observed %v, want %v", got, want)
 	}
 }
+
+// The bd index stays in step with the bridge facets, so IRBInfoForBD finds a
+// bd without walking every VRF: a detached bridge and a deleted VRF leave
+// nothing pointing at them.
+func TestManager_BdIndex(t *testing.T) {
+	m := NewManager()
+	if _, err := m.SetBridge("evi-200", Bridge{Name: "br200", BdID: 200, Ifindex: 88}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := m.byBd[200]; !ok || got != "evi-200" {
+		t.Fatalf("byBd[200] = %q, %v; want evi-200", got, ok)
+	}
+	m.RemoveBridge("evi-200")
+	if _, ok := m.byBd[200]; ok {
+		t.Errorf("after the detach: byBd = %v", m.byBd)
+	}
+	if _, err := m.SetBridge("evi-200", Bridge{Name: "br201", BdID: 201, Ifindex: 89}); err != nil {
+		t.Fatal(err)
+	}
+	if m.byBd[201] != "evi-200" {
+		t.Errorf("after the re-attach: byBd = %v", m.byBd)
+	}
+	m.Delete("evi-200")
+	if _, ok := m.byBd[201]; ok {
+		t.Errorf("after the VRF delete: byBd = %v", m.byBd)
+	}
+}
