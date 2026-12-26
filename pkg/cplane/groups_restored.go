@@ -21,7 +21,8 @@ import (
 // outputs takes it over (groupTxn.add). They stay until the restart is
 // decided (graceful restart's synchronization, or the start itself without
 // it), then until the first complete declaration of a replay begun after
-// the decision, and never longer than restoredHoldAfterDecision after it.
+// the decision, and never longer than the hold after the decision
+// (restoredHold).
 //
 // The peers deliver their routes again as fast as they can after a restart,
 // so that is when a plugin's queue overflows. A lost input says nothing
@@ -32,10 +33,11 @@ import (
 // alike. What a declaration naming no source had taken over since is given
 // back: it is restored again until a declaration takes it over once more.
 
-// restoredHoldAfterDecision bounds how long restored groups stay after
-// the restart is decided, whatever the replays did: the bound a condemned
-// group waiting for its delivery has (sourceStaleAfter), which holds for
-// any SID hold. restoredRetryEvery paces a removal at the bound that failed.
+// restoredHoldAfterDecision is the least the hold after the decision is: the
+// bound a condemned group waiting for its delivery has (sourceStaleAfter),
+// which holds for any SID hold. A longer stale_seconds raises the hold to
+// T_stale, and a shorter T_stale does not shorten it (restoredHold).
+// restoredRetryEvery paces a removal at the bound that failed.
 const (
 	restoredHoldAfterDecision = sourceStaleAfter
 	restoredRetryEvery        = time.Second
@@ -261,10 +263,11 @@ func (p *PluginOps) restoredSweepDueLocked(epoch uint64) bool {
 	return p.restoredState.decided && epoch > p.restoredState.epoch
 }
 
-// expireRestored removes the restored groups and restored EVPN entries left
-// restoredHoldAfterDecision after the decision, whatever the replays did. It
-// returns how long until it is due, zero when nothing waits. The time is read
-// under applyMu: a wait for another plugin's apply must not move the bound.
+// expireRestored removes the restored groups and restored EVPN entries once
+// the hold after the decision is over (restoredHold), whatever the replays
+// did. It returns how long until it is due, zero when nothing waits. The time
+// is read under applyMu: a wait for another plugin's apply must not move the
+// bound.
 func (p *PluginOps) expireRestored() time.Duration {
 	if p.groups.sources == nil {
 		return 0
@@ -461,9 +464,9 @@ func (m *Manager) adoptRestored(ctx context.Context, reg Registration, p *plugin
 
 // RestartDecided is graceful restart's decision: every plugin holding
 // restored groups or restored EVPN entries is owed a replay, whose complete
-// declaration removes those it does not take over, and they go
-// restoredHoldAfterDecision after now at the latest. A plugin in a replay
-// gets another after it.
+// declaration removes those it does not take over, and they go at the latest
+// once the hold after the decision is over (restoredHold). A plugin in a
+// replay gets another after it.
 func (m *Manager) RestartDecided() {
 	m.mu.Lock()
 	m.restartDecided = true
@@ -495,10 +498,23 @@ func (p *PluginOps) holdsRestored() bool {
 	return len(p.restoredKeys()) > 0 || p.hasUnadoptedSIDs() || p.services.holdsRestoredEVPN(p.owner)
 }
 
-// restoredHold is restoredHoldAfterDecision, or the test's override.
+// restoredHold is how long restored groups, unadopted local SIDs and
+// restored EVPN entries stay after the restart is decided: the grace a
+// condemned group waits for its delivery (restoredHoldAfterDecision), or the
+// plugin's T_stale when its input policy sets a longer one under keep or
+// remove, or the test's override. It never shortens the grace.
+//
+// The tracker is set when the plugin is built and never changes (groupStore.
+// sources), and its stale is set once in newSourceTracker, so reading it here
+// needs no lock of its own. Both callers hold applyMu, which guards
+// restoredHoldOverride.
 func (p *PluginOps) restoredHold() time.Duration {
 	if p.restoredHoldOverride > 0 {
 		return p.restoredHoldOverride
 	}
-	return restoredHoldAfterDecision
+	t := p.groups.sources
+	if t == nil || !t.policy.perGroup {
+		return restoredHoldAfterDecision
+	}
+	return max(restoredHoldAfterDecision, t.stale)
 }
