@@ -125,7 +125,7 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 `endpoint` の plugin が `sid_endpoint_progs` の組み込み slot にパケットを渡すとき、組み込み側は `tctx->sid_entry` (`action` は plugin 範囲の `32..63`) に対して動き、plugin の SID の `sid_aux_entry` は読みません。
 
 - 固有の aux を要する組み込み behavior (`End.X`、`End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M`、`End.B6`、`End.B6.Encaps`、`End.M.GTP6.D`、`End.M.GTP4.E`、`End.M.GTP6.E`、`End.AS`、`End.AD`、`End.AM`、`uN`、`uA`、`uT`、`REPLACE-CSID`、`End.LBS` / `End.XLBS`) は aux が `NULL` になるためパケットを drop します。
-- 組み込みの L3 decapsulation (`End.DT4`、`End.DT6`、`End.DT46`、`End.DX4`、`End.DX6`、SRH の有無を問わない) は、decapsulation 先の VRF を `plugin_endt_vrf_map[sid_entry.aux_index]` だけから読みます。この grant を書くのは `decap_vrf` 付きで local SID を確保した control plane plugin だけで、grant が無ければ `vinbero sid create` で作った SID も含めて入口の table には戻さず drop します。
+- 組み込みの L3 decapsulation (`End.DT4`、`End.DT6`、`End.DT46`、`End.DX4`、`End.DX6`、SRH の有無を問わない) は、decapsulation 先の VRF を `plugin_endt_vrf_map[sid_entry.aux_index]` だけから読みます。この grant を書くのは `decap_vrf` 付きで local SID を確保した control plane plugin だけで、grant が無ければ `vinbero sid create` で作った SID も含めて入口の table にフォールバックせず drop します。
 - 組み込みの `End`、`End.AN`、`End.T` は `Segments Left > 0` のとき segment list を進めます。`USD` flavor の plugin SID で segment list の終端に達したときは、SRH 無し (reduced encap) では `plugin_endt_vrf_map` の VRF grant が無ければ drop しますが、SRH あり (`Segments Left == 0`) では VRF grant 無しに入口 interface の table で IPv4 / IPv6 の payload を decapsulate します。
 
 種類をまたぐ tail call を拒否するのは、`struct tailcall_ctx` の union を endpoint と headend の program が別の型として読むためです。endpoint の plugin から H.Encaps に渡すと、SID の flavor が segment 数として読まれ、segment は同じ CPU が直前に処理した別のパケットのものになります。組み込みの program の側でも `dispatch_type` を確かめ、種類の合わない context なら drop します。headend の 3 つの PROG_ARRAY の間では tail call できますが、渡す先の program が読む形のパケットであることは plugin が確かめてください。たとえば `headend_l2` の slot では `l3_offset` が 0 なので、VLAN タグの付いたフレームを `headend_v4_progs` の H.Encaps に渡すと、IPv4 ヘッダを誤った位置から読みます。
@@ -226,7 +226,7 @@ pointer がどこを指し得るかは、制御フローに沿って追います
 - context から読んだ値と、helper が stack に書いた byte は、pointer かもしれないものとして扱います。
 - callback として区別するのは、program が address を取る関数のうち、命令の順で最初の 63 個だけです。それより後の関数はどれでもあり得るものとして扱うので、64 個目以降の関数を callback にして呼び出し元の stack の pointer を渡すと、自分自身を呼ぶ関数として拒否されることがあります。
 
-`vinbero plugin validate` は常に拒否します。server では `settings.validate.ro_enforce` で、書き込みを log に残して load する `warn` (既定) と、登録を拒否する `enforce` を選びます。**integrity map** に届き得る書き込みと、entry の本体である経路の書き込み先を求められない store は、`warn` でも登録できません。integrity map は dispatch と scope の検査が中身を信頼する共有 map (`pkg/bpf/plugin_validate.go`) です。該当するのは `fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`esi_peer_map`、`mup_uplink_v4_map`、`mup_uplink_v6_map`、`tailcall_ctx_map`、`sid_aux_map`、`sid_function_map`、`sr_policy_map`、および 4 本の plugin 用 `PROG_ARRAY` (`sid_endpoint_progs`、`headend_v4_progs`、`headend_v6_progs`、`headend_l2_progs`) です。
+`vinbero plugin validate` は常に拒否します。server では `settings.validate.ro_enforce` で、書き込みを log に残して load する `warn` (既定) と、登録を拒否する `enforce` を選びます。**integrity map** に届き得る書き込みと、entry の本体で経路によっては書き込み先を求められない store は、`warn` でも登録できません。integrity map は dispatch と scope の検査が中身を信頼する共有 map (`pkg/bpf/plugin_validate.go`) です。該当するのは `fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`esi_peer_map`、`mup_uplink_v4_map`、`mup_uplink_v6_map`、`tailcall_ctx_map`、`sid_aux_map`、`sid_function_map`、`sr_policy_map`、および 4 本の plugin 用 `PROG_ARRAY` (`sid_endpoint_progs`、`headend_v4_progs`、`headend_v6_progs`、`headend_l2_progs`) です。
 
 この検査が拒否する書き方と、その代わりの書き方を次の表に挙げます。厳密な規則は `pkg/bpf/plugin_dataflow.go` のコメントにあります。
 
