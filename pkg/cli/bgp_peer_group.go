@@ -109,7 +109,7 @@ func bgpPeerGroupFromFlags(c *cli.Context) (*v1.BgpPeerGroupConfig, error) {
 func bgpPeerGroupPutCmd() *cli.Command {
 	return &cli.Command{
 		Name:  "put",
-		Usage: "Create or update a BGP peer group",
+		Usage: "Create or replace a BGP peer group (settings not given are reset)",
 		Flags: bgpPeerGroupFlags(),
 		Action: func(c *cli.Context) error {
 			pg, err := bgpPeerGroupFromFlags(c)

@@ -13,6 +13,10 @@ on:
     paths:
       - 'examples/interop-clab/**'
       - 'pkg/bgp/**'
+      # Route-target bindings (vrf-bgp bind, l3vpn-2site-auto) and EVPN ESI
+      # handling go over the wire to FRR.
+      - 'pkg/vrfbgp/**'
+      - 'pkg/evpn/**'
       - 'pkg/prober/**'
       - 'pkg/config/config.go'
       - 'cmd/vinberod/**'
@@ -36,6 +40,8 @@ on:
     paths:
       - 'examples/interop-clab/**'
       - 'pkg/bgp/**'
+      - 'pkg/vrfbgp/**'
+      - 'pkg/evpn/**'
       - 'pkg/prober/**'
       - 'pkg/config/config.go'
       - 'cmd/vinberod/**'
@@ -118,21 +124,25 @@ jobs:
           done
           exit 1
 
-      - name: Ensure vrf kernel module
+      - name: Ensure vrf and bonding kernel modules
         # GitHub Actions ubuntu-latest ships an Azure-tuned kernel whose
         # base linux-image package does NOT include `vrf` -- the module
         # lives in `linux-modules-extra-<kernel>`. Try a direct load
-        # first; only pay the apt cost (~25s) when the module is absent.
+        # first; only pay the apt cost (~25s) when a module is absent.
         # This is forward-proof against runner images that later bundle
-        # the module or build it in.
+        # the modules or build them in. `bonding` is for the dual-homed CE
+        # of evpn-multihoming, which bonds its two legs; max_bonds=0 keeps
+        # the load from adding a bond0 to the runner.
         run: |
-          if ! sudo modprobe vrf 2>/dev/null; then
+          load() { sudo modprobe vrf && sudo modprobe bonding max_bonds=0; }
+          if ! load 2>/dev/null; then
             sudo apt-get update -qq
             sudo apt-get install -y -qq "linux-modules-extra-$(uname -r)"
-            sudo modprobe vrf
+            load
           fi
           test -d /sys/module/vrf
-          echo "vrf module loaded"
+          test -d /sys/module/bonding
+          echo "vrf and bonding modules loaded"
 
       - name: Install the BPF toolchain when the scenario compiles a plugin
         # A scenario that ships build.sh builds an eBPF object against the

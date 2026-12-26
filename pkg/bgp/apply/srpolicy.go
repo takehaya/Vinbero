@@ -346,12 +346,16 @@ func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw
 		if withdraw {
 			st.dropPath(cid, src)
 		} else {
-			if err := ValidateSRPolicyCandidate(cp); err != nil {
+			// A path whose lists were all refused is logged, once per change,
+			// by logInvalidSegmentLists with the reasons instead.
+			allRefused := len(cp.SegmentLists) == 0 && len(cp.InvalidSegmentLists) > 0
+			if err := ValidateSRPolicyCandidate(cp); err != nil && !allRefused {
 				t.logger.Warn("SR Policy candidate path is not installable",
 					zap.Uint32("color", p.Color), zap.Stringer("endpoint", p.Endpoint),
 					zap.Uint32("distinguisher", cp.Distinguisher), zap.Stringer("origin", cp.Origin),
 					zap.Error(err))
 			}
+			t.logInvalidSegmentLists(p, src, cp, st.candidates[cid][src])
 			st.setPath(cid, src, cp)
 		}
 	}
@@ -362,6 +366,29 @@ func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw
 		t.gc(key, st)
 	}
 	return changed
+}
+
+// logInvalidSegmentLists logs the Segment Lists of cp, src's new path for a
+// candidate, that cannot be used, once: when they differ from those of prev,
+// the path src sent before (the zero path when there was none), or when the
+// path has just become one for this headend. A path meant for other headends
+// only is not logged: it never becomes active here.
+func (t *srPolicyTable) logInvalidSegmentLists(p bgp.SRPolicy, src bgp.PathSource, cp, prev bgp.CandidatePath) {
+	if cp.NotForThisHeadend || len(cp.InvalidSegmentLists) == 0 {
+		return
+	}
+	if !prev.NotForThisHeadend && slices.Equal(cp.InvalidSegmentLists, prev.InvalidSegmentLists) {
+		return
+	}
+	reasons := make([]string, len(cp.InvalidSegmentLists))
+	for i, l := range cp.InvalidSegmentLists {
+		reasons[i] = l.String()
+	}
+	t.logger.Warn("SR Policy candidate path has segment lists that cannot be used; they are refused",
+		zap.Uint32("color", p.Color), zap.Stringer("endpoint", p.Endpoint),
+		zap.Uint32("distinguisher", cp.Distinguisher), zap.Stringer("origin", cp.Origin),
+		zap.Stringer("peer", src.Peer), zap.Uint32("path_id", src.PathID),
+		zap.Int("valid_lists", len(cp.SegmentLists)), zap.Strings("refused", reasons))
 }
 
 // notifyTransportChange fires the transport-change hook. Must be called
@@ -837,6 +864,9 @@ type CandidateSnapshot struct {
 	// bgp.CandidatePath).
 	RouteTargets      []netip.Addr
 	NotForThisHeadend bool
+	// InvalidSegmentLists are the Segment Lists of the path that cannot be
+	// used (see bgp.CandidatePath).
+	InvalidSegmentLists []bgp.InvalidSegmentList
 }
 
 // list returns a snapshot of every known policy, marking the candidate whose
@@ -851,15 +881,16 @@ func (t *srPolicyTable) list() []SRPolicySnapshot {
 		for cid, paths := range st.candidates {
 			cp := paths.selected()
 			snap.Candidates = append(snap.Candidates, CandidateSnapshot{
-				Origin:            cp.Origin,
-				Distinguisher:     cp.Distinguisher,
-				Preference:        cp.Preference,
-				SegmentList:       slices.Clone(cp.SegmentList),
-				SegmentMeta:       slices.Clone(cp.SegmentMeta),
-				Active:            hasActive && cid == active,
-				LLGRStale:         cp.LLGRStale,
-				RouteTargets:      slices.Clone(cp.RouteTargets),
-				NotForThisHeadend: cp.NotForThisHeadend,
+				Origin:              cp.Origin,
+				Distinguisher:       cp.Distinguisher,
+				Preference:          cp.Preference,
+				SegmentList:         slices.Clone(cp.SegmentList),
+				SegmentMeta:         slices.Clone(cp.SegmentMeta),
+				Active:              hasActive && cid == active,
+				LLGRStale:           cp.LLGRStale,
+				RouteTargets:        slices.Clone(cp.RouteTargets),
+				NotForThisHeadend:   cp.NotForThisHeadend,
+				InvalidSegmentLists: slices.Clone(cp.InvalidSegmentLists),
 			})
 		}
 		out = append(out, snap)

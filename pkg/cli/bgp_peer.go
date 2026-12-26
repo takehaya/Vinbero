@@ -8,6 +8,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/urfave/cli/v2"
+	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
@@ -80,7 +81,7 @@ func bgpPeerConfigFlags() []cli.Flag {
 		&cli.UintFlag{Name: "peer-asn", Usage: "Peer autonomous system number (optional when using --peer-group or --interface)"},
 		&cli.StringFlag{Name: "description", Usage: "Human-readable peer description"},
 		&cli.StringFlag{Name: "local-address", Usage: "Local transport IP address"},
-		&cli.UintFlag{Name: "remote-port", Usage: "Remote TCP port (default 179)"},
+		&cli.UintFlag{Name: "remote-port", Usage: "Remote TCP port (0 = 179)"},
 		&cli.UintFlag{Name: "hold-time", Value: 90, Usage: "Hold timer in seconds"},
 		&cli.UintFlag{Name: "keepalive", Value: 30, Usage: "Keepalive interval in seconds"},
 		&cli.UintFlag{Name: "connect-retry", Value: 5, Usage: "ConnectRetry timer in seconds"},
@@ -88,7 +89,7 @@ func bgpPeerConfigFlags() []cli.Flag {
 		&cli.BoolFlag{Name: "passive", Usage: "Accept inbound TCP connections only"},
 		&cli.BoolFlag{Name: "add-paths-receive", Usage: "Negotiate ADD-PATH receive"},
 		&cli.UintFlag{Name: "ebgp-multihop", Usage: "eBGP multihop TTL (0 = disabled)"},
-		&cli.BoolFlag{Name: "admin-down", Usage: "Start peer administratively down"},
+		&cli.BoolFlag{Name: "admin-down", Usage: "Hold the peer administratively down"},
 		&cli.StringFlag{Name: "auth-mode", Value: "none", Usage: "Transport auth mode: none | md5 | tcp_ao"},
 		&cli.StringFlag{Name: "md5-password-ref", Usage: "TCP-MD5 password reference (file:/abs/path or env:VAR_NAME)"},
 		&cli.StringFlag{Name: "tcp-ao-keychain", Usage: "TCP-AO keychain name"},
@@ -245,15 +246,27 @@ func bgpPeerAddCmd() *cli.Command {
 }
 
 func bgpPeerUpdateCmd() *cli.Command {
-	flags := append(bgpPeerConfigFlags(),
-		&cli.BoolFlag{Name: "do-soft-reset-in", Usage: "Automatically perform inbound soft reset if required"},
+	flags := append(bgpPeerUpdateFlags(),
+		&cli.BoolFlag{Name: "do-soft-reset-in", Usage: "Also do the inbound soft reset the update needs, if any (the reply then says needs_soft_reset_in=false)"},
 	)
 	return &cli.Command{
 		Name:  "update",
-		Usage: "Update a runtime BGP peer configuration",
+		Usage: "Change the settings of a runtime BGP peer that the flags name",
+		Description: "Only the settings given on the command line change; every other setting of the peer,\n" +
+			"including the ones it takes from its peer group, keeps its current value. A flag given\n" +
+			"with an empty or zero value clears that setting (--families \"\" goes back to the default\n" +
+			"families or the peer group's). --auth-mode replaces the whole auth setting, so give\n" +
+			"--md5-password-ref or --tcp-ao-keychain/--tcp-ao-send-id with it; --md5-password-ref alone\n" +
+			"changes only the reference. --hold-time without --keepalive sets keepalive to hold/3.\n" +
+			"--peer-group on a peer in no group also makes it take from the group the families and\n" +
+			"timers that are not given and equal the defaults (its address's families, 90/30, 5), as\n" +
+			"a peer added to the group does, so --keepalive then needs --hold-time; other values, and\n" +
+			"those of a member that moves to another group, stay.\n" +
+			"--bfd=false removes the peer's own BFD setting (a peer group's BFD still applies); the\n" +
+			"--bfd-* flags change one setting of the peer's own BFD and need it on (or --bfd).",
 		Flags: flags,
 		Action: func(c *cli.Context) error {
-			pc, err := bgpPeerConfigFromFlags(c)
+			pc, paths, err := bgpPeerUpdateFromFlags(c)
 			if err != nil {
 				return err
 			}
@@ -261,6 +274,7 @@ func bgpPeerUpdateCmd() *cli.Command {
 			resp, err := clients.BgpPeer.PeerUpdate(context.Background(), connect.NewRequest(&v1.PeerUpdateRequest{
 				Peer:          pc,
 				DoSoftResetIn: c.Bool("do-soft-reset-in"),
+				UpdateMask:    &fieldmaskpb.FieldMask{Paths: paths},
 			}))
 			if err != nil {
 				return err
@@ -273,6 +287,107 @@ func bgpPeerUpdateCmd() *cli.Command {
 			return nil
 		},
 	}
+}
+
+// bgpPeerUpdateFlags are the add flags without their defaults: an update
+// changes only what the command line names, and its help says so.
+func bgpPeerUpdateFlags() []cli.Flag {
+	flags := bgpPeerConfigFlags()
+	for _, f := range flags {
+		switch f := f.(type) {
+		case *cli.UintFlag:
+			f.Value, f.DefaultText = 0, "unchanged"
+			if f.Name == "peer-asn" {
+				f.Usage = "Peer autonomous system number"
+			}
+		case *cli.StringFlag:
+			if f.Name == "neighbor" || f.Name == "interface" {
+				continue
+			}
+			f.Value, f.DefaultText = "", "unchanged"
+		case *cli.BoolFlag:
+			f.DefaultText = "unchanged"
+		}
+	}
+	return flags
+}
+
+// bgpPeerUpdatePaths maps each update flag to the BgpPeerConfig field it
+// sets. --auth-mode is the whole auth message: a new mode must not keep the
+// reference or keychain of the old one.
+var bgpPeerUpdatePaths = []struct{ flag, path string }{
+	{"peer-group", "peer_group"},
+	{"peer-asn", "peer_asn"},
+	{"description", "description"},
+	{"local-address", "local_address"},
+	{"remote-port", "remote_port"},
+	{"hold-time", "hold_time_sec"},
+	{"keepalive", "keepalive_sec"},
+	{"connect-retry", "connect_retry_sec"},
+	{"families", "families"},
+	{"passive", "passive"},
+	{"add-paths-receive", "add_paths_receive"},
+	{"ebgp-multihop", "ebgp_multihop"},
+	{"admin-down", "admin_down"},
+	{"auth-mode", "auth"},
+	{"md5-password-ref", "auth.md5_password_ref"},
+	{"tcp-ao-keychain", "auth.tcp_ao_keychain"},
+	{"tcp-ao-send-id", "auth.tcp_ao_send_id"},
+	{"bfd", "bfd.enabled"},
+	{"bfd-min-tx-ms", "bfd.min_tx_ms"},
+	{"bfd-min-rx-ms", "bfd.min_rx_ms"},
+	{"bfd-multiplier", "bfd.multiplier"},
+	{"bfd-multihop", "bfd.multihop"},
+}
+
+// bgpPeerUpdateFromFlags builds a PeerUpdate that changes only the settings
+// the command line names, and the update_mask that names them.
+func bgpPeerUpdateFromFlags(c *cli.Context) (*v1.BgpPeerConfig, []string, error) {
+	pc, err := bgpPeerConfigFromFlags(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	// bgpPeerConfigFromFlags drops the BFD flags without --bfd; an update may
+	// change one BFD setting of a peer that already runs BFD.
+	pc.Bfd, err = bgpPeerBfdSettingsFromFlags(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	var paths []string
+	for _, p := range bgpPeerUpdatePaths {
+		if c.IsSet(p.flag) {
+			paths = append(paths, p.path)
+		}
+	}
+	if c.IsSet("hold-time") && !c.IsSet("keepalive") {
+		paths = append(paths, "keepalive_sec")
+	}
+	if len(paths) == 0 {
+		return nil, nil, fmt.Errorf("nothing to update: name at least one setting to change")
+	}
+	return pc, paths, nil
+}
+
+func bgpPeerBfdSettingsFromFlags(c *cli.Context) (*v1.BgpPeerBfdConfig, error) {
+	minTx, err := uint32Flag(c, "bfd-min-tx-ms")
+	if err != nil {
+		return nil, err
+	}
+	minRx, err := uint32Flag(c, "bfd-min-rx-ms")
+	if err != nil {
+		return nil, err
+	}
+	mult, err := uint32Flag(c, "bfd-multiplier")
+	if err != nil {
+		return nil, err
+	}
+	return &v1.BgpPeerBfdConfig{
+		Enabled:    c.Bool("bfd"),
+		MinTxMs:    minTx,
+		MinRxMs:    minRx,
+		Multiplier: mult,
+		Multihop:   c.Bool("bfd-multihop"),
+	}, nil
 }
 
 func bgpPeerDeleteCmd() *cli.Command {
@@ -582,6 +697,11 @@ func printBgpPeersTable(peers []*v1.BgpPeerStatus) {
 		})
 	}
 	printTable(headers, rows)
+	for _, p := range peers {
+		if r := p.GetPendingReason(); r != "" {
+			fmt.Printf("pending %s: %s\n", p.GetNeighborInterface(), r)
+		}
+	}
 }
 
 func printTcpAoKeychainsTable(keychains []*v1.BgpTcpAoKeychain) {

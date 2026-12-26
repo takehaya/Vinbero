@@ -42,6 +42,7 @@ If the memory limit is too small for that many paths, the guest runs out of memo
 It keys paths by host-supplied identity, including peer and ADD-PATH ID, independently of attributes.
 An attribute replacement removes the old value before decoding the replacement.
 Malformed attributes quarantine that path; missing identity or exceeded budgets invalidate the whole input until a new complete replay, which the host starts itself after a wait.
+A path the host decoded but cannot encode again keeps its identity when the host can derive it from the decoded fields; it is in no context, so a path the plugin was shown gets the key-only withdrawal below; one whose identity cannot be derived either is not delivered and does not invalidate the input, and the host logs it and counts it (`UnnamedRoutes` in the plugin's stats in `Manager.StatsFor`, which the API does not carry).
 The host sends a key-only withdrawal when a path loses its last authorized context, without disclosing its new attributes.
 `Range` yields packet models borrowed read-only for that callback; `gobgppath.Encode` copies them before serialization.
 The byte budget measures retained encoded data plus accounting overhead, not the Go runtime's exact heap consumption.
@@ -139,7 +140,7 @@ The host withdraws advertisements before changing their forwarding dependencies 
 Apply is ordered convergence, not an atomic multi-map transaction; a failure can leave partial forwarding state with ownership reserved for retry.
 Input loss invalidates pending work and initiates owner-scoped cleanup.
 Persistent owner inventories preserve failed deletes across daemon restart, including peer companions and shared MUP gate dependencies.
-A plugin registered with an input policy does not carry its local SIDs and routes across a daemon restart: once its restore reaches registration, the restore flushes its state, and the SIDs stop dispatching, and the routes that use them stay unadvertised, until the plugin declares them again after its replay. A restore that fails before registration leaves the state in place and the routes unadvertised.
+A plugin registered with an input policy keeps its local SIDs within its scope across a daemon restart, whether or not it declares keyed groups, and takes them over when it declares them again after its replay; one it has not declared 5 seconds after graceful restart synchronization is settled is removed. Its advertisements do not survive: once its restore reaches registration, the restore deletes them, and the routes that use its SIDs stay unadvertised until it declares them again. A restore that fails before registration leaves the state in place and the routes unadvertised.
 Stats expose input readiness/fault, cleanup pending, and desired/applied revisions with the last output failure.
 The forwarding quota and its usage count owned IPv4/IPv6 headend keys, MUP uplink keys, EVPN peer slots, and EVPN MAC keys.
 For example, one EVPN peer with two MACs uses three units; repeated equivalent service declarations use the same keys once.

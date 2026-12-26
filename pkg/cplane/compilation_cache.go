@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/tetratelabs/wazero"
+	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -69,8 +71,57 @@ func (l *compilationCacheLease) release(ctx context.Context) error {
 	return nil
 }
 
-// Caller holds registerMu. Teardown cannot close a borrowed cache while the
-// candidate is being built, and a retired generation cannot issue a new lease.
+// compile compiles a WASM registration's module into the compilation cache
+// its candidate will instantiate from, and returns the cache and the lease
+// the candidate holds on it. A native registration has neither.
+//
+// It runs before registerMu, one registration at a time (compileSlot).
+// wazero does not stop a compile when its context ends, so the compile runs
+// on a goroutine and a caller whose context ends returns at once. The
+// goroutine keeps the slot and the lease until the compile returns, so a
+// registration given up on still counts against the one compile at a time.
+func (m *Manager) compile(ctx context.Context, reg Registration) (wazero.CompilationCache, *compilationCacheLease, error) {
+	if reg.Backend != BackendWASM {
+		return nil, nil, nil
+	}
+	select {
+	case m.compileSlot <- struct{}{}:
+	case <-ctx.Done():
+		return nil, nil, fmt.Errorf("cplane: compile plugin %q: %w", reg.Name, ctx.Err())
+	}
+	cache, lease := m.registrationCompilationCache(reg)
+	done := make(chan error, 1)
+	go func() {
+		defer func() { <-m.compileSlot }()
+		if m.beforeCompile != nil {
+			m.beforeCompile()
+		}
+		done <- wasm.Compile(ctx, wasm.Config{
+			Name: reg.Name, Module: reg.Module, Limits: reg.Limits, CompilationCache: cache,
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			_ = lease.release(ctx)
+			return nil, nil, err
+		}
+		return cache, lease, nil
+	case <-ctx.Done():
+		go func() {
+			if err := <-done; err != nil {
+				m.logger.Debug("the compile of a registration given up on failed",
+					zap.String("plugin", reg.Name), zap.Error(err))
+			}
+			_ = lease.release(context.Background())
+		}()
+		return nil, nil, fmt.Errorf("cplane: compile plugin %q: %w", reg.Name, ctx.Err())
+	}
+}
+
+// A lease keeps the cache open, so the caller need not hold registerMu: a
+// borrowed cache stays open while the candidate is compiled and built, and a
+// retired generation cannot issue a new lease.
 func (m *Manager) registrationCompilationCache(reg Registration) (wazero.CompilationCache, *compilationCacheLease) {
 	if reg.Backend != BackendWASM {
 		return nil, nil

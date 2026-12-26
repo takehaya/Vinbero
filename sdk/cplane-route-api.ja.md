@@ -54,6 +54,7 @@ View は path を、peer と ADD-PATH ID を含む、host が渡す識別子で 
 属性が置き換わると、置き換え後の値を decode する前に古い値を削除します。
 不正な形式の属性を持つ path は隔離されます。
 識別子が欠けているか budget を超えると、次に完全な replay が来るまで入力全体が無効になります。この replay は host が待ちを置いて自分で始めます。
+host が decode できても encode し直せない path は、decode した値から host が識別子を求められればその識別子を保ちます。この path はどの context にも入らないので、plugin に渡していた path には後述の key だけの withdraw が届きます。識別子も求められない path は渡されず、入力を無効にもしません。host はその path を log に出し、数を数えます (`Manager.StatsFor` が返す plugin の stats の `UnnamedRoutes`。API では返しません)。
 path が最後の許可された context を失うと、host は key だけの withdraw を送り、新しい属性は明かしません。
 `Range` は、その callback の間だけ読み取り専用で借りた packet model を渡します。
 `gobgppath.Encode` は、serialize の前にそれをコピーします。
@@ -175,9 +176,9 @@ apply は順序付きの収束で、複数の map にまたがる atomic な tra
 失敗すると、転送状態が途中まで書かれたまま、再試行のために所有権を予約して残ることがあります。
 入力を失うと、保留中の作業を無効にし、owner の範囲のクリーンアップを始めます。
 永続化した owner の inventory は、peer の companion と共有の MUP gate の依存を含め、失敗した削除を daemon の再起動を跨いで保持します。
-input policy 付きで登録した plugin は、local SID と経路を daemon の再起動の後に持ち越しません。
-restore が登録の段階に達すると、restore はその状態を flush します。
-それ以後、plugin が replay の後に宣言し直すまで、SID は dispatch されず、それを使う経路は広告されないままです。
+input policy 付きで登録した plugin は、key を持つ group を宣言するかどうかによらず、scope に入る local SID を daemon の再起動の後に持ち越し、replay の後に宣言し直したときに引き継ぎます。graceful restart の同期が決まってから 5 秒たっても宣言していない SID は消します。
+広告は持ち越しません。restore が登録の段階に達すると、restore は広告を消します。
+それ以後、plugin が宣言し直すまで、その SID を使う経路は広告されないままです。
 登録より前に失敗した restore は、状態をそのまま残し、経路は広告しないままにします。
 stats は、入力の ready と fault、クリーンアップの保留、desired と applied の revision、最後の出力の失敗を示します。
 転送の quota とその使用量は、所有する IPv4/IPv6 の headend の key、MUP の uplink の key、EVPN の peer の slot、EVPN の MAC の key を数えます。

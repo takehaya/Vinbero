@@ -22,8 +22,10 @@ var vpnFamilies = []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp.FamilyMUPIP
 // an added import RT brings in routes that were dropped, a removed RT or
 // binding takes out routes no VRF imports any more, the first binding of a
 // family ends its default-allow and removing the last one restores it.
-// request must not block (vpnReplayer.request does not).
-func vpnImportFilterHook(request func([]bgp.Family), logger *zap.Logger) func([]vrfbgp.ImportFilterChange) {
+// evpn, when not nil, says which VRFs import EVPN routes for the warning at
+// the end of the EVPN L3 default. request must not block
+// (vpnReplayer.request does not).
+func vpnImportFilterHook(request func([]bgp.Family), logger *zap.Logger, evpn evpnImporters) func([]vrfbgp.ImportFilterChange) {
 	return func(changes []vrfbgp.ImportFilterChange) {
 		var families []bgp.Family
 		for _, c := range changes {
@@ -31,6 +33,10 @@ func vpnImportFilterHook(request func([]bgp.Family), logger *zap.Logger) func([]
 				continue
 			}
 			families = append(families, c.Family)
+			if c.Family == bgp.FamilyEVPN {
+				warnEVPNL3DefaultChange(c, logger, evpn)
+				continue
+			}
 			if c.After == vrfbgp.ImportFilterDefaultAllow {
 				logger.Warn("no VRF binding declares the family any more; it is default-allow again, and every received route of it is installed",
 					zap.String("family", string(c.Family)))
@@ -39,6 +45,42 @@ func vpnImportFilterHook(request func([]bgp.Family), logger *zap.Logger) func([]
 		if len(families) > 0 {
 			request(families)
 		}
+	}
+}
+
+// evpnImporters is the part of *vrfbgp.Manager that says which VRFs import
+// EVPN routes.
+type evpnImporters interface {
+	EVPNImporters() (routes bool, bridgeOnly []string)
+}
+
+// warnEVPNL3DefaultChange warns when a change of the EVPN import filter ends
+// or restores the default of a node without a binding that declares EVPN
+// route targets: every received RT5 and host route of an RT2 is installed in
+// the global VRF (vrfbgp.Manager.ImportTargetsForEVPNL3). RT2s and RT3s fail
+// closed without a bridged binding, so EVPN has no other default. When every
+// VRF with an EVPN import RT is bridge-only, as when the first EVPN binding
+// is that of an L2-only EVI, the RT5s go to those VRFs, where no packet is
+// looked up until one gets a device or an AC: the warning says so and names
+// them.
+func warnEVPNL3DefaultChange(c vrfbgp.ImportFilterChange, logger *zap.Logger, evpn evpnImporters) {
+	before := c.Before == vrfbgp.ImportFilterDefaultAllow
+	after := c.After == vrfbgp.ImportFilterDefaultAllow
+	switch {
+	case before && !after:
+		routes, bridgeOnly := true, []string(nil)
+		if evpn != nil {
+			routes, bridgeOnly = evpn.EVPNImporters()
+		}
+		if routes || len(bridgeOnly) == 0 {
+			logger.Warn("a VRF binding declares EVPN route targets now; the RT5s and RT2 host routes installed in the global VRF move to the VRFs whose import RTs they match, and the others are removed")
+			return
+		}
+		logger.Warn("a VRF binding declares EVPN route targets now; the RT5s installed in the global VRF move to the VRFs that import their RTs, "+
+			"but these have neither a device nor ACs, so no packet is looked up there yet",
+			zap.Strings("bridge_only_vrfs", bridgeOnly))
+	case !before && after:
+		logger.Warn("no VRF binding declares EVPN route targets any more; every received RT5 and RT2 host route is installed in the global VRF again")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 
 	"github.com/cilium/ebpf"
@@ -107,21 +108,17 @@ func bdEsIndex(t *BpfBdEsPorts, esi [ESILen]byte) int {
 	return int(t.Nesis) - 1
 }
 
-// deriveBdLocalEsi writes bd_local_esi_map[bd] and bd_es_port_map[bd] from
-// the BD's ACs (planBdLocalEsi), or removes them when none is on a segment.
-// It is the one rule for every change, so a plain AC created or removed
-// flips the result only between one verdict for the BD and one per port.
-// The table goes in before the entry that points the data plane at it, and
-// out after. The caller holds headendL2Lifecycle.
-func (m *MapOperations) deriveBdLocalEsi(bd uint16) error {
+// bdACs reads the ACs of the BDs keep selects, by BD, with the ESIs of
+// their segments.
+func (m *MapOperations) bdACs(keep func(bd uint16) bool) (map[uint16][]bdAC, error) {
 	var (
 		key   HeadendL2Key
 		entry HeadendEntry
-		acs   []bdAC
 	)
+	out := map[uint16][]bdAC{}
 	iter := m.objs.HeadendL2Map.Iterate()
 	for iter.Next(&key, &entry) {
-		if entry.BdId != bd {
+		if !keep(entry.BdId) {
 			continue
 		}
 		ac := bdAC{key: key}
@@ -130,22 +127,64 @@ func (m *MapOperations) deriveBdLocalEsi(bd uint16) error {
 		case err == nil:
 			ac.esi = ext.Esi
 		case !errors.Is(err, ebpf.ErrKeyNotExist):
-			return fmt.Errorf("read headend_l2 ESI ext for bd %d: %w", bd, err)
+			return nil, fmt.Errorf("read headend_l2 ESI ext of ifindex %d vlan %d: %w", key.Ifindex, key.VlanId, err)
 		}
-		acs = append(acs, ac)
+		out[entry.BdId] = append(out[entry.BdId], ac)
 	}
 	if err := iter.Err(); err != nil {
-		return fmt.Errorf("scan headend_l2 for bd %d: %w", bd, err)
+		return nil, fmt.Errorf("scan headend_l2: %w", err)
 	}
-	plan := planBdLocalEsi(acs)
+	return out, nil
+}
+
+// noteBdLocalEsiOverflow warns about bd when it becomes a BD whose ACs are
+// on more than one segment, or on a segment and on none, and that gets no
+// port table, once until it gets a table or no longer needs one. Only a
+// create makes such a BD: removing an AC cannot. The caller holds
+// headendL2Lifecycle.
+func (m *MapOperations) noteBdLocalEsiOverflow(bd uint16, plan bdLocalEsi) {
+	if plan.overflow == "" {
+		delete(m.bdLocalEsiWarned, bd)
+		return
+	}
+	if _, ok := m.bdLocalEsiWarned[bd]; ok {
+		return
+	}
+	if m.bdLocalEsiWarned == nil {
+		m.bdLocalEsiWarned = make(map[uint16]struct{})
+	}
+	m.bdLocalEsiWarned[bd] = struct{}{}
+	m.warnBdLocalEsiOverflow(bd, plan)
+}
+
+// warnBdLocalEsiOverflow logs such a BD: the one warning, and the one
+// advice, for every such BD (docs/design/*/bridge_domain.md, "Setups the
+// data plane cannot serve").
+func (m *MapOperations) warnBdLocalEsiOverflow(bd uint16, plan bdLocalEsi) {
+	m.sidLog().Warn("bridge domain mixes ports of an Ethernet Segment with other ports, and the per-port filter cannot take them; "+
+		"split horizon and the DF filter follow the segment of one AC for every port of the bridge domain, so a BUM frame from a remote PE "+
+		"leaves all of its ports or none of them: a multi-homed CE can get it twice, and a host behind another port not at all. "+
+		fmt.Sprintf("For a verdict per port, give every AC of the bridge domain the same VLAN ID, each on a port of its own, "+
+			"with at most %d ACs and %d Ethernet Segments", bdEsMaxPorts, bdEsMaxESIs),
+		zap.Uint16("bd_id", bd), zap.String("reason", plan.overflow), zap.String("esi", FormatESI(plan.esi)))
+}
+
+// deriveBdLocalEsi writes bd_local_esi_map[bd] and bd_es_port_map[bd] from
+// the BD's ACs (planBdLocalEsi), or removes them when none is on a segment.
+// It is the one rule for every change, so a plain AC created or removed
+// flips the result only between one verdict for the BD and one per port.
+// The table goes in before the entry that points the data plane at it, and
+// out after. The caller holds headendL2Lifecycle.
+func (m *MapOperations) deriveBdLocalEsi(bd uint16) error {
+	byBd, err := m.bdACs(func(b uint16) bool { return b == bd })
+	if err != nil {
+		return fmt.Errorf("bd %d: %w", bd, err)
+	}
+	plan := planBdLocalEsi(byBd[bd])
+	m.noteBdLocalEsiOverflow(bd, plan)
 	bdKey := uint32(bd)
 	if !plan.ok {
 		return errors.Join(deleteMapKey(m.objs.BdLocalEsiMap, &bdKey), m.deleteBdEsPorts(bdKey))
-	}
-	if plan.overflow != "" {
-		m.sidLog().Warn("bridge domain mixes ports of an Ethernet Segment with other ports the per-port filter cannot take; "+
-			"split horizon and DF follow the first segment for every port",
-			zap.Uint16("bd_id", bd), zap.String("reason", plan.overflow))
 	}
 	val := BpfBdLocalEsiVal{Esi: plan.esi}
 	if plan.table != nil {
@@ -162,6 +201,28 @@ func (m *MapOperations) deriveBdLocalEsi(bd uint16) error {
 	}
 	if plan.table == nil {
 		return m.deleteBdEsPorts(bdKey)
+	}
+	return nil
+}
+
+// CheckBdLocalEsi logs, at start, the warning of deriveBdLocalEsi for each
+// BD in the maps that gets no port table and has not been warned about. A
+// start writes only the circuits of the state file again, and so derives
+// only their BDs: ACs that a version which saved no circuits left in
+// pinned maps are warned about here. It reads headend_l2_map and its ESI
+// side table once and writes no map.
+func (m *MapOperations) CheckBdLocalEsi() error {
+	m.headendL2Lifecycle.Lock()
+	defer m.headendL2Lifecycle.Unlock()
+	byBd, err := m.bdACs(func(bd uint16) bool { return bd != 0 })
+	if err != nil {
+		return err
+	}
+	bds := slices.Sorted(maps.Keys(byBd))
+	for _, bd := range bds {
+		if plan := planBdLocalEsi(byBd[bd]); plan.overflow != "" {
+			m.noteBdLocalEsiOverflow(bd, plan)
+		}
 	}
 	return nil
 }

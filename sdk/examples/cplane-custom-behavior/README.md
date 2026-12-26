@@ -26,8 +26,11 @@ locator, pointing at the eBPF slot its data-plane half occupies. The daemon
 allocates the address, installs the dispatch entry and tells the plugin
 which address it got -- the plugin names the SID, the daemon chooses the
 value. Recreating the plugin with the same locator within the same daemon run
-preserves that name/address mapping. Changing the locator reallocates the SID;
-daemon restarts do not guarantee the mapping. It then advertises
+preserves that name/address mapping. Changing the locator gives the SID a new
+address (with the plugin store on, the default, the old address keeps serving
+while it drains and the scope still grants the old locator, as described under
+`decap_vrf` below). A daemon restart keeps the mapping only with the plugin
+store on. It then advertises
 the configured prefix behind
 that SID, naming its own behavior codepoint in the SID TLV.
 
@@ -108,7 +111,7 @@ Persisted native registrations must match the rebuilt daemon's source identity; 
 To check both builds from the repository root:
 
 ```sh
-make cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer
+make cplane-parity-wasm
 VINBERO_CPLANE_PARITY=1 go test -race ./pkg/cplane/native
 VINBERO_CPLANE_PARITY=1 go test -race ./pkg/cplane -run 'TestExample|TestNativeCustomBehaviorIntegration'
 ```
@@ -208,8 +211,10 @@ prefix had. The host does not lend its encap source to either, so
 Advertising under an input policy is not supported by this plugin: a
 configuration that advertises is refused at registration, and a sender
 registers without a policy. A local SID is still allocated; the host releases
-it while the input is incomplete, so the plugin declares it again with each
-replay. The context only
+it when the input is lost, and with the plugin store off also when it is
+registered again, unless the registration is unchanged and the previous
+instance handed over cleanly, so the plugin
+declares it again with the replay that follows. The context only
 names a granted context and does not change the entry, so a path that moves
 to another context changes only the next declaration; two registrations
 whose policies grant routes for the same prefix both declare it, and the
@@ -255,7 +260,7 @@ value, leave the key out and the plugin takes it from the registration:
 | `headend_vrf` | VRF the headend entries of received routes are declared in; packets are looked up in the VRF of the access circuit they enter on, so a receiver serving a tenant names the tenant's VRF (the registration must grant it with `--vrf`). The claim keeps Vinbero's own applier off a received route's prefix only in the VRFs that import the route's route targets, so name one of those | the global VRF; it is not taken from the scope's VRFs, which also serve advertisements and decapsulation |
 | `locator` | locator to take a local SID from | the scope's locator, if it lists exactly one |
 | `slot` | eBPF endpoint slot the SID dispatches to, in [32,64) | the scope's endpoint slot, if it lists exactly one |
-| `decap_vrf` | VRF a plugin-dispatched End.DT4 decapsulates into. The daemon refuses to change the decap VRF of a SID the plugin already holds (the SID would keep its address), so changing this key on a running registration leaves the SID as it was and its declaration refused. Releasing the SID does not make a move safe: unregistering, dropping the name, or a scope change that removes the VRF returns the address to the locator. The locator does not hand a returned address to the next allocation, but it can after its auto range wraps around or after a daemon restart (allocation then starts at the bottom of the range again), so a SID declared later can get the same address in another VRF while peers still route to it. This example cannot keep the old SID while declaring one in the new VRF: it declares a single SID named `self`, and under an input policy any scope change flushes the plugin's state first. Registering it again with another locator as well as the new VRF avoids the old address, with the SID down in between | no decap grant |
+| `decap_vrf` | VRF a plugin-dispatched End.DT4 decapsulates into. With the plugin store on (`settings.cplane_plugins.enabled`, the default), changing this key on a running registration hands the SID over: the daemon gives `self` a new address in the new VRF and tells the plugin, and the old SID keeps decapsulating into the old VRF while it drains. Without an input policy the routes naming the old SID stay too; under an input policy the re-registration withdraws the plugin's routes first. The old SID goes once no route of the plugin has named it for 30 seconds, or after 10 minutes, when the routes still naming it are withdrawn first. This works with or without an input policy (under one, the plugin must declare the SID again within 5 seconds of the re-registration), but only while the scope grants both VRFs: register again with the new VRF added to `--vrf`, the new `decap_vrf` and, for an advertising configuration, `vrf` set explicitly (a scope with two VRFs has no default VRF), and drop the old VRF from `--vrf` once the drain has ended, at most 10 minutes later, because a scope without it removes the old SID at once. With the store off, the daemon refuses to change the decap VRF of a SID the plugin already holds (the SID would keep its address), so changing this key on a running registration leaves the SID as it was and its declaration refused. Releasing the SID does not make a move safe: unregistering, dropping the name, or a scope change that removes the VRF returns the address to the locator. The locator does not hand a returned address to the next allocation, but it can after its auto range wraps around or after a daemon restart (allocation then starts at the bottom of the range again), so a SID declared later can get the same address in another VRF while peers still route to it. With the store off, this example cannot keep the old SID while declaring one in the new VRF: it declares a single SID named `self`, and under an input policy any scope change flushes the plugin's state first. Registering it again with another locator as well as the new VRF avoids the old address, with the SID down in between | no decap grant |
 | `vrf` | VRF to advertise into | the scope's VRF, if it lists exactly one |
 | `prefix` | IPv4 prefix to advertise behind the SID | no advertisement |
 | `next_hop` | IPv6 next hop to advertise with | no advertisement |
@@ -295,7 +300,13 @@ The configuration picks the mode:
   the new slot in one map update, so the SID keeps its address, its traffic
   is not dropped and its advertisement is not withdrawn. A scope that no
   longer covers the old slot removes the SID before the plugin can declare
-  it again, and a different `locator` removes it and allocates another.
+  it again. With an input policy and the plugin store on, the SID keeps its
+  address and moves to the new slot the same way, but the re-registration
+  withdraws the plugin's routes first. A different `locator` moves the SID to
+  a new address: with the plugin store on (the default) the old SID drains as
+  under `decap_vrf` below while the scope still grants the old locator (set
+  `locator` explicitly while the scope grants two), and
+  with the store off it is removed and another one allocated.
 - **Advertising.** Any of `prefix`, `next_hop` or `vrf`, which also
   allocates. `prefix` and `next_hop` are both required: the daemon refuses
   an advertisement with no next hop rather than guessing one.

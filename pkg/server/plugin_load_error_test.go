@@ -34,6 +34,9 @@ func TestPluginLoadErrorCode(t *testing.T) {
 		// A program that passes verification leaves only the stats line.
 		{"security module denial before the verifier", &ebpf.VerifierError{Cause: unix.EACCES}, connect.CodeInternal},
 		{"program allocation failed", &ebpf.VerifierError{Cause: unix.EINVAL}, connect.CodeInternal},
+		// A program that passed, refused for a PROG_ARRAY it tail-calls through.
+		// A refusal with a reason ends with the same statistics line.
+		{"tail call into an incompatible array", &ebpf.VerifierError{Cause: unix.EINVAL, Log: []string{verifierStats}}, connect.CodeInvalidArgument},
 		{"security module denial of the fd", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{verifierStats}}, connect.CodeInternal},
 		{"JIT failure", &ebpf.VerifierError{Cause: errENOTSUPP, Log: []string{verifierStats}}, connect.CodeInternal},
 		{"denial after a global function passed", &ebpf.VerifierError{Cause: unix.EACCES, Log: []string{"Func#1 ('global_fn') is safe for any args that match its prototype", verifierStats}}, connect.CodeInternal},
@@ -48,6 +51,8 @@ func TestPluginLoadErrorCode(t *testing.T) {
 		{"no cause", &ebpf.VerifierError{}, connect.CodeInternal},
 		{"no privilege", fmt.Errorf("load program: %w (MEMLOCK may be too low)", unix.EPERM), connect.CodeInternal},
 		{"EACCES outside the verifier", fmt.Errorf("map plugin_map: %w", unix.EACCES), connect.CodeInternal},
+		// A shared map the ELF declares with another value size.
+		{"shared map of another shape", fmt.Errorf("use replacement for map stats_map: ValueSize: 8 changed to 4: %w", ebpf.ErrMapIncompatible), connect.CodeInvalidArgument},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -143,5 +148,88 @@ func storeIntoMapValue(mapName string) asm.Instructions {
 		asm.Return(),
 		btf.WithFuncMetadata(asm.Mov.Imm(asm.R0, 0).WithSymbol("global_fn"), global),
 		asm.Return(),
+	}
+}
+
+// Once the request's slot is in range, a slot that cannot take the program
+// because of what the program is (EINVAL) is the ELF's to fix, and a slot that
+// holds nothing to remove is not found. The kernel's or the endpoint hook's
+// other failures are the daemon's.
+func TestPluginSlotErrorCodes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		got  connect.Code
+		want connect.Code
+	}{
+		{"incompatible program", slotWriteCode(fmt.Errorf("update: %w", unix.EINVAL)), connect.CodeInvalidArgument},
+		{"write out of memory", slotWriteCode(fmt.Errorf("update: %w", unix.ENOMEM)), connect.CodeInternal},
+		{"empty slot", slotRemoveCode(fmt.Errorf("delete: %w", ebpf.ErrKeyNotExist)), connect.CodeNotFound},
+		{"hook failed", slotRemoveCode(errors.New("withdrawal failed")), connect.CodeInternal},
+		{"remove failed", slotRemoveCode(fmt.Errorf("delete: %w", unix.EPERM)), connect.CodeInternal},
+	} {
+		if tc.got != tc.want {
+			t.Errorf("%s: code = %v, want %v", tc.name, tc.got, tc.want)
+		}
+	}
+}
+
+// The kernel's answers behind slotWriteCode and pluginLoadError: a
+// PROG_ARRAY refuses a program of another type than the one it holds with
+// EINVAL, and a shared map declared with another value size fails the link.
+func TestPluginSlotAndLinkErrorsFromTheKernel(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load BPF programs")
+	}
+	progs, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.ProgramArray, KeySize: 4, ValueSize: 4, MaxEntries: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = progs.Close() }()
+	load := func(typ ebpf.ProgramType) *ebpf.Program {
+		p, err := ebpf.NewProgram(&ebpf.ProgramSpec{Type: typ, License: "GPL",
+			Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, 0), asm.Return()}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = p.Close() })
+		return p
+	}
+	if err := progs.Update(uint32(0), uint32(load(ebpf.XDP).FD()), ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	err = progs.Update(uint32(1), uint32(load(ebpf.SocketFilter).FD()), ebpf.UpdateAny)
+	if code := slotWriteCode(err); err == nil || code != connect.CodeInvalidArgument {
+		t.Fatalf("a program of another type in the slot: %v, code %v", err, code)
+	}
+	// The same refusal at load: an XDP frags program that tail-calls through
+	// the array, which holds a program without frags.
+	_, err = ebpf.NewCollectionWithOptions(&ebpf.CollectionSpec{
+		Maps: map[string]*ebpf.MapSpec{"progs": {Type: ebpf.ProgramArray, KeySize: 4, ValueSize: 4, MaxEntries: 2}},
+		Programs: map[string]*ebpf.ProgramSpec{"plugin": {Type: ebpf.XDP, License: "GPL", Flags: unix.BPF_F_XDP_HAS_FRAGS,
+			Instructions: asm.Instructions{
+				asm.LoadMapPtr(asm.R2, 0).WithReference("progs"),
+				asm.Mov.Imm(asm.R3, 0),
+				asm.FnTailCall.Call(),
+				asm.Mov.Imm(asm.R0, 0),
+				asm.Return(),
+			}}},
+	}, ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{"progs": progs}})
+	if code := pluginLoadError(err).Code(); err == nil || code != connect.CodeInvalidArgument {
+		t.Fatalf("a tail call into an array of programs without frags: %v, code %v", err, code)
+	}
+
+	live, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: 8, MaxEntries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = live.Close() }()
+	_, err = ebpf.NewCollectionWithOptions(&ebpf.CollectionSpec{
+		Maps: map[string]*ebpf.MapSpec{"shared_map": {Type: ebpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1}},
+		Programs: map[string]*ebpf.ProgramSpec{
+			"plugin": {Type: ebpf.XDP, License: "GPL", Instructions: storeIntoMapValue("shared_map")},
+		},
+	}, ebpf.CollectionOptions{MapReplacements: map[string]*ebpf.Map{"shared_map": live}})
+	if code := pluginLoadError(err).Code(); err == nil || code != connect.CodeInvalidArgument {
+		t.Fatalf("a shared map of another value size: %v, code %v", err, code)
 	}
 }

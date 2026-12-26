@@ -37,9 +37,16 @@ graph LR
 One bridge domain (bd 100) stretched over SRv6. All three PEs are in provider AS
 65100 and peer iBGP in a full mesh over their loopbacks
 (`2001:db8:ff::1` / `::2` / `::3`) carrying the EVPN family. `ce-mh` reaches both
-`pe1` and `pe2` through a shared Linux bridge with a pinned MAC, so the same
-customer MAC is learned on the one Ethernet Segment ES-1
-(`00:00:00:00:00:00:00:00:00:01`). `core` is a plain IPv6 router that forwards by
+`pe1` and `pe2` through a bond of its two links (a LAG) with a pinned MAC, so
+the same customer MAC is learned on the one Ethernet Segment ES-1
+(`00:00:00:00:00:00:00:00:00:01`). An All-Active segment needs a LAG
+(RFC 7432 Section 8.5). A CE that bridged its two links instead would send the
+BUM one PE delivers (the DF, or either PE before the election) back out on the
+other link, and the other PE would take the remote hosts' MACs as moved onto
+the segment; a bridged network without a LAG belongs on a Single-Active
+segment. The bond is balance-rr, which spreads the frames of a flow over both
+links rather than hashing them to one as the RFC's CE does; no step depends on
+it. `core` is a plain IPv6 router that forwards by
 the outer header.
 
 ## What it proves
@@ -59,7 +66,11 @@ the outer header.
    `pe2`'s End.DT2M reaches the dual-homed `ce-mh` **exactly once**: the DF
    (`pe1`) forwards while the non-DF (`pe2`) drops at `es_rx_verdict`, and
    split-horizon prevents either PE re-flooding the other's BUM back to the
-   shared CE. `ce-remote` therefore sees no duplicate (`DUP!`) replies.
+   shared CE. `test.sh` sends three broadcast ARP probes (`arping -b`, checked
+   by `check_bum_arp.py` for one expected reply each) and then pings:
+   `ce-remote` sees no duplicate (`DUP!`) replies, and
+   both `pe1` and `pe2` keep the RT2's entry for `ce-remote`'s MAC: no frame of
+   it comes back from the CE onto the segment.
    Before the probes the test waits until every PE's flood list holds the
    other two PEs' End.DT2M SIDs: DF election needs only the `pe1`–`pe2`
    session, and until `pe3` has `pe1`'s RT3 it floods BUM to the non-DF alone.
@@ -74,6 +85,11 @@ the outer header.
    `pe3`'s group to `pe1` in one BGP update — no per-MAC withdraws — while
    unicast keeps flowing; re-advertising heals the group back to two members
    (RFC 7432 §8.2).
+7. **RT2 withdrawal with RT3/RT4 intact.** Withdrawing both `pe1` and `pe2`
+   RT2s for `ce-mh` removes `ce-mh`'s MAC from `pe3`'s `fdb_map` while flood
+   peers (RT3), DF election (RT4) and the two-member ES group (RT1) remain,
+   and broadcast ARP stays single-delivery without looping; re-advertising both
+   RT2s restores the MAC and ICMP delivery.
 
 ## Scope
 
@@ -97,8 +113,11 @@ make test    SCENARIO=evpn-multihoming
 make destroy SCENARIO=evpn-multihoming
 ```
 
-Needs Docker, containerlab, and sudo. The `vrf` kernel module is not required
-(this is an L2VPN; no customer VRF).
+Needs Docker, containerlab, sudo and the `bonding` kernel module for `ce-mh`,
+which `make deploy` loads with `max_bonds=0` (loaded on demand from the
+container, it would add a `bond0` to the host). Load it without a `mode`
+option: the test checks that the bond is balance-rr. The `vrf` kernel module is not required (this is an
+L2VPN; no customer VRF).
 
 ## How it is wired
 
@@ -106,8 +125,8 @@ The multi-homed PEs (`pe1` / `pe2`, see `pe*/start.sh` and `pe*/vinbero.yml`):
 
 - bridge the ES-facing customer port (`eth2`) into bd 100 and register the
   Ethernet Segment with `vbctl es create --esi <ESI> --local-attached
-  --mode ALL_ACTIVE`, then tag the `hl2` headend with the same ESI for TX/RX
-  split-horizon;
+  --local-pe <encap source> --mode ALL_ACTIVE`, then tag the `hl2` headend
+  with the same ESI for TX/RX split-horizon;
 - register `END_DT2` (unicast decap) and `END_DT2M` (BUM flood decap) SIDs that
   deliver a core-bound frame into `br100`;
 - advertise the customer MAC (`advertise-evpn-mac`, End.DT2U SID), the flood
@@ -122,8 +141,9 @@ The multi-homed PEs (`pe1` / `pe2`, see `pe*/start.sh` and `pe*/vinbero.yml`):
 
 `pe3` is single-homed: it attaches `ce-remote` normally with no ESI and no RT4,
 learns `ce-mh` via RT2, and floods toward both `pe1`/`pe2`'s End.DT2M. From the
-received A-D pairs it synthesizes an ES-wide bd_peer (peer index ≥ 8, outside
-the flood range) backed by an EVPN ECMP group (group id ≥ 0x80000000) and
+received A-D pairs it synthesizes an ES-wide bd_peer (peer index 32–63,
+between the flood slots 0–31 and the unicast peers 64 and up) backed by an
+EVPN ECMP group (group id ≥ 0x80000000) and
 repoints `ce-mh`'s FDB entry at it — that group is what `vbctl headend-group
 list` shows and the aliasing/mass-withdraw assertions read.
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"os"
 	"reflect"
@@ -406,8 +407,8 @@ func TestUnrestoredForwardingCannotBeForgottenOrDelegated(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Forget("compose"); err == nil {
-		t.Fatal("forgot owned forwarding inventory")
+	if err := m.Forget("compose"); !errors.Is(err, ErrPluginInUse) {
+		t.Fatalf("forgot owned forwarding inventory: %v", err)
 	}
 	policy, err := parseInputPolicy(compositionPolicy(), nil)
 	if err != nil {

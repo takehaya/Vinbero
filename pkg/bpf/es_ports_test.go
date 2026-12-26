@@ -2,11 +2,17 @@ package bpf
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
 	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func TestPlanBdLocalEsi(t *testing.T) {
@@ -113,6 +119,108 @@ func TestDeriveBdLocalEsiFollowsACs(t *testing.T) {
 	}
 }
 
+// A BD whose ACs are on different segments and that gets no port table is
+// warned about once, with the advice that gives it one: every AC of the BD
+// on the same VLAN ID. Two ACs of one port and ACs of separate ports with
+// different VLAN IDs are the same case. A BD with a table, or with all of
+// its ACs on one segment, gets no warning; a BD that got a table is warned
+// about again when it loses it. CheckBdLocalEsi warns at start about every
+// such BD in the maps not warned about yet, including ACs written past the
+// derivation (left pinned by a version that saved no circuits), and writes
+// no map.
+func TestBdLocalEsiOverflowWarning(t *testing.T) {
+	h := newXDPTestHelper(t)
+	core, logs := observer.New(zap.WarnLevel)
+	h.mapOps.sidLogger = zap.New(core)
+	es1, es2 := [ESILen]byte{0, 0xe1, 1}, [ESILen]byte{0, 0xe2, 2}
+	var plain [ESILen]byte
+	entry := func(bd uint16) *HeadendEntry {
+		return &HeadendEntry{Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: 1, BdId: bd}
+	}
+	const warning = "bridge domain mixes ports of an Ethernet Segment"
+	warned := func() []string {
+		t.Helper()
+		var bds []string
+		for _, e := range logs.TakeAll() {
+			if !strings.Contains(e.Message, warning) {
+				t.Fatalf("other warning: %s", e.Message)
+			}
+			if !strings.Contains(e.Message, "give every AC of the bridge domain the same VLAN ID") {
+				t.Errorf("warning without the advice of one VLAN ID: %s", e.Message)
+			}
+			f := e.ContextMap()
+			if r, _ := f["reason"].(string); r == "" || f["esi"] != FormatESI(es1) {
+				t.Errorf("fields %v, want the reason and ESI %s", f, FormatESI(es1))
+			}
+			bds = append(bds, fmt.Sprint(f["bd_id"]))
+		}
+		return bds
+	}
+
+	must(t, "ES-1 on eth11", h.mapOps.CreateHeadendL2(11, 100, entry(100), es1))
+	must(t, "ES-2 on eth12", h.mapOps.CreateHeadendL2(12, 100, entry(100), es2))
+	if got := warned(); len(got) != 0 {
+		t.Fatalf("one VLAN ID on ports of their own: warned for BDs %v", got)
+	}
+	must(t, "plain on eth16 VLAN 200", h.mapOps.CreateHeadendL2(16, 200, entry(100), plain))
+	if got := warned(); !slices.Equal(got, []string{"100"}) {
+		t.Fatalf("a BD with a table, joined by another VLAN ID: warned for BDs %v, want 100", got)
+	}
+	must(t, "ES-1 on eth11 VLAN 200", h.mapOps.CreateHeadendL2(11, 200, entry(200), es1))
+	must(t, "ES-1 on eth11 VLAN 300", h.mapOps.CreateHeadendL2(11, 300, entry(200), es1))
+	if got := warned(); len(got) != 0 {
+		t.Fatalf("one segment on one port: warned for BDs %v", got)
+	}
+	must(t, "ES-2 on eth11 VLAN 300", h.mapOps.CreateHeadendL2(11, 300, entry(200), es2))
+	if got := warned(); !slices.Equal(got, []string{"200"}) {
+		t.Fatalf("two segments on one port: warned for BDs %v, want 200", got)
+	}
+	must(t, "plain on eth12 VLAN 400", h.mapOps.CreateHeadendL2(12, 400, entry(200), plain))
+	if got := warned(); len(got) != 0 {
+		t.Fatalf("a third AC: warned again for BDs %v", got)
+	}
+	must(t, "eth11 VLAN 300 leaves", h.mapOps.DeleteHeadendL2(11, 300))
+	must(t, "eth12 VLAN 400 leaves", h.mapOps.DeleteHeadendL2(12, 400))
+	must(t, "ES-2 on eth11 VLAN 300 again", h.mapOps.CreateHeadendL2(11, 300, entry(200), es2))
+	if got := warned(); !slices.Equal(got, []string{"200"}) {
+		t.Fatalf("one segment, then two again: warned for BDs %v, want 200", got)
+	}
+	must(t, "ES-1 on eth13 VLAN 100", h.mapOps.CreateHeadendL2(13, 100, entry(300), es1))
+	must(t, "plain on eth14 VLAN 200", h.mapOps.CreateHeadendL2(14, 200, entry(300), plain))
+	if got := warned(); !slices.Equal(got, []string{"300"}) {
+		t.Fatalf("ports of their own with different VLAN IDs: warned for BDs %v, want 300", got)
+	}
+
+	// Past the derivation: BD 400 has no bd_local_esi entry.
+	for _, ac := range []bdAC{{HeadendL2Key{Ifindex: 15, VlanId: 100}, es1}, {HeadendL2Key{Ifindex: 15, VlanId: 200}, plain}} {
+		must(t, "put headend_l2", h.objs.HeadendL2Map.Put(&ac.key, entry(400)))
+		if ac.esi != plain {
+			must(t, "put headend_l2 ESI", h.objs.HeadendL2ExtMap.Put(&ac.key, &BpfHeadendL2ExtVal{Esi: ac.esi}))
+		}
+	}
+	must(t, "CheckBdLocalEsi", h.mapOps.CheckBdLocalEsi())
+	if got := warned(); !slices.Equal(got, []string{"400"}) {
+		t.Fatalf("at start: warned for BDs %v, want 400 only", got)
+	}
+	// A BD with a table and one on a single segment stay silent at start.
+	must(t, "ES-1 on eth17", h.mapOps.CreateHeadendL2(17, 100, entry(500), es1))
+	must(t, "ES-2 on eth18", h.mapOps.CreateHeadendL2(18, 100, entry(500), es2))
+	must(t, "ES-1 on eth19 VLAN 100", h.mapOps.CreateHeadendL2(19, 100, entry(600), es1))
+	must(t, "ES-1 on eth19 VLAN 200", h.mapOps.CreateHeadendL2(19, 200, entry(600), es1))
+	if got := warned(); len(got) != 0 {
+		t.Fatalf("a BD with a table and one on one segment: warned for BDs %v", got)
+	}
+	h.mapOps.bdLocalEsiWarned = nil // a start after a restart of the daemon
+	must(t, "CheckBdLocalEsi", h.mapOps.CheckBdLocalEsi())
+	if got := warned(); !slices.Equal(got, []string{"100", "200", "300", "400"}) {
+		t.Fatalf("at a fresh start: warned for BDs %v, want 100, 200, 300 and 400", got)
+	}
+	var v BpfBdLocalEsiVal
+	if err := h.objs.BdLocalEsiMap.Lookup(uint32(400), &v); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Fatalf("CheckBdLocalEsi wrote bd_local_esi of BD 400: %+v, %v", v, err)
+	}
+}
+
 // esPortCase is a BD (100) with an End.DT2M SID whose ports are the ACs
 // below on devices 11.., and ES-1 locally attached with this PE at
 // esLocal.
@@ -165,7 +273,8 @@ func (c *esPortCase) frame(t *testing.T, noSRH bool) []byte {
 }
 
 // run runs the frame and returns the action and the hand-over metadata
-// (nil without one).
+// (nil without one: no metadata, or the 4 zero bytes vinbero_main writes on
+// entry).
 func (c *esPortCase) run(t *testing.T, pkt []byte) (uint32, []byte) {
 	t.Helper()
 	out := &xdpMdCtx{}
@@ -176,7 +285,7 @@ func (c *esPortCase) run(t *testing.T, pkt []byte) (uint32, []byte) {
 	}
 	ret, err := c.h.objs.VinberoMain.Run(&opts)
 	must(t, "run", err)
-	if out.Data == 0 {
+	if out.Data == 0 || out.Data == ownPassMetaLen {
 		return ret, nil
 	}
 	return ret, opts.DataOut[:out.Data]

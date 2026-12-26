@@ -84,7 +84,7 @@ run ip netns exec "$ns_router2" ip -6 route del local fc00:2::2 2>/dev/null || t
 run ip netns exec "$ns_router2" ip -6 route add local fc00:2::1/128 encap seg6local action End dev lo
 run ip netns exec "$ns_router2" ip -6 route add local fc00:2::2/128 encap seg6local action End dev lo
 
-# === Router1: Linux native End.DX2 for return path baseline ===
+# === Router1: Linux native End.DX2 for the return path (Vinbero does not replace it) ===
 run ip netns exec "$ns_router1" ip -6 route del local fc00:1::1 2>/dev/null || true
 run ip netns exec "$ns_router1" ip -6 route add local fc00:1::2/128 encap seg6local action End.DX2 oif "$veth_rt1_h1" dev lo
 

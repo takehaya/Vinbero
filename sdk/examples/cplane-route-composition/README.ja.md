@@ -68,6 +68,15 @@ ST2 の出力は `192.0.2.0/24` の endpoint に限り、`0/0` ですべての T
 このコマンドは、`10.0.0.0/24` の downlink trigger prefix と、`192.0.2.0/24` の uplink endpoint gate について headend の key を許可します。
 これらの scope は意図して選んでください。
 委譲は選んだ built-in の処理を plugin に渡し、builder が出力にできない経路もそこに含まれます。
+
+downlink は、operator の設定の `"downlink_vrf"` がほかの VRF を指定しない限り global VRF に入ります。
+data plane は packet をそれが届いた AC の VRF で引くので、downlink が encap するのは、その VRF の AC に届く packet だけです。
+built-in の MUP applier は ST1 の downlink を経路を import する VRF に置き、host は plugin の uplink を `mup_vrf` の MUP instance に置きますが、downlink は動かしません。
+`mup_vrf` に VRF を指定した policy では、その VRF は登録の `--vrf` ですでに付与されている必要があり、`"downlink_vrf"` にも同じ名前を指定してください。
+指定しないと、downlink は global VRF に書かれてその VRF の AC の packet に一致しません。また、異なる VRF を委譲する context を持つ 2 つの登録が同じ UE prefix を受けると衝突し、host は 2 つ目の composition を拒否します。
+`"global"` も global VRF を指し、空の文字列は拒否します。
+書き込み用のビルドは、登録が付与していない VRF を拒否します。host はその VRF の downlink をすべて拒否するからです。VRF が存在しない間は、host が composition 全体を拒否します。
+VRF を指定するには、headend VRF の feature を通知する host が必要です。SDK は、通知しない host には composition を送りません。
 input policy を変えるには、登録解除してクリーンアップを終えてから登録し直す必要があります。
 観測に戻すには、書き込む instance を登録解除し、上の観測用のコマンドで登録します。
 
@@ -154,7 +163,7 @@ native の実装を追加したり upgrade したりするには、daemon の再
 両方のビルドをリポジトリの root で確認するには、次を実行します。
 
 ```sh
-make cplane-route-composition cplane-route-composition-observer
+make cplane-parity-wasm
 VINBERO_CPLANE_PARITY=1 go test ./pkg/cplane/native
 ```
 

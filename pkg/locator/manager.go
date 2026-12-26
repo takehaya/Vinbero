@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"slices"
 	"sync"
+
+	"go.uber.org/zap"
 )
 
 // ErrLocatorExists is returned by Manager.Add when a locator name is
@@ -34,6 +36,10 @@ var ErrLocatorInUse = errors.New("locator: still referenced by SID bindings")
 type managerEntry struct {
 	loc   *Locator
 	alloc FunctionAllocator
+	// warnedGIB is set once a function below the LIB band of a NEXT-C-SID
+	// locator was logged (noteFunctionLocked), so the warning comes once
+	// per locator and not once per SID.
+	warnedGIB bool
 }
 
 // Manager owns the runtime state of the locator subsystem: registered
@@ -53,6 +59,7 @@ type Manager struct {
 	// removes that.
 	checking  map[netip.Addr]uint64
 	nextCheck uint64
+	logger    *zap.Logger
 }
 
 // NewManager returns a manager backed by an in-memory binding table.
@@ -63,7 +70,20 @@ func NewManager() *Manager {
 		reservations: make(map[string]SIDReservation),
 		reservedSIDs: make(map[netip.Addr]string),
 		checking:     make(map[netip.Addr]uint64),
+		logger:       zap.NewNop(),
 	}
+}
+
+// SetLogger sets where the manager warns about a NEXT-C-SID function that can
+// shadow a node C-SID (warnBlockOverlapsLocked, noteFunctionLocked). Call it
+// before the first Add.
+func (m *Manager) SetLogger(lg *zap.Logger) {
+	if lg == nil {
+		lg = zap.NewNop()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.logger = lg
 }
 
 // Add registers a new locator. Returns ErrLocatorExists when the name is
@@ -105,7 +125,68 @@ func (m *Manager) Add(loc *Locator) error {
 		}
 	}
 	m.entries[loc.Name] = e
+	m.warnBlockOverlapsLocked(e)
+	for _, r := range m.reservations {
+		if r.Locator.Name == loc.Name {
+			m.noteFunctionLocked(e, r.Function)
+		}
+	}
 	return nil
+}
+
+// warnBlockOverlapsLocked warns when the automatic range of a NEXT-C-SID
+// locator holds the node C-SID of a locator of the same block, e's own
+// included, or e's node C-SID lies in the range of another one. The node
+// C-SIDs of one domain are numbered alike, so a function handed out there
+// can equal the node C-SID of another node and take the traffic sent
+// through this node to it (see DefaultFunctionAutoRange). It warns and does
+// not refuse: a range written for an earlier version keeps working. The walk
+// is over the registered locators, which the config and the API declare one
+// by one.
+func (m *Manager) warnBlockOverlapsLocked(e *managerEntry) {
+	if _, ok := e.loc.NodeCSID(); !ok {
+		return
+	}
+	for _, o := range m.entries {
+		if !e.loc.sameBlock(o.loc) {
+			continue
+		}
+		m.warnNodeInRangeLocked(o.loc, e.loc)
+		if o != e {
+			m.warnNodeInRangeLocked(e.loc, o.loc)
+		}
+	}
+}
+
+// warnNodeInRangeLocked warns when node's node C-SID lies in the automatic
+// range of rng.
+func (m *Manager) warnNodeInRangeLocked(node, rng *Locator) {
+	csid, ok := node.NodeCSID()
+	if !ok || csid < rng.FunctionAutoStart || csid > rng.FunctionAutoEnd {
+		return
+	}
+	lo, hi := DefaultFunctionAutoRange(rng.Behavior, rng.FunctionLen)
+	m.logger.Warn("a node C-SID of this block lies in the automatic function range of a uSID locator; a function handed out there can equal the node C-SID of another node and take the traffic sent through this node to it. Keep the range in the LIB, above the node C-SIDs of the domain",
+		zap.String("locator", rng.Name),
+		zap.String("function_auto_range", fmt.Sprintf("%#x-%#x", rng.FunctionAutoStart, rng.FunctionAutoEnd)),
+		zap.String("node_locator", node.Name), zap.String("node_csid", fmt.Sprintf("%#x", csid)),
+		zap.String("default_range", fmt.Sprintf("%#x-%#x", lo, hi)))
+}
+
+// noteFunctionLocked warns, once per locator, when function of a NEXT-C-SID
+// locator lies below the LIB band, where it can equal the node C-SID of
+// another node of the block. Such a function is kept: it is one an earlier
+// version handed out, one a record names, or one pinned by hand. It is called
+// where a function is kept, not where a candidate is tried (allocate and
+// keep in usable.go), so a function given back at once spends no warning.
+func (m *Manager) noteFunctionLocked(e *managerEntry, function uint32) {
+	if e.warnedGIB || !e.loc.GIBFunction(function) {
+		return
+	}
+	e.warnedGIB = true
+	m.logger.Warn("a uSID locator has a function in use below the LIB band; it can equal the node C-SID of another node of the block and take the traffic sent through this node to it. It is kept; this warning comes once per locator",
+		zap.String("locator", e.loc.Name), zap.String("function", fmt.Sprintf("%#x", function)),
+		zap.String("function_auto_range", fmt.Sprintf("%#x-%#x", e.loc.FunctionAutoStart, e.loc.FunctionAutoEnd)))
 }
 
 // Delete removes a locator. With force=false the call fails if any
@@ -226,8 +307,11 @@ func (m *Manager) Occupy(name string, function uint32) error {
 	if !ok {
 		return fmt.Errorf("%w: %q", ErrLocatorNotFound, name)
 	}
-	_, err := e.alloc.Allocate(&function)
-	return err
+	if _, err := e.alloc.Allocate(&function); err != nil {
+		return err
+	}
+	m.noteFunctionLocked(e, function)
+	return nil
 }
 
 // ReleaseOccupied frees a function previously taken with Occupy in name, as
@@ -270,7 +354,11 @@ func (m *Manager) List() []Locator {
 func (m *Manager) AllocateSID(locatorName string, requested *uint32) (netip.Addr, Binding, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.allocateSIDLocked(locatorName, requested)
+	sid, b, err := m.allocateSIDLocked(locatorName, requested)
+	if err == nil {
+		m.noteFunctionLocked(m.entries[locatorName], b.Function)
+	}
+	return sid, b, err
 }
 
 func (m *Manager) allocateSIDLocked(locatorName string, requested *uint32) (netip.Addr, Binding, error) {
@@ -308,6 +396,12 @@ func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, re
 // them, and released when the call returns so they remain available once the
 // other locator frees that address.
 func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string) (netip.Addr, Binding, error) {
+	if e.loc.FunctionAutoStart == 0 && e.loc.FunctionAutoEnd == 0 {
+		// 0 and 0 mean no automatic allocation. The allocator would still
+		// hand out function 0 of a locator that does not reserve it.
+		return netip.Addr{}, Binding{}, fmt.Errorf("%w: locator %q has no automatic range (function_auto_start and function_auto_end are 0); name the function, or set both function_auto_start and function_auto_end (a bound left out reads as 16 or 65534)",
+			ErrPoolExhausted, locatorName)
+	}
 	var skipped []uint32
 	defer func() {
 		for _, fn := range skipped {
@@ -316,6 +410,10 @@ func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string) (netip
 	}()
 	for {
 		fn, err := e.alloc.Allocate(nil)
+		if errors.Is(err, ErrPoolExhausted) {
+			return netip.Addr{}, Binding{}, fmt.Errorf("%w: locator %q has no free function in its automatic range %#x-%#x; widen it by setting both function_auto_start and function_auto_end (a bound left out reads as 16 or 65534) in bgp.locators[], or both --function-auto-start and --function-auto-end of vinbero locator create",
+				err, locatorName, e.loc.FunctionAutoStart, e.loc.FunctionAutoEnd)
+		}
 		if err != nil {
 			return netip.Addr{}, Binding{}, err
 		}

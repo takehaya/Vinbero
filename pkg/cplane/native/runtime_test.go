@@ -292,3 +292,81 @@ func TestHostStatusOwnershipAndLogLimits(t *testing.T) {
 	}
 }
 func fmtWrappedDenied() error { return errors.Join(errors.New("wrapped"), deniedError{}) }
+
+// pausingRecorder is a recorder whose commit first waits for wait, pausing
+// the call budget when pauses is set, as the manager does while another
+// plugin's reconcile holds the lock it needs.
+type pausingRecorder struct {
+	recorder
+	wait   time.Duration
+	pauses bool
+}
+
+func (p *pausingRecorder) ApplyCommitPausing(gen uint64, pause func() func() bool) error {
+	resume := func() bool { return true }
+	if p.pauses {
+		resume = pause()
+	}
+	time.Sleep(p.wait)
+	if !resume() {
+		return errors.New("the budget ended during the wait")
+	}
+	return p.ApplyCommit(gen)
+}
+
+// The time a commit waits for others is not the controller's: the call
+// returns normally. A commit whose time counts still ends the call at its
+// deadline.
+func TestCommitWaitIsLeftOutOfTheCallDeadline(t *testing.T) {
+	for _, pauses := range []bool{true, false} {
+		r := &pausingRecorder{wait: 300 * time.Millisecond, pauses: pauses}
+		i := &Instance{host: &host{ops: r, logger: zap.NewNop(), limit: 1 << 20}, limit: 1 << 20, timeout: 100 * time.Millisecond}
+		err := i.call(context.Background(), func() error {
+			if status := i.host.Commit(1); status != cplane.StatusOK {
+				return errors.New("commit refused")
+			}
+			return nil
+		})
+		if r.commits != 1 {
+			t.Fatalf("pauses=%v: %d commits, want one", pauses, r.commits)
+		}
+		if pauses && err != nil {
+			t.Fatalf("a call whose commit waited for others failed: %v", err)
+		}
+		if !pauses && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a call whose commit took its time returned %v, want its deadline", err)
+		}
+	}
+}
+
+// A controller that fails to finish its configure, by a panic or by overrunning
+// the call deadline, is the daemon's failure, not a config it refused, so the
+// error is not an admission refusal. A config it refuses still is.
+func TestInstantiateConfigureFailureIsNotAnAdmission(t *testing.T) {
+	const id = "test-configure"
+	extensions[id] = extension{build: func(config []byte, _ cplane.Grants, _ *cplane.Client, _ func(cplane.LogLevel, string)) (controller, error) {
+		switch string(config) {
+		case "panic":
+			panic("configure bug")
+		case "slow":
+			time.Sleep(50 * time.Millisecond)
+			return nil, nil
+		}
+		return nil, errors.New("config refused")
+	}}
+	t.Cleanup(func() { delete(extensions, id) })
+	for _, tc := range []struct {
+		config    string
+		admission bool
+	}{{"panic", false}, {"slow", false}, {"refused", true}} {
+		t.Run(tc.config, func(t *testing.T) {
+			_, err := Instantiate(context.Background(), Config{Config: wasm.Config{
+				Name: "p", ConfigBlob: []byte(tc.config), Ops: &recorder{},
+				Limits: wasm.Limits{CallTimeout: 10 * time.Millisecond},
+			}, Implementation: id, Version: ImplementationVersion})
+			if err == nil || errors.Is(err, wasm.ErrAdmission) != tc.admission {
+				t.Fatalf("instantiate = %v, want an admission refusal %v", err, tc.admission)
+			}
+		})
+	}
+}

@@ -87,3 +87,29 @@ func TestDevices_OldStateFile(t *testing.T) {
 		t.Errorf("empty devices were written: %s", data)
 	}
 }
+
+// RenameDevicesLater renames records all at once: two that swap names keep
+// their modes, and a record already under a new name whose own interface is
+// not renamed goes (its interface no longer has the name), so the state holds
+// one record per name.
+func TestRenameDevicesLater(t *testing.T) {
+	m := newTestManager(t)
+	for _, d := range []ManagedDevice{{"eth1", "driver"}, {"eth2", "generic"}, {"veth1", "driver"}, {"cust1", "generic"}} {
+		if err := m.AddDevice(d.Name, d.Mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.RenameDevicesLater(map[string]string{"eth1": "eth2", "eth2": "eth1", "veth1": "cust1"})(); err != nil {
+		t.Fatal(err)
+	}
+	m2, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := m2.ListDevices()
+	slices.SortFunc(got, func(a, b ManagedDevice) int { return strings.Compare(a.Name, b.Name) })
+	want := []ManagedDevice{{"cust1", "driver"}, {"eth1", "generic"}, {"eth2", "driver"}}
+	if !slices.Equal(got, want) {
+		t.Errorf("devices on disk = %v, want %v", got, want)
+	}
+}

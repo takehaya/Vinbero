@@ -49,6 +49,44 @@ func TestDaemonWatchersStartTheAuxRelease(t *testing.T) {
 	}
 }
 
+// startDaemonWatchers ties the VRF manager to the device side: runtime ACs
+// follow a followed device rename, and an AC on a renamed interface keeps
+// its port only while vinberod's XDP is on it.
+func TestDaemonWatchersTieTheACsToTheDevices(t *testing.T) {
+	body, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, watchers, ok := strings.Cut(string(body), "\nfunc startDaemonWatchers(")
+	if !ok {
+		t.Fatal("startDaemonWatchers not found in main.go")
+	}
+	watchers, _, _ = strings.Cut(watchers, "\n}\n")
+	for _, call := range []string{"vin.SetACRenamer(vrfBgpMgr.VRF().RenameRuntimeACsLater)", "vrfBgpMgr.VRF().SetPortCheck(vin.HoldsPort)"} {
+		if !strings.Contains(watchers, "\n\t"+call+"\n") {
+			t.Errorf("startDaemonWatchers does not call %s", call)
+		}
+	}
+}
+
+// The daemon keeps the closed VRF tables' unreachable defaults: without the
+// check a route flushed by hand would leave the table open until the next
+// start.
+func TestDaemonWatchersKeepTheUnreachableDefaults(t *testing.T) {
+	body, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, watchers, ok := strings.Cut(string(body), "\nfunc startDaemonWatchers(")
+	if !ok {
+		t.Fatal("startDaemonWatchers not found in main.go")
+	}
+	watchers, _, _ = strings.Cut(watchers, "\n}\n")
+	if !strings.Contains(watchers, "\n\tvin.StartUnreachableDefaultKeeper(ctx)\n") {
+		t.Error("startDaemonWatchers does not call vin.StartUnreachableDefaultKeeper(ctx)")
+	}
+}
+
 // startBGPRuntime starts the kernel main-table route watch unconditionally
 // (so ipv6_unicast peers added or updated dynamically via BgpPeerService are
 // covered too), registered after CleanupFIB and before routeDemux.Stop so

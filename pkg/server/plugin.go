@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -248,9 +249,9 @@ func validatePluginRegisterRequest(msg *v1.PluginRegisterRequest) error {
 // loader would write those of a PROG_ARRAY into the live map.
 // ValidatePluginCollection refuses such an ELF before it gets here.
 func adoptLiveMapShape(ms *ebpf.MapSpec, m *ebpf.Map) {
-	if info, err := m.Info(); err == nil {
-		ms.MaxEntries = info.MaxEntries
-	}
+	// The capacity the link compares with, read without a syscall that
+	// could fail and leave the ELF's capacity to be refused as its fault.
+	ms.MaxEntries = m.MaxEntries()
 	if ms.Type != ebpf.DevMap && ms.Type != ebpf.DevMapHash {
 		ms.Flags = m.Flags()
 	}
@@ -278,7 +279,10 @@ func (s *PluginServer) buildPluginMapReplacements(
 			usedRW = append(usedRW, name)
 			continue
 		}
-		ownedMaps = append(ownedMaps, name)
+		// The name is the ELF's BTF name, which nothing checks; one that
+		// is not UTF-8 would make every PluginList response that lists the
+		// plugin unencodable.
+		ownedMaps = append(ownedMaps, strings.ToValidUTF8(name, "\uFFFD"))
 	}
 	sort.Strings(usedRO)
 	sort.Strings(usedRW)
@@ -298,11 +302,12 @@ func (s *PluginServer) buildPluginMapReplacements(
 // kernel refuses the plugin's program, the fault is in the submitted ELF, as
 // with a refusal by ValidatePluginCollection, so the code is invalid_argument.
 // In warn mode this is how a write to a read-only map, which the validator
-// let through, comes back. Other failures, such as missing privileges or
-// memory, stay internal.
+// let through, comes back. So is a shared map the ELF declares with another
+// type, key or value size than the daemon's map it is linked to. Other
+// failures, such as missing privileges or memory, stay internal.
 func pluginLoadError(err error) *connect.Error {
 	code := connect.CodeInternal
-	if isVerifierRefusal(err) {
+	if isVerifierRefusal(err) || errors.Is(err, ebpf.ErrMapIncompatible) {
 		code = connect.CodeInvalidArgument
 	}
 	return connect.NewError(code, fmt.Errorf("failed to load BPF program: %w", err))
@@ -313,11 +318,16 @@ func pluginLoadError(err error) *connect.Error {
 // deep), or any other errno with a log that says why, such as EINVAL for an
 // unknown helper, EACCES for a forbidden access or EBUSY for a second arena.
 // An EINVAL without a reason is not enough: the kernel also returns it when
-// allocating the program fails. When the log shows a bad CO-RE relocation or
-// an unknown kfunc, cilium/ebpf puts its own error in place of the errno,
-// which counts too. Errnos about the loader's memory, fds, log buffer,
-// signals or privileges never count: their log is a partial trace, or the
-// type dump of BTF that loaded, not a reason.
+// allocating the program fails. An EINVAL whose log holds the verifier's
+// closing statistics and no reason is: the kernel refused the program in a
+// check that prints nothing. After a passing verification that is
+// bpf_check_tail_call, for a program that cannot share a PROG_ARRAY, DEVMAP
+// or CPUMAP it uses with the programs that map holds (another type or XDP
+// flavor), the load-time twin of the refusal slotWriteCode reports. When the
+// log shows a bad CO-RE relocation or an unknown kfunc, cilium/ebpf puts its
+// own error in place of the errno, which counts too. Errnos about the
+// loader's memory, fds, log buffer, signals or privileges never count: their
+// log is a partial trace, or the type dump of BTF that loaded, not a reason.
 func isVerifierRefusal(err error) bool {
 	var ve *ebpf.VerifierError
 	if !errors.As(err, &ve) || ve.Cause == nil {
@@ -330,11 +340,24 @@ func isVerifierRefusal(err error) bool {
 	switch errno {
 	case unix.E2BIG:
 		return true
+	case unix.EINVAL:
+		if verifierRan(ve.Log) {
+			return true
+		}
 	case unix.ENOMEM, unix.EMFILE, unix.ENFILE, unix.EBADF, unix.ENOSPC,
 		unix.EAGAIN, unix.EINTR, unix.EPERM, unix.EFAULT:
 		return false
 	}
 	return verifierExplained(ve.Log)
+}
+
+// verifierRan reports whether the log holds the line that counts the
+// instructions processed, which the verifier prints at its end whether or not
+// the program passed.
+func verifierRan(log []string) bool {
+	return slices.ContainsFunc(log, func(line string) bool {
+		return strings.HasPrefix(strings.TrimSpace(line), "processed ")
+	})
 }
 
 // verifierExplained reports whether a verifier log says why the program was
@@ -486,8 +509,10 @@ func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionS
 		}
 	}
 
+	// A constant that does not fit is a variable the ELF declares with
+	// another size or type than the daemon's constant of that name.
 	if err := setConstants(spec, s.bpfConstants); err != nil {
-		return nil, connect.NewError(connect.CodeInternal, err)
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	return spec, nil
 }
@@ -544,7 +569,7 @@ func (s *PluginServer) load(msg *v1.PluginRegisterRequest, spec *ebpf.Collection
 
 	s.slotWritten = true
 	if err := s.mapOps.RegisterPlugin(msg.MapType, msg.Index, prog.FD()); err != nil {
-		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to register plugin: %w", err))
+		return connect.NewError(slotWriteCode(err), fmt.Errorf("failed to register plugin: %w", err))
 	}
 
 	// Capture the plugin's aux struct type, if it declared one via
@@ -572,6 +597,30 @@ func (s *PluginServer) load(msg *v1.PluginRegisterRequest, spec *ebpf.Collection
 	s.mu.Unlock()
 
 	return nil
+}
+
+// slotWriteCode is the code of a failure to put a loaded program into its
+// PROG_ARRAY slot, whose range the request was checked against. The kernel
+// answers EINVAL for a program the array cannot hold next to the programs it
+// already tail-calls (another type, or another XDP flavor such as frags),
+// which the submitted ELF has to fix. Anything else is the daemon's.
+func slotWriteCode(err error) connect.Code {
+	if errors.Is(err, unix.EINVAL) {
+		return connect.CodeInvalidArgument
+	}
+	return connect.CodeInternal
+}
+
+// slotRemoveCode is the code of a failure to empty a PROG_ARRAY slot whose
+// range the request was checked against: not_found for a slot that held no
+// program (its record is dropped all the same), internal for the kernel or
+// the endpoint hook failing, for example to withdraw the routes of the slot's
+// SIDs.
+func slotRemoveCode(err error) connect.Code {
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return connect.CodeNotFound
+	}
+	return connect.CodeInternal
 }
 
 func (s *PluginServer) PluginUnregister(
@@ -608,7 +657,7 @@ func (s *PluginServer) PluginUnregister(
 					zap.String("map_type", msg.MapType), zap.Uint32("slot", msg.Index), zap.Error(perr))
 			}
 		}
-		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to unregister plugin: %w", err))
+		return nil, connect.NewError(slotRemoveCode(err), fmt.Errorf("failed to unregister plugin: %w", err))
 	}
 
 	s.mu.Lock()

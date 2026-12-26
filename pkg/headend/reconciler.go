@@ -157,6 +157,14 @@ func (r *Reconciler) OwnedEntries(owner bpf.OwnerTag, af Family) ([]Desired, err
 	return OwnedEntries(r.maps, owner, af)
 }
 
+// EntriesByOwner lists what every owner holds in a family (see the function
+// of that name). It takes no owner's lock: a write running meanwhile may or
+// may not show. It is for reading what an earlier run left, before those
+// owners write again.
+func (r *Reconciler) EntriesByOwner(af Family) (map[bpf.OwnerTag][]Desired, error) {
+	return EntriesByOwner(r.maps, af)
+}
+
 func (r *Reconciler) CreateHeadendV4(prefix string, entry *bpf.HeadendEntry, owner bpf.OwnerTag) error {
 	return r.put(AFv4, ID{Prefix: prefix}, entry, owner)
 }

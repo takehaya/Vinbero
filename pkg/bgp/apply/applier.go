@@ -124,6 +124,13 @@ type Applier struct {
 	vpnQuietDenied int
 	vpnGroups      *vpnGroupTable
 	rt5GW          *rt5GWState
+	// irbUnimported holds the route target sets of the RT2s with an L3 SID
+	// that no L3 VRF imported, so each set is logged once
+	// (noteIRBHostRouteUnimported). Guarded by vpnMu.
+	irbUnimported map[string]struct{}
+	// evpnL3DefaultLogged says noteEVPNL3Default has logged since EVPN L3
+	// routes last were not default-allow. Guarded by vpnMu.
+	evpnL3DefaultLogged bool
 	// mupDefaultAllow forces every MUP session route through the historical
 	// default-allow path even when some VRF binding has declared a mup_ipv*
 	// family. It is the escape hatch for the asymmetric-expansion case where
@@ -879,15 +886,27 @@ func (a *Applier) applyUnicast(ur *bgp.UnicastRoute, src bgp.PathSource, withdra
 		u.setPath(prefix, src, nextHop, llgrStale)
 	}
 	if err := a.writeUnicastLocked(prefix); err != nil {
-		msg := "install unicast route"
-		if len(u.paths[prefix]) == 0 {
-			msg = "withdraw unicast route"
-		}
-		a.logger.Error(msg, zap.String("prefix", ur.Prefix), zap.Error(err))
+		a.logUnicastWriteError(prefix, err)
 		return
 	}
 	if r, ok := u.installed[prefix]; ok {
 		a.logger.Info("unicast route installed", r.logFields(prefix)...)
+	}
+}
+
+// logUnicastWriteError logs the failed write of prefix's route with its
+// prefix, unless the install awaits the copy of the main table, which the
+// write after the copy is filled reports if it is refused again, or was
+// logged already. Callers hold a.unicast.mu.
+func (a *Applier) logUnicastWriteError(prefix netip.Prefix, err error) {
+	switch {
+	case errors.Is(err, errAwaitingCopy):
+		a.logger.Debug("unicast route waits for the routes its next hops are resolved over", zap.String("prefix", prefix.String()), zap.Error(err))
+	case errors.Is(err, errReported):
+	case len(a.unicast.paths[prefix]) == 0:
+		a.logger.Error("withdraw unicast route", zap.String("prefix", prefix.String()), zap.Error(err))
+	default:
+		a.logger.Error("install unicast route", zap.String("prefix", prefix.String()), zap.Error(err))
 	}
 }
 

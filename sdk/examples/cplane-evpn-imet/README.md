@@ -23,7 +23,7 @@ Provision the bridge domain, interfaces and receiving SRv6 behaviors separately.
 From the repository root with Go 1.25.5 or later:
 
 ```sh
-make cplane-evpn-imet
+make cplane-parity-wasm
 VINBERO_CPLANE_PARITY=1 go test -race -timeout 35m \
   ./sdk/go/cplane/evpncontroller ./pkg/cplane/native
 ```

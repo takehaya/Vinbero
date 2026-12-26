@@ -330,22 +330,16 @@ func (s *MupServer) prepareManagedMUPRoute(rec netresource.ManagedMupRoute) (bgp
 }
 
 func (s *MupServer) upsert(ctx context.Context, routes []*v1.BgpMupRoute) []*v1.OperationError {
-	errs := make([]*v1.OperationError, 0)
-	for _, r := range routes {
-		if err := s.upsertOne(ctx, r); err != nil {
-			errs = append(errs, &v1.OperationError{TriggerPrefix: mupRouteID(r), Reason: err.Error()})
-		}
-	}
-	return errs
+	errs := runRouteBatch(ctx, s.opMu, routes, s.upsertOneLocked, s.saveLocked)
+	_, opErrs := batchResults(routes, errs, mupRouteID)
+	return opErrs
 }
 
-// upsertOne derives the route under opMu, so a binding change
+// upsertOneLocked derives the route under opMu, so a binding change
 // (FollowBindingRouteTargets) or a SID function change (FollowSidFunctions)
 // either comes before and is read here, or comes after and finds the route to
-// follow it.
-func (s *MupServer) upsertOne(ctx context.Context, r *v1.BgpMupRoute) error {
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
+// follow it. The caller holds s.opMu.
+func (s *MupServer) upsertOneLocked(ctx context.Context, b *routeBatch, r *v1.BgpMupRoute) error {
 	mr, err := s.prepareMUPRoute(r)
 	if err != nil {
 		return err
@@ -362,7 +356,8 @@ func (s *MupServer) upsertOne(ctx context.Context, r *v1.BgpMupRoute) error {
 	if err := pushMUPRoute(ctx, s.advertiser, mr); err != nil {
 		return err
 	}
-	return s.commitUpsertLocked(ctx, key, mr)
+	s.setPersistedLocked(b, key, mr)
+	return nil
 }
 
 func (s *MupServer) checkCapLocked(key mupLocalKey) error {
@@ -377,38 +372,47 @@ func (s *MupServer) checkCapLocked(key mupLocalKey) error {
 	return nil
 }
 
-func (s *MupServer) commitUpsertLocked(ctx context.Context, key mupLocalKey, mr bgp.MUPRoute) error {
+// setPersistedLocked sets the route of key in memory for the batch b. When
+// the batch's save fails, the earlier route of key is put back, in memory
+// and in BGP. The caller holds s.opMu.
+func (s *MupServer) setPersistedLocked(b *routeBatch, key mupLocalKey, mr bgp.MUPRoute) {
 	s.mu.Lock()
 	prev, hadPrev := s.routes[key]
-	prevUnrestored := s.unrestored
-	s.unrestored = dropUnrestoredMup(s.unrestored, s.advertiser, key)
+	dropUnrestored(b, &s.mu, &s.unrestored, matchMupKey(s.advertiser, key))
 	s.setRouteLocked(key, mr)
+	s.mu.Unlock()
+	b.change(func() {
+		s.mu.Lock()
+		if hadPrev {
+			s.setRouteLocked(key, prev)
+		} else {
+			s.deleteRouteLocked(key)
+		}
+		s.mu.Unlock()
+	}, func(ctx context.Context) error {
+		var err error
+		if hadPrev {
+			err = pushMUPRoute(ctx, s.advertiser, prev)
+		} else {
+			err = withdrawMUPRoute(ctx, s.advertiser, mr)
+		}
+		if err != nil {
+			return fmt.Errorf("rollback MUP route: %w", err)
+		}
+		return nil
+	})
+}
+
+// saveLocked saves the records of the routes as memory holds them. The
+// caller holds s.opMu.
+func (s *MupServer) saveLocked() error {
+	if s.store == nil {
+		return nil
+	}
+	s.mu.Lock()
 	snap := s.snapshotManagedLocked()
 	s.mu.Unlock()
-
-	if s.store != nil {
-		if err := s.store.SaveRuntimeMupRoutes(snap); err != nil {
-			s.mu.Lock()
-			s.unrestored = prevUnrestored
-			if hadPrev {
-				s.setRouteLocked(key, prev)
-			} else {
-				s.deleteRouteLocked(key)
-			}
-			s.mu.Unlock()
-			var rbErr error
-			if hadPrev {
-				rbErr = pushMUPRoute(ctx, s.advertiser, prev)
-			} else {
-				rbErr = withdrawMUPRoute(ctx, s.advertiser, mr)
-			}
-			if rbErr != nil {
-				return errors.Join(err, fmt.Errorf("rollback MUP route: %w", rbErr))
-			}
-			return err
-		}
-	}
-	return nil
+	return s.store.SaveRuntimeMupRoutes(snap)
 }
 
 func (s *MupServer) snapshotManagedLocked() []netresource.ManagedMupRoute {
@@ -420,21 +424,16 @@ func (s *MupServer) snapshotManagedLocked() []netresource.ManagedMupRoute {
 	return out
 }
 
-func dropUnrestoredMup(in []netresource.ManagedMupRoute, adv any, key mupLocalKey) []netresource.ManagedMupRoute {
-	if len(in) == 0 {
-		return in
-	}
-	out := make([]netresource.ManagedMupRoute, 0, len(in))
-	for _, rec := range in {
-		if mr, err := parseManagedMUPRoute(rec); err == nil {
-			mr.RD = canonicalizeRD(adv, mr.RD)
-			if mupKeyFor(mr) == key {
-				continue
-			}
+// matchMupKey selects the records of the MUP route key.
+func matchMupKey(adv any, key mupLocalKey) func(netresource.ManagedMupRoute) bool {
+	return func(rec netresource.ManagedMupRoute) bool {
+		mr, err := parseManagedMUPRoute(rec)
+		if err != nil {
+			return false
 		}
-		out = append(out, rec)
+		mr.RD = canonicalizeRD(adv, mr.RD)
+		return mupKeyFor(mr) == key
 	}
-	return out
 }
 
 func (s *MupServer) MupCreate(
@@ -464,81 +463,69 @@ func (s *MupServer) MupDelete(
 	if s.advertiser == nil {
 		return nil, s.disabledErr()
 	}
-	errs := make([]*v1.OperationError, 0)
-	for _, r := range req.Msg.GetRoutes() {
-		if err := s.deleteOne(ctx, r); err != nil {
-			errs = append(errs, &v1.OperationError{TriggerPrefix: mupRouteID(r), Reason: err.Error()})
-		}
-	}
-	return connect.NewResponse(&v1.MupDeleteResponse{Errors: errs}), nil
+	errs := runRouteBatch(ctx, s.opMu, req.Msg.GetRoutes(), s.deleteOneLocked, s.saveLocked)
+	_, opErrs := batchResults(req.Msg.GetRoutes(), errs, mupRouteID)
+	return connect.NewResponse(&v1.MupDeleteResponse{Errors: opErrs}), nil
 }
 
-func (s *MupServer) deleteOne(ctx context.Context, r *v1.BgpMupRoute) error {
+// deleteOneLocked removes the route's record for the batch b and withdraws
+// the route once the removal is saved. The caller holds s.opMu.
+func (s *MupServer) deleteOneLocked(ctx context.Context, b *routeBatch, r *v1.BgpMupRoute) error {
 	mr, err := parseMUPRoute(r)
 	if err != nil {
 		return err
 	}
-	s.opMu.Lock()
-	defer s.opMu.Unlock()
 	mr.RD = canonicalizeRD(s.advertiser, mr.RD)
 	key := mupKeyFor(mr)
 	if s.conflictCheck != nil && s.conflictCheck(key) {
 		return fmt.Errorf("MUP route %s is advertised by BgpRouteService; use BgpWithdrawMup", mupRouteID(r))
 	}
-	prev, existed, prevUnrestored, err := s.removePersistedLocked(key)
-	if err != nil {
-		return err
+	if first, ok := b.claim(key); !ok {
+		b.sameAs(first, nil)
+		return nil
 	}
-	if err := withdrawMUPRoute(ctx, s.advertiser, mr); err != nil {
-		if existed || len(prevUnrestored) != len(s.unrestored) {
-			if rbErr := s.reinsertPersistedLocked(key, prev, existed, prevUnrestored); rbErr != nil {
-				return errors.Join(err, fmt.Errorf("restore persisted MUP route: %w", rbErr))
+	prev, existed, removed := s.removePersistedLocked(b, key)
+	b.after(func(ctx context.Context) error {
+		if err := withdrawMUPRoute(ctx, s.advertiser, mr); err != nil {
+			if existed || len(removed) > 0 {
+				s.reinsertPersistedLocked(key, prev, existed, removed)
+				b.reinserted()
 			}
+			return err
 		}
-		return err
-	}
+		return nil
+	})
 	return nil
 }
 
-func (s *MupServer) removePersistedLocked(key mupLocalKey) (bgp.MUPRoute, bool, []netresource.ManagedMupRoute, error) {
+// removePersistedLocked removes the route of key and its unrestored records
+// from memory for the batch b, and returns what it removed.
+func (s *MupServer) removePersistedLocked(b *routeBatch, key mupLocalKey) (bgp.MUPRoute, bool, []netresource.ManagedMupRoute) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	prev, existed := s.routes[key]
-	prevUnrestored := s.unrestored
-	nextUnrestored := dropUnrestoredMup(s.unrestored, s.advertiser, key)
-	if !existed && len(nextUnrestored) == len(prevUnrestored) {
-		s.mu.Unlock()
-		return bgp.MUPRoute{}, false, prevUnrestored, nil
+	removed := dropUnrestored(b, &s.mu, &s.unrestored, matchMupKey(s.advertiser, key))
+	if !existed {
+		return bgp.MUPRoute{}, false, removed
 	}
 	s.deleteRouteLocked(key)
-	s.unrestored = nextUnrestored
-	snap := s.snapshotManagedLocked()
-	s.mu.Unlock()
-	if s.store != nil {
-		if err := s.store.SaveRuntimeMupRoutes(snap); err != nil {
-			s.mu.Lock()
-			if existed {
-				s.setRouteLocked(key, prev)
-			}
-			s.unrestored = prevUnrestored
-			s.mu.Unlock()
-			return bgp.MUPRoute{}, false, prevUnrestored, err
-		}
-	}
-	return prev, existed, prevUnrestored, nil
+	b.change(func() {
+		s.mu.Lock()
+		s.setRouteLocked(key, prev)
+		s.mu.Unlock()
+	}, nil)
+	return prev, existed, removed
 }
 
-func (s *MupServer) reinsertPersistedLocked(key mupLocalKey, prev bgp.MUPRoute, existed bool, prevUnrestored []netresource.ManagedMupRoute) error {
+// reinsertPersistedLocked puts back what removePersistedLocked removed,
+// after the withdraw failed.
+func (s *MupServer) reinsertPersistedLocked(key mupLocalKey, prev bgp.MUPRoute, existed bool, removed []netresource.ManagedMupRoute) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if existed {
 		s.setRouteLocked(key, prev)
 	}
-	s.unrestored = prevUnrestored
-	snap := s.snapshotManagedLocked()
-	s.mu.Unlock()
-	if s.store != nil {
-		return s.store.SaveRuntimeMupRoutes(snap)
-	}
-	return nil
+	s.unrestored = append(s.unrestored, removed...)
 }
 
 func (s *MupServer) MupList(

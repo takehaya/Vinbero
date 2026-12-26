@@ -9,7 +9,7 @@ attach は interface ごとに管理します。1 つの attach は XDP の entr
 - TCX を先に attach し、XDP の attach に失敗したら TCX を外して失敗を返します。片方だけ載った interface は残りません。TCX を先にするのは、`vinbero_main` が XDP の metadata で `vinbero_tc_ingress` にパケットを渡すためです ([forwarding_model.md](forwarding_model.md))。TCX の無い interface で XDP が動くと、渡したパケットを kernel が転送してしまいます。XDP の無い TCX では metadata を書く program がいないので、TC の program が metadata を受け取るのは、ほかの XDP program が metadata を付けたまま redirect してきたフレームだけです (`vinbero_main` が動いていれば消す metadata です)。detach は XDP から外すので、外す間も同じ状態を通ります
 - mode は XDP の attach mode で、`driver` / `generic` / `offload` のいずれかです。指定しなければ `internal.bpf.device_mode` を使います。`internal.bpf.device_mode` が不正なら、`internal.devices` が空でも起動を拒否します。veth のように native XDP の挙動が kernel に依存する interface は、attach ごとに `generic` を指定できます
 - 同じ interface を同じ mode で attach し直すと、kernel に触れず成功します。別の mode で attach し直すと `FAILED_PRECONDITION` で拒否するので、先に detach します
-- `settings.l2.bum_mode: xdp` で動いている daemon では、`internal.bpf.device_mode` と違う mode の attach を `FAILED_PRECONDITION` で拒否します。xdp モードの BUM の BPF program は 1 つの XDP mode 向けに作られるためです (下の「xdp モードの BUM」を参照)
+- いずれかの bridge domain が xdp モードで動くとき (`settings.l2.bum_mode: xdp` または `settings.l2.bridge_domains[]` の上書きがあり、host が xdp モードに対応している場合)、`internal.bpf.device_mode` と違う mode の attach は `FAILED_PRECONDITION` で拒否します。xdp モードの BUM の BPF program は 1 つの XDP mode 向けに作られるためです (下の「xdp モードの BUM」を参照)
 - `internal.devices` の interface も同じ経路で attach します。config が持ち主なので state file には記録せず、detach は拒否し、mode は `internal.bpf.device_mode` に固定します
 - daemon は起動時に、BUM のコピーを通す copy device (`vinbero-bum`、[fdb_vrf.md](fdb_vrf.md#bum転送)) を作り、その TCX ingress に `vinbero_tc_ingress` だけを載せます。DeviceService は attach を `FAILED_PRECONDITION` で拒否します。copy device に XDP の program を載せると、コピーがもう一度 XDP を通ります
 
@@ -32,8 +32,12 @@ bpf_link は既定では pin しません。attach は daemon の lifetime に�
 | 別の mode で attach 済み / `internal.devices` の device を detach しようとした / copy device (vinberod の alias が付いた `vinbero-bum`) を attach しようとした | `FAILED_PRECONDITION` |
 | detach 対象の interface が既に消えている (link の削除イベントで記録が先に消えた場合も) | 成功 (state からも消す) |
 | attach されていないが state に記録が残っている (前回の detach で state の書き込みに失敗した、再起動時に attach できなかった) | 成功 (state を書き直す) |
+| attach 済みの interface を別の名前 (altname、または daemon がまだ追っていない改名後の名前) で attach / detach した | その device の attach として扱う。attach は 2 つ目の attach を作らず、今の attach をその名前で返す (別の mode なら `FAILED_PRECONDITION`)。detach はその device を外す |
+| daemon が追った改名の前の名前で detach した (その名前の interface は無い) | その device を外す (state からも消す) |
 
 CNI の DEL は冪等である必要があるので、呼び出し側は detach の `NOT_FOUND` を成功として扱えます。
+
+1 つの interface に attach は 1 つだけです。2 つ目を作ると、`graceful_restart` では 1 つ目が pin した link を 2 つ目が引き継ぎ、片方の名前の detach が pin を外しても、もう片方の link が XDP を残します。起動時の state に 1 つの interface が 2 つの名前で記録されていれば (以前の build で 2 度 attach した場合)、1 度だけ attach し、もう 1 つの記録を外します。
 
 ## 永続化と再起動
 
@@ -67,13 +71,14 @@ state への書き込みに失敗した場合、attach / detach の結果は残�
 
 interface を削除すると kernel は XDP と TCX を外します。daemon の記録は次のように片付けます。
 
-- daemon は netlink の link イベント (`RTM_DELLINK`) を購読し、attach 中の interface が削除されると、その記録を閉じて state からも外します。bridge から port が外れたときも `RTM_DELLINK` (family `AF_BRIDGE`) が届くので、名前で引き直して interface が本当に無い (または ifindex が変わった) ことを確かめてから外します
-- 同じ契機で、その interface の `headend_l2` entry も消します。entry の key は ifindex で、interface が消えると名前で指定できなくなるためです。attach していない interface の entry も対象です。xdp モードの BUM の devmap もこのとき組み直します。interface の名前を解決できない `HeadendL2Delete` は、対象ごとの `not found` で返します。名前の間違いや rename された interface も同じです。teardown の途中の呼び出し側は `not found` を「既に無い」として扱えます
+- daemon は netlink の link イベント (`RTM_DELLINK`) を購読し、attach 中の interface が削除されると、その記録を閉じて state からも外します。bridge から port が外れたときも `RTM_DELLINK` (family `AF_BRIDGE`) が届くので、ifindex で引き直して interface が本当に無いことを確かめてから外します
+- attach は interface を ifindex で指します。attach 中の interface を改名 (`ip link set eth1 name cust1`) しても kernel は XDP と TCX を外さず、daemon も外しません。link イベント (`RTM_NEWLINK`) と下の sweep で新しい名前を見つけると、その記録と state の記録を新しい名前に書き換えるので、次の起動も新しい名前で attach します。その interface を指す実行時の VRF の AC も新しい名前に変えます ([vrf.md](vrf.md))。2 つの interface が名前を入れ替えたときも、それぞれの記録が自分の interface に付いていきます。`internal.devices` の device は新しい名前で attach したまま残しますが、config は古い名前を指したままなので warning を出します。次の起動の前に config を直してください。daemon の停止中の改名は追えません。state の記録には名前しか無いので、古い名前の記録は消えた interface として外れます
+- 同じ契機で、その interface の `headend_l2` entry も消します。entry の key は ifindex で、interface が消えると名前で指定できなくなるためです。attach していない interface の entry も対象です。xdp モードの BUM の devmap もこのとき組み直します。interface の名前を解決できない `HeadendL2Delete` は、消えた interface の保存済み回線がその名前と VLAN で残っていれば削除して成功を返します。名前の間違い、改名された interface、link の購読がすでに消した回線のように一致する保存済み回線が無ければ、対象ごとの `not found` を返します。teardown の途中の呼び出し側は `not found` を「既に無い」として扱えます
 - 同じ契機と 1 分ごとの sweep で、`FdbCreate` がその ifindex を `oif` にして書いた静的な FDB entry も消して log に出します。学習がその MAC を存在する port で取れるようにするためです ([bridge_domain.md](bridge_domain.md))
 - 購読が終わった場合 (受信 buffer の溢れなど) は 1 秒待って購読し直し、失敗するたびに待ち時間を倍にします (最大 30 秒)。購読のたびに、まず全 interface を 1 回 dump して消えた記録を外すので、購読していない間の削除も取りこぼしません。log は encap の next hop の keeper と同じく、状態が変わったときだけ出します ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))
 - link の購読と dump に使う netlink の socket は route の family (`NETLINK_ROUTE`) だけです。そのためにほかの family の socket は開かないので、vinberod の起動で `xfrm_user` などの kernel module が読み込まれることはありません。NIC の RX VLAN offload (下記) は generic netlink の socket (`NETLINK_GENERIC`、`ethtool` family) で読みます。この socket は最初の NIC を attach したときに開きます
-- `DeviceList` は何も変更しません。1 回の dump で interface を引き、消えた interface の記録は一覧から除くだけです
-- `DeviceAttach` は、同じ名前で ifindex が変わった interface (作り直された veth) を見つけると、古い link を閉じて attach し直します
+- `DeviceList` は何も変更しません。1 回の dump で interface を引き、消えた interface の記録は一覧から除くだけです。attach はその記録の名前で載ります。改名された interface の名前は、上の link イベントか sweep が記録を書き換えたときに変わります
+- `DeviceAttach` は、同じ名前で ifindex が変わった interface (作り直された veth) を見つけると、古い interface を ifindex で引き直します。別の名前で残っていれば (改名) その記録を新しい名前に移し、消えていれば古い link を閉じます。そのうえで新しい interface を attach します
 - `DeviceDetach` は interface が消えていても成功します
 
 ## RX VLAN offload
@@ -86,7 +91,7 @@ vinberod は attach する device ごとに offload を次のように扱いま�
 - feature を変更できない device (有効のまま固定) と、変更に失敗した device (権限が無い、driver が拒否した) は、これまでどおり attach します。今転送している port は転送を続けます。vinberod は上の結果を述べた warning を出します
 - offload を無効にすると driver の設定が変わります。多くの driver は register の書き込みか firmware の command で反映します (ixgbe、i40e、ice、mlx5、igb、igc、nfp)。ring を作り直す driver や device を reset する driver もあり (bnxt_en、mlx4、e1000e)、その間 port は転送を止めます。attach のときと detach のときの両方です。XDP を attach しただけで offload を無効にする driver はありません
 - device watch は、attach 中の NIC の link 更新のたびに (`ethtool -K eth1 rxvlan on` のような feature の変更でも届きます) と定期の sweep で feature を読み直し、有効に戻されたものを無効にして warning を出します。offload が有効のまま変えられない device の warning は繰り返しません
-- vinberod は無効にしたものを ifindex ごとに、kernel の boot ID と一緒に `<state_path>.rx-vlan-offload` に記録します。lock file と同じく state file ごとの file です。記録は変更の前に書き、feature が有効に戻るか、device が消えるか、要求の後も device の feature が有効なままになるまで消さないので、crash でも要求の失敗でも失われません。要求は device が求める設定を書き、driver が反映に失敗しても kernel はその設定を残します。有効なままの feature について vinberod は求める設定を有効に戻すので、後の device の feature の更新が記録の無いまま無効にすることはなく、次に見るときに driver へもう一度要求します。記録を書けない変更はしません。その device は offload が有効のまま (`on`)、上の warning と一緒に attach します。読めない記録の file は次に見るときに読み直し、それまで上書きしません。読めるまで vinberod は offload を変更しません。kernel の boot ID を読めないときも変更しません。中身が記録でない file は warning を出して捨てます。graceful restart では daemon が止まっても device は attach したまま残り、offload も無効のまま残ります。次の process はこの記録を読み、後の detach で offload を有効に戻します。crash の後は、次の起動が attach し直さない device の offload を有効に戻します。起動がそれらを attach する前に失敗したときは、その停止が有効に戻します。XDP の program がまだ載っている device (detach に失敗した link) の offload は無効のままにし、lookup や要求に失敗した復元も記録に残します。どちらも device watch の sweep がやり直し、理由が変わったときだけ log に出します。記録は device を ifindex で指すので、attach 中に改名された NIC (改名で data plane から外れます) も offload が有効に戻ります。記録には daemon の network namespace と、driver が与えていれば NIC の永続 MAC address も持たせます。その ifindex を今 software の device か別の NIC が持っている記録と、別の network namespace で作った記録は、消すだけです。別の boot の記録は捨てます。reboot の後、driver は自身の既定値で始まるためです
+- vinberod は無効にしたものを ifindex ごとに、kernel の boot ID と一緒に `<state_path>.rx-vlan-offload` に記録します。lock file と同じく state file ごとの file です。記録は変更の前に書き、feature が有効に戻るか、device が消えるか、要求の後も device の feature が有効なままになるまで消さないので、crash でも要求の失敗でも失われません。要求は device が求める設定を書き、driver が反映に失敗しても kernel はその設定を残します。有効なままの feature について vinberod は求める設定を有効に戻すので、後の device の feature の更新が記録の無いまま無効にすることはなく、次に見るときに driver へもう一度要求します。記録を書けない変更はしません。その device は offload が有効のまま (`on`)、上の warning と一緒に attach します。読めない記録の file は次に見るときに読み直し、それまで上書きしません。読めるまで vinberod は offload を変更しません。kernel の boot ID を読めないときも変更しません。中身が記録でない file は warning を出して捨てます。graceful restart では daemon が止まっても device は attach したまま残り、offload も無効のまま残ります。次の process はこの記録を読み、後の detach で offload を有効に戻します。crash の後は、次の起動が attach し直さない device の offload を有効に戻します。起動がそれらを attach する前に失敗したときは、その停止が有効に戻します。XDP の program がまだ載っている device (detach に失敗した link) の offload は無効のままにし、lookup や要求に失敗した復元も記録に残します。どちらも device watch の sweep がやり直し、理由が変わったときだけ log に出します。記録は device を ifindex で指すので、attach 中に改名された NIC も、後の detach で offload が有効に戻ります。記録には daemon の network namespace と、driver が与えていれば NIC の永続 MAC address も持たせます。その ifindex を今 software の device か別の NIC が持っている記録と、別の network namespace で作った記録は、消すだけです。別の boot の記録は捨てます。reboot の後、driver は自身の既定値で始まるためです
 - software の device (veth、bond、team、vlan、macvlan など link kind を持つ device) は変更せず、log も出しません。その device 自身の feature は tag を外しません。tag がフレームの外にあるのは、フレームを渡す側の device がそこに置いたときです。`tx-vlan-hw-insert` が有効な (既定値) veth の peer や、自身の offload を持つ bond の port がそうです。vinberod はどちらも変更しません。peer が tag 付きのフレームを送る veth では、peer の `tx-vlan-hw-insert` (と `tx-vlan-stag-hw-insert`) を無効にします
 - feature を持たない device (virtio_net、ena、gve など) には何もせず、log も出しません
 

@@ -227,7 +227,9 @@ func (m *Manager) SetIRB(vrfName string, irb IRB) (VRF, error) {
 		return VRF{}, err
 	}
 	v := m.byName[vrfName]
+	m.noteIRBLocked(v.IRB, -1)
 	v.IRB = &norm
+	m.noteIRBLocked(v.IRB, +1)
 	return v.clone(), nil
 }
 
@@ -280,8 +282,37 @@ func (m *Manager) RemoveIRB(vrfName string) bool {
 	if !ok || v.IRB == nil {
 		return false
 	}
+	m.noteIRBLocked(v.IRB, -1)
 	v.IRB = nil
 	return true
+}
+
+// noteIRBLocked adds delta to the count of irb's L3 VRF in symIRBL3 when irb
+// is a Symmetric IRB facet. The caller holds mu for writing.
+func (m *Manager) noteIRBLocked(irb *IRB, delta int) {
+	if irb == nil || irb.IsAsymmetric() {
+		return
+	}
+	if m.symIRBL3[irb.L3VRF] += delta; m.symIRBL3[irb.L3VRF] <= 0 {
+		delete(m.symIRBL3, irb.L3VRF)
+	}
+}
+
+// IsSymmetricIRBL3 reports whether a Symmetric IRB facet routes into the L3
+// VRF name: the VRF whose service SIDs and route targets the Dual-TLV RT2s
+// of that bridge domain carry. It looks up an index, not the VRFs.
+func (m *Manager) IsSymmetricIRBL3(name string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.symIRBL3[name] > 0
+}
+
+// HasSymmetricIRB reports whether any VRF has a Symmetric IRB facet with an
+// L3 VRF.
+func (m *Manager) HasSymmetricIRB() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.symIRBL3) > 0
 }
 
 // IRBReferencingL3VRF returns the sorted names of VRFs whose IRB facet targets l3VRFName.

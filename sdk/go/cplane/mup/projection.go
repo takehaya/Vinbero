@@ -13,12 +13,28 @@ import (
 	"github.com/takehaya/vinbero/sdk/go/cplane/routes"
 )
 
-// DirectSegment is the pinned codec's two-octet/four-octet identifier.
-// Zero is a valid identifier; Value.State distinguishes it from absence.
+// DirectSegment is the Direct Segment Identifier of the BGP MUP Extended
+// Community (draft-ietf-bess-mup-safi-01 §3.2). SubType gives the format of
+// the six octets of value, which High and Low hold split after the second
+// octet: DirectSegment2OctetAS (High is the AS, Low the local
+// administrator), DirectSegmentIPv4Address or DirectSegment4OctetAS (a
+// 4-octet global and a 2-octet local administrator). Two identifiers are
+// the same only when the sub-type and the value both match (§3.3.12), as
+// the host compares them. Zero is a valid identifier; Value.State
+// distinguishes it from absence.
 type DirectSegment struct {
-	High uint16
-	Low  uint32
+	High    uint16
+	Low     uint32
+	SubType uint8
 }
+
+// The Direct Segment Identifier sub-types, DirectSegment.SubType.
+const (
+	DirectSegment2OctetAS    uint8 = 0x00
+	DirectSegmentIPv4Address uint8 = 0x01
+	DirectSegment4OctetAS    uint8 = 0x02
+)
+
 type ST1 struct {
 	RD       string
 	Prefix   netip.Prefix
@@ -105,6 +121,34 @@ func service(e routes.Entry) resolve.Value[gobgppath.ServiceSID] {
 	}
 	return resolve.Value[gobgppath.ServiceSID]{State: state, Reason: err.Error()}
 }
+
+// directSegment reads c when it is a Direct Segment Identifier in one of
+// its three forms.
+func directSegment(c bgp.ExtendedCommunityInterface) (DirectSegment, bool) {
+	switch m := c.(type) {
+	case *bgp.MUPExtended:
+		if m != nil && m.SubType == bgp.EC_SUBTYPE_MUP_DIRECT_SEG {
+			return DirectSegment{High: m.SegmentID2, Low: m.SegmentID4, SubType: DirectSegment2OctetAS}, true
+		}
+	case *bgp.MUPIPv4AddressSpecificExtended:
+		if m != nil && m.SubType == bgp.EC_SUBTYPE_MUP_DIRECT_SEG_IPV4 && m.IPv4.Is4() {
+			global := m.IPv4.As4()
+			return splitSegment(binary.BigEndian.Uint32(global[:]), m.LocalAdmin, DirectSegmentIPv4Address), true
+		}
+	case *bgp.MUPFourOctetAsSpecificExtended:
+		if m != nil && m.SubType == bgp.EC_SUBTYPE_MUP_DIRECT_SEG_4_OCTET_AS {
+			return splitSegment(m.AS, m.LocalAdmin, DirectSegment4OctetAS), true
+		}
+	}
+	return DirectSegment{}, false
+}
+
+// splitSegment splits a 4-octet global and a 2-octet local administrator
+// after the value's second octet.
+func splitSegment(global uint32, local uint16, subType uint8) DirectSegment {
+	return DirectSegment{High: uint16(global >> 16), Low: global<<16 | uint32(local), SubType: subType}
+}
+
 func direct(e routes.Entry) resolve.Value[DirectSegment] {
 	var result DirectSegment
 	count := 0
@@ -121,21 +165,20 @@ func direct(e routes.Entry) resolve.Value[DirectSegment] {
 			if c == nil {
 				return resolve.Bad[DirectSegment]("nil extended community")
 			}
-			typ, sub := c.GetTypes()
-			if typ != bgp.EC_TYPE_MUP {
+			if typ, _ := c.GetTypes(); typ != bgp.EC_TYPE_MUP {
 				continue
 			}
-			m, ok := c.(*bgp.MUPExtended)
-			if sub != bgp.EC_SUBTYPE_MUP_DIRECT_SEG || !ok || m == nil || m.SubType != bgp.EC_SUBTYPE_MUP_DIRECT_SEG {
+			segment, ok := directSegment(c)
+			if !ok {
 				unsupported = true
 				continue
 			}
 			count++
-			result = DirectSegment{m.SegmentID2, m.SegmentID4}
+			result = segment
 		}
 	}
 	if unsupported {
-		return resolve.Bad[DirectSegment]("unsupported_mup_community: only pinned Direct subtype 0 is supported; mixed kinds are rejected")
+		return resolve.Bad[DirectSegment]("unsupported_mup_community: only the Direct Segment sub-types 0, 1 and 2 are supported; mixed kinds are rejected")
 	}
 	if count == 0 {
 		return resolve.Absent[DirectSegment]("missing_direct_segment: ST2+ISD is unsupported")

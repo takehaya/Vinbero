@@ -20,6 +20,7 @@ plugin は起動時にこれらを登録から読みます。
 登録と食い違う値を設定すると、両方の値を挙げた error で登録が失敗します。
 設定の値は何も grant しません。
 host はすべての宣言を登録と照らして検査します。
+この controller は input policy に対応していないので、`--input-policy` を付けずに登録します。
 
 受信側は `--behavior 0x8001 --headend-prefix 10.2.0.0/24 --vrf vrf-cust` で登録し、その顧客の port は `vrf-cust` の access circuit です。
 受信側の設定は次のとおりです。
@@ -33,7 +34,7 @@ host はすべての宣言を登録と照らして検査します。
 }
 ```
 
-広告側とローカルの endpoint は `--locator LOC2 --vrf vrf-cust --endpoint-slot 32` で登録します。
+広告側とローカルの endpoint は `--behavior 0x8001 --locator LOC2 --vrf vrf-cust --endpoint-slot 32` で登録します。host は登録が claim した behavior しか広告しないので、広告側には `--behavior` が要ります。
 その設定は次のとおりです。
 
 ```json
@@ -54,7 +55,7 @@ host はすべての宣言を登録と照らして検査します。
 | --- | --- |
 | `schema_version` | 必須で、現在は `1` です |
 | `routing` | 経路の parameter を収める必須の object です |
-| `routing.behavior` | Endpoint behavior で、1 から 65535 です。claim した behavior がちょうど 1 つならその behavior、そうでなければ `32769` (`0x8001`) が既定です |
+| `routing.behavior` | Endpoint behavior で、1 から 65535 です。claim した behavior がちょうど 1 つならその behavior、1 つも claim しなければ `32769` (`0x8001`) が既定で、複数を claim したときは指定が必要です。広告する behavior は、End.DT4 でなければ登録が claim している必要があります |
 | `routing.headend_prefixes` | 受け付ける経路を絞る IPv4 の prefix です。既定は headend scope の IPv4 の prefix で、scope に IPv6 の prefix しか無いときは経路を一切受け付けません |
 | `routing.locator`, `routing.slot` | SID の locator と endpoint slot (32 から 63) です。どちらも、scope にただ 1 つある値が既定です |
 | `routing.decap_vrf` | SID を確保するときに必須で、指定すると SID の確保を要求します。host が認可した VRF の grant を選び、endpoint の aux bytes とは別です |

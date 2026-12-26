@@ -81,6 +81,7 @@ Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`
 | `end-dt2m-multihomed/` | End.DT2M | Multihomed L2VPN with DF election and split horizon |
 | `bum-ecmp-underlay/` | H.Encaps.L2 | BUM replication over an ECMP underlay (tc, xdp) |
 | `evpn-bum-scale/` | End.DT2 / End.DT2M + EVPN | Nine PEs in one EVPN bridge domain (tc, xdp) |
+| `evpn-bum-scale-33/` | End.DT2 / End.DT2M + EVPN | 33 PEs in one EVPN bridge domain, filling all 32 flood slots (tc, xdp) |
 | `end-dx2v/` | End.DX2V | Per-VLAN L2 cross-connect |
 | `end-un/` | uN | NEXT-C-SID shift forwarding (RFC 9800, F3216) |
 | `end-ua/` | uA | NEXT-C-SID shift and adjacency forwarding (RFC 9800, F3216) |
@@ -90,6 +91,15 @@ Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`
 | `end-replace/` | End(REP) | REPLACE-CSID container walk (RFC 9800, 32-bit C-SID) |
 | `end-t-replace/` | End.T(REP) | REPLACE-CSID container walk using a VRF table, with a main-table blackhole to verify table selection |
 | `end-lbs/` | End.LBS | Locator block swap that moves a C-SID sequence to a different block (RFC 9800 Section 7) |
+
+### Service programming
+
+| Directory | Behavior | Description |
+| --- | --- | --- |
+| `end-as/` | End.AS | Static proxy for an SR-unaware service |
+| `end-ad/` | End.AD | Dynamic proxy that caches the outer SRv6 header on the forward path |
+| `end-am/` | End.AM | Masquerading proxy that keeps the SRH across an SR-unaware IPv6 service |
+| `end-an/` | End.AN | SR-aware native service endpoint with NF catalog metadata |
 
 ### Headend functions
 
@@ -121,7 +131,8 @@ Each example uses its own namespace prefix, such as `end-host1` or `dx4-router1`
 
 | Directory | Components | Description |
 | --- | --- | --- |
-| [`custom-cdplane-behavior/`](custom-cdplane-behavior/) | Cplane + Dplane | JSON-configured outer IPv6 source-prefix filtering, BGP SID advertisement, VRF decapsulation, and native/WASM replacement |
+| [`custom-cdplane-behavior/`](custom-cdplane-behavior/README.md) | Cplane + Dplane | JSON-configured outer IPv6 source-prefix filtering, BGP SID advertisement, VRF decapsulation, and native/WASM replacement |
+| [`custom-bgp-opaque/`](custom-bgp-opaque/README.md) | Cplane + Dplane | Bidirectional negotiation over a custom MP-BGP opaque family `(AFI=1, SAFI=220)` and 32-bit parameterized SID validation in XDP |
 
 Use the SDK to build plugin extensions.
 See [`../sdk/examples/`](../sdk/examples/) for build checks and end-to-end demos, and the [Plugin SDK documentation](../docs/design/en/plugin-sdk.md) for instructions on writing plugins.

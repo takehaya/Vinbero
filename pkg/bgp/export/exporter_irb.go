@@ -27,16 +27,15 @@ type L3IRBExportInfo struct {
 }
 
 // resolveIRBL3ExportRTs returns the L3 VRF's export route targets for IRB
-// Dual-TLV RT2: FamilyEVPN export RTs if declared, else the deduplicated union
-// of FamilyVPNv4 and FamilyVPNv6 export RTs.
+// Dual-TLV RT2: those IRBHostRouteRTs gives for an IPv4 and an IPv6 host,
+// deduplicated. That is the FamilyEVPN export RTs if declared, else the union
+// of the FamilyVPNv4 and FamilyVPNv6 export RTs; the receiving PE imports the
+// host routes by the same rule (vrfbgp.Manager.ImportTargetsForEVPNL3).
 func resolveIRBL3ExportRTs(b vrfbgp.Binding) []string {
 	b = b.Normalize()
-	if rts := b.ExportRTsForFamily(bgp.FamilyEVPN); len(rts) > 0 {
-		return slices.Clone(rts)
-	}
 	var out []string
 	for _, fam := range []bgp.Family{bgp.FamilyVPNv4, bgp.FamilyVPNv6} {
-		for _, rt := range b.ExportRTsForFamily(fam) {
+		for _, rt := range b.IRBHostRouteRTs(vrfbgp.DirectionExport, fam) {
 			if !slices.Contains(out, rt) {
 				out = append(out, rt)
 			}

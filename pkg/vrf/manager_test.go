@@ -697,6 +697,62 @@ func TestManager_Reconcile_RenamedConfigACIsFatal(t *testing.T) {
 	}
 }
 
+// A runtime AC whose interface is renamed keeps its port in the VRF, with
+// one warning, and its record, also with remove_with_interface: without its
+// entry the port's packets would be classified into the global VRF. Once
+// the interface is deleted the AC is skipped (or removed) as before. An
+// ifindex whose existence cannot be checked is kept too.
+func TestManager_Reconcile_RenamedRuntimeACKeepsItsPort(t *testing.T) {
+	for _, withIf := range []bool{false, true} {
+		t.Run(fmt.Sprintf("remove_with_interface=%t", withIf), func(t *testing.T) {
+			k := &kernelNames{links: map[string]uint32{"eth1": 31}}
+			core, logs := observer.New(zap.WarnLevel)
+			m := NewManager()
+			m.SetLogger(zap.New(core))
+			m.ifindexExists = k.exists
+			ac := AC{"eth1", 0}
+			if _, err := m.AddAC("a", ac); err != nil {
+				t.Fatal(err)
+			}
+			m.MarkRuntimeAC("a", ac, withIf)
+			idA, _ := m.IDForName("a")
+			kept := map[bpf.IngressACKey]uint32{{Ifindex: 31}: idA}
+			reconcile := func(when string, want map[bpf.IngressACKey]uint32) {
+				t.Helper()
+				fp := &fakeProg{}
+				if err := m.Reconcile(k.resolve, fp); err != nil {
+					t.Fatalf("%s: %v", when, err)
+				}
+				if !maps.Equal(fp.mapping, want) {
+					t.Errorf("%s: mapping = %v, want %v", when, fp.mapping, want)
+				}
+			}
+			reconcile("start", kept)
+
+			k.links = map[string]uint32{"lan1": 31}
+			reconcile("renamed", kept)
+			reconcile("still renamed", kept)
+			if v, _ := m.Get("a"); !slices.Equal(v.ACs, []AC{ac}) || !m.IsRuntimeAC("a", ac) {
+				t.Errorf("ACs = %v, want the runtime AC kept", v.ACs)
+			}
+			if n := logs.FilterMessageSnippet("has another name now").Len(); n != 1 {
+				t.Errorf("%d warnings for one rename, want 1: %v", n, logs.All())
+			}
+
+			m.ifindexExists = func(uint32) (bool, error) { return false, errors.New("EMFILE") }
+			reconcile("cannot check", kept)
+			m.ifindexExists = k.exists
+
+			k.links = map[string]uint32{}
+			reconcile("deleted", map[bpf.IngressACKey]uint32{})
+			v, _ := m.Get("a")
+			if kept := slices.Contains(v.ACs, ac); kept == withIf {
+				t.Errorf("after the deletion: ACs = %v, want the AC kept only without remove_with_interface", v.ACs)
+			}
+		})
+	}
+}
+
 // A removal that fails after the map was written is rolled back by adding the
 // AC again: it is still one whose interface was there once, so it is skipped
 // and does not fail every reconcile from then on.

@@ -352,13 +352,17 @@ func (s *BgpPolicyServer) BgpPolicyAssignmentSet(ctx context.Context, req *conne
 	}
 	prev, hadPrev := s.runtimeAssignments[key]
 	softReset := req.Msg.GetSoftReset()
-	if err := s.ctrl.SetPolicyAssignment(ctx, a, softReset); err != nil {
-		return nil, classifyPolicyError(err)
+	resetErr := s.ctrl.SetPolicyAssignment(ctx, a, softReset)
+	if resetErr != nil && !errors.Is(resetErr, bgp.ErrPolicySoftResetFailed) {
+		return nil, classifyPolicyError(resetErr)
 	}
 	s.runtimeAssignments[key] = a.Clone()
 	if err := s.persistAssignmentsLocked(); err != nil {
 		s.rollbackAssignmentSetLocked(context.WithoutCancel(ctx), key, prev, hadPrev, softReset)
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist policy assignment %s/%s: %w", a.Target, a.Direction, err))
+	}
+	if resetErr != nil {
+		return nil, softResetAfterAssignmentError("set", a.Target, a.Direction, resetErr)
 	}
 	return connect.NewResponse(&v1.BgpPolicyAssignmentSetResponse{
 		Assignment: policyAssignmentToProto(a, false),
@@ -374,17 +378,26 @@ func (s *BgpPolicyServer) rollbackAssignmentSetLocked(
 ) {
 	if hadPrev {
 		s.runtimeAssignments[key] = prev
-		if rerr := s.ctrl.SetPolicyAssignment(ctx, prev, softReset); rerr != nil {
-			s.logger.Error("rollback failed after assignment set persist error",
-				zap.String("target", key.Target), zap.String("direction", string(key.Direction)), zap.Error(rerr))
-		}
+		s.logAssignmentRollback("set", key.Target, key.Direction, s.ctrl.SetPolicyAssignment(ctx, prev, softReset))
 		return
 	}
 	delete(s.runtimeAssignments, key)
-	if rerr := s.ctrl.DeletePolicyAssignment(ctx, key.Target, key.Direction, softReset); rerr != nil {
-		s.logger.Error("rollback failed after assignment set persist error",
-			zap.String("target", key.Target), zap.String("direction", string(key.Direction)), zap.Error(rerr))
+	s.logAssignmentRollback("set", key.Target, key.Direction, s.ctrl.DeletePolicyAssignment(ctx, key.Target, key.Direction, softReset))
+}
+
+// logAssignmentRollback logs the result of undoing an assignment change whose
+// record could not be saved. A rollback whose own soft reset failed did undo
+// the change, so it is logged as such.
+func (s *BgpPolicyServer) logAssignmentRollback(op, target string, dir bgp.PolicyDirection, err error) {
+	if err == nil {
+		return
 	}
+	fields := []zap.Field{zap.String("target", target), zap.String("direction", string(dir)), zap.Error(err)}
+	if errors.Is(err, bgp.ErrPolicySoftResetFailed) {
+		s.logger.Warn("rolled back assignment "+op+" after persist error, but its soft reset failed", fields...)
+		return
+	}
+	s.logger.Error("rollback failed after assignment "+op+" persist error", fields...)
 }
 
 func (s *BgpPolicyServer) BgpPolicyAssignmentDelete(ctx context.Context, req *connect.Request[v1.BgpPolicyAssignmentDeleteRequest]) (*connect.Response[v1.BgpPolicyAssignmentDeleteResponse], error) {
@@ -411,19 +424,29 @@ func (s *BgpPolicyServer) BgpPolicyAssignmentDelete(ctx context.Context, req *co
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("policy assignment %s/%s not found", target, dir))
 	}
 	softReset := req.Msg.GetSoftReset()
-	if err := s.ctrl.DeletePolicyAssignment(ctx, target, dir, softReset); err != nil {
-		return nil, classifyPolicyError(err)
+	resetErr := s.ctrl.DeletePolicyAssignment(ctx, target, dir, softReset)
+	if resetErr != nil && !errors.Is(resetErr, bgp.ErrPolicySoftResetFailed) {
+		return nil, classifyPolicyError(resetErr)
 	}
 	delete(s.runtimeAssignments, key)
 	if err := s.persistAssignmentsLocked(); err != nil {
 		s.runtimeAssignments[key] = prev
-		if rerr := s.ctrl.SetPolicyAssignment(context.WithoutCancel(ctx), prev, softReset); rerr != nil {
-			s.logger.Error("rollback failed after assignment delete persist error",
-				zap.String("target", target), zap.String("direction", string(dir)), zap.Error(rerr))
-		}
+		s.logAssignmentRollback("delete", target, dir, s.ctrl.SetPolicyAssignment(context.WithoutCancel(ctx), prev, softReset))
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist policy assignment delete %s/%s: %w", target, dir, err))
 	}
+	if resetErr != nil {
+		return nil, softResetAfterAssignmentError("deleted", target, dir, resetErr)
+	}
 	return connect.NewResponse(&v1.BgpPolicyAssignmentDeleteResponse{}), nil
+}
+
+// softResetAfterAssignmentError reports a soft reset that failed after the
+// assignment change took effect and was saved. The change is not undone for
+// it: the reset only re-evaluates routes already exchanged, and the caller
+// can run it again with a peer soft reset.
+func softResetAfterAssignmentError(done, target string, dir bgp.PolicyDirection, err error) error {
+	return connect.NewError(connect.CodeInternal,
+		fmt.Errorf("policy assignment %s/%s %s and saved; run a soft reset of the peer again: %w", target, dir, done, err))
 }
 
 func (s *BgpPolicyServer) BgpPolicyAssignmentList(_ context.Context, _ *connect.Request[v1.BgpPolicyAssignmentListRequest]) (*connect.Response[v1.BgpPolicyAssignmentListResponse], error) {

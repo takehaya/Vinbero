@@ -220,6 +220,10 @@ func TestEnsureBindingChecksAnExistingBinding(t *testing.T) {
 			if len(fake.binds) != tc.wantBinds {
 				t.Errorf("binds = %d, want %d", len(fake.binds), tc.wantBinds)
 			}
+			// A refusal of the binding the VRF has says that it is bound.
+			if want := tc.existing != nil && tc.wantErr != ""; hasBinding(err) != want {
+				t.Errorf("EnsureBinding = %v: says the VRF is bound %v, want %v", err, hasBinding(err), want)
+			}
 		})
 	}
 }

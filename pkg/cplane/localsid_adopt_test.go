@@ -84,6 +84,9 @@ type restartFixture struct {
 	resolve func(string) (uint32, error)
 	set     *LocalSIDSet
 	changes int
+	// now, when set, is each run's clock from before the inventory is
+	// read, as the daemon's is.
+	now func() time.Time
 }
 
 func newRestartFixture(t *testing.T) *restartFixture {
@@ -101,6 +104,9 @@ func (f *restartFixture) start() {
 	f.maps.grants = f.grants
 	f.set = NewLocalSIDSet(inventoryAllocator(f.t), f.maps, f.grants,
 		byIfindex(func(name string) (uint32, error) { return f.resolve(name) }))
+	if f.now != nil {
+		f.set.now = f.now
+	}
 	if err := f.set.enablePersistence(f.store); err != nil {
 		f.t.Fatal(err)
 	}
@@ -470,7 +476,7 @@ func testRestoredPluginAdoption(t *testing.T, failFor, bound time.Duration, want
 		if err := m.Add(&locator.Locator{
 			Name: "main", Prefix: netip.MustParsePrefix("fd00:1::/48"),
 			BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
-			Behavior: locator.BehaviorClassic,
+			Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
 		}); err != nil {
 			t.Fatal(err)
 		}

@@ -20,7 +20,9 @@ var linkSweepInterval = time.Minute
 
 // WatchDevices subscribes to link deletions and forgets an attachment as
 // soon as its interface is deleted, removing it from the state file, so a
-// pod veth deleted without a detach does not linger. The headend_l2 entries
+// pod veth deleted without a detach does not linger. An attached interface
+// that is renamed stays attached, and its attachment and state record take
+// the new name (device_rename.go). The headend_l2 entries
 // of a deleted interface go with it: they are keyed by an ifindex nothing
 // can name any more, so no RPC could remove them, and their saved circuits
 // with them, and so do the static FDB entries the RPC wrote on its ifindex,
@@ -147,6 +149,8 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 		return
 	}
 	if u.Header.Type == unix.RTM_NEWLINK {
+		// First, so what follows finds the attachment under its name.
+		v.followRename(h, u.Attrs().Index, u.Attrs().Name)
 		v.bumMembersChanged(u.Link)
 		v.bumCopyDevChanged(u.Link)
 		v.bumCopyPeerChanged(h, u.Link)
@@ -168,23 +172,26 @@ func (v *Vinbero) handleLinkUpdate(h linkLookup, u netlink.LinkUpdate) {
 		return
 	}
 	name, ifindex := u.Attrs().Name, u.Attrs().Index
+	v.devMu.Lock()
+	v.nameSeenLocked(ifindex, name)
+	v.devMu.Unlock()
 	if v.bumCopyDevDeleted(ifindex) {
 		return
 	}
-	attached := v.hasAttachment(name, ifindex)
+	attached := v.hasAttachment(ifindex)
 	hasL2 := v.hasHeadendL2(uint32(ifindex))
 	hasFdb := v.mapOps != nil && v.mapOps.MayHaveStaticFdbOif(uint32(ifindex))
 	if !attached && !hasL2 && !hasFdb {
 		return
 	}
 	if attached {
-		if l, err := h.LinkByName(name); err == nil && l.Attrs().Index == ifindex {
+		if _, err := h.LinkByIndex(ifindex); err == nil && v.attachmentOn(ifindex) {
 			return
 		} else if err != nil && !errors.As(err, &netlink.LinkNotFoundError{}) {
 			v.logger.Warn("device watch: confirm deletion", zap.String("device", name), zap.Error(err))
 			return
 		}
-		v.linkDeleted(name, ifindex)
+		v.linkDeleted(ifindex)
 	}
 	if !hasL2 && !hasFdb {
 		return
@@ -218,11 +225,25 @@ func (v *Vinbero) bumMembersChanged(links ...netlink.Link) {
 	v.bumSync.LinksChanged(ms...)
 }
 
-func (v *Vinbero) hasAttachment(name string, ifindex int) bool {
+// attachmentOn reports whether the attachment of ifindex still has its XDP
+// link on it, so that another interface that took the ifindex of a deleted
+// one is not taken for it. A failed read keeps the attachment.
+func (v *Vinbero) attachmentOn(ifindex int) bool {
 	v.devMu.Lock()
-	a, ok := v.attached[name]
+	defer v.devMu.Unlock()
+	a, ok := v.byIfindex[ifindex]
+	if !ok {
+		return true
+	}
+	on, err := v.linkOnLocked(a)
+	return on || err != nil
+}
+
+func (v *Vinbero) hasAttachment(ifindex int) bool {
+	v.devMu.Lock()
+	_, ok := v.byIfindex[ifindex]
 	v.devMu.Unlock()
-	return ok && a.Ifindex == ifindex
+	return ok
 }
 
 func (v *Vinbero) hasHeadendL2(ifindex uint32) bool {
@@ -251,7 +272,7 @@ func (v *Vinbero) sweepLinks(h linkLookup) {
 		return
 	}
 	v.bumMembersChanged(links...)
-	v.pruneDevices(present)
+	v.pruneDevices(present, watchLookup{h})
 	v.forgetStoppedPorts(links)
 	v.pruneHeadendL2(h, present)
 	if v.mapOps != nil {
@@ -263,13 +284,13 @@ func (v *Vinbero) sweepLinks(h linkLookup) {
 	v.recheckAllRxVlan()
 }
 
-// linkDeleted forgets the attachment on a deleted interface. An attachment
-// with the same name but another ifindex belongs to a newer interface and
-// stays.
-func (v *Vinbero) linkDeleted(name string, ifindex int) {
+// linkDeleted forgets the attachment on a deleted interface, whatever name
+// it had. An attachment with the same name but another ifindex belongs to a
+// newer interface and stays.
+func (v *Vinbero) linkDeleted(ifindex int) {
 	v.devMu.Lock()
 	saved := func() {}
-	if a, ok := v.attached[name]; ok && a.Ifindex == ifindex {
+	if a, ok := v.byIfindex[ifindex]; ok {
 		saved = v.forgetLocked([]*deviceAttachment{a}, "interface was deleted")
 	}
 	v.devMu.Unlock()
@@ -347,19 +368,16 @@ func (v *Vinbero) deleteHeadendL2(match func(ifindex uint32) bool) {
 	}
 }
 
-// pruneDevices forgets every attachment whose interface is not in present
-// (name to ifindex) any more. present is older than the lock, so an attachment
-// missing from it is confirmed gone under the lock first: it may have been
-// made after the dump.
-func (v *Vinbero) pruneDevices(present map[string]int) {
+// pruneDevices forgets every attachment whose interface is gone, and
+// follows the interfaces renamed while attached. present (name to ifindex)
+// is older than the lock, so an attachment present does not name is looked
+// up by its ifindex under the lock first (with look): it may have been made
+// after the dump, or under an altname, or its interface renamed.
+func (v *Vinbero) pruneDevices(present map[string]int, look nameLookup) {
 	v.devMu.Lock()
-	var gone []*deviceAttachment
-	for _, a := range v.attached {
-		if idx, ok := present[a.Name]; (!ok || idx != a.Ifindex) && !v.alive(a) {
-			gone = append(gone, a)
-		}
-	}
-	saved := v.forgetLocked(gone, "interface is gone")
+	f := newDeviceFollow(look)
+	v.followRenamedLocked(present, f)
+	saved := v.saveFollowLocked(f)
 	v.devMu.Unlock()
 	saved()
 }
@@ -425,7 +443,7 @@ func portRunning(a *netlink.LinkAttrs) bool {
 // them lost, until ageing. The kernel bridge flushes its port the same way,
 // but in an xdp-mode BD no bridge sees the MACs. Only an interface XDP is
 // attached to has MACs the learners wrote, and the check is a lookup by
-// name. A port that runs again learns its MACs from its next frames.
+// ifindex. A port that runs again learns its MACs from its next frames.
 func (v *Vinbero) portStateChanged(a *netlink.LinkAttrs) {
 	ifindex := uint32(a.Index)
 	if portRunning(a) {
@@ -433,7 +451,7 @@ func (v *Vinbero) portStateChanged(a *netlink.LinkAttrs) {
 		delete(v.stoppedPorts, ifindex)
 		return
 	}
-	if _, done := v.lostPorts[ifindex]; done || ifindex == 0 || !v.hasAttachment(a.Name, a.Index) {
+	if _, done := v.lostPorts[ifindex]; done || ifindex == 0 || !v.hasAttachment(a.Index) {
 		return
 	}
 	v.stoppedPorts = addPort(v.stoppedPorts, ifindex)
@@ -452,7 +470,7 @@ func (v *Vinbero) forgetStoppedPorts(links []netlink.Link) {
 		}
 		if _, done := v.lostPorts[ifindex]; done {
 			stopped[ifindex] = struct{}{}
-		} else if v.hasAttachment(a.Name, a.Index) {
+		} else if v.hasAttachment(a.Index) {
 			v.stoppedPorts = addPort(v.stoppedPorts, ifindex)
 		}
 	}

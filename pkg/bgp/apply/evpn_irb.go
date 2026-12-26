@@ -187,25 +187,93 @@ func normalizeEVPNMAC(raw string) string {
 	return strings.ToLower(raw)
 }
 
-func (a *Applier) evpnIRBImportVRFs(rts []string, excluded []uint32) ([]uint32, bool) {
-	targets := a.vrfBindings.ImportTargetsForEVPNL3(rts)
-	if len(targets) == 0 {
-		return nil, false
-	}
-	vrfs := make([]uint32, 0, len(targets))
+// evpnL3Import is where an EVPN L3 route goes (evpnL3ImportVRFs).
+type evpnL3Import struct {
+	// vrfs are the VRFs that import it, without those a plugin claims.
+	vrfs []uint32
+	// imported says some VRF imports it, claimed or not.
+	imported bool
+	// defaultAllow says vrfs is the global VRF because no binding declares
+	// EVPN route targets (vrfbgp.Manager.ImportTargetsForEVPNL3).
+	defaultAllow bool
+	// bridged says a bridge-only VRF imports it and was skipped.
+	bridged bool
+}
+
+// evpnL3ImportVRFs returns where an RT5 (hostFam "") or the host route of
+// a Dual-TLV RT2 of IP family hostFam with route targets rts goes, without
+// the VRFs in excluded (claimed by a plugin). A host route skips a
+// bridge-only VRF. An RT5 does not: it goes to every VRF that imports it,
+// so a VRF that gets its first device or L3 AC after its binding already
+// holds the RT5s received before.
+func (a *Applier) evpnL3ImportVRFs(rts []string, hostFam bgp.Family, excluded []uint32) evpnL3Import {
+	targets, defaultAllow := a.vrfBindings.ImportTargetsForEVPNL3(rts, hostFam)
+	out := evpnL3Import{defaultAllow: defaultAllow}
 	for _, t := range targets {
-		if slices.Contains(excluded, t.ID) {
+		if hostFam != "" && t.ID != vrf.GlobalVRFID && a.vrfBindings.VRF().IsBridgeOnly(t.Name) {
+			out.bridged = true
 			continue
 		}
-		if t.ID != vrf.GlobalVRFID && a.vrfBindings.VRF().IsBridgeOnly(t.Name) {
-			continue
+		out.imported = true
+		if !slices.Contains(excluded, t.ID) {
+			out.vrfs = append(out.vrfs, t.ID)
 		}
-		vrfs = append(vrfs, t.ID)
 	}
-	if len(vrfs) == 0 {
-		return nil, false
+	return out
+}
+
+// noteEVPNL3Default logs once, each time EVPN L3 routes become default-allow,
+// that a received route goes to the global VRF because no binding declares
+// EVPN route targets: a node that has not opted in to EVPN installs the RT5s
+// and host routes it receives in its global table. The caller holds vpnMu.
+func (a *Applier) noteEVPNL3Default(imp evpnL3Import, r *bgp.EVPNRoute) {
+	if !imp.defaultAllow {
+		a.evpnL3DefaultLogged = false
+		return
 	}
-	return vrfs, true
+	if a.evpnL3DefaultLogged || len(imp.vrfs) == 0 {
+		return
+	}
+	a.evpnL3DefaultLogged = true
+	a.logger.Warn("no VRF binding declares EVPN route targets; received RT5s and RT2 host routes are installed in the global VRF "+
+		"(bind the VRF that should take them with their EVPN import RTs); logged once until a binding declares EVPN route targets",
+		zap.String("rd", r.RD), zap.Strings("rts", r.RTs))
+}
+
+// irbUnimportedSets bounds irbUnimported: past it the record starts again,
+// so a peer sending ever new route target sets costs memory it bounds and,
+// at worst, a repeated line per set.
+const irbUnimportedSets = 1024
+
+// firstUnimported reports whether r is the first route of its type with
+// its route target set that noteIRBHostRouteUnimported is told about since
+// the last EVPN replay. The caller
+// holds vpnMu.
+func (a *Applier) firstUnimported(r *bgp.EVPNRoute) bool {
+	rts := slices.Clone(r.RTs)
+	slices.Sort(rts)
+	key := fmt.Sprintf("%d:%s", r.Type, strings.Join(slices.Compact(rts), ","))
+	if _, seen := a.irbUnimported[key]; seen {
+		return false
+	}
+	if a.irbUnimported == nil || len(a.irbUnimported) >= irbUnimportedSets {
+		a.irbUnimported = make(map[string]struct{})
+	}
+	a.irbUnimported[key] = struct{}{}
+	return true
+}
+
+// noteIRBHostRouteUnimported logs, once per route target set, that an RT2
+// carries an L3 SID for a host route no L3 VRF imports. The caller holds
+// vpnMu.
+func (a *Applier) noteIRBHostRouteUnimported(r *bgp.EVPNRoute) {
+	if !a.firstUnimported(r) {
+		return
+	}
+	a.logger.Warn("EVPN RT2 carries an L3 SID but no L3 VRF imports its route targets; its host route is not installed "+
+		"(bind the L3 VRF with these EVPN import RTs, or, for the L3 VRF of a symmetric IRB bridge domain without EVPN RTs, with them as vpnv4/vpnv6 import RTs); "+
+		"logged once per route target set",
+		zap.Strings("rts", r.RTs), zap.String("rd", r.RD), zap.String("ip", r.IPAddr))
 }
 
 func (a *Applier) logEVPNIRBDiagnostic(r *bgp.EVPNRoute, prefix string, diag vpnDiagnostic) {
@@ -270,7 +338,14 @@ func (a *Applier) applyEVPNIRBHostRouteLocked(r *bgp.EVPNRoute, src bgp.PathSour
 		a.removeVPNRoute(rk, nil)
 		return
 	}
-	vrfs, importAllowed := a.evpnIRBImportVRFs(r.RTs, excluded)
+	imp := a.evpnL3ImportVRFs(r.RTs, fam, excluded)
+	// A PE that only bridges the segment wants no host route: a symmetric
+	// IRB elsewhere sends them, with their L3 VRF's route targets too.
+	if !imp.imported && (!imp.bridged || a.vrfBindings.VRF().HasSymmetricIRB()) {
+		a.noteIRBHostRouteUnimported(r)
+	}
+	a.noteEVPNL3Default(imp, r)
+	vrfs, importAllowed := imp.vrfs, len(imp.vrfs) > 0
 	vr := &bgp.VPNRoute{
 		Family:           fam,
 		Prefix:           hostPrefix,

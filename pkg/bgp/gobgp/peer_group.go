@@ -87,7 +87,7 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 		if perr := withAPIPeerGroup(norm, func(*gobgpapi.PeerGroup) error { return nil }); perr != nil {
 			return fmt.Errorf("put peer group %q: %w", norm.Name, perr)
 		}
-		if _, derr := s.demoteUnresolvablePlanMembersLocked(ctx, srv, plan); derr != nil {
+		if _, derr := s.demoteUnresolvablePlanMembersLocked(ctx, srv, plan, true); derr != nil {
 			return fmt.Errorf("put peer group %q: %w", norm.Name, derr)
 		}
 	}
@@ -99,7 +99,15 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 		updateCalled = true
 		_, uerr := srv.UpdatePeerGroup(ctx, &gobgpapi.UpdatePeerGroupRequest{PeerGroup: apiPG})
 		if uerr != nil && isUnnumberedPendingErr(uerr) {
-			demoted, derr := s.demoteUnresolvablePlanMembersLocked(ctx, srv, plan)
+			demoted, derr := s.demoteUnresolvablePlanMembersLocked(ctx, srv, plan, true)
+			if errors.Is(derr, errUnnumberedMemberHeld) {
+				// GoBGP resolves every member before it changes anything,
+				// so the failed update changed nothing (unless an entry
+				// went away within GoBGP's own operation); a rollback
+				// would demote the held member and reset its session.
+				updateCalled = false
+				return derr
+			}
 			if derr == nil && demoted > 0 {
 				_, uerr = srv.UpdatePeerGroup(ctx, &gobgpapi.UpdatePeerGroupRequest{PeerGroup: apiPG})
 			}
@@ -115,7 +123,11 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 
 	s.dynMu.Lock()
 	s.peerGroups[norm.Name] = norm.Clone()
+	retryPending := s.retryPendingGroupMembersNowLocked(norm.Name)
 	s.dynMu.Unlock()
+	if retryPending {
+		s.wakePendingUnnumbered()
+	}
 
 	if exists {
 		if err := s.finishPeerGroupUpdateLocked(ctx, srv, existing, norm, plan); err != nil {
@@ -206,28 +218,52 @@ func (s *Session) preparePeerGroupUpdateLocked(
 
 // demoteUnresolvablePlanMembersLocked moves any live unnumbered member in plan
 // whose interface is down or whose IPv6 link-local neighbor is unresolved back
-// into pendingUnnumbered before GoBGP's UpdatePeerGroup re-merges members.
+// into pendingUnnumbered before GoBGP's UpdatePeerGroup re-merges members. A
+// member whose session is Established on a link that is up
+// (unnumberedSessionHoldsLink) would fail GoBGP's update: with refuseHeld,
+// the first such member's lookup error is returned before any member is
+// demoted, so that the update changes nothing. Without it (the rollback,
+// whose update must succeed to bring GoBGP back to the previous group) such
+// a member is demoted too.
 func (s *Session) demoteUnresolvablePlanMembersLocked(
 	ctx context.Context,
 	srv *gobgpsrv.BgpServer,
 	plan *peerGroupUpdatePlan,
+	refuseHeld bool,
 ) (int, error) {
 	if plan == nil || len(plan.liveMembers) == 0 {
 		return 0, nil
 	}
-	demotedKeys := make(map[string]struct{})
-	keptLive := plan.liveMembers[:0]
+	type demotion struct {
+		member bgp.PeerConfig
+		cause  error
+	}
+	var demote []demotion
+	keptLive := make([]bgp.PeerConfig, 0, len(plan.liveMembers))
 	for _, member := range plan.liveMembers {
 		iface := member.NeighborInterface
-		if iface == "" || unnumberedLinkResolvable(iface) {
+		if iface == "" {
 			keptLive = append(keptLive, member)
 			continue
 		}
+		lerr := unnumberedLinkLookupErr(iface)
+		if lerr == nil {
+			keptLive = append(keptLive, member)
+			continue
+		}
+		if refuseHeld && unnumberedSessionHoldsLink(plan.liveByKey[iface], iface) {
+			return 0, fmt.Errorf("member %s: %w: %w", iface, errUnnumberedMemberHeld, lerr)
+		}
+		demote = append(demote, demotion{member: member, cause: lerr})
+	}
+	demotedKeys := make(map[string]struct{}, len(demote))
+	for _, d := range demote {
+		iface := d.member.NeighborInterface
 		live := plan.liveByKey[iface]
 		resolved := resolvedAPIPeerAddr(live)
-		demoted := clonePeerConfig(member)
+		demoted := clonePeerConfig(d.member)
 		demoted.AdminDown = isPeerAdminDown(live)
-		if err := s.demoteLiveUnnumberedLocked(ctx, srv, iface, resolved, demoted, errUnnumberedLinkUnavailable); err != nil {
+		if err := s.demoteLiveUnnumberedLocked(ctx, srv, iface, resolved, demoted, d.cause); err != nil {
 			return len(demotedKeys), err
 		}
 		demotedKeys[iface] = struct{}{}
@@ -305,6 +341,9 @@ func (s *Session) finishPeerGroupUpdateLocked(
 	var errs []error
 	for _, member := range plan.familyRefresh {
 		if err := s.refreshGroupFamilyMemberLocked(ctx, srv, member, &next); err != nil {
+			// A family refresh resets the member's session anyway, so a
+			// member whose neighbor cannot be looked up is demoted even
+			// when its session is Established.
 			if member.NeighborInterface != "" && isUnnumberedPendingErr(err) {
 				resolved := resolvedAPIPeerAddr(plan.liveByKey[member.NeighborInterface])
 				demoted := clonePeerConfig(member)
@@ -334,7 +373,7 @@ func (s *Session) rollbackPeerGroupUpdateLocked(
 	plan *peerGroupUpdatePlan,
 ) {
 	rbCtx := context.WithoutCancel(ctx)
-	if _, derr := s.demoteUnresolvablePlanMembersLocked(rbCtx, srv, plan); derr != nil {
+	if _, derr := s.demoteUnresolvablePlanMembersLocked(rbCtx, srv, plan, false); derr != nil {
 		s.logger.Error("failed to demote unresolvable unnumbered members during peer group rollback",
 			zap.String("peer_group", prev.Name), zap.Error(derr))
 	}
@@ -1098,6 +1137,7 @@ func (s *Session) startDynamicPeerWatcher(srv *gobgpsrv.BgpServer) error {
 
 	cbs := gobgpsrv.WatchEventMessageCallbacks{
 		OnPeerUpdate: func(ev *apiutil.WatchEventMessage_PeerEvent, _ time.Time) {
+			s.warnMissingExtendedNexthop(ev)
 			req := s.evaluateDynamicPeerEvent(ev)
 			if req.addr == "" {
 				return

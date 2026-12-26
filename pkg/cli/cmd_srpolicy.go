@@ -184,13 +184,13 @@ func srPolicyCommand() *cli.Command {
 					if useJSON(c) {
 						return printJSON(resp.Msg.Entries)
 					}
-					headers := []string{"COLOR", "ENDPOINT", "POLICY_ID", "ORIGIN", "PREF", "ACTIVE", "SEGMENTS"}
+					headers := []string{"COLOR", "ENDPOINT", "POLICY_ID", "ORIGIN", "PREF", "ACTIVE", "SEGMENTS", "INVALID_LISTS"}
 					var rows [][]string
 					for _, e := range resp.Msg.Entries {
 						if len(e.Candidates) == 0 {
 							rows = append(rows, []string{
 								fmt.Sprintf("%d", e.Color), e.Endpoint, fmt.Sprintf("%d", e.PolicyId),
-								"-", "-", "-", "(awaiting candidate)",
+								"-", "-", "-", "(awaiting candidate)", "-",
 							})
 							continue
 						}
@@ -205,6 +205,7 @@ func srPolicyCommand() *cli.Command {
 								fmt.Sprintf("%d", cand.Preference),
 								active,
 								strings.Join(cand.Segments, ","),
+								strings.Join(cand.InvalidSegmentLists, "; "),
 							})
 						}
 					}

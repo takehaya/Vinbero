@@ -54,6 +54,19 @@ func TestEncodeDecodeEVPNIPPrefix_RoundTrip(t *testing.T) {
 			wantBehavior: uint16(gobgppkt.END_DT46),
 		},
 		{
+			name: "IPv4 ESI overlay index with SID, no GW IP",
+			route: bgp.EVPNRoute{
+				Type:      bgp.EVPNRouteTypeIPPrefix,
+				RD:        "65000:100",
+				RTs:       []string{"65000:200"},
+				ESI:       [10]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+				Prefix:    "192.0.2.0/24",
+				L3SRv6SID: "fd00:1:1:10::",
+				NextHop:   "2001:db8::1",
+			},
+			wantBehavior: uint16(gobgppkt.END_DT4),
+		},
+		{
 			name: "IPv4 GW-IP overlay index without SID",
 			route: bgp.EVPNRoute{
 				Type:        bgp.EVPNRouteTypeIPPrefix,
@@ -98,6 +111,9 @@ func TestEncodeDecodeEVPNIPPrefix_RoundTrip(t *testing.T) {
 			if got.RD != tc.route.RD || got.EthernetTag != tc.route.EthernetTag || got.Prefix != tc.route.Prefix {
 				t.Errorf("NLRI = {%s %d %s}, want {%s %d %s}",
 					got.RD, got.EthernetTag, got.Prefix, tc.route.RD, tc.route.EthernetTag, tc.route.Prefix)
+			}
+			if got.ESI != tc.route.ESI {
+				t.Errorf("ESI = %x, want %x", got.ESI, tc.route.ESI)
 			}
 			if got.GWIPAddr != tc.route.GWIPAddr {
 				t.Errorf("GWIPAddr = %q, want %q", got.GWIPAddr, tc.route.GWIPAddr)
@@ -182,7 +198,15 @@ func TestEncodeEVPNIPPrefix_RejectsInvalidInputs(t *testing.T) {
 		{"unspecified IPv6 GW without SID", func(r *bgp.EVPNRoute) { r.Prefix = "2001:db8:1::/48"; r.L3SRv6SID = ""; r.GWIPAddr = "::" }},
 		{"GW IP family mismatch", func(r *bgp.EVPNRoute) { r.GWIPAddr = "2001:db8::1" }},
 		{"bad RouterMAC", func(r *bgp.EVPNRoute) { r.RouterMAC = "not-a-mac" }},
+		{"ESI and GW IP", func(r *bgp.EVPNRoute) { r.ESI = [10]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}; r.GWIPAddr = "192.0.2.9" }},
+		{"ESI and GW IP without SID", func(r *bgp.EVPNRoute) {
+			r.ESI = [10]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+			r.GWIPAddr = "192.0.2.9"
+			r.L3SRv6SID = ""
+		}},
 		{"bad prefix", func(r *bgp.EVPNRoute) { r.Prefix = "not-a-cidr" }},
+		{"IPv4-mapped prefix", func(r *bgp.EVPNRoute) { r.Prefix = "::ffff:10.0.0.0/120" }},
+		{"IPv4-mapped prefix that masks to ::/0", func(r *bgp.EVPNRoute) { r.Prefix = "::ffff:10.0.0.1/0" }},
 		{"IPv4 next hop", func(r *bgp.EVPNRoute) { r.NextHop = "192.0.2.1" }},
 		{"loopback SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = "::1" }},
 		{"link-local SID", func(r *bgp.EVPNRoute) { r.L3SRv6SID = "fe80::1" }},
@@ -372,5 +396,61 @@ func TestEVPNIPPrefix_ProducerOwnershipIsolation(t *testing.T) {
 	}
 	if err := op.PushEVPNIPPrefix(ctx, route); err != nil {
 		t.Fatalf("operator PushEVPNIPPrefix after exporter withdraw: %v", err)
+	}
+}
+
+// RFC 9136 Sec. 3.2: a received RT5 whose ESI and GW IP Address are both
+// non-zero is treated as a withdraw. One with only one of them, or a
+// withdraw, is decoded as it comes.
+func TestPathToRouteEvent_RT5WithESIAndGWIsAWithdraw(t *testing.T) {
+	esi := gobgppkt.EthernetSegmentIdentifier{Type: gobgppkt.ESI_ARBITRARY, Value: []byte{1, 2, 3, 4, 5, 6, 7, 8, 9}}
+	zeroESI := gobgppkt.EthernetSegmentIdentifier{Type: gobgppkt.ESI_ARBITRARY, Value: make([]byte, 9)}
+	cases := []struct {
+		name         string
+		esi          gobgppkt.EthernetSegmentIdentifier
+		gw           netip.Addr
+		withdrawal   bool
+		wantWithdraw bool
+	}{
+		{"ESI and GW IP", esi, netip.MustParseAddr("192.0.2.9"), false, true},
+		{"ESI and GW IP, withdrawn", esi, netip.MustParseAddr("192.0.2.9"), true, true},
+		{"ESI only", esi, netip.IPv4Unspecified(), false, false},
+		{"GW IP only", zeroESI, netip.MustParseAddr("192.0.2.9"), false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			nlri, err := gobgppkt.NewEVPNIPPrefixRoute(gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 1),
+				tc.esi, 0, 24, netip.MustParseAddr("10.30.0.0"), tc.gw, 0)
+			if err != nil {
+				t.Fatalf("NewEVPNIPPrefixRoute: %v", err)
+			}
+			p := &apiutil.Path{Family: gobgppkt.RF_EVPN, Nlri: nlri, Withdrawal: tc.withdrawal}
+			ev, ok := pathToRouteEvent(p)
+			if !ok || ev.EVPN == nil {
+				t.Fatalf("pathToRouteEvent: ok=%v ev=%+v", ok, ev)
+			}
+			if ev.IsWithdraw != tc.wantWithdraw {
+				t.Errorf("IsWithdraw = %v, want %v", ev.IsWithdraw, tc.wantWithdraw)
+			}
+			if p.Withdrawal != tc.withdrawal {
+				t.Errorf("the received path was changed: Withdrawal = %v", p.Withdrawal)
+			}
+			if ev.EVPN.Prefix != "10.30.0.0/24" || ev.EVPN.RD != "65000:1" {
+				t.Errorf("route key = {%s %s}, want {65000:1 10.30.0.0/24}", ev.EVPN.RD, ev.EVPN.Prefix)
+			}
+		})
+	}
+}
+
+// A withdraw key under a mapped prefix is refused rather than masked:
+// ::ffff:10.0.0.1/0 would otherwise take back a real ::/0.
+func TestEVPNIPPrefixKey_RefusesMappedPrefix(t *testing.T) {
+	for _, pfx := range []string{"::ffff:10.0.0.1/0", "::ffff:10.0.0.0/120"} {
+		if rk, err := evpnIPPrefixKey("65000:100", 0, pfx); err == nil {
+			t.Errorf("evpnIPPrefixKey(%s) = %+v, want an error", pfx, rk)
+		}
+	}
+	if _, err := evpnIPPrefixKey("65000:100", 0, "::/0"); err != nil {
+		t.Errorf("evpnIPPrefixKey(::/0): %v", err)
 	}
 }

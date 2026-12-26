@@ -1,6 +1,7 @@
 package gobgp
 
 import (
+	"errors"
 	"net/netip"
 	"slices"
 	"testing"
@@ -90,23 +91,183 @@ func TestDecodeSRPolicy_DefaultPreference(t *testing.T) {
 	}
 }
 
-// Non-Type-B segments (I/J/K, or here a Type A stand-in) are skipped.
-func TestDecodeSRPolicy_SkipNonTypeB(t *testing.T) {
+// A segment Vinbero cannot use as an SRv6 SID makes its whole Segment List
+// invalid (RFC 9256 Section 5.1). Dropping only that segment would install
+// <P1, PE> for <P1, X, PE>, steering off the path the sender asked for.
+func TestDecodeSRPolicy_UnusableSegmentInvalidatesItsList(t *testing.T) {
+	typeA := &gobgppkt.SegmentTypeA{Label: 16000}
 	p := srPolicyPath(t, 1, 100, "2001:db8::2",
 		&gobgppkt.TunnelEncapSubTLVSRSegmentList{
 			Segments: []gobgppkt.TunnelEncapSubTLVInterface{
-				&gobgppkt.SegmentTypeA{Label: 16000}, // unsupported -> skip
 				typeB(t, "fd00:200:0:1::"),
+				typeA,
+				typeB(t, "fd00:200:0:9::"),
 			},
 		},
 	)
-	got := decodeSRPolicy(p)
-	if got == nil || len(got.Candidates) != 1 {
-		t.Fatalf("decodeSRPolicy = %+v", got)
+	cp := decodeSRPolicy(p).Candidates[0]
+	if len(cp.SegmentList) != 0 || len(cp.SegmentLists) != 0 {
+		t.Fatalf("segments = %v, lists = %v, want none: the list is invalid", cp.SegmentList, cp.SegmentLists)
 	}
-	segs := got.Candidates[0].SegmentList
-	if len(segs) != 1 || segs[0] != netip.MustParseAddr("fd00:200:0:1::") {
-		t.Errorf("segments = %v, want [fd00:200:0:1::]", segs)
+	want := []bgp.InvalidSegmentList{{Index: 1, Reason: "segment 2 is of Type A, an SR-MPLS label, which an SRv6 headend cannot carry"}}
+	if !slices.Equal(cp.InvalidSegmentLists, want) {
+		t.Errorf("invalid lists = %v, want %v", cp.InvalidSegmentLists, want)
+	}
+}
+
+// unknownSegment stands for a segment type the decoder does not know, here
+// Type I (14).
+type unknownSegment struct{ gobgppkt.SegmentTypeA }
+
+func (u *unknownSegment) Serialize() ([]byte, error) { return []byte{14, 0}, nil }
+
+// The candidate path goes on with its other lists, the first valid one
+// leading; each refused list is recorded by its position with why.
+func TestDecodeSRPolicy_InvalidListsAreRefusedAndTheRestKept(t *testing.T) {
+	mixed := segList(t, 0, "fd00:1::1", "fd00:1::2")
+	mixed.Segments = slices.Insert(mixed.Segments, 1, gobgppkt.TunnelEncapSubTLVInterface(&gobgppkt.SegmentTypeA{Label: 16001}))
+	unknown := segList(t, 0, "fd00:3::1")
+	unknown.Segments = append(unknown.Segments, &unknownSegment{})
+	p := srPolicyPath(t, 1, 100, "2001:db8::2",
+		mixed,
+		segListExplicitWeight(t, 0, "fd00:4::1"),
+		segList(t, 2, "fd00:2::1", "fd00:2::2"),
+		unknown,
+		&gobgppkt.TunnelEncapSubTLVSRSegmentList{},
+	)
+	cp := decodeSRPolicy(p).Candidates[0]
+	if len(cp.SegmentLists) != 1 || cp.SegmentLists[0].Weight != 2 {
+		t.Fatalf("lists = %v, want only the third, of weight 2", cp.SegmentLists)
+	}
+	if !slices.Equal(cp.SegmentList, []netip.Addr{netip.MustParseAddr("fd00:2::1"), netip.MustParseAddr("fd00:2::2")}) {
+		t.Errorf("SegmentList = %v, want the valid list", cp.SegmentList)
+	}
+	want := []bgp.InvalidSegmentList{
+		{Index: 1, Reason: "segment 2 is of Type A, an SR-MPLS label, which an SRv6 headend cannot carry"},
+		{Index: 2, Reason: "its weight is 0"},
+		{Index: 4, Reason: "segment 2 is of segment type 14, which names no SRv6 SID Vinbero can use"},
+		{Index: 5, Reason: "it carries no segment"},
+	}
+	if !slices.Equal(cp.InvalidSegmentLists, want) {
+		t.Errorf("invalid lists =\n%v\nwant\n%v", cp.InvalidSegmentLists, want)
+	}
+}
+
+// A list of Type B segments only is used as before and refuses nothing.
+func TestDecodeSRPolicy_TypeBListsRefuseNothing(t *testing.T) {
+	cp := decodeSRPolicy(srPolicyPath(t, 1, 100, "2001:db8::2",
+		segList(t, 0, "fd00:1::1", "fd00:1::2"))).Candidates[0]
+	if len(cp.InvalidSegmentLists) != 0 || len(cp.SegmentList) != 2 {
+		t.Errorf("candidate = %+v, want the list used and nothing refused", cp)
+	}
+}
+
+// A path without the SR Policy tunnel, or with a tunnel of no Segment List,
+// is recorded as invalid as a whole (Index 0). A withdrawal is not judged.
+func TestDecodeSRPolicy_NoTunnelIsRecorded(t *testing.T) {
+	cp := decodeSRPolicy(srPolicyPath(t, 1, 100, "2001:db8::2")).Candidates[0]
+	if len(cp.InvalidSegmentLists) != 1 || cp.InvalidSegmentLists[0].Index != 0 {
+		t.Errorf("invalid lists = %v, want one entry for the path", cp.InvalidSegmentLists)
+	}
+	cp = decodeSRPolicy(srPolicyPath(t, 1, 100, "2001:db8::2", gobgppkt.NewTunnelEncapSubTLVSRPreference(0, 200))).Candidates[0]
+	want := []bgp.InvalidSegmentList{{Reason: "the SR Policy tunnel carries no Segment List"}}
+	if !slices.Equal(cp.InvalidSegmentLists, want) {
+		t.Errorf("invalid lists = %v, want %v", cp.InvalidSegmentLists, want)
+	}
+	w := srPolicyPath(t, 1, 100, "2001:db8::2")
+	w.Withdrawal = true
+	if got := decodeSRPolicy(w).Candidates[0].InvalidSegmentLists; got != nil {
+		t.Errorf("withdrawal invalid lists = %v, want none", got)
+	}
+}
+
+// typeJ is a Type J segment as RFC 9831 Section 2.8 puts it on the wire with
+// its SRv6 SID: an IPv6 link-local adjacency (interface IDs and node
+// addresses of both ends) and the SID, 58 octets of value.
+type typeJ struct {
+	gobgppkt.TunnelEncapSubTLV
+	sid netip.Addr
+}
+
+func (j *typeJ) Serialize() ([]byte, error) {
+	v := make([]byte, 58)
+	v[0] = 0x20 // S-flag: the SRv6 SID is present
+	copy(v[6:22], netip.MustParseAddr("fe80::1").AsSlice())
+	copy(v[26:42], netip.MustParseAddr("fe80::2").AsSlice())
+	copy(v[42:58], j.sid.AsSlice())
+	return append([]byte{byte(gobgppkt.TypeJ), byte(len(v))}, v...), nil
+}
+func (j *typeJ) DecodeFromBytes([]byte) error { return errors.New("not decoded") }
+func (j *typeJ) Len() int                     { return 60 }
+func (j *typeJ) String() string               { return "Type J" }
+func (j *typeJ) MarshalJSON() ([]byte, error) { return []byte(`"Type J"`), nil }
+
+// GoBGP does not decode segments of Type C to K. With RFC 7606 error
+// handling, which GoBGP turns on for every neighbor by default (TreatAsWithdraw
+// in SetDefaultNeighborConfigValues; Vinbero leaves it so), it discards
+// the Tunnel Encapsulation attribute that carries one and keeps the session
+// and the NLRI. The path then reaches Vinbero without a tunnel and its
+// candidate is invalid, never installed with the Type J segment left out.
+// The segment here is a well-formed Type J with its SRv6 SID; should GoBGP
+// start handing such segments over, this test fails and decodeSegment has to
+// learn them.
+func TestDecodeSRPolicy_TypeJOnTheWireLeavesTheCandidateInvalid(t *testing.T) {
+	p, err := encodeSRPolicyPath(bgp.SRPolicy{
+		Color:            100,
+		Endpoint:         netip.MustParseAddr("2001:db8::2"),
+		AdvertiseNextHop: netip.MustParseAddr("2001:db8::1"),
+		Candidates: []bgp.CandidatePath{{
+			Origin: bgp.OriginLocal, Distinguisher: 1,
+			SegmentList: []netip.Addr{netip.MustParseAddr("fd00:1::1"), netip.MustParseAddr("fd00:1::2")},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("encodeSRPolicyPath: %v", err)
+	}
+	// Put the Type J between the two Type B segments of the UPDATE Vinbero
+	// itself sends for the policy (ORIGIN, NO_ADVERTISE, Tunnel
+	// Encapsulation, MP_REACH_NLRI).
+	tlvs, _ := findSRPolicyTunnel(p.Attrs)
+	var list *gobgppkt.TunnelEncapSubTLVSRSegmentList
+	for _, tlv := range tlvs {
+		if l, ok := tlv.(*gobgppkt.TunnelEncapSubTLVSRSegmentList); ok {
+			list = l
+		}
+	}
+	if list == nil || len(list.Segments) != 2 {
+		t.Fatalf("encoded tunnel = %v, want one list of two segments", tlvs)
+	}
+	list.Segments = slices.Insert(list.Segments, 1, gobgppkt.TunnelEncapSubTLVInterface(&typeJ{sid: netip.MustParseAddr("fd00:5::e")}))
+	raw, err := gobgppkt.NewBGPUpdateMessage(nil, p.Attrs, nil).Serialize()
+	if err != nil {
+		t.Fatalf("serialize: %v", err)
+	}
+	msg, err := gobgppkt.ParseBGPMessage(raw)
+	var me *gobgppkt.MessageError
+	if !errors.As(err, &me) || me.ErrorHandling != gobgppkt.ERROR_HANDLING_ATTRIBUTE_DISCARD {
+		t.Fatalf("parse error = %v, want an attribute discard", err)
+	}
+	upd := msg.Body.(*gobgppkt.BGPUpdate)
+	var nlri gobgppkt.NLRI
+	for _, a := range upd.PathAttributes {
+		if mp, ok := a.(*gobgppkt.PathAttributeMpReachNLRI); ok && len(mp.Value) == 1 {
+			nlri = mp.Value[0].NLRI
+		}
+	}
+	if nlri == nil {
+		t.Fatalf("parsed UPDATE kept no SR Policy NLRI: %v", upd.PathAttributes)
+	}
+	got := &apiutil.Path{Family: gobgppkt.RF_SR_POLICY_IPv6, Nlri: nlri, Attrs: upd.PathAttributes}
+	pol := decodeSRPolicy(got)
+	if pol == nil || pol.Color != 100 || pol.Endpoint != netip.MustParseAddr("2001:db8::2") {
+		t.Fatalf("decodeSRPolicy = %+v, want the policy of color 100 to 2001:db8::2", pol)
+	}
+	cp := pol.Candidates[0]
+	if len(cp.SegmentList) != 0 || len(cp.SegmentLists) != 0 {
+		t.Errorf("segments = %v, want none", cp.SegmentList)
+	}
+	if len(cp.InvalidSegmentLists) != 1 || cp.InvalidSegmentLists[0].Index != 0 {
+		t.Errorf("invalid lists = %v, want the missing tunnel", cp.InvalidSegmentLists)
 	}
 }
 

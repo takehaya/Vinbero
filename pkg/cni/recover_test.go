@@ -552,6 +552,52 @@ func TestSweepWithoutDaemon(t *testing.T) {
 	}
 }
 
+// The sweep asks the command's vinberod, not the one at the server its
+// record names: after the operator moves vinberod's address, the old one
+// never answers, and an L2 record (which needs vinberod's answer) would keep
+// its lease for good.
+func TestSweepAsksTheCommandsDaemon(t *testing.T) {
+	sweepEvery(t, 0)
+	p, r, dir := newTestPlugin(t, "10.200.1.5/24")
+	moved := &fakeDaemon{r: &recorder{down: true}, attached: map[string]bool{}}
+	current := p.Daemon("")
+	var asked []string
+	p.Daemon = func(server string) Daemon {
+		asked = append(asked, server)
+		if server == "http://10.0.0.1:8080" {
+			return moved
+		}
+		return current
+	}
+	if _, err := p.Add(testArgsL2("gone", "")); err != nil {
+		t.Fatal(err)
+	}
+	s := &Store{Dir: dir}
+	a, _, _ := s.Get("gone", "net1")
+	a.Conf = []byte(strings.Replace(string(a.Conf), `"type":"vinbero"`, `"type":"vinbero","server":"10.0.0.1:8080"`, 1))
+	if err := s.Put(a); err != nil {
+		t.Fatal(err)
+	}
+	delete(r.links, a.HostVeth)
+	r.calls, r.ipamDels, asked = nil, nil, nil
+
+	if err := p.Del(testArgsL2("other", "")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := s.Get("gone", "net1"); ok {
+		t.Errorf("the gone pod's record stayed; vinberod asked at %v, calls %v", asked, r.calls)
+	}
+	if callIndex(r.calls, "rpc ac-remove tenant-l2 "+a.HostVeth) < 0 {
+		t.Errorf("calls %v, want the gone pod's AC removed by the command's vinberod", r.calls)
+	}
+	if !slices.ContainsFunc(r.ipamDels, func(o Owner) bool { return o.ContainerID == "gone" }) {
+		t.Errorf("IPAM DEL owners = %+v, want the gone pod's", r.ipamDels)
+	}
+	if slices.Contains(asked, "http://10.0.0.1:8080") {
+		t.Errorf("vinberod asked at %v, want only the command's server", asked)
+	}
+}
+
 // Between sweeps a command does not look.
 func TestSweepInterval(t *testing.T) {
 	sweepEvery(t, time.Hour)

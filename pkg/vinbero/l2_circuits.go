@@ -27,6 +27,9 @@ type l2CircuitMaps interface {
 	HasHeadendL2(ifindex uint32) (bool, error)
 	DeleteHeadendL2Where(match func(ifindex uint32) bool) (int, error)
 	ListHeadendL2() (map[bpf.HeadendL2Key]*bpf.HeadendEntry, error)
+	// CheckBdLocalEsi warns about the BDs whose ports on a segment get no
+	// per-port table (CheckSetups).
+	CheckBdLocalEsi() error
 }
 
 // l2CircuitStore keeps the circuit records. *netresource.ResourceManager
@@ -151,18 +154,13 @@ func indexOfCircuit(recs []netresource.ManagedL2Circuit, ifindex uint32, vlan ui
 // Create writes the circuit and saves it. The entry it replaces, if any, is
 // read first: when the write, the check that the interface still exists or
 // the save fails, the map gets that entry back, so a failed create changes
-// neither the map nor the state file. A created circuit that is part of a
-// bridge-domain setup the data plane cannot serve is logged
-// (l2_setup_check.go).
+// neither the map nor the state file. The caller passes the circuits a
+// request created to CheckCreated, which logs those that are part of a
+// bridge-domain setup the data plane cannot serve (l2_setup_check.go).
 func (c *L2Circuits) Create(ckt L2Circuit) error {
 	c.mu.Lock()
-	err := c.createLocked(ckt)
-	c.mu.Unlock()
-	if err != nil {
-		return err
-	}
-	c.checkSetup(ckt)
-	return nil
+	defer c.mu.Unlock()
+	return c.createLocked(ckt)
 }
 
 func (c *L2Circuits) createLocked(ckt L2Circuit) error {

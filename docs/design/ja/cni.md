@@ -29,7 +29,7 @@ pod netns                              node (host netns)
 ```
 
 - pod 側には IPAM のアドレスを /32 で付けます。IPAM が返した prefix (例: /16) と IPAM の `routes` は、どこにも付けない gateway `169.254.1.1` 経由の経路にします (`onlink`)。gateway の neighbour は host veth の MAC で permanent に置くので、pod は ARP を出しません。host veth には作成時にランダムな locally-administered unicast MAC (`IFLA_ADDRESS`、`NET_ADDR_SET`) を明示して付け、systemd-udev の既定の `MACAddressPolicy=persistent` が作成後に MAC を書き換えないようにします。primary network の default route には触れません。IPAM が `0.0.0.0/0` を返すと ADD は失敗し、primary の経路と同じ宛先の経路も置き換えずに失敗させます
-- host 側の veth は VRF device に enslave します。同じ node の pod 間は kernel の VRF table で折り返します。VRF は vinberod が作る (plugin の `VrfCreate` か config の `vrfs.entries[]`) ので、table は IPv4 / IPv6 の unreachable default で終わります ([vrf.md](vrf.md#kernel-device-facet))。pod が net1 に送った宛先が VRF table にも headend の表にも無ければ、node の kernel が止めて ICMP unreachable を返し、main table には進みません
+- host 側の veth は VRF device に enslave します。同じ node の pod 間は kernel の VRF table で折り返します。VRF は vinberod が `VrfCreate` か config の `vrfs.entries[]` で作るので、config の `vrfs.entries[]` が `no_unreachable_default` を指定せず、`internal.bpf.fib_lookup_tbid` が `off` でなく、kernel が `BPF_FIB_LOOKUP_TBID` に対応していれば、table は IPv4 / IPv6 の unreachable default で終わります ([vrf.md](vrf.md#kernel-device-facet)、[テナントの分離](#テナントの分離))。この unreachable default がある間、pod が net1 に送った宛先が VRF table にも headend の表にも無ければ、node の kernel が止めて ICMP unreachable を返し、main table には進みません
 - host 側に pod の /32 を `proto static` で VRF table に入れます。vinberod の route watcher は redistribute `static` が RTPROT_STATIC だけを拾うので、これが VPNv4 広告の起点になります。pod の permanent neighbour も入れ、End.DT4 の decap 後の `bpf_fib_lookup` が NO_NEIGH に落ちないようにします。binding の `endpoint_behavior` に control plane plugin の codepoint を書くと、同じ /32 を End.DT4 の SID ではなく plugin の SID で広告します ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。CNI plugin の動作は変わりません
 - host veth は `DeviceAttach` で XDP / TC に載せ、`VrfAcAdd` で VRF の ingress AC にします
 - MTU は既定で 1436 です。1500 の underlay から外側 IPv6 header (40) と SID 1 つの SRH (8 + 16) を引いた値です
@@ -83,7 +83,7 @@ ADD は次の順に進みます。
 1. attachment を、アドレス無しで `dataDir` に記録します。network configuration と `CNI_ARGS` を含むので、次の手順の途中で plugin や node が止まっても、DEL と掃除はこの記録で lease を解放できます。CNI の結果を保存していない sandbox に DEL を送らない runtime (containerd) でも、掃除が片付けます。IPAM ADD が失敗したときは、lease を書いた後に失敗したのかもしれないので、IPAM DEL を行い、記録を消してエラーを返します (IPAM plugin が無く、起動できなかったときは IPAM DEL を行いません)。IPAM plugin が応答の前に止まったとき (2 分の期限切れや signal)、結果を読めず IPAM DEL も失敗したとき、IPAM DEL が「後でやり直せ」(CNI の error code 11) を返したときは、lease が残っているかもしれないので記録を残し、DEL か掃除が lease を解放します。ADD と IPAM DEL の両方がそれ以外のエラーを返したときは、記録を残しません。IPAM plugin が拒否する設定では後の IPAM DEL も失敗し続け、pod の再試行のたびに記録が増えるためです
 2. IPAM ADD で IPv4 アドレスを得て、記録に書き足します。以降で失敗したときは DEL と同じ手順で巻き戻します
 3. veth を作り、pod 側の TX checksum offload を切ってから (`txChecksumOffload: true` なら切りません)、pod 側を設定します。作った直後の確認で失敗したときは、作った veth を消し、IPAM の lease と記録だけを戻します。消す前に veth が消えていても、消えたものとして扱います
-4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます。この ADD が VRF を作り、その後の bind を vinberod が拒否したときは、作った VRF を消します。誤った `tableId` の VRF が残ると、直した設定の ADD が失敗し続けるためです。ADD の前から kernel にあった VRF (`VrfCreate` は同じ名前の device を引き取ります) と、ほかの interface が入っている VRF は消しません。vinberod は VRF の有無を自分の記録で答えるので、ADD は bind の前に device を確かめます。device が Vinbero の外で消された、別の table で作り直された、同じ table で作り直された (ifindex が記録と違う) のどれかなら、その旨のエラーを返します。直すには vinberod を再起動します。再起動は、消えた device を作り直し、広告用の SID も割り当て直します。手で入れた SID は、その VRF を指していれば作り直してください ([vrf.md](vrf.md))。同じ名前の device が VRF でないか別の table にある場合は、先にその device を消してください。残っていると vinberod は起動しません
+4. VRF が無ければ `VrfCreate` を呼び、必要なら `VrfBgpBind` を呼びます。この ADD が VRF を作り、その後の bind を vinberod が拒否したときは、作った VRF を消します。誤った `tableId` の VRF が残ると、直した設定の ADD が失敗し続けるためです。前の ADD が VRF を作り、bind の応答を得なかった場合 (timeout した場合や、`VrfCreate` の後、bind の前に plugin が止められた場合) も同じです。plugin は、自分が作った VRF に bind の前に印 (`dataDir` の `.unbound-vrf-<vrf>`) を付けるので、後の ADD は、bind を vinberod に拒否されたとき、印の付いた VRF を消します。印は device の ifindex と kernel の boot ID を持ち、VRF に binding ができたとき (設定どおりのものでも別のものでも)、VRF の device か table が plugin の作ったものでなくなったとき (VRF が作り直されたとき)、その後 node が再起動したときに消えます。これらの VRF は消しません。VRF と違う `tableId` の ADD は、bind の前の table の確認で止まり、何も消しません。元の設定の ADD が bind を拒否される前に設定を直した場合は、`vinbero vrf delete` で VRF を消してください。ADD の前から kernel にあった VRF (`VrfCreate` は同じ名前の device を引き取ります) と、ほかの interface が入っている VRF は消しません。vinberod は VRF の有無を自分の記録で答えるので、ADD は bind の前に device を確かめます。device が Vinbero の外で消された、別の table で作り直された、同じ table で作り直された (ifindex が記録と違う) のどれかなら、その旨のエラーを返します。直すには vinberod を再起動します。再起動は、消えた device を作り直し、広告用の SID も割り当て直します。手で入れた SID は、その VRF を指していれば作り直してください ([vrf.md](vrf.md))。同じ名前の device が VRF でないか別の table にある場合は、先にその device を消してください。残っていると vinberod は起動しません
 5. VRF の device が `tableId` の table を持つ VRF として host にあることを確かめ、host veth を enslave し、`VrfAcAdd`、`DeviceAttach` を呼びます。AC には、veth が消えたら vinberod が外す印 (`remove_with_interface`) を付けます
 6. 最後に VRF table へ /32 と neighbour を入れます。veth が data plane に載ってから広告が出ます
 
@@ -124,7 +124,7 @@ L3 mode の ADD の途中で vinberod に届かなかった場合も、veth、IP
 
 ### pod が DEL なしに消えたとき
 
-runtime の crash や node の再起動では、DEL が一度も来ないまま pod の netns が消えることがあります。veth の対は netns と一緒に消えるので、host veth の無い記録の pod はもう interface を持ちません。ADD と DEL は、前の掃除から 10 秒以上経っていれば、自分の処理の後に `dataDir` の記録を調べ、host veth が無いものを DEL と同じ手順で片付けます。IPAM DEL は、記録に残した ADD の network configuration と `CNI_ARGS` で、その pod の container ID と interface 名に対して実行します。vinberod には待たずに 1 回だけ頼みます。L3 mode の記録は、届かなくても lease と記録を片付けます (AC は上と同じく vinberod が外します)。L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録は、DEL と同じく vinberod に届くまで lease と記録を残し、次の掃除でやり直します。veth の MAC を持たない記録 (veth を作る前に止まった ADD の記録) は、mode によらず lease を解放して記録を消します ([ADD / DEL / CHECK](#add--del--check))。片付けた数は op log の `swept` に出ます。前の掃除の時刻は `dataDir` の `.swept` の mtime です。
+runtime の crash や node の再起動では、DEL が一度も来ないまま pod の netns が消えることがあります。veth の対は netns と一緒に消えるので、host veth の無い記録の pod はもう interface を持ちません。ADD と DEL は、前の掃除から 10 秒以上経っていれば、自分の処理の後に `dataDir` の記録を調べ、host veth が無いものを DEL と同じ手順で片付けます。IPAM DEL は、記録に残した ADD の network configuration と `CNI_ARGS` で、その pod の container ID と interface 名に対して実行します。vinberod には待たずに 1 回だけ、記録の `server` ではなく command の `server` で頼みます。node の vinberod は 1 つで、記録を書いた後に operator がその address を変えていれば、古い address からは応答が来ないためです。L3 mode の記録は、届かなくても lease と記録を片付けます (AC は上と同じく vinberod が外します)。L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録は、DEL と同じく vinberod に届くまで lease と記録を残し、次の掃除でやり直します。veth の MAC を持たない記録 (veth を作る前に止まった ADD の記録) は、mode によらず lease を解放して記録を消します ([ADD / DEL / CHECK](#add--del--check))。片付けた数は op log の `swept` に出ます。前の掃除の時刻は `dataDir` の `.swept` の mtime です。
 
 掃除は 1 回につき 5 秒で打ち切り、残りは次の掃除に回します。掃除は command の結果を返す前に走るので、node の再起動後に記録が多く残っていても、pod の ADD が runtime の期限を超えないようにするためです。期限は IPAM DEL と vinberod の RPC にも効き、期限が来ると IPAM plugin の process も止めて記録を残します。vinberod には記録 1 つにつき 2 秒まで頼みます。応答が無ければ、その回の掃除では以後 vinberod に頼まず、応答の要る記録 (L2 mode の記録と、vinberod が印を返さなかった L3 mode の記録) を次の掃除に回し、応答の要らない記録だけを片付けます。片付ける順は毎回変えるので、いつも期限まで終わらない記録があっても、ほかの記録の片付けは進みます。
 
@@ -142,7 +142,7 @@ ADD / DEL / CHECK は、その attachment (container ID と interface 名) の l
 
 複数の attachment が共有するものは、`dataDir` の 2 つの lock で守ります。
 
-- `.node.lock` は、VRF と binding の作成 (`VrfCreate` と `VrfBgpBind`) を 1 つずつ行うための lock です。ADD は先に lock を取らずに `VrfShow` と `VrfBgpList` で確かめ、足りないものがあるときだけ lock を取り、確かめ直してから作ります。同じ VRF の最初の pod が同時に来ても、bind するのは 1 つで、残りは既存の binding を確かめます (`VrfBgpBind` は既存の binding を置き換えるためです)。確認は lock の外なので、応答しない vinberod に同時に来た ADD は、それぞれの timeout だけ待ち、1 つずつ順に待つことはありません。`VrfShow` には `skip_member_check` を付け、vinberod に host の interface をすべて読ませません ([vrf.md](vrf.md))
+- `.node.lock` は、VRF と binding の作成 (`VrfCreate` と `VrfBgpBind`) を 1 つずつ行うための lock で、作ってまだ bind していない VRF の印 (`.unbound-vrf-<vrf>`) も守ります。そうした VRF が bind 済みだと分かった ADD は、この lock を待たずに取れたときだけ印を消し、取れなければ印を後の ADD に任せます。ADD は先に lock を取らずに `VrfShow` と `VrfBgpList` で確かめ、足りないものがあるときだけ lock を取り、確かめ直してから作ります。同じ VRF の最初の pod が同時に来ても、bind するのは 1 つで、残りは既存の binding を確かめます (`VrfBgpBind` は既存の binding を置き換えるためです)。確認は lock の外なので、応答しない vinberod に同時に来た ADD は、それぞれの timeout だけ待ち、1 つずつ順に待つことはありません。`VrfShow` には `skip_member_check` を付け、vinberod に host の interface をすべて読ませません ([vrf.md](vrf.md))
 - `.marker.lock` は、停止の印 (`.daemon-unreachable`) と掃除の印 (`.swept`) を読み書きするための lock です。持つのは file を読み書きする間だけで、RPC をまたぎません。そのため、attachment を片付ける command が、別の command の RPC を待つことはありません
 
 L2 mode の bridge domain の確認と bridge の hardening は lock を取りません。hardening は決まった値を書くだけなので、同時に行っても結果は同じです。
@@ -267,7 +267,7 @@ iptables -t nat -I POSTROUTING 1 -o vb+ -j RETURN
 ## 導入
 
 1. 各 node を [上記](#node-の準備) のとおり準備します
-2. 各 node に binary を `/opt/cni/bin/vinbero` として置きます (`type` の値が binary 名です)。DaemonSet の initContainer で配る形を想定しています
+2. `make build` で生成される `out/bin/vinbero-cni` を、各 node に `/opt/cni/bin/vinbero` として置きます (`type` の値が binary 名)。v0.1.1 より後の release では `vinbero-cni_<version>_linux_amd64` としても配布します。それまでは build してください。`scripts/install_vinbero.sh` が入れるのは `vinberod` と `vinbero` だけで、この binary は DaemonSet の initContainer で配る形を想定しています
 3. vinberod を host network で `--bgp-enabled` を付けて動かし、上の設定を入れます
 4. NAD を作ります
 
@@ -295,7 +295,7 @@ pod は `k8s.v1.cni.cncf.io/networks: tenant-a` の annotation で接続しま�
 NAD ごとに VRF が分かれ、pod の通信は次のように VRF の中に閉じます。
 
 - pod の /32 は NAD の `tableId` の VRF table に入り、permanent neighbour は pod ごとの host veth に付きます
-- host veth はその VRF の AC なので、pod が net1 に送った packet は、その VRF の headend entry だけで引かれます。一致しなければ、global VRF も別の VRF も引かずに kernel へ渡し、kernel はその VRF table を引きます。table に無い宛先は unreachable default で止まります。kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合と `internal.bpf.fib_lookup_tbid: "off"` の場合は unreachable default が入らず、table に無い宛先は main table へ進みます ([vrf.md](vrf.md#encap-の外側の経路))
+- host veth はその VRF の AC なので、pod が net1 に送った packet は、その VRF の headend entry だけで引かれます。一致しなければ、global VRF も別の VRF も引かずに kernel へ渡し、kernel はその VRF table を引きます。table に無い宛先は unreachable default で止まります。config の `vrfs.entries[]` がその VRF に `no_unreachable_default` を指定した場合、kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合、`internal.bpf.fib_lookup_tbid: "off"` の場合は unreachable default が入らず、table に無い宛先は main table へ進みます ([vrf.md](vrf.md#encap-の外側の経路))
 - 別の node の pod の /32 は、受信した経路の RT がその VRF の import RT に一致したときだけ、その VRF の headend entry になります
 
 そのため pod が net1 で届くのは、同じ VRF の pod (同じ node なら VRF table で、別の node なら SRv6 で) と、その VRF が import した経路の宛先です。VRF table が unreachable default で終わらない上の場合は、main table の宛先にも届きます。NET_ADMIN を持つ pod が net1 経由の経路を足しても、別の VRF の pod へは encap されません。tenant の AC から来た packet は node の local SID も使えないので、別の VRF の End.DT4 の SID を宛先にしても decap されません ([vrf.md](vrf.md#local-sid-と-ac))。
@@ -414,7 +414,7 @@ CHECK は記録、IPAM CHECK、pod の on-link アドレス (`txChecksumOffload`
 
 daemon を再起動しても、bridge facet と member、binding、VRF の vrf_id、実行時 AC、L2 回線は state file から戻り、BGP から RT2/RT3/FDB/peer を受け直します。再起動した daemon は、CNI を呼び直さずに既存の L2 pod を転送します ([persistence.md](persistence.md))。
 
-ADD の成功は、全 remote PE がこの node を受け入れたことを意味しません。bridge domain が flood の上限 (remote PE 32 台) に達した node や、remote peer を入れられなかった node があると、あふれた相手には届きません。daemon の log に `maximum number of peers` が出ます。operator は `vinbero bd-peer list --bd-id N` と daemon の log で、参加 node 数と peer を確認します。
+ADD の成功は、すべての remote PE がこの node の経路をすでに入れたことを意味しません。remote node の bridge domain で peer の範囲に空き index が無い場合 (flood slot 32 個がすべて埋まっているときなど)、その経路はすぐには入らず、daemon の log に `EVPN route not installed: the bridge domain has no free peer index` と出ます。同じ範囲の index が空いた時点で経路が入ります。operator は `vinbero bd-peer list --bd-id N` と daemon の log で、参加 node 数と peer を確認します。
 
 ## pod の TX checksum offload
 
@@ -443,7 +443,7 @@ veth は TX checksum offload を持ちます。そのため、設定を変えな
 - 1 つの pod に、同じ subnet (または同じ `routes` の宛先) を持つ 2 つの NAD は付けられません。pod の経路表は 1 つなので、2 つ目の ADD は失敗します。L3 mode では同じ宛先の経路を足せずに失敗し、L2 mode ではアドレスを付ける前に pod の経路を調べ、同じ subnet の経路が別の interface にあれば失敗します。subnet が重なるだけで同じでなければ ADD は通りますが、重なる範囲の宛先には prefix の長い方の network が使われます
 - vinberod を再起動しても、network configuration から作った binding、plugin が足した AC、VRF の vrf_id は state file から戻るので、pod は再起動後も同じ VRF に分類され、同じ RD と RT で広告されます。config が同じ VRF を bind していれば config の binding が使われます
 - node を再起動すると、Multus が CNI の設定を書き直す前に kubelet が pod の sandbox を作り直すことがあります。その pod は primary network だけで Running になり、net1 がありません。`k8s.v1.cni.cncf.io/network-status` annotation は古い値のままなので、再起動後は pod の中で net1 を確認し、無ければ pod を作り直してください
-- vinberod が `settings.l2.bum_mode: xdp` で動いている node では、host veth の attach mode は `internal.bpf.device_mode` と同じでなければなりません。`device_mode: driver` の node では `deviceMode: driver` を指定しないと ADD が失敗します
+- いずれかの bridge domain が xdp モードで動いている node (`settings.l2.bum_mode: xdp` または `settings.l2.bridge_domains[]` の上書きがあり、host が xdp モードに対応している場合) では、host veth の attach mode は `internal.bpf.device_mode` と一致させる必要があります。`device_mode: driver` の node では `deviceMode: driver` を指定しないと ADD が失敗します
 - `deviceMode: driver` (veth の native XDP) では、host veth へ redirect した frame を pod 側 veth が受け取るために、pod 側 veth にも XDP program か GRO が要ります。plugin はそれを設定しないので、既定の `generic` を使ってください
 - MTU は SID 1 つの SRH を前提にしています。SR Policy で transport SID を足す場合や underlay の MTU が違う場合は `mtu` で指定してください。L2 mode は内側 Ethernet のぶん 14 byte 小さい 1422 が既定です
 - L2 mode の BUM は TC が既定 (`settings.l2.bum_mode: tc`)、attach mode は generic です。XDP BUM と native attach での L2 pod は、MAC の即時撤回と pod 側 veth の受信条件を別に扱うため、今は TC/generic を使ってください

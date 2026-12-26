@@ -85,9 +85,12 @@ provision:
 # hosts) ship CONFIG_NET_VRF=m unloaded, so `ip link add ... type vrf`
 # inside each PE container would silently fail and FRR / Vinbero would
 # come up without their customer VRF. Best-effort load; the local
-# `make` already worked before this line.
+# `make` already worked before this line. `bonding` (the dual-homed CE of
+# evpn-multihoming) is loaded here with max_bonds=0: loaded on demand from
+# the container, it would add a bond0 to the host.
 deploy:
 	@sudo modprobe vrf 2>/dev/null || true
+	@sudo modprobe bonding max_bonds=0 2>/dev/null || true
 	sudo env CPLANE_BACKEND="$(CPLANE_BACKEND)" containerlab -t $(TOPO) deploy
 
 destroy:

@@ -227,3 +227,62 @@ func TestDownlinkVRFScope(t *testing.T) {
 		}
 	}
 }
+
+// downlink_vrf places the downlinks in that VRF, as the built-in applier
+// places the downlinks of ST1s delegated from a non-empty mup_vrf. Without
+// it the downlinks stay in the global VRF. Uplinks carry no VRF: the host
+// puts them in the context's MUP instance.
+func TestDownlinkVRFPlacesTheDownlinks(t *testing.T) {
+	grants := testGrants
+	grants.VRFs = []string{"vrf-mobile"}
+	for _, tc := range []struct{ extra, want string }{
+		{``, ""},
+		{`,"downlink_vrf":"global"`, "global"},
+		{`,"downlink_vrf":"vrf-mobile"`, "vrf-mobile"},
+	} {
+		r := &recorder{}
+		c, err := New(inputConfig(`,"observe_only":false`+tc.extra), grants, r, nil)
+		if err != nil {
+			t.Fatalf("%q: %v", tc.extra, err)
+		}
+		c.Update(replay(fixtures(t, 256)))
+		if len(r.sets) != 1 || len(r.sets[0].Headends) != 1 || len(r.sets[0].Uplinks) != 1 {
+			t.Fatalf("%q: sets %+v, want one downlink and one uplink", tc.extra, r.sets)
+		}
+		if got := r.sets[0].Headends[0].Entry.VRF; got != tc.want {
+			t.Errorf("%q: downlink VRF %q, want %q", tc.extra, got, tc.want)
+		}
+	}
+}
+
+// A downlink_vrf that can never be written is refused when the instance is
+// configured: an empty name, which is not read as the global VRF, and, for a
+// controller with a client, a VRF the grants do not hold, whose downlinks
+// the host would refuse. The observing build reads no grants and takes any
+// name.
+func TestDownlinkVRFRefusedWhenItCannotBeWritten(t *testing.T) {
+	grants := testGrants
+	grants.VRFs = []string{"vrf-mobile"}
+	for name, tc := range map[string]struct {
+		extra  string
+		grants cplane.Grants
+		want   string
+	}{
+		"empty":        {`,"downlink_vrf":""`, grants, "must not be empty"},
+		"not-granted":  {`,"downlink_vrf":"vrf-other"`, grants, "downlink_vrf vrf-other is outside the registration's VRFs (vrf-mobile)"},
+		"none-granted": {`,"downlink_vrf":"vrf-mobile"`, testGrants, "outside the registration's VRFs (none)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := New(inputConfig(tc.extra), tc.grants, &recorder{}, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err %v, want %q", err, tc.want)
+			}
+		})
+	}
+	if _, err := New(inputConfig(`,"downlink_vrf":"vrf-other"`), cplane.Grants{}, nil, nil); err != nil {
+		t.Fatalf("observer refused a VRF name: %v", err)
+	}
+	if _, err := New(inputConfig(`,"downlink_vrf":""`), cplane.Grants{}, nil, nil); err == nil {
+		t.Fatal("observer took an empty downlink_vrf")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
 	"github.com/takehaya/vinbero/sdk/go/cplane/mup"
@@ -17,10 +18,13 @@ import (
 )
 
 type operatorConfig struct {
-	Context     string `json:"context"`
-	Source      string `json:"source"`
-	ArgsOffset  *uint8 `json:"args_offset"`
-	ObserveOnly *bool  `json:"observe_only"`
+	Context    string `json:"context"`
+	Source     string `json:"source"`
+	ArgsOffset *uint8 `json:"args_offset"`
+	// DownlinkVRF is the VRF of the downlink headend entries
+	// (mup.DownlinkContext.VRF). Absent is the global VRF.
+	DownlinkVRF *string `json:"downlink_vrf"`
+	ObserveOnly *bool   `json:"observe_only"`
 }
 
 // CompositionClient receives complete desired forwarding sets.
@@ -50,9 +54,10 @@ type Controller struct {
 // grants is what the registration granted (guest.Grants in WASM). A
 // controller with a client leaves out of its composition the sessions
 // whose entries the grants, or the context's MUP output scope in input, do
-// not allow, since the host refuses a composition holding any of them. A
-// controller without a client writes nothing, so it does not read grants
-// and counts every buildable entry.
+// not allow, since the host refuses a composition holding any of them, and
+// refuses a downlink_vrf the grants do not hold. A controller without a
+// client writes nothing, so it does not read grants and counts every
+// buildable entry.
 func New(input cplane.InputConfig, grants cplane.Grants, client CompositionClient, log func(cplane.LogLevel, string)) (*Controller, error) {
 	var config operatorConfig
 	d := json.NewDecoder(bytes.NewReader(input.Payload))
@@ -69,6 +74,10 @@ func New(input cplane.InputConfig, grants cplane.Grants, client CompositionClien
 	}
 	if config.Context == "" || config.ArgsOffset == nil || *config.ArgsOffset > 7 {
 		return nil, fmt.Errorf("context and explicit args_offset (0..7) are required")
+	}
+	downlinkVRF, err := resolveDownlinkVRF(config.DownlinkVRF, grants, client != nil)
+	if err != nil {
+		return nil, err
 	}
 	v, err := routes.NewView(input, routes.Limits{})
 	if err != nil {
@@ -105,9 +114,35 @@ func New(input cplane.InputConfig, grants cplane.Grants, client CompositionClien
 		log = func(cplane.LogLevel, string) {}
 	}
 	return &Controller{engine: engine, down: down, up: up,
-		downContext: mup.DownlinkContext{Source: source, ArgsOffset: *config.ArgsOffset},
+		downContext: mup.DownlinkContext{Source: source, ArgsOffset: *config.ArgsOffset, VRF: downlinkVRF},
 		observeOnly: observeOnly, client: client, log: log,
 		scope: newOutputScope(input, config.Context, grants)}, nil
+}
+
+// resolveDownlinkVRF checks the configured downlink VRF. Absent is the
+// global VRF; an empty name is refused rather than read as global, so a
+// typo does not pass for the default. A controller with a client also needs
+// a VRF other than the global one in the grants: the host refuses a
+// composition with a headend entry in any other VRF, and grants are fixed
+// for an instance, so every downlink would be left out of every revision.
+// The name must also be an existing VRF; the host refuses the whole
+// composition until it exists.
+func resolveDownlinkVRF(configured *string, grants cplane.Grants, writes bool) (string, error) {
+	if configured == nil {
+		return "", nil
+	}
+	vrf := *configured
+	if vrf == "" {
+		return "", fmt.Errorf("downlink_vrf must not be empty; omit it for the global VRF")
+	}
+	if writes && vrf != "global" && !slices.Contains(grants.VRFs, vrf) {
+		granted := "none"
+		if len(grants.VRFs) > 0 {
+			granted = strings.Join(grants.VRFs, ", ")
+		}
+		return "", fmt.Errorf("downlink_vrf %s is outside the registration's VRFs (%s)", vrf, granted)
+	}
+	return vrf, nil
 }
 
 // Update applies a batch and reconciles the latest complete route view.

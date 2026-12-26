@@ -9,6 +9,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/cilium/ebpf"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
@@ -100,6 +101,20 @@ func (f *serviceFake) ListBdPeers() (map[bpf.BdPeerKey]*bpf.HeadendEntry, error)
 }
 func (f *serviceFake) ListFdb() (map[bpf.FdbKey]*bpf.FdbEntry, error) {
 	return cloneMap(f.fdbEntries), nil
+}
+func (f *serviceFake) GetFdb(bd uint16, mac net.HardwareAddr) (*bpf.FdbEntry, error) {
+	return getFdbIn(f.fdbEntries, bd, mac)
+}
+
+// getFdbIn is GetFdb over the FDB entries: a copy, or an error for a MAC
+// it does not hold.
+func getFdbIn(entries map[bpf.FdbKey]*bpf.FdbEntry, bd uint16, mac net.HardwareAddr) (*bpf.FdbEntry, error) {
+	e := entries[fk(bd, mac)]
+	if e == nil {
+		return nil, ebpf.ErrKeyNotExist
+	}
+	c := *e
+	return &c, nil
 }
 func (f *serviceFake) ListBdPeerRemotes() (map[bpf.BdPeerKey][][bpf.IPv6AddrLen]byte, error) {
 	return cloneMap(f.peerRemotes), nil
