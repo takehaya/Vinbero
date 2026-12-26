@@ -1751,10 +1751,10 @@ func TestTheRestoredStateKeepsNoAdvertisedRoute(t *testing.T) {
 	}
 }
 
-// Declarations applied together go in applyOrder: the local SID set first,
-// then the newer of ADVERTISE and COMPOSITION in the places the two kinds
-// take, the rest in commit order. A retry of held declarations, which come
-// from a map, goes in the same order.
+// Declarations applied together go in applyOrder: the newer of ADVERTISE
+// and COMPOSITION first, in the places the two kinds take, the rest in
+// commit order. A retry of held declarations, which come from a map, goes
+// in the same order.
 func TestApplyOrder(t *testing.T) {
 	const (
 		ls   = v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID
@@ -1765,8 +1765,8 @@ func TestApplyOrder(t *testing.T) {
 	for _, tc := range []struct {
 		in, want []uint64
 	}{
-		{[]uint64{1, 2, 3, 4}, []uint64{4, 3, 2, 1}}, // comp 1, v4 2, adv 3, ls 4: adv 3 takes comp 1's place
-		{[]uint64{2, 3, 4, 7}, []uint64{4, 2, 7, 3}}, // comp 7 is the newer
+		{[]uint64{1, 2, 3, 4}, []uint64{3, 2, 1, 4}}, // comp 1, v4 2, adv 3, ls 4: adv 3 takes comp 1's place
+		{[]uint64{2, 3, 4, 7}, []uint64{2, 7, 4, 3}}, // comp 7 is the newer
 		{[]uint64{1, 3, 5, 6}, []uint64{3, 5, 1, 6}}, // both ADVERTISEs go before comp 1, v4 6 keeps its place
 		{[]uint64{2, 3, 5}, []uint64{2, 3, 5}},
 	} {

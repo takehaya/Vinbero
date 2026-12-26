@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -52,6 +53,11 @@ type PluginOps struct {
 	// retrying is the held declarations a RetryPending is applying, nil
 	// outside one (newerAdvertiseCommittedLocked). Guarded by mu.
 	retrying map[v1.PluginApplyKind]*applyTxn
+	// releasing is the SIDs the plugin holds that a local SID set applied
+	// later in the same publication or retry gives up (markReleasing). A
+	// route naming one waits until that set applied (sidIsOwned) instead of
+	// going out to be withdrawn when it does.
+	releasing atomic.Pointer[map[netip.Addr]struct{}]
 	// appliedSIDs is the plugin's local SID addresses, with their
 	// structure, after its last local SID apply
 	// (reconcileAfterLocalSIDsLocked). Guarded by applyMu.
@@ -793,8 +799,13 @@ func (p *PluginOps) Publish() error {
 	// retrying the older one after the newer succeeded would put back the
 	// set the plugin had already replaced.
 	var firstErr error
+	release := p.markReleasing(staged)
 	for _, txn := range staged {
-		if err := p.applySuperseding(txn); err != nil {
+		err := p.applySuperseding(txn)
+		if txn == release {
+			p.endReleasing()
+		}
+		if err != nil {
 			if acceptedWaiting(err) {
 				// Accepted: its waiting routes go out on their own.
 				p.logger.Info("a staged declaration was applied with routes waiting", zap.Error(err))
@@ -822,10 +833,6 @@ func (p *PluginOps) Publish() error {
 // applyOrder orders declarations applied together, staged ones at the
 // publication or held ones at a retry, given in commit order.
 //
-// The local SID set goes first. Routes are then resolved against the SIDs
-// the plugin last stated, so a route naming a SID that set releases does
-// not go out only to be withdrawn when the set applies.
-//
 // ADVERTISE and COMPOSITION both state the owner's routes. Of the two, the
 // kind committed last goes first, in the places the two kinds take. Once it
 // applied, the older one finds the routes taken: an older ADVERTISE is stale
@@ -835,12 +842,11 @@ func (p *PluginOps) Publish() error {
 // composition prunes the forwarding they lead to. If the newer one is
 // refused, the older one states the routes, as it would had the newer one
 // been committed later and refused, and the newer one replaces them at its
-// retry. The rest keep commit order.
+// retry. The rest keep commit order: a route statement committed before a
+// local SID set is applied before it (markReleasing), so a route the plugin
+// moves off a SID it then gives up is updated in place.
 func applyOrder(txns []*applyTxn) []*applyTxn {
 	out := slices.Clone(txns)
-	slices.SortStableFunc(out, func(a, b *applyTxn) int {
-		return boolOrder(b.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID) - boolOrder(a.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID)
-	})
 	var slots []int
 	var newer, older []*applyTxn
 	last, lastSeq := v1.PluginApplyKind_PLUGIN_APPLY_KIND_UNSPECIFIED, uint64(0)
@@ -869,11 +875,65 @@ func statesRoutes(kind v1.PluginApplyKind) bool {
 	return kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
 }
 
-func boolOrder(b bool) int {
-	if b {
-		return 1
+// markReleasing finds the last local SID set among declarations applied
+// together, in applyOrder. When a route statement is applied before it, the
+// SIDs the plugin holds and that set gives up are releasing until it is
+// applied: a route naming one waits rather than going out only to be
+// withdrawn when the set applies. It returns that set, or nil.
+func (p *PluginOps) markReleasing(txns []*applyTxn) *applyTxn {
+	last, routesBefore := -1, false
+	for i, txn := range txns {
+		if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
+			last = i
+		}
 	}
-	return 0
+	if last < 0 || p.localSIDs == nil {
+		return nil
+	}
+	for _, txn := range txns[:last] {
+		routesBefore = routesBefore || statesRoutes(txn.kind)
+	}
+	if !routesBefore {
+		return nil
+	}
+	released, err := p.localSIDs.releasedBy(p.owner, txns[last].sids)
+	if err != nil || len(released) == 0 {
+		// A set that would be refused releases nothing.
+		return nil
+	}
+	p.releasing.Store(&released)
+	return txns[last]
+}
+
+// endReleasing ends what markReleasing began once its local SID set was
+// applied, refused or found stale. A route naming a SID the plugin still
+// holds then resolves again, unless a newer route statement is still to be
+// applied, which resolves its own.
+func (p *PluginOps) endReleasing() {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	released := p.releasing.Swap(nil)
+	if released == nil || p.advertise == nil || !p.advertiseDeclHeld.Load() || p.newerAdvertiseCommittedLocked() {
+		return
+	}
+	kept := map[netip.Addr]struct{}{}
+	for sid := range *released {
+		if p.localSIDs.OwnsSID(p.owner, sid) {
+			kept[sid] = struct{}{}
+		}
+	}
+	if len(kept) == 0 {
+		return
+	}
+	var err error
+	if p.index != nil {
+		err = p.moveSIDsLocked(context.Background(), nil, kept)
+	} else {
+		_, err = p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
+	}
+	if err != nil {
+		p.logger.Debug("routes naming a SID a local SID set kept could not all be resolved again", zap.Error(err))
+	}
 }
 
 // holdForRetry keeps one failed declaration, replacing any older one of
@@ -972,8 +1032,14 @@ func (p *PluginOps) RetryPending() {
 		p.retrying = nil
 		p.mu.Unlock()
 	}()
-	for _, txn := range applyOrder(held) {
-		if err := p.retryHeld(txn); err != nil {
+	held = applyOrder(held)
+	release := p.markReleasing(held)
+	for _, txn := range held {
+		err := p.retryHeld(txn)
+		if txn == release {
+			p.endReleasing()
+		}
+		if err != nil {
 			// Said once at a level an operator watches, then quietly.
 			// A declaration naming something that does not exist retries
 			// forever; the first line is what connects the missing thing
@@ -1606,6 +1672,11 @@ func (p *PluginOps) sidIsOwned(r AdvertisedRoute) error {
 	if err != nil {
 		// resolveAdvertised already parsed it; a failure here is defensive.
 		return fmt.Errorf("advertise: %s %s SRv6 SID %q: %w", r.Family, r.Prefix, r.SRv6SID, err)
+	}
+	if released := p.releasing.Load(); released != nil {
+		if _, going := (*released)[sid]; going {
+			return fmt.Errorf("advertise: %s %s SRv6 SID %s is given up by the local SID set applied next", r.Family, r.Prefix, r.SRv6SID)
+		}
 	}
 	if p.localSIDs == nil || !p.localSIDs.OwnsSID(p.owner, sid) {
 		return fmt.Errorf("advertise: %s %s SRv6 SID %s is not one this plugin was allocated; "+
