@@ -2760,3 +2760,24 @@ func TestCleanupDoesNotExtendTStale(t *testing.T) {
 		wantOwned(t, p, f)
 	})
 }
+
+func TestDroppedExclusionsKeepOneDueRemovalPerGroup(t *testing.T) {
+	p, _, d := lossOps(t, lossKeep)
+	a := lossRoute(t, "fd00:2::1")
+	tr := d.sources
+	tr.see(a, 1)
+	installVPNGroup(t, p, handVPNRoute(t, d, a, 1))
+
+	// No sweep between drops, as while the sweeper waits for applyMu.
+	var last uint64
+	for i := uint64(2); i < 66; i++ {
+		w := EncodeRouteEvent(customInputRoute(t, "10.1.0.0/24", fmt.Sprintf("fd00:3::%x", i), "65000:2", false))
+		tr.see(w, i)
+		last = tr.gen
+		tr.dropped(w, i)
+		p.noteInputLoss()
+	}
+	if len(tr.condemned) != 1 || !tr.condemned[0].due || tr.condemned[0].gen != last || tr.condemned[0].seq != 0 {
+		t.Fatalf("one group, %d due context-exit records and %d loss records", len(tr.condemned), len(tr.lossCondemned))
+	}
+}
