@@ -4259,13 +4259,17 @@ func (m *MapOperations) putBdPeerReverseLocked(bdID, index uint16, esi [ESILen]b
 }
 
 // putBdPeerL2ExtLocked writes the ESI ext entry of the peer at index in
-// bdID, or deletes a stale one when esi is all-zero (single-homing). The
-// caller holds bdPeerLifecycle.
+// bdID, or deletes a stale one when esi is all-zero (single-homing). A
+// failed delete is returned: with a stale ESI left, the data plane would go
+// on treating a single-homed peer as one on that Ethernet segment. The caller holds
+// bdPeerLifecycle.
 func (m *MapOperations) putBdPeerL2ExtLocked(bdID, index uint16, esi [ESILen]byte) error {
 	var zero [ESILen]byte
 	extKey := &BpfBdPeerL2ExtKey{BdId: bdID, Index: index}
 	if esi == zero {
-		_ = m.objs.BdPeerL2ExtMap.Delete(extKey)
+		if err := m.objs.BdPeerL2ExtMap.Delete(extKey); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("delete stale bd peer L2 ESI ext: %w", err)
+		}
 		return nil
 	}
 	ext := &BpfBdPeerL2ExtVal{Esi: esi}
