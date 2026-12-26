@@ -793,8 +793,8 @@ func (s *BgpPeerServer) keychainReferencedByLocked(name string) string {
 // checkKeychainKeepsSendIDsLocked refuses a keychain whose keys drop a
 // send_id that a peer or peer group of either owner still uses. GoBGP checks
 // only the peers it runs, not a pending unnumbered peer, and the next start
-// refuses a saved peer whose send_id its keychain lacks, so the API must not
-// save such a keychain. The walk is over the configured peers and groups,
+// leaves a saved peer whose send_id its keychain lacks pending, so the API
+// must not save such a keychain. The walk is over the configured peers and groups,
 // not over BGP sessions or routes, as TcpAoKeychainDelete's.
 func (s *BgpPeerServer) checkKeychainKeepsSendIDsLocked(kc auth.TcpAoKeychainSpec) error {
 	check := func(owner string, a auth.PeerAuth) error {

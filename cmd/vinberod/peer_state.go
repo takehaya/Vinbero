@@ -142,7 +142,11 @@ func prepareBootBGPPeers(
 		runtimeKeychains:        rtKCs,
 		allKeychains:            append(append([]auth.TcpAoKeychainSpec(nil), cfgKCs...), rtKCs...),
 	}
-	plan.pendRuntimeRecords(policies.installedPolicyNames(), lg)
+	installed := policies.installedPolicyNames()
+	plan.pendRuntimeRecords(installed, lg)
+	if err := checkConfigPeerGroupPolicies(cfgPGs, installed); err != nil {
+		return nil, err
+	}
 	if err := preflightBootPeers(plan, prober, lg); err != nil {
 		return nil, err
 	}
@@ -234,6 +238,30 @@ func (plan *bootBGPPeerPlan) pendRuntimeRecords(policies map[string]struct{}, lg
 	warnPendingRuntimeRecords("BGP peer group", "peer_group", plan.pendingPeerGroups, lg)
 	warnPendingRuntimeRecords("BGP peer", "neighbor", plan.pendingPeers, lg)
 	warnPendingRuntimeRecords("BGP dynamic neighbor", "prefix", plan.pendingDynamicNeighbors, lg)
+}
+
+// checkConfigPeerGroupPolicies refuses the start before the speaker is up when
+// a peer group of the config names a policy this start does not install: a
+// saved policy left pending, or one that is not defined anywhere. GoBGP would
+// refuse the group later, with an error that does not say why. A nil set
+// means no policy plan was made, and nothing is checked.
+func checkConfigPeerGroupPolicies(groups []bgp.PeerGroupConfig, installed map[string]struct{}) error {
+	if installed == nil {
+		return nil
+	}
+	for _, pg := range groups {
+		for _, ref := range []struct {
+			dir   string
+			names []string
+		}{{"import", pg.ImportPolicies}, {"export", pg.ExportPolicies}} {
+			for _, name := range ref.names {
+				if _, ok := installed[name]; !ok {
+					return fmt.Errorf("peer_group %q in the config names %s policy %q, which this start does not install: it is not defined, or the saved policy of that name is pending (see the warning above)", pg.Name, ref.dir, name)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // pendingRuntimeRecord reports whether the entry of an all list with key is

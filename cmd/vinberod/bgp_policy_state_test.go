@@ -118,6 +118,16 @@ func TestPrepareBootBGPPolicies_SavedRecordsNamingWhatIsGoneWaitPending(t *testi
 		t.Errorf("the state file lost records: %+v %+v", res.RuntimeBgpPolicies(), res.RuntimeBgpPolicyAssignments())
 	}
 
+	// A peer group of the config that names the pending policy cannot be
+	// installed; the start says so before the speaker is up.
+	groupCfg := &config.Config{BGP: config.BGPConfig{PeerGroups: []config.BGPPeerGroupConfig{{
+		Name: "pg-cfg", PeerASN: 65010, Families: []string{"ipv4_unicast"}, ImportPolicies: []string{"rt-set-gone"},
+	}}}}
+	if _, err := prepareBootBGPPeers(groupCfg, false, load(), plan, fakeBootProber{}, zap.NewNop()); err == nil ||
+		!strings.Contains(err.Error(), `peer_group "pg-cfg" in the config names import policy "rt-set-gone"`) {
+		t.Errorf("config group naming a pending policy: err = %v, want the refusal that names both", err)
+	}
+
 	// The next start that has the defined set installs the policy and its
 	// assignment.
 	cfg := &config.Config{BGP: config.BGPConfig{DefinedSets: []config.BGPDefinedSetConfig{{
