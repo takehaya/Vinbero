@@ -54,9 +54,10 @@ View は path を、peer と ADD-PATH ID を含む、host が渡す識別子で 
 属性が置き換わると、置き換え後の値を decode する前に古い値を削除します。
 不正な形式の属性を持つ path は隔離されます。
 識別子が欠けているか budget を超えると、次に完全な replay が来るまで入力全体が無効になります。この replay は host が待ちを置いて自分で始めます。
+host が decode できても encode し直せない path は、decode した値から host が識別子を求められればその識別子を保ちます。この path はどの context にも入らないので、plugin に渡していた path には後述の key だけの withdraw が届きます。識別子も求められない path は渡されず、入力を無効にもしません。host はその path を log に出し、数を数えます (`Manager.StatsFor` が返す plugin の stats の `UnnamedRoutes`。API では返しません)。
 更新で path が最後の許可された context を失うと、host は key だけの withdraw を送り、新しい属性も NLRI も明かしません。
 この withdraw に入るのは family、peer、path ID、`BGPPath.RouteKey` と、opaque family では `OpaqueRouteKey` です。
-そうした path の BGP の withdraw にも同じものが入り、opaque family では取り下げる `OpaqueNLRI` も入ります。
+plugin がまだ保持している path の BGP の withdraw にも同じものが入り、opaque family では取り下げる `OpaqueNLRI` も入ります。
 input policy を持つ plugin が受け取る withdraw には、どれも `BGPPath.NLRI` がありません。NLRI の無い path を拒否する `gobgppath.Decode` ではなく、`Route.BGPKey()` で識別してください。
 `Range` は、その callback の間だけ読み取り専用で借りた packet model を渡します。
 `gobgppath.Encode` は、serialize の前にそれをコピーします。

@@ -48,8 +48,10 @@ type mainRouteWatch struct {
 	ns     netns.NsHandle
 	logger *zap.Logger
 	sub    *netlinksub.State
-	// linkSub follows the link subscription (followLinks).
+	// linkSub follows the link subscription (followLinks), addrSub the
+	// address subscription (followAddrs).
 	linkSub *netlinksub.State
+	addrSub *netlinksub.State
 	handle  func(MainRouteChanges) error
 	wake    chan struct{}
 	// table is the copy of the main table kept for resolving next hops, nil
@@ -69,8 +71,12 @@ type mainRouteWatch struct {
 	relist, settle [2]bool
 	// down are the links an event set down or deleted, with when, so that a
 	// route over one that the copy takes in later has the table listed again
-	// (see followLinks).
-	down map[int]linkDown
+	// (see followLinks); addrGone are the links an IPv4 address of was
+	// deleted, with when, for the IPv4 routes over them.
+	down     map[int]linkDown
+	addrGone map[int]time.Time
+	// hasIPv4 reports whether a link has an IPv4 address (linkHasIPv4).
+	hasIPv4 func(ifindex int) bool
 }
 
 // WatchMainRoutes calls handle with the changes of the IPv4 and IPv6 main
@@ -84,9 +90,12 @@ type mainRouteWatch struct {
 //
 // A non-nil table keeps the copy of a family while a next hop of it is held
 // (MainTable.Hold), current from the route events of the family and by
-// listing it again when its events were missed and when a link a route of the
-// copy goes over changes (followLinks), until stop. The changes it makes are
-// in Changed. Its subscriptions and listings are retried on their own: one
+// listing it again when its events were missed, when a link a route of the
+// copy goes over changes (followLinks), when such a link loses its last
+// IPv4 address or the preferred source of an IPv4 route of the copy is
+// deleted, and when an IPv4 address is added to a link that a dead next hop
+// of the copy goes over (followAddrs), until stop. The changes it makes are in Changed. Its
+// subscriptions and listings are retried on their own: one
 // that fails leaves the other family and the changes above as they are.
 func WatchMainRoutes(ctx context.Context, logger *zap.Logger, table *MainTable, handle func(MainRouteChanges) error) (stop func(), err error) {
 	ns, err := netns.Get()
@@ -114,6 +123,7 @@ func WatchMainRoutes(ctx context.Context, logger *zap.Logger, table *MainTable, 
 	if table != nil {
 		table.setWake(w.wakeUp)
 		wg.Go(func() { w.followLinks(ctx) })
+		wg.Go(func() { w.followAddrs(ctx) })
 	}
 	entered := make(chan error, 1)
 	wg.Go(func() {
@@ -131,13 +141,15 @@ func WatchMainRoutes(ctx context.Context, logger *zap.Logger, table *MainTable, 
 }
 
 func newMainRouteWatch(ns netns.NsHandle, logger *zap.Logger, handle func(MainRouteChanges) error) *mainRouteWatch {
-	return &mainRouteWatch{
+	w := &mainRouteWatch{
 		ns:          ns,
 		logger:      logger,
 		sub:         netlinksub.New(logger, "main table routes"),
 		linkSub:     netlinksub.New(logger, "main table links"),
+		addrSub:     netlinksub.New(logger, "main table addresses"),
 		fams:        [2]familyWatch{newFamilyWatch(logger, "IPv4"), newFamilyWatch(logger, "IPv6")},
 		down:        make(map[int]linkDown),
+		addrGone:    make(map[int]time.Time),
 		handle:      handle,
 		wake:        make(chan struct{}, 1),
 		settleDelay: defaultSettleDelay,
@@ -146,6 +158,8 @@ func newMainRouteWatch(ns netns.NsHandle, logger *zap.Logger, handle func(MainRo
 		changed:     make(map[netip.Prefix]struct{}),
 		linkLocal:   make(map[int]struct{}),
 	}
+	w.hasIPv4 = w.linkHasIPv4
+	return w
 }
 
 // subscribe opens the route event stream; closing end ends it.
@@ -254,6 +268,14 @@ func (w *mainRouteWatch) requestListing(fam int, settle bool) {
 	w.relist[fam] = true
 	w.settle[fam] = w.settle[fam] || settle
 	w.wakeLocked()
+}
+
+// listingAsked reports whether a listing of family fam is asked for and not
+// started yet.
+func (w *mainRouteWatch) listingAsked(fam int) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.relist[fam]
 }
 
 func (w *mainRouteWatch) wakeLocked() { w.wakeUp() }

@@ -36,8 +36,13 @@ const (
 	// while the delivery carrying its event has not returned.
 	sourceStaleAfter = 5 * time.Second
 	// sourcePathsPerMaxPath bounds the paths a tracker holds, as a multiple
-	// of the policy's max_paths.
+	// of the policy's max_paths. The events the queue and the hold keep
+	// (sourcePathsInFlight) come on top.
 	sourcePathsPerMaxPath = 4
+	// sourcePathsInFlight is how many live events the worker's queue and
+	// its hold during a replay keep at most: each may hold a record of a
+	// path the plugin is not shown yet.
+	sourcePathsInFlight = 2 * deliveryQueueDepth
 	// condemnedRetryMin and condemnedRetryMax bound the wait between two
 	// attempts at removing a condemned group whose removal failed.
 	condemnedRetryMin = time.Second
@@ -81,6 +86,12 @@ type sourceTracker struct {
 	// handoffs: a path not handed since may be live all the same, and only
 	// the publication tells, so a handoff removes no group for it.
 	unpublished bool
+	// startsQueued counts the replay starts queued to the worker that it
+	// has not handled yet (beginReplay). Such a replay may already have
+	// read a path the tracker has no record of, and hand it in a context
+	// after a live event of the path, so that event matters
+	// (mattersLocked).
+	startsQueued int
 	// inherited is, from a handoff during such a replay to the adoption, the
 	// predecessor's named, and takenOut the condemnations of the groups in it
 	// that an event seen meanwhile took a source from, or an input loss
@@ -227,13 +238,14 @@ type droppedEvent struct {
 	seq        uint64
 	contextKey string
 	digest     [32]byte
-	withdraw   bool
-	at         time.Time
+	// shown: the event put the path in a context.
+	shown bool
+	at    time.Time
 }
 
 func (d *droppedEvent) differsFrom(handed []string, contextKey string, digest [32]byte) bool {
-	if d.withdraw || handed == nil {
-		return d.withdraw != (handed == nil)
+	if !d.shown || handed == nil {
+		return d.shown != (handed != nil)
 	}
 	return d.digest != digest || d.contextKey != contextKey
 }
@@ -267,7 +279,7 @@ func newSourceTracker(policy *inputPolicy, logger *zap.Logger) *sourceTracker {
 		stale = sourceStaleAfter
 	}
 	return &sourceTracker{
-		policy: policy, logger: logger, limit: sourcePathsPerMaxPath * policy.maxPaths, stale: stale,
+		policy: policy, logger: logger, limit: sourcePathsPerMaxPath*policy.maxPaths + sourcePathsInFlight, stale: stale,
 		handle: sourceHandle, wake: func() {},
 		paths: map[uint64]*sourcePath{}, named: map[uint64]map[string]string{},
 	}
@@ -295,24 +307,37 @@ func routeContextKey(r *v1.PluginRoute) string {
 // see records a live event the demux is about to queue, and condemns the
 // groups it takes a source from. It runs on the BGP watch goroutine and
 // takes only the tracker's mutex. It reports whether the tracker is closed,
-// which records nothing.
-func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (gone bool) {
+// which records nothing, and whether the event is unseen: it puts a path in
+// no context that the tracker has no record of and whose record does not
+// matter (mattersLocked). The worker would hand the plugin nothing for it
+// and change nothing the tracker judges, so the demux does not queue it,
+// and a full queue cannot lose the input to routes no grant matches.
+func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (gone, unseen bool) {
 	if t == nil || r == nil {
-		return false
+		return false, false
 	}
 	key, ok := inputSDKRoute(r).BGPKey()
 	if !ok {
-		// The worker fails the input when it reaches it.
-		return false
+		// The worker skips it (unnamedRoute) or fails the input when it
+		// reaches it.
+		return false, false
 	}
 	h, contextKey, digest := t.handle(key), routeContextKey(r), routeDigest(r)
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
-		return true
+		return true, false
 	}
-	path, lost := t.pathLocked(h, key)
-	contexts := t.seenContextsLocked(r, path, contextKey)
+	path, lost := t.paths[h], false
+	contexts, judged := t.seenContextsLocked(r, path, contextKey)
+	if path != nil || len(contexts) > 0 || t.mattersLocked(h) {
+		// pathLocked also marks a handle another path already has.
+		path, lost = t.pathLocked(h, key)
+	} else {
+		// An event whose contexts cannot be computed goes on: the worker
+		// fails the input on it. An overflowed tracker lost its records.
+		unseen = judged && !t.overflowed
+	}
 	var left []string
 	if path != nil {
 		left = path.leaves(contexts)
@@ -339,7 +364,40 @@ func (t *sourceTracker) see(r *v1.PluginRoute, seq uint64) (gone bool) {
 	if condemned || lost || noted {
 		t.wake()
 	}
-	return false
+	return false, unseen
+}
+
+// mattersLocked reports whether the record of path h, which the tracker
+// has none of, matters for an event that puts it in no context: a group
+// names it, or one inherited does, or a replay is unpublished, whose copy
+// of the path may be handed in a context before this event. Otherwise the
+// plugin is not shown the path and nothing is in flight for it, so the
+// event, handed or dropped, changes nothing the tracker judges: recording
+// it would only fill the tracker with routes no grant matches. The caller
+// holds t.mu.
+func (t *sourceTracker) mattersLocked(h uint64) bool {
+	return t.unpublished || t.startsQueued > 0 || len(t.named[h]) > 0 || len(t.inherited[h]) > 0
+}
+
+// replayQueued counts a replay start about to be queued, before the replay
+// reads the rib; replayNotQueued takes it back for a start that was not
+// queued, and beginReplay when the worker handles it.
+func (t *sourceTracker) replayQueued() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.startsQueued++
+	t.mu.Unlock()
+}
+
+func (t *sourceTracker) replayNotQueued() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.startsQueued = max(t.startsQueued-1, 0)
+	t.mu.Unlock()
 }
 
 // report logs what see found, off the BGP watch goroutine, and reports,
@@ -493,25 +551,31 @@ func (t *sourceTracker) collideLocked(path *sourcePath, key sdk.BGPPathKey) {
 
 // seenContextsLocked is the contexts a live event puts its path in. They
 // are computed only when what decides them changed since the last event
-// the tracker knows of; one that cannot be computed is in none, and the
-// worker fails the input when it reaches it. The caller holds t.mu.
-func (t *sourceTracker) seenContextsLocked(r *v1.PluginRoute, path *sourcePath, contextKey string) []string {
+// the tracker knows of; one that cannot be computed is in none (judged is
+// false), and the worker fails the input when it reaches it, unless the
+// path carries an encoding error (routeContexts). The caller holds t.mu.
+func (t *sourceTracker) seenContextsLocked(r *v1.PluginRoute, path *sourcePath, contextKey string) (contexts []string, judged bool) {
 	if r.IsWithdraw {
-		return nil
+		return nil, true
 	}
 	if path != nil {
 		if s := path.seen; s != nil && !s.withdraw && s.contextKey == contextKey {
-			return s.contexts
+			return s.contexts, true
 		}
 		if path.seen == nil && path.handed != nil && path.handedKey == contextKey {
-			return path.handed
+			return path.handed, true
 		}
 	}
 	contexts, err := t.policy.memberships(r)
 	if err != nil {
-		return nil
+		return nil, r.GetBgpPath().GetEncodingError() != ""
 	}
-	return contexts
+	return contexts, true
+}
+
+// keepsOnLoss reports whether the policy's on_input_loss is keep.
+func (t *sourceTracker) keepsOnLoss() bool {
+	return t != nil && t.policy.perGroup && !t.policy.removeOnLoss
 }
 
 // condemnLocked condemns each group naming h in a context the event does
@@ -573,7 +637,7 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 				seq:        seq,
 				contextKey: s.contextKey,
 				digest:     s.digest,
-				withdraw:   s.withdraw,
+				shown:      s.shown(),
 				at:         time.Now(),
 			}
 		}
@@ -585,18 +649,23 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 }
 
 // differs reports whether seq is the newest event seen for the path and
-// tells the plugin something other than what it was handed.
+// tells the plugin something other than what it was handed. An event that
+// puts the path in no context tells it nothing when it was not shown the
+// path either.
 func (p *sourcePath) differs(seq uint64) bool {
 	s := p.seen
 	if s == nil || s.seq != seq {
 		// Superseded: the newer event is what the plugin will be handed.
 		return false
 	}
-	if s.withdraw || p.handed == nil {
-		return s.withdraw != (p.handed == nil)
+	if !s.shown() || p.handed == nil {
+		return s.shown() != (p.handed != nil)
 	}
 	return s.digest != p.handedDigest || s.contextKey != p.handedKey
 }
+
+// shown reports whether the event puts its path in a context.
+func (s *seenEvent) shown() bool { return !s.withdraw && len(s.contexts) > 0 }
 
 // lostLocked affects every group naming h after an input loss: each is
 // condemned, stamped now and tied to no delivery. With on_input_loss
@@ -973,6 +1042,7 @@ func (t *sourceTracker) beginReplay(seq uint64) {
 		return
 	}
 	t.mu.Lock()
+	t.startsQueued = max(t.startsQueued-1, 0)
 	t, late := t.followLocked()
 	if late {
 		wake := t.lateLocked(nil)

@@ -157,7 +157,7 @@ settings:
     path: /sys/fs/bpf/vinbero
 ```
 
-pin 対象は `pkg/bpf/bpf.go` の `pinnedControlMaps` に並ぶ制御 map です。SID (`sid_function_map`、`sid_aux_map`)、headend (`headend_v4_map`、`headend_v6_map`、`headend_l2_map`)、FDB と bd_peer、MUP F-TEID、`dx2v_map`、`sr_policy_map`、ECMP group、`service_ingress_map` と、それぞれの owner map がこれにあたります。stats / slot_stats / PROG_ARRAY / `ecmp_live_map` などは pin しません (`settings.graceful_restart` では、PROG_ARRAY を load ごとの名前で pin します。[persistence.md](persistence.md#xdp-program-の-attach))。既存の pin を使える条件 (key サイズを含む) は [persistence.md](persistence.md#pin-の互換条件) を参照してください。
+pin 対象は `pkg/bpf/bpf.go` の `pinnedControlMaps` に並ぶ制御 map です。SID (`sid_function_map`、`sid_aux_map`)、headend (`headend_v4_map`、`headend_v6_map`、`headend_l2_map`)、FDB と bd_peer、MUP F-TEID、`dx2v_map`、`sr_policy_map`、ECMP group、`service_ingress_map` と、それぞれの owner map がこれにあたります。Ethernet Segment の `esi_map` と `esi_peer_map` (`pinnedRebuiltMaps`) も pin しますが、中身を残すのは graceful restart だけで、layout の違う pin は起動を止めずに作り直します ([persistence.md](persistence.md#ethernet-segment))。stats / slot_stats / PROG_ARRAY / `ecmp_live_map` などは pin しません (`settings.graceful_restart` では、PROG_ARRAY を load ごとの名前で pin します。[persistence.md](persistence.md#xdp-program-の-attach))。既存の pin を使える条件 (key サイズを含む) は [persistence.md](persistence.md#pin-の互換条件) を参照してください。
 
 ### `settings.graceful_restart.*`
 
@@ -167,6 +167,10 @@ vinberod を再起動しても (計画した停止でも crash でも)、転送�
 |---|---|---|---|
 | `enabled` | bool | `false` | graceful restart を有効にする |
 | `restart_time_sec` | uint | `120` | BGP の Graceful Restart Capability で相手に伝える Restart Time (1..4095 秒)。再起動した vinberod が、相手の End-of-RIB を待って前回の状態を保つ上限にも使います |
+| `families` | 文字列の list | すべて | Graceful Restart を negotiate する family。`vpnv4`、`vpnv6`、`evpn`、`sr_policy_ipv6`、`mup_ipv4`、`mup_ipv6`、`ipv4_unicast`、`ipv6_unicast` と `bgp.global.opaque_families` の名前を書けます。キーがなければ、そのすべてです。`enabled` のとき、知らない名前があると設定の読み込みで失敗します |
+| `long_lived.enabled` | bool | `false` | Long-Lived Graceful Restart (RFC 9494) も negotiate する。`enabled` が必要です |
+| `long_lived.restart_time_sec` | uint | `3600` | 相手に伝える Long-lived Stale Time (1..16777215 秒)。Restart Time が尽きたあと、相手がこの node の経路を LLGR_STALE として保つ長さです |
+| `long_lived.families` | 文字列の list | Graceful Restart の family | Long-Lived Graceful Restart を negotiate する family。`families` を書いたときは、そのどれかでなければなりません |
 
 ```yaml
 settings:
@@ -209,7 +213,7 @@ settings:
 
 ### `settings.sid_hold_time_sec`
 
-削除した SID のアドレスを、その SID を入れた主体のために保留しておく秒数です。保留中のアドレスに届いたパケットは捨て、そこへ SID を入れ直せるのは同じ主体だけです。保留は `vinbero sid hold list` で確認でき、`vinbero sid hold release` で終えられます。`0` では削除したアドレスをすぐに空け、起動時には前回の実行が残した保留も終えます。
+削除した SID のアドレスを、その SID を入れた主体のために保留しておく秒数です。保留中のアドレスに届いたパケットは捨て、そこへ SID を入れ直せるのは同じ主体だけです。保留は `vinbero sid hold list` で確認でき、`vinbero sid hold release` で終えられます。`0` では削除したアドレスをすぐに空け、起動時には前回の実行が残した保留も終えます。保留は SID の entry を保留の印で置き換えます。満杯の LPM trie の entry の書き換えを拒む kernel ([getting_started.md](getting_started.md#前提条件)) では、満杯の `sid_function_map` に印を書くときに entry を消してから書き、その書き込みに失敗すると、SID を保留せずに消して warning (`SID removed without a hold`) を出します。同じように、そこで主体が保留中のアドレスを取り戻すとき、消した後に新しい SID も印も書けなければ、アドレスは entry の無いまま、その主体のために保留を続けます。そのアドレスではほかの主体をこれまでどおり拒否しますが、そのアドレスへの packet は捨てずに、それを覆う SID があればそこへ届きます。それを覆う短い prefix の SID も拒否しません。再起動するとこの保留は終わります。
 
 保留が再起動を越えて続くのは `settings.pin_maps.enabled: true` のときだけです。保留中のアドレスは pin した map に残ります。保留の終わる時刻は保存しないので、起動は見つけた保留中のアドレスをそれぞれ改めて保留時間いっぱい保留します。`pin_maps` が無効 (既定) なら、保留はすべて vinberod の停止で終わります。再起動の後は、直前に削除した SID のアドレスが、ほかの node がまだそこへ送っている間に別の VRF や plugin に割り当てられることがあります。この設定が `0` でなく `pin_maps` が無効なら、vinberod は起動時に warning を出します。
 
@@ -254,7 +258,7 @@ settings:
 
 ### `settings.entries.*.capacity`
 
-各 BPF map の `max_entries`。ELF 上のコンパイル時値は 1024 ですが、このキーで **ロード時に拡張**できます (縮小は kernel 仕様上不可)。
+各 BPF map の `max_entries` で、ロード時に決まります。キーがなければ下の表のデフォルトになり、ELF にコンパイルした値より小さいことがあります。ELF では `fdb_map` が 8192、ECMP group の table が 4096 (`ecmp_path_map` は 32768) ですが、ロード時は 1024 (`ecmp_path_map` は 8192) です。`capacity: 0` と書くと ELF の値のままです。pin した map は作ったときの大きさのままなので、capacity を変えると pin と合わなくなります ([persistence.md](persistence.md#pin-の互換条件))。
 
 | キー | デフォルト | 対応 map |
 |---|---|---|
@@ -375,6 +379,39 @@ pending の peer は、`vinbero bgp peer get` と `list` の表の下に `pendin
 ### `bgp.vrf_bindings[]`
 
 VRF と route target の binding を、BGP session が経路を受け取り始める前に作ります。1 つの VRF の binding は 1 つです。vpnv4 と evpn のように複数の family を使う VRF は、1 つの entry の `families` にまとめて書きます。`vrf_name` が空の entry と、同じ `vrf_name` の entry が 2 つある設定は、BGP を有効にしていなくても読み込みで止まります。同じ VRF の 2 つ目の entry は 1 つ目を置き換えてしまい、1 つ目の route target が警告なしに失われるからです。
+
+### `bgp.locators[]`
+
+SRv6 の locator を、BGP session が始まる前の起動時に登録します。auto-advertise が各 binding の `default_locator` を見つけられるようにするためです。キーは `vinbero locator create` (`LocatorCreate`) と同じです。
+
+| キー | 型 | デフォルト | 説明 |
+|---|---|---|---|
+| `name` | string | — | locator の名前 |
+| `prefix` | string | — | IPv6 prefix。長さは block と node の bit 数の和 |
+| `block_len` / `node_len` / `function_len` / `argument_len` | uint8 | — | SID 構造の bit 長 |
+| `behavior` | string | `classic` | `classic`、`usid`、`replace_csid` のいずれか |
+| `function_auto_start` / `function_auto_end` | uint32 | `behavior` の既定 (下記) | 自動で渡す function の範囲 (両端を含む)。0 と 0 は自動の割り当てなし。それ以外で片方の境界を書いたときは、書いていない境界と 0 を書いた境界は、`usid` の locator でも 16 または 65534 になる |
+
+どちらも書かない場合、`usid` の locator は LIB の帯 0xE000〜0xFDFF (function が 32 bit なら 0xE0000000〜0xFDFFFFFF) を使います。この帯の function は、0xE000 より下で番号付けした node C-SID と一致しません。`classic` と `replace_csid` は 16〜65534 で、function が 16 bit より狭いときは、その最大値の手前で終わります ([usid.md](usid.md#自動の-function-の範囲-gib--lib))。帯には 7,680 個の function が入ります。それより多く使うノードは、たとえば次のように両方の境界を書きます。
+
+```yaml
+bgp:
+  locators:
+    - name: LOC1
+      prefix: "fc00:0:b002::/48"
+      block_len: 32
+      node_len: 16
+      function_len: 16
+      behavior: usid
+      function_auto_start: 0xe000
+      function_auto_end: 0xfffe
+```
+
+両方を書いてください。片方だけを書くと、書いていない境界は `usid` の locator でも 16 または 65534 と読みます。`function_auto_end: 0xfffe` だけなら範囲は前の版と同じ 16〜65534 になり、その function は block の node C-SID と一致しえます。上の範囲は 0xFE00 以上も含みます。既定の範囲は、ここを手で pin する function のために空けています。
+
+範囲がいっぱいになると、自動の割り当ては、locator の名前、その範囲、この 2 つのキーを含み、両方を書くよう求めるエラーで失敗します。
+
+upgrade の注意: 前の版は、これらのキーのない locator に 16〜65534 を与えていました。これからは、キーのない `usid` の locator は新しい function を 0xE000 から渡します。前の版が割り当てた service SID は、最初の起動で値を保ちます (graceful restart と state file の `service_sids`)。そのため、それらの経路は撤回されません。前の版は、これらのキーに書いた 0 を書いていないものとして読んでいたので、`0` と `0` は 16〜65534 になりました。これからは自動の割り当てなしを意味します。片方のキーだけに書いた 0 は、今も 16 または 65534 と読みます。前の範囲を保つには `function_auto_start: 16` と `function_auto_end: 65534` を書きます。このときは、起動のたびに LIB の帯より下の function が使われているという警告が log に出ます。範囲が block の uSID locator の node C-SID を含めば、その警告も出ます。これらのキーのない `usid` の locator では、手で pin した 0xE000〜0xFDFF の function が、自動で渡した function とぶつかることがあります。起動時に作る service SID などの自動の SID が 0xE000 から先に取るので、その後に登録する pin した function は使用中として失敗します。function は、既定の範囲が空けている 0xFE00 以上に pin してください ([usid.md](usid.md#前の版からの-upgrade))。
 
 ### `vrfs.*`
 

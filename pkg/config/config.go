@@ -286,16 +286,24 @@ type BGPConfig struct {
 // LocatorConfig declares an SRv6 locator pool statically. It mirrors the
 // LocatorService RPC fields so the BGP paths that need a locator at startup
 // (auto-advertise) do not depend on an RPC arriving first.
+//
+// FunctionAutoStart / FunctionAutoEnd bound the functions handed out
+// automatically; nil is unset. With both unset the locator takes the default
+// of its behavior (locator.DefaultFunctionAutoRange: the LIB band
+// 0xE000-0xFDFF for a 16-bit uSID locator, 16-65534 otherwise). 0 and 0
+// written out mean no automatic allocation. Otherwise a bound unset or
+// written as 0 takes 16 or 65534, as in earlier versions, which read a
+// written 0 as unset.
 type LocatorConfig struct {
-	Name              string `yaml:"name,omitempty"`
-	Prefix            string `yaml:"prefix,omitempty"`
-	BlockLen          uint8  `yaml:"block_len,omitempty"`
-	NodeLen           uint8  `yaml:"node_len,omitempty"`
-	FunctionLen       uint8  `yaml:"function_len,omitempty"`
-	ArgumentLen       uint8  `yaml:"argument_len,omitempty"`
-	Behavior          string `yaml:"behavior,omitempty" default:"classic"`
-	FunctionAutoStart uint32 `yaml:"function_auto_start,omitempty" default:"16"`
-	FunctionAutoEnd   uint32 `yaml:"function_auto_end,omitempty" default:"65534"`
+	Name              string  `yaml:"name,omitempty"`
+	Prefix            string  `yaml:"prefix,omitempty"`
+	BlockLen          uint8   `yaml:"block_len,omitempty"`
+	NodeLen           uint8   `yaml:"node_len,omitempty"`
+	FunctionLen       uint8   `yaml:"function_len,omitempty"`
+	ArgumentLen       uint8   `yaml:"argument_len,omitempty"`
+	Behavior          string  `yaml:"behavior,omitempty" default:"classic"`
+	FunctionAutoStart *uint32 `yaml:"function_auto_start,omitempty"`
+	FunctionAutoEnd   *uint32 `yaml:"function_auto_end,omitempty"`
 }
 
 // VrfBindingConfig is a VRF <-> route-target binding applied at startup,
