@@ -69,9 +69,12 @@ flowchart TD
     AUX -->|"block_len_bytes / csid_len_bytes<br/>none of F3216 / F4816 / F3232"| DROP["XDP_DROP"]
     AUX --> ARG{"Argument = 0?"}
     ARG -->|yes| TERM["fall through to classic End / End.X / End.T<br/>no SRH: decap with USD and an IPv4 / IPv6 payload,<br/>otherwise XDP_PASS"]
-    ARG -->|no| HL{"hop limit ≤ 1?"}
-    HL -->|yes| DROP
-    HL -->|no| SHIFT["decrement hop limit by 1<br/>shift Argument to just after LBL"]
+    ARG -->|no| ADV["shift the Argument past the locator block"]
+    ADV --> HL{"hop limit ≤ 1?"}
+    HL -->|yes| EXP{"untagged, nonlocal DA, ingress route,<br/>no VRF binding and token available?"}
+    EXP -->|yes| KERNEL["XDP_PASS with hop limit unchanged"]
+    EXP -->|no| DROP
+    HL -->|no| SHIFT["decrement hop limit by 1"]
     SHIFT -->|uN / uT| RE[("sid_function_map lookup again<br/>key = DA after the shift")]
     SHIFT -->|uA| FWD
     RE -->|same entry| ARG
@@ -88,10 +91,17 @@ flowchart TD
 
 1. Check whether the whole Argument is zero. uN looks at 10 bytes from byte 6, and uA at 8 bytes from byte 8.
    1. An implementation that looks only at the next 16 bits is wrong: it takes the container for ended even when uSIDs remain after those bits
-2. If the Argument is non-zero, check the hop limit and drop the packet if it is 1 or less. N03 of RFC 9800 asks for an ICMPv6 Time Exceeded to be sent before the discard, but Vinbero does not generate ICMPv6. This difference is deliberate and matches the existing End behaviors
-3. Decrement the hop limit by 1. Following the pseudocode N02-N08 in RFC 9800 Sec.4.1.1, it is decremented once per logical hop
-4. Move the Argument left to byte 4, right after the locator block, and zero-fill the freed tail: 2 bytes for uN, 4 bytes for uA
+2. Move the Argument left to byte 4, right after the locator block, and zero-fill the freed tail: 2 bytes for uN, 4 bytes for uA
+3. If the hop limit is 0 or 1, leave it unchanged and apply the traceroute rules below
+4. Otherwise, decrement the hop limit by 1 per logical hop
 5. Forward with the updated DA. uN uses the DA itself as the FIB lookup key, and uA uses the nexthop in the aux
+
+For traceroute, Linux can send ICMPv6 Time Exceeded with the updated DA in the quoted packet after a NEXT shift or a REPLACE advance.
+Enable IPv6 forwarding and check the ingress route with `ip -6 route get <updated-DA> from <source> iif <ingress>`.
+The reply needs a route back to the probe source and bypasses the `FORWARD` chain.
+XDP drops expired packets if the next SID is local, the behavior is bound to a VRF, the lookup finds no forwarding route or the per-CPU bucket is empty (50 packets/s, burst of 8).
+XDP also drops expired probes with a visible VLAN tag because the VLAN device may use a different routing table.
+Classic transit SIDs and uB6 still drop expired packets silently, so traceroute shows `*` there.
 
 All offsets are compile-time constants, with one set per SID structure. At the start of the tail call, `usid_resolve_format` picks the structure from `aux->usid.block_len_bytes` and `csid_len_bytes` (a `csid_len_bytes` of 0, which older F3216 entries hold, counts as 2 bytes), and an entry that is none of F3216 / F4816 / F3232 is dropped there.
 
@@ -330,7 +340,7 @@ The REPLACE-CSID flavor of RFC 9800 Sec.4.2 is implemented as `SRV6_LOCAL_ACTION
 - REPLACE has nothing like uN's in-loop consumption of consecutive C-SIDs of the same node. Instead, when the replaced DA matches a local SID of this node, End(REP) and End.T(REP) re-dispatch the packet by tail call to that entry's slot (`endpoint_local_redispatch`). A held SID drops the packet, and a packet without an SRH that the SID's action cannot take goes to the kernel (XDP_PASS). End.X(REP) forwards to the adjacency, so it does not re-dispatch
 - End.T(REP) is the virtual API action `END_T_REPLACE` (104). The VRF binding covers this entry's own advance and the lookup at USD decap. It is not carried over when the advance lands on another local SID of this node and the packet is re-dispatched; the behavior of the entry it lands on is decided by that entry's own registration (to keep going through the VRF, register the next C-SID as END_T_REPLACE as well). This is the same intended design as uT's in-loop re-dispatch: an attacker can hit that local SID directly at /128, so it is no way around the VRF. As with uT, the VRF binding is in practice a bpf_fib_lookup with the VRF device as the ifindex, and `BPF_FIB_LOOKUP_DIRECT` makes it look up only that VRF's table without following ip rules ([vrf.md](vrf.md#ip-rule-and-the-cost-of-fib-lookups)). It uses the same property approach as uT and LBS: it is stored as END_REPLACE with the VRF ifindex aliased into the first 4 bytes of the aux, and takes no new tail-call slot. The data plane only replaces the FIB context at the two forwarding points of End(REP) and at USD decap with `aux_vrf_or_ingress_ifindex`. A plain End(REP) has a zero first word, so it falls back to the ingress; the first 16 bytes of End.X(REP) are a real nexthop, so End.X(REP) is not subject to this aliasing. vrf_name is required and is checked to be an existing VRF device, and List maps an END_REPLACE entry whose first word is non-zero back to END_T_REPLACE with the VRF name. `examples/end-t-replace/` proves the VRF lookup structurally with a blackhole in the main table
 
-Not generating ICMPv6 (R03/R14 drop silently) and capping the segment list at `MAX_SEGMENTS` instead of max_LE follow the policy of the whole codebase.
+REPLACE still drops malformed packets at R03/R14 silently and limits the segment list to `MAX_SEGMENTS`.
 
 Two lessons from the verifier are built into the helpers. When clang rewrites a range check into subtract-and-mask form, the original register is not narrowed, so the block length is masked right before use and then compared. And a packet pointer at a variable offset does not inherit a data_end check made at a fixed offset, so the derived pointer itself is compared with data_end.
 
@@ -420,6 +430,7 @@ To estimate shifts, check the uN, uT, uA and REPLACE slots in `vinbero stats slo
 | `CSID_END` | The NEXT argument was zero. The endpoint applied the base behavior, including upper-layer processing without an SRH. A zero REPLACE index can advance to another container and does not count. |
 | `CSID_FOLD` | The L3 headend packed the service SID into the last transport container of the SR Policy. |
 | `CSID_FOLD_FALLBACK` | The service SID passed the initial checks, but the headend could not verify the policy version or the copied container. It appended the service SID as a separate segment. |
+| `HOP_LIMIT_PASS` | XDP passed an expired packet to Linux after a NEXT shift or REPLACE advance. |
 
 A missing policy, incompatible blocks or too little room detected in the initial check raise neither fold counter. The byte count uses the frame length at the first occurrence of each event, before encapsulation for the two fold counters.
 

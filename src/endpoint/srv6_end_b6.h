@@ -207,12 +207,14 @@ static __always_inline int b6_replace_step(struct xdp_md *ctx, struct ipv6hdr *i
     // adjacency or an LBS target block.
     struct sid_aux_entry shape = { .usid.block_len_bytes = block };
     __u8 exhaust = 0;
-    int step = idx ? replace_advance_in_container(ip6h, srh, end, da, &shape,
+    int step = idx ? replace_advance_in_container(srh, end, da, &shape,
                                                   len, idx, mask, sl, last, &exhaust)
-                   : replace_cross_container(ip6h, srh, end, da, &shape,
+                   : replace_cross_container(srh, end, da, &shape,
                                              len, mask, sl, last, &exhaust);
-    if (step == REPLACE_STEP_COMMITTED)
+    if (step == REPLACE_STEP_COMMITTED) {
+        ip6h->hop_limit--;
         return B6_ADVANCED;
+    }
     // R06-R10: the next entry is a full SID, not another packed list.
     if (step != REPLACE_STEP_EXHAUST || !exhaust ||
         copy_segment_by_index(da, (void *)srh + 8, end, exhaust - 1))

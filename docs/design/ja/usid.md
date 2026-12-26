@@ -69,9 +69,12 @@ flowchart TD
     AUX -->|"block_len_bytes / csid_len_bytes が<br/>F3216 / F4816 / F3232 のどれでもない"| DROP["XDP_DROP"]
     AUX --> ARG{"Argument = 0 か"}
     ARG -->|yes| TERM["classic End / End.X / End.T へ fall through<br/>SRH 無しなら、USD で中身が IPv4 / IPv6 のとき decap、<br/>それ以外は XDP_PASS"]
-    ARG -->|no| HL{"hop limit ≤ 1 か"}
-    HL -->|yes| DROP
-    HL -->|no| SHIFT["hop limit を 1 減らし<br/>Argument を LBL 直後へ shift"]
+    ARG -->|no| ADV["Argument を locator block の直後へ shift"]
+    ADV --> HL{"hop limit ≤ 1 か"}
+    HL -->|yes| EXP{"VLAN tag がなく、DA は他ノードあてで入口に経路があり、<br/>VRF の指定がなく token があるか"}
+    EXP -->|yes| KERNEL["hop limit を保って XDP_PASS"]
+    EXP -->|no| DROP
+    HL -->|no| SHIFT["hop limit を 1 減らす"]
     SHIFT -->|uN / uT| RE[("sid_function_map 再 lookup<br/>key = shift 後の DA")]
     SHIFT -->|uA| FWD
     RE -->|同じ entry| ARG
@@ -88,10 +91,17 @@ flowchart TD
 
 1. Argument 全体がゼロかを判定します。uN は byte 6 から 10 byte、uA は byte 8 から 8 byte を見ます。
    1. 次の 16 bit だけを見る実装は誤りで、後続に uSID が残っていても終端と誤判定します
-2. Argument が非ゼロなら hop limit を確認します。1 以下なら drop します。RFC 9800 の N03 は ICMPv6 Time Exceeded を送ってから discard するよう求めていますが、Vinbero は ICMPv6 を生成しません。既存の End 系と揃えた意図的な差です
-3. hop limit を 1 減らします。RFC 9800 Sec.4.1.1 の疑似コード N02-N08 のとおり、論理的な 1 hop につき 1 回減らします
-4. Argument を locator block の直後にあたる byte 4 へ左詰めし、空いた末尾をゼロ埋めします。uN は 2 byte、uA は 4 byte です
+2. Argument を locator block の直後にあたる byte 4 へ左詰めし、空いた末尾をゼロ埋めします。uN は 2 byte、uA は 4 byte です
+3. hop limit が 0 か 1 なら、そのままの値で下記の traceroute の処理に進みます
+4. それ以外は論理 hop ごとに hop limit を 1 減らします
 5. 更新後の DA で転送します。uN は DA 自身を、uA は aux の nexthop を FIB lookup のキーにします
+
+traceroute の probe が NEXT の shift または REPLACE の更新で hop limit 切れになると、Linux は更新後の DA を含むパケットを引用して ICMPv6 Time Exceeded を返せます。
+IPv6 forwarding を有効にし、入口での経路を `ip -6 route get <更新後の DA> from <送信元> iif <入口の device>` で確認します。
+応答には probe の送信元への戻り経路が必要で、`FORWARD` chain のルールでは応答を止められません。
+次の SID が自ノードにある場合、behavior に VRF を指定した場合、転送経路がない場合、CPU ごとの token bucket (毎秒 50 パケット、burst は 8 パケット) が空の場合は XDP で drop します。
+VLAN device が別の経路表を使うことがあるため、XDP から VLAN tag が見える probe も hop limit 切れで drop します。
+classic SID と uB6 では応答を返さずに drop するので、traceroute には `*` と表示されます。
 
 offset はすべてコンパイル時定数で、SID 構造ごとに別の組を持ちます。tail call の冒頭で `usid_resolve_format` が `aux->usid.block_len_bytes` と `csid_len_bytes` から構造を決め (古い F3216 の entry が持つ `csid_len_bytes` 0 は 2 byte とみなします)、F3216 / F4816 / F3232 のどれでもない entry はそこで drop します。
 
@@ -330,7 +340,7 @@ RFC 9800 Sec.4.2 の REPLACE-CSID flavor を `SRV6_LOCAL_ACTION_END_REPLACE` (29
 - REPLACE には uN のような同一ノード連続 C-SID の loop 内消費はありません。代わりに End(REP) と End.T(REP) は、置換後の DA が自ノードの local SID に一致すれば、その entry の slot へ tail call で re-dispatch します (`endpoint_local_redispatch`)。その SID が hold 中なら drop し、SRH の無いパケットをその action が扱えなければ kernel へ渡します (XDP_PASS)。End.X(REP) は adjacency へ転送するので re-dispatch しません
 - End.T(REP) は API の仮想 action `END_T_REPLACE` (104) です。VRF binding が及ぶのはこの entry 自身の advance と USD decap の lookup で、advance 先が自ノードの別 local SID だったときの re-dispatch には引き継ぎません。着地した entry の挙動はその entry 自身の登録が決めます (VRF を通したければ次の C-SID も END_T_REPLACE で登録します)。これは uT の loop 内 re-dispatch と同じ意図設計で、攻撃者はその local SID を /128 で直撃できるため VRF の迂回にはなりません。また VRF 束縛の実体は uT と同じく、VRF device を ifindex にした bpf_fib_lookup で、`BPF_FIB_LOOKUP_DIRECT` によりその VRF の table だけを引きます。ip rule はたどりません ([vrf.md](vrf.md#ip-rule-と-fib-lookup-のコスト))。uT や LBS と同じ property 方式で、実体は END_REPLACE + aux 先頭 4 byte への VRF ifindex の aliasing として格納し、新しい tail-call slot を消費しません。data plane は End(REP) の 2 つの転送点と USD decap の FIB context を `aux_vrf_or_ingress_ifindex` に置き換えるだけで、素の End(REP) は先頭 word が零なので ingress に fallback します (End.X(REP) の先頭 16 byte は実 nexthop なので aliasing の対象外)。vrf_name は必須で実在の VRF device を検証し、List は先頭 word 非零の END_REPLACE entry を END_T_REPLACE + VRF 名として逆引きします (`examples/end-t-replace/` が main table blackhole で VRF lookup を構造証明します)
 
-ICMPv6 を生成しない点 (R03/R14 は silent drop) と、segment list の上限を max_LE でなく `MAX_SEGMENTS` とする点は codebase 全体の方針に合わせています。
+REPLACE の R03/R14 では引き続き不正なパケットを応答せずに drop し、segment list の上限は `MAX_SEGMENTS` とします。
 
 verifier の教訓を 2 つ helper に焼き込んでいます。値の範囲チェックを clang が subtract-and-mask 形に書き換えると元 register が narrow されないので、block 長は使用直前に mask してから比較します。また可変 offset の packet pointer は、固定 offset で行った data_end チェックを引き継がないため、導出した pointer 自身を data_end と比較します。
 
@@ -422,6 +432,7 @@ shift 回数の目安には `vinbero stats slot show` の uN、uT、uA、REPLACE
 | `CSID_END` | NEXT の argument が 0 になり、元の behavior に処理を渡した。SRH が無いときの上位層の処理も含む。REPLACE の index が 0 でも次の container に進めるので、こちらは数えない。 |
 | `CSID_FOLD` | L3 headend が SR Policy の転送列の最後の container に service SID を畳み込んだ。 |
 | `CSID_FOLD_FALLBACK` | 最初の検査には通ったが、policy の版を確認できなかったか、コピーした container が検査に通らず、service SID を独立した segment として末尾に足した。 |
+| `HOP_LIMIT_PASS` | NEXT の shift または REPLACE の更新後、hop limit 切れのパケットを XDP が Linux に渡した。 |
 
 policy が無い場合や、block の不一致や空き不足が最初の検査で分かった場合は、畳み込みのカウンタはどちらも増えません。バイト数には各処理を最初に行った時点のフレーム長を使います。畳み込みの 2 項目では encap 前の長さです。
 
