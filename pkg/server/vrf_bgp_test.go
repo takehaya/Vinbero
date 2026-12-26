@@ -99,7 +99,7 @@ func newEvpnCoordForTest(hook EvpnBridgeHook, mgr *vrfbgp.Manager) *EvpnCoordina
 	return NewEvpnCoordinator(
 		hook,
 		testFacetResolver(mgr.VRF()),
-		func(int) error { return nil },
+		func(...int) error { return nil },
 		zap.NewNop(),
 	)
 }
@@ -1199,7 +1199,7 @@ func TestAddRouteTarget_OnVPNv4FamilyDoesNotReFireEVPN(t *testing.T) {
 		"evi-mixed": {Name: "br100", BdID: 100, Ifindex: 5},
 	})
 	replays := 0
-	coord := NewEvpnCoordinator(hook, testFacetResolver(mgr.VRF()), func(int) error { replays++; return nil }, zap.NewNop())
+	coord := NewEvpnCoordinator(hook, testFacetResolver(mgr.VRF()), func(...int) error { replays++; return nil }, zap.NewNop())
 	s := NewVrfBgpServer(mgr, nil, coord, nil, nil)
 	if _, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
 		Bindings: []*v1.VrfBgpBinding{{
@@ -1295,7 +1295,7 @@ func TestUpdateBinding_MaxPrefixesAloneSkipsEVPNReFire(t *testing.T) {
 		"evi": {Name: "br100", BdID: 100, Ifindex: 5},
 	})
 	replays := 0
-	coord := NewEvpnCoordinator(hook, testFacetResolver(mgr.VRF()), func(int) error { replays++; return nil }, zap.NewNop())
+	coord := NewEvpnCoordinator(hook, testFacetResolver(mgr.VRF()), func(...int) error { replays++; return nil }, zap.NewNop())
 	s := NewVrfBgpServer(mgr, nil, coord, nil, nil)
 	if _, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
 		Bindings: []*v1.VrfBgpBinding{{

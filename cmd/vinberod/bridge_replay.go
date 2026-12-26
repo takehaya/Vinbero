@@ -122,19 +122,16 @@ func (r *bridgeReplayer) Stop() {
 
 // evpnBridgeReplay returns what runs the bridge FDB of every bridge domain
 // with EVPN auto-advertise through the RT2 path again (bindings lists the
-// VRF bindings as they are when it runs). It reports whether every replay
-// succeeded.
+// VRF bindings as they are when it runs), in one replay that lists the FDB
+// once. It reports whether the replay reached every bridge.
 func evpnBridgeReplay(bindings func() []vrfbgp.Binding, coord *server.EvpnCoordinator) func() bool {
 	return func() bool {
-		ok := true
+		var vrfs []string
 		for _, b := range bindings() {
-			if len(b.ExportRTsForFamily(bgp.FamilyEVPN)) == 0 {
-				continue
-			}
-			if err := coord.ReplayFDB(b.VRFName); err != nil {
-				ok = false
+			if len(b.ExportRTsForFamily(bgp.FamilyEVPN)) > 0 {
+				vrfs = append(vrfs, b.VRFName)
 			}
 		}
-		return ok
+		return coord.ReplayFDB(vrfs...) == nil
 	}
 }
