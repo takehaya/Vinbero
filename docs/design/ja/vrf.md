@@ -279,6 +279,7 @@ BGP は VPN 経路、EVPN の RT5 と RT2 の host route、MUP T1ST の downlink
 
 vinberod は headend entry を書くたびに VRF ごとの索引を引き、その経路と同じか、その経路に含まれる local prefix があれば `HEADEND_FLAG_COVERS_LOCAL` を立てます。
 local prefix を map に追加する前にも、再起動時に引き継いだ entry を含め、その prefix を含むすべての headend entry にこの flag を立てます。
+満杯の LPM trie の entry の書き換えを拒む kernel ([getting_started.md](getting_started.md#前提条件)) では、満杯の headend の map はこの flag の書き込みも拒みます。そのとき覆う entry はそのまま残って転送を続け、local prefix は追加しません。vinberod は 5 秒ごとに書き直しを試み、警告 (`local prefix not written; retrying`) を一度だけ出します。headend の map に空きができるまで、local prefix への packet は覆う entry に従います。
 調べるのは `/0` から local prefix 自身まで、長さごとに 1 件です。
 経路に含まれる最後の local prefix が消えても、経路を書き直すまで flag は残ります。
 その間は XDP が余分に 1 回 map を引くだけで、転送先は変わりません。

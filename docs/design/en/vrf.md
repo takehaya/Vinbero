@@ -278,6 +278,7 @@ An entry retained from a build without the flag wins a tie until BGP rewrites it
 
 When vinberod writes a headend entry, it checks the VRF's prefix index and sets `HEADEND_FLAG_COVERS_LOCAL` if the route contains a local prefix, including an exact match.
 Before adding a local prefix to the map, vinberod sets the flag on all covering entries, including those retained across a restart.
+On a kernel that refuses to change an entry of a full LPM trie ([getting_started.md](getting_started.md#prerequisites)), a full headend map refuses the flag. The covering entry then stays as it is and keeps forwarding, and the local prefix is not added. vinberod tries again every 5 seconds and warns once (`local prefix not written; retrying`). Until the headend map has room, packets to the local prefix follow the covering entry.
 It checks one prefix per length from `/0` through the local prefix itself.
 Removing the last local prefix under a route leaves the flag set until the next route write.
 In the meantime XDP makes an extra lookup and forwards as usual.

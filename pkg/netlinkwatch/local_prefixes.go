@@ -788,11 +788,17 @@ func (w *LocalPrefixWatcher) put(lp localPrefix) {
 				zap.Uint32("vrf_id", lp.vrf), zap.Stringer("prefix", lp.prefix), zap.Int("capacity", w.maps.LocalPrefixCapacity()))
 		}
 	default:
+		// Warned once until it is written: the mark of a covering headend
+		// entry in a full trie is refused until the trie has room
+		// (bpf.MapOperations.PutLocalPrefix), each retry included.
 		delete(w.waiting[fam], lp)
+		_, again := w.unwritten[lp]
 		w.unwritten[lp] = struct{}{}
 		w.failed = true
-		w.logger.Warn("local prefix not written; retrying",
-			zap.Uint32("vrf_id", lp.vrf), zap.Stringer("prefix", lp.prefix), zap.Error(err))
+		if !again {
+			w.logger.Warn("local prefix not written; retrying",
+				zap.Uint32("vrf_id", lp.vrf), zap.Stringer("prefix", lp.prefix), zap.Error(err))
+		}
 	}
 }
 
