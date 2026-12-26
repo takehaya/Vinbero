@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -421,5 +423,92 @@ func TestTCBumCloneFailIsCountedLive(t *testing.T) {
 	}
 	if n := l.e.stat("BUM_TC_CLONE_FAIL") - before; n < 2 {
 		t.Errorf("BUM_TC_CLONE_FAIL rose by %d, want at least 2 (one per flood peer)\n%s", n, l.stats())
+	}
+}
+
+// A TCP stream to the AC's address is also an unknown unicast flood. Only
+// the CE's source MAC is learned. Every remote copy must carry the length
+// of its own IPv6 payload, including the one-segment SRH.
+func TestTCBumCopyWithGRO(t *testing.T) {
+	t.Run("native", func(t *testing.T) {
+		testTCBumCopyWithGRO(t, link.XDPDriverMode, "off")
+	})
+	// Generic XDP runs after GRO. Drop aggregated copies even when the
+	// uplink veth could pass them to its peer without segmenting them.
+	for _, tso := range []string{"off", "on"} {
+		t.Run("generic/tso-"+tso, func(t *testing.T) {
+			testTCBumCopyWithGRO(t, link.XDPGenericMode, tso)
+		})
+	}
+}
+
+func testTCBumCopyWithGRO(t *testing.T, mode link.XDPAttachFlags, uplinkTSO string) {
+	l := newTCBumVlanLive(t, mode, true)
+	addAddr(t, netlinkHandle(t), l.ac, "192.0.2.1/24")
+	nsExec(t, l.ce, "ip", "addr", "add", "192.0.2.2/24", "dev", "tq-ce")
+	nsExec(t, l.ce, "ip", "neigh", "replace", "192.0.2.1", "lladdr", tqMACac.String(), "dev", "tq-ce", "nud", "permanent")
+	// Leave room for the outer headers even on a full-sized segment.
+	nsExec(t, l.rm, "ip", "link", "set", "tq-rm", "mtu", "2000")
+	up, err := netlink.LinkByName("tq-up")
+	must(t, "uplink", err)
+	must(t, "uplink MTU", netlink.LinkSetMTU(up, 2000))
+	if mode == link.XDPGenericMode {
+		nsExec(t, l.ce, "ethtool", "-K", "tq-ce", "tso", "on")
+	}
+	for _, args := range [][]string{{"-K", "tq-ac", "gro", "on"}, {"-K", "tq-up", "tso", uplinkTSO}} {
+		if out, err := exec.Command("ethtool", args...).CombinedOutput(); err != nil {
+			t.Fatalf("ethtool %v: %v: %s", args, err, out)
+		}
+	}
+
+	ln, err := net.Listen("tcp4", "192.0.2.1:0")
+	must(t, "listen", err)
+	defer ln.Close()
+	var conn net.Conn
+	l.e.inNS(l.ce, func() {
+		conn, err = net.DialTimeout("tcp4", ln.Addr().String(), 3*time.Second)
+		must(t, "connect", err)
+	})
+	defer conn.Close()
+	peer, err := ln.Accept()
+	must(t, "accept", err)
+	defer peer.Close()
+	const size = 48 << 10
+	must(t, "write deadline", conn.SetWriteDeadline(time.Now().Add(3*time.Second)))
+	must(t, "read deadline", peer.SetReadDeadline(time.Now().Add(3*time.Second)))
+	before := l.e.stat("BUM_TC_COPY_DROP")
+	_, err = conn.Write(make([]byte, size))
+	must(t, "write", err)
+	_, err = io.CopyN(io.Discard, peer, size)
+	must(t, "read", err)
+
+	copies := l.copies(t, nil, 500*time.Millisecond)
+	if mode == link.XDPGenericMode {
+		after := l.e.stat("BUM_TC_COPY_DROP")
+		if after <= before {
+			t.Errorf("BUM_TC_COPY_DROP did not rise (before %d, after %d)\n%s", before, after, l.stats())
+		}
+	}
+	seen, copied := 0, 0
+	for _, c := range copies {
+		ip := c.inner[ethHeaderLen:]
+		if !bytes.Equal(c.inner[:6], tqMACac) || len(ip) < 40 || ip[9] != unix.IPPROTO_TCP {
+			continue
+		}
+		seen++
+		if want := srhBaseLen + ipv6AddrLen + len(c.inner); c.payloadLen != want {
+			t.Fatalf("IPv6 Payload Length = %d, received %d bytes", c.payloadLen, want)
+		}
+		if len(ip) > 1500 {
+			t.Fatalf("unsegmented copy of %d IP bytes", len(ip))
+		}
+		// Both ends use IPv4 without options. TCP's data offset includes its options.
+		copied += len(ip) - 20 - int(ip[20+12]>>4)*4
+	}
+	if seen == 0 {
+		t.Fatalf("no remote TCP copies, expected at least the SYN\n%s", l.stats())
+	}
+	if mode == link.XDPDriverMode && copied < size {
+		t.Fatalf("remote copies carried %d of %d TCP bytes\n%s", copied, size, l.stats())
 	}
 }

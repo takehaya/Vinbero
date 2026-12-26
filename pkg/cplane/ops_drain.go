@@ -52,13 +52,15 @@ func (p *PluginOps) DrainLocalSIDs(ctx context.Context, now time.Time) error {
 		named = p.routeSIDs()
 	}
 	checked := map[netip.Addr]struct{}{}
-	reresolve, err := p.localSIDs.drainStep(p.owner, now, func(sid netip.Addr) bool {
+	reresolve, err := p.localSIDs.drainWithHeadends(p.owner, now, func(sid netip.Addr) bool {
 		checked[sid] = struct{}{}
 		if p.index != nil {
 			return len(p.index.liveSID[sid]) > 0
 		}
 		_, ok := named[sid]
 		return ok
+	}, func(sid netip.Addr) error {
+		return p.removeSIDHeadendsLocked(func(got AllocatedSID) bool { return got.SID == sid })
 	})
 	// A route waiting for a lease can name a SID with no live route.
 	// The allocator may finish that drain without requesting a withdrawal.

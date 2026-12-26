@@ -13,12 +13,14 @@ import (
 // A goal outlives a replay or a later advertisement. Only the routes of
 // its own declaration wait for it. A rejected composition never gets here.
 type forwardingGoal struct {
-	txn      *applyTxn
-	desired  compositionDesired
-	done     bool
-	added    bool
-	pruned   bool
-	reserved map[headendOutput]string
+	abandoned   bool
+	skipWarning bool
+	txn         *applyTxn
+	desired     compositionDesired
+	done        bool
+	added       bool
+	pruned      bool
+	reserved    map[headendOutput]string
 }
 
 func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
@@ -26,6 +28,7 @@ func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
 	if p.services == nil && (len(d.uplinks) > 0 || len(d.peers) > 0) {
 		return errors.New("service output unavailable")
 	}
+	named := p.pendingClaimsLocked()
 	resolved, release, err := holdDeclared(p.vrfs, d.v4, d.v6)
 	if err != nil {
 		return err
@@ -34,6 +37,13 @@ func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
 	g, err := p.groups.begin([]groupReplace{{v4: resolved[0], v6: resolved[1]}})
 	if err != nil {
 		return err
+	}
+	// Takeovers and omissions free their slots in this replacement.
+	// Pending keyed claims still need their old slots.
+	for _, k := range p.groups.kept() {
+		if !named[k] {
+			g.next[k] = nil
+		}
 	}
 	if err = p.checkForwardingQuotaLocked(g, d.serviceCount); err != nil {
 		return err
@@ -98,6 +108,13 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	if err != nil {
 		p.mu.Lock()
 		if p.currentRevisionLocked(txn) {
+			// A later refused replacement ends the retry of an incomplete
+			// group write. Let the group store remove its unrecorded entries.
+			// Keep the route barrier until a replacement supplies forwarding.
+			if p.forward != nil && p.groups.unsure && p.groups.unsureCompositionSeq == p.forward.txn.seq && txn.seq > p.forward.txn.seq {
+				p.forward.abandoned = true
+				p.forwardPending.Store(false)
+			}
 			p.outputFailure = err.Error()
 		}
 		p.mu.Unlock()
@@ -106,10 +123,12 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	if p.isStale(txn) {
 		return nil
 	}
+	goal.skipWarning = p.forward != nil && p.forward.done && reflect.DeepEqual(p.forward.desired.peers, d.peers)
 	p.forward = goal
 	p.forwardPending.Store(true)
 	if !p.advertiseDeclHeld || p.advertiseDeclSeq < txn.seq {
 		p.holdAdvertiseDeclLocked(d.routes, txn.seq)
+		p.routeHoldsForLocked(txn)
 		p.composed = true
 	}
 	p.markApplied(txn)
@@ -132,7 +151,7 @@ func (p *PluginOps) retryForwarding() {
 	p.mu.Lock()
 	ready := p.gen.followsBindings() && !p.bindingEditWaitsLocked()
 	p.mu.Unlock()
-	if ready && p.forward != nil && !p.forward.done {
+	if ready && p.forward != nil && !p.forward.done && !p.inheritedExpired(p.forward.txn) {
 		if err := p.refreshForwardingLocked(); err != nil && !p.forward.done {
 			p.mu.Lock()
 			if p.currentRevisionLocked(p.forward.txn) {
@@ -205,11 +224,17 @@ func (p *PluginOps) finishForwardingLocked() error {
 		return &RoutesWaitingError{Declared: len(goal.desired.routes), Waiting: waiting, Err: err}
 	}
 	goal.done = true
+	if !p.inheritedGoal() {
+		p.keptServices = nil
+	}
+	if !goal.skipWarning {
+		p.warnEVPNHeadroom(goal.desired.peers)
+	}
 	p.mu.Lock()
 	p.forwardPending.Store(false)
 	// This instance may have declared a later revision that was refused.
 	// Report what finished while keeping the refusal of the later one.
-	if p.lastApplied[goal.txn.kind] == goal.txn.seq {
+	if !p.inheritedGoal() && p.lastApplied[goal.txn.kind] == goal.txn.seq {
 		p.appliedRevision = goal.txn.composition.DesiredRevision
 	}
 	if p.currentRevisionLocked(goal.txn) {
@@ -258,7 +283,7 @@ func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
 	if p.services == nil {
 		return nil
 	}
-	err := p.services.apply(p.owner, d.uplinks, d.peers)
+	err := p.applyServicesLocked(d)
 	p.mu.Lock()
 	sweep := p.restoredSweepDueLocked(goal.txn.inputEpoch)
 	p.mu.Unlock()
@@ -279,7 +304,7 @@ func (p *PluginOps) remainingQuota(services int) int {
 }
 func (p *PluginOps) headendQuota() int {
 	n := p.serviceEntries
-	if p.forward != nil && !p.forward.done {
+	if p.forward != nil && !p.forward.done && !p.forward.abandoned {
 		n = max(n, p.forward.desired.serviceCount)
 	}
 	return p.remainingQuota(n)
@@ -289,7 +314,7 @@ func (p *PluginOps) headendQuota() int {
 // part of its forwarding has reached the maps.
 func (p *PluginOps) checkReservedLocked(g *groupTxn) error {
 	goal := p.forward
-	if goal == nil || goal.done {
+	if goal == nil || goal.done || goal.abandoned {
 		return nil
 	}
 	for o := range g.claimed {
@@ -314,7 +339,7 @@ func (p *PluginOps) discardForwardingLocked() {
 // A VRF binding notification only changes the advertised routes.
 func (p *PluginOps) refreshForwardingLocked() error {
 	goal := p.forward
-	if goal == nil {
+	if goal == nil || goal.abandoned || p.inheritedExpired(goal.txn) {
 		return nil
 	}
 	raw := goal.txn.composition
@@ -323,11 +348,13 @@ func (p *PluginOps) refreshForwardingLocked() error {
 	}
 	d, err := p.normalizeForwarding(raw)
 	if err != nil {
+		goal.done = false
+		p.forwardPending.Store(true)
 		return err
 	}
 	old := goal.desired
 	d.routes = old.routes
-	if reflect.DeepEqual(old, d) {
+	if reflect.DeepEqual(old, d) && (goal.done || !p.inheritedGoal()) {
 		if goal.done {
 			return nil
 		}

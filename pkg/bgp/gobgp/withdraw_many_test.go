@@ -3,6 +3,7 @@ package gobgp
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -110,6 +111,16 @@ func TestWithdrawManyRemovesTheProducersRoutes(t *testing.T) {
 	}
 	if n := localPathCount(t, s, bgp.FamilyVPNv4); n != 1 {
 		t.Errorf("%d VPNv4 paths after the second withdrawal, want 1", n)
+	}
+
+	// The operator is told when a key it withdraws is another producer's
+	// and stays advertised; a key never advertised is still done.
+	opErrs := s.AsProducer(ProducerOperator).WithdrawMany(ctx, keys[4:6])
+	if !errors.Is(opErrs[0], bgp.ErrAdvertisedByAnotherProducer) || opErrs[1] != nil {
+		t.Errorf("operator WithdrawMany errors %v, want ErrAdvertisedByAnotherProducer for the held key, nil for the one never advertised", opErrs)
+	}
+	if n := localPathCount(t, s, bgp.FamilyVPNv4); n != 1 {
+		t.Errorf("%d VPNv4 paths after the operator's withdrawal, want the other producer's", n)
 	}
 }
 

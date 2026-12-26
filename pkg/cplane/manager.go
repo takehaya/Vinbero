@@ -229,9 +229,10 @@ type Manager struct {
 	// m.plugins). A retry with old == nil must finish Flush before entering
 	// any SID preservation path. Guarded by mu.
 	flushPending map[string]bool
-	// ownerFlushes counts the successful flushes of each name's owner
-	// state. A loss a replaced generation reports late escalates only while
-	// none ran since it was replaced: a flush removed all it handed on
+	// ownerFlushes counts the successful flushes of each name's owner state,
+	// and the takeovers that kept its outputs only until a new declaration. A
+	// loss a replaced generation reports late escalates only while none ran
+	// since it was replaced: either one ended what it handed on
 	// (replacedUnhandled). Guarded by mu.
 	ownerFlushes map[string]uint64
 	// routelessFrom is when a drain may first advance without routes:
@@ -1103,10 +1104,11 @@ func (m *Manager) installPluginGeneration(
 // Register starts a plugin.
 //
 // Registering a name that is already running replaces it in place: the old
-// instance is stopped and the new one starts against the same owner tag,
-// preserving compatible, healthy state until the new instance re-declares
-// its desired set. Changed authority or configuration and unrestored input
-// state still follow the fail-closed prune before replay.
+// instance is stopped and the new one starts against the same owner tag. What
+// the old one installed and the new registration still allows stays until the
+// new instance has declared its own state, for a bounded time
+// (outputs_kept.go); what it no longer allows goes at once. A predecessor
+// whose input failed leaves nothing: its state is flushed before the replay.
 func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	policy, err := m.prepareRegistration(&reg)
 	if err != nil {
@@ -1197,7 +1199,7 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	}()
 
 	if ds, ok := m.source.(delegationSource); ok {
-		if policy != nil {
+		if policy.hasDelegation() {
 			ds.SetDelegation(reg.Name, m.delegationMatcher(policy))
 		} else {
 			ds.SetDelegation(reg.Name, nil)
@@ -1334,10 +1336,11 @@ func (m *Manager) keepPredecessorClaims(name string, previousClaims, behaviors [
 // Not gated on having replaced something: a restore goes through here with
 // nothing in the registry and its predecessor's writes still pinned in the
 // maps, which is the same situation. An unchanged input authority and
-// byte-identical configuration can keep the last complete forwarding set
-// until the replacement's replay publishes. Recheck after closing the old
-// worker: its final in-flight call may have discovered an input/output
-// fault.
+// byte-identical configuration let the new generation inherit the last
+// complete forwarding set; with either changed the host keeps what is still
+// allowed until the new one declares it (outputs_kept.go). Recheck after
+// closing the old worker: its final in-flight call may have discovered an
+// input/output fault.
 func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
 	// What the source handoff kept for the adoption of the groups goes
 	// whether they were taken over or not.
@@ -1357,30 +1360,10 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 			return nil
 		}
 	}
-	// Restored groups are not carried across a running re-registration:
-	// the successor flushes them with the rest.
-	if old != nil && old.ops.decideHandoff(preserveInput && !old.ops.holdsRestored()) {
-		// The old instance's groups stay installed, so the new one takes
-		// them over: its first epoch removes those it does not declare.
-		// What is installed is made what the groups record, since no
-		// epoch would repair a difference a failed apply left.
-		p.ops.inheritGroups(old.ops)
-		removed, err := p.ops.matchInheritedGroups()
-		if err == nil {
-			// So is what old declared to advertise, and a binding edit
-			// old had not applied yet.
-			p.ops.prepareOwnerRoutes()
-			if removed > 0 {
-				m.logger.Info("removed headends no group of the previous instance held",
-					zap.String("plugin", reg.Name), zap.Int("removed", removed))
-			}
+	if old != nil && p.ops.strictInputs {
+		if m.inheritPredecessor(reg, p, old, preserveInput) || m.keepPredecessor(ctx, reg, p, old) {
 			return nil
 		}
-		old.ops.handoffFlushed()
-		m.logger.Warn("could not make the headends match the groups of the previous instance; flushing instead",
-			zap.String("plugin", reg.Name), zap.Error(err))
-	}
-	if old != nil && old.ops.hasStrictInputFault() {
 		return m.flushPendingOwner(ctx, reg, p)
 	}
 	if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
@@ -1392,10 +1375,39 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	if p.ops.pruneFlushesOwner() {
 		m.ownerFlushed(reg.Name)
 	}
-	if old != nil && p.ops.holdsPreservedSIDs() && !old.ops.handoffPreservedSIDs() {
-		return m.flushPendingOwner(ctx, reg, p)
-	}
 	return nil
+}
+
+// inheritPredecessor hands old's groups to p when the registration changed
+// nothing (preserveInput) and what is installed is what old declared last. It
+// reports whether it did.
+//
+// The old instance's groups stay installed, so the new one takes them over:
+// its first epoch removes those it does not declare. What is installed is
+// made what the groups record, since no epoch would repair a difference a
+// failed apply left. What an earlier instance left that old had not declared
+// has a bound, which only keepPredecessor carries on.
+func (m *Manager) inheritPredecessor(reg Registration, p, old *plugin, preserveInput bool) bool {
+	if !old.ops.decideHandoff(preserveInput && !old.ops.holdsLeft()) {
+		return false
+	}
+	removed, err := old.ops.matchInheritedGroups()
+	if err != nil {
+		old.ops.handoffFlushed()
+		m.logger.Warn("could not make the headends match the groups of the previous instance; keeping them until the new one declares its own",
+			zap.String("plugin", reg.Name), zap.Error(err))
+		return false
+	}
+	p.ops.inheritGroups(old.ops)
+	// So is what old declared to advertise, and a binding edit old had not
+	// applied yet.
+	p.ops.prepareOwnerRoutes()
+	m.settleRestartDecision(p)
+	if removed > 0 {
+		m.logger.Info("removed headends no group of the previous instance held",
+			zap.String("plugin", reg.Name), zap.Int("removed", removed))
+	}
+	return true
 }
 
 // endKeepRestoredEVPN ends what keepRestoredEVPN(true) began. A decision
@@ -1403,6 +1415,12 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 // is made for the plugin here.
 func (m *Manager) endKeepRestoredEVPN(p *plugin) {
 	p.ops.keepRestoredEVPN(false)
+	m.settleRestartDecision(p)
+}
+
+// settleRestartDecision makes the restart's decision for p if it was made
+// while p was taking over, when RestartDecided could miss what p holds.
+func (m *Manager) settleRestartDecision(p *plugin) {
 	if !m.awaitsRestartDecision() {
 		p.ops.decideRestored(time.Now())
 	}
@@ -2032,7 +2050,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 		p.worker.replaceable = func(batch *v1.PluginEventBatch) bool {
 			return policy.shows(batch.Events[0].GetRoute())
 		}
-		p.worker.onUnhandled = func() { m.replacedUnhandled(p) }
+		p.worker.onUnhandled = func() { m.replacedUndelivered(p) }
 		p.input.sweeper = startSweeper(func() time.Duration { return m.sweepSources(p) })
 		sources.wake = p.input.sweeper.wake
 	}
@@ -2205,9 +2223,9 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 		// not closed out from under a running call.
 		p.worker.close()
 		if p.worker.abandon() {
-			// Accepted and never delivered: a successor must not keep
+			// Accepted and never delivered: a successor must not inherit
 			// what these ops installed.
-			p.ops.markUnclean()
+			p.ops.markUndelivered()
 		}
 		// No late hand can follow it to a successor any more.
 		p.input.tracker().detach()
@@ -2984,8 +3002,10 @@ func (m *Manager) sweepSources(p *plugin) time.Duration {
 	m.mu.Lock()
 	m.repayInputRecoveryLocked(p)
 	m.mu.Unlock()
-	if wait := p.ops.expireRestored(); wait > 0 && (next == 0 || wait < next) {
-		next = wait
+	for _, expire := range []func() time.Duration{p.ops.expireRestored, p.ops.expireKept} {
+		if wait := expire(); wait > 0 && (next == 0 || wait < next) {
+			next = wait
+		}
 	}
 	if repair := p.ops.repairGroups(time.Now()); repair > 0 && (next == 0 || repair < next) {
 		next = repair
@@ -3047,7 +3067,7 @@ func (m *Manager) dropInput(p *plugin, batch *v1.PluginEventBatch) {
 		}
 	}
 	if m.replaced(p) {
-		m.replacedUnhandled(p)
+		m.replacedUndelivered(p)
 		return
 	}
 	// A dead plugin's input state does not change, but the loss still makes
@@ -3062,7 +3082,7 @@ func (m *Manager) dropInput(p *plugin, batch *v1.PluginEventBatch) {
 	if m.replaced(p) {
 		// Replaced between the two reads: the loss may have reached
 		// these ops after the successor read the handoff.
-		m.replacedUnhandled(p)
+		m.replacedUndelivered(p)
 		return
 	}
 	m.repaySnapshotDebt(p)
@@ -3094,18 +3114,34 @@ func (m *Manager) ownerFlushed(name string) {
 	m.ownerFlushes[name]++
 }
 
-// replacedUnhandled handles an event, drop, trap or accepted delivery that
-// a replaced generation did not process: before the handoff decision it
-// makes the handoff unclean so the successor flushes; after a clean
-// decision it marks the current generation strictly lost and follows any
-// further replacement. A flush of the owner state since p was replaced
-// (an unregistration, say) removed what p handed on, so nothing is marked:
-// a registration after it inherits nothing of p. The count is read once,
-// so a flush counted after the read does not stop this mark.
+// replacedUnhandled handles a trap of a replaced generation: before the
+// handoff decision it makes the handoff unclean so the successor flushes;
+// after a decision that let the successor inherit the groups it marks the
+// current generation strictly lost and follows any further replacement. A
+// flush of the owner state since p was replaced (an unregistration, say), or
+// a takeover that kept it only until a new declaration, ended what p handed
+// on, so nothing is marked: a registration after it inherits nothing of p.
+// The count is read once, so a flush counted after the read does not stop
+// this mark.
 func (m *Manager) replacedUnhandled(p *plugin) {
-	if p.reg.Input == nil || !p.ops.markUnclean() {
-		return
+	if p.reg.Input != nil && p.ops.markUnclean() {
+		m.escalateToCurrent(p)
 	}
+}
+
+// replacedUndelivered is replacedUnhandled for an event, a drop or an
+// accepted delivery that never reached the replaced generation: before the
+// decision the successor may still keep the outputs until its own replay,
+// which begins after the event (outputs_kept.go).
+func (m *Manager) replacedUndelivered(p *plugin) {
+	if p.reg.Input != nil && p.ops.markUndelivered() {
+		m.escalateToCurrent(p)
+	}
+}
+
+// escalateToCurrent marks the generation that inherited p's groups strictly
+// lost.
+func (m *Manager) escalateToCurrent(p *plugin) {
 	m.mu.Lock()
 	current := m.plugins[p.name]
 	flushed := m.ownerFlushes[p.name] != p.flushesAtReplace

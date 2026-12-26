@@ -70,10 +70,18 @@ Thanks to MAC learning, unicast traffic from the second packet on is not sent to
 Frames that arrive on VLAN 100 of eth0 are handled as BD 100. A port of a VRF that Vinbero manages and closes with an unreachable default cannot be used as the port, and `HeadendL2Create` returns an error (the outer header of the encap and of the BUM copies would be looked up in the VRF table through that interface and stop there; see [vrf.md](vrf.md#outer-route-of-an-encap)).
 
 - With `bd_id: 100`, MAC learning and FDB lookups are enabled. Encapsulation uses the `src_addr` and segments of the BD's peers, so the circuit's `segments` can be left out, and the circuit's `src_addr` and `segments` are not used for encap.
-- If `bd_id` is left out it is 0, and every frame is encapsulated directly with the circuit's `segments`. In this case at least one entry in `segments` is required, and the first entry of `segments` and `src_addr` must be IPv6 unicast addresses reachable from other nodes (not loopback, link-local, multicast or IPv4-mapped). A later entry of `segments` may be a packed REPLACE-C-SID container (RFC 9800) and only has to be IPv6.
+- With `bd_id: 0` (the default), the circuit encapsulates every frame directly.
+  Set `segments` to 1–9 entries for H.Encaps.L2 (the default) or 1–10 for H.Encaps.L2.Red.
+  With 10 segments, H.Encaps.L2 needs 222 bytes for the Ethernet, IPv6 and SRH headers.
+  Generic XDP and drivers with 256 bytes of headroom leave only 216 bytes, so XDP drops every such frame.
+  If an earlier version saved a circuit over the limit, vinberod restores it with a warning.
+  Delete it and recreate it with fewer segments.
+- For direct encapsulation, set `src_addr` to this PE's IPv6 address.
+  If omitted or set to `::`, the outer source is `::`.
+  The first segment and any nonzero `src_addr` must be SRv6 node addresses (IPv6 unicast without a zone, excluding loopback, link-local and IPv4-mapped addresses).
+  Later segments can be IPv6 addresses or packed REPLACE-C-SID containers (RFC 9800).
+  Neither `::` nor a zone is allowed in any segment.
 - `bd_id` is 0-65535 and `vlan_id` is 0-4095. Values out of range are rejected rather than truncated into another BD or VLAN. Circuits that an earlier version saved with a `vlan_id` above 4095 can be removed with `hl2 delete`.
-- `src_addr` is the outer source of the frames this PE sends to the peer. `remote_src_addr` is the outer source of the frames the peer sends to this PE, that is, the peer's own `src_addr`. End.DT2 learns the inner source MAC of a frame whose outer source is `remote_src_addr` for this peer, and applies the peer's `esi` to the frame. When it is left out, `src_addr` is used. That is how it worked before the field existed: unless the other PE sends with this PE's `src_addr`, it matches no frame, and unicast to the MACs behind the other PE keeps being flooded. Do not give as `remote_src_addr` a PE whose routes BGP EVPN imports into the same bridge domain, or a PE a plugin installs a peer with MACs for: there is one reverse entry per PE, it belongs to whichever wrote it first, and the later one (this create, the RT2 peer of that PE, or the plugin's peer) is not written.
-- When an operator peer with the same `src_addr`, `segments`, `mode` and `esi` already exists, the create succeeds without taking another flood slot and writes that peer's slot again. The slot's reverse entry is then the request's `remote_src_addr` (`src_addr` when it is left out) alone; a source given before is removed. An identical peer with no owner record, as left in maps pinned by a version that kept none, counts as an operator peer. A client retry, or a setup script run again over maps kept by `pin_maps`, takes no new slot. A peer that an earlier version already put in two slots keeps both: only the lower slot is written again. Remove all of the BD's operator peers with `peer delete --bd-id` and create them again.
 - `mode` is H.Encaps.L2 (the default) or H.Encaps.L2.Red. The dispatcher treats a circuit in any other mode as no circuit at all, so other modes and plugin slots are rejected.
 
 ### ② SidFunctionCreate names the BD to use after decap
@@ -108,8 +116,27 @@ After the SRv6 packet is decapsulated, the destination is looked up in the FDB o
 This adds a remote PE to BD 100. When BUM traffic occurs, a copy is sent to every PE registered here.
 
 - `bd_id` is 1-65535. BD 0 is for circuits that use no BD and does not look up peers, so it is rejected.
-- `segments` is one or more IPv6 addresses. BUM copies are encapsulated with these segments. The first entry of `segments` and `src_addr` must be IPv6 unicast addresses reachable from other nodes; a later entry of `segments` may be a packed REPLACE-C-SID container (RFC 9800) and only has to be IPv6.
-- `mode` is H.Encaps.L2 (the default), H.Encaps.L2.Red, or a headend_l2 plugin slot (16-31). With a slot, unicast to this peer goes through the plugin. There is no check that a plugin is registered in the slot, so until one is, unicast to this peer is discarded. BUM copies are encapsulated with H.Encaps.L2.
+- Set `segments` to 1–10 entries for BUM encapsulation.
+  The same address checks apply as for a direct circuit.
+- With 10 segments in H.Encaps.L2, vinberod warns when an operator adds the peer or a plugin applies an EVPN forwarding entry.
+  With 216 bytes of usable headroom, XDP drops unicast frames and xdp-mode BUM copies because the headers need 222 bytes.
+  A BD in tc mode can still flood to this peer.
+  H.Encaps.L2.Red fits all 10 segments in either mode.
+- Set `mode` to H.Encaps.L2 (the default), H.Encaps.L2.Red or a headend_l2 plugin slot (16–31).
+  A plugin slot handles only unicast.
+  Vinbero accepts an empty slot and drops unicast to this peer until a plugin registers there.
+  BUM copies use H.Encaps.L2, so with 10 segments the warning applies only to XDP flood copies (`BUM_EGRESS_DROP`).
+- Set `src_addr` to this PE's outer source address and `remote_src_addr` to the far PE's.
+  Use SRv6 node addresses for both.
+  If `src_addr` is omitted or set to `::`, this PE sends from `::`.
+- End.DT2 looks up the incoming frame's outer source to learn the inner source MAC and apply the peer's `esi`.
+  The reverse key is `remote_src_addr`, even if only that address is set.
+  If `remote_src_addr` is omitted or set to `::`, the key is `src_addr`.
+  If both addresses are unset, the key is `::`.
+- Do not give as `remote_src_addr` a PE whose routes BGP EVPN imports into the same bridge domain, or a PE a plugin installs a peer with MACs for: there is one reverse entry per PE, it belongs to whichever wrote it first, and the later one (this create, the RT2 peer of that PE, or the plugin's peer) is not written.
+- When an operator peer with the same `src_addr`, `segments`, `mode` and `esi` already exists, the create succeeds without taking another flood slot and writes that peer's slot again. The slot's reverse entry is then the request's `remote_src_addr` (`src_addr` when it is omitted or set to `::`) alone; a source given before is removed. An identical peer with no owner record, as left in maps pinned by a version that kept none, counts as an operator peer. A client retry, or a setup script run again over maps kept by `pin_maps`, takes no new slot. A peer that an earlier version already put in two slots keeps both: only the lower slot is written again. Remove all of the BD's operator peers with `peer delete --bd-id` and create them again.
+- `peer delete --bd-id` (`BdPeerDelete`) removes the operator's peers of the BD. The flood peers that BGP (IMET routes) or a plugin installed in the BD stay, and are not reported as errors, as with `peer flush`.
+- `peer delete` and `peer flush` also remove the remote MACs that End.DT2 learned behind the peers they delete, with one read of the FDB per command. Left there, they would send known unicast to whichever peer takes the slot next. Entries written with `FdbCreate` and static entries stay. The MACs are learned again behind the peer that now sends them, and vinberod runs the bridge FDB through EVPN again for a MAC that moved to a local port meanwhile. Until those MACs are removed, a peer (an operator's, a plugin's or one of BGP EVPN) is given such a slot only when no other slot of the range is free. A removal that fails is tried again before the next such peer is placed in that range, and by the next `peer delete` or `peer flush`. `peer delete` reports it; `peer flush` reports the peers it removed.
 
 The `oif` of a static entry created with `FdbCreate` must be the ifindex of an interface on this host. Static entries are not replaced by learning, so if you write an ifindex that does not exist, frames to that MAC received by End.DT2 are redirected to that ifindex and discarded until the entry is deleted. Unicast frames that come in from a local port are discarded in the same way in an xdp-mode BD that has a devmap. In a tc-mode BD, and in a BD without a devmap, they are passed to the bridge and follow the bridge's forwarding from there. A static entry in BD 0 can be created, because End.DT2 with `bd_id` 0 looks it up. When the interface of a static entry is deleted, vinberod removes the entry (the link watcher, on the deletion or in its next sweep, which runs once a minute while the watch is subscribed) and logs `Removed a static FDB entry of a deleted interface` with the BD, MAC and ifindex, so that learning can take the MAC on a port that exists. This covers the entries `FdbCreate` wrote. A local static entry with no owner, such as one an XDP plugin wrote into `fdb_map`, is removed too when the watcher walks the FDB, which it does once after a start and then only when the interface of an entry it found in that walk or that `FdbCreate` wrote since is deleted. The entries of EVPN and of control-plane plugins are their owners' to remove. An interface created again with the same name has another ifindex, so create the entry again for it. An interface moved to another network namespace (`ip link set X netns N`) counts as deleted here: once the watcher finds it gone, its entries are removed, and moving it back (it usually keeps its ifindex) does not bring them back.
 
@@ -170,11 +197,20 @@ host1 → eth0 → XDP:
 
 ```
 SRv6 packet → End.DT2 decap → inner frame:
-  record that src MAC = 11:22:33:44:55:66 is behind PE3 (peer_index=0)
-  → fdb_map[(BD100, 11:22:33:44:55:66)] = { remote, peer_index=0 }
+  record that src MAC = 02:22:33:44:55:66 is behind PE3 (peer_index=0)
+  → fdb_map[(BD100, 02:22:33:44:55:66)] = { remote, peer_index=0 }
 ```
 
 The next time unicast to this MAC arrives, it is SRv6-encapsulated straight to PE3 instead of being flooded as BUM.
+
+End.DT2 can learn a remote MAC only if the frame's outer source matches a reverse key in the BD.
+For an EVPN peer, RT2 writes the key using the locator base derived from the advertised SRv6 SID.
+Without a SID Structure, the receiver assumes a /48 locator.
+RT3 supplies a flood slot without writing a reverse key.
+
+For End.DT2 learning, match the sending PE's `source_locator` base to its `default_locator` base.
+If they differ, vinberod can warn and still advertise the route.
+The receiver can install the RT2 MAC in the FDB even when the frame's source misses the reverse key.
 
 ### Protecting what was learned
 

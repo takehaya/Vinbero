@@ -153,3 +153,43 @@ func TestRepeatingLocalSIDsPreservesTheBGPRetryDelay(t *testing.T) {
 		t.Fatalf("repeating unchanged SIDs retried the failed route: %v", got)
 	}
 }
+
+func TestShadowedAndCappedRoutesDoNotWait(t *testing.T) {
+	p, set, b := twoVRFOps(t)
+	a, _ := b.Get(testVRF)
+	other, _ := b.Get("vpn-b")
+	original := other.RD
+	other.RD = a.RD
+	b.set("vpn-b", other)
+	first, second := "10.7.0.0/24", "10.8.0.0/24"
+	for range 2 {
+		if err := declareAdvertise(t, p, declaredVPNRoute(first), declaredVPNRoute(second), routeInB(first)); err != nil {
+			t.Errorf("shared key: %v", err)
+		}
+	}
+	check := func(live int) {
+		t.Helper()
+		if n := p.PendingDeclarations(); n != 0 || set.LiveCount(ownerA) != live || int(p.suppressed.Load()) != 3-live {
+			t.Errorf("live %d, pending %d", set.LiveCount(ownerA), n)
+		}
+	}
+	check(2)
+	edit := func(vrf string) {
+		t.Helper()
+		if _, err := p.ReconcileAdvertised(t.Context(), vrf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.MaxPrefixes = 1
+	b.set(testVRF, a)
+	edit(testVRF)
+	check(1)
+	other.RD = original
+	b.set("vpn-b", other)
+	edit("vpn-b")
+	check(2)
+	a.MaxPrefixes = 0
+	b.set(testVRF, a)
+	edit(testVRF)
+	check(3)
+}

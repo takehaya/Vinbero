@@ -32,9 +32,11 @@ func cplaneSubcommand() *cli.Command {
 				Name:  "register",
 				Usage: "Register or upgrade a control-plane plugin",
 				Description: "Registering a name that is already running replaces that instance.\n" +
-					"Compatible forwarding state can be retained while the new instance replays.\n" +
-					"Changes to authorization or context configuration can remove old state first.\n" +
-					"Replacement does not guarantee loss-free handoff.\n" +
+					"What the new registration no longer allows is removed at once.\n" +
+					"With an input policy, an unchanged registration that inherits the groups and\n" +
+					"their sources starts no timer. Otherwise the host keeps eligible outputs until\n" +
+					"the new declarations take effect, for up to 5 seconds or stale_seconds if longer.\n" +
+					"An unrecovered input failure forces removal before replay.\n" +
 					"Without --wasm, run the native implementation selected by --native or --name.\n" +
 					"An omitted native version is resolved by the daemon.",
 				Flags: []cli.Flag{
@@ -487,7 +489,7 @@ func printCplanePluginTable(plugins []*v1.CplanePluginStat) error {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	if len(plugins) > 0 {
 		if _, err := fmt.Fprintln(w,
-			"NAME\tBACKEND\tIMPLEMENTATION\tCAPABILITIES\tBEHAVIORS\tSTATE\tSINCE\tDROPPED\tRESTARTS\tQUARANTINED\tSNAPSHOTS\tPENDING\tHEADEND\tADVERTISED\tSIDS\tMEM_PAGES\tFAMILIES\tDELIVERY_IDLE"); err != nil {
+			"NAME\tBACKEND\tIMPLEMENTATION\tCAPABILITIES\tBEHAVIORS\tSTATE\tSINCE\tDROPPED\tRESTARTS\tQUARANTINED\tSNAPSHOTS\tPENDING\tHEADEND\tADVERTISED\tSIDS\tMEM_PAGES\tFAMILIES\tDELIVERY_IDLE\tSUPPRESSED"); err != nil {
 			return err
 		}
 	}
@@ -500,14 +502,14 @@ func printCplanePluginTable(plugins []*v1.CplanePluginStat) error {
 		if families == "" {
 			families = "all"
 		}
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d/%d\t%d/%d\t%d/%d\t%s\t%s\t%t\n",
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d/%d\t%d/%d\t%d/%d\t%s\t%s\t%t\t%d\n",
 			p.GetName(), p.GetBackend(), nativeImplementationLabel(p), caps, formatBehaviors(p.GetEndpointBehaviors()), cplanePluginStateLabel(p),
 			formatSince(p.GetSince().AsTime(), p.GetSince() != nil),
 			p.GetDroppedEvents(), p.GetRestarts(), p.GetQuarantinedEvents(), p.GetSnapshots(),
 			p.GetPendingDeclarations(),
 			p.GetHeadendEntries(), p.GetMaxHeadendEntries(),
 			p.GetAdvertisedRoutes(), p.GetMaxAdvertisedRoutes(),
-			p.GetLocalSids(), p.GetMaxLocalSids(), formatMemoryPages(p), families, p.GetDeliveryIdle()); err != nil {
+			p.GetLocalSids(), p.GetMaxLocalSids(), formatMemoryPages(p), families, p.GetDeliveryIdle(), p.GetSuppressedRoutes()); err != nil {
 			return err
 		}
 	}

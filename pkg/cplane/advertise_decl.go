@@ -153,6 +153,7 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 	p.advertiseWaitReason = nil
 	p.retryRoutes.Store(false)
 	p.waiting.Store(0)
+	p.suppressed.Store(0)
 }
 
 // withdrawAllLocked withdraws every route of the owner, which no longer
@@ -165,7 +166,11 @@ func (p *PluginOps) withdrawAllLocked(ctx context.Context) error {
 	if p.advertise == nil {
 		return nil
 	}
-	return p.advertise.WithdrawOwner(ctx, p.owner)
+	if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
+		return err
+	}
+	p.keptRoutes = nil
+	return nil
 }
 
 // unownedKey names a route whose SID is not the plugin's any more, by the
@@ -180,6 +185,9 @@ func unownedKey(r AdvertisedRoute) string {
 // route withdrawn for its SID is not put back by a later binding edit.
 // Called with applyMu held.
 func (p *PluginOps) filterRoutesLocked(keep func(AdvertisedRoute) bool) {
+	if len(p.keptRoutes) > 0 {
+		defer p.trimRouteHoldsLocked()
+	}
 	if !p.advertiseDeclHeld {
 		return
 	}
@@ -292,24 +300,16 @@ func (p *PluginOps) retryRebuildWithdraw() {
 // A change of scope permanently drops ineligible routes. A missing
 // binding or a SID the owner never held can still become available.
 func (p *PluginOps) restrictOwnerRoutesLocked() {
-	p.discardForwardingLocked()
+	if !p.strictInputs {
+		p.discardForwardingLocked()
+	}
 	bound := p.advertiseSIDBound
 	if !p.advertiseDeclHeld {
 		return
 	}
 	liveSIDs := p.liveSIDKeys()
 	p.filterRoutesLocked(func(r AdvertisedRoute) bool {
-		if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil {
-			return false
-		}
-		// A unicast route names no VRF, so all of its check is p's: the
-		// prefix must lie in a locator p was granted.
-		if r.Family == bgp.FamilyIPv6Unicast && !p.locatorMissing() {
-			if _, err := p.guard.resolveAdvertised(r); err != nil {
-				return false
-			}
-		}
-		if CheckAdvertisedBehavior(r, p.behaviors) != nil {
+		if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.checkAdvertisedRouteLocked(r) != nil {
 			return false
 		}
 		if _, err := p.bindOwnedAdvertisementSID(r, p.composed); err != nil {
@@ -324,11 +324,38 @@ func (p *PluginOps) restrictOwnerRoutesLocked() {
 	p.prepareOwnerRoutes()
 }
 
+// mayAdvertise reports whether p's registration allows a route an earlier
+// instance advertised or declared: with the capability, inside its scope and
+// naming a SID and a behavior that are p's. What only a binding refuses is
+// allowed: a binding edit decides that. Called with applyMu held.
+func (p *PluginOps) mayAdvertise(r AdvertisedRoute) bool {
+	if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil {
+		return false
+	}
+	// A unicast route names no VRF, so all of its check is p's: the
+	// prefix must lie in a locator p was granted.
+	if r.SRv6SID != "" && p.guard.sidInScope(r) != nil {
+		return false
+	}
+	if r.Family == bgp.FamilyIPv6Unicast {
+		if _, err := p.guard.resolveAdvertised(r); err != nil {
+			return false
+		}
+	}
+	_, err := p.bindOwnedAdvertisementSID(r, false)
+	return err == nil
+}
+
 // Recount after pruning, since the new scope may have dropped a waiting route.
 func (p *PluginOps) countOwnerWaitsLocked() {
 	if p.advertiseDeclHeld && p.advertise != nil {
 		live := p.advertise.LiveRoutes(p.owner)
-		p.waiting.Store(int64(len(p.advertiseDecl) - countDeclaredLive(p.advertiseDecl, live)))
+		keep, capped, _, _ := p.resolveDeclaredLocked(p.advertiseDecl, standingRoutes, live)
+		p.indexRoutesLocked(keep, capped, live)
+		p.recordProgressLocked(onePerKey(keep, live), live, live)
+		// A previous worker owned all lease watches. Recreate those on the
+		// next reconcile, even when the binding edit names only one VRF.
+		p.resetIndexLocked()
 	}
 }
 

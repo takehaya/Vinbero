@@ -70,7 +70,15 @@ type PluginOps struct {
 	inputCleanedStrictly bool
 	// handoffUnclean, handoffDecided, handoffKept coordinate the handoff
 	// decision with late reports from a replaced generation. Guarded by mu.
-	handoffUnclean      bool
+	handoffUnclean bool
+	// A trap survives BeginInstance until the recovery replay publishes.
+	trapPending bool
+	// handoffUndelivered: an event or a delivery meant for this replaced
+	// generation never reached the plugin. A successor may not inherit its
+	// groups, which only that event would have ended, but may keep them until
+	// its own replay, which begins after the event (outputs_kept.go).
+	// Guarded by mu.
+	handoffUndelivered  bool
 	handoffDecided      bool
 	handoffKept         bool
 	inputRecoveryReplay bool
@@ -102,6 +110,10 @@ type PluginOps struct {
 	// restoredHoldOverride replaces restoredHold in tests.
 	// Guarded by applyMu.
 	restoredHoldOverride time.Duration
+	// Like group and SID holds, these belong to the installed outputs,
+	// independent of the retry queue. Guarded by applyMu.
+	keptRoutes   outputHolds[string]
+	keptServices outputHolds[serviceOutput]
 	// takeoverKeepsEVPN: the takeover of a first start under graceful
 	// restart is running, and its service flushes keep the owner's EVPN
 	// entries as restored (flushServicesLocked). Guarded by applyMu.
@@ -119,6 +131,8 @@ type PluginOps struct {
 	groupEpochKeys           map[string]bool
 	groupComplete            bool
 	groupFailure             string
+	groupCleanupFailure      string
+	oversized                map[string]oversizedGroup
 	// groupRefused is why the host did not take a GROUPS transaction since
 	// the current replay began ("" when it took them all), groupRefusalNew
 	// whether the manager has yet to hear of it. refusal is what the output
@@ -212,6 +226,10 @@ type PluginOps struct {
 	// not have existed yet. One per kind: a newer declaration replaces the
 	// one it supersedes rather than queueing behind it.
 	pending map[v1.PluginApplyKind]*applyTxn
+	// The last refused sets at retirement. Only a timed takeover can use them.
+	retiredSets map[v1.PluginApplyKind]*applyTxn
+	// Earliest outstanding inherited retry. Guarded by applyMu.
+	inheritedRetry time.Time
 	// Last applied owner order by declaration kind.
 	lastApplied map[v1.PluginApplyKind]uint64
 	// reportedPending remembers which kinds have already been reported as
@@ -221,6 +239,7 @@ type PluginOps struct {
 
 // applyTxn is one open desired-set declaration.
 type applyTxn struct {
+	inherited   time.Time // first registration that kept this work
 	composition *v1.PluginApplyChunk
 	inputEpoch  uint64
 	kind        v1.PluginApplyKind
@@ -232,10 +251,12 @@ type applyTxn struct {
 	bytes int
 	// entries carry the VRF name each declares; it is resolved to an id
 	// when the set is applied, as locators are.
-	entries []declaredHeadend
-	routes  []AdvertisedRoute
-	sids    []LocalSID
-	groups  []*v1.PluginGroupReplace
+	entries              []declaredHeadend
+	routes               []AdvertisedRoute
+	sids                 []LocalSID
+	groups               []*v1.PluginGroupReplace
+	oversized            []oversizedGroup
+	oversizedSourceBytes int
 	// complete is a GROUPS transaction's statement that the plugin has
 	// declared every group it wants since its last replay began.
 	complete bool
@@ -614,12 +635,13 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	// The transaction and the cost of the chunk are checked before it is
 	// decoded: decoding is what allocates, and a chunk is refused for
 	// what it would cost, not after the host has paid for it.
-	size, err := p.chunkFits(generation, chunk)
+	checked, err := p.chunkFits(generation, chunk)
 	if err != nil {
 		return err
 	}
 	var msg v1.PluginApplyChunk
-	if err := proto.Unmarshal(chunk, &msg); err != nil {
+	size := checked.size
+	if err := proto.Unmarshal(checked.raw, &msg); err != nil {
 		return fmt.Errorf("apply put: decode chunk: %w", err)
 	}
 
@@ -647,6 +669,14 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	}
 
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+		if limit := oversizedLimit(p.entryLimit(txn.kind), p.byteLimit(txn.kind)); len(txn.oversized)+len(checked.oversized) > limit {
+			return fmt.Errorf("apply put: too many oversized groups, limit %d", limit)
+		}
+		if limit := p.byteLimit(txn.kind); txn.oversizedSourceBytes+checked.sourceBytes > limit {
+			return fmt.Errorf("apply put: oversized group sources exceed %d bytes", limit)
+		}
+		txn.oversizedSourceBytes += checked.sourceBytes
+		txn.oversized = append(txn.oversized, checked.oversized...)
 		txn.groups = append(txn.groups, msg.GroupReplaces...)
 		txn.complete = txn.complete || msg.GroupsComplete
 		txn.bytes += size
@@ -693,7 +723,7 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 
 // chunkFits measures a chunk for an open transaction without decoding it,
 // and refuses one the transaction cannot take.
-func (p *PluginOps) chunkFits(generation uint64, chunk []byte) (int, error) {
+func (p *PluginOps) chunkFits(generation uint64, chunk []byte) (checkedChunk, error) {
 	p.mu.Lock()
 	txn, ok := p.open[generation]
 	var kind v1.PluginApplyKind
@@ -703,16 +733,22 @@ func (p *PluginOps) chunkFits(generation uint64, chunk []byte) (int, error) {
 	}
 	p.mu.Unlock()
 	if !ok {
-		return 0, fmt.Errorf("apply put: no open transaction %d", generation)
+		return checkedChunk{}, fmt.Errorf("apply put: no open transaction %d", generation)
 	}
 	size, err := chunkCost(chunk)
 	if err != nil {
-		return 0, fmt.Errorf("apply put: %w", err)
+		return checkedChunk{}, fmt.Errorf("apply put: %w", err)
 	}
-	if limit := p.byteLimit(kind); held+size > limit {
-		return 0, fmt.Errorf("apply put: transaction %d would hold %d bytes, limit %d", generation, held+size, limit)
+	c := checkedChunk{raw: chunk, size: size}
+	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+		if err := c.splitGroups(p.entryLimit(kind), p.byteLimit(kind)); err != nil {
+			return checkedChunk{}, fmt.Errorf("apply put: %w", err)
+		}
 	}
-	return size, nil
+	if limit := p.byteLimit(kind); held+c.size > limit {
+		return checkedChunk{}, fmt.Errorf("apply put: transaction %d would hold %d bytes, limit %d", generation, held+c.size, limit)
+	}
+	return c, nil
 }
 
 // Publish applies whatever the plugin declared before it was registered,
@@ -726,10 +762,12 @@ func (p *PluginOps) Publish() error {
 		p.mu.Unlock()
 		return fmt.Errorf("plugin registration retired")
 	}
-	if p.published && len(p.staged) == 0 && len(p.groupDecl) == 0 && !p.groupSweepDueLocked() {
+	if p.published && !p.trapPending && len(p.staged) == 0 && len(p.groupDecl) == 0 && !p.groupSweepDueLocked() {
 		p.mu.Unlock()
 		return nil
 	}
+	recovering := p.trapPending && p.inputReady
+	epoch := p.inputEpoch
 	p.published = true
 	p.numberStagedLocked()
 	staged := p.staged
@@ -771,6 +809,13 @@ func (p *PluginOps) Publish() error {
 	}
 	if err := p.applyPendingGroups(); err != nil && firstErr == nil {
 		firstErr = err
+	}
+	if recovering {
+		p.mu.Lock()
+		if !p.gen.fenced() && p.inputReady && p.inputEpoch == epoch {
+			p.trapPending = false
+		}
+		p.mu.Unlock()
 	}
 	return firstErr
 }
@@ -898,6 +943,9 @@ func (p *PluginOps) RetryPending() {
 func (p *PluginOps) retryHeld(txn *applyTxn) error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	if p.inheritedExpired(txn) {
+		return nil
+	}
 	err := p.applyTransactionLocked(txn)
 	if err != nil && !acceptedWaiting(err) {
 		p.holdRefused(txn)
@@ -1168,11 +1216,19 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
 		return p.applyCompositionTxnLocked(txn)
 	}
-	if err := p.settleReleased(txn); err != nil {
+	settleErr := p.settleReleased(txn)
+	if err := p.checkScope(txn); err != nil {
+		if settleErr != nil {
+			return settleErr
+		}
 		return err
 	}
-	if err := p.checkScope(txn); err != nil {
-		return err
+	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && p.localSIDs != nil {
+		// Whatever fails from here on.
+		p.localSIDs.ConfirmDeclared(p.owner, txn.sids, p.quotas.MaxLocalSIDs)
+	}
+	if settleErr != nil {
+		return settleErr
 	}
 	switch txn.kind {
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
@@ -1312,6 +1368,7 @@ func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {
 	p.holdAdvertiseDeclLocked(txn.routes, txn.seq)
 
 	p.composed = false
+	p.routeHoldsForLocked(txn)
 	p.markRoutesReplayed()
 	p.markApplied(txn)
 	return p.applyStandingRoutesLocked()
@@ -1323,14 +1380,13 @@ func (p *PluginOps) applyStandingRoutesLocked() error {
 	p.logger.Info("plugin advertisement set applied",
 		zap.Int("declared", len(p.advertiseDecl)),
 		zap.Int("waiting", waiting),
+		zap.Int64("suppressed", p.suppressed.Load()),
 		zap.Int("withdrawn", n))
 
 	if waiting > 0 || err != nil {
 		reason := errors.Join(p.advertiseWaitReason, err)
 		if reason == nil {
-			// Left out by the VRF's cap, or by a route of another VRF
-			// that shares its RD (trimToVRFCaps, onePerKey).
-			reason = errors.New("advertise: routes wait for room under their VRF's cap or for a key another VRF of their RD holds")
+			reason = errors.New("advertise: routes wait for forwarding")
 		}
 		return &RoutesWaitingError{Declared: len(p.advertiseDecl), Waiting: waiting, Err: reason}
 	}
@@ -1695,7 +1751,7 @@ func (p *PluginOps) BeginInstance() {
 	}
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
-	p.pending = nil
+	p.resetReplayQueueLocked()
 	p.resetLocalSIDNoticesLocked()
 	p.published = false
 	if p.strictInputs {
@@ -1709,6 +1765,7 @@ func (p *PluginOps) BeginInstance() {
 		p.outputFailure = ""
 
 		p.inputEpoch++
+		p.resetReplayQueueLocked()
 		p.inputReady = false
 		p.inputReplaying = true
 		p.inputFault = ""
@@ -1759,12 +1816,16 @@ func (p *PluginOps) inputHandoffClean() bool {
 // handoffCleanLocked reports whether the predecessor's state may be
 // inherited without flushing. The caller holds applyMu and p.mu.
 func (p *PluginOps) handoffCleanLocked() bool {
-	// An accepted goal waiting for forwarding belongs to the owner.
-	// A refused replacement or a failed input still prevents takeover.
-	cleanOutput := p.outputFailure == "" && p.desiredRevision == p.appliedRevision
-	retry := p.forwardPending.Load() && p.forward != nil && p.currentRevisionLocked(p.forward.txn)
-	return p.strictInputs && !p.handoffUnclean && p.inputFault == "" && !p.inputCleanupPending &&
-		(cleanOutput || retry) && len(p.pending) == 0 &&
+	return p.followedInputLocked() && !p.handoffUndelivered &&
+		p.outputFailure == "" && p.desiredRevision == p.appliedRevision && len(p.pending) == 0 && len(p.retiredSets) == 0 && !p.forwardPending.Load()
+}
+
+// followedInputLocked reports whether what p installed rests on an input it
+// followed to where it stopped: nothing of it failed, was lost or waits to be
+// removed. What it was never handed is not counted. The caller holds applyMu
+// and p.mu.
+func (p *PluginOps) followedInputLocked() bool {
+	return p.strictInputs && !p.handoffUnclean && !p.trapPending && p.inputFault == "" && !p.inputCleanupPending &&
 		p.groups.sources.pendingRemovals() == 0 && !p.groups.sources.lossAffects(p.groups.groups)
 }
 
@@ -1781,7 +1842,7 @@ func (p *PluginOps) decideHandoff(allow bool) bool {
 	return p.handoffKept
 }
 
-// handoffFlushed records that the successor fell back to flushing after
+// handoffFlushed records that the successor did not inherit the outputs after
 // decideHandoff returned true (for example because matchInheritedGroups
 // failed), so a later report on this retired generation does not escalate.
 func (p *PluginOps) handoffFlushed() {
@@ -1790,36 +1851,30 @@ func (p *PluginOps) handoffFlushed() {
 	p.handoffKept = false
 }
 
-// handoffPreservedSIDs records that the successor kept persistent local SIDs
-// from this retired generation even when headend groups were flushed (e.g. on
-// config change). Returns false if an unclean input report already arrived.
-func (p *PluginOps) handoffPreservedSIDs() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.handoffUnclean || p.inputFault != "" || p.inputCleanupPending {
-		return false
-	}
-	p.handoffKept = true
-	return true
-}
-
-// markUnclean records that this replaced generation left an event, a drop,
-// a trap or an accepted delivery unprocessed. Before the handoff is decided
-// it makes the handoff unclean so the successor flushes. After a decision
-// that kept the outputs it returns true so the caller escalates to the
-// current generation.
+// markUnclean records that this replaced generation failed a call or left an
+// input loss unrepaired. Before the handoff is decided it makes the handoff
+// unclean so the successor flushes. After a decision that let the successor
+// inherit the outputs it returns true so the caller escalates to the current
+// generation.
 func (p *PluginOps) markUnclean() (late bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.handoffUnclean = true
-	if !p.handoffDecided {
-		return false
-	}
-	return p.handoffKept
+	return p.handoffDecided && p.handoffKept
+}
+
+// markUndelivered is markUnclean for an event or an accepted delivery the
+// plugin was never handed: the successor does not inherit the outputs, but
+// may keep them until its own replay (handoffUndelivered).
+func (p *PluginOps) markUndelivered() (late bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.handoffUndelivered = true
+	return p.handoffDecided && p.handoffKept
 }
 
 // matchInheritedGroups makes the headends under the owner exactly what the
-// groups a successor took over record, and reports how many it removed.
+// groups a successor will take over record, and reports how many it removed.
 // Every headend a plugin with an input policy installs belongs to a group
 // (the composition's is the group ""), but a group apply that fails partway
 // keeps what it already wrote while the store keeps the group as it was: an
@@ -1828,12 +1883,15 @@ func (p *PluginOps) markUnclean() (late bool) {
 // reservation. The instance that failed applies its next declaration in
 // full, which repairs all of that; a successor may apply nothing, and its
 // epoch removes only the groups recorded. Called by the registration that
-// hands the groups over, before the successor publishes. A full apply of
+// hands the groups over, before it does (inheritGroups). A full apply of
 // the recorded set removes every other key the owner holds, a bare owner
 // record included. Nothing is written when they match.
 func (p *PluginOps) matchInheritedGroups() (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	if err := p.recheckRemovedLocked(); err != nil {
+		return 0, err
+	}
 	p.headend.ForgetApplied(p.owner)
 	want := recordedHeadends(&p.groups)
 	var (
@@ -1915,6 +1973,12 @@ func (p *PluginOps) retire() {
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.gen.dead() {
+		// What a stopped plugin or a failed unregistration left was to be
+		// removed: a successor keeps none of it.
+		p.handoffUnclean = true
+	}
+	p.saveRetiredSetsLocked()
 	p.fenceLocked()
 	p.moveLocked(genRetired)
 }
@@ -1946,7 +2010,10 @@ func (p *PluginOps) fenceLocked() {
 	// applied (groupsLiveLocked): a successor's replay restates them.
 }
 
-func (p *PluginOps) pruneOutOfScopeHeadendsLocked() (int, error) {
+// With a snapshot, also drop bare owner records so the retained entries
+// can be adopted as groups. AdoptHeld independently checks the maps and
+// leases under the reconciler's owner lock.
+func (p *PluginOps) pruneOutOfScopeHeadendsLocked(snapshot *[2][]HeadendDesired) (int, error) {
 	var (
 		removed  int
 		firstErr error
@@ -1973,7 +2040,15 @@ func (p *PluginOps) pruneOutOfScopeHeadendsLocked() (int, error) {
 				keep = append(keep, e)
 			}
 		}
-		if len(keep) == len(held) {
+		reserved := len(held)
+		if snapshot != nil {
+			snapshot[af] = keep
+			reserved, err = p.headend.OwnedCount(p.owner, af)
+			if err != nil {
+				return removed, err
+			}
+		}
+		if len(keep) == reserved && len(keep) == len(held) {
 			continue
 		}
 		res, err := p.headend.ApplySet(p.owner, af, keep, -1)
@@ -2060,10 +2135,13 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 
-	if err := p.flushServicesLocked(); err != nil {
-		return 0, err
+	// Service entries that cannot be removed do not keep the headends
+	// forwarding: both are removed, and the first failure is returned.
+	servicesErr := p.flushServicesLocked()
+	removed, firstErr := p.pruneOutOfScopeHeadendsLocked(nil)
+	if servicesErr != nil {
+		firstErr = servicesErr
 	}
-	removed, firstErr := p.pruneOutOfScopeHeadendsLocked()
 
 	sidRemoved, abort, err := p.pruneOutOfScopeLocalSIDsLocked(ctx)
 	removed += sidRemoved
@@ -2089,21 +2167,13 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 	return removed, firstErr
 }
 
-// hasStrictInputFault reports whether a retired strict-input generation had an
-// active input fault or pending input cleanup, in which case its successor must
-// flush rather than preserve persistent local SIDs.
-func (p *PluginOps) hasStrictInputFault() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.strictInputs && (p.inputFault != "" || p.inputCleanupPending || p.handoffUnclean)
-}
-
-// pruneStrictPreservingPersistentLocalSIDs flushes advertisements, services,
-// and headend groups for a strict-input replacement whose configuration or
-// scope changed, while pruning only out-of-scope persistent local SIDs.
-// In-scope persistent local SIDs stay installed so the replacement instance
-// can adopt them in place or hand them over make-before-break without
-// blackholing traffic from peers that have not yet converged.
+// pruneStrictPreservingPersistentLocalSIDs flushes advertisements, services
+// and headends for a plugin with an input policy that starts over what an
+// earlier run of the daemon left and does not take the headends over
+// (adoptRestored), while pruning only out-of-scope persistent local SIDs.
+// In-scope ones stay installed so the plugin can adopt them in place or hand
+// them over make-before-break without blackholing traffic from peers that
+// have not yet converged.
 func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
@@ -2117,12 +2187,9 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 	if err := p.withdrawAllLocked(ctx); err != nil {
 		return 0, err
 	}
-	if err := p.flushServicesLocked(); err != nil {
-		return 0, err
-	}
 	var (
 		removed  int
-		firstErr error
+		firstErr = p.flushServicesLocked() // the headends go even so
 	)
 	p.headend.ForgetApplied(p.owner)
 	for _, af := range []AddressFamily{AFv4, AFv6} {
@@ -2132,6 +2199,9 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 			firstErr = err
 		}
 	}
+	// Adoption may have built groups before it failed. The headends
+	// are gone now, so pruning SIDs must not apply those groups again.
+	p.groups.reset()
 	if firstErr == nil {
 		sidRemoved, _, err := p.pruneOutOfScopeLocalSIDsLocked(ctx)
 		removed += sidRemoved
@@ -2144,12 +2214,11 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 			firstErr = err
 		}
 	}
-	p.groups.reset()
 	if p.leases != nil && firstErr == nil {
 		p.leases.ReleaseOwner(p.owner)
 	}
 	if firstErr == nil {
-		p.localSIDs.MarkAwaitingRedeclare(p.owner)
+		p.localSIDs.MarkAwaitingRedeclare(p.owner, time.Time{})
 		p.mu.Lock()
 		p.endGroupStateLocked()
 		if !p.takeoverKeepsEVPN {
@@ -2180,15 +2249,26 @@ func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desir
 	if _, _, err := p.localSIDs.prepareDesired(p.owner, desired, p.quotas.MaxLocalSIDs); err != nil {
 		return 0, err
 	}
-	if p.advertise == nil {
-		return 0, nil
-	}
 	addresses, err := p.localSIDs.unchangedAddresses(p.owner, desired)
 	if err != nil {
 		return 0, err
 	}
 	for sid := range drop {
 		delete(addresses, sid)
+	}
+	removed, err := p.withdrawSIDRoutesLocked(ctx, addresses)
+	if err != nil {
+		return removed, err
+	}
+	return removed, p.removeSIDHeadendsLocked(func(got AllocatedSID) bool {
+		_, kept := addresses[got.SID]
+		return !kept
+	})
+}
+
+func (p *PluginOps) withdrawSIDRoutesLocked(ctx context.Context, addresses map[netip.Addr]struct{}) (int, error) {
+	if p.advertise == nil {
+		return 0, nil
 	}
 	retained := func(route AdvertisedRoute) bool {
 		sid, _ := netip.ParseAddr(route.SRv6SID)
@@ -2367,12 +2447,13 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeChe
 	if len(held) == 0 && len(declared) == 0 {
 		if mode == standingRoutes {
 			p.waiting.Store(0)
+			p.suppressed.Store(0)
 		}
 		return 0, nil
 	}
-	keep, waits, errs := p.resolveDeclaredLocked(declared, mode, held)
+	keep, capped, waits, errs := p.resolveDeclaredLocked(declared, mode, held)
 	if mode == standingRoutes && p.advertiseDeclHeld {
-		p.indexRoutesLocked(keep, held)
+		p.indexRoutesLocked(keep, capped, held)
 	}
 	keep = onePerKey(keep, held)
 	now, err := p.applyReconciledLocked(ctx, keep, held, mode, nil)
@@ -2399,28 +2480,13 @@ func (p *PluginOps) noteSIDsBoundLocked(live []AdvertisedRoute) {
 	}
 }
 
-// countDeclaredLive counts the declared routes on the wire, by the route
-// each one is (id), whatever key it resolved to.
-func countDeclaredLive(declared, live []AdvertisedRoute) int {
-	on := make(map[string]struct{}, len(live))
-	for _, r := range live {
-		on[r.id()] = struct{}{}
-	}
-	n := 0
-	for _, r := range declared {
-		if _, ok := on[r.id()]; ok {
-			n++
-		}
-	}
-	return n
-}
-
 // resolveDeclaredLocked resolves the declared routes against the scope, the
 // bindings, the owner's SIDs and the VRF caps, one route per key. It returns
 // what resolved, why the routes that wait for something that tells the
 // plugin when it changes wait (the first few), and the errors of the routes
 // only a retry brings. Called with applyMu held.
-func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, mode routeCheck, held []AdvertisedRoute) ([]AdvertisedRoute, []error, []error) {
+func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, mode routeCheck, held []AdvertisedRoute) ([]AdvertisedRoute, []AdvertisedRoute, []error, []error) {
+	var capped []AdvertisedRoute
 	keep := make([]AdvertisedRoute, 0, len(declared))
 	unowned := make(map[string]struct{})
 	liveSIDs := liveSIDKeysOf(held)
@@ -2456,7 +2522,7 @@ func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, mode route
 	// withdrawn. A declaration over the cap is refused when it is made
 	// (checkAdvertiseDeclLocked), which is where the plugin learns.
 	if mode != drainLiveSIDs {
-		keep = p.guard.trimToVRFCaps(keep)
+		keep, capped = p.guard.trimToVRFCaps(keep)
 	}
 
 	if len(unowned) > 0 {
@@ -2465,7 +2531,7 @@ func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, mode route
 			return !gone
 		})
 	}
-	return keep, waits, errs
+	return keep, capped, waits, errs
 }
 
 // maxWaitReasons bounds the reasons a re-derivation keeps for the routes
@@ -2818,6 +2884,7 @@ func (p *PluginOps) Flush() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.discardForwardingLocked()
+	p.keptRoutes, p.keptServices = nil, nil
 	// Nothing declared before the flush may come back after it.
 	p.mu.Lock()
 	p.clearGroupsLocked()
@@ -2836,9 +2903,9 @@ func (p *PluginOps) Flush() error {
 	if err := p.withdrawAllLocked(context.Background()); err != nil {
 		return err
 	}
-	if err := p.flushServicesLocked(); err != nil {
-		return err
-	}
+	// Service entries that cannot be removed do not keep the headends
+	// forwarding: the headends are removed even so.
+	firstErr = p.flushServicesLocked()
 
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		if _, err := p.headend.PruneOwner(p.owner, af); err != nil && firstErr == nil {

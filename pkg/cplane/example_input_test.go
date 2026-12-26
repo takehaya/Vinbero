@@ -26,18 +26,26 @@ func customInputPolicy(maxBatch, maxPaths uint32) *v1.CplaneInputPolicy {
 // model an input policy reads its route targets from.
 func customInputRoute(t testing.TB, prefix, sid, rt string, withdraw bool) bgp.RouteEvent {
 	t.Helper()
-	rd := gp.NewRouteDistinguisherTwoOctetAS(65000, 1)
+	return customInputRouteOf(t, 0x8001, prefix, sid, rt, withdraw)
+}
+
+// customInputRouteOf is customInputRoute for another endpoint behavior,
+// 0x8001 upwards, with a route distinguisher of its own, so both can have a
+// path for one prefix.
+func customInputRouteOf(t testing.TB, behavior uint16, prefix, sid, rt string, withdraw bool) bgp.RouteEvent {
+	t.Helper()
+	rd := gp.NewRouteDistinguisherTwoOctetAS(65000, uint32(behavior)-0x8000)
 	nlri, err := gp.NewLabeledVPNIPAddrPrefix(netip.MustParsePrefix(prefix), *gp.NewMPLSLabelStack(0), rd)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var attrs []gp.PathAttributeInterface
 	ev := bgp.RouteEvent{Family: bgp.FamilyVPNv4, IsWithdraw: withdraw, Source: bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")},
-		VPN: &bgp.VPNRoute{RD: "65000:1", Prefix: prefix}}
+		VPN: &bgp.VPNRoute{RD: rd.String(), Prefix: prefix}}
 	if !withdraw {
 		attrs = append(attrs, rtAttribute(rt), gp.NewPathAttributePrefixSID(gp.NewSRv6ServiceTLV(gp.TLVTypeSRv6L3Service,
-			gp.NewSRv6InformationSubTLV(netip.MustParseAddr(sid), gp.SRBehavior(0x8001)))))
-		ev.EndpointBehavior = 0x8001
+			gp.NewSRv6InformationSubTLV(netip.MustParseAddr(sid), gp.SRBehavior(behavior)))))
+		ev.EndpointBehavior = behavior
 		ev.VPN.SRv6SID, ev.VPN.RTs = sid, []string{rt}
 	}
 	p, err := gobgppath.Encode(gp.RF_IPv4_VPN, nlri, attrs)

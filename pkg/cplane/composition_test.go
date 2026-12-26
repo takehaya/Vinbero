@@ -44,6 +44,8 @@ func serviceKey(id uint32, ep string, teid uint32, bits uint8) bpf.MupUplinkV4Ke
 	return k
 }
 func (f *serviceFake) CreateMupUplinkV4Owned(id uint32, ep string, teid uint32, bits uint8, e *bpf.HeadendEntry, o bpf.OwnerTag) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	k := serviceKey(id, ep, teid, bits)
 	if old := f.uplinks[k]; old != "" && old != o {
 		return bpf.ErrEntryOwnerMismatch
@@ -56,6 +58,8 @@ func (f *serviceFake) DeleteMupUplinkV4Owned(id uint32, ep string, teid uint32, 
 	if f.failFTDelete {
 		return errors.New("FT delete failed")
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	k := serviceKey(id, ep, teid, bits)
 	if old := f.uplinks[k]; old != "" && old != o {
 		return bpf.ErrEntryOwnerMismatch
@@ -74,7 +78,14 @@ func (f *serviceFake) DeleteMupUplinkV6Owned(id uint32, ep string, teid uint32, 
 	delete(f.uplinks6, k)
 	return nil
 }
+func (f *serviceFake) ListMupUplinkV4() (map[bpf.MupUplinkV4Key]bpf.HeadendEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return cloneMap(f.entries), nil
+}
 func (f *serviceFake) ListMupUplinkV4Owners() (map[bpf.MupUplinkV4Key]bpf.OwnerTag, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return cloneMap(f.uplinks), nil
 }
 func (f *serviceFake) ListMupUplinkV6Owners() (map[bpf.MupUplinkV6Key]bpf.OwnerTag, error) {

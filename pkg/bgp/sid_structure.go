@@ -1,5 +1,7 @@
 package bgp
 
+import "github.com/takehaya/vinbero/pkg/locator"
+
 // SIDClass distinguishes classic 128-bit SRv6 SIDs from RFC 9800 compressed
 // SID encodings (NEXT-C-SID and REPLACE-C-SID).
 type SIDClass uint8
@@ -131,4 +133,15 @@ func (s SIDStructure) isNextCSIDStructure() bool {
 // (RFC 9800 / RFC 9252).
 func (s SIDStructure) IsUSID() bool {
 	return s.Classification(0) == SIDClassNextCSID
+}
+
+// ServiceSIDStructure describes a built-in End.DT service. RFC 9800
+// sections 4.2 and 8 count the whole REPLACE argument, including when
+// the locator configuration leaves the tail implicit.
+func ServiceSIDStructure(loc locator.Locator) SIDStructure {
+	s := SIDStructure{LocatorBlockLen: loc.BlockLen, LocatorNodeLen: loc.NodeLen, FunctionLen: loc.FunctionLen}
+	if loc.Behavior == locator.BehaviorReplaceCSID {
+		s.ArgumentLen = 128 - loc.BlockLen - loc.NodeLen - loc.FunctionLen
+	}
+	return s
 }

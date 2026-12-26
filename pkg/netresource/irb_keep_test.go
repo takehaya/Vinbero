@@ -103,11 +103,43 @@ func TestIRB_StartAndReattachKeepPermanentSVINeighbours(t *testing.T) {
 	if got := count(); got != 2 {
 		t.Fatalf("after an unchanged attach: %d permanent SVI neighbours, want 2", got)
 	}
+	// A failed address read must leave the MAC untouched. Setting it
+	// back after a change would still lose permanent neighbours.
+	orig := addrDump
+	t.Cleanup(func() { addrDump = orig })
+	addrDump = func(int, int) ([]netlink.Addr, error) { return nil, netlink.ErrDumpInterrupted }
+	err = m.ConfigureIRB("br100", "tenant-a", "02:00:00:00:01:01", "10.10.0.1/24", "2001:db8:10::1/64", "evi-100", "asymmetric", true)
+	if !errors.Is(err, netlink.ErrDumpInterrupted) {
+		t.Fatalf("attach with interrupted address dump: %v", err)
+	}
+	if got := count(); got != 2 {
+		t.Fatalf("after a failed address read: %d permanent SVI neighbours, want 2", got)
+	}
 	br, _ = netlink.LinkByName("br100")
 	if br.Attrs().HardwareAddr.String() != "02:00:00:00:01:00" {
 		t.Fatalf("bridge MAC %s, want the anycast MAC", br.Attrs().HardwareAddr)
 	}
 }
+
+func TestIRB_StartFailsWhenBridgeVanishesBeforeIPv6Add(t *testing.T) {
+	m, _ := irbTestSetup(t)
+	br, err := netlink.LinkByName("br100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	params, err := parseIRBNetlinkParams("02:00:00:00:01:00", "", "2001:db8:10::1/64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkDel(br); err != nil {
+		t.Fatal(err)
+	}
+	var undo []func()
+	if err := m.replaceIRBAddrs(br, params, nil, "", "", true, &undo); !errors.Is(err, unix.ENODEV) {
+		t.Fatalf("IPv6 add on a vanished bridge: got %v, want ENODEV", err)
+	}
+}
+
 func linkAddrs(t *testing.T, name string, family int) []string {
 	t.Helper()
 	l, err := netlink.LinkByName(name)
@@ -151,20 +183,74 @@ func failIPv6(t *testing.T, name string) {
 	}
 }
 
-// A start whose IRB reconcile fails after the IPv4 step (the bridge cannot
-// take IPv6 addresses) leaves the anycast IPv4 address the previous run
-// put there.
+// A start whose IRB reconcile fails after the IPv4 step (the record's anycast
+// IPv6 address is one the kernel refuses) leaves the anycast IPv4 address the
+// previous run put there.
 func TestIRB_FailedStartKeepsTheAddressThatWasThere(t *testing.T) {
-	_, statePath := irbTestSetup(t)
-	failIPv6(t, "br100")
+	m, statePath := irbTestSetup(t)
+	m.mu.Lock()
+	m.state.IRBs[0].AnycastIPv6 = "ff00::1/64" // multicast: the kernel refuses it
+	m.mu.Unlock()
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
 	if !hasAddr(linkAddrs(t, "br100", netlink.FAMILY_V4), "10.10.0.1/24") {
 		t.Fatal("setup: the anycast IPv4 address is not on the bridge")
 	}
 	if _, err := restart(t, statePath); err == nil {
-		t.Fatal("Reconcile succeeded on a bridge that refuses IPv6 addresses")
+		t.Fatal("Reconcile succeeded with an anycast IPv6 address the kernel refuses")
 	}
 	if got := linkAddrs(t, "br100", netlink.FAMILY_V4); !hasAddr(got, "10.10.0.1/24") {
 		t.Fatalf("the failed start removed 10.10.0.1/24, which was on the bridge before it: %v", got)
+	}
+}
+
+// A bridge whose MTU is below IPv6's minimum (1280) has no IPv6 device, so
+// the kernel refuses IPv6 addresses on it and takes off those it had. One
+// such bridge must not stop the start: the IRB goes on without its anycast
+// IPv6 address, with a warning, and its detach removes the record and lets
+// the VRF go.
+func TestIRB_StartOnBridgeWithoutIPv6(t *testing.T) {
+	_, statePath := irbTestSetup(t)
+	failIPv6(t, "br100")
+	br, err := netlink.LinkByName("br100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As after a reboot: the bridge is out of its VRF, with the anycast IPv4
+	// address the previous run left.
+	if err := netlink.LinkSetNoMaster(br); err != nil {
+		t.Fatal(err)
+	}
+	if !hasAddr(linkAddrs(t, "br100", netlink.FAMILY_V4), "10.10.0.1/24") {
+		t.Fatal("setup: the anycast IPv4 address is not on the bridge")
+	}
+	m, err := restart(t, statePath)
+	if err != nil {
+		t.Fatalf("Reconcile on a bridge without IPv6: %v", err)
+	}
+	if _, had := m.GetIRBByBridge("br100"); !had {
+		t.Fatal("the start dropped the IRB record")
+	}
+	vrf, _ := netlink.LinkByName("tenant-a")
+	br, _ = netlink.LinkByName("br100")
+	if br.Attrs().MasterIndex != vrf.Attrs().Index {
+		t.Errorf("br100 is not in tenant-a after the start")
+	}
+	if got := linkAddrs(t, "br100", netlink.FAMILY_V4); !hasAddr(got, "10.10.0.1/24") {
+		t.Errorf("the start removed the anycast IPv4 address: %v", got)
+	}
+	if got := linkAddrs(t, "br100", netlink.FAMILY_V6); len(got) != 0 {
+		t.Errorf("br100 has IPv6 addresses though it has no IPv6 device: %v", got)
+	}
+	if err := m.TeardownIRB("br100"); err != nil {
+		t.Fatalf("detach on a bridge without IPv6: %v", err)
+	}
+	if _, had := m.GetIRBByBridge("br100"); had {
+		t.Fatal("the detach left the IRB record")
+	}
+	if err := m.DeleteVrf("tenant-a"); err != nil {
+		t.Fatalf("delete the VRF after the detach: %v", err)
 	}
 }
 

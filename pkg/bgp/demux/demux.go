@@ -482,6 +482,11 @@ func (d *Demux) RetractClaimedFromBuiltins() {
 				zap.String("family", string(fam)), zap.Error(err))
 		}
 	}
+	// VPN and EVPN RT5 paths of one prefix can occur in different
+	// families. Finish the walk before deciding each group once.
+	for _, c := range builtins {
+		scans[c].finish()
+	}
 	if retracted > 0 {
 		d.logger.Info("retracted routes from the built-in appliers because their behavior is now claimed",
 			zap.Int("routes", retracted))
@@ -511,8 +516,9 @@ func (d *Demux) RefreshBuiltinClaims() {
 // VRF, is delivered or has its exclusion lifted. The paths that carry a
 // released codepoint stay withheld until they change; delivered now, the
 // appliers would install a codepoint they do not implement as an ordinary
-// service SID. One that changed after the release and before this call was
-// delivered then, and stays delivered. Call it after the release;
+// service SID. One that was delivered after the release and before this
+// call, because it or another path of its prefix changed, stays delivered.
+// Call it after the release;
 // RefreshBuiltinClaims would hand those paths over too.
 //
 // It walks the paths the views retain, in memory, and sends only what

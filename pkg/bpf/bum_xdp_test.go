@@ -667,7 +667,7 @@ func (c *egressCase) peer(t *testing.T, index uint16, mode vinberov1.Srv6Headend
 	}
 	e := &HeadendEntry{Mode: uint8(mode), NumSegments: n, SrcAddr: src, Segments: s}
 	if floodExclude {
-		e.FloodExclude = 1
+		e.Flags |= HeadendFlagFloodExclude
 	}
 	if err := c.h.mapOps.CreateBdPeer(bumTestBD, index, e, esi, [IPv6AddrLen]byte{}, false); err != nil {
 		t.Fatalf("CreateBdPeer: %v", err)
@@ -747,7 +747,7 @@ func lastSegment(i uint16) net.IP {
 }
 
 // The plan is what the tc path's per-peer checks would let through,
-// grouped by uplink: flood_exclude and same-ES peers are left out at
+// grouped by uplink: HeadendFlagFloodExclude and same-ES peers are left out at
 // ingress, and the copies for one uplink hand out its slots in order.
 func TestBumPlanFromIngress(t *testing.T) {
 	c := newEgressCase(t)

@@ -142,7 +142,7 @@ func evpnPacketLifecycle(t *testing.T, onWire bool) {
 					}
 					pk := bpf.BdPeerKey{BdId: 100, Index: value.PeerIndex}
 					peer := peers[pk]
-					if peer == nil || peerOwners[pk] != bpf.OwnerPluginBundle(reg.Name) || peer.NumSegments != 1 || peer.Segments[0] != netip.MustParseAddr("fd00:2::1").As16() || peer.SrcAddr != netip.MustParseAddr("fd00:feed::1").As16() || peer.FloodExclude != 1 {
+					if peer == nil || peerOwners[pk] != bpf.OwnerPluginBundle(reg.Name) || peer.NumSegments != 1 || peer.Segments[0] != netip.MustParseAddr("fd00:2::1").As16() || peer.SrcAddr != netip.MustParseAddr("fd00:feed::1").As16() || peer.Flags&bpf.HeadendFlagFloodExclude == 0 {
 						t.Fatalf("wrong peer %s: %+v", stage, peer)
 					}
 				} else if value != nil || len(owners) != 0 || len(peers) != 0 || len(peerOwners) != 0 {
@@ -181,7 +181,8 @@ func evpnPacketLifecycle(t *testing.T, onWire bool) {
 					packet := opts.DataOut
 					// Test-run may include the unknown-unicast BUM metadata before
 					// Ethernet data. Validate it instead of treating it as wire bytes.
-					if len(packet) == len(frame)+8 && binary.NativeEndian.Uint64(packet[:8]) == uint64(0x564e4255)<<32|uint64(vlan) {
+					// Bits 16..31 number the frames of a CPU (src/l2vpn/bum_meta.h).
+					if len(packet) == len(frame)+8 && binary.NativeEndian.Uint64(packet[:8])&^uint64(0xffff0000) == uint64(0x564e4255)<<32|uint64(vlan) {
 						packet = packet[8:]
 					}
 					if action != bpf.XDP_PASS || !bytes.Equal(frame, packet) {

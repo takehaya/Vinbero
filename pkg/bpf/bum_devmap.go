@@ -660,7 +660,7 @@ func (s *BumDevmapSync) resolveBDSlotsLocked(bdID uint16, acs []bumAC) ([]bumSlo
 		if err != nil {
 			return slots, false, fmt.Errorf("bd %d: read bd_peer %d: %w", bdID, i, err)
 		}
-		if peer.FloodExclude != 0 || peer.NumSegments < 1 {
+		if peer.Flags&HeadendFlagFloodExclude != 0 || peer.NumSegments < 1 {
 			continue
 		}
 		up, others, disagree, err := s.resolveUplink(acs, vrfs, &peer)
@@ -1007,10 +1007,18 @@ func (s *BumDevmapSync) keepNeighsLocked(bd uint16, slots []bumSlot, seen map[st
 			}
 			seen[key] = struct{}{}
 			if err := s.keepNeigh(up.Ifindex, up.Nexthop); err != nil {
+				// The kernel can accept management even for a failed neighbour.
+				if _, marked := s.markFailed[key]; !marked {
+					s.logger.Warn("xdp BUM: cannot manage the neighbour entry for a flood next hop",
+						zap.Uint16("bd_id", bd), zap.Uint16("index", sl.index),
+						zap.String("next_hop", key), zap.Error(err))
+				}
 				s.markFailed[key] = 0
-				s.logger.Debug("xdp BUM: cannot keep a flood slot's next hop resolved",
-					zap.Uint16("bd_id", bd), zap.Uint16("index", sl.index), zap.Error(err))
 				continue
+			}
+			if _, marked := s.markFailed[key]; marked {
+				s.logger.Info("xdp BUM: can manage the neighbour entry for a flood next hop again",
+					zap.Uint16("bd_id", bd), zap.String("next_hop", key))
 			}
 			delete(s.markFailed, key)
 		}
@@ -1530,7 +1538,8 @@ func (m *MapOperations) SetBumDevmapSync(s *BumDevmapSync) {
 
 // resyncBum rebuilds a BD's devmaps after a mutation. Errors are logged by
 // the sync, not returned: the authoritative maps are already written, and
-// the next mutation or route change retries.
+// the next mutation of the BD's flood slots or ports, or the route watch's
+// retry of a failed build, tries again.
 func (m *MapOperations) resyncBum(bdIDs ...uint16) {
 	m.bumMu.Lock()
 	s := m.bum
@@ -1542,6 +1551,23 @@ func (m *MapOperations) resyncBum(bdIDs ...uint16) {
 		if err := s.SyncBD(bd); err != nil {
 			s.logger.Warn("xdp BUM: devmap rebuild failed", zap.Uint16("bd_id", bd), zap.Error(err))
 		}
+	}
+}
+
+// resyncBumAt is resyncBum for a write of the bd_peer slots indexes of
+// bdID. Only the flood slots feed the devmaps (resolveBDSlotsLocked reads no
+// other), so a write of the Ethernet Segment or unicast range, which an RT2
+// or a segment makes, rebuilds nothing.
+func (m *MapOperations) resyncBumAt(bdID uint16, indexes ...uint16) {
+	if slices.ContainsFunc(indexes, FloodPeerRange.Contains) {
+		m.resyncBum(bdID)
+	}
+}
+
+// resyncBumIn is resyncBumAt for a write of a slot of range r.
+func (m *MapOperations) resyncBumIn(bdID uint16, r BdPeerRange) {
+	if r == FloodPeerRange {
+		m.resyncBum(bdID)
 	}
 }
 

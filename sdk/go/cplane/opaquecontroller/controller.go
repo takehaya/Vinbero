@@ -47,7 +47,8 @@ const (
 )
 
 // New validates data against grants, declares the local parameterized SID when
-// configured for origination, and returns a ready Controller.
+// configured for origination, and returns a ready Controller. When only
+// one direction can run, it warns once and clears the other direction.
 //
 // A declaration that fails later is retried from Tick, so register the plugin
 // with a tick interval.
@@ -64,10 +65,13 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 	if err != nil {
 		return nil, err
 	}
+	if len(cfg.unknown) > 0 {
+		log(cplane.LogWarn, "opaquecontroller: ignoring unknown configuration keys: "+someOf(cfg.unknown))
+	}
 	if len(cfg.clipped) > 0 {
 		log(cplane.LogWarn, "opaquecontroller: receive prefixes outside the granted headend prefixes: "+someOf(cfg.clipped))
 	}
-	wantLocal := len(cfg.Sessions) > 0 && cfg.Locator != "" && cfg.EndpointSlot != 0 && hasCap(grants, cplane.CapabilityLocalSID)
+	wantLocal := cfg.allocates(grants)
 	c := &Controller{
 		cfg:       cfg,
 		grants:    grants,
@@ -76,11 +80,14 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 		view:      cplane.NewOpaqueRouteView(),
 		wantLocal: wantLocal,
 		localOwed: wantLocal,
-		canAdv:    wantLocal && hasCap(grants, cplane.CapabilityAdvertise),
+		canAdv:    cfg.advertises(grants),
 		// With no receive prefix left the headend set is still declared,
 		// empty, so the headends of an earlier instance under the same
 		// name are removed.
 		canHeadend: hasCap(grants, cplane.CapabilityHeadend),
+	}
+	if err := c.checkDirections(); err != nil {
+		return nil, err
 	}
 	if !c.canAdv && hasCap(grants, cplane.CapabilityAdvertise) {
 		if err := ignoreRefused(c.client.ApplyAdvertise(nil)); err != nil {
@@ -97,6 +104,36 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 		}
 	}
 	return c, nil
+}
+
+// Leave empty declarations enabled so a replacement clears stale routes.
+func (c *Controller) checkDirections() error {
+	receive := c.canHeadend && len(c.cfg.receive) > 0
+	var rx, tx error
+	if receive {
+		rx = checkReceive(c.cfg, c.grants)
+	}
+	if c.canAdv {
+		tx = checkAdvertise(c.cfg, c.grants, c.log)
+	}
+	if (!receive || rx != nil) && (!c.canAdv || tx != nil) {
+		if len(c.cfg.invalid) > 0 {
+			return errors.Join(rx, tx, errors.New(someOf(c.cfg.invalid)))
+		}
+		return errors.Join(rx, tx)
+	}
+	if len(c.cfg.invalid) > 0 {
+		c.log(cplane.LogWarn, "ignoring invalid prefixes: "+someOf(c.cfg.invalid))
+	}
+	if rx != nil {
+		c.log(cplane.LogWarn, "headends disabled: "+rx.Error())
+		c.cfg.receive = nil
+	}
+	if tx != nil {
+		c.log(cplane.LogWarn, "advertisements disabled: "+tx.Error())
+		c.canAdv = false
+	}
+	return nil
 }
 
 func (c *Controller) localSIDs() []cplane.LocalSID {
@@ -264,7 +301,7 @@ func (c *Controller) buildHeadendEntry(r cplane.Route) (cplane.HeadendEntry, boo
 	}
 	targetSID := sidAddr
 	if r.SIDStructure.ArgumentLen > 0 {
-		withArg, err := cplane.WithSIDArgument(sidAddr, r.SIDStructure, 32, uint64(sess.SessionArg))
+		withArg, err := cplane.WithSIDArgument(sidAddr, r.SIDStructure, sessionArgBits, uint64(sess.SessionArg))
 		if err != nil {
 			c.log(cplane.LogWarn, "opaquecontroller WithSIDArgument: "+err.Error())
 			return cplane.HeadendEntry{}, false

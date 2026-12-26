@@ -94,6 +94,19 @@ func TestOwnedMupUplink(t *testing.T) {
 	if err != nil || len(inventory) != 1 {
 		t.Fatalf("restart inventory %v %v", inventory, err)
 	}
+	entries, err := restarted.ListMupUplinkV4()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("uplinks: %v, %v", entries, err)
+	}
+	for k := range inventory {
+		if _, ok := entries[k]; !ok {
+			t.Fatal("missing exact uplink")
+		}
+		k.Teid[3]++
+		if _, ok := entries[k]; ok {
+			t.Fatal("covering prefix matched a different TEID")
+		}
+	}
 	if err := m.objs.MupUplinkV4Map.Freeze(); err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +294,7 @@ func TestBdPeerRemoteInventory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := m.CreateBdPeerAtFreeIndexOwned(100, &HeadendEntry{NumSegments: 1, FloodExclude: 1}, [ESILen]byte{}, [16]byte{}, false, owner)
+	plain, err := m.CreateBdPeerAtFreeIndexOwned(100, &HeadendEntry{NumSegments: 1, Flags: HeadendFlagFloodExclude}, [ESILen]byte{}, [16]byte{}, false, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -361,5 +374,32 @@ func TestOwnedMupUplinkFirstWriteDoesNotWalkTheMap(t *testing.T) {
 	requireOwnerMismatch(t, m.CreateMupUplinkV4Owned(7, "192.0.2.3", 0, 16, &HeadendEntry{}, owner))
 	if err := m.CreateMupUplinkV4Owned(7, "192.0.2.3", 5, 32, &HeadendEntry{}, owner); err != nil {
 		t.Fatalf("a key an untagged entry only covers: %v", err)
+	}
+}
+
+func TestBdPeerReverseDeleteChecksOwnerAndIndex(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	owner := OwnerBGPEVPN(65000)
+	src := rangeTestSrc(1)
+	idx, err := m.CreateBdPeerAtFreeIndexOwned(100, rangeTestPeer(t, 1, true), [ESILen]byte{}, src, true, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		index uint16
+		tag   OwnerTag
+		want  int
+	}{
+		{idx, OwnerPluginBundle("other"), 1},
+		{idx + 1, owner, 1},
+		{idx, owner, 0},
+		{idx, owner, 0},
+	} {
+		if err := m.DeleteBdPeerReverseIfOwned(100, tc.index, src, tc.tag); err != nil {
+			t.Fatal(err)
+		}
+		if remotes, err := m.ListBdPeerRemotes(); err != nil || len(remotes) != tc.want {
+			t.Fatalf("after delete by %v at %d, got %v, %v", tc.tag, tc.index, remotes, err)
+		}
 	}
 }

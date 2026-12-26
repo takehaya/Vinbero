@@ -66,7 +66,7 @@ func (e *Exporter) buildEVPNRT5Route(st *vrfState, prefix netip.Prefix) (bgp.EVP
 		RouterMAC:          st.binding.EVPNRT5.RouterMAC,
 	}
 	if src, ok := e.l3SourceOf(st); ok {
-		r.L3SIDStructure = src.structure
+		r.L3SIDStructure = e.keys.structure(sid, src.structure)
 		if src.behavior == locator.BehaviorReplaceCSID {
 			r.L3EndpointBehavior = replaceCSIDRT5Behavior(st.binding.EVPNRT5.UseDT46 && st.dt46SID.IsValid(), addr.Is4())
 		}
@@ -153,7 +153,7 @@ func (e *Exporter) advertiseEVPNRT5Locked(st *vrfState, p netip.Prefix) (failed 
 		return false
 	}
 	if st.prefixCapReached(r.Prefix) {
-		st.waiting[p] = struct{}{}
+		st.waiting.add(p)
 		if !st.atLimit {
 			e.logger.Warn("VRF prefix limit reached; capping EVPN RT5 auto-advertise",
 				zap.String("vrf", st.binding.VRFName),
@@ -170,7 +170,7 @@ func (e *Exporter) advertiseEVPNRT5Locked(st *vrfState, p netip.Prefix) (failed 
 	e.deletePendingEVPNRT5WithdrawLocked(key)
 	st.evpnRT5Advertised[key] = struct{}{}
 	st.incPrefixRef(r.Prefix)
-	delete(st.waiting, p)
+	st.waiting.remove(p)
 	delete(st.evpnRT5Refused, p)
 	e.logger.Info("auto-advertised VRF-local prefix as EVPN RT5",
 		zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.Prefix),

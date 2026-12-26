@@ -64,6 +64,8 @@ type builtinDelivery struct {
 // tombstones. The view closes the scan after the RIB walk, including on failure.
 type builtinScanState struct {
 	changed map[routePath]struct{}
+	keys    []string
+	pending map[string]bool
 }
 
 func newBuiltinDeliveryState(key func(bgp.RouteEvent) string) builtinDeliveryState {
@@ -74,7 +76,7 @@ func (s *builtinDeliveryState) beginScan() *builtinScanState {
 	if s.scans == nil {
 		s.scans = make(map[*builtinScanState]struct{})
 	}
-	scan := &builtinScanState{changed: make(map[routePath]struct{})}
+	scan := &builtinScanState{changed: make(map[routePath]struct{}), pending: make(map[string]bool)}
 	s.scans[scan] = struct{}{}
 	return scan
 }
@@ -83,25 +85,48 @@ func (s *builtinDeliveryState) endScan(scan *builtinScanState) {
 	delete(s.scans, scan)
 }
 
-func (s *builtinDeliveryState) changed(ev bgp.RouteEvent) {
+func (s *builtinDeliveryState) changed(key string, ev bgp.RouteEvent) {
 	for scan := range s.scans {
 		scan.changed[routePath{nlriKey(ev), ev.Source}] = struct{}{}
+		// A live event, refresh or release plans the group itself.
+		if scan.pending[key] {
+			scan.pending[key] = false
+		}
 	}
 }
 
+// Withdraw the path now, even if only an independent replay installed it.
+// A later wire withdrawal can be diverted by the claim on a sibling.
+// Only planning the other paths can wait until the walk ends.
 func (s *builtinDeliveryState) retract(scan *builtinScanState, ev bgp.RouteEvent, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
-	key := s.key(ev)
-	if _, changed := scan.changed[routePath{nlriKey(ev), ev.Source}]; changed {
+	path := routePath{nlriKey(ev), ev.Source}
+	if _, changed := scan.changed[path]; changed || !isClaimed(ev) {
 		return nil
 	}
-	if key == "" {
-		if isClaimed(ev) {
-			ev.IsWithdraw = true
-			return []bgp.RouteEvent{ev}
+	if key := s.key(ev); key != "" {
+		g := s.group(key)
+		g.plain = false
+		g.routes[path] = ev
+		if sent, ok := g.delivered[path]; ok {
+			ev = sent
+			delete(g.delivered, path)
 		}
+		if _, seen := scan.pending[key]; !seen {
+			scan.keys = append(scan.keys, key)
+		}
+		scan.pending[key] = true
+	}
+	ev.IsWithdraw, ev.ExcludedVRFs = true, nil
+	return []bgp.RouteEvent{ev}
+}
+
+func (s *builtinDeliveryState) finishRetraction(scan *builtinScanState, key string, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
+	if !scan.pending[key] {
 		return nil
 	}
-	return s.update(ev, true, key, false, isClaimed)
+	g := s.groups[key]
+	plan, _, _ := s.plan(g, isClaimed)
+	return g.applyPlan(sortedPaths(g.routes), plan)
 }
 
 func (s *builtinDeliveryState) keys() []string {
@@ -119,13 +144,13 @@ func (s *builtinDeliveryState) refresh(key string, isClaimed func(bgp.RouteEvent
 	g := s.groups[key]
 	paths := sortedPaths(g.routes)
 	for _, path := range paths {
-		s.changed(g.routes[path])
+		s.changed(key, g.routes[path])
 	}
 	if len(paths) == 0 {
 		return nil
 	}
 	g.plain = false
-	return s.update(g.routes[paths[0]], false, key, false, isClaimed)
+	return s.update(g.routes[paths[0]], key, false, isClaimed)
 }
 
 // releaseGroup re-plans one group after the claims on codepoints were
@@ -135,11 +160,13 @@ func (s *builtinDeliveryState) refresh(key string, isClaimed func(bgp.RouteEvent
 // them. Unlike refresh, it sends nothing that did not change.
 //
 // The claims go before the release is planned, and an event in between
-// decides its path under the claims without them: an unclaimed path is
-// delivered. Such a path stays delivered; withholding it here would
-// withdraw what the applier was just given, and the path would stay away
-// until it changed again. A path delivered before the claim existed is not
-// one of them: the claim took it from the applier and from delivered.
+// plans its group under the claims without them, which delivers an
+// unclaimed path that carries a released codepoint too. Such a path stays
+// delivered; withholding it here would withdraw what the applier was just
+// given, and the path would stay away until it changed again. A path
+// delivered before the claim existed is normally not in delivered any more:
+// taking the claim retracted it. One that is, because that retraction did
+// not run, stays with the applier as well, which holds it.
 func (s *builtinDeliveryState) releaseGroup(key string, codepoints map[uint16]struct{}, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
 	g := s.groups[key]
 	if g == nil || !carriesAny(g.routes, codepoints) {
@@ -147,7 +174,7 @@ func (s *builtinDeliveryState) releaseGroup(key string, codepoints map[uint16]st
 	}
 	paths := sortedPaths(g.routes)
 	for _, path := range paths {
-		s.changed(g.routes[path])
+		s.changed(key, g.routes[path])
 	}
 	// A path left withheld below breaks what a plain group promises, so
 	// the next event plans the group in full.
@@ -164,6 +191,10 @@ func (s *builtinDeliveryState) releaseGroup(key string, codepoints map[uint16]st
 		}
 		plan[path] = builtinDelivery{}
 	}
+	return g.applyPlan(paths, plan)
+}
+
+func (g *builtinGroup) applyPlan(paths []routePath, plan map[routePath]builtinDelivery) []bgp.RouteEvent {
 	var actions []bgp.RouteEvent
 	for _, previous := range sortedPaths(g.delivered) {
 		if plan[previous].deliver {
@@ -211,24 +242,26 @@ func (s *builtinDeliveryState) handle(ev bgp.RouteEvent, claimedWithdraw bool, i
 		}
 		return nil
 	}
-	s.changed(ev)
-	return s.update(ev, false, key, claimedWithdraw, isClaimed)
+	s.changed(key, ev)
+	return s.update(ev, key, claimedWithdraw, isClaimed)
 }
 
-func (s *builtinDeliveryState) update(ev bgp.RouteEvent, retract bool, key string, claimedWithdraw bool, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
-	if retract && !isClaimed(ev) {
-		return nil
-	}
-	// Read the epoch before the claims the group is decided from: a change
-	// after this read is then a new epoch at the next event.
-	epoch, stable := s.currentEpoch()
+func (s *builtinDeliveryState) group(key string) *builtinGroup {
 	g := s.groups[key]
 	if g == nil {
 		g = &builtinGroup{routes: make(map[routePath]bgp.RouteEvent), delivered: make(map[routePath]bgp.RouteEvent)}
 		s.groups[key] = g
 	}
+	return g
+}
+
+func (s *builtinDeliveryState) update(ev bgp.RouteEvent, key string, claimedWithdraw bool, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
+	// Read the epoch before the claims the group is decided from: a change
+	// after this read is then a new epoch at the next event.
+	epoch, stable := s.currentEpoch()
+	g := s.group(key)
 	path := routePath{nlriKey(ev), ev.Source}
-	if !retract && g.plain && g.epoch == epoch && (ev.IsWithdraw || !isClaimed(ev)) {
+	if g.plain && g.epoch == epoch && (ev.IsWithdraw || !isClaimed(ev)) {
 		actions := g.updatePlain(ev, path, claimedWithdraw)
 		if len(g.routes) == 0 {
 			delete(s.groups, key)
@@ -257,7 +290,7 @@ func (s *builtinDeliveryState) update(ev bgp.RouteEvent, retract bool, key strin
 		}
 		delete(g.delivered, previous)
 	}
-	if (retract || !ev.IsWithdraw && !plan[path].deliver) && !retracted {
+	if !ev.IsWithdraw && !plan[path].deliver && !retracted {
 		// The applier may have installed this path through an independent
 		// replay. Cleanup cannot depend solely on this view's history.
 		gone := ev

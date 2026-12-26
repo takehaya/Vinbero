@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
+	"github.com/takehaya/vinbero/sdk/go/cplane/jsonconfig"
 )
 
 const (
@@ -19,8 +21,12 @@ const (
 	auxSchemaVer  = 2
 	// maxSessionArgs is how many arguments fit plugin_raw after the header
 	// (OPAQUE_SESSION_MAX_ARGS in plugin-opaque-session).
-	maxSessionArgs     = 63
-	sidArgBits         = 32
+	maxSessionArgs = 63
+	sidArgBits     = 32
+	// sidArgOffset is the bit where the endpoint reads the argument: it
+	// compares the third 32-bit word of the destination address
+	// (plugin-opaque-session).
+	sidArgOffset       = 64
 	maxGroupsPerCommit = 256
 )
 
@@ -55,6 +61,13 @@ type Config struct {
 
 	receive []netip.Prefix
 	clipped []string
+	// unknown names the configuration keys encoding/json ignored.
+	unknown []string
+	invalid []string // malformed prefixes excluded from both sets
+	// receives is whether received sessions are installed as headends,
+	// advertises whether the local sessions are advertised.
+	receives, advertises, allocates bool
+	groups, canHeadend              bool
 	// args are the session arguments the endpoint accepts: each distinct
 	// session_arg in order, then prev_session_arg, at most maxSessionArgs.
 	// unaccepted are the ones that did not fit.
@@ -63,7 +76,7 @@ type Config struct {
 }
 
 // OpaqueSessionNLRI is the 12-byte wire schema carried in the custom (AFI, SAFI)
-// opaque NLRI. Bytes 0..4 (IPv4 prefix + prefix length) form the 5-byte primary key.
+// opaque NLRI. Bytes 0..4 (IPv4 prefix + prefix length) form the key when key_bytes is 5.
 type OpaqueSessionNLRI struct {
 	Prefix     netip.Prefix
 	MinVer     uint8
@@ -144,11 +157,12 @@ func parseConfig(raw []byte, grants cplane.Grants) (Config, error) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return Config{}, fmt.Errorf("opaque-session config: %w", err)
 	}
+	cfg.unknown = jsonconfig.UnknownKeys(raw, &cfg)
 	if cfg.SchemaVersion != 1 {
 		return Config{}, fmt.Errorf("opaque-session config: unsupported schema_version %d", cfg.SchemaVersion)
 	}
-	if cfg.Family == "" || cfg.Locator == "" || cfg.Slot == 0 {
-		return Config{}, errors.New("opaque-session config: family, locator, and slot are required")
+	if cfg.Family == "" {
+		return Config{}, errors.New("opaque-session config: family is required")
 	}
 	if cfg.LocalSIDName == "" {
 		cfg.LocalSIDName = "opaque-session"
@@ -160,11 +174,98 @@ func parseConfig(raw []byte, grants cplane.Grants) (Config, error) {
 		return Config{}, fmt.Errorf("opaque-session config: initial_agreed_ver %d outside [%d, %d]",
 			cfg.InitialAgreedVer, cfg.MinVer, cfg.MaxVer)
 	}
-	if err := parseSessionSpecs(&cfg, grants.HeadendPrefixes); err != nil {
-		return Config{}, err
-	}
+	parseSessionSpecs(&cfg, grants.HeadendPrefixes)
+	cfg.canHeadend = granted(grants, cplane.CapabilityHeadend)
+	cfg.receives = len(cfg.receive) > 0 && cfg.canHeadend
+	cfg.advertises = len(cfg.LocalSessions) > 0 && granted(grants, cplane.CapabilityAdvertise)
+	cfg.allocates = granted(grants, cplane.CapabilityLocalSID) && cfg.Locator != "" && cfg.Slot != 0
+	cfg.groups = cfg.InputContext != ""
 	cfg.args, cfg.unaccepted = acceptedArgs(cfg.LocalSessions, cfg.PrevSessionArg)
 	return cfg, nil
+}
+
+// granted reports whether the registration grants a capability; a host
+// that does not say grants every one.
+func granted(g cplane.Grants, capability string) bool {
+	return len(g.Capabilities) == 0 || slices.Contains(g.Capabilities, capability)
+}
+
+// Keep the working direction and declare the other set empty. Even with
+// headends disabled, peer routes still negotiate the local SID's version.
+func (cfg *Config) checkDirections(g cplane.Grants, inputErr error, log func(cplane.LogLevel, string)) error {
+	rx := inputErr
+	if cfg.receives && rx == nil {
+		rx = checkReceive(*cfg, g)
+	}
+	var tx error
+	if !cfg.allocates && (cfg.advertises || !cfg.receives) {
+		tx = errors.New("opaque-session config: local SID requires locator, slot and the local_sid grant")
+	} else if cfg.advertises {
+		tx = checkAdvertise(*cfg, g, log)
+	}
+	if (!cfg.receives || rx != nil) && (!cfg.advertises || tx != nil) {
+		if len(cfg.invalid) > 0 {
+			return errors.Join(rx, tx, errors.New(someOf(cfg.invalid)))
+		}
+		return errors.Join(rx, tx)
+	}
+	if len(cfg.invalid) > 0 {
+		log(cplane.LogWarn, "ignoring invalid prefixes: "+someOf(cfg.invalid))
+	}
+	if rx != nil {
+		log(cplane.LogWarn, "headends disabled: "+rx.Error())
+		cfg.receives = false
+	}
+	if tx != nil {
+		log(cplane.LogWarn, "advertisements disabled: "+tx.Error())
+		cfg.advertises = false
+	}
+	return nil
+}
+
+// checkReceive checks what goes into every headend entry. The host takes
+// only an IPv6 node address as its source (empty lends the daemon's encap
+// source), and only the global VRF or a granted one; a registration that
+// names no VRFs grants none, so every other VRF is refused.
+func checkReceive(cfg Config, g cplane.Grants) error {
+	if cfg.HeadendSrc != "" {
+		src, err := netip.ParseAddr(cfg.HeadendSrc)
+		if err != nil || !src.Is6() || src.Is4In6() || src.Zone() != "" || !src.IsGlobalUnicast() {
+			return fmt.Errorf("opaque-session config: headend_src %q must be a global unicast IPv6 address", cfg.HeadendSrc)
+		}
+	}
+	if cfg.HeadendVRF == "" || cfg.HeadendVRF == "global" {
+		return nil
+	}
+	if len(g.VRFs) == 0 {
+		return fmt.Errorf("opaque-session config: headend_vrf %s is set, but the registration grants no VRFs", cfg.HeadendVRF)
+	}
+	if !slices.Contains(g.VRFs, cfg.HeadendVRF) {
+		return fmt.Errorf("opaque-session config: headend_vrf %s is outside the registration's VRFs (%s)", cfg.HeadendVRF, strings.Join(g.VRFs, ", "))
+	}
+	return nil
+}
+
+// Only the host knows how many bytes the family uses as its route key.
+func checkAdvertise(cfg Config, g cplane.Grants, log func(cplane.LogLevel, string)) error {
+	if cfg.NextHop == "" {
+		return errors.New("opaque-session config: next_hop is required to advertise local_sessions")
+	}
+	if _, err := netip.ParseAddr(cfg.NextHop); err != nil {
+		return fmt.Errorf("opaque-session config: next_hop %q is not an IP address", cfg.NextHop)
+	}
+	if cfg.Behavior != 0 && !slices.Contains(g.Behaviors, cfg.Behavior) {
+		return fmt.Errorf("opaque-session config: behavior 0x%04X is advertised but not claimed by the registration, "+
+			"and the host advertises only a claimed behavior: register with --behavior 0x%04X", cfg.Behavior, cfg.Behavior)
+	}
+	counts := make(map[netip.Prefix]int, len(cfg.LocalSessions))
+	for _, s := range cfg.LocalSessions {
+		counts[s.parsed]++
+		if counts[s.parsed] == 2 {
+			log(cplane.LogWarn, fmt.Sprintf("opaque-session: sessions for %s are one route if the family key ends at the prefix", s.parsed))
+		}
+	}
+	return nil
 }
 
 // acceptedArgs lists each distinct session argument in configuration order,
@@ -195,26 +296,31 @@ func acceptedArgs(sessions []SessionSpec, prev uint32) (args, unaccepted []uint3
 // clipped to them: the host refuses a whole headend set when one entry falls
 // outside them, so one peer session outside them would otherwise stop every
 // headend update.
-func parseSessionSpecs(cfg *Config, granted []netip.Prefix) error {
-	for i := range cfg.LocalSessions {
-		p, err := netip.ParsePrefix(cfg.LocalSessions[i].Prefix)
+func parseSessionSpecs(cfg *Config, granted []netip.Prefix) {
+	keptSessions := cfg.LocalSessions[:0]
+	for _, session := range cfg.LocalSessions {
+		p, err := netip.ParsePrefix(session.Prefix)
 		if err != nil || !p.Addr().Is4() {
-			return fmt.Errorf("opaque-session config: invalid local session prefix %q", cfg.LocalSessions[i].Prefix)
+			cfg.invalid = append(cfg.invalid, fmt.Sprintf("opaque-session config: invalid local session prefix %.80q", session.Prefix))
+			continue
 		}
-		cfg.LocalSessions[i].parsed = p.Masked()
+		session.parsed = p.Masked()
+		keptSessions = append(keptSessions, session)
 	}
+	cfg.LocalSessions = keptSessions
 	if len(cfg.ReceivePrefixes) == 0 {
 		for _, g := range granted {
 			if g.Addr().Is4() {
 				cfg.receive = append(cfg.receive, g.Masked())
 			}
 		}
-		return nil
+		return
 	}
 	for _, s := range cfg.ReceivePrefixes {
 		p, err := netip.ParsePrefix(s)
 		if err != nil || !p.Addr().Is4() {
-			return fmt.Errorf("opaque-session config: invalid receive prefix %q", s)
+			cfg.invalid = append(cfg.invalid, fmt.Sprintf("opaque-session config: invalid receive prefix %.80q", s))
+			continue
 		}
 		kept, whole := clipToScope(p.Masked(), granted)
 		cfg.receive = append(cfg.receive, kept...)
@@ -222,7 +328,6 @@ func parseSessionSpecs(cfg *Config, granted []netip.Prefix) error {
 			cfg.clipped = append(cfg.clipped, describeClip(p.Masked(), kept))
 		}
 	}
-	return nil
 }
 
 // maxLogged bounds how many items one warning names. The host refuses a log
@@ -286,6 +391,8 @@ type Controller struct {
 	log           func(cplane.LogLevel, string)
 	view          *cplane.OpaqueRouteView
 	localSID      string
+	sidStructure  cplane.SIDStructure
+	sessions      []SessionSpec // sessions to advertise with this SID
 	agreedVer     uint8
 	advDirty      bool
 	dirtyPrefixes map[string]struct{}
@@ -325,33 +432,86 @@ const (
 // the registration granted (guest.Grants in WASM).
 func NewFromConfigure(data []byte, features func() uint64, grants func() (cplane.Grants, error),
 	client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
+	var input *cplane.InputConfig
 	if len(data) > 0 && data[0] == 0x08 {
 		var feat uint64
 		if features != nil {
 			feat = features()
 		}
-		input, err := cplane.DecodeInputConfig(data, feat)
+		decoded, err := cplane.DecodeInputConfig(data, feat)
 		if err != nil {
 			return nil, err
 		}
+		input = &decoded
 		data = input.Payload
 	}
 	g, err := grants()
 	if err != nil {
 		return nil, fmt.Errorf("opaque-session grants: %w", err)
 	}
-	return NewController(data, g, client, log)
+	cfg, err := parseConfig(data, g)
+	if err != nil {
+		return nil, err
+	}
+	cfg.groups = input != nil
+	return start(cfg, g, checkInput(cfg, input), client, log)
+}
+
+// checkInput refuses an input_context the registration cannot serve, in a
+// configuration that receives. Under an input policy the host refuses a
+// plain headend set, so the received sessions go into groups of an input
+// context the policy names, with a source address of their own: the host
+// lends its encap source only outside a policy. Without a policy the host
+// refuses groups, so input_context would leave every received session out.
+func checkInput(cfg Config, input *cplane.InputConfig) error {
+	if !cfg.receives {
+		return nil
+	}
+	if input == nil {
+		if cfg.InputContext != "" {
+			return fmt.Errorf("opaque-session config: input_context %q needs an input policy; register with --input-policy or drop input_context", cfg.InputContext)
+		}
+		return nil
+	}
+	if cfg.InputContext == "" {
+		return errors.New("opaque-session config: input_context is required under an input policy; the host installs no other headend set")
+	}
+	if !slices.ContainsFunc(input.Contexts, func(c cplane.InputContext) bool { return c.Name == cfg.InputContext }) {
+		names := make([]string, len(input.Contexts))
+		for i, c := range input.Contexts {
+			names[i] = c.Name
+		}
+		return fmt.Errorf("opaque-session config: input_context %q is not a context of the input policy (%s)", cfg.InputContext, strings.Join(names, ", "))
+	}
+	if cfg.HeadendSrc == "" {
+		return errors.New("opaque-session config: headend_src is required under an input policy; the host lends its encap source only outside one")
+	}
+	return nil
 }
 
 // NewController validates config against grants, declares the parameterized
-// Local SID, and returns a ready Controller.
+// Local SID, and returns a ready Controller. It does not know whether the
+// registration has an input policy; NewFromConfigure checks input_context
+// against it too.
 func NewController(raw []byte, grants cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
-	if log == nil {
-		log = func(cplane.LogLevel, string) {}
-	}
 	cfg, err := parseConfig(raw, grants)
 	if err != nil {
 		return nil, err
+	}
+	return start(cfg, grants, nil, client, log)
+}
+
+// start warns about what the configuration leaves out, declares the
+// parameterized Local SID, and returns a ready Controller.
+func start(cfg Config, g cplane.Grants, inputErr error, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
+	if log == nil {
+		log = func(cplane.LogLevel, string) {}
+	}
+	if err := cfg.checkDirections(g, inputErr, log); err != nil {
+		return nil, err
+	}
+	if len(cfg.unknown) > 0 {
+		log(cplane.LogWarn, "opaque-session config: ignoring unknown keys: "+someOf(cfg.unknown))
 	}
 	if len(cfg.clipped) > 0 {
 		log(cplane.LogWarn, "opaque-session receive prefixes outside the granted headend prefixes: "+someOf(cfg.clipped))
@@ -361,7 +521,7 @@ func NewController(raw []byte, grants cplane.Grants, client *cplane.Client, log 
 		for i, arg := range cfg.unaccepted {
 			left[i] = strconv.FormatUint(uint64(arg), 10)
 		}
-		log(cplane.LogWarn, fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for %s",
+		log(cplane.LogWarn, fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; aux omits %s",
 			maxSessionArgs, someOf(left)))
 	}
 	c := &Controller{
@@ -370,7 +530,19 @@ func NewController(raw []byte, grants cplane.Grants, client *cplane.Client, log 
 		log:           log,
 		view:          cplane.NewOpaqueRouteView(),
 		dirtyPrefixes: make(map[string]struct{}),
-		awaitSID:      true,
+		awaitSID:      cfg.allocates,
+	}
+	if !cfg.advertises && granted(g, cplane.CapabilityAdvertise) {
+		// There may be no allocation event to trigger this withdrawal.
+		c.reconcileAdvertise()
+	}
+	if !cfg.allocates {
+		if granted(g, cplane.CapabilityLocalSID) {
+			if err := client.ApplyLocalSIDs(nil); err != nil && !errors.Is(err, cplane.ErrBeginRefused) {
+				return nil, fmt.Errorf("release local sid: %w", err)
+			}
+		}
+		return c, nil
 	}
 	if err := c.applyLocalSID(cfg.InitialAgreedVer); err != nil {
 		return nil, fmt.Errorf("declare local sid: %w", err)
@@ -418,7 +590,7 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 		c.advDirty = true
 	}
 	if c.view.Apply(events) && c.view.Replayed() {
-		if c.cfg.InputContext != "" {
+		if c.cfg.groups {
 			c.reconcileGroups(replayEnded)
 		} else {
 			c.reconcilePeerRoutes()
@@ -438,8 +610,13 @@ func (c *Controller) trackEvents(events []cplane.Event) (sidUpdated, replayEnded
 				if ev.LocalSID.SID != "" {
 					c.awaitSID = false
 				}
-				if c.localSID != ev.LocalSID.SID || (c.redeclareAdv && ev.LocalSID.SID != "") {
+				changed := c.localSID != ev.LocalSID.SID || c.sidStructure != ev.LocalSID.SIDStructure
+				if changed {
 					c.localSID = ev.LocalSID.SID
+					c.sidStructure = ev.LocalSID.SIDStructure
+					c.sessions = c.sessionsForSID()
+				}
+				if changed || (c.redeclareAdv && ev.LocalSID.SID != "") {
 					c.redeclareAdv = false
 					sidUpdated = true
 				}
@@ -468,7 +645,7 @@ func (c *Controller) trackEvents(events []cplane.Event) (sidUpdated, replayEnded
 }
 
 func (c *Controller) recordDirtyRoute(r cplane.Route) {
-	if c.cfg.InputContext == "" || r.Family != c.cfg.Family {
+	if !c.cfg.groups || !c.cfg.receives || r.Family != c.cfg.Family {
 		return
 	}
 	if nlri, err := DecodeOpaqueSessionNLRI(r.OpaqueNLRI); err == nil {
@@ -523,19 +700,45 @@ func (c *Controller) failed(kind declKind, msg string) {
 
 func (c *Controller) applied(kind declKind) { c.failing &^= kind }
 
-func (c *Controller) reconcileAdvertise() {
-	if c.localSID == "" || len(c.cfg.LocalSessions) == 0 {
-		if err := c.client.ApplyAdvertise(nil); !cplane.Accepted(err) {
-			c.advDirty = !errors.Is(err, cplane.ErrBeginRefused)
-			c.failed(declAdvertise, "opaque-session withdraw: "+err.Error())
-			return
-		}
-		c.advDirty = false
-		c.applied(declAdvertise)
-		return
+// Compute the same destination as a peer and compare the word read by
+// plugin-opaque-session against the entire aux, including prev_session_arg.
+// A layout we cannot model is not evidence that the endpoint drops traffic.
+func (c *Controller) sessionsForSID() []SessionSpec {
+	if c.localSID == "" || !c.cfg.advertises {
+		return nil
 	}
-	routes := make([]cplane.AdvertisedRoute, 0, len(c.cfg.LocalSessions))
+	base, err := netip.ParseAddr(c.localSID)
+	if err != nil {
+		c.log(cplane.LogWarn, "opaque-session cannot check local SID: "+err.Error())
+		return c.cfg.LocalSessions
+	}
+	st := c.sidStructure
+	var kept []SessionSpec
+	var dropped []string
 	for _, s := range c.cfg.LocalSessions {
+		dst, err := cplane.WithSIDArgument(base, st, sidArgBits, uint64(s.SessionArg))
+		if err != nil {
+			c.log(cplane.LogWarn, "opaque-session cannot check endpoint word: "+err.Error())
+			return c.cfg.LocalSessions
+		}
+		addr := dst.As16()
+		word := binary.BigEndian.Uint32(addr[sidArgOffset/8:])
+		if slices.Contains(c.cfg.args, word) {
+			kept = append(kept, s)
+		} else {
+			dropped = append(dropped, fmt.Sprintf("%s (argument %d, word %d)", s.parsed, s.SessionArg, word))
+		}
+	}
+	if len(dropped) > 0 {
+		c.log(cplane.LogWarn, fmt.Sprintf("opaque-session local SID %s structure %d/%d/%d/%d: endpoint rejects the word at bit %d for %s; omitting these sessions",
+			c.localSID, st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen, st.ArgumentLen, sidArgOffset, someOf(dropped)))
+	}
+	return kept
+}
+
+func (c *Controller) reconcileAdvertise() {
+	routes := make([]cplane.AdvertisedRoute, 0, len(c.sessions))
+	for _, s := range c.sessions {
 		nlri, err := EncodeOpaqueSessionNLRI(OpaqueSessionNLRI{
 			Prefix:     s.parsed,
 			MinVer:     c.cfg.MinVer,
@@ -572,7 +775,9 @@ func (c *Controller) reconcilePeerRoutes() {
 	if c.shouldSyncAgreedVer() {
 		c.syncAgreedVer(bestAgreed, len(byPrefix), false)
 	}
-	c.applyHeadends(byPrefix)
+	if c.cfg.canHeadend {
+		c.applyHeadends(byPrefix)
+	}
 }
 
 func (c *Controller) reconcileGroups(replayEnded bool) {
@@ -586,6 +791,11 @@ func (c *Controller) reconcileGroups(replayEnded bool) {
 		// On recovery replay after input loss, re-declare the Local SID even
 		// when keeping InitialAgreedVer before peer routes arrive.
 		c.syncAgreedVer(c.wantAgreed, len(byPrefix), true)
+	}
+	// A sender still negotiates, but the host refuses even an empty
+	// group set without a headend grant. That refusal would stall input.
+	if !c.cfg.canHeadend {
+		return
 	}
 	if replayEnded || c.restating {
 		c.restating = false
@@ -613,7 +823,9 @@ func (c *Controller) collectEvaluated() (map[string]evaluatedRoute, uint8) {
 		if !ev.matched {
 			continue
 		}
-		byPrefix[ev.entry.TriggerPrefix] = ev
+		if c.cfg.receives {
+			byPrefix[ev.entry.TriggerPrefix] = ev
+		}
 		if ev.agreed > bestAgreed {
 			bestAgreed = ev.agreed
 		}
@@ -625,7 +837,7 @@ func (c *Controller) collectEvaluated() (map[string]evaluatedRoute, uint8) {
 // still owed is declared with bestAgreed even when it equals the version last
 // applied: the owed one was negotiated before it and must not be applied after.
 func (c *Controller) syncAgreedVer(bestAgreed uint8, entryCount int, force bool) {
-	if !force && !c.sidOwed && bestAgreed == c.agreedVer {
+	if !c.cfg.allocates || (!force && !c.sidOwed && bestAgreed == c.agreedVer) {
 		return
 	}
 	changed := bestAgreed != c.agreedVer

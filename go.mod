@@ -75,8 +75,9 @@ require (
 //     when its peer group does; a peer takes part only within its restart
 //     window after the start (Hold Time, Restart Time and Long-Lived Stale
 //     Time) and in families whose routes have not gone to a session yet; a
-//     peer that is shut down is not waited for.
-// The tag v4.11.0-mup-draft01.1 is on the head of the fork's
-// fix/dynamic-neighbor-restart-state-v4.11.0 branch. If these land in
-// upstream gobgp the replace directive can be dropped.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.1
+//     peer that is shut down is not waited for;
+//   - canonical MUP ISD encoding, preservation of non-transitive extended
+//     communities on removal of a route target, literal MRT directories
+//     and opaque SR Policy lists for unsupported segment types.
+// If these land in upstream gobgp the replace directive can be dropped.
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.2

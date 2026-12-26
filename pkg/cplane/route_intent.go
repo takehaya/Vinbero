@@ -21,6 +21,7 @@ type routeIntent struct {
 	retryRoutes    atomic.Bool
 	forwardPending atomic.Bool
 	waiting        atomic.Int64
+	suppressed     atomic.Int64
 
 	forward             *forwardingGoal
 	composed            bool

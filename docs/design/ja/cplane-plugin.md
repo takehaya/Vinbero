@@ -504,16 +504,53 @@ host は、まだ適用していない group の宣言を key ごとに 1 つ持
 ときに適用し、公開前と replay の間は公開のときに適用します。検査で拒否した
 group と reconciler が拒否した group (他 owner の key、quota など) は残して
 次の event の前に再試行し、同じ宣言のほかの group は適用します。entry を互いに
-渡し合う group (2 つの group の入れ替えなど) は一緒に適用します。1 回の apply の
+渡し合う group (2 つの group の入れ替えなど) は一緒に適用します。replay で宣言
+されなかった group の削除が、拒否された group と一緒になったときは、ほかの group が
+求める entry だけを残してその group を縮め、それ以外の entry を消します。削除は
+済んでいないものとして再試行します。縮めた group の source と記録の時点は元のままなので、
+source が取り下げられれば普段どおり消えます。宣言した group は、宣言の一部だけを
+適用することはしません。拒否された group に entry を渡す group は、そのまま残します。
+map を変え始めた後に失敗した apply の後は、縮めません。縮める apply が全量 apply に
+なり、失敗した apply が書いた entry を消して、再試行がまた書くためです。1 回の apply の
 group がまとめて拒否されて分けて適用し直すときは、先に reconciler の記録を最新に
 します。記録の期限が切れていたか捨てていたときは、全量 apply を 1 回します。これで
 group ごとに reconciler が確かめるのは、plugin の全集合ではなくその group の entry になります。
 この全量 apply が失敗したときや、分けて適用する間に記録の期限が切れたときは、残りの
-group を全量で適用することがあります。map を
-変え始めた後に失敗した apply の後は、次に apply が成功するか plugin の entry を
-取り除くまで、これをしません。適用済みの group の全量 apply が、失敗した apply の
-消した entry を書き戻すためです。まだ適用していない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
+group を全量で適用することがあります。
+
+map を変え始めた後に apply が失敗したときは、その apply が消そうとした entry を
+map で 1 件ずつ確かめ、owner の entry として残っていないものを group の記録から
+外します。記録に残すと、全量 apply がその entry を書き戻し、別の owner がその key を
+取った後は以後の apply がすべて拒否されるためです。確かめるのは消そうとした entry
+だけなので、手間は owner の entry 数によりません。owner を読めなかったときは、
+記録を次に適用する前に、その address family の分をもう一度確かめます。
+消せなかった entry は記録に残し、
+削除を再試行します。次に apply が成功するか plugin の entry を取り除くまでは、分けて
+適用する前の全量 apply をしません。失敗した apply が、適用できなかった group の
+ために書いた entry をこの全量 apply が消し、すぐ後のその group の apply がまた書く
+ためです。その間に適用する group が無いときや、どの apply も map に書かずに終わった
+ときは、記録どおりの全量 apply をして、どの group の記録にも無い entry を消します。
+ただし、map を変え始めた後に失敗したのが composition の apply で、その composition を
+再試行のために持っている間はしません。その再試行が成功すれば全量 apply になり、
+失敗すれば消した entry をまた書くためです。この全量 apply が失敗したときは、
+14 秒の間は試し直さず、その後に保留中の group を再試行するとき (event の batch の
+前、GROUPS の commit の後、replay の公開のとき、worker の 15 秒の timer のとき) に
+試し直します。それまでは失敗を group の失敗として表示します。composition の適用で
+全量 apply が成功したときにもこの表示は消えます。掃除が失敗しても replay は閉じます。
+これで、source が取り下げられた group や replay で宣言されなかった group の
+書きかけの entry が消えます。失敗した composition を新しい宣言が置き換えたときは、
+その宣言が検査で拒否されても掃除します。
+
+まだ適用していない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
 です。key は 512 byte まで、source は group あたり 1,024 個までです。
+
+分けて適用する group は、plugin が今持つ entry に足す数の少ない組から順に適用します
+(復元した group から引き継ぐ entry は数に入れません)。削除する group と entry の減る
+group が先に entry を空け、その後で増える group を quota と照らします。quota いっぱいの
+plugin の group を replay ですべて入れ替えるときも、入る分の新しい group は適用されます。
+古い entry が残るうちにすべての追加を拒否し、再試行まで何も残らない、ということはありません。
+ある組が拒否されて古い group を縮めた結果、空きが増えたときは、
+それより前に quota で拒否された組を同じ処理の中でもう一度試します。
 
 host が受け取った宣言の commit は、適用できずに残した group があっても成功を
 返し、残した group は plugin の出力の状態 (output failure) に名前が出ます。
@@ -531,6 +568,19 @@ plugin の入力を replay し直し、その replay で plugin が宣言した�
 1 回 log に出し、出力の状態にも replay をやめたことを出します。その後に別の理由 (入力の
 喪失、instance の再起動、登録) で行った replay の宣言を受け取れば、replay を
 やめた状態は終わります。plugin が自分で transaction を abort したときは replay しません。
+
+1 つの group だけで transaction の entry 数か byte 数の上限を超えるときは、
+host はその group の headend を復号せずに読み飛ばします。source は普段どおり
+commit のときに確かめ、無効な source を挙げた group は無視します。検査のために
+残す context と source handle は、合わせて transaction の byte 数の上限までです。
+source が有効なときや source が無いときは、出力の状態に key、entry 数または
+byte 数と上限を表示し、ほかの group は普段どおり
+適用します。同じ key の保留中の宣言は破棄し、前に適用した entry は残します。
+replay ではその key を宣言済みとして扱います。この失敗で入力を replay し直すことは
+ありません。上限に収まる宣言で置き換えるか、次の replay が始まると表示が消えます。
+この記録の件数は transaction ごと、plugin ごとに別に制限します。transaction の
+byte 数の上限 1 KiB につき 1 件とし、少なくとも 1 件、多くても transaction の
+entry 数の上限までとします。残りの group は合わせて上限に収めてください。
 
 replay は plugin の状態を全部言い直すものです。plugin は replay の間に、残し
 たい group をすべて宣言します。経路が届くたびに宣言しても、replay の終わりに
@@ -574,9 +624,11 @@ group だけなので、引き継ぎの時点で host が owner の headend を�
 揃えます。どの group の記録にも無い entry は消し、記録と値の違う entry は
 記録の値に戻します。entry を消すときに owner map の削除だけが失敗すると、
 entry の無い key が owner map に owner のものとして残るので、これも消します。
-揃えられなければ引き継がずに flush します。
+揃えられなければ記録は引き継がず、登録の内容を変えたときと同じく、新しい
+instance が宣言するまで出力を残します
+([動いている plugin の再登録](#動いている-plugin-の再登録))。
 入力を失うと、composition と同じく host が owner の headend を全部消し、
-group の記録も捨てます。owner の出力を消す flush (登録の解除、scope の縮小)
+group の記録も捨てます。owner の出力を消す flush (登録の解除など)
 は、まだ適用していない宣言も捨てます。flush が成功すると、述べていない状態と
 宣言を断られた状態の表示も消えます。flush が失敗したときは、表示を残します。
 
@@ -717,6 +769,17 @@ cleanup を保留にして公開を止めます。例外は 1 つです。daemon
 ([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。`KEEP` と
 `REMOVE` では、この削除は source を挙げる group の headend を残します。削除が
 失敗しても、消すはずだった group は記録から外し、後の全量 apply で書き戻しません。
+MUP の uplink を消せなくても EVPN の FDB entry と BD peer は消します。FDB entry を
+消せないときに残すのは、その entry が指す BD peer だけです。service entry を消せなくても
+headend は消します。ほかのものは消したうえで、失敗を返します。ほかの flush (登録の解除、
+scope の縮小) も同じです。composition は、挙げなくなった uplink と EVPN の entry を別々に
+消し、uplink を書けないときも EVPN の entry は書きます。ただし EVPN の entry を挙げる
+composition は、prune が成功した後にしかそれを書きません。また、古い BD peer を消すと、
+それを指す MAC も消えます。composition が別の peer へ移す MAC も含みます。そのため、
+挙げなくなった uplink か FDB entry を消せないときは、挙げなくなった FDB entry だけを消し、
+古い BD peer は再試行まで残します。古い BD peer を消せないときはそこで止まります。それより
+前に消した古い peer と、それらか消せなかった peer を指していた MAC は消えたままで、新しい
+peer と移す MAC は prune が成功するまで書きません。
 この削除は、worker の timer に加えて sweeper も 1 秒から 15 秒まで間隔を倍に
 しながら再試行します。
 
@@ -732,16 +795,18 @@ replay が届く前の group は trap の時点から影響を受けたものと
 すべての出力を消し、停止の原因になった失敗を入力障害として記録します。`STRICT`
 では、最初の trap からすべての出力を消します。
 
-登録の更新では、`KEEP`、`REMOVE`、`STRICT` のいずれも、引き継ぎの判定時点で
-入力の喪失も未処理の配送も復元した group も無ければ、前の instance の出力を
-引き継ぎます。入力の喪失が残っているときや、前の instance が受けた event、捨てた
-event、trap、受け付けたまま渡していない配送を引き継ぎの判定までに処理し終えて
-いないときは、引き継ぎを不完全とみなし、新しい instance は出力を全部消します。
-判定の後で前の instance に届いた drop や trap や未実行の配送は、その時点で
-稼働している世代の厳格な入力喪失として扱い、同じく出力を全部消します。
+登録の更新では、`KEEP`、`REMOVE`、`STRICT` のいずれも、新しい instance が前の
+instance の出力を引き継ぐか、新しい instance が宣言し終えるまで host が前の出力を
+残します ([動いている plugin の再登録](#動いている-plugin-の再登録))。判定の時点で、
+前の instance に、回復していない入力の喪失、trap、終わっていない削除のどれかが
+あれば、新しい instance は出力を全部消します。
+出力を group ごと引き継いだときは、判定の後で前の instance に届いた drop や trap や
+未実行の配送を、その時点で稼働している世代の厳格な入力喪失として扱い、出力を
+全部消します。
 ただし、喪失を扱い始めた時点で、前の instance が置き換えられてから owner の
-状態を全部消す flush (登録の解除や、別の設定での登録など) が成功していれば、
-前の instance の出力は残っていないので、この喪失はどの世代にも及びません。
+状態を全部消す flush (登録の解除など) が成功しているか、新しい宣言まで出力を残した
+だけであれば、どの出力が残るかは新しい instance の replay の宣言で決まるので、この
+喪失はどの世代にも及びません。
 flush より前に扱い始めた喪失は、flush の後に稼働している世代にも及ぶことがあります。
 
 host が正しい入力を示せない障害では、すべての group を厳格に扱い、これまでどおり
@@ -817,7 +882,9 @@ node が再起動しても保留を続けるものとみなしています。再
 
 T_stale は、daemon の再起動の後、復元した出力が plugin の宣言を待つ長さでもあります。
 この期限は `KEEP` と `REMOVE` で max(5 秒, T_stale) です
-([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。T_stale を長く
+([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。登録が前の instance から
+残した出力も、同じ長さだけ待ちます
+([動いている plugin の再登録](#動いている-plugin-の再登録))。T_stale を長く
 すると、前回の run が残した headend の entry、local SID、EVPN の entry が消えるまでの
 時間が延びます。代わりに、古い行が map に残る時間も長くなります。上の検査が数えるのは、daemon が動いて
 いる間に失った更新からです。daemon が止まっていた時間と、起動してから graceful
@@ -832,6 +899,84 @@ keyed group を持つ owner には、宣言が無くても sweeper が 30 秒ご
 期限が来たときは、期限を残したまま 30 秒ごとに確かめ、書けるようになった後の
 最初の機会に apply します。replay が group を宣言しなくても、この apply は止まり
 ません。
+
+### 動いている plugin の再登録
+
+input policy を持つ plugin を、動いている間に同じ名前で登録し直すと、host は
+replay の間も出力を残せます。どの出力を残すかは、何が変わったかで決まります。
+
+- 設定 (byte 単位)、input policy、family、behavior、capability、scope、制限がすべて同じで、
+  前の instance が入力の処理と宣言の適用を終えていれば、新しい instance は group とその
+  source を引き継ぎます。この場合、引き継いだ出力に期限はありません。
+- それ以外では、新しい登録が許す出力を host が残し、そのうちどれが残るかは新しい
+  instance の宣言で決まります。設定、scope、capability、behavior、制限のどれかを変えた
+  ときが、これに当たります。何も変えなくても、host が前の instance のために受けた event を
+  渡していないとき、前の instance の最後の composition が適用されていないとき、headend を
+  group の記録に揃えられないとき、前の instance が宣言を待つ出力をまだ持つときは同じです。
+
+2 つ目の場合、新しい登録が許さない出力は、登録の時点で消します。外した capability の
+種類の出力、新しい scope の外の出力、claim していない endpoint behavior を載せた広告が
+これに当たります。広告を先に withdraw し、local SID を最後に消します。ほかの出力は、
+それを含まない新しい instance の宣言を適用するまで残します。
+
+| 残した出力 | 次の宣言のうち最初のものに無ければ消す |
+|---|---|
+| key を持つ group の headend | すべての group を宣言し終えたという知らせ (`groups_complete`) |
+| composition の headend、MUP uplink、EVPN の entry | composition |
+| 広告 | 広告の集合か composition |
+| local SID | local SID の集合 |
+
+- 新しい instance が宣言しない出力は、最初にそれを残した登録から数えた上限で消します。上限は
+  5 秒で、`stale_seconds` で T_stale をそれより長くしていれば T_stale です。再起動の後に復元した
+  出力の期限と同じ長さです。上限の前にもう一度登録し直しても延びません。このため、何も宣言しない
+  instance (観測だけの設定に変えたときなど) では、前の instance の出力が上限まで残ります。
+  key を持つ group の代わりに composition を使うなど、宣言の仕方を変えたときも同じです。
+  すぐに消したいときは、登録を解除してから登録します。
+- 期限は出力ごとに決まります。group が headend を引き継ぐのは、host が group 全体を適用したときです。
+  一部しか書き込めなかった場合、再試行までに headend が最後に group 全体を適用したときの値に戻ることがあります。
+  host は再試行を待つ最新の宣言と、headend なら group の記録、MUP uplink や EVPN の peer と MAC なら
+  map の値を比べます。期限が来ると、値が一致する出力だけを残し、1 秒後に再び確かめます。
+  宣言から値を決められない場合は削除します。1 つの group だけで `max_headend_entries` を超える
+  場合も、その宣言が適用されることはないので削除します。
+- withdraw に失敗した場合、replay で適用待ちの宣言が入れ替わっても、host は withdraw を再試行します。
+  新しい宣言にない経路は binding を変更しても戻りません。
+- local SID の設定変更や同じ集合の別の SID の適用を再試行する間も、割り当てた SID は使えます。
+  更新に失敗し続けると、元の設定のまま残ることがあります。host は SID を解放する前に、その SID の
+  広告を withdraw します。残した headend の segment がその SID の dispatch prefix に一致すれば、
+  その headend も先に消します。どちらかに失敗したら、再試行が成功するまで SID を残します。
+- headend の map に空きがないとき、host はまず、その address family で同じ owner に残した
+  headend のうち、まだ宣言されていないものを除いて再試行します。もう一方の map にも空きがない場合や、
+  owner が `max_headend_entries` を超えた場合は、両方の address family から除いて再試行します。
+  同じ plugin の composition が再試行を待つ間は、`GROUPS` の適用に必要な空きを作るために
+  headend を消しません。binding の変更で composition を組み立て直す場合も同じです。
+  host は `GROUPS` の commit を受け付け、適用に失敗した group は再試行のために残します。
+  失敗の理由は plugin の出力状態に表示します。
+- 同じ内容で宣言された出力は map に残ります。全体の適用
+  ([headend の差分適用](#headend-の差分適用)) などで host が書き直すときも、書く値は同じです。
+  広告の集合で、SID と属性が同じまま宣言された広告は送り直さないので、peer からは何も変わりません。
+- composition でも内容が変わらない経路は広告したままにします。新しい instance の経路の宣言を
+  host が受け付けると、戻り値が 4 でも、その経路には再登録時の期限が適用されなくなります。
+  失敗した更新や withdraw は key ごとに再試行します。更新が成功するまでは元の値を使います。
+- 期限付きで出力を引き継ぐ場合、host は書きかけの転送と、前の instance から最後に受け取って
+  保留した ADVERTISE や COMPOSITION の宣言を再試行します。再試行しても元の期限は延びません。
+  新しい instance が何も宣言しなければ、再試行で追加した出力も期限が来ると消します。
+- `max_headend_entries` などの quota を下げても、超えた分の出力を登録の時点では消しません。
+  新しい quota は、新しい instance の宣言に適用します。
+- 新しい instance が出力を宣言する前に入力を失ったときは、`on_input_loss` に従います。`KEEP`
+  では広告を withdraw し、ほかの出力は引き続き宣言か上限を待ちます。`REMOVE` と `STRICT` では、
+  すぐに消します。
+- 前の instance に、入力障害、回復していない入力の喪失、replay が終わっていない trap、終わって
+  いない削除のどれかがあるときと、前の instance が停止していたときは、何も残しません。登録の
+  時点で owner の出力をすべて消し、新しい instance の replay で書き直します。
+- 新しい instance が引き継ぎの前に停止したときも、何も残しません。登録がエラーを返す前に、その owner の
+  出力をすべて消します。消せなかったものは、消えるまでやり直します。
+
+2 つの plugin の headend の prefix は重なってもかまいませんが、1 つの entry の owner は
+1 つです。宛先を別の plugin に移すには、前の plugin を、その宛先を選ばない設定で登録し直します。
+その entry は、前の plugin の新しい宣言がそろった時点で消え、ほかの entry は残ります。entry が
+空いたことを、host はもう一方の plugin に知らせません。前の plugin が entry を持っていたために
+断られていた宣言は、その plugin の次の event の前に再試行し、event が無ければ 15 秒ごとに
+再試行します。その間、宛先の entry はありません。
 
 ### daemon の再起動と復元した group
 
@@ -882,11 +1027,12 @@ plugin の EVPN の entry を毎回すべて述べるので、印は要りませ
   composition が宣言したのにまだ書き込めていない残した FDB entry も、このとき消し、
   composition の再試行で書きます。残した peer は、それをまだ指している owner の
   FDB entry とともに消します。replay がどうなっても、決まってから同じ期限がたてば消します。
-  消せなかった分は 1 秒ごとに消し直します。
+  消せなかった分は 1 秒ごとに消し直します。消せない残した FDB entry が残すのは、その entry が
+  指す peer だけです。
 - 残した entry は、消えるまで、宣言した entry に加えて owner が持ちます。その間は、
   owner が持つ転送の entry の数が `quotas.max_headend_entries` を超える場合があります。
-- owner の flush (登録解除、動いている間の再登録) は、残した entry もほかの状態と
-  一緒に消します。入力の cleanup で残すかどうかは、次に述べるとおり
+- owner の flush (登録の解除など) は、残した entry もほかの状態と一緒に消します。
+  動いている間に登録し直したときは、同じ期限のまま残します。入力の cleanup で残すかどうかは、次に述べるとおり
   `on_input_loss` で決まります。
 
 daemon が再起動すると、peer は経路をまとめて送り直します。plugin の queue があふれ
@@ -911,8 +1057,8 @@ daemon が再起動すると、peer は経路をまとめて送り直します�
   どちらの run で draining に入ったかによらず、draining を続けます。この run の宣言が
   local SID を別の address へ移したときは、移した先の SID はこの run の出力です。
 - 前回の run が残した出力でも、この run の宣言で消したものは、宣言し直した時点でこの run の
-  出力になります。前回の run が残した出力をすべて引き取った後で、動いている間に登録し直した
-  ときも、新しい登録はそのすべてをこの run の出力として扱います。
+  出力になります。動いている間に登録し直しても、どれが前回の run の残した出力かは
+  変わりません。
 - `KEEP` が前回の run の出力を守る期間には終わりがあります。headend と EVPN の entry を
   守るのは、同期が決まった後に始まった replay の最初の完全な宣言を適用するか、決まってから
   5 秒か T_stale の長いほうがたつかの、早いほうまでです。local SID は、同じ期限まで
@@ -928,11 +1074,10 @@ operator から見える制限は次の 3 つです。
 - `on_input_loss` が `REMOVE` か `STRICT` のときは、前回の run が残した出力がある間に
   queue があふれると、その出力は消え、replay で宣言し直すまで戻りません。再起動の後の
   経路の集中から守るのは `KEEP` だけです。
-- 引き取るのは、同じ名前の plugin が動いていない登録だけです。復元した group や
-  未引き継ぎの local SID を持つ plugin を動いている間に登録し直すと、復元した group と
-  owner のほかの出力を消し、新しい登録の replay で作り直します。新しい scope に入る local
-  SID は、input policy を持つ plugin のほかの置き換えと同じく残し、replay が
-  その期限までに宣言しなければ消します。
+- 出力を復元するのは、同じ名前の plugin が動いていない登録だけです。復元した group や
+  未引き継ぎの local SID を持つ plugin を動いている間に登録し直すと、それらは復元した
+  状態のまま、上に述べた期限で新しい instance の下に残ります。新しい登録が許さない分は、
+  登録の時点で消します。
 
 ## ABI
 
@@ -941,6 +1086,12 @@ operator から見える制限は次の 3 つです。
 は guest の alloc に確保させてから書きます。呼び出しが返った後、host は
 guest memory への参照を持ちません。linear memory は grow で移動しうる
 ためです。
+host が書いた入力の buffer は呼び出しが返った後に、`handle_events` が返した
+status の buffer は host が写した後に、host が guest の `free` を呼んで返します。
+guest はどちらも解放しません。同じ領域を 2 回 `free` すると、free list を持つ
+allocator は同じ番地を 2 か所に渡します。
+呼び出しが失敗した後 (trap、exit、時間切れ、呼び出し元の取り消し) は、host は `free` も含めて guest を
+二度と呼ばず、instance は失敗した状態になります。
 
 guest が export するもの。
 
@@ -967,8 +1118,11 @@ host が提供するもの。すべて `vinbero` module から import します�
 | `apply_commit(gen) -> i32` | 差分を適用する |
 | `apply_abort(gen)` | transaction を捨てる |
 
-`apply_commit` は適用できたときに 0 を返し、適用できなかったときは 1 から 3 のどれか
-(別の owner が持つ key や使い切った quota による拒否は 2) を返します。ADVERTISE または COMPOSITION の宣言を
+`apply_commit` は成功すると 0 を返します。公開まで宣言を保留するときも同じです。
+GROUPS では、一部の group が適用待ちになったり、上限を超えた group を除いたりしても、
+commit を受け付ければ 0 を返します。その場合は出力状態で失敗の理由を確認できます。
+commit を拒否したときは 1 から 3 のいずれかを返します。所有権や quota による拒否は 2 です。
+ADVERTISE または COMPOSITION の宣言を
 受け付け、転送の書き込み、経路の広告、withdraw のいずれかが残るときは 4 を返します
 ([ADVERTISE の宣言を受け付ける単位](#advertise-の宣言を受け付ける単位))。4 を知らない
 SDK はこれを失敗と見なして宣言し直しますが、同じ宣言を適用し直しても wire は変わりません。
@@ -1117,6 +1271,12 @@ worker が起きます。BGP で失敗した key は、最初は 1 秒以上待�
 経路の数によらず plugin ごとに 1 つとして stats の `pending_declarations` に数えます。
 1 つの経路の withdraw や広告が失敗しても、残りの経路の照合は止まりません。
 
+複数の VRF が wire 上の同じ key を使う場合、host は 1 経路だけを選びます。選ばれなかった経路と、
+VRF の prefix 数の上限を下げたために外れた経路は、宣言に残して `suppressed_routes`
+(`vinbero plugin cplane stats` の `SUPPRESSED` 列) に数えます。これらの経路だけで戻り値が
+4 になることはなく、適用待ちにも数えません。再起動時の復元も待たせません。
+binding の変更で再び広告できるようになることがあります。
+
 ### scope が縛る軸と grant 内の自由
 
 scope が縛るのはどの traffic を扱えるかで、grant の中で経路がどこへ向かうかは
@@ -1157,14 +1317,14 @@ wire にある経路を残します。どれも wire にないときは、
 降ろした経路は、宣言に残っていても戻しません。その withdraw が失敗したときは SID も
 残るので、宣言からも外しません。一部の経路を広告できなかった宣言も、受け付けた宣言として
 再導出の元にします。
-input policy を持たない plugin を登録し直したときと、input policy を持つ plugin を同じ
-入力の権限と設定で登録し直して状態を保つときは、owner が受け付け済みの経路の宣言を
-保つので、登録し直す前に unbind で降ろした経路も、bind し直した
+input policy を持たない plugin を登録し直したときと、input policy を持つ plugin を登録し直して
+host が状態を消さないとき ([動いている plugin の再登録](#動いている-plugin-の再登録)) は、新しい instance が前の instance の
+受け付けた経路の宣言を引き継ぐので、登録し直す前に unbind で降ろした経路も、bind し直した
 時点で戻ります。
-新しい instance が広告できない経路 (capability がない、scope の外にある、SID を持って
-いない、endpoint behavior を claim していない) は登録し直した時点で withdraw し、引き継ぐ
-宣言からも外します。後でそれを許す形で登録し直しても、plugin が宣言し直すまで戻しません。
-binding がないためだけに wire から降りている経路は引き継ぎます。
+capability がない、scope の外にある、SID を手放した、endpoint behavior を claim していないなどの
+理由で広告できなくなった経路は、登録し直した時点で withdraw し、宣言からも外します。後で
+scope を広げても、plugin が宣言し直すまで戻しません。binding や locator の登録、または
+まだ取得していない SID の割り当てを待つだけの経路は引き継ぎます。
 plugin の経路すべての withdraw に失敗したときは、
 instance ではなく plugin がその withdraw を負います。input policy を持たない plugin を
 登録し直したときは、新しい instance が引き継いだ経路を再導出する前にその withdraw を行う
@@ -1197,10 +1357,8 @@ replay 中も、受け付けた経路には binding の変更がすぐに反映�
 入力を失うと宣言を捨て、転送の再試行を取り消します。SID の drain が期限を迎えると、
 その SID を使う経路を withdraw します。
 
-binding の変更を各 plugin に反映している間に登録し
-直された plugin にも、同じ変更を反映します。そうした plugin に届けるため、host は plugin
-の一覧を最大 4 回たどります。変更が届く前に毎回置き換えられた plugin には、次の binding の
-変更で反映します。
+manager は binding の変更を owner ごとに記録します。引継ぎの後、まだ反映していない変更は
+新しい instance が処理します。
 
 ### headend の VRF と prefix
 
@@ -1277,9 +1435,12 @@ headend はまだ許される部分集合を desired set として apply しま�
 
 capability を削除した場合も、scope が変わらなくても host がその種類の状態を
 撤去します。権限を失った plugin は空集合の宣言もできないためです。
-local SID を撤去する前に、その SID を参照する広告を withdraw します。
-withdraw が失敗した場合は SID と割り当てを維持し、撤去の再試行に備えます。
-撤去が失敗した場合は再登録を成功扱いにせず、エラーを返します。
+host は local SID を解放する前に、その SID の広告を withdraw し、その SID 宛ての
+headend が残っていれば消します。どちらかに失敗したら、SID とその割り当てを残します。
+
+input policy を持つ plugin の再登録で headend の prune に失敗すると、host は map を読み直して
+1 回再試行します。許可された出力だけを残す処理に失敗したときは、owner の出力をすべて撤去します。
+撤去に成功すれば登録を続けられますが、許可された出力も replay で書き直すまで使えません。
 
 headend は BPF map の owner 記録から、local SID は live 集合から列挙します。
 store 有効時は SID inventory が guest より先に live 集合へ復元されるため、
@@ -1295,8 +1456,8 @@ restore を拒否し、状態を pinned のまま残して plugin を unrestored
 起動を upgrade の前提とします。behavior claim は version に関係なく予約するので、
 その codepoint の経路は built-in に渡らず withhold されます。
 
-prune に失敗したら登録も失敗させます。成功を返すと、実際には効いていない認可
-境界が効いていると言うことになるためです。このとき store と claim と registry が
+全件撤去に切り替えた場合も含め、撤去に失敗したら登録も失敗させます。新しい権限では
+許可されない出力が残ったまま、成功を返すのを防ぐためです。このとき store と claim と registry が
 食い違わないよう、1 つの結末に揃えます。新しい登録を persist するので、再起動時の
 restore が prune を再試行し、広い scope へ戻りません。behavior claim は新しい集合の
 まま残します。plugin は死んでも書いた状態は map に残るので、その codepoint の
@@ -1340,12 +1501,10 @@ entry と古い VRF の grant と、それを指す経路を持ったまま drai
 10 分たったときは、まだそれを指す経路を先に withdraw します。locator か argument の長さを変える
 再宣言も同じように handover にします。動いている address の entry の VRF は変わらないので、古い VRF の
 経路の withdraw を相手がまだ処理していない間に届く、古い VRF 宛ての packet は、古い VRF へ
-decap されます。store が有効なら、input policy を持つ plugin の置き換えも scope の中の local
-SID を残すので、input policy があっても handover になります。ただし、置き換えは先に plugin の
-経路を withdraw し、置き換えた後の instance が期限 (5 秒か T_stale の長いほう) までに
-宣言し直さない SID は消します。
-input の fault、終わっていない input の cleanup、置き換えられる instance が処理し残した input、
-前の失敗から残っている flush のどれかがあるときだけ、置き換えは store が無効なときと同じく SID も消します。drain 中の SID は、
+decap されます。input policy を持つ動いている plugin を登録し直したときも、scope の中の local
+SID と、それを指す経路を残すので、同じく handover になります。新しい instance が期限
+(5 秒か T_stale の長いほう) までに宣言しない SID は消します。host が前の instance のものを何も残さないときは、登録の時点で
+どの SID も消します ([動いている plugin の再登録](#動いている-plugin-の再登録))。drain 中の SID は、
 その locator、slot、VRF を scope が許可しなくなるとすぐに消えます。そのため SID を移すときは、
 先に scope に新しい VRF か locator を加え、drain が終わってから (変えてから長くて 10 分後)
 古いものを外します。VRF か locator を 2 つ許可する scope からは、それらの既定値が決まらないので、
@@ -1356,7 +1515,10 @@ store が無効なときは、再起動をまたいで drain を保つものが�
 VRF の経路の withdraw を相手がまだ処理していない間に届く、古い VRF 宛ての packet を、新しい
 VRF へ decap してしまうからです。別の VRF へ移すときは、新しい名前で SID を宣言し (新しい
 address になります)、経路が移ってから古い名前を外します。拒否した宣言は、plugin の経路の
-withdraw よりも前に断るので、plugin が広告している経路もそのままです。
+withdraw よりも前に断るので、plugin が広告している経路もそのままです。input policy を持つ
+plugin を登録し直したときに host が残した SID は、拒否の対象ではありません。新しい instance が
+それを別の decap VRF で最初に宣言したとき、host はそれを指す経路を withdraw し、その SID を消して、
+別の address を割り当てます。
 
 この handover と拒否は、同じ名前で持っている SID だけが対象です。SID を外すと (scope の縮小、
 unregister、宣言から名前を外す)、その address は locator に返ります。locator の割り当ての
@@ -1364,11 +1526,10 @@ unregister、宣言から名前を外す)、その address は locator に返り
 auto の範囲を一周したときと、daemon の再起動の後 (位置は範囲の先頭から始まります) には、
 外した address が別の VRF の SID になり、withdraw をまだ処理していない相手の packet がそこへ
 decap されることがあります。これは既知の制約です。store が有効なら、handover で SID を移せば
-避けられます。store が無効なときは、input policy を持たず、SID に別の名前を付けられる plugin
-なら避けられます。scope に新しい VRF を加えてから新しい名前で宣言し、経路が移ってから古い
-名前と古い VRF を外します。store が無効なとき、input policy を持つ plugin は scope を変えると
-状態をいったん全部消すので、この順序を取れません。例の plugin (`cplane-custom-behavior`) も、
-SID の名前が `self` 1 つに決まっているので取れません。
+避けられます。store が無効なときは、SID に別の名前を付けられる plugin なら避けられます。scope に
+新しい VRF を加えてから新しい名前で宣言し、経路が移ってから古い名前と古い VRF を外します。
+例の plugin (`cplane-custom-behavior`) は、SID の名前が `self` 1 つに決まっているので、この順序を
+取れません。
 
 grant の書き込みと VRF 削除は 1 本の leaf lock を共有します。plugin の local SID
 install は VRF 名を ifindex へ解決してから grant を書くまでこの lock を持ち、VrfDelete
@@ -1488,6 +1649,12 @@ grants は plugin への情報であって、権限ではありません。host 
 grants を誤読しても宣言が拒否されるだけで、書ける範囲は広がりません。
 設定の値が grants と食い違うことを `configure` で検出して失敗させるのは plugin の
 判断で、こうすると operator は登録時点で誤りに気付けます。
+WASM の guest の `configure` が 0 以外を返すと、登録は `INVALID_ARGUMENT` で拒否され、
+error には guest が `configure` の中で最後に出した warning か error の log の行が
+有効な UTF-8 の 512 byte 以内で入ります (Go SDK は `Configure` が返した error を log に出します)。
+log の rate limit でその行が log に出なかったときも同じで、制御文字、書式文字、行と段落の区切り文字は空白に変わります。
+trap したか時間切れになった `configure` は `INTERNAL` で、その error にも同じ行が入ります。
+native の controller の error はそのまま入ります。
 
 `grants` を import しない guest はこの関数と無関係に動きます。Go SDK の
 `guest.Grants()` を呼ばない guest には import 自体が入りません。import した
@@ -1584,12 +1751,12 @@ service SID として自分の owner で install します。plugin が同じ pr
   扱われます。claim を持つ path が VRF から締め出していた同じ prefix の別の path は、
   path の変化を待たず、解放の時点で built-in に渡します。unregister、forget、behavior を
   外す upgrade (登録が引き継いだ後) のどれでも同じです。claim はこの受け渡しより先に
-  外れます。upgrade では subscribe の時点、unregister では直前です。その間に変化した、
-  解放した codepoint を持つ path は、解放後に再評価された経路と同じくその時点で
-  built-in に配られ、解放の時点でも配られたままにします。
-  flush が先なので、claim が防いでいた owner 衝突 -- plugin の
+  外れます。upgrade では subscribe の時点、unregister では直前です。解放した codepoint を
+  持つ path が、その間に自身か同じ prefix の別 path の変化で再評価されると、解放後に
+  再評価された経路と同じくその時点で built-in に配られ、解放の時点でも配られたままにします。
+  unregister では flush が先なので、claim が防いでいた owner 衝突 -- plugin の
   書き込みと built-in の install が同じ prefix を奪い合い、誤った意味の entry が
-  traffic を運び続けること -- は起きません。ただし flush が保証するのは衝突が
+  traffic を運び続けること -- は起きません。upgrade は owner の状態を先に flush しません。ただし flush が保証するのは衝突が
   無いことまでです。built-in は自身の ECMP / steering / encap 規則で適用し、plugin が
   headend で宣言していたかもしれない mode や segment list や source は再現され
   ません。unregister 後の churn で入る entry は旧 plugin のものと転送の形が違い
@@ -1919,8 +2086,11 @@ built-in に届きません。
 
 - 同名での再登録は in-place upgrade です。
   新しい instance は同じ owner tag で始め、保持できる既存状態に対して宣言を収束させます。
-  権限の縮小では対象外の状態を撤去し、context 登録では入力権限、制限、設定と旧 instance の健全性によって保持の可否を決めます。
-  詳細は後述の context 入力の引継ぎ条件に従い、同名であることだけでは転送状態の保持や切替中の無損失を保証しません。
+  権限を狭めると、対象外の状態を撤去します。input policy を持つ plugin で、登録内容が変わらず
+  group とその source を引き継ぐ場合、出力に期限はありません。それ以外では、引き継げる出力を
+  新しい宣言が適用されるまで残します。上限は 5 秒と T_stale の長いほうです。入力障害から
+  回復していない場合は、replay の前にすべての出力を撤去します。
+  条件と、何がいつ消えるかは、[動いている plugin の再登録](#動いている-plugin-の再登録) に述べます。
 - 同名の WASM を byte 単位で同じ module と入力 policy、family、behavior、capability、scope、制限で再登録すると、コンパイル結果を再利用します。
   設定だけの変更でも再利用しますが、guest instance、memory、host ops は毎回作り直し、admission、ABI、configure の検査も実行します。
   cache は現在の module を使う世代間だけで共有し、別 module、native への切替、unregister では過去の module を保持しません。
@@ -1995,11 +2165,9 @@ built-in に届きません。
   も同じで、交代中の宣言は保留し、instantiate が失敗したら適用しません。
   これが無いと、起動に失敗した instance の空宣言が前の instance の state を
   prune したまま残ります。
-- 宣言には commit 順の番号を振り、同じ kind でより新しい宣言を commit したら
-  古い方は適用しません。新しい宣言の適用が失敗しても同じで、再試行を待って
-  いた古い宣言は捨てます。宣言は集合そのものの宣言なので、retry や staged の
-  drain で古い集合が新しい集合を上書きするのを防ぎます。新しい宣言が失敗した
-  ことは plugin に返すので、plugin が宣言し直します。
+- 集合全体を宣言する場合、同じ kind の新しい commit が届いたら、適用に失敗しても
+  再試行を待っていた古い宣言を捨てます。GROUPS では group の key ごとに保留中の宣言を
+  置き換えます。他の key の宣言は、適用または撤去するまで残します。
 - publication は worker が end of replay と保留した live event を処理し終えた
   後の host 側 barrier で行います。EOR の成功だけでは公開しません。
   snapshot 対応の source では登録時の replay の有無によらず manager 自身の
@@ -2012,10 +2180,9 @@ built-in に届きません。
   最初に適用される宣言は queue にたまたま入っていた event ではなく network
   全体を述べたものになります。desired set を宣言する plugin にとって、この
   違いは収束するか自分の持ち物を全部 prune するかの違いです。
-- publication 前に同じ kind を何度 commit しても、保持するのは最新の集合
-  だけです。open transaction と各集合の entry 数と byte 数の制限に加えて、
-  staged の保持数も kind 数に制限されます。instance が替わると以前の pending
-  宣言も破棄し、replay 前に旧 instance の宣言を retry することはありません。
+- 公開前に保留する集合は kind ごとに最大 1 つです。GROUPS では key ごとに最新の宣言を
+  残します。open transaction の数、entry 数、byte 数の上限も適用します。期限付きで出力を
+  引き継ぐ場合は、前の instance で保留した宣言も期限まで replay をまたいで保持できます。
 - local SID の変更・削除は、参照する広告の withdraw が成功してから行います。
   通常の commit、publication、retry、認可の縮小で同じ処理を使います。
   withdraw の失敗時は SID を維持します。変更後に広告するかどうかは plugin が
@@ -2106,14 +2273,13 @@ section は spec 上 instantiate 中に実行されるので、これも guest �
 | register (新規) | 取得。instantiate 前の失敗では巻き戻す | 成立後に persist | 追加 | 宣言に従って作る |
 | restore 成功 | 起動時の予約のまま | 保持 | 追加 | local SID は inventory から予約し、再宣言で同じ address の entry を引き継ぐか作り直す。広告も宣言で作り直す |
 | restore 失敗 | 保持 (withhold 継続) | 保持 | publish 前の失敗は載せず unrestored に記録。publish 後の persist 失敗は動いたまま unrestored にも載る (下記) | prune 前の失敗は触らない。prune まで進んだ失敗は削除できた分だけ減る。slot と locator の予約は manifest の scope と SID inventory から残る |
-| upgrade (同名再登録) | 新しい集合に置換。外した codepoint は旧 state の reconcile より先に返る | 更新 | instance を入れ替え (owner tag は同一) | input API の健全な状態は同じ入力権限・制限と byte 単位で同じ設定の場合だけ保持し、新 module の宣言が差分を吸収。設定変更は replay 前に旧状態を撤去 |
+| upgrade (同名再登録) | 新しい集合に置換。外した codepoint は旧 state の reconcile より先に返る | 更新 | instance を入れ替え (owner tag は同一) | input policy を持つ場合、旧 instance が入力を障害なく処理していれば、新しい登録が許す状態を保持し、新 instance の宣言が差分を吸収。変更があれば、宣言に無い分は 5 秒か T_stale の長いほうまでに撤去 |
 | unregister | flush 成功後に解放 | flush 成功後に削除する。削除の失敗は error として再試行できる | 削除。flush か store 削除の失敗時は dead または unrestored として残す | guest が起動しなくても owner の状態を削除し広告を withdraw |
 | forget (未走行かつ local SID と転送状態の inventory 無し) | store の削除後に解放 | 削除 | unrestored から削除 | 触らない。slot と locator の予約は返る |
 
-input API を使う同名置換では、opaque な設定 bytes の変更も旧 forwarding set を保持しない条件です。
-host は `observe_only` 等の plugin 固有設定を解釈しません。
-これにより、書込みから観測専用への設定変更では observer に空の desired set や書込み権限を要求せずに旧状態を撤去します。
-同じ設定・入力権限・制限を使う健全な native/WASM 間の置換は保持対象です。
+input API を使う同名置換では、host は設定を bytes として比べ、`observe_only` 等の plugin 固有設定を解釈しません。
+設定の bytes が変わったときに前の出力を残すのは、長くて 5 秒か T_stale の長いほうまでなので、書込みから観測専用への設定変更では、observer に空の desired set や書込み権限を要求せずに前の出力を撤去します。
+設定の bytes、入力権限、制限が同じなら、native と WASM の間の置換でも、新しい instance がこの上限なしに出力を引き継ぎます。
 module の変更だけで同じ設定の意味が変わる場合まで、観測専用への遷移を判定する保証はありません。
 
 部分失敗はそれぞれ次の形で残ります。

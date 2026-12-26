@@ -66,6 +66,8 @@ func ownerHandoff(t *testing.T, pending bool) (*PluginOps, *serviceFake) {
 	p.retire()
 	succ := compositionOpsWithRoutes(t, f, set)
 	succ.applyMu = p.applyMu
+	succ.groups.sources = newSourceTracker(succ.policy, succ.logger)
+	succ.services, succ.headend = p.services, p.headend
 	f.failOn = ""
 	m := &Manager{logger: zap.NewNop(), ownerFlushes: map[string]uint64{}}
 	if err := m.takeOverOwnerState(t.Context(), Registration{Name: "p"}, &plugin{name: "p", ops: succ}, &plugin{name: "p", ops: p}, true); err != nil {

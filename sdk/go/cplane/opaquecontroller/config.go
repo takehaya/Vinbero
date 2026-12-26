@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
+	"github.com/takehaya/vinbero/sdk/go/cplane/jsonconfig"
 )
 
 const (
@@ -107,6 +108,9 @@ type Config struct {
 	Sessions        []SessionDeclaration `json:"sessions,omitempty"`
 
 	receive []netip.Prefix
+	// unknown names the configuration keys encoding/json ignored.
+	unknown []string
+	invalid []string // malformed prefixes excluded from both sets
 	// clipped says, per configured receive prefix the granted headend
 	// prefixes do not wholly hold, what was kept of it.
 	clipped []string
@@ -114,18 +118,75 @@ type Config struct {
 
 func parseConfig(data []byte, g cplane.Grants) (Config, error) {
 	var cfg Config
+	// Under an input policy the host passes a protobuf input envelope
+	// (first byte 0x08, the tag of its version field), which no JSON text
+	// starts with.
+	if len(data) > 0 && data[0] == 0x08 {
+		return cfg, fmt.Errorf("opaquecontroller: this controller does not support input policies: register it without --input-policy")
+	}
 	if len(data) > 0 {
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return cfg, fmt.Errorf("opaquecontroller: parse config: %w", err)
 		}
+		cfg.unknown = jsonconfig.UnknownKeys(data, &cfg)
 	}
 	if err := applyConfigDefaults(&cfg, g); err != nil {
 		return cfg, err
 	}
-	if err := parseConfigPrefixes(&cfg, g); err != nil {
-		return cfg, err
-	}
+	parseConfigPrefixes(&cfg, g)
 	return cfg, nil
+}
+
+// sessionArgBits is the width of the session argument the NLRI carries,
+// which a receiver writes into the advertised SID (WithSIDArgument).
+const sessionArgBits = 32
+
+// checkReceive checks what goes into every headend entry. The host takes
+// only an IPv6 node address as its source (empty lends the daemon's encap
+// source), and only the global VRF or a granted one; a registration that
+// names no VRFs grants none, so every other VRF is refused.
+func checkReceive(cfg Config, g cplane.Grants) error {
+	if cfg.HeadendSrcAddr != "" {
+		src, err := netip.ParseAddr(cfg.HeadendSrcAddr)
+		if err != nil || !src.Is6() || src.Is4In6() || src.Zone() != "" || !src.IsGlobalUnicast() {
+			return fmt.Errorf("opaquecontroller: headend_src_addr %q must be a global unicast IPv6 address", cfg.HeadendSrcAddr)
+		}
+	}
+	if cfg.ReceiveVRF == "" || cfg.ReceiveVRF == "global" {
+		return nil
+	}
+	if len(g.VRFs) == 0 {
+		return fmt.Errorf("opaquecontroller: receive_vrf %s is set, but the registration grants no VRFs", cfg.ReceiveVRF)
+	}
+	if !slices.Contains(g.VRFs, cfg.ReceiveVRF) {
+		return fmt.Errorf("opaquecontroller: receive_vrf %s is outside the registration's VRFs (%s)", cfg.ReceiveVRF, strings.Join(g.VRFs, ", "))
+	}
+	return nil
+}
+
+// Only the host knows how many bytes the family uses as its route key.
+func checkAdvertise(cfg Config, g cplane.Grants, log func(cplane.LogLevel, string)) error {
+	if cfg.NextHop == "" {
+		return fmt.Errorf("opaquecontroller: next_hop is required to advertise sessions")
+	}
+	if _, err := netip.ParseAddr(cfg.NextHop); err != nil {
+		return fmt.Errorf("opaquecontroller: next_hop %q is not an IP address", cfg.NextHop)
+	}
+	if cfg.Behavior != 0 && !slices.Contains(g.Behaviors, cfg.Behavior) {
+		return fmt.Errorf("opaquecontroller: behavior 0x%04X is advertised but not claimed by the registration, "+
+			"and the host advertises only a claimed behavior: register with --behavior 0x%04X", cfg.Behavior, cfg.Behavior)
+	}
+	if cfg.ArgumentLen > 0 && cfg.ArgumentLen < sessionArgBits {
+		log(cplane.LogWarn, fmt.Sprintf("opaquecontroller: argument_len %d is too short for the bundled receiver, which writes %d bits into the SID", cfg.ArgumentLen, sessionArgBits))
+	}
+	counts := make(map[netip.Prefix]int, len(cfg.Sessions))
+	for _, s := range cfg.Sessions {
+		counts[s.prefix]++
+		if counts[s.prefix] == 2 {
+			log(cplane.LogWarn, fmt.Sprintf("opaquecontroller: sessions for %s are one route if the family key ends at the prefix", s.prefix))
+		}
+	}
+	return nil
 }
 
 func applyConfigDefaults(cfg *Config, g cplane.Grants) error {
@@ -156,26 +217,31 @@ func applyConfigDefaults(cfg *Config, g cplane.Grants) error {
 	return nil
 }
 
-func parseConfigPrefixes(cfg *Config, g cplane.Grants) error {
-	for i := range cfg.Sessions {
-		p, err := netip.ParsePrefix(cfg.Sessions[i].Prefix)
+func parseConfigPrefixes(cfg *Config, g cplane.Grants) {
+	keptSessions := cfg.Sessions[:0]
+	for _, session := range cfg.Sessions {
+		p, err := netip.ParsePrefix(session.Prefix)
 		if err != nil || !p.Addr().Is4() {
-			return fmt.Errorf("opaquecontroller: session prefix %q: invalid IPv4 CIDR", cfg.Sessions[i].Prefix)
+			cfg.invalid = append(cfg.invalid, fmt.Sprintf("opaquecontroller: session prefix %.80q: invalid IPv4 CIDR", session.Prefix))
+			continue
 		}
-		cfg.Sessions[i].prefix = p.Masked()
+		session.prefix = p.Masked()
+		keptSessions = append(keptSessions, session)
 	}
+	cfg.Sessions = keptSessions
 	if len(cfg.ReceivePrefixes) == 0 {
 		for _, p := range g.HeadendPrefixes {
 			if p.Addr().Is4() {
 				cfg.receive = append(cfg.receive, p.Masked())
 			}
 		}
-		return nil
+		return
 	}
 	for _, raw := range cfg.ReceivePrefixes {
 		p, err := netip.ParsePrefix(raw)
 		if err != nil || !p.Addr().Is4() {
-			return fmt.Errorf("opaquecontroller: receive prefix %q: invalid IPv4 CIDR", raw)
+			cfg.invalid = append(cfg.invalid, fmt.Sprintf("opaquecontroller: receive prefix %.80q: invalid IPv4 CIDR", raw))
+			continue
 		}
 		kept, whole := clipToScope(p.Masked(), g.HeadendPrefixes)
 		cfg.receive = append(cfg.receive, kept...)
@@ -183,7 +249,6 @@ func parseConfigPrefixes(cfg *Config, g cplane.Grants) error {
 			cfg.clipped = append(cfg.clipped, describeClip(p.Masked(), kept))
 		}
 	}
-	return nil
 }
 
 // maxLogged bounds how many items one warning names. The host refuses a log
@@ -231,6 +296,16 @@ func (c Config) allowsReceive(p netip.Prefix) bool {
 		}
 	}
 	return false
+}
+
+// allocates reports whether the configuration declares a local SID for its
+// sessions, and advertises whether it advertises the sessions with it.
+func (c Config) allocates(g cplane.Grants) bool {
+	return len(c.Sessions) > 0 && c.Locator != "" && c.EndpointSlot != 0 && hasCap(g, cplane.CapabilityLocalSID)
+}
+
+func (c Config) advertises(g cplane.Grants) bool {
+	return c.allocates(g) && hasCap(g, cplane.CapabilityAdvertise)
 }
 
 func hasCap(g cplane.Grants, want string) bool {

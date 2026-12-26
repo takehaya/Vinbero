@@ -230,6 +230,7 @@ func (s *PluginServer) CplanePluginStats(
 			MaxLocalSids:        uint32(st.Quotas.MaxLocalSIDs),
 			Since:               timestamppb.New(st.Since),
 			PendingDeclarations: uint32(st.PendingDeclarations),
+			SuppressedRoutes:    uint32(st.SuppressedRoutes),
 			MemoryPages:         st.MemoryPages,
 			MemoryPeakPages:     st.MemoryPeakPages,
 			MemoryMaxPages:      st.MemoryMaxPages,

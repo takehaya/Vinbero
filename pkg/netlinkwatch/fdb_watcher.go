@@ -70,6 +70,7 @@ type fdbMapOps interface {
 	DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(bpf.FdbKey) bool) ([]bpf.FdbKey, error)
 	RecountLearnedFdb() ([]uint16, error)
 	FdbLearnFull(bdID uint16) bool
+	FdbMapUsage() (entries, capacity int, refusalSeq uint64)
 }
 
 // FdbEventSource yields the local MACs the XDP learner installs in
@@ -124,6 +125,12 @@ type FDBWatcher struct {
 	// claimer lets a local MAC take the place of a route's entry. Nil:
 	// a route's entry always stays. Guarded by mu.
 	claimer LocalMACClaimer
+	// fdbFullMu guards fdbFull, whether the last look at fdb_map found it
+	// full, so that filling and room coming back are each logged once
+	// rather than per MAC or per ageing pass.
+	fdbFullMu     sync.Mutex
+	fdbFull       bool
+	fdbRefusalSeq uint64
 }
 
 // NewFDBWatcher creates a new FDB watcher
@@ -779,6 +786,7 @@ func (w *FDBWatcher) ageLocal(maxAgeNs uint64) {
 		w.logger.Warn("FDB aging error", zap.Error(err))
 		return
 	}
+	w.noteFdbMapUsage()
 	w.withdrawAged(aged)
 }
 
@@ -796,7 +804,44 @@ func (w *FDBWatcher) ageAndWithdraw(maxAgeNs uint64) {
 		w.logger.Warn("FDB aging error", zap.Error(err))
 		return
 	}
+	w.noteFdbMapUsage()
 	w.withdrawAged(aged)
+}
+
+// Read the latest observation inside the logging lock. An ageing pass
+// returning late must not announce room after a newer refused insert.
+func (w *FDBWatcher) noteFdbMapUsage() {
+	w.fdbFullMu.Lock()
+	defer w.fdbFullMu.Unlock()
+	entries, capacity, seq := w.mapOps.FdbMapUsage()
+	if capacity <= 0 {
+		return
+	}
+	if seq != w.fdbRefusalSeq {
+		w.fdbRefusalSeq = seq
+		w.logFdbUsageLocked(-1, capacity)
+	}
+	if entries >= 0 {
+		w.logFdbUsageLocked(entries, capacity)
+	}
+}
+
+func (w *FDBWatcher) logFdbUsageLocked(entries, capacity int) {
+	full := entries < 0 || entries >= capacity
+	if full == w.fdbFull {
+		return
+	}
+	w.fdbFull = full
+	fields := []zap.Field{zap.Int("capacity", capacity)}
+	if entries >= 0 {
+		fields = append(fields, zap.Int("entries", entries))
+	}
+	if full {
+		w.logger.Warn("FDB map is full: new MACs cannot be learned or advertised. To make room, free unused entries. "+
+			"Increasing settings.entries.fdb.capacity on pinned maps requires a planned rebuild and state restoration (see "+bpf.PinRebuildGuide+")", fields...)
+		return
+	}
+	w.logger.Info("FDB map has room again", fields...)
 }
 
 // withdrawAged reports each aged MAC to the sinks as removed. A remote entry
@@ -997,6 +1042,9 @@ func linkHardwareAddr(ifindex int) (net.HardwareAddr, error) {
 func (w *FDBWatcher) syncAndNotify(sinks []MACSink, bdID uint16, mac net.HardwareAddr, linkIndex int, claim bool) {
 	local, err := w.learnLocal(bdID, mac, uint32(linkIndex), claim)
 	if err != nil {
+		if errors.Is(err, unix.E2BIG) {
+			w.noteFdbMapUsage()
+		}
 		w.logger.Debug("Failed to sync FDB entry to BPF map",
 			zap.String("mac", mac.String()), zap.Uint16("bd_id", bdID), zap.Error(err))
 		return

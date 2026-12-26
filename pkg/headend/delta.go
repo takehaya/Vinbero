@@ -342,3 +342,35 @@ func (d *deltaApply) writeFamily(af Family, res *Result) error {
 	}
 	return nil
 }
+
+// Gone reports which of ids the owner no longer holds in family af: no
+// entry, or another owner's. It is for a caller whose ApplyDelta failed
+// after the maps began to change, to learn which of the removals it asked
+// for took effect without reading the owner's whole set. It costs one
+// owner lookup per key.
+func (r *Reconciler) Gone(owner bpf.OwnerTag, af Family, ids []ID) (map[ID]bool, error) {
+	if owner == "" {
+		return nil, bpf.ErrEmptyOwner
+	}
+	if af != AFv4 && af != AFv6 {
+		return nil, fmt.Errorf("invalid headend family %d", af)
+	}
+	unlock := r.lockOwner(owner)
+	defer unlock()
+	gone := make(map[ID]bool, len(ids))
+	for _, id := range ids {
+		prefix, err := canonicalPrefix(af, id.Prefix)
+		if err != nil {
+			return nil, err
+		}
+		key := ID{VRF: id.VRF, Prefix: prefix}
+		holder, found, err := getOwner(r.maps, af, key)
+		if err != nil {
+			return nil, fmt.Errorf("read %s owner of %q: %w", af, key, err)
+		}
+		if !found || holder != owner {
+			gone[id] = true
+		}
+	}
+	return gone, nil
+}

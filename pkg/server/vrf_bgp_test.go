@@ -488,9 +488,43 @@ func TestVrfBgpUnbind_DrivesMupSrcReconcile(t *testing.T) {
 	})); err != nil {
 		t.Fatalf("VrfBgpUnbind: %v", err)
 	}
-	// Only the prefix-carrying binding's RD reconciles.
-	if want := []string{"65001:1"}; !slices.Equal(hook.rds, want) {
+	// Each binding's RD reconciles: the one without a prefix may have been
+	// a second binding of an RD that has one.
+	if want := []string{"65001:9", "65001:1"}; !slices.Equal(hook.rds, want) {
 		t.Errorf("unbind rds = %v, want %v", hook.rds, want)
+	}
+}
+
+// A second binding of an RD, without a prefix, turns the embed of the RD's
+// downlinks off (BindingByRD is ambiguous), and its removal or RD change
+// turns it on again: each reconciles the RD.
+func TestVrfBgpBind_DuplicateRDDrivesMupSrcReconcile(t *testing.T) {
+	hook := &fakeMupSrc{}
+	s := NewVrfBgpServer(vrfbgp.NewManager(), nil, nil, hook, nil)
+	bind := func(b *v1.VrfBgpBinding) {
+		t.Helper()
+		resp, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{Bindings: []*v1.VrfBgpBinding{b}}))
+		if err != nil || len(resp.Msg.Errors) != 0 {
+			t.Fatalf("VrfBgpBind: %v %v", err, resp.Msg.GetErrors())
+		}
+	}
+	bind(&v1.VrfBgpBinding{VrfName: "mup1", Rd: "65001:1", MupGtp4SourcePrefix: "fd00:d::/64"})
+	hook.rds = nil
+	bind(&v1.VrfBgpBinding{VrfName: "dup", Rd: "65001:1"})
+	if want := []string{"65001:1"}; !slices.Equal(hook.rds, want) {
+		t.Fatalf("after the second binding of the RD rds = %v, want %v", hook.rds, want)
+	}
+	bind(&v1.VrfBgpBinding{VrfName: "dup", Rd: "65001:3"})
+	if want := []string{"65001:1", "65001:3", "65001:1"}; !slices.Equal(hook.rds, want) {
+		t.Fatalf("after the second binding moved to another RD rds = %v, want %v", hook.rds, want)
+	}
+	bind(&v1.VrfBgpBinding{VrfName: "dup", Rd: "65001:1"})
+	hook.rds = nil
+	if _, err := s.VrfBgpUnbind(context.Background(), connect.NewRequest(&v1.VrfBgpUnbindRequest{VrfNames: []string{"dup"}})); err != nil {
+		t.Fatalf("VrfBgpUnbind: %v", err)
+	}
+	if want := []string{"65001:1"}; !slices.Equal(hook.rds, want) {
+		t.Fatalf("after the second binding went rds = %v, want %v", hook.rds, want)
 	}
 }
 

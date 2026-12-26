@@ -51,8 +51,8 @@ func TestProberWiring_VPNGroupRegistersNextHops(t *testing.T) {
 		t.Errorf("probe destinations = %v / %v", targets[0].Dst, targets[1].Dst)
 	}
 	for _, tg := range targets {
-		if len(tg.Segments) != 0 {
-			t.Errorf("single-segment member carries transport segments: %v", tg.Segments)
+		if len(tg.Transport()) != 0 {
+			t.Errorf("single-segment member carries transport segments: %v", tg.Transport())
 		}
 	}
 
@@ -126,8 +126,8 @@ func TestProberWiring_SteeredMemberEmbedsPolicyTransport(t *testing.T) {
 	// program prepends -- minus the transport's own terminal segment: that
 	// one lands on the endpoint, whose End would refuse to forward to its
 	// own loopback (the probe's next hop), permanently failing the path.
-	if !slices.Equal(targets[0].Segments, transport[:1]) {
-		t.Errorf("probe segments = %v, want the non-terminal transport %v", targets[0].Segments, transport[:1])
+	if !slices.Equal(targets[0].Transport(), transport[:1]) {
+		t.Errorf("probe segments = %v, want the non-terminal transport %v", targets[0].Transport(), transport[:1])
 	}
 	if targets[0].Dst != endpoint {
 		t.Errorf("probe dst = %v, want the PE %v", targets[0].Dst, endpoint)
@@ -146,12 +146,12 @@ func TestProberWiring_PolicyTransportChangeReprobes(t *testing.T) {
 	// to the PE.
 	a.Apply(coloredVPNEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::2", 100))
 	trigger := fh.v4created["10.0.0.0/24"]
-	if got := fp.registered[trigger.GroupId]; len(got) != 1 || len(got[0].Segments) != 0 {
+	if got := fp.registered[trigger.GroupId]; len(got) != 1 || len(got[0].Transport()) != 0 {
 		t.Fatalf("pre-policy registration = %+v, want one bare target", got)
 	}
 
-	// The policy arriving over BGP must re-register the group's targets with
-	// the non-terminal transport embedded, without any route event.
+	// A plain policy learned over BGP updates the registered targets
+	// without a route event.
 	transport := []netip.Addr{netip.MustParseAddr("fd00:ee::1"), netip.MustParseAddr("fd00:ee::2")}
 	a.Apply(bgp.RouteEvent{SRPolicy: &bgp.SRPolicy{
 		Color: 100, Endpoint: endpoint,
@@ -160,7 +160,7 @@ func TestProberWiring_PolicyTransportChangeReprobes(t *testing.T) {
 			Preference: bgp.SRPolicyDefaultPreference, SegmentList: transport,
 		}},
 	}})
-	if got := fp.registered[trigger.GroupId]; len(got) != 1 || !slices.Equal(got[0].Segments, transport[:1]) {
+	if got := fp.registered[trigger.GroupId]; len(got) != 1 || !slices.Equal(got[0].Transport(), transport[:1]) {
 		t.Fatalf("post-policy registration = %+v, want transport %v", got, transport[:1])
 	}
 
@@ -168,7 +168,7 @@ func TestProberWiring_PolicyTransportChangeReprobes(t *testing.T) {
 	// entry point) must reprobe too.
 	better := []netip.Addr{netip.MustParseAddr("fd00:ee::9"), netip.MustParseAddr("fd00:ee::a")}
 	a.ApplyLocalSRPolicy(LocalSRPolicy(100, endpoint, better, 300), false)
-	if got := fp.registered[trigger.GroupId]; len(got) != 1 || !slices.Equal(got[0].Segments, better[:1]) {
+	if got := fp.registered[trigger.GroupId]; len(got) != 1 || !slices.Equal(got[0].Transport(), better[:1]) {
 		t.Fatalf("post-replace registration = %+v, want transport %v", got, better[:1])
 	}
 
@@ -179,7 +179,7 @@ func TestProberWiring_PolicyTransportChangeReprobes(t *testing.T) {
 		Color: 100, Endpoint: endpoint,
 		Candidates: []bgp.CandidatePath{{Origin: bgp.OriginBGP, Distinguisher: 1}},
 	}})
-	if got := fp.registered[trigger.GroupId]; len(got) != 1 || len(got[0].Segments) != 0 {
+	if got := fp.registered[trigger.GroupId]; len(got) != 1 || len(got[0].Transport()) != 0 {
 		t.Fatalf("post-withdraw registration = %+v, want one bare target", got)
 	}
 }
@@ -234,8 +234,8 @@ func TestProberWiring_ReprobeSkipsGroupWhoseWriteFailed(t *testing.T) {
 }
 
 // A group written with the members it should hold, whose trigger write then
-// failed, is probed over that layout. A policy transport change re-registers
-// its targets instead of leaving it fail-open until the trigger is written.
+// failed, is probed over that layout. Its targets follow policy changes
+// even before the trigger is written.
 func TestProberWiring_ReprobeKeepsGroupWhoseTriggerWriteFailed(t *testing.T) {
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
@@ -269,8 +269,8 @@ func TestProberWiring_ReprobeKeepsGroupWhoseTriggerWriteFailed(t *testing.T) {
 	if !ok {
 		t.Fatal("policy change unregistered a group written with the members it should hold")
 	}
-	steered := slices.IndexFunc(got, func(tg prober.Target) bool { return len(tg.Segments) > 0 })
-	if len(got) != 2 || steered < 0 || !slices.Equal(got[steered].Segments, transport[:1]) {
+	steered := slices.IndexFunc(got, func(tg prober.Target) bool { return len(tg.Transport()) > 0 })
+	if len(got) != 2 || steered < 0 || !slices.Equal(got[steered].Transport(), transport[:1]) {
 		t.Errorf("registration after the policy change = %+v, want both members, one over %v", got, transport[:1])
 	}
 
@@ -282,8 +282,8 @@ func TestProberWiring_ReprobeKeepsGroupWhoseTriggerWriteFailed(t *testing.T) {
 	if !ok {
 		t.Fatal("policy change unregistered a group written with its new members")
 	}
-	steered = slices.IndexFunc(got, func(tg prober.Target) bool { return len(tg.Segments) > 0 })
-	if len(got) != 3 || steered < 0 || !slices.Equal(got[steered].Segments, better[:1]) {
+	steered = slices.IndexFunc(got, func(tg prober.Target) bool { return len(tg.Transport()) > 0 })
+	if len(got) != 3 || steered < 0 || !slices.Equal(got[steered].Transport(), better[:1]) {
 		t.Errorf("registration after the second policy change = %+v, want three members, one over %v", got, better[:1])
 	}
 }

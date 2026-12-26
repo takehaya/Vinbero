@@ -6,6 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -100,6 +103,7 @@ func (i *Instance) linkHost(ctx context.Context) error {
 // plugin that logs on every event can fill it without ever exceeding a
 // per-message limit.
 func (i *Instance) hostLog(_ context.Context, mod api.Module, level, ptr, length int32) {
+	i.noteConfigureReason(mod, level, ptr, length)
 	// Rejection warnings consume the same budget as accepted guest messages.
 	if !i.logAllowed() {
 		return
@@ -121,6 +125,65 @@ func (i *Instance) hostLog(_ context.Context, mod api.Module, level, ptr, length
 	}
 	i.ops.Log(level, msg)
 }
+
+// noteConfigureReason keeps the last warning or error line the guest writes
+// while configure runs. A guest that refuses its configuration says why in
+// such a line (the Go SDK logs the error Configure returned), and the
+// operator who registered it then reads the reason in the refusal rather
+// than in the daemon log. It is kept before the rate limit and the length
+// check, which decide only what reaches the log, and is cut by cutReason.
+func (i *Instance) noteConfigureReason(mod api.Module, level, ptr, length int32) {
+	if (level != logLevelWarn && level != logLevelError) || length <= 0 {
+		return
+	}
+	i.logMu.Lock()
+	defer i.logMu.Unlock()
+	if !i.configuring {
+		return
+	}
+	// A truncated warning must still fit in memory in full. Grow(0)
+	// counts pages without growing memory, even at the 4 GiB limit.
+	mem := mod.Memory()
+	pages, _ := mem.Grow(0)
+	if uint64(uint32(ptr))+uint64(length) > uint64(pages)<<16 {
+		return
+	}
+	n := min(int(length), MaxQuotedBytes)
+	raw, ok := mem.Read(uint32(ptr), uint32(n))
+	if !ok {
+		return
+	}
+	i.configureReason = cutReason(string(raw), n < int(length))
+}
+
+// cutReason makes s valid UTF-8 without control, format or line and
+// paragraph separator characters, which become spaces (a terminal moves,
+// clears or reorders text for them), and at most MaxQuotedBytes long, cut on a rune boundary
+// and ending in "..." when anything was left out. The reason reaches the
+// operator's terminal in an RPC error, not only a log that escapes it.
+func cutReason(s string, cut bool) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.In(r, unicode.Cf, unicode.Zl, unicode.Zp) {
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(s, "\uFFFD"))
+	if !cut && len(s) <= MaxQuotedBytes {
+		return s
+	}
+	end := min(MaxQuotedBytes-len("..."), len(s))
+	for end > 0 && end < len(s) && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + "..."
+}
+
+// logLevelWarn and logLevelError are the levels of the log host function
+// that name a problem (see PluginOps.Log).
+const (
+	logLevelWarn  = 2
+	logLevelError = 3
+)
 
 // maxLogMessageBytes bounds one line a plugin writes. A log line is a
 // sentence; anything longer is a payload going somewhere it should not.
@@ -146,7 +209,7 @@ func (i *Instance) logAllowed() bool {
 	if now.Sub(i.logWindow) >= logInterval {
 		if i.logDropped > 0 {
 			i.logger.Warn("dropped log lines from a plugin writing faster than the limit",
-				zap.String("plugin", i.name), zap.Int("dropped", i.logDropped))
+				zap.Int("dropped", i.logDropped))
 		}
 		i.logWindow = now
 		i.logCount = 0

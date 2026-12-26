@@ -230,18 +230,18 @@ type BpfFibGlobalMode struct {
 }
 
 type BpfHeadendEntry struct {
-	_            structs.HostLayout
-	Mode         uint8
-	NumSegments  uint8
-	PadPolicy    uint16
-	PolicyId     uint32
-	SrcAddr      [16]uint8
-	DstAddr      [16]uint8
-	Segments     [10][16]uint8
-	BdId         uint16
-	ArgsOffset   uint8
-	FloodExclude uint8
-	GroupId      uint32
+	_           structs.HostLayout
+	Mode        uint8
+	NumSegments uint8
+	PadPolicy   uint16
+	PolicyId    uint32
+	SrcAddr     [16]uint8
+	DstAddr     [16]uint8
+	Segments    [10][16]uint8
+	BdId        uint16
+	ArgsOffset  uint8
+	Flags       uint8
+	GroupId     uint32
 }
 
 type BpfHeadendL2ExtVal struct {
@@ -510,6 +510,7 @@ type BpfMapSpecs struct {
 	BumPlanRing            *ebpf.MapSpec `ebpf:"bum_plan_ring"`
 	BumSeq                 *ebpf.MapSpec `ebpf:"bum_seq"`
 	BumSlotsMap            *ebpf.MapSpec `ebpf:"bum_slots_map"`
+	BumTcSeq               *ebpf.MapSpec `ebpf:"bum_tc_seq"`
 	BumTestParamsMap       *ebpf.MapSpec `ebpf:"bum_test_params_map"`
 	BumTxMap               *ebpf.MapSpec `ebpf:"bum_tx_map"`
 	BumUplinkResync        *ebpf.MapSpec `ebpf:"bum_uplink_resync"`
@@ -542,6 +543,8 @@ type BpfMapSpecs struct {
 	IngressPolicyMap       *ebpf.MapSpec `ebpf:"ingress_policy_map"`
 	IngressVrfMap          *ebpf.MapSpec `ebpf:"ingress_vrf_map"`
 	IrbPolicyMap           *ebpf.MapSpec `ebpf:"irb_policy_map"`
+	LocalPrefixV4Map       *ebpf.MapSpec `ebpf:"local_prefix_v4_map"`
+	LocalPrefixV6Map       *ebpf.MapSpec `ebpf:"local_prefix_v6_map"`
 	MupUplinkV4Map         *ebpf.MapSpec `ebpf:"mup_uplink_v4_map"`
 	MupUplinkV4OwnerMap    *ebpf.MapSpec `ebpf:"mup_uplink_v4_owner_map"`
 	MupUplinkV6Map         *ebpf.MapSpec `ebpf:"mup_uplink_v6_map"`
@@ -616,6 +619,7 @@ type BpfMaps struct {
 	BumPlanRing            *ebpf.Map `ebpf:"bum_plan_ring"`
 	BumSeq                 *ebpf.Map `ebpf:"bum_seq"`
 	BumSlotsMap            *ebpf.Map `ebpf:"bum_slots_map"`
+	BumTcSeq               *ebpf.Map `ebpf:"bum_tc_seq"`
 	BumTestParamsMap       *ebpf.Map `ebpf:"bum_test_params_map"`
 	BumTxMap               *ebpf.Map `ebpf:"bum_tx_map"`
 	BumUplinkResync        *ebpf.Map `ebpf:"bum_uplink_resync"`
@@ -648,6 +652,8 @@ type BpfMaps struct {
 	IngressPolicyMap       *ebpf.Map `ebpf:"ingress_policy_map"`
 	IngressVrfMap          *ebpf.Map `ebpf:"ingress_vrf_map"`
 	IrbPolicyMap           *ebpf.Map `ebpf:"irb_policy_map"`
+	LocalPrefixV4Map       *ebpf.Map `ebpf:"local_prefix_v4_map"`
+	LocalPrefixV6Map       *ebpf.Map `ebpf:"local_prefix_v6_map"`
 	MupUplinkV4Map         *ebpf.Map `ebpf:"mup_uplink_v4_map"`
 	MupUplinkV4OwnerMap    *ebpf.Map `ebpf:"mup_uplink_v4_owner_map"`
 	MupUplinkV6Map         *ebpf.Map `ebpf:"mup_uplink_v6_map"`
@@ -692,6 +698,7 @@ func (m *BpfMaps) Close() error {
 		m.BumPlanRing,
 		m.BumSeq,
 		m.BumSlotsMap,
+		m.BumTcSeq,
 		m.BumTestParamsMap,
 		m.BumTxMap,
 		m.BumUplinkResync,
@@ -724,6 +731,8 @@ func (m *BpfMaps) Close() error {
 		m.IngressPolicyMap,
 		m.IngressVrfMap,
 		m.IrbPolicyMap,
+		m.LocalPrefixV4Map,
+		m.LocalPrefixV6Map,
 		m.MupUplinkV4Map,
 		m.MupUplinkV4OwnerMap,
 		m.MupUplinkV6Map,

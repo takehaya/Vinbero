@@ -105,13 +105,18 @@ Its `AuxRaw` field carries opaque endpoint bytes; the routing controller does no
 
 ## Context inputs and replacement
 
-For context-input registrations, replacing a healthy instance preserves its old
-forwarding set only while input authority, limits, and opaque configuration bytes
-remain identical. Configuration changes remove the old set before replay, including
-changes from writing to observation-only mode. Observers need not submit an empty
-set or acquire write capabilities. The host does not interpret plugin configuration;
-changing a module's meaning without changing configuration is outside this guarantee.
-Same-configuration native/WASM replacement can still preserve forwarding state.
+When a context-input registration replaces a healthy instance, the outputs that the new
+registration allows stay until the new instance has declared its own. If the configuration bytes,
+the input authority and the limits are unchanged, they stay without a time limit, also between
+native and WASM. After a change, the ones the new instance does not declare are removed within 5
+seconds, or within `stale_seconds` when that is longer. The same holds without a change if the
+replaced instance had not received every event, or if its last composition was not applied. A
+change from writing to observe-only therefore needs no empty set from the observer and no write
+capability. Declare the whole set after the replay, as after a restart, and the entries that do
+not change keep forwarding.
+The host does not interpret plugin configuration; changing a module's meaning without changing
+configuration is outside this guarantee. See
+[Registering a running plugin again](../../../docs/design/en/cplane-plugin.md#registering-a-running-plugin-again).
 
 Context registrations can opt into grouping already queued live BGP updates with
 `max_batch_events` in their input policy.
@@ -353,7 +358,8 @@ Encoding failures are explicit in `EncodingError`; the adapter rejects them rath
 An attribute failure can still carry a valid `BGPKey()`.
 When maintaining a view, remove the previous value of that key before decoding or filtering its replacement, so a rejected update cannot leave stale input.
 A missing key requires an explicit recovery policy such as rebuilding the view; the SDK does not provide a generic MUP/EVPN view yet.
-Withdrawals retain the destination key and NLRI and omit attributes.
+Withdrawals retain the destination key and omit attributes.
+Without an input policy they also retain the NLRI; with one, the host sends them without `BGPPath.NLRI` (see the [context route API](../../cplane-route-api.md)), and `gobgppath.Decode` refuses such a withdrawal as `ErrMalformed`, so match it by `BGPKey()`.
 
 `guest.InputFeatures()` returns a support bitmap; test `cplane.FeatureBGPPath` before requiring this input.
 This read-only import adds no capabilities and leaves `Configure` bytes unchanged.
