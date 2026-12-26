@@ -283,13 +283,15 @@ func TestAdvertiseSetRejectsMalformed(t *testing.T) {
 }
 
 func TestAdvertiseSetRejectsDuplicateNLRI(t *testing.T) {
-	set := NewAdvertiseSet(&fakeAdvertiser{}, NewLeases())
-	_, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{
-		vpnRoute("10.0.1.0/24", "fd00:2::1"),
-		vpnRoute("10.0.1.0/24", "fd00:2::2"),
-	}, unlimited)
-	if err == nil {
-		t.Fatal("the same NLRI declared twice was accepted")
+	ops, set, _ := advertiseOps(t, NewLeases())
+	other := declaredVPNRoute("10.7.0.0/24")
+	other.Srv6Sid = "fd00:1::2"
+	err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24"), other)
+	if err == nil || !strings.Contains(err.Error(), "declared twice in VRF") {
+		t.Fatalf("the same NLRI declared twice: err = %v, want it refused", err)
+	}
+	if got := livePrefixes(set, ownerA); len(got) != 0 {
+		t.Fatalf("a refused declaration advertised %v", got)
 	}
 }
 
