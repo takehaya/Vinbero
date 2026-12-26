@@ -234,14 +234,9 @@ func decodeSRPolicyTunnel(attrs []gobgppkt.PathAttributeInterface) (uint32, []bg
 	preference := uint32(bgp.SRPolicyDefaultPreference)
 	tlvs, ok := findSRPolicyTunnel(attrs)
 	if !ok {
-		// GoBGP refuses a Tunnel Encapsulation attribute it cannot decode,
-		// one with a segment of Type C to K among them, and drops it from
-		// the path (RFC 7606 attribute discard), so such a path arrives here
-		// without its tunnel.
 		return preference, nil, []bgp.InvalidSegmentList{{Reason: "the path carries no SR Policy tunnel: " +
 			"its Tunnel Encapsulation attribute is absent, has no SR Policy tunnel, or was discarded as " +
-			"malformed or carrying a segment of Type C to K, which the BGP decoder does not read " +
-			"(the preference shown is the default)"}}
+			"malformed (the preference shown is the default)"}}
 	}
 	var lists []bgp.WeightedSegmentList
 	var invalid []bgp.InvalidSegmentList
@@ -250,6 +245,13 @@ func decodeSRPolicyTunnel(attrs []gobgppkt.PathAttributeInterface) (uint32, []bg
 		switch v := tlv.(type) {
 		case *gobgppkt.TunnelEncapSubTLVSRPreference:
 			preference = v.Preference
+		case *gobgppkt.TunnelEncapSubTLVUnknown:
+			// GoBGP preserves a list with a Type C to K segment as one
+			// opaque sub-TLV. Count it in the original list order.
+			if v.Type == gobgppkt.ENCAP_SUBTLV_TYPE_SRSEGMENT_LIST {
+				n++
+				invalid = append(invalid, bgp.InvalidSegmentList{Index: n, Reason: "it contains an unsupported segment type"})
+			}
 		case *gobgppkt.TunnelEncapSubTLVSRSegmentList:
 			n++
 			l, reason := decodeSegmentList(v)
@@ -308,9 +310,8 @@ func decodeSegmentList(v *gobgppkt.TunnelEncapSubTLVSRSegmentList) (bgp.Weighted
 // segments too: they name a node or adjacency and may carry its SR-MPLS SID.
 // Types I to K name an IPv6 node or adjacency and may carry its
 // SRv6 SID (RFC 9831); without one, only a topology database, which Vinbero
-// does not have, could resolve them. GoBGP decodes none of Types C to K
-// today (see decodeSRPolicyTunnel), and one it ever hands over is refused by
-// the default case until this function learns to read its SID.
+// does not have, could resolve them. A list with any of Types C to K
+// arrives as an opaque sub-TLV (see decodeSRPolicyTunnel).
 func decodeSegment(seg gobgppkt.TunnelEncapSubTLVInterface) (netip.Addr, bgp.SRPolicySegmentMeta, string) {
 	switch s := seg.(type) {
 	case *gobgppkt.SegmentTypeB:
