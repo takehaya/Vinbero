@@ -1822,6 +1822,9 @@ func buildL2Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
 // encapsulated into B. Without segments the SID takes only GTP-U inside an
 // SRv6 packet, and src_addr is not used, as before.
 func buildGtp6dAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D && sidFunc.ArgsOffset > 11 {
+		return nil, fmt.Errorf("END_M_GTP6_D args_offset %d out of range (1..11)", sidFunc.ArgsOffset)
+	}
 	argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_D / END_M_GTP6_D_DI", 5, false)
 	if err != nil {
 		return nil, err
