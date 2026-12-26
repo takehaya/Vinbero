@@ -108,6 +108,26 @@ func TestIRB_StartAndReattachKeepPermanentSVINeighbours(t *testing.T) {
 		t.Fatalf("bridge MAC %s, want the anycast MAC", br.Attrs().HardwareAddr)
 	}
 }
+
+func TestIRB_StartFailsWhenBridgeVanishesBeforeIPv6Add(t *testing.T) {
+	m, _ := irbTestSetup(t)
+	br, err := netlink.LinkByName("br100")
+	if err != nil {
+		t.Fatal(err)
+	}
+	params, err := parseIRBNetlinkParams("02:00:00:00:01:00", "", "2001:db8:10::1/64")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkDel(br); err != nil {
+		t.Fatal(err)
+	}
+	var undo []func()
+	if err := m.replaceIRBAddrs(br, params, nil, "", "", true, &undo); !errors.Is(err, unix.ENODEV) {
+		t.Fatalf("IPv6 add on a vanished bridge: got %v, want ENODEV", err)
+	}
+}
+
 func linkAddrs(t *testing.T, name string, family int) []string {
 	t.Helper()
 	l, err := netlink.LinkByName(name)

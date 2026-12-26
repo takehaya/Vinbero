@@ -60,6 +60,18 @@ func parseIRBNetlinkParams(anycastMAC, anycastIPv4, anycastIPv6 string) (irbNetl
 // stayed in memory would be written by the next save and attached at the next
 // start, although the attach was reported as failed.
 func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode string, arpNdSuppression bool) error {
+	return m.configureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode, arpNdSuppression, false)
+}
+
+// BootIRBOps applies configured IRBs with the same tolerance for missing
+// IPv6 as recorded IRBs. RPC attaches use ResourceManager directly.
+type BootIRBOps struct{ *ResourceManager }
+
+func (m BootIRBOps) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode string, arpNdSuppression bool) error {
+	return m.configureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode, arpNdSuppression, true)
+}
+
+func (m *ResourceManager) configureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode string, arpNdSuppression, tolerateNoIPv6 bool) error {
 	params, err := parseIRBNetlinkParams(anycastMAC, anycastIPv4, anycastIPv6)
 	if err != nil {
 		return err
@@ -78,7 +90,7 @@ func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycas
 		origMAC = brLink.Attrs().HardwareAddr.String()
 	}
 
-	undo, err := m.applyIRBNetlink(brLink, vrfLink, params, had, tracked.AnycastIPv4, tracked.AnycastIPv6, false)
+	undo, err := m.applyIRBNetlink(brLink, vrfLink, params, had, tracked.AnycastIPv4, tracked.AnycastIPv6, tolerateNoIPv6)
 	if err != nil {
 		return err
 	}
@@ -457,7 +469,7 @@ func (m *ResourceManager) replaceIRBAddrs(brLink netlink.Link, params irbNetlink
 			continue
 		}
 		if err := netlink.AddrReplace(brLink, a.addr); err != nil {
-			if tolerateNoIPv6 && a.addr.IP.To4() == nil && noIPv6OnLink(bridgeName) {
+			if tolerateNoIPv6 && a.addr.IP.To4() == nil && noIPv6OnLink(brLink, err) {
 				m.logger.Warn("the bridge has no IPv6 device, so its anycast IPv6 address is left off and the rest of the IRB is set",
 					zap.String("bridge", bridgeName), zap.String("address", a.cidr),
 					zap.String("reason", "an MTU below 1280, or no IPv6 on the host"), zap.Error(err))
@@ -588,12 +600,20 @@ func delAddrCIDR(link netlink.Link, cidr string) error {
 	return nil
 }
 
-// noIPv6OnLink reports whether the link has no IPv6 device. An MTU below
-// IPv6's minimum (1280) takes it away and with it the disable_ipv6 sysctl;
-// a host booted with ipv6.disable=1 has no IPv6 anywhere and no file either.
-func noIPv6OnLink(name string) bool {
-	b, err := os.ReadFile("/proc/sys/net/ipv6/conf/" + name + "/disable_ipv6")
-	return err != nil || strings.TrimSpace(string(b)) == "1"
+// noIPv6OnLink recognizes an IPv6 add on a bridge without an IPv6
+// device. An MTU below 1280 removes the disable_ipv6 file, as does
+// deleting the bridge itself. Only the former can be tolerated at boot.
+func noIPv6OnLink(br netlink.Link, addErr error) bool {
+	if !errors.Is(addErr, unix.EINVAL) && !errors.Is(addErr, unix.ENXIO) &&
+		!errors.Is(addErr, unix.EAFNOSUPPORT) && !errors.Is(addErr, unix.EOPNOTSUPP) {
+		return false
+	}
+	name := br.Attrs().Name
+	if _, err := os.Stat("/proc/sys/net/ipv6/conf/" + name + "/disable_ipv6"); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	current, err := netlink.LinkByIndex(br.Attrs().Index)
+	return err == nil && current.Type() == "bridge" && current.Attrs().Name == name
 }
 
 // swapIRB is the saveSwapped swap that sets the record of bridgeName to rec,
