@@ -213,7 +213,7 @@ plugin を load する前に、validator は plugin が RO カテゴリの map �
 
 - どれか 1 つの経路で RO map を指し得る pointer を通した store (`BPF_ST`、`BPF_STX`、`BPF_ATOMIC`)
 - そのような pointer を、helper が書き込む引数に渡す呼び出し (下の helper の段落を参照)
-- entry の本体で、書き込み先を求められない store (kfunc が返した pointer や packet など)。packet を書き換えるコードは `__noinline` の関数に入れてください (`sdk/examples/plugin-end/` の `plugin_end_process`)。subprogram の中の、書き込み先を求められない store は検査しません
+- entry の本体で、書き込み先を求められない store、または一覧にある helper の書き込む引数に渡した、指す先を求められない pointer (kfunc が返した pointer や packet など)。packet を書き換えるコードは `__noinline` の関数に入れてください (`sdk/examples/plugin-end/` の `plugin_end_process`)。subprogram の中の、書き込み先を求められない store は検査しません
 
 RO map の値を読むこと、読むだけの helper の引数 (lookup の key や `bpf_xdp_store_bytes` の入力) に渡すこと、program 自身の stack (`R10`) に書くことは拒否しません。RO map の値を変えて使うときは、先に stack か plugin 自身の map に写してください。
 
@@ -245,7 +245,7 @@ pointer がどこを指し得るかは、制御フローに沿って追います
 | 初期化していない `p` を `__noinline` の関数に `&p` で渡して pointer を入れさせ、NULL を確かめた後の `p` を、0 と比べる別の関数に渡して helper の長さを決める (書いていなかった位置の値が数値として残り、NULL の確認で消えない) | `p` を先に `NULL` で初期化する |
 | `__noinline` の関数が、呼び出し元の stack にある pointer を読んで書き込み、その後で同じ位置に RO map の pointer を書く (関数が呼び出し元の stack に書く値は、関数の中のどの読み取りにも届くものとして扱う) | 新しい pointer は戻り値で返すか、関数を `__always_inline` にする |
 
-helper の呼び出しは、書き込む引数ごとに検査します (`pkg/bpf/plugin_validate_helpers.go`)。書き込む引数に RO map の値を渡したいときは、先に stack か plugin 自身の map に写してください。`bpf_map_update_elem` などの map を書き換える helper だけでなく、`bpf_xdp_load_bytes` の出力先、`bpf_fib_lookup` の `params`、`bpf_check_mtu` の `mtu_len` のような出力引数に RO map の値の pointer を渡す呼び出しも拒否します。lookup の key や `bpf_xdp_store_bytes` の入力など、読むだけの引数には渡せます。`bpf_map_peek_elem` の値の引数は、queue や stack の map では出力先なので拒否し、Bloom filter (Bloom filter の map-in-map から引いたものを含む) では検索入力なので許可します。一覧に無い helper と kfunc は全引数に書き込むものとして扱います。kfunc の引数の数は ELF の `.ksyms` に 1 つだけある宣言から決め、重複または未宣言なら全引数 register を書き込み扱いにします。`bpf_for_each_map_elem` は callback の中もたどり、RO map の key と値を読むだけの callback は通して書き込みは拒否します。
+helper の呼び出しは、書き込む引数ごとに検査します (`pkg/bpf/plugin_validate_helpers.go`)。書き込む引数に RO map の値を渡したいときは、先に stack か plugin 自身の map に写してください。`bpf_map_update_elem` などの map を書き換える helper だけでなく、`bpf_xdp_load_bytes` の出力先、`bpf_fib_lookup` の `params`、`bpf_check_mtu` の `mtu_len` のような出力引数に RO map の値の pointer を渡す呼び出しも拒否します。lookup の key や `bpf_xdp_store_bytes` の入力など、読むだけの引数には渡せます。`bpf_map_peek_elem` の値の引数は、queue や stack の map では出力先なので拒否し、Bloom filter (Bloom filter の map-in-map から引いたものを含む) では検索入力なので許可します。一覧に無い helper と kfunc は全引数に書き込むものとして扱いますが、引数を解決できない場合も、RO map を指し得るときだけ拒否します。kfunc の引数の数は ELF の `.ksyms` に 1 つだけある宣言から決め、宣言が無い場合、重複する場合、引数の大きさを判定できない場合も全引数 register を書き込み扱いにします。`bpf_for_each_map_elem` は callback の中もたどり、RO map の key と値を読むだけの callback は通して書き込みは拒否します。
 
 #### 共有 map の中身は宣言できない
 
