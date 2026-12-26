@@ -99,6 +99,11 @@ func release(l link.Link) error {
 	return errors.Join(l.Unpin(), l.Close())
 }
 
+// xdpModes are every mode an XDP pin can be under, the values
+// config.ConvToStrXDPAttachMode accepts. pinName writes the mode into the
+// name, so a pin of another mode for one interface is found by name.
+var xdpModes = [...]string{"generic", "driver", "offload"}
+
 func (p bpffsLinkPins) take(kind string, ifindex int, mode string) (link.Link, bool, error) {
 	// The pin of the device is named after its ifindex and mode: look it up
 	// by name, not by listing the directory, which holds every device's pins
@@ -109,6 +114,11 @@ func (p bpffsLinkPins) take(kind string, ifindex int, mode string) (link.Link, b
 	switch {
 	case err == nil:
 		if attachedIfindex(l, kind) == ifindex {
+			// A pin of another mode for this interface, left by an earlier
+			// process, would keep a generation alive; drop it too.
+			if err := p.dropOtherModes(kind, ifindex, mode); err != nil {
+				return l, true, err
+			}
 			return l, true, nil
 		}
 		p.logger.Info("Detaching a pinned link that does not match the device",
@@ -121,41 +131,36 @@ func (p bpffsLinkPins) take(kind string, ifindex int, mode string) (link.Link, b
 	}
 	// No usable pin of this mode. A device that changed its XDP mode across a
 	// restart left a pin of the other mode behind, and a new XDP link cannot
-	// be attached under it: find and detach those.
-	ok, err := p.takeStale(kind, ifindex, mode)
-	return nil, ok, err
+	// be attached under it: drop those.
+	return nil, false, p.dropOtherModes(kind, ifindex, mode)
 }
 
-// takeStale detaches and removes every pin of kind for ifindex that take did
-// not take over: those of another XDP mode, left by a device that changed
-// mode across a restart. It lists the pin directory, which take avoids on the
-// common path.
-func (p bpffsLinkPins) takeStale(kind string, ifindex int, mode string) (bool, error) {
-	entries, err := os.ReadDir(p.dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("read link pins: %w", err)
+// dropOtherModes detaches and removes the pins of the same interface in the
+// other XDP modes, left by a device that changed mode across a restart or by
+// a detach whose unpin failed. It looks them up by name, so no directory
+// listing is needed. A file that is not a pin is left alone.
+func (p bpffsLinkPins) dropOtherModes(kind string, ifindex int, mode string) error {
+	if kind != pinXDP {
+		return nil
 	}
 	var errs []error
-	for _, e := range entries {
-		k, i, _, ok := parsePinName(e.Name())
-		if !ok || k != kind || i != ifindex {
+	for _, m := range xdpModes {
+		if m == mode {
 			continue
 		}
-		l, err := link.LoadPinnedLink(filepath.Join(p.dir, e.Name()), nil)
+		name := pinName(kind, ifindex, m)
+		l, err := link.LoadPinnedLink(filepath.Join(p.dir, name), nil)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("load pinned link %s: %w", e.Name(), err))
+			// Nothing of that mode, or not a link.
 			continue
 		}
 		p.logger.Info("Detaching a pinned link that does not match the device",
-			zap.String("pin", e.Name()), zap.Int("ifindex", ifindex), zap.String("mode", mode))
+			zap.String("pin", name), zap.Int("ifindex", ifindex), zap.String("mode", mode))
 		if err := release(l); err != nil {
-			errs = append(errs, fmt.Errorf("detach pinned link %s: %w", e.Name(), err))
+			errs = append(errs, fmt.Errorf("detach pinned link %s: %w", name, err))
 		}
 	}
-	return false, errors.Join(errs...)
+	return errors.Join(errs...)
 }
 
 func (p bpffsLinkPins) pin(l link.Link, kind string, ifindex int, mode string) error {
