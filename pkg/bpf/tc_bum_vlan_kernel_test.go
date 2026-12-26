@@ -402,3 +402,24 @@ func TestTCBumCopyOfTaggedCircuitLive(t *testing.T) {
 		})
 	}
 }
+
+// A tc-mode BUM clone that bpf_clone_redirect does not make is counted in
+// BUM_TC_CLONE_FAIL, once per flood peer: here the copy device named to
+// the data plane is gone.
+func TestTCBumCloneFailIsCountedLive(t *testing.T) {
+	l := newTCBumVlanLive(t, link.XDPDriverMode, false)
+	l.addPeer(tqBD, 1)
+	must(t, "name a copy device that is not there", l.e.h.mapOps.SetTCBumCopyDevice(0x7ffffff0))
+	// The CE's own stack sends BUM frames too (MLD, router solicitations),
+	// each counted the same way, so the test frame adds at least 2.
+	before := l.e.stat("BUM_TC_CLONE_FAIL")
+	src := net.HardwareAddr{0x02, 0xce, 0, 0, 0xcf, 0x01}
+	l.send(t, tqFrame(src))
+	deadline := time.Now().Add(3 * time.Second)
+	for l.e.stat("BUM_TC_CLONE_FAIL")-before < 2 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := l.e.stat("BUM_TC_CLONE_FAIL") - before; n < 2 {
+		t.Errorf("BUM_TC_CLONE_FAIL rose by %d, want at least 2 (one per flood peer)\n%s", n, l.stats())
+	}
+}

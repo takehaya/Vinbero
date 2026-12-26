@@ -92,6 +92,17 @@ func reachesInVrf(t *testing.T, vrfName, dst string) bool {
 	return err == nil && len(routes) > 0
 }
 
+// ipv6UnreachableEverywhere has the removal of an IPv6 unreachable default
+// read one in every table, for the tests that replace the route calls.
+func ipv6UnreachableEverywhere(t *testing.T) {
+	t.Helper()
+	old := listTableRoutesNoEncap
+	t.Cleanup(func() { listTableRoutesNoEncap = old })
+	listTableRoutesNoEncap = func(_ int, table uint32) ([]netlink.Route, error) {
+		return []netlink.Route{*unreachableDefault(table, familyIPv6)}, nil
+	}
+}
+
 func createVrfOrSkip(t *testing.T, m *ResourceManager, name string, table uint32, noUnreachable bool) uint32 {
 	t.Helper()
 	ifindex, err := m.CreateVrf(name, table, nil, nil, noUnreachable)
@@ -598,5 +609,76 @@ func TestTablesOpen(t *testing.T) {
 	wantUnreachable(t, 200, 0)
 	if got, _ := m2.GetVrfByName("vrf-was"); len(got.UnreachableDefaultAdded) != 0 {
 		t.Errorf("vrf-was still records %v", got.UnreachableDefaultAdded)
+	}
+}
+
+// An IPv6 route the operator put in place of Vinbero's unreachable default,
+// at the same metric and protocol, stays when the VRF is deleted: the kernel
+// does not compare the type of an IPv6 route it deletes. Vinbero's own IPv4
+// route goes.
+func TestDeleteVrfKeepsOperatorRouteAtUnreachableMetric(t *testing.T) {
+	withTestNetns(t)
+	mainRoutes(t)
+	m := newTestManager(t)
+	createVrfOrSkip(t, m, "vrf-r", 100, false)
+	if err := netlink.RouteDel(unreachableDefault(100, familyIPv6)); err != nil {
+		t.Fatal(err)
+	}
+	up, err := netlink.LinkByName("uplink0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, typ := range []int{unix.RTN_UNICAST, unix.RTN_BLACKHOLE} {
+		op := unreachableDefault(100, familyIPv6)
+		op.Type = typ
+		if typ == unix.RTN_UNICAST {
+			op.LinkIndex = up.Attrs().Index
+		}
+		if err := netlink.RouteAdd(op); err != nil {
+			t.Fatalf("operator IPv6 default of type %d: %v", typ, err)
+		}
+		if err := m.DeleteVrf("vrf-r"); err != nil {
+			t.Fatalf("DeleteVrf: %v", err)
+		}
+		v6 := tableDefaults(t, 100)[netlink.FAMILY_V6]
+		if len(v6) != 1 || v6[0].Type != typ || v6[0].Priority != unreachableDefaultMetric {
+			t.Errorf("type %d: IPv6 defaults of table 100 after the delete = %+v, want the operator's route kept", typ, v6)
+		}
+		if n := unreachableCount(t, 100)[netlink.FAMILY_V4]; n != 0 {
+			t.Errorf("type %d: %d IPv4 unreachable defaults left, want Vinbero's removed", typ, n)
+		}
+		if err := netlink.RouteDel(op); err != nil {
+			t.Fatal(err)
+		}
+		createVrfOrSkip(t, m, "vrf-r", 100, false)
+		if err := netlink.RouteDel(unreachableDefault(100, familyIPv6)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A config that declares a VRF on another table than its record, with the
+// opt-out, does not opt the record out: the config's VRF is refused when the
+// config is applied, and the record's table keeps its routes and setting.
+func TestReconcileConfigOnAnotherTableKeepsRecordSetting(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	createVrfOrSkip(t, m, "vrf-mv", 100, false)
+
+	m2, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.SetConfigUnreachableDefault(map[string]bool{"vrf-mv": true})
+	m2.SetConfigVrfDevices([]ConfigVrfDevice{{Name: "vrf-mv", TableID: 200}})
+	if err := m2.Reconcile(); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	wantUnreachable(t, 100, 1)
+	if got, _ := m2.GetVrfByName("vrf-mv"); got.OptedOut() || len(got.UnreachableDefaultAdded) != 2 {
+		t.Errorf("record = %+v, want it not opted out and still owning both routes", got)
+	}
+	if _, err := m2.CreateVrf("vrf-mv", 200, nil, nil, true); err == nil {
+		t.Error("the config's VRF on table 200: want it refused")
 	}
 }

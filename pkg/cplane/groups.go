@@ -71,6 +71,10 @@ type groupStore struct {
 	// live, each with the condemnation's number: a group applied with a
 	// stamp at least that is a replacement and stays.
 	condemned map[string]uint64
+	// left is the outputs an earlier run of the daemon left, whichever
+	// group holds them now, while an input loss gives them back to restored
+	// groups (giveBackLeft, groups_restored.go).
+	left map[headendOutput]struct{}
 }
 
 // groupReplace is one group's outputs after a declaration. A group with no
@@ -261,9 +265,27 @@ func (t *groupTxn) full() (v4, v6 []HeadendDesired) {
 	return v4, v6
 }
 
+// forgetLeft makes the outputs the declaration removes no longer ones an
+// earlier run left: declared again, they are this run's. It runs once the
+// apply began to change the maps, whether or not each removal went through.
+func (t *groupTxn) forgetLeft() {
+	for key := range t.next {
+		old := t.store.groups[key]
+		if old == nil {
+			continue
+		}
+		for o := range old.headends {
+			if _, kept := t.claimed[o]; !kept {
+				delete(t.store.left, o)
+			}
+		}
+	}
+}
+
 // commit installs the declaration after its apply succeeded, with the
 // reconciler's stamp that apply returned.
 func (t *groupTxn) commit(stamp headend.Stamp) {
+	t.forgetLeft()
 	s := t.store
 	if s.groups == nil {
 		s.groups = map[string]*outputGroup{}
@@ -386,17 +408,17 @@ func (s *groupStore) condemn(key string, gen uint64) {
 // reset forgets every group, after the plugin's outputs were removed
 // outside the store. The next declaration is applied in full.
 func (s *groupStore) reset() {
-	s.groups, s.byOutput, s.stamp, s.condemned = nil, nil, 0, nil
+	s.groups, s.byOutput, s.stamp, s.condemned, s.left = nil, nil, 0, nil, nil
 	s.settleAfter, s.settleErr = time.Time{}, nil
 	s.sources.groupsReset()
 }
 
-// sourced is the keys of the groups naming a source: what a cleanup that
-// is not strict keeps.
-func (s *groupStore) sourced() map[string]bool {
+// sparedByCleanup is the keys of the groups a cleanup that is not strict
+// keeps: those naming a source and, with restored, the restored ones.
+func (s *groupStore) sparedByCleanup(restored bool) map[string]bool {
 	keys := map[string]bool{}
 	for key, g := range s.groups {
-		if key != "" && len(g.sources) > 0 {
+		if key != "" && len(g.sources) > 0 || restored && isRestoredKey(key) {
 			keys[key] = true
 		}
 	}

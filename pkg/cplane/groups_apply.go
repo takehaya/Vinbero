@@ -271,6 +271,10 @@ func (p *PluginOps) applyPendingGroups() error {
 	if len(p.groupDecl) == 0 {
 		p.groupDecl = nil
 	}
+	if sweepRestored && sweepErr == nil {
+		// Every output an earlier run left is declared again or gone.
+		p.groups.left = nil
+	}
 	if sweep && sweepErr == nil && p.inputEpoch == epoch {
 		p.groupEpoch, p.groupComplete = false, false
 		p.groupEpochKeys = nil
@@ -612,6 +616,9 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 			_, composed := txn.next[""]
 			p.groups.unsure, p.groups.settleAfter, p.groups.settleErr = true, time.Time{}, nil
 			p.groups.unsureByComposition = composed
+			// Before dropGoneLocked: it takes the removed outputs out of
+			// the record forgetLeft reads.
+			txn.forgetLeft()
 			p.dropGoneLocked(txn)
 		}
 		return err

@@ -65,6 +65,9 @@ type decapLive struct {
 	uplink   netlink.Link // dl-i, the node's uplink (XDP + TCX)
 	host     netlink.Link // dl-h, the pod's host veth
 	vrf      netlink.Link // nil without a VRF
+	// generic attaches vinbero_main to the uplink in generic XDP; native
+	// otherwise.
+	generic bool
 }
 
 // newDecapLive builds the three namespaces. inVRF puts the host veth in a VRF
@@ -73,7 +76,15 @@ type decapLive struct {
 // VRF, so the inner lookup runs on the uplink.
 func newDecapLive(t *testing.T, inVRF bool) *decapLive {
 	t.Helper()
+	return newDecapLiveMode(t, inVRF, false)
+}
+
+// newDecapLiveMode is newDecapLive with vinbero_main on the uplink in
+// generic XDP when generic is set.
+func newDecapLiveMode(t *testing.T, inVRF, generic bool) *decapLive {
+	t.Helper()
 	e := newLiveNode(t)
+	e.generic = generic
 	e.snd, e.sndH = e.makeNS()
 	e.pod, e.podH = e.makeNS()
 
@@ -285,10 +296,14 @@ func familyOf(ip string) int {
 func (e *decapLive) attach() {
 	t := e.t
 	t.Helper()
+	mode := link.XDPDriverMode
+	if e.generic {
+		mode = link.XDPGenericMode
+	}
 	x, err := link.AttachXDP(link.XDPOptions{
-		Program: e.h.objs.VinberoMain, Interface: e.uplink.Attrs().Index, Flags: link.XDPDriverMode,
+		Program: e.h.objs.VinberoMain, Interface: e.uplink.Attrs().Index, Flags: mode,
 	})
-	must(t, "attach XDP (native) to the uplink", err)
+	must(t, "attach XDP to the uplink", err)
 	t.Cleanup(func() { _ = x.Close() })
 	tc, err := link.AttachTCX(link.TCXOptions{
 		Program: e.h.objs.VinberoTcIngress, Attach: ebpf.AttachTCXIngress, Interface: e.uplink.Attrs().Index,
@@ -681,13 +696,30 @@ func foreignHandOver(t *testing.T, ifindex uint32, nh net.IP, out int) *ebpf.Pro
 }
 
 // A frame that arrives with another program's metadata in the hand-over's
-// format gets no bpf_redirect_neigh: vinbero_main clears the metadata of
-// every frame on entry. The forged hand-over names the pod's host veth and a
-// pod address (dlForged) that the node routes in the VRF only, so honouring
-// it would deliver the frame; the kernel, routing it in the uplink's table,
-// has no route for it.
+// format gets no bpf_redirect_neigh. In native XDP vinbero_main clears the
+// metadata of every frame on entry. In generic XDP it cannot see it: the
+// veth turns the redirected frame into an skb that keeps the metadata's
+// length, and vinbero_main writes 4 bytes of its own on entry, which
+// replace it. The forged hand-over names the pod's host veth and a pod
+// address (dlForged) that the node routes in the VRF only, so honouring it
+// would deliver the frame; the kernel, routing it in the uplink's table, has
+// no route for it.
 func TestDecapHandOverIgnoresForeignMetadata(t *testing.T) {
-	e := newDecapLive(t, true)
+	for _, generic := range []bool{false, true} {
+		t.Run(map[bool]string{false: "native", true: "generic"}[generic], func(t *testing.T) {
+			testDecapHandOverIgnoresForeignMetadata(t, generic)
+		})
+	}
+}
+
+func testDecapHandOverIgnoresForeignMetadata(t *testing.T, generic bool) {
+	e := newDecapLiveMode(t, true, generic)
+	if generic {
+		// The redirected frame reaches the uplink through its NAPI.
+		if out, err := exec.Command("ethtool", "-K", "dl-i", "gro", "on").CombinedOutput(); err != nil {
+			t.Fatalf("GRO on the uplink: %v: %s", err, out)
+		}
+	}
 	h := e.sndH
 	must(t, "add the forging veth", h.LinkAdd(&netlink.Veth{
 		LinkAttrs: netlink.LinkAttrs{Name: "dl-f"}, PeerName: "dl-g",
