@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -1627,6 +1628,53 @@ func TestVPNGroup_RefusedPrefixesReplayedInBatches(t *testing.T) {
 	refuse() // what the replay delivers again: a batch fits, the rest is refused
 	if n := logs.FilterMessageSnippet("destination table full").Len(); n != 2 {
 		t.Fatalf("%d warnings after the replay refused prefixes again, want 2 in all", n)
+	}
+}
+
+// Routes refused a destination do not wait for a batch of room for longer
+// than refusedReplayDelay after a retirement: a network that withdraws a few
+// prefixes and then nothing has them replayed while a slot is free. Without a
+// retirement nothing is armed, so a replay that refuses again does not repeat.
+func TestVPNGroup_RefusedPrefixesReplayedAfterADelay(t *testing.T) {
+	old := refusedReplayDelay
+	refusedReplayDelay = 20 * time.Millisecond
+	t.Cleanup(func() { refusedReplayDelay = old })
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	asked := make(chan []bgp.Family, 8)
+	a.SetCapacityRetry(func(f []bgp.Family) { asked <- f })
+	prefix := func(i int) string { return fmt.Sprintf("10.%d.%d.0/24", i/256, i%256) }
+	for i := range maxTrackedVPNDests {
+		a.Apply(vpnEvent(prefix(i), "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	}
+	refuse := func() {
+		for i := range refusedReplayBatch {
+			a.Apply(vpnEvent(fmt.Sprintf("11.0.%d.0/24", i), "65000:1", "fd00:1:1:a::", "fd00::1", false))
+		}
+	}
+	refuse()
+	for i := range 3 {
+		a.Apply(vpnEvent(prefix(i), "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	}
+	select {
+	case f := <-asked:
+		t.Fatalf("asked for %v at once with 3 slots free for %d refused prefixes, want a wait", f, refusedReplayBatch)
+	default:
+	}
+	select {
+	case f := <-asked:
+		if !slices.Equal(f, []bgp.Family{bgp.FamilyVPNv4}) {
+			t.Fatalf("asked for %v, want a replay of vpnv4", f)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("refused prefixes still wait with free slots after the delay")
+	}
+	refuse() // what the replay delivers again: 3 fit, the rest is refused
+	time.Sleep(5 * refusedReplayDelay)
+	select {
+	case f := <-asked:
+		t.Fatalf("asked for %v again without a retirement, want nothing", f)
+	default:
 	}
 }
 
