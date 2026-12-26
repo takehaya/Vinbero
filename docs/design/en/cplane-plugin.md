@@ -1633,12 +1633,13 @@ So taking and releasing claims is matched against the flow of routes.
   the built-in applier at the release itself, without waiting for a path to change. This holds
   for unregister, for forget, and for an upgrade that drops a behavior (once the registration
   has taken over). The claim goes before that hand-over: an upgrade drops it when it
-  subscribes, unregister just before. A path carrying the released codepoint that changes in
-  between is delivered then, like any path re-evaluated after the release, and the release
-  leaves it delivered.
-  Because the flush comes first, the owner collision the claim was preventing (the plugin's
+  subscribes, unregister just before. A path carrying the released codepoint that is
+  re-evaluated in between, because it or another path of its prefix changed, is delivered then,
+  like any path re-evaluated after the release, and the release leaves it delivered.
+  On unregister, because the flush comes first, the owner collision the claim was preventing (the plugin's
   writes and the built-in install fighting over the same prefix, while an entry with the
-  wrong meaning keeps carrying traffic) does not happen. But all the flush guarantees is that
+  wrong meaning keeps carrying traffic) does not happen. An upgrade does not flush the owner's
+  state first. But all the flush guarantees is that
   there is no collision. The built-in applier applies its own ECMP / steering / encap rules,
   and the mode, segment list or source the plugin may have declared in its headend are not
   reproduced. The operating condition remains that entries installed by churn after unregister
