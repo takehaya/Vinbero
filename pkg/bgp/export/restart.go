@@ -11,6 +11,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/sidhold"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 // sidInventory is what RetainSIDs reads from sid_function_map.
@@ -401,16 +402,8 @@ func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uin
 // Check both keys of an interrupted move before adopting either one.
 func (r *RetainedSIDs) takeBackLocked(sid netip.Addr, k retainedSID, inst serviceInstall, id sidhold.Identity) bool {
 	loc, _ := r.locators.Get(k.locator)
-	check, ok := r.sidOps.(interface {
-		CanAdoptServiceSID(string, sidhold.Identity) (bool, error)
-	})
-	if ok && loc.Behavior == locator.BehaviorReplaceCSID {
-		for _, p := range k.key.prefixes() {
-			if same, err := check.CanAdoptServiceSID(p, id); err != nil || !same {
-				r.logger.Warn("cannot verify retained REPLACE service SID identity; allocating another SID", zap.String("prefix", p), zap.Error(err))
-				return false
-			}
-		}
+	if loc.Behavior == locator.BehaviorReplaceCSID && !r.sameIdentityLocked(k, id) {
+		return false
 	}
 	inst.migrate(sid, &k, id)
 	if !r.checkIndicesLocked(sid, &k, loc) {
@@ -421,6 +414,61 @@ func (r *RetainedSIDs) takeBackLocked(sid netip.Addr, k retainedSID, inst servic
 	delete(r.kept, sid)
 	r.adopted[sid] = k
 	return true
+}
+
+func (r *RetainedSIDs) sameIdentityLocked(k retainedSID, id sidhold.Identity) bool {
+	check, ok := r.sidOps.(interface {
+		CanAdoptServiceSID(string, sidhold.Identity) (bool, error)
+	})
+	if ok {
+		for _, p := range k.key.prefixes() {
+			if same, err := check.CanAdoptServiceSID(p, id); err != nil || !same {
+				r.logger.Warn("cannot verify retained REPLACE service SID identity; allocating another SID", zap.String("prefix", p), zap.Error(err))
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// SweepInactive releases ordinary-restart reservations that cannot be
+// adopted, once bindings are known and before boot export. Waiting until
+// after export could exhaust a locator when its last functions change VRF.
+// Under graceful restart these SIDs must instead wait for the GR sweep.
+func (r *RetainedSIDs) SweepInactive(targets []ServiceSIDTarget, bindings *vrfbgp.Manager) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	active := make(map[serviceSIDKey]ServiceSIDTarget, len(targets))
+	for _, t := range targets {
+		active[keyForTarget(t)] = t
+	}
+	for sid, k := range r.kept {
+		key := keyForRecord(ServiceSIDRecord{VRF: k.vrf, BdID: k.bdID, Action: k.action})
+		t, ok := active[key]
+		if ok && t.LocatorName == k.locator && r.targetMatchesLocked(t, k, bindings) {
+			continue
+		}
+		delete(r.kept, sid)
+		r.pending[sid] = k
+	}
+	if len(r.pending) > 0 {
+		r.sweepKeptLocked()
+	}
+}
+
+func (r *RetainedSIDs) targetMatchesLocked(t ServiceSIDTarget, k retainedSID, bindings *vrfbgp.Manager) bool {
+	b, ok := bindings.Get(t.VRF)
+	if !ok {
+		return false
+	}
+	id := sidhold.VRF(bindingVRF(b), t.Action)
+	if isL2ServiceAction(t.Action) {
+		id = sidhold.EVPN(bindingVRF(b), t.BdID, t.Action)
+	}
+	return r.sameIdentityLocked(k, id)
 }
 
 // An operator may have installed a longer prefix after the previous

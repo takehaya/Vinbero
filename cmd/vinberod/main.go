@@ -396,7 +396,7 @@ func initBGPControlPlane(
 		bc.vrfExp = bc.exporter
 	}
 	initEVPNExporter(cfg, vin, locatorMgr, vrfBgpMgr, bc, lg)
-	reserveSavedServiceSIDs(cfg, vrfBgpMgr, locatorMgr, bc.serviceSIDRecords)
+	reserveSavedServiceSIDs(cfg, vrfBgpMgr, locatorMgr, bc.serviceSIDRecords, bc.retainedSIDs)
 	return bc, nil
 }
 

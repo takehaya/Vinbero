@@ -364,3 +364,39 @@ func TestReplaceServiceRestartWithShadowedIndex(t *testing.T) {
 		}
 	}
 }
+
+func TestReplaceServiceOrdinaryRestartFullPool(t *testing.T) {
+	locs := locator.NewManager()
+	loc := locator.Locator{Name: "LOC1", Prefix: netip.MustParsePrefix("fd00:aabb:ccdd:1111::/64"), BlockLen: 48, NodeLen: 16, FunctionLen: 16, Behavior: locator.BehaviorReplaceCSID, FunctionAutoStart: 0x10, FunctionAutoEnd: 0x11}
+	if err := locs.Add(&loc); err != nil {
+		t.Fatal(err)
+	}
+	ops := &inventorySidOps{fakeSidOps: &fakeSidOps{}, entries: map[string]*bpf.SidFunctionEntry{}, owners: map[string]bpf.OwnerTag{}, aux: map[uint32]*bpf.SidAuxEntry{}}
+	recs := NewServiceSIDRecords(&memSIDStore{}, zap.NewNop())
+	for i, action := range []uint8{endpointActionDT4, endpointActionDT6} {
+		sid, err := loc.BuildSID(uint32(0x10 + i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		ops.add(hostKey(sid).String(), action, 10, bpf.OwnerBuiltin)
+		recs.put(sid, "old", action)
+	}
+	r := RetainRecordedReplaceSIDs(ops, locs, recs, mapResolver{"old": 10}, zap.NewNop())
+	MarkInstalledSIDs(ops, locs, zap.NewNop()).SweepStale()
+	bindings := vrfbgp.NewManager()
+	if err := bindings.Bind(testBinding()); err != nil {
+		t.Fatal(err)
+	}
+	targets := []ServiceSIDTarget{{VRF: "vrf1", Action: endpointActionDT4, LocatorName: "LOC1"}, {VRF: "vrf1", Action: endpointActionDT6, LocatorName: "LOC1"}}
+	r.SweepInactive(targets, bindings)
+	recs.ReserveTargets(locs, targets)
+	e := New(&fakeAdvertiser{}, ops, locs, bindings, fakeResolver{ifindex: 20, table: testTable}, "2001:db8::1", UnderlayConfig{}, zap.NewNop())
+	e.SetRetainedSIDs(r)
+	e.SetServiceSIDRecords(recs)
+	if _, err := e.EnableVRF(testBinding()); err != nil {
+		t.Fatal(err)
+	}
+	if len(ops.deleted) != 2 {
+		t.Fatalf("old SIDs left: %v", ops.entries)
+	}
+}
