@@ -248,8 +248,8 @@ func waitEstablished(t *testing.T, s *gobgp.Session, addr string, within time.Du
 
 // A range that covers a pending range waits, with the reason in its row,
 // so that it does not admit the pending range's addresses; a range beside
-// it works, and a covering range added later is refused while the pending
-// range is saved.
+// it works, and a covering range added later is refused while either
+// waits.
 func TestRangeCoveringAPendingRangeWaits(t *testing.T) {
 	ctx := context.Background()
 	res, _ := resourceManagerAt(t, `{"vrfs":[],"bridges":[],"runtime_bgp_dynamic_neighbors":[{"prefix":"127.0.0.16/28","peer_group":"gone","allow_open_import":true}]}`)
@@ -289,6 +289,13 @@ func TestRangeCoveringAPendingRangeWaits(t *testing.T) {
 	}
 	if _, err := srv.DynamicNeighborDelete(ctx, connect.NewRequest(&v1.DynamicNeighborDeleteRequest{Prefix: "127.0.0.16/28"})); err != nil {
 		t.Fatal(err)
+	}
+	// The range of the config waits until the next start, and so does a
+	// range that covers it.
+	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
+		Prefix: "127.0.0.0/16", PeerGroup: "accept", AllowOpenImport: true,
+	}})); err == nil || !strings.Contains(err.Error(), "waiting dynamic neighbor range 127.0.0.0/24") {
+		t.Errorf("a range over the waiting range of the config = %v, want it refused, naming that range", err)
 	}
 	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
 		Prefix: "127.0.0.16/28", PeerGroup: "accept", AllowOpenImport: true,

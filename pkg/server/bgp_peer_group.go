@@ -185,7 +185,7 @@ func (s *BgpPeerServer) DynamicNeighborAdd(ctx context.Context, req *connect.Req
 	}
 	if reason := RangeCoverReason(dn.Prefix, s.pendingDynamicNeighbors, s.unheldPeers); reason != "" {
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
-			fmt.Errorf("dynamic neighbor %s: %s; delete that record first", dn.Prefix, reason))
+			fmt.Errorf("dynamic neighbor %s: %s, which GoBGP does not have until a start that takes it in or after it is deleted", dn.Prefix, reason))
 	}
 	if !dn.AllowOpenImport && !pg.HasImportProtection() {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
@@ -543,7 +543,8 @@ func dynamicNeighborConfigToProto(dn bgp.DynamicNeighborConfig, configOwned bool
 
 // RangeCoverReason says why a dynamic neighbor range of prefix would admit
 // what a pending record keeps closed, or returns "": it covers a pending
-// range, which GoBGP does not have, or an address of unheld, where no
+// range, or one that waits for it (of the config too), which GoBGP does not
+// have, or an address of unheld, where no
 // administratively down neighbor holds a pending record's address. GoBGP
 // would admit those addresses through the broader range. The walk is over
 // the pending records only.
@@ -564,7 +565,7 @@ func RangeCoverReason(prefix string, pendingRanges, unheld map[string]string) st
 		}
 	}
 	if rng != "" {
-		return fmt.Sprintf("it covers the pending dynamic neighbor range %s", rng)
+		return fmt.Sprintf("it covers the pending or waiting dynamic neighbor range %s", rng)
 	}
 	for key := range unheld {
 		if a, err := netip.ParseAddr(key); err == nil && p.Contains(a) && (addr == "" || key < addr) {

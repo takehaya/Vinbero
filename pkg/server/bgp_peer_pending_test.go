@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -144,7 +145,12 @@ func TestBgpPeerServer_PendingBootRecords(t *testing.T) {
 // releaseRecorder records the peers UpdateHeldPeer changes in GoBGP.
 type releaseRecorder struct {
 	bgp.PeerManager
-	calls []string
+	calls     []string
+	deleteErr error
+}
+
+func (r *releaseRecorder) GetPeer(_ context.Context, addr string) (bgp.PeerStatus, error) {
+	return bgp.PeerStatus{Neighbor: addr, AdminDown: true}, nil
 }
 
 func (r *releaseRecorder) EnablePeer(_ context.Context, addr string) error {
@@ -154,7 +160,7 @@ func (r *releaseRecorder) EnablePeer(_ context.Context, addr string) error {
 
 func (r *releaseRecorder) DeletePeer(_ context.Context, addr string) error {
 	r.calls = append(r.calls, "delete:"+addr)
-	return nil
+	return r.deleteErr
 }
 
 // Opening the address of a pending policy assignment enables the peer of a
@@ -189,6 +195,17 @@ func TestBgpPeerServer_UpdateHeldPeer(t *testing.T) {
 	}
 	if want := []string{"enable:192.0.2.1", "delete:192.0.2.4"}; !slices.Equal(rec.calls, want) {
 		t.Fatalf("GoBGP calls %v, want %v", rec.calls, want)
+	}
+
+	// A neighbor that holds an address without a peer and cannot be deleted
+	// still holds it: nothing enables it.
+	srv.SeedPendingBootState(nil, nil, nil, map[string]string{"192.0.2.5": "held"}, nil)
+	rec.deleteErr = errors.New("refused")
+	if err := srv.UpdateHeldPeer(ctx, "192.0.2.5", ""); err == nil {
+		t.Fatal("UpdateHeldPeer hid the failed delete")
+	}
+	if _, err := srv.PeerEnable(ctx, connect.NewRequest(&v1.PeerEnableRequest{Neighbor: "192.0.2.5"})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("PeerEnable of a neighbor whose delete failed = %v, want FailedPrecondition", err)
 	}
 }
 

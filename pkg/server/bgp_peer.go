@@ -189,6 +189,10 @@ func (s *BgpPeerServer) UpdateHeldPeer(ctx context.Context, addr, reason string)
 		return s.mgr.EnablePeer(ctx, addr)
 	}
 	if err := s.mgr.DeletePeer(ctx, addr); err != nil && !errors.Is(err, bgp.ErrPeerNotFound) {
+		// The neighbor still holds the address: keep refusing changes there,
+		// so that nothing enables it. A start without the assignment has
+		// no neighbor there.
+		s.heldPeers[addr] = fmt.Sprintf("the neighbor that held the address for a pending policy assignment could not be deleted (%v); it stays administratively down until the next start", err)
 		return err
 	}
 	return nil
