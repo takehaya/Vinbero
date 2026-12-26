@@ -169,7 +169,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin --type endpoint
 | parser が参照のたびに複製するものの合計 (展開後の大きさ) | 128 MiB |
 | parser が名前で引く symbol と `.kconfig` の変数名の合計 ((relocation と命令の数) × 最も長い symbol 名、relocation の数 × `.kconfig` の変数名の合計) | 4 GiB |
 
-展開後の大きさの上限は、parser が参照ごとに複製するものを見積もります。section 名、symbol 名、型名、`.BTF.ext` の section 名、CO-RE の access 文字列、各 program のコード、各グローバル変数の型です。section 名と symbol 名は最も長いものを、型名、`.BTF.ext` の section 名、CO-RE の access 文字列は参照先の長さを、コードは実行可能な section の大きさを、型は `.BTF` を型・member・引数の数から decode した大きさを数えます。型・member・引数が多い `.BTF` ほど置けるグローバル変数は減り、18 KB の `.BTF` では 1 個あたり約 60 KB に相当します。文字列 table だけが長くなった `.BTF` では、この値は変わりません。変数にならない `static` や hidden の変数は数えません。名前検索の見積もりは、`SHT_REL` の 16 byte を再配置 1 件、実行可能な section の 8 byte を 1 命令と数えます。見積もりの係数は `pkg/bpf/plugin_elf.go` のコメントにあります。同じ名前の型を 512 個までに限るのは、parser・validator・server が名前で引く型だけです (Linux 7.0 の kernel 全体の BTF でも最大 272 個)。clang が関数 `f` の中の `bpf_printk` の書式文字列に付ける `f.____fmt.N` (`f._`) のように、名前で引かれない型は制限対象外です。
+展開後の大きさの上限は、parser が参照ごとに複製するものを見積もります。section 名、symbol 名、型名、`.BTF.ext` の section 名、CO-RE の access 文字列、各 program のコード、各グローバル変数の型です。section 名と symbol 名は最も長いものを、型名、`.BTF.ext` の section 名、CO-RE の access 文字列は参照先の長さを、コードは実行可能な section の大きさを、型は `.BTF` を型・member・引数の数から decode した大きさを数えます。型・member・引数が多い `.BTF` ほど、置けるグローバル変数は減り、18 KB の `.BTF` では 1 個あたり約 60 KB に相当します。文字列 table だけが長くなった `.BTF` でも、1 個あたりのこの量は変わりません。変数にならない `static` や hidden の変数は数えません。名前検索の見積もりは、`SHT_REL` の 16 byte を再配置 1 件、実行可能な section の 8 byte を 1 命令と数えます。見積もりの係数は `pkg/bpf/plugin_elf.go` のコメントにあります。同じ名前の型を 512 個までに限るのは、parser・validator・server が名前で引く型だけです (Linux 7.0 の kernel 全体の BTF でも最大 272 個)。clang が関数 `f` の中の `bpf_printk` の書式文字列に付ける `f.____fmt.N` (`f._`) のように、名前で引かれない型は制限対象外です。
 
 次の ELF も拒否します。
 
@@ -223,7 +223,7 @@ pointer がどこを指し得るかは、制御フローに沿って追います
 
 - `__noinline` の関数は、すべての呼び出し元で 1 つの解析状態を共有します。各呼び出しの引数と戻り値をそこに合わせ、状態が変わると関数の block を解析し直します。
 - stack では、書き込み先が 1 か所に定まる store はその位置の前の値を置き換え、pointer が入った位置の一部だけへの store はその位置を数値にします。8 byte より短い値は、追う定数でも pointer でもない数値として扱い、CO-RE の再配置で offset が書き換わる stack アクセスは位置不明として扱います。実行時にしか決まらない位置への store (添字が変数の配列など) は、stack のどの読み込みにも、前後を問わず届き得るものとして扱います。
-- helper は、長さが定数ならその長さまで、固定の出力ならその大きさまで、`bpf_map_peek_elem` / `bpf_map_pop_elem` なら queue や stack の map の値の大きさまでを書きます。
+- helper が stack に書く範囲は、長さが定数ならその長さまで、固定の出力ならその大きさまで、`bpf_map_peek_elem` / `bpf_map_pop_elem` なら queue や stack の map の値の大きさまでです。
 - context から読んだ値と、helper が stack に書いた byte は、pointer かもしれないものとして扱います。
 - callback として区別するのは、program が address を取る関数のうち、命令の順で最初の 63 個だけです。それより後の関数はどれでもあり得るものとして扱うので、64 個目以降の関数を callback にして呼び出し元の stack の pointer を渡すと、自分自身を呼ぶ関数として拒否されることがあります。
 - pointer 同士の差、kfunc が返した整数、kptr を含まないと判定できた map からの 8 byte の読み取りは数値として扱い、ring buffer の予約領域はその map に属します。呼び出した helper が使わない引数に残った address は、関数を呼んだことを意味しません。
@@ -292,7 +292,7 @@ RO の 28 本のうち 24 本は `BPF_F_RDONLY_PROG` 付きで作ります。こ
 
 **起動時の load**: 登録の記録から load し直すときにも、この節と「戻りの契約」の規則 (RO map への書き込み、種類をまたぐ tail call、`SEC("xdp")` 以外の program など) を検査します。更新の前に、記録してある plugin を `vinbero plugin validate --type <種類>` で確かめてください。
 
-**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、組み込みの処理が aux を読むかを決めるために読みます)、`fdb_map`、`headend_l2_ext_map`、`sr_policy_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。どの program も書かない `sr_policy_map` と `headend_l2_ext_map` は、`tc_bum_clone_slot` に map の値の pointer でなく ESI の写しを渡した上で `BPF_F_RDONLY_PROG` を付ければ閉じます。`fdb_map` と `tailcall_ctx_map` には構造の変更が要ります (たとえば plugin から戻った後の組み込み側が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
+**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、組み込みの処理は aux を読むかどうかを決めるためにその action を読みます)、`fdb_map`、`headend_l2_ext_map`、`sr_policy_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。どの program も書かない `sr_policy_map` と `headend_l2_ext_map` は、`tc_bum_clone_slot` に map の値の pointer でなく ESI の写しを渡した上で `BPF_F_RDONLY_PROG` を付ければ閉じます。`fdb_map` と `tailcall_ctx_map` には構造の変更が要ります (たとえば plugin から戻った後の組み込み側が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
 
 ### headend map の key
 
@@ -394,7 +394,7 @@ SDK は次の well-known typedef/struct を提供しており、encoder はこ�
 
 SDK の prefix 型には `{"prefix_len": 24, "addr": "10.0.0.0"}` の形も使えます。両方の field が必須で、`prefix_len` は IPv4 で 32、IPv6 で 128 までです。`addr` は field の型のとおりに書くので、`vinbero_ipv4_t` / `vinbero_ipv6_t` でなく `__u8` の配列で宣言した `addr` には hex で書きます (`"0a000000"`)。
 
-JSON の payload は 1 つの object です。`null` と、object の後ろに続くデータは拒否します。省いた field は 0 になるので、すべて 0 に戻すときは `{}` を渡します。BTF の JSON encoder が扱うのは struct、配列、typedef、`const` / `volatile`、1・2・4・8 byte の整数、上の SDK 型です (`pkg/server/plugin_aux_encode.go`)。`enum`、`union`、pointer、bitfield の member は拒否しますが、省いた `enum`、`union`、pointer の member は encode しないので、それらを省く限り JSON でも使えます。bitfield は省いても失敗するため、そのような aux は raw bytes (`--plugin-aux-hex`) で渡してください。`enum`、`union`、pointer を持つ aux の struct も登録は通ります。`enum` を JSON で設定するには、固定幅の整数 (`__u8`、`__u32`) で宣言してください。
+JSON の payload は 1 つの object です。`null` と、object の後ろに続くデータは拒否します。省いた field は 0 になるので、すべて 0 に戻すときは `{}` を渡します。BTF の JSON encoder が扱うのは struct、配列、typedef、`const` / `volatile`、1・2・4・8 byte の整数、上の SDK 型です (`pkg/server/plugin_aux_encode.go`)。`enum`、`union`、pointer、bitfield の member は拒否しますが、省いた `enum`、`union`、pointer の member は encode しないので、それらを省いておけば JSON でも使えます。bitfield は省いても失敗するため、そのような aux は raw bytes (`--plugin-aux-hex`) で渡してください。`enum`、`union`、pointer を持つ aux の struct も登録は通ります。`enum` を JSON で設定するには、固定幅の整数 (`__u8`、`__u32`) で宣言してください。
 
 登録時の検証は `<program>_aux` の型もたどり、次の ELF を拒否します (`pkg/bpf/plugin_aux_layout.go`)。`plugin validate` でも確かめられます。
 
@@ -540,7 +540,7 @@ SRH の無いパケットが `endpoint` の slot に届くのは、中身が IPv
 | `endpoint` の SID (入口からの dispatch、SRH の有無を問わない) | 到着したままのパケットを kernel が転送する場合は drop (`SLOT_EMPTY_DROP`)。それ以外は続く global VRF の headend 判定に進み、encap する entry に一致すれば encap し (その entry の slot も空なら headend の行に従います)、無ければ `XDP_PASS` で kernel へ渡します |
 | `endpoint` の SID (前の local SID からの再 dispatch) | drop (`LOCAL_HANDOFF_DROP`) |
 | `headend_v4` / `headend_v6` (global VRF) | encap 無しのパケットを kernel が転送する場合は drop (`SLOT_EMPTY_DROP`)。それ以外は `XDP_PASS` で kernel へ |
-| `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` で kernel へ渡し、kernel が受信デバイスと ip rule に従って経路を引きます。AC が VRF device に enslave されていない場合や、l3mdev rule より前の rule が別の table を選ぶ場合は main table を引きます。`irb_routed` のパケットは drop (`PKT_PARSE_DROP`) し、asymmetric IRB から L3 転送に切り替わったパケットも対象です |
+| `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` で kernel へ渡し、kernel が受信デバイスと ip rule に従って経路を引きます。AC が VRF device に enslave されていない場合や、l3mdev rule より前の rule がある場合は、main table やその rule が選ぶ table を引くことがあります。`irb_routed` のパケットは drop (`PKT_PARSE_DROP`) し、asymmetric IRB から L3 転送に切り替わったパケットも対象です |
 | `headend_l2` (mode がその slot の BD peer への既知 unicast) | drop (`PKT_PARSE_DROP`)。同じ peer への BUM の複製は組み込みの H.Encaps.L2 で送られる |
 
 ### 登録済み plugin の一覧 (`plugin list`)
