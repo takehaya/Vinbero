@@ -408,7 +408,7 @@ BTF に `<program>_aux` 型が無い場合は raw / index 経路だけが使え�
 |---|---|---|
 | SID の plugin slot が所有する独立 index (`PluginAuxAlloc` + `plugin_aux_index`) | `plugin_aux_index` | そのまま渡せる |
 | `plugin_aux_raw` または `plugin_aux_json` から daemon が確保した aux | `plugin_aux_raw` (末尾の 0 の byte を省き、最低 1 byte) | 渡せる。ただし保留中のアドレスで元の作成が JSON または末尾 0 の bytes だった場合は別のリクエストとして扱われる |
-| control plane plugin (`LocalSID.AuxRaw`) | どちらも返さない (`aux_index` のみ) | 所有者の検査で拒否される |
+| control plane plugin (`LocalSID.AuxRaw`) | `plugin_aux_raw` (末尾の 0 の byte を省き、最低 1 byte) | 渡せない。control plane plugin が所有する SID は `SidFunctionCreate` が拒否する |
 
 ### 独立 aux のライフサイクル (`vinbero plugin aux`)
 

@@ -408,7 +408,7 @@ If the BTF has no `<program>_aux` type, only the raw and index paths are availab
 |---|---|---|
 | Standalone index owned by the SID's plugin slot (`PluginAuxAlloc` + `plugin_aux_index`) | `plugin_aux_index` | Yes, as-is |
 | Daemon-allocated from `plugin_aux_raw` or `plugin_aux_json` | `plugin_aux_raw` (trailing zero bytes stripped, at least 1 byte) | Yes (though for a held address originally created from JSON or trailing-zero bytes, `Get`'s bytes count as a different request) |
-| Control-plane plugin (`LocalSID.AuxRaw`) | Neither (`aux_index` only) | Rejected by the owner check |
+| Control-plane plugin (`LocalSID.AuxRaw`) | `plugin_aux_raw` (trailing zero bytes stripped, at least 1 byte) | No: `SidFunctionCreate` refuses a SID owned by the control-plane plugin |
 
 ### Standalone aux lifecycle (`vinbero plugin aux`)
 
