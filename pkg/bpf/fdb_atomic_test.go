@@ -125,13 +125,14 @@ func TestXDPProgFDBAtomicLearning(t *testing.T) {
 			t.Fatalf("wrong BD/peer after move: got=%v want=%v", got, f.peerSID[i])
 		}
 	}
-	// Local-to-local learning still updates the output interface.
+	// Local-to-local learning still updates the output interface, and
+	// records the VLAN of the frame's circuit.
 	if err := f.h.mapOps.CreateFdb(100, f.mac, &FdbEntry{Oif: 2}); err != nil {
 		t.Fatal(err)
 	}
 	f.h.run(f.local)
 	got, err := f.h.mapOps.GetFdb(100, f.mac)
-	if err != nil || got.Oif != 1 || got.IsRemote != 0 || got.PeerIndex != 0 || got.LastSeen == 0 {
+	if err != nil || got.Oif != 1 || got.IsRemote != 0 || got.PeerIndex != 100 || got.LastSeen == 0 {
 		t.Fatalf("local move: %+v, %v", got, err)
 	}
 	// Legacy synthetic peers predate is_static. Neither learner may make
@@ -194,7 +195,9 @@ func TestXDPProgFDBConcurrentControlPublication(t *testing.T) {
 	})
 	launch(func() error {
 		check := func(entry *FdbEntry) error {
-			local := entry.IsStatic == 0 && entry.IsRemote == 0 && (entry.Oif == 1 || entry.Oif == 2) && entry.PeerIndex == 0
+			// The learner's entry carries its circuit's VLAN; port 2 has no circuit.
+			local := entry.IsStatic == 0 && entry.IsRemote == 0 &&
+				(entry.Oif == 1 && entry.PeerIndex == 100 || entry.Oif == 2 && entry.PeerIndex == 0)
 			remote := entry.IsStatic == 0 && entry.IsRemote == 1 && entry.Oif == 0 && entry.PeerIndex < 2 && entry.BdId == 100
 			static := entry.IsStatic == 1 && entry.IsRemote == 1 && entry.Oif == 0 && entry.PeerIndex == control.PeerIndex && entry.BdId == 100
 			if !local && !remote && !static {

@@ -104,7 +104,7 @@ Local learning in XDP does not overwrite remote entries. This keeps local learni
 | `sid_function_map` | IPv6 prefix (LPM) | action, flavor, aux_index | SID → endpoint function |
 | `sid_aux_map` | aux_index | vrf_ifindex, bd_id, bridge_ifindex | Per-behavior parameters of a SID |
 | `headend_l2_map` | (ifindex, vlan_id) | segments, src_addr, bd_id | Port+VLAN → L2 encap settings |
-| `fdb_map` | (bd_id, MAC) | oif, is_remote, peer_index, bd_id | MAC in a BD → where to send it |
+| `fdb_map` | (bd_id, MAC) | oif, is_remote, peer_index (local: the circuit's VLAN), bd_id | MAC in a BD → where to send it |
 | `bd_peer_map` | (bd_id, index) | headend_entry | Remote PEs in a BD. Index 0 to 31 are flood slots, 32 to 63 are Ethernet Segment peers, and 64 to 127 are unicast-only peers such as those from RT2 |
 | `bd_peer_reverse_map` | (bd_id, src_addr) | peer_index | Reverse lookup from outer src to peer_index |
 

@@ -302,6 +302,10 @@ type MapOperations struct {
 	// table that have been warned about (noteBdLocalEsiOverflow), under
 	// headendL2Lifecycle.
 	bdLocalEsiWarned map[uint16]struct{}
+	// circuitVlans holds the VLANs of each port's circuits in each BD, for
+	// the local FDB entries written here (circuitVlan). Nil until first
+	// read. Guarded by headendL2Lifecycle.
+	circuitVlans map[l2PortKey][]uint16
 
 	// bdPeerLifecycle serializes bd_peer create and delete for the same
 	// reason: the operator RPC path and the BGP applier write the forward,
@@ -3660,7 +3664,8 @@ func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *He
 	m.headendL2Lifecycle.Lock()
 	defer m.headendL2Lifecycle.Unlock()
 	var prev HeadendEntry
-	if m.objs.HeadendL2Map.Lookup(key, &prev) == nil && prev.BdId != entry.BdId {
+	hadPrev := m.objs.HeadendL2Map.Lookup(key, &prev) == nil
+	if hadPrev && prev.BdId != entry.BdId {
 		touched = append(touched, prev.BdId) // the AC left its old BD
 	}
 	var ext BpfHeadendL2ExtVal
@@ -3668,6 +3673,10 @@ func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *He
 	if err := m.objs.HeadendL2Map.Put(key, entry); err != nil {
 		return fmt.Errorf("failed to put headend L2 entry: %w", err)
 	}
+	if hadPrev {
+		m.noteCircuitLocked(prev.BdId, ifindex, vlanID, false)
+	}
+	m.noteCircuitLocked(entry.BdId, ifindex, vlanID, true)
 
 	var zero [ESILen]byte
 	var errs []error
@@ -3732,6 +3741,7 @@ func (m *MapOperations) deleteHeadendL2Locked(key *HeadendL2Key) (uint16, error)
 		return 0, fmt.Errorf("failed to delete headend L2 entry: %w", err)
 	}
 	_ = m.objs.HeadendL2ExtMap.Delete(key)
+	m.noteCircuitLocked(prev.BdId, key.Ifindex, key.VlanId, false)
 	return prev.BdId, nil
 }
 
