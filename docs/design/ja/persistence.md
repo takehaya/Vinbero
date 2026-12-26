@@ -341,6 +341,9 @@ API から登録した BGP の peer と policy の状態、および IRB も、`
 - policy assignment の変更の後の soft reset が失敗した場合 (間に dynamic neighbor の session が切れた場合など)、変更そのものは効いているので保存し、RPC は reset のエラーを返します。reset は `vinbero bgp peer reset --neighbor <peer> --direction soft-in` (または `soft-out`) でやり直してください。global の assignment では peer ごとに行います
 - `do_soft_reset_in` を付けた `PeerUpdate` (`vinbero bgp peer update --do-soft-reset-in`) は、更新が inbound の soft reset を要するとき (peer の policy が、GoBGP がその peer を最後に追加または更新したときに保存したものと違うと GoBGP が答えたとき。それ以降に policy assignment を変えた場合や、export policy だけが変わった場合もそう答えますが、余分な reset に害はありません) に、その reset も行い、`needs_soft_reset_in: false` を返します。付けなければ reset は行わず、`needs_soft_reset_in` で要否を返します。その reset だけが失敗したときは、更新そのものは効いているので、戻さずに保存し、RPC は reset のエラーを返します。reset は `vinbero bgp peer reset --neighbor <peer> --direction soft-in` でやり直してください
 - これらの field より古い vinberod (v0.1.1 以前) は、これらを読まず、次に `state.json` を書くときに消します。そうした downgrade の前に `state.json` の写しを取ってください
+- `runtime_bgp_peers` の記録に `passive_set`、`ebgp_multihop_set`、`add_paths_receive_set` のいずれかがあると、前の版の vinberod は起動しません。
+  downgrade の前に vinberod を止め、`state.json` の写しを取ってから、記録からこれらのキーを取り除いてください。
+  前の版では `passive: false` と `ebgp_multihop: 0` は peer group の設定を引き継ぎ、ADD-PATH receive は `families` を省略したときだけ引き継ぐため、該当する peer の設定を確認してください。
 
 ### 1 つの host で複数の vinberod
 

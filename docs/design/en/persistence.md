@@ -342,6 +342,9 @@ Behavior:
 - A policy assignment change whose soft reset fails afterwards (for example because a dynamic neighbor's session ended in between) is in effect, so it is saved and the RPC returns the reset error. Run the reset again with `vinbero bgp peer reset --neighbor <peer> --direction soft-in` (or `soft-out`), for each peer when the assignment is global
 - `PeerUpdate` with `do_soft_reset_in` (`vinbero bgp peer update --do-soft-reset-in`) also does the inbound soft reset when the update needs one (GoBGP says so when the peer's policy differs from the one GoBGP stored at the peer's last add or update, which also happens after a policy assignment change since then or a change of the export policy alone; the extra reset does no harm), and then answers `needs_soft_reset_in: false`. Without it, no reset is done and `needs_soft_reset_in` says whether one is needed. When only that reset fails, the update is in effect, so it is saved, not undone, and the RPC returns the reset error. Run the reset again with `vinbero bgp peer reset --neighbor <peer> --direction soft-in`
 - A vinberod version older than these fields (v0.1.1 and earlier) does not read them and drops them the next time it writes `state.json`. Keep a copy of `state.json` before such a downgrade
+- The previous version of vinberod refuses to start if a record in `runtime_bgp_peers` contains `passive_set`, `ebgp_multihop_set` or `add_paths_receive_set`.
+  Before downgrading, stop vinberod, back up `state.json` and remove those keys from the records.
+  Check each affected peer because the previous version inherits the group's settings for `passive: false` and `ebgp_multihop: 0` and inherits ADD-PATH receive only if the peer omits `families`.
 
 ### Several vinberod instances on one host
 
