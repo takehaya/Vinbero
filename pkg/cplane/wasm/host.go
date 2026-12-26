@@ -194,7 +194,7 @@ func (i *Instance) logAllowed() bool {
 	if now.Sub(i.logWindow) >= logInterval {
 		if i.logDropped > 0 {
 			i.logger.Warn("dropped log lines from a plugin writing faster than the limit",
-				zap.String("plugin", i.name), zap.Int("dropped", i.logDropped))
+				zap.Int("dropped", i.logDropped))
 		}
 		i.logWindow = now
 		i.logCount = 0
