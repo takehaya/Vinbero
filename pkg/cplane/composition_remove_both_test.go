@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"errors"
+	"maps"
 	"net"
 	"testing"
 	"time"
@@ -472,5 +473,73 @@ func TestCompositionOfPeersKeepsStalePeersPastAFailedFDBRemoval(t *testing.T) {
 	p.RetryPending()
 	if len(f.fdb) != 0 || len(f.peers) != 1 {
 		t.Errorf("after the retry: %d FDB entries and %d BD peers, want 0 and 1", len(f.fdb), len(f.peers))
+	}
+}
+
+// The strict prune that keeps the persistent local SIDs still removes the
+// plugin's headends when its service entries cannot all be removed.
+func TestStrictPruneRemovesHeadendsDespiteAnUplink(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := putComposition(p, desiredComposition(1)); err != nil {
+		t.Fatal(err)
+	}
+	p.strictInputs = true
+	p.localSIDs = newHandoverFixture(t).set
+	if p.pruneFlushesOwner() {
+		t.Fatal("the prune flushes the owner instead of keeping its persistent local SIDs")
+	}
+	f.failFTDelete = true
+	if _, err := p.PruneOutOfScope(t.Context()); err == nil {
+		t.Fatal("the failed uplink removal was not reported")
+	}
+	if got := owned(p, f); len(got) != 0 {
+		t.Errorf("the plugin still owns headends %v", got)
+	}
+}
+
+// failOnePeer is serviceFake with the removal of one BD peer failing.
+type failOnePeer struct {
+	*serviceFake
+	key bpf.BdPeerKey
+}
+
+func (f *failOnePeer) DeleteBdPeerOwned(bd uint16, index uint16, o bpf.OwnerTag) (bool, error) {
+	if (bpf.BdPeerKey{BdId: bd, Index: index}) == f.key {
+		return false, errors.New("BD peer delete failed")
+	}
+	return f.serviceFake.DeleteBdPeerOwned(bd, index, o)
+}
+
+// A flush whose removal of one BD peer fails still removes the others.
+func TestFlushRemovesThePeersBesideOneItCannotRemove(t *testing.T) {
+	f := newServiceFake()
+	owner := bpf.OwnerPluginBundle("compose")
+	var peers []bpf.BdPeerKey
+	for _, bd := range []uint16{100, 200, 300} {
+		idx, err := f.CreateBdPeerAtFreeIndexOwned(bd, &bpf.HeadendEntry{NumSegments: 1, FloodExclude: 1}, [bpf.ESILen]byte{}, [16]byte{}, false, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peers = append(peers, bpf.BdPeerKey{BdId: bd, Index: idx})
+	}
+	for _, failing := range peers {
+		g := newServiceFake()
+		maps.Copy(g.peers, f.peers)
+		maps.Copy(g.peerEntries, f.peerEntries)
+		m := &failOnePeer{serviceFake: g, key: failing}
+		r, err := headend.NewReconciler(m, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := newCompositionMaps(m, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.flush(owner); err == nil {
+			t.Fatal("the failed peer removal was not reported")
+		}
+		if _, ok := g.peers[failing]; len(g.peers) != 1 || !ok {
+			t.Errorf("with %v failing, peers %v are left, want only it", failing, g.peers)
+		}
 	}
 }
