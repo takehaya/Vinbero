@@ -152,11 +152,13 @@ static __always_inline int irb_fib_ret_pass(int ret)
            ret == BPF_FIB_LKUP_RET_UNSUPP_LWT;
 }
 
+// On a remote PE, *out_dst_vlan is the VLAN ID of the destination BD's frames.
 static __always_inline struct headend_entry *irb_lookup_remote_pe(
     const struct bpf_fib_lookup *fib,
     __u32 l3_vrf_id,
     int *out_action,
-    __u32 *out_irb_vrf_id)
+    __u32 *out_irb_vrf_id,
+    __u16 *out_dst_vlan)
 {
     __u32 egress_if = fib->ifindex;
     struct svi_to_bd_val *svi = bpf_map_lookup_elem(&svi_to_bd_map, &egress_if);
@@ -186,6 +188,7 @@ static __always_inline struct headend_entry *irb_lookup_remote_pe(
         *out_action = XDP_PASS;
         return NULL;
     }
+    *out_dst_vlan = svi->vlan_id;
     return pe;
 }
 
@@ -225,16 +228,21 @@ static __always_inline int irb_decrement_l3_ttl(
     return 1;
 }
 
-// Strip 802.1Q tag (when vlan_id != 0) and rewrite Ethernet SMAC/DMAC from fib.
-// Returns 1 on success, 0 on drop (*out_action set to XDP_DROP).
+// Replace the ingress tag (vlan_id != 0) with the destination BD's 802.1Q
+// tag (dst_vlan != 0, priority 0), each side optional, and rewrite Ethernet
+// SMAC/DMAC from fib. Returns 1 on success, 0 on drop (*out_action set to
+// XDP_DROP).
 static __always_inline int irb_rewrite_l2_frame(
     struct xdp_md *ctx,
     __u16 vlan_id,
+    __u16 dst_vlan,
     __be16 inner_proto,
     const struct bpf_fib_lookup *fib,
     int *out_action)
 {
-    if (vlan_id != 0 && bpf_xdp_adjust_head(ctx, (int)sizeof(struct vlan_hdr)) < 0) {
+    int delta = (vlan_id != 0 ? (int)sizeof(struct vlan_hdr) : 0) -
+                (dst_vlan != 0 ? (int)sizeof(struct vlan_hdr) : 0);
+    if (delta != 0 && bpf_xdp_adjust_head(ctx, delta) < 0) {
         *out_action = xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
         return 0;
     }
@@ -249,14 +257,26 @@ static __always_inline int irb_rewrite_l2_frame(
 
     __builtin_memcpy(eth->h_dest, fib->dmac, ETH_ALEN);
     __builtin_memcpy(eth->h_source, fib->smac, ETH_ALEN);
-    if (vlan_id != 0)
-        eth->h_proto = inner_proto;
+    if (dst_vlan == 0) {
+        if (vlan_id != 0)
+            eth->h_proto = inner_proto;
+        return 1;
+    }
+    struct vlan_hdr *vhdr = (struct vlan_hdr *)(eth + 1);
+    if ((void *)(vhdr + 1) > data_end) {
+        *out_action = xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
+        return 0;
+    }
+    eth->h_proto = bpf_htons(ETH_P_8021Q);
+    vhdr->h_vlan_TCI = bpf_htons(dst_vlan);
+    vhdr->h_vlan_encapsulated_proto = inner_proto;
     return 1;
 }
 
 // Asymmetric EVPN IRB: perform VRF FIB lookup, resolve egress SVI -> destination
 // BD -> remote FDB -> remote bd_peer BEFORE mutating any packet byte, then
-// decrement TTL/HopLimit, strip 802.1Q if tagged, rewrite L2 MACs, and return
+// decrement TTL/HopLimit, swap the ingress tag for the destination BD's,
+// rewrite L2 MACs, and return
 // the remote PE headend_entry for the caller's single L2 tail-call site.
 // Marked __noinline so the 64-byte bpf_fib_lookup stack frame and cold branches
 // do not spill registers on try_l2_headend's non-IRB / non-GW-MAC fast paths.
@@ -286,13 +306,14 @@ static __noinline struct headend_entry *irb_asymmetric_resolve(
         return NULL;
     }
 
-    struct headend_entry *pe = irb_lookup_remote_pe(&fib, gw->l3_vrf_id, out_action, out_irb_vrf_id);
+    __u16 dst_vlan = 0;
+    struct headend_entry *pe = irb_lookup_remote_pe(&fib, gw->l3_vrf_id, out_action, out_irb_vrf_id, &dst_vlan);
     if (!pe)
         return NULL;
 
     if (!irb_decrement_l3_ttl(ctx, l3_offset, inner_proto, out_action))
         return NULL;
-    if (!irb_rewrite_l2_frame(ctx, vlan_id, inner_proto, &fib, out_action))
+    if (!irb_rewrite_l2_frame(ctx, vlan_id, dst_vlan, inner_proto, &fib, out_action))
         return NULL;
 
     return pe;
