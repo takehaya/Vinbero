@@ -1734,11 +1734,11 @@ func TestSourcesSwapDuringAPublicationKeepsShownGroups(t *testing.T) {
 func TestSweeperWaitIdleWaitsForAQueuedWake(t *testing.T) {
 	var swept atomic.Int64
 	started := make(chan struct{}, 2)
-	s := startSweeper(func() time.Duration {
+	s := startSweeper(func() time.Time {
 		started <- struct{}{}
 		time.Sleep(time.Millisecond)
 		swept.Add(1)
-		return 0
+		return time.Time{}
 	})
 	defer s.close()
 	for i := range 50 {

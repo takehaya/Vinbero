@@ -2051,7 +2051,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 			return policy.shows(batch.Events[0].GetRoute())
 		}
 		p.worker.onUnhandled = func() { m.replacedUndelivered(p) }
-		p.input.sweeper = startSweeper(func() time.Duration { return m.sweepSources(p) })
+		p.input.sweeper = startSweeper(func() time.Time { return m.sweepSources(p) })
 		sources.wake = p.input.sweeper.wake
 	}
 	p.worker.prepare = func(batch *v1.PluginEventBatch) (*v1.PluginEventBatch, error) {
@@ -2991,7 +2991,7 @@ func (m *Manager) handlerFor(name string) bgp.RouteHandler {
 // lost is reported here, off the BGP watch goroutine, as a dropped event's
 // is: the input is lost and a snapshot owed. Then the condemned groups that
 // are due are removed.
-func (m *Manager) sweepSources(p *plugin) time.Duration {
+func (m *Manager) sweepSources(p *plugin) time.Time {
 	if p.input.sources.report() {
 		p.worker.owe()
 		p.ops.noteStrictInputLoss()
@@ -3001,14 +3001,19 @@ func (m *Manager) sweepSources(p *plugin) time.Duration {
 	m.mu.Lock()
 	m.repayInputRecoveryLocked(p)
 	m.mu.Unlock()
-	for _, expire := range []func() time.Duration{p.ops.expireRestored, p.ops.expireKept} {
-		if wait := expire(); wait > 0 && (next == 0 || wait < next) {
-			next = wait
+	// Expiry and repair can wait for the apply lock or write the maps.
+	// Count that time against every deadline already set.
+	schedule := func(start time.Time, wait time.Duration) {
+		if at := start.Add(wait); wait > 0 && (next.IsZero() || at.Before(next)) {
+			next = at
 		}
 	}
-	if repair := p.ops.repairGroups(time.Now()); repair > 0 && (next == 0 || repair < next) {
-		next = repair
+	for _, expire := range []func() time.Duration{p.ops.expireRestored, p.ops.expireKept} {
+		start := time.Now()
+		schedule(start, expire())
 	}
+	now := time.Now()
+	schedule(now, p.ops.repairGroups(now))
 	return next
 }
 
