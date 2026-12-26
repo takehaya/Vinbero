@@ -642,7 +642,7 @@ func (s *SidFunctionServer) pinnedFunctionIsOurs(loc locator.Locator, prefixBits
 // any other allocation failure, and an address the locator cannot build are
 // not ours.
 func (s *SidFunctionServer) pinnedAddressIsOurs(name string, requested *uint32, allocErr error, id sidhold.Identity) (string, error) {
-	if requested == nil || s.mapOps == nil || id == sidhold.Anonymous ||
+	if requested == nil || s.mapOps == nil || id == "" ||
 		!errors.Is(allocErr, locator.ErrFunctionInUse) {
 		return "", nil
 	}
@@ -663,24 +663,6 @@ func (s *SidFunctionServer) pinnedAddressIsOurs(name string, requested *uint32, 
 		return "", nil
 	}
 	return prefix, nil
-}
-
-// resolveLocatorRef materializes a SID prefix from sidFunc.LocatorRef and
-// returns the rollback that undoes whatever it allocated. It is
-// resolveLocatorRefFor without an identity or a usable check. The shape is
-// action-dependent:
-//
-//   - classic actions: mint a full 128-bit service SID, materialized as a
-//     /128 trigger_prefix (works for both locator behaviors; a uSID
-//     locator's zero-padded /128 is exactly the terminal-uDT/uDX form)
-//   - uN / uT: the uSID locator's own prefix (block + node, e.g. /48).
-//     Nothing is allocated -- the locator prefix IS the trigger.
-//   - uA and the /64-shaped REPLACE behaviors: mint a function CSID from
-//     the uSID locator and materialize block + node + function as a /64.
-//     The allocation doubles as the uSID claim, so claimUsidFunction is
-//     skipped for locator_ref entries.
-func (s *SidFunctionServer) resolveLocatorRef(sidFunc *v1.SidFunction) (func(), error) {
-	return s.resolveLocatorRefFor(sidFunc, sidhold.Anonymous, nil)
 }
 
 // usableFor returns the check an allocation for the request identity id
@@ -1137,6 +1119,7 @@ func (s *SidFunctionServer) entryRemainsAt(addr netip.Addr) bool {
 	}
 	return false
 }
+
 
 // removeOneSidFunction removes one SID and unbinds its proxy return
 // circuit. The circuit is captured before the delete (the aux that holds
