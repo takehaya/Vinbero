@@ -314,7 +314,10 @@ settings:
       max_memory_pages: 2048   # 128 MiB
 ```
 
-headend の容量は宣言を適用するときに確かめ、その宣言の entry を 1 つも書く前に headend の書き込みを拒否します。合成の宣言はまとめて適用するので、headend の書き込みを確かめる前に、宣言しなくなった service の entry を prune し、広告する宣言ならそれまでに広告していた経路も撤回します。書き込みを拒否してもそれらは戻りません。拒否で前の状態が残ることを当てにせず、宣言が map の容量に収まるようにしてください。
+宣言ごとに、各 headend map の容量に収まるように entry 数を決めてください。
+容量を超えると、vinberod はその宣言の headend の entry を 1 件も書かずに書き込みを拒否します。
+合成の宣言では、この時点ですでに以前の経路を撤回し、新しい宣言にない service の entry を削除していることがあります。
+書き込みを拒否しても、これらの経路や entry は元に戻りません。
 
 `max_local_sids` を下げて再起動すると、新しい quota より多くの local SID を持ったままの plugin があり得ます。そうした plugin でも、拒否するのは持っている数を増やす宣言だけです。持っている数を超えない宣言は受け付けます。同じ集合や減らした集合のほか、名前を入れ替えた集合も通ります。plugin は quota に向けて減らせ、scope を狭めたときの撤去も止まりません。持っている数は `vinbero plugin cplane stats` の `SIDS` 列に `持っている数/quota` で出ます。
 
@@ -347,17 +350,17 @@ host は compile の前に、module が宣言する内容を読み、下の固�
 | data segment | 1,048,576 | 71,761 |
 | name section の entry | 1,048,576 | 1,310 (TinyGo。Go は書かない) |
 
-宣言の大きさからは測れない費用があり、上の上限はそれを抑えます。
+host が受け付けるのは WebAssembly 2.0 の encoding です。
+table や global を import する module は登録できません。
+`max_module_bytes` は読み込む module の大きさの上限です。
+host は compile の前に counter と検査処理を追加します。
+追加後の大きさが元の 3 倍に 64 KiB を足した値を超えると、登録を拒否します。
 
-- 型が関数の型である block、loop、if (multi-value block。対応する toolchain はどれも出力しません) は、その型の引数と戻り値の数を関数 1 つの上限に数えます。host が置く code も同じで、counter の差し引きは 2 つと数えます。引数が 1,000 個の型の loop を 3,000 個持つ 12 KB の関数は、compile に 3.6 秒と 391 MiB かかりました。
-- TinyGo は関数の中の map literal の entry をそれぞれ call にするので、数千 entry の literal は上限を超えます (6,000 entry のもので 18,017)。package の水準で宣言すれば、TinyGo は plugin の compile の時点で map を作ります。
-- 分岐や、後ろへ分岐する loop の後で読む local は、byte 数よりはるかに大きな費用がかかります。1,000 個の local を 1,000 個のそうした loop の後で読む 11 KB の関数は約 3 秒と 240 MiB、loop が 2,000 個の 18 KB の関数は 6 秒と 475 MiB かかりました。
-
-そのため、数百 KB の module でも、daemon が compile に数分と数 GB を使うことがあります。
-
-wazero が module のために持つ量は、宣言された数ではなく、読む module の大きさに比例して増え、`max_module_bytes` で抑えられます。ただし、その量は module の何倍にもなりえます。wazero が compile するのは、plugin の設計で述べる counter と検査を host が加えた写しで、写しは読んだ module より大きくなります。SDK の例では 11 から 20 % 大きく、call だけの module では 12 倍までになります (差し引きは 1 つ 20 byte ほどで、2 byte の call の後にも置くため)。そこで host は、写しが元の 3 倍と 64 KiB を超える module を、上限を示す error で拒否します。写しの compile にはその大きさの何倍もの memory と時間がかかり、`call_timeout_ms` はそれを対象にしません。
-
-host は、登録、登録の解除、daemon の停止が共有する lock を取る前に、module を 1 つずつ compile します。そのため、これらはどれも compile を待たず、2 つの compile がその時間と memory を同時に使うこともありません。要求を取り消した登録はすぐに戻りますが、wazero は始めた compile を止めません。compile は最後まで走り、次の登録の compile はそれを待ちます。host は WebAssembly 2.0 の encoding だけを読み、それより後のもの (typed reference、recursive type、table の初期化式)、対応する toolchain がどれも出力しないもの、table や global を import する module (host も WASI も提供しません) を拒否します。
+compile には module の大きさを大幅に上回る memory が必要になることがあります。
+`call_timeout_ms` は compile の時間には適用されません。
+WASM の登録時は 1 件ずつ compile します。
+登録要求を取り消すと呼び出し元にはすぐに制御が戻りますが、次の登録は実行中の compile が終わるまで待ちます。
+compile 中でも plugin の登録を解除したり daemon を停止したりできます。
 
 上限の目安として、MUP の合成 controller (`sdk/examples/cplane-route-composition`) で session (ST1) の数ごとに測った linear memory の大きさ (replay と 200 回の更新の後、複数回の最大) を示します。
 
@@ -374,7 +377,11 @@ host は、登録、登録の解除、daemon の停止が共有する lock を�
 - `max_paths` (input policy、既定 4096) を session の数に ISD などの経路を足した数以上に。
 - `quotas.max_headend_entries` (既定 4096) を下りの entry と上りの entry の合計以上に (共有される MUP の gate は数えません)。
 - `max_memory_pages` (既定 1024、64 MiB) を、その session 数について上の表が示す MiB の 16 倍 (1 MiB は 16 page) 以上にし、余裕を足す。
-- `headendv4.capacity` / `headendv6.capacity` (既定 1024) を、その family の下りの entry と、上りの entry が 1 つずつ取る `/32` の gate を合わせた数以上に。既定の 1024 には 8,192 個の v4 の下りが入りません。
+- `headendv4.capacity` と `headendv6.capacity`（既定は各 1024）は、family ごとに下りの entry 数を数えて決めます。
+  IPv4 では VRF ごとに、上りの endpoint のアドレス 1 つにつき `/32` を 1 件足します。
+  同じ VRF で同じアドレスを使う上りはこの entry を共有します。
+  pin した map の容量を変える前に、[再構築の手順](persistence.md#pin-の互換条件)を確認してください。
+  容量が合わないと vinberod は起動できません。
 - `call_timeout_ms` (既定 2000): replay の後に経路が変わる呼び出しは毎回すべての session を評価し直し、replay を終えてすべての session を初めて評価する呼び出しが最も長くかかります。負荷の高い server の 2 core では、8,192 session で既定の大半を使い、16,384 session で超えました。8,192 前後より多い session を持つときや、遅い host、負荷の高い host では、memory と合わせて上げます。
 
 timeout を過ぎた呼び出しは instance を止めて出力を撤去し、再起動後の replay も同じだけかかるので、再起動を繰り返した後に plugin は止まったままになります。
@@ -404,7 +411,7 @@ speaker 自身の identity と、何を originate するかの設定です。
 | `local_asn` | uint32 | — | この node が名乗る AS |
 | `router_id` | string | — | BGP Identifier で、IPv4 の address です。BGP を有効にしたときは必須で、正しい値が無いと speaker は起動しません |
 | `listen_port` | int32 | `-1` | 相手からの session を受ける TCP の port。`-1` は listener を開かず、host の BGP daemon と同居して自分からだけ接続します。`0` は 179 です。listener は設定した peer を追加した後に開きます |
-| `source_locator` | string | — | BGP が入れた headend の SRv6 encap の外側の送信元を base から与える locator の名前。prober が `next_hop` を読まないときの送信元にもなります。locator より先に受けた経路は、登録された時点で書きます。EVPN では base を各 binding の `default_locator` と揃えてください。受ける側は受けた SID の locator で逆引きの map を引くので、違う base では見つからず、遠くの MAC の学習に失敗します |
+| `source_locator` | string | — | BGP が設定した headend で SRv6 encap の外側の送信元に base を使う locator の名前。prober が `next_hop` を使えないときの送信元にもなります。先に受けた経路は locator の登録時に書き込みます |
 | `auto_advertise` | bool | `false` | binding の `redistribute` が選ぶ VRF 内の経路を、`BgpRouteService` の呼び出しなしで広告する |
 | `evpn_auto_advertise` | bool | `false` | ローカルで学習した bridge の MAC (RT2)、bridge domain の RT3、`rd` を持つ local attached の Ethernet Segment ごとの RT4 を、RPC なしで広告する |
 | `next_hop` | string | — | exporter が originate する経路の BGP next hop。EVPN の RT4 だけは、どの PE も DF の候補を同じ順に並べられるよう、Ethernet Segment の `local_pe_src_addr` を使います。この PE 自身の、local な interface に付いた address です。`auto_advertise` では必須で、広告に使える IPv6 address が無いと exporter は起動しません。EVPN auto-advertise でも、これが無いと bridge domain を有効にできませんが、起動時はその失敗を log に出して node の残りは起動します。IPv4、`::`、loopback、link-local、multicast は拒否し、locator の base は使えません |
@@ -412,8 +419,20 @@ speaker 自身の identity と、何を originate するかの設定です。
 | `underlay_max_prefixes` | uint32 | `0` | 広告する underlay の prefix の上限。0 で無制限 |
 | `sr_policy_max_policies` | uint32 | `0` | `SrPolicyService` が持つ local の SR Policy の上限。0 で無制限。超える作成は、このキーを示す error で失敗します |
 | `mup_max_routes` | uint32 | `0` | `MupService` が originate する local の MUP 経路の上限。0 で無制限。超える作成は、このキーを示す error で失敗します |
-| `mup_default_allow` | bool | `false` | binding がその family を宣言していても、route target がどの binding にも一致しない T1ST と T2ST を install する。無ければそうした経路は捨てます。どの binding も宣言していない family は、どちらでも global VRF に入ります。filter は宣言した family ごとで (`mup_ipv4` は `mup_ipv6` を絞りません)、T1ST と T2ST だけが対象です。ISD と DSD は通りません。MUP の family を宣言しない旧形式から移行する間の逃げ道です |
+| `mup_default_allow` | bool | `false` | import RT に一致しない T1ST と T2ST を global VRF に入れる |
 | `opaque_families[]` | list | 空 | plugin が定義する MP-BGP の family。session の開始前に登録します (下記) |
+
+T1ST と T2ST は `mup_ipv4` と `mup_ipv6` に分けて絞り込みます。
+対象は、いずれかの binding に RT が 1 つ以上ある family です。
+export 専用の RT も数えます。
+`mup_ipv4: {}` のような空の指定では RT は増えません。
+import RT に一致しない経路は、その family に RT がないか `mup_default_allow` が `true` なら global VRF に入ります。
+それ以外の場合、一致しない経路は破棄します。
+ISD と DSD はこの絞り込みの対象外です。
+
+End.DT2 で遠くの MAC を学習するには、`source_locator` と各 EVPN binding の `default_locator` の base を揃えます。
+base が異なると警告が出ることがありますが、EVPN の広告はできます。
+受信側の PE も RT2 の経路を FDB に登録できます。
 
 ```yaml
 bgp:
@@ -445,7 +464,19 @@ NLRI を control-plane plugin が定義する family です。session の開始�
 
 NLRI は 256 byte までです。これらの規則に反する指定は起動を止めます。
 
-`fixed_len` があるとき、key は NLRI の先頭 `key_bytes` byte で、0 なら NLRI 全体です。長さで区切る形式 (`fixed_len: 0`) では、`key_bytes: 0` は NLRI 全体を key にします。0 でない値は `header_before_len + length_field_len` 以上かつ `length_field_len` より大きくなければなりません。key は長さの field より前の byte と後ろの byte からなり、長さの field 自身を含まず、空になりません。header が無く長さが 1 byte なら `key_bytes: 1` は拒否され、`[2,44,45]` に `key_bytes: 2` を書くと key は `44` です。`fixed_len` があるときは `header_before_len` も `length_field_len` も書けません。`has_rd` のときは、RD の 8 byte が長さの field と重なってはならず、`key_bytes` が 0 でなければ key に、fixed NLRI なら `fixed_len` に収まらなければなりません。
+固定長の場合は `fixed_len` を指定し、`header_before_len` と `length_field_len` は省略します。
+NLRI の先頭から `key_bytes` byte が key です。
+`key_bytes` の上限は `fixed_len` です。
+0 なら NLRI 全体を使います。
+
+長さで区切る形式（`fixed_len: 0`）でも、`key_bytes: 0` なら NLRI 全体が key です。
+0 以外の `key_bytes` は `header_before_len + length_field_len` 以上で、かつ `length_field_len` より大きい値にします。
+NLRI の先頭からその byte 数だけ取り、長さの field を除いたものが key です。
+header がなく長さが 1 byte なら、`key_bytes: 1` は key が空になるため指定できません。
+`[2,44,45]` に `key_bytes: 2` を指定すると key は `44` です。
+
+`has_rd: true` のときは、どちらの形式でも RD の 8 byte すべてを key に収めます。
+RD と長さの field は重ねられません。
 
 ### `bgp.peers[]`
 
@@ -462,7 +493,7 @@ neighbor 1 つにつき 1 つの entry です。`neighbor` と `neighbor_interfa
 | `remote_port` | uint32 | `0` (179) | 相手の TCP port。0..65535 で、0 は 179 |
 | `families` | 文字列の list | 空 | negotiate する family。`vpnv4`、`vpnv6`、`ipv4_unicast`、`ipv6_unicast`、`sr_policy_ipv6`、`evpn`、`mup_ipv4`、`mup_ipv6` と `bgp.global.opaque_families` の名前。空なら peer group の list、それが無ければ相手の address の unicast family (unnumbered peer では両方) |
 | `passive` | bool | `false` | 自分からは接続せず、相手の接続だけを受ける |
-| `connect_retry_sec` | uint32 | `5` | ConnectRetry の timer。GoBGP 自身の既定は 120 です |
+| `connect_retry_sec` | uint32 | `5` | ConnectRetry の timer |
 | `add_paths_receive` | bool | `false` | ADD-PATH receive (RFC 7911) を negotiate し、1 つの prefix に複数の path を受け取れるようにする |
 | `ebgp_multihop` | uint32 | `0` | multihop の eBGP session の TTL (0..255)。0 は single-hop です |
 | `admin_down` | bool | `false` | peer を設定したまま、session を開始しない |
@@ -506,7 +537,9 @@ session 1 つ分の TCP-MD5 か TCP-AO です。secret は参照だけを書き�
 | `tcp_ao_keychain` | string | — | `bgp.tcp_ao_keychains[]` の entry の名前。`tcp_ao` では必須です |
 | `tcp_ao_send_id` | uint32 | `0` | この peer が送信に使う key (0..255) |
 
-mode ごとに書ける field は決まっています。`none` は secret も keychain も取らず、`md5` は `md5_password_ref` だけ、`tcp_ao` は keychain と send ID だけで、ほかの mode に書いた send ID は無視します。peer group と違う mode は、どちらも `md5` か `tcp_ao` を書いたときに衝突します。`mode: none` や `auth` の無い peer は、group の認証を切るのではなく、group の mode と secret を引き継ぎます。send ID が 0 の `tcp_ao` の peer は、send ID が 0 でない group と衝突します。secret は session の開始前に読み、読めなければ起動を止めます。pending の peer だけは待ち続け、その理由で再試行します。`file:` の secret は、絶対 path の通常のファイルで、末尾の改行を 1 つ除いた値が 80 byte 以下でなければなりません。root か daemon の利用者が所有し、path に symlink が無く、group と other の permission bit が 0 でなければなりません。そうでなければ起動に失敗します。keychain の `master_key_ref` も同じ規則です。`tcp_ao` の peer の send ID は、既定の 0 でも、その keychain の key でなければなりません。
+mode ごとに書ける field は決まっています。`none` は secret も keychain も取らず、`md5` は `md5_password_ref` だけ、`tcp_ao` は keychain と send ID だけです。
+MD5 を使う場合や認証しない場合に `tcp_ao_send_id` が 0 以外なら、vinberod は警告を出してその値を無視します。
+peer group と違う mode は、どちらも `md5` か `tcp_ao` を書いたときに衝突します。`mode: none` や `auth` の無い peer は、group の認証を切るのではなく、group の mode と secret を引き継ぎます。send ID が 0 の `tcp_ao` の peer は、send ID が 0 でない group と衝突します。secret は session の開始前に読み、読めなければ起動を止めます。pending の peer だけは待ち続け、その理由で再試行します。`file:` の secret は、絶対 path の通常のファイルで、末尾の改行を 1 つ除いた値が 80 byte 以下でなければなりません。root か daemon の利用者が所有し、path に symlink が無く、group と other の permission bit が 0 でなければなりません。そうでなければ起動に失敗します。keychain の `master_key_ref` も同じ規則です。`tcp_ao` の peer の send ID は、既定の 0 でも、その keychain の key でなければなりません。
 
 ### `bgp.peers[].bfd.*`
 
@@ -542,9 +575,25 @@ session 1 つ分の BFD です。
 | `import_policies` / `export_policies` | 文字列の list | 空 | 所属する peer の session に順に当てる policy。peer ごとの assignment は、その neighbor と向きについてこれを置き換えます (`bgp.policy_assignments[]` を参照) |
 | `default_import_action` / `default_export_action` | string | 空 | どの policy にも一致しなかった経路の扱い。`accept` か `reject` で、空ならそのまま通します |
 
-`hold_time_sec` を書かない所属 peer は group の値を使うので、`keepalive_sec` だけは書けません。自分の `hold_time_sec` を書けば `keepalive_sec` も書け、省略した `keepalive_sec` はその 3 分の 1 になります。
+peer が `hold_time_sec` を省略するか 0 にすると、group の値を引き継ぐため、`keepalive_sec` だけは指定できません。
+peer に 0 以外の `hold_time_sec` を指定すれば、`keepalive_sec` も指定できます。
+省略時はその 3 分の 1 です。
 
-所属 peer に書いた値が勝つのは、0 でない値のときだけです。Vinbero は値を GoBGP に渡し、GoBGP は 0 を書いていないものとして group の値で埋めます。そのため、group が `passive` を有効にしているときに `false` を書いて切り、`ebgp_multihop` を `0` に戻し、`hold_time_sec: 0` と書いて短くすることはできません。自分の 0 でない値だけが勝ちます。`add_paths_receive` を引き継ぐのは、所属 peer が `families` を書かないときだけです。自分の `families` を書く peer は `add_paths_receive: true` も自分で書いてください。
+静的な peer は、`passive`、`ebgp_multihop`、`add_paths_receive` のうち省略した項目を peer group から引き継ぎます。
+peer に `families` を指定した場合も同じです。
+dynamic neighbor は常に passive です。
+
+**更新時に YAML の peer 設定を確認してください。**
+更新後は `passive: false` の peer が自分から接続するようになります。
+`ebgp_multihop: 0` の peer は 1 hop で接続します。
+引き続き group の値を使うには、起動時の警告に出た項目を peer の設定から削除します。
+group で ADD-PATH の受信が有効なら、`families` を指定した peer も更新後はその設定を引き継ぎます。
+受信を無効のままにするには、peer に `add_paths_receive: false` を指定します。
+実行時に追加して保存した peer で独自の family を指定していた場合は、更新前の ADD-PATH の受信設定が残ります。
+
+**以前の版に戻す前に**、vinberod を停止して `state.json` のバックアップを取ります。
+以前の版は `runtime_bgp_peers` に `passive_set`、`ebgp_multihop_set`、`add_paths_receive_set` があると起動できません。
+保存した peer からこの 3 項目を削除し、対象の peer の設定を確認してから起動してください。
 
 ### `bgp.dynamic_neighbors[]`
 
@@ -620,7 +669,10 @@ mask の長さをどちらも省略すると、その prefix 自身の長さで�
 | `policies` | 文字列の list | 順に当てる policy。どれも存在し、1 回だけ書きます |
 | `default_action` | string | 必須。どの policy にも一致しなかった経路の扱いで、`accept` か `reject` です |
 
-target と direction が同じ entry が 2 つあると起動を止めます。assignment は、その向きについて peer の group が当てるものを置き換えます。`policies: []` でも group の list は混ざりません。所属 peer に残したい group の policy は assignment にも並べてください。並べなければ、`default_action` だけでその経路を決めます。
+target と direction が同じ assignment が 2 つあると起動できません。
+peer に assignment を指定すると、その向きの group の policy 一覧を置き換えます。
+残したい group の policy は assignment にも並べます。
+すべての経路を `default_action` だけで決めるのは、一覧が空（`policies: []`）のときです。
 
 ### `bgp.vrf_bindings[]`
 
@@ -630,7 +682,7 @@ VRF と route target の binding を、BGP session が経路を受け取り始�
 |---|---|---|---|
 | `vrf_name` | string | — | binding が属する VRF。必須で、ファイルの中で重複できません |
 | `rd` | string | — | auto-advertise が originate する経路の route distinguisher。auto-advertise には必須で、受信だけの binding は省略できます |
-| `default_locator` | string | — | VRF の service SID を作る locator。auto-advertise では `endpoint_behavior` が plugin の SID を指す場合を除いて必須で、EVPN auto-advertise でも必須です。受信だけの binding は省略できます。EVPN では base を `bgp.global.source_locator` と揃えてください (そちらを参照) |
+| `default_locator` | string | — | VRF の service SID を作る locator。auto-advertise では `endpoint_behavior` が plugin の SID を指す場合を除いて必須で、EVPN auto-advertise でも必須です。受信だけの binding は省略できます。End.DT2 で MAC を学習するには `bgp.global.source_locator` と base を揃えます |
 | `families.<name>.route_targets[].rt` | string | — | その family の route target。`<name>` は `vpnv4`、`vpnv6`、`evpn`、`mup_ipv4`、`mup_ipv6`、または RD を持つ opaque family です |
 | `families.<name>.route_targets[].direction` | string | both | `import`、`export`、`both`。空は `both` です |
 | `import_rts` / `export_rts` | 文字列の list | 空 | 旧形式の平らな書き方。`vpnv4` と `vpnv6` にだけ展開するので、EVPN の binding は `families` で書きます。`families` とは併用できません |
@@ -638,7 +690,7 @@ VRF と route target の binding を、BGP session が経路を受け取り始�
 | `max_prefixes` | uint32 | `0` | この VRF について auto-advertise が originate する prefix の上限で、その bridge domain の RT2 の広告にも別に同じ値が効きます。どちらも 0 で無制限です。MAC だけの経路と MAC+IP の経路はそれぞれ 1 つを使い、VPN と RT5 の prefix は 1 つの数え上げを共有します |
 | `mup_gtp4_source_prefix` | string | 空 | IPv6 の prefix で、/96 まで。MUP の GTP4 downlink の外側の送信元で、session の IPv4 anchor の前に置きます (RFC 9433 §6.6)。`rd` が必要です |
 | `endpoint_behavior` | uint32 | `0` | `0` は `default_locator` の service SID を使う組み込みの End.DT4 / End.DT6。それ以外は control-plane plugin が使う 0x8000–0xFFFE の codepoint で、plugin が SID を持つまで何も広告しません |
-| `evpn_rt5.enabled` | bool | `false` | この VRF の prefix を EVPN RT5 でも広告する。`auto_advertise`、`redistribute` の list、この binding の EVPN の export RT が必要で、どれかが無いと何も広告しません。`endpoint_behavior` とは併用できません |
+| `evpn_rt5.enabled` | bool | `false` | この VRF の prefix を EVPN RT5 でも広告する。RT5 には `auto_advertise`、空でない `redistribute`、この binding の EVPN の export RT が必要です。VPN の広告にはその family の RT を使います。`endpoint_behavior` とは併用できません |
 | `evpn_rt5.use_dt46` | bool | `false` | VRF の End.DT4 / End.DT6 ではなく End.DT46 の SID で広告する |
 | `evpn_rt5.router_mac` | string | — | RT5 に載せる Router の MAC address (48 bit) |
 
