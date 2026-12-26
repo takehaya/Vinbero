@@ -4002,24 +4002,25 @@ type AgedFdbEntry struct {
 // refreshes independent of the forwarding identity. The second lookup avoids
 // deleting entries already observed as fresh; refresh-versus-delete is not atomic.
 //
-// keep, when set, leaves the locally learned entries it selects. A remote entry
-// ages regardless, even if its MAC is also kept locally.
-func (m *MapOperations) AgeFdbEntries(maxAgeNs uint64, keep func(FdbKey) bool) ([]AgedFdbEntry, error) {
+// keep, when set, leaves the locally learned entries it selects; it is asked
+// with the key and the entry's port. A remote entry ages regardless, even if
+// its MAC is also kept locally.
+func (m *MapOperations) AgeFdbEntries(maxAgeNs uint64, keep func(k FdbKey, oif uint32) bool) ([]AgedFdbEntry, error) {
 	return m.ageFdbEntries(maxAgeNs, func(k FdbKey, e FdbEntry) bool {
-		return keep == nil || e.IsRemote != 0 || !keep(k)
+		return keep == nil || e.IsRemote != 0 || !keep(k, e.Oif)
 	})
 }
 
 // AgeLocalFdbEntries is AgeFdbEntries restricted to the locally learned
 // entries of the BDs inBD accepts, leaving those keep selects (nil: none).
-func (m *MapOperations) AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(FdbKey) bool) ([]AgedFdbEntry, error) {
+func (m *MapOperations) AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(k FdbKey, oif uint32) bool) ([]AgedFdbEntry, error) {
 	return m.ageFdbEntries(maxAgeNs, func(k FdbKey, e FdbEntry) bool {
-		return e.IsRemote == 0 && inBD(k.BdId) && (keep == nil || !keep(k))
+		return e.IsRemote == 0 && inBD(k.BdId) && (keep == nil || !keep(k, e.Oif))
 	})
 }
 
 // LocalFdbSeen reports whether a local entry exists for the MAC and, when
-// withinNs is non-zero, whether XDP saw it that recently.
+// withinNs is non-zero, whether XDP or the bridge refreshed it that recently.
 func (m *MapOperations) LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs uint64) bool {
 	var e FdbEntry
 	if err := m.objs.FdbMap.Lookup(buildFdbKey(bdID, mac), &e); err != nil || e.IsRemote != 0 {
@@ -4284,13 +4285,17 @@ func (m *MapOperations) putBdPeerReverseLocked(bdID, index uint16, esi [ESILen]b
 }
 
 // putBdPeerL2ExtLocked writes the ESI ext entry of the peer at index in
-// bdID, or deletes a stale one when esi is all-zero (single-homing). The
-// caller holds bdPeerLifecycle.
+// bdID, or deletes a stale one when esi is all-zero (single-homing). A
+// failed delete is returned: with a stale ESI left, the data plane would go
+// on treating a single-homed peer as one on that Ethernet segment. The caller holds
+// bdPeerLifecycle.
 func (m *MapOperations) putBdPeerL2ExtLocked(bdID, index uint16, esi [ESILen]byte) error {
 	var zero [ESILen]byte
 	extKey := &BpfBdPeerL2ExtKey{BdId: bdID, Index: index}
 	if esi == zero {
-		_ = m.objs.BdPeerL2ExtMap.Delete(extKey)
+		if err := m.objs.BdPeerL2ExtMap.Delete(extKey); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("delete stale bd peer L2 ESI ext: %w", err)
+		}
 		return nil
 	}
 	ext := &BpfBdPeerL2ExtVal{Esi: esi}

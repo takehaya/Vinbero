@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -121,19 +122,20 @@ func TestBridgeReplayerRepeatsAFailedRun(t *testing.T) {
 }
 
 // A bridge replay covers the bridge domains whose binding exports EVPN, and
-// only those.
+// only those, in one replay.
 func TestEVPNBridgeReplayCoversExportingBridgeDomains(t *testing.T) {
 	facets := map[string]vrf.Bridge{
 		"evi-100": {Name: "br100", BdID: 100, Ifindex: 5},
 		"evi-200": {Name: "br200", BdID: 200, Ifindex: 6},
+		"evi-300": {Name: "br300", BdID: 300, Ifindex: 7},
 	}
-	var replayed []int
+	var replayed [][]int
 	failing := 0
 	coord := server.NewEvpnCoordinator(nil,
 		func(name string) (vrf.Bridge, bool) { br, ok := facets[name]; return br, ok },
-		func(ifindex int) error {
-			replayed = append(replayed, ifindex)
-			if ifindex == failing {
+		func(ifindexes ...int) error {
+			replayed = append(replayed, ifindexes)
+			if slices.Contains(ifindexes, failing) {
 				return errors.New("dump interrupted")
 			}
 			return nil
@@ -147,12 +149,13 @@ func TestEVPNBridgeReplayCoversExportingBridgeDomains(t *testing.T) {
 		{VRFName: "evi-100", Families: evpn(vrfbgp.DirectionImport | vrfbgp.DirectionExport)},
 		{VRFName: "evi-200", Families: evpn(vrfbgp.DirectionImport)},
 		{VRFName: "no-bridge", Families: evpn(vrfbgp.DirectionExport)},
+		{VRFName: "evi-300", Families: evpn(vrfbgp.DirectionExport)},
 	}
 	if ok := evpnBridgeReplay(func() []vrfbgp.Binding { return bindings }, coord)(); !ok {
 		t.Error("a replay that reached every bridge reported a failure")
 	}
-	if !slices.Equal(replayed, []int{5}) {
-		t.Errorf("replayed bridges %v, want only the exporting bridge domain's, [5]", replayed)
+	if want := [][]int{{5, 7}}; !reflect.DeepEqual(replayed, want) {
+		t.Errorf("replays %v, want one of the exporting bridge domains' bridges, %v", replayed, want)
 	}
 	failing = 5
 	if ok := evpnBridgeReplay(func() []vrfbgp.Binding { return bindings }, coord)(); ok {

@@ -190,15 +190,17 @@ func (c *chanMACSink) next(t *testing.T) macEvent {
 // transient error, and events with no bridge domain or a non-unicast MAC are
 // not local MACs.
 type errThenFdbEvents struct {
-	fails  int
-	ch     chan bpf.FdbEvent
-	closed chan struct{}
-	once   sync.Once
+	failedAt []time.Time
+	fails    int
+	ch       chan bpf.FdbEvent
+	closed   chan struct{}
+	once     sync.Once
 }
 
 func (s *errThenFdbEvents) Read() (bpf.FdbEvent, error) {
 	if s.fails > 0 {
 		s.fails--
+		s.failedAt = append(s.failedAt, time.Now())
 		return bpf.FdbEvent{}, errors.New("ring buffer read failed")
 	}
 	select {
@@ -230,6 +232,13 @@ func TestFDBWatcherXDPEventsSkipInvalidAndSurviveErrors(t *testing.T) {
 	want := macEvent{bdID: 100, mac: mac.String(), added: true}
 	if got := sink.next(t); got != want {
 		t.Fatalf("first delivered event = %+v, want %+v", got, want)
+	}
+	// The same goroutine delivered the event after both failed reads.
+	if len(src.failedAt) != 2 {
+		t.Fatalf("read errors at %v, want two failures", src.failedAt)
+	}
+	if gap := src.failedAt[1].Sub(src.failedAt[0]); gap < xdpEventRetryWait {
+		t.Errorf("read retried after %v, want at least %v", gap, xdpEventRetryWait)
 	}
 	if len(ops.created) != 0 {
 		t.Errorf("XDP events wrote fdb_map: %v", ops.created)
@@ -268,10 +277,10 @@ func TestStartWithAgingIntervalStopsCleanly(t *testing.T) {
 }
 
 // DumpBridge propagates a failure to list the bridge's kernel FDB instead of
-// replaying an empty set.
+// replaying an empty set, and does not list fdb_map for nothing.
 func TestDumpBridgeReturnsBridgeListError(t *testing.T) {
 	sink := &fakeMACSink{}
-	w, _ := newSinkTestWatcher(sink)
+	w, ops := newSinkTestWatcher(sink)
 	w.neighList = func(int, int) ([]netlink.Neigh, error) {
 		return nil, errors.New("results may be incomplete or inconsistent")
 	}
@@ -280,6 +289,9 @@ func TestDumpBridgeReturnsBridgeListError(t *testing.T) {
 	}
 	if len(sink.events) != 0 {
 		t.Errorf("a failed listing replayed %+v", sink.events)
+	}
+	if ops.localLists != 0 {
+		t.Errorf("fdb_map was listed %d times for a replay left with no bridge domain", ops.localLists)
 	}
 }
 
