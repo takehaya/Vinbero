@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
 )
 
@@ -78,12 +79,17 @@ func (p *PluginOps) checkForwardingQuotaLocked(g *groupTxn, services int) error 
 	return nil
 }
 
+func refusedMUPAddition(err error) bool {
+	var quota *QuotaError
+	return errors.As(err, &quota) || errors.Is(err, ErrLeaseHeld) || errors.Is(err, bpf.ErrEntryOwnerMismatch)
+}
+
 func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	d, err := p.normalizeComposition(txn.composition)
 	goal := &forwardingGoal{txn: txn, desired: d}
 	if err == nil {
 		err = p.checkForwardingLocked(goal)
-		if err != nil && d.pruneMUP && !p.isStale(txn) {
+		if d.pruneMUP && refusedMUPAddition(err) && !p.isStale(txn) {
 			if pruneErr := p.pruneMUPOmissionsLocked(txn.composition); pruneErr != nil {
 				err = fmt.Errorf("%w (MUP removal: %v)", err, pruneErr)
 			}

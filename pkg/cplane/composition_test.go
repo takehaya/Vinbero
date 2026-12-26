@@ -633,3 +633,23 @@ func TestMUPWithdrawalsOnOwnerConflictAreOptIn(t *testing.T) {
 		}
 	}
 }
+
+func TestMUPDuplicateDoesNotWithdrawSessions(t *testing.T) {
+	p, f := compositionOps(t)
+	old := headendComposition(1, "10.0.0.1/32")
+	old.PruneMupOnRefusal = true
+	if err := putComposition(p, old); err != nil {
+		t.Fatal(err)
+	}
+	next := headendComposition(2, "10.0.0.2/32", "10.0.0.2/32")
+	next.PruneMupOnRefusal = true
+	if err := putComposition(p, next); err == nil || f.v4["10.0.0.1/32"] == nil {
+		t.Fatalf("duplicate removed the accepted session: %v", err)
+	}
+}
+
+func TestMUPInventoryErrorIsNotARefusal(t *testing.T) {
+	if refusedMUPAddition(errors.New("owner map unavailable")) {
+		t.Fatal("a map read failure would prune working sessions")
+	}
+}

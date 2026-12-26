@@ -399,8 +399,8 @@ entry を書き直します。成功したら記録を作り直します。
 差分でも検査は省きません。宣言の全 entry について scope、prefix の正規化と
 重複、VRF、quota (宣言の件数と、宣言しなかった family で持っている件数の
 合計) を検査し、全 key の lease を取ります。他 owner が lease を持つ key は、
-値が変わっていなくても宣言ごと拒否します。書く key は書く前に BPF の owner
-map でも owner を確かめ、1 つでも他 owner なら何も書かずに拒否します。書き
+値が変わっていなくても追加と更新を拒否します。書く key は書く前に BPF の owner
+map でも owner を確かめ、1 つでも他 owner なら単独の集合からの撤去だけを適用します。書き
 込みと削除そのものも BPF 側で owner を検査します。同じ entry について省く
 のは、owner の lookup と書き直しだけです。
 
@@ -420,10 +420,11 @@ BPF の owner map で owner を確かめるのは書く key だけです。書�
 
 途中で失敗したときの記録は次のとおりです。
 
-- 検査、quota、所有権、lease での拒否は map に触る前なので、記録を残します。
+- map に触れずに拒否した場合は、記録を残します。
   plugin の次の宣言は、上の条件 (記録の期限切れなど) で全量 apply になる場合を除き、
   これまでどおり差分で適用します。
 - map を変え始めた後の失敗では、その apply の family の記録を捨てます。
+  追加を拒否して、宣言から外れた key を撤去した場合も同じです。
   どこまで書けたかは map を読み直さないと分からないためです。次の宣言は
   全量 apply になり、map から差分を求め直して収束します。
 
@@ -1209,7 +1210,8 @@ binding の変更を各 plugin に反映している間に登録し
 容量のために追加できなくても、宣言から外れた owner の entry は削除します。host は拒否を
 通知し、追加も値の変更も行いません。quota を引き下げた後も、削除だけなら残る数が上限を
 超えていても適用します。形式に誤りがある宣言では何も変えません。group や composition を
-拒否したときは従来の転送を残します。
+拒否したときは従来の転送を残します。ただし MUP の controller が
+`prune_mup_on_refusal` で別途求めた撤去は適用します。
 
 `headend_v4_map` の key は `{vrf_id, prefix}` です。plugin は entry ごとに
 VRF を名前で宣言でき (`PluginHeadendEntry.vrf`、SDK の `HeadendEntry.VRF`)、

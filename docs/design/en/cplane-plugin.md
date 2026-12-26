@@ -414,9 +414,9 @@ in the listing, and rewrites every declared entry. On success it rebuilds the re
 An incremental apply skips no checks. For every entry in the declaration it checks scope,
 prefix normalization and duplicates, VRF, and quota (the count in the declaration plus the
 count held in families not declared), and takes the lease on every key. A key whose lease
-another owner holds makes the whole declaration fail, even if its value has not changed.
+another owner holds blocks additions and updates, even if its value has not changed.
 Each key to be written is also checked against the BPF owner map before writing, and if even
-one belongs to another owner, nothing is written and the declaration is refused. The writes
+one belongs to another owner, only removals from a standalone set can proceed. The writes
 and deletes themselves are owner-checked on the BPF side too. For identical entries, only
 the owner lookup and the rewrite are skipped.
 
@@ -436,11 +436,10 @@ again at the next full apply.
 
 The record after a failure partway:
 
-- A refusal by checks, quota, ownership or lease happens before the map is touched, so the
-  record stays. The plugin's next declaration is applied as a difference as before, unless one
+- A refusal that leaves the map untouched also leaves the record in place. The plugin's next declaration is applied as a difference as before, unless one
   of the conditions above (an expired record, for one) calls for a full apply.
 - On a failure after the map started to change, the record for that apply's family is
-  discarded. How far the writes got is unknown without re-reading the map. The next
+  discarded. This includes removing omitted keys when additions are refused. How far the writes got is unknown without re-reading the map. The next
   declaration becomes a full apply, recomputes the difference from the map, and converges.
 
 "The previous set" is therefore the set of the last successful apply, and after a failure
@@ -1252,7 +1251,7 @@ even when an ownership conflict, lease, quota or map capacity prevents additions
 reports the refusal and writes no new or changed values. A change that only removes entries
 can proceed after a quota reduction even if the remaining count still exceeds the limit.
 A malformed declaration changes nothing. A refused group or composition keeps its previous
-forwarding.
+forwarding unless the MUP controller also requests withdrawals with `prune_mup_on_refusal`.
 
 The key of `headend_v4_map` is `{vrf_id, prefix}`. A plugin can declare a VRF by name per entry
 (`PluginHeadendEntry.vrf`, `HeadendEntry.VRF` in the SDK); omitting it or writing `global` means
