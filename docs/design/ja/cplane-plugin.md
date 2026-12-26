@@ -1110,8 +1110,10 @@ BGP か encoder が拒む、などです。公開前に staged になった宣�
 時点で host が広告するので、plugin は宣言し直す必要がありません。binding がない経路は
 binding が変わった時点で、SID を持っていない経路は plugin が次に local SID の宣言を適用
 した時点で照合し直します。その時点でも SID を持っていなければ、その経路を宣言から除きます。
-key を別の producer が持っているとき、BGP が拒んだとき、
-locator が登録されていないときは worker の timer で再試行します。待っている経路がある間は、
+binding を編集すると、その VRF の経路を再導出します。locator を登録または削除すると、その
+locator の grant を持つ plugin の経路を再導出します。lease を解放すると、その key を待つ
+worker が起きます。BGP で失敗した key は、最初は 1 秒以上待ってから再試行します。失敗が
+続くと待ち時間を 1 分まで倍に延ばします。待っている経路がある間は、
 経路の数によらず plugin ごとに 1 つとして stats の `pending_declarations` に数えます。
 1 つの経路の withdraw や広告が失敗しても、残りの経路の照合は止まりません。
 
@@ -1157,7 +1159,7 @@ binding が変わった時点で再導出します。unbind も同じで、bindi
 wire にある経路を残します。どれも wire にないとき (composition を組み立て直すために経路を
 すべて withdraw した後や、wire にあった経路が経路を失った 3 つ目の VRF のものだったときなど) は、
 名前が先に並ぶ VRF の経路を広告します。RD の変更で経路の key が移り、移った先の key を別の plugin が持っている
-ときや BGP への広告が失敗したときは、再導出を worker の timer で再試行し、成功する
+ときや BGP への広告が失敗したときは、その key を worker が再試行し、成功する
 まで stats の `pending_declarations` に数えます。他の経路はその間も再導出します。経路を 1 つずつ
 広告するので、別の plugin が持つ key や、built-in exporter など別の producer が同じ NLRI を
 広告していて BGP が拒む経路があっても、残りの経路は止まりません。plugin が local SID を手放したために

@@ -47,12 +47,27 @@ func (p *PluginOps) DrainLocalSIDs(ctx context.Context, now time.Time) error {
 		defer p.applyMu.Unlock()
 		return p.localSIDs.RetryRemovals(p.owner, now)
 	}
-	named := p.routeSIDs()
+	var named map[netip.Addr]struct{}
+	if p.index == nil {
+		named = p.routeSIDs()
+	}
+	checked := map[netip.Addr]struct{}{}
 	reresolve, err := p.localSIDs.drainStep(p.owner, now, func(sid netip.Addr) bool {
+		if p.index != nil {
+			checked[sid] = struct{}{}
+			return len(p.index.liveSID[sid]) > 0
+		}
 		_, ok := named[sid]
 		return ok
 	})
-	if !reresolve {
+	// A route waiting for a lease can name a SID with no live route.
+	// The allocator may finish that drain without requesting a withdrawal.
+	for sid := range checked {
+		if p.localSIDs.OwnsSID(p.owner, sid) || len(p.index.bySID[sid])+len(p.index.liveSID[sid]) == 0 {
+			delete(checked, sid)
+		}
+	}
+	if !reresolve && len(checked) == 0 {
 		p.applyMu.Unlock()
 		return err
 	}
@@ -64,6 +79,12 @@ func (p *PluginOps) DrainLocalSIDs(ctx context.Context, now time.Time) error {
 	// generation still handing over: a drain is not one.
 	follows := p.gen.followsBindings()
 	p.mu.Unlock()
+	if p.index != nil && follows && !waits && !p.declSupersededLocked() && !p.newerAdvertiseHeldLocked() {
+		return errors.Join(err, p.expireSIDsLocked(ctx, checked))
+	}
+	if len(checked) > 0 {
+		p.resetIndexLocked()
+	}
 	if waits || p.advertisedIndependently || !usesComposition {
 		// Only what names the SID goes. The drain re-derives nothing from
 		// the bindings: a binding edit is applied, or waits for a replay,

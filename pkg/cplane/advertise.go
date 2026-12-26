@@ -329,6 +329,13 @@ func (a *AdvertiseSet) WithdrawExcept(ctx context.Context, owner bpf.OwnerTag, k
 		}
 	}
 	a.mu.Unlock()
+	return a.withdrawKeys(ctx, owner, stale)
+}
+
+func (a *AdvertiseSet) withdrawKeys(ctx context.Context, owner bpf.OwnerTag, stale []string) (int, []AdvertisedRoute, error) {
+	a.mu.Lock()
+	current := a.live[owner]
+	a.mu.Unlock()
 	if len(stale) == 0 {
 		return 0, nil, nil
 	}

@@ -52,6 +52,8 @@ type PluginOps struct {
 	// there is one. A binding edit re-derives from it rather than from the
 	// live routes, so a route an unbind or a failed RD move withdrew comes
 	// back once the binding allows it again. Guarded by applyMu.
+	index             *routeIndex
+	routeWake         chan struct{}
 	advertiseDecl     []AdvertisedRoute
 	advertiseDeclHeld bool
 	// advertiseDeclSeq is the commit sequence (applyTxn.seq) of the
@@ -1311,10 +1313,18 @@ func (p *PluginOps) reconcileAfterLocalSIDsLocked(allocated []AllocatedSID) {
 	if p.advertise == nil || !p.advertiseDeclHeld || p.declSupersededLocked() || p.newerAdvertiseCommittedLocked() {
 		return
 	}
-	p.mu.Lock()
-	waiting := p.advertiseWaiting > 0 || p.advertiseReconcileOwed
-	p.mu.Unlock()
-	if same && !waiting {
+	if same && p.index != nil {
+		// An unchanged allocation ends the wait for a missing SID.
+		// It must not restart the retry delay of a failed BGP write.
+		drop := map[netip.Addr]struct{}{}
+		for sid := range p.index.bySID {
+			if !p.localSIDs.OwnsSID(p.owner, sid) {
+				drop[sid] = struct{}{}
+			}
+		}
+		if len(drop) > 0 {
+			_ = p.expireSIDsLocked(context.Background(), drop)
+		}
 		return
 	}
 	p.keepDeclaredLocked(func(r AdvertisedRoute) bool {
@@ -1999,6 +2009,7 @@ func (p *PluginOps) removalFailed() {
 // fenceLocked drops what the plugin declared and has not applied, for a
 // move into a fenced state. The caller holds applyMu and p.mu.
 func (p *PluginOps) fenceLocked() {
+	p.resetIndexLocked()
 	p.inputEpoch++
 	p.inputReady = false
 	p.inputReplaying = false
@@ -2286,6 +2297,7 @@ func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desir
 		// A later commit can keep the original SIDs. Even then its
 		// routes need to be restored after a partial withdrawal.
 		p.appliedSIDs = nil
+		p.resetIndexLocked()
 	}
 	if err == nil {
 		// The declaration loses the routes only once they are off the
@@ -2377,7 +2389,7 @@ func (p *PluginOps) bindingEditWaitsLocked() bool {
 // is re-applied from the replay's declaration, held until then, so a
 // withdrawal now would leave nothing on the wire for the replay's length. So
 // does one whose input failed, until the cleanup and the replay after it.
-func (p *PluginOps) ReconcileAdvertised(ctx context.Context) (int, error) {
+func (p *PluginOps) ReconcileAdvertised(ctx context.Context, vrfs ...string) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
@@ -2392,6 +2404,9 @@ func (p *PluginOps) ReconcileAdvertised(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	if !usesComposition {
+		if len(vrfs) > 0 && p.index != nil && !p.declSupersededLocked() && !p.newerAdvertiseHeldLocked() && !p.withdrawalOwed() {
+			return p.refreshVRFsLocked(ctx, vrfs)
+		}
 		return p.reconcileBindingAdvertisedLocked(ctx)
 	}
 	// A composition carries the plugin's other outputs; an ADVERTISE
@@ -2407,6 +2422,7 @@ func (p *PluginOps) ReconcileAdvertised(ctx context.Context) (int, error) {
 
 // reconcileMode says what reconcileAdvertisedLocked re-derives.
 type reconcileMode struct {
+	keys map[string]bool
 	// fromDecl re-derives the ADVERTISE declaration (advertiseDecl) when
 	// one is held, rather than the live routes, and records how many of
 	// its routes are not on the wire (advertiseWaiting).
@@ -2455,6 +2471,9 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode reconcil
 			return 0, err
 		}
 	}
+	if !mode.fromDecl {
+		p.resetIndexLocked()
+	}
 	held := p.advertise.LiveRoutes(p.owner)
 	declared := held
 	if mode.fromDecl && p.advertiseDeclHeld {
@@ -2464,14 +2483,17 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode reconcil
 		p.noteAdvertiseWaiting(mode, 0)
 		return 0, nil
 	}
-	keep, waits, errs := p.resolveDeclaredLocked(declared, mode)
+	keep, waits, errs := p.resolveDeclaredLocked(declared, mode, held)
+	if mode.fromDecl && p.advertiseDeclHeld {
+		p.indexRoutesLocked(keep, held)
+	}
+	keep = onePerKey(keep, held)
 	now, err := p.applyReconciledLocked(ctx, keep, held, mode)
 	if err != nil {
 		errs = append(errs, err)
 	}
 	if mode.fromDecl && p.advertiseDeclHeld {
-		p.noteAdvertiseWaiting(mode, len(p.advertiseDecl)-countResolvedLive(keep, now))
-		p.noteSIDsBoundLocked(now)
+		p.recordProgressLocked(keep, held, now)
 		p.advertiseWaitReason = errors.Join(waits...)
 	}
 	return withdrawnPrefixes(held, now), joinBounded(errs)
@@ -2501,22 +2523,6 @@ func (p *PluginOps) noteAdvertiseWaiting(mode reconcileMode, waiting int) {
 	p.mu.Unlock()
 }
 
-// A failed update leaves an older value on the wire, sometimes at the
-// same key. Only the exact route the host resolved satisfies the declaration.
-func countResolvedLive(keep, live []AdvertisedRoute) int {
-	on := make(map[string]AdvertisedRoute, len(live))
-	for _, r := range live {
-		on[r.key()] = r
-	}
-	n := 0
-	for _, r := range keep {
-		if h, ok := on[r.key()]; ok && reflect.DeepEqual(h, r) {
-			n++
-		}
-	}
-	return n
-}
-
 // countDeclaredLive counts the declared routes on the wire, by the route
 // each one is (id), whatever key it resolved to.
 func countDeclaredLive(declared, live []AdvertisedRoute) int {
@@ -2538,10 +2544,10 @@ func countDeclaredLive(declared, live []AdvertisedRoute) int {
 // what resolved, why the routes that wait for something that tells the
 // plugin when it changes wait (the first few), and the errors of the routes
 // only a retry brings. Called with applyMu held.
-func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, mode reconcileMode) ([]AdvertisedRoute, []error, []error) {
+func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, mode reconcileMode, held []AdvertisedRoute) ([]AdvertisedRoute, []error, []error) {
 	keep := make([]AdvertisedRoute, 0, len(declared))
 	unowned := make(map[string]struct{})
-	liveSIDs := p.liveSIDKeys()
+	liveSIDs := liveSIDKeysOf(held)
 	var waits, errs []error
 	for _, r := range declared {
 		if !p.caps.Has(wasm.CapAdvertise) {
@@ -2574,7 +2580,7 @@ func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, mode recon
 	if !mode.keepBindings {
 		keep = p.guard.trimToVRFCaps(keep)
 	}
-	keep = onePerKey(keep, p.advertise.LiveRoutes(p.owner))
+
 	if len(unowned) > 0 {
 		p.keepDeclaredLocked(func(r AdvertisedRoute) bool {
 			_, gone := unowned[unownedKey(r)]
@@ -2712,7 +2718,9 @@ func (p *PluginOps) advertisedSIDOnce(r AdvertisedRoute, liveSIDs map[string]str
 // liveSIDKeys is the owner's live routes by unownedKey: one
 // walk for a re-derivation, not one per route. Called with applyMu held.
 func (p *PluginOps) liveSIDKeys() map[string]struct{} {
-	live := p.advertise.LiveRoutes(p.owner)
+	return liveSIDKeysOf(p.advertise.LiveRoutes(p.owner))
+}
+func liveSIDKeysOf(live []AdvertisedRoute) map[string]struct{} {
 	keys := make(map[string]struct{}, len(live))
 	for _, r := range live {
 		keys[unownedKey(r)] = struct{}{}
@@ -2747,16 +2755,18 @@ func (p *PluginOps) applyReconciledLocked(ctx context.Context, keep, held []Adve
 	// to share an RD, and the one live under it was unbound -- is withdrawn
 	// too: the next route may fail to go out, and the old one must not stay.
 	heldAt := make(map[string]AdvertisedRoute, len(held))
+	want := map[string]string{}
+	for _, r := range keep {
+		want[r.key()] = r.id()
+	}
+	var stale []string
 	for _, r := range held {
 		heldAt[r.key()] = r
-	}
-	settled := make([]AdvertisedRoute, 0, len(keep))
-	for _, r := range keep {
-		if h, ok := heldAt[r.key()]; ok && h.VRF == r.VRF {
-			settled = append(settled, r)
+		if want[r.key()] != r.id() {
+			stale = append(stale, r.key())
 		}
 	}
-	_, left, werr := p.advertise.WithdrawExcept(ctx, p.owner, routeKeys(settled))
+	_, left, werr := p.advertise.withdrawKeys(ctx, p.owner, stale)
 	var errs []error
 	if werr != nil {
 		errs = append(errs, werr)
@@ -2769,26 +2779,41 @@ func (p *PluginOps) applyReconciledLocked(ctx context.Context, keep, held []Adve
 	for _, r := range left {
 		stuck[r.id()] = struct{}{}
 	}
+	if mode.fromDecl {
+		p.trackWithdrawalsLocked(stale, heldAt, stuck, werr)
+	}
 	sorted := slices.Clone(keep)
 	slices.SortFunc(sorted, func(a, b AdvertisedRoute) int { return strings.Compare(a.key(), b.key()) })
 	for _, r := range sorted {
-		if _, ok := stuck[r.id()]; ok {
-			if h, live := heldAt[r.key()]; !live || h.id() != r.id() {
-				errs = append(errs, fmt.Errorf("advertise: %s %s stays at its old key until that key's withdrawal succeeds", r.Family, r.Prefix))
-				continue
-			}
+		if blockedByWithdrawal(r, heldAt, stuck) {
+			continue
 		}
 		if h, ok := p.advertise.liveRoute(p.owner, r.key()); ok && reflect.DeepEqual(h, r) {
+			p.failedKeyLocked(r.key(), nil)
 			continue
 		}
 		if err := p.reconcileStopLocked(); err != nil {
-			return p.advertise.LiveRoutes(p.owner), joinBounded(append(errs, err))
+			return p.liveAtLocked(mode.keys), joinBounded(append(errs, err))
 		}
-		if err := p.advertise.advertiseOne(ctx, p.owner, r); err != nil {
+		err := p.advertise.advertiseOne(ctx, p.owner, r)
+		if mode.fromDecl {
+			p.failedKeyLocked(r.key(), err)
+		}
+		if err != nil {
 			errs = append(errs, err)
 		}
 	}
-	return p.advertise.LiveRoutes(p.owner), joinBounded(errs)
+	return p.liveAtLocked(mode.keys), joinBounded(errs)
+}
+
+// Leave a failed source key in place until its withdrawal succeeds.
+// Neither a move to another RD nor a replacement by another VRF can
+// erase the retry owed for that key.
+func blockedByWithdrawal(r AdvertisedRoute, held map[string]AdvertisedRoute, stuck map[string]struct{}) bool {
+	h, live := held[r.key()]
+	_, source := stuck[h.id()]
+	_, moving := stuck[r.id()]
+	return (live && source) || moving
 }
 
 // withdrawUnchangedLocked keeps of held only the routes keep declares as they

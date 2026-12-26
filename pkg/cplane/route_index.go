@@ -1,0 +1,321 @@
+package cplane
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"reflect"
+	"time"
+
+	"github.com/takehaya/vinbero/pkg/ownership"
+)
+
+// routeIndex is derived from one standing declaration. applyMu protects
+// it. A binding change resolves just that VRF, including its cap, then
+// competes with the already resolved routes at the old and new keys.
+type routeIndex struct {
+	releases  ownership.Notifications
+	watching  map[string]func()
+	byVRF     map[string]map[string]AdvertisedRoute
+	bySID     map[netip.Addr]map[string]bool
+	positions map[string]int
+	liveSID   map[netip.Addr]map[string]bool
+	byKey     map[string]map[string]AdvertisedRoute
+	resolved  map[string]string // declaration id -> candidate key
+	live      map[string]string // declaration id -> wire key
+	satisfied map[string]bool
+	failed    map[string]routeFailure
+}
+
+type routeFailure struct {
+	delay time.Duration
+	next  time.Time
+}
+
+func (p *PluginOps) resetIndexLocked() {
+	if p.index != nil {
+		for _, cancel := range p.index.watching {
+			cancel()
+		}
+	}
+	p.index = nil
+}
+
+func (p *PluginOps) indexRoutesLocked(candidates, live []AdvertisedRoute) {
+	p.resetIndexLocked()
+	x := &routeIndex{
+		watching: map[string]func(){}, releases: ownership.Notifications{Wake: p.routeWake},
+		byVRF: map[string]map[string]AdvertisedRoute{}, bySID: map[netip.Addr]map[string]bool{},
+		positions: map[string]int{}, liveSID: map[netip.Addr]map[string]bool{},
+		byKey: map[string]map[string]AdvertisedRoute{}, resolved: map[string]string{},
+		live: map[string]string{}, satisfied: map[string]bool{}, failed: map[string]routeFailure{},
+	}
+	for i, r := range p.advertiseDecl {
+		id := r.id()
+		if x.byVRF[r.VRF] == nil {
+			x.byVRF[r.VRF] = map[string]AdvertisedRoute{}
+		}
+		x.byVRF[r.VRF][id] = r
+		x.positions[id] = i
+		indexSID(x.bySID, r, id, true)
+	}
+	for _, r := range candidates {
+		x.add(r)
+	}
+	for _, r := range live {
+		x.live[r.id()] = r.key()
+		indexSID(x.liveSID, r, r.key(), true)
+	}
+	p.index = x
+}
+
+func (x *routeIndex) add(r AdvertisedRoute) {
+	k, id := r.key(), r.id()
+	if x.byKey[k] == nil {
+		x.byKey[k] = map[string]AdvertisedRoute{}
+	}
+	x.byKey[k][id] = r
+	x.resolved[id] = k
+}
+
+func (x *routeIndex) remove(id string, keys map[string]bool) {
+	if k, ok := x.resolved[id]; ok {
+		keys[k] = true
+		delete(x.byKey[k], id)
+		if len(x.byKey[k]) == 0 {
+			delete(x.byKey, k)
+		}
+		delete(x.resolved, id)
+	}
+	if k, ok := x.live[id]; ok {
+		keys[k] = true
+	}
+	delete(x.satisfied, id)
+}
+
+// Include a failed move's other end. A route cannot go out at the
+// destination if its withdrawal at the source fails again.
+func (p *PluginOps) relatedKeysLocked(keys map[string]bool) {
+	x := p.index
+	queue := make([]string, 0, len(keys))
+	for k := range keys {
+		queue = append(queue, k)
+	}
+	add := func(k string) {
+		if k != "" && !keys[k] {
+			keys[k] = true
+			queue = append(queue, k)
+		}
+	}
+	for len(queue) > 0 {
+		k := queue[0]
+		queue = queue[1:]
+		for id := range x.byKey[k] {
+			add(x.live[id])
+		}
+		if r, ok := p.advertise.liveRoute(p.owner, k); ok {
+			add(x.resolved[r.id()])
+		}
+	}
+}
+
+func (p *PluginOps) liveAtLocked(keys map[string]bool) []AdvertisedRoute {
+	if keys == nil {
+		return p.advertise.LiveRoutes(p.owner)
+	}
+	var live []AdvertisedRoute
+	for k := range keys {
+		if r, ok := p.advertise.liveRoute(p.owner, k); ok {
+			live = append(live, r)
+		}
+	}
+	return live
+}
+
+func (p *PluginOps) refreshVRFsLocked(ctx context.Context, vrfs []string) (int, error) {
+	return p.resolveVRFsLocked(ctx, vrfs, map[string]bool{})
+}
+
+func (p *PluginOps) resolveVRFsLocked(ctx context.Context, vrfs []string, keys map[string]bool) (int, error) {
+	x := p.index
+	var declared []AdvertisedRoute
+	seen := map[string]bool{}
+	for _, vrf := range vrfs {
+		if seen[vrf] {
+			continue
+		}
+		seen[vrf] = true
+		for _, r := range x.byVRF[vrf] {
+			declared = append(declared, r)
+		}
+	}
+	if len(declared) == 0 && len(keys) == 0 {
+		return 0, nil
+	}
+	for _, r := range declared {
+		x.remove(r.id(), keys)
+	}
+	keep, _, errs := p.resolveDeclaredLocked(declared, reconcileMode{fromDecl: true}, p.liveAtLocked(keys))
+	if x != p.index {
+		return p.reconcileBindingAdvertisedLocked(ctx)
+	}
+	for _, r := range keep {
+		x.add(r)
+		keys[r.key()] = true
+	}
+	n, err := p.refreshKeysLocked(ctx, keys)
+	return n, errors.Join(err, joinBounded(errs))
+}
+
+func (p *PluginOps) refreshKeysLocked(ctx context.Context, keys map[string]bool) (int, error) {
+	p.relatedKeysLocked(keys)
+	held := p.liveAtLocked(keys)
+	var candidates []AdvertisedRoute
+	for k := range keys {
+		if _, live := p.advertise.liveRoute(p.owner, k); !live && len(p.index.byKey[k]) == 0 {
+			p.failedKeyLocked(k, nil)
+		}
+		for _, r := range p.index.byKey[k] {
+			candidates = append(candidates, r)
+		}
+	}
+	keep := onePerKey(candidates, held)
+	now, err := p.applyReconciledLocked(ctx, keep, held, reconcileMode{fromDecl: true, keys: keys})
+	p.recordProgressLocked(keep, held, now)
+	p.setAdvertiseReconcileOwed(p.index.pending() || err != nil)
+	return withdrawnPrefixes(held, now), err
+}
+
+func (p *PluginOps) recordProgressLocked(keep, held, now []AdvertisedRoute) {
+	x := p.index
+	desired := make(map[string]AdvertisedRoute, len(keep))
+	for _, r := range keep {
+		desired[r.key()] = r
+		delete(x.satisfied, r.id())
+	}
+	for _, r := range held {
+		indexSID(x.liveSID, r, r.key(), false)
+		delete(x.live, r.id())
+		delete(x.satisfied, r.id())
+	}
+	for _, r := range now {
+		x.live[r.id()] = r.key()
+		indexSID(x.liveSID, r, r.key(), true)
+		if target, ok := desired[r.key()]; ok && reflect.DeepEqual(target, r) {
+			x.satisfied[r.id()] = true
+		}
+	}
+	p.noteSIDsBoundLocked(now)
+	p.noteAdvertiseWaiting(reconcileMode{fromDecl: true}, len(p.advertiseDecl)-len(x.satisfied))
+}
+
+func (p *PluginOps) failedKeyLocked(k string, err error) {
+	if p.index == nil {
+		return
+	}
+	x := p.index
+	if cancel := x.watching[k]; cancel != nil {
+		cancel()
+		delete(x.watching, k)
+	}
+	f := x.failed[k]
+	delete(x.failed, k)
+	if err == nil {
+		return
+	}
+	if errors.Is(err, ErrLeaseHeld) && p.advertise.leases != nil {
+		x.watching[k] = p.advertise.leases.WatchRelease(LeaseAdvertise, k, p.owner, &x.releases)
+		return
+	}
+	f.delay = min(time.Minute, max(time.Second, 2*f.delay))
+	f.next = time.Now().Add(f.delay)
+	x.failed[k] = f
+}
+
+func (x *routeIndex) pending() bool { return len(x.failed)+len(x.watching) > 0 }
+
+func (p *PluginOps) retryKeysLocked() error {
+	keys := map[string]bool{}
+	x := p.index
+	for k := range x.releases.Take() {
+		if x.watching[k] != nil {
+			keys[k] = true
+		}
+	}
+	now := time.Now()
+	for k, f := range x.failed {
+		if p.routeWake == nil || !now.Before(f.next) {
+			keys[k] = true
+		}
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	_, err := p.refreshKeysLocked(context.Background(), keys)
+	return err
+}
+
+func (p *PluginOps) trackWithdrawalsLocked(stale []string, heldAt map[string]AdvertisedRoute, stuck map[string]struct{}, err error) {
+	for _, k := range stale {
+		if _, failed := stuck[heldAt[k].id()]; failed {
+			p.failedKeyLocked(k, err)
+		} else {
+			p.failedKeyLocked(k, nil)
+		}
+	}
+}
+
+func indexSID(index map[netip.Addr]map[string]bool, r AdvertisedRoute, key string, add bool) {
+	if r.SRv6SID == "" {
+		return
+	}
+	sid, err := netip.ParseAddr(r.SRv6SID)
+	if err != nil {
+		return
+	}
+	if !add {
+		delete(index[sid], key)
+		if len(index[sid]) == 0 {
+			delete(index, sid)
+		}
+		return
+	}
+	if index[sid] == nil {
+		index[sid] = map[string]bool{}
+	}
+	index[sid][key] = true
+}
+
+// Expired SIDs must not return on a subsequent binding change. Remove
+// their declarations by position without scanning unrelated routes.
+func (p *PluginOps) expireSIDsLocked(ctx context.Context, drop map[netip.Addr]struct{}) error {
+	x := p.index
+	keys := map[string]bool{}
+	var capped []string
+	for sid := range drop {
+		for k := range x.liveSID[sid] {
+			keys[k] = true
+		}
+		for id := range x.bySID[sid] {
+			i := x.positions[id]
+			r := p.advertiseDecl[i]
+			x.remove(id, keys)
+			delete(x.byVRF[r.VRF], id)
+			if r.VRF != "" && p.guard.bindings != nil {
+				if b, ok := p.guard.bindings.Get(r.VRF); ok && b.MaxPrefixes > 0 {
+					capped = append(capped, r.VRF)
+				}
+			}
+			delete(p.advertiseSIDBound, unownedKey(r))
+			last := len(p.advertiseDecl) - 1
+			p.advertiseDecl[i] = p.advertiseDecl[last]
+			x.positions[p.advertiseDecl[i].id()] = i
+			delete(x.positions, id)
+			p.advertiseDecl[last] = AdvertisedRoute{}
+			p.advertiseDecl = p.advertiseDecl[:last]
+		}
+		delete(x.bySID, sid)
+	}
+	_, err := p.resolveVRFsLocked(ctx, capped, keys)
+	return err
+}

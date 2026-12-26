@@ -126,6 +126,7 @@ func (p *PluginOps) holdAdvertiseDeclLocked(routes []AdvertisedRoute, seq uint64
 	if seq != p.advertiseDeclSeq || !p.advertiseDeclHeld {
 		p.advertiseSIDBound = nil
 	}
+	p.resetIndexLocked()
 	p.advertiseDecl = append([]AdvertisedRoute(nil), routes...)
 	p.advertiseDeclHeld = true
 	p.advertiseDeclSeq = seq
@@ -140,6 +141,7 @@ func (p *PluginOps) holdAdvertiseDeclLocked(routes []AdvertisedRoute, seq uint64
 func (p *PluginOps) forgetAdvertiseDeclLocked() {
 	p.advertisedIndependently = false
 	p.advertiseSIDBound = nil
+	p.resetIndexLocked()
 	p.advertiseDecl = nil
 	p.advertiseDeclHeld = false
 	p.advertiseDeclSeq = 0
@@ -179,6 +181,9 @@ func (p *PluginOps) keepDeclaredLocked(keep func(AdvertisedRoute) bool) {
 		if keep(r) {
 			kept = append(kept, r)
 		}
+	}
+	if len(kept) != len(p.advertiseDecl) {
+		p.resetIndexLocked()
 	}
 	p.advertiseDecl = kept
 }
@@ -280,6 +285,10 @@ func (p *PluginOps) retryAdvertiseReconcile() {
 	due := p.advertiseReconcileOwed && p.gen.followsBindings() && !p.bindingEditWaitsLocked()
 	p.mu.Unlock()
 	if !due {
+		return
+	}
+	if p.index != nil && p.index.pending() && !p.declSupersededLocked() && !p.newerAdvertiseHeldLocked() && !p.withdrawalOwed() {
+		_ = p.retryKeysLocked()
 		return
 	}
 	if _, err := p.reconcileBindingAdvertisedLocked(context.Background()); err != nil {

@@ -63,7 +63,8 @@ func (e *LeaseError) Denied() bool { return true }
 type Leases struct {
 	mu sync.Mutex
 	// held maps kind -> key -> owner.
-	held map[LeaseKind]map[string]bpf.OwnerTag
+	held    map[LeaseKind]map[string]bpf.OwnerTag
+	waiters map[LeaseKind]map[string]map[*Notifications]struct{}
 }
 
 // NewLeases builds an empty lease table.
@@ -137,6 +138,7 @@ func (l *Leases) Release(kind LeaseKind, key string, owner bpf.OwnerTag) {
 	if byKey, ok := l.held[kind]; ok {
 		if holder, taken := byKey[key]; taken && holder == owner {
 			delete(byKey, key)
+			l.wakeLocked(kind, key)
 		}
 	}
 }
@@ -146,10 +148,11 @@ func (l *Leases) Release(kind LeaseKind, key string, owner bpf.OwnerTag) {
 func (l *Leases) ReleaseOwner(owner bpf.OwnerTag) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for _, byKey := range l.held {
+	for kind, byKey := range l.held {
 		for key, holder := range byKey {
 			if holder == owner {
 				delete(byKey, key)
+				l.wakeLocked(kind, key)
 			}
 		}
 	}
@@ -188,4 +191,71 @@ func (l *Leases) KeysOf(kind LeaseKind, owner bpf.OwnerTag) []string {
 		}
 	}
 	return out
+}
+
+// Notifications coalesces releases for a single consumer. Release never
+// calls the consumer or waits for the consumer's worker.
+type Notifications struct {
+	mu   sync.Mutex
+	keys map[string]bool
+	Wake chan<- struct{}
+}
+
+func (n *Notifications) add(key string) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.keys == nil {
+		n.keys = map[string]bool{}
+	}
+	n.keys[key] = true
+	select {
+	case n.Wake <- struct{}{}:
+	default:
+	}
+}
+
+// Take returns the keys released since the previous call.
+func (n *Notifications) Take() map[string]bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	keys := n.keys
+	n.keys = nil
+	return keys
+}
+
+// WatchRelease registers a one-shot watch. Checking the holder under
+// the release lock also covers a release just before registration.
+func (l *Leases) WatchRelease(kind LeaseKind, key string, owner bpf.OwnerTag, n *Notifications) func() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if held := l.held[kind][key]; held == "" || held == owner {
+		n.add(key)
+		return func() {}
+	}
+	if l.waiters == nil {
+		l.waiters = make(map[LeaseKind]map[string]map[*Notifications]struct{})
+	}
+	if l.waiters[kind] == nil {
+		l.waiters[kind] = make(map[string]map[*Notifications]struct{})
+	}
+	if l.waiters[kind][key] == nil {
+		l.waiters[kind][key] = make(map[*Notifications]struct{})
+	}
+	waiters := l.waiters[kind][key]
+	waiters[n] = struct{}{}
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		delete(waiters, n)
+		if len(l.waiters[kind][key]) == 0 {
+			delete(l.waiters[kind], key)
+		}
+	}
+}
+
+func (l *Leases) wakeLocked(kind LeaseKind, key string) {
+	for n := range l.waiters[kind][key] {
+		n.add(key)
+	}
+	delete(l.waiters[kind], key)
 }

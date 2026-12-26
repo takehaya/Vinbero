@@ -40,7 +40,8 @@ type CplaneManager interface {
 	// the route targets and the cap from that VRF's binding, so an
 	// operator editing a binding has to reach the plugins that took
 	// values from it.
-	ReconcileAdvertised(ctx context.Context)
+	ReconcileAdvertised(ctx context.Context, vrfs ...string)
+	ReconcileLocator(ctx context.Context, name string)
 	// EndtVRFGrantLease is the lock the VRF delete handler takes so a
 	// plugin's decap-grant install cannot write a grant for a VRF ifindex it
 	// is freeing. The plugin's local-SID tracker holds the same lock across

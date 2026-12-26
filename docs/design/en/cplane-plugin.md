@@ -1150,8 +1150,10 @@ accepted declaration has replaced the previous one, and the host advertises a wa
 it can go out, so the plugin need not declare again. A route without a binding is matched again
 when the binding changes, and a route whose SID the plugin does not hold when the plugin next
 applies a local SID declaration. If the plugin still lacks the SID, the host drops that route
-from the declaration. When another producer holds the key, BGP refuses the route or
-the locator is not registered, the worker's timer retries it. While any route waits, the plugin
+from the declaration. A binding edit resolves the routes of the edited VRF. A locator registration or removal
+refreshes the plugins with that grant. Releasing a lease wakes the workers waiting for that key.
+After a BGP error the worker retries the failed keys. It waits at least one second between
+attempts and doubles the delay up to a minute. While any route waits, the plugin
 counts once in the stats' `pending_declarations`, whatever the number of routes. A withdrawal or
 advertisement that fails for one route does not stop the reconcile of the rest.
 
@@ -1198,7 +1200,7 @@ again. When two VRFs that share an RD declare the same prefix, one route is adve
 key: the one on the wire, or, when none of them is, as after a composition rebuild withdrew every
 route or when the route on the wire was a third VRF's that lost it, the one of the VRF whose name
 sorts first. When an RD change moves a route's key and another plugin holds the new key, or the
-advertisement to BGP fails, the re-derivation is retried on the worker's timer and counted in the
+advertisement to BGP fails, the worker retries the affected keys and counted in the
 stats' `pending_declarations` until it succeeds. The plugin's other routes are re-derived
 meanwhile: each is advertised on its own, so a key another plugin holds, or a route BGP refuses
 because another producer such as the built-in exporter originates the same NLRI, does not hold
