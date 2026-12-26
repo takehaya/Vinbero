@@ -368,3 +368,21 @@ func TestRefusedRuntimeMemberDoesNotFailAttach(t *testing.T) {
 		t.Errorf("runtime members = %v, want both still", got.RuntimeMembers)
 	}
 }
+
+// An interface whose name is only another link's altname is not the device a
+// create named: adopting it would put that link in the record, and a later
+// detach of the vanished device would delete it.
+func TestExistingDeviceRequiresTheName(t *testing.T) {
+	byName := linkByName
+	t.Cleanup(func() { linkByName = byName })
+	other := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eth0", AltNames: []string{"br0"}, Index: 5}}
+	linkByName = func(string) (netlink.Link, error) { return other, nil }
+	if l, idx := existingDevice("br0"); l != nil || idx != 0 {
+		t.Errorf("existingDevice matched an altname: %v, %d", l, idx)
+	}
+	same := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "br0", Index: 6}}
+	linkByName = func(string) (netlink.Link, error) { return same, nil }
+	if l, idx := existingDevice("br0"); l != same || idx != 6 {
+		t.Errorf("existingDevice = %v, %d, want the link named br0 and its ifindex", l, idx)
+	}
+}

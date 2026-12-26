@@ -103,11 +103,13 @@ func (p memberPlan) portNames() []string {
 }
 
 // existingDevice looks up the device a create would make or adopt, and its
-// ifindex (0: none). A failed lookup is taken as an absent device: if it is
-// there after all, the create fails on its name.
+// ifindex (0: none). Only a link whose own name is name counts: another
+// interface's altname is not this device, and adopting it would put it in the
+// record and let a later detach delete it. A failed lookup is taken as an
+// absent device: if it is there after all, the create fails on its name.
 func existingDevice(name string) (netlink.Link, int) {
-	link, err := netlink.LinkByName(name)
-	if err != nil {
+	link, err := linkByName(name)
+	if err != nil || link.Attrs().Name != name {
 		return nil, 0
 	}
 	return link, link.Attrs().Index
