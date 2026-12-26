@@ -283,11 +283,11 @@ func TestXDPProgPluginEndTNoSRHUSD(t *testing.T) {
 	})
 }
 
-// A tunnel payload without an SRH that an End, End.X or End.T family SID
-// does not decapsulate (no USD, or an Ethernet frame) goes to the kernel
-// only when the kernel would not forward it: as it arrived, it would go
-// back towards the route covering the SID. Any other upper-layer header
-// still goes to the kernel.
+// A tunnel payload without an SRH that an End, End.X, End.T or End.B6
+// family SID or End.M.GTP6.D.Di does not decapsulate (no USD, or an
+// Ethernet frame) goes to the kernel only when the kernel would not forward
+// it: as it arrived, it would go back towards the route covering the SID.
+// Any other upper-layer header still goes to the kernel.
 func TestXDPProgEndNoSRHTunnelNotDecapsulated(t *testing.T) {
 	port := slotEmptyEnv(t) // routes fd00:5e:5e::/48, owns fd00:5e::1
 	h := newXDPTestHelperWithStats(t)
@@ -305,6 +305,15 @@ func TestXDPProgEndNoSRHTunnelNotDecapsulated(t *testing.T) {
 	}
 	var adj [16]byte
 	copy(adj[:], net.ParseIP("fd00:5e::2").To16())
+	b6Src, _ := ParseIPv6(bindingSrc)
+	b6Segs, b6N, _ := ParseSegments([]string{bindingFirst})
+	b6Classic := func(action, mode uint8) func(string) {
+		return func(s string) { h.createSidFunctionB6(s, action, mode, b6Src, b6Segs, b6N) }
+	}
+	hInsert := uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT)
+	uB6 := func(kind uint8) func(string) {
+		return func(s string) { installBinding(t, h, s, B6CSID{kind, 4, 2}, modeHEncaps, 1) }
+	}
 	const ipip, ethernet = 4, 143
 	for _, c := range []struct {
 		name   string
@@ -337,6 +346,20 @@ func TestXDPProgEndNoSRHTunnelNotDecapsulated(t *testing.T) {
 			func(s string) { h.createSidFunctionReplace(s, actionEndReplace, 0, [16]byte{}, 4) }, tunnel("fd00:5e:5e:1:2::", ipip), XDP_DROP},
 		{"End.X(REPLACE)", "fd00:5e:5e:1:2::/80",
 			func(s string) { h.createSidFunctionReplace(s, actionEndXReplace, 0, adj, 4) }, tunnel("fd00:5e:5e:1:2::", ipip), XDP_DROP},
+		{"End.B6", "fd00:5e:5e::7/128",
+			b6Classic(actionEndB6, hInsert), tunnel("fd00:5e:5e::7", ipip), XDP_DROP},
+		{"End.B6.Encaps", "fd00:5e:5e::7/128",
+			b6Classic(actionEndB6Encaps, modeHEncaps), tunnel("fd00:5e:5e::7", ipip), XDP_DROP},
+		{"End.B6.Encaps, the kernel's own address", "fd00:5e::1/128",
+			b6Classic(actionEndB6Encaps, modeHEncaps), tunnel("fd00:5e::1", ipip), XDP_PASS},
+		{"uB6 NEXT, Argument 0", "fd00:5e:5e:b::/64", uB6(B6Next), tunnel("fd00:5e:5e:b::", ipip), XDP_DROP},
+		{"uB6 NEXT, Argument 0, ICMPv6", "fd00:5e:5e:b::/64", uB6(B6Next), icmp("fd00:5e:5e:b::"), XDP_PASS},
+		{"uB6 REPLACE", "fd00:5e:5e:b::/64", uB6(B6Replace), tunnel("fd00:5e:5e:b::", ethernet), XDP_DROP},
+		{"uB6 REPLACE, ICMPv6", "fd00:5e:5e:b::/64", uB6(B6Replace), icmp("fd00:5e:5e:b::"), XDP_PASS},
+		{"End.M.GTP6.D.Di", "fd00:5e:5e::7/128",
+			func(s string) {
+				must(t, "create "+s, h.mapOps.CreateSidFunction(s, &SidFunctionEntry{Action: actionEndMGTP6DDI}, nil, OwnerRPC))
+			}, tunnel("fd00:5e:5e::7", ipip), XDP_DROP},
 	} {
 		// Not a subtest: the namespace belongs to this goroutine's thread.
 		c.create(c.sid)

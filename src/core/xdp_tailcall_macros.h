@@ -137,14 +137,11 @@
 // The no-SRH dispatcher reaches every slot with a tunnel payload (IPv4, IPv6
 // or Ethernet behind the IPv6 header), and a REPLACE-CSID SID re-dispatches a
 // packet whose SRH its PSP removed, so a Pattern A target can run without an
-// SRH. It does not parse one then: DEFINE_ENDPOINT_LOCALSID hands such a
-// packet to the kernel as the SID's upper-layer header (RFC 8986
-// Sec.4.1.1), as classic End.X and uA do. DEFINE_ENDPOINT_LOCALSID_OR
-// returns nosrh_action instead, an expression that may use ctx, tctx and
-// l3_off (the built-in End and End.AN decapsulate there for the USD flavor).
-#define DEFINE_ENDPOINT_LOCALSID(prog_name, fn)                               \
-    DEFINE_ENDPOINT_LOCALSID_OR(prog_name, fn, XDP_PASS)
-
+// SRH. It does not parse one then and returns nosrh_action, an expression
+// that may use ctx, tctx and l3_off: the built-in End and End.AN decapsulate
+// there for the USD flavor, and every built-in target hands what it does not
+// decapsulate to endpoint_nosrh_not_decapsulated, so that a tunnel payload
+// the kernel would only forward unchanged is dropped.
 #define DEFINE_ENDPOINT_LOCALSID_OR(prog_name, fn, nosrh_action)              \
 SEC("xdp")                                                                    \
 int prog_name(struct xdp_md *ctx)                                             \
@@ -167,11 +164,8 @@ int prog_name(struct xdp_md *ctx)                                             \
 }
 
 // Pattern A endpoint: localsid with aux lookup. A packet without an SRH is
-// handled as in DEFINE_ENDPOINT_LOCALSID; nosrh_action of
-// DEFINE_ENDPOINT_LOCALSID_AUX_OR may use aux as well (End.T).
-#define DEFINE_ENDPOINT_LOCALSID_AUX(prog_name, fn)                           \
-    DEFINE_ENDPOINT_LOCALSID_AUX_OR(prog_name, fn, XDP_PASS)
-
+// handled as in DEFINE_ENDPOINT_LOCALSID_OR; nosrh_action may use aux as
+// well (End.T).
 #define DEFINE_ENDPOINT_LOCALSID_AUX_OR(prog_name, fn, nosrh_action)          \
 SEC("xdp")                                                                    \
 int prog_name(struct xdp_md *ctx)                                             \

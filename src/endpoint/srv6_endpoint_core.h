@@ -62,8 +62,9 @@ static __always_inline int l2_nosrh_not_a_frame(struct xdp_md *ctx, __u16 l3_off
     return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
 }
 
-// A packet without an SRH that an End, End.X or End.T family SID (classic,
-// NEXT-C-SID or REPLACE-CSID) does not decapsulate, its IPv6 Next Header nh.
+// A packet without an SRH that an End, End.X, End.T or End.B6 family SID
+// (classic, NEXT-C-SID or REPLACE-CSID) or End.M.GTP6.D.Di does not
+// decapsulate, its IPv6 Next Header nh.
 // A tunnel payload (IPv4, IPv6, Ethernet) without the USD flavor, or an
 // Ethernet frame, which USD does not take, is treated as at an L2 SID
 // (l2_nosrh_not_a_frame): the kernel gets it when it is for this node, and

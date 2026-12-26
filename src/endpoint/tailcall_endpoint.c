@@ -172,7 +172,8 @@ static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
 
 DEFINE_ENDPOINT_LOCALSID_OR(tailcall_endpoint_end, process_end,
                             endpoint_nosrh_usd(ctx, tctx, NULL, l3_off))
-DEFINE_ENDPOINT_LOCALSID(tailcall_endpoint_end_m_gtp6_d_di, process_end_m_gtp6_d_di)
+DEFINE_ENDPOINT_LOCALSID_OR(tailcall_endpoint_end_m_gtp6_d_di, process_end_m_gtp6_d_di,
+                            endpoint_nosrh_not_decapsulated(ctx, tctx->inner_proto, l3_off))
 // End.AN (service programming, SR-aware service): the packet processing
 // is exactly End — the co-located service understands the SRH itself.
 // The dedicated slot exists for per-SID accounting and as the anchor for
@@ -215,7 +216,8 @@ int tailcall_endpoint_end_x(struct xdp_md *ctx)
     int action = CALL_WITH_CONST_L3(l3_off, process_end_x, ctx, ip6h, srh, &tctx->sid_entry, aux);
     TAILCALL_RETURN(ctx,action);
 }
-DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6, process_end_b6_insert)
+DEFINE_ENDPOINT_LOCALSID_AUX_OR(tailcall_endpoint_end_b6, process_end_b6_insert,
+                                endpoint_nosrh_not_decapsulated(ctx, tctx->inner_proto, l3_off))
 SEC("xdp")
 int tailcall_endpoint_end_b6_encaps(struct xdp_md *ctx)
 {
@@ -229,12 +231,12 @@ int tailcall_endpoint_end_b6_encaps(struct xdp_md *ctx)
     int action;
     if (tctx->dispatch_type == DISPATCH_NOSRH) {
         if (!(tctx->sid_entry.flavor & B6_CSID_FLAG))
-            TAILCALL_RETURN(ctx, XDP_PASS);
+            TAILCALL_RETURN(ctx, endpoint_nosrh_not_decapsulated(ctx, tctx->inner_proto, l3_off));
         if (!aux)
             TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP));
         // Without an SRH REPLACE ignores the index (RFC 9800 Sec.4.2).
         if (aux->b6_csid.kind == B6_REPLACE)
-            TAILCALL_RETURN(ctx, XDP_PASS);
+            TAILCALL_RETURN(ctx, endpoint_nosrh_not_decapsulated(ctx, tctx->inner_proto, l3_off));
         if (aux->b6_csid.kind != B6_NEXT)
             TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_USID_DROP));
         ip6h = (void *)(long)ctx->data + l3_off;
@@ -243,7 +245,7 @@ int tailcall_endpoint_end_b6_encaps(struct xdp_md *ctx)
         action = b6_next(ctx, ip6h, aux);
         if (action == B6_USE_SRH) {
             usid_count_end(ctx, tctx);
-            TAILCALL_RETURN(ctx, XDP_PASS);
+            TAILCALL_RETURN(ctx, endpoint_nosrh_not_decapsulated(ctx, tctx->inner_proto, l3_off));
         }
     } else {
         TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);
