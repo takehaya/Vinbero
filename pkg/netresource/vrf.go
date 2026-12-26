@@ -37,6 +37,20 @@ func refuseTemplateName(kind, name string) error {
 	return fmt.Errorf("%s %s: the kernel reads a '%%' in a new device name as a format template (a number replaces it), so the device would not have that name; use a name without '%%'", kind, name)
 }
 
+// refuseRecordedTemplateName refuses to make the device of a recorded name
+// with a '%': only a record adopted under such an altname has one, and
+// LinkAdd would make a device under another name. device says which device
+// can take the name again; remove is the command that deletes the record.
+// The IRBs that use the device go first: their records name it, so a
+// delete is refused while they exist, and a start without an L3 VRF stops
+// on them.
+func refuseRecordedTemplateName(kind, name, device, remove string) error {
+	if !strings.ContainsRune(name, '%') {
+		return nil
+	}
+	return fmt.Errorf("%s %s is gone, and a new device cannot take the name: the kernel reads its '%%' as a format template. Give %s the name %s as an altname again. To drop the %s instead, take it out of the config and delete its record together with the IRBs that use it: `vinbero vrf irb-detach` for each, then `%s`; while vinberod cannot start, delete its record and each IRB record that names it from the state file", kind, name, device, name, kind, remove)
+}
+
 // CreateVrf creates (or idempotently adopts) the kernel VRF device and
 // persists it. On a persist failure the kernel device and the in-memory
 // record are NOT rolled back: the error is returned with the device's
@@ -360,6 +374,9 @@ func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, plan mem
 // it added, and on a failure those whose removal failed. records are the
 // tracked VRFs (checkTable, which runs before the device is made).
 func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, tableID uint32, plan *memberPlan, enableL3mdevRule, noUnreachableDefault bool) (uint32, []string, error) {
+	if err := refuseRecordedTemplateName("VRF", name, fmt.Sprintf("a VRF device with table %d", tableID), "vinbero vrf delete"); err != nil {
+		return 0, nil, err
+	}
 	mayClose, err := m.checkTable(records, name, tableID, plan.portNames(), noUnreachableDefault)
 	if err != nil {
 		return 0, nil, fmt.Errorf("VRF %s: %w", name, err)
