@@ -62,6 +62,7 @@ type bdState struct {
 	locPrefix     netip.Prefix     // of the default locator the SIDs were cut from
 	remoteSrc     string
 	rt3Advertised bool
+	rt3Refused    bool // already warned that another producer owns this RT3
 	// local are the MACs the bridge holds, advertised or not, so a MAC whose
 	// RT2 push failed is pushed again by the next EnableBD of the same
 	// binding.
@@ -71,7 +72,7 @@ type bdState struct {
 	advertised map[bgp.EVPNMACKey]uint32
 	// waiting are the MACs of local the cap held back, so a withdraw finds
 	// the next one without walking the bridge domain.
-	waiting map[bgp.EVPNMACKey]struct{}
+	waiting *waitingSet[bgp.EVPNMACKey]
 	// refused are the MACs and hosts of local and localHosts whose RT2
 	// another producer (an operator's RPC) advertises, so the refusal is
 	// logged once rather than at every pass that pushes it again.
@@ -80,7 +81,7 @@ type bdState struct {
 	// bindings ({RD, ETag, MAC, IP}) for Symmetric EVPN IRB Dual-TLV RT2.
 	localHosts      map[bgp.EVPNMACKey]struct{}
 	advertisedHosts map[bgp.EVPNMACKey]struct{}
-	waitingHosts    map[bgp.EVPNMACKey]struct{}
+	waitingHosts    *waitingSet[bgp.EVPNMACKey]
 	// hostsByMAC holds the keys of localHosts by MAC, so a MAC that is
 	// local again finds its hosts without walking localHosts.
 	hostsByMAC map[string]map[bgp.EVPNMACKey]struct{}
@@ -594,11 +595,11 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		remoteSrc:       remoteSrc,
 		local:           make(map[bgp.EVPNMACKey]struct{}),
 		advertised:      make(map[bgp.EVPNMACKey]uint32),
-		waiting:         make(map[bgp.EVPNMACKey]struct{}),
+		waiting:         newWaitingSet(compareMACKeys),
 		refused:         make(map[bgp.EVPNMACKey]struct{}),
 		localHosts:      make(map[bgp.EVPNMACKey]struct{}),
 		advertisedHosts: make(map[bgp.EVPNMACKey]struct{}),
-		waitingHosts:    make(map[bgp.EVPNMACKey]struct{}),
+		waitingHosts:    newWaitingSet(compareMACKeys),
 		hostsByMAC:      make(map[string]map[bgp.EVPNMACKey]struct{}),
 	}
 	if prior := e.bds[bdID]; prior != nil {
@@ -635,11 +636,6 @@ func (e *EVPNExporter) sidsAllocated(name string, prefix netip.Prefix, sids ...n
 	})
 }
 
-// pushRT3Locked advertises the bridge domain's RT3 (Inclusive Multicast) so
-// remote PEs flood BUM traffic toward this node's End.DT2M. A failure is
-// non-fatal: RT2 unicast still works, so it is logged and the BD stays
-// enabled; the next ApplyBD of the same binding pushes it again. The caller
-// holds e.mu.
 func evpnL2BehaviorForLocator(behavior locator.Behavior, replaceCode uint16) uint16 {
 	if behavior == locator.BehaviorReplaceCSID {
 		return replaceCode
@@ -647,6 +643,9 @@ func evpnL2BehaviorForLocator(behavior locator.Behavior, replaceCode uint16) uin
 	return 0
 }
 
+// pushRT3Locked advertises the bridge domain's RT3 so remote PEs flood
+// BUM traffic toward its End.DT2M. On failure RT2 unicast still works.
+// The next FDB pass or unchanged bind retries the RT3. The caller holds e.mu.
 func (e *EVPNExporter) pushRT3Locked(bdID uint16, st *bdState) {
 	r3 := bgp.EVPNRoute{
 		Type:             bgp.EVPNRouteTypeInclusiveMulticast,
@@ -659,7 +658,17 @@ func (e *EVPNExporter) pushRT3Locked(bdID uint16, st *bdState) {
 		NextHop:          e.nextHop,
 		RemoteSrc:        st.remoteSrc,
 	}
-	if err := e.evpn.PushEVPNInclusiveMulticast(context.Background(), r3); err != nil {
+	err := e.evpn.PushEVPNInclusiveMulticast(context.Background(), r3)
+	if errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
+		if !st.rt3Refused {
+			e.logger.Warn("another producer advertises the same RT3; retrying at each FDB pass",
+				zap.String("vrf", st.binding.VRFName), zap.Uint16("bd_id", bdID), zap.Error(err))
+			st.rt3Refused = true
+		}
+		return
+	}
+	st.rt3Refused = false
+	if err != nil {
 		e.logger.Error("advertise RT3 inclusive multicast",
 			zap.String("vrf", st.binding.VRFName), zap.Uint16("bd_id", bdID), zap.Error(err))
 		return
@@ -830,7 +839,7 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 		return
 	}
 	delete(st.local, key)
-	delete(st.waiting, key)
+	st.waiting.remove(key)
 	delete(st.refused, key)
 	if _, ok := st.advertised[key]; !ok {
 		// Never advertised (a failed push, or a MAC we did not originate): skip
@@ -854,12 +863,16 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 // periodic reconciliation (netlinkwatch.MACReconciler), so such an RT2 is
 // withdrawn within one pass instead of drawing traffic for good. It looks
 // up each advertised MAC and host once, as the pass already does for every
-// local entry it re-announces.
+// local entry it re-announces. The same pass retries any RT3 that failed,
+// even if the bridge has no local MACs.
 func (e *EVPNExporter) WithdrawGoneMACs() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, bdID := range slices.Sorted(maps.Keys(e.bds)) {
 		st := e.bds[bdID]
+		if !st.rt3Advertised {
+			e.pushRT3Locked(bdID, st)
+		}
 		withdrew := false
 		for _, key := range slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys) {
 			if !e.forgetGoneMACLocked(bdID, st, key) {
@@ -889,10 +902,10 @@ func (e *EVPNExporter) bdRT2RoomLocked(st *bdState) bool {
 func (e *EVPNExporter) refillMACsLocked(bdID uint16, st *bdState) {
 	room := func() bool { return e.bdRT2RoomLocked(st) }
 	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseMACLocked(bdID, st, key) != nil }
-	if refillWaiting(st.waiting, compareMACKeys, room, advertise) {
+	if refillWaiting(st.waiting, room, advertise) {
 		return
 	}
-	if len(st.waiting) > 0 {
+	if st.waiting.Len() > 0 {
 		e.warnMACLimitLocked(bdID, st)
 	}
 }
@@ -918,7 +931,7 @@ func (e *EVPNExporter) forgetGoneMACLocked(bdID uint16, st *bdState, key bgp.EVP
 		return false
 	}
 	delete(st.local, key)
-	delete(st.waiting, key)
+	st.waiting.remove(key)
 	delete(st.refused, key)
 	return true
 }
@@ -997,7 +1010,7 @@ func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPN
 		// (the same blast-radius bound the L3VPN path applies). Which MACs land
 		// under the cap follows FDB event/dump order, not a deterministic
 		// selection.
-		st.waiting[key] = struct{}{}
+		st.waiting.add(key)
 		e.warnMACLimitLocked(bdID, st)
 		return nil
 	}
@@ -1023,7 +1036,7 @@ func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPN
 		return err
 	}
 	st.advertised[key] = seq
-	delete(st.waiting, key)
+	st.waiting.remove(key)
 	delete(st.refused, key)
 	e.logger.Info("auto-advertised local MAC as EVPN RT2",
 		zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("sid", r.SRv6SID), zap.Uint32("seq", seq))

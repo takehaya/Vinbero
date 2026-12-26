@@ -153,7 +153,7 @@ func (e *Exporter) advertiseEVPNRT5Locked(st *vrfState, p netip.Prefix) (failed 
 		return false
 	}
 	if st.prefixCapReached(r.Prefix) {
-		st.waiting[p] = struct{}{}
+		st.waiting.add(p)
 		if !st.atLimit {
 			e.logger.Warn("VRF prefix limit reached; capping EVPN RT5 auto-advertise",
 				zap.String("vrf", st.binding.VRFName),
@@ -170,7 +170,7 @@ func (e *Exporter) advertiseEVPNRT5Locked(st *vrfState, p netip.Prefix) (failed 
 	e.deletePendingEVPNRT5WithdrawLocked(key)
 	st.evpnRT5Advertised[key] = struct{}{}
 	st.incPrefixRef(r.Prefix)
-	delete(st.waiting, p)
+	st.waiting.remove(p)
 	delete(st.evpnRT5Refused, p)
 	e.logger.Info("auto-advertised VRF-local prefix as EVPN RT5",
 		zap.String("vrf", st.binding.VRFName), zap.String("prefix", r.Prefix),
