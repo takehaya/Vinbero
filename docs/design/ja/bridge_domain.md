@@ -203,7 +203,7 @@ SRv6パケット → End.DT2 decap → inner frame:
 
 次にこのMACへのユニキャストが来たら、BUM floodせずに直接PE3へSRv6 encapします。
 
-End.DT2 が遠くの MAC を学習するには、フレームの外側の送信元がその BD の逆引きの key と一致する必要があります。
+End.DT2 が remote の MAC を学習するには、フレームの外側の送信元がその BD の逆引きの key と一致する必要があります。
 EVPN の peer では、RT2 が広告した SRv6 SID から locator の base を求め、逆引きの key として書き込みます。
 SID Structure がないときは /48 の locator とみなします。
 RT3 は flood slot だけを用意し、逆引きの key は書きません。

@@ -352,8 +352,8 @@ The host reads what a module declares before compiling it, and refuses a module 
 
 The host accepts WebAssembly 2.0 encodings and rejects imports of tables or globals.
 `max_module_bytes` limits the module as read.
-The host adds counters and checks before compilation.
-It rejects the rewritten module if its size exceeds three times the original size plus 64 KiB.
+Before compiling, the host inserts the termination checks that let `call_timeout_ms` stop a call.
+If they would make the module larger than three times its size plus 64 KiB, registration fails with an error that names this limit.
 
 Compilation can use much more memory than the module's size suggests.
 `call_timeout_ms` does not cover compilation.
@@ -428,9 +428,9 @@ If no import RT matches, the route goes to the global VRF when the family has no
 Otherwise Vinbero drops the unmatched route.
 ISD and DSD bypass this filter.
 
-For End.DT2 to learn remote MACs, set `source_locator` and each EVPN binding's `default_locator` to locators with the same base.
-A different base can trigger a warning without preventing EVPN advertisements.
-The receiving PE can still install an RT2 entry in its FDB.
+Other PEs learn the MACs behind this PE in End.DT2 only if `source_locator` and the `default_locator` of each EVPN binding have the same base.
+With different bases vinberod logs a warning and still advertises.
+MACs that this PE advertises in RT2 still reach the FDBs of the other PEs. They do not learn the MACs that it does not advertise, and flood unicast to those.
 
 ```yaml
 bgp:
@@ -685,7 +685,7 @@ Creates the bindings between VRFs and route targets before the BGP sessions star
 | `max_prefixes` | uint32 | `0` | Cap on the prefixes auto-advertise originates for this VRF, and separately on the RT2 advertisements of its bridge domain. 0 means unlimited in both. A MAC-only route and a MAC+IP route each take one place, and VPN and RT5 prefixes share one count |
 | `mup_gtp4_source_prefix` | string | empty | IPv6 prefix, at most /96, whose bits precede the session's IPv4 anchor in the outer source of a MUP GTP4 downlink (RFC 9433 §6.6). Requires `rd` |
 | `endpoint_behavior` | uint32 | `0` | `0`: the built-in End.DT4/End.DT6 on service SIDs from `default_locator`. Otherwise a codepoint in 0x8000–0xFFFE that a control-plane plugin claims; nothing is advertised until the plugin holds the SID |
-| `evpn_rt5.enabled` | bool | `false` | Advertise this VRF's prefixes as EVPN RT5. Requires `auto_advertise`, a nonempty `redistribute` list and an EVPN export RT on this binding. VPN export uses its own family's RTs. Incompatible with `endpoint_behavior` |
+| `evpn_rt5.enabled` | bool | `false` | Advertise this VRF's prefixes as EVPN RT5. Requires `auto_advertise`, a nonempty `redistribute` list and an EVPN export RT on this binding. Without the EVPN RT no RT5 is sent, but the VPNv4 and VPNv6 routes still go out with the export RTs of their own families. Incompatible with `endpoint_behavior` |
 | `evpn_rt5.use_dt46` | bool | `false` | Advertise them with the VRF's End.DT46 SID instead of its End.DT4/End.DT6 |
 | `evpn_rt5.router_mac` | string | — | The Router's MAC carried in the RT5: a 48-bit MAC address |
 

@@ -353,8 +353,8 @@ host は compile の前に、module が宣言する内容を読み、下の固�
 host が受け付けるのは WebAssembly 2.0 の encoding です。
 table や global を import する module は登録できません。
 `max_module_bytes` は読み込む module の大きさの上限です。
-host は compile の前に counter と検査処理を追加します。
-追加後の大きさが元の 3 倍に 64 KiB を足した値を超えると、登録を拒否します。
+host は compile の前に、`call_timeout_ms` で呼び出しを止めるための終了検査を module に挿入します。
+挿入後の大きさが元の 3 倍に 64 KiB を足した値を超えると、この上限を示す error で登録を拒否します。
 
 compile には module の大きさを大幅に上回る memory が必要になることがあります。
 `call_timeout_ms` は compile の時間には適用されません。
@@ -430,9 +430,9 @@ import RT に一致しない経路は、その family に RT がないか `mup_d
 それ以外の場合、一致しない経路は破棄します。
 ISD と DSD はこの絞り込みの対象外です。
 
-End.DT2 で遠くの MAC を学習するには、`source_locator` と各 EVPN binding の `default_locator` の base を揃えます。
-base が異なると警告が出ることがありますが、EVPN の広告はできます。
-受信側の PE も RT2 の経路を FDB に登録できます。
+他の PE が End.DT2 でこの PE の背後の MAC を学習できるのは、`source_locator` と各 EVPN binding の `default_locator` の base が同じときだけです。
+base が異なると vinberod は警告を出しますが、広告は続けます。
+この PE が RT2 で広告した MAC は、他の PE の FDB に入ります。広告していない MAC は学習されず、その MAC 宛ての unicast は flood されます。
 
 ```yaml
 bgp:
@@ -690,7 +690,7 @@ VRF と route target の binding を、BGP session が経路を受け取り始�
 | `max_prefixes` | uint32 | `0` | この VRF について auto-advertise が originate する prefix の上限で、その bridge domain の RT2 の広告にも別に同じ値が効きます。どちらも 0 で無制限です。MAC だけの経路と MAC+IP の経路はそれぞれ 1 つを使い、VPN と RT5 の prefix は 1 つの数え上げを共有します |
 | `mup_gtp4_source_prefix` | string | 空 | IPv6 の prefix で、/96 まで。MUP の GTP4 downlink の外側の送信元で、session の IPv4 anchor の前に置きます (RFC 9433 §6.6)。`rd` が必要です |
 | `endpoint_behavior` | uint32 | `0` | `0` は `default_locator` の service SID を使う組み込みの End.DT4 / End.DT6。それ以外は control-plane plugin が使う 0x8000–0xFFFE の codepoint で、plugin が SID を持つまで何も広告しません |
-| `evpn_rt5.enabled` | bool | `false` | この VRF の prefix を EVPN RT5 でも広告する。RT5 には `auto_advertise`、空でない `redistribute`、この binding の EVPN の export RT が必要です。VPN の広告にはその family の RT を使います。`endpoint_behavior` とは併用できません |
+| `evpn_rt5.enabled` | bool | `false` | この VRF の prefix を EVPN RT5 でも広告する。RT5 には `auto_advertise`、空でない `redistribute`、この binding の EVPN の export RT が必要です。EVPN の RT がなければ RT5 は送りませんが、VPNv4 と VPNv6 の経路はそれぞれの family の export RT で広告します。`endpoint_behavior` とは併用できません |
 | `evpn_rt5.use_dt46` | bool | `false` | VRF の End.DT4 / End.DT6 ではなく End.DT46 の SID で広告する |
 | `evpn_rt5.router_mac` | string | — | RT5 に載せる Router の MAC address (48 bit) |
 
