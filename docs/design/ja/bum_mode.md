@@ -168,7 +168,7 @@ kernel の multipath は、送信元、宛先、flowinfo、L4 ポートのハッ
 経路が変わったときは、次の契機で全 BD の devmap を組み立て直します（200 ms の debounce を挟みます）。
 
 - route の通知と、nexthop object（`RTNLGRP_NEXTHOP`）、IPv6 の ip rule（`RTNLGRP_IPV6_RULE`）の通知。group の member の削除や `nexthop_compat_mode=0` のように、route の通知が出ない変更があるためです。
-- netlink library が読めなかった route の通知（HMAC の TLV を持つ seg6 の encap など）。購読はその通知を飛ばし、飛ばしたことを報告します。
+- netlink library が読めなかった route の通知（HMAC の TLV を持つ seg6 の encap など）。購読はその通知を飛ばし、飛ばしたことを報告します。ほかのプロセスが route の group に送った message も購読は飛ばして報告しますが、route は変わらないので組み立て直しません。
 - これらの通知の購読を始めたとき（起動時）。起動時の組み立てから購読を始めるまでの変化には、受け取る通知がないためです。
 - front door の分類（`ingress_vrf_map` と `ingress_policy_map`）が変わったとき。AC の vrf_id が変わると、その AC からのコピーの引き方が変わるためです。
 - egress program が `BUM_UPLINK_MISMATCH` か `BUM_EGRESS_NO_NEIGH` を数えたとき、または FIB lookup が成功しなかったコピーを `BUM_EGRESS_DROP` に数えたとき（どれも 1 秒ごとに確認します）。通知なしで peer の next hop が変わる場合があるためです。`fib_multipath_hash_policy` 3 の hash field やハッシュの seed の変更、hash-threshold の nexthop group で gateway の neighbour が FAILED や INCOMPLETE になったとき（その next hop は選ばれなくなり、戻ると元に戻ります）、carrier の変化、device を落としたときの nexthop の削除などです。組み立て直しで uplink と next hop を引き直し、neighbour エントリーも作り直します。neighbour が flush された場合（carrier の変化など）もここで回復します。BD の peer は encap の next hop の keeper の宛先でもあるので、encap の宛先と同じ next hop の entry は、keeper も flush の約 200 ms 後に作り直し、carrier が戻るとすぐに解決し直します（[vrf.md](vrf.md#encap-の-next-hop-の-neighbour)）。これらの数え上げは `enable_stats` に関係なく働きます（`bum_uplink_resync`）。

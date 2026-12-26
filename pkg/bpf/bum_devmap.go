@@ -1274,11 +1274,26 @@ func runUntilStopped(ctx context.Context, watch func(context.Context)) (stop fun
 // closes, carries a value when the route subscription reported an error: the
 // netlink library passes over a route message it cannot decode (a seg6
 // encapsulation with an HMAC TLV), so a route change may have been missed.
+// A message from another process than the kernel puts no value (onError).
 type routeSub struct {
 	routes   chan netlink.RouteUpdate
 	nexthops chan struct{}
 	skipped  chan struct{}
 	done     chan struct{}
+}
+
+// onError is the route subscription's ErrorCallback: it records err and
+// asks for a resync, unless the message was one another process sent to the
+// route group, which changed no route.
+func (r *routeSub) onError(st *netlinksub.State, err error) {
+	st.OnError(err)
+	if netlinksub.FromOtherSender(err) {
+		return
+	}
+	select {
+	case r.skipped <- struct{}{}:
+	default: // a resync is already on its way
+	}
 }
 
 func (s *BumDevmapSync) subscribeRoutes() (*routeSub, error) {
@@ -1299,13 +1314,7 @@ func subscribeRouteEvents(st *netlinksub.State) (*routeSub, error) {
 		done:     make(chan struct{}),
 	}
 	err := netlink.RouteSubscribeWithOptions(r.routes, r.done, netlink.RouteSubscribeOptions{
-		ErrorCallback: func(err error) {
-			st.OnError(err)
-			select {
-			case r.skipped <- struct{}{}:
-			default: // a resync is already on its way
-			}
-		},
+		ErrorCallback: func(err error) { r.onError(st, err) },
 		ReceiveBufferSize: 1 << 20, // a full table load must not overflow it
 	})
 	if err != nil {

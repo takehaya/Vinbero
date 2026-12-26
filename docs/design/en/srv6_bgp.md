@@ -272,6 +272,7 @@ Without strict netlink filtering, even a single-table request can scan all table
 
 If the route subscription ends, Vinbero subscribes again and lists every watched table.
 If it cannot decode a route event, it requests a full replay and a delayed check for withdrawals.
+A message that another process sends to the route group changes no table, and Vinbero reads none again for it.
 Adding a binding with `redistribute` at runtime starts a listing of its table in the background.
 An unchanged rebind leaves that listing in effect.
 

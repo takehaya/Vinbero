@@ -19,6 +19,7 @@
 package netlinksub
 
 import (
+	"strings"
 	"sync"
 	"time"
 
@@ -63,6 +64,16 @@ func (s *State) OnError(err error) {
 	s.lastErr = err
 	s.mu.Unlock()
 	s.logger.Debug("netlink subscription: error", zap.String("subscription", s.name), zap.Error(err))
+}
+
+// FromOtherSender reports whether err is the ErrorCallback error of a
+// message that a userspace process sent to the subscribed group, which the
+// library skips: the kernel's state did not change with it, so an owner
+// that reads its tables again after a skipped event need not. The library
+// gives the error no type of its own; should its text change, the owner
+// takes it for any other error and reads its tables again.
+func FromOtherSender(err error) bool {
+	return err != nil && strings.HasPrefix(err.Error(), "Wrong sender portid")
 }
 
 // Ended records that the subscription's channel closed while its owner
