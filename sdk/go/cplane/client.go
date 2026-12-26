@@ -152,7 +152,7 @@ func (c *Client) checkLocalSIDFeatures(sids []LocalSID) error {
 		if s.ArgumentLen != 0 {
 			required |= FeatureLocalSIDArgument
 		}
-		if s.CSIDFlavor != CSIDFlavorNone {
+		if s.CSIDFlavor != CSIDFlavorNone || s.ExpectedCSIDFormat != "" {
 			required |= FeatureLocalSIDCSID
 		}
 	}
@@ -278,6 +278,7 @@ func encodeLocalSID(sid LocalSID) []byte {
 	body.String(5, sid.DecapVRF)
 	body.Uint(6, uint64(sid.ArgumentLen))
 	body.Uint(7, uint64(sid.CSIDFlavor))
+	body.String(8, sid.ExpectedCSIDFormat)
 	chunk.Message(3, body)
 	return chunk
 }

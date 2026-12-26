@@ -1623,6 +1623,7 @@ host-owned grant map that keeps plugins from referring to integrity maps.
 Set `LocalSID.CSIDFlavor` to `cplane.CSIDFlavorNext` in the `LOCAL_SID` declaration and choose a uSID locator.
 The host matches the block, node and function in `sid_function_map` (/64 for F3216, /80 for F4816, /96 for F3232).
 The remaining bits carry subsequent C-SIDs, so `ArgumentLen` must be zero.
+If the endpoint assumes a specific layout, set `LocalSID.ExpectedCSIDFormat` to `F3216`, `F4816` or `F3232` to have the host reject a mismatch before installation.
 The [XDP plugin](plugin-sdk.md) consumes the node and function.
 Omitting the field (`CSIDFlavorNone`) keeps the existing behavior, including /128 for a SID with no argument.
 If the host lacks `FeatureLocalSIDCSID` (mask 64 in `input_features`), the Go SDK returns `ErrNoLocalSIDCSID` before opening a transaction.

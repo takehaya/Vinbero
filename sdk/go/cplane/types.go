@@ -242,6 +242,9 @@ type LocalSID struct {
 	// CSIDFlavorNext requires a uSID locator and ArgumentLen zero. The
 	// endpoint plugin consumes the node and function and shifts the tail.
 	CSIDFlavor CSIDFlavor
+	// ExpectedCSIDFormat optionally requires the NEXT locator to use
+	// F3216, F4816 or F3232. Use it when the endpoint assumes a layout.
+	ExpectedCSIDFormat string
 }
 
 type LogLevel int32

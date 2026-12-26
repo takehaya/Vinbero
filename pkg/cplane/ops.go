@@ -1416,8 +1416,8 @@ func (p *PluginOps) bindOwnedAdvertisementSID(r AdvertisedRoute, rawPacket bool)
 		return r, nil
 	}
 	if flavor == CSIDFlavorNext {
-		if !slices.Contains(p.behaviors, r.EndpointBehavior) || isStandardCSIDBehavior(r.EndpointBehavior) {
-			return r, fmt.Errorf("advertise: NEXT local SID %s requires the plugin's own claimed behavior, got 0x%04X", sid, r.EndpointBehavior)
+		if err := CheckNextSIDBehavior(r, p.behaviors); err != nil {
+			return r, err
 		}
 		if rawPacket && r.SIDStructure.IsZero() {
 			return r, fmt.Errorf("advertise: raw Prefix-SID for NEXT local SID %s must carry SID Structure", sid)

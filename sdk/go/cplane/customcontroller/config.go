@@ -34,8 +34,9 @@ type Config struct {
 	DecapVRF string
 	// ArgumentLen, when non-zero, is the bit width of the argument accepted
 	// by this plugin's local SID immediately after LOC:FUNC.
-	ArgumentLen uint32
-	CSIDFlavor  cplane.CSIDFlavor
+	ArgumentLen        uint32
+	CSIDFlavor         cplane.CSIDFlavor
+	ExpectedCSIDFormat string
 	// HeadendVRF is the VRF the received routes' headend entries are
 	// declared in: empty is the global VRF. Packets are looked up in the
 	// VRF of the access circuit they enter on, so a receiver serving a
@@ -136,9 +137,13 @@ func DecodeConfig(data []byte, grants cplane.Grants) (Config, error) {
 	if !cfg.allocates() || cfg.ArgumentLen != 0 {
 		return Config{}, fmt.Errorf("next_csid_format requires a local SID with argument_len zero")
 	}
+	if cfg.advertises() && !slices.Contains(grants.Behaviors, cfg.Behavior) {
+		return Config{}, fmt.Errorf("next_csid_format requires a claimed behavior for advertisements")
+	}
 	// Only plugin-custom-behavior interprets this byte. Other adapters
 	// using Routing.Resolve retain their own aux layout.
 	cfg.CSIDFlavor = cplane.CSIDFlavorNext
+	cfg.ExpectedCSIDFormat = *input.NextCSIDFormat
 	switch *input.NextCSIDFormat {
 	case "F3216":
 		cfg.AuxRaw = []byte{1}

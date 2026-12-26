@@ -1565,6 +1565,7 @@ integrity map を plugin から参照させない host-owned な grant map な�
 `LOCAL_SID` の宣言で `LocalSID.CSIDFlavor` に `cplane.CSIDFlavorNext` を指定し、uSID locator を選びます。
 host は block、node、function までの prefix を `sid_function_map` に登録します（F3216 は /64、F4816 は /80、F3232 は /96）。
 残りの bit には後続の C-SID が入るため、`ArgumentLen` は 0 にします。
+endpoint が特定の形式を前提とする場合は、`LocalSID.ExpectedCSIDFormat` に `F3216`、`F4816`、`F3232` のいずれかを指定すると、形式が食い違う宣言を host が登録前に拒否します。
 node と function を取り除くのは [XDP plugin](plugin-sdk.md) です。
 指定を省くと（`CSIDFlavorNone`）、従来どおり argument のない SID は /128 で一致します。
 host が `FeatureLocalSIDCSID`（`input_features` の mask 64）に対応していなければ、Go SDK は transaction を開く前に `ErrNoLocalSIDCSID` を返します。

@@ -214,7 +214,8 @@ func (c *Controller) localSIDs() []cplane.LocalSID {
 	}
 	return []cplane.LocalSID{{
 		Name: localSIDName, Locator: c.config.Locator, Slot: c.config.Slot,
-		DecapVRF: c.config.DecapVRF, AuxRaw: c.config.AuxRaw, ArgumentLen: c.config.ArgumentLen, CSIDFlavor: c.config.CSIDFlavor,
+		DecapVRF: c.config.DecapVRF, AuxRaw: c.config.AuxRaw, ArgumentLen: c.config.ArgumentLen,
+		CSIDFlavor: c.config.CSIDFlavor, ExpectedCSIDFormat: c.config.ExpectedCSIDFormat,
 	}}
 }
 

@@ -451,6 +451,9 @@ message PluginLocalSid {
   // bits carry the next C-SIDs. argument_len must be zero. The plugin keeps
   // its own endpoint behavior codepoint and shifts the destination itself.
   PluginCSIDFlavor csid_flavor = 7;
+  // Optional install precondition for NEXT. When the endpoint expects a
+  // specific layout, require the locator to match F3216, F4816 or F3232.
+  string expected_csid_format = 8;
 }
 
 enum PluginCSIDFlavor {

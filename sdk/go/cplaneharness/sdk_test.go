@@ -499,7 +499,7 @@ func TestSDKPluginNextLocalSID(t *testing.T) {
 			adv = d.Routes[0]
 		}
 	}
-	if sid.GetCsidFlavor() != cplane.CSIDFlavorNext || len(sid.AuxRaw) != 1 || sid.AuxRaw[0] != 1 || sid.ArgumentLen != 0 {
+	if sid.GetCsidFlavor() != cplane.CSIDFlavorNext || sid.GetExpectedCsidFormat() != "F3216" || len(sid.AuxRaw) != 1 || sid.AuxRaw[0] != 1 || sid.ArgumentLen != 0 {
 		t.Fatalf("SID declaration: %v", sid)
 	}
 	if adv.GetSrv6Sid() != "fd00:bb:0:1::" || adv.GetEndpointBehavior() != 0x8001 {

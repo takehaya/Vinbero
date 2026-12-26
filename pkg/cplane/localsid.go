@@ -94,6 +94,9 @@ type LocalSID struct {
 	// CSIDFlavorNext matches the function prefix with AL=0. The trailing
 	// C-SIDs belong to the container, not to the plugin's own argument.
 	CSIDFlavor v1.PluginCSIDFlavor
+	// ExpectedCSIDFormat is checked before reconciliation. The inventory
+	// already records the actual locator layout.
+	ExpectedCSIDFormat string
 }
 
 // AllocatedSID is what a declared local SID turned into.
@@ -298,6 +301,11 @@ func (l *LocalSIDSet) prepareDesired(owner bpf.OwnerTag, desired []LocalSID, quo
 		if err := validateLocalSID(s); err != nil {
 			return nil, nil, err
 		}
+		if s.CSIDFlavor == CSIDFlavorNext {
+			if _, _, err := resolveLocalSIDLayout(l.alloc, s); err != nil {
+				return nil, nil, err
+			}
+		}
 		if _, dup := byName[s.Name]; dup {
 			return nil, nil, fmt.Errorf("local sid: %q declared twice", s.Name)
 		}
@@ -369,8 +377,12 @@ func formatSIDPrefix(sid netip.Addr, prefixLen uint8) string {
 
 func (s LocalSID) checkLocator(loc locator.Locator) error {
 	if s.CSIDFlavor == CSIDFlavorNext {
-		if _, ok := loc.CSIDFormat(); !ok {
+		format, ok := loc.CSIDFormat()
+		if !ok {
 			return fmt.Errorf("local sid %q: NEXT requires a uSID locator, got %q", s.Name, loc.Name)
+		}
+		if s.ExpectedCSIDFormat != "" && s.ExpectedCSIDFormat != format.Name {
+			return fmt.Errorf("local sid %q: expected %s, locator %q uses %s", s.Name, s.ExpectedCSIDFormat, loc.Name, format.Name)
 		}
 	}
 	if s.ArgumentLen > uint32(loc.ArgumentLen) {
@@ -1149,6 +1161,15 @@ func validateLocalSID(s LocalSID) error {
 	if s.CSIDFlavor != 0 && s.CSIDFlavor != CSIDFlavorNext {
 		return fmt.Errorf("local sid %q: unsupported csid_flavor %d", s.Name, s.CSIDFlavor)
 	}
+	switch s.ExpectedCSIDFormat {
+	case "":
+	case locator.CSIDFormatF3216.Name, locator.CSIDFormatF4816.Name, locator.CSIDFormatF3232.Name:
+		if s.CSIDFlavor != CSIDFlavorNext {
+			return fmt.Errorf("local sid %q: expected_csid_format requires NEXT", s.Name)
+		}
+	default:
+		return fmt.Errorf("local sid %q: expected_csid_format must be F3216, F4816 or F3232", s.Name)
+	}
 	if s.CSIDFlavor == CSIDFlavorNext && s.ArgumentLen != 0 {
 		return fmt.Errorf("local sid %q: NEXT requires argument_len zero", s.Name)
 	}
@@ -1172,13 +1193,14 @@ func DecodeLocalSID(in *v1.PluginLocalSid) (LocalSID, error) {
 		return LocalSID{}, errors.New("local sid: nil declaration")
 	}
 	out := LocalSID{
-		Name:        in.GetName(),
-		Locator:     in.GetLocator(),
-		Slot:        in.GetSlot(),
-		AuxRaw:      append([]byte(nil), in.GetAuxRaw()...),
-		DecapVRF:    in.GetDecapVrf(),
-		ArgumentLen: in.GetArgumentLen(),
-		CSIDFlavor:  in.GetCsidFlavor(),
+		Name:               in.GetName(),
+		Locator:            in.GetLocator(),
+		Slot:               in.GetSlot(),
+		AuxRaw:             append([]byte(nil), in.GetAuxRaw()...),
+		DecapVRF:           in.GetDecapVrf(),
+		ArgumentLen:        in.GetArgumentLen(),
+		CSIDFlavor:         in.GetCsidFlavor(),
+		ExpectedCSIDFormat: in.GetExpectedCsidFormat(),
 	}
 	return out, validateLocalSID(out)
 }

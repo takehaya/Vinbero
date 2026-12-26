@@ -185,3 +185,28 @@ func TestLocalSIDNextVRFBinding(t *testing.T) {
 		t.Fatalf("private behavior: %s %+v, ok=%t, err=%v", sid, st, ok, err)
 	}
 }
+
+func TestLocalSIDNextFormatMismatch(t *testing.T) {
+	ops := newFakeSIDOps()
+	set := NewLocalSIDSet(argumentTestLocators(t), ops, nil, nil)
+	msg := &v1.PluginLocalSid{Name: "svc", Slot: 33, Locator: "usid", CsidFlavor: CSIDFlavorNext, ExpectedCsidFormat: "F4816"}
+	apply := func() error {
+		sid, err := DecodeLocalSID(msg)
+		if err != nil {
+			return err
+		}
+		_, _, err = set.Apply(ownerA, []LocalSID{sid}, unlimited)
+		return err
+	}
+	if err := apply(); err == nil || ops.installs != 0 {
+		t.Fatal("installed an F4816 endpoint on an F3216 locator")
+	}
+	msg.ExpectedCsidFormat = "F3216"
+	if err := apply(); err != nil {
+		t.Fatal(err)
+	}
+	msg.ExpectedCsidFormat = "F3232"
+	if err := apply(); err == nil || ops.installs != 1 {
+		t.Fatal("ignored a mismatched format on redeclaration")
+	}
+}

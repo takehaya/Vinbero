@@ -17,6 +17,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -400,6 +401,8 @@ type recorder struct {
 	// sidDeclarations tracks the locator associated with each live address.
 	// Moving a name to another locator requires a new allocation, as on the host.
 	sidDeclarations map[string]*v1.PluginLocalSid
+	// nextSIDs indexes the current NEXT declarations by advertised address.
+	nextSIDs map[string]bool
 	// notifiedSIDs is which allocations the running instance has been told
 	// about. The addresses outlive an instance; being told does not. The
 	// daemon resets this when it replaces an instance, so a harness that
@@ -485,7 +488,7 @@ func (r *recorder) ApplyPut(generation uint64, chunk []byte) error {
 			if err := cplane.ValidateChunkInScope(k, m, r.scope); err != nil {
 				return err
 			}
-			return checkClaimedBehaviors(m, r.behaviors)
+			return r.checkClaimedBehaviors(m)
 		}
 	}
 	if err := validate(kind, &msg); err != nil {
@@ -499,13 +502,17 @@ func (r *recorder) ApplyPut(generation uint64, chunk []byte) error {
 
 // checkClaimedBehaviors is the daemon's check that each advertised route
 // carries a behavior the registration claimed or its family default.
-func checkClaimedBehaviors(m *v1.PluginApplyChunk, claimed []uint16) error {
+func (r *recorder) checkClaimedBehaviors(m *v1.PluginApplyChunk) error {
 	for _, raw := range m.GetAdvertisedRoutes() {
 		route, err := cplane.DecodeAdvertisedRoute(raw)
 		if err != nil {
 			return err
 		}
-		if err := cplane.CheckAdvertisedBehavior(route, claimed); err != nil {
+		check := cplane.CheckAdvertisedBehavior
+		if sid, err := netip.ParseAddr(route.SRv6SID); err == nil && r.nextSIDs[sid.String()] {
+			check = cplane.CheckNextSIDBehavior
+		}
+		if err := check(route, r.behaviors); err != nil {
 			return err
 		}
 	}
@@ -552,6 +559,9 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 // locator layout before any committed state is mutated.
 func validateHarnessLocalSIDs(sids []*v1.PluginLocalSid) error {
 	for _, sid := range sids {
+		if f := sid.GetExpectedCsidFormat(); f != "" && f != "F3216" {
+			return fmt.Errorf("local sid %q: expected %s, harness locator uses F3216", sid.GetName(), f)
+		}
 		if sid.GetArgumentLen() > 64 {
 			return fmt.Errorf("local sid %q: argument_len %d exceeds harness locator argument_len 64",
 				sid.GetName(), sid.GetArgumentLen())
@@ -571,6 +581,7 @@ func (r *recorder) recordLocalSIDCommit(sids []*v1.PluginLocalSid) {
 		r.notifiedSIDs = map[string]struct{}{}
 	}
 	r.pruneUndeclaredSIDs(sids)
+	clear(r.nextSIDs)
 	for _, sid := range sids {
 		r.allocateAndNotifySID(sid)
 	}
@@ -610,6 +621,12 @@ func (r *recorder) allocateAndNotifySID(sid *v1.PluginLocalSid) {
 		delete(r.notifiedSIDs, name)
 	} else if r.sidDeclarations[name].GetArgumentLen() != sid.GetArgumentLen() {
 		delete(r.notifiedSIDs, name)
+	}
+	if sid.GetCsidFlavor() == cplane.CSIDFlavorNext {
+		if r.nextSIDs == nil {
+			r.nextSIDs = make(map[string]bool)
+		}
+		r.nextSIDs[addr] = true
 	}
 	r.sidDeclarations[name] = proto.Clone(sid).(*v1.PluginLocalSid)
 	if _, told := r.notifiedSIDs[name]; told {
