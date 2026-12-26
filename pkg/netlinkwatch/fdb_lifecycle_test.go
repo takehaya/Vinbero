@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -191,15 +190,17 @@ func (c *chanMACSink) next(t *testing.T) macEvent {
 // transient error, and events with no bridge domain or a non-unicast MAC are
 // not local MACs.
 type errThenFdbEvents struct {
-	fails  int
-	ch     chan bpf.FdbEvent
-	closed chan struct{}
-	once   sync.Once
+	failedAt []time.Time
+	fails    int
+	ch       chan bpf.FdbEvent
+	closed   chan struct{}
+	once     sync.Once
 }
 
 func (s *errThenFdbEvents) Read() (bpf.FdbEvent, error) {
 	if s.fails > 0 {
 		s.fails--
+		s.failedAt = append(s.failedAt, time.Now())
 		return bpf.FdbEvent{}, errors.New("ring buffer read failed")
 	}
 	select {
@@ -232,42 +233,15 @@ func TestFDBWatcherXDPEventsSkipInvalidAndSurviveErrors(t *testing.T) {
 	if got := sink.next(t); got != want {
 		t.Fatalf("first delivered event = %+v, want %+v", got, want)
 	}
+	// The same goroutine delivered the event after both failed reads.
+	if len(src.failedAt) != 2 {
+		t.Fatalf("read errors at %v, want two failures", src.failedAt)
+	}
+	if gap := src.failedAt[1].Sub(src.failedAt[0]); gap < xdpEventRetryWait {
+		t.Errorf("read retried after %v, want at least %v", gap, xdpEventRetryWait)
+	}
 	if len(ops.created) != 0 {
 		t.Errorf("XDP events wrote fdb_map: %v", ops.created)
-	}
-}
-
-// failingFdbEvents fails every read and counts them.
-type failingFdbEvents struct {
-	reads  atomic.Int64
-	closed chan struct{}
-	once   sync.Once
-}
-
-func (s *failingFdbEvents) Read() (bpf.FdbEvent, error) {
-	select {
-	case <-s.closed:
-		return bpf.FdbEvent{}, bpf.ErrFdbEventsClosed
-	default:
-	}
-	s.reads.Add(1)
-	return bpf.FdbEvent{}, errors.New("ring buffer read failed")
-}
-
-func (s *failingFdbEvents) Close() error {
-	s.once.Do(func() { close(s.closed) })
-	return nil
-}
-
-// A read error that lasts is retried after a wait, not at once in a loop.
-func TestFDBWatcherXDPEventsWaitAfterAReadError(t *testing.T) {
-	w, _ := newSinkTestWatcher(nil)
-	src := &failingFdbEvents{closed: make(chan struct{})}
-	w.StartXDPEvents(src)
-	time.Sleep(xdpEventRetryWait / 2)
-	w.Stop()
-	if n := src.reads.Load(); n > 2 {
-		t.Fatalf("%d reads in half a retry wait, want at most 2", n)
 	}
 }
 
