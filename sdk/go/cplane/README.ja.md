@@ -352,7 +352,7 @@ view を保つときは、置き換わる値を decode や filter にかける�
 key が無いときは、view の作り直しのような明示的な回復の policy が必要です。
 SDK はまだ MUP と EVPN の汎用の view を提供していません。
 withdraw は destination の key を保ち、属性を省きます。
-input policy が無ければ NLRI も保ちます。input policy があると host は `BGPPath.NLRI` 無しで送り（[context route API](../../cplane-route-api.ja.md) を参照）、`gobgppath.Decode` はその withdraw を `ErrMalformed` として拒否するので、`BGPKey()` で照合します。
+input policy が無ければ NLRI も保ちます。input policy があると host は `BGPPath.NLRI` 無しで送り ([context route API](../../cplane-route-api.ja.md) を参照)、`gobgppath.Decode` はその withdraw を `ErrMalformed` として拒否するので、`BGPKey()` で照合します。
 
 `guest.InputFeatures()` は対応状況の bitmap を返します。
 この入力を必須にする前に `cplane.FeatureBGPPath` を検査します。

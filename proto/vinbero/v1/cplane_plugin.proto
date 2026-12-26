@@ -117,8 +117,9 @@ message PluginRoute {
   PluginBGPPath bgp_path = 17;
   // Operator-authorized input memberships; supplied only with input API v1.
   repeated string contexts = 18;
-  // SID Structure Sub-Sub-TLV (RFC 9252 Section 3.2.1.1) of srv6_sid,
-  // absent when the route carries none.
+  // SID Structure Sub-Sub-TLV (RFC 9252 Section 3.2.1.1) of the service
+  // SID in srv6_sid, or of the transposed MUP SID left out of it; absent
+  // when the route carries none.
   PluginSidStructure sid_structure = 19;
   // Custom SRv6 Information Sub-Sub-TLVs (types 2-254) decoded from the
   // route's SRv6 service SID (RFC 9252 Section 2).

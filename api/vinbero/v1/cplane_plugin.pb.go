@@ -374,8 +374,9 @@ type PluginRoute struct {
 	BgpPath *PluginBGPPath `protobuf:"bytes,17,opt,name=bgp_path,json=bgpPath,proto3" json:"bgp_path,omitempty"`
 	// Operator-authorized input memberships; supplied only with input API v1.
 	Contexts []string `protobuf:"bytes,18,rep,name=contexts,proto3" json:"contexts,omitempty"`
-	// SID Structure Sub-Sub-TLV (RFC 9252 Section 3.2.1.1) of srv6_sid,
-	// absent when the route carries none.
+	// SID Structure Sub-Sub-TLV (RFC 9252 Section 3.2.1.1) of the service
+	// SID in srv6_sid, or of the transposed MUP SID left out of it; absent
+	// when the route carries none.
 	SidStructure *PluginSidStructure `protobuf:"bytes,19,opt,name=sid_structure,json=sidStructure,proto3" json:"sid_structure,omitempty"`
 	// Custom SRv6 Information Sub-Sub-TLVs (types 2-254) decoded from the
 	// route's SRv6 service SID (RFC 9252 Section 2).
