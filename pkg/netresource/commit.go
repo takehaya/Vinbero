@@ -3,8 +3,11 @@ package netresource
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
+
+	"go.uber.org/zap"
 )
 
 // Group commit. A change to the state that keeps its record when the write
@@ -186,7 +189,7 @@ func (c *committer) noteLocked(gen uint64, err error) {
 // writeMu: the record may have been changed by a keeping save (a Drop)
 // whose write is still in flight.
 func (m *ResourceManager) saveSwapped(swap func(*ManagedState) (undo func(), changed bool), what string) error {
-	synced, err := m.writeSwapped(swap, what)
+	synced, err := m.writeSwapped(swap, what, false)
 	if synced != nil {
 		return synced()
 	}
@@ -195,7 +198,7 @@ func (m *ResourceManager) saveSwapped(swap func(*ManagedState) (undo func(), cha
 
 // writeSwapped is saveSwapped under writeMu. It returns the wait for the
 // changes made so far when it had nothing to write.
-func (m *ResourceManager) writeSwapped(swap func(*ManagedState) (undo func(), changed bool), what string) (func() error, error) {
+func (m *ResourceManager) writeSwapped(swap func(*ManagedState) (undo func(), changed bool), what string, keepRenamed bool) (func() error, error) {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
 	m.mu.Lock()
@@ -212,6 +215,12 @@ func (m *ResourceManager) writeSwapped(swap func(*ManagedState) (undo func(), ch
 	}
 	if err != nil {
 		m.fileBehind.Store(true)
+		if keepRenamed && errors.Is(err, errStateRenamed) {
+			// Readers can already see this record. Keep memory consistent
+			// and leave fileBehind set so the next save retries the sync.
+			m.logger.Warn("locator state replaced but crash durability is uncertain", zap.Error(err))
+			return nil, nil
+		}
 		m.mu.Lock()
 		undo()
 		m.mu.Unlock()
