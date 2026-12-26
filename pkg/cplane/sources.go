@@ -1025,14 +1025,15 @@ func (t *sourceTracker) followLocked() (_ *sourceTracker, late bool) {
 // made the path lost. The caller holds t.mu.
 func (t *sourceTracker) handLocked(key sdk.BGPPathKey, seq uint64, contexts []string, contextKey string, digest [32]byte) (wake bool) {
 	h := t.handle(key)
-	path := t.paths[h]
-	if path == nil {
-		if t.overflowed || len(contexts) == 0 || t.closed {
-			return false
-		}
-		path = t.newPathLocked(h, key)
+	if t.closed || len(contexts) == 0 && t.paths[h] == nil {
+		return false
 	}
-	t.collideLocked(path, key)
+	// A snapshot need not have passed through see. Its paths count
+	// against the same bound as live events.
+	path, lost := t.pathLocked(h, key)
+	if path == nil {
+		return lost
+	}
 	switch {
 	case path.handed != nil && path.handedDigest == digest && path.handedKey == contextKey:
 	case path.prior.is(contextKey, digest):

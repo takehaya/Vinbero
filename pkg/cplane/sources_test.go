@@ -1853,3 +1853,31 @@ func TestSourcesHandoffCondemnsOnEventsSeenBySuccessor(t *testing.T) {
 		t.Fatalf("an adopted group of a live source went: %v", sortedV4(ops))
 	}
 }
+
+// A full hold can drop even withdrawals outside the grants. Their records
+// survive into the next replay, whose snapshot must fit the same bound.
+func TestSourcesReplayAtThePathLimit(t *testing.T) {
+	policy, err := parseInputPolicy(customInputPolicy(1, 1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := newSourceTracker(policy, zap.NewNop())
+	tr.beginReplay(1)
+	for i := range tr.limit {
+		w, _ := pathKeyOf(fmt.Sprintf("route-%d", i))
+		seq := uint64(i + 2)
+		tr.see(w, seq)
+		tr.dropped(w, seq)
+	}
+	if len(tr.paths) != tr.limit || tr.report() {
+		t.Fatal("expected a full tracker before the next replay")
+	}
+	seq := uint64(tr.limit + 2)
+	tr.beginReplay(seq)
+	woken := false
+	tr.wake = func() { woken = true }
+	handPath(tr, "snapshot", seq+1, "vpn")
+	if len(tr.paths) > tr.limit || !woken || !tr.report() || tr.live(nil, "vpn") {
+		t.Fatalf("after the snapshot: %d paths, limit %d, woken %v, overflowed %v", len(tr.paths), tr.limit, woken, tr.overflowed)
+	}
+}
