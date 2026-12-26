@@ -595,7 +595,18 @@ MUP は経路の種類で役割が分かれ、方向ごとにペアになりま�
 
 TEID が 0 の T1ST は、MUP draft が malformed として treat-as-withdraw を求めるので、セッションとして扱いません。applier は何も install せず、同じ path (peer と path ID) が前に広報した {RD, prefix} の経路を TEID によらず取り除きます。NLRI の鍵に TEID は入らず、新しい広報が前の広報を置き換えるためです。import RT がどの VRF にも一致しなくなった T1ST の再広報も、withdraw も同じ扱いです。GoBGP は、import policy が拒んだ再広報を、新しい TEID を持つ withdraw にして渡すためです。SDK の MUP controller も TEID が 0 の T1ST を使いません。
 
-applier は、unicast や EVPN の経路と同じく、MUP の経路の path を送り元 (peer と path ID) ごとにすべて保持します。GoBGP は neighbor ごとの path を渡し、1 つが withdraw されてもほかの path を送り直さないためです。セッション (T1ST、T2ST) と discovery route (ISD、DSD) には、次の順で最初の path の経路を使います。LLGR_STALE の付かない path を付いた path より先にし (RFC 9494)、その次は peer アドレス、path ID の順です。届いた順序にはよりません。withdraw や、applier が使わない広報 (TEID が 0、使えない gNB endpoint、discovery route の使えない SID、どの VRF の import RT にも一致しない。セッションの経路の使えない SID は、ないものとして扱うだけです) は、その path が前に送った経路だけを取り除きます。ほかの path が残っていれば、その時点で最初の path の経路としてセッションや discovery route を続けます。このため route reflector が 2 台なら、片方からの withdraw では downlink も uplink も消えません。セッションや discovery route は、最後の path と一緒に撤去します。VRF binding の変更でどの VRF も import しなくなった path も、同じように取り除きます。1 つの経路が保持する path は、この順の先頭から 32 までです。残せなかった path は、空きができても送り直されません。次の広報か MUP の loc-rib replay で戻ります。
+Vinbero は MUP の経路ごとに、peer と path ID の組み合わせを区別して最大 32 本の path を保持します。
+long-lived graceful restart で保持していることを示す community `LLGR_STALE` (RFC 9494) が付いていない path を優先します。
+同じ条件なら、到着順によらず peer アドレス、path ID の順で選びます。
+先頭の path でセッション (T1ST、T2ST) または discovery 経路 (ISD、DSD) が決まります。
+
+撤回や受け入れられない更新が届くと、その送り元の直前の path だけを取り除きます。
+たとえば TEID が 0 の場合、gNB endpoint や discovery 経路の SID が使えない場合、セッションが後述の RT フィルタで拒否された場合です。
+セッション自身の SID が使えない場合は、SID がないものとして扱います。
+ほかに path が残っていれば、その中で最も優先順位の高いものを使います。
+このため route reflector が 2 台あれば、片方から撤回が届いても転送を続けられます。
+最後の path が消えると経路を撤去します。
+先頭の 32 本に入らなかった path は、再広報かローカルの MUP 経路表 (Loc-RIB) の再処理で戻ることがあります。
 
 ```mermaid
 flowchart LR
@@ -607,9 +618,16 @@ flowchart LR
 
 ### セッション経路の取り込み
 
-T1ST/T2ST のセッション経路は、L3VPN と同じく RT で取り込み可否を決められます。どれかの VRF binding が MUP family (mup_ipv4 / mup_ipv6) を宣言すると、その family のセッション経路は、どれかの binding の import RT に一致するときだけ取り込み、一致しなければ落とします。MUP の route target も方向を問わず宣言として数えるので、その family を export するだけの binding でも default-allow は終わります。そのときその family を import する binding が無ければ、受信したセッション経路はすべて落とします (`bgp.global.mup_default_allow` で default-allow を保つ場合を除きます。後述)。ISD/DSD の discovery 経路はこのフィルタを通しません。gateway や PE 自身の RT で届き、VRF をまたいだ解決の材料になるためです。withdraw もフィルタを通さず、先に受理した経路を必ず撤去できるようにします。
+Vinbero は T1ST と T2ST の経路について、`mup_ipv4` と `mup_ipv6` の family ごとに import RT を照合します。
+複数の binding に一致した場合は、名前が辞書順で最初の VRF にセッションを取り込みます。
 
-その family を宣言した binding が 1 つもなければ、すべてのセッション経路を受け入れます。bgp.global.mup_default_allow を立てると、宣言があってもこの default-allow を維持できます。
+binding にその family の import RT か export RT を設定することを、family の**宣言**と呼びます。
+どの import RT にも一致しないセッションの path を拒否するのは、その family の宣言があり、かつ `bgp.global.mup_default_allow` が無効のときだけです。
+この条件で export RT だけを設定し、どの binding にも import RT がなければ、その family のセッションはすべて拒否されます。
+宣言がない場合や `bgp.global.mup_default_allow` が有効な場合は、一致しないセッションを global VRF (VRF ID 0) に取り込みます。
+
+ISD と DSD の discovery 経路は VRF をまたいだ SID 解決に使うため、このフィルタの対象外です。
+先に受け入れた path を撤去できるように、撤回も対象外です。
 
 ### SID 解決 (segment discovery)
 
@@ -655,7 +673,16 @@ uplink の状態は VRF 単位に分離できます。しくみは次のとお�
 4. gate も headend エントリなので、入口の VRF で引かれます。そのため gate はセッションの VRF に置き、{VRF, endpoint} ごとに参照を数えます。同じ endpoint でも VRF が違えば別の gate です。
 5. T1ST の downlink も、セッションの VRF に {VRF, UE prefix} で書きます。DN 側の口はその VRF の AC にします。
 
-VRF 間の fallback は無く、自 VRF に gate かセッションが無い GTP-U はそのまま素通しになります。1 つのセッションは 1 つの VRF にだけ入り、import RT が複数の VRF に一致すれば VRF 名が最小のものです。binding の無い MUP family (default-allow) と `mup_default_allow` で受け入れたセッションのうち、どの binding にも一致しないものは global VRF (vrf_id 0) に入ります。BGP binding の RT 変更や unbind は、セッションが一致する VRF が変わり得るので、install 済みの T1ST と T2ST を新しい VRF へ移します (新しい VRF に書いてから古い VRF のものを消します)。どの binding にも一致しなくなったセッションは撤去し、MUP の loc-rib を評価し直すので、後から import した binding には受信済みのセッションが入ります。ingress 分類は VRF object の facet で、BGP binding (`vrfbgp`) は同じ VRF を name で Ensure する別 facet です。interop の検証構成は `examples/interop-clab/scenarios/mup-2site-multivrf` で、同一の {endpoint, TEID} を持つ 2 つの VPN が ingress access interface だけで分離されることを assert します。
+入口の VRF に gate かセッションがなければ、GTP-U はそのまま通過します。
+ほかの VRF は検索しません。
+AC と BGP binding は名前で同じ VRF を指しますが、binding を変更しても入口の分類は変わりません。
+`examples/interop-clab/scenarios/mup-2site-multivrf` では、{endpoint, TEID} が同じ 2 つの VPN を入口の interface で分けています。
+
+RT の変更や binding の解除後は、既存のセッションにも同じ取り込み条件を適用します。
+その family の最後の宣言を外すと、一致しなくなったセッションは global VRF に移ります。
+宣言が残っていて `bgp.global.mup_default_allow` が無効なら、一致する path がなくなったセッションを撤去します。
+MUP の Loc-RIB を再処理するので、後から追加した binding でも受信済みの経路を取り込めます。
+移動先のエントリが空いていれば、移動先に書き込んでから元のエントリを撤去します。
 
 同じセッションを複数の RD が運ぶことがあります (2 台の controller が同じ UE を広告する場合など)。data plane のキーには RD が入らないので、install されるのはそのうちの 1 つのセッションだけです。
 

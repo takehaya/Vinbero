@@ -595,7 +595,18 @@ The pairs are T1ST + ISD for downlink and T2ST + DSD for uplink. T1ST carries th
 
 A T1ST with TEID 0 is not handled as a session, because the MUP draft calls it malformed and requires treat-as-withdraw. The applier installs nothing and drops the route the same path (peer and path ID) advertised before for the {RD, prefix}, whatever its TEID, since the NLRI key does not include the TEID and a new advertisement replaces the earlier one. A T1ST re-advertisement whose import RT no longer matches any VRF is handled the same way, and so is a withdraw: GoBGP turns a re-advertisement its import policy refuses into a withdraw that carries the new TEID. The SDK's MUP controller does not use T1STs with TEID 0 either.
 
-As for unicast and EVPN routes, the applier keeps every path of a MUP route, one per source (peer and path ID): GoBGP delivers each neighbor's path and does not send the others again when one is withdrawn. A session (T1ST, T2ST) or a discovery route (ISD, DSD) is the route of the path that comes first: a path without LLGR_STALE before one with it (RFC 9494), then by peer address and path ID, whatever order they arrived in. A withdraw, or an advertisement the applier does not act on (TEID 0, an unusable gNB endpoint, a discovery route's unusable SID, an import RT no VRF matches; a session route's unusable own SID is only treated as absent), drops only the route its own path sent before. While other paths are left, the session or discovery route goes on as the route of the one that comes first now, so with two route reflectors the withdraw from one of them leaves the downlink and the uplink in place. The session or discovery route is removed with its last path. A VRF binding change that leaves a path imported by no VRF drops that path in the same way. One route keeps at most 32 paths, the first ones in that order. A path left out is not delivered again when room frees up; it comes back with its next advertisement or a MUP loc-rib replay.
+Vinbero keeps up to 32 paths per MUP route, one per peer and path ID.
+It prefers paths without the `LLGR_STALE` community (RFC 9494), which marks paths retained under long-lived graceful restart.
+It breaks ties by peer address and then path ID, regardless of arrival order.
+The first path determines the session (T1ST, T2ST) or discovery route (ISD, DSD).
+
+A withdrawal or a rejected update removes only the previous path from that source.
+Examples include TEID 0, an unusable gNB endpoint, an unusable discovery SID or a session rejected by the RT filter below.
+An unusable SID on the session itself counts as an absent SID.
+If another path remains, Vinbero uses the best remaining path.
+With two route reflectors, a withdrawal from one can therefore leave forwarding in place.
+Vinbero removes the route when its last path disappears.
+Paths outside the first 32 can return on a new advertisement or a replay of the local MUP routing table (Loc-RIB).
 
 ```mermaid
 flowchart LR
@@ -607,9 +618,16 @@ flowchart LR
 
 ### Importing session routes
 
-For T1ST/T2ST session routes, the RT can decide import, as with L3VPN. Once any VRF binding declares a MUP family (mup_ipv4 / mup_ipv6), session routes of that family are imported only when they match the import RT of some binding, and dropped otherwise. A MUP route target of either direction counts as a declaration, so a binding that only exports the family also ends the default; with no binding importing that family, every received session route of it is dropped, unless `bgp.global.mup_default_allow` keeps the default (below). ISD/DSD discovery routes skip this filter, because they arrive with the RTs of the gateways and PEs themselves and serve as input for resolution across VRFs. Withdrawals skip the filter too, so that a route accepted earlier can always be removed.
+Vinbero checks the import RTs of T1ST and T2ST routes separately for `mup_ipv4` and `mup_ipv6`.
+If several bindings match, the session goes to the VRF whose name comes first in lexical order.
 
-If no binding declares the family, every session route is accepted. Setting bgp.global.mup_default_allow keeps this default-allow even when a declaration exists.
+A binding **declares** a family if it sets an import or export RT for that family.
+Vinbero drops unmatched session paths only if a binding declares the family and `bgp.global.mup_default_allow` is off.
+An export-only declaration can therefore block every session of that family if no binding imports it.
+Otherwise, unmatched sessions use the global VRF (VRF ID 0).
+
+ISD and DSD discovery routes bypass this filter because they resolve SIDs across VRFs.
+Withdrawals also bypass it so that previously accepted paths can be removed.
 
 ### SID resolution (segment discovery)
 
@@ -655,7 +673,16 @@ Uplink state can be separated per VRF. It works as follows:
 4. A gate is a headend entry too, so it is looked up in the ingress VRF. Gates are therefore placed in the session's VRF and reference-counted per {VRF, endpoint}; the same endpoint in a different VRF is a different gate.
 5. The T1ST downlink is written into the session's VRF, keyed by {VRF, UE prefix}; attach the DN side through an AC of that VRF.
 
-There is no fallback between VRFs, and GTP-U whose own VRF lacks either the gate or the session passes through untouched. One session enters only one VRF; if the import RT matches several VRFs, it is the one with the lowest VRF name. Sessions accepted through a MUP family with no binding (default-allow) or through `mup_default_allow` that match no binding go into the global VRF (vrf_id 0). An RT change or unbind of a BGP binding can change the VRF a session matches, so installed T1STs and T2STs move to the new VRF: they are written to the new VRF first and then deleted from the old one. Sessions that no longer match any binding are removed, and the MUP loc-rib is re-evaluated, so a binding that imports later gets the sessions already received. Ingress classification is a facet of the VRF object, and the BGP binding (`vrfbgp`) is a separate facet that Ensures the same VRF by name. The interop test setup is `examples/interop-clab/scenarios/mup-2site-multivrf`; it asserts that two VPNs with the same {endpoint, TEID} are separated only by their ingress access interface.
+If the ingress VRF lacks the gate or the session, GTP-U passes through unchanged.
+Vinbero does not look in another VRF.
+The AC and BGP binding refer to the same VRF by name, but changing the binding leaves ingress classification intact.
+The `examples/interop-clab/scenarios/mup-2site-multivrf` scenario separates two VPNs with identical {endpoint, TEID} pairs by ingress interface.
+
+After an RT change or unbind, Vinbero applies the same import rules to existing sessions.
+Removing the last declaration of a family moves unmatched sessions to the global VRF.
+If a declaration remains and `bgp.global.mup_default_allow` is off, Vinbero removes sessions with no matching path.
+Replaying the MUP Loc-RIB lets a later binding import routes already received.
+When a session moves to a free entry, Vinbero writes the new entry before removing the old one.
 
 Several RDs can carry the same session, for example when two controllers advertise the same UE. The data plane key holds no RD, so only one of those sessions is installed:
 
