@@ -86,7 +86,7 @@ func (p *PluginOps) openLimitLocked(kind v1.PluginApplyKind) error {
 
 // commitGroupsLocked is ApplyCommit for a GROUPS transaction already taken
 // out of the open ones. The caller holds p.mu, which it releases.
-func (p *PluginOps) commitGroupsLocked(txn *applyTxn) error {
+func (p *PluginOps) commitGroupsLocked(txn *applyTxn, pause func() func() bool) error {
 	err := p.mergeGroupsLocked(txn)
 	if err != nil {
 		p.refuseGroupsLocked(err.Error())
@@ -98,7 +98,7 @@ func (p *PluginOps) commitGroupsLocked(txn *applyTxn) error {
 	// Accepted: what cannot be applied now is kept and retried before
 	// each batch, so the plugin has nothing to declare again. The failure
 	// is logged once and shown in the plugin's output state.
-	p.retryPendingGroups()
+	p.retryPendingGroups(pause)
 	return nil
 }
 
