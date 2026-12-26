@@ -124,7 +124,7 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 `endpoint` の plugin が `sid_endpoint_progs` の組み込み slot にパケットを渡すとき、組み込み側は `tctx->sid_entry` (`action` は plugin 範囲の `32..63`) に対して動き、plugin の SID の `sid_aux_entry` は読みません。
 
-- 固有の aux を要する組み込み behavior (`End.X`、`End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M`、`End.B6`、`End.B6.Encaps`、`End.M.GTP6.D`、`End.M.GTP4.E`、`End.M.GTP6.E`、`End.AS`、`End.AD`、`End.AM`、`uN`、`uA`、`uT`、`REPLACE-CSID`、`End.LBS` / `End.XLBS`) は aux が `NULL` になるためパケットを drop します。
+- 固有の aux を要する組み込み behavior (`End.X`、`End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M`、`End.B6`、`End.B6.Encaps`、`End.M.GTP4.E`、`End.M.GTP6.E`、`End.AS`、`End.AD`、`End.AM`、`uN`、`uA`、`uT`、`REPLACE-CSID`、`End.LBS` / `End.XLBS`) は aux が `NULL` になるためパケットを drop します。
 - 組み込みの L3 decapsulation (`End.DT4`、`End.DT6`、`End.DT46`、`End.DX4`、`End.DX6`、SRH の有無を問わない) は、decapsulation 先の VRF を `plugin_endt_vrf_map[sid_entry.aux_index]` だけから読みます。この grant を書くのは `decap_vrf` 付きで local SID を確保した control plane plugin だけで、grant が無ければ `vinbero sid create` で作った SID も含めて入口の table にフォールバックせず drop します。
 - 組み込みの `End`、`End.AN`、`End.T` は `Segments Left > 0` のとき segment list を進めます。`USD` flavor の plugin SID で segment list の終端に達したときは、SRH 無し (reduced encap) では `plugin_endt_vrf_map` の VRF grant が無ければ drop しますが、SRH あり (`Segments Left == 0`) では VRF grant 無しに入口 interface の table で IPv4 / IPv6 の payload を decapsulate します。
 
