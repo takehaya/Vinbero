@@ -250,6 +250,18 @@ int tailcall_endpoint_end_b6_encaps(struct xdp_md *ctx)
         if (!aux)
             TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP));
         action = b6_advance(ctx, ip6h, srh, aux, tctx);
+        // S02-S03 of RFC 9800 A.4 and A.9. Only now do we know
+        // that SL=0 really exhausted this C-SID list. Apply the same
+        // single spent-header pop as classic B6, then serve the SRH
+        // behind it. A live C-SID in the first SRH always wins.
+        if (action == XDP_PASS && srh->nexthdr == IPPROTO_ROUTING &&
+            (tctx->sid_entry.flavor & B6_CSID_FLAG)) {
+            const struct sid_function_entry classic = { .action = SRV6_LOCAL_ACTION_END_B6_ENCAPS };
+            if (endpoint_pop_spent_srh(ctx, l3_off, &classic) != 0)
+                TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP));
+            TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);
+            action = b6_advance(ctx, ip6h, srh, aux, tctx);
+        }
     }
     if (action != B6_ADVANCED)
         TAILCALL_RETURN(ctx, action);

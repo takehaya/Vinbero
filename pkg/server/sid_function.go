@@ -1288,7 +1288,7 @@ func validateSidActionFields(sidFunc *v1.SidFunction) error {
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
 		default:
-			return fmt.Errorf("usid_block_len is only valid for END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE / END_UN / END_UA / END_UT / END_REPLACE / END_X_REPLACE / END_T_REPLACE")
+			return fmt.Errorf("usid_block_len is only valid for END_UN / END_UA / END_UT / END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE")
 		}
 	}
 	if sidFunc.CsidLen != nil {
@@ -1300,7 +1300,7 @@ func validateSidActionFields(sidFunc *v1.SidFunction) error {
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
 		default:
-			return fmt.Errorf("csid_len is only valid for END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE / END_UN / END_UA / END_UT / END_LBS / END_XLBS / END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_LBS_REPLACE / END_XLBS_REPLACE")
+			return fmt.Errorf("csid_len is only valid for END_UN / END_UA / END_UT / END_LBS / END_XLBS / END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_LBS_REPLACE / END_XLBS_REPLACE / END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE")
 		}
 	}
 	switch sidFunc.Flavor {

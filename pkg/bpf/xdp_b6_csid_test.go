@@ -229,3 +229,23 @@ func TestB6CSIDCounter(t *testing.T) {
 	checkCSIDStats(t, h, bindingPacket(t, "fd00:1:a:b::", 1, "fc00:1::1"), "CSID_END")
 	checkCSIDStats(t, h, bindingPacket(t, "fd00:1:a:b:c::", 0))
 }
+
+// S02-S03 of RFC 9800 A.4 and A.9: when the first SRH is exhausted,
+// pop it as for classic B6 and continue with the SRH behind it.
+func TestB6CSIDSecondSRH(t *testing.T) {
+	const sid = "fd00:1:a:b::"
+	for _, c := range []struct {
+		shape         B6CSID
+		segment, next string
+	}{
+		{B6CSID{B6Next, 4, 2}, "fd00:2::1", "fd00:2::1"},
+		{B6CSID{B6Replace, 4, 4}, "::cc:dd", "fd00:1:cc:dd::3"},
+	} {
+		h := newXDPTestHelper(t)
+		installBinding(t, h, sid+"/64", c.shape, bindingRed, 1)
+		original := bindingPacket(t, sid, 1, c.segment)
+		pkt := insertSRH(t, original, []net.IP{net.ParseIP(sid)}, 0)
+		want := bindingFrame(original, c.next, 0, bindingRed, 1)
+		checkBinding(t, h, pkt, want, XDP_PASS)
+	}
+}
