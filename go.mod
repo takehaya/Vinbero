@@ -82,6 +82,8 @@ require (
 //   - OPEN connection cleanup, locking during collision resolution and
 //     Cease on peer removal before Established;
 //   - withdrawal of stale routes after a Router ID change, EVPN MAC index
-//     cleanup and single-active decoding, and race-free tunnel sub-TLV encoding.
+//     cleanup and single-active decoding, and race-free tunnel sub-TLV encoding;
+//   - a peer's withdrawals still reach the RIB when the same UPDATE hits the
+//     prefix limit, and a deleted RPKI server stops reconnecting at once.
 // If these land in upstream gobgp the replace directive can be dropped.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.2.0.20261226211836-1abf8215dd36
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.2.0.20261226225729-eff2be6bfa74
