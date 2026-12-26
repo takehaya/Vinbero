@@ -135,3 +135,36 @@ func TestEarlierRunUnicastAtBootMissAndDeleteFailure(t *testing.T) {
 		t.Fatalf("after unicast retry: p1=%v p2=%v, want both removed", kf.has(p1), kf.has(p2))
 	}
 }
+
+// The graceful restart sweep and the removal at stop list the routes again
+// after a listing that missed one without saying so, so no route of an
+// earlier run or of this one stays. A route this run holds stays at the
+// sweep.
+func TestUnicastSweepAndCleanupListAgain(t *testing.T) {
+	p1, p2, p3 := netip.MustParsePrefix("2001:db8:1::/48"), netip.MustParsePrefix("2001:db8:2::/48"), netip.MustParsePrefix("2001:db8:3::/48")
+	t.Run("graceful restart sweep", func(t *testing.T) {
+		// The boot's listing misses one of the earlier run's routes.
+		f := &partialFib{kernelFib: newKernelFib(p1, p2), plan: []string{"miss one"}}
+		a := newUnicastApplier(t, f, true, zap.NewNop())
+		announceUnicast(a, p3)
+		swept, err := a.SweepRetained()
+		if err != nil || swept.Unicast != 2 {
+			t.Errorf("SweepRetained = %+v, %v; want 2 unicast routes removed", swept, err)
+		}
+		if f.has(p1) || f.has(p2) || !f.has(p3) {
+			t.Errorf("after the sweep: %s %v, %s %v, %s %v; want only the announced %s", p1, f.has(p1), p2, f.has(p2), p3, f.has(p3), p3)
+		}
+	})
+	t.Run("stop", func(t *testing.T) {
+		f := &partialFib{kernelFib: newKernelFib(p1, p2)}
+		a := newUnicastApplier(t, f, true, zap.NewNop())
+		announceUnicast(a, p3)
+		f.plan = []string{"miss one"}
+		if err := a.CleanupFIB(); err != nil {
+			t.Fatal(err)
+		}
+		if f.has(p1) || f.has(p2) || f.has(p3) {
+			t.Errorf("after CleanupFIB: %s %v, %s %v, %s %v; want none", p1, f.has(p1), p2, f.has(p2), p3, f.has(p3))
+		}
+	})
+}

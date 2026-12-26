@@ -308,7 +308,7 @@ session が Established になったとき、vinberod は、peer と交換した
 
 - 同じ prefix に経路が複数あるとき、kernel は metric の小さいものを使います。metric を指定せずに入れた IPv6 の経路は 1024 なので、BGP の経路が優先します。BGP の経路を withdraw すると、残っている経路に戻ります。metric が 986 より小さい経路があれば、そちらが優先します。
 - main table の metric 986 を、ほかのプログラムの経路に使わないでください。IPv4 でも IPv6 でも、protocol が `bgp` でなくても同じです。vinberod は、protocol `bgp` の経路を自分の経路と見なして消します。それ以外の protocol の経路も、同じ prefix の経路を書くときに置き換えることがあります。
-- `graceful_restart` を使わないときは、停止で自分の経路を消します。自分の経路は main table を読んで見つけます。netlink library の decode できないほかのプログラムの経路 (HMAC 付きの seg6 encapsulation など) があっても読めます。それでも読めないときは、この実行で記録した経路 (書いた経路と、書き直し待ちや撤去待ちの経路) を消し、ほかの経路を確かめられなかったことを log に出します。そのほかの経路と、crash や撤去の失敗で残った経路は、次に BGP を有効にして起動したときに、経路を受け取る前に消します。`graceful_restart` での扱いは [persistence.md](persistence.md#graceful-restart) にあります。
+- `graceful_restart` を使わないときは、停止で自分の経路を消します。自分の経路は main table を読んで見つけます。netlink library の decode できないほかのプログラムの経路 (HMAC 付きの seg6 encapsulation など) があっても読めます。ほかのプログラムが table を変えている間の読み込みは経路を取りこぼすことがあるので、まだ消そうとしていない自分の経路が見つからなくなるまで、最大 5 回読み直します。それでも読めないときは、この実行で記録した経路 (書いた経路と、書き直し待ちや撤去待ちの経路) を消し、ほかの経路を確かめられなかったことを log に出します。そのほかの経路と、crash や撤去の失敗で残った経路は、次に BGP を有効にして起動したときに、経路を受け取る前に消します。`graceful_restart` での扱いは [persistence.md](persistence.md#graceful-restart) にあります。
 - metric 986 を付ける前の版が書いた IPv6 の経路は、metric が 1024 です。別のプログラムの経路と見分けられないので、この版は消しません。残っていると、同じ prefix の BGP の経路を withdraw した後に使われます。前の版は、crash したとき、停止で撤去しきれなかったとき、`graceful_restart` を使っていたときに経路を残します。撤去しきれなかったことが log に出ない場合もあるので、前の版から更新したときは必ず `ip -6 route show proto bgp metric 1024` で確かめ、前の版が書いた経路を手で消してください。
 - `ipv6_unicast` を受信する vinberod と同じ netns で、BGP を有効にした別の vinberod を動かす構成には対応しません。どちらの vinberod の経路かは見分けられず、一方の起動や停止で他方の経路が消えるためです。別の vinberod が `ipv6_unicast` を受信しなくても同じです。
 
