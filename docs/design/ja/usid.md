@@ -94,6 +94,8 @@ flowchart TD
 
 offset はすべてコンパイル時定数で、SID 構造ごとに別の組を持ちます。tail call の冒頭で `usid_resolve_format` が `aux->usid.block_len_bytes` と `csid_len_bytes` から構造を決め (古い F3216 の entry が持つ `csid_len_bytes` 0 は 2 byte とみなします)、F3216 / F4816 / F3232 のどれでもない entry はそこで drop します。
 
+[NEXT を宣言した plugin](cplane-plugin.md) は uA と同じ範囲を消費し、[XDP SDK](plugin-sdk.md) で宛先を shift してから kernel の FIB に渡します。
+
 ### shift 幅が uN と uA で違う理由
 
 uN が 16 bit、uA が 32 bit なのは特例を 2 つ持っているのではなく、1 つの規則から出てきます。RFC 9800 Sec.4.1.1 の N05 と N06 は次のとおりです。

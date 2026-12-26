@@ -35,6 +35,7 @@ type Config struct {
 	// ArgumentLen, when non-zero, is the bit width of the argument accepted
 	// by this plugin's local SID immediately after LOC:FUNC.
 	ArgumentLen uint32
+	CSIDFlavor  cplane.CSIDFlavor
 	// HeadendVRF is the VRF the received routes' headend entries are
 	// declared in: empty is the global VRF. Packets are looked up in the
 	// VRF of the access circuit they enter on, so a receiver serving a
@@ -110,7 +111,8 @@ type Routing struct {
 
 type configuration struct {
 	jsonconfig.Version
-	Routing *Routing `json:"routing"`
+	Routing        *Routing `json:"routing"`
+	NextCSIDFormat *string  `json:"next_csid_format"`
 }
 
 // DecodeConfig reads the custom-behavior JSON configuration, schema version 1,
@@ -127,7 +129,27 @@ func DecodeConfig(data []byte, grants cplane.Grants) (Config, error) {
 	if input.Routing == nil {
 		input.Routing = &Routing{}
 	}
-	return input.Routing.Resolve(grants)
+	cfg, err := input.Routing.Resolve(grants)
+	if err != nil || input.NextCSIDFormat == nil {
+		return cfg, err
+	}
+	if !cfg.allocates() || cfg.ArgumentLen != 0 {
+		return Config{}, fmt.Errorf("next_csid_format requires a local SID with argument_len zero")
+	}
+	// Only plugin-custom-behavior interprets this byte. Other adapters
+	// using Routing.Resolve retain their own aux layout.
+	cfg.CSIDFlavor = cplane.CSIDFlavorNext
+	switch *input.NextCSIDFormat {
+	case "F3216":
+		cfg.AuxRaw = []byte{1}
+	case "F4816":
+		cfg.AuxRaw = []byte{2}
+	case "F3232":
+		cfg.AuxRaw = []byte{3}
+	default:
+		return Config{}, fmt.Errorf("next_csid_format must be F3216, F4816 or F3232")
+	}
+	return cfg, nil
 }
 
 func (r Routing) resolveHeadendVRF(granted []string) (string, error) {

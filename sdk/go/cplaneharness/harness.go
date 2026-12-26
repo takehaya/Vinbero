@@ -597,11 +597,11 @@ func (r *recorder) pruneUndeclaredSIDs(sids []*v1.PluginLocalSid) {
 func (r *recorder) allocateAndNotifySID(sid *v1.PluginLocalSid) {
 	name := sid.GetName()
 	addr, held := r.sidByName[name]
-	if !held || r.sidDeclarations[name].GetLocator() != sid.GetLocator() {
+	if !held || r.sidDeclarations[name].GetLocator() != sid.GetLocator() || r.sidDeclarations[name].GetCsidFlavor() != sid.GetCsidFlavor() {
 		r.nextSID++
 		// Mint a 32/16/16/64 SID (function in bits 48..63, argument tail zero)
-		// when argument_len > 0 so guests can embed arguments cleanly.
-		if sid.GetArgumentLen() > 0 {
+		// for parameterized SIDs and NEXT containers.
+		if sid.GetArgumentLen() > 0 || sid.GetCsidFlavor() == cplane.CSIDFlavorNext {
 			addr = fmt.Sprintf("fd00:bb:0:%x::", r.nextSID)
 		} else {
 			addr = fmt.Sprintf("fd00:%d::%d", 0xbb, r.nextSID)

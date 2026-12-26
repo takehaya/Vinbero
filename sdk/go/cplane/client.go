@@ -38,6 +38,8 @@ var (
 	// ArgumentLen for a host that does not report FeatureLocalSIDArgument:
 	// an older host would ignore the field and install a /128 dispatch entry.
 	ErrNoLocalSIDArgument = errors.New("cplane: this host does not support parameterized local SIDs (no local SID argument feature); declare argument_len=0 or use a daemon that has the feature")
+	// ErrNoLocalSIDCSID prevents an older host silently installing a /128.
+	ErrNoLocalSIDCSID = errors.New("cplane: this host does not support NEXT-C-SID local SIDs (missing FeatureLocalSIDCSID)")
 	// ErrNoScopedBGPMetadata refuses an advertised route carrying custom
 	// Prefix-SID Sub-Sub-TLVs or Large Communities for a host that does not
 	// report FeatureScopedBGPMetadata.
@@ -138,21 +140,33 @@ func (c *Client) checkAdvertisedMetadata(routes []AdvertisedRoute) error {
 	return nil
 }
 func (c *Client) ApplyLocalSIDs(sids []LocalSID) error {
-	if err := c.checkLocalSIDArguments(sids); err != nil {
+	if err := c.checkLocalSIDFeatures(sids); err != nil {
 		return err
 	}
 	return c.apply(LocalSIDs, len(sids), func(i int) []byte { return encodeLocalSID(sids[i]) })
 }
 
-func (c *Client) checkLocalSIDArguments(sids []LocalSID) error {
+func (c *Client) checkLocalSIDFeatures(sids []LocalSID) error {
+	var required uint64
 	for _, s := range sids {
-		if s.ArgumentLen == 0 {
-			continue
+		if s.ArgumentLen != 0 {
+			required |= FeatureLocalSIDArgument
 		}
-		if fh, ok := c.Host.(FeatureHost); ok && fh.Features()&FeatureLocalSIDArgument != 0 {
-			return nil
+		if s.CSIDFlavor != CSIDFlavorNone {
+			required |= FeatureLocalSIDCSID
 		}
+	}
+	if required == 0 {
+		return nil
+	}
+	if fh, ok := c.Host.(FeatureHost); ok {
+		required &^= fh.Features()
+	}
+	if required&FeatureLocalSIDArgument != 0 {
 		return ErrNoLocalSIDArgument
+	}
+	if required&FeatureLocalSIDCSID != 0 {
+		return ErrNoLocalSIDCSID
 	}
 	return nil
 }
@@ -263,6 +277,7 @@ func encodeLocalSID(sid LocalSID) []byte {
 	body.Bytes(4, sid.AuxRaw)
 	body.String(5, sid.DecapVRF)
 	body.Uint(6, uint64(sid.ArgumentLen))
+	body.Uint(7, uint64(sid.CSIDFlavor))
 	chunk.Message(3, body)
 	return chunk
 }

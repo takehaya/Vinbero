@@ -248,6 +248,13 @@ registration instead of being ignored.
 }
 ```
 
+To process a C-SID in the middle of a container, set `routing.locator` to a uSID locator and add `"next_csid_format": "F3216"` alongside `"schema_version": 1`.
+Choose `F3216`, `F4816` or `F3232` to match the locator and leave `argument_len` at zero.
+The host chooses the prefix length from the locator, while [the XDP plugin](../plugin-custom-behavior/README.md) chooses the shift from the format byte in aux.
+A mismatch can send packets to the wrong destination.
+The advertised behavior remains the plugin's claimed codepoint.
+Omit `next_csid_format` for the original terminal behavior.
+
 Every `routing` key is optional. Where the registration already decides a
 value, leave the key out and the plugin takes it from the registration:
 

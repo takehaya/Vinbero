@@ -243,7 +243,7 @@ func (m *Manager) ResolveClaimedVRFSIDChecked(vrfName string, behavior uint16) (
 	if !held {
 		return netip.Addr{}, bgp.SIDStructure{}, false, nil
 	}
-	return m.localSIDs.DecapSIDChecked(bpf.OwnerPluginBundle(name), vrfName)
+	return m.localSIDs.decapSIDChecked(bpf.OwnerPluginBundle(name), vrfName, behavior)
 }
 
 // DecapSID returns the one serving SID owner holds that decapsulates into
@@ -261,6 +261,12 @@ func (l *LocalSIDSet) DecapSID(owner bpf.OwnerTag, vrfName string) (netip.Addr, 
 // read is not evidence that the SID stopped forwarding, so the caller can
 // tell it from a definite no and retry.
 func (l *LocalSIDSet) DecapSIDChecked(owner bpf.OwnerTag, vrfName string) (netip.Addr, bgp.SIDStructure, bool, error) {
+	return l.decapSIDChecked(owner, vrfName, 0)
+}
+
+// A VRF binding can also originate the plugin's SID. Apply the same
+// codepoint rule as for a plugin-originated advertisement.
+func (l *LocalSIDSet) decapSIDChecked(owner bpf.OwnerTag, vrfName string, behavior uint16) (netip.Addr, bgp.SIDStructure, bool, error) {
 	if vrfName == "" {
 		return netip.Addr{}, bgp.SIDStructure{}, false, nil
 	}
@@ -308,7 +314,7 @@ func (l *LocalSIDSet) DecapSIDChecked(owner bpf.OwnerTag, vrfName string) (netip
 	if readErr != nil {
 		return netip.Addr{}, bgp.SIDStructure{}, false, readErr
 	}
-	if serving == 0 {
+	if serving == 0 || (found.csidFlavor == CSIDFlavorNext && isStandardCSIDBehavior(behavior)) {
 		return netip.Addr{}, bgp.SIDStructure{}, false, nil
 	}
 	return found.SID, found.Structure, true, nil

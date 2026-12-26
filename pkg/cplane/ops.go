@@ -1398,7 +1398,7 @@ func (p *PluginOps) checkScope(txn *applyTxn) error {
 // binds or checks the route's SID Structure against the local SID's installed
 // layout. For high-level advertisements (rawPacket=false), an unset structure
 // is derived from the owned local SID; for raw composition advertisements
-// (rawPacket=true), a parameterized local SID (AL > 0) must carry its matching
+// (rawPacket=true), a parameterized or NEXT local SID must carry its matching
 // SID Structure explicitly so the wire matches what the guest serialized.
 func (p *PluginOps) bindOwnedAdvertisementSID(r AdvertisedRoute, rawPacket bool) (AdvertisedRoute, error) {
 	if err := p.checkOwnAdvertisement(r); err != nil {
@@ -1411,9 +1411,17 @@ func (p *PluginOps) bindOwnedAdvertisementSID(r AdvertisedRoute, rawPacket bool)
 	if err != nil {
 		return r, fmt.Errorf("advertise: %s %s SRv6 SID %q: %w", r.Family, r.Prefix, r.SRv6SID, err)
 	}
-	st, ok := p.localSIDs.SIDStructure(p.owner, sid)
+	st, flavor, ok := p.localSIDs.sidLayout(p.owner, sid)
 	if !ok || st.IsZero() {
 		return r, nil
+	}
+	if flavor == CSIDFlavorNext {
+		if !slices.Contains(p.behaviors, r.EndpointBehavior) || isStandardCSIDBehavior(r.EndpointBehavior) {
+			return r, fmt.Errorf("advertise: NEXT local SID %s requires the plugin's own claimed behavior, got 0x%04X", sid, r.EndpointBehavior)
+		}
+		if rawPacket && r.SIDStructure.IsZero() {
+			return r, fmt.Errorf("advertise: raw Prefix-SID for NEXT local SID %s must carry SID Structure", sid)
+		}
 	}
 	if r.SIDStructure.IsZero() {
 		if rawPacket && st.ArgumentLen > 0 {

@@ -1520,8 +1520,8 @@ removing it, or adding one) is a handover when the plugin store is enabled
 generation, which is reported to the plugin, and the old SID keeps its entry, its grant for the
 old VRF and the routes naming it while it drains. It is removed once no route of the plugin has
 named it for 30 seconds and the change hook has run without it, or after 10 minutes, when the
-routes still naming it are withdrawn first. A re-declaration that changes the locator or the
-argument length is handed over the same way. No entry changes VRF under a live address, so a
+routes still naming it are withdrawn first. A re-declaration that changes the locator,
+argument length or CSID flavor is handed over the same way. No entry changes VRF under a live address, so a
 packet for the old VRF that arrives while a peer has not yet processed the withdraw of the old
 VRF's route is still decapped into the old VRF. Registering a running plugin with an input policy
 again keeps its in-scope local SIDs and the routes naming them too, so this is a handover there as
@@ -1618,10 +1618,26 @@ ELF data plane side is best-effort under the semi-trusted assumption. Extending 
 allow ELFs supplied by third parties or tenants would need structural isolation, such as a
 host-owned grant map that keeps plugins from referring to integrity maps.
 
+### Using a plugin SID in a uSID container
+
+Set `LocalSID.CSIDFlavor` to `cplane.CSIDFlavorNext` in the `LOCAL_SID` declaration and choose a uSID locator.
+The host matches the block, node and function in `sid_function_map` (/64 for F3216, /80 for F4816, /96 for F3232).
+The remaining bits carry subsequent C-SIDs, so `ArgumentLen` must be zero.
+The [XDP plugin](plugin-sdk.md) consumes the node and function.
+Omitting the field (`CSIDFlavorNone`) keeps the existing behavior, including /128 for a SID with no argument.
+If the host lacks `FeatureLocalSIDCSID` (mask 64 in `input_features`), the Go SDK returns `ErrNoLocalSIDCSID` before opening a transaction.
+
+Advertise the SID with the plugin's own claimed codepoint, such as `0x8001`.
+The host supplies the locator's SID Structure with AL=0 for an `ADVERTISE` declaration.
+A raw Prefix-SID in a composition must include that structure explicitly.
+The host rejects standard NEXT-C-SID codepoints for this SID.
+A peer following [RFC 9800 §6.2, S12](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.2) can append the SID at the end of a container when the block matches and the fields fit.
+To place it in the middle, the operator must explicitly build the container knowing the plugin's behavior.
+
 ### Changing the aux and slot of a live SID
 
 When a plugin declares a SID it holds again, changing only the aux bytes or the slot and not the
-name, locator, argument length or decap VRF, the host replaces the dispatch entry without
+name, locator, argument length, CSID flavor or decap VRF, the host replaces the dispatch entry without
 deleting it. It writes the new aux to another aux index, writes that index's grant for a decap
 SID, and then rewrites the entry of the same key with the new slot and aux index. Rewriting one
 key of an LPM trie happens at once from the reader's point of view, so a packet is processed with
@@ -1652,7 +1668,7 @@ one grant for a decap SID), and the old index becomes free again after 1 second.
 twice within 1 second uses three indexes. When the number of such replacements within 1 second
 exceeds the number of free indexes, the declarations that do not fit fail and stay with the old
 pair. SIDs read from the inventory right after a restart that the plugin has not declared again
-delete and rebuild the entry as before. Declarations that change the locator or argument length
+delete and rebuild the entry as before. Declarations that change the locator, argument length or CSID flavor
 hand the name over to a new address with the store enabled, as described for the decap VRF
 above, and delete and rebuild the entry with the store disabled.
 An entry that cannot be found, or that has no owner record, is also rebuilt. In that case it is
@@ -2663,7 +2679,7 @@ again. If the re-declaration matches the inventory record and the pinned map als
 declared (same owner and prefix, same slot with no flavor, an aux allocated by this host with the same
 content, or no aux if the declaration needs none), the entry is taken over without being deleted, and
 only the decap grant is written. The grant map is not pinned, so it is empty after a restart. A
-re-declaration that changes the locator, argument length or decap VRF of a SID whose pinned entry is
+re-declaration that changes the locator, argument length, CSID flavor or decap VRF of a SID whose pinned entry is
 as recorded is a handover ([The data plane boundary and aux](#the-data-plane-boundary-and-aux)). In
 other cases where they do not match, the dispatch is removed and recreated, with a brief forwarding
 outage in between. When

@@ -120,6 +120,10 @@ const FeatureScopedBGPMetadata uint64 = 16
 // without it.
 const FeatureOpaqueFamilies uint64 = 32
 
+// FeatureLocalSIDCSID says the host installs NEXT local SIDs at the
+// locator's function prefix and retains the plugin's behavior codepoint.
+const FeatureLocalSIDCSID uint64 = 64
+
 // BGPPath owns its buffers. Attributes include their flags/type/length headers.
 // An encoding failure is explicit and may still leave a usable NLRI identity.
 type BGPPath struct {
@@ -218,6 +222,14 @@ type AdvertisedRoute struct {
 	OpaqueNLRI          []byte
 }
 
+// CSIDFlavor selects how a local SID matches a compressed destination.
+type CSIDFlavor uint32
+
+const (
+	CSIDFlavorNone CSIDFlavor = 0
+	CSIDFlavorNext CSIDFlavor = 1
+)
+
 // LocalSID names an allocation. Address stability holds within one daemon run;
 // it does not extend across daemon restarts.
 type LocalSID struct {
@@ -227,6 +239,9 @@ type LocalSID struct {
 	AuxRaw      []byte
 	DecapVRF    string
 	ArgumentLen uint32
+	// CSIDFlavorNext requires a uSID locator and ArgumentLen zero. The
+	// endpoint plugin consumes the node and function and shifts the tail.
+	CSIDFlavor CSIDFlavor
 }
 
 type LogLevel int32

@@ -24,6 +24,7 @@ The L2 headend dispatcher handles only frames of a circuit whose mode is H.Encap
 | `<vinbero/plugin.h>` | Main entry point. `VINBERO_PLUGIN(name)`, `tailcall_ctx_read()`, `tailcall_epilogue()` |
 | `<vinbero/maps.h>`   | Shared eBPF map declarations (`sid_function_map`, `fdb_map`, `stats_map`, ...) |
 | `<vinbero/types.h>`  | Public types `sid_function_entry`, `headend_entry`, `sid_aux_entry`, `headend_v4_key` / `headend_v6_key` |
+| `<vinbero/csid.h>` | Zero-argument tests and shifts for NEXT function SIDs |
 | `<vinbero/helpers.h>` | Macros that satisfy the verifier (`TAILCALL_BOUND_L3OFF`, `CALL_WITH_CONST_L3`, `TAILCALL_PARSE_SRH`, `TAILCALL_AUX_LOOKUP`) |
 
 `<vinbero/plugin.h>` includes the other headers it needs, so `<vinbero/plugin.h>` and `<vinbero/maps.h>` are usually enough.
@@ -97,6 +98,20 @@ Typical uses:
 - `l3_offset`: bound it for the verifier. In a `VINBERO_PLUGIN` body, write `if (l3_off > 22) return XDP_DROP;`. In a raw `SEC("xdp")` entry, `TAILCALL_BOUND_L3OFF(tctx, l3_off)` does it and returns through `tailcall_epilogue` itself; in a `VINBERO_PLUGIN` body the wrapper's epilogue would count that dropped packet a second time
 - If `sid_entry.aux_index != 0`, look up `sid_aux_map` again with `aux_index` (0 is the "no aux" sentinel)
 - On the headend side, `headend` holds the segments, the flavor and so on
+
+### Shifting a NEXT-C-SID destination
+
+For a [local SID declared with NEXT](cplane-plugin.md), check the bounds of the entire IPv6 header and pass the 16 destination bytes to the helpers in `<vinbero/csid.h>`.
+Call them inside a `__noinline` function so that the packet stores stay outside the entry body.
+For F3216, test `vinbero_csid_f3216_arg_is_zero(da)` first.
+If the argument is zero, run the terminal behavior.
+Otherwise `vinbero_csid_f3216_shift(da)` removes the node and function, moves the remaining C-SIDs next to the block and zeroes the vacated bytes.
+Use `f4816` or `f3232` in both names for those formats.
+
+Return `XDP_PASS` after the shift so Linux looks up the new destination in the FIB and decrements Hop Limit when forwarding.
+Enable IPv6 forwarding and install a route to the next node.
+The helpers compile into the plugin and do no local redispatch, even if the next SID is local.
+Without an SRH the dispatcher sends plugin slots only tunnel payloads (IPv4, IPv6 or Ethernet).
 
 ### Return contract
 
@@ -644,7 +659,7 @@ Since Phase 1c, the `PluginList` RPC returns the names of the owned maps declare
 - `sdk/examples/plugin-h-encaps/`: IPv4 H.Encaps written as a headend_v4 plugin. The same two tests compare it with the built-in H.Encaps
 - `sdk/examples/plugin-counter-l2/`: per-BD packet counter in a `headend_l2` slot, handing off to built-in H.Encaps.L2
 - `sdk/examples/plugin-custom-sh/`: TX-side EVPN split-horizon filter in a `headend_l2` slot using `<vinbero/headend_l2_helpers.h>`
-- `sdk/examples/plugin-custom-behavior/`: data-plane half of an operator-defined SRv6 endpoint behavior paired with `sdk/examples/cplane-custom-behavior/`, handing off to built-in End.DT4 through a VRF grant
+- `sdk/examples/plugin-custom-behavior/`: data-plane half of an operator-defined SRv6 endpoint behavior paired with `sdk/examples/cplane-custom-behavior/`, shifting a NEXT container or handing off to built-in End.DT4 through a VRF grant
 - `sdk/examples/plugin-custom-cdplane-behavior/`: outer IPv6 source-prefix endpoint policy in BTF aux paired with `sdk/examples/cplane-custom-cdplane-behavior/`, handing off to built-in End.DT4
 - `sdk/examples/plugin-opaque-session/`: 32-bit SID argument check against negotiated session parameters in raw aux paired with `sdk/examples/cplane-opaque-session/`, handing off to built-in End.DT4
 - `sdk/examples/plugin-counter-evil/` and `sdk/examples/plugin-slot-evil/`: negative validator fixtures checked by `make sdk-test-negative`

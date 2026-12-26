@@ -481,3 +481,28 @@ func TestSDKPluginOpaqueFamilyScopeEnforcement(t *testing.T) {
 		t.Fatal("expected ValidateChunkInScope to reject ungranted opaque family")
 	}
 }
+
+func TestSDKPluginNextLocalSID(t *testing.T) {
+	sender := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{
+		Capabilities: []string{"advertise", "local_sid"},
+		Behaviors:    []uint16{0x8001},
+		Scope:        cplane.ScopeSpec{Locators: []string{"usid"}, VRFs: []string{"vpn-a"}, EndpointSlots: []uint32{33}},
+		Config:       []byte(`{"schema_version":1,"next_csid_format":"F3216","routing":{"prefix":"10.77.0.0/24","next_hop":"2001:db8::1"}}`),
+	})
+	var sid *v1.PluginLocalSid
+	var adv *v1.PluginAdvertisedRoute
+	for _, d := range sender.Declarations() {
+		if len(d.LocalSIDs) == 1 {
+			sid = d.LocalSIDs[0]
+		}
+		if len(d.Routes) == 1 {
+			adv = d.Routes[0]
+		}
+	}
+	if sid.GetCsidFlavor() != cplane.CSIDFlavorNext || len(sid.AuxRaw) != 1 || sid.AuxRaw[0] != 1 || sid.ArgumentLen != 0 {
+		t.Fatalf("SID declaration: %v", sid)
+	}
+	if adv.GetSrv6Sid() != "fd00:bb:0:1::" || adv.GetEndpointBehavior() != 0x8001 {
+		t.Fatalf("advertisement: %v", adv)
+	}
+}
