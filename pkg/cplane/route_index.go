@@ -156,6 +156,9 @@ func (p *PluginOps) resolveVRFsLocked(ctx context.Context, vrfs []string, keys m
 		}
 	}
 	if len(declared) == 0 && len(keys) == 0 {
+		// Expiring an unresolved SID changes the wait count even when
+		// no wire key needs refreshing.
+		p.recordProgressLocked(nil, nil, nil)
 		return 0, nil
 	}
 	for _, r := range declared {
@@ -235,6 +238,7 @@ func (p *PluginOps) failedKeyLocked(k string, err error) {
 	f := x.failed[k]
 	delete(x.failed, k)
 	if err == nil {
+		delete(x.withdrawing, k)
 		return
 	}
 	if errors.Is(err, ErrLeaseHeld) && p.advertise.leases != nil {
@@ -277,9 +281,6 @@ func (p *PluginOps) trackWithdrawalsLocked(stale []string, heldAt map[string]Adv
 			}
 			p.failedKeyLocked(k, err)
 		} else {
-			if p.index != nil {
-				delete(p.index.withdrawing, k)
-			}
 			p.failedKeyLocked(k, nil)
 		}
 	}

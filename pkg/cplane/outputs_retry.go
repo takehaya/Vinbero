@@ -1,10 +1,11 @@
 package cplane
 
 import (
-	"github.com/takehaya/vinbero/pkg/bpf"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
 
 // Save only work a successor can retry against its own scope. A GROUPS
@@ -43,6 +44,9 @@ func (p *PluginOps) inheritWorkLocked(old *PluginOps, now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for kind, held := range old.retiredSets {
+		if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && !p.caps.Has(wasm.CapAdvertise) {
+			continue
+		}
 		t := inheritedSet(held, now)
 		if p.inheritedExpired(t) || p.lastDesired[kind] > t.seq {
 			continue
@@ -52,9 +56,6 @@ func (p *PluginOps) inheritWorkLocked(old *PluginOps, now time.Time) {
 		}
 		t.inputEpoch = p.inputEpoch
 		p.pending[kind] = t
-		if p.inheritedRetry.IsZero() || t.inherited.Before(p.inheritedRetry) {
-			p.inheritedRetry = t.inherited
-		}
 	}
 	for _, t := range p.staged {
 		delete(p.pending, t.kind)
@@ -107,23 +108,6 @@ func (p *PluginOps) routeHoldsForLocked(t *applyTxn) {
 // partial writes missing from the group record. The full apply after an
 // uncertain write also removes those. Always retry a failed cleanup.
 func (p *PluginOps) expireWorkLocked(b *keptBounds) error {
-	if !p.inheritedRetry.IsZero() && b.passed(p.inheritedRetry) {
-		p.mu.Lock()
-		p.inheritedRetry = time.Time{}
-		for k, t := range p.pending {
-			if t.inherited.IsZero() {
-				continue
-			}
-			if b.passed(t.inherited) {
-				delete(p.pending, k)
-				continue
-			}
-			if p.inheritedRetry.IsZero() || t.inherited.Before(p.inheritedRetry) {
-				p.inheritedRetry = t.inherited
-			}
-		}
-		p.mu.Unlock()
-	}
 	if !p.inheritedGoal() || !b.passed(p.forward.txn.inherited) {
 		return nil
 	}

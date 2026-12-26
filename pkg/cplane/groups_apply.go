@@ -840,7 +840,7 @@ func (p *PluginOps) replaceGroupsLocked(replaces []groupReplace, named map[strin
 		}
 		quota = p.headendQuota()
 	}
-	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, quota, txn.full)
+	result, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, quota, txn.full)
 	if err != nil {
 		// The stamp survives a refusal that wrote nothing, so the next
 		// apply is still the store's difference: a retry of many
@@ -849,8 +849,11 @@ func (p *PluginOps) replaceGroupsLocked(replaces []groupReplace, named map[strin
 		p.groups.stamp = stamp
 		if headend.ChangedMaps(err) {
 			p.groups.unsure, p.groups.settleAfter, p.groups.settleErr = true, time.Time{}, nil
-			p.groups.unsureCompositionSeq = 0
-			if _, ok := txn.next[""]; ok && p.forward != nil {
+			// Even the first failed map operation invalidates the stamp.
+			// Only a successful write can leave a partial composition.
+			if _, ok := txn.next[""]; !ok || p.forward == nil {
+				p.groups.unsureCompositionSeq = 0
+			} else if result.Created+result.Updated+result.Pruned > 0 {
 				p.groups.unsureCompositionSeq = p.forward.txn.seq
 			}
 			// Before recheckRemovedLocked: it takes the removed outputs out of

@@ -228,8 +228,6 @@ type PluginOps struct {
 	pending map[v1.PluginApplyKind]*applyTxn
 	// The last refused sets at retirement. Only a timed takeover can use them.
 	retiredSets map[v1.PluginApplyKind]*applyTxn
-	// Earliest outstanding inherited retry. Guarded by applyMu.
-	inheritedRetry time.Time
 	// Last applied owner order by declaration kind.
 	lastApplied map[v1.PluginApplyKind]uint64
 	// reportedPending remembers which kinds have already been reported as
@@ -1751,7 +1749,9 @@ func (p *PluginOps) BeginInstance() {
 	}
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
-	p.resetReplayQueueLocked()
+	if !p.strictInputs {
+		p.pending = nil
+	}
 	p.resetLocalSIDNoticesLocked()
 	p.published = false
 	if p.strictInputs {

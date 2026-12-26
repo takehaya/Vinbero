@@ -91,7 +91,7 @@ func (p *PluginOps) holdsLeft() bool {
 // keepsReplaced reports whether p holds anything kept from the instance it
 // replaced that p has not declared. The caller holds applyMu.
 func (p *PluginOps) keepsReplaced() bool {
-	return !p.inheritedRetry.IsZero() || p.inheritedGoal() || len(p.keptRoutes)+len(p.keptServices) > 0 || p.groups.keepsAny() || len(p.undeclaredSIDs(true)) > 0
+	return p.inheritedGoal() || len(p.keptRoutes)+len(p.keptServices) > 0 || p.groups.keepsAny() || len(p.undeclaredSIDs(true)) > 0
 }
 
 // keepOutputs takes over what the retired generation old installed under the
@@ -386,16 +386,27 @@ func (p *PluginOps) expireRoutesLocked(due map[string]bool) error {
 func (p *PluginOps) expireKept() time.Duration {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	if !p.keepsReplaced() {
-		return 0
-	}
+	b := keptBounds{now: time.Now(), hold: p.restoredHold()}
 	p.mu.Lock()
 	st, removes := p.restoredState, p.gen.removesOwnerState()
+	// A held set may precede the first output. Check it even when
+	// nothing reached the maps. At most one set per apply kind waits.
+	for k, t := range p.pending {
+		if !t.inherited.IsZero() && b.passed(t.inherited) {
+			if removes {
+				delete(p.pending, k)
+			} else {
+				b.retry()
+			}
+		}
+	}
 	p.mu.Unlock()
+	if !p.keepsReplaced() {
+		return b.next
+	}
 	if !removes {
 		return restoredRetryEvery
 	}
-	b := keptBounds{now: time.Now(), hold: p.restoredHold()}
 	removed := func(what string, err error) {
 		if err == nil {
 			return
@@ -422,6 +433,7 @@ func (p *PluginOps) expireKept() time.Duration {
 		return compositionDesired{}, groups
 	})
 	removed("service entries", p.keptServices.expire(&b, func(due map[serviceOutput]bool) error {
+		p.serviceEntries = -1
 		d, _ := pending()
 		return p.services.selectServices(p.owner, d, func(key serviceOutput, match bool) bool {
 			if due[key] && match {

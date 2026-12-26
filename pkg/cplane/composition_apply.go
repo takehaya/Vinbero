@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
 )
@@ -61,7 +63,8 @@ func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
 			return err
 		}
 		id := headend.ID{VRF: gate.vrf, Prefix: prefix}
-		if key := p.groups.byOutput[headendOutput{af: af, id: id}]; key != "" {
+		key := p.groups.byOutput[headendOutput{af: af, id: id}]
+		if key != "" && (named[key] || p.groups.groups[key].endedBy != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION) {
 			return fmt.Errorf("MUP gate %s held by group %q", id, key)
 		}
 		goal.reserved[headendOutput{af: af, id: id}] = "gate"
@@ -181,21 +184,30 @@ func (p *PluginOps) behindBarrier(r AdvertisedRoute) (AdvertisedRoute, bool) {
 	return h, true
 }
 
+// A new declaration or partial SID withdrawal invalidates the index.
+// Rebuild it once, then retry only keys still holding up the prune.
+func (p *PluginOps) withdrawBeforePruneLocked() error {
+	if p.advertise == nil || !p.advertiseDeclHeld {
+		return p.payRebuildWithdrawLocked()
+	}
+	var err error
+	switch {
+	case p.index == nil || p.withdrawalOwed():
+		_, err = p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
+	case len(p.index.withdrawing) > 0:
+		_, err = p.refreshKeysLocked(context.Background(), maps.Clone(p.index.withdrawing))
+	}
+	if p.withdrawalOwed() || (p.index != nil && len(p.index.withdrawing) > 0) {
+		return err
+	}
+	return nil
+}
+
 func (p *PluginOps) finishForwardingLocked() error {
 	goal := p.forward
 	current := p.composed && p.advertiseDeclSeq == goal.txn.seq
-	var err error
-	// A partial SID withdrawal can invalidate the index, including the
-	// record of withdrawals a later ADVERTISE could not finish. Rebuild
-	// it from the declaration and live routes before permitting a prune.
-	if p.advertise != nil && p.advertiseDeclHeld && (current || p.index == nil || len(p.index.withdrawing) > 0) {
-		_, err = p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
-		if p.index == nil || len(p.index.withdrawing) == 0 {
-			err = nil
-		}
-	} else if p.withdrawalOwed() {
-		err = p.payRebuildWithdrawLocked()
-	}
+	wasPruned := goal.pruned
+	err := p.withdrawBeforePruneLocked()
 	if err != nil && current && !goal.added && !p.inputLost() {
 		if addErr := p.addForwardingLocked(goal); addErr == nil {
 			goal.added = true
@@ -211,7 +223,7 @@ func (p *PluginOps) finishForwardingLocked() error {
 		return errInputLostDuringMove
 	}
 	if err != nil {
-		if current && goal.pruned && p.advertise != nil {
+		if current && goal.pruned && !wasPruned && p.advertise != nil {
 			_, withdrawErr := p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
 			err = errors.Join(err, withdrawErr)
 		}
@@ -248,6 +260,18 @@ func (p *PluginOps) finishForwardingLocked() error {
 	return p.applyStandingRoutesLocked()
 }
 
+func (goal *forwardingGoal) notePrune(old *outputGroup) {
+	if old == nil || goal.pruned {
+		return
+	}
+	for key := range old.headends {
+		if kind, kept := goal.reserved[key]; !kept || kind == "gate" {
+			goal.pruned = true
+			return
+		}
+	}
+}
+
 func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
 	d := goal.desired
 	// A failed addition alone cannot invalidate the old route. A service
@@ -266,18 +290,10 @@ func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
 	if err := p.services.prune(p.owner, d.uplinks, d.peers); err != nil {
 		return err
 	}
-	if old := p.groups.groups[""]; old != nil {
-		for key := range old.headends {
-			if kind, kept := goal.reserved[key]; !kept || kind == "gate" {
-				goal.pruned = true
-				break
-			}
-		}
-	}
 	if p.services == nil {
 		p.serviceEntries = 0
 	}
-	if err := p.applyComposedHeadends(d); err != nil {
+	if err := p.applyComposedHeadends(goal); err != nil {
 		return err
 	}
 	if p.services == nil {
@@ -402,7 +418,9 @@ func (p *PluginOps) addForwardingLocked(goal *forwardingGoal) error {
 	if q := p.quotas.MaxHeadendEntries; q >= 0 && n > q {
 		return &QuotaError{What: "forwarding entries", Declared: n, Quota: q}
 	}
-	if err := p.applyComposedHeadends(d); err != nil {
+	// Unclaimed predecessor entries still protect routes awaiting
+	// withdrawal. Even a full map must leave those entries alone.
+	if err := p.applyHeadendGroups([]groupDeclared{{v4: d.v4, v6: d.v6}}); err != nil {
 		return err
 	}
 	if d.serviceCount == 0 {

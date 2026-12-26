@@ -384,11 +384,14 @@ func (p *PluginOps) normalizeComposition(m *v1.PluginApplyChunk) (compositionDes
 // applyComposedHeadends writes the composition's headend sets, as the
 // plugin's group "", in place of what the host kept of the composition of the
 // instance this one replaced (outputs_kept.go).
-func (p *PluginOps) applyComposedHeadends(d compositionDesired) error {
+func (p *PluginOps) applyComposedHeadends(goal *forwardingGoal) error {
+	d := goal.desired
+	goal.notePrune(p.groups.groups[""])
 	named := p.pendingClaimsLocked()
 	groups := []groupDeclared{{v4: d.v4, v6: d.v6}}
 	for _, key := range p.groups.heldFor(v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION) {
 		if !named[key] {
+			goal.notePrune(p.groups.groups[key])
 			groups = append(groups, groupDeclared{key: key, removal: true})
 		}
 	}

@@ -279,3 +279,26 @@ func TestCompositionRetriesOnlyTheRefusedRoute(t *testing.T) {
 		})
 	}
 }
+
+func TestForwardingRetryKeepsRouteIndex(t *testing.T) {
+	p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24", "10.8.0.0/24")
+	m.DesiredRevision++
+	m.BgpAdvertisements = m.BgpAdvertisements[:1]
+	m.ForwardingHeadends = desiredComposition(2).ForwardingHeadends
+	adv.failWithdraw = "10.8.0.0/24"
+	if err := putComposition(p, m); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	idx := p.index
+	for range 3 {
+		p.RetryPending()
+		if idx == nil || p.index != idx {
+			t.Fatal("a single failed withdrawal rebuilt the route index")
+		}
+	}
+	adv.failWithdraw = ""
+	p.RetryPending()
+	if p.advertise.LiveCount(p.owner) != 1 || p.PendingDeclarations() != 0 {
+		t.Fatal("did not finish the withdrawal")
+	}
+}
