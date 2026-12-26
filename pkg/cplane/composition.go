@@ -498,7 +498,7 @@ func (p *PluginOps) warnEVPNHeadroom(peers []peerDesired) {
 		}
 		p.logger.Warn("EVPN output exceeds H.Encaps.L2 headroom in XDP: unicast and XDP flood copies can be dropped. This limit does not apply to tc flooding",
 			zap.Uint16("bd_id", e.BdId), zap.String("remote_src", netip.AddrFrom16(peers[i].remote).String()),
-			zap.Int("evpn_forward_index", i), zap.Bool("output_flood", e.FloodExclude == 0),
+			zap.Int("evpn_forward_index", i), zap.Bool("output_flood", e.Flags&bpf.HeadendFlagFloodExclude == 0),
 			zap.Int("segments", int(e.NumSegments)), zap.Int("limit", limit))
 		return
 	}

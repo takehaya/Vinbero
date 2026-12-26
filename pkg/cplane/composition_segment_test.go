@@ -3,6 +3,7 @@ package cplane
 import (
 	"testing"
 
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -59,7 +60,7 @@ func TestCompositionEVPNTenSegmentsWarns(t *testing.T) {
 		t.Fatalf("want one flood peer, got %v", maps.peerEntries)
 	}
 	for _, entry := range maps.peerEntries {
-		if entry.NumSegments != 10 || entry.FloodExclude != 0 {
+		if entry.NumSegments != 10 || entry.Flags&bpf.HeadendFlagFloodExclude != 0 {
 			t.Fatalf("want all ten segments on a flood peer, got %+v", entry)
 		}
 	}
