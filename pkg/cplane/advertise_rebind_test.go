@@ -2686,3 +2686,23 @@ func TestADrainCountsWhatItWithdrawsByKey(t *testing.T) {
 		t.Fatal("the composition is still taken for applied as a whole after a drain withdrew its route")
 	}
 }
+
+func TestATakeoverKeepsAUnicastRouteWaitingForItsLocator(t *testing.T) {
+	old, set, _ := advertiseOps(t, NewLeases())
+	locs := old.guard.locators.(*fakeLocatorSource)
+	main := locs.byName["main"]
+	delete(locs.byName, "main")
+	route := &v1.PluginAdvertisedRoute{Family: string(bgp.FamilyIPv6Unicast), Prefix: "fd00:1:0:1::/64", NextHop: "2001:db8::1"}
+	if err := declareAdvertise(t, old, route); !acceptedWaiting(err) {
+		t.Fatalf("declare: %v", err)
+	}
+	succ := successorOps(t, old, old.guard)
+	succ.inheritAdvertiseDeclInScope(old)
+	locs.byName["main"] = main
+	if _, err := succ.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := set.LiveCount(ownerA); got != 1 {
+		t.Fatalf("after registering locator got %d routes, want one", got)
+	}
+}

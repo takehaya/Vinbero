@@ -399,7 +399,7 @@ func (p *PluginOps) inheritAdvertiseDeclInScope(old *PluginOps) {
 		}
 		// A unicast route names no VRF, so all of its check is p's: the
 		// prefix must lie in a locator p was granted.
-		if r.Family == bgp.FamilyIPv6Unicast {
+		if r.Family == bgp.FamilyIPv6Unicast && !p.locatorMissing() {
 			if _, err := p.guard.resolveAdvertised(r); err != nil {
 				return false
 			}
