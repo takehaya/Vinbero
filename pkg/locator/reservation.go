@@ -82,7 +82,15 @@ func (m *Manager) restoreReservationLocked(r SIDReservation) error {
 	if err := m.checkReservationLocatorLocked(r.Locator); err != nil {
 		return err
 	}
+	for _, pending := range m.pending {
+		if pending.Name == r.Locator.Name || pending.Prefix == r.Locator.Prefix {
+			return fmt.Errorf("%w: locator %q pending", ErrLocatorPrefixInUse, pending.Name)
+		}
+	}
 	for _, e := range m.entries {
+		if e.deleting && r.Locator.Name == e.loc.Name {
+			return fmt.Errorf("%w: %q", ErrLocatorNotFound, r.Locator.Name)
+		}
 		if e.loc.Name == r.Locator.Name && !e.loc.SameSIDLayout(r.Locator) {
 			return fmt.Errorf("SID reservation %q differs from locator %q", r.Key, e.loc.Name)
 		}
@@ -131,7 +139,7 @@ func (m *Manager) AllocateReservedSID(key, locatorName string) (netip.Addr, SIDR
 		sid, err := r.Locator.BuildSID(r.Function)
 		return sid, r, err
 	}
-	sid, b, err := m.allocateSIDLocked(locatorName, nil)
+	sid, b, err := m.allocateSIDLocked(locatorName, nil, false)
 	if err != nil {
 		return netip.Addr{}, SIDReservation{}, err
 	}

@@ -265,6 +265,11 @@ func TestServiceFoldPinnedPolicy(t *testing.T) {
 	}
 }
 
+// TestServiceFoldPolicyReuse checks that every frame is one that some published
+// policy encodes while a writer replaces the policy. It passes without the
+// publication check too: the window that check closes needs two complete map
+// updates between the read of the descriptor and the copy of the list, which a
+// write loop does not reach.
 func TestServiceFoldPolicyReuse(t *testing.T) {
 	// Change one byte so even a torn transport is a known address. A
 	// stale NEXT descriptor could fold into the classic End (third SID)
