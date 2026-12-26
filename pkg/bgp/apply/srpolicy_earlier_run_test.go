@@ -310,3 +310,57 @@ func TestNewApplier_PartlyDeletedEarlierGroupKeepsItsID(t *testing.T) {
 		t.Fatal("sr_policy_map[5], which only the earlier run's group named, is still there")
 	}
 }
+
+// snapshotRefDP runs afterRead once after taking a snapshot of the references
+// but before the caller acts on it.
+type snapshotRefDP struct {
+	*srPolicyRefDP
+	afterRead func()
+}
+
+func (d *snapshotRefDP) ReferencedSRPolicyIDs() (map[uint32]struct{}, error) {
+	refs, err := d.srPolicyRefDP.ReferencedSRPolicyIDs()
+	if f := d.afterRead; f != nil {
+		d.afterRead = nil
+		f()
+	}
+	return refs, err
+}
+
+func TestEarlierRunGroupRemovedDuringPolicyScan(t *testing.T) {
+	dp := &snapshotRefDP{srPolicyRefDP: &srPolicyRefDP{
+		srPolicyGRDP: newSRPolicyGRDP(),
+		refs:         map[uint32]struct{}{5: {}},
+		refsErr:      errors.New("iterate failed"),
+	}}
+	dp.policies[5] = []netip.Addr{netip.MustParseAddr("fc00:dead::1")}
+	dp.ecmpGroups = map[uint32][]bpf.EcmpPath{7: {{}}}
+	dp.ecmpOwners[7] = bpf.OwnerBGPVPNGroup(65000)
+	dp.delEcmpErr = errors.New("transient delete error")
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+
+	// The first pass sees group 7's reference. A second pass deletes the
+	// group before the first finishes, so it needs its own scan.
+	dp.refsErr = nil
+	dp.afterRead = func() {
+		dp.delEcmpErr = nil
+		a.vpnMu.Lock()
+		left := a.retryStaleGroupsLocked()
+		a.vpnMu.Unlock()
+		if left != 0 {
+			t.Fatal("group 7 still pending")
+		}
+		dp.refs = nil
+	}
+	var twe *TrackedWriteError
+	if err := a.ReconcileTracked(); !errors.As(err, &twe) || twe.VPN != 1 {
+		t.Fatalf("first pass: %v, want one failed group deletion", err)
+	}
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := dp.policies[5]; ok {
+		t.Fatal("the older scan lost the request to remove policy 5 after group 7 was deleted")
+	}
+}
