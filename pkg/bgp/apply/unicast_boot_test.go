@@ -168,3 +168,22 @@ func TestUnicastSweepAndCleanupListAgain(t *testing.T) {
 		}
 	})
 }
+
+// A route this run wrote goes at stop even when the listing that succeeded
+// after a failed one misses it.
+func TestCleanupFIBRemovesRecordedRouteAListingMissed(t *testing.T) {
+	p := netip.MustParsePrefix("2001:db8:1::/48")
+	f := &partialFib{kernelFib: newKernelFib()}
+	a := newUnicastApplier(t, f, false, zap.NewNop())
+	announceUnicast(a, p)
+	if !f.has(p) {
+		t.Fatal("the announced route was not written")
+	}
+	f.plan = []string{"fail", "miss one"}
+	if err := a.CleanupFIB(); err != nil {
+		t.Fatal(err)
+	}
+	if f.has(p) || f.deleteCount() != 1 {
+		t.Errorf("after CleanupFIB: present %v, deletes %d; want gone after one delete", f.has(p), f.deleteCount())
+	}
+}

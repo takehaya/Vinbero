@@ -336,11 +336,11 @@ func (a *Applier) SetMUPDefaultAllow(allow bool) { a.mupDefaultAllow = allow }
 // routes do not outlive the process. Nothing stays recorded, so neither a
 // unicast pass still running nor a late withdraw installs a route again after
 // it. It lists the routes until a listing has none it has not removed or
-// tried to (listUntilNoneLeft), since a listing can miss one. When the
-// kernel's routes cannot be listed, it removes the routes this run recorded
-// (written, or still to be written or removed) and returns the listing's
-// error, which says that routes outside that record, such as an earlier
-// run's, were not checked. Headend map entries are owner-tagged and
+// tried to (listUntilNoneLeft), since a listing can miss one, and then
+// removes the routes this run recorded (written, or still to be written or
+// removed) that no listing showed. When the kernel's routes cannot be listed,
+// it returns the listing's error, which says that routes outside that record,
+// such as an earlier run's, were not checked. Headend map entries are owner-tagged and
 // reconciled separately.
 func (a *Applier) CleanupFIB() error {
 	a.unicast.mu.Lock()
@@ -365,10 +365,12 @@ func (a *Applier) CleanupFIB() error {
 		}
 		return fresh
 	})
+	// A listing can succeed and still miss a route, so the routes this run
+	// recorded are removed whatever the listings showed.
+	for _, p := range recorded {
+		remove(p)
+	}
 	if err != nil {
-		for _, p := range recorded {
-			remove(p)
-		}
 		errs = append(errs, fmt.Errorf("list BGP FIB routes (removing the %d this run recorded; any other is not checked): %w",
 			len(recorded), err))
 	}
