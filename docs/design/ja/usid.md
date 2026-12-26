@@ -404,6 +404,9 @@ transposition は判定から除外しません。FRR は `format usid-f3216` �
 
 第三者実装との interop は `examples/interop-clab/scenarios/usid-l3vpn-2site/` で検証します。FRR 10.2.1 の usid-f3216 locator と Vinbero の uSID locator を iBGP で対向させ、label fold、H.Encaps.Red の設置、双方向 ping、Vinbero → FRR 方向の wire に SRH が無いことを tcpdump で確認します。
 
+[usid-te-3node](../../../examples/interop-clab/scenarios/usid-te-3node/README.ja.md) では SR Policy の中継点に Linux の uN を置きます。
+service SID を畳み込んだ場合と SRH に載せた場合について、uN の両側で IPv6 の宛先とパケット長を確かめます。
+
 ## C-SID のパケット数
 
 `settings.enable_stats: true` にして `vinbero stats show` を実行します。tail call をまたいでも、各カウンタが同じパケットを数えるのは 1 回までです。その後に転送が失敗しても、それまでの処理は数えます。

@@ -127,8 +127,10 @@ func canonicalPrefix(s string) string {
 // retainEarlierRun records the VPN triggers, EVPN state, MUP state, and kernel
 // routes an earlier run left. It runs from NewApplier, before any route
 // arrives. What it cannot list is left in place and logged: the sweep does not
-// remove what it does not know of. The MUP maps are the exception: the
-// tracked pass lists them again (retainedMUPState.unlisted).
+// remove what it does not know of. The MUP maps and the kernel routes are the
+// exceptions: the tracked pass lists the maps again
+// (retainedMUPState.unlisted), and the sweep the routes
+// (sweepRetainedUnicast).
 func (a *Applier) retainEarlierRun(dp dataPlane) {
 	if inv, ok := dp.(retainedInventory); ok {
 		a.inventoryRetainedVPNTriggers(inv)
@@ -137,7 +139,7 @@ func (a *Applier) retainEarlierRun(dp dataPlane) {
 	a.retainEarlierMUP(dp)
 	routes, err := a.fib.List()
 	if err != nil {
-		a.logger.Error("graceful restart: list the kernel routes an earlier run installed; they are not swept", zap.Error(err))
+		a.logger.Error("graceful restart: list the kernel routes an earlier run installed; the sweep lists them again", zap.Error(err))
 	}
 	for _, r := range routes {
 		a.retained.unicast = append(a.retained.unicast, r.Prefix)
@@ -171,31 +173,46 @@ func (a *Applier) inventoryRetainedVPNTriggers(inv retainedInventory) {
 	}
 }
 
-// bootListAttempts bounds how often removeEarlierRunUnicast lists the routes.
+// bootListAttempts bounds how often listUntilNoneLeft lists the routes.
 const bootListAttempts = 5
 
-// removeEarlierRunUnicast removes the kernel routes an earlier run left: it
-// was killed, could not remove them at shutdown, or ran with graceful
-// restart. It runs from NewApplier without graceful restart, before any route
-// arrives. It lists the routes until a listing has none left to remove, since
-// a listing can miss routes while another program changes the table, and again
-// after one that failed. A route it cannot remove is pending removal, and the
-// unicast pass is asked for.
-func (a *Applier) removeEarlierRunUnicast() {
-	var (
-		err     error
-		removed int
-	)
+// listUntilNoneLeft lists the kernel routes and hands each listing to take,
+// until take finds nothing left to remove in one or bootListAttempts
+// listings ran: a listing can miss routes while another program changes the
+// table without the kernel marking the dump interrupted. A listing that
+// failed is followed by another. Report a failed final attempt even if an
+// earlier listing succeeded, since that listing may have missed a route.
+func (a *Applier) listUntilNoneLeft(take func([]fib.Route) bool) error {
+	var err error
 	for range bootListAttempts {
 		var routes []fib.Route
 		if routes, err = a.fib.List(); err != nil {
 			continue
 		}
-		if len(routes) == 0 {
+		if !take(routes) {
 			break
 		}
-		removed += a.removeListedUnicast(routes)
 	}
+	return err
+}
+
+// removeEarlierRunUnicast removes the kernel routes an earlier run left: it
+// was killed, could not remove them at shutdown, or ran with graceful
+// restart. It runs from NewApplier without graceful restart, before any route
+// arrives, and lists the routes until a listing has none left to remove
+// (listUntilNoneLeft). A route it cannot remove is pending removal, and the
+// unicast pass is asked for.
+func (a *Applier) removeEarlierRunUnicast() {
+	removed := 0
+	tried := make(map[netip.Prefix]struct{})
+	err := a.listUntilNoneLeft(func(routes []fib.Route) bool {
+		n, failed := a.removeListedUnicast(routes, tried)
+		removed += n
+		for _, ferr := range failed {
+			a.logger.Error("remove a unicast route an earlier run installed", zap.Error(ferr))
+		}
+		return n+len(failed) > 0
+	})
 	if err != nil {
 		a.logger.Error("list the kernel routes an earlier run installed; those not listed are not removed", zap.Error(err))
 	}
@@ -204,25 +221,46 @@ func (a *Applier) removeEarlierRunUnicast() {
 	}
 }
 
-// removeListedUnicast removes routes and returns how many it removed. A route
-// already pending removal is skipped so another listing pass does not retry it
-// before the unicast pass runs.
-func (a *Applier) removeListedUnicast(routes []fib.Route) int {
-	a.unicast.mu.Lock()
-	defer a.unicast.mu.Unlock()
-	removed := 0
+// removeListedUnicast removes the listed routes this run does not hold and
+// has not tried to remove yet (tried, which it adds them to), and returns how
+// many it removed and the errors of those it could not remove, which are
+// pending removal. A route this run holds is skipped: a prefix a peer
+// announces, one whose route this run wrote, and one already pending, so
+// another listing does not try it again before the unicast pass runs. It
+// releases the unicast lock after each prefix so a concurrent announcement
+// can install its route between removals.
+func (a *Applier) removeListedUnicast(routes []fib.Route, tried map[netip.Prefix]struct{}) (removed int, failed []error) {
 	for _, r := range routes {
-		if _, alreadyPending := a.unicast.pending[r.Prefix]; alreadyPending {
+		if _, done := tried[r.Prefix]; done {
 			continue
 		}
-		if err := a.removeUnicastLocked(r.Prefix); err != nil {
-			a.logger.Error("remove a unicast route an earlier run installed",
-				zap.String("prefix", r.Prefix.String()), zap.Error(err))
+		ok, err := a.removeUnheldUnicast(r.Prefix)
+		if !ok {
+			continue
+		}
+		tried[r.Prefix] = struct{}{}
+		if err != nil {
+			failed = append(failed, fmt.Errorf("unicast route %s: %w", r.Prefix, err))
 			continue
 		}
 		removed++
 	}
-	return removed
+	return removed, failed
+}
+
+// removeUnheldUnicast removes the route for p unless this run holds p (see
+// removeListedUnicast), and reports whether it tried and the error of the
+// removal.
+func (a *Applier) removeUnheldUnicast(p netip.Prefix) (bool, error) {
+	u := a.unicast
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	_, pending := u.pending[p]
+	_, installed := u.installed[p]
+	if pending || installed || len(u.paths[p]) > 0 {
+		return false, nil
+	}
+	return true, a.removeUnicastLocked(p)
 }
 
 // RetainedSweep is what SweepRetained removed and failed to remove. Unicast
@@ -399,9 +437,13 @@ func (a *Applier) retrySweepRetainedLocked() int {
 
 // sweepRetainedUnicast removes the kernel routes of the earlier run's
 // prefixes no peer has announced to this run. One it cannot remove is pending.
-// Prefixes only this run wrote are not touched.
+// Prefixes only this run wrote are not touched. The listing at boot may have
+// missed a route of the earlier run, so it then lists the routes until a
+// listing has none left that this run does not hold (listUntilNoneLeft).
 func (a *Applier) sweepRetainedUnicast(r *retainedState, out *RetainedSweep, errs *[]error) {
+	tried := make(map[netip.Prefix]struct{}, len(r.unicast))
 	for _, p := range r.unicast {
+		tried[p] = struct{}{}
 		removed, err := a.sweepUnicastPrefix(p)
 		switch {
 		case err != nil:
@@ -410,6 +452,16 @@ func (a *Applier) sweepRetainedUnicast(r *retainedState, out *RetainedSweep, err
 		case removed:
 			out.Unicast++
 		}
+	}
+	err := a.listUntilNoneLeft(func(routes []fib.Route) bool {
+		n, failed := a.removeListedUnicast(routes, tried)
+		out.Unicast += n
+		out.Failed += len(failed)
+		*errs = append(*errs, failed...)
+		return n+len(failed) > 0
+	})
+	if err != nil {
+		*errs = append(*errs, fmt.Errorf("list the kernel routes for those of the earlier run the boot did not list: %w", err))
 	}
 }
 

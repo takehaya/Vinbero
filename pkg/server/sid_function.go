@@ -175,6 +175,7 @@ func (s *SidFunctionServer) SidFunctionCreate(
 	}
 	s.warnSIDPorts(resp.Created)
 	s.warnIgnoredDXVrfName(resp.Created)
+	s.warnIgnoredGtp6dDiPolicy(resp.Created)
 	return connect.NewResponse(resp), nil
 }
 
@@ -268,6 +269,28 @@ func (s *SidFunctionServer) warnIgnoredDXVrfName(created []*v1.SidFunction) {
 	}
 	s.logger.Warn("End.DX4 / End.DX6 SIDs were created with vrf_name, which they ignore: "+
 		"they do not look the decapsulated packet up in a VRF; use End.DT4 / End.DT6 for that",
+		zap.Strings("sids", sids))
+}
+
+// warnIgnoredGtp6dDiPolicy names the created End.M.GTP6.D.Di SIDs that
+// were given segments or a src_addr. Drop-In has no bound SR Policy
+// (buildGtp6dAux stores neither), so a GTP-U/IPv6 packet without an SRH is
+// not encapsulated by them as End.M.GTP6.D's would be. Such SIDs are
+// accepted because they forward today; the warning says that the fields do
+// nothing.
+func (s *SidFunctionServer) warnIgnoredGtp6dDiPolicy(created []*v1.SidFunction) {
+	var sids []string
+	for _, f := range created {
+		if f.GetAction() == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI &&
+			(len(f.GetSegments()) > 0 || !srcAddrOmitted(f.GetSrcAddr())) {
+			sids = append(sids, sidFunctionErrorIdentifier(f))
+		}
+	}
+	if len(sids) == 0 {
+		return
+	}
+	s.logger.Warn("End.M.GTP6.D.Di SIDs were created with segments or src_addr, which they ignore: "+
+		"Drop-In has no bound SR Policy; use End.M.GTP6.D to encapsulate GTP-U/IPv6 packets without an SRH",
 		zap.Strings("sids", sids))
 }
 
@@ -990,14 +1013,44 @@ func parseIPv6Address(who, raw string) ([16]uint8, error) {
 }
 
 // parseSIDSegments parses the segment list of an End.B6 policy or an End.AS
-// cache, each segment checked by parseIPv6Address.
+// cache. The first segment is the outer destination and is checked by
+// parseIPv6Address. A later one travels only in the SRH, where it may be a
+// packed REPLACE-C-SID container whose bits read as any address, ::ffff:x:y
+// among them (bpf.IsSRv6Segment): only an IPv4 address, :: and a zone are
+// refused there.
 func parseSIDSegments(segs []string) ([bpf.MaxSegments][bpf.IPv6AddrLen]uint8, uint8, error) {
 	for i, seg := range segs {
-		if _, err := parseIPv6Address(fmt.Sprintf("segment %d", i), seg); err != nil {
+		if err := checkSIDSegment(i, seg); err != nil {
 			return [bpf.MaxSegments][bpf.IPv6AddrLen]uint8{}, 0, err
 		}
 	}
 	return bpf.ParseSegments(segs)
+}
+
+// formatSIDSegments writes the segments that parseSIDSegments read, so that
+// a SID's Get can be sent back to Create. A packed container that reads as
+// ::ffff:x:y stays in that form; bpf.FormatSegments (net.IP) would write
+// it as an IPv4 address, which a segment refuses.
+func formatSIDSegments(segs [bpf.MaxSegments][bpf.IPv6AddrLen]uint8, n uint8) []string {
+	count := min(int(n), bpf.MaxSegments)
+	out := make([]string, 0, count)
+	for i := range count {
+		out = append(out, netip.AddrFrom16(segs[i]).String())
+	}
+	return out
+}
+
+// checkSIDSegment checks segment i of parseSIDSegments.
+func checkSIDSegment(i int, seg string) error {
+	who := fmt.Sprintf("segment %d", i)
+	if i == 0 {
+		_, err := parseIPv6Address(who, seg)
+		return err
+	}
+	if a, err := netip.ParseAddr(seg); err != nil || !bpf.IsSRv6Segment(i, a) {
+		return fmt.Errorf("%s must be an IPv6 address or a packed C-SID container, got %q", who, seg)
+	}
+	return nil
 }
 
 // claimLocatorFunction protects a direct create until the map write.
@@ -1776,6 +1829,9 @@ func buildL2Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
 // encapsulated into B. Without segments the SID takes only GTP-U inside an
 // SRv6 packet, and src_addr is not used, as before.
 func buildGtp6dAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D && sidFunc.ArgsOffset > 11 {
+		return nil, fmt.Errorf("END_M_GTP6_D args_offset %d out of range (1..11)", sidFunc.ArgsOffset)
+	}
 	argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_D / END_M_GTP6_D_DI", 5, false)
 	if err != nil {
 		return nil, err
@@ -2348,7 +2404,7 @@ func (s *SidFunctionServer) populateServiceProto(sf *v1.SidFunction, prefix stri
 			err = errors.New("the circuit is bound to another SID")
 		}
 		if err == nil {
-			sf.Segments = bpf.FormatSegments(ing.Encap.Segments, ing.Encap.NumSegments)
+			sf.Segments = formatSIDSegments(ing.Encap.Segments, ing.Encap.NumSegments)
 			sf.SrcAddr = bpf.FormatIPv6(ing.Encap.SrcAddr)
 		} else {
 			s.logger.Warn("END_AS SID has no return-circuit binding (its static CACHE is unreadable)",
@@ -2411,7 +2467,7 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 		argsOffset, srcAddr, segments, numSegments := bpf.SidAuxGtp6dData(aux)
 		sf.ArgsOffset = uint32(argsOffset)
 		if numSegments > 0 {
-			sf.Segments = bpf.FormatSegments(segments, numSegments)
+			sf.Segments = formatSIDSegments(segments, numSegments)
 			sf.SrcAddr = bpf.FormatIPv6(srcAddr)
 		}
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E:
@@ -2423,7 +2479,7 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS:
 		reportB6CSID(sf, aux)
 		policy := bpf.SidAuxB6PolicyData(aux)
-		sf.Segments = bpf.FormatSegments(policy.Segments, policy.NumSegments)
+		sf.Segments = formatSIDSegments(policy.Segments, policy.NumSegments)
 		sf.HeadendMode = v1.Srv6HeadendBehavior(policy.Mode)
 		sf.SrcAddr = bpf.FormatIPv6(policy.SrcAddr)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
