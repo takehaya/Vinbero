@@ -37,12 +37,12 @@ func fnFree(mgr *locator.Manager, fn uint32) bool {
 	return true
 }
 
-// createOneSidFunction claims (locator_ref, uA CSID) and binds (proxy
-// return circuit) before it writes the SID, and gives every claim and
+// createOneSidFunction claims (locator_ref, locator function) and binds
+// (proxy return circuit) before it writes the SID, and gives every claim and
 // binding back when a later step fails: a fresh binding is removed, a
-// same-SID re-bind is restored. After the write it releases the CSID of a
-// uA the entry replaced and unbinds the circuit a proxy SID moved off (a
-// failed unbind is logged).
+// same-SID re-bind is restored. An entry replaced at the same prefix keeps
+// the function until it is deleted, and a proxy SID moved off a circuit
+// unbinds it (a failed unbind is logged).
 func TestCreateOneSidFunctionRollback(t *testing.T) {
 	objs, err := bpf.ReadCollection(nil, nil)
 	if err != nil {
@@ -258,7 +258,7 @@ func TestCreateOneSidFunctionRollback(t *testing.T) {
 		}
 	})
 
-	t.Run("uA replaced by another action releases the CSID", func(t *testing.T) {
+	t.Run("a replacement at the uA's prefix keeps the CSID until the entry is deleted", func(t *testing.T) {
 		const p = "fd00:aaaa:b002:a005::/64"
 		if err := s.createOneSidFunction(uaSidFunction(p)); err != nil {
 			t.Fatal(err)
@@ -266,23 +266,31 @@ func TestCreateOneSidFunctionRollback(t *testing.T) {
 		if fnFree(mgr, 0xa005) {
 			t.Fatal("uA CSID not claimed")
 		}
+		// The END at the same /64 holds the address just as the uA did:
+		// releasing its function would let the allocator hand the address
+		// to a service SID that shadows the entry.
 		if err := s.createOneSidFunction(&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: p}); err != nil {
 			t.Fatal(err)
 		}
+		if fnFree(mgr, 0xa005) {
+			t.Error("the CSID was released while an entry still holds its address")
+		}
+		if err := s.deleteOneSidFunction(p); err != nil {
+			t.Fatal(err)
+		}
 		if !fnFree(mgr, 0xa005) {
-			t.Error("CSID of the replaced uA leaked")
+			t.Error("the CSID was not released when the entry was deleted")
 		}
 	})
 
-	// Last: with the maps closed, the uA claim lookup fails after the
-	// claim, which is released again.
-	t.Run("claim lookup fails", func(t *testing.T) {
+	// Last: with the maps closed, the write fails after the claim, which
+	// is released again.
+	t.Run("a failed write releases the claim", func(t *testing.T) {
 		if err := objs.Close(); err != nil {
 			t.Fatal(err)
 		}
-		err := s.createOneSidFunction(uaSidFunction("fd00:aaaa:b002:a006::/64"))
-		if err == nil || !strings.HasPrefix(err.Error(), "list SID functions: ") {
-			t.Fatalf("err = %v", err)
+		if err := s.createOneSidFunction(uaSidFunction("fd00:aaaa:b002:a006::/64")); err == nil {
+			t.Fatal("the create succeeded with the maps closed")
 		}
 		if !fnFree(mgr, 0xa006) {
 			t.Error("CSID 0xa006 still claimed")

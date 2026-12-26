@@ -31,10 +31,10 @@ type allocation struct {
 
 func (a allocation) functionRange() netip.Prefix { return a.layout.FunctionRange(a.sid) }
 
-func (m *Manager) allocate(name string, requested *uint32) (allocation, error) {
+func (m *Manager) allocate(name string, requested *uint32, prefixBits int) (allocation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	sid, b, err := m.allocateSIDLocked(name, requested)
+	sid, b, err := m.allocateSIDLocked(name, requested, prefixBits)
 	if err != nil {
 		return allocation{}, err
 	}
@@ -98,8 +98,14 @@ func (m *Manager) release(a allocation) {
 // locator entry is no longer registered once usable returns is refused with
 // ErrLocatorNotFound. A nil usable refuses nothing.
 func (m *Manager) AllocateUsableSID(name string, requested *uint32, usable func(netip.Prefix) error) (netip.Addr, Binding, error) {
+	return m.AllocateUsableSIDFor(name, requested, 128, usable)
+}
+
+// AllocateUsableSIDFor is AllocateUsableSID for a SID installed at a trigger
+// prefix of prefixBits (see AllocateSIDFor).
+func (m *Manager) AllocateUsableSIDFor(name string, requested *uint32, prefixBits int, usable func(netip.Prefix) error) (netip.Addr, Binding, error) {
 	if usable == nil {
-		return m.AllocateSID(name, requested)
+		return m.AllocateSIDFor(name, requested, prefixBits)
 	}
 	var refused []allocation
 	defer func() {
@@ -109,7 +115,7 @@ func (m *Manager) AllocateUsableSID(name string, requested *uint32, usable func(
 	}()
 	var last error
 	for {
-		a, err := m.allocate(name, requested)
+		a, err := m.allocate(name, requested, prefixBits)
 		if err != nil {
 			return netip.Addr{}, Binding{}, errors.Join(err, last)
 		}
@@ -137,8 +143,14 @@ func (m *Manager) AllocateUsableSID(name string, requested *uint32, usable func(
 // key was reserved while usable ran, that reservation is returned and the
 // checked function freed. A nil usable refuses nothing.
 func (m *Manager) AllocateUsableReservedSID(key, locatorName string, usable func(netip.Prefix) error) (netip.Addr, SIDReservation, error) {
+	return m.AllocateUsableReservedSIDFor(key, locatorName, 128, usable)
+}
+
+// AllocateUsableReservedSIDFor is AllocateUsableReservedSID for a SID
+// installed at a trigger prefix of prefixBits (see AllocateSIDFor).
+func (m *Manager) AllocateUsableReservedSIDFor(key, locatorName string, prefixBits int, usable func(netip.Prefix) error) (netip.Addr, SIDReservation, error) {
 	if usable == nil {
-		return m.AllocateReservedSID(key, locatorName)
+		return m.allocateReservedSID(key, locatorName, prefixBits)
 	}
 	if sid, r, ok, err := m.heldReservation(key, locatorName); err != nil || ok {
 		return sid, r, err
@@ -151,7 +163,7 @@ func (m *Manager) AllocateUsableReservedSID(key, locatorName string, usable func
 	}()
 	var last error
 	for {
-		a, err := m.allocate(locatorName, nil)
+		a, err := m.allocate(locatorName, nil, prefixBits)
 		if err != nil {
 			if sid, r, ok, herr := m.existingReservation(key, locatorName); ok {
 				return sid, r, herr

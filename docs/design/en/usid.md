@@ -188,21 +188,20 @@ flowchart LR
     OP --> RPC2["LocatorService<br/>LocatorCreate"]
 
     RPC1 --> VAL["protoToEntry<br/>validates prefix length / node CSID / function CSID<br/>nexthop / usid_block_len"]
-    VAL --> CLAIM["claimUsidFunction<br/>reserves uA's function CSID"]
+    VAL --> CLAIM["claimLocatorFunction<br/>reserves the function the entry's address names"]
     VAL --> PUT["MapOperations.CreateSidFunction"]
 
-    RPCD --> DEL["deleteOneSidFunction<br/>checks the claim's owner, then releases it"]
+    RPCD --> DEL["deleteOneSidFunction<br/>checks the binding, then releases"]
     DEL --> MGR
     DEL --> DPUT["MapOperations.DeleteSidFunction"]
     DPUT --> SFM
-    DEL -.->|"check the claim's owner"| SFM
+    DEL -.->|"check for another entry at the address"| SFM
 
-    RPC2 --> ADD["AddLocatorAndClaim<br/>Add and reconcile in one critical section"]
+    RPC2 --> ADD["AddLocatorAndClaim<br/>save and take-in in one critical section"]
 
     CLAIM --> MGR["locator.Manager<br/>allocator + binding ledger<br/>(in-memory)"]
     ADD --> MGR
-    ADD -.->|"scan existing uA"| SFM
-    CLAIM -.->|"check the claim's owner"| SFM
+    ADD -.->|"scan existing SIDs"| SFM
 
     PUT --> SFM[("sid_function_map (LPM)<br/>prefix → action + aux_index")]
     PUT --> SAM[("sid_aux_map<br/>usid variant: nexthop + block_len_bytes + csid_len_bytes")]
@@ -249,7 +248,7 @@ Earlier versions gave 16–65534 to a locator of `bgp.locators[]` without a rang
 
 ### Registering SID functions
 
-uN / uA / uT, the LBS family and the REPLACE family can be registered from a `locator_ref` as well as with an explicit `trigger_prefix`. How the SID is materialized depends on the action. uN / uT / End.LBS take the uSID locator's prefix itself (/48; no function is allocated, and `locator_ref.function` is rejected). uA / End.XLBS and the REPLACE family with 32-bit C-SIDs (including the LBS aliases) mint a function CSID and make a /64 of block + node + function. An auto mint that leaves out the function digs out a different CSID on every run, so it is not idempotent; pin the function when you want an upsert. In addition, a uSID locator cannot be deleted without force while an entry whose trigger is the locator's prefix remains. That form has no allocation binding, so a guard on the SID side closes the gap. This allocation doubles as the uSID claim, so claimUsidFunction does not run for a locator_ref registration, which would allocate twice. A classic locator cannot be the locator_ref of a uSID action, because it can mint only /128 service SIDs. For the REPLACE family, `usid_block_len` is derived from the locator's block length, and a conflicting explicit value or a 16-bit `csid_len` is rejected. On delete, the existing claim-release path returns the function to the pool unchanged.
+uN / uA / uT, the LBS family and the REPLACE family can be registered from a `locator_ref` as well as with an explicit `trigger_prefix`. How the SID is materialized depends on the action. uN / uT / End.LBS take the uSID locator's prefix itself (/48; no function is allocated, and `locator_ref.function` is rejected). uA / End.XLBS and the REPLACE family with 32-bit C-SIDs (including the LBS aliases) mint a function CSID and make a /64 of block + node + function. An auto mint that leaves out the function digs out a different CSID on every run, so it is not idempotent; pin the function when you want an upsert. In addition, a uSID locator cannot be deleted without force while an entry whose trigger is the locator's prefix remains. That form has no allocation binding, so a guard on the SID side closes the gap. This allocation doubles as the uSID claim, so claimLocatorFunction does not run for a locator_ref registration, which would allocate twice. A classic locator cannot be the locator_ref of a uSID action, because it can mint only /128 service SIDs. For the REPLACE family, `usid_block_len` is derived from the locator's block length, and a conflicting explicit value or a 16-bit `csid_len` is rejected. On delete, the existing claim-release path returns the function to the pool unchanged.
 
 Registration checks the following.
 
@@ -260,7 +259,7 @@ Registration checks the following.
 - uA's nexthop must be an IPv6 address. It is parsed with `netip.ParseAddr`, and IPv4 literals, IPv4-mapped notation and the unspecified address are rejected
 - A link-local uA nexthop names its interface (`fe80::1%eth0`, or `oif`), and a zone on any other nexthop is rejected. One the data plane cannot forward to (link-local without an interface, multicast, loopback) is accepted with a warning in the log, as for End.X ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency))
 
-uA consumes a 16-bit function CSID, so if a uSID locator contains its prefix, the CSID is reserved in that locator's allocator. Without the reservation, the same CSID could also be allocated to a service SID, and the /128 would win over the /64 in the LPM and replace uA's terminal behavior. Such a collision raises no error at registration and shows up only as misforwarding in the data plane, which makes it hard to track down. The reservation is released when the SID is deleted and when a create is rolled back. A uA registered outside every uSID locator has nothing to collide with, so it is not reserved.
+uA consumes a 16-bit function CSID, so if a uSID locator contains its prefix, the CSID is reserved in that locator's allocator. Without the reservation, the same CSID could also be allocated to a service SID, and the /128 would win over the /64 in the LPM and replace uA's terminal behavior. Such a collision raises no error at registration and shows up only as misforwarding in the data plane, which makes it hard to track down. The reservation is released when the SID is deleted and when a create is rolled back. An entry of another action whose address a locator builds as a SID of its own reserves that locator's function by the same rule. A uA or /64-shaped REPLACE create whose address's function another SID already holds is refused; delete that SID first. A uA registered outside every uSID locator has nothing to collide with, so it is not reserved.
 
 ### CLI
 

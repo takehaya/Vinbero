@@ -352,34 +352,23 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 		return err
 	}
 
-	// A uA entry consumes a function CSID out of its locator just like a
-	// service SID does, so claim it from the same allocator. A locator_ref
-	// entry's allocation in resolveLocatorRef IS that claim; claiming again
-	// would collide with itself.
-	releaseUsidFn := func() {}
+	// Every entry holds the function its address names in the locator that
+	// builds it, whatever its action, so allocation cannot hand out an
+	// address an installed SID uses. A locator_ref entry's allocation in
+	// resolveLocatorRef IS that claim; claiming again would collide with
+	// itself.
+	releaseLocatorFn := func() {}
 	if sidFunc.GetLocatorRef() == nil {
-		releaseUsidFn, err = s.claimUsidFunction(sidFunc)
+		releaseLocatorFn, err = s.claimLocatorFunction(sidFunc)
 	}
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if !committed {
-			releaseUsidFn()
+			releaseLocatorFn()
 		}
 	}()
-
-	// This upsert may be replacing a uA with a different action. The claim
-	// above is a no-op then (only uA claims), and the later delete would not
-	// release it either, because by then the entry is not a uA -- the CSID
-	// would leak for good. Note the replacement here and undo it once the
-	// new entry is live.
-	hadUsidClaim, err := s.usidClaimIsOurs(sidFunc.TriggerPrefix)
-	if err != nil {
-		return err
-	}
-	replacesUsidClaim := hadUsidClaim &&
-		!usidClaimAction(v1.Srv6LocalAction(entry.Action))
 
 	// Capture the circuit the existing entry for this trigger_prefix (if
 	// any) already owns. CreateSidFunction is an upsert, so a re-create
@@ -425,14 +414,6 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 	// already changed by an earlier create that stopped before its write.
 	if proxy && !replaced.learnsLike(entry, aux) {
 		_ = s.mapOps.DeleteAdCache(sidFunc.GetIfaceIn(), uint16(sidFunc.GetVlanIn()))
-	}
-
-	// The uA that used to live here is gone, so its function CSID goes back
-	// to the locator pool.
-	if replacesUsidClaim && s.locatorMgr != nil {
-		if p, err := netip.ParsePrefix(sidFunc.TriggerPrefix); err == nil {
-			s.locatorMgr.ReleaseSID(p.Masked().Addr())
-		}
 	}
 
 	// The SID is live on its new circuit. If it previously owned a
@@ -554,7 +535,7 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 		}
 	}
 	prefixBits := int(loc.BlockLen) + int(loc.NodeLen) + int(loc.FunctionLen)
-	sid, _, err := s.locatorMgr.AllocateUsableSID(name, requested, usable)
+	sid, _, err := s.locatorMgr.AllocateUsableSIDFor(name, requested, prefixBits, usable)
 	if err != nil {
 		// SidFunctionCreate is an upsert: a pinned function whose CSID
 		// is already held by this very entry re-resolves to the same
@@ -637,24 +618,22 @@ func applyReplaceCsidLocatorShape(sidFunc *v1.SidFunction, loc locator.Locator, 
 }
 
 // pinnedFunctionIsOurs reports, for an allocation of the pinned function
-// requested that failed with allocErr, whether the function is in use by
-// the uA entry at its own prefix (prefixBits long), and returns that
-// prefix. Any other failure, or a function whose prefix cannot be built,
-// is not ours. The error is that of the claim lookup.
+// requested that failed with allocErr, whether the binding at the prefix the
+// function names (prefixBits long) was minted for that very prefix, which
+// makes the create an upsert of the entry already there, and returns the
+// prefix. Any other failure, another entry's binding, or a function whose
+// prefix cannot be built is not ours.
 func (s *SidFunctionServer) pinnedFunctionIsOurs(loc locator.Locator, prefixBits int, requested *uint32, allocErr error) (string, bool, error) {
-	if requested == nil || !errors.Is(allocErr, locator.ErrFunctionInUse) {
+	if requested == nil || s.locatorMgr == nil || !errors.Is(allocErr, locator.ErrFunctionInUse) {
 		return "", false, nil
 	}
 	reSid, berr := loc.BuildSID(*requested)
 	if berr != nil {
 		return "", false, nil
 	}
-	prefix := netip.PrefixFrom(reSid, prefixBits).String()
-	ours, oerr := s.usidClaimIsOurs(prefix)
-	if oerr != nil {
-		return "", false, oerr
-	}
-	return prefix, ours, nil
+	p := netip.PrefixFrom(reSid, prefixBits).Masked()
+	b, bound := s.locatorMgr.BindingOf(p.Addr())
+	return p.String(), bound && b.Prefix == p, nil
 }
 
 // pinnedAddressIsOurs reports the /128 prefix a pinned classic locator_ref
@@ -1039,49 +1018,36 @@ func parseSIDSegments(segs []string) ([bpf.MaxSegments][bpf.IPv6AddrLen]uint8, u
 	return bpf.ParseSegments(segs)
 }
 
-// usidClaimAction reports whether an action participates in the uSID
-// function-CSID claim: uA (/64 inside an F3216 locator), and the
-// REPLACE-CSID behaviors, whose block + C-SID prefix can equally cover a
-// locator's function space. For REPLACE only a /64-shaped SID engages
-// (anything longer fails the locator's ParseSID zero-tail check and is
-// skipped); the claim is keyed on the locator's own 16-bit function
-// field, which is conservative for 32-bit C-SIDs.
-// The LBS aliases are included because claimUsidFunction receives the
-// caller's request before the base-action remap; the map-side checks see
-// only base actions, which the first three cover.
+// usidClaimAction reports whether an action takes its function from a uSID
+// or REPLACE-CSID locator rather than from the locator that builds its
+// address (bpf.SidActionClaimsCSID). The claim is keyed on the locator's own
+// 16-bit function field, which is conservative for 32-bit C-SIDs.
 func usidClaimAction(a v1.Srv6LocalAction) bool {
-	switch a {
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS_REPLACE,
-		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS_REPLACE:
-		return true
-	}
-	return false
+	return bpf.SidActionClaimsCSID(uint8(a))
 }
 
-// claimUsidFunction reserves the entry's function CSID in the uSID
-// locator that owns its prefix (uA and the /64-shaped REPLACE behaviors;
-// see usidClaimAction), and returns the release for the failure path. uN
-// needs no claim: its prefix is the locator prefix itself and carries no
+// claimLocatorFunction takes, for the entry's own trigger prefix, the
+// function of the locator whose SID its address is, so that allocation
+// cannot hand that address out again. The rule is the same at a create, at
+// a locator add and at a restart: an entry whose address a locator builds
+// canonically holds that locator's function, whatever its action; uA and the
+// /64-shaped REPLACE-CSID behaviors take it from the longest NEXT-C-SID or
+// REPLACE-C-SID locator instead (locator.ClaimLocator). The binding records
+// the entry's own prefix, so only deleting that prefix releases the
 // function.
 //
-// Without the claim the allocator would still consider that CSID free and
-// hand it to a service SID (`vinbero sid create --locator-ref LOC
-// --locator-function 0xc001`). The resulting /128 wins the LPM match over the claiming /64
-// for the terminal DA, so the End.X fall-through (or the REPLACE walk)
-// would be silently replaced by the service behavior -- a data-plane
-// mis-forward with no error at registration time.
+// Without the claim the allocator would still consider the function free and
+// hand the address to a locator_ref service SID. A /128 at a uA's address
+// wins the LPM match over the claiming /64 for the terminal DA, so the End.X
+// fall-through (or the REPLACE walk) would be silently replaced by the
+// service behavior -- a data-plane mis-forward with no error at registration
+// time.
 //
-// A missing locator is not an error: an entry registered outside any
-// uSID locator has no allocator to collide with.
-func (s *SidFunctionServer) claimUsidFunction(sidFunc *v1.SidFunction) (func(), error) {
+// A missing locator is not an error: an entry registered outside every
+// locator has no allocator to collide with.
+func (s *SidFunctionServer) claimLocatorFunction(sidFunc *v1.SidFunction) (func(), error) {
 	noop := func() {}
-	if s.locatorMgr == nil ||
-		!usidClaimAction(v1.Srv6LocalAction(sidFunc.GetAction())) {
+	if s.locatorMgr == nil {
 		return noop, nil
 	}
 	// protoToEntry already validated the prefix shape, so anything that
@@ -1090,102 +1056,37 @@ func (s *SidFunctionServer) claimUsidFunction(sidFunc *v1.SidFunction) (func(), 
 	if err != nil {
 		return noop, nil
 	}
-	sid := p.Masked().Addr()
-	loc, ok := s.longestCSIDLocator(sid)
+	p = p.Masked()
+	action := v1.Srv6LocalAction(sidFunc.GetAction())
+	if b, bound := s.locatorMgr.BindingOf(p.Addr()); bound {
+		return noop, claimBesideBinding(p, b, usidClaimAction(action))
+	}
+	loc, fn, ok := locator.ClaimLocator(s.locatorMgr.List(), p.Addr(), usidClaimAction(action))
 	if !ok {
 		return noop, nil
 	}
-	fn, ok, err := loc.ParseSID(sid)
-	if err != nil || !ok {
-		return noop, nil
-	}
-	if _, _, err := s.locatorMgr.AllocateSID(loc.Name, &fn); err != nil {
-		// SidFunctionCreate is an upsert, so the CSID may already be held by
-		// this very uA entry. Anything else holding it (a service SID, or a
-		// different action at this prefix) is the collision this claim
-		// exists to catch.
-		if ours, ourErr := s.usidClaimIsOurs(sidFunc.GetTriggerPrefix()); ourErr != nil {
-			return noop, ourErr
-		} else if ours {
+	if _, _, aerr := s.locatorMgr.AllocateSIDFor(loc.Name, &fn, p.Bits()); aerr != nil {
+		// SidFunctionCreate is an upsert: a binding recorded at the address
+		// meanwhile already holds the function for it.
+		if _, bound := s.locatorMgr.BindingOf(p.Addr()); bound {
 			return noop, nil
 		}
-		return noop, fmt.Errorf("function CSID 0x%04x in locator %q: %w", fn, loc.Name, err)
+		return noop, fmt.Errorf("function 0x%04x in locator %q: %w", fn, loc.Name, aerr)
 	}
-	return func() { s.locatorMgr.ReleaseSID(sid) }, nil
+	return func() { s.locatorMgr.ReleaseSID(p.Addr()) }, nil
 }
 
-// longestCSIDLocator returns the most specific NEXT-C-SID or REPLACE-C-SID
-// locator containing sid. Manager.FindByContaining is behavior-agnostic, so a
-// classic locator nested inside a compressed-SID one would win the longest
-// match and make the claim a no-op, leaving the enclosing allocator free to
-// reissue the same CSID as a service SID.
-func (s *SidFunctionServer) longestCSIDLocator(sid netip.Addr) (locator.Locator, bool) {
-	return longestCSIDLocatorIn(s.locatorMgr.List(), sid)
-}
-
-// longestCSIDLocatorIn is longestCSIDLocator over the given locators.
-func longestCSIDLocatorIn(cands []locator.Locator, sid netip.Addr) (locator.Locator, bool) {
-	var best locator.Locator
-	found := false
-	for _, loc := range cands {
-		if (loc.Behavior != locator.BehaviorUSID && loc.Behavior != locator.BehaviorReplaceCSID) || !loc.Prefix.Contains(sid) {
-			continue
-		}
-		if !found || loc.Prefix.Bits() > best.Prefix.Bits() {
-			best = loc
-			found = true
-		}
+// claimBesideBinding decides a create whose address already holds a
+// function: the same prefix is this entry's own earlier create (an upsert)
+// and needs nothing; a uA or /64-shaped REPLACE entry on another prefix is
+// refused, because the SID holding the address would shadow its terminal
+// behavior exactly as it shadows a service SID's; any other entry is taken
+// beside the one holding the address, as it always was.
+func claimBesideBinding(p netip.Prefix, b locator.Binding, claiming bool) error {
+	if !claiming || b.Prefix == p {
+		return nil
 	}
-	return best, found
-}
-
-// usidClaimIsOurs reports whether a uA entry occupies exactly this prefix,
-// which makes an existing CSID claim a re-create of that same entry rather
-// than a collision with someone else's SID.
-//
-// The lookup has to be an exact one. sid_function_map is an LPM trie, so
-// GetSidFunction answers with the covering entry: a /128 created under a uA
-// /64 would look like that uA and its claim would be released out from under
-// a live SID. There is no exact-match lookup for an LPM trie, hence the
-// scan; it runs once per create and once per delete, never on the data path.
-func (s *SidFunctionServer) usidClaimIsOurs(prefix string) (bool, error) {
-	want, err := netip.ParsePrefix(prefix)
-	if err != nil {
-		return false, nil
-	}
-	owner, ok, err := s.usidClaimOwner(want.Masked().Addr())
-	if err != nil {
-		return false, err
-	}
-	return ok && owner == want.Masked(), nil
-}
-
-// usidClaimOwner returns the uA entry that owns the locator claim recorded
-// at addr, if any. A claim is keyed by the masked address of the uA's /64,
-// which a /128 at that same address shares, so both the delete path and the
-// upsert path have to ask who owns it before releasing anything.
-//
-// A failed lookup is an error, never "nobody owns it": treating it as the
-// latter would release a live uA's claim on the delete path.
-func (s *SidFunctionServer) usidClaimOwner(addr netip.Addr) (netip.Prefix, bool, error) {
-	if s.mapOps == nil {
-		return netip.Prefix{}, false, nil
-	}
-	entries, err := s.mapOps.ListSidFunctions()
-	if err != nil {
-		return netip.Prefix{}, false, fmt.Errorf("list SID functions: %w", err)
-	}
-	for p, entry := range entries {
-		if !usidClaimAction(v1.Srv6LocalAction(entry.Action)) {
-			continue
-		}
-		got, err := netip.ParsePrefix(p)
-		if err != nil || got.Masked().Addr() != addr {
-			continue
-		}
-		return got.Masked(), true, nil
-	}
-	return netip.Prefix{}, false, nil
+	return fmt.Errorf("%s is held by the SID at %s; delete that SID first", p, b.Prefix)
 }
 
 // SidFunctionDelete deletes SID function entries
@@ -1252,36 +1153,20 @@ func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
 	if s.afterCircuitRead != nil {
 		s.afterCircuitRead(prefix)
 	}
-	// A uA claim is keyed by the masked address of its /64, which is also
-	// the address a locator-minted /128 service SID would use. Decide from
-	// the entry being deleted, before it is gone, so deleting some unrelated
-	// /64 at that address cannot free a live service SID's function.
-	releasesUsidClaim, err := s.usidClaimIsOurs(prefix)
-	if err != nil {
-		return false, err
-	}
-	// Ask who owns the claim before the entry is gone, and refuse to touch
-	// the map at all when that answer is unavailable.
-	var claimedByOtherUA bool
-	if p, perr := netip.ParsePrefix(prefix); perr == nil {
-		_, owned, oerr := s.usidClaimOwner(p.Masked().Addr())
-		if oerr != nil {
-			return false, oerr
-		}
-		claimedByOtherUA = owned && !releasesUsidClaim
-	}
-	// Take the binding this SID holds before the entry is gone. It goes back
-	// to the pool only for a SID this call removed, and only while that very
-	// binding is still the one recorded: an allocation that took the address
-	// in between (the BGP exporter can hold one whose entry it has not
-	// written yet) keeps its own, and a delete that removed nothing -- a
-	// repeated delete, a mistyped prefix -- releases nothing.
+	// Take the binding this SID holds before the entry is gone, and only
+	// when it was minted for this very prefix: a /64 uA and a /128 service
+	// SID can share an address, and deleting one must leave the other's
+	// function alone. The binding is released only while it is still the
+	// one recorded, so an allocation that took the address in between (the
+	// BGP exporter can hold one whose entry it has not written yet) keeps
+	// its own, and a delete that removed nothing -- a repeated delete, a
+	// mistyped prefix -- releases nothing.
 	var bound locator.Binding
 	boundFound := false
 	if s.locatorMgr != nil {
-		if p, perr := netip.ParsePrefix(prefix); perr == nil && !claimedByOtherUA {
-			if releasesUsidClaim || p.Bits() == 128 {
-				bound, boundFound = s.locatorMgr.BindingOf(p.Masked().Addr())
+		if p, perr := netip.ParsePrefix(prefix); perr == nil {
+			if b, ok := s.locatorMgr.BindingOf(p.Masked().Addr()); ok && b.Prefix == p.Masked() {
+				bound, boundFound = b, true
 			}
 		}
 	}
@@ -1291,9 +1176,8 @@ func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
 	if err != nil && !removed {
 		return false, err
 	}
-	// Locator-minted SIDs return their function value to the pool, and so
-	// does a uA entry that claimed its function CSID. An entry another SID
-	// sharing the address still depends on keeps its function.
+	// An entry another SID at the same address still depends on keeps the
+	// function.
 	if removed && boundFound {
 		if p, perr := netip.ParsePrefix(prefix); perr == nil && !s.entryRemainsAt(p.Masked().Addr()) {
 			s.locatorMgr.ReleaseBinding(p.Masked().Addr(), bound)
@@ -2849,7 +2733,7 @@ func (s *SidFunctionServer) installedClaims(loc locator.Locator) ([]locator.SIDC
 			continue
 		}
 		claimedFns[fn] = struct{}{}
-		claims = append(claims, locator.SIDClaim{Function: fn, Bind: bind})
+		claims = append(claims, locator.SIDClaim{Function: fn, PrefixBits: p.Bits(), Bind: bind})
 	}
 	return claims, nil
 }
@@ -2874,61 +2758,35 @@ func sortedPrefixesLongestFirst(entries map[string]*bpf.SidFunctionEntry) []stri
 
 // matchInstalledClaim reports the function of the installed entry at p that
 // loc holds, and whether loc records the SID's binding: an entry whose
-// action claims a CSID under a uSID or REPLACE-CSID locator, or a canonical
-// entry of any locator. cands is every locator a claim can belong to, loc
-// included. matched is false when the entry is not a SID of loc.
+// address a locator builds canonically holds that locator's function (uA and
+// the /64-shaped REPLACE-CSID behaviors from the longest NEXT-C-SID or
+// REPLACE-C-SID locator, see locator.ClaimLocator). cands is every locator a
+// claim can belong to, loc included. matched is false when the entry is not
+// a SID of loc.
 func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, cands []locator.Locator, p netip.Prefix, entry *bpf.SidFunctionEntry) (uint32, bool, bool) {
 	sid := p.Masked().Addr()
 	fn, ok, err := loc.ParseSID(sid)
 	if err != nil || !ok {
 		return 0, false, false
 	}
-	if (loc.Behavior == locator.BehaviorUSID || loc.Behavior == locator.BehaviorReplaceCSID) &&
-		entry != nil && usidClaimAction(v1.Srv6LocalAction(entry.Action)) {
-		owner, found := longestCSIDLocatorIn(cands, sid)
-		if !found || owner.Name != loc.Name {
-			return 0, false, false
-		}
-		built, err := loc.BuildSID(fn)
-		if err != nil {
-			return 0, false, false
-		}
-		_, hasBinding := s.locatorMgr.BindingOf(built)
-		return fn, !hasBinding, true
+	claiming := entry != nil && usidClaimAction(v1.Srv6LocalAction(entry.Action))
+	owner, _, found := locator.ClaimLocator(cands, sid, claiming)
+	if found && owner.Name != loc.Name {
+		// Another locator holds the function: keep it from this locator's
+		// allocator too, without a binding that only that other locator's
+		// delete could release.
+		return fn, false, true
 	}
 	built, err := loc.BuildSID(fn)
 	if err != nil || built != sid {
 		return 0, false, false
 	}
-	// Only /128 entries release their locator binding on SidFunctionDelete;
-	// shorter non-uA prefixes must occupy without creating an unreleased binding.
-	if p.Bits() != 128 {
+	// Only /128 entries and claiming actions release their binding on
+	// SidFunctionDelete; a shorter non-claiming prefix must occupy without
+	// creating a binding no delete would release.
+	if !claiming && p.Bits() != 128 {
 		return fn, false, true
 	}
 	_, hasBinding := s.locatorMgr.BindingOf(sid)
-	owner, found := longestCanonicalLocatorIn(cands, sid)
-	bindOwner := !hasBinding && (!found || owner.Name == loc.Name)
-	return fn, bindOwner, true
-}
-
-// longestCanonicalLocatorIn returns the most specific of cands whose
-// BuildSID of the function sid names is sid itself.
-func longestCanonicalLocatorIn(cands []locator.Locator, sid netip.Addr) (locator.Locator, bool) {
-	var best locator.Locator
-	found := false
-	for _, cand := range cands {
-		fn, ok, err := cand.ParseSID(sid)
-		if err != nil || !ok {
-			continue
-		}
-		built, err := cand.BuildSID(fn)
-		if err != nil || built != sid {
-			continue
-		}
-		if !found || cand.Prefix.Bits() > best.Prefix.Bits() {
-			best = cand
-			found = true
-		}
-	}
-	return best, found
+	return fn, !hasBinding, true
 }

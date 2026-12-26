@@ -188,21 +188,20 @@ flowchart LR
     OP --> RPC2["LocatorService<br/>LocatorCreate"]
 
     RPC1 --> VAL["protoToEntry<br/>prefix 長 / node CSID / function CSID<br/>nexthop / usid_block_len を検証"]
-    VAL --> CLAIM["claimUsidFunction<br/>uA の function CSID を予約"]
+    VAL --> CLAIM["claimLocatorFunction<br/>エントリの address が指す function を予約"]
     VAL --> PUT["MapOperations.CreateSidFunction"]
 
-    RPCD --> DEL["deleteOneSidFunction<br/>claim の所有者を確かめてから解放"]
+    RPCD --> DEL["deleteOneSidFunction<br/>binding を確かめてから解放"]
     DEL --> MGR
     DEL --> DPUT["MapOperations.DeleteSidFunction"]
     DPUT --> SFM
-    DEL -.->|"claim の所有者を確認"| SFM
+    DEL -.->|"同じ address に別の entry が残るか確認"| SFM
 
-    RPC2 --> ADD["AddLocatorAndClaim<br/>Add と reconcile を同じ critical section で"]
+    RPC2 --> ADD["AddLocatorAndClaim<br/>保存と取り込みを同じ critical section で"]
 
     CLAIM --> MGR["locator.Manager<br/>allocator + binding 台帳<br/>(in-memory)"]
     ADD --> MGR
-    ADD -.->|"既存 uA を走査"| SFM
-    CLAIM -.->|"claim の所有者を確認"| SFM
+    ADD -.->|"既存 SID を走査"| SFM
 
     PUT --> SFM[("sid_function_map (LPM)<br/>prefix → action + aux_index")]
     PUT --> SAM[("sid_aux_map<br/>usid variant: nexthop + block_len_bytes + csid_len_bytes")]
@@ -249,7 +248,7 @@ RFC 9800 の Section 5 は、block の C-SID の値を、どのノードでも�
 
 ### SID function の登録
 
-uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加えて `locator_ref` からの登録に対応しています。materialize の形は action 依存です。uN / uT / End.LBS は uSID locator の prefix そのもの (/48、function は割り当てず `locator_ref.function` は拒否)、uA / End.XLBS と 32 bit C-SID の REPLACE 系 (LBS alias 含む) は function CSID を mint して block + node + function の /64 にします。function を省略した auto mint は再実行のたびに別 CSID を掘るので冪等ではありません (upsert したいときは function を pin します)。加えて uSID locator は、自分の prefix を trigger にした entry が残っている間は force なしで削除できません (この形は allocation binding を持たないため、SID 側の guard で塞ぎます)。この割り当てが uSID claim を兼ねるので、locator_ref 登録では claimUsidFunction は走りません (二重確保になるため)。classic locator は uSID 系 action の locator_ref に使えません (/128 の service SID しか mint できないため)。REPLACE 系では `usid_block_len` を locator の block 長から導出し、矛盾する明示値と 16 bit の `csid_len` は拒否します。delete は既存の claim 解放経路がそのまま function を pool に返します。
+uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加えて `locator_ref` からの登録に対応しています。materialize の形は action 依存です。uN / uT / End.LBS は uSID locator の prefix そのもの (/48、function は割り当てず `locator_ref.function` は拒否)、uA / End.XLBS と 32 bit C-SID の REPLACE 系 (LBS alias 含む) は function CSID を mint して block + node + function の /64 にします。function を省略した auto mint は再実行のたびに別 CSID を掘るので冪等ではありません (upsert したいときは function を pin します)。加えて uSID locator は、自分の prefix を trigger にした entry が残っている間は force なしで削除できません (この形は allocation binding を持たないため、SID 側の guard で塞ぎます)。この割り当てが uSID claim を兼ねるので、locator_ref 登録では claimLocatorFunction は走りません (二重確保になるため)。classic locator は uSID 系 action の locator_ref に使えません (/128 の service SID しか mint できないため)。REPLACE 系では `usid_block_len` を locator の block 長から導出し、矛盾する明示値と 16 bit の `csid_len` は拒否します。delete は既存の claim 解放経路がそのまま function を pool に返します。
 
 登録時の検査は次のとおりです。
 
@@ -260,7 +259,7 @@ uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加�
 - uA の nexthop は IPv6 アドレスのみです。`netip.ParseAddr` で解析し、IPv4 リテラル、IPv4-mapped 表記、unspecified を弾きます
 - link-local の uA の nexthop には interface を指定し (`fe80::1%eth0`、または `oif`)、ほかの nexthop に付けた zone は弾きます。data plane が転送できない nexthop (interface の無い link-local、multicast、loopback) は、End.X と同じく警告を log に残して受け付けます ([adjacency への転送](forwarding_model.md#adjacency-への転送))
 
-uA は 16 bit の function CSID を消費するので、その prefix を含む uSID locator があれば allocator に予約します。予約しないと同じ CSID が service SID にも払い出され、/128 が LPM で /64 に勝って uA の終端動作が置き換わります。この衝突は登録時にエラーにならず、データプレーンの誤転送として現れるため切り分けが困難です。予約は SID の削除と create の rollback で解放します。uSID locator の外に登録された uA は、衝突する相手がいないので予約しません。
+uA は 16 bit の function CSID を消費するので、その prefix を含む uSID locator があれば allocator に予約します。予約しないと同じ CSID が service SID にも払い出され、/128 が LPM で /64 に勝って uA の終端動作が置き換わります。この衝突は登録時にエラーにならず、データプレーンの誤転送として現れるため切り分けが困難です。予約は SID の削除と create の rollback で解放します。uA 以外の entry でも、address が locator の作る SID と一致するなら、その locator の function を同じ規則で予約します。uA と /64 の REPLACE 系で、その address の function を別の SID がすでに持っているときは、登録を拒否します (その SID を先に消します)。uSID locator の外に登録された uA は、衝突する相手がいないので予約しません。
 
 ### CLI
 

@@ -14,13 +14,21 @@ import (
 var ErrBindingExists = errors.New("locator: binding already recorded for SID")
 
 // Binding records which (locator, function) pair minted a given SID, so
-// SidFunctionDelete can return the function to the allocator. Phase 1
-// stores bindings in memory only; daemon restart loses them and the
-// operator is expected to re-create locators and SIDs via the control
-// plane. Phase 2 persists them through a BPF map (see plan §6-13).
+// SidFunctionDelete can return the function to the allocator, and the
+// trigger prefix the SID was minted for, so only deleting that prefix
+// releases it: a /64 uA and a /128 service SID can sit at one address, and a
+// delete of one must leave the other's function alone. Phase 1 stores
+// bindings in memory only; daemon restart loses them and the operator is
+// expected to re-create locators and SIDs via the control plane. Phase 2
+// persists them through a BPF map (see plan §6-13).
 type Binding struct {
 	LocatorName string
 	Function    uint32
+	// Prefix is the trigger prefix the SID was minted for: the SID itself
+	// as a /128 for a service SID, block + node + function for a uA or a
+	// /64-shaped REPLACE-CSID entry, and an installed entry's own prefix
+	// when a restart or a locator add marks it.
+	Prefix netip.Prefix
 }
 
 // ListAll returns every recorded sid. Reserved for Phase 2 persistence

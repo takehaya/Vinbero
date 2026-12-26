@@ -8,6 +8,7 @@ import (
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 )
 
@@ -86,33 +87,41 @@ func TestSidRules_LocatorAddSavesBeforeItBecomesUsable(t *testing.T) {
 	}
 }
 
-// A claim that cannot be taken fails the create before the state file is
-// written: a locator the caller is told is not created is never in the file.
-func TestSidRules_LocatorAddClaimFailureSavesNothing(t *testing.T) {
-	mgr := locator.NewManager()
-	s := NewSidFunctionServer(sidRuleMapOps(t), nil, mgr, zap.NewNop())
-	loc := sidRuleUsidLocator()
+// The claims are decided before the state file is written: when the SID map
+// cannot be read, the create fails without writing it and registers nothing.
+func TestSidRules_LocatorAddDecidesClaimsBeforeItSaves(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	ops := bpf.NewMapOperations(objs)
+	if err := ops.OpenSidIdentities("", zap.NewNop()); err != nil {
+		t.Fatalf("open the SID identity rows: %v", err)
+	}
+	t.Cleanup(func() { _ = ops.CloseSidIdentities() })
 
+	mgr := locator.NewManager()
+	s := NewSidFunctionServer(ops, nil, mgr, zap.NewNop())
+	loc := sidRuleUsidLocator()
 	installed := &v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: "fd00:aaaa:b002:c001::/128"}
 	if err := s.createOneSidFunction(installed); err != nil {
 		t.Fatalf("create the installed SID: %v", err)
 	}
-	t.Cleanup(func() { _ = s.deleteOneSidFunction(installed.TriggerPrefix) })
-
-	// A durable reservation already holds the function the installed SID
-	// names, so the add cannot claim it.
-	if err := mgr.RestoreSIDReservations([]locator.SIDReservation{{Key: "keep", Locator: loc, Function: 0xc001}}); err != nil {
-		t.Fatalf("restore the reservation: %v", err)
+	// The SID map can no longer be read, so the functions it holds cannot be
+	// decided.
+	if err := objs.Close(); err != nil {
+		t.Fatalf("close the maps: %v", err)
 	}
 	store := &probeLocatorStore{}
 	s.SetLocatorStore(store)
 	if err := s.AddLocatorAndClaim(&loc); err == nil {
-		t.Fatal("the locator was created although its installed SID's function could not be claimed")
+		t.Fatal("the locator was created although the SID map could not be read")
 	}
 	if store.saves != 0 {
 		t.Errorf("the state file was written %d times for a locator that was not created", store.saves)
 	}
 	if _, ok := mgr.Get(loc.Name); ok {
-		t.Error("the locator is registered although a claim failed")
+		t.Error("the locator is registered although its SIDs' functions could not be decided")
 	}
 }

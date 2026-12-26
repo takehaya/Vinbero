@@ -484,9 +484,9 @@ func TestResolveLocatorRef_ReplaceCSIDLocator16And32(t *testing.T) {
 			UsidBlockLen:  u32(48),
 			CsidLen:       u32(16),
 		}
-		release, err := s.claimUsidFunction(sf)
+		release, err := s.claimLocatorFunction(sf)
 		if err != nil {
-			t.Fatalf("claimUsidFunction: %v", err)
+			t.Fatalf("claimLocatorFunction: %v", err)
 		}
 		defer release()
 		fn := uint32(0x5678)

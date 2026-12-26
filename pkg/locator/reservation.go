@@ -99,7 +99,7 @@ func (m *Manager) restoreReservationLocked(r SIDReservation) error {
 			return err
 		}
 	}
-	if err := m.bindings.Record(sid, Binding{LocatorName: r.Locator.Name, Function: r.Function}); err != nil {
+	if err := m.bindings.Record(sid, Binding{LocatorName: r.Locator.Name, Function: r.Function, Prefix: bindingPrefix(sid, 128)}); err != nil {
 		if e != nil {
 			e.alloc.Release(r.Function)
 		}
@@ -116,6 +116,12 @@ func (m *Manager) restoreReservationLocked(r SIDReservation) error {
 // AllocateReservedSID returns the allocation already held by key, or allocates
 // and reserves a new one atomically. It never creates a missing locator.
 func (m *Manager) AllocateReservedSID(key, locatorName string) (netip.Addr, SIDReservation, error) {
+	return m.allocateReservedSID(key, locatorName, 128)
+}
+
+// allocateReservedSID is AllocateReservedSID recording a trigger prefix of
+// prefixBits for a new reservation (see AllocateSIDFor).
+func (m *Manager) allocateReservedSID(key, locatorName string, prefixBits int) (netip.Addr, SIDReservation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if key == "" {
@@ -131,7 +137,7 @@ func (m *Manager) AllocateReservedSID(key, locatorName string) (netip.Addr, SIDR
 		sid, err := r.Locator.BuildSID(r.Function)
 		return sid, r, err
 	}
-	sid, b, err := m.allocateSIDLocked(locatorName, nil)
+	sid, b, err := m.allocateSIDLocked(locatorName, nil, prefixBits)
 	if err != nil {
 		return netip.Addr{}, SIDReservation{}, err
 	}

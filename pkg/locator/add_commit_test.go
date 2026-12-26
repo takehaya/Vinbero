@@ -38,9 +38,19 @@ func TestManager_AddAndCommit(t *testing.T) {
 			t.Error("the locator is registered although the commit failed")
 		}
 		// The claims went with the entry that was never published, so a
-		// later add of the same locator is not blocked by them.
-		if _, err := m.AddAndCommit(addCommitLocator(), nil, nil); err != nil {
+		// later add of the same locator takes the same claims again.
+		if _, err := m.AddAndCommit(addCommitLocator(), claims, nil); err != nil {
 			t.Fatalf("add after the failed one: %v", err)
+		}
+	})
+
+	t.Run("an occupied claim a reservation already holds is kept", func(t *testing.T) {
+		m := NewManager()
+		if err := m.RestoreSIDReservations([]SIDReservation{{Key: "keep", Locator: *addCommitLocator(), Function: 0xc003}}); err != nil {
+			t.Fatalf("restore the reservation: %v", err)
+		}
+		if _, err := m.AddAndCommit(addCommitLocator(), []SIDClaim{{Function: 0xc003}}, nil); err != nil {
+			t.Fatalf("AddAndCommit: %v", err)
 		}
 	})
 
@@ -64,15 +74,22 @@ func TestManager_AddAndCommit(t *testing.T) {
 				t.Errorf("function %#x is free: err = %v, want ErrFunctionInUse", fn, err)
 			}
 		}
-		if _, ok := m.BindingOf(want); !ok {
-			t.Error("the bound SID has no binding")
+		recorded, ok := m.BindingOf(want)
+		if !ok {
+			t.Fatal("the bound SID has no binding")
+		}
+		if got, wantPrefix := recorded.Prefix, netip.MustParsePrefix("fd00:aaaa:b002:c001::/128"); got != wantPrefix {
+			t.Errorf("binding prefix = %v, want %v", got, wantPrefix)
 		}
 		// An occupied function has no binding, so releasing it by SID is a
-		// no-op and only the bound one goes back.
-		if m.ReleaseBinding(want, Binding{LocatorName: "loc1", Function: 0xc002}) {
+		// no-op and only the bound one goes back. A binding read earlier
+		// releases only while it is still the recorded one.
+		wrong := recorded
+		wrong.Function = 0xc002
+		if m.ReleaseBinding(want, wrong) {
 			t.Error("ReleaseBinding released a binding that is not the recorded one")
 		}
-		if !m.ReleaseBinding(want, Binding{LocatorName: "loc1", Function: 0xc001}) {
+		if !m.ReleaseBinding(want, recorded) {
 			t.Error("ReleaseBinding did not release the recorded binding")
 		}
 		freed := uint32(0xc001)

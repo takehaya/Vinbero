@@ -114,38 +114,23 @@ func MarkInstalledSIDs(sidOps InstalledSIDOps, locators *locator.Manager, logger
 }
 
 // mark reserves the function of one installed SID and reports whether it
-// recorded the binding (so a delete releases it). The most specific
-// registered locator of which the address is a canonical SID gets the
-// binding; every other locator that contains it has the function occupied,
-// so an entry inside nested locators is kept from all of them. A built-in
-// owned /128 it bound, or that no registered locator has as a SID of its
-// own (its locator was removed or given another prefix while the daemon was
-// down), is remembered for SweepStale.
+// recorded the binding (so a delete releases it). The locator that
+// locator.ClaimLocator names -- the rule a create and a locator add use too
+// -- gets the binding with the entry's own prefix, and every other locator
+// that builds the address has the function occupied, so an entry inside
+// nested locators is kept from all of them. A built-in owned /128 it bound,
+// or that no registered locator has as a SID of its own (its locator was
+// removed or given another prefix while the daemon was down), is remembered
+// for SweepStale.
 func (s *InstalledSIDs) mark(prefix string, entry *bpf.SidFunctionEntry) bool {
 	p, err := netip.ParsePrefix(prefix)
 	if err != nil {
 		return false
 	}
 	sid := p.Masked().Addr()
-	locs := s.locators.List()
-	sort.Slice(locs, func(i, j int) bool { return locs[i].Prefix.Bits() > locs[j].Prefix.Bits() })
-	bound, claimed := false, false
-	var occupied []occupiedFunc
-	for i := range locs {
-		fn, ok := canonicalFunction(&locs[i], sid)
-		if !ok {
-			continue
-		}
-		if claimed {
-			if err := s.locators.Occupy(locs[i].Name, fn); err == nil {
-				occupied = append(occupied, occupiedFunc{locatorName: locs[i].Name, fn: fn})
-			}
-			continue
-		}
-		claimed = true
-		bound = s.bind(prefix, locs[i].Name, fn)
-	}
-	if !claimed {
+	claiming := entry != nil && bpf.SidActionClaimsCSID(entry.Action)
+	owner, fn, ok := locator.ClaimLocator(s.locators.List(), sid, claiming)
+	if !ok {
 		// No locator has it as a SID of its own: an exporter SID of an
 		// earlier run whose locator is gone or now has another prefix.
 		// No allocation can hand out its address, so there is no
@@ -153,6 +138,20 @@ func (s *InstalledSIDs) mark(prefix string, entry *bpf.SidFunctionEntry) bool {
 		// names and is swept like a bound one.
 		s.markStale(prefix, p, entry, nil, true)
 		return false
+	}
+	bound := s.bind(prefix, owner.Name, fn, p.Bits())
+	var occupied []occupiedFunc
+	for _, loc := range s.locators.List() {
+		if loc.Name == owner.Name {
+			continue
+		}
+		ofn, ok := canonicalFunction(&loc, sid)
+		if !ok {
+			continue
+		}
+		if err := s.locators.Occupy(loc.Name, ofn); err == nil {
+			occupied = append(occupied, occupiedFunc{locatorName: loc.Name, fn: ofn})
+		}
 	}
 	if !bound {
 		return false
@@ -195,10 +194,11 @@ func (s *InstalledSIDs) KeepUnbound() {
 	maps.DeleteFunc(s.stale, func(_ netip.Addr, st staleEntry) bool { return st.unbound })
 }
 
-// bind records the binding of fn in the locator name; false when the
-// function is already in use (its holder keeps it) or cannot be taken.
-func (s *InstalledSIDs) bind(prefix, name string, fn uint32) bool {
-	if _, _, err := s.locators.AllocateSID(name, &fn); err != nil {
+// bind records the binding of fn in the locator name for a SID installed at
+// prefixBits; false when the function is already in use (its holder keeps
+// it) or cannot be taken.
+func (s *InstalledSIDs) bind(prefix, name string, fn uint32, prefixBits int) bool {
+	if _, _, err := s.locators.AllocateSIDFor(name, &fn, prefixBits); err != nil {
 		if !errors.Is(err, locator.ErrFunctionInUse) {
 			s.logger.Warn("keep an installed SID's function from new allocations",
 				zap.String("sid", prefix), zap.Error(err))

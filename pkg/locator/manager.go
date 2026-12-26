@@ -101,7 +101,11 @@ func (m *Manager) Add(loc *Locator) error {
 // of a nested locator owns the binding).
 type SIDClaim struct {
 	Function uint32
-	Bind     bool
+	// PrefixBits is the trigger prefix length of the installed entry the
+	// claim belongs to, recorded so only a delete of that prefix releases
+	// the function.
+	PrefixBits int
+	Bind       bool
 }
 
 // AddAndCommit registers loc together with the functions of the SIDs
@@ -132,6 +136,8 @@ func (m *Manager) AddAndCommit(loc *Locator, claims []SIDClaim, commit func() er
 	}
 	if commit != nil {
 		if err := commit(); err != nil {
+			// The entry is never published, so the claims go with it.
+			m.forgetClaimsLocked(bound)
 			return nil, err
 		}
 	}
@@ -186,13 +192,16 @@ func (m *Manager) newEntryLocked(loc *Locator) (*managerEntry, error) {
 func (m *Manager) claimLocked(e *managerEntry, claims []SIDClaim) ([]netip.Addr, error) {
 	var bound []netip.Addr
 	fail := func(format string, args ...any) ([]netip.Addr, error) {
-		for _, sid := range bound {
-			m.bindings.Forget(sid)
-		}
+		m.forgetClaimsLocked(bound)
 		return nil, fmt.Errorf(format, args...)
 	}
 	for _, c := range claims {
 		if _, err := e.alloc.Allocate(&c.Function); err != nil {
+			// A durable reservation already holds an occupied function;
+			// there is nothing left to keep from allocation.
+			if !c.Bind && errors.Is(err, ErrFunctionInUse) {
+				continue
+			}
 			return fail("claim function 0x%x in locator %q: %w", c.Function, e.loc.Name, err)
 		}
 		if !c.Bind {
@@ -202,12 +211,21 @@ func (m *Manager) claimLocked(e *managerEntry, claims []SIDClaim) ([]netip.Addr,
 		if err != nil {
 			return fail("claim function 0x%x in locator %q: %w", c.Function, e.loc.Name, err)
 		}
-		if err := m.bindings.Record(sid, Binding{LocatorName: e.loc.Name, Function: c.Function}); err != nil {
+		b := Binding{LocatorName: e.loc.Name, Function: c.Function, Prefix: bindingPrefix(sid, c.PrefixBits)}
+		if err := m.bindings.Record(sid, b); err != nil {
 			return fail("claim function 0x%x in locator %q: %w", c.Function, e.loc.Name, err)
 		}
 		bound = append(bound, sid)
 	}
 	return bound, nil
+}
+
+// forgetClaimsLocked drops the bindings a claim pass recorded for a locator
+// that is not registered, so the same locator can be added again.
+func (m *Manager) forgetClaimsLocked(sids []netip.Addr) {
+	for _, sid := range sids {
+		m.bindings.Forget(sid)
+	}
 }
 
 // warnBlockOverlapsLocked warns when the automatic range of a NEXT-C-SID
@@ -426,29 +444,48 @@ func (m *Manager) List() []Locator {
 // AllocateSID reserves a function in locatorName and returns the
 // materialized SID together with the binding that the caller must keep
 // alive until ReleaseSID is called. requested=nil triggers
-// auto-allocation, otherwise the value is pinned manually.
+// auto-allocation, otherwise the value is pinned manually. The binding
+// names the SID itself as the trigger prefix; AllocateSIDFor names another.
 func (m *Manager) AllocateSID(locatorName string, requested *uint32) (netip.Addr, Binding, error) {
+	return m.AllocateSIDFor(locatorName, requested, 128)
+}
+
+// AllocateSIDFor is AllocateSID for a SID installed at a trigger prefix of
+// prefixBits: 128 for a service SID, block + node + function for a uA or a
+// /64-shaped REPLACE-CSID entry, and an installed entry's own length when a
+// restart or a locator add marks it. Only a delete of that prefix releases
+// the function.
+func (m *Manager) AllocateSIDFor(locatorName string, requested *uint32, prefixBits int) (netip.Addr, Binding, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	sid, b, err := m.allocateSIDLocked(locatorName, requested)
+	sid, b, err := m.allocateSIDLocked(locatorName, requested, prefixBits)
 	if err == nil {
 		m.noteFunctionLocked(m.entries[locatorName], b.Function)
 	}
 	return sid, b, err
 }
 
-func (m *Manager) allocateSIDLocked(locatorName string, requested *uint32) (netip.Addr, Binding, error) {
+func (m *Manager) allocateSIDLocked(locatorName string, requested *uint32, prefixBits int) (netip.Addr, Binding, error) {
 	e, ok := m.entries[locatorName]
 	if !ok {
 		return netip.Addr{}, Binding{}, fmt.Errorf("%w: %q", ErrLocatorNotFound, locatorName)
 	}
 	if requested != nil {
-		return m.allocateExplicitLocked(e, locatorName, *requested)
+		return m.allocateExplicitLocked(e, locatorName, *requested, prefixBits)
 	}
-	return m.allocateAutoLocked(e, locatorName)
+	return m.allocateAutoLocked(e, locatorName, prefixBits)
 }
 
-func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, requested uint32) (netip.Addr, Binding, error) {
+// bindingPrefix is the trigger prefix a binding records: the SID at
+// prefixBits, or the SID's own /128 for an unknown length.
+func bindingPrefix(sid netip.Addr, prefixBits int) netip.Prefix {
+	if prefixBits <= 0 || prefixBits > 128 {
+		prefixBits = 128
+	}
+	return netip.PrefixFrom(sid, prefixBits).Masked()
+}
+
+func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, requested uint32, prefixBits int) (netip.Addr, Binding, error) {
 	fn, err := e.alloc.Allocate(&requested)
 	if err != nil {
 		return netip.Addr{}, Binding{}, err
@@ -458,7 +495,7 @@ func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, re
 		e.alloc.Release(fn)
 		return netip.Addr{}, Binding{}, err
 	}
-	b := Binding{LocatorName: locatorName, Function: fn}
+	b := Binding{LocatorName: locatorName, Function: fn, Prefix: bindingPrefix(sid, prefixBits)}
 	if err := m.bindings.Record(sid, b); err != nil {
 		e.alloc.Release(fn)
 		return netip.Addr{}, Binding{}, fmt.Errorf("record binding: %w", err)
@@ -471,7 +508,7 @@ func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, re
 // Colliding functions are held temporarily so the allocator advances past
 // them, and released when the call returns so they remain available once the
 // other locator frees that address.
-func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string) (netip.Addr, Binding, error) {
+func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string, prefixBits int) (netip.Addr, Binding, error) {
 	if e.loc.FunctionAutoStart == 0 && e.loc.FunctionAutoEnd == 0 {
 		// 0 and 0 mean no automatic allocation. The allocator would still
 		// hand out function 0 of a locator that does not reserve it.
@@ -498,7 +535,7 @@ func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string) (netip
 			e.alloc.Release(fn)
 			return netip.Addr{}, Binding{}, err
 		}
-		b := Binding{LocatorName: locatorName, Function: fn}
+		b := Binding{LocatorName: locatorName, Function: fn, Prefix: bindingPrefix(sid, prefixBits)}
 		if err := m.bindings.Record(sid, b); err != nil {
 			if errors.Is(err, ErrBindingExists) {
 				skipped = append(skipped, fn)

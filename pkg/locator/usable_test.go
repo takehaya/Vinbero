@@ -177,7 +177,7 @@ func TestAllocateUsableSIDReleaseAfterReAdd(t *testing.T) {
 func TestAllocationKeepsTheLayoutItWasCutFrom(t *testing.T) {
 	m := NewManager()
 	addL(t, m, 32, 16, 16, 64)
-	a, err := m.allocate("L", nil)
+	a, err := m.allocate("L", nil, 128)
 	if err != nil {
 		t.Fatal(err)
 	}
