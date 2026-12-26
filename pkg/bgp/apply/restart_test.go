@@ -354,7 +354,7 @@ func TestGracefulRestart_RetryKeepsGroupsOfAWithdrawnPrefixTrigger(t *testing.T)
 	if _, err := a.SweepRetained(); err == nil {
 		t.Fatal("sweep reported no error although the trigger could not be removed")
 	}
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:b::"))
 	withdraw := vpnRoute("10.0.0.0/24", "")
 	withdraw.IsWithdraw = true
@@ -425,7 +425,7 @@ func TestGracefulRestart_SweepAsksForTheWaitingWrite(t *testing.T) {
 	// Delivered again, so the sweep removes no trigger: only the groups
 	// it removes make the room.
 	a.Apply(vpnRoute("10.9.0.0/24", "fd00:2:2:b::"))
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
 	fh.putEcmpErr = nil
 
@@ -454,7 +454,7 @@ func TestGracefulRestart_SweepAsksForTheWaitingWrite(t *testing.T) {
 func TestGracefulRestart_RetryKeepsGroupsWhileAnUnwrittenPrefixTriggerStays(t *testing.T) {
 	fh := earlierRun()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
 	fh.putEcmpErr = nil
 	fh.failDelete = map[string]bool{"10.9.0.0/24": true}
@@ -495,7 +495,7 @@ func TestGracefulRestart_RemovingAnEarlierTriggerAsksForTheWaitingWrite(t *testi
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
 	asked := 0
 	a.SetCapacityRetry(countTrackedOnly(t, &asked))
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
 	a.Apply(vpnRoute("10.7.0.0/24", "fd00:2:2:a::"))
 	fh.putEcmpErr = nil
@@ -519,7 +519,7 @@ func TestGracefulRestart_FailedRemovalOfAnEarlierTriggerAsksForTheWaitingWrite(t
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
 	asked := 0
 	a.SetCapacityRetry(countTrackedOnly(t, &asked))
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
 	a.Apply(vpnRoute("10.7.0.0/24", "fd00:2:2:a::"))
 	fh.putEcmpErr = nil
@@ -589,7 +589,7 @@ func TestGracefulRestart_RetirementOfTheLastEarlierTriggerAsksForThePass(t *test
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
 	asked := 0
 	a.SetTrackedRetry(func() { asked++ })
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
 	fh.putEcmpErr = nil
 	fh.failDelete = map[string]bool{"10.0.0.0/24": true}
@@ -639,7 +639,7 @@ func TestGracefulRestart_IDOfARemovedGroupATriggerNamesIsNotReused(t *testing.T)
 		return NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
 	}
 	a := restart()
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnRoute("10.0.0.0/24", "fd00:2:2:a::"))
 	fh.putEcmpErr = nil
 	if _, err := a.SweepRetained(); err != nil {
@@ -727,7 +727,7 @@ func TestGracefulRestart_EarlierTriggerThatKeepsFailingAsksOnce(t *testing.T) {
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
 	asked := 0
 	a.SetCapacityRetry(countTrackedOnly(t, &asked))
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnRoute("10.7.0.0/24", "fd00:2:2:a::")) // waits for room
 	// Both fail, so no removal that succeeds asks for the pass.
 	fh.failDelete = map[string]bool{"10.0.0.0/24": true, "10.9.0.0/24": true}
@@ -759,7 +759,7 @@ func TestGracefulRestart_TrackedPassAsksForNothingForAGroupItFailsToRemove(t *te
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
 	asked := 0
 	a.SetCapacityRetry(countTrackedOnly(t, &asked))
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnRoute("10.7.0.0/24", "fd00:2:2:a::")) // waits for room
 	fh.delEcmpErr = errors.New("delete ecmp_path_map[3,0]: busy")
 	if _, err := a.SweepRetained(); err == nil {

@@ -3,6 +3,7 @@ package cli
 import (
 	"testing"
 
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -139,6 +140,18 @@ func TestBgpPeerCLICommands(t *testing.T) {
 				},
 				DoSoftResetIn: true,
 				UpdateMask:    &fieldmaskpb.FieldMask{Paths: []string{"description"}},
+			},
+		},
+		{
+			name: "turn off group settings",
+			args: []string{"bgp", "peer", "update", "--neighbor", "192.0.2.3", "--passive=false", "--add-paths-receive=false", "--ebgp-multihop", "0"},
+			rpc:  peerUpdate,
+			want: &v1.PeerUpdateRequest{
+				Peer: &v1.BgpPeerConfig{
+					Neighbor: "192.0.2.3", Passive: proto.Bool(false), AddPathsReceive: proto.Bool(false), EbgpMultihop: proto.Uint32(0),
+					Auth: &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_NONE}, Bfd: &v1.BgpPeerBfdConfig{},
+				},
+				UpdateMask: &fieldmaskpb.FieldMask{Paths: []string{"passive", "add_paths_receive", "ebgp_multihop"}},
 			},
 		},
 		{

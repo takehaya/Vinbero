@@ -164,6 +164,7 @@ type Exporter struct {
 	advertiser  bgp.RouteAdvertiser
 	evpnRT5     EVPNPrefixAdvertiser
 	sidOps      SidOps
+	keys        serviceInstalls
 	locators    *locator.Manager
 	vrfBindings *vrfbgp.Manager
 	resolver    VRFResolver
@@ -240,6 +241,7 @@ func New(advertiser bgp.RouteAdvertiser, sidOps SidOps, locators *locator.Manage
 	e := &Exporter{
 		advertiser:  advertiser,
 		sidOps:      sidOps,
+		keys:        make(serviceInstalls),
 		locators:    locators,
 		vrfBindings: vrfBindings,
 		resolver:    resolver,
@@ -1027,16 +1029,8 @@ func (e *Exporter) buildVPNRoute(st *vrfState, prefix netip.Prefix) bgp.VPNRoute
 		r.SIDStructure = c.current.structure
 		return r
 	}
-	// The SID Structure Sub-Sub-TLV (RFC 9252 §3.2.1) takes its lengths
-	// from the owning locator, except ArgumentLen: RFC 9252 §3.2.1.1 defines
-	// it as the argument width of the advertised behavior, and End.DT4 /
-	// End.DT6 use none -- the locator's argument space is layout, not
-	// behavior. A uSID locator thus advertises 32/16/16/0, which is how the
-	// peer recognizes a NEXT-C-SID service SID. The locator is the one the
-	// SIDs were cut from, so a locator registered again under the name with
-	// another layout does not describe them until the VRF is bound again.
 	if src, ok := e.l3SourceOf(st); ok {
-		r.SIDStructure = src.structure
+		r.SIDStructure = e.keys.structure(sid, src.structure)
 		if src.behavior == locator.BehaviorReplaceCSID {
 			if addr.Is4() {
 				r.EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
@@ -1056,20 +1050,15 @@ func (e *Exporter) buildVPNRoute(st *vrfState, prefix netip.Prefix) bgp.VPNRoute
 // instead (RetainedSIDs); it is in the map already. A minted SID is recorded
 // with the VRF's name (ServiceSIDRecords). The caller holds e.mu.
 func (e *Exporter) installEndpointSID(ref sidhold.VRFRef, locatorName string, ifindex uint32, action uint8) (netip.Addr, error) {
-	if sid, ok := e.retained.adopt(ref.Name, locatorName, ifindex, action); ok {
+	id := sidhold.VRF(ref, action)
+	inst := serviceInstall{e.sidOps, e.locators, e.records, e.logger, e.keys}
+	if sid, ok := e.retained.adopt(ref.Name, locatorName, ifindex, action, inst, id); ok {
 		return sid, nil
 	}
-	id := sidhold.VRF(ref, action)
 	key := serviceSIDKey{vrf: ref.Name, action: action}
-	sid, err := allocatePreferredOrNew(e.locators, e.sidOps, e.records, key, locatorName, id)
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	entry := &bpf.SidFunctionEntry{Action: action}
-	// The resolver accepts only a VRF device (netlink_resolver.go).
 	aux := bpf.SidAuxMarkVrfDevice(bpf.NewSidAuxL3Vrf(ifindex))
-	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, id); err != nil {
-		e.locators.ReleaseSID(sid)
+	sid, err := inst.install(key, locatorName, id, aux, nil)
+	if err != nil {
 		return netip.Addr{}, err
 	}
 	e.records.put(sid, ref.Name, action)
@@ -1090,10 +1079,10 @@ func (e *Exporter) installEndpointSID(ref sidhold.VRFRef, locatorName string, if
 // enable, a re-bind.
 func (e *Exporter) removeEndpointSID(sid netip.Addr, policy recordPolicy) {
 	if e.retained.giveBack(sid) {
+		delete(e.keys, sid)
 		return
 	}
-	prefix := sid.String() + "/128"
-	if err := e.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil {
+	if err := e.keys.remove(e.sidOps, sid); err != nil {
 		if !removedDespiteError(e.sidOps, sid) {
 			// The entry may still be installed: keep its function from the
 			// next allocation, as removeL2SID does. It stays in use until a
@@ -1104,6 +1093,7 @@ func (e *Exporter) removeEndpointSID(sid netip.Addr, policy recordPolicy) {
 		e.logger.Warn("delete Endpoint SID failed after the entry was removed; releasing its function",
 			zap.String("sid", sid.String()), zap.Error(err))
 	}
+	delete(e.keys, sid)
 	if policy == dropPersistedRecords {
 		e.records.drop(sid)
 	}

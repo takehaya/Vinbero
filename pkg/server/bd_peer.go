@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -11,14 +12,16 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"go.uber.org/zap"
 )
 
 type BdPeerServer struct {
 	mapOps *bpf.MapOperations
+	logger *zap.Logger
 }
 
 func NewBdPeerServer(mapOps *bpf.MapOperations) *BdPeerServer {
-	return &BdPeerServer{mapOps: mapOps}
+	return &BdPeerServer{mapOps: mapOps, logger: zap.NewNop()}
 }
 
 func (s *BdPeerServer) BdPeerCreate(
@@ -53,6 +56,15 @@ func (s *BdPeerServer) BdPeerDelete(
 		Errors:       make([]*v1.OperationError, 0),
 	}
 
+	// The remote MACs the data plane learned behind the removed peers go
+	// after them, with one listing of the FDB for the whole request: left
+	// there, they would send known unicast to whichever peer takes a slot
+	// next. Every slot the request deleted is walked, empty ones too: a
+	// slot freed by an earlier run of the daemon, or by a delete whose walk
+	// failed before a restart, still has its MACs, and the record of what
+	// is owed does not survive a restart. A MAC learned behind a slot
+	// without a peer points nowhere.
+	freed := map[bpf.BdPeerKey]struct{}{}
 	for _, bdID := range req.Msg.BdIds {
 		if bdID > math.MaxUint16 {
 			resp.Errors = append(resp.Errors, &v1.OperationError{
@@ -69,21 +81,33 @@ func (s *BdPeerServer) BdPeerDelete(
 		// exists, with nothing to trigger a repair (leftovers in that range
 		// are swept by the applier itself at startup). The unicast range
 		// holds the RT2 and plugin peers, which the owner check would refuse
-		// anyway.
+		// anyway. A flood slot another owner holds (an IMET peer of BGP, a
+		// plugin's peer) is not the operator's to delete: it is skipped, as
+		// BdPeerFlush does, not reported as a failure.
 		for i := bpf.FloodPeerRange.Base; i < bpf.FloodPeerRange.End(); i++ {
 			existed, err := s.mapOps.DeleteBdPeer(uint16(bdID), i)
+			if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+				continue
+			}
 			if err != nil {
 				resp.Errors = append(resp.Errors, &v1.OperationError{
 					TriggerPrefix: fmt.Sprintf("bd_%d_idx_%d", bdID, i),
 					Reason:        err.Error(),
 				})
-			} else if existed {
-				deleted = true
+			} else {
+				freed[bpf.BdPeerKey{BdId: uint16(bdID), Index: i}] = struct{}{}
+				deleted = deleted || existed
 			}
 		}
 		if deleted {
 			resp.DeletedBdIds = append(resp.DeletedBdIds, bdID)
 		}
+	}
+	if _, err := s.mapOps.DeleteLearnedRemoteFdbBehind(freed); err != nil {
+		resp.Errors = append(resp.Errors, &v1.OperationError{
+			TriggerPrefix: "learned_fdb",
+			Reason:        fmt.Sprintf("remove the MACs learned behind the deleted peers: %v", err),
+		})
 	}
 
 	return connect.NewResponse(resp), nil
@@ -98,9 +122,12 @@ func (s *BdPeerServer) BdPeerFlush(
 		return nil, err
 	}
 	count, err := s.mapOps.FlushBdPeers(uint16(req.Msg.BdId))
-	if err != nil {
+	if err != nil && !errors.Is(err, bpf.ErrLearnedFdbOwed) {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	// The peers are gone; MACs learned behind them that could not be
+	// removed yet stay owed, and go before any create hands their slots
+	// out, so the flush itself succeeded.
 	return connect.NewResponse(&v1.BdPeerFlushResponse{DeletedCount: count}), nil
 }
 
@@ -178,8 +205,26 @@ func (s *BdPeerServer) createPeer(peer *v1.BdPeer) error {
 	// peer the operator already created with the same entry and ESI keeps
 	// its slot: a repeated create succeeds without taking another one,
 	// which would send each BUM frame to the peer once more.
-	_, _, err = s.mapOps.CreateOperatorBdPeer(entry.BdId, entry, esi, remoteSrc)
-	return err
+	index, _, err := s.mapOps.CreateOperatorBdPeer(entry.BdId, entry, esi, remoteSrc)
+	if err != nil {
+		return err
+	}
+	s.warnPeerHeadroom(entry, index)
+	return nil
+}
+
+func (s *BdPeerServer) warnPeerHeadroom(entry *bpf.HeadendEntry, index uint16) {
+	mode := uint32(entry.Mode)
+	msg := "BD peer exceeds H.Encaps.L2 headroom in XDP: unicast and XDP flood copies can be dropped"
+	if isHeadendPluginSlot(entry.Mode) {
+		// A plugin handles unicast only. bum_egress.c uses the full SRH.
+		mode = uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+		msg = "BD peer uses a plugin slot: XDP flood copies can be dropped because the H.Encaps.L2 headers exceed XDP headroom"
+	}
+	if limit := bpf.MaxHeadendSegments(mode); int(entry.NumSegments) > limit {
+		s.logger.Warn(msg, zap.Uint16("bd_id", entry.BdId), zap.Uint16("index", index),
+			zap.Int("segments", int(entry.NumSegments)), zap.Int("limit", limit))
+	}
 }
 
 // bdPeerFreedReplay is the hook the map operations call when a bridge

@@ -28,8 +28,10 @@ type fakeHost struct {
 	last    map[cplane.Kind][]byte
 }
 
-// testGrants grants the headend prefixes the tests receive from.
-var testGrants = cplane.Grants{HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.2.0.0/16")}}
+// testGrants is what test.sh registers: the advertised behavior, the
+// tenant VRF and the headend prefixes the tests receive from.
+var testGrants = cplane.Grants{Behaviors: []uint32{0x8002}, VRFs: []string{"vrf-cust"},
+	HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.2.0.0/16")}}
 
 func grantsOf(g cplane.Grants) func() (cplane.Grants, error) {
 	return func() (cplane.Grants, error) { return g, nil }
@@ -158,8 +160,9 @@ func TestController_BidirectionalAgreementAndMismatch(t *testing.T) {
 	ctrl.Update([]cplane.Event{{
 		Kind: cplane.EventLocalSID,
 		LocalSID: cplane.LocalSIDAllocated{
-			Name: "opaque-session",
-			SID:  "fd00:100:0:10::",
+			Name:         "opaque-session",
+			SID:          "fd00:100:0:10::",
+			SIDStructure: sidStructure,
 		},
 	}})
 	if host.commits[cplane.Kind(3)] != 1 {
@@ -399,8 +402,9 @@ func TestController_GroupsModeIncrementalAndGracefulStartup(t *testing.T) {
 	ctrl.Update([]cplane.Event{{
 		Kind: cplane.EventLocalSID,
 		LocalSID: cplane.LocalSIDAllocated{
-			Name: "opaque-session",
-			SID:  "fd00:100:0:10::",
+			Name:         "opaque-session",
+			SID:          "fd00:100:0:10::",
+			SIDStructure: sidStructure,
 		},
 	}})
 	if host.commits[cplane.Advertise] != advBefore+1 {
@@ -477,8 +481,12 @@ func peerSession(t *testing.T, prefix string, minVer, maxVer uint8) cplane.Event
 	}}
 }
 
+// sidStructure is the structure the host gives the local SID on the 32/16/16
+// locator of the example, with the controller's 32-bit argument.
+var sidStructure = cplane.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 32}
+
 func sidEvent(sid string) cplane.Event {
-	return cplane.Event{Kind: cplane.EventLocalSID, LocalSID: cplane.LocalSIDAllocated{Name: "opaque-session", SID: sid}}
+	return cplane.Event{Kind: cplane.EventLocalSID, LocalSID: cplane.LocalSIDAllocated{Name: "opaque-session", SID: sid, SIDStructure: sidStructure}}
 }
 
 func bgpReplay(events ...cplane.Event) []cplane.Event {
@@ -794,7 +802,7 @@ func TestController_TooManySessionArguments(t *testing.T) {
 	}
 	// The warning names a few and counts the rest: the host refuses a log
 	// line longer than 4096 bytes.
-	want := fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for 64, 65, 66, 67, 68, 69, 70, 71 and %d more",
+	want := fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; aux omits 64, 65, 66, 67, 68, 69, 70, 71 and %d more",
 		maxSessionArgs, extra-maxLogged)
 	if !slices.Contains(warnings, want) {
 		t.Errorf("warnings %q, want %q", warnings, want)
@@ -825,5 +833,69 @@ func TestController_AdvertisesAfterEveryLocalSIDDeclaration(t *testing.T) {
 	ctrl.Tick(1)
 	if !slices.Equal(host.applied, []cplane.Kind{cplane.Groups, cplane.LocalSIDs, cplane.Advertise}) {
 		t.Fatalf("a retried aux declared %v, want the groups, then the local SID and the advertisements", host.applied)
+	}
+}
+
+// The /80 layout puts zero in the endpoint word for this session.
+// The next SID event restores the normal /64 layout at the same address.
+func TestController_DoesNotAdvertiseASIDTheEndpointCannotRead(t *testing.T) {
+	host := newFakeHost()
+	var warnings []string
+	log := func(level cplane.LogLevel, msg string) {
+		if level == cplane.LogWarn {
+			warnings = append(warnings, msg)
+		}
+	}
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wide := sidEvent("fd00:100:0:10::")
+	wide.LocalSID.SIDStructure = cplane.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 32}
+	ctrl.Update([]cplane.Event{wide})
+	if host.commits[cplane.Advertise] != 1 || len(host.last[cplane.Advertise]) != 0 {
+		t.Fatalf("advertise commits = %d with %d bytes, want one withdrawal", host.commits[cplane.Advertise], len(host.last[cplane.Advertise]))
+	}
+	ctrl.Update(bgpReplay())
+	if len(host.last[cplane.Advertise]) != 0 {
+		t.Fatal("advertised the SID at the end of a replay")
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "48/16/16/32") || !strings.Contains(warnings[0], "bit 64") {
+		t.Fatalf("warnings = %q, want one naming the structure and bit 64", warnings)
+	}
+	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
+	if len(host.last[cplane.Advertise]) == 0 {
+		t.Fatal("did not advertise a SID with a 64-bit LOC:FUNC")
+	}
+}
+
+// After a /56, argument 1 puts 256 in the endpoint word, which is
+// accepted during rotation. Argument 2 puts 512 there, which is not.
+func TestController_EndpointWord(t *testing.T) {
+	h := newFakeHost()
+	cfg := withKeys(t, map[string]string{"local_sessions": `[
+		{"prefix":"10.1.0.0/24","session_arg":0},
+		{"prefix":"10.1.1.0/24","session_arg":1},
+		{"prefix":"10.1.2.0/24","session_arg":2}]`}, `"initial_agreed_ver":1,"prev_session_arg":256,`)
+	var warnings []string
+	c, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: h}, func(level cplane.LogLevel, msg string) {
+		if level == cplane.LogWarn {
+			warnings = append(warnings, msg)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := sidEvent("fd00:100:0:100::")
+	ev.LocalSID.SIDStructure.FunctionLen = 8
+	c.Update([]cplane.Event{ev})
+	c.Update(bgpReplay())
+	for i := range 3 {
+		if bytes.Contains(h.last[cplane.Advertise], []byte{10, 1, byte(i), 0, 24}) != (i < 2) {
+			t.Errorf("session %d in %x", i, h.last[cplane.Advertise])
+		}
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "10.1.2.0/24") {
+		t.Fatalf("warnings %v", warnings)
 	}
 }

@@ -2799,18 +2799,21 @@ type BgpMupRoute struct {
 	RouteType    string   `protobuf:"bytes,1,opt,name=route_type,json=routeType,proto3" json:"route_type,omitempty"` // "isd" | "dsd" | "t1st" | "t2st"
 	Rd           string   `protobuf:"bytes,2,opt,name=rd,proto3" json:"rd,omitempty"`
 	RouteTargets []string `protobuf:"bytes,3,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`
-	Prefix       string   `protobuf:"bytes,4,opt,name=prefix,proto3" json:"prefix,omitempty"`                             // isd segment prefix / t1st UE prefix (CIDR)
-	Address      string   `protobuf:"bytes,5,opt,name=address,proto3" json:"address,omitempty"`                           // dsd direct-segment endpoint address
-	Teid         uint32   `protobuf:"varint,6,opt,name=teid,proto3" json:"teid,omitempty"`                                // t1st exact TEID / t2st TEID-prefix value (bits past teid_len are cleared)
-	TeidLen      uint32   `protobuf:"varint,7,opt,name=teid_len,json=teidLen,proto3" json:"teid_len,omitempty"`           // t2st significant TEID prefix bits (t1st: 32)
-	Qfi          uint32   `protobuf:"varint,8,opt,name=qfi,proto3" json:"qfi,omitempty"`                                  // t1st QoS Flow Identifier
-	Rqi          uint32   `protobuf:"varint,9,opt,name=rqi,proto3" json:"rqi,omitempty"`                                  // t1st Reflective QoS Indicator
-	Endpoint     string   `protobuf:"bytes,10,opt,name=endpoint,proto3" json:"endpoint,omitempty"`                        // t1st gNB N3 address / t2st GTP tunnel endpoint
-	Source       string   `protobuf:"bytes,11,opt,name=source,proto3" json:"source,omitempty"`                            // t1st optional source address
-	SegmentId2   uint32   `protobuf:"varint,12,opt,name=segment_id2,json=segmentId2,proto3" json:"segment_id2,omitempty"` // BGP MUP Extended Community segment id (16-bit half)
-	SegmentId4   uint32   `protobuf:"varint,13,opt,name=segment_id4,json=segmentId4,proto3" json:"segment_id4,omitempty"` // BGP MUP Extended Community segment id (32-bit half)
-	Srv6Sid      string   `protobuf:"bytes,14,opt,name=srv6_sid,json=srv6Sid,proto3" json:"srv6_sid,omitempty"`           // segment locator:function (SRv6 Services TLV)
-	NextHop      string   `protobuf:"bytes,15,opt,name=next_hop,json=nextHop,proto3" json:"next_hop,omitempty"`
+	Prefix       string   `protobuf:"bytes,4,opt,name=prefix,proto3" json:"prefix,omitempty"`                   // isd segment prefix / t1st UE prefix (CIDR)
+	Address      string   `protobuf:"bytes,5,opt,name=address,proto3" json:"address,omitempty"`                 // dsd direct-segment endpoint address
+	Teid         uint32   `protobuf:"varint,6,opt,name=teid,proto3" json:"teid,omitempty"`                      // t1st exact TEID / t2st TEID-prefix value (bits past teid_len are cleared)
+	TeidLen      uint32   `protobuf:"varint,7,opt,name=teid_len,json=teidLen,proto3" json:"teid_len,omitempty"` // t2st significant TEID prefix bits (t1st: 32)
+	Qfi          uint32   `protobuf:"varint,8,opt,name=qfi,proto3" json:"qfi,omitempty"`                        // t1st QoS Flow Identifier
+	// t1st Reflective QoS Indicator. Kept with the route and returned by
+	// MupList, but not advertised: the T1ST NLRI has no RQI field, so a
+	// receiving PE builds the GTP arguments of the session with RQI 0.
+	Rqi        uint32 `protobuf:"varint,9,opt,name=rqi,proto3" json:"rqi,omitempty"`
+	Endpoint   string `protobuf:"bytes,10,opt,name=endpoint,proto3" json:"endpoint,omitempty"`                        // t1st gNB N3 address / t2st GTP tunnel endpoint
+	Source     string `protobuf:"bytes,11,opt,name=source,proto3" json:"source,omitempty"`                            // t1st optional source address
+	SegmentId2 uint32 `protobuf:"varint,12,opt,name=segment_id2,json=segmentId2,proto3" json:"segment_id2,omitempty"` // BGP MUP Extended Community segment id (16-bit half)
+	SegmentId4 uint32 `protobuf:"varint,13,opt,name=segment_id4,json=segmentId4,proto3" json:"segment_id4,omitempty"` // BGP MUP Extended Community segment id (32-bit half)
+	Srv6Sid    string `protobuf:"bytes,14,opt,name=srv6_sid,json=srv6Sid,proto3" json:"srv6_sid,omitempty"`           // segment locator:function (SRv6 Services TLV)
+	NextHop    string `protobuf:"bytes,15,opt,name=next_hop,json=nextHop,proto3" json:"next_hop,omitempty"`
 	// route_targets_derived is set in MupList when route_targets were not given
 	// with the route but are the export route targets of the VRF binding of its
 	// RD for its family; they follow the binding as it changes. In a request,

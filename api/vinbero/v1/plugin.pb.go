@@ -1127,19 +1127,20 @@ type PluginAuxListRequest struct {
 	unknownFields protoimpl.UnknownFields
 
 	// Filter behaviour:
-	//   - both empty: return all live aux indices (builtin + plugin)
-	//   - map_type set: restrict to plugin-owned indices for that map type
-	//   - map_type + slot + match_slot=true: restrict to that exact slot.
-	//     match_slot is required because slot=0 is a valid uint32 zero
-	//     value but never a valid plugin slot; without the boolean we
-	//     could not distinguish "no slot filter" from "slot 0".
+	//   - map_type empty: return all live aux indices (builtin + plugin);
+	//     slot and match_slot are ignored
+	//   - map_type set, match_slot=false: restrict to plugin-owned indices
+	//     for that map type; an unknown map_type is refused with
+	//     INVALID_ARGUMENT
+	//   - map_type set, match_slot=true: restrict to that exact plugin
+	//     slot; a slot outside the map type's plugin range, 0 included, is
+	//     refused with INVALID_ARGUMENT.
 	MapType string `protobuf:"bytes,1,opt,name=map_type,json=mapType,proto3" json:"map_type,omitempty"`
 	Slot    uint32 `protobuf:"varint,2,opt,name=slot,proto3" json:"slot,omitempty"`
 	// match_slot disambiguates "filter only by map_type" (false) from
-	// "filter by both map_type and slot" (true). Plugin slots start at
-	// the per-map-type base, so a zero slot with match_slot=true falls
-	// outside the valid range and surfaces an empty result -- safer than
-	// overloading slot=0 as the wildcard.
+	// "filter by both map_type and slot" (true). When true with map_type set,
+	// a slot outside the map type's plugin range, 0 included, is refused with
+	// INVALID_ARGUMENT.
 	MatchSlot bool `protobuf:"varint,3,opt,name=match_slot,json=matchSlot,proto3" json:"match_slot,omitempty"`
 }
 
@@ -1327,11 +1328,11 @@ type CplanePluginRegisterRequest struct {
 	// ordinary service SID. Standardized codepoints cannot be claimed.
 	EndpointBehaviors []uint32 `protobuf:"varint,5,rep,packed,name=endpoint_behaviors,json=endpointBehaviors,proto3" json:"endpoint_behaviors,omitempty"`
 	// Capabilities are what this plugin is allowed to do, by name:
-	// "headend", "advertise", "local_sid". The daemon links only the host
-	// functions they cover, so a capability that was not granted is not a
-	// call that fails but a function the module cannot reach. An empty list
-	// leaves the plugin able to observe and to log, which is a real way to
-	// run one.
+	// "headend", "advertise", "local_sid", "mup", "evpn". Any write
+	// capability links the shared apply functions; the host then checks each
+	// operation against the capability it needs, and "mup" / "evpn" against
+	// input delegations. An empty list leaves the plugin able to observe and to
+	// log, which is a real way to run one.
 	Capabilities []string `protobuf:"bytes,7,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
 	// TickIntervalMs asks for the plugin's on_tick export to be called at
 	// this rate. Zero leaves it undriven, which is right for a purely
@@ -1489,18 +1490,22 @@ type CplanePluginScope struct {
 	// IPv6 unicast prefixes it may advertise: what a plugin legitimately
 	// originates there is its own SID space.
 	Locators []string `protobuf:"bytes,1,rep,name=locators,proto3" json:"locators,omitempty"`
-	// Vrfs are the VRFs this plugin may originate VPN routes into, by name.
-	// The route distinguisher and the route targets come from the VRF's
-	// binding rather than from the plugin, so a plugin cannot name a VPN it
-	// was not given.
+	// Vrfs are the VRFs this plugin may originate VPN and RD-bearing
+	// opaque-family routes into, decapsulate its local SIDs into
+	// (decap_vrf), install headend entries in, and delegate MUP session
+	// routes in (CplaneInputContext.mup_vrf), by name. The route
+	// distinguisher and route targets of an advertised route come from the
+	// VRF's binding rather than from the plugin, so a plugin cannot name a
+	// VPN it was not given. The global VRF needs no entry here for a headend
+	// entry or for an empty mup_vrf.
 	Vrfs []string `protobuf:"bytes,2,rep,name=vrfs,proto3" json:"vrfs,omitempty"`
 	// HeadendPrefixes bound the trigger prefixes this plugin may install
 	// headend entries for, in CIDR form. A declared prefix must be
 	// contained in one of them.
 	//
-	// This is the one surface with no name to bind to: the headend maps are
-	// keyed on the destination prefix alone, with no VRF and no locator in
-	// the key, so the region has to be spelled out.
+	// The headend maps are keyed by VRF and destination prefix, and a prefix
+	// has no owner the way a locator or VRF does, so the region of prefixes
+	// has to be spelled out. The VRF of an entry is checked against vrfs.
 	HeadendPrefixes []string `protobuf:"bytes,3,rep,name=headend_prefixes,json=headendPrefixes,proto3" json:"headend_prefixes,omitempty"`
 	// HeadendV4Slots, HeadendV6Slots and EndpointSlots are the plugin
 	// PROG_ARRAY slots this plugin's own data-plane half occupies (16-31 for
@@ -2591,9 +2596,15 @@ type CplaneInputPolicy struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	Version  uint32                `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
+	// Policy schema version; must be 1.
+	Version uint32 `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
+	// Up to 64 named input contexts (unique names of 1..63 bytes, each with
+	// 1..64 grants).
 	Contexts []*CplaneInputContext `protobuf:"bytes,2,rep,name=contexts,proto3" json:"contexts,omitempty"`
-	MaxPaths uint32                `protobuf:"varint,3,opt,name=max_paths,json=maxPaths,proto3" json:"max_paths,omitempty"`
+	// Maximum concurrent paths the host holds in the plugin's input view; 0
+	// means 4096, at most 65536. Exceeding it fails the input strictly,
+	// removing the plugin's outputs until a replay completes.
+	MaxPaths uint32 `protobuf:"varint,3,opt,name=max_paths,json=maxPaths,proto3" json:"max_paths,omitempty"`
 	// Opt-in grouping of contiguous snapshot replay route events and already
 	// queued live BGP route events, without waiting. 0 or 1 preserves one
 	// delivery per call; 2..16 caps events per call. START_OF_REPLAY,
@@ -2692,11 +2703,11 @@ type CplaneInputContext struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	Name   string              `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Grants []*CplaneInputGrant `protobuf:"bytes,2,rep,name=grants,proto3" json:"grants,omitempty"`
+	Name   string              `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`     // Unique within the policy, 1..63 bytes
+	Grants []*CplaneInputGrant `protobuf:"bytes,2,rep,name=grants,proto3" json:"grants,omitempty"` // 1..64 grants
 	// Empty explicitly selects the global MUP instance when delegation is granted.
 	MupVrf       string `protobuf:"bytes,3,opt,name=mup_vrf,json=mupVrf,proto3" json:"mup_vrf,omitempty"`
-	BridgeDomain uint32 `protobuf:"varint,4,opt,name=bridge_domain,json=bridgeDomain,proto3" json:"bridge_domain,omitempty"`
+	BridgeDomain uint32 `protobuf:"varint,4,opt,name=bridge_domain,json=bridgeDomain,proto3" json:"bridge_domain,omitempty"` // 1..65535 when delegate_evpn is true
 	// Session route types (3=ST1, 4=ST2) delegated from the built-in applier.
 	DelegateMupTypes []uint32 `protobuf:"varint,5,rep,packed,name=delegate_mup_types,json=delegateMupTypes,proto3" json:"delegate_mup_types,omitempty"`
 	DelegateEvpn     bool     `protobuf:"varint,6,opt,name=delegate_evpn,json=delegateEvpn,proto3" json:"delegate_evpn,omitempty"`
@@ -2798,12 +2809,23 @@ type CplaneInputGrant struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	// Families must be among the ones the plugin subscribes to.
+	// 1..8 families, each among the ones the plugin subscribes to.
 	// "ipv4_unicast" is refused, as in CplanePluginRegisterRequest.families.
-	Families     []string `protobuf:"bytes,1,rep,name=families,proto3" json:"families,omitempty"`
+	Families []string `protobuf:"bytes,1,rep,name=families,proto3" json:"families,omitempty"`
+	// Up to 128 route targets; required for RT-based families (vpnv4, vpnv6,
+	// evpn, mup_ipv4, mup_ipv6, and RD-bearing opaque families) and forbidden
+	// on others.
 	RouteTargets []string `protobuf:"bytes,2,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`
-	Prefixes     []string `protobuf:"bytes,3,rep,name=prefixes,proto3" json:"prefixes,omitempty"`
-	Peers        []string `protobuf:"bytes,4,rep,name=peers,proto3" json:"peers,omitempty"`
+	// Up to 128 IPv4/IPv6 CIDR prefixes; required for ipv6_unicast and
+	// sr_policy_ipv6, forbidden on non-RD opaque families. A prefix must
+	// cover the route prefix. An SR Policy endpoint counts as a /128, except
+	// that the null endpoint (::) matches only ::/0. MUP DSD addresses and
+	// T2ST endpoints count as host prefixes. Omit prefixes for opaque routes
+	// and EVPN routes other than RT5, which have no prefix to match.
+	Prefixes []string `protobuf:"bytes,3,rep,name=prefixes,proto3" json:"prefixes,omitempty"`
+	// Up to 128 peer addresses or CIDR prefixes; required for non-RT families
+	// (ipv6_unicast, sr_policy_ipv6, and non-RD opaque families).
+	Peers []string `protobuf:"bytes,4,rep,name=peers,proto3" json:"peers,omitempty"`
 }
 
 func (x *CplaneInputGrant) Reset() {

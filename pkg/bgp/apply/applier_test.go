@@ -235,9 +235,9 @@ func (f *fakeHeadend) SetEsiDfPe(esi [bpf.ESILen]byte, dfAddr [bpf.IPv6AddrLen]b
 
 // no-op SR Policy map ops so fakeHeadend satisfies the applier's dataPlane
 // interface; the SR Policy table is unit-tested separately (srpolicy_test).
-func (f *fakeHeadend) UpsertSRPolicy(uint32, []netip.Addr) error { return nil }
-func (f *fakeHeadend) DeleteSRPolicy(uint32) error               { return nil }
-func (f *fakeHeadend) HighestSRPolicyIDInUse() (uint32, error)   { return 0, nil }
+func (f *fakeHeadend) UpsertSRPolicyWithFold(uint32, []netip.Addr, bpf.PolicyFold) error { return nil }
+func (f *fakeHeadend) DeleteSRPolicy(uint32) error                                       { return nil }
+func (f *fakeHeadend) HighestSRPolicyIDInUse() (uint32, error)                           { return 0, nil }
 
 func (f *fakeHeadend) GetHeadendV4Owner(prefix string) (bpf.OwnerTag, bool, error) {
 	o, ok := f.v4owners[prefix]

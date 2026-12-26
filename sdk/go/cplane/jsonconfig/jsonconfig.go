@@ -43,7 +43,9 @@ type Version struct {
 
 // Decode parses data into v, which must point to a struct that declares a
 // "schema_version" field (embed Version for convenience). Errors name the
-// offending key or value and begin with "configuration".
+// offending key or value and begin with "configuration". The key check uses
+// declared field types. It rejects values whose declared pointer types form
+// a cycle. It does not inspect a value already stored in an interface.
 func Decode(data []byte, version int, v any) error {
 	if err := checkKeys(data, reflect.TypeOf(v)); err != nil {
 		return err
@@ -102,6 +104,10 @@ func checkKeys(data []byte, target reflect.Type) error {
 	if err != nil || first != json.Delim('{') {
 		return errors.New("configuration must be a JSON object")
 	}
+	target, err = deref(target)
+	if err != nil {
+		return err
+	}
 	stack := []frame{{object: true, wantKey: true, keys: map[string]bool{}, typ: structType(target)}}
 	for len(stack) > 0 {
 		token, err := tokens.Token()
@@ -140,7 +146,7 @@ func scanKey(stack []frame, token json.Token) ([]frame, error) {
 	top.keys[key] = true
 	top.key, top.value = key, top.elem
 	if top.typ != nil {
-		field, ok := fieldType(top.typ, key)
+		field, ok := fieldType(top.typ, key, false)
 		if !ok {
 			return nil, fmt.Errorf("configuration: unknown key %q", path)
 		}
@@ -167,13 +173,19 @@ func scanValue(stack []frame, token json.Token) ([]frame, error) {
 	switch token {
 	case nil:
 		return nil, errors.New("configuration: null values are not supported")
+	case json.Delim(']'):
+		return valueDone(stack[:len(stack)-1]), nil
+	}
+	valueType, err := deref(valueType)
+	if err != nil {
+		return nil, fmt.Errorf("%w at %q", err, path)
+	}
+	switch token {
 	case json.Delim('{'):
 		return append(stack, frame{object: true, wantKey: true, keys: map[string]bool{},
 			typ: structType(valueType), elem: mapElem(valueType), path: path}), nil
 	case json.Delim('['):
 		return append(stack, frame{typ: elemType(valueType), limit: arrayLen(valueType), path: path}), nil
-	case json.Delim(']'):
-		return valueDone(stack[:len(stack)-1]), nil
 	default:
 		return valueDone(stack), nil
 	}
@@ -192,22 +204,37 @@ var unmarshalerType = reflect.TypeOf((*json.Unmarshaler)(nil)).Elem()
 // deref returns the type encoding/json decodes a value of type t into, or
 // nil when that type decodes itself with UnmarshalJSON: its JSON is then its
 // own to check.
-func deref(t reflect.Type) reflect.Type {
-	if t = derefPointer(t); t != nil && reflect.PointerTo(t).Implements(unmarshalerType) {
-		return nil
+func deref(t reflect.Type) (reflect.Type, error) {
+	if t == nil {
+		return nil, nil
 	}
-	return t
+	t = derefPointer(t)
+	if t == nil {
+		// encoding/json would keep allocating pointers for a non-null value.
+		return nil, errors.New("configuration: pointer cycle in target type")
+	}
+	if reflect.PointerTo(t).Implements(unmarshalerType) {
+		return nil, nil
+	}
+	return t, nil
 }
 
+// A named pointer can point back to itself, even through other pointers.
+// Stop at the first repeated type. A recursive struct ends this walk normally.
 func derefPointer(t reflect.Type) reflect.Type {
+	seen := make(map[reflect.Type]bool)
 	for t != nil && t.Kind() == reflect.Pointer {
+		if seen[t] {
+			return nil
+		}
+		seen[t] = true
 		t = t.Elem()
 	}
 	return t
 }
 
 func structType(t reflect.Type) reflect.Type {
-	if t = deref(t); t != nil && t.Kind() == reflect.Struct {
+	if t != nil && t.Kind() == reflect.Struct {
 		return t
 	}
 	return nil
@@ -217,59 +244,83 @@ func structType(t reflect.Type) reflect.Type {
 // fields from. Its UnmarshalJSON, if any, does not matter here: had the outer
 // struct gained it, the outer struct would decode itself and not be checked.
 func embeddedStruct(t reflect.Type) reflect.Type {
-	if t = derefPointer(t); t != nil && t.Kind() == reflect.Struct {
-		return t
-	}
-	return nil
+	return structType(derefPointer(t))
 }
 
 func elemType(t reflect.Type) reflect.Type {
-	if t = deref(t); t != nil && (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) {
+	if t != nil && (t.Kind() == reflect.Slice || t.Kind() == reflect.Array) {
 		return t.Elem()
 	}
 	return nil
 }
 
 func mapElem(t reflect.Type) reflect.Type {
-	if t = deref(t); t != nil && t.Kind() == reflect.Map {
+	if t != nil && t.Kind() == reflect.Map {
 		return t.Elem()
 	}
 	return nil
 }
 
 func arrayLen(t reflect.Type) int {
-	if t = deref(t); t != nil && t.Kind() == reflect.Array {
+	if t != nil && t.Kind() == reflect.Array {
 		return t.Len()
 	}
 	return -1
 }
 
-// fieldType finds the field encoding/json would decode key into, requiring
-// the json name to match exactly. Embedded structs contribute their fields.
-func fieldType(t reflect.Type, key string) (reflect.Type, bool) {
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		tag := f.Tag.Get("json")
-		name, _, _ := strings.Cut(tag, ",")
-		if name == "-" && tag == "-" {
-			continue
+// jsonField returns the field's JSON name or the embedded struct whose
+// fields it promotes. An ignored field has neither.
+func jsonField(f reflect.StructField) (name string, tagged bool, embedded reflect.Type) {
+	tag := f.Tag.Get("json")
+	if tag == "-" {
+		return "", false, nil
+	}
+	name, _, _ = strings.Cut(tag, ",")
+	if f.Anonymous && name == "" {
+		if inner := embeddedStruct(f.Type); inner != nil {
+			return "", false, inner
 		}
-		if f.Anonymous && name == "" {
-			if embedded := embeddedStruct(f.Type); embedded != nil {
-				if field, ok := fieldType(embedded, key); ok {
-					return field, true
+	}
+	if !f.IsExported() {
+		return "", false, nil
+	}
+	if name == "" {
+		return f.Name, false, nil
+	}
+	return name, true, nil
+}
+
+// Search embedded structs breadth first so shallower fields win. Visit a
+// type once per key, even when a struct embeds a pointer to itself. At the
+// same depth a tagged name takes precedence over an untagged field name.
+func fieldType(t reflect.Type, key string, fold bool) (reflect.Type, bool) {
+	queue := []reflect.Type{t}
+	seen := map[reflect.Type]bool{t: true}
+	for len(queue) > 0 {
+		level := queue
+		queue = nil
+		var match reflect.Type
+		for _, parent := range level {
+			for i := range parent.NumField() {
+				f := parent.Field(i)
+				name, tagged, inner := jsonField(f)
+				if inner != nil && !seen[inner] {
+					seen[inner] = true
+					queue = append(queue, inner)
 				}
-				continue
+				if name == "" {
+					continue
+				}
+				if tagged && name == key {
+					return f.Type, true
+				}
+				if match == nil && (name == key || (fold && strings.EqualFold(name, key))) {
+					match = f.Type
+				}
 			}
 		}
-		if !f.IsExported() {
-			continue
-		}
-		if name == "" {
-			name = f.Name
-		}
-		if name == key {
-			return f.Type, true
+		if match != nil {
+			return match, true
 		}
 	}
 	return nil, false

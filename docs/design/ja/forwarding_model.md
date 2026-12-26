@@ -18,13 +18,19 @@ control plane (Go、in-memory) は何を install するかを決め、data plane
 flowchart TD
     PKT["受信パケット (XDP)"]
     FD["ingress front door<br/>ingress_vrf_map {ifindex, vlan} → vrf_id<br/>(tailcall_ctx.vrf_id に保持)"]
-    Q{"外側ヘッダで分類"}
+    SR["service-return front door<br/>service_ingress_map {ifindex, vlan}"]
+    L2["L2 回線の lookup<br/>headend_l2_map {ifindex, vlan}"]
+    Q{"L3 ヘッダで分類"}
     PKT --> FD
-    FD --> Q
-    Q -->|"IPv6 DA = local SID<br/>(vrf_id 0 の入口のみ)"| SIDT["sid_function_map (LPM)<br/>SID prefix → behavior + aux_index"]
-    Q -->|"encap 対象の IP"| HE["headend_v4/v6_map (LPM)<br/>{入口の vrf_id, prefix} → H.Encaps エントリ / gate"]
-    Q -->|"L2 frame"| L2["headend_l2_map / fdb_map"]
+    FD --> SR
+    SR -->|"miss"| L2
+    L2 -->|"BD / P2P"| L2F["fdb_map {bd, MAC} / bd_peer_map / encap"]
+    L2 -->|"IRB gateway MAC<br/>(symmetric と asymmetric の切り替え: vrf_id = IRB VRF)"| Q
+    L2 -->|"回線なし"| Q
+    Q -->|"IPv6、vrf_id 0、非 IRB"| SIDT["sid_function_map (LPM)<br/>SID prefix → behavior + aux_index / held"]
+    Q -->|"IPv4、または SID に該当しない IPv6"| HE["headend_v4/v6_map (LPM)<br/>{vrf_id, prefix} → H.Encaps エントリ / gate"]
 
+    SIDT -->|"保持中の SID"| HDROP["XDP_DROP"]
     SIDT --> AUX["sid_aux_map (aux_index)<br/>behavior ごとのパラメータ"]
     AUX --> BHV{"behavior"}
     BHV -->|"End.DT4/6/46"| KVRF["kernel VRF (vrf_ifindex)<br/>per-VRF FIB lookup"]
@@ -36,25 +42,85 @@ flowchart TD
     HEK -->|"MUP gate"| FTE["mup_uplink_v4/v6_map<br/>{vrf_id, endpoint, TEID} → direct SID"]
 ```
 
-パケットはまず ingress front door を通ります。`ingress_vrf_map` を {ifindex, vlan} で引いて vrf_id を決め、`tailcall_ctx.vrf_id` に載せて以降のハンドラへ運びます。front door が無効なら全パケットが global VRF (vrf_id 0、underlay) になります。default-deny を有効にすると、どの VRF にも分類されない access circuit を drop できます。
+パケットはまず ingress front door を通ります。`ingress_vrf_map` を `{ifindex, vlan}` で引いて `vrf_id` を決め、`tailcall_ctx.vrf_id` に載せて以降の段階へ渡します。front door が無効なら全パケットが global VRF (`vrf_id` 0、underlay) になります。default-deny (`vrfs.default_deny: true`) の下では、未分類の AC は `vrfs.deny_action` に従い、既定では drop (`VRF_DENY_DROP`)、`deny_action` が `pass` なら kernel へ渡します (`XDP_PASS`)。default-deny が無効なら、未分類の AC は `vrf_id` 0 になります。ただし untagged の AC が tenant VRF に属する port に AC の無い VLAN tag が届いた場合だけは、設定済みの service-return か L2 の回線に一致しなければ drop します (`VLAN_UNMAPPED_DROP`、[vrf.md](vrf.md#ingress-facet))。
 
-`sid_function_map` を引くのは vrf_id 0 のパケットだけです。tenant VRF の access circuit から来た IPv6 パケットは、宛先がこのノードの local SID でも SID の表を引かずに headend の lookup へ進みます。このゲートが守る範囲と、kernel の VRF table が受け持つ残りは [vrf.md](vrf.md) の「local SID と AC」にあります。local SID 宛のパケットは `sid_function_map` で behavior を引き、`sid_aux_map` に置いた behavior ごとのパラメータで配送先が決まります。decap 系 (End.DT4/DT6/DT46) は aux の vrf_ifindex が指す kernel VRF へ渡し、そこからは kernel の per-VRF FIB が転送します。lookup の結果ごとの扱いは「[decap 後の転送](#decap-後の転送)」にあります。End.DT2/DT2M は bridge domain へ、End や End.X や GTP behavior は global の next hop へ向かいます。uSID の uN と uA も同じ `sid_function_map` に載りますが、これらは /128 でなく locator prefix (/48 と /64) のエントリで、DA を書き換えながら転送します。詳細は [usid.md](usid.md) を参照してください。
+続いて `{ifindex, vlan}` をキーとする回線の lookup が 2 段走ります。まず `try_service_return` が `service_ingress_map` を調べます。service proxy の `IFACE-IN` の復路は L2 と headend の段階より優先しますが、proxy に入るのは回線の payload の種類に一致するフレームだけです。それ以外のフレーム (IPv4 回線の ARP、LLDP など) は kernel へ渡し、L3 回線ではさらに IPv6 の Neighbor Discovery、link-local 宛て、multicast 宛て、IPv4 の 224.0.0.0 以上の宛先も kernel へ渡します ([service_programming.md](service_programming.md))。次に `try_l2_headend` が `headend_l2_map` を調べます。`bd_id` 0 の回線はフレームをそのまま直接 encap し、bridge domain の回線は送信元 MAC を学習し (BD の学習上限まで)、`fdb_map` を引きます。bridge domain のユニキャストフレームが EVPN IRB の anycast gateway MAC 宛てのときは、symmetric IRB が `vrf_id` を IRB の L3 VRF に切り替えて L3 headend の段階へ直接進みます。asymmetric IRB は VRF FIB で解決して出力 SVI から転送しますが、FIB の結果が UNREACHABLE、BLACKHOLE、PROHIBIT のどれかである場合や出力先に SVI の対応が無い場合は、同じく IRB の L3 VRF に切り替えて L3 headend の段階へ進み、一致する RT5 が encap できます。IRB の VRF に blackhole route を置いても、一致する RT5 があればパケットはリモートの PE へ送られます。
+
+`sid_function_map` を引くのは、IRB を経由しない `vrf_id` 0 の IPv6 パケットだけです。tenant VRF の AC から入った IPv6 パケットや symmetric IRB で転送するパケットは、宛先がこのノードの local SID でも SID の表を引かずに headend の lookup へ進みます ([vrf.md](vrf.md#local-sid-と-ac))。`/48` 以上の SID を削除すると `settings.sid_hold_time_sec` のあいだ `sid_function_map` に保持状態の entry が残り (既定の `0` では保持しません)、一致したパケットは behavior も覆う headend も動かさずに drop します (`vinbero sid hold list` / `release`、[troubleshooting.md](troubleshooting.md))。保持中でなければ `sid_function_map` で behavior を引き、`sid_aux_map` のパラメータで配送先が決まります。decap 系 (End.DT4/DT6/DT46) は aux の `vrf_ifindex` が指す kernel VRF へ渡し、kernel の per-VRF FIB が転送します ([decap 後の転送](#decap-後の転送))。End.DT2/DT2M は bridge domain へ、End や End.X や GTP behavior は global の next hop へ向かいます。uSID の `uN`、`uA`、`uT` も同じ `sid_function_map` に `/128` でなく locator prefix の entry として載り、DA を書き換えながら転送します。F3216、F4816、F3232 の順に、`uN` / `uT` は `/48`、`/64`、`/64`、`uA` は `/64`、`/80`、`/96` を使います ([usid.md](usid.md))。
 
 End、End.T、End.AN、End.M.GTP6.D は、segment を進めた後の DA がこのノードの local SID なら、FIB を引かずにその SID の behavior へ tail call します。policy の最初の segment がこのノードの SID のときの End.B6 と、global VRF の IFACE-IN で受けた End.AS、End.AD、End.AM の復路も同じです ([service_programming.md](service_programming.md#このノードの次の-segment))。segment list が `[このノードの End, このノードの End.DT4]` のような場合です。自ノード宛ての DA を FIB で引くと、kernel に渡るか、経路に従ってノードの外へ出てしまい、次の SID の behavior が動かないためです。自ノードの PSP で SRH を取り除き、後ろに別の SRH が無ければ、次の SID には SRH の無いパケットとして渡します。その payload が IPv4、IPv6、Ethernet のいずれでもなく、次の SID が uSID でも REPLACE-C-SID でもなければ、behavior を動かさずに kernel へ渡します。behavior を動かす条件は SRH の無いパケットが外から届いたときと同じですが、外から届いたパケットと違い、headend の表は引きません。uN の shift と REPLACE-CSID の advance も同じように引き直します ([usid.md](usid.md))。End.X は adjacency へ送る behavior なので、次の segment が自ノードの SID でも引き直しません。こうして動かす SID ごとに tail call を 1 回使います。次の SID が撤去のため保持中のときや、引き渡しに失敗したとき (kernel が 1 パケットに許す tail call は 33 回まで、または slot に program が無い) はパケットを捨て、`LOCAL_HANDOFF_DROP` を数えます。uN の shift では `USID_DROP` を数えます。
 
-encap 対象のパケットは `headend_v4/v6_map` を {vrf_id, prefix} で引きます。vrf_id は front door が決めた入口の VRF です。tenant VRF のパケットはその VRF の entry だけに一致し、一致しなくても global VRF の entry を引き直しません。AC の無い入口のパケットは global VRF (vrf_id 0) の entry を引きます。BGP の applier は受信した VPN 経路を import する各 VRF に書き、RPC と plugin は指定した VRF (省略時は global VRF) に書きます ([vrf.md](vrf.md#headend-entry-の-vrf))。そのため同じ prefix でも VRF ごとに別の転送先を持てます。エントリが H.Encaps なら service SID へ encap し、color が付いていれば `sr_policy_map` を policy_id で引いて transport SID を前置します。エントリが MUP の gate なら、front door で決めた vrf_id を使って `mup_uplink_v4/v6_map` を {vrf_id, endpoint, TEID} で引いて direct SID を得ます。同じ N3 endpoint と TEID 空間を複数の VRF が共有しても、vrf_id がキーに入るので衝突しません。encap した外側の IPv6 ヘッダの next hop は main table で引きます。vrf_id 0 のパケットは入口の interface で (ip rule を通して)、tenant VRF のパケットは ip rule を通さずに main table を直接引きます (`BPF_FIB_LOOKUP_TBID` を受け付ける kernel の場合。受け付けない kernel ではすべて入口で引き、VRF の table は閉じません)。next hop の neighbour は vinberod が managed の entry にして解決したまま保ちます。link の flap で kernel が neighbour を消しても作り直し、carrier が戻るとすぐに解決し直します。詳細は [vrf.md](vrf.md) の「encap の外側の経路」と「encap の next hop の neighbour」にあります。ip rule の履歴が FIB lookup のコストに効くことと、`internal.bpf.fib_lookup_global: "auto"` で vrf_id 0 の lookup を同じ答えになる間だけ ip rule を通さずに引く動きは、[vrf.md](vrf.md) の「ip rule と FIB lookup のコスト」にあります。headend に一致しなかったパケットは kernel へ渡し (XDP_PASS)、入口が VRF device に enslave されていれば kernel の VRF table が引きます。Vinbero が管理する VRF の table は unreachable default で終わるので、table に無い宛先は main table へは進みません。
+L3 headend の段階に進んだパケットは、front door が決めた `vrf_id` (symmetric IRB と、asymmetric IRB から切り替わった場合の IRB の L3 VRF) を使って `headend_v4/v6_map` を `{vrf_id, prefix}` で引きます。tenant VRF のパケットはその VRF の entry だけに一致し、一致しなくても global VRF を引き直しません。AC の無い入口のパケットは global VRF (`vrf_id` 0) を引きます。BGP applier は取り込んだ VPN 経路を各 import 先 VRF に書き、RPC と plugin は指定した VRF (省略時は global VRF、[vrf.md](vrf.md#headend-entry-の-vrf)) に書くため、同じ prefix でも VRF ごとに別の転送先を持てます。一致した entry が ECMP group への参照のこともあります。パケットの flow hash が live な path を優先して重み付きで 1 本選び、フォールバックの segments を持たない参照が解決できないときはパケットを drop します (`ECMP_DEAD_DROP`、[ecmp.md](ecmp.md))。
 
-headend は encap するパケットを入口の VRF で route するので、組み込みの L3 encap (H.Encaps、H.Encaps.Red、H.Insert、H.Insert.Red) は、IP のルータがパケットを転送するときや MPLS VPN の PE が label を積む前と同じく、encap の前にパケットの TTL (IPv6 では Hop Limit) を 1 減らします。Linux 自身の seg6 の encap の経路は減らしません。kernel の転送より前の入力の段階で encap し、内側の TTL はそのままにします。そのため顧客のパケットは、PE の入口で 1 hop、出口で 1 hop ([decap 後の転送](#decap-後の転送)) を使い、VPN を通した traceroute には両方の PE が現れます。H.Insert はパケットそのものを減らし、SRH を挿入したパケットを kernel へ渡すときは、kernel がもう一度減らすので元に戻します。TTL か Hop Limit が 1 以下のパケットは encap しません。kernel が TTL を確かめる前に経路を引くのに合わせて、先に入口に対する kernel の table (VRF device に enslave された AC なら VRF の table) を引きます。その table に宛先への next hop のある経路があれば、パケットをそのまま kernel へ渡し、kernel が ICMP Time Exceeded を返すので、traceroute にはこの PE が 1 hop として現れます。local のアドレス宛てのパケットも kernel へ渡し、kernel が受け取ります。table に経路がまったく無いパケットも、lookup では local のアドレスと見分けられないので、同じく渡します。経路が blackhole、unreachable、prohibit (VRF の unreachable default など) のときは、kernel の ICMP unreachable では traceroute がこの PE で終わってしまうので、捨てて `HOP_LIMIT_DROP` に数えます。経路が encap するときも、kernel が TTL を確かめずに入力の段階で encap することがあるので、同じく捨てて数えます。この lookup の費用は、寿命が尽きるパケットだけが払います。VLAN tag の付いたパケットは、この lookup をせずにそのまま kernel へ渡します。kernel はそれを port の VLAN device で受け取りますが、port で引く lookup ではその device の table を指定できないためです。IRB で route したパケットは、これまでどおり同じく捨てて数えます。減らすのはこれらの組み込みの program なので、plugin の slot に登録したときや、plugin がパケットをそれに渡したときにも減らします。GTP-U の変換 (H.M.GTP4.D、H.M.GTP6.D) は減らさず、plugin の headend は自分で減らした分だけ減ります。
+一致した entry が H.Encaps なら service SID へ encap します。color が付いていれば、H.Encaps と H.Encaps.Red は `sr_policy_map` を `policy_id` で引き、有効な policy が見つかり、合計が 10 segment 以内に収まるときだけ transport SID を前置します。それ以外は entry 自身の segment list を使います。MUP の gate なら `mup_uplink_v4/v6_map` を `{vrf_id, endpoint, TEID}` で引いて direct SID を得るため、複数の VRF が同じ N3 endpoint と TEID 空間を使っても衝突しません。headend に一致しなかったパケットは kernel へ渡し (`XDP_PASS`)、入口が VRF device に enslave されていれば kernel の VRF table が引きます。Vinbero が管理する VRF の table は unreachable default で終わるので、table に無い宛先は main table へ進みません。ただし TBID が無効なとき、VRF が除外を選んだとき、起動時に L2 回線のために table を開いたときは、その default が無いため main table へ進むことがあります。
 
-headend の表を引く前に、このノードの kernel が受け取るべきパケットを kernel へ渡します (XDP_PASS)。IPv6 では、宛先が multicast (ff00::/8) か link-local (fe80::/10) のパケットと、Neighbor Discovery のメッセージ (ICMPv6 の type 133 から 137) を宛先によらず渡します。ICMPv6 のヘッダの前に Hop-by-Hop か Destination Options のヘッダが 2 つまである Neighbor Discovery のメッセージも渡します。IPv4 では、宛先が multicast (224.0.0.0/4) か limited broadcast (255.255.255.255) のパケットです。これらは headend の経路で運ぶ対象ではありません。link-local と Neighbor Discovery はリンクの中で扱うパケットです。multicast は global scope のものも含めて headend では運ばず、kernel に multicast routing があればそちらに任せます。そのため VRF に `::/0` や `0.0.0.0/0` の entry があっても、CE の Neighbor Solicitation や multicast で送る OSPF の hello は remote PE へ encap されません。service proxy の戻りの L3 circuit も、IPv6 では同じ判定を使います ([service_programming.md](service_programming.md))。このノード自身の unicast アドレス宛てと、IPv4 の subnet の directed broadcast 宛ては見分けません。それらを覆う headend entry があれば、ほかの unicast と同じくその entry の処理に入ります。
+entry の mode が外側ヘッダを次のように決めます。
+
+| 外側ヘッダ | 決め方 |
+|---|---|
+| 送信元アドレス | entry の `src_addr` (H.Encaps、H.Encaps.Red)、パケット自身の送信元 (H.Insert、H.Insert.Red)、session の送信元 (F-TEID の headend mode) |
+| 宛先と segment list | entry の `segments` (F-TEID の gate は session のもの)。H.Insert と H.Insert.Red は IPv6 ヘッダの直後に新しい SRH を挿入します。color が付いていれば、有効な policy が見つかり segment 数の上限に収まるときだけ `sr_policy_map` の transport list を前置 |
+| next hop | 外側宛先を main table に対して引く FIB lookup (下の表) |
+
+通常の GTP mode (H.M.GTP4.D、H.M.GTP6.D) は entry の送信元と segment を使います。F-TEID の gate は自身の送信元、segment、offset を使いません (API は `Headendv4` で `0`〜`15`、`Headendv6` で `0`〜`11` を受け付けます)。送信元と segment は `{vrf_id, endpoint, TEID}` で引く session の entry が供給し、その session が `MUP_ARGS_OFFSET_NONE` なら引数を書き込みません。
+
+外側の IPv6 ヘッダの next hop は、パケットの VRF と kernel の対応に応じて次のように main table を引きます ([vrf.md](vrf.md#encap-の外側の経路)、[vrf.md](vrf.md#ip-rule-と-fib-lookup-のコスト))。
+
+| パケットの VRF と kernel の対応 | 外側 FIB lookup の引き方 |
+|---|---|
+| `vrf_id` 0 (global VRF) | 入口の interface で引く (`ip rule` 経由、`internal.bpf.fib_lookup_global: "auto"` で同じ答えになる間は直接) |
+| tenant VRF (`BPF_FIB_LOOKUP_TBID` 対応 kernel) | `ip rule` を経由せず main table を直接引く |
+| tenant VRF (`BPF_FIB_LOOKUP_TBID` 非対応、または `fib_lookup_tbid: "off"`) | 入口の interface で `ip rule` を通して引き、main 以外の table を選ぶことがある |
+
+vinberod は、見つけられる encap の next hop を解決した状態に保とうとします。neighbour を managed の entry として保持し、link の flap で消えても作り直して carrier が戻ると解決し直します ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))。PERMANENT と NOARP の neighbour は変更しません。nexthop object の後ろにある next hop は読めないことがあり、その場合は見つけられないことがあります。
+
+headend は encap するパケットを入口の VRF で route するので、組み込みの L3 encap (H.Encaps、H.Encaps.Red、H.Insert、H.Insert.Red) は、IP のルータがパケットを転送するときや MPLS VPN の PE が label を積む前と同じく、encap の前にパケットの TTL (IPv6 では Hop Limit) を 1 減らします。Linux 自身の seg6 の encap の経路は減らしません。kernel の転送より前の入力の段階で encap し、内側の TTL はそのままにします。そのため顧客のパケットは、PE の入口で 1 hop、出口で 1 hop ([decap 後の転送](#decap-後の転送)) を使い、VPN を通した traceroute には両方の PE が現れます。H.Insert はパケットそのものを減らし、SRH を挿入したパケットを kernel へ渡すときは、kernel がもう一度減らすので元に戻します。TTL か Hop Limit が 1 以下のパケットは encap しません。kernel が TTL を確かめる前に経路を引くのに合わせて、先に入口に対する kernel の table (VRF device に enslave された AC なら VRF の table) を引きます。その table に宛先への next hop のある経路があれば、パケットをそのまま kernel へ渡し、kernel が ICMP Time Exceeded を返すので、traceroute にはこの PE が 1 hop として現れます。local のアドレス宛てのパケットも kernel へ渡し、kernel が受け取ります。table に経路がまったく無いパケットも、lookup では local のアドレスと見分けられないので、同じく渡します。経路が blackhole、unreachable、prohibit (VRF の unreachable default など) のときは、kernel の ICMP unreachable では traceroute がこの PE で終わってしまうので、捨てて `HOP_LIMIT_DROP` に数えます。経路が encap するときも、kernel が TTL を確かめずに入力の段階で encap することがあるので、同じく捨てて数えます。この lookup の費用は、寿命が尽きるパケットだけが払います。VLAN tag の付いたパケットは、この lookup をせずにそのまま kernel へ渡します。kernel はそれを port の VLAN device で受け取りますが、port で引く lookup ではその device の table を指定できないためです。このパケットは `HOP_LIMIT_KERNEL` に数えます。VLAN device の無い `{port, vlan}` の AC では、kernel はそれを他の host あてのフレームとして ICMP Time Exceeded も返さずに捨て、port の `rx_otherhost_dropped` にしか数えないからです。IRB での転送時に TTL または Hop Limit が尽きた場合は、XDP がパケットを破棄して `HOP_LIMIT_DROP` に数えます。減らすのはこれらの組み込みの program なので、plugin の slot に登録したときや、plugin がパケットをそれに渡したときにも減らします。GTP-U の変換 (H.M.GTP4.D、H.M.GTP6.D) は減らさず、plugin の headend は自分で減らした分だけ減ります。
+
+headend の表を引く前に、リンク内で扱うパケットや multicast・limited broadcast のようにこのノードの kernel が受け取るべきパケットは kernel へ渡します (`XDP_PASS`)。そのため VRF に `::/0` や `0.0.0.0/0` の entry があっても、CE の Neighbor Solicitation や multicast の OSPF hello は対向 PE へ encap されません。global scope を含む multicast は kernel の multicast routing に委ねます。
+
+| family | headend の lookup 前に kernel へ渡すパケット |
+|---|---|
+| IPv6 (service proxy の L3 復路回線でも同じ判定を使用、[service_programming.md](service_programming.md)) | 宛先が multicast (`ff00::/8`) または link-local (`fe80::/10`) のパケット、および宛先を問わず Neighbor Discovery メッセージ (ICMPv6 type 133〜137、ICMPv6 ヘッダの前に Hop-by-Hop または Destination Options ヘッダが 2 つまであるものを含む) |
+| IPv4 | 宛先が multicast (`224.0.0.0/4`) または limited broadcast (`255.255.255.255`) のパケット |
+
+一致した headend entry に `HEADEND_FLAG_COVERS_LOCAL` が立っていれば、XDP は `local_prefix_v4_map` か `local_prefix_v6_map` を引きます。
+照合するのは VRF に直結する subnet、ノード自身のアドレス、directed broadcast です。
+長い prefix を優先するため、operator が設定した default route より直結する subnet が優先され、その中に remote host の host route があればそちらを使います。
+同じ長さなら、operator や plugin の entry と MUP の gate、[local prefix](vrf.md#connected-prefix-と自分のアドレス)、BGP で取り込んだ経路の順です。
+local prefix が優先されると、XDP はパケットをそのまま kernel に渡します。
+CE への static route など、ほかの kernel の経路については従来どおり headend を先に引きます。
+
+### local prefix の検索にかかる時間
+
+local prefix を含まない経路では、flag が立っていなければ検索を省けます。
+default route は、その VRF でアドレスファミリが同じ local prefix をすべて含みます。
+表は、直結する 2 つの subnet の間にある経路と default route について、H.Encaps のパケット 1 個を処理する時間を ns で示したものです。
+それぞれ、local prefix の map を導入する前の `f81c074c7` と、flag で検索の要否を判定する場合を比べました。
+
+`BenchmarkXDPHeadendLocalPrefixes` では、global VRF で local prefix に一致しない宛先のパケットを `vinbero_main` に渡します。
+local prefix の半数は偶数番の IPv4 `/24` または IPv6 `/64` の subnet で、残り半数はその中の host アドレスです。
+宛先 (`10.0.1.1` または `2001:db8:0:1::1`) は最初の隙間にあるため、検索すると trie を深くたどってから不一致と分かります。
+AMD EPYC 7282 で 1 パケットずつ `BPF_PROG_TEST_RUN` を 10 万回呼び、kernel が返す実行時間の平均を求めました。
+両者を交互に 5 回ずつ測り、中央値を載せています。
+
+| 種別 | local prefix 数 | 含まない経路 (導入前) | 同 (flag あり) | default route (導入前) | 同 (flag あり) |
+|---|---:|---:|---:|---:|---:|
+| IPv4 | 0 | 340.4 | 334.3 | 340.4 | 334.4 |
+| IPv4 | 10 | 340.9 | 333.1 | 336.9 | 351.1 |
+| IPv4 | 1,000 | 338.1 | 336.4 | 342.3 | 396.9 |
+| IPv4 | 10,000 | 338.2 | 339.0 | 337.8 | 431.1 |
+| IPv6 | 0 | 380.1 | 374.3 | 379.8 | 371.8 |
+| IPv6 | 10 | 381.3 | 371.7 | 375.8 | 398.5 |
+| IPv6 | 1,000 | 387.0 | 375.8 | 375.9 | 449.0 |
+| IPv6 | 10,000 | 378.7 | 375.2 | 376.3 | 489.6 |
 
 ## スコープ軸
 
 転送テーブルは次の軸で分かれます。どの軸に属するかで、テーブルのキーに何が入るかと、誰が tenant を分けるかが決まります。
 
-- global: ノード全体で 1 つ。tenant の次元を持ちません。`sid_function_map`、`sr_policy_map` がこれです。local SID 空間はノード共通です。local SID は vrf_id 0 の入口から来たパケットだけが使えます。
+- global: ノード全体で 1 つ。tenant の次元を持ちません。`sid_function_map`、`sr_policy_map` がこれです。local SID 空間はノード共通です。local SID は `vrf_id` 0 の入口から入り IRB を経由しないパケットだけが使えます。
 - VRF (vrf_id): routing/forwarding instance の identity です。control plane では `pkg/vrf` の一級オブジェクトが name と数値 vrf_id (0 = global/underlay) と ingress membership ({interface, VLAN}) を持ちます。data plane では front door が ingress access circuit を vrf_id に分類し、headend の lookup (`headend_v4/v6_map`) と MUP F-TEID lookup (`mup_uplink_v4/v6_map`) がその vrf_id をキーに含めるので、同じ宛先 prefix や同じ N3 endpoint と TEID 空間を複数の VRF が使っても衝突しません。BGP の RT policy (`vrfbgp`)、MUP、EVPN は name で VRF に紐付く facet です。オブジェクト全体の設計は [vrf.md](vrf.md) を参照してください。
-- kernel VRF: VRF の L3 facet です。End.DT4/DT6/DT46 が aux の vrf_ifindex で kernel VRF へ渡し、per-VRF の L3 FIB は kernel が持ちます。eBPF 側はどの VRF へ渡すかだけを決めます。この kernel device は VRF object の facet として `vrf.Manager` が lifecycle を持ち、1 つの VRF が vrf_id と table_id と ifindex を併せ持ちます。作成と削除は `vinbero vrf create` / `vinbero vrf delete` または config の `vrfs.entries[].table_id` で、netlink 操作と JSON state への永続化は `pkg/netresource` が機構レイヤとして担います。削除は ingress AC、vrf-bgp binding、bridge facet、その vrf_id の headend entry、SID 参照のいずれかが残っている間は拒否します ([vrf.md](vrf.md#削除))。config から entry を消しても device は消えません (config は加算的で、削除は明示的な `vinbero vrf delete` です)。data plane の lookup キーは ifindex です (kernel の要求)。Vinbero が作るか adopt した device の table には unreachable default を足すので、per-VRF の lookup は table に無い宛先で main table へ進みません。End.DT4/DT6/DT46 が decap したパケットも、VRF table に無い宛先なら drop します。
+- kernel VRF: VRF の L3 facet です。End.DT4/DT6/DT46 が aux の vrf_ifindex で kernel VRF へ渡し、per-VRF の L3 FIB は kernel が持ちます。eBPF 側はどの VRF へ渡すかだけを決めます。この kernel device は VRF object の facet として `vrf.Manager` が lifecycle を持ち、1 つの VRF が vrf_id と table_id と ifindex を併せ持ちます。作成と削除は `vinbero vrf create` / `vinbero vrf delete` または config の `vrfs.entries[].table_id` で、netlink 操作と JSON state への永続化は `pkg/netresource` が機構レイヤとして担います。削除は ingress AC、vrf-bgp binding、bridge facet、この VRF に付いた IRB facet またはこの L3 VRF を参照する IRB facet、その `vrf_id` の headend entry (headend の値が無い RPC / plugin の所有者記録も含む)、SID 参照、plugin の decap-VRF grant のいずれかが残っている間は拒否します ([vrf.md](vrf.md#削除))。config から entry を消しても device は消えません (config は加算的で、削除は明示的な `vinbero vrf delete` です)。data plane の lookup キーは ifindex です (kernel の要求)。Vinbero が作るか adopt した device の table には unreachable default を足します。ただし TBID が無効なとき、VRF が除外を選んだとき、起動時に L2 回線のために table を開いたときは足しません。default があるときは、per-VRF の lookup は table に無い宛先で main table へ進みません。End.DT4/DT6/DT46 が decap したパケットも、VRF table に無い宛先なら drop します。
 - bridge domain (bd): L2 の tenant です。`fdb_map` を {bd, MAC} で引き、BUM は bd 単位で flood します。
 
 ## decap 後の転送
@@ -175,7 +241,7 @@ vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifinde
 どのスコープ軸にも、設定不要の default fallback と、明示的に tenant を切る explicit 形があります。default は設定が無いときの挙動で、instance 化や VRF 化をする前と同じ動きになります。
 
 - kernel routing: main table が default、named VRF が explicit です。
-- VRF 分類: global VRF (vrf_id 0) が default、`vinbero vrf ac-add` で access circuit を宣言した named VRF が explicit です。どの VRF にも分類されない access circuit は vrf_id 0 に落ち、default-deny を有効にすると drop します。default-deny 下で underlay や control 用の interface を通したいときは、予約名 `global` の VRF に AC を足して明示的に vrf_id 0 へ分類します。`global` は予約名で、tenant VRF には使えず id も常に 0 です。
+- VRF 分類: global VRF (`vrf_id` 0) が default、`vinbero vrf ac-add` で access circuit を宣言した named VRF が explicit です。default-deny が無効のとき、どの VRF にも分類されない access circuit は `vrf_id` 0 になります (ただし untagged の AC が tenant VRF に属する port に届いた AC の無い VLAN tag は、設定済みの回線に一致しなければ drop します)。default-deny の下では、未分類の AC は `vrfs.deny_action` に従います (既定は drop、`deny_action` が `pass` なら kernel へ渡します)。default-deny 下で underlay や control 用の interface を通したいときは、予約名 `global` の VRF に AC を足して明示的に `vrf_id` 0 へ分類します。`global` は予約名で、tenant VRF には使えず id も常に 0 です。
 - SR Policy steering: color 0 が default で service SID へ直行し、color が付くと SR Policy へ steering します。
 - RT import: binding が無い family は default の挙動 (L3VPN と MUP は default-allow、EVPN は bd が要るので drop)、binding を宣言すると explicit に import を絞ります。L3VPN と MUP では binding の変更で import が変わると受信済みの経路を評価し直すので、default-allow で global VRF に入った経路も最初の binding で import する VRF へ移ります。
 
@@ -187,17 +253,17 @@ vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifinde
 
 | テーブル | キー | 値 | スコープ | owner | writer |
 |------|------|------|------|------|------|
-| sid_function_map | IPv6 SID prefix (LPM) | behavior + aux_index | global | eBPF | SidFunctionService |
-| sid_aux_map | aux_index | behavior パラメータ (vrf_ifindex / bd / GTP args ほか) | global | eBPF | SidFunctionService |
-| headend_v4/v6_map | {vrf_id, IP prefix} (LPM、vrf_id は完全一致) | H.Encaps エントリ / gate / policy_id / group_id | VRF | eBPF | Headend*Service / BGP applier / plugin |
-| ecmp_group_map / ecmp_path_map | group_id / {group_id, path_index} | weight 付き path 集合 (headend_entry) | global | eBPF | control plane (ECMP group) |
+| sid_function_map | IPv6 SID prefix (LPM) | behavior + aux_index | global | eBPF | SidFunctionService / BGP exporter (service SID) / control-plane plugin |
+| sid_aux_map | aux_index | behavior パラメータ (vrf_ifindex / bd / GTP args ほか) | global | eBPF | SidFunctionService / PluginAuxService / BGP exporter / control-plane plugin |
+| headend_v4/v6_map | {vrf_id, IP prefix} (LPM、vrf_id は完全一致) | H.Encaps エントリ / gate / policy_id / group_id | VRF | eBPF | Headend*Service / BGP applier / control-plane plugin |
+| ecmp_group_map / ecmp_path_map | group_id / {group_id, path_index} | weight 付き path 集合 (headend_entry) | global | eBPF | BGP applier (ECMP group) |
 | ecmp_live_map | group_id | liveness bitmap | global | eBPF | prober |
 | sr_policy_map | policy_id | transport SID list | global | eBPF | SrPolicyService / BGP applier |
 | ingress_vrf_map | {ifindex, vlan} | vrf_id | VRF (vrf_id) | eBPF | VrfService / config (`vrf.Manager`) |
-| mup_uplink_v4/v6_map | {vrf_id, endpoint, TEID prefix} (LPM) | direct SID | VRF (vrf_id) | eBPF | BGP applier (MUP T2ST) |
+| mup_uplink_v4/v6_map | {vrf_id, endpoint, TEID prefix} (LPM) | direct SID | VRF (vrf_id) | eBPF | BGP applier (MUP T2ST。v4 と v6) / control-plane plugin (v4 のみ) |
 | headend_l2_map | {ifindex, vlan} | H.Encaps.L2 エントリ (bd、direct encap の segment) | port | eBPF | HeadendL2Service (state ファイルに保存し、再起動時に戻す) |
-| fdb_map | {bd, MAC} | bd_peer | bridge domain | eBPF | FdbService / BGP applier (EVPN RT2) |
-| bd_peer_map ほか | bd / peer | End.DT2U/DT2M peer、flood、DF | bridge domain | eBPF | BdPeerService / BGP applier (EVPN) |
+| fdb_map | {bd, MAC} | `fdb_entry` (is_remote 0: ローカルの oif、1: peer_index) | bridge domain | eBPF | FdbService / BGP applier (EVPN RT2) / FDBWatcher (bridge FDB) / XDP 学習 / control-plane plugin |
+| bd_peer_map ほか | bd / peer | End.DT2U/DT2M peer、flood、DF | bridge domain | eBPF | BdPeerService / BGP applier (EVPN) / control-plane plugin |
 | kernel VRF FIB | inner dst | next hop | kernel VRF | kernel | kernel (decap 後) + `pkg/fib` (BGP IPv6 unicast) |
 
 control plane 側の in-memory テーブルが上の data plane を populate します。VRF の identity (name、vrf_id、ingress membership、global default-deny policy) は `vrf.Manager` が持ち、`ingress_vrf_map` の唯一の writer です。VRF↔RT の binding は `vrfbgp.Manager` (family ごとの RT policy と RD、MUP の source prefix を保持し、VRF object を Ensure する facet。EVPN の bridge domain は VRF の bridge facet から導出)、SR Policy は {color, endpoint} を鍵にした table、locator プールは `locator.Manager`、MUP の segment discovery とセッションは applier 内のテーブルが持ちます。

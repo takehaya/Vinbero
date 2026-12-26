@@ -6,6 +6,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -492,5 +493,39 @@ func TestProber_LoopbackE2E(t *testing.T) {
 			return
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestProbeRoundFollowsSharedTransport(t *testing.T) {
+	p, wire, live := testProber(t)
+	tg := target(0, "fd00::2")
+	tg.Policy = &Policy{}
+	p.Register(7, []Target{tg})
+	now := time.Now()
+	tick := func() { now = now.Add(time.Second); p.tick(now) }
+	for range 4 {
+		tick()
+	}
+	if live.bitmaps[7] != 0 {
+		t.Fatal("expected down before switch")
+	}
+	old := wire.sent[3]
+	tr := []netip.Addr{netip.MustParseAddr("fc00:0:1:2::")}
+	tg.Policy.Publish(tr)
+	tick()
+	if got := wire.sent[4].target; got.Dst != tg.Dst || !slices.Equal(got.Segments, tr) || live.bitmaps[7] != 1 {
+		t.Fatalf("new journey = %+v, bitmap %d", got, live.bitmaps[7])
+	}
+	reply(p, old, now)
+	for range 3 {
+		tick()
+	}
+	if live.bitmaps[7] != 0 {
+		t.Fatal("old reply counted for the new transport")
+	}
+	tg.Policy.Publish(nil)
+	tick()
+	if got := wire.sent[8].target; len(got.Segments) != 0 || got.Dst != tg.Dst || live.bitmaps[7] != 1 {
+		t.Fatalf("withdrawal: %+v", got)
 	}
 }

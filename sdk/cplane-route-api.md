@@ -8,7 +8,16 @@ The SDK exposes the pinned GoBGP **packet model**; it does not expose the GoBGP 
 
 Registration opts in with `CplanePluginRegisterRequest.input.version = 1` or `vinbero plugin cplane register --input-policy policy.json`.
 The policy defines named contexts and grants by family, route target, peer, and prefix.
-Route-target families require explicit RT grants; unicast grants require both peer and prefix restrictions.
+VPN, EVPN, MUP and opaque families with an RD require explicit route targets.
+Opaque families without an RD require peers and forbid route targets and prefixes.
+Both `ipv6_unicast` and `sr_policy_ipv6` require peers and prefixes and forbid route targets.
+Plugins cannot subscribe to `ipv4_unicast`.
+
+A grant prefix must contain the whole route prefix. For SR Policy the host uses the endpoint as a /128.
+A color-only policy (endpoint `::`) matches only `::/0`, even if the grant lists `::/128`.
+For MUP the host uses the ISD or T1ST prefix, the DSD address or the T2ST endpoint. The last two count as host prefixes.
+Omit prefixes to receive opaque routes or EVPN routes other than RT5. They have no prefix to match.
+
 Each grant combines its restrictions with AND; multiple grants combine with OR.
 A path may belong to several contexts, but the View stores it once.
 The configure envelope contains only context names and families, each context's MUP output scope, the most paths the host delivers at once, the call timeout of a WASM instance, plus the operator's original payload and codec identifier.
@@ -43,7 +52,8 @@ It keys paths by host-supplied identity, including peer and ADD-PATH ID, indepen
 An attribute replacement removes the old value before decoding the replacement.
 Malformed attributes quarantine that path; missing identity or exceeded budgets invalidate the whole input until a new complete replay, which the host starts itself after a wait.
 A path the host decoded but cannot encode again keeps its identity when the host can derive it from the decoded fields; it is in no context, so a path the plugin was shown gets the key-only withdrawal below; one whose identity cannot be derived either is not delivered and does not invalidate the input, and the host logs it and counts it (`UnnamedRoutes` in the plugin's stats in `Manager.StatsFor`, which the API does not carry).
-The host sends a key-only withdrawal when a path loses its last authorized context, without disclosing its new attributes.
+The host sends a key-only withdrawal when an update takes a path out of its last authorized context, without disclosing its new attributes or NLRI: it carries the family, peer, path ID, `BGPPath.RouteKey` and, for an opaque family, `OpaqueRouteKey`. A BGP withdrawal of a path the plugin still holds carries the same and, for an opaque family, the `OpaqueNLRI` of the withdrawal: the one the peer sent in it (for an update GoBGP treats as a withdrawal, that update's), or, when GoBGP withdraws the path itself, as when the session ends, the one it held.
+Every withdrawal a plugin with an input policy receives has no `BGPPath.NLRI`, so identify it with `Route.BGPKey()` rather than `gobgppath.Decode`, which refuses a path without NLRI.
 `Range` yields packet models borrowed read-only for that callback; `gobgppath.Encode` copies them before serialization.
 The byte budget measures retained encoded data plus accounting overhead, not the Go runtime's exact heap consumption.
 
@@ -108,6 +118,7 @@ Local SID declarations for a context guest should be made after the replay barri
 | BGP advertisement | `advertise`, context family, VRF/locator scope, allocated SID ownership |
 
 One entry that fails these checks makes the host refuse the whole composition, so a controller should leave such entries out rather than submit them.
+The context family is checked only for a composition's advertisements, which name a context. A set sent with `Client.ApplyAdvertise` names none: the host checks it against the registration as it checks every advertisement (the `advertise` capability, a family the host can originate, the opaque families, VRFs and locators of the scope, SID ownership, the claimed behaviors and the granted metadata), not against the families of the input contexts, so a plugin may originate a family it does not receive.
 The capabilities, the headend prefixes and the VRFs are in the grants (`guest.Grants()`).
 The rest of a MUP uplink's scope is in the envelope: `InputContext.MUPOutput` holds the context's delegated MUP route types, `endpoint_prefixes` and `teid_prefixes`, and `MUPOutputScope.Uplink` reports why the host would refuse an uplink.
 `MUPOutput` is nil when the host does not send it: a host older than the field, or an envelope that would pass `max_buffer_bytes` with it, from which the host leaves it out before the call timeout.

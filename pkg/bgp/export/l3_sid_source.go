@@ -17,7 +17,7 @@ type sidSource struct {
 }
 
 func sourceOf(loc locator.Locator) sidSource {
-	return sidSource{prefix: loc.Prefix.Masked(), behavior: loc.Behavior, structure: locatorEVPNStructure(loc)}
+	return sidSource{prefix: loc.Prefix.Masked(), behavior: loc.Behavior, structure: bgp.ServiceSIDStructure(loc)}
 }
 
 // l3SourceOf returns the locator st's SIDs were cut from, for the SID

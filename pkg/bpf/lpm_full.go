@@ -27,6 +27,11 @@ func (m *MapOperations) putLPM(mp *ebpf.Map, key, value any, putBack bool) (lost
 	if lerr != nil || old == nil {
 		return false, err
 	}
+	return m.replaceFullLPM(mp, key, value, old, putBack, err)
+}
+
+// replaceFullLPM also serves a writer that already read the old value.
+func (m *MapOperations) replaceFullLPM(mp *ebpf.Map, key, value, old any, putBack bool, err error) (bool, error) {
 	if existed, derr := deleteMapKeyExisted(mp, key); derr != nil || !existed {
 		return false, err
 	}

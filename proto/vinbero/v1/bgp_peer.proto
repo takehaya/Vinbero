@@ -64,32 +64,56 @@ message BgpPeerAuth {
   uint32 tcp_ao_send_id = 4;
 }
 
+// BgpPeerBfdConfig configures built-in BFD for a peer or peer group. A full
+// configuration ignores the other fields when enabled is false; an update_mask
+// that names a BFD field other than bfd.enabled requires the resulting peer's
+// own BFD to be enabled. On a peer in a peer_group, zero-valued fields inherit
+// from the group's BFD config before applying the defaults below.
 message BgpPeerBfdConfig {
   bool enabled = 1;
-  uint32 min_tx_ms = 2;
-  uint32 min_rx_ms = 3;
-  uint32 multiplier = 4;
-  bool multihop = 5;
+  uint32 min_tx_ms = 2; // Desired minimum TX interval in ms (0..4294967; 0 = group value or 1000 ms)
+  uint32 min_rx_ms = 3; // Required minimum RX interval in ms (0..4294967; 0 = group value or 1000 ms)
+  uint32 multiplier = 4; // Detection multiplier (0..255; 0 = group value or 3)
+  bool multihop = 5; // Multihop BFD (RFC 5883, UDP 4784) instead of single-hop (RFC 5881, UDP 3784; false inherits true from peer_group)
 }
 
 message BgpPeerConfig {
-  string neighbor = 1;
-  uint32 peer_asn = 2;
+  string neighbor = 1; // Unicast IPv4 or IPv6 neighbor address (mutually exclusive with neighbor_interface; one is required)
+  uint32 peer_asn = 2; // Remote AS number; required unless peer_group or neighbor_interface is set (0 inherits from peer_group or learns the remote ASN from OPEN)
   string description = 3;
-  string local_address = 4;
-  uint32 remote_port = 5;
+  string local_address = 4; // Optional local transport IP address
+  uint32 remote_port = 5; // Remote TCP port, 0..65535 (0 = 179)
+  // BGP Hold Time in seconds, 0 or 3..65535. Outside a peer_group, 0 (with
+  // keepalive_sec 0) defaults to 90; in a peer_group, 0 inherits the group's
+  // timer. The session uses the smaller of this and the peer's Hold Time, and
+  // a negotiated Hold Time of 0 disables periodic KEEPALIVEs.
   uint32 hold_time_sec = 6;
+  // KEEPALIVE interval in seconds; must be less than hold_time_sec (and
+  // requires hold_time_sec when non-zero). 0 defaults to hold_time_sec / 3
+  // (30 for the 90 s default), or inherits from peer_group when hold_time_sec
+  // is 0. When the peer offers a shorter Hold Time, KEEPALIVEs run at a third
+  // of that instead.
   uint32 keepalive_sec = 7;
+  // ConnectRetry timer in seconds. Outside a peer_group, 0 defaults to 5; in
+  // a peer_group, 0 inherits the group's timer.
   uint32 connect_retry_sec = 8;
+  // Address families offered for negotiation ("vpnv4", "vpnv6",
+  // "ipv4_unicast", "ipv6_unicast", "sr_policy_ipv6", "evpn", "mup_ipv4",
+  // "mup_ipv6", or a configured opaque family). An empty list uses a nonempty
+  // peer_group list, then the neighbor address's unicast family -- or both
+  // "ipv4_unicast" and "ipv6_unicast" for an unnumbered (neighbor_interface)
+  // peer.
   repeated string families = 9;
-  bool passive = 10;
-  bool add_paths_receive = 11;
-  uint32 ebgp_multihop = 12;
-  bool admin_down = 13;
-  BgpPeerAuth auth = 14;
-  BgpPeerBfdConfig bfd = 15;
-  string neighbor_interface = 16;
-  string peer_group = 17;
+  // Omit any of these three fields to inherit it from the peer group, even
+  // with a member's own families. Explicit false or 0 turns the setting off.
+  optional bool passive = 10; // Accept inbound TCP connections only (do not dial out)
+  optional bool add_paths_receive = 11; // Negotiate ADD-PATH receive (RFC 7911)
+  optional uint32 ebgp_multihop = 12; // eBGP multihop TTL, 0..255 (0 disables multihop)
+  bool admin_down = 13; // Hold the session administratively down
+  BgpPeerAuth auth = 14; // Transport authentication; unset or NONE disables it (or inherits from peer_group)
+  BgpPeerBfdConfig bfd = 15; // Per-peer BFD settings; unset or enabled=false leaves BFD off (or inherits from peer_group)
+  string neighbor_interface = 16; // Linux interface name for unnumbered BGP (mutually exclusive with neighbor). After trimming, 1..15 printable ASCII characters, excluding spaces, / and %.
+  string peer_group = 17; // Optional peer group name to inherit unset settings and policies from
 }
 
 message BgpPeerFamilyCount {
@@ -187,13 +211,13 @@ message PeerUpdateRequest {
   // update_mask, when it has paths, makes the update a change of the stored
   // peer: only the fields it names (paths of BgpPeerConfig such as
   // "description", "families", "auth" or "bfd.min_tx_ms") are taken from
-  // peer, a named field left at its zero value clears it, and every other
+  // peer. Omitting a named optional field restores inheritance. Every other
   // field keeps its stored value, including the ones a peer group fills in.
-  // When the update puts a peer that is in no peer group into one, the
-  // families and timers it does not name and that equal the defaults a peer
-  // outside a group gets (its address's families, hold 90 with keepalive 30,
-  // connect-retry 5) are cleared, so that they come from the group as for a
-  // peer added to it; values that differ from those defaults stay. Otherwise
+  // When a standalone peer joins a group, it inherits the settings that
+  // the mask omits and that match the standalone defaults (its address's
+  // families, hold 90 with keepalive 30, connect-retry 5, ADD-PATH receive
+  // off). To keep ADD-PATH receive off, name add_paths_receive in the mask
+  // and set it to false. Values that differ from those defaults stay. Otherwise
   // naming hold_time_sec leaves keepalive_sec as stored; name both.
   // neighbor and neighbor_interface cannot be named, a bfd setting other
   // than bfd.enabled needs the peer's own BFD on, and an update that names an
@@ -276,31 +300,33 @@ message BfdStatusResponse {
 
 message BgpPeerGroupConfig {
   string name = 1;
-  uint32 peer_asn = 2;
+  uint32 peer_asn = 2; // Remote AS number; 0 lets members supply their own or accept any ASN on dynamic/unnumbered sessions
   string description = 3;
   string local_address = 4;
-  uint32 hold_time_sec = 5;
-  uint32 keepalive_sec = 6;
-  uint32 connect_retry_sec = 7;
-  repeated string families = 8;
-  uint32 ebgp_multihop = 9;
+  uint32 hold_time_sec = 5; // Hold Time in seconds, 0 or 3..65535 (0 with keepalive_sec 0 = 90; 0 with keepalive_sec > 0 stays 0 on the group, while member sessions inheriting 0 default to 90; a member session negotiates the smaller of its Hold Time and the peer's)
+  uint32 keepalive_sec = 6; // KEEPALIVE interval in seconds (< hold_time_sec when hold_time_sec > 0; 0 = hold_time_sec / 3, or 30 when hold_time_sec is 0; a third of a shorter negotiated Hold Time)
+  uint32 connect_retry_sec = 7; // ConnectRetry timer in seconds (0 = 5)
+  repeated string families = 8; // Default address families for members that list none
+  uint32 ebgp_multihop = 9; // eBGP multihop TTL, 0..255 (0 = disabled)
   bool add_paths_receive = 10;
   bool passive = 11;
   BgpPeerAuth auth = 12;
   BgpPeerBfdConfig bfd = 13;
-  repeated string import_policies = 14;
-  repeated string export_policies = 15;
-  string default_import_action = 16;
-  string default_export_action = 17;
-  bool config_owned = 18;
+  repeated string import_policies = 14; // BgpPolicyService policy names evaluated on import
+  repeated string export_policies = 15; // BgpPolicyService policy names evaluated on export
+  string default_import_action = 16; // "accept" | "reject". A per-peer assignment takes precedence; otherwise an empty action with empty import_policies installs no group assignment (the global one applies), and import_policies with no default action accepts unmatched routes
+  string default_export_action = 17; // "accept" | "reject". A per-peer assignment takes precedence; otherwise an empty action with empty export_policies installs no group assignment (the global one applies), and export_policies with no default action accepts unmatched routes
+  bool config_owned = 18; // Output only: declared in config file (PeerGroupPut / PeerGroupDelete refuse it)
 }
 
 message BgpDynamicNeighborConfig {
-  string prefix = 1;
-  string peer_group = 2;
-  uint32 max_dynamic_peers = 3;
+  string prefix = 1; // IPv4 or IPv6 CIDR range admitted dynamically (IPv4-mapped IPv6 refused)
+  string peer_group = 2; // Existing peer group name (TCP-AO auth is not supported on dynamic ranges)
+  uint32 max_dynamic_peers = 3; // Dynamic peer admission limit for this range (0 = 64, max 4096). Excess peers are disconnected from OPENSENT onward; concurrent connections can exceed the limit
+  // Require import_policies or default_import_action="reject" on peer_group
+  // unless allow_open_import is true.
   bool allow_open_import = 4;
-  bool config_owned = 5;
+  bool config_owned = 5; // Output only: declared in config file (DynamicNeighborDelete refuses it)
 }
 
 message PeerGroupPutRequest {

@@ -86,7 +86,7 @@ func TestEVPNLearnedMACsGoBeforeTheIndexIsReused(t *testing.T) {
 	// Every other unicast index of the bridge domain is taken.
 	for i := bpf.UnicastPeerRange.Base; i < bpf.UnicastPeerRange.End(); i++ {
 		if _, ok := dp.bdPeers[bdPeerKey{100, i}]; !ok {
-			dp.bdPeers[bdPeerKey{100, i}] = &bpf.HeadendEntry{FloodExclude: 1, BdId: 100}
+			dp.bdPeers[bdPeerKey{100, i}] = &bpf.HeadendEntry{Flags: bpf.HeadendFlagFloodExclude, BdId: 100}
 			dp.bdPeerOwners[bpf.BdPeerKey{BdId: 100, Index: i}] = bpf.OwnerRPC
 		}
 	}
@@ -118,7 +118,7 @@ func TestEVPNNoFreeIndexWhileLearnedMACsAreOwed(t *testing.T) {
 	// Every other unicast index is taken, so PE3's peer can only take PE2's.
 	for i := bpf.UnicastPeerRange.Base; i < bpf.UnicastPeerRange.End(); i++ {
 		if _, ok := dp.bdPeers[bdPeerKey{100, i}]; !ok {
-			dp.bdPeers[bdPeerKey{100, i}] = &bpf.HeadendEntry{FloodExclude: 1, BdId: 100}
+			dp.bdPeers[bdPeerKey{100, i}] = &bpf.HeadendEntry{Flags: bpf.HeadendFlagFloodExclude, BdId: 100}
 			dp.bdPeerOwners[bpf.BdPeerKey{BdId: 100, Index: i}] = bpf.OwnerRPC
 		}
 	}

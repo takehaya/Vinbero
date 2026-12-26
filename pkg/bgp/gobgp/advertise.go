@@ -140,7 +140,8 @@ func (s *Session) Withdraw(ctx context.Context, key bgp.RouteKey) error {
 // that is still wanted, and the producer that owns it goes on believing it
 // is advertised. Refusing is not a fix for the overlap, which is a
 // configuration problem, but it keeps the overlap from turning into a
-// route that nothing will bring back.
+// route that nothing will bring back. Only the operator is told
+// (heldByAnotherLocked).
 func (s *Session) withdrawAs(_ context.Context, key bgp.RouteKey, producer string) error {
 	srv := s.bgpServer()
 	if srv == nil {
@@ -159,14 +160,26 @@ func (s *Session) withdrawAs(_ context.Context, key bgp.RouteKey, producer strin
 		return nil
 	}
 	if holder != producer {
-		s.logger.Warn("not withdrawing a route another producer advertised",
-			zap.String("prefix", key.Prefix),
-			zap.String("rd", key.RD),
-			zap.String("holder", producerName(holder)),
-			zap.String("caller", producerName(producer)))
-		return nil
+		return s.heldByAnotherLocked(key, holder, producer)
 	}
 	return s.deleteTrackedLocked(srv, key)
+}
+
+// heldByAnotherLocked reports the owner of the key to the operator.
+// GoBGP may already have withdrawn the path, for example after MAC
+// mobility. Other producers get nil so they do not retry a withdraw
+// that cannot remove another producer's route. The caller holds s.advMu.
+func (s *Session) heldByAnotherLocked(key bgp.RouteKey, holder, producer string) error {
+	s.logger.Warn("not withdrawing a route whose key another producer holds",
+		zap.String("prefix", key.Prefix),
+		zap.String("rd", key.RD),
+		zap.String("holder", producerName(holder)),
+		zap.String("caller", producerName(producer)))
+	if producer != ProducerOperator {
+		return nil
+	}
+	return fmt.Errorf("withdraw %s: %w: %s owns the key, %s cannot withdraw it",
+		key.Prefix, bgp.ErrAdvertisedByAnotherProducer, producerName(holder), producerName(producer))
 }
 
 // forgetLocked drops the tracking of key. The caller holds s.advMu.
@@ -227,8 +240,9 @@ func (s *Session) WithdrawMany(ctx context.Context, keys []bgp.RouteKey) []error
 }
 
 // withdrawManyAs is withdrawAs for several keys. It returns one error per
-// key, in the order of keys, nil for a key withdrawn, never advertised, or
-// held by another producer (left alone, as withdrawAs does).
+// key, in the order of keys, nil for a key withdrawn or never advertised;
+// a key held by another producer is left alone and answered as withdrawAs
+// does.
 //
 // The routes go to gobgp in one DeletePath, whatever their family, which
 // takes them all or none (it changes the RIB only once every path is
@@ -280,8 +294,9 @@ func (s *Session) withdrawManyAs(_ context.Context, keys []bgp.RouteKey, produce
 
 // ownedKeyLocked canonicalizes key and reports whether producer holds it,
 // so withdrawManyAs withdraws it. A key that cannot be canonicalized sets
-// *errp; one never advertised, or held by another producer (logged as in
-// withdrawAs), is not withdrawn and is no error. The caller holds s.advMu.
+// *errp; one never advertised is not withdrawn and is no error; one held by
+// another producer is not withdrawn and sets *errp as heldByAnotherLocked
+// says. The caller holds s.advMu.
 func (s *Session) ownedKeyLocked(key bgp.RouteKey, producer string, errp *error) (bgp.RouteKey, bool) {
 	ck, err := s.canonicalRouteKey(key)
 	if err != nil {
@@ -292,11 +307,7 @@ func (s *Session) ownedKeyLocked(key bgp.RouteKey, producer string, errp *error)
 		return ck, false
 	}
 	if holder := s.producers[ck]; holder != producer {
-		s.logger.Warn("not withdrawing a route another producer advertised",
-			zap.String("prefix", ck.Prefix),
-			zap.String("rd", ck.RD),
-			zap.String("holder", producerName(holder)),
-			zap.String("caller", producerName(producer)))
+		*errp = s.heldByAnotherLocked(ck, holder, producer)
 		return ck, false
 	}
 	return ck, true
@@ -711,7 +722,9 @@ const (
 	// RPC. They are a separate producer from the exporter because they are
 	// a separate intent: one follows the routing table, the other is what
 	// an operator asked for, and one silently replacing the other is how a
-	// route ends up advertised by nobody.
+	// route ends up advertised by nobody. Its withdraw of a route another
+	// producer holds is an error, which the RPC reports; the other
+	// producers' is not (heldByAnotherLocked).
 	ProducerOperator = "vinbero:operator"
 )
 
@@ -779,7 +792,7 @@ func (p *ProducerSession) AdvertiseUnicast(_ context.Context, r bgp.UnicastRoute
 }
 
 // Withdraw removes a route this producer advertised, and leaves one
-// another producer advertised alone.
+// another producer advertised alone (an error for ProducerOperator only).
 func (p *ProducerSession) Withdraw(ctx context.Context, key bgp.RouteKey) error {
 	return p.session.withdrawAs(ctx, key, p.producer)
 }

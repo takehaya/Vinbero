@@ -164,6 +164,8 @@ func TestBuiltinDeliveryStatePlainGroupMatchesFullPlan(t *testing.T) {
 				name = fmt.Sprintf("retract %s %s %s", peer, rd, prefix)
 				fs, ls := fast.beginScan(), full.beginScan()
 				a, b = fast.retract(fs, ev, claimed), full.retract(ls, ev, claimed)
+				a = append(a, fast.finishRetraction(fs, forwardingKey(ev), claimed)...)
+				b = append(b, full.finishRetraction(ls, forwardingKey(ev), claimed)...)
 				fast.endScan(fs)
 				full.endScan(ls)
 			default:

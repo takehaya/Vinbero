@@ -29,7 +29,7 @@ type l3mdevBoot struct {
 	logs *observer.ObservedLogs
 }
 
-func newL3mdevBoot(t *testing.T) *l3mdevBoot {
+func withBootNetns(t *testing.T) {
 	t.Helper()
 	if os.Geteuid() != 0 {
 		t.Skip("needs root to make a namespace")
@@ -53,6 +53,11 @@ func newL3mdevBoot(t *testing.T) *l3mdevBoot {
 		_ = ns.Close()
 		runtime.UnlockOSThread()
 	})
+}
+
+func newL3mdevBoot(t *testing.T) *l3mdevBoot {
+	t.Helper()
+	withBootNetns(t)
 	for _, name := range []string{"l3t-ac0", "l3t-x0"} {
 		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}); err != nil {
 			t.Fatal(err)

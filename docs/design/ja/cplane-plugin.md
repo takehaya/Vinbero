@@ -1002,6 +1002,12 @@ operator から見える制限は次の 3 つです。
 は guest の alloc に確保させてから書きます。呼び出しが返った後、host は
 guest memory への参照を持ちません。linear memory は grow で移動しうる
 ためです。
+host が書いた入力の buffer は呼び出しが返った後に、`handle_events` が返した
+status の buffer は host が写した後に、host が guest の `free` を呼んで返します。
+guest はどちらも解放しません。同じ領域を 2 回 `free` すると、free list を持つ
+allocator は同じ番地を 2 か所に渡します。
+呼び出しが失敗した後 (trap、exit、時間切れ、呼び出し元の取り消し) は、host は `free` も含めて guest を
+二度と呼ばず、instance は失敗した状態になります。
 
 guest が export するもの。
 
@@ -1535,6 +1541,12 @@ grants は plugin への情報であって、権限ではありません。host 
 grants を誤読しても宣言が拒否されるだけで、書ける範囲は広がりません。
 設定の値が grants と食い違うことを `configure` で検出して失敗させるのは plugin の
 判断で、こうすると operator は登録時点で誤りに気付けます。
+WASM の guest の `configure` が 0 以外を返すと、登録は `INVALID_ARGUMENT` で拒否され、
+error には guest が `configure` の中で最後に出した warning か error の log の行が
+有効な UTF-8 の 512 byte 以内で入ります (Go SDK は `Configure` が返した error を log に出します)。
+log の rate limit でその行が log に出なかったときも同じで、制御文字、書式文字、行と段落の区切り文字は空白に変わります。
+trap したか時間切れになった `configure` は `INTERNAL` で、その error にも同じ行が入ります。
+native の controller の error はそのまま入ります。
 
 `grants` を import しない guest はこの関数と無関係に動きます。Go SDK の
 `guest.Grants()` を呼ばない guest には import 自体が入りません。import した
@@ -1625,12 +1637,12 @@ service SID として自分の owner で install します。plugin が同じ pr
   扱われます。claim を持つ path が VRF から締め出していた同じ prefix の別の path は、
   path の変化を待たず、解放の時点で built-in に渡します。unregister、forget、behavior を
   外す upgrade (登録が引き継いだ後) のどれでも同じです。claim はこの受け渡しより先に
-  外れます。upgrade では subscribe の時点、unregister では直前です。その間に変化した、
-  解放した codepoint を持つ path は、解放後に再評価された経路と同じくその時点で
-  built-in に配られ、解放の時点でも配られたままにします。
-  flush が先なので、claim が防いでいた owner 衝突 -- plugin の
+  外れます。upgrade では subscribe の時点、unregister では直前です。解放した codepoint を
+  持つ path が、その間に自身か同じ prefix の別 path の変化で再評価されると、解放後に
+  再評価された経路と同じくその時点で built-in に配られ、解放の時点でも配られたままにします。
+  unregister では flush が先なので、claim が防いでいた owner 衝突 -- plugin の
   書き込みと built-in の install が同じ prefix を奪い合い、誤った意味の entry が
-  traffic を運び続けること -- は起きません。ただし flush が保証するのは衝突が
+  traffic を運び続けること -- は起きません。upgrade は owner の状態を先に flush しません。ただし flush が保証するのは衝突が
   無いことまでです。built-in は自身の ECMP / steering / encap 規則で適用し、plugin が
   headend で宣言していたかもしれない mode や segment list や source は再現され
   ません。unregister 後の churn で入る entry は旧 plugin のものと転送の形が違い

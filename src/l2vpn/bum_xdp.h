@@ -15,7 +15,7 @@
 // data, same egress device for every peer behind one uplink. So before the
 // broadcast the ingress program writes a plan for the frame into a per-CPU
 // ring (bum_plan_ring): per uplink, which slots get a copy, with
-// flood_exclude and split horizon already applied. Each copy then takes the
+// HEADEND_FLAG_FLOOD_EXCLUDE and split horizon already applied. Each copy then takes the
 // next slot of its uplink's list and encapsulates for that peer.
 //
 // Kept out of core/ on purpose: plugins include core/xdp_map.h, and these
@@ -396,7 +396,7 @@ __noinline int bum_plan_uplink_item(const struct bum_plan *plan, __u32 uplink)
 }
 
 // Add flood slot index to plan item u unless its peer is missing,
-// flood_exclude, or on the source AC's Ethernet Segment (src_ext, NULL when
+// HEADEND_FLAG_FLOOD_EXCLUDE, or on the source AC's Ethernet Segment (src_ext, NULL when
 // the AC has none): the tc path's per-peer checks. Inline on purpose: a global function would halve
 // what vinbero_main costs the verifier but add a call per peer to every
 // frame, and inline it stays well inside the limit on every kernel.
@@ -407,7 +407,7 @@ static __always_inline void bum_plan_add_slot(struct bum_plan *plan, __u64 u, __
         return;
     struct bd_peer_key pk = { .bd_id = (__u16)bd_id, .index = (__u16)index };
     struct headend_entry *peer = bpf_map_lookup_elem(&bd_peer_map, &pk);
-    if (!peer || peer->flood_exclude)
+    if (!peer || (peer->flags & HEADEND_FLAG_FLOOD_EXCLUDE))
         return;
     // RFC 9252 split horizon, same rule as tc_bum_clone_slot.
     if (src_ext) {
@@ -470,7 +470,7 @@ static __always_inline int bum_resolve_slot_uplink(
 // entry of any build.
 //
 // A probed slot is planned when it passes the tc path's per-peer checks: a
-// bd_peer exists, is not flood_exclude, and is not on the source AC's
+// bd_peer exists, is not HEADEND_FLAG_FLOOD_EXCLUDE, and is not on the source AC's
 // Ethernet Segment. Every uplink of a slot entry gets a plan item, planned
 // slots or not, so the egress program can tell a device's surplus copies
 // from the copy of a local AC on the same device (item.local).

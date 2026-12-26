@@ -403,7 +403,7 @@ func TestL4OpaqueFilteredInputWithdrawAndNonRDGrant(t *testing.T) {
 		t.Fatalf("denied peer should yield 0 events: err=%v events=%+v", err, deniedBatch)
 	}
 
-	// Withdraw synthesized by inputDelivery must carry OpaqueRouteKey and OpaqueNlri so OpaqueRouteView clears it.
+	// The withdraw inputDelivery hands on for a BGP withdraw carries OpaqueRouteKey, by which OpaqueRouteView clears it, and the OpaqueNlri of the withdraw.
 	wdBatch, err := deliv.prepare(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{
 		Kind:     v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE,
 		Sequence: 3,

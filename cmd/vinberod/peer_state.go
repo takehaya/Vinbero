@@ -70,11 +70,11 @@ func prepareBootBGPPeers(
 	if err != nil {
 		return nil, err
 	}
-	cfgPGs, err := configPeerGroupSpecs(cfg.BGP.PeerGroups, gr)
+	cfgPGs, err := configPeerGroupSpecs(cfg.BGP.PeerGroups, gr, lg)
 	if err != nil {
 		return nil, err
 	}
-	cfgPeers, err := bgpPeerConfigs(cfg, restarted)
+	cfgPeers, err := bgpPeerConfigs(cfg, restarted, lg)
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +125,7 @@ func prepareBootBGPPeers(
 		runtimeKeychains:        rtKCs,
 		allKeychains:            append(append([]auth.TcpAoKeychainSpec(nil), cfgKCs...), rtKCs...),
 	}
-	if err := preflightBootPeerAuth(plan, prober); err != nil {
+	if err := preflightBootPeers(plan, prober, lg); err != nil {
 		return nil, err
 	}
 	if err := prunePromotedRuntimePeerState(resMgr, keptRawKCs, prunedKCs, keptRawPGs, prunedPGs, keptRawPeers, prunedPeers, keptRawDNs, prunedDNs); err != nil {
@@ -167,7 +167,7 @@ func prunePromotedRuntimePeerState(
 	return nil
 }
 
-func preflightBootPeerAuth(plan *bootBGPPeerPlan, prober bootAuthProber) error {
+func preflightBootPeers(plan *bootBGPPeerPlan, prober bootAuthProber, lg *zap.Logger) error {
 	kcIndex, needTCPAO, err := preflightBootKeychains(plan.allKeychains)
 	if err != nil {
 		return err
@@ -204,7 +204,28 @@ func preflightBootPeerAuth(plan *bootBGPPeerPlan, prober bootAuthProber) error {
 			return fmt.Errorf("boot auth preflight: %w", err)
 		}
 	}
+	for _, p := range plan.configPeers {
+		warnDisabledGroupTransport(p, pgIndex[p.PeerGroup], lg)
+	}
 	return nil
+}
+
+func warnDisabledGroupTransport(p bgp.PeerConfig, pg bgp.PeerGroupConfig, lg *zap.Logger) {
+	var keys []string
+	var fields []zap.Field
+	if p.PassiveSet && !p.Passive && pg.Passive {
+		keys = append(keys, "passive")
+		fields = append(fields, zap.Bool("group_passive", pg.Passive))
+	}
+	if p.EbgpMultihopSet && p.EbgpMultihop == 0 && pg.EbgpMultihop != 0 {
+		keys = append(keys, "ebgp_multihop")
+		fields = append(fields, zap.Uint8("group_ebgp_multihop", pg.EbgpMultihop))
+	}
+	if len(keys) == 0 {
+		return
+	}
+	fields = append(fields, zap.String("neighbor", p.Key()), zap.String("peer_group", pg.Name))
+	lg.Warn("YAML peer now disables settings inherited in earlier versions. To inherit the group values, delete "+strings.Join(keys, " and ")+" from the peer", fields...)
 }
 
 func preflightBootPeerEntry(
@@ -432,14 +453,14 @@ func managedPeerKey(rec netresource.ManagedBgpPeer) string {
 	return canonicalBootAddr(rec.Neighbor)
 }
 
-func configPeerGroupSpecs(in []config.BGPPeerGroupConfig, gr *bgp.GracefulRestart) ([]bgp.PeerGroupConfig, error) {
+func configPeerGroupSpecs(in []config.BGPPeerGroupConfig, gr *bgp.GracefulRestart, lg *zap.Logger) ([]bgp.PeerGroupConfig, error) {
 	out := make([]bgp.PeerGroupConfig, 0, len(in))
 	for i, pg := range in {
 		families, err := parseBootFamilies(pg.Families)
 		if err != nil {
 			return nil, fmt.Errorf("bgp.peer_groups[%d] (%s): %w", i, pg.Name, err)
 		}
-		peerAuth, err := configPeerAuth(pg.Auth)
+		peerAuth, err := configPeerAuth(pg.Auth, lg, zap.String("peer_group", pg.Name))
 		if err != nil {
 			return nil, fmt.Errorf("bgp.peer_groups[%d] (%s) auth: %w", i, pg.Name, err)
 		}
@@ -679,6 +700,11 @@ func managedToPeerConfig(rec netresource.ManagedBgpPeer, gr *bgp.GracefulRestart
 			Multihop:   rec.Bfd.Multihop,
 		}
 	}
+	// A legacy member with its own families used only its own ADD-PATH value.
+	addPathsSet := rec.PeerGroup != "" && len(families) != 0
+	if rec.AddPathsSet != nil {
+		addPathsSet = *rec.AddPathsSet
+	}
 	return bgp.PeerConfig{
 		Neighbor:          neighbor,
 		NeighborInterface: iface,
@@ -692,6 +718,9 @@ func managedToPeerConfig(rec netresource.ManagedBgpPeer, gr *bgp.GracefulRestart
 		ConnectRetrySec:   rec.ConnectRetrySec,
 		Families:          families,
 		Passive:           rec.Passive,
+		PassiveSet:        rec.PassiveSet,
+		EbgpMultihopSet:   rec.EbgpMultihopSet,
+		AddPathsSet:       addPathsSet,
 		AddPathsReceive:   rec.AddPathsReceive,
 		EbgpMultihop:      rec.EbgpMultihop,
 		AdminDown:         rec.AdminDown,
@@ -701,7 +730,7 @@ func managedToPeerConfig(rec netresource.ManagedBgpPeer, gr *bgp.GracefulRestart
 	}, nil
 }
 
-func configPeerAuth(in *config.BGPPeerAuthConfig) (auth.PeerAuth, error) {
+func configPeerAuth(in *config.BGPPeerAuthConfig, lg *zap.Logger, owner zap.Field) (auth.PeerAuth, error) {
 	if in == nil {
 		return auth.PeerAuth{Mode: auth.AuthModeNone}, nil
 	}
@@ -713,7 +742,14 @@ func configPeerAuth(in *config.BGPPeerAuthConfig) (auth.PeerAuth, error) {
 		Mode:           mode,
 		MD5PasswordRef: auth.AuthRef(in.MD5PasswordRef),
 		TcpAoKeychain:  strings.TrimSpace(in.TcpAoKeychain),
-		TcpAoSendID:    uint8(in.TcpAoSendID),
+	}
+	// YAML bounds the ID only for TCP-AO. Log the original value before
+	// narrowing so an ignored 256 does not silently become 0.
+	if mode == auth.AuthModeTCPAO {
+		pa.TcpAoSendID = uint8(in.TcpAoSendID)
+	} else if in.TcpAoSendID != 0 {
+		lg.Warn("ignoring tcp_ao_send_id because only TCP-AO uses it",
+			owner, zap.String("auth_mode", string(mode)), zap.Uint32("tcp_ao_send_id", in.TcpAoSendID))
 	}
 	if err := pa.Validate(); err != nil {
 		return auth.PeerAuth{}, err

@@ -55,7 +55,7 @@ func TestBGPPeerConfigs_OpaqueFamilyGracefulRestart(t *testing.T) {
 		},
 	}
 
-	peers, err := bgpPeerConfigs(cfg, true)
+	peers, err := bgpPeerConfigs(cfg, true, zap.NewNop())
 	if err != nil {
 		t.Fatalf("bgpPeerConfigs: %v", err)
 	}

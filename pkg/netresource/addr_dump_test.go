@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
@@ -47,12 +48,11 @@ func countAddrDumps(t *testing.T) (host func() int, perLink func() map[int]int) 
 		}
 }
 
-// A start lists the addresses of the namespace once, however many IRBs it
-// puts back on their bridges, also when it moves every bridge into its VRF
-// again (after a reboot): the read-back after a move lists that bridge
-// alone. An attach lists no other link's addresses. So the work per IRB
-// does not grow with the IRB count or with the addresses on the host.
-func TestIRB_StartListsTheAddressesOnce(t *testing.T) {
+// A start reads each IRB bridge's addresses right before that bridge's move,
+// with a strict request per family for that bridge alone: an address someone else adds
+// to a later IRB bridge while an earlier bridge is being reconciled stays
+// through its move into the L3 VRF, and no full-namespace dump runs.
+func TestIRB_StartKeepsAddressAddedBeforeBridgeTurn(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root (netns)")
 	}
@@ -79,7 +79,6 @@ func TestIRB_StartListsTheAddressesOnce(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	stubMACAssignType(t, netAddrSet)
 	// As after a reboot: the bridges are out of their VRF, each with an
 	// IPv6 address of the operator's, which the move must keep.
 	for i := range irbs {
@@ -94,29 +93,77 @@ func TestIRB_StartListsTheAddressesOnce(t *testing.T) {
 		}
 	}
 
+	// While br100 is being reconciled, someone else adds a global IPv6
+	// address to br103 before br103's turn.
+	const lateCIDR = "2001:db8:ee:4::1/64"
+	addedLate := false
+	oldMAC := macAssignType
+	macAssignType = func(name string, ifindex int) (int, error) {
+		if name == "br100" && !addedLate {
+			addedLate = true
+			brLast, err := netlink.LinkByName("br103")
+			if err != nil {
+				t.Errorf("lookup br103: %v", err)
+			} else {
+				late, _ := netlink.ParseAddr(lateCIDR)
+				late.Flags = unix.IFA_F_NODAD
+				if err := netlink.AddrAdd(brLast, late); err != nil {
+					t.Errorf("add late address to br103: %v", err)
+				}
+			}
+		}
+		return netAddrSet, nil
+	}
+	t.Cleanup(func() { macAssignType = oldMAC })
+
 	host, perLink := countAddrDumps(t)
 	m2, err := restart(t, statePath)
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
-	if got := host(); got != 1 {
-		t.Errorf("the start dumped the addresses of every link %d times for %d IRBs, want once", got, irbs)
+	if !addedLate {
+		t.Fatal("the hook on br100 did not run")
+	}
+	if got := host(); got != 0 {
+		t.Errorf("the start dumped the addresses of every link %d times, want 0", got)
 	}
 	vrf, _ := netlink.LinkByName("tenant-a")
 	for i := range irbs {
 		name := fmt.Sprintf("br%d", 100+i)
 		br, _ := netlink.LinkByName(name)
-		if n := perLink()[br.Attrs().Index]; n != 1 {
-			t.Errorf("the start listed the addresses of %s alone %d times, want once (the read-back after the move)", name, n)
+		// One read (both families) before the move and an IPv6 read afterwards.
+		if n := perLink()[br.Attrs().Index]; n != 2 {
+			t.Errorf("the start listed the addresses of %s alone %d times, want 2 (before and after the move)", name, n)
 		}
 		if br.Attrs().MasterIndex != vrf.Attrs().Index {
 			t.Errorf("%s is not in tenant-a after the start", name)
 		}
 		got := linkAddrs(t, name, netlink.FAMILY_ALL)
-		for _, want := range []string{fmt.Sprintf("10.10.%d.1/24", i), fmt.Sprintf("2001:db8:%x::1/64", i+1), fmt.Sprintf("2001:db8:ff:%x::1/64", i+1)} {
+		wants := []string{
+			fmt.Sprintf("10.10.%d.1/24", i),
+			fmt.Sprintf("2001:db8:%x::1/64", i+1),
+			fmt.Sprintf("2001:db8:ff:%x::1/64", i+1),
+		}
+		if name == "br103" {
+			wants = append(wants, lateCIDR)
+		}
+		for _, want := range wants {
 			if !hasAddr(got, want) {
 				t.Errorf("%s after the start: %v, want %s", name, got, want)
 			}
+		}
+	}
+
+	// A warm restart (bridges already in tenant-a) lists each bridge once.
+	beforeWarm := perLink()
+	if _, err := restart(t, statePath); err != nil {
+		t.Fatalf("warm Reconcile: %v", err)
+	}
+	for i := range irbs {
+		name := fmt.Sprintf("br%d", 100+i)
+		br, _ := netlink.LinkByName(name)
+		if n := perLink()[br.Attrs().Index] - beforeWarm[br.Attrs().Index]; n != 1 {
+			t.Errorf("warm start listed %s %d times, want 1", name, n)
 		}
 	}
 
@@ -126,13 +173,120 @@ func TestIRB_StartListsTheAddressesOnce(t *testing.T) {
 		"10.10.99.1/24", "2001:db8:99::1/64", "evi-new", "asymmetric", false); err != nil {
 		t.Fatalf("ConfigureIRB: %v", err)
 	}
-	if got := host(); got != 1 {
-		t.Errorf("an attach dumped the addresses of every link (%d dumps after the start's one)", got-1)
+	if got := host(); got != 0 {
+		t.Errorf("an attach dumped the addresses of every link (%d dumps)", got)
 	}
 	for idx, n := range perLink() {
 		if idx != newBr.Attrs().Index && n != beforeAttach[idx] {
 			t.Errorf("the attach of %s listed the addresses of ifindex %d", newBr.Attrs().Name, idx)
 		}
+	}
+}
+
+// Per-bridge address listing cost in a test namespace does not grow with the
+// number of addresses on other interfaces of the host: the kernel sends only
+// the requested bridge's addresses in two strict dumps on one socket.
+func TestIRB_BridgeAddrCostDoesNotGrowWithHostAddresses(t *testing.T) {
+	_, statePath := irbTestSetup(t)
+	br, err := netlink.LinkByName("br100")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	countReplyMsgs := func() int {
+		orig := linkAddrMsgs
+		defer func() { linkAddrMsgs = orig }()
+		var socket *nl.NetlinkSocket
+		var families []int
+		count := 0
+		linkAddrMsgs = func(sock *nl.NetlinkSocket, idx, family int) ([][]byte, error) {
+			if socket == nil {
+				socket = sock
+				strict, err := unix.GetsockoptInt(sock.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK)
+				if err != nil || strict != 1 {
+					t.Fatalf("strict checking = %d, error %v", strict, err)
+				}
+			}
+			if sock != socket || idx != br.Attrs().Index {
+				t.Fatalf("address request changed socket or bridge (ifindex %d)", idx)
+			}
+			families = append(families, family)
+			msgs, err := orig(sock, idx, family)
+			count += len(msgs)
+			return msgs, err
+		}
+		if _, err := listLinkAddrs(br, netlink.FAMILY_ALL); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(families, []int{netlink.FAMILY_V4, netlink.FAMILY_V6}) {
+			t.Fatalf("address request families = %v, want IPv4 and IPv6 separately", families)
+		}
+		return count
+	}
+	measureList := func() time.Duration {
+		const runs = 25
+		samples := make([]time.Duration, runs)
+		for i := range runs {
+			t0 := time.Now()
+			if _, err := listLinkAddrs(br, netlink.FAMILY_ALL); err != nil {
+				t.Fatal(err)
+			}
+			samples[i] = time.Since(t0)
+		}
+		slices.Sort(samples)
+		return samples[runs/2]
+	}
+
+	msgsFew := countReplyMsgs()
+	durFew := measureList()
+	durStartFew := func() time.Duration {
+		t0 := time.Now()
+		if _, err := restart(t, statePath); err != nil {
+			t.Fatal(err)
+		}
+		return time.Since(t0)
+	}()
+
+	// Add 1,000 addresses (500 IPv4 + 500 IPv6) across 10 other interfaces.
+	for d := range 10 {
+		name := fmt.Sprintf("host%d", d)
+		if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}); err != nil {
+			t.Fatal(err)
+		}
+		l, err := netlink.LinkByName(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := netlink.LinkSetUp(l); err != nil {
+			t.Fatal(err)
+		}
+		for j := range 50 {
+			v4, _ := netlink.ParseAddr(fmt.Sprintf("10.200.%d.%d/32", d, j+1))
+			if err := netlink.AddrAdd(l, v4); err != nil {
+				t.Fatal(err)
+			}
+			v6, _ := netlink.ParseAddr(fmt.Sprintf("2001:db8:cafe:%x::%x/128", d+1, j+1))
+			v6.Flags = unix.IFA_F_NODAD
+			if err := netlink.AddrAdd(l, v6); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	msgsMany := countReplyMsgs()
+	durMany := measureList()
+	durStartMany := func() time.Duration {
+		t0 := time.Now()
+		if _, err := restart(t, statePath); err != nil {
+			t.Fatal(err)
+		}
+		return time.Since(t0)
+	}()
+
+	t.Logf("br100 strict IPv4 and IPv6 dumps: few_addrs=(%d msgs, median %s, reconcile %s) many_addrs_1000=(%d msgs, median %s, reconcile %s)",
+		msgsFew, durFew, durStartFew, msgsMany, durMany, durStartMany)
+	if msgsMany != msgsFew {
+		t.Fatalf("reply message count for br100 grew from %d to %d after adding 1,000 host addresses", msgsFew, msgsMany)
 	}
 }
 

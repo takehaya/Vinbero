@@ -600,7 +600,7 @@ func TestBpfLoad_PinMapsIncompatibleKey(t *testing.T) {
 				t.Errorf("error does not wrap ErrMapIncompatible: %v", err)
 			}
 			msg := err.Error()
-			for _, want := range append([]string{pinPath, "remove the pin directory", "KeySize"}, tc.old...) {
+			for _, want := range append([]string{pinPath, "forwarding interruption", "KeySize"}, tc.old...) {
 				if !strings.Contains(msg, want) {
 					t.Errorf("error does not mention %q: %v", want, msg)
 				}

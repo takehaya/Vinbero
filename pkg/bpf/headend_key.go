@@ -93,9 +93,13 @@ func BuildHeadendV4Key(vrfID uint32, cidr string) (*HeadendV4Key, error) {
 	if err != nil {
 		return nil, err
 	}
+	return headendV4Key(vrfID, p), nil
+}
+
+func headendV4Key(vrfID uint32, p netip.Prefix) *HeadendV4Key {
 	key := &HeadendV4Key{Prefixlen: headendKeyVRFBits + uint32(p.Bits()), Addr: p.Addr().As4()}
 	binary.BigEndian.PutUint32(key.Instance[:], vrfID)
-	return key, nil
+	return key
 }
 
 // BuildHeadendV6Key is the IPv6 counterpart of BuildHeadendV4Key; a bare
@@ -105,9 +109,13 @@ func BuildHeadendV6Key(vrfID uint32, cidr string) (*HeadendV6Key, error) {
 	if err != nil {
 		return nil, err
 	}
+	return headendV6Key(vrfID, p), nil
+}
+
+func headendV6Key(vrfID uint32, p netip.Prefix) *HeadendV6Key {
 	key := &HeadendV6Key{Prefixlen: headendKeyVRFBits + uint32(p.Bits()), Addr: p.Addr().As16()}
 	binary.BigEndian.PutUint32(key.Instance[:], vrfID)
-	return key, nil
+	return key
 }
 
 // ErrMalformedHeadendKey reports a stored headend key whose prefix length

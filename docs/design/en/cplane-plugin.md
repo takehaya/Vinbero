@@ -1040,6 +1040,11 @@ What crosses the boundary is byte buffers in linear memory, with protobuf carryi
 structure (`proto/vinbero/v1/cplane_plugin.proto`). Buffers are owned by the guest; the
 host has the guest's alloc reserve space before it writes. After a call returns, the host
 holds no reference to guest memory, because linear memory can move when it grows.
+The host calls the guest's `free` for the input buffer it wrote, after the call returns,
+and for the status buffer `handle_events` returned, after it has copied it. The guest must
+not free either: a second `free` of one region makes an allocator with a free list hand
+out the same address twice. After a call that failed (a trap, an exit, a timeout or a cancelled caller), the
+host calls nothing in the guest again, `free` included, and the instance is failed.
 
 What the guest exports:
 
@@ -1600,6 +1605,13 @@ plugin that misreads its grants only gets its declarations refused; what it can 
 grow.
 Detecting in `configure` that a configuration value disagrees with the grants, and failing, is
 the plugin's choice; doing so lets the operator notice the mistake at registration time.
+When a WASM guest's `configure` returns nonzero, the registration is refused with
+`INVALID_ARGUMENT`, and the error carries the last warning or error line the guest logged
+during `configure` (the Go SDK logs the error `Configure` returned), as valid UTF-8 of at most 512 bytes, whether
+or not the log's rate limit let it through, with control and format characters and line
+and paragraph separators turned into spaces. A
+`configure` that traps or runs out of time is `INTERNAL`, and its error carries the same line.
+A native controller's error is carried as it is.
 
 A guest that does not import `grants` runs independently of this function. A guest that does not
 call the Go SDK's `guest.Grants()` does not include the import at all. A guest that imports it is
@@ -1695,12 +1707,13 @@ So taking and releasing claims is matched against the flow of routes.
   the built-in applier at the release itself, without waiting for a path to change. This holds
   for unregister, for forget, and for an upgrade that drops a behavior (once the registration
   has taken over). The claim goes before that hand-over: an upgrade drops it when it
-  subscribes, unregister just before. A path carrying the released codepoint that changes in
-  between is delivered then, like any path re-evaluated after the release, and the release
-  leaves it delivered.
-  Because the flush comes first, the owner collision the claim was preventing (the plugin's
+  subscribes, unregister just before. A path carrying the released codepoint that is
+  re-evaluated in between, because it or another path of its prefix changed, is delivered then,
+  like any path re-evaluated after the release, and the release leaves it delivered.
+  On unregister, because the flush comes first, the owner collision the claim was preventing (the plugin's
   writes and the built-in install fighting over the same prefix, while an entry with the
-  wrong meaning keeps carrying traffic) does not happen. But all the flush guarantees is that
+  wrong meaning keeps carrying traffic) does not happen. An upgrade does not flush the owner's
+  state first. But all the flush guarantees is that
   there is no collision. The built-in applier applies its own ECMP / steering / encap rules,
   and the mode, segment list or source the plugin may have declared in its headend are not
   reproduced. The operating condition remains that entries installed by churn after unregister

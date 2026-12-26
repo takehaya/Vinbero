@@ -85,11 +85,11 @@ func TestCompositionEVPNSegmentUpdateLastMACWithdrawalBPF(t *testing.T) {
 	for _, entry := range peers {
 		flood = *entry
 	}
-	if flood.NumSegments != 2 || flood.FloodExclude != 0 {
+	if flood.NumSegments != 2 || flood.Flags&bpf.HeadendFlagFloodExclude != 0 {
 		t.Fatal("replacement flood peer differs:", flood)
 	}
 	otherOwner := bpf.OwnerPluginBundle("other-unicast")
-	flood.FloodExclude = 1
+	flood.Flags |= bpf.HeadendFlagFloodExclude
 	index, err := maps.CreateBdPeerAtFreeIndexOwned(100, &flood, [bpf.ESILen]byte{}, reverseKey.SrcAddr, true, otherOwner)
 	if err != nil {
 		t.Fatal("stale reverse reference blocks another owner's unicast peer:", err)

@@ -111,7 +111,7 @@ func TestBumDevmapSync(t *testing.T) {
 			SrcAddr: src, Segments: segs,
 		}
 		if floodExclude {
-			e.FloodExclude = 1
+			e.Flags |= HeadendFlagFloodExclude
 		}
 		if err := h.mapOps.CreateBdPeer(bumTestBD, index, e, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
 			t.Fatal(err)
