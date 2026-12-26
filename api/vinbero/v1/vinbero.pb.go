@@ -175,7 +175,9 @@ type SidFunction struct {
 	GtpV4SrcPosition *uint32 `protobuf:"varint,22,opt,name=gtp_v4_src_position,json=gtpV4SrcPosition,proto3,oneof" json:"gtp_v4_src_position,omitempty"`
 	// Service programming proxies (End.AS, draft-ietf-spring-srv6-service-programming).
 	// The forward direction reuses oif (IFACE-OUT) and, for End.AS, src_addr +
-	// segments as the static CACHE the return direction re-encapsulates with.
+	// segments as the static CACHE the return direction re-encapsulates with
+	// (at most 9 segments with inner_type ETHERNET, which it sends back as
+	// H.Encaps.L2 does).
 	// iface_in / vlan_in name the dedicated return circuit; exactly one proxy
 	// segment may own a given {iface_in, vlan_in}.
 	IfaceIn   *uint32            `protobuf:"varint,23,opt,name=iface_in,json=ifaceIn,proto3,oneof" json:"iface_in,omitempty"`                                    // IFACE-IN ifindex (required for proxy actions)
@@ -3484,9 +3486,13 @@ type BdPeer struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	BdId     uint32   `protobuf:"varint,1,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`         // Bridge Domain ID this peer belongs to, 1-65535
-	SrcAddr  string   `protobuf:"bytes,2,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"` // Outer IPv6 source address for SRv6 encap
-	Segments []string `protobuf:"bytes,3,rep,name=segments,proto3" json:"segments,omitempty"`              // Segment list to reach this PE: 1-10 IPv6 addresses
+	BdId    uint32 `protobuf:"varint,1,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`         // Bridge Domain ID this peer belongs to, 1-65535
+	SrcAddr string `protobuf:"bytes,2,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"` // Outer IPv6 source address for SRv6 encap
+	// 1-10 IPv6 addresses. With 10, H_ENCAPS_L2 exceeds the usual XDP
+	// headroom for unicast and BUM copies, but tc can still flood to this
+	// peer. H_ENCAPS_L2_RED fits all 10. A plugin slot uses H_ENCAPS_L2
+	// for BUM copies.
+	Segments []string `protobuf:"bytes,3,rep,name=segments,proto3" json:"segments,omitempty"`
 	// Headend mode: H_ENCAPS_L2 (also when UNSPECIFIED), H_ENCAPS_L2_RED, or
 	// a headend_l2 plugin slot (16-31), which unicast frames to this peer
 	// are sent through. The slot is not checked for a plugin: until one is
@@ -5519,8 +5525,9 @@ type HeadendL2 struct {
 
 	VlanId  uint32 `protobuf:"varint,1,opt,name=vlan_id,json=vlanId,proto3" json:"vlan_id,omitempty"`   // VLAN ID to match, 0-4095 (0 for untagged traffic)
 	SrcAddr string `protobuf:"bytes,2,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"` // Outer IPv6 source address for SRv6 encap
-	// SRv6 segment list, at most 10 IPv6 addresses. Required when bd_id is
-	// 0; a circuit in a bridge domain sends with its BD peers' segments.
+	// SRv6 segment list: at most 9 IPv6 addresses with H_ENCAPS_L2 and 10
+	// with H_ENCAPS_L2_RED. Required when bd_id is 0; a circuit in a bridge
+	// domain sends with its BD peers' segments and takes up to 10.
 	Segments      []string `protobuf:"bytes,3,rep,name=segments,proto3" json:"segments,omitempty"`
 	BdId          uint32   `protobuf:"varint,4,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`                           // Bridge Domain ID, 0-65535; 0 = direct encap (no BD), >0 = MAC learning enabled
 	InterfaceName string   `protobuf:"bytes,5,opt,name=interface_name,json=interfaceName,proto3" json:"interface_name,omitempty"` // Customer-facing interface name (resolved to ifindex internally)

@@ -92,12 +92,22 @@ func ValidateHeadendMode(mapType string, mode uint32) error {
 		ErrHeadendMode, mode, mapType, builtin, HeadendPluginBase, HeadendProgMax-1)
 }
 
-// MaxHeadendSegments is how many segments an entry with mode can carry.
+// headendModeEncapsL2 is H_ENCAPS_L2.
+const headendModeEncapsL2 = 3
+
+// MaxHeadendSegments is how many segments XDP can carry in this mode.
+// A BD peer can still take MaxSegments for flooding in tc mode.
 // H.Insert (non-reduced) also writes the original destination into the
 // SRH, so it takes one less than the SRH holds and drops every packet of
-// an entry with more.
+// an entry with more. H.Encaps.L2 puts an Ethernet header, an IPv6 header
+// and an SRH of all the segments in front of the frame: with 10 that is
+// 14 + 40 + 168 = 222 bytes, and bpf_xdp_adjust_head leaves 216 on a driver
+// with the usual 256 bytes of headroom (and in generic XDP), the rest being
+// the struct xdp_frame the kernel keeps there. So it takes 9, and drops
+// every frame of an entry with more. H.Encaps.L2.Red leaves the first
+// segment out of the SRH and takes 10.
 func MaxHeadendSegments(mode uint32) int {
-	if mode == headendModeInsert {
+	if mode == headendModeInsert || mode == headendModeEncapsL2 {
 		return MaxSegments - 1
 	}
 	return MaxSegments

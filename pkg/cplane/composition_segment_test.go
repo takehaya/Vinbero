@@ -1,6 +1,11 @@
 package cplane
 
-import "testing"
+import (
+	"testing"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+)
 
 // A composition output's segment list follows the headend entry's rule:
 // the first segment is the outer destination and must be a usable address,
@@ -34,5 +39,65 @@ func TestOutputSegmentsTakeAPackedContainerAfterTheFirst(t *testing.T) {
 		if (serr == nil) != tc.ok {
 			t.Errorf("%s: outputSegment = %v, want ok=%v", tc.name, serr, tc.ok)
 		}
+	}
+}
+
+// A tc-mode bridge domain can flood to a peer with all ten segments.
+// The XDP headroom limit must not prevent the composition from applying.
+func TestCompositionEVPNTenSegmentsWarns(t *testing.T) {
+	p, maps := compositionOps(t)
+	core, logs := observer.New(zap.WarnLevel)
+	p.logger = zap.New(core)
+	ten := []string{"fd00::1", "fd00::2", "fd00::3", "fd00::4", "fd00::5", "fd00::6", "fd00::7", "fd00::8", "fd00::9", "fd00::a"}
+	m := evpnUpdateSet(1, ten...)
+	v := m.EvpnForwards[0]
+	v.Mac, v.Flood = "", true
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	if len(maps.peerEntries) != 1 {
+		t.Fatalf("want one flood peer, got %v", maps.peerEntries)
+	}
+	for _, entry := range maps.peerEntries {
+		if entry.NumSegments != 10 || entry.FloodExclude != 0 {
+			t.Fatalf("want all ten segments on a flood peer, got %+v", entry)
+		}
+	}
+	m.DesiredRevision++
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	if logs.FilterField(zap.Int("limit", 9)).Len() != 1 {
+		t.Errorf("want one warning about XDP headroom, got %v", logs.All())
+	}
+	m.DesiredRevision++
+	v.Mac, v.Flood = "02:00:00:00:00:01", false
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	if logs.FilterField(zap.Bool("output_flood", false)).Len() != 1 {
+		t.Errorf("want a warning identifying the unicast-only output, got %v", logs.All())
+	}
+	// Two outputs can share a peer. The warning identifies the first
+	// output even when a later output enables flooding for that peer.
+	flood := evpnUpdateSet(1, ten...).EvpnForwards[0]
+	flood.Mac, flood.Flood = "", true
+	m.EvpnForwards = append(m.EvpnForwards, flood)
+	for _, firstFlood := range []bool{false, true} {
+		logs.TakeAll()
+		m.DesiredRevision++
+		if err := putComposition(p, m); err != nil {
+			t.Fatal(err)
+		}
+		if logs.FilterField(zap.Int("evpn_forward_index", 0)).FilterField(zap.Bool("output_flood", firstFlood)).Len() != 1 {
+			t.Errorf("want a warning identifying the first output, got %v", logs.All())
+		}
+		m.EvpnForwards[0], m.EvpnForwards[1] = m.EvpnForwards[1], m.EvpnForwards[0]
+	}
+	m.DesiredRevision++
+	m.EvpnForwards = m.EvpnForwards[:1]
+	v.Segments = append(ten, "fd00::b")
+	if err := putComposition(p, m); err == nil {
+		t.Error("accepted 11 segments")
 	}
 }

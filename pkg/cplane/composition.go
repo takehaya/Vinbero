@@ -18,6 +18,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
 	"github.com/takehaya/vinbero/sdk/go/cplane/gobgppath"
+	"go.uber.org/zap"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -482,7 +483,25 @@ func (p *PluginOps) applyComposition(txn *applyTxn, routesSuperseded bool) error
 	}
 	p.compositionHash = hash
 	p.compositionValid = true
+	p.warnEVPNHeadroom(d.peers)
 	return nil
+}
+
+// Warn once per changed composition, even if many MACs use the same peer.
+// A ten-segment flood peer can still receive copies in tc mode.
+func (p *PluginOps) warnEVPNHeadroom(peers []peerDesired) {
+	for i := range peers {
+		e := &peers[i].entry
+		limit := bpf.MaxHeadendSegments(uint32(e.Mode))
+		if int(e.NumSegments) <= limit {
+			continue
+		}
+		p.logger.Warn("EVPN output exceeds H.Encaps.L2 headroom in XDP: unicast and XDP flood copies can be dropped. This limit does not apply to tc flooding",
+			zap.Uint16("bd_id", e.BdId), zap.String("remote_src", netip.AddrFrom16(peers[i].remote).String()),
+			zap.Int("evpn_forward_index", i), zap.Bool("output_flood", e.FloodExclude == 0),
+			zap.Int("segments", int(e.NumSegments)), zap.Int("limit", limit))
+		return
+	}
 }
 
 func decodeAdvertisementNLRI(nlri gp.NLRI, w *v1.PluginBGPPath, r *AdvertisedRoute) error {
