@@ -222,13 +222,15 @@ To decide where a pointer may point, the check follows it along the control flow
 The check is coarser than the kernel verifier in a few ways, so it can reject code that never writes to an RO map:
 
 - A `__noinline` function has one analysis state for all its callers: each call's arguments and return value are merged into it, and the check visits its blocks again as that state grows.
-- On the stack, values shorter than 8 bytes are plain scalars, not followed constants or pointers, and CO-RE-relocated stack offsets count as unknown positions. A store at a position known only at run time (an array with a variable index) may be read back by any later or earlier read of the stack.
+- On the stack, a store that can reach only one position replaces what it held, and a store into part of a position that holds a pointer leaves a scalar. Values shorter than 8 bytes are plain scalars, not followed constants or pointers, and CO-RE-relocated stack offsets count as unknown positions. A store at a position known only at run time (an array with a variable index) may be read back by any later or earlier read of the stack.
+- A helper writes up to its length when that is a constant, up to its fixed output size, or up to the value size of a queue or stack map for `bpf_map_peek_elem` / `bpf_map_pop_elem`.
 - Values read from the context, and bytes a helper wrote to the stack, may be pointers.
 - Only the first 63 functions, in instruction order, whose address the program takes are told apart as callbacks. Any later one may be any of them, so a 64th function used as a callback with a pointer to its caller's stack can be rejected as a function that calls itself.
+- A pointer difference, an integer kfunc result and an 8-byte read from a map whose values hold no kptr are scalars, and a ring buffer reservation belongs to its map. An address left in an argument the called helper does not use does not mean the function is called.
 
 `vinbero plugin validate` fails on any RO violation it reports. On the server, `settings.validate.ro_enforce` chooses between `warn` (log the write and attempt to load the plugin; the default) and `enforce` (refuse the registration). The load that follows a warning still goes through the kernel verifier, which can refuse the program. A write that may reach an **integrity map**, or that the check cannot resolve on some path in the entry body, is refused even with `warn`. Integrity maps are the shared read-only maps whose contents the dispatch and scope checks trust (`pkg/bpf/plugin_validate.go`): `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_peer_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `tailcall_ctx_map`, `sid_aux_map`, `sid_function_map` and `sr_policy_map`. The four plugin `PROG_ARRAY`s are not read-only, so this check does not cover them; declared contents and tail calls are checked separately.
 
-The table below lists the patterns this rejects and what to write instead. The exact rules are in the comments of `pkg/bpf/plugin_dataflow.go`.
+The table below lists the patterns this rejects and what to write instead. The error reports a pointer that may also point into other memory, on another path or from another caller; the check does not tell those apart. The exact rules are in the comments of `pkg/bpf/plugin_dataflow.go`.
 
 | Rejected pattern | What to write instead |
 |---|---|

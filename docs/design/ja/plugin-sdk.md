@@ -222,13 +222,15 @@ pointer がどこを指し得るかは、制御フローに沿って追います
 この検査は kernel の verifier より粗いところがあり、RO map に書かないコードを拒否することがあります。
 
 - `__noinline` の関数は、すべての呼び出し元で 1 つの解析状態を共有します。各呼び出しの引数と戻り値をそこに合わせ、状態が変わると関数の block を解析し直します。
-- stack の 8 byte より短い値は、追う定数でも pointer でもない数値として扱い、CO-RE の再配置で offset が書き換わる stack アクセスは位置不明として扱います。実行時にしか決まらない位置への store (添字が変数の配列など) は、stack のどの読み込みにも、前後を問わず届き得るものとして扱います。
+- stack では、書き込み先が 1 か所に定まる store はその位置の前の値を置き換え、pointer が入った位置の一部だけへの store はその位置を数値にします。8 byte より短い値は、追う定数でも pointer でもない数値として扱い、CO-RE の再配置で offset が書き換わる stack アクセスは位置不明として扱います。実行時にしか決まらない位置への store (添字が変数の配列など) は、stack のどの読み込みにも、前後を問わず届き得るものとして扱います。
+- helper は、長さが定数ならその長さまで、固定の出力ならその大きさまで、`bpf_map_peek_elem` / `bpf_map_pop_elem` なら queue や stack の map の値の大きさまでを書きます。
 - context から読んだ値と、helper が stack に書いた byte は、pointer かもしれないものとして扱います。
 - callback として区別するのは、program が address を取る関数のうち、命令の順で最初の 63 個だけです。それより後の関数はどれでもあり得るものとして扱うので、64 個目以降の関数を callback にして呼び出し元の stack の pointer を渡すと、自分自身を呼ぶ関数として拒否されることがあります。
+- pointer 同士の差、kfunc が返した整数、kptr を含まないと判定できた map からの 8 byte の読み取りは数値として扱い、ring buffer の予約領域はその map に属します。呼び出した helper が使わない引数に残った address は、関数を呼んだことを意味しません。
 
 `vinbero plugin validate` は、報告した RO 違反があれば必ず失敗します。server では `settings.validate.ro_enforce` で、書き込みを log に残して load を試みる `warn` (既定) と、登録を拒否する `enforce` を選びます。`warn` の後の load も kernel の verifier を通るので、program が拒否されることがあります。**integrity map** に届き得る書き込みと、entry の本体で経路によっては書き込み先を求められない store は、`warn` でも登録できません。integrity map は dispatch と scope の検査が中身を信頼する read-only の共有 map (`pkg/bpf/plugin_validate.go`) です。該当するのは `fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`esi_peer_map`、`mup_uplink_v4_map`、`mup_uplink_v6_map`、`tailcall_ctx_map`、`sid_aux_map`、`sid_function_map`、`sr_policy_map` です。4 本の plugin 用 `PROG_ARRAY` は read-only ではないので、この検査の対象外です。宣言した中身と tail call は別に検査します。
 
-この検査が拒否する書き方と、その代わりの書き方を次の表に挙げます。厳密な規則は `pkg/bpf/plugin_dataflow.go` のコメントにあります。
+この検査が拒否する書き方と、その代わりの書き方を次の表に挙げます。pointer が別の経路や別の呼び出し元では別のメモリを指し得るときは、エラーがそのことを示します。検査はそれらを区別しません。厳密な規則は `pkg/bpf/plugin_dataflow.go` のコメントにあります。
 
 | 拒否される書き方 | 代わりの書き方 |
 |---|---|
