@@ -383,6 +383,9 @@ The check does not exclude transposition. FRR transposes the function uSID into 
 
 Interop with a third-party implementation is verified in `examples/interop-clab/scenarios/usid-l3vpn-2site/`. An FRR 10.2.1 usid-f3216 locator and a Vinbero uSID locator peer over iBGP, and the scenario checks label folding, the installation of H.Encaps.Red, ping in both directions, and, with tcpdump, that the wire carries no SRH in the Vinbero → FRR direction.
 
+[usid-te-3node](../../../examples/interop-clab/scenarios/usid-te-3node/README.md) adds a Linux uN as an SR Policy waypoint.
+It checks the IPv6 destination and packet length on both sides of the uN when the headend folds the service SID and when it carries the SID in an SRH.
+
 ## C-SID packet counters
 
 With `settings.enable_stats: true`, run `vinbero stats show`. Each counter counts a packet at most once, even across tail calls or if forwarding later fails.

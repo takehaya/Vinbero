@@ -232,9 +232,12 @@ func (w *NeighWatcher) Stop() {
 func (w *NeighWatcher) subscribeNeigh() (<-chan netlink.NeighUpdate, chan struct{}, error) {
 	updates := make(chan netlink.NeighUpdate, 256)
 	stop := make(chan struct{})
-	if err := w.subscribe(updates, stop, netlink.NeighSubscribeOptions{
-		ErrorCallback:     w.subSt.OnError,
-		ReceiveBufferSize: 1 << 20,
+	if err := netlinksub.Subscribe(func(force bool) error {
+		return w.subscribe(updates, stop, netlink.NeighSubscribeOptions{
+			ErrorCallback:          w.subSt.OnError,
+			ReceiveBufferSize:      1 << 20,
+			ReceiveBufferForceSize: force,
+		})
 	}); err != nil {
 		close(stop)
 		return nil, nil, fmt.Errorf("subscribe to neighbor updates: %w", err)

@@ -13,6 +13,8 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+
+	"go.uber.org/zap"
 )
 
 // Behavior selects the SID structure semantics. Classic and USID layouts
@@ -103,7 +105,8 @@ const (
 // no SID it mints is IPv4-mapped. The SID API refuses to install such a SID
 // (bpf.ValidateSIDPrefix), and the data plane never sees it as a destination.
 // It does not check uniqueness or runtime conflicts -- the manager handles
-// those.
+// those -- and a prefix holding loopback, link-local or multicast addresses
+// is only warned about at registration (warnUnroutable).
 func (l *Locator) Validate() error {
 	if err := l.ValidateStored(); err != nil {
 		return err
@@ -112,6 +115,36 @@ func (l *Locator) Validate() error {
 		return fmt.Errorf("%w: prefix %s would give IPv4-mapped SIDs", ErrInvalidLocator, l.Prefix)
 	}
 	return nil
+}
+
+// unroutableSIDRanges are the IPv6 ranges whose addresses a peer does not
+// route to: ::/127 holds the unspecified and the loopback address.
+var unroutableSIDRanges = []struct {
+	prefix netip.Prefix
+	kind   string
+}{
+	{netip.MustParsePrefix("::/127"), "unspecified or loopback"},
+	{netip.MustParsePrefix("fe80::/10"), "link-local"},
+	{netip.MustParsePrefix("ff00::/8"), "multicast"},
+}
+
+// warnUnroutable warns when l's prefix holds addresses a peer does not
+// route to, so SIDs minted from it may be ones a peer cannot reach (and the
+// VPN, MUP and EVPN routes that carry them are refused). It warns and does not refuse: a
+// locator registered by an earlier version keeps working.
+func (l *Locator) warnUnroutable(lg *zap.Logger) {
+	var kinds []string
+	for _, r := range unroutableSIDRanges {
+		if l.Prefix.Overlaps(r.prefix) {
+			kinds = append(kinds, r.kind)
+		}
+	}
+	if len(kinds) == 0 {
+		return
+	}
+	lg.Warn("the locator prefix holds addresses that peers do not route to, so its SIDs may be unreachable "+
+		"and VPN, MUP and EVPN routes that carry one are refused; use a global unicast prefix",
+		zap.String("locator", l.Name), zap.String("prefix", l.Prefix.String()), zap.Strings("kinds", kinds))
 }
 
 // mintsIPv4Mapped reports whether some function value gives a SID in
