@@ -167,7 +167,7 @@ func PendingFamilyReason(fam bgp.Family) string {
 
 // FamiliesPending reports whether b declares families and this run has none
 // of them (PendingFamilyReason). Such a binding, restored from the state
-// file, waits: it is in no index, so it imports nothing, and auto-advertise
+// file, waits: it imports nothing, its RD cannot resolve to it, and auto-advertise
 // installs no service SID for it and redistributes nothing, until a start
 // has one of its families. A binding without families, and a binding with at
 // least one family of this run, is not waiting.

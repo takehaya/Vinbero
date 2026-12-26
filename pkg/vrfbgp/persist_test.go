@@ -234,3 +234,22 @@ func TestRestore_DoesNotRecheckRouteTargets(t *testing.T) {
 		t.Fatalf("Restore: %v", err)
 	}
 }
+
+func TestWaitingBindingKeepsSharedRDAmbiguous(t *testing.T) {
+	m := NewManager()
+	const rd = "65000:1"
+	waiting := Binding{VRFName: "waiting", RD: rd, Families: map[bgp.Family]FamilyPolicy{"gone_opaque": {}}}
+	active := Binding{VRFName: "active", RD: rd, Families: map[bgp.Family]FamilyPolicy{bgp.FamilyMUPIPv4: {}}}
+	if err := m.Restore([]Binding{waiting, active}); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := m.BindingByRD(rd); ok {
+		t.Errorf("shared RD resolved to %s while one binding waits", b.VRFName)
+	}
+	if err := m.Unbind(waiting.VRFName); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok := m.BindingByRD(rd); !ok || b.VRFName != active.VRFName {
+		t.Errorf("RD after unbind = %q, %v", b.VRFName, ok)
+	}
+}
