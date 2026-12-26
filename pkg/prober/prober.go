@@ -21,11 +21,37 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
 )
+
+// Policy is shared by all targets using one SR Policy. A successful map
+// update publishes one immutable snapshot for the next probe round.
+type Policy struct {
+	current atomic.Pointer[[]netip.Addr]
+}
+
+func (p *Policy) Publish(segments []netip.Addr) {
+	snapshot := slices.Clone(segments)
+	p.current.Store(&snapshot)
+}
+
+// Transport returns a read-only snapshot of the installed transport.
+func (t Target) Transport() []netip.Addr {
+	if t.Policy != nil {
+		if prefix := t.Policy.current.Load(); prefix != nil && len(*prefix) > 0 {
+			if len(t.Segments) == 0 {
+				return *prefix
+			}
+			return slices.Concat(*prefix, t.Segments)
+		}
+	}
+	return t.Segments
+}
 
 // Target names one probeable path of a group. Segments are the transport
 // hops the probe must traverse (usually the member's segment list minus the
@@ -35,6 +61,7 @@ import (
 // that could never succeed.
 type Target struct {
 	PathIndex uint8
+	Policy    *Policy
 	Segments  []netip.Addr
 	Dst       netip.Addr
 }
@@ -90,6 +117,7 @@ type Config struct {
 
 type pathState struct {
 	target Target
+	source Target
 	token  uint16
 	seq    uint16
 	// rounds counts probes sent on this path; unlike seq it does not
@@ -205,15 +233,20 @@ func (p *Prober) Register(groupID uint32, targets []Target) {
 	}
 	gs := &groupState{}
 	for _, t := range targets {
+		source := t
+		t.Segments = t.Transport()
+		t.Policy = nil
 		if q := carried[targetKey(t)]; len(q) > 0 && q[0].probeable {
 			prev := q[0]
 			carried[targetKey(t)] = q[1:]
+			prev.source = source
 			prev.target = t // adopt the (possibly moved) path index
 			gs.paths = append(gs.paths, prev)
 			continue
 		}
 		ps := &pathState{
 			target:    t,
+			source:    source,
 			up:        true,
 			probeable: probeable(t.Dst),
 			// Random from birth: an all-zero cookie pair would make the
@@ -329,6 +362,25 @@ func (p *Prober) Stop() {
 	p.wire.release()
 }
 
+// refreshTransportLocked discards the previous journey's verdict and
+// reply window just as registering a different target would. Keep the
+// token: the first probe on the new journey gets a fresh cookie.
+func (ps *pathState) refreshTransportLocked() bool {
+	if ps.source.Policy == nil {
+		return false
+	}
+	segments := ps.source.Transport()
+	if slices.Equal(ps.target.Segments, segments) {
+		return false
+	}
+	wasDown := !ps.up
+	ps.target.Segments = segments
+	ps.up = true
+	ps.rounds, ps.missStreak, ps.okStreak = 0, 0, 0
+	ps.sentAt, ps.lastReply, ps.rtt = time.Time{}, time.Time{}, 0
+	return wasDown
+}
+
 // tick runs one probe round: for every probeable path, first judge the
 // previous round (reply seen or not), then emit the next probe. Judging at
 // send time gives every probe exactly one interval to be answered.
@@ -351,6 +403,9 @@ func (p *Prober) tick(now time.Time) {
 		for _, ps := range gs.paths {
 			if !ps.probeable {
 				continue
+			}
+			if ps.refreshTransportLocked() {
+				changed = true
 			}
 			if !ps.sentAt.IsZero() {
 				if ps.judgeLocked(p.cfg.Multiplier) {

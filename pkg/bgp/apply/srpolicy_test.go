@@ -11,6 +11,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/prober"
 )
 
 // fakePolicyMap records the writes the table makes to the data plane.
@@ -31,6 +32,7 @@ type fakePolicyMap struct {
 }
 
 type upsertCall struct {
+	fold      bpf.PolicyFold
 	id        uint32
 	transport []netip.Addr
 }
@@ -39,8 +41,8 @@ func newFakePolicyMap() *fakePolicyMap {
 	return &fakePolicyMap{current: map[uint32][]netip.Addr{}}
 }
 
-func (f *fakePolicyMap) UpsertSRPolicy(id uint32, transport []netip.Addr) error {
-	f.upserts = append(f.upserts, upsertCall{id, transport})
+func (f *fakePolicyMap) UpsertSRPolicyWithFold(id uint32, transport []netip.Addr, fold bpf.PolicyFold) error {
+	f.upserts = append(f.upserts, upsertCall{fold, id, transport})
 	if f.upsertErr != nil {
 		return f.upsertErr
 	}
@@ -478,4 +480,29 @@ func TestSRPolicyTable_IDsSurviveRestart(t *testing.T) {
 			t.Error("table must still allocate ids after a failed read")
 		}
 	})
+}
+
+func TestPolicyFoldChangesWithoutChangingTransport(t *testing.T) {
+	tbl, fm := newTestTable()
+	c := bgpCand(1, 100, "fc00:0:1::")
+	apply := func() { tbl.apply(policy(100, "2001:db8::2", c), testSource, false) }
+	apply()
+	c.SegmentMeta = []bgp.SRPolicySegmentMeta{{EndpointBehavior: 0x2b, Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}}}
+	apply()
+	apply()
+	if len(fm.upserts) != 2 || fm.upserts[0].fold != (bpf.PolicyFold{}) || fm.upserts[1].fold != (bpf.PolicyFold{Offset: 6, KindCSID: 2, BlockLen: 4}) {
+		t.Fatalf("want a single additional write for a changed fold: %+v", fm.upserts)
+	}
+	tr := prober.Target{Policy: tbl.probePolicy(fm.upserts[0].id)}
+	c = makeReplaceCandidate(1, 100, 1, 2)
+	fm.upsertErr = errors.New("write failed")
+	apply()
+	if !slices.Equal(tr.Transport(), segs("fc00:0:1::")) {
+		t.Fatalf("failed update changed probe: %v", tr.Transport())
+	}
+	fm.upsertErr = nil
+	tbl.retryFailed()
+	if got := fm.upserts[len(fm.upserts)-1]; got.fold != (bpf.PolicyFold{Offset: 12, KindCSID: bpf.FoldReplace | 4, BlockLen: 6}) || !slices.Equal(tr.Transport(), got.transport) {
+		t.Fatalf("retry did not publish REPLACE transport and fold together: %+v", got)
+	}
 }

@@ -115,73 +115,24 @@ func TestSRPolicyReplaceCSID_PackAndInstall(t *testing.T) {
 
 func TestSRPolicyReplaceCSID_ProberDoesNotSliceContainers(t *testing.T) {
 	endpoint := netip.MustParseAddr("fd00::2")
-	cases := []struct {
-		name      string
-		csids     []uint32
-		wantProbe func(segs []netip.Addr) []netip.Addr
-	}{
-		{
-			name:  "1-hop REPLACE probes endpoint directly",
-			csids: []uint32{0x11110001},
-			wantProbe: func([]netip.Addr) []netip.Addr {
-				return nil
-			},
-		},
-		{
-			name:  "2-hop REPLACE probes via [H0, ::]",
-			csids: []uint32{0x11110001, 0x11110002},
-			wantProbe: func(segs []netip.Addr) []netip.Addr {
-				return []netip.Addr{segs[0], netip.IPv6Unspecified()}
-			},
-		},
-		{
-			name:  "3-hop REPLACE probes via [H0, C(H1)]",
-			csids: []uint32{0x11110001, 0x11110002, 0x11110003},
-			wantProbe: func(segs []netip.Addr) []netip.Addr {
-				return []netip.Addr{segs[0], packedContainer32(0, 0, 0, 0x11110002)}
-			},
-		},
-		{
-			name:  "6-hop REPLACE probes via [H0, C(H1..H4), ::]",
-			csids: []uint32{0x11110001, 0x11110002, 0x11110003, 0x11110004, 0x11110005, 0x11110006},
-			wantProbe: func(segs []netip.Addr) []netip.Addr {
-				return []netip.Addr{
-					segs[0],
-					packedContainer32(0x11110005, 0x11110004, 0x11110003, 0x11110002),
-					netip.IPv6Unspecified(),
-				}
-			},
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			fh := newFakeHeadend()
-			a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
-			fp := newFakeProber()
-			a.SetProber(fp)
-
-			c := makeReplaceCandidate(1, 100, tc.csids...)
-			a.Apply(bgp.RouteEvent{SRPolicy: &bgp.SRPolicy{
-				Color:      100,
-				Endpoint:   endpoint,
-				Candidates: []bgp.CandidatePath{c},
-			}})
-			a.Apply(coloredVPNEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", endpoint.String(), 100))
-
-			trigger := fh.v4created["10.0.0.0/24"]
-			targets := fp.registered[trigger.GroupId]
-			if len(targets) != 1 {
-				t.Fatalf("targets = %+v, want 1 target", targets)
-			}
-			want := tc.wantProbe(c.SegmentList)
-			if !slices.Equal(targets[0].Segments, want) {
-				t.Fatalf("probe Segments =\n  %v\nwant:\n  %v", targets[0].Segments, want)
-			}
-			if targets[0].Dst != endpoint {
-				t.Fatalf("probe Dst = %v, want %v", targets[0].Dst, endpoint)
-			}
-		})
+	for _, count := range []int{1, 2, 3, 5, 6, 12} {
+		fh := newFakeHeadend()
+		a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+		fp := newFakeProber()
+		a.SetProber(fp)
+		csids := make([]uint32, count)
+		for i := range csids {
+			csids[i] = 0x11110001 + uint32(i)
+		}
+		c := makeReplaceCandidate(1, 100, csids...)
+		a.Apply(bgp.RouteEvent{SRPolicy: &bgp.SRPolicy{Color: 100, Endpoint: endpoint, Candidates: []bgp.CandidatePath{c}}})
+		a.Apply(coloredVPNEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", endpoint.String(), 100))
+		trigger := fh.v4created["10.0.0.0/24"]
+		targets := fp.registered[trigger.GroupId]
+		want := a.srPolicy.byKey[policyKey{color: 100, endpoint: endpoint}].installed
+		if len(targets) != 1 || targets[0].Dst != endpoint || !slices.Equal(targets[0].Transport(), want) {
+			t.Fatalf("%d hops: targets %+v, want %v to %s", count, targets, want, endpoint)
+		}
 	}
 }
 
