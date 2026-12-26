@@ -66,6 +66,9 @@ type Config struct {
 	// A disabled advertisement still needs an empty declaration to
 	// withdraw the previous instance's routes.
 	advertiseWarning string
+	// vrfWarnings name the VRFs the configuration gives that a
+	// registration granting no VRFs cannot hold (warnUngrantedVRF).
+	vrfWarnings []string
 	// HeadendGroups declares the headends under an input policy one group
 	// per prefix (Client.ApplyGroups) rather than as one composition, so a
 	// route change costs the prefixes it touches.
@@ -143,6 +146,21 @@ func (r Routing) resolveHeadendVRF(granted []string) (string, error) {
 	return *r.HeadendVRF, nil
 }
 
+// warnUngrantedVRF warns about a VRF the configuration gives when the
+// registration grants capabilities, including need, the one that uses the
+// VRF, but no VRFs: the host refuses every headend entry, decap SID and
+// advertisement in such a VRF. Only a headend entry may name the global
+// VRF without a grant, so the caller leaves headend_vrf "global" out. The VRF checks read an empty list as no
+// limit, which zero Grants (no capabilities either, as from a caller
+// without a registration) need. Such a configuration was accepted before,
+// so it gets a warning at Configure rather than a refusal.
+func (c *Config) warnUngrantedVRF(key, vrf, need string, g cplane.Grants) {
+	if vrf == "" || len(g.VRFs) > 0 || !slices.Contains(g.Capabilities, need) {
+		return
+	}
+	c.vrfWarnings = append(c.vrfWarnings, key+" "+vrf+": the registration grants no VRFs, so the host refuses what names it")
+}
+
 func (r Routing) resolveHeadendSource() (string, error) {
 	if r.HeadendSource == nil {
 		return "", nil
@@ -184,6 +202,7 @@ func (r Routing) resolveSIDFields(g cplane.Grants, c *Config) error {
 		return fmt.Errorf("routing.decap_vrf %s is outside the registration's VRFs (%s)", *r.DecapVRF, strings.Join(g.VRFs, ", "))
 	}
 	c.DecapVRF = *r.DecapVRF
+	c.warnUngrantedVRF("routing.decap_vrf", c.DecapVRF, cplane.CapabilityLocalSID, g)
 	return nil
 }
 
@@ -254,7 +273,9 @@ func (r Routing) resolveAdvertiseFields(g cplane.Grants, c *Config) error {
 			return err
 		}
 		c.advertiseWarning = "advertisements disabled: " + err.Error()
+		return nil
 	}
+	c.warnUngrantedVRF("routing.vrf", c.VRF, cplane.CapabilityAdvertise, g)
 	return nil
 }
 
@@ -332,7 +353,10 @@ func (r Routing) resolveReceiveMetadataFilters(c *Config) error {
 //     Invalid metadata disables only advertisements when a headend can run.
 //
 // A value the configuration gives must lie within the grant on its axis
-// whenever the registration grants anything there. The check is advisory:
+// whenever the registration grants anything there. A decap_vrf, a vrf or a
+// headend_vrf other than the global VRF, given while the registration
+// grants the capability that uses it but no VRFs, is logged as a warning
+// when the controller starts. The check is advisory:
 // it reports the conflict at Configure, and the host still enforces the
 // registration on every declaration.
 func (r Routing) Resolve(g cplane.Grants) (Config, error) {
@@ -346,6 +370,9 @@ func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 	}
 	if c.HeadendVRF, err = r.resolveHeadendVRF(g.VRFs); err != nil {
 		return Config{}, err
+	}
+	if c.HeadendVRF != "global" {
+		c.warnUngrantedVRF("routing.headend_vrf", c.HeadendVRF, cplane.CapabilityHeadend, g)
 	}
 	if c.HeadendSource, err = r.resolveHeadendSource(); err != nil {
 		return Config{}, err

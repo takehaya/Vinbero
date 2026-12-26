@@ -276,7 +276,10 @@ locator, VRF or slot outside its scope fails registration with an error naming
 both values. When the registration lists several candidates and the
 configuration names none, registration fails and asks for one. An axis the
 registration grants nothing on is not checked; the host still refuses every
-declaration outside the scope. The behavior of a configuration that advertises
+declaration outside the scope. A `decap_vrf` or `vrf`, or a `headend_vrf` other
+than the global VRF, given while the registration grants the capability that
+uses it (`local_sid`, `advertise`, `headend`) but no VRFs, is logged as a
+warning at start, since the host refuses everything in that VRF. The behavior of a configuration that advertises
 is checked even when the registration claims nothing: the host advertises only
 a codepoint the registration claims (or End.DT4, the VPNv4 default), so a
 sending configuration with an unclaimed behavior, the `0x8001` fallback

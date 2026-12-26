@@ -243,6 +243,7 @@ key は上の名前と完全に一致し、1 回だけ現れる必要があり�
 登録が claim していない behavior、headend scope の外の受信 prefix、scope の外の locator、VRF、slot を与えると、登録は両方の値を示す error で失敗します。
 登録が複数の候補を挙げていて設定がどれも指定しないときは、登録が失敗し、1 つを指定するよう求めます。
 登録が何も許可していない軸は検査しませんが、host は scope の外の宣言をすべて拒否します。
+登録が、その key を使う capability (`local_sid`、`advertise`、`headend`) を許可していて VRF を 1 つも許可していないときに、`decap_vrf` か `vrf`、または global VRF 以外の `headend_vrf` を設定すると、起動時に warning を log に出します。host はその VRF のものをすべて拒否するためです。
 広告する設定の behavior は、登録が何も claim していなくても検査します。
 host が広告するのは、登録が claim した codepoint か、VPNv4 の既定値の End.DT4 だけです。
 そのため、claim していない behavior を持つ送信の設定は、`0x8001` の fallback も含めて登録に失敗し、`--behavior` を求められます。
