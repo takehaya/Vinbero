@@ -108,7 +108,7 @@ type PluginOps struct {
 	// restoredState is when the restored groups go (groups_restored.go).
 	// Guarded by mu.
 	restoredState restoredState
-	// restoredHoldOverride replaces restoredHoldAfterDecision in tests.
+	// restoredHoldOverride replaces restoredHold in tests.
 	// Guarded by applyMu.
 	restoredHoldOverride time.Duration
 	// takeoverKeepsEVPN: the takeover of a first start under graceful

@@ -25,7 +25,7 @@ func (m *MapOperations) SidHeldForInstall(prefix string, owner OwnerTag, id sidh
 	if err != nil {
 		return false, err
 	}
-	held := exists && cur == heldSidEntry
+	held := m.sidHeldLocked(key, cur, exists)
 	if held {
 		row, hasRow, err := m.sidIdentRow(key)
 		if err != nil {

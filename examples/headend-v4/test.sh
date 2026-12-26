@@ -108,8 +108,8 @@ check "the global entry is listed" test "$(listed_vrf 172.0.2.0/24 global)" = gl
 check "the same prefix is listed in hv4-tenant" test "$(listed_vrf 172.0.2.0/24 hv4-tenant)" = hv4-tenant
 check "--vrf lists that VRF only" test "$(vb hv4 list --vrf hv4-tenant | awk 'NR > 1' | wc -l)" = 1
 
-# The data plane looks up the global VRF only: traffic still takes the
-# global entry.
+# The ingress port has no access circuit, so its packets enter in the global
+# VRF and still take the global entry.
 test_ping_with_counter "$ns_host1" 172.0.2.1 "host1 -> host2 (global entry, with a hv4-tenant entry present)"
 
 check "a VRF holding a headend entry is not deleted" fails vb vrf delete --name hv4-tenant
