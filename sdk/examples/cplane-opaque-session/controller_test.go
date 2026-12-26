@@ -899,3 +899,26 @@ func TestController_EndpointWord(t *testing.T) {
 		t.Fatalf("warnings %v", warnings)
 	}
 }
+
+// A received SID that no node can have would make the host refuse the whole
+// headend set; the route builds no headend entry, but its version still
+// counts for the agreed version.
+func TestController_LeavesOutSIDsNoNodeHas(t *testing.T) {
+	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: newFakeHost()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sid := range []string{"fe80:1:1:1::", "ff0e:1:1:1::"} {
+		ev := peerSession(t, "10.2.0.0/24", 1, 2)
+		ev.Route.SRv6SID = sid
+		ctrl.view.Apply([]cplane.Event{ev})
+		byPrefix, agreed := ctrl.collectEvaluated()
+		if len(byPrefix) != 0 || agreed != 2 {
+			t.Errorf("SID %s: entries %+v, agreed version %d; want none and 2", sid, byPrefix, agreed)
+		}
+	}
+	ctrl.view.Apply([]cplane.Event{peerSession(t, "10.2.0.0/24", 1, 2)})
+	if byPrefix, _ := ctrl.collectEvaluated(); len(byPrefix) != 1 {
+		t.Fatalf("a SID a node can have built %+v", byPrefix)
+	}
+}

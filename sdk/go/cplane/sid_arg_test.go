@@ -213,3 +213,19 @@ func TestLocalSIDArgumentFeatureGateAndCodecRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestIsSRv6NodeAddr(t *testing.T) {
+	for _, s := range []string{"fd00::1", "2001:db8::1", "fc00:1:2::"} {
+		if !cplane.IsSRv6NodeAddr(netip.MustParseAddr(s)) {
+			t.Errorf("%s refused", s)
+		}
+	}
+	for _, s := range []string{"10.0.0.1", "::ffff:10.0.0.1", "::", "::1", "fe80::1", "fe80::1%eth0", "ff02::1", "ff0e::1"} {
+		if cplane.IsSRv6NodeAddr(netip.MustParseAddr(s)) {
+			t.Errorf("%s taken", s)
+		}
+	}
+	if cplane.IsSRv6NodeAddr(netip.Addr{}) {
+		t.Error("the zero Addr taken")
+	}
+}

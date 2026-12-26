@@ -381,6 +381,10 @@ type evaluatedRoute struct {
 	source  uint64
 	agreed  uint8
 	matched bool
+	// noEntry is a matched route whose SID, with the argument written
+	// in, cannot name a node: it counts for the agreed version, but its
+	// entry would make the host refuse the whole headend set.
+	noEntry bool
 }
 
 // Controller drives bidirectional cooperative negotiation over a custom opaque
@@ -823,7 +827,7 @@ func (c *Controller) collectEvaluated() (map[string]evaluatedRoute, uint8) {
 		if !ev.matched {
 			continue
 		}
-		if c.cfg.receives {
+		if c.cfg.receives && !ev.noEntry {
 			byPrefix[ev.entry.TriggerPrefix] = ev
 		}
 		if ev.agreed > bestAgreed {
@@ -946,6 +950,9 @@ func (c *Controller) evaluatePeerRoute(r cplane.Route) evaluatedRoute {
 	if err != nil {
 		c.log(cplane.LogWarn, "opaque-session WithSIDArgument: "+err.Error())
 		return evaluatedRoute{}
+	}
+	if !cplane.IsSRv6NodeAddr(targetSID) {
+		return evaluatedRoute{agreed: agreed, matched: true, noEntry: true}
 	}
 	return evaluatedRoute{
 		entry: cplane.HeadendEntry{

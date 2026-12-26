@@ -268,6 +268,8 @@ argument 付きの SRv6 behavior (`LOC:FUNC:ARG::`、RFC 8986 §3.1) を確保�
 受信側では、decode した `SID Structure` Sub-Sub-TLV が `Route.SIDStructure` に入ります。
 `WithSIDArgument` / `ExtractSIDArgument` は argument の bit を fail-closed で埋め込み、読み取ります。
 structure が無いもの、transposition を使う layout、`AL=0` を含む `ArgumentLen < required` は拒否します。
+host は受信した SID を peer が送ったまま渡しますが、最初の segment が node を指せない entry (IPv4-mapped、`::`、`::1`、link-local、multicast) を 1 つでも含む headend の宣言は全体を拒否します。
+この判定は `IsSRv6NodeAddr` で行えます。同梱の opaque controller は、argument を書き込んだ後の segment がこれを満たさない route を除外します。
 
 SID の entry を変更または削除する前に、host はそれを参照する広告を withdraw します。
 withdraw に失敗すると、公開と再試行の間も含めて、SID の変更を拒否します。

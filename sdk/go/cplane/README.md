@@ -277,7 +277,12 @@ effective layout in `LocalSIDAllocated.SIDStructure`, and stamps the matching
 receiving side, `Route.SIDStructure` carries the decoded `SID Structure`
 Sub-Sub-TLV, and `WithSIDArgument` / `ExtractSIDArgument` embed and read
 argument bits fail-closed (refusing missing structures, transposed layouts, or
-`ArgumentLen < required`, including `AL=0`).
+`ArgumentLen < required`, including `AL=0`). The host hands a received SID on
+as the peer sent it, but refuses a whole headend declaration with one entry
+whose first segment cannot name a node (IPv4-mapped, `::`, `::1`, link-local
+or multicast); `IsSRv6NodeAddr` makes that check, and the bundled opaque
+controllers leave out a route whose segment, with the argument written in,
+fails it.
 
 Before changing or removing a SID entry, the host withdraws advertisements
 referencing it. A failed withdrawal refuses the SID change, including during
