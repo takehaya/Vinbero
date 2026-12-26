@@ -207,6 +207,9 @@ func (s *Headendv6Server) protoToEntry(headend *v1.Headendv6) (*bpf.HeadendEntry
 	// must fit the 16-byte SID: max 11. The BPF drops anything larger, so reject
 	// it here for a create-time error instead of a silent per-packet drop.
 	if headend.ArgsOffset > 11 {
+		if headend.Mode == v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP6_D {
+			return nil, fmt.Errorf("args_offset must be 1-11 for H_M_GTP6_D, got %d", headend.ArgsOffset)
+		}
 		return nil, fmt.Errorf("args_offset must be 0-11, got %d", headend.ArgsOffset)
 	}
 	// It writes them into the last SID, so offset 0 would overwrite that

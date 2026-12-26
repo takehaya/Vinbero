@@ -26,8 +26,14 @@ func (s *Session) PushPolicy(_ context.Context, p bgp.SRPolicy) error {
 	if err != nil {
 		return err
 	}
-	return s.addAndTrack(srv, path,
-		srPolicyAdvKey(p.Color, p.Endpoint, p.Candidates[0].Distinguisher))
+	if err := s.addAndTrack(srv, path,
+		srPolicyAdvKey(p.Color, p.Endpoint, p.Candidates[0].Distinguisher)); err != nil {
+		return err
+	}
+	// Only the first segment must name a node: it is the outer destination
+	// at the headend, and a later one may be a packed C-SID container.
+	s.warnUnroutable("SR Policy", advAddr{"segment 0", p.Candidates[0].SegmentList[0].String()})
+	return nil
 }
 
 // WithdrawPolicy removes a previously advertised SR Policy. Withdrawing one

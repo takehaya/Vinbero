@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
+	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/vpnid"
@@ -15,6 +17,78 @@ import (
 )
 
 var _ bgp.EVPNController = (*Session)(nil)
+
+// advAddr is an address field of a route being advertised, for
+// warnUnroutable.
+type advAddr struct {
+	field, raw string
+}
+
+// maxUnroutableWarned bounds unroutableWarned: past it, a further address is
+// not warned about.
+const maxUnroutableWarned = 1024
+
+// unroutableWarned holds the addresses already warned about, by route kind
+// and field, so an address that many routes share (one SID, one next hop)
+// is logged once. It holds only addresses that drew a warning.
+var unroutableWarned = struct {
+	sync.Mutex
+	seen map[string]struct{}
+}{seen: make(map[string]struct{})}
+
+// unroutableReason says why a peer cannot send to a, or "" when it can.
+// The EVPN encoders refuse a next hop that is not IPv6, IPv4-mapped or ::
+// and every SID that bgp.ValidateSRv6SID refuses; a loopback, link-local
+// or multicast next hop is accepted and only warned about, so a route
+// advertised today still is.
+func unroutableReason(a netip.Addr) string {
+	switch {
+	case a.IsUnspecified():
+		return "unspecified"
+	case a.Is4In6():
+		return "IPv4-mapped"
+	case a.IsLoopback():
+		return "loopback"
+	case a.IsLinkLocalUnicast():
+		return "link-local"
+	case a.IsMulticast():
+		return "multicast"
+	}
+	return ""
+}
+
+// warnUnroutable warns, once per route kind, field and address, about an
+// address of a route just advertised that a peer cannot send to. The
+// address is taken as it goes on the wire, without a zone, so two
+// spellings of one address are warned about once. An address that is empty
+// or does not parse is the encoder's to refuse.
+func (s *Session) warnUnroutable(route string, addrs ...advAddr) {
+	for _, f := range addrs {
+		a, err := netip.ParseAddr(f.raw)
+		if err != nil {
+			continue
+		}
+		a = a.WithZone("")
+		why := unroutableReason(a)
+		if why == "" || !firstUnroutable(route+" "+f.field+" "+a.String()) {
+			continue
+		}
+		s.logger.Warn("an advertised route carries an address that peers cannot send to; it is advertised as given",
+			zap.String("route", route), zap.String("field", f.field), zap.String("address", f.raw),
+			zap.String("reason", why))
+	}
+}
+
+// firstUnroutable records key and reports whether it is new.
+func firstUnroutable(key string) bool {
+	unroutableWarned.Lock()
+	defer unroutableWarned.Unlock()
+	if _, ok := unroutableWarned.seen[key]; ok || len(unroutableWarned.seen) >= maxUnroutableWarned {
+		return false
+	}
+	unroutableWarned.seen[key] = struct{}{}
+	return true
+}
 
 // PushEVPNMac advertises a local EVPN RT2 (MAC/IP) into the BGP RIB. The
 // path is recorded under the {RD, EthernetTag, MAC, IPAddr} key so a
@@ -33,7 +107,11 @@ func (s *Session) pushEVPNMacAs(_ context.Context, r bgp.EVPNRoute, producer str
 	if err != nil {
 		return err
 	}
-	return s.addAndTrackAs(srv, path, evpnAdvKey(r.RD, r.EthernetTag, r.MAC, r.IPAddr), producer)
+	if err := s.addAndTrackAs(srv, path, evpnAdvKey(r.RD, r.EthernetTag, r.MAC, r.IPAddr), producer); err != nil {
+		return err
+	}
+	s.warnUnroutable("EVPN RT2", advAddr{"next_hop", r.NextHop})
+	return nil
 }
 
 // WithdrawEVPNMac removes a previously advertised RT2. Withdrawing one that
@@ -91,7 +169,11 @@ func (s *Session) pushEVPNInclusiveMulticastAs(_ context.Context, r bgp.EVPNRout
 	if err != nil {
 		return err
 	}
-	return s.addAndTrackAs(srv, path, evpnImetKey(r.RD, r.EthernetTag), producer)
+	if err := s.addAndTrackAs(srv, path, evpnImetKey(r.RD, r.EthernetTag), producer); err != nil {
+		return err
+	}
+	s.warnUnroutable("EVPN RT3", advAddr{"next_hop", r.NextHop})
+	return nil
 }
 
 // WithdrawEVPNInclusiveMulticast removes a previously advertised RT3.
@@ -371,7 +453,11 @@ func (s *Session) pushEVPNEthernetSegmentAs(_ context.Context, r bgp.EVPNRoute, 
 	if err != nil {
 		return err
 	}
-	return s.addAndTrackAs(srv, path, evpnEsKey(r.RD, r.ESI), producer)
+	if err := s.addAndTrackAs(srv, path, evpnEsKey(r.RD, r.ESI), producer); err != nil {
+		return err
+	}
+	s.warnUnroutable("EVPN RT4", advAddr{"next_hop", r.NextHop})
+	return nil
 }
 
 // WithdrawEVPNEthernetSegment removes a previously advertised RT4. Withdrawing
@@ -458,7 +544,11 @@ func (s *Session) pushEVPNEthernetADAs(_ context.Context, r bgp.EVPNRoute, produ
 	if err != nil {
 		return err
 	}
-	return s.addAndTrackAs(srv, path, evpnAdKey(r.RD, r.ESI, r.EthernetTag), producer)
+	if err := s.addAndTrackAs(srv, path, evpnAdKey(r.RD, r.ESI, r.EthernetTag), producer); err != nil {
+		return err
+	}
+	s.warnUnroutable("EVPN RT1", advAddr{"next_hop", r.NextHop})
+	return nil
 }
 
 // WithdrawEVPNEthernetAD removes a previously advertised RT1. Withdrawing one
@@ -567,7 +657,11 @@ func (s *Session) PushEVPNIPPrefix(_ context.Context, r bgp.EVPNRoute) error {
 	if err != nil {
 		return err
 	}
-	return s.addAndTrack(srv, path, key)
+	if err := s.addAndTrack(srv, path, key); err != nil {
+		return err
+	}
+	s.warnUnroutable("EVPN RT5", advAddr{"next_hop", r.NextHop})
+	return nil
 }
 
 // WithdrawEVPNIPPrefix removes a previously advertised RT5. Withdrawing one
@@ -590,7 +684,11 @@ func (p *ProducerSession) PushEVPNIPPrefix(_ context.Context, r bgp.EVPNRoute) e
 	if err != nil {
 		return err
 	}
-	return p.session.addAndTrackAs(srv, path, key, p.producer)
+	if err := p.session.addAndTrackAs(srv, path, key, p.producer); err != nil {
+		return err
+	}
+	p.session.warnUnroutable("EVPN RT5", advAddr{"next_hop", r.NextHop})
+	return nil
 }
 
 // WithdrawEVPNIPPrefix withdraws an EVPN RT5 route owned by this producer,

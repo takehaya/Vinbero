@@ -220,7 +220,7 @@ sequenceDiagram
 
 SR Policy が未着またはwithdrawの場合、sr_policy_map の lookup が miss し、経路は bare な service SID へ fallback します。policy_id は steering 経路を refcount し、参照も candidate も無くなった時点で回収して再利用します。
 
-`SrPolicyCreate` に `advertise: true` を指定すると、ローカル定義の policy を distinguisher 0 としてそのまま BGP へ広報できます。同じ `{color, endpoint}` の distinguisher 0 に対しては、`SrPolicyCreate{advertise: true}` と `BgpAdvertiseSrPolicy` (`BgpWithdrawSrPolicy` を含む) は互いを拒否し、片方の service だけが広報を管理します。広報には in-process の BGP speaker (`--bgp-enabled`) と有効な IPv6 の `bgp.global.next_hop` が必要です。ローカルの policy は広報の検査より先に適用されるため、広報がエラーになってもローカルの policy は残ることがあります。
+`SrPolicyCreate` に `advertise: true` を指定すると、ローカル定義の policy を distinguisher 0 としてそのまま BGP へ広報できます。同じ `{color, endpoint}` の distinguisher 0 に対しては、`SrPolicyCreate{advertise: true}` と `BgpAdvertiseSrPolicy` (`BgpWithdrawSrPolicy` を含む) は互いを拒否し、片方の service だけが広報を管理します。広報には in-process の BGP speaker (`--bgp-enabled`) と有効な IPv6 の `bgp.global.next_hop` が必要です。ローカルの policy は広報の検査より先に適用されるため、広報がエラーになってもローカルの policy は残ることがあります。最初の segment は policy を入れた headend での外側の宛先です。それが loopback、link-local、multicast の address のように、ほかの node から届かない address のときも、広報はそのまま送り、vinberod は address ごとに多くても 1 回 warning を出します。2 番目以降の segment は packed C-SID container でもよいので、この検査をしません。
 
 > 注記: 広報先の FRR 10.2 は SR Policy (SAFI 73) を受信しません。`BgpAdvertiseSrPolicy` の相互接続は SR Policy を受信できる実装 (Cisco IOS XR / Nokia SR OS / GoBGP / Vinbero) を peer に置いた場合に実現できます。
 
@@ -451,7 +451,7 @@ sequenceDiagram
 
 挿入した SRH は、その前に置かれた SRH の次の segment で終わります。policy は PSP なしで終えてもかまいません。Segments Left 0 の SRH の後ろに別の SRH がある packet を受けた SID は、RFC 8986 Sec.4.1 が次の header へ進むとおり、使い終えた SRH を除いて後ろの SRH を処理します。そのため、挿入した policy の最後の segment は End.DT4 でも、元の SRH に沿って進む End でもかまいません。network から届いた packet でも、この node の End や uN の shift が渡した packet でも同じです。除くのは使い終えた SRH 1 つで、その後ろの 2 つ目は SID の behavior に任せます。Segments Left 0 でも DA に segment が残りうる C-SID の behavior (uN、uA、uT、REPLACE-CSID) と plugin の SID には、届いたままの packet を渡すので、これらで終わる policy は PSP で終えます。
 
-作成時の検査: End.B6 は 1〜9 個の segment と `H_INSERT` か `H_INSERT_RED`、End.B6.Encaps は 1〜10 個の segment と `H_ENCAPS` か `H_ENCAPS_RED` だけを受け付ける (`UNSPECIFIED` は `H_INSERT` / `H_ENCAPS` として動く)。segment が無い、多すぎる、または action が実行しない mode の SID は data plane がすべての packet を捨てるか別の mode で動くので、作成を失敗させる。End.DX2 も同じ理由で 0 でない `oif` を必須とする。End.B6.Encaps は `src_addr` を外側の IPv6 header の送信元に書くので、IPv6 address (`::` 以外) を必須とする。End.B6 の insert は `src_addr` を読まないので、省略してよい。
+作成時の検査: End.B6 は 1〜9 個の segment と `H_INSERT` か `H_INSERT_RED`、End.B6.Encaps は 1〜10 個の segment と `H_ENCAPS` か `H_ENCAPS_RED` だけを受け付ける (`UNSPECIFIED` は `H_INSERT` / `H_ENCAPS` として動く)。segment が無い、多すぎる、または action が実行しない mode の SID は data plane がすべての packet を捨てるか別の mode で動くので、作成を失敗させる。End.DX2 も同じ理由で 0 でない `oif` を必須とする。End.B6.Encaps は `src_addr` を外側の IPv6 header の送信元に書くので、IPv6 address (`::` 以外) を必須とする。End.B6 の insert は `src_addr` を読まないので、省略してよい。最初の segment は外側の宛先なので IPv6 address でなければならず、IPv4、IPv4-mapped、`::`、zone 付きの address を拒否する。2 番目以降の segment は SRH の中だけを運ばれ、128 bit が IPv4-mapped address に見える packed REPLACE-C-SID container でもよいので、IPv4、`::`、zone 付きの address だけを拒否する。`Get` と `List` はそうした container を IPv4-mapped の形 (`::ffff:0.3.0.2`) で返し、`Create` はそれをそのまま受け付ける。End.AS と End.M.GTP6.D の segment も同じ規則に従う。
 
 ---
 
@@ -504,7 +504,7 @@ sequenceDiagram
 
 `SRH[0]` より手前の SID は設定した値のまま送るため、`/128` の SID にも一致します (上の例では `fc00:3::3` に引数が入り、外側宛先の `fc00:2::1` は変わりません)。
 
-End.M.GTP6.D が受け取る入力には 2 つの形があります。従来の gNB が SID 宛てに送る SRH の無い GTP-U/IPv6 (RFC 9433 §6.3) は、H.M.GTP6.D が headend の entry に対して行うのと同じく、`segments` の SR policy に `src_addr` を送信元として encap します。宛先は最初の SID で、引数は最後の SID に入ります。`segments` を指定せずに作った SID は、これまでどおり、そのようなパケットを kernel へ渡すか、SID を含む prefix の H.M.GTP6.D の headend に任せます。Segments Left が 1 以上の SRH の後ろに GTP-U を運ぶ形は Vinbero 独自のもので、SID は UDP と GTP-U のヘッダを取り除き、その SRH の次の SID へ送ります。これは `segments` の有無によりません。Segments Left が 0 の SRH の後ろの GTP-U は変換しません。
+End.M.GTP6.D が受け取る入力には 2 つの形があります。従来の gNB が SID 宛てに送る SRH の無い GTP-U/IPv6 (RFC 9433 §6.3) は、H.M.GTP6.D が headend の entry に対して行うのと同じく、`segments` の SR policy に `src_addr` を送信元として encap します。宛先は最初の SID で、引数は最後の SID に入ります。`segments` を指定せずに作った SID は、これまでどおり、そのようなパケットを kernel へ渡すか、SID を含む prefix の H.M.GTP6.D の headend に任せます。Segments Left が 1 以上の SRH の後ろに GTP-U を運ぶ形は Vinbero 独自のもので、SID は UDP と GTP-U のヘッダを取り除き、その SRH の次の SID へ送ります。これは `segments` の有無によりません。Segments Left が 0 の SRH の後ろの GTP-U は変換しません。End.M.GTP6.D.Di は SR policy を持ちません。`segments` と `src_addr` を受け付けますが使わず、`SidFunctionCreate` はそれらを指定して作った SID を挙げて警告を記録します。
 
 ---
 
