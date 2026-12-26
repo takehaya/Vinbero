@@ -60,11 +60,16 @@ shared site LAN under its own RD (`65200:200` / `65300:200`) and locator
 This scenario has no VRF binding with import route targets, so every
 received VPN route is accepted (default-allow) and installed in the global
 VRF. The CE port (`eth2`) has no access circuit, so its packets are looked up
-in the global VRF too. `test.sh` checks the routes there: the group's trigger is the bare prefix, which is a trigger of the global VRF (a tenant VRF's is shown as `<prefix> vrf <name>`). To run it
-as a tenant VRF instead, the CE port needs an access circuit of the VRF
-(`vbctl vrf ac-add`) and the VRF a binding that imports the routes' route
-targets; the routes are then installed in that VRF only, and no packet of
-the global VRF reaches them.
+in the global VRF too. `test.sh` checks the routes there: the group's trigger
+is the bare prefix, which is a trigger of the global VRF (a tenant VRF's is
+shown as `<prefix> vrf <name>`).
+
+To run as a tenant VRF instead:
+
+1. Make the CE port (`eth2`) an access circuit of the VRF (`vbctl vrf ac-add`).
+2. Bind the VRF to import the routes' route targets (`vbctl vrf-bgp bind`), so
+   the routes are installed in that VRF only and packets in the global VRF do
+   not reach them.
 
 ## Running
 

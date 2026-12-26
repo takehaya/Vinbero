@@ -193,8 +193,8 @@ func (i *Instance) hostGrants(_ context.Context, mod api.Module, ptr, capacity u
 // large set is chunked, and the host must know when the guest has finished
 // declaring before it computes a diff. A generation of 0 means the host
 // refused to open one.
-func (i *Instance) hostApplyBegin(_ context.Context, kind int32) int64 {
-	if kind < 0 {
+func (i *Instance) hostApplyBegin(ctx context.Context, kind int32) int64 {
+	if kind < 0 || ctx.Err() != nil {
 		return 0
 	}
 	gen, err := i.ops.ApplyBegin(uint32(kind))
@@ -208,8 +208,8 @@ func (i *Instance) hostApplyBegin(_ context.Context, kind int32) int64 {
 // hostApplyPut appends a chunk of the declared set to an open transaction.
 // Nothing is applied here: a chunk that arrives and then a guest that
 // traps must leave the data plane untouched.
-func (i *Instance) hostApplyPut(_ context.Context, mod api.Module, generation int64, ptr, length int32) int32 {
-	if generation <= 0 {
+func (i *Instance) hostApplyPut(ctx context.Context, mod api.Module, generation int64, ptr, length int32) int32 {
+	if generation <= 0 || ctx.Err() != nil {
 		return StatusInvalid
 	}
 	if length < 0 {
@@ -238,11 +238,21 @@ func (i *Instance) hostApplyPut(_ context.Context, mod api.Module, generation in
 
 // hostApplyCommit reconciles what the transaction accumulated. This is the
 // only point at which a plugin's declaration reaches the data plane.
-func (i *Instance) hostApplyCommit(_ context.Context, generation int64) int32 {
+//
+// A call whose budget ran out has its module closed by wazero on another
+// goroutine, and the guest may still reach this before that close stops
+// it: such a commit is discarded, as a guest that trapped leaves its open
+// transaction unapplied.
+func (i *Instance) hostApplyCommit(ctx context.Context, generation int64) int32 {
 	if generation <= 0 {
 		return StatusInvalid
 	}
-	if err := i.ops.ApplyCommit(uint64(generation)); err != nil {
+	if err := ctx.Err(); err != nil {
+		i.ops.ApplyAbort(uint64(generation))
+		i.applyLog.Warn(i.logger, "plugin apply_commit after its call ended", err.Error())
+		return StatusInternal
+	}
+	if err := ApplyCommit(ctx, i.ops, uint64(generation)); err != nil {
 		status := commitStatus(err)
 		if status == StatusWaiting {
 			i.applyLog.Warn(i.logger, "plugin apply_commit accepted with routes waiting", err.Error())

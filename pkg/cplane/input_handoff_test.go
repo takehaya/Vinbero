@@ -124,7 +124,17 @@ func TestInputHandoffRetainsForwardingUntilReplay(t *testing.T) {
 			select {
 			case <-entered:
 			case err := <-done:
-				t.Fatalf("registration ended before replay: %v", err)
+				// Register returns before its replay reads the rib, which it
+				// does on a goroutine of its own.
+				if err != nil {
+					t.Fatalf("registration failed before replay: %v", err)
+				}
+				done <- nil
+				select {
+				case <-entered:
+				case <-time.After(10 * time.Second):
+					t.Fatal("replacement did not reach replay")
+				}
 			case <-time.After(90 * time.Second):
 				t.Fatal("replacement did not reach replay")
 			}
@@ -237,7 +247,17 @@ func TestInputHandoffRevocationStillFlushes(t *testing.T) {
 			select {
 			case <-entered:
 			case err := <-done:
-				t.Fatalf("registration ended before replay: %v", err)
+				// Register returns before its replay reads the rib, which it
+				// does on a goroutine of its own.
+				if err != nil {
+					t.Fatalf("registration failed before replay: %v", err)
+				}
+				done <- nil
+				select {
+				case <-entered:
+				case <-time.After(10 * time.Second):
+					t.Fatal("replacement did not reach replay")
+				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("replacement did not reach replay")
 			}
@@ -314,11 +334,16 @@ func TestInputHandoffWaitsForHealthyInFlightApply(t *testing.T) {
 		t.Fatal("replacement did not wait for old worker")
 	}
 	finishOnce.Do(func() { close(finishApply) })
+	// Register may return before its replay reads the rib, which it does
+	// on a goroutine of its own; it must not have failed.
 	select {
 	case <-entered:
-	case err := <-done:
-		t.Fatalf("replacement ended before replay: %v", err)
 	case <-time.After(5 * time.Second):
+		select {
+		case err := <-done:
+			t.Fatalf("replacement did not reach replay: %v", err)
+		default:
+		}
 		t.Fatal("replacement did not reach replay")
 	}
 	if got := f.v4["10.0.0.1/32"]; got == nil || *got == before || len(f.v4) != 2 || len(f.uplinks) != 1 {

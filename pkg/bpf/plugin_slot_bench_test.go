@@ -222,12 +222,11 @@ func newSlotFloorProgram(t *testing.T) *ebpf.Program {
 // run is one test run through the rewind program, with its output.
 func (r *slotRewind) run(t *testing.T, frame []byte, repeat uint32) (uint32, []byte) {
 	t.Helper()
-	opts := ebpf.RunOptions{Data: frame, DataOut: make([]byte, 1500), Repeat: repeat}
-	ret, err := r.prog.Run(&opts)
+	ret, out, err := runXDPProgN(r.prog, frame, xdpMdCtx{}, repeat)
 	if err != nil {
 		t.Fatalf("run the rewind program: %v", err)
 	}
-	return ret, opts.DataOut
+	return ret, out
 }
 
 // ========== Scenarios and arms ==========

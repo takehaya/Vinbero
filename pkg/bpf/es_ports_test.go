@@ -273,7 +273,8 @@ func (c *esPortCase) frame(t *testing.T, noSRH bool) []byte {
 }
 
 // run runs the frame and returns the action and the hand-over metadata
-// (nil without one).
+// (nil without one: no metadata, or the 4 zero bytes vinbero_main writes on
+// entry).
 func (c *esPortCase) run(t *testing.T, pkt []byte) (uint32, []byte) {
 	t.Helper()
 	out := &xdpMdCtx{}
@@ -284,7 +285,7 @@ func (c *esPortCase) run(t *testing.T, pkt []byte) (uint32, []byte) {
 	}
 	ret, err := c.h.objs.VinberoMain.Run(&opts)
 	must(t, "run", err)
-	if out.Data == 0 {
+	if out.Data == 0 || out.Data == ownPassMetaLen {
 		return ret, nil
 	}
 	return ret, opts.DataOut[:out.Data]

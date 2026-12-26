@@ -96,6 +96,11 @@ type PluginOps struct {
 	// inputCleanupStrict: the owed cleanup removes every headend, not only
 	// outputs without a source.
 	inputCleanupStrict bool
+	// inputCleanedStrictly: a strict cleanup removed every output of the
+	// owner since the last replay began. Nothing writes one while the input
+	// is not ready, so a further input failure before the next replay owes
+	// no cleanup (failInputAs). Guarded by mu.
+	inputCleanedStrictly bool
 	// handoffUnclean, handoffDecided, handoffKept coordinate the handoff
 	// decision with late reports from a replaced generation. Guarded by mu.
 	handoffUnclean bool
@@ -130,7 +135,7 @@ type PluginOps struct {
 	// restoredState is when the restored groups go (groups_restored.go).
 	// Guarded by mu.
 	restoredState restoredState
-	// restoredHoldOverride replaces restoredHoldAfterDecision in tests.
+	// restoredHoldOverride replaces restoredHold in tests.
 	// Guarded by applyMu.
 	restoredHoldOverride time.Duration
 	// takeoverKeepsEVPN: the takeover of a first start under graceful
@@ -174,10 +179,23 @@ type PluginOps struct {
 	localSIDs   *LocalSIDSet
 	quotas      Quotas
 	onLocalSIDs func([]AllocatedSID) bool
-	// notifiedSIDs remembers which allocations this instance has already
-	// been told about, keyed by name and carrying the address and SID
-	// structure it was given.
+	// onLocalSIDNotice, when set, queues the notice instead and calls
+	// handed once the worker gave it to the plugin, or lost when it never
+	// will (localsid_notice.go).
+	onLocalSIDNotice func(sids []AllocatedSID, handed, lost func()) bool
+	// The notices of this instance's local SIDs (localsid_notice.go),
+	// guarded by mu. notifiedSIDs is what the instance was handed,
+	// queuedSIDs what is on its way to it, both by name with the address
+	// and SID structure; liveSIDs is the set the last applied declaration
+	// resolved to. noticeOwed is set when a live allocation is in neither,
+	// because its notice could not be queued or was lost, and noticeEpoch
+	// changes with the instance, so a notice the previous one queued
+	// records nothing for the next.
 	notifiedSIDs map[string]notifiedSID
+	queuedSIDs   map[string]notifiedSID
+	liveSIDs     map[string]AllocatedSID
+	noticeOwed   bool
+	noticeEpoch  uint64
 	encapSource  func() (netip.Addr, error)
 	logger       *zap.Logger
 	// applyMu is shared by every plugin under one manager, and is held for
@@ -310,6 +328,10 @@ type PluginOpsConfig struct {
 	// OnLocalSIDs is called with what a local-SID declaration resolved to,
 	// so the plugin can be told the addresses it was given.
 	OnLocalSIDs func([]AllocatedSID) bool
+	// OnLocalSIDNotice replaces OnLocalSIDs where the notice is handed to
+	// the plugin later than it is queued: handed or lost is called once it
+	// was given to the plugin or never will be.
+	OnLocalSIDNotice func(sids []AllocatedSID, handed, lost func()) bool
 	// EncapSource resolves the daemon's encap source for a declared entry
 	// that names none.
 	//
@@ -389,7 +411,9 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 		localSIDs:         cfg.LocalSIDs,
 		quotas:            cfg.Quotas.withDefaults(),
 		onLocalSIDs:       cfg.OnLocalSIDs,
+		onLocalSIDNotice:  cfg.OnLocalSIDNotice,
 		notifiedSIDs:      make(map[string]notifiedSID),
+		queuedSIDs:        make(map[string]notifiedSID),
 		encapSource:       cfg.EncapSource,
 		headend:           reconciler,
 		leases:            reconciler.Leases(),
@@ -847,10 +871,14 @@ func (p *PluginOps) RetryPending() {
 		return
 	}
 	if p.strictInputs && !p.inputReady {
-		fault := p.inputFault
+		owed := p.inputCleanupPending
 		p.mu.Unlock()
-		if fault != "" {
-			_ = p.cleanupInput()
+		// Only a cleanup owed or failed runs again. One that succeeded
+		// removed what the failure left, and nothing is written while the
+		// input is not ready: running it again before every batch would
+		// read both headend maps under the apply lock all plugins share.
+		if owed {
+			p.retryInputCleanup()
 		}
 		// A plugin whose routes come from ADVERTISE alone re-derives
 		// them during a replay too (bindingEditWaitsLocked).
@@ -899,7 +927,7 @@ func (p *PluginOps) RetryPending() {
 	}
 	p.retryRebuildWithdraw()
 	p.retryAdvertiseReconcile()
-	p.retryPendingGroups()
+	p.retryPendingGroups(nil)
 }
 
 // retryHeld applies a declaration held for retry, and holds it again if it
@@ -968,6 +996,22 @@ func (p *PluginOps) PendingDeclarations() int {
 // the plugin to declare the set again rather than to retry a
 // half-consumed one, which is the same convergence path a restart takes.
 func (p *PluginOps) ApplyCommit(generation uint64) error {
+	return p.ApplyCommitPausing(generation, nil)
+}
+
+// ApplyCommitPausing is ApplyCommit for a call into the plugin whose budget
+// pause stops (wasm.PausingCommitter). The reconcile waits for applyMu,
+// which every plugin of the manager and the host's own repairs take, and
+// that wait is the work of others: pause, when not nil, stops the budget
+// for it. The reconcile itself counts. A budget that ended by the time
+// the wait did makes the commit apply nothing and hold nothing for retry
+// (errBudgetEnded): the call is a timeout and the instance restarts, and
+// applying first would restart it over a declaration it just applied.
+// What it recorded before the wait stays recorded, so a host rebuild of
+// the composition that held applyMu meanwhile may have applied it; the
+// restart's cleanup treats that as it treats a budget that ends during
+// the reconcile itself.
+func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func() bool) error {
 	p.mu.Lock()
 	txn, ok := p.open[generation]
 	if !ok {
@@ -976,7 +1020,7 @@ func (p *PluginOps) ApplyCommit(generation uint64) error {
 	}
 	delete(p.open, generation)
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
-		return p.commitGroupsLocked(txn)
+		return p.commitGroupsLocked(txn, pause)
 	}
 	if p.isStaleCompositionLocked(txn) {
 		p.mu.Unlock()
@@ -989,8 +1033,8 @@ func (p *PluginOps) ApplyCommit(generation uint64) error {
 	}
 	// This declaration supersedes anything of the same kind still waiting
 	// to be retried (applySuperseding).
-	if err := p.applySuperseding(txn); err != nil {
-		if p.strictInputs {
+	if err := p.applySupersedingPausing(txn, pause); err != nil {
+		if p.strictInputs && !errors.Is(err, errBudgetEnded) {
 			p.holdForRetry(txn)
 		}
 		return err
@@ -1007,6 +1051,10 @@ func (p *PluginOps) ApplyCommit(generation uint64) error {
 func retriedWhole(txn *applyTxn) bool {
 	return txn.kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE
 }
+
+// errBudgetEnded: the budget of the call committing ended while the commit
+// waited for applyMu, so it applied nothing (lockApply).
+var errBudgetEnded = errors.New("apply commit: the call ran out of its budget while it waited to apply")
 
 func (p *PluginOps) isStaleCompositionLocked(txn *applyTxn) bool {
 	return txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION &&
@@ -1086,6 +1134,27 @@ func (p *PluginOps) settleReleased(txn *applyTxn) error {
 	return nil
 }
 
+// lockApply takes applyMu. Held, it is the work of another plugin or of the
+// host, which pause, when not nil, leaves out of the budget of the call
+// waiting for it. It reports false, with applyMu not held, when that
+// budget ended by the time applyMu was free.
+func (p *PluginOps) lockApply(pause func() func() bool) bool {
+	if pause == nil {
+		p.applyMu.Lock()
+		return true
+	}
+	if p.applyMu.TryLock() {
+		return true
+	}
+	resume := pause()
+	p.applyMu.Lock()
+	if !resume() {
+		p.applyMu.Unlock()
+		return false
+	}
+	return true
+}
+
 // applyTransaction is the reconcile itself, shared by a live commit and by
 // one replayed at publication.
 func (p *PluginOps) applyTransaction(txn *applyTxn) error {
@@ -1102,7 +1171,15 @@ func (p *PluginOps) applyTransaction(txn *applyTxn) error {
 // has since replaced. Both run under applyMu, so a retry a binding edit holds
 // after txn applied is not dropped with them.
 func (p *PluginOps) applySuperseding(txn *applyTxn) error {
-	p.applyMu.Lock()
+	return p.applySupersedingPausing(txn, nil)
+}
+
+// applySupersedingPausing is applySuperseding for a live commit; pause is
+// lockApply's.
+func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func() bool) error {
+	if !p.lockApply(pause) {
+		return errBudgetEnded
+	}
 	defer p.applyMu.Unlock()
 	if err := p.applyTransactionLocked(txn); err != nil {
 		return err
@@ -1200,17 +1277,12 @@ func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
 	// otherwise be handed an event for each redeclaration, redeclare in
 	// response, and never stop. A fresh instance has an empty record,
 	// so a restart still learns every address it holds.
-	if p.onLocalSIDs != nil {
-		// Recorded only once the event is queued. A dropped batch is
-		// unrecoverable here: the BGP snapshot replays routes, not SID
-		// allocations, so a plugin suppressed on the strength of an
-		// event it never received would never hear the address again.
-		if fresh := p.freshAllocations(allocated); len(fresh) > 0 {
-			if p.onLocalSIDs(fresh) {
-				p.recordNotified(fresh)
-			}
-		}
-	}
+	//
+	// An address counts as told once the plugin was handed the event, not
+	// when it was queued: the BGP snapshot replays routes, not SID
+	// allocations, so a notice dropped on the way is sent again
+	// (RetryLocalSIDNotices) rather than suppressed for good.
+	p.noticeLocalSIDs(allocated)
 	p.reconcileAfterLocalSIDsLocked(allocated)
 	p.markApplied(txn)
 	return nil
@@ -1654,44 +1726,6 @@ func (p *PluginOps) markApplied(txn *applyTxn) {
 	}
 }
 
-// freshAllocations returns the allocations this instance has not been told
-// about yet. It does not record them: that happens in recordNotified, once
-// the event carrying them has actually been queued.
-//
-// An address that changed under a name counts as new: the plugin is
-// advertising the old one and has to hear about the replacement.
-func (p *PluginOps) freshAllocations(allocated []AllocatedSID) []AllocatedSID {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	live := make(map[string]struct{}, len(allocated))
-	fresh := make([]AllocatedSID, 0, len(allocated))
-	for _, got := range allocated {
-		live[got.Name] = struct{}{}
-		want := notifiedSID{sid: got.SID, structure: got.Structure}
-		if was, told := p.notifiedSIDs[got.Name]; told && was == want {
-			continue
-		}
-		fresh = append(fresh, got)
-	}
-	// A name the plugin stopped declaring is forgotten, so declaring it
-	// again later is reported rather than silently swallowed.
-	for name := range p.notifiedSIDs {
-		if _, still := live[name]; !still {
-			delete(p.notifiedSIDs, name)
-		}
-	}
-	return fresh
-}
-
-// recordNotified marks allocations as told, once they have been queued.
-func (p *PluginOps) recordNotified(fresh []AllocatedSID) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, got := range fresh {
-		p.notifiedSIDs[got.Name] = notifiedSID{sid: got.SID, structure: got.Structure}
-	}
-}
-
 // ApplyAbort discards an open transaction.
 func (p *PluginOps) ApplyAbort(generation uint64) {
 	p.mu.Lock()
@@ -1735,7 +1769,7 @@ func (p *PluginOps) BeginInstance() {
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
 	p.pending = nil
-	p.notifiedSIDs = make(map[string]notifiedSID)
+	p.resetLocalSIDNoticesLocked()
 	p.published = false
 	if p.strictInputs {
 		p.latestComposition = nil
@@ -1750,6 +1784,7 @@ func (p *PluginOps) BeginInstance() {
 		p.inputReady = false
 		p.inputReplaying = true
 		p.inputFault = ""
+		p.inputCleanedStrictly = false
 		p.startGroupEpochLocked()
 	}
 }
