@@ -71,12 +71,16 @@ sudo ip netns exec end-t-router2 ../../out/bin/vinbero -s http://127.0.0.1:8082 
 
 ### 3. Test
 
+VRF-bound End.T drops a packet (`XDP_DROP`) when the next hop's neighbour is
+unresolved instead of passing it to the kernel, and `vinberod` does not keep
+End.T neighbours resolved on its own. Resolve NDP in `vrf100` after starting
+`vinberod`, as `test.sh` does:
+
 ```bash
+sudo ip netns exec end-t-router2 ip vrf exec vrf100 ping6 -c 1 fc00:23::1
+sudo ip netns exec end-t-router2 ip vrf exec vrf100 ping6 -c 1 fc00:12::1
 sudo ip netns exec end-t-host1 ping -c 3 172.0.2.1
 ```
-
-bpf_fib_lookup needs a next hop whose neighbour is already resolved, so
-setup.sh resolves NDP between the routers up front.
 
 ### 4. Clean up
 

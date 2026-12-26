@@ -52,20 +52,17 @@ controller はセッション状態だけを advertise し SID は載せない�
 - T2ST → DSD (uplink): mup-gw は同じ MUP segment id (`1:2`) を持つ DSD から
   direct SID `fd00:d:0:1::` を解決。
 
-RD と RT の使い分けは次のとおり。RD は per-advertiser (RFC 4364 §4.2) で経路の
-一意化だけを担い、controller のセッションは `65100:1`、mup-gw の ISD は
-`65100:11`、mup-pe の DSD は `65100:12` を使う。VPN の所属は RT だけで決まり (RFC 4364 §4.3)、
-`100:2000` が downlink VPN (T1ST + ISD)、`100:6000` が uplink VPN (T2ST +
-DSD)。したがって上の 2 つの解決はどちらも RD をまたぐ (RT-scoped)。mup-pe は
-`vbctl vrf-bgp bind` で VRF を runtime に bind し、両 RT を `mup_ipv4` の
-import として宣言してセッション経路の import filter を有効にする (discovery
-経路は filter を通らない)。uplink RT の import が T2ST を mup-pe へ届け、
-RFC 9433 §6.6 の UPF anchor になる。そのためセッションは mup-pe の VRF
-(`vrf-cust`) に属する。T1ST の downlink は `vrf-cust` の headend エントリで、
-mup-pe の DN 側の口 (`eth2`) を `vrf-cust` の access circuit にする
-(`mup-pe/start.sh` の `vbctl vrf ac-add`) ので、DN のパケットはそこで引かれる。
-mup-gw には MUP の binding が無いので、セッションは default-allow で受け入れ
-られ、gate と F-TEID は global VRF に入る。
+VPN の所属と SID 解決は RD をまたいで RT で決まるが（RFC 4364 §4.3）、`mup_gtp4_source_prefix` は受信したセッション経路の RD で引く。
+
+| 広告元 | 経路 | RD | RT |
+|---|---|---|---|
+| `mup-c` | T1ST（downlink セッション） | `65100:1` | `100:2000` |
+| `mup-c` | T2ST（uplink セッション） | `65100:1` | `100:6000` |
+| `mup-gw` | ISD（downlink discovery） | `65100:11` | `100:2000` |
+| `mup-pe` | DSD（uplink discovery） | `65100:12` | `100:6000` |
+
+- `mup-pe` は `vbctl vrf-bgp bind` で `vrf-cust` に両 RT を `mup_ipv4` の import として設定し、セッション経路の import filter を有効にする。discovery 経路は import filter の対象外である。あわせて DN 側のポート (`eth2`) を `vrf-cust` の access circuit にする（`vbctl vrf ac-add`）。`100:6000` の import で T2ST を RFC 9433 §6.6 の UPF anchor として受け取り、T1ST の downlink は `vrf-cust` の headend エントリに入れる。`mup_gtp4_source_prefix` は import した VRF ではなくセッション経路の RD と同じ `rd` を持つ一意な binding から選ばれ、同じ RD を複数 binding が持つと無効になる。このため `mup-pe` の binding には controller のセッション RD `65100:1` を設定する。
+- `mup-gw` には MUP の binding を置かないため、セッションは default-allow で受け入れられ、gate と F-TEID は global VRF に入る。
 
 解決は到着順に依存しない。discovery 経路より先に届いたセッションは deferred と
 なり、経路が届いた時点で install する。discovery 経路を withdraw すると依存する
@@ -80,21 +77,9 @@ mup-gw には MUP の binding が無いので、セッションは default-allow
   0x100) を送る。mup-gw の gate + F-TEID (`{172.16.0.254, TEID}` → direct SID
   `fd00:d:0:1::`) が GTP を剥がし SRv6 で mup-pe へ。mup-pe の `End.DT4` が DN
   VRF へ decap し、DN が inner `10.1.0.1 → 10.0.0.1` を受信。
-- downlink `DN → gNB`: DN が UE `10.1.0.1` へ送る。mup-pe の H.Encaps (UE
-  prefix → interwork SID `fd00:a:0:100::`、offset 7 に `Args.Mob.Session(gNB,
-  TEID, QFI)`) が SRv6 で mup-gw へ。mup-gw の `End.M.GTP4.E`
-  (`fd00:a:0:100::/56`、args offset 7) が args を読み GTP-U/IPv4 を gNB へ。
-  interwork SID は 48 bit の locator `fd00:a::/48`、function の 1 byte (`01`)、
-  ゼロの 72 bit の argument からなり、mup-gw の ISD はこの配置を SID Structure
-  32/16/8/72 として広告する。locator の 32/16/16/64 ではなく `End.M.GTP4.E`
-  から導いた値。mup-pe は引数の offset を決め打ちせず、この構造から導く
-  (32+16+8 bit = byte 7)。gNB はセッションの TEID と QFI を載せ、UPF N3
-  anchor (`172.16.0.254`) を送信元とする GTP-U (UDP/2152) を受信。outer IPv6
-  source には mup-pe の per-VRF `mup_gtp4_source_prefix` (`fd00:d::/64`、
-  RFC 9433 §6.6) の直後にその anchor (同一 RD の T2ST endpoint) を埋め込み
-  (`fd00:d::ac10:fe:0:0`)、mup-gw の
-  `End.M.GTP4.E` が同じビット位置 (`--gtp-v4-src-position 64`) から取り出す。
-  anchor は embed → extract の鎖を通しで運ばれる。
+- downlink `DN → gNB`: DN が UE `10.1.0.1` へ送る。mup-pe の H.Encaps（UE prefix → interwork SID `fd00:a:0:100::`、offset 7 に `Args.Mob.Session(gNB, QFI, TEID)`）が SRv6 で mup-gw へ送り、mup-gw の `End.M.GTP4.E`（`fd00:a:0:100::/56`、args offset 7）が引数を読んで UPF N3 anchor (`172.16.0.254`) を送信元とする GTP-U/IPv4（UDP/2152、セッションの TEID と QFI 付き）を gNB へ送出する。
+  - interwork SID は 48 bit の locator `fd00:a::/48`、function 1 byte (`01`)、ゼロの argument 72 bit からなる。mup-gw の ISD は locator の `32/16/16/64` ではなく `End.M.GTP4.E` から導いた SID Structure `32/16/8/72` を広告し、mup-pe はその構造から引数の offset（`32+16+8` bit = byte 7）を導く。
+  - outer IPv6 source（RFC 9433 §6.6）では、mup-pe がセッション RD `65100:1` の binding の `mup_gtp4_source_prefix`（`fd00:d::/64`）の直後に UPF の IPv4 anchor を埋め込んで `fd00:d::ac10:fe:0:0` を作り、mup-gw の `End.M.GTP4.E` が `--gtp-v4-src-position 64` で取り出す。anchor には T1ST が global unicast の IPv4 Source Address を持つときはそれを使い、無ければこのシナリオのように同じ RD でセッションの TEID を覆う TEID prefix を持つ T2ST の IPv4 endpoint (`172.16.0.254`) を使う。
 
 `test.sh` は最初に、検査に使う道具が alpine のノードにあることを確かめます。
 dn の tcpdump と、gnb の python3 と tcpdump です。ノードは起動時に `apk add`

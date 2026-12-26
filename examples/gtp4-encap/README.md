@@ -18,7 +18,7 @@ graph LR
 **Packet walk (gNB to UPF):**
 1. gNB sends a GTP-U/IPv4 packet carrying a TEID and QFI
 2. **router1 (H.M.GTP4.D)** strips GTP-U and encapsulates in SRv6, encoding
-   Args.Mob.Session (IPv4Dst, TEID, QFI) into the End.M.GTP4.E SID as a single
+   Args.Mob.Session (IPv4Dst, QFI, TEID) into the End.M.GTP4.E SID as a single
    segment
 3. router2 transits it as plain IPv6 (no localsid, and no End hop because
    there is only one segment)
@@ -96,8 +96,8 @@ sudo ip netns exec gtp4-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
 Args.Mob.Session is encoded from offset 7 of the SID:
 
 ```
-SID (128 bit): [LOC:FUNCT (56 bit)][IPv4DstAddr (32 bit)][TEID (32 bit)][QFI(6)|R(1)|U(1)]
-                byte 0-6              byte 7-10             byte 11-14     byte 15
+SID (128 bit): [LOC:FUNCT (56 bit)][IPv4DstAddr (32 bit)][QFI(6)|R(1)|U(1)][TEID (32 bit)]
+                byte 0-6              byte 7-10             byte 11            byte 12-15
 ```
 
 Each entry sets the offset with `--args-offset`.
