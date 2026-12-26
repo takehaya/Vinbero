@@ -443,3 +443,46 @@ func TestL4OpaqueFilteredInputWithdrawAndNonRDGrant(t *testing.T) {
 		t.Fatalf("view routes after synthesized withdraw = %d, want 0 (stale leak!)", len(view.Routes()))
 	}
 }
+
+// A retry must derive the RD from the binding again. The RD the host
+// stamped on the first attempt would be refused as guest input.
+func TestOpaqueRetryAfterFailedWithdrawal(t *testing.T) {
+	spec := registerTestSliceSessionFamily(t)
+	bindings := vrfbgp.NewManager()
+	if err := bindings.Bind(vrfbgp.Binding{
+		VRFName: "vpn-a", RD: "65000:100",
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{
+			spec.Name: {RouteTargets: []vrfbgp.RouteTarget{{RT: "65000:100", Direction: vrfbgp.DirectionBoth}}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ops, _ := compositionOps(t)
+	ops.caps = testCaps()
+	ops.guard = NewGuard(Scope{VRFs: []string{"vpn-a"}, OpaqueFamilies: []string{string(spec.Name)}}, argumentTestLocators(t), bindings)
+	adv := &fakeOpaqueAdvertiser{fakeAdvertiser: &fakeAdvertiser{failWithdraw: "never"}}
+	set := NewAdvertiseSet(adv, NewLeases())
+	ops.advertise = set
+	route := func(prefix string) *v1.PluginAdvertisedRoute {
+		nlri, err := opaquecontroller.EncodeSliceSessionNLRI(opaquecontroller.SliceSessionNLRI{
+			Prefix: netip.MustParsePrefix(prefix), QFI: 5, SessionArg: 7,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &v1.PluginAdvertisedRoute{Family: string(spec.Name), Vrf: "vpn-a", NextHop: "fd00:1::1", OpaqueNlri: nlri}
+	}
+	keep := route("10.200.1.0/24")
+	if err := declareAdvertise(t, ops, keep, route("10.200.2.0/24")); err != nil {
+		t.Fatal(err)
+	}
+	adv.failWithdraw = "" // Opaque routes have no prefix.
+	if err := declareAdvertise(t, ops, keep); err == nil || ops.PendingDeclarations() != 1 {
+		t.Fatalf("want a failed withdrawal pending retry, got %v", err)
+	}
+	adv.failWithdraw = "never"
+	ops.RetryPending()
+	if got := set.LiveRoutes(ops.owner); len(got) != 1 || got[0].RD != "65000:100" || ops.PendingDeclarations() != 0 {
+		t.Fatalf("after retry: %+v, %d pending", got, ops.PendingDeclarations())
+	}
+}

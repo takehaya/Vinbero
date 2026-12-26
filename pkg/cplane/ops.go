@@ -1115,6 +1115,10 @@ func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func() b
 }
 
 func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
+	// checkScope replaces routes with a freshly resolved slice. Keep the
+	// guest's transaction (including each zero RD) intact for a retry.
+	attempt := *txn
+	txn = &attempt
 	if p.isStale(txn) {
 		// A newer declaration of this kind has already been applied, so
 		// this one describes a set the plugin has moved on from.
