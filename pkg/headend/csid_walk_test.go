@@ -17,6 +17,7 @@ type rfcPacket struct {
 	list             [][16]byte
 	sl               int
 	popped, decapped bool
+	vinbero          bool // accept the all-zero REPLACE terminator
 }
 
 func packetFor(entries []netip.Addr, reduced bool) rfcPacket {
@@ -58,6 +59,9 @@ func (p *rfcPacket) advance(s SegmentSpec) bool {
 		if idx == 0 {
 			p.sl--
 			idx = int(mask)
+			if p.vinbero && p.sl > 0 && p.list[p.sl] == [16]byte{} {
+				return p.loadFull(psp)
+			}
 		} else {
 			idx--
 			if p.emptySlot(w, idx) {
@@ -111,15 +115,23 @@ func (p *rfcPacket) finish(code uint16) bool {
 
 func checkWalk(t *testing.T, specs []SegmentSpec, entries []netip.Addr, reduced bool) {
 	t.Helper()
+	checkServiceWalk(t, specs, entries, reduced, false)
+}
+
+func checkServiceWalk(t *testing.T, specs []SegmentSpec, entries []netip.Addr, reduced, vinbero bool) {
+	t.Helper()
 	p := packetFor(entries, reduced)
+	p.vinbero = vinbero
 	for i, s := range specs {
 		visited := p.da
 		switch s.Behavior {
 		case 43, 44, 45, 47:
 			clear(visited[(int(s.Structure.LocatorBlockLen)+int(s.Structure.LocatorNodeLen)+int(s.Structure.FunctionLen))/8:])
-		case 101, 102, 103, 128:
+		case 101, 102, 103, 128, 0x13: // REPLACE or an End.DT4 in its last slot
 			width := (int(s.Structure.LocatorNodeLen) + int(s.Structure.FunctionLen)) / 8
-			visited[15] &^= byte(16/width - 1)
+			if width > 0 {
+				visited[15] &^= byte(16/width - 1)
+			}
 		}
 		if netip.AddrFrom16(visited) != s.SID {
 			t.Fatalf("hop %d: DA %s, want %s, list %v", i, netip.AddrFrom16(p.da), s.SID, entries)
@@ -198,12 +210,81 @@ func TestPackSegmentsRFCWalk(t *testing.T) {
 			t.Fatalf("trial %d old=%d input=%v: %v %v", trial, old, specs, got, err)
 		}
 		if transport {
+			if got.Fold.Offset != 0 {
+				checkFoldedService(t, specs, got)
+			}
 			service := netip.MustParseAddr("2001:db8::1")
 			specs = append(specs, SegmentSpec{SID: service, Behavior: 0x1c})
 			got.Segments = append(got.Segments, service)
 		}
 		checkWalk(t, specs, got.Segments, false)
 		checkWalk(t, specs, got.Segments, true)
+	}
+}
+
+// Put a compatible End.DT4 in the advertised slot. Build its SID from
+// the original transport, independently of the packed bytes. A REPLACE
+// endpoint writes the index into the otherwise unused argument.
+func checkFoldedService(t *testing.T, specs []SegmentSpec, packed PackedSegments) {
+	t.Helper()
+	f := packed.Fold
+	last := specs[len(specs)-1]
+	block := int(last.Structure.LocatorBlockLen) / 8
+	width := int(f.KindCSID &^ bpf.FoldReplace)
+	start := int(f.Offset)
+	replace := f.KindCSID&bpf.FoldReplace != 0
+	if replace {
+		start -= width
+	}
+	if block != int(f.BlockLen) || width == 0 || start < 0 || start+width > 16 {
+		t.Fatalf("invalid fold %+v after %+v", f, last)
+	}
+	entries := slices.Clone(packed.Segments)
+	tail := entries[len(entries)-1].As16()
+	if !zeroField(tail[start : start+width]) {
+		t.Fatalf("fold %+v overwrites a used slot in %v", f, entries)
+	}
+	raw := last.SID.As16()
+	clear(raw[block:])
+	raw[block], raw[block+width-1] = 0x7e, 0x10
+	service := SegmentSpec{SID: netip.AddrFrom16(raw), Behavior: 0x13}
+	if replace {
+		service.Structure = last.Structure
+	}
+	copy(tail[start:start+width], raw[block:block+width])
+	entries[len(entries)-1] = netip.AddrFrom16(tail)
+	want := append(slices.Clone(specs), service)
+	for _, reduced := range []bool{false, true} {
+		checkWalk(t, want, entries, reduced)
+	}
+}
+
+// A singleton or a run of 1+mK SIDs ends at index zero. Walk the
+// original list with Vinbero's :: extension, then fill the free slot
+// and require the same hops on an RFC-only endpoint.
+func TestReplaceTerminatorAndFoldWalk(t *testing.T) {
+	block := [6]byte{0x20, 1, 0xd, 0xb8, 0, 1}
+	service := SegmentSpec{SID: netip.MustParseAddr("2001:db8:2::1"), Behavior: 0x13}
+	for _, k := range []int{4, 8} {
+		for m := range 4 {
+			var specs []SegmentSpec
+			for j := range 1 + m*k {
+				spec := replaceSpec32(block, 0x11110001+uint32(j), 0)
+				if k == 8 {
+					spec = replaceSpec16(block, uint16(j+1), 0)
+					spec.Structure = bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, ArgumentLen: 64}
+				}
+				specs = append(specs, spec)
+			}
+			packed, err := PackSegments(specs, PackOptions{ForSRPolicyTransport: true})
+			if err != nil || packed.Fold.Offset != 16 || packed.Fold.KindCSID != bpf.FoldReplace|uint8(16/k) {
+				t.Fatalf("K=%d m=%d: %+v, %v", k, m, packed, err)
+			}
+			for _, reduced := range []bool{false, true} {
+				checkServiceWalk(t, append(specs, service), append(packed.Segments, service.SID), reduced, true)
+			}
+			checkFoldedService(t, specs, packed)
+		}
 	}
 }
 
