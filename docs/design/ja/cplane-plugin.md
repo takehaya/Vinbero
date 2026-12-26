@@ -503,15 +503,44 @@ host は、まだ適用していない group の宣言を key ごとに 1 つ持
 ときに適用し、公開前と replay の間は公開のときに適用します。検査で拒否した
 group と reconciler が拒否した group (他 owner の key、quota など) は残して
 次の event の前に再試行し、同じ宣言のほかの group は適用します。entry を互いに
-渡し合う group (2 つの group の入れ替えなど) は一緒に適用します。1 回の apply の
+渡し合う group (2 つの group の入れ替えなど) は一緒に適用します。replay で宣言
+されなかった group の削除が、拒否された group と一緒になったときは、ほかの group が
+求める entry だけを残してその group を縮め、それ以外の entry を消します。削除は
+済んでいないものとして再試行します。縮めた group の source と記録の時点は元のままなので、
+source が取り下げられれば普段どおり消えます。宣言した group は、宣言の一部だけを
+適用することはしません。拒否された group に entry を渡す group は、そのまま残します。
+map を変え始めた後に失敗した apply の後は、縮めません。縮める apply が全量 apply に
+なり、失敗した apply が書いた entry を消して、再試行がまた書くためです。1 回の apply の
 group がまとめて拒否されて分けて適用し直すときは、先に reconciler の記録を最新に
 します。記録の期限が切れていたか捨てていたときは、全量 apply を 1 回します。これで
 group ごとに reconciler が確かめるのは、plugin の全集合ではなくその group の entry になります。
 この全量 apply が失敗したときや、分けて適用する間に記録の期限が切れたときは、残りの
-group を全量で適用することがあります。map を
-変え始めた後に失敗した apply の後は、次に apply が成功するか plugin の entry を
-取り除くまで、これをしません。適用済みの group の全量 apply が、失敗した apply の
-消した entry を書き戻すためです。まだ適用していない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
+group を全量で適用することがあります。
+
+map を変え始めた後に apply が失敗したときは、その apply が消そうとした entry を
+map で 1 件ずつ確かめ、owner の entry として残っていないものを group の記録から
+外します。記録に残すと、全量 apply がその entry を書き戻し、別の owner がその key を
+取った後は以後の apply がすべて拒否されるためです。確かめるのは消そうとした entry
+だけなので、手間は owner の entry 数によりません。owner を読めなかったときは、
+記録を次に適用する前に、その address family の分をもう一度確かめます。
+消せなかった entry は記録に残し、
+削除を再試行します。次に apply が成功するか plugin の entry を取り除くまでは、分けて
+適用する前の全量 apply をしません。失敗した apply が、適用できなかった group の
+ために書いた entry をこの全量 apply が消し、すぐ後のその group の apply がまた書く
+ためです。その間に適用する group が無いときや、どの apply も map に書かずに終わった
+ときは、記録どおりの全量 apply をして、どの group の記録にも無い entry を消します。
+ただし、map を変え始めた後に失敗したのが composition の apply で、その composition を
+再試行のために持っている間はしません。その再試行が成功すれば全量 apply になり、
+失敗すれば消した entry をまた書くためです。この全量 apply が失敗したときは、
+14 秒の間は試し直さず、その後に保留中の group を再試行するとき (event の batch の
+前、GROUPS の commit の後、replay の公開のとき、worker の 15 秒の timer のとき) に
+試し直します。それまでは失敗を group の失敗として表示します。composition の適用で
+全量 apply が成功したときにもこの表示は消えます。掃除が失敗しても replay は閉じます。
+これで、source が取り下げられた group や replay で宣言されなかった group の
+書きかけの entry が消えます。失敗した composition を新しい宣言が置き換えたときは、
+その宣言が検査で拒否されても掃除します。
+
+まだ適用していない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
 です。key は 512 byte まで、source は group あたり 1,024 個までです。
 
 分けて適用する group は、plugin が今持つ entry に足す数の少ない組から順に適用します
@@ -519,6 +548,8 @@ group を全量で適用することがあります。map を
 group が先に entry を空け、その後で増える group を quota と照らします。quota いっぱいの
 plugin の group を replay ですべて入れ替えるときも、入る分の新しい group は適用されます。
 古い entry が残るうちにすべての追加を拒否し、再試行まで何も残らない、ということはありません。
+ある組が拒否されて古い group を縮めた結果、空きが増えたときは、
+それより前に quota で拒否された組を同じ処理の中でもう一度試します。
 
 host が受け取った宣言の commit は、適用できずに残した group があっても成功を
 返し、残した group は plugin の出力の状態 (output failure) に名前が出ます。
@@ -536,6 +567,19 @@ plugin の入力を replay し直し、その replay で plugin が宣言した�
 1 回 log に出し、出力の状態にも replay をやめたことを出します。その後に別の理由 (入力の
 喪失、instance の再起動、登録) で行った replay の宣言を受け取れば、replay を
 やめた状態は終わります。plugin が自分で transaction を abort したときは replay しません。
+
+1 つの group だけで transaction の entry 数か byte 数の上限を超えるときは、
+host はその group の headend を復号せずに読み飛ばします。source は普段どおり
+commit のときに確かめ、無効な source を挙げた group は無視します。検査のために
+残す context と source handle は、合わせて transaction の byte 数の上限までです。
+source が有効なときや source が無いときは、出力の状態に key、entry 数または
+byte 数と上限を表示し、ほかの group は普段どおり
+適用します。同じ key の保留中の宣言は破棄し、前に適用した entry は残します。
+replay ではその key を宣言済みとして扱います。この失敗で入力を replay し直すことは
+ありません。上限に収まる宣言で置き換えるか、次の replay が始まると表示が消えます。
+この記録の件数は transaction ごと、plugin ごとに別に制限します。transaction の
+byte 数の上限 1 KiB につき 1 件とし、少なくとも 1 件、多くても transaction の
+entry 数の上限までとします。残りの group は合わせて上限に収めてください。
 
 replay は plugin の状態を全部言い直すものです。plugin は replay の間に、残し
 たい group をすべて宣言します。経路が届くたびに宣言しても、replay の終わりに

@@ -14,6 +14,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// settleRetry is how long a full apply that failed to remove what a failed
+// apply left waits before it is tried again (settleUnsureLocked): until
+// the worker's next retry, a little early so that retry is not missed.
+const settleRetry = retryInterval - time.Second
+
 // Bounds on one group declaration.
 const (
 	maxGroupKeyBytes = 512
@@ -53,6 +58,9 @@ type groupDeclared struct {
 	v4, v6       []declaredHeadend
 	removal      bool
 	gen          uint64
+	// keep is, for a removal, the outputs the group holds now and keeps
+	// as they are (shrinkRemovalsLocked).
+	keep map[headendOutput]bool
 }
 
 // mergeGroupsLocked adds a committed GROUPS transaction to what is pending,
@@ -90,6 +98,15 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 		entries += groupsCount([]*v1.PluginGroupReplace{g})
 		bytes += keptBytes[len(keptBytes)-1]
 	}
+	if err := p.checkOversizedLocked(txn, seen, kept); err != nil {
+		return err
+	}
+	for _, g := range txn.oversized {
+		if old := p.groupDecl[g.key]; old != nil {
+			entries -= old.entries
+			bytes -= old.bytes
+		}
+	}
 	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS
 	if limit := p.entryLimit(kind); entries > limit {
 		return &pendingLimitError{fmt.Sprintf("pending groups would hold %d entries, limit %d", entries, limit)}
@@ -100,7 +117,9 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 	if p.groupDecl == nil {
 		p.groupDecl = make(map[string]*pendingGroup, len(kept))
 	}
+	p.recordOversizedLocked(txn.oversized)
 	for i, g := range kept {
+		delete(p.oversized, g.Key)
 		p.groupDecl[g.Key] = &pendingGroup{g: g, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: keptBytes[i]}
 		if p.groupEpoch {
 			if p.groupEpochKeys == nil {
@@ -175,10 +194,11 @@ func (p *PluginOps) dropPendingGroupLocked(key string) {
 // are being removed. The caller holds p.mu.
 func (p *PluginOps) clearGroupsLocked() {
 	p.groupDecl = nil
+	p.oversized = nil
 	p.groupEntries, p.groupBytes = 0, 0
 	p.groupEpoch, p.groupComplete = false, false
 	p.groupEpochKeys = nil
-	p.groupFailure = ""
+	p.groupFailure, p.groupCleanupFailure = "", ""
 	p.groupRefused, p.groupRefusalNew = "", false
 }
 
@@ -207,6 +227,7 @@ func (p *PluginOps) inheritGroups(old *PluginOps) {
 	// them before matchInheritedGroups makes the maps what they record,
 	// and the next successful apply ends it.
 	p.groups.unsure, old.groups.unsure = old.groups.unsure, false
+	p.groups.unchecked, old.groups.unchecked = old.groups.unchecked, nil
 	p.groups.sources.adopt(p.groups.groups)
 	if p.groups.sources != nil && len(p.groups.keyed()) > 0 {
 		// The groups come whole, with their repair: a successor that
@@ -233,7 +254,9 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	sweep, epoch := p.groupSweepDueLocked(), p.inputEpoch
-	if !p.groupsLiveLocked() || (len(p.groupDecl) == 0 && !sweep) {
+	// An unsure store applies with nothing declared too: what a failed
+	// apply left that no group records is removed (settleUnsureLocked).
+	if !p.groupsLiveLocked() || (len(p.groupDecl) == 0 && !sweep && !p.groups.unsure) {
 		p.mu.Unlock()
 		return nil
 	}
@@ -247,12 +270,23 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	var declared map[string]bool
 	if sweep {
 		declared = maps.Clone(p.groupEpochKeys)
+		// An oversized replacement still names its group. Leave its
+		// last applied entries in place until a replacement fits.
+		for key := range p.oversized {
+			declared[key] = true
+		}
 	}
 	sweepRestored := sweep && p.restoredSweepDueLocked(epoch)
 	p.mu.Unlock()
 
 	p.markGroupsLocked(decl)
-	failed, sweepErr := p.applyGroupsLocked(decl, sweep, sweepRestored, declared)
+	failed, sweepErr, wrote := p.applyGroupsLocked(decl, sweep, sweepRestored, declared)
+	var settleErr error
+	if !wrote {
+		// After a write that failed, the entries are not removed: the
+		// retry would write them again each time.
+		settleErr = p.settleUnsureLocked(time.Now())
+	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -284,14 +318,19 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	}
 	errs := make([]error, 0, len(failed)+1)
 	for _, key := range slices.Sorted(maps.Keys(failed)) {
-		errs = append(errs, failed[key])
+		if p.groupDecl[key] == pending[key] {
+			errs = append(errs, failed[key])
+		}
 	}
 	err := errors.Join(append(errs, sweepErr)...)
-	p.groupFailure = ""
+	p.groupFailure, p.groupCleanupFailure = "", ""
 	if err != nil {
 		p.groupFailure = err.Error()
 	}
-	return err
+	if settleErr != nil {
+		p.groupCleanupFailure = settleErr.Error()
+	}
+	return errors.Join(err, settleErr)
 }
 
 // groupsLiveLocked reports whether declarations reach the maps now. The
@@ -302,15 +341,17 @@ func (p *PluginOps) groupsLiveLocked() bool {
 
 // applyGroupsLocked applies decl and, for an epoch, removes the keyed
 // groups neither decl nor the epoch's earlier applies declared. It returns
-// the groups that could not be applied and the failure of the removal. The
-// caller holds applyMu.
+// the groups that could not be applied, the failure of the removal, and
+// whether an apply failed after it began to change the maps or one
+// succeeded (either way the maps were written). The caller holds applyMu.
 //
 // A group that fails normalization (its context, scope or encoding) is
 // left out. The rest are applied together. If the reconciler refuses that,
 // they are applied again in components -- groups that hand entries to each
 // other stay together -- so one refused group (another owner's key, the
-// quota) does not hold back the others.
-func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sweep, sweepRestored bool, declared map[string]bool) (map[string]error, error) {
+// quota) does not hold back the others. In a component that fails, a
+// removal keeps only what the others take from it (shrinkRemovalsLocked).
+func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sweep, sweepRestored bool, declared map[string]bool) (map[string]error, error, bool) {
 	failed := map[string]error{}
 	items := make([]groupDeclared, 0, len(decl))
 	// Read before the sources are checked: a condemnation after it
@@ -342,15 +383,21 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 			}
 		}
 	}
-	if len(items) == 0 || p.applyHeadendGroups(items) == nil {
-		return failed, nil
+	if len(items) == 0 {
+		return failed, nil, false
 	}
+	err := p.applyHeadendGroups(items)
+	if err == nil {
+		return failed, nil, true
+	}
+	wrote := headend.ChangedMaps(err)
 	var sweepErrs []error
 	components := p.groupComponents(items)
 	for i, err := range p.applyApartLocked(components) {
 		if err == nil {
 			continue
 		}
+		wrote = wrote || headend.ChangedMaps(err)
 		for _, g := range components[i] {
 			if g.removal {
 				sweepErrs = append(sweepErrs, fmt.Errorf("remove group %q the replay did not declare: %w", g.key, err))
@@ -359,7 +406,40 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 			failed[g.key] = fmt.Errorf("group %q: %w", g.key, err)
 		}
 	}
-	return failed, errors.Join(sweepErrs...)
+	return failed, errors.Join(sweepErrs...), wrote
+}
+
+// settleUnsureLocked applies the store in full while it is unsure of the
+// maps, for a pass that applied nothing: an apply that failed partway may
+// have left entries no group records (it had written them for a group it
+// did not apply, or not yet removed them for one it removed), and they
+// would otherwise stay until some later apply succeeded. Not while a
+// composition whose own apply made the store unsure is held for retry: its
+// retry applies the store in full when it succeeds, and a failed one would
+// write again what this removed. One
+// that fails is tried again after settleRetry, not on every batch: it
+// costs the owner's whole set. Until then its failure is reported again.
+// The caller holds applyMu.
+func (p *PluginOps) settleUnsureLocked(now time.Time) error {
+	s := &p.groups
+	if !s.unsure {
+		return nil
+	}
+	if now.Before(s.settleAfter) {
+		return s.settleErr
+	}
+	p.mu.Lock()
+	held := p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION]
+	p.mu.Unlock()
+	if held != nil && held.seq == s.unsureCompositionSeq {
+		return nil
+	}
+	if err := p.applyHeadendGroups(nil); err != nil {
+		s.settleErr = fmt.Errorf("remove the headends an apply that failed partway left: %w", err)
+		s.settleAfter = now.Add(settleRetry)
+		return s.settleErr
+	}
+	return nil
 }
 
 // applyApartLocked applies each of sets on its own, after an apply of them
@@ -368,8 +448,9 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 // the reconciler's record of the owner had expired or been dropped --
 // leaves the record as it was, and each set would otherwise go in full as
 // well, costing the owner's whole set apiece. Not while the store is
-// unsure of the maps: a full apply of the store would write back what the
-// failed apply had already removed. The caller holds applyMu.
+// unsure of the maps: the full apply of the store would remove what the
+// failed apply had written for a group it did not apply, and that group's
+// own apply right after would write it again. The caller holds applyMu.
 func (p *PluginOps) applyApartLocked(sets [][]groupDeclared) []error {
 	if len(sets) > 1 && !p.groups.unsure {
 		if err := p.applyHeadendGroups(nil); err != nil {
@@ -377,8 +458,30 @@ func (p *PluginOps) applyApartLocked(sets [][]groupDeclared) []error {
 		}
 	}
 	errs := make([]error, len(sets))
+	type refused struct{ index, held int }
+	var atQuota []refused
 	for i, set := range sets {
 		errs[i] = p.applyHeadendGroups(set)
+		if errs[i] == nil {
+			continue
+		}
+		// Free the entries this set can give up before the next
+		// set is checked against the quota.
+		if err := p.shrinkRemovalsLocked(set); err != nil {
+			errs[i] = errors.Join(errs[i], err)
+			continue
+		}
+		var quota *QuotaError
+		if errors.As(errs[i], &quota) {
+			atQuota = append(atQuota, refused{i, len(p.groups.byOutput)})
+		}
+	}
+	// A set that would grow can free entries on refusal. Give earlier
+	// quota failures one more attempt if there is now room, in order.
+	for _, r := range atQuota {
+		if !p.groups.unsure && len(p.groups.byOutput) < r.held {
+			errs[r.index] = p.applyHeadendGroups(sets[r.index])
+		}
 	}
 	return errs
 }
@@ -410,8 +513,7 @@ func (p *PluginOps) groupComponents(items []groupDeclared) [][]groupDeclared {
 	}
 	for i := range items {
 		for o := range names[i] {
-			holder, held := p.groups.byOutput[o]
-			if j, in := index[holder]; held && in && j != i && !names[j][o] {
+			if j, ok := p.takesFrom(index, names, i, o); ok {
 				parent[find(i)] = find(j)
 			}
 		}
@@ -431,6 +533,65 @@ func (p *PluginOps) groupComponents(items []groupDeclared) [][]groupDeclared {
 	}
 	p.shrinkingFirst(out)
 	return out
+}
+
+// takesFrom reports the item that holds o now and gives it up, when item
+// i names o: names is each item's outputs, index each item's position by
+// key.
+func (p *PluginOps) takesFrom(index map[string]int, names []map[headendOutput]bool, i int, o headendOutput) (int, bool) {
+	holder, held := p.groups.byOutput[o]
+	j, in := index[holder]
+	return j, held && in && j != i && !names[j][o]
+}
+
+// shrinkRemovalsLocked applies, after the groups of set failed together,
+// its removals together, keeping as they are only the entries the
+// other groups of set name: they take them when they are applied. So a
+// group refused for its own reason (another owner's key, the quota) does
+// not keep forwarding the entries of a group no declaration names any
+// more. The removal stays due, and the declared groups are left as they
+// are, so a group is never applied in part of what it declared. Not while
+// the store is unsure of the maps: its apply would be a full one, which
+// removes what the failed apply wrote for the declared groups, and their
+// retry would write it again each time. The caller holds applyMu.
+func (p *PluginOps) shrinkRemovalsLocked(set []groupDeclared) error {
+	if len(set) < 2 || p.groups.unsure {
+		return nil
+	}
+	index := make(map[string]int, len(set))
+	names := make([]map[headendOutput]bool, len(set))
+	for i, g := range set {
+		index[g.key] = i
+		names[i] = groupOutputs(g)
+	}
+	given := make([]map[headendOutput]bool, len(set))
+	for i := range set {
+		for o := range names[i] {
+			j, ok := p.takesFrom(index, names, i, o)
+			if !ok || !set[j].removal {
+				continue
+			}
+			if given[j] == nil {
+				given[j] = map[headendOutput]bool{}
+			}
+			given[j][o] = true
+		}
+	}
+	// A lowered quota can require several groups to shrink together.
+	// Skip unchanged groups, including single-entry restored groups.
+	var removals []groupDeclared
+	for j, g := range set {
+		old := p.groups.groups[g.key]
+		if len(given[j]) == 0 || old == nil || len(given[j]) == len(old.headends) {
+			continue
+		}
+		g.keep = given[j]
+		removals = append(removals, g)
+	}
+	if len(removals) == 0 {
+		return nil
+	}
+	return p.applyHeadendGroups(removals)
 }
 
 // shrinkingFirst orders sets by the entries each adds to what the plugin
@@ -515,6 +676,9 @@ func (p *PluginOps) normalizeGroup(g *v1.PluginGroupReplace) (groupDeclared, err
 // normalized (its VRF was deleted and created again in between) fails the
 // apply, and the retry normalizes again. The caller holds applyMu.
 func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
+	if err := p.recheckRemovedLocked(); err != nil {
+		return err
+	}
 	sets := make([][]declaredHeadend, 0, 2*len(groups))
 	for _, g := range groups {
 		sets = append(sets, g.v4, g.v6)
@@ -533,7 +697,12 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 				}
 			}
 		}
-		replaces[i] = groupReplace{key: g.key, context: g.context, sources: g.sources, gen: g.gen, v4: resolved[2*i], v6: resolved[2*i+1]}
+		replaces[i] = groupReplace{key: g.key, context: g.context, sources: g.sources, gen: g.gen, v4: resolved[2*i], v6: resolved[2*i+1], keep: g.keep}
+		if old := p.groups.groups[g.key]; g.removal && len(g.keep) > 0 && old != nil {
+			// A removal that keeps some outputs is the group as it is,
+			// with fewer of them.
+			replaces[i].context, replaces[i].sources, replaces[i].gen, replaces[i].shrinks = old.context, old.sources, old.gen, true
+		}
 	}
 	txn, err := p.groups.begin(replaces)
 	if err != nil {
@@ -547,18 +716,56 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 		// for each of them.
 		p.groups.stamp = stamp
 		if headend.ChangedMaps(err) {
-			p.groups.unsure = true
+			p.groups.unsure, p.groups.settleAfter, p.groups.settleErr = true, time.Time{}, nil
+			p.groups.unsureCompositionSeq = 0
+			// Before recheckRemovedLocked: it takes the removed outputs out of
+			// the record forgetLeft reads.
 			txn.forgetLeft()
+			p.groups.unchecked = txn.removing()
+			if readErr := p.recheckRemovedLocked(); readErr != nil {
+				return errors.Join(err, readErr)
+			}
 		}
 		return err
 	}
 	txn.commit(stamp)
-	p.groups.unsure = false
+	if p.groups.unsure {
+		// Any successful full apply, including a composition, also
+		// completed the cleanup. There may be no pending groups left.
+		p.mu.Lock()
+		p.groupCleanupFailure = ""
+		p.mu.Unlock()
+	}
+	p.groups.unsure, p.groups.settleAfter, p.groups.settleErr = false, time.Time{}, nil
+	p.groups.unsureCompositionSeq = 0
 	if p.groups.sources != nil && p.groupsRepairAt.IsZero() && len(p.groups.keyed()) > 0 {
 		// The sweeper schedules the repair (repairGroups).
 		p.groups.sources.wake()
 	}
 	return nil
+}
+
+// recheckRemovedLocked checks only the keys a failed apply was removing.
+// A failed read leaves that family due for another check. Applying the
+// record before that check could recreate a removed key or block every
+// group if another owner has taken it. The caller holds applyMu.
+func (p *PluginOps) recheckRemovedLocked() error {
+	s := &p.groups
+	var errs []error
+	for af, ids := range s.unchecked {
+		removed, err := p.headend.Gone(p.owner, af, ids)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("check headends after a partial group apply: %w", err))
+			continue
+		}
+		gone := make(map[headendOutput]bool, len(removed))
+		for id := range removed {
+			gone[headendOutput{af: af, id: id}] = true
+		}
+		s.dropGone(gone)
+		delete(s.unchecked, af)
+	}
+	return errors.Join(errs...)
 }
 
 // repairGroups applies an owner's keyed groups in full every

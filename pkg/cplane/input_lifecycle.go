@@ -418,8 +418,17 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict, keepsLeft bool) []error {
 	// or the delta failed: prune each family independently so a persistent
 	// failure in one family cannot block pruning the other.
 	p.headend.ForgetApplied(p.owner)
+	// A failed lookup blocks only the family whose kept entries are
+	// in doubt. Unkept entries can be pruned without checking them.
+	p.groups.limitRecheck(keep)
+	if err := p.recheckRemovedLocked(); err != nil {
+		errs = append(errs, err)
+	}
 	want := recordedHeadendsOf(p.groups.groups, keep)
 	for _, af := range []AddressFamily{AFv4, AFv6} {
+		if len(p.groups.unchecked[af]) > 0 {
+			continue
+		}
 		if _, err := p.headend.ApplySet(p.owner, af, desiredHeadends(want[af]), -1); err != nil {
 			errs = append(errs, err)
 		}
