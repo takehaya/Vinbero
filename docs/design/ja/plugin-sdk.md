@@ -247,7 +247,7 @@ pointer がどこを指し得るかは、制御フローに沿って追います
 | 初期化していない `p` を `__noinline` の関数に `&p` で渡して pointer を入れさせ、NULL を確かめた後の `p` を、0 と比べる別の関数に渡して helper の長さを決める (書いていなかった位置の値が数値として残り、NULL の確認で消えない) | `p` を先に `NULL` で初期化する |
 | `__noinline` の関数が、呼び出し元の stack にある pointer を読んで書き込み、その後で同じ位置に RO map の pointer を書く (関数が呼び出し元の stack に書く値は、関数の中のどの読み取りにも届くものとして扱う) | 新しい pointer は戻り値で返すか、関数を `__always_inline` にする |
 
-helper の呼び出しは、書き込む引数ごとに検査します (`pkg/bpf/plugin_validate_helpers.go`)。書き込む引数に RO map の値を渡したいときは、先に stack か plugin 自身の map に写してください。`bpf_map_update_elem` などの map を書き換える helper だけでなく、`bpf_xdp_load_bytes` の出力先、`bpf_fib_lookup` の `params`、`bpf_check_mtu` の `mtu_len` のような出力引数に RO map の値の pointer を渡す呼び出しも拒否します。lookup の key や `bpf_xdp_store_bytes` の入力など、読むだけの引数には渡せます。`bpf_map_peek_elem` の値の引数は、queue や stack の map では出力先なので拒否し、Bloom filter (Bloom filter の map-in-map から引いたものを含む) では検索入力なので許可します。一覧に無い helper と kfunc は全引数に書き込むものとして扱いますが、引数を解決できない場合も、RO map を指し得るときだけ拒否します。kfunc の引数の数は ELF の `.ksyms` に 1 つだけある宣言から決め、宣言が無い場合、重複する場合、引数の大きさを判定できない場合も全引数 register を書き込み扱いにします。`bpf_for_each_map_elem` は callback の中もたどり、RO map の key と値を読むだけの callback は通して書き込みは拒否します。
+helper の呼び出しは、書き込む引数ごとに検査します (`pkg/bpf/plugin_validate_helpers.go`)。書き込む引数に RO map の値を渡したいときは、先に stack か plugin 自身の map に写してください。`bpf_map_update_elem` などの map を書き換える helper だけでなく、`bpf_xdp_load_bytes` の出力先、`bpf_fib_lookup` の `params`、`bpf_check_mtu` の `mtu_len` のような出力引数に RO map の値の pointer を渡す呼び出しも拒否します。lookup の key や `bpf_xdp_store_bytes` の入力など、読むだけの引数には渡せます。`bpf_map_peek_elem` の値の引数は、queue や stack の map では出力先なので拒否し、Bloom filter (Bloom filter の map-in-map から引いたものを含む) では検索入力なので許可します。一覧に無い helper と kfunc は全引数に書き込むものとして扱いますが、引数を解決できない場合も、RO map を指し得るときだけ拒否します。kfunc の引数の数は ELF の `.ksyms` に 1 つだけある宣言から決め、宣言が無い場合、重複する場合、引数が 8 byte を超えるなど宣言から引数を決められない場合も全引数 register を書き込み扱いにします。`bpf_for_each_map_elem` は callback の中もたどり、RO map の key と値を読むだけの callback は通して書き込みは拒否します。
 
 #### 共有 map の中身は宣言できない
 
@@ -394,7 +394,7 @@ SDK は次の well-known typedef/struct を提供しており、encoder はこ�
 
 SDK の prefix 型には `{"prefix_len": 24, "addr": "10.0.0.0"}` の形も使えます。両方の field が必須で、`prefix_len` は IPv4 で 32、IPv6 で 128 までです。`addr` は field の型のとおりに書くので、`vinbero_ipv4_t` / `vinbero_ipv6_t` でなく `__u8` の配列で宣言した `addr` には hex で書きます (`"0a000000"`)。
 
-JSON の payload は 1 つの object です。`null` と、object の後ろに続くデータは拒否します。省いた field は 0 になるので、すべて 0 に戻すときは `{}` を渡します。BTF の JSON encoder が扱うのは struct、配列、typedef、`const` / `volatile`、1・2・4・8 byte の整数、上の SDK 型です (`pkg/server/plugin_aux_encode.go`)。`enum`、`union`、pointer、bitfield の member は拒否しますが、省いた `enum`、`union`、pointer の member は encode しないので、それらを省いておけば JSON でも使えます。bitfield は省いても失敗するため、そのような aux は raw bytes (`--plugin-aux-hex`) で渡してください。`enum`、`union`、pointer を持つ aux の struct も登録は通ります。`enum` を JSON で設定するには、固定幅の整数 (`__u8`、`__u32`) で宣言してください。
+JSON の payload は 1 つの object です。`null` と、object の後ろに続くデータは拒否します。省いた field は 0 になるので、すべて 0 に戻すときは `{}` を渡します。BTF の JSON encoder が扱うのは struct、配列、typedef、`const` / `volatile`、1・2・4・8 byte の整数、上の SDK 型です (`pkg/server/plugin_aux_encode.go`)。`enum`、`union`、pointer、bitfield の member は拒否しますが、省いた `enum`、`union`、pointer の member は encode しないので、それらを省いておけば JSON でも使えます。encode の対象になる struct の bitfield の member は、省いても失敗するため、そのような aux は raw bytes (`--plugin-aux-hex`) で渡してください。`enum`、`union`、pointer を持つ aux の struct も登録は通ります。`enum` を JSON で設定するには、固定幅の整数 (`__u8`、`__u32`) で宣言してください。
 
 登録時の検証は `<program>_aux` の型もたどり、次の ELF を拒否します (`pkg/bpf/plugin_aux_layout.go`)。`plugin validate` でも確かめられます。
 
