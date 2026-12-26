@@ -256,6 +256,8 @@ settings:
 
 `fdb_map` is one table for the MACs of every BD (`settings.entries.fdb.capacity`). Without a cap, one circuit that sends from many source MACs can fill it, after which no BD learns a new MAC and the entries a route or an RPC writes fail too. `max_learned_macs` keeps a BD below its share. A place is free again as soon as vinberod removes an entry (by ageing, a lost circuit, a bridge notification or a flush). The cap is soft: CPUs that learn at the same moment, and additions the data plane makes while vinberod writes the count, can take a BD some entries over it until the count is taken again, every 30 seconds. At the cap a host that moves here from another PE is not taken over either: the entry of the other PE's RT2 stays until that PE withdraws it. vinberod logs a warning when a BD reaches its cap. It also logs one warning when `fdb_map` itself reaches `settings.entries.fdb.capacity`, counting the MACs XDP learned too, and an info when room comes back.
 
+Free unused FDB entries to make room now. To increase `settings.entries.fdb.capacity` on pinned maps, [schedule a rebuild](persistence.md#rebuilding-pinned-maps) and reapply the pinned state. Changing the capacity alone prevents startup.
+
 ### `settings.entries.*.capacity`
 
 `max_entries` of each BPF map, set at load time. Without the key a map gets the default below, which can be smaller than the size compiled into the ELF: `fdb_map` is 8192 there, and the ECMP group tables 4096 (`ecmp_path_map` 32768), but they are loaded with 1024 (`ecmp_path_map` 8192). `capacity: 0` keeps the ELF size. A pinned map keeps the size it was created with, so a changed capacity makes the pin incompatible ([persistence.md](persistence.md#pin-compatibility-conditions)).

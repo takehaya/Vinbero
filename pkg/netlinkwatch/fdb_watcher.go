@@ -821,7 +821,7 @@ func (w *FDBWatcher) noteFdbMapUsage(entries int) {
 
 // noteFdbFull logs a change of the fdb_map full state. When full, new MACs
 // cannot be installed, so they are flooded rather than learned and advertised;
-// raising settings.entries.fdb.capacity makes room earlier. entries is below
+// resizing pinned maps requires a rebuild. entries is below
 // zero when nothing measured it (a bridge sync that was refused): the log then
 // gives only the capacity.
 func (w *FDBWatcher) noteFdbFull(full bool, entries, capacity int) {
@@ -837,7 +837,8 @@ func (w *FDBWatcher) noteFdbFull(full bool, entries, capacity int) {
 		fields = append(fields, zap.Int("entries", entries))
 	}
 	if full {
-		w.logger.Warn("FDB map is full: new MACs are flooded, not learned, and no RT2 is advertised for them; raise settings.entries.fdb.capacity or keep fewer MACs", fields...)
+		w.logger.Warn("FDB map is full: new MACs cannot be learned or advertised. To make room, free unused entries. "+
+			"Increasing settings.entries.fdb.capacity on pinned maps requires a planned rebuild and state restoration (see "+bpf.PinRebuildGuide+")", fields...)
 		return
 	}
 	w.logger.Info("FDB map has room again", fields...)

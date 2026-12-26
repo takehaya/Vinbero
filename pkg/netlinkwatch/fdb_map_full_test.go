@@ -2,6 +2,7 @@ package netlinkwatch
 
 import (
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -36,6 +37,12 @@ func TestFdbMapFullWarnsOnceAndLogsRoomAgain(t *testing.T) {
 	w.ageLocal(uint64(localAgingDefault))
 	if n := logs.FilterMessageSnippet(fdbFullLog).Len(); n != 1 {
 		t.Fatalf("warned %d times while full, want 1", n)
+	}
+	msg := logs.FilterMessageSnippet(fdbFullLog).All()[0].Message
+	for _, want := range []string{"free unused entries", "settings.entries.fdb.capacity", "planned rebuild", "persistence.md#rebuilding-pinned-maps"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("warning lacks %q: %s", want, msg)
+		}
 	}
 	if got := logs.FilterMessageSnippet(fdbFullLog).All()[0].ContextMap()["entries"]; got != int64(4) {
 		t.Errorf("warning entry count = %v, want the 4 the pass counted", got)
