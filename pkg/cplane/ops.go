@@ -2282,6 +2282,11 @@ func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desir
 	// cannot fail the local SID set.
 	p.compositionValid = false
 	n, _, err := p.advertise.WithdrawExcept(ctx, p.owner, routeKeys(keep))
+	if err != nil && n > 0 {
+		// A later commit can keep the original SIDs. Even then its
+		// routes need to be restored after a partial withdrawal.
+		p.appliedSIDs = nil
+	}
 	if err == nil {
 		// The declaration loses the routes only once they are off the
 		// wire: a failure leaves the SID, and the plugin may keep it.

@@ -91,6 +91,10 @@ func TestAnAdvertiseCommitGoesOnPastARefusedRoute(t *testing.T) {
 // wire.
 func TestALocalSIDApplyWithdrawsEachReferenceOnItsOwn(t *testing.T) {
 	ops, set, _ := advertiseOps(t, NewLeases())
+	sid := &v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33}
+	if err := commitLocalSIDs(t, ops, sid); err != nil {
+		t.Fatal(err)
+	}
 	adv := set.adv.(*fakeAdvertiser)
 	if err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24"), declaredVPNRoute("10.8.0.0/24"), declaredVPNRoute("10.9.0.0/24")); err != nil {
 		t.Fatalf("declare: %v", err)
@@ -103,6 +107,12 @@ func TestALocalSIDApplyWithdrawsEachReferenceOnItsOwn(t *testing.T) {
 	}
 	if got := livePrefixes(set, ownerA); len(got) != 1 || got["10.8.0.0/24"] == "" {
 		t.Fatalf("the plugin originates %v, want only the route whose withdrawal failed", got)
+	}
+	if err := commitLocalSIDs(t, ops, sid); err != nil {
+		t.Fatal(err)
+	}
+	if got := livePrefixes(set, ownerA); len(got) != 3 {
+		t.Fatalf("keeping the original SID left %v, want all three routes", got)
 	}
 }
 
