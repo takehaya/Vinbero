@@ -29,7 +29,7 @@ pod netns                              node (host netns)
 ```
 
 - pod 側には IPAM のアドレスを /32 で付けます。IPAM が返した prefix (例: /16) と IPAM の `routes` は、どこにも付けない gateway `169.254.1.1` 経由の経路にします (`onlink`)。gateway の neighbour は host veth の MAC で permanent に置くので、pod は ARP を出しません。host veth には作成時にランダムな locally-administered unicast MAC (`IFLA_ADDRESS`、`NET_ADDR_SET`) を明示して付け、systemd-udev の既定の `MACAddressPolicy=persistent` が作成後に MAC を書き換えないようにします。primary network の default route には触れません。IPAM が `0.0.0.0/0` を返すと ADD は失敗し、primary の経路と同じ宛先の経路も置き換えずに失敗させます
-- host 側の veth は VRF device に enslave します。同じ node の pod 間は kernel の VRF table で折り返します。VRF は vinberod が作る (plugin の `VrfCreate` か config の `vrfs.entries[]`) ので、table は IPv4 / IPv6 の unreachable default で終わります ([vrf.md](vrf.md#kernel-device-facet))。pod が net1 に送った宛先が VRF table にも headend の表にも無ければ、node の kernel が止めて ICMP unreachable を返し、main table には進みません
+- host 側の veth は VRF device に enslave します。同じ node の pod 間は kernel の VRF table で折り返します。VRF は vinberod が `VrfCreate` か config の `vrfs.entries[]` で作るので、config の `vrfs.entries[]` が `no_unreachable_default` を指定せず、`internal.bpf.fib_lookup_tbid` が `off` でなく、kernel が `BPF_FIB_LOOKUP_TBID` に対応していれば、table は IPv4 / IPv6 の unreachable default で終わります ([vrf.md](vrf.md#kernel-device-facet)、[テナントの分離](#テナントの分離))。この unreachable default がある間、pod が net1 に送った宛先が VRF table にも headend の表にも無ければ、node の kernel が止めて ICMP unreachable を返し、main table には進みません
 - host 側に pod の /32 を `proto static` で VRF table に入れます。vinberod の route watcher は redistribute `static` が RTPROT_STATIC だけを拾うので、これが VPNv4 広告の起点になります。pod の permanent neighbour も入れ、End.DT4 の decap 後の `bpf_fib_lookup` が NO_NEIGH に落ちないようにします。binding の `endpoint_behavior` に control plane plugin の codepoint を書くと、同じ /32 を End.DT4 の SID ではなく plugin の SID で広告します ([srv6_bgp.md](srv6_bgp.md#広報と取り消し))。CNI plugin の動作は変わりません
 - host veth は `DeviceAttach` で XDP / TC に載せ、`VrfAcAdd` で VRF の ingress AC にします
 - MTU は既定で 1436 です。1500 の underlay から外側 IPv6 header (40) と SID 1 つの SRH (8 + 16) を引いた値です
@@ -267,7 +267,7 @@ iptables -t nat -I POSTROUTING 1 -o vb+ -j RETURN
 ## 導入
 
 1. 各 node を [上記](#node-の準備) のとおり準備します
-2. 各 node に binary を `/opt/cni/bin/vinbero` として置きます (`type` の値が binary 名です)。DaemonSet の initContainer で配る形を想定しています
+2. `make build` で生成される `out/bin/vinbero-cni` を、各 node に `/opt/cni/bin/vinbero` として置きます (`type` の値が binary 名)。v0.1.1 より後の release では `vinbero-cni_<version>_linux_amd64` としても配布します。それまでは build してください。`scripts/install_vinbero.sh` が入れるのは `vinberod` と `vinbero` だけで、この binary は DaemonSet の initContainer で配る形を想定しています
 3. vinberod を host network で `--bgp-enabled` を付けて動かし、上の設定を入れます
 4. NAD を作ります
 
@@ -295,7 +295,7 @@ pod は `k8s.v1.cni.cncf.io/networks: tenant-a` の annotation で接続しま�
 NAD ごとに VRF が分かれ、pod の通信は次のように VRF の中に閉じます。
 
 - pod の /32 は NAD の `tableId` の VRF table に入り、permanent neighbour は pod ごとの host veth に付きます
-- host veth はその VRF の AC なので、pod が net1 に送った packet は、その VRF の headend entry だけで引かれます。一致しなければ、global VRF も別の VRF も引かずに kernel へ渡し、kernel はその VRF table を引きます。table に無い宛先は unreachable default で止まります。kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合と `internal.bpf.fib_lookup_tbid: "off"` の場合は unreachable default が入らず、table に無い宛先は main table へ進みます ([vrf.md](vrf.md#encap-の外側の経路))
+- host veth はその VRF の AC なので、pod が net1 に送った packet は、その VRF の headend entry だけで引かれます。一致しなければ、global VRF も別の VRF も引かずに kernel へ渡し、kernel はその VRF table を引きます。table に無い宛先は unreachable default で止まります。config の `vrfs.entries[]` がその VRF に `no_unreachable_default` を指定した場合、kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合、`internal.bpf.fib_lookup_tbid: "off"` の場合は unreachable default が入らず、table に無い宛先は main table へ進みます ([vrf.md](vrf.md#encap-の外側の経路))
 - 別の node の pod の /32 は、受信した経路の RT がその VRF の import RT に一致したときだけ、その VRF の headend entry になります
 
 そのため pod が net1 で届くのは、同じ VRF の pod (同じ node なら VRF table で、別の node なら SRv6 で) と、その VRF が import した経路の宛先です。VRF table が unreachable default で終わらない上の場合は、main table の宛先にも届きます。NET_ADMIN を持つ pod が net1 経由の経路を足しても、別の VRF の pod へは encap されません。tenant の AC から来た packet は node の local SID も使えないので、別の VRF の End.DT4 の SID を宛先にしても decap されません ([vrf.md](vrf.md#local-sid-と-ac))。
@@ -414,7 +414,7 @@ CHECK は記録、IPAM CHECK、pod の on-link アドレス (`txChecksumOffload`
 
 daemon を再起動しても、bridge facet と member、binding、VRF の vrf_id、実行時 AC、L2 回線は state file から戻り、BGP から RT2/RT3/FDB/peer を受け直します。再起動した daemon は、CNI を呼び直さずに既存の L2 pod を転送します ([persistence.md](persistence.md))。
 
-ADD の成功は、全 remote PE がこの node を受け入れたことを意味しません。bridge domain が flood の上限 (remote PE 32 台) に達した node や、remote peer を入れられなかった node があると、あふれた相手には届きません。daemon の log に `maximum number of peers` が出ます。operator は `vinbero bd-peer list --bd-id N` と daemon の log で、参加 node 数と peer を確認します。
+ADD の成功は、すべての remote PE がこの node の経路をすでに入れたことを意味しません。remote node の bridge domain で peer の範囲に空き index が無い場合 (flood slot 32 個がすべて埋まっているときなど)、その経路はすぐには入らず、daemon の log に `EVPN route not installed: the bridge domain has no free peer index` と出ます。同じ範囲の index が空いた時点で経路が入ります。operator は `vinbero bd-peer list --bd-id N` と daemon の log で、参加 node 数と peer を確認します。
 
 ## pod の TX checksum offload
 
@@ -443,7 +443,7 @@ veth は TX checksum offload を持ちます。そのため、設定を変えな
 - 1 つの pod に、同じ subnet (または同じ `routes` の宛先) を持つ 2 つの NAD は付けられません。pod の経路表は 1 つなので、2 つ目の ADD は失敗します。L3 mode では同じ宛先の経路を足せずに失敗し、L2 mode ではアドレスを付ける前に pod の経路を調べ、同じ subnet の経路が別の interface にあれば失敗します。subnet が重なるだけで同じでなければ ADD は通りますが、重なる範囲の宛先には prefix の長い方の network が使われます
 - vinberod を再起動しても、network configuration から作った binding、plugin が足した AC、VRF の vrf_id は state file から戻るので、pod は再起動後も同じ VRF に分類され、同じ RD と RT で広告されます。config が同じ VRF を bind していれば config の binding が使われます
 - node を再起動すると、Multus が CNI の設定を書き直す前に kubelet が pod の sandbox を作り直すことがあります。その pod は primary network だけで Running になり、net1 がありません。`k8s.v1.cni.cncf.io/network-status` annotation は古い値のままなので、再起動後は pod の中で net1 を確認し、無ければ pod を作り直してください
-- vinberod が `settings.l2.bum_mode: xdp` で動いている node では、host veth の attach mode は `internal.bpf.device_mode` と同じでなければなりません。`device_mode: driver` の node では `deviceMode: driver` を指定しないと ADD が失敗します
+- いずれかの bridge domain が xdp モードで動いている node (`settings.l2.bum_mode: xdp` または `settings.l2.bridge_domains[]` の上書きがあり、host が xdp モードに対応している場合) では、host veth の attach mode は `internal.bpf.device_mode` と一致させる必要があります。`device_mode: driver` の node では `deviceMode: driver` を指定しないと ADD が失敗します
 - `deviceMode: driver` (veth の native XDP) では、host veth へ redirect した frame を pod 側 veth が受け取るために、pod 側 veth にも XDP program か GRO が要ります。plugin はそれを設定しないので、既定の `generic` を使ってください
 - MTU は SID 1 つの SRH を前提にしています。SR Policy で transport SID を足す場合や underlay の MTU が違う場合は `mtu` で指定してください。L2 mode は内側 Ethernet のぶん 14 byte 小さい 1422 が既定です
 - L2 mode の BUM は TC が既定 (`settings.l2.bum_mode: tc`)、attach mode は generic です。XDP BUM と native attach での L2 pod は、MAC の即時撤回と pod 側 veth の受信条件を別に扱うため、今は TC/generic を使ってください

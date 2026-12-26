@@ -1,8 +1,10 @@
 package main
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -13,6 +15,8 @@ import (
 type leftoverSIDOps struct {
 	owners  map[string]bpf.OwnerTag
 	deleted []string
+	// failDeletes fails that many deletes before the next one succeeds.
+	failDeletes int
 }
 
 func (f *leftoverSIDOps) ListSidFunctions() (map[string]*bpf.SidFunctionEntry, error) {
@@ -29,6 +33,10 @@ func (f *leftoverSIDOps) GetSidFunctionOwner(p string) (bpf.OwnerTag, bool, erro
 }
 
 func (f *leftoverSIDOps) DeleteSidFunction(p string, _ bpf.OwnerTag) error {
+	if f.failDeletes > 0 {
+		f.failDeletes--
+		return errors.New("injected delete failure")
+	}
 	f.deleted = append(f.deleted, p)
 	delete(f.owners, p)
 	return nil
@@ -49,7 +57,10 @@ func TestMarkInstalledSIDsSweepTiming(t *testing.T) {
 			t.Fatal(err)
 		}
 		ops := &leftoverSIDOps{owners: map[string]bpf.OwnerTag{"fd00:1:1:10::/128": bpf.OwnerBuiltin}}
-		installed := markInstalledSIDs(ops, locs, true, gr, zap.NewNop())
+		installed, retry := markInstalledSIDs(ops, locs, true, gr, zap.NewNop())
+		if retry != nil {
+			t.Fatalf("graceful restart %v: a retrier with nothing pending", gr)
+		}
 		fn := uint32(0x10)
 		_, _, err := locs.AllocateSID("LOC1", &fn)
 		if gr != (err != nil) || gr == (len(ops.deleted) == 1) {
@@ -75,12 +86,38 @@ func TestMarkInstalledSIDsSweepsAnUnboundSIDOnlyWithBGPAndWithoutGracefulRestart
 		{bgp: false, gr: false, swept: false},
 	} {
 		ops := &leftoverSIDOps{owners: map[string]bpf.OwnerTag{"fd00:9::/128": bpf.OwnerBuiltin}}
-		installed := markInstalledSIDs(ops, locator.NewManager(), tc.bgp, tc.gr, zap.NewNop())
+		installed, _ := markInstalledSIDs(ops, locator.NewManager(), tc.bgp, tc.gr, zap.NewNop())
 		if got := len(ops.deleted) == 1; got != tc.swept {
 			t.Fatalf("bgp %v, graceful restart %v: deleted %v, want swept %v", tc.bgp, tc.gr, ops.deleted, tc.swept)
 		}
 		if tc.gr && (installed.SweepStale() != 0 || len(ops.deleted) != 0) {
 			t.Fatalf("the restart sweep of the installed SIDs removed %v, which RetainSIDs decides on", ops.deleted)
 		}
+	}
+}
+
+// Without graceful restart, an earlier run's exporter SID whose delete fails
+// at start is tried again until it is removed; it would otherwise decap into
+// the device it was made for until the next start.
+func TestMarkInstalledSIDsRetriesAFailedSweepWithoutGracefulRestart(t *testing.T) {
+	ops := &leftoverSIDOps{owners: map[string]bpf.OwnerTag{"fd00:9::/128": bpf.OwnerBuiltin}, failDeletes: 1}
+	installed, retry := markInstalledSIDs(ops, locator.NewManager(), true, false, zap.NewNop())
+	if retry == nil {
+		t.Fatal("a SID the start could not remove has no retrier")
+	}
+	defer retry.Stop()
+	if installed.Pending() != 1 {
+		t.Fatalf("pending %d after the failed start sweep, want 1", installed.Pending())
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for installed.Pending() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the SID the start could not remove was never removed")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	retry.Stop() // waits for the retry, so ops is read after it
+	if len(ops.deleted) != 1 || ops.deleted[0] != "fd00:9::/128" {
+		t.Fatalf("deleted %v", ops.deleted)
 	}
 }

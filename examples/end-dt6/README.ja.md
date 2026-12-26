@@ -8,14 +8,14 @@ Vinbero XDPによるSRv6 End.DT6 (Decapsulation with IPv6 Table lookup via VRF) 
 
 ```mermaid
 graph LR
-    host1[host1<br/>10.0.1.1<br/>2001:db8:1::1] -->|IPv6| router1[router1<br/>fc00:1::1<br/>H.Encaps]
+    host1[host1<br/>172.0.1.1<br/>2001:1::1] -->|IPv6| router1[router1<br/>fc00:1::1<br/>H.Encaps]
     router1 -->|SRv6| router2[router2<br/>fc00:12::2<br/>End]
     router2 -->|SRv6| router3[router3 / Vinbero XDP<br/>SID: fc00:3::3<br/>End.DT6<br/>VRF: vrf100 table 100]
-    router3 -->|IPv6| host2[host2<br/>10.0.1.2<br/>2001:db8:2::1]
+    router3 -->|IPv6| host2[host2<br/>172.0.2.1<br/>2001:2::1]
 ```
 
 **パケットの流れ（host1 → host2の例）:**
-1. host1が2001:db8:2::1にpingを送信（IPv6）
+1. host1が2001:2::1にpingを送信（IPv6）
 2. router1がLinux native H.Encapsを実行し、IPv6パケットを外側IPv6+SRHでカプセル化する
 3. router2がfc00:2::1でEnd操作を実行する（SL減少、次のセグメントへ）
 4. router3（Vinbero XDP）がfc00:3::3でEnd.DT6を実行する
@@ -57,7 +57,7 @@ sudo ip netns exec dt6-router3 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
 ### 3. テスト
 
 ```bash
-sudo ip netns exec dt6-host1 ping6 -c 3 2001:db8:2::1
+sudo ip netns exec dt6-host1 ping6 -c 3 2001:2::1
 ```
 
 #### パケットキャプチャ

@@ -16,6 +16,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/native"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"go.uber.org/zap"
 )
 
 // restartRig is one plugin across two runs of the daemon: the maps (the
@@ -27,6 +28,9 @@ type restartRig struct {
 	store *Store
 	reg   Registration
 	stale time.Duration
+	// hold is settings.sid_hold_time_sec, which bounds the stale_seconds a
+	// registration may set.
+	hold time.Duration
 }
 
 func newRestartRig(t *testing.T, config string, stale uint32) *restartRig {
@@ -46,7 +50,7 @@ func (r *restartRig) manager(t *testing.T, await bool) *Manager {
 	t.Helper()
 	m, err := NewManager(ManagerConfig{AllowNative: true, Source: r.src, Claims: newFakeClaims(), Headend: r.ops,
 		EncapSource: testEncapSource, LocatorInfo: testLocators(), VRFBindings: testBindings(),
-		Store: r.store, AwaitRestartDecision: await})
+		SIDHoldTime: r.hold, Store: r.store, AwaitRestartDecision: await})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,6 +524,7 @@ func (r *sidRestartRig) manager(t *testing.T, await bool) *Manager {
 		AllowNative: true, Source: r.src, Claims: newFakeClaims(), Headend: r.ops,
 		EncapSource: testEncapSource, Locators: lm, LocatorInfo: lm, VRFBindings: testBindings(),
 		SIDFunctions: r.pinned, EndtVRFGrants: r.grants,
+		SIDHoldTime: r.hold,
 		ResolveVRF: func(name string) (DecapVRF, error) {
 			if name == "blue" {
 				return DecapVRF{Ifindex: 7, ID: 2, Saved: true}, nil
@@ -730,5 +735,173 @@ func TestExpireRestoredDefersUnadoptedSIDWhenStrictLossArrives(t *testing.T) {
 	}
 	if p2.ops.hasUnadoptedSIDs() {
 		t.Fatal("unadopted SID was not released after inputCleanupPending cleared")
+	}
+}
+
+// inputPolicyWith is the custom plugin's input policy with the loss setting
+// and stale_seconds chosen.
+func inputPolicyWith(loss v1.CplaneInputLoss, stale uint32) *v1.CplaneInputPolicy {
+	spec := customInputPolicy(1, 0)
+	spec.OnInputLoss, spec.StaleSeconds = loss, stale
+	return spec
+}
+
+// opsWithPolicy is the ops of a plugin registered with spec's input policy,
+// with the source tracker registration builds: T_stale lives there.
+func opsWithPolicy(t *testing.T, spec *v1.CplaneInputPolicy) *PluginOps {
+	t.Helper()
+	policy, err := parseInputPolicy(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &PluginOps{policy: policy, logger: zap.NewNop()}
+	if policy != nil {
+		p.groups.sources = newSourceTracker(policy, p.logger)
+	}
+	return p
+}
+
+// The hold restored outputs wait for their plugin is T_stale from 5 seconds
+// up: stale_seconds of 0 or 1..5, no policy and strict leave the default,
+// and a longer T_stale lengthens it under keep and remove alike. The test
+// override still wins over the computed value.
+func TestRestoredHoldFollowsStaleSeconds(t *testing.T) {
+	const (
+		keep   = v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP
+		remove = v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE
+		strict = v1.CplaneInputLoss_CPLANE_INPUT_LOSS_STRICT
+	)
+	for _, tc := range []struct {
+		name string
+		spec *v1.CplaneInputPolicy
+		want time.Duration
+	}{
+		{"no policy", nil, restoredHoldAfterDecision},
+		{"0 is the default", inputPolicyWith(keep, 0), restoredHoldAfterDecision},
+		{"1 is below it", inputPolicyWith(keep, 1), restoredHoldAfterDecision},
+		{"3 is below it", inputPolicyWith(keep, 3), restoredHoldAfterDecision},
+		{"5 is it", inputPolicyWith(keep, 5), restoredHoldAfterDecision},
+		{"30 is longer", inputPolicyWith(keep, 30), 30 * time.Second},
+		{"30 with remove", inputPolicyWith(remove, 30), 30 * time.Second},
+		{"strict takes no stale_seconds", inputPolicyWith(strict, 0), restoredHoldAfterDecision},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := opsWithPolicy(t, tc.spec)
+			if got := p.restoredHold(); got != tc.want {
+				t.Fatalf("restoredHold() = %v, want %v", got, tc.want)
+			}
+			// A test's override replaces whatever the policy computed.
+			p.restoredHoldOverride = 3 * time.Second
+			if got := p.restoredHold(); got != 3*time.Second {
+				t.Fatalf("restoredHold() with an override = %v, want 3s", got)
+			}
+		})
+	}
+}
+
+// stale_seconds lengthens the bound restored headends go at: a decision 29
+// seconds back leaves a 30 second bound with a second to run, though the
+// default 5 seconds would have removed the group long before, and the same
+// decision 31 seconds back has passed it.
+func TestStaleSecondsLengthensTheRestoredHeadendBound(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 0)
+	r.hold = 55 * time.Second
+	r.reg.Input.StaleSeconds = 30
+	m, p := r.restart(t, r.firstRun(t), true)
+	script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) { return nil, nil })
+	if got := p.ops.restoredHold(); got != 30*time.Second {
+		t.Fatalf("the hold is %v, want T_stale 30s", got)
+	}
+	p.ops.decideRestored(time.Now().Add(-29 * time.Second))
+	if wait := p.ops.expireRestored(); wait <= 0 || !installed(r.ops, "10.1.9.0/24") {
+		t.Fatalf("29s into a 30s hold: wait %v, installed %v; want a wait and the group kept",
+			wait, installed(r.ops, "10.1.9.0/24"))
+	}
+	p.ops.mu.Lock()
+	p.ops.restoredState.at = time.Now().Add(-31 * time.Second)
+	p.ops.mu.Unlock()
+	if wait := p.ops.expireRestored(); wait != 0 || installed(r.ops, "10.1.9.0/24") {
+		t.Fatalf("31s into a 30s hold: wait %v, installed %v; want the group gone",
+			wait, installed(r.ops, "10.1.9.0/24"))
+	}
+	waitDelivered(t, m, "custom-behavior")
+}
+
+// stale_seconds lengthens the bound an unadopted restored local SID waits
+// for its plugin's declaration at, and it is released once the bound is over.
+func TestStaleSecondsLengthensTheUnadoptedSIDBound(t *testing.T) {
+	r := newSIDRestartRig(t, customGroupsSIDConfig, 0)
+	r.hold = 55 * time.Second
+	r.reg.Input.StaleSeconds = 30
+	m1 := r.firstRun(t)
+	noSIDReg := current(m1).reg
+	m1.Close(context.Background())
+
+	// The next run keeps the same scope, so the SID is adopted, but has no
+	// locator or slot in its config, so the plugin never declares it.
+	noSIDReg.Config = []byte(customGroupsConfig)
+	if err := r.store.Save(noSIDReg); err != nil {
+		t.Fatal(err)
+	}
+	r.takeSIDOps()
+
+	m2 := r.manager(t, true)
+	if err := m2.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p2 := current(m2)
+	waitDelivered(t, m2, "custom-behavior")
+	if !p2.ops.hasUnadoptedSIDs() {
+		t.Fatal("no unadopted local SID to bound")
+	}
+	p2.ops.mu.Lock()
+	p2.ops.decideRestoredLocked(time.Now().Add(-29 * time.Second))
+	p2.ops.mu.Unlock()
+	if wait := p2.ops.expireRestored(); wait <= 0 || !p2.ops.hasUnadoptedSIDs() {
+		t.Fatalf("29s into a 30s hold: wait %v, unadopted %v; want a wait and the SID kept",
+			wait, p2.ops.hasUnadoptedSIDs())
+	}
+	if sidOps := r.takeSIDOps(); len(sidOps) != 0 {
+		t.Fatalf("the SID was released before the bound: %v", sidOps)
+	}
+	p2.ops.mu.Lock()
+	p2.ops.restoredState.at = time.Now().Add(-31 * time.Second)
+	p2.ops.mu.Unlock()
+	if wait := p2.ops.expireRestored(); wait != 0 || p2.ops.hasUnadoptedSIDs() {
+		t.Fatalf("31s into a 30s hold: wait %v, unadopted %v; want it released",
+			wait, p2.ops.hasUnadoptedSIDs())
+	}
+	if sidOps := r.takeSIDOps(); len(sidOps) != 1 {
+		t.Fatalf("expected 1 DeleteSidFunction call at the bound, got %v", sidOps)
+	}
+}
+
+// stale_seconds lengthens the bound restored EVPN entries go at, and they
+// are removed once it is over.
+func TestStaleSecondsLengthensTheRestoredEVPNBound(t *testing.T) {
+	f := earlierEVPNComposition(t)
+	p := restartedEVPNOps(t, f, true)
+	spec := compositionPolicy()
+	spec.StaleSeconds = 30
+	policy, err := parseInputPolicy(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.groups.sources = newSourceTracker(policy, p.logger)
+	if got := p.restoredHold(); got != 30*time.Second {
+		t.Fatalf("the hold is %v, want T_stale 30s", got)
+	}
+	p.decideRestored(time.Now().Add(-29 * time.Second))
+	if wait := p.expireRestored(); wait <= 0 || len(f.fdb) != 3 {
+		t.Fatalf("29s into a 30s hold: wait %v, %d FDB entries; want a wait and all kept", wait, len(f.fdb))
+	}
+	p.mu.Lock()
+	p.restoredState.at = time.Now().Add(-31 * time.Second)
+	p.mu.Unlock()
+	if wait := p.expireRestored(); wait != 0 {
+		t.Fatalf("31s into a 30s hold: wait %v, want done", wait)
+	}
+	if len(f.fdb) != 0 || len(f.peers) != 0 || p.services.holdsRestoredEVPN(p.owner) {
+		t.Fatalf("%d FDB entries and %d peers are left past the bound", len(f.fdb), len(f.peers))
 	}
 }

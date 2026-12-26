@@ -4,7 +4,7 @@
 
 Vinbero XDPによるSRv6 End.X (Endpoint with L3 cross-connect) のデモ環境です。
 
-End.X はSRH処理 (DA更新とSL減算) のあと、通常のFIBルックアップではなく設定済みの明示的なnext-hopへ転送します。経路に依存しない固定next-hopのクロスコネクトを実現します。
+End.X は SRH 処理（DA 更新と SL 減算）のあと、更新後の DA ではなく設定した next hop を `bpf_fib_lookup` で引いて転送します。出口 interface を付けた link-local の next hop は lookup を省き、`tc` の `bpf_redirect_neigh` で送ります。global の next hop の neighbour が未解決の間、classic End.X はパケットを kernel に渡します。kernel は next hop を解決せず、更新後の DA の経路で転送します（[forwarding_model.md](../../docs/design/ja/forwarding_model.md#adjacency-への転送)）。
 
 ## トポロジー
 
@@ -21,7 +21,7 @@ graph LR
 2. router1がLinux native H.Encapsを実行し、Segment List `[fc00:2::1, fc00:3::3]` でSRv6カプセル化
 3. **router2 (Vinbero XDP)** がfc00:2::1でEnd.Xを実行:
    - SRH処理でDAをfc00:3::3に更新、SLを減算
-   - FIBルックアップせず、設定済みnext-hop `fc00:23::1` (rt2-rt3リンク上のrouter3) へ転送
+   - 更新後の DA ではなく設定した next hop `fc00:23::1`（rt2-rt3 リンク上の router3）を `bpf_fib_lookup` で引いて転送
 4. router3がfc00:3::3でEnd.DX4を実行し、内側IPv4パケットをhost2へ転送
 5. 戻り方向は対称で、fc00:2::2のEnd.Xがnext-hop `fc00:12::1` (router1) へ転送
 
@@ -65,7 +65,11 @@ sudo ip netns exec end-x-router2 ../../out/bin/vinbero -s http://127.0.0.1:8082 
 
 ### 3. テスト
 
+`setup.sh` は router2 の NDP を解決しません。`test.sh` では Phase 1 の Linux native End.X の ping が先に neighbour を解決しています。手動実行でも最初から XDP で redirect させるには、`vinberod` の起動後に両方の next hop の neighbour を解決してから ping を送ります。
+
 ```bash
+sudo ip netns exec end-x-router2 ping6 -c 1 fc00:23::1
+sudo ip netns exec end-x-router2 ping6 -c 1 fc00:12::1
 sudo ip netns exec end-x-host1 ping -c 3 172.0.2.1
 ```
 
