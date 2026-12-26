@@ -662,10 +662,10 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 			found = t.lostLocked(h, path, path.seen.dropped(), wasLost) || found
 		} else if s := path.seen; s != nil && s.seq == seq {
 			path.equalDrop = s.dropped()
-			if t.unpublished && s.shown() && path.prior != nil {
-				// The plugin has the value, but what it declares from it
-				// waits for the replay, and this drop puts that off: the
-				// groups declared from another value are out of date.
+			if s.shown() && t.declaredFromLocked(path) != nil {
+				// The plugin has the value, but the drop puts off what it
+				// has not applied yet: a group declared from another value
+				// is out of date.
 				found = t.lostLocked(h, path, path.equalDrop, false) || found
 			}
 		}
@@ -705,18 +705,34 @@ func (s *seenEvent) dropped() *droppedEvent {
 	return &droppedEvent{seq: s.seq, contextKey: s.contextKey, digest: s.digest, shown: s.shown(), at: time.Now()}
 }
 
+// declaredFromLocked is the value an installed group naming the path was
+// declared from if it was checked in or after that value's generation: what
+// the plugin was handed last or, as no group is applied while a replay is
+// unpublished, what it was handed before the replay. Nil when there is none.
+// The caller holds t.mu.
+func (t *sourceTracker) declaredFromLocked(path *sourcePath) *handedState {
+	if t.unpublished {
+		return path.prior
+	}
+	if len(path.handed) == 0 {
+		return nil
+	}
+	return &handedState{contextKey: path.handedKey, digest: path.handedDigest, gen: path.handedGen}
+}
+
 // lostLocked affects the groups naming h after the drop ed: each is
 // condemned, tied to no delivery. With on_input_loss REMOVE the condemnation
 // is due at once; with KEEP it becomes due at T_stale. A declaration of the
 // group applied after the plugin was handed the path's current state carries
-// a newer stamp and is spared. While a replay is unpublished, so are the
-// groups declared from the very value that was dropped: they are up to date,
-// though the plugin must be handed the path again. The caller holds t.mu.
+// a newer stamp and is spared. So are the groups declared from the very value
+// that was dropped: they are up to date, even if the plugin must be handed
+// the path again. The caller holds t.mu.
 func (t *sourceTracker) lostLocked(h uint64, path *sourcePath, ed *droppedEvent, wasLost bool) bool {
-	if t.unpublished && !t.unordered && ed.shown && path.prior.is(ed.contextKey, ed.digest) {
+	if from := t.declaredFromLocked(path); !t.unordered && ed.shown && from.is(ed.contextKey, ed.digest) {
 		// Only a group checked before the plugin was handed this value is
-		// out of date. One not indexed yet is judged by the mark (adopt).
-		gen := path.prior.gen
+		// out of date. One not indexed yet is judged by the mark
+		// (lostSinceLocked).
+		gen := from.gen
 		path.losses = recordLossMark(path.losses, gen, ed.at, t.stale, wasLost)
 		return t.condemnLostLocked(func(yield func(string) bool) {
 			for key := range t.named[h] {

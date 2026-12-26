@@ -697,18 +697,20 @@ handled the same way.
   Affected groups forward with their last state for up to T_stale from the time the event
   was dropped, and then the host deletes them. Until a replay is published, a declaration
   changes no group, so the content is compared with what was passed before the replay
-  started. If it is the same, the groups applied after that was passed are not affected. If
-  the replay is published without passing the path, the path counts as lost from the time the
-  event was dropped.
-- `REMOVE`: as with `KEEP`, only the paths the dropped event touched are examined, and when
-  the content differs, the host deletes the affected groups at once.
+  started. If the replay is published without passing the path, the path counts as lost from
+  the time the event was dropped. If the content is the same, the groups applied after it was
+  passed are not affected. A group last applied before that may still say the older content,
+  so it counts as affected.
+- `REMOVE`: as with `KEEP`, only the paths the dropped event touched are examined, and the
+  host deletes the affected groups at once.
 - `STRICT`: losing even one input deletes all groups and all outputs that name no sources at
   once. A registration that sets `stale_seconds` to a value greater than 0 is refused.
 
-Under `KEEP` and `REMOVE`, an event equal to what was passed, or an event overtaken by a newer
-one, changes nothing (except when, right after a registration update, the previous instance
-passes an event late). Equality leaves out the path's `best` flag, which only a copy from a
-replay carries. An affected path is not valid until the plugin is passed either the
+Under `KEEP` and `REMOVE`, an event overtaken by a newer one changes nothing. An event equal to
+what was passed affects only the groups described above that were last applied before it was
+passed (except when, right after a registration update, the previous instance passes an event
+late). Equality leaves out the path's `best` flag, which only a copy from a replay carries. A
+lost path is not valid until the plugin is passed either the
 latest live event received for that path or a copy from a replay that started after the event
 was dropped, and declarations that name it are not applied. A copy from a replay that started
 earlier can be older than the dropped event.
