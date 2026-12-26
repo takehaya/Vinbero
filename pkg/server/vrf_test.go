@@ -339,6 +339,11 @@ func (f *fakeFdbRegistrar) ForgetBridgeDomain(bdID uint16, onPort func(oif uint3
 	return f.forgetErr
 }
 
+// noHostIfindex is the start of the indexes these tests give to fake
+// interfaces that vanish: the server asks the kernel whether an interface with
+// the index is still there under another name, and no host has one this high.
+const noHostIfindex = 1 << 30
+
 func newTestVrfServer() (*VrfServer, *fakeProgrammer) {
 	s, prog, _ := newTestVrfServerFull()
 	return s, prog
@@ -526,7 +531,7 @@ func TestVrfServer_InvalidInput(t *testing.T) {
 // not fail the AC operations of other pods.
 func TestVrfServer_VanishedRuntimeACDoesNotBlockOthers(t *testing.T) {
 	s, prog := newTestVrfServer()
-	present := map[string]uint32{"veth-a": 21, "veth-b": 22, "veth-c": 23}
+	present := map[string]uint32{"veth-a": noHostIfindex + 1, "veth-b": noHostIfindex + 2, "veth-c": noHostIfindex + 3}
 	s.resolve = func(n string) (uint32, error) {
 		if i, ok := present[n]; ok {
 			return i, nil
@@ -553,7 +558,7 @@ func TestVrfServer_VanishedRuntimeACDoesNotBlockOthers(t *testing.T) {
 	})); err != nil {
 		t.Errorf("remove with a vanished runtime AC present: %v", err)
 	}
-	if _, ok := prog.mapping[bpf.IngressACKey{Ifindex: 22}]; ok {
+	if _, ok := prog.mapping[bpf.IngressACKey{Ifindex: noHostIfindex + 2}]; ok {
 		t.Errorf("veth-b still programmed: %v", prog.mapping)
 	}
 	// A fresh add of a missing interface still fails and rolls back.
@@ -572,10 +577,7 @@ func TestVrfServer_VanishedRuntimeACDoesNotBlockOthers(t *testing.T) {
 // that AC; a removal that fails puts it back as it was.
 func TestVrfServer_VanishedConfigACDoesNotBlockOthers(t *testing.T) {
 	s, prog := newTestVrfServer()
-	// Indexes no interface of the host has: the server asks the kernel
-	// whether the vanished one is still there under another name.
-	const base = 1 << 30
-	present := map[string]uint32{"eth1.100": base + 1, "veth-a": base + 2, "veth-b": base + 3}
+	present := map[string]uint32{"eth1.100": noHostIfindex + 1, "veth-a": noHostIfindex + 2, "veth-b": noHostIfindex + 3}
 	s.resolve = func(n string) (uint32, error) {
 		if i, ok := present[n]; ok {
 			return i, nil
@@ -619,7 +621,7 @@ func TestVrfServer_VanishedConfigACDoesNotBlockOthers(t *testing.T) {
 	})); err != nil {
 		t.Errorf("policy change with a vanished config AC present: %v", err)
 	}
-	if len(prog.mapping) != 1 || prog.mapping[bpf.IngressACKey{Ifindex: base + 3}] == 0 {
+	if len(prog.mapping) != 1 || prog.mapping[bpf.IngressACKey{Ifindex: noHostIfindex + 3}] == 0 {
 		t.Errorf("mapping = %v, want only veth-b", prog.mapping)
 	}
 	if err := add("does-not-exist"); connect.CodeOf(err) != connect.CodeInternal {
@@ -654,8 +656,7 @@ func TestVrfServer_RefusedConfigACAddSavesGoneACs(t *testing.T) {
 	s, prog := newTestVrfServer()
 	store := &lazyVrfStore{}
 	s.mgr.SetStore(store)
-	const base = 1 << 30
-	present := map[string]uint32{"eth1.100": base + 1, "vb-a": base + 2}
+	present := map[string]uint32{"eth1.100": noHostIfindex + 1, "vb-a": noHostIfindex + 2}
 	s.resolve = func(n string) (uint32, error) {
 		if i, ok := present[n]; ok {
 			return i, nil
@@ -2599,7 +2600,7 @@ func TestVrfServer_AcRemovedWithInterface(t *testing.T) {
 	s, _ := newTestVrfServer()
 	store := &fakeVrfStore{}
 	s.mgr.SetStore(store)
-	present := map[string]uint32{"vb-a": 21, "vb-b": 22, "tap0": 23}
+	present := map[string]uint32{"vb-a": noHostIfindex + 1, "vb-b": noHostIfindex + 2, "tap0": noHostIfindex + 3}
 	s.resolve = func(n string) (uint32, error) {
 		if i, ok := present[n]; ok {
 			return i, nil
@@ -2666,7 +2667,7 @@ func TestVrfServer_AcRemovedWithInterface(t *testing.T) {
 // whose interface is already gone stays (skipped) instead of going.
 func TestVrfServer_RepeatedAcAddDecidesBeforeTheReconcile(t *testing.T) {
 	s, _ := newTestVrfServer()
-	present := map[string]uint32{"vb-a": 21}
+	present := map[string]uint32{"vb-a": noHostIfindex + 1}
 	s.resolve = func(n string) (uint32, error) {
 		if i, ok := present[n]; ok {
 			return i, nil
@@ -2765,7 +2766,7 @@ func TestVrfServer_AcChangesWaitForTheWriteOutsideTheLock(t *testing.T) {
 func TestVrfServer_GoneACRemovalWaitsOutsideTheLock(t *testing.T) {
 	s, _ := newTestVrfServer()
 	s.mgr.SetStore(&fakeVrfStore{})
-	present := map[string]uint32{"vb-a": 21, "vb-b": 22, "vb-c": 23}
+	present := map[string]uint32{"vb-a": noHostIfindex + 1, "vb-b": noHostIfindex + 2, "vb-c": noHostIfindex + 3}
 	s.resolve = func(n string) (uint32, error) {
 		if i, ok := present[n]; ok {
 			return i, nil
@@ -2863,7 +2864,7 @@ func TestVrfServer_GoneACRemovalWrittenWithoutASaveOfItsOwn(t *testing.T) {
 			s, _ := newTestVrfServer()
 			store := &lazyVrfStore{}
 			s.mgr.SetStore(store)
-			present := map[string]uint32{"vb-a": 21, "vb-b": 22, "vb-c": 23}
+			present := map[string]uint32{"vb-a": noHostIfindex + 1, "vb-b": noHostIfindex + 2, "vb-c": noHostIfindex + 3}
 			flaky := 0
 			s.resolve = func(n string) (uint32, error) {
 				if n == "vb-c" && flaky > 0 {
