@@ -378,3 +378,44 @@ func TestFindLearnedFdbOnPortsScansWithoutTheLock(t *testing.T) {
 		}
 	}
 }
+
+// TestFindLearnedFdbOnPortsScansAgainWhenDeletesAbortIt checks that a scan
+// the control plane's deletes restart until the iterator gives up is done
+// again under controlLifecycle instead of failing.
+func TestFindLearnedFdbOnPortsScansAgainWhenDeletesAbortIt(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, b} }
+	for b := byte(1); b <= 3; b++ {
+		if err := m.objs.FdbMap.Put(buildFdbKey(100, mac(b)), &FdbEntry{Oif: 5, BdId: 100, LastSeen: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lost := func(oif uint32) bool { return oif == 5 }
+	// Each delete and rewrite of the key the scan stands on restarts it,
+	// so the first scan never ends and the iterator gives up after
+	// max_entries steps; the churn stops before the second scan.
+	churn := int(m.objs.FdbMap.MaxEntries()) + 1
+	keep := func(k FdbKey, oif uint32) bool {
+		if churn > 0 {
+			churn--
+			if err := m.objs.FdbMap.Delete(&k); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.objs.FdbMap.Put(&k, &FdbEntry{Oif: oif, BdId: 100, LastSeen: 1}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return false
+	}
+	found, err := m.FindLearnedFdbOnPorts(lost, keep)
+	if err != nil {
+		t.Fatalf("scan failed: %v", err)
+	}
+	seen := map[FdbKey]bool{}
+	for _, k := range found {
+		seen[k] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("found %v; want the three entries", found)
+	}
+}

@@ -145,8 +145,21 @@ func onLostPort(e *FdbEntry, lost func(oif uint32) bool) bool {
 // lookup). It reads fdb_map once, like the ageing pass and the kernel
 // bridge's own flush of a port, and takes no lock, so learning goes on
 // during the scan: what it returns is a snapshot that DeleteLearnedFdbOnPorts
-// checks again key by key.
+// checks again key by key. A delete of the key the scan stands on restarts
+// it, and when the control plane's deletes restart it so often that it
+// gives up (ebpf.ErrIterationAborted), it scans once more under
+// controlLifecycle, as RecountLearnedFdb does.
 func (m *MapOperations) FindLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(k FdbKey, oif uint32) bool) ([]FdbKey, error) {
+	found, err := m.findLearnedFdbOnPorts(lost, keep)
+	if !errors.Is(err, ebpf.ErrIterationAborted) {
+		return found, err
+	}
+	m.controlLifecycle.Lock()
+	defer m.controlLifecycle.Unlock()
+	return m.findLearnedFdbOnPorts(lost, keep)
+}
+
+func (m *MapOperations) findLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(k FdbKey, oif uint32) bool) ([]FdbKey, error) {
 	var (
 		key   FdbKey
 		entry FdbEntry
