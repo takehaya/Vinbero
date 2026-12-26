@@ -300,7 +300,7 @@ error for a type with padding before a field.
   vinbero plugin list --type endpoint  # filter by PROG_ARRAY
   vinbero plugin list -v               # expand owned / shared RO / shared RW maps
   ```
-- Global XDP and TC counters (the five per-action totals RX / PASS / DROP / REDIRECT / ABORTED, followed by split-horizon, BUM, decap, hand-over and drop-reason counters):
+- Global XDP and TC counters (ingress RX counted once, the four action totals PASS / DROP / REDIRECT / ABORTED, then split-horizon, BUM, decap, hand-over and drop-reason counters; the event counters can count one packet in several):
   ```
   vinbero stats show
   ```

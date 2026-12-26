@@ -143,7 +143,7 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 確実に統計を数えるには `VINBERO_PLUGIN` を使ってください。`tailcall_epilogue` を通らない return の静的検査は、entry 関数の各 exit 命令の手前 64 命令以内に `tailcall_epilogue` か `bpf_tail_call` の呼び出しがあるかだけを命令の並び順で見ます。
 
-- 数えずに通る例: 別の経路の呼び出しから 64 命令以内にある素の return や、`bpf_tail_call` が失敗した後の素の return は検査を通り、その経路のパケットは統計に入りません。
+- 数えずに通る例: 別の経路の呼び出しから 64 命令以内にある素の return や、`bpf_tail_call` が失敗した後の素の return は検査を通り、その経路のパケットは action と slot のカウンタに入りません (`RX_PACKETS` には入ります)。
 - epilogue を通るのに拒否される例: `tailcall_epilogue` を呼ぶ `__noinline` の関数で return する entry (`return finish(ctx, action);`) は、entry 関数の中の呼び出ししか見ないため、64 命令以内に別経路の呼び出しが無ければ拒否されます。`finish` を `__always_inline` にするか、`finish` では epilogue を呼ばずに action だけ返して entry で `return tailcall_epilogue(ctx, finish(ctx, action));` と書いてください。両方で epilogue を呼ぶと 1 パケットを 2 回数えます。
 
 CLI で事前チェック可能:
@@ -568,7 +568,7 @@ endpoint  32    plugin_counter  plugin_counter_aux  2026-04-23T10:15:00Z
 
 ### `stats_map` (vinbero 全体のカウンタ)
 
-`vinbero.yml` で `enable_stats: true` にすると、`vinbero stats show` は `stats_map` の全カウンタを表示します。先頭 5 件は action ごとの合計 (`RX_PACKETS` / `PASS` / `DROP` / `REDIRECT` / `ABORTED`) で、続けて split horizon、BUM、decapsulation、adjacency、hand-over、drop 理由ごとの全体カウンタが並びます。
+`vinbero.yml` で `enable_stats: true` にすると、`vinbero stats show` は `stats_map` の全カウンタを表示します。`RX_PACKETS` は入口で 1 回数え、続く 4 件が action ごとの合計 (`PASS` / `DROP` / `REDIRECT` / `ABORTED`) です。その後に split horizon、BUM、decapsulation、adjacency、hand-over、drop 理由ごとの全体カウンタが並びます。
 
 ```bash
 vinbero stats show
@@ -582,7 +582,7 @@ vinbero stats show
 # ...
 ```
 
-これは「XDP 入口を抜けた全パケットの per-action 合計」で、**plugin ごとの呼び出し回数ではありません**。NDP / RA / MLD 等の背景 IPv6 パケットも同じ counter に加算されます。plugin 経由で `XDP_PASS` 等した場合もここに乗ります (plugin ELF の `enable_stats` もロード時に書き換えられます)。
+`RX_PACKETS` は入口でパケットを 1 回数えます。4 つの action のカウンタはパケットの最終的な action を、残りのカウンタは事象を数えるので、同じパケットが複数に計上されます。**plugin ごとの呼び出し回数ではありません**。NDP / RA / MLD 等の背景 IPv6 パケットも同じ counter に加算されます。plugin 経由で `XDP_PASS` 等した場合もここに乗ります (plugin ELF の `enable_stats` もロード時に書き換えられます)。
 
 ### Per-slot invocation counter (builtin + plugin)
 

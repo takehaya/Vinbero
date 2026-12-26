@@ -143,7 +143,7 @@ The program must be `SEC("xdp")`. A program whose section name does not name a t
 
 Use `VINBERO_PLUGIN` so every return goes through `tailcall_epilogue`. The static epilogue check only looks, in instruction order, for a call to `tailcall_epilogue` or `bpf_tail_call` within the 64 instructions before each exit of the entry function:
 
-- **Passes without counting**: a bare return laid out within 64 instructions of another path's call, or a bare return after a failed `bpf_tail_call`, passes validation, and packets taking that exit are missing from the stats.
+- **Passes without counting**: a bare return laid out within 64 instructions of another path's call, or a bare return after a failed `bpf_tail_call`, passes validation, and packets taking that exit are missing from the action and slot counters (`RX_PACKETS` still counts them).
 - **Rejected although every path runs the epilogue**: an entry that returns through a `__noinline` function calling `tailcall_epilogue` (`return finish(ctx, action);`) is rejected unless another path's call lies within those 64 instructions, because the check inspects only the entry function. Make `finish` `__always_inline`, or have it return the action without calling `tailcall_epilogue` and write `return tailcall_epilogue(ctx, finish(ctx, action));` in the entry (calling the epilogue in both counts each packet twice).
 
 You can check an ELF beforehand with the CLI:
@@ -568,7 +568,7 @@ For packet capture and debugging, the external tool [xdp-ninja](https://github.c
 
 ### `stats_map` (vinbero-wide global counters)
 
-With `enable_stats: true` in `vinbero.yml`, `vinbero stats show` prints all counters in `stats_map`: the first five are the per-action totals (`RX_PACKETS` / `PASS` / `DROP` / `REDIRECT` / `ABORTED`), followed by vinbero's other global XDP and TC counters (split horizon, BUM, decapsulation, adjacency, hand-over and drop reasons):
+With `enable_stats: true` in `vinbero.yml`, `vinbero stats show` prints all counters in `stats_map`: `RX_PACKETS` counts ingress once, the next four are the per-action totals (`PASS` / `DROP` / `REDIRECT` / `ABORTED`), and vinbero's other global XDP and TC counters follow (split horizon, BUM, decapsulation, adjacency, hand-over and drop reasons):
 
 ```bash
 vinbero stats show
@@ -582,7 +582,7 @@ vinbero stats show
 # ...
 ```
 
-These are per-action totals over every packet that passed the XDP entry, not the number of calls per plugin. Background IPv6 packets such as NDP, RA and MLD are added to the same counters. A packet that a plugin sends on with `XDP_PASS` or another action is counted here too; the plugin ELF's `enable_stats` is also rewritten at load time.
+`RX_PACKETS` counts each packet once at ingress. The four action counters record the action the packet ended with, and the remaining counters record events; a packet can add to several of them. None of them counts calls per plugin. Background IPv6 packets such as NDP, RA and MLD are added to the same counters. A packet that a plugin sends on with `XDP_PASS` or another action is counted here too; the plugin ELF's `enable_stats` is also rewritten at load time.
 
 ### Per-slot invocation counter (builtin + plugin)
 

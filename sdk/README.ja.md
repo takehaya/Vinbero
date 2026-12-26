@@ -251,7 +251,7 @@ member の前に padding がある型には、`Get` がエラーを返します�
   vinbero plugin list --type endpoint  # PROG_ARRAY で絞り込む
   vinbero plugin list -v               # owned / shared RO / shared RW の map を展開する
   ```
-- 全体の XDP / TC カウンタ (先頭 5 件の action ごとの合計 RX / PASS / DROP / REDIRECT / ABORTED と、split horizon、BUM、decap、hand-over、drop 理由ごとのカウンタ) を表示します。
+- 全体の XDP / TC カウンタ (入口で 1 回数える RX、action ごとの合計 PASS / DROP / REDIRECT / ABORTED、split horizon、BUM、decap、hand-over、drop 理由ごとのカウンタ) を表示します。事象を数えるカウンタは、同じパケットを複数に計上します。
   ```
   vinbero stats show
   ```
