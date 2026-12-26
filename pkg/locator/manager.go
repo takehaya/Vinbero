@@ -34,9 +34,10 @@ var ErrLocatorInUse = errors.New("locator: still referenced by SID bindings")
 // pointers to entries; the locator value is copied on registration so
 // external mutation cannot reach the allocator state.
 type managerEntry struct {
-	loc      *Locator
-	alloc    FunctionAllocator
-	deleting bool
+	loc        *Locator
+	alloc      FunctionAllocator
+	deleting   bool
+	checkHolds bool // allocation in progress, under Manager.mu
 	// warnedGIB is set once a function below the LIB band of a NEXT-C-SID
 	// locator was logged (noteFunctionLocked), so the warning comes once
 	// per locator and not once per SID.
@@ -124,12 +125,12 @@ func (m *Manager) AddAndCommit(loc *Locator, commit func() error) error {
 		return err
 	}
 	e := &managerEntry{loc: &def, alloc: NewFunctionAllocator(&def)}
-	skip := func(fn uint32) uint64 { return m.skipLiveLocked(e.loc, fn) }
+	skip := func(fn uint32) uint64 { return m.skipBusyLocked(e, fn) }
 	switch a := e.alloc.(type) {
 	case *bitmapAllocator:
-		a.skipLive = skip
+		a.skipBusy = skip
 	case *sparseAllocator:
-		a.skipLive = skip
+		a.skipBusy = skip
 	}
 	m.entries[def.Name] = e
 	m.warnBlockOverlapsLocked(e)
@@ -422,18 +423,25 @@ func (m *Manager) allocateSIDLocked(locatorName string, requested *uint32, check
 }
 
 func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, requested uint32, checkHolds bool) (netip.Addr, Binding, error) {
+	// A failed probe must not move a held function to the back of
+	// the recently freed queue or evict a real release from it.
+	if requested > e.loc.MaxFunction() {
+		return netip.Addr{}, Binding{}, fmt.Errorf("%w: %d > %d", ErrFunctionOutsideAutoRange, requested, e.loc.MaxFunction())
+	}
+	sid, err := e.loc.BuildSID(requested)
+	if err != nil {
+		return netip.Addr{}, Binding{}, err
+	}
+	if err := m.checkFreeLocked(sid, checkHolds); err != nil {
+		return netip.Addr{}, Binding{}, err
+	}
 	fn, err := e.alloc.Allocate(&requested)
 	if err != nil {
 		return netip.Addr{}, Binding{}, err
 	}
-	sid, err := e.loc.BuildSID(fn)
-	if err != nil {
-		e.alloc.Release(fn)
-		return netip.Addr{}, Binding{}, err
-	}
 	m.nextCheck++
 	b := Binding{LocatorName: locatorName, Function: fn, generation: m.nextCheck}
-	if err := m.recordFreeLocked(sid, b, checkHolds); err != nil {
+	if err := m.bindings.Record(sid, b); err != nil {
 		e.alloc.Release(fn)
 		return netip.Addr{}, Binding{}, fmt.Errorf("record binding: %w", err)
 	}
@@ -452,6 +460,7 @@ func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string, checkH
 		return netip.Addr{}, Binding{}, fmt.Errorf("%w: locator %q has no automatic range (function_auto_start and function_auto_end are 0); name the function, or set both function_auto_start and function_auto_end (a bound left out reads as 16 or 65534)",
 			ErrPoolExhausted, locatorName)
 	}
+	e.checkHolds = checkHolds
 	var skipped []uint32
 	defer func() {
 		for _, fn := range skipped {
@@ -543,6 +552,9 @@ func (m *Manager) SetSIDIndex(idx SIDIndex) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.index = idx
+	if table, ok := m.bindings.(*inMemoryBindings); ok {
+		table.attach(idx)
+	}
 	if source, ok := idx.(interface{ SetSIDRemovalHook(func(netip.Addr)) }); ok {
 		source.SetSIDRemovalHook(m.noteRemoval)
 	}
@@ -597,7 +609,7 @@ func (m *Manager) bindingLocked(sid netip.Addr) (Binding, bool) {
 // Only an allocation with its own identity check may take back a hold.
 // A live entry at the address blocks even a request of the same identity.
 // The RPC layer handles an exact pinned upsert separately.
-func (m *Manager) recordFreeLocked(sid netip.Addr, b Binding, checkHolds bool) error {
+func (m *Manager) checkFreeLocked(sid netip.Addr, checkHolds bool) error {
 	if m.index != nil {
 		live, held, _, err := m.index.SIDAtAddress(sid)
 		if err != nil {
@@ -606,6 +618,13 @@ func (m *Manager) recordFreeLocked(sid netip.Addr, b Binding, checkHolds bool) e
 		if live || (held && !checkHolds) {
 			return fmt.Errorf("%w: %s", ErrFunctionInUse, sid)
 		}
+	}
+	return nil
+}
+
+func (m *Manager) recordFreeLocked(sid netip.Addr, b Binding, checkHolds bool) error {
+	if err := m.checkFreeLocked(sid, checkHolds); err != nil {
+		return err
 	}
 	return m.bindings.Record(sid, b)
 }
@@ -648,13 +667,15 @@ func listSIDs(sids []netip.Addr) string {
 // sidCounts is the range summary of the daemon's SIDIndex. A candidate
 // still goes through recordFreeLocked, including when the summary fails.
 type sidCounts interface {
+	BusySIDCount(p netip.Prefix, width int, checkHolds bool) (uint64, error)
 	LiveSIDCount(p netip.Prefix, width int, includeBase bool) (uint64, error)
 }
 
-// skipLiveLocked skips a full, aligned block containing fn. The largest
+// skipBusyLocked skips a full, aligned block containing fn. The largest
 // such block is found in at most FunctionLen probes. A uint64 result can
 // point just past a full 32-bit pool.
-func (m *Manager) skipLiveLocked(loc *Locator, fn uint32) uint64 {
+func (m *Manager) skipBusyLocked(e *managerEntry, fn uint32) uint64 {
+	loc := e.loc
 	idx, ok := m.index.(sidCounts)
 	if !ok {
 		return uint64(fn)
@@ -667,7 +688,7 @@ func (m *Manager) skipLiveLocked(loc *Locator, fn uint32) uint64 {
 	next := uint64(fn)
 	for shift := 0; shift <= int(loc.FunctionLen); shift++ {
 		p := netip.PrefixFrom(sid, width-shift).Masked()
-		n, err := idx.LiveSIDCount(p, width, true)
+		n, err := idx.BusySIDCount(p, width, e.checkHolds)
 		size := uint64(1) << shift
 		if err != nil || n < size {
 			break

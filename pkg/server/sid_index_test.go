@@ -326,10 +326,19 @@ func TestSidRules_ReuseByLastDeletion(t *testing.T) {
 		return f.TriggerPrefix
 	}
 	a, b := create(), create()
+	ops.SetSidHoldTime(time.Nanosecond)
 	for _, p := range []string{b, a} {
 		if err := s.deleteOneSidFunction(p); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// A rejected probe of the older hold must not make it the newest.
+	fn := uint32(17)
+	if _, _, err := m.AllocateSID(loc.Name, &fn); !errors.Is(err, locator.ErrFunctionInUse) {
+		t.Fatalf("probe: %v", err)
+	}
+	if ended, err := ops.EndExpiredSidHolds(); err != nil || ended != 2 {
+		t.Fatalf("ended %d holds: %v", ended, err)
 	}
 	if got := create(); got != b {
 		t.Fatalf("reused %q, want first deleted %q", got, b)

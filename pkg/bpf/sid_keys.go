@@ -47,6 +47,7 @@ func (m *MapOperations) sidKeysLocked() (*sidKeyIndex, error) {
 	for k := range m.sidHolds { // a held key is stored masked, as the map stores it
 		keys.put(&k, heldSidEntry)
 	}
+	keys.setReservations(m.sidReservations)
 	m.sidKeys = keys
 	return keys, nil
 }
@@ -152,29 +153,113 @@ type indexedSID struct {
 // outside the index. A held key stays in the trie for identity checks.
 type sidKeyIndex struct {
 	bart.Table[indexedSID]
-	counts [129]map[netip.Prefix]uint32
+	counts       [129]map[netip.Prefix]sidCounts
+	reservations sidReservations
 }
 
 func (idx *sidKeyIndex) put(key *LpmKeyV6, entry SidFunctionEntry) {
 	p := sidKeyPrefix(key)
-	before, _, _ := idx.atAddress(p.Addr())
+	before := idx.count(p.Addr())
 	idx.Insert(p, indexedSID{key: *key, held: entry == heldSidEntry, csid: SidActionClaimsCSID(entry.Action)})
 	idx.updateCounts(p.Addr(), before)
 }
 
 func (idx *sidKeyIndex) remove(p netip.Prefix) {
-	before, _, _ := idx.atAddress(p.Addr())
+	before := idx.count(p.Addr())
 	idx.Delete(p)
 	idx.updateCounts(p.Addr(), before)
+}
+
+// Three queries use the same distinct-address counts. Locator removal
+// needs live entries. Allocations also exclude reservations and, unless
+// they can check the identity, holds.
+type sidCounts struct{ live, busy, all int64 }
+
+func (idx *sidKeyIndex) count(addr netip.Addr) sidCounts {
+	live, held, _ := idx.atAddress(addr)
+	if live {
+		return sidCounts{1, 1, 1}
+	}
+	if idx.reservations.has != nil && idx.reservations.has(addr) {
+		return sidCounts{0, 1, 1}
+	}
+	if held {
+		return sidCounts{0, 0, 1}
+	}
+	return sidCounts{}
+}
+
+// Only the binding table stores reservations. Callbacks consult it under
+// sidLifecycle, never the locator manager lock. On attachment or restart,
+// fold any pre-existing reservations into the range counts once.
+type sidReservations struct {
+	has  func(netip.Addr) bool
+	list func() []netip.Addr
+}
+
+func (idx *sidKeyIndex) setReservations(r sidReservations) {
+	if old := idx.reservations.list; old != nil {
+		idx.reservations = sidReservations{}
+		for _, addr := range old() {
+			if idx.count(addr).live == 0 {
+				idx.updateCounts(addr, sidCounts{0, 1, 1})
+			}
+		}
+	}
+	if r.list != nil {
+		idx.reservations = r
+		for _, addr := range r.list() {
+			live, held, _ := idx.atAddress(addr)
+			if live {
+				continue
+			}
+			before := sidCounts{}
+			if held {
+				before.all = 1
+			}
+			idx.updateCounts(addr, before)
+		}
+	}
+}
+
+func (m *MapOperations) SetSIDReservations(has func(netip.Addr) bool, list func() []netip.Addr) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	m.sidReservations = sidReservations{has, list}
+	if m.sidKeys != nil {
+		m.sidKeys.setReservations(m.sidReservations)
+		return
+	}
+	// Build the index during startup inventory, before the first
+	// allocation. A read failure leaves it nil so the next access retries.
+	if m.objs != nil && m.objs.SidFunctionMap != nil {
+		if _, err := m.sidKeysLocked(); err != nil {
+			m.sidLog().Sugar().Warnf("cannot index installed SIDs at startup: %v", err)
+		}
+	}
+}
+
+// ChangeSIDReservation orders a binding table write with prefix changes
+// so a live, reserved address contributes only once to its range.
+func (m *MapOperations) ChangeSIDReservation(addr netip.Addr, change func()) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	if m.sidKeys == nil {
+		change()
+		return
+	}
+	before := m.sidKeys.count(addr)
+	change()
+	m.sidKeys.updateCounts(addr, before)
 }
 
 // A locator builds addresses ending in zeros. Classify each by the bit
 // length up to the last one. A nonzero function has at most 32 bits, so
 // only the preceding 32 prefix lengths can contain it. Function zero is
 // the base address, checked separately.
-func (idx *sidKeyIndex) updateCounts(addr netip.Addr, before bool) {
-	live, _, _ := idx.atAddress(addr)
-	if live == before {
+func (idx *sidKeyIndex) updateCounts(addr netip.Addr, before sidCounts) {
+	after := idx.count(addr)
+	if after == before {
 		return
 	}
 	a := addr.As16()
@@ -183,17 +268,19 @@ func (idx *sidKeyIndex) updateCounts(addr netip.Addr, before bool) {
 		width -= bits.TrailingZeros64(binary.BigEndian.Uint64(a[:8]))
 	}
 	if idx.counts[width] == nil {
-		idx.counts[width] = make(map[netip.Prefix]uint32)
+		idx.counts[width] = make(map[netip.Prefix]sidCounts)
 	}
 	counts := idx.counts[width]
 	for i := max(0, width-32); i < width; i++ {
 		p := netip.PrefixFrom(addr, i).Masked()
-		if live {
-			counts[p]++
-		} else if counts[p] == 1 {
+		n := counts[p]
+		n.live += after.live - before.live
+		n.busy += after.busy - before.busy
+		n.all += after.all - before.all
+		if n.all == 0 {
 			delete(counts, p)
 		} else {
-			counts[p]--
+			counts[p] = n
 		}
 	}
 }
@@ -201,6 +288,20 @@ func (idx *sidKeyIndex) updateCounts(addr netip.Addr, before bool) {
 // LiveSIDCount counts distinct live addresses in p with all bits after
 // width zero. A locator's function or any subrange spans at most 32 bits.
 func (m *MapOperations) LiveSIDCount(p netip.Prefix, width int, includeBase bool) (uint64, error) {
+	return m.sidCount(p, width, includeBase, func(n sidCounts) int64 { return n.live })
+}
+
+// BusySIDCount counts the canonical addresses excluded from a search.
+func (m *MapOperations) BusySIDCount(p netip.Prefix, width int, checkHolds bool) (uint64, error) {
+	return m.sidCount(p, width, true, func(n sidCounts) int64 {
+		if checkHolds {
+			return n.busy
+		}
+		return n.all
+	})
+}
+
+func (m *MapOperations) sidCount(p netip.Prefix, width int, includeBase bool, selectCount func(sidCounts) int64) (uint64, error) {
 	if !p.Addr().Is6() || !p.IsValid() || width < p.Bits() || width > 128 || width-p.Bits() > 32 {
 		return 0, fmt.Errorf("invalid SID range %s to /%d", p, width)
 	}
@@ -212,11 +313,11 @@ func (m *MapOperations) LiveSIDCount(p netip.Prefix, width int, includeBase bool
 	}
 	p = p.Masked()
 	var n uint64
-	if live, _, _ := idx.atAddress(p.Addr()); includeBase && live {
-		n++
+	if includeBase {
+		n = uint64(selectCount(idx.count(p.Addr())))
 	}
 	for i := p.Bits() + 1; i <= width; i++ {
-		n += uint64(idx.counts[i][p])
+		n += uint64(selectCount(idx.counts[i][p]))
 	}
 	return n, nil
 }

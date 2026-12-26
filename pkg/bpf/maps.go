@@ -239,9 +239,10 @@ type MapOperations struct {
 	// sidKeys indexes the keys of sid_function_map by prefix (sid_keys.go):
 	// nil until first needed. sidWrites counts the writes of the map
 	// (ListSidFunctions). Both guarded by sidLifecycle.
-	sidKeys    *sidKeyIndex
-	sidRemoved func(netip.Addr) // called after unlocking sidLifecycle
-	sidWrites  uint64
+	sidKeys         *sidKeyIndex
+	sidReservations sidReservations
+	sidRemoved      func(netip.Addr) // called after unlocking sidLifecycle
+	sidWrites       uint64
 	// REPLACE services by their address with index zero, under sidLifecycle.
 	replaceServices map[[16]byte]ReplaceServiceSID
 	// sidPutFault, set only by tests, fails a sid_function_map write of an

@@ -34,6 +34,7 @@ type BindingTable interface {
 type inMemoryBindings struct {
 	mu       sync.RWMutex
 	bindings map[netip.Addr]Binding
+	change   func(netip.Addr, func())
 }
 
 // compile-time assertion that *inMemoryBindings satisfies the interface.
@@ -44,14 +45,49 @@ func NewBindingTable() BindingTable {
 	return &inMemoryBindings{bindings: make(map[netip.Addr]Binding)}
 }
 
-func (b *inMemoryBindings) Record(sid netip.Addr, binding Binding) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if existing, ok := b.bindings[sid]; ok {
-		return fmt.Errorf("%w: sid=%s, existing=%+v", ErrBindingExists, sid, existing)
+// attach runs under Manager.mu. The order for a mutation is Manager.mu,
+// sidLifecycle, then the table lock. Index lookups need only the last two.
+func (b *inMemoryBindings) attach(index SIDIndex) {
+	b.change = nil
+	if idx, ok := index.(interface {
+		SetSIDReservations(func(netip.Addr) bool, func() []netip.Addr)
+		ChangeSIDReservation(netip.Addr, func())
+	}); ok {
+		idx.SetSIDReservations(func(addr netip.Addr) bool { _, ok := b.Lookup(addr); return ok }, b.addresses)
+		b.change = idx.ChangeSIDReservation
 	}
-	b.bindings[sid] = binding
-	return nil
+}
+
+func (b *inMemoryBindings) addresses() []netip.Addr {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make([]netip.Addr, 0, len(b.bindings))
+	for addr := range b.bindings {
+		out = append(out, addr)
+	}
+	return out
+}
+
+func (b *inMemoryBindings) mutate(addr netip.Addr, write func()) {
+	if b.change != nil {
+		b.change(addr, write)
+	} else {
+		write()
+	}
+}
+
+func (b *inMemoryBindings) Record(sid netip.Addr, binding Binding) error {
+	var err error
+	b.mutate(sid, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if existing, ok := b.bindings[sid]; ok {
+			err = fmt.Errorf("%w: sid=%s, existing=%+v", ErrBindingExists, sid, existing)
+			return
+		}
+		b.bindings[sid] = binding
+	})
+	return err
 }
 
 func (b *inMemoryBindings) Lookup(sid netip.Addr) (Binding, bool) {
@@ -62,14 +98,15 @@ func (b *inMemoryBindings) Lookup(sid netip.Addr) (Binding, bool) {
 }
 
 func (b *inMemoryBindings) Forget(sid netip.Addr) (Binding, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	v, ok := b.bindings[sid]
-	if !ok {
-		return Binding{}, false
-	}
-	delete(b.bindings, sid)
-	return v, true
+	var v Binding
+	var ok bool
+	b.mutate(sid, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		v, ok = b.bindings[sid]
+		delete(b.bindings, sid)
+	})
+	return v, ok
 }
 
 func (b *inMemoryBindings) ListByLocator(locatorName string) []netip.Addr {
