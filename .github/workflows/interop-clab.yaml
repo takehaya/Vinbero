@@ -13,6 +13,8 @@ on:
     paths:
       - 'examples/interop-clab/**'
       - 'pkg/bgp/**'
+      - 'pkg/headend/csid_pack.go'
+      - 'src/headend/srv6_encaps.h'
       # Route-target bindings (vrf-bgp bind, l3vpn-2site-auto) and EVPN ESI
       # handling go over the wire to FRR.
       - 'pkg/vrfbgp/**'
@@ -40,6 +42,8 @@ on:
     paths:
       - 'examples/interop-clab/**'
       - 'pkg/bgp/**'
+      - 'pkg/headend/csid_pack.go'
+      - 'src/headend/srv6_encaps.h'
       - 'pkg/vrfbgp/**'
       - 'pkg/evpn/**'
       - 'pkg/prober/**'
@@ -92,6 +96,7 @@ jobs:
           - l3vpn-2site-auto     # SRv6 L3VPN via VRF-export auto-advertise (no vbctl)
           - l3vpn-2site-gr       # graceful restart: vinberod restarted under ping, FRR as helper
           - usid-l3vpn-2site     # SRv6 L3VPN over uSID (FRR usid-f3216, H.Encaps.Red)
+          - usid-te-3node       # Color steers VPNv4 through an FRR uN with and without an SRH
           - ecmp-2site           # two FRR PEs, one prefix: ECMP spread + prober fast reroute
           - sr-policy-2site      # color-based SR Policy steering (local + multi-hop chain)
           - sr-policy-bgp-2site  # SR Policy learned over BGP (SAFI 73)

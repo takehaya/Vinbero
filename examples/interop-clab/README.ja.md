@@ -24,6 +24,7 @@ graph LR
 | [`l3vpn-2site-auto`](scenarios/l3vpn-2site-auto/README.ja.md) | FRR 10.2.1 | 同じ L3VPN ですが、Vinbero は `pkg/bgp/export` の exporter を通じて、設定 (`auto_advertise` と `vbctl vrf-bgp bind` の binding) から VRF の経路を自動で originate します。`vbctl` の advertise は呼びません。 |
 | [`l3vpn-2site-gr`](scenarios/l3vpn-2site-gr/README.ja.md) | FRR 10.2.1 | auto-advertise の L3VPN に `settings.graceful_restart` を加えたものです。CE が 2 ms ごとに ping している間に vinberod を SIGTERM と SIGKILL で再起動し、FRR が graceful restart の helper になります。ping は 1 つも失われてはいけません。 |
 | [`usid-l3vpn-2site`](scenarios/usid-l3vpn-2site/README.ja.md) | FRR 10.2.1 | uSID (NEXT-C-SID F3216、RFC 9800) を使う 2 拠点の L3VPN です。両 PE が uSID の locator を使い、経路は RFC 9252 の SID Structure を載せ、Vinbero は H.Encaps.Red を設置します。wire 上に SRH はありません。 |
+| [`usid-te-3node`](scenarios/usid-te-3node/README.ja.md) | FRR 10.2.1 ×2 | Color で VPNv4 経路を中継 uN 経由の SR Policy に割り当て、service SID を畳み込める場合と SRH を使う場合の宛先とパケット長を uN の両側で比べます。 |
 | [`ecmp-2site`](scenarios/ecmp-2site/README.ja.md) | FRR 10.2.1 ×2 | dual-homed の遠端拠点です。2 台の FRR PE が 1 つの prefix を広告し、Vinbero がそれらを ECMP group にまとめて flow を両方に分散します。切れた path は SRv6 の prober が数百ミリ秒でマスクします。 |
 | [`sr-policy-2site`](scenarios/sr-policy-2site/README.ja.md) | FRR 10.2.1 | Color による SR Policy の steering (RFC 9256 / RFC 9252 §8) です。FRR が経路に Color Extended Community を付け、Vinbero はその経路を、operator が定義した SR Policy に steer します。その SR Policy は 2 segment の service chain を持ちます。 |
 | [`sr-policy-bgp-2site`](scenarios/sr-policy-bgp-2site/README.ja.md) | Vinbero | BGP (SAFI 73) による edge 同士の SR Policy の交換です。両 PE が SR Policy を広告して受信し、L3VPN のトラフィックを共有の TE waypoint 経由で steer します。SR Policy の受信と decode の処理を試します。 |
@@ -55,6 +56,7 @@ examples/interop-clab/
     ├── l3vpn-2site-auto/
     ├── l3vpn-2site-gr/
     ├── usid-l3vpn-2site/
+    ├── usid-te-3node/
     ├── ecmp-2site/
     ├── sr-policy-2site/
     ├── sr-policy-bgp-2site/

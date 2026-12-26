@@ -141,7 +141,7 @@ func (w *mainRouteWatch) subscribeTable(fam int) (<-chan mainUpdate, chan struct
 	if err != nil {
 		return nil, nil, fmt.Errorf("subscribe to the main routing table: %w", err)
 	}
-	if err := s.SetReceiveBufferSize(1<<20, false); err != nil {
+	if err := netlinksub.SetReceiveBuffer(s, 1<<20); err != nil {
 		s.Close()
 		return nil, nil, fmt.Errorf("subscribe to the main routing table: %w", err)
 	}
