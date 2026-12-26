@@ -386,14 +386,20 @@ func collectDesiredEVPN(desired []peerDesired) (map[string]peerDesired, map[bpf.
 // deletePeerMacs removes the owner's FDB entries that point at the peer pk,
 // which is about to go: the ones the declaration keeps are written again at
 // their own peer. entries is the FDB as it is now; a MAC that is not in it
-// (an owner record whose entry is gone) is removed too.
-func (s *compositionMaps) deletePeerMacs(owner bpf.OwnerTag, pk bpf.BdPeerKey, fdbs map[bpf.FdbKey]bpf.OwnerTag, entries map[bpf.FdbKey]*bpf.FdbEntry, rs *restoredEVPN) error {
+// (an owner record whose entry is gone) is removed too, except with goOn:
+// the first pass of the prune has tried it already, and as it points at no
+// peer, its failure does not keep pk (pruneStaleEVPN).
+func (s *compositionMaps) deletePeerMacs(owner bpf.OwnerTag, pk bpf.BdPeerKey, fdbs map[bpf.FdbKey]bpf.OwnerTag, entries map[bpf.FdbKey]*bpf.FdbEntry, rs *restoredEVPN, goOn bool) error {
 	var errs []error
 	for fk, fo := range fdbs {
 		if fo != owner || fk.BdId != pk.BdId || rs.holdsFdb(fk) {
 			continue
 		}
-		if e := entries[fk]; e != nil && (e.IsRemote == 0 || e.PeerIndex != pk.Index) {
+		e := entries[fk]
+		if e == nil && goOn {
+			continue
+		}
+		if e != nil && (e.IsRemote == 0 || e.PeerIndex != pk.Index) {
 			continue
 		}
 		if err := s.maps.DeleteFdbOwned(fk.BdId, net.HardwareAddr(fk.Mac[:]), owner); err != nil {
@@ -469,7 +475,7 @@ func (s *compositionMaps) pruneStalePeers(
 	for _, pk := range stale {
 		// The owner's other FDB entries that point at the peer go either
 		// way: the declaration no longer names the peer for them.
-		if err := s.deletePeerMacs(owner, pk, fdbs, entries, rs); err != nil {
+		if err := s.deletePeerMacs(owner, pk, fdbs, entries, rs, goOn); err != nil {
 			if errs = append(errs, err); !goOn {
 				break
 			}

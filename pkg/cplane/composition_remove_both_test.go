@@ -326,3 +326,38 @@ func TestCompositionKeepsMovedMACsPastAFailedUplinkRemoval(t *testing.T) {
 		t.Errorf("after the retry: %d uplinks, %d FDB entries, %d BD peers, want 0, 3 and 2", len(f.uplinks), len(f.fdb), len(f.peers))
 	}
 }
+
+// A flush whose removal of an FDB owner record with no entry (it points at
+// no peer) fails still removes the peers of that bridge domain.
+func TestFlushRemovesPeersDespiteAnFDBRecordWithoutEntry(t *testing.T) {
+	f := newServiceFake()
+	owner := bpf.OwnerPluginBundle("compose")
+	entry := &bpf.HeadendEntry{NumSegments: 1, FloodExclude: 1}
+	for _, m := range []string{"02:00:00:00:00:01", "02:00:00:00:00:02"} {
+		mac, _ := net.ParseMAC(m)
+		idx, err := f.CreateBdPeerAtFreeIndexOwned(100, entry, [bpf.ESILen]byte{}, [16]byte{}, false, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.CreateFdbOwned(100, mac, &bpf.FdbEntry{BdId: 100, PeerIndex: idx, IsRemote: 1}, owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	orphan, _ := net.ParseMAC("02:00:00:00:00:03")
+	f.fdb[fk(100, orphan)] = owner
+	maps := &failOneFdb{serviceFake: f, key: fk(100, orphan)}
+	r, err := headend.NewReconciler(maps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := newCompositionMaps(maps, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.flush(owner); err == nil {
+		t.Fatal("the failed FDB removal was not reported")
+	}
+	if len(f.peers) != 0 || len(f.fdb) != 1 {
+		t.Errorf("%d peers and %d FDB records left, want 0 and the one whose removal failed", len(f.peers), len(f.fdb))
+	}
+}
