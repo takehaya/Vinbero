@@ -193,6 +193,38 @@ func TestRestore_RefusesWhatCouldNotHaveBeenSaved(t *testing.T) {
 	}
 }
 
+// A family the binding was saved with and this run does not have (an opaque
+// family that left the config) is restored as saved and pending, and the
+// next save writes it again.
+func TestRestore_KeepsAFamilyThisRunDoesNotHave(t *testing.T) {
+	const gone bgp.Family = "zz_gone_opaque"
+	b := Binding{VRFName: "a", RD: "65000:1", ImportRTs: []string{"65000:7"}, ExportRTs: []string{"65000:7"},
+		Families: map[bgp.Family]FamilyPolicy{
+			gone: {RouteTargets: []RouteTarget{{RT: "65000:7", Direction: DirectionBoth}}},
+		}}
+	m := NewManager()
+	if err := m.Restore([]Binding{b}); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if got, ok := m.Get("a"); !ok || len(got.Families[gone].RouteTargets) != 1 {
+		t.Fatalf("restored binding = %+v (exists %v), want %s kept", got, ok, gone)
+	}
+	if PendingFamilyReason(gone) == "" {
+		t.Error("PendingFamilyReason is empty for a family this run does not have")
+	}
+	if r := PendingFamilyReason(bgp.FamilyVPNv4); r != "" {
+		t.Errorf("PendingFamilyReason(vpnv4) = %q, want empty", r)
+	}
+	store := &recordingStore{}
+	m.SetStore(store)
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if saved := store.last(t); len(saved) != 1 || len(saved[0].Families[gone].RouteTargets) != 1 {
+		t.Errorf("Save wrote %+v, want %s kept", saved, gone)
+	}
+}
+
 // Route-target strings are restored as saved, even ones the API let through
 // without checking, so a restart never refuses what the last run accepted.
 func TestRestore_DoesNotRecheckRouteTargets(t *testing.T) {

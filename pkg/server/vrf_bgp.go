@@ -223,7 +223,11 @@ func bindingFamiliesToProto(in map[bgp.Family]vrfbgp.FamilyPolicy) map[string]*v
 		for _, rt := range fp.RouteTargets {
 			rts = append(rts, &v1.VrfBgpRouteTarget{Rt: rt.RT, Direction: rt.Direction.String()})
 		}
-		out[string(fam)] = &v1.VrfBgpFamily{RouteTargets: rts}
+		fp := &v1.VrfBgpFamily{RouteTargets: rts}
+		if reason := vrfbgp.PendingFamilyReason(fam); reason != "" {
+			fp.PendingReason = &reason
+		}
+		out[string(fam)] = fp
 	}
 	return out
 }
@@ -1099,12 +1103,14 @@ func protoRouteTargets(in []*v1.VrfBgpRouteTarget) ([]vrfbgp.RouteTarget, error)
 // removeFamily implements RemoveFamily on a binding scratch. NotFound is
 // returned for a missing family so the caller can distinguish a true miss
 // from a silent no-op (consistent with the error code table in the design).
+// A family the binding holds is removed even when this run cannot bind it,
+// so a pending family restored from the state file can be removed.
 func removeFamily(b *vrfbgp.Binding, fam string) error {
-	if err := vrfbgp.ValidateFamily(fam); err != nil {
-		return err
-	}
 	famKey := bgp.Family(fam)
 	if _, exists := b.Families[famKey]; !exists {
+		if err := vrfbgp.ValidateFamily(fam); err != nil {
+			return err
+		}
 		return connect.NewError(connect.CodeNotFound, fmt.Errorf("family %q not declared on binding", fam))
 	}
 	delete(b.Families, famKey)

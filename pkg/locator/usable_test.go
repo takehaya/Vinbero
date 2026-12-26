@@ -228,3 +228,28 @@ func TestAllocateUsableSID_RefusedExplicitLeavesTheCursor(t *testing.T) {
 		t.Fatalf("next automatic SID: got %v %+v %v, want function 0x12 (%v was freed in this lap)", next, b, err, first)
 	}
 }
+
+func TestReleaseBindingAfterLocatorReplacement(t *testing.T) {
+	m := NewManager()
+	addL(t, m, 32, 16, 16, 64)
+	sid, old, err := m.AllocateSID("L", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Delete("L", true); err != nil {
+		t.Fatal(err)
+	}
+	addL(t, m, 32, 16, 16, 64)
+	_, current, err := m.AllocateSID("L", &old.Function)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.ReleaseBinding(sid, old)
+	if got, ok := m.BindingOf(sid); !ok || got != current {
+		t.Fatalf("late release lost replacement binding: %v, %v", got, ok)
+	}
+	m.ReleaseBinding(sid, current)
+	if m.Reserved(sid) {
+		t.Fatal("current reservation survived its release")
+	}
+}

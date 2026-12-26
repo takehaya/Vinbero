@@ -174,9 +174,11 @@ message BgpPeerStatus {
   string neighbor_interface = 26;
   string peer_group = 27;
   bool dynamic = 28;
-  // Set for an unnumbered peer that waits as pending: why its last try to
-  // add it failed (interface down, neighbor not known yet or not unique,
-  // secret not readable). Empty for a peer the speaker has.
+  // Set for a peer that waits as pending: for an unnumbered peer, why its
+  // last try to add it failed (interface down, neighbor not known yet or not
+  // unique, secret not readable); for a peer saved from the API, what it
+  // names that the start did not find (a peer group, a keychain, a family),
+  // until a start finds it. Empty for a peer the speaker has.
   string pending_reason = 29;
 }
 
@@ -317,6 +319,11 @@ message BgpPeerGroupConfig {
   string default_import_action = 16; // "accept" | "reject". A per-peer assignment takes precedence; otherwise an empty action with empty import_policies installs no group assignment (the global one applies), and import_policies with no default action accepts unmatched routes
   string default_export_action = 17; // "accept" | "reject". A per-peer assignment takes precedence; otherwise an empty action with empty export_policies installs no group assignment (the global one applies), and export_policies with no default action accepts unmatched routes
   bool config_owned = 18; // Output only: declared in config file (PeerGroupPut / PeerGroupDelete refuse it)
+  // Output only: set for a group saved from the API that the start left out,
+  // because it names a keychain, a family or a policy the start did not find.
+  // The group is kept in the state file and installed at the first start
+  // that finds it; PeerGroupPut replaces it and installs it now.
+  optional string pending_reason = 19;
 }
 
 message BgpDynamicNeighborConfig {
@@ -327,6 +334,11 @@ message BgpDynamicNeighborConfig {
   // unless allow_open_import is true.
   bool allow_open_import = 4;
   bool config_owned = 5; // Output only: declared in config file (DynamicNeighborDelete refuses it)
+  // Output only: set for a range saved from the API that the start left out,
+  // because its peer group is missing, pending or no longer fit for a dynamic
+  // range. The range is kept in the state file and admitted at the first
+  // start that finds its group fit.
+  optional string pending_reason = 6;
 }
 
 message PeerGroupPutRequest {

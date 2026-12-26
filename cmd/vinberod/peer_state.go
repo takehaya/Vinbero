@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"go.uber.org/zap"
@@ -29,6 +31,14 @@ type bootBGPPeerPlan struct {
 	configKeychains         []auth.TcpAoKeychainSpec
 	runtimeKeychains        []auth.TcpAoKeychainSpec
 	allKeychains            []auth.TcpAoKeychainSpec
+	// pendingPeers, pendingPeerGroups and pendingDynamicNeighbors give, by
+	// key, the reason for each record saved from the API that this start
+	// leaves out because it names something the start does not have
+	// (pendRuntimeRecords). Such a record stays in the runtime list, so the
+	// state file keeps it, and is not in the all list the speaker gets.
+	pendingPeers            map[string]string
+	pendingPeerGroups       map[string]string
+	pendingDynamicNeighbors map[string]string
 }
 
 type bootAuthProber interface {
@@ -52,10 +62,17 @@ type bootPeerSession interface {
 	AddDynamicNeighbor(ctx context.Context, dn bgp.DynamicNeighborConfig) error
 }
 
+// prepareBootBGPPeers merges the config's BGP peers, peer groups, dynamic
+// neighbors and TCP-AO keychains with those saved from the API, leaves out
+// as pending the saved ones that name something this start does not have
+// (pendRuntimeRecords), checks the rest, and prunes saved records the config
+// now declares. policies is the policy plan applied before the peers; a peer
+// group may name only its installed policies.
 func prepareBootBGPPeers(
 	cfg *config.Config,
 	restarted bool,
 	resMgr *netresource.ResourceManager,
+	policies *bootBGPPolicyPlan,
 	prober bootAuthProber,
 	lg *zap.Logger,
 ) (*bootBGPPeerPlan, error) {
@@ -125,6 +142,14 @@ func prepareBootBGPPeers(
 		runtimeKeychains:        rtKCs,
 		allKeychains:            append(append([]auth.TcpAoKeychainSpec(nil), cfgKCs...), rtKCs...),
 	}
+	installed := policies.installedPolicyNames()
+	plan.pendRuntimeRecords(installed, lg)
+	if err := checkConfigPeerGroupPolicies(cfgPGs, installed); err != nil {
+		return nil, err
+	}
+	if err := checkConfigRefsToPendingGroups(cfgPeers, cfgDNs, plan.pendingPeerGroups); err != nil {
+		return nil, err
+	}
 	if err := preflightBootPeers(plan, prober, lg); err != nil {
 		return nil, err
 	}
@@ -165,6 +190,208 @@ func prunePromotedRuntimePeerState(
 		}
 	}
 	return nil
+}
+
+// pendRuntimeRecords leaves out of the start the peer groups, peers and
+// dynamic neighbors saved from the API that name something this start does
+// not have: a family (an opaque family no longer in the config), a TCP-AO
+// keychain or one of its send_ids, a policy, a peer group or one fit for the
+// record. Such a record was valid when it was saved; it is kept in the state
+// file, warned about once here, shown pending by BgpPeerService and added at
+// the first start that has what it names. A peer or range whose group is
+// pending is pending too. Records of the config are not checked here: the
+// config is checked when it loads, and preflightBootPeers refuses what is
+// left. The work is one pass over the saved records.
+func (plan *bootBGPPeerPlan) pendRuntimeRecords(policies map[string]struct{}, lg *zap.Logger) {
+	kcIndex := make(map[string]auth.TcpAoKeychainSpec, len(plan.allKeychains))
+	for _, kc := range plan.allKeychains {
+		kcIndex[kc.Name] = kc
+	}
+	plan.pendingPeerGroups = make(map[string]string)
+	for _, pg := range plan.runtimePeerGroups {
+		if reason := runtimePeerGroupPendingReason(pg, kcIndex, policies); reason != "" {
+			plan.pendingPeerGroups[pg.Name] = reason
+		}
+	}
+	plan.allPeerGroups = slices.DeleteFunc(plan.allPeerGroups, func(pg bgp.PeerGroupConfig) bool {
+		return pendingRuntimeRecord(plan.pendingPeerGroups, pg.Name, plan.configPeerGroups, func(c bgp.PeerGroupConfig) bool { return c.Name == pg.Name })
+	})
+	pgIndex := make(map[string]bgp.PeerGroupConfig, len(plan.allPeerGroups))
+	for _, pg := range plan.allPeerGroups {
+		pgIndex[pg.Name] = pg
+	}
+	plan.pendingPeers = make(map[string]string)
+	for _, p := range plan.runtimePeers {
+		if reason := runtimePeerPendingReason(p, pgIndex, plan.pendingPeerGroups, kcIndex); reason != "" {
+			plan.pendingPeers[p.Key()] = reason
+		}
+	}
+	plan.allPeers = slices.DeleteFunc(plan.allPeers, func(p bgp.PeerConfig) bool {
+		return pendingRuntimeRecord(plan.pendingPeers, p.Key(), plan.configPeers, func(c bgp.PeerConfig) bool { return c.Key() == p.Key() })
+	})
+	plan.pendingDynamicNeighbors = make(map[string]string)
+	for _, dn := range plan.runtimeDynamicNeighbors {
+		if reason := runtimeDynamicNeighborPendingReason(dn, pgIndex, plan.pendingPeerGroups); reason != "" {
+			plan.pendingDynamicNeighbors[dn.Prefix] = reason
+		}
+	}
+	plan.allDynamicNeighbors = slices.DeleteFunc(plan.allDynamicNeighbors, func(dn bgp.DynamicNeighborConfig) bool {
+		return pendingRuntimeRecord(plan.pendingDynamicNeighbors, dn.Prefix, plan.configDynamicNeighbors, func(c bgp.DynamicNeighborConfig) bool { return c.Prefix == dn.Prefix })
+	})
+	warnPendingRuntimeRecords("BGP peer group", "peer_group", plan.pendingPeerGroups, lg)
+	warnPendingRuntimeRecords("BGP peer", "neighbor", plan.pendingPeers, lg)
+	warnPendingRuntimeRecords("BGP dynamic neighbor", "prefix", plan.pendingDynamicNeighbors, lg)
+}
+
+// checkConfigPeerGroupPolicies refuses the start before the speaker is up when
+// a peer group of the config names a policy this start does not install: a
+// saved policy left pending, or one that is not defined anywhere. GoBGP would
+// refuse the group later, with an error that does not say why. A nil set
+// means no policy plan was made, and nothing is checked.
+func checkConfigPeerGroupPolicies(groups []bgp.PeerGroupConfig, installed map[string]struct{}) error {
+	if installed == nil {
+		return nil
+	}
+	for _, pg := range groups {
+		for _, ref := range []struct {
+			dir   string
+			names []string
+		}{{"import", pg.ImportPolicies}, {"export", pg.ExportPolicies}} {
+			for _, name := range ref.names {
+				if _, ok := installed[name]; !ok {
+					return fmt.Errorf("peer_group %q in the config names %s policy %q, which this start does not install: it is not defined, or the saved policy of that name is pending (see the warning above)", pg.Name, ref.dir, name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// checkConfigRefsToPendingGroups refuses the start when a peer or range of
+// the config joins a saved peer group left pending, with an error that says
+// so; the preflight would only say the group is not found.
+func checkConfigRefsToPendingGroups(peers []bgp.PeerConfig, dns []bgp.DynamicNeighborConfig, pendingGroups map[string]string) error {
+	for _, p := range peers {
+		if reason, ok := pendingGroups[p.PeerGroup]; ok && p.PeerGroup != "" {
+			return fmt.Errorf("peer %s in the config names peer group %q, a saved group left pending: %s", p.Key(), p.PeerGroup, reason)
+		}
+	}
+	for _, dn := range dns {
+		if reason, ok := pendingGroups[dn.PeerGroup]; ok {
+			return fmt.Errorf("dynamic neighbor %s in the config names peer group %q, a saved group left pending: %s", dn.Prefix, dn.PeerGroup, reason)
+		}
+	}
+	return nil
+}
+
+// pendingRuntimeRecord reports whether the entry of an all list with key is
+// a pending saved record. A config entry of the same key is never one: the
+// saved record of a key the config declares is pruned before this.
+func pendingRuntimeRecord[T any](pending map[string]string, key string, configs []T, isKey func(T) bool) bool {
+	if _, ok := pending[key]; !ok {
+		return false
+	}
+	return !slices.ContainsFunc(configs, isKey)
+}
+
+func warnPendingRuntimeRecords(kind, field string, pending map[string]string, lg *zap.Logger) {
+	keys := slices.Sorted(maps.Keys(pending))
+	for _, key := range keys {
+		lg.Warn(kind+" saved from the API names something this start does not have; it is kept in the state file and left out, pending, until a start has it",
+			zap.String(field, key), zap.String("reason", pending[key]))
+	}
+}
+
+func runtimePeerGroupPendingReason(pg bgp.PeerGroupConfig, kcIndex map[string]auth.TcpAoKeychainSpec, policies map[string]struct{}) string {
+	if reason := unknownFamiliesReason(pg.Families); reason != "" {
+		return reason
+	}
+	if reason := keychainPendingReason(pg.Auth, kcIndex); reason != "" {
+		return reason
+	}
+	for _, ref := range []struct {
+		dir   string
+		names []string
+	}{{"import", pg.ImportPolicies}, {"export", pg.ExportPolicies}} {
+		for _, name := range ref.names {
+			if _, ok := policies[name]; !ok && policies != nil {
+				return fmt.Sprintf("%s policy %q is not installed at this start (missing, or pending itself)", ref.dir, name)
+			}
+		}
+	}
+	return ""
+}
+
+func runtimePeerPendingReason(
+	p bgp.PeerConfig,
+	pgIndex map[string]bgp.PeerGroupConfig,
+	pendingGroups map[string]string,
+	kcIndex map[string]auth.TcpAoKeychainSpec,
+) string {
+	if reason := unknownFamiliesReason(p.Families); reason != "" {
+		return reason
+	}
+	if p.PeerGroup != "" {
+		pg, ok := pgIndex[p.PeerGroup]
+		if !ok {
+			return missingPeerGroupReason(p.PeerGroup, pendingGroups)
+		}
+		if err := auth.ValidateMemberGroupAuth(p.Key(), p.Auth, pg.Auth); err != nil {
+			return err.Error()
+		}
+	}
+	return keychainPendingReason(p.Auth, kcIndex)
+}
+
+func runtimeDynamicNeighborPendingReason(dn bgp.DynamicNeighborConfig, pgIndex map[string]bgp.PeerGroupConfig, pendingGroups map[string]string) string {
+	pg, ok := pgIndex[dn.PeerGroup]
+	if !ok {
+		return missingPeerGroupReason(dn.PeerGroup, pendingGroups)
+	}
+	if pg.Auth.Mode.Normalized() == auth.AuthModeTCPAO {
+		return fmt.Sprintf("peer group %q uses TCP-AO, which a dynamic neighbor range does not support", dn.PeerGroup)
+	}
+	if !dn.AllowOpenImport && !pg.HasImportProtection() {
+		return fmt.Sprintf("%v (peer group %q)", bgp.ErrDynamicNeighborOpenImport, dn.PeerGroup)
+	}
+	return ""
+}
+
+func missingPeerGroupReason(name string, pendingGroups map[string]string) string {
+	if _, ok := pendingGroups[name]; ok {
+		return fmt.Sprintf("peer group %q is pending", name)
+	}
+	return fmt.Sprintf("peer group %q is neither in the config nor saved from the API", name)
+}
+
+func keychainPendingReason(a auth.PeerAuth, kcIndex map[string]auth.TcpAoKeychainSpec) string {
+	if a.Mode.Normalized() != auth.AuthModeTCPAO {
+		return ""
+	}
+	kc, ok := kcIndex[a.TcpAoKeychain]
+	if !ok {
+		return fmt.Sprintf("tcp-ao keychain %q is neither in the config nor saved from the API", a.TcpAoKeychain)
+	}
+	if !kc.HasSendID(a.TcpAoSendID) {
+		return fmt.Sprintf("tcp-ao keychain %q has no key with send_id %d", kc.Name, a.TcpAoSendID)
+	}
+	return ""
+}
+
+// unknownFamiliesReason names the families of a saved record this run does
+// not know, an opaque family that left bgp.global.opaque_families, or
+// returns "".
+func unknownFamiliesReason(families []bgp.Family) string {
+	var unknown []string
+	for _, f := range families {
+		if !f.Valid() {
+			unknown = append(unknown, string(f))
+		}
+	}
+	if len(unknown) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("family %s is not a family of this run (an opaque family needs bgp.global.opaque_families)", strings.Join(unknown, ", "))
 }
 
 func preflightBootPeers(plan *bootBGPPeerPlan, prober bootAuthProber, lg *zap.Logger) error {
@@ -338,6 +565,7 @@ func applyBootBGPPeersThenListen(
 		peerSrv.SetGracefulRestart(gr)
 		peerSrv.SeedBootState(plan.configPeers, plan.runtimePeers, plan.configKeychains, plan.runtimeKeychains)
 		peerSrv.SeedPeerGroupBootState(plan.configPeerGroups, plan.runtimePeerGroups, plan.configDynamicNeighbors, plan.runtimeDynamicNeighbors)
+		peerSrv.SeedPendingBootState(plan.pendingPeers, plan.pendingPeerGroups, plan.pendingDynamicNeighbors)
 	}
 	return nil
 }
@@ -563,11 +791,11 @@ func mergeRuntimeDynamicNeighbors(saved []netresource.ManagedBgpDynamicNeighbor,
 	return out, kept, pruned, nil
 }
 
+// managedToPeerGroupConfig converts a saved peer group. A family this run
+// does not know is kept as saved and not checked, so the group can wait as
+// pending (pendRuntimeRecords); the rest is normalized and checked.
 func managedToPeerGroupConfig(rec netresource.ManagedBgpPeerGroup, gr *bgp.GracefulRestart) (bgp.PeerGroupConfig, error) {
-	families, err := parseBootFamilies(rec.Families)
-	if err != nil {
-		return bgp.PeerGroupConfig{}, err
-	}
+	families := recordFamilies(rec.Families)
 	peerAuth, err := managedPeerAuthToSpec(rec.Auth)
 	if err != nil {
 		return bgp.PeerGroupConfig{}, err
@@ -582,7 +810,7 @@ func managedToPeerGroupConfig(rec netresource.ManagedBgpPeerGroup, gr *bgp.Grace
 			Multihop:   rec.Bfd.Multihop,
 		}
 	}
-	return (bgp.PeerGroupConfig{
+	norm, err := (bgp.PeerGroupConfig{
 		Name:                rec.Name,
 		PeerASN:             rec.PeerASN,
 		Description:         rec.Description,
@@ -590,7 +818,7 @@ func managedToPeerGroupConfig(rec netresource.ManagedBgpPeerGroup, gr *bgp.Grace
 		HoldTimeSec:         rec.HoldTimeSec,
 		KeepaliveSec:        rec.KeepaliveSec,
 		ConnectRetrySec:     rec.ConnectRetrySec,
-		Families:            families,
+		Families:            slices.DeleteFunc(slices.Clone(families), func(f bgp.Family) bool { return !f.Valid() }),
 		EbgpMultihop:        rec.EbgpMultihop,
 		AddPathsReceive:     rec.AddPathsReceive,
 		Passive:             rec.Passive,
@@ -602,6 +830,21 @@ func managedToPeerGroupConfig(rec netresource.ManagedBgpPeerGroup, gr *bgp.Grace
 		DefaultImportAction: bgp.RouteDisposition(rec.DefaultImportAction),
 		DefaultExportAction: bgp.RouteDisposition(rec.DefaultExportAction),
 	}).Normalize()
+	if err != nil {
+		return bgp.PeerGroupConfig{}, err
+	}
+	norm.Families = families
+	return norm, nil
+}
+
+// recordFamilies converts the families of a saved record without checking
+// them: one this run does not know stays as saved (unknownFamiliesReason).
+func recordFamilies(in []string) []bgp.Family {
+	out := make([]bgp.Family, 0, len(in))
+	for _, f := range in {
+		out = append(out, bgp.Family(f))
+	}
+	return out
 }
 
 func parseBootFamilies(in []string) ([]bgp.Family, error) {
@@ -682,10 +925,9 @@ func managedToPeerConfig(rec netresource.ManagedBgpPeer, gr *bgp.GracefulRestart
 	} else if err := bgp.ValidateInterfaceName(iface); err != nil {
 		return bgp.PeerConfig{}, err
 	}
-	families, err := parseBootFamilies(rec.Families)
-	if err != nil {
-		return bgp.PeerConfig{}, err
-	}
+	// A family this run does not know leaves the peer pending
+	// (pendRuntimeRecords).
+	families := recordFamilies(rec.Families)
 	peerAuth, err := managedPeerAuthToSpec(rec.Auth)
 	if err != nil {
 		return bgp.PeerConfig{}, err

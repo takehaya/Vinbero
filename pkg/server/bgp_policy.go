@@ -39,6 +39,11 @@ type BgpPolicyServer struct {
 	runtimePolicies    map[string]bgp.RoutePolicy
 	configAssignments  map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment
 	runtimeAssignments map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment
+	// pendingPolicies and pendingAssignments give the reason for each saved
+	// record the start did not install (SeedPendingBootState). The record
+	// stays in its runtime map, so every save keeps it.
+	pendingPolicies    map[string]string
+	pendingAssignments map[bgp.PolicyAssignmentKey]string
 	logger             *zap.Logger
 }
 
@@ -59,6 +64,8 @@ func NewBgpPolicyServer(ctrl bgp.PolicyController, store BgpPolicyStore, logger 
 		runtimePolicies:    make(map[string]bgp.RoutePolicy),
 		configAssignments:  make(map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment),
 		runtimeAssignments: make(map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment),
+		pendingPolicies:    make(map[string]string),
+		pendingAssignments: make(map[bgp.PolicyAssignmentKey]string),
 		logger:             logger.Named("bgp_policy"),
 	}
 }
@@ -93,6 +100,26 @@ func (s *BgpPolicyServer) SeedBootState(
 	}
 	for _, a := range rtAssignments {
 		s.runtimeAssignments[a.Key()] = a.Clone()
+	}
+}
+
+// SeedPendingBootState records, by key, why the start did not install each
+// saved policy and assignment that names something it did not have. Each
+// must also be in the runtime records SeedBootState gets, so the state file
+// keeps it. A pending record is listed with its reason and can be deleted;
+// BgpPolicyPut and BgpPolicyAssignmentSet replace it and install it, and an
+// assignment that would name a pending policy is refused. A pending
+// assignment of a policy put again waits for the next start.
+func (s *BgpPolicyServer) SeedPendingBootState(policies map[string]string, assignments map[bgp.PolicyAssignmentKey]string) {
+	s.policyMu.Lock()
+	defer s.policyMu.Unlock()
+	s.pendingPolicies = make(map[string]string, len(policies))
+	for k, v := range policies {
+		s.pendingPolicies[k] = v
+	}
+	s.pendingAssignments = make(map[bgp.PolicyAssignmentKey]string, len(assignments))
+	for k, v := range assignments {
+		s.pendingAssignments[k] = v
 	}
 }
 
@@ -247,12 +274,22 @@ func (s *BgpPolicyServer) BgpPolicyPut(ctx context.Context, req *connect.Request
 		}
 	}
 	prev, hadPrev := s.runtimePolicies[pol.Name]
+	prevPending, wasPending := s.pendingPolicies[pol.Name]
 	if err := s.ctrl.PutPolicy(ctx, pol); err != nil {
 		return nil, classifyPolicyError(err)
 	}
 	s.runtimePolicies[pol.Name] = pol.Clone()
+	delete(s.pendingPolicies, pol.Name)
 	if err := s.persistPoliciesLocked(); err != nil {
-		s.rollbackPolicyPutLocked(context.WithoutCancel(ctx), pol.Name, prev, hadPrev)
+		if wasPending {
+			// GoBGP did not have prev: take pol out again and keep prev
+			// pending.
+			s.rollbackPolicyPutLocked(context.WithoutCancel(ctx), pol.Name, prev, false)
+			s.runtimePolicies[pol.Name] = prev
+			s.pendingPolicies[pol.Name] = prevPending
+		} else {
+			s.rollbackPolicyPutLocked(context.WithoutCancel(ctx), pol.Name, prev, hadPrev)
+		}
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist policy %q: %w", pol.Name, err))
 	}
 	return connect.NewResponse(&v1.BgpPolicyPutResponse{
@@ -296,6 +333,16 @@ func (s *BgpPolicyServer) BgpPolicyDelete(ctx context.Context, req *connect.Requ
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			fmt.Errorf("policy %q is referenced by assignment %s/%s", name, target, dir))
 	}
+	if _, pending := s.pendingPolicies[name]; pending {
+		// GoBGP never had it.
+		delete(s.runtimePolicies, name)
+		if err := s.persistPoliciesLocked(); err != nil {
+			s.runtimePolicies[name] = prev
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist policy delete %q: %w", name, err))
+		}
+		delete(s.pendingPolicies, name)
+		return connect.NewResponse(&v1.BgpPolicyDeleteResponse{}), nil
+	}
 	if err := s.ctrl.DeletePolicy(ctx, name); err != nil {
 		return nil, classifyPolicyError(err)
 	}
@@ -321,7 +368,11 @@ func (s *BgpPolicyServer) BgpPolicyList(_ context.Context, _ *connect.Request[v1
 		out = append(out, routePolicyToProto(p, true))
 	}
 	for _, p := range s.runtimePolicies {
-		out = append(out, routePolicyToProto(p, false))
+		m := routePolicyToProto(p, false)
+		if reason, ok := s.pendingPolicies[p.Name]; ok {
+			m.PendingReason = &reason
+		}
+		out = append(out, m)
 	}
 	slices.SortFunc(out, func(a, b *v1.BgpRoutePolicy) int {
 		return cmp.Compare(a.GetName(), b.GetName())
@@ -349,16 +400,30 @@ func (s *BgpPolicyServer) BgpPolicyAssignmentSet(ctx context.Context, req *conne
 			return nil, connect.NewError(connect.CodeFailedPrecondition,
 				fmt.Errorf("policy assignment %s/%s references unknown policy %q", a.Target, a.Direction, pname))
 		}
+		if reason, pending := s.pendingPolicies[pname]; pending {
+			return nil, connect.NewError(connect.CodeFailedPrecondition,
+				fmt.Errorf("policy assignment %s/%s references policy %q, which is pending (%s); put the policy again first", a.Target, a.Direction, pname, reason))
+		}
 	}
 	prev, hadPrev := s.runtimeAssignments[key]
+	prevPending, wasPending := s.pendingAssignments[key]
 	softReset := req.Msg.GetSoftReset()
 	resetErr := s.ctrl.SetPolicyAssignment(ctx, a, softReset)
 	if resetErr != nil && !errors.Is(resetErr, bgp.ErrPolicySoftResetFailed) {
 		return nil, classifyPolicyError(resetErr)
 	}
 	s.runtimeAssignments[key] = a.Clone()
+	delete(s.pendingAssignments, key)
 	if err := s.persistAssignmentsLocked(); err != nil {
-		s.rollbackAssignmentSetLocked(context.WithoutCancel(ctx), key, prev, hadPrev, softReset)
+		if wasPending {
+			// GoBGP did not have prev: take a out again and keep prev
+			// pending.
+			s.rollbackAssignmentSetLocked(context.WithoutCancel(ctx), key, prev, false, softReset)
+			s.runtimeAssignments[key] = prev
+			s.pendingAssignments[key] = prevPending
+		} else {
+			s.rollbackAssignmentSetLocked(context.WithoutCancel(ctx), key, prev, hadPrev, softReset)
+		}
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist policy assignment %s/%s: %w", a.Target, a.Direction, err))
 	}
 	if resetErr != nil {
@@ -423,6 +488,16 @@ func (s *BgpPolicyServer) BgpPolicyAssignmentDelete(ctx context.Context, req *co
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("policy assignment %s/%s not found", target, dir))
 	}
+	if _, pending := s.pendingAssignments[key]; pending {
+		// GoBGP never had it.
+		delete(s.runtimeAssignments, key)
+		if err := s.persistAssignmentsLocked(); err != nil {
+			s.runtimeAssignments[key] = prev
+			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist policy assignment delete %s/%s: %w", target, dir, err))
+		}
+		delete(s.pendingAssignments, key)
+		return connect.NewResponse(&v1.BgpPolicyAssignmentDeleteResponse{}), nil
+	}
 	softReset := req.Msg.GetSoftReset()
 	resetErr := s.ctrl.DeletePolicyAssignment(ctx, target, dir, softReset)
 	if resetErr != nil && !errors.Is(resetErr, bgp.ErrPolicySoftResetFailed) {
@@ -460,7 +535,11 @@ func (s *BgpPolicyServer) BgpPolicyAssignmentList(_ context.Context, _ *connect.
 		out = append(out, policyAssignmentToProto(a, true))
 	}
 	for _, a := range s.runtimeAssignments {
-		out = append(out, policyAssignmentToProto(a, false))
+		m := policyAssignmentToProto(a, false)
+		if reason, ok := s.pendingAssignments[a.Key()]; ok {
+			m.PendingReason = &reason
+		}
+		out = append(out, m)
 	}
 	slices.SortFunc(out, func(a, b *v1.BgpPolicyAssignment) int {
 		if c := cmp.Compare(a.GetTarget(), b.GetTarget()); c != 0 {

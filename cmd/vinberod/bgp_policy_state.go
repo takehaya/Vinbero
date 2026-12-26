@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	"go.uber.org/zap"
 
@@ -22,6 +23,13 @@ type bootBGPPolicyPlan struct {
 	configAssignments  []bgp.PolicyAssignment
 	runtimeAssignments []bgp.PolicyAssignment
 	allAssignments     []bgp.PolicyAssignment
+	// pendingPolicies and pendingAssignments give, by key, the reason for
+	// each policy or assignment saved from the API that this start does not
+	// install because it names something the start does not have
+	// (pendRuntimeRecords). Such a record stays in the runtime list, so the
+	// state file keeps it, and is not in the all list.
+	pendingPolicies    map[string]string
+	pendingAssignments map[bgp.PolicyAssignmentKey]string
 }
 
 type bootPolicySession interface {
@@ -31,8 +39,10 @@ type bootPolicySession interface {
 }
 
 // prepareBootBGPPolicies merges config-owned and state.json runtime BGP route
-// policies, validates the complete merged DAG before the BGP speaker starts
-// listening, and prunes any runtime items promoted to config.
+// policies, leaves out as pending the saved ones that name something this
+// start does not have (pendRuntimeRecords), validates the rest of the merged
+// DAG before the BGP speaker starts listening, and prunes any runtime items
+// promoted to config.
 func prepareBootBGPPolicies(
 	cfg *config.Config,
 	resMgr *netresource.ResourceManager,
@@ -81,6 +91,7 @@ func prepareBootBGPPolicies(
 		runtimeAssignments: rtAssigns,
 		allAssignments:     append(append([]bgp.PolicyAssignment(nil), cfgAssignments...), rtAssigns...),
 	}
+	plan.pendRuntimeRecords(lg)
 	if err := validateBootPolicyDAG(plan); err != nil {
 		return nil, err
 	}
@@ -89,6 +100,90 @@ func prepareBootBGPPolicies(
 		return nil, err
 	}
 	return plan, nil
+}
+
+// pendRuntimeRecords leaves out of the start the policies and assignments
+// saved from the API that name something this start does not have: a
+// defined set or a family (an opaque family no longer in the config) for a
+// policy, a missing or pending policy for an assignment. Such a record was
+// valid when it was saved; it is kept in the state file, warned about once
+// here, shown pending by BgpPolicyService and installed at the first start
+// that has what it names. Records of the config are not checked here: the
+// config refers only to its own sets and policies, checked when it loads.
+// The work is one pass over the saved records.
+func (plan *bootBGPPolicyPlan) pendRuntimeRecords(lg *zap.Logger) {
+	setIdx := make(map[bgp.DefinedSetKey]struct{}, len(plan.allDefinedSets))
+	for _, ds := range plan.allDefinedSets {
+		setIdx[bgp.DefinedSetKey{Type: ds.Type, Name: ds.Name}] = struct{}{}
+	}
+	plan.pendingPolicies = make(map[string]string)
+	for _, p := range plan.runtimePolicies {
+		if reason := runtimePolicyPendingReason(p, setIdx); reason != "" {
+			plan.pendingPolicies[p.Name] = reason
+		}
+	}
+	plan.allPolicies = slices.DeleteFunc(plan.allPolicies, func(p bgp.RoutePolicy) bool {
+		return pendingRuntimeRecord(plan.pendingPolicies, p.Name, plan.configPolicies, func(c bgp.RoutePolicy) bool { return c.Name == p.Name })
+	})
+	installed := plan.installedPolicyNames()
+	plan.pendingAssignments = make(map[bgp.PolicyAssignmentKey]string)
+	for _, a := range plan.runtimeAssignments {
+		for _, name := range a.Policies {
+			if _, ok := installed[name]; ok {
+				continue
+			}
+			plan.pendingAssignments[a.Key()] = missingPolicyReason(name, plan.pendingPolicies)
+			break
+		}
+	}
+	plan.allAssignments = slices.DeleteFunc(plan.allAssignments, func(a bgp.PolicyAssignment) bool {
+		if _, ok := plan.pendingAssignments[a.Key()]; !ok {
+			return false
+		}
+		return !slices.ContainsFunc(plan.configAssignments, func(c bgp.PolicyAssignment) bool { return c.Key() == a.Key() })
+	})
+	warnPendingRuntimeRecords("BGP route policy", "policy", plan.pendingPolicies, lg)
+	assignments := make(map[string]string, len(plan.pendingAssignments))
+	for key, reason := range plan.pendingAssignments {
+		assignments[key.Target+"/"+string(key.Direction)] = reason
+	}
+	warnPendingRuntimeRecords("BGP policy assignment", "assignment", assignments, lg)
+}
+
+func runtimePolicyPendingReason(p bgp.RoutePolicy, setIdx map[bgp.DefinedSetKey]struct{}) string {
+	var families []bgp.Family
+	for _, st := range p.Statements {
+		families = append(families, st.Conditions.Families...)
+	}
+	if reason := unknownFamiliesReason(families); reason != "" {
+		return reason
+	}
+	for _, ref := range p.ReferencedDefinedSets() {
+		if _, ok := setIdx[ref]; !ok {
+			return fmt.Sprintf("%s defined set %q is neither in the config nor saved from the API", ref.Type, ref.Name)
+		}
+	}
+	return ""
+}
+
+func missingPolicyReason(name string, pendingPolicies map[string]string) string {
+	if _, ok := pendingPolicies[name]; ok {
+		return fmt.Sprintf("policy %q is pending", name)
+	}
+	return fmt.Sprintf("policy %q is neither in the config nor saved from the API", name)
+}
+
+// installedPolicyNames names the policies applyBootBGPPolicies installs, the
+// ones a peer group may name. A nil plan installs none.
+func (plan *bootBGPPolicyPlan) installedPolicyNames() map[string]struct{} {
+	if plan == nil {
+		return nil
+	}
+	out := make(map[string]struct{}, len(plan.allPolicies))
+	for _, p := range plan.allPolicies {
+		out[p.Name] = struct{}{}
+	}
+	return out
 }
 
 // warnUnmatchableBootPolicies logs one warning per defined set or policy, from
@@ -144,6 +239,7 @@ func seedBootBGPPolicyServer(policySrv *server.BgpPolicyServer, plan *bootBGPPol
 		plan.configPolicies, plan.runtimePolicies,
 		plan.configAssignments, plan.runtimeAssignments,
 	)
+	policySrv.SeedPendingBootState(plan.pendingPolicies, plan.pendingAssignments)
 }
 
 func configPolicySpecs(cfg config.BGPConfig) ([]bgp.DefinedSet, []bgp.RoutePolicy, []bgp.PolicyAssignment, error) {
@@ -371,16 +467,25 @@ func managedToDefinedSet(rec netresource.ManagedBgpDefinedSet) (bgp.DefinedSet, 
 	}).Normalize()
 }
 
+// managedToRoutePolicy converts a saved policy. A family this run does not
+// know is kept as saved and not checked, so the policy can wait as pending
+// (pendRuntimeRecords); the rest is normalized and checked.
 func managedToRoutePolicy(rec netresource.ManagedBgpRoutePolicy) (bgp.RoutePolicy, error) {
 	stmts := make([]bgp.PolicyStatement, len(rec.Statements))
+	var unknown []string
 	for i, st := range rec.Statements {
 		stmts[i] = bgp.PolicyStatement{
 			Name:       st.Name,
 			Conditions: managedToConditions(st.Conditions),
 			Actions:    managedToActions(st.Actions),
 		}
+		for _, f := range stmts[i].Conditions.Families {
+			if !f.Valid() {
+				unknown = append(unknown, string(f))
+			}
+		}
 	}
-	return (bgp.RoutePolicy{Name: rec.Name, Statements: stmts}).Normalize()
+	return (bgp.RoutePolicy{Name: rec.Name, Statements: stmts}).NormalizeWithOpaque(unknown)
 }
 
 func managedToConditions(c netresource.ManagedBgpPolicyConditions) bgp.PolicyConditions {

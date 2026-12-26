@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -63,38 +65,83 @@ func (r *recordingPolicyBootSession) StartListening(_ context.Context) error {
 	return nil
 }
 
-func TestPrepareBootBGPPolicies_FailClosedOnBrokenDAG(t *testing.T) {
-	dir := t.TempDir()
-	resMgr, err := netresource.NewResourceManager(filepath.Join(dir, "state.json"), zap.NewNop())
+// Policies and assignments saved from the API that name a defined set, a
+// family or a policy the config no longer has do not stop the start: each
+// is left out pending with its reason, stays in the state file, and is
+// installed at the first start that has what it names.
+func TestPrepareBootBGPPolicies_SavedRecordsNamingWhatIsGoneWaitPending(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	state := `{"vrfs":[],"bridges":[],
+"runtime_bgp_policies":[
+ {"name":"rt-set-gone","statements":[{"name":"10","conditions":{"prefix_set":{"name":"gone-set"}},"actions":{"disposition":"accept"}}]},
+ {"name":"rt-family-gone","statements":[{"name":"10","conditions":{"families":["zz_gone_opaque"]},"actions":{"disposition":"reject"}}]}],
+"runtime_bgp_policy_assignments":[
+ {"target":"global","direction":"import","policies":["gone-pol"],"default_action":"reject"},
+ {"target":"global","direction":"export","policies":["rt-set-gone"],"default_action":"accept"}]}`
+	if err := os.WriteFile(path, []byte(state), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	load := func() *netresource.ResourceManager {
+		t.Helper()
+		res, err := netresource.NewResourceManager(path, zap.NewNop())
+		if err != nil {
+			t.Fatalf("state file refused: %v", err)
+		}
+		return res
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	plan, err := prepareBootBGPPolicies(&config.Config{}, load(), zap.New(core))
 	if err != nil {
-		t.Fatalf("NewResourceManager: %v", err)
+		t.Fatalf("the start stops: %v", err)
 	}
-	// Runtime policy references a defined set that was removed from config.
-	if err := resMgr.SaveRuntimeBgpPolicies([]netresource.ManagedBgpRoutePolicy{{
-		Name: "rt-pol",
-		Statements: []netresource.ManagedBgpPolicyStatement{{
-			Name:       "10",
-			Conditions: netresource.ManagedBgpPolicyConditions{PrefixSet: netresource.ManagedBgpMatchSetRef{Name: "gone-set"}},
-			Actions:    netresource.ManagedBgpPolicyActions{Disposition: "accept"},
-		}},
-	}}); err != nil {
-		t.Fatalf("SaveRuntimeBgpPolicies: %v", err)
+	for name, want := range map[string]string{"rt-set-gone": `"gone-set"`, "rt-family-gone": "zz_gone_opaque"} {
+		if got := plan.pendingPolicies[name]; !strings.Contains(got, want) {
+			t.Errorf("pending reason of policy %s = %q, want it to name %s", name, got, want)
+		}
 	}
-	if _, err := prepareBootBGPPolicies(&config.Config{}, resMgr, zap.NewNop()); err == nil {
-		t.Fatal("expected fail-closed error when runtime policy references missing defined set")
+	for dir, want := range map[bgp.PolicyDirection]string{bgp.PolicyDirectionImport: `"gone-pol"`, bgp.PolicyDirectionExport: `"rt-set-gone" is pending`} {
+		key := bgp.PolicyAssignmentKey{Target: bgp.PolicyTargetGlobal, Direction: dir}
+		if got := plan.pendingAssignments[key]; !strings.Contains(got, want) {
+			t.Errorf("pending reason of assignment global/%s = %q, want it to name %s", dir, got, want)
+		}
+	}
+	if len(plan.allPolicies)+len(plan.allAssignments) != 0 {
+		t.Errorf("the speaker gets %v %v, want none of the pending records", plan.allPolicies, plan.allAssignments)
+	}
+	if len(plan.runtimePolicies) != 2 || len(plan.runtimeAssignments) != 2 {
+		t.Errorf("runtime records %d/%d, want all 2/2 kept for the state file", len(plan.runtimePolicies), len(plan.runtimeAssignments))
+	}
+	if n := logs.FilterMessageSnippet("pending").Len(); n != 4 {
+		t.Errorf("%d pending warnings, want one per record (4)", n)
+	}
+	if res := load(); len(res.RuntimeBgpPolicies()) != 2 || len(res.RuntimeBgpPolicyAssignments()) != 2 {
+		t.Errorf("the state file lost records: %+v %+v", res.RuntimeBgpPolicies(), res.RuntimeBgpPolicyAssignments())
 	}
 
-	// Runtime assignment references a missing policy.
-	if err := resMgr.SaveRuntimeBgpPolicies(nil); err != nil {
-		t.Fatalf("clear policies: %v", err)
+	// A peer group of the config that names the pending policy cannot be
+	// installed; the start says so before the speaker is up.
+	groupCfg := &config.Config{BGP: config.BGPConfig{PeerGroups: []config.BGPPeerGroupConfig{{
+		Name: "pg-cfg", PeerASN: 65010, Families: []string{"ipv4_unicast"}, ImportPolicies: []string{"rt-set-gone"},
+	}}}}
+	if _, err := prepareBootBGPPeers(groupCfg, false, load(), plan, fakeBootProber{}, zap.NewNop()); err == nil ||
+		!strings.Contains(err.Error(), `peer_group "pg-cfg" in the config names import policy "rt-set-gone"`) {
+		t.Errorf("config group naming a pending policy: err = %v, want the refusal that names both", err)
 	}
-	if err := resMgr.SaveRuntimeBgpPolicyAssignments([]netresource.ManagedBgpPolicyAssignment{{
-		Target: "global", Direction: "import", Policies: []string{"gone-pol"}, DefaultAction: "reject",
-	}}); err != nil {
-		t.Fatalf("SaveRuntimeBgpPolicyAssignments: %v", err)
+
+	// The next start that has the defined set installs the policy and its
+	// assignment.
+	cfg := &config.Config{BGP: config.BGPConfig{DefinedSets: []config.BGPDefinedSetConfig{{
+		Type: "prefix", Name: "gone-set", Prefixes: []config.BGPPrefixMatchConfig{{CIDR: "10.0.0.0/8"}},
+	}}}}
+	plan, err = prepareBootBGPPolicies(cfg, load(), zap.NewNop())
+	if err != nil {
+		t.Fatalf("start with the set back: %v", err)
 	}
-	if _, err := prepareBootBGPPolicies(&config.Config{}, resMgr, zap.NewNop()); err == nil {
-		t.Fatal("expected fail-closed error when runtime assignment references missing policy")
+	if _, pending := plan.pendingPolicies["rt-set-gone"]; pending {
+		t.Error("rt-set-gone is still pending with its set back")
+	}
+	if _, pending := plan.pendingAssignments[bgp.PolicyAssignmentKey{Target: bgp.PolicyTargetGlobal, Direction: bgp.PolicyDirectionExport}]; pending {
+		t.Error("the export assignment is still pending with its policy back")
 	}
 }
 
@@ -160,7 +207,7 @@ func TestBootBGPPolicies_MergePruneAndStartupOrderBeforeListen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepareBootBGPPolicies: %v", err)
 	}
-	peerPlan, err := prepareBootBGPPeers(cfg, false, resMgr, fakeBootProber{}, zap.NewNop())
+	peerPlan, err := prepareBootBGPPeers(cfg, false, resMgr, policyPlan, fakeBootProber{}, zap.NewNop())
 	if err != nil {
 		t.Fatalf("prepareBootBGPPeers: %v", err)
 	}

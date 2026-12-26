@@ -200,6 +200,7 @@ func vrfBgpListCommand() *cli.Command {
 				})
 			}
 			printTable(headers, rows)
+			printPendingFamilies(resp.Msg.Bindings)
 			return nil
 		},
 	}
@@ -633,6 +634,23 @@ func splitRTAndDirection(s string) (rt, direction string, err error) {
 	}
 }
 
+// printPendingFamilies prints why each family marked pending in the table
+// has no effect.
+func printPendingFamilies(bindings []*v1.VrfBgpBinding) {
+	for _, b := range bindings {
+		fams := make([]string, 0, len(b.GetFamilies()))
+		for fam, policy := range b.GetFamilies() {
+			if policy.GetPendingReason() != "" {
+				fams = append(fams, fam)
+			}
+		}
+		sort.Strings(fams)
+		for _, fam := range fams {
+			fmt.Printf("pending %s family %s: %s\n", b.GetVrfName(), fam, b.GetFamilies()[fam].GetPendingReason())
+		}
+	}
+}
+
 // renderFamilies returns a one-line summary "fam=[rt(dir),rt(dir);...]"
 // for `vrf-bgp list`. Families are sorted alphabetically; RTs keep their
 // server-supplied registration order.
@@ -656,7 +674,11 @@ func renderFamilies(in map[string]*v1.VrfBgpFamily) string {
 			}
 			entries = append(entries, fmt.Sprintf("%s(%s)", rt.GetRt(), dir))
 		}
-		parts = append(parts, fmt.Sprintf("%s=[%s]", fam, strings.Join(entries, ",")))
+		pending := ""
+		if in[fam].GetPendingReason() != "" {
+			pending = " (pending)"
+		}
+		parts = append(parts, fmt.Sprintf("%s=[%s]%s", fam, strings.Join(entries, ","), pending))
 	}
 	return strings.Join(parts, "; ")
 }
