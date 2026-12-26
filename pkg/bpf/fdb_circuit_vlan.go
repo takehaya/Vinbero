@@ -21,32 +21,17 @@ type l2PortKey struct {
 }
 
 // circuitVlan returns the VLAN of the one circuit port ifindex has in BD bd,
-// and 0 when it has none or several.
+// and 0 when it has none or several. It takes
+// headendL2Lifecycle, so the caller holds neither it nor a lock taken
+// under it. The circuits are read from headend_l2_map once; when that read
+// fails the answer is 0, as for no circuit.
 func (m *MapOperations) circuitVlan(bd uint16, ifindex uint32) uint16 {
-	return pickCircuitVlan(m.portCircuitVlans(bd, ifindex), 0)
-}
-
-// portCircuitVlans returns a copy of the VLANs of the circuits port ifindex
-// has in BD bd. It takes headendL2Lifecycle, so the caller holds neither it
-// nor a lock taken under it. The circuits are read from headend_l2_map once;
-// when that read fails the answer is none.
-func (m *MapOperations) portCircuitVlans(bd uint16, ifindex uint32) []uint16 {
 	m.headendL2Lifecycle.Lock()
 	defer m.headendL2Lifecycle.Unlock()
 	if m.circuitVlans == nil && !m.loadCircuitVlansLocked() {
-		return nil
+		return 0
 	}
-	return slices.Clone(m.circuitVlans[l2PortKey{bd, ifindex}])
-}
-
-// pickCircuitVlan returns keep when it is one of vlans, else the only VLAN
-// in vlans, else 0. keep is the VLAN an entry on the same port already
-// holds (the XDP learner saw the frame's circuit), which a port with
-// several circuits cannot tell again.
-func pickCircuitVlan(vlans []uint16, keep uint16) uint16 {
-	if keep != 0 && slices.Contains(vlans, keep) {
-		return keep
-	}
+	vlans := m.circuitVlans[l2PortKey{bd, ifindex}]
 	if len(vlans) != 1 {
 		return 0
 	}
