@@ -567,7 +567,8 @@ fewest first (an entry a set takes over from a restored group adds none): remova
 that shrink free their entries before a group that grows is checked against the quota. A replay
 that replaces every group of a plugin at its quota then applies the new groups that fit,
 instead of having every addition refused while the old entries are still there and nothing left
-until the retry.
+until the retry. If a refused set frees entries by shrinking old groups, the host retries
+earlier quota failures once in the same pass when more space is available.
 
 A commit of a declaration the host received returns success even if some groups could not be
 applied and were kept; the kept groups are named in the plugin's output status (output

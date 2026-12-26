@@ -462,14 +462,29 @@ func (p *PluginOps) applyApartLocked(sets [][]groupDeclared) []error {
 		}
 	}
 	errs := make([]error, len(sets))
+	type refused struct{ index, held int }
+	var atQuota []refused
 	for i, set := range sets {
 		errs[i] = p.applyHeadendGroups(set)
-		if errs[i] != nil {
-			// Free the entries this set can give up before the next
-			// set is checked against the quota.
-			if err := p.shrinkRemovalsLocked(set); err != nil {
-				errs[i] = errors.Join(errs[i], err)
-			}
+		if errs[i] == nil {
+			continue
+		}
+		// Free the entries this set can give up before the next
+		// set is checked against the quota.
+		if err := p.shrinkRemovalsLocked(set); err != nil {
+			errs[i] = errors.Join(errs[i], err)
+			continue
+		}
+		var quota *QuotaError
+		if errors.As(errs[i], &quota) {
+			atQuota = append(atQuota, refused{i, len(p.groups.byOutput)})
+		}
+	}
+	// A set that would grow can free entries on refusal. Give earlier
+	// quota failures one more attempt if there is now room, in order.
+	for _, r := range atQuota {
+		if !p.groups.unsure && len(p.groups.byOutput) < r.held {
+			errs[r.index] = p.applyHeadendGroups(sets[r.index])
 		}
 	}
 	return errs
@@ -534,7 +549,7 @@ func (p *PluginOps) takesFrom(index map[string]int, names []map[headendOutput]bo
 }
 
 // shrinkRemovalsLocked applies, after the groups of set failed together,
-// each removal in it on its own, keeping as they are only the entries the
+// its removals together, keeping as they are only the entries the
 // other groups of set name: they take them when they are applied. So a
 // group refused for its own reason (another owner's key, the quota) does
 // not keep forwarding the entries of a group no declaration names any
@@ -542,8 +557,7 @@ func (p *PluginOps) takesFrom(index map[string]int, names []map[headendOutput]bo
 // are, so a group is never applied in part of what it declared. Not while
 // the store is unsure of the maps: its apply would be a full one, which
 // removes what the failed apply wrote for the declared groups, and their
-// retry would write it again each time. Stop on a partial write for the
-// same reason. The caller holds applyMu.
+// retry would write it again each time. The caller holds applyMu.
 func (p *PluginOps) shrinkRemovalsLocked(set []groupDeclared) error {
 	if len(set) < 2 || p.groups.unsure {
 		return nil
@@ -567,20 +581,21 @@ func (p *PluginOps) shrinkRemovalsLocked(set []groupDeclared) error {
 			given[j][o] = true
 		}
 	}
-	var errs []error
+	// A lowered quota can require several groups to shrink together.
+	// Skip unchanged groups, including single-entry restored groups.
+	var removals []groupDeclared
 	for j, g := range set {
-		if !g.removal || len(given[j]) == 0 {
+		old := p.groups.groups[g.key]
+		if len(given[j]) == 0 || old == nil || len(given[j]) == len(old.headends) {
 			continue
 		}
 		g.keep = given[j]
-		if err := p.applyHeadendGroups([]groupDeclared{g}); err != nil {
-			errs = append(errs, fmt.Errorf("shrink group %q: %w", g.key, err))
-			if p.groups.unsure {
-				break
-			}
-		}
+		removals = append(removals, g)
 	}
-	return errors.Join(errs...)
+	if len(removals) == 0 {
+		return nil
+	}
+	return p.applyHeadendGroups(removals)
 }
 
 // shrinkingFirst orders sets by the entries each adds to what the plugin

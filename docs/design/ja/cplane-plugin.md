@@ -547,7 +547,8 @@ map で 1 件ずつ確かめ、owner の entry として残っていないもの
 (復元した group から引き継ぐ entry は数に入れません)。削除する group と entry の減る
 group が先に entry を空け、その後で増える group を quota と照らします。quota いっぱいの
 plugin の group を replay ですべて入れ替えるときも、入る分の新しい group は適用されます。
-古い entry が残るうちにすべての追加を拒否し、再試行まで何も残らない、ということはありません。
+古い entry が残るうちにすべての追加を拒否し、再試行まで何も残らない、ということはありません。 ある組が拒否されて古い group を縮めた結果、空きが増えたときは、
+それより前に quota で拒否された組を同じ処理の中でもう一度試します。
 
 host が受け取った宣言の commit は、適用できずに残した group があっても成功を
 返し、残した group は plugin の出力の状態 (output failure) に名前が出ます。

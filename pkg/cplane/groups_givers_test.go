@@ -204,6 +204,17 @@ func TestGroupsShrunkRemovalGoesWithItsSource(t *testing.T) {
 
 // A failed handoff can still free space for the next component.
 func TestGroupsShrunkRemovalFreesQuotaBeforeTheNextGroup(t *testing.T) {
+	checkShrunkQuota(t, [2]byte{1, 7}, [2]byte{5, 5})
+}
+
+// If the handoff would have grown the group, another set may already
+// have been refused at the quota before the failed handoff freed space.
+func TestGroupsShrunkRemovalFreesQuotaForAnEarlierGroup(t *testing.T) {
+	checkShrunkQuota(t, [2]byte{1, 7}, [2]byte{5, 5}, [2]byte{6, 6})
+}
+
+func checkShrunkQuota(t *testing.T, replacement ...[2]byte) {
+	t.Helper()
 	p, f := compositionOps(t)
 	p.quotas.MaxHeadendEntries = 2
 	if err := putGroups(p, grp("old", [2]byte{1, 1}, [2]byte{2, 2})); err != nil {
@@ -213,7 +224,7 @@ func TestGroupsShrunkRemovalFreesQuotaBeforeTheNextGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.beginInputReplay()
-	if err := completeGroups(p, grp("new", [2]byte{1, 7}, [2]byte{5, 5}), grp("independent", [2]byte{3, 3})); err != nil {
+	if err := completeGroups(p, grp("new", replacement...), grp("independent", [2]byte{3, 3})); err != nil {
 		t.Fatal(err)
 	}
 	if err := p.finishInputReplay(); err != nil {
@@ -221,6 +232,25 @@ func TestGroupsShrunkRemovalFreesQuotaBeforeTheNextGroup(t *testing.T) {
 	}
 	if err := p.Publish(); err == nil || !strings.Contains(err.Error(), `group "new"`) {
 		t.Fatalf("publish: %v", err)
+	}
+	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.3/32/3")
+}
+
+func TestGroupsShrunkRemovalsTogetherMeetLoweredQuota(t *testing.T) {
+	p, f := compositionOps(t)
+	if err := putGroups(p, grp("a", [2]byte{1, 1}, [2]byte{2, 2}), grp("b", [2]byte{3, 3}, [2]byte{4, 4})); err != nil {
+		t.Fatal(err)
+	}
+	p.quotas.MaxHeadendEntries = 2
+	p.beginInputReplay()
+	if err := completeGroups(p, grp("new", [2]byte{1, 7}, [2]byte{3, 7}, [2]byte{5, 5})); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.finishInputReplay(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); err == nil {
+		t.Fatal("expected quota refusal")
 	}
 	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.3/32/3")
 }
