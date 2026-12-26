@@ -613,7 +613,7 @@ downgrade (flag の無い build に戻す) では、古い build がこの flag 
 - cplane plugin が書いた headend や MUP の uplink などの状態は、restore した plugin が、経路が届く前に宣言し直して消します ([cplane-plugin.md](cplane-plugin.md))。local SID と EVPN の entry は上の表のとおりです。
 - 停止中に binding を変えた場合、前回の entry は掃除まで前の binding のまま転送します (最大 `restart_time_sec`)。
 - 掃除までは、前回と今回の ECMP group が `ecmp_group_map` に同時に載ります。`settings.entries.ecmp_group.capacity` に両方の余裕が要ります。余裕が無いと、新しい group を書き込めなかった prefix は、掃除まで前回の trigger と group で転送します。掃除で前回の group を消すとすぐに新しい group を書き込みます ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行))。書き込むまでの間は、前回の trigger が持つ 1 本の SID で転送します。
-- 掃除では、受け直した policy が引き継がなかった前回の `sr_policy_map` の entry を消します。掃除の後も前回の VPN の trigger や ECMP group が残っているとき (撤去に失敗したものや、受け直した prefix の新しい trigger をまだ書き込めていないもの) は、headend の entry か ECMP の path がまだ指している entry を、それらの trigger と group が無くなるまで残し、その policy_id をほかの policy に渡しません。掃除の後に受けた policy には、ほかの掃除の後と同じく新しい policy_id を割り当てるので、そうした entry は前回の起動が書いた transport のままです。ほかの entry は掃除で消します。この起動の経路が指していても、受け直さなかった policy の entry は消します。指しているものを読めなかったときは entry をすべて残し、再試行 ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行)) で読み直します。
+- 掃除では、受け直した policy が引き継がなかった前回の `sr_policy_map` の entry を消します。掃除の後も前回の VPN の trigger や ECMP group が残っているとき (撤去に失敗したものや、受け直した prefix の新しい trigger をまだ書き込めていないもの) は、headend の entry か ECMP の path がまだ指している entry を、指すものがなくなったと確認できるまで残し、その policy_id をほかの policy に渡しません。前回の trigger や group が減ると、次に追跡中の状態を書き直すときに参照先を調べ直します。掃除の後に受けた policy には、ほかの掃除の後と同じく新しい policy_id を割り当てるので、そうした entry は前回の起動が書いた transport のままです。ほかの entry は掃除で消します。この起動の経路が指していても、受け直さなかった policy の entry は消します。指しているものを読めなかったときは entry をすべて残し、再試行 ([書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行)) で読み直します。
 
 ### graceful restart での EVPN の entry
 

@@ -204,7 +204,7 @@ type srPolicyTable struct {
 	// triggers or groups remained (sweepRetained with a keep set). One of
 	// them may be named by such a trigger, so gc does not free it for another
 	// policy, and its sr_policy_map entry stays unless a policy of this run
-	// took the id back, until a sweep without a keep set.
+	// took the id back, until a sweep no longer finds the reference.
 	kept map[uint32]struct{}
 	// earlierFailures is how the removal of each earlier-run entry in
 	// retainedMapIDs last failed, so that one failing the same way at every
@@ -603,8 +603,8 @@ func (t *srPolicyTable) allocID(key policyKey) uint32 {
 
 // gc drops a policy that has no steering references and no candidate paths,
 // returning its id to freeIDs for reuse. While graceful-restart retention is
-// active (t.retaining), gc is deferred until sweepRetained so earlier-run
-// policy IDs are neither deleted nor recycled before VPN triggers are swept.
+// active (t.retaining), gc waits for the first sweep. After that, only ids
+// still protected by the sweep (t.kept) stay out of reuse.
 // Caller holds t.mu.
 func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 	if st.refs > 0 || len(st.candidates) > 0 || t.retaining {

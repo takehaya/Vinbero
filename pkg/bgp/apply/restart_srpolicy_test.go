@@ -650,3 +650,35 @@ func TestSRPolicyGR_KeptIDsAreLetGoOnceTheEarlierTriggersAreGone(t *testing.T) {
 		t.Error("the SR Policy sweep still has work after the retained VPN state went")
 	}
 }
+
+// A second unwritten destination can outlast the first. The tracked pass
+// can reclaim the first one's transport as soon as its trigger goes away.
+func TestSRPolicyGR_OneUnwrittenTriggerOutlastsAnother(t *testing.T) {
+	dp := &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{9: {}, 12: {}}}
+	const first, second = "10.5.0.0/24", "10.6.0.0/24"
+	for prefix, id := range map[string]uint32{first: 9, second: 12} {
+		dp.v4created[prefix] = &bpf.HeadendEntry{Mode: 2, PolicyId: id}
+		dp.v4owners[prefix] = bpf.OwnerBGPVPN(65000, "")
+		dp.policies[id] = []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	}
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	t.Cleanup(a.Close)
+	dp.createErr = errors.New("cannot replace trigger")
+	for _, prefix := range []string{first, second} {
+		a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	}
+	if _, err := a.SweepRetained(); err != nil || len(dp.policies) != 2 {
+		t.Fatalf("sweep with two unwritten triggers: policies=%v err=%v", dp.policies, err)
+	}
+	a.Apply(vpnEvent(first, "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if dp.v4created[first] != nil || dp.v4created[second] == nil {
+		t.Fatalf("expected only the second trigger after withdrawal, got %v", dp.v4created)
+	}
+	delete(dp.refs, 9)
+	if err := a.ReconcileTracked(); err == nil {
+		t.Fatal("the second trigger still cannot be written")
+	}
+	if len(dp.policies) != 1 || dp.policies[12] == nil {
+		t.Fatalf("policies after one trigger went away = %v, want only 12", dp.policies)
+	}
+}

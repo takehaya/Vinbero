@@ -350,7 +350,7 @@ func (t *srPolicyTable) close() {
 // earlier-run VPN triggers and groups are gone, so that no surviving headend
 // trigger still points at a deleted policy_id. While some remain, keep holds
 // the ids the data plane still refers to: those stay, with their ids (kept),
-// until a sweep with a nil keep.
+// until a later sweep no longer finds the reference.
 func (t *srPolicyTable) sweepRetained(keep map[uint32]struct{}) (removed, failed int, errs []error) {
 	t.mu.Lock()
 	if !t.retaining && len(t.retainedMapIDs) == 0 && len(t.retainedIDs) == 0 && len(t.kept) == 0 {
@@ -419,7 +419,7 @@ func (t *srPolicyTable) sweepRetained(keep map[uint32]struct{}) (removed, failed
 
 // notifyRoomFreedIfWaiting fires the room-freed hook when an entry was
 // removed outside the tracked pass (by SweepRetained) while a key waits for a
-// write or a removal that failed. Must be called without t.mu held.
+// write that found the map full. Must be called without t.mu held.
 func (t *srPolicyTable) notifyRoomFreedIfWaiting() {
 	t.mu.Lock()
 	freed := t.takeRoomFreedLocked()
@@ -458,33 +458,4 @@ func (t *srPolicyTable) logEarlierFailureLocked(id uint32, msg string, err error
 	note := t.earlierFailures[id]
 	note.log(t.logger, msg, err, zap.Uint32("policy_id", id))
 	t.earlierFailures[id] = note
-}
-
-// sweepPendingBesidesKept reports whether a sweep with a keep set still has
-// work: retention not ended yet, or an earlier-run entry it has to remove,
-// one not kept or one a policy of this run took back without writing it,
-// whose removal failed. It looks at the entries left of the earlier run,
-// and at the policies only while one of those is kept. Caller does not hold t.mu.
-func (t *srPolicyTable) sweepPendingBesidesKept() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.retaining || len(t.retainedIDs) > 0 {
-		return true
-	}
-	var owned map[uint32]struct{}
-	for id := range t.retainedMapIDs {
-		if _, kept := t.kept[id]; !kept {
-			return true
-		}
-		if owned == nil {
-			owned = make(map[uint32]struct{}, len(t.byKey))
-			for _, st := range t.byKey {
-				owned[st.id] = struct{}{}
-			}
-		}
-		if _, mine := owned[id]; mine {
-			return true
-		}
-	}
-	return false
 }
