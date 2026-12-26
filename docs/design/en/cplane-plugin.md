@@ -705,9 +705,12 @@ only the BD peer it points at, and service entries that cannot be deleted do not
 headends: the others are deleted all the same, and the deletion reports the failure. The other
 flushes (unregistration, a narrowed scope) do the same. A composition prunes the uplinks and
 the EVPN entries it no longer names separately, and when an uplink cannot be written it still
-writes its EVPN entries. A composition that names MACs, though, keeps its stale BD peers until
-the retry when an FDB entry or a peer cannot be deleted: deleting a peer deletes the MACs the
-composition moves to another peer, and those are written only after a prune that succeeded.
+writes its EVPN entries. A composition that names MACs, though, leaves its EVPN entries as they
+are until the retry when an uplink or an FDB entry it no longer names cannot be deleted, and
+stops at the first stale BD peer that cannot be deleted; the stale peers deleted before it stay
+deleted, and the MACs the composition moves off them wait for the retry. Deleting a peer deletes
+the MACs the composition moves to another peer, and those are written only after a prune that
+succeeded.
 In addition to the worker's timer, the
 sweeper retries this deletion with an interval doubling from 1 second to 15 seconds.
 

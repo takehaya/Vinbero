@@ -298,3 +298,31 @@ func TestRestoredEVPNTakenOverDespiteAnUplink(t *testing.T) {
 		t.Error("restored entries are left that the declaration took over")
 	}
 }
+
+// A composition that names MACs and drops an uplink whose removal fails
+// leaves its EVPN entries as they are: removing the stale peer would remove
+// the MACs it moves to another peer, and nothing writes them until a prune
+// succeeds.
+func TestCompositionKeepsMovedMACsPastAFailedUplinkRemoval(t *testing.T) {
+	f := earlierEVPNComposition(t)
+	p := compositionOpsOn(t, f)
+	publishComposition(t, p)
+	m := evpnSet(1, evpnForward(restoredMACA, restoredPE2), evpnForward(restoredMACB, restoredPE2), evpnForward(restoredMACC, restoredPE3))
+	m.MupUplinks = desiredComposition(1).MupUplinks
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	const pe4 = "fd00:c::4"
+	f.failFTDelete = true
+	if err := putComposition(p, evpnSet(2, evpnForward(restoredMACA, pe4), evpnForward(restoredMACB, pe4), evpnForward(restoredMACC, restoredPE3))); err == nil {
+		t.Fatal("the failed uplink removal was not reported")
+	}
+	if !hasFdb(f, restoredMACA) || !hasFdb(f, restoredMACB) {
+		t.Errorf("the moved MACs lost their FDB entries: A %t, B %t", hasFdb(f, restoredMACA), hasFdb(f, restoredMACB))
+	}
+	f.failFTDelete = false
+	p.RetryPending()
+	if len(f.uplinks) != 0 || len(f.fdb) != 3 || len(f.peers) != 2 {
+		t.Errorf("after the retry: %d uplinks, %d FDB entries, %d BD peers, want 0, 3 and 2", len(f.uplinks), len(f.fdb), len(f.peers))
+	}
+}
