@@ -1337,6 +1337,21 @@ func (m *Manager) RemoveBridgeMember(name, member string, ops BridgeOps) (VRF, e
 	return m.changeBridgeMember(name, member, false, ops)
 }
 
+// memberIsInConfig reports whether the config declares the port, under the
+// name the request uses or under another name of the same interface (an
+// altname): the kernel resolves either, so the port would be enslaved again
+// at the next start even when the removal named it by the other name.
+func memberIsInConfig(b *Bridge, member string) bool {
+	names := []string{member}
+	if links, err := SnapshotLink(member); err == nil {
+		for _, l := range links {
+			names = append(names, l.Name)
+			names = append(names, l.AltNames...)
+		}
+	}
+	return slices.ContainsFunc(b.ConfigMembers, func(n string) bool { return slices.Contains(names, n) })
+}
+
 // changeBridgeMember runs ops outside m.mu, like AttachBridge; VrfServer.mu
 // serializes facet mutations, so the facet read before the call is still
 // the one synced with the record after it.
@@ -1354,7 +1369,7 @@ func (m *Manager) changeBridgeMember(name, member string, add bool, ops BridgeOp
 	if v.Bridge.Name == member {
 		return VRF{}, fmt.Errorf("vrf %q: bridge %q cannot be its own member", name, member)
 	}
-	if !add && slices.Contains(v.Bridge.ConfigMembers, member) {
+	if !add && memberIsInConfig(v.Bridge, member) {
 		return VRF{}, fmt.Errorf("%w: %s is in vrfs.entries[].bridge.members of vrf %q and is enslaved to %s again on every start; remove it there and restart",
 			ErrConfigMember, member, name, v.Bridge.Name)
 	}

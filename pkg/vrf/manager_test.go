@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -1529,6 +1530,31 @@ func TestManager_RemoveBridgeMemberWithoutRecord(t *testing.T) {
 	}
 	if got, _ := m.Get("evi-100"); len(got.Bridge.Members) != 0 {
 		t.Errorf("stored members after removing last = %v, want empty", got.Bridge.Members)
+	}
+}
+
+// A port the config declares under one name of an interface is refused for
+// removal under another name of it too: the kernel resolves the altname, and
+// the port would be enslaved again at the next start.
+func TestManager_RemoveBridgeMemberByAltName(t *testing.T) {
+	m := NewManager()
+	ops := &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 7}}
+	if _, err := m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100, Members: []string{"eth1"}}, ops); err != nil {
+		t.Fatalf("AttachBridge: %v", err)
+	}
+	if err := m.SetConfigBridgeMembers("evi-100", "br100", []string{"alt1"}); err != nil {
+		t.Fatalf("SetConfigBridgeMembers: %v", err)
+	}
+	byName := linkByName
+	t.Cleanup(func() { linkByName = byName })
+	linkByName = func(string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eth1", AltNames: []string{"alt1"}, Index: 5}}, nil
+	}
+	if _, err := m.RemoveBridgeMember("evi-100", "eth1", ops); !errors.Is(err, ErrConfigMember) {
+		t.Errorf("removing a config member under its altname = %v, want ErrConfigMember", err)
+	}
+	if v, _ := m.Get("evi-100"); !slices.Contains(v.Bridge.Members, "eth1") {
+		t.Error("a refused removal changed the facet")
 	}
 }
 
