@@ -711,25 +711,29 @@ func TestUnicastRetryWhileAwaitingCopy(t *testing.T) {
 // it, and its withdrawal clears it from every set.
 func TestUnicastAwaitingPrefixTurnsToRetry(t *testing.T) {
 	kf := newRefusingFib()
-	kf.refuse[loopback] = true
-	kf.fail[hopA] = unix.ENOBUFS
+	kf.refuse[loopback], kf.refuse[hopA] = true, true
 	a := newUnicastApplier(t, kf, false, zap.NewNop())
 	a.setNextHopResolver(&fakeResolver{via: map[netip.Addr][]fib.NextHop{}, held: map[netip.Addr]int{}, unfilled: true})
 	requests := countRetryRequests(a)
 	fromC := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8:ff::1")}
 	a.Apply(unicastFrom(fromC, sharedPrefix, loopback))
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
 	if pending, _, awaiting, _ := unicastSets(t, a, sharedPrefix); !pending || !awaiting {
 		t.Fatalf("pending %v, awaiting %v; want both", pending, awaiting)
 	}
 	if err := a.ReconcileUnicast(); err != nil || requests.Load() != 0 {
 		t.Fatalf("ReconcileUnicast = %v after %d requests, want nil and none", err, requests.Load())
 	}
-	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	// Still awaiting the copy, the prefix is installed over a path it gets
+	// meanwhile, after a write over hopA failed for a reason a retry can get
+	// past.
+	delete(kf.refuse, hopA)
+	kf.fail[hopA] = unix.ENOBUFS
 	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
 	wantGateway(t, kf, hopB)
-	if pending, cause, awaiting, _ := unicastSets(t, a, sharedPrefix); !pending || cause == nil || awaiting || requests.Load() != 1 {
-		t.Fatalf("pending %v with %v, awaiting %v, %d requests; want pending with a cause, not awaiting, 1 request",
-			pending, cause, awaiting, requests.Load())
+	if pending, cause, awaiting, unwarned := unicastSets(t, a, sharedPrefix); !pending || !errors.Is(cause, unix.ENOBUFS) || awaiting || unwarned || requests.Load() != 1 {
+		t.Fatalf("pending %v with %v, awaiting %v, unwarned %v, %d requests; want pending with %v only, 1 request",
+			pending, cause, awaiting, unwarned, requests.Load(), unix.ENOBUFS)
 	}
 	var tw *TrackedWriteError
 	if err := a.ReconcileUnicast(); !errors.As(err, &tw) || tw.Unicast != 1 {

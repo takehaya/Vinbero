@@ -280,6 +280,31 @@ func TestUnicastRetryWarnsWhenCauseChanges(t *testing.T) {
 	}
 }
 
+// A write of a prefix waiting for a retry that ends with the same errors over
+// another route is warned about again: the warning names the route written.
+func TestUnicastRetryWarnsWhenRouteChanges(t *testing.T) {
+	fromD := bgp.PathSource{Peer: netip.MustParseAddr("2001:db8:ff::20")} // fromA and fromB are preferred
+	const warn = "unicast route installed over a less preferred path"
+	kf := newRefusingFib()
+	core, logs := observer.New(zapcore.WarnLevel)
+	a := newUnicastApplier(t, kf, false, zap.New(core))
+	a.Apply(unicastFrom(fromB, sharedPrefix, hopB))
+	a.Apply(unicastFrom(fromD, sharedPrefix, hopC))
+	kf.fail[hopA] = unix.ENOBUFS
+	a.Apply(unicastFrom(fromA, sharedPrefix, hopA))
+	wantGateway(t, kf, hopB)
+	a.Apply(unicastWithdrawFrom(fromB, sharedPrefix))
+	wantGateway(t, kf, hopC)
+	_ = a.ReconcileUnicast()
+	w := logs.FilterMessage(warn).All()
+	if len(w) != 2 || w[0].ContextMap()["nexthop"] != hopB.String() || w[1].ContextMap()["nexthop"] != hopC.String() {
+		t.Fatalf("warnings %v, want one over %s and one over %s", w, hopB, hopC)
+	}
+	if pending, _ := unicastState(a, sharedPrefix); !pending {
+		t.Error("not pending over the route written after the withdrawal")
+	}
+}
+
 // An error the same write fails with again, such as one the netlink library
 // raises before the kernel sees the route, is not retried: the prefix goes
 // over the next path and is not pending, as with a refused gateway.
