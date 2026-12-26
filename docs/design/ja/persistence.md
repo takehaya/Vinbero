@@ -584,7 +584,7 @@ control plane だけが書く map は `BPF_F_RDONLY_PROG` 付きで作ります 
 
 flag の違う map だけでなくすべてを作り直すのは、`graceful_restart` での upgrade のためです。前回の program は持っている map で転送を続け、起動の最後に自分の program に差し替えた時点から新しい map を使います ([XDP program の attach](#xdp-program-の-attach))。前回の program は peer と owner (`bd_peer_map` と `bd_peer_owner_map`)、学習した FDB entry とそれが指す peer のように、いくつかの map を組で読みます。一部の map だけを作り直すと、この起動が書き換える map と前回のままの map が組になり、前回の program が食い違った状態で転送します。すべてを作り直せば、前回の program は前回の一揃いを、この起動は新しい一揃いを使います。前回の map を書くのは前回の program の FDB の学習だけで、差し替えまでに学習した MAC は差し替えた後にもう一度学習します (それまでは unknown unicast として flood します)。この起動で差し替えまでに書いた変更は、差し替えた時点で転送に効きます。
 
-downgrade (flag の無い build に戻す) では、古い build がこの flag 付きの pin を不一致として拒否し、起動しません。pin dir を削除してから古い build を起動し、状態を入れ直してください (上の手順)。
+downgrade (flag の無い build に戻す) では、古い build がこの flag 付きの pin を不一致として拒否し、起動しません。pin dir を削除してから古い build を起動し、状態を入れ直してください (上の手順)。新しい build が pin を作り直したあと、その最初の起動が verifier などで失敗したときも同じです。作り直した pin は前の build も使えないので、前の build に戻すには pin dir を削除します。
 
 ## graceful restart
 
