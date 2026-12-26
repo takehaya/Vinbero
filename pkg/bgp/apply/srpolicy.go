@@ -675,11 +675,11 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) {
 	}
 	st.installedFrom = bestID
 	t.settledLocked(key, st)
-	// Unannotated policies traditionally end on the PE's Linux End,
+	// Classic policies traditionally end on the PE's Linux End,
 	// which cannot forward to its own loopback. Only those plain lists
 	// omit that last address. Never slice or repack a C-SID sequence.
 	tr := st.installed
-	if len(best.SegmentMeta) == 0 {
+	if !packed.HasCSID {
 		tr = tr[:len(tr)-1]
 	}
 	st.probe.Publish(tr)

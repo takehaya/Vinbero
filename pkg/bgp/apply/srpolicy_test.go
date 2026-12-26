@@ -506,3 +506,18 @@ func TestPolicyFoldChangesWithoutChangingTransport(t *testing.T) {
 		t.Fatalf("retry did not publish REPLACE transport and fold together: %+v", got)
 	}
 }
+
+func TestClassicProbeStillSkipsLinuxEndWithMetadata(t *testing.T) {
+	tbl, fm := newTestTable()
+	for _, n := range []int{1, 2} {
+		c := bgpCand(1, 100, "fd00:1::", "fd00:2::")
+		c.SegmentList = c.SegmentList[:n]
+		c.SegmentMeta = make([]bgp.SRPolicySegmentMeta, n)
+		c.SegmentMeta[0].EndpointBehavior = 1
+		tbl.apply(policy(100, "2001:db8::2", c), testSource, false)
+		target := prober.Target{Policy: tbl.probePolicy(fm.upserts[0].id)}
+		if got := target.Transport(); !slices.Equal(got, c.SegmentList[:n-1]) {
+			t.Fatalf("plain End on the PE cannot forward to its own loopback, got %v", got)
+		}
+	}
+}
