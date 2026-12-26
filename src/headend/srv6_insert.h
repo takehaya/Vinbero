@@ -164,25 +164,6 @@ static __always_inline int do_h_insert_red_core(
 // Wrapper Functions (save headers, then call core)
 // ========================================================================
 
-// A packet with a Hop-by-Hop Options header is handed to the kernel
-// unchanged, without the SRH. RFC 8200 Sec.4.1 keeps that header right after
-// the IPv6 header, so the SRH would have to go behind it, and the SIDs of
-// this data plane read an SRH only right after the IPv6 header: they would
-// hand the packet to the kernel unprocessed. In front of the Hop-by-Hop
-// header, the SRH makes a packet its destination discards. The kernel
-// forwards the packet by its own routes; the H.Insert programs spent its hop
-// before (or the dispatcher, for an IRB-routed one), and the kernel spends it
-// again, so it is given back, as do_h_insert_impl does. Returns 1 with the
-// action in *out_action for such a packet, 0 otherwise.
-static __always_inline int h_insert_passes_hop_by_hop(struct ipv6hdr *ip6h, int *out_action)
-{
-    if (ip6h->nexthdr != IPPROTO_HOPOPTS)
-        return 0;
-    ip6h->hop_limit++;
-    *out_action = XDP_PASS;
-    return 1;
-}
-
 // H.Insert for IPv6 (RFC 8986 Section 4.1)
 static __always_inline int do_h_insert_v6(
     struct xdp_md *ctx,
@@ -194,9 +175,6 @@ static __always_inline int do_h_insert_v6(
 {
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS - 1)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
-    int action;
-    if (h_insert_passes_hop_by_hop(ip6h, &action))
-        return action;
 
     struct ethhdr saved_eth;
     __builtin_memcpy(&saved_eth, eth, sizeof(struct ethhdr));
@@ -220,9 +198,6 @@ static __always_inline int do_h_insert_red_v6(
 {
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
-    int action;
-    if (h_insert_passes_hop_by_hop(ip6h, &action))
-        return action;
 
     struct ethhdr saved_eth;
     __builtin_memcpy(&saved_eth, eth, sizeof(struct ethhdr));
