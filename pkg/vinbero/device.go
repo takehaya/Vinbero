@@ -230,9 +230,11 @@ func (v *Vinbero) AttachConfigDevices() error {
 // AttachDevice puts an interface on the data plane at runtime and records
 // it in the state file, so a daemon restart attaches it again. mode ""
 // selects internal.bpf.device_mode. Attaching a device that is already
-// attached in the same mode succeeds without touching the kernel, also
-// under another name of its interface (an altname, or the name it was
-// renamed to): it returns the attachment there is, under its name.
+// attached in the same mode succeeds, also under another name of its
+// interface (an altname, or the name it was renamed to): it returns the
+// attachment there is, under its name. The XDP link is read to confirm it is
+// still on the interface; when the interface was deleted and another took its
+// name and ifindex, the new one is attached instead.
 //
 // A failure to write the state file is returned, but the attach is kept:
 // a retry is idempotent and writes the state again.
