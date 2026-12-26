@@ -391,19 +391,32 @@ func TestFindLearnedFdbOnPortsScansAgainWhenDeletesAbortIt(t *testing.T) {
 		}
 	}
 	lost := func(oif uint32) bool { return oif == 5 }
-	// Each delete and rewrite of the key the scan stands on restarts it,
-	// so the first scan never ends and the iterator gives up after
-	// max_entries steps; the churn stops before the second scan.
+	// The key the scan stands on is deleted at each step, so the next step
+	// starts over from the first key (a hash map's next key of a missing
+	// key), and the key deleted the step before is written back: the first
+	// scan never ends, and the iterator gives up after max_entries steps.
+	// The churn ends with every entry back, before the second scan.
 	churn := int(m.objs.FdbMap.MaxEntries()) + 1
-	keep := func(k FdbKey, oif uint32) bool {
-		if churn > 0 {
-			churn--
-			if err := m.objs.FdbMap.Delete(&k); err != nil {
-				t.Fatal(err)
-			}
-			if err := m.objs.FdbMap.Put(&k, &FdbEntry{Oif: oif, BdId: 100, LastSeen: 1}); err != nil {
-				t.Fatal(err)
-			}
+	var pending *FdbKey
+	put := func(k *FdbKey) {
+		if err := m.objs.FdbMap.Put(k, &FdbEntry{Oif: 5, BdId: 100, LastSeen: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := func(k FdbKey, _ uint32) bool {
+		if churn == 0 {
+			return false
+		}
+		churn--
+		if err := m.objs.FdbMap.Delete(&k); err != nil {
+			t.Fatal(err)
+		}
+		if pending != nil {
+			put(pending)
+		}
+		pending = &k
+		if churn == 0 {
+			put(pending)
 		}
 		return false
 	}
