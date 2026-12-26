@@ -63,7 +63,8 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 		// Also when a device on the requested table has taken the name: the
 		// recorded members and unreachable default belong to the other one.
 		if tracked.TableID != tableID {
-			return 0, fmt.Errorf("VRF %s is tracked with table %d, requested %d (delete it first to change tables)", name, tracked.TableID, tableID)
+			return 0, fmt.Errorf("VRF %s is tracked with table %d, requested %d: the table of a VRF cannot be changed; start once with table %d and delete the VRF (vinbero vrf delete --name %s), or remove its entry from the state file, then create it again on table %d (deleting the kernel device alone does not help: the next start makes it again from the record)",
+				name, tracked.TableID, tableID, tracked.TableID, name, tableID)
 		}
 		if err := m.planRecorded(&plan, name, self, tracked.Members, false); err != nil {
 			return 0, fmt.Errorf("VRF %s: %w", name, err)
