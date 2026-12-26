@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/netip"
+	"strings"
 	"testing"
 
 	"go.uber.org/zap"
@@ -243,5 +244,59 @@ func TestSidRules_NestedOccupationGoesBackWithTheSID(t *testing.T) {
 	}
 	if _, _, err := mgr.AllocateSID("outer", &outerFn); err != nil {
 		t.Fatalf("the outer locator's occupation outlived the SID: %v", err)
+	}
+}
+
+// An invalid locator is refused before its bit lengths reach ParseSID: a
+// locator the config never validated must not panic the handler.
+func TestSidRules_InvalidLocatorIsRefusedBeforeTheClaims(t *testing.T) {
+	s := NewSidFunctionServer(sidRuleMapOps(t), nil, locator.NewManager(), zap.NewNop())
+	const prefix = "fd00:1:1:10::/128"
+	if err := s.createOneSidFunction(&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: prefix}); err != nil {
+		t.Fatalf("create the installed SID: %v", err)
+	}
+	t.Cleanup(func() { _ = s.deleteOneSidFunction(prefix) })
+	bad := locator.Locator{
+		Name: "bad", Prefix: netip.MustParsePrefix("fd00::/16"),
+		BlockLen: 200, NodeLen: 0, FunctionLen: 16, ArgumentLen: 96,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 1, FunctionAutoEnd: 0xffff,
+	}
+	if err := s.AddLocatorAndClaim(&bad); err == nil || !strings.Contains(err.Error(), "block_len") {
+		t.Fatalf("err = %v, want the layout refusal", err)
+	}
+	if _, ok := s.locatorMgr.Get("bad"); ok {
+		t.Error("the invalid locator is registered")
+	}
+}
+
+// A locator that contains an installed SID but cannot build its address takes
+// nothing for it: an occupation of an address it cannot build would never be
+// released.
+func TestSidRules_LocatorAddTakesNothingForAnAddressItCannotBuild(t *testing.T) {
+	s := NewSidFunctionServer(sidRuleMapOps(t), nil, locator.NewManager(), zap.NewNop())
+	parent := locator.Locator{
+		Name: "parent48", Prefix: netip.MustParsePrefix("fd00:3:3::/48"),
+		BlockLen: 32, NodeLen: 16, FunctionLen: 24, ArgumentLen: 56,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 1, FunctionAutoEnd: 0xfffffe,
+	}
+	if err := s.AddLocatorAndClaim(&parent); err != nil {
+		t.Fatalf("create the parent locator: %v", err)
+	}
+	const prefix = "fd00:3:3:01ab:0200::/128"
+	if err := s.createOneSidFunction(&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: prefix}); err != nil {
+		t.Fatalf("create %s: %v", prefix, err)
+	}
+	t.Cleanup(func() { _ = s.deleteOneSidFunction(prefix) })
+	sub := locator.Locator{
+		Name: "sub56", Prefix: netip.MustParsePrefix("fd00:3:3:0100::/56"),
+		BlockLen: 40, NodeLen: 16, FunctionLen: 8, ArgumentLen: 64,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 1, FunctionAutoEnd: 0xfe,
+	}
+	if err := s.AddLocatorAndClaim(&sub); err != nil {
+		t.Fatalf("create the sub locator: %v", err)
+	}
+	fn := uint32(0xab)
+	if _, _, err := s.locatorMgr.AllocateSID("sub56", &fn); err != nil {
+		t.Fatalf("sub56 keeps a function for an address it cannot build: %v", err)
 	}
 }

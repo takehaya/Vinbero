@@ -2707,11 +2707,16 @@ func (s *SidFunctionServer) installedClaims(loc locator.Locator) ([]locator.SIDC
 	if s.mapOps == nil {
 		return nil, nil
 	}
+	// The locator is not registered yet, so nothing has checked it: its bit
+	// lengths reach ParseSID and BuildSID below.
+	if err := loc.Validate(); err != nil {
+		return nil, err
+	}
+	loc.Prefix = loc.Prefix.Masked()
 	entries, err := s.mapOps.ListSidFunctions()
 	if err != nil {
 		return nil, fmt.Errorf("list SID functions: %w", err)
 	}
-	loc.Prefix = loc.Prefix.Masked()
 	cands := append(s.locatorMgr.List(), loc)
 	var claims []locator.SIDClaim
 	claimedFns := make(map[uint32]struct{})
@@ -2765,16 +2770,16 @@ func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, cands []loc
 		return 0, false, false
 	}
 	claiming := entry != nil && usidClaimAction(v1.Srv6LocalAction(entry.Action))
-	owner, _, found := locator.ClaimLocator(cands, sid, claiming)
-	if found && owner.Name != loc.Name {
-		// Another locator holds the function: keep it from this locator's
-		// allocator too, without a binding that only that other locator's
-		// delete could release.
-		return fn, false, true
-	}
 	built, err := loc.BuildSID(fn)
 	if err != nil || built != sid {
 		return 0, false, false
+	}
+	owner, _, found := locator.ClaimLocator(cands, sid, claiming)
+	if found && owner.Name != loc.Name {
+		// Another locator holds the binding of the address: keep the
+		// function from this locator's allocator too, as an occupation that
+		// goes back with that binding.
+		return fn, false, true
 	}
 	// The binding records the entry's own prefix, so a delete of any prefix
 	// releases it; a second entry at the address finds the binding taken.

@@ -2010,8 +2010,8 @@ func TestAddLocatorAndClaim_ClaimsPreexistingCanonicalSIDs(t *testing.T) {
 		t.Fatalf("canonical uSID /128 0xc010 not claimed: err = %v", err)
 	}
 
-	// A non-/128 non-uA canonical entry must occupy the function without
-	// creating a binding that DeleteLocatorGuarded(..., false) cannot release.
+	// A non-claiming entry shorter than /128 holds the function through a
+	// binding of its own prefix, which its delete releases.
 	if err := s.createOneSidFunction(&v1.SidFunction{
 		Action:        v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END,
 		TriggerPrefix: "fd00:2:2:20::/64",
