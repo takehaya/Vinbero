@@ -313,6 +313,10 @@ vinbero sid create --action END_B6_ENCAPS_REPLACE --trigger-prefix fd00:aaaa:b00
 
 slot 11 の計数には通常の End.B6.Encaps と uB6 の両方が入ります。dispatch と locator の予約では、map に保存した flavor の最上位 bit で uB6 を見分けます。256 byte の aux のうち、先頭の 208 byte に policy を置き、offset 208、209、210 にそれぞれ種類、block 長、C-SID 長を入れます。長さの単位は byte です。既存の entry は種類が 0 なので、通常の End.B6.Encaps として動きます。
 
+uB6 に対応していない旧版に切り戻す場合は、現在の daemon を止める前に `END_B6_ENCAPS_NEXT` と `END_B6_ENCAPS_REPLACE` の SID をすべて削除してください。
+`pin_maps` が有効な場合、旧版は残った entry を通常の End.B6.Encaps として扱います。
+そのため、エラーを出さずに現在の container に残っている C-SID を飛ばし、SRH の次の segment に進むことがあります。
+
 ## REPLACE-C-SID (End / End.X / End.T)
 
 RFC 9800 Sec.4.2 の REPLACE-CSID flavor を `SRV6_LOCAL_ACTION_END_REPLACE` (29) と `END_X_REPLACE` (30) として実装しています。NEXT-C-SID が DA の中で shift するのに対し、REPLACE は packed container を SRH の segment list に置き、DA の Argument 下位 bit (LNFL=32 なら 2 bit、16 なら 3 bit) が container 内の index を運びます。endpoint は container を歩く間も跨ぐときも DA の C-SID 部分 (bits [LBL..LBL+LNFL-1]) だけを書き換えます (跨ぎでは index を K-1 に戻すだけです)。次の 128 bit SID を丸ごとロードするのは、container が zero C-SID で早期に終わったとき (R06-R10) で、そのとき segment list の次の entry は packed container でなく完全な SID です (RFC の R01-R21)。次の entry へ跨いだとき、その entry 全体が 0 で後ろにまだ entry があれば、同じように次の SID をロードします。この全 0 の container は、128 bit の SID から再開すると従来の entry 数を超える場合や、run が 1 SID だけの場合に headend の packer が足す終端です (下の headend 側を参照)。Vinbero の拡張なので、ほかの実装の REPLACE-CSID endpoint はこれを読めません。

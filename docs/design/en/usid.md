@@ -313,6 +313,10 @@ Both actions use the End.B6.Encaps policy fields. Supply an IPv6 source and 1 to
 
 Slot 11 counts classic and compressed invocations together. The high bit of the stored flavor marks a compressed binding for dispatch and locator reservations. The 256-byte aux holds the policy in bytes 0–207 and the kind, block length and C-SID length in bytes 208–210. Lengths here are in bytes. Old entries have kind zero and keep classic behavior.
 
+Before downgrading to a version without uB6 support, delete all `END_B6_ENCAPS_NEXT` and `END_B6_ENCAPS_REPLACE` SIDs while the current daemon is still running.
+With `pin_maps` enabled, the older program treats any remaining entries as classic End.B6.Encaps.
+It can advance to the next segment in the SRH and silently skip C-SIDs left in the current container.
+
 ## REPLACE-C-SID (End / End.X / End.T)
 
 The REPLACE-CSID flavor of RFC 9800 Sec.4.2 is implemented as `SRV6_LOCAL_ACTION_END_REPLACE` (29) and `END_X_REPLACE` (30). Where NEXT-C-SID shifts within the DA, REPLACE puts packed containers in the SRH segment list, and the low bits of the DA's Argument (2 bits for LNFL=32, 3 bits for 16) carry the index within the container. While walking a container, and also when crossing into the next one, the endpoint rewrites only the C-SID part of the DA (bits [LBL..LBL+LNFL-1]); crossing only resets the index to K-1. It loads the whole next 128-bit SID when a container ends early with a zero C-SID (R06-R10), and then the next entry in the segment list is a full SID, not a packed container (R01-R21 in the RFC). It does the same when, crossing into the next entry, it finds that entry all zero with another entry behind it. That all-zero container is the terminator the headend packer appends where a full restart would exceed the old entry count or the run has only one SID (see Headend side below); it is a Vinbero extension, and a REPLACE-CSID endpoint of another implementation does not read it.
