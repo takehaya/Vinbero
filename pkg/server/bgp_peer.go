@@ -48,6 +48,12 @@ type BgpPeerServer struct {
 	runtimeDynamicNeighbors map[string]bgp.DynamicNeighborConfig
 	configKeychains         map[string]auth.TcpAoKeychainSpec
 	runtimeKeychains        map[string]auth.TcpAoKeychainSpec
+	// pendingPeers, pendingPeerGroups and pendingDynamicNeighbors give the
+	// reason for each saved record the start left out (SeedPendingBootState).
+	// The record stays in its runtime map, so every save keeps it.
+	pendingPeers            map[string]string
+	pendingPeerGroups       map[string]string
+	pendingDynamicNeighbors map[string]string
 	logger                  *zap.Logger
 }
 
@@ -70,6 +76,9 @@ func NewBgpPeerServer(mgr bgp.PeerManager, store BgpPeerStore, logger *zap.Logge
 		runtimeDynamicNeighbors: make(map[string]bgp.DynamicNeighborConfig),
 		configKeychains:         make(map[string]auth.TcpAoKeychainSpec),
 		runtimeKeychains:        make(map[string]auth.TcpAoKeychainSpec),
+		pendingPeers:            make(map[string]string),
+		pendingPeerGroups:       make(map[string]string),
+		pendingDynamicNeighbors: make(map[string]string),
 		logger:                  logger.Named("bgp_peer"),
 	}
 }
@@ -114,6 +123,95 @@ func (s *BgpPeerServer) SeedBootState(
 	for _, kc := range runtimeKeychains {
 		s.runtimeKeychains[kc.Name] = cloneKeychainSpec(kc)
 	}
+}
+
+// SeedPendingBootState records, by key, why the start left out each saved
+// peer, peer group and dynamic neighbor range that names something it did not
+// have. Each must also be in the runtime records SeedBootState and
+// SeedPeerGroupBootState get, so the state file keeps it. A pending record is
+// listed with its reason and can be deleted. A pending peer cannot be
+// updated, enabled, disabled or reset, and a new peer or range cannot join a
+// pending group; PeerGroupPut replaces a pending group and installs it, and
+// its pending members and ranges wait for the next start.
+func (s *BgpPeerServer) SeedPendingBootState(peers, groups, dynamicNeighbors map[string]string) {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	s.pendingPeers = clonePendingReasons(peers)
+	s.pendingPeerGroups = clonePendingReasons(groups)
+	s.pendingDynamicNeighbors = clonePendingReasons(dynamicNeighbors)
+}
+
+// clonePendingReasons copies reasons into a map of its own, never nil.
+func clonePendingReasons(reasons map[string]string) map[string]string {
+	out := make(map[string]string, len(reasons))
+	for k, v := range reasons {
+		out[k] = v
+	}
+	return out
+}
+
+// refusePendingPeerLocked refuses a change of a pending peer: GoBGP does not
+// have it, and the record must not change behind the reason it waits for.
+func (s *BgpPeerServer) refusePendingPeerLocked(key string) error {
+	reason, ok := s.pendingPeers[key]
+	if !ok {
+		return nil
+	}
+	return connect.NewError(connect.CodeFailedPrecondition,
+		fmt.Errorf("peer %s is pending (%s); it is added at the first start that has what it names, or delete it and add it again", key, reason))
+}
+
+// refusePendingGroupLocked refuses a new member or range of a pending group.
+func (s *BgpPeerServer) refusePendingGroupLocked(name string) error {
+	reason, ok := s.pendingPeerGroups[name]
+	if !ok {
+		return nil
+	}
+	return connect.NewError(connect.CodeFailedPrecondition,
+		fmt.Errorf("peer group %q is pending (%s); put it again to install it", name, reason))
+}
+
+// pendingPeerStatusLocked is the status of a pending peer: its saved
+// record, never established, with the reason it waits for.
+func (s *BgpPeerServer) pendingPeerStatusLocked(key string) (*v1.BgpPeerStatus, bool) {
+	reason, ok := s.pendingPeers[key]
+	if !ok {
+		return nil, false
+	}
+	p := s.runtimePeers[key]
+	st := bgp.PeerStatus{
+		Neighbor:          p.Neighbor,
+		NeighborInterface: p.NeighborInterface,
+		PeerGroup:         p.PeerGroup,
+		PeerASN:           p.PeerASN,
+		Description:       p.Description,
+		LocalAddress:      p.LocalAddress,
+		RemotePort:        p.RemotePort,
+		HoldTimeSec:       p.HoldTimeSec,
+		KeepaliveSec:      p.KeepaliveSec,
+		ConnectRetrySec:   p.ConnectRetrySec,
+		Families:          slices.Clone(p.Families),
+		Passive:           p.Passive,
+		AddPathsReceive:   p.AddPathsReceive,
+		EbgpMultihop:      p.EbgpMultihop,
+		AdminDown:         p.AdminDown,
+		AdminState:        "up",
+		SessionState:      "idle",
+		AuthMode:          p.Auth.Mode.Normalized(),
+		AuthConfigured:    p.Auth.IsConfigured(),
+		TcpAoKeychain:     p.Auth.TcpAoKeychain,
+		TcpAoSendID:       p.Auth.TcpAoSendID,
+		PendingReason:     reason,
+	}
+	if p.AdminDown {
+		st.AdminState = "down"
+	}
+	if p.Bfd != nil && p.Bfd.Enabled {
+		st.BfdEnabled = true
+		cp := *p.Bfd
+		st.Bfd = &cp
+	}
+	return peerStatusToProto(st, false, p.Auth.MD5PasswordRef.String()), true
 }
 
 func normalizeSeededPeer(p bgp.PeerConfig) bgp.PeerConfig {
@@ -179,6 +277,11 @@ func (s *BgpPeerServer) PeerUpdate(ctx context.Context, req *connect.Request[v1.
 		return nil, err
 	}
 	in := req.Msg.GetPeer()
+	if key, err := peerUpdateKey(in); err == nil {
+		if err := s.refusePendingPeerLocked(key); err != nil {
+			return nil, err
+		}
+	}
 	if paths := req.Msg.GetUpdateMask().GetPaths(); len(paths) > 0 {
 		merged, err := s.maskedPeerUpdateLocked(in, paths)
 		if err != nil {
@@ -284,6 +387,11 @@ func (s *BgpPeerServer) PeerDelete(ctx context.Context, req *connect.Request[v1.
 		s.runtimePeers[neighbor] = prev
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist peer delete %s: %w", neighbor, err))
 	}
+	if _, pending := s.pendingPeers[neighbor]; pending {
+		// GoBGP never had it.
+		delete(s.pendingPeers, neighbor)
+		return connect.NewResponse(&v1.PeerDeleteResponse{}), nil
+	}
 	delCtx := context.WithoutCancel(ctx)
 	if err := s.mgr.DeletePeer(delCtx, neighbor); err != nil {
 		if _, getErr := s.mgr.GetPeer(delCtx, neighbor); errors.Is(getErr, bgp.ErrPeerNotFound) {
@@ -309,6 +417,9 @@ func (s *BgpPeerServer) PeerGet(ctx context.Context, req *connect.Request[v1.Pee
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	if status, ok := s.pendingPeerStatusLocked(neighbor); ok {
+		return connect.NewResponse(&v1.PeerGetResponse{Peer: status}), nil
+	}
 	status, err := s.peerStatusProtoLocked(ctx, neighbor)
 	if err != nil {
 		return nil, err
@@ -326,9 +437,13 @@ func (s *BgpPeerServer) PeerList(ctx context.Context, _ *connect.Request[v1.Peer
 	if err != nil {
 		return nil, classifyPeerError(err)
 	}
-	out := make([]*v1.BgpPeerStatus, 0, len(statuses))
+	out := make([]*v1.BgpPeerStatus, 0, len(statuses)+len(s.pendingPeers))
 	for _, st := range statuses {
 		out = append(out, s.enrichPeerStatusLocked(st))
+	}
+	for key := range s.pendingPeers {
+		status, _ := s.pendingPeerStatusLocked(key)
+		out = append(out, status)
 	}
 	slices.SortFunc(out, func(a, b *v1.BgpPeerStatus) int {
 		if d := cmp.Compare(a.GetNeighbor(), b.GetNeighbor()); d != 0 {
@@ -353,6 +468,9 @@ func (s *BgpPeerServer) PeerReset(ctx context.Context, req *connect.Request[v1.P
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
+	if err := s.refusePendingPeerLocked(neighbor); err != nil {
+		return nil, err
+	}
 	if err := s.mgr.ResetPeer(ctx, neighbor, dir, req.Msg.GetCommunication()); err != nil {
 		return nil, classifyPeerError(err)
 	}
@@ -370,6 +488,9 @@ func (s *BgpPeerServer) PeerEnable(ctx context.Context, req *connect.Request[v1.
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	neighbor = s.resolvePeerStoreKeyLocked(ctx, neighbor)
+	if err := s.refusePendingPeerLocked(neighbor); err != nil {
+		return nil, err
+	}
 	p, isRuntime := s.runtimePeers[neighbor]
 	changedAdmin := isRuntime && p.AdminDown
 	if changedAdmin {
@@ -404,6 +525,9 @@ func (s *BgpPeerServer) PeerDisable(ctx context.Context, req *connect.Request[v1
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	neighbor = s.resolvePeerStoreKeyLocked(ctx, neighbor)
+	if err := s.refusePendingPeerLocked(neighbor); err != nil {
+		return nil, err
+	}
 	p, isRuntime := s.runtimePeers[neighbor]
 	changedAdmin := isRuntime && !p.AdminDown
 	if changedAdmin {
@@ -607,6 +731,9 @@ func (s *BgpPeerServer) checkPeerRefsLocked(pc bgp.PeerConfig) error {
 		if !ok {
 			return connect.NewError(connect.CodeFailedPrecondition,
 				fmt.Errorf("peer group %q does not exist", pc.PeerGroup))
+		}
+		if err := s.refusePendingGroupLocked(pc.PeerGroup); err != nil {
+			return err
 		}
 		if err := auth.ValidateMemberGroupAuth(pc.Key(), pc.Auth, pg.Auth); err != nil {
 			return connect.NewError(connect.CodeInvalidArgument, err)

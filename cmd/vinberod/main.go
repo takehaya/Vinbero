@@ -1107,7 +1107,7 @@ func startBGPRuntime(
 	if err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
-	peerPlan, err := prepareBootBGPPeers(cfg, restarted, vin.GetResourceManager(), defaultBootAuthProber{}, lg)
+	peerPlan, err := prepareBootBGPPeers(cfg, restarted, vin.GetResourceManager(), policyPlan, defaultBootAuthProber{}, lg)
 	if err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}

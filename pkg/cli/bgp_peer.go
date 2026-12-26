@@ -708,7 +708,11 @@ func printBgpPeersTable(peers []*v1.BgpPeerStatus) {
 	printTable(headers, rows)
 	for _, p := range peers {
 		if r := p.GetPendingReason(); r != "" {
-			fmt.Printf("pending %s: %s\n", p.GetNeighborInterface(), r)
+			key := p.GetNeighborInterface()
+			if key == "" {
+				key = p.GetNeighbor()
+			}
+			fmt.Printf("pending %s: %s\n", key, r)
 		}
 	}
 }

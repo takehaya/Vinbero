@@ -83,6 +83,9 @@ func (s *BgpPeerServer) PeerGroupPut(ctx context.Context, req *connect.Request[v
 		}
 		return nil, classifyPeerError(err)
 	}
+	// A pending group is installed now; its pending members and ranges
+	// wait for the next start.
+	delete(s.pendingPeerGroups, pg.Name)
 	return connect.NewResponse(&v1.PeerGroupPutResponse{
 		PeerGroup: peerGroupConfigToProto(pg, false),
 	}), nil
@@ -115,6 +118,11 @@ func (s *BgpPeerServer) PeerGroupDelete(ctx context.Context, req *connect.Reques
 		s.runtimePeerGroups[name] = prev
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist peer group delete %q: %w", name, err))
 	}
+	if _, pending := s.pendingPeerGroups[name]; pending {
+		// GoBGP never had it.
+		delete(s.pendingPeerGroups, name)
+		return connect.NewResponse(&v1.PeerGroupDeleteResponse{}), nil
+	}
 	if err := s.mgr.DeletePeerGroup(context.WithoutCancel(ctx), name); err != nil {
 		s.runtimePeerGroups[name] = prev
 		if perr := s.persistPeerGroupsLocked(); perr != nil {
@@ -137,7 +145,11 @@ func (s *BgpPeerServer) PeerGroupList(_ context.Context, _ *connect.Request[v1.P
 		out = append(out, peerGroupConfigToProto(pg, true))
 	}
 	for _, pg := range s.runtimePeerGroups {
-		out = append(out, peerGroupConfigToProto(pg, false))
+		m := peerGroupConfigToProto(pg, false)
+		if reason, ok := s.pendingPeerGroups[pg.Name]; ok {
+			m.PendingReason = &reason
+		}
+		out = append(out, m)
 	}
 	slices.SortFunc(out, func(a, b *v1.BgpPeerGroupConfig) int {
 		return cmp.Compare(a.GetName(), b.GetName())
@@ -167,6 +179,9 @@ func (s *BgpPeerServer) DynamicNeighborAdd(ctx context.Context, req *connect.Req
 	if !ok {
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			fmt.Errorf("peer group %q does not exist", dn.PeerGroup))
+	}
+	if err := s.refusePendingGroupLocked(dn.PeerGroup); err != nil {
+		return nil, err
 	}
 	if !dn.AllowOpenImport && !pg.HasImportProtection() {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
@@ -219,6 +234,11 @@ func (s *BgpPeerServer) DynamicNeighborDelete(ctx context.Context, req *connect.
 		s.runtimeDynamicNeighbors[prefix] = prev
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist dynamic neighbor delete %s: %w", prefix, err))
 	}
+	if _, pending := s.pendingDynamicNeighbors[prefix]; pending {
+		// GoBGP never had it.
+		delete(s.pendingDynamicNeighbors, prefix)
+		return connect.NewResponse(&v1.DynamicNeighborDeleteResponse{}), nil
+	}
 	if err := s.mgr.DeleteDynamicNeighbor(context.WithoutCancel(ctx), prev.Prefix, prev.PeerGroup); err != nil {
 		s.runtimeDynamicNeighbors[prefix] = prev
 		if perr := s.persistDynamicNeighborsLocked(); perr != nil {
@@ -241,7 +261,11 @@ func (s *BgpPeerServer) DynamicNeighborList(_ context.Context, _ *connect.Reques
 		out = append(out, dynamicNeighborConfigToProto(dn, true))
 	}
 	for _, dn := range s.runtimeDynamicNeighbors {
-		out = append(out, dynamicNeighborConfigToProto(dn, false))
+		m := dynamicNeighborConfigToProto(dn, false)
+		if reason, ok := s.pendingDynamicNeighbors[dn.Prefix]; ok {
+			m.PendingReason = &reason
+		}
+		out = append(out, m)
 	}
 	slices.SortFunc(out, func(a, b *v1.BgpDynamicNeighborConfig) int {
 		if d := cmp.Compare(a.GetPrefix(), b.GetPrefix()); d != 0 {

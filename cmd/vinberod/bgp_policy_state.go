@@ -91,6 +91,19 @@ func prepareBootBGPPolicies(
 	return plan, nil
 }
 
+// installedPolicyNames names the policies applyBootBGPPolicies installs, the
+// ones a peer group may name. A nil plan installs none.
+func (plan *bootBGPPolicyPlan) installedPolicyNames() map[string]struct{} {
+	if plan == nil {
+		return nil
+	}
+	out := make(map[string]struct{}, len(plan.allPolicies))
+	for _, p := range plan.allPolicies {
+		out[p.Name] = struct{}{}
+	}
+	return out
+}
+
 // warnUnmatchableBootPolicies logs one warning per defined set or policy, from
 // the config file or the saved state, with an ext_community entry or removal
 // value that matches no route. The API refuses such a value, but one written

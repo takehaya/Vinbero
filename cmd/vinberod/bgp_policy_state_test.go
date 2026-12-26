@@ -160,7 +160,7 @@ func TestBootBGPPolicies_MergePruneAndStartupOrderBeforeListen(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepareBootBGPPolicies: %v", err)
 	}
-	peerPlan, err := prepareBootBGPPeers(cfg, false, resMgr, fakeBootProber{}, zap.NewNop())
+	peerPlan, err := prepareBootBGPPeers(cfg, false, resMgr, policyPlan, fakeBootProber{}, zap.NewNop())
 	if err != nil {
 		t.Fatalf("prepareBootBGPPeers: %v", err)
 	}
