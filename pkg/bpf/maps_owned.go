@@ -49,8 +49,10 @@ func controlKeyStored[K comparable, V any](main *ebpf.Map, key *K, lpm bool) (bo
 }
 
 // Reserve ownership before exposing a new entry. A failed main-map write
-// removes only the reservation made by this operation.
-func putControlEntry[K comparable, V any](main *ebpf.Map, owners *entryOwnerMap, key *K, value *V, owner OwnerTag, lpm bool) error {
+// removes only the reservation made by this operation. An LPM trie is
+// written through m.putLPM, so a full trie on an older kernel still takes a
+// change of a key it holds.
+func putControlEntry[K comparable, V any](main *ebpf.Map, owners *entryOwnerMap, key *K, value *V, owner OwnerTag, lpm bool, m *MapOperations) error {
 	owned, err := checkControlOwner[K, V](main, owners, key, owner, lpm)
 	if err != nil {
 		return err
@@ -60,17 +62,21 @@ func putControlEntry[K comparable, V any](main *ebpf.Map, owners *entryOwnerMap,
 			return err
 		}
 	}
-	flags := ebpf.UpdateAny
-	if !owned && strings.HasPrefix(string(owner), "plugin:") && !lpm {
-		flags = ebpf.UpdateNoExist
-	}
-	if err := main.Update(key, value, flags); err != nil {
-		if !owned {
-			err = errors.Join(err, owners.Delete(key))
+	switch {
+	case lpm:
+		var lost bool
+		if lost, err = m.putLPM(main, key, value, true); lost {
+			err = fmt.Errorf("%w (the entry it replaced is gone: it could not be put back)", err)
 		}
-		return err
+	case !owned && strings.HasPrefix(string(owner), "plugin:"):
+		err = main.Update(key, value, ebpf.UpdateNoExist)
+	default:
+		err = main.Update(key, value, ebpf.UpdateAny)
 	}
-	return nil
+	if err != nil && !owned {
+		err = errors.Join(err, owners.Delete(key))
+	}
+	return err
 }
 
 func deleteControlEntry[K comparable, V any](main *ebpf.Map, owners *entryOwnerMap, key *K, owner OwnerTag, lpm bool) error {
@@ -96,7 +102,7 @@ func (m *MapOperations) CreateMupUplinkV4Owned(instance uint32, endpoint string,
 	defer m.controlLifecycle.Unlock()
 	value := *entry
 	value.GroupId = EcmpGroupNone
-	return putControlEntry(m.objs.MupUplinkV4Map, m.mupUplinkV4Owners, key, &value, owner, true)
+	return putControlEntry(m.objs.MupUplinkV4Map, m.mupUplinkV4Owners, key, &value, owner, true, m)
 }
 func (m *MapOperations) DeleteMupUplinkV4Owned(instance uint32, endpoint string, teid uint32, bits uint8, owner OwnerTag) error {
 	key, err := buildMupUplinkV4Key(instance, endpoint, teid, bits)
@@ -120,7 +126,7 @@ func (m *MapOperations) CreateMupUplinkV6Owned(instance uint32, endpoint string,
 	defer m.controlLifecycle.Unlock()
 	value := *entry
 	value.GroupId = EcmpGroupNone
-	return putControlEntry(m.objs.MupUplinkV6Map, m.mupUplinkV6Owners, key, &value, owner, true)
+	return putControlEntry(m.objs.MupUplinkV6Map, m.mupUplinkV6Owners, key, &value, owner, true, m)
 }
 func (m *MapOperations) DeleteMupUplinkV6Owned(instance uint32, endpoint string, teid uint32, bits uint8, owner OwnerTag) error {
 	key, err := buildMupUplinkV6Key(instance, endpoint, teid, bits)
@@ -149,7 +155,7 @@ func (m *MapOperations) CreateFdbOwned(bdID uint16, mac net.HardwareAddr, entry 
 	key := buildFdbKey(bdID, mac)
 	var prior FdbEntry
 	hadDynamic := m.objs.FdbMap.Lookup(key, &prior) == nil && fdbDynamic(&prior)
-	if err := putControlEntry(m.objs.FdbMap, m.fdbOwners, key, &value, owner, false); err != nil {
+	if err := putControlEntry(m.objs.FdbMap, m.fdbOwners, key, &value, owner, false, m); err != nil {
 		return err
 	}
 	m.fdbLearnReplaced(bdID, hadDynamic, fdbDynamic(&value))

@@ -2,9 +2,9 @@
 
 ## Prerequisites
 
-- Linux kernel 6.6 or later (Vinbero uses XDP, and TCX to attach its TC program)
-- Go 1.21 or later
-- Docker (for generating the BPF code)
+- Linux kernel 6.6 or later (Vinbero uses XDP, and TCX to attach its TC program). A kernel without the fix "bpf: Handle in-place update for full LPM trie correctly" (6.6 before 6.6.66, 6.7 to 6.11, 6.12 before 6.12.5) refuses to change an entry of a full LPM trie. When `sid_function_map`, a headend map or a MUP uplink map is full there, Vinbero changes an entry by deleting it and writing it again, so for that moment packets to its prefix match a covering entry or none
+- Go 1.25.5 or later (`make install-dev-pkg` installs the pinned toolchain with `mise`; install `mise` first)
+- Docker (only when regenerating the committed BPF objects with `make bpf-gen` after editing `src/`)
 - Root privileges (needed for eBPF operations)
 
 ## Installation
@@ -14,11 +14,11 @@ git clone https://github.com/takehaya/Vinbero.git
 cd Vinbero
 make install-dev-pkg
 make install-build-tools
-make bpf-gen
+# make bpf-gen            # only after editing src/
 make build
 ```
 
-The build produces `out/bin/vinberod` (the daemon) and `out/bin/vinbero` (the CLI).
+The build produces four binaries under `out/bin/`: `vinberod` (the daemon), `vinbero` (the CLI), `vinbero-cni` (the CNI plugin; install it as `/opt/cni/bin/vinbero`, see [cni.md](cni.md)), and `vinbero-ecmpdemo` (the ECMP demo helper).
 
 ## Minimal configuration file
 
@@ -71,12 +71,16 @@ Main commands:
 | `hl2` (`headend-l2`) | Manage the headend for L2 frames (H.Encaps.L2) |
 | `peer` (`bd-peer`) | Manage the remote PEs of a Bridge Domain (BUM flood targets) |
 | `vrf` | Manage VRFs (kernel VRF device / L2 bridge facet / ingress AC) |
+| `device` | Attach and detach interfaces on the data plane at run time |
+| `locator` (`loc`) | Manage SRv6 locators |
+| `vrf-bgp` (`vbgp`) | Bind VRFs and bridge domains to BGP route targets |
+| `bgp` | Manage BGP peers, policies, authentication, BFD, and local routes |
 | `fdb` | Manage FDB entries (the L2VPN MAC table) |
 | `vt` (`vlan-table`) | VLAN cross-connect (End.DX2V) table |
 | `stats` | Show XDP statistics (global + per-slot) |
-| `plugin` | Validate / register / unregister custom BPF plugins |
+| `plugin` | Validate / register / unregister BPF plugins; `plugin cplane` for control-plane plugins |
 
-Global flag: `--json` switches the output to JSON.
+Run `vinbero --help` for the remaining commands (`es`, `sr-policy`, `mup`, `headend-group`, `prober`, `completion`). Global flag: `--json` switches the output to JSON.
 
 ## Example: L2VPN (P2MP) setup
 
@@ -168,9 +172,80 @@ vinbero vrf delete --name vrf100   # → OK (the device and the identity are rem
 
 For the design of the VRF object (facets, lifecycle, default-deny), see [vrf.md](vrf.md).
 
+## Example: BGP L3VPN and EVPN setup
+
+`vinberod` runs GoBGP in process when started with `--bgp-enabled` (without that flag, `bgp.*` is checked at startup and the BGP speaker stays off). By default `bgp.global.listen_port` is `-1` (outbound TCP connections only), so set `listen_port: 179` when peers connect to this node. Before starting `vinberod`, enable IPv4 and IPv6 forwarding (`sysctl -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1`) and add underlay routes to each peer's loopback (`next_hop`, with `src` set to this PE's loopback) and locator prefix.
+
+Configuration for PE 1 (on PE 2, use its own `router_id`, `next_hop`, locator `prefix`, and `peers[].neighbor`):
+
+```yaml
+internal:
+  devices: [eth0, eth1, eth2] # eth0: underlay, eth1: L3 customer, eth2: L2 customer
+  bpf:
+    device_mode: generic
+  server:
+    bind: "127.0.0.1:8080"
+bgp:
+  global:
+    local_asn: 65000
+    router_id: "10.0.0.1"
+    listen_port: 179          # default -1 does not listen on TCP
+    source_locator: LOC1
+    auto_advertise: true      # export VRF routes as VPNv4/VPNv6
+    evpn_auto_advertise: true # export bridge FDB and flood SID as EVPN RT2/RT3
+    next_hop: "2001:db8::1"   # loopback IPv6 of this PE
+  locators:
+    - name: LOC1
+      prefix: fd00:1::/48
+      block_len: 32
+      node_len: 16
+      function_len: 16
+      argument_len: 64
+  peers:
+    - neighbor: "2001:db8::2"
+      peer_asn: 65000
+      families: [vpnv4, evpn]
+```
+
+Start `vinberod` with `--bgp-enabled`, then bind an L3 VRF (`vrf100`) and an L2 bridge domain (`evi-100`, `bd_id 100`) to BGP route targets:
+
+```bash
+sudo ./out/bin/vinberod --bgp-enabled -c vinbero.yml
+
+# L3VPN: create vrf100, classify eth1 into it, bind VPNv4 RT, and add a static route
+vinbero vrf create --name vrf100 --table-id 100 --members eth1 --enable-l3mdev-rule
+vinbero vrf ac-add --vrf vrf100 --interface eth1
+vinbero vrf-bgp bind \
+  --vrf vrf100 \
+  --rd 65000:1 \
+  --default-locator LOC1 \
+  --redistribute static \
+  --rt vpnv4:65000:100:both
+sudo ip route replace 192.0.2.0/24 dev eth1 table 100 proto static
+
+# EVPN: attach bridge br100 (BD 100), classify eth2 frames into BD 100, and bind EVPN RT
+vinbero vrf bridge-attach --vrf evi-100 --name br100 --bd-id 100 --members eth2
+vinbero hl2 create --interface eth2 --vlan-id 0 --src-addr fd00:1::1 --bd-id 100
+vinbero vrf-bgp bind \
+  --vrf evi-100 \
+  --rd 65000:101 \
+  --default-locator LOC1 \
+  --rt evpn:65000:101:both
+
+# Check session state, bindings, auto-allocated service SIDs, and imported entries
+vinbero bgp peer list
+vinbero vrf-bgp list
+vinbero sid list
+vinbero hv4 list --vrf vrf100
+vinbero peer list --bd-id 100
+vinbero fdb list
+```
+
+With `auto_advertise` and `evpn_auto_advertise` enabled, `vinberod` allocates End.DT4 / End.DT6 and End.DT2 / End.DT2M service SIDs from `LOC1`, exports `proto static` routes from `vrf100` (`redistribute static` ignores routes without `proto static`) and MACs learned on `br100`, and installs matching VPNv4 and EVPN RT2/RT3 routes received from peers. VRFs and `bgp.vrf_bindings` can also be declared directly in `vinbero.yml`; see [srv6_bgp.md](srv6_bgp.md) and [cni.md](cni.md#configuration-needed-on-vinberod).
+
 ## Plugins: adding custom XDP features
 
-Plugins can be loaded at run time into slots 32-63 of `sid_endpoint_progs` and slots 16-31 of `headend_v{4,6}_progs`. [plugin-sdk.md](plugin-sdk.md) covers how to build them and the context they receive.
+Plugins can be loaded at run time into slots 32-63 of `sid_endpoint_progs` and slots 16-31 of `headend_v{4,6}_progs` and `headend_l2_progs`. [plugin-sdk.md](plugin-sdk.md) covers how to build them and the context they receive.
 
 ```bash
 # Local validation (no server needed, suited to CI)

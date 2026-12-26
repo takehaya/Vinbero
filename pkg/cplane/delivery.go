@@ -11,6 +11,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
 )
 
 // deliveryQueueDepth is how many event batches may wait for one plugin.
@@ -39,7 +40,14 @@ const maxDrainRounds = 8
 type delivery struct {
 	batch    *v1.PluginEventBatch
 	complete func()
-	live     bool
+	// lost, when set, is called once a delivery with a batch will not be
+	// handed to the plugin after all: dropped from the hold, refused by its
+	// preparation or the guest, or left behind by a stopped worker.
+	lost func()
+	live bool
+	// superseded marks a held live route a newer event of its path replaced
+	// in the hold. It is never sent.
+	superseded bool
 	// claimed is marked once the worker dequeues the delivery or abandon()
 	// drains it from the queue, so sentToQueue only reports deliveries that
 	// landed in the queue after abandon() already ran.
@@ -112,6 +120,15 @@ type worker struct {
 	// is the order the plugin is entitled to assume.
 	holding bool
 	pending []delivery
+	// heldPaths indexes, while holding, the newest held live route of each
+	// path in pending, and heldCount counts the held deliveries no newer one
+	// superseded: a path that changes while the replay runs holds one place,
+	// its newest event, not one per change (holdLocked).
+	heldPaths map[sdk.BGPPathKey]int
+	heldCount int
+	// holdOverflowed is set when the hold dropped a live route since the
+	// replay began; the replay that ends so waits before the next one.
+	holdOverflowed bool
 	// leftover is the coalescer's lookahead the worker held when it
 	// stopped. abandoned is set once abandon took what the stopped worker
 	// accepted and will never deliver: a delivery that reaches the queue
@@ -142,6 +159,20 @@ type worker struct {
 	// beforeBlockingSend, when set, runs in enqueueBlocking after its stop
 	// check. Tests only.
 	beforeBlockingSend func()
+	// onSuperseded is told of a held live route that a newer event of the
+	// same path replaced in the hold. It is not a drop: the plugin is
+	// handed the newer state of the path.
+	onSuperseded func(*v1.PluginEventBatch)
+	// replaceable, when set, reports whether a held advertisement may be
+	// replaced by a newer event of its path: only one that shows the path
+	// to the plugin may (holdLocked). Unset, any advertisement may; a held
+	// withdrawal never is.
+	replaceable func(*v1.PluginEventBatch) bool
+	// halted reports that the plugin was stopped for good (the restart
+	// limit, a death while taking over): the batches still queued are not
+	// handed to its instance, whose memory a trap left undefined, and are
+	// reported as unrun instead.
+	halted func() bool
 }
 
 // newWorker starts the delivery goroutine for one plugin.
@@ -206,16 +237,20 @@ func (w *worker) submitDelivery(next delivery) bool {
 	if w.holding {
 		// A snapshot is in flight. Hold this until it finishes rather
 		// than letting it be overtaken by an older copy of the same NLRI.
-		if len(w.pending) < deliveryQueueDepth {
-			w.pending = append(w.pending, next)
+		held, replaced := w.holdLocked(next)
+		if held {
 			w.mu.Unlock()
+			if replaced != nil && w.onSuperseded != nil {
+				w.onSuperseded(replaced)
+			}
 			return true
 		}
 		// Too far behind to hold any more. Drop, and owe another
 		// snapshot: the view this one is building is already stale.
-		w.dropped++
-		w.processed++
-		w.oweLocked()
+		w.dropLocked(next)
+		if next.live {
+			w.holdOverflowed = true
+		}
 		w.mu.Unlock()
 		return false
 	}
@@ -224,21 +259,139 @@ func (w *worker) submitDelivery(next delivery) bool {
 		w.mu.Unlock()
 		return true
 	default:
-		w.dropped++
-		w.processed++ // it will never be delivered; do not wait for it
-		w.oweLocked()
+		counted := w.dropLocked(next)
 		dropped := w.dropped
 		w.mu.Unlock()
 		// Logged at intervals rather than per drop: a plugin that has
 		// fallen behind drops continuously, and a line each would bury
 		// everything else in the log.
-		if dropped == 1 || dropped%1000 == 0 {
+		if counted && (dropped == 1 || dropped%1000 == 0) {
 			w.logger.Warn("dropping events for a plugin that cannot keep up",
 				zap.String("plugin", w.name),
 				zap.Uint64("dropped_total", dropped))
 		}
 		return false
 	}
+}
+
+// holdLocked adds next to the hold. A live route of a path the hold already
+// has a route of replaces it, in the place of the newer one: the plugin is
+// handed each path's newest state after the replay, in the order the newest
+// events arrived, and a path changing quickly during a long replay does not
+// fill the hold. It reports whether next is held, and the batch it replaced
+// if any. The caller holds w.mu.
+//
+// Only a held route that shows the path to the plugin is replaced. Moving
+// the newest event later leaves the path, between the two places, in the
+// state it had before the replaced one; after a route that showed it, that
+// is at most as many paths as the plugin was shown, so max_paths holds
+// wherever it held in arrival order. A withdrawal, or a route the input
+// policy matches to no context, keeps its place, and the newer event takes
+// one of its own.
+func (w *worker) holdLocked(next delivery) (held bool, replaced *v1.PluginEventBatch) {
+	key, keyed := heldPathKey(next)
+	if keyed {
+		if i, ok := w.heldPaths[key]; ok && eventSeq(next) > eventSeq(w.pending[i]) && w.replaceableLocked(w.pending[i]) {
+			replaced = w.pending[i].batch
+			w.pending[i] = delivery{superseded: true}
+			// The replaced one will never be delivered.
+			w.processed++
+			w.heldPaths[key] = len(w.pending)
+			w.pending = append(w.pending, next)
+			w.compactHoldLocked()
+			return true, replaced
+		}
+	}
+	if w.heldCount >= deliveryQueueDepth {
+		return false, nil
+	}
+	if keyed {
+		if w.heldPaths == nil {
+			w.heldPaths = make(map[sdk.BGPPathKey]int)
+		}
+		if i, ok := w.heldPaths[key]; !ok || eventSeq(next) > eventSeq(w.pending[i]) {
+			w.heldPaths[key] = len(w.pending)
+		}
+	}
+	w.pending = append(w.pending, next)
+	w.heldCount++
+	w.compactHoldLocked()
+	return true, nil
+}
+
+// replaceableLocked reports whether the held route d shows its path to the
+// plugin, so a newer event of the path may replace it. The caller holds
+// w.mu.
+func (w *worker) replaceableLocked(d delivery) bool {
+	if d.batch.Events[0].GetRoute().GetIsWithdraw() {
+		return false
+	}
+	return w.replaceable == nil || w.replaceable(d.batch)
+}
+
+// compactHoldLocked drops the superseded places once they are as many as
+// the held ones, so the hold's slice stays within twice its bound. The
+// caller holds w.mu.
+func (w *worker) compactHoldLocked() {
+	if len(w.pending) < 2*deliveryQueueDepth {
+		return
+	}
+	n := len(w.pending)
+	kept := w.pending[:0]
+	for _, d := range w.pending {
+		if !d.superseded {
+			kept = append(kept, d)
+		}
+	}
+	clear(w.pending[len(kept):n])
+	w.pending = kept
+	clear(w.heldPaths)
+	for i, d := range w.pending {
+		if key, ok := heldPathKey(d); ok {
+			if j, seen := w.heldPaths[key]; !seen || eventSeq(d) > eventSeq(w.pending[j]) {
+				w.heldPaths[key] = i
+			}
+		}
+	}
+}
+
+// takeHoldLocked empties the hold and returns what it held, without the
+// superseded places. The caller holds w.mu.
+func (w *worker) takeHoldLocked() []delivery {
+	held := make([]delivery, 0, w.heldCount)
+	for _, d := range w.pending {
+		if !d.superseded {
+			held = append(held, d)
+		}
+	}
+	w.pending, w.heldPaths, w.heldCount = nil, nil, 0
+	return held
+}
+
+// heldPathKey is the path a held live route is of, if it names one.
+func heldPathKey(d delivery) (sdk.BGPPathKey, bool) {
+	if d.superseded || !liveRoute(d) {
+		return sdk.BGPPathKey{}, false
+	}
+	return inputSDKRoute(d.batch.Events[0].GetRoute()).BGPKey()
+}
+
+// eventSeq is the sequence of a held live route's event.
+func eventSeq(d delivery) uint64 {
+	if d.batch == nil || len(d.batch.Events) == 0 {
+		return 0
+	}
+	return d.batch.Events[0].GetSequence()
+}
+
+// takeHoldOverflow reports, and clears, whether the hold dropped a live
+// route since the replay began.
+func (w *worker) takeHoldOverflow() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	overflowed := w.holdOverflowed
+	w.holdOverflowed = false
+	return overflowed
 }
 
 // run consumes the queue, and fires the periodic callback, until stopped.
@@ -285,8 +438,15 @@ func (w *worker) run() {
 				carry <- *following
 			}
 			ok := true
-			if next.batch != nil {
-				ok = w.deliverBatch(next.batch)
+			switch {
+			case next.batch == nil:
+			case w.halted != nil && w.halted():
+				ok = false
+				w.reportUnrun(next)
+			default:
+				if ok = w.deliverBatch(next.batch); !ok && next.lost != nil {
+					next.lost()
+				}
 			}
 			if ok && next.complete != nil {
 				next.complete()
@@ -525,8 +685,8 @@ func (w *worker) abandon() (any bool) {
 		return false
 	}
 	w.abandoned = true
-	left := append(w.leftover, w.pending...)
-	w.leftover, w.pending = nil, nil
+	left := append(w.leftover, w.takeHoldLocked()...)
+	w.leftover = nil
 	for done := false; !done; {
 		select {
 		case d := <-w.queue:
@@ -567,6 +727,23 @@ func (w *worker) caughtUp() bool {
 	return w.submitted == w.processed
 }
 
+// reserve counts a batch not submitted yet, so caughtUp stays false until
+// settle: a replay queued from a goroutine of its own reserves before the
+// call that started it returns, and settles once it has queued all it
+// replays.
+func (w *worker) reserve() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.submitted++
+}
+
+// settle ends what reserve counted.
+func (w *worker) settle() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.processed++
+}
+
 // idle also excludes a held or incomplete replay. An empty queue alone is
 // insufficient: all discarded batches count as processed and may owe a replay.
 func (w *worker) idle() bool {
@@ -601,6 +778,22 @@ func (w *worker) owe() {
 	w.oweLocked()
 }
 
+// dropLocked accounts for a delivery that will never run. A delivery its
+// sender sends again itself (it has lost set: a LOCAL_SID notice, which the
+// rib's replay would not repeat anyway) is neither counted as a dropped
+// event nor owes a snapshot: it is retried before each batch, and counting
+// each refusal would add one drop per batch while the hold stays full. It
+// reports whether the drop was counted. The caller holds w.mu.
+func (w *worker) dropLocked(d delivery) bool {
+	w.processed++ // it will never be delivered; do not wait for it
+	if d.lost != nil {
+		return false
+	}
+	w.dropped++
+	w.oweLocked()
+	return true
+}
+
 func (w *worker) oweLocked() {
 	w.owesSnapshot = true
 	w.snapshotEpoch++
@@ -612,6 +805,7 @@ func (w *worker) beginSnapshot() uint64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.holding = true
+	w.holdOverflowed = false
 	w.snapshotEpoch++
 	return w.snapshotEpoch
 }
@@ -631,17 +825,17 @@ func (w *worker) endSnapshot() {
 	//
 	// The rounds are bounded because arrivals do not stop. A plugin slower
 	// than its traffic would keep the hold populated forever, and the hold
-	// is released by whoever took the snapshot -- on a register, that is
-	// the RPC, which would never return.
+	// is released by whoever took the snapshot -- a replay goroutine that
+	// would never end, and the plugin, whose replay it reserves, would
+	// never be idle for WaitIdle or WaitRestored.
 	for round := 0; round < maxDrainRounds; round++ {
 		w.mu.Lock()
-		if len(w.pending) == 0 {
+		held := w.takeHoldLocked()
+		if len(held) == 0 {
 			w.holding = false
 			w.mu.Unlock()
 			return
 		}
-		held := w.pending
-		w.pending = nil
 		w.mu.Unlock()
 
 		for _, next := range held {
@@ -665,7 +859,7 @@ func (w *worker) endSnapshot() {
 	// same snapshot.
 	w.mu.Lock()
 	var lost, unrun []delivery
-	for _, next := range w.pending {
+	for _, next := range w.takeHoldLocked() {
 		select {
 		case w.queue <- next:
 			if w.abandoned {
@@ -673,16 +867,19 @@ func (w *worker) endSnapshot() {
 				unrun = append(unrun, next)
 			}
 		default:
-			w.dropped++
-			w.processed++
-			w.oweLocked()
+			w.dropLocked(next)
+			if next.live {
+				w.holdOverflowed = true
+			}
 			lost = append(lost, next)
 		}
 	}
-	w.pending = nil
 	w.holding = false
 	w.mu.Unlock()
 	for _, next := range lost {
+		if next.lost != nil {
+			next.lost()
+		}
 		w.reportDrop(next)
 	}
 	for _, next := range unrun {
@@ -693,6 +890,9 @@ func (w *worker) endSnapshot() {
 // reportUnrun reports a delivery the stopped worker accepted and will
 // never run: a live route as a drop, anything else as unhandled.
 func (w *worker) reportUnrun(d delivery) {
+	if d.lost != nil {
+		d.lost()
+	}
 	if d.live && d.batch != nil {
 		w.reportDrop(d)
 		return
@@ -752,6 +952,14 @@ func (w *worker) enqueueBlocking(next delivery) bool {
 		w.mu.Unlock()
 		return false
 	}
+}
+
+// submitNotice queues a batch the rib's replay does not repeat, without
+// blocking: handed runs once the plugin was given it, lost once it will
+// not be. It reports whether the batch was accepted; when it was not,
+// neither runs.
+func (w *worker) submitNotice(batch *v1.PluginEventBatch, handed, lost func()) bool {
+	return w.submitDelivery(delivery{batch: batch, complete: handed, lost: lost})
 }
 
 func (w *worker) submitCompletion(batch *v1.PluginEventBatch, complete func()) bool {

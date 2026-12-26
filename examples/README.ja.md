@@ -74,6 +74,7 @@ sudo ./teardown.sh # クリーンアップ
 | `end-dt2m-multihomed/` | End.DT2M | multi-homed L2VPN（DF election + split-horizon） |
 | `bum-ecmp-underlay/` | H.Encaps.L2 | ECMP の underlay での BUM 複製（tc、xdp） |
 | `evpn-bum-scale/` | End.DT2 / End.DT2M + EVPN | 1 つの EVPN の bridge domain に PE 9 台（tc、xdp） |
+| `evpn-bum-scale-33/` | End.DT2 / End.DT2M + EVPN | 1 つの EVPN の bridge domain に PE 33 台で flood slot 32 個すべてを使用（tc、xdp） |
 | `end-dx2v/` | End.DX2V | VLAN単位のL2クロスコネクト |
 | `end-un/` | uN | NEXT-C-SID の shift 転送 (RFC 9800、F3216) |
 | `end-ua/` | uA | NEXT-C-SID の shift + adjacency 転送 (RFC 9800、F3216) |
@@ -83,6 +84,14 @@ sudo ./teardown.sh # クリーンアップ
 | `end-replace/` | End(REP) | REPLACE-CSID の container walk (RFC 9800、32bit C-SID) |
 | `end-t-replace/` | End.T(REP) | REPLACE-CSID の walk を VRF table で解決 (main table blackhole で構造証明) |
 | `end-lbs/` | End.LBS | locator block swap で C-SID 列を別 block へ載せ替え (RFC 9800 Sec.7) |
+
+### Service Programming
+| ディレクトリ | 機能 | 説明 |
+|---|---|---|
+| `end-as/` | End.AS | SR-unaware サービス向けの static proxy |
+| `end-ad/` | End.AD | 往路パケットから外側 SRv6 ヘッダを学習する dynamic proxy |
+| `end-am/` | End.AM | SRH を保ったまま宛先を最終 segment に書き換える masquerading proxy |
+| `end-an/` | End.AN | NF catalog の metadata を持つ SR-aware ネイティブサービスの endpoint |
 
 ### Headend Functions
 | ディレクトリ | 機能 | 説明 |
@@ -113,5 +122,6 @@ sudo ./teardown.sh # クリーンアップ
 | ディレクトリ | 機能 | 説明 |
 |---|---|---|
 | [`custom-cdplane-behavior/`](custom-cdplane-behavior/README.ja.md) | Cplane + Dplane | JSON設定による送信元prefixの許可、BGPによるSID広告とVRFへのデカプセル化、Native／WASMの動的交換 |
+| [`custom-bgp-opaque/`](custom-bgp-opaque/README.ja.md) | Cplane + Dplane | 独自の MP-BGP opaque family `(AFI=1, SAFI=220)` による双方向の交渉と、argument 付き SID の XDP 検証 |
 
 plugin による拡張は SDK で行います。サンプル (ビルド確認 + E2E デモ) は [`../sdk/examples/`](../sdk/examples/) 参照、plugin の書き方は [Plugin SDK ドキュメント](../docs/design/ja/plugin-sdk.md) 参照。
