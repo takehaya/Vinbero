@@ -59,7 +59,7 @@ The entry's mode decides the outer header.
 | Part of the outer header | Decided by |
 |---|---|
 | Source address | The entry's `src_addr` (H.Encaps, H.Encaps.Red); the packet's own source (H.Insert, H.Insert.Red); the session's source (F-TEID headend modes) |
-| Destination and segment list | The entry's `segments`; H.Insert and H.Insert.Red put a new SRH in front of the existing one; a color prepends the `sr_policy_map` transport list |
+| Destination and segment list | The entry's `segments`; H.Insert and H.Insert.Red insert a new SRH directly after the IPv6 header; a color prepends the `sr_policy_map` transport list |
 | Next hop | The main-table FIB lookup of the outer destination (the table below) |
 
 The next hop of the outer IPv6 header is looked up in the main table as follows ([vrf.md](vrf.md#outer-route-of-an-encap), [vrf.md](vrf.md#ip-rule-and-the-cost-of-fib-lookups)).
@@ -225,7 +225,7 @@ These are the main tables that decide where packets go. owner says whether the k
 | sid_function_map | IPv6 SID prefix (LPM) | behavior + aux_index | global | eBPF | SidFunctionService / BGP exporter (service SIDs) / control-plane plugins |
 | sid_aux_map | aux_index | behavior parameters (vrf_ifindex / bd / GTP args and others) | global | eBPF | SidFunctionService / PluginAuxService / BGP exporter / control-plane plugins |
 | headend_v4/v6_map | {vrf_id, IP prefix} (LPM, exact match on vrf_id) | H.Encaps entry / gate / policy_id / group_id | VRF | eBPF | Headend*Service / BGP applier / control-plane plugins |
-| ecmp_group_map / ecmp_path_map | group_id / {group_id, path_index} | weighted path set (headend_entry) | global | eBPF | BGP applier / control-plane plugins (ECMP groups) |
+| ecmp_group_map / ecmp_path_map | group_id / {group_id, path_index} | weighted path set (headend_entry) | global | eBPF | BGP applier (ECMP groups) |
 | ecmp_live_map | group_id | liveness bitmap | global | eBPF | prober |
 | sr_policy_map | policy_id | transport SID list | global | eBPF | SrPolicyService / BGP applier |
 | ingress_vrf_map | {ifindex, vlan} | vrf_id | VRF (vrf_id) | eBPF | VrfService / config (`vrf.Manager`) |

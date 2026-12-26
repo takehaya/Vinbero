@@ -59,7 +59,7 @@ entry の mode が外側ヘッダを次のように決めます。
 | 外側ヘッダ | 決め方 |
 |---|---|
 | 送信元アドレス | entry の `src_addr` (H.Encaps、H.Encaps.Red)、パケット自身の送信元 (H.Insert、H.Insert.Red)、session の送信元 (F-TEID の headend mode) |
-| 宛先と segment list | entry の `segments`。H.Insert と H.Insert.Red は既存の SRH の前に新しい SRH を挿入し、color が付いていれば `sr_policy_map` の transport list を前置 |
+| 宛先と segment list | entry の `segments`。H.Insert と H.Insert.Red は IPv6 ヘッダの直後に新しい SRH を挿入します。color が付いていれば `sr_policy_map` の transport list を前置 |
 | next hop | 外側宛先を main table に対して引く FIB lookup (下の表) |
 
 外側の IPv6 ヘッダの next hop は、パケットの VRF と kernel の対応に応じて次のように main table を引きます ([vrf.md](vrf.md#encap-の外側の経路)、[vrf.md](vrf.md#ip-rule-と-fib-lookup-のコスト))。
@@ -225,7 +225,7 @@ vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifinde
 | sid_function_map | IPv6 SID prefix (LPM) | behavior + aux_index | global | eBPF | SidFunctionService / BGP exporter (service SID) / control-plane plugin |
 | sid_aux_map | aux_index | behavior パラメータ (vrf_ifindex / bd / GTP args ほか) | global | eBPF | SidFunctionService / PluginAuxService / BGP exporter / control-plane plugin |
 | headend_v4/v6_map | {vrf_id, IP prefix} (LPM、vrf_id は完全一致) | H.Encaps エントリ / gate / policy_id / group_id | VRF | eBPF | Headend*Service / BGP applier / control-plane plugin |
-| ecmp_group_map / ecmp_path_map | group_id / {group_id, path_index} | weight 付き path 集合 (headend_entry) | global | eBPF | BGP applier / control-plane plugin (ECMP group) |
+| ecmp_group_map / ecmp_path_map | group_id / {group_id, path_index} | weight 付き path 集合 (headend_entry) | global | eBPF | BGP applier (ECMP group) |
 | ecmp_live_map | group_id | liveness bitmap | global | eBPF | prober |
 | sr_policy_map | policy_id | transport SID list | global | eBPF | SrPolicyService / BGP applier |
 | ingress_vrf_map | {ifindex, vlan} | vrf_id | VRF (vrf_id) | eBPF | VrfService / config (`vrf.Manager`) |
