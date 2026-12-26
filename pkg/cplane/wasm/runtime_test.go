@@ -11,8 +11,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // The fixtures are checked-in WebAssembly built from the .wat sources
@@ -595,5 +597,77 @@ func TestGrantsHostFunction(t *testing.T) {
 	res, err := empty.mod.ExportedFunction("read_grants").Call(ctx, 2048, 64)
 	if err != nil || int32(res[0]) != 0 {
 		t.Fatalf("no grants: %v %v", res, err)
+	}
+}
+
+// A guest that refuses its configuration is refused with the reason it
+// logged, even when the log's rate limit kept that line out of the log.
+func TestRefusedConfigureCarriesTheGuestsReason(t *testing.T) {
+	_, err := instantiate(t, "refuseconfig", Config{ConfigBlob: []byte(`{"colr":1}`)})
+	if err == nil {
+		t.Fatal("a refused configuration was accepted")
+	}
+	if !errors.Is(err, ErrAdmission) {
+		t.Fatalf("error = %v, want ErrAdmission", err)
+	}
+	if !strings.Contains(err.Error(), `unknown key "colr"`) {
+		t.Fatalf("error = %q, want the guest's reason", err)
+	}
+}
+
+// A free that fails leaves the delivery a success, is logged as a warning,
+// and fails the instance: the next call is refused with an error that names
+// the free.
+func TestFailedFreeIsAWarningAndNamedByTheNextCall(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	inst := mustInstantiate(t, "freetrap", Config{Logger: zap.New(core)})
+	if _, err := inst.HandleEvents(context.Background(), []byte{1, 2, 3}); err != nil {
+		t.Fatalf("handle events: %v", err)
+	}
+	if logs.FilterMessage("plugin free failed").Len() != 1 {
+		t.Fatalf("warnings = %v, want one for the failed free", logs.All())
+	}
+	_, err := inst.HandleEvents(context.Background(), []byte{1, 2, 3})
+	if !errors.Is(err, ErrFailed) || !strings.Contains(err.Error(), ExportFree+": ") {
+		t.Fatalf("next call error = %v, want ErrFailed naming %s", err, ExportFree)
+	}
+	if logs.FilterMessage("plugin free failed").Len() != 1 {
+		t.Fatalf("warnings = %v, want only the first failed free", logs.All())
+	}
+}
+
+// A call that runs out of time closes the module; the free of its input
+// buffer that follows is not reported as a failed free, since the call's
+// own error already names the cause.
+func TestTimedOutCallLogsNoFailedFree(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	inst := mustInstantiate(t, "spin", Config{Logger: zap.New(core), Limits: Limits{CallTimeout: 50 * time.Millisecond}})
+	if _, err := inst.HandleEvents(context.Background(), []byte("x")); !errors.Is(err, ErrCallTimeout) {
+		t.Fatalf("error = %v, want ErrCallTimeout", err)
+	}
+	if n := logs.FilterMessage("plugin free failed").Len(); n != 0 {
+		t.Fatalf("%d failed-free warnings for a call that timed out", n)
+	}
+}
+
+// The reason a refused configuration carries is valid UTF-8 of at most
+// MaxQuotedBytes, whatever bytes the guest wrote.
+func TestConfigureReasonIsBoundedValidUTF8(t *testing.T) {
+	for name, in := range map[string]struct {
+		s   string
+		cut bool
+	}{
+		"short":                {"unknown key", false},
+		"rune split at cut":    {strings.Repeat("a", MaxQuotedBytes-1) + "é", true},
+		"multibyte everywhere": {strings.Repeat("設定", 200)[:MaxQuotedBytes], true},
+		"invalid bytes grow":   {strings.Repeat("\xffa", MaxQuotedBytes/2), true},
+	} {
+		got := cutReason(in.s, in.cut)
+		if len(got) > MaxQuotedBytes || !utf8.ValidString(got) {
+			t.Errorf("%s: %d bytes, valid=%t", name, len(got), utf8.ValidString(got))
+		}
+		if in.cut != strings.HasSuffix(got, "...") {
+			t.Errorf("%s: %q does not say whether it was cut", name, got)
+		}
 	}
 }

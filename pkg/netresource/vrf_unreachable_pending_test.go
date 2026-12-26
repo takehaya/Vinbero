@@ -101,6 +101,66 @@ func TestReconcileFailureKeepsTheRoutesItAdded(t *testing.T) {
 	wantUnreachable(t, 100, 0)
 }
 
+// A start marks what its VRF pass may add as pending before the pass, in one
+// save for every VRF. When the pass fails at its first VRF, the entries of
+// the two later VRFs are settled too: the pass added nothing for them, and
+// the next start marks them again if it needs to.
+func TestReconcileFailureSettlesPendingOfLaterVrfs(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	tables := []uint32{100, 200, 300}
+	names := []string{"vrf-a", "vrf-b", "vrf-c"}
+	for i, name := range names {
+		createVrfOrSkip(t, m, name, tables[i], false)
+	}
+	// As a record of an older version, or a create that ended before its
+	// record was saved: no record owns the routes, and the tables have none.
+	m.mu.Lock()
+	for i := range m.state.VRFs {
+		m.state.VRFs[i].UnreachableDefaultAdded = nil
+	}
+	m.mu.Unlock()
+	for _, table := range tables {
+		for _, family := range []string{familyIPv4, familyIPv6} {
+			if err := netlink.RouteDel(unreachableDefault(table, family)); err != nil {
+				t.Fatalf("delete the %s unreachable default of table %d: %v", family, table, err)
+			}
+		}
+	}
+	if err := m.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The first VRF's device is another kind of link now, so the pass fails
+	// at it and never reaches the other two.
+	first, err := netlink.LinkByName(names[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkDel(first); err != nil {
+		t.Fatal(err)
+	}
+	addTestDummy(t, names[0])
+
+	m2, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m2.Reconcile(); err == nil {
+		t.Fatal("Reconcile with the first VRF's device replaced: want an error")
+	}
+	s, err := loadState(m.statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.UnreachablePending) != 0 {
+		t.Errorf("the failed start left pending entries %+v, want none", s.UnreachablePending)
+	}
+	for _, table := range tables[1:] {
+		wantUnreachable(t, table, 0)
+	}
+}
+
 // restartManager starts again from m's state file.
 func restartManager(t *testing.T, m *ResourceManager) *ResourceManager {
 	t.Helper()

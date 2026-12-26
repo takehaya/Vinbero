@@ -14,8 +14,11 @@ option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 // (SAFI 73, origin bgp) are read-only: they appear in SrPolicyList but
 // SrPolicyUpdate / SrPolicyDelete reject them. A local SR Policy is also
 // advertised into BGP (SAFI 73) when its `advertise` flag is set, so a remote
-// headend can learn it; the explicit `vbctl bgp advertise-sr-policy` path
+// headend can learn it; the explicit `vinbero bgp advertise-sr-policy` path
 // remains for advertising arbitrary policies independent of the local table.
+// `bgp.global.sr_policy_max_policies` caps how many local SR Policies this
+// service holds (0 = unlimited; new policies past the cap are reported in
+// OperationError).
 //
 // The whole service requires the in-process BGP speaker (--bgp-enabled);
 // without it the RPCs fail with FailedPrecondition.

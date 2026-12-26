@@ -88,6 +88,26 @@ func TestKeepL3mdevRuleCachesDumpsAndInvalidatesOnRuleChange(t *testing.T) {
 	}
 }
 
+// A create that asks for the l3mdev rule on a host without IPv6 keeps the
+// rule for IPv4 only: the IPv6 rule dump fails there, and one family the
+// host does not have must not fail the create or the start.
+func TestEnsureL3mdevRuleSkipsAFamilyTheHostLacks(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	m.ruleCache = &l3mdevRuleCache{byFamily: map[int][]fibRule{}, listFn: func(family int) ([]fibRule, error) {
+		if family == unix.AF_INET6 {
+			return nil, unix.EAFNOSUPPORT
+		}
+		return listRules(family)
+	}}
+	if err := m.ensureL3mdevRule("a VRF with enable_l3mdev_rule"); err != nil {
+		t.Fatalf("ensureL3mdevRule on a host without IPv6: %v", err)
+	}
+	if !hasL3mdevRule(t, unix.AF_INET) {
+		t.Error("the IPv4 l3mdev rule was not added")
+	}
+}
+
 func delL3mdevRuleForTest(family int) error {
 	rules, err := netlink.RuleList(family)
 	if err != nil {

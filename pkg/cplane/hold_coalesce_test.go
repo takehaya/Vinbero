@@ -112,40 +112,101 @@ func TestReplayAfterAnOverflowedHoldWaits(t *testing.T) {
 			}
 		})
 	}
+	// The next replay clears the wait once it has read the rib: it reads
+	// only after the wait has been looked at.
+	release := src.holdSnapshotsAfterNext(t)
+	began := time.Now()
 	m.snapshot(p)
 	m.mu.Lock()
-	wait := time.Until(p.snapshotRetryAt)
+	retryAt, backoff := p.snapshotRetryAt, p.snapshotBackoff
 	m.mu.Unlock()
-	if wait <= 0 {
-		t.Fatal("the replay after an overflowed hold may start at once")
+	release()
+	if backoff < snapshotRetryMin || retryAt.Before(began.Add(backoff)) {
+		t.Fatalf("the replay after an overflowed hold may start at once: backoff %v, retry %v after the replay began",
+			backoff, retryAt.Sub(began))
 	}
 }
 
 // Under an input policy a path's events replaced in the hold are not an
-// input loss: the replay publishes and the input is ready, with no fault.
+// input loss: the input takes no fault while the replay runs, no replay
+// follows to recover it, and the replay publishes. With two contexts the
+// replaced events took the path out of the context of a group that names
+// it and the newest puts it back: their condemnations go with them, or the
+// group would be removed for events the plugin is never handed.
 func TestHeldEventsReplacedByTheirPathAreNotAnInputLoss(t *testing.T) {
-	m, src, _ := customInputManager(t, BackendNative, customInputPolicy(16, 0))
-	src.mu.Lock()
-	src.rib = resyncRoutes(t, 1)
-	src.mu.Unlock()
-	const name = "custom-behavior"
-	m.mu.Lock()
-	p := m.plugins[name]
-	m.mu.Unlock()
-	var once sync.Once
-	p.worker.beforeBlockingSend = func() {
-		once.Do(func() {
-			for v := 0; v <= 2*deliveryQueueDepth; v++ {
-				ev := customInputRoute(t, "10.4.0.0/24", fmt.Sprintf("fd00:2::%x", v+1), "65000:1", false)
-				m.routeTo(name, ev)
+	for _, tc := range []struct {
+		name string
+		// rt is the route target of the version-th event of the path.
+		rt func(version int) string
+	}{
+		{name: "one context", rt: func(int) string { return "65000:1" }},
+		{name: "two contexts", rt: func(v int) string {
+			if v%2 == 1 {
+				return "65000:2"
+			}
+			return "65000:1"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := customInputPolicy(16, 0)
+			policy.Contexts = append(policy.Contexts, &v1.CplaneInputContext{Name: "other",
+				Grants: []*v1.CplaneInputGrant{{Families: []string{"vpnv4"}, RouteTargets: []string{"65000:2"}}}})
+			m, src, ops, p := sourcesManager(t, policy)
+			const name, prefix = "custom-behavior", "10.4.0.0/24"
+			shown := customInputRoute(t, prefix, "fd00:2::1", "65000:1", false)
+			src.setRib(shown)
+			src.emit(name, shown)
+			waitDelivered(t, m, name)
+			if err := putGroups(p.ops, vpnGroup("g", "vpn", "10.1.8.0/24", sourceOf(t, shown))); err != nil {
+				t.Fatal(err)
+			}
+			if !installed(ops, "10.1.8.0/24") {
+				t.Fatalf("the group naming the path was not installed: %v", sortedV4(ops))
+			}
+			tracker := p.input.tracker()
+			condemnations := func() int {
+				tracker.mu.Lock()
+				defer tracker.mu.Unlock()
+				n := len(tracker.condemned)
+				for _, kept := range tracker.takenOut {
+					n += len(kept)
+				}
+				return n
+			}
+			var (
+				once                 sync.Once
+				fault                string
+				condemnedBefore, add int
+			)
+			p.worker.beforeBlockingSend = func() {
+				once.Do(func() {
+					condemnedBefore = condemnations()
+					// The last version is in context "vpn" again.
+					for v := 0; v <= 2*deliveryQueueDepth; v++ {
+						ev := customInputRoute(t, prefix, fmt.Sprintf("fd00:2::%x", v+2), tc.rt(v), false)
+						m.routeTo(name, ev)
+					}
+					_, fault, _ = p.ops.InputState()
+					add = condemnations() - condemnedBefore
+				})
+			}
+			replays := src.snapshotCount()
+			m.snapshot(p)
+			waitDelivered(t, m, name)
+			if fault != "" {
+				t.Fatalf("the input took the fault %q while the hold replaced the path's events", fault)
+			}
+			if add != 0 {
+				t.Fatalf("the replaced events left %d condemnations behind", add)
+			}
+			if n := src.snapshotCount() - replays; n != 1 {
+				t.Fatalf("%d replays ran, want only the one the replaced events were held in", n)
+			}
+			st, _ := m.StatsFor(name)
+			if !st.InputReady || st.InputFault != "" || st.DroppedEvents != 0 {
+				t.Fatalf("after the replay: ready %v, fault %q, dropped %d", st.InputReady, st.InputFault, st.DroppedEvents)
 			}
 		})
-	}
-	m.snapshot(p)
-	waitDelivered(t, m, name)
-	st, _ := m.StatsFor(name)
-	if !st.InputReady || st.InputFault != "" || st.DroppedEvents != 0 {
-		t.Fatalf("after the replay: ready %v, fault %q, dropped %d", st.InputReady, st.InputFault, st.DroppedEvents)
 	}
 }
 

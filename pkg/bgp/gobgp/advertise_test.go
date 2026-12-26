@@ -369,9 +369,10 @@ func TestVinberosOwnProducersDoNotOverwriteEachOther(t *testing.T) {
 	}
 
 	// And the operator's withdraw leaves it alone rather than deleting a
-	// route the exporter still wants.
-	if err := operator.Withdraw(context.Background(), key); err != nil {
-		t.Fatalf("operator Withdraw: %v", err)
+	// route the exporter still wants, and says so: the operator asked for
+	// a route to go and it stays advertised.
+	if err := operator.Withdraw(context.Background(), key); !errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
+		t.Fatalf("operator Withdraw of the exporter's route = %v, want ErrAdvertisedByAnotherProducer", err)
 	}
 	s.advMu.Lock()
 	_, kept := s.advertised[key]

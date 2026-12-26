@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
+	"github.com/takehaya/vinbero/sdk/go/cplane/wire"
 )
 
 const senderConfig = `{"schema_version":1,"routing":{"locator":"main","prefix":"10.7.0.1/24","vrf":"blue","slot":32,"next_hop":"2001:db8::1","decap_vrf":"blue"},"endpoint":{"allowed_underlay_prefix":"2001:db8:ff::1234/64"}}`
@@ -120,5 +121,36 @@ func TestSenderConfigurationFromGrants(t *testing.T) {
 		if _, err := decodeConfig([]byte(data), grants); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+// Under an input policy the host passes the input envelope, not the JSON
+// configuration; New says that the policy is the problem rather than that
+// the bytes are not JSON.
+func TestInputPolicyRefusedByName(t *testing.T) {
+	var enc wire.Encoder
+	enc.Uint(1, 1)
+	enc.Bytes(2, []byte(senderConfig))
+	host := &countingHost{}
+	_, err := New(enc, cplane.Grants{Behaviors: []uint32{0x8001}}, &cplane.Client{Host: host}, nil)
+	if err == nil || !strings.Contains(err.Error(), "input policies") || host.calls != 0 {
+		t.Fatalf("input envelope: calls=%d, error=%v; want a refusal that names input policies", host.calls, err)
+	}
+}
+
+func TestHeadendSurvivesUnusedMetadata(t *testing.T) {
+	data := strings.Replace(senderConfig, `"slot":32`, `"slot":32,"large_communities":["65000:1:1","65000:1:1"]`, 1)
+	g := cplane.Grants{Capabilities: []string{"headend", "local_sid"}, Behaviors: []uint32{0x8001}}
+	var warnings []string
+	log := func(level cplane.LogLevel, msg string) {
+		if level == cplane.LogWarn {
+			warnings = append(warnings, msg)
+		}
+	}
+	if _, err := New([]byte(data), g, &cplane.Client{Host: &countingHost{}}, log); err != nil {
+		t.Fatal(err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "large_communities") {
+		t.Fatalf("warnings %v", warnings)
 	}
 }

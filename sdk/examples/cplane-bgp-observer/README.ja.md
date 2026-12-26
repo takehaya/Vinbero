@@ -47,6 +47,7 @@ native の実装の version を厳密に指定するには `--native-version 1` 
 family は同じものにし、書き込みの capability は省きます。
 どちらの adapter も BGP の完全な入力を必要とし、opaque な設定の payload を無視します。
 不正な BGP path は、元の sequence number を持つ quarantine の event 結果になります。
+key だけで path を示す withdraw は、NLRI 無しで log に出ます。input policy があるときの withdraw はどれもそうです。
 
 native の実行は静的にリンクされ、WASM の memory の隔離も強制中断も無しに daemon の中で動きます。
 実装を更新するときは daemon を再ビルドし、保存された登録の native の identity が合わなくなったときは、その登録を明示的に更新します。

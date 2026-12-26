@@ -42,6 +42,7 @@ Use `--native-version 1` to require an exact native implementation version.
 Keep the same families and omit write capabilities.
 Both adapters require full BGP input and ignore the opaque configuration payload.
 Malformed BGP paths produce quarantined event results with the original sequence number.
+A withdrawal that names its path by key alone, as every withdrawal does under an input policy, is logged without its NLRI.
 
 Native execution is statically linked and runs inside the daemon without WASM memory isolation or forced interruption.
 Rebuild the daemon when updating the implementation and explicitly update persisted registrations if their native identity no longer matches.

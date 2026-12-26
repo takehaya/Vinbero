@@ -63,6 +63,9 @@ type Config struct {
 	// Otherwise an empty HeadendPrefixes accepts every IPv4 prefix.
 	ReceiveNone bool
 	AuxRaw      []byte
+	// A disabled advertisement still needs an empty declaration to
+	// withdraw the previous instance's routes.
+	advertiseWarning string
 	// HeadendGroups declares the headends under an input policy one group
 	// per prefix (Client.ApplyGroups) rather than as one composition, so a
 	// route change costs the prefixes it touches.
@@ -78,7 +81,7 @@ type SubSubTLVSpec struct {
 
 func (c Config) allocates() bool { return c.Locator != "" && c.Slot != 0 }
 func (c Config) advertises() bool {
-	return c.allocates() && c.Prefix != "" && c.VRF != "" && c.NextHop != ""
+	return c.advertiseWarning == "" && c.allocates() && c.Prefix != "" && c.VRF != "" && c.NextHop != ""
 }
 
 // Routing is the JSON "routing" object. Every key is optional: an absent key
@@ -238,7 +241,21 @@ func (r Routing) resolveAdvertiseFields(g cplane.Grants, c *Config) error {
 		return fmt.Errorf("routing.next_hop: expected a usable IPv6 address (got %q)", *r.NextHop)
 	}
 	c.NextHop = nextHop.String()
-	return r.resolveAdvertiseMetadata(g, c)
+	if len(g.Capabilities) > 0 && (!slices.Contains(g.Capabilities, cplane.CapabilityAdvertise) ||
+		!slices.Contains(g.Capabilities, cplane.CapabilityLocalSID)) {
+		c.advertiseWarning = "advertisements disabled: registration needs both local_sid and advertise"
+		if keys := r.advertiseOnlyKeys(); len(keys) > 0 {
+			c.advertiseWarning += "; ignoring " + strings.Join(keys, " and ")
+		}
+		return nil
+	}
+	if err := r.resolveAdvertiseMetadata(g, c); err != nil {
+		if c.ReceiveNone || (len(g.Capabilities) > 0 && !slices.Contains(g.Capabilities, cplane.CapabilityHeadend)) {
+			return err
+		}
+		c.advertiseWarning = "advertisements disabled: " + err.Error()
+	}
+	return nil
 }
 
 func (r Routing) resolveAdvertiseMetadata(g cplane.Grants, c *Config) error {
@@ -268,6 +285,9 @@ func (r Routing) resolveAdvertiseMetadata(g cplane.Grants, c *Config) error {
 			}
 			c.LargeCommunities = append(c.LargeCommunities, lc)
 		}
+	}
+	if err := cplane.CheckAdvertisedMetadata(c.PrefixSIDSubSubTLVs, c.LargeCommunities); err != nil {
+		return fmt.Errorf("routing: the host would refuse every advertisement: %w", err)
 	}
 	return nil
 }
@@ -305,6 +325,11 @@ func (r Routing) resolveReceiveMetadataFilters(c *Config) error {
 //     VRF. It does not default to a granted VRF: the grant also serves
 //     advertisements and decapsulation, which say nothing about where the
 //     received routes' packets enter.
+//   - prefix_sid_sub_sub_tlvs and large_communities go with the
+//     advertisement and are held to the host's limits on it
+//     (cplane.CheckAdvertisedMetadata). Without both local_sid and
+//     advertise grants the controller warns about unused metadata.
+//     Invalid metadata disables only advertisements when a headend can run.
 //
 // A value the configuration gives must lie within the grant on its axis
 // whenever the registration grants anything there. The check is advisory:
@@ -333,6 +358,11 @@ func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 	}
 	c.HeadendGroups = r.HeadendGroups != nil && *r.HeadendGroups
 	advertises := r.Prefix != nil || r.VRF != nil || r.NextHop != nil
+	if !advertises {
+		if keys := r.advertiseOnlyKeys(); len(keys) > 0 {
+			c.advertiseWarning = "ignoring " + strings.Join(keys, " and ") + " because no advertisement is configured"
+		}
+	}
 	if !advertises && r.Locator == nil && r.Slot == nil && r.DecapVRF == nil && r.ArgumentLen == nil {
 		return c, nil
 	}
@@ -352,6 +382,19 @@ func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 		return Config{}, err
 	}
 	return c, nil
+}
+
+// advertiseOnlyKeys names the metadata keys present, which only an
+// advertisement uses.
+func (r Routing) advertiseOnlyKeys() []string {
+	var keys []string
+	if r.PrefixSIDSubSubTLVs != nil {
+		keys = append(keys, "routing.prefix_sid_sub_sub_tlvs")
+	}
+	if r.LargeCommunities != nil {
+		keys = append(keys, "routing.large_communities")
+	}
+	return keys
 }
 
 // advertisableBehavior applies the host's rule for an advertised behavior:
