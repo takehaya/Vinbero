@@ -22,12 +22,14 @@ import (
 // (SetFdbLearnCaps), as the XDP learners write none. Managed entries are
 // protected by the lock; unowned static/remote checks are snapshots relative
 // to BPF learners. The observation identifies only the port. Use its
-// circuit VLAN in this BD when unambiguous, including on replay and moves.
+// circuit VLAN in this BD when unambiguous, including on replay and moves;
+// a local entry on the same port keeps its VLAN while {oif, VLAN} is still
+// one of the port's circuits in the BD.
 func (m *MapOperations) LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error) {
 	if bdID == 0 || len(mac) != 6 || mac[0]&1 != 0 || oif == 0 {
 		return false, errors.New("FDB learning requires a bridge domain, unicast MAC and output interface")
 	}
-	vlan := m.circuitVlan(bdID, oif)
+	vlans := m.portCircuitVlans(bdID, oif)
 	m.controlLifecycle.Lock()
 	defer m.controlLifecycle.Unlock()
 	key := buildFdbKey(bdID, mac)
@@ -49,7 +51,11 @@ func (m *MapOperations) LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, 
 		if flags == ebpf.UpdateNoExist && m.fdbLearnFull(bdID) {
 			return false, nil
 		}
-		value := FdbEntry{Oif: oif, BdId: bdID, PeerIndex: vlan, LastSeen: CurrentKtimeNs()}
+		keep := uint16(0)
+		if flags == ebpf.UpdateExist && current.IsRemote == 0 && current.Oif == oif {
+			keep = current.PeerIndex
+		}
+		value := FdbEntry{Oif: oif, BdId: bdID, PeerIndex: pickCircuitVlan(vlans, keep), LastSeen: CurrentKtimeNs()}
 		err = m.objs.FdbMap.Update(key, &value, flags)
 		if errors.Is(err, ebpf.ErrKeyExist) || errors.Is(err, ebpf.ErrKeyNotExist) {
 			continue

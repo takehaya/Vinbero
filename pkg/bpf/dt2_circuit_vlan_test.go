@@ -201,7 +201,10 @@ func TestFdbLocalEntriesTakeTheCircuitVlan(t *testing.T) {
 		t.Errorf("moved to another port: VLAN %d, want 201", got)
 	}
 	circuit(21, 202, 10)
-	if got := learn(8, 21); got != 0 {
+	if got := learn(8, 21); got != 201 {
+		t.Errorf("port gained a circuit: VLAN %d, want the entry's 201", got)
+	}
+	if got := learn(9, 21); got != 0 {
 		t.Errorf("ambiguous circuit: VLAN %d, want 0", got)
 	}
 	must(t, "DeleteHeadendL2", h.mapOps.DeleteHeadendL2(22, 302))
@@ -229,6 +232,52 @@ func TestXDPLearnerWritesTheCircuitVlan(t *testing.T) {
 		if oif, got := fdbVlan(t, h, 10, host); oif != 1 || got != vlan {
 			t.Fatalf("after a frame on {1, %d}: oif %d VLAN %d", vlan, oif, got)
 		}
+	}
+}
+
+// The bridge watcher's learn of a host the XDP learner placed behind one of
+// several circuits of its port keeps that circuit's VLAN while it is still
+// a circuit of the port in the BD; a learn on another port does not carry
+// it over.
+func TestLearnFdbKeepsTheVlanTheXDPLearnerSaw(t *testing.T) {
+	h := newXDPTestHelper(t)
+	src, _ := ParseIPv6("fd00:1:1::1")
+	segs, n, _ := ParseSegments([]string{"fd00:2::1"})
+	host := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	for _, c := range []struct {
+		port uint32
+		vlan uint16
+	}{{1, 200}, {1, 300}, {2, 200}, {2, 300}} {
+		h.createHeadendL2Entry(c.port, c.vlan, src, segs, n, 10)
+	}
+	frame := innerFrame(t, net.HardwareAddr{2, 0, 0, 0, 0, 9}, true, 200)
+	if _, _, err := runXDPProg(h.objs.VinberoMain, frame, xdpMdCtx{IngressIfindex: 1}); err != nil {
+		t.Fatal(err)
+	}
+	learn := func(oif uint32) uint16 {
+		t.Helper()
+		if ok, err := h.mapOps.LearnFdb(10, host, oif, false); err != nil || !ok {
+			t.Fatalf("LearnFdb(%d): %v %v", oif, ok, err)
+		}
+		got, vlan := fdbVlan(t, h, 10, host)
+		if got != oif {
+			t.Fatalf("LearnFdb(%d): oif %d", oif, got)
+		}
+		return vlan
+	}
+	if got := learn(1); got != 200 {
+		t.Errorf("bridge learn after the XDP learn: VLAN %d, want 200", got)
+	}
+	if got := learn(2); got != 0 {
+		t.Errorf("moved to another port with several circuits: VLAN %d, want 0", got)
+	}
+	if got := learn(1); got != 0 {
+		t.Errorf("back on the first port: VLAN %d, want 0", got)
+	}
+	must(t, "put", h.objs.FdbMap.Put(buildFdbKey(10, host), &FdbEntry{Oif: 1, BdId: 10, PeerIndex: 200, LastSeen: 1}))
+	must(t, "DeleteHeadendL2", h.mapOps.DeleteHeadendL2(1, 200))
+	if got := learn(1); got != 300 {
+		t.Errorf("its circuit deleted: VLAN %d, want the remaining 300", got)
 	}
 }
 

@@ -221,6 +221,7 @@ A local entry also records the VLAN of the circuit its MAC is behind, in the two
 XDP learning writes the VLAN of the circuit the frame came in on, and writes it again when the host moves to another circuit of the same port; only a move to another port is reported, as the advertised MAC stays the same.
 The bridge watcher in tc mode, a MAC takeover and a static entry created with `FdbCreate` identify only the port and BD.
 If the port has exactly one circuit in that BD, they record its VLAN. Otherwise they record 0.
+When the watcher learns or replays a MAC whose local entry is already on that port, the entry keeps its VLAN while `{port, VLAN}` is still a circuit of the BD, so a bridge learn does not undo what XDP learning saw on a port with several circuits.
 This also applies when the watcher replays a bridge entry. If a host sends untagged on a port whose only circuit in the BD uses VLAN 200, a bridge entry for that host selects VLAN 200 too.
 Entries from earlier versions hold 0. XDP learning or bridge replay updates a dynamic entry. Write a static entry again to pick up a change in the port's circuits.
 
