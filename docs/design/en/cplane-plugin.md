@@ -1305,8 +1305,9 @@ accepted declaration has replaced the previous one, and the host advertises a wa
 it can go out, so the plugin need not declare again. A route without a binding is matched again
 when the binding changes, and a route whose SID the plugin does not hold when the plugin next
 applies a local SID declaration. If the plugin still lacks the SID, the host drops that route
-from the declaration. A local SID apply resolves again only the routes naming a SID that left or
-arrived, and a key BGP refused keeps its retry delay. A binding edit resolves the routes of the edited VRF. A locator registration or removal
+from the declaration. While the host keeps its index of the declared routes, a local SID apply
+resolves again only the routes naming a SID that left, arrived or changed its structure, and a key
+BGP refused keeps its retry delay. A binding edit resolves the routes of the edited VRF. A locator registration or removal
 refreshes the plugins with that grant. Releasing a lease wakes the workers waiting for that key.
 After a BGP error the worker retries the failed keys. It waits at least one second between
 attempts and doubles the delay up to a minute. While any route waits, the plugin
@@ -2268,9 +2269,12 @@ Refresh, for example from another plugin's `unregister`.
   the latest replacement for each key. The limits on open transactions, entries and bytes
   still apply. A timed takeover can also carry a refused set through replay until its deadline.
   At publication the staged local SID set applies first, so the routes resolve against the SIDs
-  the plugin last stated. ADVERTISE and COMPOSITION both state the routes, so only the later of
-  the two staged sets does: an earlier ADVERTISE is not applied, and an earlier composition writes
-  only its forwarding.
+  the plugin last stated. ADVERTISE and COMPOSITION both state the routes, so the later of the
+  two staged sets applies first, and once it is applied the earlier one finds the routes taken:
+  an earlier ADVERTISE is not applied, and an earlier composition writes only its forwarding. The
+  routes that leave are thus withdrawn before that composition removes the forwarding they lead
+  to. If the later set is refused, the earlier one states the routes, and the later one replaces
+  them when its retry applies it. A retry of held sets goes in the same order.
 - Changes and deletions of a local SID happen after the withdraw of the advertisements that refer to
   it succeeds. Ordinary commits, publication, retries and narrowing of authorization use the same
   processing. If the withdraw fails, the SID is kept. Whether to advertise after the change is

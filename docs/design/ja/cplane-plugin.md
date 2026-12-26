@@ -1264,8 +1264,9 @@ BGP か encoder が拒む、などです。公開前に staged になった宣�
 時点で host が広告するので、plugin は宣言し直す必要がありません。binding がない経路は
 binding が変わった時点で、SID を持っていない経路は plugin が次に local SID の宣言を適用
 した時点で照合し直します。その時点でも SID を持っていなければ、その経路を宣言から除きます。
-local SID の宣言を適用したときに照合し直すのは、なくなった SID か新しく割り当てた SID を指す
-経路だけで、BGP が拒否した key の待ち時間はそのまま続きます。
+宣言した経路の index を host が持っている間は、local SID の宣言を適用したときに照合し直すのは、
+なくなった SID、新しく割り当てた SID、structure が変わった SID を指す経路だけで、BGP が拒否した
+key の待ち時間はそのまま続きます。
 binding を編集すると、その VRF の経路を再導出します。locator を登録または削除すると、その
 locator の grant を持つ plugin の経路を再導出します。lease を解放すると、その key を待つ
 worker が起きます。BGP で失敗した key は、最初は 1 秒以上待ってから再試行します。失敗が
@@ -2186,9 +2187,12 @@ built-in に届きません。
   残します。open transaction の数、entry 数、byte 数の上限も適用します。期限付きで出力を
   引き継ぐ場合は、前の instance で保留した宣言も期限まで replay をまたいで保持できます。
   公開のときは保留した local SID の集合を最初に適用し、経路は plugin が最後に宣言した SID で
-  照合します。ADVERTISE と COMPOSITION はどちらも経路を宣言するので、経路を決めるのは、保留した
-  2 つのうち後に commit したほうだけです。先の ADVERTISE は適用せず、先の composition は
-  転送だけを書き込みます。
+  照合します。ADVERTISE と COMPOSITION はどちらも経路を宣言するので、保留した 2 つのうち後に
+  commit したほうを先に適用します。それを適用したあとは、先に commit したほうから見て経路は
+  決まっています。先の ADVERTISE は適用せず、先の composition は転送だけを書き込みます。
+  そのため、外れる経路は、その composition がその経路の行き先の転送を消す前に withdraw します。
+  後のほうが拒否されたときは先のほうが経路を宣言し、後のほうは再試行で適用されたときに
+  それを置き換えます。保留した宣言の再試行も同じ順で適用します。
 - local SID の変更・削除は、参照する広告の withdraw が成功してから行います。
   通常の commit、publication、retry、認可の縮小で同じ処理を使います。
   withdraw の失敗時は SID を維持します。変更後に広告するかどうかは plugin が
