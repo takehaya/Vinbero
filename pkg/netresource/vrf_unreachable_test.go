@@ -474,6 +474,44 @@ func TestReconcileConfigChangesOptOut(t *testing.T) {
 	wantUnreachable(t, 100, 1)
 }
 
+// A VRF device renamed outside Vinbero can keep its VRF name as an altname.
+// The release that an opt-out makes must still know the device as its own:
+// it is not an unmanaged device that keeps the routes, so they go and the
+// table opens.
+func TestReconcileConfigChangesOptOutOfARenamedVrfDevice(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	createVrfOrSkip(t, m, "vrf-r", 100, false)
+	wantUnreachable(t, 100, 1)
+	link, err := netlink.LinkByName("vrf-r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetName(link, "vrf-blue"); err != nil {
+		t.Fatalf("rename the VRF device: %v", err)
+	}
+	link, err = netlink.LinkByName("vrf-blue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkAddAltName(link, "vrf-r"); err != nil {
+		t.Fatalf("keep the VRF name as an altname: %v", err)
+	}
+
+	m2, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.SetConfigUnreachableDefault(map[string]bool{"vrf-r": true})
+	if err := m2.Reconcile(); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	wantUnreachable(t, 100, 0)
+	if got, _ := m2.GetVrfByName("vrf-r"); !got.OptedOut() || len(got.UnreachableDefaultAdded) != 0 {
+		t.Errorf("state = %+v, want opted out with nothing added", got)
+	}
+}
+
 // The state records the setting under no_unreachable_default and leaves it
 // out while undecided; the added families round-trip. Unprivileged.
 func TestManagedVrfUnreachableDefaultState(t *testing.T) {

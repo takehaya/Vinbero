@@ -292,10 +292,12 @@ func (m *ResourceManager) releaseRoutesLocked(name string, table uint32, familie
 		return families, fmt.Errorf("list VRF devices: %w", err)
 	}
 	for _, d := range devices {
-		if d.Table != table || d.Attrs().Name == name {
+		// The record may name the device by one of its names, its name or an
+		// altname (the kernel resolves a lookup through both).
+		if d.Table != table || slices.Contains(linkNames(d), name) {
 			continue
 		}
-		if slices.ContainsFunc(m.state.VRFs, func(t ManagedVrf) bool { return t.Name == d.Attrs().Name }) {
+		if slices.ContainsFunc(m.state.VRFs, func(t ManagedVrf) bool { return slices.Contains(linkNames(d), t.Name) }) {
 			continue // tracked, and opted out (checked above)
 		}
 		m.logger.Info("unreachable default stays: a VRF device Vinbero does not manage uses the table",
