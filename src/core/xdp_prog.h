@@ -713,14 +713,10 @@ struct bd_irb_gw_val {
 
 _Static_assert(sizeof(struct bd_irb_gw_val) == 16, "bd_irb_gw_val must be 16 bytes");
 
-// Value for svi_to_bd_map: egress SVI (bridge) ifindex -> Bridge Domain ID,
-// and the VLAN ID a frame routed into that BD leaves with (0 = untagged): the
-// one all of the BD's circuits on this node share, so the frame carries the
-// tag a frame switched into the BD would when its circuits carry one 802.1Q
-// tag (a routed frame gets an 802.1Q tag also for 802.1ad and QinQ frames).
+// Value for svi_to_bd_map: egress SVI (bridge) ifindex -> Bridge Domain ID.
 struct svi_to_bd_val {
     __u16 bd_id;
-    __u16 vlan_id;
+    __u16 _pad;
 } __attribute__((packed));
 
 _Static_assert(sizeof(struct svi_to_bd_val) == 4, "svi_to_bd_val must be 4 bytes");
