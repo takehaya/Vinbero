@@ -387,6 +387,14 @@ func TestAdoptableDeviceByNameOrOwnAltname(t *testing.T) {
 		t.Errorf("adoptableDevice adopted another managed device by its altname: %v, %d", l, idx)
 	}
 
+	// The other managed device's record still has an older ifindex: its own
+	// name identifies it.
+	moved := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "br9", AltNames: []string{"br1"}, Index: 9}}
+	linkByName = func(string) (netlink.Link, error) { return moved, nil }
+	if l, idx := m.adoptableDevice("br1"); l != nil || idx != 0 {
+		t.Errorf("adoptableDevice adopted a managed device whose record has an older ifindex: %v, %d", l, idx)
+	}
+
 	// The device of this record under another name: the documented repair.
 	r := newTestManager(t)
 	r.mu.Lock()

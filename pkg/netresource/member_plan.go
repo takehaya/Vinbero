@@ -123,7 +123,7 @@ func existingDevice(name string) (netlink.Link, int) {
 // later detach of this name would delete it.
 func (m *ResourceManager) adoptableDevice(name string) (netlink.Link, int) {
 	link, idx := existingDevice(name)
-	if link == nil || link.Attrs().Name == name || !m.trackedUnderAnotherName(uint32(idx), name) {
+	if link == nil || link.Attrs().Name == name || !m.trackedUnderAnotherName(uint32(idx), link.Attrs().Name, name) {
 		return link, idx
 	}
 	m.logger.Warn("a name resolves to an altname of another managed device; creating a device with this name instead of adopting that one",
@@ -131,21 +131,25 @@ func (m *ResourceManager) adoptableDevice(name string) (netlink.Link, int) {
 	return nil, 0
 }
 
-// trackedUnderAnotherName reports whether ifindex is the device of a VRF or
-// bridge record whose name is not name.
-func (m *ResourceManager) trackedUnderAnotherName(ifindex uint32, name string) bool {
-	if ifindex == 0 {
-		return false
-	}
+// trackedUnderAnotherName reports whether the link is the device of a VRF or
+// bridge record that is not name: by its ifindex, or by the link's own name
+// (a record whose saved ifindex is stale still names the device).
+func (m *ResourceManager) trackedUnderAnotherName(ifindex uint32, own, name string) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	managed := func(recName string, recIfindex uint32) bool {
+		if recName == name {
+			return false
+		}
+		return (ifindex != 0 && recIfindex == ifindex) || recName == own
+	}
 	for _, v := range m.state.VRFs {
-		if v.Ifindex == ifindex && v.Name != name {
+		if managed(v.Name, v.Ifindex) {
 			return true
 		}
 	}
 	for _, b := range m.state.Bridges {
-		if b.Ifindex == ifindex && b.Name != name {
+		if managed(b.Name, b.Ifindex) {
 			return true
 		}
 	}
