@@ -142,7 +142,7 @@ func (e *EVPNExporter) OnLocalNeigh(bdID uint16, mac net.HardwareAddr, ip netip.
 	}
 	delete(st.localHosts, key)
 	removeHostOfMAC(st.hostsByMAC, key)
-	delete(st.waitingHosts, key)
+	st.waitingHosts.remove(key)
 	delete(st.refused, key)
 	if _, adv := st.advertisedHosts[key]; !adv {
 		return
@@ -238,10 +238,10 @@ func (e *EVPNExporter) refillHostsLocked(bdID uint16, st *bdState) {
 	}
 	room := func() bool { return e.bdRT2RoomLocked(st) }
 	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseHostLocked(bdID, st, key, false) != nil }
-	if refillWaiting(st.waitingHosts, compareMACKeys, room, advertise) {
+	if refillWaiting(st.waitingHosts, room, advertise) {
 		return
 	}
-	if len(st.waitingHosts) > 0 {
+	if st.waitingHosts.Len() > 0 {
 		e.warnMACLimitLocked(bdID, st)
 	}
 }
@@ -273,7 +273,7 @@ func (e *EVPNExporter) reconcileHostsLocked(bdID uint16, st *bdState, forceReAdv
 }
 
 func (e *EVPNExporter) withdrawAllHostsLocked(bdID uint16, st *bdState) {
-	clear(st.waitingHosts)
+	st.waitingHosts = newWaitingSet(compareMACKeys)
 	for _, key := range slices.SortedFunc(maps.Keys(st.advertisedHosts), compareMACKeys) {
 		_ = e.withdrawHostLocked(bdID, st, key)
 	}
@@ -368,7 +368,7 @@ func (e *EVPNExporter) advertiseHostLocked(bdID uint16, st *bdState, key bgp.EVP
 		return nil
 	}
 	if !alreadyAdv && !e.bdRT2RoomLocked(st) {
-		st.waitingHosts[key] = struct{}{}
+		st.waitingHosts.add(key)
 		e.warnMACLimitLocked(bdID, st)
 		return nil
 	}
@@ -378,7 +378,7 @@ func (e *EVPNExporter) advertiseHostLocked(bdID uint16, st *bdState, key bgp.EVP
 		return err
 	}
 	st.advertisedHosts[key] = struct{}{}
-	delete(st.waitingHosts, key)
+	st.waitingHosts.remove(key)
 	delete(st.refused, key)
 	e.logger.Info("auto-advertised local IRB host as EVPN RT2 MAC+IP",
 		zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("ip", r.IPAddr),
