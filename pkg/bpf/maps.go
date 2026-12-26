@@ -241,6 +241,9 @@ type MapOperations struct {
 	// sidPutFault, set only by tests, fails a sid_function_map write of an
 	// install or an in-place change (putSidEntry) before it is made.
 	sidPutFault func(*SidFunctionEntry) error
+	// lpmPutFault, set only by tests, fails a write of putLPM before it is
+	// made: ENOSPC stands for a full trie on an older kernel.
+	lpmPutFault func(*ebpf.Map) error
 	// auxPutFault, set only by tests, fails the sid_aux_map write of
 	// allocAndPutBuiltinAux before it is made.
 	auxPutFault func(idx uint32) error
@@ -417,7 +420,9 @@ func deleteMapKeyExisted(m *ebpf.Map, key any) (bool, error) {
 // owned, mirrors the owner to the paired owner map. A failure on the
 // owner write rolls the main write back so the invariant "main entry =>
 // owner entry (or alreadyOwned)" holds. cleanup runs only when the
-// rollback is taken; pass nil if there is no extra teardown.
+// rollback is taken; pass nil if there is no extra teardown. The main write
+// goes through m.putLPM, so a full trie on an older kernel still takes a
+// change of a key it holds.
 func putMainAndOwner[K, V any](
 	main *ebpf.Map,
 	owners *entryOwnerMap,
@@ -427,8 +432,12 @@ func putMainAndOwner[K, V any](
 	alreadyOwned bool,
 	label string,
 	cleanup func(),
+	m *MapOperations,
 ) error {
-	if err := main.Put(key, value); err != nil {
+	if lost, err := m.putLPM(main, key, value, true); err != nil {
+		if lost {
+			err = fmt.Errorf("%w (the entry it replaced is gone: it could not be put back)", err)
+		}
 		if cleanup != nil {
 			cleanup()
 		}
@@ -2059,15 +2068,12 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	if err != nil {
 		return false, err
 	}
-	if exists && cur == heldSidEntry {
+	if m.sidHeldLocked(key, cur, exists) {
 		return false, nil
 	}
 	holding := m.sidHoldTime > 0 && m.sidIdents != nil
 	if exists && holding && sidHoldable(key) {
-		if err := m.holdSidLocked(key, cur); err != nil {
-			return false, err
-		}
-		return true, nil
+		return m.holdSidLocked(key, cur)
 	}
 	auxIndex := cur.AuxIndex
 
@@ -2548,7 +2554,7 @@ func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, en
 	if err != nil {
 		return err
 	}
-	return putMainAndOwner(m.objs.HeadendV4Map, m.headendV4Owners, key, entry, owner, alreadyOwned, "headend v4", nil)
+	return putMainAndOwner(m.objs.HeadendV4Map, m.headendV4Owners, key, entry, owner, alreadyOwned, "headend v4", nil, m)
 }
 
 // DeleteHeadendV4 removes a headend v4 entry of the global VRF after
@@ -2980,7 +2986,7 @@ func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, en
 	if err != nil {
 		return err
 	}
-	return putMainAndOwner(m.objs.HeadendV6Map, m.headendV6Owners, key, entry, owner, alreadyOwned, "headend v6", nil)
+	return putMainAndOwner(m.objs.HeadendV6Map, m.headendV6Owners, key, entry, owner, alreadyOwned, "headend v6", nil, m)
 }
 
 // DeleteHeadendV6 removes a headend v6 entry of the global VRF after
@@ -3283,7 +3289,7 @@ func (m *MapOperations) PutEcmpGroup(groupID uint32, paths []EcmpPath, owner Own
 		}
 	}
 	if err := putMainAndOwner(m.objs.EcmpGroupMap, m.ecmpGroupOwners, groupID, &info,
-		owner, alreadyOwned, "ecmp group", cleanup); err != nil {
+		owner, alreadyOwned, "ecmp group", cleanup, m); err != nil {
 		return err
 	}
 	if alreadyOwned {

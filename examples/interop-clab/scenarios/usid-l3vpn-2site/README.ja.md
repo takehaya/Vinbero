@@ -2,7 +2,7 @@
 
 *(English: [README.md](./README.md))*
 
-[`l3vpn-2site`](../l3vpn-2site/) の uSID (NEXT-C-SID F3216、RFC 9800) 版で、両 PE が uSID locator を使う。FRR は `format usid-f3216`、Vinbero は `--behavior usid` の locator を持つ。検証するのは制御プレーンとデータプレーンの両方で、制御プレーンでは RFC 9252 の SID Structure 32/16/16/0 を載せた micro-SID VPN 経路の交換 (FRR は usid-f3216 でも function uSID を VPN label に転置するので、Vinbero が畳み戻す) と、Vinbero が uSID 形状を認識して経路を H.Encaps.Red で設置することを確認する。データプレーンでは双方向の実 `ping` に加え、Vinbero → FRR 方向の wire に SRH が無いこと (単一 uSID の reduced encapsulation は素の IPv4-in-IPv6 になる) を tcpdump でアサートする。
+[`l3vpn-2site`](../l3vpn-2site/) の uSID (NEXT-C-SID F3216、RFC 9800) 版で、両 PE が uSID locator を使う。FRR は `format usid-f3216`、Vinbero は `vinbero.yml` の `bgp.locators` で `behavior: usid` の locator を宣言する。検証するのは制御プレーンとデータプレーンの両方で、制御プレーンでは RFC 9252 の SID Structure 32/16/16/0 を載せた micro-SID VPN 経路の交換 (FRR は usid-f3216 でも function uSID を VPN label に転置するので、Vinbero が畳み戻す) と、Vinbero が uSID 形状を認識して経路を H.Encaps.Red で設置することを確認する。データプレーンでは双方向の実 `ping` に加え、Vinbero → FRR 方向の wire に SRH が無いこと (単一 uSID の reduced encapsulation は素の IPv4-in-IPv6 になる) を tcpdump でアサートする。
 
 ## トポロジ
 
@@ -39,7 +39,12 @@ graph LR
 
 ## global VRF
 
-このシナリオには import route target を持つ VRF binding が無いので、受信した VPN 経路はすべて受け入れられ (default-allow)、global VRF に入る。CE 側の口 (`eth2`) にも access circuit が無いので、そのパケットも global VRF で引かれる。`test.sh` はその経路を global VRF で確認する (`headend-v4 list --vrf global`)。テナントの VRF として動かすには、CE 側の口をその VRF の access circuit にし (`vbctl vrf ac-add`)、経路の route target を import する binding を VRF に置く。経路はその VRF にだけ入り、global VRF のパケットからは届かなくなる。
+このシナリオには import route target を持つ VRF binding が無いので、受信した VPN 経路は default-allow で受け入れられ、global VRF に入る。CE 側のポート (`eth2`) にも access circuit が無いので、そのパケットも global VRF で引かれる。`test.sh` はその経路を global VRF で確認する (`headend-v4 list --vrf global`)。
+
+テナントの VRF として動かすには次の 2 つを設定する。
+
+1. CE 側のポート (`eth2`) をその VRF の access circuit にする (`vbctl vrf ac-add`)。
+2. 経路の route target を import する binding を VRF に置く (`vbctl vrf-bgp bind`)。経路はその VRF にだけ入り、global VRF のパケットからは届かなくなる。
 
 ## 実行
 
@@ -66,4 +71,4 @@ make all SCENARIO=usid-l3vpn-2site   # build + deploy + test + destroy
 - **FRR は usid-f3216 でも転置する** — wire 上の SID は bare な block+node `fd00:200:2::` で、function uSID は VPN label に載る。Vinbero のデコーダがこれを `fd00:200:2:1::` に畳み戻す。したがって uSID の判定材料は SID Structure の形状 (32/16/16/0) であって、転置の有無ではない。
 - **uSID locator の node CSID は非零が必要** — `fd00:100::/48` ではなく `fd00:100:1::/48` を使うのはこのため。0x0000 は container の終端記号で、FRR も Vinbero も uSID モードでは拒否する。
 - XDP は **generic** モードで attach — containerlab の veth は native XDP に非対応。
-- `core/`・`frr/`・`vinbero/` の `start.sh` と `frr/frr.conf` が残りのセットアップ（VRF 作成順、source locator 登録、loopback ソースの iBGP、FRR が SRv6 nexthop validation に使う static の `fd00:100:1::/48` 経路は `frr.conf` 側、`net.vrf.strict_mode`）を担う — 詳細は各ファイルのインラインコメント参照。
+- source locator の `LOC1` (`behavior: usid`) は `vinbero/vinbero.yml` の `bgp.locators` で宣言する。起動時に登録されるので、FRR からの最初の経路は届いた時点で設置される。`start.sh` から RPC で作っても経路は失われず、locator が無い間に受けた経路はその RPC の中で設置される。`core/`・`frr/`・`vinbero/` の `start.sh` と `frr/frr.conf` が残りのセットアップ（VRF 作成順、loopback ソースの iBGP、FRR が SRv6 service SID の検証に使う `frr.conf` の静的経路 `fd00:100:1::/48`、`net.vrf.strict_mode`）を担う — 詳細は各ファイルのインラインコメント参照。

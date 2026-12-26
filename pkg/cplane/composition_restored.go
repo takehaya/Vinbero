@@ -18,8 +18,8 @@ import (
 // the ones it names: a MAC by its key, once it has written it, and a peer by
 // its bridge domain, segment list and flooding, at the index it has. A
 // declaration removes none of the others. They go once the restart is decided: at the first declaration of
-// a replay begun after the decision, and restoredHoldAfterDecision after it
-// at the latest (PluginOps.sweepRestoredEVPN). A flush removes them with
+// a replay begun after the decision, and at the latest once the hold after
+// the decision is over (PluginOps.sweepRestoredEVPN). A flush removes them with
 // the rest; the cleanup of a lost input with on_input_loss keep
 // (flushNotLeft) keeps them, and those a declaration took over meanwhile.
 

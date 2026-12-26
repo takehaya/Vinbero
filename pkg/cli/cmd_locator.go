@@ -9,6 +9,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/urfave/cli/v2"
+	"google.golang.org/protobuf/proto"
 )
 
 func resolveLocatorBehavior(s string) (v1.LocatorBehaviorMode, error) {
@@ -18,6 +19,29 @@ func resolveLocatorBehavior(s string) (v1.LocatorBehaviorMode, error) {
 
 func formatLocatorBehavior(b v1.LocatorBehaviorMode) string {
 	return formatProtoEnum(b, "LOCATOR_BEHAVIOR_MODE_")
+}
+
+// functionAutoRangeFlags reads --function-auto-start and --function-auto-end.
+// With neither given, both are left unset, so that the daemon picks the
+// default of the behavior. With one given, the other one takes 0x10 or 0xFFFE,
+// as these flags did by default before.
+func functionAutoRangeFlags(c *cli.Context) (start, end *uint32, err error) {
+	if start, err = optionalUint32Flag(c, "function-auto-start"); err != nil {
+		return nil, nil, err
+	}
+	if end, err = optionalUint32Flag(c, "function-auto-end"); err != nil {
+		return nil, nil, err
+	}
+	if start == nil && end == nil {
+		return nil, nil, nil
+	}
+	if start == nil {
+		start = proto.Uint32(0x10)
+	}
+	if end == nil {
+		end = proto.Uint32(0xFFFE)
+	}
+	return start, end, nil
 }
 
 func locatorCommand() *cli.Command {
@@ -37,8 +61,8 @@ func locatorCommand() *cli.Command {
 					&cli.UintFlag{Name: "function-len", Required: true, Usage: "Function length in bits"},
 					&cli.UintFlag{Name: "argument-len", Value: 0, Usage: "Argument length in bits"},
 					&cli.StringFlag{Name: "behavior", Value: "classic", Usage: "SID layout: classic | usid | replace_csid"},
-					&cli.UintFlag{Name: "function-auto-start", Value: 0x10, Usage: "Auto-allocator lower bound"},
-					&cli.UintFlag{Name: "function-auto-end", Value: 0xFFFE, Usage: "Auto-allocator upper bound"},
+					&cli.UintFlag{Name: "function-auto-start", Usage: "Auto-allocator lower bound. Give it together with --function-auto-end: with only --function-auto-end, it is 0x10, below the default band of a usid locator. With neither, the daemon's default: 0xE000..0xFDFF for a 16-bit usid locator, 0xE0000000..0xFDFFFFFF for 32 bits, 0x10..0xFFFE otherwise, ending below the largest value of a function narrower than 16 bits"},
+					&cli.UintFlag{Name: "function-auto-end", Usage: "Auto-allocator upper bound. Give it together with --function-auto-start: with only --function-auto-start, it is 0xFFFE; see --function-auto-start"},
 				},
 				Action: func(c *cli.Context) error {
 					behavior, err := resolveLocatorBehavior(c.String("behavior"))
@@ -61,11 +85,7 @@ func locatorCommand() *cli.Command {
 					if err != nil {
 						return err
 					}
-					functionAutoStart, err := uint32Flag(c, "function-auto-start")
-					if err != nil {
-						return err
-					}
-					functionAutoEnd, err := uint32Flag(c, "function-auto-end")
+					functionAutoStart, functionAutoEnd, err := functionAutoRangeFlags(c)
 					if err != nil {
 						return err
 					}
@@ -142,7 +162,7 @@ func locatorCommand() *cli.Command {
 							fmt.Sprintf("%d", l.NodeLen),
 							fmt.Sprintf("%d", l.FunctionLen),
 							fmt.Sprintf("%d", l.ArgumentLen),
-							fmt.Sprintf("0x%x..0x%x", l.FunctionAutoStart, l.FunctionAutoEnd),
+							fmt.Sprintf("0x%x..0x%x", l.GetFunctionAutoStart(), l.GetFunctionAutoEnd()),
 						})
 					}
 					printTable(headers, rows)
@@ -174,7 +194,7 @@ func locatorCommand() *cli.Command {
 					fmt.Printf("Behavior:       %s\n", formatLocatorBehavior(l.Behavior))
 					fmt.Printf("Block / Node:   %d / %d\n", l.BlockLen, l.NodeLen)
 					fmt.Printf("Func / Arg:     %d / %d\n", l.FunctionLen, l.ArgumentLen)
-					fmt.Printf("Auto range:     0x%x .. 0x%x\n", l.FunctionAutoStart, l.FunctionAutoEnd)
+					fmt.Printf("Auto range:     0x%x .. 0x%x\n", l.GetFunctionAutoStart(), l.GetFunctionAutoEnd())
 					return nil
 				},
 			},
