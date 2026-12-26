@@ -383,9 +383,9 @@ type BpfStatsEntry struct {
 }
 
 type BpfSviToBdVal struct {
-	_    structs.HostLayout
-	BdId uint16
-	Pad  uint16
+	_      structs.HostLayout
+	BdId   uint16
+	VlanId uint16
 }
 
 type BpfTailcallCtx struct {
