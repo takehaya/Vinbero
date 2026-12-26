@@ -66,8 +66,8 @@ type ManagedBgpPeer struct {
 
 	PassiveSet      bool `json:"passive_set,omitempty"`
 	EbgpMultihopSet bool `json:"ebgp_multihop_set,omitempty"`
-	// nil identifies a record written before members with their own
-	// families could inherit ADD-PATH.
+	// nil keeps the legacy rule: a member with its own families uses
+	// its own ADD-PATH setting, even when false.
 	AddPathsSet *bool `json:"add_paths_receive_set,omitempty"`
 }
 

@@ -581,3 +581,45 @@ bgp:
 		}
 	}
 }
+
+func TestRuntimePeerPresenceKeys(t *testing.T) {
+	own := []bgp.Family{bgp.FamilyIPv4Unicast}
+	for _, tc := range []struct {
+		name string
+		peer bgp.PeerConfig
+		want string
+	}{
+		{"standalone", bgp.PeerConfig{}, ""},
+		{"standalone off", bgp.PeerConfig{Families: own, AddPathsSet: true}, ""},
+		{"inherit", bgp.PeerConfig{PeerGroup: "g"}, ""},
+		{"off", bgp.PeerConfig{PeerGroup: "g", AddPathsSet: true}, `"add_paths_receive_set":true`},
+		{"own inherit", bgp.PeerConfig{PeerGroup: "g", Families: own}, `"add_paths_receive_set":false`},
+		{"own off", bgp.PeerConfig{PeerGroup: "g", Families: own, AddPathsSet: true}, ""},
+		{"enabled", bgp.PeerConfig{PeerGroup: "g", AddPathsReceive: true, AddPathsSet: true,
+			Passive: true, PassiveSet: true, EbgpMultihop: 7, EbgpMultihopSet: true}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tc.peer
+			p.Neighbor = "192.0.2.1"
+			data, err := json.Marshal(server.PeerConfigToManaged(p))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(data), `_set"`) != (tc.want != "") || !strings.Contains(string(data), tc.want) {
+				t.Errorf("unexpected presence keys in %s, want %q", data, tc.want)
+			}
+			var rec netresource.ManagedBgpPeer
+			if err := json.Unmarshal(data, &rec); err != nil {
+				t.Fatal(err)
+			}
+			got, err := managedToPeerConfig(rec, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.AddPathsReceive != p.AddPathsReceive || got.Passive != p.Passive || got.EbgpMultihop != p.EbgpMultihop ||
+				(p.PeerGroup != "" && !p.AddPathsReceive && got.AddPathsSet != p.AddPathsSet) {
+				t.Errorf("restored %s as %+v", data, got)
+			}
+		})
+	}
+}

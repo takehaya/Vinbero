@@ -776,12 +776,17 @@ func PeerConfigToManaged(p bgp.PeerConfig) netresource.ManagedBgpPeer {
 		ConnectRetrySec:   p.ConnectRetrySec,
 		Families:          fams,
 		Passive:           p.Passive,
-		PassiveSet:        p.PassiveSet,
-		EbgpMultihopSet:   p.EbgpMultihopSet,
-		AddPathsSet:       &p.AddPathsSet,
+		PassiveSet:        p.PassiveSet && !p.Passive,
+		EbgpMultihopSet:   p.EbgpMultihopSet && p.EbgpMultihop == 0,
 		AddPathsReceive:   p.AddPathsReceive,
 		EbgpMultihop:      p.EbgpMultihop,
 		AdminDown:         p.AdminDown,
+	}
+	// Older readers reject unknown keys. A true value already overrides
+	// the group. For false, the legacy default is explicit off with the
+	// member's own families and inheritance otherwise.
+	if rec.PeerGroup != "" && !p.AddPathsReceive && p.AddPathsSet != (len(fams) != 0) {
+		rec.AddPathsSet = &p.AddPathsSet
 	}
 	if p.Auth.IsConfigured() {
 		rec.Auth = &netresource.ManagedBgpPeerAuth{

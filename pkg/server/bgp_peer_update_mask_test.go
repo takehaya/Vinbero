@@ -428,11 +428,15 @@ func TestPeerMemberZeroOverrides(t *testing.T) {
 	group.EbgpMultihop = 9
 	put()
 	check(false, 0)
-	if saved := store.RuntimeBgpPeers()[0]; !saved.PassiveSet || !saved.EbgpMultihopSet || saved.AddPathsSet == nil || !*saved.AddPathsSet {
-		t.Fatalf("lost explicit zeros: %+v", saved)
+	// With the member's own families, an absent marker already means off.
+	if saved := store.RuntimeBgpPeers()[0]; !saved.PassiveSet || !saved.EbgpMultihopSet || saved.AddPathsSet != nil || saved.AddPathsReceive {
+		t.Fatalf("saved explicit zeros: %+v", saved)
 	}
 	update(&v1.BgpPeerConfig{Neighbor: addr}, paths...)
 	check(true, 9)
+	if saved := store.RuntimeBgpPeers()[0]; saved.AddPathsSet == nil || *saved.AddPathsSet {
+		t.Fatalf("lost ADD-PATH inheritance: %+v", saved)
+	}
 	group.Passive, group.EbgpMultihop, group.AddPathsReceive = false, 0, false
 	put()
 	check(false, 0)
