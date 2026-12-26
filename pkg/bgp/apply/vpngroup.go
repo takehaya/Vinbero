@@ -589,7 +589,7 @@ func (d *vpnDest) markRefused(fam bgp.Family) {
 func (t *vpnGroupTable) newDest(dk vpnDestKey) *vpnDest {
 	if len(t.dests) >= maxTrackedVPNDests {
 		if t.dropped == 0 {
-			t.logger.Warn("VPN destination table full; dropping prefix, and further ones without a line each until there is room",
+			t.logger.Warn("VPN destination table full; dropping prefix and counting further refusals until replay",
 				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix),
 				zap.Int("limit", maxTrackedVPNDests))
 		}
@@ -676,7 +676,7 @@ func (t *vpnGroupTable) replayRefused(free int) {
 		t.refusedTimer = nil
 	}
 	families := slices.Sorted(maps.Keys(t.refused))
-	t.logger.Warn("VPN routes were dropped for want of a destination; replaying their families now that there is room",
+	t.logger.Warn("VPN routes were dropped for want of a destination; requesting replay of their families",
 		zap.Int("refusals", t.dropped), zap.Int("free", free), zap.Any("families", families))
 	for _, f := range families {
 		t.replay[f] = struct{}{}
