@@ -402,8 +402,10 @@ func (m *ResourceManager) needMACSet(br netlink.Link, want net.HardwareAddr) boo
 // Both keep the bridge's configured IPv6 addresses, which the VRF driver's
 // cycle of the bridge would take off: the operator's, and a prior anycast
 // address that a rollback must leave on the bridge. The move takes them
-// from before, the bridge's addresses now (keepListedIPv6Addrs); the undo
-// lists them again (keepIPv6Addrs).
+// from before (keepListedIPv6Addrs): the bridge's addresses as the call
+// listed them first, at a start the start's one listing of the namespace,
+// so an address added to the bridge by someone else after that listing is
+// not kept. The undo lists them again (keepIPv6Addrs).
 func (m *ResourceManager) enslaveBridgeToVRF(brLink, vrfLink netlink.Link, prevMaster int, before []netlink.Addr) (func(), error) {
 	bridgeName := brLink.Attrs().Name
 	if prevMaster == vrfLink.Attrs().Index {

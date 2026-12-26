@@ -182,7 +182,7 @@ var addrDump = func(ifindex, family int) ([]netlink.Addr, error) {
 // link, which the kernel follows under strict checking
 // (NETLINK_GET_STRICT_CHK): it then dumps that link's alone. A kernel that
 // does not take the option dumps them all, and the filter here drops the
-// others. Each family is asked on its own: strict checking is defined per
+// others, and the messages of another family. Each family is asked on its own: strict checking is defined per
 // family.
 func dumpLinkAddrs(ifindex, family int) ([]netlink.Addr, error) {
 	sock, err := strictRouteSocket()
@@ -201,6 +201,11 @@ func dumpLinkAddrs(ifindex, family int) ([]netlink.Addr, error) {
 			return nil, err
 		}
 		for _, b := range msgs {
+			// A kernel without IPv6 answers an AF_INET6 dump with
+			// every family's, as netlink.AddrList drops too.
+			if int(nl.DeserializeIfAddrmsg(b).Family) != fam {
+				continue
+			}
 			a, err := parseAddrMsg(b)
 			if err != nil {
 				return nil, err
@@ -243,7 +248,8 @@ func linkAddrMsgs(sock *nl.NetlinkSocket, ifindex, family int) ([][]byte, error)
 	return req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWADDR)
 }
 
-// parseAddrMsg reads an RTM_NEWADDR message as netlink.AddrList does.
+// parseAddrMsg reads an RTM_NEWADDR message as netlink.AddrList does,
+// except that a message without an address is an error.
 func parseAddrMsg(b []byte) (netlink.Addr, error) {
 	msg := nl.DeserializeIfAddrmsg(b)
 	attrs, err := nl.ParseRouteAttr(b[msg.Len():])
