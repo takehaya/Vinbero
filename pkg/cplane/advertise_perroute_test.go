@@ -576,3 +576,69 @@ func TestABindingEditStaysOwedWhileANewerDeclarationIsHeld(t *testing.T) {
 		t.Fatalf("after the held declaration went the plugin originates %v, want 10.7.0.0/24 back", got)
 	}
 }
+
+// attemptCounter counts the advertisements tried per prefix, the refused
+// ones included.
+type attemptCounter struct {
+	*fakeAdvertiser
+	attempts map[string]int
+}
+
+func (a *attemptCounter) Advertise(ctx context.Context, r bgp.VPNRoute) error {
+	a.mu.Lock()
+	a.attempts[r.Prefix]++
+	a.mu.Unlock()
+	return a.fakeAdvertiser.Advertise(ctx, r)
+}
+
+// A changed local SID set resolves again only the routes naming a SID that
+// arrived or left. A key BGP refused is not among them and keeps its retry
+// delay: it is not tried again at once.
+func TestALocalSIDChangeKeepsTheRetryDelayOfARefusedKey(t *testing.T) {
+	ops, set, _ := advertiseOps(t, NewLeases())
+	adv := &attemptCounter{fakeAdvertiser: &fakeAdvertiser{failOn: "10.8.0.0/24"}, attempts: map[string]int{}}
+	set.adv = adv
+	// The plugin states its SID set first, as a plugin does on every event.
+	if err := commitLocalSIDs(t, ops, &v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33}); err != nil {
+		t.Fatalf("local SIDs: %v", err)
+	}
+	early := declaredVPNRoute("10.6.0.0/24")
+	early.Srv6Sid = "fd00:1::2" // the fake allocator's next address
+	err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24"), declaredVPNRoute("10.8.0.0/24"), early)
+	var waiting *RoutesWaitingError
+	if !errors.As(err, &waiting) {
+		t.Fatalf("commit: err = %v, want it accepted with routes waiting", err)
+	}
+	if adv.attempts["10.8.0.0/24"] != 1 {
+		t.Fatalf("10.8 tried %d times at the commit", adv.attempts["10.8.0.0/24"])
+	}
+	if err := commitLocalSIDs(t, ops,
+		&v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33},
+		&v1.PluginLocalSid{Name: "t", Locator: "main", Slot: 33}); err != nil {
+		t.Fatalf("local SIDs: %v", err)
+	}
+	if got := livePrefixes(set, ownerA); len(got) != 2 || got["10.6.0.0/24"] == "" {
+		t.Fatalf("after its SID arrived the plugin originates %v, want 10.6 and 10.7", got)
+	}
+	if n := adv.attempts["10.8.0.0/24"]; n != 1 {
+		t.Fatalf("the local SID change tried the refused 10.8 again at once (%d attempts)", n)
+	}
+	if err := commitLocalSIDs(t, ops, &v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33}); err != nil {
+		t.Fatalf("local SIDs: %v", err)
+	}
+	if got := livePrefixes(set, ownerA); len(got) != 1 || got["10.7.0.0/24"] == "" {
+		t.Fatalf("after its SID left the plugin originates %v, want only 10.7", got)
+	}
+	if n := adv.attempts["10.8.0.0/24"]; n != 1 {
+		t.Fatalf("the SID's departure tried the refused 10.8 again at once (%d attempts)", n)
+	}
+	if n := adv.attempts["10.7.0.0/24"]; n != 1 {
+		t.Fatalf("10.7, whose SID stayed, was advertised %d times", n)
+	}
+	ops.applyMu.Lock()
+	failed := len(ops.index.failed)
+	ops.applyMu.Unlock()
+	if failed != 1 {
+		t.Fatalf("%d keys keep a retry delay, want 10.8's", failed)
+	}
+}

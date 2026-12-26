@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -54,9 +53,10 @@ type PluginOps struct {
 	// retrying is the held declarations a RetryPending is applying, nil
 	// outside one (newerAdvertiseCommittedLocked). Guarded by mu.
 	retrying map[v1.PluginApplyKind]*applyTxn
-	// appliedSIDs is the plugin's local SID addresses after its last local
-	// SID apply (reconcileAfterLocalSIDsLocked). Guarded by applyMu.
-	appliedSIDs map[netip.Addr]struct{}
+	// appliedSIDs is the plugin's local SID addresses, with their
+	// structure, after its last local SID apply
+	// (reconcileAfterLocalSIDsLocked). Guarded by applyMu.
+	appliedSIDs map[netip.Addr]bgp.SIDStructure
 
 	strictInputs               bool
 	inputReady, inputReplaying bool
@@ -1286,30 +1286,40 @@ func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
 // Nor from one a newer ADVERTISE commit replaces, which its own apply, or
 // the publication, applies next. Called with applyMu held.
 //
-// A plugin restates its local SID set on every event, so an apply that left
-// the plugin's addresses as they were re-derives only while a route waits:
-// the routes on the wire already resolved against these addresses.
+// A plugin restates its local SID set on every event. With the route index
+// only the routes naming a SID that left or arrived are resolved again (the
+// rest resolved against addresses that did not change), and a key BGP
+// refused keeps its retry delay.
 func (p *PluginOps) reconcileAfterLocalSIDsLocked(allocated []AllocatedSID) {
-	sids := make(map[netip.Addr]struct{}, len(allocated))
+	sids := make(map[netip.Addr]bgp.SIDStructure, len(allocated))
 	for _, a := range allocated {
-		sids[a.SID] = struct{}{}
+		sids[a.SID] = a.Structure
 	}
-	same := p.appliedSIDs != nil && maps.Equal(sids, p.appliedSIDs)
+	before := p.appliedSIDs
 	p.appliedSIDs = sids
 	if p.advertise == nil || !p.advertiseDeclHeld || p.newerAdvertiseCommittedLocked() {
 		return
 	}
-	if same && p.index != nil {
-		// An unchanged allocation ends the wait for a missing SID.
-		// It must not restart the retry delay of a failed BGP write.
-		drop := map[netip.Addr]struct{}{}
+	if p.index != nil {
+		// A route naming a SID the plugin does not own leaves the
+		// declaration: one whose SID left, and one that waited for its
+		// SID until this apply. The scan is over the declaration's
+		// distinct SIDs, not its routes.
+		drop, arrived := map[netip.Addr]struct{}{}, map[netip.Addr]struct{}{}
 		for sid := range p.index.bySID {
-			if !p.localSIDs.OwnsSID(p.owner, sid) {
+			st, now := sids[sid]
+			switch was, ok := before[sid]; {
+			case !p.localSIDs.OwnsSID(p.owner, sid):
 				drop[sid] = struct{}{}
+			case now && (!ok || was != st):
+				arrived[sid] = struct{}{}
 			}
 		}
-		if len(drop) > 0 {
-			_ = p.expireSIDsLocked(context.Background(), drop)
+		if len(drop)+len(arrived) == 0 {
+			return
+		}
+		if err := p.moveSIDsLocked(context.Background(), drop, arrived); err != nil {
+			p.logger.Debug("a plugin's advertisements could not all be re-derived after its local SID set applied", zap.Error(err))
 		}
 		return
 	}
@@ -2313,9 +2323,51 @@ func (p *PluginOps) withdrawSIDRoutesLocked(ctx context.Context, addresses map[n
 	if err == nil {
 		// The declaration loses the routes only once they are off the
 		// wire: a failure leaves the SID, and the plugin may keep it.
+		if p.index != nil {
+			p.dropLeavingSIDsLocked(ctx, routes, addresses)
+			return n, nil
+		}
 		p.filterRoutesLocked(declared)
 	}
 	return n, err
+}
+
+// dropLeavingSIDsLocked is the index's side of a withdrawal of the routes
+// naming a SID the plugin gives up: the withdrawn routes leave the index's
+// live record, and the declaration loses the routes naming such a SID
+// (expireSIDsLocked). The rest of the index, and the retry delay of a key
+// BGP refused, stay. What the refresh of the keys left to do is retried on
+// its own (retryRoutes) and does not fail the local SID set. Called with
+// applyMu held.
+func (p *PluginOps) dropLeavingSIDsLocked(ctx context.Context, withdrawn []AdvertisedRoute, addresses map[netip.Addr]struct{}) {
+	if len(p.keptRoutes) > 0 {
+		// As filterRoutesLocked: a withdrawn route ends its hold.
+		defer p.trimRouteHoldsLocked()
+	}
+	x := p.index
+	for _, r := range withdrawn {
+		sid, err := netip.ParseAddr(r.SRv6SID)
+		if _, unchanged := addresses[sid]; err != nil || unchanged {
+			continue
+		}
+		indexSID(x.liveSID, r, r.key(), false)
+		if x.live[r.id()] == r.key() {
+			delete(x.live, r.id())
+			delete(x.satisfied, r.id())
+		}
+	}
+	leaving := map[netip.Addr]struct{}{}
+	for sid := range x.bySID {
+		if _, unchanged := addresses[sid]; !unchanged && p.localSIDs.OwnsSID(p.owner, sid) {
+			leaving[sid] = struct{}{}
+		}
+	}
+	if len(leaving) == 0 {
+		return
+	}
+	if err := p.expireSIDsLocked(ctx, leaving); err != nil {
+		p.logger.Debug("the keys of routes whose SID left could not all be refreshed", zap.Error(err))
+	}
 }
 
 // withdrawAddressesLocked withdraws every live advertisement of p.owner whose

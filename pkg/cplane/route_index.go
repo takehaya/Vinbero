@@ -143,6 +143,13 @@ func (p *PluginOps) refreshVRFsLocked(ctx context.Context, vrfs []string) (int, 
 }
 
 func (p *PluginOps) resolveVRFsLocked(ctx context.Context, vrfs []string, keys map[string]bool) (int, error) {
+	return p.resolveRoutesLocked(ctx, vrfs, nil, keys)
+}
+
+// resolveRoutesLocked resolves again the declared routes of vrfs and those
+// in more (routes of a VRF without a cap; a cap is decided over the whole
+// VRF), then refreshes their keys and keys.
+func (p *PluginOps) resolveRoutesLocked(ctx context.Context, vrfs []string, more []AdvertisedRoute, keys map[string]bool) (int, error) {
 	x := p.index
 	var declared []AdvertisedRoute
 	seen := map[string]bool{}
@@ -152,6 +159,11 @@ func (p *PluginOps) resolveVRFsLocked(ctx context.Context, vrfs []string, keys m
 		}
 		seen[vrf] = true
 		for _, r := range x.byVRF[vrf] {
+			declared = append(declared, r)
+		}
+	}
+	for _, r := range more {
+		if !seen[r.VRF] {
 			declared = append(declared, r)
 		}
 	}
@@ -310,9 +322,24 @@ func indexSID(index map[netip.Addr]map[string]bool, r AdvertisedRoute, key strin
 // Expired SIDs must not return on a subsequent binding change. Remove
 // their declarations by position without scanning unrelated routes.
 func (p *PluginOps) expireSIDsLocked(ctx context.Context, drop map[netip.Addr]struct{}) error {
+	return p.moveSIDsLocked(ctx, drop, nil)
+}
+
+// moveSIDsLocked is expireSIDsLocked that also resolves again the routes
+// naming a SID in arrived, one the plugin was just allocated, in the same
+// refresh: a key whose route moves from a dropped SID to an arrived one is
+// updated, not withdrawn and advertised. Other keys keep their retry delay.
+func (p *PluginOps) moveSIDsLocked(ctx context.Context, drop, arrived map[netip.Addr]struct{}) error {
 	x := p.index
 	keys := map[string]bool{}
 	var capped []string
+	capOf := func(vrf string) bool {
+		if vrf == "" || p.guard.bindings == nil {
+			return false
+		}
+		b, ok := p.guard.bindings.Get(vrf)
+		return ok && b.MaxPrefixes > 0
+	}
 	for sid := range drop {
 		for k := range x.liveSID[sid] {
 			keys[k] = true
@@ -322,10 +349,8 @@ func (p *PluginOps) expireSIDsLocked(ctx context.Context, drop map[netip.Addr]st
 			r := p.advertiseDecl[i]
 			x.remove(id, keys)
 			delete(x.byVRF[r.VRF], id)
-			if r.VRF != "" && p.guard.bindings != nil {
-				if b, ok := p.guard.bindings.Get(r.VRF); ok && b.MaxPrefixes > 0 {
-					capped = append(capped, r.VRF)
-				}
+			if capOf(r.VRF) {
+				capped = append(capped, r.VRF)
 			}
 			delete(p.advertiseSIDBound, unownedKey(r))
 			last := len(p.advertiseDecl) - 1
@@ -337,6 +362,17 @@ func (p *PluginOps) expireSIDsLocked(ctx context.Context, drop map[netip.Addr]st
 		}
 		delete(x.bySID, sid)
 	}
-	_, err := p.resolveVRFsLocked(ctx, capped, keys)
+	var more []AdvertisedRoute
+	for sid := range arrived {
+		for id := range x.bySID[sid] {
+			r := p.advertiseDecl[x.positions[id]]
+			if capOf(r.VRF) {
+				capped = append(capped, r.VRF)
+				continue
+			}
+			more = append(more, r)
+		}
+	}
+	_, err := p.resolveRoutesLocked(ctx, capped, more, keys)
 	return err
 }
