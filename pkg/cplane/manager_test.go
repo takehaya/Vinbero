@@ -52,6 +52,10 @@ type fakeSource struct {
 	rib         []bgp.RouteEvent
 	snapshots   int
 	snapshotErr error
+	// heldFrom, when snapshotGate is set, is the first snapshot that waits
+	// for the gate to close before it reads the rib.
+	heldFrom     int
+	snapshotGate chan struct{}
 }
 
 func newFakeSource() *fakeSource {
@@ -122,10 +126,17 @@ func (f *fakeSource) SnapshotTo(_ []bgp.Family, h bgp.RouteHandler) error {
 		f.mu.Unlock()
 		return err
 	}
-	rib := append([]bgp.RouteEvent(nil), f.rib...)
-	f.mu.Unlock()
-	f.mu.Lock()
 	f.snapshots++
+	gate := f.snapshotGate
+	if f.snapshots < f.heldFrom {
+		gate = nil
+	}
+	f.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	f.mu.Lock()
+	rib := append([]bgp.RouteEvent(nil), f.rib...)
 	f.mu.Unlock()
 	for _, ev := range rib {
 		h(ev)
@@ -146,6 +157,20 @@ func (f *fakeSource) seedRib(events ...bgp.RouteEvent) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.rib = append(f.rib, events...)
+}
+
+// holdSnapshotsAfterNext makes every snapshot after the next one wait until
+// the returned function is called; the test's cleanup calls it too.
+func (f *fakeSource) holdSnapshotsAfterNext(t *testing.T) (release func()) {
+	t.Helper()
+	gate := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	f.mu.Lock()
+	f.heldFrom, f.snapshotGate = f.snapshots+2, gate
+	f.mu.Unlock()
+	return release
 }
 
 func (f *fakeSource) snapshotCount() int {
@@ -935,19 +960,14 @@ func TestRestartReplaysTheRib(t *testing.T) {
 	}
 	// Register returns before its own replay has read the rib.
 	waitFor(t, "the registration replay", func() bool { return src.snapshotCount() >= 1 })
-	before := src.snapshotCount()
 
-	// The guest traps on this, which costs the instance.
+	// The guest traps on any route, this one or the replayed one, which
+	// costs the instance. A registration replays once, so every further
+	// snapshot is a restart's. Do not count from here instead: the restarts
+	// the replayed route causes may all have happened by now.
 	src.emit("trap", bgp.RouteEvent{Family: bgp.FamilyVPNv4})
 	waitDelivered(t, m, "trap")
-
-	deadline := time.Now().Add(5 * time.Second)
-	for src.snapshotCount() == before {
-		if time.Now().After(deadline) {
-			t.Fatal("the restarted plugin was never replayed the rib")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitFor(t, "the replay to the restarted plugin", func() bool { return src.snapshotCount() >= 2 })
 }
 
 // maxRestarts bounds consecutive failures, not a plugin's lifetime total:

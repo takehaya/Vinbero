@@ -28,6 +28,8 @@ type Path struct {
 // Decode returns an owned GoBGP model. It does not borrow the event's buffers.
 // Use Route.BGPKey first when maintaining a view: a rejected attribute update
 // still replaces the previous path, rather than leaving stale state behind.
+// A withdrawal without NLRI, which is every withdrawal a plugin with an input
+// policy receives, is ErrMalformed here; its BGPKey names the path it removes.
 func Decode(r cplane.Route) (out *Path, err error) {
 	if r.BGPPath == nil {
 		return nil, ErrUnavailable

@@ -28,6 +28,11 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 		if ev.Kind != cplane.EventRoute {
 			continue
 		}
+		if key, ok := keyOnlyWithdraw(ev.Route); ok {
+			c.log(cplane.LogInfo, fmt.Sprintf("BGP family=%d/%d peer=%s path_id=%d withdraw=true route_key=%x",
+				key.AFI, key.SAFI, key.Peer, key.PathID, key.Destination))
+			continue
+		}
 		path, err := gobgppath.Decode(ev.Route)
 		if err != nil {
 			results = append(results, cplane.EventResult{
@@ -40,6 +45,16 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 			path.Withdraw, path.NLRI.String(), len(path.Attributes)))
 	}
 	return results
+}
+
+// keyOnlyWithdraw returns the key of a withdrawal that names its path by
+// key alone, as every withdrawal does for a plugin with an input policy: it
+// is well formed, but gobgppath.Decode, which needs the NLRI, refuses it.
+func keyOnlyWithdraw(r cplane.Route) (cplane.BGPPathKey, bool) {
+	if !r.Withdraw || r.BGPPath == nil || len(r.BGPPath.NLRI) != 0 || r.BGPPath.EncodingError != "" {
+		return cplane.BGPPathKey{}, false
+	}
+	return r.BGPKey()
 }
 
 func (*Controller) Tick(int64) {}

@@ -215,7 +215,12 @@ func (x *MupUpdateResponse) GetErrors() []*OperationError {
 }
 
 // Delete reuses BgpMupRoute (like BgpWithdrawMup): only the route type and its
-// key fields are read; the rest are ignored, a T1ST's TEID too.
+// key fields are read; the rest are ignored, a T1ST's TEID too. A key that
+// matches no route succeeds with one exception. For a T2ST with the same
+// RD and endpoint, the service compares each item's TEID before masking
+// with the stored TEID. A match at another teid_len is an error naming
+// that length. This also applies to a repeated delete after the first
+// one removed its route.
 type MupDeleteRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache

@@ -2,6 +2,7 @@ package gobgp
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"testing"
 
@@ -375,9 +376,9 @@ func TestEVPNIPPrefix_ProducerOwnershipIsolation(t *testing.T) {
 	if err := op.PushEVPNIPPrefix(ctx, route); err == nil {
 		t.Fatal("expected producer ownership conflict when operator pushes exporter's RT5 route")
 	}
-	// Operator withdraw leaves exporter's RT5 route intact.
-	if err := op.WithdrawEVPNIPPrefix(ctx, key); err != nil {
-		t.Fatalf("operator WithdrawEVPNIPPrefix: %v", err)
+	// Operator withdraw leaves exporter's RT5 route intact, and says so.
+	if err := op.WithdrawEVPNIPPrefix(ctx, key); !errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
+		t.Fatalf("operator WithdrawEVPNIPPrefix of the exporter's route = %v, want ErrAdvertisedByAnotherProducer", err)
 	}
 	rk, err := evpnIPPrefixKey(key.RD, key.EthernetTag, key.Prefix)
 	if err != nil {

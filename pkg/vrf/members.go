@@ -30,9 +30,24 @@ type LinkInfo struct {
 // Links is one snapshot of the host's interfaces, by ifindex.
 type Links map[uint32]LinkInfo
 
-// SnapshotLinks reads every interface once.
+// listLinks lists the host's interfaces; tests replace it.
+var listLinks = netlink.LinkList
+
+// linkDumpAttempts is how many times a link listing the kernel interrupted
+// (a link changed while it ran) is tried.
+const linkDumpAttempts = 5
+
+// SnapshotLinks reads every interface once. A listing the kernel interrupts
+// is tried again, as the route listings are: a check that reads the ports
+// must not fail because a pod's port came or went while it ran.
 func SnapshotLinks() (Links, error) {
-	all, err := netlink.LinkList()
+	var all []netlink.Link
+	var err error
+	for range linkDumpAttempts {
+		if all, err = listLinks(); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			break
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("list links: %w", err)
 	}

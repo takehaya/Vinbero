@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -71,9 +72,14 @@ func (s *BdPeerServer) BdPeerDelete(
 		// exists, with nothing to trigger a repair (leftovers in that range
 		// are swept by the applier itself at startup). The unicast range
 		// holds the RT2 and plugin peers, which the owner check would refuse
-		// anyway.
+		// anyway. A flood slot another owner holds (an IMET peer of BGP, a
+		// plugin's peer) is not the operator's to delete: it is skipped, as
+		// BdPeerFlush does, not reported as a failure.
 		for i := bpf.FloodPeerRange.Base; i < bpf.FloodPeerRange.End(); i++ {
 			existed, err := s.mapOps.DeleteBdPeer(uint16(bdID), i)
+			if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+				continue
+			}
 			if err != nil {
 				resp.Errors = append(resp.Errors, &v1.OperationError{
 					TriggerPrefix: fmt.Sprintf("bd_%d_idx_%d", bdID, i),

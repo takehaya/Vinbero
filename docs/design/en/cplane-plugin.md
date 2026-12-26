@@ -534,6 +534,13 @@ would write back entries the failed apply had removed.
 The total of not-yet-applied declarations is capped at the same entry count and byte count as
 one GROUPS transaction. Keys are up to 512 bytes, and a group has up to 1,024 sources.
 
+Groups applied apart go in the order of the entries each set adds to what the plugin holds,
+fewest first (an entry a set takes over from a restored group adds none): removals and groups
+that shrink free their entries before a group that grows is checked against the quota. A replay
+that replaces every group of a plugin at its quota then applies the new groups that fit,
+instead of having every addition refused while the old entries are still there and nothing left
+until the retry.
+
 A commit of a declaration the host received returns success even if some groups could not be
 applied and were kept; the kept groups are named in the plugin's output status (output
 failure). The plugin does not resend the same declaration. A commit fails only when the host
@@ -740,8 +747,20 @@ local SIDs and EVPN entries that the previous run left
 ([daemon restart and restored groups](#daemon-restart-and-restored-groups)). Under `KEEP` and
 `REMOVE`, this deletion keeps the headend of groups that name sources. Even if the deletion
 fails, the groups that were to be deleted are removed from the record and are not written back
-by a later full apply. In addition to the worker's timer, the sweeper retries this deletion
-with an interval doubling from 1 second to 15 seconds.
+by a later full apply. A MUP uplink that cannot be deleted does not keep the EVPN FDB entries
+and BD peers forwarding, an FDB entry that cannot be deleted keeps only the BD peer it points
+at, and service entries that cannot be deleted do not keep the headends: the others are deleted
+all the same, and the deletion reports the failure. The other flushes (unregistration, a
+narrowed scope) do the same. A composition prunes the uplinks and the EVPN entries it no longer
+names separately, and when an uplink cannot be written it still writes its EVPN entries. A
+composition that names EVPN entries, though, writes them only after a prune that succeeded, and
+deleting a stale BD peer deletes the MACs that point at it, those the composition moves to
+another peer included. So when an uplink or an FDB entry it no longer names cannot be deleted,
+it deletes the FDB entries it no longer names and keeps its stale BD peers until the retry.
+When a stale BD peer cannot be deleted, it stops there: the stale peers deleted before it and
+the MACs that pointed at them or at the peer that failed stay deleted, and its new peers and
+moved MACs are not written until a prune succeeds. In addition to the worker's timer, the
+sweeper retries this deletion with an interval doubling from 1 second to 15 seconds.
 
 When an instance traps, the transaction is discarded. Under `KEEP` and `REMOVE`, outputs that
 name no sources are deleted, and groups that name sources are kept and declared again in the
@@ -914,7 +933,8 @@ states all of the plugin's EVPN entries each time.
   composition declares but could not write yet is one of them, and the retry of the
   composition writes that MAC. A kept peer goes together with the owner's FDB entries that
   still point at it. Whatever happens to the replay, they are deleted once the hold after
-  settlement is over. A deletion that fails is tried again every second.
+  settlement is over. A deletion that fails is tried again every second; a kept FDB entry that
+  cannot be deleted keeps only the peer it points at.
 - Until they are deleted, the kept entries are held beside the declared ones, so for that
   time the owner can hold more forwarding entries than `quotas.max_headend_entries` allows.
 - A flush of the owner (unregistration, registering again while running) deletes the kept
@@ -978,6 +998,11 @@ What crosses the boundary is byte buffers in linear memory, with protobuf carryi
 structure (`proto/vinbero/v1/cplane_plugin.proto`). Buffers are owned by the guest; the
 host has the guest's alloc reserve space before it writes. After a call returns, the host
 holds no reference to guest memory, because linear memory can move when it grows.
+The host calls the guest's `free` for the input buffer it wrote, after the call returns,
+and for the status buffer `handle_events` returned, after it has copied it. The guest must
+not free either: a second `free` of one region makes an allocator with a free list hand
+out the same address twice. After a call that failed (a trap, an exit, a timeout or a cancelled caller), the
+host calls nothing in the guest again, `free` included, and the instance is failed.
 
 What the guest exports:
 
@@ -1538,6 +1563,13 @@ plugin that misreads its grants only gets its declarations refused; what it can 
 grow.
 Detecting in `configure` that a configuration value disagrees with the grants, and failing, is
 the plugin's choice; doing so lets the operator notice the mistake at registration time.
+When a WASM guest's `configure` returns nonzero, the registration is refused with
+`INVALID_ARGUMENT`, and the error carries the last warning or error line the guest logged
+during `configure` (the Go SDK logs the error `Configure` returned), as valid UTF-8 of at most 512 bytes, whether
+or not the log's rate limit let it through, with control and format characters and line
+and paragraph separators turned into spaces. A
+`configure` that traps or runs out of time is `INTERNAL`, and its error carries the same line.
+A native controller's error is carried as it is.
 
 A guest that does not import `grants` runs independently of this function. A guest that does not
 call the Go SDK's `guest.Grants()` does not include the import at all. A guest that imports it is
@@ -1633,12 +1665,13 @@ So taking and releasing claims is matched against the flow of routes.
   the built-in applier at the release itself, without waiting for a path to change. This holds
   for unregister, for forget, and for an upgrade that drops a behavior (once the registration
   has taken over). The claim goes before that hand-over: an upgrade drops it when it
-  subscribes, unregister just before. A path carrying the released codepoint that changes in
-  between is delivered then, like any path re-evaluated after the release, and the release
-  leaves it delivered.
-  Because the flush comes first, the owner collision the claim was preventing (the plugin's
+  subscribes, unregister just before. A path carrying the released codepoint that is
+  re-evaluated in between, because it or another path of its prefix changed, is delivered then,
+  like any path re-evaluated after the release, and the release leaves it delivered.
+  On unregister, because the flush comes first, the owner collision the claim was preventing (the plugin's
   writes and the built-in install fighting over the same prefix, while an entry with the
-  wrong meaning keeps carrying traffic) does not happen. But all the flush guarantees is that
+  wrong meaning keeps carrying traffic) does not happen. An upgrade does not flush the owner's
+  state first. But all the flush guarantees is that
   there is no collision. The built-in applier applies its own ECMP / steering / encap rules,
   and the mode, segment list or source the plugin may have declared in its headend are not
   reproduced. The operating condition remains that entries installed by churn after unregister

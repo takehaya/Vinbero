@@ -140,7 +140,7 @@ func scanKey(stack []frame, token json.Token) ([]frame, error) {
 	top.keys[key] = true
 	top.key, top.value = key, top.elem
 	if top.typ != nil {
-		field, ok := fieldType(top.typ, key)
+		field, ok := fieldType(top.typ, key, false)
 		if !ok {
 			return nil, fmt.Errorf("configuration: unknown key %q", path)
 		}
@@ -244,32 +244,39 @@ func arrayLen(t reflect.Type) int {
 	return -1
 }
 
-// fieldType finds the field encoding/json would decode key into, requiring
-// the json name to match exactly. Embedded structs contribute their fields.
-func fieldType(t reflect.Type, key string) (reflect.Type, bool) {
-	for i := 0; i < t.NumField(); i++ {
-		f := t.Field(i)
-		tag := f.Tag.Get("json")
-		name, _, _ := strings.Cut(tag, ",")
-		if name == "-" && tag == "-" {
-			continue
-		}
-		if f.Anonymous && name == "" {
-			if embedded := embeddedStruct(f.Type); embedded != nil {
-				if field, ok := fieldType(embedded, key); ok {
-					return field, true
-				}
+// Search embedded structs breadth first so shallower fields win. Visit a
+// type once per key, even when a struct embeds a pointer to itself. Decode
+// requires an exact match, while UnknownKeys also accepts a folded name.
+func fieldType(t reflect.Type, key string, fold bool) (reflect.Type, bool) {
+	queue := []reflect.Type{t}
+	seen := map[reflect.Type]bool{t: true}
+	for len(queue) > 0 {
+		t, queue = queue[0], queue[1:]
+		for i := range t.NumField() {
+			f := t.Field(i)
+			tag := f.Tag.Get("json")
+			if tag == "-" {
 				continue
 			}
-		}
-		if !f.IsExported() {
-			continue
-		}
-		if name == "" {
-			name = f.Name
-		}
-		if name == key {
-			return f.Type, true
+			name, _, _ := strings.Cut(tag, ",")
+			if f.Anonymous && name == "" {
+				if inner := embeddedStruct(f.Type); inner != nil {
+					if !seen[inner] {
+						seen[inner] = true
+						queue = append(queue, inner)
+					}
+					continue
+				}
+			}
+			if !f.IsExported() {
+				continue
+			}
+			if name == "" {
+				name = f.Name
+			}
+			if name == key || (fold && strings.EqualFold(name, key)) {
+				return f.Type, true
+			}
 		}
 	}
 	return nil, false

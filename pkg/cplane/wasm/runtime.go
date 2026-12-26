@@ -165,6 +165,11 @@ type Instance struct {
 	logWindow  time.Time
 	logCount   int
 	logDropped int
+	// configuring is set while configure runs; configureReason then holds
+	// the last warning or error line the guest wrote, which a refused
+	// configuration is reported with.
+	configuring     bool
+	configureReason string
 	// applyLog bounds the warnings a refused apply call writes.
 	applyLog RepeatLog
 
@@ -553,14 +558,31 @@ func (i *Instance) configure(ctx context.Context, blob []byte) error {
 	if len(blob) > i.limits.MaxBufferBytes {
 		return fmt.Errorf("%w: config is %d bytes, limit %d", ErrAdmission, len(blob), i.limits.MaxBufferBytes)
 	}
-	rc, err := i.callWithBuffer(ctx, fn, blob)
+	var reason string
+	rc, err := i.callWithBuffer(ctx, fn, blob, &reason)
 	if err != nil {
+		if reason != "" {
+			return fmt.Errorf("wasm: %s: %w (the plugin last logged: %s)", ExportConfigure, err, reason)
+		}
 		return fmt.Errorf("wasm: %s: %w", ExportConfigure, err)
 	}
-	if rc != 0 {
+	if rc == 0 {
+		return nil
+	}
+	if reason == "" {
 		return fmt.Errorf("%w: %s rejected the config (status %d)", ErrAdmission, ExportConfigure, int32(rc))
 	}
-	return nil
+	return fmt.Errorf("%w: %s rejected the config (status %d): %s", ErrAdmission, ExportConfigure, int32(rc), reason)
+}
+
+// watchConfigureReason starts or stops keeping the guest's last warning or
+// error line, and returns the line kept so far.
+func (i *Instance) watchConfigureReason(on bool) string {
+	i.logMu.Lock()
+	defer i.logMu.Unlock()
+	reason := i.configureReason
+	i.configuring, i.configureReason = on, ""
+	return reason
 }
 
 // HandleEvents delivers a serialized event batch and returns the guest's
@@ -575,7 +597,7 @@ func (i *Instance) HandleEvents(ctx context.Context, batch []byte) ([]byte, erro
 	if fn == nil {
 		return nil, fmt.Errorf("wasm: module exports no %s", ExportHandleEvents)
 	}
-	packed, err := i.callWithBuffer(ctx, fn, batch)
+	packed, err := i.callWithBuffer(ctx, fn, batch, nil)
 	if err != nil {
 		return nil, fmt.Errorf("wasm: %s: %w", ExportHandleEvents, err)
 	}
@@ -634,12 +656,13 @@ func (i *Instance) refuseAfterFailure(export string) error {
 }
 
 // callWithBuffer copies buf into guest memory, calls fn(ptr, len), and
-// frees the region afterwards.
+// frees the region afterwards. For configure, capture only what fn logs:
+// alloc and free can each log unrelated warnings of their own.
 //
 // The guest allocates and the host writes: the alternative, letting the
 // host pick an address, would mean the host deciding what is free inside
 // an allocator it does not own.
-func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []byte) (uint64, error) {
+func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []byte, configureReason *string) (uint64, error) {
 	if len(buf) > i.limits.MaxBufferBytes {
 		return 0, fmt.Errorf("buffer is %d bytes, limit %d", len(buf), i.limits.MaxBufferBytes)
 	}
@@ -667,7 +690,13 @@ func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []by
 	}
 
 	i.stderr.reset()
+	if configureReason != nil {
+		i.watchConfigureReason(true)
+	}
 	res, err := fn.Call(callCtx, uint64(ptr), uint64(len(buf)))
+	if configureReason != nil {
+		*configureReason = i.watchConfigureReason(false)
+	}
 	if callFailed(callCtx, err) {
 		return 0, i.classify(callCtx, err)
 	}
@@ -680,8 +709,10 @@ func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []by
 // freeGuest returns a region to the guest allocator, best effort: the call
 // is already over, so a failing free is logged rather than returned. Like
 // any failed call it leaves the instance failed, and the next call is
-// refused. After a call that failed, the guest is not called at all: its
-// allocator is in whatever state the trap left it.
+// refused with an error that names the free. After a call that failed, the
+// guest is not called at all: its allocator is in whatever state the trap
+// left it. The log is a warning, written at most once per instance, since
+// it says why the plugin stops.
 func (i *Instance) freeGuest(ctx context.Context, ptr, length uint32) {
 	if ptr == 0 || length == 0 || i.failure != nil {
 		return
@@ -692,9 +723,14 @@ func (i *Instance) freeGuest(ctx context.Context, ptr, length uint32) {
 	}
 	callCtx, cancel := i.callContext(ctx)
 	defer cancel()
-	if _, err := freeFn.Call(callCtx, uint64(ptr), uint64(length)); err != nil {
-		i.logger.Debug("plugin free failed", zap.Error(i.classify(callCtx, err)))
+	_, err := freeFn.Call(callCtx, uint64(ptr), uint64(length))
+	if !callFailed(callCtx, err) {
+		return
 	}
+	if err == nil {
+		err = callCtx.Err()
+	}
+	i.logger.Warn("plugin free failed", zap.Error(i.classify(callCtx, fmt.Errorf("%s: %w", ExportFree, err))))
 }
 
 // callContext applies the per-call budget. Cancelling it closes the

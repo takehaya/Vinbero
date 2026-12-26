@@ -3,6 +3,7 @@ package netresource
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -175,22 +176,53 @@ func addL3mdevRule(family int) error {
 }
 
 // ensureL3mdevRule adds the l3mdev rule to each family that has none, and
-// logs what it added and why (reason).
+// logs what it added and why (reason). A family the host does not have (IPv6
+// on a host booted with ipv6.disable=1) is skipped with one log line: the
+// rule is kept for the other family, and the VRF is still usable there.
 func (m *ResourceManager) ensureL3mdevRule(reason string) error {
 	for _, f := range l3mdevFamilies {
-		rules, err := m.cachedListRules(f.family)
-		if err != nil {
-			return fmt.Errorf("list %s rules: %w", f.name, err)
-		}
-		added, err := m.addL3mdevRuleIfMissing(f.family, f.name, rules, reason)
-		if err != nil {
+		if err := m.ensureL3mdevRuleFamily(f.family, f.name, reason); err != nil {
 			return err
-		}
-		if added {
-			m.invalidateRuleCache(f.family)
 		}
 	}
 	return nil
+}
+
+// ensureL3mdevRuleFamily is ensureL3mdevRule for one family.
+func (m *ResourceManager) ensureL3mdevRuleFamily(family int, name, reason string) error {
+	rules, err := m.cachedListRules(family)
+	if err != nil {
+		if m.skipMissingFamily(family, name, err) {
+			return nil
+		}
+		return fmt.Errorf("list %s rules: %w", name, err)
+	}
+	added, err := m.addL3mdevRuleIfMissing(family, name, rules, reason)
+	if err != nil {
+		if m.skipMissingFamily(family, name, err) {
+			return nil
+		}
+		return err
+	}
+	if added {
+		m.invalidateRuleCache(family)
+	}
+	return nil
+}
+
+// skipMissingFamily reports whether err says the host has no IPv6, which is
+// not a failure of the caller: ipv6.disable=1 registers no IPv6 rule
+// handlers, and rtnetlink answers EAFNOSUPPORT or EOPNOTSUPP. It logs that
+// once.
+func (m *ResourceManager) skipMissingFamily(family int, name string, err error) bool {
+	if family != unix.AF_INET6 || !(errors.Is(err, unix.EAFNOSUPPORT) || errors.Is(err, unix.EOPNOTSUPP)) {
+		return false
+	}
+	if m.warnL3mdevOnce("no ipv6 family") {
+		m.logger.Info("IPv6 is not available on this host; the l3mdev rule is kept for IPv4 only",
+			zap.String("family", name), zap.Error(err))
+	}
+	return true
 }
 
 // addL3mdevRuleIfMissing adds the family's l3mdev rule when rules (the

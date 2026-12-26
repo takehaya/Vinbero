@@ -514,6 +514,12 @@ group を全量で適用することがあります。map を
 消した entry を書き戻すためです。まだ適用していない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
 です。key は 512 byte まで、source は group あたり 1,024 個までです。
 
+分けて適用する group は、plugin が今持つ entry に足す数の少ない組から順に適用します
+(復元した group から引き継ぐ entry は数に入れません)。削除する group と entry の減る
+group が先に entry を空け、その後で増える group を quota と照らします。quota いっぱいの
+plugin の group を replay ですべて入れ替えるときも、入る分の新しい group は適用されます。
+古い entry が残るうちにすべての追加を拒否し、再試行まで何も残らない、ということはありません。
+
 host が受け取った宣言の commit は、適用できずに残した group があっても成功を
 返し、残した group は plugin の出力の状態 (output failure) に名前が出ます。
 plugin は同じ宣言を送り直しません。commit が失敗するのは host が何も受け取ら
@@ -716,6 +722,17 @@ cleanup を保留にして公開を止めます。例外は 1 つです。daemon
 ([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。`KEEP` と
 `REMOVE` では、この削除は source を挙げる group の headend を残します。削除が
 失敗しても、消すはずだった group は記録から外し、後の全量 apply で書き戻しません。
+MUP の uplink を消せなくても EVPN の FDB entry と BD peer は消します。FDB entry を
+消せないときに残すのは、その entry が指す BD peer だけです。service entry を消せなくても
+headend は消します。ほかのものは消したうえで、失敗を返します。ほかの flush (登録の解除、
+scope の縮小) も同じです。composition は、挙げなくなった uplink と EVPN の entry を別々に
+消し、uplink を書けないときも EVPN の entry は書きます。ただし EVPN の entry を挙げる
+composition は、prune が成功した後にしかそれを書きません。また、古い BD peer を消すと、
+それを指す MAC も消えます。composition が別の peer へ移す MAC も含みます。そのため、
+挙げなくなった uplink か FDB entry を消せないときは、挙げなくなった FDB entry だけを消し、
+古い BD peer は再試行まで残します。古い BD peer を消せないときはそこで止まります。それより
+前に消した古い peer と、それらか消せなかった peer を指していた MAC は消えたままで、新しい
+peer と移す MAC は prune が成功するまで書きません。
 この削除は、worker の timer に加えて sweeper も 1 秒から 15 秒まで間隔を倍に
 しながら再試行します。
 
@@ -881,7 +898,8 @@ plugin の EVPN の entry を毎回すべて述べるので、印は要りませ
   composition が宣言したのにまだ書き込めていない残した FDB entry も、このとき消し、
   composition の再試行で書きます。残した peer は、それをまだ指している owner の
   FDB entry とともに消します。replay がどうなっても、決まってから同じ期限がたてば消します。
-  消せなかった分は 1 秒ごとに消し直します。
+  消せなかった分は 1 秒ごとに消し直します。消せない残した FDB entry が残すのは、その entry が
+  指す peer だけです。
 - 残した entry は、消えるまで、宣言した entry に加えて owner が持ちます。その間は、
   owner が持つ転送の entry の数が `quotas.max_headend_entries` を超える場合があります。
 - owner の flush (登録解除、動いている間の再登録) は、残した entry もほかの状態と
@@ -940,6 +958,12 @@ operator から見える制限は次の 3 つです。
 は guest の alloc に確保させてから書きます。呼び出しが返った後、host は
 guest memory への参照を持ちません。linear memory は grow で移動しうる
 ためです。
+host が書いた入力の buffer は呼び出しが返った後に、`handle_events` が返した
+status の buffer は host が写した後に、host が guest の `free` を呼んで返します。
+guest はどちらも解放しません。同じ領域を 2 回 `free` すると、free list を持つ
+allocator は同じ番地を 2 か所に渡します。
+呼び出しが失敗した後 (trap、exit、時間切れ、呼び出し元の取り消し) は、host は `free` も含めて guest を
+二度と呼ばず、instance は失敗した状態になります。
 
 guest が export するもの。
 
@@ -1473,6 +1497,12 @@ grants は plugin への情報であって、権限ではありません。host 
 grants を誤読しても宣言が拒否されるだけで、書ける範囲は広がりません。
 設定の値が grants と食い違うことを `configure` で検出して失敗させるのは plugin の
 判断で、こうすると operator は登録時点で誤りに気付けます。
+WASM の guest の `configure` が 0 以外を返すと、登録は `INVALID_ARGUMENT` で拒否され、
+error には guest が `configure` の中で最後に出した warning か error の log の行が
+有効な UTF-8 の 512 byte 以内で入ります (Go SDK は `Configure` が返した error を log に出します)。
+log の rate limit でその行が log に出なかったときも同じで、制御文字、書式文字、行と段落の区切り文字は空白に変わります。
+trap したか時間切れになった `configure` は `INTERNAL` で、その error にも同じ行が入ります。
+native の controller の error はそのまま入ります。
 
 `grants` を import しない guest はこの関数と無関係に動きます。Go SDK の
 `guest.Grants()` を呼ばない guest には import 自体が入りません。import した
@@ -1563,12 +1593,12 @@ service SID として自分の owner で install します。plugin が同じ pr
   扱われます。claim を持つ path が VRF から締め出していた同じ prefix の別の path は、
   path の変化を待たず、解放の時点で built-in に渡します。unregister、forget、behavior を
   外す upgrade (登録が引き継いだ後) のどれでも同じです。claim はこの受け渡しより先に
-  外れます。upgrade では subscribe の時点、unregister では直前です。その間に変化した、
-  解放した codepoint を持つ path は、解放後に再評価された経路と同じくその時点で
-  built-in に配られ、解放の時点でも配られたままにします。
-  flush が先なので、claim が防いでいた owner 衝突 -- plugin の
+  外れます。upgrade では subscribe の時点、unregister では直前です。解放した codepoint を
+  持つ path が、その間に自身か同じ prefix の別 path の変化で再評価されると、解放後に
+  再評価された経路と同じくその時点で built-in に配られ、解放の時点でも配られたままにします。
+  unregister では flush が先なので、claim が防いでいた owner 衝突 -- plugin の
   書き込みと built-in の install が同じ prefix を奪い合い、誤った意味の entry が
-  traffic を運び続けること -- は起きません。ただし flush が保証するのは衝突が
+  traffic を運び続けること -- は起きません。upgrade は owner の状態を先に flush しません。ただし flush が保証するのは衝突が
   無いことまでです。built-in は自身の ECMP / steering / encap 規則で適用し、plugin が
   headend で宣言していたかもしれない mode や segment list や source は再現され
   ません。unregister 後の churn で入る entry は旧 plugin のものと転送の形が違い
