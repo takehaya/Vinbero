@@ -227,8 +227,8 @@ func (a *Applier) removeEarlierRunUnicast() {
 // pending removal. A route this run holds is skipped: a prefix a peer
 // announces, one whose route this run wrote, and one already pending, so
 // another listing does not try it again before the unicast pass runs. It
-// holds the unicast lock for one route at a time, so a route that arrives
-// meanwhile waits for one removal at most.
+// releases the unicast lock after each prefix so a concurrent announcement
+// can install its route between removals.
 func (a *Applier) removeListedUnicast(routes []fib.Route, tried map[netip.Prefix]struct{}) (removed int, failed []error) {
 	for _, r := range routes {
 		if _, done := tried[r.Prefix]; done {

@@ -222,9 +222,18 @@ func TestUnicastSweepRelistLetsAnnouncementIn(t *testing.T) {
 	f := &partialFib{kernelFib: newKernelFib(old...), plan: []string{"fail"}}
 	a := newUnicastApplier(t, f, true, zap.NewNop())
 	first := make(chan struct{})
+	ready := make(chan struct{})
 	var once sync.Once
 	f.onWrite = func() {
-		once.Do(func() { close(first) })
+		once.Do(func() {
+			close(first)
+			<-ready
+		})
+		// The only write that could start after the last delete is the
+		// announcement. Check here, before it releases the unicast lock.
+		if n := f.deleteCount(); n >= len(old) {
+			t.Errorf("the announcement was written after %d removals, want fewer than %d", n, len(old))
+		}
 		time.Sleep(10 * time.Millisecond)
 	}
 	done := make(chan error, 1)
@@ -232,12 +241,14 @@ func TestUnicastSweepRelistLetsAnnouncementIn(t *testing.T) {
 		_, err := a.SweepRetained()
 		done <- err
 	}()
-	<-first
-	p := netip.MustParsePrefix("2001:db8:ffff::/48")
-	announceUnicast(a, p)
-	if n := f.deleteCount(); n >= len(old) {
-		t.Errorf("the announcement was written after %d removals, want fewer than %d", n, len(old))
+	select {
+	case <-first:
+	case err := <-done:
+		t.Fatalf("sweep ended before the first delete: %v", err)
 	}
+	p := netip.MustParsePrefix("2001:db8:ffff::/48")
+	close(ready)
+	announceUnicast(a, p)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
