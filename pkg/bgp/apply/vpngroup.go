@@ -441,9 +441,17 @@ func (t *vpnGroupTable) reset() bool {
 	}
 
 	// The kept groups are known from the owner table even if the group
-	// table cannot be read below: allocate above them either way.
-	for _, id := range t.retainedIDs {
-		t.nextID = max(t.nextID, id)
+	// table cannot be read below: allocate above them either way. So are
+	// the groups whose delete failed, which the group table may no longer
+	// list (the delete can fail after it removed the group but not its
+	// paths): handed to a route of this run before the tracked pass deletes
+	// them, such an id would keep the earlier paths, and the sr_policy_map
+	// entries they name, past that pass. An id at or above esGroupIDBase is
+	// not this allocator's (see below).
+	for _, id := range slices.Concat(t.retainedIDs, t.staleIDs) {
+		if id < esGroupIDBase {
+			t.nextID = max(t.nextID, id)
+		}
 	}
 	groups, err := t.ecmp.ListEcmpGroups()
 	if err != nil {
@@ -469,9 +477,9 @@ func (t *vpnGroupTable) reset() bool {
 }
 
 // retryStaleGroupsLocked deletes again the earlier run's groups that the start
-// could not (vpnGroupTable.reset), and returns how many still fail. An id a
-// destination of this run holds is this run's group by now, written over the
-// earlier one, and is left to it. Once the last is gone, the sr_policy_map
+// could not (vpnGroupTable.reset), and returns how many still fail. No
+// destination of this run holds one of their ids: reset keeps them off the
+// allocator. Once the last is gone, the sr_policy_map
 // entries of the earlier run that only their paths named are unreferenced,
 // and the SR Policy table's retry removes them as the start does
 // (removeEarlierRun). Callers hold vpnMu.
@@ -480,16 +488,9 @@ func (a *Applier) retryStaleGroupsLocked() int {
 	if len(t.staleIDs) == 0 {
 		return 0
 	}
-	inUse := make(map[uint32]struct{}, len(t.dests))
-	for _, d := range t.dests {
-		inUse[d.groupID] = struct{}{}
-	}
 	owner := t.groupOwner()
 	var kept []uint32
 	for _, id := range t.staleIDs {
-		if _, ok := inUse[id]; ok {
-			continue
-		}
 		err := t.ecmp.DeleteEcmpGroup(id, owner)
 		switch {
 		case errors.Is(err, bpf.ErrEntryOwnerMismatch):

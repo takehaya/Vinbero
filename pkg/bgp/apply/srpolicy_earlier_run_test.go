@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -241,5 +242,71 @@ func TestNewApplier_RetriesEarlierRunGroupDelete(t *testing.T) {
 	}
 	if _, ok := dp.policies[5]; ok {
 		t.Fatal("sr_policy_map[5], which only the deleted group named, is still there")
+	}
+}
+
+// partialGroupDeleteDP fails the first delete of group 1 after it removed
+// the group's metadata but not its path, which names sr_policy_map[5]: the
+// group listing omits 1 from then on. Writing group 1 again overwrites that
+// path, and the second delete removes it.
+type partialGroupDeleteDP struct {
+	*srPolicyRefDP
+	deletes int
+}
+
+func (d *partialGroupDeleteDP) DeleteEcmpGroup(id uint32, owner bpf.OwnerTag) error {
+	if id == 1 {
+		d.deletes++
+		if d.deletes == 1 {
+			delete(d.ecmpGroups, id)
+			return errors.New("delete ecmp_path_map[1,0] failed")
+		}
+		delete(d.refs, 5)
+	}
+	return d.srPolicyRefDP.DeleteEcmpGroup(id, owner)
+}
+
+func (d *partialGroupDeleteDP) PutEcmpGroup(id uint32, paths []bpf.EcmpPath, owner bpf.OwnerTag) error {
+	if id == 1 {
+		delete(d.refs, 5)
+	}
+	return d.srPolicyRefDP.PutEcmpGroup(id, paths, owner)
+}
+
+// The id of an earlier run's group whose delete failed stays off the
+// allocator even when the group listing no longer shows it: a route waiting
+// for the source locator took it otherwise, the tracked pass took the group
+// for this run's and gave up its delete, and the sr_policy_map entry only
+// the earlier path named stayed after the route's write overwrote that path.
+func TestNewApplier_PartlyDeletedEarlierGroupKeepsItsID(t *testing.T) {
+	dp := &partialGroupDeleteDP{srPolicyRefDP: &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{5: {}}}}
+	dp.policies[5] = []netip.Addr{netip.MustParseAddr("fc00:dead::1")}
+	dp.ecmpGroups = map[uint32][]bpf.EcmpPath{1: {{Entry: &bpf.HeadendEntry{PolicyId: 5}}}}
+	dp.ecmpOwners[1] = bpf.OwnerBGPVPNGroup(65000)
+	mgr := locator.NewManager()
+	a := NewApplier(dp, mgr, vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	t.Cleanup(a.Close)
+	const prefix = "10.1.0.0/24"
+	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false)) // waits for the locator
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("tracked pass: %v", err)
+	}
+	if dp.deletes != 2 {
+		t.Fatalf("group 1 of the earlier run deleted %d times, want a retry by the tracked pass", dp.deletes)
+	}
+	loc, _ := testLocatorManager(t).Get("LOC1")
+	if err := mgr.Add(&loc); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := a.ReconcileTracked(); err != nil {
+			t.Fatalf("tracked pass: %v", err)
+		}
+	}
+	if id := dp.v4created[prefix].GroupId; id == 1 {
+		t.Fatalf("%s took group id 1 of the earlier run's group whose delete failed", prefix)
+	}
+	if _, ok := dp.policies[5]; ok {
+		t.Fatal("sr_policy_map[5], which only the earlier run's group named, is still there")
 	}
 }
