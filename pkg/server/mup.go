@@ -471,7 +471,7 @@ func (s *MupServer) MupDelete(
 // deleteOneLocked removes the route's record for the batch b and withdraws
 // the route once the removal is saved. The caller holds s.opMu.
 func (s *MupServer) deleteOneLocked(ctx context.Context, b *routeBatch, r *v1.BgpMupRoute) error {
-	mr, err := parseMUPRoute(r)
+	mr, err := parseMUPRouteKey(r)
 	if err != nil {
 		return err
 	}
@@ -485,6 +485,11 @@ func (s *MupServer) deleteOneLocked(ctx context.Context, b *routeBatch, r *v1.Bg
 		return nil
 	}
 	prev, existed, removed := s.removePersistedLocked(b, key)
+	if !existed && len(removed) == 0 {
+		if err := t2stOtherTEIDLen(r, mr, s.hasMUPRouteAnywhere); err != nil {
+			return err
+		}
+	}
 	b.after(func(ctx context.Context) error {
 		if err := withdrawMUPRoute(ctx, s.advertiser, mr); err != nil {
 			if existed || len(removed) > 0 {
@@ -495,6 +500,40 @@ func (s *MupServer) deleteOneLocked(ctx context.Context, b *routeBatch, r *v1.Bg
 		}
 		return nil
 	})
+	return nil
+}
+
+// hasMUPRouteAnywhere reports whether this service or BgpRouteService holds
+// a route under key, restored or not.
+func (s *MupServer) hasMUPRouteAnywhere(key mupLocalKey) bool {
+	return s.HasRoute(key) || (s.conflictCheck != nil && s.conflictCheck(key))
+}
+
+// t2stOtherTEIDLen refuses the delete or the withdraw r of a T2ST that
+// matches no route (mr, parsed from r) when stored holds one with the same
+// RD, endpoint and TEID, the TEID of r as it was given, under another
+// teid_len: the request removes nothing, and the error names the teid_len
+// to use. A route whose TEID only shares the leading bits of r's is
+// another route (a shorter TEID prefix that covers r's), not a mistyped
+// length, so a delete repeated after its route is gone stays a success, as
+// does a key with no route at all. A TEID with zero bits at its end
+// can be the TEID of routes of several lengths, and a repeated delete of
+// one of them is then refused, naming another: the error only reports that
+// route, it does not ask for its removal. It makes one lookup per length
+// (33), each as costly as the conflict check a delete already makes.
+func t2stOtherTEIDLen(r *v1.BgpMupRoute, mr bgp.MUPRoute, stored func(mupLocalKey) bool) error {
+	teid := r.GetTeid()
+	if mr.Type != bgp.MUPRouteTypeT2ST {
+		return nil
+	}
+	for l := uint8(0); l <= 32; l++ {
+		other := mr
+		other.TEIDLen = l
+		other.TEID = teid
+		if l != mr.TEIDLen && bgp.MaskT2STTEID(teid, l) == teid && stored(mupKeyFor(other)) {
+			return fmt.Errorf("no T2ST %s with teid_len %d, so nothing was removed; a T2ST with this RD, endpoint and TEID has teid_len %d", mupRouteID(r), mr.TEIDLen, l)
+		}
+	}
 	return nil
 }
 

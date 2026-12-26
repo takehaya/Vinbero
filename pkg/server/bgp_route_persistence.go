@@ -191,13 +191,15 @@ func persistBgpDelete[K comparable, V any](b *routeBatch, p *bgpRoutePersistence
 }
 
 // withdrawAfterSave withdraws the route of d once the batch saved its
-// removal, and puts the records back when the withdraw fails.
+// removal, and puts the records back when the withdraw fails. A route
+// another producer holds is a failure only when d removed no record of the
+// operator's (withdrawnRecord).
 func withdrawAfterSave[K comparable, V any](b *routeBatch, d bgpDeletion[K, V], withdraw func(context.Context) error) {
 	if d.repeat {
 		return
 	}
 	b.after(func(ctx context.Context) error {
-		if err := withdraw(ctx); err != nil {
+		if err := withdrawnRecord(withdraw(ctx), d.changed()); err != nil {
 			d.reinsert(b)
 			return err
 		}
@@ -311,6 +313,12 @@ func (s *BgpRouteServer) HasMupRoute(key mupLocalKey) bool {
 		}
 	}
 	return false
+}
+
+// hasMUPRouteAnywhere reports whether this service or MupService holds a
+// route under key, restored or not.
+func (s *BgpRouteServer) hasMUPRouteAnywhere(key mupLocalKey) bool {
+	return s.HasMupRoute(key) || (s.mupConflictCheck != nil && s.mupConflictCheck(key))
 }
 
 func (s *BgpRouteServer) HasSrPolicy(key bgp.SRPolicyKey) bool {

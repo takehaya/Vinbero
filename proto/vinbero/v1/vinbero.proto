@@ -537,7 +537,10 @@ message BdPeerCreateResponse {
 }
 
 message BdPeerDeleteRequest {
-  repeated uint32 bd_ids = 1; // Delete all peers for these BD IDs
+  // Delete the operator's peers of these BD IDs. The flood peers that BGP
+  // (IMET routes) or a plugin installed stay and are not errors, as with
+  // BdPeerFlush.
+  repeated uint32 bd_ids = 1;
 }
 message BdPeerDeleteResponse {
   repeated uint32 deleted_bd_ids = 1;

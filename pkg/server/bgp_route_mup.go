@@ -116,6 +116,33 @@ func parseMUPRoute(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
 	return canonicalizeMUPRoute(mr), nil
 }
 
+// parseMUPRouteKey is parseMUPRoute for a delete or a withdraw, which read
+// only the route type and the fields of its key (mup.proto): it fills in and
+// checks those alone. A route sent back with a QFI, RQI or segment id out of
+// range is still removed. A T2ST's teid_len is part of its key, and is
+// checked as on create.
+func parseMUPRouteKey(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
+	typ, err := mupRouteType(r.GetRouteType())
+	if err != nil {
+		return bgp.MUPRoute{}, err
+	}
+	mr := bgp.MUPRoute{Type: typ, RD: vpnid.Canonical(r.GetRd())}
+	switch typ {
+	case bgp.MUPRouteTypeISD, bgp.MUPRouteTypeT1ST:
+		mr.Prefix = r.GetPrefix()
+	case bgp.MUPRouteTypeDSD:
+		mr.Address = r.GetAddress()
+	case bgp.MUPRouteTypeT2ST:
+		if err := validateMUPRange(r.GetTeidLen(), 0, 0, 0); err != nil {
+			return bgp.MUPRoute{}, err
+		}
+		mr.Endpoint = r.GetEndpoint()
+		mr.TEID = r.GetTeid()
+		mr.TEIDLen = uint8(r.GetTeidLen())
+	}
+	return canonicalizeMUPRoute(mr), nil
+}
+
 // canonicalizeMUPRoute writes the key fields of mr in one form, so two
 // spellings of one NLRI are one route: the prefix with its host bits clear,
 // the address in its short form, and a T2ST's TEID with the bits past its
@@ -228,7 +255,7 @@ func (s *BgpRouteServer) BgpWithdrawMup(
 }
 
 func (s *BgpRouteServer) withdrawOneMupLocked(ctx context.Context, b *routeBatch, r *v1.BgpMupRoute) error {
-	mr, err := parseMUPRoute(r)
+	mr, err := parseMUPRouteKey(r)
 	if err != nil {
 		return err
 	}
@@ -239,6 +266,11 @@ func (s *BgpRouteServer) withdrawOneMupLocked(ctx context.Context, b *routeBatch
 	}
 	matchMup := matchMupKey(s.mup, key)
 	d := persistBgpDelete(b, s.persist, s.persist.mup, key, &s.persist.unrestored.Mup, matchMup)
+	if !d.repeat && !d.changed() {
+		if err := t2stOtherTEIDLen(r, mr, s.hasMUPRouteAnywhere); err != nil {
+			return err
+		}
+	}
 	withdrawAfterSave(b, d, func(ctx context.Context) error {
 		if err := withdrawMUPRoute(ctx, s.mup, mr); err != nil {
 			return err

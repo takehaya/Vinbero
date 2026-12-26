@@ -16,7 +16,8 @@ var (
 	ErrSessionNotStarted     = errors.New("bgp: session not started")
 	ErrSessionAlreadyStarted = errors.New("bgp: session already started")
 	// ErrAdvertisedByAnotherProducer refuses a route whose NLRI another
-	// producer of the same session already advertises.
+	// producer of the same session already advertises: its advertisement,
+	// and the operator's withdraw of it, which would leave it advertised.
 	ErrAdvertisedByAnotherProducer = errors.New("bgp: route already advertised by another producer")
 	ErrPeerNotFound                = errors.New("bgp: peer not found")
 	ErrPeerGroupNotFound           = errors.New("bgp: peer group not found")

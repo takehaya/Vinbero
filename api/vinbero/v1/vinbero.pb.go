@@ -3667,7 +3667,10 @@ type BdPeerDeleteRequest struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	BdIds []uint32 `protobuf:"varint,1,rep,packed,name=bd_ids,json=bdIds,proto3" json:"bd_ids,omitempty"` // Delete all peers for these BD IDs
+	// Delete the operator's peers of these BD IDs. The flood peers that BGP
+	// (IMET routes) or a plugin installed stay and are not errors, as with
+	// BdPeerFlush.
+	BdIds []uint32 `protobuf:"varint,1,rep,packed,name=bd_ids,json=bdIds,proto3" json:"bd_ids,omitempty"`
 }
 
 func (x *BdPeerDeleteRequest) Reset() {

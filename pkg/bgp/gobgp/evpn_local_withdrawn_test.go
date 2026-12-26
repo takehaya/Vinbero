@@ -277,8 +277,8 @@ func TestEVPNProducersKeepTheirRoutes(t *testing.T) {
 		if err := push[i](operator); !errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
 			t.Fatalf("operator push %d over the exporter's route = %v, want ErrAdvertisedByAnotherProducer", i, err)
 		}
-		if err := withdraw[i](operator); err != nil {
-			t.Fatalf("operator withdraw %d: %v", i, err)
+		if err := withdraw[i](operator); !errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
+			t.Fatalf("operator withdraw %d of the exporter's route = %v, want ErrAdvertisedByAnotherProducer", i, err)
 		}
 	}
 	if got := localEVPNNLRIs(t, srv); len(got) != 4 {
