@@ -531,7 +531,7 @@ SIDs, headend entries, BD peers and standalone aux indices owned by the slot sta
 
 A plugin slot is empty before a plugin is registered in it, after `plugin unregister`, or when startup fails to reload a recorded plugin (logged as `could not load a recorded XDP plugin again; its slot stays empty`, `an XDP plugin record could not be read; its slot stays empty` or `an XDP plugin registration did not complete before the daemon stopped; its slot stays empty until it is registered again`). When BGP auto-advertise is enabled, `plugin unregister` on an `endpoint` slot reconciles and withdraws exported routes for VRFs whose claimed SIDs dispatch to that slot before removing the program.
 
-Without an SRH, a packet reaches an `endpoint` slot only when its payload is IPv4, IPv6 or Ethernet; another payload continues to the headend stage from ingress, or returns to the kernel from a re-dispatch, without visiting the slot.
+Without an SRH, a packet reaches a plugin's `endpoint` slot only when its payload is IPv4, IPv6 or Ethernet; another payload continues to the headend stage from ingress, or returns to the kernel from a re-dispatch, without visiting the slot.
 
 Packets that match an entry pointing at an empty slot are handled as follows:
 

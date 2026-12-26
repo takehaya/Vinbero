@@ -531,7 +531,7 @@ vinbero -s http://127.0.0.1:8080 \
 
 plugin を登録する前、`plugin unregister` の後、または起動時に記録からの再 load に失敗したときは、plugin の slot は空になります。再 load に失敗すると、`could not load a recorded XDP plugin again; its slot stays empty`、`an XDP plugin record could not be read; its slot stays empty`、または `an XDP plugin registration did not complete before the daemon stopped; its slot stays empty until it is registered again` がログに出ます。BGP の auto-advertise が有効な場合、`endpoint` の slot への `plugin unregister` は program 削除の前に、その slot に向かう claimed SID を持つ VRF の広告経路を撤回します。
 
-SRH の無いパケットが `endpoint` の slot に届くのは、中身が IPv4、IPv6、Ethernet のときだけです。それ以外は入口では headend の判定に進み、再 dispatch では kernel へ戻り、slot は呼ばれません。
+SRH の無いパケットが plugin の `endpoint` slot に届くのは、中身が IPv4、IPv6、Ethernet のときだけです。それ以外は入口では headend の判定に進み、再 dispatch では kernel へ戻り、slot は呼ばれません。
 
 空の slot を指す entry に一致したパケットの扱いは次のとおりです。
 
