@@ -3,6 +3,7 @@ package bpf
 import (
 	"errors"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -180,5 +181,39 @@ func TestLocalCoverRace(t *testing.T) {
 				t.Fatalf("owner %q, %t, %v", got, ok, err)
 			}
 		})
+	}
+}
+
+// On older kernels a full trie requires a delete and reinsert. Even a
+// failed rollback must identify the lost headend, not just the new local.
+func TestLocalCoverFullTrieRollback(t *testing.T) {
+	for _, persistent := range []bool{false, true} {
+		m := newXDPTestHelper(t).mapOps
+		const route = "192.0.2.0/24"
+		const vrf = 7
+		if err := m.CreateHeadendV4In(vrf, route, &HeadendEntry{Mode: 1}, OwnerRPC); err != nil {
+			t.Fatal(err)
+		}
+		failures := []error{unix.ENOSPC, unix.ENOMEM, unix.ENOMEM}
+		if persistent {
+			failures = append(failures, unix.ENOMEM)
+		}
+		failLPMWrites(m, m.objs.HeadendV4Map, failures...)
+		err := m.PutLocalPrefix(vrf, netip.MustParsePrefix("192.0.2.1/32"))
+		if persistent {
+			if !errors.Is(err, unix.ENOMEM) || !strings.Contains(err.Error(), "lost headend "+route) || !strings.Contains(err.Error(), "vrf 7") {
+				t.Errorf("missing route loss diagnostic: %v", err)
+			}
+		} else {
+			if err != nil {
+				t.Errorf("transient failure: %v", err)
+			}
+			if got, err := m.GetHeadendV4Exact(vrf, route); err != nil || got.Mode != 1 || got.Flags&HeadendFlagCoversLocal == 0 {
+				t.Errorf("restored headend %+v, %v", got, err)
+			}
+		}
+		if got, ok, err := m.GetHeadendV4OwnerIn(vrf, route); err != nil || !ok || got != OwnerRPC {
+			t.Fatalf("owner %q, %t, %v", got, ok, err)
+		}
 	}
 }
