@@ -1120,9 +1120,14 @@ func (s *SidFunctionServer) claimUsidFunction(sidFunc *v1.SidFunction) (func(), 
 // match and make the claim a no-op, leaving the enclosing allocator free to
 // reissue the same CSID as a service SID.
 func (s *SidFunctionServer) longestCSIDLocator(sid netip.Addr) (locator.Locator, bool) {
+	return longestCSIDLocatorIn(s.locatorMgr.List(), sid)
+}
+
+// longestCSIDLocatorIn is longestCSIDLocator over the given locators.
+func longestCSIDLocatorIn(cands []locator.Locator, sid netip.Addr) (locator.Locator, bool) {
 	var best locator.Locator
 	found := false
-	for _, loc := range s.locatorMgr.List() {
+	for _, loc := range cands {
 		if (loc.Behavior != locator.BehaviorUSID && loc.Behavior != locator.BehaviorReplaceCSID) || !loc.Prefix.Contains(sid) {
 			continue
 		}
@@ -2773,8 +2778,9 @@ func (s *SidFunctionServer) SetOnClaimedSID(fn func(netip.Addr)) {
 // registered. Without this pass those functions stay free and the new locator
 // can reissue an address already present in sid_function_map.
 //
-// A failed claim rolls the locator back, so LocatorCreate either publishes
-// a locator whose pre-existing SIDs are all reserved or reports an error.
+// A failed claim or a failed save leaves nothing registered, so the caller
+// either gets a locator whose pre-existing SIDs are all reserved and which
+// the state file holds, or an error and no locator at all.
 func (s *SidFunctionServer) AddLocatorAndClaim(loc *locator.Locator) error {
 	if s.locatorMgr == nil {
 		return errors.New("locator manager is not wired up")
@@ -2784,40 +2790,41 @@ func (s *SidFunctionServer) AddLocatorAndClaim(loc *locator.Locator) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if err := s.locatorMgr.Add(loc); err != nil {
+	claims, err := s.installedClaims(*loc)
+	if err != nil {
 		return err
 	}
-	claimed, err := s.reconcileInstalledClaimsLocked(*loc)
-	// The locator is saved last, still under s.mu: a failed write rolls it
-	// back the way a failed claim does, so LocatorCreate succeeds only for a
-	// locator that is in the state file too.
-	if err == nil && s.locators != nil {
-		if serr := s.locators.SaveLocator(*loc); serr != nil {
-			err = fmt.Errorf("the locator is not created: %w", serr)
+	var commit func() error
+	if s.locators != nil {
+		commit = func() error {
+			if err := s.locators.SaveLocator(*loc); err != nil {
+				return fmt.Errorf("the locator is not created: %w", err)
+			}
+			return nil
 		}
 	}
-	// Roll back completely: the claims this pass did take have to go back
-	// too, or the bindings outlive the locator (Manager.Delete leaves them)
-	// and re-creating it fails on every one of them.
+	// The locator is saved before it becomes visible, and its pre-existing
+	// SIDs are taken with it in the same critical section: an allocation --
+	// the BGP exporter's among them -- cannot come from a locator the state
+	// file does not hold yet, and a rollback has nothing of anyone else's to
+	// drop.
+	bound, err := s.locatorMgr.AddAndCommit(loc, claims, commit)
 	if err != nil {
-		for _, sid := range claimed {
-			s.locatorMgr.ReleaseSID(sid)
-		}
-		_ = s.locatorMgr.Delete(loc.Name, true)
 		return err
 	}
 	if s.onClaimedSID != nil {
-		for _, sid := range claimed {
+		for _, sid := range bound {
 			s.onClaimedSID(sid)
 		}
 	}
 	return nil
 }
 
-// reconcileInstalledClaimsLocked reserves functions in loc for pre-existing
-// entries in sid_function_map and returns the bound SIDs for rollback.
-// Caller holds s.mu.
-func (s *SidFunctionServer) reconcileInstalledClaimsLocked(loc locator.Locator) ([]netip.Addr, error) {
+// installedClaims decides which functions of loc the SIDs already installed
+// inside it hold, longest prefix first, one claim per function. The locator
+// is not registered yet, so it is added to the locators a claim can look
+// for. Caller holds s.mu.
+func (s *SidFunctionServer) installedClaims(loc locator.Locator) ([]locator.SIDClaim, error) {
 	if s.mapOps == nil {
 		return nil, nil
 	}
@@ -2825,19 +2832,26 @@ func (s *SidFunctionServer) reconcileInstalledClaimsLocked(loc locator.Locator) 
 	if err != nil {
 		return nil, fmt.Errorf("list SID functions: %w", err)
 	}
-	prefixes := sortedPrefixesLongestFirst(entries)
-	var claimed []netip.Addr
+	loc.Prefix = loc.Prefix.Masked()
+	cands := append(s.locatorMgr.List(), loc)
+	var claims []locator.SIDClaim
 	claimedFns := make(map[uint32]struct{})
-	for _, prefix := range prefixes {
-		sid, ok, err := s.claimInstalledEntryLocked(loc, prefix, entries[prefix], claimedFns)
-		if err != nil {
-			return claimed, err
+	for _, prefix := range sortedPrefixesLongestFirst(entries) {
+		p, perr := netip.ParsePrefix(prefix)
+		if perr != nil {
+			continue
 		}
-		if ok {
-			claimed = append(claimed, sid)
+		fn, bind, matched := s.matchInstalledClaim(loc, cands, p, entries[prefix])
+		if !matched {
+			continue
 		}
+		if _, seen := claimedFns[fn]; seen {
+			continue
+		}
+		claimedFns[fn] = struct{}{}
+		claims = append(claims, locator.SIDClaim{Function: fn, Bind: bind})
 	}
-	return claimed, nil
+	return claims, nil
 }
 
 func sortedPrefixesLongestFirst(entries map[string]*bpf.SidFunctionEntry) []string {
@@ -2858,41 +2872,12 @@ func sortedPrefixesLongestFirst(entries map[string]*bpf.SidFunctionEntry) []stri
 	return prefixes
 }
 
-func (s *SidFunctionServer) claimInstalledEntryLocked(
-	loc locator.Locator,
-	prefix string,
-	entry *bpf.SidFunctionEntry,
-	claimedFns map[uint32]struct{},
-) (netip.Addr, bool, error) {
-	p, err := netip.ParsePrefix(prefix)
-	if err != nil {
-		return netip.Addr{}, false, nil
-	}
-	fn, bindOwner, matched := s.matchInstalledClaim(loc, p, entry)
-	if !matched {
-		return netip.Addr{}, false, nil
-	}
-	if _, already := claimedFns[fn]; already {
-		return netip.Addr{}, false, nil
-	}
-	if !bindOwner {
-		if err := s.locatorMgr.Occupy(loc.Name, fn); err != nil && !errors.Is(err, locator.ErrFunctionInUse) {
-			return netip.Addr{}, false, fmt.Errorf("%s holds function 0x%x in locator %q: %w",
-				prefix, fn, loc.Name, err)
-		}
-		claimedFns[fn] = struct{}{}
-		return netip.Addr{}, false, nil
-	}
-	allocSID, _, err := s.locatorMgr.AllocateSID(loc.Name, &fn)
-	if err != nil {
-		return netip.Addr{}, false, fmt.Errorf("%s holds function 0x%x in locator %q: %w",
-			prefix, fn, loc.Name, err)
-	}
-	claimedFns[fn] = struct{}{}
-	return allocSID, true, nil
-}
-
-func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, p netip.Prefix, entry *bpf.SidFunctionEntry) (uint32, bool, bool) {
+// matchInstalledClaim reports the function of the installed entry at p that
+// loc holds, and whether loc records the SID's binding: an entry whose
+// action claims a CSID under a uSID or REPLACE-CSID locator, or a canonical
+// entry of any locator. cands is every locator a claim can belong to, loc
+// included. matched is false when the entry is not a SID of loc.
+func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, cands []locator.Locator, p netip.Prefix, entry *bpf.SidFunctionEntry) (uint32, bool, bool) {
 	sid := p.Masked().Addr()
 	fn, ok, err := loc.ParseSID(sid)
 	if err != nil || !ok {
@@ -2900,7 +2885,7 @@ func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, p netip.Pre
 	}
 	if (loc.Behavior == locator.BehaviorUSID || loc.Behavior == locator.BehaviorReplaceCSID) &&
 		entry != nil && usidClaimAction(v1.Srv6LocalAction(entry.Action)) {
-		owner, found := s.longestCSIDLocator(sid)
+		owner, found := longestCSIDLocatorIn(cands, sid)
 		if !found || owner.Name != loc.Name {
 			return 0, false, false
 		}
@@ -2921,15 +2906,17 @@ func (s *SidFunctionServer) matchInstalledClaim(loc locator.Locator, p netip.Pre
 		return fn, false, true
 	}
 	_, hasBinding := s.locatorMgr.BindingOf(sid)
-	owner, found := s.longestCanonicalLocator(sid)
+	owner, found := longestCanonicalLocatorIn(cands, sid)
 	bindOwner := !hasBinding && (!found || owner.Name == loc.Name)
 	return fn, bindOwner, true
 }
 
-func (s *SidFunctionServer) longestCanonicalLocator(sid netip.Addr) (locator.Locator, bool) {
+// longestCanonicalLocatorIn returns the most specific of cands whose
+// BuildSID of the function sid names is sid itself.
+func longestCanonicalLocatorIn(cands []locator.Locator, sid netip.Addr) (locator.Locator, bool) {
 	var best locator.Locator
 	found := false
-	for _, cand := range s.locatorMgr.List() {
+	for _, cand := range cands {
 		fn, ok, err := cand.ParseSID(sid)
 		if err != nil || !ok {
 			continue

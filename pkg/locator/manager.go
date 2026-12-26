@@ -91,8 +91,29 @@ func (m *Manager) SetLogger(lg *zap.Logger) {
 // prefix, and the underlying Validate error when the definition itself
 // is malformed.
 func (m *Manager) Add(loc *Locator) error {
+	_, err := m.AddAndCommit(loc, nil, nil)
+	return err
+}
+
+// SIDClaim is one function of a locator that a SID installed outside it
+// already uses. Bind records that SID's own binding, so its delete releases
+// the function; without it the function is only kept from allocation (a SID
+// of a nested locator owns the binding).
+type SIDClaim struct {
+	Function uint32
+	Bind     bool
+}
+
+// AddAndCommit registers loc together with the functions of the SIDs
+// already installed inside it, in one critical section: commit writes the
+// locator while no allocation can come from it, the claims are taken, and
+// the locator becomes visible only when both succeeded. A failure leaves
+// nothing registered and nothing allocated, so a locator this returns an
+// error for never holds a SID. It returns the SIDs whose binding it
+// recorded, for the caller's post-add hooks. A nil commit is Add.
+func (m *Manager) AddAndCommit(loc *Locator, claims []SIDClaim, commit func() error) ([]netip.Addr, error) {
 	if err := loc.Validate(); err != nil {
-		return err
+		return nil, err
 	}
 	// Normalize away host bits: fd00:a::1/48 and fd00:a::/48 must be one
 	// locator, not two SID-colliding ones, and every consumer that
@@ -101,12 +122,42 @@ func (m *Manager) Add(loc *Locator) error {
 	loc.Prefix = loc.Prefix.Masked()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	e, err := m.newEntryLocked(loc)
+	if err != nil {
+		return nil, err
+	}
+	bound, err := m.claimLocked(e, claims)
+	if err != nil {
+		return nil, err
+	}
+	if commit != nil {
+		if err := commit(); err != nil {
+			return nil, err
+		}
+	}
+	m.entries[e.loc.Name] = e
+	m.warnBlockOverlapsLocked(e)
+	for _, r := range m.reservations {
+		if r.Locator.Name == e.loc.Name {
+			m.noteFunctionLocked(e, r.Function)
+		}
+	}
+	for _, c := range claims {
+		m.noteFunctionLocked(e, c.Function)
+	}
+	return bound, nil
+}
+
+// newEntryLocked builds the entry for loc once it is known to be
+// registrable, and takes the functions of the durable reservations that
+// name it. It publishes nothing: the caller inserts the entry.
+func (m *Manager) newEntryLocked(loc *Locator) (*managerEntry, error) {
 	if _, ok := m.entries[loc.Name]; ok {
-		return fmt.Errorf("%w: %q", ErrLocatorExists, loc.Name)
+		return nil, fmt.Errorf("%w: %q", ErrLocatorExists, loc.Name)
 	}
 	for _, e := range m.entries {
 		if e.loc.Prefix.Masked() == loc.Prefix.Masked() {
-			return fmt.Errorf("%w: %s already used by %q", ErrLocatorPrefixInUse, loc.Prefix, e.loc.Name)
+			return nil, fmt.Errorf("%w: %s already used by %q", ErrLocatorPrefixInUse, loc.Prefix, e.loc.Name)
 		}
 	}
 	// Copy so external callers cannot mutate the registered definition
@@ -114,24 +165,49 @@ func (m *Manager) Add(loc *Locator) error {
 	copyLoc := *loc
 	copyLoc.Prefix = copyLoc.Prefix.Masked()
 	if err := m.checkReservationLocatorLocked(copyLoc); err != nil {
-		return err
+		return nil, err
 	}
 	e := &managerEntry{loc: &copyLoc, alloc: NewFunctionAllocator(&copyLoc)}
 	for _, r := range m.reservations {
-		if r.Locator.Name == loc.Name {
-			if _, err := e.alloc.Allocate(&r.Function); err != nil {
-				return fmt.Errorf("restore SID reservation %q: %w", r.Key, err)
-			}
+		if r.Locator.Name != loc.Name {
+			continue
+		}
+		if _, err := e.alloc.Allocate(&r.Function); err != nil {
+			return nil, fmt.Errorf("restore SID reservation %q: %w", r.Key, err)
 		}
 	}
-	m.entries[loc.Name] = e
-	m.warnBlockOverlapsLocked(e)
-	for _, r := range m.reservations {
-		if r.Locator.Name == loc.Name {
-			m.noteFunctionLocked(e, r.Function)
+	return e, nil
+}
+
+// claimLocked takes the functions of the installed SIDs the locator is
+// added with. A binding recorded before a later claim fails is forgotten
+// again: the entry itself is never published on that path, and no
+// allocation could have come from it.
+func (m *Manager) claimLocked(e *managerEntry, claims []SIDClaim) ([]netip.Addr, error) {
+	var bound []netip.Addr
+	fail := func(format string, args ...any) ([]netip.Addr, error) {
+		for _, sid := range bound {
+			m.bindings.Forget(sid)
 		}
+		return nil, fmt.Errorf(format, args...)
 	}
-	return nil
+	for _, c := range claims {
+		if _, err := e.alloc.Allocate(&c.Function); err != nil {
+			return fail("claim function 0x%x in locator %q: %w", c.Function, e.loc.Name, err)
+		}
+		if !c.Bind {
+			continue
+		}
+		sid, err := e.loc.BuildSID(c.Function)
+		if err != nil {
+			return fail("claim function 0x%x in locator %q: %w", c.Function, e.loc.Name, err)
+		}
+		if err := m.bindings.Record(sid, Binding{LocatorName: e.loc.Name, Function: c.Function}); err != nil {
+			return fail("claim function 0x%x in locator %q: %w", c.Function, e.loc.Name, err)
+		}
+		bound = append(bound, sid)
+	}
+	return bound, nil
 }
 
 // warnBlockOverlapsLocked warns when the automatic range of a NEXT-C-SID
