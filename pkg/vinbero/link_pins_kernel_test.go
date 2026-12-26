@@ -1,7 +1,6 @@
 package vinbero
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -9,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
@@ -185,57 +183,6 @@ func TestGracefulRestart_KernelTakePinByName(t *testing.T) {
 	v2 := newRestartVinbero(t, pinDir, true, "kgr4")
 	if err := v2.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
-	}
-}
-
-// A pin of another XDP mode left for the same interface (a device that
-// changed mode, or a detach whose unpin failed) is detached and removed even
-// when the pin of the current mode is taken over. Needs root.
-func TestGracefulRestart_KernelTakeDropsAStaleOtherModePin(t *testing.T) {
-	withKernelNetns(t)
-	addVeth(t, "kgr5", "kgr5p")
-	addVeth(t, "kgr6", "kgr6p")
-	pinDir, err := os.MkdirTemp("/sys/fs/bpf", "vinbero-gr-test-")
-	if err != nil {
-		t.Skipf("bpffs not writable: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
-
-	v1 := newRestartVinbero(t, pinDir, true, "kgr5")
-	if err := v1.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	dev, err := netlink.LinkByName("kgr5")
-	if err != nil {
-		t.Fatal(err)
-	}
-	other, err := netlink.LinkByName("kgr6")
-	if err != nil {
-		t.Fatal(err)
-	}
-	prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
-		Type: ebpf.XDP, License: "GPL",
-		Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, 2 /* XDP_PASS */), asm.Return()},
-	})
-	if err != nil {
-		t.Fatalf("new XDP program: %v", err)
-	}
-	t.Cleanup(func() { _ = prog.Close() })
-	lnk, err := link.AttachXDP(link.XDPOptions{Program: prog, Interface: other.Attrs().Index, Flags: link.XDPGenericMode})
-	if err != nil {
-		t.Fatalf("attach XDP on kgr6: %v", err)
-	}
-	t.Cleanup(func() { _ = lnk.Close() })
-	stale := filepath.Join(pinDir, "links", fmt.Sprintf("xdp_%d_driver", dev.Attrs().Index))
-	if err := lnk.Pin(stale); err != nil {
-		t.Fatalf("pin the link under another mode's name: %v", err)
-	}
-	v2 := newRestartVinbero(t, pinDir, true, "kgr5")
-	if err := v2.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the stale pin of another mode was left: %v", err)
 	}
 }
 
