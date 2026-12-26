@@ -762,8 +762,11 @@ func (a *Applier) mupT2STMoveTarget(st *mupSessionState) (uint32, bool) {
 func (a *Applier) reconcileTrackedMUPLocked() int {
 	a.retryMUPOwnedCleanup()
 	a.retryMUPT1STStale()
-	failed := a.payMUPGateDebt() + a.retrySweepRetainedMUPLocked()
-	failed += a.reconcileAllMUPT1STLocked() + a.reconcileAllMUPT2STLocked() + a.settleMUPSlotsLocked()
+	failed := a.payMUPGateDebt()
+	// Retry moves first. A successful move adopts its destination and
+	// lets the sweep release the retained gate in this same pass.
+	failed += a.reconcileAllMUPT1STLocked() + a.reconcileAllMUPT2STLocked()
+	failed += a.retrySweepRetainedMUPLocked() + a.settleMUPSlotsLocked()
 	return failed + len(a.mupT1STStale) + a.mupOwnedCleanupLeft()
 }
 

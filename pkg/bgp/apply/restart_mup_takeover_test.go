@@ -10,6 +10,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/headend"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -212,5 +213,88 @@ func TestMUPGR_TakeOverByTheSessionThatResolves(t *testing.T) {
 		if dp.uplinkOwner("192.0.2.10", 0x10000000, 24) != owner {
 			t.Errorf("SID on TEID %#x: the sweep removed the earlier uplink of a session delivered again", withSID)
 		}
+	}
+}
+
+// A shared gate is rewritten even when it is already present. Failure to
+// acquire a new reference must leave both the old reference and uplink live.
+func TestMUPGR_SharedGateWriteFailsAtSweep(t *testing.T) {
+	const rd, ep = "65000:100", "192.0.2.10"
+	dp := newMUPGRFake()
+	key := mupUplinkKey{0, ep, 16, 32}
+	earlier := &bpf.HeadendEntry{}
+	_ = dp.CreateMupUplinkV4Owned(0, ep, 16, 32, earlier, bpf.OwnerBGPMUP(65000, rd))
+	writer, err := headend.NewReconciler(&recoveryMaps{fakeHeadend: dp.fakeHeadend}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart(), WithHeadendWriter(writer))
+	a.SetTrackedRetry(func() {})
+	if dp.v4created[ep+"/32"] == nil {
+		t.Fatal("missing retained gate")
+	}
+	dp.createErr = errors.New("gate write failed")
+	ev := mupAnchorT2ST(rd, ep, 16, 32)
+	a.Apply(ev)
+	_, _ = a.SweepRetained()
+	if dp.mupUplink[key] != earlier || dp.v4created[ep+"/32"] == nil {
+		t.Fatal("sweep removed the earlier uplink or its gate")
+	}
+	if err := a.ReconcileTracked(); err == nil || dp.mupUplink[key] != earlier || dp.v4created[ep+"/32"] == nil {
+		t.Fatalf("failed retry lost the entry or its gate, err = %v", err)
+	}
+	dp.createErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	if dp.mupUplink[key] == nil || dp.mupUplink[key] == earlier || a.mupRetained != nil {
+		t.Fatal("retry did not finish the handover")
+	}
+	ev.IsWithdraw = true
+	a.Apply(ev)
+	if dp.mupUplink[key] != nil || dp.v4created[ep+"/32"] != nil {
+		t.Error("withdraw left an uplink or gate behind")
+	}
+}
+
+// Replay first selects a different VRF. The routes move back before the
+// sweep, but the writes in the earlier run's VRF fail.
+func TestMUPGR_SweepDuringFailedMoveBack(t *testing.T) {
+	const rd, ep, ue = "65000:100", "192.0.2.10", "10.1.0.1/32"
+	dp := newMUPGRFake()
+	key := mupUplinkKey{0, ep, 16, 32}
+	earlier := &bpf.HeadendEntry{}
+	owner := bpf.OwnerBGPMUP(65000, rd)
+	_ = dp.CreateMupUplinkV4Owned(0, ep, 16, 32, earlier, owner)
+	_ = dp.CreateHeadendV4In(0, ue, earlier, owner)
+	vm := vrfbgp.NewManager()
+	rebindMUP(t, vm, map[string][]string{"vrf-a": {"100:1"}})
+	other, _ := vm.VRF().IDForName("vrf-a")
+	a := NewApplier(dp, testLocatorManager(t), vm, &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	a.SetTrackedRetry(func() {})
+	a.Apply(withRTs(mupAnchorT1ST(rd, ue, "203.0.113.1", 16), "100:1"))
+	a.Apply(withRTs(mupAnchorT2ST(rd, ep, 16, 32), "100:1"))
+	otherKey := mupUplinkKey{other, ep, 16, 32}
+	if dp.mupUplink[otherKey] == nil || dp.v4created[fakeHeadendKey(other, ue)] == nil {
+		t.Fatal("replay did not write both entries in vrf-a")
+	}
+	dp.createErr = errors.New("move failed")
+	if err := vm.Unbind("vrf-a"); err != nil {
+		t.Fatal(err)
+	}
+	a.ReconcileMUPUplinkInstances()
+	_, _ = a.SweepRetained()
+	if dp.mupUplink[key] != earlier || dp.v4created[ep+"/32"] == nil || dp.v4created[ue] != earlier {
+		t.Fatal("sweep removed the earlier entries while their sessions were moving back")
+	}
+	dp.createErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	if dp.mupUplink[key] == nil || dp.mupUplink[key] == earlier || dp.v4created[ue] == nil || dp.v4created[ue] == earlier {
+		t.Error("retry did not rewrite both entries")
+	}
+	if dp.mupUplink[otherKey] != nil || dp.v4created[fakeHeadendKey(other, ue)] != nil || a.mupRetained != nil {
+		t.Error("retry left earlier state or entries in vrf-a")
 	}
 }
