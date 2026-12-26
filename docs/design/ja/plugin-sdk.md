@@ -354,7 +354,7 @@ VINBERO_PLUGIN(my_plugin)
 }
 ```
 
-CLI からは aux の払い出し経路が 3 つあり、SID 1 件あたりでどれか 1 つだけ指定できます。2 つ以上指定すると CLI は送信前に拒否し、RPC の `SidFunctionCreate` はその SID を応答の `errors` (`plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive`) に入れて同じリクエストのほかの SID は作成します。
+CLI からは aux の払い出し経路が 3 つあり、SID 1 件あたりでどれか 1 つだけ指定できます。2 つ以上指定すると CLI は送信前に拒否し、RPC の `SidFunctionCreate` はその SID を応答の `errors` (`plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive`) に入れて同じリクエストのほかの SID の処理を続けます。リクエスト全体に関わるエラー (locator service が設定されていない `locator_ref` など) は、その SID 以降を処理せずに RPC を終わらせます。
 
 | フラグ | 挙動 | 用途 |
 |---|---|---|

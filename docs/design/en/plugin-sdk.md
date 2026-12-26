@@ -354,7 +354,7 @@ VINBERO_PLUGIN(my_plugin)
 }
 ```
 
-The CLI has three ways to supply aux, and only one of them can be given per SID. The CLI refuses two or more before it sends the request; over RPC, `SidFunctionCreate` reports a SID with two or more in the response's `errors` list (`plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive`) and still creates the other SIDs of the request:
+The CLI has three ways to supply aux, and only one of them can be given per SID. The CLI refuses two or more before it sends the request; over RPC, `SidFunctionCreate` reports a SID with two or more in the response's `errors` list (`plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive`) and continues with the other SIDs of the request. An error that concerns the request rather than one SID, such as a `locator_ref` with no locator service wired up, ends the RPC without processing the SIDs after it:
 
 | Flag | Behavior | Use |
 |---|---|---|
