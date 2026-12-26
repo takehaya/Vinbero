@@ -855,7 +855,18 @@ func run(cliCtx *cli.Context) error {
 	if n := xdpPlugins.RestoreRecorded(); n > 0 {
 		lg.Info("loaded the XDP plugins registered before this start", zap.Int("plugins", n))
 	}
-	if err := bringUpDaemonDataPlane(cfg, bgpEnabled, vin, vrfBgpMgr, bindingVRFs, lg); err != nil {
+	// Stopped before vin.Close above closes the maps it writes.
+	stopLocalPrefixes := func() {}
+	defer func() { stopLocalPrefixes() }()
+	startLocal := func() error {
+		stop, err := startLocalPrefixes(ctx, vrfBgpMgr.VRF(), vin.GetMapOperations(), lg)
+		if err != nil {
+			return err
+		}
+		stopLocalPrefixes = stop
+		return nil
+	}
+	if err := bringUpDaemonDataPlane(cfg, bgpEnabled, vin, vrfBgpMgr, bindingVRFs, startLocal, lg); err != nil {
 		return err
 	}
 	// The boot's creates and adopts are done: from here on a create that
@@ -983,12 +994,17 @@ func xdpPluginRecordDir(statePath string) string {
 	return filepath.Join(filepath.Dir(statePath), "xdp-plugins")
 }
 
+// bringUpDaemonDataPlane restores the VRFs and what the start removes of an
+// earlier run, runs startLocal (the local prefix maps, which are not pinned,
+// are filled then), and attaches the devices. Under a graceful restart the
+// devices are taken over later still (TakeOverPrograms).
 func bringUpDaemonDataPlane(
 	cfg *config.Config,
 	bgpEnabled bool,
 	vin *vinbero.Vinbero,
 	vrfBgpMgr *vrfbgp.Manager,
 	bindingVRFs []string,
+	startLocal func() error,
 	lg *zap.Logger,
 ) error {
 	return bringUpDataPlane(func() error {
@@ -1007,7 +1023,10 @@ func bringUpDaemonDataPlane(
 		purgeEarlierSVINeighbors(apply.NewNetlinkSVINeighPurgeOps(), vrfBgpMgr.VRF().List(), bgpEnabled, cfg.Setting.GracefulRestart.Enabled, lg)
 		// After the EVPN sweep, which removes what the applier wrote under
 		// the earlier peer index layout: what is left there stops the start.
-		return vin.GetMapOperations().CheckBdPeerLayout()
+		if err := vin.GetMapOperations().CheckBdPeerLayout(); err != nil {
+			return err
+		}
+		return startLocal()
 	}, func() error {
 		if err := vin.AttachConfigDevices(); err != nil {
 			return fmt.Errorf("attach devices: %w", err)
