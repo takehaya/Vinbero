@@ -673,15 +673,22 @@ queue があふれて live event を捨てたときは、`on_input_loss` の指�
   large community、extended community、local preference、MED、AS path、MUP や
   EVPN 情報を含む全 field) と違うときに、その path を挙げる group が影響を受けます。
   影響を受けた group は、event を捨てた時点から最大 T_stale の間は最後の状態で
-  転送し、その後に host が消します。
-- `REMOVE`: `KEEP` と同じく捨てた event が触れた path だけを調べ、内容が違うときに
-  影響を受けた group を host がすぐに消します。
+  転送し、その後に host が消します。replay を公開するまでは、plugin が宣言しても
+  group は変わりません。そこでこの間は、replay が始まる前に渡した内容と比べます。
+  replay が path を渡し直さないまま公開されたときは、捨てた時点で失ったものとして
+  扱います。内容が同じなら、それを渡した後に適用した group は影響を受けません。
+  渡す前に適用したままの group は、古い内容を表しているおそれがあるので、影響を
+  受けたものとして扱います。
+- `REMOVE`: `KEEP` と同じく捨てた event が触れた path だけを調べ、影響を受けた
+  group を host がすぐに消します。
 - `STRICT`: 1 件でも入力を失うと、すべての group と source を挙げない出力を
   すぐに消します。`stale_seconds` に 0 より大きい値を指定すると登録を拒否します。
 
-`KEEP` と `REMOVE` では、渡した内容と同じ event や、より新しい event に
-追い越された event では何も変わりません（登録の更新の直後に、前の instance が
-遅れて渡した event があるときを除きます）。影響を受けた path は、その path について
+`KEEP` と `REMOVE` では、より新しい event に追い越された event では何も
+変わりません。渡した内容と同じ event で影響を受けるのは、上に書いた、渡す前に
+適用したままの group だけです（登録の更新の直後に、前の instance が遅れて渡した
+event があるときを除きます）。同じかどうかは、replay の写しだけが持つ path の
+`best` を除いて比べます。失った path は、その path について
 受けた最新の live event か、event を捨てた後に始まった replay の写しを plugin に
 渡すまで有効でなく、それを挙げる宣言は適用しません。それより前に始まった replay
 の写しは、捨てた event より古いことがあるためです。

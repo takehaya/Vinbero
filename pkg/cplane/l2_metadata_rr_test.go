@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/netip"
 	"reflect"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,15 +23,85 @@ import (
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
 
-func reserveFreeLoopbackPort(t *testing.T) int32 {
+// bgpPortStartAttempts bounds how many ports startBGPWithFreePort tries. The
+// reservation and gobgp's bind are two separate steps, and only the retry
+// covers the window between them; a port taken on every one of this many
+// reservations is not a race but a broken test host.
+const bgpPortStartAttempts = 10
+
+// reserveBGPListenPort returns a TCP port free on every local address, the
+// scope gobgp binds a BGP listener in (0.0.0.0 and ::). The port is free only
+// until the reserved listener closes: any other binder can take it before
+// gobgp does, which is what startBGPWithFreePort retries.
+func reserveBGPListenPort(t *testing.T) int32 {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
-		t.Fatalf("reserve free port: %v", err)
+		t.Fatalf("reserve BGP listen port: %v", err)
 	}
 	port := int32(ln.Addr().(*net.TCPAddr).Port)
-	_ = ln.Close()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("release reserved port %d: %v", port, err)
+	}
 	return port
+}
+
+// startBGPWithFreePort starts a gobgp Session with cfg on a reserved port.
+// firstPort, when non-zero, is tried before reserving anything so a test can
+// hand over a port it holds itself. When Start fails only because the port was
+// taken in the window between reservation and bind, the helper reserves
+// another port and starts a new Session, up to bgpPortStartAttempts attempts;
+// any other error fails the test at once. It returns the started session, which
+// is stopped when the test ends, and the port it listens on, which a peer has to
+// be configured with only after this returns.
+func startBGPWithFreePort(t *testing.T, ctx context.Context, cfg bgp.GlobalConfig, firstPort int32) (*gobgp.Session, int32) {
+	t.Helper()
+	port := firstPort
+	if port == 0 {
+		port = reserveBGPListenPort(t)
+	}
+	var startErr error
+	for attempt := 0; attempt < bgpPortStartAttempts; attempt++ {
+		sess := gobgp.NewSession(zap.NewNop())
+		cfg.ListenPort = port
+		if err := sess.Start(ctx, cfg); err != nil {
+			if !errors.Is(err, syscall.EADDRINUSE) {
+				t.Fatalf("start BGP session on port %d: %v", port, err)
+			}
+			startErr = err
+			port = reserveBGPListenPort(t)
+			continue
+		}
+		t.Cleanup(func() { _ = sess.Stop(ctx) })
+		return sess, port
+	}
+	t.Fatalf("start BGP session: port still in use after %d attempts: %v", bgpPortStartAttempts, startErr)
+	return nil, 0
+}
+
+// TestBGPStartRetriesPortTakenBeforeBind holds a port, hands it to
+// startBGPWithFreePort as the one to try first, and checks that the session
+// ends up on another port. Reaching the assertion means Start failed with an
+// error errors.Is matches against syscall.EADDRINUSE; any other error fails the
+// test inside the helper.
+func TestBGPStartRetriesPortTakenBeforeBind(t *testing.T) {
+	ctx := context.Background()
+	held, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatalf("hold port: %v", err)
+	}
+	defer func() { _ = held.Close() }()
+	heldPort := int32(held.Addr().(*net.TCPAddr).Port)
+
+	sess, port := startBGPWithFreePort(t, ctx, bgp.GlobalConfig{
+		LocalASN: 65000, RouterID: "10.0.0.9",
+	}, heldPort)
+	if sess == nil {
+		t.Fatal("startBGPWithFreePort returned no session")
+	}
+	if port == heldPort {
+		t.Fatalf("session listens on held port %d, want a port reserved after the retry", port)
+	}
 }
 
 func waitUntil(t *testing.T, desc string, timeout time.Duration, cond func() bool) {
@@ -53,17 +125,11 @@ func waitUntil(t *testing.T, desc string, timeout time.Duration, cond func() boo
 // converges cleanly on both advertisement and withdrawal.
 func TestL2MetadataTraversesUnmodifiedRouteReflector(t *testing.T) {
 	ctx := context.Background()
-	portA := reserveFreeLoopbackPort(t)
-	portB := reserveFreeLoopbackPort(t)
 
 	// --- PE-A BGP session (passive on loopback, peered with RR 127.0.0.1) ---
-	sessA := gobgp.NewSession(zap.NewNop())
-	if err := sessA.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65000, RouterID: "10.0.0.1", ListenPort: portA,
-	}); err != nil {
-		t.Fatalf("PE-A Start: %v", err)
-	}
-	t.Cleanup(func() { _ = sessA.Stop(ctx) })
+	sessA, portA := startBGPWithFreePort(t, ctx, bgp.GlobalConfig{
+		LocalASN: 65000, RouterID: "10.0.0.1",
+	}, 0)
 	if err := sessA.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65000, Passive: true,
 		HoldTimeSec: 90, KeepaliveSec: 30, Families: []bgp.Family{bgp.FamilyVPNv4},
@@ -72,13 +138,9 @@ func TestL2MetadataTraversesUnmodifiedRouteReflector(t *testing.T) {
 	}
 
 	// --- PE-B BGP session (passive on loopback, peered with RR 127.0.0.1) ---
-	sessB := gobgp.NewSession(zap.NewNop())
-	if err := sessB.Start(ctx, bgp.GlobalConfig{
-		LocalASN: 65000, RouterID: "10.0.0.2", ListenPort: portB,
-	}); err != nil {
-		t.Fatalf("PE-B Start: %v", err)
-	}
-	t.Cleanup(func() { _ = sessB.Stop(ctx) })
+	sessB, portB := startBGPWithFreePort(t, ctx, bgp.GlobalConfig{
+		LocalASN: 65000, RouterID: "10.0.0.2",
+	}, 0)
 	if err := sessB.AddPeer(ctx, bgp.PeerConfig{
 		Neighbor: "127.0.0.1", PeerASN: 65000, Passive: true,
 		HoldTimeSec: 90, KeepaliveSec: 30, Families: []bgp.Family{bgp.FamilyVPNv4},
