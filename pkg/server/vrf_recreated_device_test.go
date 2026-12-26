@@ -208,7 +208,7 @@ func TestVrfServer_CreateResyncsIRBOnARecreatedL3VRF(t *testing.T) {
 	var events []string
 	bridges := &fakeServerBridgeOps{ifindexes: map[string]uint32{"br100": 60}, events: &events}
 	l3Prov := &fakeL3Provider{}
-	coord := NewEvpnCoordinator(&fakeEvpnIRBExporter{}, testFacetResolver(mgr), func(int) error { return nil }, zap.NewNop())
+	coord := NewEvpnCoordinator(&fakeEvpnIRBExporter{}, testFacetResolver(mgr), func(...int) error { return nil }, zap.NewNop())
 	coord.SetIRB(mgr, vrfBgpMgr, l3Prov, &fakeNeighReg{})
 	prog := &fakeProgrammer{}
 	irbs := &fakeIRBOps{}

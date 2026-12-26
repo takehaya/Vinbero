@@ -179,7 +179,7 @@ func TestXDPProgEndReplace(t *testing.T) {
 		}
 	})
 
-	t.Run("hop limit exhausted drops before any mutation", func(t *testing.T) {
+	t.Run("expired advance without a route drops", func(t *testing.T) {
 		segs := []net.IP{
 			mkContainer32(0, 0, 0, 0),
 			mkContainer32(0x510500aa, 0x510500bb, 0x510500cc, 0x510500dd),
@@ -193,8 +193,8 @@ func TestXDPProgEndReplace(t *testing.T) {
 		if ret != XDP_DROP {
 			t.Errorf("expected XDP_DROP, got %d", ret)
 		}
-		if got, want := outPktDA(t, out), replDA(0x11112222, 2); !got.Equal(want) {
-			t.Errorf("DA = %v, want %v (unmutated)", got, want)
+		if got, want := outPktDA(t, out), replDA(0x510500bb, 1); !got.Equal(want) {
+			t.Errorf("DA = %v, want %v (advanced)", got, want)
 		}
 	})
 

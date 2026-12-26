@@ -86,9 +86,10 @@ type EvpnCoordinator struct {
 	// facet resolves a VRF name to its bridge facet (bd_id + bridge ifindex +
 	// device name); ok=false when the VRF has no bridge attached yet.
 	facet func(vrfName string) (vrf.Bridge, bool)
-	// replayFDB re-runs a bridge's existing kernel FDB through the RT2 path
-	// (FDBWatcher.DumpBridge), so a bridge already holding MACs advertises them.
-	replayFDB func(ifindex int) error
+	// replayFDB re-runs the existing kernel FDB of bridges through the RT2
+	// path (FDBWatcher.DumpBridge), so a bridge already holding MACs
+	// advertises them. One call lists the FDB once for all the bridges.
+	replayFDB func(ifindexes ...int) error
 	// Optional Symmetric EVPN IRB wiring (set via SetIRB).
 	vrfMgr     *vrf.Manager
 	bindings   BindingGetter
@@ -109,7 +110,7 @@ func (c *EvpnCoordinator) SetIRB(vrfMgr *vrf.Manager, bindings BindingGetter, l3
 // NewEvpnCoordinator wires the coordinator. exporter is the EVPNExporter,
 // facet resolves a VRF name to its bridge facet (a closure over
 // vrf.Manager.Get), replayFDB is FDBWatcher.DumpBridge.
-func NewEvpnCoordinator(exporter EvpnBridgeHook, facet func(vrfName string) (vrf.Bridge, bool), replayFDB func(ifindex int) error, logger *zap.Logger) *EvpnCoordinator {
+func NewEvpnCoordinator(exporter EvpnBridgeHook, facet func(vrfName string) (vrf.Bridge, bool), replayFDB func(ifindexes ...int) error, logger *zap.Logger) *EvpnCoordinator {
 	return &EvpnCoordinator{
 		exporter:  exporter,
 		facet:     facet,
@@ -138,23 +139,9 @@ func (c *EvpnCoordinator) Check(b vrfbgp.Binding) error {
 // replay failure is only logged: live FDB events still cover what is learned
 // afterwards.
 func (c *EvpnCoordinator) Enable(b vrfbgp.Binding) error {
-	br, ok := c.facet(b.VRFName)
-	if !ok {
-		c.logger.Debug("EVPN binding has no bridge facet yet",
-			zap.String("vrf", b.VRFName))
-		return nil
-	}
-	enabled, err := c.exporter.ApplyBD(b, br.BdID, br.Ifindex)
-	if err != nil {
+	br, enabled, err := c.applyBD(b)
+	if err != nil || !enabled {
 		return err
-	}
-	if !enabled {
-		// Already enabled with the same advertisements: its RT2s are the
-		// MACs the exporter follows, so no FDB replay. ApplyBD has still
-		// looked each remembered MAC up in fdb_map. Still sync IRB in case
-		// L3 VRF export state changed since the last bind.
-		c.syncIRBForVRFWithFallback(b.VRFName, b.DefaultLocator)
-		return nil
 	}
 	if err := c.replayFDB(int(br.Ifindex)); err != nil {
 		// Replay MACs already in the bridge's FDB (e.g. a pre-existing bridge) so
@@ -166,6 +153,29 @@ func (c *EvpnCoordinator) Enable(b vrfbgp.Binding) error {
 	}
 	c.syncIRBForVRFWithFallback(b.VRFName, b.DefaultLocator)
 	return nil
+}
+
+// applyBD reports whether the caller needs to replay the bridge FDB and
+// then sync IRB. An unchanged binding only needs the IRB sync, done here.
+func (c *EvpnCoordinator) applyBD(b vrfbgp.Binding) (vrf.Bridge, bool, error) {
+	br, ok := c.facet(b.VRFName)
+	if !ok {
+		c.logger.Debug("EVPN binding has no bridge facet yet",
+			zap.String("vrf", b.VRFName))
+		return br, false, nil
+	}
+	enabled, err := c.exporter.ApplyBD(b, br.BdID, br.Ifindex)
+	if err != nil {
+		return br, false, err
+	}
+	if !enabled {
+		// Already enabled with the same advertisements: its RT2s are the
+		// MACs the exporter follows, so no FDB replay. ApplyBD has still
+		// looked each remembered MAC up in fdb_map. Still sync IRB in case
+		// L3 VRF export state changed since the last bind.
+		c.syncIRBForVRFWithFallback(b.VRFName, b.DefaultLocator)
+	}
+	return br, enabled, nil
 }
 
 // SyncIRBForVRF synchronizes NeighWatcher registration, L3 VRF service SIDs,
@@ -272,35 +282,56 @@ func (c *EvpnCoordinator) ReleaseUnusedIRBL3(l3VRFName string) {
 	}
 }
 
-// ReplayFDB runs the FDB of vrfName's bridge through the RT2 path again, so
-// a MAC the bridge holds that was refused while fdb_map had another entry
-// for it is installed and advertised once that entry is gone. A no-op for a
-// VRF without a bridge facet; a failure is logged and returned, for the
-// caller to try again.
-func (c *EvpnCoordinator) ReplayFDB(vrfName string) error {
+// ReplayFDB runs the FDB of the bridges of vrfNames through the RT2 path
+// again, in one replay that lists the FDB once, so a MAC a bridge holds that
+// was refused while fdb_map had another entry for it is installed and
+// advertised once that entry is gone. A VRF without a bridge facet is passed
+// by; a failure is logged and returned, for the caller to try again.
+func (c *EvpnCoordinator) ReplayFDB(vrfNames ...string) error {
 	if c == nil {
 		return nil
 	}
-	br, ok := c.facet(vrfName)
-	if !ok {
+	ifindexes := make([]int, 0, len(vrfNames))
+	for _, name := range vrfNames {
+		if br, ok := c.facet(name); ok {
+			ifindexes = append(ifindexes, int(br.Ifindex))
+		}
+	}
+	return c.replayBridges(ifindexes)
+}
+
+func (c *EvpnCoordinator) replayBridges(ifindexes []int) error {
+	if len(ifindexes) == 0 {
 		return nil
 	}
-	if err := c.replayFDB(int(br.Ifindex)); err != nil {
+	if err := c.replayFDB(ifindexes...); err != nil {
 		c.logger.Warn("replay bridge FDB for EVPN RT2 auto-advertise",
-			zap.String("vrf", vrfName), zap.Uint16("bd_id", br.BdID),
-			zap.String("bridge", br.Name), zap.Error(err))
+			zap.Ints("bridge_ifindexes", ifindexes), zap.Error(err))
 		return err
 	}
 	return nil
 }
 
-// EnableOrWarn is Enable for a caller that has no request to fail: the boot
-// pass and VrfBridgeAttach (the bridge is usable without auto-advertise). A
-// failure is logged.
-func (c *EvpnCoordinator) EnableOrWarn(b vrfbgp.Binding) {
-	if err := c.Enable(b); err != nil {
-		c.logger.Warn("enable EVPN auto-advertise for bridge domain",
-			zap.String("vrf", b.VRFName), zap.Error(err))
+// EnableOrWarn logs each failed enable and replays all newly enabled
+// bridges together. At boot this costs one FDB dump for the whole pass.
+func (c *EvpnCoordinator) EnableOrWarn(bindings ...vrfbgp.Binding) {
+	var ifindexes []int
+	var enabled []vrfbgp.Binding
+	for _, b := range bindings {
+		br, replay, err := c.applyBD(b)
+		if err != nil {
+			c.logger.Warn("enable EVPN auto-advertise for bridge domain",
+				zap.String("vrf", b.VRFName), zap.Error(err))
+			continue
+		}
+		if replay {
+			ifindexes = append(ifindexes, int(br.Ifindex))
+			enabled = append(enabled, b)
+		}
+	}
+	_ = c.replayBridges(ifindexes)
+	for _, b := range enabled {
+		c.syncIRBForVRFWithFallback(b.VRFName, b.DefaultLocator)
 	}
 }
 
