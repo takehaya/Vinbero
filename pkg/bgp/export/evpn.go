@@ -62,6 +62,7 @@ type bdState struct {
 	locPrefix     netip.Prefix     // of the default locator the SIDs were cut from
 	remoteSrc     string
 	rt3Advertised bool
+	rt3Refused    bool // already warned that another producer owns this RT3
 	// local are the MACs the bridge holds, advertised or not, so a MAC whose
 	// RT2 push failed is pushed again by the next EnableBD of the same
 	// binding.
@@ -635,11 +636,6 @@ func (e *EVPNExporter) sidsAllocated(name string, prefix netip.Prefix, sids ...n
 	})
 }
 
-// pushRT3Locked advertises the bridge domain's RT3 (Inclusive Multicast) so
-// remote PEs flood BUM traffic toward this node's End.DT2M. A failure is
-// non-fatal: RT2 unicast still works, so it is logged and the BD stays
-// enabled; the next ApplyBD of the same binding pushes it again. The caller
-// holds e.mu.
 func evpnL2BehaviorForLocator(behavior locator.Behavior, replaceCode uint16) uint16 {
 	if behavior == locator.BehaviorReplaceCSID {
 		return replaceCode
@@ -647,6 +643,9 @@ func evpnL2BehaviorForLocator(behavior locator.Behavior, replaceCode uint16) uin
 	return 0
 }
 
+// pushRT3Locked advertises the bridge domain's RT3 so remote PEs flood
+// BUM traffic toward its End.DT2M. On failure RT2 unicast still works.
+// The next FDB pass or unchanged bind retries the RT3. The caller holds e.mu.
 func (e *EVPNExporter) pushRT3Locked(bdID uint16, st *bdState) {
 	r3 := bgp.EVPNRoute{
 		Type:             bgp.EVPNRouteTypeInclusiveMulticast,
@@ -659,7 +658,17 @@ func (e *EVPNExporter) pushRT3Locked(bdID uint16, st *bdState) {
 		NextHop:          e.nextHop,
 		RemoteSrc:        st.remoteSrc,
 	}
-	if err := e.evpn.PushEVPNInclusiveMulticast(context.Background(), r3); err != nil {
+	err := e.evpn.PushEVPNInclusiveMulticast(context.Background(), r3)
+	if errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
+		if !st.rt3Refused {
+			e.logger.Warn("another producer advertises the same RT3; retrying at each FDB pass",
+				zap.String("vrf", st.binding.VRFName), zap.Uint16("bd_id", bdID), zap.Error(err))
+			st.rt3Refused = true
+		}
+		return
+	}
+	st.rt3Refused = false
+	if err != nil {
 		e.logger.Error("advertise RT3 inclusive multicast",
 			zap.String("vrf", st.binding.VRFName), zap.Uint16("bd_id", bdID), zap.Error(err))
 		return
@@ -854,12 +863,16 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 // periodic reconciliation (netlinkwatch.MACReconciler), so such an RT2 is
 // withdrawn within one pass instead of drawing traffic for good. It looks
 // up each advertised MAC and host once, as the pass already does for every
-// local entry it re-announces.
+// local entry it re-announces. The same pass retries any RT3 that failed,
+// even if the bridge has no local MACs.
 func (e *EVPNExporter) WithdrawGoneMACs() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, bdID := range slices.Sorted(maps.Keys(e.bds)) {
 		st := e.bds[bdID]
+		if !st.rt3Advertised {
+			e.pushRT3Locked(bdID, st)
+		}
 		withdrew := false
 		for _, key := range slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys) {
 			if !e.forgetGoneMACLocked(bdID, st, key) {
