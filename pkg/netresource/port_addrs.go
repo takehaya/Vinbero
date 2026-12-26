@@ -51,7 +51,7 @@ func (m *ResourceManager) keepIPv6AddrsOf(ports []netlink.Link, change func() er
 }
 
 // keepListedIPv6Addrs is keepIPv6Addrs with the port's addresses before
-// the change listed already (a start's linkAddrIndex).
+// the change listed already.
 func (m *ResourceManager) keepListedIPv6Addrs(port netlink.Link, before []netlink.Addr, change func() error) error {
 	return m.addBackAfter([]netlink.Link{port}, [][]netlink.Addr{configuredIPv6Addrs(before)}, change)
 }
@@ -112,33 +112,6 @@ func (m *ResourceManager) addBackIPv6Addrs(port netlink.Link, keep []netlink.Add
 	}
 }
 
-// linkAddrIndex is the addresses of every link of the namespace by
-// ifindex, listed once for a start (listHostAddrs), so that a start's work
-// per IRB does not grow with the addresses of the others. nil lists each
-// link when it is asked for (listLinkAddrs).
-type linkAddrIndex map[int][]netlink.Addr
-
-// of returns the addresses of link, of both families.
-func (x linkAddrIndex) of(link netlink.Link) ([]netlink.Addr, error) {
-	if x == nil {
-		return listLinkAddrs(link, netlink.FAMILY_ALL)
-	}
-	return x[link.Attrs().Index], nil
-}
-
-// listHostAddrs lists the addresses of every link in one dump.
-func listHostAddrs() (linkAddrIndex, error) {
-	list, err := addrListRetried(0, netlink.FAMILY_ALL)
-	if err != nil {
-		return nil, err
-	}
-	x := make(linkAddrIndex)
-	for _, a := range list {
-		x[a.LinkIndex] = append(x[a.LinkIndex], a)
-	}
-	return x, nil
-}
-
 // listLinkAddrs lists the addresses of link alone. The kernel dumps only
 // that link's (see dumpLinkAddrs), so the cost does not grow with the
 // addresses of other links.
@@ -154,9 +127,8 @@ func listLinkAddrs(link netlink.Link, family int) ([]netlink.Addr, error) {
 	return addrListRetried(idx, family)
 }
 
-// addrListRetried lists the addresses of the link ifindex, of every link
-// when it is 0, tried again while the kernel interrupts the dump (an
-// address changed while it ran).
+// addrListRetried lists the addresses of the link ifindex, tried again while
+// the kernel interrupts the dump (an address changed while it ran).
 func addrListRetried(ifindex, family int) ([]netlink.Addr, error) {
 	var err error
 	for range dumpAttempts {
@@ -168,51 +140,44 @@ func addrListRetried(ifindex, family int) ([]netlink.Addr, error) {
 	return nil, err
 }
 
-// addrDump dumps the addresses of the link ifindex, or of every link when
-// it is 0; tests count the dumps.
-var addrDump = func(ifindex, family int) ([]netlink.Addr, error) {
-	if ifindex == 0 {
-		return netlink.AddrList(nil, family)
-	}
-	return dumpLinkAddrs(ifindex, family)
-}
+// addrDump dumps the addresses of the link ifindex; tests count the dumps.
+var addrDump = dumpLinkAddrs
 
-// dumpLinkAddrs dumps the addresses of the link ifindex. netlink.AddrList
-// dumps every link's and drops the others; here the request names the
-// link, which the kernel follows under strict checking
-// (NETLINK_GET_STRICT_CHK): it then dumps that link's alone. A kernel that
-// does not take the option dumps them all, and the filter here drops the
-// others, and the messages of another family. Each family is asked on its own: strict checking is defined per
-// family.
+// dumpLinkAddrs dumps the addresses of the link ifindex in one request.
+// netlink.AddrList dumps every link's and drops the others; here the request
+// names the link, which the kernel follows under strict checking
+// (NETLINK_GET_STRICT_CHK, Linux 4.20 or later, for AF_UNSPEC as well as for
+// a single family): it then dumps that link's alone. A kernel that does not
+// take the option dumps them all, and the filter here drops the others, and
+// the messages of another family.
 func dumpLinkAddrs(ifindex, family int) ([]netlink.Addr, error) {
 	sock, err := strictRouteSocket()
 	if err != nil {
 		return nil, err
 	}
 	defer sock.Close()
-	families := []int{family}
-	if family == netlink.FAMILY_ALL {
-		families = []int{netlink.FAMILY_V4, netlink.FAMILY_V6}
+	msgs, err := linkAddrMsgs(sock, ifindex, family)
+	if err != nil {
+		return nil, err
 	}
 	var out []netlink.Addr
-	for _, fam := range families {
-		msgs, err := linkAddrMsgs(sock, ifindex, fam)
+	for _, b := range msgs {
+		// A kernel without IPv6 answers an AF_INET6 dump with every
+		// family's, as netlink.AddrList drops too.
+		f := int(nl.DeserializeIfAddrmsg(b).Family)
+		if family == netlink.FAMILY_ALL {
+			if f != netlink.FAMILY_V4 && f != netlink.FAMILY_V6 {
+				continue
+			}
+		} else if f != family {
+			continue
+		}
+		a, err := parseAddrMsg(b)
 		if err != nil {
 			return nil, err
 		}
-		for _, b := range msgs {
-			// A kernel without IPv6 answers an AF_INET6 dump with
-			// every family's, as netlink.AddrList drops too.
-			if int(nl.DeserializeIfAddrmsg(b).Family) != fam {
-				continue
-			}
-			a, err := parseAddrMsg(b)
-			if err != nil {
-				return nil, err
-			}
-			if a.LinkIndex == ifindex {
-				out = append(out, a)
-			}
+		if a.LinkIndex == ifindex {
+			out = append(out, a)
 		}
 	}
 	return out, nil
