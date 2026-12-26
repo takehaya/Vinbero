@@ -122,6 +122,12 @@ type FDBWatcher struct {
 	// deviceAddr returns a device's hardware address. Tests replace it; the
 	// zero value is the kernel.
 	deviceAddr func(ifindex int) (net.HardwareAddr, error)
+	// applyMu orders a replay of the bridge FDB (the listing and its
+	// adds) and the bridge's notifications: a removal the kernel reports
+	// during a replay that listed the entry is applied after the replay's
+	// add, not before it, so the add cannot bring back a MAC the bridge has
+	// just removed. NeighWatcher.DumpSVI holds notifyMu for the same reason.
+	applyMu sync.Mutex
 	// localMu keeps a reconcile re-announcement from landing after the
 	// withdrawal of the MAC it read, and a bridge's FDB entry from being
 	// learned after the bridge domain's local MACs were flushed
@@ -173,6 +179,8 @@ func (w *FDBWatcher) RegisterBridge(ifindex int, bdID uint16) {
 // syncBridge syncs a bridge's existing FDB to fdb_map, the way the dump at
 // Start does for the bridges registered by then.
 func (w *FDBWatcher) syncBridge(ifindex int, bdID uint16) {
+	w.applyMu.Lock()
+	defer w.applyMu.Unlock()
 	neighs, err := w.neighList(0, unix.AF_BRIDGE)
 	if err != nil {
 		w.logger.Warn("list the FDB of a newly watched bridge; its MACs reach fdb_map as the bridge learns them again",
@@ -327,6 +335,8 @@ func (w *FDBWatcher) subscribeFDB() (<-chan netlink.NeighUpdate, chan struct{}, 
 // (netlinksub). What an interrupted dump returned is delivered too, and the
 // error is returned for a retry.
 func (w *FDBWatcher) replayFDB() error {
+	w.applyMu.Lock()
+	defer w.applyMu.Unlock()
 	neighs, err := w.neighList(0, unix.AF_BRIDGE)
 	for i := range neighs {
 		w.applyNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_NEWNEIGH, Neigh: neighs[i]}, false)
@@ -951,6 +961,8 @@ func (w *FDBWatcher) forgetLearned(lost func(oif uint32) bool, circuit func(bdID
 }
 
 func (w *FDBWatcher) handleNeighUpdate(update netlink.NeighUpdate) {
+	w.applyMu.Lock()
+	defer w.applyMu.Unlock()
 	w.applyNeighUpdate(update, true)
 }
 
@@ -1151,7 +1163,10 @@ func (w *FDBWatcher) DumpBridge(ifindex int) error {
 		return nil
 	}
 	// neighList(0, AF_BRIDGE) lists every bridge FDB entry; filter by MasterIndex
-	// to this bridge, mirroring the live handleNeighUpdate path.
+	// to this bridge, mirroring the live handleNeighUpdate path. applyMu
+	// holds the bridge's notifications back until the adds are written.
+	w.applyMu.Lock()
+	defer w.applyMu.Unlock()
 	neighs, err := w.neighList(0, unix.AF_BRIDGE)
 	if err != nil {
 		return fmt.Errorf("list bridge FDB: %w", err)
