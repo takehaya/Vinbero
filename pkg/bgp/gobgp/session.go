@@ -97,6 +97,7 @@ type Session struct {
 
 	dynMu                sync.Mutex
 	peerGroups           map[string]bgp.PeerGroupConfig
+	dynamicGroups        map[string]bool // GoBGP templates, protected by dynMu
 	dynamicRanges        map[dynamicRangeKey]dynamicRangeEntry
 	staticPeers          map[string]struct{}
 	unnumberedAddrs      map[string]string
@@ -146,6 +147,7 @@ func NewSession(logger *zap.Logger) *Session {
 		policies:             make(map[string]bgp.RoutePolicy),
 		assignments:          make(map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment),
 		peerGroups:           make(map[string]bgp.PeerGroupConfig),
+		dynamicGroups:        make(map[string]bool),
 		dynamicRanges:        make(map[dynamicRangeKey]dynamicRangeEntry),
 		staticPeers:          make(map[string]struct{}),
 		unnumberedAddrs:      make(map[string]string),
@@ -304,6 +306,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	s.policyMu.Unlock()
 	s.dynMu.Lock()
 	clear(s.peerGroups)
+	clear(s.dynamicGroups)
 	clear(s.dynamicRanges)
 	clear(s.staticPeers)
 	clear(s.unnumberedAddrs)
@@ -356,6 +359,25 @@ func (s *Session) Stop(ctx context.Context) error {
 	}
 }
 
+// GoBGP fills zero API fields from the group. Resolve these settings here
+// and leave the transport defaults out of its static group so explicit
+// false and 0 survive that merge. ADD-PATH is part of each AFI/SAFI.
+func inheritMemberSettings(p bgp.PeerConfig, pg *bgp.PeerGroupConfig) bgp.PeerConfig {
+	if pg == nil {
+		return p
+	}
+	if !p.PassiveSet && !p.Passive {
+		p.Passive = pg.Passive
+	}
+	if !p.EbgpMultihopSet && p.EbgpMultihop == 0 {
+		p.EbgpMultihop = pg.EbgpMultihop
+	}
+	if !p.AddPathsSet && !p.AddPathsReceive {
+		p.AddPathsReceive = pg.AddPathsReceive
+	}
+	return p
+}
+
 func withAPIPeer(p bgp.PeerConfig, pg *bgp.PeerGroupConfig, fn func(*gobgpapi.Peer) error) error {
 	p.Neighbor = canonicalPeerAddr(p.Neighbor)
 	p.NeighborInterface = strings.TrimSpace(p.NeighborInterface)
@@ -372,11 +394,8 @@ func withAPIPeer(p bgp.PeerConfig, pg *bgp.PeerGroupConfig, fn func(*gobgpapi.Pe
 		return fmt.Errorf("hold_time_sec %d out of range (must be 0 or 3..65535)", p.HoldTimeSec)
 	}
 	families := defaultPeerFamilies(p, pg)
-	addPaths := p.AddPathsReceive
-	if len(p.Families) == 0 && pg != nil {
-		addPaths = addPaths || pg.AddPathsReceive
-	}
-	afiSafis, err := familiesToAfiSafis(families, addPaths)
+	p = inheritMemberSettings(p, pg)
+	afiSafis, err := familiesToAfiSafis(families, p.AddPathsReceive)
 	if err != nil {
 		return err
 	}
@@ -432,7 +451,7 @@ func defaultPeerFamilies(p bgp.PeerConfig, pg *bgp.PeerGroupConfig) []bgp.Family
 		return p.Families
 	}
 	if pg != nil {
-		if p.GracefulRestart != nil || p.AddPathsReceive || (pg.AddPathsReceive && len(pg.Families) == 0) {
+		if p.GracefulRestart != nil || p.AddPathsSet || p.AddPathsReceive || (pg.AddPathsReceive && len(pg.Families) == 0) {
 			if len(pg.Families) > 0 {
 				return pg.Families
 			}
@@ -1164,7 +1183,7 @@ func populatePeerConfStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
 	if c := p.GetConf(); c != nil {
 		st.Neighbor = canonicalPeerAddr(c.GetNeighborAddress())
 		st.NeighborInterface = c.GetNeighborInterface()
-		st.PeerGroup = c.GetPeerGroup()
+		st.PeerGroup = peerGroupNameOfAPI(p)
 		st.Dynamic = c.GetNeighborAddress() == "" && c.GetNeighborInterface() == ""
 		st.PeerASN = c.GetPeerAsn()
 		st.LocalASN = c.GetLocalAsn()
@@ -1206,7 +1225,7 @@ func populatePeerStateStatus(st *bgp.PeerStatus, p *gobgpapi.Peer) {
 			st.Neighbor = canonicalPeerAddr(ps.GetNeighborAddress())
 		}
 		if st.PeerGroup == "" && ps.GetPeerGroup() != "" {
-			st.PeerGroup = ps.GetPeerGroup()
+			st.PeerGroup = peerGroupNameOfAPI(p)
 		}
 		if st.PeerASN == 0 && ps.GetPeerAsn() != 0 {
 			st.PeerASN = ps.GetPeerAsn()

@@ -84,7 +84,7 @@ func TestBgpPeerCRUDAndConfigOwnership(t *testing.T) {
 			PeerAsn:      65020,
 			Description:  "initial",
 			Families:     []string{"vpnv4", "evpn"},
-			EbgpMultihop: 2,
+			EbgpMultihop: proto.Uint32(2),
 			Bfd: &v1.BgpPeerBfdConfig{
 				Enabled:    true,
 				MinTxMs:    100,
@@ -117,7 +117,7 @@ func TestBgpPeerCRUDAndConfigOwnership(t *testing.T) {
 			PeerAsn:      65020,
 			Description:  "updated-desc",
 			Families:     []string{"vpnv4", "evpn"},
-			EbgpMultihop: 2,
+			EbgpMultihop: proto.Uint32(2),
 			Bfd: &v1.BgpPeerBfdConfig{
 				Enabled:    true,
 				MinTxMs:    100,
@@ -531,7 +531,7 @@ func TestBgpPeerServer_InterrogateRegressions(t *testing.T) {
 			Peer: &v1.BgpPeerConfig{
 				Neighbor:        tc.neighbor,
 				PeerAsn:         65071,
-				AddPathsReceive: true,
+				AddPathsReceive: proto.Bool(true),
 			},
 		}))
 		if err != nil {

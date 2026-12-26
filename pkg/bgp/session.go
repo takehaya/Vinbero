@@ -84,6 +84,12 @@ type PeerConfig struct {
 	GracefulRestart   *GracefulRestart
 	Auth              auth.PeerAuth
 	Bfd               *BfdPeerConfig
+
+	// Set distinguishes an explicit false or 0 from an inherited value.
+	// Non-zero values always override the group.
+	PassiveSet      bool
+	AddPathsSet     bool
+	EbgpMultihopSet bool
 }
 
 // Key returns the stable identifier for p: the interface name for an

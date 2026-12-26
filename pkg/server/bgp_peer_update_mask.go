@@ -163,9 +163,6 @@ func peerConfigToProto(p bgp.PeerConfig) *v1.BgpPeerConfig {
 		KeepaliveSec:      p.KeepaliveSec,
 		ConnectRetrySec:   p.ConnectRetrySec,
 		Families:          fams,
-		Passive:           p.Passive,
-		AddPathsReceive:   p.AddPathsReceive,
-		EbgpMultihop:      uint32(p.EbgpMultihop),
 		AdminDown:         p.AdminDown,
 		Auth: &v1.BgpPeerAuth{
 			Mode:           authModeToProto(p.Auth.Mode),
@@ -173,6 +170,16 @@ func peerConfigToProto(p bgp.PeerConfig) *v1.BgpPeerConfig {
 			TcpAoKeychain:  p.Auth.TcpAoKeychain,
 			TcpAoSendId:    uint32(p.Auth.TcpAoSendID),
 		},
+	}
+	if p.PassiveSet || p.Passive {
+		out.Passive = &p.Passive
+	}
+	if p.AddPathsSet || p.AddPathsReceive {
+		out.AddPathsReceive = &p.AddPathsReceive
+	}
+	if p.EbgpMultihopSet || p.EbgpMultihop != 0 {
+		ttl := uint32(p.EbgpMultihop)
+		out.EbgpMultihop = &ttl
 	}
 	if p.Bfd != nil && p.Bfd.Enabled {
 		out.Bfd = &v1.BgpPeerBfdConfig{

@@ -8,6 +8,8 @@ import (
 	"slices"
 	"testing"
 
+	"google.golang.org/protobuf/proto"
+
 	"connectrpc.com/connect"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/fieldmaskpb"
@@ -49,7 +51,7 @@ func TestPeerUpdateMaskKeepsUnnamedFields(t *testing.T) {
 	keyRef := "file:" + writeTestKeyFile(t, t.TempDir(), "md5.key", "secret", 0o600)
 	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{
 		Neighbor: "198.51.100.2", PeerAsn: 65020, Description: "initial",
-		Families: []string{"vpnv4", "vpnv6", "evpn"}, EbgpMultihop: 2,
+		Families: []string{"vpnv4", "vpnv6", "evpn"}, EbgpMultihop: proto.Uint32(2),
 		HoldTimeSec: 30, KeepaliveSec: 10,
 		Auth: &v1.BgpPeerAuth{Mode: v1.BgpPeerAuthMode_BGP_PEER_AUTH_MODE_MD5, Md5PasswordRef: keyRef},
 		Bfd:  &v1.BgpPeerBfdConfig{Enabled: true, MinTxMs: 100, MinRxMs: 100, Multiplier: 3},
@@ -382,4 +384,56 @@ func TestPeerUpdateMaskRejectsBadPaths(t *testing.T) {
 
 func peerConfigsEqual(a, b bgp.PeerConfig) bool {
 	return reflect.DeepEqual(a, b)
+}
+
+func TestPeerMemberZeroOverrides(t *testing.T) {
+	ctx := context.Background()
+	srv, store := newMaskTestServer(t)
+	group := &v1.BgpPeerGroupConfig{Name: "spines", PeerAsn: 65030, Families: []string{"vpnv6"}, Passive: true, EbgpMultihop: 7, AddPathsReceive: true}
+	put := func() {
+		t.Helper()
+		if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{PeerGroup: group})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put()
+	const addr = "192.0.2.2"
+	member := &v1.BgpPeerConfig{Neighbor: addr, PeerGroup: group.Name, Families: []string{"vpnv4"}}
+	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: member})); err != nil {
+		t.Fatal(err)
+	}
+	check := func(on bool, ttl uint32) {
+		t.Helper()
+		resp, err := srv.PeerGet(ctx, connect.NewRequest(&v1.PeerGetRequest{Neighbor: addr}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := resp.Msg.Peer
+		if p.Passive != on || p.EbgpMultihop != ttl || p.AddPathsReceive != on || p.PeerGroup != group.Name {
+			t.Errorf("passive=%t ttl=%d add-path=%t group=%q, want %t %d %t %q", p.Passive, p.EbgpMultihop, p.AddPathsReceive, p.PeerGroup, on, ttl, on, group.Name)
+		}
+	}
+	check(true, 7)
+	update := func(p *v1.BgpPeerConfig, paths ...string) {
+		t.Helper()
+		if _, err := srv.PeerUpdate(ctx, maskedUpdate(p, paths...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paths := []string{"passive", "ebgp_multihop", "add_paths_receive"}
+	off := &v1.BgpPeerConfig{Neighbor: addr, Passive: proto.Bool(false), EbgpMultihop: proto.Uint32(0), AddPathsReceive: proto.Bool(false)}
+	update(off, paths...)
+	check(false, 0)
+	update(&v1.BgpPeerConfig{Neighbor: addr, Description: "leaf"}, "description")
+	group.EbgpMultihop = 9
+	put()
+	check(false, 0)
+	if saved := store.RuntimeBgpPeers()[0]; !saved.PassiveSet || !saved.EbgpMultihopSet || saved.AddPathsSet == nil || !*saved.AddPathsSet {
+		t.Fatalf("lost explicit zeros: %+v", saved)
+	}
+	update(&v1.BgpPeerConfig{Neighbor: addr}, paths...)
+	check(true, 9)
+	group.Passive, group.EbgpMultihop, group.AddPathsReceive = false, 0, false
+	put()
+	check(false, 0)
 }

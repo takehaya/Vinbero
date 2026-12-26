@@ -531,7 +531,10 @@ type BGPPeerConfig struct {
 	// connect, and under graceful restart (for vpnv4, vpnv6 or
 	// ipv6_unicast) some helpers do not connect while they wait for the
 	// restarting peer; vinberod warns about such a neighbor at start.
-	Passive bool `yaml:"passive,omitempty"`
+	Passive         bool `yaml:"passive,omitempty"`
+	PassiveSet      bool `yaml:"-"`
+	AddPathsSet     bool `yaml:"-"`
+	EbgpMultihopSet bool `yaml:"-"`
 	// ConnectRetrySec is the BGP ConnectRetry timer in seconds. Defaults to
 	// 5 (gobgp's own default is 120) so a peer unreachable at startup
 	// reconnects within seconds.
@@ -546,6 +549,27 @@ type BGPPeerConfig struct {
 	AdminDown       bool               `yaml:"admin_down,omitempty"`
 	Auth            *BGPPeerAuthConfig `yaml:"auth,omitempty"`
 	Bfd             *BGPPeerBfdConfig  `yaml:"bfd,omitempty"`
+}
+
+// UnmarshalYAML records which settings override a peer group, including
+// false and 0. Decode the keys through yaml so merges and aliases work too.
+func (p *BGPPeerConfig) UnmarshalYAML(n *yaml.Node) error {
+	type plain BGPPeerConfig
+	if err := n.Decode((*plain)(p)); err != nil {
+		return err
+	}
+	var keys struct {
+		Passive         *bool   `yaml:"passive"`
+		AddPathsReceive *bool   `yaml:"add_paths_receive"`
+		EbgpMultihop    *uint32 `yaml:"ebgp_multihop"`
+	}
+	if err := n.Decode(&keys); err != nil {
+		return err
+	}
+	p.PassiveSet = keys.Passive != nil
+	p.AddPathsSet = keys.AddPathsReceive != nil
+	p.EbgpMultihopSet = keys.EbgpMultihop != nil
+	return nil
 }
 
 // The range of bgp.peers[].hold_time_sec. An OPEN carries a Hold Time of 0

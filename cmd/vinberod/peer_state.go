@@ -679,6 +679,11 @@ func managedToPeerConfig(rec netresource.ManagedBgpPeer, gr *bgp.GracefulRestart
 			Multihop:   rec.Bfd.Multihop,
 		}
 	}
+	// A legacy member with its own families used only its own ADD-PATH value.
+	addPathsSet := rec.PeerGroup != "" && len(families) != 0
+	if rec.AddPathsSet != nil {
+		addPathsSet = *rec.AddPathsSet
+	}
 	return bgp.PeerConfig{
 		Neighbor:          neighbor,
 		NeighborInterface: iface,
@@ -692,6 +697,9 @@ func managedToPeerConfig(rec netresource.ManagedBgpPeer, gr *bgp.GracefulRestart
 		ConnectRetrySec:   rec.ConnectRetrySec,
 		Families:          families,
 		Passive:           rec.Passive,
+		PassiveSet:        rec.PassiveSet,
+		EbgpMultihopSet:   rec.EbgpMultihopSet,
+		AddPathsSet:       addPathsSet,
 		AddPathsReceive:   rec.AddPathsReceive,
 		EbgpMultihop:      rec.EbgpMultihop,
 		AdminDown:         rec.AdminDown,

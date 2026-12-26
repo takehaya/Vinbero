@@ -104,9 +104,11 @@ message BgpPeerConfig {
   // "ipv4_unicast" and "ipv6_unicast" for an unnumbered (neighbor_interface)
   // peer.
   repeated string families = 9;
-  bool passive = 10; // Accept inbound TCP connections only (do not dial out)
-  bool add_paths_receive = 11; // Negotiate ADD-PATH receive (RFC 7911)
-  uint32 ebgp_multihop = 12; // eBGP multihop TTL, 0..255 (0 inherits the peer group's setting, or disables multihop if the group supplies none)
+  // Omit any of these three fields to inherit it from the peer group, even
+  // with a member's own families. Explicit false or 0 turns the setting off.
+  optional bool passive = 10; // Accept inbound TCP connections only (do not dial out)
+  optional bool add_paths_receive = 11; // Negotiate ADD-PATH receive (RFC 7911)
+  optional uint32 ebgp_multihop = 12; // eBGP multihop TTL, 0..255 (0 disables multihop)
   bool admin_down = 13; // Hold the session administratively down
   BgpPeerAuth auth = 14; // Transport authentication; unset or NONE disables it (or inherits from peer_group)
   BgpPeerBfdConfig bfd = 15; // Per-peer BFD settings; unset or enabled=false leaves BFD off (or inherits from peer_group)
@@ -209,7 +211,7 @@ message PeerUpdateRequest {
   // update_mask, when it has paths, makes the update a change of the stored
   // peer: only the fields it names (paths of BgpPeerConfig such as
   // "description", "families", "auth" or "bfd.min_tx_ms") are taken from
-  // peer, a named field left at its zero value clears it, and every other
+  // peer. Omitting a named optional field restores inheritance. Every other
   // field keeps its stored value, including the ones a peer group fills in.
   // When the update puts a peer that is in no peer group into one, the
   // families and timers it does not name and that equal the defaults a peer

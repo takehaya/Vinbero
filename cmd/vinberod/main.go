@@ -1776,6 +1776,9 @@ func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error
 			KeepaliveSec:      p.KeepaliveSec,
 			Families:          families,
 			Passive:           p.Passive,
+			PassiveSet:        p.PassiveSet,
+			EbgpMultihopSet:   p.EbgpMultihopSet,
+			AddPathsSet:       p.AddPathsSet,
 			ConnectRetrySec:   p.ConnectRetrySec,
 			AddPathsReceive:   p.AddPathsReceive,
 			EbgpMultihop:      uint8(p.EbgpMultihop),
@@ -1813,7 +1816,7 @@ func warnPassiveGracefulRestart(peers []bgp.PeerConfig, peerGroups []bgp.PeerGro
 		pgIndex[pg.Name] = pg
 	}
 	for _, p := range peers {
-		if !p.Passive && !pgIndex[p.PeerGroup].Passive {
+		if !p.Passive && (p.PassiveSet || !pgIndex[p.PeerGroup].Passive) {
 			continue
 		}
 		warnPassiveGRNeighbor(p, pgIndex, zap.String("neighbor", p.Key()), lg)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -456,5 +457,46 @@ func TestPrepareAndApplyBootBGPPeers_PeerGroupsUnnumberedAndDynamicOrder(t *test
 	}}
 	if _, err := prepareBootBGPPeers(editedCfg, false, conflictRes, fakeBootProber{}, zap.NewNop()); err == nil || !strings.Contains(err.Error(), "conflicts with peer group") {
 		t.Fatalf("prepareBootBGPPeers saved runtime peer vs edited config group = %v, want auth conflict error", err)
+	}
+}
+
+func TestPeerMemberPresenceAtBoot(t *testing.T) {
+	cfg, err := config.Load(`
+bgp:
+  peer_groups:
+    - {name: leaves, peer_asn: 65002, passive: true, add_paths_receive: true, ebgp_multihop: 7}
+  peers:
+    - {neighbor: 192.0.2.1, peer_group: leaves, families: [vpnv4]}
+    - {neighbor: 192.0.2.2, peer_group: leaves, passive: false, add_paths_receive: false, ebgp_multihop: 0}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peers, err := bgpPeerConfigs(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range peers {
+		data, err := json.Marshal(server.PeerConfigToManaged(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved netresource.ManagedBgpPeer
+		if err := json.Unmarshal(data, &saved); err != nil {
+			t.Fatal(err)
+		}
+		got, err := managedToPeerConfig(saved, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := i == 1
+		if got.PassiveSet != want || got.EbgpMultihopSet != want || got.AddPathsSet != want || got.Passive || got.EbgpMultihop != 0 || got.AddPathsReceive {
+			t.Fatalf("restored %s as %+v", data, got)
+		}
+	}
+	legacy := netresource.ManagedBgpPeer{Neighbor: "192.0.2.3", PeerGroup: "leaves", Families: []string{"vpnv4"}}
+	got, err := managedToPeerConfig(legacy, nil)
+	if err != nil || got.PassiveSet || got.EbgpMultihopSet || !got.AddPathsSet || got.AddPathsReceive {
+		t.Fatalf("legacy member with its own families = %+v, %v", got, err)
 	}
 }
