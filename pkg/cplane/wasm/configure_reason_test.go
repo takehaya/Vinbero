@@ -4,7 +4,25 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
+
+func TestSilentConfigureRefusalOmitsAllocWarning(t *testing.T) {
+	_, err := instantiate(t, "refuseconfig", Config{ConfigBlob: []byte("{}")})
+	if !errors.Is(err, ErrAdmission) || !strings.HasSuffix(err.Error(), "configure rejected the config (status 1)") {
+		t.Fatalf("error = %v, want the refusal without an allocator warning", err)
+	}
+}
+
+func TestTimedOutConfigureCarriesTheGuestsReason(t *testing.T) {
+	_, err := instantiate(t, "refuseconfig", Config{
+		ConfigBlob: []byte("xxx"),
+		Limits:     Limits{CallTimeout: 250 * time.Millisecond},
+	})
+	if !errors.Is(err, ErrCallTimeout) || !strings.Contains(err.Error(), `unknown key "colr"`) {
+		t.Fatalf("error = %v, want a timeout with the guest's reason", err)
+	}
+}
 
 // A guest that logs why and then traps in configure keeps the reason in the
 // error, which is a failure of the guest rather than a refusal.

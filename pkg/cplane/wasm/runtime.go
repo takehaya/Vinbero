@@ -558,9 +558,8 @@ func (i *Instance) configure(ctx context.Context, blob []byte) error {
 	if len(blob) > i.limits.MaxBufferBytes {
 		return fmt.Errorf("%w: config is %d bytes, limit %d", ErrAdmission, len(blob), i.limits.MaxBufferBytes)
 	}
-	i.watchConfigureReason(true)
-	rc, err := i.callWithBuffer(ctx, fn, blob)
-	reason := i.watchConfigureReason(false)
+	var reason string
+	rc, err := i.callWithBuffer(ctx, fn, blob, &reason)
 	if err != nil {
 		if reason != "" {
 			return fmt.Errorf("wasm: %s: %w (the plugin last logged: %s)", ExportConfigure, err, reason)
@@ -598,7 +597,7 @@ func (i *Instance) HandleEvents(ctx context.Context, batch []byte) ([]byte, erro
 	if fn == nil {
 		return nil, fmt.Errorf("wasm: module exports no %s", ExportHandleEvents)
 	}
-	packed, err := i.callWithBuffer(ctx, fn, batch)
+	packed, err := i.callWithBuffer(ctx, fn, batch, nil)
 	if err != nil {
 		return nil, fmt.Errorf("wasm: %s: %w", ExportHandleEvents, err)
 	}
@@ -657,12 +656,13 @@ func (i *Instance) refuseAfterFailure(export string) error {
 }
 
 // callWithBuffer copies buf into guest memory, calls fn(ptr, len), and
-// frees the region afterwards.
+// frees the region afterwards. For configure, capture only what fn logs:
+// alloc and free can each log unrelated warnings of their own.
 //
 // The guest allocates and the host writes: the alternative, letting the
 // host pick an address, would mean the host deciding what is free inside
 // an allocator it does not own.
-func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []byte) (uint64, error) {
+func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []byte, configureReason *string) (uint64, error) {
 	if len(buf) > i.limits.MaxBufferBytes {
 		return 0, fmt.Errorf("buffer is %d bytes, limit %d", len(buf), i.limits.MaxBufferBytes)
 	}
@@ -690,7 +690,13 @@ func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []by
 	}
 
 	i.stderr.reset()
+	if configureReason != nil {
+		i.watchConfigureReason(true)
+	}
 	res, err := fn.Call(callCtx, uint64(ptr), uint64(len(buf)))
+	if configureReason != nil {
+		*configureReason = i.watchConfigureReason(false)
+	}
 	if callFailed(callCtx, err) {
 		return 0, i.classify(callCtx, err)
 	}
