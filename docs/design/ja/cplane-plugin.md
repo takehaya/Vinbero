@@ -1506,6 +1506,10 @@ grants には含まれない値です。host は grants かこの scope の外�
 log に出して (1 つの revision で 8 個を超える分は数だけ)、残りを適用します。envelope がこの field を入れると `max_buffer_bytes` を超えるときは、
 host は call timeout より先にこの field を外し、guest は ST2 の委譲、endpoint、TEID の検査を host に任せます。
 
+host が差し替えを拒否した場合、MUP の controller は、取り下げられた session を撤去するために
+別の composition を宣言します。経路の一覧に残る key には前の値を使い、次の event か tick で
+revision 全体の適用を再試行します。
+
 context の grant の `route_targets` は、binding の RT と[同じ形](srv6_bgp.md#rd-と-rt-の書き方)で
 書きます。host は、経路の extended communities 属性にある 8 byte の値と比べます。IPv6 address を
 管理者にする route target (RFC 5701) は別の属性で運ばれ、どの経路にも一致しません。範囲に

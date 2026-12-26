@@ -48,6 +48,7 @@ type Controller struct {
 	// Only successful writes (or previews) advance this revision. Failed writes
 	// are rebuilt from the current ready view on the next event or tick.
 	handledRevision uint64
+	accepted        cplane.Composition
 }
 
 // New configures one controller. A nil client permits observation only.
@@ -200,24 +201,64 @@ func (c *Controller) reconcile() {
 	set.Uplinks = slices.DeleteFunc(set.Uplinks, func(u cplane.MUPUplink) bool {
 		return conflicts[u.Endpoint+"/32"]
 	})
-	set.Headends = unambiguousOutputs(set.Headends, func(h cplane.ForwardingHeadend) string {
-		return h.Entry.TriggerPrefix
-	}, c.log)
-	// This controller has one context, hence one host-resolved MUP instance.
-	set.Uplinks = unambiguousOutputs(set.Uplinks, func(u cplane.MUPUplink) string {
-		return fmt.Sprintf("%s/%d/%d", u.Endpoint, u.TEID, u.TEIDBits)
-	}, c.log)
+	set.Headends = unambiguousOutputs(set.Headends, headendKey, c.log)
+	set.Uplinks = unambiguousOutputs(set.Uplinks, uplinkKey, c.log)
 	if c.client != nil {
 		c.dropOutOfScope(&set)
 	}
 	if !c.observeOnly {
-		if err := c.client.ApplyComposition(set); err != nil {
+		if err := c.apply(set); err != nil {
 			c.log(cplane.LogWarn, fmt.Sprintf("revision %d apply failed: %v", set.Revision, err))
 			return
 		}
 	}
 	c.handledRevision = status.Revision
 	c.log(cplane.LogInfo, fmt.Sprintf("revision %d observe_only=%t headends=%d uplinks=%d out_of_scope=%d", set.Revision, c.observeOnly, len(set.Headends), len(set.Uplinks), len(c.leftOut)))
+}
+
+// This controller has one downlink VRF and one host-resolved MUP instance.
+func headendKey(h cplane.ForwardingHeadend) string { return h.Entry.TriggerPrefix }
+
+func uplinkKey(u cplane.MUPUplink) string {
+	return fmt.Sprintf("%s/%d/%d", u.Endpoint, u.TEID, u.TEIDBits)
+}
+
+// A refused composition keeps the old forwarding. Submit withdrawals as
+// a separate composition, keeping the old values for keys still wanted.
+// Return the original error so the next tick retries the complete revision.
+func (c *Controller) apply(set cplane.Composition) error {
+	err := c.client.ApplyComposition(set)
+	if cplane.Accepted(err) {
+		c.accepted = set
+		return nil
+	}
+	old := c.accepted
+	keep := cplane.Composition{
+		Revision: set.Revision,
+		Headends: retained(old.Headends, set.Headends, headendKey),
+		Uplinks:  retained(old.Uplinks, set.Uplinks, uplinkKey),
+	}
+	if len(keep.Headends) == len(old.Headends) && len(keep.Uplinks) == len(old.Uplinks) {
+		return err
+	}
+	if cplane.Accepted(c.client.ApplyComposition(keep)) {
+		c.accepted = keep
+	}
+	return err
+}
+
+func retained[T any](old, next []T, key func(T) string) []T {
+	wanted := make(map[string]bool, len(next))
+	for _, entry := range next {
+		wanted[key(entry)] = true
+	}
+	var keep []T
+	for _, entry := range old {
+		if wanted[key(entry)] {
+			keep = append(keep, entry)
+		}
+	}
+	return keep
 }
 
 // Different NLRIs can build the same forwarding key. Preserve result order,

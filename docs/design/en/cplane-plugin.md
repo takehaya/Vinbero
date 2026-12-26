@@ -1573,6 +1573,10 @@ scope, so the MUP composition controller leaves such entries out, logs each the 
 left out (beyond eight in one revision, only their number), and applies the rest. The host leaves the field out before the call timeout when the envelope would pass
 `max_buffer_bytes` with it; the guest then leaves the ST2 delegation, endpoint and TEID checks to the host.
 
+If the host refuses a replacement, the MUP controller submits a separate composition to
+remove withdrawn sessions. It keeps the previous values for keys still present in the
+route view and retries the complete revision on the next event or tick.
+
 A context grant's `route_targets` are written in the
 [same form](srv6_bgp.md#writing-rd-and-rt) as a binding's RTs. The host compares them with the
 8-byte values in a route's extended communities attribute. A route target with an IPv6 address as
