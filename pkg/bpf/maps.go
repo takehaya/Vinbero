@@ -3977,19 +3977,20 @@ type AgedFdbEntry struct {
 // refreshes independent of the forwarding identity. The second lookup avoids
 // deleting entries already observed as fresh; refresh-versus-delete is not atomic.
 //
-// keep, when set, leaves the locally learned entries it selects. A remote entry
-// ages regardless, even if its MAC is also kept locally.
-func (m *MapOperations) AgeFdbEntries(maxAgeNs uint64, keep func(FdbKey) bool) ([]AgedFdbEntry, error) {
+// keep, when set, leaves the locally learned entries it selects; it is asked
+// with the key and the entry's port. A remote entry ages regardless, even if
+// its MAC is also kept locally.
+func (m *MapOperations) AgeFdbEntries(maxAgeNs uint64, keep func(k FdbKey, oif uint32) bool) ([]AgedFdbEntry, error) {
 	return m.ageFdbEntries(maxAgeNs, func(k FdbKey, e FdbEntry) bool {
-		return keep == nil || e.IsRemote != 0 || !keep(k)
+		return keep == nil || e.IsRemote != 0 || !keep(k, e.Oif)
 	})
 }
 
 // AgeLocalFdbEntries is AgeFdbEntries restricted to the locally learned
 // entries of the BDs inBD accepts, leaving those keep selects (nil: none).
-func (m *MapOperations) AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(FdbKey) bool) ([]AgedFdbEntry, error) {
+func (m *MapOperations) AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(k FdbKey, oif uint32) bool) ([]AgedFdbEntry, error) {
 	return m.ageFdbEntries(maxAgeNs, func(k FdbKey, e FdbEntry) bool {
-		return e.IsRemote == 0 && inBD(k.BdId) && (keep == nil || !keep(k))
+		return e.IsRemote == 0 && inBD(k.BdId) && (keep == nil || !keep(k, e.Oif))
 	})
 }
 

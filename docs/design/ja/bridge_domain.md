@@ -221,7 +221,7 @@ XDP のローカル学習はリモートエントリを上書きしません。E
 tc モードの BD では、kernel の bridge の FDB を `fdb_map` に写し、EVPN の自動広告では RT2 にします。
 
 - bridge の port の MAC と bridge 自身の MAC は `fdb_map` には写しますが、RT2 にはしません。decap したフレームは bridge の送信経路に redirect されるので、host には届かないためです。`bridge fdb add MAC dev tap0 master` のように operator が port に置いた MAC は RT2 にします
-- bridge が持っている MAC の寿命は kernel が決めます。`settings.fdb_aging_seconds` の ageing は、bridge が持っている local MAC を消しません。`ageing_time` で消えたときの通知で withdraw します。static エントリーも bridge が消すまで残ります
+- bridge が持っている MAC の寿命は kernel が決めます。`settings.fdb_aging_seconds` の ageing は、bridge が `fdb_map` のエントリーと同じ port に持っている local MAC を消しません。`ageing_time` で消えたときの通知で withdraw します。static エントリーも bridge が消すまで残ります。bridge がその MAC を持っていない port のエントリー (ホストが attachment circuit でない bridge の port に移ったときなど、bridge は別の port に持っています) は、bridge のエントリーがないときと同じく、XDP が最後に見た時刻で ageing します
 - XDP が直近 30 秒以内に見ている MAC は、bridge が ageing で消しても `fdb_map` にも RT2 にも残します。ホストが remote とだけ通信していると bridge からは見えないためです。XDP からも見えなくなると ageing で消えます
 - それより長く静かだった MAC は bridge の ageing で RT2 を取り下げます。XDP がまた学習すると、ageing の周期ごとに RT2 に戻します
 - ホストが別の port に移り、remote とだけ通信していると、XDP は `fdb_map` の entry を新しい port に書き換えますが、bridge は古い port に MAC を持ったままです。古い port の MAC を bridge が消しても (port の down や ageing)、`fdb_map` の entry は新しい port にあるので残し、RT2 も取り下げません

@@ -299,7 +299,7 @@ func TestDeleteLearnedFdbOnPortsRemovesOnlyLearnedLocalEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	held := *buildFdbKey(100, mac(7))
-	removed, err := m.DeleteLearnedFdbOnPorts(func(oif uint32) bool { return oif == 5 }, func(k FdbKey) bool { return k == held })
+	removed, err := m.DeleteLearnedFdbOnPorts(func(oif uint32) bool { return oif == 5 }, func(k FdbKey, _ uint32) bool { return k == held })
 	if err != nil {
 		t.Fatal(err)
 	}

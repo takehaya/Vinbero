@@ -64,11 +64,11 @@ type macSinkEntry struct {
 type fdbMapOps interface {
 	LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error)
 	DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, oif uint32) error
-	AgeFdbEntries(maxAgeNs uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error)
-	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error)
+	AgeFdbEntries(maxAgeNs uint64, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.AgedFdbEntry, error)
+	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.AgedFdbEntry, error)
 	LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs uint64) bool
 	ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error)
-	DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(bpf.FdbKey) bool) ([]bpf.FdbKey, error)
+	DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.FdbKey, error)
 	RecountLearnedFdb() ([]uint16, error)
 	FdbLearnFull(bdID uint16) bool
 	FdbMapUsage() (entries, capacity int, refusalSeq uint64)
@@ -217,7 +217,7 @@ func (w *FDBWatcher) ForgetBridgeDomain(bdID uint16, onPort func(oif uint32) boo
 	}
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(onPort, func(k bpf.FdbKey) bool { return k.BdId != bdID })
+	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(onPort, func(k bpf.FdbKey, _ uint32) bool { return k.BdId != bdID })
 	w.mu.RLock()
 	sinks := w.snapshotMACSinks()
 	w.mu.RUnlock()
@@ -543,27 +543,17 @@ type bridgeFDB struct {
 	unknown bool
 }
 
-// holds reports whether the bridge still has an entry for k, or might have.
-func (f *bridgeFDB) holds(k bpf.FdbKey) bool {
+// holds reports whether the bridge still has an entry for k on port oif, the
+// port of the fdb_map entry, or might have. A MAC it holds only on another
+// port is not held there: XDP has seen the host on oif since, or the host
+// left oif for a port XDP does not watch, and the bridge sends no
+// notification that would remove the entry on oif.
+func (f *bridgeFDB) holds(k bpf.FdbKey, oif uint32) bool {
 	if f.unknown {
 		_, ok := f.bds[k.BdId]
 		return ok
 	}
-	_, ok := f.held[k]
-	return ok
-}
-
-// holdsOn reports, for DeleteLearnedFdbOnPorts, whether the bridge still has
-// an entry for k on a port lost selects, or might have. A MAC it holds only on
-// another port is not held there: XDP has seen the host on the lost port
-// since, and the bridge sends no notification about that port.
-func (f *bridgeFDB) holdsOn(lost func(oif uint32) bool) func(bpf.FdbKey) bool {
-	return func(k bpf.FdbKey) bool {
-		if f.unknown {
-			return f.holds(k)
-		}
-		return slices.ContainsFunc(f.held[k], lost)
-	}
+	return slices.Contains(f.held[k], oif)
 }
 
 // mayAdvertise reports whether a local MAC of the BD may be advertised: the BD
@@ -816,11 +806,12 @@ func (w *FDBWatcher) ageLocal(maxAgeNs uint64) {
 }
 
 // ageAndWithdraw runs one BPF aging pass and withdraws the RT2 for each aged
-// locally-learned MAC. A MAC the bridge of a tc-mode BD still holds stays: the
-// kernel owns its lifetime, ages it on its own clock and reports the removal,
-// and it sends no event that could put back an entry removed here. Entries
-// that XDP learned without a bridge entry behind them still age here, so they
-// cannot stay advertised with no data-plane entry behind them.
+// locally-learned MAC. A MAC the bridge of a tc-mode BD still holds on the
+// port of its entry stays: the kernel owns its lifetime, ages it on its own
+// clock and reports the removal, and it sends no event that could put back an
+// entry removed here. Entries that XDP learned without a bridge entry behind
+// them on their port still age here, so they cannot stay advertised with no
+// data-plane entry behind them.
 func (w *FDBWatcher) ageAndWithdraw(maxAgeNs uint64) {
 	kernel := w.dumpBridgeFDB()
 	defer w.reconcileLocalMACs(kernel)
@@ -908,7 +899,7 @@ func (w *FDBWatcher) ForgetPortMACs(lost func(oif uint32) bool) (int, error) {
 	kernel := w.dumpBridgeFDB()
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(lost, kernel.holdsOn(lost))
+	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(lost, kernel.holds)
 	if err == nil && kernel.unknown {
 		err = errors.New("the bridge FDB could not be read: the MACs of tc-mode bridge domains stay for now")
 	}

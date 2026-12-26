@@ -19,6 +19,7 @@ type fakeFdbMapOps struct {
 	deleted   []string                      // mac.String() of each DeleteLearnedFdb
 	createErr error                         // when set, LearnFdb fails (dataplane sync failure)
 	aged      []bpf.AgedFdbEntry            // returned by AgeFdbEntries (the entries it removed)
+	agedOif   map[string]uint32             // the port of an aged entry, by MAC (default 3)
 	local     map[uint16][]net.HardwareAddr // returned by ListLocalDynamicFdb (XDP-learned MACs)
 	gone      map[string]bool               // MACs LocalFdbSeen reports as no longer in fdb_map
 	elsewhere map[string]bool               // MACs whose entry DeleteLearnedFdb keeps (it is on another port)
@@ -53,10 +54,18 @@ func (f *fakeFdbMapOps) DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, _ ui
 	f.gone[mac.String()] = true
 	return nil
 }
-func (f *fakeFdbMapOps) AgeFdbEntries(_ uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {
+// oifOf is the port of the aged entry a.
+func (f *fakeFdbMapOps) oifOf(a bpf.AgedFdbEntry) uint32 {
+	if oif, ok := f.agedOif[a.MAC.String()]; ok {
+		return oif
+	}
+	return 3
+}
+
+func (f *fakeFdbMapOps) AgeFdbEntries(_ uint64, keep func(bpf.FdbKey, uint32) bool) ([]bpf.AgedFdbEntry, error) {
 	var out []bpf.AgedFdbEntry
 	for _, a := range f.aged {
-		if a.IsRemote || !keep(bpf.FdbKey{BdId: a.BDID, Mac: [6]byte(a.MAC)}) {
+		if a.IsRemote || !keep(bpf.FdbKey{BdId: a.BDID, Mac: [6]byte(a.MAC)}, f.oifOf(a)) {
 			out = append(out, a)
 		}
 	}
@@ -65,10 +74,10 @@ func (f *fakeFdbMapOps) AgeFdbEntries(_ uint64, keep func(bpf.FdbKey) bool) ([]b
 func (f *fakeFdbMapOps) LocalFdbSeen(_ uint16, mac net.HardwareAddr, _ uint64) bool {
 	return !f.gone[mac.String()]
 }
-func (f *fakeFdbMapOps) AgeLocalFdbEntries(_ uint64, inBD func(uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {
+func (f *fakeFdbMapOps) AgeLocalFdbEntries(_ uint64, inBD func(uint16) bool, keep func(bpf.FdbKey, uint32) bool) ([]bpf.AgedFdbEntry, error) {
 	var out []bpf.AgedFdbEntry
 	for _, a := range f.aged {
-		if !a.IsRemote && inBD(a.BDID) && !keep(bpf.FdbKey{BdId: a.BDID, Mac: [6]byte(a.MAC)}) {
+		if !a.IsRemote && inBD(a.BDID) && !keep(bpf.FdbKey{BdId: a.BDID, Mac: [6]byte(a.MAC)}, f.oifOf(a)) {
 			out = append(out, a)
 		}
 	}
@@ -81,7 +90,7 @@ func (f *fakeFdbMapOps) ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.Hardw
 	return map[uint16][]net.HardwareAddr{bdID: f.local[bdID]}, nil
 }
 
-func (f *fakeFdbMapOps) DeleteLearnedFdbOnPorts(lost func(uint32) bool, keep func(bpf.FdbKey) bool) ([]bpf.FdbKey, error) {
+func (f *fakeFdbMapOps) DeleteLearnedFdbOnPorts(lost func(uint32) bool, keep func(bpf.FdbKey, uint32) bool) ([]bpf.FdbKey, error) {
 	var out []bpf.FdbKey
 	for oif, keys := range f.onPort {
 		if !lost(oif) {
@@ -89,7 +98,7 @@ func (f *fakeFdbMapOps) DeleteLearnedFdbOnPorts(lost func(uint32) bool, keep fun
 		}
 		var kept []bpf.FdbKey
 		for _, k := range keys {
-			if keep(k) {
+			if keep(k, oif) {
 				kept = append(kept, k)
 			} else {
 				out = append(out, k)

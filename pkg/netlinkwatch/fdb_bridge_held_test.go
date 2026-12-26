@@ -137,6 +137,30 @@ func TestLocalAgingCoversMACsTheBridgeDropped(t *testing.T) {
 	}
 }
 
+// A MAC the bridge holds only on another port than its fdb_map entry's (the
+// host moved to a bridge port XDP does not watch) is not kept by the bridge:
+// the entry ages as any other, in both ageing passes.
+func TestAgingDoesNotKeepAMACTheBridgeHoldsOnAnotherPort(t *testing.T) {
+	moved := bridgeEntry(otherMAC, netlink.NUD_REACHABLE)
+	moved.LinkIndex = 4
+	for _, pass := range []struct {
+		name string
+		run  func(*FDBWatcher)
+	}{
+		{"fdb_aging_seconds", func(w *FDBWatcher) { w.ageAndWithdraw(1e9) }},
+		{"local ageing", func(w *FDBWatcher) { w.ageLocal(uint64(localAgingDefault)) }},
+	} {
+		t.Run(pass.name, func(t *testing.T) {
+			w, ops, sink := newBridgeTestWatcher(t, moved, bridgeEntry(pinnedMAC, netlink.NUD_REACHABLE))
+			ops.aged = []bpf.AgedFdbEntry{{BDID: 100, MAC: otherMAC}, {BDID: 100, MAC: pinnedMAC}}
+			pass.run(w)
+			if len(sink.events) != 1 || sink.events[0].mac != otherMAC.String() || sink.events[0].added {
+				t.Errorf("events = %+v, want only the withdraw of %s", sink.events, otherMAC)
+			}
+		})
+	}
+}
+
 // A failed FDB dump leaves tc-mode local entries alone but does not stop the
 // rest of the pass.
 func TestAgingDumpFailureKeepsTcLocals(t *testing.T) {
