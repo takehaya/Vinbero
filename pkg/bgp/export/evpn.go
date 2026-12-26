@@ -620,7 +620,7 @@ func (e *EVPNExporter) sidsLocator(b vrfbgp.Binding, sids ...netip.Addr) (locato
 func (e *EVPNExporter) sidsAllocated(name string, prefix netip.Prefix, sids ...netip.Addr) bool {
 	return !slices.ContainsFunc(sids, func(sid netip.Addr) bool {
 		bound, ok := e.locators.BindingOf(sid)
-		return !ok || bound.LocatorName != name || !prefix.Contains(sid)
+		return !ok || bound.LocatorName != name || !prefix.Contains(sid) || bound != e.keys.key(sid).binding
 	})
 }
 
