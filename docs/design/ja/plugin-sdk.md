@@ -525,7 +525,7 @@ vinbero -s http://127.0.0.1:8080 \
 2. 同じ `--type` と `--index` で `vinbero plugin register` を実行する。
 3. `vinbero plugin list -v` で稼働中の program と map を確かめる。
 
-その slot を指す SID、headend entry、BD peer と、slot が所有する独立 aux の index はそのまま残ります。plugin の ELF が所有する map は新しく作られ、新しい ELF の初期値から始まります。前の program が書いたカウンタや table の entry は引き継ぎません。`xdp-plugins/` の記録は書き込みごとに原子的に置き換わります。load に失敗すると daemon は前の記録に戻します。復元に失敗した場合と、program を差し替えた後に記録を完了する書き込みに失敗した場合は、`vinbero plugin list -v` で稼働中の slot を確かめ、再起動の前に登録し直してください。起動時は、完了していない記録を読み飛ばします。
+その slot を指す SID、headend entry、BD peer と、slot が所有する独立 aux の index はそのまま残ります。plugin の ELF が所有する map は新しく作られ、新しい ELF の初期値から始まります。前の program が書いたカウンタや table の entry は引き継ぎません。`xdp-plugins/` の記録は書き込みごとに原子的に置き換わります。load がエラーを返すと daemon は前の記録に戻します。復元に失敗した場合、program を差し替えた後に記録を完了する書き込みに失敗した場合、slot を変えた後に登録が panic した場合は、`vinbero plugin list -v` で稼働中の slot を確かめ、再起動の前に登録し直してください。起動時は、完了していない記録を読み飛ばします。
 
 ### 空の slot に向かうパケット
 
