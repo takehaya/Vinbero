@@ -487,7 +487,17 @@ sequenceDiagram
     Note over Op,GW: GTP-U ↔ SRv6 conversion Ready
 ```
 
-About `args_offset`: Args.Mob.Session (the TEID and so on) is stored from byte `args_offset` of the 128-bit SID. Args.Mob.Session is 9 bytes for GTP4 (End.M.GTP4.E, H.M.GTP4.D) and 5 bytes for GTP6 (End.M.GTP6.D, End.M.GTP6.D.Di, End.M.GTP6.E, H.M.GTP6.D), so to keep it inside the SID, specify 0-7 for GTP4 and 0-11 for GTP6. The API rejects values outside these ranges. End.M.GTP6.D, H.M.GTP4.D and H.M.GTP6.D write the arguments into a SID the packet is sent to, so `args_offset` cannot be omitted for them and 0 is rejected: a SID starts with its locator, and arguments written from byte 0 would overwrite it and send the packet nowhere. End.M.GTP6.D.Di does not read `args_offset`. Headend modes that do not write Args.Mob.Session, such as H.Encaps, do not use `args_offset`; Headendv4 accepts 0-15 and Headendv6 0-11. H.M.GTP4.D and H.M.GTP6.D write the arguments into the last SID of `segments` (SRH[0]), and into the outer destination only when there is one segment. The SIDs before it are sent as configured, so they still match a /128 SID. In the example above, the arguments go into `fc00:3::3`, and the destination `fc00:2::1` is left unchanged. End.M.GTP4.E and End.M.GTP6.E read the arguments from their own destination address, so the length of `trigger_prefix` must be at most `args_offset`×8 bits (/56 or shorter for `args_offset` 7, /64 or shorter for 8). End.M.GTP6.D writes the arguments into the last SID (SRH[0]), and into the destination too only when the next SID is the last one. It never writes them into its own SID, so its own SID can be registered as a /128.
+`Args.Mob.Session` (TEID and session fields) is placed starting at byte `args_offset` of a 128-bit SID; values outside the accepted range are rejected at create time.
+
+| Behavior / mode | `Args.Mob.Session` | Accepted `args_offset` | Where `Args.Mob.Session` is written or read | `trigger_prefix` rule |
+|---|---|---|---|---|
+| `H.M.GTP4.D` (`Headendv4`) | 9 bytes | `1` to `7` (`0` is rejected so the target SID's locator is not overwritten) | Written into the last SID of `segments` (`SRH[0]`), and into the outer DA only when there is 1 segment | IPv4 prefix |
+| `H.M.GTP6.D` (`Headendv6`) | 5 bytes | `1` to `11` (`0` is rejected) | Same as `H.M.GTP4.D` | IPv6 prefix |
+| `End.M.GTP6.D` (`SidFunction`) | 5 bytes | `1` to `11` (`0` is rejected) | Written into the last SID (`SRH[0]`), and into the outer DA only when the next SID is the last; never written into its own SID | May be `/128` |
+| `End.M.GTP4.E` / `End.M.GTP6.E` (`SidFunction`) | 9 bytes (`GTP4.E`) / 5 bytes (`GTP6.E`) | `0` to `7` (`GTP4.E`) / `0` to `11` (`GTP6.E`) | Read from its own DA | At most `args_offset × 8` bits (`/56` or shorter for `7`, `/64` or shorter for `8`) |
+| `End.M.GTP6.D.Di` (`SidFunction`) and non-GTP headend modes | Not used | `0` to `11` (`GTP6.D.Di`, `Headendv6`) / `0` to `15` (`Headendv4`) | Ignored (`F-TEID` headend modes use the session's offset) | Normal prefix rules |
+
+Earlier SIDs ahead of `SRH[0]` are sent as configured and still match a `/128` SID (in the example above, `fc00:3::3` receives the arguments while the outer destination `fc00:2::1` is unchanged).
 
 End.M.GTP6.D takes two forms of input. GTP-U/IPv6 without an SRH, sent by a legacy gNB to the SID (RFC 9433 §6.3), is encapsulated into the SR policy given by `segments` from the source `src_addr`, as H.M.GTP6.D does for a headend entry: the destination is the first SID and the arguments go into the last SID. A SID created without `segments` leaves such packets to the kernel, or to an H.M.GTP6.D headend whose prefix covers the SID, as before. GTP-U carried behind an SRH with Segments Left 1 or more is Vinbero's own form: the SID removes the UDP and GTP-U headers and sends the packet to the next SID of that SRH, with or without `segments`. A GTP-U packet behind an SRH with Segments Left 0 is not converted.
 
@@ -544,7 +554,7 @@ sequenceDiagram
 
 What the is_remote flag means:
 - `is_remote=0`: a MAC learned from a local CE (recorded by H.Encaps.L2 or FDBWatcher)
-- `is_remote=1`: a MAC received from a remote PE over SRv6 (recorded by End.DT2 when the outer source matches `bd_peer_reverse_map`: the advertising PE's address for EVPN peers, or `remote_src_addr` for `BdPeerCreate`)
+- `is_remote=1`: a MAC received from a remote PE over SRv6 (recorded by End.DT2 when the outer source matches `bd_peer_reverse_map`: the advertising PE's address for EVPN peers, or `remote_src_addr` for `BdPeerCreate`, falling back to `src_addr` when `remote_src_addr` is omitted)
 
 `settings.fdb_aging_seconds` defaults to 300 seconds; setting it to `0` disables full FDB aging, while local XDP-only entries with no kernel bridge entry behind them still age at 300 seconds on a 30-second pass.
 
@@ -616,7 +626,7 @@ Slot ranges:
 
 At every exit, a plugin must either return through `tailcall_epilogue()`, which records the stats, or hand the packet with `bpf_tail_call` to a PROG_ARRAY of the same kind as its slot. The server checks this at registration, but the check is a simple static one and can miss a bare return ([plugin-sdk.md](plugin-sdk.md#return-contract)).
 
-`PluginUnregister` does not refuse while SIDs, L3 headend entries or BD peers still refer to the slot, and it does not free standalone aux entries allocated for the slot (it logs a warning if any remain; free them with `PluginAuxFree` or `PluginAuxPurge`). While the slot is empty, global-VRF SIDs and L3 headend entries drop packets the kernel would forward (`SLOT_EMPTY_DROP`) and pass non-forwarded packets to the kernel, tenant-VRF L3 headend entries pass packets to the kernel in that VRF, and known unicast to a BD peer using an empty `headend_l2` slot is dropped (`PKT_PARSE_DROP`).
+`PluginUnregister` does not refuse while SIDs, L3 headend entries or BD peers still refer to the slot, and it does not free standalone aux entries allocated for the slot (it logs a warning if any remain; free them with `PluginAuxFree` or `PluginAuxPurge`). While the slot is empty, global-VRF SIDs and L3 headend entries drop packets the kernel would forward (`SLOT_EMPTY_DROP`); packets the kernel does not forward go to the kernel on a headend entry, and on a SID first continue through the global VRF's `headend_v6_map` lookup before going to the kernel. Tenant-VRF L3 headend entries pass packets to the kernel in that VRF, and known unicast to a BD peer using an empty `headend_l2` slot is dropped (`PKT_PARSE_DROP`).
 
 ### Plugin aux (per-SID configuration)
 
@@ -822,11 +832,9 @@ sequenceDiagram
     participant S as state.json
     participant K as Linux Kernel
 
-    opt pin_maps.enabled
-        V->>P: open-or-create the existing maps (PinByName)
-        P-->>V: pinned control maps (SID / Headend / FDB / BD peer / ...)
-        V-->>V: RecoverAuxIndices + RecoverSidHolds
-    end
+    V->>P: open or create the control maps (PinByName reuses the pinned ones with pin_maps.enabled)
+    P-->>V: control maps (SID / Headend / FDB / BD peer / ...)
+    V-->>V: RecoverAuxIndices + RecoverSidHolds
 
     V->>S: read the state file
     S-->>V: {vrfs, bridges, irbs, devices, vrf_objects,<br/>runtime_l2_circuits, runtime_locators, ...}
