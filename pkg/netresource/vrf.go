@@ -44,7 +44,7 @@ func refuseRecordedTemplateName(kind, name string) error {
 	if !strings.ContainsRune(name, '%') {
 		return nil
 	}
-	return fmt.Errorf("%s %s is gone, and a new device cannot take the name: the kernel reads its '%%' as a format template. Create a %s device with %s as an altname, or remove the %s from the config and delete it", kind, name, kind, name, kind)
+	return fmt.Errorf("%s %s is gone, and a new device cannot take the name: the kernel reads its '%%' as a format template. Give a %s device %s as an altname again, or remove the %s from the config and delete its record (with the delete command, or in the state file while vinberod cannot start)", kind, name, kind, name, kind)
 }
 
 // CreateVrf creates (or idempotently adopts) the kernel VRF device and
