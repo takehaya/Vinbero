@@ -162,7 +162,7 @@ static __always_inline int bum_egress_take_slot(struct bum_plan *plan, __u32 ing
     struct bum_plan_uplink *up = bum_find_plan_uplink(plan, egress_if);
     // The devmap holds one entry per peer behind the uplink, plus the
     // device's local AC entry when it is an AC of the BD too; the plan
-    // lists fewer slots when split horizon or flood_exclude removed some.
+    // lists fewer slots when split horizon or HEADEND_FLAG_FLOOD_EXCLUDE removed some.
     // The copies are identical, so which one becomes the local copy does
     // not matter: the first one past the slots. The copies beyond that are
     // surplus. The broadcast includes the ingress device

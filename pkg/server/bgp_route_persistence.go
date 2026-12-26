@@ -191,13 +191,15 @@ func persistBgpDelete[K comparable, V any](b *routeBatch, p *bgpRoutePersistence
 }
 
 // withdrawAfterSave withdraws the route of d once the batch saved its
-// removal, and puts the records back when the withdraw fails.
+// removal, and puts the records back when the withdraw fails. A route
+// another producer holds is a failure only when d removed no record of the
+// operator's (withdrawnRecord).
 func withdrawAfterSave[K comparable, V any](b *routeBatch, d bgpDeletion[K, V], withdraw func(context.Context) error) {
 	if d.repeat {
 		return
 	}
 	b.after(func(ctx context.Context) error {
-		if err := withdraw(ctx); err != nil {
+		if err := withdrawnRecord(withdraw(ctx), d.changed()); err != nil {
 			d.reinsert(b)
 			return err
 		}
@@ -284,7 +286,7 @@ func (s *BgpRouteServer) SetStore(store BgpRouteStore) {
 	s.persist.mu.Unlock()
 }
 
-func (s *BgpRouteServer) SetMupConflictCheck(fn func(mupLocalKey) bool) {
+func (s *BgpRouteServer) SetMupConflictCheck(fn func(mupLocalKey, *t2stLengths) bool) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.mupConflictCheck = fn
@@ -296,21 +298,10 @@ func (s *BgpRouteServer) SetSrPolicyConflictCheck(fn func(uint32, netip.Addr) bo
 	s.srPolicyConflictCheck = fn
 }
 
-func (s *BgpRouteServer) HasMupRoute(key mupLocalKey) bool {
+func (s *BgpRouteServer) HasMupRoute(key mupLocalKey, lengths *t2stLengths) bool {
 	s.persist.mu.RLock()
 	defer s.persist.mu.RUnlock()
-	if _, ok := s.persist.mup[key]; ok {
-		return true
-	}
-	for _, r := range s.persist.unrestored.Mup {
-		if mr, err := parseManagedMUPRoute(r); err == nil {
-			mr.RD = canonicalizeRD(s.mup, mr.RD)
-			if mupKeyFor(mr) == key {
-				return true
-			}
-		}
-	}
-	return false
+	return hasMupRoute(s.mup, s.persist.mup, s.persist.unrestored.Mup, key, lengths)
 }
 
 func (s *BgpRouteServer) HasSrPolicy(key bgp.SRPolicyKey) bool {
@@ -642,11 +633,6 @@ func (s *BgpRouteServer) buildVPNRoute(fam bgp.Family, prefix, rd string, rts []
 		Color:   color,
 	}
 	if loc, ok := locatorOfSIDString(vr.SRv6SID, s.locators); ok {
-		vr.SIDStructure = bgp.SIDStructure{
-			LocatorBlockLen: loc.BlockLen,
-			LocatorNodeLen:  loc.NodeLen,
-			FunctionLen:     loc.FunctionLen,
-		}
 		if loc.Behavior == locator.BehaviorReplaceCSID {
 			if fam == bgp.FamilyVPNv4 {
 				vr.EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
@@ -654,6 +640,7 @@ func (s *BgpRouteServer) buildVPNRoute(fam bgp.Family, prefix, rd string, rts []
 				vr.EndpointBehavior = bgp.BehaviorEndDT6ReplaceCSID
 			}
 		}
+		vr.SIDStructure = serviceStructure(s.layout.sids, loc, vr.SRv6SID, vr.EndpointBehavior)
 	}
 	return vr
 }
@@ -798,11 +785,6 @@ func (s *BgpRouteServer) buildEvpnPrefixRoute(
 	}
 	if sid != "" {
 		if loc, ok := locatorOfSIDString(sid, s.locators); ok {
-			route.L3SIDStructure = bgp.SIDStructure{
-				LocatorBlockLen: loc.BlockLen,
-				LocatorNodeLen:  loc.NodeLen,
-				FunctionLen:     loc.FunctionLen,
-			}
 			if endpointBehavior == 0 && loc.Behavior == locator.BehaviorReplaceCSID {
 				if pfx.Addr().Is4() {
 					route.L3EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
@@ -810,6 +792,7 @@ func (s *BgpRouteServer) buildEvpnPrefixRoute(
 					route.L3EndpointBehavior = bgp.BehaviorEndDT6ReplaceCSID
 				}
 			}
+			route.L3SIDStructure = serviceStructure(s.layout.sids, loc, sid, route.L3EndpointBehavior)
 		}
 	}
 	return route, nil

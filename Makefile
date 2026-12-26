@@ -345,7 +345,7 @@ cplane-custom-cdplane-behavior: ## Build the JSON-configured custom Cplane and D
 # Every wasm module the controller and native parity tests of pkg/cplane/...
 # load; with VINBERO_CPLANE_PARITY=1 a missing one fails the test.
 .PHONY: cplane-parity-wasm
-cplane-parity-wasm: cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior ## build every wasm module the cplane parity tests load
+cplane-parity-wasm: cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior cplane-opaque-session ## build every wasm module the cplane parity tests load
 
 .PHONY: cplane-opaque-session
 cplane-opaque-session: ## Build the bidirectional custom opaque BGP session WASM controller

@@ -56,10 +56,9 @@ func TestHandoffKeepsGroupsWithAPendingDeclaration(t *testing.T) {
 }
 
 // The flush stays for a replacement while the input is faulted or its
-// cleanup pending, and for a changed configuration: then nothing the old
-// instance installed is known to match a declaration the new one keeps.
+// cleanup is pending.
 func TestHandoffFlushesUnlessHealthy(t *testing.T) {
-	for _, why := range []string{"input fault", "cleanup pending", "configuration"} {
+	for _, why := range []string{"input fault", "cleanup pending"} {
 		t.Run(why, func(t *testing.T) {
 			m, src, ops, _ := customInputManagerWith(t, BackendNative, customInputPolicy(16, 0), customGroupsConfig)
 			routes := resyncRoutes(t, 2)
@@ -72,13 +71,10 @@ func TestHandoffFlushesUnlessHealthy(t *testing.T) {
 			m.mu.Unlock()
 			reg := p.reg
 			p.ops.mu.Lock()
-			switch why {
-			case "input fault":
+			if why == "input fault" {
 				p.ops.inputFault = "injected"
-			case "cleanup pending":
+			} else {
 				p.ops.inputCleanupPending = true
-			default:
-				reg.Config = append(slices.Clone(reg.Config), ' ')
 			}
 			p.ops.mu.Unlock()
 			src.setRib(routes...)
@@ -305,5 +301,20 @@ func TestInputHandoffDuringAReplayRetainsForwarding(t *testing.T) {
 	handoffIdle(t, m)
 	if st, _ := m.StatsFor("handoff"); !st.InputReady || st.OutputFailure != "" {
 		t.Fatalf("bad final state: %+v", st)
+	}
+}
+
+// A failed owner lookup leaves the old generation responsible for
+// checking the removal before the successor inherits its records.
+func TestHandoffRechecksRemovedHeadends(t *testing.T) {
+	old, f := failedRemovalLookup(t)
+	next := compositionOpsOn(t, f)
+	next.headend, next.applyMu = old.headend, old.applyMu
+	if _, err := old.matchInheritedGroups(); err != nil {
+		t.Fatal(err)
+	}
+	next.inheritGroups(old)
+	if len(next.groups.byOutput) != 0 || len(next.groups.unchecked) != 0 || f.owner4["10.0.0.1/32"] != bpf.OwnerRPC {
+		t.Fatalf("after handoff: groups %v, owners %v", next.groups.byOutput, f.owner4)
 	}
 }

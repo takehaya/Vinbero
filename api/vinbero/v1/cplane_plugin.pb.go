@@ -350,13 +350,19 @@ type PluginRoute struct {
 	// Prefix in CIDR form.
 	Prefix string `protobuf:"bytes,7,opt,name=prefix,proto3" json:"prefix,omitempty"`
 	// Srv6Sid is the service SID, already reassembled if the advertisement
-	// used RFC 9252 transposition.
+	// used RFC 9252 transposition. For EVPN it is the L2 service SID of an
+	// RT1, RT2 or RT3 and the L3 service SID of an RT5 (whose prefix is in
+	// prefix); the L3 service SID of an RT2 is only in bgp_path. A MUP
+	// route whose SID Structure signals transposition has no label to
+	// reassemble from, so it has none here; the SID as sent is in bgp_path.
 	Srv6Sid string `protobuf:"bytes,8,opt,name=srv6_sid,json=srv6Sid,proto3" json:"srv6_sid,omitempty"`
 	// NextHop as advertised.
 	NextHop string `protobuf:"bytes,9,opt,name=next_hop,json=nextHop,proto3" json:"next_hop,omitempty"`
 	// RouteTargets attached to the route.
 	RouteTargets []string `protobuf:"bytes,10,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`
-	// Color from the Color extended community, 0 when absent.
+	// Color: the color in an SR Policy route's NLRI, or the Color extended
+	// community of a VPN, opaque, or EVPN RT2 or RT5 route; 0 when absent
+	// or for any other route.
 	Color uint32 `protobuf:"varint,11,opt,name=color,proto3" json:"color,omitempty"`
 	// MAC and IpAddr are set for EVPN MAC/IP routes.
 	Mac    string `protobuf:"bytes,12,opt,name=mac,proto3" json:"mac,omitempty"`
@@ -370,8 +376,9 @@ type PluginRoute struct {
 	BgpPath *PluginBGPPath `protobuf:"bytes,17,opt,name=bgp_path,json=bgpPath,proto3" json:"bgp_path,omitempty"`
 	// Operator-authorized input memberships; supplied only with input API v1.
 	Contexts []string `protobuf:"bytes,18,rep,name=contexts,proto3" json:"contexts,omitempty"`
-	// SID Structure Sub-Sub-TLV (RFC 9252 Section 3.2.1.1) decoded from the
-	// route's SRv6 service SID, absent when the route carries none.
+	// SID Structure Sub-Sub-TLV (RFC 9252 Section 3.2.1.1) of the service
+	// SID in srv6_sid, or of the transposed MUP SID left out of it; absent
+	// when the route carries none.
 	SidStructure *PluginSidStructure `protobuf:"bytes,19,opt,name=sid_structure,json=sidStructure,proto3" json:"sid_structure,omitempty"`
 	// Custom SRv6 Information Sub-Sub-TLVs (types 2-254) decoded from the
 	// route's SRv6 service SID (RFC 9252 Section 2).
@@ -1603,15 +1610,23 @@ func (x *PluginHeadendEntry) GetVrf() string {
 
 // PluginAdvertisedRoute is one route the plugin wants originated.
 //
-// Only VPN and IPv6 unicast are expressible today, which is what vinbero's
-// advertiser originates. A plugin's own SRv6 behavior rides on those:
-// the behavior is a codepoint inside the SID TLV, not a family of its own.
+// VPN (vpnv4, vpnv6), IPv6 unicast and the operator-defined opaque BGP
+// families in the plugin's scope (opaque_nlri) are the families a plugin may
+// originate (PluginBgpAdvertisement is the full-path composition form for
+// the same families; PluginEvpnForward and PluginMupUplink declare
+// data-plane forwarding entries, not BGP advertisements). A composition is
+// accepted only when the named input context grants the advertised family.
+// A VPN or RD-bearing opaque route needs a scoped VRF binding with an RD and
+// export route targets for its family. A plugin's own SRv6 behavior rides on
+// the Prefix-SID attribute as a codepoint inside the SID TLV, not a family
+// of its own.
 type PluginAdvertisedRoute struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	// Family is the operator-facing name: "vpnv4", "vpnv6", "ipv6_unicast".
+	// Family is the operator-facing name: "vpnv4", "vpnv6", "ipv6_unicast",
+	// or an operator-defined opaque family in the plugin's scope.
 	Family string `protobuf:"bytes,1,opt,name=family,proto3" json:"family,omitempty"`
 	// Rd is no longer declared by the plugin. The route distinguisher and
 	// the route targets are derived from the binding of the VRF named
@@ -1620,12 +1635,14 @@ type PluginAdvertisedRoute struct {
 	// in a VPN it was never given. Setting either is refused rather than
 	// ignored, so a plugin built against the older shape is told.
 	Rd string `protobuf:"bytes,2,opt,name=rd,proto3" json:"rd,omitempty"`
-	// Prefix in CIDR form. It is normalized before use, so 10.0.0.1/24 and
-	// 10.0.0.0/24 are the same route rather than two.
+	// Prefix in CIDR form for the built-in families (empty for opaque
+	// families, which use opaque_nlri). It is normalized before use, so
+	// 10.0.0.1/24 and 10.0.0.0/24 are the same route rather than two.
 	Prefix string `protobuf:"bytes,3,opt,name=prefix,proto3" json:"prefix,omitempty"`
 	// Srv6Sid is the service SID to advertise with the route. It travels in
-	// the SID TLV, which only the VPN families carry, so setting it on an
-	// ipv6_unicast route is refused rather than quietly dropped.
+	// the SID TLV on VPN and opaque-family routes; setting it on an
+	// ipv6_unicast route is refused rather than quietly dropped. It must lie
+	// in a granted locator and be one this plugin was allocated.
 	Srv6Sid string `protobuf:"bytes,4,opt,name=srv6_sid,json=srv6Sid,proto3" json:"srv6_sid,omitempty"`
 	// EndpointBehavior is the SRv6 endpoint behavior codepoint to put in the
 	// SID TLV. A plugin advertising its own behavior sets the codepoint it
@@ -1643,10 +1660,11 @@ type PluginAdvertisedRoute struct {
 	// an address peers can route to, and picking one silently would
 	// advertise a route they cannot follow.
 	NextHop string `protobuf:"bytes,7,opt,name=next_hop,json=nextHop,proto3" json:"next_hop,omitempty"`
-	// Vrf names the VRF a VPN route is originated into, and must be one the
-	// plugin's scope lists. The RD and the route targets come from that
-	// VRF's binding. An ipv6_unicast route belongs to no VRF, so naming one
-	// there is refused.
+	// Vrf names the VRF a VPN or RD-bearing (has_rd=true) opaque-family route
+	// is originated into, and must be one the plugin's scope lists. The RD and
+	// the route targets come from that VRF's binding, which must have an RD and
+	// export route targets for the route's family. An ipv6_unicast or non-RD
+	// opaque-family route belongs to no VRF, so naming one there is refused.
 	Vrf string `protobuf:"bytes,8,opt,name=vrf,proto3" json:"vrf,omitempty"`
 	// Custom SRv6 Information Sub-Sub-TLVs (types 2-254) to attach to the
 	// advertised service SID. Each type must be authorized by the plugin's scope.

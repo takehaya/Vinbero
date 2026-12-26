@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"syscall"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/ownership"
@@ -359,7 +360,7 @@ func enforceCapacity(ops MapOps, af Family, n int) error {
 		capacity, what = c.HeadendV6Capacity(), "headend v6 entries (the map's capacity)"
 	}
 	if capacity > 0 && n > capacity {
-		return &ownership.QuotaError{What: what, Declared: n, Quota: capacity}
+		return &MapFullError{Family: af, err: &ownership.QuotaError{What: what, Declared: n, Quota: capacity}}
 	}
 	return nil
 }
@@ -775,6 +776,9 @@ func desiredOf(entries map[ID]*bpf.HeadendEntry, keys []ID) []Desired {
 			continue
 		}
 		copied := *entry
+		// The map writer derives coverage independently of the owner's
+		// declaration. A change to it alone must not trigger a rewrite.
+		copied.Flags &^= bpf.HeadendFlagCoversLocal
 		out = append(out, Desired{VRF: key.VRF, TriggerPrefix: key.Prefix, Entry: &copied})
 	}
 	return out
@@ -945,13 +949,27 @@ func getOwner(ops MapOps, af Family, key ID) (bpf.OwnerTag, bool, error) {
 	return v.GetHeadendV4OwnerIn(key.VRF, key.Prefix)
 }
 
-// createHeadend writes one entry in the family's map.
+// MapFullError identifies the family whose map refused a headend write.
+// A controller may be able to free space in that family and retry.
+type MapFullError struct {
+	Family Family
+	err    error
+}
+
+func (e *MapFullError) Error() string { return e.err.Error() }
+func (e *MapFullError) Unwrap() error { return e.err }
+
 func createHeadend(ops MapOps, af Family, key ID, entry *bpf.HeadendEntry, owner bpf.OwnerTag) error {
 	v := perVRF(ops)
+	create := v.CreateHeadendV4In
 	if af == AFv6 {
-		return v.CreateHeadendV6In(key.VRF, key.Prefix, entry, owner)
+		create = v.CreateHeadendV6In
 	}
-	return v.CreateHeadendV4In(key.VRF, key.Prefix, entry, owner)
+	err := create(key.VRF, key.Prefix, entry, owner)
+	if errors.Is(err, syscall.ENOSPC) {
+		return &MapFullError{Family: af, err: err}
+	}
+	return err
 }
 
 // deleteHeadend removes one entry from the family's map.

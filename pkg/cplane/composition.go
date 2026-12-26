@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -13,8 +14,10 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	"github.com/takehaya/vinbero/pkg/headend"
 	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
 	"github.com/takehaya/vinbero/sdk/go/cplane/gobgppath"
+	"go.uber.org/zap"
 )
 
 func compositionCount(m *v1.PluginApplyChunk) int {
@@ -185,8 +188,7 @@ func (p *PluginOps) normalizeMupUplink(u *v1.PluginMupUplink) (uplinkDesired, er
 	if !teidAllowed(teid, u.TeidBits, c.teids) {
 		return uplinkDesired{}, fmt.Errorf("TEID outside grant")
 	}
-	gate := netip.PrefixFrom(endpoint, 32).String()
-	if err = p.guard.checkHeadend(AFv4, gate, uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID)); err != nil {
+	if err = p.guard.checkUplinkGate(endpoint); err != nil {
 		return uplinkDesired{}, err
 	}
 	if p.resolveMUPInstance == nil {
@@ -202,6 +204,12 @@ func (p *PluginOps) normalizeMupUplink(u *v1.PluginMupUplink) (uplinkDesired, er
 	}
 	e.ArgsOffset = bpf.MupArgsOffsetNone
 	return uplinkDesired{instance: instance, endpoint: endpoint.String(), teid: teid, bits: uint8(u.TeidBits), entry: e}, nil
+}
+
+// checkUplinkGate refuses a MUP uplink whose endpoint's gate, the headend
+// entry in front of it, is outside the scope.
+func (g *Guard) checkUplinkGate(endpoint netip.Addr) error {
+	return g.checkHeadend(AFv4, netip.PrefixFrom(endpoint, 32).String(), uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID))
 }
 
 func (p *PluginOps) normalizeEvpnForward(v *v1.PluginEvpnForward) (peerDesired, error) {
@@ -221,7 +229,7 @@ func (p *PluginOps) normalizeEvpnForward(v *v1.PluginEvpnForward) (peerDesired, 
 	}
 	e.BdId = uint16(c.spec.BridgeDomain)
 	if !v.Flood {
-		e.FloodExclude = 1
+		e.Flags |= bpf.HeadendFlagFloodExclude
 	}
 	remote, err := outputAddress(v.RemoteSrc)
 	if err != nil {
@@ -374,9 +382,40 @@ func (p *PluginOps) normalizeComposition(m *v1.PluginApplyChunk) (compositionDes
 }
 
 // applyComposedHeadends writes the composition's headend sets, as the
-// plugin's group "".
-func (p *PluginOps) applyComposedHeadends(d compositionDesired) error {
-	return p.applyHeadendGroups([]groupDeclared{{v4: d.v4, v6: d.v6}})
+// plugin's group "", in place of what the host kept of the composition of the
+// instance this one replaced (outputs_kept.go).
+func (p *PluginOps) applyComposedHeadends(goal *forwardingGoal) error {
+	d := goal.desired
+	goal.notePrune(p.groups.groups[""])
+	named := p.pendingClaimsLocked()
+	groups := []groupDeclared{{v4: d.v4, v6: d.v6}}
+	for _, key := range p.groups.heldFor(v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION) {
+		if !named[key] {
+			goal.notePrune(p.groups.groups[key])
+			groups = append(groups, groupDeclared{key: key, removal: true})
+		}
+	}
+	if named != nil {
+		groups[0].nameClaims(named)
+	}
+	return p.applyProtectingLocked(groups, named)
+}
+
+// Warn once per changed composition, even if many MACs use the same peer.
+// A ten-segment flood peer can still receive copies in tc mode.
+func (p *PluginOps) warnEVPNHeadroom(peers []peerDesired) {
+	for i := range peers {
+		e := &peers[i].entry
+		limit := bpf.MaxHeadendSegments(uint32(e.Mode))
+		if int(e.NumSegments) <= limit {
+			continue
+		}
+		p.logger.Warn("EVPN output exceeds H.Encaps.L2 headroom in XDP: unicast and XDP flood copies can be dropped. This limit does not apply to tc flooding",
+			zap.Uint16("bd_id", e.BdId), zap.String("remote_src", netip.AddrFrom16(peers[i].remote).String()),
+			zap.Int("evpn_forward_index", i), zap.Bool("output_flood", e.Flags&bpf.HeadendFlagFloodExclude == 0),
+			zap.Int("segments", int(e.NumSegments)), zap.Int("limit", limit))
+		return
+	}
 }
 
 func decodeAdvertisementNLRI(nlri gp.NLRI, w *v1.PluginBGPPath, r *AdvertisedRoute) error {
@@ -620,4 +659,53 @@ func (p *PluginOps) payRebuildWithdrawLocked() error {
 // instance of the plugin owes what one before it failed to withdraw.
 func (p *PluginOps) withdrawalOwed() bool {
 	return p.advertise != nil && p.advertise.WithdrawalOwed(p.owner)
+}
+
+// pendingClaimsLocked protects groups committed during replay but still
+// waiting for Publish to finish applying the staged compositions. Resolve
+// names before holding the VRFs of the composition. The caller holds applyMu.
+func (p *PluginOps) pendingClaimsLocked() map[string]bool {
+	if !p.groups.keepsAny() {
+		return nil
+	}
+	named := map[string]bool{}
+	for _, pg := range p.pendingGroupsLocked() {
+		p.nameHeldGroups(pg.g, named)
+	}
+	return named
+}
+
+// applyServicesLocked also handles a full headend map while adding a
+// MUP gate. The service map lock is released before making room.
+func (p *PluginOps) applyServicesLocked(d compositionDesired) error {
+	apply := func() error { return p.services.apply(p.owner, d.uplinks, d.peers) }
+	err := apply()
+	var full *headend.MapFullError
+	if !errors.As(err, &full) {
+		return err
+	}
+	remove := p.keptBesides(full, p.pendingClaimsLocked())
+	if len(remove) == 0 {
+		return err
+	}
+	if err := p.replaceGroupsLocked(remove, nil); err != nil {
+		return err
+	}
+	return apply()
+}
+
+// waitingCompositionLocked includes a rebuild of an applied revision and
+// the interval when RetryPending has taken it out of the queue. The caller
+// holds applyMu and mu.
+func (p *PluginOps) waitingCompositionLocked() *applyTxn {
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
+	for _, t := range []*applyTxn{p.pending[kind], p.retrying[kind]} {
+		if t != nil && t.seq >= p.lastDesired[kind] && t.seq > p.lastApplied[kind] {
+			return t
+		}
+	}
+	if p.forward != nil && !p.forward.done && !p.forward.abandoned {
+		return p.forward.txn
+	}
+	return nil
 }

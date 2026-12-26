@@ -246,6 +246,8 @@ func (a PeerAuth) IsConfigured() bool {
 }
 
 // Validate checks internal consistency of PeerAuth without reading external secrets.
+// A send ID without TCP-AO is accepted for compatibility. The session warns
+// and ignores it. It neither enables TCP-AO nor selects a key from a group.
 func (a PeerAuth) Validate() error {
 	mode := a.Mode.Normalized()
 	switch mode {

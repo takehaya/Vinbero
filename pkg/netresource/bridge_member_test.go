@@ -31,6 +31,49 @@ func masterOf(t *testing.T, name string) int {
 	return l.Attrs().MasterIndex
 }
 
+// A managed bridge that was removed and made again outside Vinbero has
+// another ifindex, which the bridge's FDB watcher did not follow: a MAC
+// learned on the new device would not be advertised. Adding a port there
+// must be refused with ErrBridgeRecreated, and the port left alone, until
+// the bridge is attached again.
+func TestBridgeMember_RefusesARecreatedBridge(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	addDummy(t, "mem-r0")
+	old, err := m.CreateBridge("br-r", 602, nil, "evi-r")
+	if err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	br, err := netlink.LinkByName("br-r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkDel(br); err != nil {
+		t.Fatal(err)
+	}
+	// Take the freed ifindex so the new device gets another one.
+	addDummy(t, "filler-r0")
+	if err := netlink.LinkAdd(&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br-r"}}); err != nil {
+		t.Fatal(err)
+	}
+	newBr, err := netlink.LinkByName("br-r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uint32(newBr.Attrs().Index) == old {
+		t.Skipf("the kernel gave the new bridge the old ifindex %d", old)
+	}
+	if err := m.AddBridgeMember("br-r", "mem-r0"); !errors.Is(err, ErrBridgeRecreated) {
+		t.Fatalf("AddBridgeMember on a recreated bridge: %v, want ErrBridgeRecreated", err)
+	}
+	if got := masterOf(t, "mem-r0"); got != 0 {
+		t.Errorf("mem-r0 has master %d, want none", got)
+	}
+	if got, _ := m.GetBridgeByName("br-r"); len(got.RuntimeMembers) != 0 {
+		t.Errorf("runtime members = %v, want none", got.RuntimeMembers)
+	}
+}
+
 // AddBridgeMember enslaves and records a runtime member, idempotently, and
 // refuses to steal a port enslaved elsewhere; RemoveBridgeMember releases it
 // and forgets both kinds of member.

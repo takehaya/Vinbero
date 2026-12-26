@@ -1,6 +1,7 @@
 package export
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"maps"
@@ -23,7 +24,7 @@ type prefixExport struct {
 	advertised map[bgp.RouteKey]struct{}
 	// waiting are the prefixes of local the cap held back, so a withdraw
 	// finds the next one without walking the table.
-	waiting map[netip.Prefix]struct{}
+	waiting *waitingSet[netip.Prefix]
 	// refused are the prefixes of local whose route another producer
 	// advertises, so the refusal is logged once rather than at every retry
 	// (logAdvertiseError).
@@ -38,7 +39,7 @@ func newPrefixExport() prefixExport {
 	return prefixExport{
 		local:      make(map[netip.Prefix]struct{}),
 		advertised: make(map[bgp.RouteKey]struct{}),
-		waiting:    make(map[netip.Prefix]struct{}),
+		waiting:    newWaitingSet(comparePrefixes),
 		refused:    make(map[netip.Prefix]struct{}),
 	}
 }
@@ -107,7 +108,7 @@ func (e *Exporter) exportAddLocked(t exportTarget, p netip.Prefix) (failed bool)
 // withdraws it. The caller holds e.mu.
 func (e *Exporter) exportRemoveLocked(t exportTarget, p netip.Prefix) (failed bool) {
 	delete(t.set.local, p)
-	delete(t.set.waiting, p)
+	t.set.waiting.remove(p)
 	delete(t.set.refused, p)
 	r, _ := t.route(p)
 	if _, ok := t.set.advertised[r.key]; !ok {
@@ -128,62 +129,71 @@ func (e *Exporter) exportRemoveLocked(t exportTarget, p netip.Prefix) (failed bo
 func (e *Exporter) exportRefillLocked(t exportTarget) (failed bool) {
 	room := func() bool { return t.max == 0 || uint32(len(t.set.advertised)) < t.max }
 	advertise := func(p netip.Prefix) bool { return e.exportAdvertiseLocked(t, p) }
-	if refillWaiting(t.set.waiting, comparePrefixes, room, advertise) {
+	if refillWaiting(t.set.waiting, room, advertise) {
 		return true
 	}
-	if len(t.set.waiting) > 0 && !t.set.atLimit {
+	if t.set.waiting.Len() > 0 && !t.set.atLimit {
 		t.capped()
 		t.set.atLimit = true
 	}
 	return false
 }
 
-// refillWaiting hands the entries of waiting to advertise, smallest first,
-// while room reports a free place, and stops at the first that advertise
-// reports failed. An entry leaves waiting before advertise gets it. One freed
-// place, the common case, takes the smallest entry without sorting. Only
-// when places remain after it (advertise passed an entry over, or more
-// places are free) are the rest sorted, once, so that entries passed over
-// cost no extra walk of waiting each.
-func refillWaiting[K comparable](waiting map[K]struct{}, compare func(a, b K) int, room func() bool, advertise func(K) (failed bool)) (failed bool) {
-	if len(waiting) == 0 || !room() {
-		return false
+// waitingSet keeps the keys held back by max_prefixes in a min-heap.
+// The index also lets a key leave before its turn in O(log n) time.
+type waitingSet[K comparable] struct {
+	keys    []K
+	index   map[K]int
+	compare func(K, K) int
+}
+
+func newWaitingSet[K comparable](compare func(K, K) int) *waitingSet[K] {
+	return &waitingSet[K]{index: make(map[K]int), compare: compare}
+}
+
+func (w *waitingSet[K]) add(key K) {
+	if _, ok := w.index[key]; !ok {
+		heap.Push(w, key)
 	}
-	next := minKey(waiting, compare)
-	delete(waiting, next)
-	if advertise(next) {
-		return true
+}
+
+func (w *waitingSet[K]) remove(key K) {
+	if i, ok := w.index[key]; ok {
+		heap.Remove(w, i)
 	}
-	if len(waiting) == 0 || !room() {
-		return false
-	}
-	for _, next := range slices.SortedFunc(maps.Keys(waiting), compare) {
-		if !room() {
-			return false
-		}
-		if _, ok := waiting[next]; !ok {
-			continue
-		}
-		delete(waiting, next)
-		if advertise(next) {
+}
+
+// heap.Interface
+func (w *waitingSet[K]) Len() int           { return len(w.keys) }
+func (w *waitingSet[K]) Less(i, j int) bool { return w.compare(w.keys[i], w.keys[j]) < 0 }
+func (w *waitingSet[K]) Swap(i, j int) {
+	w.keys[i], w.keys[j] = w.keys[j], w.keys[i]
+	w.index[w.keys[i]], w.index[w.keys[j]] = i, j
+}
+
+func (w *waitingSet[K]) Push(x any) {
+	key := x.(K)
+	w.index[key] = len(w.keys)
+	w.keys = append(w.keys, key)
+}
+
+func (w *waitingSet[K]) Pop() any {
+	i := len(w.keys) - 1
+	key := w.keys[i]
+	delete(w.index, key)
+	w.keys = slices.Delete(w.keys, i, i+1)
+	return key
+}
+
+// refillWaiting takes the smallest key out before advertising it, while
+// there is room. A failed advertisement stops the refill for the retry.
+func refillWaiting[K comparable](waiting *waitingSet[K], room func() bool, advertise func(K) (failed bool)) (failed bool) {
+	for waiting.Len() > 0 && room() {
+		if advertise(heap.Pop(waiting).(K)) {
 			return true
 		}
 	}
 	return false
-}
-
-// minKey returns the smallest key of m, which is not empty.
-func minKey[K comparable](m map[K]struct{}, compare func(a, b K) int) K {
-	var (
-		smallest K
-		found    bool
-	)
-	for k := range m {
-		if !found || compare(k, smallest) < 0 {
-			smallest, found = k, true
-		}
-	}
-	return smallest
 }
 
 // exportReconcileLocked makes what is advertised from the table match what
@@ -232,7 +242,7 @@ func (e *Exporter) exportAdvertiseLocked(t exportTarget, p netip.Prefix) (failed
 	if t.max > 0 && uint32(len(t.set.advertised)) >= t.max {
 		// max_prefixes bounds the blast radius of a flood of local routes.
 		// The prefix waits for a place.
-		t.set.waiting[p] = struct{}{}
+		t.set.waiting.add(p)
 		if !t.set.atLimit {
 			t.capped()
 			t.set.atLimit = true
@@ -248,7 +258,7 @@ func (e *Exporter) exportAdvertiseLocked(t exportTarget, p netip.Prefix) (failed
 	// pending; this advertisement supersedes it.
 	e.deletePendingWithdrawLocked(r.key)
 	t.set.advertised[r.key] = struct{}{}
-	delete(t.set.waiting, p)
+	t.set.waiting.remove(p)
 	delete(t.set.refused, p)
 	e.logger.Info("auto-advertised "+t.kind+" prefix",
 		append(slices.Clone(r.fields), zap.String("prefix", r.key.Prefix))...)
@@ -293,7 +303,7 @@ func (e *Exporter) builtinAddLocked(st *vrfState, p netip.Prefix) (failed bool) 
 // e.mu.
 func (e *Exporter) builtinRemoveLocked(st *vrfState, p netip.Prefix) (failed bool) {
 	delete(st.local, p)
-	delete(st.waiting, p)
+	st.waiting.remove(p)
 	delete(st.refused, p)
 	delete(st.evpnRT5Refused, p)
 	if st.binding.EVPNRT5.Enabled && e.evpnRT5 != nil {
@@ -319,10 +329,10 @@ func (e *Exporter) builtinRemoveLocked(st *vrfState, p netip.Prefix) (failed boo
 // first, while the shared VRF prefix cap leaves room. The caller holds e.mu.
 func (e *Exporter) builtinRefillLocked(st *vrfState) (failed bool) {
 	advertise := func(p netip.Prefix) bool { return e.builtinAdvertiseLocked(st, p) }
-	if refillWaiting(st.waiting, comparePrefixes, st.hasPrefixRoom, advertise) {
+	if refillWaiting(st.waiting, st.hasPrefixRoom, advertise) {
 		return true
 	}
-	if len(st.waiting) > 0 && !st.atLimit {
+	if st.waiting.Len() > 0 && !st.atLimit {
 		e.logger.Warn("VRF prefix limit reached; capping auto-advertise",
 			zap.String("vrf", st.binding.VRFName),
 			zap.Uint32("max", st.binding.MaxPrefixes))
@@ -379,7 +389,7 @@ func (e *Exporter) builtinAdvertiseVPNLocked(st *vrfState, p netip.Prefix) (fail
 		return false
 	}
 	if st.prefixCapReached(vr.Prefix) {
-		st.waiting[p] = struct{}{}
+		st.waiting.add(p)
 		if !st.atLimit {
 			e.logger.Warn("VRF prefix limit reached; capping auto-advertise",
 				zap.String("vrf", st.binding.VRFName),
@@ -397,7 +407,7 @@ func (e *Exporter) builtinAdvertiseVPNLocked(st *vrfState, p netip.Prefix) (fail
 	e.deletePendingWithdrawLocked(key)
 	st.advertised[key] = struct{}{}
 	st.incPrefixRef(vr.Prefix)
-	delete(st.waiting, p)
+	st.waiting.remove(p)
 	delete(st.refused, p)
 	e.logger.Info("auto-advertised VRF-local prefix",
 		zap.String("vrf", st.binding.VRFName), zap.String("sid", vr.SRv6SID),

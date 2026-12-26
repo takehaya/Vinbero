@@ -24,6 +24,7 @@ type routeIndex struct {
 	resolved    map[string]string // declaration id -> candidate key
 	live        map[string]string // declaration id -> wire key
 	satisfied   map[string]bool
+	capped      map[string]bool
 	withdrawing map[string]bool
 	failed      map[string]routeFailure
 }
@@ -42,14 +43,14 @@ func (p *PluginOps) resetIndexLocked() {
 	p.index = nil
 }
 
-func (p *PluginOps) indexRoutesLocked(candidates, live []AdvertisedRoute) {
+func (p *PluginOps) indexRoutesLocked(candidates, capped, live []AdvertisedRoute) {
 	p.resetIndexLocked()
 	x := &routeIndex{
 		watching: map[string]func(){}, releases: ownership.Notifications{Wake: p.routeWake},
 		byVRF: map[string]map[string]AdvertisedRoute{}, bySID: map[netip.Addr]map[string]bool{},
 		positions: map[string]int{}, liveSID: map[netip.Addr]map[string]bool{},
 		byKey: map[string]map[string]AdvertisedRoute{}, resolved: map[string]string{},
-		live: map[string]string{}, satisfied: map[string]bool{}, failed: map[string]routeFailure{}, withdrawing: map[string]bool{},
+		live: map[string]string{}, satisfied: map[string]bool{}, capped: map[string]bool{}, failed: map[string]routeFailure{}, withdrawing: map[string]bool{},
 	}
 	for i, r := range p.advertiseDecl {
 		id := r.id()
@@ -59,6 +60,9 @@ func (p *PluginOps) indexRoutesLocked(candidates, live []AdvertisedRoute) {
 		x.byVRF[r.VRF][id] = r
 		x.positions[id] = i
 		indexSID(x.bySID, r, id, true)
+	}
+	for _, r := range capped {
+		x.capped[r.id()] = true
 	}
 	for _, r := range candidates {
 		x.add(r)
@@ -92,6 +96,7 @@ func (x *routeIndex) remove(id string, keys map[string]bool) {
 		keys[k] = true
 	}
 	delete(x.satisfied, id)
+	delete(x.capped, id)
 }
 
 // Include a failed move's other end. A route cannot go out at the
@@ -151,14 +156,20 @@ func (p *PluginOps) resolveVRFsLocked(ctx context.Context, vrfs []string, keys m
 		}
 	}
 	if len(declared) == 0 && len(keys) == 0 {
+		// Expiring an unresolved SID changes the wait count even when
+		// no wire key needs refreshing.
+		p.recordProgressLocked(nil, nil, nil)
 		return 0, nil
 	}
 	for _, r := range declared {
 		x.remove(r.id(), keys)
 	}
-	keep, _, errs := p.resolveDeclaredLocked(declared, reconcileMode{fromDecl: true}, p.liveAtLocked(keys))
+	keep, capped, _, errs := p.resolveDeclaredLocked(declared, standingRoutes, p.liveAtLocked(keys))
 	if x != p.index {
 		return p.reconcileBindingAdvertisedLocked(ctx)
+	}
+	for _, r := range capped {
+		x.capped[r.id()] = true
 	}
 	for _, r := range keep {
 		x.add(r)
@@ -181,9 +192,9 @@ func (p *PluginOps) refreshKeysLocked(ctx context.Context, keys map[string]bool)
 		}
 	}
 	keep := onePerKey(candidates, held)
-	now, err := p.applyReconciledLocked(ctx, keep, held, reconcileMode{fromDecl: true, keys: keys})
+	now, err := p.applyReconciledLocked(ctx, keep, held, standingRoutes, keys)
 	p.recordProgressLocked(keep, held, now)
-	p.setAdvertiseReconcileOwed(p.index.pending() || err != nil)
+	p.retryRoutes.Store(p.index.pending() || err != nil)
 	return withdrawnPrefixes(held, now), err
 }
 
@@ -207,7 +218,12 @@ func (p *PluginOps) recordProgressLocked(keep, held, now []AdvertisedRoute) {
 		}
 	}
 	p.noteSIDsBoundLocked(now)
-	p.noteAdvertiseWaiting(reconcileMode{fromDecl: true}, len(p.advertiseDecl)-len(x.satisfied))
+	// Every resolved key has one winner, even when its advertisement
+	// failed. Count the other candidates and the routes trimmed before
+	// indexing separately. A single-key retry needs no declaration scan.
+	suppressed := len(x.capped) + len(x.resolved) - len(x.byKey)
+	p.suppressed.Store(int64(suppressed))
+	p.waiting.Store(int64(len(p.advertiseDecl) - suppressed - len(x.satisfied)))
 }
 
 func (p *PluginOps) failedKeyLocked(k string, err error) {
@@ -222,6 +238,7 @@ func (p *PluginOps) failedKeyLocked(k string, err error) {
 	f := x.failed[k]
 	delete(x.failed, k)
 	if err == nil {
+		delete(x.withdrawing, k)
 		return
 	}
 	if errors.Is(err, ErrLeaseHeld) && p.advertise.leases != nil {
@@ -264,9 +281,6 @@ func (p *PluginOps) trackWithdrawalsLocked(stale []string, heldAt map[string]Adv
 			}
 			p.failedKeyLocked(k, err)
 		} else {
-			if p.index != nil {
-				delete(p.index.withdrawing, k)
-			}
 			p.failedKeyLocked(k, nil)
 		}
 	}

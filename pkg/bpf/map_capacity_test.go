@@ -28,6 +28,7 @@ func TestOverrideMapCapacities(t *testing.T) {
 				SidFunction:    config.EntryCapacityConfig{Capacity: 2048},
 				Headendv4:      config.EntryCapacityConfig{Capacity: 2049},
 				Headendv6:      config.EntryCapacityConfig{Capacity: 2050},
+				LocalPrefix:    config.LocalPrefixCapacityConfig{Capacity: 3000},
 				HeadendL2:      config.EntryCapacityConfig{Capacity: 2051},
 				Fdb:            config.EntryCapacityConfig{Capacity: 2052},
 				BdPeer:         config.EntryCapacityConfig{Capacity: 2053},
@@ -53,6 +54,8 @@ func TestOverrideMapCapacities(t *testing.T) {
 		"headend_v4_owner_map":    2049,
 		"headend_v6_map":          2050,
 		"headend_v6_owner_map":    2050,
+		"local_prefix_v4_map":     3000,
+		"local_prefix_v6_map":     3000,
 		"headend_l2_map":          2051,
 		"headend_l2_ext_map":      2051,
 		"bd_local_esi_map":        2051,
@@ -699,7 +702,8 @@ func TestPinnedMapShrinkAndBPFReferencedMismatchRefused(t *testing.T) {
 		if !errors.Is(err, ebpf.ErrMapIncompatible) {
 			t.Fatalf("error = %v, want ebpf.ErrMapIncompatible", err)
 		}
-		if !strings.Contains(err.Error(), "sid_function_owner_map") || !strings.Contains(err.Error(), "remove the pin directory") {
+		if !strings.Contains(err.Error(), "sid_function_owner_map") || !strings.Contains(err.Error(), "forwarding interruption") ||
+			!strings.Contains(err.Error(), "persistence.md#rebuilding-pinned-maps") {
 			t.Fatalf("error %q lacks map name or operator recovery instructions", err.Error())
 		}
 
@@ -769,7 +773,8 @@ func TestPinnedMapShrinkAndBPFReferencedMismatchRefused(t *testing.T) {
 		if !errors.Is(err, ebpf.ErrMapIncompatible) {
 			t.Fatalf("ReadCollection error = %v, want ebpf.ErrMapIncompatible", err)
 		}
-		if !strings.Contains(err.Error(), "bd_peer_l2_ext_map") || !strings.Contains(err.Error(), "remove the pin directory") {
+		if !strings.Contains(err.Error(), "bd_peer_l2_ext_map") || !strings.Contains(err.Error(), "forwarding interruption") ||
+			!strings.Contains(err.Error(), "persistence.md#rebuilding-pinned-maps") {
 			t.Fatalf("ReadCollection error %q lacks map name or recovery instructions", err.Error())
 		}
 

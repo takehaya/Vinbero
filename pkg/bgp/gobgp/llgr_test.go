@@ -2,6 +2,7 @@ package gobgp
 
 import (
 	"context"
+	"net/netip"
 	"testing"
 
 	gobgpapi "github.com/osrg/gobgp/v4/api"
@@ -156,5 +157,60 @@ func TestSession_PeerAndPeerGroupLLGRNegotiationConfig(t *testing.T) {
 	}
 	if pgLLGRFamilies != 2 {
 		t.Fatalf("peer group LLGR enabled AfiSafis = %d, want 2", pgLLGRFamilies)
+	}
+}
+
+func TestGroupGracefulRestartOnDefaultFamilies(t *testing.T) {
+	ctx := context.Background()
+	s := newTestSession(t)
+	startTestSession(t, s)
+	pg := bgp.PeerGroupConfig{Name: "leaves", PeerASN: 65002, EbgpMultihop: 7, GracefulRestart: &bgp.GracefulRestart{
+		RestartTimeSec: 90, Families: []bgp.Family{bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast},
+	}}
+	if err := s.PutPeerGroup(ctx, pg); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		addr, prefix string
+		family       bgp.Family
+	}{
+		{"192.0.2.1", "198.51.100.0/24", bgp.FamilyIPv4Unicast},
+		{"2001:db8::1", "2001:db8:1::/64", bgp.FamilyIPv6Unicast},
+	} {
+		if err := s.AddPeer(ctx, bgp.PeerConfig{Neighbor: tc.addr, PeerGroup: pg.Name}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddDynamicNeighbor(ctx, bgp.DynamicNeighborConfig{Prefix: tc.prefix, PeerGroup: pg.Name, AllowOpenImport: true}); err != nil {
+			t.Fatal(err)
+		}
+		check := func(label string, afs []*gobgpapi.AfiSafi) {
+			t.Helper()
+			if len(afs) != 1 {
+				t.Errorf("%s has %d families, want %s", label, len(afs), tc.family)
+				return
+			}
+			f, _ := familyFromAPI(afs[0].GetConfig().GetFamily())
+			if f != tc.family || !afs[0].GetMpGracefulRestart().GetConfig().GetEnabled() {
+				t.Errorf("%s wants GR on %s, got %v", label, tc.family, afs)
+			}
+		}
+		peer, err := s.lookupAPIPeer(ctx, s.server, tc.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(tc.addr, peer.GetAfiSafis())
+		pg.EbgpMultihop++
+		if err := s.PutPeerGroup(ctx, pg); err != nil {
+			t.Fatal(err)
+		}
+		name := dynamicGroupName(pg.Name, netip.MustParsePrefix(tc.prefix))
+		var dynamic *gobgpapi.PeerGroup
+		if err := s.server.ListPeerGroup(ctx, &gobgpapi.ListPeerGroupRequest{PeerGroupName: name}, func(g *gobgpapi.PeerGroup) { dynamic = g }); err != nil {
+			t.Fatal(err)
+		}
+		if dynamic.GetEbgpMultihop().GetMultihopTtl() != uint32(pg.EbgpMultihop) {
+			t.Errorf("%s lost the updated group TTL", tc.prefix)
+		}
+		check(tc.prefix, dynamic.GetAfiSafis())
 	}
 }

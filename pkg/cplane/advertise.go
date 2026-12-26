@@ -150,13 +150,8 @@ type AdvertiseSet struct {
 	mu sync.Mutex
 	// live maps owner -> key -> route, the routes each owner has
 	// originated and not withdrawn.
-	live map[bpf.OwnerTag]map[string]AdvertisedRoute
-	// owed lists the owners a withdrawal of every route failed for
-	// (WithdrawOwner): what they still originate is owed withdrawing, not
-	// theirs to keep or re-derive. It is the owner's, so it outlives the
-	// plugin instance that failed, and holds until a withdrawal of every
-	// route succeeds or a declared set replaces them all.
-	owed map[bpf.OwnerTag]struct{}
+	live    map[bpf.OwnerTag]map[string]AdvertisedRoute
+	intents map[bpf.OwnerTag]*routeIntent
 
 	// producerMu guards the per-owner advertiser views, which are built on
 	// first use and kept because the session tracks paths by the name they
@@ -177,11 +172,22 @@ func NewAdvertiseSet(adv Advertiser, leases *Leases) *AdvertiseSet {
 	}
 }
 
+// partlyAdvertisedError is the failure of an Apply that had accepted the set:
+// a route could not be withdrawn or advertised, and the ones after it in the
+// stable order were not tried.
+type partlyAdvertisedError struct {
+	error
+	desired map[string]AdvertisedRoute // normalized, as in the live set
+}
+
+func (e *partlyAdvertisedError) Unwrap() error { return e.error }
+
 // Apply makes owner's advertised routes match desired exactly.
 //
 // Withdrawals run before advertisements, so a route moving between RDs is
 // never briefly present twice, and both phases run in a stable order so a
-// retry repeats the same sequence.
+// retry repeats the same sequence. Once both phases can begin, a failure is a
+// partlyAdvertisedError.
 func (a *AdvertiseSet) Apply(ctx context.Context, owner bpf.OwnerTag, desired []AdvertisedRoute, quota int) (ApplyResult, error) {
 	var res ApplyResult
 	if owner == "" {
@@ -213,12 +219,16 @@ func (a *AdvertiseSet) Apply(ctx context.Context, owner bpf.OwnerTag, desired []
 	current, stale := a.liveSnapshot(owner, byKey)
 	res.Pruned, err = a.withdrawStale(ctx, adv, owner, stale, current, keys)
 	if err != nil {
-		return res, err
+		return res, &partlyAdvertisedError{err, byKey}
 	}
 
+	a.intent(owner).cleared.Store(false)
 	sort.Strings(keys)
 	res.Created, res.Updated, err = a.originateDesired(ctx, adv, owner, keys, byKey, current)
-	return res, err
+	if err != nil {
+		return res, &partlyAdvertisedError{err, byKey}
+	}
+	return res, nil
 }
 
 // prepareDesired validates and normalizes every declared route, returning
@@ -479,11 +489,20 @@ func (a *AdvertiseSet) releaseUnoriginated(keys []string, current map[string]Adv
 // WithdrawOwner retracts everything an owner has originated. It is what
 // unregistering runs.
 func (a *AdvertiseSet) WithdrawOwner(ctx context.Context, owner bpf.OwnerTag) error {
+	a.intent(owner).cleared.Store(true)
+	return a.withdrawMatching(ctx, owner, nil)
+}
+
+// withdrawMatching tries every selected route even if one fails. Only an
+// owner-wide withdrawal (nil match) can start or settle an owner-wide debt.
+func (a *AdvertiseSet) withdrawMatching(ctx context.Context, owner bpf.OwnerTag, match func(AdvertisedRoute) bool) error {
 	a.mu.Lock()
 	current := a.live[owner]
 	keys := make([]string, 0, len(current))
-	for k := range current {
-		keys = append(keys, k)
+	for k, route := range current {
+		if match == nil || match(route) {
+			keys = append(keys, k)
+		}
 	}
 	a.mu.Unlock()
 	sort.Strings(keys)
@@ -520,33 +539,16 @@ func (a *AdvertiseSet) WithdrawOwner(ctx context.Context, owner bpf.OwnerTag) er
 	if len(current) == 0 {
 		delete(a.live, owner)
 	}
-	if firstErr != nil {
-		if a.owed == nil {
-			a.owed = make(map[bpf.OwnerTag]struct{})
-		}
-		a.owed[owner] = struct{}{}
-	} else {
-		delete(a.owed, owner)
-	}
 	a.mu.Unlock()
 	return firstErr
 }
 
-// WithdrawalOwed reports whether a withdrawal of every route of owner failed
-// and has not succeeded since (owed).
+// WithdrawalOwed reports whether the cleared declaration still has live routes.
 func (a *AdvertiseSet) WithdrawalOwed(owner bpf.OwnerTag) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, owed := a.owed[owner]
-	return owed
-}
-
-// replacedAll records that a declared set replaced every route of owner, so a
-// withdrawal still owed has nothing left to take.
-func (a *AdvertiseSet) replacedAll(owner bpf.OwnerTag) {
-	a.mu.Lock()
-	delete(a.owed, owner)
-	a.mu.Unlock()
+	intent := a.intents[owner]
+	return intent != nil && intent.cleared.Load() && len(a.live[owner]) > 0
 }
 
 // LiveRoutes is what an owner currently originates, in the form a

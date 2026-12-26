@@ -2,6 +2,7 @@ package export
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"testing"
@@ -239,35 +240,89 @@ func TestBuiltinVRFRetriesARefusedRefill(t *testing.T) {
 
 // A refill whose waiting entries are passed over (a MAC that aged with the
 // one withdrawn) walks them in order, without a walk of waiting for each.
-func TestRefillWaitingPassesOverEntriesInOneSort(t *testing.T) {
+func TestRefillWaitingInOrder(t *testing.T) {
 	const n = 2000
-	waiting := make(map[int]struct{}, n)
-	for i := range n {
-		waiting[i] = struct{}{}
-	}
 	compares := 0
-	compare := func(a, b int) int { compares++; return a - b }
+	waiting := newWaitingSet(func(a, b int) int { compares++; return a - b })
+	for i := range n {
+		waiting.add(i)
+	}
 	var handed []int
 	passOver := func(k int) bool { handed = append(handed, k); return false }
-	if refillWaiting(waiting, compare, func() bool { return true }, passOver) {
+	if refillWaiting(waiting, func() bool { return true }, passOver) {
 		t.Fatal("refillWaiting reported a failure")
 	}
-	if len(handed) != n || !slices.IsSorted(handed) || len(waiting) != 0 {
-		t.Fatalf("handed %d entries (sorted %v), %d left waiting; want all %d in order", len(handed), slices.IsSorted(handed), len(waiting), n)
+	if len(handed) != n || !slices.IsSorted(handed) || waiting.Len() != 0 {
+		t.Fatalf("handed %d entries (sorted %v), %d left waiting; want all %d in order", len(handed), slices.IsSorted(handed), waiting.Len(), n)
 	}
 	if compares > 40*n {
 		t.Errorf("%d comparisons for %d entries passed over; want no walk of waiting per entry", compares, n)
 	}
 
-	// One freed place takes the smallest entry and sorts nothing.
+	// One freed place takes the smallest entry without scanning the rest.
 	for i := range n {
-		waiting[i] = struct{}{}
+		waiting.add(i)
 	}
 	compares, handed = 0, nil
 	places := 1
 	take := func(k int) bool { handed = append(handed, k); places--; return false }
-	refillWaiting(waiting, compare, func() bool { return places > 0 }, take)
-	if !slices.Equal(handed, []int{0}) || compares > n {
-		t.Errorf("handed %v with %d comparisons; want [0] in one walk of %d", handed, compares, n)
+	refillWaiting(waiting, func() bool { return places > 0 }, take)
+	if !slices.Equal(handed, []int{0}) || compares > 32 {
+		t.Errorf("handed %v with %d comparisons; want [0] in at most 32 comparisons", handed, compares)
+	}
+}
+
+// Repeated announcements must not queue a key twice. A key may leave
+// before its turn, including after another removal has moved it.
+func TestRefillWaitingAfterRemovals(t *testing.T) {
+	waiting := newWaitingSet(func(a, b int) int { return a - b })
+	for _, k := range []int{5, 4, 3, 2, 1, 4, 1} {
+		waiting.add(k)
+	}
+	waiting.remove(2)
+	waiting.remove(2)
+	var got []int
+	refillWaiting(waiting, func() bool { return true }, func(k int) bool {
+		got = append(got, k)
+		if k == 1 {
+			waiting.remove(4)
+		}
+		return false
+	})
+	if !slices.Equal(got, []int{1, 3, 5}) {
+		t.Fatalf("refilled %v, want [1 3 5]", got)
+	}
+}
+
+// Time one withdrawal and its replacement. Add a new largest prefix off
+// the clock so each withdrawal starts with the same number waiting.
+func BenchmarkUnderlayWithdrawAtLimit(b *testing.B) {
+	for _, n := range []int{1000, 10000, 100000} {
+		b.Run(fmt.Sprintf("waiting=%d", n), func(b *testing.B) {
+			adv := &fakeAdvertiser{}
+			e := New(adv, &fakeSidOps{}, locator.NewManager(), vrfbgp.NewManager(),
+				fakeResolver{}, "2001:db8:ff::1", UnderlayConfig{MaxPrefixes: 1}, zap.NewNop())
+			e.underlay = newUnderlayState()
+			first := netip.MustParseAddr("2001:db8::1")
+			last := first
+			e.OnRoute(unix.RT_TABLE_MAIN, netip.PrefixFrom(first, 128), true)
+			for range n {
+				last = last.Next()
+				e.OnRoute(unix.RT_TABLE_MAIN, netip.PrefixFrom(last, 128), true)
+			}
+			for b.Loop() {
+				e.OnRoute(unix.RT_TABLE_MAIN, netip.PrefixFrom(first, 128), false)
+				b.StopTimer()
+				first = first.Next()
+				if len(adv.withdrawn) != 1 || len(adv.unicast) != 2 || adv.unicast[1].Prefix != first.String()+"/128" {
+					b.Fatal("withdrawal did not admit the next prefix")
+				}
+				adv.withdrawn = adv.withdrawn[:0]
+				adv.unicast = adv.unicast[:1]
+				last = last.Next()
+				e.OnRoute(unix.RT_TABLE_MAIN, netip.PrefixFrom(last, 128), true)
+				b.StartTimer()
+			}
+		})
 	}
 }

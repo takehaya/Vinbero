@@ -17,6 +17,13 @@ func (f *fakeHeadend) DeleteFdbOwned(bdID uint16, mac net.HardwareAddr, owner bp
 func (f *fakeHeadend) CreateBdPeerOwned(bdID, index uint16, e *bpf.HeadendEntry, esi [bpf.ESILen]byte, remoteSrc [bpf.IPv6AddrLen]byte, writeReverse bool, owner bpf.OwnerTag) error {
 	return f.CreateBdPeer(bdID, index, e, esi, remoteSrc, writeReverse)
 }
+func (f *fakeHeadend) DeleteBdPeerReverseIfOwned(bdID, index uint16, remoteSrc [bpf.IPv6AddrLen]byte, owner bpf.OwnerTag) error {
+	k := reverseKey{bdID, remoteSrc}
+	if v, ok := f.reverse[k]; ok && v.index == index {
+		delete(f.reverse, k)
+	}
+	return nil
+}
 func (f *fakeHeadend) CreateBdPeerAtFreeIndexOwned(bdID uint16, e *bpf.HeadendEntry, esi [bpf.ESILen]byte, remoteSrc [bpf.IPv6AddrLen]byte, writeReverse bool, owner bpf.OwnerTag) (uint16, error) {
 	return f.CreateBdPeerAtFreeIndex(bdID, e, esi, remoteSrc, writeReverse)
 }

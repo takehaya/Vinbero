@@ -13,6 +13,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
+	"github.com/takehaya/vinbero/pkg/prober"
 )
 
 // localDistinguisher is the distinguisher for operator-defined (local)
@@ -58,7 +59,7 @@ func LocalSRPolicyWithMeta(
 // the per-route service SID is composed onto the transport list in the
 // XDP program, not here.
 type policyMapOps interface {
-	UpsertSRPolicy(policyID uint32, transport []netip.Addr) error
+	UpsertSRPolicyWithFold(policyID uint32, transport []netip.Addr, fold bpf.PolicyFold) error
 	DeleteSRPolicy(policyID uint32) error
 	// HighestSRPolicyIDInUse reports the largest policy_id the persisted
 	// data plane still refers to, so the allocator can start above it after
@@ -143,11 +144,10 @@ type policyState struct {
 	// that failed leaves the earlier candidate's transport in the map, and
 	// list reports that candidate as the active one, not the one waiting.
 	installedFrom candidateID
-	// probeTransport is the packed transport prefix for liveness probes
-	// (built from the active candidate's uncompressed segments[:len-1] so
-	// REPLACE-C-SID containers are never sliced mid-container). nil when no
-	// intermediate transport segments need to be traversed by the probe.
-	probeTransport []netip.Addr
+	fold          bpf.PolicyFold
+	probe         prober.Policy
+	// The last write or removal error, logged once while it persists.
+	failure failureNote
 }
 
 // setPath records src's path for candidate cid, in place of the one src sent
@@ -193,21 +193,34 @@ type srPolicyTable struct {
 	retaining      bool
 	retainedIDs    map[policyKey]uint32
 	retainedMapIDs map[uint32]struct{}
+	// earlierMaxID is the highest id the earlier run may have used, as
+	// graceful restart found it (initGracefulRestart): ids above it are this
+	// run's.
+	earlierMaxID uint32
+	// kept are the ids up to earlierMaxID that a headend entry or an ECMP
+	// path referred to when a sweep ran while some of the earlier run's VPN
+	// triggers or groups remained (sweepRetained with a keep set). One of
+	// them may be named by such a trigger, so gc does not free it for another
+	// policy, and its sr_policy_map entry stays unless a policy of this run
+	// took the id back, until a sweep no longer finds the reference.
+	kept map[uint32]struct{}
+	// earlierFailures is how the removal of each earlier-run entry in
+	// retainedMapIDs last failed, so that one failing the same way at every
+	// pass is logged once.
+	earlierFailures map[uint32]failureNote
 	// earlierPending is set when a start without graceful restart could not
 	// read the maps to remove the earlier run's entries (removeEarlierRun);
 	// the tracked pass tries again.
 	earlierPending bool
 	persister      *srPolicyPersister
-	// onTransportChange, when set, is invoked -- outside the table lock --
-	// after a reconcile changes the transport installed for a key. Steered
-	// data-plane entries reference the policy by id and need no rewrite, but
-	// the liveness prober's registrations embed the transport itself, so the
-	// applier uses this hook to re-register the affected groups.
-	onTransportChange func(policyKey)
+	// byID lets each probe registration retain its policy without
+	// scanning policies or refreshing the group on every policy change.
+	byID map[uint32]*prober.Policy
 	// failed holds the keys whose sr_policy_map entry does not match the
 	// table because a write or a removal failed (a full map, for one).
 	// retryFailed makes them again from the tracked pass.
-	failed map[policyKey]struct{}
+	failed  map[policyKey]struct{}
+	waiting roomWaiters[policyKey]
 	// onWriteFailed, when set, is invoked -- outside the table lock -- after
 	// a write or a removal for a key failed outside retryFailed, so the
 	// applier asks for a tracked pass.
@@ -215,8 +228,8 @@ type srPolicyTable struct {
 	// freed records that an sr_policy_map entry was removed since the
 	// last look; onRoomFreed, when set, is invoked -- outside the table
 	// lock -- when that happened outside retryFailed while a key waits for
-	// a write or a removal that failed, so the applier asks for a tracked
-	// pass at once (the write may have failed for want of that room).
+	// a write that found the map full, so the applier asks for a tracked
+	// pass at once (the write may succeed in that room).
 	freed       bool
 	onRoomFreed func()
 }
@@ -225,6 +238,7 @@ func newSRPolicyTable(mapOps policyMapOps, logger *zap.Logger) *srPolicyTable {
 	t := &srPolicyTable{
 		mapOps: mapOps,
 		byKey:  make(map[policyKey]*policyState),
+		byID:   make(map[uint32]*prober.Policy),
 		failed: make(map[policyKey]struct{}),
 		logger: logger.Named("srpolicy"),
 	}
@@ -281,15 +295,19 @@ func (t *srPolicyTable) ref(color uint32, endpoint netip.Addr) uint32 {
 
 // unref releases one steering route's reference and garbage-collects the
 // policy when nothing references it and it carries no candidate paths.
-func (t *srPolicyTable) unref(color uint32, endpoint netip.Addr) {
+// It reports when the last live reference to an id protected by the
+// restart sweep went away. The sweep may now be able to release it.
+func (t *srPolicyTable) unref(color uint32, endpoint netip.Addr) bool {
 	key := policyKey{color: color, endpoint: endpoint}
 	t.mu.Lock()
 	st := t.byKey[key]
 	if st == nil || st.refs == 0 {
 		t.mu.Unlock()
-		return
+		return false
 	}
 	st.refs--
+	_, protected := t.kept[st.id]
+	recheck := protected && st.refs == 0
 	was := t.failedLocked(key)
 	t.gc(key, st)
 	failed := !was && t.failedLocked(key)
@@ -297,6 +315,7 @@ func (t *srPolicyTable) unref(color uint32, endpoint netip.Addr) {
 	t.mu.Unlock()
 	t.notifyWriteFailed(failed)
 	t.notifyRoomFreed(freed)
+	return recheck
 }
 
 // idOf returns the policy_id already reserved for {color, endpoint}, or 0
@@ -319,25 +338,22 @@ func (t *srPolicyTable) apply(p bgp.SRPolicy, src bgp.PathSource, withdraw bool)
 	key := policyKey{color: p.Color, endpoint: p.Endpoint}
 	t.mu.Lock()
 	was := t.failedLocked(key)
-	changed := t.applyLocked(p, src, withdraw)
+	t.applyLocked(p, src, withdraw)
 	failed := !was && t.failedLocked(key)
 	freed := t.takeRoomFreedLocked()
 	t.mu.Unlock()
-	t.notifyTransportChange(changed, key)
 	t.notifyWriteFailed(failed)
 	t.notifyRoomFreed(freed)
 }
 
 // applyLocked is apply with t.mu already held, so a caller that must decide and
 // mutate atomically (applyLocalCapped) can do so under one lock acquisition.
-// It reports whether the installed transport changed; the caller owes a
-// notifyTransportChange AFTER releasing t.mu (the hook re-enters the table).
-func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw bool) bool {
+func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw bool) {
 	key := policyKey{color: p.Color, endpoint: p.Endpoint}
 	st := t.byKey[key]
 	if st == nil {
 		if withdraw {
-			return false // nothing to remove
+			return // nothing to remove
 		}
 		st = t.ensureState(key)
 	}
@@ -359,13 +375,12 @@ func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw
 			st.setPath(cid, src, cp)
 		}
 	}
-	changed := t.reconcile(key, st)
+	t.reconcile(key, st)
 	if withdraw {
 		// Reap the policy if that removed its last candidate and no route
 		// references it; reconcile has already dropped the map entry.
 		t.gc(key, st)
 	}
-	return changed
 }
 
 // logInvalidSegmentLists logs the Segment Lists of cp, src's new path for a
@@ -391,15 +406,6 @@ func (t *srPolicyTable) logInvalidSegmentLists(p bgp.SRPolicy, src bgp.PathSourc
 		zap.Int("valid_lists", len(cp.SegmentLists)), zap.Strings("refused", reasons))
 }
 
-// notifyTransportChange fires the transport-change hook. Must be called
-// without t.mu held: the hook rebuilds probe registrations, which reads the
-// table back (idOf / probeTransportOf).
-func (t *srPolicyTable) notifyTransportChange(changed bool, key policyKey) {
-	if changed && t.onTransportChange != nil {
-		t.onTransportChange(key)
-	}
-}
-
 // failedLocked reports whether the map entry of key still waits for a write
 // or a removal that failed. Caller holds t.mu.
 func (t *srPolicyTable) failedLocked(key policyKey) bool {
@@ -417,12 +423,22 @@ func (t *srPolicyTable) notifyWriteFailed(failed bool) {
 }
 
 // takeRoomFreedLocked reports whether an entry was removed since the last
-// look while some key waits for a failed write or removal, and clears the
-// record. Caller holds t.mu.
+// look while some key waits for a write that found the map full, and clears
+// the record. A removal that failed, or a write that failed otherwise, is not
+// waiting for room: the failure's own series of tracked passes retries it.
+// Caller holds t.mu.
 func (t *srPolicyTable) takeRoomFreedLocked() bool {
-	freed := t.freed && len(t.failed) > 0
+	freed := t.freed && len(t.waiting) != 0
 	t.freed = false
 	return freed
+}
+
+// settledLocked records that the map entry of key matches st again. Caller
+// holds t.mu.
+func (t *srPolicyTable) settledLocked(key policyKey, st *policyState) {
+	delete(t.failed, key)
+	delete(t.waiting, key)
+	st.failure.clear()
 }
 
 // notifyRoomFreed fires the room-freed hook. Must be called without t.mu
@@ -441,12 +457,9 @@ func (t *srPolicyTable) notifyRoomFreed(freed bool) {
 func (t *srPolicyTable) retryFailed() int {
 	pendingEarlier := t.retryEarlierRun()
 	t.mu.Lock()
-	var changed []policyKey
 	for _, key := range t.failedRemovalsFirstLocked() {
 		st := t.byKey[key]
-		if t.reconcile(key, st) {
-			changed = append(changed, key)
-		}
+		t.reconcile(key, st)
 		// A policy reaped by the removal that failed goes now.
 		t.gc(key, st)
 	}
@@ -455,9 +468,6 @@ func (t *srPolicyTable) retryFailed() int {
 	// write still failing is in n, which asks for the next pass.
 	t.freed = false
 	t.mu.Unlock()
-	for _, key := range changed {
-		t.notifyTransportChange(true, key)
-	}
 	return n
 }
 
@@ -472,6 +482,7 @@ func (t *srPolicyTable) failedRemovalsFirstLocked() []policyKey {
 		st := t.byKey[key]
 		if st == nil {
 			delete(t.failed, key)
+			delete(t.waiting, key)
 			continue
 		}
 		if _, _, ok := bestCandidate(st.candidates); ok {
@@ -507,11 +518,10 @@ func (t *srPolicyTable) applyLocalCapped(p bgp.SRPolicy, max uint32) error {
 	}
 	key := policyKey{color: p.Color, endpoint: p.Endpoint}
 	was := t.failedLocked(key)
-	changed := t.applyLocked(p, bgp.PathSource{}, false)
+	t.applyLocked(p, bgp.PathSource{}, false)
 	failed := !was && t.failedLocked(key)
 	freed := t.takeRoomFreedLocked()
 	t.mu.Unlock()
-	t.notifyTransportChange(changed, key)
 	// The policy is recorded either way: a write the map refused is made by
 	// the tracked pass, and SrPolicyList shows it inactive until then.
 	t.notifyWriteFailed(failed)
@@ -548,6 +558,9 @@ func (t *srPolicyTable) ensureState(key policyKey) *policyState {
 	}
 	st := &policyState{id: id, candidates: make(map[candidateID]candidatePaths)}
 	t.byKey[key] = st
+	if id != 0 {
+		t.byID[id] = &st.probe
+	}
 	t.markDirty()
 	return st
 }
@@ -574,49 +587,51 @@ func (t *srPolicyTable) allocID(key policyKey) uint32 {
 
 // gc drops a policy that has no steering references and no candidate paths,
 // returning its id to freeIDs for reuse. While graceful-restart retention is
-// active (t.retaining), gc is deferred until sweepRetained so earlier-run
-// policy IDs are neither deleted nor recycled before VPN triggers are swept.
+// active (t.retaining), gc waits for the first sweep. After that, only ids
+// still protected by the sweep (t.kept) stay out of reuse.
 // Caller holds t.mu.
 func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 	if st.refs > 0 || len(st.candidates) > 0 || t.retaining {
 		return
 	}
+	if _, kept := t.kept[st.id]; kept {
+		return
+	}
 	_, hasRetained := t.retainedMapIDs[st.id]
 	if st.installed != nil || hasRetained {
 		if err := t.mapOps.DeleteSRPolicy(st.id); err != nil {
-			t.logger.Error("gc: delete sr_policy_map entry",
-				zap.Uint32("policy_id", st.id), zap.Error(err))
+			st.failure.log(t.logger, "delete sr_policy_map entry", err,
+				zap.Uint32("policy_id", st.id))
 			// Keep the state (and its id) so the stale map entry is never
 			// orphaned under a reused id. The tracked pass (retryFailed),
 			// or the graceful restart sweep for a retained id, retries.
 			if st.installed != nil {
 				t.failed[key] = struct{}{}
+				delete(t.waiting, key)
 			}
 			return
 		}
 		st.installed = nil
-		st.probeTransport = nil
+		st.probe.Publish(nil)
 		delete(t.retainedMapIDs, st.id)
 		t.freed = true
 	}
-	delete(t.failed, key)
+	t.settledLocked(key, st)
 	delete(t.byKey, key)
+	delete(t.byID, st.id)
 	if st.id != 0 {
 		t.freeIDs = append(t.freeIDs, st.id)
 	}
 	t.markDirty()
 }
 
-// reconcile recomputes the active candidate and writes it to the data
-// plane only when the installed transport list changed, reporting whether
-// either the installed transport or the probe transport changed. Caller holds
-// t.mu and owes a notifyTransportChange after releasing it when the result is
-// true.
-func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
+// reconcile publishes the probe path only after the traffic path is in
+// the map. Caller holds t.mu.
+func (t *srPolicyTable) reconcile(key policyKey, st *policyState) {
 	if st.id == 0 {
 		// The id space ran out (allocID logged it): the key never steers,
 		// and policy_id 0 is not a map key, so there is nothing to write.
-		return false
+		return
 	}
 	best, packed, ok := bestCandidate(st.candidates)
 	if !ok {
@@ -624,82 +639,59 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 		// fall back to their bare service SID (lookup-miss).
 		if st.installed != nil {
 			if err := t.mapOps.DeleteSRPolicy(st.id); err != nil {
-				t.logger.Error("delete sr_policy_map entry",
-					zap.Uint32("policy_id", st.id), zap.Error(err))
+				st.failure.log(t.logger, "delete sr_policy_map entry", err,
+					zap.Uint32("policy_id", st.id))
 				// The old transport stays in the map; retryFailed removes it.
 				t.failed[key] = struct{}{}
-				return false
+				delete(t.waiting, key)
+				return
 			}
 			st.installed = nil
-			st.probeTransport = nil
+			st.probe.Publish(nil)
 			delete(t.retainedMapIDs, st.id)
-			delete(t.failed, key)
 			t.freed = true
-			return true
 		}
-		delete(t.failed, key)
-		if st.probeTransport != nil {
-			st.probeTransport = nil
-			return true
-		}
-		return false
+		t.settledLocked(key, st)
+		return
 	}
-	probeTr, perr := packCandidateProbeTransport(best)
-	if perr != nil {
-		t.logger.Warn("pack SR Policy probe transport segments; probing endpoint directly",
-			zap.Uint32("policy_id", st.id), zap.Error(perr))
-		probeTr = nil
+	// Different lists can produce the same map entry but different probes
+	// (a NEXT container may also be advertised as a single SID).
+	probe, err := packCandidateProbeTransport(best)
+	if err != nil {
+		t.logger.Warn("cannot pack SR Policy probe transport, probing endpoint directly",
+			zap.Uint32("policy_id", st.id), zap.Error(err))
 	}
 	bestID := candidateID{origin: best.Origin, distinguisher: best.Distinguisher}
-	installedChanged := !slices.Equal(st.installed, packed)
-	probeChanged := !slices.Equal(st.probeTransport, probeTr)
-	if !installedChanged {
-		// Another candidate with the same transport needs no write.
-		st.installedFrom = bestID
-		delete(t.failed, key)
-	}
-	if !installedChanged && !probeChanged {
-		return false // active path and probe transport unchanged; skip redundant work
-	}
-	if installedChanged {
-		if err := t.mapOps.UpsertSRPolicy(st.id, packed); err != nil {
-			t.logger.Error("upsert sr_policy_map entry",
-				zap.Uint32("policy_id", st.id), zap.Error(err))
+	if !slices.Equal(st.installed, packed.Segments) || st.fold != packed.Fold {
+		if err := t.mapOps.UpsertSRPolicyWithFold(st.id, packed.Segments, packed.Fold); err != nil {
+			st.failure.log(t.logger, "upsert sr_policy_map entry", err,
+				zap.Uint32("policy_id", st.id))
 			// The map keeps what it held (the earlier transport, or no
 			// entry, so the routes go to their service SID); retryFailed
 			// writes it again.
 			t.failed[key] = struct{}{}
-			return false
+			t.waiting.record(key, err)
+			return
 		}
-		// Clone so `installed` does not alias the packed slice: the
-		// diff-skip above must compare against a stable snapshot.
-		st.installed = slices.Clone(packed)
-		st.installedFrom = bestID
+		st.installed = slices.Clone(packed.Segments)
+		st.fold = packed.Fold
 		delete(t.retainedMapIDs, st.id)
-		delete(t.failed, key)
 		t.logger.Info("SR Policy active path installed",
 			zap.Uint32("color", key.color), zap.Stringer("endpoint", key.endpoint),
-			zap.Uint32("policy_id", st.id), zap.Int("segments", len(packed)))
+			zap.Uint32("policy_id", st.id), zap.Int("segments", len(packed.Segments)))
 	}
-	st.probeTransport = slices.Clone(probeTr)
-	return true
+	st.installedFrom = bestID
+	t.settledLocked(key, st)
+	st.probe.Publish(probe)
 }
 
-// probeTransportOf returns (a copy of) the packed transport prefix to embed in
-// liveness probes for policyID, or nil when probes should target the endpoint
-// directly.
-func (t *srPolicyTable) probeTransportOf(policyID uint32) []netip.Addr {
-	if policyID == 0 {
+func (t *srPolicyTable) probePolicy(id uint32) *prober.Policy {
+	if id == 0 {
 		return nil
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for _, st := range t.byKey {
-		if st.id == policyID {
-			return slices.Clone(st.probeTransport)
-		}
-	}
-	return nil
+	return t.byID[id]
 }
 
 func candidateSegmentSpecs(segs []netip.Addr, meta []bgp.SRPolicySegmentMeta) ([]headend.SegmentSpec, error) {
@@ -717,45 +709,29 @@ func candidateSegmentSpecs(segs []netip.Addr, meta []bgp.SRPolicySegmentMeta) ([
 	return specs, nil
 }
 
-func packCandidateTransport(c bgp.CandidatePath) ([]netip.Addr, error) {
+func packCandidateTransport(c bgp.CandidatePath) (headend.PackedSegments, error) {
+	specs, err := candidateSegmentSpecs(c.SegmentList, c.SegmentMeta)
+	if err != nil {
+		return headend.PackedSegments{}, err
+	}
+	return headend.PackSegments(specs, headend.PackOptions{ForSRPolicyTransport: true})
+}
+
+// packCandidateProbeTransport takes the selected, validated candidate.
+// Linux End (including next-csid) cannot forward to its own loopback.
+// Drop the PE's SID before packing since it may share a container with a
+// waypoint. The PE address takes the place reserved for the service SID.
+func packCandidateProbeTransport(c bgp.CandidatePath) ([]netip.Addr, error) {
+	n := len(c.SegmentList) - 1
+	if n <= 0 {
+		return nil, nil
+	}
 	specs, err := candidateSegmentSpecs(c.SegmentList, c.SegmentMeta)
 	if err != nil {
 		return nil, err
 	}
-	packed, err := headend.PackSegments(specs, headend.PackOptions{
-		ForSRPolicyTransport: true,
-		MaxSegments:          bpf.MaxSegments - 1,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return packed.Segments, nil
-}
-
-func packCandidateProbeTransport(c bgp.CandidatePath) ([]netip.Addr, error) {
-	if len(c.SegmentList) <= 1 {
-		return nil, nil
-	}
-	var meta []bgp.SRPolicySegmentMeta
-	if len(c.SegmentMeta) > 0 {
-		if len(c.SegmentMeta) != len(c.SegmentList) {
-			return nil, fmt.Errorf("segment_meta length %d does not match segment_list length %d",
-				len(c.SegmentMeta), len(c.SegmentList))
-		}
-		meta = c.SegmentMeta[:len(c.SegmentList)-1]
-	}
-	specs, err := candidateSegmentSpecs(c.SegmentList[:len(c.SegmentList)-1], meta)
-	if err != nil {
-		return nil, err
-	}
-	packed, err := headend.PackSegments(specs, headend.PackOptions{
-		ForSRPolicyTransport: true,
-		MaxSegments:          bpf.MaxSegments - 1,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return packed.Segments, nil
+	packed, err := headend.PackSegments(specs[:n], headend.PackOptions{ForSRPolicyTransport: true})
+	return packed.Segments, err
 }
 
 // ValidateSRPolicyCandidate reports whether c's segment list and optional
@@ -766,8 +742,8 @@ func ValidateSRPolicyCandidate(c bgp.CandidatePath) error {
 	if err != nil {
 		return err
 	}
-	if len(packed) == 0 || len(packed) >= bpf.MaxSegments {
-		return fmt.Errorf("packed segment count %d out of range 1..%d", len(packed), bpf.MaxSegments-1)
+	if len(packed.Segments) == 0 || len(packed.Segments) >= bpf.MaxSegments {
+		return fmt.Errorf("packed segment count %d out of range 1..%d", len(packed.Segments), bpf.MaxSegments-1)
 	}
 	return nil
 }
@@ -777,9 +753,9 @@ func ValidateSRPolicyCandidate(c bgp.CandidatePath) error {
 // path its sources select for it; it is eligible only if that path is meant
 // for this headend and packs into an installable transport list. Among eligible candidates the winner is the
 // strict order in betterCandidate. ok is false when none is eligible.
-func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, []netip.Addr, bool) {
+func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, headend.PackedSegments, bool) {
 	var best bgp.CandidatePath
-	var bestPacked []netip.Addr
+	var bestPacked headend.PackedSegments
 	found := false
 	for _, paths := range cands {
 		c := paths.selected()
@@ -787,7 +763,7 @@ func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, []n
 			continue
 		}
 		packed, err := packCandidateTransport(c)
-		if err != nil || len(packed) == 0 || len(packed) >= bpf.MaxSegments {
+		if err != nil || len(packed.Segments) == 0 || len(packed.Segments) >= bpf.MaxSegments {
 			continue
 		}
 		if !found || betterCandidate(c, best) {
@@ -913,7 +889,7 @@ func (st *policyState) written() (candidateID, bool) {
 			return cp, false
 		}
 		packed, err := packCandidateTransport(cp)
-		return cp, err == nil && slices.Equal(packed, st.installed)
+		return cp, err == nil && slices.Equal(packed.Segments, st.installed) && packed.Fold == st.fold
 	}
 	if paths, ok := st.candidates[st.installedFrom]; ok {
 		if _, match := holds(paths); match {

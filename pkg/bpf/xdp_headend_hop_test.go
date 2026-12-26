@@ -297,7 +297,9 @@ func TestXDPProgHeadendUnresolvedOuterNextHop(t *testing.T) {
 
 // A VLAN-tagged packet that would expire goes to the kernel unchanged even
 // with no route on the port: the kernel receives it on the port's VLAN
-// device, whose table the lookup on the port cannot name.
+// device, whose table the lookup on the port cannot name. It is counted
+// under HOP_LIMIT_KERNEL, as the kernel drops it without a trace when the
+// AC has no VLAN device.
 func TestXDPProgHeadendExpiringTaggedPacket(t *testing.T) {
 	newVrfSelectEnv(t)
 	for i, r := range hopHeadendRows() {
@@ -314,6 +316,9 @@ func TestXDPProgHeadendExpiringTaggedPacket(t *testing.T) {
 			}
 			if got := delta("HOP_LIMIT_DROP"); got != 0 {
 				t.Errorf("HOP_LIMIT_DROP +%d, want +0", got)
+			}
+			if got := delta("HOP_LIMIT_KERNEL"); got != 1 {
+				t.Errorf("HOP_LIMIT_KERNEL +%d, want +1", got)
 			}
 			if got := out[:len(want)]; string(got) != string(want) {
 				t.Errorf("the packet changed:\n got % x\nwant % x", got, want)

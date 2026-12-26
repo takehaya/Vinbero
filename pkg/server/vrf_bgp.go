@@ -559,22 +559,20 @@ func mupUplinkFieldsChanged(prev, updated vrfbgp.Binding) bool {
 	return false
 }
 
-// mupGTP4SrcFieldsChanged reports whether a binding mutation affects the MUP
-// GTP4 downlink source embed, so an unrelated edit (a vpnv4 RT add, a
-// max_prefixes change) does not walk the T1ST table. This guards noise: the
-// walk is local no-op-compare reconciliation with no BGP origination. A binding whose RD
-// duplicates another's can still flip the embed off without tripping this
-// predicate (BindingByRD turns ambiguous); that corner self-heals on the
-// next MUP route event and RD duplication is already documented misuse.
+// mupGTP4SrcFieldsChanged reports whether a binding mutation can change the
+// MUP GTP4 downlink source embed, so an unrelated edit (a vpnv4 RT add, a
+// max_prefixes change) does not walk the RD's downlinks. The embed takes
+// the prefix of the one binding of the session's RD (BindingByRD), so a
+// binding of an RD that comes, goes or changes its RD can change it even
+// without a prefix of its own: a second binding of the RD makes the lookup
+// ambiguous and turns the embed off, and its removal turns it on again.
+// Nothing else evaluates those downlinks again: a T2ST evaluates only the
+// downlinks whose anchor it changes.
 func mupGTP4SrcFieldsChanged(existed bool, prev, updated vrfbgp.Binding) bool {
 	if !existed {
-		return updated.MupGTP4SourcePrefix.IsValid()
+		return updated.RD != ""
 	}
-	if prev.MupGTP4SourcePrefix != updated.MupGTP4SourcePrefix {
-		return true
-	}
-	// An RD move carries the prefix to a different session set.
-	return updated.MupGTP4SourcePrefix.IsValid() && prev.RD != updated.RD
+	return prev.MupGTP4SourcePrefix != updated.MupGTP4SourcePrefix || prev.RD != updated.RD
 }
 
 func (s *VrfBgpServer) VrfBgpBind(
@@ -657,7 +655,9 @@ func (s *VrfBgpServer) unbindSingleVRF(name string) ([]string, error) {
 	if s.evpn != nil && existed && facetBD != 0 {
 		s.evpn.Disable(facetBD)
 	}
-	if s.mupSrc != nil && existed && prev.MupGTP4SourcePrefix.IsValid() && prev.RD != "" {
+	// The RD's downlinks lose the embed with a prefix that goes, and may get
+	// it back when this was a second binding of the RD (mupGTP4SrcFieldsChanged).
+	if s.mupSrc != nil && existed && prev.RD != "" {
 		s.mupSrc.ReconcileMUPGTP4SrcForRD(prev.RD)
 	}
 	if s.mupSrc != nil && existed &&

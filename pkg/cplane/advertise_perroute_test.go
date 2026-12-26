@@ -381,7 +381,7 @@ func TestATakeoverKeepsARouteWaitingForItsSID(t *testing.T) {
 	}
 	succ.applyMu = old.applyMu
 	// The manager takes the owner's state over before the publication.
-	succ.inheritAdvertiseDeclInScope(old)
+	succ.restrictOwnerRoutesLocked()
 	if err := succ.Publish(); err != nil {
 		t.Fatalf("publish: %v", err)
 	}

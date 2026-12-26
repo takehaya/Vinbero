@@ -22,11 +22,8 @@ type SegmentSpec struct {
 // PackOptions configures PackSegments.
 type PackOptions struct {
 	// ForSRPolicyTransport indicates that a 128-bit service SID will be
-	// composed after the packed output in the XDP headend. A trailing
-	// REPLACE-C-SID run ending at idx == 0 (R == 1 or (R-1)%K == 0) then gets
-	// an all-zero terminator container (::) so the final REPLACE endpoint
-	// reloads the following 128-bit service SID (a Vinbero extension, see
-	// PackSegments), and a zero MaxSegments defaults to bpf.MaxSegments - 1.
+	// composed after the packed output. Reserve a segment for it by
+	// default and report where it could fit in the final container.
 	ForSRPolicyTransport bool
 	// MaxSegments caps the packed segment count. Values <= 0 default to
 	// bpf.MaxSegments (or bpf.MaxSegments - 1 when ForSRPolicyTransport is set).
@@ -39,47 +36,28 @@ type PackOptions struct {
 type PackedSegments struct {
 	Segments []netip.Addr
 	Reduced  bool
+	Fold     bpf.PolicyFold
 }
 
-// PackSegments encodes segs into 128-bit SRH segment entries according to
-// RFC 9800 Section 6.2, which compresses only SIDs with a C-SID flavor:
-//   - A SID is NEXT-C-SID when its behavior is a NEXT-CSID codepoint and its
-//     structure has a NEXT-C-SID layout (F3216, F4816, F3232) with an
-//     argument length of 0 or 128-LBL-LNL-FL, or when its behavior is unset
-//     (0) and its structure has such a layout with no argument. A SID is
-//     REPLACE-C-SID when its behavior is a REPLACE-CSID codepoint. Every
-//     other SID, a classic End with a uSID-shaped structure included, emits
-//     verbatim.
-//   - Consecutive NEXT-C-SID SIDs sharing (block, LBL, LNL) pack into uSID
-//     containers zero-padded at the tail. A SID without the flavor that
-//     follows the run is packed into its last container when its behavior
-//     ignores the argument, it has the run's block and node length, its
-//     node and function fit the rest of the container and its argument is
-//     zero (S10-S14), so the shift before it yields exactly that SID. A
-//     run of either flavor ends after
-//     an End.LBS or End.XLBS SID. A NEXT-C-SID SID that cannot be
-//     split into uSIDs (a zero node or function, or bits set beyond its
-//     function) emits verbatim.
-//   - Consecutive REPLACE-C-SID SIDs sharing (block, LBL, LNL+FL) emit the
-//     first SID verbatim and pack subsequent C-SIDs from position K-1 downward
-//     to position 0. A SID without the flavor that follows the run is packed
-//     as its last C-SID when its behavior ignores the argument, it shares
-//     the first SID's block and structure, the structure is valid for
-//     compression (Section 6.1) and its argument is zero (ComCheck of
-//     Section 6.2).
-//   - When a REPLACE-C-SID run ends with a REPLACE-C-SID SID at idx == 0
-//     (R == 1 or (R-1)%K == 0) and another 128-bit SID follows, RFC 9800 has
-//     no encoding (Section 6.4 rule 2) and the list as it is cannot be
-//     processed either. An all-zero container (::) is then appended, which
-//     Vinbero's REPLACE-C-SID endpoints read as "load the next full SID";
-//     an endpoint of another implementation does not.
+type packer struct {
+	PackedSegments
+	transport bool
+	saved     int // entries saved by additional NEXT tails
+	splits    []replaceSplit
+}
+
+// PackSegments encodes the list in forwarding order. NEXT runs end with
+// at most one additional structured SID (RFC 9800 Section 6.2 S10-S15).
+// REPLACE runs start with a full SID and pack from position K-1 down.
+// Both stop at a locator block swap. splitFullRuns handles a REPLACE
+// boundary that cannot directly precede a full SID.
 func PackSegments(segs []SegmentSpec, opts PackOptions) (PackedSegments, error) {
 	if len(segs) == 0 {
 		return PackedSegments{}, errors.New("segment list must not be empty")
 	}
 	maxSegs := effectiveMaxSegments(opts)
-	out := make([]netip.Addr, 0, min(len(segs), maxSegs))
-	reduced := false
+	p := packer{transport: opts.ForSRPolicyTransport}
+	p.Segments = make([]netip.Addr, 0, min(len(segs), maxSegs))
 
 	for i := 0; i < len(segs); {
 		if err := validatePackSID(i, segs[i].SID); err != nil {
@@ -87,25 +65,26 @@ func PackSegments(segs []SegmentSpec, opts PackOptions) (PackedSegments, error) 
 		}
 		switch packClass(segs[i]) {
 		case bgp.SIDClassClassic:
-			out = append(out, segs[i].SID)
+			p.Segments = append(p.Segments, segs[i].SID)
 			i++
 		case bgp.SIDClassNextCSID:
-			next, compressed := packNextCSIDRun(segs, i, opts.ForSRPolicyTransport, &out)
-			reduced = reduced || compressed
+			next, compressed := p.packNextCSIDRun(segs, i)
+			p.Reduced = p.Reduced || compressed
 			i = next
 		case bgp.SIDClassReplaceCSID:
-			next, compressed, err := packReplaceCSIDRun(segs, i, opts.ForSRPolicyTransport, &out)
+			next, compressed, err := p.packReplaceCSIDRun(segs, i)
 			if err != nil {
 				return PackedSegments{}, err
 			}
-			reduced = reduced || compressed
+			p.Reduced = p.Reduced || compressed
 			i = next
 		}
-		if len(out) > maxSegs {
-			return PackedSegments{}, fmt.Errorf("packed segment list has %d entries, exceeds max %d", len(out), maxSegs)
+		if len(p.Segments) > maxSegs {
+			return PackedSegments{}, fmt.Errorf("packed segment list has %d entries, exceeds max %d", len(p.Segments), maxSegs)
 		}
 	}
-	return PackedSegments{Segments: out, Reduced: reduced}, nil
+	p.splitFullRuns(maxSegs)
+	return p.PackedSegments, nil
 }
 
 func effectiveMaxSegments(opts PackOptions) int {
@@ -212,7 +191,8 @@ func nextCSIDRunMember(spec SegmentSpec, blockBytes, csidBytes int, block []byte
 // packNextCSIDRun packs the NEXT-C-SID run starting at segs[start] and
 // returns the index after it. A first SID that cannot be split emits
 // verbatim as a run of one.
-func packNextCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool, out *[]netip.Addr) (int, bool) {
+func (p *packer) packNextCSIDRun(segs []SegmentSpec, start int) (int, bool) {
+	out := &p.Segments
 	blockBytes, csidBytes, firstHasFunc, firstRaw, ok := nextCSIDParts(segs[start])
 	if !ok {
 		*out = append(*out, segs[start].SID)
@@ -255,12 +235,18 @@ func packNextCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool, o
 		appendSegment(raw, hasFunc)
 		end++
 	}
-	if end < len(segs) && !isLocatorBlockSwap(segs[end-1].Behavior) &&
-		!pspBeforeUltimate(segs, end, forSRPolicyTransport) {
-		used := blockBytes + usedSlots*csidBytes
-		if tail, ok := nextRunTail(segs[end], blockBytes, csidBytes, firstRaw[:blockBytes], 16-used); ok {
-			copy(container[used:], tail)
-			end++
+	used := blockBytes + usedSlots*csidBytes
+	if !isLocatorBlockSwap(segs[end-1].Behavior) {
+		if end == len(segs) && p.transport && used < 16 {
+			p.Fold = bpf.PolicyFold{Offset: uint8(used), KindCSID: uint8(csidBytes), BlockLen: uint8(blockBytes)}
+		} else if end < len(segs) {
+			if tail, saved := nextRunTail(segs[end], firstRaw[:blockBytes], csidBytes, 16-used); tail != nil {
+				copy(container[used:], tail)
+				end++
+				if saved {
+					p.saved++
+				}
+			}
 		}
 	}
 	if usedSlots > 0 {
@@ -270,51 +256,40 @@ func packNextCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool, o
 	return end, emitted < (end - start)
 }
 
-// pspBeforeUltimate reports whether segs[end] is the ultimate SID of the
-// list and segs[end-1] has the PSP flavor. RFC 9800 Section 6.3 rule 2 then
-// keeps the ultimate SID out of the container, so that the SRH is popped at
-// the penultimate segment.
-func pspBeforeUltimate(segs []SegmentSpec, end int, forSRPolicyTransport bool) bool {
-	if forSRPolicyTransport || end != len(segs)-1 {
-		return false
-	}
-	switch segs[end-1].Behavior {
-	case 0x002C, 0x002E, 0x0030, 0x0032, // End with NEXT-CSID and PSP
-		0x0035, 0x0037, 0x0039, 0x003B, // End.X with NEXT-CSID and PSP
-		0x0056, 0x0058, 0x005A, 0x005C: // End.T with NEXT-CSID and PSP
-		return true
-	}
-	return false
-}
-
-// nextRunTail reports whether spec, the SID right after a NEXT-C-SID run,
-// is packed into the run's last container (RFC 9800 Section 6.2, S10-S14),
-// and returns its Locator-Node and Function bytes when it is. Its behavior
-// must be one that ignores the argument; its block and node length must be
-// the run's, its node and function must fit the free bytes of the
-// container, and its node must be non-zero and its argument zero. The
-// endpoint before it then shifts the container to exactly spec's SID, so
-// spec's node matches it as installed. The container ends there: spec does
-// not shift, so the SID after it starts a new entry.
-func nextRunTail(spec SegmentSpec, blockBytes, csidBytes int, block []byte, free int) ([]byte, bool) {
+// nextRunTail copies the complete advertised suffix, including arguments.
+// Shifting then reconstructs the exact SID, even for an opaque behavior.
+// The second result says whether this saves an entry over the original
+// encoding. Do not steal the first SID of another compressible run.
+func nextRunTail(spec SegmentSpec, block []byte, width, free int) ([]byte, bool) {
 	st := spec.Structure
-	if !ignoresArgument(spec.Behavior) || validatePackSID(0, spec.SID) != nil ||
-		int(st.LocatorBlockLen) != blockBytes*8 || int(st.LocatorNodeLen) != csidBytes*8 ||
-		st.FunctionLen%8 != 0 ||
-		int(st.LocatorBlockLen)+int(st.LocatorNodeLen)+int(st.FunctionLen)+int(st.ArgumentLen) > 128 {
-		return nil, false
-	}
-	tailBytes := csidBytes + int(st.FunctionLen)/8
-	if tailBytes > free {
+	lnf := int(st.LocatorNodeLen) + int(st.FunctionLen)
+	bits := lnf + int(st.ArgumentLen)
+	if packClass(spec) != bgp.SIDClassClassic || validatePackSID(0, spec.SID) != nil ||
+		int(st.LocatorBlockLen) != 8*len(block) || lnf == 0 || bits > 128-8*len(block) {
 		return nil, false
 	}
 	raw := spec.SID.As16()
-	if !bytes.Equal(raw[:blockBytes], block) ||
-		allZeroBytes(raw[blockBytes:blockBytes+csidBytes]) ||
-		!allZeroBytes(raw[blockBytes+tailBytes:]) {
+	tail := raw[len(block):]
+	if !bytes.Equal(raw[:len(block)], block) || !zeroAfter(tail, bits) || allZeroBytes(tail) {
 		return nil, false
 	}
-	return raw[blockBytes : blockBytes+tailBytes], true
+	// Keep the shorter encoding already used for a known End with
+	// unused, zero argument bits, even if its advertised AL won't fit.
+	if ignoresArgument(spec.Behavior) && int(st.LocatorNodeLen) == 8*width && lnf%8 == 0 &&
+		lnf <= free*8 && !allZeroBytes(tail[:width]) && zeroAfter(tail, lnf) {
+		return tail[:lnf/8], false
+	}
+	if bits > free*8 {
+		return nil, false
+	}
+	return tail[:(bits+7)/8], true
+}
+
+func zeroAfter(raw []byte, bits int) bool {
+	if rem := bits % 8; rem != 0 && raw[bits/8]<<rem != 0 {
+		return false
+	}
+	return allZeroBytes(raw[(bits+7)/8:])
 }
 
 func validateReplaceCSIDSpec(idx int, spec SegmentSpec) (blockBytes, csidBytes int, raw [16]byte, err error) {
@@ -404,7 +379,8 @@ func ignoresArgument(code uint16) bool {
 		(code >= 0x0010 && code <= 0x0017) || (code >= 0x001B && code <= 0x0027)
 }
 
-func packReplaceCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool, out *[]netip.Addr) (int, bool, error) {
+func (p *packer) packReplaceCSIDRun(segs []SegmentSpec, start int) (int, bool, error) {
+	out := &p.Segments
 	blockBytes, csidBytes, firstRaw, err := validateReplaceCSIDSpec(start, segs[start])
 	if err != nil {
 		return start, false, err
@@ -446,10 +422,66 @@ func packReplaceCSIDRun(segs []SegmentSpec, start int, forSRPolicyTransport bool
 	if pos < k-1 {
 		*out = append(*out, netip.AddrFrom16(container))
 	}
-	hasFollowingSID := end < len(segs) || forSRPolicyTransport
-	if !endsWithTail && hasFollowingSID && (runLen == 1 || (runLen-1)%k == 0) {
-		*out = append(*out, netip.IPv6Unspecified())
+	if !endsWithTail && (end < len(segs) || p.transport) {
+		// R20 preserves the first SID's non-index argument bits. Never
+		// replace them with another SID's argument on a legacy input.
+		clean := allZeroBytes(firstRaw[blockBytes+csidBytes:])
+		fold := clean && end == len(segs) && !isLocatorBlockSwap(segs[end-1].Behavior) && segs[start].Structure.ValidForCompression()
+		if fold {
+			// A terminator leaves the whole entry free. A compatible
+			// service could take K-1 there without a full restart.
+			p.Fold = replaceFold((pos+1)*csidBytes, csidBytes, blockBytes)
+		}
+		if pos == k-1 {
+			if runLen > 1 && clean {
+				restart := segs[end-2].SID
+				raw := restart.As16()
+				if allZeroBytes(raw[blockBytes+csidBytes:]) {
+					p.splits = append(p.splits, replaceSplit{at: len(*out) - 1, restart: restart, width: csidBytes, block: blockBytes, fold: fold})
+				}
+			}
+			*out = append(*out, netip.IPv6Unspecified())
+		}
 	}
 	emitted := len(*out) - startOut
 	return end, emitted < end-start, nil
+}
+
+func replaceFold(boundary, width, block int) bpf.PolicyFold {
+	return bpf.PolicyFold{Offset: uint8(boundary), KindCSID: bpf.FoldReplace | uint8(width), BlockLen: uint8(block)}
+}
+
+type replaceSplit struct {
+	at           int // last full packed entry, followed by the legacy terminator
+	restart      netip.Addr
+	width, block int
+	fold         bool
+}
+
+// A zero at position 0 causes R06-R10 to load a FULL address, so moving
+// only the last C-SID into a new packed entry would misroute the packet.
+// Restart with the penultimate SID in full and spill the last into K-1.
+// This costs one more entry than the Vinbero terminator. Spend only space
+// saved elsewhere in this list, keeping the terminator for singletons
+// (no preceding C-SID to restart at) and lists that cannot grow.
+func (p *packer) splitFullRuns(limit int) {
+	n := min(len(p.splits), p.saved, limit-len(p.Segments))
+	if n == 0 {
+		return
+	}
+	out := make([]netip.Addr, 0, len(p.Segments)+n)
+	start := 0
+	for _, split := range p.splits[:n] {
+		out = append(out, p.Segments[start:split.at]...)
+		last := p.Segments[split.at].As16()
+		var spill [16]byte
+		copy(spill[16-split.width:], last[:split.width])
+		clear(last[:2*split.width])
+		out = append(out, netip.AddrFrom16(last), split.restart, netip.AddrFrom16(spill))
+		if split.fold {
+			p.Fold = replaceFold(16-split.width, split.width, split.block)
+		}
+		start = split.at + 2
+	}
+	p.Segments = append(out, p.Segments[start:]...)
 }

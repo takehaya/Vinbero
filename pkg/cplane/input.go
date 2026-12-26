@@ -432,6 +432,16 @@ func nativePrefix(n gp.NLRI) (netip.Prefix, bool) {
 		return r.Prefix, r.Prefix.IsValid()
 	case *gp.LabeledVPNIPAddrPrefix:
 		return r.Prefix, r.Prefix.IsValid()
+	case *gp.SRPolicyNLRI:
+		endpoint, ok := netip.AddrFromSlice(r.Endpoint)
+		if !ok || !endpoint.Is6() {
+			return netip.Prefix{}, false
+		}
+		if endpoint.IsUnspecified() {
+			// A color-only policy needs a grant covering all IPv6 endpoints.
+			return netip.PrefixFrom(endpoint, 0), true
+		}
+		return netip.PrefixFrom(endpoint, 128), true
 	case *gp.EVPNNLRI:
 		if p, ok := r.RouteTypeData.(*gp.EVPNIPPrefixRoute); ok {
 			return netip.PrefixFrom(p.IPPrefix, int(p.IPPrefixLength)).Masked(), true
@@ -630,10 +640,23 @@ func (d *inputDelivery) holdRoute(ev *v1.PluginEvent, key sdk.BGPPathKey, contex
 
 // releaseRoute forgets the path and emits a withdraw that carries only its
 // identity, so the plugin cannot keep the payload it no longer receives.
+// When the event is an update that took the path out of every context, its
+// opaque NLRI is the new path's, which the plugin may not see, and is left
+// out; a BGP withdraw's is kept: the one the peer sent in it, or the one
+// GoBGP held when it withdraws the path itself (a session that ended).
 func (d *inputDelivery) releaseRoute(ev *v1.PluginEvent, key sdk.BGPPathKey) *v1.PluginEvent {
 	delete(d.held, key)
 	r := ev.Route
-	return &v1.PluginEvent{Kind: ev.Kind, Sequence: ev.Sequence, Route: &v1.PluginRoute{Family: r.Family, Peer: r.Peer, PathId: r.PathId, IsWithdraw: true, OpaqueNlri: append([]byte(nil), r.OpaqueNlri...), OpaqueRouteKey: append([]byte(nil), r.OpaqueRouteKey...), BgpPath: &v1.PluginBGPPath{Codec: r.BgpPath.Codec, Afi: r.BgpPath.Afi, Safi: r.BgpPath.Safi, RouteKey: append([]byte(nil), r.BgpPath.RouteKey...)}, SourceHandle: sourceHandle(key)}}
+	out := &v1.PluginRoute{
+		Family: r.Family, Peer: r.Peer, PathId: r.PathId, IsWithdraw: true,
+		OpaqueRouteKey: append([]byte(nil), r.OpaqueRouteKey...),
+		BgpPath:        &v1.PluginBGPPath{Codec: r.BgpPath.Codec, Afi: r.BgpPath.Afi, Safi: r.BgpPath.Safi, RouteKey: append([]byte(nil), r.BgpPath.RouteKey...)},
+		SourceHandle:   sourceHandle(key),
+	}
+	if r.IsWithdraw {
+		out.OpaqueNlri = append([]byte(nil), r.OpaqueNlri...)
+	}
+	return &v1.PluginEvent{Kind: ev.Kind, Sequence: ev.Sequence, Route: out}
 }
 
 // sourceHandle is the handle a plugin uses to name a path as a group's

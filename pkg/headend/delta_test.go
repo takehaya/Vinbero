@@ -488,3 +488,27 @@ func TestApplyDeltaFallbackRefusesMixedChangesAboveQuota(t *testing.T) {
 		t.Fatalf("removal: %+v, %v", res, err)
 	}
 }
+
+// Gone names the keys the owner no longer holds: deleted, or taken by
+// another owner since. A key the owner still holds is not gone.
+func TestGoneNamesTheKeysTheOwnerNoLongerHolds(t *testing.T) {
+	r, _ := newRecordingReconciler(t, newCountedMaps())
+	deltaStart(t, r, ownerA, declare(1, 2, 3))
+	if err := r.DeleteHeadendV4("10.0.0.2/32", ownerA); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.DeleteHeadendV4("10.0.0.3/32", ownerA); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.CreateHeadendV4("10.0.0.3/32", entry(9), ownerB); err != nil {
+		t.Fatal(err)
+	}
+	ids := []ID{{Prefix: "10.0.0.1/32"}, {Prefix: "10.0.0.2/32"}, {Prefix: "10.0.0.3/32"}}
+	gone, err := r.Gone(ownerA, AFv4, ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gone) != 2 || gone[ids[0]] || !gone[ids[1]] || !gone[ids[2]] {
+		t.Errorf("gone = %v, want 10.0.0.2/32 and 10.0.0.3/32", gone)
+	}
+}

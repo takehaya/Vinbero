@@ -118,12 +118,16 @@ func actionBehavior(a uint8) (string, bool) {
 	}
 }
 
-func reserveSavedServiceSIDs(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager, locatorMgr *locator.Manager, records *export.ServiceSIDRecords) {
+func reserveSavedServiceSIDs(cfg *config.Config, vrfBgpMgr *vrfbgp.Manager, locatorMgr *locator.Manager, records *export.ServiceSIDRecords, retained *export.RetainedSIDs) {
 	if records == nil {
 		return
 	}
 	savedLoc := func(vrf string) string { return records.SavedL3Locator(locatorMgr, vrf) }
-	records.ReserveTargets(locatorMgr, collectServiceSIDTargets(cfg, vrfBgpMgr, savedLoc))
+	targets := collectServiceSIDTargets(cfg, vrfBgpMgr, savedLoc)
+	if !cfg.Setting.GracefulRestart.Enabled {
+		retained.SweepInactive(targets, vrfBgpMgr)
+	}
+	records.ReserveTargets(locatorMgr, targets)
 }
 
 // collectServiceSIDTargets lists the service SIDs the boot enables, with the

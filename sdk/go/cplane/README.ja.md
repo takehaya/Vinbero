@@ -117,12 +117,15 @@ guest.Register(guest.Handlers{
 
 ## context 入力と置き換え
 
-context 入力の登録で健全な instance を置き換えるとき、古い転送の集合を保つのは、入力の権限、制限、opaque な設定の bytes が変わらない間だけです。
-設定を変えると、書き込みから観測だけの mode への変更も含めて、replay の前に古い集合を消します。
-observer は空の集合を送る必要も、書き込みの capability を得る必要もありません。
+context 入力の登録で健全な instance を置き換えるとき、新しい登録が許す出力は、新しい instance が宣言し終えるまで残ります。
+設定の bytes、入力の権限、制限が変わらなければ、native と WASM の間の置き換えでも、時間の上限なしに残ります。
+どれかを変えると、新しい instance が宣言しない出力は、5 秒か `stale_seconds` の長いほうまでに消えます。
+何も変えなくても、前の instance に渡されていない event があったときと、前の instance の最後の composition が適用されていなかったときは同じです。
+書き込みから観測だけの mode に変えるときも、observer は空の集合を送る必要も、書き込みの capability を得る必要もありません。
+再起動の後と同じく、replay の後に集合の全体を宣言してください。変わらない entry は転送を続けます。
 host は plugin の設定を解釈しません。
 設定を変えずに module の意味を変える場合は、この保証の対象外です。
-設定が同じなら、native と WASM の間の置き換えでも転送状態を保てます。
+詳細は [動いている plugin の再登録](../../../docs/design/ja/cplane-plugin.md#動いている-plugin-の再登録) を参照してください。
 
 context の登録は、input policy の `max_batch_events` で、すでに queue にある live の BGP 更新をまとめて受け取るよう選べます。
 callback は event の順序を保ち、各 event の元の sequence number で処理結果を報告しなければなりません。
@@ -351,7 +354,8 @@ view を保つときは、置き換わる値を decode や filter にかける�
 こうすれば、拒否された更新が古い入力を残すことはありません。
 key が無いときは、view の作り直しのような明示的な回復の policy が必要です。
 SDK はまだ MUP と EVPN の汎用の view を提供していません。
-withdraw は destination の key と NLRI を保ち、属性を省きます。
+withdraw は destination の key を保ち、属性を省きます。
+input policy が無ければ NLRI も保ちます。input policy があると host は `BGPPath.NLRI` 無しで送り ([context route API](../../cplane-route-api.ja.md) を参照)、`gobgppath.Decode` はその withdraw を `ErrMalformed` として拒否するので、`BGPKey()` で照合します。
 
 `guest.InputFeatures()` は対応状況の bitmap を返します。
 この入力を必須にする前に `cplane.FeatureBGPPath` を検査します。

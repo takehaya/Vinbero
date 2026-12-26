@@ -48,12 +48,12 @@ func TestEVPNEightRT3AndEightRT2InOneBD(t *testing.T) {
 		switch {
 		case bpf.FloodPeerRange.Contains(k.index):
 			flood++
-			if e.FloodExclude != 0 {
+			if e.Flags&bpf.HeadendFlagFloodExclude != 0 {
 				t.Errorf("flood slot %d holds a flood-excluded peer", k.index)
 			}
 		case bpf.UnicastPeerRange.Contains(k.index):
 			unicast++
-			if e.FloodExclude == 0 {
+			if e.Flags&bpf.HeadendFlagFloodExclude == 0 {
 				t.Errorf("unicast index %d holds a flood peer", k.index)
 			}
 			if !fh.bdPeerReverse[k] {
@@ -176,7 +176,7 @@ func TestSweepRemovesEarlierLayoutState(t *testing.T) {
 	a, fh := evpnApplier(t)
 	legacyES := uint16(9)
 	operator := uint16(2)
-	fh.bdPeers[bdPeerKey{100, legacyES}] = &bpf.HeadendEntry{FloodExclude: 1, GroupId: 77}
+	fh.bdPeers[bdPeerKey{100, legacyES}] = &bpf.HeadendEntry{Flags: bpf.HeadendFlagFloodExclude, GroupId: 77}
 	fh.bdPeers[bdPeerKey{100, operator}] = &bpf.HeadendEntry{}
 	fh.fdb[fdbKey{100, "aa:bb:cc:00:00:01"}] = &bpf.FdbEntry{IsRemote: 1, PeerIndex: legacyES, BdId: 100}
 	// Learned (dynamic, unowned) MACs: one towards an index no peer holds
@@ -216,10 +216,10 @@ func TestSweepRemovesEarlierLayoutState(t *testing.T) {
 // [32, 40), is swept as the ES range is.
 func TestSweepKeepsFloodSlotsOfEarlierESRange(t *testing.T) {
 	a, fh := evpnApplier(t)
-	fh.bdPeers[bdPeerKey{100, 8}] = &bpf.HeadendEntry{}                              // unowned flood peer
-	fh.bdPeers[bdPeerKey{100, 31}] = &bpf.HeadendEntry{}                             // unowned flood peer
-	fh.bdPeers[bdPeerKey{100, 20}] = &bpf.HeadendEntry{FloodExclude: 1, GroupId: 70} // earlier ES peer
-	fh.bdPeers[bdPeerKey{100, 35}] = &bpf.HeadendEntry{FloodExclude: 1}              // in today's ES range
+	fh.bdPeers[bdPeerKey{100, 8}] = &bpf.HeadendEntry{}                                                 // unowned flood peer
+	fh.bdPeers[bdPeerKey{100, 31}] = &bpf.HeadendEntry{}                                                // unowned flood peer
+	fh.bdPeers[bdPeerKey{100, 20}] = &bpf.HeadendEntry{Flags: bpf.HeadendFlagFloodExclude, GroupId: 70} // earlier ES peer
+	fh.bdPeers[bdPeerKey{100, 35}] = &bpf.HeadendEntry{Flags: bpf.HeadendFlagFloodExclude}              // in today's ES range
 	fh.fdb[fdbKey{100, "aa:bb:cc:00:00:01"}] = &bpf.FdbEntry{IsRemote: 1, PeerIndex: 8, BdId: 100, LastSeen: 1}
 	fh.fdb[fdbKey{100, "aa:bb:cc:00:00:02"}] = &bpf.FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 31, BdId: 100}
 	fh.fdb[fdbKey{100, "aa:bb:cc:00:00:03"}] = &bpf.FdbEntry{IsRemote: 1, IsStatic: 1, PeerIndex: 20, BdId: 100}

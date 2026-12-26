@@ -522,16 +522,52 @@ before publication and during a replay, it is applied at publication. Groups ref
 and groups refused by the reconciler (another owner's key, quota and so on) are kept and
 retried before the next event, while the other groups in the same declaration are applied.
 Groups that hand entries to each other (such as swapping two groups) are applied together.
+When the removal of a group a replay did not declare is refused together with such a group,
+the host shrinks the group to the entries the others name, and its other entries go. The
+removal stays due and is retried. The shrunk group keeps its sources and the point at which it
+was recorded, so it still goes as usual when a source is withdrawn. A declared group is never
+applied in part of what it declared: a group that hands an entry to a refused group stays as it
+was. After an apply that failed once it had begun to change the map, the host does not shrink:
+the shrinking apply would be a full one, removing what the failed apply wrote, which the retry
+would write again.
 When the groups of one apply are refused together and then applied apart, the host first
 brings the reconciler's record of the plugin up to date, with one full apply if the record
 had expired or been discarded, so that the reconciler checks each group's own entries and not
 the plugin's whole set; if that full apply fails, or the record expires while the groups are applied apart,
-the rest may still be applied in full. It does not do
-this after an apply that failed once it had begun to change the map, until the next apply that
-succeeds or until the plugin's entries are removed: a full apply of the groups it has applied
-would write back entries the failed apply had removed.
+the rest may still be applied in full.
+
+When an apply fails after it began to change the map, the host looks up, one by one in the map,
+the entries that apply was removing, and takes out of the groups' record those the owner no
+longer holds. Kept in the record, they would be written back by a full apply, and once another
+owner takes the key, every later apply would be refused. Only the entries being removed are
+looked up, so the cost does not depend on how many entries the owner has. If an owner lookup
+fails, the host retries the check for that address family before applying the record again.
+Entries it could not remove stay in the record and their removal is retried. Until the next apply that succeeds or
+until the plugin's entries are removed, the host does not do the full apply before applying
+groups apart: it would remove entries the failed apply wrote for a group it did not apply, and
+that group's own apply right after would write them again. When there is no group to apply in
+the meantime, or no apply wrote to the map, the host does a full apply of what the record
+holds, which removes entries no group's record has. It does not when the apply that failed
+after changing the map was the composition's and that composition is held for retry: that retry
+is a full apply when it succeeds, and writes the entries again when it fails. When this full
+apply fails, it is not tried again within 14 seconds; after that, the next retry of the
+pending groups tries it (before an event batch, after a GROUPS commit, when a replay is
+published, or on the worker's 15-second timer). Until then its failure is shown as the group
+failure. A successful full apply clears this failure, even if a composition triggered the
+apply. A cleanup failure does not keep a replay open. Cleanup removes the partial writes
+of a group whose source was withdrawn or which a replay omitted. It also runs when a new
+composition supersedes the failed one, even if the new composition fails validation.
+
 The total of not-yet-applied declarations is capped at the same entry count and byte count as
 one GROUPS transaction. Keys are up to 512 bytes, and a group has up to 1,024 sources.
+
+Groups applied apart go in the order of the entries each set adds to what the plugin holds,
+fewest first (an entry a set takes over from a restored group adds none): removals and groups
+that shrink free their entries before a group that grows is checked against the quota. A replay
+that replaces every group of a plugin at its quota then applies the new groups that fit,
+instead of having every addition refused while the old entries are still there and nothing left
+until the retry. If a refused set frees entries by shrinking old groups, the host retries
+earlier quota failures once in the same pass when more space is available.
 
 A commit of a declaration the host received returns success even if some groups could not be
 applied and were kept; the kept groups are named in the plugin's output status (output
@@ -551,6 +587,19 @@ stops replaying, logs an error once, and also shows in the output status that it
 replaying. Once the host receives the declarations of a replay done later for another reason
 (input loss, instance restart, registration), the stopped-replaying state ends. When the
 plugin aborts a transaction itself, there is no replay.
+
+If one group alone exceeds the transaction's entry or byte limit, the host skips that group
+before decoding its headends. The host still checks its sources at commit and ignores a
+group with an invalid source. The contexts and source handles saved for this check are
+bounded together by the transaction byte limit. For a group with valid sources or none,
+the host reports the key, count and limit in the
+output status and applies the other groups as usual. It drops any pending replacement for
+that key and keeps the group's last applied entries. The key still counts as declared for the
+replay. The host does not replay the input for this failure. A replacement that fits or a new
+replay clears the message. The host limits these diagnostics separately, both per transaction
+and per plugin. It allows one record per KiB of the transaction byte budget, with a minimum
+of one and a maximum of the transaction entry limit. The remaining groups must still fit
+together.
 
 A replay restates all of the plugin's state. During a replay, the plugin declares every group
 it wants to keep. It may declare as each route arrives or all at once at the end of the
@@ -595,10 +644,12 @@ statement, so at takeover the host brings the owner's headend in line with the r
 deletes entries that are in no group's record and resets entries whose value differs from the
 record to the recorded value. If, when deleting an entry, only the owner map delete fails, a
 key with no entry stays in the owner map as the owner's, so that is deleted too.
-If this cannot be done, the outputs are flushed instead of taken over.
+If this cannot be done, the host does not take the records over. It keeps the outputs until the
+new instance declares its own, as after a change of the registration ([registering a running
+plugin again](#registering-a-running-plugin-again)).
 On input loss, as with composition, the host deletes all of the owner's headend and discards
-the group records too. A flush that deletes the owner's outputs (unregistration, a narrowed
-scope) also discards the not-yet-applied declarations. When the flush succeeds, the
+the group records too. A flush that deletes the owner's outputs (such as an unregistration)
+also discards the not-yet-applied declarations. When the flush succeeds, the
 indications of the unstated and declaration-refused states are cleared too. When the flush
 fails, the indications stay.
 
@@ -739,8 +790,20 @@ local SIDs and EVPN entries that the previous run left
 ([daemon restart and restored groups](#daemon-restart-and-restored-groups)). Under `KEEP` and
 `REMOVE`, this deletion keeps the headend of groups that name sources. Even if the deletion
 fails, the groups that were to be deleted are removed from the record and are not written back
-by a later full apply. In addition to the worker's timer, the sweeper retries this deletion
-with an interval doubling from 1 second to 15 seconds.
+by a later full apply. A MUP uplink that cannot be deleted does not keep the EVPN FDB entries
+and BD peers forwarding, an FDB entry that cannot be deleted keeps only the BD peer it points
+at, and service entries that cannot be deleted do not keep the headends: the others are deleted
+all the same, and the deletion reports the failure. The other flushes (unregistration, a
+narrowed scope) do the same. A composition prunes the uplinks and the EVPN entries it no longer
+names separately, and when an uplink cannot be written it still writes its EVPN entries. A
+composition that names EVPN entries, though, writes them only after a prune that succeeded, and
+deleting a stale BD peer deletes the MACs that point at it, those the composition moves to
+another peer included. So when an uplink or an FDB entry it no longer names cannot be deleted,
+it deletes the FDB entries it no longer names and keeps its stale BD peers until the retry.
+When a stale BD peer cannot be deleted, it stops there: the stale peers deleted before it and
+the MACs that pointed at them or at the peer that failed stay deleted, and its new peers and
+moved MACs are not written until a prune succeeds. In addition to the worker's timer, the
+sweeper retries this deletion with an interval doubling from 1 second to 15 seconds.
 
 When an instance traps, the transaction is discarded. Under `KEEP` and `REMOVE`, outputs that
 name no sources are deleted, and groups that name sources are kept and declared again in the
@@ -754,18 +817,18 @@ restarts and retries the deletion before publication. When the restart count exc
 and the plugin stops, all outputs are deleted as a strict loss, and the failure that caused the
 stop is recorded as an input fault. Under `STRICT`, the first trap deletes all outputs.
 
-On a registration update, under any of `KEEP`, `REMOVE` and `STRICT`, the previous instance's
-outputs are taken over if, at the time of the takeover decision, there is no input loss, no
-pending delivery and no restored group. If input loss remains, or if the events the previous
-instance received or dropped, its traps, or deliveries it accepted but has not passed have not
-all been processed by the time of the decision, the takeover is considered incomplete and the
-new instance deletes all outputs. A drop, trap or unexecuted delivery that reaches the previous
-instance after the decision is treated as a strict input loss of the generation running at that
-time, and likewise deletes all outputs.
+On a registration update, under any of `KEEP`, `REMOVE` and `STRICT`, the new instance takes
+over the previous instance's outputs, or the host keeps them until the new instance has declared
+its own ([registering a running plugin again](#registering-a-running-plugin-again)). If, at the
+time of the decision, the previous instance has an input loss that is not repaired, a trap, or a
+deletion that is still pending, the new instance deletes all outputs instead.
+When the new instance took the outputs over with their groups, a drop, trap or unexecuted
+delivery that reaches the previous instance after the decision is treated as a strict input loss
+of the generation running at that time, and deletes all outputs.
 However, if, when the loss starts to be handled, a flush that deletes all of the owner's state
-(unregistration, registration with a different configuration and so on) has succeeded since the
-previous instance was replaced, no outputs of the previous instance remain, so this loss
-affects no generation.
+(such as an unregistration) has succeeded since the previous instance was replaced, or the
+outputs were only kept until the new declaration, what the replay of the new instance declares
+decides which outputs remain, so this loss affects no generation.
 A loss whose handling started before the flush can also affect the generation running after the
 flush.
 
@@ -845,7 +908,9 @@ restart, which needs `settings.pin_maps` there ([configuration.md](configuration
 
 T_stale also sets how long restored outputs wait for their plugin after a daemon restart:
 that hold is max(5 seconds, T_stale) under `KEEP` and `REMOVE` ([daemon restart and restored
-groups](#daemon-restart-and-restored-groups)). A longer T_stale therefore keeps the previous
+groups](#daemon-restart-and-restored-groups)). The outputs a registration keeps from the instance
+it replaces wait as long ([registering a running plugin
+again](#registering-a-running-plugin-again)). A longer T_stale therefore keeps the previous
 run's headend entries, local SIDs and EVPN entries in place longer before they go; the cost is
 that stale rows stay in the maps for that time. The check above counts from an update that was
 lost while the daemon was up. It does not count the time the daemon was down, nor the time from
@@ -860,6 +925,92 @@ for the next 30 seconds. When the deadline comes while groups cannot be written 
 during input loss or a replay, it keeps the deadline, checks every 30 seconds, and applies at the
 first chance once writing is possible. This apply does not stop even if the replay declares no
 groups.
+
+### Registering a running plugin again
+
+When you register a running plugin with an input policy again under the same name, the host
+can keep its outputs in place during replay. Which outputs it keeps depends on what changed.
+
+- If the configuration (byte for byte), input policy, families, behaviors, capabilities, scope
+  and limits are the same and the previous instance has applied its declarations and kept up
+  with its input, the new instance inherits the groups and their sources. This starts no timer.
+- Otherwise, the host keeps the outputs that the new registration allows, and the new instance's
+  declarations decide which of them remain. This covers a change of the configuration, the scope,
+  a capability, a behavior or a limit. Without a change it covers a previous instance that was not
+  passed an event the host had received for it, whose last composition was not applied, whose
+  headends the host could not bring in line with the records of the groups, or that still held
+  outputs waiting to be declared.
+
+In the second case, the host deletes the outputs that the new registration does not allow at the
+registration: those of a kind whose capability was removed, those outside the new scope, and
+advertisements that carry an endpoint behavior it does not claim. Advertisements are withdrawn
+first and local SIDs are deleted last. Every other output stays until a declaration of the new
+instance is applied that leaves it out:
+
+| Output kept | Deleted by the first of these that does not declare it |
+|---|---|
+| Headend of a group with a key | The statement that the declaration of all groups is complete (`groups_complete`) |
+| Headend, MUP uplink and EVPN entry of a composition | A composition |
+| Advertisement | A set of advertisements, or a composition |
+| Local SID | A set of local SIDs |
+
+- What the new instance does not declare is deleted at a limit after the registration that first
+  kept it: 5 seconds, or T_stale when `stale_seconds` sets it longer, the same hold restored
+  outputs have after a restart. Registering again before the limit does not extend it. An
+  instance that declares nothing, for example one whose new configuration only observes, therefore
+  leaves the outputs of the previous one in place until the limit. So does one that declares
+  its outputs in another way, such as a composition instead of groups with keys. To delete the
+  outputs at once, unregister the plugin and then register it.
+- Each output has its own deadline. A group takes over a headend only when the host applies
+  the whole group. A partial write can revert to the last complete value before the retry.
+  At the deadline the host removes a held headend, MUP uplink, EVPN peer or MAC unless the
+  latest pending declaration specifies the same value, in which case it checks again one
+  second later. The host compares headends with the group record and service entries with
+  the maps. A declaration whose values cannot be resolved protects no entry. Nor does a group
+  that alone exceeds `max_headend_entries`, because the host could never apply it.
+- The host retries a failed withdrawal even if a replay replaces the pending declaration.
+  A route omitted from the set cannot return on a binding edit.
+- A local SID allocation can stay in use while the host retries a change to its settings or
+  another SID in the set. If the update keeps failing, the old settings can remain indefinitely.
+  Before releasing a SID, the host withdraws its advertisements and removes any kept headend
+  with a segment matching its dispatch prefix. If either step fails, the SID waits for the retry.
+- If a headend map fills up, the host first retries the declaration without this owner's
+  unclaimed kept headends in that address family. If the other map also fills up or the owner
+  exceeds `max_headend_entries`, the host retries without those headends in both families.
+  While a composition of the same plugin awaits a retry, including a rebuild after a binding
+  edit, the host keeps the headends when applying `GROUPS` would require freeing space.
+  The host accepts the `GROUPS` commit, keeps the failed groups pending and reports the
+  failure in the plugin's output status.
+- An output declared with the same content stays in the map. If the host writes it again, as a full
+  apply does ([incremental headend apply](#incremental-headend-apply)), it writes the same value.
+  An advertisement declared with the same SID and attributes in a set of advertisements is not sent
+  again, so the peers see nothing.
+- A composition also leaves unchanged advertisements on the wire. Once the host accepts the new
+  instance's route set, even with status 4, the registration deadline no longer applies to its
+  routes. The host retries failed updates and withdrawals one key at a time. A failed update
+  leaves the old value in use until the replacement succeeds.
+- During a timed takeover the host can retry unfinished forwarding and the previous instance's
+  last refused ADVERTISE or COMPOSITION set. These retries cannot extend the original deadline.
+  If the successor declares nothing, even the outputs installed by those retries expire.
+- A lower quota, such as `max_headend_entries`, does not delete the outputs above it at the
+  registration. It applies to what the new instance declares.
+- An input loss before the new instance has declared its outputs follows `on_input_loss`. Under
+  `KEEP`, the advertisements are withdrawn, and the other outputs still wait for the declaration or
+  the limit. Under `REMOVE` and `STRICT`, they are deleted at once.
+- The host keeps nothing if the previous instance had an input fault, an input loss that was not
+  repaired, a trap whose replay had not finished, or a deletion that was still pending, or if it
+  had stopped. It then deletes all of the owner's outputs at the registration, and the replay of
+  the new instance writes them again.
+- If the new instance stops before it has taken over, the host also keeps nothing: it deletes all of
+  the owner's outputs before the registration returns its error, and retries a deletion that fails.
+
+The headend prefixes of two plugins may overlap, but one entry has one owner. A destination can
+move from one plugin to another by registering the first one again with a configuration that no
+longer selects it: the entry goes when the first plugin's new declaration is complete, and its
+other entries stay. The host does not notify the second plugin that the entry is free. If its
+declaration had been refused because the first plugin held the entry, the host tries the
+declaration again before the next event of the second plugin, and otherwise every 15 seconds. The
+destination has no entry in between.
 
 ### Daemon restart and restored groups
 
@@ -913,11 +1064,12 @@ states all of the plugin's EVPN entries each time.
   composition declares but could not write yet is one of them, and the retry of the
   composition writes that MAC. A kept peer goes together with the owner's FDB entries that
   still point at it. Whatever happens to the replay, they are deleted once the hold after
-  settlement is over. A deletion that fails is tried again every second.
+  settlement is over. A deletion that fails is tried again every second; a kept FDB entry that
+  cannot be deleted keeps only the peer it points at.
 - Until they are deleted, the kept entries are held beside the declared ones, so for that
   time the owner can hold more forwarding entries than `quotas.max_headend_entries` allows.
-- A flush of the owner (unregistration, registering again while running) deletes the kept
-  entries with the rest. Whether an input cleanup keeps them depends on `on_input_loss`, as
+- A flush of the owner (such as an unregistration) deletes the kept entries with the rest.
+  Registering the plugin again while it runs keeps them under the same limits. Whether an input cleanup keeps them depends on `on_input_loss`, as
   described next.
 
 When the daemon restarts, the peers send their routes again all at once, and that is when a
@@ -944,9 +1096,8 @@ or an instance traps while they exist depends on `on_input_loss`.
   goes on draining, whichever run began the drain. When a declaration of this run moved a local
   SID to another address, the SID at the new address is an output of this run.
 - An output of the previous run that a declaration of this run deleted is an output of this run
-  when it is declared again. When everything the previous run left had been taken over and the
-  plugin is registered again while running, the new registration counts all of it as outputs of
-  this run.
+  when it is declared again. Registering the plugin again while it runs does not change which
+  outputs the previous run left.
 - `KEEP` protects these outputs only for a time. The headend and EVPN entries are protected until
   the first complete declaration of a replay started after synchronization is settled has been
   applied, or until the hold after settlement is over, whichever comes first. Local SIDs are
@@ -964,12 +1115,10 @@ There are three limits an operator sees.
 - When `on_input_loss` is `REMOVE` or `STRICT`, a queue overflow while outputs of the previous
   run exist deletes those outputs, and they do not come back until the replay declares them
   again. Only `KEEP` protects them from the burst of routes after a restart.
-- Only registrations where no plugin of the same name is running take over. Registering
-  again, while it is running, a plugin that has restored groups or local SIDs not yet taken
-  over deletes the restored groups and the owner's other outputs and rebuilds them from the new
-  registration's replay. Its local SIDs within the new scope are kept as for any replacement of
-  a plugin with an input policy, and go if the replay does not declare them within the hold
-  (5 seconds, or T_stale when longer).
+- Only registrations where no plugin of the same name is running restore outputs. When a plugin
+  that has restored groups or local SIDs not yet taken over is registered again while it runs,
+  they stay restored under the new instance, with the limits above. The new registration deletes
+  what it does not allow.
 
 ## ABI
 
@@ -977,6 +1126,11 @@ What crosses the boundary is byte buffers in linear memory, with protobuf carryi
 structure (`proto/vinbero/v1/cplane_plugin.proto`). Buffers are owned by the guest; the
 host has the guest's alloc reserve space before it writes. After a call returns, the host
 holds no reference to guest memory, because linear memory can move when it grows.
+The host calls the guest's `free` for the input buffer it wrote, after the call returns,
+and for the status buffer `handle_events` returned, after it has copied it. The guest must
+not free either: a second `free` of one region makes an allocator with a free list hand
+out the same address twice. After a call that failed (a trap, an exit, a timeout or a cancelled caller), the
+host calls nothing in the guest again, `free` included, and the instance is failed.
 
 What the guest exports:
 
@@ -1003,8 +1157,10 @@ What the host provides. All are imported from the `vinbero` module.
 | `apply_commit(gen) -> i32` | Applies the difference |
 | `apply_abort(gen)` | Discards the transaction |
 
-`apply_commit` returns 0 when it applied the declaration, and 1 to 3 when it did not (2 for
-a refusal because another owner holds a key or a quota is spent). It returns 4 when it accepted an
+`apply_commit` returns 0 on success, including when the host stages a declaration for publication.
+A GROUPS commit also returns 0 when the host accepts it with individual groups pending or skips
+an oversized group. Check the output status for those failures. A rejected commit returns 1 to 3
+(2 for an ownership or quota conflict). It returns 4 when it accepted an
 ADVERTISE or COMPOSITION declaration and the host still has to retry forwarding, advertise a
 route or finish a withdrawal
 ([How the host accepts an ADVERTISE declaration](#how-the-host-accepts-an-advertise-declaration)).
@@ -1156,6 +1312,11 @@ attempts and doubles the delay up to a minute. While any route waits, the plugin
 counts once in the stats' `pending_declarations`, whatever the number of routes. A withdrawal or
 advertisement that fails for one route does not stop the reconcile of the rest.
 
+When two VRFs share a wire key, only one route is selected. The host counts the other routes
+and those excluded by a lowered VRF prefix cap in `suppressed_routes` (the `SUPPRESSED` column
+of `vinbero plugin cplane stats`). They remain declared. They do not cause status 4, count as
+pending or delay restoration. A binding change can make them eligible again.
+
 ### What scope constrains and what is free within a grant
 
 Scope constrains which traffic a plugin can handle; it does not constrain where routes lead
@@ -1184,17 +1345,9 @@ the aux discriminator (see the data plane boundary section below).
 The binding's `MaxPrefixes` also applies to a plugin's advertisements, so that granting a VRF
 does not mean granting an unlimited VRF.
 
-Operators edit bindings while plugins are running, so derived values are re-derived when the
-binding changes. Unbind works the same way: routes for a VRF whose binding is gone are taken off
-the wire. The RD, RT and limit are fixed when a declaration is applied, so without this, changing
-an export RT would leave paths carrying the old RT on the wire until the plugin declares again.
-An event-driven plugin may not declare again for a long time. The declaration path refuses an
-out-of-range set as a whole, but this re-derivation withdraws what exceeds the limit. Refusing
-when the operator lowers the limit would leave all the routes in place, the opposite of what was
-asked.
-
-The re-derivation starts from the plugin's last applied ADVERTISE declaration, not from the
-routes still on the wire. Routes an unbind took off the wire come back when the VRF is bound
+A binding edit re-derives the affected VRF's routes from the last accepted ADVERTISE or
+COMPOSITION declaration. When the operator lowers the limit, the host withdraws the excess
+routes. Routes an unbind took off the wire come back when the VRF is bound
 again. When two VRFs that share an RD declare the same prefix, one route is advertised under the
 key. The route already on the wire keeps the key. If neither is on the wire, the VRF whose name
 sorts first wins. When another plugin holds the new key after an RD change or BGP refuses the
@@ -1207,20 +1360,26 @@ released its local SID is not put back, even though the declaration still names 
 withdrawal fails, the declaration keeps the route, because the SID stays too. A declaration
 some of whose routes could not be advertised is still accepted, and is the starting point of
 the re-derivation. When a plugin without an input policy is registered again,
-or one with an input policy is registered again with the same input authority and configuration so
-that it keeps its state, the new instance takes over the previous instance's ADVERTISE declaration,
+or one with an input policy is registered again and the host does not delete its state
+([registering a running plugin again](#registering-a-running-plugin-again)), the owner keeps the accepted declaration,
 so a route an unbind took off the wire before the re-registration comes back when the VRF is bound
 again. Routes the new instance may not advertise (it lacks the capability, the route is outside its
-scope, or it does not hold the SID or claim the endpoint behavior) are withdrawn at the
-re-registration and left out of what it takes over, so a later re-registration that allows them
-again does not put them back until the plugin declares them. A route kept off the wire only by a
-missing binding is taken over. A withdrawal of every route of the plugin that failed is owed by the plugin rather than the instance. When a plugin without an
+scope, it gave up the SID or it lacks the endpoint behavior claim) are withdrawn and removed
+from the declaration. Widening the scope later does not restore them. The owner retains a route
+waiting only for a binding, a missing locator or a SID it has yet to acquire. A withdrawal of every route of the plugin that failed is owed by the plugin rather than the instance. When a plugin without an
 input policy is registered again, it is done before the new instance re-derives the routes it takes
 over, so those routes do not move to a new RD; if it fails, the re-registration fails as it does
 when other state outside the new grants cannot be removed, and the next registration does it
 first again. An instance with an input policy that keeps its state retries it. A failed
 re-derivation of ADVERTISE routes is not such a withdrawal: the new instance re-derives those
 routes with the binding's current values.
+
+The host orders commits for each owner across registrations. A new instance can prepare
+declarations while its predecessor still runs. The host numbers those declarations together,
+in commit order, when it publishes them. A live commit after publication therefore takes
+precedence over the staged work. Binding edits during handoff wait for the new holder.
+When the plugin keeps its input state, the holder also retries unfinished forwarding.
+Clearing the owner invalidates older work, including a retry already taken from the queue.
 
 The latest accepted ADVERTISE or COMPOSITION declaration decides the routes. Before accepting a
 composition the host checks the grants, duplicate keys, headend ownership and leases, MUP gates
@@ -1239,10 +1398,8 @@ inherited from a previous instance. An unbind withdraws the affected routes and 
 brings them back. Input loss clears the declaration and cancels pending forwarding. A SID drain
 withdraws the routes that use the expired SID.
 
-A plugin registered again while a binding change is being applied to
-each plugin also gets the change. To reach such plugins, the host goes over the plugin list up to
-four times, so a plugin replaced again each time before the change reaches it gets the change only
-with the next binding change.
+The manager records binding edits with the owner. After a handoff the new holder processes
+any edits still outstanding.
 
 ### Headend VRFs and prefixes
 
@@ -1319,9 +1476,13 @@ so the quota does not refuse this prune.
 
 When a capability is removed, the host removes that kind of state even if the scope does not
 change, because a plugin that lost the permission cannot even declare an empty set.
-Before removing a local SID, the advertisements that refer to it are withdrawn.
-If the withdraw fails, the SID and its allocation are kept, ready for a retry of the removal.
-If the removal fails, the re-registration is not treated as a success, and an error is returned.
+Before releasing a local SID the host withdraws its advertisements and removes any kept
+headends that target it. If either removal fails, the SID and its allocation stay in place.
+
+When replacing a running plugin with an input policy, the host retries a failed headend prune
+once after reading the maps again. If it still cannot keep the permitted outputs safely, it
+removes all the owner's outputs. Registration can then succeed, but even permitted entries
+are absent until replay restores them.
 
 The headend is enumerated from the BPF map's owner records, local SIDs from the live set.
 When the store is enabled, the SID inventory is restored into the live set before the guest, so
@@ -1338,7 +1499,7 @@ This mechanism is unreleased, so no migration is provided, and an upgrade assume
 clean plugin store. Behavior claims are reserved regardless of version, so routes with that
 codepoint are withheld and not passed to the built-in applier.
 
-If the prune fails, the registration fails too. Returning success would claim that an
+If removal fails even after any fallback, registration fails too. Returning success would claim that an
 authorization boundary is in effect when it is not. In that case the store, claims and registry
 are brought to one outcome so they do not disagree. The new registration is persisted, so the
 restore on restart retries the prune and does not go back to the wider scope. Behavior claims stay
@@ -1385,12 +1546,11 @@ named it for 30 seconds and the change hook has run without it, or after 10 minu
 routes still naming it are withdrawn first. A re-declaration that changes the locator or the
 argument length is handed over the same way. No entry changes VRF under a live address, so a
 packet for the old VRF that arrives while a peer has not yet processed the withdraw of the old
-VRF's route is still decapped into the old VRF. With the store enabled, a replacement of a plugin
-with an input policy keeps its in-scope local SIDs too, so the handover works with an input policy
-as well, but the replacement withdraws the plugin's routes first, and a SID the replacement does
-not declare again within the hold (5 seconds, or T_stale when longer) is removed. Only an input
-fault, a pending input cleanup, input the replaced instance left unprocessed or a flush still
-pending from an earlier failure makes the replacement flush the SIDs as with the store disabled.
+VRF's route is still decapped into the old VRF. Registering a running plugin with an input policy
+again keeps its in-scope local SIDs and the routes naming them too, so this is a handover there as
+well. A SID the new instance does not declare within the hold (5 seconds, or T_stale when longer) is
+removed, and so is every SID at the registration when the host keeps nothing of the replaced instance
+([registering a running plugin again](#registering-a-running-plugin-again)).
 A draining SID whose locator, slot or VRF the scope no longer grants is removed at once,
 so to move a SID, add the new VRF or locator to the scope first and remove the old one once the
 drain has ended, at most 10 minutes after the change. A scope that grants two VRFs or locators no
@@ -1403,7 +1563,9 @@ address, so a packet for the old VRF arriving while the peer has not yet process
 of the old VRF's route would be decapped into the new VRF. To move to another VRF, declare a SID
 under a new name (it gets a new address), and remove the old name once the routes have moved. A
 refused declaration is turned down before any withdraw of the plugin's routes, so the routes the
-plugin advertises stay as they are too.
+plugin advertises stay as they are too. A SID that the host kept when a plugin with an input policy
+was registered again is not refused: when the new instance first declares it with another decap
+VRF, the host withdraws the routes naming it, deletes it and allocates another address.
 
 The handover and this refusal cover only a SID held under the same name. Removing a SID (narrowed
 scope, unregister, dropping the name from the declaration) returns its address to the locator.
@@ -1412,11 +1574,9 @@ address right away. However, when allocation wraps around the auto range, and af
 restart (the position starts from the beginning of the range), a removed address can become a
 SID of another VRF, and packets from a peer that has not yet processed the withdraw can be
 decapped there. This is a known constraint. With the store enabled, moving a SID by a handover
-avoids it. With the store disabled, a plugin without an input policy that can give the SID
-another name can avoid it: add the new VRF to the scope, declare under a new name, and once the
-routes have moved, remove the old name and the old VRF. With the store disabled, a scope change
-deletes all of the state of a plugin with an input policy once, so such a plugin cannot follow
-this order. The example plugin (`cplane-custom-behavior`) cannot either, because its SID name is
+avoids it. With the store disabled, a plugin that can give the SID another name can avoid it: add
+the new VRF to the scope, declare under a new name, and once the routes have moved, remove the old
+name and the old VRF. The example plugin (`cplane-custom-behavior`) cannot, because its SID name is
 fixed to the single name `self`.
 
 Grant writes and VRF deletion share one leaf lock. A plugin's local SID install holds this lock
@@ -1554,6 +1714,13 @@ plugin that misreads its grants only gets its declarations refused; what it can 
 grow.
 Detecting in `configure` that a configuration value disagrees with the grants, and failing, is
 the plugin's choice; doing so lets the operator notice the mistake at registration time.
+When a WASM guest's `configure` returns nonzero, the registration is refused with
+`INVALID_ARGUMENT`, and the error carries the last warning or error line the guest logged
+during `configure` (the Go SDK logs the error `Configure` returned), as valid UTF-8 of at most 512 bytes, whether
+or not the log's rate limit let it through, with control and format characters and line
+and paragraph separators turned into spaces. A
+`configure` that traps or runs out of time is `INTERNAL`, and its error carries the same line.
+A native controller's error is carried as it is.
 
 A guest that does not import `grants` runs independently of this function. A guest that does not
 call the Go SDK's `guest.Grants()` does not include the import at all. A guest that imports it is
@@ -1655,12 +1822,13 @@ So taking and releasing claims is matched against the flow of routes.
   the built-in applier at the release itself, without waiting for a path to change. This holds
   for unregister, for forget, and for an upgrade that drops a behavior (once the registration
   has taken over). The claim goes before that hand-over: an upgrade drops it when it
-  subscribes, unregister just before. A path carrying the released codepoint that changes in
-  between is delivered then, like any path re-evaluated after the release, and the release
-  leaves it delivered.
-  Because the flush comes first, the owner collision the claim was preventing (the plugin's
+  subscribes, unregister just before. A path carrying the released codepoint that is
+  re-evaluated in between, because it or another path of its prefix changed, is delivered then,
+  like any path re-evaluated after the release, and the release leaves it delivered.
+  On unregister, because the flush comes first, the owner collision the claim was preventing (the plugin's
   writes and the built-in install fighting over the same prefix, while an entry with the
-  wrong meaning keeps carrying traffic) does not happen. But all the flush guarantees is that
+  wrong meaning keeps carrying traffic) does not happen. An upgrade does not flush the owner's
+  state first. But all the flush guarantees is that
   there is no collision. The built-in applier applies its own ECMP / steering / encap rules,
   and the mode, segment list or source the plugin may have declared in its headend are not
   reproduced. The operating condition remains that entries installed by churn after unregister
@@ -1999,8 +2167,11 @@ Refresh, for example from another plugin's `unregister`.
 
 - Re-registration under the same name is an in-place upgrade.
   The new instance starts with the same owner tag and converges its declarations onto the existing state it can keep.
-  Narrowing permissions removes the state that falls outside them; for context registrations, whether state is kept depends on input permissions, limits, configuration and the health of the old instance.
-  The details follow the conditions for taking over context input described below; the same name alone guarantees neither that forwarding state is kept nor that the switch is lossless.
+  Narrowing permissions removes the state that falls outside them. With an input policy,
+  an unchanged registration that inherits the groups and their sources starts no timer.
+  Otherwise, eligible outputs stay until the new declarations take effect, for up to 5 seconds
+  or T_stale if longer. An unrecovered input failure forces removal before replay.
+  [Registering a running plugin again](#registering-a-running-plugin-again) gives the conditions and what goes when.
 - Re-registering a WASM plugin of the same name with a byte-identical module and the same input policy, families, behaviors, capabilities, scope and limits reuses the compilation result.
   A configuration-only change also reuses it, but the guest instance, memory and host ops are rebuilt every time, and the admission, ABI and configure checks run.
   The cache is shared only between generations that use the current module; a different module, a switch to native, or unregister does not keep past modules.
@@ -2076,11 +2247,9 @@ Refresh, for example from another plugin's `unregister`.
   same: declarations during the swap are held, and if instantiate fails they are not applied.
   Without this, the empty declaration of an instance that failed to start would remain, having
   pruned the previous instance's state.
-- Declarations are numbered in commit order, and once a newer declaration of the same kind is
-  committed, the older one is not applied. That holds when the newer one fails to apply too: an
-  older declaration waiting for a retry is discarded. A declaration declares the set itself, so this
-  keeps a retry or a staged drain from overwriting a newer set with an older one. The plugin is told
-  that the newer declaration failed, and declares again.
+- For complete sets, a newer commit of the same kind discards the older set held for retry,
+  even when the newer commit fails. GROUPS replaces pending declarations by group key.
+  Other keys stay pending until applied or removed.
 - Publication happens at a host-side barrier after the worker has processed end of replay and the
   held live events. A successful EOR alone does not publish.
   For sources that support snapshots, the manager uses its own snapshot regardless of whether there
@@ -2094,11 +2263,9 @@ Refresh, for example from another plugin's `unregister`.
   declaration applied describes the whole network, not whatever events happened to be in the queue.
   For a plugin that declares a desired set, this difference is the difference between converging and
   pruning everything it holds.
-- However many times the same kind is committed before publication, only the latest set is kept.
-  In addition to the limits on open transactions and on each set's entry count and byte count, the
-  number of staged sets kept is limited to the number of kinds. When the instance changes, earlier
-  pending declarations are discarded too, and the old instance's declarations are never retried
-  before the replay.
+- Before publication the host stages at most one complete set of each kind. GROUPS keeps
+  the latest replacement for each key. The limits on open transactions, entries and bytes
+  still apply. A timed takeover can also carry a refused set through replay until its deadline.
 - Changes and deletions of a local SID happen after the withdraw of the advertisements that refer to
   it succeeds. Ordinary commits, publication, retries and narrowing of authorization use the same
   processing. If the withdraw fails, the SID is kept. Whether to advertise after the change is
@@ -2177,14 +2344,13 @@ it succeeds; what remains after partial failures is summarized after the table.
 | register (new) | Taken. Rolled back on a failure before instantiate | Persisted once complete | Added | Built according to declarations |
 | restore succeeds | Stays as reserved at startup | Kept | Added | Local SIDs are reserved from the inventory, and re-declaration takes over the entry at the same address or rebuilds it. Advertisements are also rebuilt from declarations |
 | restore fails | Kept (withholding continues) | Kept | A failure before publish is not added and is recorded as unrestored. A persist failure after publish stays running and is also listed as unrestored (below) | A failure before the prune touches nothing. A failure after the prune started shrinks by what could be deleted. Slot and locator reservations remain from the manifest's scope and the SID inventory |
-| upgrade (re-registration under the same name) | Replaced by the new set. Removed codepoints are returned before the old state is reconciled | Updated | Instance swapped (same owner tag) | Healthy input API state is kept only with the same input permissions and limits and a byte-identical configuration, and the new module's declarations absorb the difference. A configuration change removes the old state before the replay |
+| upgrade (re-registration under the same name) | Replaced by the new set. Removed codepoints are returned before the old state is reconciled | Updated | Instance swapped (same owner tag) | With an input policy, state the new registration allows is kept if the old instance followed its input without a fault, and the new instance's declarations absorb the difference. After a change, what they leave out goes within 5 seconds, or T_stale when longer |
 | unregister | Released after a successful flush | Deleted after a successful flush. A deletion failure is an error and can be retried | Removed. On a flush or store deletion failure, left as dead or unrestored | The owner's state is deleted and advertisements withdrawn even if the guest does not start |
 | forget (not running, with no local SID or forwarding state inventory) | Released after the store deletion | Deleted | Removed from unrestored | Untouched. Slot and locator reservations are returned |
 
-In a same-name replacement that uses the input API, a change to the opaque configuration bytes is also a condition for not keeping the old forwarding set.
-The host does not interpret plugin-specific settings such as `observe_only`.
-This way, a configuration change from writing to observe-only removes the old state without asking the observer for an empty desired set or write permissions.
-A replacement between healthy native and WASM instances that use the same configuration, input permissions and limits is eligible for keeping state.
+In a same-name replacement that uses the input API, the host compares the configuration as bytes and does not interpret plugin-specific settings such as `observe_only`.
+After a change of those bytes it keeps the old outputs for at most 5 seconds, or T_stale when longer, so a change from writing to observe-only removes them without asking the observer for an empty desired set or write permissions.
+With the same bytes, input permissions and limits, the new instance takes over the outputs without that limit, also between native and WASM.
 There is no guarantee of detecting a transition to observe-only when a module change alone changes the meaning of the same configuration.
 
 Partial failures each leave the following.

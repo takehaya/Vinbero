@@ -11,6 +11,14 @@ Bridge Domain（BD）の BUM（broadcast、未知 unicast、multicast）フレ�
 
 tc モードは、BUM フレームのリモートへのコピーを vinberod が作る copy device (`vinbero-bum`) の ingress に clone し、そこで encap して uplink へ送ります。copy device には XDP の program が無いので、コピーが XDP の program をもう一度通ることはありません。tc はコピーの要求を、copy device の上か、要求が名指す送信元の AC (copy device が無いときのコピーの行き先) の上でだけ `skb->cb` から読み、コピーを送る前に消します。そのため、veth で直接つないだ 2 つの node は、generic XDP でも、相手のコピーを要求として受け取りません。仕組みと、copy device を作れないときの動作は [fdb_vrf.md](fdb_vrf.md#bum転送) を参照してください。
 
+tc が BUM フレームを 1 つずつ encap できるように、native XDP は CPU ごとに連続するフレームの metadata を変えて、GRO がまとめないようにします。
+それでも GSO の packet が tc に届くと、uplink で分割した後も各 packet の IPv6 Payload Length に分割前の長さが残ることがあります。
+そこで tc はリモート向けのコピーだけを破棄し、`BUM_TC_COPY_DROP` に数えます。
+ローカルへの転送は続きます。
+
+generic XDP では、kernel が XDP の実行前にまとめた TCP フレームを flood するとき、veth の uplink で分割せずに送れる場合でも、tc はリモート向けのコピーをすべて破棄します。
+この破棄を避けるには、native XDP を使うか、AC のポートとその対向の両方で GRO と TSO を無効にしてください。
+
 ## flood slot と BD の node 数
 
 BD のリモート PE は `bd_peer_map` の `{bd_id, index}` に入ります。index の範囲で役割が決まります。
@@ -46,12 +54,13 @@ xdp モードで 1 つの BD に入れられる数（ローカル AC のデバ�
 
 受信側（End.DT2 / End.DT2M の decap 後）: FDB miss のとき、bridge への redirect の代わりに `bum_local_map[bd_id]`（ローカル AC のみ）へ broadcast します。そのエントリーにも egress program が付いていて、これらのコピーをそのまま送ります。native XDP ではコピーに BUM の metadata が無く、generic XDP では ingress program がその flood について decap 後のものだと示す plan (`decap`) を書くからです。DF と RX split horizon の判定はその前に行われ、変わりません。segment に属さない port と segment の port が混ざる BD や、複数の segment の port を持つ BD で一部の port を外す flood は、tc モードと同じく tc へ渡し、tc が残りの port へ送ります ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon))。
 
-devmap は control plane が `headend_l2_map`、`bd_peer_map`、BD のモードから組み立て直します（HeadendL2 / BdPeer の作成・削除のたび、起動時、経路の変化時）。新しい内側の map を作ってから、外側の map のエントリーを差し替えます。内側の map の大きさは、入れるエントリー数（ローカル AC のデバイスと slot の数）を 2 のべき乗に切り上げた値（最小 4）です。broadcast は DEVMAP_HASH のバケットをすべてたどるので、小さい BD は小さい devmap で済みます。
+devmap は control plane が `headend_l2_map`、`bd_peer_map`、BD のモードから組み立て直します（HeadendL2 の作成・削除のたび、flood slot の BdPeer の作成・更新・削除のたび、起動時、経路の変化時）。Ethernet Segment と unicast の範囲の peer（RT2 や segment の peer）には flood しないので、それを書いても devmap は組み立て直しません。新しい内側の map を作ってから、外側の map のエントリーを差し替えます。内側の map の大きさは、入れるエントリー数（ローカル AC のデバイスと slot の数）を 2 のべき乗に切り上げた値（最小 4）です。broadcast は DEVMAP_HASH のバケットをすべてたどるので、小さい BD は小さい devmap で済みます。
 
 組み立てるたびに番号を振り、slot の key にその番号を入れます。差し替えの前に、その組み立てで devmap に入れた slot の集合と番号を `bum_slots_map[bd_id]` に書きます。組み立て直しの最中に読んだフレームは、番号と集合を別々の組み立てから読むことがあります。その場合も送り先を誤ることはありません。devmap にない番号なら key が見つからず tc モードの経路へ回り、集合が小さければ、入っていない slot のコピーは plan に項目がなく、egress program が破棄します（次節の手順 3）。ingress program は、この集合の slot だけを、その番号の key で devmap から引きます。1 つでも見つからなければ、引いた devmap は別の組み立てのもの（差し替えの最中や、デバイスの登録解除で kernel が消したエントリーがある場合）なので、そのフレームは tc モードの経路へ回します（`BUM_XDP_FALLBACK`）。plan の項目がない slot のコピーを broadcast しないためです。集合が空の BD は、slot のエントリーを持たない `bum_local_map[bd_id]` で broadcast します。devmap がない BD（作成前や、ローカル AC がない BD）は TC モードの経路にフォールバックし、`BUM_XDP_FALLBACK` を数えます。デバイスが消えている AC や slot は、警告を出して devmap から外し、残りで組み立てます。存在するデバイスを加えられないときは、組み立てを失敗にします（後述の失敗の扱い）。
 
-xdp モードで正しく扱えない BD には、control plane は devmap を作りません。次の 4 つです。
+xdp モードで正しく扱えない BD には、control plane は devmap を作りません。次の 5 つです。
 
+- IRB の gateway を持つ BD (`vinbero vrf irb-attach`)。ホストは anycast gateway を bridge 越しの ARP/ND で解決しますが、xdp モードは BUM を bridge に届けません。
 - AC の VLAN ID が揃っていない BD。xdp モードはフレームを VLAN tag ごとそのまま送ります（後述）。
 - AC のデバイスと slot の合計が 256 を超える BD。
 - flood slot の peer の uplink が 9 個以上ある BD。plan は uplink を 8 個まで持ちます（次節）。
@@ -76,7 +85,7 @@ plan の中身は次のとおりです。
 - uplink ごと（最大 8 個）の項目: uplink の ifindex、送る slot の集合（32 ビット。ビット i が slot i、小さい順に割り当てる）、個数 `n`、割り当て済みの数 `next_idx`、そのデバイスがこの BD のローカル AC でもあるか（`local`。送信元 AC 自身なら 0）。項目は、devmap に slot のエントリーがある uplink すべてに作ります（送る slot が 0 個でも）
 - ingress 時点の `ctx->data`（共有バッファの検出用、後述）
 
-送る slot は ingress で決めます。対象は、`bum_slots_map` の集合にあって devmap にエントリーがあり（uplink にはそのエントリーの ifindex を使う）、`bd_peer_map` に peer があり、`flood_exclude` でなく、送信元 AC と同じ Ethernet Segment にない（RFC 9252 の split horizon）slot です。判定の規則は TC モードの `tc_dispatch_bum_clones` と同じで、split horizon で除いた slot は `SPLIT_HORIZON_TX` に数えます。encap のヘッダーは plan に入れず、egress program が `bd_peer_map` から引きます。ヘッダーまで入れると、CPU 数 × 1024 × 32 slot 分の容量が要るためです。
+送る slot は ingress で決めます。対象は、`bum_slots_map` の集合にあって devmap にエントリーがあり（uplink にはそのエントリーの ifindex を使う）、`bd_peer_map` に peer があり、`HEADEND_FLAG_FLOOD_EXCLUDE` がなく、送信元 AC と同じ Ethernet Segment にない（RFC 9252 の split horizon）slot です。判定の規則は TC モードの `tc_dispatch_bum_clones` と同じで、split horizon で除いた slot は `SPLIT_HORIZON_TX` に数えます。encap のヘッダーは plan に入れず、egress program が `bd_peer_map` から引きます。ヘッダーまで入れると、CPU 数 × 1024 × 32 slot 分の容量が要るためです。
 
 egress program の手順は次のとおりです。
 
@@ -85,7 +94,7 @@ egress program の手順は次のとおりです。
 3. `ctx->egress_ifindex` で uplink の項目を探し、`idx = next_idx++` とします。項目がなければ、slot のエントリーがないデバイス、つまりローカル AC へのコピーなので、そのまま `XDP_PASS` で送ります。ただし、そのデバイスが送信元 AC なら、コピーは自分のフレームが戻ってきたものなので、数えずに破棄します。BD のローカル AC（flood の devmap の key）でないときは破棄し、`BUM_PLAN_SURPLUS` を数えます。それは、plan が組み立て直しの最中に読んだ slot の集合から漏れた slot のコピーで、encap せずに uplink へ出してはいけないためです。
 4. `idx < n` なら、集合の `idx` 番目の slot の peer へ encap し、FIB の出力先がエントリーの uplink と一致することを確かめてから、`XDP_PASS` で送ります。
 5. `idx == n` で `local` が 1 なら、そのデバイスのローカル AC へのコピーとして、そのまま `XDP_PASS` で送ります。コピーはどれも同じなので、どのコピーをローカル用にしても結果は変わりません。
-6. それ以外は破棄し、`BUM_PLAN_SURPLUS` を数えます。devmap のエントリーは uplink の先の peer の数だけあるので、split horizon や `flood_exclude` で ingress が除いた分だけコピーが余ります。入力ポートが uplink でもあるときは、slot を使い切った後の最初のコピーが送信元 AC 自身へのもの（そこでは `local` は 0）で、数えずに破棄します。
+6. それ以外は破棄し、`BUM_PLAN_SURPLUS` を数えます。devmap のエントリーは uplink の先の peer の数だけあるので、split horizon や `HEADEND_FLAG_FLOOD_EXCLUDE` で ingress が除いた分だけコピーが余ります。入力ポートが uplink でもあるときは、slot を使い切った後の最初のコピーが送信元 AC 自身へのもの（そこでは `local` は 0）で、数えずに破棄します。
 
 ### 「最新の seq」で足りる理由
 
@@ -180,7 +189,8 @@ BD の devmap の組み立て（map の作成、存在する AC や uplink の d
 | IGMP / MLD snooping | 使えない | multicast はすべて BD 全体へ flood する |
 | bridge netfilter（nftables bridge family、ebtables） | 効かない | フレームが bridge を通らない |
 | `bridge fdb show` での可視化 | 見えない | 学習は `fdb_map` だけ（`vinbero fdb list` で確認する） |
-| BD 上のホスト自身の IP（bridge に IP を置く、IRB） | 使えない | 宛先がホストの BUM もホストに渡らない |
+| bridge に演算子が置いた IP | 使えない | 宛先がホストの BUM もホストに渡らない |
+| Vinbero の EVPN IRB の gateway | BD は tc モードで動く | BUM は tc に切り替わり、ARP と ND が bridge に届きます。どちらのモードでも XDP は gateway の MAC を照合し、宛先がローカルならフレームを Linux に渡すことがあります |
 
 これらが必要な BD は `tc` モードのままにしてください。
 
@@ -221,4 +231,4 @@ settings:
 
 split horizon で落としたコピーは、TC モードと同じ `SPLIT_HORIZON_TX` に数えます。
 
-tc モードは、失ったコピーを 2 つのカウンタに数えます。`BUM_TC_CLONE_FAIL` は、`bpf_clone_redirect` が作れなかった、または届けられなかった clone の数です。`BUM_TC_COPY_DROP` は、tc が copy device の上、または送信元の AC に戻った先で破棄したコピーの数です。BD や slot が範囲外、slot に peer が無いか flood が外す peer (`flood_exclude`、送信元の AC の Ethernet Segment) である、tc が受け取らなかったコピー ([fdb_vrf.md](fdb_vrf.md#bum転送))、tag が 3 つ以上ある、外側のヘッダーを置く場所が無い、外側のヘッダーの route や解決済みの neighbour が無い、のどれかです。tc モードの clone は 1 つずつカーネルの CPU ごとの backlog (`netif_rx`) を通ります。backlog は、その CPU のすべての device で合わせて `net.core.netdev_max_backlog` 個 (既定は 1000) のパケットを持てます。1 つのフレームは flood の peer 1 つにつき 1 つの場所を使うので、peer が 32 ある BD に 64 フレームがまとめて来ると、2048 の場所が要ります。入りきらない分はカーネルが破棄し、その clone を `BUM_TC_CLONE_FAIL` に数えます。同じ backlog を通るその CPU のほかの device (veth、tun、RPS を使う NIC) のフレームも、backlog が埋まっている間に来たものは一緒に失われます (`/proc/net/softnet_stat` の 2 列目)。flood の peer が 16 以上なら、`netdev_max_backlog` を上げるか、xdp モードを使ってください。
+tc モードは、失ったコピーを 2 つのカウンタに数えます。`BUM_TC_CLONE_FAIL` は、`bpf_clone_redirect` が作れなかった、または届けられなかった clone の数です。`BUM_TC_COPY_DROP` は、tc が copy device の上、または送信元の AC に戻った先で破棄したコピーの数です。BD や slot が範囲外、slot に peer が無いか flood が外す peer (`HEADEND_FLAG_FLOOD_EXCLUDE`、送信元の AC の Ethernet Segment) である、tc が受け取らなかったコピー ([fdb_vrf.md](fdb_vrf.md#bum転送))、GSO の packet、tag が 3 つ以上ある、外側のヘッダーを置く場所が無い、外側のヘッダーの route や解決済みの neighbour が無い、のどれかです。tc モードの clone は 1 つずつカーネルの CPU ごとの backlog (`netif_rx`) を通ります。backlog は、その CPU のすべての device で合わせて `net.core.netdev_max_backlog` 個 (既定は 1000) のパケットを持てます。1 つのフレームは flood の peer 1 つにつき 1 つの場所を使うので、peer が 32 ある BD に 64 フレームがまとめて来ると、2048 の場所が要ります。入りきらない分はカーネルが破棄し、その clone を `BUM_TC_CLONE_FAIL` に数えます。同じ backlog を通るその CPU のほかの device (veth、tun、RPS を使う NIC) のフレームも、backlog が埋まっている間に来たものは一緒に失われます (`/proc/net/softnet_stat` の 2 列目)。flood の peer が 16 以上なら、`netdev_max_backlog` を上げるか、xdp モードを使ってください。

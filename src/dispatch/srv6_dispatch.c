@@ -44,8 +44,12 @@ static __always_inline int ipv6_is_nd(struct ipv6hdr *ip6h, void *data_end)
 // address). Multicast (ff00::/8, 224.0.0.0/4) and the IPv4 limited
 // broadcast are left to the kernel too, global-scope multicast included:
 // Vinbero does not carry multicast over a headend entry, and the kernel's
-// multicast routing, if any, handles it. The node's own unicast addresses
-// and an IPv4 subnet's directed broadcast are not recognized here.
+// multicast routing, if any, handles it.
+//
+// The node's own addresses, its connected subnets and an IPv4 subnet's
+// directed broadcast are not recognized here but by the local prefix maps,
+// after the headend lookup (local_prefix_takes_v4/v6). The VRF's other kernel
+// routes (a static route to a CE, say) go by the headend entry first.
 //
 // The headend lookup (process_headend_v4/v6) and the service-proxy return
 // front door (try_service_return) both hand these packets to the kernel.
@@ -94,6 +98,84 @@ static __always_inline int slot_empty_verdict(struct xdp_md *ctx, __u32 l3_offse
     return srv6_fib_kernel_verdict(ctx, l3_offset, is_v4, STATS_SLOT_EMPTY_DROP);
 }
 
+// Local prefixes of each VRF (LPM Tries): the connected prefixes and the own
+// addresses (route types local, broadcast and anycast) of the VRF's kernel
+// tables, written by vinberod's local prefix watcher alone. Key: the headend
+// key of the prefix. Value: the key's own prefixlen (HEADEND_KEY_VRF_BITS +
+// the prefix length). process_headend_v4/v6 look a destination up here only
+// after it hit a headend entry, and hand it to the kernel when that entry is
+// not more specific than the local prefix. Not pinned: vinberod fills them
+// before its programs are attached or take over. Their capacity is
+// settings.entries.local_prefix.capacity; without preallocation an entry
+// costs memory only once written. Declared here and not in xdp_map.h, which
+// the plugin SDK includes: a plugin would get empty copies of them.
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct headend_v4_key);
+    __type(value, __u32);
+    __uint(max_entries, 16384);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
+} local_prefix_v4_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct headend_v6_key);
+    __type(value, __u32);
+    __uint(max_entries, 16384);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
+} local_prefix_v6_map SEC(".maps");
+
+// local_prefix_takes_v4/v6 report whether a local prefix of the VRF
+// (local_prefix_v4_map / v6_map, written by vinberod for the connected
+// prefixes and own addresses of the VRF's kernel tables) takes a packet whose
+// destination key hit entry in the headend map: then the packet goes to the
+// kernel unchanged, as with no entry. A covering entry, an operator's
+// included, therefore does not take a packet for a connected subnet or an own
+// address of the node. The longer prefix wins; on the same prefix the entry
+// wins unless it has HEADEND_FLAG_YIELDS_LOCAL, which the BGP import sets: an
+// operator's, a plugin's or a MUP gate's entry, then the local prefix, then
+// the imported route.
+//
+// Skip the local trie unless vinberod marked this entry as covering a
+// local prefix. A stale mark after withdrawal only costs a lookup.
+// The local value is the local prefix's own key prefixlen L. The headend map
+// is looked up again with the key cut to L (L - 1 when the entry wins the
+// tie): the lookup returns the same entry exactly when that entry is not
+// longer than the cut, since it is the longest match of the full key. Only a
+// destination inside a local prefix pays for the second lookup.
+// A concurrent withdrawal or replacement can also change the pointer.
+// Before forwarding on a mismatch, confirm that the full lookup still
+// selects the original entry. Otherwise leave the packet to the kernel.
+static __always_inline int local_prefix_takes_v4(const struct headend_v4_key *key,
+                                                 const struct headend_entry *entry)
+{
+    __u32 *local_len = bpf_map_lookup_elem(&local_prefix_v4_map, key);
+    if (!local_len)
+        return 0;
+    struct headend_v4_key cut = *key;
+    cut.prefixlen = *local_len;
+    if (!(entry->flags & HEADEND_FLAG_YIELDS_LOCAL))
+        cut.prefixlen -= 1;
+    if (bpf_map_lookup_elem(&headend_v4_map, &cut) == entry)
+        return 1;
+    return bpf_map_lookup_elem(&headend_v4_map, key) != entry;
+}
+
+static __always_inline int local_prefix_takes_v6(const struct headend_v6_key *key,
+                                                 const struct headend_entry *entry)
+{
+    __u32 *local_len = bpf_map_lookup_elem(&local_prefix_v6_map, key);
+    if (!local_len)
+        return 0;
+    struct headend_v6_key cut = *key;
+    cut.prefixlen = *local_len;
+    if (!(entry->flags & HEADEND_FLAG_YIELDS_LOCAL))
+        cut.prefixlen -= 1;
+    if (bpf_map_lookup_elem(&headend_v6_map, &cut) == entry)
+        return 1;
+    return bpf_map_lookup_elem(&headend_v6_map, key) != entry;
+}
+
 // vrf_id selects the VRF whose headend entries the packet is matched against.
 static __always_inline int process_headend_v4(
     struct xdp_md *ctx,
@@ -112,6 +194,8 @@ static __always_inline int process_headend_v4(
 
     struct headend_entry *entry = bpf_map_lookup_elem(&headend_v4_map, &key);
     if (!entry)
+        return XDP_PASS;
+    if ((entry->flags & HEADEND_FLAG_COVERS_LOCAL) && local_prefix_takes_v4(&key, entry))
         return XDP_PASS;
 
     // Hashed for every headend packet (not only grouped ones): the hash also
@@ -151,6 +235,8 @@ static __always_inline int process_headend_v6(
 
     struct headend_entry *entry = bpf_map_lookup_elem(&headend_v6_map, &key);
     if (!entry)
+        return XDP_PASS;
+    if ((entry->flags & HEADEND_FLAG_COVERS_LOCAL) && local_prefix_takes_v6(&key, entry))
         return XDP_PASS;
 
     __u32 flow_hash = ecmp_flow_hash_v6(ctx, ip6h, l3_offset);

@@ -60,6 +60,18 @@ func parseIRBNetlinkParams(anycastMAC, anycastIPv4, anycastIPv6 string) (irbNetl
 // stayed in memory would be written by the next save and attached at the next
 // start, although the attach was reported as failed.
 func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode string, arpNdSuppression bool) error {
+	return m.configureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode, arpNdSuppression, false)
+}
+
+// BootIRBOps applies configured IRBs with the same tolerance for missing
+// IPv6 as recorded IRBs. RPC attaches use ResourceManager directly.
+type BootIRBOps struct{ *ResourceManager }
+
+func (m BootIRBOps) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode string, arpNdSuppression bool) error {
+	return m.configureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode, arpNdSuppression, true)
+}
+
+func (m *ResourceManager) configureIRB(bridgeName, l3VRFName, anycastMAC, anycastIPv4, anycastIPv6, ownerVRF, mode string, arpNdSuppression, tolerateNoIPv6 bool) error {
 	params, err := parseIRBNetlinkParams(anycastMAC, anycastIPv4, anycastIPv6)
 	if err != nil {
 		return err
@@ -78,7 +90,7 @@ func (m *ResourceManager) ConfigureIRB(bridgeName, l3VRFName, anycastMAC, anycas
 		origMAC = brLink.Attrs().HardwareAddr.String()
 	}
 
-	undo, err := m.applyIRBNetlink(brLink, vrfLink, params, had, tracked.AnycastIPv4, tracked.AnycastIPv6, nil)
+	undo, err := m.applyIRBNetlink(brLink, vrfLink, params, had, tracked.AnycastIPv4, tracked.AnycastIPv6, tolerateNoIPv6)
 	if err != nil {
 		return err
 	}
@@ -129,7 +141,7 @@ func (m *ResourceManager) TeardownIRB(bridgeName string) error {
 		if !changed {
 			return err
 		}
-		if _, rerr := m.applyIRBRecord(&tracked, nil); rerr != nil {
+		if _, rerr := m.applyIRBRecord(&tracked); rerr != nil {
 			return fmt.Errorf("%w; putting the IRB back on bridge %s failed too: %v", err, bridgeName, rerr)
 		}
 		return fmt.Errorf("%w (the IRB is back on bridge %s; retry the detach)", err, bridgeName)
@@ -205,17 +217,11 @@ func (m *ResourceManager) bridgeOwnerLocked(bridge string) string {
 // dropped from the state with a warning, as a detach of it would do,
 // instead of stopping the start. One whose bridge is closed to an IRB
 // (ErrIRBBridgeClosed) is logged and kept. Any other failure stops it
-// (reconcileFix). The addresses of the namespace are listed once for all of
-// them (linkAddrIndex); when that fails, each bridge's are listed on their
-// own. Callers hold m.mu.
+// (reconcileFix). Each bridge's addresses are listed on their own right
+// before its move (listLinkAddrs). Callers hold m.mu.
 func (m *ResourceManager) reconcileIRBsLocked() error {
 	if len(m.state.IRBs) == 0 {
 		return nil
-	}
-	addrs, err := listHostAddrs()
-	if err != nil {
-		m.logger.Warn("Reconcile: cannot list the addresses of the namespace; listing those of each IRB bridge instead", zap.Error(err))
-		addrs = nil
 	}
 	kept := make([]ManagedIRB, 0, len(m.state.IRBs))
 	for _, irb := range m.state.IRBs {
@@ -226,7 +232,7 @@ func (m *ResourceManager) reconcileIRBsLocked() error {
 			continue
 		}
 		if err == nil {
-			_, err = m.applyIRBRecord(&irb, addrs)
+			_, err = m.applyIRBRecord(&irb)
 		}
 		if errors.Is(err, ErrIRBBridgeClosed) {
 			// The bridge has changed under the record (a CNI L2 network
@@ -249,8 +255,7 @@ func (m *ResourceManager) reconcileIRBsLocked() error {
 
 // applyIRBRecord puts a recorded IRB on its bridge and returns the undo of
 // what it changed. It fills in the original MAC when the record has none.
-// addrs is a start's index of the addresses, nil outside a start.
-func (m *ResourceManager) applyIRBRecord(irb *ManagedIRB, addrs linkAddrIndex) (func(), error) {
+func (m *ResourceManager) applyIRBRecord(irb *ManagedIRB) (func(), error) {
 	params, err := parseIRBNetlinkParams(irb.AnycastMAC, irb.AnycastIPv4, irb.AnycastIPv6)
 	if err != nil {
 		return nil, err
@@ -265,7 +270,7 @@ func (m *ResourceManager) applyIRBRecord(irb *ManagedIRB, addrs linkAddrIndex) (
 	if irb.OriginalMAC == "" && len(brLink.Attrs().HardwareAddr) == 6 {
 		irb.OriginalMAC = brLink.Attrs().HardwareAddr.String()
 	}
-	return m.applyIRBNetlink(brLink, vrfLink, params, true, irb.AnycastIPv4, irb.AnycastIPv6, addrs)
+	return m.applyIRBNetlink(brLink, vrfLink, params, true, irb.AnycastIPv4, irb.AnycastIPv6, true)
 }
 
 func lookupIRBLinks(bridgeName, l3VRFName string) (netlink.Link, netlink.Link, error) {
@@ -291,7 +296,7 @@ func (m *ResourceManager) applyIRBNetlink(
 	params irbNetlinkParams,
 	alreadyTracked bool,
 	prevIPv4, prevIPv6 string,
-	addrs linkAddrIndex,
+	tolerateNoIPv6 bool,
 ) (undo func(), err error) {
 	bridgeName := brLink.Attrs().Name
 	vrfIdx := vrfLink.Attrs().Index
@@ -300,13 +305,6 @@ func (m *ResourceManager) applyIRBNetlink(
 		return nil, fmt.Errorf("bridge %s is already enslaved to master ifindex %d", bridgeName, prevMaster)
 	}
 
-	// The addresses before any step: a master change below takes the
-	// IPv6 ones off for a moment (keepIPv6Addrs puts them back).
-	before, err := addrs.of(brLink)
-	if err != nil {
-		return nil, fmt.Errorf("list the addresses of %s: %w", bridgeName, err)
-	}
-	had := prefixSet(before)
 	prevMAC := append(net.HardwareAddr(nil), brLink.Attrs().HardwareAddr...)
 	var rollbackSteps []func()
 	rollback := func() {
@@ -315,9 +313,19 @@ func (m *ResourceManager) applyIRBNetlink(
 		}
 	}
 
+	setMAC := m.needMACSet(brLink, params.mac)
+	// Read only this bridge just before the move. Do it before setting
+	// the MAC: restoring the old MAC after a failed read cannot restore
+	// the neighbours flushed by the change.
+	before, err := listLinkAddrs(brLink, netlink.FAMILY_ALL)
+	if err != nil {
+		return nil, fmt.Errorf("list the addresses of %s: %w", bridgeName, err)
+	}
+	had := prefixSet(before)
+
 	// Lock BR_SET_MAC_ADDR before enslaving so bridge MAC stays fixed across
 	// port churn (needMACSet).
-	if m.needMACSet(brLink, params.mac) {
+	if setMAC {
 		if err := netlink.LinkSetHardwareAddr(brLink, params.mac); err != nil {
 			return nil, fmt.Errorf("set hardware addr on bridge %s: %w", bridgeName, err)
 		}
@@ -343,7 +351,7 @@ func (m *ResourceManager) applyIRBNetlink(
 
 	m.disableBridgeRedirects(bridgeName)
 
-	if err := replaceIRBAddrs(brLink, params, had, prevIPv4, prevIPv6, &rollbackSteps); err != nil {
+	if err := m.replaceIRBAddrs(brLink, params, had, prevIPv4, prevIPv6, tolerateNoIPv6, &rollbackSteps); err != nil {
 		rollback()
 		return nil, err
 	}
@@ -402,10 +410,8 @@ func (m *ResourceManager) needMACSet(br netlink.Link, want net.HardwareAddr) boo
 // Both keep the bridge's configured IPv6 addresses, which the VRF driver's
 // cycle of the bridge would take off: the operator's, and a prior anycast
 // address that a rollback must leave on the bridge. The move takes them
-// from before (keepListedIPv6Addrs): the bridge's addresses as the call
-// listed them first, at a start the start's one listing of the namespace,
-// so an address added to the bridge by someone else after that listing is
-// not kept. The undo lists them again (keepIPv6Addrs).
+// from before (keepListedIPv6Addrs), listed for this bridge alone right
+// before the move. The undo lists them again (keepIPv6Addrs).
 func (m *ResourceManager) enslaveBridgeToVRF(brLink, vrfLink netlink.Link, prevMaster int, before []netlink.Addr) (func(), error) {
 	bridgeName := brLink.Attrs().Name
 	if prevMaster == vrfLink.Attrs().Index {
@@ -449,8 +455,10 @@ func (m *ResourceManager) enslaveBridgeToVRF(brLink, vrfLink netlink.Link, prevM
 // have before the call, and puts back the prior ones it deleted: a start or
 // a first attach over a bridge that has an anycast address already (the
 // previous run's, or the operator's) keeps it when a later step fails.
-// had is the bridge's addresses before the call.
-func replaceIRBAddrs(brLink netlink.Link, params irbNetlinkParams, had map[string]bool, prevIPv4, prevIPv6 string, rollbackSteps *[]func()) error {
+// had is the bridge's addresses before the call. When tolerateNoIPv6 is set
+// (a start), an anycast IPv6 address on a bridge with no IPv6 device is a
+// warning that leaves it off, not a failure of the start.
+func (m *ResourceManager) replaceIRBAddrs(brLink netlink.Link, params irbNetlinkParams, had map[string]bool, prevIPv4, prevIPv6 string, tolerateNoIPv6 bool, rollbackSteps *[]func()) error {
 	bridgeName := brLink.Attrs().Name
 	for _, a := range []struct {
 		addr      *netlink.Addr
@@ -460,6 +468,12 @@ func replaceIRBAddrs(brLink netlink.Link, params irbNetlinkParams, had map[strin
 			continue
 		}
 		if err := netlink.AddrReplace(brLink, a.addr); err != nil {
+			if tolerateNoIPv6 && a.addr.IP.To4() == nil && noIPv6OnLink(brLink, err) {
+				m.logger.Warn("the bridge has no IPv6 device, so its anycast IPv6 address is left off and the rest of the IRB is set",
+					zap.String("bridge", bridgeName), zap.String("address", a.cidr),
+					zap.String("reason", "an MTU below 1280, or no IPv6 on the host"), zap.Error(err))
+				continue
+			}
 			return fmt.Errorf("set %s %s on %s: %w", a.key, a.cidr, bridgeName, err)
 		}
 		if !had[a.addr.IPNet.String()] {
@@ -562,18 +576,43 @@ func (m *ResourceManager) disableBridgeRedirects(bridgeName string) {
 	}
 }
 
+// delAddrCIDR deletes an address of the link. One that is not there is not
+// an error, and neither is an IPv6 address on a link or a host without IPv6:
+// an MTU below 1280 takes the link's IPv6 device away (the delete then fails
+// with ENXIO), and a host booted without IPv6 has no IPv6 address at all
+// (EOPNOTSUPP or EAFNOSUPPORT). The address cannot be there in either case,
+// and a detach must not fail on it.
 func delAddrCIDR(link netlink.Link, cidr string) error {
 	addr, err := netlink.ParseAddr(cidr)
 	if err != nil {
 		return err
 	}
 	if err := netlink.AddrDel(link, addr); err != nil {
-		if errors.Is(err, unix.EADDRNOTAVAIL) || errors.Is(err, unix.ENOENT) {
+		switch {
+		case errors.Is(err, unix.EADDRNOTAVAIL), errors.Is(err, unix.ENOENT):
+			return nil
+		case addr.IP.To4() == nil && (errors.Is(err, unix.ENXIO) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EAFNOSUPPORT)):
 			return nil
 		}
 		return err
 	}
 	return nil
+}
+
+// noIPv6OnLink recognizes an IPv6 add on a bridge without an IPv6
+// device. An MTU below 1280 removes the disable_ipv6 file, as does
+// deleting the bridge itself. Only the former can be tolerated at boot.
+func noIPv6OnLink(br netlink.Link, addErr error) bool {
+	if !errors.Is(addErr, unix.EINVAL) && !errors.Is(addErr, unix.ENXIO) &&
+		!errors.Is(addErr, unix.EAFNOSUPPORT) && !errors.Is(addErr, unix.EOPNOTSUPP) {
+		return false
+	}
+	name := br.Attrs().Name
+	if _, err := os.Stat("/proc/sys/net/ipv6/conf/" + name + "/disable_ipv6"); !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	current, err := netlink.LinkByIndex(br.Attrs().Index)
+	return err == nil && current.Type() == "bridge" && current.Attrs().Name == name
 }
 
 // swapIRB is the saveSwapped swap that sets the record of bridgeName to rec,

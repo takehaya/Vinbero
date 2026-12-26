@@ -7,6 +7,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 )
 
@@ -114,8 +115,8 @@ func TestApplier_EVPNUSID_RT3Modes(t *testing.T) {
 			if peer.Mode != tc.wantMode {
 				t.Errorf("flood peer mode = %d, want %d", peer.Mode, tc.wantMode)
 			}
-			if peer.FloodExclude != 0 {
-				t.Errorf("RT3 flood peer must not be flood-excluded; got %d", peer.FloodExclude)
+			if peer.Flags&bpf.HeadendFlagFloodExclude != 0 {
+				t.Errorf("RT3 flood peer must not be flood-excluded; got %d", peer.Flags)
 			}
 		})
 	}

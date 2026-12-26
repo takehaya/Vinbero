@@ -736,9 +736,10 @@ func (g *Guard) checkAdvertiseSet(routes []AdvertisedRoute) error {
 // which is the opposite of what the operator asked for. On the declaration
 // path the whole set is still refused, with the reason, because that is
 // the plugin asking for something it may not have.
-func (g *Guard) trimToVRFCaps(routes []AdvertisedRoute) []AdvertisedRoute {
+func (g *Guard) trimToVRFCaps(routes []AdvertisedRoute) ([]AdvertisedRoute, []AdvertisedRoute) {
+	var capped []AdvertisedRoute
 	if g == nil || g.bindings == nil || len(routes) == 0 {
-		return routes
+		return routes, nil
 	}
 	// Stable across calls so a repeated reconcile keeps the same routes
 	// rather than rotating which ones survive.
@@ -750,13 +751,14 @@ func (g *Guard) trimToVRFCaps(routes []AdvertisedRoute) []AdvertisedRoute {
 		if r.VRF != "" {
 			b, ok := g.bindings.Get(r.VRF)
 			if ok && b.MaxPrefixes > 0 && seen[r.VRF] >= int(b.MaxPrefixes) {
+				capped = append(capped, r)
 				continue
 			}
 			seen[r.VRF]++
 		}
 		kept = append(kept, r)
 	}
-	return kept
+	return kept, capped
 }
 
 // describe renders a list for an error message, or says it is empty.

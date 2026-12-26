@@ -496,6 +496,14 @@ func (t *sourceTracker) handOver(next *sourceTracker) {
 	t.closed, t.paths, t.successor = true, map[uint64]*sourcePath{}, next
 }
 
+// handedOver reports whether a failed source check could be due to the
+// registry swap. Only a non-nil tracker can fail a check.
+func (t *sourceTracker) handedOver() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.closed
+}
+
 // detach forgets the successor once the worker stopped, so a retired
 // tracker kept alive does not keep later generations' too.
 func (t *sourceTracker) detach() {

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
 )
@@ -13,12 +15,14 @@ import (
 // A goal outlives a replay or a later advertisement. Only the routes of
 // its own declaration wait for it. A rejected composition never gets here.
 type forwardingGoal struct {
-	txn      *applyTxn
-	desired  compositionDesired
-	done     bool
-	added    bool
-	pruned   bool
-	reserved map[headendOutput]string
+	abandoned   bool
+	skipWarning bool
+	txn         *applyTxn
+	desired     compositionDesired
+	done        bool
+	added       bool
+	pruned      bool
+	reserved    map[headendOutput]string
 }
 
 func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
@@ -26,6 +30,7 @@ func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
 	if p.services == nil && (len(d.uplinks) > 0 || len(d.peers) > 0) {
 		return errors.New("service output unavailable")
 	}
+	named := p.pendingClaimsLocked()
 	resolved, release, err := holdDeclared(p.vrfs, d.v4, d.v6)
 	if err != nil {
 		return err
@@ -34,6 +39,13 @@ func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
 	g, err := p.groups.begin([]groupReplace{{v4: resolved[0], v6: resolved[1]}})
 	if err != nil {
 		return err
+	}
+	// Takeovers and omissions free their slots in this replacement.
+	// Pending keyed claims still need their old slots.
+	for _, k := range p.groups.kept() {
+		if !named[k] {
+			g.next[k] = nil
+		}
 	}
 	if err = p.checkForwardingQuotaLocked(g, d.serviceCount); err != nil {
 		return err
@@ -51,7 +63,8 @@ func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
 			return err
 		}
 		id := headend.ID{VRF: gate.vrf, Prefix: prefix}
-		if key := p.groups.byOutput[headendOutput{af: af, id: id}]; key != "" {
+		key := p.groups.byOutput[headendOutput{af: af, id: id}]
+		if key != "" && (named[key] || p.groups.groups[key].endedBy != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION) {
 			return fmt.Errorf("MUP gate %s held by group %q", id, key)
 		}
 		goal.reserved[headendOutput{af: af, id: id}] = "gate"
@@ -97,35 +110,43 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	}
 	if err != nil {
 		p.mu.Lock()
-		p.outputFailure = err.Error()
+		if p.currentRevisionLocked(txn) {
+			// A later refused replacement ends the retry of an incomplete
+			// group write. Let the group store remove its unrecorded entries.
+			// Keep the route barrier until a replacement supplies forwarding.
+			if p.forward != nil && p.groups.unsure && p.groups.unsureCompositionSeq == p.forward.txn.seq && txn.seq > p.forward.txn.seq {
+				p.forward.abandoned = true
+				p.forwardPending.Store(false)
+			}
+			p.outputFailure = err.Error()
+		}
 		p.mu.Unlock()
 		return err
 	}
 	if p.isStale(txn) {
 		return nil
 	}
+	goal.skipWarning = p.forward != nil && p.forward.done && reflect.DeepEqual(p.forward.desired.peers, d.peers)
 	p.forward = goal
-	p.setForwardingPending(true)
+	p.forwardPending.Store(true)
 	if !p.advertiseDeclHeld || p.advertiseDeclSeq < txn.seq {
 		p.holdAdvertiseDeclLocked(d.routes, txn.seq)
+		p.routeHoldsForLocked(txn)
 		p.composed = true
-
 	}
 	p.markApplied(txn)
 	return p.finishForwardingLocked()
 }
 
-func (p *PluginOps) setForwardingPending(owed bool) {
-	p.mu.Lock()
-	p.forwardPending = owed
-	p.mu.Unlock()
+// Guest revisions start over at each instance. A refresh of inherited
+// forwarding must not report that revision or clear a newer refusal.
+// The caller holds p.mu.
+func (p *PluginOps) currentRevisionLocked(txn *applyTxn) bool {
+	return txn.composition != nil && p.desiredRevision == txn.composition.DesiredRevision && p.lastDesired[txn.kind] == txn.seq
 }
 
 func (p *PluginOps) retryForwarding() {
-	p.mu.Lock()
-	due := p.forwardPending
-	p.mu.Unlock()
-	if !due {
+	if !p.forwardPending.Load() {
 		return
 	}
 	p.applyMu.Lock()
@@ -133,10 +154,12 @@ func (p *PluginOps) retryForwarding() {
 	p.mu.Lock()
 	ready := p.gen.followsBindings() && !p.bindingEditWaitsLocked()
 	p.mu.Unlock()
-	if ready && p.forward != nil && !p.forward.done {
+	if ready && p.forward != nil && !p.forward.done && !p.inheritedExpired(p.forward.txn) {
 		if err := p.refreshForwardingLocked(); err != nil && !p.forward.done {
 			p.mu.Lock()
-			p.outputFailure = err.Error()
+			if p.currentRevisionLocked(p.forward.txn) {
+				p.outputFailure = err.Error()
+			}
 			p.mu.Unlock()
 		}
 	}
@@ -161,21 +184,30 @@ func (p *PluginOps) behindBarrier(r AdvertisedRoute) (AdvertisedRoute, bool) {
 	return h, true
 }
 
+// A new declaration or partial SID withdrawal invalidates the index.
+// Rebuild it once, then retry only keys still holding up the prune.
+func (p *PluginOps) withdrawBeforePruneLocked() error {
+	if p.advertise == nil || !p.advertiseDeclHeld {
+		return p.payRebuildWithdrawLocked()
+	}
+	var err error
+	switch {
+	case p.index == nil || p.withdrawalOwed():
+		_, err = p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
+	case len(p.index.withdrawing) > 0:
+		_, err = p.refreshKeysLocked(context.Background(), maps.Clone(p.index.withdrawing))
+	}
+	if p.withdrawalOwed() || (p.index != nil && len(p.index.withdrawing) > 0) {
+		return err
+	}
+	return nil
+}
+
 func (p *PluginOps) finishForwardingLocked() error {
 	goal := p.forward
 	current := p.composed && p.advertiseDeclSeq == goal.txn.seq
-	var err error
-	// A partial SID withdrawal can invalidate the index, including the
-	// record of withdrawals a later ADVERTISE could not finish. Rebuild
-	// it from the declaration and live routes before permitting a prune.
-	if p.advertise != nil && p.advertiseDeclHeld && (current || p.index == nil || len(p.index.withdrawing) > 0) {
-		_, err = p.reconcileAdvertisedLocked(context.Background(), reconcileMode{fromDecl: true, replaces: true})
-		if p.index == nil || len(p.index.withdrawing) == 0 {
-			err = nil
-		}
-	} else if p.withdrawalOwed() {
-		err = p.payRebuildWithdrawLocked()
-	}
+	wasPruned := goal.pruned
+	err := p.withdrawBeforePruneLocked()
 	if err != nil && current && !goal.added && !p.inputLost() {
 		if addErr := p.addForwardingLocked(goal); addErr == nil {
 			goal.added = true
@@ -191,21 +223,33 @@ func (p *PluginOps) finishForwardingLocked() error {
 		return errInputLostDuringMove
 	}
 	if err != nil {
-		if current && goal.pruned && p.advertise != nil {
-			_, withdrawErr := p.reconcileAdvertisedLocked(context.Background(), reconcileMode{fromDecl: true, replaces: true})
+		if current && goal.pruned && !wasPruned && p.advertise != nil {
+			_, withdrawErr := p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
 			err = errors.Join(err, withdrawErr)
 		}
 		p.mu.Lock()
-		p.outputFailure = err.Error()
-		waiting := p.advertiseWaiting
+		if p.currentRevisionLocked(goal.txn) {
+			p.outputFailure = err.Error()
+		}
+		waiting := int(p.waiting.Load())
 		p.mu.Unlock()
 		return &RoutesWaitingError{Declared: len(goal.desired.routes), Waiting: waiting, Err: err}
 	}
 	goal.done = true
+	if !p.inheritedGoal() {
+		p.keptServices = nil
+	}
+	if !goal.skipWarning {
+		p.warnEVPNHeadroom(goal.desired.peers)
+	}
 	p.mu.Lock()
-	p.forwardPending = false
-	p.appliedRevision = goal.txn.composition.DesiredRevision
-	if p.appliedRevision == p.desiredRevision {
+	p.forwardPending.Store(false)
+	// This instance may have declared a later revision that was refused.
+	// Report what finished while keeping the refusal of the later one.
+	if !p.inheritedGoal() && p.lastApplied[goal.txn.kind] == goal.txn.seq {
+		p.appliedRevision = goal.txn.composition.DesiredRevision
+	}
+	if p.currentRevisionLocked(goal.txn) {
 		p.outputFailure = ""
 	}
 	p.mu.Unlock()
@@ -214,6 +258,18 @@ func (p *PluginOps) finishForwardingLocked() error {
 	}
 	p.markRoutesReplayed()
 	return p.applyStandingRoutesLocked()
+}
+
+func (goal *forwardingGoal) notePrune(old *outputGroup) {
+	if old == nil || goal.pruned {
+		return
+	}
+	for key := range old.headends {
+		if kind, kept := goal.reserved[key]; !kept || kind == "gate" {
+			goal.pruned = true
+			return
+		}
+	}
 }
 
 func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
@@ -234,24 +290,16 @@ func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
 	if err := p.services.prune(p.owner, d.uplinks, d.peers); err != nil {
 		return err
 	}
-	if old := p.groups.groups[""]; old != nil {
-		for key := range old.headends {
-			if kind, kept := goal.reserved[key]; !kept || kind == "gate" {
-				goal.pruned = true
-				break
-			}
-		}
-	}
 	if p.services == nil {
 		p.serviceEntries = 0
 	}
-	if err := p.applyComposedHeadends(d); err != nil {
+	if err := p.applyComposedHeadends(goal); err != nil {
 		return err
 	}
 	if p.services == nil {
 		return nil
 	}
-	err := p.services.apply(p.owner, d.uplinks, d.peers)
+	err := p.applyServicesLocked(d)
 	p.mu.Lock()
 	sweep := p.restoredSweepDueLocked(goal.txn.inputEpoch)
 	p.mu.Unlock()
@@ -272,7 +320,7 @@ func (p *PluginOps) remainingQuota(services int) int {
 }
 func (p *PluginOps) headendQuota() int {
 	n := p.serviceEntries
-	if p.forward != nil && !p.forward.done {
+	if p.forward != nil && !p.forward.done && !p.forward.abandoned {
 		n = max(n, p.forward.desired.serviceCount)
 	}
 	return p.remainingQuota(n)
@@ -282,7 +330,7 @@ func (p *PluginOps) headendQuota() int {
 // part of its forwarding has reached the maps.
 func (p *PluginOps) checkReservedLocked(g *groupTxn) error {
 	goal := p.forward
-	if goal == nil || goal.done {
+	if goal == nil || goal.done || goal.abandoned {
 		return nil
 	}
 	for o := range g.claimed {
@@ -300,14 +348,14 @@ func (p *PluginOps) checkReservedLocked(g *groupTxn) error {
 func (p *PluginOps) discardForwardingLocked() {
 	p.forward = nil
 	p.serviceEntries = 0
-	p.setForwardingPending(false)
+	p.forwardPending.Store(false)
 }
 
 // A full refresh also follows changes to the host's forwarding identifiers.
 // A VRF binding notification only changes the advertised routes.
 func (p *PluginOps) refreshForwardingLocked() error {
 	goal := p.forward
-	if goal == nil {
+	if goal == nil || goal.abandoned || p.inheritedExpired(goal.txn) {
 		return nil
 	}
 	raw := goal.txn.composition
@@ -316,11 +364,13 @@ func (p *PluginOps) refreshForwardingLocked() error {
 	}
 	d, err := p.normalizeForwarding(raw)
 	if err != nil {
+		goal.done = false
+		p.forwardPending.Store(true)
 		return err
 	}
 	old := goal.desired
 	d.routes = old.routes
-	if reflect.DeepEqual(old, d) {
+	if reflect.DeepEqual(old, d) && (goal.done || !p.inheritedGoal()) {
 		if goal.done {
 			return nil
 		}
@@ -331,7 +381,7 @@ func (p *PluginOps) refreshForwardingLocked() error {
 		return err
 	}
 	p.forward = next
-	p.setForwardingPending(true)
+	p.forwardPending.Store(true)
 	return p.finishForwardingLocked()
 }
 
@@ -368,7 +418,9 @@ func (p *PluginOps) addForwardingLocked(goal *forwardingGoal) error {
 	if q := p.quotas.MaxHeadendEntries; q >= 0 && n > q {
 		return &QuotaError{What: "forwarding entries", Declared: n, Quota: q}
 	}
-	if err := p.applyComposedHeadends(d); err != nil {
+	// Unclaimed predecessor entries still protect routes awaiting
+	// withdrawal. Even a full map must leave those entries alone.
+	if err := p.applyHeadendGroups([]groupDeclared{{v4: d.v4, v6: d.v6}}); err != nil {
 		return err
 	}
 	if d.serviceCount == 0 {

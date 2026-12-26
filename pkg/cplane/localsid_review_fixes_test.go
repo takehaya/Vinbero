@@ -20,7 +20,7 @@ func TestReviewFixUpdateInPlaceAndAdoptPinnedClearAwaitingRedeclare(t *testing.T
 		if err != nil {
 			t.Fatalf("initial apply: %v", err)
 		}
-		f.set.MarkAwaitingRedeclare(ownerA)
+		f.set.MarkAwaitingRedeclare(ownerA, time.Now())
 		if !f.set.HasUnadopted(ownerA) {
 			t.Fatal("expected HasUnadopted=true after MarkAwaitingRedeclare")
 		}
@@ -35,7 +35,7 @@ func TestReviewFixUpdateInPlaceAndAdoptPinnedClearAwaitingRedeclare(t *testing.T
 		if f.set.HasUnadopted(ownerA) {
 			t.Fatal("HasUnadopted remained true after successful updateInPlace")
 		}
-		aborted, err := f.set.ReleaseUnadoptedIf(ownerA, nil)
+		aborted, err := f.set.ReleaseUnadoptedIf(ownerA, AllocatedSID.unadopted, nil)
 		if err != nil || aborted {
 			t.Fatalf("ReleaseUnadoptedIf: aborted=%v err=%v", aborted, err)
 		}
@@ -51,14 +51,14 @@ func TestReviewFixUpdateInPlaceAndAdoptPinnedClearAwaitingRedeclare(t *testing.T
 			t.Fatalf("initial apply: %v", err)
 		}
 		f.restart()
-		f.set.MarkAwaitingRedeclare(ownerA)
+		f.set.MarkAwaitingRedeclare(ownerA, time.Now())
 		if _, err := f.tryApply(orig); err != nil {
 			t.Fatalf("adoptPinned apply: %v", err)
 		}
 		if f.set.HasUnadopted(ownerA) {
 			t.Fatal("HasUnadopted remained true after successful adoptPinned")
 		}
-		aborted, err := f.set.ReleaseUnadoptedIf(ownerA, nil)
+		aborted, err := f.set.ReleaseUnadoptedIf(ownerA, AllocatedSID.unadopted, nil)
 		if err != nil || aborted {
 			t.Fatalf("ReleaseUnadoptedIf: aborted=%v err=%v", aborted, err)
 		}
@@ -143,7 +143,7 @@ func TestReviewFixReleaseUnadoptedAndPruneSettleHeldDrainsAndCatchUp(t *testing.
 
 		// While inventory writes fail, ReleaseUnadoptedIf must stop at catchUp.
 		f.store.sids.write = scriptedInventoryWrites("fail")
-		if _, err := f.set.ReleaseUnadoptedIf(ownerA, nil); err == nil {
+		if _, err := f.set.ReleaseUnadoptedIf(ownerA, AllocatedSID.unadopted, nil); err == nil {
 			t.Fatal("expected ReleaseUnadoptedIf to fail when behind and catchUp fails")
 		}
 		if f.set.LiveCount(ownerA) != 1 {
@@ -152,7 +152,7 @@ func TestReviewFixReleaseUnadoptedAndPruneSettleHeldDrainsAndCatchUp(t *testing.
 
 		// Once writes succeed, ReleaseUnadoptedIf removes live1 and settles held gen 0 to drainDraining.
 		f.store.sids.write = writeFileAtomic
-		if aborted, err := f.set.ReleaseUnadoptedIf(ownerA, nil); err != nil || aborted {
+		if aborted, err := f.set.ReleaseUnadoptedIf(ownerA, AllocatedSID.unadopted, nil); err != nil || aborted {
 			t.Fatalf("ReleaseUnadoptedIf: aborted=%v err=%v", aborted, err)
 		}
 		drains := f.set.drainsOf(ownerA)
@@ -350,11 +350,11 @@ func TestReviewFixOrphanHeldDrainMarkedAwaitingRedeclareAndSettledOnExpiry(t *te
 		t.Fatalf("expected 0 live SIDs after PruneExcept, got %d", f.set.LiveCount(ownerA))
 	}
 
-	f.set.MarkAwaitingRedeclare(ownerA)
+	f.set.MarkAwaitingRedeclare(ownerA, time.Now())
 	if !f.set.HasUnadopted(ownerA) {
 		t.Fatal("expected HasUnadopted=true for orphaned held drain after MarkAwaitingRedeclare")
 	}
-	aborted, err := f.set.ReleaseUnadoptedIf(ownerA, nil)
+	aborted, err := f.set.ReleaseUnadoptedIf(ownerA, AllocatedSID.unadopted, nil)
 	if err != nil || aborted {
 		t.Fatalf("ReleaseUnadoptedIf: aborted=%v err=%v", aborted, err)
 	}

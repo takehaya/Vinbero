@@ -202,29 +202,31 @@ func (j *typeJ) Len() int                     { return 60 }
 func (j *typeJ) String() string               { return "Type J" }
 func (j *typeJ) MarshalJSON() ([]byte, error) { return []byte(`"Type J"`), nil }
 
-// GoBGP does not decode segments of Type C to K. With RFC 7606 error
-// handling, which GoBGP turns on for every neighbor by default (TreatAsWithdraw
-// in SetDefaultNeighborConfigValues; Vinbero leaves it so), it discards
-// the Tunnel Encapsulation attribute that carries one and keeps the session
-// and the NLRI. The path then reaches Vinbero without a tunnel and its
-// candidate is invalid, never installed with the Type J segment left out.
-// The segment here is a well-formed Type J with its SRv6 SID; should GoBGP
-// start handing such segments over, this test fails and decodeSegment has to
-// learn them.
-func TestDecodeSRPolicy_TypeJOnTheWireLeavesTheCandidateInvalid(t *testing.T) {
+func TestDecodeSRPolicy_TypeJOnTheWireKeepsOtherLists(t *testing.T) {
+	checkUnsupportedSegment(t, &typeJ{sid: netip.MustParseAddr("fd00:5::e")})
+}
+
+func TestDecodeSRPolicy_UnassignedSegmentKeepsOtherLists(t *testing.T) {
+	checkUnsupportedSegment(t, gobgppkt.NewTunnelEncapSubTLVUnknown(17, []byte{0, 0}))
+}
+
+// An unsupported segment between two Type B segments invalidates that
+// whole list. A second, usable list and the preference must survive.
+func checkUnsupportedSegment(t *testing.T, segment gobgppkt.TunnelEncapSubTLVInterface) {
+	t.Helper()
 	p, err := encodeSRPolicyPath(bgp.SRPolicy{
 		Color:            100,
 		Endpoint:         netip.MustParseAddr("2001:db8::2"),
 		AdvertiseNextHop: netip.MustParseAddr("2001:db8::1"),
 		Candidates: []bgp.CandidatePath{{
-			Origin: bgp.OriginLocal, Distinguisher: 1,
+			Origin: bgp.OriginLocal, Distinguisher: 1, Preference: 230,
 			SegmentList: []netip.Addr{netip.MustParseAddr("fd00:1::1"), netip.MustParseAddr("fd00:1::2")},
 		}},
 	})
 	if err != nil {
 		t.Fatalf("encodeSRPolicyPath: %v", err)
 	}
-	// Put the Type J between the two Type B segments of the UPDATE Vinbero
+	// Put the segment between the two Type B segments of the UPDATE Vinbero
 	// itself sends for the policy (ORIGIN, NO_ADVERTISE, Tunnel
 	// Encapsulation, MP_REACH_NLRI).
 	tlvs, _ := findSRPolicyTunnel(p.Attrs)
@@ -237,15 +239,21 @@ func TestDecodeSRPolicy_TypeJOnTheWireLeavesTheCandidateInvalid(t *testing.T) {
 	if list == nil || len(list.Segments) != 2 {
 		t.Fatalf("encoded tunnel = %v, want one list of two segments", tlvs)
 	}
-	list.Segments = slices.Insert(list.Segments, 1, gobgppkt.TunnelEncapSubTLVInterface(&typeJ{sid: netip.MustParseAddr("fd00:5::e")}))
+	list.Segments = slices.Insert(list.Segments, 1, segment)
+	other := *list
+	other.Segments = list.Segments[2:]
+	for _, attr := range p.Attrs {
+		if tunnel, ok := attr.(*gobgppkt.PathAttributeTunnelEncap); ok {
+			tunnel.Value[0].Value = append(tlvs, &other)
+		}
+	}
 	raw, err := gobgppkt.NewBGPUpdateMessage(nil, p.Attrs, nil).Serialize()
 	if err != nil {
 		t.Fatalf("serialize: %v", err)
 	}
 	msg, err := gobgppkt.ParseBGPMessage(raw)
-	var me *gobgppkt.MessageError
-	if !errors.As(err, &me) || me.ErrorHandling != gobgppkt.ERROR_HANDLING_ATTRIBUTE_DISCARD {
-		t.Fatalf("parse error = %v, want an attribute discard", err)
+	if err != nil {
+		t.Fatal(err)
 	}
 	upd := msg.Body.(*gobgppkt.BGPUpdate)
 	var nlri gobgppkt.NLRI
@@ -263,11 +271,11 @@ func TestDecodeSRPolicy_TypeJOnTheWireLeavesTheCandidateInvalid(t *testing.T) {
 		t.Fatalf("decodeSRPolicy = %+v, want the policy of color 100 to 2001:db8::2", pol)
 	}
 	cp := pol.Candidates[0]
-	if len(cp.SegmentList) != 0 || len(cp.SegmentLists) != 0 {
-		t.Errorf("segments = %v, want none", cp.SegmentList)
+	if cp.Preference != 230 || len(cp.SegmentLists) != 1 || !slices.Equal(cp.SegmentList, []netip.Addr{netip.MustParseAddr("fd00:1::2")}) {
+		t.Errorf("candidate = %+v, want only the second list with preference 230", cp)
 	}
-	if len(cp.InvalidSegmentLists) != 1 || cp.InvalidSegmentLists[0].Index != 0 {
-		t.Errorf("invalid lists = %v, want the missing tunnel", cp.InvalidSegmentLists)
+	if len(cp.InvalidSegmentLists) != 1 || cp.InvalidSegmentLists[0].Index != 1 {
+		t.Errorf("invalid lists = %v, want only the first list", cp.InvalidSegmentLists)
 	}
 }
 

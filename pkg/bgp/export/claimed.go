@@ -411,7 +411,7 @@ func (e *Exporter) reconcileClaimedLocked(st *vrfState, path claimedPath, ok, re
 		c.current = claimedPath{}
 		// Nothing is advertised without a SID, so nothing waits for a place
 		// either; the reconcile that follows a new SID fills waiting again.
-		clear(st.waiting)
+		st.waiting = newWaitingSet(comparePrefixes)
 		err := e.withdrawClaimedKeysLocked(st, slices.Collect(maps.Keys(st.advertised)))
 		e.setDirtyLocked(vrf, err != nil || readErr)
 		return err
@@ -459,7 +459,7 @@ func (e *Exporter) onClaimedRoute(st *vrfState, prefix netip.Prefix, added bool)
 		st.local[prefix] = struct{}{}
 	} else {
 		delete(st.local, prefix)
-		delete(st.waiting, prefix)
+		st.waiting.remove(prefix)
 		delete(st.refused, prefix)
 	}
 	path, ok, readErr := e.resolveClaimedLocked(st)
@@ -507,10 +507,10 @@ func (e *Exporter) claimedRefillLocked(st *vrfState) (failed bool) {
 		_, failed := e.advertiseClaimedLocked(st, p)
 		return failed
 	}
-	if refillWaiting(st.waiting, comparePrefixes, room, advertise) {
+	if refillWaiting(st.waiting, room, advertise) {
 		return true
 	}
-	if len(st.waiting) > 0 && !st.atLimit {
+	if st.waiting.Len() > 0 && !st.atLimit {
 		e.logger.Warn("VRF prefix limit reached; capping auto-advertise",
 			zap.String("vrf", st.binding.VRFName),
 			zap.Uint32("max", st.binding.MaxPrefixes))
@@ -545,7 +545,7 @@ func (e *Exporter) advertiseClaimedLocked(st *vrfState, prefix netip.Prefix) (wi
 		return nil, false
 	}
 	if !have && st.binding.MaxPrefixes > 0 && uint32(len(st.advertised)) >= st.binding.MaxPrefixes {
-		st.waiting[prefix] = struct{}{}
+		st.waiting.add(prefix)
 		if !st.atLimit {
 			e.logger.Warn("VRF prefix limit reached; capping auto-advertise",
 				zap.String("vrf", st.binding.VRFName),
@@ -564,7 +564,7 @@ func (e *Exporter) advertiseClaimedLocked(st *vrfState, prefix netip.Prefix) (wi
 	}
 	e.deletePendingWithdrawLocked(key)
 	st.advertised[key] = struct{}{}
-	delete(st.waiting, prefix)
+	st.waiting.remove(prefix)
 	delete(st.refused, prefix)
 	c.sent[key] = c.current
 	e.logger.Info("auto-advertised VRF-local prefix",

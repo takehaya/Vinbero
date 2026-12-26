@@ -503,6 +503,7 @@ func (s *Server) Setup() {
 
 	// BdPeer service (for P2MP BUM flooding)
 	bdPeerServer := NewBdPeerServer(s.mapOps)
+	bdPeerServer.logger = s.logger
 	path, handler = vinberov1connect.NewBdPeerServiceHandler(bdPeerServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered BdPeerService", zap.String("path", path))

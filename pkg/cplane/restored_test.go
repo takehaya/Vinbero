@@ -3,7 +3,9 @@ package cplane
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -308,22 +310,221 @@ func TestFailedTakeoverKeepsTheRestoredGroup(t *testing.T) {
 	}
 }
 
-// Rule 8: a running re-registration of a plugin that holds restored
-// groups flushes the owner's outputs, restored groups included: nothing
-// of them is carried to the successor.
-func TestReplacementHoldingRestoredGroupsFlushes(t *testing.T) {
+// A plugin registered again before the restart is decided, changed or not,
+// hands the restored groups it has not declared to its successor, which holds
+// them until the decision as it would have: no write, and gone at the bound
+// after the decision.
+func TestReplacementCarriesRestoredGroups(t *testing.T) {
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("changed=%t", changed), func(t *testing.T) {
+			r := newRestartRig(t, customGroupsConfig, 0)
+			m, _ := r.restart(t, r.firstRun(t), true)
+			r.ops.takeWrites()
+			reg := r.reg
+			if changed {
+				reg.Config = append(slices.Clone(reg.Config), ' ')
+			}
+			for range 2 {
+				if err := m.Register(context.Background(), reg); err != nil {
+					t.Fatal(err)
+				}
+				waitDelivered(t, m, "custom-behavior")
+			}
+			if writes := r.ops.takeWrites(); len(writes) != 0 {
+				t.Fatalf("the replacements wrote %v, want nothing", writes)
+			}
+			p := current(m)
+			if keys := p.ops.restoredKeys(); len(keys) != 1 {
+				t.Fatalf("restored groups of the successor: %q", keys)
+			}
+			setRestoredHold(p, 30*time.Second)
+			m.RestartDecided()
+			waitFor(t, "the replay after the decision to end the restored group", func() bool { return !installed(r.ops, "10.1.9.0/24") })
+			if got := sortedV4(r.ops); !slices.Equal(got, []string{"10.1.0.0/24", "10.1.1.0/24"}) {
+				t.Fatalf("entries after the decision: %v", got)
+			}
+		})
+	}
+}
+
+// What an earlier run left stays so in the hands of a later instance: one
+// composition that took the entries over after a registration loses them to a
+// lost input under keep only as restored ones, and the bound after the
+// restart's decision counts from the decision, not from the registration.
+func TestReplacementCarriesWhatARestartLeft(t *testing.T) {
 	r := newRestartRig(t, customGroupsConfig, 0)
+	r.reg.Input.OnInputLoss = lossKeep
 	m, _ := r.restart(t, r.firstRun(t), true)
+	reg := r.reg
+	reg.Config = []byte(customInputConfig)
+	for range 2 {
+		if err := m.Register(context.Background(), reg); err != nil {
+			t.Fatal(err)
+		}
+		waitDelivered(t, m, "custom-behavior")
+		passKeptBound(t, m, "custom-behavior")
+	}
+	p := current(m)
 	r.ops.takeWrites()
+	p.ops.noteInputLoss()
+	if err := p.ops.cleanupInput(); err != nil {
+		t.Fatal(err)
+	}
+	if removed := deletes(r.ops.takeWrites()); len(removed) != 0 {
+		t.Fatalf("the loss removed what the earlier run left: %v", removed)
+	}
+	if keys := p.ops.restoredKeys(); len(keys) != 3 {
+		t.Fatalf("restored groups after the loss: %q", keys)
+	}
+	m.RestartDecided()
+	at := func() time.Time {
+		p := current(m)
+		p.ops.mu.Lock()
+		defer p.ops.mu.Unlock()
+		return p.ops.restoredState.at
+	}
+	decided := at()
+	// An instance whose input is not repaired yet hands nothing on.
+	waitFor(t, "the lost input to be repaired", func() bool {
+		st, _ := m.StatsFor("custom-behavior")
+		return st.DeliveryIdle && st.InputReady
+	})
+	if err := m.Register(context.Background(), reg); err != nil {
+		t.Fatal(err)
+	}
+	if again := at(); decided.IsZero() || !again.Equal(decided) {
+		t.Fatalf("the decision moved from %v to %v", decided, again)
+	}
+}
+
+// A local SID an earlier run left that the new instance does not declare
+// waits for the restart's decision, past the bound of the registration.
+func TestKeptRestoredLocalSIDWaitsForTheDecision(t *testing.T) {
+	r := newSIDRestartRig(t, customGroupsSIDConfig, 0)
+	m, _ := r.restart(t, r.firstRun(t), true)
+	reg := r.reg
+	reg.Config = []byte(customGroupsConfig)
+	if err := m.Register(context.Background(), reg); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, m, "custom-behavior")
+	p := current(m)
+	setRestoredHold(p, time.Nanosecond)
+	if wait := p.ops.expireKept(); wait != 0 {
+		t.Fatalf("something but the decision is waited for: %v", wait)
+	}
+	if n := m.localSIDs.LiveCount(p.ops.owner); n != 1 {
+		t.Fatalf("%d local SIDs before the decision, want 1", n)
+	}
+	// The bound counts from the decision, however long the wait for it was.
+	setRestoredHold(p, time.Hour)
+	setSID := func(edit func(*AllocatedSID)) {
+		m.localSIDs.mu.Lock()
+		defer m.localSIDs.mu.Unlock()
+		for name, got := range m.localSIDs.live[p.ops.owner] {
+			edit(&got)
+			m.localSIDs.live[p.ops.owner][name] = got
+		}
+	}
+	setSID(func(got *AllocatedSID) { got.keptSince = time.Now().Add(-2 * time.Hour) })
+	m.RestartDecided()
+	if wait := p.ops.expireKept(); wait <= 0 || m.localSIDs.LiveCount(p.ops.owner) != 1 {
+		t.Fatalf("after the decision: next in %v, %d local SIDs", wait, m.localSIDs.LiveCount(p.ops.owner))
+	}
+	setRestoredHold(p, time.Nanosecond)
+	p.input.sweeper.wake()
+	waitFor(t, "the bound after the decision", func() bool { return m.localSIDs.LiveCount(p.ops.owner) == 0 })
+}
+
+// One the replaced instance allocated in this run does not wait for it.
+func TestKeptLocalSIDOfThisRunDoesNotWaitForTheDecision(t *testing.T) {
+	r := newSIDRestartRig(t, customGroupsSIDConfig, 0)
+	m, _ := r.restart(t, r.firstRun(t), true)
+	owner := current(m).ops.owner
+	m.localSIDs.mu.Lock()
+	for name, got := range m.localSIDs.live[owner] {
+		got.restored = false
+		m.localSIDs.live[owner][name] = got
+	}
+	m.localSIDs.mu.Unlock()
+	reg := r.reg
+	reg.Config = []byte(customGroupsConfig)
+	if err := m.Register(context.Background(), reg); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, m, "custom-behavior")
+	setRestoredHold(current(m), time.Nanosecond)
+	if wait := current(m).ops.expireKept(); wait != 0 || m.localSIDs.LiveCount(owner) != 0 {
+		t.Fatalf("at the bound, before the decision: next in %v, %d local SIDs", wait, m.localSIDs.LiveCount(owner))
+	}
+}
+
+// The bound after the decision takes what no instance declared since the
+// restart, and leaves what a later registration kept to that one's bound.
+func TestRestoredBoundLeavesWhatARegistrationKept(t *testing.T) {
+	r := newSIDRestartRig(t, customGroupsSIDConfig, 0)
+	m, _ := r.restart(t, r.firstRun(t), true)
+	reg := r.reg
+	reg.Config = []byte(customGroupsConfig)
+	if err := m.Register(context.Background(), reg); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, m, "custom-behavior")
+	p := current(m)
+	setRestoredHold(p, time.Hour)
+	names := func() []string {
+		m.localSIDs.mu.Lock()
+		defer m.localSIDs.mu.Unlock()
+		return slices.Sorted(maps.Keys(m.localSIDs.live[p.ops.owner]))
+	}
+	kept := names()
+	if len(kept) != 1 {
+		t.Fatalf("setup: local SIDs %q", kept)
+	}
+	m.localSIDs.mu.Lock()
+	left := m.localSIDs.live[p.ops.owner][kept[0]]
+	left.Name, left.SID = "left", left.SID.Next()
+	left.fromInventory, left.awaitingRedeclare, left.keptSince = true, false, time.Time{}
+	m.localSIDs.live[p.ops.owner]["left"] = left
+	m.localSIDs.mu.Unlock()
+	p.ops.decideRestored(time.Now().Add(-2 * time.Hour))
+	if wait := p.ops.expireRestored(); wait != 0 {
+		t.Fatalf("more is due in %v", wait)
+	}
+	if got := names(); !slices.Equal(got, kept) {
+		t.Fatalf("local SIDs %q, want %q", got, kept)
+	}
+}
+
+// A registration that changes nothing takes over what the previous instance
+// knows of the restart. A decision made meanwhile, for the instances
+// registered when it was made, reaches the new one too: a lost input leaves
+// the outputs of the earlier run to a bound, not for good.
+func TestInheritingAnInstanceDecidesTheRestart(t *testing.T) {
+	r := newRestartRig(t, customGroupsConfig, 0)
+	r.reg.Input.OnInputLoss = lossKeep
+	m, old := r.restart(t, r.firstRun(t), true)
+	old.ops.applyMu.Lock()
+	err := old.ops.removeHeldLocked(old.ops.groups.restored())
+	left := len(old.ops.groups.left)
+	old.ops.applyMu.Unlock()
+	if err != nil || left == 0 || old.ops.holdsLeft() {
+		t.Fatalf("setup: %v, left %d", err, left)
+	}
+	// RestartDecided has read the registry, and has not come to old yet.
+	m.mu.Lock()
+	m.restartDecided = true
+	m.mu.Unlock()
 	if err := m.Register(context.Background(), r.reg); err != nil {
 		t.Fatal(err)
 	}
-	if writes := r.ops.takeWrites(); !slices.Contains(writes, "delete v4 10.1.9.0/24") {
-		t.Fatalf("the replacement kept the restored group: writes %v", writes)
-	}
 	waitDelivered(t, m, "custom-behavior")
-	if keys := current(m).ops.restoredKeys(); len(keys) != 0 {
-		t.Fatalf("the successor holds restored groups: %q", keys)
+	p := current(m)
+	p.ops.mu.Lock()
+	st := p.ops.restoredState
+	p.ops.mu.Unlock()
+	if !st.kept || !st.decided {
+		t.Fatalf("the new instance: %+v, want kept and decided", st)
 	}
 }
 
@@ -578,6 +779,40 @@ func (r *sidRestartRig) restart(t *testing.T, m *Manager, await bool) (*Manager,
 	return next, current(next)
 }
 
+func TestRestoredSIDPruneWithLowerQuota(t *testing.T) {
+	r := newSIDRestartRig(t, customGroupsSIDConfig, 30)
+	m := r.firstRun(t)
+	old := current(m)
+	sid, _, ok := m.localSIDs.DecapSID(old.ops.owner, "blue")
+	if !ok {
+		t.Fatal("no SID")
+	}
+	g := vpnGroup("local", "vpn", "10.1.8.0/24")
+	g.Headends[0].Segments = []string{sid.String()}
+	if err := putGroups(old.ops, g); err != nil {
+		t.Fatal(err)
+	}
+	next := old.reg
+	m.Close(context.Background())
+	if len(sortedV4(r.ops)) != 4 {
+		t.Fatal("setup")
+	}
+	next.Scope.EndpointSlots = []uint32{33}
+	next.Config = []byte(customGroupsConfig)
+	if err := r.store.Save(next); err != nil {
+		t.Fatal(err)
+	}
+	m2 := r.manager(t, true)
+	m2.quotas.MaxHeadendEntries = 2
+	if err := m2.Restore(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, m2, next.Name)
+	if got := sortedV4(r.ops); !slices.Equal(got, []string{"10.1.0.0/24", "10.1.1.0/24", "10.1.9.0/24"}) {
+		t.Fatalf("before the restart decision, want only the SID target removed, got %v", got)
+	}
+}
+
 // A group-declaring input-policy plugin keeps its in-scope local SID across a
 // daemon restart and adopts the pinned dispatch entry in place via adoptPinned,
 // with zero DeleteSidFunction calls, the same SID address, and a restored
@@ -617,10 +852,36 @@ func TestRestoreAdoptsLocalSIDsUnderInputPolicy(t *testing.T) {
 // Narrowing a plugin's endpoint slot scope before restart removes the now
 // out-of-scope local SID during adoptRestored while keeping in-scope headends.
 func TestRestoreRemovesOutOfScopeLocalSIDsUnderInputPolicy(t *testing.T) {
+	for _, bare := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bare owner=%t", bare), func(t *testing.T) { restoreNarrowedSIDScope(t, bare) })
+	}
+}
+
+func restoreNarrowedSIDScope(t *testing.T, bare bool) {
+	t.Helper()
 	r := newSIDRestartRig(t, customGroupsSIDConfig, 30)
 	m1 := r.firstRun(t)
 	narrowed := current(m1).reg
+	owner := current(m1).ops.owner
+	sid, _, ok := m1.localSIDs.DecapSID(owner, "blue")
+	if !ok {
+		t.Fatal("expected a decap SID")
+	}
 	m1.Close(context.Background())
+	// Both headends are in scope, but this one targets the SID
+	// excluded by the new endpoint slot list.
+	const dependent = "10.1.8.0/24"
+	entry := &bpf.HeadendEntry{NumSegments: 1}
+	entry.Segments[0] = sid.As16()
+	if err := r.ops.CreateHeadendV4(dependent, entry, owner); err != nil {
+		t.Fatal(err)
+	}
+	if bare {
+		// An incomplete owner record prevents adoption. The fallback
+		// must not write back any of the groups it just removed.
+		r.ops.owner4["10.1.7.0/24"] = owner
+		r.ops.takeWrites()
+	}
 
 	narrowed.Scope.EndpointSlots = []uint32{33}
 	narrowed.Config = []byte(customGroupsConfig)
@@ -637,8 +898,17 @@ func TestRestoreRemovesOutOfScopeLocalSIDsUnderInputPolicy(t *testing.T) {
 	if sidOps := r.takeSIDOps(); len(sidOps) != 1 {
 		t.Fatalf("expected 1 out-of-scope local SID deletion at restore, got %v", sidOps)
 	}
-	if !installed(r.ops, "10.1.9.0/24") {
-		t.Fatal("in-scope restored headend was removed when pruning out-of-scope local SID")
+	if installed(r.ops, dependent) {
+		t.Fatal("headend outlived its restored local SID")
+	}
+	if bare {
+		writes := r.ops.takeWrites()
+		if slices.Contains(writes, "create v4 10.1.9.0/24") {
+			t.Fatalf("fallback reinstalled an unrelated headend: %v", writes)
+		}
+	}
+	if got := installed(r.ops, "10.1.9.0/24"); got == bare {
+		t.Fatalf("unrelated headend present=%t, fallback=%t", got, bare)
 	}
 }
 

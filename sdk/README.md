@@ -22,7 +22,7 @@ The FDB map layout remains 32 bytes, so existing pinned maps do not need migrati
 
 `headend_v4_map` and `headend_v6_map` are keyed by `struct headend_v4_key` and `struct headend_v6_key`: `{prefixlen, instance, addr}`, where `instance` is the vrf_id in big-endian and `prefixlen` counts its 32 bits ahead of the address prefix.
 The data plane looks a packet up in its ingress VRF (`tailcall_ctx.vrf_id`, 0 for a port with no access circuit) and never again in another VRF, so a lookup on a packet's destination uses `prefixlen` 64 (IPv4) or 160 (IPv6) with `instance` set to that vrf_id.
-`<vinbero/maps.h>` declares every shared map, so build data-plane plugins against these headers (`VINBERO_SDK_VERSION` 6): registration refuses an ELF whose headend map key has another type or size, and the kernel refuses any store into the read-only shared maps except `fdb_map`, `headend_l2_ext_map`, `tailcall_ctx_map` and `sr_policy_map`, where only the load-time validator stops a store (see the plugin SDK design notes).
+`<vinbero/maps.h>` declares every shared map, so build data-plane plugins against these headers (`VINBERO_SDK_VERSION` 7): registration refuses an ELF whose headend map key has another type or size, and the kernel refuses any store into the read-only shared maps except `fdb_map`, `headend_l2_ext_map`, `tailcall_ctx_map` and `sr_policy_map`. Of those four, the load-time validator refuses a store into `fdb_map`, `tailcall_ctx_map` and `sr_policy_map` whatever `ro_enforce` says, and into `headend_l2_ext_map` under `plugin validate` or `enforce` (a `warn` server logs it and attempts to load the plugin, which the kernel can still refuse; see the plugin SDK design notes).
 See [plugin-sdk.md](../docs/design/en/plugin-sdk.md#headend-map-keys) for a lookup example and the raw key layout.
 
 ## Slot ranges
@@ -61,6 +61,27 @@ unless another path's epilogue call or tail call happens to lie within those 64
 instructions (the check goes by distance in the object file, not by path). Make
 such a function `__always_inline`, or keep the `bpf_tail_call` in the
 entry (`docs/design/en/plugin-sdk.md`).
+
+When an `endpoint` plugin hands a packet to a built-in slot of
+`sid_endpoint_progs`, the built-in ignores the plugin SID's own
+`sid_aux_entry`, so behaviors that require their own aux (`End.X`, `End.DX2`,
+`End.DX2V`, `End.DT2`, `End.DT2M`, `End.M.GTP4.E`, `End.M.GTP6.E`, service
+proxies, uSID and `REPLACE-CSID`) drop the packet. `End.B6` and `End.B6.Encaps`
+drop only when an SRH is present, and otherwise pass the packet to the kernel.
+Built-in L3 decapsulation
+(`End.DT4`, `End.DT6`, `End.DT46`, `End.DX4`, `End.DX6`) reads the
+decapsulation VRF only from `plugin_endt_vrf_map`, which only a control-plane
+plugin allocating a local SID with `decap_vrf` populates; without that grant
+(including a plugin SID created with `vinbero sid create`), the packet is
+dropped. Built-in `End`, `End.AN` and `End.T` advance the segment list when
+the SRH is valid, `Segments Left > 0` and the Hop Limit is above 1. At the end
+of the segment list with the `USD` flavor, an IPv4 or IPv6 payload requires
+the same VRF grant without an SRH (reduced encap) and is dropped without it,
+an Ethernet payload passes unchanged, and with an SRH (`Segments Left == 0`)
+they decapsulate an IPv4 or IPv6 payload into the table of the ingress
+interface without a VRF grant. No API sets the `USD` flavor and a grant
+together: `vinbero sid create` sets the flavor alone, and a control-plane
+plugin's local SID sets the grant alone.
 
 The recommended way to write a plugin is the `VINBERO_PLUGIN(name)`
 macro, which generates a `SEC("xdp")` wrapper that always returns
@@ -133,7 +154,8 @@ Use this checkout for the documentation, examples, and Go packages.
    ```
    The daemon records the registration next to its state file and loads the
    same ELF into the same slot again each time it starts, until the plugin is
-   unregistered. Maps the plugin owns itself start empty after a restart.
+   unregistered. Maps the plugin owns itself start with the ELF's initial
+   contents after a restart.
 
 ## Plugin aux: passing config per SID
 
@@ -199,8 +221,17 @@ so only the slot that allocated it can touch it:
 vinbero plugin aux alloc  --map-type endpoint --slot 32 --json '{...}'
 vinbero plugin aux update --map-type endpoint --slot 32 --index 1 --json '{...}'
 vinbero plugin aux get    --map-type endpoint --slot 32 --index 1
+vinbero plugin aux list   --map-type endpoint --slot 32 --match-slot
 vinbero plugin aux free   --map-type endpoint --slot 32 --index 1
+vinbero plugin aux purge  --map-type endpoint --slot 32
 ```
+
+`PluginUnregister` does not free the slot's aux indices, and `purge` works
+only on a slot with no registered plugin (returning `FailedPrecondition` while
+one is registered): run `purge` after `vinbero plugin unregister`, or free
+indices individually beforehand. Any index a SID still refers to is kept and
+reported; until freed or purged, the next plugin registered in that slot
+inherits the slot's aux.
 
 Standalone aux entries are **not persisted across daemon restarts**
 unless `settings.pin_maps.enabled` is true —
@@ -245,6 +276,21 @@ error for a type with padding before a field.
   `pkg/bpf/plugin_slot_bench_test.go`
 - `examples/plugin-h-encaps/` - SRv6 H.Encaps of IPv4 written as a
   headend_v4 plugin; compared with the built-in H.Encaps by the same test
+- `examples/plugin-counter-l2/` - per-BD packet counter in a `headend_l2`
+  slot, handing off to built-in H.Encaps.L2
+- `examples/plugin-custom-sh/` - TX-side EVPN split-horizon filter in a
+  `headend_l2` slot using `<vinbero/headend_l2_helpers.h>`
+- `examples/plugin-custom-behavior/` - data-plane half of an
+  operator-defined endpoint behavior paired with `examples/cplane-custom-behavior/`,
+  handing off to built-in End.DT4 through a VRF grant
+- `examples/plugin-custom-cdplane-behavior/` - outer IPv6 source-prefix
+  endpoint policy in BTF aux paired with `examples/cplane-custom-cdplane-behavior/`,
+  handing off to built-in End.DT4
+- `examples/plugin-opaque-session/` - 32-bit SID argument check against
+  session parameters in raw aux paired with `examples/cplane-opaque-session/`,
+  handing off to built-in End.DT4
+- `examples/plugin-counter-evil/` and `examples/plugin-slot-evil/` -
+  negative validator fixtures checked by `make sdk-test-negative`
 
 ## Observability
 
@@ -254,7 +300,7 @@ error for a type with padding before a field.
   vinbero plugin list --type endpoint  # filter by PROG_ARRAY
   vinbero plugin list -v               # expand owned / shared RO / shared RW maps
   ```
-- Per-action global counters (RX / PASS / DROP / REDIRECT / ABORTED):
+- Global XDP and TC counters (ingress RX counted once, the four action totals PASS / DROP / REDIRECT / ABORTED, then split-horizon, BUM, decap, hand-over and drop-reason counters; the event counters can count one packet in several):
   ```
   vinbero stats show
   ```

@@ -127,7 +127,7 @@ static __always_inline int tc_take_copy(struct __sk_buff *skb)
         goto drop;
     struct bd_peer_key pk = { .bd_id = (__u16)bd_id, .index = (__u16)index };
     struct headend_entry *pe = bpf_map_lookup_elem(&bd_peer_map, &pk);
-    if (!pe || pe->flood_exclude || tc_peer_on_ac_segment(bd_id, index, skb->cb[4], skb->cb[3]))
+    if (!pe || (pe->flags & HEADEND_FLAG_FLOOD_EXCLUDE) || tc_peer_on_ac_segment(bd_id, index, skb->cb[4], skb->cb[3]))
         goto drop;
     if (pe->mode == SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED)
         return tc_do_single_pe_encap_red(skb, bd_id, index);

@@ -460,3 +460,14 @@ func TestEntriesByOwnerMatchesOwnedEntries(t *testing.T) {
 		t.Fatalf("EntriesByOwner(v6) = %v %v, want none", v6, err)
 	}
 }
+
+// The watcher can set a bit after a plugin publishes its declaration.
+// A successor comparing the declaration with the maps must see a match.
+func TestLocalCoverIsNotPartOfOwnerDeclaration(t *testing.T) {
+	key := ID{VRF: 6, Prefix: "10.0.0.0/24"}
+	held := bpf.HeadendEntry{GroupId: 7, Flags: bpf.HeadendFlagCoversLocal | bpf.HeadendFlagYieldsLocal}
+	got := desiredOf(map[ID]*bpf.HeadendEntry{key: &held}, []ID{key})
+	if len(got) != 1 || got[0].Entry.Flags != bpf.HeadendFlagYieldsLocal || held.Flags&bpf.HeadendFlagCoversLocal == 0 {
+		t.Fatalf("desired %+v, held flags %#x", got, held.Flags)
+	}
+}

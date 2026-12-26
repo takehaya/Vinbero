@@ -111,12 +111,8 @@ func TestReconcileTrackedReportsFailedWrites(t *testing.T) {
 	}
 }
 
-// A group's prober registration is part of what "unchanged" means. An SR
-// Policy change while the source locator is gone cannot rebuild the probe
-// journey and unregisters the group; registering the locator again under the
-// same prefix leaves the entries as they were, but must register the group
-// with the prober again.
-func TestReconcileTrackedRestoresProber(t *testing.T) {
+// A policy change does not need the source locator to refresh probes.
+func TestPolicyProbeSurvivesMissingSourceLocator(t *testing.T) {
 	fh := newFakeHeadend()
 	locs := locator.NewManager()
 	a := NewApplier(fh, locs, vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
@@ -136,8 +132,8 @@ func TestReconcileTrackedRestoresProber(t *testing.T) {
 	}
 	transport := []netip.Addr{netip.MustParseAddr("fd00:ee::1"), netip.MustParseAddr("fd00:ee::2")}
 	a.ApplyLocalSRPolicy(LocalSRPolicy(100, endpoint, transport, 0), false)
-	if _, ok := fp.registered[gid]; ok {
-		t.Fatal("setup: the policy change without a source locator kept the registration")
+	if _, ok := fp.registered[gid]; !ok {
+		t.Fatal("the policy change without a source locator lost the registration")
 	}
 
 	addTestLocator(t, locs, "fd00:1:1::/48")
@@ -146,7 +142,7 @@ func TestReconcileTrackedRestoresProber(t *testing.T) {
 	if !ok {
 		t.Fatal("prober registration not restored after the source locator came back")
 	}
-	if len(got) != 1 || len(got[0].Segments) != 1 || got[0].Segments[0] != transport[0] {
+	if len(got) != 1 || len(got[0].Transport()) != 1 || got[0].Transport()[0] != transport[0] {
 		t.Errorf("registration = %+v, want the new transport %v", got, transport[:1])
 	}
 }

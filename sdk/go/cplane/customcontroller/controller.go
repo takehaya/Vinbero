@@ -87,6 +87,7 @@ func inputEnvelope(data []byte) bool { return len(data) > 0 && data[0] == 0x08 }
 // It takes the configuration as given: a SID is allocated when Locator and Slot
 // are set and advertised when Prefix, VRF and NextHop are set too. Adapters
 // validate their own configuration, usually through Routing.Resolve, first.
+// A metadata error disables advertisements if the headend can still run.
 func NewWithConfig(config Config, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
 	return newController(config, client, log, false, false)
 }
@@ -117,11 +118,22 @@ func newController(config Config, client *cplane.Client, log func(cplane.LogLeve
 		config.HeadendPrefixes[i] = prefix.Masked()
 	}
 	config.AuxRaw = append([]byte(nil), config.AuxRaw...)
+	if config.advertises() {
+		if err := cplane.CheckAdvertisedMetadata(config.PrefixSIDSubSubTLVs, config.LargeCommunities); err != nil {
+			if config.ReceiveNone || noHeadend {
+				return nil, fmt.Errorf("the host would refuse every advertisement: %w", err)
+			}
+			config.advertiseWarning = "advertisements disabled: " + err.Error()
+		}
+	}
 	if client == nil {
 		return nil, fmt.Errorf("custom behavior requires a declaration client")
 	}
 	if log == nil {
 		log = func(cplane.LogLevel, string) {}
+	}
+	if config.advertiseWarning != "" {
+		log(cplane.LogWarn, config.advertiseWarning)
 	}
 	if config.ReceiveNone {
 		log(cplane.LogInfo, "headend scope has no IPv4 prefix; accepting no IPv4 routes")
@@ -169,7 +181,10 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 		if c.config.allocates() && !c.localSIDUnavailable && ev.Kind == cplane.EventLocalSID && ev.LocalSID.Name == localSIDName && ev.LocalSID.SID != "" {
 			c.allocatedSID = ev.LocalSID.SID
 			c.localSIDPending = false
-			c.advertisePending = c.config.advertises() && !c.advertiseUnavailable
+			// A SID event cannot discharge a pending withdrawal.
+			if c.config.advertises() {
+				c.advertisePending = !c.advertiseUnavailable
+			}
 		}
 	}
 	c.reconcile()

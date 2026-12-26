@@ -242,3 +242,63 @@ func TestCompositionExemptsOnlyEVPNKeptForRestart(t *testing.T) {
 		t.Fatal("new entries exceeded quota during restart")
 	}
 }
+
+func TestCompositionRetriesOnlyTheRefusedRoute(t *testing.T) {
+	for _, reason := range []string{"lease", "producer"} {
+		t.Run(reason, func(t *testing.T) {
+			const blocked = "10.7.0.0/24"
+			p, adv, m, _ := compositionVPNFixture(t, blocked, "10.8.0.0/24", "10.9.0.0/24")
+			key := vpnRoute(blocked, "").key()
+			if err := putComposition(p, &v1.PluginApplyChunk{DesiredRevision: 2}); err != nil {
+				t.Fatal(err)
+			}
+			if reason == "lease" {
+				if err := p.advertise.leases.Acquire(LeaseAdvertise, key, ownerB); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				adv.failOn = blocked
+			}
+			a, w := adv.counts()
+			m.DesiredRevision = 3
+			if err := putComposition(p, m); !acceptedWaiting(err) {
+				t.Fatalf("commit: %v", err)
+			}
+			for range 3 {
+				p.RetryPending()
+				if adds, drops := adv.counts(); adds-a != 2 || drops != w || p.advertise.LiveCount(p.owner) != 2 {
+					t.Fatalf("adds %d, withdrawals %d", adds-a, drops-w)
+				}
+			}
+			adv.failOn = ""
+			p.advertise.leases.ReleaseOwner(ownerB)
+			p.RetryPending()
+			if adds, drops := adv.counts(); adds-a != 3 || drops != w || p.PendingDeclarations() != 0 {
+				t.Fatalf("after release: adds %d, withdrawals %d, pending %d", adds-a, drops-w, p.PendingDeclarations())
+			}
+		})
+	}
+}
+
+func TestForwardingRetryKeepsRouteIndex(t *testing.T) {
+	p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24", "10.8.0.0/24")
+	m.DesiredRevision++
+	m.BgpAdvertisements = m.BgpAdvertisements[:1]
+	m.ForwardingHeadends = desiredComposition(2).ForwardingHeadends
+	adv.failWithdraw = "10.8.0.0/24"
+	if err := putComposition(p, m); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	idx := p.index
+	for range 3 {
+		p.RetryPending()
+		if idx == nil || p.index != idx {
+			t.Fatal("a single failed withdrawal rebuilt the route index")
+		}
+	}
+	adv.failWithdraw = ""
+	p.RetryPending()
+	if p.advertise.LiveCount(p.owner) != 1 || p.PendingDeclarations() != 0 {
+		t.Fatal("did not finish the withdrawal")
+	}
+}

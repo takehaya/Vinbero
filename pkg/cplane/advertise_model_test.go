@@ -983,7 +983,7 @@ var modelEvents = []modelEvent{
 	{name: "owner B lets the key go", id: "lease",
 		real: func(w *modelWorld) {
 			_, _ = w.p.advertise.Apply(context.Background(), ownerB, nil, unlimited)
-			w.p.retryAdvertiseReconcile()
+			w.p.retryOwnerRoutes()
 		},
 		model: func(s *modelState, _ modelObs) {
 			delete(s.bLease, bKey)
@@ -1059,7 +1059,7 @@ func (w *modelWorld) commitDuringEdit(d mDecl, vrf, rd string) {
 	w.wire.onAdv = func() {
 		started = true
 		w.p.mu.Lock()
-		before := w.p.commits
+		before := w.p.order.Load()
 		w.p.mu.Unlock()
 		go func() {
 			defer close(done)
@@ -1069,7 +1069,7 @@ func (w *modelWorld) commitDuringEdit(d mDecl, vrf, rd string) {
 		deadline := time.Now().Add(10 * time.Second)
 		for {
 			w.p.mu.Lock()
-			now := w.p.commits
+			now := w.p.order.Load()
 			w.p.mu.Unlock()
 			if now > before {
 				return
