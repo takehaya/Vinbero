@@ -1469,9 +1469,10 @@ func TestSourcesLateHandCountsForTheSuccessor(t *testing.T) {
 				steps:     []step{late(replay(6)), late(hand(adv, 7))},
 			},
 			{
-				name:  "an equal drop after a replay the old instance begins late",
-				steps: []step{late(replay(6)), see(adv, 7), drop(adv, 7)},
-				want:  []string{loss},
+				// One tracker knows that the group was declared from adv.
+				name:    "an equal drop after a replay the old instance begins late",
+				steps:   []step{late(replay(6)), see(adv, 7), drop(adv, 7)},
+				handoff: []string{loss},
 			},
 		} {
 			for _, handoff := range []bool{false, true} {

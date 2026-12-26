@@ -151,7 +151,12 @@ type sourcePath struct {
 	handed       []string
 	handedKey    string
 	handedDigest [32]byte
-	seen         *seenEvent
+	// prior is what the plugin was handed when the replay under way began,
+	// which emptied handed: the groups still installed were declared from
+	// it. Nil when the plugin was not shown the path then, once the replay
+	// hands the path in no context, and when no replay is under way.
+	prior *handedState
+	seen  *seenEvent
 	// lastSeq is the newest live event see recorded for the path: a
 	// dropped event older than it is superseded (dropped).
 	lastSeq uint64
@@ -232,6 +237,11 @@ type seenEvent struct {
 	contextKey string
 	digest     [32]byte
 	withdraw   bool
+}
+
+type handedState struct {
+	contextKey string
+	digest     [32]byte
 }
 
 type droppedEvent struct {
@@ -651,12 +661,18 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 // differs reports whether seq is the newest event seen for the path and
 // tells the plugin something other than what it was handed. An event that
 // puts the path in no context tells it nothing when it was not shown the
-// path either.
+// path either. While a replay has not handed the path yet, what the plugin
+// was handed before it counts: the installed groups were declared from that.
+// The replay's copy is then compared with the drop (hand), and a replay that
+// does not hand the path loses it (published).
 func (p *sourcePath) differs(seq uint64) bool {
 	s := p.seen
 	if s == nil || s.seq != seq {
 		// Superseded: the newer event is what the plugin will be handed.
 		return false
+	}
+	if p.handed == nil && p.prior != nil && s.shown() {
+		return s.digest != p.prior.digest || s.contextKey != p.prior.contextKey
 	}
 	if !s.shown() || p.handed == nil {
 		return s.shown() != (p.handed != nil)
@@ -954,6 +970,9 @@ func (t *sourceTracker) handLocked(key sdk.BGPPathKey, seq uint64, contexts []st
 	}
 	t.collideLocked(path, key)
 	path.handed, path.handedKey, path.handedDigest = contexts, contextKey, digest
+	if len(contexts) == 0 {
+		path.prior = nil
+	}
 	if path.lostSeq != 0 && seq > path.lostSeq && (t.replayStart > path.lostSeq || path.seen != nil && path.seen.seq == seq) {
 		// Current: the newest live event, or anything a replay that began
 		// after the drop hands. A copy from a replay that began before it
@@ -1028,7 +1047,7 @@ func markLeft(marks map[string]uint64, left []string, gen uint64) map[string]uin
 // forgetLocked drops a path the tracker has nothing to say about. The
 // caller holds t.mu.
 func (t *sourceTracker) forgetLocked(h uint64, path *sourcePath) {
-	if path.handed == nil && path.seen == nil && !path.collided && path.lostSeq == 0 && path.equalDrop == nil {
+	if path.handed == nil && path.prior == nil && path.seen == nil && !path.collided && path.lostSeq == 0 && path.equalDrop == nil {
 		delete(t.paths, h)
 	}
 }
@@ -1053,9 +1072,15 @@ func (t *sourceTracker) beginReplay(seq uint64) {
 		return
 	}
 	defer t.mu.Unlock()
+	// A replay that begins before the last one was published finds the
+	// groups declared before that one: prior stays.
+	restarted := t.unpublished
 	t.replayStart, t.overflowed = seq, false
 	t.unpublished, t.unordered = true, false
 	for h, path := range t.paths {
+		if !restarted && len(path.handed) > 0 {
+			path.prior = &handedState{contextKey: path.handedKey, digest: path.handedDigest}
+		}
 		path.handed, path.handedKey = nil, ""
 		t.forgetLocked(h, path)
 	}
@@ -1084,6 +1109,12 @@ func (t *sourceTracker) published(groups map[string]*outputGroup) (unshown []str
 		}
 		if path.equalDrop != nil && path.equalDrop.seq < t.replayStart {
 			path.equalDrop = nil
+		}
+		path.prior = nil
+		if ed := path.equalDrop; ed != nil && ed.shown && path.handed == nil {
+			// Dropped with the value the plugin had before the replay, which
+			// did not hand it again.
+			t.lostEqualDropLocked(h, path)
 		}
 		t.forgetLocked(h, path)
 	}
