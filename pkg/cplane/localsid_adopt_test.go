@@ -476,7 +476,7 @@ func testRestoredPluginAdoption(t *testing.T, failFor, bound time.Duration, want
 		if err := m.Add(&locator.Locator{
 			Name: "main", Prefix: netip.MustParsePrefix("fd00:1::/48"),
 			BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64,
-			Behavior: locator.BehaviorClassic,
+			Behavior: locator.BehaviorClassic, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe,
 		}); err != nil {
 			t.Fatal(err)
 		}
