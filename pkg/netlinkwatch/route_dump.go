@@ -44,6 +44,11 @@ func dumpTable(family int, table uint32, prime bool) ([]netlink.Route, error) {
 // route fn gets is valid only during the call. On an error other than
 // netlink.ErrDumpInterrupted, fn may have had a part of the routes.
 func dumpTableEach(family int, table uint32, prime bool, fn func(*netlink.Route)) error {
+	return dumpTableOnLinkEach(family, table, 0, prime, fn)
+}
+
+// A nonzero ifindex asks the kernel to filter the dump by output device.
+func dumpTableOnLinkEach(family int, table uint32, ifindex int, prime bool, fn func(*netlink.Route)) error {
 	s, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
 	if err != nil {
 		return fmt.Errorf("open a route socket: %w", err)
@@ -68,6 +73,9 @@ func dumpTableEach(family int, table uint32, prime bool, fn func(*netlink.Route)
 		req.AddData(msg)
 		req.AddData(nl.NewRtAttr(unix.RTA_TABLE, b))
 	}
+	if ifindex != 0 {
+		req.AddData(nl.NewRtAttr(unix.RTA_OIF, nl.Uint32Attr(uint32(ifindex))))
+	}
 	var parseErr error
 	// One route read into, rather than one allocated per route.
 	var r netlink.Route
@@ -78,7 +86,7 @@ func dumpTableEach(family int, table uint32, prime bool, fn func(*netlink.Route)
 			parseErr = err
 			return false
 		}
-		if ok {
+		if ok && (ifindex == 0 || r.LinkIndex == ifindex) {
 			fn(&r)
 		}
 		return true

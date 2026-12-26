@@ -122,6 +122,12 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 組み込みの endpoint (`sid_endpoint_progs` の組み込み slot) は、`tailcall_ctx.vrf_id` が 0 でなければ処理せずに drop します。local SID は global VRF の入口にだけ使えるためです。
 
+`endpoint` の plugin が `sid_endpoint_progs` の組み込み slot にパケットを渡すとき、組み込み側は `tctx->sid_entry` (`action` は plugin 範囲の `32..63`) に対して動き、plugin の SID の `sid_aux_entry` は読みません。
+
+- 固有の aux を要する組み込み behavior は aux が `NULL` になります。次の behavior はパケットを drop します: `End.X`、`End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M`、`End.M.GTP4.E`、`End.M.GTP6.E`、`End.AS`、`End.AD`、`End.AM`、`uN`、`uA`、`uT`、`REPLACE-CSID`、`End.LBS` / `End.XLBS`。`End.B6` と `End.B6.Encaps` は SRH があるときだけパケットを drop し、SRH が無ければ kernel に渡します。
+- 組み込みの L3 decapsulation (`End.DT4`、`End.DT6`、`End.DT46`、`End.DX4`、`End.DX6`、SRH の有無を問わない) は、decapsulation 先の VRF を `plugin_endt_vrf_map[sid_entry.aux_index]` だけから読みます。この grant を書くのは `decap_vrf` 付きで local SID を確保した control plane plugin だけで、grant が無ければ `vinbero sid create` で作った plugin の SID も含めて入口の table にフォールバックせず drop します。
+- SRH が正しく `Segments Left > 0` のとき、組み込みの `End`、`End.AN`、`End.T` は Hop Limit が 1 以下ならパケットを drop し、2 以上なら segment list を進めます。`USD` flavor の plugin SID で segment list の終端に達したときは、SRH 無し (reduced encap) では IPv4 / IPv6 の payload に `plugin_endt_vrf_map` の VRF grant が必要で、無ければ drop します。Ethernet の payload はそのまま通します。SRH あり (`Segments Left == 0`) では VRF grant 無しに入口 interface の table で IPv4 / IPv6 の payload を decapsulate します。`USD` flavor と grant を同時に設定する API はありません。`vinbero sid create` は flavor だけを、control plane plugin の `LocalSID` は grant だけを設定できます。
+
 種類をまたぐ tail call を拒否するのは、`struct tailcall_ctx` の union を endpoint と headend の program が別の型として読むためです。endpoint の plugin から H.Encaps に渡すと、SID の flavor が segment 数として読まれ、segment は同じ CPU が直前に処理した別のパケットのものになります。組み込みの program の側でも `dispatch_type` を確かめ、種類の合わない context なら drop します。headend の 3 つの PROG_ARRAY の間では tail call できますが、渡す先の program が読む形のパケットであることは plugin が確かめてください。たとえば `headend_l2` の slot では `l3_offset` が 0 なので、VLAN タグの付いたフレームを `headend_v4_progs` の H.Encaps に渡すと、IPv4 ヘッダを誤った位置から読みます。
 
 `VINBERO_PLUGIN` を使う場合は `return XDP_DROP;` のように素の return で OK — ラッパーが必ず `tailcall_epilogue` を通します。`TAILCALL_PARSE_SRH` など直書きしたい高度なケースでは `SEC("xdp") int name(...)` を自分で書き、手動で `tailcall_epilogue` を呼んでください。
@@ -135,7 +141,10 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 プログラムは `SEC("xdp")` でなければなりません。型を示さない section 名 (`SEC("plugin")` など) の program は、XDP として検査し load します。cilium/ebpf は section 名を前方一致で型に結び付けるので、`SEC("tc_acl")` や `SEC("socket_filter")` のように別の型の名前で始まる section はその型になり、拒否します。`SEC("tc")` などのほかの型と、`SEC("xdp/devmap")`、`SEC("xdp/cpumap")`、`SEC("xdp.frags")` は拒否します。ELF が宣言する map の型も、XDP の program が使えるもの (`HASH`、`ARRAY`、`LPM_TRIE`、`RINGBUF` などと、それらの per-CPU 版や LRU 版、map-in-map) と、作られるだけで XDP の program からは使えない `STACK_TRACE` に限ります。`STRUCT_OPS`、`SK_STORAGE`、`CGROUP_ARRAY` などは、使っていなくても拒否します。map-in-map の内側の map も同じです。
 
-`tailcall_epilogue` を通らない return の検査は簡易なものです。entry の関数の exit 命令の手前 64 命令以内に `tailcall_epilogue` か `bpf_tail_call` の呼び出しがあるかどうかだけを、命令の並び順で見ます。別の経路の呼び出しの近くにある素の return や、`bpf_tail_call` が失敗した後の素の return は通ってしまい、その経路のパケットは統計に数えられません。逆に、`tailcall_epilogue` を呼ぶ `__noinline` の関数を通して return する entry (`return finish(ctx, action);`) は、どの経路も epilogue を通るとしても、その exit の手前 64 命令以内にほかの経路の `tailcall_epilogue` か `bpf_tail_call` の呼び出しがなければ拒否します。検査は entry の関数の中の呼び出ししか見ないためです。そのような関数は `__always_inline` にするか、`tailcall_epilogue` を呼ばずに action を返す関数にして、entry で `return tailcall_epilogue(ctx, finish(ctx, action));` と書いてください。`finish` の中でも epilogue を呼ぶと、1 つのパケットを 2 回数えます。確実に数えるには `VINBERO_PLUGIN` を使ってください。
+確実に統計を数えるには `VINBERO_PLUGIN` を使ってください。`tailcall_epilogue` を通らない return の静的検査は、entry 関数の各 exit 命令の手前 64 命令以内に `tailcall_epilogue` か `bpf_tail_call` の呼び出しがあるかだけを命令の並び順で見ます。
+
+- 数えずに通る例: 別の経路の呼び出しから 64 命令以内にある素の return や、`bpf_tail_call` が失敗した後の素の return は検査を通り、その経路のパケットは action と slot のカウンタに入りません (`RX_PACKETS` には入ります)。
+- epilogue を通るのに拒否される例: `tailcall_epilogue` を呼ぶ `__noinline` の関数で return する entry (`return finish(ctx, action);`) は、entry 関数の中の呼び出ししか見ないため、64 命令以内に別経路の呼び出しが無ければ拒否されます。`finish` を `__always_inline` にするか、`finish` では epilogue を呼ばずに action だけ返して entry で `return tailcall_epilogue(ctx, finish(ctx, action));` と書いてください。両方で epilogue を呼ぶと 1 パケットを 2 回数えます。
 
 CLI で事前チェック可能:
 
@@ -160,7 +169,7 @@ vinbero plugin validate --prog plugin.o --program my_plugin --type endpoint
 | parser が参照のたびに複製するものの合計 (展開後の大きさ) | 128 MiB |
 | parser が名前で引く symbol と `.kconfig` の変数名の合計 ((relocation と命令の数) × 最も長い symbol 名、relocation の数 × `.kconfig` の変数名の合計) | 4 GiB |
 
-複製されるのは、section・symbol・型の名前、`.BTF.ext` の見出しごとの section 名、CO-RE の access string、program ごとのコード、グローバル変数ごとの型です。parser が変数にしない `static` や hidden の変数は数えません。section と symbol の名前は最も長いもの、型の名前、`.BTF.ext` の section 名と CO-RE の access string は参照する文字列の長さ、コードは実行可能な section の大きさの合計、型は `.BTF` を展開したときの大きさ (型、member、引数の数から求めます) で見積もります。line info のソース行は 1 回しか複製されないので数えません。parser は relocation ごとと、section の中の関数呼び出し (relocation を持たずに呼び出し先の名前を引きます) ごとに symbol の名前で表を引き、未定義の symbol を読む命令ではその名前を `.kconfig` のすべての変数の名前と比べます。長い名前と多くの relocation を組み合わせた ELF は parser を数十秒から数分止めるので、その積を制限し、`.kconfig` の変数の名前の長さも制限します。relocation の数は `SHT_REL` の section の大きさを 16 byte で、命令の数は実行可能な section の大きさを 8 byte で割って数えます。このため、BTF の大きい ELF ほど置けるグローバル変数は減ります (`.BTF` が 18 KB なら 1 個あたり 60 KB 前後)。parser はデータ section ごとにその BTF の型を名前で引きます。1 回引くたびに同じ名前の型をすべてたどり、ほかの flavour を 1 個ずつ取り除くので、1 つの名前に数万個の flavour があると 1 回ごとに 0.1 秒以上止まります。Linux 7.0 の kernel 全体の BTF でも、同じ名前の型は多くて 272 個です。名前で引かれない名前は制限しません。clang は関数 `f` の中の `bpf_printk` ごとに書式文字列を `f.____fmt.N` と名付け、これらはすべて `f._` として数えられるためです。
+展開後の大きさの上限は、parser が参照ごとに複製するものを見積もります。section 名、symbol 名、型名、`.BTF.ext` の section 名、CO-RE の access 文字列、各 program のコード、各グローバル変数の型です。section 名と symbol 名は最も長いものを、型名、`.BTF.ext` の section 名、CO-RE の access 文字列は参照先の長さを、コードは実行可能な section の大きさを、型は `.BTF` を型・member・引数の数から decode した大きさを数えます。型・member・引数が多い `.BTF` ほど、置けるグローバル変数は減り、18 KB の `.BTF` では 1 個あたり約 60 KB に相当します。文字列 table だけが長くなった `.BTF` でも、1 個あたりのこの量は変わりません。変数にならない `static` や hidden の変数は数えません。名前検索の見積もりは、`SHT_REL` の 16 byte を再配置 1 件、実行可能な section の 8 byte を 1 命令と数えます。見積もりの係数は `pkg/bpf/plugin_elf.go` のコメントにあります。同じ名前の型を 512 個までに限るのは、parser・validator・server が名前で引く型だけです (Linux 7.0 の kernel 全体の BTF でも最大 272 個)。clang が関数 `f` の中の `bpf_printk` の書式文字列に付ける `f.____fmt.N` (`f._`) のように、名前で引かれない型は制限対象外です。
 
 次の ELF も拒否します。
 
@@ -171,7 +180,19 @@ vinbero plugin validate --prog plugin.o --program my_plugin --type endpoint
 - `.BTF`、`.BTF.ext`、`.maps` のどれかが 2 つ以上ある。
 - 64 bit の ELF でない。
 
-付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満、複製の合計が 2 MiB 未満です。上限の範囲で最も重くなるように作った ELF は、深い型の連鎖でも 16 MiB の relocation でも、それぞれ parse に 250 MB 前後のメモリを使いました。これに上限 128 MiB の複製が加わります。これらを 1 つにまとめた ELF は測っていません。サーバーは登録を 1 件ずつ処理します。
+付属のサンプルは ELF が 100 KB 未満、`.BTF` が 18 KB 未満、複製の合計が 2 MiB 未満です。上限の範囲で最も重くなるように作った ELF は、深い型の連鎖でも 16 MiB の relocation でも、それぞれ parse に約 250 MB のメモリを使い、さらに最大 128 MiB の複製が加わります。これらをすべて組み合わせた ELF は測定していません。サーバーは登録を 1 件ずつ処理します。
+
+#### 静的解析の上限
+
+ELF の parse が通った後、制御フローと pointer の dataflow 解析 (`pkg/bpf/plugin_dataflow.go`) は、kernel または解析器の上限を超える program を拒否します。
+
+| 対象 | 上限 | 拒否時のメッセージ |
+|---|---|---|
+| program が参照する map の数 | 64 | `it uses more than 64 maps, which the kernel does not load` |
+| program の命令数 | 1,000,000 | `it has more than 1000000 instructions, which the kernel does not load` |
+| program の関数数 (entry と subprogram の合計) | 256 | `it has more than 256 functions, which the kernel does not load` |
+| basic block の数 | 65,536 | `its control flow is too complex to analyse (more than 65536 basic blocks)` |
+| dataflow 解析の step 数 (BTF の `kptr` 走査と外側 frame の追跡を含む) | 8,000,000 | `its control flow is too complex to analyse (more than 8000000 steps)` |
 
 ### 利用可能な共有 map
 
@@ -186,9 +207,31 @@ plugin が同名で宣言するとロード時に vinbero の実 map に差し�
 
 以前の版は `sr_policy_map` も plugin 自身の空の map にしていました。今は実際の map なので、その複製に書き込んでいた plugin は、`ro_enforce=warn` でも登録で拒否されます。起動時に登録の記録から plugin を読み込み直すときも同じです。
 
-plugin ELF が RO カテゴリの map に write 命令 (`BPF_ST` / `BPF_STX` / `BPF_ATOMIC`) か、map に書く helper の呼び出しを含んでいると、Phase 2 の asm レベル静的検証 (`pkg/bpf/plugin_validate.go::checkROWrites`) が **load 前に検出**します。検査は、pointer がどの map を指し得るかを制御フローに沿って求めます (`pkg/bpf/plugin_dataflow.go`)。`bpf_map_lookup_elem` の戻り値、register 間の移動と加減算、stack への退避、BPF-to-BPF 関数の引数と戻り値を追い、分岐の合流点では両方の経路の map を合わせます。どれか 1 つの経路でも RO map を指し得る書き込みは拒否します。loader が CO-RE の再配置で offset を書き換える stack の読み書きは、どの位置か分からないものとして扱います。定数は値として追い (64 bit の即値も、symbol や CO-RE の再配置が付いていなければ定数です。定数どうしの四則演算、shift、論理演算の結果も定数です。符号拡張の `mov` と符号付きの除算は値を追いません)、定数どうしを比べる分岐は通る側だけを見ます。8 byte より短い単位で stack に退避した定数と、経路によって違う定数が合流した後の値は、定数として追いません。`bpf_map_lookup_elem` の結果を 0 と比べた分岐では、stack に退避した同じ値の写しも 0 か pointer かが決まります。stack の 1 つの位置にしか向かない pointer を通した store は、`R10` からの store と同じくその位置の前の値を置き換えます。pointer の入った位置の一部 (`__u32` の半分など) に書くと、kernel と同じくその位置は数値になります。pointer どうしの差、整数の `__kconfig` 変数、`.ksyms` の宣言で整数を返す kfunc の戻り値、pointer を返す helper (lookup、`bpf_ringbuf_reserve`、socket や storage を返すものなど) 以外の helper の戻り値、kptr を持たない値の map から 8 byte で読んだ値は数値です。`bpf_map_lookup_elem` の結果を 0 と比べた後の pointer と、stack や関数への pointer は 0 ではないので、`__noinline` の関数に渡した先でも、0 と比べる分岐は 0 でない側だけを見ます。callback を受け取る helper (`bpf_loop`、`bpf_for_each_map_elem`、`bpf_timer_set_callback`、`bpf_find_vma`、`bpf_user_ringbuf_drain`) のほかは、引数の register に関数のアドレスが残っていても、その関数を呼ばないものとして扱います。kernel が数値にする演算 (加減算と `mov` 以外の演算、32 bit の演算、byte order の変換) の結果も数値で、pointer から値の分からない数値を引いた結果は元の map を指す pointer です。byte order の変換は定数を定数のまま変えます。helper が stack に書く範囲は、長さの引数が定数なら、その長さまでです。大きさの決まった出力 (`bpf_check_mtu` の `mtu_len`、`bpf_strtol` の結果、dynptr) は、その大きさまでです。queue や stack の map の `bpf_map_peek_elem` / `bpf_map_pop_elem` は、map の値の大きさまで書きます (map-in-map なら中の map の値の大きさ。大きさが分からなければ、退避した pointer をすべて未解決にします)。一度も書いていない stack の位置から読む値は、kernel と同じく数値です。このため、`__noinline` の関数に `&p` を渡して pointer を入れさせる書き方を通します。map や stack から 8 byte より短い単位で読んだ値は数値です。どこか分からない stack の位置に書いた数値は、stack から読むどの値にも数値として加わるだけで、退避した pointer を未解決にはしません。加わるのは、その store より前に読む値にもです。context から読んだ値と、helper が stack に書いた byte は pointer でもあり得るものとして扱うので、どこか分からない位置に書くと、退避した pointer を未解決にします。このため、そのような store のある program では、stack に退避して読み戻した定数を定数として追いません。`bpf_ringbuf_reserve` が返すのは、渡した ring buffer の中の memory です。callback は、どの呼び出しにどの関数が渡り得るかを関数ごとに区別します。区別するのは、program がアドレスを取る関数のうち、命令の並びで先に出てくる 63 個までです。それより後の関数は、どの callback にもなり得るものとして扱います。このため、64 個目以降の関数を callback にして呼び出し元の関数の stack への pointer を渡すと、callback が呼び出し元の関数自身でもあり得るので、呼び出し元の関数を、自分の stack への pointer を渡して自分を呼ぶ関数として拒否することがあります。
+#### RO map への書き込みの検査
 
-次の書き方は、実際には RO map に書かないとしても検査が区別できないので拒否します。pointer が integrity map を指し得る場合は、`ro_enforce=warn` でも登録できません。integrity map でない RO map なら、`warn` では log に残して load に進みます。error は、pointer が経路や呼び出し元によって別の memory も指し得ることを示します。
+plugin を load する前に、validator は plugin が RO カテゴリの map に書けないことを確かめます (`pkg/bpf/plugin_validate.go::checkROWrites`)。`vinbero plugin validate` は同じ検査を server なしで行います。拒否するのは次のものです。
+
+- どれか 1 つの経路で RO map を指し得る pointer を通した store (`BPF_ST`、`BPF_STX`、`BPF_ATOMIC`)
+- そのような pointer を、helper が書き込む引数に渡す呼び出し (下の helper の段落を参照)
+- entry の本体で、書き込み先を既知の map か stack に絞れない store。パケットに直接書き込む処理は `sdk/examples/plugin-end/` の `plugin_end_process` のように `__noinline` の関数に入れてください。
+- entry の本体で、一覧にある helper の出力先を特定できない呼び出し。`bpf_xdp_load_bytes` の出力先がパケット内だと分かれば、この検査は通ります。
+
+RO map の値を読むこと、読むだけの helper の引数 (lookup の key や `bpf_xdp_store_bytes` の入力) に渡すこと、program 自身の stack (`R10`) に書くことは拒否しません。RO map の値を変えて使うときは、先に stack か plugin 自身の map に写してください。
+
+pointer がどこを指し得るかは、制御フローに沿って追います。`bpf_map_lookup_elem` の戻り値、register 間の移動と pointer の加減算、stack への退避、BPF-to-BPF 関数の引数と戻り値です。経路が合流する点では、両方の map を合わせます。定数は値として追うので、定数どうしを比べる分岐は成り立つ側だけをたどります。lookup の結果を 64 bit の `JEQ` か `JNE` で 0 と比べたときだけ、NULL と非 NULL の経路を分けます。同じ値として追っている stack 上の写しにもこの判定が及びます。symbol や CO-RE の再配置を持つ即値、符号拡張する `mov`、符号付き除算は定数として扱いません。
+
+この検査は kernel の verifier より粗いところがあり、RO map に書かないコードを拒否することがあります。
+
+- `__noinline` の関数は、すべての呼び出し元で 1 つの解析状態を共有します。各呼び出しの引数と戻り値をそこに合わせ、状態が変わると関数の block を解析し直します。
+- 関数自身の stack frame で書き込み先が 1 か所に定まると、store はその位置の値を置き換えます。そこに退避した pointer の一部を書き換えると数値になります。呼び出し元の stack frame への store では、新旧両方の値を考慮します。8 byte 未満の値は単なる数値です。offset が不明な store (変数の添字や CO-RE の再配置) は、store より前も含め、stack のどの読み込みにも影響し得ます。
+- helper が stack に書く範囲は、長さが定数ならその長さまで、固定の出力ならその大きさまで、`bpf_map_peek_elem` / `bpf_map_pop_elem` なら queue や stack の map の値の大きさまでです。
+- context から読んだ値と、helper が stack に書いた byte は、pointer かもしれないものとして扱います。
+- callback として区別するのは、program が address を取る関数のうち、命令の順で最初の 63 個だけです。それより後の関数はどれでもあり得るものとして扱うので、64 個目以降の関数を callback にして呼び出し元の stack の pointer を渡すと、自分自身を呼ぶ関数として拒否されることがあります。
+- pointer 同士の差、kfunc が返した整数、kptr を含まないと判定できた map からの 8 byte の読み取りは数値として扱い、ring buffer の予約領域はその map に属します。呼び出した helper が使わない引数に残った address は、関数を呼んだことを意味しません。
+
+`vinbero plugin validate` は、報告した RO 違反があれば必ず失敗します。server では `settings.validate.ro_enforce` で、書き込みを log に残して load を試みる `warn` (既定) と、登録を拒否する `enforce` を選びます。`warn` の後の load も kernel の verifier を通るので、program が拒否されることがあります。**integrity map** に届き得る書き込みは `warn` でも登録を拒否します。entry の本体で store の書き込み先や一覧にある helper の出力先が不明な場合も同じです。integrity map は dispatch と scope の検査が中身を信頼する read-only の共有 map (`pkg/bpf/plugin_validate.go`) です。該当するのは `fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`esi_peer_map`、`mup_uplink_v4_map`、`mup_uplink_v6_map`、`tailcall_ctx_map`、`sid_aux_map`、`sid_function_map`、`sr_policy_map` です。4 本の plugin 用 `PROG_ARRAY` は read-only ではないので、この検査の対象外です。宣言した中身と tail call は別に検査します。
+
+この検査が拒否する書き方と、その代わりの書き方を次の表に挙げます。pointer が別の経路や別の呼び出し元では別のメモリを指し得るときは、エラーがそのことを示します。検査はそれらを区別しません。厳密な規則は `pkg/bpf/plugin_dataflow.go` のコメントにあります。
 
 | 拒否される書き方 | 代わりの書き方 |
 |---|---|
@@ -205,19 +248,23 @@ plugin ELF が RO カテゴリの map に write 命令 (`BPF_ST` / `BPF_STX` / `
 | 初期化していない `p` を `__noinline` の関数に `&p` で渡して pointer を入れさせ、NULL を確かめた後の `p` を、0 と比べる別の関数に渡して helper の長さを決める (書いていなかった位置の値が数値として残り、NULL の確認で消えない) | `p` を先に `NULL` で初期化する |
 | `__noinline` の関数が、呼び出し元の stack にある pointer を読んで書き込み、その後で同じ位置に RO map の pointer を書く (関数が呼び出し元の stack に書く値は、関数の中のどの読み取りにも届くものとして扱う) | 新しい pointer は戻り値で返すか、関数を `__always_inline` にする |
 
-entry body で書き込み先を解決できない場合 (kfunc が返した pointer など) は保守的に reject しますが、subprogram 内で未解決の書き込みは対象外です。パケットへの書き込みも entry body では解決できない書き込みになるため、パケットを書き換える処理は `__noinline` の subprogram に置きます (`sdk/examples/plugin-end/` の `plugin_end_process`)。CLI (`vinbero plugin validate`) は常に enforce で動き、サーバー側は段階導入のため `settings.validate.ro_enforce` で `warn` (audit ログのみ、デフォルト) と `enforce` (RPC 拒否) を切替できます。BPF stack (`R10` = frame pointer) への書き込みはローカル変数のためのもので map 書込ではないので除外されます。
-
-helper の呼び出しは、helper が書き込む引数ごとに検査します (`pkg/bpf/plugin_validate_helpers.go` の一覧)。`bpf_map_update_elem` などが変える map だけでなく、`bpf_xdp_load_bytes` の出力先、`bpf_fib_lookup` の `params`、`bpf_check_mtu` の `mtu_len` のような memory 引数に RO map の値の pointer を渡すと拒否します。読むだけの引数 (lookup の key、`bpf_xdp_store_bytes` の入力など) には渡せます。`bpf_map_peek_elem` の値の引数は、map が queue や stack なら取り出した値の書き込み先なので拒否し、Bloom filter (Bloom filter を入れた map-in-map から lookup したものを含む) なら探す値の読み取りなので渡せます。一覧に無い helper と kfunc は、どの引数にも書き込むものとして扱います。kfunc の引数の数は、ELF の `.ksyms` にある宣言で決めます。loader が kernel の宣言と照らし合わせるのはこの宣言です。`.ksyms` で 2 回宣言した kfunc と、`.ksyms` で宣言していない名前の呼び出しは、どの引数にも書き込むものとして扱います。`__noinline` の関数の引数は、すべての呼び出しのものを合わせて扱います。1 つの関数を、RO map の値を読む呼び出しと、自分のバッファに `bpf_xdp_load_bytes` で書き込ませる呼び出しの両方に使い、同じ引数で pointer を渡すと、RO map への書き込みとみなして拒否します。関数を用途ごとに分けるか `__always_inline` にしてください。RO map の値を書き込む引数に使いたいときは、stack の変数か plugin 自身の map に写してから渡します。`bpf_for_each_map_elem` の callback は、渡した map の key と値への pointer を引数に受け取ります。検査は callback の中もたどり、RO map の値を読むだけの callback は通し、その値に書く callback は拒否します。
-
-ある経路で書き込み先を解決できない register (kfunc が返した pointer など) は、entry body では、ほかの経路で map を指していても解決できない書き込みとして拒否します。RO map のうち integrity map を指し得る書き込みは、ほかの経路で別の RO map を指していても `ro_enforce=warn` で登録できない書き込みとして扱います。
+helper の呼び出しは、書き込む引数ごとに検査します (`pkg/bpf/plugin_validate_helpers.go`)。書き込む引数に RO map の値を渡したいときは、先に stack か plugin 自身の map に写してください。`bpf_map_update_elem` などの map を書き換える helper だけでなく、`bpf_xdp_load_bytes` の出力先、`bpf_fib_lookup` の `params`、`bpf_check_mtu` の `mtu_len` のような出力引数に RO map の値の pointer を渡す呼び出しも拒否します。lookup の key や `bpf_xdp_store_bytes` の入力など、読むだけの引数には渡せます。`bpf_map_peek_elem` の値の引数は、queue や stack の map では出力先なので拒否し、Bloom filter (Bloom filter の map-in-map から引いたものを含む) では検索入力なので許可します。一覧に無い helper と kfunc は全引数に書き込むものとして扱いますが、引数を解決できない場合も、RO map を指し得るときだけ拒否します。kfunc の引数の数は ELF の `.ksyms` に 1 つだけある宣言から決め、宣言が無い場合、重複する場合、引数が 8 byte を超えるなど宣言から引数を決められない場合も全引数 register を書き込み扱いにします。`bpf_for_each_map_elem` は callback の中もたどり、RO map の key と値を読むだけの callback は通して書き込みは拒否します。
 
 #### 共有 map の中身は宣言できない
 
 ELF が共有 map (RO と RW の両方) に `.values` などで中身を宣言していると、`ro_enforce` の設定に関係なく登録を拒否します。PROG_ARRAY の中身は、program ではなく loader が差し替え後の実 map に書き込むので、登録した slot とは別の slot にある組み込みの program まで置き換わります。それ以外の共有 map も、中身は vinbero が管理するので宣言できません。`<vinbero/maps.h>` の宣言は中身を持たないので、そのまま使えます。
 
-plugin 独自の map-in-map (`ARRAY_OF_MAPS` / `HASH_OF_MAPS`) の `.values` に共有 map を入れた ELF も、同じく拒否します。静的検査は内側の map への書き込みを外側の map への書き込みとみなすので、共有 map への書き込みを見落とすためです。plugin 独自の map は入れられます。
+plugin 独自の map-in-map (`ARRAY_OF_MAPS` / `HASH_OF_MAPS`) の `.values` に共有 map を入れた ELF も、同じく拒否します。静的検査は内側の map への書き込みを外側の map への書き込みとみなすので、共有 map への書き込みを見落とすためです。plugin 独自の map は入れられます。plugin 独自の `PROG_ARRAY` の `.values` に `--program` 以外の program を入れた ELF も拒否します。load と検査の対象は `--program` だけだからです。
 
-1 つの ELF に複数の program を入れて、別々の slot に名前で登録できます。kernel に load するのは `--program` で指定した 1 本だけで、検査もその program に対して行います。program どうしが同じ `__noinline` の関数を使い、引数で tail call 先の PROG_ARRAY を選ぶ場合、引数が定数なら、検査は program ごとに選ばれる側だけを見ます。パケットなど実行時に決まる値で選ぶと、どちらの PROG_ARRAY にも tail call し得るものとして扱います。選ぶ先が endpoint と headend の PROG_ARRAY にまたがると、どの種類の slot でも拒否します。headend の 3 つの PROG_ARRAY の間で選ぶ関数は、headend の slot なら通ります。8 byte より短い stack の変数 (`volatile __u32` など) に入れた定数、別の `__noinline` の関数が pointer を通して呼び出し元の stack に書いた定数 (`set_kind(&slot, 1)` など。関数が呼び出し元の stack に書いた値は前の値に足したものとして扱います)、その関数がどこかの呼び出しで書く位置から読んだ定数 (書くのが読んだ後の呼び出しでも、関数が書く位置は、その関数のどの呼び出しでも書かれ得るものとして扱います)、定数と実行時に決まる値を組み合わせた値 (`kind & x` など)、実行時に決まる stack の位置 (添字が変数の stack の配列など) に数値を書く program で stack に退避した定数 (その位置がどこか分からないので、stack から読むどの値にもその数値が加わります)、長さが定数でない helper の出力先より上に退避した定数 (helper を包む `__noinline` の関数を違う定数の長さで呼ぶと、引数はすべての呼び出しを合わせて扱うので長さは定数でなくなり、出力先から frame の上端までが書き換わり得るものとして扱います)、1 つの program の中で経路によって違う定数 (`if (x) return pick(ctx, 1); return pick(ctx, 2);` を clang が 1 つの呼び出しにまとめたものなど) は、実行時に決まる値として扱います。1 つの program からは、どの経路でも同じ定数を引数そのものとして直接渡し、関数の中でもその引数で選んでください。plugin 独自の PROG_ARRAY に、指定した program 以外の program を `.values` で入れた ELF は、その program を load しないので拒否します。
+1 つの ELF に複数の program を入れて別々の slot に名前で登録できますが、load と検査の対象は `--program` の 1 本だけです。複数の program が共有する `__noinline` の関数で引数から tail call 先の `PROG_ARRAY` を選ぶときは、1 つの program の中ではどの経路でも同じ定数を引数に直接渡し、関数の中でその引数によって分岐してください。そうすれば検査は program ごとに選ばれる側だけをたどります。引数が実行時に決まる値とみなされると、検査が到達する `bpf_tail_call` のたびに、その引数が持ち得るすべての `PROG_ARRAY` を宛先とし得るものとして扱います。endpoint と headend の `PROG_ARRAY` が混ざればどの種類の slot でも拒否し、headend の 3 本の間だけなら headend の slot で通ります。次の値は実行時に決まる値として扱われます。
+
+- 8 byte より短い stack の変数 (`volatile __u32` など) に入れた定数
+- 別の `__noinline` の関数が pointer を通して呼び出し元の stack に書き、その位置の前の値と合わさった定数 (`set_kind(&slot, 1)` など)
+- その関数がいずれかの呼び出し (読んだ後の呼び出しを含む) で書き込む stack の位置から読んだ定数
+- 定数と実行時の値を組み合わせた値 (`kind & x` など)
+- 実行時に決まる stack の位置 (添字が変数の配列など) に数値を書く program で stack に退避した定数
+- 長さが定数でない helper の出力先より上に退避した定数 (helper を包む `__noinline` の関数を異なる定数の長さで呼ぶ場合を含む)
+- 1 つの program の中で経路ごとに異なる定数 (`if (x) return pick(ctx, 1); return pick(ctx, 2);` を clang が 1 つの呼び出しにまとめた場合など)
 
 以前の版で登録し、記録が残っている plugin も、起動時に同じ検査を受けます。拒否された plugin の slot は空のままになり、その理由が warn のログに出ます。
 
@@ -236,7 +283,7 @@ RO の 28 本のうち 24 本は `BPF_F_RDONLY_PROG` 付きで作ります。こ
 
 これを止めるのは上の静的検査で、RO の 28 本のどれかの値をこれらの引数に渡す plugin を拒否します。integrity map でない map については、ほかの書き込みと同じく `ro_enforce=warn` では log に残すだけです。
 
-残る 4 本のうち `fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map` は vinbero 自身の program が書くので flag を付けられません。`sr_policy_map` はどの program も書きませんが、data plane の定義にはまだ flag が付いていません。4 本とも、plugin の書き込みを止めるのは静的検査だけです。このうち integrity map の 3 本 (`tailcall_ctx_map`、`fdb_map`、`sr_policy_map`) への書き込みは、見つかれば `ro_enforce` によらず validator が拒否します。
+残る 4 本のうち、vinbero 自身の program が書くのは `fdb_map` と `tailcall_ctx_map` だけです。`headend_l2_ext_map` と `sr_policy_map` を書くのは control plane で、vinbero 自身の program はどちらも書きません。vinbero 自身の program は `headend_l2_ext_map` を読んで値の pointer を global 関数の `tc_bum_clone_slot` に渡します。この 2 本には flag がありません。4 本とも、plugin の書き込みを止めるのは静的検査だけです。このうち integrity map の 3 本 (`tailcall_ctx_map`、`fdb_map`、`sr_policy_map`) への書き込みは、見つかれば `ro_enforce` によらず validator が拒否します。
 
 **破壊的な変更**: 24 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 4 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上の表の helper による書き込みだけになります。out-of-tree の plugin は次のように直します。
 
@@ -246,7 +293,7 @@ RO の 28 本のうち 24 本は `BPF_F_RDONLY_PROG` 付きで作ります。こ
 
 **起動時の load**: 登録の記録から load し直すときにも、この節と「戻りの契約」の規則 (RO map への書き込み、種類をまたぐ tail call、`SEC("xdp")` 以外の program など) を検査します。更新の前に、記録してある plugin を `vinbero plugin validate --type <種類>` で確かめてください。
 
-**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、aux の判別が読みます)、`fdb_map`、`headend_l2_ext_map`、`sr_policy_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。どの program も書かない `sr_policy_map` は、定義に `BPF_F_RDONLY_PROG` を付ければ閉じます。ほかの map では構造の変更が要ります (たとえば plugin から戻った後の built-in が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
+**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、組み込みの処理は aux を読むかどうかを決めるためにその action を読みます)、`fdb_map`、`headend_l2_ext_map`、`sr_policy_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。vinbero 自身の program が書かない `sr_policy_map` と `headend_l2_ext_map` は、`tc_bum_clone_slot` に map の値の pointer でなく ESI の写しを渡した上で `BPF_F_RDONLY_PROG` を付ければ閉じます。`fdb_map` と `tailcall_ctx_map` には構造の変更が要ります (たとえば plugin から戻った後の組み込み側が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
 
 ### headend map の key
 
@@ -280,11 +327,11 @@ struct headend_entry *he = bpf_map_lookup_elem(&headend_v4_map, &key);
 
 ### plugin 固有 map
 
-ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言すると、登録時に新規作成されます。`sdk/examples/simple-acl/` の `acl_deny_map` 参照。登録時の分類結果 (owned / shared RO / shared RW) は `vinbero plugin list -v` で確認できます。
+ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言すると、登録時に ELF の宣言する初期値で新規作成されます。`sdk/examples/simple-acl/` の `acl_deny_map` 参照。登録時の分類結果 (owned / shared RO / shared RW) は `vinbero plugin list -v` で確認できます。
 
 ### plugin aux (SID 単位の設定値)
 
-SID ごとに異なる設定値を plugin へ渡したい場合、`sid_aux_entry.plugin_raw` (256 バイト) に任意の構造体を置けます。共有 map を増やさず、SID と 1:1 で構成を持てるのが利点です。
+SID ごとに異なる設定値を plugin へ渡したい場合、`sid_aux_entry.plugin_raw` (256 バイト) に任意の構造体を置けます。共有 map を増やさず、SID と 1:1 で構成を持てるのが利点です。aux の index を持つのは `endpoint` の SID (`sid_function_entry.aux_index`) だけです。`vinbero plugin aux` は `--map-type headend_v4|headend_v6|headend_l2` も受け付けますが、`headend_entry` には `aux_index` が無いため、headend の plugin に aux の index は渡らず、headend entry や BD peer から aux は参照できません。headend の plugin も `sid_aux_map` を宣言して index で読むことはできますが、どの index がどの entry のものかは分かりません。headend の設定は plugin 固有の map に置いてください。
 
 plugin 作者は `struct <program>_aux` という名前で構造体を宣言し、`VINBERO_PLUGIN_AUX_TYPE` マクロで BTF に残します:
 
@@ -310,7 +357,7 @@ VINBERO_PLUGIN(my_plugin)
 }
 ```
 
-CLI からは aux の払い出し経路が 3 つあり、SID 1 件あたりで **どれか 1 つだけ** 指定できます (3-way mutually exclusive、2 つ以上指定すると `InvalidArgument`):
+CLI からは aux の払い出し経路が 3 つあり、SID 1 件あたりでどれか 1 つだけ指定できます。2 つ以上指定すると CLI は送信前に拒否し、RPC の `SidFunctionCreate` はその SID を応答の `errors` (`plugin_aux_raw / plugin_aux_json / plugin_aux_index are mutually exclusive`) に入れて同じリクエストのほかの SID の処理を続けます。リクエスト全体に関わるエラー (locator service が設定されていない `locator_ref` など) は、その SID 以降を処理せずに RPC を終わらせます。
 
 | フラグ | 挙動 | 用途 |
 |---|---|---|
@@ -348,7 +395,7 @@ SDK は次の well-known typedef/struct を提供しており、encoder はこ�
 
 SDK の prefix 型には `{"prefix_len": 24, "addr": "10.0.0.0"}` の形も使えます。両方の field が必須で、`prefix_len` は IPv4 で 32、IPv6 で 128 までです。`addr` は field の型のとおりに書くので、`vinbero_ipv4_t` / `vinbero_ipv6_t` でなく `__u8` の配列で宣言した `addr` には hex で書きます (`"0a000000"`)。
 
-JSON の payload は 1 つの object です。`null` と、object の後ろに続くデータは拒否します。省いた field は 0 になるので、すべて 0 に戻すときは `{}` を渡します。
+JSON の payload は 1 つの object です。`null` と、object の後ろに続くデータは拒否します。省いた field は 0 になるので、すべて 0 に戻すときは `{}` を渡します。BTF の JSON encoder が扱うのは struct、配列、typedef、`const` / `volatile`、1・2・4・8 byte の整数、上の SDK 型です (`pkg/server/plugin_aux_encode.go`)。`enum`、`union`、pointer、bitfield の member は拒否しますが、省いた `enum`、`union`、pointer の member は encode しないので、それらを省いておけば JSON でも使えます。encode の対象になる struct の bitfield の member は、省いても失敗するため、そのような aux は raw bytes (`--plugin-aux-hex`) で渡してください。`enum`、`union`、pointer を持つ aux の struct も登録は通ります。`enum` を JSON で設定するには、固定幅の整数 (`__u8`、`__u32`) で宣言してください。
 
 登録時の検証は `<program>_aux` の型もたどり、次の ELF を拒否します (`pkg/bpf/plugin_aux_layout.go`)。`plugin validate` でも確かめられます。
 
@@ -358,7 +405,13 @@ JSON の payload は 1 つの object です。`null` と、object の後ろに�
 
 BTF に `<program>_aux` 型が無い場合は raw / index 経路だけが使えます。`plugin_aux_raw` / `plugin_aux_json` / `plugin_aux_index` は 3-way mutually exclusive で、どれも plugin の slot (32..63) の action でだけ受け付けます。
 
-`SidFunctionGet` と `SidFunctionList` は、SID の aux の index を誰の所有かによらず出力専用の `aux_index` で返します。`plugin_aux_index` を返すのは、その SID の plugin の slot が所有する index (`PluginAuxAlloc` が返したもの) のときだけです。`plugin_aux_raw` / `plugin_aux_json` から daemon が割り当てた aux は、index を作成に渡しても所有者の検査で失敗するので、中身を `plugin_aux_raw` で返します (JSON で渡したものも bytes で返ります。渡した長さは記録していないので末尾の 0 の byte は省き、少なくとも 1 byte は返します)。どちらの場合も、この API で作った SID なら Get の結果をそのまま作成に渡せます (control-plane plugin が所有する SID は、これまでどおり所有者の検査で拒否します)。保留中の address では、元の作成が JSON か末尾に 0 の byte を持つ bytes だったとき、Get の結果は別の要求として扱います。
+`SidFunctionGet` と `SidFunctionList` は、誰の所有かによらず出力専用の `aux_index` に SID の aux の index を返し、作成用の aux field は index の所有者に応じて返します。
+
+| SID の aux の作り方 | `Get` / `List` が返す入力用 field | `SidFunctionCreate` にそのまま渡せるか |
+|---|---|---|
+| SID の plugin slot が所有する独立 index (`PluginAuxAlloc` + `plugin_aux_index`) | `plugin_aux_index` | そのまま渡せる |
+| `plugin_aux_raw` または `plugin_aux_json` から daemon が確保した aux | `plugin_aux_raw` (末尾の 0 の byte を省き、最低 1 byte) | 渡せる。ただし保留中のアドレスで元の作成が JSON または末尾 0 の bytes だった場合は別のリクエストとして扱われる |
+| control plane plugin (`LocalSID.AuxRaw`) | `plugin_aux_raw` (末尾の 0 の byte を省き、最低 1 byte) | 渡せない。control plane plugin が所有する SID は `SidFunctionCreate` が拒否する |
 
 ### 独立 aux のライフサイクル (`vinbero plugin aux`)
 
@@ -367,7 +420,7 @@ BTF に `<program>_aux` 型が無い場合は raw / index 経路だけが使え�
 Cplane が `LocalSID.AuxRaw` で作成した aux は host 管理であり、この独立 aux コマンドでは更新できません。
 Cplane plugin の設定を変更し、同名で再登録して反映します。
 
-`--plugin-aux-index` で SID から参照される aux は `sid_aux_map` 上で所有者タグ (`plugin:v1:<mapType>:<slot>` 形式) により保護されており、払い出した slot からしか書き換え / 解放できません。別 slot 経由で触ろうとすると `PermissionDenied` が返ります。SID が参照している間は解放できず、`free` は `FailedPrecondition` を返し、`purge` はその index を残して知らせます。
+`--plugin-aux-index` で SID から参照される aux は `sid_aux_map` 上で所有者タグ (`plugin:v1:<mapType>:<slot>` 形式) により保護されており、払い出した slot からしか書き換え / 解放できません。別 slot 経由で触ろうとすると `PermissionDenied` が返ります。`plugin unregister` は slot の index を解放しません。SID が参照している間は解放できず、`free` は `FailedPrecondition` を返し、`purge` はその index を残して知らせます。`purge` はその slot に plugin が登録されていないときだけ実行でき、登録中は `FailedPrecondition` を返すので、`plugin unregister` の後に実行してください。解放または `purge` されるまでは、その slot に次に登録した plugin が引き継ぎます。
 
 ```bash
 # alloc: slot 32 の owner タグで aux を 1 件払い出し
@@ -385,7 +438,7 @@ vinbero plugin aux get --map-type endpoint --slot 32 --index "$IDX"
 vinbero plugin aux free --map-type endpoint --slot 32 --index "$IDX"
 ```
 
-独立 aux は、`pin_maps: false` では **daemon 再起動で消失**します。`pin_maps: true` では `aux_owner_map` が pin されるので、`RecoverAuxIndices` が owner と index の使用状況を復元し、独立 aux も再起動を跨いで残ります。不要になった index は `vinbero plugin aux free` か `plugin aux purge` で解放します。詳しくは [`persistence.md`](persistence.md) を参照。
+独立 aux は、`settings.pin_maps.enabled: false` (既定) では daemon の再起動で消えます。`settings.pin_maps.enabled: true` では `aux_owner_map` が pin されるので、`RecoverAuxIndices` が owner と index の使用状況を復元し、独立 aux も再起動を跨いで残ります。不要になった index は `vinbero plugin aux free` か、slot の登録を解除した後の `vinbero plugin aux purge` で解放します。詳しくは [`persistence.md`](persistence.md) を参照してください。
 
 ### Go SDK からのタイプ付アクセス (`sdk/go/plugin`)
 
@@ -465,6 +518,32 @@ vinbero -s http://127.0.0.1:8080 \
 
 登録は state file と同じ directory の `xdp-plugins/` に記録し、daemon は起動のたびに同じ ELF を同じ slot に load し直します。解除すると記録も消えます ([persistence.md](persistence.md#plugin-登録))。
 
+### 登録済み plugin の差し替え
+
+すでに登録されている slot に登録すると、`plugin unregister` を挟まずにその場で program が差し替わります (`BPF_ANY`)。
+
+1. 新しい ELF を `vinbero plugin validate --prog plugin.o --program <name> --type <kind>` で検証する。
+2. 同じ `--type` と `--index` で `vinbero plugin register` を実行する。
+3. `vinbero plugin list -v` で稼働中の program と map を確かめる。
+
+その slot を指す SID、headend entry、BD peer と、slot が所有する独立 aux の index はそのまま残ります。plugin の ELF が所有する map は新しく作られ、新しい ELF の初期値から始まります。前の program が書いたカウンタや table の entry は引き継ぎません。`xdp-plugins/` の記録は書き込みごとに原子的に置き換わります。load がエラーを返すと daemon は前の記録に戻します。復元に失敗した場合と、program を差し替えた後に記録を完了する書き込みに失敗した場合は、`vinbero plugin list -v` で稼働中の slot を確かめ、再起動の前に登録し直してください。slot を変えている途中で登録が panic すると、その slot は一覧に出ず、記録も未完了のまま残るので、再起動の前に登録し直してください。起動時は、完了していない記録を読み飛ばします。
+
+### 空の slot に向かうパケット
+
+plugin を登録する前、`plugin unregister` の後、または起動時に記録からの再 load に失敗したときは、plugin の slot は空になります。再 load に失敗すると、`could not load a recorded XDP plugin again; its slot stays empty`、`an XDP plugin record could not be read; its slot stays empty`、または `an XDP plugin registration did not complete before the daemon stopped; its slot stays empty until it is registered again` がログに出ます。BGP の auto-advertise が有効な場合、`endpoint` の slot への `plugin unregister` は program 削除の前に、その slot に向かう claimed SID を持つ VRF の広告経路を撤回します。
+
+SRH の無いパケットが plugin の `endpoint` slot に届くのは、中身が IPv4、IPv6、Ethernet のときだけです。それ以外は入口では headend の判定に進み、再 dispatch では kernel へ戻り、slot は呼ばれません。
+
+空の slot を指す entry に一致したパケットの扱いは次のとおりです。
+
+| entry / dispatch | slot が空のときの扱い |
+|---|---|
+| `endpoint` の SID (入口からの dispatch、SRH の有無を問わない) | 到着したままのパケットを kernel が転送する場合は drop (`SLOT_EMPTY_DROP`)。それ以外は続く global VRF の headend 判定に進み、encap する entry に一致すれば encap し (その entry の slot も空なら headend の行に従います)、一致しなければ `XDP_PASS` で kernel へ渡します |
+| `endpoint` の SID (前の local SID からの再 dispatch) | drop (`LOCAL_HANDOFF_DROP`) |
+| `headend_v4` / `headend_v6` (global VRF) | encap 無しのパケットを kernel が転送する場合は drop (`SLOT_EMPTY_DROP`)。それ以外は `XDP_PASS` で kernel へ |
+| `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` で kernel へ渡し、kernel が受信デバイスと ip rule に従って経路を引きます。AC が VRF device に enslave されていない場合や、l3mdev rule より前の rule がある場合は、main table やその rule が選ぶ table を引くことがあります。`irb_routed` のパケットは drop (`PKT_PARSE_DROP`) し、asymmetric IRB から L3 転送に切り替わったパケットも対象です |
+| `headend_l2` (mode がその slot の BD peer への既知 unicast) | drop (`PKT_PARSE_DROP`)。同じ peer への BUM の複製は組み込みの H.Encaps.L2 で送られる |
+
 ### 登録済み plugin の一覧 (`plugin list`)
 
 ```bash
@@ -490,21 +569,23 @@ endpoint  32    plugin_counter  plugin_counter_aux  2026-04-23T10:15:00Z
 
 パケットキャプチャやデバッグには外部ツール [xdp-ninja](https://github.com/takehaya/xdp-ninja) を推奨します。
 
-### `stats_map` (vinbero 全体の per-action 集計)
+### `stats_map` (vinbero 全体のカウンタ)
 
-`vinbero.yml` で `enable_stats: true` にすると `stats_map` に per-action 統計 (`RX_PACKETS` / `PASS` / `DROP` / `REDIRECT` / `ABORTED`) が蓄積されます。`vinbero stats show` で参照:
+`vinbero.yml` で `enable_stats: true` にすると、`vinbero stats show` は `stats_map` の全カウンタを表示します。`RX_PACKETS` は入口で 1 回数え、続く 4 件が action ごとの合計 (`PASS` / `DROP` / `REDIRECT` / `ABORTED`) です。その後に split horizon、BUM、decapsulation、adjacency、hand-over、drop 理由ごとの全体カウンタが並びます。
 
 ```bash
 vinbero stats show
-# COUNTER     PACKETS  BYTES
-# RX_PACKETS  ...
-# PASS        ...
-# DROP        ...
-# REDIRECT    ...
-# ABORTED     ...
+# COUNTER            PACKETS  BYTES
+# RX_PACKETS         ...
+# PASS               ...
+# DROP               ...
+# REDIRECT           ...
+# ABORTED            ...
+# SPLIT_HORIZON_TX   ...
+# ...
 ```
 
-これは「XDP 入口を抜けた全パケットの per-action 合計」で、**plugin ごとの呼び出し回数ではありません**。NDP / RA / MLD 等の背景 IPv6 パケットも同じ counter に加算されます。plugin 経由で `XDP_PASS` 等した場合もここに乗ります (plugin ELF の `enable_stats` もロード時に書き換えられます)。
+`RX_PACKETS` は入口でパケットを 1 回数えます。4 つの action のカウンタはパケットの最終的な action を、残りのカウンタは事象を数えるので、同じパケットが複数に計上されます。**plugin ごとの呼び出し回数ではありません**。NDP / RA / MLD 等の背景 IPv6 パケットも同じ counter に加算されます。plugin 経由で `XDP_PASS` 等した場合もここに乗ります (plugin ELF の `enable_stats` もロード時に書き換えられます)。
 
 ### Per-slot invocation counter (builtin + plugin)
 
@@ -547,4 +628,10 @@ Phase 1c で `PluginList` RPC が plugin ELF 内で宣言された owned map 名
 - `sdk/examples/plugin-acl-prefix/` : 外側 IPv6 src の prefix マッチ ACL。`vinbero_ipv6_prefix_t` を aux で渡し、同一 plugin slot を複数 SID で使い分ける E2E デモ
 - `sdk/examples/simple-acl/` : IPv6 ソースアドレス deny-list (hash map)。`CALL_WITH_CONST_L3` のヘルパーマクロ使用例。通すパケットを builtin の End に渡すことを `pkg/bpf/plugin_slot_forward_test.go` が確かめます
 - `sdk/examples/plugin-end/` : SRv6 End を endpoint plugin として書いたもの。パケットの書き換えを subprogram に置く例。`pkg/bpf/plugin_slot_bench_test.go` が builtin の End と出力を比べ、時間を測ります。FIB が解決するときにカーネルへ渡すパケットは `pkg/bpf/plugin_slot_forward_test.go` が確かめます
-- `sdk/examples/plugin-h-encaps/` : IPv4 の H.Encaps を headend_v4 plugin として書いたもの。同じ 2 つの test が builtin の H.Encaps と比べます
+- `sdk/examples/plugin-h-encaps/` : IPv4 の H.Encaps を headend_v4 plugin として書いたもの。同じ 2 つの test が組み込みの H.Encaps と比べます
+- `sdk/examples/plugin-counter-l2/` : `headend_l2` の slot で BD ごとにフレームを数え、組み込みの H.Encaps.L2 に渡す例
+- `sdk/examples/plugin-custom-sh/` : `<vinbero/headend_l2_helpers.h>` を使い、`headend_l2` の slot で送信側の EVPN split horizon を行う例
+- `sdk/examples/plugin-custom-behavior/` : `sdk/examples/cplane-custom-behavior/` と対になる独自 SRv6 endpoint behavior の data plane 側で、VRF grant を通じて組み込みの End.DT4 に渡す例
+- `sdk/examples/plugin-custom-cdplane-behavior/` : `sdk/examples/cplane-custom-cdplane-behavior/` と対になり、BTF aux の外側 IPv6 送信元 prefix の条件を通ったパケットを組み込みの End.DT4 に渡す例
+- `sdk/examples/plugin-opaque-session/` : `sdk/examples/cplane-opaque-session/` と対になり、raw aux の session 引数と一致する 32 bit の SID 引数を持つパケットを組み込みの End.DT4 に渡す例
+- `sdk/examples/plugin-counter-evil/`、`sdk/examples/plugin-slot-evil/` : `make sdk-test-negative` が検証する負の例

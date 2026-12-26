@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -63,6 +64,31 @@ func TestApplyBDPushesAgainAnRT3ThatFailed(t *testing.T) {
 	}
 	if len(adv.pushedMcast) != 1 {
 		t.Errorf("RT3 pushes %d after a further bind, want 1", len(adv.pushedMcast))
+	}
+}
+
+// The periodic FDB pass retries an RT3 refused while the operator owned
+// its key, even on an empty bridge with no further bind.
+func TestWithdrawGoneMACsRetriesRefusedRT3(t *testing.T) {
+	e, adv, sid := newTestEVPNExporter(t)
+	core, logs := observer.New(zap.WarnLevel)
+	e.logger = zap.New(core)
+	adv.mcastErr = bgp.ErrAdvertisedByAnotherProducer
+	if err := e.EnableBD(evpnTestBinding(), 100, 10); err != nil {
+		t.Fatal(err)
+	}
+	e.WithdrawGoneMACs()
+	if got := countLevel(logs, zap.WarnLevel); got != 1 {
+		t.Errorf("got %d warnings for a continuing refusal, want one", got)
+	}
+	adv.mcastErr = nil
+	e.WithdrawGoneMACs()
+	e.WithdrawGoneMACs()
+	if len(adv.pushedMcast) != 1 || len(adv.withdrawnMcast) != 0 {
+		t.Fatalf("RT3 pushes %v, withdrawals %v, want one push and no withdrawal", adv.pushedMcast, adv.withdrawnMcast)
+	}
+	if len(sid.created) != 2 || len(sid.deleted) != 0 {
+		t.Errorf("retry changed the SIDs: created %d deleted %d", len(sid.created), len(sid.deleted))
 	}
 }
 

@@ -75,6 +75,7 @@ enum stats_counter {
     // tc-mode BUM copies that are lost (l2vpn/tc_bum.h)
     STATS_BUM_TC_COPY_DROP   = 53,  // tc: a copy dropped: a BD or slot out of range, a peer the flood leaves out, too many tags, no room for the headers, no route or neighbour for the outer header, or a copy not taken (l2vpn/tc_prog.c)
     STATS_BUM_TC_CLONE_FAIL  = 54,  // tc: a copy bpf_clone_redirect did not make or deliver (copy device gone, or the CPU's backlog full)
+    STATS_HOP_LIMIT_KERNEL   = 55,  // passed to kernel: a VLAN-tagged packet an L3 headend would let expire (headend_expired)
     STATS_MAX,
 };
 

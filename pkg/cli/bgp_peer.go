@@ -133,7 +133,7 @@ func bgpPeerConfigFromFlags(c *cli.Context) (*v1.BgpPeerConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &v1.BgpPeerConfig{
+	pc := &v1.BgpPeerConfig{
 		Neighbor:          neighbor,
 		NeighborInterface: iface,
 		PeerGroup:         peerGroup,
@@ -145,13 +145,22 @@ func bgpPeerConfigFromFlags(c *cli.Context) (*v1.BgpPeerConfig, error) {
 		KeepaliveSec:      keepalive,
 		ConnectRetrySec:   connectRetry,
 		Families:          csvFlag(c.String("families")),
-		Passive:           c.Bool("passive"),
-		AddPathsReceive:   c.Bool("add-paths-receive"),
-		EbgpMultihop:      multihop,
 		AdminDown:         c.Bool("admin-down"),
 		Auth:              authCfg,
 		Bfd:               bfdCfg,
-	}, nil
+	}
+	if c.IsSet("passive") {
+		v := c.Bool("passive")
+		pc.Passive = &v
+	}
+	if c.IsSet("add-paths-receive") {
+		v := c.Bool("add-paths-receive")
+		pc.AddPathsReceive = &v
+	}
+	if c.IsSet("ebgp-multihop") {
+		pc.EbgpMultihop = &multihop
+	}
+	return pc, nil
 }
 
 func bgpPeerTimersFromFlags(c *cli.Context, hasPeerGroup bool) (hold, keepalive, connectRetry uint32, err error) {
@@ -252,10 +261,10 @@ func bgpPeerUpdateCmd() *cli.Command {
 	return &cli.Command{
 		Name:  "update",
 		Usage: "Change the settings of a runtime BGP peer that the flags name",
-		Description: "Only the settings given on the command line change; every other setting of the peer,\n" +
-			"including the ones it takes from its peer group, keeps its current value. A flag given\n" +
-			"with an empty or zero value clears that setting (--families \"\" goes back to the default\n" +
-			"families or the peer group's). --auth-mode replaces the whole auth setting, so give\n" +
+		Description: "Only the settings given on the command line change. Every other setting of the peer,\n" +
+			"including the ones it takes from its peer group, keeps its current value. Use --passive=false,\n" +
+			"--add-paths-receive=false or --ebgp-multihop 0 to turn off a group setting.\n" +
+			"--families \"\" restores the default or group families. --auth-mode replaces the whole auth setting, so give\n" +
 			"--md5-password-ref or --tcp-ao-keychain/--tcp-ao-send-id with it; --md5-password-ref alone\n" +
 			"changes only the reference. --hold-time without --keepalive sets keepalive to hold/3.\n" +
 			"--peer-group on a peer in no group also makes it take from the group the families and\n" +

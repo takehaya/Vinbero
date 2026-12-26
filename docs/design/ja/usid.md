@@ -220,6 +220,8 @@ BGP からの経路は `pkg/bgp/apply` の applier 経由で headend map に入�
 
 `BuildSID` と `ParseSID` は service uSID の形、つまり block + node + function が並び残りがゼロの形を扱います。CSID 0 は `BuildSID`、`ParseSID`、allocator の manual と auto の全経路で拒否します。
 
+`BehaviorReplaceCSID` (`replace_csid` / `LOCATOR_BEHAVIOR_MODE_REPLACE_CSID`) は REPLACE-C-SID の locator を表します。`Validate` は、`block_len` が 8 bit 以上の byte 境界であること、`function_len > 0`、`node_len + function_len` が 16 bit または 32 bit であること、container 内の index 用に byte 15 を残すため `block_len + node_len + function_len <= 120` であることを検査します。`argument_len` は 0 か、32 bit C-SID で 2 bit 以上・16 bit C-SID で 3 bit 以上の index bit を含めて合計 128 bit になる値を受け付けます。`node_len` が 0 か prefix の node bit が 0 のときは、払い出す C-SID が全ゼロにならないよう function 0 を予約値として拒否します。
+
 BGP へ渡す SID Structure sub-sub-TLV は locator の長さで、F3216 なら LBL/LNL/FL/AL = 32/16/16/0 です。これは locator が払い出す service SID の構造であって、uN / uA 自身の構造ではありません。RFC 9252 の AL は behavior が実際に使う argument 幅で、合計が 128 になる必要はありません。
 
 ### 自動の function の範囲 (GIB / LIB)
@@ -249,7 +251,18 @@ RFC 9800 の Section 5 は、block の C-SID の値を、どのノードでも�
 
 ### SID function の登録
 
-uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加えて `locator_ref` からの登録に対応しています。materialize の形は action 依存です。uN / uT / End.LBS は uSID locator の prefix そのもの (/48、function は割り当てず `locator_ref.function` は拒否)、uA / End.XLBS と 32 bit C-SID の REPLACE 系 (LBS alias 含む) は function CSID を mint して block + node + function の /64 にします。function を省略した auto mint は再実行のたびに別 CSID を掘るので冪等ではありません (upsert したいときは function を pin します)。加えて uSID locator は、自分の prefix を trigger にした entry が残っている間は force なしで削除できません (この形は allocation binding を持たないため、SID 側の guard で塞ぎます)。この割り当てが uSID claim を兼ねるので、locator_ref 登録では claimUsidFunction は走りません (二重確保になるため)。classic locator は uSID 系 action の locator_ref に使えません (/128 の service SID しか mint できないため)。REPLACE 系では `usid_block_len` を locator の block 長から導出し、矛盾する明示値と 16 bit の `csid_len` は拒否します。delete は既存の claim 解放経路がそのまま function を pool に返します。
+uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加えて `locator_ref` からも登録できます。`locator_ref` がどの形で SID を実体化するかは、action と locator の behavior で決まります。
+
+| action | 受け付ける locator behavior | 実体化する `trigger_prefix` | function の払い出し | `usid_block_len` / `csid_len` |
+|---|---|---|---|---|
+| `uN` / `uT` / `End.LBS` | `usid` | locator 自身の prefix (`block + node`、F3216 なら `/48`) | なし (`locator_ref.function` は拒否) | locator から導出 (`block_len` / `node_len`)、食い違う明示値は拒否 |
+| `uA` / `End.XLBS` | `usid` | `block + node + function` (F3216 なら `/64`) | あり (uSID claim を兼ねる) | locator から導出 (`block_len` / `node_len`)、食い違う明示値は拒否 |
+| `REPLACE` 系 (`END_LBS_REPLACE` / `END_XLBS_REPLACE` を含む) | `replace_csid`、または `node_len + function_len == 32` の `usid` | `block + node + function` | あり | `replace_csid` locator では `usid_block_len` と `csid_len` (16 または 32) を導出し、`usid` locator では `usid_block_len` を `block_len` から導出して 32 bit の `csid_len` だけを払い出す (`csid_len` 16 や食い違う明示値は拒否) |
+| `/128` を受け付けるその他の action (terminal の `End.DT4` などの classic action、endpoint plugin) | `classic`、`usid`、`replace_csid` | `/128` の service SID | あり | 対象外 (指定すると拒否) |
+
+`End.M.GTP4.E` と `End.M.GTP6.E` は `args_offset × 8` bit 以下の `trigger_prefix` の明示指定だけを受け付けます。`locator_ref` は `/128` を払い出しますが、この 2 つは許されるどの offset でも DA の検査で `/128` を拒否するため、作成は rollback します。
+
+`locator_ref.function` を省略した自動割り当ては、呼び出しごとに別の C-SID を取るため冪等になりません。`uA` / `End.XLBS` 系や REPLACE 系の同じ prefix を upsert するときは `function` を固定します (`uN`、`uT`、`End.LBS` は function を取りません)。`/128` の action で function を固定しても upsert にはなりません。entry 自身の claim を見分けるのは function prefix の経路だけなので、同じ作成を繰り返すと `ErrFunctionInUse` で失敗します。SID を削除すると、そのアドレスに entry が残っていないときに限り、割り当てた function を locator の pool に戻します。`usid` locator は、action を問わず、locator と同じ prefix を trigger にする SID が 1 つでも残っていれば `force` なしでは削除できません。`locator_ref` からの登録ではこの割り当ても uSID の claim を兼ねるため、サーバは二重に claim しません。
 
 登録時の検査は次のとおりです。
 
@@ -332,6 +345,10 @@ REPLACE の run の最後の C-SID として詰めた SID には、argument の�
 ## BGP 統合
 
 L3VPN の advertise 側は、RFC 9252 の SID Structure Sub-Sub-TLV を VPNv4 / VPNv6 経路に付けます。構造は SID を払い出した locator から取るので、F3216 の uSID locator の経路は 32/16/16/0 を運びます。auto-advertise (`pkg/bgp/export`) は binding の default locator から、operator-explicit の `BgpAdvertiseVpn` は SID を含む locator の検索から構造を得ます。構造を持たない経路は従来どおり Sub-Sub-TLV なしで出るため、wire 互換は保たれます。
+
+`replace_csid` locator では、auto-advertise は End.DT4、End.DT6、End.DT46、End.DT2U、End.DT2M を function の末尾までの prefix で登録します。locator の設定で `argument_len` を 0 にしても、SID Structure には残りの bit 数を argument 長として載せます。例えば 48/16/16 なら /80 で登録し、48/16/16/48 で広告します。下位 bit に 0 以外の container index が入っていても同じ entry に一致します。範囲内に運用者や plugin が登録した長い prefix があれば、最長一致でそちらを使います。新しい entry が container index のいずれかに一致すると、SID を圧縮する peer からその index で新しい entry に届くため、`vinberod` は登録時に service SID とその VRF または bridge domain を示す警告を 1 回出します。新規割り当てではほかの所有者の SID を含む function を飛ばします。
+
+End.DT2M の argument には RFC 9800 [§4.2.7](https://www.rfc-editor.org/rfc/rfc9800.html#section-4.2.7) が別の用途を定めています。Vinbero は split horizon に Local Bias を使います。argument 長を広告しても Arg.FE2 による filtering は行いません。
 
 受信側は peer の SID Structure を decode して経路に載せ、applier は uSID 形状の経路を H.Encaps.Red として設置します (`buildHeadendEntryFrom` の `reduced`)。経路が uSID 形状かどうかは `SIDStructure.Classification` が `SIDClassNextCSID` を返すかで決まり、その条件は、endpoint behavior が REPLACE-C-SID の codepoint でない、Argument なし、function 長が 0 か node 長と同じ、block と node の長さが 32/16、48/16、32/32 のどれか、の 4 つです。ECMP member の fingerprint にもこのフラグが入るので、flavor が変わると group が reconcile されます。
 

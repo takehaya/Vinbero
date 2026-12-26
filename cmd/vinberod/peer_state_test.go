@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/auth"
@@ -456,5 +458,168 @@ func TestPrepareAndApplyBootBGPPeers_PeerGroupsUnnumberedAndDynamicOrder(t *test
 	}}
 	if _, err := prepareBootBGPPeers(editedCfg, false, conflictRes, fakeBootProber{}, zap.NewNop()); err == nil || !strings.Contains(err.Error(), "conflicts with peer group") {
 		t.Fatalf("prepareBootBGPPeers saved runtime peer vs edited config group = %v, want auth conflict error", err)
+	}
+}
+
+func TestPeerMemberPresenceAtBoot(t *testing.T) {
+	cfg, err := config.Load(`
+bgp:
+  peer_groups:
+    - {name: leaves, peer_asn: 65002, passive: true, add_paths_receive: true, ebgp_multihop: 7}
+  peers:
+    - {neighbor: 192.0.2.1, peer_group: leaves, families: [vpnv4]}
+    - {neighbor: 192.0.2.2, peer_group: leaves, passive: false, add_paths_receive: false, ebgp_multihop: 0}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peers, err := bgpPeerConfigs(cfg, false, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range peers {
+		data, err := json.Marshal(server.PeerConfigToManaged(p))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var saved netresource.ManagedBgpPeer
+		if err := json.Unmarshal(data, &saved); err != nil {
+			t.Fatal(err)
+		}
+		got, err := managedToPeerConfig(saved, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := i == 1
+		if got.PassiveSet != want || got.EbgpMultihopSet != want || got.AddPathsSet != want || got.Passive || got.EbgpMultihop != 0 || got.AddPathsReceive {
+			t.Fatalf("restored %s as %+v", data, got)
+		}
+	}
+	legacy := netresource.ManagedBgpPeer{Neighbor: "192.0.2.3", PeerGroup: "leaves", Families: []string{"vpnv4"}}
+	got, err := managedToPeerConfig(legacy, nil)
+	if err != nil || got.PassiveSet || got.EbgpMultihopSet || !got.AddPathsSet || got.AddPathsReceive {
+		t.Fatalf("legacy member with its own families = %+v, %v", got, err)
+	}
+}
+
+func TestBootWarnsBeforeNarrowingIgnoredSendIDs(t *testing.T) {
+	cfg, err := config.Load(`
+bgp:
+  peer_groups:
+    - {name: leaves, peer_asn: 65002, auth: {tcp_ao_send_id: 256}}
+  peers:
+    - {neighbor: 192.0.2.1, peer_group: leaves, auth: {tcp_ao_send_id: 257}}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	plan, err := prepareBootBGPPeers(cfg, false, nil, fakeBootProber{}, zap.New(core))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uint32{256, 257} {
+		if logs.FilterField(zap.Uint32("tcp_ao_send_id", id)).Len() != 1 {
+			t.Errorf("missing warning for tcp_ao_send_id %d: %v", id, logs.All())
+		}
+	}
+	if plan.configPeers[0].Auth.TcpAoSendID != 0 || plan.configPeerGroups[0].Auth.TcpAoSendID != 0 {
+		t.Fatal("ignored send ID reached the session")
+	}
+}
+
+func TestBootWarnsWhenYAMLDisablesGroupTransport(t *testing.T) {
+	cfg, err := config.Load(`
+bgp:
+  peer_groups:
+    - {name: leaves, peer_asn: 65002, passive: true, ebgp_multihop: 7}
+    - {name: local, peer_asn: 65003}
+  peers:
+    - {neighbor: 192.0.2.1, peer_group: leaves, passive: false, ebgp_multihop: 0}
+    - {neighbor: 192.0.2.2, peer_group: leaves, passive: false}
+    - {neighbor: 192.0.2.3, peer_group: leaves, ebgp_multihop: 0}
+    - {neighbor: 192.0.2.4, peer_group: leaves}
+    - {neighbor: 192.0.2.5, peer_group: local, passive: false, ebgp_multihop: 0}
+    - {neighbor: 192.0.2.6, peer_group: leaves, passive: true, ebgp_multihop: 3}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveRuntimeBgpPeers([]netresource.ManagedBgpPeer{{
+		Neighbor: "192.0.2.7", PeerGroup: "leaves", PassiveSet: true, EbgpMultihopSet: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	if _, err := prepareBootBGPPeers(cfg, false, store, fakeBootProber{}, zap.New(core)); err != nil {
+		t.Fatal(err)
+	}
+	if logs.Len() != 3 {
+		t.Fatalf("want one warning per affected YAML peer, got %v", logs.All())
+	}
+	for _, tc := range []struct {
+		peer              string
+		passive, multihop bool
+	}{
+		{"192.0.2.1", true, true},
+		{"192.0.2.2", true, false},
+		{"192.0.2.3", false, true},
+	} {
+		entries := logs.FilterField(zap.String("neighbor", tc.peer)).All()
+		if len(entries) != 1 {
+			t.Fatalf("warnings for %s: %v", tc.peer, entries)
+		}
+		fields := entries[0].ContextMap()
+		if fields["peer_group"] != "leaves" || (fields["group_passive"] == true) != tc.passive ||
+			(fields["group_ebgp_multihop"] == uint8(7)) != tc.multihop ||
+			!strings.Contains(entries[0].Message, "delete") || !strings.Contains(entries[0].Message, "inherit") {
+			t.Errorf("unexpected warning: %v", entries[0])
+		}
+	}
+}
+
+func TestRuntimePeerPresenceKeys(t *testing.T) {
+	own := []bgp.Family{bgp.FamilyIPv4Unicast}
+	for _, tc := range []struct {
+		name string
+		peer bgp.PeerConfig
+		want string
+	}{
+		{"standalone", bgp.PeerConfig{}, ""},
+		{"standalone off", bgp.PeerConfig{Families: own, AddPathsSet: true}, ""},
+		{"inherit", bgp.PeerConfig{PeerGroup: "g"}, ""},
+		{"off", bgp.PeerConfig{PeerGroup: "g", AddPathsSet: true}, `"add_paths_receive_set":true`},
+		{"own inherit", bgp.PeerConfig{PeerGroup: "g", Families: own}, `"add_paths_receive_set":false`},
+		{"own off", bgp.PeerConfig{PeerGroup: "g", Families: own, AddPathsSet: true}, ""},
+		{"enabled", bgp.PeerConfig{PeerGroup: "g", AddPathsReceive: true, AddPathsSet: true,
+			Passive: true, PassiveSet: true, EbgpMultihop: 7, EbgpMultihopSet: true}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := tc.peer
+			p.Neighbor = "192.0.2.1"
+			data, err := json.Marshal(server.PeerConfigToManaged(p))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(data), `_set"`) != (tc.want != "") || !strings.Contains(string(data), tc.want) {
+				t.Errorf("unexpected presence keys in %s, want %q", data, tc.want)
+			}
+			var rec netresource.ManagedBgpPeer
+			if err := json.Unmarshal(data, &rec); err != nil {
+				t.Fatal(err)
+			}
+			got, err := managedToPeerConfig(rec, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.AddPathsReceive != p.AddPathsReceive || got.Passive != p.Passive || got.EbgpMultihop != p.EbgpMultihop ||
+				(p.PeerGroup != "" && !p.AddPathsReceive && got.AddPathsSet != p.AddPathsSet) {
+				t.Errorf("restored %s as %+v", data, got)
+			}
+		})
 	}
 }

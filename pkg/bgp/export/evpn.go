@@ -62,6 +62,7 @@ type bdState struct {
 	locPrefix     netip.Prefix     // of the default locator the SIDs were cut from
 	remoteSrc     string
 	rt3Advertised bool
+	rt3Refused    bool // already warned that another producer owns this RT3
 	// local are the MACs the bridge holds, advertised or not, so a MAC whose
 	// RT2 push failed is pushed again by the next EnableBD of the same
 	// binding.
@@ -71,7 +72,7 @@ type bdState struct {
 	advertised map[bgp.EVPNMACKey]uint32
 	// waiting are the MACs of local the cap held back, so a withdraw finds
 	// the next one without walking the bridge domain.
-	waiting map[bgp.EVPNMACKey]struct{}
+	waiting *waitingSet[bgp.EVPNMACKey]
 	// refused are the MACs and hosts of local and localHosts whose RT2
 	// another producer (an operator's RPC) advertises, so the refusal is
 	// logged once rather than at every pass that pushes it again.
@@ -80,7 +81,7 @@ type bdState struct {
 	// bindings ({RD, ETag, MAC, IP}) for Symmetric EVPN IRB Dual-TLV RT2.
 	localHosts      map[bgp.EVPNMACKey]struct{}
 	advertisedHosts map[bgp.EVPNMACKey]struct{}
-	waitingHosts    map[bgp.EVPNMACKey]struct{}
+	waitingHosts    *waitingSet[bgp.EVPNMACKey]
 	// hostsByMAC holds the keys of localHosts by MAC, so a MAC that is
 	// local again finds its hosts without walking localHosts.
 	hostsByMAC map[string]map[bgp.EVPNMACKey]struct{}
@@ -103,6 +104,7 @@ type EVPNExporter struct {
 	mu       sync.Mutex
 	evpn     EVPNAdvertiser
 	sidOps   SidOps
+	keys     serviceInstalls
 	locators *locator.Manager
 	// nextHop is the BGP next hop stamped on every RT2: this PE's reachable IPv6
 	// address (its loopback), NOT the locator base -- same rule as the L3VPN path.
@@ -187,6 +189,7 @@ func NewEVPNExporter(evpn EVPNAdvertiser, sidOps SidOps, locators *locator.Manag
 	return &EVPNExporter{
 		evpn:     evpn,
 		sidOps:   sidOps,
+		keys:     make(serviceInstalls),
 		locators: locators,
 		nextHop:  nextHop,
 		logger:   logger.Named("bgp.export.evpn"),
@@ -388,20 +391,6 @@ func (e *EVPNExporter) disableESLocked(esi [bpf.ESILen]byte) {
 	delete(e.es, esi)
 }
 
-// locatorEVPNStructure derives the RFC 9252 SID Structure for EVPN End.DT2U
-// and End.DT2M SIDs cut from loc. A receiver derives this PE's outer source
-// from the SID's locator length, which only the SID Structure tells it;
-// without one it assumes /48. ArgumentLen is the advertised behavior's
-// argument width, and End.DT2U and End.DT2M (without ESI filtering) use none,
-// as End.DT4 / End.DT6 do in the L3VPN exporter.
-func locatorEVPNStructure(loc locator.Locator) bgp.SIDStructure {
-	return bgp.SIDStructure{
-		LocatorBlockLen: loc.BlockLen,
-		LocatorNodeLen:  loc.NodeLen,
-		FunctionLen:     loc.FunctionLen,
-	}
-}
-
 // bdSIDsUnchanged reports whether st's already-installed End.DT2U and End.DT2M
 // SIDs match b and bridgeIfindex (same bridge, locator, locator prefix and
 // structure, and VRF identity), so a re-enable that changes only RD or EVPN
@@ -411,7 +400,7 @@ func bdSIDsUnchanged(st *bdState, b vrfbgp.Binding, bridgeIfindex uint32, loc lo
 	return st.bridgeIfindex == bridgeIfindex &&
 		st.locPrefix == loc.Prefix.Masked() && // a locator registered again under its name may have moved
 		st.locBehavior == loc.Behavior &&
-		st.structure == locatorEVPNStructure(loc) &&
+		st.structure == bgp.ServiceSIDStructure(loc) &&
 		st.binding.VRFID == b.VRFID && // the SIDs name the VRF object
 		st.binding.VRFName == b.VRFName &&
 		st.binding.DefaultLocator == b.DefaultLocator
@@ -588,17 +577,17 @@ func (e *EVPNExporter) installBDStateLocked(bdID uint16, b vrfbgp.Binding, bridg
 		sidStr:          dt2uSID.String(),
 		dt2mSID:         dt2mSID,
 		dt2mSIDStr:      dt2mSID.String(),
-		structure:       locatorEVPNStructure(loc),
+		structure:       bgp.ServiceSIDStructure(loc),
 		locBehavior:     loc.Behavior,
 		locPrefix:       locPrefix,
 		remoteSrc:       remoteSrc,
 		local:           make(map[bgp.EVPNMACKey]struct{}),
 		advertised:      make(map[bgp.EVPNMACKey]uint32),
-		waiting:         make(map[bgp.EVPNMACKey]struct{}),
+		waiting:         newWaitingSet(compareMACKeys),
 		refused:         make(map[bgp.EVPNMACKey]struct{}),
 		localHosts:      make(map[bgp.EVPNMACKey]struct{}),
 		advertisedHosts: make(map[bgp.EVPNMACKey]struct{}),
-		waitingHosts:    make(map[bgp.EVPNMACKey]struct{}),
+		waitingHosts:    newWaitingSet(compareMACKeys),
 		hostsByMAC:      make(map[string]map[bgp.EVPNMACKey]struct{}),
 	}
 	if prior := e.bds[bdID]; prior != nil {
@@ -635,11 +624,6 @@ func (e *EVPNExporter) sidsAllocated(name string, prefix netip.Prefix, sids ...n
 	})
 }
 
-// pushRT3Locked advertises the bridge domain's RT3 (Inclusive Multicast) so
-// remote PEs flood BUM traffic toward this node's End.DT2M. A failure is
-// non-fatal: RT2 unicast still works, so it is logged and the BD stays
-// enabled; the next ApplyBD of the same binding pushes it again. The caller
-// holds e.mu.
 func evpnL2BehaviorForLocator(behavior locator.Behavior, replaceCode uint16) uint16 {
 	if behavior == locator.BehaviorReplaceCSID {
 		return replaceCode
@@ -647,6 +631,9 @@ func evpnL2BehaviorForLocator(behavior locator.Behavior, replaceCode uint16) uin
 	return 0
 }
 
+// pushRT3Locked advertises the bridge domain's RT3 so remote PEs flood
+// BUM traffic toward its End.DT2M. On failure RT2 unicast still works.
+// The next FDB pass or unchanged bind retries the RT3. The caller holds e.mu.
 func (e *EVPNExporter) pushRT3Locked(bdID uint16, st *bdState) {
 	r3 := bgp.EVPNRoute{
 		Type:             bgp.EVPNRouteTypeInclusiveMulticast,
@@ -654,12 +641,22 @@ func (e *EVPNExporter) pushRT3Locked(bdID uint16, st *bdState) {
 		RTs:              st.binding.ExportRTsForFamily(bgp.FamilyEVPN),
 		EthernetTag:      0,
 		SRv6SID:          st.dt2mSIDStr,
-		SIDStructure:     st.structure,
+		SIDStructure:     e.keys.structure(st.dt2mSID, st.structure),
 		EndpointBehavior: evpnL2BehaviorForLocator(st.locBehavior, bgp.BehaviorEndDT2MReplaceCSID),
 		NextHop:          e.nextHop,
 		RemoteSrc:        st.remoteSrc,
 	}
-	if err := e.evpn.PushEVPNInclusiveMulticast(context.Background(), r3); err != nil {
+	err := e.evpn.PushEVPNInclusiveMulticast(context.Background(), r3)
+	if errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
+		if !st.rt3Refused {
+			e.logger.Warn("another producer advertises the same RT3; retrying at each FDB pass",
+				zap.String("vrf", st.binding.VRFName), zap.Uint16("bd_id", bdID), zap.Error(err))
+			st.rt3Refused = true
+		}
+		return
+	}
+	st.rt3Refused = false
+	if err != nil {
 		e.logger.Error("advertise RT3 inclusive multicast",
 			zap.String("vrf", st.binding.VRFName), zap.Uint16("bd_id", bdID), zap.Error(err))
 		return
@@ -715,7 +712,7 @@ func (e *EVPNExporter) ActiveServiceSIDs() []netip.Addr {
 	return out
 }
 
-// SIDsForBD returns the sid_function_map keys ("<addr>/128") of the End.DT2U and
+// SIDsForBD returns the sid_function_map keys of the End.DT2U and
 // End.DT2M SIDs the exporter installed for the bridge domain, so VrfBridgeDetach can
 // exclude these lifecycle-owned SIDs from its bridge-reference check. nil for a
 // BD the exporter has not enabled.
@@ -726,7 +723,7 @@ func (e *EVPNExporter) SIDsForBD(bdID uint16) []string {
 	if !ok {
 		return nil
 	}
-	return []string{st.sidStr + "/128", st.dt2mSIDStr + "/128"}
+	return append(e.keys.key(st.sid).prefixes(), e.keys.key(st.dt2mSID).prefixes()...)
 }
 
 // Close disables every enabled bridge domain, withdrawing its RT2s/RT3 and
@@ -830,7 +827,7 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 		return
 	}
 	delete(st.local, key)
-	delete(st.waiting, key)
+	st.waiting.remove(key)
 	delete(st.refused, key)
 	if _, ok := st.advertised[key]; !ok {
 		// Never advertised (a failed push, or a MAC we did not originate): skip
@@ -854,12 +851,16 @@ func (e *EVPNExporter) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool)
 // periodic reconciliation (netlinkwatch.MACReconciler), so such an RT2 is
 // withdrawn within one pass instead of drawing traffic for good. It looks
 // up each advertised MAC and host once, as the pass already does for every
-// local entry it re-announces.
+// local entry it re-announces. The same pass retries any RT3 that failed,
+// even if the bridge has no local MACs.
 func (e *EVPNExporter) WithdrawGoneMACs() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	for _, bdID := range slices.Sorted(maps.Keys(e.bds)) {
 		st := e.bds[bdID]
+		if !st.rt3Advertised {
+			e.pushRT3Locked(bdID, st)
+		}
 		withdrew := false
 		for _, key := range slices.SortedFunc(maps.Keys(st.advertised), compareMACKeys) {
 			if !e.forgetGoneMACLocked(bdID, st, key) {
@@ -889,10 +890,10 @@ func (e *EVPNExporter) bdRT2RoomLocked(st *bdState) bool {
 func (e *EVPNExporter) refillMACsLocked(bdID uint16, st *bdState) {
 	room := func() bool { return e.bdRT2RoomLocked(st) }
 	advertise := func(key bgp.EVPNMACKey) bool { return e.advertiseMACLocked(bdID, st, key) != nil }
-	if refillWaiting(st.waiting, compareMACKeys, room, advertise) {
+	if refillWaiting(st.waiting, room, advertise) {
 		return
 	}
-	if len(st.waiting) > 0 {
+	if st.waiting.Len() > 0 {
 		e.warnMACLimitLocked(bdID, st)
 	}
 }
@@ -918,7 +919,7 @@ func (e *EVPNExporter) forgetGoneMACLocked(bdID uint16, st *bdState, key bgp.EVP
 		return false
 	}
 	delete(st.local, key)
-	delete(st.waiting, key)
+	st.waiting.remove(key)
 	delete(st.refused, key)
 	return true
 }
@@ -997,7 +998,7 @@ func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPN
 		// (the same blast-radius bound the L3VPN path applies). Which MACs land
 		// under the cap follows FDB event/dump order, not a deterministic
 		// selection.
-		st.waiting[key] = struct{}{}
+		st.waiting.add(key)
 		e.warnMACLimitLocked(bdID, st)
 		return nil
 	}
@@ -1011,7 +1012,7 @@ func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPN
 		EthernetTag:      0,
 		MAC:              key.MAC,
 		SRv6SID:          st.sidStr,
-		SIDStructure:     st.structure,
+		SIDStructure:     e.keys.structure(st.sid, st.structure),
 		EndpointBehavior: evpnL2BehaviorForLocator(st.locBehavior, bgp.BehaviorEndDT2UReplaceCSID),
 		NextHop:          e.nextHop,
 		RemoteSrc:        st.remoteSrc,
@@ -1023,7 +1024,7 @@ func (e *EVPNExporter) advertiseMACLocked(bdID uint16, st *bdState, key bgp.EVPN
 		return err
 	}
 	st.advertised[key] = seq
-	delete(st.waiting, key)
+	st.waiting.remove(key)
 	delete(st.refused, key)
 	e.logger.Info("auto-advertised local MAC as EVPN RT2",
 		zap.Uint16("bd_id", bdID), zap.String("mac", r.MAC), zap.String("sid", r.SRv6SID), zap.Uint32("seq", seq))
@@ -1085,28 +1086,15 @@ func notIn(usable func(netip.Prefix) error, sids ...netip.Addr) func(netip.Prefi
 // are still in sid_function_map, and a locator made again since does not know
 // them. The caller holds e.mu.
 func (e *EVPNExporter) installL2SID(ref sidhold.VRFRef, prior *bdState, locatorName string, bdID uint16, bridgeIfindex uint32, action uint8) (netip.Addr, error) {
+	id := sidhold.EVPN(ref, bdID, action)
+	inst := serviceInstall{e.sidOps, e.locators, e.records, e.logger, e.keys}
 	if prior == nil {
-		if sid, ok := e.retained.adoptL2(bdID, locatorName, bridgeIfindex, action); ok {
+		if sid, ok := e.retained.adoptL2(bdID, locatorName, bridgeIfindex, action, inst, id); ok {
 			return sid, nil
 		}
 	}
-	id := sidhold.EVPN(ref, bdID, action)
-	usable := usableFor(e.sidOps, bpf.OwnerBuiltin, id)
-	if prior != nil {
-		usable = notIn(usable, prior.sid, prior.dt2mSID)
-	}
 	key := serviceSIDKey{bdID: bdID, action: action}
-	sid, err := allocatePreferredOrNewUsable(e.locators, e.records, key, locatorName, usable)
-	if err != nil {
-		return netip.Addr{}, err
-	}
-	entry := &bpf.SidFunctionEntry{Action: action}
-	aux := bpf.NewSidAuxL2(bdID, bridgeIfindex)
-	if err := e.sidOps.CreateSidFunctionAs(sid.String()+"/128", entry, aux, bpf.OwnerBuiltin, id); err != nil {
-		e.locators.ReleaseSID(sid)
-		return netip.Addr{}, err
-	}
-	return sid, nil
+	return inst.install(key, locatorName, id, bpf.NewSidAuxL2(bdID, bridgeIfindex), prior)
 }
 
 // removeL2SID deletes an L2 endpoint SID and returns its function to the pool,
@@ -1117,18 +1105,19 @@ func (e *EVPNExporter) installL2SID(ref sidhold.VRFRef, prior *bdState, locatorN
 // an owner conflict on the stuck entry. Leaking the SID is the safer outcome.
 func (e *EVPNExporter) removeL2SID(sid netip.Addr, policy recordPolicy) error {
 	if e.retained.giveBack(sid) {
+		delete(e.keys, sid)
 		return nil
 	}
-	prefix := sid.String() + "/128"
-	if err := e.sidOps.DeleteSidFunction(prefix, bpf.OwnerBuiltin); err != nil {
+	if err := e.keys.remove(e.sidOps, sid); err != nil {
 		if !removedDespiteError(e.sidOps, sid) {
 			e.logger.Warn("delete L2 endpoint SID; keeping it allocated to avoid reuse",
 				zap.String("sid", sid.String()), zap.Error(err))
-			return fmt.Errorf("delete SID %s: %w", prefix, err)
+			return fmt.Errorf("delete SID %s: %w", e.keys.key(sid).prefix, err)
 		}
 		e.logger.Warn("delete L2 endpoint SID failed after the entry was removed; releasing its function",
 			zap.String("sid", sid.String()), zap.Error(err))
 	}
+	delete(e.keys, sid)
 	if policy == dropPersistedRecords {
 		e.records.drop(sid)
 	}

@@ -12,11 +12,11 @@
 // Maps written only by the control plane carry BPF_F_RDONLY_PROG: the
 // verifier then refuses any program store into them, a plugin's included,
 // however the plugin derives the pointer. Syscall writes from the control
-// plane still succeed. Maps vinbero's own programs write (fdb_map learning,
-// headend_l2_ext_map in the TC BUM path, the per-CPU tailcall_ctx_map) cannot
-// carry it; the plugin validator alone keeps plugins from writing those.
-// TestReadOnlyMapsCarryRdonlyProg keeps this in step with the shared map
-// classification in pkg/bpf/maps.go.
+// plane still succeed. Maps vinbero's programs write (fdb_map learning, the
+// per-CPU tailcall_ctx_map), headend_l2_ext_map (passed by value pointer to
+// the global tc_bum_clone_slot) and sr_policy_map lack it; the validator alone
+// checks those. TestReadOnlyMapsCarryRdonlyProg keeps this in step with
+// pkg/bpf/maps.go.
 
 // SID Function map (IPv6 LPM Trie)
 // Key: IPv6 prefix (trigger_prefix)
@@ -103,6 +103,32 @@ struct {
     __uint(max_entries, 1024);
     __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
 } headend_v6_map SEC(".maps");
+
+// Local prefixes of each VRF (LPM Tries): the connected prefixes and the own
+// addresses (route types local, broadcast and anycast) of the VRF's kernel
+// tables, written by vinberod's local prefix watcher alone. Key: the headend
+// key of the prefix. Value: the key's own prefixlen (HEADEND_KEY_VRF_BITS +
+// the prefix length). process_headend_v4/v6 look a destination up here only
+// after it hit a headend entry, and hand it to the kernel when that entry is
+// not more specific than the local prefix (srv6_dispatch.c). Not pinned:
+// vinberod fills them before its programs are attached or take over. Their
+// capacity is settings.entries.local_prefix.capacity; without preallocation
+// an entry costs memory only once written.
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct headend_v4_key);
+    __type(value, __u32);
+    __uint(max_entries, 16384);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
+} local_prefix_v4_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct headend_v6_key);
+    __type(value, __u32);
+    __uint(max_entries, 16384);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
+} local_prefix_v6_map SEC(".maps");
 
 // MUP uplink F-TEID map (LPM Trie) for BGP MUP T2ST (draft-mpmz-bess-mup-safi).
 // Key: {prefixlen, instance, outer GTP-U dst IPv4, TEID}. Value: headend_entry
@@ -401,7 +427,7 @@ struct {
 } esi_map SEC(".maps");
 
 // Host-managed RT4 ES membership: {ESI, exact outer IPv6 source} -> present.
-// Unpinned like esi_map; rebuilt from RT4 replay, not from RT2 FDB state.
+// Pinned like esi_map when pin_maps is enabled; rebuilt from RT4 replay, not from RT2 FDB state.
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, struct esi_peer_key);
