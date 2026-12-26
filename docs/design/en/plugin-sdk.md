@@ -523,7 +523,7 @@ Registering into an occupied slot replaces the program in place (`BPF_ANY`) with
 2. Run `vinbero plugin register` with the same `--type` and `--index`.
 3. Confirm the active program and maps with `vinbero plugin list -v`.
 
-SIDs, headend entries, BD peers and standalone aux indices owned by the slot stay in place across the replacement. Maps owned by the plugin ELF are created fresh, so they start with the new ELF's initial contents; counters and table entries the previous program wrote do not carry over. The `xdp-plugins/` record is replaced atomically and restored to the previous record if loading fails.
+SIDs, headend entries, BD peers and standalone aux indices owned by the slot stay in place across the replacement. Maps owned by the plugin ELF are created fresh, so they start with the new ELF's initial contents; counters and table entries the previous program wrote do not carry over. Each write of the `xdp-plugins/` record is atomic. If loading fails, the daemon restores the previous record; if that restore fails, or the write that completes the record fails after the new program is live, check the live slot with `vinbero plugin list -v` and register again before restarting. A start skips a record that did not complete.
 
 ### Empty slots
 
