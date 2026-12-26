@@ -190,7 +190,7 @@ BD の devmap の組み立て（map の作成、存在する AC や uplink の d
 | bridge netfilter（nftables bridge family、ebtables） | 効かない | フレームが bridge を通らない |
 | `bridge fdb show` での可視化 | 見えない | 学習は `fdb_map` だけ（`vinbero fdb list` で確認する） |
 | bridge に演算子が置いた IP | 使えない | 宛先がホストの BUM もホストに渡らない |
-| Vinbero の EVPN IRB の gateway | BD は tc モードで動く | BD が自動で tc モードになるので、anycast gateway を解決する ARP/ND は bridge に届く。gateway の MAC 宛てのフレームはどちらのモードでも XDP で経路を引く |
+| Vinbero の EVPN IRB の gateway | BD は tc モードで動く | BUM は tc に切り替わり、ARP と ND が bridge に届きます。どちらのモードでも XDP は gateway の MAC を照合し、宛先がローカルならフレームを Linux に渡すことがあります |
 
 これらが必要な BD は `tc` モードのままにしてください。
 

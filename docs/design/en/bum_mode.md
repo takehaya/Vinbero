@@ -190,7 +190,7 @@ Copies dropped before a rebuild are lost. Right after a route change, a few fram
 | Bridge netfilter (nftables bridge family, ebtables) | Has no effect | Frames do not pass through the bridge |
 | Visibility in `bridge fdb show` | Not visible | Learned MACs are only in `fdb_map` (check them with `vinbero fdb list`) |
 | An IP the operator puts on the bridge | Not available | BUM addressed to the host does not reach the host either |
-| Vinbero's EVPN IRB gateway | The BD runs in tc mode | The BD falls back to tc mode by itself, so the ARP/ND that resolves the anycast gateway reaches the bridge; frames to the gateway MAC are routed in XDP in either mode |
+| Vinbero’s EVPN IRB gateway | The BD runs in tc mode | BUM falls back to tc so ARP and ND reach the bridge. In either mode, XDP checks the gateway MAC and can pass frames for local destinations to Linux |
 
 Keep BDs that need these features in `tc` mode.
 
