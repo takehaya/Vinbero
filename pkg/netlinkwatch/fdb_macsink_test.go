@@ -15,7 +15,6 @@ import (
 // fakeFdbMapOps records FDB writes without a live BPF map (the MAC string of
 // each create/delete).
 type fakeFdbMapOps struct {
-	circuits   map[bpf.HeadendL2Key]*bpf.HeadendEntry
 	lastSeen   map[bpf.FdbKey]uint64
 	created    []string                      // mac.String() of each LearnFdb
 	deleted    []string                      // mac.String() of each DeleteLearnedFdb
@@ -478,7 +477,3 @@ func TestMACSinksGetIndependentCopies(t *testing.T) {
 type macSinkFunc func(bdID uint16, mac net.HardwareAddr, added bool)
 
 func (f macSinkFunc) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool) { f(bdID, mac, added) }
-
-func (f *fakeFdbMapOps) ListHeadendL2() (map[bpf.HeadendL2Key]*bpf.HeadendEntry, error) {
-	return f.circuits, nil
-}

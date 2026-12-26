@@ -3,12 +3,10 @@ package vinbero
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"slices"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
-	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -19,8 +17,6 @@ type fakeMACForgetter struct {
 	probe []uint32
 	calls [][]uint32
 	err   error // returned by the next call
-	// circuitCalls records the circuits of each ForgetCircuitMACs call.
-	circuitCalls [][]netlinkwatch.CircuitPort
 }
 
 func (f *fakeMACForgetter) ForgetPortMACs(lost func(uint32) bool) (int, error) {
@@ -34,11 +30,6 @@ func (f *fakeMACForgetter) ForgetPortMACs(lost func(uint32) bool) (int, error) {
 	err := f.err
 	f.err = nil
 	return len(picked), err
-}
-
-// ForgetCircuitMACs records the circuits it is given.
-func (f *fakeMACForgetter) ForgetCircuitMACs(circuits ...netlinkwatch.CircuitPort) {
-	f.circuitCalls = append(f.circuitCalls, circuits)
 }
 
 func newPortLossVinbero(t *testing.T) (*Vinbero, *fakeL2Maps, *fakeMACForgetter) {
@@ -274,30 +265,5 @@ func TestLinkWatcherRetriesAFailedFlushOfADeletedCircuit(t *testing.T) {
 	deliver(v, linkState(map[int]uint32{8: unix.IFF_UP}), portUpdate(unix.RTM_NEWLINK, "eth8", 8, unix.IFF_UP))
 	if n := len(f.calls); n != 4 || !slices.Equal(f.calls[3], []uint32{8}) {
 		t.Errorf("calls = %v, want the last loss of port 8 flushed at once", f.calls)
-	}
-}
-
-// A circuit removed over the API takes along the MACs learned on it in its
-// bridge domain, and a flush those of every circuit it removed; the port
-// keeps running, so no loss of the port would remove them. A failed delete
-// removes none.
-func TestRemovedCircuitsForgetTheirMACs(t *testing.T) {
-	v, l2Maps, f := newPortLossVinbero(t)
-	v.l2.forgetMACs = v.forgetCircuitMACs
-
-	l2Maps.failDel = true
-	if err := v.l2.Delete(7, 10); err == nil {
-		t.Fatal("the injected delete failure was not returned")
-	}
-	l2Maps.failDel = false
-	if err := v.l2.Delete(7, 10); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := v.l2.Flush(); err != nil {
-		t.Fatal(err)
-	}
-	want := [][]netlinkwatch.CircuitPort{{{Ifindex: 7, BdID: 100}}, {{Ifindex: 7, BdID: 200}}}
-	if !reflect.DeepEqual(f.circuitCalls, want) {
-		t.Errorf("forgot %v, want %v", f.circuitCalls, want)
 	}
 }

@@ -433,7 +433,7 @@ func TestFindLearnedFdbOnPortsScansAgainWhenDeletesAbortIt(t *testing.T) {
 	}
 }
 
-// A circuit recreated after the scan can learn the same MAC on the same port.
+// A port that recovered after the scan can learn the same MAC on the same port.
 func TestDeleteLearnedFdbOnPortsRechecksLastSeen(t *testing.T) {
 	m := newOwnedTestMaps(t)
 	key := buildFdbKey(100, net.HardwareAddr{2, 0, 0, 0, 0, 1})

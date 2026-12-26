@@ -78,18 +78,6 @@ type L2Circuits struct {
 	// it.
 	vlanDevice func(name string) (dev portVLAN, found bool, err error)
 	logger     *zap.Logger
-	// forgetMACs removes the MACs learned on the circuits a Delete or a
-	// Flush removed from headend_l2, by port and bridge domain, and is
-	// called after the lock is released. Nil (until Vinbero sets it) leaves
-	// them to ageing.
-	forgetMACs func(gone map[circuitBD]struct{})
-}
-
-// circuitBD is the port and the bridge domain of a removed circuit, which
-// the MACs learned on it carry in fdb_map.
-type circuitBD struct {
-	ifindex uint32
-	bd      uint16
 }
 
 // NewL2Circuits returns the circuit book over maps and store. A nil store
@@ -163,47 +151,28 @@ func indexOfCircuit(recs []netresource.ManagedL2Circuit, ifindex uint32, vlan ui
 	})
 }
 
-// otherCircuitOfBD reports whether recs has a circuit of bridge domain bd on
-// the port other than the one of vlan. fdb_map does not tell which circuit
-// of a port learned a MAC: while another circuit of the bridge domain stays
-// on the port, its MACs stay.
-func otherCircuitOfBD(recs []netresource.ManagedL2Circuit, ifindex uint32, vlan, bd uint16) bool {
-	return slices.ContainsFunc(recs, func(r netresource.ManagedL2Circuit) bool {
-		return r.Ifindex == ifindex && r.VLAN != vlan && r.BdID == bd
-	})
-}
-
 // Create writes the circuit and saves it. The entry it replaces, if any, is
 // read first: when the write, the check that the interface still exists or
 // the save fails, the map gets that entry back, so a failed create changes
 // neither the map nor the state file. The caller passes the circuits a
 // request created to CheckCreated, which logs those that are part of a
-// bridge-domain setup the data plane cannot serve (l2_setup_check.go). A
-// circuit that replaces one of another bridge domain removes the MACs learned
-// on the port in that bridge domain (forgetMACs), as Delete does.
+// bridge-domain setup the data plane cannot serve (l2_setup_check.go).
 func (c *L2Circuits) Create(ckt L2Circuit) error {
 	c.mu.Lock()
-	left, err := c.createLocked(ckt)
-	c.mu.Unlock()
-	if left != 0 && c.forgetMACs != nil {
-		c.forgetMACs(map[circuitBD]struct{}{{ckt.Link.Ifindex, left}: {}})
-	}
-	return err
+	defer c.mu.Unlock()
+	return c.createLocked(ckt)
 }
 
-// createLocked is Create under the lock. It returns the bridge domain the
-// circuit left, whose MACs on the port are to go: that of the entry it
-// replaced, when it is another and no other circuit of it stays on the port.
-func (c *L2Circuits) createLocked(ckt L2Circuit) (uint16, error) {
+func (c *L2Circuits) createLocked(ckt L2Circuit) error {
 	ifindex, vlan := ckt.Link.Ifindex, ckt.VLAN
 	prev, err := c.maps.GetHeadendL2(ifindex, vlan)
 	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-		return 0, fmt.Errorf("read the entry the circuit replaces: %w", err)
+		return fmt.Errorf("read the entry the circuit replaces: %w", err)
 	}
 	var prevESI [bpf.ESILen]byte
 	if prev != nil {
 		if prevESI, err = c.maps.GetHeadendL2Esi(ifindex, vlan); err != nil {
-			return 0, fmt.Errorf("read the ESI of the entry the circuit replaces: %w", err)
+			return fmt.Errorf("read the ESI of the entry the circuit replaces: %w", err)
 		}
 	}
 	undo := func(cause error) error {
@@ -219,7 +188,7 @@ func (c *L2Circuits) createLocked(ckt L2Circuit) (uint16, error) {
 		return cause
 	}
 	if err := c.maps.CreateHeadendL2(ifindex, vlan, ckt.Entry, ckt.ESI); err != nil {
-		return 0, undo(err)
+		return undo(err)
 	}
 	// The interface can vanish between the lookup and the write, and the
 	// link watcher would then not see the entry. A rename the watcher
@@ -227,21 +196,14 @@ func (c *L2Circuits) createLocked(ckt L2Circuit) (uint16, error) {
 	// interface has now. Another hardware address on the ifindex is another
 	// interface that took it, and counts as the old one gone.
 	if link, found, err := c.linkByIndex(ifindex); err == nil && (!found || !bytes.Equal(link.MAC, ckt.Link.MAC)) {
-		return 0, undo(ErrL2InterfaceGone)
+		return undo(ErrL2InterfaceGone)
 	} else if err == nil {
 		ckt.Link.Name = link.Name
 	}
-	var left uint16
-	if prev != nil && prev.BdId != ckt.Entry.BdId {
-		left = prev.BdId
-	}
 	if c.store == nil {
-		return left, nil
+		return nil
 	}
 	recs := c.store.L2Circuits()
-	if otherCircuitOfBD(recs, ifindex, vlan, left) {
-		left = 0
-	}
 	rec := circuitRecord(ckt)
 	if i := indexOfCircuit(recs, ifindex, vlan); i >= 0 {
 		recs[i] = rec
@@ -249,9 +211,9 @@ func (c *L2Circuits) createLocked(ckt L2Circuit) (uint16, error) {
 		recs = append(recs, rec)
 	}
 	if err := c.store.SaveL2Circuits(recs); err != nil {
-		return 0, undo(fmt.Errorf("the circuit is not created: %w", err))
+		return undo(fmt.Errorf("the circuit is not created: %w", err))
 	}
-	return left, nil
+	return nil
 }
 
 // Delete removes the circuit of an interface and VLAN. A saved circuit is
@@ -259,20 +221,8 @@ func (c *L2Circuits) createLocked(ckt L2Circuit) (uint16, error) {
 // crash in between leaves a record the next start finishes instead of
 // restoring. An entry without a record (left in pinned maps by a version
 // that did not save circuits) is removed from the map only. With neither,
-// the error wraps ebpf.ErrKeyNotExist. Once the entry is gone, the MACs
-// learned on the circuit go too (forgetMACs), even if the last save fails.
+// the error wraps ebpf.ErrKeyNotExist.
 func (c *L2Circuits) Delete(ifindex uint32, vlan uint16) error {
-	bd, err := c.deleteOne(ifindex, vlan)
-	if bd != 0 && c.forgetMACs != nil {
-		c.forgetMACs(map[circuitBD]struct{}{{ifindex, bd}: {}})
-	}
-	return err
-}
-
-// deleteOne is Delete under the lock. It returns the bridge domain whose
-// MACs on the port are to go: that of the entry it removed from headend_l2,
-// or 0.
-func (c *L2Circuits) deleteOne(ifindex uint32, vlan uint16) (uint16, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var recs []netresource.ManagedL2Circuit
@@ -284,12 +234,8 @@ func (c *L2Circuits) deleteOne(ifindex uint32, vlan uint16) (uint16, error) {
 	if i >= 0 && !recs[i].Deleting {
 		recs[i].Deleting = true
 		if err := c.store.SaveL2Circuits(recs); err != nil {
-			return 0, fmt.Errorf("the circuit is not deleted: %w", err)
+			return fmt.Errorf("the circuit is not deleted: %w", err)
 		}
-	}
-	var bd uint16
-	if e, err := c.maps.GetHeadendL2(ifindex, vlan); err == nil {
-		bd = e.BdId
 	}
 	err := c.maps.DeleteHeadendL2(ifindex, vlan)
 	if errors.Is(err, ebpf.ErrKeyNotExist) && i >= 0 {
@@ -297,21 +243,18 @@ func (c *L2Circuits) deleteOne(ifindex uint32, vlan uint16) (uint16, error) {
 	}
 	if err != nil {
 		if i >= 0 {
-			return 0, fmt.Errorf("%w (the state file marks the circuit as being deleted: repeat the delete, or the next start removes it)", err)
+			return fmt.Errorf("%w (the state file marks the circuit as being deleted: repeat the delete, or the next start removes it)", err)
 		}
-		return 0, err
+		return err
 	}
 	if i < 0 {
-		return bd, nil
-	}
-	if otherCircuitOfBD(recs, ifindex, vlan, bd) {
-		bd = 0
+		return nil
 	}
 	recs = slices.Delete(recs, i, i+1)
 	if err := c.store.SaveL2Circuits(recs); err != nil {
-		return bd, fmt.Errorf("the circuit is removed from the data plane, but the state file still marks it as being deleted (repeat the delete, or the next start removes it): %w", err)
+		return fmt.Errorf("the circuit is removed from the data plane, but the state file still marks it as being deleted (repeat the delete, or the next start removes it): %w", err)
 	}
-	return bd, nil
+	return nil
 }
 
 // DeleteVanished removes the saved circuit of a name that no longer resolves
@@ -353,18 +296,8 @@ func (c *L2Circuits) DeleteVanished(name string, vlan uint16) (bool, error) {
 }
 
 // Flush removes every circuit, the ones without a record included, the same
-// way Delete removes one, the MACs learned on them included.
+// way Delete removes one.
 func (c *L2Circuits) Flush() (uint32, error) {
-	n, gone, err := c.flush()
-	if len(gone) > 0 && c.forgetMACs != nil {
-		c.forgetMACs(gone)
-	}
-	return n, err
-}
-
-// flush is Flush under the lock. It returns the circuits it removed from
-// headend_l2.
-func (c *L2Circuits) flush() (uint32, map[circuitBD]struct{}, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var recs []netresource.ManagedL2Circuit
@@ -374,51 +307,23 @@ func (c *L2Circuits) flush() (uint32, map[circuitBD]struct{}, error) {
 			recs[i].Deleting = true
 		}
 		if err := c.store.SaveL2Circuits(recs); err != nil {
-			return 0, nil, fmt.Errorf("the circuits are not flushed: %w", err)
+			return 0, fmt.Errorf("the circuits are not flushed: %w", err)
 		}
 	}
-	gone, _ := c.circuitBDs()
 	n, err := c.maps.DeleteHeadendL2Where(func(uint32) bool { return true })
 	if err != nil {
-		// Only the circuits whose entry is gone take their MACs along.
-		left, ok := c.circuitBDs()
-		for k := range left {
-			delete(gone, k)
-		}
-		if !ok {
-			gone = nil
-		}
 		if len(recs) > 0 {
 			err = fmt.Errorf("%w (the state file marks the circuits as being deleted: repeat the flush, or the next start removes them)", err)
 		}
-		return uint32(n), gone, err
+		return uint32(n), err
 	}
 	if len(recs) == 0 {
-		return uint32(n), gone, nil
+		return uint32(n), nil
 	}
 	if err := c.store.SaveL2Circuits(nil); err != nil {
-		return uint32(n), gone, fmt.Errorf("the circuits are removed from the data plane, but the state file still marks them as being deleted (repeat the flush, or the next start removes them): %w", err)
+		return uint32(n), fmt.Errorf("the circuits are removed from the data plane, but the state file still marks them as being deleted (repeat the flush, or the next start removes them): %w", err)
 	}
-	return uint32(n), gone, nil
-}
-
-// circuitBDs lists the port and bridge domain of each headend_l2 entry, for
-// a Flush to forget the MACs of the circuits it removes. A failed listing
-// is logged and reported by ok: the MACs are then left to ageing.
-func (c *L2Circuits) circuitBDs() (_ map[circuitBD]struct{}, ok bool) {
-	if c.forgetMACs == nil {
-		return nil, false
-	}
-	entries, err := c.maps.ListHeadendL2()
-	if err != nil {
-		c.logger.Warn("list the L2 circuits; the MACs learned on those a flush removes stay until ageing", zap.Error(err))
-		return nil, false
-	}
-	out := make(map[circuitBD]struct{}, len(entries))
-	for k, e := range entries {
-		out[circuitBD{k.Ifindex, e.BdId}] = struct{}{}
-	}
-	return out, true
+	return uint32(n), nil
 }
 
 // hasIfindex reports whether ifindex has any saved circuit record or
