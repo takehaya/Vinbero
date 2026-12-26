@@ -9,6 +9,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/fib"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
@@ -291,7 +292,7 @@ type policyWrite struct {
 	transport []netip.Addr
 }
 
-func (d *policyRecordingDP) UpsertSRPolicy(id uint32, transport []netip.Addr) error {
+func (d *policyRecordingDP) UpsertSRPolicyWithFold(id uint32, transport []netip.Addr, fold bpf.PolicyFold) error {
 	d.upserts = append(d.upserts, policyWrite{id: id, transport: slices.Clone(transport)})
 	return nil
 }

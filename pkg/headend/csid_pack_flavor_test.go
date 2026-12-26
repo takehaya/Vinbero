@@ -414,6 +414,21 @@ func TestPackSegments_NextRunEndsWithPlainSID(t *testing.T) {
 			want: addrs("fc00:0:1::", "fc00:0:2:1::7"),
 		},
 		{
+			name: "non-byte-aligned argument fills the remaining bits",
+			segs: cat(run("fc00:0:1::"), end(bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 13, ArgumentLen: 51}, 0x0018, "fc00:0:2:1::7:0")),
+			want: addrs("fc00:0:1:2:1::7"),
+		},
+		{
+			name: "FRR F3216 service after Linux next-csid nodes",
+			segs: cat(run("fc00:0:1::", "fc00:0:2::"), end(f3216Func, 0xffff, "fc00:0:3:e001::")),
+			want: addrs("fc00:0:1:2:3:e001::"),
+		},
+		{
+			name: "advertised argument does not fit even though it is zero",
+			segs: cat(run("fc00:0:1::"), end(f3216FuncArg, 0x0018, "fc00:0:2:1::")),
+			want: addrs("fc00:0:1::", "fc00:0:2:1::"),
+		},
+		{
 			name: "bits beyond the stated function",
 			segs: cat(run("fc00:0:1::"), end(f3216Func, behaviorEnd, "fc00:0:2:1:5::")),
 			want: addrs("fc00:0:1::", "fc00:0:2:1:5::"),
@@ -426,12 +441,12 @@ func TestPackSegments_NextRunEndsWithPlainSID(t *testing.T) {
 		{
 			name: "other node length",
 			segs: cat(run("fc00:0:1::"), end(bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 32}, behaviorEnd, "fc00:0:2:1::")),
-			want: addrs("fc00:0:1::", "fc00:0:2:1::"),
+			want: addrs("fc00:0:1:2:1::"),
 		},
 		{
 			name: "End.DT2M, which reads its argument",
 			segs: cat(run("fc00:0:1::"), end(f3216Func, 0x0018, "fc00:0:2:1::")),
-			want: addrs("fc00:0:1::", "fc00:0:2:1::"),
+			want: addrs("fc00:0:1:2:1::"),
 		},
 		{
 			name: "a run that ends at End.LBS",
@@ -453,15 +468,14 @@ func TestPackSegments_NextRunEndsWithPlainSID(t *testing.T) {
 		})
 	}
 
-	// RFC 9800 Section 6.3 rule 2: the ultimate SID stays out of the
-	// container of a penultimate SID with the PSP flavor, unless a service
-	// SID follows the packed list.
+	// Section 6.3 rule 2 permits an earlier pop at the endpoint
+	// preceding the final container. A PSP within it can still shift.
 	psp := cat(specsOf(f3216Node, 0x002C, "fc00:0:1::"), end(f3216Func, behaviorEnd, "fc00:0:2:1::"))
 	for _, tc := range []struct {
 		opts PackOptions
 		want []netip.Addr
 	}{
-		{PackOptions{}, addrs("fc00:0:1::", "fc00:0:2:1::")},
+		{PackOptions{}, addrs("fc00:0:1:2:1::")},
 		{PackOptions{ForSRPolicyTransport: true}, addrs("fc00:0:1:2:1::")},
 	} {
 		got, err := PackSegments(psp, tc.opts)

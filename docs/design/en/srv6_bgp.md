@@ -330,6 +330,13 @@ When sr_policy_map refuses a write (when it is full, for example), the SR Policy
 
 Transport and service SID are combined only at forwarding time. If there is a policy_id, the transport table is looked up and the route's own service SID is appended to the end of the transport segment list. That combined list is the segment list that goes on the packet (RFC 9252 §8).
 
+The policy list shown by `vinbero sr-policy list` keeps the original SIDs.
+On the wire, the [C-SID packer](usid.md) may fit more of them into one transport entry after an upgrade.
+The service SID still occupies its own entry.
+A policy update writes the transport and the free space in its last container to `sr_policy_map` together, without rewriting routes.
+Older readers ignore the three reserved bytes, and older writers leave them zero.
+For the effect on liveness probes, see [ECMP](ecmp.md).
+
 ```mermaid
 flowchart LR
     T["transport (SR Policy)<br/>T1, T2"]

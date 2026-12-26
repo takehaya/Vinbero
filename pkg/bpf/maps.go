@@ -3087,12 +3087,28 @@ func (m *MapOperations) ListHeadendV6IDs() (map[HeadendID]*HeadendEntry, error) 
 
 // ===== SR Policy Map Operations =====
 
+// PolicyFold describes the unused part of the final transport container,
+// in bytes. Offset is the boundary after the occupied prefix (NEXT) or
+// before the occupied suffix (REPLACE). Zero disables folding. KindCSID
+// holds the C-SID width, with the high bit set for REPLACE.
+type PolicyFold struct {
+	Offset, KindCSID, BlockLen uint8
+}
+
+const FoldReplace uint8 = 0x80
+
 // UpsertSRPolicy installs (or atomically replaces) the transport SID list
 // shared by every headend entry whose policy_id == policyID. The XDP
 // headend prepends these SIDs to each route's own service SID. The write
 // is value-atomic, so a policy change never exposes a torn segment list,
 // and it is O(1) regardless of how many routes steer onto the policy.
 func (m *MapOperations) UpsertSRPolicy(policyID uint32, transport []netip.Addr) error {
+	return m.UpsertSRPolicyWithFold(policyID, transport, PolicyFold{})
+}
+
+// UpsertSRPolicyWithFold writes the transport and its fold boundary together.
+// The three reserved bytes are zero on older maps and ignored by older readers.
+func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []netip.Addr, fold PolicyFold) error {
 	defer m.encapWrote(firstAddr(transport)...)
 	// policy_id 0 is the "no steering" sentinel in the headend entry, so the
 	// XDP program never looks it up; an sr_policy_map[0] entry would be dead.
@@ -3109,6 +3125,7 @@ func (m *MapOperations) UpsertSRPolicy(policyID uint32, transport []netip.Addr) 
 	}
 	var val BpfSrPolicyValue
 	val.Len = uint8(len(transport))
+	val.Pad = [3]byte{fold.Offset, fold.KindCSID, fold.BlockLen}
 	for i, sid := range transport {
 		// Is6 already covers IPv4-mapped IPv6 (Is4In6 implies Is6), so this
 		// single check rejects only genuine IPv4 SIDs, matching the decode
