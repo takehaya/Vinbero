@@ -69,3 +69,14 @@ func TestEncodeRouteEvent_MUPSIDAndNextHop(t *testing.T) {
 		t.Errorf("SidStructure = %v", out.GetSidStructure())
 	}
 }
+
+// An EVPN route's Color extended community reaches the plugin in the
+// flattened route, as a VPN route's does; 0 there means "no Color".
+func TestEncodeRouteEvent_EVPNColor(t *testing.T) {
+	for _, typ := range []bgp.EVPNRouteType{bgp.EVPNRouteTypeMACIP, bgp.EVPNRouteTypeIPPrefix} {
+		out := EncodeRouteEvent(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &bgp.EVPNRoute{Type: typ, Color: 100}})
+		if out.GetColor() != 100 {
+			t.Errorf("route type %d: color = %d, want 100", typ, out.GetColor())
+		}
+	}
+}

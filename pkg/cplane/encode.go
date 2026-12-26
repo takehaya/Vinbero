@@ -98,6 +98,7 @@ func encodeEVPNRoute(out *v1.PluginRoute, e *bgp.EVPNRoute) {
 	out.Rd = e.RD
 	out.NextHop = e.NextHop
 	out.RouteTargets = append(out.RouteTargets, e.RTs...)
+	out.Color = e.Color
 	out.Mac = e.MAC
 	out.IpAddr = e.IPAddr
 	out.EthernetTag = e.EthernetTag
