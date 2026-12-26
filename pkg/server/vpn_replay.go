@@ -101,6 +101,8 @@ type vpnReplayer struct {
 	// cool-down ends; nil when nothing waits for that.
 	cooldownEnd *time.Timer
 	stopped     bool // see stop
+	// worker is the goroutine that runs the passes, which stop waits for.
+	worker sync.WaitGroup
 }
 
 func newVPNReplayer(replay func([]bgp.Family) error, tracked func() error, logger *zap.Logger) *vpnReplayer {
@@ -280,16 +282,20 @@ func (r *vpnReplayer) cancelCooldownEndLocked() {
 }
 
 // stop ends the retries, for the daemon's shutdown: no pass starts after it,
-// and later requests do nothing. It does not wait for a pass already running.
+// and later requests do nothing. A pass already running is waited for, so
+// that nothing it writes comes after what the shutdown does next (the
+// exporter's withdrawals, the end of BGP, the cleanup of the FIB). It must
+// not be called from a pass.
 func (r *vpnReplayer) stop() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	r.stopped = true
 	r.cancelCooldownEndLocked()
 	select {
 	case r.wake <- struct{}{}:
 	default:
 	}
+	r.mu.Unlock()
+	r.worker.Wait()
 }
 
 // startLocked starts a fresh series, which also does what waited for the end
@@ -311,7 +317,7 @@ func (r *vpnReplayer) startLocked() {
 		// With a worker running they are in its hands already.
 		r.owedDueLocked()
 		r.running = true
-		go r.run()
+		r.worker.Go(r.run)
 		return
 	}
 	select {
