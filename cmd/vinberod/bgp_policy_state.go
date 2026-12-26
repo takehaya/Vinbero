@@ -87,10 +87,8 @@ func prepareBootBGPPolicies(
 		allDefinedSets:     append(append([]bgp.DefinedSet(nil), cfgSets...), rtSets...),
 		configPolicies:     cfgPolicies,
 		runtimePolicies:    rtPols,
-		allPolicies:        append(append([]bgp.RoutePolicy(nil), cfgPolicies...), rtPols...),
 		configAssignments:  cfgAssignments,
 		runtimeAssignments: rtAssigns,
-		allAssignments:     append(append([]bgp.PolicyAssignment(nil), cfgAssignments...), rtAssigns...),
 	}
 	plan.pendRuntimeRecords(lg)
 	if err := validateBootPolicyDAG(plan); err != nil {

@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -730,5 +731,26 @@ func TestPrepareBootBGPPeers_SavedRecordsNamingWhatIsGoneWaitPending(t *testing.
 	}
 	if _, pending := plan.pendingDynamicNeighbors["2001:db8:1::/64"]; pending {
 		t.Error("the range of rr-clients is still pending with its group back")
+	}
+}
+
+// Merging has already removed configuration-owned keys from the saved
+// list. Filtering must inspect each saved key once and no config keys.
+func TestWithoutPendingChecksOnlyRuntimeKeys(t *testing.T) {
+	for _, n := range []int{64, 128} {
+		cfg, saved := make([]int, n), make([]int, n)
+		pending := make(map[int]string, n)
+		for i := range n {
+			cfg[i], saved[i] = i, n+i
+			pending[n+i] = "gone"
+		}
+		calls := 0
+		got := withoutPending(cfg, saved, pending, func(k int) int {
+			calls++
+			return k
+		})
+		if calls != n || !slices.Equal(got, cfg) {
+			t.Fatalf("%d pending and %d config records: %d key checks, result %v", n, n, calls, got)
+		}
 	}
 }

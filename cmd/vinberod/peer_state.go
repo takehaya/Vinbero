@@ -132,13 +132,10 @@ func prepareBootBGPPeers(
 	plan := &bootBGPPeerPlan{
 		configPeers:             cfgPeers,
 		runtimePeers:            rtPeers,
-		allPeers:                append(append([]bgp.PeerConfig(nil), cfgPeers...), rtPeers...),
 		configPeerGroups:        cfgPGs,
 		runtimePeerGroups:       rtPGs,
-		allPeerGroups:           append(append([]bgp.PeerGroupConfig(nil), cfgPGs...), rtPGs...),
 		configDynamicNeighbors:  cfgDNs,
 		runtimeDynamicNeighbors: rtDNs,
-		allDynamicNeighbors:     append(append([]bgp.DynamicNeighborConfig(nil), cfgDNs...), rtDNs...),
 		configKeychains:         cfgKCs,
 		runtimeKeychains:        rtKCs,
 		allKeychains:            append(append([]auth.TcpAoKeychainSpec(nil), cfgKCs...), rtKCs...),
