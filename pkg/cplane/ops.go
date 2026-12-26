@@ -770,7 +770,7 @@ func (p *PluginOps) Publish() error {
 	epoch := p.inputEpoch
 	p.published = true
 	p.numberStagedLocked()
-	staged := p.staged
+	staged := localSIDsFirst(p.staged)
 	p.staged = nil
 	for _, txn := range staged {
 		switch txn.kind {
@@ -821,6 +821,25 @@ func (p *PluginOps) Publish() error {
 		p.mu.Unlock()
 	}
 	return firstErr
+}
+
+// localSIDsFirst orders staged declarations for publication: the local SID
+// set first, the rest in commit order. Routes are then resolved against the
+// SIDs the plugin last stated, so a route naming a SID that set releases
+// does not go out only to be withdrawn when the set applies.
+func localSIDsFirst(staged []*applyTxn) []*applyTxn {
+	out := slices.Clone(staged)
+	slices.SortStableFunc(out, func(a, b *applyTxn) int {
+		return boolOrder(b.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID) - boolOrder(a.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID)
+	})
+	return out
+}
+
+func boolOrder(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // holdForRetry keeps one failed declaration, replacing any older one of

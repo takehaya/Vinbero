@@ -442,7 +442,8 @@ func (s *modelState) expected() (map[string]string, map[string]string) {
 
 // publish applies what was staged. A LOCAL_SID set is allocated then, so
 // it takes the addresses the plugin is told at the publication (now); the
-// routes keep the addresses the plugin wrote. ADVERTISE and COMPOSITION
+// routes keep the addresses the plugin wrote, and are applied after it.
+// ADVERTISE and COMPOSITION
 // both state the routes, so only the newer of the two staged ones does: an
 // older ADVERTISE is not applied, and an older composition only writes its
 // forwarding.
@@ -456,14 +457,18 @@ func (s *modelState) publish(now sidAddrs) {
 	s.staged, s.stagedAddr = nil, nil
 	newest := -1
 	for i, d := range staged {
-		if d.kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
-			newest = i
+		if d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
+			// The local SID set goes first, so routes resolve against
+			// the SIDs the plugin last stated.
+			s.apply(d, now)
+			continue
 		}
+		newest = i
 	}
 	for i, d := range staged {
 		switch {
 		case d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
-			addrs[i] = now
+			continue
 		case i == newest:
 		case d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
 			s.applyForwarding(d, addrs[i])
@@ -1598,6 +1603,8 @@ var modelSequences = []struct {
 		"compose C1 -> forwarding fails -> advertise A1 -> compose C1 forwarding only"},
 	{"the route on the wire keeps a key two VRFs share when only its SID changes", true,
 		"advertise out of scope -> advertise A1 -> local SIDs s2 moved -> local SIDs s1 -> local SIDs s1 s2 -> vpn-b shares vpn-a's RD -> advertise A2"},
+	{"a staged local SID set applies before the staged routes, so one naming a SID it releases does not go out", false,
+		"re-register, A2 declared in the build -> local SIDs s1 -> publish"},
 }
 
 // parseSequence reads event names joined by " -> ".
