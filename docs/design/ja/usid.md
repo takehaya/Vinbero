@@ -343,6 +343,19 @@ End.LBS と End.XLBS で container を閉じます。
 SRH の index 0 にある最後の container が複数の segment を表す場合、その container の直前の endpoint に PSP が付いていれば、そこで container を読み込むときに SRH を外します ([RFC 9800 §6.3 の規則 2](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.3))。
 残りの NEXT の shift は SRH がなくても進みます。
 
+VPN 経路の service SID が 1 つなら、headend はパケットごとに SR Policy の最後の container に入るかを調べます。
+たとえば F3216 で、uN を 2 つ詰めた `fd00:1:1:2::` に service SID `fd00:1:3:4::` を続けると、宛先は `fd00:1:1:2:3:4::` になります。
+これで全体が 1 個の container に収まるので、H.Encaps.Red は SRH を付けません。
+H.Encaps は SRH を付けます。
+複数の container にまたがる場合は、service SID を含む最後の NEXT container にも上の PSP の規則が適用されます。
+
+畳み込むには、block の長さと値、C-SID 長が一致し、コピーした container の空き領域がすべて 0 である必要があります。
+NEXT では、広告された node、function、argument が整数個の slot に収まり、その後の bit がすべて 0 なら、これらをまとめて末尾に写します。
+REPLACE では、列の先頭の完全な SID で block を照合し、次の空き slot に node と function を入れます。
+末尾が `::` なら位置 K-1 に入ります。
+対象は index を受け取れる End.DT4、End.DT6、End.DT46 で、AL が残り全体を占め、argument の値が 0 のものです。
+条件を満たさないときは従来どおり service SID を 128 bit のまま続けます。
+
 REPLACE の列が 1+mK 個の SID からなるとき、最後の SID は index 0 に来ます。
 その後に 128 bit の SID を続けるには、末尾から 2 番目の SID で列を始め直し、最後の C-SID を新しい container の K-1 に入れる方法があります。
 K=4 で A から E までの 5 個なら、転送順に A、[0,0,C,B]、D、[0,0,0,E] となります。
