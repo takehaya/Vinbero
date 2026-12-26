@@ -290,7 +290,7 @@ func (m *MapOperations) UpdateBdPeersOwned(bdID uint16, updates []BdPeerUpdate, 
 }
 
 // CreateBdPeerAtFreeIndexOwned installs entry at the lowest free index of the
-// range it belongs to (PeerRangeFor: the unicast range for a FloodExclude
+// range it belongs to (PeerRangeFor: the unicast range for a HeadendFlagFloodExclude
 // entry, the flood slots otherwise), probing and creating under one critical
 // section. A full range returns ErrBdPeerRangeFull, and the next freed index
 // of that range in this BD runs the hook SetBdPeerFreedHook installed.
@@ -436,14 +436,14 @@ func (m *MapOperations) DeleteBdPeerOwned(bdID, index uint16, owner OwnerTag) (b
 
 // checkBdPeerIndex refuses an index outside the flood, Ethernet Segment and
 // unicast ranges (the reserved part of the flood range included: nothing
-// floods to it yet), and a flood peer (FloodExclude clear) in the unicast
+// floods to it yet), and a flood peer (HeadendFlagFloodExclude clear) in the unicast
 // range, where nothing would ever flood to it either.
 func checkBdPeerIndex(index uint16, entry *HeadendEntry) error {
 	switch {
 	case FloodPeerRange.Contains(index), EsPeerRange.Contains(index):
 		return nil
 	case UnicastPeerRange.Contains(index):
-		if entry.FloodExclude == 0 {
+		if entry.Flags&HeadendFlagFloodExclude == 0 {
 			return fmt.Errorf("peer index %d is in the %s range, which is never flooded to, but the entry is a flood peer", index, UnicastPeerRange)
 		}
 		return nil

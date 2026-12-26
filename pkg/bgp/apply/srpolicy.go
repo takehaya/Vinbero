@@ -148,6 +148,8 @@ type policyState struct {
 	// REPLACE-C-SID containers are never sliced mid-container). nil when no
 	// intermediate transport segments need to be traversed by the probe.
 	probeTransport []netip.Addr
+	// The last write or removal error, logged once while it persists.
+	failure failureNote
 }
 
 // setPath records src's path for candidate cid, in place of the one src sent
@@ -193,6 +195,21 @@ type srPolicyTable struct {
 	retaining      bool
 	retainedIDs    map[policyKey]uint32
 	retainedMapIDs map[uint32]struct{}
+	// earlierMaxID is the highest id the earlier run may have used, as
+	// graceful restart found it (initGracefulRestart): ids above it are this
+	// run's.
+	earlierMaxID uint32
+	// kept are the ids up to earlierMaxID that a headend entry or an ECMP
+	// path referred to when a sweep ran while some of the earlier run's VPN
+	// triggers or groups remained (sweepRetained with a keep set). One of
+	// them may be named by such a trigger, so gc does not free it for another
+	// policy, and its sr_policy_map entry stays unless a policy of this run
+	// took the id back, until a sweep no longer finds the reference.
+	kept map[uint32]struct{}
+	// earlierFailures is how the removal of each earlier-run entry in
+	// retainedMapIDs last failed, so that one failing the same way at every
+	// pass is logged once.
+	earlierFailures map[uint32]failureNote
 	// earlierPending is set when a start without graceful restart could not
 	// read the maps to remove the earlier run's entries (removeEarlierRun);
 	// the tracked pass tries again.
@@ -207,7 +224,8 @@ type srPolicyTable struct {
 	// failed holds the keys whose sr_policy_map entry does not match the
 	// table because a write or a removal failed (a full map, for one).
 	// retryFailed makes them again from the tracked pass.
-	failed map[policyKey]struct{}
+	failed  map[policyKey]struct{}
+	waiting roomWaiters[policyKey]
 	// onWriteFailed, when set, is invoked -- outside the table lock -- after
 	// a write or a removal for a key failed outside retryFailed, so the
 	// applier asks for a tracked pass.
@@ -215,8 +233,8 @@ type srPolicyTable struct {
 	// freed records that an sr_policy_map entry was removed since the
 	// last look; onRoomFreed, when set, is invoked -- outside the table
 	// lock -- when that happened outside retryFailed while a key waits for
-	// a write or a removal that failed, so the applier asks for a tracked
-	// pass at once (the write may have failed for want of that room).
+	// a write that found the map full, so the applier asks for a tracked
+	// pass at once (the write may succeed in that room).
 	freed       bool
 	onRoomFreed func()
 }
@@ -281,15 +299,19 @@ func (t *srPolicyTable) ref(color uint32, endpoint netip.Addr) uint32 {
 
 // unref releases one steering route's reference and garbage-collects the
 // policy when nothing references it and it carries no candidate paths.
-func (t *srPolicyTable) unref(color uint32, endpoint netip.Addr) {
+// It reports when the last live reference to an id protected by the
+// restart sweep went away. The sweep may now be able to release it.
+func (t *srPolicyTable) unref(color uint32, endpoint netip.Addr) bool {
 	key := policyKey{color: color, endpoint: endpoint}
 	t.mu.Lock()
 	st := t.byKey[key]
 	if st == nil || st.refs == 0 {
 		t.mu.Unlock()
-		return
+		return false
 	}
 	st.refs--
+	_, protected := t.kept[st.id]
+	recheck := protected && st.refs == 0
 	was := t.failedLocked(key)
 	t.gc(key, st)
 	failed := !was && t.failedLocked(key)
@@ -297,6 +319,7 @@ func (t *srPolicyTable) unref(color uint32, endpoint netip.Addr) {
 	t.mu.Unlock()
 	t.notifyWriteFailed(failed)
 	t.notifyRoomFreed(freed)
+	return recheck
 }
 
 // idOf returns the policy_id already reserved for {color, endpoint}, or 0
@@ -417,12 +440,22 @@ func (t *srPolicyTable) notifyWriteFailed(failed bool) {
 }
 
 // takeRoomFreedLocked reports whether an entry was removed since the last
-// look while some key waits for a failed write or removal, and clears the
-// record. Caller holds t.mu.
+// look while some key waits for a write that found the map full, and clears
+// the record. A removal that failed, or a write that failed otherwise, is not
+// waiting for room: the failure's own series of tracked passes retries it.
+// Caller holds t.mu.
 func (t *srPolicyTable) takeRoomFreedLocked() bool {
-	freed := t.freed && len(t.failed) > 0
+	freed := t.freed && len(t.waiting) != 0
 	t.freed = false
 	return freed
+}
+
+// settledLocked records that the map entry of key matches st again. Caller
+// holds t.mu.
+func (t *srPolicyTable) settledLocked(key policyKey, st *policyState) {
+	delete(t.failed, key)
+	delete(t.waiting, key)
+	st.failure.clear()
 }
 
 // notifyRoomFreed fires the room-freed hook. Must be called without t.mu
@@ -472,6 +505,7 @@ func (t *srPolicyTable) failedRemovalsFirstLocked() []policyKey {
 		st := t.byKey[key]
 		if st == nil {
 			delete(t.failed, key)
+			delete(t.waiting, key)
 			continue
 		}
 		if _, _, ok := bestCandidate(st.candidates); ok {
@@ -574,23 +608,27 @@ func (t *srPolicyTable) allocID(key policyKey) uint32 {
 
 // gc drops a policy that has no steering references and no candidate paths,
 // returning its id to freeIDs for reuse. While graceful-restart retention is
-// active (t.retaining), gc is deferred until sweepRetained so earlier-run
-// policy IDs are neither deleted nor recycled before VPN triggers are swept.
+// active (t.retaining), gc waits for the first sweep. After that, only ids
+// still protected by the sweep (t.kept) stay out of reuse.
 // Caller holds t.mu.
 func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 	if st.refs > 0 || len(st.candidates) > 0 || t.retaining {
 		return
 	}
+	if _, kept := t.kept[st.id]; kept {
+		return
+	}
 	_, hasRetained := t.retainedMapIDs[st.id]
 	if st.installed != nil || hasRetained {
 		if err := t.mapOps.DeleteSRPolicy(st.id); err != nil {
-			t.logger.Error("gc: delete sr_policy_map entry",
-				zap.Uint32("policy_id", st.id), zap.Error(err))
+			st.failure.log(t.logger, "delete sr_policy_map entry", err,
+				zap.Uint32("policy_id", st.id))
 			// Keep the state (and its id) so the stale map entry is never
 			// orphaned under a reused id. The tracked pass (retryFailed),
 			// or the graceful restart sweep for a retained id, retries.
 			if st.installed != nil {
 				t.failed[key] = struct{}{}
+				delete(t.waiting, key)
 			}
 			return
 		}
@@ -599,7 +637,7 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 		delete(t.retainedMapIDs, st.id)
 		t.freed = true
 	}
-	delete(t.failed, key)
+	t.settledLocked(key, st)
 	delete(t.byKey, key)
 	if st.id != 0 {
 		t.freeIDs = append(t.freeIDs, st.id)
@@ -624,20 +662,21 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 		// fall back to their bare service SID (lookup-miss).
 		if st.installed != nil {
 			if err := t.mapOps.DeleteSRPolicy(st.id); err != nil {
-				t.logger.Error("delete sr_policy_map entry",
-					zap.Uint32("policy_id", st.id), zap.Error(err))
+				st.failure.log(t.logger, "delete sr_policy_map entry", err,
+					zap.Uint32("policy_id", st.id))
 				// The old transport stays in the map; retryFailed removes it.
 				t.failed[key] = struct{}{}
+				delete(t.waiting, key)
 				return false
 			}
 			st.installed = nil
 			st.probeTransport = nil
 			delete(t.retainedMapIDs, st.id)
-			delete(t.failed, key)
+			t.settledLocked(key, st)
 			t.freed = true
 			return true
 		}
-		delete(t.failed, key)
+		t.settledLocked(key, st)
 		if st.probeTransport != nil {
 			st.probeTransport = nil
 			return true
@@ -656,19 +695,20 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 	if !installedChanged {
 		// Another candidate with the same transport needs no write.
 		st.installedFrom = bestID
-		delete(t.failed, key)
+		t.settledLocked(key, st)
 	}
 	if !installedChanged && !probeChanged {
 		return false // active path and probe transport unchanged; skip redundant work
 	}
 	if installedChanged {
 		if err := t.mapOps.UpsertSRPolicy(st.id, packed); err != nil {
-			t.logger.Error("upsert sr_policy_map entry",
-				zap.Uint32("policy_id", st.id), zap.Error(err))
+			st.failure.log(t.logger, "upsert sr_policy_map entry", err,
+				zap.Uint32("policy_id", st.id))
 			// The map keeps what it held (the earlier transport, or no
 			// entry, so the routes go to their service SID); retryFailed
 			// writes it again.
 			t.failed[key] = struct{}{}
+			t.waiting.record(key, err)
 			return false
 		}
 		// Clone so `installed` does not alias the packed slice: the
@@ -676,7 +716,7 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 		st.installed = slices.Clone(packed)
 		st.installedFrom = bestID
 		delete(t.retainedMapIDs, st.id)
-		delete(t.failed, key)
+		t.settledLocked(key, st)
 		t.logger.Info("SR Policy active path installed",
 			zap.Uint32("color", key.color), zap.Stringer("endpoint", key.endpoint),
 			zap.Uint32("policy_id", st.id), zap.Int("segments", len(packed)))

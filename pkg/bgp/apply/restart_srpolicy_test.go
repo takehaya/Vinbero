@@ -438,3 +438,286 @@ func TestSRPolicyGR_AdoptedButNeverInstalledPolicySweepsStaleMapEntry(t *testing
 		t.Fatalf("withdrawn policy {100, ep1} still holds id %d", got)
 	}
 }
+
+// An earlier-run VPN trigger that stays after the sweep (its removal keeps
+// failing) keeps the SR Policy it refers to, and only that one: the sweep
+// removes the earlier run's other sr_policy_map entries, and policies this run
+// lets go are collected again. The kept entry goes once the trigger is gone.
+func TestSRPolicyGR_RemainingVPNTriggerKeepsOnlyTheSRPolicyItRefersTo(t *testing.T) {
+	dp := &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{9: {}}}
+	const asn = 65000
+	segs, n, _ := bpf.ParseSegments([]string{"fd00:1:1:a::"})
+	dp.v4created["10.5.0.0/24"] = &bpf.HeadendEntry{Mode: 2, NumSegments: n, Segments: segs, PolicyId: 9, GroupId: 1}
+	dp.v4owners["10.5.0.0/24"] = bpf.OwnerBGPVPN(asn, "")
+	dp.ecmpGroups[1] = []bpf.EcmpPath{{Entry: dp.v4created["10.5.0.0/24"], Weight: 1}}
+	dp.ecmpOwners[1] = bpf.OwnerBGPVPNGroup(asn)
+	dp.policies[9] = []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	dp.policies[12] = []netip.Addr{netip.MustParseAddr("fc00:2::1")}
+	dp.deleteErr = errors.New("injected vpn trigger delete error")
+
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", asn, zap.NewNop(), WithGracefulRestart())
+	t.Cleanup(a.Close)
+	ep := netip.MustParseAddr("2001:db8::7")
+	a.ApplyLocalSRPolicy(LocalSRPolicy(7, ep, oneSeg("fd00:7::"), 0), false)
+
+	res, err := a.SweepRetained()
+	if err == nil || res.SRPolicies != 1 {
+		t.Fatalf("SweepRetained = (%+v, %v), want the trigger's error and SRPolicies=1", res, err)
+	}
+	if _, ok := dp.policies[9]; !ok {
+		t.Fatal("sr_policy_map[9] was deleted while the earlier trigger that refers to it remains")
+	}
+	if _, ok := dp.policies[12]; ok {
+		t.Fatal("sr_policy_map[12], which nothing refers to, was kept while the earlier trigger remains")
+	}
+	a.ApplyLocalSRPolicy(LocalSRPolicy(7, ep, nil, 0), true)
+	if id := a.srPolicy.idOf(7, ep); id != 0 {
+		t.Fatalf("withdrawn policy keeps id %d: garbage collection is still held back", id)
+	}
+
+	dp.deleteErr = nil
+	dp.refs = map[uint32]struct{}{}
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked after clearing deleteErr: %v", err)
+	}
+	if _, ok := dp.policies[9]; ok {
+		t.Fatal("sr_policy_map[9] not swept after the earlier trigger went")
+	}
+	if a.srPolicy.hasPendingSweep() {
+		t.Error("the SR Policy sweep still has work after the retained VPN state went")
+	}
+}
+
+// When the references cannot be read, the sweep keeps every earlier entry and
+// counts a failure, so the tracked pass reads them again and sweeps then, with
+// the earlier trigger still in place.
+func TestSRPolicyGR_UnreadReferencesAreReadAgainByTheTrackedPass(t *testing.T) {
+	dp := &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{9: {}}, refsErr: errors.New("injected refs error")}
+	const asn = 65000
+	segs, n, _ := bpf.ParseSegments([]string{"fd00:1:1:a::"})
+	dp.v4created["10.5.0.0/24"] = &bpf.HeadendEntry{Mode: 2, NumSegments: n, Segments: segs, PolicyId: 9}
+	dp.v4owners["10.5.0.0/24"] = bpf.OwnerBGPVPN(asn, "")
+	dp.policies[9] = []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	dp.policies[12] = []netip.Addr{netip.MustParseAddr("fc00:2::1")}
+	dp.deleteErr = errors.New("injected vpn trigger delete error")
+
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", asn, zap.NewNop(), WithGracefulRestart())
+	t.Cleanup(a.Close)
+	if _, err := a.SweepRetained(); err == nil {
+		t.Fatal("SweepRetained succeeded although the trigger and the references failed")
+	}
+	if len(dp.policies) != 2 {
+		t.Fatalf("sr_policy_map = %v, want both earlier entries kept while the references are unknown", dp.policies)
+	}
+	var twe *TrackedWriteError
+	if err := a.ReconcileTracked(); !errors.As(err, &twe) || twe.SRPolicy != 1 {
+		t.Fatalf("ReconcileTracked = %v, want one SR Policy failure", err)
+	}
+	dp.refsErr = nil
+	if err := a.ReconcileTracked(); !errors.As(err, &twe) || twe.SRPolicy != 0 {
+		t.Fatalf("ReconcileTracked = %v, want the trigger failing alone", err)
+	}
+	if _, ok := dp.policies[12]; ok {
+		t.Error("sr_policy_map[12] kept after the references were read")
+	}
+	if _, ok := dp.policies[9]; !ok {
+		t.Error("sr_policy_map[9] deleted while the earlier trigger that refers to it remains")
+	}
+}
+
+// keptIDSetup is an applier under graceful restart whose earlier run left the
+// trigger of 10.5.0.0/24 naming policy_id 9, saved for (7, 2001:db8::7), with
+// a removal of that trigger that keeps failing.
+func keptIDSetup(t *testing.T) (*Applier, *srPolicyRefDP, netip.Addr) {
+	t.Helper()
+	dp := &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{9: {}}}
+	const asn = 65000
+	segs, n, _ := bpf.ParseSegments([]string{"fd00:1:1:a::"})
+	dp.v4created["10.5.0.0/24"] = &bpf.HeadendEntry{Mode: 2, NumSegments: n, Segments: segs, PolicyId: 9}
+	dp.v4owners["10.5.0.0/24"] = bpf.OwnerBGPVPN(asn, "")
+	dp.policies[9] = []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	dp.deleteErr = errors.New("injected vpn trigger delete error")
+	store := &memSRPolicyStore{ids: map[string]uint32{"7/2001:db8::7": 9}}
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", asn, zap.NewNop(),
+		WithGracefulRestart(), WithSRPolicyIDStore(store))
+	t.Cleanup(a.Close)
+	return a, dp, netip.MustParseAddr("2001:db8::7")
+}
+
+func coloredVPN(prefix string, color uint32, nh netip.Addr, withdraw bool) bgp.RouteEvent {
+	return bgp.RouteEvent{Family: bgp.FamilyVPNv4, IsWithdraw: withdraw, VPN: &bgp.VPNRoute{
+		Family: bgp.FamilyVPNv4, Prefix: prefix, RD: "65000:1",
+		SRv6SID: "fd00:1:1:a::", Color: color, NextHop: nh.String(),
+	}}
+}
+
+// An id this run took back stays out of reuse while the earlier trigger that
+// names it remains, whether its policy was let go after the sweep or before.
+func TestSRPolicyGR_IDTakenBackIsNotReusedWhileAnEarlierTriggerNamesIt(t *testing.T) {
+	for name, beforeSweep := range map[string]bool{"withdrawn after the sweep": false, "withdrawn before the sweep": true} {
+		t.Run(name, func(t *testing.T) {
+			a, _, ep := keptIDSetup(t)
+			a.ApplyLocalSRPolicy(LocalSRPolicy(7, ep, oneSeg("fd00:7::"), 0), false)
+			if id := a.srPolicy.idOf(7, ep); id != 9 {
+				t.Fatalf("policy (7, %s) has id %d, want the saved 9", ep, id)
+			}
+			if beforeSweep {
+				a.ApplyLocalSRPolicy(LocalSRPolicy(7, ep, nil, 0), true)
+			}
+			if _, err := a.SweepRetained(); err == nil {
+				t.Fatal("SweepRetained succeeded although the trigger's removal fails")
+			}
+			if !beforeSweep {
+				a.ApplyLocalSRPolicy(LocalSRPolicy(7, ep, nil, 0), true)
+			}
+			ep2 := netip.MustParseAddr("2001:db8::8")
+			a.ApplyLocalSRPolicy(LocalSRPolicy(8, ep2, oneSeg("fd00:8::"), 0), false)
+			if id := a.srPolicy.idOf(8, ep2); id == 9 {
+				t.Fatalf("id 9, which the remaining earlier trigger names, was given to policy (8, %s)", ep2)
+			}
+		})
+	}
+}
+
+// A policy received after the sweep gets a new id, as after any sweep, and
+// the kept entry stays with the earlier trigger that names it.
+func TestSRPolicyGR_PolicyAfterTheSweepLeavesAKeptIDAlone(t *testing.T) {
+	a, dp, ep := keptIDSetup(t)
+	if _, err := a.SweepRetained(); err == nil {
+		t.Fatal("SweepRetained succeeded although the trigger's removal fails")
+	}
+	a.ApplyLocalSRPolicy(LocalSRPolicy(7, ep, oneSeg("fd00:7::"), 0), false)
+	if id := a.srPolicy.idOf(7, ep); id == 9 || id == 0 {
+		t.Fatalf("policy (7, %s) has id %d, want a new one", ep, id)
+	}
+	if got := dp.policies[9]; !slices.Equal(got, []netip.Addr{netip.MustParseAddr("fc00:1::1")}) {
+		t.Errorf("sr_policy_map[9] = %v, want the earlier transport the trigger forwards with", got)
+	}
+}
+
+// The entry of a kept id that a route of this run took back, for a policy not
+// received again, goes at the sweep; a removal of it that fails is retried by
+// the tracked pass while the earlier trigger remains.
+func TestSRPolicyGR_FailedRemovalOfAKeptIDTakenBackIsRetried(t *testing.T) {
+	a, dp, ep := keptIDSetup(t)
+	a.Apply(coloredVPN("10.1.0.0/24", 7, netip.MustParseAddr("2001:db8::7"), false))
+	if id := a.srPolicy.idOf(7, ep); id != 9 {
+		t.Fatalf("policy (7, %s) has id %d, want the saved 9", ep, id)
+	}
+	dp.delErr[9] = errors.New("injected sr_policy_map delete error")
+	if _, err := a.SweepRetained(); err == nil {
+		t.Fatal("SweepRetained succeeded although removals fail")
+	}
+	if _, ok := dp.policies[9]; !ok {
+		t.Fatal("sr_policy_map[9] went although its removal failed")
+	}
+	delete(dp.delErr, 9)
+	var twe *TrackedWriteError
+	if err := a.ReconcileTracked(); !errors.As(err, &twe) || twe.SRPolicy != 0 {
+		t.Fatalf("ReconcileTracked = %v, want the trigger failing alone", err)
+	}
+	if _, ok := dp.policies[9]; ok {
+		t.Error("sr_policy_map[9], of a policy not received again, was not removed by the tracked pass")
+	}
+	if id := a.srPolicy.idOf(7, ep); id != 9 {
+		t.Errorf("policy (7, %s) has id %d, want 9 kept with its route", ep, id)
+	}
+}
+
+// What the sweep kept is let go once the earlier triggers are gone: a policy
+// and its id are collected as usual afterwards.
+func TestSRPolicyGR_KeptIDsAreLetGoOnceTheEarlierTriggersAreGone(t *testing.T) {
+	a, dp, ep := keptIDSetup(t)
+	nh := netip.MustParseAddr("2001:db8::7")
+	a.Apply(coloredVPN("10.1.0.0/24", 7, nh, false))
+	if id := a.srPolicy.idOf(7, ep); id != 9 {
+		t.Fatalf("policy (7, %s) has id %d, want the saved 9", ep, id)
+	}
+	if _, err := a.SweepRetained(); err == nil {
+		t.Fatal("SweepRetained succeeded although the trigger's removal fails")
+	}
+	a.ApplyLocalSRPolicy(LocalSRPolicy(7, ep, oneSeg("fd00:7::"), 0), false)
+	dp.deleteErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	a.Apply(coloredVPN("10.1.0.0/24", 7, nh, true))
+	a.ApplyLocalSRPolicy(LocalSRPolicy(7, ep, nil, 0), true)
+	if id := a.srPolicy.idOf(7, ep); id != 0 {
+		t.Errorf("policy (7, %s) keeps id %d after its route and candidate went", ep, id)
+	}
+	if a.srPolicy.hasPendingSweep() {
+		t.Error("the SR Policy sweep still has work after the retained VPN state went")
+	}
+}
+
+// A second unwritten destination can outlast the first. The tracked pass
+// can reclaim the first one's transport as soon as its trigger goes away.
+func TestSRPolicyGR_OneUnwrittenTriggerOutlastsAnother(t *testing.T) {
+	dp := &srPolicyRefDP{srPolicyGRDP: newSRPolicyGRDP(), refs: map[uint32]struct{}{9: {}, 12: {}}}
+	const first, second = "10.5.0.0/24", "10.6.0.0/24"
+	for prefix, id := range map[string]uint32{first: 9, second: 12} {
+		dp.v4created[prefix] = &bpf.HeadendEntry{Mode: 2, PolicyId: id}
+		dp.v4owners[prefix] = bpf.OwnerBGPVPN(65000, "")
+		dp.policies[id] = []netip.Addr{netip.MustParseAddr("fc00:1::1")}
+	}
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "missing", 65000, zap.NewNop(), WithGracefulRestart())
+	t.Cleanup(a.Close)
+	asked := 0
+	a.SetTrackedRetry(func() { asked++ })
+	for _, prefix := range []string{first, second} {
+		a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	}
+	if _, err := a.SweepRetained(); err != nil || len(dp.policies) != 2 {
+		t.Fatalf("sweep with two unwritten triggers: policies=%v err=%v", dp.policies, err)
+	}
+	if asked != 0 {
+		t.Fatal("waiting for the source locator should not start a retry series")
+	}
+	a.Apply(vpnEvent(first, "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if asked != 1 {
+		t.Errorf("partial withdrawal asked for %d passes, want 1", asked)
+	}
+	if dp.v4created[first] != nil || dp.v4created[second] == nil {
+		t.Fatalf("expected only the second trigger after withdrawal, got %v", dp.v4created)
+	}
+	delete(dp.refs, 9)
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	if len(dp.policies) != 1 || dp.policies[12] == nil {
+		t.Fatalf("policies after one trigger went away = %v, want only 12", dp.policies)
+	}
+}
+
+// The inventory sees live entries too. A saved id that only a live route
+// names can be released when that route goes, even if the set of retained
+// triggers has not changed.
+func TestSRPolicyGR_LiveRouteDropsTheLastReferenceToASavedID(t *testing.T) {
+	a, dp, ep := keptIDSetup(t)
+	// The older trigger has no policy. Only the live one uses 9.
+	dp.v4created["10.5.0.0/24"].PolicyId = 0
+	a.Apply(coloredVPN("10.1.0.0/24", 7, ep, false))
+	if id := dp.v4created["10.1.0.0/24"].PolicyId; id != 9 {
+		t.Fatalf("live trigger names policy %d, want 9", id)
+	}
+	if _, err := a.SweepRetained(); err == nil {
+		t.Fatal("the older trigger still cannot be removed")
+	}
+	asked := 0
+	a.SetTrackedRetry(func() { asked++ })
+	asked = 0
+	dp.deleteErr = nil
+	a.Apply(coloredVPN("10.1.0.0/24", 7, ep, true))
+	if asked != 1 {
+		t.Errorf("live withdrawal asked for %d passes, want 1", asked)
+	}
+	delete(dp.refs, 9)
+	dp.deleteErr = errors.New("still cannot remove the earlier trigger")
+	if err := a.ReconcileTracked(); err == nil {
+		t.Fatal("the older trigger still cannot be removed")
+	}
+	if id := a.srPolicy.idOf(7, ep); id != 0 {
+		t.Errorf("policy keeps id %d after the last reference went", id)
+	}
+}

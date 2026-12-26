@@ -98,13 +98,13 @@ func newAliasFixture(t *testing.T, h *xdpTestHelper, groupID uint32, bdID uint16
 	// Synthetic ES peer: first member's segments as the fallback, plus the
 	// group reference, parked in the ES index range.
 	esEntry := &HeadendEntry{
-		Mode:         uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
-		NumSegments:  1,
-		SrcAddr:      srcAddr,
-		Segments:     segs,
-		BdId:         bdID,
-		GroupId:      groupID,
-		FloodExclude: 1,
+		Mode:        uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
+		NumSegments: 1,
+		SrcAddr:     srcAddr,
+		Segments:    segs,
+		BdId:        bdID,
+		GroupId:     groupID,
+		Flags:       HeadendFlagFloodExclude,
 	}
 	var noRemoteSrc [IPv6AddrLen]byte
 	esIdx := uint16(EsPeerIndexBase)

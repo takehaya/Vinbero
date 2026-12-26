@@ -1096,3 +1096,41 @@ func TestPeerOps_AdminStateRapidTransition(t *testing.T) {
 		}
 	}
 }
+
+func TestIgnoredTCPAOSendIDWarns(t *testing.T) {
+	ctx := context.Background()
+	core, logs := observer.New(zap.WarnLevel)
+	s := NewSession(zap.New(core))
+	startTestSession(t, s)
+	p := bgp.PeerConfig{Neighbor: "192.0.2.5", PeerASN: 65001, Auth: auth.PeerAuth{TcpAoSendID: 17}}
+	if err := s.AddBootPeer(ctx, p); err != nil {
+		t.Fatal(err)
+	}
+	p.Auth.TcpAoSendID = 0
+	if _, err := s.UpdatePeer(ctx, p, false); err != nil {
+		t.Fatal(err)
+	}
+	p.Auth.TcpAoSendID = 17
+	if _, err := s.UpdatePeer(ctx, p, false); err != nil {
+		t.Fatal(err)
+	}
+	pg := bgp.PeerGroupConfig{Name: "leaves", PeerASN: 65002, Auth: p.Auth}
+	if err := s.PutPeerGroup(ctx, pg); err != nil {
+		t.Fatal(err)
+	}
+	if got := logs.FilterMessageSnippet("tcp_ao_send_id").Len(); got != 3 {
+		t.Errorf("got %d warnings, want one each for boot, update and group", got)
+	}
+	if err := ProbeTCPMD5(); err != nil {
+		return
+	}
+	t.Setenv("PEER_MD5", "test-password")
+	pg.Auth.Mode = auth.AuthModeMD5
+	pg.Auth.MD5PasswordRef = "env:PEER_MD5"
+	if err := s.PutPeerGroup(ctx, pg); err != nil {
+		t.Fatal(err)
+	}
+	if got := logs.FilterMessageSnippet("tcp_ao_send_id").Len(); got != 4 {
+		t.Errorf("got %d warnings, want one more for MD5", got)
+	}
+}

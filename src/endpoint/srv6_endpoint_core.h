@@ -773,7 +773,12 @@ static __always_inline int endpoint_common_processing(
     int ret = endpoint_init(ectx, ctx, ip6h, srh, entry, l3_offset);
 
     if (ret == -1) {
-        if (entry->flavor == SRV6_LOCAL_FLAVOR_USD) {
+        // USD decapsulates a tunnelled payload only (RFC 8986 Sec.4.16.3).
+        // Any other upper-layer header, an ICMPv6 echo request to the SID
+        // for one, goes to the kernel as at a SID without USD, as on the
+        // REPLACE terminal and on the paths without an SRH.
+        if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
+            (srh->nexthdr == IPPROTO_IPIP || srh->nexthdr == IPPROTO_IPV6)) {
             if (usd_adj)
                 return endpoint_handle_usd_nexthop(ctx, ip6h, srh, usd_adj,
                                                    l3_offset, ADJ_DECAP_ANY);

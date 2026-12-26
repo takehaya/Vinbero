@@ -35,6 +35,8 @@ func (m *MapOperations) ReadMapUsage() ([]MapUsage, error) {
 		{"sid_function_map", m.objs.SidFunctionMap},
 		{"headend_v4_map", m.objs.HeadendV4Map},
 		{"headend_v6_map", m.objs.HeadendV6Map},
+		{"local_prefix_v4_map", m.objs.LocalPrefixV4Map},
+		{"local_prefix_v6_map", m.objs.LocalPrefixV6Map},
 		{"headend_l2_map", m.objs.HeadendL2Map},
 		{"fdb_map", m.objs.FdbMap},
 		{"bd_peer_map", m.objs.BdPeerMap},

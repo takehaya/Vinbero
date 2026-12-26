@@ -2254,6 +2254,11 @@ func (s *SidFunctionServer) buildServiceIngress(sidFunc *v1.SidFunction) (*bpf.S
 		if err != nil {
 			return nil, err
 		}
+		// An Ethernet circuit's frames go back in an H.Encaps.L2 shape.
+		l2 := uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+		if limit := bpf.MaxHeadendSegments(l2); innerBit == bpf.SvcInnerEthernet && int(numSegments) > limit {
+			return nil, fmt.Errorf("END_AS with inner_type ETHERNET re-encapsulates as H.Encaps.L2, which takes at most %d segments, got %d", limit, numSegments)
+		}
 		entry.Behavior = bpf.SvcRetAS
 		entry.Encap = bpf.HeadendEntry{
 			Mode:        uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS),

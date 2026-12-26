@@ -156,20 +156,27 @@ type Applier struct {
 	// mupGateRefs counts how many uplink sessions share each endpoint's
 	// H.M.GTP4.D_TEID gate in each VRF. mupGateDebt counts the references a
 	// moved session could not release, and mupT1STStale the downlink
-	// entries whose removal failed; the tracked pass retries both.
+	// entries whose removal failed, with how it last failed; the tracked pass
+	// retries both.
 	// mupSlots records which session holds each data-plane entry that
 	// sessions of several RDs share.
+	// mupByRD indexes the sessions of each RD by what the GTP4 source
+	// anchor of a downlink is chosen with (mupRDIndex).
 	mupMu        sync.Mutex
 	mupT1ST      map[mupT1STKey]*mupSessionState
 	mupT2ST      map[mupT2STKey]*mupSessionState
 	mupSlots     mupSlotTable
+	mupByRD      map[string]*mupRDIndex
 	mupISD       map[mupISDKey]*mupISDEntry
 	mupDSD       map[mupDSDKey]*mupDSDEntry
 	mupGateRefs  map[mupGateKey]int
 	mupGateDebt  map[mupGateKey]int
-	mupT1STStale map[mupT1STEntry]struct{}
-	mupRecovery  *mupStartupRecovery
-	mupRetained  *retainedMUPState
+	mupT1STStale map[mupT1STEntry]failureNote
+	// mupGateFailures is how each failing write or release of a gate last
+	// failed, so that one failing the same way at every pass is logged once.
+	mupGateFailures map[mupGateFailureKey]failureNote
+	mupRecovery     *mupStartupRecovery
+	mupRetained     *retainedMUPState
 	// evpnSerialMu orders EVPN live delivery (applyEVPN) and ReplayEVPN as a
 	// whole across both L2 (evpnMu) and L3/RT5 (vpnMu) phases without nesting
 	// evpnMu and vpnMu inside each other. Always acquired strictly outside
@@ -245,7 +252,7 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 		mupDSD:       make(map[mupDSDKey]*mupDSDEntry),
 		mupGateRefs:  make(map[mupGateKey]int),
 		mupGateDebt:  make(map[mupGateKey]int),
-		mupT1STStale: make(map[mupT1STEntry]struct{}),
+		mupT1STStale: make(map[mupT1STEntry]failureNote),
 		unicast:      newUnicastHeld(),
 		irbNeigh:     netlinkIRBNeighOps{},
 		resolveIface: defaultResolveIface,
@@ -538,7 +545,7 @@ func (a *Applier) SetEarlierFDBRemoved(f func()) {
 // flushVPNFreedLocked hands what the holder of vpnMu freed to the capacity
 // retry: the families with refused routes that have room now, and the
 // tracked pass when a group or trigger was removed (vpnGroupTable.freed)
-// while a destination waits for a write that failed. During a replay it
+// while a destination waits for room. During a replay it
 // leaves the record for the tracked pass that follows the replay. Callers
 // hold vpnMu.
 func (a *Applier) flushVPNFreedLocked() {
@@ -553,7 +560,7 @@ func (a *Applier) flushVPNFreedLocked() {
 	if f == nil {
 		return
 	}
-	tracked := t.freed && t.writeWaiting()
+	tracked := t.freed && len(t.waiting) != 0
 	t.freed = false
 	families := slices.Sorted(maps.Keys(t.replay))
 	clear(t.replay)
@@ -807,7 +814,7 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 		// Refused by a bound. The reference just taken would otherwise pin
 		// a policy no path holds.
 		if want != nil {
-			a.srPolicy.unref(want.color, want.endpoint)
+			a.unrefVPNPolicyLocked(*want)
 		}
 		return false
 	}
@@ -948,7 +955,10 @@ func (a *Applier) encapSource() ([16]byte, error) {
 	return loc.Prefix.Masked().Addr().As16(), nil
 }
 
+// createHeadend writes an imported route's entry. Imported routes yield to a
+// local prefix of the VRF on the same prefix (bpf.HeadendFlagYieldsLocal).
 func (a *Applier) createHeadend(vrfID uint32, fam bgp.Family, prefix string, entry *bpf.HeadendEntry, owner bpf.OwnerTag) error {
+	entry.Flags |= bpf.HeadendFlagYieldsLocal
 	switch fam {
 	case bgp.FamilyVPNv4:
 		return a.headend.CreateHeadendV4In(vrfID, prefix, entry, owner)

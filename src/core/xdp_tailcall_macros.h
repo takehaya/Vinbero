@@ -12,7 +12,8 @@
 // (an SRH): a packet without one drops here rather than having its
 // upper-layer header read as Segments Left and a segment list. A target the
 // no-SRH dispatcher (DISPATCH_NOSRH) can reach must branch on the dispatch
-// type before it parses.
+// type before it parses. Every failed check returns from the caller with
+// TAILCALL_RETURN(ctx, drop_expr), as TAILCALL_BOUND_L3OFF does.
 #define TAILCALL_PARSE_SRH_OR(ctx, l3_off, eth, ip6h, srh, drop_expr) do {   \
     void *_data = (void *)(long)(ctx)->data;                                  \
     void *_data_end = (void *)(long)(ctx)->data_end;                          \
@@ -35,6 +36,12 @@
     TAILCALL_PARSE_SRH_OR(ctx, l3_off, eth, ip6h, srh, XDP_DROP)
 
 // Bound l3_offset from per-CPU map context. Max valid: Eth(14) + QinQ(8) = 22.
+// Declares l3_off in the caller's scope. A larger value returns from the
+// calling function itself, with TAILCALL_RETURN(ctx, XDP_DROP) on the ctx
+// of that function, which counts the action as the end of the tail-call
+// target. Use it only in a SEC("xdp") target that ends with the epilogue,
+// not in a helper it calls nor in a VINBERO_PLUGIN body, whose wrapper
+// would count the action again (sdk/c/include/vinbero/helpers.h).
 #define TAILCALL_BOUND_L3OFF(tctx, l3_off)                                    \
     __u16 l3_off = (tctx)->l3_offset;                                         \
     if ((l3_off) > 22) TAILCALL_RETURN(ctx,XDP_DROP)

@@ -1193,7 +1193,7 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	}()
 
 	if ds, ok := m.source.(delegationSource); ok {
-		if policy != nil {
+		if policy.hasDelegation() {
 			ds.SetDelegation(reg.Name, m.delegationMatcher(policy))
 		} else {
 			ds.SetDelegation(reg.Name, nil)

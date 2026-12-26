@@ -180,7 +180,7 @@ func TestRestoredEVPNKeepsOnlyDelegatedBridgeDomains(t *testing.T) {
 	f := earlierEVPNComposition(t)
 	owner := bpf.OwnerPluginBundle("compose")
 	other, _ := net.ParseMAC("02:00:00:00:00:0d")
-	entry := &bpf.HeadendEntry{NumSegments: 1, FloodExclude: 1}
+	entry := &bpf.HeadendEntry{NumSegments: 1, Flags: bpf.HeadendFlagFloodExclude}
 	idx, err := f.CreateBdPeerAtFreeIndexOwned(200, entry, [bpf.ESILen]byte{}, [16]byte{}, false, owner)
 	if err != nil {
 		t.Fatal(err)
@@ -303,7 +303,7 @@ func TestRestoredEVPNSweepFreesThePeerAFailedMoveHolds(t *testing.T) {
 	f := earlierEVPNComposition(t)
 	idxPE3 := fdbPeer(t, f, restoredMACC)
 	// Every other unicast index of the bridge domain is taken.
-	filler := &bpf.HeadendEntry{FloodExclude: 1, NumSegments: 1}
+	filler := &bpf.HeadendEntry{Flags: bpf.HeadendFlagFloodExclude, NumSegments: 1}
 	for i := bpf.UnicastPeerRange.Base; i < bpf.UnicastPeerRange.End(); i++ {
 		if k := (bpf.BdPeerKey{BdId: 100, Index: i}); f.peers[k] == "" {
 			f.peers[k], f.peerEntries[k] = bpf.OwnerRPC, filler
@@ -350,7 +350,7 @@ func TestRestoredEVPNSweepRemovesAMACWhoseMoveFailed(t *testing.T) {
 	f := earlierEVPNComposition(t)
 	idxPE2 := fdbPeer(t, f, restoredMACA)
 	// Every other unicast index of the bridge domain is taken.
-	filler := &bpf.HeadendEntry{FloodExclude: 1, NumSegments: 1}
+	filler := &bpf.HeadendEntry{Flags: bpf.HeadendFlagFloodExclude, NumSegments: 1}
 	var filled []bpf.BdPeerKey
 	for i := bpf.UnicastPeerRange.Base; i < bpf.UnicastPeerRange.End(); i++ {
 		if k := (bpf.BdPeerKey{BdId: 100, Index: i}); f.peers[k] == "" {
@@ -404,7 +404,7 @@ func TestRestoredEVPNMovedMACLeavesAPeerKeptForOthers(t *testing.T) {
 	}
 	idxPE2 := fdbPeer(t, f, restoredMACA)
 	// Every other unicast index of the bridge domain is taken.
-	filler := &bpf.HeadendEntry{FloodExclude: 1, NumSegments: 1}
+	filler := &bpf.HeadendEntry{Flags: bpf.HeadendFlagFloodExclude, NumSegments: 1}
 	for i := bpf.UnicastPeerRange.Base; i < bpf.UnicastPeerRange.End(); i++ {
 		if k := (bpf.BdPeerKey{BdId: 100, Index: i}); f.peers[k] == "" {
 			f.peers[k], f.peerEntries[k] = bpf.OwnerRPC, filler

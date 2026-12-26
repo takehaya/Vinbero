@@ -290,6 +290,12 @@ static __noinline int tc_do_single_pe_encap_impl(
     __u32 cb_pe_index,
     bool reduced)
 {
+    // A copy can still arrive aggregated (e.g. GSO before generic XDP).
+    // Segmentation after change_head would repeat the whole aggregate's
+    // IPv6 Payload Length on every segment. Drop only this remote copy.
+    if (skb->gso_size)
+        goto drop;
+
     __u16 vlan_id = (__u16)skb->cb[3];
     // The copy is on the copy device (tc_bum_copy_dev_map) or back on its
     // source AC; cb[4] names the AC either way.
@@ -397,7 +403,7 @@ static __always_inline bool tc_peer_on_ac_segment(__u32 bd_id, __u32 index, __u3
 }
 
 // One flood slot of tc_dispatch_bum_clones: clone the frame to the slot's
-// peer unless it is missing, flood_exclude, or on the source AC's Ethernet
+// peer unless it is missing, HEADEND_FLAG_FLOOD_EXCLUDE, or on the source AC's Ethernet
 // Segment (src_ext, NULL when the AC has none), into the ingress of
 // copy_if. The caller has written the request's other fields into cb[]. A
 // global function on purpose: the verifier checks it once, not once per
@@ -412,10 +418,10 @@ __noinline int tc_bum_clone_slot(struct __sk_buff *skb, __u32 bd_id, __u32 index
     if (!peer)
         return 0; // Slot may be empty due to deletion
 
-    // RT2 installs the unicast End.DT2U peer with flood_exclude set: it is a
+    // RT2 installs the unicast End.DT2U peer with HEADEND_FLAG_FLOOD_EXCLUDE set: it is a
     // known-unicast forwarding target, not a BUM flood destination. The RT3
     // End.DT2M peer (and manually-created peers) leave it 0 and are flooded.
-    if (peer->flood_exclude)
+    if (peer->flags & HEADEND_FLAG_FLOOD_EXCLUDE)
         return 0;
 
     if (src_ext) {

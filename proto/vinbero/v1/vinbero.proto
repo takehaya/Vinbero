@@ -124,7 +124,9 @@ message SidFunction {
 
   // Service programming proxies (End.AS, draft-ietf-spring-srv6-service-programming).
   // The forward direction reuses oif (IFACE-OUT) and, for End.AS, src_addr +
-  // segments as the static CACHE the return direction re-encapsulates with.
+  // segments as the static CACHE the return direction re-encapsulates with
+  // (at most 9 segments with inner_type ETHERNET, which it sends back as
+  // H.Encaps.L2 does).
   // iface_in / vlan_in name the dedicated return circuit; exactly one proxy
   // segment may own a given {iface_in, vlan_in}.
   optional uint32 iface_in = 23; // IFACE-IN ifindex (required for proxy actions)
@@ -534,7 +536,11 @@ service BdPeerService {
 message BdPeer {
   uint32 bd_id = 1; // Bridge Domain ID this peer belongs to, 1-65535
   string src_addr = 2; // Outer IPv6 source address for SRv6 encap
-  repeated string segments = 3; // Segment list to reach this PE: 1-10 IPv6 addresses
+  // 1-10 IPv6 addresses. With 10, H_ENCAPS_L2 exceeds the usual XDP
+  // headroom for unicast and BUM copies, but tc can still flood to this
+  // peer. H_ENCAPS_L2_RED fits all 10. A plugin slot uses H_ENCAPS_L2
+  // for BUM copies.
+  repeated string segments = 3;
   // Headend mode: H_ENCAPS_L2 (also when UNSPECIFIED), H_ENCAPS_L2_RED, or
   // a headend_l2 plugin slot (16-31), which unicast frames to this peer
   // are sent through. The slot is not checked for a plugin: until one is
@@ -827,8 +833,9 @@ service HeadendL2Service {
 message HeadendL2 {
   uint32 vlan_id = 1; // VLAN ID to match, 0-4095 (0 for untagged traffic)
   string src_addr = 2; // Outer IPv6 source address for SRv6 encap
-  // SRv6 segment list, at most 10 IPv6 addresses. Required when bd_id is
-  // 0; a circuit in a bridge domain sends with its BD peers' segments.
+  // SRv6 segment list: at most 9 IPv6 addresses with H_ENCAPS_L2 and 10
+  // with H_ENCAPS_L2_RED. Required when bd_id is 0; a circuit in a bridge
+  // domain sends with its BD peers' segments and takes up to 10.
   repeated string segments = 3;
   uint32 bd_id = 4; // Bridge Domain ID, 0-65535; 0 = direct encap (no BD), >0 = MAC learning enabled
   string interface_name = 5; // Customer-facing interface name (resolved to ifindex internally)

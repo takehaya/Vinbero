@@ -933,7 +933,7 @@ func (a *Applier) writeEVPNPeer(pk evpnPeerKey, r *bgp.EVPNRoute) esOutcome {
 	}
 	// Probe-and-create runs inside one critical section: probing here and
 	// creating later would race another writer (a plugin) onto the same free
-	// slot. The entry is FloodExclude, so it takes an index of the unicast
+	// slot. The entry has bpf.HeadendFlagFloodExclude, so it takes an index of the unicast
 	// range, not a flood slot.
 	newIdx, err := a.fdbBd.CreateBdPeerAtFreeIndexOwned(bdID, entry, esi, rsrc, true, bpf.OwnerBGPEVPN(a.localASN))
 	if err != nil {
@@ -1980,7 +1980,7 @@ func buildL2HeadendEntryFrom(src [bpf.IPv6AddrLen]byte, sid string, bdID uint16,
 	if floodExclude {
 		// An RT2 unicast peer (End.DT2U) is a known-unicast target, not a BUM
 		// flood destination; exclude it from the TC flood loop.
-		e.FloodExclude = 1
+		e.Flags |= bpf.HeadendFlagFloodExclude
 	}
 	return e, nil
 }

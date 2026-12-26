@@ -1901,3 +1901,44 @@ func TestAttachBridge_UnsavedRecordAttachesTheFacet(t *testing.T) {
 		t.Fatal("a failed create left a VRF")
 	}
 }
+
+// The table observer hears of a device facet attached, moved to another
+// table and gone with its VRF, and SetTableObserver returns the tables
+// there are already.
+func TestTableObserver(t *testing.T) {
+	m := NewManager()
+	if _, err := m.SetDevice("before", Device{TableID: 100}); err != nil {
+		t.Fatal(err)
+	}
+	shared, err := m.SetDevice("shared", Device{TableID: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	now := m.SetTableObserver(func(table, vrfID uint32, present bool) {
+		got = append(got, fmt.Sprintf("%d %d %v", table, vrfID, present))
+	})
+	before, _ := m.Get("before")
+	if len(now) != 1 || len(now[100]) != 2 || !slices.Contains(now[100], before.ID) || !slices.Contains(now[100], shared.ID) {
+		t.Fatalf("SetTableObserver = %v, want table 100 of %d", now, before.ID)
+	}
+	v, err := m.SetDevice("tenant", Device{TableID: 200})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.SetDevice("tenant", Device{TableID: 201}); err != nil {
+		t.Fatal(err)
+	}
+	m.Delete("tenant")
+	m.Delete("before")
+	want := []string{
+		fmt.Sprintf("200 %d true", v.ID),
+		fmt.Sprintf("200 %d false", v.ID),
+		fmt.Sprintf("201 %d true", v.ID),
+		fmt.Sprintf("201 %d false", v.ID),
+		fmt.Sprintf("100 %d false", before.ID),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("observed %v, want %v", got, want)
+	}
+}
