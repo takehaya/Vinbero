@@ -88,6 +88,9 @@ type sourceTracker struct {
 	// handoffs: a path not handed since may be live all the same, and only
 	// the publication tells, so a handoff removes no group for it.
 	unpublished bool
+	// A drop reaches the tracker before the manager marks the input
+	// lost. It already prevents this replay from publishing.
+	replayLost bool
 	// startsQueued counts the replay starts queued to the worker that it
 	// has not handled yet (beginReplay). Such a replay may already have
 	// read a path the tracker has no record of, and hand it in a context
@@ -156,6 +159,9 @@ type sourcePath struct {
 	// handedGen is the generation the plugin was first handed this value in:
 	// a group checked before it was declared from another one.
 	handedGen uint64
+	// changed is the last change handed, even a return to prior during
+	// replay. Unlike handedGen it never goes back.
+	changed uint64
 	// prior is what the plugin was handed when the replay under way began,
 	// which emptied handed. No group is applied until the replay is
 	// published, so the installed ones were declared from prior, or from
@@ -650,6 +656,9 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 		h = t.handle(key)
 	}
 	t.mu.Lock()
+	if t.unpublished {
+		t.replayLost = true
+	}
 	path := t.paths[h]
 	if !identified {
 		path = nil
@@ -689,7 +698,7 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 // puts the path in no context tells it nothing when it was not shown the
 // path either. While a replay has not handed the path yet, what the plugin
 // was handed before it counts. The replay's copy is then compared with the
-// drop (hand), and a replay that does not hand the path loses it (published).
+// drop (hand), and a replay that does not hand the path loses it (publishLocked).
 func (p *sourcePath) differs(seq uint64) bool {
 	s := p.seen
 	if s == nil || s.seq != seq {
@@ -800,6 +809,7 @@ func (t *sourceTracker) takenOutDueLocked(seqs []uint64) {
 			}
 		}
 		if first >= 0 {
+			kept[first].seq = 0
 			t.takenOut[key] = []condemnation{kept[first]}
 		}
 	}
@@ -975,13 +985,27 @@ func (t *sourceTracker) dueLocked(seqs ...uint64) bool {
 	if len(t.takenOut) > 0 {
 		t.takenOutDueLocked(seqs)
 	}
+	// Only a pending event can still be superseded. Once due, the
+	// highest generation for a key covers all its earlier removals.
 	found := false
-	for i := range t.condemned {
-		if slices.Contains(seqs, t.condemned[i].seq) {
-			t.condemned[i].due = true
-			found = true
+	due := map[string]int{}
+	kept := t.condemned[:0]
+	for _, c := range t.condemned {
+		if !c.due && slices.Contains(seqs, c.seq) {
+			c.due, found = true, true
 		}
+		if c.due {
+			c.seq = 0
+			if i, ok := due[c.key]; ok {
+				kept[i].gen = max(kept[i].gen, c.gen)
+				continue
+			}
+			due[c.key] = len(kept)
+		}
+		kept = append(kept, c)
 	}
+	clear(t.condemned[len(kept):])
+	t.condemned = kept
 	return found
 }
 
@@ -1025,21 +1049,21 @@ func (t *sourceTracker) followLocked() (_ *sourceTracker, late bool) {
 // made the path lost. The caller holds t.mu.
 func (t *sourceTracker) handLocked(key sdk.BGPPathKey, seq uint64, contexts []string, contextKey string, digest [32]byte) (wake bool) {
 	h := t.handle(key)
-	path := t.paths[h]
-	if path == nil {
-		if t.overflowed || len(contexts) == 0 || t.closed {
-			return false
-		}
-		path = t.newPathLocked(h, key)
+	if t.closed || len(contexts) == 0 && t.paths[h] == nil {
+		return false
 	}
-	t.collideLocked(path, key)
-	switch {
-	case path.handed != nil && path.handedDigest == digest && path.handedKey == contextKey:
-	case path.prior.is(contextKey, digest):
-		path.handedGen = path.prior.gen
-	default:
+	// A snapshot need not have passed through see. Its paths count
+	// against the same bound as live events.
+	path, lost := t.pathLocked(h, key)
+	if path == nil {
+		return lost
+	}
+	if path.handed == nil || path.handedDigest != digest || path.handedKey != contextKey {
 		t.gen++
-		path.handedGen = t.gen
+		path.changed, path.handedGen = t.gen, t.gen
+		if path.prior.is(contextKey, digest) {
+			path.handedGen = path.prior.gen
+		}
 	}
 	path.handed, path.handedKey, path.handedDigest = contexts, contextKey, digest
 	if path.lostSeq != 0 && seq > path.lostSeq && (t.replayStart > path.lostSeq || path.seen != nil && path.seen.seq == seq) {
@@ -1145,7 +1169,7 @@ func (t *sourceTracker) beginReplay(seq uint64) {
 	// groups declared before that one: prior stays.
 	restarted := t.unpublished
 	t.replayStart, t.overflowed = seq, false
-	t.unpublished, t.unordered = true, false
+	t.unpublished, t.unordered, t.replayLost = true, false, false
 	for h, path := range t.paths {
 		if !restarted && len(path.handed) > 0 {
 			path.prior = &handedState{contextKey: path.handedKey, digest: path.handedDigest, gen: path.handedGen}
@@ -1155,15 +1179,14 @@ func (t *sourceTracker) beginReplay(seq uint64) {
 	}
 }
 
-// published runs when a replay was published. An event seen before the
+// publishLocked runs when a replay is published. An event seen before the
 // replay began is in what the replay read, so it no longer restricts a
 // path. It returns the groups naming a source the replay did not show in
 // their context, with a condemnation number newer than every group's stamp.
 // They are judged under the same lock: a closed tracker, whose paths the
 // successor judges, returns false, and one closed right after has judged.
-func (t *sourceTracker) published(groups map[string]*outputGroup) (unshown []string, gen uint64, open bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+// The caller holds t.mu.
+func (t *sourceTracker) publishLocked(groups map[string]*outputGroup) (unshown []string, gen uint64, open bool) {
 	if t.closed {
 		return nil, 0, false
 	}
@@ -1248,6 +1271,29 @@ func (t *sourceTracker) declarable(g *v1.PluginGroupReplace) (ok bool, gen uint6
 	return len(g.Headends) == 0 || len(g.Sources) == 0 || t.liveLocked(g.Sources, g.Context), t.gen
 }
 
+// applyStamp checks that the sources still have their values at commit.
+// Stamp the replacement now: a withdrawal since commit may have condemned
+// the old group for a source the replacement does not name.
+func (t *sourceTracker) applyStamp(pg *pendingGroup) (bool, uint64) {
+	g := pg.g
+	if t == nil || len(g.Headends) == 0 || len(g.Sources) == 0 {
+		return t.declarable(g)
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	newer := func(m lossMark) bool { return m.gen > pg.gen }
+	if !t.liveLocked(g.Sources, g.Context) || slices.ContainsFunc(t.traps, newer) {
+		return false, 0
+	}
+	for _, h := range g.Sources {
+		path := t.paths[h]
+		if max(path.changed, path.left[g.Context], path.outGen) > pg.gen || slices.ContainsFunc(path.losses, newer) {
+			return false, 0
+		}
+	}
+	return true, t.gen
+}
+
 // name records the sources of a group the store holds, or forgets them.
 // A group installed after an event took one of its sources, which the
 // demux could not condemn as it was not named yet, is condemned at once.
@@ -1259,6 +1305,14 @@ func (t *sourceTracker) name(key string, g *outputGroup, add bool) {
 	t.mu.Lock()
 	t.nameLocked(key, g, add)
 	stale := add && !t.closed && t.staleLocked(key, g)
+	// During the write a withdrawal can still target the old group's
+	// key. Advance past it only after checking this group's own paths,
+	// including any loss or trap since the apply check.
+	if add && !t.closed && !stale && g.gen < t.gen && !slices.ContainsFunc(g.sources, func(h uint64) bool {
+		return t.paths[h].changed > g.gen
+	}) {
+		g.gen, t.stamps[key] = t.gen, t.gen
+	}
 	t.mu.Unlock()
 	if stale {
 		t.wake()
@@ -1450,6 +1504,7 @@ func (t *sourceTracker) takeDue(now time.Time, all bool) (due []condemnation, re
 		}
 		kept = append(kept, c)
 	}
+	clear(t.condemned[len(kept):])
 	t.condemned = kept
 	for key, c := range t.lossCondemned {
 		if all || c.due || !now.Before(c.at.Add(t.stale)) {
@@ -1497,9 +1552,9 @@ func (t *sourceTracker) noteRemoval(now time.Time, failed int, err error) {
 	t.logger.Debug("a group naming a source that is no longer live still cannot be removed", zap.Error(err))
 }
 
-// nextWake is how long until a condemnation or a retry is due, zero when
+// nextWake is when a condemnation or a retry is due, zero when
 // none is waiting.
-func (t *sourceTracker) nextWake(now time.Time) time.Duration {
+func (t *sourceTracker) nextWake() time.Time {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var next time.Time
@@ -1519,10 +1574,7 @@ func (t *sourceTracker) nextWake(now time.Time) time.Duration {
 			next = at
 		}
 	}
-	if next.IsZero() {
-		return 0
-	}
-	return max(next.Sub(now), time.Millisecond)
+	return next
 }
 
 // pendingRemovals is how many condemned groups are still installed.

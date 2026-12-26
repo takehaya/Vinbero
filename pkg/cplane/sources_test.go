@@ -1718,7 +1718,9 @@ func TestSourcesSwapDuringAPublicationKeepsShownGroups(t *testing.T) {
 			}
 			tracker.handOver(next)
 		}()
-		p.removeUnshownSources()
+		if err := p.finishInputReplay(); err != nil {
+			t.Fatal(err)
+		}
 		<-done
 		if got := len(p.groups.groups); got != n {
 			t.Fatalf("%d of %d groups left after the publication", got, n)
@@ -1732,11 +1734,11 @@ func TestSourcesSwapDuringAPublicationKeepsShownGroups(t *testing.T) {
 func TestSweeperWaitIdleWaitsForAQueuedWake(t *testing.T) {
 	var swept atomic.Int64
 	started := make(chan struct{}, 2)
-	s := startSweeper(func() time.Duration {
+	s := startSweeper(func() time.Time {
 		started <- struct{}{}
 		time.Sleep(time.Millisecond)
 		swept.Add(1)
-		return 0
+		return time.Time{}
 	})
 	defer s.close()
 	for i := range 50 {
@@ -1852,4 +1854,40 @@ func TestSourcesHandoffCondemnsOnEventsSeenBySuccessor(t *testing.T) {
 	if !installed(ops, "10.1.1.0/24") {
 		t.Fatalf("an adopted group of a live source went: %v", sortedV4(ops))
 	}
+}
+
+// A full hold can drop even withdrawals outside the grants. Their records
+// survive into the next replay, whose snapshot must fit the same bound.
+func TestSourcesReplayAtThePathLimit(t *testing.T) {
+	policy, err := parseInputPolicy(customInputPolicy(1, 1), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := newSourceTracker(policy, zap.NewNop())
+	tr.beginReplay(1)
+	for i := range tr.limit {
+		w, _ := pathKeyOf(fmt.Sprintf("route-%d", i))
+		seq := uint64(i + 2)
+		tr.see(w, seq)
+		tr.dropped(w, seq)
+	}
+	if len(tr.paths) != tr.limit || tr.report() {
+		t.Fatal("expected a full tracker before the next replay")
+	}
+	seq := uint64(tr.limit + 2)
+	tr.beginReplay(seq)
+	woken := false
+	tr.wake = func() { woken = true }
+	handPath(tr, "snapshot", seq+1, "vpn")
+	if len(tr.paths) > tr.limit || !woken || !tr.report() || tr.live(nil, "vpn") {
+		t.Fatalf("after the snapshot: %d paths, limit %d, woken %v, overflowed %v", len(tr.paths), tr.limit, woken, tr.overflowed)
+	}
+}
+
+// published exercises the tracker's judgment alone, including what it
+// would remove if the manager published a replay after a drop.
+func (t *sourceTracker) published(groups map[string]*outputGroup) ([]string, uint64, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.publishLocked(groups)
 }

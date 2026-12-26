@@ -453,9 +453,9 @@ snapshot での回復は plugin の入力を作り直すもので、記録とは
 の後の宣言も全量の集合で、ほかの宣言と同じ規則で apply します。記録が新し
 ければ差分になり、聞き逃した間に変わった分だけを書きます。replay を理由に
 全量 apply にはしません。queue があふれるのは plugin が追いつけないときで、
-そこに全量の apply を足すと遅れが増えるためです。input policy を持つ plugin
-は、入力を失うと owner の状態を撤去し (記録も捨てます)、replay の後の宣言を
-空の状態から全量 apply します。
+全量 apply でさらに遅れが増えるためです。input policy を持つ plugin では、
+入力を失った原因と [`on_input_loss`](#入力の喪失と-t_stale) の指定で、host が残す
+entry と記録が決まります。厳格な掃除では、replay の前に owner の出力をすべて消します。
 
 記録を持たない `headend.ApplySet` と `cplane.ApplyHeadendSet` は、常に全量
 apply です。
@@ -593,16 +593,16 @@ group をすべて宣言したことを、GROUPS の transaction で 1 回述べ
 同じです。この削除が失敗したときは、宣言された group を残したまま削除だけを
 再試行します。
 
-述べないかぎり、宣言されなかったことを理由に group を消すことはありません。
-plugin が group を作れなかったときや送れなかったときは、述べなければ前の
-group が残ります。空でない key の group を持つ plugin が、replay の公開の時点でまだ
-述べていなければ、host は error を 1 回 log に出し、出力の状態に完了を述べて
-いないことを出します。metric はありません。plugin の stats の出力の状態
-(`vinbero` の CLI と RPC) で見ます。述べていない状態の間も、host が最後に受け取った
-宣言の group は転送を続けます。経路の変化に応じた宣言 (取り下げで空にした
-group など) は普段どおり適用し、入力を失ったときは普段どおり owner の headend
-を全部消します。replay に現れなかった経路の group は、plugin が述べるまで
-残ります。plugin が述べるか、登録の更新で instance が替わるか、登録を解除
+plugin が完了を述べるまでは、replay で宣言しなかったという理由だけで group が
+消えることはありません。空でない key の group を持つ plugin が replay の公開時に
+まだ完了を述べていないと、host は error を 1 回 log に出します。述べていない状態は
+plugin の stats の出力の状態で確認できます (CLI または RPC)。metric はありません。
+
+完了を述べていない間も、host は経路の変化に応じた宣言を適用します。入力を失った
+ときは [`on_input_loss` の指定](#入力の喪失と-t_stale) に従います。replay の公開時には、
+その replay が group の context で plugin に渡さなかった source を 1 つでも挙げている
+group を消します ([source の取り下げ](#source-の取り下げ))。
+plugin が完了を述べるか、登録の更新で instance が替わるか、登録を解除
 すると、述べていない状態は終わります。host が plugin を止めた (dead) ときは、
 出力を消し終えた時点で、宣言を断られた状態の表示とともに終わります (lifecycle
 の節)。replay を 5 回続けて受け取れずに replay をやめた状態は、述べていない状態
@@ -626,10 +626,10 @@ entry の無い key が owner map に owner のものとして残るので、こ
 揃えられなければ記録は引き継がず、登録の内容を変えたときと同じく、新しい
 instance が宣言するまで出力を残します
 ([動いている plugin の再登録](#動いている-plugin-の再登録))。
-入力を失うと、composition と同じく host が owner の headend を全部消し、
-group の記録も捨てます。owner の出力を消す flush (登録の解除など)
-は、まだ適用していない宣言も捨てます。flush が成功すると、述べていない状態と
-宣言を断られた状態の表示も消えます。flush が失敗したときは、表示を残します。
+入力を失ったときは、掃除の後も残る group の記録を host が保ちます。
+登録の解除などで owner の出力を消すときは、まだ適用していない宣言も捨てます。
+flush が成功すると、述べていない状態と宣言を断られた状態の表示も消えます。
+flush が失敗したときは、表示を残します。
 
 ### source の取り下げ
 
@@ -656,10 +656,11 @@ source で宣言し直していれば、その group は消しません。消す
 
 有効でない source を挙げた宣言は、適用せず、残さず、replay の中でもその key を
 宣言したことになりません。commit は成功します。source を有効でなくした event
-はこの後 plugin に届くので、plugin はそれを受け取ってから宣言し直せます。まだ
-適用していない宣言は、
-適用するときにもう一度同じ検査をします。headend の無い group (key の削除) と
-source を挙げない group は検査しません。
+はこの後 plugin に届くので、plugin はそれを受け取ってから宣言し直せます。
+まだ適用していない宣言は、適用時に host がもう一度検査します。挙げた source の
+どれかが無効になった場合や、commit の後で worker がその source の別の値を渡した
+場合は、その group を適用しません。headend の無い group (key の削除) と source を
+挙げない group は検査しません。
 
 replay を公開するときは、その replay が group の context で渡さなかった source
 を挙げる group を消します。plugin が宣言の完了を述べたかどうかは関係しません。
@@ -727,23 +728,26 @@ queue があふれて live event を捨てたときは、`on_input_loss` の指�
   影響を受けた group は、event を捨てた時点から最大 T_stale の間は最後の状態で
   転送し、その後に host が消します。replay を公開するまでは、plugin が宣言しても
   group は変わりません。そこでこの間は、replay が始まる前に渡した内容と比べます。
-  replay が path を渡し直さないまま公開されたときは、捨てた時点で失ったものとして
-  扱います。内容が同じなら、それを渡した後に適用した group は影響を受けません。
-  渡す前に適用したままの group は、古い内容を表しているおそれがあるので、影響を
-  受けたものとして扱います。
+  event を捨てると、その replay は公開できません。内容が同じなら、その値を渡した後に
+  宣言した group は影響を受けません。それより前に宣言した group は古い内容を
+  表しているおそれがあるため、影響を受けたものとして扱います。
 - `REMOVE`: `KEEP` と同じく捨てた event が触れた path だけを調べ、影響を受けた
   group を host がすぐに消します。
 - `STRICT`: 1 件でも入力を失うと、すべての group と source を挙げない出力を
   すぐに消します。`stale_seconds` に 0 より大きい値を指定すると登録を拒否します。
 
-`KEEP` と `REMOVE` では、より新しい event に追い越された event では何も
-変わりません。渡した内容と同じ event で影響を受けるのは、上に書いた、渡す前に
-適用したままの group だけです（登録の更新の直後に、前の instance が遅れて渡した
-event があるときを除きます）。同じかどうかは、replay の写しだけが持つ path の
-`best` を除いて比べます。失った path は、その path について
-受けた最新の live event か、event を捨てた後に始まった replay の写しを plugin に
-渡すまで有効でなく、それを挙げる宣言は適用しません。それより前に始まった replay
-の写しは、捨てた event より古いことがあるためです。
+`KEEP` と `REMOVE` では、同じ path の新しい event を受けた後で古い event を捨てても、
+それを理由に group を消しません。内容の比較では、replay の写しだけが持つ path の
+`best` を除きます。
+同じ内容の event を捨てた後で、worker が queue に残っていた古い event を渡し、
+その内容が違っていれば、捨てた時点でその path を失ったものとして扱います。
+再登録の後で前の instance が遅れて event を渡したときの扱いは、
+[source の取り下げ](#source-の取り下げ) で説明しています。
+
+失った path は、その path について受けた最新の live event か、event を捨てた後に
+始まった replay の写しを plugin に渡すまで無効です。その間、その path を挙げた
+宣言は適用しません。それより前に始まった replay の写しは、捨てた event より古い
+ことがあるためです。
 
 取り下げた状態は残しません。取り下げや context からの除外のように、source を
 group の context から外す event を捨てたときは、どれを選んでも host がその
@@ -763,11 +767,12 @@ event を捨てる前に確かめた宣言の group は、後から記録に入�
 
 source を挙げない出力 (composition、source を挙げない group、daemon 再起動から
 復元した group、service entry、広告、local SID) は host が消し、消し終えるまで
-cleanup を保留にして公開を止めます。例外は 1 つです。daemon の再起動の後は、`KEEP` に
-限り、前回の run が残した headend、local SID、EVPN の entry をこの削除から外します
-([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。`KEEP` と
-`REMOVE` では、この削除は source を挙げる group の headend を残します。削除が
-失敗しても、消すはずだった group は記録から外し、後の全量 apply で書き戻しません。
+cleanup を保留にして公開を止めます。ただし `KEEP` では、
+[再起動で復元した出力](#daemon-の再起動と復元した-group) と
+[再登録の後で宣言を待つ出力](#動いている-plugin-の再登録) を、それぞれの期限まで
+残します。広告は撤回します。`KEEP` と `REMOVE` では、source を挙げる group の
+headend を残します。削除が失敗しても、消すはずだった group は記録から外し、
+後の全量 apply で書き戻しません。
 MUP の uplink を消せなくても EVPN の FDB entry と BD peer は消します。FDB entry を
 消せないときに残すのは、その entry が指す BD peer だけです。service entry を消せなくても
 headend は消します。ほかのものは消したうえで、失敗を返します。ほかの flush (登録の解除、
@@ -784,7 +789,7 @@ peer と移す MAC は prune が成功するまで書きません。
 
 instance が trap したときは、transaction を捨てます。`KEEP` と `REMOVE` では、
 source を挙げない出力を消し、source を挙げる group は残して再起動の replay で
-宣言し直させます。上の例外はここでも同じで、`KEEP` では前回の run が残した出力が残ります。
+宣言し直させます。`KEEP` では、再起動と再登録で残した出力に同じ例外が適用されます。
 ただし、trap した配送に source を取り下げる event が含まれていた
 ときは、その source を挙げる group を再起動の前に消します (source の取り下げの節)。
 replay が届く前の group は trap の時点から影響を受けたものとして扱います。replay が

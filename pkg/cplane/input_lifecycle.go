@@ -58,27 +58,53 @@ func (p *PluginOps) beginInputReplay() {
 // finishInputReplay makes the input ready when a replay is published, and
 // removes the groups naming a source the replay did not show.
 func (p *PluginOps) finishInputReplay() error {
-	if err := p.markInputReady(); err != nil {
-		return err
-	}
-	p.removeUnshownSources()
-	return nil
-}
-
-func (p *PluginOps) markInputReady() error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if !p.strictInputs {
 		return nil
 	}
+	epoch, err := p.markInputReady()
+	if err != nil || p.groups.sources == nil {
+		return err
+	}
+	return p.removeUnshownSources(epoch)
+}
+
+// A registration waiting for the same apply lock needs to know that the
+// worker finished its input, even if it has yet to prune missing sources.
+func (p *PluginOps) markInputReady() (uint64, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if p.inputFault != "" || p.inputCleanupPending {
-		return fmt.Errorf("input incomplete: %s", p.inputFault)
+		return 0, fmt.Errorf("input incomplete: %s", p.inputFault)
+	}
+	if t := p.groups.sources; t != nil {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.overflowed || t.replayLost {
+			return 0, errors.New("input replay invalidated before readiness")
+		}
 	}
 	p.inputReady = true
 	p.inputReplaying = false
 	p.inputCleanedStrictly = false
 	p.noteRecoveredLocked(time.Now())
-	return nil
+	return p.inputEpoch, nil
+}
+
+// publishInputLocked rechecks readiness and publishes the tracker under
+// the same locks. A loss can invalidate the epoch while the worker waits
+// for applyMu, even before markInputLost runs. A clean handoff leaves the
+// judgment to the successor. The caller holds applyMu.
+func (p *PluginOps) publishInputLocked(epoch uint64) (unshown []string, gen uint64, open bool, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	t := p.groups.sources
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !p.inputReady || p.inputEpoch != epoch || t.overflowed || t.replayLost {
+		return nil, 0, false, errors.New("input replay invalidated before publication")
+	}
+	unshown, gen, open = t.publishLocked(p.groups.groups)
+	return unshown, gen, open, nil
 }
 
 // noteInputLoss marks the input lost to a dropped event (the queue's or
@@ -399,7 +425,7 @@ func (p *PluginOps) pruneAndReleaseSIDsLocked(strict bool, left leftOutputs, err
 func (p *PluginOps) flushServicesNotLeftLocked(left leftOutputs) error {
 	switch {
 	case left.replaced && len(p.keptServices) > 0:
-		return p.services.selectServices(p.owner, compositionDesired{}, func(key serviceOutput, _ bool) bool {
+		return p.services.selectServices(p.owner, compositionDesired{}, nil, func(key serviceOutput, _ bool) bool {
 			_, kept := p.keptServices[key]
 			return kept
 		}, left.restored)

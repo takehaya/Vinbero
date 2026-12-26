@@ -18,9 +18,9 @@ type sweeper struct {
 	closeOnce sync.Once
 }
 
-// startSweeper runs sweep whenever woken and again after the wait it
+// startSweeper runs sweep whenever woken and again at the deadline it
 // returns (zero: until woken).
-func startSweeper(sweep func() time.Duration) *sweeper {
+func startSweeper(sweep func() time.Time) *sweeper {
 	s := &sweeper{
 		kick:  make(chan struct{}, 1),
 		fence: make(chan chan bool),
@@ -31,7 +31,7 @@ func startSweeper(sweep func() time.Duration) *sweeper {
 	return s
 }
 
-func (s *sweeper) run(sweep func() time.Duration) {
+func (s *sweeper) run(sweep func() time.Time) {
 	defer close(s.done)
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
@@ -47,8 +47,8 @@ func (s *sweeper) run(sweep func() time.Duration) {
 		case <-timer.C:
 		}
 		timer.Stop()
-		if next := sweep(); next > 0 {
-			timer.Reset(next)
+		if next := sweep(); !next.IsZero() {
+			timer.Reset(time.Until(next))
 		}
 	}
 }
@@ -85,31 +85,31 @@ func (s *sweeper) close() {
 
 // sweepCondemned removes the condemned groups that are due (all of them
 // with all), and the ones whose removal failed when their retry is due or
-// with retry. It returns how long until the next is due.
+// with retry. It returns when the next is due.
 //
 // One sweep runs at a time. The worker, the sweeper and a teardown all
 // sweep, and the due condemnations are taken before the apply lock: without
 // this, a sweep finding nothing due because another had just taken them
 // would return before their removal, and what runs after a delivery (the
 // restart after a failed one) could begin with them still installed.
-func (p *PluginOps) sweepCondemned(all, retry bool) time.Duration {
+func (p *PluginOps) sweepCondemned(all, retry bool) time.Time {
 	t := p.groups.sources
 	if t == nil {
-		return 0
+		return time.Time{}
 	}
 	t.sweepMu.Lock()
 	defer t.sweepMu.Unlock()
-	now := time.Now()
-	if t.cleanupDue(now) {
+	if t.cleanupDue(time.Now()) {
 		// An owed or failed input cleanup, run off the BGP watch goroutine
 		// and retried within the stale bound.
 		p.retryInputCleanup()
 	}
+	now := time.Now()
 	due, retryDue := t.takeDue(now, all)
 	if len(due) > 0 || retryDue || (retry && t.failing()) {
 		p.removeDueCondemned(t, now, due)
 	}
-	return t.nextWake(now)
+	return t.nextWake()
 }
 
 // removeDueCondemned removes the condemned groups a sweep took, under the
@@ -139,25 +139,21 @@ func sweepBeforeFail(p *PluginOps, fail func(error)) func(error) {
 // sweepDelivered removes what the delivery that just returned condemned.
 func (p *PluginOps) sweepDelivered() { p.groups.sources.delivered(); p.sweepCondemned(false, false) }
 
-// removeUnshownSources runs when a replay is published: a group naming a
-// source the replay did not show in the group's context is removed,
-// whether or not the plugin stated its declaration complete.
-func (p *PluginOps) removeUnshownSources() {
-	t := p.groups.sources
-	if t == nil {
-		return
-	}
+// removeUnshownSources publishes the replay and removes groups naming a
+// source it did not show, even without a complete declaration.
+func (p *PluginOps) removeUnshownSources(epoch uint64) error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	unshown, gen, open := t.published(p.groups.groups)
-	if !open {
-		return
+	unshown, gen, open, err := p.publishInputLocked(epoch)
+	if err != nil || !open {
+		return err
 	}
 	for _, key := range unshown {
 		p.groups.condemn(key, gen)
 	}
-	err := p.removeCondemnedLocked()
-	t.noteRemoval(time.Now(), len(p.groups.condemned), err)
+	err = p.removeCondemnedLocked()
+	p.groups.sources.noteRemoval(time.Now(), len(p.groups.condemned), err)
+	return nil
 }
 
 // settleCondemned removes every condemned group of a plugin whose worker

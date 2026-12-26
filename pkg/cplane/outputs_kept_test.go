@@ -2058,7 +2058,7 @@ func TestKeptSharedMapProtectsOtherGroups(t *testing.T) {
 	// Each group grows by one entry, so the retries keep that order.
 	a, k := grp("a", [2]byte{0, 2}), grp("k", [2]byte{1, 3}, [2]byte{3, 1})
 	a.Sources, k.Sources = nil, nil
-	failed, err, _ := p.applyGroupsLocked(map[string]*v1.PluginGroupReplace{"a": a, "k": k}, false, false, nil)
+	failed, err, _ := p.applyGroupsLocked(map[string]*pendingGroup{"a": {g: a}, "k": {g: k}}, false, false, nil)
 	if err != nil || !errors.Is(failed["a"], syscall.ENOSPC) || !errors.Is(failed["k"], syscall.ENOSPC) || m.owner4["10.0.0.1/32"] != p.owner {
 		t.Fatalf("claimed headend displaced: owners %v, failed %v, sweep %v", m.owner4, failed, err)
 	}
@@ -2807,4 +2807,118 @@ func TestKeptHeadendDuringPendingRebuild(t *testing.T) {
 	if f.v4["10.0.0.1/32"] == nil {
 		t.Errorf("evicted .1 while composition %d is pending, last applied %d", p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION].seq, p.lastApplied[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION])
 	}
+}
+
+func TestStalePendingGroupCannotExtendAHeadendHold(t *testing.T) {
+	old, f := compositionOps(t)
+	if err := putGroups(old, grp("old", [2]byte{1, 1})); err != nil {
+		t.Fatal(err)
+	}
+	p := takeOverComposition(t, old, f)
+	p.beginInputReplay()
+	tr := p.groups.sources
+	tr.beginReplay(1)
+	r, h := pathKeyOf("one")
+	handPath(tr, "one", 2, "mobile")
+	if err := putGroups(p, withSources(grp("g", [2]byte{1, 1}), h)); err != nil {
+		t.Fatal(err)
+	}
+	p.restoredHoldOverride = time.Nanosecond
+	if p.expireKept() != restoredRetryEvery {
+		t.Fatal("the pending group should protect its headend")
+	}
+	key, _ := inputSDKRoute(r).BGPKey()
+	tr.hand(key, 3, []string{"mobile"}, "k", [32]byte{1})
+	p.expireKept()
+	wantOwned(t, p, f)
+}
+
+type expiryInventory struct {
+	*serviceFake
+	uplinks, fdbs, peers int
+}
+
+func (m *expiryInventory) ListMupUplinkV4Owners() (map[bpf.MupUplinkV4Key]bpf.OwnerTag, error) {
+	m.uplinks++
+	return m.serviceFake.ListMupUplinkV4Owners()
+}
+
+func (m *expiryInventory) ListFdbOwners() (map[bpf.FdbKey]bpf.OwnerTag, error) {
+	m.fdbs++
+	return m.serviceFake.ListFdbOwners()
+}
+
+func (m *expiryInventory) ListBdPeerOwners() (map[bpf.BdPeerKey]bpf.OwnerTag, error) {
+	m.peers++
+	return m.serviceFake.ListBdPeerOwners()
+}
+
+func TestKeptServicesReadOnlyTheMapsDueAtExpiry(t *testing.T) {
+	old, f := compositionOps(t)
+	c := desiredComposition(1)
+	c.ForwardingHeadends = nil
+	if err := putComposition(old, c); err != nil {
+		t.Fatal(err)
+	}
+	p := takeOverComposition(t, old, f)
+	p.beginInputReplay()
+	if err := putComposition(p, c); err != nil {
+		t.Fatal(err)
+	}
+	for _, uplink := range []bool{true, false} {
+		for key := range p.keptServices {
+			since := time.Now()
+			if (key.uplink != "") == uplink {
+				since = since.Add(-p.restoredHold())
+			}
+			p.keptServices[key] = since
+		}
+		m := &expiryInventory{serviceFake: f}
+		p.services.maps = m
+		if p.expireKept() != restoredRetryEvery || len(p.keptServices) != 3 {
+			t.Fatal("expected the matching entries to stay until the next check")
+		}
+		if uplink && (m.uplinks != 1 || m.fdbs != 0 || m.peers != 0) ||
+			!uplink && (m.uplinks != 0 || m.fdbs != 1 || m.peers != 1) {
+			t.Errorf("uplink due %t: read uplinks %d, FDB %d, peers %d", uplink, m.uplinks, m.fdbs, m.peers)
+		}
+	}
+}
+
+func TestKeptOutputsDropRestartProtectionForAnUncheckedRemoval(t *testing.T) {
+	old, f := compositionOps(t)
+	m := &unreadableRemoval{serviceFake: f}
+	r, err := headend.NewReconciler(m, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.headend = r
+	g := withSources(grp("g", [2]byte{1, 1}))
+	if err := putGroups(old, g); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.adoptRestored(context.Background(), false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := putGroups(old, g); err != nil {
+		t.Fatal(err)
+	}
+	m.fail = true
+	failCreate(f, "10.0.0.3/32")
+	if putGroupsKept(t, old, withSources(grp("g", [2]byte{3, 3}))) == "" || len(old.groups.unchecked) == 0 {
+		t.Fatal("expected an unchecked removal")
+	}
+	wantOwned(t, old, f)
+	m.fail = false
+	failCreate(f, "")
+	p := takeOverComposition(t, old, f)
+	if err := putGroups(p, g); err != nil {
+		t.Fatal(err)
+	}
+	wantOwned(t, p, f, "10.0.0.1/32/1")
+	p.noteInputLoss()
+	if err := p.cleanupInput(); err != nil {
+		t.Fatal(err)
+	}
+	wantOwned(t, p, f)
 }

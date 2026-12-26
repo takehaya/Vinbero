@@ -471,9 +471,9 @@ rebuilds the plugin's input and is independent of the record. The declaration af
 is also a full set and is applied under the same rules as any other. If the record is
 current, it is incremental and writes only what changed while events were missed. A replay
 does not force a full apply. The queue overflows when a plugin cannot keep up, and adding a
-full apply there would only add delay. For a plugin with an input policy, losing input
-removes the owner's state and discards the record, and the declaration after the replay is
-applied in full from an empty state.
+full apply there would only add delay. For a plugin with an input policy, the cause of the loss
+and [`on_input_loss`](#input-loss-and-t_stale) determine which entries and records the host keeps.
+A strict cleanup removes all of the owner's outputs before replay.
 
 `headend.ApplySet` and `cplane.ApplyHeadendSet`, which keep no record, always do a full
 apply.
@@ -613,16 +613,15 @@ at that commit. This is the same for the first replay, a replay after input loss
 after the instance starts. If this deletion fails, only the deletion is retried, with the
 declared groups kept.
 
-Unless the plugin makes this statement, no group is deleted for not having been declared. If
-the plugin could not build or send a group and makes no statement, the earlier group remains.
-If a plugin that holds a group with a non-empty key has still not made the statement when the
-replay is published, the host logs an error once and shows in the output status that
-completion has not been stated. There is no metric; check the output status in the plugin's
-stats (the `vinbero` CLI and RPC). While completion is unstated, the groups of the last
-declaration the host received keep forwarding. Declarations that follow route changes (such
-as a group emptied by a withdrawal) are applied as usual, and on input loss all of the
-owner's headend is deleted as usual. Groups for routes that did not appear in the replay
-remain until the plugin makes the statement. The unstated state ends when the plugin makes
+Without this statement, omitting a group from a replay does not by itself delete the group.
+If a plugin holds a group with a non-empty key and has yet to make the statement at publication,
+the host logs an error once. Check the output status in the plugin's stats (CLI or RPC) for
+the unstated state. There is no metric for it.
+
+While completion is unstated, the host still applies declarations in response to route changes
+and follows the [input loss policy](#input-loss-and-t_stale). At publication it deletes a group
+if the replay did not pass every source the group names in its context
+([source withdrawal](#source-withdrawal)). The unstated state ends when the plugin makes
 the statement, when a registration update replaces the instance, or when the plugin is
 unregistered. When the host stops the plugin (dead), it ends once the outputs have been
 deleted, together with the indication of the declaration-refused state (see the lifecycle
@@ -648,11 +647,10 @@ key with no entry stays in the owner map as the owner's, so that is deleted too.
 If this cannot be done, the host does not take the records over. It keeps the outputs until the
 new instance declares its own, as after a change of the registration ([registering a running
 plugin again](#registering-a-running-plugin-again)).
-On input loss, as with composition, the host deletes all of the owner's headend and discards
-the group records too. A flush that deletes the owner's outputs (such as an unregistration)
-also discards the not-yet-applied declarations. When the flush succeeds, the
-indications of the unstated and declaration-refused states are cleared too. When the flush
-fails, the indications stay.
+On input loss the host keeps the records of groups that survive cleanup. A flush that deletes
+the owner's outputs (such as an unregistration) also discards pending declarations. A successful
+flush clears the indications of the unstated and declaration-refused states. A failed flush
+leaves them in place.
 
 ### Source withdrawal
 
@@ -681,8 +679,9 @@ second to 15 seconds, and also before the next event.
 A declaration that names an invalid source is not applied, not kept, and does not count as
 declaring that key, even within a replay. The commit succeeds. The event that made the source
 invalid reaches the plugin after this, so the plugin can declare again once it receives it.
-A not-yet-applied declaration is checked the same way again when it is applied. Groups with no headend (deleting a key) and
-groups that name no sources are not checked.
+The host checks pending declarations again at apply time. It skips a group if any named source
+is invalid or the worker has passed a different value for it since commit. These checks do not
+apply to a group with no headend (a deletion) or one that names no sources.
 
 When a replay is published, groups that name sources the replay did not pass in the group's
 context are deleted, whether or not the plugin stated that its declarations were complete.
@@ -748,21 +747,23 @@ handled the same way.
   Affected groups forward with their last state for up to T_stale from the time the event
   was dropped, and then the host deletes them. Until a replay is published, a declaration
   changes no group, so the content is compared with what was passed before the replay
-  started. If the replay is published without passing the path, the path counts as lost from
-  the time the event was dropped. If the content is the same, the groups applied after it was
-  passed are not affected. A group last applied before that may still say the older content,
-  so it counts as affected.
+  started. A drop prevents that replay from being published. If the content matches, groups
+  declared since the plugin received that value are unaffected. A group declared earlier may
+  still reflect older content and counts as affected.
 - `REMOVE`: as with `KEEP`, only the paths the dropped event touched are examined, and the
   host deletes the affected groups at once.
 - `STRICT`: losing even one input deletes all groups and all outputs that name no sources at
   once. A registration that sets `stale_seconds` to a value greater than 0 is refused.
 
-Under `KEEP` and `REMOVE`, an event overtaken by a newer one changes nothing. An event equal to
-what was passed affects only the groups described above that were last applied before it was
-passed (except when, right after a registration update, the previous instance passes an event
-late). Equality leaves out the path's `best` flag, which only a copy from a replay carries. A
-lost path is not valid until the plugin is passed either the
-latest live event received for that path or a copy from a replay that started after the event
+Under `KEEP` and `REMOVE`, if a newer event for the path has already arrived, dropping the
+older one does not trigger group deletion. The comparison ignores the path's `best` flag, which
+only a replay copy carries. If the dropped event matches the last value passed to the plugin
+but the worker then passes an older queued event with different content, the path counts as
+lost from the time of the drop. See [source withdrawal](#source-withdrawal) for late deliveries
+by the previous instance after registration.
+
+A lost path is not valid until the plugin is passed either the latest live event received for
+that path or a copy from a replay that started after the event
 was dropped, and declarations that name it are not applied. A copy from a replay that started
 earlier can be older than the dropped event.
 
@@ -785,10 +786,10 @@ previous instance made deletion targets are deleted before the takeover.
 
 Outputs that name no sources (composition, groups that name no sources, groups restored after
 a daemon restart, service entries, advertisements, local SIDs) are deleted by the host, and
-until the deletion finishes it holds cleanup pending and stops publication. There is one
-exception. After a daemon restart, and only under `KEEP`, this deletion leaves out the headend,
-local SIDs and EVPN entries that the previous run left
-([daemon restart and restored groups](#daemon-restart-and-restored-groups)). Under `KEEP` and
+until the deletion finishes it holds cleanup pending and stops publication. Under `KEEP`, the
+host spares [restored outputs](#daemon-restart-and-restored-groups) and
+[outputs awaiting a declaration after registration](#registering-a-running-plugin-again)
+other than advertisements, each until its own deadline. Under `KEEP` and
 `REMOVE`, this deletion keeps the headend of groups that name sources. Even if the deletion
 fails, the groups that were to be deleted are removed from the record and are not written back
 by a later full apply. A MUP uplink that cannot be deleted does not keep the EVPN FDB entries
@@ -808,8 +809,8 @@ sweeper retries this deletion with an interval doubling from 1 second to 15 seco
 
 When an instance traps, the transaction is discarded. Under `KEEP` and `REMOVE`, outputs that
 name no sources are deleted, and groups that name sources are kept and declared again in the
-restart's replay. The exception above holds here too: under `KEEP`, what the previous run left
-stays. However, if the trapped delivery contained an event that withdraws a source,
+restart's replay. The same exceptions under `KEEP` apply here.
+However, if the trapped delivery contained an event that withdraws a source,
 the groups that name that source are deleted before the restart (see the source withdrawal
 section). Groups the replay has not yet reached are treated as affected from the time of the trap.
 Even if the replay keeps failing, they disappear after T_stale under `KEEP` and at once under
