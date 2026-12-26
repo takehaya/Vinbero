@@ -21,6 +21,7 @@ type ForwardingMapOps interface {
 	CreateMupUplinkV4Owned(uint32, string, uint32, uint8, *bpf.HeadendEntry, bpf.OwnerTag) error
 	DeleteMupUplinkV4Owned(uint32, string, uint32, uint8, bpf.OwnerTag) error
 	DeleteMupUplinkV6Owned(uint32, string, uint32, uint8, bpf.OwnerTag) error
+	ListMupUplinkV4() (map[bpf.MupUplinkV4Key]bpf.HeadendEntry, error)
 	ListMupUplinkV4Owners() (map[bpf.MupUplinkV4Key]bpf.OwnerTag, error)
 	ListMupUplinkV6Owners() (map[bpf.MupUplinkV6Key]bpf.OwnerTag, error)
 	CreateFdbOwned(uint16, net.HardwareAddr, *bpf.FdbEntry, bpf.OwnerTag) error
@@ -185,6 +186,10 @@ func (s *compositionMaps) pruneUplinks(owner bpf.OwnerTag, want map[string]uplin
 	if err != nil {
 		return err
 	}
+	return s.pruneListedUplinks(owner, want, existing)
+}
+
+func (s *compositionMaps) pruneListedUplinks(owner bpf.OwnerTag, want map[string]uplinkDesired, existing map[bpf.MupUplinkV4Key]bpf.OwnerTag) error {
 	keepGates := map[gateKey]bool{}
 	var errs []error
 	for k, o := range existing {
@@ -478,6 +483,7 @@ func (s *compositionMaps) pruneStaleEVPN(
 	current map[string]bpf.BdPeerKey,
 	rs *restoredEVPN,
 	goOn bool,
+	entries map[bpf.FdbKey]*bpf.FdbEntry,
 ) error {
 	removed, errs := s.pruneUnnamedFdb(owner, fdbs, macWant, rs)
 	if len(errs) > 0 && !goOn {
@@ -490,7 +496,7 @@ func (s *compositionMaps) pruneStaleEVPN(
 		}
 	}
 	if len(stale) > 0 {
-		errs = append(errs, s.pruneStalePeers(owner, stale, fdbs, removed, current, rs, goOn))
+		errs = append(errs, s.pruneStalePeers(owner, stale, fdbs, removed, current, rs, goOn, entries))
 	}
 	return errors.Join(errs...)
 }
@@ -532,10 +538,14 @@ func (s *compositionMaps) pruneStalePeers(
 	current map[string]bpf.BdPeerKey,
 	rs *restoredEVPN,
 	goOn bool,
+	entries map[bpf.FdbKey]*bpf.FdbEntry,
 ) error {
-	entries, err := s.maps.ListFdb()
-	if err != nil {
-		return err
+	if entries == nil {
+		var err error
+		entries, err = s.maps.ListFdb()
+		if err != nil {
+			return err
+		}
 	}
 	idx := indexStalePeerMacs(owner, stale, fdbs, entries, removed, rs, goOn)
 	identities := map[bpf.BdPeerKey][]string{}
@@ -610,9 +620,9 @@ func (s *compositionMaps) writeDesiredEVPN(
 func (s *compositionMaps) writeDesiredMacs(owner bpf.OwnerTag, p peerDesired, pk bpf.BdPeerKey, fdbs map[bpf.FdbKey]bpf.OwnerTag, rs *restoredEVPN) []error {
 	var errs []error
 	for _, mac := range p.macs {
-		entry := &bpf.FdbEntry{BdId: p.bd, PeerIndex: pk.Index, IsRemote: 1, IsStatic: 1}
-		if !s.fdbHolds(owner, p.bd, mac, entry, fdbs) {
-			if err := s.maps.CreateFdbOwned(p.bd, mac, entry, owner); err != nil {
+		entry := peerMACEntry(pk)
+		if !s.fdbHolds(owner, p.bd, mac, &entry, fdbs) {
+			if err := s.maps.CreateFdbOwned(p.bd, mac, &entry, owner); err != nil {
 				errs = append(errs, fmt.Errorf("FDB entry bd %d %s: %w", p.bd, mac, err))
 				continue
 			}
@@ -620,6 +630,10 @@ func (s *compositionMaps) writeDesiredMacs(owner bpf.OwnerTag, p peerDesired, pk
 		rs.handOverFdb(p.bd, mac)
 	}
 	return errs
+}
+
+func peerMACEntry(pk bpf.BdPeerKey) bpf.FdbEntry {
+	return bpf.FdbEntry{BdId: pk.BdId, PeerIndex: pk.Index, IsRemote: 1, IsStatic: 1}
 }
 
 // fdbHolds reports whether the FDB entry of mac in bd is owner's and is
@@ -725,7 +739,7 @@ func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, w
 	for _, oldKey := range updates {
 		keepPeers[current[oldKey]] = true
 	}
-	if err := s.pruneStaleEVPN(owner, fdbs, peers, macWant, keepPeers, current, rs, len(want) == 0); err != nil {
+	if err := s.pruneStaleEVPN(owner, fdbs, peers, macWant, keepPeers, current, rs, len(want) == 0, nil); err != nil {
 		return err
 	}
 	if !write {
@@ -770,6 +784,28 @@ func (s *compositionMaps) flush(owner bpf.OwnerTag) error {
 		s.fdbRemoved()
 	}
 	return errors.Join(uplinkErr, evpnErr)
+}
+
+// keepUplinks removes owner's MUP uplinks keep refuses and leaves the others,
+// and the EVPN entries, as they are in the maps.
+func (s *compositionMaps) keepUplinks(owner bpf.OwnerTag, keep func(uplinkDesired) bool) error {
+	if s == nil || s.maps == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	owners, err := s.maps.ListMupUplinkV4Owners()
+	if err != nil {
+		return err
+	}
+	// By key only: a prune does not read what the entries hold.
+	kept := map[string]uplinkDesired{}
+	for k, o := range owners {
+		if u := ownedUplink(k); o == owner && keep(u) {
+			kept[u.key()] = u
+		}
+	}
+	return s.pruneListedUplinks(owner, kept, owners)
 }
 
 // flushNotLeft removes what owner holds but the EVPN entries an earlier run
@@ -916,4 +952,128 @@ func (s *compositionMaps) pruneUnnamedFdbOf(owner bpf.OwnerTag, desired []peerDe
 	}
 	_, errs := s.pruneUnnamedFdb(owner, fdbs, macWant, s.restored[owner])
 	return errors.Join(errs...)
+}
+
+// serviceOutput identifies one map entry by its installed key. A peer
+// update can change its segments while retaining its slot.
+type serviceOutput struct {
+	uplink string
+	peer   bpf.BdPeerKey
+	mac    bpf.FdbKey
+}
+
+// selectServices visits the owner's entries and prunes just those rejected
+// by keep. A registration uses the same inventory to start the holds that
+// expiry and input cleanup consult. Restored EVPN entries have their own
+// sweep. keepUplinks has already removed any legacy GTP6 ownership.
+// At expiry, keep also learns whether the pending composition names this
+// entry with its installed value. Each map is listed at most once.
+func (s *compositionMaps) selectServices(owner bpf.OwnerTag, pending compositionDesired, keep func(serviceOutput, bool) bool, giveBack bool) error {
+	if s == nil || s.maps == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	uplinkErr := s.selectUplinksLocked(owner, pending.uplinks, keep)
+	if giveBack {
+		if err := s.giveBackLeft(owner); err != nil {
+			return errors.Join(uplinkErr, err)
+		}
+	}
+	return errors.Join(uplinkErr, s.selectEVPNLocked(owner, pending.peers, keep))
+}
+
+func (s *compositionMaps) selectUplinksLocked(owner bpf.OwnerTag, desired []uplinkDesired, keep func(serviceOutput, bool) bool) error {
+	v4, err := s.maps.ListMupUplinkV4Owners()
+	if err != nil {
+		return err
+	}
+	var entries map[bpf.MupUplinkV4Key]bpf.HeadendEntry
+	want := make(map[string]bpf.HeadendEntry, len(desired))
+	if len(desired) > 0 {
+		entries, err = s.maps.ListMupUplinkV4()
+		if err != nil {
+			return err
+		}
+		for _, u := range desired {
+			want[u.key()] = u.entry
+		}
+	}
+	uplinks := map[string]uplinkDesired{}
+	prune := false
+	for k, o := range v4 {
+		if o != owner {
+			continue
+		}
+		u := ownedUplink(k)
+		got, present := entries[k]
+		key := u.key()
+		e, named := want[key]
+		if keep(serviceOutput{uplink: key}, present && named && got == e) {
+			uplinks[key] = u
+		} else {
+			prune = true
+		}
+	}
+	// A previous pass may have deleted the last uplink but failed
+	// to drop the corresponding gate reference.
+	if prune || len(s.gates[owner]) > 0 {
+		return s.pruneListedUplinks(owner, uplinks, v4)
+	}
+	return nil
+}
+
+func (s *compositionMaps) selectEVPNLocked(owner bpf.OwnerTag, desired []peerDesired, keep func(serviceOutput, bool) bool) error {
+	fdb, err := s.maps.ListFdbOwners()
+	if err != nil {
+		return err
+	}
+	peers, err := s.maps.ListBdPeerOwners()
+	if err != nil {
+		return err
+	}
+	matches := map[serviceOutput]bool{}
+	var entries map[bpf.FdbKey]*bpf.FdbEntry
+	if len(desired) > 0 {
+		entries, err = s.maps.ListFdb()
+		if err != nil {
+			return err
+		}
+		live, err := s.maps.ListBdPeers()
+		if err != nil {
+			return err
+		}
+		want, _, err := collectDesiredEVPN(desired)
+		if err != nil {
+			return err
+		}
+		for key, p := range want {
+			pk, ok := s.peers[owner][key]
+			if !ok || peers[pk] != owner || live[pk] == nil || *live[pk] != p.entry {
+				continue
+			}
+			matches[serviceOutput{peer: pk}] = true
+			e := peerMACEntry(pk)
+			for _, mac := range p.macs {
+				k := bpf.FdbKey{BdId: p.bd, Mac: [6]byte(mac)}
+				matches[serviceOutput{mac: k}] = entries[k] != nil && *entries[k] == e
+			}
+		}
+	}
+	rs := s.restored[owner]
+	macs := map[bpf.FdbKey]string{}
+	slots := map[bpf.BdPeerKey]bool{}
+	for k, o := range fdb {
+		key := serviceOutput{mac: k}
+		if o == owner && !rs.holdsFdb(k) && keep(key, matches[key]) {
+			macs[k] = ""
+		}
+	}
+	for k, o := range peers {
+		key := serviceOutput{peer: k}
+		if o == owner && !rs.holdsPeer(k) && keep(key, matches[key]) {
+			slots[k] = true
+		}
+	}
+	return s.pruneStaleEVPN(owner, fdb, peers, macs, slots, s.peers[owner], rs, true, entries)
 }

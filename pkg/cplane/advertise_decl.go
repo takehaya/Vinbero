@@ -44,7 +44,11 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 // with applyMu held.
 func (p *PluginOps) withdrawAllLocked(ctx context.Context) error {
 	p.forgetAdvertiseDeclLocked()
-	return p.advertise.WithdrawOwner(ctx, p.owner)
+	if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
+		return err
+	}
+	p.keptRoutes = nil
+	return nil
 }
 
 // unownedKey names a route whose SID is not the plugin's any more, by its
@@ -58,6 +62,9 @@ func unownedKey(r AdvertisedRoute) string {
 // route withdrawn for its SID is not put back by a later binding edit.
 // Called with applyMu held.
 func (p *PluginOps) keepDeclaredLocked(keep func(AdvertisedRoute) bool) {
+	if len(p.keptRoutes) > 0 {
+		defer p.trimRouteHoldsLocked()
+	}
 	if !p.advertiseDeclHeld {
 		return
 	}
@@ -247,9 +254,10 @@ func (p *PluginOps) inheritAdvertiseDecl(old *PluginOps) {
 	p.inheritAdvertiseDeclLocked(old)
 }
 
-// inheritAdvertiseDeclInScope is inheritAdvertiseDecl for a plugin
-// without an input policy whose takeover pruned what p's capabilities or
-// scope no longer cover. A route p may not advertise -- without the
+// inheritAdvertiseDeclInScope is inheritAdvertiseDecl for a takeover that
+// removes what p's capabilities or scope no longer cover: that of a plugin
+// without an input policy, or of one with a policy whose registration
+// changed. A route p may not advertise -- without the
 // capability, outside its scope, or naming a SID or a behavior that is not
 // p's -- is left out, so a later re-registration that allows it again does
 // not put it back without a declaration. What only a binding refuses stays:
@@ -257,25 +265,37 @@ func (p *PluginOps) inheritAdvertiseDecl(old *PluginOps) {
 func (p *PluginOps) inheritAdvertiseDeclInScope(old *PluginOps) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	p.inheritAdvertiseDeclInScopeLocked(old)
+}
+
+// inheritAdvertiseDeclInScopeLocked is inheritAdvertiseDeclInScope for a
+// caller holding applyMu.
+func (p *PluginOps) inheritAdvertiseDeclInScopeLocked(old *PluginOps) {
 	p.inheritAdvertiseDeclLocked(old)
 	if !p.advertiseDeclHeld {
 		return
 	}
-	p.keepDeclaredLocked(func(r AdvertisedRoute) bool {
-		if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil {
+	p.keepDeclaredLocked(p.mayAdvertise)
+	p.advertisedIndependently = p.advertisedIndependently && len(p.advertiseDecl) > 0
+}
+
+// mayAdvertise reports whether p's registration allows a route an earlier
+// instance advertised or declared: with the capability, inside its scope and
+// naming a SID and a behavior that are p's. What only a binding refuses is
+// allowed: a binding edit decides that. Called with applyMu held.
+func (p *PluginOps) mayAdvertise(r AdvertisedRoute) bool {
+	if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil {
+		return false
+	}
+	// A unicast route names no VRF, so all of its check is p's: the
+	// prefix must lie in a locator p was granted.
+	if r.Family == bgp.FamilyIPv6Unicast {
+		if _, err := p.guard.resolveAdvertised(r); err != nil {
 			return false
 		}
-		// A unicast route names no VRF, so all of its check is p's: the
-		// prefix must lie in a locator p was granted.
-		if r.Family == bgp.FamilyIPv6Unicast {
-			if _, err := p.guard.resolveAdvertised(r); err != nil {
-				return false
-			}
-		}
-		_, err := p.bindOwnedAdvertisementSID(r, false)
-		return err == nil
-	})
-	p.advertisedIndependently = p.advertisedIndependently && len(p.advertiseDecl) > 0
+	}
+	_, err := p.bindOwnedAdvertisementSID(r, false)
+	return err == nil
 }
 
 // inheritAdvertiseDeclLocked is inheritAdvertiseDecl for a caller holding

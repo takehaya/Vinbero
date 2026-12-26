@@ -48,9 +48,11 @@ func (p *PluginOps) DrainLocalSIDs(ctx context.Context, now time.Time) error {
 		return p.localSIDs.RetryRemovals(p.owner, now)
 	}
 	named := p.routeSIDs()
-	reresolve, err := p.localSIDs.drainStep(p.owner, now, func(sid netip.Addr) bool {
+	reresolve, err := p.localSIDs.drainWithHeadends(p.owner, now, func(sid netip.Addr) bool {
 		_, ok := named[sid]
 		return ok
+	}, func(sid netip.Addr) error {
+		return p.removeSIDHeadendsLocked(func(got AllocatedSID) bool { return got.SID == sid })
 	})
 	if !reresolve {
 		p.applyMu.Unlock()
