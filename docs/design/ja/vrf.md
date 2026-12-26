@@ -301,14 +301,23 @@ global VRF と別の VRF の headend entry、このノードの local SID ([loca
 
 ### access circuit の無い binding
 
-binding は経路をその VRF に入れますが、その VRF の entry を引くのは VRF の AC から入ったパケットだけです。VRF の member (kernel device に enslave した port) にしても、AC を宣言しなければ XDP はそのパケットを global VRF に分類します。vinberod は AC を暗黙に作りません。どの port が tenant のものかは operator が決めることだからです。そのため起動時に、L3VPN か MUP の family を import RT 付きで宣言している binding のうち、VRF に AC が 1 つも無いものを VRF ごとに 1 行 warning に出します。この確認は起動時にだけ行うので、起動後に RPC で作った binding は次の起動まで warning が出ません。取り込んだ経路は VRF に入りますが、AC が付くまで使われません (`vinbero vrf show` ではその VRF に AC が無いことが分かります)。
+BGP binding は経路を VRF に取り込みます。
+受信したパケットを入口で直接その VRF に分類するには、access circuit (AC) を設定します。
+port を Linux の VRF device の member にしても AC は作られません。
+
+vinberod は起動時に、L3VPN か MUP の import RT があり、AC がない VRF ごとに警告を 1 行出します。
+入口で直接その VRF に分類する AC がないことを知らせる警告で、起動は続きます。
+EVPN だけの binding は対象外です。
+RPC で追加した binding は次の起動時に確認します。
+それまでに AC を確認するには `vinbero vrf show` を使います。
 
 ```text
 VRF BGP binding has no access circuits; imported L3 routes are installed in this VRF, but no ingress is classified to it; configure vrf ac-add or vrfs.entries[].acs
   vrf=tenant-a vrf_id=7 families=[vpnv4]
 ```
 
-起動は止めません。EVPN だけの binding は bridge domain と circuit で転送するので対象外です。直すには、tenant の port を VRF の AC にします (`vinbero vrf ac-add --vrf X --interface I`、config の `vrfs.entries[].acs`)。
+入口で直接その VRF に分類するには、`vinbero vrf ac-add --vrf X --interface I` か `vrfs.entries[].acs` で tenant の port を AC にします。
+symmetric IRB では、L3 VRF に AC がなくても、bridge domain の gateway MAC 宛てのフレームはその L3 VRF に取り込んだ経路を使えます。
 
 ### 起動時の BGP の entry の削除
 

@@ -300,14 +300,23 @@ The tables are separate per VRF, so tenants can use the same prefixes and the sa
 
 ### Bindings without access circuits
 
-A binding puts routes into its VRF, but only packets that enter from the VRF's ACs look up that VRF's entries. Even if a port is a member of the VRF (enslaved to the kernel device), XDP classifies its packets into the global VRF unless an AC is declared. vinberod does not create ACs implicitly, because deciding which ports belong to a tenant is the operator's job. So at startup, for bindings that declare an L3VPN or MUP family with import RTs while their VRF has no AC at all, it prints a one-line warning per VRF. The check runs only at startup: a binding created over RPC after startup gets no warning until the next start, and its imported routes are installed but unused until the VRF gets an AC (`vinbero vrf show` then shows the VRF with no AC).
+A BGP binding imports routes into a VRF.
+To classify incoming packets directly into that VRF, configure an access circuit (AC).
+Making the port a member of the Linux VRF device does not create an AC.
+
+At startup, vinberod warns once per VRF with an L3VPN or MUP import RT and no AC.
+The warning concerns direct ingress and does not stop startup.
+EVPN-only bindings are outside this check.
+A binding added by RPC is checked at the next startup.
+Use `vinbero vrf show` to check its ACs in the meantime.
 
 ```text
 VRF BGP binding has no access circuits; imported L3 routes are installed in this VRF, but no ingress is classified to it; configure vrf ac-add or vrfs.entries[].acs
   vrf=tenant-a vrf_id=7 families=[vpnv4]
 ```
 
-Startup does not stop. Bindings with only EVPN forward through bridge domains and circuits, so they are excluded. To fix it, make the tenant's ports ACs of the VRF (`vinbero vrf ac-add --vrf X --interface I`, `vrfs.entries[].acs` in the config).
+For direct ingress, configure the tenant ports with `vinbero vrf ac-add --vrf X --interface I` or `vrfs.entries[].acs`.
+With symmetric IRB, a frame sent to the gateway MAC in a bridge domain can already use the L3 VRF’s imported routes even when that VRF has no AC.
 
 ### Removing BGP entries at startup
 
