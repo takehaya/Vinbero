@@ -159,7 +159,7 @@ func vrfBgpUnbindCommand() *cli.Command {
 				return err
 			}
 			for _, e := range resp.Msg.Errors {
-				fmt.Printf("error: %s: %s\n", e.TriggerPrefix, e.Reason)
+				fmt.Fprintf(os.Stderr, "error: %s: %s\n", e.TriggerPrefix, e.Reason)
 			}
 			if len(resp.Msg.UnboundVrfNames) > 0 {
 				fmt.Printf("Unbound: %s\n", strings.Join(resp.Msg.UnboundVrfNames, ", "))

@@ -52,6 +52,15 @@ func sidHoldCommand() *cli.Command {
 					if c.NArg() == 0 {
 						return fmt.Errorf("name at least one held prefix")
 					}
+					// urfave/cli reads no flag after a positional, so
+					// `release PREFIX --help` would release PREFIX and send
+					// --help as another prefix. Refuse it before anything is
+					// released.
+					for _, a := range c.Args().Slice() {
+						if strings.HasPrefix(a, "-") {
+							return fmt.Errorf("unexpected %q after a prefix: options must come before the prefixes", a)
+						}
+					}
 					resp, err := clientsFromContext(c).Sid.SidHoldRelease(context.Background(),
 						connect.NewRequest(&v1.SidHoldReleaseRequest{TriggerPrefixes: c.Args().Slice()}))
 					if err != nil {
