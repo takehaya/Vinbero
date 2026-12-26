@@ -278,14 +278,21 @@ func (r *ServiceSIDRecords) ReleaseUnclaimed(locators *locator.Manager) {
 	if r == nil {
 		return
 	}
+	var released []netip.Addr
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	if locators != nil {
 		for _, res := range r.reserved {
 			locators.ReleaseBinding(res.sid, res.binding)
+			released = append(released, res.sid)
 		}
 	}
 	clear(r.reserved)
+	r.mu.Unlock()
+	// Operator routes may already have been restored using the
+	// reservation's locator rather than the longest matching one.
+	for _, sid := range released {
+		r.serviceChanged(serviceKey{prefix: hostKey(sid)})
+	}
 }
 
 // PruneInactive forgets every record whose SID is not in active and writes
@@ -382,6 +389,7 @@ func allocatePreferredOrNewUsable(
 			return res.sid, res.binding, nil
 		}
 		locators.ReleaseBinding(res.sid, res.binding)
+		records.serviceChanged(serviceKey{prefix: hostKey(res.sid)})
 	} else if saved, ok := records.lookupPreferred(key); ok {
 		if loc, ok := locators.Get(locatorName); ok {
 			if fn, ok := loc.CanonicalFunction(saved); ok {

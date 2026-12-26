@@ -120,14 +120,14 @@ func (s serviceInstall) install(key serviceSIDKey, name string, id sidhold.Ident
 		p = hostKey(sid)
 		err = s.ops.CreateSidFunctionAs(p.String(), &bpf.SidFunctionEntry{Action: key.action}, aux, bpf.OwnerBuiltin, id)
 	}
+	k := serviceKey{prefix: p, binding: binding, layout: loc}
+	// A concurrent operator advertisement can see the binding even
+	// before the prefix exists. Recheck after any rollback or release.
+	defer s.records.serviceChanged(k)
 	if err != nil {
 		s.locators.ReleaseBinding(sid, binding)
 		return netip.Addr{}, err
 	}
-	k := serviceKey{prefix: p, binding: binding, layout: loc}
-	// A concurrent operator advertisement can already see the prefix.
-	// Recheck it even if retiring the old host forces a rollback.
-	defer s.records.serviceChanged(k)
 	if p.Bits() < 128 {
 		// A normal stop or a non-GR sweep may have left a held /128.
 		if err := s.retireHost(&k, id); err != nil {

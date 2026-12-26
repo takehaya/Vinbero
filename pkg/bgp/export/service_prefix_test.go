@@ -629,13 +629,7 @@ func TestRetainedSweepRefreshAfterRelease(t *testing.T) {
 	recs := savedService(repSID, endpointActionDT4)
 	locs := replaceCSIDLocatorManager(t, "LOC1")
 	r := RetainSIDs(ops, locs, recs, mapResolver{"vrf1": 10}, zap.NewNop())
-	if err := locs.Add(&locator.Locator{
-		Name: "nested", Prefix: netip.MustParsePrefix("fd00:aabb:ccdd:1111::/72"),
-		BlockLen: 56, NodeLen: 16, FunctionLen: 16, ArgumentLen: 40,
-		Behavior: locator.BehaviorClassic, FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	addNestedServiceLocator(t, locs)
 	sid := netip.MustParseAddr(repSID)
 	if loc, _ := locs.LocatorOfSID(sid); loc.Name != "LOC1" {
 		t.Fatalf("retained SID bound to %q", loc.Name)
@@ -648,4 +642,67 @@ func TestRetainedSweepRefreshAfterRelease(t *testing.T) {
 	if n := r.Sweep(); n != 1 || seen != "nested" {
 		t.Fatalf("removed %d, route refresh saw locator %q", n, seen)
 	}
+}
+
+func addNestedServiceLocator(t *testing.T, locs *locator.Manager) {
+	t.Helper()
+	if err := locs.Add(&locator.Locator{
+		Name: "nested", Prefix: netip.MustParsePrefix("fd00:aabb:ccdd:1111::/72"),
+		BlockLen: 56, NodeLen: 16, FunctionLen: 16, ArgumentLen: 40,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Even without a successful SID write, an operator route can observe
+// the outer locator while its function is reserved.
+func TestReplaceServiceReservationRelease(t *testing.T) {
+	for _, reason := range []string{"unclaimed", "unusable", "failed install"} {
+		t.Run(reason, func(t *testing.T) {
+			locs := replaceCSIDLocatorManager(t, "LOC1")
+			addNestedServiceLocator(t, locs)
+			recs := savedService(repSID, endpointActionDT4)
+			recs.ReserveTargets(locs, []ServiceSIDTarget{{VRF: "vrf1", Action: endpointActionDT4, LocatorName: "LOC1"}})
+			sid := netip.MustParseAddr(repSID)
+			if loc, _ := locs.LocatorOfSID(sid); loc.Name != "LOC1" {
+				t.Fatalf("reservation uses %q", loc.Name)
+			}
+			var seen string
+			recs.SetServiceChangeHook(func(addr netip.Addr) {
+				loc, _ := locs.LocatorOfSID(addr)
+				seen = loc.Name
+			})
+			switch reason {
+			case "unclaimed":
+				recs.ReleaseUnclaimed(locs)
+			case "unusable":
+				key := serviceSIDKey{vrf: "vrf1", action: endpointActionDT4}
+				_, _, err := allocatePreferredOrNewUsable(locs, recs, key, "LOC1", func(p netip.Prefix) error {
+					if p.Addr() == sid {
+						return errors.New("saved SID is busy")
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			case "failed install":
+				e := New(&fakeAdvertiser{}, &failedServiceWrite{}, locs, vrfbgp.NewManager(), fakeResolver{}, "2001:db8::1", UnderlayConfig{}, zap.NewNop())
+				e.SetServiceSIDRecords(recs)
+				if _, err := e.installEndpointSID(bindingVRF(testBinding()), "LOC1", 10, endpointActionDT4); err == nil {
+					t.Fatal("expected failed service install")
+				}
+			}
+			if seen != "nested" {
+				t.Fatalf("route refresh saw locator %q", seen)
+			}
+		})
+	}
+}
+
+type failedServiceWrite struct{ fakeSidOps }
+
+func (*failedServiceWrite) CreateSidFunctionAs(string, *bpf.SidFunctionEntry, *bpf.SidAuxEntry, bpf.OwnerTag, sidhold.Identity) error {
+	return errors.New("service write failed")
 }
