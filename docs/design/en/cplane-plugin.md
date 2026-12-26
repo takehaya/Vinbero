@@ -523,14 +523,42 @@ before publication and during a replay, it is applied at publication. Groups ref
 and groups refused by the reconciler (another owner's key, quota and so on) are kept and
 retried before the next event, while the other groups in the same declaration are applied.
 Groups that hand entries to each other (such as swapping two groups) are applied together.
+When the removal of a group a replay did not declare is refused together with such a group,
+the host shrinks the group to the entries the others name, and its other entries go. The
+removal stays due and is retried. The shrunk group keeps its sources and the point at which it
+was recorded, so it still goes as usual when a source is withdrawn. A declared group is never
+applied in part of what it declared: a group that hands an entry to a refused group stays as it
+was. After an apply that failed once it had begun to change the map, the host does not shrink:
+the shrinking apply would be a full one, removing what the failed apply wrote, which the retry
+would write again.
 When the groups of one apply are refused together and then applied apart, the host first
 brings the reconciler's record of the plugin up to date, with one full apply if the record
 had expired or been discarded, so that the reconciler checks each group's own entries and not
 the plugin's whole set; if that full apply fails, or the record expires while the groups are applied apart,
-the rest may still be applied in full. It does not do
-this after an apply that failed once it had begun to change the map, until the next apply that
-succeeds or until the plugin's entries are removed: a full apply of the groups it has applied
-would write back entries the failed apply had removed.
+the rest may still be applied in full.
+
+When an apply fails after it began to change the map, the host looks up, one by one in the map,
+the entries that apply was removing, and takes out of the groups' record those the owner no
+longer holds. Kept in the record, they would be written back by a full apply, and once another
+owner takes the key, every later apply would be refused. Only the entries being removed are
+looked up, so the cost does not depend on how many entries the owner has. If an owner lookup
+fails, the host retries the check for that address family before applying the record again.
+Entries it could not remove stay in the record and their removal is retried. Until the next apply that succeeds or
+until the plugin's entries are removed, the host does not do the full apply before applying
+groups apart: it would remove entries the failed apply wrote for a group it did not apply, and
+that group's own apply right after would write them again. When there is no group to apply in
+the meantime, or no apply wrote to the map, the host does a full apply of what the record
+holds, which removes entries no group's record has. It does not when the apply that failed
+after changing the map was the composition's and that composition is held for retry: that retry
+is a full apply when it succeeds, and writes the entries again when it fails. When this full
+apply fails, it is not tried again within 14 seconds; after that, the next retry of the
+pending groups tries it (before an event batch, after a GROUPS commit, when a replay is
+published, or on the worker's 15-second timer). Until then its failure is shown as the group
+failure. A successful full apply clears this failure, even if a composition triggered the
+apply. A cleanup failure does not keep a replay open. Cleanup removes the partial writes
+of a group whose source was withdrawn or which a replay omitted. It also runs when a new
+composition supersedes the failed one, even if the new composition fails validation.
+
 The total of not-yet-applied declarations is capped at the same entry count and byte count as
 one GROUPS transaction. Keys are up to 512 bytes, and a group has up to 1,024 sources.
 
@@ -539,7 +567,8 @@ fewest first (an entry a set takes over from a restored group adds none): remova
 that shrink free their entries before a group that grows is checked against the quota. A replay
 that replaces every group of a plugin at its quota then applies the new groups that fit,
 instead of having every addition refused while the old entries are still there and nothing left
-until the retry.
+until the retry. If a refused set frees entries by shrinking old groups, the host retries
+earlier quota failures once in the same pass when more space is available.
 
 A commit of a declaration the host received returns success even if some groups could not be
 applied and were kept; the kept groups are named in the plugin's output status (output
@@ -559,6 +588,19 @@ stops replaying, logs an error once, and also shows in the output status that it
 replaying. Once the host receives the declarations of a replay done later for another reason
 (input loss, instance restart, registration), the stopped-replaying state ends. When the
 plugin aborts a transaction itself, there is no replay.
+
+If one group alone exceeds the transaction's entry or byte limit, the host skips that group
+before decoding its headends. The host still checks its sources at commit and ignores a
+group with an invalid source. The contexts and source handles saved for this check are
+bounded together by the transaction byte limit. For a group with valid sources or none,
+the host reports the key, count and limit in the
+output status and applies the other groups as usual. It drops any pending replacement for
+that key and keeps the group's last applied entries. The key still counts as declared for the
+replay. The host does not replay the input for this failure. A replacement that fits or a new
+replay clears the message. The host limits these diagnostics separately, both per transaction
+and per plugin. It allows one record per KiB of the transaction byte budget, with a minimum
+of one and a maximum of the transaction entry limit. The remaining groups must still fit
+together.
 
 A replay restates all of the plugin's state. During a replay, the plugin declares every group
 it wants to keep. It may declare as each route arrives or all at once at the end of the
