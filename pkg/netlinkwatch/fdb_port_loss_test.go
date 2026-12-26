@@ -219,3 +219,36 @@ func TestForgetCircuitMACsRunsAfterStart(t *testing.T) {
 		t.Errorf("event %+v, want the withdraw of the circuit's MAC", got)
 	}
 }
+
+// A second VLAN can survive in pinned maps without a state record, or a
+// circuit can be recreated before the watcher drains its queue.
+func TestForgetCircuitMACsKeepsLiveCircuits(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink)
+	key := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 1}}
+	ops.onPort = map[uint32][]bpf.FdbKey{5: {key}}
+	w.ForgetCircuitMACs(CircuitPort{Ifindex: 5, BdID: 100})
+	ops.circuits = map[bpf.HeadendL2Key]*bpf.HeadendEntry{
+		{Ifindex: 5, VlanId: 30}: {BdId: 100},
+	}
+	ops.findHook = func() { t.Error("scanned fdb_map with no removed circuits left") }
+	w.forgetQueuedCircuits()
+	if len(sink.events) != 0 || len(ops.onPort[5]) != 1 {
+		t.Errorf("live circuit lost a MAC: events %+v, ports %v", sink.events, ops.onPort)
+	}
+}
+
+// Once a pass has checked the live circuits, a new circuit on the same
+// port can refresh a MAC before the pass reaches its entry.
+func TestForgetCircuitMACsKeepsMACsRefreshedDuringScan(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink)
+	key := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 1}}
+	ops.onPort = map[uint32][]bpf.FdbKey{5: {key}}
+	ops.findHook = func() { ops.lastSeen = map[bpf.FdbKey]uint64{key: bpf.CurrentKtimeNs()} }
+	w.ForgetCircuitMACs(CircuitPort{Ifindex: 5, BdID: 100})
+	w.forgetQueuedCircuits()
+	if len(sink.events) != 0 || len(ops.onPort[5]) != 1 {
+		t.Errorf("refreshed MAC removed: events %+v, ports %v", sink.events, ops.onPort)
+	}
+}

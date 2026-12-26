@@ -15,6 +15,8 @@ import (
 // fakeFdbMapOps records FDB writes without a live BPF map (the MAC string of
 // each create/delete).
 type fakeFdbMapOps struct {
+	circuits   map[bpf.HeadendL2Key]*bpf.HeadendEntry
+	lastSeen   map[bpf.FdbKey]uint64
 	created    []string                      // mac.String() of each LearnFdb
 	deleted    []string                      // mac.String() of each DeleteLearnedFdb
 	createErr  error                         // when set, LearnFdb fails (dataplane sync failure)
@@ -116,7 +118,7 @@ func (f *fakeFdbMapOps) FindLearnedFdbOnPorts(lost func(uint32) bool, keep func(
 	return out, nil
 }
 
-func (f *fakeFdbMapOps) DeleteLearnedFdbOnPorts(found []bpf.FdbKey, lost func(uint32) bool, keep func(bpf.FdbKey, uint32) bool) ([]bpf.FdbKey, error) {
+func (f *fakeFdbMapOps) DeleteLearnedFdbOnPorts(found []bpf.FdbKey, lost func(uint32) bool, keep func(bpf.FdbKey, uint32) bool, beforeNs uint64) ([]bpf.FdbKey, error) {
 	var out []bpf.FdbKey
 	for oif, keys := range f.onPort {
 		if !lost(oif) {
@@ -124,7 +126,7 @@ func (f *fakeFdbMapOps) DeleteLearnedFdbOnPorts(found []bpf.FdbKey, lost func(ui
 		}
 		var kept []bpf.FdbKey
 		for _, k := range keys {
-			if slices.Contains(found, k) && !keep(k, oif) {
+			if slices.Contains(found, k) && !keep(k, oif) && (beforeNs == 0 || f.lastSeen[k] < beforeNs) {
 				out = append(out, k)
 			} else {
 				kept = append(kept, k)
@@ -476,3 +478,7 @@ func TestMACSinksGetIndependentCopies(t *testing.T) {
 type macSinkFunc func(bdID uint16, mac net.HardwareAddr, added bool)
 
 func (f macSinkFunc) OnLocalMAC(bdID uint16, mac net.HardwareAddr, added bool) { f(bdID, mac, added) }
+
+func (f *fakeFdbMapOps) ListHeadendL2() (map[bpf.HeadendL2Key]*bpf.HeadendEntry, error) {
+	return f.circuits, nil
+}

@@ -230,7 +230,14 @@ In a BD of either mode, when a MAC whose RT2 this PE advertises is no longer a l
 
 When an attachment circuit stops running (its carrier is lost or it is set down) or its interface is deleted, vinberod removes the MACs learned on its port from `fdb_map` at once and withdraws their RT2, in a BD of either mode, as the kernel bridge flushes a port it stops forwarding to. In an xdp mode BD no bridge does this, and those MACs stayed until ageing, with the frames other PEs sent for them lost. Static entries (except those of a deleted interface, see above), those a route wrote, and in a tc mode BD those the bridge still holds on that port stay: the bridge keeps its static entries over a loss of carrier, and removes its dynamic ones itself and reports it. One the bridge holds on another port goes: the host moved to the lost port without the bridge seeing it, so the bridge's removal of the MAC from the old port leaves the `fdb_map` entry and its RT2. A circuit that runs again learns its MACs from its next frames. The link watcher checks this for the interfaces XDP is attached to after each burst of link notifications, in one pass over `fdb_map` for every port lost in it and after reading each interface's state again, and every minute, so a loss it missed is caught then. Before the FDB watcher runs, and after a failed pass, the removal waits for the next pass or the minute check.
 
-A circuit removed with `hl2 delete` or `hl2 flush` while its interface stays, or replaced by `hl2 create` with a circuit of another BD, takes along the MACs learned on its port in its BD, in the same way, once the FDB watcher runs: the port keeps running, so nothing else removed them before ageing, and the frames other PEs sent for them went out of a port no circuit serves. The MACs the port learned for its circuits of other BDs stay. While another circuit of the same BD stays on that port, the BD's MACs on the port stay too, as `fdb_map` does not tell which of the two circuits learned them.
+When you remove a circuit with `hl2 delete` or `hl2 flush`, the FDB watcher queues its port and BD for cleanup even if the interface stays up.
+Replacing a circuit with `hl2 create` in a different BD queues the old BD on that port.
+The watcher removes the local MACs learned there and withdraws their RT2 routes under the same rules as for a lost port.
+MACs in other BDs stay.
+
+Before each batch, the watcher checks which circuits still use the port.
+If a circuit in the same BD remains or has already been recreated, its MACs stay because `fdb_map` cannot distinguish VLANs on that port within the BD.
+The watcher also keeps entries learned or refreshed since that check began.
 
 ## Configuration examples
 

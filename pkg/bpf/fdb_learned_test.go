@@ -306,7 +306,7 @@ func TestDeleteLearnedFdbOnPortsRemovesOnlyLearnedLocalEntries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	removed, err := m.DeleteLearnedFdbOnPorts(found, lost, keep)
+	removed, err := m.DeleteLearnedFdbOnPorts(found, lost, keep, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestFindLearnedFdbOnPortsScansWithoutTheLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	keptNow = true
-	removed, err := m.DeleteLearnedFdbOnPorts(found, lost, keep)
+	removed, err := m.DeleteLearnedFdbOnPorts(found, lost, keep, 0)
 	if err != nil || len(removed) != 1 || removed[0] != *buildFdbKey(100, mac(1)) {
 		t.Fatalf("removed %v, %v; want only the entry still on the lost port", removed, err)
 	}
@@ -430,5 +430,22 @@ func TestFindLearnedFdbOnPortsScansAgainWhenDeletesAbortIt(t *testing.T) {
 	}
 	if len(seen) != 3 {
 		t.Fatalf("found %v; want the three entries", found)
+	}
+}
+
+// A circuit recreated after the scan can learn the same MAC on the same port.
+func TestDeleteLearnedFdbOnPortsRechecksLastSeen(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	key := buildFdbKey(100, net.HardwareAddr{2, 0, 0, 0, 0, 1})
+	lost := func(oif uint32) bool { return oif == 5 }
+	keep := func(FdbKey, uint32) bool { return false }
+	for _, seen := range []uint64{10, 11, 9} {
+		if err := m.objs.FdbMap.Put(key, &FdbEntry{Oif: 5, BdId: 100, LastSeen: seen}); err != nil {
+			t.Fatal(err)
+		}
+		removed, err := m.DeleteLearnedFdbOnPorts([]FdbKey{*key}, lost, keep, 10)
+		if err != nil || (len(removed) == 1) != (seen < 10) {
+			t.Fatalf("last seen %d, cutoff 10: removed %v, err %v", seen, removed, err)
+		}
 	}
 }

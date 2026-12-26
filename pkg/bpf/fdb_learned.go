@@ -180,8 +180,10 @@ func (m *MapOperations) findLearnedFdbOnPorts(lost func(oif uint32) bool, keep f
 // DeleteLearnedFdbOnPorts removes those of the keys FindLearnedFdbOnPorts
 // found that are still unowned dynamic local entries on a port lost selects
 // and that keep does not keep, and returns the keys it removed, also when it
-// stops on an error. Remote, static and owned entries stay.
-func (m *MapOperations) DeleteLearnedFdbOnPorts(found []FdbKey, lost func(oif uint32) bool, keep func(k FdbKey, oif uint32) bool) ([]FdbKey, error) {
+// stops on an error. Remote, static and owned entries stay. A nonzero
+// beforeNs also protects entries learned or refreshed since that point on
+// CLOCK_MONOTONIC, for a circuit recreated while the scan was running.
+func (m *MapOperations) DeleteLearnedFdbOnPorts(found []FdbKey, lost func(oif uint32) bool, keep func(k FdbKey, oif uint32) bool, beforeNs uint64) ([]FdbKey, error) {
 	m.controlLifecycle.Lock()
 	defer m.controlLifecycle.Unlock()
 	var removed []FdbKey
@@ -202,7 +204,7 @@ func (m *MapOperations) DeleteLearnedFdbOnPorts(found []FdbKey, lost func(oif ui
 			}
 			return removed, err
 		}
-		if !onLostPort(&current, lost) || keep(*k, current.Oif) {
+		if !onLostPort(&current, lost) || keep(*k, current.Oif) || (beforeNs != 0 && current.LastSeen >= beforeNs) {
 			continue
 		}
 		existed, err := deleteMapKeyExisted(m.objs.FdbMap, k)

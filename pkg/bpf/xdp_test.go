@@ -978,7 +978,7 @@ func TestFdbLearnCapCountFollowsControlPlaneRemovals(t *testing.T) {
 			lost, keep := func(oif uint32) bool { return oif == 5 }, func(FdbKey, uint32) bool { return false }
 			found, err := m.FindLearnedFdbOnPorts(lost, keep)
 			if err == nil {
-				_, err = m.DeleteLearnedFdbOnPorts(found, lost, keep)
+				_, err = m.DeleteLearnedFdbOnPorts(found, lost, keep, 0)
 			}
 			return err
 		}},
