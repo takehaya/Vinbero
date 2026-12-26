@@ -19,16 +19,12 @@ Together they are one operator-defined SRv6 endpoint behavior, end to end:
 
 ## What it does
 
-It counts the packets its SID received and hands them to vinbero's End.DT4
-to be decapsulated and forwarded. A behavior that owns a slot would
-normally do its own work at this point -- that is the reason to own one --
-but the example is about the wiring, and the wiring is the part that is
-hard to get right.
+The plugin counts each packet addressed to its SID.
+With `next_csid_format` set, the control-plane half requests NEXT and writes the format to `plugin_raw[0]` (1 for F3216, 2 for F4816, 3 for F3232).
+When the argument is nonzero, the plugin consumes the node and function and returns `XDP_PASS` for Linux to forward the shifted packet.
+The next destination needs a kernel route, even if it is local.
 
-Handing off rather than forwarding directly is not a shortcut. A plugin
-cannot call `bpf_redirect`: every packet-level redirect goes through the
-epilogue or a vinbero PROG_ARRAY, so tail-calling into a validated slot is
-how a plugin finishes a packet's journey.
+With a zero argument or no format, the plugin hands the packet to End.DT4 for decapsulation.
 The control-plane half must request `decap_vrf` when allocating the local SID, using a VRF in its granted scope.
 The host records the VRF in a grant referenced by the SID's aux, and End.DT4 reads that grant from the shared tail-call context.
 Without the grant, End.DT4 drops the packet instead of falling back to the ingress interface's table.

@@ -42,6 +42,7 @@ H.Encaps.L2 送信側（customer port）
        リモートエントリ（is_remote=1）は上書きしない
     ③ dst MACチェック
        ├─ broadcast/multicast → tc mode は BUM meta + XDP_PASS → TC clone flood、xdp mode は devmap flood
+       ├─ IRB gateway MAC → L3 VRF でルーティング
        ├─ fdb_map hit, local → tc mode は XDP_PASS（bridge 転送）、xdp mode は oif へ redirect
        ├─ fdb_map hit, remote → bd_peer_map → SRv6 encap → redirect
        └─ fdb_map miss → tc mode は BUM meta + XDP_PASS → TC clone flood、xdp mode は devmap flood
@@ -104,17 +105,50 @@ XDP のローカル学習はリモートエントリを上書きしません。E
 | `sid_function_map` | IPv6 prefix（LPM） | action, flavor, aux_index | SID → Endpoint function |
 | `sid_aux_map` | aux_index | vrf_ifindex, bd_id, bridge_ifindex | SID の behavior ごとのパラメータ |
 | `headend_l2_map` | (ifindex, vlan_id) | segments, src_addr, bd_id | Port+VLAN → L2 encap設定 |
-| `fdb_map` | (bd_id, MAC) | oif, is_remote, peer_index, bd_id | BD内のMAC → 出力先判定 |
+| `fdb_map` | (bd_id, MAC) | oif, is_remote, peer_index (local では回線の VLAN), bd_id | BD内のMAC → 出力先判定 |
 | `bd_peer_map` | (bd_id, index) | headend_entry | BD内のリモートPE。index 0〜31 が flood slot、32〜63 が Ethernet Segment の peer、64〜127 が RT2 などの unicast だけの peer |
 | `bd_peer_reverse_map` | (bd_id, src_addr) | peer_index | outer src → peer_indexの逆引き |
 
 `bd_peer_map` の index の範囲と、1 BD に入る node 数（リモート PE 32 台、計 33 node）は [bum_mode.md](bum_mode.md#flood-slot-と-bd-の-node-数) を参照してください。MAC 学習は、学習先の peer が flood slot でも unicast の範囲でも同じように FDB エントリを書き換えます。書き換えないのは、制御プレーンが Ethernet Segment の peer を指したエントリだけです。
 
+## IRB の転送
+
+[RT5 と IRB の例](srv6_bgp.md#rt5-と-irb-で-subnet-間をルーティングする) で、`10.1.0.10` は `10.2.0.20` 宛の packet を BD 100 の gateway MAC に送ります。
+XDP は L2 headend 回線から BD を特定し、宛先 MAC がその BD の gateway に一致すると、FDB を引く前に `blue` でルーティングします。
+
+両方式とも、XDP は headend 経路かリモートの BD peer を選んでから TTL または Hop Limit を確認します。
+値が 1 以下なら `HOP_LIMIT_DROP` で破棄し、それ以外は 1 減らします。
+
+### 対称 IRB
+
+PE 1 は宛先が自分の SID でも SID として処理せず、`blue` の headend 経路を引きます。
+`10.2.0.20/32` (RT2) があればその経路を、なければ `10.2.0.0/24` (RT5) を使い、PE 2 の End.DT4 に向けて encap します。
+PE 2 が decap して自分の `blue` の FIB を引くので、PE 1 に BD 200 の FDB は不要です。
+
+headend 経路がないときや[ローカル経路が優先されるとき](vrf.md#connected-prefix-と自分のアドレス)は、XDP は packet をそのまま kernel に渡します。
+選んだ経路の slot に program がなければ `PKT_PARSE_DROP` で破棄します。
+
+### 非対称 IRB
+
+PE 1 でルーティングし、PE 2 で bridge するには、PE 1 の入口の BD 100 に `irb-attach` で `--mode asymmetric` を指定します。
+PE 1 にも出口の BD 200 を作り、`irb-attach` で `blue` に接続して `10.2.0.0/24` 内の gateway を設定します。
+RT `65000:200` で BD 200 の RT2 を取り込みます。
+
+PE 1 は `blue` の kernel FIB から出口の SVI と宛先 MAC を求めます。
+取り込んだ MAC+IP を SVI の neighbour table に登録するには、BD 200 にも `--mode asymmetric` を指定するか、対称 IRB のまま `--arp-nd-suppression` を指定します。
+
+BD 200 の FDB がリモートの PE を指し、BD peer があれば、XDP は送信元と宛先の MAC を書き換えて L2 で encap します。
+neighbour が未解決のときや、FDB に宛先がない、宛先がローカル、BD peer がないときは frame をそのまま kernel に渡します。
+[`blue` の table を閉じる unreachable default](vrf.md#kernel-device-facet) に一致すると、XDP は L3 headend 経路を引き、RT5 を使えます。
+開いた table で経路がなければ kernel に渡します。
+
+IRB gateway を持つ BD の [BUM 転送](bum_mode.md) には tc を使います。
+
 ## リソース管理
 
 VRF device も Bridge も `VrfService` API で、一級 VRF オブジェクトの facet として管理します ([vrf.md](vrf.md) 参照)。Vinbero が netlink でリソースを作成し、JSON状態ファイルで永続化します。再起動時にはReconcileで状態を復元し、boot 時に VRF オブジェクトへ facet として seed されます。
 
-VrfBridgeAttach を呼ぶと、FDBWatcherへの登録も同時に行われます。登録の時点で bridge が既に持つ FDB も `fdb_map` に入ります。daemon の起動時は、state の bridge と bridge facet をすべて登録してから FDBWatcher を起動するので、再起動の前に bridge が学習していた MAC も `fdb_map` に戻ります。FDBWatcher は neighbour の event を購読してから、既存の FDB を別の request で読みます。購読が終わったとき (受信 buffer の溢れなど) は、encap の next hop の keeper と同じ待ち方と log で購読し直し ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))、既存の FDB を読み直します。その間に学習や移動した MAC は読み直しで `fdb_map` に入ります。その間に bridge が消した MAC は、ageing の pass が消すまで `fdb_map` に残ります。既存の FDB の読み込みが失敗したとき (kernel が dump を中断したときを含みます) は、購読し直しと同じ待ち方で読み直し、warning (`netlink listing incomplete; retrying`) を error が変わったときだけ出します。
+VrfBridgeAttach を呼ぶと、FDBWatcherへの登録も同時に行われます。登録の時点で bridge が既に持つ FDB も `fdb_map` に入ります。daemon の起動時は、state の bridge と bridge facet をすべて登録してから FDBWatcher を起動するので、再起動の前に bridge が学習していた MAC も `fdb_map` に戻ります。FDBWatcher は neighbour の event を購読してから、既存の FDB を別の request で読みます。FDBWatcher は 1 MiB の受信 buffer を要求します。`SO_RCVBUFFORCE` で `net.core.rmem_max` を超える権限がない場合は、kernel の上限に従います。購読が終わったとき (受信 buffer の溢れなど) は、encap の next hop の keeper と同じ待ち方と log で購読し直し ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))、既存の FDB を読み直します。その間に学習や移動した MAC は読み直しで `fdb_map` に入ります。その間に bridge が消した MAC は、ageing の pass が消すまで `fdb_map` に残ります。bridge の FDB を replay すると `fdb_map` の entry の時刻も更新するため、その後 30 秒以内に bridge が期限切れ (`NUD_STALE`) を通知しても、XDP がその MAC からの frame を受け取ったかどうかにかかわらず、entry と RT2 は残ります。既存の FDB の読み込みが失敗したとき (kernel が dump を中断したときを含みます) は、購読し直しと同じ待ち方で読み直し、warning (`netlink listing incomplete; retrying`) を error が変わったときだけ出します。
 
 `HeadendL2Create` で作った回線 (`headend_l2_map` と ESI) は state ファイルにも保存し、再起動時に戻します。保存した回線は、保存時と同じ ifindex、名前、MAC を持つ interface にだけ戻します。どれかが変わっていれば、その記録と entry を削除し、`pin_maps` が有効でも回線を作り直す必要があります。`EsCreate` で作った Ethernet Segment (`esi_map`、operator が決めた DF と RT4 の RD を含む) も state ファイルに保存し、`pin_maps` の有無にかかわらず回線より前に戻します ([persistence.md](persistence.md#ethernet-segment))。手で作った BD peer の ESI は `pin_maps` でだけ残り、BGP の RT2 / RT3 / RT4 から作った peer と ES の member は経路の受信で戻ります。前回の BGP applier が書いた EVPN の FDB entry と peer は、BGP の有無にかかわらず XDP attach の前に消します。ただし BGP が有効で `settings.graceful_restart.enabled` のときは、同じ local ASN の現行形式の entry を restart の掃除まで残します。その前に、旧形式で flood 用 slot にある、同じ local ASN または所有者なしの ES peer と、それを指す FDB entry は削除します ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。BGP を有効にしていれば経路の受信で書き直します。どちらも詳細は [persistence.md](persistence.md#l2-headend-の回線) と [vrf.md](vrf.md#永続化と-boot) を参照してください。削除・detach 時はどちらも SID が参照していないかを確認し (bridge の detach では EVPN exporter 自身の SID を除く)、参照があればエラーを返します。さらに `VrfBridgeDetach` は、IRB facet が残る間、exporter 以外の End.DT2/DT2M が bridge の ifindex を参照している間、実行時に追加した port がまだ enslave されている間も拒否します。`VrfDelete` は ingress AC、`vrf-bgp` binding、attach 済み bridge、この VRF に付いたかこの L3 VRF を参照する IRB facet、その VRF の headend entry (headend の値が無い RPC / plugin の所有者記録も含む)、plugin の decap-VRF grant が残っている間も拒否します。
 

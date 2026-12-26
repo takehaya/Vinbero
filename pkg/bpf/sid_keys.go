@@ -144,6 +144,7 @@ func (idx *sidKeyIndex) atAddress(sid netip.Addr) (live, held, csid bool) {
 
 type indexedSID struct {
 	key        LpmKeyV6
+	aux        uint16
 	held, csid bool
 }
 
@@ -154,6 +155,8 @@ type indexedSID struct {
 // A /128 with arbitrary low bits can add up to 32 distinct count entries.
 type sidKeyIndex struct {
 	bart.Table[indexedSID]
+	// A plugin slot may share one aux index among several SIDs.
+	byAux        map[uint32]map[LpmKeyV6]struct{}
 	counts       [129]map[netip.Prefix]sidCounts
 	reservations sidReservations
 }
@@ -161,14 +164,38 @@ type sidKeyIndex struct {
 func (idx *sidKeyIndex) put(key *LpmKeyV6, entry SidFunctionEntry) {
 	p := sidKeyPrefix(key)
 	before := idx.count(p.Addr())
-	idx.Insert(p, indexedSID{key: *key, held: entry == heldSidEntry, csid: SidActionClaimsCSID(entry.Action)})
+	idx.dropAux(p)
+	if n := uint32(entry.AuxIndex); n != 0 {
+		if idx.byAux == nil {
+			idx.byAux = make(map[uint32]map[LpmKeyV6]struct{})
+		}
+		if idx.byAux[n] == nil {
+			idx.byAux[n] = make(map[LpmKeyV6]struct{})
+		}
+		idx.byAux[n][*key] = struct{}{}
+	}
+	idx.Insert(p, indexedSID{key: *key, aux: entry.AuxIndex, held: entry == heldSidEntry, csid: entry.claimsCSID()})
 	idx.updateCounts(p.Addr(), before)
 }
 
 func (idx *sidKeyIndex) remove(p netip.Prefix) {
 	before := idx.count(p.Addr())
+	idx.dropAux(p)
 	idx.Delete(p)
 	idx.updateCounts(p.Addr(), before)
+}
+
+// Use the old stored key, including any address bits beyond the prefix.
+func (idx *sidKeyIndex) dropAux(p netip.Prefix) {
+	old, ok := idx.Get(p)
+	if !ok || old.aux == 0 {
+		return
+	}
+	n := uint32(old.aux)
+	delete(idx.byAux[n], old.key)
+	if len(idx.byAux[n]) == 0 {
+		delete(idx.byAux, n)
+	}
 }
 
 // Three queries use the same distinct-address counts. Locator removal

@@ -1396,7 +1396,7 @@ func (m *Manager) changeBridgeMember(name, member string, add bool, ops BridgeOp
 			return VRF{}, err
 		}
 		if inConfig {
-			return VRF{}, fmt.Errorf("%w: %s is in vrfs.entries[].bridge.members of vrf %q and is enslaved to %s again on every start; remove it there and restart",
+			return VRF{}, fmt.Errorf("%w: %s is in vrfs.entries[].bridge.members of vrf %q and is enslaved to %s again on every start; remove it there, restart, and then remove it with `vinbero vrf bridge-member-remove`",
 				ErrConfigMember, member, name, v.Bridge.Name)
 		}
 	}

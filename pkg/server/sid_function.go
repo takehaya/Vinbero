@@ -175,6 +175,7 @@ func (s *SidFunctionServer) SidFunctionCreate(
 	}
 	s.warnSIDPorts(resp.Created)
 	s.warnIgnoredDXVrfName(resp.Created)
+	s.warnIgnoredGtp6dDiPolicy(resp.Created)
 	return connect.NewResponse(resp), nil
 }
 
@@ -268,6 +269,28 @@ func (s *SidFunctionServer) warnIgnoredDXVrfName(created []*v1.SidFunction) {
 	}
 	s.logger.Warn("End.DX4 / End.DX6 SIDs were created with vrf_name, which they ignore: "+
 		"they do not look the decapsulated packet up in a VRF; use End.DT4 / End.DT6 for that",
+		zap.Strings("sids", sids))
+}
+
+// warnIgnoredGtp6dDiPolicy names the created End.M.GTP6.D.Di SIDs that
+// were given segments or a src_addr. Drop-In has no bound SR Policy
+// (buildGtp6dAux stores neither), so a GTP-U/IPv6 packet without an SRH is
+// not encapsulated by them as End.M.GTP6.D's would be. Such SIDs are
+// accepted because they forward today; the warning says that the fields do
+// nothing.
+func (s *SidFunctionServer) warnIgnoredGtp6dDiPolicy(created []*v1.SidFunction) {
+	var sids []string
+	for _, f := range created {
+		if f.GetAction() == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI &&
+			(len(f.GetSegments()) > 0 || !srcAddrOmitted(f.GetSrcAddr())) {
+			sids = append(sids, sidFunctionErrorIdentifier(f))
+		}
+	}
+	if len(sids) == 0 {
+		return
+	}
+	s.logger.Warn("End.M.GTP6.D.Di SIDs were created with segments or src_addr, which they ignore: "+
+		"Drop-In has no bound SR Policy; use End.M.GTP6.D to encapsulate GTP-U/IPv6 packets without an SRH",
 		zap.Strings("sids", sids))
 }
 
@@ -477,7 +500,7 @@ func (s *SidFunctionServer) unbindSupersededCircuit(sidFunc *v1.SidFunction, ent
 
 func isReplaceLocatorAction(action v1.Srv6LocalAction) bool {
 	switch action {
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
+	case b6Replace, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_LBS_REPLACE,
@@ -513,7 +536,7 @@ func (s *SidFunctionServer) allocateUsidFunctionPrefix(
 ) (func(), error) {
 	noop := func() {}
 	name := sidFunc.GetLocatorRef().GetName()
-	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA ||
+	if action == b6Next || action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA ||
 		action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS {
 		if err := applyUsidLocatorShape(sidFunc, loc, name); err != nil {
 			return noop, err
@@ -719,7 +742,7 @@ func (s *SidFunctionServer) resolveLocatorRefFor(sidFunc *v1.SidFunction, id sid
 		sidFunc.TriggerPrefix = loc.Prefix.String()
 		return noop, nil
 
-	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
+	case b6Next, b6Replace, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_XLBS,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
@@ -990,14 +1013,44 @@ func parseIPv6Address(who, raw string) ([16]uint8, error) {
 }
 
 // parseSIDSegments parses the segment list of an End.B6 policy or an End.AS
-// cache, each segment checked by parseIPv6Address.
+// cache. The first segment is the outer destination and is checked by
+// parseIPv6Address. A later one travels only in the SRH, where it may be a
+// packed REPLACE-C-SID container whose bits read as any address, ::ffff:x:y
+// among them (bpf.IsSRv6Segment): only an IPv4 address, :: and a zone are
+// refused there.
 func parseSIDSegments(segs []string) ([bpf.MaxSegments][bpf.IPv6AddrLen]uint8, uint8, error) {
 	for i, seg := range segs {
-		if _, err := parseIPv6Address(fmt.Sprintf("segment %d", i), seg); err != nil {
+		if err := checkSIDSegment(i, seg); err != nil {
 			return [bpf.MaxSegments][bpf.IPv6AddrLen]uint8{}, 0, err
 		}
 	}
 	return bpf.ParseSegments(segs)
+}
+
+// formatSIDSegments writes the segments that parseSIDSegments read, so that
+// a SID's Get can be sent back to Create. A packed container that reads as
+// ::ffff:x:y stays in that form; bpf.FormatSegments (net.IP) would write
+// it as an IPv4 address, which a segment refuses.
+func formatSIDSegments(segs [bpf.MaxSegments][bpf.IPv6AddrLen]uint8, n uint8) []string {
+	count := min(int(n), bpf.MaxSegments)
+	out := make([]string, 0, count)
+	for i := range count {
+		out = append(out, netip.AddrFrom16(segs[i]).String())
+	}
+	return out
+}
+
+// checkSIDSegment checks segment i of parseSIDSegments.
+func checkSIDSegment(i int, seg string) error {
+	who := fmt.Sprintf("segment %d", i)
+	if i == 0 {
+		_, err := parseIPv6Address(who, seg)
+		return err
+	}
+	if a, err := netip.ParseAddr(seg); err != nil || !bpf.IsSRv6Segment(i, a) {
+		return fmt.Errorf("%s must be an IPv6 address or a packed C-SID container, got %q", who, seg)
+	}
+	return nil
 }
 
 // claimLocatorFunction protects a direct create until the map write.
@@ -1274,28 +1327,33 @@ func remapLbsSidFunction(sidFunc *v1.SidFunction) (*v1.SidFunction, string, erro
 
 func validateSidActionFields(sidFunc *v1.SidFunction) error {
 	action := v1.Srv6LocalAction(sidFunc.Action)
+	if isB6CSID(action) {
+		if err := validateB6CSIDFields(sidFunc); err != nil {
+			return err
+		}
+	}
 	if sidFunc.UsidBlockLen != nil {
 		switch action {
-		case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
+		case b6Next, b6Replace, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
 		default:
-			return fmt.Errorf("usid_block_len is only valid for END_UN / END_UA / END_UT / END_REPLACE / END_X_REPLACE / END_T_REPLACE")
+			return fmt.Errorf("usid_block_len is only valid for END_UN / END_UA / END_UT / END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE")
 		}
 	}
 	if sidFunc.CsidLen != nil {
 		switch action {
-		case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
+		case b6Next, b6Replace, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UN,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UT,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_X_REPLACE,
 			v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE:
 		default:
-			return fmt.Errorf("csid_len is only valid for END_UN / END_UA / END_UT / END_LBS / END_XLBS / END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_LBS_REPLACE / END_XLBS_REPLACE")
+			return fmt.Errorf("csid_len is only valid for END_UN / END_UA / END_UT / END_LBS / END_XLBS / END_REPLACE / END_X_REPLACE / END_T_REPLACE / END_LBS_REPLACE / END_XLBS_REPLACE / END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE")
 		}
 	}
 	switch sidFunc.Flavor {
@@ -1338,7 +1396,7 @@ func validateSidActionFields(sidFunc *v1.SidFunction) error {
 // anything at or past EndpointProgMax that is not a mapped alias. A plugin
 // slot is accepted before its plugin is registered, as it was.
 func validateSidAction(action v1.Srv6LocalAction) error {
-	if isPluginAction(action) || action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE ||
+	if isPluginAction(action) || isB6CSID(action) || action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_T_REPLACE ||
 		bpf.HasEndpointBuiltinProgram(uint32(action)) {
 		return nil
 	}
@@ -1374,7 +1432,7 @@ func resolveUsidGeometry(sidFunc *v1.SidFunction) (locator.CSIDFormat, error) {
 		}
 	}
 	return locator.CSIDFormat{}, fmt.Errorf(
-		"uSID geometry block_len=%d csid_len=%d is not supported (supported: F3216 32/16, F4816 48/16, F3232 32/32)",
+		"uSID geometry usid_block_len=%d csid_len=%d is not supported (supported: F3216 32/16, F4816 48/16, F3232 32/32)",
 		blockLen, csidLen,
 	)
 }
@@ -1387,7 +1445,7 @@ func validateUsidTriggerPrefix(action v1.Srv6LocalAction, triggerPrefix string, 
 	if !p.Addr().Is6() || p.Addr().Is4In6() {
 		return fmt.Errorf("trigger_prefix must be an IPv6 prefix, got %q", triggerPrefix)
 	}
-	isUA := action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA
+	isUA := action == b6Next || action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA
 	if err := checkUsidPrefixBits(isUA, p.Bits(), format); err != nil {
 		return err
 	}
@@ -1395,10 +1453,10 @@ func validateUsidTriggerPrefix(action v1.Srv6LocalAction, triggerPrefix string, 
 	blockBytes := int(format.BlockLenBytes())
 	csidBytes := int(format.CSIDLenBytes())
 	if bytesAllZero(p16[blockBytes : blockBytes+csidBytes]) {
-		return fmt.Errorf("uSID node CSID must be non-zero (0 is the container terminator)")
+		return fmt.Errorf("trigger_prefix: uSID node CSID must be non-zero (0 is the container terminator)")
 	}
 	if isUA && bytesAllZero(p16[blockBytes+csidBytes:blockBytes+2*csidBytes]) {
-		return fmt.Errorf("uA function CSID must be non-zero (0 is the container terminator)")
+		return fmt.Errorf("trigger_prefix: function CSID must be non-zero (0 is the container terminator)")
 	}
 	return nil
 }
@@ -1407,7 +1465,7 @@ func checkUsidPrefixBits(isUA bool, gotBits int, format locator.CSIDFormat) erro
 	if isUA {
 		wantBits := int(format.FunctionPrefixBits())
 		if gotBits != wantBits {
-			return fmt.Errorf("uA trigger_prefix must be /%d (block + node + function), got /%d", wantBits, gotBits)
+			return fmt.Errorf("trigger_prefix must be /%d (block + node + function), got /%d", wantBits, gotBits)
 		}
 		return nil
 	}
@@ -1543,7 +1601,7 @@ func validateReplaceTriggerPrefix(triggerPrefix string, blockLen, csidLen uint32
 			return nil
 		}
 	}
-	return fmt.Errorf("REPLACE-CSID C-SID must be non-zero (0 is the container terminator)")
+	return fmt.Errorf("trigger_prefix: REPLACE-CSID C-SID must be non-zero (0 is the container terminator)")
 }
 
 // resolveReplaceNexthop parses the nexthop for END_X_REPLACE and rejects one on
@@ -1683,7 +1741,9 @@ func (s *SidFunctionServer) buildActionAux(
 		return buildGtp6eAux(sidFunc)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS:
-		return s.buildB6Aux(sidFunc)
+		return s.buildB6Aux(sidFunc, action)
+	case b6Next, b6Replace:
+		return s.buildB6CSIDAux(sidFunc, entry)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AD,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AM:
@@ -1769,6 +1829,9 @@ func buildL2Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
 // encapsulated into B. Without segments the SID takes only GTP-U inside an
 // SRv6 packet, and src_addr is not used, as before.
 func buildGtp6dAux(action v1.Srv6LocalAction, sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
+	if action == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D && sidFunc.ArgsOffset > 11 {
+		return nil, fmt.Errorf("END_M_GTP6_D args_offset %d out of range (1..11)", sidFunc.ArgsOffset)
+	}
 	argsOffset, err := gtpArgsOffset(sidFunc, "END_M_GTP6_D / END_M_GTP6_D_DI", 5, false)
 	if err != nil {
 		return nil, err
@@ -1841,24 +1904,26 @@ var b6Shapes = map[v1.Srv6LocalAction]b6Shape{
 // validateB6Policy refuses an End.B6 policy its program would drop every
 // packet of (no segments, too many) or run in another mode than the one
 // asked for.
-func validateB6Policy(sidFunc *v1.SidFunction) error {
-	action := v1.Srv6LocalAction(sidFunc.Action)
-	shape := b6Shapes[action]
+func validateB6Policy(sidFunc *v1.SidFunction, requested v1.Srv6LocalAction) error {
+	shape := b6Shapes[sidFunc.Action]
 	if n := len(sidFunc.Segments); n < 1 || n > shape.maxSegments {
-		return fmt.Errorf("%s takes 1 to %d segments, got %d", action, shape.maxSegments, n)
+		return fmt.Errorf("%s takes 1 to %d segments, got %d", requested, shape.maxSegments, n)
 	}
 	if !slices.Contains(shape.modes, sidFunc.HeadendMode) {
-		return fmt.Errorf("%s runs headend_mode %v, got %s", action, shape.modes[1:], sidFunc.HeadendMode)
+		return fmt.Errorf("%s runs headend_mode %v, got %s", requested, shape.modes[1:], sidFunc.HeadendMode)
 	}
 	return nil
 }
 
-func (s *SidFunctionServer) buildB6Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
-	if err := validateB6Policy(sidFunc); err != nil {
+func (s *SidFunctionServer) buildB6Aux(sidFunc *v1.SidFunction, requested v1.Srv6LocalAction) (*bpf.SidAuxEntry, error) {
+	if err := validateB6Policy(sidFunc, requested); err != nil {
 		return nil, err
 	}
 	policyEntry, err := s.buildPolicyEntry(sidFunc)
 	if err != nil {
+		if isB6CSID(requested) {
+			return nil, fmt.Errorf("%s policy: %w", requested, err)
+		}
 		return nil, fmt.Errorf("policy: %w", err)
 	}
 	return bpf.NewSidAuxB6Policy(policyEntry), nil
@@ -2341,7 +2406,7 @@ func (s *SidFunctionServer) populateServiceProto(sf *v1.SidFunction, prefix stri
 			err = errors.New("the circuit is bound to another SID")
 		}
 		if err == nil {
-			sf.Segments = bpf.FormatSegments(ing.Encap.Segments, ing.Encap.NumSegments)
+			sf.Segments = formatSIDSegments(ing.Encap.Segments, ing.Encap.NumSegments)
 			sf.SrcAddr = bpf.FormatIPv6(ing.Encap.SrcAddr)
 		} else {
 			s.logger.Warn("END_AS SID has no return-circuit binding (its static CACHE is unreadable)",
@@ -2404,7 +2469,7 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 		argsOffset, srcAddr, segments, numSegments := bpf.SidAuxGtp6dData(aux)
 		sf.ArgsOffset = uint32(argsOffset)
 		if numSegments > 0 {
-			sf.Segments = bpf.FormatSegments(segments, numSegments)
+			sf.Segments = formatSIDSegments(segments, numSegments)
 			sf.SrcAddr = bpf.FormatIPv6(srcAddr)
 		}
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_E:
@@ -2414,8 +2479,9 @@ func (s *SidFunctionServer) populateSidProtoFromAux(sf *v1.SidFunction, prefix s
 		sf.DstAddr = bpf.FormatIPv6(dstAddr)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS:
+		reportB6CSID(sf, aux)
 		policy := bpf.SidAuxB6PolicyData(aux)
-		sf.Segments = bpf.FormatSegments(policy.Segments, policy.NumSegments)
+		sf.Segments = formatSIDSegments(policy.Segments, policy.NumSegments)
 		sf.HeadendMode = v1.Srv6HeadendBehavior(policy.Mode)
 		sf.SrcAddr = bpf.FormatIPv6(policy.SrcAddr)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,

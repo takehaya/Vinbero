@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- Linux kernel 6.6 or later (Vinbero uses XDP, and TCX to attach its TC program). A kernel without the fix "bpf: Handle in-place update for full LPM trie correctly" (6.6 before 6.6.66, 6.7 to 6.11, 6.12 before 6.12.5) refuses to change an entry of a full LPM trie. When `sid_function_map`, a headend map or a MUP uplink map is full there, Vinbero changes an entry by deleting it and writing it again, so for that moment packets to its prefix match a covering entry or none
+- Linux kernel 6.6 or later (Vinbero uses XDP, and TCX to attach its TC program). A kernel without the fix "bpf: Handle in-place update for full LPM trie correctly" (6.6 before 6.6.66, 6.7 to 6.11, 6.12 before 6.12.5) refuses to change an entry of a full LPM trie. When `sid_function_map`, a headend map or a MUP uplink map is full there, Vinbero changes an entry by deleting it and writing it again, so for that moment packets to its prefix match a covering entry or none. The flag that marks a headend entry as covering a local prefix is not written that way: the local prefix waits instead ([vrf.md](vrf.md#connected-prefixes-and-own-addresses))
 - Go 1.25.5 or later (`make install-dev-pkg` installs the pinned toolchain with `mise`; install `mise` first)
 - Docker (only when regenerating the committed BPF objects with `make bpf-gen` after editing `src/`)
 - Root privileges (needed for eBPF operations)
@@ -66,7 +66,7 @@ Main commands:
 
 | Command | Purpose |
 |---|---|
-| `sid` (`sid-function`) | Manage SRv6 endpoint functions (End / End.DT4 / End.DT2 / ...) |
+| `sid` (`sid-function`) | Manage SRv6 endpoint functions (End / End.DT4 / End.DT2 / [END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE](usid.md) / ...) |
 | `hv4` / `hv6` (`headend-v4/-v6`) | Manage headends (encap) triggered by IPv4/IPv6 |
 | `hl2` (`headend-l2`) | Manage the headend for L2 frames (H.Encaps.L2) |
 | `peer` (`bd-peer`) | Manage the remote PEs of a Bridge Domain (BUM flood targets) |

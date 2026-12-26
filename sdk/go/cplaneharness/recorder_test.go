@@ -58,3 +58,46 @@ func TestRecorderChecksTheAdvertisedBehaviorAgainstTheClaims(t *testing.T) {
 		})
 	}
 }
+
+func TestRecorderNextLocalSIDBehavior(t *testing.T) {
+	caps, err := wasm.ParseCapabilities([]string{"advertise"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope, err := cplane.ParseScope(cplane.ScopeSpec{Locators: []string{"usid"}, VRFs: []string{"vpn-a"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &recorder{caps: caps, scope: scope, behaviors: []uint16{0x8001, 0x002b}}
+	declare := func(flavor v1.PluginCSIDFlavor) string {
+		r.recordLocalSIDCommit([]*v1.PluginLocalSid{{Name: "svc", Locator: "usid", Slot: 33, CsidFlavor: flavor}})
+		return r.sidByName["svc"]
+	}
+	advertise := func(sid string, behavior uint32) error {
+		t.Helper()
+		gen, err := r.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.ApplyAbort(gen)
+		data, err := proto.Marshal(&v1.PluginApplyChunk{AdvertisedRoutes: []*v1.PluginAdvertisedRoute{{
+			Family: "vpnv4", Vrf: "vpn-a", Prefix: "10.7.0.0/24", Srv6Sid: sid, EndpointBehavior: behavior, NextHop: "2001:db8::1",
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.ApplyPut(gen, data)
+	}
+	sid := declare(cplane.CSIDFlavorNext)
+	if err := advertise(sid, 0x8001); err != nil {
+		t.Fatal(err)
+	}
+	for _, code := range []uint32{0, 0x13, 0x2b} {
+		if err := advertise(sid, code); err == nil {
+			t.Errorf("accepted behavior %#x for NEXT SID", code)
+		}
+	}
+	if err := advertise(declare(0), 0x13); err != nil {
+		t.Fatal(err)
+	}
+}

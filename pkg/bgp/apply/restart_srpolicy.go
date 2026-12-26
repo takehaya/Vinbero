@@ -216,25 +216,28 @@ func (t *srPolicyTable) removeEarlierRun() {
 	t.notifyWriteFailed(!read || failed > 0)
 }
 
-// retryEarlierRun runs removeEarlierEntries again from the tracked pass while
-// the maps could not be read for it. It reports 1 while they still cannot,
+// retryEarlierRun repeats the scan after a failed read or the removal of
+// the last stale ECMP group. It reports 1 while the maps cannot be read,
 // and otherwise the removals that failed: the sweep that retries them
 // (through retainedMapIDs) has already run in this pass, so the pass must
 // count them to be asked for again.
 func (t *srPolicyTable) retryEarlierRun() int {
 	t.mu.Lock()
-	pending := t.earlierPending
-	t.mu.Unlock()
-	if !pending {
+	if !t.earlierPending {
+		t.mu.Unlock()
 		return 0
 	}
-	read, failed := t.removeEarlierEntries()
-	if !read {
-		return 1
-	}
-	t.mu.Lock()
+	// Take this request before reading the references. Another pass may
+	// delete the last stale group during the scan and request a new one.
 	t.earlierPending = false
 	t.mu.Unlock()
+	read, failed := t.removeEarlierEntries()
+	if !read {
+		t.mu.Lock()
+		t.earlierPending = true
+		t.mu.Unlock()
+		return 1
+	}
 	return failed
 }
 
