@@ -280,8 +280,8 @@ func (t *groupTxn) full() (v4, v6 []HeadendDesired) {
 }
 
 // forgetLeft makes the outputs the declaration removes no longer ones an
-// earlier run left: declared again, they are this run's. It runs once the
-// apply began to change the maps, whether or not each removal went through.
+// earlier run left: declared again, they are this run's. After a partial
+// apply only confirmed removals lose that protection (dropGone).
 func (t *groupTxn) forgetLeft() {
 	for key := range t.next {
 		old := t.store.groups[key]
@@ -360,6 +360,7 @@ func (t *groupTxn) removing() map[AddressFamily][]headend.ID {
 func (s *groupStore) dropGone(gone map[headendOutput]bool) {
 	keys := make(map[string]bool)
 	for o := range gone {
+		delete(s.left, o)
 		if key, ok := s.byOutput[o]; ok {
 			keys[key] = true
 		}
