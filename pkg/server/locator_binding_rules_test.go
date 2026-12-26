@@ -72,7 +72,6 @@ func TestSidRules_LocatorRefAutoSkipsADirectSIDAtTheAddress(t *testing.T) {
 		t.Fatalf("create from locator_ref: %v", err)
 	}
 	t.Cleanup(func() { _ = s.deleteOneSidFunction(ref.TriggerPrefix) })
-	t.Logf("direct=%s ref=%s", direct.TriggerPrefix, ref.TriggerPrefix)
 	if ref.TriggerPrefix == direct.TriggerPrefix {
 		t.Fatalf("the locator_ref SID was given %s, the address of the direct SID", direct.TriggerPrefix)
 	}
@@ -120,4 +119,72 @@ func TestSidRules_RestartKeepsAUAInItsCSIDLocatorUnderNesting(t *testing.T) {
 	if err := s.createOneSidFunction(uaSidFunction(prefix)); err != nil {
 		t.Fatalf("re-create the uA after the restart: %v", err)
 	}
+}
+
+// The last entry at an address releases the function, whichever entry that
+// is and whichever prefix the binding was minted for.
+func TestSidRules_SharedAddressReleasesWithItsLastEntry(t *testing.T) {
+	const (
+		uA   = "fd00:aaaa:b002:c001::/64"
+		bare = "fd00:aaaa:b002:c001::/128"
+	)
+	beside := func(t *testing.T, s *SidFunctionServer) {
+		t.Helper()
+		if err := s.createOneSidFunction(&v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, TriggerPrefix: bare}); err != nil {
+			t.Fatalf("create the /128 beside the uA: %v", err)
+		}
+	}
+	free := func(t *testing.T, s *SidFunctionServer) {
+		t.Helper()
+		fn := uint32(0xc001)
+		sid, _, err := s.locatorMgr.AllocateSID("loc1", &fn)
+		if err != nil {
+			t.Fatalf("the last entry at the address did not release the function: %v", err)
+		}
+		s.locatorMgr.ReleaseSID(sid)
+	}
+	held := func(t *testing.T, s *SidFunctionServer) {
+		t.Helper()
+		fn := uint32(0xc001)
+		if _, _, err := s.locatorMgr.AllocateSID("loc1", &fn); err == nil {
+			t.Fatalf("the function was released while %s is still installed", bare)
+		}
+	}
+
+	t.Run("the uA holds the binding", func(t *testing.T) {
+		s := NewSidFunctionServer(sidRuleMapOps(t), nil, usidLocator(t, "loc1", "fd00:aaaa:b002::/48"), zap.NewNop())
+		if err := s.createOneSidFunction(uaSidFunction(uA)); err != nil {
+			t.Fatalf("create the uA: %v", err)
+		}
+		beside(t, s)
+		if err := s.deleteOneSidFunction(uA); err != nil {
+			t.Fatalf("delete the uA: %v", err)
+		}
+		held(t, s)
+		if err := s.deleteOneSidFunction(bare); err != nil {
+			t.Fatalf("delete the /128: %v", err)
+		}
+		free(t, s)
+	})
+
+	t.Run("a restart moves the binding to the /128", func(t *testing.T) {
+		ops := sidRuleMapOps(t)
+		s := NewSidFunctionServer(ops, nil, usidLocator(t, "loc1", "fd00:aaaa:b002::/48"), zap.NewNop())
+		if err := s.createOneSidFunction(uaSidFunction(uA)); err != nil {
+			t.Fatalf("create the uA: %v", err)
+		}
+		beside(t, s)
+		// The next run marks the /128 first (longest prefix first).
+		mgr := usidLocator(t, "loc1", "fd00:aaaa:b002::/48")
+		export.MarkInstalledSIDs(ops, mgr, zap.NewNop())
+		s = NewSidFunctionServer(ops, nil, mgr, zap.NewNop())
+		if err := s.deleteOneSidFunction(bare); err != nil {
+			t.Fatalf("delete the /128: %v", err)
+		}
+		held(t, s)
+		if err := s.deleteOneSidFunction(uA); err != nil {
+			t.Fatalf("delete the uA: %v", err)
+		}
+		free(t, s)
+	})
 }

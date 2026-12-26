@@ -581,6 +581,32 @@ func (m *Manager) ReleaseBinding(sid netip.Addr, b Binding) bool {
 	return true
 }
 
+// RetargetBinding records prefixBits as the trigger prefix of the binding at
+// sid while b is still the binding there: the entry the binding was minted
+// for is gone, and another entry at the same address still uses its
+// function.
+func (m *Manager) RetargetBinding(sid netip.Addr, b Binding, prefixBits int) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.bindings.Lookup(sid)
+	if !ok || cur != b {
+		return false
+	}
+	if _, ok := m.entries[cur.LocatorName]; !ok {
+		return false
+	}
+	next := cur
+	next.Prefix = bindingPrefix(sid, prefixBits)
+	if _, ok := m.bindings.Forget(sid); !ok {
+		return false
+	}
+	if err := m.bindings.Record(sid, next); err != nil {
+		_ = m.bindings.Record(sid, cur)
+		return false
+	}
+	return true
+}
+
 func (m *Manager) releaseSIDLocked(sid netip.Addr) {
 	b, ok := m.bindings.Forget(sid)
 	if !ok {

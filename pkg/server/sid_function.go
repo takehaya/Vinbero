@@ -1104,22 +1104,38 @@ func (s *SidFunctionServer) deleteSidFunctions(prefixes []string) *v1.SidFunctio
 	return resp
 }
 
-// entryRemainsAt reports whether an installed SID entry (another prefix
-// length) is still at addr after a delete, so the function it uses must not
-// go back to the pool. An unreadable map counts as yes.
-func (s *SidFunctionServer) entryRemainsAt(addr netip.Addr) bool {
+// sidPrefixesAt returns the prefixes of the installed SID entries at addr,
+// most specific first. known is false when the map cannot be read, which
+// counts as entries there: a failed delete must keep the function.
+func (s *SidFunctionServer) sidPrefixesAt(addr netip.Addr) (prefixes []netip.Prefix, known bool) {
 	entries, err := s.mapOps.ListSidFunctions()
 	if err != nil {
-		return true
+		return nil, false
 	}
 	for prefix := range entries {
 		if p, err := netip.ParsePrefix(prefix); err == nil && p.Masked().Addr() == addr {
-			return true
+			prefixes = append(prefixes, p.Masked())
 		}
 	}
-	return false
+	slices.SortFunc(prefixes, func(a, b netip.Prefix) int { return cmp.Compare(b.Bits(), a.Bits()) })
+	return prefixes, true
 }
 
+// releaseFunctionAt gives the function behind the binding of addr back to its
+// locator, or, while another entry remains at the address, moves the binding
+// to that entry's prefix so its own delete releases it. A map that cannot be
+// read keeps the function for the next delete.
+func (s *SidFunctionServer) releaseFunctionAt(addr netip.Addr, bound locator.Binding) {
+	rest, known := s.sidPrefixesAt(addr)
+	if !known {
+		return
+	}
+	if len(rest) == 0 {
+		s.locatorMgr.ReleaseBinding(addr, bound)
+		return
+	}
+	s.locatorMgr.RetargetBinding(addr, bound, rest[0].Bits())
+}
 
 // removeOneSidFunction removes one SID and unbinds its proxy return
 // circuit. The circuit is captured before the delete (the aux that holds
@@ -1137,13 +1153,12 @@ func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
 		s.afterCircuitRead(prefix)
 	}
 	// Take the binding this SID holds before the entry is gone, and only
-	// when it was minted for this very prefix: a /64 uA and a /128 service
-	// SID can share an address, and deleting one must leave the other's
-	// function alone. The binding is released only while it is still the
-	// one recorded, so an allocation that took the address in between (the
-	// BGP exporter can hold one whose entry it has not written yet) keeps
-	// its own, and a delete that removed nothing -- a repeated delete, a
-	// mistyped prefix -- releases nothing.
+	// when it was minted for this very prefix: a delete of another prefix
+	// at the same address must not touch it. The binding is given back only
+	// while it is still the one recorded, so an allocation that took the
+	// address in between (the BGP exporter can hold one whose entry it has
+	// not written yet) keeps its own, and a delete that removed nothing -- a
+	// repeated delete, a mistyped prefix -- releases nothing.
 	var bound locator.Binding
 	boundFound := false
 	if s.locatorMgr != nil {
@@ -1159,11 +1174,12 @@ func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
 	if err != nil && !removed {
 		return false, err
 	}
-	// An entry another SID at the same address still depends on keeps the
+	// A /64 uA and a /128 service SID can share an address: while one of
+	// them remains, the binding moves to it and its own delete releases the
 	// function.
 	if removed && boundFound {
-		if p, perr := netip.ParsePrefix(prefix); perr == nil && !s.entryRemainsAt(p.Masked().Addr()) {
-			s.locatorMgr.ReleaseBinding(p.Masked().Addr(), bound)
+		if p, perr := netip.ParsePrefix(prefix); perr == nil {
+			s.releaseFunctionAt(p.Masked().Addr(), bound)
 		}
 	}
 	// End.B6 policy is cleaned up automatically with the aux entry.
