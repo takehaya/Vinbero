@@ -132,7 +132,7 @@ func TestPrepareBootBGPPeers_FailClosedBeforeStartListening(t *testing.T) {
 			sess := &recordingBootSession{}
 			plan, err := prepareBootBGPPeers(tc.cfg, false, nil, nil, tc.prober, zap.NewNop())
 			if err == nil {
-				_ = applyBootBGPPeersThenListen(context.Background(), sess, plan, nil, nil)
+				_ = applyBootBGPPeersThenListen(context.Background(), sess, plan, nil, nil, zap.NewNop())
 				t.Fatalf("expected fail-closed boot error for %s, got nil", tc.name)
 			}
 			// Because prepareBootBGPPeers failed, StartListening was never reached.
@@ -196,7 +196,7 @@ func TestPrepareAndApplyBootBGPPeers_RestoresRuntimePeersBeforeListen(t *testing
 
 	sess := &recordingBootSession{}
 	peerSrv := server.NewBgpPeerServer(nil, resMgr, zap.NewNop())
-	if err := applyBootBGPPeersThenListen(context.Background(), sess, plan, peerSrv, nil); err != nil {
+	if err := applyBootBGPPeersThenListen(context.Background(), sess, plan, peerSrv, nil, zap.NewNop()); err != nil {
 		t.Fatalf("applyBootBGPPeersThenListen: %v", err)
 	}
 	want := []string{"keychain:kc-rt", "peer:192.0.2.2", "peer:192.0.2.10", "listen"}
@@ -362,7 +362,7 @@ func TestPrepareAndApplyBootBGPPeers_PeerGroupsUnnumberedAndDynamicOrder(t *test
 
 	sess := &recordingBootSession{}
 	peerSrv := server.NewBgpPeerServer(nil, resMgr, zap.NewNop())
-	if err := applyBootBGPPeersThenListen(context.Background(), sess, plan, peerSrv, nil); err != nil {
+	if err := applyBootBGPPeersThenListen(context.Background(), sess, plan, peerSrv, nil, zap.NewNop()); err != nil {
 		t.Fatalf("applyBootBGPPeersThenListen: %v", err)
 	}
 

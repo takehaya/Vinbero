@@ -1270,7 +1270,7 @@ func startBGPRuntime(
 			if rerr := srv.RestoreBGPRuntimeState(ctx); rerr != nil {
 				lg.Warn("restoring persisted operator BGP routes / MUP routes / SR policies", zap.Error(rerr))
 			}
-			if err := applyBootBGPPeersThenListen(ctx, bc.session, peerPlan, srv.BgpPeerServer(), buildBootGR(cfg, restarted)); err != nil {
+			if err := applyBootBGPPeersThenListen(ctx, bc.session, peerPlan, srv.BgpPeerServer(), buildBootGR(cfg, restarted), lg); err != nil {
 				return err
 			}
 			seedBootBGPPolicyServer(srv.BgpPolicyServer(), policyPlan)

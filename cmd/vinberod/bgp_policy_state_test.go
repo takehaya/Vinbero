@@ -219,7 +219,7 @@ func TestBootBGPPolicies_MergePruneAndStartupOrderBeforeListen(t *testing.T) {
 		t.Fatalf("applyBootBGPPolicies: %v", err)
 	}
 	peerSrv := server.NewBgpPeerServer(nil, resMgr, zap.NewNop())
-	if err := applyBootBGPPeersThenListen(ctx, sess, peerPlan, peerSrv, nil); err != nil {
+	if err := applyBootBGPPeersThenListen(ctx, sess, peerPlan, peerSrv, nil, zap.NewNop()); err != nil {
 		t.Fatalf("applyBootBGPPeersThenListen: %v", err)
 	}
 	policySrv := server.NewBgpPolicyServer(gobgp.NewSession(zap.NewNop()), resMgr, zap.NewNop())

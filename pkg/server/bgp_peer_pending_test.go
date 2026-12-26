@@ -16,7 +16,7 @@ import (
 
 // A saved peer, peer group and dynamic neighbor range the start left out
 // pending are listed with their reason, kept by every save, refused for a
-// change GoBGP cannot make, and deleted without GoBGP. Putting the pending
+// change GoBGP cannot make, and deleted. Putting the pending
 // group installs it.
 func TestBgpPeerServer_PendingBootRecords(t *testing.T) {
 	ctx := context.Background()

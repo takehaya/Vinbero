@@ -536,6 +536,7 @@ func applyBootBGPPeersThenListen(
 	plan *bootBGPPeerPlan,
 	peerSrv *server.BgpPeerServer,
 	gr *bgp.GracefulRestart,
+	lg *zap.Logger,
 ) error {
 	for _, kc := range plan.allKeychains {
 		if err := session.PutTcpAoKeychain(ctx, kc); err != nil {
@@ -552,6 +553,7 @@ func applyBootBGPPeersThenListen(
 			return err
 		}
 	}
+	holdPendingPeers(ctx, session, plan, lg)
 	for _, dn := range plan.allDynamicNeighbors {
 		if err := session.AddDynamicNeighbor(ctx, dn); err != nil {
 			return err
@@ -567,6 +569,38 @@ func applyBootBGPPeersThenListen(
 		peerSrv.SeedPendingBootState(plan.pendingPeers, plan.pendingPeerGroups, plan.pendingDynamicNeighbors)
 	}
 	return nil
+}
+
+// holdPendingPeers gives the speaker each pending saved peer as a neighbor
+// that is administratively down and has nothing else of the record (no peer
+// group, auth or families): the speaker closes every connection from its
+// address and never admits the address through a dynamic neighbor range, so
+// the record lets through no more than the peer it describes would. A peer
+// group that is gone cannot be written, so the record itself is not added.
+// Deleting the record deletes the neighbor. A hold the speaker refuses is
+// warned about, and the start goes on.
+func holdPendingPeers(ctx context.Context, session bootPeerSession, plan *bootBGPPeerPlan, lg *zap.Logger) {
+	for _, p := range plan.runtimePeers {
+		if _, ok := plan.pendingPeers[p.Key()]; !ok {
+			continue
+		}
+		if err := session.AddBootPeer(ctx, pendingPeerHold(p)); err != nil {
+			lg.Warn("pending BGP peer saved from the API could not be held administratively down; a dynamic neighbor range that covers its address may admit it",
+				zap.String("neighbor", p.Key()), zap.Error(err))
+		}
+	}
+}
+
+// pendingPeerHold is the neighbor holdPendingPeers adds for pending peer p.
+func pendingPeerHold(p bgp.PeerConfig) bgp.PeerConfig {
+	return bgp.PeerConfig{
+		Neighbor:          p.Neighbor,
+		NeighborInterface: p.NeighborInterface,
+		PeerASN:           p.PeerASN,
+		Description:       p.Description,
+		Passive:           true,
+		AdminDown:         true,
+	}
 }
 
 func buildBootGR(cfg *config.Config, restarted bool) *bgp.GracefulRestart {

@@ -129,7 +129,9 @@ func (s *BgpPeerServer) SeedBootState(
 // peer, peer group and dynamic neighbor range that names something it did not
 // have. Each must also be in the runtime records SeedBootState and
 // SeedPeerGroupBootState get, so the state file keeps it. A pending record is
-// listed with its reason and can be deleted. A pending peer cannot be
+// listed with its reason and can be deleted. A pending peer is in GoBGP only
+// as an administratively down neighbor that holds its address, which its
+// deletion deletes; it is listed once, as the pending record. It cannot be
 // updated, enabled, disabled or reset, and a new peer or range cannot join a
 // pending group; PeerGroupPut replaces a pending group and installs it, and
 // its pending members and ranges wait for the next start.
@@ -150,8 +152,9 @@ func clonePendingReasons(reasons map[string]string) map[string]string {
 	return out
 }
 
-// refusePendingPeerLocked refuses a change of a pending peer: GoBGP does not
-// have it, and the record must not change behind the reason it waits for.
+// refusePendingPeerLocked refuses a change of a pending peer: GoBGP has only
+// an administratively down neighbor that holds its address, and the record
+// must not change behind the reason it waits for.
 func (s *BgpPeerServer) refusePendingPeerLocked(key string) error {
 	reason, ok := s.pendingPeers[key]
 	if !ok {
@@ -387,17 +390,19 @@ func (s *BgpPeerServer) PeerDelete(ctx context.Context, req *connect.Request[v1.
 		s.runtimePeers[neighbor] = prev
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist peer delete %s: %w", neighbor, err))
 	}
-	if _, pending := s.pendingPeers[neighbor]; pending {
-		// GoBGP never had it.
-		delete(s.pendingPeers, neighbor)
-		return connect.NewResponse(&v1.PeerDeleteResponse{}), nil
-	}
+	// A pending peer is held in GoBGP as an administratively down neighbor
+	// (the start's holdPendingPeers); deleting the record deletes it.
+	pendingReason, wasPending := s.pendingPeers[neighbor]
+	delete(s.pendingPeers, neighbor)
 	delCtx := context.WithoutCancel(ctx)
 	if err := s.mgr.DeletePeer(delCtx, neighbor); err != nil {
 		if _, getErr := s.mgr.GetPeer(delCtx, neighbor); errors.Is(getErr, bgp.ErrPeerNotFound) {
 			return connect.NewResponse(&v1.PeerDeleteResponse{}), nil
 		}
 		s.runtimePeers[neighbor] = prev
+		if wasPending {
+			s.pendingPeers[neighbor] = pendingReason
+		}
 		if perr := s.persistPeersLocked(); perr != nil {
 			s.logger.Error("failed to revert persisted peer after delete failure",
 				zap.String("neighbor", neighbor), zap.Error(perr))
@@ -439,6 +444,11 @@ func (s *BgpPeerServer) PeerList(ctx context.Context, _ *connect.Request[v1.Peer
 	}
 	out := make([]*v1.BgpPeerStatus, 0, len(statuses)+len(s.pendingPeers))
 	for _, st := range statuses {
+		if _, pending := s.pendingPeers[peerStatusStoreKey(st)]; pending {
+			// The neighbor that holds a pending peer down: the peer's row
+			// below stands for it.
+			continue
+		}
 		out = append(out, s.enrichPeerStatusLocked(st))
 	}
 	for key := range s.pendingPeers {
@@ -831,6 +841,15 @@ func (s *BgpPeerServer) peerStatusProtoLocked(ctx context.Context, neighbor stri
 		return nil, classifyPeerError(err)
 	}
 	return s.enrichPeerStatusLocked(st), nil
+}
+
+// peerStatusStoreKey is the key the peer of st is saved under: its
+// interface for an unnumbered peer, else its address.
+func peerStatusStoreKey(st bgp.PeerStatus) string {
+	if st.NeighborInterface != "" {
+		return st.NeighborInterface
+	}
+	return canonicalPeerKey(st.Neighbor)
 }
 
 func (s *BgpPeerServer) enrichPeerStatusLocked(st bgp.PeerStatus) *v1.BgpPeerStatus {
