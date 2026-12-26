@@ -167,8 +167,9 @@ type modelState struct {
 	failAdv, failWd map[string]bool // by prefix
 	failFwd         bool
 	// wire is the last expectation, which breaks ties under a shared RD the
-	// way the ledger does: the route already on the wire keeps the key.
-	wire map[string]string
+	// way the ledger does: the route already on the wire keeps the key, even
+	// with another SID. wireVRF is the VRF of that route.
+	wire, wireVRF map[string]string
 }
 
 func newModelState(strict bool, addr map[string]netip.Addr) *modelState {
@@ -182,7 +183,7 @@ func newModelState(strict bool, addr map[string]netip.Addr) *modelState {
 		locators:   map[string]bool{"main": true, "second": true},
 		bLease:     map[string]bool{}, operator: map[string]bool{},
 		failAdv: map[string]bool{}, failWd: map[string]bool{},
-		wire: map[string]string{},
+		wire: map[string]string{}, wireVRF: map[string]string{},
 	}
 	s.applySIDs(mSIDsBoth, addr)
 	return s
@@ -194,7 +195,7 @@ func (s *modelState) clone() *modelState {
 	c.stagedAddr = slices.Clone(s.stagedAddr)
 	c.standing = slices.Clone(s.standing)
 	c.fwd = slices.Clone(s.fwd)
-	for _, m := range []*map[string]string{&c.bound, &c.wire} {
+	for _, m := range []*map[string]string{&c.bound, &c.wire, &c.wireVRF} {
 		*m = cloneMap(*m)
 	}
 	for _, m := range []*map[string]bool{&c.scope, &c.locators, &c.bLease, &c.operator, &c.failAdv, &c.failWd} {
@@ -398,13 +399,14 @@ func (s *modelState) settle() {
 		keep = append(keep, w)
 	}
 	s.standing = keep
-	s.wire = s.expected()
+	s.wire, s.wireVRF = s.expected()
 }
 
 // expected is the wire the model wants for the plugin: every standing route
 // that resolves, less the keys another producer holds; under a shared RD the
-// route already on the wire keeps the key, else the first VRF by name.
-func (s *modelState) expected() map[string]string {
+// route already on the wire keeps the key, even if its SID changed, else the
+// first VRF by name. It returns the SID and the VRF of each key's route.
+func (s *modelState) expected() (map[string]string, map[string]string) {
 	type cand struct {
 		vrf, sid string
 	}
@@ -423,20 +425,19 @@ func (s *modelState) expected() map[string]string {
 		}
 		byKey[key] = append(byKey[key], cand{w.vrf, w.sid.String()})
 	}
-	out := map[string]string{}
+	out, vrfs := map[string]string{}, map[string]string{}
 	for key, cs := range byKey {
 		sort.Slice(cs, func(i, j int) bool { return cs[i].vrf < cs[j].vrf })
 		pick := cs[0]
 		for _, c := range cs {
-			if s.wire[key] == c.sid {
+			if s.wire[key] != "" && s.wireVRF[key] == c.vrf {
 				pick = c
 				break
 			}
 		}
-		out[key] = pick.sid
+		out[key], vrfs[key] = pick.sid, pick.vrf
 	}
-
-	return out
+	return out, vrfs
 }
 
 // publish applies what was staged. A LOCAL_SID set is allocated then, so
@@ -1595,6 +1596,8 @@ var modelSequences = []struct {
 		"replay begins -> advertise A1 -> compose C1 -> publish"},
 	{"a route that moves from an ADVERTISE to a composition while its forwarding fails changes its behavior", true,
 		"compose C1 -> forwarding fails -> advertise A1 -> compose C1 forwarding only"},
+	{"the route on the wire keeps a key two VRFs share when only its SID changes", true,
+		"advertise out of scope -> advertise A1 -> local SIDs s2 moved -> local SIDs s1 -> local SIDs s1 s2 -> vpn-b shares vpn-a's RD -> advertise A2"},
 }
 
 // parseSequence reads event names joined by " -> ".
