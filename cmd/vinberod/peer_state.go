@@ -39,6 +39,9 @@ type bootBGPPeerPlan struct {
 	pendingPeers            map[string]string
 	pendingPeerGroups       map[string]string
 	pendingDynamicNeighbors map[string]string
+	// heldPeers gives, by address, the reason a saved policy assignment of
+	// that address is pending (bootBGPPolicyPlan.heldPeers).
+	heldPeers map[string]string
 }
 
 type bootAuthProber interface {
@@ -142,6 +145,9 @@ func prepareBootBGPPeers(
 	}
 	installed := policies.installedPolicyNames()
 	plan.pendRuntimeRecords(installed, lg)
+	if policies != nil {
+		plan.heldPeers = policies.heldPeers
+	}
 	if err := checkConfigPeerGroupPolicies(cfgPGs, installed); err != nil {
 		return nil, err
 	}
@@ -564,10 +570,25 @@ func applyBootBGPPeersThenListen(
 			return err
 		}
 	}
+	// An address that a pending policy assignment names is kept closed as a
+	// pending peer is: a peer there is added administratively down, and an
+	// address without a peer is excluded from the dynamic ranges. BgpPeerServer
+	// refuses to change the peer and opens the address (ReleaseHeldPeer).
+	held := maps.Clone(plan.heldPeers)
 	for _, p := range plan.allPeers {
+		if len(held) > 0 {
+			if _, ok := held[p.Key()]; ok {
+				p.AdminDown = true
+				delete(held, p.Key())
+			}
+		}
 		if err := session.AddBootPeer(ctx, p); err != nil {
 			return err
 		}
+	}
+	for addr := range held {
+		a := netip.MustParseAddr(addr)
+		session.ExcludeDynamicAtBoot(netip.PrefixFrom(a, a.BitLen()), true)
 	}
 	holdPendingPeers(ctx, session, plan, lg)
 	for prefix := range plan.pendingDynamicNeighbors {
@@ -585,7 +606,7 @@ func applyBootBGPPeersThenListen(
 		peerSrv.SetGracefulRestart(gr)
 		peerSrv.SeedBootState(plan.configPeers, plan.runtimePeers, plan.configKeychains, plan.runtimeKeychains)
 		peerSrv.SeedPeerGroupBootState(plan.configPeerGroups, plan.runtimePeerGroups, plan.configDynamicNeighbors, plan.runtimeDynamicNeighbors)
-		peerSrv.SeedPendingBootState(plan.pendingPeers, plan.pendingPeerGroups, plan.pendingDynamicNeighbors)
+		peerSrv.SeedPendingBootState(plan.pendingPeers, plan.pendingPeerGroups, plan.pendingDynamicNeighbors, plan.heldPeers)
 	}
 	return nil
 }

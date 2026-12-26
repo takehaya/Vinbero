@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/netip"
 	"slices"
 	"sync"
 
@@ -44,7 +45,10 @@ type BgpPolicyServer struct {
 	// stays in its runtime map, so every save keeps it.
 	pendingPolicies    map[string]string
 	pendingAssignments map[bgp.PolicyAssignmentKey]string
-	logger             *zap.Logger
+	// releaseHeldPeer opens the address of a pending assignment of one peer
+	// once no pending assignment of it is left (BgpPeerServer.ReleaseHeldPeer).
+	releaseHeldPeer func(context.Context, string) error
+	logger          *zap.Logger
 }
 
 var _ vinberov1connect.BgpPolicyServiceHandler = (*BgpPolicyServer)(nil)
@@ -109,12 +113,14 @@ func (s *BgpPolicyServer) SeedBootState(
 // keeps it. A pending record is listed with its reason and can be deleted;
 // BgpPolicyPut and BgpPolicyAssignmentSet replace it and install it, and an
 // assignment that would name a pending policy is refused. In place of a
-// pending assignment GoBGP has PendingAssignmentReject of its key, which
-// its replacement or deletion ends; a pending assignment of a policy put
-// again waits for the next start.
-func (s *BgpPolicyServer) SeedPendingBootState(policies map[string]string, assignments map[bgp.PolicyAssignmentKey]string) {
+// pending assignment GoBGP has PendingAssignmentReject of its key, or the
+// start keeps its peer address closed and release opens it once its last
+// pending assignment is replaced or deleted (PendingAssignmentRejects).
+// A pending assignment of a policy put again waits for the next start.
+func (s *BgpPolicyServer) SeedPendingBootState(policies map[string]string, assignments map[bgp.PolicyAssignmentKey]string, release func(context.Context, string) error) {
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
+	s.releaseHeldPeer = release
 	s.pendingPolicies = make(map[string]string, len(policies))
 	for k, v := range policies {
 		s.pendingPolicies[k] = v
@@ -126,12 +132,22 @@ func (s *BgpPolicyServer) SeedPendingBootState(policies map[string]string, assig
 }
 
 // PendingAssignmentReject is the assignment GoBGP has in place of a saved
-// assignment of key that is pending: no policy and a default action of
-// reject, so every route in its direction for its target is rejected. What
-// the missing policy let through is not known, so the pending assignment
-// lets nothing through.
+// assignment of key that is pending (PendingAssignmentRejects): no policy
+// and a default action of reject, so every route in its direction is
+// rejected for the peers that would have used the saved one. What the missing policy let through is not
+// known, so the pending assignment lets nothing through.
 func PendingAssignmentReject(key bgp.PolicyAssignmentKey) bgp.PolicyAssignment {
 	return bgp.PolicyAssignment{Target: key.Target, Direction: key.Direction, DefaultAction: bgp.RouteDispositionReject}
+}
+
+// PendingAssignmentRejects reports whether GoBGP has PendingAssignmentReject
+// in place of a pending assignment of key: for a global one, and for an
+// IPv6 link-local address, which an unnumbered peer has and a start cannot
+// hold, since it learns the address later. Any other address is held
+// closed instead (BgpPeerServer.ReleaseHeldPeer).
+func PendingAssignmentRejects(key bgp.PolicyAssignmentKey) bool {
+	addr, err := netip.ParseAddr(key.Target)
+	return key.Target == bgp.PolicyTargetGlobal || err == nil && addr.Is6() && addr.IsLinkLocalUnicast()
 }
 
 func (s *BgpPolicyServer) requireCtrl() error {
@@ -519,7 +535,7 @@ func (s *BgpPolicyServer) BgpPolicyAssignmentDelete(ctx context.Context, req *co
 }
 
 // changePendingAssignmentLocked saves the replacement (nil for deletion)
-// before lifting the live reject. Rolling back a reject after a failed save
+// before lifting the live reject or hold. Rolling back after a failed save
 // cannot recall routes already exchanged during the change.
 func (s *BgpPolicyServer) changePendingAssignmentLocked(ctx context.Context, prev bgp.PolicyAssignment, next *bgp.PolicyAssignment, softReset bool) error {
 	key := prev.Key()
@@ -536,9 +552,9 @@ func (s *BgpPolicyServer) changePendingAssignmentLocked(ctx context.Context, pre
 	ctx = context.WithoutCancel(ctx)
 	var err error
 	op := "deleted"
-	if next == nil {
+	if next == nil && PendingAssignmentRejects(key) {
 		err = s.ctrl.DeletePolicyAssignment(ctx, key.Target, key.Direction, softReset)
-	} else {
+	} else if next != nil {
 		op = "set"
 		err = s.ctrl.SetPolicyAssignment(ctx, *next, softReset)
 	}
@@ -550,6 +566,16 @@ func (s *BgpPolicyServer) changePendingAssignmentLocked(ctx context.Context, pre
 		return classifyPolicyError(err)
 	}
 	delete(s.pendingAssignments, key)
+	other := bgp.PolicyAssignmentKey{Target: key.Target, Direction: bgp.PolicyDirectionImport}
+	if key.Direction == bgp.PolicyDirectionImport {
+		other.Direction = bgp.PolicyDirectionExport
+	}
+	if _, waits := s.pendingAssignments[other]; !waits && !PendingAssignmentRejects(key) && s.releaseHeldPeer != nil {
+		if rerr := s.releaseHeldPeer(ctx, key.Target); rerr != nil {
+			s.logger.Error("could not open the peer address of a pending policy assignment that was set or deleted",
+				zap.String("target", key.Target), zap.Error(rerr))
+		}
+	}
 	if err != nil {
 		return softResetAfterAssignmentError(op, key.Target, key.Direction, err)
 	}

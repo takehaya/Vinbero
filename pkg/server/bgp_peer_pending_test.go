@@ -39,7 +39,7 @@ func TestBgpPeerServer_PendingBootRecords(t *testing.T) {
 	srv.SeedPendingBootState(
 		map[string]string{"198.51.100.7": `peer group "gone" is gone`},
 		map[string]string{"waiting": `import policy "gone-policy" is gone`},
-		map[string]string{"203.0.113.0/24": `peer group "waiting" is pending`},
+		map[string]string{"203.0.113.0/24": `peer group "waiting" is pending`}, nil,
 	)
 
 	list, err := srv.PeerList(ctx, connect.NewRequest(&v1.PeerListRequest{}))

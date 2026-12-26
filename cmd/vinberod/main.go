@@ -1273,7 +1273,7 @@ func startBGPRuntime(
 			if err := applyBootBGPPeersThenListen(ctx, bc.session, peerPlan, srv.BgpPeerServer(), buildBootGR(cfg, restarted), lg); err != nil {
 				return err
 			}
-			seedBootBGPPolicyServer(srv.BgpPolicyServer(), policyPlan)
+			seedBootBGPPolicyServer(srv.BgpPolicyServer(), policyPlan, srv.BgpPeerServer())
 			return nil
 		}, lg)
 	if stopAutoAdvertise != nil {

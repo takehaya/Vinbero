@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -154,61 +155,92 @@ func TestPendingSavedPeerInsideADynamicRangeIsNotAdmitted(t *testing.T) {
 	}
 }
 
-// A saved assignment whose policy is gone waits pending and rejects every
-// route in its direction for its target, though its default action is
-// accept: the global export assignment sends the neighbor nothing, and the
-// neighbor's import assignment takes nothing from it. Deleting the
-// assignments ends the rejects.
-func TestPendingSavedAssignmentRejectsItsDirection(t *testing.T) {
+// A saved assignment whose policy is gone waits pending and lets nothing
+// through, though its default action is accept. The import assignment of
+// peer .21 keeps it administratively down, with the reason in its row, and
+// it cannot be enabled; the one of .25 keeps that address out of the
+// dynamic range, while .22 comes up through the range; the global export
+// assignment sends nothing. Deleting each assignment ends what it closed.
+func TestPendingSavedAssignmentLetsNothingThrough(t *testing.T) {
 	ctx := context.Background()
-	const addr = "127.0.0.21"
+	const addr, ranged, other = "127.0.0.21", "127.0.0.25", "127.0.0.22"
 	res, _ := resourceManagerAt(t, `{"vrfs":[],"bridges":[],
 "runtime_bgp_peers":[{"neighbor":"127.0.0.21","peer_asn":65481,"passive":true,"families":["ipv6_unicast"]}],
 "runtime_bgp_policy_assignments":[
  {"target":"global","direction":"export","policies":["gone"],"default_action":"accept"},
+ {"target":"127.0.0.25","direction":"import","policies":["gone"],"default_action":"accept"},
  {"target":"127.0.0.21","direction":"import","policies":["gone"],"default_action":"accept"}]}`)
-	hub, _, pol, port := pendingLiveSpeaker(t, &config.Config{}, res)
+	cfg := &config.Config{BGP: config.BGPConfig{
+		PeerGroups:       []config.BGPPeerGroupConfig{{Name: "accept", Families: []string{"ipv6_unicast"}, HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1}},
+		DynamicNeighbors: []config.BGPDynamicNeighborConfig{{Prefix: "127.0.0.0/24", PeerGroup: "accept", MaxDynamicPeers: 4, AllowOpenImport: true}},
+	}}
+	hub, peerSrv, pol, port := pendingLiveSpeaker(t, cfg, res)
 	policySrv := server.NewBgpPolicyServer(hub, res, zap.NewNop())
-	seedBootBGPPolicyServer(policySrv, pol)
+	seedBootBGPPolicyServer(policySrv, pol, peerSrv)
 	const sent, taken = "2001:db8:77::/64", "2001:db8:78::/64"
 	if err := hub.AdvertiseUnicast(ctx, bgp.UnicastRoute{Prefix: sent, NextHop: "2001:db8::1"}); err != nil {
 		t.Fatal(err)
 	}
-	n := pendingLiveNeighbor(t, addr, port)
-	if err := n.AdvertiseUnicast(ctx, bgp.UnicastRoute{Prefix: taken, NextHop: "2001:db8::2"}); err != nil {
-		t.Fatal(err)
-	}
-	for end := time.Now().Add(15 * time.Second); ; time.Sleep(100 * time.Millisecond) {
-		if st, err := hub.GetPeer(ctx, addr); err == nil && st.SessionState == "established" {
-			break
-		}
-		if time.Now().After(end) {
-			t.Fatalf("the saved peer %s did not come up", addr)
+	neighbors := map[string]*gobgp.Session{}
+	for _, a := range []string{addr, ranged, other} {
+		neighbors[a] = pendingLiveNeighbor(t, a, port)
+		if err := neighbors[a].AdvertiseUnicast(ctx, bgp.UnicastRoute{Prefix: taken, NextHop: "2001:db8::2"}); err != nil {
+			t.Fatal(err)
 		}
 	}
-	if waitUnicastRoute(t, n, sent, 2*time.Second) {
-		t.Errorf("the neighbor got %s through a pending export assignment", sent)
+	if !waitUnicastRoute(t, hub, taken, 15*time.Second) {
+		t.Fatalf("%s did not come up through the range", other)
 	}
-	if hasUnicastRoute(t, hub, taken) {
-		t.Errorf("the speaker took %s through a pending import assignment", taken)
+	if hasUnicastRoute(t, neighbors[other], sent) {
+		t.Errorf("%s got %s through a pending global export assignment", other, sent)
+	}
+	if _, err := peerSrv.PeerEnable(ctx, connect.NewRequest(&v1.PeerEnableRequest{Neighbor: addr})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Errorf("PeerEnable of the held peer = %v, want FailedPrecondition", err)
+	}
+	if _, err := peerSrv.PeerDelete(ctx, connect.NewRequest(&v1.PeerDeleteRequest{Neighbor: addr})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Errorf("PeerDelete of the held peer = %v, want FailedPrecondition", err)
+	}
+	if _, err := peerSrv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{Neighbor: ranged, PeerAsn: 65481}})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Errorf("PeerAdd at a held address = %v, want FailedPrecondition", err)
+	}
+	for _, a := range []string{addr, ranged} {
+		if st, err := hub.GetPeer(ctx, a); err == nil && st.SessionState == "established" {
+			t.Fatalf("%s, held by a pending assignment, is established", a)
+		}
+	}
+	got, err := peerSrv.PeerGet(ctx, connect.NewRequest(&v1.PeerGetRequest{Neighbor: addr}))
+	if err != nil || !strings.Contains(got.Msg.GetPeer().GetPendingReason(), "import policy assignment of 127.0.0.21 is pending") {
+		t.Fatalf("held peer = %v, %v; want the assignment as its reason", got, err)
 	}
 
-	for _, a := range []struct {
-		target string
-		dir    v1.BgpPolicyDirection
-	}{{"global", v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_EXPORT}, {addr, v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_IMPORT}} {
+	deleteAssignment := func(target string, dir v1.BgpPolicyDirection) {
+		t.Helper()
 		if _, err := policySrv.BgpPolicyAssignmentDelete(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentDeleteRequest{
-			Target: a.target, Direction: a.dir, SoftReset: true,
+			Target: target, Direction: dir, SoftReset: true,
 		})); err != nil {
-			t.Fatalf("delete of the pending assignment %s/%v: %v", a.target, a.dir, err)
+			t.Fatalf("delete of the pending assignment %s/%v: %v", target, dir, err)
 		}
 	}
-	if !waitUnicastRoute(t, n, sent, 10*time.Second) {
-		t.Errorf("the neighbor did not get %s after the export assignment was deleted", sent)
+	for _, a := range []string{addr, ranged} {
+		deleteAssignment(a, v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_IMPORT)
+		if !waitEstablished(t, hub, a, 15*time.Second) {
+			t.Fatalf("%s did not come up after its import assignment was deleted", a)
+		}
 	}
-	if !waitUnicastRoute(t, hub, taken, 10*time.Second) {
-		t.Errorf("the speaker did not take %s after the import assignment was deleted", taken)
+	deleteAssignment("global", v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_EXPORT)
+	if !waitUnicastRoute(t, neighbors[addr], sent, 10*time.Second) {
+		t.Errorf("%s did not get %s after the export assignment was deleted", addr, sent)
 	}
+}
+
+func waitEstablished(t *testing.T, s *gobgp.Session, addr string, within time.Duration) bool {
+	t.Helper()
+	for end := time.Now().Add(within); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+		if st, err := s.GetPeer(context.Background(), addr); err == nil && st.SessionState == "established" {
+			return true
+		}
+	}
+	return false
 }
 
 // The covering range is added after startup. The pending, more specific

@@ -99,8 +99,6 @@ type Session struct {
 	policies            map[string]bgp.RoutePolicy
 	assignments         map[bgp.PolicyAssignmentKey]bgp.PolicyAssignment
 	peerAssignmentCount atomic.Int32
-	guardDynamicImport  atomic.Bool
-	guardDynamicExport  atomic.Bool
 
 	dynMu                sync.Mutex
 	peerGroups           map[string]bgp.PeerGroupConfig
@@ -320,8 +318,6 @@ func (s *Session) Stop(ctx context.Context) error {
 	clear(s.policies)
 	clear(s.assignments)
 	s.peerAssignmentCount.Store(0)
-	s.guardDynamicImport.Store(false)
-	s.guardDynamicExport.Store(false)
 	s.policyMu.Unlock()
 	s.dynMu.Lock()
 	clear(s.peerGroups)

@@ -793,7 +793,7 @@ func (s *Session) AddDynamicNeighbor(ctx context.Context, dn bgp.DynamicNeighbor
 	name := dynamicGroupName(pg.Name, parsedPrefix)
 	if !s.dynamicGroups[name] {
 		pg.Name = name
-		if err := s.withDynamicPeerGroup(pg, func(group *gobgpapi.PeerGroup) error {
+		if err := withDynamicPeerGroup(pg, func(group *gobgpapi.PeerGroup) error {
 			return srv.AddPeerGroup(ctx, &gobgpapi.AddPeerGroupRequest{PeerGroup: group})
 		}); err != nil {
 			return fmt.Errorf("add dynamic peer group %q: %w", norm.PeerGroup, err)
@@ -1057,33 +1057,9 @@ func dynamicGroupName(name string, prefix netip.Prefix) string {
 	return name + "/v6"
 }
 
-// GuardDynamicPolicyAtBoot makes new dynamic peers start with reject in
-// dir until the watcher applies their effective assignment. GoBGP creates
-// them directly from a shared template, so applying a pending peer's reject
-// only in the watcher would allow the first updates through. Set this before
-// adding ranges. The templates last until Stop, including after a pending
-// assignment is deleted, so the watcher keeps resolving each new peer.
-func (s *Session) GuardDynamicPolicyAtBoot(dir bgp.PolicyDirection) {
-	if dir == bgp.PolicyDirectionImport {
-		s.guardDynamicImport.Store(true)
-	} else {
-		s.guardDynamicExport.Store(true)
-	}
-}
-
-func (s *Session) guardsDynamicPolicy() bool {
-	return s.guardDynamicImport.Load() || s.guardDynamicExport.Load()
-}
-
 // GoBGP defaults an empty family list after copying the group. Supply
 // the same unicast family here so it carries the GR and ADD-PATH settings.
-func (s *Session) withDynamicPeerGroup(pg bgp.PeerGroupConfig, fn func(*gobgpapi.PeerGroup) error) error {
-	if s.guardDynamicImport.Load() {
-		pg.ImportPolicies, pg.DefaultImportAction = nil, bgp.RouteDispositionReject
-	}
-	if s.guardDynamicExport.Load() {
-		pg.ExportPolicies, pg.DefaultExportAction = nil, bgp.RouteDispositionReject
-	}
+func withDynamicPeerGroup(pg bgp.PeerGroupConfig, fn func(*gobgpapi.PeerGroup) error) error {
 	if len(pg.Families) == 0 && (pg.GracefulRestart != nil || pg.AddPathsReceive) {
 		family := bgp.FamilyIPv6Unicast
 		if strings.HasSuffix(pg.Name, "/v4") {
@@ -1109,7 +1085,7 @@ func (s *Session) updateDynamicGroupsLocked(ctx context.Context, srv *gobgpsrv.B
 		if !exists {
 			continue
 		}
-		if err := s.withDynamicPeerGroup(dynamic, func(group *gobgpapi.PeerGroup) error {
+		if err := withDynamicPeerGroup(dynamic, func(group *gobgpapi.PeerGroup) error {
 			_, err := srv.UpdatePeerGroup(ctx, &gobgpapi.UpdatePeerGroupRequest{PeerGroup: group})
 			return err
 		}); err != nil {
@@ -1396,7 +1372,7 @@ func (s *Session) reapplyDynamicPeerPolicy(ctx context.Context, srv *gobgpsrv.Bg
 	}
 	_, hasImp := s.assignments[bgp.PolicyAssignmentKey{Target: canon, Direction: bgp.PolicyDirectionImport}]
 	_, hasExp := s.assignments[bgp.PolicyAssignmentKey{Target: canon, Direction: bgp.PolicyDirectionExport}]
-	if !hasImp && !hasExp && !s.guardsDynamicPolicy() {
+	if !hasImp && !hasExp {
 		return
 	}
 	live, resolved, err := s.resolveLivePeer(ctx, srv, canon, false)
@@ -1562,7 +1538,7 @@ func (s *Session) evaluateDynamicPeerEventState(ev *apiutil.WatchEventMessage_Pe
 		s.admittedDynamic[rk] = admitted
 	}
 	admitted[canon] = struct{}{}
-	if s.peerAssignmentCount.Load() > 0 || s.guardsDynamicPolicy() {
+	if s.peerAssignmentCount.Load() > 0 {
 		s.pendingDynamicPolicy[canon] = struct{}{}
 		return dynamicEvictReq{}, true
 	}

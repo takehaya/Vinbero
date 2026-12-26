@@ -40,7 +40,7 @@ func TestBgpPolicyServer_PendingBootRecords(t *testing.T) {
 	assign := bgp.PolicyAssignment{Target: bgp.PolicyTargetGlobal, Direction: bgp.PolicyDirectionExport, Policies: []string{"waiting"}, DefaultAction: bgp.RouteDispositionAccept}
 	srv.SeedBootState(nil, nil, nil, []bgp.RoutePolicy{pol}, nil, []bgp.PolicyAssignment{assign})
 	srv.SeedPendingBootState(map[string]string{"waiting": `prefix defined set "gone-set" is gone`},
-		map[bgp.PolicyAssignmentKey]string{assign.Key(): `policy "waiting" is pending`})
+		map[bgp.PolicyAssignmentKey]string{assign.Key(): `policy "waiting" is pending`}, nil)
 	// The start installs the reject that stands in for the pending
 	// assignment.
 	if err := sess.SetPolicyAssignment(ctx, PendingAssignmentReject(assign.Key()), false); err != nil {
@@ -108,7 +108,7 @@ func TestPendingAssignmentFailedSaveKeepsRejectInPlace(t *testing.T) {
 	srv := NewBgpPolicyServer(ctrl, store, zap.NewNop())
 	prev := bgp.PolicyAssignment{Target: "global", Direction: bgp.PolicyDirectionExport, Policies: []string{"missing"}, DefaultAction: bgp.RouteDispositionAccept}
 	srv.SeedBootState(nil, nil, nil, nil, nil, []bgp.PolicyAssignment{prev})
-	srv.SeedPendingBootState(nil, map[bgp.PolicyAssignmentKey]string{prev.Key(): "missing"})
+	srv.SeedPendingBootState(nil, map[bgp.PolicyAssignmentKey]string{prev.Key(): "missing"}, nil)
 	ctrl.assignments[prev.Key()] = PendingAssignmentReject(prev.Key())
 	dir := v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_EXPORT
 	_, err := srv.BgpPolicyAssignmentSet(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentSetRequest{

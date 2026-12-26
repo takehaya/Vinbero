@@ -54,7 +54,10 @@ type BgpPeerServer struct {
 	pendingPeers            map[string]string
 	pendingPeerGroups       map[string]string
 	pendingDynamicNeighbors map[string]string
-	logger                  *zap.Logger
+	// heldPeers gives, by address, the reason a saved policy assignment of
+	// the address is pending; the start keeps the address closed.
+	heldPeers map[string]string
+	logger    *zap.Logger
 }
 
 var _ vinberov1connect.BgpPeerServiceHandler = (*BgpPeerServer)(nil)
@@ -134,13 +137,56 @@ func (s *BgpPeerServer) SeedBootState(
 // deletion deletes; it is listed once, as the pending record. It cannot be
 // updated, enabled, disabled or reset, and a new peer or range cannot join a
 // pending group; PeerGroupPut replaces a pending group and installs it, and
-// its pending members and ranges wait for the next start.
-func (s *BgpPeerServer) SeedPendingBootState(peers, groups, dynamicNeighbors map[string]string) {
+// its pending members and ranges wait for the next start. held gives, by
+// address, why the start keeps an address closed for a pending policy
+// assignment: the peer there, administratively down, cannot be changed,
+// added or deleted until ReleaseHeldPeer, and its status gives the reason.
+func (s *BgpPeerServer) SeedPendingBootState(peers, groups, dynamicNeighbors, held map[string]string) {
 	s.peerMu.Lock()
 	defer s.peerMu.Unlock()
 	s.pendingPeers = clonePendingReasons(peers)
 	s.pendingPeerGroups = clonePendingReasons(groups)
 	s.pendingDynamicNeighbors = clonePendingReasons(dynamicNeighbors)
+	s.heldPeers = clonePendingReasons(held)
+}
+
+// ReleaseHeldPeer opens the address that the start kept closed for a
+// pending policy assignment of it, once no such assignment is left: a peer
+// there takes the admin state of its record, and an address without one is
+// admitted by the dynamic neighbor ranges again (deleting it drops the
+// exclusion and nothing else).
+func (s *BgpPeerServer) ReleaseHeldPeer(ctx context.Context, addr string) error {
+	s.peerMu.Lock()
+	defer s.peerMu.Unlock()
+	if _, ok := s.heldPeers[addr]; !ok {
+		return nil
+	}
+	delete(s.heldPeers, addr)
+	p, ok := s.runtimePeers[addr]
+	if !ok {
+		p, ok = s.configPeers[addr]
+	}
+	if _, pending := s.pendingPeers[addr]; ok && !pending {
+		if p.AdminDown {
+			return nil
+		}
+		return s.mgr.EnablePeer(ctx, addr)
+	}
+	if err := s.mgr.DeletePeer(ctx, addr); err != nil && !errors.Is(err, bgp.ErrPeerNotFound) {
+		return err
+	}
+	return nil
+}
+
+// refuseHeldPeerLocked refuses a change of the peer at an address the start
+// keeps closed for a pending policy assignment.
+func (s *BgpPeerServer) refuseHeldPeerLocked(key string) error {
+	reason, ok := s.heldPeers[key]
+	if !ok {
+		return nil
+	}
+	return connect.NewError(connect.CodeFailedPrecondition,
+		fmt.Errorf("peer %s is held administratively down (%s); set or delete the policy assignment first", key, reason))
 }
 
 // clonePendingReasons copies reasons into a map of its own, never nil.
@@ -158,7 +204,7 @@ func clonePendingReasons(reasons map[string]string) map[string]string {
 func (s *BgpPeerServer) refusePendingPeerLocked(key string) error {
 	reason, ok := s.pendingPeers[key]
 	if !ok {
-		return nil
+		return s.refuseHeldPeerLocked(key)
 	}
 	return connect.NewError(connect.CodeFailedPrecondition,
 		fmt.Errorf("peer %s is pending (%s); it is added at the first start that has what it names, or delete it and add it again", key, reason))
@@ -247,6 +293,9 @@ func (s *BgpPeerServer) PeerAdd(ctx context.Context, req *connect.Request[v1.Pee
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	if err := s.checkNewPeerLocked(pc); err != nil {
+		return nil, err
+	}
+	if err := s.refuseHeldPeerLocked(pc.Key()); err != nil {
 		return nil, err
 	}
 	pc.GracefulRestart = s.cloneGRLocked()
@@ -380,6 +429,9 @@ func (s *BgpPeerServer) PeerDelete(ctx context.Context, req *connect.Request[v1.
 	if _, isCfg := s.configPeers[neighbor]; isCfg {
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			fmt.Errorf("peer %s is declared in config; remove it from vinbero.yml instead", neighbor))
+	}
+	if err := s.refuseHeldPeerLocked(neighbor); err != nil {
+		return nil, err
 	}
 	prev, ok := s.runtimePeers[neighbor]
 	if !ok {
@@ -855,6 +907,9 @@ func peerStatusStoreKey(st bgp.PeerStatus) string {
 func (s *BgpPeerServer) enrichPeerStatusLocked(st bgp.PeerStatus) *v1.BgpPeerStatus {
 	key := canonicalPeerKey(st.Neighbor)
 	st.Neighbor = key
+	if reason, held := s.heldPeers[key]; held && st.PendingReason == "" {
+		st.PendingReason = reason
+	}
 	lookupKey := key
 	if st.NeighborInterface != "" {
 		lookupKey = st.NeighborInterface
