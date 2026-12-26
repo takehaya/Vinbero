@@ -324,7 +324,7 @@ This key is defined in the `VINBERO_SDK_VERSION` 5 and later headers. At registr
 
 ### Plugin-owned maps
 
-Maps that an ELF declares on its own, such as `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY`, are created fresh at registration. See `acl_deny_map` in `sdk/examples/simple-acl/`. `vinbero plugin list -v` shows how each map was classified at registration (owned / shared RO / shared RW).
+Maps that an ELF declares on its own, such as `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY`, are created fresh at registration, with the initial contents the ELF declares. See `acl_deny_map` in `sdk/examples/simple-acl/`. `vinbero plugin list -v` shows how each map was classified at registration (owned / shared RO / shared RW).
 
 ### Plugin aux (per-SID configuration)
 
@@ -523,7 +523,7 @@ Registering into an occupied slot replaces the program in place (`BPF_ANY`) with
 2. Run `vinbero plugin register` with the same `--type` and `--index`.
 3. Confirm the active program and maps with `vinbero plugin list -v`.
 
-SIDs, headend entries, BD peers and standalone aux indices owned by the slot stay in place across the replacement. Maps owned by the plugin ELF are created fresh, so owned counters and tables restart empty. The `xdp-plugins/` record is replaced atomically and restored to the previous record if loading fails.
+SIDs, headend entries, BD peers and standalone aux indices owned by the slot stay in place across the replacement. Maps owned by the plugin ELF are created fresh, so they start with the new ELF's initial contents; counters and table entries the previous program wrote do not carry over. The `xdp-plugins/` record is replaced atomically and restored to the previous record if loading fails.
 
 ### Empty slots
 

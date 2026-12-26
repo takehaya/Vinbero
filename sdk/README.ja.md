@@ -135,7 +135,7 @@ sudo make install-sdk
        --type endpoint --index 32 --prog plugin.o --program my_plugin
    ```
    daemon は登録を state file の隣に記録し、plugin が登録解除されるまで、起動のたびに同じ ELF を同じ slot に load し直します。
-   plugin 自身が所有する map は、再起動の後は空から始まります。
+   plugin 自身が所有する map は、再起動の後は ELF の初期値から始まります。
 
 ## plugin aux で SID ごとの設定を渡す
 

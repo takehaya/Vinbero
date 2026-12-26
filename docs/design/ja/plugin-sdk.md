@@ -324,7 +324,7 @@ struct headend_entry *he = bpf_map_lookup_elem(&headend_v4_map, &key);
 
 ### plugin 固有 map
 
-ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言すると、登録時に新規作成されます。`sdk/examples/simple-acl/` の `acl_deny_map` 参照。登録時の分類結果 (owned / shared RO / shared RW) は `vinbero plugin list -v` で確認できます。
+ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言すると、登録時に ELF の宣言する初期値で新規作成されます。`sdk/examples/simple-acl/` の `acl_deny_map` 参照。登録時の分類結果 (owned / shared RO / shared RW) は `vinbero plugin list -v` で確認できます。
 
 ### plugin aux (SID 単位の設定値)
 
@@ -523,7 +523,7 @@ vinbero -s http://127.0.0.1:8080 \
 2. 同じ `--type` と `--index` で `vinbero plugin register` を実行する。
 3. `vinbero plugin list -v` で稼働中の program と map を確かめる。
 
-その slot を指す SID、headend entry、BD peer と、slot が所有する独立 aux の index はそのまま残ります。plugin の ELF が所有する map は新しく作られるので、独自カウンタや table は空から始まります。`xdp-plugins/` の記録は原子的に置き換わり、load に失敗したときは前の記録に戻ります。
+その slot を指す SID、headend entry、BD peer と、slot が所有する独立 aux の index はそのまま残ります。plugin の ELF が所有する map は新しく作られ、新しい ELF の初期値から始まります。前の program が書いたカウンタや table の entry は引き継ぎません。`xdp-plugins/` の記録は原子的に置き換わり、load に失敗したときは前の記録に戻ります。
 
 ### 空の slot に向かうパケット
 
