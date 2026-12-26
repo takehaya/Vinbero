@@ -536,7 +536,7 @@ Packets that match an entry pointing at an empty slot are handled as follows:
 | `endpoint` SID (from ingress, SRH or no-SRH) | Dropped (`SLOT_EMPTY_DROP`) when the kernel would forward the packet as it arrived; otherwise continues past the SID stage (a covering global-VRF headend entry may encapsulate it, else `XDP_PASS` to the kernel) |
 | `endpoint` SID (re-dispatched from an earlier local SID) | Dropped (`LOCAL_HANDOFF_DROP`) |
 | `headend_v4` / `headend_v6` (global VRF) | Dropped (`SLOT_EMPTY_DROP`) when the kernel would forward it unencapsulated; otherwise `XDP_PASS` to the kernel |
-| `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` to the kernel, which routes it in the tenant's VRF; symmetric-IRB packets are dropped (`PKT_PARSE_DROP`) |
+| `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` to the kernel, which routes the packet by the ingress device and ip rules; it uses the main table if the AC is not enslaved to its VRF device or an earlier rule selects another table. Packets marked `irb_routed` are dropped (`PKT_PARSE_DROP`), asymmetric IRB falling back to L3 routing included |
 | `headend_l2` (known unicast to a BD peer whose mode is the slot) | Dropped (`PKT_PARSE_DROP`); BUM copies to that peer still use built-in H.Encaps.L2 |
 
 ### Listing registered plugins (`plugin list`)
