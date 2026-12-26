@@ -74,10 +74,14 @@ decapsulation VRF only from `plugin_endt_vrf_map`, which only a control-plane
 plugin allocating a local SID with `decap_vrf` populates; without that grant
 (including every SID created with `vinbero sid create`), the packet is
 dropped. Built-in `End`, `End.AN` and `End.T` advance the segment list when
-`Segments Left > 0`; at the end of the segment list with the `USD` flavor,
-they require the same VRF grant without an SRH (reduced encap), while with an
-SRH (`Segments Left == 0`) they decapsulate an IPv4 or IPv6 payload into the
-table of the ingress interface without a VRF grant.
+the SRH is valid, `Segments Left > 0` and the Hop Limit is above 1. At the end
+of the segment list with the `USD` flavor, an IPv4 or IPv6 payload requires
+the same VRF grant without an SRH (reduced encap) and is dropped without it,
+an Ethernet payload passes unchanged, and with an SRH (`Segments Left == 0`)
+they decapsulate an IPv4 or IPv6 payload into the table of the ingress
+interface without a VRF grant. No API sets the `USD` flavor and a grant
+together: `vinbero sid create` sets the flavor alone, and a control-plane
+plugin's local SID sets the grant alone.
 
 The recommended way to write a plugin is the `VINBERO_PLUGIN(name)`
 macro, which generates a `SEC("xdp")` wrapper that always returns
