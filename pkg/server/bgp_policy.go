@@ -417,24 +417,20 @@ func (s *BgpPolicyServer) BgpPolicyAssignmentSet(ctx context.Context, req *conne
 		}
 	}
 	prev, hadPrev := s.runtimeAssignments[key]
-	prevPending, wasPending := s.pendingAssignments[key]
 	softReset := req.Msg.GetSoftReset()
+	if _, pending := s.pendingAssignments[key]; pending {
+		if err := s.changePendingAssignmentLocked(ctx, prev, &a, softReset); err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(&v1.BgpPolicyAssignmentSetResponse{Assignment: policyAssignmentToProto(a, false)}), nil
+	}
 	resetErr := s.ctrl.SetPolicyAssignment(ctx, a, softReset)
 	if resetErr != nil && !errors.Is(resetErr, bgp.ErrPolicySoftResetFailed) {
 		return nil, classifyPolicyError(resetErr)
 	}
 	s.runtimeAssignments[key] = a.Clone()
-	delete(s.pendingAssignments, key)
 	if err := s.persistAssignmentsLocked(); err != nil {
-		if wasPending {
-			// GoBGP had the reject that stands in for prev: put it back and
-			// keep prev pending.
-			s.rollbackAssignmentSetLocked(context.WithoutCancel(ctx), key, PendingAssignmentReject(key), true, softReset)
-			s.runtimeAssignments[key] = prev
-			s.pendingAssignments[key] = prevPending
-		} else {
-			s.rollbackAssignmentSetLocked(context.WithoutCancel(ctx), key, prev, hadPrev, softReset)
-		}
+		s.rollbackAssignmentSetLocked(context.WithoutCancel(ctx), key, prev, hadPrev, softReset)
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist policy assignment %s/%s: %w", a.Target, a.Direction, err))
 	}
 	if resetErr != nil {
@@ -499,12 +495,13 @@ func (s *BgpPolicyServer) BgpPolicyAssignmentDelete(ctx context.Context, req *co
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("policy assignment %s/%s not found", target, dir))
 	}
-	// GoBGP has prev, or for a pending prev the reject that stands in for it.
-	live := prev
-	if _, pending := s.pendingAssignments[key]; pending {
-		live = PendingAssignmentReject(key)
-	}
 	softReset := req.Msg.GetSoftReset()
+	if _, pending := s.pendingAssignments[key]; pending {
+		if err := s.changePendingAssignmentLocked(ctx, prev, nil, softReset); err != nil {
+			return nil, err
+		}
+		return connect.NewResponse(&v1.BgpPolicyAssignmentDeleteResponse{}), nil
+	}
 	resetErr := s.ctrl.DeletePolicyAssignment(ctx, target, dir, softReset)
 	if resetErr != nil && !errors.Is(resetErr, bgp.ErrPolicySoftResetFailed) {
 		return nil, classifyPolicyError(resetErr)
@@ -512,14 +509,51 @@ func (s *BgpPolicyServer) BgpPolicyAssignmentDelete(ctx context.Context, req *co
 	delete(s.runtimeAssignments, key)
 	if err := s.persistAssignmentsLocked(); err != nil {
 		s.runtimeAssignments[key] = prev
-		s.logAssignmentRollback("delete", target, dir, s.ctrl.SetPolicyAssignment(context.WithoutCancel(ctx), live, softReset))
+		s.logAssignmentRollback("delete", target, dir, s.ctrl.SetPolicyAssignment(context.WithoutCancel(ctx), prev, softReset))
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist policy assignment delete %s/%s: %w", target, dir, err))
 	}
-	delete(s.pendingAssignments, key)
 	if resetErr != nil {
 		return nil, softResetAfterAssignmentError("deleted", target, dir, resetErr)
 	}
 	return connect.NewResponse(&v1.BgpPolicyAssignmentDeleteResponse{}), nil
+}
+
+// changePendingAssignmentLocked saves the replacement (nil for deletion)
+// before lifting the live reject. Rolling back a reject after a failed save
+// cannot recall routes already exchanged during the change.
+func (s *BgpPolicyServer) changePendingAssignmentLocked(ctx context.Context, prev bgp.PolicyAssignment, next *bgp.PolicyAssignment, softReset bool) error {
+	key := prev.Key()
+	if next == nil {
+		delete(s.runtimeAssignments, key)
+	} else {
+		s.runtimeAssignments[key] = next.Clone()
+	}
+	if err := s.persistAssignmentsLocked(); err != nil {
+		s.runtimeAssignments[key] = prev
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("persist policy assignment %s/%s: %w", key.Target, key.Direction, err))
+	}
+
+	ctx = context.WithoutCancel(ctx)
+	var err error
+	op := "deleted"
+	if next == nil {
+		err = s.ctrl.DeletePolicyAssignment(ctx, key.Target, key.Direction, softReset)
+	} else {
+		op = "set"
+		err = s.ctrl.SetPolicyAssignment(ctx, *next, softReset)
+	}
+	if err != nil && !errors.Is(err, bgp.ErrPolicySoftResetFailed) {
+		s.runtimeAssignments[key] = prev
+		if rerr := s.persistAssignmentsLocked(); rerr != nil {
+			s.logger.Error("failed to restore saved pending assignment", zap.String("target", key.Target), zap.String("direction", string(key.Direction)), zap.Error(rerr))
+		}
+		return classifyPolicyError(err)
+	}
+	delete(s.pendingAssignments, key)
+	if err != nil {
+		return softResetAfterAssignmentError(op, key.Target, key.Direction, err)
+	}
+	return nil
 }
 
 // softResetAfterAssignmentError reports a soft reset that failed after the

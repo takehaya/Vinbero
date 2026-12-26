@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -15,7 +17,7 @@ import (
 )
 
 // A saved policy and assignment the start left out pending are listed with
-// their reason, kept by every save and deleted without GoBGP; an assignment
+// their reason, kept by every save and deletable. An assignment
 // may not newly name a pending policy, and putting the policy again
 // installs it.
 func TestBgpPolicyServer_PendingBootRecords(t *testing.T) {
@@ -96,5 +98,39 @@ func TestBgpPolicyServer_PendingBootRecords(t *testing.T) {
 	}
 	if _, err := srv.BgpPolicyDelete(ctx, connect.NewRequest(&v1.BgpPolicyDeleteRequest{Name: "other"})); err != nil {
 		t.Fatalf("BgpPolicyDelete: %v", err)
+	}
+}
+
+func TestPendingAssignmentFailedSaveKeepsRejectInPlace(t *testing.T) {
+	ctx := context.Background()
+	ctrl := newFakePolicyController()
+	store := &failingPolicyStore{failAssigns: errors.New("cannot save")}
+	srv := NewBgpPolicyServer(ctrl, store, zap.NewNop())
+	prev := bgp.PolicyAssignment{Target: "global", Direction: bgp.PolicyDirectionExport, Policies: []string{"missing"}, DefaultAction: bgp.RouteDispositionAccept}
+	srv.SeedBootState(nil, nil, nil, nil, nil, []bgp.PolicyAssignment{prev})
+	srv.SeedPendingBootState(nil, map[bgp.PolicyAssignmentKey]string{prev.Key(): "missing"})
+	ctrl.assignments[prev.Key()] = PendingAssignmentReject(prev.Key())
+	dir := v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_EXPORT
+	_, err := srv.BgpPolicyAssignmentSet(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentSetRequest{
+		Assignment: &v1.BgpPolicyAssignment{Target: "global", Direction: dir, DefaultAction: v1.BgpRouteDisposition_BGP_ROUTE_DISPOSITION_ACCEPT}, SoftReset: true,
+	}))
+	if !errors.Is(err, store.failAssigns) {
+		t.Fatalf("replace: %v", err)
+	}
+	_, err = srv.BgpPolicyAssignmentDelete(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentDeleteRequest{Target: "global", Direction: dir, SoftReset: true}))
+	if !errors.Is(err, store.failAssigns) {
+		t.Fatalf("delete: %v", err)
+	}
+	if len(ctrl.softResets) != 0 || ctrl.assignments[prev.Key()].DefaultAction != bgp.RouteDispositionReject {
+		t.Fatalf("failed save exposed a change to the speaker: resets %v, assignments %+v", ctrl.softResets, ctrl.assignments)
+	}
+	if srv.pendingAssignments[prev.Key()] == "" || !slices.Equal(srv.runtimeAssignments[prev.Key()].Policies, prev.Policies) {
+		t.Fatal("pending assignment lost")
+	}
+	store.failAssigns = nil
+	if _, err := srv.BgpPolicyAssignmentSet(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentSetRequest{
+		Assignment: &v1.BgpPolicyAssignment{Target: "global", Direction: dir, DefaultAction: v1.BgpRouteDisposition_BGP_ROUTE_DISPOSITION_ACCEPT},
+	})); err != nil || ctrl.assignments[prev.Key()].DefaultAction != bgp.RouteDispositionAccept || len(srv.pendingAssignments) != 0 || len(store.assigns) != 1 {
+		t.Fatalf("replacement: %v, assignments %+v, pending %v, saved %+v", err, ctrl.assignments, srv.pendingAssignments, store.assigns)
 	}
 }
