@@ -206,20 +206,14 @@ func TestReviewFixDrainReconcilesIndependentAdvertiseWithCachedComposition(t *te
 		ops.applyMu.Unlock()
 		t.Fatalf("applyAdvertiseTxnLocked: %v", err)
 	}
-	ops.mu.Lock()
-	ops.compositionValid = true
-	ops.latestComposition = &applyTxn{
-		kind:        v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION,
-		composition: &v1.PluginApplyChunk{},
-	}
-	ops.mu.Unlock()
+	ops.forward = &forwardingGoal{txn: &applyTxn{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION, composition: &v1.PluginApplyChunk{}}, done: true}
 	ops.applyMu.Unlock()
 
 	if len(advSet.LiveRoutes(ownerA)) != 1 {
 		t.Fatalf("expected 1 live route before drain expiry")
 	}
 	// Advance past drainDeadline: DrainLocalSIDs must reconcile the independently
-	// advertised route and withdraw it even though compositionValid is true.
+	// advertised route and withdraw it even with a composition installed.
 	if err := ops.DrainLocalSIDs(context.Background(), f.clock.Add(drainDeadline+time.Second)); err != nil {
 		t.Fatalf("DrainLocalSIDs: %v", err)
 	}

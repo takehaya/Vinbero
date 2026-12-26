@@ -1,0 +1,91 @@
+package cplane
+
+import (
+	"testing"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+)
+
+func TestCompositionWriteRetriesLeaveALaterAdvertisementAlone(t *testing.T) {
+	p, adv, _, _ := compositionVPNFixture(t)
+	f := p.services.maps.(*serviceFake)
+	f.failOn = "10.0.0.1/32"
+	c := desiredComposition(2)
+	c.MupUplinks, c.EvpnForwards = nil, nil
+	if err := putComposition(p, c); err == nil {
+		t.Fatal("missing write failure")
+	}
+	if err := declareAdvertise(t, p, strictRoute("10.9.0.0/24")); err != nil {
+		t.Fatal(err)
+	}
+	a, w := adv.counts()
+	for range 3 {
+		p.RetryPending()
+	}
+	if after, withdrawn := adv.counts(); after != a || withdrawn != w || p.advertise.LiveCount(p.owner) != 1 {
+		t.Fatalf("later advertisement changed: %d adds, %d withdrawals", after-a, withdrawn-w)
+	}
+	f.failOn = ""
+	p.RetryPending()
+	if _, applied, _ := p.OutputState(); applied != 2 {
+		t.Fatalf("forwarding stopped at revision %d", applied)
+	}
+}
+
+func TestCompositionRejectsDuplicateBeforeWithdrawal(t *testing.T) {
+	p, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	c := desiredComposition(2)
+	c.MupUplinks, c.EvpnForwards = nil, nil
+	c.ForwardingHeadends = append(c.ForwardingHeadends, c.ForwardingHeadends[0])
+	a, w := adv.counts()
+	if err := putComposition(p, c); err == nil || acceptedWaiting(err) {
+		t.Fatalf("duplicate accepted: %v", err)
+	}
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if after, withdrawn := adv.counts(); after != a || withdrawn != w {
+		t.Fatal("refusal changed the previous revision")
+	}
+}
+
+func TestCompositionCountsServicesAgainstGroupsAndHeadends(t *testing.T) {
+	p, _ := compositionOps(t)
+	p.quotas.MaxHeadendEntries = 4
+	if err := putComposition(p, desiredComposition(1)); err != nil {
+		t.Fatal(err)
+	}
+	if putGroupsKept(t, p, grp("another", [2]byte{2, 1})) == "" {
+		t.Fatal("group spent the quota already used by services")
+	}
+	if err := putChunk(p, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4, &v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{headendIn("", "10.0.0.2/32", "fd00:a::1"), headendIn("", "10.0.0.3/32", "fd00:a::1")}}); err == nil {
+		t.Fatal("headends spent the quota already used by services")
+	}
+}
+
+func TestCompositionWithdrawalHoldsOnlyThePrune(t *testing.T) {
+	p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24", "10.8.0.0/24")
+	f := p.services.maps.(*serviceFake)
+	routes := m.BgpAdvertisements
+	m.DesiredRevision = 2
+	m.BgpAdvertisements = routes[:1]
+	m.ForwardingHeadends = desiredComposition(2).ForwardingHeadends
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	adv.failWithdraw = "10.7.0.0/24"
+	m.DesiredRevision = 3
+	m.BgpAdvertisements = routes[1:]
+	m.ForwardingHeadends[0].Entry.TriggerPrefix = "10.0.0.2/32"
+	if err := putComposition(p, m); !acceptedWaiting(err) {
+		t.Fatalf("withdrawal: %v", err)
+	}
+	if len(f.v4) != 2 || p.advertise.LiveCount(p.owner) != 2 {
+		t.Fatalf("while waiting: %d headends, %d advertisements", len(f.v4), p.advertise.LiveCount(p.owner))
+	}
+	adv.failWithdraw = ""
+	p.RetryPending()
+	if len(f.v4) != 1 || p.advertise.LiveCount(p.owner) != 1 {
+		t.Fatal("failed to finish pruning")
+	}
+}

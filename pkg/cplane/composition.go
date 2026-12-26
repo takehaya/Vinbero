@@ -3,15 +3,10 @@ package cplane
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
-	"slices"
-	"strings"
 
 	gp "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -20,7 +15,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
 	"github.com/takehaya/vinbero/sdk/go/cplane/gobgppath"
-	"google.golang.org/protobuf/proto"
 )
 
 func compositionCount(m *v1.PluginApplyChunk) int {
@@ -90,6 +84,7 @@ func outputSegment(i int, raw string) (netip.Addr, error) {
 }
 
 type compositionDesired struct {
+	serviceCount int
 	// v4 and v6 carry the VRF id their names resolved to when the
 	// composition was normalized.
 	v4, v6  []declaredHeadend
@@ -293,6 +288,7 @@ func (p *PluginOps) validateCompositionConflicts(out *compositionDesired) error 
 	if err != nil {
 		return err
 	}
+	out.serviceCount = len(us) + peerCount + macCount
 	if len(out.v4)+len(out.v6)+len(us)+peerCount+macCount > p.quotas.MaxHeadendEntries && p.quotas.MaxHeadendEntries >= 0 {
 		return fmt.Errorf("forwarding quota exceeded")
 	}
@@ -317,19 +313,10 @@ func (p *PluginOps) normalizeBgpAdvertisement(a *v1.PluginBgpAdvertisement) (Adv
 	if !contextFamily(c, string(r.Family)) {
 		return AdvertisedRoute{}, fmt.Errorf("advertised family outside context")
 	}
-	if r, err = p.guard.resolveAdvertised(r); err != nil {
-		return AdvertisedRoute{}, err
-	}
-	if r, err = p.bindOwnedAdvertisementSID(r, true); err != nil {
-		return AdvertisedRoute{}, err
-	}
-	if r, err = normalizeAdvertised(r); err != nil {
-		return AdvertisedRoute{}, err
-	}
-	return p.advertise.canonicalize(r)
+	return r, nil
 }
 
-func (p *PluginOps) normalizeComposition(m *v1.PluginApplyChunk) (compositionDesired, error) {
+func (p *PluginOps) normalizeForwarding(m *v1.PluginApplyChunk) (compositionDesired, error) {
 	var out compositionDesired
 	if m == nil || m.DesiredRevision == 0 {
 		return out, fmt.Errorf("nonzero desired revision required")
@@ -359,154 +346,33 @@ func (p *PluginOps) normalizeComposition(m *v1.PluginApplyChunk) (compositionDes
 	if err := p.validateCompositionConflicts(&out); err != nil {
 		return out, err
 	}
-	keys := make(map[string]struct{}, len(m.BgpAdvertisements))
+	return out, nil
+}
+func (p *PluginOps) normalizeComposition(m *v1.PluginApplyChunk) (compositionDesired, error) {
+	out, err := p.normalizeForwarding(m)
+	if err != nil {
+		return out, err
+	}
 	for _, a := range m.BgpAdvertisements {
 		r, err := p.normalizeBgpAdvertisement(a)
 		if err != nil {
 			return out, err
 		}
-		if _, dup := keys[r.key()]; dup {
-			return out, fmt.Errorf("advertise: %s %s declared twice", r.Family, r.Prefix)
-		}
-		keys[r.key()] = struct{}{}
 		out.routes = append(out.routes, r)
 	}
 	if len(out.routes) > p.quotas.MaxAdvertisedRoutes && p.quotas.MaxAdvertisedRoutes >= 0 {
 		return out, fmt.Errorf("advertisement quota exceeded")
 	}
-	if err := p.guard.checkAdvertiseSet(out.routes); err != nil {
+	if err := p.checkAdvertiseDeclLocked(out.routes); err != nil {
 		return out, err
 	}
 	return out, nil
-}
-
-func compositionDigest(m *v1.PluginApplyChunk, d compositionDesired) (hash [32]byte, err error) {
-	hashInput := proto.Clone(m).(*v1.PluginApplyChunk)
-	hashInput.DesiredRevision = 0
-	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(hashInput)
-	if err != nil {
-		return hash, err
-	}
-	hasher := sha256.New()
-	_, _ = hasher.Write(raw)
-	for _, u := range d.uplinks {
-		_, _ = fmt.Fprintf(hasher, "/instance=%d", u.instance)
-	}
-	// The VRF ids are derived from the declared names, as the instances are.
-	for _, set := range [][]declaredHeadend{d.v4, d.v6} {
-		for _, h := range set {
-			if h.VRF != 0 {
-				_, _ = fmt.Fprintf(hasher, "/vrf=%s=%d", h.TriggerPrefix, h.VRF)
-			}
-		}
-	}
-	derived, err := json.Marshal(d.routes)
-	if err != nil {
-		return hash, err
-	}
-	_, _ = hasher.Write(derived)
-	copy(hash[:], hasher.Sum(nil))
-	return hash, nil
 }
 
 // applyComposedHeadends writes the composition's headend sets, as the
 // plugin's group "".
 func (p *PluginOps) applyComposedHeadends(d compositionDesired) error {
 	return p.applyHeadendGroups([]groupDeclared{{v4: d.v4, v6: d.v6}})
-}
-
-// applyComposition orders dependents before their forwarding changes. Failure
-// retains ownership and the latest desired set for a bounded retry.
-//
-// With routesSuperseded an ADVERTISE declaration committed after txn says what
-// the plugin advertises, so the composition's own routes are not advertised:
-// the caller re-derives that declaration once the rest is applied.
-func (p *PluginOps) applyComposition(txn *applyTxn, routesSuperseded bool) error {
-	if err := p.payRebuildWithdrawLocked(); err != nil {
-		return err
-	}
-	// The input can be lost while the withdrawal runs (markInputLost takes
-	// only p.mu).
-	if p.isStale(txn) {
-		return errStaleAfterWithdrawal
-	}
-	m := txn.composition
-	d, err := p.normalizeComposition(m)
-	if err != nil {
-		return err
-	}
-	hash, err := compositionDigest(m, d)
-	if err != nil {
-		return err
-	}
-	// A declaration of a replay begun after the restart was decided is the
-	// last that takes restored EVPN entries over: the rest go once it is
-	// applied.
-	p.mu.Lock()
-	sweepRestored := p.restoredSweepDueLocked(txn.inputEpoch)
-	p.mu.Unlock()
-	// An ADVERTISE declaration committed since the composition was applied
-	// is older than this one, which takes the routes back.
-	if p.compositionValid && hash == p.compositionHash && !(p.advertiseDeclHeld && p.advertiseDeclSeq < txn.seq) {
-		if sweepRestored && p.services.holdsRestoredEVPN(p.owner) {
-			return p.sweepRestoredEVPNLocked()
-		}
-		return nil
-	}
-	p.compositionValid = false
-	if p.advertise != nil {
-		if err = p.withdrawAllLocked(context.Background()); err != nil {
-			return err
-		}
-		if p.isStale(txn) {
-			return errStaleAfterWithdrawal
-		}
-	}
-	if p.services == nil && (len(d.uplinks) > 0 || len(d.peers) > 0) {
-		return fmt.Errorf("service output unavailable")
-	}
-	if err = p.services.prune(p.owner, d.uplinks, d.peers); err != nil {
-		return err
-	}
-	if err = p.applyComposedHeadends(d); err != nil {
-		return err
-	}
-	if p.services != nil {
-		err = p.services.apply(p.owner, d.uplinks, d.peers)
-		if sweepRestored && p.services.holdsRestoredEVPN(p.owner) {
-			// The prune above handed the entries this declaration names to
-			// it, whether or not all of them could be written.
-			err = errors.Join(err, p.sweepRestoredEVPNLocked())
-		}
-		if err != nil {
-			return err
-		}
-	}
-	if len(d.routes) > 0 && !routesSuperseded {
-		if err = p.advertiseComposedLocked(d.routes); err != nil {
-			return err
-		}
-	}
-	p.compositionHash = hash
-	p.compositionValid = true
-	return nil
-}
-
-// advertiseComposedLocked advertises a composition's routes, which the
-// composition's apply withdrew every route of the owner before, each on its
-// own in key order: a key another owner leases or BGP refuses fails that
-// route and not the rest. It returns every failure, joined, which leaves the
-// composition to be retried. Called with applyMu held.
-func (p *PluginOps) advertiseComposedLocked(routes []AdvertisedRoute) error {
-	sorted := slices.Clone(routes)
-	slices.SortFunc(sorted, func(a, b AdvertisedRoute) int { return strings.Compare(a.key(), b.key()) })
-	var errs []error
-	for _, r := range sorted {
-		if err := p.advertise.advertiseOne(context.Background(), p.owner, r); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
 }
 
 func decodeAdvertisementNLRI(nlri gp.NLRI, w *v1.PluginBGPPath, r *AdvertisedRoute) error {
@@ -735,196 +601,6 @@ func (p *PluginOps) OutputState() (uint64, uint64, string) {
 	return p.desiredRevision, p.appliedRevision, failure
 }
 
-// A binding edit can change host-derived IDs and attributes without a guest
-// revision. Withdraw dependents and reconcile the latest declaration again.
-func (p *PluginOps) reconcileComposition(ctx context.Context) (int, error) {
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	p.mu.Lock()
-	follows := p.bindingsFollowedLocked()
-	p.mu.Unlock()
-	if !follows {
-		return 0, nil
-	}
-	_, err := p.reconcileCompositionLocked(ctx, unreadyRebuilds)
-	return 0, err
-}
-
-// unreadyMode is what reconcileCompositionLocked does when the input is not
-// ready, as during a replay.
-type unreadyMode int
-
-const (
-	// unreadyRebuilds withdraws every route and applies nothing again.
-	unreadyRebuilds unreadyMode = iota
-	// unreadyDefers leaves the routes as they are and the binding edit
-	// owed to the replay's publication (see ReconcileAdvertised).
-	unreadyDefers
-	// unreadySkips leaves the routes as they are and returns
-	// errInputNotReady, owing nothing: for a caller that is not a binding
-	// edit (DrainLocalSIDs).
-	unreadySkips
-)
-
-// errInputNotReady: the input is not ready, so a composition was not rebuilt
-// (unreadySkips).
-var errInputNotReady = errors.New("composition: the input is not ready")
-
-// reconcileCompositionLocked is reconcileComposition for a caller that holds
-// applyMu and has seen the generation follow bindings. The withdrawal and the
-// re-application run under one hold of it, so no declaration lands between
-// them. It reports whether it rebuilt the composition, which then also put
-// back a later ADVERTISE declaration (restoreNewerAdvertiseLocked). An input
-// that is not ready is handled as unready says.
-func (p *PluginOps) reconcileCompositionLocked(ctx context.Context, unready unreadyMode) (bool, error) {
-	p.mu.Lock()
-	txn := p.latestComposition
-	ready := p.inputReady && p.inputFault == ""
-	if !ready && unready == unreadyDefers {
-		p.bindingReconcileOwed = true
-	}
-	fullyApplied := p.outputFailure == "" && !p.inputCleanupPending &&
-		p.appliedRevision == p.desiredRevision && len(p.pending) == 0
-	p.mu.Unlock()
-	switch {
-	case !ready && unready == unreadyDefers:
-		return true, nil
-	case !ready && unready == unreadySkips:
-		return false, errInputNotReady
-	}
-	// A notification may concern another VRF. Revalidate first and preserve
-	// the complete applied set only if its host-derived values still match.
-	if p.compositionValid && txn != nil && ready && fullyApplied {
-		if desired, err := p.normalizeComposition(txn.composition); err == nil {
-			if digest, err := compositionDigest(txn.composition, desired); err == nil && digest == p.compositionHash {
-				return false, nil
-			}
-		}
-	}
-	saved := p.advertiseDeclStateLocked()
-	applied, deferred, err := p.withdrawAndReapplyLocked(ctx, txn, ready, unready, saved)
-	switch {
-	case deferred && unready == unreadySkips:
-		return false, errInputNotReady
-	case deferred:
-		return true, nil
-	}
-	ready = p.readyAfterWithdrawalLocked(ready, unready != unreadySkips)
-	superseded := saved.newerThan(p.compositionSeq(txn))
-	switch {
-	case ready && superseded && applied:
-		// The re-application put the later declaration back.
-	case ready && superseded:
-		// Reported, and retried (reconcileBindingAdvertisedLocked).
-		_, rerr := p.restoreNewerAdvertiseLocked(saved, p.compositionSeq(txn))
-		err = errors.Join(err, rerr)
-	case p.declSupersededLocked() && !p.declAppliedOverLocked():
-		// The composition that replaced the declaration was not applied,
-		// and a replay can discard it; the declaration then decides the
-		// routes again, so it is kept and its re-derivation owed
-		// (reconcileBindingAdvertisedLocked).
-		p.setAdvertiseReconcileOwed(true)
-	default:
-		// Everything was withdrawn, and nothing declared later puts
-		// routes back.
-		p.forgetAdvertiseDeclLocked()
-	}
-	return true, err
-}
-
-// withdrawAndReapplyLocked withdraws every route of the owner and applies txn
-// again if it may be, reporting whether it tried. A failure of either step
-// holds txn for retry, and a failed withdrawal is repeated first by the
-// retry. A replay that began since the caller looked leaves the routes as
-// they are, before anything is withdrawn (deferred), unless unready says to
-// rebuild; with unreadyDefers it owes the edit too. Called with applyMu held.
-func (p *PluginOps) withdrawAndReapplyLocked(ctx context.Context, txn *applyTxn, ready bool, unready unreadyMode, saved advertiseDeclState) (applied, deferred bool, err error) {
-	reapply := txn != nil && ready && !p.isStale(txn)
-	if txn != nil && ready && !reapply && p.replayBegunSinceLocked(unready) {
-		return false, true, nil
-	}
-	p.compositionValid = false
-	if p.advertise != nil {
-		if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
-			// Owed (withdrawalOwed): repeated by the retry of txn, or on
-			// its own (retryRebuildWithdraw) when there is nothing to
-			// apply.
-			if reapply {
-				p.holdForRetry(txn)
-			}
-			return false, false, err
-		}
-	}
-	// The input can be lost while the withdrawal runs (markInputLost takes
-	// only p.mu); a declaration of the lost input is not applied.
-	if reapply && p.isStale(txn) {
-		reapply = false
-	}
-	if !reapply {
-		return false, false, nil
-	}
-	restoreErr, err := p.applyCompositionTxnWithLocked(txn, saved)
-	if err != nil {
-		p.holdForRetry(txn)
-		return true, false, errors.Join(err, restoreErr)
-	}
-	// A retry an earlier rebuild of txn held is done. A later declaration
-	// that could not be put back is retried on its own.
-	p.dropPending(txn.kind, txn.seq)
-	return true, false, restoreErr
-}
-
-// readyAfterWithdrawalLocked looks at the input again once a rebuild
-// withdrew, as either move takes only p.mu. A replay that began meanwhile is
-// owed the edit, and a later ADVERTISE declaration is still put back, as
-// ADVERTISE routes follow an edit during a replay; an input lost meanwhile
-// puts back nothing. Without owe (a drain, not a binding edit) nothing is
-// owed. Called with applyMu held; it takes p.mu.
-func (p *PluginOps) readyAfterWithdrawalLocked(ready, owe bool) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !ready || p.inputFault != "" {
-		return false
-	}
-	if !p.inputReady && owe {
-		p.bindingReconcileOwed = true
-	}
-	return true
-}
-
-// replayBegunSinceLocked reports whether the input stopped being ready, for a
-// caller that does not rebuild then (unready); a binding edit's
-// (unreadyDefers) is owed to the replay's publication (replayBegunLocked).
-// Called with applyMu held; it takes p.mu.
-func (p *PluginOps) replayBegunSinceLocked(unready unreadyMode) bool {
-	switch unready {
-	case unreadyDefers:
-		return p.replayBegunLocked()
-	case unreadySkips:
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return !p.inputReady
-	}
-	return false
-}
-
-// replayBegunLocked reports whether the input stopped being ready, and owes
-// the binding edit to the replay's publication if so. Called with applyMu
-// held; it takes p.mu.
-func (p *PluginOps) replayBegunLocked() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.inputReady {
-		return false
-	}
-	p.bindingReconcileOwed = true
-	return true
-}
-
-// errStaleAfterWithdrawal: the declaration being applied went stale while
-// the owner's routes were withdrawn first, so the rest of it is not applied.
-var errStaleAfterWithdrawal = errors.New("composition: the input changed while the plugin's routes were withdrawn")
-
 // payRebuildWithdrawLocked repeats a withdrawal of every route of the owner
 // that failed (withdrawalOwed): a composition rebuild's, or one by an
 // instance of the plugin before this one. Called with applyMu held.
@@ -940,16 +616,4 @@ func (p *PluginOps) payRebuildWithdrawLocked() error {
 // instance of the plugin owes what one before it failed to withdraw.
 func (p *PluginOps) withdrawalOwed() bool {
 	return p.advertise != nil && p.advertise.WithdrawalOwed(p.owner)
-}
-
-// compositionSeq is the commit sequence of the newest composition: txn, or
-// one applied after it.
-func (p *PluginOps) compositionSeq(txn *applyTxn) uint64 {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	seq := p.lastApplied[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION]
-	if txn != nil && txn.seq > seq {
-		seq = txn.seq
-	}
-	return seq
 }

@@ -41,12 +41,10 @@ type PluginOps struct {
 	vrfs                             vrf.Directory
 	desiredRevision, appliedRevision uint64
 	outputFailure                    string
-	compositionHash                  [32]byte
-	compositionValid                 bool
-	// advertisedIndependently is true when the owner's current live routes in
-	// p.advertise were installed by PLUGIN_APPLY_KIND_ADVERTISE rather than
-	// PLUGIN_APPLY_KIND_COMPOSITION. Guarded by applyMu.
-	advertisedIndependently bool
+	forward                          *forwardingGoal // protected by applyMu
+	composed                         bool
+	serviceEntries                   int
+	forwardPending                   bool // protected by mu
 	// advertiseDecl is the ADVERTISE declaration the owner's routes came
 	// from, as the plugin wrote it, and advertiseDeclHeld whether
 	// there is one. A binding edit re-derives from it rather than from the
@@ -89,8 +87,8 @@ type PluginOps struct {
 	retrying map[v1.PluginApplyKind]*applyTxn
 	// appliedSIDs is the plugin's local SID addresses after its last local
 	// SID apply (reconcileAfterLocalSIDsLocked). Guarded by applyMu.
-	appliedSIDs                map[netip.Addr]struct{}
-	latestComposition          *applyTxn
+	appliedSIDs map[netip.Addr]struct{}
+
 	strictInputs               bool
 	inputReady, inputReplaying bool
 	inputFault                 string
@@ -884,6 +882,7 @@ func (p *PluginOps) RetryPending() {
 		}
 		// A plugin whose routes come from ADVERTISE alone re-derives
 		// them during a replay too (bindingEditWaitsLocked).
+		p.retryForwarding()
 		p.retryAdvertiseReconcile()
 		return
 	}
@@ -894,6 +893,7 @@ func (p *PluginOps) RetryPending() {
 		// A generation that stopped and keeps its state follows binding
 		// edits unpublished.
 		p.retryRebuildWithdraw()
+		p.retryForwarding()
 		p.retryAdvertiseReconcile()
 		return
 	}
@@ -928,6 +928,7 @@ func (p *PluginOps) RetryPending() {
 			zap.String("kind", kindName(txn.kind)))
 	}
 	p.retryRebuildWithdraw()
+	p.retryForwarding()
 	p.retryAdvertiseReconcile()
 	p.retryPendingGroups(nil)
 }
@@ -976,7 +977,7 @@ func (p *PluginOps) PendingDeclarations() int {
 	// A fenced generation owes them to its successor, if any
 	// (inheritAdvertiseDecl), not to its own worker. An owner counts once,
 	// however many of its routes wait or are retried.
-	if (p.advertiseReconcileOwed || p.advertiseWaiting > 0) && !p.gen.fenced() {
+	if (p.forwardPending || p.advertiseReconcileOwed || p.advertiseWaiting > 0) && !p.gen.fenced() {
 		n++
 	}
 	if !p.gen.fenced() && p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION] == nil && p.withdrawalOwed() {
@@ -1036,7 +1037,7 @@ func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func() bo
 	// This declaration supersedes anything of the same kind still waiting
 	// to be retried (applySuperseding).
 	if err := p.applySupersedingPausing(txn, pause); err != nil {
-		if p.strictInputs && !errors.Is(err, errBudgetEnded) {
+		if p.strictInputs && !acceptedWaiting(err) && !errors.Is(err, errBudgetEnded) {
 			p.holdForRetry(txn)
 		}
 		return err
@@ -1080,7 +1081,7 @@ func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
 	delete(p.pending, txn.kind)
 	if p.strictInputs && txn.composition != nil {
 		p.desiredRevision = txn.composition.DesiredRevision
-		p.latestComposition = txn
+
 	}
 	published := p.published && (!p.strictInputs || p.inputReady)
 	if !published {
@@ -1222,41 +1223,6 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 	}
 }
 
-func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
-	// The composition is what is retried; a failed re-derivation of a later
-	// declaration is retried on its own (advertiseReconcileOwed).
-	_, err := p.applyCompositionTxnWithLocked(txn, p.advertiseDeclStateLocked())
-	return err
-}
-
-// applyCompositionTxnWithLocked applies txn, with saved the ADVERTISE
-// declaration held before anything was withdrawn. A composition applied
-// after a later ADVERTISE declaration -- a retry, or a rebuild for a binding
-// edit -- leaves its routes to that declaration, and the declaration's routes
-// are advertised again whether or not the rest of it could be applied. It
-// reports the failure of that re-derivation (restoreErr) apart from the
-// composition's own.
-func (p *PluginOps) applyCompositionTxnWithLocked(txn *applyTxn, saved advertiseDeclState) (restoreErr, err error) {
-	superseded := saved.held && saved.seq > txn.seq
-	err = p.applyComposition(txn, superseded)
-	if superseded {
-		_, restoreErr = p.restoreNewerAdvertiseLocked(saved, txn.seq)
-	}
-	p.mu.Lock()
-	if err != nil {
-		p.outputFailure = err.Error()
-	} else {
-		p.outputFailure = ""
-		p.appliedRevision = txn.composition.DesiredRevision
-	}
-	p.mu.Unlock()
-	if err == nil {
-		p.markRoutesReplayed()
-		p.markApplied(txn)
-	}
-	return restoreErr, err
-}
-
 func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
 	if _, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids); err != nil {
 		return fmt.Errorf("apply commit: %w", err)
@@ -1310,7 +1276,7 @@ func (p *PluginOps) reconcileAfterLocalSIDsLocked(allocated []AllocatedSID) {
 	}
 	same := p.appliedSIDs != nil && maps.Equal(sids, p.appliedSIDs)
 	p.appliedSIDs = sids
-	if p.advertise == nil || !p.advertiseDeclHeld || p.declSupersededLocked() || p.newerAdvertiseCommittedLocked() {
+	if p.advertise == nil || !p.advertiseDeclHeld || p.newerAdvertiseCommittedLocked() {
 		return
 	}
 	if same && p.index != nil {
@@ -1383,18 +1349,23 @@ func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {
 	// The declaration is accepted: it replaces the one the routes came
 	// from, whatever part of it can go out now.
 	p.holdAdvertiseDeclLocked(txn.routes, txn.seq)
-	p.advertisedIndependently = len(txn.routes) > 0
+
+	p.composed = false
+	p.markRoutesReplayed()
+	p.markApplied(txn)
+	return p.applyStandingRoutesLocked()
+}
+func (p *PluginOps) applyStandingRoutesLocked() error {
 	n, err := p.reconcileAdvertisedLocked(context.Background(), reconcileMode{fromDecl: true, replaces: true})
 	p.setAdvertiseReconcileOwed(err != nil)
 	p.mu.Lock()
 	waiting := p.advertiseWaiting
 	p.mu.Unlock()
 	p.logger.Info("plugin advertisement set applied",
-		zap.Int("declared", len(txn.routes)),
+		zap.Int("declared", len(p.advertiseDecl)),
 		zap.Int("waiting", waiting),
 		zap.Int("withdrawn", n))
-	p.markRoutesReplayed()
-	p.markApplied(txn)
+
 	if waiting > 0 || err != nil {
 		reason := errors.Join(p.advertiseWaitReason, err)
 		if reason == nil {
@@ -1402,7 +1373,7 @@ func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {
 			// that shares its RD (trimToVRFCaps, onePerKey).
 			reason = errors.New("advertise: routes wait for room under their VRF's cap or for a key another VRF of their RD holds")
 		}
-		return &RoutesWaitingError{Declared: len(txn.routes), Waiting: waiting, Err: reason}
+		return &RoutesWaitingError{Declared: len(p.advertiseDecl), Waiting: waiting, Err: reason}
 	}
 	return nil
 }
@@ -1416,10 +1387,14 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
 	}
-	res, err := p.headend.ApplySet(p.owner, af, resolved[0], p.quotas.MaxHeadendEntries)
+	res, err := p.headend.ApplySet(p.owner, af, resolved[0], p.headendQuota())
 	release()
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
+	}
+	if p.forward != nil {
+		p.forward.done = false
+		p.setForwardingPending(true)
 	}
 	p.logger.Info("plugin desired set applied",
 		zap.String("family", af.String()),
@@ -1699,27 +1674,7 @@ func (p *PluginOps) isStale(txn *applyTxn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady)) || txn.seq < p.lastDesired[txn.kind] || (txn.seq != 0 && txn.seq < p.lastApplied[txn.kind]) ||
-		p.supersededByComposition(txn)
-}
-
-// supersededByComposition reports whether txn is an ADVERTISE declaration
-// committed before a composition that was applied or committed since: the
-// composition is the newer statement of the routes, and a retry of txn would
-// undo it, also over one that failed part way. The caller holds p.mu.
-func (p *PluginOps) supersededByComposition(txn *applyTxn) bool {
-	return txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && txn.seq != 0 &&
-		txn.seq < p.newestCompositionLocked()
-}
-
-// newestCompositionLocked is the commit sequence of the newest composition
-// applied, or committed and still to be applied (latestComposition: a replay
-// that began discarded the ones before it). The caller holds p.mu.
-func (p *PluginOps) newestCompositionLocked() uint64 {
-	seq := p.lastApplied[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION]
-	if p.latestComposition != nil {
-		seq = max(seq, p.latestComposition.seq)
-	}
-	return seq
+		(txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && txn.seq != 0 && txn.seq < p.advertiseDeclSeq)
 }
 
 // markApplied records this transaction as the newest of its kind, once its
@@ -1782,14 +1737,14 @@ func (p *PluginOps) BeginInstance() {
 	p.resetLocalSIDNoticesLocked()
 	p.published = false
 	if p.strictInputs {
-		p.latestComposition = nil
+
 		if !p.inputCleanupPending {
 			p.dropRecoveryRequestLocked()
 		}
 		p.desiredRevision = 0
 		p.appliedRevision = 0
 		p.outputFailure = ""
-		p.compositionValid = false
+
 		p.inputEpoch++
 		p.inputReady = false
 		p.inputReplaying = true
@@ -2014,8 +1969,7 @@ func (p *PluginOps) fenceLocked() {
 	p.inputReady = false
 	p.inputReplaying = false
 	p.published = false
-	p.compositionValid = false
-	p.latestComposition = nil
+
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
 	p.pending = nil
@@ -2179,7 +2133,7 @@ func (p *PluginOps) hasStrictInputFault() bool {
 func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	p.compositionValid = false
+	p.discardForwardingLocked()
 	p.mu.Lock()
 	p.clearGroupsLocked()
 	p.mu.Unlock()
@@ -2291,7 +2245,7 @@ func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desir
 	// routes naming a SID that changes are withdrawn, each on its own; the
 	// rest are not touched, so one that BGP would refuse to take again
 	// cannot fail the local SID set.
-	p.compositionValid = false
+
 	n, _, err := p.advertise.WithdrawExcept(ctx, p.owner, routeKeys(keep))
 	if err != nil && n > 0 {
 		// A later commit can keep the original SIDs. Even then its
@@ -2332,7 +2286,7 @@ func (p *PluginOps) withdrawAddressesLocked(ctx context.Context, drop map[netip.
 		p.keepDeclaredLocked(retained)
 		return nil
 	}
-	p.compositionValid = false
+
 	_, _, err := p.advertise.WithdrawExcept(ctx, p.owner, routeKeys(keep))
 	if err == nil {
 		p.keepDeclaredLocked(retained)
@@ -2340,29 +2294,9 @@ func (p *PluginOps) withdrawAddressesLocked(ctx context.Context, drop map[netip.
 	return err
 }
 
-// usesCompositionLocked reports whether the owner's routes come from a
-// composition, or are what a composition rebuild still owes withdrawing.
-// Without an ADVERTISE declaration the live routes of a plugin with an input
-// policy are a composition's, though the host may not remember it: one
-// partly applied, one a replay has not restated yet, or the predecessor's
-// this generation took over. Called with applyMu and mu held.
-func (p *PluginOps) usesCompositionLocked() bool {
-	if !p.strictInputs {
-		return false
-	}
-	if p.latestComposition != nil || p.compositionValid || p.withdrawalOwed() {
-		return true
-	}
-	return !p.advertiseDeclHeld && p.advertise != nil && p.advertise.LiveCount(p.owner) > 0
-}
-
-// bindingEditWaitsLocked reports whether a binding edit, or its retry, waits
-// for the replay's publication: the input of a plugin whose routes come from
-// a composition is being replayed, or it failed. Called with applyMu and mu
-// held.
 func (p *PluginOps) bindingEditWaitsLocked() bool {
 	return p.strictInputs && !p.inputReady &&
-		(p.usesCompositionLocked() || p.inputFault != "" || p.inputCleanupPending)
+		(p.inputFault != "" || p.inputCleanupPending)
 }
 
 // ReconcileAdvertised re-derives what this plugin originates and applies
@@ -2380,21 +2314,13 @@ func (p *PluginOps) bindingEditWaitsLocked() bool {
 // It is called when a binding changes, so the derived values follow the
 // operator's edit rather than the plugin's schedule.
 //
-// What it re-derives is the plugin's last applied ADVERTISE declaration, not
-// what is still on the wire, so a route an unbind withdrew comes back when
-// the binding does. A re-derivation that fails is retried (RetryPending). A
-// plugin with an input policy that uses a composition and whose input is not
-// ready -- a replay is running -- keeps what it has until the replay is
-// published, and the edit is applied then (Manager.publish): the composition
-// is re-applied from the replay's declaration, held until then, so a
-// withdrawal now would leave nothing on the wire for the replay's length. So
-// does one whose input failed, until the cleanup and the replay after it.
+// The last accepted declaration follows binding changes even during replay.
 func (p *PluginOps) ReconcileAdvertised(ctx context.Context, vrfs ...string) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	follows := p.bindingsFollowedLocked()
-	usesComposition := p.usesCompositionLocked()
+
 	waiting := follows && p.bindingEditWaitsLocked()
 	if waiting {
 		p.bindingReconcileOwed = true
@@ -2403,21 +2329,15 @@ func (p *PluginOps) ReconcileAdvertised(ctx context.Context, vrfs ...string) (in
 	if !follows || waiting {
 		return 0, nil
 	}
-	if !usesComposition {
-		if len(vrfs) > 0 && p.index != nil && !p.declSupersededLocked() && !p.newerAdvertiseHeldLocked() && !p.withdrawalOwed() {
-			return p.refreshVRFsLocked(ctx, vrfs)
-		}
-		return p.reconcileBindingAdvertisedLocked(ctx)
+	if len(vrfs) > 0 && p.index != nil && !p.newerAdvertiseHeldLocked() && !p.withdrawalOwed() {
+		return p.refreshVRFsLocked(ctx, vrfs)
 	}
-	// A composition carries the plugin's other outputs; an ADVERTISE
-	// declaration committed after it is where the routes come from. A
-	// rebuild re-derived that declaration already.
-	rebuilt, cerr := p.reconcileCompositionLocked(ctx, unreadyDefers)
-	if rebuilt || !p.advertiseDeclHeld {
-		return 0, cerr
+	var fwdErr error
+	if len(vrfs) == 0 {
+		fwdErr = p.refreshForwardingLocked()
 	}
 	n, err := p.reconcileBindingAdvertisedLocked(ctx)
-	return n, errors.Join(cerr, err)
+	return n, errors.Join(fwdErr, err)
 }
 
 // reconcileMode says what reconcileAdvertisedLocked re-derives.
@@ -2569,7 +2489,9 @@ func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, mode recon
 			errs = append(errs, err)
 			continue
 		}
-		keep = append(keep, resolved)
+		if candidate, ok := p.behindBarrier(resolved); ok {
+			keep = append(keep, candidate)
+		}
 	}
 	// The cap is the binding's, so a binding that lowered it makes the set
 	// the plugin already holds too large. Refusing here would leave every
@@ -2649,7 +2571,7 @@ func (p *PluginOps) resolveOneLocked(r AdvertisedRoute, mode reconcileMode, live
 	// still claims: a plugin that released its local SID, or was
 	// re-registered without the claim, stops advertising the route on the
 	// next reconcile, the same bound the apply path applies.
-	resolved, err = p.bindOwnedAdvertisementSID(resolved, false)
+	resolved, err = p.bindOwnedAdvertisementSID(resolved, p.composed)
 	if err != nil {
 		if p.advertisedSIDOnce(r, liveSIDs) {
 			return r, waitSIDGone, err
@@ -2740,13 +2662,7 @@ func liveSIDKeysOf(live []AdvertisedRoute) map[string]struct{} {
 // BGP refuses leaves that route out. A route already on the wire as it
 // resolves is not advertised again.
 //
-// The input can be lost meanwhile (markInputLost takes only p.mu), and a
-// composition committed (recordCommitLocked, under p.mu too), which is the
-// newer statement of the routes. Both are looked at before each
-// advertisement, and either stops the apply: the input's cleanup withdraws
-// the rest, and the composition's apply, or the retry of the edit
-// (declSupersededLocked), decides them. It returns the routes the owner
-// originates after it. Called with applyMu held.
+// Check for input loss before each advertisement. Called with applyMu held.
 func (p *PluginOps) applyReconciledLocked(ctx context.Context, keep, held []AdvertisedRoute, mode reconcileMode) ([]AdvertisedRoute, error) {
 	if mode.withdrawOnly {
 		return p.withdrawUnchangedLocked(ctx, keep, held)
@@ -2835,17 +2751,11 @@ func (p *PluginOps) withdrawUnchangedLocked(ctx context.Context, keep, held []Ad
 	return p.advertise.LiveRoutes(p.owner), err
 }
 
-// reconcileStopLocked is what stops a re-derivation before its next
-// advertisement: the plugin's input was lost, or a composition committed
-// since replaced the declaration the routes come from. Called with applyMu
-// held.
 func (p *PluginOps) reconcileStopLocked() error {
 	if p.inputLost() {
 		return errInputLostDuringMove
 	}
-	if p.declSupersededLocked() {
-		return errSupersededDuringMove
-	}
+
 	return nil
 }
 
@@ -2894,11 +2804,6 @@ func withdrawnPrefixes(held, keep []AdvertisedRoute) int {
 // errInputLostDuringMove: the plugin's input was lost, so its routes are not
 // advertised under the new values; the input's cleanup withdraws them.
 var errInputLostDuringMove = errors.New("advertise: the plugin's input was lost while its routes were re-derived")
-
-// errSupersededDuringMove: a composition committed while the routes were
-// re-derived replaced the declaration they come from; the composition, or
-// the retry of the edit, decides them.
-var errSupersededDuringMove = errors.New("advertise: a composition replaced the declaration while its routes were re-derived")
 
 // inputLost reports whether the input of a plugin with an input policy
 // failed. It takes p.mu.
@@ -2960,7 +2865,7 @@ func prefersRoute(r, cur AdvertisedRoute, live string, isLive bool) bool {
 func (p *PluginOps) Flush() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	p.compositionValid = false
+	p.discardForwardingLocked()
 	// Nothing declared before the flush may come back after it.
 	p.mu.Lock()
 	p.clearGroupsLocked()

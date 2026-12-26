@@ -1,0 +1,336 @@
+package cplane
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"reflect"
+
+	"github.com/takehaya/vinbero/pkg/headend"
+)
+
+// A goal outlives a replay or a later advertisement. Only the routes of
+// its own declaration wait for it. A rejected composition never gets here.
+type forwardingGoal struct {
+	txn      *applyTxn
+	desired  compositionDesired
+	done     bool
+	added    bool
+	pruned   bool
+	reserved map[headendOutput]string
+}
+
+func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
+	d := goal.desired
+	if p.services == nil && (len(d.uplinks) > 0 || len(d.peers) > 0) {
+		return errors.New("service output unavailable")
+	}
+	resolved, release, err := holdDeclared(p.vrfs, d.v4, d.v6)
+	if err != nil {
+		return err
+	}
+	defer release()
+	g, err := p.groups.begin([]groupReplace{{v4: resolved[0], v6: resolved[1]}})
+	if err != nil {
+		return err
+	}
+	if err = p.checkForwardingQuotaLocked(g, d.serviceCount); err != nil {
+		return err
+	}
+	goal.reserved = g.claimed
+	for o := range g.claimed {
+		if err = p.headend.CheckReplacement(p.owner, o.af, o.id, false, true); err != nil {
+			return err
+		}
+	}
+	for _, u := range d.uplinks {
+		gate := u.gate()
+		af, prefix, _, err := gateEntry(gate.endpoint)
+		if err != nil {
+			return err
+		}
+		id := headend.ID{VRF: gate.vrf, Prefix: prefix}
+		if key := p.groups.byOutput[headendOutput{af: af, id: id}]; key != "" {
+			return fmt.Errorf("MUP gate %s held by group %q", id, key)
+		}
+		goal.reserved[headendOutput{af: af, id: id}] = "gate"
+		if err = p.headend.CheckReplacement(p.owner, af, id, true, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *PluginOps) checkForwardingQuotaLocked(g *groupTxn, services int) error {
+	quota := p.quotas.MaxHeadendEntries
+	if quota < 0 {
+		return nil
+	}
+	count := len(p.groups.byOutput) + len(g.claimed) + services
+	for k := range g.next {
+		if old := p.groups.groups[k]; old != nil {
+			count -= len(old.headends)
+		}
+	}
+	if count > quota {
+		return &QuotaError{What: "forwarding entries", Declared: count, Quota: quota}
+	}
+	return nil
+}
+
+func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
+	d, err := p.normalizeComposition(txn.composition)
+	goal := &forwardingGoal{txn: txn, desired: d}
+	if err == nil {
+		err = p.checkForwardingLocked(goal)
+	}
+	if err != nil {
+		p.mu.Lock()
+		p.outputFailure = err.Error()
+		p.mu.Unlock()
+		return err
+	}
+	if p.isStale(txn) {
+		return nil
+	}
+	p.forward = goal
+	p.setForwardingPending(true)
+	if !p.advertiseDeclHeld || p.advertiseDeclSeq < txn.seq {
+		p.holdAdvertiseDeclLocked(d.routes, txn.seq)
+		p.composed = true
+
+	}
+	p.markApplied(txn)
+	return p.finishForwardingLocked()
+}
+
+func (p *PluginOps) setForwardingPending(owed bool) {
+	p.mu.Lock()
+	p.forwardPending = owed
+	p.mu.Unlock()
+}
+
+func (p *PluginOps) retryForwarding() {
+	p.mu.Lock()
+	due := p.forwardPending
+	p.mu.Unlock()
+	if !due {
+		return
+	}
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	p.mu.Lock()
+	ready := p.gen.followsBindings() && !p.bindingEditWaitsLocked()
+	p.mu.Unlock()
+	if ready && p.forward != nil && !p.forward.done {
+		_ = p.finishForwardingLocked()
+	}
+}
+
+// While forwarding is incomplete leave old values under their original
+// keys. Once pruning has begun only unchanged values can stay.
+func (p *PluginOps) behindBarrier(r AdvertisedRoute) (AdvertisedRoute, bool) {
+	if p.forward == nil || p.forward.done || p.forward.added || !p.composed || p.advertiseDeclSeq != p.forward.txn.seq {
+		return r, true
+	}
+	h, ok := p.advertise.liveRoute(p.owner, r.key())
+	if !ok || h.id() != r.id() {
+		return r, false
+	}
+	if reflect.DeepEqual(h, r) {
+		return r, true
+	}
+	if p.forward.pruned || !reflect.DeepEqual(h.RouteTargets, r.RouteTargets) || p.sidIsOwned(h) != nil {
+		return r, false
+	}
+	return h, true
+}
+
+func (p *PluginOps) finishForwardingLocked() error {
+	goal := p.forward
+	current := p.composed && p.advertiseDeclSeq == goal.txn.seq
+	var err error
+	if p.advertise != nil && (current || p.index != nil && len(p.index.withdrawing) > 0) {
+		_, err = p.reconcileAdvertisedLocked(context.Background(), reconcileMode{fromDecl: true, replaces: true})
+		if p.index == nil || len(p.index.withdrawing) == 0 {
+			err = nil
+		}
+	} else if p.withdrawalOwed() {
+		err = p.payRebuildWithdrawLocked()
+	}
+	if err != nil && current && !goal.added && !p.inputLost() {
+		if addErr := p.addForwardingLocked(goal); addErr == nil {
+			goal.added = true
+			// The withdrawal remains owed. The new routes can now go out.
+			err = errors.Join(err, p.applyStandingRoutesLocked())
+		} else {
+			err = errors.Join(err, addErr)
+		}
+	} else if err == nil && !p.inputLost() {
+		err = p.writeForwardingLocked(goal)
+	}
+	if p.inputLost() {
+		return errInputLostDuringMove
+	}
+	if err != nil {
+		if current && goal.pruned && p.advertise != nil {
+			_, withdrawErr := p.reconcileAdvertisedLocked(context.Background(), reconcileMode{fromDecl: true, replaces: true})
+			err = errors.Join(err, withdrawErr)
+		}
+		p.mu.Lock()
+		p.outputFailure = err.Error()
+		waiting := p.advertiseWaiting
+		p.mu.Unlock()
+		return &RoutesWaitingError{Declared: len(goal.desired.routes), Waiting: waiting, Err: err}
+	}
+	goal.done = true
+	p.mu.Lock()
+	p.forwardPending = false
+	p.appliedRevision = goal.txn.composition.DesiredRevision
+	if p.appliedRevision == p.desiredRevision {
+		p.outputFailure = ""
+	}
+	p.mu.Unlock()
+	if !current || p.advertise == nil {
+		return nil
+	}
+	p.markRoutesReplayed()
+	return p.applyStandingRoutesLocked()
+}
+
+func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
+	d := goal.desired
+	goal.pruned = true
+	if err := p.services.prune(p.owner, d.uplinks, d.peers); err != nil {
+		return err
+	}
+	if err := p.applyComposedHeadends(d); err != nil {
+		return err
+	}
+	if p.services == nil {
+		return nil
+	}
+	err := p.services.apply(p.owner, d.uplinks, d.peers)
+	p.mu.Lock()
+	sweep := p.restoredSweepDueLocked(goal.txn.inputEpoch)
+	p.mu.Unlock()
+	if sweep && p.services.holdsRestoredEVPN(p.owner) {
+		err = errors.Join(err, p.sweepRestoredEVPNLocked())
+	}
+	if err == nil {
+		p.serviceEntries = d.serviceCount
+	}
+	return err
+}
+
+func (p *PluginOps) remainingQuota(services int) int {
+	if p.quotas.MaxHeadendEntries < 0 {
+		return -1
+	}
+	return max(0, p.quotas.MaxHeadendEntries-services)
+}
+func (p *PluginOps) headendQuota() int {
+	n := p.serviceEntries
+	if p.forward != nil && !p.forward.done {
+		n = max(n, p.forward.desired.serviceCount)
+	}
+	return p.remainingQuota(n)
+}
+
+// Groups must leave room for the accepted composition even when only
+// part of its forwarding has reached the maps.
+func (p *PluginOps) checkReservedLocked(g *groupTxn) error {
+	goal := p.forward
+	if goal == nil || goal.done {
+		return nil
+	}
+	for o := range g.claimed {
+		if _, held := goal.reserved[o]; held {
+			return fmt.Errorf("headend %s is reserved by the composition", o.id)
+		}
+	}
+	d := goal.desired
+	n := d.serviceCount + len(d.v4) + len(d.v6)
+	if old := p.groups.groups[""]; old != nil {
+		n -= len(old.headends)
+	}
+	return p.checkForwardingQuotaLocked(g, n)
+}
+func (p *PluginOps) discardForwardingLocked() {
+	p.forward = nil
+	p.serviceEntries = 0
+	p.setForwardingPending(false)
+}
+
+// A full refresh also follows changes to the host's forwarding identifiers.
+// A VRF binding notification only changes the advertised routes.
+func (p *PluginOps) refreshForwardingLocked() error {
+	goal := p.forward
+	if goal == nil || !goal.done {
+		return nil
+	}
+	raw := goal.txn.composition
+	if len(raw.MupUplinks)+len(raw.ForwardingHeadends) == 0 {
+		return nil
+	}
+	d, err := p.normalizeForwarding(raw)
+	if err != nil {
+		return err
+	}
+	old := goal.desired
+	d.routes = old.routes
+	if reflect.DeepEqual(old, d) {
+		return nil
+	}
+	next := &forwardingGoal{txn: goal.txn, desired: d}
+	if err = p.checkForwardingLocked(next); err != nil {
+		return err
+	}
+	p.forward = next
+	p.setForwardingPending(true)
+	return p.finishForwardingLocked()
+}
+
+// A failed withdrawal delays removals. Keep the old headends in the
+// composition group and write services without pruning their old keys.
+// Leave the barrier closed if both sets cannot fit at once.
+func (p *PluginOps) addForwardingLocked(goal *forwardingGoal) error {
+	d := goal.desired
+	if old := p.groups.groups[""]; old != nil {
+		for o, e := range old.headends {
+			if kind, keep := goal.reserved[o]; keep && kind != "gate" {
+				continue
+			}
+			name, ok := heldVRFName(p.vrfs, o.id.VRF)
+			if !ok {
+				return fmt.Errorf("VRF %d no longer exists", o.id.VRF)
+			}
+			h := declaredHeadend{HeadendDesired: o.desired(&e), VRFName: name}
+			if o.af == AFv4 {
+				d.v4 = append(d.v4, h)
+			} else {
+				d.v6 = append(d.v6, h)
+			}
+		}
+	}
+	n := len(p.groups.byOutput) + len(d.v4) + len(d.v6) + d.serviceCount + p.serviceEntries
+	if old := p.groups.groups[""]; old != nil {
+		n -= len(old.headends)
+	}
+	if q := p.quotas.MaxHeadendEntries; q >= 0 && n > q {
+		return &QuotaError{What: "forwarding entries", Declared: n, Quota: q}
+	}
+	if err := p.applyComposedHeadends(d); err != nil {
+		return err
+	}
+	if d.serviceCount == 0 {
+		return nil
+	}
+	s := p.services
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.updateUplinks(p.owner, d.uplinks, true, false); err != nil {
+		return err
+	}
+	return s.updateEVPN(p.owner, d.peers, true, false)
+}

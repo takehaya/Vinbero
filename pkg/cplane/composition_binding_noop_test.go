@@ -36,8 +36,8 @@ func TestCompositionBindingReconcilePreservesUnchangedAdvertisement(t *testing.T
 		t.Fatalf("old binding remained advertised: %+v", routes)
 	}
 	bindings.remove(testVRF)
-	if _, err := p.ReconcileAdvertised(t.Context()); err == nil {
-		t.Fatal("missing binding unexpectedly accepted")
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
 	}
 	if p.advertise.LiveCount(p.owner) != 0 {
 		t.Fatal("revoked binding retained its old advertisement")

@@ -111,7 +111,7 @@ func (s *groupStore) restored() []string {
 func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	p.compositionValid = false
+
 	p.mu.Lock()
 	p.clearGroupsLocked()
 	p.mu.Unlock()
