@@ -313,9 +313,19 @@ func (m *ResourceManager) applyIRBNetlink(
 		}
 	}
 
+	setMAC := m.needMACSet(brLink, params.mac)
+	// Read only this bridge just before the move. Do it before setting
+	// the MAC: restoring the old MAC after a failed read cannot restore
+	// the neighbours flushed by the change.
+	before, err := listLinkAddrs(brLink, netlink.FAMILY_ALL)
+	if err != nil {
+		return nil, fmt.Errorf("list the addresses of %s: %w", bridgeName, err)
+	}
+	had := prefixSet(before)
+
 	// Lock BR_SET_MAC_ADDR before enslaving so bridge MAC stays fixed across
 	// port churn (needMACSet).
-	if m.needMACSet(brLink, params.mac) {
+	if setMAC {
 		if err := netlink.LinkSetHardwareAddr(brLink, params.mac); err != nil {
 			return nil, fmt.Errorf("set hardware addr on bridge %s: %w", bridgeName, err)
 		}
@@ -323,17 +333,6 @@ func (m *ResourceManager) applyIRBNetlink(
 			rollbackSteps = append(rollbackSteps, func() { _ = netlink.LinkSetHardwareAddr(brLink, prevMAC) })
 		}
 	}
-
-	// Read this bridge's addresses in one strict-check dump right before its
-	// move: a master change below takes the IPv6 ones off for a moment
-	// (keepListedIPv6Addrs puts them back), and an address added to this
-	// bridge while earlier bridges were reconciled is still seen here.
-	before, err := listLinkAddrs(brLink, netlink.FAMILY_ALL)
-	if err != nil {
-		rollback()
-		return nil, fmt.Errorf("list the addresses of %s: %w", bridgeName, err)
-	}
-	had := prefixSet(before)
 
 	// Enslave to L3 VRF and bring link UP before adding Anycast IPv4/IPv6 so
 	// master transitions never flush newly installed IPv6 addresses.

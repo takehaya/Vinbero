@@ -103,6 +103,18 @@ func TestIRB_StartAndReattachKeepPermanentSVINeighbours(t *testing.T) {
 	if got := count(); got != 2 {
 		t.Fatalf("after an unchanged attach: %d permanent SVI neighbours, want 2", got)
 	}
+	// A failed address read must leave the MAC untouched. Setting it
+	// back after a change would still lose permanent neighbours.
+	orig := addrDump
+	t.Cleanup(func() { addrDump = orig })
+	addrDump = func(int, int) ([]netlink.Addr, error) { return nil, netlink.ErrDumpInterrupted }
+	err = m.ConfigureIRB("br100", "tenant-a", "02:00:00:00:01:01", "10.10.0.1/24", "2001:db8:10::1/64", "evi-100", "asymmetric", true)
+	if !errors.Is(err, netlink.ErrDumpInterrupted) {
+		t.Fatalf("attach with interrupted address dump: %v", err)
+	}
+	if got := count(); got != 2 {
+		t.Fatalf("after a failed address read: %d permanent SVI neighbours, want 2", got)
+	}
 	br, _ = netlink.LinkByName("br100")
 	if br.Attrs().HardwareAddr.String() != "02:00:00:00:01:00" {
 		t.Fatalf("bridge MAC %s, want the anycast MAC", br.Attrs().HardwareAddr)

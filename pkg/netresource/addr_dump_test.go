@@ -49,7 +49,7 @@ func countAddrDumps(t *testing.T) (host func() int, perLink func() map[int]int) 
 }
 
 // A start reads each IRB bridge's addresses right before that bridge's move,
-// in one strict-check dump of that bridge alone: an address someone else adds
+// with a strict request per family for that bridge alone: an address someone else adds
 // to a later IRB bridge while an earlier bridge is being reconciled stays
 // through its move into the L3 VRF, and no full-namespace dump runs.
 func TestIRB_StartKeepsAddressAddedBeforeBridgeTurn(t *testing.T) {
@@ -131,7 +131,7 @@ func TestIRB_StartKeepsAddressAddedBeforeBridgeTurn(t *testing.T) {
 	for i := range irbs {
 		name := fmt.Sprintf("br%d", 100+i)
 		br, _ := netlink.LinkByName(name)
-		// 1 strict-check dump before the move + 1 IPv6 read-back after the move.
+		// One read (both families) before the move and an IPv6 read afterwards.
 		if n := perLink()[br.Attrs().Index]; n != 2 {
 			t.Errorf("the start listed the addresses of %s alone %d times, want 2 (before and after the move)", name, n)
 		}
@@ -185,7 +185,7 @@ func TestIRB_StartKeepsAddressAddedBeforeBridgeTurn(t *testing.T) {
 
 // Per-bridge address listing cost in a test namespace does not grow with the
 // number of addresses on other interfaces of the host: the kernel sends only
-// the asked bridge's addresses in one strict-check dump.
+// the requested bridge's addresses in two strict dumps on one socket.
 func TestIRB_BridgeAddrCostDoesNotGrowWithHostAddresses(t *testing.T) {
 	_, statePath := irbTestSetup(t)
 	br, err := netlink.LinkByName("br100")
@@ -194,16 +194,34 @@ func TestIRB_BridgeAddrCostDoesNotGrowWithHostAddresses(t *testing.T) {
 	}
 
 	countReplyMsgs := func() int {
-		sock, err := strictRouteSocket()
-		if err != nil {
+		orig := linkAddrMsgs
+		defer func() { linkAddrMsgs = orig }()
+		var socket *nl.NetlinkSocket
+		var families []int
+		count := 0
+		linkAddrMsgs = func(sock *nl.NetlinkSocket, idx, family int) ([][]byte, error) {
+			if socket == nil {
+				socket = sock
+				strict, err := unix.GetsockoptInt(sock.GetFd(), unix.SOL_NETLINK, unix.NETLINK_GET_STRICT_CHK)
+				if err != nil || strict != 1 {
+					t.Fatalf("strict checking = %d, error %v", strict, err)
+				}
+			}
+			if sock != socket || idx != br.Attrs().Index {
+				t.Fatalf("address request changed socket or bridge (ifindex %d)", idx)
+			}
+			families = append(families, family)
+			msgs, err := orig(sock, idx, family)
+			count += len(msgs)
+			return msgs, err
+		}
+		if _, err := listLinkAddrs(br, netlink.FAMILY_ALL); err != nil {
 			t.Fatal(err)
 		}
-		defer sock.Close()
-		msgs, err := linkAddrMsgs(sock, br.Attrs().Index, netlink.FAMILY_ALL)
-		if err != nil {
-			t.Fatal(err)
+		if !slices.Equal(families, []int{netlink.FAMILY_V4, netlink.FAMILY_V6}) {
+			t.Fatalf("address request families = %v, want IPv4 and IPv6 separately", families)
 		}
-		return len(msgs)
+		return count
 	}
 	measureList := func() time.Duration {
 		const runs = 25
@@ -265,7 +283,7 @@ func TestIRB_BridgeAddrCostDoesNotGrowWithHostAddresses(t *testing.T) {
 		return time.Since(t0)
 	}()
 
-	t.Logf("br100 strict-check FAMILY_ALL dump: few_addrs=(%d msgs, median %s, reconcile %s) many_addrs_1000=(%d msgs, median %s, reconcile %s)",
+	t.Logf("br100 strict IPv4 and IPv6 dumps: few_addrs=(%d msgs, median %s, reconcile %s) many_addrs_1000=(%d msgs, median %s, reconcile %s)",
 		msgsFew, durFew, durStartFew, msgsMany, durMany, durStartMany)
 	if msgsMany != msgsFew {
 		t.Fatalf("reply message count for br100 grew from %d to %d after adding 1,000 host addresses", msgsFew, msgsMany)
@@ -273,8 +291,7 @@ func TestIRB_BridgeAddrCostDoesNotGrowWithHostAddresses(t *testing.T) {
 }
 
 // The dump of one link's addresses reads them as netlink.AddrList does:
-// prefix, peer, flags, scope, lifetimes and label, and no other link's, in
-// one strict-check dump for FAMILY_ALL too.
+// prefix, peer, flags, scope, lifetimes and label, and no other link's.
 func TestDumpLinkAddrsMatchesAddrList(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("requires root (netns)")
@@ -338,15 +355,14 @@ func TestDumpLinkAddrsMatchesAddrList(t *testing.T) {
 		slices.Sort(out)
 		return out
 	}
-	// The kernel answers with the named link's addresses alone, in one dump
-	// for FAMILY_ALL as well as per family: the dump does not grow with the
-	// other links'.
+	// The kernel answers with the named link's addresses alone: the dump
+	// does not grow with the other links'.
 	sock, err := strictRouteSocket()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sock.Close()
-	for _, fam := range []int{netlink.FAMILY_ALL, netlink.FAMILY_V4, netlink.FAMILY_V6} {
+	for _, fam := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
 		msgs, err := linkAddrMsgs(sock, links[0].Attrs().Index, fam)
 		if err != nil {
 			t.Fatal(err)
@@ -354,16 +370,10 @@ func TestDumpLinkAddrsMatchesAddrList(t *testing.T) {
 		if len(msgs) == 0 {
 			t.Errorf("family %d: no address of d0 in the reply", fam)
 		}
-		seenFams := map[int]bool{}
 		for _, b := range msgs {
-			hdr := nl.DeserializeIfAddrmsg(b)
-			seenFams[int(hdr.Family)] = true
-			if idx := int(hdr.Index); idx != links[0].Attrs().Index {
+			if idx := int(nl.DeserializeIfAddrmsg(b).Index); idx != links[0].Attrs().Index {
 				t.Errorf("family %d: the reply for d0 has an address of ifindex %d", fam, idx)
 			}
-		}
-		if fam == netlink.FAMILY_ALL && (!seenFams[netlink.FAMILY_V4] || !seenFams[netlink.FAMILY_V6]) {
-			t.Errorf("FAMILY_ALL one-dump reply families = %v, want both IPv4 and IPv6", seenFams)
 		}
 	}
 	for _, fam := range []int{netlink.FAMILY_ALL, netlink.FAMILY_V4, netlink.FAMILY_V6} {

@@ -143,41 +143,40 @@ func addrListRetried(ifindex, family int) ([]netlink.Addr, error) {
 // addrDump dumps the addresses of the link ifindex; tests count the dumps.
 var addrDump = dumpLinkAddrs
 
-// dumpLinkAddrs dumps the addresses of the link ifindex in one request.
-// netlink.AddrList dumps every link's and drops the others; here the request
-// names the link, which the kernel follows under strict checking
-// (NETLINK_GET_STRICT_CHK, Linux 4.20 or later, for AF_UNSPEC as well as for
-// a single family): it then dumps that link's alone. A kernel that does not
-// take the option dumps them all, and the filter here drops the others, and
-// the messages of another family.
+// dumpLinkAddrs asks the kernel for one link's addresses with strict
+// checking (NETLINK_GET_STRICT_CHK, Linux 4.20 or later). Ask for IPv4
+// and IPv6 separately on the same socket: AF_UNSPEC also calls handlers
+// such as MCTP that walk every link even when the request names one.
+// Filter the replies too, for kernels without strict checking.
 func dumpLinkAddrs(ifindex, family int) ([]netlink.Addr, error) {
 	sock, err := strictRouteSocket()
 	if err != nil {
 		return nil, err
 	}
 	defer sock.Close()
-	msgs, err := linkAddrMsgs(sock, ifindex, family)
-	if err != nil {
-		return nil, err
+	families := []int{family}
+	if family == netlink.FAMILY_ALL {
+		families = []int{netlink.FAMILY_V4, netlink.FAMILY_V6}
 	}
 	var out []netlink.Addr
-	for _, b := range msgs {
-		// A kernel without IPv6 answers an AF_INET6 dump with every
-		// family's, as netlink.AddrList drops too.
-		f := int(nl.DeserializeIfAddrmsg(b).Family)
-		if family == netlink.FAMILY_ALL {
-			if f != netlink.FAMILY_V4 && f != netlink.FAMILY_V6 {
-				continue
-			}
-		} else if f != family {
-			continue
-		}
-		a, err := parseAddrMsg(b)
+	for _, fam := range families {
+		msgs, err := linkAddrMsgs(sock, ifindex, fam)
 		if err != nil {
 			return nil, err
 		}
-		if a.LinkIndex == ifindex {
-			out = append(out, a)
+		for _, b := range msgs {
+			// A kernel without IPv6 answers an AF_INET6 dump with
+			// every family's, as netlink.AddrList drops too.
+			if int(nl.DeserializeIfAddrmsg(b).Family) != fam {
+				continue
+			}
+			a, err := parseAddrMsg(b)
+			if err != nil {
+				return nil, err
+			}
+			if a.LinkIndex == ifindex {
+				out = append(out, a)
+			}
 		}
 	}
 	return out, nil
@@ -203,8 +202,8 @@ func strictRouteSocket() (*nl.NetlinkSocket, error) {
 }
 
 // linkAddrMsgs sends one RTM_GETADDR dump of family that names ifindex and
-// returns the replies.
-func linkAddrMsgs(sock *nl.NetlinkSocket, ifindex, family int) ([][]byte, error) {
+// returns the replies. Tests observe each request on the socket.
+var linkAddrMsgs = func(sock *nl.NetlinkSocket, ifindex, family int) ([][]byte, error) {
 	req := nl.NewNetlinkRequest(unix.RTM_GETADDR, unix.NLM_F_DUMP)
 	req.Sockets = map[int]*nl.SocketHandle{unix.NETLINK_ROUTE: {Socket: sock}}
 	msg := nl.NewIfAddrmsg(family)
