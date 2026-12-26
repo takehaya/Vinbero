@@ -257,7 +257,12 @@ func decodeEVPNIPPrefix(p *apiutil.Path, rt *gobgppkt.EVPNIPPrefixRoute) *bgp.EV
 		RouterMAC:   decodeRouterMAC(p.Attrs),
 	}
 	r.RD = rdString(rt.RD)
-	r.Prefix = evpnIPPrefixText(rt.IPPrefix, rt.IPPrefixLength)
+	if rt.IPPrefix.IsValid() {
+		addr := rt.IPPrefix.Unmap()
+		if int(rt.IPPrefixLength) <= addr.BitLen() {
+			r.Prefix = netip.PrefixFrom(addr, int(rt.IPPrefixLength)).Masked().String()
+		}
+	}
 	if rt.GWIPAddress.IsValid() && !rt.GWIPAddress.IsUnspecified() {
 		r.GWIPAddr = rt.GWIPAddress.Unmap().String()
 	}
@@ -269,25 +274,6 @@ func decodeEVPNIPPrefix(p *apiutil.Path, rt *gobgppkt.EVPNIPPrefixRoute) *bgp.EV
 		}
 	}
 	return r
-}
-
-// evpnIPPrefixText is the prefix of a received RT5, or "" when there is
-// none to read. GoBGP hands the prefix of an IPv4 RT5 as a 4-byte address
-// and that of an IPv6 RT5 as a 16-byte one, so the address is read in the
-// width it came in: an IPv6 ::ffff:a.b.c.d/N is masked as IPv6 (for N <= 32
-// it is an IPv6 prefix such as ::/8, not a.b.c.d/N). One that stays
-// IPv4-mapped after masking (N >= 96) is not read: Vinbero advertises no RT5
-// under such a prefix (evpnIPPrefixKey), and the importer would read it as
-// IPv4 with an IPv6 length.
-func evpnIPPrefixText(addr netip.Addr, bits uint8) string {
-	if !addr.IsValid() || int(bits) > addr.BitLen() {
-		return ""
-	}
-	p := netip.PrefixFrom(addr, int(bits)).Masked()
-	if p.Addr().Is4In6() {
-		return ""
-	}
-	return p.String()
 }
 
 // evpnRT5HasESIAndGW reports an RT5 whose ESI and GW IP Address are both
