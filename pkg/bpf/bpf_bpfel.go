@@ -510,6 +510,7 @@ type BpfMapSpecs struct {
 	BumPlanRing            *ebpf.MapSpec `ebpf:"bum_plan_ring"`
 	BumSeq                 *ebpf.MapSpec `ebpf:"bum_seq"`
 	BumSlotsMap            *ebpf.MapSpec `ebpf:"bum_slots_map"`
+	BumTcSeq               *ebpf.MapSpec `ebpf:"bum_tc_seq"`
 	BumTestParamsMap       *ebpf.MapSpec `ebpf:"bum_test_params_map"`
 	BumTxMap               *ebpf.MapSpec `ebpf:"bum_tx_map"`
 	BumUplinkResync        *ebpf.MapSpec `ebpf:"bum_uplink_resync"`
@@ -616,6 +617,7 @@ type BpfMaps struct {
 	BumPlanRing            *ebpf.Map `ebpf:"bum_plan_ring"`
 	BumSeq                 *ebpf.Map `ebpf:"bum_seq"`
 	BumSlotsMap            *ebpf.Map `ebpf:"bum_slots_map"`
+	BumTcSeq               *ebpf.Map `ebpf:"bum_tc_seq"`
 	BumTestParamsMap       *ebpf.Map `ebpf:"bum_test_params_map"`
 	BumTxMap               *ebpf.Map `ebpf:"bum_tx_map"`
 	BumUplinkResync        *ebpf.Map `ebpf:"bum_uplink_resync"`
@@ -692,6 +694,7 @@ func (m *BpfMaps) Close() error {
 		m.BumPlanRing,
 		m.BumSeq,
 		m.BumSlotsMap,
+		m.BumTcSeq,
 		m.BumTestParamsMap,
 		m.BumTxMap,
 		m.BumUplinkResync,
