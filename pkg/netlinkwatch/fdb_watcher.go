@@ -410,11 +410,16 @@ func (w *FDBWatcher) learnLocal(bdID uint16, mac net.HardwareAddr, oif uint32, c
 	return claimed && local, learnErr
 }
 
+// xdpEventRetryWait is how long StartXDPEvents waits after a failed read
+// before it reads again.
+var xdpEventRetryWait = 100 * time.Millisecond
+
 // StartXDPEvents delivers XDP-learned local MACs to the MAC sinks as adds.
 // For an add or a move the data plane already wrote the fdb_map entry, so
 // nothing is synced; for FdbEventRemoteHeld the local entry is written here
 // once the remote one gives way. Aging withdraws them through the usual
-// ageAndWithdraw path. The source is closed on Stop.
+// ageAndWithdraw path. A failed read is tried again after xdpEventRetryWait.
+// The source is closed on Stop.
 func (w *FDBWatcher) StartXDPEvents(src FdbEventSource) {
 	w.wg.Go(func() {
 		<-w.done
@@ -427,12 +432,13 @@ func (w *FDBWatcher) StartXDPEvents(src FdbEventSource) {
 				if errors.Is(err, bpf.ErrFdbEventsClosed) {
 					return
 				}
+				w.logger.Debug("XDP FDB event read failed", zap.Error(err))
+				// A failure that lasts must not spin a core.
 				select {
 				case <-w.done:
 					return
-				default:
+				case <-time.After(xdpEventRetryWait):
 				}
-				w.logger.Debug("XDP FDB event read failed", zap.Error(err))
 				continue
 			}
 			if ev.BdID == 0 || !isUnicastMAC(ev.MAC) {
