@@ -42,6 +42,7 @@ H.Encaps.L2 送信側（customer port）
        リモートエントリ（is_remote=1）は上書きしない
     ③ dst MACチェック
        ├─ broadcast/multicast → tc mode は BUM meta + XDP_PASS → TC clone flood、xdp mode は devmap flood
+       ├─ IRB gateway MAC → L3 VRF でルーティング
        ├─ fdb_map hit, local → tc mode は XDP_PASS（bridge 転送）、xdp mode は oif へ redirect
        ├─ fdb_map hit, remote → bd_peer_map → SRv6 encap → redirect
        └─ fdb_map miss → tc mode は BUM meta + XDP_PASS → TC clone flood、xdp mode は devmap flood
@@ -109,6 +110,39 @@ XDP のローカル学習はリモートエントリを上書きしません。E
 | `bd_peer_reverse_map` | (bd_id, src_addr) | peer_index | outer src → peer_indexの逆引き |
 
 `bd_peer_map` の index の範囲と、1 BD に入る node 数（リモート PE 32 台、計 33 node）は [bum_mode.md](bum_mode.md#flood-slot-と-bd-の-node-数) を参照してください。MAC 学習は、学習先の peer が flood slot でも unicast の範囲でも同じように FDB エントリを書き換えます。書き換えないのは、制御プレーンが Ethernet Segment の peer を指したエントリだけです。
+
+## IRB の転送
+
+[RT5 と IRB の例](srv6_bgp.md#rt5-と-irb-で-subnet-間をルーティングする) で、`10.1.0.10` は `10.2.0.20` 宛の packet を BD 100 の gateway MAC に送ります。
+XDP は L2 headend 回線から BD を特定し、宛先 MAC がその BD の gateway に一致すると、FDB を引く前に `blue` でルーティングします。
+
+両方式とも、XDP は headend 経路かリモートの BD peer を選んでから TTL または Hop Limit を確認します。
+値が 1 以下なら `HOP_LIMIT_DROP` で破棄し、それ以外は 1 減らします。
+
+### 対称 IRB
+
+PE 1 は宛先が自分の SID でも SID として処理せず、`blue` の headend 経路を引きます。
+`10.2.0.20/32` (RT2) があればその経路を、なければ `10.2.0.0/24` (RT5) を使い、PE 2 の End.DT4 に向けて encap します。
+PE 2 が decap して自分の `blue` の FIB を引くので、PE 1 に BD 200 の FDB は不要です。
+
+headend 経路がないときや[ローカル経路が優先されるとき](vrf.md#connected-prefix-と自分のアドレス)は、XDP は packet をそのまま kernel に渡します。
+選んだ経路の slot に program がなければ `PKT_PARSE_DROP` で破棄します。
+
+### 非対称 IRB
+
+PE 1 でルーティングし、PE 2 で bridge するには、PE 1 の入口の BD 100 に `irb-attach` で `--mode asymmetric` を指定します。
+PE 1 にも出口の BD 200 を作り、`irb-attach` で `blue` に接続して `10.2.0.0/24` 内の gateway を設定します。
+RT `65000:200` で BD 200 の RT2 を取り込みます。
+
+PE 1 は `blue` の kernel FIB から出口の SVI と宛先 MAC を求めます。
+取り込んだ MAC+IP を SVI の neighbour table に登録するには、BD 200 にも `--mode asymmetric` を指定するか、対称 IRB のまま `--arp-nd-suppression` を指定します。
+
+BD 200 の FDB がリモートの PE を指し、BD peer があれば、XDP は送信元と宛先の MAC を書き換えて L2 で encap します。
+neighbour が未解決のときや、FDB に宛先がない、宛先がローカル、BD peer がないときは frame をそのまま kernel に渡します。
+[`blue` の table を閉じる unreachable default](vrf.md#kernel-device-facet) に一致すると、XDP は L3 headend 経路を引き、RT5 を使えます。
+開いた table で経路がなければ kernel に渡します。
+
+IRB gateway を持つ BD の [BUM 転送](bum_mode.md) には tc を使います。
 
 ## リソース管理
 

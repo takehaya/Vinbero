@@ -436,7 +436,10 @@ The first transport hop becomes the packet's outer destination; the packet follo
 
 EVPN (RFC 7432) is an L2VPN that joins the L2 segments of several sites into one broadcast domain. Vinbero carries EVPN over SRv6 (RFC 9252 §6): it distributes customer MACs over BGP and bridges frames between sites over SRv6. There is no controller and no separate signaling; PEs exchange MACs, flood destinations and Ethernet Segments with each other over iBGP.
 
-As with L3VPN, the RD makes routes unique and the RT decides where they are imported. The only difference is that routes are imported into a bridge domain (bd) instead of a VRF. The AFI/SAFI is L2VPN-EVPN (25/70), and the service SID goes in the L2 Service TLV of the Prefix-SID, as with L3VPN. Transposition is undone on receipt.
+As with L3VPN, the RD makes routes unique and the RT decides where they are imported.
+Bridging uses routes imported into a bridge domain (BD), and [routing with IRB](#routing-between-subnets-with-rt5-and-irb) uses routes imported into an L3 VRF.
+The AFI/SAFI is L2VPN-EVPN (25/70).
+The service SID goes in the L2 or L3 Service TLV of the Prefix-SID, and the receiver undoes transposition.
 
 Give each bridge domain with auto-advertise an RD of its own (RFC 7432 Sec. 7.9 gives each MAC-VRF one RD). The key of an RT3 is only the RD and Ethernet Tag 0, so with one RD on two bridge domains the RT3 of the one enabled later replaces the other's. Remote PEs then stop sending BUM to the earlier bridge domain. When one of them is disabled or moved to another RD, the withdrawal of its RT3 takes the other's too, so vinberod advertises the other's RT3 again. RT2s for one MAC share one key too, and those are not advertised again. vinberod does not refuse such a bind: both stay enabled, and a warning (`EVPN bridge domains share an RD`) names the bridge domain enabled later and the one whose RD it shares.
 
@@ -466,6 +469,94 @@ flowchart LR
 ```
 
 The receiving side derives the outer source of the advertising PE from the RT2 SID and uses it as the key for remote MAC learning (`bd_peer_reverse_map`). The outer source is the SID cut to the locator length. The length comes from the locator block and locator node of the SID Structure Sub-Sub-TLV, and is /48 when there is no SID Structure. For this reason Vinbero advertises RT2 SIDs with a SID Structure. RT1 (per-EVI) and RT3, which also carry SIDs, get the same SID Structure: Vinbero's receiving side uses only the RT2 outer source for this key, but the SID structure is the same whatever the route type. auto-advertise puts in the block, node and function lengths of the binding's `default_locator`; advertisements through the `vinbero bgp` RPCs put in those of the locator that allocated the SID, or of the longest registered locator containing the SID when no allocation was recorded. The argument length is 0, because End.DT2U and End.DT2M use no argument. The outer source Vinbero sends, however, is the prefix of `bgp.global.source_locator`, so if that prefix's address differs from the locator part of `default_locator`, it does not match the source the receiver derives. In that case a warning is logged when the bridge domain is enabled.
+
+### Routing between subnets with RT5 and IRB
+
+With **Integrated Routing and Bridging (IRB)**, hosts in a bridge domain (BD) use the nearest PE as their default gateway to reach other subnets.
+Advertising a subnet prefix in **RT5** gives the other PE a route to the subnet before it learns any host MACs there.
+
+#### One subnet on each of two PEs
+
+Follow the [EVPN example](getting_started.md#example-bgp-l3vpn-and-evpn-setup) for the underlay, EVPN session, bridge and L2 headend circuit.
+On PE 1, keep `evi-100` and replace its binding with the `bind` below.
+On PE 2, create `evi-200` (bridge `br200`) instead of `evi-100`.
+Use `--bd-id 200` for both `bridge-attach` and `hl2 create`, set `--src-addr` to PE 2's IPv6 address and use the `bind` below.
+
+In `bgp.global` on each PE, set `source_locator` to its classic locator `LOC1` and `next_hop` to its reachable IPv6 address.
+Enable `auto_advertise` and `evpn_auto_advertise`.
+Share EVPN route target (RT) `65000:500` for L3 VRF `blue` across both PEs.
+Use a separate RT per BD and a distinct RD per binding.
+
+On PE 1, give host `10.1.0.10/24` the gateway `10.1.0.1`.
+
+```bash
+vinbero vrf create --name blue --table-id 500 --enable-l3mdev-rule
+vinbero vrf-bgp bind --vrf blue --rd 65000:501 --default-locator LOC1 \
+  --rt evpn:65000:500:both --redistribute connected --evpn-rt5
+vinbero vrf-bgp bind --vrf evi-100 --rd 65000:101 --default-locator LOC1 \
+  --rt evpn:65000:100:both
+vinbero vrf irb-attach --vrf evi-100 --l3-vrf blue \
+  --anycast-mac 02:00:00:00:01:01 --anycast-ipv4 10.1.0.1/24
+```
+
+On PE 2, give host `10.2.0.20/24` the gateway `10.2.0.1`.
+
+```bash
+vinbero vrf create --name blue --table-id 500 --enable-l3mdev-rule
+vinbero vrf-bgp bind --vrf blue --rd 65000:502 --default-locator LOC1 \
+  --rt evpn:65000:500:both --redistribute connected --evpn-rt5
+vinbero vrf-bgp bind --vrf evi-200 --rd 65000:201 --default-locator LOC1 \
+  --rt evpn:65000:200:both
+vinbero vrf irb-attach --vrf evi-200 --l3-vrf blue \
+  --anycast-mac 02:00:00:00:02:01 --anycast-ipv4 10.2.0.1/24
+```
+
+Ping the local gateway from each host, then run these checks on both PEs.
+
+```bash
+vinbero vrf irb-list
+vinbero sid list
+vinbero headend-v4 list --vrf blue
+```
+
+- Check `irb-list` for `L3_VRF` `blue` and the default `MODE` `symmetric`.
+- Find the local End.DT4 SID for `blue` in `sid list`.
+- In `headend-v4 list`, look for the other PE's End.DT4 SID in `SEGMENTS`. PE 1 gets `10.2.0.0/24` and the gateway `10.2.0.1/32` via RT5. Once PE 2 learns the host, PE 1 also gets `10.2.0.20/32` via RT2. On PE 2, check for `10.1.0.0/24`, `10.1.0.1/32` and `10.1.0.10/32`.
+
+Finally, ping `10.2.0.20` from `10.1.0.10` to check both the forward and return paths.
+
+#### Prefix and host advertisements
+
+With `--evpn-rt5` ([`evpn_rt5.enabled`](configuration.md#bgpvrf_bindings)), the PE advertises the routes selected by `redistribute` as RT5.
+On PE 2, `connected` includes the gateway's own `10.2.0.1/32`.
+The [rules for advertisement and withdrawal](#advertisement-and-withdrawal) apply to RT5 too.
+A VRF can advertise RT5 without IRB.
+
+The bridge serves as the switched virtual interface (SVI) in the L3 VRF.
+When the SVI learns a host MAC and IP address, `evpn_auto_advertise` advertises the pair in an RT2.
+With symmetric IRB, the RT2 carries the BD's End.DT2U SID and RT plus the L3 VRF's service SID and RT.
+Adding `--evpn-rt5-dt46` to `--evpn-rt5` on the L3 VRF selects End.DT46.
+The defaults are End.DT4 for IPv4 and End.DT6 for IPv6.
+The Router's MAC comes from the BD's `anycast_mac`.
+RT5 has a separate `router_mac` setting, so the RT5 in this example carries no router MAC.
+
+To advertise hosts with symmetric IRB, also enable `bgp.global.auto_advertise`.
+With a binding and an export RT for the L3 VRF, the PE can advertise hosts even when `redistribute` is empty.
+In that case it originates no RT5.
+The receiving PE imports the RT2 IP as a `/32` for IPv4 or a `/128` for IPv6.
+See [Installing received L3 routes](#installing-received-l3-routes-rt5--rt2-host-routes) for when VPN RTs can be used.
+
+#### Restart and limitations
+
+On restart, `vinberod` restores the gateway from the [IRB record](persistence.md#runtime-bgp-peers-policies-and-irbs).
+A binding in the configuration file takes precedence over a [CLI binding](persistence.md#vrf-bgp-bindings) for the same VRF.
+With BGP and both forms of auto-advertise enabled, `vinberod` reads the VRF routes and SVI neighbours again to rebuild the advertisements.
+It prefers the saved service SIDs and allocates new ones if it cannot reuse them.
+
+- For `irb-attach`, `--vrf` names the VRF with the bridge and `--l3-vrf` names the VRF with the kernel VRF device. Omit `--l3-vrf` if the same VRF has both. Neither can be `global`.
+- Give the gateway a nonzero 48-bit unicast MAC and at least one IPv4 or IPv6 host address with its prefix length. A [bridge with the path to the host stack closed](vrf.md#bridge-facet) cannot carry a gateway.
+- An L3 VRF with a plugin `endpoint_behavior` cannot enable RT5 auto-advertise or supply the L3 SID for symmetric IRB RT2s.
+- With asymmetric IRB (`--mode asymmetric`), the MAC+IP RT2 carries the BD's SID and RT and no L3 SID. See [IRB forwarding](fdb_vrf.md#irb-forwarding) for why the ingress PE also needs the destination BD.
 
 ### Installing received routes (RT2 / RT3)
 

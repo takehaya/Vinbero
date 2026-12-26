@@ -437,7 +437,10 @@ flowchart LR
 
 EVPN (RFC 7432) は、複数拠点の L2 セグメントを 1 つの broadcast domain として束ねる L2VPN です。Vinbero は EVPN を SRv6 で運び (RFC 9252 §6)、顧客の MAC を BGP で配って拠点間のフレームを SRv6 でブリッジします。コントローラも別の signaling もなく、PE 同士が iBGP で MAC と flood 宛先と Ethernet Segment を交換します。
 
-L3VPN と同じく RD で経路を一意にし、RT で取り込み先を決めます。違いは取り込み先が VRF でなく bridge domain (bd) であることだけです。AFI/SAFI は L2VPN-EVPN (25/70) を使い、service SID は L3VPN と同じく Prefix-SID の L2 Service TLV に載せます。受信時は transposition を戻します。
+L3VPN と同じく RD で経路を一意にし、RT で取り込み先を決めます。
+L2 の転送には bridge domain (BD) に取り込む経路を、[IRB によるルーティング](#rt5-と-irb-で-subnet-間をルーティングする) には L3 VRF に取り込む経路を使います。
+AFI/SAFI は L2VPN-EVPN (25/70) です。
+service SID は Prefix-SID の L2 または L3 Service TLV に載せ、受信時に transposition を戻します。
 
 auto-advertise を有効にする bridge domain には、それぞれ別の RD を付けます (RFC 7432 §7.9 は MAC-VRF ごとに RD を 1 つ持たせます)。RT3 の key は RD と Ethernet Tag 0 だけなので、2 つの bridge domain に同じ RD を付けると、後から有効にした方の RT3 が前の RT3 を置き換えます。remote PE は前の bridge domain へ BUM を送らなくなります。片方を無効にするか別の RD に移すと、その RT3 の取り消しはもう一方の RT3 も消すので、vinberod はもう一方の RT3 を広告し直します。同じ MAC の RT2 も 1 つの key になり、こちらは広告し直しません。vinberod はこの bind を拒否せず、両方を有効にしたまま、後から有効にした bridge domain と RD が重なる bridge domain を warning (`EVPN bridge domains share an RD`) に出します。
 
@@ -467,6 +470,92 @@ flowchart LR
 ```
 
 受信側は、RT2 の SID から広報した PE の outer source を導き、remote MAC の学習 (`bd_peer_reverse_map`) の鍵にします。outer source は SID を locator の長さで切ったアドレスで、長さは SID Structure Sub-Sub-TLV の locator block と locator node から取り、SID Structure が無ければ /48 とします。そのため Vinbero は RT2 の SID に SID Structure を付けて広報します。SID を運ぶ RT1 (per-EVI) と RT3 にも同じ SID Structure を付けます。Vinbero の受信側がこの鍵に使うのは RT2 の outer source だけですが、SID の構造は経路の種類によらず同じだからです。auto-advertise では binding の `default_locator` の、`vinbero bgp` の RPC による広報では SID を払い出した locator (払い出しの記録が無ければ、SID を含む登録済みの locator のうち最も長いもの) の block、node、function の長さを載せ、argument 長は End.DT2U と End.DT2M が argument を使わないので 0 にします。Vinbero が実際に送る outer source は `bgp.global.source_locator` の prefix なので、その prefix のアドレスが `default_locator` の locator 部分と異なると、受信側の導く送信元と一致しません。この場合 bridge domain を有効にするときに warning を出します。
+
+### RT5 と IRB で subnet 間をルーティングする
+
+**IRB** (Integrated Routing and Bridging) では、bridge domain (BD) の host が最寄りの PE を gateway にして別の subnet と通信します。
+**RT5** で subnet を広報すると、相手の PE は host の MAC を学習する前からその subnet への経路を持てます。
+
+#### 2 台の PE で subnet を 1 つずつ収容する
+
+[EVPN の設定例](getting_started.md#bgp-による-l3vpn--evpn-のセットアップ例) に従い、underlay、EVPN session、bridge、L2 headend 回線を用意します。
+PE 1 は `evi-100` を使い、下の `bind` で binding を置き換えます。
+PE 2 は `evi-100` の代わりに `evi-200` (bridge `br200`) を作り、`bridge-attach` と `hl2 create` に `--bd-id 200` を指定します。
+`--src-addr` は PE 2 の IPv6 address にし、`bind` は下の例を使います。
+
+各 PE の `bgp.global` で `source_locator` は自 PE の classic locator `LOC1`、`next_hop` は対向から届く自 PE の IPv6 address にします。
+`auto_advertise` と `evpn_auto_advertise` を有効にします。
+両 PE の L3 VRF `blue` で EVPN route target (RT) `65000:500` を共用します。
+RT は BD ごとに、RD は binding ごとに変えます。
+
+PE 1 側の host `10.1.0.10/24` の gateway を `10.1.0.1` にします。
+
+```bash
+vinbero vrf create --name blue --table-id 500 --enable-l3mdev-rule
+vinbero vrf-bgp bind --vrf blue --rd 65000:501 --default-locator LOC1 \
+  --rt evpn:65000:500:both --redistribute connected --evpn-rt5
+vinbero vrf-bgp bind --vrf evi-100 --rd 65000:101 --default-locator LOC1 \
+  --rt evpn:65000:100:both
+vinbero vrf irb-attach --vrf evi-100 --l3-vrf blue \
+  --anycast-mac 02:00:00:00:01:01 --anycast-ipv4 10.1.0.1/24
+```
+
+PE 2 側の host `10.2.0.20/24` の gateway を `10.2.0.1` にします。
+
+```bash
+vinbero vrf create --name blue --table-id 500 --enable-l3mdev-rule
+vinbero vrf-bgp bind --vrf blue --rd 65000:502 --default-locator LOC1 \
+  --rt evpn:65000:500:both --redistribute connected --evpn-rt5
+vinbero vrf-bgp bind --vrf evi-200 --rd 65000:201 --default-locator LOC1 \
+  --rt evpn:65000:200:both
+vinbero vrf irb-attach --vrf evi-200 --l3-vrf blue \
+  --anycast-mac 02:00:00:00:02:01 --anycast-ipv4 10.2.0.1/24
+```
+
+各 host から gateway に ping を送り、両 PE で確認します。
+
+```bash
+vinbero vrf irb-list
+vinbero sid list
+vinbero headend-v4 list --vrf blue
+```
+
+- `irb-list` で `L3_VRF` が `blue`、`MODE` が既定の `symmetric` か確認します。
+- `sid list` で自分の `blue` の End.DT4 SID を調べます。
+- `headend-v4 list` で相手の End.DT4 SID が `SEGMENTS` にある経路を見ます。PE 1 には RT5 の `10.2.0.0/24` と gateway の `10.2.0.1/32` が入り、PE 2 が host を学習すると `10.2.0.20/32` (RT2) も入ります。PE 2 では `10.1.0.0/24`、`10.1.0.1/32`、`10.1.0.10/32` を確認します。
+
+最後に `10.1.0.10` から `10.2.0.20` への ping で往復を確認します。
+
+#### Prefix と host の広報
+
+`--evpn-rt5` ([`evpn_rt5.enabled`](configuration.md#bgpvrf_bindings)) を指定すると、`redistribute` で選んだ経路を RT5 で広報します。
+PE 2 の `connected` には gateway 自身の `10.2.0.1/32` も含まれます。
+[広報と取り消し](#広報と取り消し) の条件は RT5 にも適用します。
+IRB を使わない VRF でも RT5 を広報できます。
+
+L3 VRF に接続した bridge が SVI (Switched Virtual Interface) になります。
+SVI で host の MAC と IP を学習すると、`evpn_auto_advertise` がその組を RT2 で広報します。
+対称 IRB では、BD の End.DT2U と RT に加え、L3 VRF の service SID と RT を載せます。
+L3 VRF で `--evpn-rt5` に `--evpn-rt5-dt46` を加えると End.DT46、既定では IPv4 に End.DT4、IPv6 に End.DT6 を使います。
+Router's MAC は BD の `anycast_mac` です。
+RT5 の `router_mac` は別の設定で、この例の RT5 には載りません。
+
+対称 IRB で host を広報するには `bgp.global.auto_advertise` も有効にします。
+L3 VRF に binding と export RT があれば、`redistribute` が空でも host を広報できます (RT5 は出ません)。
+受信側は RT2 の IP を IPv4 なら `/32`、IPv6 なら `/128` として取り込みます。
+[VPN の RT を使える条件](#受信した-l3-経路のインストール-rt5--rt2-の-host-route)も参照してください。
+
+#### 再起動と制約
+
+`vinberod` は再起動時に [IRB の記録](persistence.md#runtime-の-bgp-peerpolicyirb) を使って gateway を戻します。
+同じ VRF では、設定ファイルの binding が [CLI の binding](persistence.md#vrf-の-bgp-binding) に優先します。
+BGP と両方の自動広報を有効にして起動すると、VRF の経路と SVI の neighbour を読み直して広報します。
+service SID は保存したものを優先し、使えなければ割り当て直します。
+
+- `irb-attach` の `--vrf` には bridge を持つ VRF、`--l3-vrf` には kernel の VRF device を持つ VRF を指定します。両方を兼ねる VRF なら `--l3-vrf` を省略できます。どちらにも `global` は使えません。
+- gateway には 0 以外の 48 bit の unicast MAC と、IPv4、IPv6 の少なくとも一方の host address を prefix 長付きで指定します。[node の IP stack への経路を閉じた bridge](vrf.md#bridge-facet) には設定できません。
+- plugin の `endpoint_behavior` を指定した L3 VRF では RT5 の自動広報を有効にできず、対称 IRB の RT2 に載せる L3 SID も用意できません。
+- 非対称 IRB (`--mode asymmetric`) の MAC+IP の RT2 には BD の SID と RT だけを載せます。宛先 BD を入口の PE にも用意する理由は [IRB の転送](fdb_vrf.md#irb-の転送) で説明します。
 
 ### 受信経路のインストール (RT2 / RT3)
 
