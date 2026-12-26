@@ -8,6 +8,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
@@ -351,8 +352,13 @@ func TestVPNGroup_LastIDAfterPartialDelete(t *testing.T) {
 			t.Cleanup(a.Close)
 			groups := a.vpnGroups
 			groups.reserveID(tc.trigger)
-			if id, err := groups.allocID(); err == nil {
-				t.Fatalf("allocated %d while the last id was reserved", id)
+			var asked [][]bgp.Family
+			a.SetCapacityRetry(func(f []bgp.Family) { asked = append(asked, f) })
+			const prefix = "10.1.0.0/24"
+			route := vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false)
+			a.Apply(route)
+			if len(groups.dests) != 0 || len(asked) != 0 {
+				t.Fatal("admitted or replayed a route while the last id was reserved")
 			}
 			if err := a.ReconcileTracked(); err != nil {
 				t.Fatal(err)
@@ -360,9 +366,17 @@ func TestVPNGroup_LastIDAfterPartialDelete(t *testing.T) {
 			if groups.staleIDs != nil {
 				t.Fatal("kept stale ids after the last deletion succeeded")
 			}
-			if tc.trigger != last {
-				if id, err := groups.allocID(); err != nil || id != last {
-					t.Fatalf("after cleanup got (%d, %v), want last VPN id", id, err)
+			if tc.trigger == last {
+				if len(asked) != 0 {
+					t.Fatalf("requested %v with the last id still reserved", asked)
+				}
+			} else {
+				if len(asked) != 1 || len(asked[0]) != 1 || asked[0][0] != bgp.FamilyVPNv4 {
+					t.Fatalf("requested %v after releasing the last id, want one vpnv4 replay", asked)
+				}
+				a.Apply(route)
+				if entry := dp.v4created[prefix]; entry == nil || entry.GroupId != last {
+					t.Fatal("replayed route did not get the last VPN id")
 				}
 			}
 			if id, err := groups.allocID(); err == nil {

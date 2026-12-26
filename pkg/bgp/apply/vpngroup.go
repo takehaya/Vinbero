@@ -505,7 +505,7 @@ func (a *Applier) retryStaleGroupsLocked() int {
 		default:
 			t.logger.Info("swept ecmp group left by a previous run", zap.Uint32("group_id", id))
 			if skipped {
-				t.freeIDs = append(t.freeIDs, id)
+				a.freeVPNGroupIDLocked(id)
 			}
 			t.freed = true
 		}
@@ -659,8 +659,19 @@ func (t *vpnGroupTable) roomAfterMove(dk vpnDestKey) {
 	clear(d.refused)
 }
 
-// roomAfterRetire records, after a destination was retired, the families
-// whose routes were refused a destination: there is a free slot and id now.
+// freeVPNGroupIDLocked returns an id to the allocator. A route refused
+// the last id while a stale group held it needs the same replay as one
+// waiting for a destination to retire. Callers hold vpnMu.
+func (a *Applier) freeVPNGroupIDLocked(id uint32) {
+	t := a.vpnGroups
+	t.freeIDs = append(t.freeIDs, id)
+	if len(t.dests) < maxTrackedVPNDests && t.roomAfterRetire() {
+		a.armRefusedReplayLocked()
+	}
+}
+
+// roomAfterRetire records the families whose routes were refused a
+// destination now that there is a free slot and id.
 // When more destinations were refused than there are free slots, it waits
 // for as many, or for refusedReplayBatch of them, so that each replay takes
 // in a batch of the refused routes and a table held at its limit does not
@@ -1077,12 +1088,9 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	a.releaseHeldPolicies(d, nil)
 	delete(a.vpnGroups.dests, dk)
 	a.vpnGroups.settled(dk, nil)
-	a.vpnGroups.freeIDs = append(a.vpnGroups.freeIDs, d.groupID)
+	a.freeVPNGroupIDLocked(d.groupID)
 	if d.groupWritten {
 		a.vpnGroups.freed = true
-	}
-	if a.vpnGroups.roomAfterRetire() {
-		a.armRefusedReplayLocked()
 	}
 	a.logger.Info("VPN prefix withdrawn",
 		zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID))
