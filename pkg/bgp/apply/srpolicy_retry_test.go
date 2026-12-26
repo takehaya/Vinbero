@@ -161,7 +161,7 @@ type failingPolicyDP struct {
 
 func (d *failingPolicyDP) UpsertSRPolicy(id uint32, transport []netip.Addr) error {
 	if d.full.Load() {
-		return errors.New("sr_policy_map full")
+		return errMapFull("sr_policy_map")
 	}
 	d.written[id] = slices.Clone(transport)
 	return nil
@@ -266,7 +266,7 @@ func TestSRPolicyGR_SweepRemovesEarlierTransportWhileWriteFails(t *testing.T) {
 	}
 	fm.upsertErr = errors.New("transient")
 	tbl.apply(policy(100, ep.String(), bgpCand(1, 100, "fd00:b::")), testSource, false)
-	if removed, failed, _ := tbl.sweepRetained(); removed != 1 || failed != 0 {
+	if removed, failed, _ := tbl.sweepRetained(nil); removed != 1 || failed != 0 {
 		t.Fatalf("sweep removed %d, failed %d; want the earlier transport removed", removed, failed)
 	}
 	if got, ok := fm.current[7]; ok {
@@ -380,7 +380,7 @@ type cappedPolicyMap struct {
 
 func (c *cappedPolicyMap) UpsertSRPolicy(id uint32, transport []netip.Addr) error {
 	if _, ok := c.current[id]; !ok && len(c.current) >= c.capacity {
-		return errors.New("sr_policy_map full")
+		return errMapFull("sr_policy_map")
 	}
 	return c.fakePolicyMap.UpsertSRPolicy(id, transport)
 }
@@ -419,7 +419,7 @@ func (d *cappedGRDP) UpsertSRPolicy(id uint32, tr []netip.Addr) error {
 	full := !ok && len(d.policies) >= d.capacity
 	d.mu.Unlock()
 	if full {
-		return errors.New("sr_policy_map full")
+		return errMapFull("sr_policy_map")
 	}
 	return d.srPolicyGRDP.UpsertSRPolicy(id, tr)
 }

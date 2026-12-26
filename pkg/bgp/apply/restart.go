@@ -41,9 +41,16 @@ type retainedState struct {
 	// tracked pass removes them (retrySweepRetainedLocked). The state is
 	// dropped once nothing is left.
 	swept bool
-	// srPolicyDeferred is true when SweepRetained held back SR Policy sweeping
-	// because retained VPN triggers or groups were still present.
+	// srPolicyDeferred is true when SweepRetained found retained VPN triggers
+	// or groups still present: the SR Policy sweep then keeps the ids the data
+	// plane still refers to (sweepSRPolicyAroundRetainedLocked), and the full
+	// sweep waits until those triggers and groups are gone.
 	srPolicyDeferred bool
+	// The earlier run's triggers and groups can only disappear. Remember
+	// how many were left at the last successful partial sweep so a tracked
+	// pass can skip the inventory until a retained entry or the last live
+	// reference to a protected policy goes away.
+	srPolicyVPNLeft int
 }
 
 // retainedInventory is what the applier reads at boot to find the VPN
@@ -237,8 +244,8 @@ type RetainedSweep struct {
 // SweepRetained removes the forwarding state the earlier run left that this
 // run has not written again, in strict dependency order:
 //  1. VPN triggers, then VPN ECMP groups.
-//  2. Unreferenced SR Policies (held back if any retained VPN trigger or group
-//     could not yet be removed).
+//  2. Unreferenced SR Policies (while a retained VPN trigger or group
+//     remains, those a headend entry or an ECMP path refers to stay).
 //  3. EVPN SVI permanent learned neighbors -> FDB -> 3-range bd_peer +
 //     dangling learned FDB -> EVPN ECMP groups, then the end of the
 //     Ethernet Segments' kept DF and members (KeepEarlierDF).
@@ -262,7 +269,11 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	vpnClear := len(r.triggers) == 0 && len(a.vpnGroups.retainedIDs) == 0
 	if !vpnClear {
 		r.srPolicyDeferred = true
-		a.logger.Warn("graceful restart: holding SR Policy sweep while retained VPN triggers or groups remain")
+		a.logger.Warn("graceful restart: keeping the SR Policies that remaining VPN triggers or groups of the earlier run refer to")
+		srRemoved, srFailed, srErrs := a.sweepSRPolicyAroundRetainedLocked(r)
+		out.SRPolicies += srRemoved
+		out.Failed += srFailed
+		errs = append(errs, srErrs...)
 	}
 	left := out.Failed > 0
 	a.flushTrackedFailure(&left)
@@ -272,10 +283,7 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	a.vpnMu.Unlock()
 
 	if vpnClear {
-		srRemoved, srFailed, srErrs := a.srPolicy.sweepRetained()
-		// The earlier run's entries share sr_policy_map with this run's:
-		// a policy whose write did not fit beside them fits now.
-		a.srPolicy.notifyRoomFreedIfWaiting()
+		srRemoved, srFailed, srErrs := a.srPolicy.sweepRetained(nil)
 		out.SRPolicies += srRemoved
 		out.Failed += srFailed
 		errs = append(errs, srErrs...)
@@ -284,6 +292,9 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 			a.flushTrackedFailure(&needRetry)
 		}
 	}
+
+	// A policy whose write did not fit beside the earlier entries may fit now.
+	a.srPolicy.notifyRoomFreedIfWaiting()
 
 	evpnFailedBefore := out.Failed
 	a.evpnMu.Lock()
@@ -306,28 +317,31 @@ func (a *Applier) SweepRetained() (RetainedSweep, error) {
 	return out, errors.Join(errs...)
 }
 
-// sweepDeferredSRPolicyIfReady runs the SR Policy retained sweep once all
-// retained VPN triggers and groups are gone, or retries failed SR Policy
-// deletes from an earlier sweep. Must be called without vpnMu held.
+// sweepDeferredSRPolicyIfReady retries failed removals and revisits the
+// protected policy ids as retained VPN entries go away. Called without vpnMu.
 func (a *Applier) sweepDeferredSRPolicyIfReady() int {
 	a.vpnMu.Lock()
 	r := a.retained
-	if r != nil && (!r.swept || len(r.triggers) > 0 || len(a.vpnGroups.retainedIDs) > 0) {
+	if r != nil && !r.swept {
 		a.vpnMu.Unlock()
 		return 0
 	}
-	if r != nil && r.srPolicyDeferred {
-		r.srPolicyDeferred = false
-		a.retained = nil
+	var removed, failed int
+	var errs []error
+	if r != nil && (len(r.triggers) > 0 || len(a.vpnGroups.retainedIDs) > 0) {
+		removed, failed, errs = a.sweepSRPolicyAroundRetainedLocked(r)
+		a.vpnMu.Unlock()
+	} else {
+		if r != nil && r.srPolicyDeferred {
+			a.retained = nil
+		}
+		a.vpnMu.Unlock()
+		if !a.srPolicy.hasPendingSweep() {
+			return 0
+		}
+		// Includes failed removals at a start without graceful restart.
+		removed, failed, errs = a.srPolicy.sweepRetained(nil)
 	}
-	a.vpnMu.Unlock()
-
-	if !a.srPolicy.hasPendingSweep() {
-		return 0
-	}
-	// Also the removals a start without graceful restart could not make
-	// (removeEarlierRun), hence no "graceful restart:" in the messages.
-	removed, failed, errs := a.srPolicy.sweepRetained()
 	if removed > 0 {
 		a.logger.Info("removed SR Policy state of the earlier run",
 			zap.Int("sr_policies", removed), zap.Int("failed", failed))
@@ -336,6 +350,30 @@ func (a *Applier) sweepDeferredSRPolicyIfReady() int {
 		a.logger.Warn("SR Policy state of the earlier run could not be removed", zap.Error(err))
 	}
 	return failed
+}
+
+// sweepSRPolicyAroundRetainedLocked protects the ids that surviving VPN
+// triggers or groups may name. Without a reference inventory, wait for all
+// of them to go. A failed read or removal leaves the sweep due on the next
+// tracked pass. Callers hold vpnMu across the inventory and the sweep.
+func (a *Applier) sweepSRPolicyAroundRetainedLocked(r *retainedState) (removed, failed int, errs []error) {
+	left := len(r.triggers) + len(a.vpnGroups.retainedIDs)
+	if left == r.srPolicyVPNLeft {
+		return 0, 0, nil
+	}
+	inv, ok := a.srPolicy.mapOps.(srPolicyRefInventory)
+	if !ok {
+		return 0, 0, nil
+	}
+	refs, err := inv.ReferencedSRPolicyIDs()
+	if err != nil {
+		return 0, 1, []error{fmt.Errorf("list the SR Policy ids headend entries refer to: %w", err)}
+	}
+	removed, failed, errs = a.srPolicy.sweepRetained(refs)
+	if failed == 0 {
+		r.srPolicyVPNLeft = left
+	}
+	return removed, failed, errs
 }
 
 // retrySweepRetainedLocked removes, from the tracked pass, the earlier run's
@@ -523,6 +561,16 @@ func (a *Applier) triggerStillOursLocked(dk vpnDestKey) bool {
 	return ok && owner == bpf.OwnerBGPVPN(a.localASN, "")
 }
 
+// hasRetainedTriggerLocked reports whether the earlier run's trigger at dk is
+// still recorded. Callers hold vpnMu.
+func (a *Applier) hasRetainedTriggerLocked(dk vpnDestKey) bool {
+	if a.retained == nil {
+		return false
+	}
+	_, ok := a.retained.triggers[vpnDestKey{vrf: dk.vrf, family: dk.family, prefix: canonicalPrefix(dk.prefix)}]
+	return ok
+}
+
 // retainedTriggerUnaskedLocked reports whether the earlier run's trigger at dk
 // is still recorded and no failed removal of it has counted as room that may
 // be freed yet. Callers hold vpnMu.
@@ -550,11 +598,35 @@ func (a *Applier) dropRetainedTriggerLocked(dk vpnDestKey) bool {
 	}
 	delete(r.triggers, k)
 	switch {
-	case !r.swept || len(r.triggers) > 0:
+	case !r.swept:
+	case len(r.triggers) > 0:
+		a.recheckKeptSRPoliciesLocked()
 	case len(a.vpnGroups.retainedIDs) == 0 && !r.srPolicyDeferred:
 		a.retained = nil
 	default:
 		a.vpnWriteFailed = true
 	}
 	return true
+}
+
+// unrefVPNPolicyLocked releases a live route's reference. The inventory
+// cannot distinguish live triggers from retained ones. When this was the
+// last live reference, the next pass must check the id again even if all
+// the earlier triggers are still in place. Callers hold vpnMu.
+func (a *Applier) unrefVPNPolicyLocked(k policyKey) {
+	if a.srPolicy.unref(k.color, k.endpoint) {
+		a.recheckKeptSRPoliciesLocked()
+	}
+}
+
+// recheckKeptSRPoliciesLocked asks for one ordinary tracked pass after a
+// protected reference may have gone. A zero count means the inventory is
+// already due or has not run yet. Callers hold vpnMu.
+func (a *Applier) recheckKeptSRPoliciesLocked() {
+	r := a.retained
+	if r == nil || r.srPolicyVPNLeft == 0 || !a.srPolicy.hasPendingSweep() {
+		return
+	}
+	r.srPolicyVPNLeft = 0
+	a.vpnWriteFailed = true
 }
