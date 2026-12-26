@@ -148,7 +148,9 @@ struct dx2v_entry {
 } __attribute__((packed));
 
 // Headend entry (for H.Encaps, H.Insert, etc.)
-// Defined before sid_aux_entry so it can be embedded as b6_policy variant.
+// The dispatcher copies the selected entry into tailcall_ctx before the tail call.
+// Its other two containers keep their packed layouts but need the same
+// alignment: End.AS and End.B6 pass pointers to the embedded entries.
 struct headend_entry {
     __u8 mode;                              // srv6_headend_behavior enum
     __u8 num_segments;                      // Number of segments (1-10)
@@ -171,7 +173,23 @@ struct headend_entry {
     // offset 204 so the field is 4-byte aligned
     // and every existing zero-initialized entry stays single-path.
     __u32 group_id;
-} __attribute__((packed));
+};
+
+_Static_assert(sizeof(struct headend_entry) == 208 && _Alignof(struct headend_entry) == 4,
+               "headend_entry must stay 208 bytes and 4-byte aligned");
+_Static_assert(__builtin_offsetof(struct headend_entry, mode) == 0 &&
+               __builtin_offsetof(struct headend_entry, num_segments) == 1 &&
+               __builtin_offsetof(struct headend_entry, fold_csid_len) == 2 &&
+               __builtin_offsetof(struct headend_entry, fold_slots) == 3 &&
+               __builtin_offsetof(struct headend_entry, policy_id) == 4 &&
+               __builtin_offsetof(struct headend_entry, src_addr) == 8 &&
+               __builtin_offsetof(struct headend_entry, dst_addr) == 24 &&
+               __builtin_offsetof(struct headend_entry, segments) == 40 &&
+               __builtin_offsetof(struct headend_entry, bd_id) == 200 &&
+               __builtin_offsetof(struct headend_entry, args_offset) == 202 &&
+               __builtin_offsetof(struct headend_entry, flags) == 203 &&
+               __builtin_offsetof(struct headend_entry, group_id) == 204,
+               "headend_entry offsets must match the SDK");
 
 // Bits of headend_entry.flags. Each has a meaning in one kind of entry only,
 // and every reader tests its own bit.
@@ -288,7 +306,16 @@ struct service_ingress_entry {
     __u16 _pad;
     __u8  sid[IPV6_ADDR_LEN];     // owning proxy SID
     struct headend_entry encap;   // End.AS static CACHE (offset 20, 4-byte aligned)
-} __attribute__((packed));
+} __attribute__((packed, aligned(4)));
+
+_Static_assert(sizeof(struct service_ingress_entry) == 228 && _Alignof(struct service_ingress_entry) == 4,
+               "service_ingress_entry must stay 228 bytes and 4-byte aligned");
+_Static_assert(__builtin_offsetof(struct service_ingress_entry, behavior) == 0 &&
+               __builtin_offsetof(struct service_ingress_entry, inner_type_mask) == 1 &&
+               __builtin_offsetof(struct service_ingress_entry, _pad) == 2 &&
+               __builtin_offsetof(struct service_ingress_entry, sid) == 4 &&
+               __builtin_offsetof(struct service_ingress_entry, encap) == 20,
+               "service_ingress_entry offsets must match the SDK");
 
 // End.AD dynamic cache: the forward direction stores the outer IPv6 + SRH
 // here (already SL-decremented and DA-updated, i.e. ready to prepend
@@ -524,7 +551,46 @@ struct sid_aux_entry {
         // verifying sizeof(target_type) <= sizeof(plugin_raw) at compile time.
         __u8 plugin_raw[SID_AUX_PLUGIN_RAW_MAX];
     };
-} __attribute__((packed));
+} __attribute__((packed, aligned(4)));
+
+_Static_assert(_Alignof(struct sid_aux_entry) == 4, "End.B6 needs an aligned headend entry");
+#define SID_AUX_OFFSET(field, offset) \
+    _Static_assert(__builtin_offsetof(struct sid_aux_entry, field) == offset, \
+                   "sid_aux_entry." #field " must match the SDK")
+SID_AUX_OFFSET(nexthop.nexthop, 0);
+SID_AUX_OFFSET(l2.bd_id, 0);
+SID_AUX_OFFSET(l2.bridge_ifindex, 4);
+SID_AUX_OFFSET(dx2v.table_id, 0);
+SID_AUX_OFFSET(gtp4e.args_offset, 0);
+SID_AUX_OFFSET(gtp4e.gtp_v4_src_addr, 1);
+SID_AUX_OFFSET(gtp4e.v4src_from_outer, 5);
+SID_AUX_OFFSET(gtp4e.v4src_position, 6);
+SID_AUX_OFFSET(gtp6d.args_offset, 0);
+SID_AUX_OFFSET(gtp6d.num_segments, 1);
+SID_AUX_OFFSET(gtp6d.src_addr, 8);
+SID_AUX_OFFSET(gtp6d.segments, 24);
+SID_AUX_OFFSET(gtp6e.args_offset, 0);
+SID_AUX_OFFSET(gtp6e.src_addr, 8);
+SID_AUX_OFFSET(gtp6e.dst_addr, 24);
+SID_AUX_OFFSET(b6_policy, 0);
+SID_AUX_OFFSET(l3vrf.vrf_ifindex, 0);
+SID_AUX_OFFSET(l3vrf.vrf_device, 4);
+SID_AUX_OFFSET(service.iface_out, 0);
+SID_AUX_OFFSET(service.iface_in, 4);
+SID_AUX_OFFSET(service.vlan_in, 8);
+SID_AUX_OFFSET(service.inner_type, 10);
+SID_AUX_OFFSET(service.flags, 11);
+SID_AUX_OFFSET(service.dmac, 12);
+SID_AUX_OFFSET(service.smac, 18);
+SID_AUX_OFFSET(service.hop_limit_margin, 24);
+SID_AUX_OFFSET(an_meta.service_name, 0);
+SID_AUX_OFFSET(usid.nexthop, 0);
+SID_AUX_OFFSET(usid.block_len_bytes, 16);
+SID_AUX_OFFSET(usid.csid_len_bytes, 17);
+SID_AUX_OFFSET(usid.target_block, 20);
+SID_AUX_OFFSET(usid.target_block_len_bytes, 36);
+SID_AUX_OFFSET(plugin_raw, 0);
+#undef SID_AUX_OFFSET
 
 // plugin_raw must remain the largest variant so the union size is pinned;
 // if a behavior variant ever outgrows the cap, bump SID_AUX_PLUGIN_RAW_MAX.
