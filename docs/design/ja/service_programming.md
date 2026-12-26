@@ -45,7 +45,7 @@ flush は per-prefix の owner-scoped delete で回します。全 owner の SID
 
 ## End.AS 静的 proxy
 
-往路は SR encap を剥がして IFACE-OUT へ redirect します。decap は SL == 0 を要求しません。chain の状態は CACHE 側にあり、proxy は chain の途中に置かれるためです。inner type は IPv4 / IPv6 / Ethernet の 3 種に対応します。Ethernet の回線の End.AS は H.Encaps.L2 の形でフレームを送り返すので、その CACHE が受け付ける segment は、H.Encaps.L2 の回線と同じく 9 個までです ([bridge_domain.md](bridge_domain.md))。End.AD は cache した header をそのまま付け直すので、Ethernet の回線では 10 個の segment の chain だとその余地が無く、戻りのフレームはすべて `SERVICE_PROXY_DROP` として破棄されます。
+往路は SR encap を剥がして IFACE-OUT へ redirect します。decap は SL == 0 を要求しません。chain の状態は CACHE 側にあり、proxy は chain の途中に置かれるためです。inner type は IPv4 / IPv6 / Ethernet の 3 種に対応します。Ethernet の回線の End.AS は H.Encaps.L2 の形でフレームを送り返すので、その CACHE が受け付ける segment は、H.Encaps.L2 の回線と同じく 9 個までです ([bridge_domain.md](bridge_domain.md))。End.AD は cache した header を付け直します。Ethernet の回線で、cache した SRH に segment のアドレスが 10 個あると、外側の Ethernet header と IPv6 header を合わせて 222 byte 必要です。XDP で使える headroom が 216 byte の場合、End.AD は復路のフレームをすべて破棄し、`SERVICE_PROXY_DROP` に数えます。H.Encaps.L2.Red なら segment が 10 個でも SRH に入るアドレスは 9 個なので、206 byte に収まります。
 
 サービスへの配送は 2 モードです。`service_mac` を設定すると静的 MAC 書き換え (source MAC は create 時に oif デバイスから解決)、省略すると inner destination の FIB lookup です。
 

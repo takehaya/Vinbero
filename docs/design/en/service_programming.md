@@ -45,7 +45,7 @@ flush works through per-prefix, owner-scoped deletes. Collecting the circuits of
 
 ## End.AS static proxy
 
-The forward path strips the SR encap and redirects to IFACE-OUT. The decap does not require SL == 0: the chain's state lives in the CACHE, and a proxy sits in the middle of a chain. Three inner types are supported: IPv4, IPv6 and Ethernet. End.AS on an Ethernet circuit sends the frames back in the shape of H.Encaps.L2, so its CACHE takes at most 9 segments, as an H.Encaps.L2 circuit does ([bridge_domain.md](bridge_domain.md)). End.AD replays the header it cached instead, so on an Ethernet circuit a chain of 10 segments leaves no room for it, and every return frame is dropped as `SERVICE_PROXY_DROP`.
+The forward path strips the SR encap and redirects to IFACE-OUT. The decap does not require SL == 0: the chain's state lives in the CACHE, and a proxy sits in the middle of a chain. Three inner types are supported: IPv4, IPv6 and Ethernet. End.AS on an Ethernet circuit sends the frames back in the shape of H.Encaps.L2, so its CACHE takes at most 9 segments, as an H.Encaps.L2 circuit does ([bridge_domain.md](bridge_domain.md)). End.AD replays the cached header. On an Ethernet circuit, a cached SRH with 10 segment addresses needs 222 bytes including the outer Ethernet and IPv6 headers. With 216 bytes of usable XDP headroom, End.AD drops each return frame and counts it as `SERVICE_PROXY_DROP`. H.Encaps.L2.Red with 10 segments puts only 9 addresses in the SRH, so the headers fit in 206 bytes.
 
 Delivery to the service has two modes. If `service_mac` is set, the MAC is rewritten statically (the source MAC is resolved from the oif device at create time); if it is left out, the inner destination is looked up in the FIB.
 
