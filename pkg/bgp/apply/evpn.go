@@ -405,12 +405,13 @@ type evpnTable struct {
 	// peer (removeLearnedBehind).
 	learnedBehind   map[bpf.BdPeerKey]struct{}
 	learnedDangling bool
-	// learnedLater is set while applyEVPN applies one route event: the
-	// peers it removes share one walk of the FDB, which it makes before it
-	// lets go of evpnMu (drainLearnedBehind). Only for one event: until the
-	// walk, another writer of the unicast range (a plugin) may be given a
-	// freed index, and would get known unicast for the MACs learned behind
-	// it.
+	// learnedLater is set while applyEVPN applies one route event, and
+	// while the tracked pass retries the EVPN routes and removals: the
+	// peers they remove share one walk of the FDB, made before evpnMu is
+	// let go (drainLearnedBehind, or removeLearnedBehind in the tracked
+	// pass). Only for that span: until the walk, another writer of the
+	// unicast range (a plugin) may be given a freed index, and would get
+	// known unicast for the MACs learned behind it.
 	learnedLater bool
 	// learnedNoted records that a removal was put off while learnedLater
 	// was set: only then does drainLearnedBehind walk. One owed from before
@@ -1321,7 +1322,7 @@ func (a *Applier) forgetEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnPe
 // the index is handed out again: one left there is sent to whichever peer
 // holds the index next. Each removal of a peer is followed by
 // removeLearnedBehind, at once or, while learnedLater is set, once for all
-// the removals of the route event (drainLearnedBehind), and acquireEVPNPeer
+// the removals of the route event or the tracked pass, and acquireEVPNPeer
 // takes no free index while a removal is still owed. (Only a peer with a
 // reverse entry has MACs learned behind it, and the applier writes those in
 // acquireEVPNPeer alone: a flood peer or a segment's peer has none.) Caller

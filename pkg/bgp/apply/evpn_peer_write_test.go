@@ -222,3 +222,49 @@ func TestEVPNOwedLearnedRemovalDoesNotWalkPerEvent(t *testing.T) {
 		t.Error("the tracked pass did not remove the learned MAC still owed")
 	}
 }
+
+// The unicast peers the tracked pass removes share one walk of the FDB too,
+// and the MACs the data plane learned behind each of them go.
+func TestEVPNUnicastPeersTheTrackedPassRemovesShareOneWalk(t *testing.T) {
+	a, dp := peerWriteApplier(t)
+	const pes = 8
+	route := func(i int) *bgp.EVPNRoute {
+		return rt2(fmt.Sprintf("aa:bb:cc:00:00:%02x", i), fmt.Sprintf("fd00:2:%x:d1::", i+1))
+	}
+	learned := make([]fdbKey, pes)
+	for i := range pes {
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: route(i)})
+		st := a.evpn.peers[evpnPeerKey{bdID: 100, sid: fmt.Sprintf("fd00:2:%x:d1::", i+1)}]
+		if st == nil {
+			t.Fatalf("no peer for PE %d", i)
+		}
+		learned[i] = fdbKey{100, fmt.Sprintf("aa:bb:cc:00:01:%02x", i)}
+		dp.fdb[learned[i]] = &bpf.FdbEntry{BdId: 100, IsRemote: 1, PeerIndex: st.index}
+	}
+	dp.bdPeerDelErr = errors.New("injected bd_peer delete failure")
+	for i := range pes {
+		a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, IsWithdraw: true, EVPN: route(i)})
+	}
+	if len(dp.bdPeers) != pes {
+		t.Fatalf("%d peers left after the failed removals, want %d", len(dp.bdPeers), pes)
+	}
+	dp.bdPeerDelErr = nil
+	dp.fdbWalks = 0
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked: %v", err)
+	}
+	if len(dp.bdPeers) != 0 {
+		t.Fatalf("the tracked pass left %d peers", len(dp.bdPeers))
+	}
+	for _, k := range learned {
+		if _, ok := dp.fdb[k]; ok {
+			t.Errorf("learned MAC %s behind a removed peer is still there", k.mac)
+		}
+	}
+	if dp.fdbWalks != 1 {
+		t.Errorf("the tracked pass removing %d unicast peers walked the FDB %d times, want 1", pes, dp.fdbWalks)
+	}
+	if a.evpn.learnedLater || a.evpn.learnedNoted {
+		t.Error("the tracked pass left the removals put off for the next caller")
+	}
+}

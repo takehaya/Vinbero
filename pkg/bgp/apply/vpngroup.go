@@ -879,8 +879,12 @@ func (a *Applier) ReconcileTracked() error {
 
 	a.evpnMu.Lock()
 	evpnFailed = a.reconcileEVPNSource()
+	// The unicast peers the pass removes share the one walk of the FDB
+	// below, as those of one route event do (applyEVPN).
+	a.evpn.learnedLater = true
 	evpnFailed += a.retryEVPNRoutes()
 	evpnFailed += a.retrySweepRetainedEVPNLocked()
+	a.evpn.learnedLater, a.evpn.learnedNoted = false, false
 	if !a.removeLearnedBehind() {
 		evpnFailed++
 	}
