@@ -125,7 +125,7 @@ func prepareBootBGPPeers(
 		runtimeKeychains:        rtKCs,
 		allKeychains:            append(append([]auth.TcpAoKeychainSpec(nil), cfgKCs...), rtKCs...),
 	}
-	if err := preflightBootPeerAuth(plan, prober); err != nil {
+	if err := preflightBootPeers(plan, prober, lg); err != nil {
 		return nil, err
 	}
 	if err := prunePromotedRuntimePeerState(resMgr, keptRawKCs, prunedKCs, keptRawPGs, prunedPGs, keptRawPeers, prunedPeers, keptRawDNs, prunedDNs); err != nil {
@@ -167,7 +167,7 @@ func prunePromotedRuntimePeerState(
 	return nil
 }
 
-func preflightBootPeerAuth(plan *bootBGPPeerPlan, prober bootAuthProber) error {
+func preflightBootPeers(plan *bootBGPPeerPlan, prober bootAuthProber, lg *zap.Logger) error {
 	kcIndex, needTCPAO, err := preflightBootKeychains(plan.allKeychains)
 	if err != nil {
 		return err
@@ -204,7 +204,28 @@ func preflightBootPeerAuth(plan *bootBGPPeerPlan, prober bootAuthProber) error {
 			return fmt.Errorf("boot auth preflight: %w", err)
 		}
 	}
+	for _, p := range plan.configPeers {
+		warnDisabledGroupTransport(p, pgIndex[p.PeerGroup], lg)
+	}
 	return nil
+}
+
+func warnDisabledGroupTransport(p bgp.PeerConfig, pg bgp.PeerGroupConfig, lg *zap.Logger) {
+	var keys []string
+	var fields []zap.Field
+	if p.PassiveSet && !p.Passive && pg.Passive {
+		keys = append(keys, "passive")
+		fields = append(fields, zap.Bool("group_passive", pg.Passive))
+	}
+	if p.EbgpMultihopSet && p.EbgpMultihop == 0 && pg.EbgpMultihop != 0 {
+		keys = append(keys, "ebgp_multihop")
+		fields = append(fields, zap.Uint8("group_ebgp_multihop", pg.EbgpMultihop))
+	}
+	if len(keys) == 0 {
+		return
+	}
+	fields = append(fields, zap.String("neighbor", p.Key()), zap.String("peer_group", pg.Name))
+	lg.Warn("YAML peer now disables settings inherited in earlier versions. To inherit the group values, delete "+strings.Join(keys, " and ")+" from the peer", fields...)
 }
 
 func preflightBootPeerEntry(

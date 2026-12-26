@@ -527,3 +527,57 @@ bgp:
 		t.Fatal("ignored send ID reached the session")
 	}
 }
+
+func TestBootWarnsWhenYAMLDisablesGroupTransport(t *testing.T) {
+	cfg, err := config.Load(`
+bgp:
+  peer_groups:
+    - {name: leaves, peer_asn: 65002, passive: true, ebgp_multihop: 7}
+    - {name: local, peer_asn: 65003}
+  peers:
+    - {neighbor: 192.0.2.1, peer_group: leaves, passive: false, ebgp_multihop: 0}
+    - {neighbor: 192.0.2.2, peer_group: leaves, passive: false}
+    - {neighbor: 192.0.2.3, peer_group: leaves, ebgp_multihop: 0}
+    - {neighbor: 192.0.2.4, peer_group: leaves}
+    - {neighbor: 192.0.2.5, peer_group: local, passive: false, ebgp_multihop: 0}
+    - {neighbor: 192.0.2.6, peer_group: leaves, passive: true, ebgp_multihop: 3}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveRuntimeBgpPeers([]netresource.ManagedBgpPeer{{
+		Neighbor: "192.0.2.7", PeerGroup: "leaves", PassiveSet: true, EbgpMultihopSet: true,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	if _, err := prepareBootBGPPeers(cfg, false, store, fakeBootProber{}, zap.New(core)); err != nil {
+		t.Fatal(err)
+	}
+	if logs.Len() != 3 {
+		t.Fatalf("want one warning per affected YAML peer, got %v", logs.All())
+	}
+	for _, tc := range []struct {
+		peer              string
+		passive, multihop bool
+	}{
+		{"192.0.2.1", true, true},
+		{"192.0.2.2", true, false},
+		{"192.0.2.3", false, true},
+	} {
+		entries := logs.FilterField(zap.String("neighbor", tc.peer)).All()
+		if len(entries) != 1 {
+			t.Fatalf("warnings for %s: %v", tc.peer, entries)
+		}
+		fields := entries[0].ContextMap()
+		if fields["peer_group"] != "leaves" || (fields["group_passive"] == true) != tc.passive ||
+			(fields["group_ebgp_multihop"] == uint8(7)) != tc.multihop ||
+			!strings.Contains(entries[0].Message, "delete") || !strings.Contains(entries[0].Message, "inherit") {
+			t.Errorf("unexpected warning: %v", entries[0])
+		}
+	}
+}
