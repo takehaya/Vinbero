@@ -95,6 +95,43 @@ func TestEVPNPeerAFailedESIRefreshEmptiedIsWrittenByTheTrackedPass(t *testing.T)
 	}
 }
 
+// The tracked pass also writes an unsure peer whose PE source still owes a
+// settlement: the settlement cannot refresh the side entry of a slot the
+// failed refresh emptied, so neither may wait for the other. Here the ESI
+// the refresh was to write stays wanted.
+func TestEVPNPeerAFailedESIRefreshEmptiedIsWrittenWhileTheESIStays(t *testing.T) {
+	a, counter := peerWriteApplier(t)
+	dp := &breakingUpdates{peerWriteCounter: counter}
+	a.fdbBd = dp
+	const sid1, sid2 = "fd00:2:2:d1::", "fd00:2:2:d2::"
+	install := func(r *bgp.EVPNRoute) { a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: r}) }
+
+	install(rt2("aa:bb:cc:00:00:01", sid1))
+	install(rt2("aa:bb:cc:00:00:02", sid2))
+	p1 := a.evpn.peers[evpnPeerKey{bdID: 100, sid: sid1}]
+	key := bdPeerKey{100, p1.index}
+	onES := rt2("aa:bb:cc:00:00:03", sid2)
+	onES.ESI = [bpf.ESILen]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+	dp.breakNextUpdate = true
+	install(onES)
+	if _, ok := dp.bdPeers[key]; ok {
+		t.Fatal("the injected failure left the slot filled")
+	}
+
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked: %v", err)
+	}
+	if _, ok := dp.bdPeers[key]; !ok {
+		t.Fatalf("after a failed ESI refresh emptied bd_peer %d, the tracked pass did not write it again", p1.index)
+	}
+	if got := dp.bdPeerESI[key]; got != onES.ESI {
+		t.Errorf("bd_peer %d ESI = %x, want the PE's %x", p1.index, got, onES.ESI)
+	}
+	if len(a.evpn.reverseOwed) != 0 {
+		t.Errorf("settlements still owed after the pass: %v", a.evpn.reverseOwed)
+	}
+}
+
 // A failed rewrite for a moved source locator leaves a unicast peer unsure
 // too: when the locator moves back before a retry, the peer asks for the
 // source it was last written with, and is written again all the same (the
@@ -158,6 +195,10 @@ func TestEVPNPeerAFailedSourceRewriteEmptiedIsWrittenWithTheNewSource(t *testing
 	}
 	if want := netip.MustParseAddr("fd00:9:9::").As16(); e.SrcAddr != want {
 		t.Errorf("bd_peer %d source = %v, want the new one %v", st.index, netip.AddrFrom16(e.SrcAddr), netip.AddrFrom16(want))
+	}
+	// The emptied slot took the reverse entry pointing at it with it.
+	if rv, ok := dp.reverse[reverseKey{100, st.rsrc}]; !ok || rv.index != st.index {
+		t.Errorf("reverse entry = (%+v, %v), want it on index %d again", rv, ok, st.index)
 	}
 }
 
