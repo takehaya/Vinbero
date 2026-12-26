@@ -15,7 +15,7 @@ import (
 )
 
 // A redeclaration that moves a local SID to another address -- another
-// locator or another argument length -- is a handover rather than a
+// locator, argument length or CSID flavor -- is a handover rather than a
 // replacement. The new SID is installed at a fresh address under a new
 // generation of the name and reported to the plugin; the old one keeps its
 // entry, its binding and the routes naming it, and drains. It is removed
@@ -40,18 +40,18 @@ const (
 var errHandoverEntryChanged = errors.New("local sid: the entry being handed over no longer matches its record")
 
 // movesAddress reports whether want asks for a SID at another address than
-// got: another locator, another argument length (a different prefix), or
+// got: another locator, another argument length or CSID flavor, or
 // another decap VRF (H-2: a fresh address keeps the old binding's VRF grant
 // isolated while draining).
 func (a AllocatedSID) movesAddress(want LocalSID) bool {
-	return a.Locator != want.Locator || a.argumentLen != want.ArgumentLen || a.decapVRF != want.DecapVRF
+	return a.Locator != want.Locator || a.argumentLen != want.ArgumentLen || a.csidFlavor != want.CSIDFlavor || a.decapVRF != want.DecapVRF
 }
 
 // declaration is the declaration a SID was installed for.
 func (a AllocatedSID) declaration() LocalSID {
 	return LocalSID{
 		Name: a.Name, Locator: a.Locator, Slot: a.slot, AuxRaw: append([]byte(nil), a.auxRaw...),
-		DecapVRF: a.decapVRF, ArgumentLen: a.argumentLen,
+		DecapVRF: a.decapVRF, ArgumentLen: a.argumentLen, CSIDFlavor: a.csidFlavor,
 	}
 }
 
@@ -295,11 +295,11 @@ func (l *LocalSIDSet) reserveHandover(owner bpf.OwnerTag, got AllocatedSID, want
 		// release a reservation some record still needs.
 		return AllocatedSID{}, fmt.Errorf("local sid %q: reservation %q returned held address %s", want.Name, key, sid)
 	}
-	if err := checkLocatorArgumentLen(want.Name, reservation.Locator, want.ArgumentLen); err != nil {
+	if err := want.checkLocator(reservation.Locator); err != nil {
 		l.persistentAlloc.ReleaseReservedSID(key)
 		return AllocatedSID{}, err
 	}
-	prefixLen, st := layoutFromLocator(reservation.Locator, want.ArgumentLen)
+	prefixLen, st := want.layoutFromLocator(reservation.Locator)
 	if err := l.checkSIDAvailable(owner, want, formatSIDPrefix(sid, prefixLen), generation); err != nil {
 		l.persistentAlloc.ReleaseReservedSID(key)
 		return AllocatedSID{}, err
@@ -307,7 +307,7 @@ func (l *LocalSIDSet) reserveHandover(owner bpf.OwnerTag, got AllocatedSID, want
 	return AllocatedSID{
 		Name: want.Name, SID: sid, Locator: want.Locator, Structure: st,
 		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...), decapVRF: want.DecapVRF,
-		argumentLen: want.ArgumentLen, prefixLen: prefixLen,
+		argumentLen: want.ArgumentLen, csidFlavor: want.CSIDFlavor, prefixLen: prefixLen,
 		reservation: reservation, stranded: true, generation: generation,
 	}, nil
 }

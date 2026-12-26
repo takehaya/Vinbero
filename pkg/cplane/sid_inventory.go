@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 )
@@ -27,16 +28,17 @@ const (
 )
 
 type sidRecord struct {
-	Owner       bpf.OwnerTag    `json:"-"`
-	Plugin      string          `json:"plugin"`
-	Name        string          `json:"name"`
-	SID         netip.Addr      `json:"sid"`
-	Locator     locator.Locator `json:"locator"`
-	Function    uint32          `json:"function"`
-	Slot        uint32          `json:"slot"`
-	AuxRaw      []byte          `json:"aux_raw,omitempty"`
-	DecapVRF    string          `json:"decap_vrf,omitempty"`
-	ArgumentLen uint32          `json:"argument_len,omitempty"`
+	Owner       bpf.OwnerTag        `json:"-"`
+	Plugin      string              `json:"plugin"`
+	Name        string              `json:"name"`
+	SID         netip.Addr          `json:"sid"`
+	Locator     locator.Locator     `json:"locator"`
+	Function    uint32              `json:"function"`
+	Slot        uint32              `json:"slot"`
+	AuxRaw      []byte              `json:"aux_raw,omitempty"`
+	DecapVRF    string              `json:"decap_vrf,omitempty"`
+	ArgumentLen uint32              `json:"argument_len,omitempty"`
+	CSIDFlavor  v1.PluginCSIDFlavor `json:"csid_flavor,omitempty"`
 	// Generation tells apart the SIDs one name has held across handovers;
 	// it picks the reservation key. Version 1 records are generation 0.
 	Generation uint32 `json:"generation,omitempty"`
@@ -172,7 +174,7 @@ func (r *sidRecord) check(version int) error {
 	if err := r.Locator.ValidateStored(); err != nil {
 		return err
 	}
-	if err := checkLocatorArgumentLen(r.Name, r.Locator, r.ArgumentLen); err != nil {
+	if err := r.desired().checkLocator(r.Locator); err != nil {
 		return err
 	}
 	sid, err := r.Locator.BuildSID(r.Function)
@@ -236,7 +238,7 @@ func (s *sidInventoryStore) save(records []sidRecord) error {
 func (r sidRecord) desired() LocalSID {
 	return LocalSID{
 		Name: r.Name, Locator: r.Locator.Name, Slot: r.Slot,
-		AuxRaw: r.AuxRaw, DecapVRF: r.DecapVRF, ArgumentLen: r.ArgumentLen,
+		AuxRaw: r.AuxRaw, DecapVRF: r.DecapVRF, ArgumentLen: r.ArgumentLen, CSIDFlavor: r.CSIDFlavor,
 	}
 }
 

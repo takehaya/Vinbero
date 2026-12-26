@@ -260,6 +260,10 @@ address が分からない間は、対応する SID 確保の event が届くま
 host の queue が満杯のときは、commit が成功しても通知の配送は保証されません。
 この instance にすでに届けた address と SID structure が変わっていなければ、再通知は不要です。
 
+uSID の container を function まで照合するには、uSID locator で `LocalSID.CSIDFlavor` に `CSIDFlavorNext` を指定し、`ArgumentLen` は 0 にします。
+host が `FeatureLocalSIDCSID` に対応していなければ、`ApplyLocalSIDs` は何も送らずに `ErrNoLocalSIDCSID` を返します。
+container を shift するのは [XDP plugin](../../../docs/design/ja/plugin-sdk.md) です。
+
 argument 付きの SRv6 behavior (`LOC:FUNC:ARG::`、RFC 8986 §3.1) を確保するには、`LOC:FUNC` の直後で受け付ける argument の bit 幅を、`0 < ArgumentLen <= locator.ArgumentLen` の範囲で `LocalSID.ArgumentLen` に設定します。
 0 でない `ArgumentLen` を設定するには、`input_features` の bit 8 である `FeatureLocalSIDArgument` を報告する host が必要です。
 そうでなければ `ApplyLocalSIDs` は、何も送る前に `ErrNoLocalSIDArgument` で拒否します。

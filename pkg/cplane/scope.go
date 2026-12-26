@@ -391,9 +391,9 @@ func (g *Guard) checkLocalSID(s LocalSID) error {
 	if err := g.scope.CheckLocalSID(s); err != nil {
 		return err
 	}
-	if s.ArgumentLen > 0 && g.locators != nil {
+	if (s.ArgumentLen > 0 || s.CSIDFlavor != 0) && g.locators != nil {
 		if loc, ok := g.locators.Get(s.Locator); ok {
-			return checkLocatorArgumentLen(s.Name, loc, s.ArgumentLen)
+			return s.checkLocator(loc)
 		}
 	}
 	return nil

@@ -24,6 +24,7 @@ L2 headend の dispatcher が扱うのは、mode が H.Encaps.L2 か H.Encaps.L2
 | `<vinbero/plugin.h>` | 主エントリ。`VINBERO_PLUGIN(name)`、`tailcall_ctx_read()`、`tailcall_epilogue()` |
 | `<vinbero/maps.h>`   | 共有eBPF map 宣言 (`sid_function_map`, `fdb_map`, `stats_map`, ...) |
 | `<vinbero/types.h>`  | `sid_function_entry`、`headend_entry`、`sid_aux_entry`、`headend_v4_key` / `headend_v6_key` の公開型 |
+| `<vinbero/csid.h>` | NEXT の function SID の argument が 0 かどうかの判定と shift |
 | `<vinbero/helpers.h>` | verifier対策マクロ (`TAILCALL_BOUND_L3OFF`, `CALL_WITH_CONST_L3`, `TAILCALL_PARSE_SRH`, `TAILCALL_AUX_LOOKUP`) |
 
 `<vinbero/plugin.h>` は他の必要ヘッダを間接 include するので、普通は `<vinbero/plugin.h>` と `<vinbero/maps.h>` だけで十分です。
@@ -97,6 +98,20 @@ struct tailcall_ctx {
 - `l3_offset`: verifier 対策にバウンドする。`VINBERO_PLUGIN` の本体では `if (l3_off > 22) return XDP_DROP;` と書く。素の `SEC("xdp")` の entry では `TAILCALL_BOUND_L3OFF(tctx, l3_off)` がこれを行い、自分で `tailcall_epilogue` を通して return する。`VINBERO_PLUGIN` の本体で使うと、ラッパーの epilogue がその drop した packet をもう一度数える
 - `sid_entry.aux_index != 0` なら `aux_index` で `sid_aux_map` を再 lookup (0 は "aux なし" sentinel)
 - Headend 系なら `headend` に segments/flavor 等が入る
+
+### NEXT-C-SID の宛先を shift する
+
+[NEXT を宣言した local SID](cplane-plugin.md) では、IPv6 ヘッダ全体がパケット内に収まることを確認し、宛先の 16 byte を `<vinbero/csid.h>` の helper に渡します。
+パケットへの書き込みを entry 関数の外に置くため、helper は `__noinline` 関数の中で呼びます。
+F3216 ではまず `vinbero_csid_f3216_arg_is_zero(da)` で argument を調べます。
+0 なら終端の処理を行います。
+0 以外なら `vinbero_csid_f3216_shift(da)` で node と function を取り除き、後続の C-SID を block の直後に詰め、空いた末尾を 0 で埋めます。
+F4816 と F3232 では両方の関数名の `f3216` をそれぞれ `f4816`、`f3232` に替えます。
+
+shift 後に `XDP_PASS` を返すと、Linux が新しい宛先で FIB を引き、転送時に Hop Limit を減らします。
+IPv6 転送を有効にし、次の node への経路を設定してください。
+helper は plugin に組み込まれ、次の SID が自ノード宛てでも再 dispatch しません。
+SRH がない場合、dispatcher が plugin slot に渡すのは tunnel の payload（IPv4、IPv6、Ethernet）を持つパケットに限られます。
 
 ### 戻りの契約
 
@@ -647,7 +662,7 @@ Phase 1c で `PluginList` RPC が plugin ELF 内で宣言された owned map 名
 - `sdk/examples/plugin-h-encaps/` : IPv4 の H.Encaps を headend_v4 plugin として書いたもの。同じ 2 つの test が組み込みの H.Encaps と比べます
 - `sdk/examples/plugin-counter-l2/` : `headend_l2` の slot で BD ごとにフレームを数え、組み込みの H.Encaps.L2 に渡す例
 - `sdk/examples/plugin-custom-sh/` : `<vinbero/headend_l2_helpers.h>` を使い、`headend_l2` の slot で送信側の EVPN split horizon を行う例
-- `sdk/examples/plugin-custom-behavior/` : `sdk/examples/cplane-custom-behavior/` と対になる独自 SRv6 endpoint behavior の data plane 側で、VRF grant を通じて組み込みの End.DT4 に渡す例
+- `sdk/examples/plugin-custom-behavior/` : `sdk/examples/cplane-custom-behavior/` と対になる独自 SRv6 endpoint behavior の data plane 側で、NEXT の container を shift するか、VRF grant を通じて組み込みの End.DT4 に渡す例
 - `sdk/examples/plugin-custom-cdplane-behavior/` : `sdk/examples/cplane-custom-cdplane-behavior/` と対になり、BTF aux の外側 IPv6 送信元 prefix の条件を通ったパケットを組み込みの End.DT4 に渡す例
 - `sdk/examples/plugin-opaque-session/` : `sdk/examples/cplane-opaque-session/` と対になり、raw aux の session 引数と一致する 32 bit の SID 引数を持つパケットを組み込みの End.DT4 に渡す例
 - `sdk/examples/plugin-counter-evil/`、`sdk/examples/plugin-slot-evil/` : `make sdk-test-negative` が検証する負の例

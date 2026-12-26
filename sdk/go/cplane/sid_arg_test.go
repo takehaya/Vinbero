@@ -213,3 +213,35 @@ func TestLocalSIDArgumentFeatureGateAndCodecRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestLocalSIDCSIDFeatureGateAndCodec(t *testing.T) {
+	rec := &recordingHost{}
+	c := &cplane.Client{Host: rec}
+	plain := cplane.LocalSID{Name: "plain", Locator: "usid", Slot: 33}
+	next := cplane.LocalSID{Name: "transit", Locator: "usid", Slot: 33, CSIDFlavor: cplane.CSIDFlavorNext}
+	arg := cplane.LocalSID{Name: "arg", Locator: "main", Slot: 33, ArgumentLen: 32}
+	if err := c.ApplyLocalSIDs([]cplane.LocalSID{plain, next}); !errors.Is(err, cplane.ErrNoLocalSIDCSID) {
+		t.Fatalf("legacy host: %v", err)
+	}
+	c.Host = featureRecordingHost{rec, cplane.FeatureLocalSIDArgument}
+	if err := c.ApplyLocalSIDs([]cplane.LocalSID{arg, next}); !errors.Is(err, cplane.ErrNoLocalSIDCSID) {
+		t.Fatalf("argument-only host: %v", err)
+	}
+	c.Host = featureRecordingHost{rec, cplane.FeatureLocalSIDCSID}
+	if err := c.ApplyLocalSIDs([]cplane.LocalSID{next, arg}); !errors.Is(err, cplane.ErrNoLocalSIDArgument) {
+		t.Fatalf("NEXT-only host: %v", err)
+	}
+	if rec.begins != 0 {
+		t.Fatal("opened a transaction before checking every SID")
+	}
+	if err := c.ApplyLocalSIDs([]cplane.LocalSID{plain, next}); err != nil {
+		t.Fatal(err)
+	}
+	var chunk v1.PluginApplyChunk
+	if err := proto.Unmarshal(rec.chunks[0], &chunk); err != nil {
+		t.Fatal(err)
+	}
+	if len(chunk.LocalSids) != 2 || chunk.LocalSids[0].GetCsidFlavor() != 0 || chunk.LocalSids[1].GetCsidFlavor() != v1.PluginCSIDFlavor_PLUGIN_CSID_FLAVOR_NEXT {
+		t.Fatalf("local SIDs: %v", chunk.LocalSids)
+	}
+}

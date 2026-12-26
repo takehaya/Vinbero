@@ -105,6 +105,8 @@ Classic transit SIDs and uB6 still drop expired packets silently, so traceroute 
 
 All offsets are compile-time constants, with one set per SID structure. At the start of the tail call, `usid_resolve_format` picks the structure from `aux->usid.block_len_bytes` and `csid_len_bytes` (a `csid_len_bytes` of 0, which older F3216 entries hold, counts as 2 bytes), and an entry that is none of F3216 / F4816 / F3232 is dropped there.
 
+A [plugin that declares NEXT](cplane-plugin.md) consumes the same fields as uA and uses the [XDP SDK](plugin-sdk.md) to shift the destination before handing it to the kernel FIB.
+
 ### Why uN and uA shift by different widths
 
 uN shifts by 16 bits and uA by 32 bits. These are not two special cases; both follow from one rule. N05 and N06 of RFC 9800 Sec.4.1.1 say:
