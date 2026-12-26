@@ -163,8 +163,8 @@ func checkConfig(cfg Config, g cplane.Grants) error {
 
 // checkReceive checks what goes into every headend entry. The host takes
 // only an IPv6 node address as its source (empty lends the daemon's encap
-// source), and only the global VRF or a granted one; a host that names no
-// VRFs is not second-guessed.
+// source), and only the global VRF or a granted one; a registration that
+// names no VRFs grants none, so every other VRF is refused.
 func checkReceive(cfg Config, g cplane.Grants) error {
 	if cfg.HeadendSrcAddr != "" {
 		src, err := netip.ParseAddr(cfg.HeadendSrcAddr)
@@ -172,7 +172,13 @@ func checkReceive(cfg Config, g cplane.Grants) error {
 			return fmt.Errorf("opaquecontroller: headend_src_addr %q must be a global unicast IPv6 address", cfg.HeadendSrcAddr)
 		}
 	}
-	if cfg.ReceiveVRF != "" && cfg.ReceiveVRF != "global" && len(g.VRFs) > 0 && !slices.Contains(g.VRFs, cfg.ReceiveVRF) {
+	if cfg.ReceiveVRF == "" || cfg.ReceiveVRF == "global" {
+		return nil
+	}
+	if len(g.VRFs) == 0 {
+		return fmt.Errorf("opaquecontroller: receive_vrf %s is set, but the registration grants no VRFs", cfg.ReceiveVRF)
+	}
+	if !slices.Contains(g.VRFs, cfg.ReceiveVRF) {
 		return fmt.Errorf("opaquecontroller: receive_vrf %s is outside the registration's VRFs (%s)", cfg.ReceiveVRF, strings.Join(g.VRFs, ", "))
 	}
 	return nil
@@ -181,12 +187,12 @@ func checkReceive(cfg Config, g cplane.Grants) error {
 // checkAdvertise checks what goes into every advertisement. The host needs
 // a next hop and advertises only a behavior the registration claims (or 0,
 // the family default); it refuses an advertisement set that declares one
-// route twice, which two sessions with the same prefix, QFI and session_arg
-// do; and a receiver refuses a SID whose argument is narrower than the
-// 32-bit session argument, so argument_len must be 0 (the SID itself, no
-// argument) or at least 32. Sessions with the same prefix and different
-// values are left to the host: whether they are the same route depends on
-// the key length of the daemon's family.
+// route twice. The family frames a route's key from the route type, the RD
+// and the prefix (KeyBytes 15 of the 20-byte NLRI), so two sessions with
+// one prefix make the same route whatever their QFI and argument are. A
+// receiver refuses a SID whose argument is narrower than the 32-bit session
+// argument, so argument_len must be 0 (the SID itself, no argument) or at
+// least 32.
 func checkAdvertise(cfg Config, g cplane.Grants) error {
 	if cfg.NextHop == "" {
 		return fmt.Errorf("opaquecontroller: next_hop is required to advertise sessions")
@@ -202,19 +208,12 @@ func checkAdvertise(cfg Config, g cplane.Grants) error {
 		return fmt.Errorf("opaquecontroller: argument_len %d cannot carry the %d-bit session argument; use 0 or at least %d",
 			cfg.ArgumentLen, sessionArgBits, sessionArgBits)
 	}
-	type route struct {
-		prefix netip.Prefix
-		qfi    uint8
-		arg    uint32
-	}
-	seen := make(map[route]bool, len(cfg.Sessions))
+	seen := make(map[netip.Prefix]bool, len(cfg.Sessions))
 	for _, sess := range cfg.Sessions {
-		r := route{sess.prefix, sess.QFI, sess.SessionArg}
-		if seen[r] {
-			return fmt.Errorf("opaquecontroller: session %s with qfi %d and session_arg %d appears twice; the host refuses advertisements that repeat a route",
-				sess.prefix, sess.QFI, sess.SessionArg)
+		if seen[sess.prefix] {
+			return fmt.Errorf("opaquecontroller: session %s appears twice; the family keys a route on its prefix, so the host refuses advertisements that repeat one", sess.prefix)
 		}
-		seen[r] = true
+		seen[sess.prefix] = true
 	}
 	return nil
 }

@@ -42,7 +42,9 @@ func TestNewController_RefusesSettingsTheHostAlwaysRefuses(t *testing.T) {
 		"headend_vrf outside the grant": {withKeys(t, map[string]string{"headend_vrf": `"vrf-other"`}, ""),
 			"headend_vrf vrf-other is outside the registration's VRFs (vrf-cust)"},
 		"repeated local session": {withKeys(t, map[string]string{"local_sessions": `[{"prefix": "10.1.0.0/24", "session_arg": 1},
-			{"prefix": "10.1.0.9/24", "session_arg": 1}]`}, ""), "local session 10.1.0.0/24 with session_arg 1 appears twice"},
+			{"prefix": "10.1.0.9/24", "session_arg": 1}]`}, ""), "local session 10.1.0.0/24 appears twice"},
+		"one prefix with two arguments": {withKeys(t, map[string]string{"local_sessions": `[{"prefix": "10.1.0.0/24", "session_arg": 1},
+			{"prefix": "10.1.0.0/24", "session_arg": 2}]`}, ""), "local session 10.1.0.0/24 appears twice"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			host := newFakeHost()
@@ -57,11 +59,27 @@ func TestNewController_RefusesSettingsTheHostAlwaysRefuses(t *testing.T) {
 	}
 }
 
+// A registration that grants no VRF cannot install a headend entry in a
+// tenant VRF: the host refuses every such entry, so the configuration is
+// refused when it is registered.
+func TestNewController_RefusesAHeadendVRFNoGrantHolds(t *testing.T) {
+	noVRF := testGrants
+	noVRF.VRFs = nil
+	host := newFakeHost()
+	_, err := NewController([]byte(retryConfig), noVRF, &cplane.Client{Host: host}, nil)
+	if err == nil || !strings.Contains(err.Error(), "headend_vrf vrf-cust is set, but the registration grants no VRFs") {
+		t.Fatalf("NewController: %v, want a refusal naming the missing VRF grant", err)
+	}
+	if host.nextGen != 0 {
+		t.Fatalf("declared %d times before refusing", host.nextGen)
+	}
+}
+
 // What the configuration does not use is not refused: a headend source
-// where nothing is received, a next hop where nothing is advertised, and
-// sessions that share a prefix but not an argument, which the daemon's
-// family may keep apart. A key the controller does not know is ignored as
-// before, now with a warning that names it.
+// where nothing is received, a next hop where nothing is advertised, a
+// repeated prefix where nothing is advertised, and the global VRF by its
+// name. A key the controller does not know is ignored as before, now with
+// a warning that names it.
 func TestNewController_AcceptsWhatItDoesNotUse(t *testing.T) {
 	noHeadend := testGrants
 	noHeadend.Capabilities = []string{cplane.CapabilityLocalSID, cplane.CapabilityAdvertise}
@@ -76,8 +94,8 @@ func TestNewController_AcceptsWhatItDoesNotUse(t *testing.T) {
 		"unclaimed behavior where nothing is advertised": {withKeys(t, map[string]string{"behavior": "32771"}, ""), noAdvertise},
 		"headend_vrf global":                             {withKeys(t, map[string]string{"headend_vrf": `"global"`}, ""), testGrants},
 		"headend_src where nothing is received":          {withKeys(t, map[string]string{"headend_src": `"fe80::1"`}, ""), noHeadend},
-		"one prefix with two arguments": {withKeys(t, map[string]string{"local_sessions": `[{"prefix": "10.1.0.0/24", "session_arg": 1},
-			{"prefix": "10.1.0.0/24", "session_arg": 2}]`}, ""), testGrants},
+		"repeated prefix where nothing is advertised": {withKeys(t, map[string]string{"local_sessions": `[{"prefix": "10.1.0.0/24", "session_arg": 1},
+			{"prefix": "10.1.0.0/24", "session_arg": 2}]`}, ""), noAdvertise},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := NewController([]byte(tc.cfg), tc.grants, &cplane.Client{Host: newFakeHost()}, nil); err != nil {

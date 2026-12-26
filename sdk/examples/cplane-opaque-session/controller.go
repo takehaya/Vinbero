@@ -208,8 +208,8 @@ func checkSettings(cfg Config, g cplane.Grants) error {
 
 // checkReceive checks what goes into every headend entry. The host takes
 // only an IPv6 node address as its source (empty lends the daemon's encap
-// source), and only the global VRF or a granted one; a host that names no
-// VRFs is not second-guessed.
+// source), and only the global VRF or a granted one; a registration that
+// names no VRFs grants none, so every other VRF is refused.
 func checkReceive(cfg Config, g cplane.Grants) error {
 	if cfg.HeadendSrc != "" {
 		src, err := netip.ParseAddr(cfg.HeadendSrc)
@@ -217,7 +217,13 @@ func checkReceive(cfg Config, g cplane.Grants) error {
 			return fmt.Errorf("opaque-session config: headend_src %q must be a global unicast IPv6 address", cfg.HeadendSrc)
 		}
 	}
-	if cfg.HeadendVRF != "" && cfg.HeadendVRF != "global" && len(g.VRFs) > 0 && !slices.Contains(g.VRFs, cfg.HeadendVRF) {
+	if cfg.HeadendVRF == "" || cfg.HeadendVRF == "global" {
+		return nil
+	}
+	if len(g.VRFs) == 0 {
+		return fmt.Errorf("opaque-session config: headend_vrf %s is set, but the registration grants no VRFs", cfg.HeadendVRF)
+	}
+	if !slices.Contains(g.VRFs, cfg.HeadendVRF) {
 		return fmt.Errorf("opaque-session config: headend_vrf %s is outside the registration's VRFs (%s)", cfg.HeadendVRF, strings.Join(g.VRFs, ", "))
 	}
 	return nil
@@ -226,10 +232,9 @@ func checkReceive(cfg Config, g cplane.Grants) error {
 // checkAdvertise checks what goes into every advertisement. The host needs
 // a next hop, advertises only a behavior the registration claims (or 0,
 // the family default), and refuses an advertisement set that declares one
-// route twice, so two local sessions with the same prefix and session_arg,
-// which make the same route, are refused too. Sessions with the same prefix
-// and different arguments are left to the host: whether they are the same
-// route depends on the key length of the daemon's family.
+// route twice. The family frames a route's key from the NLRI's first five
+// bytes (the prefix and its length), so two local sessions with one prefix
+// make the same route whatever their session arguments are.
 func checkAdvertise(cfg Config, g cplane.Grants) error {
 	if cfg.NextHop == "" {
 		return errors.New("opaque-session config: next_hop is required to advertise local_sessions")
@@ -241,17 +246,12 @@ func checkAdvertise(cfg Config, g cplane.Grants) error {
 		return fmt.Errorf("opaque-session config: behavior 0x%04X is advertised but not claimed by the registration, "+
 			"and the host advertises only a claimed behavior: register with --behavior 0x%04X", cfg.Behavior, cfg.Behavior)
 	}
-	type route struct {
-		prefix netip.Prefix
-		arg    uint32
-	}
-	seen := make(map[route]bool, len(cfg.LocalSessions))
+	seen := make(map[netip.Prefix]bool, len(cfg.LocalSessions))
 	for _, s := range cfg.LocalSessions {
-		r := route{s.parsed, s.SessionArg}
-		if seen[r] {
-			return fmt.Errorf("opaque-session config: local session %s with session_arg %d appears twice; the host refuses advertisements that repeat a route", s.parsed, s.SessionArg)
+		if seen[s.parsed] {
+			return fmt.Errorf("opaque-session config: local session %s appears twice; the family keys a route on its prefix, so the host refuses advertisements that repeat one", s.parsed)
 		}
-		seen[r] = true
+		seen[s.parsed] = true
 	}
 	return nil
 }

@@ -283,12 +283,14 @@ func TestNewRejects(t *testing.T) {
 		{"one-bit argument", strings.Replace(senderConfig, `"argument_len":32`, `"argument_len":1`, 1), senderGrants, allFeatures,
 			"opaquecontroller: argument_len 1 cannot carry", nil},
 		{"repeated session", `{"behavior":65360,"locator":"main","vrf":"vpn-a","endpoint_slot":40,"argument_len":32,"next_hop":"2001:db8::1",
-			"sessions":[{"prefix":"10.200.1.0/24","qfi":5,"session_arg":1},{"prefix":"10.200.1.9/24","qfi":5,"session_arg":1}]}`, senderGrants, allFeatures,
-			"opaquecontroller: session 10.200.1.0/24 with qfi 5 and session_arg 1 appears twice", nil},
+			"sessions":[{"prefix":"10.200.1.0/24","qfi":5,"session_arg":1},{"prefix":"10.200.1.9/24","qfi":9,"session_arg":2}]}`, senderGrants, allFeatures,
+			"opaquecontroller: session 10.200.1.0/24 appears twice; the family keys a route on its prefix", nil},
 		{"unclaimed behavior", strings.Replace(senderConfig, `"behavior":65360`, `"behavior":65361`, 1), senderGrants, allFeatures,
 			"opaquecontroller: behavior 0xFF51 is advertised but not claimed by the registration", nil},
 		{"receive VRF outside the grant", `{"receive_vrf":"vpn-z"}`, withGrants(receiverGrants, func(g *cplane.Grants) { g.VRFs = []string{"vpn-b"} }), allFeatures,
 			"opaquecontroller: receive_vrf vpn-z is outside the registration's VRFs (vpn-b)", nil},
+		{"receive VRF where none is granted", `{"receive_vrf":"vpn-b"}`, withGrants(receiverGrants, func(g *cplane.Grants) { g.VRFs = nil }), allFeatures,
+			"opaquecontroller: receive_vrf vpn-b is set, but the registration grants no VRFs", nil},
 		{"input policy", "\x08\x01\x12\x02{}", senderGrants, allFeatures,
 			"opaquecontroller: this controller does not support input policies", nil},
 	}
@@ -313,8 +315,8 @@ func TestNewRejects(t *testing.T) {
 }
 
 // A setting is refused only where the configuration uses it: without the
-// advertise grant the sessions are not advertised, so neither next_hop nor
-// argument_len is refused; argument_len 0 advertises
+// advertise grant the sessions are not advertised, so neither next_hop,
+// argument_len nor a repeated prefix is refused; argument_len 0 advertises
 // the SID without an argument; and a key the controller does not know is
 // ignored as before, with a warning that names it.
 func TestNewAcceptsWhatItDoesNotUse(t *testing.T) {
@@ -330,9 +332,9 @@ func TestNewAcceptsWhatItDoesNotUse(t *testing.T) {
 		g.Capabilities = []string{cplane.CapabilityLocalSID, cplane.CapabilityAdvertise}
 	})
 	newController(t, `{"headend_src_addr":"fe80::1"}`, noHeadend, &recordingHost{features: allFeatures})
-	// Sessions with one prefix and different values may be different routes
-	// of the daemon's family.
-	newController(t, strings.Replace(senderConfig, `10.200.2.9/24`, `10.200.1.9/24`, 1), senderGrants, &recordingHost{features: allFeatures})
+	// A repeated prefix is refused only where it is advertised: without the
+	// advertise grant the sessions produce no route to collide.
+	newController(t, strings.Replace(senderConfig, `10.200.2.9/24`, `10.200.1.9/24`, 1), noAdvertise, &recordingHost{features: allFeatures})
 	newController(t, strings.Replace(senderConfig, `"argument_len":32`, `"argument_len":0`, 1), senderGrants, &recordingHost{features: allFeatures})
 
 	_, logs := newController(t, strings.Replace(senderConfig, `"vrf":"vpn-a"`, `"vrf":"vpn-a","receive_vfr":"vpn-b","Next_Hop":"2001:db8::1"`, 1),
@@ -444,6 +446,7 @@ func TestAdvertiseDefaultsAndGating(t *testing.T) {
 var receiverGrants = cplane.Grants{
 	Capabilities:    []string{cplane.CapabilityHeadend},
 	OpaqueFamilies:  []string{"slice_session_v4"},
+	VRFs:            []string{"vpn-b"},
 	HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.200.0.0/16")},
 }
 
@@ -931,6 +934,7 @@ func TestRefusedBeginIsNotRetried(t *testing.T) {
 	grants := withGrants(senderGrants, func(g *cplane.Grants) {
 		g.Capabilities = nil // unknown: every kind is tried
 		g.HeadendPrefixes = []netip.Prefix{netip.MustParsePrefix("10.200.0.0/16")}
+		g.VRFs = []string{"vpn-b"}
 	})
 	config := `{"behavior":65360,"locator":"main","vrf":"vpn-a","endpoint_slot":40,"argument_len":32,"next_hop":"2001:db8::1",
 		"sessions":[{"prefix":"10.200.1.0/24","qfi":5,"session_arg":1}],"receive_vrf":"vpn-b"}`
