@@ -11,7 +11,13 @@ This setting chooses the hook at which the BUM (broadcast, unknown unicast, mult
 
 tc mode clones each remote copy of a BUM frame into the ingress of the copy device (`vinbero-bum`) that vinberod makes, where it is encapsulated and sent to the uplink. The copy device has no XDP program, so a copy never passes the XDP program a second time. tc reads a copy's request from `skb->cb` only on the copy device, or on the source AC the request names, where copies go without a copy device, and clears it before it sends the copy on, so two nodes on a direct veth do not take each other's copies for requests, also in generic XDP. See [fdb_vrf.md](fdb_vrf.md#bum-forwarding) for how it works and what happens when the copy device cannot be set up.
 
-XDP gives successive BUM frames on each CPU different metadata so GRO keeps them separate before tc encapsulates them. If a copy still reaches tc as a GSO packet, tc drops that remote copy and counts it in `BUM_TC_COPY_DROP`. Otherwise segmentation on the uplink could leave each segment with the IPv6 Payload Length of the entire packet. Local delivery continues. If this counter grows with GSO traffic, disable segmentation offload on the sender or GRO on the AC, depending on where the frames were combined.
+Native XDP gives successive BUM frames on each CPU different metadata so GRO keeps them separate before tc encapsulates them.
+If a copy still reaches tc as a GSO packet, tc drops that remote copy and counts it in `BUM_TC_COPY_DROP`.
+Otherwise segmentation on the uplink could leave each segment with the IPv6 Payload Length of the entire packet.
+Local delivery continues.
+
+With generic XDP, the kernel combines frames before XDP runs, so tc drops the remote copy of every aggregate in a flooded TCP stream, even if a veth uplink could carry it whole.
+To avoid these drops, use native XDP or disable both GRO and TSO on the AC port and its peer.
 
 ## Flood slots and the number of nodes in a BD
 
