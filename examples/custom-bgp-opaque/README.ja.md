@@ -16,6 +16,9 @@ host1 (10.1.0.10) --- PE1 ===(MP-BGP AFI=1, SAFI=220)=== PE2 --- host2 (10.2.0.1
 
 ## 設定について
 
+- headend だけを使う登録には local SID は不要です。
+  local session を広告するには、登録で `local_sid` と `advertise` を許可し、`locator` と `slot` を指定してください。
+  IPv4 prefix が不正でも、ほかに使える session や受信 prefix があれば、controller は警告を出して不正な prefix だけを除きます。
 - PE は、`receive_prefixes` (`pe1.json`、`pe2.json`) の中にある peer の session にだけ headend の entry を入れます。既定は `--headend-prefix` で許可した IPv4 の prefix で、設定した prefix は、log に警告を出したうえで許可の範囲に切り詰めます。host は、entry が 1 つでも許可の外にあると headend の集合全体を拒否するので、許可の外にある peer の session が 1 つあるだけで、headend の更新がすべて止まってしまうためです。
 - argument 付きの SID 1 つがすべての local session を受け持つので、session ごとに違う `session_arg` を使えます。endpoint はそのどれも受け付け、peer がまだ使っている間は `prev_session_arg` も受け付けます。`AuxRaw` に入る argument は異なる値で 63 個までです。入らなかった argument は、controller が警告の log に最初の 8 個を出し、残りは数だけを出します。その traffic は drop されます。
 - host が拒否した宣言 (`AuxRaw` を含む local SID、広告、`input_context` がない場合の headend の集合) は、host が適用するまで tick ごとに宣言し直します。`test.sh` と同じように、plugin は `--tick-ms` を付けて登録してください。`input_context` がある場合、拒否された headend の group は、host が入力を replay して直します。続けて行うのは 5 回までです。headend の集合と広告は、host が宣言を開くこと自体を拒否した場合、tick では宣言し直しません。host がそうするのは、登録がその capability を許可していないとき、また広告では daemon が経路を広告できないときです。`input_context` がある場合、入力が欠けている間、host はどの宣言も開きません。拒否された local SID はそれでも recovery の replay まで tick ごとに宣言し直し、その replay の終わりに local SID と広告を宣言し直します。

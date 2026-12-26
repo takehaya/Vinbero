@@ -998,3 +998,52 @@ func TestClippingWarningStaysShort(t *testing.T) {
 		t.Fatalf("logs %v, want %q", logs.lines, want)
 	}
 }
+
+func TestValidPrefixesSurviveBadCIDRs(t *testing.T) {
+	h := &recordingHost{features: allFeatures}
+	g := senderGrants
+	g.Capabilities = []string{"headend", "local_sid", "advertise"}
+	g.HeadendPrefixes = receiverGrants.HeadendPrefixes
+	cfg := strings.Replace(senderConfig, "10.200.1.0/24", "bad-session", 1)
+	cfg = strings.Replace(cfg, "{", `{"receive_prefixes":["bad-scope","10.200.0.0/16"],`, 1)
+	c, logs := newController(t, cfg, g, h)
+	r := sessionRoute(t, "10.200.3.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)
+	c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00:1:1:40::"), replayEvent(cplane.EventStartOfReplay), routeEvent(r), replayEvent(cplane.EventEndOfReplay)})
+	adv, heads := h.declared(t, cplane.Advertise), headendSets(t, h)
+	if len(adv) != 1 || len(adv[0].AdvertisedRoutes) != 1 || len(heads) != 1 || len(heads[0]) != 1 || len(logs.lines) != 1 || !strings.Contains(logs.lines[0].msg, "bad-session") || !strings.Contains(logs.lines[0].msg, "bad-scope") {
+		t.Fatalf("advertisements %v, headends %v, logs %v", adv, heads, logs.lines)
+	}
+}
+
+func TestIndependentDirections(t *testing.T) {
+	g := senderGrants
+	g.Capabilities = []string{"headend", "local_sid", "advertise"}
+	g.HeadendPrefixes = receiverGrants.HeadendPrefixes
+	for _, tc := range []struct {
+		key, config string
+		send        bool
+	}{
+		{"receive_vrf", strings.Replace(senderConfig, "{", `{"receive_vrf":"blue",`, 1), true},
+		{"headend_src_addr", strings.Replace(senderConfig, "{", `{"headend_src_addr":"fe80::1",`, 1), true},
+		{"next_hop", strings.Replace(senderConfig, "2001:db8::1", "", 1), false},
+		{"behavior", strings.Replace(senderConfig, "65360", "65361", 1), false},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			h := &recordingHost{features: allFeatures}
+			c, logs := newController(t, tc.config, g, h)
+			r := sessionRoute(t, "10.200.3.0/24", 1, "fd00::1", "fd00:1:1:1::", uSIDArg)
+			if tc.key == "behavior" {
+				r.EndpointBehavior++
+			}
+			c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00:1:1:40::"), replayEvent(cplane.EventStartOfReplay), routeEvent(r), replayEvent(cplane.EventEndOfReplay)})
+			c.Tick(1)
+			adv, heads := h.declared(t, cplane.Advertise), headendSets(t, h)
+			if len(adv) != 1 || len(heads) != 1 || (len(adv[0].AdvertisedRoutes) > 0) != tc.send || (len(heads[0]) > 0) == tc.send {
+				t.Fatalf("advertisements %v, headends %v", adv, heads)
+			}
+			if len(logs.lines) != 1 || logs.lines[0].level != cplane.LogWarn || !strings.Contains(logs.lines[0].msg, tc.key) {
+				t.Fatalf("warnings %v", logs.lines)
+			}
+		})
+	}
+}

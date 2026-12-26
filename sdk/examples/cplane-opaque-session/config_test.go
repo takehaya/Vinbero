@@ -48,7 +48,12 @@ func TestNewController_RefusesSettingsTheHostAlwaysRefuses(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			host := newFakeHost()
-			_, err := NewController([]byte(tc.cfg), testGrants, &cplane.Client{Host: host}, nil)
+			g := testGrants
+			g.Capabilities = []string{"local_sid", "advertise"}
+			if strings.HasPrefix(tc.want, "headend_") {
+				g.Capabilities = []string{"local_sid", "headend"}
+			}
+			_, err := NewController([]byte(tc.cfg), g, &cplane.Client{Host: host}, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("NewController: %v, want an error containing %q", err, tc.want)
 			}
@@ -65,6 +70,7 @@ func TestNewController_RefusesSettingsTheHostAlwaysRefuses(t *testing.T) {
 func TestNewController_RefusesAHeadendVRFNoGrantHolds(t *testing.T) {
 	noVRF := testGrants
 	noVRF.VRFs = nil
+	noVRF.Capabilities = []string{"local_sid", "headend"}
 	host := newFakeHost()
 	_, err := NewController([]byte(retryConfig), noVRF, &cplane.Client{Host: host}, nil)
 	if err == nil || !strings.Contains(err.Error(), "headend_vrf vrf-cust is set, but the registration grants no VRFs") {
@@ -158,7 +164,9 @@ func TestNewFromConfigure_RefusesAnInputContextTheRegistrationCannotServe(t *tes
 	} {
 		t.Run(name, func(t *testing.T) {
 			host := newFakeHost()
-			_, err := NewFromConfigure(tc.data, features, grantsOf(testGrants), &cplane.Client{Host: host}, nil)
+			g := testGrants
+			g.Capabilities = []string{"local_sid", "headend"}
+			_, err := NewFromConfigure(tc.data, features, grantsOf(g), &cplane.Client{Host: host}, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("NewFromConfigure: %v, want an error containing %q", err, tc.want)
 			}
@@ -180,6 +188,94 @@ func TestNewFromConfigure_RefusesAnInputContextTheRegistrationCannotServe(t *tes
 		t.Run(name, func(t *testing.T) {
 			if _, err := NewFromConfigure(tc.data, features, grantsOf(tc.grants), &cplane.Client{Host: newFakeHost()}, nil); err != nil {
 				t.Fatalf("NewFromConfigure: %v", err)
+			}
+		})
+	}
+}
+
+func TestSenderNegotiatesAfterReplay(t *testing.T) {
+	h := &refusingKindHost{fakeHost: newFakeHost(), refuse: cplane.Groups}
+	g := testGrants
+	g.Capabilities = []string{"local_sid", "advertise"}
+	features := func() uint64 { return cplane.FeatureBGPPath | cplane.FeatureInputContexts }
+	c, err := NewFromConfigure(envelopeOf(retryConfig, "peer"), features, grantsOf(g), &cplane.Client{Host: h}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Update([]cplane.Event{sidEvent("fd00:100:0:1::")})
+	c.Update(bgpReplay())
+	c.Update([]cplane.Event{peerSession(t, "10.2.0.0/24", 1, 2)})
+	if h.begins != 0 || c.agreedVer != 2 || len(h.last[cplane.Advertise]) == 0 {
+		t.Fatalf("group attempts %d, version %d, declarations %v", h.begins, c.agreedVer, h.last)
+	}
+}
+
+func TestHeadendOnlyGrant(t *testing.T) {
+	h := &refusingKindHost{fakeHost: newFakeHost(), refuse: cplane.LocalSIDs}
+	g := testGrants
+	g.Capabilities = []string{"headend"}
+	c, err := NewController([]byte(retryConfig), g, &cplane.Client{Host: h}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+	c.Tick(1)
+	if h.begins != 0 || len(h.last[cplane.HeadendV4]) == 0 {
+		t.Fatalf("local SID attempts %d, declarations %v", h.begins, h.last)
+	}
+}
+
+func TestValidPrefixesSurviveBadCIDRs(t *testing.T) {
+	h := newFakeHost()
+	cfg := withKeys(t, map[string]string{"local_sessions": `[{"prefix":"bad-session"},{"prefix":"10.1.0.0/24","session_arg":1}]`}, "")
+	cfg = strings.Replace(cfg, `["10.2.0.0/24"]`, `["bad-scope","10.2.0.0/24"]`, 1)
+	var warnings []string
+	c, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: h}, func(level cplane.LogLevel, msg string) {
+		if level == cplane.LogWarn {
+			warnings = append(warnings, msg)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Update([]cplane.Event{sidEvent("fd00:100:0:1::")})
+	c.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+	if len(h.last[cplane.Advertise]) == 0 || len(h.last[cplane.HeadendV4]) == 0 || len(warnings) != 1 || !strings.Contains(warnings[0], "bad-session") || !strings.Contains(warnings[0], "bad-scope") {
+		t.Fatalf("declarations %v, warnings %v", h.last, warnings)
+	}
+}
+
+func TestIndependentDirections(t *testing.T) {
+	for _, tc := range []struct {
+		key  string
+		data []byte
+		send bool
+	}{
+		{"headend_vrf", []byte(withKeys(t, map[string]string{"headend_vrf": `"other"`}, "")), true},
+		{"input_context", envelopeOf(retryConfig, "peer"), true},
+		{"next_hop", []byte(withKeys(t, map[string]string{"next_hop": ""}, "")), false},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			h := newFakeHost()
+			var warnings []string
+			log := func(level cplane.LogLevel, msg string) {
+				if level == cplane.LogWarn {
+					warnings = append(warnings, msg)
+				}
+			}
+			features := func() uint64 { return cplane.FeatureBGPPath | cplane.FeatureInputContexts }
+			c, err := NewFromConfigure(tc.data, features, grantsOf(testGrants), &cplane.Client{Host: h}, log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Update([]cplane.Event{sidEvent("fd00:100:0:1::")})
+			c.Update(bgpReplay(peerSession(t, "10.2.0.0/24", 1, 2)))
+			c.Tick(1)
+			if c.agreedVer != 2 || h.commits[cplane.Advertise] == 0 || (len(h.last[cplane.Advertise]) > 0) != tc.send || (len(h.last[cplane.HeadendV4]) > 0) == tc.send {
+				t.Fatalf("version %d, declarations %v", c.agreedVer, h.last)
+			}
+			if len(warnings) != 1 || !strings.Contains(warnings[0], tc.key) {
+				t.Fatalf("warnings %v", warnings)
 			}
 		})
 	}

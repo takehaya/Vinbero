@@ -47,10 +47,8 @@ const (
 )
 
 // New validates data against grants, declares the local parameterized SID when
-// configured for origination, and returns a ready Controller. It refuses a
-// setting the host, or a receiver of the advertisements, refuses every time
-// the configuration uses it, and warns about keys it does not know, which it
-// ignores.
+// configured for origination, and returns a ready Controller. When only
+// one direction can run, it warns once and clears the other direction.
 //
 // A declaration that fails later is retried from Tick, so register the plugin
 // with a tick interval.
@@ -88,6 +86,9 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 		// name are removed.
 		canHeadend: hasCap(grants, cplane.CapabilityHeadend),
 	}
+	if err := c.checkDirections(); err != nil {
+		return nil, err
+	}
 	if !c.canAdv && hasCap(grants, cplane.CapabilityAdvertise) {
 		if err := ignoreRefused(c.client.ApplyAdvertise(nil)); err != nil {
 			return nil, fmt.Errorf("opaquecontroller: withdraw advertisements: %w", err)
@@ -103,6 +104,36 @@ func New(data []byte, grants cplane.Grants, client *cplane.Client, log func(cpla
 		}
 	}
 	return c, nil
+}
+
+// Leave empty declarations enabled so a replacement clears stale routes.
+func (c *Controller) checkDirections() error {
+	receive := c.canHeadend && len(c.cfg.receive) > 0
+	var rx, tx error
+	if receive {
+		rx = checkReceive(c.cfg, c.grants)
+	}
+	if c.canAdv {
+		tx = checkAdvertise(c.cfg, c.grants)
+	}
+	if (!receive || rx != nil) && (!c.canAdv || tx != nil) {
+		if len(c.cfg.invalid) > 0 {
+			return errors.Join(rx, tx, errors.New(someOf(c.cfg.invalid)))
+		}
+		return errors.Join(rx, tx)
+	}
+	if len(c.cfg.invalid) > 0 {
+		c.log(cplane.LogWarn, "ignoring invalid prefixes: "+someOf(c.cfg.invalid))
+	}
+	if rx != nil {
+		c.log(cplane.LogWarn, "headends disabled: "+rx.Error())
+		c.cfg.receive = nil
+	}
+	if tx != nil {
+		c.log(cplane.LogWarn, "advertisements disabled: "+tx.Error())
+		c.canAdv = false
+	}
+	return nil
 }
 
 func (c *Controller) localSIDs() []cplane.LocalSID {

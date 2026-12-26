@@ -110,6 +110,7 @@ type Config struct {
 	receive []netip.Prefix
 	// unknown names the configuration keys encoding/json ignored.
 	unknown []string
+	invalid []string // malformed prefixes excluded from both sets
 	// clipped says, per configured receive prefix the granted headend
 	// prefixes do not wholly hold, what was kept of it.
 	clipped []string
@@ -132,34 +133,13 @@ func parseConfig(data []byte, g cplane.Grants) (Config, error) {
 	if err := applyConfigDefaults(&cfg, g); err != nil {
 		return cfg, err
 	}
-	if err := parseConfigPrefixes(&cfg, g); err != nil {
-		return cfg, err
-	}
-	if err := checkConfig(cfg, g); err != nil {
-		return cfg, err
-	}
+	parseConfigPrefixes(&cfg, g)
 	return cfg, nil
 }
 
 // sessionArgBits is the width of the session argument the NLRI carries,
 // which a receiver writes into the advertised SID (WithSIDArgument).
 const sessionArgBits = 32
-
-// checkConfig refuses the settings the host, or a receiver of the
-// advertisements, would refuse every time the configuration uses them:
-// checkReceive's in a configuration that receives, checkAdvertise's in one
-// that advertises.
-func checkConfig(cfg Config, g cplane.Grants) error {
-	if hasCap(g, cplane.CapabilityHeadend) && len(cfg.receive) > 0 {
-		if err := checkReceive(cfg, g); err != nil {
-			return err
-		}
-	}
-	if cfg.advertises(g) {
-		return checkAdvertise(cfg, g)
-	}
-	return nil
-}
 
 // checkReceive checks what goes into every headend entry. The host takes
 // only an IPv6 node address as its source (empty lends the daemon's encap
@@ -246,26 +226,31 @@ func applyConfigDefaults(cfg *Config, g cplane.Grants) error {
 	return nil
 }
 
-func parseConfigPrefixes(cfg *Config, g cplane.Grants) error {
-	for i := range cfg.Sessions {
-		p, err := netip.ParsePrefix(cfg.Sessions[i].Prefix)
+func parseConfigPrefixes(cfg *Config, g cplane.Grants) {
+	keptSessions := cfg.Sessions[:0]
+	for _, session := range cfg.Sessions {
+		p, err := netip.ParsePrefix(session.Prefix)
 		if err != nil || !p.Addr().Is4() {
-			return fmt.Errorf("opaquecontroller: session prefix %q: invalid IPv4 CIDR", cfg.Sessions[i].Prefix)
+			cfg.invalid = append(cfg.invalid, fmt.Sprintf("opaquecontroller: session prefix %.80q: invalid IPv4 CIDR", session.Prefix))
+			continue
 		}
-		cfg.Sessions[i].prefix = p.Masked()
+		session.prefix = p.Masked()
+		keptSessions = append(keptSessions, session)
 	}
+	cfg.Sessions = keptSessions
 	if len(cfg.ReceivePrefixes) == 0 {
 		for _, p := range g.HeadendPrefixes {
 			if p.Addr().Is4() {
 				cfg.receive = append(cfg.receive, p.Masked())
 			}
 		}
-		return nil
+		return
 	}
 	for _, raw := range cfg.ReceivePrefixes {
 		p, err := netip.ParsePrefix(raw)
 		if err != nil || !p.Addr().Is4() {
-			return fmt.Errorf("opaquecontroller: receive prefix %q: invalid IPv4 CIDR", raw)
+			cfg.invalid = append(cfg.invalid, fmt.Sprintf("opaquecontroller: receive prefix %.80q: invalid IPv4 CIDR", raw))
+			continue
 		}
 		kept, whole := clipToScope(p.Masked(), g.HeadendPrefixes)
 		cfg.receive = append(cfg.receive, kept...)
@@ -273,7 +258,6 @@ func parseConfigPrefixes(cfg *Config, g cplane.Grants) error {
 			cfg.clipped = append(cfg.clipped, describeClip(p.Masked(), kept))
 		}
 	}
-	return nil
 }
 
 // maxLogged bounds how many items one warning names. The host refuses a log
