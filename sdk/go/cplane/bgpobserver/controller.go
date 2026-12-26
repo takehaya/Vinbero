@@ -29,8 +29,8 @@ func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 			continue
 		}
 		if key, ok := keyOnlyWithdraw(ev.Route); ok {
-			c.log(cplane.LogInfo, fmt.Sprintf("BGP family=%d/%d peer=%s path_id=%d withdraw=true",
-				key.AFI, key.SAFI, key.Peer, key.PathID))
+			c.log(cplane.LogInfo, fmt.Sprintf("BGP family=%d/%d peer=%s path_id=%d withdraw=true route_key=%x",
+				key.AFI, key.SAFI, key.Peer, key.PathID, key.Destination))
 			continue
 		}
 		path, err := gobgppath.Decode(ev.Route)

@@ -35,7 +35,7 @@ func TestKeyOnlyWithdrawalIsNotQuarantined(t *testing.T) {
 	if got := c.Update([]cplane.Event{{Kind: cplane.EventRoute, Sequence: 3, Route: wd}}); len(got) != 0 {
 		t.Fatalf("key-only withdrawal answered %+v", got)
 	}
-	if len(lines) != 1 || !strings.Contains(lines[0], "withdraw=true") || !strings.Contains(lines[0], "path_id=7") {
+	if len(lines) != 1 || !strings.Contains(lines[0], "withdraw=true") || !strings.Contains(lines[0], "path_id=7") || !strings.Contains(lines[0], "route_key=580a") {
 		t.Fatalf("log = %q", lines)
 	}
 	// Without a key it is still malformed.
