@@ -2410,7 +2410,7 @@ func (m *MapOperations) sidSnapshotLocked(prefix string, entry SidFunctionEntry)
 
 // ===== Stats Map Operations =====
 
-const StatsMax = 59
+const StatsMax = 60
 
 var StatsCounterName = [StatsMax]string{
 	"RX_PACKETS", "PASS", "DROP", "REDIRECT", "ABORTED",
@@ -2433,6 +2433,7 @@ var StatsCounterName = [StatsMax]string{
 	"BUM_TC_COPY_DROP", "BUM_TC_CLONE_FAIL",
 	"HOP_LIMIT_KERNEL",
 	"CSID_END", "CSID_FOLD", "CSID_FOLD_FALLBACK",
+	"HOP_LIMIT_PASS",
 }
 
 type AggregatedStats struct {

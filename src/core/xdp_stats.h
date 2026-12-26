@@ -80,6 +80,7 @@ enum stats_counter {
     STATS_CSID_END           = 56,  // NEXT argument zero, use the base behavior
     STATS_CSID_FOLD          = 57,  // service SID packed into the final transport container
     STATS_CSID_FOLD_FALLBACK = 58,  // candidate failed the publication or copy checks
+    STATS_HOP_LIMIT_PASS     = 59,  // expired transit C-SID handed to the kernel after the advance
     STATS_MAX,
 };
 
