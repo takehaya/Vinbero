@@ -97,7 +97,9 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	}
 	if err != nil {
 		p.mu.Lock()
-		p.outputFailure = err.Error()
+		if p.currentRevisionLocked(txn) {
+			p.outputFailure = err.Error()
+		}
 		p.mu.Unlock()
 		return err
 	}
@@ -105,27 +107,24 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 		return nil
 	}
 	p.forward = goal
-	p.setForwardingPending(true)
+	p.forwardPending.Store(true)
 	if !p.advertiseDeclHeld || p.advertiseDeclSeq < txn.seq {
 		p.holdAdvertiseDeclLocked(d.routes, txn.seq)
 		p.composed = true
-
 	}
 	p.markApplied(txn)
 	return p.finishForwardingLocked()
 }
 
-func (p *PluginOps) setForwardingPending(owed bool) {
-	p.mu.Lock()
-	p.forwardPending = owed
-	p.mu.Unlock()
+// Guest revisions start over at each instance. A refresh of inherited
+// forwarding must not report that revision or clear a newer refusal.
+// The caller holds p.mu.
+func (p *PluginOps) currentRevisionLocked(txn *applyTxn) bool {
+	return txn.composition != nil && p.desiredRevision == txn.composition.DesiredRevision && p.lastDesired[txn.kind] == txn.seq
 }
 
 func (p *PluginOps) retryForwarding() {
-	p.mu.Lock()
-	due := p.forwardPending
-	p.mu.Unlock()
-	if !due {
+	if !p.forwardPending.Load() {
 		return
 	}
 	p.applyMu.Lock()
@@ -136,7 +135,9 @@ func (p *PluginOps) retryForwarding() {
 	if ready && p.forward != nil && !p.forward.done {
 		if err := p.refreshForwardingLocked(); err != nil && !p.forward.done {
 			p.mu.Lock()
-			p.outputFailure = err.Error()
+			if p.currentRevisionLocked(p.forward.txn) {
+				p.outputFailure = err.Error()
+			}
 			p.mu.Unlock()
 		}
 	}
@@ -169,7 +170,7 @@ func (p *PluginOps) finishForwardingLocked() error {
 	// record of withdrawals a later ADVERTISE could not finish. Rebuild
 	// it from the declaration and live routes before permitting a prune.
 	if p.advertise != nil && p.advertiseDeclHeld && (current || p.index == nil || len(p.index.withdrawing) > 0) {
-		_, err = p.reconcileAdvertisedLocked(context.Background(), reconcileMode{fromDecl: true, replaces: true})
+		_, err = p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
 		if p.index == nil || len(p.index.withdrawing) == 0 {
 			err = nil
 		}
@@ -192,20 +193,26 @@ func (p *PluginOps) finishForwardingLocked() error {
 	}
 	if err != nil {
 		if current && goal.pruned && p.advertise != nil {
-			_, withdrawErr := p.reconcileAdvertisedLocked(context.Background(), reconcileMode{fromDecl: true, replaces: true})
+			_, withdrawErr := p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
 			err = errors.Join(err, withdrawErr)
 		}
 		p.mu.Lock()
-		p.outputFailure = err.Error()
-		waiting := p.advertiseWaiting
+		if p.currentRevisionLocked(goal.txn) {
+			p.outputFailure = err.Error()
+		}
+		waiting := int(p.waiting.Load())
 		p.mu.Unlock()
 		return &RoutesWaitingError{Declared: len(goal.desired.routes), Waiting: waiting, Err: err}
 	}
 	goal.done = true
 	p.mu.Lock()
-	p.forwardPending = false
-	p.appliedRevision = goal.txn.composition.DesiredRevision
-	if p.appliedRevision == p.desiredRevision {
+	p.forwardPending.Store(false)
+	// This instance may have declared a later revision that was refused.
+	// Report what finished while keeping the refusal of the later one.
+	if p.lastApplied[goal.txn.kind] == goal.txn.seq {
+		p.appliedRevision = goal.txn.composition.DesiredRevision
+	}
+	if p.currentRevisionLocked(goal.txn) {
 		p.outputFailure = ""
 	}
 	p.mu.Unlock()
@@ -300,7 +307,7 @@ func (p *PluginOps) checkReservedLocked(g *groupTxn) error {
 func (p *PluginOps) discardForwardingLocked() {
 	p.forward = nil
 	p.serviceEntries = 0
-	p.setForwardingPending(false)
+	p.forwardPending.Store(false)
 }
 
 // A full refresh also follows changes to the host's forwarding identifiers.
@@ -331,7 +338,7 @@ func (p *PluginOps) refreshForwardingLocked() error {
 		return err
 	}
 	p.forward = next
-	p.setForwardingPending(true)
+	p.forwardPending.Store(true)
 	return p.finishForwardingLocked()
 }
 

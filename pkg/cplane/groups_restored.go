@@ -208,10 +208,8 @@ func (p *PluginOps) adoptRestoredHeadendsLocked() error {
 // place for adoption. Under graceful restart the EVPN service entries stay
 // too, as restored (flushServicesLocked). The caller holds applyMu.
 func (p *PluginOps) removeTransientForRestoreLocked(ctx context.Context) error {
-	if p.advertise != nil {
-		if err := p.withdrawAllLocked(ctx); err != nil {
-			return err
-		}
+	if err := p.withdrawAllLocked(ctx); err != nil {
+		return err
 	}
 	return p.flushServicesLocked()
 }

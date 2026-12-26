@@ -126,28 +126,33 @@ func (p *PluginOps) holdAdvertiseDeclLocked(routes []AdvertisedRoute, seq uint64
 		p.advertiseSIDBound = nil
 	}
 	p.resetIndexLocked()
+	p.cleared.Store(false)
 	p.advertiseDecl = append([]AdvertisedRoute(nil), routes...)
 	p.advertiseDeclHeld = true
 	p.advertiseDeclSeq = seq
-	p.mu.Lock()
-	p.advertiseReconcileOwed = false
-	p.mu.Unlock()
+	p.retryRoutes.Store(false)
 }
 
-// forgetAdvertiseDeclLocked records that the owner's routes no longer come
-// from an ADVERTISE declaration: they were withdrawn, or a composition took
-// them over. Called with applyMu held.
+// Clearing the owner invalidates even work already taken for retry.
+// Called with applyMu held before the first withdrawal.
 func (p *PluginOps) forgetAdvertiseDeclLocked() {
-
 	p.advertiseSIDBound = nil
 	p.resetIndexLocked()
 	p.advertiseDecl = nil
 	p.advertiseDeclHeld = false
-	p.advertiseDeclSeq = 0
+	p.cleared.Store(true)
 	p.mu.Lock()
-	p.advertiseReconcileOwed = false
-	p.advertiseWaiting = 0
+	clearAt := p.order.Add(1)
+	p.clearOrder.Store(clearAt)
+	p.pending = nil
 	p.mu.Unlock()
+	p.forward = nil
+	p.forwardPending.Store(false)
+	p.advertiseDeclSeq = clearAt
+	p.composed = false
+	p.advertiseWaitReason = nil
+	p.retryRoutes.Store(false)
+	p.waiting.Store(0)
 }
 
 // withdrawAllLocked withdraws every route of the owner, which no longer
@@ -157,6 +162,9 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 // with applyMu held.
 func (p *PluginOps) withdrawAllLocked(ctx context.Context) error {
 	p.forgetAdvertiseDeclLocked()
+	if p.advertise == nil {
+		return nil
+	}
 	return p.advertise.WithdrawOwner(ctx, p.owner)
 }
 
@@ -168,10 +176,10 @@ func unownedKey(r AdvertisedRoute) string {
 	return r.id() + "\x1f" + r.SRv6SID
 }
 
-// keepDeclaredLocked drops from advertiseDecl the routes keep refuses, so a
+// filterRoutesLocked drops from advertiseDecl the routes keep refuses, so a
 // route withdrawn for its SID is not put back by a later binding edit.
 // Called with applyMu held.
-func (p *PluginOps) keepDeclaredLocked(keep func(AdvertisedRoute) bool) {
+func (p *PluginOps) filterRoutesLocked(keep func(AdvertisedRoute) bool) {
 	if !p.advertiseDeclHeld {
 		return
 	}
@@ -207,14 +215,14 @@ func (p *PluginOps) reconcileBindingAdvertisedLocked(ctx context.Context) (int, 
 		// The edit stays owed, so the kept declaration is re-derived in
 		// full if the held one goes without applying (a newer commit or a
 		// restart drops it).
-		n, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{withdrawOnly: true})
-		p.setAdvertiseReconcileOwed(true)
+		n, err := p.reconcileAdvertisedLocked(ctx, withdrawInvalid)
+		p.retryRoutes.Store(true)
 		return n, err
 	}
 	// Routes a rebuild still owes withdrawing are not the plugin's to keep,
 	// nor to take for a declaration: they go first.
 	if err := p.payRebuildWithdrawLocked(); err != nil {
-		p.setAdvertiseReconcileOwed(p.advertiseDeclHeld)
+		p.retryRoutes.Store(p.advertiseDeclHeld)
 		return 0, err
 	}
 	if !p.advertiseDeclHeld {
@@ -223,32 +231,22 @@ func (p *PluginOps) reconcileBindingAdvertisedLocked(ctx context.Context) (int, 
 
 		}
 	}
-	n, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{fromDecl: true})
-	p.setAdvertiseReconcileOwed(err != nil && p.advertiseDeclHeld)
+	n, err := p.reconcileAdvertisedLocked(ctx, standingRoutes)
+	p.retryRoutes.Store(err != nil && p.advertiseDeclHeld)
 	return n, err
 }
 
-// setAdvertiseReconcileOwed sets advertiseReconcileOwed. It takes p.mu.
-func (p *PluginOps) setAdvertiseReconcileOwed(owed bool) {
-	p.mu.Lock()
-	p.advertiseReconcileOwed = owed
-	p.mu.Unlock()
-}
-
-// retryAdvertiseReconcile runs a binding edit's re-derivation that failed
+// retryOwnerRoutes runs a binding edit's re-derivation that failed
 // (reconcileBindingAdvertisedLocked), once the generation follows bindings
 // and the edit would not wait for a replay (bindingEditWaitsLocked).
-func (p *PluginOps) retryAdvertiseReconcile() {
-	p.mu.Lock()
-	owed := p.advertiseReconcileOwed
-	p.mu.Unlock()
-	if !owed {
+func (p *PluginOps) retryOwnerRoutes() {
+	if !p.retryRoutes.Load() {
 		return
 	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	due := p.advertiseReconcileOwed && p.gen.followsBindings() && !p.bindingEditWaitsLocked()
+	due := p.retryRoutes.Load() && p.gen.followsBindings() && !p.bindingEditWaitsLocked()
 	p.mu.Unlock()
 	if !due {
 		return
@@ -291,42 +289,16 @@ func (p *PluginOps) retryRebuildWithdraw() {
 	p.logger.Info("withdrew a plugin's routes for a VRF binding change that had failed")
 }
 
-// inheritAdvertiseDecl takes over old's ADVERTISE declaration when p took
-// over the routes old held, so a binding edit re-derives what old declared,
-// including a route an unbind or a failed RD move had withdrawn. Without a
-// declaration the live routes of a plugin with an input policy came from old's
-// composition, which p's replay restates (usesCompositionLocked). A
-// binding edit old left owed -- its replay had not been published, or its
-// re-derivation or a rebuild's withdrawal was still failing -- is p's to
-// apply. The declaration counts as older than any p commits. Both share
-// applyMu (one manager).
-func (p *PluginOps) inheritAdvertiseDecl(old *PluginOps) {
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	p.inheritAdvertiseDeclLocked(old)
-	p.countInheritedWaitsLocked()
-}
-
-// inheritAdvertiseDeclInScope is inheritAdvertiseDecl for a plugin
-// without an input policy whose takeover pruned what p's capabilities or
-// scope no longer cover. A route p may not advertise -- without the
-// capability, outside its scope, naming a behavior p did not claim, or a
-// SID that left p after the route went out -- is left out, so a later
-// re-registration that allows it again does not put it back without a
-// declaration. What only a binding refuses stays: a binding edit decides
-// that. So does a route waiting for a SID p was not given yet: the
-// declaration that names it was accepted, and p's next local SID apply
-// decides it.
-func (p *PluginOps) inheritAdvertiseDeclInScope(old *PluginOps) {
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	bound := old.advertiseSIDBound
-	p.inheritAdvertiseDeclLocked(old)
+// A change of scope permanently drops ineligible routes. A missing
+// binding or a SID the owner never held can still become available.
+func (p *PluginOps) restrictOwnerRoutesLocked() {
+	p.discardForwardingLocked()
+	bound := p.advertiseSIDBound
 	if !p.advertiseDeclHeld {
 		return
 	}
 	liveSIDs := p.liveSIDKeys()
-	p.keepDeclaredLocked(func(r AdvertisedRoute) bool {
+	p.filterRoutesLocked(func(r AdvertisedRoute) bool {
 		if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil {
 			return false
 		}
@@ -348,36 +320,22 @@ func (p *PluginOps) inheritAdvertiseDeclInScope(old *PluginOps) {
 		return true
 	})
 
-	p.countInheritedWaitsLocked()
+	p.countOwnerWaitsLocked()
+	p.prepareOwnerRoutes()
 }
 
 // Recount after pruning, since the new scope may have dropped a waiting route.
-func (p *PluginOps) countInheritedWaitsLocked() {
+func (p *PluginOps) countOwnerWaitsLocked() {
 	if p.advertiseDeclHeld && p.advertise != nil {
 		live := p.advertise.LiveRoutes(p.owner)
-		p.noteAdvertiseWaiting(reconcileMode{fromDecl: true}, len(p.advertiseDecl)-countDeclaredLive(p.advertiseDecl, live))
+		p.waiting.Store(int64(len(p.advertiseDecl) - countDeclaredLive(p.advertiseDecl, live)))
 	}
 }
 
-// inheritAdvertiseDeclLocked is inheritAdvertiseDecl for a caller holding
-// applyMu.
-func (p *PluginOps) inheritAdvertiseDeclLocked(old *PluginOps) {
-	if old.advertiseDeclHeld && !p.advertiseDeclHeld {
-		p.holdAdvertiseDeclLocked(old.advertiseDecl, 0)
-		p.composed = old.composed
-
+// Retirement releases the old worker's lease subscriptions. Rebuild
+// them through the holder if a change or a retry still needs attention.
+func (p *PluginOps) prepareOwnerRoutes() {
+	if p.retryRoutes.Load() || p.withdrawalOwed() {
+		p.edits.mark(nil)
 	}
-	old.mu.Lock()
-	retry := old.advertiseReconcileOwed
-	owed := old.bindingReconcileOwed || old.advertiseReconcileOwed
-	old.mu.Unlock()
-	// A withdrawal still owed is the owner's, so p owes it already
-	// (withdrawalOwed), and the binding edit behind it too.
-	if !owed && !p.withdrawalOwed() {
-		return
-	}
-	p.mu.Lock()
-	p.bindingReconcileOwed = true
-	p.advertiseReconcileOwed = retry
-	p.mu.Unlock()
 }

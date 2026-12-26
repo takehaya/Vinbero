@@ -1144,17 +1144,9 @@ state の layout を跨いで別 VRF の decap を起こせるのは data plane 
 binding の `MaxPrefixes` は plugin の広告にも適用します。VRF を渡すことが
 無制限の VRF を渡すことにならないようにするためです。
 
-binding は plugin が動いている間に operator が編集するものなので、導出した値は
-binding が変わった時点で再導出します。unbind も同じで、binding が消えた VRF の
-経路は wire から降ろします。RD と RT と上限は宣言を適用した時点で
-刻まれるため、これが無いと export RT を変えても plugin が次に宣言し直すまで
-古い RT を載せた path が wire に残ります。event 駆動の plugin は長く宣言し直さ
-ないことがあります。宣言経路では範囲外を集合ごと拒否しますが、この再導出では
-上限を超えた分を withdraw します。operator が上限を下げたときに拒否すると経路が
-全部残り、頼んだことと逆になるためです。
-
-再導出の元は、plugin が最後に適用した ADVERTISE の宣言で、wire に残っている経路
-ではありません。unbind で wire から降ろした経路は、その VRF を bind し直した時点で
+binding を編集すると、host は最後に受け付けた ADVERTISE または COMPOSITION の
+宣言から、その VRF の経路を再導出します。operator が上限を下げたときは、上限を
+超えた分を withdraw します。unbind で wire から降ろした経路は、その VRF を bind し直した時点で
 戻ります。同じ RD を持つ 2 つの VRF が同じ prefix を宣言したときは、その key で広告する経路は 1 つで、
 wire にある経路を残します。どれも wire にないときは、
 名前が先に並ぶ VRF の経路を広告します。RD の変更で経路の key が移り、移った先の key を別の plugin が持っている
@@ -1166,8 +1158,8 @@ wire にある経路を残します。どれも wire にないときは、
 残るので、宣言からも外しません。一部の経路を広告できなかった宣言も、受け付けた宣言として
 再導出の元にします。
 input policy を持たない plugin を登録し直したときと、input policy を持つ plugin を同じ
-入力の権限と設定で登録し直して状態を保つときは、新しい instance が前の instance の
-ADVERTISE の宣言を引き継ぐので、登録し直す前に unbind で降ろした経路も、bind し直した
+入力の権限と設定で登録し直して状態を保つときは、owner が受け付け済みの経路の宣言を
+保つので、登録し直す前に unbind で降ろした経路も、bind し直した
 時点で戻ります。
 新しい instance が広告できない経路 (capability がない、scope の外にある、SID を持って
 いない、endpoint behavior を claim していない) は登録し直した時点で withdraw し、引き継ぐ
@@ -1181,6 +1173,12 @@ instance ではなく plugin がその withdraw を負います。input policy �
 行います。状態を保つ input policy を持つ instance は、その withdraw を再試行します。
 ADVERTISE の経路の再導出が失敗していたときは、これとは異なり、新しい instance がその経路を
 binding の今の値で再導出します。
+
+host は登録をまたいで owner ごとに commit に番号を付けます。前の instance が動いている間に
+新しい instance が用意した宣言には、公開時にまとめて commit 順に番号を付けます。このため、
+公開後の commit が公開前の宣言に優先します。引継ぎ中の binding の編集は、新しい instance が
+引継ぎを終えてから反映します。入力の状態を保つときは、途中で止まった転送の適用も再試行します。
+owner の状態を消すと、それより古い宣言は、再試行のために queue から取り出したものも無効になります。
 
 ADVERTISE と COMPOSITION のうち、host が受け付けた最新の宣言が経路を決めます。
 composition を受け付ける前に、host は権限、key の重複、headend の所有者と lease、

@@ -150,13 +150,8 @@ type AdvertiseSet struct {
 	mu sync.Mutex
 	// live maps owner -> key -> route, the routes each owner has
 	// originated and not withdrawn.
-	live map[bpf.OwnerTag]map[string]AdvertisedRoute
-	// owed lists the owners a withdrawal of every route failed for
-	// (WithdrawOwner): what they still originate is owed withdrawing, not
-	// theirs to keep or re-derive. It is the owner's, so it outlives the
-	// plugin instance that failed, and holds until a withdrawal of every
-	// route succeeds or a declared set replaces them all.
-	owed map[bpf.OwnerTag]struct{}
+	live    map[bpf.OwnerTag]map[string]AdvertisedRoute
+	intents map[bpf.OwnerTag]*routeIntent
 
 	// producerMu guards the per-owner advertiser views, which are built on
 	// first use and kept because the session tracks paths by the name they
@@ -216,6 +211,7 @@ func (a *AdvertiseSet) Apply(ctx context.Context, owner bpf.OwnerTag, desired []
 		return res, err
 	}
 
+	a.intent(owner).cleared.Store(false)
 	sort.Strings(keys)
 	res.Created, res.Updated, err = a.originateDesired(ctx, adv, owner, keys, byKey, current)
 	return res, err
@@ -479,6 +475,7 @@ func (a *AdvertiseSet) releaseUnoriginated(keys []string, current map[string]Adv
 // WithdrawOwner retracts everything an owner has originated. It is what
 // unregistering runs.
 func (a *AdvertiseSet) WithdrawOwner(ctx context.Context, owner bpf.OwnerTag) error {
+	a.intent(owner).cleared.Store(true)
 	a.mu.Lock()
 	current := a.live[owner]
 	keys := make([]string, 0, len(current))
@@ -520,33 +517,16 @@ func (a *AdvertiseSet) WithdrawOwner(ctx context.Context, owner bpf.OwnerTag) er
 	if len(current) == 0 {
 		delete(a.live, owner)
 	}
-	if firstErr != nil {
-		if a.owed == nil {
-			a.owed = make(map[bpf.OwnerTag]struct{})
-		}
-		a.owed[owner] = struct{}{}
-	} else {
-		delete(a.owed, owner)
-	}
 	a.mu.Unlock()
 	return firstErr
 }
 
-// WithdrawalOwed reports whether a withdrawal of every route of owner failed
-// and has not succeeded since (owed).
+// WithdrawalOwed reports whether the cleared declaration still has live routes.
 func (a *AdvertiseSet) WithdrawalOwed(owner bpf.OwnerTag) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	_, owed := a.owed[owner]
-	return owed
-}
-
-// replacedAll records that a declared set replaced every route of owner, so a
-// withdrawal still owed has nothing left to take.
-func (a *AdvertiseSet) replacedAll(owner bpf.OwnerTag) {
-	a.mu.Lock()
-	delete(a.owed, owner)
-	a.mu.Unlock()
+	intent := a.intents[owner]
+	return intent != nil && intent.cleared.Load() && len(a.live[owner]) > 0
 }
 
 // LiveRoutes is what an owner currently originates, in the form a

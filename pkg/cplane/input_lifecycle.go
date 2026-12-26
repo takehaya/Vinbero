@@ -74,6 +74,9 @@ func (p *PluginOps) markInputReady() error {
 	if p.inputFault != "" || p.inputCleanupPending {
 		return fmt.Errorf("input incomplete: %s", p.inputFault)
 	}
+	if p.published {
+		p.numberStagedLocked()
+	}
 	p.inputReady = true
 	p.inputReplaying = false
 	p.inputCleanedStrictly = false
@@ -298,13 +301,11 @@ func (p *PluginOps) cleanupInputLocked() error {
 		return nil
 	}
 	var errs []error
-	if p.advertise != nil {
-		// Forgotten even if the withdrawal fails part way: what it left is
-		// withdrawn by the retry, and nothing may advertise from the
-		// declaration meanwhile.
-		if err := p.withdrawAllLocked(context.Background()); err != nil {
-			errs = append(errs, err)
-		}
+	// Forgotten even if the withdrawal fails part way: what it left is
+	// withdrawn by the retry, and nothing may advertise from the
+	// declaration meanwhile.
+	if err := p.withdrawAllLocked(context.Background()); err != nil {
+		errs = append(errs, err)
 	}
 	if p.services != nil {
 		flush := p.services.flush

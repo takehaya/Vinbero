@@ -306,7 +306,7 @@ func TestADrainDoesNotPutBackADeclaredRoute(t *testing.T) {
 	// Bound again, but the edit has not reached the plugin yet.
 	bindings.set(testVRF, blue)
 	ops.applyMu.Lock()
-	_, err := ops.reconcileAdvertisedLocked(context.Background(), reconcileMode{})
+	_, err := ops.reconcileAdvertisedLocked(context.Background(), checkLiveScope)
 	ops.applyMu.Unlock()
 	if err != nil {
 		t.Fatalf("re-resolve: %v", err)
@@ -538,7 +538,7 @@ func TestBindingEditDuringAReplayMovesCompositionRoutes(t *testing.T) {
 	if len(live) != 1 || live[0].RD != "65000:77" {
 		t.Fatalf("after the publication the plugin originates %+v, want the route under the new RD", live)
 	}
-	if p.bindingReconcileOwed {
+	if p.edits.pending() {
 		t.Fatal("the edit is still owed after the publication")
 	}
 }
@@ -661,8 +661,9 @@ func TestAHandoffCarriesTheDeclaration(t *testing.T) {
 	// The successor runs over the same owner, routes and bindings.
 	succ, _, _ := strictAdvertiseOps(t)
 	succ.owner, succ.advertise, succ.localSIDs, succ.guard = old.owner, old.advertise, old.localSIDs, old.guard
-	succ.inheritAdvertiseDecl(old)
-	if !succ.bindingReconcileOwed {
+	succ.routeIntent = old.routeIntent
+	succ.prepareOwnerRoutes()
+	if !succ.edits.pending() {
 		t.Fatal("the successor does not owe the edit its predecessor owed")
 	}
 	if _, err := succ.ReconcileAdvertised(t.Context()); err != nil {
@@ -823,7 +824,8 @@ func TestAHandoffCarriesAFailedRebuildWithdrawal(t *testing.T) {
 
 	succ, _, _ := strictAdvertiseOps(t)
 	succ.owner, succ.advertise, succ.localSIDs, succ.guard = old.owner, old.advertise, old.localSIDs, old.guard
-	succ.inheritAdvertiseDecl(old)
+	succ.routeIntent = old.routeIntent
+	succ.prepareOwnerRoutes()
 	succ.RetryPending()
 	if n := succ.advertise.LiveCount(succ.owner); n != 0 {
 		t.Fatalf("after the successor's retry %d routes stay in a VRF with no binding", n)
@@ -863,7 +865,8 @@ func TestASuccessorFollowsBindingsDuringReplay(t *testing.T) {
 	old.retire()
 	succ, _, _ := strictAdvertiseOps(t)
 	succ.owner, succ.advertise, succ.localSIDs, succ.guard = old.owner, old.advertise, old.localSIDs, old.guard
-	succ.inheritAdvertiseDecl(old)
+	succ.routeIntent = old.routeIntent
+	succ.prepareOwnerRoutes()
 	succ.beginInputReplay()
 	_, withdrawals := adv.counts()
 	bindings.remove(testVRF)
@@ -935,7 +938,7 @@ func TestAStaleCommitKeepsANewerRetry(t *testing.T) {
 	p, _, _ := strictAdvertiseOps(t)
 	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4
 	p.mu.Lock()
-	p.commits = 2
+	p.order.Store(2)
 	if p.lastDesired == nil {
 		p.lastDesired = map[v1.PluginApplyKind]uint64{}
 	}
@@ -996,7 +999,8 @@ func TestAnInheritedDeclarationOutlivesAnOwedWithdrawal(t *testing.T) {
 
 	succ, _, _ := strictAdvertiseOps(t)
 	succ.owner, succ.advertise, succ.localSIDs, succ.guard = old.owner, old.advertise, old.localSIDs, old.guard
-	succ.inheritAdvertiseDecl(old)
+	succ.routeIntent = old.routeIntent
+	succ.prepareOwnerRoutes()
 	if _, err := succ.ReconcileAdvertised(t.Context()); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -1019,7 +1023,7 @@ func TestAnOlderAdvertiseRetryDoesNotUndoAFailedNewerComposition(t *testing.T) {
 		t.Fatal("an advertisement onto a key another producer holds reported it advertised")
 	}
 	p.mu.Lock()
-	owed := p.advertiseReconcileOwed
+	owed := p.retryRoutes.Load()
 	p.mu.Unlock()
 	if !owed {
 		t.Fatal("the ADVERTISE route the lease refused is not owed")
@@ -1036,7 +1040,7 @@ func TestAnOlderAdvertiseRetryDoesNotUndoAFailedNewerComposition(t *testing.T) {
 	p.leases.Release(LeaseAdvertise, held.key(), ownerB)
 	// The retry of the ADVERTISE declaration's route runs before the
 	// composition's.
-	p.retryAdvertiseReconcile()
+	p.retryOwnerRoutes()
 	for _, r := range p.advertise.LiveRoutes(p.owner) {
 		if r.Prefix == "10.9.0.0/24" {
 			t.Fatal("the older ADVERTISE declaration was applied over the newer composition")
@@ -1112,8 +1116,8 @@ func TestADiscardedCompositionDoesNotHoldBackAnEdit(t *testing.T) {
 	// A replay committed a composition; the next replay discarded it and
 	// declared none.
 	p.mu.Lock()
-	p.commits++
-	p.lastDesired[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION] = p.commits
+	p.order.Add(1)
+	p.lastDesired[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION] = p.order.Load()
 	p.mu.Unlock()
 	bindings.remove(testVRF)
 	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
@@ -1223,8 +1227,8 @@ func TestAReplayBegunDuringTheWithdrawalKeepsTheDeclaration(t *testing.T) {
 	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	if !p.advertiseDeclHeld || p.bindingReconcileOwed {
-		t.Fatalf("declaration kept %v, edit owed %v; want only the declaration", p.advertiseDeclHeld, p.bindingReconcileOwed)
+	if !p.advertiseDeclHeld || p.edits.pending() {
+		t.Fatalf("declaration kept %v, edit owed %v; want only the declaration", p.advertiseDeclHeld, p.edits.pending())
 	}
 	if live := p.advertise.LiveRoutes(p.owner); len(live) != 1 || live[0].Prefix != "10.9.0.0/24" || live[0].RD != "65000:77" {
 		t.Fatalf("the plugin originates %+v, want the declared route under the new RD", live)
@@ -1488,7 +1492,7 @@ func TestAReDerivationWithdrawsWhatARebuildOwes(t *testing.T) {
 	adv.failWithdraw = ""
 	adv.mu.Unlock()
 	p.applyMu.Lock()
-	_, err := p.reconcileAdvertisedLocked(t.Context(), reconcileMode{})
+	_, err := p.reconcileAdvertisedLocked(t.Context(), checkLiveScope)
 	p.applyMu.Unlock()
 	if err != nil {
 		t.Fatalf("re-derive: %v", err)
@@ -1872,20 +1876,28 @@ func TestADrainDoesNotMoveASupersededRoute(t *testing.T) {
 // A plugin registered while a binding edit is being applied -- the generation
 // that replaced one the edit had not reached yet -- sees the edit too.
 func TestABindingEditReachesAReplacingGeneration(t *testing.T) {
-	old := &plugin{name: "p"}
-	succ := &plugin{name: "p"}
-	m := &Manager{logger: zap.NewNop(), plugins: map[string]*plugin{"p": old}}
-	var seen []*plugin
-	m.eachPluginUntilStable(func(p *plugin) {
-		seen = append(seen, p)
-		if p == old {
-			m.mu.Lock()
-			m.plugins["p"] = succ
-			m.mu.Unlock()
-		}
-	})
-	if len(seen) != 2 || seen[1] != succ {
-		t.Fatalf("the edit reached %d generations, want the old one and its successor", len(seen))
+	old, set, bindings := advertiseOps(t, NewLeases())
+	if err := declareAdvertise(t, old, declaredVPNRoute("10.7.0.0/24")); err != nil {
+		t.Fatal(err)
+	}
+	m := &Manager{logger: zap.NewNop(), plugins: map[string]*plugin{"p": {name: "p", ops: old}}}
+	blue, _ := bindings.Get(testVRF)
+	blue.RD = "65000:77"
+	bindings.set(testVRF, blue)
+	snapshot := m.markRouteEdits("", []string{testVRF})
+	// The manager yields between taking its snapshot and applying the edit.
+	// Each successor gets the very same owner, even after many replacements.
+	holder := old
+	for range 6 {
+		holder.retire()
+		holder = successorOps(t, holder, old.guard)
+	}
+	if _, err := snapshot[0].ops.reconcileRouteEdits(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	m.reconcileOwedBindings(t.Context(), &plugin{name: "p", ops: holder})
+	if live := set.LiveRoutes(ownerA); len(live) != 1 || live[0].RD != blue.RD {
+		t.Fatalf("edit lost across replacements: %v", live)
 	}
 }
 
@@ -2093,7 +2105,7 @@ func TestAnOwedWithdrawalIsNotTakenOverAsADeclaration(t *testing.T) {
 	if err := succ.Publish(); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
-	succ.inheritAdvertiseDeclInScope(old)
+	succ.restrictOwnerRoutesLocked()
 	blue.RD = testRD
 	bindings.set(testVRF, blue)
 	if _, err := succ.ReconcileAdvertised(t.Context()); err != nil {
@@ -2131,7 +2143,7 @@ func TestAnUnpublishedSuccessorRetriesAnOwedWithdrawal(t *testing.T) {
 		t.Fatalf("ops: %v", err)
 	}
 	succ.applyMu = old.applyMu
-	succ.inheritAdvertiseDeclInScope(old)
+	succ.restrictOwnerRoutesLocked()
 	succ.RetryPending()
 	if n := succ.advertise.LiveCount(succ.owner); n != 0 {
 		t.Fatalf("after the retry the successor keeps %d routes its predecessor owed withdrawing", n)
@@ -2235,7 +2247,7 @@ func TestALaterRegistrationPaysAWithdrawalAFailedOneOwed(t *testing.T) {
 		return ops
 	}
 	failed := instance()
-	failed.inheritAdvertiseDeclInScope(old)
+	failed.restrictOwnerRoutesLocked()
 	if _, err := failed.PruneOutOfScope(t.Context()); err == nil {
 		t.Fatal("the prune reported success with the owed withdrawal still failing")
 	}
@@ -2443,7 +2455,7 @@ func TestADrainDuringTheHandoverOwesNoEdit(t *testing.T) {
 	p.mu.Unlock()
 	_ = p.DrainLocalSIDs(t.Context(), f.clock.Add(drainDeadline))
 	p.mu.Lock()
-	owed := p.bindingReconcileOwed
+	owed := p.edits.pending()
 	p.mu.Unlock()
 	if owed {
 		t.Fatal("a drain during the handover left a binding edit owed")
@@ -2596,7 +2608,7 @@ func TestATakeoverKeepsAUnicastRouteWaitingForItsLocator(t *testing.T) {
 		t.Fatalf("declare: %v", err)
 	}
 	succ := successorOps(t, old, old.guard)
-	succ.inheritAdvertiseDeclInScope(old)
+	succ.restrictOwnerRoutesLocked()
 	locs.byName["main"] = main
 	if _, err := succ.ReconcileAdvertised(t.Context()); err != nil {
 		t.Fatal(err)

@@ -156,7 +156,7 @@ func (p *PluginOps) resolveVRFsLocked(ctx context.Context, vrfs []string, keys m
 	for _, r := range declared {
 		x.remove(r.id(), keys)
 	}
-	keep, _, errs := p.resolveDeclaredLocked(declared, reconcileMode{fromDecl: true}, p.liveAtLocked(keys))
+	keep, _, errs := p.resolveDeclaredLocked(declared, standingRoutes, p.liveAtLocked(keys))
 	if x != p.index {
 		return p.reconcileBindingAdvertisedLocked(ctx)
 	}
@@ -181,9 +181,9 @@ func (p *PluginOps) refreshKeysLocked(ctx context.Context, keys map[string]bool)
 		}
 	}
 	keep := onePerKey(candidates, held)
-	now, err := p.applyReconciledLocked(ctx, keep, held, reconcileMode{fromDecl: true, keys: keys})
+	now, err := p.applyReconciledLocked(ctx, keep, held, standingRoutes, keys)
 	p.recordProgressLocked(keep, held, now)
-	p.setAdvertiseReconcileOwed(p.index.pending() || err != nil)
+	p.retryRoutes.Store(p.index.pending() || err != nil)
 	return withdrawnPrefixes(held, now), err
 }
 
@@ -207,7 +207,7 @@ func (p *PluginOps) recordProgressLocked(keep, held, now []AdvertisedRoute) {
 		}
 	}
 	p.noteSIDsBoundLocked(now)
-	p.noteAdvertiseWaiting(reconcileMode{fromDecl: true}, len(p.advertiseDecl)-len(x.satisfied))
+	p.waiting.Store(int64(len(p.advertiseDecl) - len(x.satisfied)))
 }
 
 func (p *PluginOps) failedKeyLocked(k string, err error) {

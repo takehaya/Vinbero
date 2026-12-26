@@ -251,31 +251,6 @@ func (p *PluginOps) endHandover() deathOutcome {
 	return deathNone
 }
 
-// takeOwedBindingReconcile reports, and clears, a binding reconcile left
-// owed while the generation did not follow bindings, once it does.
-func (p *PluginOps) takeOwedBindingReconcile() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.bindingReconcileOwed || !p.gen.followsBindings() {
-		return false
-	}
-	p.bindingReconcileOwed = false
-	return true
-}
-
-// bindingsFollowedLocked reports whether a binding edit is applied now,
-// and leaves it owed when the generation is taking over or handing over.
-// A fenced generation neither applies nor owes it. The caller holds p.mu.
-func (p *PluginOps) bindingsFollowedLocked() bool {
-	if p.gen.followsBindings() {
-		return true
-	}
-	if !p.gen.fenced() {
-		p.bindingReconcileOwed = true
-	}
-	return false
-}
-
 // owesInputCleanup reports whether an input failure while the generation
 // did not hold the owner left the cleanup owed.
 func (p *PluginOps) owesInputCleanup() bool {
@@ -310,7 +285,7 @@ func (p *PluginOps) owesRemoval() bool {
 // meanwhile runs once p holds the owner.
 func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
 	if !p.ops.beginHandover() {
-		return m.diedTakingOver(ctx, reg, p, old)
+		return m.diedTakingOver(ctx, reg, p)
 	}
 	err := m.takeOverOwnerState(ctx, reg, p, old, preserveInput)
 	m.endHandover(ctx, p)
@@ -332,10 +307,10 @@ func (m *Manager) endHandover(ctx context.Context, p *plugin) {
 // reconcileOwedBindings applies a binding edit that arrived while p did
 // not follow bindings, once it does.
 func (m *Manager) reconcileOwedBindings(ctx context.Context, p *plugin) {
-	if !p.ops.takeOwedBindingReconcile() {
+	if !p.ops.edits.pending() {
 		return
 	}
-	if _, err := p.ops.ReconcileAdvertised(ctx); err != nil {
+	if _, err := p.ops.reconcileRouteEdits(ctx); err != nil {
 		m.logger.Error("could not re-derive what a plugin advertises after a VRF binding changed",
 			zap.String("plugin", p.name), zap.Error(err))
 	}
@@ -374,7 +349,7 @@ func (m *Manager) endRegistration(ctx context.Context, p, unstopped *plugin) {
 // even if a retry succeeds meanwhile. Kept as a holder, p also takes
 // over what old declared to advertise, less what p may not, and a binding
 // edit old or p left owed, as after a takeover.
-func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p, old *plugin) error {
+func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p *plugin) error {
 	m.finishDiedTakingOver(p)
 	if p.ops.generation() == genDeadKept {
 		if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
@@ -382,9 +357,6 @@ func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p, old *
 		} else if removed > 0 {
 			m.logger.Info("removed the state outside a stopped plugin's new capabilities or scope",
 				zap.String("plugin", reg.Name), zap.Int("removed", removed))
-		}
-		if old != nil {
-			p.ops.inheritAdvertiseDeclInScope(old.ops)
 		}
 		m.reconcileOwedBindings(ctx, p)
 	}

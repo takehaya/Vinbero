@@ -1184,17 +1184,9 @@ the aux discriminator (see the data plane boundary section below).
 The binding's `MaxPrefixes` also applies to a plugin's advertisements, so that granting a VRF
 does not mean granting an unlimited VRF.
 
-Operators edit bindings while plugins are running, so derived values are re-derived when the
-binding changes. Unbind works the same way: routes for a VRF whose binding is gone are taken off
-the wire. The RD, RT and limit are fixed when a declaration is applied, so without this, changing
-an export RT would leave paths carrying the old RT on the wire until the plugin declares again.
-An event-driven plugin may not declare again for a long time. The declaration path refuses an
-out-of-range set as a whole, but this re-derivation withdraws what exceeds the limit. Refusing
-when the operator lowers the limit would leave all the routes in place, the opposite of what was
-asked.
-
-The re-derivation starts from the plugin's last applied ADVERTISE declaration, not from the
-routes still on the wire. Routes an unbind took off the wire come back when the VRF is bound
+A binding edit re-derives the affected VRF's routes from the last accepted ADVERTISE or
+COMPOSITION declaration. When the operator lowers the limit, the host withdraws the excess
+routes. Routes an unbind took off the wire come back when the VRF is bound
 again. When two VRFs that share an RD declare the same prefix, one route is advertised under the
 key. The route already on the wire keeps the key. If neither is on the wire, the VRF whose name
 sorts first wins. When another plugin holds the new key after an RD change or BGP refuses the
@@ -1208,7 +1200,7 @@ withdrawal fails, the declaration keeps the route, because the SID stays too. A 
 some of whose routes could not be advertised is still accepted, and is the starting point of
 the re-derivation. When a plugin without an input policy is registered again,
 or one with an input policy is registered again with the same input authority and configuration so
-that it keeps its state, the new instance takes over the previous instance's ADVERTISE declaration,
+that it keeps its state, the owner keeps its accepted route declaration,
 so a route an unbind took off the wire before the re-registration comes back when the VRF is bound
 again. Routes the new instance may not advertise (it lacks the capability, the route is outside its
 scope, or it does not hold the SID or claim the endpoint behavior) are withdrawn at the
@@ -1221,6 +1213,13 @@ when other state outside the new grants cannot be removed, and the next registra
 first again. An instance with an input policy that keeps its state retries it. A failed
 re-derivation of ADVERTISE routes is not such a withdrawal: the new instance re-derives those
 routes with the binding's current values.
+
+The host orders commits for each owner across registrations. A new instance can prepare
+declarations while its predecessor still runs. The host numbers those declarations together,
+in commit order, when it publishes them. A live commit after publication therefore takes
+precedence over the staged work. Binding edits during handoff wait for the new holder.
+When the plugin keeps its input state, the holder also retries unfinished forwarding.
+Clearing the owner invalidates older work, including a retry already taken from the queue.
 
 The latest accepted ADVERTISE or COMPOSITION declaration decides the routes. Before accepting a
 composition the host checks the grants, duplicate keys, headend ownership and leases, MUP gates

@@ -200,6 +200,11 @@ func compositionOps(t *testing.T) (*PluginOps, *serviceFake) {
 // yet: a run of the daemon over maps an earlier run may have written.
 func compositionOpsOn(t *testing.T, f *serviceFake) *PluginOps {
 	t.Helper()
+	return compositionOpsWithRoutes(t, f, nil)
+}
+
+func compositionOpsWithRoutes(t *testing.T, f *serviceFake, set *AdvertiseSet) *PluginOps {
+	t.Helper()
 	r, err := headend.NewReconciler(f, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -217,7 +222,7 @@ func compositionOpsOn(t *testing.T, f *serviceFake) *PluginOps {
 		t.Fatal(err)
 	}
 	caps, _ := wasm.ParseCapabilities([]string{"headend", "mup", "evpn"})
-	p, err := NewPluginOps(PluginOpsConfig{Owner: bpf.OwnerPluginBundle("compose"), HeadendReconciler: r, Services: s, Policy: policy, StrictInputs: true, Capabilities: caps, Guard: NewGuard(scope, nil, nil), ResolveMUPInstance: func(string) (uint32, error) { return 7, nil }})
+	p, err := NewPluginOps(PluginOpsConfig{Advertise: set, Owner: bpf.OwnerPluginBundle("compose"), HeadendReconciler: r, Services: s, Policy: policy, StrictInputs: true, Capabilities: caps, Guard: NewGuard(scope, nil, nil), ResolveMUPInstance: func(string) (uint32, error) { return 7, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,6 +311,9 @@ func TestCompositionRefusalKeepsAcceptedForwarding(t *testing.T) {
 	p.RetryPending()
 	if len(f.uplinks) != 1 || len(f.v4) == 0 {
 		t.Fatal("a refused revision cancelled accepted forwarding")
+	}
+	if desired, applied, failure := p.OutputState(); desired != 2 || applied != 1 || failure == "" {
+		t.Fatalf("after retry desired=%d applied=%d failure=%q", desired, applied, failure)
 	}
 	if err := putComposition(p, old); err == nil {
 		t.Fatal("backwards revision accepted")

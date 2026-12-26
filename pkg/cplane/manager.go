@@ -723,52 +723,33 @@ func (m *Manager) ReconcileLocator(ctx context.Context, name string) {
 }
 
 func (m *Manager) reconcileRoutes(ctx context.Context, locator string, vrfs []string) {
-	m.eachPluginUntilStable(func(p *plugin) {
-		if locator != "" && (p.ops.guard == nil || !slices.Contains(p.ops.guard.scope.Locators, locator)) {
-			return
-		}
-		withdrawn, err := p.ops.ReconcileAdvertised(ctx, vrfs...)
+	for _, p := range m.markRouteEdits(locator, vrfs) {
+		withdrawn, err := p.ops.reconcileRouteEdits(ctx)
 		if err != nil {
 			m.logger.Error("could not re-derive what a plugin advertises after a VRF binding changed",
 				zap.String("plugin", p.name), zap.Error(err))
-			return
+			continue
 		}
 		if withdrawn > 0 {
 			m.logger.Info("withdrew plugin routes a changed VRF binding no longer covers",
 				zap.String("plugin", p.name), zap.Int("withdrawn", withdrawn))
 		}
-	})
+	}
 }
 
-// maxPluginSweeps bounds eachPluginUntilStable against registrations that
-// never stop.
-const maxPluginSweeps = 4
-
-// eachPluginUntilStable runs fn on every registered plugin, in name order,
-// and again on any registered meanwhile. A re-registration can retire a
-// generation after the list was read and before fn reaches it; the retired
-// one ignores a binding edit, so the generation that replaced it is the one
-// that must see it.
-func (m *Manager) eachPluginUntilStable(fn func(*plugin)) {
-	done := make(map[*plugin]bool)
-	for range maxPluginSweeps {
-		m.mu.Lock()
-		plugins := make([]*plugin, 0, len(m.plugins))
-		for _, p := range m.plugins {
-			if !done[p] {
-				plugins = append(plugins, p)
-			}
+func (m *Manager) markRouteEdits(locator string, vrfs []string) []*plugin {
+	m.mu.Lock()
+	plugins := make([]*plugin, 0, len(m.plugins))
+	for _, p := range m.plugins {
+		if locator != "" && (p.ops.guard == nil || !slices.Contains(p.ops.guard.scope.Locators, locator)) {
+			continue
 		}
-		m.mu.Unlock()
-		if len(plugins) == 0 {
-			return
-		}
-		sort.Slice(plugins, func(i, j int) bool { return plugins[i].name < plugins[j].name })
-		for _, p := range plugins {
-			done[p] = true
-			fn(p)
-		}
+		p.ops.edits.mark(vrfs)
+		plugins = append(plugins, p)
 	}
+	m.mu.Unlock()
+	sort.Slice(plugins, func(i, j int) bool { return plugins[i].name < plugins[j].name })
+	return plugins
 }
 
 // ErrPluginNotRegistered is a name the manager does not hold. It is the
@@ -943,6 +924,15 @@ func sameInputAuthority(old *plugin, reg Registration) bool {
 		reflect.DeepEqual(old.reg.Behaviors, reg.Behaviors) &&
 		reflect.DeepEqual(old.reg.Capabilities, reg.Capabilities) &&
 		reflect.DeepEqual(old.reg.Scope, reg.Scope) && old.reg.Limits == reg.Limits
+}
+
+func (m *Manager) releaseUnpublishedIntent(name string) {
+	m.mu.Lock()
+	registered := m.plugins[name] != nil
+	m.mu.Unlock()
+	if !registered {
+		m.advertise.releaseIntent(bpf.OwnerPluginBundle(name), true)
+	}
 }
 
 // InvalidRegistrationError is a registration refused for what it asks, as
@@ -1163,6 +1153,7 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		return err
 	}
 
+	defer m.releaseUnpublishedIntent(reg.Name)
 	p, err := m.build(ctx, reg, cache, lease)
 	if err != nil {
 		m.restoreClaims(reg.Name, previousClaims)
@@ -1378,7 +1369,7 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		if err == nil {
 			// So is what old declared to advertise, and a binding edit
 			// old had not applied yet.
-			p.ops.inheritAdvertiseDecl(old.ops)
+			p.ops.prepareOwnerRoutes()
 			if removed > 0 {
 				m.logger.Info("removed headends no group of the previous instance held",
 					zap.String("plugin", reg.Name), zap.Int("removed", removed))
@@ -1397,11 +1388,6 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	} else if removed > 0 {
 		m.logger.Info("removed the state outside a plugin's new capabilities or scope",
 			zap.String("plugin", reg.Name), zap.Int("removed", removed))
-	}
-	if old != nil && !p.ops.strictInputs {
-		// Without an input policy the routes stay as old left them, and
-		// so does what old declared to advertise, less what p may not.
-		p.ops.inheritAdvertiseDeclInScope(old.ops)
 	}
 	if p.ops.pruneFlushesOwner() {
 		m.ownerFlushed(reg.Name)
@@ -2167,6 +2153,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 // nothing either. With refresh, the built-in appliers get back what the
 // delegation kept from them.
 func (m *Manager) releaseReservations(name string, refresh bool) {
+	m.advertise.releaseIntent(bpf.OwnerPluginBundle(name), false)
 	if ds, ok := m.source.(delegationSource); ok {
 		ds.SetDelegation(name, nil)
 		if source, ok := m.source.(BuiltinClaimRefresher); ok && refresh {

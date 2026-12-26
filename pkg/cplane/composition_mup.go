@@ -34,7 +34,7 @@ func (p *PluginOps) pruneMUPOmissionsLocked(next *v1.PluginApplyChunk) error {
 		return err
 	}
 	p.forward = goal
-	p.setForwardingPending(true)
+	p.forwardPending.Store(true)
 	return p.finishForwardingLocked()
 }
 
