@@ -313,6 +313,11 @@ type evpnTable struct {
 	esPaths   map[esPathKey]esPeerKey
 	esRefs    map[esPeerKey]int
 	esApplied map[esPeerKey]struct{}
+	// esOwed holds the peers whose entry in esi_peer_map is not as wanted:
+	// a write failed, the map had no room, or the peer is no member of its
+	// segment any more and still written (see noteESPeerLocked). The tracked
+	// pass retries them. Guarded by esMu.
+	esOwed map[esPeerKey]struct{}
 	// esLocal holds the ESIs esi_map last said this PE attaches, as read on
 	// each RT4 and by ReelectDF. Only their members are written to
 	// esi_peer_map: the data plane consults no other.
@@ -467,6 +472,7 @@ func newEVPNTable() *evpnTable {
 		esPaths:     make(map[esPathKey]esPeerKey),
 		esRefs:      make(map[esPeerKey]int),
 		esApplied:   make(map[esPeerKey]struct{}),
+		esOwed:      make(map[esPeerKey]struct{}),
 		esAD:        make(map[esMemberKey]map[esADPath]esADEntry),
 		rt2ByES:     make(map[esMemberKey]map[evpnRouteKey]struct{}),
 		eviAD:       make(map[evpnEviADKey]eviADState),
@@ -612,7 +618,7 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 	})
 	// An empty replay still retries a failed final membership deletion.
 	a.evpn.esMu.Lock()
-	a.syncESPeers()
+	a.retryOwedESPeersLocked()
 	a.evpn.esMu.Unlock()
 	a.flushTrackedFailure(&a.evpn.writeFailed)
 	a.evpnMu.Unlock()
@@ -1904,7 +1910,7 @@ func (a *Applier) WriteOperatorDF(esi [bpf.ESILen]byte, write func() error) erro
 	return a.operatorWrite(esi, write, func(elected bool) {
 		// The operator's DF is not to be overridden by the earlier run's.
 		if a.endHoldLocked(esi) {
-			a.syncESPeers()
+			a.syncESPeersOf(esi)
 		}
 		e, err := a.fdbBd.GetEsi(esi)
 		if err != nil {
@@ -1959,7 +1965,7 @@ func (a *Applier) markESElected(esi [bpf.ESILen]byte) {
 // It returns the entry for electDF. Caller holds esMu.
 func (a *Applier) syncESAttachmentLocked(esi [bpf.ESILen]byte) *bpf.EsiEntry {
 	entry, _ := a.refreshESLocal(esi)
-	a.syncESPeers()
+	a.syncESPeersOf(esi)
 	a.handESReplayOwedLocked()
 	return entry
 }
