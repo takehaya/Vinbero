@@ -792,7 +792,10 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 		st.locatorSrc = loc
 	}
 	if st.installedSID == composed && st.installedSrc == src && st.headendVRF == vrfID {
-		return true // already programmed with this SID and source, in this VRF
+		// Already programmed with this SID and source, in this VRF: a
+		// failure of a change that went away again is over.
+		st.failure.clear()
+		return true
 	}
 	entry, err := buildHeadendEntryFrom(src, composed, false)
 	if err != nil {
@@ -1300,12 +1303,9 @@ func (a *Applier) rekeyMUPT2ST(st *mupSessionState, inst uint32) bool {
 	a.mupSlots.holdT2ST(mupT2STSlot{instance: inst, fteid: fteid}, owner, key)
 	a.adoptRetainedMUPT2STLocked(inst, endpoint, r.TEID, r.TEIDLen, owner)
 	if err := dp.uplinkDelete(st.instance, r.Endpoint, r.TEID, r.TEIDLen, owner); err != nil {
-		a.logger.Error("remove old-instance MUP T2ST uplink entry (retaining for retry)",
-			zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID),
-			zap.Uint32("instance", st.instance), zap.Error(err))
 		// The startup-style cleanup keeps the old instance's gate while the
 		// old entry is still there.
-		a.rememberMUPOwnedCleanup(mupRecoveryKey{st.instance, endpoint, maskMUPTEID(r.TEID, r.TEIDLen), r.TEIDLen, owner})
+		a.rememberMUPOwnedCleanup(mupRecoveryKey{st.instance, endpoint, maskMUPTEID(r.TEID, r.TEIDLen), r.TEIDLen, owner}, err)
 	} else {
 		a.adoptRetainedMUPT2STLocked(st.instance, endpoint, r.TEID, r.TEIDLen, owner)
 	}
@@ -1540,7 +1540,10 @@ func (a *Applier) reconcileMUPT2ST(key mupT2STKey) bool {
 		return true
 	}
 	if st.installedSID == sid && st.installedSrc == src {
-		return true // already programmed with this direct SID and source
+		// Already programmed with this direct SID and source: a failure of
+		// a change that went away again is over.
+		st.failure.clear()
+		return true
 	}
 
 	// The direct SID is a plain End.DT4/DT6 target: H.Encaps toward it with no
@@ -1746,6 +1749,7 @@ func (a *Applier) acquireMUPGate(vrfID uint32, gatePrefix string, mode uint8, ow
 			return err
 		}
 		a.mupGateRefs[key] = n
+		a.mupGateSettled(key, mupGateRelease)
 		return nil
 	}
 	if a.mupGateRefs[key] > 0 {
@@ -1757,6 +1761,7 @@ func (a *Applier) acquireMUPGate(vrfID uint32, gatePrefix string, mode uint8, ow
 		return err
 	}
 	a.mupGateRefs[key] = 1
+	a.mupGateSettled(key, mupGateRelease)
 	return nil
 }
 
@@ -1768,9 +1773,10 @@ func (a *Applier) releaseMUPGate(vrfID uint32, gatePrefix string, owner bpf.Owne
 		af, mode := gateFamily(gatePrefix)
 		n := max(a.mupGateRefs[key]-1, 0)
 		if err := shared.SetGateReferences(af, vrfID, gatePrefix, mode, owner, n); err != nil {
-			a.logger.Error("remove MUP gate", zap.Uint32("vrf_id", vrfID), zap.Error(err))
+			a.logMUPGateFailure(key, mupGateRelease, "remove MUP gate", err)
 			return false
 		}
+		a.mupGateSettled(key, mupGateRelease)
 		if n == 0 {
 			delete(a.mupGateRefs, key)
 		} else {
@@ -1781,15 +1787,51 @@ func (a *Applier) releaseMUPGate(vrfID uint32, gatePrefix string, owner bpf.Owne
 	n := a.mupGateRefs[key]
 	if n <= 1 {
 		if err := del(vrfID, gatePrefix, owner); err != nil {
-			a.logger.Error("remove MUP T2ST gate",
-				zap.Uint32("vrf_id", vrfID), zap.String("gate", gatePrefix), zap.Error(err))
+			a.logMUPGateFailure(key, mupGateRelease, "remove MUP T2ST gate", err)
 			return false
 		}
+		a.mupGateSettled(key, mupGateRelease)
 		delete(a.mupGateRefs, key)
 		return true
 	}
 	a.mupGateRefs[key] = n - 1
 	return true
+}
+
+// mupGateOp names what was done to a gate when it failed, so that each is
+// logged once while it keeps failing.
+type mupGateOp uint8
+
+const (
+	mupGateRelease mupGateOp = iota
+	mupGateHoldRetained
+	mupGateReleaseRetained
+	mupGateHoldRecovery
+	mupGateReleaseRecovery
+)
+
+type mupGateFailureKey struct {
+	gate mupGateKey
+	op   mupGateOp
+}
+
+// logMUPGateFailure logs a failed write or release of a gate at Error the
+// first time and when its error changes, and at Debug while it keeps failing
+// the same way at each tracked pass. Caller holds mupMu.
+func (a *Applier) logMUPGateFailure(gk mupGateKey, op mupGateOp, msg string, err error) {
+	if a.mupGateFailures == nil {
+		a.mupGateFailures = make(map[mupGateFailureKey]failureNote)
+	}
+	k := mupGateFailureKey{gate: gk, op: op}
+	note := a.mupGateFailures[k]
+	note.log(a.logger, msg, err, zap.Uint32("vrf_id", gk.vrf), zap.String("gate", gk.prefix))
+	a.mupGateFailures[k] = note
+}
+
+// mupGateSettled records that op succeeded on gk, so that its next failure
+// is logged. Caller holds mupMu.
+func (a *Applier) mupGateSettled(gk mupGateKey, op mupGateOp) {
+	delete(a.mupGateFailures, mupGateFailureKey{gate: gk, op: op})
 }
 
 // oweMUPGateRelease records a gate reference a moved session no longer

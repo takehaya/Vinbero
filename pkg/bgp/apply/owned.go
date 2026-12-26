@@ -68,19 +68,18 @@ type mupRecoveryKey struct {
 	owner    bpf.OwnerTag
 }
 
-// pending are the remnants still to remove, each with how its removal last
-// failed, and gates the recovery gates kept for them, each with how its
-// restore or release last failed: a cleanup that keeps failing the same way is
-// logged once per remnant or gate, and the inventory once while rescan holds.
+// pending records each remnant and its last removal error. gates records
+// whether recovery acquired a gate reference for the remaining uplinks.
+// A failed acquisition needs another attempt but owes no release.
 type mupStartupRecovery struct {
 	pending   map[mupRecoveryKey]failureNote
-	gates     map[mupGateKey]failureNote
+	gates     map[mupGateKey]bool
 	rescan    bool
 	inventory failureNote
 }
 
 func newMUPStartupRecovery(rescan bool) *mupStartupRecovery {
-	return &mupStartupRecovery{pending: map[mupRecoveryKey]failureNote{}, gates: map[mupGateKey]failureNote{}, rescan: rescan}
+	return &mupStartupRecovery{pending: map[mupRecoveryKey]failureNote{}, gates: map[mupGateKey]bool{}, rescan: rescan}
 }
 
 type mupOwnerInventory interface {
@@ -94,14 +93,12 @@ type mupOwnerInventory interface {
 // gate is kept, and the removal is left to the tracked pass, which it asks
 // for. Trying every remnant at each one recorded would cost the whole cleanup
 // per remnant while removals fail (a restart sweep records one per entry).
-func (a *Applier) rememberMUPOwnedCleanup(key mupRecoveryKey) {
+func (a *Applier) rememberMUPOwnedCleanup(key mupRecoveryKey, err error) {
 	if a.mupRecovery == nil {
 		a.mupRecovery = newMUPStartupRecovery(false)
 	}
 	recovery := a.mupRecovery
-	if _, ok := recovery.pending[key]; !ok {
-		recovery.pending[key] = ""
-	}
+	a.logMUPRemnantFailure(recovery, key, err)
 	dp := a.mupT2STDataPlane(key.endpoint, key.endpoint.String())
 	keep := map[mupGateKey]netip.Addr{{vrf: a.mupHeadendVRF(key.instance), prefix: dp.gatePrefix}: key.endpoint}
 	a.keepMUPRecoveryGates(recovery, keep, mupRecoveryGateOwner(a.localASN))
@@ -160,7 +157,7 @@ func (a *Applier) RetryMUPOwnedCleanup() {
 	// A write that fails here (a waiting session taking an entry the
 	// cleanup freed) asks for the tracked retry, as on every other path.
 	defer a.flushTrackedFailure(&a.mupWriteFailed)
-	hasRecovery := a.mupRecovery != nil && (a.mupRecovery.rescan || len(a.mupRecovery.pending) > 0 || len(a.mupRecovery.gates) > 0)
+	hasRecovery := a.mupOwnedCleanupLeft() > 0
 	if hasRecovery {
 		a.retryMUPOwnedCleanup()
 	}
@@ -220,7 +217,7 @@ func (a *Applier) mupOwnedCleanupLeft() int {
 
 func (a *Applier) sweepPendingMUPUplinks(recovery *mupStartupRecovery) map[mupGateKey]netip.Addr {
 	keep := map[mupGateKey]netip.Addr{}
-	for k, note := range recovery.pending {
+	for k := range recovery.pending {
 		var err error
 		if k.endpoint.Is4() {
 			err = a.mupUplink.DeleteMupUplinkV4Owned(k.instance, k.endpoint.String(), k.teid, k.bits, k.owner)
@@ -230,9 +227,7 @@ func (a *Applier) sweepPendingMUPUplinks(recovery *mupStartupRecovery) map[mupGa
 		// An entry another owner holds is no remnant of ours any more, and
 		// removing it again cannot succeed (as in sweepRetainedMUPLocked).
 		if err != nil && !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
-			note.log(a.logger, "MUP startup cleanup; retaining gate", err,
-				zap.Uint32("instance", k.instance), zap.Stringer("endpoint", k.endpoint), zap.Uint32("teid", k.teid))
-			recovery.pending[k] = note
+			a.logMUPRemnantFailure(recovery, k, err)
 			// The remnant forwards through the gate of its own instance's VRF.
 			dp := a.mupT2STDataPlane(k.endpoint, k.endpoint.String())
 			keep[mupGateKey{vrf: a.mupHeadendVRF(k.instance), prefix: dp.gatePrefix}] = k.endpoint
@@ -245,6 +240,15 @@ func (a *Applier) sweepPendingMUPUplinks(recovery *mupStartupRecovery) map[mupGa
 	return keep
 }
 
+// The first failed removal and the retries share one error record, including
+// when the restart sweep or a VRF move handed the entry to recovery.
+func (a *Applier) logMUPRemnantFailure(recovery *mupStartupRecovery, k mupRecoveryKey, err error) {
+	note := recovery.pending[k]
+	note.log(a.logger, "MUP startup cleanup; retaining gate", err,
+		zap.Uint32("instance", k.instance), zap.Stringer("endpoint", k.endpoint), zap.Uint32("teid", k.teid))
+	recovery.pending[k] = note
+}
+
 func (a *Applier) keepMUPRecoveryGates(recovery *mupStartupRecovery, keep map[mupGateKey]netip.Addr, owner bpf.OwnerTag) {
 	for gk, ep := range keep {
 		dp := a.mupT2STDataPlane(ep, ep.String())
@@ -254,33 +258,34 @@ func (a *Applier) keepMUPRecoveryGates(recovery *mupStartupRecovery, keep map[mu
 			KeepGateReferences(headend.Family, uint32, string, uint8, bpf.OwnerTag, int) error
 		}); ok {
 			// Record the dependency even if restoring the physical map entry fails.
-			if _, ok := recovery.gates[gk]; !ok {
-				recovery.gates[gk] = ""
-			}
+			recovery.gates[gk] = true
 			err = shared.KeepGateReferences(af, gk.vrf, gk.prefix, dp.gateMode, owner, 1)
-		} else if _, kept := recovery.gates[gk]; !kept {
+		} else if !recovery.gates[gk] {
 			err = a.acquireMUPGate(gk.vrf, gk.prefix, dp.gateMode, bpf.OwnerBGPMUPGate(a.localASN), dp.createGate)
-			if err == nil {
-				recovery.gates[gk] = ""
-			}
+			recovery.gates[gk] = err == nil
 		}
 		if err != nil {
-			a.logMUPRecoveryGate(recovery, gk, "restore MUP recovery gate", err)
-		} else if _, kept := recovery.gates[gk]; kept {
-			recovery.gates[gk] = "" // restored: its next failure is logged
+			a.logMUPGateFailure(gk, mupGateHoldRecovery, "restore MUP recovery gate", err)
+		} else {
+			a.mupGateSettled(gk, mupGateHoldRecovery)
 		}
 	}
 }
 
 func (a *Applier) releaseUnusedMUPRecoveryGates(recovery *mupStartupRecovery, keep map[mupGateKey]netip.Addr, owner bpf.OwnerTag) {
-	for gk := range recovery.gates {
+	for gk, acquired := range recovery.gates {
 		if _, held := keep[gk]; held {
+			continue
+		}
+		a.mupGateSettled(gk, mupGateHoldRecovery)
+		if !acquired {
+			delete(recovery.gates, gk)
 			continue
 		}
 		af, mode := gateFamily(gk.prefix)
 		if shared, ok := a.headend.(sharedMUPGate); ok {
 			if err := shared.SetGateReferences(af, gk.vrf, gk.prefix, mode, owner, 0); err != nil {
-				a.logMUPRecoveryGate(recovery, gk, "release MUP recovery gate", err)
+				a.logMUPGateFailure(gk, mupGateReleaseRecovery, "release MUP recovery gate", err)
 				continue
 			}
 		} else {
@@ -295,19 +300,8 @@ func (a *Applier) releaseUnusedMUPRecoveryGates(recovery *mupStartupRecovery, ke
 				continue
 			}
 		}
+		a.mupGateSettled(gk, mupGateReleaseRecovery)
 		delete(recovery.gates, gk)
-	}
-}
-
-// logMUPRecoveryGate logs a failed restore or release of a recovery gate once
-// while it keeps failing that way. Without a shared gate writer (the daemon
-// always has one) a gate whose first restore failed is not recorded, so
-// nothing keeps its note and it is logged each time.
-func (a *Applier) logMUPRecoveryGate(recovery *mupStartupRecovery, gk mupGateKey, msg string, err error) {
-	note := recovery.gates[gk]
-	note.log(a.logger, msg, err, zap.Uint32("vrf_id", gk.vrf), zap.String("gate", gk.prefix))
-	if _, ok := recovery.gates[gk]; ok {
-		recovery.gates[gk] = note
 	}
 }
 

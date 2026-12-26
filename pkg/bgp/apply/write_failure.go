@@ -17,6 +17,22 @@ func roomCanCure(err error) bool {
 	return errors.Is(err, unix.E2BIG) || errors.Is(err, unix.ENOSPC)
 }
 
+// roomWaiters indexes writes that can benefit from a removal. A removal
+// checks len without walking the destinations or even all failed writes.
+// The table lock protects the index along with the entries themselves.
+type roomWaiters[K comparable] map[K]struct{}
+
+func (w *roomWaiters[K]) record(key K, err error) {
+	if !roomCanCure(err) {
+		delete(*w, key)
+		return
+	}
+	if *w == nil {
+		*w = make(roomWaiters[K])
+	}
+	(*w)[key] = struct{}{}
+}
+
 // failureNote is how the write of one entry last failed, so that a write that
 // fails the same way pass after pass is logged at Error once, at its first
 // failure, and again when its error changes. The retry's summary of each pass

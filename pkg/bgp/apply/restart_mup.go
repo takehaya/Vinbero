@@ -27,7 +27,10 @@ type retainedMUPState struct {
 	gates    map[mupGateKey]bool
 	inv      retainedInventory
 	unlisted map[mupInventory]struct{}
-	swept    bool
+	// listFailures is how each listing in unlisted last failed, so that one
+	// failing the same way at every pass is logged once.
+	listFailures map[mupInventory]failureNote
+	swept        bool
 }
 
 // mupInventory names one owner listing of the earlier run's MUP entries.
@@ -95,12 +98,18 @@ func (a *Applier) relistRetainedMUPLocked(rm *retainedMUPState) int {
 	failed := 0
 	for i := range rm.unlisted {
 		if err := a.listRetainedMUP(rm, i, keep); err != nil {
-			a.logger.Error("graceful restart: list the MUP entries the earlier run left; listing again on the next tracked pass",
-				zap.Stringer("map", i), zap.Error(err))
+			if rm.listFailures == nil {
+				rm.listFailures = make(map[mupInventory]failureNote)
+			}
+			note := rm.listFailures[i]
+			note.log(a.logger, "graceful restart: list the MUP entries the earlier run left; listing again on the next tracked pass", err,
+				zap.Stringer("map", i))
+			rm.listFailures[i] = note
 			failed++
 			continue
 		}
 		delete(rm.unlisted, i)
+		delete(rm.listFailures, i)
 	}
 	a.holdRetainedMUPGates(rm, keep)
 	return failed
@@ -223,13 +232,12 @@ func (a *Applier) holdRetainedMUPGates(rm *retainedMUPState, keep map[mupGateKey
 			err = shared.KeepGateReferences(af, gk.vrf, gk.prefix, dp.gateMode, owner, 1)
 		} else if !rm.gates[gk] {
 			err = a.acquireMUPGate(gk.vrf, gk.prefix, dp.gateMode, bpf.OwnerBGPMUPGate(a.localASN), dp.createGate)
-			if err == nil {
-				rm.gates[gk] = true
-			}
+			rm.gates[gk] = err == nil
 		}
 		if err != nil {
-			a.logger.Error("graceful restart: hold retained MUP gate",
-				zap.Uint32("vrf_id", gk.vrf), zap.String("gate", gk.prefix), zap.Error(err))
+			a.logMUPGateFailure(gk, mupGateHoldRetained, "graceful restart: hold retained MUP gate", err)
+		} else {
+			a.mupGateSettled(gk, mupGateHoldRetained)
 		}
 	}
 }
@@ -311,13 +319,9 @@ func (a *Applier) sweepRetainedMUPEntriesLocked(rm *retainedMUPState, out *Retai
 			continue
 		}
 		if err != nil {
-			a.logger.Error("graceful restart: sweep MUP T2ST uplink failed; handing off to recovery cleanup",
-				zap.Uint32("instance", rk.instance), zap.Stringer("endpoint", rk.endpoint),
-				zap.Uint32("teid", rk.teid), zap.Error(err))
 			// Hand off to recovery BEFORE releasing retained gates so the gate
 			// never drops to 0 references while the uplink still exists.
-			a.rememberMUPOwnedCleanup(rk)
-			a.mupFailed()
+			a.rememberMUPOwnedCleanup(rk, err)
 			out.Failed++
 			*errs = append(*errs, fmt.Errorf("MUP T2ST %s teid %d: %w", rk.endpoint, rk.teid, err))
 			continue
@@ -328,17 +332,22 @@ func (a *Applier) sweepRetainedMUPEntriesLocked(rm *retainedMUPState, out *Retai
 
 func (a *Applier) releaseRetainedMUPGatesLocked(rm *retainedMUPState, out *RetainedSweep, errs *[]error) {
 	owner := a.mupRetainedGateOwner()
-	for gk := range rm.gates {
+	for gk, acquired := range rm.gates {
+		a.mupGateSettled(gk, mupGateHoldRetained)
+		if !acquired {
+			delete(rm.gates, gk)
+			continue
+		}
 		af, mode := gateFamily(gk.prefix)
 		if shared, ok := a.headend.(sharedMUPGate); ok {
 			if err := shared.SetGateReferences(af, gk.vrf, gk.prefix, mode, owner, 0); err != nil {
-				a.logger.Error("graceful restart: release retained MUP gate",
-					zap.Uint32("vrf_id", gk.vrf), zap.String("gate", gk.prefix), zap.Error(err))
+				a.logMUPGateFailure(gk, mupGateReleaseRetained, "graceful restart: release retained MUP gate", err)
 				a.mupFailed()
 				out.Failed++
 				*errs = append(*errs, fmt.Errorf("MUP gate vrf %d %s: %w", gk.vrf, gk.prefix, err))
 				continue
 			}
+			a.mupGateSettled(gk, mupGateReleaseRetained)
 			delete(rm.gates, gk)
 			continue
 		}

@@ -169,8 +169,11 @@ type Applier struct {
 	mupGateRefs  map[mupGateKey]int
 	mupGateDebt  map[mupGateKey]int
 	mupT1STStale map[mupT1STEntry]failureNote
-	mupRecovery  *mupStartupRecovery
-	mupRetained  *retainedMUPState
+	// mupGateFailures is how each failing write or release of a gate last
+	// failed, so that one failing the same way at every pass is logged once.
+	mupGateFailures map[mupGateFailureKey]failureNote
+	mupRecovery     *mupStartupRecovery
+	mupRetained     *retainedMUPState
 	// evpnSerialMu orders EVPN live delivery (applyEVPN) and ReplayEVPN as a
 	// whole across both L2 (evpnMu) and L3/RT5 (vpnMu) phases without nesting
 	// evpnMu and vpnMu inside each other. Always acquired strictly outside
@@ -539,7 +542,7 @@ func (a *Applier) SetEarlierFDBRemoved(f func()) {
 // flushVPNFreedLocked hands what the holder of vpnMu freed to the capacity
 // retry: the families with refused routes that have room now, and the
 // tracked pass when a group or trigger was removed (vpnGroupTable.freed)
-// while a destination waits for a write that failed. During a replay it
+// while a destination waits for room. During a replay it
 // leaves the record for the tracked pass that follows the replay. Callers
 // hold vpnMu.
 func (a *Applier) flushVPNFreedLocked() {
@@ -554,7 +557,7 @@ func (a *Applier) flushVPNFreedLocked() {
 	if f == nil {
 		return
 	}
-	tracked := t.freed && t.writeWaiting()
+	tracked := t.freed && len(t.waiting) != 0
 	t.freed = false
 	families := slices.Sorted(maps.Keys(t.replay))
 	clear(t.replay)
