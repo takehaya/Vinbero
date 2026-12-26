@@ -207,6 +207,9 @@ End.DT2 が remote の MAC を学習するには、フレームの外側の送�
 EVPN の peer では、RT2 が広告した SRv6 SID から locator の base を求め、逆引きの key として書き込みます。
 SID Structure がないときは /48 の locator とみなします。
 RT3 は flood slot だけを用意し、逆引きの key は書きません。
+End.DT2M は、この PE と BD の Ethernet Segment を共有する PE からは学習しません。そのフレームはその segment 上のホストから来た可能性があり、そのホストはここではローカルだからです。
+End.DT2M は、そのような PE からは MAC を学習しません。
+RT2 を送らない operator の peer の背後にいる single-homed のホストは、End.DT2 を通って届いた unicast のフレームからだけ学習し、それまではそのホスト宛てのフレームは flood されます。
 
 End.DT2 で MAC を学習するには、送信側の PE で `source_locator` と `default_locator` の base を揃えます。
 異なる場合も、vinberod は警告を出したうえで経路を広告できます。
@@ -231,7 +234,7 @@ untagged の回線では End.DT2U の比較が 1 つ増えます。tag を付け
 
 ### 学習の保護
 
-XDP のローカル学習はリモートエントリを上書きしません。End.DT2で「このMACはPE3の先にいる」と学習した内容が、H.Encaps.L2側のローカル学習で壊されることを防ぎます。local の frame はリモートエントリの経過時間も更新しないので、この PE に移ってきたホストの frame が、core から学習したリモートエントリを生かし続けることはありません。xdp モードの BD では学習で置き換えられない MAC の通知で、tc モードの BD では bridge の通知で control plane が MAC を引き継ぎます。そうでなければエントリは ageing で消え (`fdb_aging_seconds` が 0 より大きいとき)、ホストの次の frame で local として学習されます。group bit の立った送信元 MAC (broadcast と multicast) は 1 台のホストを指さないので、local でも core からでも学習せず、group MAC 宛ての frame は FDB を引かずに flood します。tc モードの BD の kernel の bridge が port で学習したと通知した MAC は、End.DT2 が学習したリモートエントリを置き換え、受信した RT2 のエントリにも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。
+XDP のローカル学習はリモートエントリを上書きしません。End.DT2で「このMACはPE3の先にいる」と学習した内容が、H.Encaps.L2側のローカル学習で壊されることを防ぎます。local の frame はリモートエントリの経過時間も更新しないので、この PE に移ってきたホストの frame が、core から学習したリモートエントリを生かし続けることはありません。xdp モードの BD では学習で置き換えられない MAC の通知で、tc モードの BD では bridge の通知で control plane が MAC を引き継ぎます。そうでなければエントリは ageing で消え (`fdb_aging_seconds` が 0 より大きいとき)、ホストの次の frame で local として学習されます。`fdb_aging_seconds: 0` ではリモートエントリは ageing で消えません。control plane が MAC を引き継ぐか、背後の peer と一緒に消すか、別の PE の RT2 が置き換えるまで残り、その間は BD の `max_learned_macs` の枠を 1 つ使います。リモートエントリで埋まった BD は新しい local の MAC を `fdb_map` に取り込まず、xdp モードの BD ではその MAC 宛ての frame が flood され、どちらのモードでもその RT2 は出ません。group bit の立った送信元 MAC (broadcast と multicast) は 1 台のホストを指さないので、local でも core からでも学習せず、group MAC 宛ての frame は FDB を引かずに flood します。tc モードの BD の kernel の bridge が port で学習したと通知した MAC は、End.DT2 が学習したリモートエントリを置き換え、受信した RT2 のエントリにも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。
 
 ### bridge の local エントリーと ageing
 

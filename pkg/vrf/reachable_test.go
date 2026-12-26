@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -291,6 +292,8 @@ func TestManager_SetConfigBridgeMembers(t *testing.T) {
 	}
 	if _, err := m.RemoveBridgeMember("evi-100", "eth1", ops); !errors.Is(err, ErrConfigMember) {
 		t.Errorf("removing a config member = %v, want ErrConfigMember", err)
+	} else if !strings.Contains(err.Error(), "vinbero vrf bridge-member-remove") {
+		t.Errorf("removing a config member = %v, want the command that removes it after the restart", err)
 	}
 	if v, _ := m.Get("evi-100"); !slices.Contains(v.Bridge.Members, "eth1") {
 		t.Error("a refused removal changed the facet")

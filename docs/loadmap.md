@@ -56,7 +56,7 @@
 | Args.Mob.Session     | Supported   | GTP-U mobile session args in SID                            | RFC 9433 Sec.6.1 |
 | End.MAP              |             | Endpoint function with SID argument mapping                 | RFC 9433 Sec.6.2 |
 | End.M.GTP6.D         | Supported   | GTP-U/IPv6 => SRv6 (no SRH, policy bound to the SID; also GTP-U behind SL >= 1) | RFC 9433 Sec.6.3 |
-| End.M.GTP6.D.Di      | Supported   | GTP-U/IPv6 => SRv6 with DI (Drop-In)                        | RFC 9433 Sec.6.4 |
+| End.M.GTP6.D.Di      | Partial     | GTP-U/IPv6 Drop-In: the packet goes to the kernel as it is; the XDP program does not convert it | RFC 9433 Sec.6.4 |
 | End.M.GTP6.E         | Supported   | SRv6 => GTP-U/IPv6 (gNB from SRH[0]; SL 0 / no SRH: from aux) | RFC 9433 Sec.6.5 |
 | End.M.GTP4.E         | Supported   | SRv6 => GTP-U/IPv4                                          | RFC 9433 Sec.6.6 |
 | End.Limit            |             | Rate limiting function                                      | RFC 9433 Sec.6.8 |
@@ -72,12 +72,12 @@
 
 NEXT-C-SID の実装範囲は次のとおりです。設計と運用上の注意は [uSID (NEXT-C-SID)](design/ja/usid.md) を参照してください。
 
-- shift 系は uN (End)、uA (End.X)、uT (End.T、VRF table に bind)、uB6 (End.B6.Encaps(.Red)、`END_B6_ENCAPS_NEXT`) を実装しています。F3216 の trigger prefix は uN / uT が /48、uA / uB6 が /64 です
-- uDT4/uDT6/uDT46/uDX4/uDX6 のような terminal behavior は専用 action を持ちません。既存の End.* を zero-padded /128 に登録すると LPM で uN /48 に勝ち、container の最終 uSID として動きます (`examples/end-udt4/` で実証)
+- shift 系は uN (End)、uA (End.X)、uT (End.T、VRF table に bind)、uB6 (End.B6.Encaps(.Red)、`END_B6_ENCAPS_NEXT`) を実装しています。trigger prefix は uN / uT が block + node、uA / uB6 が function までです (F3216 では /48 と /64、F4816 では /64 と /80、F3232 では /64 と /96)
+- uDT4/uDT6/uDT46/uDX4/uDX6 のような terminal behavior は専用 action を持ちません。既存の End.* を zero-padded /128 に登録すると LPM で uN の prefix に勝ち、container の最終 uSID として動きます (`examples/end-udt4/` で実証)
 - flavor は単一値のみです。SRH ありの container 終端では PSP/USP/USD が classic End への fall-through で適用され、SRH なし (H.Encaps.Red) の終端では USD の outer decap を実装しています (`examples/end-un-usd/`)。End.X 系 (End.X/uA/End.X(REP)) の USD は adjacency へ転送します
-- SID 構造は F3216 (block 32 bit、uSID 16 bit)、F4816 (48/16)、F3232 (32/32) に対応しています
+- SID 構造は F3216 (block 32 bit、uSID 16 bit)、F4816 (block 48 bit、uSID 16 bit)、F3232 (block 32 bit、uSID 32 bit) に対応します。どれを使うかは aux の block 長と C-SID 長で決まります
 - trigger prefix は uSID 専用にしてください。prefix 内のアドレスは uN / uA / uT SID 自身を除いてすべて container とみなされ、upper-layer protocol に関係なく shift されて転送されます
-- 登録は trigger prefix の明示指定に加えて locator_ref にも対応しています。uN/uT は locator prefix、uA と 32 bit REPLACE-CSID は function CSID を mint した /64 になります
+- 登録は trigger prefix の明示指定に加えて locator_ref にも対応しています。uN/uT は locator prefix、uA と 32 bit REPLACE-CSID は function CSID を mint した prefix になります (F3216 なら /64)
 - L3VPN の BGP 統合を実装しています。uSID locator の経路は RFC 9252 SID Structure 32/16/16/0 付きで advertise され、受信側は uSID 形状の経路を H.Encaps.Red で設置します。FRR 10.2.1 の usid-f3216 との interop は `examples/interop-clab/scenarios/usid-l3vpn-2site/` で検証しています。EVPN の uSID service SID は未着手です
 
 End.LBS / End.XLBS は NEXT-C-SID と REPLACE-CSID の両 flavor で実装しています。API では専用 action として登録し、実体は uN / uA / End(REP) / End.X(REP) の slot に target block を local property として持たせる形で動きます (`examples/end-lbs/` 参照)。

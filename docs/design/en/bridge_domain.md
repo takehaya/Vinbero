@@ -207,6 +207,9 @@ End.DT2 can learn a remote MAC only if the frame's outer source matches a revers
 For an EVPN peer, RT2 writes the key using the locator base derived from the advertised SRv6 SID.
 Without a SID Structure, the receiver assumes a /48 locator.
 RT3 supplies a flood slot without writing a reverse key.
+End.DT2M does not learn from a PE that shares an Ethernet Segment of the BD with this PE, because the frame may come from a host on that segment, which is local here.
+End.DT2M learns no MAC from such a PE.
+A single-homed host behind an operator peer that sends no RT2 is learned only from a unicast frame that arrives through End.DT2, and frames to it are flooded until then.
 
 For End.DT2 learning, match the sending PE's `source_locator` base to its `default_locator` base.
 If they differ, vinberod can warn and still advertise the route.
@@ -231,7 +234,7 @@ An untagged circuit costs End.DT2U one more compare; the tag costs one lookup of
 
 ### Protecting what was learned
 
-Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned ("this MAC is behind PE3"). Nor does a local frame refresh a remote entry's age, so the frames of a host that moved here do not keep its remote entry learned from the core alive: the control plane takes the MAC over on the held report of an xdp mode BD or the bridge's notification of a tc mode BD, and otherwise the entry ages out (with `fdb_aging_seconds` above 0) and the host's next frame learns it as local. A source MAC with the group bit (broadcast or multicast) names no single host and is not learned, locally or from the core, and a frame to a group MAC is flooded without an FDB lookup. A MAC that the kernel bridge of a tc-mode BD reports learning on a port does replace a remote entry that End.DT2 learned, and takes the place of the entry of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
+Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned ("this MAC is behind PE3"). Nor does a local frame refresh a remote entry's age, so the frames of a host that moved here do not keep its remote entry learned from the core alive: the control plane takes the MAC over on the held report of an xdp mode BD or the bridge's notification of a tc mode BD, and otherwise the entry ages out (with `fdb_aging_seconds` above 0) and the host's next frame learns it as local. With `fdb_aging_seconds: 0` a remote entry never ages out: it keeps its place until the control plane takes the MAC over or removes it with the peer behind it, or another PE's RT2 replaces it, and it counts against the BD's `max_learned_macs` while it stays. A BD that fills with remote entries then takes no new local MAC into `fdb_map`: an xdp-mode BD floods frames to that MAC, and neither mode advertises its RT2. A source MAC with the group bit (broadcast or multicast) names no single host and is not learned, locally or from the core, and a frame to a group MAC is flooded without an FDB lookup. A MAC that the kernel bridge of a tc-mode BD reports learning on a port does replace a remote entry that End.DT2 learned, and takes the place of the entry of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
 
 ### Local entries of the bridge and ageing
 
