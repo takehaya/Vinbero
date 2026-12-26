@@ -70,7 +70,7 @@ MAC学習により、2回目以降のユニキャストは不要なPEに送ら�
 eth0 の VLAN 100 に入ってきたフレームを BD 100 として扱います。Vinbero が管理し unreachable default で閉じた VRF の port はポートにできず、`HeadendL2Create` はエラーになります (encap と BUM のコピーの外側を、その interface で VRF table から引いて止まってしまうため。[vrf.md](vrf.md#encap-の外側の経路))。
 
 - `bd_id: 100` を指定すると、MAC学習とFDB判定が有効になります。BD の peer の `src_addr` と segment で encap するので、回線の `segments` は省略でき、回線の `src_addr` と `segments` は encap に使われません。
-- `bd_id` を省略すると0となり、全フレームを回線の `segments` で直接encapします。この場合 `segments` は 1 個以上必要で、`segments` の先頭と `src_addr` は他の node から届く IPv6 のユニキャストアドレス (loopback、link-local、multicast、IPv4-mapped を除く) に限ります。`segments` の 2 個目以降は packed の REPLACE-C-SID container (RFC 9800) でもよく、IPv6 であればよいです。
+- `bd_id` を省略すると0となり、全フレームを回線の `segments` で直接encapします。この場合 `segments` は 1 個以上必要で、先頭は SRv6 の node の IPv6 アドレス (loopback、link-local、multicast、IPv4-mapped を除く) に限ります。`src_addr` はそのフレームの外側の送信元です。省略するか `::` を書くと `::` で送るので、この PE のアドレスを書いてください。`segments` の 2 個目以降は packed の REPLACE-C-SID container (RFC 9800) でもよく、IPv6 であればよいです。
 - `bd_id` は 0-65535、`vlan_id` は 0-4095 です。範囲外の値は、切り詰めて別の BD や VLAN にせず拒否します。以前の版が 4095 を超える `vlan_id` で保存した回線は、`hl2 delete` で消せます。
 - `src_addr` は、この PE が peer へ送る frame の outer source です。`remote_src_addr` は、peer からこの PE に届く frame の outer source、つまり peer 側の `src_addr` です。End.DT2 は、outer source が `remote_src_addr` の frame の inner source MAC をこの peer へ学習し、peer の `esi` をその frame に当てます。省略すると `src_addr` を使います。この field が無かったころと同じ動作で、相手の PE がこちらの `src_addr` で送ってこない限り、どの frame にも一致せず、相手側の MAC 宛ての unicast は flood され続けます。BGP の EVPN で同じ bridge domain に経路を受けている PE や、plugin が MAC を持つ peer を置く PE を `remote_src_addr` に指定しないでください。逆引きの entry は PE ごとに 1 つで、先に書いた側が持つため、後から来た側 (この create、その PE の RT2 の peer、または plugin の peer) は書けません。
 - `src_addr`、`segments`、`mode`、`esi` が同じ operator の peer がすでにあれば、新しい flood slot を取らずに成功を返し、その peer の slot に書き直します。その slot の逆引きは、この要求の `remote_src_addr` (省略時は `src_addr`) だけになり、前に指定した source は外れます。owner の記録が無い同じ内容の peer (owner を記録しない版が pin した map に残ったもの) も operator の peer として扱います。client の再試行や、`pin_maps` で残った map に設定 script をもう一度流しても、新しい slot は増えません。ただし、これより前の版が同じ peer をすでに 2 つの slot に入れていた場合、書き直すのは番号の小さい slot だけで、もう 1 つは残ります。BD の operator の peer を `peer delete --bd-id` ですべて消してから作り直してください。
@@ -108,7 +108,7 @@ SRv6パケットをdecapした後、BD 100のFDBで宛先を検索します。
 BD 100にリモートPEを追加します。BUM trafficが発生すると、ここに登録された全PEにコピーが送出されます。
 
 - `bd_id` は 1-65535 です。BD 0 は BD を使わない回線のためのもので、peer を引かないので拒否します。
-- `segments` は 1 個以上の IPv6 アドレスです。BUM のコピーはこの segment で encap します。`segments` の先頭と `src_addr` は、他の node から届く IPv6 のユニキャストアドレスに限ります。`segments` の 2 個目以降は packed の REPLACE-C-SID container (RFC 9800) でもよく、IPv6 であればよいです。
+- `segments` は 1 個以上の IPv6 アドレスです。BUM のコピーはこの segment で encap します。先頭は SRv6 の node の IPv6 アドレスに限り、2 個目以降は packed の REPLACE-C-SID container (RFC 9800) でもよく、IPv6 であればよいです。`src_addr` は、この PE が送るときの外側の送信元です。省略するか `::` を書くと `::` になり、どの peer にも一致しないので書いてください。
 - `mode` は H.Encaps.L2 (省略時)、H.Encaps.L2.Red、または headend_l2 の plugin の slot (16-31) です。slot を指定すると、この peer への unicast は plugin を通ります。slot に plugin が登録されているかは検査しないので、登録するまで、この peer への unicast は捨てられます。BUM のコピーは H.Encaps.L2 で encap します。
 
 `FdbCreate` で静的な entry を作るときの `oif` は、このホストの interface の ifindex でなければなりません。静的な entry は学習で置き換わらないので、存在しない ifindex を書くと、その entry を削除するまで、End.DT2 で受けたその MAC 宛てのフレームはその ifindex への redirect になって捨てられます。ローカルの port から入るユニキャストフレームも、xdp mode で devmap を持つ BD では同じく捨てられます。tc mode の BD と devmap を持たない BD では bridge に渡し、その先は bridge の転送に従います。BD 0 の静的な entry は、`bd_id` 0 の End.DT2 が引くので作れます。静的な entry の interface が削除されると、vinberod はその entry を消し (link watcher が削除の通知で、または次の sweep で。sweep は watch の購読中に 1 分ごとに動きます)、BD、MAC、ifindex を付けて `Removed a static FDB entry of a deleted interface` を log に出します。学習がその MAC を存在する port で取れるようにするためです。対象は `FdbCreate` が書いた entry です。XDP plugin が `fdb_map` に書いたものなど持ち主の記録の無いローカルの静的な entry も、watcher が FDB を走査するときに消します。走査するのは起動後に 1 回と、その後はその走査で見つけた entry か、それ以降に `FdbCreate` が書いた entry の interface が削除されたときだけです。EVPN と control-plane plugin の entry はそれぞれの持ち主が消します。同じ名前で作り直した interface は別の ifindex を持つので、entry を作り直してください。別の network namespace に移した interface (`ip link set X netns N`) もここでは削除として扱います。watcher がその interface が無いと判断した時点で entry を消し、interface を戻しても (たいてい同じ ifindex を持ちます) entry は戻りません。
@@ -175,6 +175,8 @@ SRv6パケット → End.DT2 decap → inner frame:
 ```
 
 次にこのMACへのユニキャストが来たら、BUM floodせずに直接PE3へSRv6 encapします。
+
+End.DT2 が遠くの MAC を学習するのは、フレームの外側の送信元が、その BD の peer の逆引きの key と一致したときだけです。key は peer の `remote_src_addr`、省略時は `src_addr` です (上の ③)。EVPN の peer は、広告する PE のアドレスが key になります。`peer create` で作った operator の peer は、要求の `remote_src_addr` に相手の送信元を書かない限り自分の `src_addr` が key なので、相手が自分のアドレスで送ってくる場合は `remote_src_addr` を書いてください。書かないと何も学習せず、相手側の MAC 宛てのユニキャストは全 peer への flood のままです。
 
 ### 学習の保護
 
