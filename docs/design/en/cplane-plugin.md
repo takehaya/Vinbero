@@ -24,6 +24,10 @@ working as a network with nothing but plugins.
    the address to the plugin in an event. The plugin chooses the name; the host
    chooses the value. A plugin that comes back with its memory lost and declares
    the same name gets the same address back.
+   The host counts an address as told once the plugin has been handed the event. An event the full
+   queue refused, or one dropped from the hold of a replay, is sent again before the next batch or on
+   the worker's retry timer without a new declaration, so a plugin that declares its SIDs once still
+   learns their addresses; it may then get the same event twice.
    This stability holds only while the same name is declared again from the same locator.
    It survives recreating the instance and a same-name upgrade; a declaration with a
    different locator is assigned a new address. It survives a daemon restart only when
@@ -184,7 +188,8 @@ Delivery runs in a worker goroutine per plugin. The demux handler runs in the BG
 watch goroutine, whose contract is that it must not block. A single plugin using its
 whole call budget would stall every consumer, the built-in applier included, so the
 handler enqueues and returns. Whatever overflows the queue is dropped and counted.
-`Manager.DroppedEvents` shows the count.
+`Manager.DroppedEvents` shows the count. A LOCAL_SID notice the queue refuses is not
+counted: the host sends it again before the next batch.
 
 A drop leaves a hole in the plugin's view. For a consumer that declares a desired set
 this is worse than delay: its next declaration prunes what it cannot see. So a drop is
@@ -195,6 +200,11 @@ by definition slow, so starting a replay per drop would also pile them up. A req
 arrives during a run sets the debt again and is served after the run completes.
 Snapshot delivery blocks instead of dropping. Replay is not the BGP watch goroutine, so
 it may block, and dropping part of it would defeat its purpose.
+It runs on a goroutine of its own, the replay at registration too. A replay to a slow plugin
+waits for room in its queue for as long as the rib takes, and the registration lock that
+unregister, forget, another registration and the daemon's stop take is not held meanwhile, so
+none of them waits for it. Register returns without waiting for the rib to be queued;
+`Manager.WaitIdle` and `Manager.WaitRestored` still wait for that replay.
 Snapshots go through the same queue as live events. Live events that arrive during a
 replay are held by the worker and flushed after the snapshot and end of replay have been
 enqueued. While the rib is being scanned, an update for the same NLRI cannot cut into the
@@ -208,6 +218,17 @@ view converges there. Events that do not fit in the queue when the hold is relea
 also dropped and go back to snapshot debt, so while overload persists, this convergence is
 postponed to the next replay. Nothing overtakes, but the view of a plugin that overflows
 constantly stays behind.
+The hold keeps one event per path, the newest: an event of a path whose held event shows the path to
+the plugin (an advertisement that, under an input policy, matches a context) replaces it, and takes
+the place of the newer one, so the plugin is handed each path's newest state in the order the newest
+events arrived and never an intermediate state the newest replaced. A held withdrawal, or a route the
+policy matches to no context, keeps its place and the newer event takes one of its own: moving the
+newest event behind other paths' events would show the path in between and could take the plugin
+past `max_paths` where the arrival order did not. A path whose attributes change many times during a
+long replay therefore holds one place of the hold's 256, and only more changing paths than that
+overflow it; a path that is withdrawn and advertised again holds one more place per withdrawal. A replay the hold overflowed is not published, and the
+next one waits 100 ms, doubling up to 5 s while replays keep ending that way, rather than starting
+at once under the same churn.
 
 A replay begins with a start of replay event. A replay can state what exists but not what
 has gone away. A route withdrawn while the plugin was not listening does not appear in the
@@ -674,15 +695,22 @@ handled the same way.
   NLRI, nexthop, community, large community, extended community, local preference, MED, AS
   path, and MUP and EVPN information), the groups that name that path are affected.
   Affected groups forward with their last state for up to T_stale from the time the event
-  was dropped, and then the host deletes them.
-- `REMOVE`: as with `KEEP`, only the paths the dropped event touched are examined, and when
-  the content differs, the host deletes the affected groups at once.
+  was dropped, and then the host deletes them. Until a replay is published, a declaration
+  changes no group, so the content is compared with what was passed before the replay
+  started. If the replay is published without passing the path, the path counts as lost from
+  the time the event was dropped. If the content is the same, the groups applied after it was
+  passed are not affected. A group last applied before that may still say the older content,
+  so it counts as affected.
+- `REMOVE`: as with `KEEP`, only the paths the dropped event touched are examined, and the
+  host deletes the affected groups at once.
 - `STRICT`: losing even one input deletes all groups and all outputs that name no sources at
   once. A registration that sets `stale_seconds` to a value greater than 0 is refused.
 
-Under `KEEP` and `REMOVE`, an event equal to what was passed, or an event overtaken by a newer
-one, changes nothing (except when, right after a registration update, the previous instance
-passes an event late). An affected path is not valid until the plugin is passed either the
+Under `KEEP` and `REMOVE`, an event overtaken by a newer one changes nothing. An event equal to
+what was passed affects only the groups described above that were last applied before it was
+passed (except when, right after a registration update, the previous instance passes an event
+late). Equality leaves out the path's `best` flag, which only a copy from a replay carries. A
+lost path is not valid until the plugin is passed either the
 latest live event received for that path or a copy from a replay that started after the event
 was dropped, and declarations that name it are not applied. A copy from a replay that started
 earlier can be older than the dropped event.
@@ -1055,7 +1083,9 @@ built-in service SID's space cannot be stopped. Slot and locator exclusivity are
 enforced at registration. A plugin whose prune or restore failed leaves the running registry
 but keeps its state and claims in the maps, so its slots and locators stay reserved until it
 is forgotten. Otherwise a plugin under another name could take the same grants and collide
-with the leftover state. Prefix scopes are not exclusive. Operators sometimes overlap them on
+with the leftover state. The headend slots its leftover entries point at are reserved with them,
+read from the maps when it is recorded: a narrowing whose prune failed records the narrowed
+scope, and an entry it could not remove still sends packets to a slot it gave up. Prefix scopes are not exclusive. Operators sometimes overlap them on
 purpose, and actual conflicts are arbitrated by per-entry owners and leases.
 
 Locator exclusivity is checked by name. If locators with nested prefixes under different
@@ -1595,10 +1625,17 @@ So taking and releasing claims is matched against the flow of routes.
   stranded with nothing to implement them.
 - On unregister, the claim is released only after the flush of the owner's state succeeds
   (see the lifecycle section). Release is not symmetric with taking. When taking, the rib is
-  walked back and routes are withdrawn from the built-in applier; when releasing, the rib is
-  not fed back to the built-in applier. Routes re-evaluated after the release, through an
-  advertise or an update or withdraw of another path for the same forwarding prefix, are
-  delivered to the built-in applier and treated as ordinary service SIDs.
+  walked back and routes are withdrawn from the built-in applier; when releasing, the paths
+  that carry the released codepoint are not fed back to the built-in applier. Routes
+  re-evaluated after the release, through an advertise or an update or withdraw of another path
+  for the same forwarding prefix, are delivered to the built-in applier and treated as ordinary
+  service SIDs. The other paths of a prefix, which a claimed path kept out of a VRF, are handed to
+  the built-in applier at the release itself, without waiting for a path to change. This holds
+  for unregister, for forget, and for an upgrade that drops a behavior (once the registration
+  has taken over). The claim goes before that hand-over: an upgrade drops it when it
+  subscribes, unregister just before. A path carrying the released codepoint that changes in
+  between is delivered then, like any path re-evaluated after the release, and the release
+  leaves it delivered.
   Because the flush comes first, the owner collision the claim was preventing (the plugin's
   writes and the built-in install fighting over the same prefix, while an entry with the
   wrong meaning keeps carrying traffic) does not happen. But all the flush guarantees is that
@@ -1748,11 +1785,21 @@ proportional to the declaration's size. What can be skipped is the syscalls to B
 owner lookup, rewrite).
 
 A full apply takes time proportional to the map size. Reconciles are serialized across plugins
-by applyMu, and a guest's call budget also counts time spent waiting on the host, so with a large
-map and many plugins, a plugin can exhaust its own budget while waiting for a neighbor's
-reconcile and lose its instance. Exceeding the budget converges by recreating the instance, so
-forwarding is preserved, but the isolation is incomplete. When running many plugins in an
-environment with large maps, raise the call budget to a value matching the map's scale.
+by applyMu. The time a plugin's commit waits for applyMu, while another plugin's reconcile or
+the host's own repair holds it, is not counted in the plugin's call budget, so a slow neighbor
+does not cost it its instance. What bounds that wait is the reconcile holding the lock: the
+host's work on one declaration, bounded by the entry limits of a transaction and the size of the
+maps it scans, not the waiting plugin's `call_timeout_ms`. A call can therefore last longer in
+wall time than `call_timeout_ms`. The budget still counts the guest's own code and the host's
+work on the plugin's own declaration, including its own full apply, so with large maps raise the
+call budget to a value matching the map's scale. Without the pause, a plugin whose budget a
+host wait used up lost its instance, and an instance lost this way does not preserve forwarding
+under an input policy: as after a trap (above), the outputs that name no sources, under `STRICT`
+all outputs, are deleted until the restart's replay publishes. The budget counts only the wait
+for applyMu: a reconcile that waits on another lock inside it, such as the headend writer the
+built-in appliers share, still counts that wait. A commit whose budget had ended by the time
+applyMu was free (its time ran out just as the wait began) applies nothing itself and is not held
+for retry: the call is a timeout, and the instance is recreated.
 
 A binding's `MaxPrefixes` counts plugin advertisements and auto-advertise advertisements
 separately. The exporter's route count lives in `pkg/bgp/export` and is not visible from here,
@@ -1950,7 +1997,11 @@ Refresh, for example from another plugin's `unregister`.
   replay, by a successful delivery or a successful tick. Deliveries in the middle of a replay (such as
   the start marker) do not count, so a plugin that fails every time on a replayed route also stops at
   the limit.
+  Failures of the periodic callback are also counted on their own, reset only by a successful tick of an instance that has had its replay, so
+  a plugin whose every tick fails stops at the limit even though it handles the events in between;
+  stats show the larger of the two counts as `restarts`.
   A plugin without an input policy keeps its state after it stops.
+  The events still queued when it stops are not handed to the stopped instance, and a WASM instance refuses every call after one that trapped or ran out of time: the failed call left its memory undefined, so a stopped plugin declares nothing more.
   Advertisements and headend after a stop are fail-static and do not reflect later network changes.
   For a short failure this is safer than removal, but left for long it keeps advertising stale
   routes. The daemon cannot make this decision, so it is handed back to the operator. A stopped plugin
@@ -1975,9 +2026,10 @@ Refresh, for example from another plugin's `unregister`.
   The new instance can write or delete the owner's state only after the old instance has stopped and the state takeover (or the removal of what is out of permission) has finished.
   If the new instance stops before the takeover, the host immediately stops accepting its declarations, with or without an input policy.
   While the old instance can still write, nothing is deleted.
-  After the old instance has stopped, there is no takeover. For a plugin with an input policy, all of the owner's state is deleted, and failures are retried as above.
-  For a plugin without an input policy, the old instance's last outputs remain, not updated, until the plugin is replaced or unregistered.
+  After the old instance has stopped, there is no takeover. For a plugin with an input policy, all of the owner's state is deleted, and failures are retried as above. If that removal fails, the plugin keeps the behaviors the old instance claimed and is recorded as unrestored, so the slots its entries point at stay reserved; both last until it is registered again or unregistered, even when a retry succeeds meanwhile.
+  For a plugin without an input policy, the old instance's last outputs remain, not updated, until the plugin is replaced or unregistered, except what the new capabilities or scope no longer cover: that is removed as the takeover would have removed it, so a registration that narrows the grants is in force although its plugin stopped. The plugin is then kept as a stopped plugin that holds the owner, as one that stops after the takeover is: it keeps what the old instance declared to advertise, less what the new grants no longer allow, and follows binding edits. It also keeps the behaviors the old instance claimed, which the outputs left installed may carry, so the paths with a behavior the new registration drops stay away from the built-in appliers until the plugin is registered again or unregistered. The persisted registration names only its own behaviors, so after a restart they are claimed as it says.
   The plugin shows as dead in stats, and the host logs this once as an error.
+  In both cases the registration returns an error saying that the plugin stopped before it took over. The new registration is persisted all the same, so a restart restores the new grants. A restore that ends so registers the plugin as stopped; it is also listed as unrestored when the removal of its state failed, and then, as above, until it is registered again or unregistered. If removing what the new grants no longer cover fails, the registration fails as a failed prune does (see [Removing capabilities and narrowing scope](#removing-capabilities-and-narrowing-scope)).
   If the new instance stops in the middle of the takeover, the takeover is finished first, and then it is stopped as a plugin that holds the owner.
   The takeover does not wait on plugin events, only on its own map and route operations, so there is no timeout.
   If the takeover fails, the new instance is closed, the registration fails, and the plugin remains as unrestored.
@@ -2038,7 +2090,14 @@ Refresh, for example from another plugin's `unregister`.
 
 wazero has no fuel metering. The only way to stop a running guest is to cancel its context, and that
 closes the module. So exceeding the budget loses the whole instance, not only the call. That is why the
-budget is per call.
+budget is per call. The budget counts the time the call runs, the guest's code and the host functions it
+calls, except the time a commit waits for applyMu, which other plugins' reconciles hold (see Known
+limitations): the host stops the budget for that wait and starts it again with what remained.
+wazero closes the module on a goroutine of its own when the budget ends, so the guest can still call a
+host function, or return, just then. The host refuses `apply_begin`, `apply_put` and `apply_commit` from a
+call whose budget has ended, and discards the transaction such a commit names, so nothing a guest declares
+after its budget reaches the data plane, and it reports such a call as one that exceeded its budget even
+when the guest returned normally.
 
 wazero notices the cancel when the host's call into the guest starts and when it returns, and in
 between, inside compiled guest code, only at the head of a loop. Compiled guest code cannot be

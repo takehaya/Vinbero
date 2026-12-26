@@ -56,7 +56,11 @@ func defaultResolveIface(name string) (int, error) {
 //
 // pending are the prefixes whose last kernel write failed: one still to be
 // removed, when the prefix has no path, and otherwise one still to be
-// installed. So a prefix with a path is installed, pending or both. The
+// installed. It also has those installed over a less preferred next hop
+// after a write over a preferred one failed for a reason a retry can cure
+// (installUnicastLocked), with the errors of the preferred next hops; the
+// value is nil for the others. So a prefix with a path is installed,
+// pending or both. The
 // unicast pass (ReconcileUnicast) writes them again, from paths as they are
 // then. awaiting are the pending prefixes whose last install was refused only
 // for next hops that the resolver may resolve once the copy of their family
@@ -80,7 +84,7 @@ type unicastHeld struct {
 	mu        sync.Mutex
 	paths     map[netip.Prefix]map[bgp.PathSource]unicastPath
 	installed map[netip.Prefix]unicastRoute
-	pending   map[netip.Prefix]struct{}
+	pending   map[netip.Prefix]error
 	awaiting  map[netip.Prefix]struct{}
 	unwarned  map[netip.Prefix]struct{}
 	byHop     hopIndex
@@ -141,7 +145,7 @@ func newUnicastHeld() *unicastHeld {
 	return &unicastHeld{
 		paths:     make(map[netip.Prefix]map[bgp.PathSource]unicastPath),
 		installed: make(map[netip.Prefix]unicastRoute),
-		pending:   make(map[netip.Prefix]struct{}),
+		pending:   make(map[netip.Prefix]error),
 		awaiting:  make(map[netip.Prefix]struct{}),
 		unwarned:  make(map[netip.Prefix]struct{}),
 		byHop:     newHopIndex(),
@@ -328,15 +332,19 @@ func (a *Applier) writeUnicastLocked(p netip.Prefix) error {
 // unicastPendingLocked makes p pending for the unicast pass, and asks for the
 // pass unless p was pending for it already: the pass is arranged then. An
 // awaiting prefix was not. Callers hold a.unicast.mu.
-func (a *Applier) unicastPendingLocked(p netip.Prefix) {
+func (a *Applier) unicastPendingLocked(p netip.Prefix) { a.unicastPendingForLocked(p, nil) }
+
+// unicastPendingForLocked is unicastPendingLocked for a prefix installed over a
+// less preferred next hop, with cause the errors of the preferred ones (see
+// pending). Callers hold a.unicast.mu.
+func (a *Applier) unicastPendingForLocked(p netip.Prefix, cause error) {
 	_, pending := a.unicast.pending[p]
 	_, awaiting := a.unicast.awaiting[p]
 	delete(a.unicast.awaiting, p)
-	if pending && !awaiting {
-		return
+	a.unicast.pending[p] = cause
+	if !pending || awaiting {
+		a.unicastRetry.ask()
 	}
-	a.unicast.pending[p] = struct{}{}
-	a.unicastRetry.ask()
 }
 
 // errAwaitingCopy marks an install refused only for next hops that may
@@ -389,7 +397,7 @@ func (a *Applier) unicastRefusedLocked(p netip.Prefix, refused []error) error {
 	u := a.unicast
 	err := errors.Join(refused...)
 	if allAwaiting(refused) {
-		u.pending[p] = struct{}{}
+		u.pending[p] = nil
 		u.awaiting[p] = struct{}{}
 		return fmt.Errorf("%w: %w", errAwaitingCopy, err)
 	}
@@ -422,16 +430,21 @@ func (a *Applier) removeUnicastLocked(p netip.Prefix) error {
 }
 
 // installUnicastLocked installs p's route over the most preferred next hop the
-// kernel takes, which ends what was pending for p. When it takes none, p is
-// pending until a write succeeds, also when the route written before has the
-// same next hop: a failed write does not tell what the kernel holds. A route
-// written before stays meanwhile, since removing it could leave an announced
-// prefix without one for longer than the failure lasts. A refusal only for
-// next hops not resolved yet, as the copy of the main table is not filled,
-// is no failure to log (unicastRefusedLocked). Callers hold a.unicast.mu.
+// kernel takes. When it takes none, p is pending until a write succeeds, also
+// when the route written before has the same next hop: a failed write does not
+// tell what the kernel holds. A route written before stays meanwhile, since
+// removing it could leave an announced prefix without one for longer than the
+// failure lasts. When it takes one, that ends what was pending for p, unless
+// the write over a next hop p prefers failed in a way the same write can get
+// past (writeRetryable: a full socket buffer, a timeout): p then stays pending
+// over the route written, so the unicast pass tries that next hop again, which
+// no change of the kernel's routes would. A refusal only for next hops not
+// resolved yet, as the copy of the main table is not filled, is no failure to
+// log (unicastRefusedLocked). Callers hold a.unicast.mu.
 func (a *Applier) installUnicastLocked(p netip.Prefix) error {
 	var refused []error
 	var tried []fib.NextHop
+	retry := false
 	defer func() { a.unicast.setGateways(p, tried) }()
 	for _, nh := range a.unicast.nextHops(p) {
 		waits := a.unicast.waits(nh)
@@ -443,30 +456,47 @@ func (a *Applier) installUnicastLocked(p netip.Prefix) error {
 		tried = append(tried, via...)
 		if err := a.fib.Add(r); err != nil {
 			refused = append(refused, refusal(nh, err, waits))
+			retry = retry || writeRetryable(err)
 			continue
 		}
-		a.unicastInstalledLocked(p, unicastRoute{hop: nh, via: via}, refused)
+		a.unicastInstalledLocked(p, unicastRoute{hop: nh, via: via}, refused, retry)
 		return nil
 	}
 	return a.unicastRefusedLocked(p, refused)
 }
 
 // unicastInstalledLocked records that the kernel took p's route r, after it
-// refused the next hops p prefers with the errors refused. A refusal only
+// refused the next hops p prefers with the errors refused, and leaves p
+// pending with them when retry is set (installUnicastLocked). A refusal only
 // for next hops not resolved yet, as the copy of the main table is not
-// filled, is no warning yet: p is unwarned. Callers hold a.unicast.mu.
-func (a *Applier) unicastInstalledLocked(p netip.Prefix, r unicastRoute, refused []error) {
-	delete(a.unicast.unwarned, p)
+// filled, is no warning yet: p is unwarned. A retry is never so, as a
+// retryable error is no such refusal, and it is warned about at once. A write
+// of a prefix waiting so that ends as the one before it did, over the same
+// route with the same errors, is not logged again: the unicast pass counts it
+// with the prefixes still pending. Callers hold a.unicast.mu.
+func (a *Applier) unicastInstalledLocked(p netip.Prefix, r unicastRoute, refused []error, retry bool) {
+	u := a.unicast
+	cause := errors.Join(refused...)
+	old, had := u.installed[p]
+	prev := u.pending[p]
+	repeated := had && prev != nil && cause != nil && old.hop == r.hop && slices.Equal(old.via, r.via) &&
+		prev.Error() == cause.Error()
+	delete(u.unwarned, p)
 	switch {
 	case allAwaiting(refused):
-		a.unicast.unwarned[p] = struct{}{}
+		u.unwarned[p] = struct{}{}
 		a.logger.Debug("unicast route installed over a less preferred path", unicastRefusedFields(p, r.hop, refused)...)
-	case len(refused) > 0:
-		a.logger.Warn("unicast route installed over a less preferred path", unicastRefusedFields(p, r.hop, refused)...)
+	case cause != nil && !repeated:
+		a.logger.Warn("unicast route installed over a less preferred path",
+			append(unicastRefusedFields(p, r.hop, refused), zap.Bool("retry", retry))...)
 	}
-	delete(a.unicast.pending, p)
-	delete(a.unicast.awaiting, p)
-	a.unicast.setInstalled(p, r)
+	u.setInstalled(p, r)
+	if retry {
+		a.unicastPendingForLocked(p, cause)
+		return
+	}
+	delete(u.pending, p)
+	delete(u.awaiting, p)
 }
 
 // unwarnedRefusedLocked logs the warning an unwarned prefix p did not get
@@ -498,8 +528,9 @@ func unicastRefusedFields(p netip.Prefix, nh netip.Addr, refused []error) []zap.
 // gets it: one in a directly connected network, and one the kernel is to
 // refuse, which leaves p pending. An interface zone (e.g. "fe80::1%veth0") is
 // resolved to its ifindex and stripped before the route is handed to
-// fib.Injector. If a zoned interface does not exist yet, an error is returned
-// so the caller marks the prefix pending retry.
+// fib.Injector. If a zoned interface does not exist yet, an error is returned,
+// and the caller tries the next path or, without one, marks the prefix
+// pending retry.
 func (a *Applier) buildUnicastRoute(p netip.Prefix, nextHop netip.Addr) (fib.Route, []fib.NextHop, error) {
 	r := fib.Route{Prefix: p}
 	if !nextHop.IsValid() {
@@ -589,6 +620,9 @@ func (a *Applier) retryPendingPrefix(p netip.Prefix) error {
 	}
 	if err := a.writeUnicastLocked(p); err != nil {
 		return err
+	}
+	if cause := u.pending[p]; cause != nil {
+		return fmt.Errorf("installed over the less preferred next hop %s: %w", u.installed[p].hop, cause)
 	}
 	done := "pending unicast route removed"
 	if len(u.paths[p]) > 0 {

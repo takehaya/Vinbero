@@ -1,0 +1,86 @@
+package gobgp_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/encoding/prototext"
+	"google.golang.org/protobuf/proto"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
+	"github.com/takehaya/vinbero/pkg/cplane"
+)
+
+// A route read from the RIB, as a plugin's replay reads it, is the route the
+// live stream delivered, but for the best flag, which only the RIB knows. The
+// host relies on it: a live event dropped from a plugin's queue is no loss
+// when it equals what a replay handed the plugin.
+func TestListedRouteEqualsTheLiveOne(t *testing.T) {
+	ctx := context.Background()
+	senderPort, receiverPort := gobgp.FreePort(t), gobgp.FreePort(t)
+	start := func(cfg bgp.GlobalConfig, peer bgp.PeerConfig) *gobgp.Session {
+		t.Helper()
+		s := gobgp.NewSession(zap.NewNop())
+		if err := s.Start(ctx, cfg); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Stop(ctx) })
+		peer.Neighbor, peer.HoldTimeSec, peer.KeepaliveSec = "127.0.0.1", 90, 30
+		peer.Families = []bgp.Family{bgp.FamilyVPNv4}
+		if err := s.AddPeer(ctx, peer); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	receiver := start(bgp.GlobalConfig{LocalASN: 65002, RouterID: "10.0.0.2", ListenPort: receiverPort},
+		bgp.PeerConfig{PeerASN: 65001, RemotePort: uint16(senderPort)})
+	live := make(chan bgp.RouteEvent, 16)
+	cancel, err := receiver.Subscribe(bgp.FamilyVPNv4, func(ev bgp.RouteEvent) { live <- ev })
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cancel)
+	sender := start(bgp.GlobalConfig{LocalASN: 65001, RouterID: "10.0.0.1", ListenPort: senderPort},
+		bgp.PeerConfig{PeerASN: 65002, RemotePort: uint16(receiverPort)})
+
+	// The second round replaces the path of the first.
+	for _, sid := range []string{"fd00:1:1:d4::", "fd00:1:2:d4::"} {
+		if err := sender.Advertise(ctx, bgp.VPNRoute{
+			Family: bgp.FamilyVPNv4, Prefix: "10.1.0.0/24", RD: "65000:1", RTs: []string{"65000:1"},
+			SRv6SID: sid, NextHop: "2001:db8::1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var got *v1.PluginRoute
+		for got == nil {
+			select {
+			case ev := <-live:
+				if ev.VPN != nil && ev.VPN.SRv6SID == sid {
+					got = cplane.EncodeRouteEvent(ev)
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("the route did not arrive")
+			}
+		}
+		if got.BgpPath.Metadata.Best != nil {
+			t.Fatal("the live route carries a best flag")
+		}
+		var listed []*v1.PluginRoute
+		if err := receiver.ListRoutes(bgp.FamilyVPNv4, func(ev bgp.RouteEvent) {
+			listed = append(listed, cplane.EncodeRouteEvent(ev))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(listed) != 1 || listed[0].BgpPath.Metadata.Best == nil {
+			t.Fatalf("listed: %v", listed)
+		}
+		listed[0].BgpPath.Metadata.Best = nil
+		if !proto.Equal(got, listed[0]) {
+			t.Fatalf("live\n%s\nlisted\n%s", prototext.Format(got), prototext.Format(listed[0]))
+		}
+	}
+}
