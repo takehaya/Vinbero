@@ -2136,7 +2136,7 @@ func TestDeclaredSIDSurvivesAFailedWithdrawalAfterAReplacement(t *testing.T) {
 			advertisements.adv = &fakeAdvertiser{failWithdraw: "10.7.0.0/24"}
 			applySIDs(t, ops, 1, kept, gone)
 			applyRoutes(t, ops, 2, vpnRoute("10.7.0.0/24", byName(f.apply([]LocalSID{kept, gone}), "gone").SID.String()))
-			f.set.MarkAwaitingRedeclare(ownerA)
+			f.set.MarkAwaitingRedeclare(ownerA, time.Now())
 			if tc.behind {
 				f.set.mu.Lock()
 				f.set.behind = true
@@ -2147,7 +2147,7 @@ func TestDeclaredSIDSurvivesAFailedWithdrawalAfterAReplacement(t *testing.T) {
 				t.Fatal("the declaration was applied")
 			}
 			f.store.sids.write = writeFileAtomic
-			if _, err := f.set.ReleaseUnadoptedIf(ownerA, nil); err != nil {
+			if _, err := f.set.ReleaseUnadoptedIf(ownerA, AllocatedSID.unadopted, nil); err != nil {
 				t.Fatal(err)
 			}
 			if _, held := f.set.live[ownerA]["self"]; held != tc.held {
@@ -2175,13 +2175,13 @@ func TestDeclaredSIDSurvivesAFailingOneAfterAReplacement(t *testing.T) {
 					t.Fatal(err)
 				}
 				before, address := byName(installed, "m"), byName(installed, "changed").SID
-				set.MarkAwaitingRedeclare(ownerA)
+				set.MarkAwaitingRedeclare(ownerA, time.Now())
 				changed.Slot = 36
 				declared := []LocalSID{{Name: failing, Locator: "nowhere", Slot: 34}, kept, changed}
 				if _, _, err := set.Apply(ownerA, declared, unlimited); err == nil {
 					t.Fatal("a declaration naming an unregistered locator was accepted")
 				}
-				if _, err := set.ReleaseUnadoptedIf(ownerA, nil); err != nil {
+				if _, err := set.ReleaseUnadoptedIf(ownerA, AllocatedSID.unadopted, nil); err != nil {
 					t.Fatal(err)
 				}
 				if live := set.live[ownerA]["m"]; live.SID != before.SID || !live.matches(kept) {

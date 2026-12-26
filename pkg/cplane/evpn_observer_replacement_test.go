@@ -10,7 +10,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
 
-func TestEVPNObserverReplacementClearsInheritedOutput(t *testing.T) {
+func TestEVPNObserverReplacementEndsKeptOutputAtTheBound(t *testing.T) {
 	for _, backend := range []string{BackendNative, BackendWASM} {
 		for _, observe := range []string{`,"observe_only":true`, ""} {
 			mode := "explicit"

@@ -444,13 +444,15 @@ func TestDiedHandingOverDiesAsTheHolder(t *testing.T) {
 	}
 }
 
-// flushingWith re-registers p with a changed configuration, so the
+// flushingWith re-registers p with a cleanup still pending, so the
 // handover flushes the owner, and runs during(succ) at the flush's first
 // delete, inside the handover.
 func flushingWith(t *testing.T, m *Manager, ops *fakeHeadendOps, p *plugin, during func(succ *plugin)) (succ *plugin, err error) {
 	t.Helper()
 	reg := p.reg
-	reg.Config = append(slices.Clone(reg.Config), ' ')
+	p.ops.mu.Lock()
+	p.ops.inputCleanupPending = true
+	p.ops.mu.Unlock()
 	var once sync.Once
 	ops.mu.Lock()
 	ops.beforeDelete = func(string) {
@@ -474,8 +476,8 @@ func flushingWith(t *testing.T, m *Manager, ops *fakeHeadendOps, p *plugin, duri
 	return succ, err
 }
 
-// A death while the handover runs, here while it flushes the owner for a
-// changed configuration, is applied when the handover ends. A handover that
+// A death while the handover runs, here while it flushes the owner, is
+// applied when the handover ends. A handover that
 // completes leaves the generation dead as the holder: fenced, its removal
 // run. One that fails ends as a failed prune: torn down, out of the
 // registry, nothing left unfenced.

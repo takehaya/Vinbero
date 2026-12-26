@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"math"
 	"net/netip"
 	"reflect"
@@ -279,11 +280,15 @@ func TestL4OpaqueFamilyGuardRDStampingAndAntiSpoofing(t *testing.T) {
 type fakeOpaqueAdvertiser struct {
 	*fakeAdvertiser
 	opaqueAdv []bgp.OpaqueRoute
+	failKey   string // hex route key whose advertise fails
 }
 
 func (f *fakeOpaqueAdvertiser) AdvertiseOpaque(_ context.Context, r bgp.OpaqueRoute) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if hex.EncodeToString(r.RouteKey) == f.failKey {
+		return errors.New("simulated advertise failure")
+	}
 	f.opaqueAdv = append(f.opaqueAdv, r)
 	return nil
 }

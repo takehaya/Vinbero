@@ -708,19 +708,27 @@ func (l *LocalSIDSet) SweepLeftovers(owner bpf.OwnerTag) error {
 	return l.sweepLeftovers(owner)
 }
 
-// MarkAwaitingRedeclare flags every current persistent SID and held drain of
-// owner so expireRestored bounds their lifetime if a replacement instance never
-// redeclares them.
-func (l *LocalSIDSet) MarkAwaitingRedeclare(owner bpf.OwnerTag) {
+// MarkAwaitingRedeclare makes every current SID and held drain of owner wait
+// to be declared again, so that a new instance that never does it does not
+// keep them: since is when the registration that replaced the instance that
+// declared them kept them, or zero for what an earlier run left. One that
+// waits already keeps the start it has.
+func (l *LocalSIDSet) MarkAwaitingRedeclare(owner bpf.OwnerTag, since time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	for name, got := range l.live[owner] {
+	wait := func(got *AllocatedSID) {
+		if !got.unadopted() {
+			got.keptSince = since
+		}
 		got.awaitingRedeclare = true
+	}
+	for name, got := range l.live[owner] {
+		wait(&got)
 		l.live[owner][name] = got
 	}
 	for i := range l.draining[owner] {
-		if l.draining[owner][i].drain.phase == drainHeld {
-			l.draining[owner][i].awaitingRedeclare = true
+		if got := &l.draining[owner][i]; got.drain.phase == drainHeld {
+			wait(got)
 		}
 	}
 }
@@ -729,31 +737,38 @@ func (l *LocalSIDSet) MarkAwaitingRedeclare(owner bpf.OwnerTag) {
 // loaded from the persistent inventory or preserved across a strict-input
 // replacement that has not yet been redeclared or replaced.
 func (l *LocalSIDSet) HasUnadopted(owner bpf.OwnerTag) bool {
+	return len(l.unadopted(owner)) > 0
+}
+
+// unadopted returns owner's local SIDs and held drains that the running
+// instance has not declared.
+func (l *LocalSIDSet) unadopted(owner bpf.OwnerTag) []AllocatedSID {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	var out []AllocatedSID
 	for _, got := range l.live[owner] {
-		if got.fromInventory || got.awaitingRedeclare {
-			return true
+		if got.unadopted() {
+			out = append(out, got)
 		}
 	}
 	for _, got := range l.draining[owner] {
-		if got.drain.phase == drainHeld && (got.fromInventory || got.awaitingRedeclare) {
-			return true
+		if got.drain.phase == drainHeld && got.unadopted() {
+			out = append(out, got)
 		}
 	}
-	return false
+	return out
 }
 
 // UnadoptedDropAddresses returns the addresses of owner's unadopted live SIDs
-// (fromInventory or awaitingRedeclare) that are not also held by an adopted
-// live SID or an owned draining SID of owner.
-func (l *LocalSIDSet) UnadoptedDropAddresses(owner bpf.OwnerTag) map[netip.Addr]struct{} {
+// that due names, which ReleaseUnadoptedIf would remove, but for those also
+// held by a live SID that stays or an owned draining SID of owner.
+func (l *LocalSIDSet) UnadoptedDropAddresses(owner bpf.OwnerTag, due func(AllocatedSID) bool) map[netip.Addr]struct{} {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	drop := make(map[netip.Addr]struct{})
 	kept := make(map[netip.Addr]struct{})
 	for _, got := range l.live[owner] {
-		if got.fromInventory || got.awaitingRedeclare {
+		if got.unadopted() && due(got) {
 			drop[got.SID] = struct{}{}
 		} else if !got.stranded {
 			kept[got.SID] = struct{}{}
@@ -772,9 +787,10 @@ func (l *LocalSIDSet) UnadoptedDropAddresses(owner bpf.OwnerTag) map[netip.Addr]
 
 // ReleaseUnadoptedIf removes every local SID under owner that came from an
 // earlier daemon run's inventory or a strict-input replacement and was never
-// redeclared or replaced, as long as allow returns true after opMu is acquired
-// and before each removal. Reports aborted=true when allow returned false.
-func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, allow func() bool) (bool, error) {
+// redeclared or replaced, if due names it, as long as allow returns true after
+// opMu is acquired and before each removal. Reports aborted=true when allow
+// returned false.
+func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, due func(AllocatedSID) bool, allow func() bool) (bool, error) {
 	l.opMu.Lock()
 	defer l.opMu.Unlock()
 	if allow != nil && !allow() {
@@ -786,7 +802,7 @@ func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, allow func() bool) 
 	l.mu.Lock()
 	var stale []AllocatedSID
 	for _, got := range l.live[owner] {
-		if got.fromInventory || got.awaitingRedeclare {
+		if got.unadopted() && due(got) {
 			stale = append(stale, got)
 		}
 	}
@@ -815,21 +831,21 @@ func (l *LocalSIDSet) ReleaseUnadoptedIf(owner bpf.OwnerTag, allow func() bool) 
 		l.mu.Unlock()
 	}
 	if l.inventory != nil && (allow == nil || allow()) {
-		if err := l.settleOrphanHeldDrainsLocked(owner); err != nil {
+		if err := l.settleOrphanHeldDrainsLocked(owner, due); err != nil {
 			firstErr = errors.Join(firstErr, err)
 		}
 	}
 	return false, firstErr
 }
 
-// settleOrphanHeldDrainsLocked transitions any unadopted held drains whose
-// name has no live record left to draining, so expireRestored bounds their
-// lifetime when a replacement instance never commits LOCAL_SID. Caller holds opMu.
-func (l *LocalSIDSet) settleOrphanHeldDrainsLocked(owner bpf.OwnerTag) error {
+// settleOrphanHeldDrainsLocked transitions the unadopted held drains due names
+// whose name has no live record left to draining, which bounds their lifetime
+// when a replacement instance never commits LOCAL_SID. Caller holds opMu.
+func (l *LocalSIDSet) settleOrphanHeldDrainsLocked(owner bpf.OwnerTag, due func(AllocatedSID) bool) error {
 	l.mu.Lock()
 	orphanHeld := make(map[string]bool)
 	for _, got := range l.draining[owner] {
-		if got.drain.phase != drainHeld || (!got.fromInventory && !got.awaitingRedeclare) {
+		if got.drain.phase != drainHeld || !got.unadopted() || !due(got) {
 			continue
 		}
 		if _, hasLive := l.live[owner][got.Name]; !hasLive {
