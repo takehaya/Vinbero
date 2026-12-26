@@ -19,8 +19,9 @@ graph LR
     PEER --- CE_B[Customer site B]
 ```
 
-Each scenario is self-contained under `scenarios/<name>/` and is driven
-through the shared `Makefile` with the `SCENARIO` variable.
+Each scenario lives under `scenarios/<name>/` and is driven through the
+shared `Makefile` with the `SCENARIO` variable. The exception is
+`usid-te-3node`, which takes its PE configuration from `usid-l3vpn-2site`.
 
 ## Scenarios
 
