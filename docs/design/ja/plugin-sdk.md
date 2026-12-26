@@ -213,7 +213,8 @@ plugin を load する前に、validator は plugin が RO カテゴリの map �
 
 - どれか 1 つの経路で RO map を指し得る pointer を通した store (`BPF_ST`、`BPF_STX`、`BPF_ATOMIC`)
 - そのような pointer を、helper が書き込む引数に渡す呼び出し (下の helper の段落を参照)
-- entry の本体で、書き込み先を求められない store、または一覧にある helper の書き込む引数に渡した、指す先を求められない pointer (kfunc が返した pointer や packet など)。packet を書き換えるコードは `__noinline` の関数に入れてください (`sdk/examples/plugin-end/` の `plugin_end_process`)。subprogram の中の、書き込み先を求められない store は検査しません
+- entry の本体で、書き込み先を既知の map か stack に絞れない store。パケットに直接書き込む処理は `sdk/examples/plugin-end/` の `plugin_end_process` のように `__noinline` の関数に入れてください。
+- entry の本体で、一覧にある helper の出力先を特定できない呼び出し。`bpf_xdp_load_bytes` の出力先がパケット内だと分かれば、この検査は通ります。
 
 RO map の値を読むこと、読むだけの helper の引数 (lookup の key や `bpf_xdp_store_bytes` の入力) に渡すこと、program 自身の stack (`R10`) に書くことは拒否しません。RO map の値を変えて使うときは、先に stack か plugin 自身の map に写してください。
 
@@ -228,7 +229,7 @@ pointer がどこを指し得るかは、制御フローに沿って追います
 - callback として区別するのは、program が address を取る関数のうち、命令の順で最初の 63 個だけです。それより後の関数はどれでもあり得るものとして扱うので、64 個目以降の関数を callback にして呼び出し元の stack の pointer を渡すと、自分自身を呼ぶ関数として拒否されることがあります。
 - pointer 同士の差、kfunc が返した整数、kptr を含まないと判定できた map からの 8 byte の読み取りは数値として扱い、ring buffer の予約領域はその map に属します。呼び出した helper が使わない引数に残った address は、関数を呼んだことを意味しません。
 
-`vinbero plugin validate` は、報告した RO 違反があれば必ず失敗します。server では `settings.validate.ro_enforce` で、書き込みを log に残して load を試みる `warn` (既定) と、登録を拒否する `enforce` を選びます。`warn` の後の load も kernel の verifier を通るので、program が拒否されることがあります。**integrity map** に届き得る書き込みと、entry の本体で経路によっては書き込み先を求められない store は、`warn` でも登録できません。integrity map は dispatch と scope の検査が中身を信頼する read-only の共有 map (`pkg/bpf/plugin_validate.go`) です。該当するのは `fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`esi_peer_map`、`mup_uplink_v4_map`、`mup_uplink_v6_map`、`tailcall_ctx_map`、`sid_aux_map`、`sid_function_map`、`sr_policy_map` です。4 本の plugin 用 `PROG_ARRAY` は read-only ではないので、この検査の対象外です。宣言した中身と tail call は別に検査します。
+`vinbero plugin validate` は、報告した RO 違反があれば必ず失敗します。server では `settings.validate.ro_enforce` で、書き込みを log に残して load を試みる `warn` (既定) と、登録を拒否する `enforce` を選びます。`warn` の後の load も kernel の verifier を通るので、program が拒否されることがあります。**integrity map** に届き得る書き込みは `warn` でも登録を拒否します。entry の本体で store の書き込み先や一覧にある helper の出力先が不明な場合も同じです。integrity map は dispatch と scope の検査が中身を信頼する read-only の共有 map (`pkg/bpf/plugin_validate.go`) です。該当するのは `fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`esi_peer_map`、`mup_uplink_v4_map`、`mup_uplink_v6_map`、`tailcall_ctx_map`、`sid_aux_map`、`sid_function_map`、`sr_policy_map` です。4 本の plugin 用 `PROG_ARRAY` は read-only ではないので、この検査の対象外です。宣言した中身と tail call は別に検査します。
 
 この検査が拒否する書き方と、その代わりの書き方を次の表に挙げます。pointer が別の経路や別の呼び出し元では別のメモリを指し得るときは、エラーがそのことを示します。検査はそれらを区別しません。厳密な規則は `pkg/bpf/plugin_dataflow.go` のコメントにあります。
 
