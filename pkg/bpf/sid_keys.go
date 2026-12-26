@@ -174,7 +174,7 @@ func (idx *sidKeyIndex) put(key *LpmKeyV6, entry SidFunctionEntry) {
 		}
 		idx.byAux[n][*key] = struct{}{}
 	}
-	idx.Insert(p, indexedSID{key: *key, aux: entry.AuxIndex, held: entry == heldSidEntry, csid: SidActionClaimsCSID(entry.Action)})
+	idx.Insert(p, indexedSID{key: *key, aux: entry.AuxIndex, held: entry == heldSidEntry, csid: entry.claimsCSID()})
 	idx.updateCounts(p.Addr(), before)
 }
 
