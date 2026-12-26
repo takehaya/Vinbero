@@ -374,3 +374,23 @@ func TestMUPRecoveryGateFailureIsLoggedOncePerCause(t *testing.T) {
 		t.Errorf("%q logged %d times for a failure after a restore went through, want 2", msg, n)
 	}
 }
+
+func TestMUPRecoveryFailedGateAcquireIsLoggedOnce(t *testing.T) {
+	m := &recoveryMaps{fakeHeadend: newFakeHeadend(), owners4: map[bpf.MupUplinkV4Key]bpf.OwnerTag{
+		recoveryKey4(0, "192.0.2.1", 1, 32): bpf.OwnerBGPMUP(65000, "65000:7"),
+	}, failDelete: true}
+	m.createErr = errors.New("gate update failed")
+	core, logs := observer.New(zapcore.ErrorLevel)
+	a := NewApplier(m, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core))
+	for range 2 {
+		_ = a.ReconcileTracked()
+	}
+	if n := errorLogs(logs, "restore MUP recovery gate"); n != 1 {
+		t.Errorf("restore failures logged %d times, want 1", n)
+	}
+	// The gate was never acquired. No release is owed.
+	m.failDelete, m.failGateDelete = false, true
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("cleanup after the remnant went away: %v", err)
+	}
+}

@@ -11,7 +11,9 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/headend"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -188,6 +190,158 @@ func TestVPNGroup_WithdrawRetiresAPrefixWhoseTriggerAnotherOwnerHolds(t *testing
 	}
 	if err := a.ReconcileTracked(); err != nil {
 		t.Errorf("ReconcileTracked = %v, want nothing left to do", err)
+	}
+}
+
+// A refusal for another owner of a trigger the earlier run wrote keeps the
+// group: until graceful restart sweeps that trigger, it may still name the
+// group, and its id must not go to another prefix.
+func TestVPNGroup_WithdrawKeepsTheGroupWhileAnEarlierTriggerIsRefused(t *testing.T) {
+	fh := newFakeHeadend()
+	fh.v4created["10.1.0.0/24"] = &bpf.HeadendEntry{Mode: 2}
+	fh.v4owners["10.1.0.0/24"] = bpf.OwnerRPC
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.retained = &retainedState{triggers: map[vpnDestKey]bool{{vrf: 0, family: bgp.FamilyVPNv4, prefix: "10.1.0.0/24"}: false}}
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	if len(fh.ecmpGroups) != 1 {
+		t.Fatalf("ECMP groups = %v, want the prefix's group written", fh.ecmpGroups)
+	}
+	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if len(a.vpnGroups.dests) != 1 {
+		t.Errorf("destinations after the withdraw = %d, want the prefix kept", len(a.vpnGroups.dests))
+	}
+	if len(fh.ecmpGroups) != 1 {
+		t.Errorf("ECMP groups after the withdraw = %v, want the group kept", fh.ecmpGroups)
+	}
+}
+
+// A gate whose release keeps failing the same way (a withdrawn uplink
+// session's gate, retried by every tracked pass) is logged at Error once,
+// both with the shared gate writer the daemon uses and without it.
+func TestMUPGateReleaseFailureIsLoggedOncePerCause(t *testing.T) {
+	for _, shared := range []bool{true, false} {
+		t.Run(fmt.Sprintf("shared=%v", shared), func(t *testing.T) {
+			m := &rollbackMaps{recoveryMaps: &recoveryMaps{fakeHeadend: newFakeHeadend()}}
+			core, logs := observer.New(zapcore.DebugLevel)
+			var options []Option
+			if shared {
+				r, err := headend.NewReconciler(m, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				options = append(options, WithHeadendWriter(r))
+			}
+			a := NewApplier(m, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core), options...)
+			r := bgp.MUPRoute{Type: bgp.MUPRouteTypeT2ST, RD: "65000:7", Endpoint: "192.0.2.1", TEID: 1, TEIDLen: 32, SRv6SID: "fd00:2::1"}
+			ev := bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &r}
+			a.Apply(ev)
+			if len(m.mupUplink) != 1 {
+				t.Fatalf("uplink not installed: %v", m.mupUplink)
+			}
+			m.failGateDelete = true
+			ev.IsWithdraw = true
+			a.Apply(ev)
+			before := logs.FilterLevelExact(zapcore.ErrorLevel).Len()
+			if before == 0 {
+				t.Fatal("the failed gate release was not logged at Error")
+			}
+			for range 5 {
+				if err := a.ReconcileTracked(); err == nil {
+					t.Fatal("ReconcileTracked succeeded although the gate release fails")
+				}
+			}
+			if after := logs.FilterLevelExact(zapcore.ErrorLevel).Len(); after != before {
+				t.Errorf("the same failing gate release logged at Error %d more times over 5 passes, want 0: %v",
+					after-before, logs.FilterLevelExact(zapcore.ErrorLevel).All()[before:])
+			}
+			m.failGateDelete = false
+			if err := a.ReconcileTracked(); err != nil {
+				t.Fatalf("ReconcileTracked after the gate can go: %v", err)
+			}
+			if n := len(a.mupGateFailures); n != 0 {
+				t.Errorf("%d gate failure notes left after the release went through, want 0", n)
+			}
+		})
+	}
+}
+
+// A session whose failure went away without a write (the route came back to
+// what is installed) has its next failure logged at Error again: an uplink
+// whose removal fails, and a downlink whose changed SID fails to be written.
+func TestMUPSessionFailureIsLoggedAgainAfterItRecoversWithoutAWrite(t *testing.T) {
+	t.Run("T2ST", func(t *testing.T) {
+		dp := newMUPOwnedUplinkFake()
+		d := newDupRDApplier(t, dp)
+		d.Apply(dupT2ST("65100:2", false))
+		uk := mupUplinkKey{0, "192.0.2.100", 0x100, 32}
+		const msg = "withdraw MUP T2ST uplink entry; retaining gate"
+		noSID := dupT2ST("65100:2", false)
+		noSID.MUP.SRv6SID = "::"
+		dp.failUplinkDel[uk] = errors.New("transient")
+		d.Apply(noSID)
+		if n := errorLogs(d.logs, msg); n != 1 {
+			t.Fatalf("first failure logged %d times, want 1", n)
+		}
+		delete(dp.failUplinkDel, uk)
+		d.Apply(dupT2ST("65100:2", false))
+		if err := d.ReconcileTracked(); err != nil {
+			t.Fatalf("not settled after the SID resolved again: %v", err)
+		}
+		if dp.uplinkOwner("192.0.2.100", 0x100, 32) == "" {
+			t.Fatal("uplink entry gone; the case needs it in place")
+		}
+		dp.failUplinkDel[uk] = errors.New("transient")
+		d.Apply(noSID)
+		if n := errorLogs(d.logs, msg); n != 2 {
+			t.Errorf("%q logged %d times over two failures with a recovery between them, want 2", msg, n)
+		}
+	})
+	t.Run("T1ST", func(t *testing.T) {
+		dp := newMUPOwnedUplinkFake()
+		d := newDupRDApplier(t, dp)
+		d.Apply(dupT1ST("65100:2", 1, false))
+		if _, ok := dp.v4created["10.1.0.1/32"]; !ok {
+			t.Fatalf("downlink not installed: %v", dp.v4created)
+		}
+		const msg = "install MUP T1ST headend"
+		dp.createErr = errors.New("headend map busy")
+		d.Apply(dupT1ST("65100:2", 2, false))
+		if n := errorLogs(d.logs, msg); n != 1 {
+			t.Fatalf("first failure logged %d times, want 1", n)
+		}
+		dp.createErr = nil
+		d.Apply(dupT1ST("65100:2", 1, false))
+		if err := d.ReconcileTracked(); err != nil {
+			t.Fatalf("not settled after the route returned to the installed SID: %v", err)
+		}
+		dp.createErr = errors.New("headend map busy")
+		d.Apply(dupT1ST("65100:2", 2, false))
+		if n := errorLogs(d.logs, msg); n != 2 {
+			t.Errorf("%q logged %d times over two failures with a recovery between them, want 2", msg, n)
+		}
+	})
+}
+
+// A downlink entry whose removal keeps failing the same way (mupT1STStale,
+// retried by every tracked pass) is logged at Error once.
+func TestMUPT1ST_RemovalFailureIsLoggedOncePerCause(t *testing.T) {
+	fh := newFakeHeadend()
+	d := newDupRDApplier(t, fh)
+	d.Apply(dupT1ST("65100:1", 0x100, false))
+	fh.deleteErr = errors.New("headend map busy")
+	d.Apply(dupT1ST("65100:1", 0x100, true))
+	for range 3 {
+		if err := d.ReconcileTracked(); err == nil {
+			t.Fatal("ReconcileTracked succeeded although the downlink removal fails")
+		}
+	}
+	const msg = "withdraw MUP T1ST headend; retrying"
+	if n := errorLogs(d.logs, msg); n != 1 {
+		t.Errorf("%q logged %d times over a failure that repeats, want 1", msg, n)
+	}
+	fh.deleteErr = nil
+	if err := d.ReconcileTracked(); err != nil {
+		t.Errorf("ReconcileTracked after the removal can go: %v", err)
 	}
 }
 

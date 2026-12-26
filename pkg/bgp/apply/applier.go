@@ -169,8 +169,11 @@ type Applier struct {
 	mupGateRefs  map[mupGateKey]int
 	mupGateDebt  map[mupGateKey]int
 	mupT1STStale map[mupT1STEntry]failureNote
-	mupRecovery  *mupStartupRecovery
-	mupRetained  *retainedMUPState
+	// mupGateFailures is how each failing write or release of a gate last
+	// failed, so that one failing the same way at every pass is logged once.
+	mupGateFailures map[mupGateFailureKey]failureNote
+	mupRecovery     *mupStartupRecovery
+	mupRetained     *retainedMUPState
 	// evpnSerialMu orders EVPN live delivery (applyEVPN) and ReplayEVPN as a
 	// whole across both L2 (evpnMu) and L3/RT5 (vpnMu) phases without nesting
 	// evpnMu and vpnMu inside each other. Always acquired strictly outside
