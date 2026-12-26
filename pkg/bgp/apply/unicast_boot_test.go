@@ -2,8 +2,11 @@ package apply
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
+	"sync"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -185,5 +188,46 @@ func TestCleanupFIBRemovesRecordedRouteAListingMissed(t *testing.T) {
 	}
 	if f.has(p) || f.deleteCount() != 1 {
 		t.Errorf("after CleanupFIB: present %v, deletes %d; want gone after one delete", f.has(p), f.deleteCount())
+	}
+}
+
+// The graceful restart sweep that lists the routes again holds the unicast
+// lock for one removal at a time, so an announcement that arrives meanwhile
+// is written before the sweep has removed every route it found.
+func TestUnicastSweepRelistLetsAnnouncementIn(t *testing.T) {
+	var old []netip.Prefix
+	for i := range 10 {
+		old = append(old, netip.MustParsePrefix(fmt.Sprintf("2001:db8:%x::/48", i)))
+	}
+	// The boot's listing fails, so the sweep finds every route by listing.
+	f := &partialFib{kernelFib: newKernelFib(old...), plan: []string{"fail"}}
+	a := newUnicastApplier(t, f, true, zap.NewNop())
+	first := make(chan struct{})
+	var once sync.Once
+	f.onWrite = func() {
+		once.Do(func() { close(first) })
+		time.Sleep(10 * time.Millisecond)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.SweepRetained()
+		done <- err
+	}()
+	<-first
+	p := netip.MustParsePrefix("2001:db8:ffff::/48")
+	announceUnicast(a, p)
+	if n := f.deleteCount(); n >= len(old) {
+		t.Errorf("the announcement was written after %d removals, want fewer than %d", n, len(old))
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !f.has(p) {
+		t.Errorf("announced route %s missing after the sweep", p)
+	}
+	for _, q := range old {
+		if f.has(q) {
+			t.Errorf("route %s of the earlier run left after the sweep", q)
+		}
 	}
 }

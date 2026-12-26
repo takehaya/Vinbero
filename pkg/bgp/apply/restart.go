@@ -232,26 +232,41 @@ func (a *Applier) removeEarlierRunUnicast() {
 // many it removed and the errors of those it could not remove, which are
 // pending removal. A route this run holds is skipped: a prefix a peer
 // announces, one whose route this run wrote, and one already pending, so
-// another listing does not try it again before the unicast pass runs.
+// another listing does not try it again before the unicast pass runs. It
+// holds the unicast lock for one route at a time, so a route that arrives
+// meanwhile waits for one removal at most.
 func (a *Applier) removeListedUnicast(routes []fib.Route, tried map[netip.Prefix]struct{}) (removed int, failed []error) {
-	u := a.unicast
-	u.mu.Lock()
-	defer u.mu.Unlock()
 	for _, r := range routes {
-		_, pending := u.pending[r.Prefix]
-		_, installed := u.installed[r.Prefix]
-		_, done := tried[r.Prefix]
-		if done || pending || installed || len(u.paths[r.Prefix]) > 0 {
+		if _, done := tried[r.Prefix]; done {
+			continue
+		}
+		ok, err := a.removeUnheldUnicast(r.Prefix)
+		if !ok {
 			continue
 		}
 		tried[r.Prefix] = struct{}{}
-		if err := a.removeUnicastLocked(r.Prefix); err != nil {
+		if err != nil {
 			failed = append(failed, fmt.Errorf("unicast route %s: %w", r.Prefix, err))
 			continue
 		}
 		removed++
 	}
 	return removed, failed
+}
+
+// removeUnheldUnicast removes the route for p unless this run holds p (see
+// removeListedUnicast), and reports whether it tried and the error of the
+// removal.
+func (a *Applier) removeUnheldUnicast(p netip.Prefix) (bool, error) {
+	u := a.unicast
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	_, pending := u.pending[p]
+	_, installed := u.installed[p]
+	if pending || installed || len(u.paths[p]) > 0 {
+		return false, nil
+	}
+	return true, a.removeUnicastLocked(p)
 }
 
 // RetainedSweep is what SweepRetained removed and failed to remove. Unicast
