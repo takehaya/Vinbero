@@ -230,3 +230,15 @@ func TestCompositionPruneWaitsAcrossAPartialSIDWithdrawal(t *testing.T) {
 		t.Fatal("forwarding not pruned after withdrawal")
 	}
 }
+
+func TestCompositionExemptsOnlyEVPNKeptForRestart(t *testing.T) {
+	f := earlierEVPNComposition(t)
+	p := restartedEVPNOps(t, f, true)
+	p.quotas.MaxHeadendEntries = 1
+	if failure := putGroupsKept(t, p, grp("first", [2]byte{2, 1})); failure != "" {
+		t.Fatalf("restored entries spent the new declaration quota: %s", failure)
+	}
+	if failure := putGroupsKept(t, p, grp("extra", [2]byte{3, 1})); failure == "" {
+		t.Fatal("new entries exceeded quota during restart")
+	}
+}

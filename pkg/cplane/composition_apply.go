@@ -379,7 +379,7 @@ func (p *PluginOps) countServicesLocked() error {
 	if p.serviceEntries >= 0 {
 		return nil
 	}
-	n, err := p.services.forwardingCount(p.owner)
+	n, err := p.services.combinedCount(p.owner, compositionDesired{})
 	if err == nil {
 		p.serviceEntries = n
 	}
