@@ -286,3 +286,20 @@ func TestBgpRoute_DualTLVEvpnMac_ReplaceCSIDAttrsAndRestore(t *testing.T) {
 	}
 	checkPushed("restore", fe2.pushed)
 }
+
+func TestReplaceServiceOperatorHostShadowsPrefix(t *testing.T) {
+	const sid = "fd00:aabb:ccdd:1111:10::"
+	loc := locator.Locator{BlockLen: 48, NodeLen: 16, FunctionLen: 16, Behavior: locator.BehaviorReplaceCSID}
+	action := uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4)
+	sids := &fakeSidFunctions{entries: map[netip.Prefix]bpf.SidFunctionEntry{
+		netip.MustParsePrefix(sid + "/80"): {Action: action, AuxIndex: 1},
+	}}
+	for _, index := range []string{"", "1", "3"} {
+		host := netip.MustParsePrefix(sid + index + "/128")
+		sids.entries[host] = bpf.SidFunctionEntry{Action: action, AuxIndex: 2}
+		if st := serviceStructure(sids, loc, sid, bgp.BehaviorEndDT4ReplaceCSID); st.ArgumentLen != 0 {
+			t.Fatalf("wrong service at %s could receive compressed traffic: %+v", host, st)
+		}
+		delete(sids.entries, host)
+	}
+}
