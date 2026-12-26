@@ -2585,6 +2585,10 @@ plugin 名、SID 名、address、locator 定義と function、slot、aux bytes�
 保存します。`local-sids.version` は inventory の導入済み marker です。
 plugin の manifest や WASM を更新しても、この inventory は置き換えません。
 
+`vinberod` を `CSIDFlavorNext` に対応する前の版に戻すときは、先に plugin がこの
+flavor で宣言した local SID をすべて撤去してください。`local-sids/state.json` に
+`csid_flavor` を含む記録が 1 件でも残っていると、旧版は起動できません。
+
 同じ plugin 名・SID 名・locator の address 構造なら、daemon 再起動後も同じ SID を
 返します。`pin_maps` が無効でも割り当ては維持します。prefix、block / node / function /
 argument の長さ、behavior が変わった locator は拒否します。auto-allocation の範囲変更は

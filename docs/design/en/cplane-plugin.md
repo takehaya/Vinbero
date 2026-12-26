@@ -2661,6 +2661,10 @@ name, SID name, address, locator definition and function, slot, aux bytes and De
 `local-sids.version` is the marker that the inventory has been introduced.
 Updating a plugin's manifest or WASM does not replace this inventory.
 
+Before downgrading to a version of `vinberod` that predates `CSIDFlavorNext`, remove all local SIDs
+that plugins declared with that flavor. The older version refuses to start if any record in
+`local-sids/state.json` still contains `csid_flavor`.
+
 With the same plugin name, SID name and locator address structure, the same SID is returned after a
 daemon restart. The allocation is kept even with `pin_maps` disabled. A locator whose prefix, block /
 node / function / argument lengths or behavior changed is refused. Changing the auto-allocation range
