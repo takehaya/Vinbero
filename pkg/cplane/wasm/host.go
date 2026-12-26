@@ -134,8 +134,15 @@ func (i *Instance) noteConfigureReason(mod api.Module, level, ptr, length int32)
 	if !i.configuring {
 		return
 	}
+	// A truncated warning must still fit in memory in full. Grow(0)
+	// counts pages without growing memory, even at the 4 GiB limit.
+	mem := mod.Memory()
+	pages, _ := mem.Grow(0)
+	if uint64(uint32(ptr))+uint64(length) > uint64(pages)<<16 {
+		return
+	}
 	n := min(int(length), MaxQuotedBytes)
-	raw, ok := mod.Memory().Read(uint32(ptr), uint32(n))
+	raw, ok := mem.Read(uint32(ptr), uint32(n))
 	if !ok {
 		return
 	}

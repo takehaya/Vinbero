@@ -14,6 +14,21 @@ func TestSilentConfigureRefusalOmitsAllocWarning(t *testing.T) {
 	}
 }
 
+func TestConfigureReasonIgnoresOutOfRangeWarning(t *testing.T) {
+	inst := mustInstantiate(t, "echo", Config{})
+	// Only the quoted prefix of the second warning fits in guest memory.
+	ptr := int32(inst.mod.Memory().Size() - MaxQuotedBytes)
+	if !inst.mod.Memory().WriteString(uint32(ptr), "bad key") {
+		t.Fatal("write warning")
+	}
+	inst.watchConfigureReason(true)
+	inst.hostLog(t.Context(), inst.mod, logLevelWarn, ptr, 7)
+	inst.hostLog(t.Context(), inst.mod, logLevelWarn, ptr, MaxQuotedBytes+1)
+	if got := inst.watchConfigureReason(false); got != "bad key" {
+		t.Fatalf("configure reason = %q, want the last valid warning", got)
+	}
+}
+
 func TestTimedOutConfigureCarriesTheGuestsReason(t *testing.T) {
 	_, err := instantiate(t, "refuseconfig", Config{
 		ConfigBlob: []byte("xxx"),
