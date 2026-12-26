@@ -46,8 +46,28 @@ func TestXDPProgSRPolicyCompose(t *testing.T) {
 		if err := h.mapOps.CreateHeadendV4("192.0.2.0/24", newEntry(policyID), OwnerRPC); err != nil {
 			t.Fatalf("CreateHeadendV4: %v", err)
 		}
+		// An old writer clears the pad. The same objects must forward
+		// identically after a new writer sets the three fold bytes.
+		var before, after BpfSrPolicyValue
 		if err := h.mapOps.UpsertSRPolicy(policyID, transport); err != nil {
-			t.Fatalf("UpsertSRPolicy: %v", err)
+			t.Fatal(err)
+		}
+		if err := h.mapOps.objs.SrPolicyMap.Lookup(uint32(policyID), &before); err != nil {
+			t.Fatal(err)
+		}
+		if before.Pad != [3]byte{} {
+			t.Fatalf("old writer: %v", before.Pad)
+		}
+		fold := PolicyFold{Offset: 8, KindCSID: 2, BlockLen: 4}
+		if err := h.mapOps.UpsertSRPolicyWithFold(policyID, transport, fold); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.mapOps.objs.SrPolicyMap.Lookup(uint32(policyID), &after); err != nil {
+			t.Fatal(err)
+		}
+		before.Pad = [3]byte{8, 2, 4}
+		if before != after {
+			t.Fatalf("policy changed beyond pad: %+v vs %+v", before, after)
 		}
 
 		pkt, err := buildSimpleIPv4Packet(pktSrc, pktDst)

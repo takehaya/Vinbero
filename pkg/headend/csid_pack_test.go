@@ -346,3 +346,36 @@ func BenchmarkPackSegmentsReplaceCSID16Hops(b *testing.B) {
 		}
 	}
 }
+
+// A full REPLACE container needs a full-format restart before the spill.
+// A shorter NEXT run can pay for it on either side of the boundary.
+func TestPackSegments_ReplaceSpill(t *testing.T) {
+	next := []SegmentSpec{
+		{SID: netip.MustParseAddr("fc00:0:1::"), Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}, Behavior: behaviorEndNextCSID},
+		{SID: netip.MustParseAddr("fc00:0:2:3:4::"), Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 16}, Behavior: 0x0018},
+	}
+	for _, width := range []int{2, 4} {
+		var run []SegmentSpec
+		k := 16 / width
+		for i := 1; i <= k+1; i++ {
+			spec := tailReplace(uint32(i))
+			if width == 2 {
+				spec = replaceSpec16(tailBlock, uint16(i), 0)
+			}
+			run = append(run, spec)
+		}
+		for _, specs := range [][]SegmentSpec{slices.Concat(next, run), slices.Concat(run, next)} {
+			packed, err := PackSegments(specs, PackOptions{ForSRPolicyTransport: true, MaxSegments: 5})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(packed.Segments) != 5 || slices.Contains(packed.Segments, netip.IPv6Unspecified()) {
+				t.Fatalf("want two REPLACE sequences and one NEXT container, got %v", packed.Segments)
+			}
+			i := slices.Index(packed.Segments, run[0].SID)
+			if i < 0 || packed.Segments[i+2] != run[k-1].SID || packed.Segments[i+3] != netip.MustParseAddr(fmt.Sprintf("::%x", k+1)) {
+				t.Fatalf("restart and spill: %v", packed.Segments)
+			}
+		}
+	}
+}
