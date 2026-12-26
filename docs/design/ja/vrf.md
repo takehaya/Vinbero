@@ -106,7 +106,7 @@ BUM の複製 (TC の clone と xdp mode の devmap egress) は、送信元の L
 
 Vinbero を通さずに、起動後に閉じた table の VRF へ enslave された port の circuit は、次の起動でその table を上のとおり開けたままにします。
 
-VRF device に enslave したまま AC にしていない interface は vrf_id 0 なので、encap の外側も入口で引き、VRF table の unreachable default で drop になります。直すには、その interface を VRF の AC にする (`vinbero vrf ac-add`、config の `vrfs.entries[].acs`) か、VRF を `no_unreachable_default` にします。
+閉じた VRF の device に enslave したまま AC にしていない interface は vrf_id 0 なので、encap の外側も入口で引き、VRF table の unreachable default で drop になります。直すには、その interface を VRF の AC にする (`vinbero vrf ac-add`、config の `vrfs.entries[].acs`) か、VRF を `no_unreachable_default` にします。
 
 vinberod は、閉じた VRF の member のうち data plane が分類する port (XDP が動く port と、XDP が動く port の VLAN subinterface) で、その VRF の AC でないものを 1 つずつ warning に出します。warning を出すのは次のときです。
 
@@ -215,7 +215,7 @@ vinberod は、netns の rule、経路、link の変化を netlink で見張り�
 
 - 宛先: L3 の headend (IPv4 / IPv6、MUP の session、ECMP の各 path)、SR Policy の最初の transport SID、L2 headend の circuit、BD の peer、End.B6 / End.B6.Encaps の policy、service proxy の戻りの encap と End.AD の cache の宛先です。map への書き込みは、書いた entry の宛先を keeper に渡します。keeper は宛先の集合を持ち、まだ知らない宛先だけを解決します
 - 全体の見直し: 起動時と 30 秒ごとに map を全部読み、宛先の集合を map に合わせます。起動時は経路、neighbour、link を購読してから見直すので、見直しの間の変化も見落としません。通知の無い書き込み (map を直接書く plugin、data plane が書く End.AD の cache) を拾います。
-  - 宛先を落とすのは控えめにします。最後まで読めた見直しが 2 回続けて見なかった宛先だけを落とします。途中で失敗した読み込みは宛先を足すだけで落とさず、読んでいる間に書き込まれた宛先は読み込みが見たものとして扱います。見直しの後に書き込まれた宛先は、次の pass が新しい宛先として解決し直します。宛先を落としても、その next hop の neighbour は消しません (後述)。
+  - 宛先を落とすのは控えめにします。使われなくなった宛先は、最後まで読めた見直しが 2 回続けて見なかったときだけ落とします。途中で失敗した読み込みは宛先を足すだけで落とさず、読んでいる間に書き込まれた宛先は読み込みが見たものとして扱います。見直しの後に書き込まれた宛先は、次の pass が新しい宛先として解決し直します。宛先を落としても、その next hop の neighbour は消しません (後述)。
   - 解決し直すのは、nexthop object や ip rule が変わったときと、解決が読む table にある、集合の宛先を prefix に含む経路が変わったときです (BUM と同じ route の購読を使います)。宛先を含まない prefix の経路は宛先の最長一致に加わらず、解決の結果を変えないためです。default route はどの宛先も含みます。pod の veth の link-local の経路や /128 の host route で解決し直すのは、その prefix に宛先が入るときだけです。解決が読む table は local、main、default と、IPv6 の ip rule が名指す table です。IPv4 の経路と、どの rule も名指さない table (pod の経路が入る VRF の table など) の経路の変化でも解決し直しません。解決中の宛先も、経路を読む前から照らし合わせる対象に入れるので、読んだ直後の経路の変化も見落としません。
   - 集合の next hop の neighbour entry が消えたときは、誰が managed にした entry でも managed にし直します
 - 失敗したとき: 書き込みや経路の変化を受けた解決が途中で失敗すると (main table の読み込み、経路の lookup、neighbour の読み込み、設定、managed のし直しの失敗)、keeper は解決しきれなかった宛先と確かめられなかった device の entry を覚えておき、1 秒後にやり直します。続けて失敗するたびに待ち時間を倍にし (最大 30 秒)、成功すると 1 秒に戻します。次の event や 30 秒ごとの見直しを待ちません。lookup が失敗した宛先は、見つかった next hop に加えて、それまでの next hop も保ちます。nexthop object の経路で next hop が読めない宛先も同じです。map の読み込みが途中で失敗した全体の見直しも、その前に書かれた宛先を解決し、その前に経路が変わっていれば集合の全体を解決し直します。見直しそのものも、同じ待ち時間でやり直します
