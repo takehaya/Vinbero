@@ -30,6 +30,31 @@ func (b *breakingUpdates) UpdateBdPeersOwned(bdID uint16, updates []bpf.BdPeerUp
 	return errs
 }
 
+// brokenPeerWrites fails every in-place update and every write at a named
+// index while broken is set, and empties the slot, as writes whose
+// rollbacks also failed may.
+type brokenPeerWrites struct {
+	*peerWriteCounter
+	broken bool
+}
+
+func (b *brokenPeerWrites) UpdateBdPeersOwned(bdID uint16, updates []bpf.BdPeerUpdate, owner bpf.OwnerTag) []error {
+	if !b.broken {
+		return b.peerWriteCounter.UpdateBdPeersOwned(bdID, updates, owner)
+	}
+	errs := make([]error, len(updates))
+	for i, u := range updates {
+		_, _ = b.DeleteBdPeer(bdID, u.Index)
+		errs[i] = errors.New("injected bd_peer update failure, rollback failed")
+	}
+	return errs
+}
+
+func (b *brokenPeerWrites) CreateBdPeerOwned(bdID, index uint16, e *bpf.HeadendEntry, esi [bpf.ESILen]byte, remoteSrc [bpf.IPv6AddrLen]byte, writeReverse bool, owner bpf.OwnerTag) error {
+	b.peerWriteCounter.breakNext = b.broken
+	return b.peerWriteCounter.CreateBdPeerOwned(bdID, index, e, esi, remoteSrc, writeReverse, owner)
+}
+
 // A failed ESI refresh of a peer leaves it unsure too: once the ESI it was to
 // get is gone again, the next RT2 behind it writes the slot the failed
 // refresh emptied.
@@ -218,5 +243,94 @@ func TestEVPNRT2WithANewRemoteSourceRewritesThePeer(t *testing.T) {
 	st := a.evpn.peers[evpnPeerKey{bdID: 100, sid: "fd00:2:2:d2::"}]
 	if rv, ok := dp.reverse[reverseKey{100, netip.MustParseAddr("fd00:2:2::2").As16()}]; !ok || rv.index != st.index {
 		t.Errorf("reverse entry of the new source = (%+v, %v), want index %d", rv, ok, st.index)
+	}
+}
+
+// After a pass in which the rewrite for a moved locator and every write
+// after it failed, the next pass writes the emptied slot with the new
+// source and succeeds, and the one after that writes nothing.
+func TestEVPNPeerAfterAFailedSourceMoveIsWrittenOnceWithTheNewSource(t *testing.T) {
+	locs := locator.NewManager()
+	addTestLocator(t, locs, "fd00:1:1::/48")
+	a, fh := evpnApplierOn(t, locs)
+	dp := &brokenPeerWrites{peerWriteCounter: &peerWriteCounter{fakeHeadend: fh}}
+	a.fdbBd = dp
+	const sid = "fd00:2:2:d1::"
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: rt2("aa:bb:cc:00:00:01", sid)})
+	st := a.evpn.peers[evpnPeerKey{bdID: 100, sid: sid}]
+	key := bdPeerKey{100, st.index}
+	if err := locs.Delete("LOC1", false); err != nil {
+		t.Fatal(err)
+	}
+	addTestLocator(t, locs, "fd00:9:9::/48")
+	newSrc := netip.MustParseAddr("fd00:9:9::").As16()
+
+	dp.broken = true
+	if err := a.ReconcileTracked(); err == nil {
+		t.Fatal("pass 1: ReconcileTracked reported success with every write failing")
+	}
+	if _, ok := dp.bdPeers[key]; ok {
+		t.Fatal("pass 1: the injected failures left the slot filled")
+	}
+	dp.broken = false
+	if err := a.ReconcileTracked(); err != nil {
+		t.Errorf("pass 2: ReconcileTracked: %v", err)
+	}
+	e, ok := dp.bdPeers[key]
+	if !ok || e.SrcAddr != newSrc {
+		t.Fatalf("pass 2: bd_peer %d = (%+v, %v), want it written with the new source", st.index, e, ok)
+	}
+	if rv, ok := dp.reverse[reverseKey{100, st.rsrc}]; !ok || rv.index != st.index {
+		t.Errorf("pass 2: reverse entry = (%+v, %v), want it on index %d", rv, ok, st.index)
+	}
+	dp.rewrites, dp.bdPeerUpdateCalls[100] = 0, 0
+	if err := a.ReconcileTracked(); err != nil {
+		t.Errorf("pass 3: ReconcileTracked: %v", err)
+	}
+	if dp.rewrites != 0 || dp.bdPeerUpdateCalls[100] != 0 {
+		t.Errorf("pass 3 wrote the peer %d times and updated it %d times, want 0", dp.rewrites, dp.bdPeerUpdateCalls[100])
+	}
+}
+
+// A peer a failed ESI refresh left unsure, with its slot as it was, gets
+// the new source when the locator moves before the tracked pass: the
+// settlement that refreshes its side entry writes it with the current
+// source too.
+func TestEVPNPeerAFailedESIRefreshIsWrittenWithTheNewSource(t *testing.T) {
+	locs := locator.NewManager()
+	addTestLocator(t, locs, "fd00:1:1::/48")
+	a, fh := evpnApplierOn(t, locs)
+	dp := &peerWriteCounter{fakeHeadend: fh}
+	a.fdbBd = dp
+	const sid1, sid2 = "fd00:2:2:d1::", "fd00:2:2:d2::"
+	install := func(r *bgp.EVPNRoute) { a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: r}) }
+	install(rt2("aa:bb:cc:00:00:01", sid1))
+	install(rt2("aa:bb:cc:00:00:02", sid2))
+	onES := rt2("aa:bb:cc:00:00:03", sid2)
+	onES.ESI = [bpf.ESILen]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}
+	fh.FailBdPeerUpdates(1) // the refresh of sid1's peer, which keeps its slot
+	install(onES)
+	p1 := a.evpn.peers[evpnPeerKey{bdID: 100, sid: sid1}]
+	if !p1.unsure {
+		t.Fatal("setup: the failed refresh left the peer of sid1 sure")
+	}
+	if err := locs.Delete("LOC1", false); err != nil {
+		t.Fatal(err)
+	}
+	addTestLocator(t, locs, "fd00:9:9::/48")
+	newSrc := netip.MustParseAddr("fd00:9:9::").As16()
+
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked: %v", err)
+	}
+	for _, sid := range []string{sid1, sid2} {
+		st := a.evpn.peers[evpnPeerKey{bdID: 100, sid: sid}]
+		key := bdPeerKey{100, st.index}
+		if e := dp.bdPeers[key]; e == nil || e.SrcAddr != newSrc {
+			t.Errorf("peer of %s: bd_peer %d = %+v after a pass that succeeded, want the new source", sid, st.index, e)
+		}
+		if got := dp.bdPeerESI[key]; got != onES.ESI {
+			t.Errorf("peer of %s: ESI = %x, want %x", sid, got, onES.ESI)
+		}
 	}
 }

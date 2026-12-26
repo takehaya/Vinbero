@@ -1135,9 +1135,11 @@ func (a *Applier) settleEVPNReverseOnce(rk evpnReverseKey, leaving evpnPeerKey) 
 }
 
 // writeEVPNReverse writes the reverse entry rk with ESI esi through the peer
-// pk (st), in place, and records it. Caller holds evpnMu.
+// pk (st), in place, with the current encapsulation source, and records it.
+// Caller holds evpnMu.
 func (a *Applier) writeEVPNReverse(rk evpnReverseKey, pk evpnPeerKey, st *evpnPeerState, esi [bpf.ESILen]byte) bool {
-	entry, err := buildL2HeadendEntryFrom(st.src, pk.sid, rk.bdID, true, st.reduced)
+	src := a.currentEVPNSource(st)
+	entry, err := buildL2HeadendEntryFrom(src, pk.sid, rk.bdID, true, st.reduced)
 	if err == nil {
 		err = a.fdbBd.CreateBdPeerOwned(rk.bdID, st.index, entry, esi, rk.rsrc, true, bpf.OwnerBGPEVPN(a.localASN))
 	}
@@ -1148,7 +1150,7 @@ func (a *Applier) writeEVPNReverse(rk evpnReverseKey, pk evpnPeerKey, st *evpnPe
 		a.evpn.writeFailed = true
 		return false
 	}
-	st.esi, st.unsure = esi, false
+	st.src, st.esi, st.unsure = src, esi, false
 	a.evpn.reverse[rk] = evpnReverseState{holder: pk, esi: esi}
 	return true
 }
@@ -1192,8 +1194,9 @@ func (a *Applier) doubtEVPNPeer(pk evpnPeerKey, st *evpnPeerState) {
 
 // refreshEVPNPeerESIs writes ESI esi of the reverse entry rk into the ESI side
 // entry of every other live unicast peer keyed on it, except leaving, so that
-// all the peers of one PE source carry the ESI its reverse entry carries. The
-// reverse entry is not touched. It reports whether all of them carry it; a
+// all the peers of one PE source carry the ESI its reverse entry carries,
+// with the current encapsulation source. The reverse entry is not touched.
+// It reports whether all of them carry it; a
 // failed one is written again by the next settlement. Caller holds evpnMu.
 func (a *Applier) refreshEVPNPeerESIs(rk evpnReverseKey, esi [bpf.ESILen]byte, leaving evpnPeerKey) bool {
 	var (
@@ -1205,7 +1208,7 @@ func (a *Applier) refreshEVPNPeerESIs(rk evpnReverseKey, esi [bpf.ESILen]byte, l
 		if st.refs == 0 || pk == leaving || st.esi == esi {
 			continue
 		}
-		entry, err := buildL2HeadendEntryFrom(st.src, pk.sid, pk.bdID, true, st.reduced)
+		entry, err := buildL2HeadendEntryFrom(a.currentEVPNSource(st), pk.sid, pk.bdID, true, st.reduced)
 		if err != nil {
 			a.logger.Error("build EVPN bd_peer for the ESI of its PE",
 				zap.Uint16("bd_id", pk.bdID), zap.String("sid", pk.sid), zap.Error(err))
@@ -1228,7 +1231,7 @@ func (a *Applier) refreshEVPNPeerESIs(rk evpnReverseKey, esi [bpf.ESILen]byte, l
 			continue
 		}
 		st := a.evpn.peers[keys[i]]
-		st.esi, st.unsure = esi, false
+		st.src, st.esi, st.unsure = updates[i].Entry.SrcAddr, esi, false
 	}
 	return ok
 }
@@ -2254,8 +2257,11 @@ func (a *Applier) rewriteEVPNPeers(src [bpf.IPv6AddrLen]byte) int {
 	failed := 0
 	collect := func(peers map[evpnPeerKey]*evpnPeerState, floodExclude bool) {
 		for pk, st := range peers {
-			// refs 0 is a peer to be removed, not a live one.
-			if st.refs == 0 || st.src == src {
+			// refs 0 is a peer to be removed, not a live one. An
+			// unsure peer is written in full by the tracked pass
+			// (repairUnsureEVPNPeers), with the current source: its
+			// slot may be empty, which an update cannot fill.
+			if st.refs == 0 || st.unsure || st.src == src {
 				continue
 			}
 			entry, err := buildL2HeadendEntryFrom(src, pk.sid, pk.bdID, floodExclude, st.reduced)
