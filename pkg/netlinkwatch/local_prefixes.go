@@ -251,7 +251,7 @@ func (w *LocalPrefixWatcher) subscribe() (*nl.NetlinkSocket, error) {
 	if err != nil {
 		return nil, fmt.Errorf("subscribe to local prefixes: %w", err)
 	}
-	if err := s.SetReceiveBufferSize(1<<20, false); err != nil {
+	if err := netlinksub.SetReceiveBuffer(s, 1<<20); err != nil {
 		s.Close()
 		return nil, err
 	}
@@ -788,11 +788,17 @@ func (w *LocalPrefixWatcher) put(lp localPrefix) {
 				zap.Uint32("vrf_id", lp.vrf), zap.Stringer("prefix", lp.prefix), zap.Int("capacity", w.maps.LocalPrefixCapacity()))
 		}
 	default:
+		// Warned once until it is written: the mark of a covering headend
+		// entry in a full trie is refused until the trie has room
+		// (bpf.MapOperations.PutLocalPrefix), each retry included.
 		delete(w.waiting[fam], lp)
+		_, again := w.unwritten[lp]
 		w.unwritten[lp] = struct{}{}
 		w.failed = true
-		w.logger.Warn("local prefix not written; retrying",
-			zap.Uint32("vrf_id", lp.vrf), zap.Stringer("prefix", lp.prefix), zap.Error(err))
+		if !again {
+			w.logger.Warn("local prefix not written; retrying",
+				zap.Uint32("vrf_id", lp.vrf), zap.Stringer("prefix", lp.prefix), zap.Error(err))
+		}
 	}
 }
 

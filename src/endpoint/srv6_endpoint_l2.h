@@ -181,15 +181,56 @@ static __always_inline int fdb_flood_l2(
     return xdp_drop_ctx(ctx, STATS_L2_NO_FLOOD_DROP);
 }
 
-// Send a frame to its local FDB port oif, unless es leaves that port out
-// (drop). A device es's table does not know is flooded to the ports left
-// in, as for a miss.
-static __always_inline int fdb_forward_local(
+// Give an untagged decapsulated frame the 802.1Q tag of the circuit
+// {oif, vlan_id} its destination MAC was learned on, as the frames from that
+// circuit carry it. A frame with a tag of its own is sent as it is, and so
+// is one whose circuit is no longer {oif, vlan_id} of this BD (the entry
+// outlived it). The tag carries priority 0. Returns 1 to send the frame on,
+// 0 when it could not be grown (dropped). Packet pointers are invalid
+// afterwards.
+static __always_inline int fdb_push_circuit_vlan(
     struct xdp_md *ctx,
     __u16 bd_id,
     __u32 oif,
+    __u16 vlan_id)
+{
+    void *data = (void *)(long)ctx->data;
+    void *data_end = (void *)(long)ctx->data_end;
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end || xdp_eth_proto_is_vlan(eth->h_proto))
+        return 1;
+    struct headend_l2_key ck = { .ifindex = oif, .vlan_id = vlan_id };
+    struct headend_entry *c = bpf_map_lookup_elem(&headend_l2_map, &ck);
+    if (!c || c->bd_id != bd_id)
+        return 1;
+
+    __u8 macs[2 * ETH_ALEN];
+    __builtin_memcpy(macs, eth, sizeof(macs));
+    if (bpf_xdp_adjust_head(ctx, -(int)sizeof(struct vlan_hdr)))
+        return 0;
+    data = (void *)(long)ctx->data;
+    data_end = (void *)(long)ctx->data_end;
+    // The EtherType stays where it was, behind the new tag.
+    if (data + ETH_HLEN + sizeof(struct vlan_hdr) > data_end)
+        return 0;
+    __builtin_memcpy(data, macs, sizeof(macs));
+    __be16 *tag = data + sizeof(macs);
+    tag[0] = bpf_htons(ETH_P_8021Q);
+    tag[1] = bpf_htons(vlan_id & 0x0fff);
+    return 1;
+}
+
+// Send a frame to its local FDB port dst.oif, unless es leaves that port out
+// (drop). A device es's table does not know is flooded to the ports left
+// in, as for a miss. An untagged frame gets the tag of the entry's circuit
+// (fdb_push_circuit_vlan).
+static __always_inline int fdb_forward_local(
+    struct xdp_md *ctx,
+    __u16 bd_id,
+    union fdb_forward dst,
     const struct dt2m_es *es)
 {
+    __u32 oif = dst.oif;
     if (es && es->t) {
         int v = bd_es_port_verdict(es->t, oif, es->masks);
         if (v == ES_RX_NOT_A_PORT) {
@@ -202,6 +243,8 @@ static __always_inline int fdb_forward_local(
             return xdp_drop_ctx(ctx, STATS_NON_DF_DROP);
         }
     }
+    if (dst.vlan_id != 0 && !fdb_push_circuit_vlan(ctx, bd_id, oif, dst.vlan_id))
+        return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
     DEBUG_PRINT("FDB: hit local, redirect to ifindex %d\n", oif);
     return xdp_redirect_dev(ctx, oif);
 }
@@ -215,7 +258,8 @@ static __always_inline int fdb_forward_local(
 //
 // Returns:
 //   redirect to oif              on local FDB hit (fast path), unless es
-//                                leaves out its port (drop)
+//                                leaves out its port (drop); an untagged
+//                                frame gets the tag of the entry's circuit
 //   handed to tc                 on FDB miss or remote hit with es
 //   devmap broadcast             on FDB miss or remote hit in an xdp-mode BD
 //   redirect to bridge_ifindex   on FDB miss or remote hit (when bridge configured)
@@ -239,7 +283,7 @@ static __always_inline int fdb_forward_l2(
         return fdb_flood_l2(ctx, bd_id, bridge_ifindex, es);
     union fdb_forward dst = fdb_read_forward(fdb);
     if (!dst.is_remote)
-        return fdb_forward_local(ctx, bd_id, dst.oif, es);
+        return fdb_forward_local(ctx, bd_id, dst, es);
     return fdb_flood_l2(ctx, bd_id, bridge_ifindex, es);
 }
 

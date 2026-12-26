@@ -208,9 +208,8 @@ type srPolicyTable struct {
 	// retainedMapIDs last failed, so that one failing the same way at every
 	// pass is logged once.
 	earlierFailures map[uint32]failureNote
-	// earlierPending is set when a start without graceful restart could not
-	// read the maps to remove the earlier run's entries (removeEarlierRun);
-	// the tracked pass tries again.
+	// earlierPending asks the tracked pass to scan the earlier run's
+	// entries again after a failed read or the last stale group deletion.
 	earlierPending bool
 	persister      *srPolicyPersister
 	// byID lets each probe registration retain its policy without

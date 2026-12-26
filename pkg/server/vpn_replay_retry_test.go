@@ -411,7 +411,8 @@ func TestVPNReplayerStop(t *testing.T) {
 	}
 }
 
-// A pass that fails after stop neither retries nor says it will.
+// stop waits for a pass that runs, and a pass that fails after stop neither
+// retries nor says it will.
 func TestVPNReplayerStopDuringPass(t *testing.T) {
 	core, logs := observer.New(zapcore.WarnLevel)
 	started, release := make(chan struct{}), make(chan struct{})
@@ -424,8 +425,18 @@ func TestVPNReplayerStopDuringPass(t *testing.T) {
 	}, zap.New(core))
 	r.requestTrackedAfterFailure()
 	waitClosed(t, started)
-	r.stop()
+	stopped := make(chan struct{})
+	go func() {
+		r.stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("stop returned while a pass still runs")
+	case <-time.After(50 * time.Millisecond):
+	}
 	close(release)
+	waitClosed(t, stopped)
 	waitReplayerIdle(t, r)
 	if calls != 1 || logs.Len() != 0 {
 		t.Errorf("passes = %d, log lines = %d; want 1 pass and no line", calls, logs.Len())

@@ -139,6 +139,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [l3vpn-2site-auto](examples/interop-clab/scenarios/l3vpn-2site-auto/README.md) | SRv6 L3VPN with auto-advertise (Vinbero ⇄ FRR)
 - [l3vpn-2site-gr](examples/interop-clab/scenarios/l3vpn-2site-gr/README.md) | Graceful restart (Vinbero ⇄ FRR)
 - [usid-l3vpn-2site](examples/interop-clab/scenarios/usid-l3vpn-2site/README.md) | Two-site SRv6 L3VPN over uSID (Vinbero ⇄ FRR)
+- [usid-te-3node](examples/interop-clab/scenarios/usid-te-3node/README.md) | SR Policy through a Linux uN (Vinbero → FRR → FRR)
 - [ecmp-2site](examples/interop-clab/scenarios/ecmp-2site/README.md) | ECMP path groups and prober fast reroute (Vinbero ⇄ FRR ×2)
 - [sr-policy-2site](examples/interop-clab/scenarios/sr-policy-2site/README.md) | Color-based SR Policy steering (Vinbero ⇄ FRR)
 - [sr-policy-bgp-2site](examples/interop-clab/scenarios/sr-policy-bgp-2site/README.md) | Edge-to-edge SR Policy exchange and TE (Vinbero ⇄ Vinbero)
