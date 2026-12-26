@@ -159,3 +159,36 @@ func TestDecapVRFChangeDoesNotWithdrawExistingAdvertisements(t *testing.T) {
 		t.Fatal("a refused decap VRF change withdrew the advertisement or released the SID")
 	}
 }
+
+// The same declaration is taken for a SID kept from a replaced instance: the
+// route naming it goes first, and the SID gets another address. Once the new
+// instance has declared the SID it is that instance's, and refused as ever.
+func TestDecapVRFChangeOfAKeptSID(t *testing.T) {
+	for _, declaredFirst := range []bool{false, true} {
+		f := newSIDDependencyFixture(t)
+		f.sids.grants, f.sids.resolveVRF = newFakeGrantOps(), byIfindex(func(string) (uint32, error) { return 7, nil })
+		f.sids.MarkAwaitingRedeclare(ownerA, time.Now())
+		declare := func(seq uint64, vrf string) error {
+			return f.ops.applyTransaction(&applyTxn{
+				kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID,
+				sids: []LocalSID{{Name: "self", Locator: "main", Slot: 33, DecapVRF: vrf}}, seq: seq,
+			})
+		}
+		if declaredFirst {
+			if err := declare(1, ""); err != nil {
+				t.Fatal(err)
+			}
+		}
+		err := declare(2, testVRF)
+		if declaredFirst != errors.Is(err, ErrDecapVRFChanged) || !declaredFirst && err != nil {
+			t.Fatalf("declared first %v: err %v", declaredFirst, err)
+		}
+		f.assertReferencesOwned(t)
+		if kept := f.sids.OwnsSID(ownerA, f.oldSID); kept != declaredFirst || f.sids.LiveCount(ownerA) != 1 {
+			t.Fatalf("declared first %v: the old address is held %v, %d SIDs", declaredFirst, kept, f.sids.LiveCount(ownerA))
+		}
+		if n := f.advertisements.LiveCount(ownerA); (n == 1) != declaredFirst {
+			t.Fatalf("declared first %v: %d routes", declaredFirst, n)
+		}
+	}
+}
