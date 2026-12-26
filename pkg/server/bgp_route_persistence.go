@@ -40,6 +40,7 @@ func canonicalizeRD(target any, rd string) string {
 type bgpRoutePersistence struct {
 	mu         sync.RWMutex
 	store      BgpRouteStore
+	byService  map[netip.Addr]map[any]struct{}
 	vpn        map[bgp.RouteKey]netresource.ManagedBgpVpnRoute
 	unicast    map[string]netresource.ManagedBgpUnicastRoute
 	srPolicy   map[bgp.SRPolicyKey]netresource.ManagedBgpSrPolicy
@@ -97,7 +98,7 @@ func mapValues[K comparable, V any](m map[K]V) []V {
 
 func persistRecordRestored[K comparable, V any](p *bgpRoutePersistence, m map[K]V, k K, v V) {
 	p.mu.Lock()
-	m[k] = v
+	setRouteRecordLocked(p, m, k, v, true)
 	p.mu.Unlock()
 }
 
@@ -118,15 +119,11 @@ func persistBgpUpsert[K comparable, V any](b *routeBatch, p *bgpRoutePersistence
 	p.mu.Lock()
 	prev, hadPrev := m[key]
 	dropUnrestored(b, &p.mu, unrestored, match)
-	m[key] = val
+	setRouteRecordLocked(p, m, key, val, true)
 	p.mu.Unlock()
 	b.change(func() {
 		p.mu.Lock()
-		if hadPrev {
-			m[key] = prev
-		} else {
-			delete(m, key)
-		}
+		setRouteRecordLocked(p, m, key, prev, hadPrev)
 		p.mu.Unlock()
 	}, func(ctx context.Context) error { return rollback(ctx, key, prev, hadPrev) })
 }
@@ -157,7 +154,7 @@ func (d bgpDeletion[K, V]) reinsert(b *routeBatch) {
 	}
 	d.p.mu.Lock()
 	if d.hadPrev {
-		d.m[d.key] = d.prev
+		setRouteRecordLocked(d.p, d.m, d.key, d.prev, true)
 	}
 	*d.unrestored = append(*d.unrestored, d.removed...)
 	d.p.mu.Unlock()
@@ -181,10 +178,10 @@ func persistBgpDelete[K comparable, V any](b *routeBatch, p *bgpRoutePersistence
 	if !d.hadPrev {
 		return d
 	}
-	delete(m, key)
+	setRouteRecordLocked(p, m, key, d.prev, false)
 	b.change(func() {
 		p.mu.Lock()
-		m[key] = d.prev
+		setRouteRecordLocked(p, m, key, d.prev, true)
 		p.mu.Unlock()
 	}, nil)
 	return d
@@ -504,14 +501,9 @@ func (s *BgpRouteServer) restoreEVPNPrefixes(ctx context.Context, saved *netreso
 	var errs []error
 	for _, r := range saved.EvpnPrefix {
 		rd := canonicalizeRD(s.evpn, r.RD)
-		route, err := s.buildEvpnPrefixRoute(
-			rd, r.RouteTargets, r.ESI, r.EthernetTag,
-			r.Prefix, r.GWIPAddr, r.SID, r.NextHop,
-			r.Color, r.RouterMAC, r.EndpointBehavior,
-		)
-		if err == nil {
-			err = s.evpn.PushEVPNIPPrefix(ctx, route)
-		}
+		next := r
+		next.RD = rd
+		route, err := s.pushSavedPrefix(ctx, next)
 		if err != nil {
 			persistAppendUnrestored(s.persist, &s.persist.unrestored.EvpnPrefix, r)
 			errs = append(errs, fmt.Errorf("restore bgp evpn-prefix %s: %w", evpnPrefixTrigger(r.RD, r.EthernetTag, r.Prefix), err))
@@ -528,14 +520,9 @@ func (s *BgpRouteServer) restoreEVPNMacAndImet(ctx context.Context, saved *netre
 	var errs []error
 	for _, r := range saved.EvpnMac {
 		rd := canonicalizeRD(s.evpn, r.RD)
-		route, err := advertiseEvpnMacFromFields(
-			rd, r.RouteTargets, r.ESI, r.EthernetTag, r.MAC, r.IPAddr,
-			r.SID, r.L3SID, r.L3RouteTargets, r.RouterMAC, r.L3EndpointBehavior, r.NextHop,
-		)
-		if err == nil {
-			s.populateEvpnMacSIDAttrs(&route)
-			err = s.evpn.PushEVPNMac(ctx, route)
-		}
+		next := r
+		next.RD = rd
+		route, err := s.pushSavedMac(ctx, next)
 		if err != nil {
 			persistAppendUnrestored(s.persist, &s.persist.unrestored.EvpnMac, r)
 			errs = append(errs, fmt.Errorf("restore bgp evpn-mac %s: %w", evpnMacTrigger(r.RD, r.EthernetTag, r.MAC, r.IPAddr), err))
@@ -548,12 +535,9 @@ func (s *BgpRouteServer) restoreEVPNMacAndImet(ctx context.Context, saved *netre
 	}
 	for _, r := range saved.EvpnImet {
 		rd := canonicalizeRD(s.evpn, r.RD)
-		st, beh := s.evpnL2SIDAttrs(r.SID, bgp.BehaviorEndDT2MReplaceCSID)
-		route := bgp.EVPNRoute{
-			Type: bgp.EVPNRouteTypeInclusiveMulticast, RD: rd, RTs: slices.Clone(r.RouteTargets),
-			EthernetTag: r.EthernetTag, SRv6SID: r.SID, SIDStructure: st, EndpointBehavior: beh, NextHop: r.NextHop,
-		}
-		if err := s.evpn.PushEVPNInclusiveMulticast(ctx, route); err != nil {
+		next := r
+		next.RD = rd
+		if err := s.pushSavedImet(ctx, next); err != nil {
 			persistAppendUnrestored(s.persist, &s.persist.unrestored.EvpnImet, r)
 			errs = append(errs, fmt.Errorf("restore bgp evpn-imet %s: %w", evpnImetTrigger(r.RD, r.EthernetTag), err))
 			continue
@@ -594,19 +578,14 @@ func (s *BgpRouteServer) restoreEVPNEsAndAd(ctx context.Context, saved *netresou
 			continue
 		}
 		rd := canonicalizeRD(s.evpn, r.RD)
-		st, beh := s.evpnL2SIDAttrs(r.SID, bgp.BehaviorEndDT2UReplaceCSID)
-		route := bgp.EVPNRoute{
-			Type: bgp.EVPNRouteTypeEthernetAD, RD: rd, RTs: slices.Clone(r.RouteTargets),
-			ESI: esi, EthernetTag: r.EthernetTag, SRv6SID: r.SID, SIDStructure: st, EndpointBehavior: beh,
-			NextHop: r.NextHop, SingleActive: r.SingleActive,
-		}
-		if err := s.evpn.PushEVPNEthernetAD(ctx, route); err != nil {
+		key := bgp.EVPNADKey{RD: rd, ESI: esi, EthernetTag: r.EthernetTag}
+		if err := s.pushSavedAd(ctx, key, r); err != nil {
 			persistAppendUnrestored(s.persist, &s.persist.unrestored.EvpnAd, r)
 			errs = append(errs, fmt.Errorf("restore bgp evpn-ad %s: %w", evpnAdTrigger(r.RD, r.ESI, r.EthernetTag), err))
 			continue
 		}
 		r.RD = rd
-		persistRecordRestored(s.persist, s.persist.evpnAd, bgp.EVPNADKey{RD: rd, ESI: esi, EthernetTag: r.EthernetTag}, r)
+		persistRecordRestored(s.persist, s.persist.evpnAd, key, r)
 	}
 	return errs
 }
@@ -676,6 +655,40 @@ func (s *BgpRouteServer) rollbackSrPolicy(ctx context.Context, key bgp.SRPolicyK
 	return s.srPolicy.WithdrawPolicy(ctx, key)
 }
 
+func (s *BgpRouteServer) pushSavedPrefix(ctx context.Context, r netresource.ManagedBgpEvpnPrefix) (bgp.EVPNRoute, error) {
+	route, err := s.buildEvpnPrefixRoute(
+		r.RD, r.RouteTargets, r.ESI, r.EthernetTag,
+		r.Prefix, r.GWIPAddr, r.SID, r.NextHop,
+		r.Color, r.RouterMAC, r.EndpointBehavior,
+	)
+	if err == nil {
+		err = s.evpn.PushEVPNIPPrefix(ctx, route)
+	}
+	return route, err
+}
+
+func (s *BgpRouteServer) pushSavedMac(ctx context.Context, r netresource.ManagedBgpEvpnMac) (bgp.EVPNRoute, error) {
+	route, err := advertiseEvpnMacFromFields(
+		r.RD, r.RouteTargets, r.ESI, r.EthernetTag, r.MAC, r.IPAddr,
+		r.SID, r.L3SID, r.L3RouteTargets, r.RouterMAC, r.L3EndpointBehavior, r.NextHop,
+	)
+	if err == nil {
+		s.populateEvpnMacSIDAttrs(&route)
+		err = s.evpn.PushEVPNMac(ctx, route)
+	}
+	return route, err
+}
+
+func (s *BgpRouteServer) pushSavedAd(ctx context.Context, key bgp.EVPNADKey, r netresource.ManagedBgpEvpnAd) error {
+	st, beh := s.evpnL2SIDAttrs(r.SID, bgp.BehaviorEndDT2UReplaceCSID)
+	route := bgp.EVPNRoute{
+		Type: bgp.EVPNRouteTypeEthernetAD, RD: key.RD, RTs: slices.Clone(r.RouteTargets),
+		ESI: key.ESI, EthernetTag: r.EthernetTag, SRv6SID: r.SID, SIDStructure: st, EndpointBehavior: beh,
+		NextHop: r.NextHop, SingleActive: r.SingleActive,
+	}
+	return s.evpn.PushEVPNEthernetAD(ctx, route)
+}
+
 func (s *BgpRouteServer) rollbackEvpnMac(ctx context.Context, key bgp.EVPNMACKey, prev netresource.ManagedBgpEvpnMac, hadPrev bool) error {
 	if hadPrev {
 		if route, err := advertiseEvpnMacFromFields(
@@ -694,12 +707,15 @@ func (s *BgpRouteServer) rollbackEvpnImet(ctx context.Context, key bgp.EVPNMcast
 	if !hadPrev {
 		return wdErr
 	}
+	return errors.Join(wdErr, s.pushSavedImet(ctx, prev))
+}
+
+func (s *BgpRouteServer) pushSavedImet(ctx context.Context, prev netresource.ManagedBgpEvpnImet) error {
 	st, beh := s.evpnL2SIDAttrs(prev.SID, bgp.BehaviorEndDT2MReplaceCSID)
-	pushErr := s.evpn.PushEVPNInclusiveMulticast(ctx, bgp.EVPNRoute{
+	return s.evpn.PushEVPNInclusiveMulticast(ctx, bgp.EVPNRoute{
 		Type: bgp.EVPNRouteTypeInclusiveMulticast, RD: prev.RD, RTs: slices.Clone(prev.RouteTargets),
 		EthernetTag: prev.EthernetTag, SRv6SID: prev.SID, SIDStructure: st, EndpointBehavior: beh, NextHop: prev.NextHop,
 	})
-	return errors.Join(wdErr, pushErr)
 }
 
 func (s *BgpRouteServer) rollbackEvpnEs(ctx context.Context, key bgp.EVPNESKey, prev netresource.ManagedBgpEvpnEs, hadPrev bool) error {

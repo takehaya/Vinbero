@@ -82,6 +82,12 @@ func (x mupSIDIndex[V]) remove(key mupLocalKey) {
 // values.
 func (x mupSIDIndex[V]) covered(prefixes []netip.Prefix) map[mupLocalKey]V {
 	out := map[mupLocalKey]V{}
+	if len(prefixes) == 1 && prefixes[0].Bits() == 128 {
+		for key, v := range x.bySID[prefixes[0].Addr()] {
+			out[key] = v
+		}
+		return out
+	}
 	for sid, routes := range x.bySID {
 		if !containsAny(prefixes, sid) {
 			continue

@@ -79,12 +79,26 @@ type ServiceSIDStore interface {
 // same VRF or bridge domain and locator. A nil *ServiceSIDRecords records
 // nothing.
 type ServiceSIDRecords struct {
-	mu       sync.Mutex
-	store    ServiceSIDStore
-	logger   *zap.Logger
-	recs     map[netip.Addr]ServiceSIDRecord
-	byKey    map[serviceSIDKey]map[netip.Addr]struct{}
-	reserved map[serviceSIDKey]reservedServiceSID
+	mu          sync.Mutex
+	store       ServiceSIDStore
+	logger      *zap.Logger
+	recs        map[netip.Addr]ServiceSIDRecord
+	byKey       map[serviceSIDKey]map[netip.Addr]struct{}
+	reserved    map[serviceSIDKey]reservedServiceSID
+	onReinstall func(netip.Addr)
+}
+
+// SetReinstallHook registers the operator route handler before export starts.
+// A saved REPLACE SID can come back with a different prefix length. Call
+// after installation, outside the records and SID map locks.
+func (r *ServiceSIDRecords) SetReinstallHook(f func(netip.Addr)) {
+	r.onReinstall = f
+}
+
+func (r *ServiceSIDRecords) reinstalled(sid netip.Addr) {
+	if r != nil && r.onReinstall != nil {
+		r.onReinstall(sid)
+	}
 }
 
 // NewServiceSIDRecords loads the records of the earlier run from store.

@@ -433,6 +433,9 @@ func (r *RetainedSIDs) takeBackLocked(sid netip.Addr, k retainedSID, inst servic
 	inst.keys[sid] = k.key
 	delete(r.kept, sid)
 	r.adopted[sid] = k
+	if loc.Behavior == locator.BehaviorReplaceCSID {
+		inst.records.reinstalled(sid)
+	}
 	return true
 }
 

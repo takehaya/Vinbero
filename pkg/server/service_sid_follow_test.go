@@ -1,0 +1,131 @@
+package server
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"testing"
+
+	"connectrpc.com/connect"
+	"go.uber.org/zap"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp/export"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
+)
+
+type serviceSIDFixture struct{}
+
+func (serviceSIDFixture) Resolve(string) (uint32, uint32, error)                { return 10, 100, nil }
+func (serviceSIDFixture) ServiceSIDRecords() []export.ServiceSIDRecord          { return nil }
+func (serviceSIDFixture) SaveServiceSIDRecords([]export.ServiceSIDRecord) error { return nil }
+
+func TestOperatorRouteFollowsServiceSIDFallback(t *testing.T) {
+	ops := sidRuleMapOps(t)
+	locs := locator.NewManager()
+	locs.SetSIDIndex(ops)
+	loc := locator.Locator{Name: "rep", Prefix: netip.MustParsePrefix("fd00:aabb:ccdd:1111::/64"),
+		BlockLen: 48, NodeLen: 16, FunctionLen: 16, ArgumentLen: 48,
+		Behavior: locator.BehaviorReplaceCSID, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe}
+	if err := locs.Add(&loc); err != nil {
+		t.Fatal(err)
+	}
+	log := zap.NewNop()
+	records := export.NewServiceSIDRecords(serviceSIDFixture{}, log)
+	bindings := vrfbgp.NewManager()
+	e := export.New(&fakeAdvertiser{}, ops, locs, bindings, serviceSIDFixture{}, "2001:db8::1", export.UnderlayConfig{}, log)
+	e.SetServiceSIDRecords(records)
+	defer e.Close()
+	binding := vrfbgp.Binding{VRFName: "blue", VRFID: 3, VRFSaved: true, RD: "65000:100", ExportRTs: []string{"65000:100"}, Redistribute: []string{"static"}, DefaultLocator: loc.Name}
+	if err := e.AddVRF(binding); err != nil {
+		t.Fatal(err)
+	}
+	fa := &fakeAdvertiser{}
+	s := NewBgpRouteServer(fa, nil, nil, nil, bindings, locs)
+	s.SetSidFunctionReader(ops, log)
+	srv := &Server{bgpRouteSrv: s, mupSrv: NewMupServer(nil, "", 0, bindings, locs)}
+	records.SetReinstallHook(srv.FollowServiceSID)
+	const sid = "fd00:aabb:ccdd:1111:10::"
+	req := connect.NewRequest(&v1.BgpAdvertiseVpnRequest{Routes: []*v1.BgpVpnRoute{{
+		Family: "vpnv4", Prefix: "10.1.0.0/24", Rd: "65000:200", RouteTargets: []string{"65000:200"},
+		Srv6Sid: sid, NextHop: "2001:db8::1",
+	}}})
+	resp, err := s.BgpAdvertiseVpn(context.Background(), req)
+	if err != nil || len(fa.vpn) != 1 || fa.vpn[0].SIDStructure.ArgumentLen != 48 {
+		t.Fatalf("advertise: %v %v %+v", resp, err, fa.vpn)
+	}
+	// Outside the container indices, but inside the function range. The
+	// existing service still works. A rebind must restore it at /128.
+	if err := ops.CreateSidFunction(sid+"9/128", &bpf.SidFunctionEntry{Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END)}, nil, bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	binding.RD = "65000:101"
+	if err := e.AddVRF(binding); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]bool{sid + "/128": true, sid + "/80": false} {
+		if _, ok, err := ops.GetSidFunctionExact(p); err != nil || ok != want {
+			t.Fatalf("after rebind %s present=%t, want %t: %v", p, ok, want, err)
+		}
+	}
+	if got := fa.vpn[len(fa.vpn)-1]; got.SIDStructure.ArgumentLen != 0 || got.Key() != fa.vpn[0].Key() {
+		t.Fatalf("operator route after /128 fallback: %+v", got)
+	}
+}
+
+func TestServiceSIDRouteIndexFollowsSavedChanges(t *testing.T) {
+	ctx := context.Background()
+	fa := &fakeAdvertiser{}
+	s := NewBgpRouteServer(fa, nil, nil, nil, nil, nil)
+	store := &toggledBgpRouteStore{}
+	s.SetStore(store)
+	srv := &Server{bgpRouteSrv: s, mupSrv: NewMupServer(nil, "", 0, nil, nil)}
+	const a, b = "fd00:1::", "fd00:2::"
+	advertise := func(sid string) {
+		t.Helper()
+		resp, err := s.BgpAdvertiseVpn(ctx, connect.NewRequest(&v1.BgpAdvertiseVpnRequest{Routes: []*v1.BgpVpnRoute{{
+			Family: "vpnv4", Prefix: "10.1.0.0/24", Rd: "65000:200", Srv6Sid: sid, NextHop: "2001:db8::1",
+		}}}))
+		if err != nil || (len(resp.Msg.Errors) > 0) != store.fail {
+			t.Fatalf("advertise: %v %v", resp, err)
+		}
+	}
+	check := func(want string) {
+		t.Helper()
+		fa.vpn = nil
+		for _, sid := range []string{a, b} {
+			srv.FollowServiceSID(netip.MustParseAddr(sid))
+		}
+		if want == "" {
+			if len(fa.vpn) != 0 || len(s.persist.byService) != 0 {
+				t.Fatalf("index after withdrawal: %+v, pushed %+v", s.persist.byService, fa.vpn)
+			}
+			return
+		}
+		if len(fa.vpn) != 1 || fa.vpn[0].SRv6SID != want {
+			t.Fatalf("pushed %+v, want only %s", fa.vpn, want)
+		}
+	}
+	advertise(a)
+	store.fail = true
+	advertise(b)
+	check(a)
+	store.fail = false
+	advertise(b)
+	check(b)
+	withdraw := connect.NewRequest(&v1.BgpWithdrawRequest{Keys: []*v1.BgpRouteKey{{
+		Family: "vpnv4", Prefix: "10.1.0.0/24", Rd: "65000:200",
+	}}})
+	fa.err = errors.New("withdraw failed")
+	if resp, err := s.BgpWithdraw(ctx, withdraw); err != nil || len(resp.Msg.Errors) != 1 {
+		t.Fatalf("failed withdrawal: %v %v", resp, err)
+	}
+	fa.err = nil
+	check(b)
+	if resp, err := s.BgpWithdraw(ctx, withdraw); err != nil || len(resp.Msg.Errors) != 0 {
+		t.Fatalf("withdrawal: %v %v", resp, err)
+	}
+	check("")
+}

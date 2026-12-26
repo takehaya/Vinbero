@@ -139,6 +139,9 @@ func (s serviceInstall) install(key serviceSIDKey, name string, id sidhold.Ident
 		}
 	}
 	s.keys[sid] = k
+	if sid == saved && loc.Behavior == locator.BehaviorReplaceCSID {
+		s.records.reinstalled(sid)
+	}
 	return sid, nil
 }
 
