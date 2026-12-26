@@ -220,7 +220,7 @@ binding の `redistribute` は、指定した kernel の protocol の経路だ�
 | Vinbero が VRF の table に足す `unreachable default` | しない | protocol が boot です ([vrf.md](vrf.md#kernel-device-facet)) |
 | protocol を指定せずに `ip route add` で追加した経路 | しない | 既定の protocol は `boot` です。手動で追加する経路を `static` で再配布するには `proto static` を指定します。 |
 
-同じ prefix に複数の経路があるときは、対象の経路が 1 つでも残っている間はその prefix を広報します。
+同じ prefix に複数の経路があるときは、対象の経路が 1 つでも残っている間はその prefix を広報します。IPv6 の multipath 経路は、leg の protocol をそろえてください。kernel はこの経路をそのうち 1 つの protocol で列挙するので、leg ごとに protocol が違うと、`redistribute` が名指しした protocol の leg を見落とします。
 
 binding の RT は family と方向ごとに持ちます。`vinbero vrf-bgp update` は、RT のフラグが指定した family と方向だけを置き換え、残りは保存済みの値のままにします。`--import-rts` は vpnv4 と vpnv6 の import を、`--export-rts` は同じ 2 つの family の export を、`--rt FAMILY:RT[:DIRECTION]` はその family のその方向 (省略時は両方向) を置き換えます。`--import-rts ""` のように空の値を渡すと、その方向の RT を消します。`vrf-bgp bind` は binding 全体を置き換えるので、一部だけを変えるときは `update` を使います。`--rt` と `--import-rts` / `--export-rts` は併用できません。API でも、`families` と食い違う `import_rts` / `export_rts` を持つ要求は、一覧のほうが黙って捨てられないように拒否します。`VrfBgpList` で読んだ binding は両方を持ちますが、`families` だけを書き換えてそのまま `UpdateBinding` に送れます。ただし family をすべて消すときは、`import_rts` / `export_rts` も空にします。`families` が空の要求では、残した一覧が vpnv4 と vpnv6 の RT として展開されるためです。読んだままの一覧は、サーバーが持つ一覧と同じ間だけ受け付けます。`families` を変えた要求を送り直すときは、binding を読み直すか、`import_rts` / `export_rts` を空にします。`update` は保存済みの binding を読んでから全体を送るので、その間にほかの操作が変えた内容は上書きされます。同時に変更しうるときは `vrf-bgp rt add` / `rt remove` を使います。
 
