@@ -40,6 +40,21 @@ func (s *builtinScan) retract(ev bgp.RouteEvent) {
 	v.dispatchLocked(v.state.retract(s.state, ev, v.claimed))
 }
 
+// Only the walk appends keys. A live event can complete a pending plan,
+// so check it under the view lock and release the lock between groups.
+func (s *builtinScan) finish() {
+	for _, key := range s.state.keys {
+		s.finishGroup(key)
+	}
+}
+
+func (s *builtinScan) finishGroup(key string) {
+	v := s.view
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.dispatchLocked(v.state.finishRetraction(s.state, key, v.claimed))
+}
+
 func (d *Demux) newBuiltinView(h bgp.RouteHandler) *builtinView {
 	state := newBuiltinDeliveryState(forwardingKey)
 	state.vrfs = d.vpnPlacement

@@ -46,7 +46,7 @@ const (
 //     entry pointing here is a control-plane pointer MAC learning leaves
 //     alone.
 //   - [UnicastPeerIndexBase, +MaxUnicastPeersPerBd): known-unicast peers,
-//     RT2 (End.DT2U) and plugin unicast-only peers (FloodExclude set). They
+//     RT2 (End.DT2U) and plugin unicast-only peers (HeadendFlagFloodExclude set). They
 //     are never flooded to and do not take a flood slot.
 const (
 	MaxBumNexthops       = 32
@@ -103,10 +103,10 @@ var (
 )
 
 // PeerRangeFor is the range a new peer is allocated from: the unicast range
-// for an entry that is never flooded to (FloodExclude), the flood slots
+// for an entry that is never flooded to (HeadendFlagFloodExclude), the flood slots
 // otherwise.
 func PeerRangeFor(entry *HeadendEntry) BdPeerRange {
-	if entry != nil && entry.FloodExclude != 0 {
+	if entry != nil && entry.Flags&HeadendFlagFloodExclude != 0 {
 		return UnicastPeerRange
 	}
 	return FloodPeerRange
@@ -208,6 +208,9 @@ type MapOperations struct {
 	fdbOwners         *entryOwnerMap
 	bdPeerOwners      *entryOwnerMap
 	controlLifecycle  sync.Mutex
+	// Both ageing and LearnFdb publish under controlLifecycle. The watcher
+	// can read the latest observation without holding that lock to log it.
+	fdbUsage atomic.Pointer[fdbObservation]
 	// staticFdbOifs holds at least every oif a local static FDB entry of
 	// the RPC names, and those of unowned entries the last walk saw
 	// (fdb_static_oif.go); nil until DeleteStaticFdbWhere has walked the
@@ -282,6 +285,8 @@ type MapOperations struct {
 	// holds it for one walk. The operator RPCs and the BGP and plugin
 	// reconcilers share no lock above this layer.
 	headendLifecycle sync.Mutex
+	localMu          sync.Mutex // protects only the index, never held over a map operation
+	locals           map[uint32]*bart.Lite
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
@@ -2377,7 +2382,7 @@ func (m *MapOperations) sidSnapshotLocked(prefix string, entry SidFunctionEntry)
 
 // ===== Stats Map Operations =====
 
-const StatsMax = 55
+const StatsMax = 56
 
 var StatsCounterName = [StatsMax]string{
 	"RX_PACKETS", "PASS", "DROP", "REDIRECT", "ABORTED",
@@ -2398,6 +2403,7 @@ var StatsCounterName = [StatsMax]string{
 	"SLOT_EMPTY_DROP", "SEGMENTS_LEFT_DROP", "L2_NO_FLOOD_DROP",
 	"LOCAL_HANDOFF_DROP",
 	"BUM_TC_COPY_DROP", "BUM_TC_CLONE_FAIL",
+	"HOP_LIMIT_KERNEL",
 }
 
 type AggregatedStats struct {
@@ -2554,6 +2560,8 @@ func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, en
 	if err != nil {
 		return err
 	}
+	prefix := netip.PrefixFrom(netip.AddrFrom4(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
+	entry = m.withLocalCover(vrfID, prefix, entry)
 	return putMainAndOwner(m.objs.HeadendV4Map, m.headendV4Owners, key, entry, owner, alreadyOwned, "headend v4", nil, m)
 }
 
@@ -2986,6 +2994,8 @@ func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, en
 	if err != nil {
 		return err
 	}
+	prefix := netip.PrefixFrom(netip.AddrFrom16(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
+	entry = m.withLocalCover(vrfID, prefix, entry)
 	return putMainAndOwner(m.objs.HeadendV6Map, m.headendV6Owners, key, entry, owner, alreadyOwned, "headend v6", nil, m)
 }
 
@@ -3955,7 +3965,7 @@ func (m *MapOperations) LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs
 func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) ([]AgedFdbEntry, error) {
 	m.controlLifecycle.Lock()
 	defer m.controlLifecycle.Unlock()
-	now, toDelete, err := m.agedFdbKeysLocked(maxAgeNs, scope)
+	now, toDelete, entries, err := m.agedFdbKeysLocked(maxAgeNs, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -3970,20 +3980,56 @@ func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEnt
 			deleted = append(deleted, aged)
 		}
 	}
+	m.observeFdbLocked(entries - len(deleted))
 	return deleted, nil
 }
 
-// agedFdbKeysLocked scans the FDB for the dynamic entries older than
-// maxAgeNs that scope (nil: every entry) accepts, and returns them with the
-// time it measured their age against. The caller holds controlLifecycle.
-func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) (uint64, []FdbKey, error) {
+type fdbObservation struct {
+	entries    int
+	refusalSeq uint64
+}
+
+// observeFdbLocked publishes the count and the refusal sequence together.
+// A walk can finish before the watcher handles a refused insert. Keep the
+// sequence across walks so it can still report that failure before recovery.
+// The caller holds controlLifecycle.
+func (m *MapOperations) observeFdbLocked(entries int) {
+	var seq uint64
+	if prev := m.fdbUsage.Load(); prev != nil {
+		if prev.entries == entries {
+			return
+		}
+		seq = prev.refusalSeq
+	}
+	if entries < 0 {
+		seq++
+	}
+	m.fdbUsage.Store(&fdbObservation{entries, seq})
+}
+
+// FdbMapUsage reports the latest ageing count (-1 after E2BIG), capacity
+// and the sequence of refused inserts. Consecutive refusals share a number.
+func (m *MapOperations) FdbMapUsage() (entries, capacity int, refusalSeq uint64) {
+	if obs := m.fdbUsage.Load(); obs != nil {
+		return obs.entries, int(m.objs.FdbMap.MaxEntries()), obs.refusalSeq
+	}
+	return 0, 0, 0
+}
+
+// agedFdbKeysLocked counts all entries, including static and owned ones,
+// and selects dynamic entries older than maxAgeNs that scope accepts.
+// controlLifecycle serializes deletions. The count is best effort because
+// XDP can learn during the walk.
+func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) (uint64, []FdbKey, int, error) {
 	var key FdbKey
 	var entry FdbEntry
 	iter := m.objs.FdbMap.Iterate()
 
 	now := CurrentKtimeNs()
 	var toDelete []FdbKey
+	entries := 0
 	for iter.Next(&key, &entry) {
+		entries++
 		if entry.IsStatic != 0 || entry.LastSeen == 0 {
 			continue
 		}
@@ -3995,9 +4041,9 @@ func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, Fd
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return now, nil, fmt.Errorf("failed to iterate fdb map: %w", err)
+		return now, nil, 0, fmt.Errorf("failed to iterate fdb map: %w", err)
 	}
-	return now, toDelete, nil
+	return now, toDelete, entries, nil
 }
 
 // deleteAgedFdbEntryLocked deletes the FDB entry k and its owner record if

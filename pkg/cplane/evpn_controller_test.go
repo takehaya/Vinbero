@@ -149,7 +149,7 @@ func evpnManagerLifecycle(t *testing.T, backend string, maps evpnFixtureMaps) {
 			}
 			pk := bpf.BdPeerKey{BdId: 100, Index: value.PeerIndex}
 			p := peers[pk]
-			if p == nil || p.NumSegments != 1 || p.Segments[0] != netip.MustParseAddr("fd00:2::1").As16() || p.SrcAddr != netip.MustParseAddr("fd00:feed::1").As16() || p.FloodExclude != 1 || p.Mode != uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2) || peerOwners[pk] != bpf.OwnerPluginBundle("imet") {
+			if p == nil || p.NumSegments != 1 || p.Segments[0] != netip.MustParseAddr("fd00:2::1").As16() || p.SrcAddr != netip.MustParseAddr("fd00:feed::1").As16() || p.Flags&bpf.HeadendFlagFloodExclude == 0 || p.Mode != uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2) || peerOwners[pk] != bpf.OwnerPluginBundle("imet") {
 				t.Fatalf("wrong peer %+v owner=%s", p, peerOwners[pk])
 			}
 		}

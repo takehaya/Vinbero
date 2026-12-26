@@ -205,9 +205,10 @@ static __always_inline void tailcall_count_slot(const struct tailcall_ctx *tctx,
 
 // ========== Tail Call Epilogue ==========
 //
-// bpf_tail_call does not return, so vinbero_main's stats epilogue is never
-// reached from a tail call target. tailcall_epilogue records final-action
-// stats instead, and is declared __noinline so BPF_CALL instructions
+// A tail call replaces the current BPF frame. Dispatchers must inline
+// into vinbero_main: a target called from a subprogram could return to
+// vinbero_main and count the action twice. The target alone records the
+// final action here. This helper is __noinline so BPF_CALL instructions
 // referencing it are visible to the plugin validator (~2-5ns overhead).
 //
 // warn_unused_result catches `tailcall_epilogue(ctx, XDP_DROP);` (call

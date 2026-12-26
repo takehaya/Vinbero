@@ -31,7 +31,7 @@ func TestBootMigratesAnEarlierPeerLayout(t *testing.T) {
 	const asn = 65100
 	entry := func(floodExclude uint8, group uint32) *bpf.HeadendEntry {
 		segs, n, _ := bpf.ParseSegments([]string{"fd00:2::1"})
-		return &bpf.HeadendEntry{Mode: uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: n, Segments: segs, BdId: 100, FloodExclude: floodExclude, GroupId: group}
+		return &bpf.HeadendEntry{Mode: uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: n, Segments: segs, BdId: 100, Flags: floodExclude, GroupId: group}
 	}
 	// putPeer writes a peer the way the earlier layout's version did, past
 	// this version's index check.
@@ -169,12 +169,12 @@ func TestBootMigratesEarlierPeerLayoutUnderGracefulRestart(t *testing.T) {
 	segs, n, _ := bpf.ParseSegments([]string{"fd00:2::1"})
 	l2Entry := func(floodExclude uint8, group uint32) *bpf.HeadendEntry {
 		return &bpf.HeadendEntry{
-			Mode:         uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
-			NumSegments:  n,
-			Segments:     segs,
-			BdId:         100,
-			FloodExclude: floodExclude,
-			GroupId:      group,
+			Mode:        uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
+			NumSegments: n,
+			Segments:    segs,
+			BdId:        100,
+			Flags:       floodExclude,
+			GroupId:     group,
 		}
 	}
 	l3Entry := func() *bpf.HeadendEntry {

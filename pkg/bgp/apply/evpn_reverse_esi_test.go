@@ -390,7 +390,7 @@ func TestApplier_EVPNSharedReverseEntryFollowsBothPeers(t *testing.T) {
 		r := bpf.UnicastPeerRange
 		for idx := r.Base; idx < r.End(); idx++ {
 			if _, used := fh.bdPeers[bdPeerKey{100, idx}]; !used {
-				fh.bdPeers[bdPeerKey{100, idx}] = &bpf.HeadendEntry{FloodExclude: 1}
+				fh.bdPeers[bdPeerKey{100, idx}] = &bpf.HeadendEntry{Flags: bpf.HeadendFlagFloodExclude}
 			}
 		}
 		writes := fh.reverseWrites

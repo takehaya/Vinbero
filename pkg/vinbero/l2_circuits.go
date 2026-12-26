@@ -441,6 +441,13 @@ func (c *L2Circuits) restoreOne(r netresource.ManagedL2Circuit) (bool, error) {
 		return false, nil
 	}
 	entry, esi, _ := circuitEntry(r)
+	// A create refuses this now; a record saved before is kept, so the
+	// start does not fail over a circuit that never sent a frame.
+	if limit := bpf.MaxHeadendSegments(uint32(entry.Mode)); entry.BdId == 0 && int(entry.NumSegments) > limit {
+		c.logger.Warn("L2 headend circuit in the state file has more segments than its mode can put in front of a frame; it is restored, but every frame it encapsulates is dropped (delete it and create it again with fewer segments)",
+			zap.String("interface", r.Interface), zap.Uint16("vlan", r.VLAN), zap.String("mode", r.Mode),
+			zap.Int("segments", int(entry.NumSegments)), zap.Int("limit", limit))
+	}
 	if err := evpn.ValidateESI(esi); err != nil {
 		c.logger.Warn("L2 headend circuit in the state file has an ESI that BGP peers would reject; it is restored but the ESI is not advertised (delete the circuit and create it again with a valid ESI)",
 			zap.String("interface", r.Interface), zap.Uint16("vlan", r.VLAN), zap.String("esi", r.ESI), zap.Error(err))

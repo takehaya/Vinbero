@@ -394,6 +394,11 @@ func buildL2HeadendEntry(srcAddrStr string, segments []string, m uint8, bdID uin
 	if err != nil {
 		return nil, err
 	}
+	// Only a direct circuit depends entirely on XDP headroom. A BD
+	// peer can still receive BUM copies from tc with all ten segments.
+	if limit := bpf.MaxHeadendSegments(uint32(m)); bdID == 0 && int(numSegments) > limit {
+		return nil, fmt.Errorf("mode %s takes at most %d segments, got %d", modeName(v1.Srv6HeadendBehavior(m)), limit, numSegments)
+	}
 	return &bpf.HeadendEntry{
 		Mode:        m,
 		NumSegments: numSegments,

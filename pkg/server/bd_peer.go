@@ -12,14 +12,16 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"go.uber.org/zap"
 )
 
 type BdPeerServer struct {
 	mapOps *bpf.MapOperations
+	logger *zap.Logger
 }
 
 func NewBdPeerServer(mapOps *bpf.MapOperations) *BdPeerServer {
-	return &BdPeerServer{mapOps: mapOps}
+	return &BdPeerServer{mapOps: mapOps, logger: zap.NewNop()}
 }
 
 func (s *BdPeerServer) BdPeerCreate(
@@ -184,8 +186,26 @@ func (s *BdPeerServer) createPeer(peer *v1.BdPeer) error {
 	// peer the operator already created with the same entry and ESI keeps
 	// its slot: a repeated create succeeds without taking another one,
 	// which would send each BUM frame to the peer once more.
-	_, _, err = s.mapOps.CreateOperatorBdPeer(entry.BdId, entry, esi, remoteSrc)
-	return err
+	index, _, err := s.mapOps.CreateOperatorBdPeer(entry.BdId, entry, esi, remoteSrc)
+	if err != nil {
+		return err
+	}
+	s.warnPeerHeadroom(entry, index)
+	return nil
+}
+
+func (s *BdPeerServer) warnPeerHeadroom(entry *bpf.HeadendEntry, index uint16) {
+	mode := uint32(entry.Mode)
+	msg := "BD peer exceeds H.Encaps.L2 headroom in XDP: unicast and XDP flood copies can be dropped"
+	if isHeadendPluginSlot(entry.Mode) {
+		// A plugin handles unicast only. bum_egress.c uses the full SRH.
+		mode = uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+		msg = "BD peer uses a plugin slot: XDP flood copies can be dropped because the H.Encaps.L2 headers exceed XDP headroom"
+	}
+	if limit := bpf.MaxHeadendSegments(mode); int(entry.NumSegments) > limit {
+		s.logger.Warn(msg, zap.Uint16("bd_id", entry.BdId), zap.Uint16("index", index),
+			zap.Int("segments", int(entry.NumSegments)), zap.Int("limit", limit))
+	}
 }
 
 // bdPeerFreedReplay is the hook the map operations call when a bridge

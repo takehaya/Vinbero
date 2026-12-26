@@ -63,6 +63,12 @@ type ManagedBgpPeer struct {
 	AdminDown         bool                `json:"admin_down,omitempty"`
 	Auth              *ManagedBgpPeerAuth `json:"auth,omitempty"`
 	Bfd               *ManagedBgpPeerBfd  `json:"bfd,omitempty"`
+
+	PassiveSet      bool `json:"passive_set,omitempty"`
+	EbgpMultihopSet bool `json:"ebgp_multihop_set,omitempty"`
+	// nil keeps the legacy rule: a member with its own families uses
+	// its own ADD-PATH setting, even when false.
+	AddPathsSet *bool `json:"add_paths_receive_set,omitempty"`
 }
 
 func (p *ManagedBgpPeer) UnmarshalJSON(data []byte) error {
@@ -260,6 +266,10 @@ func cloneBgpPeers(in []ManagedBgpPeer) []ManagedBgpPeer {
 	out := make([]ManagedBgpPeer, len(in))
 	for i, p := range in {
 		p.Families = slices.Clone(p.Families)
+		if p.AddPathsSet != nil {
+			set := *p.AddPathsSet
+			p.AddPathsSet = &set
+		}
 		if p.Auth != nil {
 			a := *p.Auth
 			p.Auth = &a

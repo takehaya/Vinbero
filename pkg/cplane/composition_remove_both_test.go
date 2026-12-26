@@ -94,7 +94,7 @@ func TestRestoredEVPNHeldDespiteAnUplink(t *testing.T) {
 	f := earlierEVPNComposition(t)
 	owner := bpf.OwnerPluginBundle("compose")
 	other, _ := net.ParseMAC("02:00:00:00:00:0d")
-	idx, err := f.CreateBdPeerAtFreeIndexOwned(200, &bpf.HeadendEntry{NumSegments: 1, FloodExclude: 1}, [bpf.ESILen]byte{}, [16]byte{}, false, owner)
+	idx, err := f.CreateBdPeerAtFreeIndexOwned(200, &bpf.HeadendEntry{NumSegments: 1, Flags: bpf.HeadendFlagFloodExclude}, [bpf.ESILen]byte{}, [16]byte{}, false, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func flushKeepsOnlyThePeerOfAnFDBEntryItCannotRemove(t *testing.T) {
 	t.Helper()
 	f := newServiceFake()
 	owner := bpf.OwnerPluginBundle("compose")
-	entry := &bpf.HeadendEntry{NumSegments: 1, FloodExclude: 1}
+	entry := &bpf.HeadendEntry{NumSegments: 1, Flags: bpf.HeadendFlagFloodExclude}
 	mac1, _ := net.ParseMAC("02:00:00:00:00:01")
 	mac2, _ := net.ParseMAC("02:00:00:00:00:02")
 	var peers [2]bpf.BdPeerKey
@@ -332,7 +332,7 @@ func TestCompositionKeepsMovedMACsPastAFailedUplinkRemoval(t *testing.T) {
 func TestFlushRemovesPeersDespiteAnFDBRecordWithoutEntry(t *testing.T) {
 	f := newServiceFake()
 	owner := bpf.OwnerPluginBundle("compose")
-	entry := &bpf.HeadendEntry{NumSegments: 1, FloodExclude: 1}
+	entry := &bpf.HeadendEntry{NumSegments: 1, Flags: bpf.HeadendFlagFloodExclude}
 	for _, m := range []string{"02:00:00:00:00:01", "02:00:00:00:00:02"} {
 		mac, _ := net.ParseMAC(m)
 		idx, err := f.CreateBdPeerAtFreeIndexOwned(100, entry, [bpf.ESILen]byte{}, [16]byte{}, false, owner)
@@ -515,7 +515,7 @@ func TestFlushRemovesThePeersBesideOneItCannotRemove(t *testing.T) {
 	owner := bpf.OwnerPluginBundle("compose")
 	var peers []bpf.BdPeerKey
 	for _, bd := range []uint16{100, 200, 300} {
-		idx, err := f.CreateBdPeerAtFreeIndexOwned(bd, &bpf.HeadendEntry{NumSegments: 1, FloodExclude: 1}, [bpf.ESILen]byte{}, [16]byte{}, false, owner)
+		idx, err := f.CreateBdPeerAtFreeIndexOwned(bd, &bpf.HeadendEntry{NumSegments: 1, Flags: bpf.HeadendFlagFloodExclude}, [bpf.ESILen]byte{}, [16]byte{}, false, owner)
 		if err != nil {
 			t.Fatal(err)
 		}

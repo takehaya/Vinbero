@@ -142,7 +142,7 @@ func verifyBUMPass(t *testing.T, label string, pkt []byte, ret uint32, out []byt
 	if ret != XDP_PASS {
 		t.Fatalf("%s: ret=%d, want XDP_PASS", label, ret)
 	}
-	// XDP writes an 8-byte BUM metadata prefix ("VNBU" << 32 | vlan_id) before XDP_PASS.
+	// XDP writes an 8-byte BUM metadata prefix ("VNBU", sequence, VLAN) before XDP_PASS.
 	if len(out) < 8+len(pkt) {
 		t.Fatalf("%s: output len=%d too short for BUM meta + frame (%d)", label, len(out), 8+len(pkt))
 	}
@@ -962,7 +962,7 @@ func setupAsymmetricIRBEnv(t *testing.T, vlanID uint16, l2Mode vinberov1.Srv6Hea
 
 	if err := h.mapOps.CreateBdPeer(bd200, peerIdx, &HeadendEntry{
 		Mode: uint8(l2Mode), NumSegments: pe2Num,
-		SrcAddr: srcAddr, Segments: pe2Segs, BdId: bd200, FloodExclude: 1,
+		SrcAddr: srcAddr, Segments: pe2Segs, BdId: bd200, Flags: HeadendFlagFloodExclude,
 	}, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
 		t.Fatalf("CreateBdPeer(bd200): %v", err)
 	}

@@ -2817,10 +2817,11 @@ type CplaneInputGrant struct {
 	// on others.
 	RouteTargets []string `protobuf:"bytes,2,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`
 	// Up to 128 IPv4/IPv6 CIDR prefixes; required for ipv6_unicast and
-	// sr_policy_ipv6, forbidden on non-RD opaque families. A grant that sets
-	// prefixes matches only routes with a prefix: SR Policy routes carry none
-	// (so an sr_policy_ipv6 grant matches nothing today), and neither do
-	// opaque routes or EVPN routes other than RT5. Omit prefixes for those.
+	// sr_policy_ipv6, forbidden on non-RD opaque families. A prefix must
+	// cover the route prefix. An SR Policy endpoint counts as a /128, except
+	// that the null endpoint (::) matches only ::/0. MUP DSD addresses and
+	// T2ST endpoints count as host prefixes. Omit prefixes for opaque routes
+	// and EVPN routes other than RT5, which have no prefix to match.
 	Prefixes []string `protobuf:"bytes,3,rep,name=prefixes,proto3" json:"prefixes,omitempty"`
 	// Up to 128 peer addresses or CIDR prefixes; required for non-RT families
 	// (ipv6_unicast, sr_policy_ipv6, and non-RD opaque families).

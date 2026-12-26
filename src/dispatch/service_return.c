@@ -416,7 +416,7 @@ int tailcall_service_return_am(struct xdp_md *ctx)
 // Return-path front door. Returns -1 when {ifindex, vlan} is not a proxy
 // IFACE-IN (caller continues the normal pipeline) or an XDP action.
 // eth_proto is the ethertype at l3_offset (inner proto for VLAN frames).
-static __noinline int try_service_return(
+static __always_inline int try_service_return(
     struct xdp_md *ctx,
     __u32 ifindex,
     __u16 vlan_id,
