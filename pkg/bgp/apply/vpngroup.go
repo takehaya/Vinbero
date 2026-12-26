@@ -36,8 +36,8 @@ const (
 )
 
 // refusedReplayDelay is how long routes refused a destination wait at most
-// for a batch of room after a retirement: when it runs out and a slot is
-// still free, their families are replayed (Applier.armRefusedReplayLocked).
+// for a batch of room after a retirement: when it runs out, their families
+// are replayed (Applier.armRefusedReplayLocked).
 var refusedReplayDelay = 10 * time.Second
 
 // vpnDestKey is what paths aggregate onto: one ECMP group per {VRF, family,
@@ -688,8 +688,11 @@ func (t *vpnGroupTable) replayRefused(free int) {
 // armRefusedReplayLocked ends, after refusedReplayDelay, the wait of refused
 // routes for a batch of room: in a network that withdraws fewer prefixes
 // than were refused, or none after a few, the routes that fit would wait
-// otherwise until the next withdrawal. If a slot is still free then, their
-// families are replayed. Callers hold vpnMu.
+// otherwise until the next withdrawal. Their families are replayed then even
+// when the table has filled up again: a refused path of a prefix written
+// meanwhile needs no slot. Only another retirement arms the timer again, so a
+// table held at its limit replays at most once per retirement. Callers hold
+// vpnMu.
 func (a *Applier) armRefusedReplayLocked() {
 	t := a.vpnGroups
 	if t.refusedTimer != nil {
@@ -703,11 +706,10 @@ func (a *Applier) armRefusedReplayLocked() {
 			return // stopped by a replay asked for meanwhile
 		}
 		t.refusedTimer = nil
-		free := maxTrackedVPNDests - len(t.dests)
-		if len(t.refused) == 0 || free == 0 {
+		if len(t.refused) == 0 {
 			return
 		}
-		t.replayRefused(free)
+		t.replayRefused(maxTrackedVPNDests - len(t.dests))
 		a.flushVPNFreedLocked()
 	})
 	t.refusedTimer = timer

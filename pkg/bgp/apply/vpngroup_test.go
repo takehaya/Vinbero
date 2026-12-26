@@ -1706,3 +1706,55 @@ func TestVPNGroup_RefusedPrefixCountsOnce(t *testing.T) {
 		t.Fatalf("asked for %v with one slot free for the one refused prefix, want one replay", asked)
 	}
 }
+
+// A retirement that waits for a batch of room replays the refused families
+// when the delay ends even when the table has filled up again meanwhile: the
+// UPDATE that took the free slot wrote a prefix one of whose PEs was refused
+// too, and that PE's path needs no slot. Nothing else asks for it again, as no
+// other prefix is withdrawn.
+func TestVPNGroup_RefusedPathReplayedAfterTheTableFillsAgain(t *testing.T) {
+	old := refusedReplayDelay
+	refusedReplayDelay = 300 * time.Millisecond
+	t.Cleanup(func() { refusedReplayDelay = old })
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	defer a.Close()
+	asked := make(chan []bgp.Family, 8)
+	a.SetCapacityRetry(func(f []bgp.Family) { asked <- f })
+	for i := range maxTrackedVPNDests {
+		a.Apply(vpnEvent(fmt.Sprintf("10.%d.%d.0/24", i/256, i%256), "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	}
+	const p = "11.0.0.0/24"
+	first := vpnEvent(p, "65000:1", "fd00:1:1:a::", "fd00::1", false)
+	second := vpnEvent(p, "65000:2", "fd00:1:1:b::", "fd00::2", false)
+	other := vpnEvent("11.0.1.0/24", "65000:1", "fd00:1:1:c::", "fd00::1", false)
+	a.Apply(first)
+	a.Apply(second)
+	a.Apply(other)
+	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	// The first PE updates the prefix and takes the one free slot.
+	first = vpnEvent(p, "65000:1", "fd00:1:1:d::", "fd00::1", false)
+	a.Apply(first)
+	select {
+	case f := <-asked:
+		if !slices.Equal(f, []bgp.Family{bgp.FamilyVPNv4}) {
+			t.Fatalf("asked for %v, want a replay of vpnv4", f)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no replay after the delay with the table full again, want one")
+	}
+	// What the replay delivers again.
+	a.Apply(first)
+	a.Apply(second)
+	a.Apply(other)
+	sids := groupSIDs(t, fh, fh.v4created[p].GroupId)
+	if len(sids) != 2 {
+		t.Fatalf("group of %s holds %v after the replay, want the paths of both PEs", p, sids)
+	}
+	time.Sleep(3 * refusedReplayDelay)
+	select {
+	case f := <-asked:
+		t.Fatalf("asked for %v again without a retirement, want nothing", f)
+	default:
+	}
+}
