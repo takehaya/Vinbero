@@ -201,14 +201,19 @@ func prunePromotedRuntimePeerState(
 // config is checked when it loads, and preflightBootPeers refuses what is
 // left. The work is one pass over the saved records.
 func (plan *bootBGPPeerPlan) pendRuntimeRecords(policies map[string]struct{}, lg *zap.Logger) {
+	if len(plan.runtimePeerGroups)+len(plan.runtimePeers)+len(plan.runtimeDynamicNeighbors) == 0 {
+		plan.allPeerGroups = withoutPending[bgp.PeerGroupConfig, string](plan.configPeerGroups, nil, nil, nil)
+		plan.allPeers = withoutPending[bgp.PeerConfig, string](plan.configPeers, nil, nil, nil)
+		plan.allDynamicNeighbors = withoutPending[bgp.DynamicNeighborConfig, string](plan.configDynamicNeighbors, nil, nil, nil)
+		return
+	}
 	kcIndex := make(map[string]auth.TcpAoKeychainSpec, len(plan.allKeychains))
 	for _, kc := range plan.allKeychains {
 		kcIndex[kc.Name] = kc
 	}
-	plan.pendingPeerGroups = make(map[string]string)
 	for _, pg := range plan.runtimePeerGroups {
 		if reason := runtimePeerGroupPendingReason(pg, kcIndex, policies); reason != "" {
-			plan.pendingPeerGroups[pg.Name] = reason
+			markPending(&plan.pendingPeerGroups, pg.Name, reason)
 		}
 	}
 	plan.allPeerGroups = withoutPending(plan.configPeerGroups, plan.runtimePeerGroups, plan.pendingPeerGroups, func(pg bgp.PeerGroupConfig) string { return pg.Name })
@@ -216,17 +221,15 @@ func (plan *bootBGPPeerPlan) pendRuntimeRecords(policies map[string]struct{}, lg
 	for _, pg := range plan.allPeerGroups {
 		pgIndex[pg.Name] = pg
 	}
-	plan.pendingPeers = make(map[string]string)
 	for _, p := range plan.runtimePeers {
 		if reason := runtimePeerPendingReason(p, pgIndex, plan.pendingPeerGroups, kcIndex); reason != "" {
-			plan.pendingPeers[p.Key()] = reason
+			markPending(&plan.pendingPeers, p.Key(), reason)
 		}
 	}
 	plan.allPeers = withoutPending(plan.configPeers, plan.runtimePeers, plan.pendingPeers, bgp.PeerConfig.Key)
-	plan.pendingDynamicNeighbors = make(map[string]string)
 	for _, dn := range plan.runtimeDynamicNeighbors {
 		if reason := runtimeDynamicNeighborPendingReason(dn, pgIndex, plan.pendingPeerGroups); reason != "" {
-			plan.pendingDynamicNeighbors[dn.Prefix] = reason
+			markPending(&plan.pendingDynamicNeighbors, dn.Prefix, reason)
 		}
 	}
 	plan.allDynamicNeighbors = withoutPending(plan.configDynamicNeighbors, plan.runtimeDynamicNeighbors, plan.pendingDynamicNeighbors, func(dn bgp.DynamicNeighborConfig) string { return dn.Prefix })
@@ -276,11 +279,24 @@ func checkConfigRefsToPendingGroups(peers []bgp.PeerConfig, dns []bgp.DynamicNei
 	return nil
 }
 
+// markPending records reason for key in *m, made at the first pending
+// record, so that a start without one allocates nothing for it.
+func markPending[K comparable](m *map[K]string, key K, reason string) {
+	if *m == nil {
+		*m = make(map[K]string)
+	}
+	(*m)[key] = reason
+}
+
 // withoutPending is the all list of one kind of record: the config's
 // records, then the saved ones that are not pending. The merge has already
 // dropped the saved record of every key the config declares, so a key is
-// pending only for a saved record.
+// pending only for a saved record. Without a pending record it is the list
+// a start without pending records always made.
 func withoutPending[T any, K comparable](configs, runtime []T, pending map[K]string, key func(T) K) []T {
+	if len(pending) == 0 {
+		return append(append([]T(nil), configs...), runtime...)
+	}
 	out := make([]T, 0, len(configs)+len(runtime))
 	out = append(out, configs...)
 	for _, r := range runtime {
@@ -333,8 +349,10 @@ func runtimePeerPendingReason(
 		if !ok {
 			return missingPeerGroupReason(p.PeerGroup, pendingGroups)
 		}
-		if err := auth.ValidateMemberGroupAuth(p.Key(), p.Auth, pg.Auth); err != nil {
-			return err.Error()
+		if p.Auth.Mode.Normalized() != auth.AuthModeNone && pg.Auth.Mode.Normalized() != auth.AuthModeNone {
+			if err := auth.ValidateMemberGroupAuth(p.Key(), p.Auth, pg.Auth); err != nil {
+				return err.Error()
+			}
 		}
 	}
 	return keychainPendingReason(p.Auth, kcIndex)
@@ -581,6 +599,9 @@ func applyBootBGPPeersThenListen(
 // Deleting the record deletes the neighbor. If a numbered hold fails,
 // exclude its address from dynamic ranges before opening the listener.
 func holdPendingPeers(ctx context.Context, session bootPeerSession, plan *bootBGPPeerPlan, lg *zap.Logger) {
+	if len(plan.pendingPeers) == 0 {
+		return
+	}
 	for _, p := range plan.runtimePeers {
 		if _, ok := plan.pendingPeers[p.Key()]; !ok {
 			continue

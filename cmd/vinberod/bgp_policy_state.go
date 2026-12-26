@@ -111,14 +111,18 @@ func prepareBootBGPPolicies(
 // config refers only to its own sets and policies, checked when it loads.
 // The work is one pass over the saved records.
 func (plan *bootBGPPolicyPlan) pendRuntimeRecords(lg *zap.Logger) {
+	if len(plan.runtimePolicies)+len(plan.runtimeAssignments) == 0 {
+		plan.allPolicies = withoutPending[bgp.RoutePolicy, string](plan.configPolicies, nil, nil, nil)
+		plan.allAssignments = withoutPending[bgp.PolicyAssignment, bgp.PolicyAssignmentKey](plan.configAssignments, nil, nil, nil)
+		return
+	}
 	setIdx := make(map[bgp.DefinedSetKey]struct{}, len(plan.allDefinedSets))
 	for _, ds := range plan.allDefinedSets {
 		setIdx[bgp.DefinedSetKey{Type: ds.Type, Name: ds.Name}] = struct{}{}
 	}
-	plan.pendingPolicies = make(map[string]string)
 	for _, p := range plan.runtimePolicies {
 		if reason := runtimePolicyPendingReason(p, setIdx); reason != "" {
-			plan.pendingPolicies[p.Name] = reason
+			markPending(&plan.pendingPolicies, p.Name, reason)
 		}
 	}
 	plan.allPolicies = withoutPending(plan.configPolicies, plan.runtimePolicies, plan.pendingPolicies, func(p bgp.RoutePolicy) string { return p.Name })
@@ -136,7 +140,6 @@ func (plan *bootBGPPolicyPlan) pendRuntimeRecords(lg *zap.Logger) {
 // assignment would. The saved assignment stays as it is in the state file.
 func (plan *bootBGPPolicyPlan) pendAssignments(lg *zap.Logger) {
 	installed := plan.installedPolicyNames()
-	plan.pendingAssignments = make(map[bgp.PolicyAssignmentKey]string)
 	var rejects []bgp.PolicyAssignment
 	for _, a := range plan.runtimeAssignments {
 		var missing, reasons []string
@@ -151,7 +154,7 @@ func (plan *bootBGPPolicyPlan) pendAssignments(lg *zap.Logger) {
 		}
 		reason := fmt.Sprintf("%s; every %s route of %s is rejected until a start has what it names, or the assignment is replaced or deleted",
 			strings.Join(reasons, "; "), a.Direction, a.Target)
-		plan.pendingAssignments[a.Key()] = reason
+		markPending(&plan.pendingAssignments, a.Key(), reason)
 		rejects = append(rejects, server.PendingAssignmentReject(a.Key()))
 		lg.Warn("BGP policy assignment saved from the API names a policy this start does not have; it is kept in the state file, and every route in its direction for its target is rejected until a start has the policy, or the assignment is replaced or deleted",
 			zap.String("target", a.Target), zap.String("direction", string(a.Direction)),

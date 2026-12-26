@@ -754,3 +754,28 @@ func TestWithoutPendingChecksOnlyRuntimeKeys(t *testing.T) {
 		}
 	}
 }
+
+// A start without pending records makes its lists as it did before saved
+// records could wait: no key of a saved record is computed for nothing.
+func TestBootWithoutPendingRecordsLooksNothingUp(t *testing.T) {
+	var runtime []bgp.PeerConfig
+	for i := 1; i <= 64; i++ {
+		runtime = append(runtime, bgp.PeerConfig{Neighbor: netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}).String()})
+	}
+	plan := &bootBGPPeerPlan{runtimePeers: runtime}
+	sess := &recordingPolicyBootSession{}
+	ctx, lg := context.Background(), zap.NewNop()
+	allocs := testing.AllocsPerRun(10, func() {
+		holdPendingPeers(ctx, sess, plan, lg)
+	})
+	if allocs != 0 || len(sess.events) != 0 {
+		t.Errorf("holdPendingPeers without pending peers: %v allocations, events %v; want none", allocs, sess.events)
+	}
+	all := withoutPending(nil, runtime, map[string]string(nil), func(bgp.PeerConfig) string {
+		t.Fatal("key computed without pending records")
+		return ""
+	})
+	if len(all) != len(runtime) {
+		t.Errorf("all peers = %d, want %d", len(all), len(runtime))
+	}
+}
