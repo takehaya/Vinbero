@@ -139,7 +139,7 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 - `bpf_redirect`、`bpf_redirect_map`、`bpf_redirect_neigh`、`bpf_redirect_peer`、`bpf_xdp_output`
 - `bpf_xdp_adjust_meta`。同じ port の tc ingress の program は、XDP の metadata に書かれた出口の device と next hop へパケットを送ります ([forwarding_model.md](forwarding_model.md#decap-後の転送))。plugin が metadata を書けると、grant の無い VRF の interface にも送れてしまいます。plugin から tc の program へ値を渡す用途にも使えません
 
-静的検証はほかの helper を拒否しません。`bpf_probe_read_kernel`、`bpf_probe_read_kernel_str`、`bpf_probe_read_user`、`bpf_probe_read_user_str` も呼べます。これらの helper が書き込む引数は、呼び出しが書く memory として扱うので、read-only の map を指すことはできません。
+静的検証はほかの helper を拒否しません。`bpf_probe_read_kernel`、`bpf_probe_read_kernel_str`、`bpf_probe_read_user`、`bpf_probe_read_user_str` も呼べます。これらの helper が書き込む引数は、呼び出しが書く memory として扱い、ほかの書き込みと同じく read-only の検査の対象になります。
 
 プログラムは `SEC("xdp")` でなければなりません。型を示さない section 名 (`SEC("plugin")` など) の program は、XDP として検査し load します。cilium/ebpf は section 名を前方一致で型に結び付けるので、`SEC("tc_acl")` や `SEC("socket_filter")` のように別の型の名前で始まる section はその型になり、拒否します。`SEC("tc")` などのほかの型と、`SEC("xdp/devmap")`、`SEC("xdp/cpumap")`、`SEC("xdp.frags")` は拒否します。ELF が宣言する map の型も、XDP の program が使えるもの (`HASH`、`ARRAY`、`LPM_TRIE`、`RINGBUF` などと、それらの per-CPU 版や LRU 版、map-in-map) と、作られるだけで XDP の program からは使えない `STACK_TRACE` に限ります。`STRUCT_OPS`、`SK_STORAGE`、`CGROUP_ARRAY` などは、使っていなくても拒否します。map-in-map の内側の map も同じです。
 
