@@ -16,8 +16,10 @@ advertise call, the receive-direction mirror of `pkg/bgp/apply`.
 
 ## What differs from l3vpn-2site
 
-- **vinbero/vinbero.yml**: `bgp.locators` declares `LOC1` statically (the
-  exporter resolves a binding's `default_locator` at startup, before any RPC);
+- **vinbero/vinbero.yml**: `bgp.locators` declares `LOC1` statically so
+  `bgp.global.source_locator` is registered before the BGP session receives
+  routes, and `LOC1` is already registered when `start.sh` binds `vrf-cust`
+  (the exporter resolves `default_locator` at bind time);
   `bgp.global.auto_advertise: true`; `bgp.global.next_hop` is the PE loopback
   (the BGP next hop must be a normal node address — a locator base is a
   subnet-router anycast address that a receiving PE treats as local, breaking
@@ -35,9 +37,9 @@ advertise call, the receive-direction mirror of `pkg/bgp/apply`.
   route in `vrf-cust` is passed to the kernel, which looks it up in the main
   table. `test.sh` checks `10.2.0.0/24` with `headend-v4 list --vrf vrf-cust`
   and that the global VRF does not have it.
-- **frr/start.sh**: the /128 glue route targets the auto-minted SID
-  `fd00:100:0:10::` (function `0x10`, the first auto-allocated End.DT4) instead
-  of the manual `fd00:100:0:1::`.
+- **frr/start.sh**: needs no per-SID `/128` glue route. The auto-minted SID
+  `fd00:100:0:10::` (function `0x10`, the first auto-allocated End.DT4) falls
+  inside `frr.conf`'s static `fd00:100::/48` route via the core.
 
 The advertised SID is dynamic, so `test.sh` discovers Vinbero's End.DT4 SID
 rather than hard-coding it.

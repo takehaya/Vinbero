@@ -16,23 +16,45 @@ import (
 // retainedMUPState holds the earlier run's MUP T1ST downlinks, T2ST uplinks,
 // and shared gate references kept across graceful restart until SweepRetained.
 // Guarded by mupMu after NewApplier.
+//
+// unlisted are the owner listings that failed: what the earlier run left in
+// those maps is not known yet. Each tracked pass lists them again, and an
+// entry a listing shows that no session of this run holds is the earlier
+// run's: retained until the sweep, or removed at once after it.
 type retainedMUPState struct {
-	t1st  map[mupT1STEntry]struct{}
-	t2st  map[mupRecoveryKey]struct{}
-	gates map[mupGateKey]bool
-	swept bool
+	t1st     map[mupT1STEntry]struct{}
+	t2st     map[mupRecoveryKey]struct{}
+	gates    map[mupGateKey]bool
+	inv      retainedInventory
+	unlisted map[mupInventory]struct{}
+	swept    bool
+}
+
+// mupInventory names one owner listing of the earlier run's MUP entries.
+type mupInventory uint8
+
+const (
+	mupInventoryDownlinksV4 mupInventory = iota
+	mupInventoryDownlinksV6
+	mupInventoryUplinksV4
+	mupInventoryUplinksV6
+)
+
+func (i mupInventory) String() string {
+	return [...]string{"headend_v4", "headend_v6", "mup_uplink_v4", "mup_uplink_v6"}[i]
 }
 
 func newRetainedMUPState() *retainedMUPState {
 	return &retainedMUPState{
-		t1st:  make(map[mupT1STEntry]struct{}),
-		t2st:  make(map[mupRecoveryKey]struct{}),
-		gates: make(map[mupGateKey]bool),
+		t1st:     make(map[mupT1STEntry]struct{}),
+		t2st:     make(map[mupRecoveryKey]struct{}),
+		gates:    make(map[mupGateKey]bool),
+		unlisted: make(map[mupInventory]struct{}),
 	}
 }
 
 func (rm *retainedMUPState) empty() bool {
-	return len(rm.t1st) == 0 && len(rm.t2st) == 0 && len(rm.gates) == 0
+	return len(rm.t1st) == 0 && len(rm.t2st) == 0 && len(rm.gates) == 0 && len(rm.unlisted) == 0
 }
 
 func (a *Applier) mupRetainedGateOwner() bpf.OwnerTag {
@@ -45,56 +67,79 @@ func (a *Applier) mupRetainedGateOwner() bpf.OwnerTag {
 // arrives.
 func (a *Applier) retainEarlierMUP(dp dataPlane) {
 	rm := newRetainedMUPState()
-	prefix := string(bpf.OwnerBGPMUP(a.localASN, ""))
-	a.inventoryRetainedMUPT1ST(dp, rm, prefix)
-	keepGates := a.inventoryRetainedMUPT2ST(rm, prefix)
-	a.holdRetainedMUPGates(rm, keepGates)
+	rm.inv, _ = dp.(retainedInventory)
+	for _, i := range []mupInventory{mupInventoryDownlinksV4, mupInventoryDownlinksV6, mupInventoryUplinksV4, mupInventoryUplinksV6} {
+		rm.unlisted[i] = struct{}{}
+	}
+	if a.relistRetainedMUPLocked(rm) > 0 {
+		// Asks for the tracked pass, which lists them again.
+		a.mupFailed()
+		a.flushTrackedFailure(&a.mupWriteFailed)
+	}
 	if !rm.empty() {
 		a.mupRetained = rm
 	}
 	a.logger.Info("graceful restart: inventoried MUP forwarding state of the earlier run",
 		zap.Int("mup_t1st", len(rm.t1st)),
 		zap.Int("mup_t2st", len(rm.t2st)),
-		zap.Int("mup_gates", len(rm.gates)))
+		zap.Int("mup_gates", len(rm.gates)),
+		zap.Int("mup_unlisted_maps", len(rm.unlisted)))
 }
 
-func (a *Applier) inventoryRetainedMUPT1ST(dp dataPlane, rm *retainedMUPState, prefix string) {
-	inv, ok := dp.(retainedInventory)
-	if !ok {
-		return
-	}
-	for _, f := range []struct {
-		name string
-		list func() (map[bpf.HeadendID]bpf.OwnerTag, error)
-	}{
-		{"headend_v4", inv.ListHeadendV4OwnerIDs},
-		{"headend_v6", inv.ListHeadendV6OwnerIDs},
-	} {
-		owners, err := f.list()
-		if err != nil {
-			a.logger.Error("graceful restart: list MUP T1ST owners; those not listed are not swept",
-				zap.String("map", f.name), zap.Error(err))
+// relistRetainedMUPLocked reads the owner listings rm has not read yet and
+// records what they show of the earlier run, holding the gates of its
+// uplinks. It returns how many listings still fail. Callers hold mupMu
+// (or run before any route arrives).
+func (a *Applier) relistRetainedMUPLocked(rm *retainedMUPState) int {
+	keep := make(map[mupGateKey]netip.Addr)
+	failed := 0
+	for i := range rm.unlisted {
+		if err := a.listRetainedMUP(rm, i, keep); err != nil {
+			a.logger.Error("graceful restart: list the MUP entries the earlier run left; listing again on the next tracked pass",
+				zap.Stringer("map", i), zap.Error(err))
+			failed++
 			continue
+		}
+		delete(rm.unlisted, i)
+	}
+	a.holdRetainedMUPGates(rm, keep)
+	return failed
+}
+
+// listRetainedMUP reads one owner listing and records the earlier run's
+// entries in it. A data plane without the listing has nothing to list.
+func (a *Applier) listRetainedMUP(rm *retainedMUPState, i mupInventory, keep map[mupGateKey]netip.Addr) error {
+	prefix := string(bpf.OwnerBGPMUP(a.localASN, ""))
+	switch i {
+	case mupInventoryDownlinksV4, mupInventoryDownlinksV6:
+		if rm.inv == nil {
+			return nil
+		}
+		list := rm.inv.ListHeadendV4OwnerIDs
+		if i == mupInventoryDownlinksV6 {
+			list = rm.inv.ListHeadendV6OwnerIDs
+		}
+		owners, err := list()
+		if err != nil {
+			return err
 		}
 		for id, o := range owners {
 			if strings.HasPrefix(string(o), prefix) {
-				rm.t1st[mupT1STEntry{vrf: id.VRF, prefix: canonicalPrefix(id.Prefix), owner: o}] = struct{}{}
-				// The entry holds its key until it is adopted or swept.
-				a.mupSlots.holdT1ST(mupT1STSlot{vrf: id.VRF, prefix: canonicalPrefix(id.Prefix)}, o, mupT1STKey{})
+				a.retainMUPT1STListed(rm, mupT1STEntry{vrf: id.VRF, prefix: canonicalPrefix(id.Prefix), owner: o})
 			}
 		}
+		return nil
 	}
-}
-
-func (a *Applier) inventoryRetainedMUPT2ST(rm *retainedMUPState, prefix string) map[mupGateKey]netip.Addr {
-	keep := make(map[mupGateKey]netip.Addr)
 	inv, ok := a.mupUplink.(mupOwnerInventory)
 	if !ok {
-		return keep
+		return nil
 	}
-	v4, err4 := inv.ListMupUplinkV4Owners()
-	if err4 != nil {
-		a.logger.Error("graceful restart: list MUP v4 uplink owners; those not listed are not swept", zap.Error(err4))
+	if i == mupInventoryUplinksV6 {
+		return a.retainMUPUplinksV6(rm, inv, prefix, keep)
+	}
+	v4, err := inv.ListMupUplinkV4Owners()
+	if err != nil {
+		return err
 	}
 	for k, o := range v4 {
 		if !strings.HasPrefix(string(o), prefix) {
@@ -109,9 +154,13 @@ func (a *Applier) inventoryRetainedMUPT2ST(rm *retainedMUPState, prefix string) 
 		}
 		a.retainMUPT2STSlot(rm, rk, keep)
 	}
-	v6, err6 := inv.ListMupUplinkV6Owners()
-	if err6 != nil {
-		a.logger.Error("graceful restart: list MUP v6 uplink owners; those not listed are not swept", zap.Error(err6))
+	return nil
+}
+
+func (a *Applier) retainMUPUplinksV6(rm *retainedMUPState, inv mupOwnerInventory, prefix string, keep map[mupGateKey]netip.Addr) error {
+	v6, err := inv.ListMupUplinkV6Owners()
+	if err != nil {
+		return err
 	}
 	for k, o := range v6 {
 		if !strings.HasPrefix(string(o), prefix) {
@@ -126,12 +175,33 @@ func (a *Applier) inventoryRetainedMUPT2ST(rm *retainedMUPState, prefix string) 
 		}
 		a.retainMUPT2STSlot(rm, rk, keep)
 	}
-	return keep
+	return nil
+}
+
+// retainMUPT1STListed records one downlink entry of the earlier run: it
+// holds its key until it is adopted or swept. An entry whose key is held is
+// one this run wrote, or one recorded already: a listing read again after a
+// failure shows those too.
+func (a *Applier) retainMUPT1STListed(rm *retainedMUPState, e mupT1STEntry) {
+	slot := mupT1STSlot{vrf: e.vrf, prefix: e.prefix}
+	if _, held := a.mupSlots.t1stHolder[slot]; held {
+		return
+	}
+	rm.t1st[e] = struct{}{}
+	a.mupSlots.holdT1ST(slot, e.owner, mupT1STKey{})
 }
 
 // retainMUPT2STSlot records one uplink entry of the earlier run: it holds
-// its key, and the gate of its VRF, until it is adopted or swept.
+// its key, and the gate of its VRF, until it is adopted or swept. As for a
+// downlink, an entry whose key is held, or that the owned cleanup is
+// removing, is not the earlier run's to record.
 func (a *Applier) retainMUPT2STSlot(rm *retainedMUPState, rk mupRecoveryKey, keep map[mupGateKey]netip.Addr) {
+	if _, held := a.mupSlots.t2stHolder[mupT2STSlot{instance: rk.instance, fteid: newMUPFTEID(rk.endpoint, rk.teid, rk.bits)}]; held {
+		return
+	}
+	if a.mupRecovery != nil && a.mupRecovery.pending[rk] {
+		return
+	}
 	rm.t2st[rk] = struct{}{}
 	a.mupSlots.holdT2ST(mupT2STSlot{instance: rk.instance, fteid: newMUPFTEID(rk.endpoint, rk.teid, rk.bits)}, rk.owner, mupT2STKey{})
 	dp := a.mupT2STDataPlane(rk.endpoint, rk.endpoint.String())
@@ -197,6 +267,23 @@ func (a *Applier) sweepRetainedMUPLocked(out *RetainedSweep, errs *[]error) {
 		return
 	}
 	rm.swept = true
+	if n := a.relistRetainedMUPLocked(rm); n > 0 {
+		a.mupFailed()
+		out.Failed += n
+		*errs = append(*errs, fmt.Errorf("MUP: %d owner listings failed; the entries they hold are removed once they can be read", n))
+	}
+	a.sweepRetainedMUPEntriesLocked(rm, out, errs)
+	a.releaseRetainedMUPGatesLocked(rm, out, errs)
+	if rm.empty() {
+		a.mupRetained = nil
+	}
+	// Sessions of other RDs that waited for a swept entry take it now.
+	a.settleMUPSlotsLocked()
+}
+
+// sweepRetainedMUPEntriesLocked removes the earlier run's downlinks and
+// uplinks rm still records. Caller holds mupMu.
+func (a *Applier) sweepRetainedMUPEntriesLocked(rm *retainedMUPState, out *RetainedSweep, errs *[]error) {
 	for e := range rm.t1st {
 		delete(rm.t1st, e)
 		if a.removeMUPT1STEntry(e) {
@@ -235,12 +322,6 @@ func (a *Applier) sweepRetainedMUPLocked(out *RetainedSweep, errs *[]error) {
 		}
 		out.MUPUplinks++
 	}
-	a.releaseRetainedMUPGatesLocked(rm, out, errs)
-	if rm.empty() {
-		a.mupRetained = nil
-	}
-	// Sessions of other RDs that waited for a swept entry take it now.
-	a.settleMUPSlotsLocked()
 }
 
 func (a *Applier) releaseRetainedMUPGatesLocked(rm *retainedMUPState, out *RetainedSweep, errs *[]error) {
@@ -276,15 +357,30 @@ func (a *Applier) releaseRetainedMUPGatesLocked(rm *retainedMUPState, out *Retai
 	}
 }
 
-// retrySweepRetainedMUPLocked retries releasing any retained MUP gates whose
-// release failed during SweepRetained. Caller holds mupMu.
+// retrySweepRetainedMUPLocked lists again the maps whose listing failed and,
+// once SweepRetained ran, removes what they show of the earlier run and
+// retries releasing any retained MUP gates whose release failed. It returns
+// how many listings and releases still fail; a failed removal is counted by
+// the queue it waits in. Caller holds mupMu.
 func (a *Applier) retrySweepRetainedMUPLocked() int {
 	rm := a.mupRetained
-	if rm == nil || !rm.swept {
+	if rm == nil {
 		return 0
 	}
 	var out RetainedSweep
 	var errs []error
+	if len(rm.unlisted) > 0 {
+		out.Failed += a.relistRetainedMUPLocked(rm)
+		if rm.swept {
+			// A removal that fails here is queued (mupT1STStale, owned
+			// cleanup), and the tracked pass counts those queues.
+			var entries RetainedSweep
+			a.sweepRetainedMUPEntriesLocked(rm, &entries, &errs)
+		}
+	}
+	if !rm.swept {
+		return out.Failed
+	}
 	a.releaseRetainedMUPGatesLocked(rm, &out, &errs)
 	if rm.empty() {
 		a.mupRetained = nil

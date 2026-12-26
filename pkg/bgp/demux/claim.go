@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
 // ClaimRegistry records which SRv6 endpoint behavior codepoints belong to a
@@ -29,6 +30,10 @@ type ClaimRegistry struct {
 	byCodepoint map[uint16]string
 	// reserved are the codepoints the built-in appliers implement.
 	reserved map[uint16]struct{}
+	// gen counts changes to byCodepoint. It is raised under mu after the
+	// change, so a reader that loads a generation before it asks IsClaimed
+	// gets answers at least that new.
+	gen atomic.Uint64
 }
 
 // NewClaimRegistry builds a registry whose reserved codepoints are the ones
@@ -78,6 +83,7 @@ func (r *ClaimRegistry) Claim(plugin string, codepoints []uint16) error {
 	for _, cp := range codepoints {
 		r.byCodepoint[cp] = plugin
 	}
+	r.gen.Add(1)
 	return nil
 }
 
@@ -110,6 +116,7 @@ func (r *ClaimRegistry) Replace(plugin string, codepoints []uint16) error {
 	for _, cp := range codepoints {
 		r.byCodepoint[cp] = plugin
 	}
+	r.gen.Add(1)
 	return nil
 }
 
@@ -143,6 +150,16 @@ func (r *ClaimRegistry) Release(plugin string) {
 			delete(r.byCodepoint, cp)
 		}
 	}
+	r.gen.Add(1)
+}
+
+// generation is the number of changes to the claims so far. A nil registry
+// never changes.
+func (r *ClaimRegistry) generation() uint64 {
+	if r == nil {
+		return 0
+	}
+	return r.gen.Load()
 }
 
 // HolderOf returns the plugin holding a codepoint.

@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"errors"
+	"maps"
 	"net"
 	"slices"
 	"sort"
@@ -17,15 +18,20 @@ import (
 // the ones it names: a MAC by its key, once it has written it, and a peer by
 // its bridge domain, segment list and flooding, at the index it has. A
 // declaration removes none of the others. They go once the restart is decided: at the first declaration of
-// a replay begun after the decision, and restoredHoldAfterDecision after it
-// at the latest (PluginOps.sweepRestoredEVPN). A flush removes them with
-// the rest.
+// a replay begun after the decision, and at the latest once the hold after
+// the decision is over (PluginOps.sweepRestoredEVPN). A flush removes them with
+// the rest; the cleanup of a lost input with on_input_loss keep
+// (flushNotLeft) keeps them, and those a declaration took over meanwhile.
 
 // restoredEVPN is the restored EVPN entries of one owner no declaration
 // has taken over. Guarded by compositionMaps.mu.
 type restoredEVPN struct {
 	fdb   map[bpf.FdbKey]struct{}
 	peers map[bpf.BdPeerKey]struct{}
+	// leftFdb and leftPeers are all the entries the earlier run left that no
+	// declaration removed, taken over or not (giveBackLeft).
+	leftFdb   map[bpf.FdbKey]struct{}
+	leftPeers map[bpf.BdPeerKey]struct{}
 }
 
 func (r *restoredEVPN) holdsFdb(k bpf.FdbKey) bool {
@@ -45,6 +51,36 @@ func (r *restoredEVPN) handOverFdb(bd uint16, mac net.HardwareAddr) {
 	var b [6]byte
 	copy(b[:], mac)
 	delete(r.fdb, bpf.FdbKey{BdId: bd, Mac: b})
+}
+
+// removedFdb and removedPeer forget an entry that left the maps: written
+// again, it is this run's.
+func (r *restoredEVPN) removedFdb(k bpf.FdbKey) {
+	if r != nil {
+		delete(r.fdb, k)
+		delete(r.leftFdb, k)
+	}
+}
+
+func (r *restoredEVPN) removedPeer(k bpf.BdPeerKey) {
+	if r != nil {
+		delete(r.peers, k)
+		delete(r.leftPeers, k)
+	}
+}
+
+// forgetGoneFdb is removedFdb for the MACs the declaration (macWant) does
+// not name and owner no longer holds in fdbs: a move to another peer whose
+// write failed took them out of the maps.
+func (r *restoredEVPN) forgetGoneFdb(owner bpf.OwnerTag, fdbs map[bpf.FdbKey]bpf.OwnerTag, macWant map[bpf.FdbKey]string) {
+	if r == nil {
+		return
+	}
+	for k := range r.leftFdb {
+		if _, named := macWant[k]; !named && fdbs[k] != owner {
+			r.removedFdb(k)
+		}
+	}
 }
 
 func (r *restoredEVPN) holdsPeer(k bpf.BdPeerKey) bool {
@@ -119,6 +155,7 @@ func (s *compositionMaps) holdRestoredEVPN(owner bpf.OwnerTag, inScope func(bd u
 		}
 	}
 	if len(rs.fdb)+len(rs.peers) > 0 {
+		rs.leftFdb, rs.leftPeers = maps.Clone(rs.fdb), maps.Clone(rs.peers)
 		s.restored[owner] = rs
 	}
 	// What is left outside the restored entries is out of scope.
@@ -129,6 +166,42 @@ func (s *compositionMaps) holdRestoredEVPN(owner bpf.OwnerTag, inScope func(bd u
 		s.fdbRemoved()
 	}
 	return uplinkErr
+}
+
+// giveBackLeft makes the entries an earlier run left under owner restored
+// again where a declaration took them over and the owner still holds them.
+// Their peers lose the identities the declaration gave them, and the next
+// one that names a peer finds it as after the restart (claimRestored). The
+// caller holds s.mu.
+func (s *compositionMaps) giveBackLeft(owner bpf.OwnerTag) error {
+	rs := s.restored[owner]
+	if rs == nil || s.maps == nil {
+		return nil
+	}
+	fdbs, err := s.maps.ListFdbOwners()
+	if err != nil {
+		return err
+	}
+	peers, err := s.maps.ListBdPeerOwners()
+	if err != nil {
+		return err
+	}
+	for k := range rs.leftFdb {
+		if fdbs[k] == owner {
+			rs.fdb[k] = struct{}{}
+		}
+	}
+	for k := range rs.leftPeers {
+		if peers[k] == owner {
+			rs.peers[k] = struct{}{}
+		}
+	}
+	for key, pk := range s.peers[owner] {
+		if rs.holdsPeer(pk) {
+			delete(s.peers[owner], key)
+		}
+	}
+	return nil
 }
 
 // holdsRestoredEVPN reports whether owner has restored EVPN entries no
@@ -236,7 +309,7 @@ func (s *compositionMaps) sweepRestoredEVPN(owner bpf.OwnerTag) (bool, error) {
 		if err == nil {
 			removed++
 		}
-		delete(rs.fdb, k)
+		rs.removedFdb(k)
 	}
 	if len(errs) == 0 && len(rs.peers) > 0 {
 		n, peerErrs := s.sweepRestoredPeers(owner, rs)
@@ -263,7 +336,7 @@ func (s *compositionMaps) sweepRestoredPeers(owner bpf.OwnerTag, rs *restoredEVP
 	var errs []error
 	removed := 0
 	for k := range rs.peers {
-		n, err := s.deleteFdbKeys(owner, pointing[k])
+		n, err := s.deleteFdbKeys(owner, pointing[k], rs)
 		removed += n
 		if err != nil {
 			errs = append(errs, err)
@@ -273,20 +346,21 @@ func (s *compositionMaps) sweepRestoredPeers(owner bpf.OwnerTag, rs *restoredEVP
 			errs = append(errs, err)
 			continue
 		}
-		delete(rs.peers, k)
+		rs.removedPeer(k)
 	}
 	return removed, errs
 }
 
 // deleteFdbKeys removes the owner's FDB entries at keys and returns how
 // many it removed. The caller holds s.mu.
-func (s *compositionMaps) deleteFdbKeys(owner bpf.OwnerTag, keys []bpf.FdbKey) (int, error) {
+func (s *compositionMaps) deleteFdbKeys(owner bpf.OwnerTag, keys []bpf.FdbKey, rs *restoredEVPN) (int, error) {
 	var errs []error
 	removed := 0
 	for _, k := range keys {
 		err := s.maps.DeleteFdbOwned(k.BdId, net.HardwareAddr(k.Mac[:]), owner)
 		switch {
 		case err == nil:
+			rs.removedFdb(k)
 			removed++
 		case !errors.Is(err, bpf.ErrEntryOwnerMismatch):
 			errs = append(errs, err)

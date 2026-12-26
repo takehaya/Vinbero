@@ -156,6 +156,12 @@ withdraw、claim 巻き戻し、RIB 走査結果から順序付きの配送 acti
 `builtinView` は既存の lock 内で状態遷移と callback 呼び出しを直列化します。
 配送履歴は callback へ渡す判断の記録であり、kernel への反映成功を示しません。
 VPN は family / prefix、他 family は NLRI を集約キーとして同じ遷移処理を使います。
+group のどの path も claim されていない間、event は自分の path だけを決めるので、
+その費用は prefix の path 数に比例して増えません（多数の VRF にある 1 つの prefix は RD ごとに 1 つの path として届きます）。
+ほかの path の claim は、claim か delegation が変わった後の group の次の event、Refresh、
+claim された path を見つけた RIB 再走査で読み直します。
+delegation の matcher が設定されている間は、毎回の event で読み直します（control-plane plugin manager は input policy 付きで登録された plugin ごとに 1 つ設定します）。
+matcher は VRF の import route target のように demux から見えない設定に依存しうるためです。
 
 demux が引き受ける規則は 2 つです。
 
@@ -343,7 +349,11 @@ entry と値が変わった entry を書き、無くなった entry を消し、
 触りません。owner map の全走査もしません。宣言は全量のままなので、plugin
 から見た結果は全量の apply と同じです。headend v4/v6 の宣言と composition の
 headend が対象です。composition の MUP uplink と EVPN の service map は別の
-apply で、この記録は使いません。
+apply で、この記録は使いません。これらの apply は毎回 map から owner の entry
+を読みます。宣言どおりの値をすでに持つ MAC の FDB entry は書き直さず、endpoint
+の gate は、その後ろの uplink がいくつあっても 1 回の apply で 1 回だけ書きます。
+uplink と peer は毎回書き直します。そのため、owner の知らないところで map の
+entry が変わっても、map まで進む次の apply で元に戻ります。
 
 composition は、宣言 (revision を除く) が前回 apply に成功したものと byte
 単位で同じで、そこから導いた値も同じなら、composition としての正規化と検査
@@ -626,8 +636,15 @@ instance が替わらないときより多く消すことがあります。
 
 2 つの path が同じ source handle になったときは、その handle を有効と扱わず、
 それを挙げる group を消し、error を 1 回 log に出します。記録する path が
-`max_paths` の 4 倍を超えたときは入力を失ったものとして扱い、次の replay が
-始まるまで有効な source はありません。composition の headend、source を挙げ
+`max_paths` の 4 倍に 512 (queue と hold が保つ live の event の数) を足した数を
+超えたときは入力を失ったものとして扱い、次の replay が始まるまで有効な source は
+ありません。どの group も挙げず、plugin に渡しておらず、処理中の event も無い path
+は、どの context にも入れない event (どの grant にも合わない経路) では記録せず、
+その event を queue にも入れません。そのため、queue があふれてもこのような event で
+入力を失うことはありません。ただし、replay の開始が queue にある間と公開前の replay の間は、
+このような event もほかの event と同じく記録して queue に入れます。記録する path が上限を
+超えている間と、host が encode できた path の context を input policy が求められないときは、
+記録せずに queue に入れます (後者では worker が入力を失敗させます)。composition の headend、source を挙げ
 ない group、local SID、広告は、この節の対象外です。
 
 ### 入力の喪失と T_stale
@@ -675,8 +692,10 @@ event を捨てる前に確かめた宣言の group は、後から記録に入�
 記録します。前の instance が消す対象にした group は、引き継ぐ前に消します。
 
 source を挙げない出力 (composition、source を挙げない group、daemon 再起動から
-復元した group、service entry、広告、local SID) は、これまでどおり厳格に扱います。
-host はこれらを消し、消し終えるまで cleanup を保留にして公開を止めます。`KEEP` と
+復元した group、service entry、広告、local SID) は host が消し、消し終えるまで
+cleanup を保留にして公開を止めます。例外は 1 つです。daemon の再起動の後は、`KEEP` に
+限り、前回の run が残した headend、local SID、EVPN の entry をこの削除から外します
+([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。`KEEP` と
 `REMOVE` では、この削除は source を挙げる group の headend を残します。削除が
 失敗しても、消すはずだった group は記録から外し、後の全量 apply で書き戻しません。
 MUP の uplink を消せなくても EVPN の FDB entry と BD peer は消します。FDB entry を
@@ -693,7 +712,8 @@ composition がそこから移す MAC は再試行を待ちます。peer を消�
 
 instance が trap したときは、transaction を捨てます。`KEEP` と `REMOVE` では、
 source を挙げない出力を消し、source を挙げる group は残して再起動の replay で
-宣言し直させます。ただし、trap した配送に source を取り下げる event が含まれていた
+宣言し直させます。上の例外はここでも同じで、`KEEP` では前回の run が残した出力が残ります。
+ただし、trap した配送に source を取り下げる event が含まれていた
 ときは、その source を挙げる group を再起動の前に消します (source の取り下げの節)。
 replay が届く前の group は trap の時点から影響を受けたものとして扱います。replay が
 失敗し続けても、`KEEP` なら T_stale で、`REMOVE` ならすぐに消えます。source を
@@ -719,6 +739,14 @@ owner の出力を全部消します。対象は、不正な入力、path の識
 `max_paths` の超過、plugin の `INPUT_INCOMPLETE`、記録する path の上限の超過です。
 source を挙げる group を残す削除の途中でこの障害が起きたときも、local SID は
 すべての group を消した後に解放します。
+host が decode できても encode し直せない NLRI (各 field の後ろに余分な octet がある MUP
+の経路など) の path は、decode した値から host が求めた識別子を保ちます。この path は
+どの context にも入らず、その path を渡されていた plugin には withdraw が届きます。
+encode に失敗し、識別子も求められない event は障害にしません。plugin はその path を
+名指しできないので、host は live でも replay でもその event を飛ばし、warning を log に
+出し (最初の 1 回と 1,000 回ごと)、`Manager.StatsFor` が返す plugin の stats の
+`UnnamedRoutes` に数えます。この数は API では返しません。このような live の event は
+queue に入れないので、捨てられることも queue を埋めることもありません。
 
 入力は、障害の後の replay を plugin がすべて受け取り、その replay を公開した時点で
 戻ります。live の event では戻りません。記録する path の上限の超過では、入力の喪失と
@@ -733,12 +761,15 @@ source を挙げる group を残す削除の途中でこの障害が起きたと
 ときは、障害がその replay を取り消したり遅らせたりすることはなく、
 障害の後に入力を失ったときもすぐ replay します。
 
-上限を超えたままの plugin は、5 分ごとに 1 回 replay を受けます。replay 1 回では、
+上限を超えたままの plugin は、5 分ごとに 1 回 replay を受けます。待ちは replay の
+終わりからではなく失敗した batch から数えるので、残りの経路に待ちより長くかかる replay では、
+終わるとすぐに次の replay が始まります。replay 1 回では、
 host が rib からその plugin の family の経路を読んで event にし (10,000 経路なら
 10,000 個)、input policy で照合し、`max_paths` 個までの path を plugin に渡します。
-上限を超える path を含む batch は plugin に渡さずに失敗させます。失敗した後は、
-後続の batch ごとに出力の削除をやり直します (削除するものは残っていません)。replay を待つ間は
-`delivery_idle` が false です。
+上限を超える path を含む batch は plugin に渡さずに失敗させます。出力の削除は
+失敗した入力につき 1 回です。また失敗する後続の batch と、次の replay までの live の event
+では削除をやり直さず、replay がまた失敗したときにもう 1 回削除します。失敗した削除は
+成功するまでやり直します。replay を待つ間は `delivery_idle` が false です。
 
 host は原因を障害ごとに 1 回 warning として log に出します。同じ原因で replay が
 また失敗しても出しません。replay で入力が戻ると info を 1 回出します。plugin の
@@ -774,6 +805,17 @@ message は設定の名前と許す値を示します。
 node が再起動しても保留を続けるものとみなしています。再起動を越えて保留を続けるには、
 その node で `settings.pin_maps` が要ります ([configuration.md](configuration.md#settingssid_hold_time_sec))。
 
+T_stale は、daemon の再起動の後、復元した出力が plugin の宣言を待つ長さでもあります。
+この期限は `KEEP` と `REMOVE` で max(5 秒, T_stale) です
+([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。T_stale を長く
+すると、前回の run が残した headend の entry、local SID、EVPN の entry が消えるまでの
+時間が延びます。代わりに、古い行が map に残る時間も長くなります。上の検査が数えるのは、daemon が動いて
+いる間に失った更新からです。daemon が止まっていた時間と、起動してから graceful
+restart の同期が決まるまでの時間 (`settings.graceful_restart.restart_time_sec`) は
+数えていませんが、復元した出力はその間も転送しえます。再起動もまたいで
+`settings.sid_hold_time_sec` に守らせたい operator は、最も長い停止時間と、同期が
+決まるまでの時間と、25 秒と、T_stale (5 秒より短ければ 5 秒) を足した長さにします。
+
 keyed group を持つ owner には、宣言が無くても sweeper が 30 秒ごとに全量 apply
 をして、reconciler の外で変わった entry を直します。apply が失敗したときは、次の
 30 秒を待ちます。入力の喪失や replay の最中のように group を map に書けない間に
@@ -804,9 +846,9 @@ input policy を持つ plugin を restore するとき、host は replay の前�
 - 復元した group と未引き継ぎの local SID は、graceful restart の同期が決まるまで
   残します。graceful restart が無効なら、起動した時点で決まったものとします。
   決まった後に始まった replay の最初の完全な宣言で、引き取られなかった group を
-  消します。replay がどうなっても、決まってから 5 秒たてば残りの復元 group と
-  未引き継ぎの local SID を消します。local SID の宣言が復元した SID を外すと、その SID は
-  すぐに消します。
+  消します。replay がどうなっても、決まってから、5 秒か T_stale の長いほうがたてば
+  残りの復元 group と未引き継ぎの local SID を消します。local SID の宣言が復元した
+  SID を外すと、その SID はすぐに消します。
 
 `settings.graceful_restart.enabled` のときは、plugin の EVPN の entry
 (`PluginEvpnForward`) も、daemon の再起動をまたいで同じように残します。composition は
@@ -829,26 +871,58 @@ plugin の EVPN の entry を毎回すべて述べるので、印は要りませ
   引き取らなかった残した entry を消します。FDB entry を先に消し、peer を後に消します。
   composition が宣言したのにまだ書き込めていない残した FDB entry も、このとき消し、
   composition の再試行で書きます。残した peer は、それをまだ指している owner の
-  FDB entry とともに消します。replay がどうなっても、決まってから 5 秒たてば消します。
+  FDB entry とともに消します。replay がどうなっても、決まってから同じ期限がたてば消します。
   消せなかった分は 1 秒ごとに消し直します。
 - 残した entry は、消えるまで、宣言した entry に加えて owner が持ちます。その間は、
   owner が持つ転送の entry の数が `quotas.max_headend_entries` を超える場合があります。
-- owner の flush (登録解除、動いている間の再登録、入力の cleanup) は、残した entry も
-  ほかの状態と一緒に消します。
+- owner の flush (登録解除、動いている間の再登録) は、残した entry もほかの状態と
+  一緒に消します。入力の cleanup で残すかどうかは、次に述べるとおり
+  `on_input_loss` で決まります。
+
+daemon が再起動すると、peer は経路をまとめて送り直します。plugin の queue があふれ
+やすいのは、このときです。前回の run が残した出力 (headend、local SID、graceful restart で
+残した EVPN の entry) がある間に、queue があふれるか instance が trap したときの扱いは、
+`on_input_loss` で決まります。
+
+| `on_input_loss` | 前回の run が残した出力 |
+|---|---|
+| `KEEP` (既定) | 残します。消えるのは、上に述べた再起動の期限だけです |
+| `REMOVE` | source を挙げないほかの出力と一緒に、すぐ消します |
+| `STRICT` | plugin のすべての出力と一緒に、すぐ消します |
+
+- `KEEP` で残すのは、経路を読み直すまで、前回の出力がまだ正しいかどうかを判断できない
+  からです。捨てた event の分は、入力を失っていないときの再起動と同じく、replay の
+  宣言で決まります。捨てた event は `dropped_events` に数え、replay で補います。
+- source を挙げない宣言が引き取っていた出力も、`KEEP` では消さず、最後に書いた値のまま
+  復元した状態に戻します。その宣言がこの run で新しく作った出力は消します。source を挙げる
+  group が引き取った出力は、その group として扱います (入力の喪失と T_stale の節)。
+- 残した local SID は、address を保ったまま宣言を待ちます。この run の宣言が同じ address の
+  まま設定を変えていた場合も同じです。前回の run の local SID で draining 中のものは、
+  どちらの run で draining に入ったかによらず、draining を続けます。この run の宣言が
+  local SID を別の address へ移したときは、移した先の SID はこの run の出力です。
+- 前回の run が残した出力でも、この run の宣言で消したものは、宣言し直した時点でこの run の
+  出力になります。前回の run が残した出力をすべて引き取った後で、動いている間に登録し直した
+  ときも、新しい登録はそのすべてをこの run の出力として扱います。
+- `KEEP` が前回の run の出力を守る期間には終わりがあります。headend と EVPN の entry を
+  守るのは、同期が決まった後に始まった replay の最初の完全な宣言を適用するか、決まってから
+  5 秒か T_stale の長いほうがたつかの、早いほうまでです。local SID は、同じ期限まで
+  守ります。その後に queue があふれたときは、source を挙げないほかの出力と同じように消します。
+- plugin の停止と、host が正しい入力を示せない障害では、どれを選んでも、前回の run が
+  残した出力を含めてすべて消します。
 
 operator から見える制限は次の 3 つです。
 
-- 決まった後の上限は 5 秒で固定で、設定では変えられません。replay が 5 秒の
-  うちに宣言し直さなかった出力 (未引き継ぎの local SID を含みます) は、いったん
-  消え、宣言された時点で書き直されます。
-- 復元した group や未引き継ぎの local SID がある間に入力を失うと (queue があふれた
-  場合を含みます)、復元した group と未引き継ぎの local SID はほかの出力と一緒に
-  消えます。replay で宣言し直すまで戻りません。
+- 決まった後の上限は既定で 5 秒です。`KEEP` か `REMOVE` で `stale_seconds` を長くすると
+  T_stale まで延び、短くしても変わりません。replay がその時間のうちに宣言し直さなかった
+  出力 (未引き継ぎの local SID を含みます) は、いったん消え、宣言された時点で書き直されます。
+- `on_input_loss` が `REMOVE` か `STRICT` のときは、前回の run が残した出力がある間に
+  queue があふれると、その出力は消え、replay で宣言し直すまで戻りません。再起動の後の
+  経路の集中から守るのは `KEEP` だけです。
 - 引き取るのは、同じ名前の plugin が動いていない登録だけです。復元した group や
   未引き継ぎの local SID を持つ plugin を動いている間に登録し直すと、復元した group と
   owner のほかの出力を消し、新しい登録の replay で作り直します。新しい scope に入る local
-  SID は、input policy を持つ plugin のほかの置き換えと同じく残し、replay が 5 秒以内に
-  宣言しなければ消します。
+  SID は、input policy を持つ plugin のほかの置き換えと同じく残し、replay が
+  その期限までに宣言しなければ消します。
 
 ## ABI
 
@@ -1241,7 +1315,8 @@ entry と古い VRF の grant と、それを指す経路を持ったまま drai
 経路の withdraw を相手がまだ処理していない間に届く、古い VRF 宛ての packet は、古い VRF へ
 decap されます。store が有効なら、input policy を持つ plugin の置き換えも scope の中の local
 SID を残すので、input policy があっても handover になります。ただし、置き換えは先に plugin の
-経路を withdraw し、置き換えた後の instance が 5 秒以内に宣言し直さない SID は消します。
+経路を withdraw し、置き換えた後の instance が期限 (5 秒か T_stale の長いほう) までに
+宣言し直さない SID は消します。
 input の fault、終わっていない input の cleanup、置き換えられる instance が処理し残した input、
 前の失敗から残っている flush のどれかがあるときだけ、置き換えは store が無効なときと同じく SID も消します。drain 中の SID は、
 その locator、slot、VRF を scope が許可しなくなるとすぐに消えます。そのため SID を移すときは、
@@ -1274,12 +1349,14 @@ install は VRF 名を ifindex へ解決してから grant を書くまでこの
 が解放中の ifindex を指すことがなくなります。install が先なら VrfDelete のチェックが
 grant を見て削除を拒み、VrfDelete が先なら device が消えて install の解決が失敗します。
 この lock は最内側でだけ取り、内側では VRF manager 自身の lock と BPF map しか触らないので
-applyMu や VRF mutation mutex と deadlock しません。VRF mutation mutex をそのまま grant lock に
-流用すると deadlock します。binding 更新は mutation mutex を持ったまま `ReconcileAdvertised`
-で applyMu を取り (mutation mutex から applyMu)、plugin install は applyMu を持ったまま
-mutation mutex を取る (applyMu から mutation mutex) ので、この 2 経路が逆順になるからです。
-VrfDelete 自身は applyMu を取りませんが mutation mutex を binding 側と共有するため、流用すれば
-同じ輪に巻き込まれます。専用の leaf lock はこの逆転に関与しないので安全に閉じられます。
+applyMu や VRF mutation mutex と deadlock しません。VRF mutation mutex は grant lock に流用
+しません。plugin install は applyMu を持ったまま grant lock を取るので、mutation mutex を
+grant lock にすると install が VRF の RPC をすべて待つことになり、mutation mutex を持ったまま
+applyMu を待つ経路があれば deadlock します (mutation mutex から applyMu、applyMu から
+mutation mutex)。binding 更新は mutation mutex の下で applyMu を取りません。mutation mutex を
+放してから `ReconcileAdvertised` で applyMu を取ります。各 plugin の applyMu と GoBGP を待つ間、
+mutation mutex を取る VRF、bridge、CNI、SID port check の RPC を止めないためです。
+専用の leaf lock はこの逆転に関与しないので安全に閉じられます。
 install 側の resolve は manager の記録に加えて kernel の device 実在も照合します。teardown が
 netlink まで済んで state の persist だけ失敗した VrfDelete は error を返して manager に旧記録を
 残すので、manager だけを信じると解放済み ifindex へ grant を書けてしまうためです。
@@ -1327,7 +1404,10 @@ bytes か slot だけを変えて宣言し直すと、host は dispatch entry �
 新しい aux を別の aux index に書き、decap SID ならその index の grant を書いてから、同じ
 key の entry を新しい slot と aux index に書き換えます。LPM trie の 1 key の書き換えは
 読む側から見て一度に起きるので、packet は古い組か新しい組のどちらかで処理され、SID が
-見つからない瞬間はありません。address も変わらないので、その SID を使う経路は withdraw
+見つからない瞬間はありません。例外は、満杯の LPM trie の entry の書き換えを拒む kernel
+([getting_started.md](getting_started.md#前提条件)) で `sid_function_map` が満杯のときで、host は
+entry を消してから書き直し、書き直しに失敗すると古い entry を書き戻します (それにも失敗すると、SID は
+entry の無いままになり、変更は error を返します)。address も変わらないので、その SID を使う経路は withdraw
 しません。古い aux index は、entry を読み終えた packet がまだ使っているかもしれないので
 1 秒待ち、grant を消してから解放します。解放に失敗すると、その index と SID の prefix を
 log に出し、解放できるまで約 0.1 秒ごとに試します。それまで grant が残るので、その VRF の
@@ -1352,7 +1432,7 @@ aux の bytes か decap の VRF を持つ宣言への置き換えは、そのた
 有効なときは上の decap VRF と同じように名前を新しい address へ handover し、無効なときは entry を
 消して作り直します。
 entry が見つからないか、entry に owner の記録が無いときも作り直します。このときは、参照広告を
-withdraw しないまま作り直します。再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、
+withdraw しないまま作り直します。作り直しに失敗しても、store の有無にかかわらず SID は address を保ちます。次の宣言は参照広告を withdraw してから、同じ address に作り直します。再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、
 scope の外の SID として外すからです。slot を移すときは、古い slot と新しい slot の両方を
 scope に入れて再登録します。
 
@@ -2332,7 +2412,8 @@ plugin が同じ内容で宣言し直した SID は、その場で引き継ぎ�
 すぐに消します。広告と service entry は消す (graceful restart で残す EVPN の entry を除きます)
 ので、SID を使う経路は、replay の後の宣言で初めて広報し直します。headend の entry を復元した
 group として残すのは、印があるときだけです。plugin の宣言が外した復元 SID はその宣言で消し、
-plugin が一度も宣言しない復元 SID は、graceful restart の同期が決まってから 5 秒たてば消します。restore が登録の前に失敗した plugin は、状態を消さずに持ったまま、経路を広報しません。
+plugin が一度も宣言しない復元 SID は、graceful restart の同期が決まってから、5 秒か
+T_stale の長いほうがたてば消します。restore が登録の前に失敗した plugin は、状態を消さずに持ったまま、経路を広報しません。
 
 daemon は plugin を BGP の neighbor を足す前に restore し、すべての plugin が最初の宣言を
 反映するまで、全体で最大 5 秒待ちます。plugin の SID で広報する VRF の経路を、この node の
@@ -2408,8 +2489,6 @@ Copilot が行数上限でレビューできないためです。以後の追加
   あるのに無名の producer を共有しています。EVPN の withdraw は producer を
   見ずに path を消すので、名前を付けるだけでは足りません。
 - inventory 導入前の local SID と、再起動を跨ぐ広告の追跡。
-- binding 再導出を RPC の critical section の外へ出す。いま commitBinding は共有
-  mutex を握ったまま全 plugin の経路を再広告します。
 - 起動時に decap-grant map を kernel と突き合わせて stale な grant を刈る
   reconcile (data plane 境界の節)。
 - control plane half と data plane half の identity と readiness の結合

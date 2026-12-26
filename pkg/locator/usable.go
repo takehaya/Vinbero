@@ -69,6 +69,7 @@ func (m *Manager) keep(a allocation) bool {
 		return false
 	}
 	m.endCheckLocked(a)
+	m.noteFunctionLocked(a.entry, a.binding.Function)
 	return true
 }
 
@@ -231,5 +232,6 @@ func (m *Manager) reserve(key string, a allocation) (netip.Addr, SIDReservation,
 	r := SIDReservation{Key: key, Locator: a.layout, Function: a.binding.Function}
 	m.reservations[key] = r
 	m.reservedSIDs[a.sid] = key
+	m.noteFunctionLocked(a.entry, a.binding.Function)
 	return a.sid, r, true, nil
 }
