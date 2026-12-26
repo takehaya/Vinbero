@@ -257,11 +257,19 @@ func TestStagedDeclarationsKeepOnlyTheLatestSet(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := proto.Marshal(&v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{{TriggerPrefix: "10.0.1.0/24", Segments: []string{"fd00:2::1"}}}})
-	if err != nil {
-		t.Fatal(err)
+	chunk := func(prefix string) []byte {
+		raw, err := proto.Marshal(&v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{{TriggerPrefix: prefix, Segments: []string{"fd00:2::1"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
 	}
+	raw := chunk("10.0.1.0/24")
+	const last = "10.0.2.0/24"
 	for i := 0; i < 10000; i++ {
+		if i == 9999 {
+			raw = chunk(last)
+		}
 		gen, err := ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4))
 		if err != nil {
 			t.Fatal(err)
@@ -273,13 +281,13 @@ func TestStagedDeclarationsKeepOnlyTheLatestSet(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if len(ops.staged) != 1 || ops.staged[0].seq != 10000 {
-		t.Fatalf("staged %d sets instead of only the latest", len(ops.staged))
+	if len(ops.staged) != 1 || ops.staged[0].seq != 0 || len(ops.staged[0].entries) != 1 || ops.staged[0].entries[0].TriggerPrefix != last {
+		t.Fatal("expected only the latest set, still unnumbered")
 	}
 	if err := ops.Publish(); err != nil {
 		t.Fatal(err)
 	}
-	if ops.lastApplied[v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4] != 10000 {
+	if ops.lastApplied[v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4] != 1 || h.v4[last] == nil || len(h.v4) != 1 {
 		t.Fatal("publication did not apply the latest declaration")
 	}
 }
