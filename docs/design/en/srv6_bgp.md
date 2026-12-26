@@ -391,11 +391,19 @@ When sr_policy_map refuses a write (when it is full, for example), the SR Policy
 
 ### Composition at forwarding time
 
-Transport and service SID are combined only at forwarding time. If there is a policy_id, the transport table is looked up and the route's own service SID is appended to the end of the transport segment list. That combined list is the segment list that goes on the packet (RFC 9252 §8).
+At forwarding time the headend looks up the transport by policy_id and appends the route's service SID (RFC 9252 §8).
+When the service SID fits in the last [C-SID container](usid.md), they share that entry.
+Routes or policies retained in pinned maps without folding information still use separate entries.
+On downgrade the older headend ignores the extra information.
+
+A policy with space for a service SID carries a serial number in bytes 4 through 11 of the unused tenth slot.
+Only a potential match needs two more lookups to check that serial around the copy.
+A classic End SID can have the same free bytes as a NEXT container, so the headend must pair the packing information with the right transport.
+If the serial is missing or changes, or the copied block or free space fails validation, XDP sends the service SID as a separate entry.
+A missing policy still sends the packet straight to the service SID.
 
 The policy list shown by `vinbero sr-policy list` keeps the original SIDs.
 On the wire, the [C-SID packer](usid.md) may fit more of them into one transport entry after an upgrade.
-The service SID still occupies its own entry.
 A policy update writes the transport and the free space in its last container to `sr_policy_map` together, without rewriting routes.
 Older readers ignore the three reserved bytes, and older writers leave them zero.
 For the effect on liveness probes, see [ECMP](ecmp.md).

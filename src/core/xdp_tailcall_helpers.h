@@ -4,6 +4,7 @@
 // This file must be included AFTER xdp_map.h (needs map declarations).
 // xdp_tailcall.h defines the struct/constants; this file provides the helpers.
 
+#include <stdbool.h>
 #include <linux/ipv6.h>
 #include <bpf/bpf_endian.h>
 
@@ -19,11 +20,14 @@ static __always_inline int tailcall_ctx_write_sid(
     __u16 l3_offset,
     __u8 dispatch_type,
     __u8 inner_proto,
-    __u8 slot)
+    __u8 slot,
+    bool first_endpoint)
 {
     __u32 key = TAILCALL_CTX_KEY;
     struct tailcall_ctx *tctx = bpf_map_lookup_elem(&tailcall_ctx_map, &key);
     if (!tctx) return -1;
+    if (first_endpoint)
+        tctx->csid_end_seen = 0;
     tctx->l3_offset = l3_offset;
     tctx->dispatch_type = dispatch_type;
     tctx->inner_proto = inner_proto;

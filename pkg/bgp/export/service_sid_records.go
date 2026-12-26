@@ -42,6 +42,7 @@ type serviceSIDKey struct {
 }
 
 type reservedServiceSID struct {
+	binding     locator.Binding
 	sid         netip.Addr
 	locatorName string
 }
@@ -236,14 +237,15 @@ func (r *ServiceSIDRecords) ReserveTargets(locators *locator.Manager, targets []
 		if !ok {
 			continue
 		}
-		fn, ok := canonicalFunction(&loc, sid)
+		fn, ok := loc.CanonicalFunction(sid)
 		if !ok {
 			continue
 		}
-		if _, _, err := locators.AllocateSID(t.LocatorName, &fn); err != nil {
+		_, binding, err := locators.AllocateSID(t.LocatorName, &fn)
+		if err != nil {
 			continue
 		}
-		r.reserved[key] = reservedServiceSID{sid: sid, locatorName: t.LocatorName}
+		r.reserved[key] = reservedServiceSID{binding: binding, sid: sid, locatorName: t.LocatorName}
 	}
 }
 
@@ -257,7 +259,7 @@ func (r *ServiceSIDRecords) ReleaseUnclaimed(locators *locator.Manager) {
 	defer r.mu.Unlock()
 	if locators != nil {
 		for _, res := range r.reserved {
-			locators.ReleaseSID(res.sid)
+			locators.ReleaseBinding(res.sid, res.binding)
 		}
 	}
 	clear(r.reserved)
@@ -283,18 +285,18 @@ func (r *ServiceSIDRecords) PruneInactive(active map[netip.Addr]struct{}) {
 	}
 }
 
-func (r *ServiceSIDRecords) takeReserved(key serviceSIDKey, locatorName string) (netip.Addr, bool) {
+func (r *ServiceSIDRecords) takeReserved(key serviceSIDKey, locatorName string) (reservedServiceSID, bool) {
 	if r == nil {
-		return netip.Addr{}, false
+		return reservedServiceSID{}, false
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	res, ok := r.reserved[key]
 	if !ok || res.locatorName != locatorName {
-		return netip.Addr{}, false
+		return reservedServiceSID{}, false
 	}
 	delete(r.reserved, key)
-	return res.sid, true
+	return res, true
 }
 
 // SavedL3Locator returns the name of the registered locator that holds the
@@ -316,7 +318,7 @@ func (r *ServiceSIDRecords) SavedL3Locator(locators *locator.Manager, vrf string
 		// A locator that only covers the address (the saved SID's own one
 		// is gone) is not taken: the SID must be one it would make.
 		if loc, ok := locators.LocatorOfSID(sid); ok {
-			if _, canonical := canonicalFunction(&loc, sid); canonical {
+			if _, canonical := loc.CanonicalFunction(sid); canonical {
 				return loc.Name
 			}
 		}
@@ -351,23 +353,22 @@ func allocatePreferredOrNewUsable(
 	key serviceSIDKey,
 	locatorName string,
 	usable func(netip.Prefix) error,
-) (netip.Addr, error) {
-	if sid, ok := records.takeReserved(key, locatorName); ok {
-		if reservedUsable(locators, locatorName, sid, usable) {
-			return sid, nil
+) (netip.Addr, locator.Binding, error) {
+	if res, ok := records.takeReserved(key, locatorName); ok {
+		if b, exists := locators.BindingOf(res.sid); exists && b == res.binding && reservedUsable(locators, locatorName, res.sid, usable) {
+			return res.sid, res.binding, nil
 		}
-		locators.ReleaseSID(sid)
-		// The saved SID was refused by usable; skip retrying the same address.
-		fresh, _, err := locators.AllocateUsableSID(locatorName, nil, usable)
-		return fresh, err
-	}
-	if savedSID, ok := records.lookupPreferred(key); ok {
-		if sid, ok := tryAllocateSaved(locators, locatorName, savedSID, usable); ok {
-			return sid, nil
+		locators.ReleaseBinding(res.sid, res.binding)
+	} else if saved, ok := records.lookupPreferred(key); ok {
+		if loc, ok := locators.Get(locatorName); ok {
+			if fn, ok := loc.CanonicalFunction(saved); ok {
+				if sid, b, err := locators.AllocateUsableSID(locatorName, &fn, usable); err == nil {
+					return sid, b, nil
+				}
+			}
 		}
 	}
-	sid, _, err := locators.AllocateUsableSID(locatorName, nil, usable)
-	return sid, err
+	return locators.AllocateUsableSID(locatorName, nil, usable)
 }
 
 func reservedUsable(locators *locator.Manager, locatorName string, sid netip.Addr, usable func(netip.Prefix) error) bool {
@@ -379,22 +380,6 @@ func reservedUsable(locators *locator.Manager, locatorName string, sid netip.Add
 		return false
 	}
 	return usable(loc.FunctionRange(sid)) == nil
-}
-
-func tryAllocateSaved(locators *locator.Manager, locatorName string, savedSID netip.Addr, usable func(netip.Prefix) error) (netip.Addr, bool) {
-	loc, ok := locators.Get(locatorName)
-	if !ok {
-		return netip.Addr{}, false
-	}
-	fn, ok := canonicalFunction(&loc, savedSID)
-	if !ok {
-		return netip.Addr{}, false
-	}
-	sid, _, err := locators.AllocateUsableSID(locatorName, &fn, usable)
-	if err != nil {
-		return netip.Addr{}, false
-	}
-	return sid, true
 }
 
 func (r *ServiceSIDRecords) saveLocked() {
