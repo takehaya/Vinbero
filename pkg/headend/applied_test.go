@@ -612,3 +612,34 @@ func TestOverQuotaMalformedSetLeavesBothFamiliesAlone(t *testing.T) {
 		t.Fatal("malformed declaration removed a working entry")
 	}
 }
+
+type unreadableValues struct {
+	*countedMaps
+	err error
+}
+
+func (m *unreadableValues) ListHeadendV4IDs() (map[ID]*bpf.HeadendEntry, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	return m.countedMaps.ListHeadendV4IDs()
+}
+
+func TestShrinkingSetCanRetryAfterAValueReadFails(t *testing.T) {
+	m := &unreadableValues{countedMaps: newCountedMaps()}
+	r, err := NewReconciler(m, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustApply(t, r, ownerA, declare(1, 2, 3), 3)
+	r.ForgetApplied(ownerA)
+	m.err = errors.New("inventory unavailable")
+	res, err := r.ApplySet(ownerA, AFv4, declare(1, 2), 1)
+	if !errors.Is(err, m.err) || res.Pruned != 0 {
+		t.Fatalf("inventory failure: %+v, %v", res, err)
+	}
+	m.err = nil
+	if res := mustApply(t, r, ownerA, declare(1, 2), 1); res.Pruned != 1 {
+		t.Fatal("retry did not prune")
+	}
+}

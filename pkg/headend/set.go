@@ -511,7 +511,14 @@ func pruneRefused(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets
 	if !hasRemovals(sets) {
 		return res, false, refusal
 	}
-	if over && onlyRemoves(ops, sets) {
+	var shrink bool
+	if over {
+		shrink, err = onlyRemoves(ops, sets)
+		if err != nil {
+			return res, false, errors.Join(refusal, err)
+		}
+	}
+	if shrink {
 		// The quota was lowered. Retake leases for the unchanged entries,
 		// but never rewrite them or add a new key above the limit.
 		for i := range sets {
@@ -542,25 +549,29 @@ func hasRemovals(sets []familySet) bool {
 
 // A full apply has no record to compare with. Read the retained values
 // only when a shrinking set would otherwise exceed the quota.
-func onlyRemoves(ops MapOps, sets []familySet) bool {
+func onlyRemoves(ops MapOps, sets []familySet) (bool, error) {
+	for _, x := range sets {
+		for _, k := range x.write {
+			if x.base != nil || !x.holds(k) {
+				return false, nil
+			}
+		}
+	}
 	for _, x := range sets {
 		if len(x.write) == 0 {
 			continue
 		}
-		if x.base != nil {
-			return false
-		}
 		entries, err := listEntries(ops, x.af)
 		if err != nil {
-			return false
+			return false, err
 		}
-		for _, k := range x.keys {
-			if !x.holds(k) || entries[k] == nil || *entries[k] != *x.byID[k] {
-				return false
+		for _, k := range x.write {
+			if entries[k] == nil || *entries[k] != *x.byID[k] {
+				return false, nil
 			}
 		}
 	}
-	return true
+	return true, nil
 }
 
 // takeSetLeases leases every declared key and works out what each family
