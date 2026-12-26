@@ -387,9 +387,10 @@ func (d *Demux) dispatch(ev bgp.RouteEvent) {
 // view does not merely delay convergence but actively prunes the state it
 // cannot see.
 //
-// Unlike the replay Register performs, this delivers on the calling
-// goroutine and returns when it is done, so the caller knows the view is
-// complete.
+// It delivers on the calling goroutine and returns when it is done, so the
+// caller knows the view is complete. A consumer registered with
+// RegisterQuiet, which replays nothing, takes its replay from this when it
+// chooses, on a goroutine of its own if it must not wait for it.
 func (d *Demux) SnapshotTo(families []bgp.Family, h bgp.RouteHandler) error {
 	if d == nil || h == nil {
 		return nil

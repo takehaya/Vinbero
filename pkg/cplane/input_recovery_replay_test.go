@@ -158,3 +158,48 @@ func TestTrapReservesTheRestartReplay(t *testing.T) {
 		t.Fatalf("%d replays counted unbegun after the restart", left)
 	}
 }
+
+// The replay of a registration counts as unbegun from its launch, as every
+// launched replay does. A lost input whose cleanup finishes before the
+// worker handles that replay's start does not launch a second replay: the
+// registration's reads the rib after the loss and serves the recovery.
+func TestRegistrationReplayServesARecoveryAskedBeforeItsStart(t *testing.T) {
+	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
+	_, r1 := twoRoutes(t, m, src, ops, p)
+	entered, release := stall(t, p)
+	src.emit("custom-behavior", r1)
+	waitEntered(t, entered)
+	before := snapshotCount(src)
+	// What Register does once the plugin is installed: the replay's start
+	// waits behind the stalled call.
+	m.launchRegistrationReplay(p)
+	p.ops.noteInputLoss()
+	waitFor(t, "the cleanup of the lost input", func() bool {
+		_, fault, pending := p.ops.InputState()
+		return fault != "" && !pending
+	})
+	// What the sweeper does once the cleanup is done.
+	m.mu.Lock()
+	m.repayInputRecoveryLocked(p)
+	m.mu.Unlock()
+	if !p.ops.inputRecoveryPending() {
+		t.Fatal("the recovery request launched a replay while the registration's had not begun")
+	}
+	release()
+	waitFor(t, "the recovery", func() bool {
+		st, _ := m.StatsFor("custom-behavior")
+		return st.DeliveryIdle && st.InputReady
+	})
+	if n := snapshotCount(src) - before; n != 1 {
+		t.Fatalf("%d replays for a registration and a lost input, want 1", n)
+	}
+	if p.ops.inputRecoveryPending() {
+		t.Fatal("the recovery request outlived the replay that served it")
+	}
+	m.mu.Lock()
+	left := p.replaysUnbegun
+	m.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("%d replays counted unbegun after the registration's", left)
+	}
+}

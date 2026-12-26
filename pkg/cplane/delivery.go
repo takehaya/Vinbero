@@ -567,6 +567,23 @@ func (w *worker) caughtUp() bool {
 	return w.submitted == w.processed
 }
 
+// reserve counts a batch not submitted yet, so caughtUp stays false until
+// settle: a replay queued from a goroutine of its own reserves before the
+// call that started it returns, and settles once it has queued all it
+// replays.
+func (w *worker) reserve() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.submitted++
+}
+
+// settle ends what reserve counted.
+func (w *worker) settle() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.processed++
+}
+
 // idle also excludes a held or incomplete replay. An empty queue alone is
 // insufficient: all discarded batches count as processed and may owe a replay.
 func (w *worker) idle() bool {
@@ -631,8 +648,9 @@ func (w *worker) endSnapshot() {
 	//
 	// The rounds are bounded because arrivals do not stop. A plugin slower
 	// than its traffic would keep the hold populated forever, and the hold
-	// is released by whoever took the snapshot -- on a register, that is
-	// the RPC, which would never return.
+	// is released by whoever took the snapshot -- a replay goroutine that
+	// would never end, and the plugin, whose replay it reserves, would
+	// never be idle for WaitIdle or WaitRestored.
 	for round := 0; round < maxDrainRounds; round++ {
 		w.mu.Lock()
 		if len(w.pending) == 0 {

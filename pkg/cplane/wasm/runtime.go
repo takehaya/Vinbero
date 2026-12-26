@@ -22,7 +22,9 @@ type Limits struct {
 	MaxModuleBytes int
 	// MaxMemoryPages caps linear memory, in 64 KiB pages.
 	MaxMemoryPages uint32
-	// CallTimeout bounds one call into the guest.
+	// CallTimeout bounds one call into the guest: the time the guest's
+	// code runs and the host works for it, but not the time a commit waits
+	// for another plugin's reconcile or the host's own (PausingCommitter).
 	//
 	// wazero has no fuel metering: the only way to stop a running guest is
 	// to cancel its context, which closes the module. wazero notices that at
@@ -109,6 +111,25 @@ type HostOps interface {
 	ApplyCommit(generation uint64) error
 	// ApplyAbort discards an open transaction.
 	ApplyAbort(generation uint64)
+}
+
+// PausingCommitter is a HostOps whose commit may wait for work of other
+// plugins or of the host before it applies. It calls pause before such a
+// wait and the function pause returns after it, so the call budget does not
+// count the wait. When that function reports that the budget ended, the
+// commit applies nothing: the call is a timeout whatever it does next.
+type PausingCommitter interface {
+	ApplyCommitPausing(generation uint64, pause func() (resume func() bool)) error
+}
+
+// ApplyCommit commits through ops for a call running under ctx. Through a
+// PausingCommitter, the time the commit waits for others is left out of the
+// call's budget.
+func ApplyCommit(ctx context.Context, ops HostOps, generation uint64) error {
+	if pc, ok := ops.(PausingCommitter); ok {
+		return pc.ApplyCommitPausing(generation, func() func() bool { return PauseBudget(ctx) })
+	}
+	return ops.ApplyCommit(generation)
 }
 
 // Instance is one running plugin module.
@@ -278,40 +299,11 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 		logger = zap.NewNop()
 	}
 	logger = logger.With(zap.String("plugin", cfg.Name))
-	limits := cfg.Limits.withDefaults()
-
-	if len(cfg.Module) == 0 {
-		return nil, fmt.Errorf("%w: empty module", ErrAdmission)
-	}
-	// WebAssembly memory is at most 65,536 pages (4 GiB); wazero panics on
-	// a larger limit, so a misconfigured one is refused here instead.
-	if limits.MaxMemoryPages > maxMemoryPages {
-		return nil, fmt.Errorf("%w: memory limit %d pages exceeds %d", ErrAdmission, limits.MaxMemoryPages, maxMemoryPages)
-	}
-	if len(cfg.Module) > limits.MaxModuleBytes {
-		return nil, fmt.Errorf("%w: module is %d bytes, limit %d",
-			ErrAdmission, len(cfg.Module), limits.MaxModuleBytes)
-	}
-
-	// wazero allocates what a module declares, such as the size of its
-	// tables, before anything else limits it, so the declarations are
-	// checked and bounded first and the bounded module is what compiles.
-	bounded, err := boundModule(cfg.Module)
+	limits, bounded, err := admitSource(cfg)
 	if err != nil {
 		return nil, err
 	}
-
-	// The bounded module's code is not at the offsets a DWARF section of the
-	// original describes. DWARF would name the wrong source lines in a
-	// trap's stack trace, so it is not used.
-	rtCfg := wazero.NewRuntimeConfig().
-		WithMemoryLimitPages(limits.MaxMemoryPages).
-		WithCloseOnContextDone(true).
-		WithDebugInfoEnabled(false)
-	if cfg.CompilationCache != nil {
-		rtCfg = rtCfg.WithCompilationCache(cfg.CompilationCache)
-	}
-	rt := wazero.NewRuntimeWithConfig(ctx, rtCfg)
+	rt := wazero.NewRuntimeWithConfig(ctx, runtimeConfig(limits, cfg.CompilationCache))
 
 	inst := &Instance{
 		name:    cfg.Name,
@@ -373,8 +365,9 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 	// WASM executions. Normal plugin logs use vinbero.log and its rate limit.
 	instCtx, cancelInst := inst.callContext(ctx)
 	mod, err := rt.InstantiateModule(instCtx, compiled, modCfg)
+	failed := callFailed(instCtx, err)
 	cancelInst()
-	if err != nil {
+	if failed {
 		_ = rt.Close(ctx)
 		return nil, fmt.Errorf("wasm: instantiate %q: %w", cfg.Name, inst.classify(instCtx, err))
 	}
@@ -410,6 +403,73 @@ func Instantiate(ctx context.Context, cfg Config) (*Instance, error) {
 	return inst, nil
 }
 
+// Compile compiles cfg.Module into cfg.CompilationCache as Instantiate
+// would, and runs nothing of it. An Instantiate with the same cache and
+// limits then finds the code compiled. It is how a caller keeps a compile,
+// which no limit bounds in time or memory, out of a lock it holds while it
+// instantiates.
+func Compile(ctx context.Context, cfg Config) error {
+	if cfg.CompilationCache == nil {
+		return errors.New("wasm: compile needs a compilation cache to keep the code in")
+	}
+	limits, bounded, err := admitSource(cfg)
+	if err != nil {
+		return err
+	}
+	rt := wazero.NewRuntimeWithConfig(ctx, runtimeConfig(limits, cfg.CompilationCache))
+	// Closing the runtime leaves the compiled code in the cache: only
+	// closing the compiled module or the cache removes it.
+	defer func() { _ = rt.Close(ctx) }()
+	if _, err := rt.CompileModule(ctx, bounded); err != nil {
+		return fmt.Errorf("%w: compile: %w", ErrAdmission, err)
+	}
+	return nil
+}
+
+// admitSource checks what a module is before anything compiles it and
+// returns the limits it runs under and the bounded module that compiles.
+func admitSource(cfg Config) (Limits, []byte, error) {
+	limits := cfg.Limits.withDefaults()
+	if len(cfg.Module) == 0 {
+		return limits, nil, fmt.Errorf("%w: empty module", ErrAdmission)
+	}
+	// WebAssembly memory is at most 65,536 pages (4 GiB); wazero panics on
+	// a larger limit, so a misconfigured one is refused here instead.
+	if limits.MaxMemoryPages > maxMemoryPages {
+		return limits, nil, fmt.Errorf("%w: memory limit %d pages exceeds %d", ErrAdmission, limits.MaxMemoryPages, maxMemoryPages)
+	}
+	if len(cfg.Module) > limits.MaxModuleBytes {
+		return limits, nil, fmt.Errorf("%w: module is %d bytes, limit %d",
+			ErrAdmission, len(cfg.Module), limits.MaxModuleBytes)
+	}
+	// wazero allocates what a module declares, such as the size of its
+	// tables, before anything else limits it, so the declarations are
+	// checked and bounded first and the bounded module is what compiles.
+	bounded, err := boundModule(cfg.Module)
+	if err != nil {
+		return limits, nil, err
+	}
+	return limits, bounded, nil
+}
+
+// runtimeConfig is the runtime a module of these limits compiles and runs
+// in. Compile and Instantiate share it, so code one compiles into a cache is
+// code the other may run.
+//
+// The bounded module's code is not at the offsets a DWARF section of the
+// original describes. DWARF would name the wrong source lines in a trap's
+// stack trace, so it is not used.
+func runtimeConfig(limits Limits, cache wazero.CompilationCache) wazero.RuntimeConfig {
+	rtCfg := wazero.NewRuntimeConfig().
+		WithMemoryLimitPages(limits.MaxMemoryPages).
+		WithCloseOnContextDone(true).
+		WithDebugInfoEnabled(false)
+	if cache != nil {
+		rtCfg = rtCfg.WithCompilationCache(cache)
+	}
+	return rtCfg
+}
+
 // Name is the plugin's identity.
 func (i *Instance) Name() string { return i.name }
 
@@ -439,7 +499,7 @@ func (i *Instance) initialize(ctx context.Context) error {
 	}
 	callCtx, cancel := i.callContext(ctx)
 	defer cancel()
-	if _, err := fn.Call(callCtx); err != nil {
+	if _, err := fn.Call(callCtx); callFailed(callCtx, err) {
 		return fmt.Errorf("wasm: %s: %w", ExportInitialize, i.classify(callCtx, err))
 	}
 	return nil
@@ -455,7 +515,7 @@ func (i *Instance) checkABIVersion(ctx context.Context) error {
 	callCtx, cancel := i.callContext(ctx)
 	defer cancel()
 	res, err := fn.Call(callCtx)
-	if err != nil {
+	if callFailed(callCtx, err) {
 		return fmt.Errorf("%w: %s: %w", ErrAdmission, ExportABIVersion, i.classify(callCtx, err))
 	}
 	if len(res) == 0 {
@@ -542,7 +602,7 @@ func (i *Instance) Tick(ctx context.Context, nowNs int64) error {
 	}
 	callCtx, cancel := i.callContext(ctx)
 	defer cancel()
-	if _, err := fn.Call(callCtx, uint64(nowNs)); err != nil {
+	if _, err := fn.Call(callCtx, uint64(nowNs)); callFailed(callCtx, err) {
 		return fmt.Errorf("wasm: %s: %w", ExportOnTick, i.classify(callCtx, err))
 	}
 	return nil
@@ -568,7 +628,7 @@ func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []by
 			return 0, fmt.Errorf("module exports no %s", ExportAlloc)
 		}
 		res, err := allocFn.Call(callCtx, uint64(len(buf)))
-		if err != nil {
+		if callFailed(callCtx, err) {
 			return 0, fmt.Errorf("alloc: %w", i.classify(callCtx, err))
 		}
 		if len(res) == 0 || res[0] == 0 {
@@ -583,7 +643,7 @@ func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []by
 
 	i.stderr.reset()
 	res, err := fn.Call(callCtx, uint64(ptr), uint64(len(buf)))
-	if err != nil {
+	if callFailed(callCtx, err) {
 		return 0, i.classify(callCtx, err)
 	}
 	if len(res) == 0 {
@@ -614,7 +674,7 @@ func (i *Instance) freeGuest(ctx context.Context, ptr, length uint32) {
 // module, which is why a timeout is reported as an instance-level failure.
 func (i *Instance) callContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	i.stderr.reset()
-	callCtx, cancel := context.WithTimeout(ctx, i.limits.CallTimeout)
+	callCtx, cancel := NewCallBudget(ctx, i.limits.CallTimeout)
 	previous := i.activeCall
 	i.activeCall = callCtx
 	return callCtx, func() {
@@ -635,10 +695,22 @@ func (i *Instance) sleep(ns int64) {
 	}
 }
 
+// callFailed reports whether a call into the guest failed: it returned an
+// error, or it returned after its budget ran out. wazero closes the module
+// when the budget ends, on a goroutine of its own, so a guest that returns
+// just then can return normally from a call that was already over; that
+// call is a timeout too, and classify reports it as one.
+func callFailed(callCtx context.Context, err error) bool {
+	return err != nil || callCtx.Err() != nil
+}
+
 // classify turns a wazero error into ErrCallTimeout when the deadline is
 // what stopped it, so the caller can tell "this plugin is too slow" from
 // "this plugin trapped".
 func (i *Instance) classify(callCtx context.Context, err error) error {
+	if err == nil {
+		err = callCtx.Err()
+	}
 	err = i.stderr.annotate(err)
 	if callCtx.Err() != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 		return fmt.Errorf("%w after %s: %w", ErrCallTimeout, i.limits.CallTimeout, err)

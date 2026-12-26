@@ -188,6 +188,11 @@ replay は plugin ごとに 1 本だけ走らせます。2 本が 1 つの queue
 返します。
 snapshot の配送は drop せず block します。replay は BGP watch goroutine
 ではないので block してよく、一部を落とすと目的そのものを損ねるためです。
+登録時の replay も含めて、replay は専用の goroutine で走らせます。遅い plugin
+への replay は rib の分だけ queue の空きを待ちますが、その間、登録の lock は
+持ちません。unregister、forget、ほかの登録、daemon の停止はこの lock を取るので、
+どれも replay を待ちません。Register は rib を積み終えるのを待たずに戻ります。
+`Manager.WaitIdle` と `Manager.WaitRestored` はその replay も待ちます。
 snapshot も live と同じ queue を通し、replay の間に届いた live event は
 worker が保留して、snapshot と end of replay を積み終えてから流します。
 rib を走査している間に同じ NLRI の update が queue に割り込めないので、
@@ -1676,12 +1681,24 @@ daemon の設定項目にはしていません。
 への syscall (走査、owner の lookup、書き直し) です。
 
 全量 apply の時間は map の大きさに比例します。reconcile は plugin をまたいで
-applyMu で直列化され、guest の call budget は host を待つ時間も数えるので、
-大きな map と多数の plugin が揃うと、隣の plugin の reconcile を待つ間に自分
-の budget が尽きて instance を失うことがあります。budget 超過は instance を
-作り直して収束するので転送は保たれますが、隔離としては不完全です。map が
-大きい環境で plugin を多数動かす場合は、call budget を map の規模に見合う値
-に上げてください。
+applyMu で直列化されます。plugin の commit が applyMu を待つ時間、つまりほかの
+plugin の reconcile や host 自身の修復がそれを持っている間は、その plugin の
+call budget に数えません。そのため、遅い隣の plugin のせいで instance を失う
+ことはありません。この待ちを抑えるのは lock を持つ reconcile です。それは
+1 つの宣言に対する host の処理で、transaction の entry の上限と走査する map の
+大きさで抑えられ、待つ側の `call_timeout_ms` では抑えられません。したがって、
+呼び出しが実時間で `call_timeout_ms` より長くかかることがあります。budget は
+guest 自身の code と、その plugin 自身の宣言に対する host の処理 (自身の全量
+apply を含む) は数え続けるので、map が大きい環境では call budget を map の
+規模に見合う値に上げてください。この停止が無かったときは、host での待ちで
+budget を使い切った plugin が instance を失い、input policy の下ではそれで
+転送も保たれませんでした。trap の後 (前述) と同じく、source を挙げない出力が、
+`STRICT` ではすべての出力が、restart の replay が公開するまで削除されるため
+です。budget が除くのは applyMu の待ちだけです。reconcile の中でほかの lock
+(built-in の applier と共有する headend の writer など) を待つ時間は数えます。
+applyMu が空いたときに budget が尽きていた commit (待ち始めたちょうどそのときに
+時間が尽きたもの) は、自分では何も適用せず、retry のために保持もされません。
+その呼び出しは timeout になり、instance は作り直されます。
 
 binding の `MaxPrefixes` は、plugin の広告と auto-advertise の広告を別々に
 数えます。exporter の経路数は `pkg/bgp/export` の側にあってここからは見えない
@@ -1959,7 +1976,15 @@ built-in に届きません。
 wazero に fuel metering はありません。走っている guest を止める手段は
 context の cancel だけで、それは module を閉じます。よって budget 超過は
 call ではなく instance を失います。budget を call 単位にしているのはその
-ためです。
+ためです。budget は呼び出しが走る時間、つまり guest の code とそれが呼ぶ
+host の関数を数えますが、commit がほかの plugin の reconcile の持つ applyMu
+を待つ時間は除きます (既知の限界を参照)。host はその待ちの間 budget を止め、
+残りから再開します。budget が尽きると wazero は別の goroutine で module を閉じる
+ので、guest はちょうどその時に host の関数を呼ぶことも、戻ることもできます。
+host は budget の尽きた呼び出しからの `apply_begin`、`apply_put`、`apply_commit`
+を拒み、そのような commit が指す transaction を捨てます。そのため、budget の後に
+guest が宣言したものは data plane に届きません。guest が正常に戻っても、host は
+その呼び出しを budget を超えたものとして報告します。
 
 wazero が cancel に気付くのは、host から guest への call の始まりと戻りのほ
 かは、compile 済みの guest の code の中では loop の先頭だけです。compile 済

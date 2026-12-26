@@ -195,6 +195,14 @@ type Manager struct {
 	// registration landing in that window would publish a new instance
 	// whose state the older call then wipes.
 	registerMu sync.Mutex
+	// compileSlot lets one registration compile a module at a time. The
+	// compile runs before registerMu, which it would otherwise hold for as
+	// long as it takes; one at a time it costs no more CPU and memory at
+	// once than when that lock serialized it.
+	compileSlot chan struct{}
+	// beforeCompile, when set, runs on the compile's goroutine before it
+	// compiles. Tests only.
+	beforeCompile func()
 
 	// started is the epoch the monotonic clock a plugin sees counts from.
 	// It is per daemon rather than per instance so a plugin's readings
@@ -472,6 +480,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	leases := reconciler.Leases()
 	snapshots, _ := cfg.Source.(SnapshotSource)
 	m := &Manager{
+		compileSlot:        make(chan struct{}, 1),
 		allowNative:        cfg.AllowNative,
 		resolveInputTarget: cfg.ResolveInputTarget, retryForwardingCleanup: cfg.RetryForwardingCleanup,
 		services: services, resolveMUPInstance: cfg.ResolveMUPInstance,
@@ -1074,15 +1083,27 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	if err != nil {
 		return err
 	}
+	reg.Limits = m.limits.Merge(reg.Limits)
+	// The running generation must not borrow bytes an API caller can mutate
+	// after registration: every restart uses the same module and config.
+	reg.Module = bytes.Clone(reg.Module)
+	reg.Config = bytes.Clone(reg.Config)
+	ownRegistrationAuthority(&reg)
+	// What refuses it cheaply refuses it before the compile too, and again
+	// under registerMu, since it may change meanwhile.
+	if err := m.checkRegistrable(reg, policy); err != nil {
+		return err
+	}
+	// Compiled before registerMu: nothing bounds how long a compile takes,
+	// and Unregister, Forget, other registrations and Close take that lock.
+	cache, lease, err := m.compile(ctx, reg)
+	if err != nil {
+		return err
+	}
 	m.registerMu.Lock()
 	defer m.registerMu.Unlock()
-	m.mu.Lock()
-	closed := m.closed
-	m.mu.Unlock()
-	if closed {
-		return errManagerClosed
-	}
-	if err := m.checkInputRegistration(reg, policy); err != nil {
+	if err := m.checkRegistrable(reg, policy); err != nil {
+		_ = lease.release(ctx)
 		return err
 	}
 	// Slots and locators are exclusive across plugins. A slot holds one
@@ -1094,21 +1115,16 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	// another plugin holds is, so a region granted twice is caught before
 	// anything is installed.
 	if err := m.checkGrantsExclusive(reg.Name, reg.Scope); err != nil {
+		_ = lease.release(ctx)
 		return err
 	}
 	previousClaims, err := m.acquirePluginClaims(reg)
 	if err != nil {
+		_ = lease.release(ctx)
 		return err
 	}
 
-	reg.Limits = m.limits.Merge(reg.Limits)
-	// The running generation must not borrow bytes an API caller can mutate
-	// after registration: every restart uses the same module and config.
-	reg.Module = bytes.Clone(reg.Module)
-	reg.Config = bytes.Clone(reg.Config)
-	ownRegistrationAuthority(&reg)
-
-	p, err := m.build(ctx, reg)
+	p, err := m.build(ctx, reg, cache, lease)
 	if err != nil {
 		m.restoreClaims(reg.Name, previousClaims)
 		return err
@@ -1186,7 +1202,12 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 	}
 
 	if m.snapshots != nil {
-		m.snapshot(p)
+		// The replay runs on a goroutine of its own, as a restart's does,
+		// not under registerMu: it waits for room in the queue of a plugin
+		// that may be slow, for as long as the rib takes to replay, and an
+		// Unregister, a Forget, another registration or Close would wait
+		// behind it.
+		m.launchRegistrationReplay(p)
 	} else {
 		m.publish(p, inst)
 	}
@@ -1207,6 +1228,18 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		zap.Int("behaviors", len(reg.Behaviors)),
 		zap.Strings("capabilities", reg.Capabilities.Names()))
 	return nil
+}
+
+// checkRegistrable refuses a registration the manager cannot take now: it
+// is closed, or the plugin's input policy is held.
+func (m *Manager) checkRegistrable(reg Registration, policy *inputPolicy) error {
+	m.mu.Lock()
+	closed := m.closed
+	m.mu.Unlock()
+	if closed {
+		return errManagerClosed
+	}
+	return m.checkInputRegistration(reg, policy)
 }
 
 // takeOverOwnerState decides what a new generation does with the state
@@ -1652,8 +1685,17 @@ func (m *Manager) Forget(name string) error {
 }
 
 // build instantiates a plugin and its delivery worker without publishing
-// it.
-func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) {
+// it. The plugin takes over the compilation cache lease; on an error build
+// releases it.
+func (m *Manager) build(ctx context.Context, reg Registration, cache wazero.CompilationCache, lease *compilationCacheLease) (*plugin, error) {
+	p, err := m.buildPlugin(ctx, reg, cache, lease)
+	if err != nil {
+		_ = lease.release(ctx)
+	}
+	return p, err
+}
+
+func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazero.CompilationCache, lease *compilationCacheLease) (*plugin, error) {
 	policy, err := parseInputPolicy(reg.Input, reg.Families)
 	if err != nil {
 		return nil, err
@@ -1705,11 +1747,10 @@ func (m *Manager) build(ctx context.Context, reg Registration) (*plugin, error) 
 			ops.markGroups = func() error { return m.store.MarkGroups(reg.Name) }
 		}
 	}
-	cache, lease := m.registrationCompilationCache(reg)
 	inst, err := m.instantiate(ctx, reg, config, ops, cache)
 	if err != nil {
-		// Instantiate closed its failed runtime; release only this candidate.
-		_ = lease.release(ctx)
+		// Instantiate closed its failed runtime; build releases only this
+		// candidate's lease.
 		return nil, err
 	}
 	p := &plugin{name: reg.Name, reg: reg, inst: inst, ops: ops, counters: newCounters(), config: config, compilationCache: cache, cacheLease: lease}
@@ -2149,6 +2190,37 @@ func (m *Manager) launchSnapshotLocked(p *plugin, after func()) {
 	}()
 }
 
+// launchRegistrationReplay starts the replay of a registration on a
+// goroutine of its own. It begins here, before Register returns: from then
+// on live events are held behind the replay, as they were when Register
+// queued the whole replay itself, so none reaches the new plugin ahead of
+// the start of the replay that would clear it. It is reserved under m.mu
+// before the registration's own reservation goes, so no stats read sees the
+// plugin idle between, and in the worker until the replay has queued all it
+// replays, so WaitIdle and WaitRestored after Register still cover it. It
+// is counted in replaysUnbegun from then on, as every launched replay is,
+// so a recovery asked for before the worker handles its start waits for it
+// rather than launching a second.
+func (m *Manager) launchRegistrationReplay(p *plugin) {
+	m.mu.Lock()
+	p.pendingSnapshots++
+	p.replaysUnbegun++
+	m.mu.Unlock()
+	p.worker.reserve()
+	inst, epoch, begun := m.beginReplay(p)
+	go func() {
+		defer func() {
+			p.worker.settle()
+			m.mu.Lock()
+			p.pendingSnapshots--
+			m.mu.Unlock()
+		}()
+		if begun {
+			m.replay(p, inst, epoch)
+		}
+	}()
+}
+
 // repayInputRecoveryLocked transfers completed cleanup's replay request to
 // pending delivery atomically with stats. While a replay launched before
 // has not begun, or a drop owes one that is about to be launched, the
@@ -2209,14 +2281,26 @@ func (m *Manager) snapshot(p *plugin) {
 }
 
 // runSnapshot is snapshot for a replay counted in replaysUnbegun: the
-// worker's handling of its start ends the count, or runSnapshot does when
+// worker's handling of its start ends the count, or the replay does when
 // it queues none.
 func (m *Manager) runSnapshot(p *plugin) {
+	if inst, epoch, begun := m.beginReplay(p); begun {
+		m.replay(p, inst, epoch)
+	}
+}
+
+// beginReplay starts holding live events for a replay of p, counted in
+// replaysUnbegun, and reports the instance and snapshot epoch it replays
+// to. It reports false when no replay is to run, and then ends the count:
+// p is replaced, dead or not yet holding its owner, another replay runs
+// (which owes this one), or the worker stopped while it waited out a retry
+// delay. Otherwise replay must follow, which ends the hold.
+func (m *Manager) beginReplay(p *plugin) (pluginInstance, uint64, bool) {
 	m.mu.Lock()
 	if current := m.plugins[p.name]; current != p || p.ops.generation() != genHolds {
 		m.replayBegunLocked(p)
 		m.mu.Unlock()
-		return
+		return nil, 0, false
 	}
 	if p.snapshotting {
 		// One is already running. Ask for another afterwards while holding
@@ -2224,7 +2308,7 @@ func (m *Manager) runSnapshot(p *plugin) {
 		p.worker.owe()
 		m.replayBegunLocked(p)
 		m.mu.Unlock()
-		return
+		return nil, 0, false
 	}
 	p.snapshotting = true
 	for {
@@ -2232,7 +2316,7 @@ func (m *Manager) runSnapshot(p *plugin) {
 			p.snapshotting = false
 			m.replayBegunLocked(p)
 			m.mu.Unlock()
-			return
+			return nil, 0, false
 		}
 		delay := time.Until(p.snapshotRetryAt)
 		if delay <= 0 {
@@ -2248,7 +2332,7 @@ func (m *Manager) runSnapshot(p *plugin) {
 			p.snapshotting = false
 			m.replayBegunLocked(p)
 			m.mu.Unlock()
-			return
+			return nil, 0, false
 		}
 		m.mu.Lock()
 	}
@@ -2258,7 +2342,12 @@ func (m *Manager) runSnapshot(p *plugin) {
 	// an uninterrupted prefix rather than interleaved with updates that
 	// supersede parts of it.
 	p.ops.holdInputReplay()
-	epoch := p.worker.beginSnapshot()
+	return inst, p.worker.beginSnapshot(), true
+}
+
+// replay replays the rib to the instance a beginReplay began a replay for
+// and ends its hold.
+func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 	// Only worker callbacks touch replayOK. The publication barrier follows
 	// both the EOR and all held live events, so an incomplete drain cannot
 	// prune inherited state through an earlier EOR completion.
@@ -2295,10 +2384,15 @@ func (m *Manager) runSnapshot(p *plugin) {
 	// tell it about the second kind.
 	p.input.tracker().replayQueued()
 	if !p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP)) {
+		// The worker stopped: an unregistration, a replacement or Close
+		// came first, which for a registration's replay no longer waits
+		// for it. Nothing of the rib would reach the plugin, so none is
+		// read.
 		p.input.tracker().replayNotQueued()
 		m.mu.Lock()
 		m.replayBegunLocked(p)
 		m.mu.Unlock()
+		return
 	}
 	batcher := newSnapshotBatcher(p.worker)
 	err := m.snapshots.SnapshotTo(p.reg.Families, func(ev bgp.RouteEvent) {

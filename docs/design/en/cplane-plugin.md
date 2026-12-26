@@ -195,6 +195,11 @@ by definition slow, so starting a replay per drop would also pile them up. A req
 arrives during a run sets the debt again and is served after the run completes.
 Snapshot delivery blocks instead of dropping. Replay is not the BGP watch goroutine, so
 it may block, and dropping part of it would defeat its purpose.
+It runs on a goroutine of its own, the replay at registration too. A replay to a slow plugin
+waits for room in its queue for as long as the rib takes, and the registration lock that
+unregister, forget, another registration and the daemon's stop take is not held meanwhile, so
+none of them waits for it. Register returns without waiting for the rib to be queued;
+`Manager.WaitIdle` and `Manager.WaitRestored` still wait for that replay.
 Snapshots go through the same queue as live events. Live events that arrive during a
 replay are held by the worker and flushed after the snapshot and end of replay have been
 enqueued. While the rib is being scanned, an update for the same NLRI cannot cut into the
@@ -1748,11 +1753,21 @@ proportional to the declaration's size. What can be skipped is the syscalls to B
 owner lookup, rewrite).
 
 A full apply takes time proportional to the map size. Reconciles are serialized across plugins
-by applyMu, and a guest's call budget also counts time spent waiting on the host, so with a large
-map and many plugins, a plugin can exhaust its own budget while waiting for a neighbor's
-reconcile and lose its instance. Exceeding the budget converges by recreating the instance, so
-forwarding is preserved, but the isolation is incomplete. When running many plugins in an
-environment with large maps, raise the call budget to a value matching the map's scale.
+by applyMu. The time a plugin's commit waits for applyMu, while another plugin's reconcile or
+the host's own repair holds it, is not counted in the plugin's call budget, so a slow neighbor
+does not cost it its instance. What bounds that wait is the reconcile holding the lock: the
+host's work on one declaration, bounded by the entry limits of a transaction and the size of the
+maps it scans, not the waiting plugin's `call_timeout_ms`. A call can therefore last longer in
+wall time than `call_timeout_ms`. The budget still counts the guest's own code and the host's
+work on the plugin's own declaration, including its own full apply, so with large maps raise the
+call budget to a value matching the map's scale. Without the pause, a plugin whose budget a
+host wait used up lost its instance, and an instance lost this way does not preserve forwarding
+under an input policy: as after a trap (above), the outputs that name no sources, under `STRICT`
+all outputs, are deleted until the restart's replay publishes. The budget counts only the wait
+for applyMu: a reconcile that waits on another lock inside it, such as the headend writer the
+built-in appliers share, still counts that wait. A commit whose budget had ended by the time
+applyMu was free (its time ran out just as the wait began) applies nothing itself and is not held
+for retry: the call is a timeout, and the instance is recreated.
 
 A binding's `MaxPrefixes` counts plugin advertisements and auto-advertise advertisements
 separately. The exporter's route count lives in `pkg/bgp/export` and is not visible from here,
@@ -2038,7 +2053,14 @@ Refresh, for example from another plugin's `unregister`.
 
 wazero has no fuel metering. The only way to stop a running guest is to cancel its context, and that
 closes the module. So exceeding the budget loses the whole instance, not only the call. That is why the
-budget is per call.
+budget is per call. The budget counts the time the call runs, the guest's code and the host functions it
+calls, except the time a commit waits for applyMu, which other plugins' reconciles hold (see Known
+limitations): the host stops the budget for that wait and starts it again with what remained.
+wazero closes the module on a goroutine of its own when the budget ends, so the guest can still call a
+host function, or return, just then. The host refuses `apply_begin`, `apply_put` and `apply_commit` from a
+call whose budget has ended, and discards the transaction such a commit names, so nothing a guest declares
+after its budget reaches the data plane, and it reports such a call as one that exceeded its budget even
+when the guest returned normally.
 
 wazero notices the cancel when the host's call into the guest starts and when it returns, and in
 between, inside compiled guest code, only at the head of a loop. Compiled guest code cannot be

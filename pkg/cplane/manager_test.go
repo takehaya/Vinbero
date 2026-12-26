@@ -932,6 +932,8 @@ func TestRestartReplaysTheRib(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
+	// Register returns before its own replay has read the rib.
+	waitFor(t, "the registration replay", func() bool { return src.snapshotCount() >= 1 })
 	before := src.snapshotCount()
 
 	// The guest traps on this, which costs the instance.

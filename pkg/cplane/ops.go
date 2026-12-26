@@ -843,7 +843,7 @@ func (p *PluginOps) RetryPending() {
 	}
 	p.retryRebuildWithdraw()
 	p.retryAdvertiseReconcile()
-	p.retryPendingGroups()
+	p.retryPendingGroups(nil)
 }
 
 // notePendingFailure reports whether this is the first failure of its kind
@@ -896,6 +896,22 @@ func (p *PluginOps) PendingDeclarations() int {
 // the plugin to declare the set again rather than to retry a
 // half-consumed one, which is the same convergence path a restart takes.
 func (p *PluginOps) ApplyCommit(generation uint64) error {
+	return p.ApplyCommitPausing(generation, nil)
+}
+
+// ApplyCommitPausing is ApplyCommit for a call into the plugin whose budget
+// pause stops (wasm.PausingCommitter). The reconcile waits for applyMu,
+// which every plugin of the manager and the host's own repairs take, and
+// that wait is the work of others: pause, when not nil, stops the budget
+// for it. The reconcile itself counts. A budget that ended by the time
+// the wait did makes the commit apply nothing and hold nothing for retry
+// (errBudgetEnded): the call is a timeout and the instance restarts, and
+// applying first would restart it over a declaration it just applied.
+// What it recorded before the wait stays recorded, so a host rebuild of
+// the composition that held applyMu meanwhile may have applied it; the
+// restart's cleanup treats that as it treats a budget that ends during
+// the reconcile itself.
+func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func() bool) error {
 	p.mu.Lock()
 	txn, ok := p.open[generation]
 	if !ok {
@@ -904,7 +920,7 @@ func (p *PluginOps) ApplyCommit(generation uint64) error {
 	}
 	delete(p.open, generation)
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
-		return p.commitGroupsLocked(txn)
+		return p.commitGroupsLocked(txn, pause)
 	}
 	if p.isStaleCompositionLocked(txn) {
 		p.mu.Unlock()
@@ -917,14 +933,18 @@ func (p *PluginOps) ApplyCommit(generation uint64) error {
 	}
 	// This declaration supersedes anything of the same kind still waiting
 	// to be retried (applySuperseding).
-	if err := p.applySuperseding(txn); err != nil {
-		if p.strictInputs {
+	if err := p.applySupersedingPausing(txn, pause); err != nil {
+		if p.strictInputs && !errors.Is(err, errBudgetEnded) {
 			p.holdForRetry(txn)
 		}
 		return err
 	}
 	return nil
 }
+
+// errBudgetEnded: the budget of the call committing ended while the commit
+// waited for applyMu, so it applied nothing (lockApply).
+var errBudgetEnded = errors.New("apply commit: the call ran out of its budget while it waited to apply")
 
 func (p *PluginOps) isStaleCompositionLocked(txn *applyTxn) bool {
 	return txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION &&
@@ -1002,6 +1022,27 @@ func (p *PluginOps) settleReleased(txn *applyTxn) error {
 	return nil
 }
 
+// lockApply takes applyMu. Held, it is the work of another plugin or of the
+// host, which pause, when not nil, leaves out of the budget of the call
+// waiting for it. It reports false, with applyMu not held, when that
+// budget ended by the time applyMu was free.
+func (p *PluginOps) lockApply(pause func() func() bool) bool {
+	if pause == nil {
+		p.applyMu.Lock()
+		return true
+	}
+	if p.applyMu.TryLock() {
+		return true
+	}
+	resume := pause()
+	p.applyMu.Lock()
+	if !resume() {
+		p.applyMu.Unlock()
+		return false
+	}
+	return true
+}
+
 // applyTransaction is the reconcile itself, shared by a live commit and by
 // one replayed at publication.
 func (p *PluginOps) applyTransaction(txn *applyTxn) error {
@@ -1018,7 +1059,15 @@ func (p *PluginOps) applyTransaction(txn *applyTxn) error {
 // has since replaced. Both run under applyMu, so a retry a binding edit holds
 // after txn applied is not dropped with them.
 func (p *PluginOps) applySuperseding(txn *applyTxn) error {
-	p.applyMu.Lock()
+	return p.applySupersedingPausing(txn, nil)
+}
+
+// applySupersedingPausing is applySuperseding for a live commit; pause is
+// lockApply's.
+func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func() bool) error {
+	if !p.lockApply(pause) {
+		return errBudgetEnded
+	}
 	defer p.applyMu.Unlock()
 	if err := p.applyTransactionLocked(txn); err != nil {
 		return err
