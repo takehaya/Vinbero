@@ -115,6 +115,12 @@ func (p *PluginOps) keepOutputs(ctx context.Context, old *PluginOps, now time.Ti
 		return removed, err
 	}
 	p.carryRestoredLocked(old)
+	// An owner lookup can fail after a successful removal. Only carry
+	// restart protection for headends the new inventory still holds.
+	maps.DeleteFunc(p.groups.left, func(o headendOutput, _ struct{}) bool {
+		_, held := p.groups.byOutput[o]
+		return !held
+	})
 	if err := p.startKeptLocked(old, now); err != nil {
 		return removed, err
 	}
