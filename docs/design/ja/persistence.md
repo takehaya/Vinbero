@@ -4,7 +4,7 @@
 
 ## TL;DR
 
-再起動の後に何から戻るかで分けた表です。`state.json` の行は `pin_maps` の有無にかかわらず戻ります。`pin_maps` の行は `pin_maps: true` のときだけ残り、`pin_maps: false` (default) では消えるので、再起動の後に API から入れ直します。BGP の行は経路を受信し直すと戻ります。
+再起動の後に何から戻るかで分けた表です。`state.json` の行は `pin_maps` の有無にかかわらず戻ります。`pin_maps` の行は `settings.pin_maps.enabled: true` のときだけ残り、`pin_maps.enabled: false` (default) では消えるので、再起動の後に API から入れ直します。BGP の行は経路を受信し直すと戻ります。
 
 | リソース | 戻る元 | 復旧の仕方と注意 |
 |---|---|---|
@@ -28,9 +28,9 @@
 | XDP プログラムの attach | 戻らない (fd とともに消える)。`graceful_restart` では pin した link が残る | 起動時に `internal.devices` と `state.json` の device に attach し直す。`graceful_restart` では残った link を引き継ぐ ([XDP program の attach](#xdp-program-の-attach)) |
 | Global stats / per-slot stats | 戻らない (pin しない) | 自然増加で埋まる |
 
-API だけで組んだ L3 tenant (VRF device、AC、device attach、binding、locator、auto-advertise) と、EVPN auto-advertise で組んだ L2 segment (bridge facet、member、AC、回線、binding、locator) は、`pin_maps: false` でも再起動の後に何も入れ直さずに戻ります。`bgp advertise-*`、`mup create`、`sr-policy create` で登録した経路やポリシーも `state.json` に保存され、`--bgp-enabled` の再起動で自動復旧します (`sid create`、`hv4`/`hv6 create`、`peer`、`vt`、`fdb create` など data plane map に直接登録する entry は `pin_maps: true` が必要)。
+API だけで組んだ L3 tenant (VRF device、AC、device attach、binding、locator、auto-advertise) と、EVPN auto-advertise で組んだ L2 segment (bridge facet、member、AC、回線、binding、locator) は、`pin_maps.enabled: false` でも再起動の後に何も入れ直さずに戻ります。`bgp advertise-*`、`mup create`、`sr-policy create` で登録した経路やポリシーも `state.json` に保存され、`--bgp-enabled` の再起動で自動復旧します (`sid create`、`hv4`/`hv6 create`、`peer`、`vt`、`fdb create` など data plane map に直接登録する entry は `pin_maps.enabled: true` が必要)。
 
-デフォルトは **外部コントローラが source of truth** として振る舞う設計 (`pin_maps: false`)。SRv6 制御状態は API クライアント側で保持します。`pin_maps: true` に切り替えれば kernel 側に BPF map を残せるので、daemon 単体でステートフル運用できます。
+デフォルトは **外部コントローラが source of truth** として振る舞う設計 (`pin_maps.enabled: false`)。SRv6 制御状態は API クライアント側で保持します。`pin_maps.enabled: true` に切り替えれば kernel 側に BPF map を残せるので、daemon 単体でステートフル運用できます。
 
 ## 永続化層: `state.json`
 
@@ -326,7 +326,7 @@ API から登録した以下の BGP 制御状態は、`pin_maps` の有無にか
 - 以前の版は、`teid_len` より後ろのビットだけが違う 2 つの T2ST も別の記録にしていました。今は 1 つの経路なので (`teid_len` より後ろのビットは 0 にします)、起動時の復元は上の T1ST の記録と同じく扱います。ファイルで後にあり戻せる方を戻し、その前の記録を log に出して消します
 - MUP 経路の記録は、route target が要求で指定されたもの (`route_targets_from: request`、`route_targets` に保存) か、VRF binding から取るもの (`route_targets_from: binding`、`route_targets` は空) かを持ちます。binding から取る経路は、起動時にそのときの binding から route target を求めます。以前の版の記録はこれを持たず、binding から取った route target も `route_targets` に保存しています。起動時の復元は、その `route_targets` が binding のそのときの export RT と同じなら binding から取るものとし、違えば指定されたものとして、`state.json` をこの形で書き直します。指定した route target がたまたま binding のものと同じだった経路は、以後 binding に追従します。固定したいときは、route target を指定して `mup update` (または `bgp advertise-mup`) で送り直してください。この版が書く MUP 経路の記録はすべて `route_targets_from` を持ちます。以前の版が知らないキーなので、以前の版はこの版が書いた `state.json` で起動しません
 - `next_hop` を指定しない `mup create` の経路は `bgp.global.next_hop` で広報し、その記録には next hop を保存しません。そのため、`bgp.global.next_hop` を変えて再起動すると新しい next hop で広報します (`mup list` は広報している next hop を表示します)。`mup list` の出力をそのまま `mup update` に送ると、表示された next hop で固定します。以前の版の記録はその next hop を保存しているので、そのまま使います。`bgp.global.next_hop` に追従させるには、`next_hop` を指定せずに `mup update` で送り直してください
-- ISD は SID Structure を、DSD は End.DT* の behavior を、SID を覆う SID function から取ります ([広報の wire format](srv6_bgp.md#広報の-wire-format))。`pin_maps: false` では `sid create` で作った SID function は再起動で消えるので、復元した経路は SID function を作り直すまで locator 由来の構造 (DSD は address の family の End.DT4 / End.DT6) で出ます。SID function を作り直すと、その function から導いた値で経路を広報し直します
+- ISD は SID Structure を、DSD は End.DT* の behavior を、SID を覆う SID function から取ります ([広報の wire format](srv6_bgp.md#広報の-wire-format))。`pin_maps.enabled: false` では `sid create` で作った SID function は再起動で消えるので、復元した経路は SID function を作り直すまで locator 由来の構造 (DSD は address の family の End.DT4 / End.DT6) で出ます。SID function を作り直すと、その function から導いた値で経路を広報し直します
 
 ### runtime の BGP peer・policy・IRB
 
@@ -379,7 +379,7 @@ SRv6 制御状態 (`sid_function_map`, `sid_aux_map`, `headend_*_map`, `fdb_map`
 - 既存エントリの引き継ぎは一切なし
 - クライアント側 (API caller) が残りの状態を保持している前提
 - SID の保留 (`settings.sid_hold_time_sec`) も daemon の終了で終わり、次の起動は 1 つも見つけない。保留時間を設定していれば、vinberod は起動時に warning を出す ([configuration.md](configuration.md#settingssid_hold_time_sec))
-- 以前に `pin_maps: true` で動いた起動が `pin_maps.path` に pin したまま残した制御 map (`pinnedControlMaps`、`pinnedRebuiltMaps`、`sid_function_ident_map`) は、起動を終えた時点 (RPC server が listen した時点) で消して log に出す。この起動が変えた内容はその pin に届かないので、残すと後で `pin_maps: true` にした起動がこの起動より前の状態を、この間に消した entry も含めて取り戻してしまう。後で `pin_maps: true` にした起動は空の map から始まる。起動を終える前に失敗した起動は pin を残すので、その後で `pin_maps: true` に戻せば pin した状態を引き継ぐ (前の起動の link は、次に述べるとおりそれでも外す)。`links/` の directory はそれ自体の扱いに任せる。その link は起動の最初に外す ([graceful restart](#graceful-restart))。外せなかった link の program は、load されたときの map を使い続ける。消せない pin があっても daemon は止めない。warning が path を示すので、`pin_maps` を有効に戻す前にその pin を手で消す
+- 以前に `pin_maps.enabled: true` で動いた起動が `pin_maps.path` に pin したまま残した制御 map (`pinnedControlMaps`、`pinnedRebuiltMaps`、`sid_function_ident_map`) は、起動を終えた時点 (RPC server が listen した時点) で消して log に出す。この起動が変えた内容はその pin に届かないので、残すと後で `pin_maps.enabled: true` にした起動がこの起動より前の状態を、この間に消した entry も含めて取り戻してしまう。後で `pin_maps.enabled: true` にした起動は空の map から始まる。起動を終える前に失敗した起動は pin を残すので、その後で `pin_maps.enabled: true` に戻せば pin した状態を引き継ぐ (前の起動の link は、次に述べるとおりそれでも外す)。`links/` の directory はそれ自体の扱いに任せる。その link は起動の最初に外す ([graceful restart](#graceful-restart))。外せなかった link の program は、load されたときの map を使い続ける。消せない pin があっても daemon は止めない。warning が path を示すので、`pin_maps` を有効に戻す前にその pin を手で消す
 
 大量の SID を扱う運用では外部 DB / etcd / Kubernetes CRD 等に正本を置き、daemon 起動時に一括再投入する "external SoT" モデルが向きます。
 
@@ -584,7 +584,7 @@ vinbero fdb flush --yes --keep-static # 動的学習だけ消す
 vinbero vt flush --yes --table-id 5  # 部分フラッシュ (table 単位)
 ```
 
-Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete` + aux 解放という流れ。`pin_maps: true` の場合、削除結果は kernel map に即反映されるので、**消したエントリは pin した map からは戻りません**。ただし動的学習の FDB エントリは、Linux bridge に MAC が残っていれば、次回起動時に bridge から学習し直すことがあります。rm -rf で pin dir を吹き飛ばすより、schema を保ったまま state だけクリアしたいときに使えます。
+Flush はサーバ側で `sid_function_map` を iterate → 1 件ずつ `Delete` + aux 解放という流れ。`pin_maps.enabled: true` の場合、削除結果は kernel map に即反映されるので、**消したエントリは pin した map からは戻りません**。ただし動的学習の FDB エントリは、Linux bridge に MAC が残っていれば、次回起動時に bridge から学習し直すことがあります。rm -rf で pin dir を吹き飛ばすより、schema を保ったまま state だけクリアしたいときに使えます。
 
 ### `BPF_F_RDONLY_PROG` への移行
 
@@ -679,8 +679,8 @@ schema が変わって pin に互換性がない場合は、[pin した map の�
 3. (必要なら) `ip link set dev <iface> xdp off` を実行。`graceful_restart` では実行しません (残した link を次の daemon が引き継ぎます)
 4. `vinberod -c vinbero.yml` 再起動 → Ethernet Segment と L2 headend の回線の復元、Bridge/VRF reconcile、vrf_id と実行時 AC と ingress policy の復元、XDP attach (`graceful_restart` では引き継ぎ)、API で作った binding と locator の復元 が自動で走る
 5. SID / Headend を再投入:
-   - `pin_maps: false`: **外部コントローラから全部再投入**
-   - `pin_maps: true`: RPC で入れたエントリは bpffs から復元されるので再投入不要。BGP の applier が書いたエントリは起動時に消え (BGP を無効にした起動でも消えます)、経路を受信し直すと戻ります。`graceful_restart` を有効にして BGP を有効にした起動では、前回と同じ ASN の、graceful restart の family のエントリは消えず、受け直すまでそのまま転送します ([graceful restart](#graceful-restart))
+   - `pin_maps.enabled: false`: **外部コントローラから全部再投入**
+   - `pin_maps.enabled: true`: RPC で入れたエントリは bpffs から復元されるので再投入不要。BGP の applier が書いたエントリは起動時に消え (BGP を無効にした起動でも消えます)、経路を受信し直すと戻ります。`graceful_restart` を有効にして BGP を有効にした起動では、前回と同じ ASN の、graceful restart の family のエントリは消えず、受け直すまでそのまま転送します ([graceful restart](#graceful-restart))
    - L2 headend の回線、locator、Ethernet Segment、auto-advertise の service SID、および `--bgp-enabled` 時の local SR Policy・local MUP 経路・operator の BGP 広告は、どちらの場合も `state.json` から戻るので再投入は不要です
 6. XDP plugin は登録の記録から load し直すので、登録し直す必要はありません。ELF を変えるときだけ `vinbero plugin register` で登録し直します。新しい版の検査に反する plugin は load されず、slot が空のままになるので、log の warning を確かめてください ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-map))。control-plane plugin も plugin store から restore しますが、native のものは、新しい daemon の native の identity が同じ間だけです。Go の version、`go.mod`、`go.sum`、control-plane SDK か native adapter の Go の source を変える build は identity を変えます (`identity.go` がそれを挙げます)。そのときは unrestored のまま残ります (log と `vinbero plugin cplane stats` に `native implementation identity changed` と出ます)。転送の状態は pin されたまま残り、委譲していた経路も built-in の applier に渡りませんが、登録したときと同じ flag で同じ名前で登録し直す (`vinbero plugin cplane register --name <plugin> ...`、[cplane-plugin.md](cplane-plugin.md#保存した登録が今の検査を通らないとき)) までは何も更新されません
 7. トラフィック監視 (`vinbero stats show`, `stats slot show`) で正常性確認
@@ -690,4 +690,4 @@ schema が変わって pin に互換性がない場合は、[pin した map の�
 - cplane plugin が書く MUP の uplink の graceful restart
 - schema migration ツール (`vinbero admin pin-migrate` 等で capacity 変更を無停止適用)
 
-これらは未実装です。現状は `pin_maps: true` でデータは残せますが、capacity/schema 変更時のリロードが要ります。XDP の attach は、`graceful_restart` が無効なら起動ごとに attach し直します。
+これらは未実装です。現状は `pin_maps.enabled: true` でデータは残せますが、capacity/schema 変更時のリロードが要ります。XDP の attach は、`graceful_restart` が無効なら起動ごとに attach し直します。
