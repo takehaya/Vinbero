@@ -63,6 +63,11 @@ func TestServiceSIDStateStore(t *testing.T) {
 }
 
 func TestOrdinaryRestartSavedReplaceSIDs(t *testing.T) {
+	t.Run("recreated device", func(t *testing.T) { testOrdinaryRestart(t, false) })
+	t.Run("nested locator", func(t *testing.T) { testOrdinaryRestart(t, true) })
+}
+
+func testOrdinaryRestart(t *testing.T, nested bool) {
 	lg := zap.NewNop()
 	ops := earlierASNMaps(t)
 	if err := ops.OpenSidIdentities("", lg); err != nil {
@@ -80,6 +85,19 @@ func TestOrdinaryRestartSavedReplaceSIDs(t *testing.T) {
 	locs := locator.NewManager()
 	if err := locs.Add(&locator.Locator{Name: "LOC1", Prefix: netip.MustParsePrefix("fd00:aabb:ccdd:1111::/64"), BlockLen: 48, NodeLen: 16, FunctionLen: 16, Behavior: locator.BehaviorReplaceCSID, FunctionAutoStart: 0x10, FunctionAutoEnd: 0x20}); err != nil {
 		t.Fatal(err)
+	}
+	// Retention chooses the longest locator, but the binding still uses
+	// LOC1 for the same function prefix.
+	device := oneVRF{ifindex: 20, table: 100}
+	if nested {
+		device.ifindex = 10
+		if err := locs.Add(&locator.Locator{
+			Name: "inner", Prefix: netip.MustParsePrefix("fd00:aabb:ccdd:1111::/72"),
+			BlockLen: 48, NodeLen: 24, FunctionLen: 8, Behavior: locator.BehaviorReplaceCSID,
+			FunctionAutoStart: 0x10, FunctionAutoEnd: 0x20,
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	bindings := vrfbgp.NewManager()
 	bindings.VRF().SetStore(vrfStateStore{res: res})
@@ -105,8 +123,16 @@ func TestOrdinaryRestartSavedReplaceSIDs(t *testing.T) {
 		}
 	}
 
-	// Follow vinberod's non-GR boot with the same VRF on a new device.
-	device := oneVRF{ifindex: 20, table: 100}
+	// Index 1 of DT4 belongs to an operator. DT4 must keep its saved
+	// host address while DT6 can use the full function prefix.
+	index := want[0].SID.Next().String()
+	if nested {
+		if err := ops.CreateSidFunctionAs(index+"/128", &bpf.SidFunctionEntry{Action: want[1].Action}, bpf.NewSidAuxL3Vrf(30), bpf.OwnerRPC, sidhold.Operator("other")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Follow vinberod's non-GR boot through final record pruning.
 	records := export.NewServiceSIDRecords(store, lg)
 	retained := export.RetainRecordedReplaceSIDs(ops, locs, records, device, lg)
 	_, retry := markInstalledSIDs(ops, locs, true, false, lg)
@@ -129,6 +155,14 @@ func TestOrdinaryRestartSavedReplaceSIDs(t *testing.T) {
 	finishBootServiceSIDs(&bgpComponents{exporter: e, retainedSIDs: retained, serviceSIDRecords: records}, locs)
 	if got := store.ServiceSIDRecords(); !slices.Equal(got, want) {
 		t.Fatalf("saved %v, want %v", got, want)
+	}
+	if nested {
+		if hit, err := ops.GetSidFunction(index); err != nil || hit.Action != want[1].Action {
+			t.Fatalf("operator index: %v, error %v", hit, err)
+		}
+		if _, ok, err := ops.GetSidFunctionExact(want[0].SID.String() + "/128"); err != nil || !ok {
+			t.Fatalf("saved host entry missing: %v", err)
+		}
 	}
 	for _, rec := range want {
 		entry, err := ops.GetSidFunction(rec.SID.String())
