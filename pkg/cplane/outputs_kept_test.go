@@ -2058,7 +2058,7 @@ func TestKeptSharedMapProtectsOtherGroups(t *testing.T) {
 	// Each group grows by one entry, so the retries keep that order.
 	a, k := grp("a", [2]byte{0, 2}), grp("k", [2]byte{1, 3}, [2]byte{3, 1})
 	a.Sources, k.Sources = nil, nil
-	failed, err, _ := p.applyGroupsLocked(map[string]*v1.PluginGroupReplace{"a": a, "k": k}, false, false, nil)
+	failed, err, _ := p.applyGroupsLocked(map[string]*pendingGroup{"a": {g: a}, "k": {g: k}}, false, false, nil)
 	if err != nil || !errors.Is(failed["a"], syscall.ENOSPC) || !errors.Is(failed["k"], syscall.ENOSPC) || m.owner4["10.0.0.1/32"] != p.owner {
 		t.Fatalf("claimed headend displaced: owners %v, failed %v, sweep %v", m.owner4, failed, err)
 	}
@@ -2807,4 +2807,28 @@ func TestKeptHeadendDuringPendingRebuild(t *testing.T) {
 	if f.v4["10.0.0.1/32"] == nil {
 		t.Errorf("evicted .1 while composition %d is pending, last applied %d", p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION].seq, p.lastApplied[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION])
 	}
+}
+
+func TestStalePendingGroupCannotExtendAHeadendHold(t *testing.T) {
+	old, f := compositionOps(t)
+	if err := putGroups(old, grp("old", [2]byte{1, 1})); err != nil {
+		t.Fatal(err)
+	}
+	p := takeOverComposition(t, old, f)
+	p.beginInputReplay()
+	tr := p.groups.sources
+	tr.beginReplay(1)
+	r, h := pathKeyOf("one")
+	handPath(tr, "one", 2, "mobile")
+	if err := putGroups(p, withSources(grp("g", [2]byte{1, 1}), h)); err != nil {
+		t.Fatal(err)
+	}
+	p.restoredHoldOverride = time.Nanosecond
+	if p.expireKept() != restoredRetryEvery {
+		t.Fatal("the pending group should protect its headend")
+	}
+	key, _ := inputSDKRoute(r).BGPKey()
+	tr.hand(key, 3, []string{"mobile"}, "k", [32]byte{1})
+	p.expireKept()
+	wantOwned(t, p, f)
 }

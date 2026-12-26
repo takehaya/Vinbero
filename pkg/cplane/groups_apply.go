@@ -49,6 +49,7 @@ const (
 type pendingGroup struct {
 	g              *v1.PluginGroupReplace
 	entries, bytes int
+	gen            uint64 // source check at commit
 }
 
 // groupDeclared is one group after normalization, before its VRFs are
@@ -73,8 +74,7 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 		return nil
 	}
 	seen := make(map[string]bool, len(txn.groups))
-	kept := make([]*v1.PluginGroupReplace, 0, len(txn.groups))
-	keptBytes := make([]int, 0, len(txn.groups))
+	kept := make([]*pendingGroup, 0, len(txn.groups))
 	entries, bytes := p.groupEntries, p.groupBytes
 	for _, g := range txn.groups {
 		if err := checkGroup(g); err != nil {
@@ -86,20 +86,21 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 		seen[g.Key] = true
 		// After handOver the tracker has no paths to judge by. Leave the
 		// group pending so the apply cannot sweep on a partial declaration.
-		if ok, _ := p.groups.sources.declarable(g); !ok && !p.groups.sources.handedOver() {
+		ok, gen := p.groups.sources.declarable(g)
+		if !ok && !p.groups.sources.handedOver() {
 			// Built before a change of its sources the plugin has not
 			// been handed yet; that change makes it declare again.
 			p.logger.Debug("a group naming a source that is not live in its context was not taken", zap.String("group", g.Key))
 			continue
 		}
-		kept = append(kept, g)
-		keptBytes = append(keptBytes, groupBytes(g))
+		pg := &pendingGroup{g: g, gen: gen, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: groupBytes(g)}
+		kept = append(kept, pg)
 		if old := p.groupDecl[g.Key]; old != nil {
 			entries -= old.entries
 			bytes -= old.bytes
 		}
-		entries += groupsCount([]*v1.PluginGroupReplace{g})
-		bytes += keptBytes[len(keptBytes)-1]
+		entries += pg.entries
+		bytes += pg.bytes
 	}
 	if err := p.checkOversizedLocked(txn, seen, kept); err != nil {
 		return err
@@ -121,9 +122,10 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 		p.groupDecl = make(map[string]*pendingGroup, len(kept))
 	}
 	p.recordOversizedLocked(txn.oversized)
-	for i, g := range kept {
+	for _, pg := range kept {
+		g := pg.g
 		delete(p.oversized, g.Key)
-		p.groupDecl[g.Key] = &pendingGroup{g: g, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: keptBytes[i]}
+		p.groupDecl[g.Key] = pg
 		if p.groupEpoch {
 			if p.groupEpochKeys == nil {
 				p.groupEpochKeys = map[string]bool{}
@@ -266,9 +268,8 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	// Copied entry by entry: a clone keeps the capacity a replay grew the
 	// map to, which would make every later apply cost the replay's size.
 	pending := make(map[string]*pendingGroup, len(p.groupDecl))
-	decl := make(map[string]*v1.PluginGroupReplace, len(p.groupDecl))
 	for key, pg := range p.groupDecl {
-		pending[key], decl[key] = pg, pg.g
+		pending[key] = pg
 	}
 	var declared map[string]bool
 	if sweep {
@@ -282,8 +283,8 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	sweepRestored := sweep && p.restoredSweepDueLocked(epoch)
 	p.mu.Unlock()
 
-	p.markGroupsLocked(decl)
-	failed, sweepErr, wrote := p.applyGroupsLocked(decl, sweep, sweepRestored, declared)
+	p.markGroupsLocked(pending)
+	failed, sweepErr, wrote := p.applyGroupsLocked(pending, sweep, sweepRestored, declared)
 	if failed == nil {
 		// The tracker handed over during the apply. Leave the declarations
 		// pending and the epoch open for the successor's replay.
@@ -360,14 +361,13 @@ func (p *PluginOps) groupsLiveLocked() bool {
 // other stay together -- so one refused group (another owner's key, the
 // quota) does not hold back the others. In a component that fails, a
 // removal keeps only what the others take from it (shrinkRemovalsLocked).
-func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sweep, sweepRestored bool, declared map[string]bool) (map[string]error, error, bool) {
+func (p *PluginOps) applyGroupsLocked(decl map[string]*pendingGroup, sweep, sweepRestored bool, declared map[string]bool) (map[string]error, error, bool) {
 	failed := map[string]error{}
 	named := map[string]bool{}
 	items := make([]groupDeclared, 0, len(decl))
-	// Read before the sources are checked: a condemnation after it
-	// removes what this applies (sources.go).
 	for _, key := range slices.Sorted(maps.Keys(decl)) {
-		ok, gen := p.groups.sources.declarable(decl[key])
+		pg := decl[key]
+		ok, gen := p.groups.sources.applyStamp(pg)
 		if !ok {
 			// The registry can switch even between two source checks.
 			// If handOver emptied the tracker, applying the other groups
@@ -375,14 +375,13 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 			if p.groups.sources.handedOver() {
 				return nil, nil, false
 			}
-			// Not applied and not kept: a source stopped being live
-			// since the commit.
+			// Its sources changed since commit. Discard the stale declaration.
 			continue
 		}
-		g, err := p.normalizeGroup(decl[key])
+		g, err := p.normalizeGroup(pg.g)
 		if err != nil {
 			failed[key] = err
-			p.nameHeldGroups(decl[key], named)
+			p.nameHeldGroups(pg.g, named)
 			continue
 		}
 		g.gen = gen

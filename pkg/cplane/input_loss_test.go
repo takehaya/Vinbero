@@ -2523,3 +2523,160 @@ func TestSparingCleanupAppliesDeltaWithoutFullScan(t *testing.T) {
 		t.Fatalf("second sparing cleanup + replay triggered %d full map scans, want 0", n)
 	}
 }
+
+// Use the real VPN policy and group apply path with the in-memory map fixture.
+func lossOps(t *testing.T, loss v1.CplaneInputLoss) (*PluginOps, *serviceFake, *inputDelivery) {
+	t.Helper()
+	p, f := compositionOps(t)
+	policy, err := parseInputPolicy(inputPolicyWith(loss, 0), []bgp.Family{bgp.FamilyVPNv4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.policy = policy
+	p.groups.sources = newSourceTracker(policy, zap.NewNop())
+	return p, f, &inputDelivery{policy: policy, sources: p.groups.sources}
+}
+
+func handVPNRoute(t *testing.T, d *inputDelivery, r *v1.PluginRoute, seq uint64) uint64 {
+	t.Helper()
+	e, err := d.prepareRoute(&v1.PluginEvent{Route: r, Sequence: seq, Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE})
+	if err != nil || e == nil {
+		t.Fatalf("prepare %d returned %v, %v", seq, e, err)
+	}
+	d.sources.delivered()
+	return e.Route.SourceHandle
+}
+
+func lossRoute(t *testing.T, sid string) *v1.PluginRoute {
+	return EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", sid))
+}
+
+func installVPNGroup(t *testing.T, p *PluginOps, h uint64) {
+	t.Helper()
+	g := vpnGroup("g", "vpn", "10.1.0.0/24", h)
+	g.Headends[0].Segments = []string{"fd00:2::1"}
+	if err := putGroups(p, g); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A withdrawal and reannouncement while the declaration waits cannot
+// make the pending value current again before the worker sees either.
+func TestPendingGroupWhoseSourceLeftAndReturned(t *testing.T) {
+	p, f, d := lossOps(t, lossRemove)
+	tr := d.sources
+	p.beginInputReplay()
+	tr.beginReplay(1)
+	installVPNGroup(t, p, handVPNRoute(t, d, lossRoute(t, "fd00:2::1"), 2))
+	tr.see(EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24")), 3)
+	tr.see(lossRoute(t, "fd00:2::2"), 4)
+	publishReplay(t, p)
+	wantOwned(t, p, f)
+}
+
+// A replay replaces the source of a key. A withdrawal for its old source
+// is still in the queue when the replay installs the replacement.
+func TestPendingGroupOutlivesAWithdrawalForItsOldSource(t *testing.T) {
+	for _, when := range []string{"pending", "writing"} {
+		t.Run(when, func(t *testing.T) {
+			p, f, tr := trackedOps(t)
+			w, one := pathKeyOf("one")
+			_, two := pathKeyOf("two")
+			handPath(tr, "one", 1, "mobile")
+			if err := putGroups(p, withSources(grp("g", [2]byte{1, 1}), one)); err != nil {
+				t.Fatal(err)
+			}
+			p.beginInputReplay()
+			tr.beginReplay(2)
+			handPath(tr, "one", 3, "mobile")
+			handPath(tr, "two", 4, "mobile")
+			if err := putGroups(p, withSources(grp("g", [2]byte{1, 2}), two)); err != nil {
+				t.Fatal(err)
+			}
+			if when == "pending" {
+				tr.see(w, 5)
+			} else {
+				f.beforeCreate = func(string) { tr.see(w, 5) }
+			}
+			publishReplay(t, p)
+			wantOwned(t, p, f, "10.0.0.1/32/2")
+			handPath(tr, "one", 5)
+			p.sweepDelivered()
+			wantOwned(t, p, f, "10.0.0.1/32/2")
+		})
+	}
+}
+
+// A partial write of the first declaration leaves no committed group
+// to repair it. Discarding the stale retry must also remove that write.
+func TestStalePendingGroupLeavesNoPartialWrite(t *testing.T) {
+	p, f, d := lossOps(t, lossRemove)
+	h := handVPNRoute(t, d, lossRoute(t, "fd00:2::1"), 1)
+	g := vpnGroup("g", "vpn", "10.1.0.0/24", h)
+	f.failOn = "10.1.9.0/24"
+	g.Headends = append(g.Headends, vpnGroup("", "vpn", f.failOn).Headends...)
+	if putGroupsKept(t, p, g) == "" {
+		t.Fatal("expected the second write to fail")
+	}
+	wantOwned(t, p, f, "10.1.0.0/24/1")
+	b := lossRoute(t, "fd00:2::2")
+	d.sources.see(b, 2)
+	handVPNRoute(t, d, b, 2)
+	f.failOn = ""
+	p.RetryPending()
+	wantOwned(t, p, f)
+}
+
+func TestPendingGroupDoesNotTakeALaterRoutesStamp(t *testing.T) {
+	p, f, d := lossOps(t, lossRemove)
+	a, b := lossRoute(t, "fd00:2::1"), lossRoute(t, "fd00:2::2")
+	tr := d.sources
+	p.beginInputReplay()
+	tr.beginReplay(1)
+	p.maxEntries = 2
+	h := handVPNRoute(t, d, a, 2)
+	installVPNGroup(t, p, h)
+	if err := putGroups(p, vpnGroup("other", "vpn", "10.1.8.0/24", h)); err != nil {
+		t.Fatal(err)
+	}
+	wantOwned(t, p, f)
+	// A live B was held behind the snapshot. The replacement fits a
+	// single transaction but would take the pending total over the limit.
+	tr.see(b, 3)
+	handVPNRoute(t, d, b, 3)
+	replacement := vpnGroup("g", "vpn", "10.1.0.0/24", h)
+	replacement.Headends[0].Segments = []string{"fd00:2::2"}
+	replacement.Headends = append(replacement.Headends, vpnGroup("", "vpn", "10.1.2.0/24").Headends[0])
+	if err := putGroups(p, replacement); err == nil {
+		t.Fatal("replacement should have been refused")
+	} else if !strings.Contains(err.Error(), "pending groups") {
+		t.Fatal(err)
+	}
+	publishReplay(t, p)
+	wantOwned(t, p, f)
+	tr.see(b, 4)
+	tr.dropped(b, 4)
+	p.noteInputLoss()
+	p.sweepCondemned(false, false)
+	wantOwned(t, p, f)
+}
+
+// The replay returns to the value from before it began. An intervening
+// declaration of B must not be applied as a declaration of A.
+func TestPendingGroupWhenAReplayReturnsToTheOldRoute(t *testing.T) {
+	p, f, d := lossOps(t, lossRemove)
+	a, b := lossRoute(t, "fd00:2::1"), lossRoute(t, "fd00:2::2")
+	handVPNRoute(t, d, a, 1)
+	p.beginInputReplay()
+	d.sources.beginReplay(2)
+	h := handVPNRoute(t, d, b, 3)
+	g := vpnGroup("g", "vpn", "10.1.0.0/24", h)
+	g.Headends[0].Segments = []string{"fd00:2::2"}
+	if err := putGroups(p, g); err != nil {
+		t.Fatal(err)
+	}
+	d.sources.see(a, 4)
+	handVPNRoute(t, d, a, 4)
+	publishReplay(t, p)
+	wantOwned(t, p, f)
+}
