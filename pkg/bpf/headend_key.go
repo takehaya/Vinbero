@@ -406,13 +406,21 @@ func flushHeadend[K comparable, PK headendKey[K]](main *ebpf.Map, owners *entryO
 }
 
 // eachKey calls fn with every key of m, without reading the values, until
-// fn returns false.
+// fn returns false. NextKey from a key deleted under the walk starts again
+// from the first key, so a walk of a map that changes may never end: one
+// that meets more keys than the map can hold stops with
+// ebpf.ErrIterationAborted, as the library's iterator does, and its caller
+// walks again holding the lock of the map's writers (scanVRFKeys,
+// purgeHeadendVRFs). A walk under that lock meets each key once.
 func eachKey[K any](m *ebpf.Map, fn func(*K) bool) error {
 	var (
 		cur, next K
 		prev      any
 	)
-	for {
+	for met := uint64(0); ; met++ {
+		if met > uint64(m.MaxEntries()) {
+			return fmt.Errorf("walk met more than the %d keys the map holds: %w", m.MaxEntries(), ebpf.ErrIterationAborted)
+		}
 		err := m.NextKey(prev, &next)
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
 			return nil

@@ -2,7 +2,7 @@
 
 ## 前提条件
 
-- Linux kernel 6.6 以上 (XDP と、TC の program を attach する TCX を使います)。修正 "bpf: Handle in-place update for full LPM trie correctly" の無い kernel (6.6.66 より前の 6.6、6.7〜6.11、6.12.5 より前の 6.12) は、満杯の LPM trie の entry の書き換えを拒みます。その kernel で `sid_function_map`、headend の map、MUP の uplink の map が満杯のときは、entry を消してから書き直すので、その間その prefix への packet は、それを覆う entry に一致するか、どれにも一致しません
+- Linux kernel 6.6 以上 (XDP と、TC の program を attach する TCX を使います)。修正 "bpf: Handle in-place update for full LPM trie correctly" の無い kernel (6.6.66 より前の 6.6、6.7〜6.11、6.12.5 より前の 6.12) は、満杯の LPM trie の entry の書き換えを拒みます。その kernel で `sid_function_map`、headend の map、MUP の uplink の map が満杯のときは、entry を消してから書き直すので、その間その prefix への packet は、それを覆う entry に一致するか、どれにも一致しません。headend entry が local prefix を覆うことを示す flag はこの方法では書かず、local prefix のほうを待たせます ([vrf.md](vrf.md#connected-prefix-と自分のアドレス))
 - Go 1.25.5 以上。先に `mise` を導入すると、`make install-dev-pkg` で指定の toolchain が入ります
 - Docker (`src/` を変更して commit 済みの BPF object を `make bpf-gen` で生成し直すときのみ)
 - root 権限 (eBPF 操作に必要)

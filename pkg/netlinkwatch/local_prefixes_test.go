@@ -185,6 +185,35 @@ func TestLocalPrefixWatcherRetry(t *testing.T) {
 	}
 }
 
+// A prefix the maps keep refusing is warned about once, not at each retry,
+// and again after it was written once.
+func TestLocalPrefixWatcherRetryWarnsOnce(t *testing.T) {
+	maps := newFullMaps(16)
+	w, logs := newMapWriter(t, maps)
+	a := localPrefix{vrf: 1, prefix: netip.MustParsePrefix("10.0.0.0/24")}
+	w.index(a, localRouteID{table: 254, oif: 2})
+	warned := func() int { return logs.FilterMessage("local prefix not written; retrying").Len() }
+	maps.failOnce[a.prefix] = true
+	w.put(a)
+	for range 2 {
+		maps.failOnce[a.prefix] = true
+		w.retry()
+	}
+	if n := warned(); n != 1 || !w.failed {
+		t.Fatalf("%d warnings after three refused writes (failed %v), want 1", n, w.failed)
+	}
+	w.retry()
+	if _, ok := maps.held[0][a.prefix]; !ok || w.failed {
+		t.Fatalf("held %v, failed %v", maps.held[0], w.failed)
+	}
+	w.del(a)
+	maps.failOnce[a.prefix] = true
+	w.put(a)
+	if n := warned(); n != 2 {
+		t.Fatalf("%d warnings after a refusal following a write, want 2", n)
+	}
+}
+
 // Two different prefixes can have identical route metadata on one device.
 func TestLocalPrefixRelistKeepsOnlyPresentDestinations(t *testing.T) {
 	m := newFullMaps(4)

@@ -3,7 +3,6 @@ package bpf
 import (
 	"errors"
 	"net/netip"
-	"strings"
 	"testing"
 	"time"
 
@@ -88,7 +87,6 @@ func TestLocalCoverWriteFailure(t *testing.T) {
 	if err := m.PutLocalPrefix(0, p); !errors.Is(err, unix.EIO) {
 		t.Fatalf("cover update: %v", err)
 	}
-	failLPMWrites(m, h.objs.HeadendV4Map, unix.ENOSPC)
 	key, _ := BuildHeadendV4Key(0, p.String())
 	var length uint32
 	if err := h.objs.LocalPrefixV4Map.Lookup(key, &length); !errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -184,36 +182,53 @@ func TestLocalCoverRace(t *testing.T) {
 	}
 }
 
-// On older kernels a full trie requires a delete and reinsert. Even a
-// failed rollback must identify the lost headend, not just the new local.
-func TestLocalCoverFullTrieRollback(t *testing.T) {
-	for _, persistent := range []bool{false, true} {
-		m := newXDPTestHelper(t).mapOps
-		const route = "192.0.2.0/24"
-		const vrf = 7
-		if err := m.CreateHeadendV4In(vrf, route, &HeadendEntry{Mode: 1}, OwnerRPC); err != nil {
-			t.Fatal(err)
+// A kernel that refuses every write of a full LPM trie refuses the mark of
+// a covering entry too. The entry is never deleted to make room for its own
+// write, so it keeps forwarding: the local prefix is not published and
+// waits, and a later try marks the entry and publishes it.
+func TestLocalCoverFullTrieKeepsTheRoute(t *testing.T) {
+	m := newXDPTestHelper(t).mapOps
+	const route = "192.0.2.0/24"
+	const vrf = 7
+	if err := m.CreateHeadendV4In(vrf, route, &HeadendEntry{Mode: 1}, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	routeKey, _ := BuildHeadendV4Key(vrf, route)
+	writes, gone := 0, 0
+	m.lpmPutFault = func(mp *ebpf.Map) error {
+		if mp != m.objs.HeadendV4Map {
+			return nil
 		}
-		failures := []error{unix.ENOSPC, unix.ENOMEM, unix.ENOMEM}
-		if persistent {
-			failures = append(failures, unix.ENOMEM)
+		writes++
+		var e HeadendEntry
+		if err := mp.Lookup(routeKey, &e); err != nil {
+			gone++
 		}
-		failLPMWrites(m, m.objs.HeadendV4Map, failures...)
-		err := m.PutLocalPrefix(vrf, netip.MustParsePrefix("192.0.2.1/32"))
-		if persistent {
-			if !errors.Is(err, unix.ENOMEM) || !strings.Contains(err.Error(), "lost headend "+route) || !strings.Contains(err.Error(), "vrf 7") {
-				t.Errorf("missing route loss diagnostic: %v", err)
-			}
-		} else {
-			if err != nil {
-				t.Errorf("transient failure: %v", err)
-			}
-			if got, err := m.GetHeadendV4Exact(vrf, route); err != nil || got.Mode != 1 || got.Flags&HeadendFlagCoversLocal == 0 {
-				t.Errorf("restored headend %+v, %v", got, err)
-			}
-		}
-		if got, ok, err := m.GetHeadendV4OwnerIn(vrf, route); err != nil || !ok || got != OwnerRPC {
-			t.Fatalf("owner %q, %t, %v", got, ok, err)
-		}
+		return unix.ENOSPC
+	}
+	p := netip.MustParsePrefix("192.0.2.1/32")
+	if err := m.PutLocalPrefix(vrf, p); !errors.Is(err, unix.ENOSPC) {
+		t.Fatalf("mark on a full trie: %v, want ENOSPC", err)
+	}
+	if writes != 1 || gone != 0 {
+		t.Errorf("%d writes of the trie, %d with the route gone; want one, with the route in place", writes, gone)
+	}
+	if got, err := m.GetHeadendV4Exact(vrf, route); err != nil || *got != (HeadendEntry{Mode: 1}) {
+		t.Errorf("route after the refused mark: %+v, %v", got, err)
+	}
+	localKey, _ := BuildHeadendV4Key(vrf, p.String())
+	var length uint32
+	if err := m.objs.LocalPrefixV4Map.Lookup(localKey, &length); !errors.Is(err, ebpf.ErrKeyNotExist) {
+		t.Errorf("local prefix published without the mark: %v", err)
+	}
+	m.lpmPutFault = nil
+	if err := m.PutLocalPrefix(vrf, p); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := m.GetHeadendV4Exact(vrf, route); err != nil || got.Mode != 1 || got.Flags&HeadendFlagCoversLocal == 0 {
+		t.Errorf("route after the next try: %+v, %v", got, err)
+	}
+	if got, ok, err := m.GetHeadendV4OwnerIn(vrf, route); err != nil || !ok || got != OwnerRPC {
+		t.Fatalf("owner %q, %t, %v", got, ok, err)
 	}
 }

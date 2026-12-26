@@ -163,7 +163,11 @@ func (m *MapOperations) markLocalCovers(vrfID uint32, p netip.Prefix) error {
 }
 
 // One headend read-modify-write under the existing headend writer lock.
-// Neither the owner map nor the local map is touched here.
+// Neither the owner map nor the local map is touched here. A kernel that
+// refuses every write of a full LPM trie (putLPM) refuses this one with
+// ENOSPC. The entry is not deleted and written again to make room, as other
+// writes there do: it forwards traffic as it is, so the mark fails instead,
+// and the local prefix waits for its watcher's next try.
 func (m *MapOperations) markLocalCover(routes *ebpf.Map, key interface{ prefix() (string, bool) }) error {
 	m.headendLifecycle.Lock()
 	defer m.headendLifecycle.Unlock()
@@ -177,21 +181,7 @@ func (m *MapOperations) markLocalCover(routes *ebpf.Map, key interface{ prefix()
 	}
 	next := old
 	next.Flags |= HeadendFlagCoversLocal
-	err = m.lpmPut(routes, key, &next)
-	if !errors.Is(err, unix.ENOSPC) {
-		return err
-	}
-	lost, err := m.replaceFullLPM(routes, key, &next, &old, true, err)
-	if !lost {
-		return err
-	}
-	// Reinsertion and rollback both failed. Try once more while this is
-	// still our slot. A later retry could undo a withdrawal or replacement.
-	if retry := m.lpmPut(routes, key, &next); retry != nil {
-		prefix, _ := key.prefix()
-		return fmt.Errorf("lost headend %s after failed rollback: %w", prefix, errors.Join(err, retry))
-	}
-	return nil
+	return m.lpmPut(routes, key, &next)
 }
 
 // LocalPrefixCapacity is how many local prefixes of each family the maps

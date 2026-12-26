@@ -372,7 +372,7 @@ func subscribeEvents(st *netlinksub.State) (*subscription, error) {
 	}
 	// Route groups carry every route change of the namespace; a larger
 	// buffer makes an overrun during a burst less likely.
-	_ = s.SetReceiveBufferSize(1<<22, false)
+	_ = netlinksub.SetReceiveBuffer(s, 1<<22)
 	ch := make(chan []syscall.NetlinkMessage, 256)
 	done := make(chan struct{})
 	var down atomic.Bool

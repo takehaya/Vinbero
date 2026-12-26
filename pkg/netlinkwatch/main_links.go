@@ -13,6 +13,8 @@ import (
 	"github.com/vishvananda/netlink/nl"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
+
+	"github.com/takehaya/vinbero/pkg/netlinksub"
 )
 
 // The kernel removes the IPv4 routes through a link that is deleted or set
@@ -76,9 +78,10 @@ import (
 func (w *mainRouteWatch) subscribeLinks() (<-chan netlink.LinkUpdate, chan struct{}, error) {
 	updates, end := make(chan netlink.LinkUpdate, 64), make(chan struct{})
 	if err := netlink.LinkSubscribeWithOptions(updates, end, netlink.LinkSubscribeOptions{
-		Namespace:         &w.ns,
-		ReceiveBufferSize: 1 << 20,
-		ErrorCallback:     w.linkSub.OnError,
+		Namespace:              &w.ns,
+		ReceiveBufferSize:      1 << 20,
+		ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(),
+		ErrorCallback:          w.linkSub.OnError,
 	}); err != nil {
 		close(end)
 		return nil, nil, fmt.Errorf("subscribe to the links of the main routing table: %w", err)
@@ -130,9 +133,10 @@ func (w *mainRouteWatch) readLinks(ctx context.Context, updates <-chan netlink.L
 func (w *mainRouteWatch) subscribeAddrs() (<-chan netlink.AddrUpdate, chan struct{}, error) {
 	updates, end := make(chan netlink.AddrUpdate, 64), make(chan struct{})
 	if err := netlink.AddrSubscribeWithOptions(updates, end, netlink.AddrSubscribeOptions{
-		Namespace:         &w.ns,
-		ReceiveBufferSize: 1 << 20,
-		ErrorCallback:     w.addrSub.OnError,
+		Namespace:              &w.ns,
+		ReceiveBufferSize:      1 << 20,
+		ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(),
+		ErrorCallback:          w.addrSub.OnError,
 	}); err != nil {
 		close(end)
 		return nil, nil, fmt.Errorf("subscribe to the addresses of the main routing table: %w", err)

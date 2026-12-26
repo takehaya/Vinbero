@@ -433,8 +433,9 @@ func (w *RouteWatcher) subscribeRoutes() (<-chan netlink.RouteUpdate, chan struc
 	if err := w.subscribe(updates, stop, netlink.RouteSubscribeOptions{
 		// A larger socket buffer reduces the chance of an ENOBUFS overflow
 		// during a route-churn burst.
-		ReceiveBufferSize: 1 << 20,
-		ErrorCallback:     w.onRouteSubError,
+		ReceiveBufferSize:      1 << 20,
+		ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(),
+		ErrorCallback:          w.onRouteSubError,
 	}); err != nil {
 		close(stop)
 		return nil, nil, fmt.Errorf("subscribe to route updates: %w", err)
@@ -449,9 +450,15 @@ func (w *RouteWatcher) subscribeRoutes() (<-chan netlink.RouteUpdate, chan struc
 // with an SRv6 encapsulation that carries an HMAC TLV, for one) and reports
 // it here; that event may have added or removed a redistributed route,
 // which the table dump can read, and a sink reviews the prefixes left as it
-// would on the event (the exporter asks a plugin for its SID again).
+// would on the event (the exporter asks a plugin for its SID again). A
+// message another process sent to the route group, which the library also
+// skips and reports (the dump request of a subscriber that lists with
+// ListExisting), changed no table and is only recorded.
 func (w *RouteWatcher) onRouteSubError(err error) {
 	w.subSt.OnError(err)
+	if netlinksub.FromOtherSender(err) {
+		return
+	}
 	w.kickResyncAll()
 	w.pruneLater(0)
 }

@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/cilium/ebpf"
@@ -64,19 +65,35 @@ func (m *MapOperations) holdVRFScan() func() {
 // either family is stored under vrfID. It reads keys only and stops at the
 // first one.
 func (m *MapOperations) HeadendVRFInUse(vrfID uint32) (bool, error) {
-	defer m.holdVRFScan()()
-	for _, f := range m.headendFamilies() {
-		for _, scan := range []func(uint32, func(any, bool) bool) error{f.main, f.owners} {
-			found := false
-			if err := scan(vrfID, func(any, bool) bool { found = true; return false }); err != nil {
-				return false, fmt.Errorf("scan headend_%s: %w", f.family, err)
-			}
-			if found {
-				return true, nil
+	return scanVRFKeys(m, func() (bool, error) {
+		for _, f := range m.headendFamilies() {
+			for _, scan := range []func(uint32, func(any, bool) bool) error{f.main, f.owners} {
+				found := false
+				if err := scan(vrfID, func(any, bool) bool { found = true; return false }); err != nil {
+					return false, fmt.Errorf("scan headend_%s: %w", f.family, err)
+				}
+				if found {
+					return true, nil
+				}
 			}
 		}
+		return false, nil
+	})
+}
+
+// scanVRFKeys runs scan, the walks of a VRF check, as holdVRFScan lets it,
+// and once more holding headendLifecycle when a walk gave up because keys
+// were deleted under it (eachKey).
+func scanVRFKeys[T any](m *MapOperations, scan func() (T, error)) (T, error) {
+	release := m.holdVRFScan()
+	v, err := scan()
+	release()
+	if !errors.Is(err, ebpf.ErrIterationAborted) {
+		return v, err
 	}
-	return false, nil
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	return scan()
 }
 
 // HeadendVRFRefs is what one VRF holds in the headend maps, by owner.
@@ -96,7 +113,10 @@ type HeadendVRFRefs struct {
 // once, even when a walk starts again from the first key because the key
 // it stood on was deleted.
 func (m *MapOperations) HeadendVRFRefs(vrfID uint32) (HeadendVRFRefs, error) {
-	defer m.holdVRFScan()()
+	return scanVRFKeys(m, func() (HeadendVRFRefs, error) { return m.headendVRFRefs(vrfID) })
+}
+
+func (m *MapOperations) headendVRFRefs(vrfID uint32) (HeadendVRFRefs, error) {
 	refs := HeadendVRFRefs{Entries: map[OwnerTag]int{}, OwnerOnly: map[OwnerTag]int{}}
 	for _, f := range m.headendFamilies() {
 		live, entries, err := vrfKeyOwners(f.main, f.ownerMap, vrfID)
@@ -173,8 +193,10 @@ func keyOf(key any) any {
 // headendLifecycle, so the walks do not hold up the writers of other VRFs,
 // and deleted under it. On a kernel whose NextKey is not exact
 // (lpmNextKeyExact) a walk that meets a deleted key may go on from another
-// one and skip keys, so there the walks hold headendLifecycle too. keep
-// must not call the headend methods of MapOperations.
+// one and skip keys, so there the walks hold headendLifecycle too. A walk
+// that gave up because keys were deleted under it (eachKey) is made again
+// under headendLifecycle, with the deletes. keep must not call the headend
+// methods of MapOperations.
 func (m *MapOperations) PurgeHeadendVRFs(keep func(vrfID uint32) bool) (map[uint32]int, error) {
 	if !lpmNextKeyExact() {
 		m.headendLifecycle.Lock()
@@ -228,24 +250,41 @@ func purgeHeadendVRFs[K comparable, PK headendKey[K]](main *ebpf.Map, owners *en
 			return true
 		})
 	}
-	if err := collect(main); err != nil {
-		return nil, err
-	}
-	if owners != nil {
-		if err := collect(owners.m); err != nil {
-			return nil, err
+	collectAll := func() error {
+		if err := collect(main); err != nil {
+			return err
 		}
+		if owners != nil {
+			return collect(owners.m)
+		}
+		return nil
 	}
 	removed := map[uint32]int{}
 	var err error
-	locked(func() {
+	deleteAll := func() {
 		for key := range doomed {
 			if _, err = deleteHeadendKey(main, owners, &key, "", true, ""); err != nil {
 				return
 			}
 			removed[PK(&key).vrf()]++
 		}
-	})
+	}
+	err = collectAll()
+	if errors.Is(err, ebpf.ErrIterationAborted) {
+		// Keys were deleted under the walks until they gave up: walk again
+		// with the writers held off, and delete under the same hold.
+		clear(doomed)
+		locked(func() {
+			if err = collectAll(); err == nil {
+				deleteAll()
+			}
+		})
+		return removed, err
+	}
+	if err != nil {
+		return nil, err
+	}
+	locked(deleteAll)
 	return removed, err
 }
 

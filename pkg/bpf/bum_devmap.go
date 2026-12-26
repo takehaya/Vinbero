@@ -107,29 +107,40 @@ type UplinkResolver func(q UplinkQuery) (BumUplink, error)
 // does, so without this a peer that only gets BUM would wait for other
 // traffic to resolve its uplink's next hop. Static entries (permanent,
 // noarp) and managed ones are left as they are. The entry carries
-// bumNeighProtocol.
+// bumNeighProtocol. It reads that one entry (neighEntry), not the device's
+// neighbour table: a rebuild calls it for each flood next hop.
 func KeepNeighResolved(ifindex uint32, ip net.IP) error {
-	family := netlink.FAMILY_V6
-	if ip.To4() != nil {
-		family = netlink.FAMILY_V4
-	}
-	neighs, err := netlink.NeighList(int(ifindex), family)
+	n, err := neighEntry(ifindex, ip)
 	if err != nil {
-		return fmt.Errorf("list neighbours of %d: %w", ifindex, err)
+		return fmt.Errorf("read neighbour %s on %d: %w", ip, ifindex, err)
 	}
-	for _, n := range neighs {
-		if !n.IP.Equal(ip) {
-			continue
-		}
-		if n.State&(netlink.NUD_PERMANENT|netlink.NUD_NOARP) != 0 || n.FlagsExt&netlink.NTF_EXT_MANAGED != 0 {
-			return nil
-		}
-		break
+	if n != nil && (n.State&(netlink.NUD_PERMANENT|netlink.NUD_NOARP) != 0 || n.FlagsExt&netlink.NTF_EXT_MANAGED != 0) {
+		return nil
 	}
 	if err := setNeighManaged(ifindex, ip, bumNeighProtocol); err != nil {
 		return fmt.Errorf("make neighbour %s on %d managed: %w", ip, ifindex, err)
 	}
 	return nil
+}
+
+// neighEntry reads the neighbour entry of ip on ifindex with one
+// RTM_GETNEIGH request for that address; nil when there is none.
+func neighEntry(ifindex uint32, ip net.IP) (*netlink.Neigh, error) {
+	addr := ip.To4()
+	if addr == nil {
+		addr = ip.To16()
+	}
+	req := nl.NewNetlinkRequest(unix.RTM_GETNEIGH, 0)
+	req.AddData(&netlink.Ndmsg{Family: uint8(ipFamily(ip)), Index: ifindex})
+	req.AddData(nl.NewRtAttr(netlink.NDA_DST, addr))
+	msgs, err := req.Execute(unix.NETLINK_ROUTE, unix.RTM_NEWNEIGH)
+	if errors.Is(err, unix.ENOENT) || (err == nil && len(msgs) == 0) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return netlink.NeighDeserialize(msgs[0])
 }
 
 // BumDevmapSync keeps the xdp-mode devmaps (bum_flood_map, bum_local_map) in
@@ -990,8 +1001,8 @@ func (s *BumDevmapSync) swapInLocked(b *bdBuild) error {
 }
 
 // keepNeighsLocked keeps the next hops of a BD's flood slots resolved.
-// seen dedupes the (device, next hop) pairs of one rebuild: each is a dump
-// of the device's neighbours.
+// seen dedupes the (device, next hop) pairs of one rebuild: each is a read
+// of its neighbour entry, and a write when the entry is not managed yet.
 func (s *BumDevmapSync) keepNeighsLocked(bd uint16, slots []bumSlot, seen map[string]struct{}) {
 	if s.keepNeigh == nil {
 		return
@@ -1183,7 +1194,7 @@ func (s *BumDevmapSync) scanIRBBDs() (map[uint16]bool, error) {
 func (s *BumDevmapSync) SyncAll() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	seen := map[string]struct{}{} // the next hops marked, one dump each
+	seen := map[string]struct{}{} // the next hops marked, one read each
 	defer s.ageMarksLocked(seen)  // a failed scan is a round too
 	s.round = map[uint32]memberState{}
 	defer func() { s.round = nil }()
@@ -1274,11 +1285,26 @@ func runUntilStopped(ctx context.Context, watch func(context.Context)) (stop fun
 // closes, carries a value when the route subscription reported an error: the
 // netlink library passes over a route message it cannot decode (a seg6
 // encapsulation with an HMAC TLV), so a route change may have been missed.
+// A message from another process than the kernel puts no value (onError).
 type routeSub struct {
 	routes   chan netlink.RouteUpdate
 	nexthops chan struct{}
 	skipped  chan struct{}
 	done     chan struct{}
+}
+
+// onError is the route subscription's ErrorCallback: it records err and
+// asks for a resync, unless the message was one another process sent to the
+// route group, which changed no route.
+func (r *routeSub) onError(st *netlinksub.State, err error) {
+	st.OnError(err)
+	if netlinksub.FromOtherSender(err) {
+		return
+	}
+	select {
+	case r.skipped <- struct{}{}:
+	default: // a resync is already on its way
+	}
 }
 
 func (s *BumDevmapSync) subscribeRoutes() (*routeSub, error) {
@@ -1299,14 +1325,9 @@ func subscribeRouteEvents(st *netlinksub.State) (*routeSub, error) {
 		done:     make(chan struct{}),
 	}
 	err := netlink.RouteSubscribeWithOptions(r.routes, r.done, netlink.RouteSubscribeOptions{
-		ErrorCallback: func(err error) {
-			st.OnError(err)
-			select {
-			case r.skipped <- struct{}{}:
-			default: // a resync is already on its way
-			}
-		},
-		ReceiveBufferSize: 1 << 20, // a full table load must not overflow it
+		ErrorCallback:          func(err error) { r.onError(st, err) },
+		ReceiveBufferSize:      1 << 20, // a full table load must not overflow it
+		ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(),
 	})
 	if err != nil {
 		close(r.done)
@@ -1321,7 +1342,7 @@ func subscribeRouteEvents(st *netlinksub.State) (*routeSub, error) {
 		close(r.done)
 		return nil, fmt.Errorf("subscribe to nexthop updates: %w", err)
 	}
-	if err := nh.SetReceiveBufferSize(1<<20, false); err != nil {
+	if err := netlinksub.SetReceiveBuffer(nh, 1<<20); err != nil {
 		st.OnError(fmt.Errorf("grow the nexthop socket's buffer: %w", err))
 	}
 	go func() {
