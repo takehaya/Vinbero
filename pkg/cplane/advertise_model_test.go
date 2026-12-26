@@ -1605,6 +1605,8 @@ var modelSequences = []struct {
 		"advertise out of scope -> advertise A1 -> local SIDs s2 moved -> local SIDs s1 -> local SIDs s1 s2 -> vpn-b shares vpn-a's RD -> advertise A2"},
 	{"a staged local SID set applies before the staged routes, so one naming a SID it releases does not go out", false,
 		"re-register, A2 declared in the build -> local SIDs s1 -> publish"},
+	{"a check of the live routes at a takeover does not move a route the declaration no longer names", false,
+		"publish -> vpn-b shares vpn-a's RD -> advertise A1 -> withdraw of 10.1 fails -> withdraw of 10.1 fails -> advertise A2 -> vpn-a new RD -> re-register without vpn-b"},
 }
 
 // parseSequence reads event names joined by " -> ".

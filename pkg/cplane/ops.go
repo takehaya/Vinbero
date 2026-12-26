@@ -2517,8 +2517,11 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeChe
 	}
 	held := p.advertise.LiveRoutes(p.owner)
 	declared := held
-	if mode == standingRoutes && p.advertiseDeclHeld.Load() {
+	switch {
+	case mode == standingRoutes && p.advertiseDeclHeld.Load():
 		declared = p.advertiseDecl
+	case p.advertiseDeclHeld.Load():
+		declared = p.declaredLiveLocked(held)
 	}
 	if len(held) == 0 && len(declared) == 0 {
 		if mode == standingRoutes {
@@ -2541,6 +2544,23 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeChe
 		p.advertiseWaitReason = errors.Join(waits...)
 	}
 	return withdrawnPrefixes(held, now), joinBounded(errs)
+}
+
+// declaredLiveLocked is the live routes the held declaration names. A check
+// of the live routes only takes routes away: one the declaration no longer
+// names, left on the wire by a withdrawal that failed, goes rather than
+// being re-derived, say under a VRF's new RD, and withdrawn afterwards.
+// It is one pass over the declaration, for a scope change, a replacement or
+// a SID drain. Called with applyMu held.
+func (p *PluginOps) declaredLiveLocked(live []AdvertisedRoute) []AdvertisedRoute {
+	ids := make(map[string]struct{}, len(p.advertiseDecl))
+	for _, r := range p.advertiseDecl {
+		ids[r.id()] = struct{}{}
+	}
+	return slices.DeleteFunc(slices.Clone(live), func(r AdvertisedRoute) bool {
+		_, named := ids[r.id()]
+		return !named
+	})
 }
 
 // noteSIDsBoundLocked records the routes on the wire as advertised with
