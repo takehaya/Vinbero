@@ -220,7 +220,7 @@ BGP からの経路は `pkg/bgp/apply` の applier 経由で headend map に入�
 
 `BuildSID` と `ParseSID` は service uSID の形、つまり block + node + function が並び残りがゼロの形を扱います。CSID 0 は `BuildSID`、`ParseSID`、allocator の manual と auto の全経路で拒否します。
 
-`BehaviorReplaceCSID` (`replace_csid` / `LOCATOR_BEHAVIOR_MODE_REPLACE_CSID`) は REPLACE-C-SID の locator を表します。`Validate` は `block_len` が 8 bit 以上の byte 境界であること、`function_len > 0`、`node_len + function_len` が 16 bit または 32 bit であること、`block_len + node_len + function_len <= 120` (container 内の index を置く byte 15 を残すため)、そして `argument_len` が 0 か 128 bit までの残り (32 bit C-SID では 2 bit 以上、16 bit C-SID では 3 bit 以上の index bit を含む) であることを検査します。`node_len` が 0 か prefix の node bit が 0 のときは、払い出す C-SID が全ゼロにならないよう function 0 を予約値として拒否します。
+`BehaviorReplaceCSID` (`replace_csid` / `LOCATOR_BEHAVIOR_MODE_REPLACE_CSID`) は REPLACE-C-SID の locator を表します。`Validate` は、`block_len` が 8 bit 以上の byte 境界であること、`function_len > 0`、`node_len + function_len` が 16 bit または 32 bit であること、container 内の index 用に byte 15 を残すため `block_len + node_len + function_len <= 120` であることを検査します。`argument_len` は 0 か、32 bit C-SID で 2 bit 以上・16 bit C-SID で 3 bit 以上の index bit を含めて合計 128 bit になる値を受け付けます。`node_len` が 0 か prefix の node bit が 0 のときは、払い出す C-SID が全ゼロにならないよう function 0 を予約値として拒否します。
 
 BGP へ渡す SID Structure sub-sub-TLV は locator の長さで、F3216 なら LBL/LNL/FL/AL = 32/16/16/0 です。これは locator が払い出す service SID の構造であって、uN / uA 自身の構造ではありません。RFC 9252 の AL は behavior が実際に使う argument 幅で、合計が 128 になる必要はありません。
 
@@ -255,10 +255,10 @@ uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加�
 
 | action | 受け付ける locator behavior | 実体化する `trigger_prefix` | function の払い出し | `usid_block_len` / `csid_len` |
 |---|---|---|---|---|
-| `uN` / `uT` / `End.LBS` | `usid` | locator 自身の prefix (`block + node`、F3216 なら `/48`) | なし (`locator_ref.function` は拒否) | locator から導出 (`block_len` / `node_len`)。食い違う明示値は拒否 |
-| `uA` / `End.XLBS` | `usid` | `block + node + function` (F3216 なら `/64`) | あり (uSID claim を兼ねる) | locator から導出 (`block_len` / `node_len`)。食い違う明示値は拒否 |
-| `REPLACE` 系 (`END_LBS_REPLACE` / `END_XLBS_REPLACE` を含む) | `replace_csid`、または `node_len + function_len == 32` の `usid` | `block + node + function` | あり | `replace_csid` locator では `usid_block_len` と `csid_len` (16 または 32) を locator から導出。`usid` locator では `usid_block_len` を `block_len` から導出し 32 bit の `csid_len` だけを払い出す (`csid_len` 16 は拒否)。食い違う明示値は拒否 |
-| classic の action (terminal の `End.DT4` など) | `classic`、`usid`、`replace_csid` | `/128` の service SID | あり | 対象外 (指定すると拒否) |
+| `uN` / `uT` / `End.LBS` | `usid` | locator 自身の prefix (`block + node`、F3216 なら `/48`) | なし (`locator_ref.function` は拒否) | locator から導出 (`block_len` / `node_len`)、食い違う明示値は拒否 |
+| `uA` / `End.XLBS` | `usid` | `block + node + function` (F3216 なら `/64`) | あり (uSID claim を兼ねる) | locator から導出 (`block_len` / `node_len`)、食い違う明示値は拒否 |
+| `REPLACE` 系 (`END_LBS_REPLACE` / `END_XLBS_REPLACE` を含む) | `replace_csid`、または `node_len + function_len == 32` の `usid` | `block + node + function` | あり | `replace_csid` locator では `usid_block_len` と `csid_len` (16 または 32) を導出し、`usid` locator では `usid_block_len` を `block_len` から導出して 32 bit の `csid_len` だけを払い出す (`csid_len` 16 や食い違う明示値は拒否) |
+| その他の action (terminal の `End.DT4` などの classic action、endpoint plugin) | `classic`、`usid`、`replace_csid` | `/128` の service SID | あり | 対象外 (指定すると拒否) |
 
 `locator_ref.function` を省略した自動割り当ては、呼び出しごとに別の C-SID を取るため冪等になりません。upsert したいときは `function` を固定します。SID を削除すると割り当てた function は locator の pool に戻り、`uN`、`uT`、`End.LBS` のように locator の prefix を trigger にする entry が残っている間は `force` なしでその `usid` locator を削除できません。
 

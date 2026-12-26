@@ -258,7 +258,7 @@ uN / uA / uT, the LBS family and the REPLACE family can be registered from a `lo
 | `uN` / `uT` / `End.LBS` | `usid` | The locator's own prefix (`block + node`, `/48` for F3216) | No (`locator_ref.function` is rejected) | Derived from the locator (`block_len` / `node_len`); conflicting explicit values are rejected |
 | `uA` / `End.XLBS` | `usid` | `block + node + function` (`/64` for F3216) | Yes (doubles as the uSID claim) | Derived from the locator (`block_len` / `node_len`); conflicting explicit values are rejected |
 | `REPLACE` family (including `END_LBS_REPLACE` / `END_XLBS_REPLACE`) | `replace_csid`, or `usid` with `node_len + function_len == 32` | `block + node + function` | Yes | With a `replace_csid` locator, `usid_block_len` and `csid_len` (16 or 32) come from the locator; with a `usid` locator, `usid_block_len` comes from `block_len` and only 32-bit `csid_len` is minted (`csid_len` 16 is rejected). Conflicting explicit values are rejected |
-| Classic actions (such as terminal `End.DT4`) | `classic`, `usid` or `replace_csid` | `/128` service SID | Yes | Not applicable (rejected if set) |
+| Other actions (classic actions such as terminal `End.DT4`, endpoint plugins) | `classic`, `usid` or `replace_csid` | `/128` service SID | Yes | Not applicable (rejected if set) |
 
 Omitting `locator_ref.function` allocates a different C-SID on each call and is not idempotent; pin `function` when you want an upsert. Deleting a SID returns its allocated function to the locator pool, and a `usid` locator cannot be deleted without `force` while a `uN`, `uT` or `End.LBS` entry still uses the locator's prefix as its trigger.
 
