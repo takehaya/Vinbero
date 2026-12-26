@@ -342,6 +342,9 @@ func recreateLOC1(t *testing.T, locs *locator.Manager, prefix string) {
 		t.Fatal(err)
 	}
 	loc.Prefix = netip.MustParsePrefix(prefix)
+	if loc.Prefix.Bits() == 56 {
+		loc.NodeLen, loc.FunctionLen, loc.FunctionAutoEnd = 24, 8, 254
+	}
 	if err := locs.Add(&loc); err != nil {
 		t.Fatal(err)
 	}
@@ -357,10 +360,11 @@ func recreateLOC1(t *testing.T, locs *locator.Manager, prefix string) {
 func TestRetainSIDsAdoptOnlyFromTheLocatorThatBindsThem(t *testing.T) {
 	for _, tc := range []struct {
 		name, prefix string
-		claim, adopt bool
+		adopt        bool
 	}{
-		{"another prefix", "fd00:2:2::/48", false, false},
-		{"same prefix, taken in again", "fd00:1:1::/48", true, true},
+		{"another prefix", "fd00:2:2::/48", false},
+		{"same addresses, new layout", "fd00:1:1::/56", false},
+		{"same prefix, taken in again", "fd00:1:1::/48", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, adv, base := newTestExporter(t)
@@ -372,13 +376,7 @@ func TestRetainSIDsAdoptOnlyFromTheLocatorThatBindsThem(t *testing.T) {
 			}
 			e.DisableVRF("vrf1")
 			recreateLOC1(t, e.locators, tc.prefix)
-			if tc.claim {
-				for _, fn := range []uint32{0x10, 0x11, 0x12} {
-					if _, _, err := e.locators.AllocateSID("LOC1", &fn); err != nil {
-						t.Fatalf("take in %#x: %v", fn, err)
-					}
-				}
-			}
+			e.locators.SetSIDIndex(inv)
 			adv.advertised = nil
 			if _, err := e.EnableVRF(testBinding()); err != nil {
 				t.Fatalf("EnableVRF again: %v", err)

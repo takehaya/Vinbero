@@ -37,6 +37,7 @@ type BridgeResolver interface {
 type retainedSID struct {
 	key     serviceKey
 	locator string
+	layout  locator.Locator
 	action  uint8
 	ifindex uint32
 	vrf     string
@@ -176,12 +177,11 @@ func (r *RetainedSIDs) recordedReplace(sid netip.Addr, key serviceKey) bool {
 	if _, ok := r.records.lookup(sid); !ok {
 		return false
 	}
-	loc, ok := r.locators.FindByContaining(sid)
+	loc, _, ok := locator.ClaimLocator(r.locators.List(), sid, false)
 	if !ok || loc.Behavior != locator.BehaviorReplaceCSID {
 		return false
 	}
-	_, canonical := loc.CanonicalFunction(sid)
-	return canonical && (key.prefix.Bits() == 128 || key.prefix == loc.FunctionRange(sid))
+	return key.prefix.Bits() == 128 || key.prefix == loc.FunctionRange(sid)
 }
 
 // retain reserves one address, even if the daemon stopped between
@@ -371,7 +371,7 @@ func (r *RetainedSIDs) reserve(inv sidInventory, sid netip.Addr, entry *bpf.SidF
 	if err != nil {
 		return retainedSID{}, fmt.Errorf("reserve function %d of locator %q: %w", fn, loc.Name, err)
 	}
-	rs := retainedSID{key: serviceKey{binding: binding}, locator: loc.Name, action: entry.Action, auxIndex: entry.AuxIndex}
+	rs := retainedSID{key: serviceKey{binding: binding}, locator: loc.Name, layout: loc, action: entry.Action, auxIndex: entry.AuxIndex}
 	if isL2ServiceAction(entry.Action) {
 		rs.bdID, rs.ifindex = bpf.SidAuxL2Data(aux)
 	} else {
@@ -382,7 +382,7 @@ func (r *RetainedSIDs) reserve(inv sidInventory, sid netip.Addr, entry *bpf.SidF
 
 // adopt hands a kept SID minted for vrf, that decaps into ifindex with
 // action, from locatorName, to the caller, which owns it from now on like
-// one it minted. The SID must still be bound to locatorName (boundTo).
+// one it minted. The SID must still be bound to locatorName with its original layout.
 func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uint8, inst serviceInstall, id sidhold.Identity) (netip.Addr, bool) {
 	if r == nil || vrf == "" {
 		return netip.Addr{}, false
@@ -390,7 +390,7 @@ func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uin
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for sid, k := range r.kept {
-		if k.vrf == vrf && k.locator == locatorName && k.ifindex == ifindex && k.action == action && r.boundTo(sid, locatorName) {
+		if k.vrf == vrf && k.locator == locatorName && k.ifindex == ifindex && k.action == action {
 			if !r.takeBackLocked(sid, k, inst, id) {
 				continue
 			}
@@ -406,7 +406,17 @@ func (r *RetainedSIDs) adopt(vrf, locatorName string, ifindex uint32, action uin
 // A VRF can be recreated with the same name and device number.
 // Check both keys of an interrupted move before adopting either one.
 func (r *RetainedSIDs) takeBackLocked(sid netip.Addr, k retainedSID, inst serviceInstall, id sidhold.Identity) bool {
-	loc, _ := r.locators.Get(k.locator)
+	loc, ok := r.locators.Get(k.locator)
+	if !ok || !loc.SameSIDLayout(k.layout) {
+		return false
+	}
+	// A re-registered locator of the same layout can still serve the
+	// live entry. Never take over another writer's reservation.
+	b, ok := r.locators.BindingOf(sid)
+	if !ok || b.LocatorName != k.locator || (b != k.key.binding && r.locators.Reserved(sid)) {
+		return false
+	}
+	k.key.binding = b
 	if loc.Behavior == locator.BehaviorReplaceCSID && !r.sameIdentityLocked(k, id) {
 		return false
 	}
@@ -494,22 +504,10 @@ func (r *RetainedSIDs) checkIndicesLocked(sid netip.Addr, k *retainedSID, loc lo
 	return zero
 }
 
-// boundTo reports whether sid is still bound to the locator named
-// locatorName. A locator deleted with force and created again under the same
-// name, with another prefix or layout, before the sweep no longer binds the
-// SIDs reserved in the earlier one: such a SID is not one of its SIDs, so it
-// stays kept for the sweep and the caller mints a new one. A locator created
-// again with the same layout takes the installed SID in again
-// (AddLocatorAndClaim), and it is handed back.
-func (r *RetainedSIDs) boundTo(sid netip.Addr, locatorName string) bool {
-	b, ok := r.locators.BindingOf(sid)
-	return ok && b.LocatorName == locatorName
-}
-
 // adoptL2 hands a kept L2 service SID (End.DT2 or End.DT2M) minted for bdID,
 // that decaps into bridgeIfindex with action, from locatorName, to the EVPN
 // exporter, which owns it from now on like one it minted. The SID must still
-// be bound to locatorName (boundTo).
+// be bound to locatorName with its original layout.
 func (r *RetainedSIDs) adoptL2(bdID uint16, locatorName string, bridgeIfindex uint32, action uint8, inst serviceInstall, id sidhold.Identity) (netip.Addr, bool) {
 	if r == nil || bdID == 0 {
 		return netip.Addr{}, false
@@ -517,7 +515,7 @@ func (r *RetainedSIDs) adoptL2(bdID uint16, locatorName string, bridgeIfindex ui
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for sid, k := range r.kept {
-		if k.bdID == bdID && k.locator == locatorName && k.ifindex == bridgeIfindex && k.action == action && r.boundTo(sid, locatorName) {
+		if k.bdID == bdID && k.locator == locatorName && k.ifindex == bridgeIfindex && k.action == action {
 			if !r.takeBackLocked(sid, k, inst, id) {
 				continue
 			}
