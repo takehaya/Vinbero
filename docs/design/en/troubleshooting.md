@@ -43,6 +43,8 @@ vinbero stats slot reset
 
 If `DROP` or `PASS` in `stats show` is going up, use the per-cause counters below to find which path fired. The HTTP server also exposes the global and per-slot counters in Prometheus format at `GET /metrics` ([configuration.md](configuration.md)), as `vinbero_xdp_packets_total{counter}`, `vinbero_xdp_bytes_total{counter}` and `vinbero_xdp_slot_packets_total{map_type,slot,name}`.
 
+See [C-SID packet counters](usid.md#c-sid-packet-counters) for zero NEXT arguments and service SID folding.
+
 ## 3. Statistics counters and what to do about them
 
 ### Overall actions
