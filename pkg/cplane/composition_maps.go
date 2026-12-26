@@ -771,13 +771,16 @@ func (s *compositionMaps) flushNotLeft(owner bpf.OwnerTag) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.giveBackLeft(owner); err != nil {
-		return err
+	leftErr := s.giveBackLeft(owner)
+	// An uplink that cannot be removed does not keep the EVPN entries
+	// forwarding, as in flush.
+	uplinkErr := s.applyUplinks(owner, nil, true)
+	if leftErr != nil {
+		// The EVPN entries the earlier run left are not known as such: they
+		// would go with the others.
+		return errors.Join(leftErr, uplinkErr)
 	}
-	if err := s.applyUplinks(owner, nil, true); err != nil {
-		return err
-	}
-	return s.applyEVPN(owner, nil, true)
+	return errors.Join(uplinkErr, s.applyEVPN(owner, nil, true))
 }
 
 func countOwner[K comparable](entries map[K]bpf.OwnerTag, owner bpf.OwnerTag) int {

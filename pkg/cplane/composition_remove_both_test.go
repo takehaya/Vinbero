@@ -361,3 +361,34 @@ func TestFlushRemovesPeersDespiteAnFDBRecordWithoutEntry(t *testing.T) {
 		t.Errorf("%d peers and %d FDB records left, want 0 and the one whose removal failed", len(f.peers), len(f.fdb))
 	}
 }
+
+// A loss under keep after a restart removes the EVPN entries this run wrote
+// even when an uplink cannot be removed.
+func TestFlushNotLeftRemovesEVPNDespiteAnUplink(t *testing.T) {
+	const pe4 = "fd00:c::4"
+	f := earlierEVPNComposition(t)
+	p := restartedEVPNOps(t, f, true)
+	p.groups.sources = newSourceTracker(p.policy, p.logger)
+	last := evpnSet(3, evpnForward(restoredMACA, pe4))
+	last.MupUplinks = desiredComposition(3).MupUplinks
+	for _, m := range []*v1.PluginApplyChunk{
+		evpnSet(1, evpnForward(restoredMACA, restoredPE2), evpnForward(restoredMACB, restoredPE2), evpnForward(restoredMACC, restoredPE3)),
+		evpnSet(2),
+		last,
+	} {
+		if err := putComposition(p, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(f.uplinks) != 1 || len(f.fdb) != 1 || len(f.peers) != 1 {
+		t.Fatalf("before the loss: %d uplinks, %d FDB entries, %d peers", len(f.uplinks), len(f.fdb), len(f.peers))
+	}
+	f.failFTDelete = true
+	p.noteInputLoss()
+	if err := p.cleanupInput(); err == nil {
+		t.Fatal("the failed uplink removal was not reported")
+	}
+	if len(f.fdb) != 0 || len(f.peers) != 0 || len(f.uplinks) != 1 {
+		t.Errorf("the loss left %d FDB entries, %d peers and %d uplinks, want 0, 0 and 1", len(f.fdb), len(f.peers), len(f.uplinks))
+	}
+}
