@@ -519,7 +519,9 @@ func (m *Manager) releaseSIDLocked(sid netip.Addr) {
 	delete(m.checking, sid)
 	e := m.entries[b.LocatorName]
 	if e != nil {
-		e.alloc.Release(b.Function)
+		// Dropping an installation's temporary reservation does not
+		// make its live function a recently freed one.
+		e.alloc.(interface{ release(uint32, bool) }).release(b.Function, !m.liveLocked(sid))
 	}
 }
 
@@ -541,6 +543,34 @@ func (m *Manager) SetSIDIndex(idx SIDIndex) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.index = idx
+	if source, ok := idx.(interface{ SetSIDRemovalHook(func(netip.Addr)) }); ok {
+		source.SetSIDRemovalHook(m.noteRemoval)
+	}
+}
+
+// noteRemoval updates only the reuse order. A sibling or a reservation
+// still using the address postpones the hint until its own removal.
+func (m *Manager) noteRemoval(sid netip.Addr) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, reserved := m.bindings.Lookup(sid); reserved || m.liveLocked(sid) {
+		return
+	}
+	for _, e := range m.entries {
+		if fn, ok := e.loc.CanonicalFunction(sid); ok {
+			if _, err := e.alloc.Allocate(&fn); err == nil {
+				e.alloc.Release(fn)
+			}
+		}
+	}
+}
+
+func (m *Manager) liveLocked(sid netip.Addr) bool {
+	if m.index == nil {
+		return false
+	}
+	live, _, _, err := m.index.SIDAtAddress(sid)
+	return err != nil || live
 }
 
 // Reserved reports an outstanding allocation, including a restored

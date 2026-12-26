@@ -314,6 +314,10 @@ func (a *bitmapAllocator) forgetFreedLocked(function uint32) {
 }
 
 func (a *bitmapAllocator) Release(function uint32) {
+	a.release(function, true)
+}
+
+func (a *bitmapAllocator) release(function uint32, remember bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if function > a.max {
@@ -323,7 +327,7 @@ func (a *bitmapAllocator) Release(function uint32) {
 		return
 	}
 	a.clearLocked(function)
-	if function < a.autoStart || function > a.autoEnd {
+	if !remember || function < a.autoStart || function > a.autoEnd {
 		return
 	}
 	if a.ahead == nil {
@@ -485,6 +489,10 @@ func (a *sparseAllocator) takeAutoLocked(cand uint32) {
 }
 
 func (a *sparseAllocator) Release(function uint32) {
+	a.release(function, true)
+}
+
+func (a *sparseAllocator) release(function uint32, remember bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if function > a.max {
@@ -494,7 +502,7 @@ func (a *sparseAllocator) Release(function uint32) {
 		return
 	}
 	delete(a.used, function)
-	if function < a.autoStart || function > a.autoEnd {
+	if !remember || function < a.autoStart || function > a.autoEnd {
 		return
 	}
 	if function >= a.autoNext {

@@ -220,3 +220,11 @@ func (m *MapOperations) LiveSIDCount(p netip.Prefix, width int, includeBase bool
 	}
 	return n, nil
 }
+
+// SetSIDRemovalHook lets the allocator order recently freed functions by
+// deletion time. It is only a hint: the index decides availability.
+func (m *MapOperations) SetSIDRemovalHook(f func(netip.Addr)) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	m.sidRemoved = f
+}

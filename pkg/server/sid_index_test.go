@@ -309,3 +309,29 @@ func TestSidRules_DensePoolAfterForcedRemoval(t *testing.T) {
 		t.Fatalf("%s: %v, want %s", next.TriggerPrefix, err, want)
 	}
 }
+
+func TestSidRules_ReuseByLastDeletion(t *testing.T) {
+	ops := sidRuleMapOps(t)
+	m := locator.NewManager()
+	loc := locator.Locator{Name: "L", Prefix: netip.MustParsePrefix("fd00:1:1::/48"), BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64, Behavior: locator.BehaviorClassic, FunctionAutoStart: 16, FunctionAutoEnd: 17}
+	if err := m.Add(&loc); err != nil {
+		t.Fatal(err)
+	}
+	s := NewSidFunctionServer(ops, nil, m, zap.NewNop())
+	create := func() string {
+		f := &v1.SidFunction{Action: v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END, LocatorRef: &v1.LocatorRef{Name: loc.Name}}
+		if err := s.createOneSidFunction(f); err != nil {
+			t.Fatal(err)
+		}
+		return f.TriggerPrefix
+	}
+	a, b := create(), create()
+	for _, p := range []string{b, a} {
+		if err := s.deleteOneSidFunction(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := create(); got != b {
+		t.Fatalf("reused %q, want first deleted %q", got, b)
+	}
+}

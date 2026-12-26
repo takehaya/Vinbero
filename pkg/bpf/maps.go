@@ -239,8 +239,9 @@ type MapOperations struct {
 	// sidKeys indexes the keys of sid_function_map by prefix (sid_keys.go):
 	// nil until first needed. sidWrites counts the writes of the map
 	// (ListSidFunctions). Both guarded by sidLifecycle.
-	sidKeys   *sidKeyIndex
-	sidWrites uint64
+	sidKeys    *sidKeyIndex
+	sidRemoved func(netip.Addr) // called after unlocking sidLifecycle
+	sidWrites  uint64
 	// REPLACE services by their address with index zero, under sidLifecycle.
 	replaceServices map[[16]byte]ReplaceServiceSID
 	// sidPutFault, set only by tests, fails a sid_function_map write of an
@@ -2064,8 +2065,13 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 		return false, fmt.Errorf("failed to build LPM key: %w", err)
 	}
 	m.sidLifecycle.Lock()
-	defer m.sidLifecycle.Unlock()
-	return m.deleteSidFunctionLocked(key, triggerPrefix, requester, force, true)
+	removed, err := m.deleteSidFunctionLocked(key, triggerPrefix, requester, force, true)
+	notify := m.sidRemoved
+	m.sidLifecycle.Unlock()
+	if removed && notify != nil {
+		notify(sidKeyPrefix(key).Addr())
+	}
+	return removed, err
 }
 
 func (m *MapOperations) deleteSidFunctionLocked(key *LpmKeyV6, triggerPrefix string, requester OwnerTag, force, allowHold bool) (bool, error) {
