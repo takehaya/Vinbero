@@ -313,6 +313,11 @@ type evpnTable struct {
 	esPaths   map[esPathKey]esPeerKey
 	esRefs    map[esPeerKey]int
 	esApplied map[esPeerKey]struct{}
+	// esOwed holds the peers whose entry in esi_peer_map is not as wanted:
+	// a write failed, the map had no room, or the peer is no member of its
+	// segment any more and still written (see noteESPeerLocked). The tracked
+	// pass retries them. Guarded by esMu.
+	esOwed map[esPeerKey]struct{}
 	// esLocal holds the ESIs esi_map last said this PE attaches, as read on
 	// each RT4 and by ReelectDF. Only their members are written to
 	// esi_peer_map: the data plane consults no other.
@@ -337,11 +342,13 @@ type evpnTable struct {
 	esRefusedForeign bool
 	esRefusedLocal   map[[bpf.ESILen]byte]struct{}
 	esReplayOwed     bool
-	// macsByES indexes the installed MACs each PE taught us on each Ethernet
-	// Segment, so a segment that dissolves finds every entry that may point
-	// at its ES peer (segmentMacs). Mass withdraw (RFC 7432 §8.2) goes by
-	// rt2ByES. Guarded by evpnMu, like fdb itself.
-	macsByES map[esMemberKey]map[evpnFdbKey]struct{}
+	// macsByES indexes the installed MACs the PEs taught us on each
+	// Ethernet Segment, by bridge domain and ESI, so a segment that
+	// dissolves finds every entry that may point at its ES peer
+	// (segmentMacs) without a walk of the other segments. Mass withdraw (RFC
+	// 7432 §8.2) goes by rt2ByES. Kept by indexMACByES. Guarded by evpnMu,
+	// like fdb itself.
+	macsByES map[esDestKey]map[evpnFdbKey]struct{}
 
 	// Aliasing state (see evpn_alias.go), guarded by evpnMu like fdb.
 	// esAD records the per-ES Ethernet A-D paths that attach each PE to a
@@ -359,8 +366,16 @@ type evpnTable struct {
 	perESRoutes  int
 	perEVIRoutes int
 	eviAD        map[evpnEviADKey]eviADState
-	esDests      map[esDestKey]*esDest
-	macContribs  map[macDPKey]map[evpnFdbKey]struct{}
+	// eviADByES indexes eviAD by ESI and bridge domain, so the reconcile of
+	// one segment finds its per-EVI A-D routes without a walk of those of
+	// every segment. Kept by setEviAD.
+	eviADByES map[[bpf.ESILen]byte]map[uint16]map[evpnEviADKey]struct{}
+	esDests   map[esDestKey]*esDest
+	// esDestsByES indexes esDests by ESI, so the reconcile of one segment
+	// finds its dests that outlived their per-EVI A-D routes without a walk
+	// of those of every segment. Kept by setESDest.
+	esDestsByES map[[bpf.ESILen]byte]map[uint16]struct{}
+	macContribs map[macDPKey]map[evpnFdbKey]struct{}
 	// fdbFrom names the contribution each FDB entry is from: of those a path
 	// still asks for, the one with the latest place. A MAC that is not in it has
 	// no entry, unless fdbUnknown has it: the delete of its entry failed, and
@@ -462,15 +477,18 @@ func newEVPNTable() *evpnTable {
 		fdb:         make(map[evpnFdbKey]evpnFdbState),
 		mcast:       make(map[evpnMcastKey]evpnMcastState),
 		floods:      make(map[evpnPeerKey]*evpnPeerState),
-		macsByES:    make(map[esMemberKey]map[evpnFdbKey]struct{}),
+		macsByES:    make(map[esDestKey]map[evpnFdbKey]struct{}),
 		esMembers:   make(map[[bpf.ESILen]byte]map[string]struct{}),
 		esPaths:     make(map[esPathKey]esPeerKey),
 		esRefs:      make(map[esPeerKey]int),
 		esApplied:   make(map[esPeerKey]struct{}),
+		esOwed:      make(map[esPeerKey]struct{}),
 		esAD:        make(map[esMemberKey]map[esADPath]esADEntry),
 		rt2ByES:     make(map[esMemberKey]map[evpnRouteKey]struct{}),
 		eviAD:       make(map[evpnEviADKey]eviADState),
+		eviADByES:   make(map[[bpf.ESILen]byte]map[uint16]map[evpnEviADKey]struct{}),
 		esDests:     make(map[esDestKey]*esDest),
+		esDestsByES: make(map[[bpf.ESILen]byte]map[uint16]struct{}),
 		macContribs: make(map[macDPKey]map[evpnFdbKey]struct{}),
 		fdbFrom:     make(map[macDPKey]evpnFdbKey),
 		fdbUnknown:  make(map[macDPKey]struct{}),
@@ -612,7 +630,7 @@ func (a *Applier) ReplayEVPN(snapshot func(bgp.RouteHandler) error) error {
 	})
 	// An empty replay still retries a failed final membership deletion.
 	a.evpn.esMu.Lock()
-	a.syncESPeers()
+	a.retryOwedESPeersLocked()
 	a.evpn.esMu.Unlock()
 	a.flushTrackedFailure(&a.evpn.writeFailed)
 	a.evpnMu.Unlock()
@@ -741,7 +759,7 @@ func (a *Applier) replaceEVPNMac(fk evpnFdbKey, st, prev evpnFdbState, replaces 
 		a.dropEVPNMac(fk, prev, false)
 	}
 	a.evpn.fdb[fk] = st
-	a.indexMACByES(fk, st)
+	a.indexMACByES(fk, st, true)
 	if a.evpn.macContribs[mk] == nil {
 		a.evpn.macContribs[mk] = make(map[evpnFdbKey]struct{})
 	}
@@ -1486,36 +1504,27 @@ func (a *Applier) deleteLearnedAt(indexes map[bpf.BdPeerKey]struct{}) (map[bpf.B
 	return left, removed, true
 }
 
-// indexMACByES records that one PE taught this MAC on a multi-homed segment,
-// so a per-ES withdraw can find it. A single-homed MAC (all-zero ESI) or one
-// with no identifiable PE is not indexed: neither can be converged off a
-// segment failure. Every multi-homed MAC of the fdb ledger is indexed, with no
-// cap of its own: the index is how a dissolving segment finds the entries
-// that point at its ES peer (segmentMacs), and each {ESI, PE} pair holds at
-// least one ledger MAC, so the ledger already bounds it.
-func (a *Applier) indexMACByES(fk evpnFdbKey, st evpnFdbState) {
+// indexMACByES records, when in is true, that one PE taught this MAC on a
+// multi-homed segment in its bridge domain, and drops the record otherwise.
+// A single-homed MAC (all-zero ESI) or one with no identifiable PE is not
+// indexed: neither can be converged off a segment failure. Every multi-homed
+// MAC of the fdb ledger is indexed, with no cap of its own: the index is how a
+// dissolving segment finds the entries that point at its ES peer
+// (segmentMacs), and each {bridge domain, ESI} key holds at least one ledger
+// MAC, so the ledger already bounds it.
+func (a *Applier) indexMACByES(fk evpnFdbKey, st evpnFdbState, in bool) {
 	var zeroESI [bpf.ESILen]byte
 	if st.esi == zeroESI || st.pe == "" {
 		return
 	}
-	k := esMemberKey{esi: st.esi, pe: st.pe}
+	k := esDestKey{bdID: st.bdID, esi: st.esi}
 	macs := a.evpn.macsByES[k]
-	if macs == nil {
-		macs = make(map[evpnFdbKey]struct{})
-		a.evpn.macsByES[k] = macs
-	}
-	macs[fk] = struct{}{}
-}
-
-// unindexMACByES drops one MAC from the segment index.
-func (a *Applier) unindexMACByES(fk evpnFdbKey, st evpnFdbState) {
-	var zeroESI [bpf.ESILen]byte
-	if st.esi == zeroESI || st.pe == "" {
-		return
-	}
-	k := esMemberKey{esi: st.esi, pe: st.pe}
-	macs := a.evpn.macsByES[k]
-	if macs == nil {
+	if in {
+		if macs == nil {
+			macs = make(map[evpnFdbKey]struct{})
+			a.evpn.macsByES[k] = macs
+		}
+		macs[fk] = struct{}{}
 		return
 	}
 	delete(macs, fk)
@@ -1623,7 +1632,7 @@ func (a *Applier) dropEVPNMac(fk evpnFdbKey, st evpnFdbState, gone bool) {
 			}
 		}
 	}
-	a.unindexMACByES(fk, st)
+	a.indexMACByES(fk, st, false)
 	a.removeIRBNeighContribLocked(fk, st)
 	a.releaseEVPNMacPeer(st)
 }
@@ -1904,7 +1913,7 @@ func (a *Applier) WriteOperatorDF(esi [bpf.ESILen]byte, write func() error) erro
 	return a.operatorWrite(esi, write, func(elected bool) {
 		// The operator's DF is not to be overridden by the earlier run's.
 		if a.endHoldLocked(esi) {
-			a.syncESPeers()
+			a.syncESPeersOf(esi)
 		}
 		e, err := a.fdbBd.GetEsi(esi)
 		if err != nil {
@@ -1959,7 +1968,7 @@ func (a *Applier) markESElected(esi [bpf.ESILen]byte) {
 // It returns the entry for electDF. Caller holds esMu.
 func (a *Applier) syncESAttachmentLocked(esi [bpf.ESILen]byte) *bpf.EsiEntry {
 	entry, _ := a.refreshESLocal(esi)
-	a.syncESPeers()
+	a.syncESPeersOf(esi)
 	a.handESReplayOwedLocked()
 	return entry
 }
