@@ -72,7 +72,7 @@ Built-in L3 decapsulation
 (`End.DT4`, `End.DT6`, `End.DT46`, `End.DX4`, `End.DX6`) reads the
 decapsulation VRF only from `plugin_endt_vrf_map`, which only a control-plane
 plugin allocating a local SID with `decap_vrf` populates; without that grant
-(including every SID created with `vinbero sid create`), the packet is
+(including a plugin SID created with `vinbero sid create`), the packet is
 dropped. Built-in `End`, `End.AN` and `End.T` advance the segment list when
 the SRH is valid, `Segments Left > 0` and the Hop Limit is above 1. At the end
 of the segment list with the `USD` flavor, an IPv4 or IPv6 payload requires
