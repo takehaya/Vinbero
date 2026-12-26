@@ -258,9 +258,11 @@ uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加�
 | `uN` / `uT` / `End.LBS` | `usid` | locator 自身の prefix (`block + node`、F3216 なら `/48`) | なし (`locator_ref.function` は拒否) | locator から導出 (`block_len` / `node_len`)、食い違う明示値は拒否 |
 | `uA` / `End.XLBS` | `usid` | `block + node + function` (F3216 なら `/64`) | あり (uSID claim を兼ねる) | locator から導出 (`block_len` / `node_len`)、食い違う明示値は拒否 |
 | `REPLACE` 系 (`END_LBS_REPLACE` / `END_XLBS_REPLACE` を含む) | `replace_csid`、または `node_len + function_len == 32` の `usid` | `block + node + function` | あり | `replace_csid` locator では `usid_block_len` と `csid_len` (16 または 32) を導出し、`usid` locator では `usid_block_len` を `block_len` から導出して 32 bit の `csid_len` だけを払い出す (`csid_len` 16 や食い違う明示値は拒否) |
-| その他の action (terminal の `End.DT4` などの classic action、endpoint plugin) | `classic`、`usid`、`replace_csid` | `/128` の service SID | あり | 対象外 (指定すると拒否) |
+| `/128` を受け付けるその他の action (terminal の `End.DT4` などの classic action、endpoint plugin) | `classic`、`usid`、`replace_csid` | `/128` の service SID | あり | 対象外 (指定すると拒否) |
 
-`locator_ref.function` を省略した自動割り当ては、呼び出しごとに別の C-SID を取るため冪等になりません。upsert したいときは `function` を固定します。SID を削除すると割り当てた function は locator の pool に戻り、`uN`、`uT`、`End.LBS` のように locator の prefix を trigger にする entry が残っている間は `force` なしでその `usid` locator を削除できません。
+`End.M.GTP4.E` と `End.M.GTP6.E` は `args_offset × 8` bit 以下の `trigger_prefix` の明示指定だけを受け付けます。`locator_ref` は `/128` を払い出しますが、この 2 つは許されるどの offset でも DA の検査で `/128` を拒否するため、作成は rollback します。
+
+`locator_ref.function` を省略した自動割り当ては、呼び出しごとに別の C-SID を取るため冪等になりません。`uA` / `End.XLBS` 系や REPLACE 系の同じ prefix を upsert するときは `function` を固定します (`uN`、`uT`、`End.LBS` は function を取りません)。`/128` の action で function を固定しても upsert にはなりません。entry 自身の claim を見分けるのは function prefix の経路だけなので、同じ作成を繰り返すと `ErrFunctionInUse` で失敗します。SID を削除すると、そのアドレスに entry が残っていないときに限り、割り当てた function を locator の pool に戻します。`usid` locator は、action を問わず、locator と同じ prefix を trigger にする SID が 1 つでも残っていれば `force` なしでは削除できません。`locator_ref` からの登録ではこの割り当ても uSID の claim を兼ねるため、サーバは二重に claim しません。
 
 登録時の検査は次のとおりです。
 

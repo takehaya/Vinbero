@@ -258,9 +258,11 @@ uN / uA / uT, the LBS family and the REPLACE family can be registered from a `lo
 | `uN` / `uT` / `End.LBS` | `usid` | The locator's own prefix (`block + node`, `/48` for F3216) | No (`locator_ref.function` is rejected) | Derived from the locator (`block_len` / `node_len`); conflicting explicit values are rejected |
 | `uA` / `End.XLBS` | `usid` | `block + node + function` (`/64` for F3216) | Yes (doubles as the uSID claim) | Derived from the locator (`block_len` / `node_len`); conflicting explicit values are rejected |
 | `REPLACE` family (including `END_LBS_REPLACE` / `END_XLBS_REPLACE`) | `replace_csid`, or `usid` with `node_len + function_len == 32` | `block + node + function` | Yes | With a `replace_csid` locator, `usid_block_len` and `csid_len` (16 or 32) come from the locator; with a `usid` locator, `usid_block_len` comes from `block_len` and only 32-bit `csid_len` is minted (`csid_len` 16 is rejected). Conflicting explicit values are rejected |
-| Other actions (classic actions such as terminal `End.DT4`, endpoint plugins) | `classic`, `usid` or `replace_csid` | `/128` service SID | Yes | Not applicable (rejected if set) |
+| Other actions that accept a `/128` (classic actions such as terminal `End.DT4`, endpoint plugins) | `classic`, `usid` or `replace_csid` | `/128` service SID | Yes | Not applicable (rejected if set) |
 
-Omitting `locator_ref.function` allocates a different C-SID on each call and is not idempotent; pin `function` when you want an upsert. Deleting a SID returns its allocated function to the locator pool, and a `usid` locator cannot be deleted without `force` while a `uN`, `uT` or `End.LBS` entry still uses the locator's prefix as its trigger.
+`End.M.GTP4.E` and `End.M.GTP6.E` accept only an explicit `trigger_prefix` of at most `args_offset × 8` bits: a `locator_ref` would allocate a `/128`, which their DA check rejects at every permitted offset, and the create rolls back.
+
+Omitting `locator_ref.function` allocates a different C-SID on each call and is not idempotent; pin `function` for an upsert of the same `uA` / `End.XLBS` or REPLACE prefix (`uN`, `uT` and `End.LBS` take no function). A pinned function on a `/128` action is not an upsert: repeating the create fails with `ErrFunctionInUse`, because only the function-prefix branch recognizes the entry's own claim. Deleting a SID returns its allocated function to the locator pool once no entry remains at that address, and a `usid` locator cannot be deleted without `force` while any installed SID has the locator's exact prefix as its trigger, whatever its action. For a `locator_ref` registration that allocation also serves as the uSID claim, so the server does not claim it a second time.
 
 Registration checks the following.
 
