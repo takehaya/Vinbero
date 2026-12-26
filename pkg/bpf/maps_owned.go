@@ -211,6 +211,30 @@ func (m *MapOperations) checkBdPeerReverseOwnerLocked(bdID, index uint16, remote
 	return nil
 }
 
+// DeleteBdPeerReverseIfOwned drops a former source of a peer rewritten in
+// place. Leave a reverse entry another peer has taken since the rewrite.
+func (m *MapOperations) DeleteBdPeerReverseIfOwned(bdID, index uint16, remoteSrc [IPv6AddrLen]byte, owner OwnerTag) error {
+	m.bdPeerLifecycle.Lock()
+	defer m.bdPeerLifecycle.Unlock()
+	key := BdPeerReverseKey{BdId: bdID, SrcAddr: remoteSrc}
+	var current BdPeerReverseVal
+	if err := m.objs.BdPeerReverseMap.Lookup(&key, &current); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil
+		}
+		return err
+	}
+	if current.Index != index {
+		return nil
+	}
+	tag, owned, err := m.GetBdPeerOwner(bdID, index)
+	if err != nil || !owned || tag != owner {
+		return err
+	}
+	_, err = deleteMapKeyExisted(m.objs.BdPeerReverseMap, &key)
+	return err
+}
+
 func (m *MapOperations) createBdPeerOwnedLocked(bdID, index uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool, owner OwnerTag) error {
 	defer m.encapWrote(headendDst(entry)...)
 	if entry == nil {

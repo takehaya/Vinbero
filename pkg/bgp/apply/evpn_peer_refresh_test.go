@@ -334,3 +334,116 @@ func TestEVPNPeerAFailedESIRefreshIsWrittenWithTheNewSource(t *testing.T) {
 		}
 	}
 }
+
+// Same RT2 NLRI and SID, initially no SID Structure (fallback /48).
+// A replacement now carries a /64 locator, with the same encap mode.
+func TestEVPNSameMACChangesRemoteSource(t *testing.T) {
+	a, dp := peerWriteApplier(t)
+	const sid = "fd00:2:2:d2:1::"
+	r := rt2("aa:bb:cc:00:00:01", sid)
+	r.RemoteSrc = "fd00:2:2::"
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: r})
+	moved := *r
+	moved.SIDStructure = bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 32}
+	moved.RemoteSrc = "fd00:2:2:d2::"
+	if isNextCSIDL2Route(r) != isNextCSIDL2Route(&moved) {
+		t.Fatal("test setup changed encapsulation mode")
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &moved})
+	st := a.evpn.peers[evpnPeerKey{100, sid}]
+	if st == nil || st.refs != 1 {
+		t.Fatalf("peer after RT2 replacement: %+v", st)
+	}
+	if rv, ok := dp.reverse[reverseKey{100, netip.MustParseAddr(moved.RemoteSrc).As16()}]; !ok || rv.index != st.index {
+		t.Errorf("new reverse entry = (%+v, %v), want index %d", rv, ok, st.index)
+	}
+	if _, ok := dp.reverse[reverseKey{100, netip.MustParseAddr(r.RemoteSrc).As16()}]; ok {
+		t.Error("old source still points at the peer")
+	}
+	// A different spelling of the same address must not write again.
+	moved.RemoteSrc = "fd00:2:2:00d2::"
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &moved})
+	if dp.rewrites != 1 {
+		t.Errorf("got %d rewrites, want one", dp.rewrites)
+	}
+}
+
+// The old source still belongs to the other SID of the same PE.
+func TestEVPNRemoteSourceMoveHandsOverSharedKey(t *testing.T) {
+	a, dp := peerWriteApplier(t)
+	other := rt2("aa:bb:cc:00:00:01", "fd00:2:2:1::")
+	moved := rt2("aa:bb:cc:00:00:02", "fd00:2:2:2::")
+	other.RemoteSrc, moved.RemoteSrc = "fd00:2:2::", "fd00:2:2::"
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: other})
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: moved})
+	replacement := *moved
+	replacement.RemoteSrc = "fd00:2:2:2::"
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &replacement})
+	for _, r := range []*bgp.EVPNRoute{other, &replacement} {
+		st := a.evpn.peers[evpnPeerKey{100, r.SRv6SID}]
+		if rv, ok := dp.reverse[reverseKey{100, netip.MustParseAddr(r.RemoteSrc).As16()}]; !ok || rv.index != st.index {
+			t.Errorf("reverse entry for %s = (%+v, %v), want index %d", r.RemoteSrc, rv, ok, st.index)
+		}
+	}
+}
+
+// A failed write through another SID can leave the reverse key on its
+// previous holder. That peer can move before the tracked pass runs.
+func TestEVPNRemoteSourceMoveAfterFailedHandover(t *testing.T) {
+	a, dp := peerWriteApplier(t)
+	first := rt2("aa:bb:cc:00:00:01", "fd00:2:2:1::")
+	other := rt2("aa:bb:cc:00:00:02", "fd00:2:2:2::")
+	first.RemoteSrc, other.RemoteSrc = "fd00:2:2::", "fd00:2:2::"
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: first})
+	dp.FailBdPeerWrites(1)
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: other})
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: other, IsWithdraw: true})
+	moved := *first
+	moved.RemoteSrc = "fd00:2:2:1::"
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &moved})
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := dp.reverse[reverseKey{100, netip.MustParseAddr(first.RemoteSrc).As16()}]; ok {
+		t.Fatal("failed handover left a reverse entry pointing at a peer that changed source")
+	}
+}
+
+func TestEVPNRemoteSourceFallsBackWhenWithdrawnFromRT2(t *testing.T) {
+	a, dp := peerWriteApplier(t)
+	r := rt2("aa:bb:cc:00:00:01", "fd00:2:2:d2::")
+	r.RemoteSrc = "fd00:2:2::"
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: r})
+	without := *r
+	without.RemoteSrc = ""
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &without})
+	st := a.evpn.peers[evpnPeerKey{100, r.SRv6SID}]
+	if rv, ok := dp.reverse[reverseKey{100, st.src}]; !ok || rv.index != st.index || len(dp.reverse) != 1 {
+		t.Errorf("reverse entries = %v, want only the fallback source on %d", dp.reverse, st.index)
+	}
+}
+
+// The peer can have moved even if the FDB write for that RT2 failed.
+// A replacement before the retry must compare with the peer's source.
+func TestEVPNRemoteSourceFallsBackAfterFailedFDBWrite(t *testing.T) {
+	a, dp := peerWriteApplier(t)
+	r := rt2("aa:bb:cc:00:00:01", "fd00:2:2:d2::")
+	r.RemoteSrc = ""
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: r})
+	moved := *r
+	moved.RemoteSrc = "fd00:2:2::"
+	dp.fdbErr = errors.New("injected FDB write failure")
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: &moved})
+	dp.fdbErr = nil
+	if _, ok := dp.reverse[reverseKey{100, netip.MustParseAddr(moved.RemoteSrc).As16()}]; !ok || len(a.evpn.routePending) == 0 {
+		t.Fatal("expected peer move with FDB write pending")
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: r})
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	st := a.evpn.peers[evpnPeerKey{100, r.SRv6SID}]
+	if st.rsrc != st.src {
+		t.Fatalf("peer still uses %s, want fallback %s", netip.AddrFrom16(st.rsrc), netip.AddrFrom16(st.src))
+	}
+}
