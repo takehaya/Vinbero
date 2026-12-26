@@ -812,6 +812,8 @@ End.M.GTP6.E が送る GTP-U/IPv6 の UDP checksum は 0 です。RFC 6935 と R
 
 ingress 側の H.M.GTP4.D と H.M.GTP4.D_TEID が変換するのは、分割されていない GTP-U/IPv4 パケットだけです。IPv4 の fragment (More Fragments が立つか、Fragment Offset が 0 でないもの) は、届いたまま kernel へ渡します。先頭の fragment は内側パケットの一部しか持たず、それより後の fragment は内側パケットの byte 列で始まります。その byte 列は UE が決めるので、任意の TEID を持つ UDP と GTP-U のヘッダに見せかけられます。gNB が GTP-U を分割しないよう、N3 の MTU は内側の MTU に 36 byte (IPv4、UDP、GTP-U のヘッダ)、PDU Session Container があれば 44 byte 以上 (container が任意のフィールドを持てばさらに多く) を足した値以上にしてください。IPv6 の fragment には Fragment header が付くので、H.M.GTP6.D もこれを解析しません。
 
+これらの GTP-U の変換には 4 つの制限があります。H.M.GTP4.D は inner の IPv4 source を outer の IPv6 source にコピーせず、headend entry の `src_addr` をそのまま outer の source に使います。outer の source から IPv4 source を読む End.M.GTP4.E (`gtp_v4_src_position`) は、ホストのアドレスではなく `src_addr` のその位置のバイトを受け取るので、静的な `gtp_v4_src_addr` を指定してください。PDU Session Container の後ろに 2 つ目の extension header が続くパケット (handover forwarding が PDCP PDU number を付ける場合) は、最初の extension header しか読まないため、`GTP_DROP` で捨てます。End.M.GTP4.E と End.M.GTP6.E は T-PDU の長さを frame から取るので、Ethernet の padding が outer の IPv4 total length か IPv6 payload length、UDP 長、GTP-U 長に入ります。End.M.GTP6.D が変換するのは 9 segment までの SRH です (TLV を運ぶときはその分だけ少なくなります)。それより長い SRH (10 segment いっぱいを含みます) は per-CPU の `scratch_map` に収まらず、GTP-U を残したまま kernel へ渡します。
+
 interop の検証構成は `examples/interop-clab/scenarios/mup-2site` を参照してください。MUP-C・MUP-GW・MUP-PE・gNB・DN を模し、controller が SID なしの T1ST/T2ST を、各 gateway/PE が SID 付きの ISD/DSD を広報して、解決だけで双方向の GTP-U ⇄ SRv6 が通ることを検証します。downlink の outer 送信元が per-VRF prefix で UPF anchor を embed していることと、gNB に届く downlink GTP-U の TEID と QFI が T1ST の値と一致することも、ここで assert します。
 
 ```mermaid
