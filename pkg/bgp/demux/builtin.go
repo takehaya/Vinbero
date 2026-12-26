@@ -108,6 +108,17 @@ func (v *builtinView) refresh() {
 	}
 }
 
+// release re-plans, group by group, what the claims on codepoints withheld
+// once they are released. Each group's actions are dispatched before the
+// next is evaluated.
+func (v *builtinView) release(codepoints map[uint16]struct{}) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	for _, key := range v.state.keys() {
+		v.dispatchLocked(v.state.releaseGroup(key, codepoints, v.claimed))
+	}
+}
+
 func (v *builtinView) handle(ev bgp.RouteEvent) {
 	v.handleWithClaim(ev, false)
 }

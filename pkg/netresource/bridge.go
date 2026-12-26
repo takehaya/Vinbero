@@ -100,7 +100,11 @@ func (m *ResourceManager) adoptBridgeDevice(link netlink.Link, name string, plan
 // another kind of device has now, drops only its own name: what went with it
 // is not known. Nor is it when the interfaces cannot be listed before the
 // delete: the bridge is deleted and drops only its own name.
+// It refuses while an IRB record names the bridge (refuseIRBUser).
 func (m *ResourceManager) DeleteBridge(name string) error {
+	if err := m.refuseIRBUser(name); err != nil {
+		return err
+	}
 	link, err := netlink.LinkByName(name)
 	var gone []memberPort
 	switch {
