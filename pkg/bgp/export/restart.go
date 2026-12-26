@@ -77,6 +77,9 @@ type RetainedSIDs struct {
 	resolver VRFResolver
 	bridges  BridgeResolver
 	logger   *zap.Logger
+	// On ordinary restart a stale entry and the saved allocation have
+	// different lifetimes. Only boot pruning knows which services are gone.
+	ordinaryRestart bool
 	// kept are reserved and wait for a VRF; adopted were handed to one in
 	// this run. orphans could not be reserved (their locator is gone, or
 	// another holds the function): nothing can take them back, and Sweep
@@ -128,15 +131,16 @@ func RetainRecordedReplaceSIDs(ops SidOps, locators *locator.Manager, records *S
 
 func retainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRecords, resolver VRFResolver, bridges BridgeResolver, logger *zap.Logger, recordedReplaceOnly bool) *RetainedSIDs {
 	r := &RetainedSIDs{
-		sidOps:   sidOps,
-		locators: locators,
-		records:  records,
-		resolver: resolver,
-		bridges:  bridges,
-		logger:   logger,
-		kept:     make(map[netip.Addr]retainedSID),
-		adopted:  make(map[netip.Addr]retainedSID),
-		orphans:  make(map[netip.Addr]retainedSID),
+		ordinaryRestart: recordedReplaceOnly,
+		sidOps:          sidOps,
+		locators:        locators,
+		records:         records,
+		resolver:        resolver,
+		bridges:         bridges,
+		logger:          logger,
+		kept:            make(map[netip.Addr]retainedSID),
+		adopted:         make(map[netip.Addr]retainedSID),
+		orphans:         make(map[netip.Addr]retainedSID),
 
 		pending:        make(map[netip.Addr]retainedSID),
 		pendingOrphans: make(map[netip.Addr]retainedSID),
@@ -160,7 +164,9 @@ func retainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 		}
 		r.retain(inv, key, entries[key.prefix.String()], dropped, len(prefixes) > len(key.prefixes()))
 	}
-	records.dropAll(dropped)
+	if !recordedReplaceOnly {
+		records.dropAll(dropped)
+	}
 	logger.Info("graceful restart: keeping the service SIDs of the earlier run",
 		zap.Int("sids", len(r.kept)), zap.Int("unreserved", len(r.orphans)))
 	return r
@@ -198,6 +204,12 @@ func (r *RetainedSIDs) retain(inv sidInventory, key serviceKey, entry *bpf.SidFu
 			rs.bdID = 0
 			r.kept[sid] = rs
 			return
+		}
+		if ops, ok := r.sidOps.(interface{ TrackRetainedServiceSID(bpf.ReplaceServiceSID) }); ok {
+			rec, _ := r.records.lookup(sid)
+			ops.TrackRetainedServiceSID(bpf.ReplaceServiceSID{
+				Prefix: key.prefix, Width: loc.NodeLen + loc.FunctionLen, VRF: rec.VRF, BdID: rs.bdID,
+			})
 		}
 	}
 	if isL2ServiceAction(rs.action) {
@@ -445,17 +457,21 @@ func (r *RetainedSIDs) SweepInactive(targets []ServiceSIDTarget, bindings *vrfbg
 	for _, t := range targets {
 		active[keyForTarget(t)] = t
 	}
+	reclaim := make(map[netip.Addr]string)
 	for sid, k := range r.kept {
 		key := keyForRecord(ServiceSIDRecord{VRF: k.vrf, BdID: k.bdID, Action: k.action})
 		t, ok := active[key]
-		if ok && t.LocatorName == k.locator && r.targetMatchesLocked(t, k, bindings) {
-			continue
+		if ok && r.targetMatchesLocked(t, k, bindings) {
+			if t.LocatorName == k.locator {
+				continue
+			}
+			reclaim[sid] = t.LocatorName
 		}
 		delete(r.kept, sid)
 		r.pending[sid] = k
 	}
 	if len(r.pending) > 0 {
-		r.sweepKeptLocked()
+		r.sweepKeptLocked(reclaim)
 	}
 }
 
@@ -566,7 +582,7 @@ func (r *RetainedSIDs) Sweep() int {
 	if len(r.pending) == 0 && len(r.pendingOrphans) == 0 {
 		return 0
 	}
-	return r.sweepKeptLocked() + r.sweepOrphansLocked()
+	return r.sweepKeptLocked(nil) + r.sweepOrphansLocked()
 }
 
 // Pending reports how many earlier-run SIDs the sweep could not remove yet.
@@ -599,10 +615,11 @@ func (r *RetainedSIDs) ClaimOrphan(sid netip.Addr) {
 	}
 }
 
-// ActiveSIDs returns the earlier-run SIDs still tracked (kept, adopted, or
-// pending removal), so boot-time record pruning leaves them for the sweep.
+// ActiveSIDs protects records awaiting the graceful restart sweep from
+// boot pruning. On ordinary restart the exporters alone name active SIDs,
+// even if a stale entry still awaits a retry.
 func (r *RetainedSIDs) ActiveSIDs() []netip.Addr {
-	if r == nil {
+	if r == nil || r.ordinaryRestart {
 		return nil
 	}
 	r.mu.Lock()
@@ -620,7 +637,7 @@ func (r *RetainedSIDs) ActiveSIDs() []netip.Addr {
 	return out
 }
 
-func (r *RetainedSIDs) sweepKeptLocked() int {
+func (r *RetainedSIDs) sweepKeptLocked(reclaim map[netip.Addr]string) int {
 	current := r.currentServiceSIDs()
 	idx := buildSweepShareIndex(r.inv, r.locators)
 	n := 0
@@ -633,15 +650,36 @@ func (r *RetainedSIDs) sweepKeptLocked() int {
 			continue
 		}
 		delete(r.pending, sid)
-		r.records.drop(sid)
+		if !r.ordinaryRestart {
+			r.records.drop(sid)
+		}
 		n++
-		// Another entry at the address (a shorter prefix) or in the same
-		// function range (e.g. a uSID uA sharing the function) still uses it.
-		if idx != nil && !idx.releaseCheckAndDrop(k.key, r.locators) {
-			r.locators.ReleaseSID(sid)
+		if idx != nil {
+			idx.releaseAfterSweep(k.key, r.locators, reclaim[sid])
 		}
 	}
 	return n
+}
+
+// Retention binds the longest locator. MarkInstalledSIDs also occupies the
+// function in the configured parent. Give that slot back to ReserveTargets
+// for the same service, even if a longer entry shadows a nonzero index.
+// Install checks the range again and can fall back to the saved /128.
+// A sibling at the address itself still needs the binding.
+func (idx *sweepShareIndex) releaseAfterSweep(key serviceKey, locators *locator.Manager, reclaim string) {
+	sid := key.prefix.Addr()
+	shared := idx.releaseCheckAndDrop(key, locators)
+	if reclaim != "" && idx.byAddr[sid] == 0 {
+		if loc, ok := locators.Get(reclaim); ok && loc.Behavior == locator.BehaviorReplaceCSID {
+			if fn, ok := canonicalFunction(&loc, sid); ok {
+				locators.ReleaseOccupied(reclaim, fn)
+				shared = false
+			}
+		}
+	}
+	if !shared {
+		locators.ReleaseSID(sid)
+	}
 }
 
 // sweepShareIndex indexes installed sid_function_map prefixes once per Sweep

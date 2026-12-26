@@ -241,6 +241,8 @@ type MapOperations struct {
 	// (ListSidFunctions). Both guarded by sidLifecycle.
 	sidKeys   *bart.Table[LpmKeyV6]
 	sidWrites uint64
+	// REPLACE services by their address with index zero, under sidLifecycle.
+	replaceServices map[[16]byte]ReplaceServiceSID
 	// sidPutFault, set only by tests, fails a sid_function_map write of an
 	// install or an in-place change (putSidEntry) before it is made.
 	sidPutFault func(*SidFunctionEntry) error
@@ -1678,7 +1680,7 @@ var ErrNoSIDIdentity = errors.New("a SID install must name what it is installed 
 // identity (sidhold.Anonymous), kept for tests. Production callers name
 // theirs.
 func (m *MapOperations) CreateSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag) error {
-	return m.createSidFunction(triggerPrefix, entry, aux, owner, sidhold.Anonymous)
+	return m.createSidFunction(triggerPrefix, entry, aux, owner, sidhold.Anonymous, nil)
 }
 
 // CreateSidFunctionAs adds a SID function entry and optional aux data.
@@ -1691,10 +1693,10 @@ func (m *MapOperations) CreateSidFunctionAs(triggerPrefix string, entry *SidFunc
 	if id == sidhold.Anonymous {
 		return ErrNoSIDIdentity
 	}
-	return m.createSidFunction(triggerPrefix, entry, aux, owner, id)
+	return m.createSidFunction(triggerPrefix, entry, aux, owner, id, nil)
 }
 
-func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag, id sidhold.Identity) error {
+func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag, id sidhold.Identity, service *ReplaceServiceSID) error {
 	if aux == nil && *entry == heldSidEntry {
 		return ErrHeldMarkerEntry
 	}
@@ -1722,6 +1724,9 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 			_ = m.auxAlloc.FreeOwner(uint32(entry.AuxIndex), AuxOwnerBuiltin)
 		}
 		return err
+	}
+	if service != nil {
+		m.trackReplaceServiceLocked(*service)
 	}
 	m.releaseSupersededBuiltinAux(key, plan.superseded, entry.AuxIndex)
 	return nil

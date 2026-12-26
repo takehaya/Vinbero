@@ -364,7 +364,7 @@ REPLACE の run の最後の C-SID として詰めた SID には、argument の�
 
 L3VPN の advertise 側は、RFC 9252 の SID Structure Sub-Sub-TLV を VPNv4 / VPNv6 経路に付けます。構造は SID を払い出した locator から取るので、F3216 の uSID locator の経路は 32/16/16/0 を運びます。auto-advertise (`pkg/bgp/export`) は binding の default locator から、operator-explicit の `BgpAdvertiseVpn` は SID を含む locator の検索から構造を得ます。構造を持たない経路は従来どおり Sub-Sub-TLV なしで出るため、wire 互換は保たれます。
 
-`replace_csid` locator では、auto-advertise は End.DT4、End.DT6、End.DT46、End.DT2U、End.DT2M を function の末尾までの prefix で登録します。locator の設定で `argument_len` を 0 にしても、SID Structure には残りの bit 数を argument 長として載せます。例えば 48/16/16 なら /80 で登録し、48/16/16/48 で広告します。下位 bit に 0 以外の container index が入っていても同じ entry に一致します。範囲内に運用者や plugin が登録した長い prefix があれば、最長一致でそちらを使います。新規割り当てではほかの所有者の SID を含む function を飛ばします。
+`replace_csid` locator では、auto-advertise は End.DT4、End.DT6、End.DT46、End.DT2U、End.DT2M を function の末尾までの prefix で登録します。locator の設定で `argument_len` を 0 にしても、SID Structure には残りの bit 数を argument 長として載せます。例えば 48/16/16 なら /80 で登録し、48/16/16/48 で広告します。下位 bit に 0 以外の container index が入っていても同じ entry に一致します。範囲内に運用者や plugin が登録した長い prefix があれば、最長一致でそちらを使います。新しい entry が container index のいずれかに一致すると、SID を圧縮する peer からその index で新しい entry に届くため、`vinberod` は登録時に service SID とその VRF または bridge domain を示す警告を 1 回出します。新規割り当てではほかの所有者の SID を含む function を飛ばします。
 
 End.DT2M の argument には RFC 9800 [§4.2.7](https://www.rfc-editor.org/rfc/rfc9800.html#section-4.2.7) が別の用途を定めています。Vinbero は split horizon に Local Bias を使います。argument 長を広告しても Arg.FE2 による filtering は行いません。
 
