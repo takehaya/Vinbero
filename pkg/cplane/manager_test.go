@@ -1667,6 +1667,67 @@ func TestARetryDoesNotUndoANewerDeclaration(t *testing.T) {
 	}
 }
 
+// A commit discards what is held for retry of its kind, whether or not it
+// applies: the plugin was told the newer declaration failed, and the retry
+// must not put back the older set it replaced.
+func TestAFailedCommitDropsTheOlderHeldDeclaration(t *testing.T) {
+	headend := newFakeHeadendOps()
+	ops, err := NewPluginOps(PluginOpsConfig{
+		Owner: ownerA, Headend: headend, Leases: NewLeases(),
+		Capabilities: testCaps(), Guard: testGuard(),
+	})
+	if err != nil {
+		t.Fatalf("new plugin ops: %v", err)
+	}
+	declare := func(prefixes ...string) error {
+		t.Helper()
+		gen, err := ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4))
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		chunk := &v1.PluginApplyChunk{}
+		for _, prefix := range prefixes {
+			chunk.HeadendEntries = append(chunk.HeadendEntries, &v1.PluginHeadendEntry{
+				TriggerPrefix: prefix, Segments: []string{"fd00:2::100"}, SrcAddr: "fd00:feed::1"})
+		}
+		raw, err := proto.Marshal(chunk)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		if err := ops.ApplyPut(gen, raw); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+		return ops.ApplyCommit(gen)
+	}
+	headend.mu.Lock()
+	headend.failOn = "10.2.1.0/24"
+	headend.mu.Unlock()
+	// Declared before the publication, which fails and holds it.
+	if err := declare("10.2.1.0/24", "10.2.2.0/24"); err != nil {
+		t.Fatalf("staged commit: %v", err)
+	}
+	if err := ops.Publish(); err == nil {
+		t.Fatal("the publication of a failing set succeeded")
+	}
+	// The plugin leaves 10.2.2.0/24 out; this commit fails as well.
+	if err := declare("10.2.1.0/24"); err == nil {
+		t.Fatal("the commit of a failing set succeeded")
+	}
+	headend.mu.Lock()
+	headend.failOn = ""
+	headend.mu.Unlock()
+	ops.RetryPending()
+	headend.mu.Lock()
+	_, stale := headend.v4["10.2.2.0/24"]
+	headend.mu.Unlock()
+	if stale {
+		t.Fatal("the retry applied the set held from before the newer commit, putting back 10.2.2.0/24")
+	}
+	if n := ops.PendingDeclarations(); n != 0 {
+		t.Fatalf("%d declarations pending after a newer commit replaced the held one", n)
+	}
+}
+
 // Removing a plugin does not hand its routes to the built-in appliers.
 // Nothing else implements the behavior it implemented, and to the built-in
 // a private codepoint is just a service SID -- installing it as one is the

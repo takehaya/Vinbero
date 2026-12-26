@@ -24,6 +24,10 @@ type recordingHost struct {
 	// fail is how many more commits of each kind the host refuses, as it
 	// does a set naming a VRF with no BGP binding yet.
 	fail map[cplane.Kind]int
+	// waiting is how many more commits of each kind the host accepts with
+	// part of them waiting (StatusWaiting), as it does a route whose VRF
+	// has no binding yet.
+	waiting map[cplane.Kind]int
 }
 
 type declaration struct {
@@ -47,6 +51,10 @@ func (h *recordingHost) Commit(id uint64) cplane.Status {
 		h.fail[kind]--
 		h.decls[id-1].refused = true
 		return cplane.StatusInvalid
+	}
+	if h.waiting[kind] > 0 {
+		h.waiting[kind]--
+		return cplane.StatusWaiting
 	}
 	return cplane.StatusOK
 }
@@ -218,6 +226,16 @@ func TestNewClearingRefusedIsNotAnError(t *testing.T) {
 	}
 }
 
+// A clear the host accepted with a withdrawal it retries on its own
+// (StatusWaiting) stands, so it does not fail the configuration.
+func TestNewClearingAcceptedWithAWithdrawalOwedIsNotAnError(t *testing.T) {
+	host := &recordingHost{features: allFeatures, waiting: map[cplane.Kind]int{cplane.Advertise: 1}}
+	c, err := opaquecontroller.New([]byte(`{"locator":"main","endpoint_slot":40}`), senderGrants, &cplane.Client{Host: host}, nil)
+	if err != nil || c == nil {
+		t.Fatalf("New = (%v, %v), want a controller", c, err)
+	}
+}
+
 // refusingHost refuses to open every declaration.
 type refusingHost struct {
 	recordingHost
@@ -327,6 +345,20 @@ func TestAdvertiseFollowsLocalSID(t *testing.T) {
 	}
 	if len(logs.lines) != 0 {
 		t.Errorf("unexpected logs: %v", logs.lines)
+	}
+}
+
+// An advertisement set the host accepted with routes waiting stands: the
+// host advertises them once they can go out, so the plugin does not declare
+// it again on every tick.
+func TestAnAcceptedAdvertisementWithRoutesWaitingIsNotRepeated(t *testing.T) {
+	host := &recordingHost{features: allFeatures, waiting: map[cplane.Kind]int{cplane.Advertise: 1}}
+	c, _ := newController(t, senderConfig, senderGrants, host)
+	c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00:1:1:40::")})
+	c.Tick(1)
+	c.Tick(2)
+	if got := host.declared(t, cplane.Advertise); len(got) != 1 {
+		t.Fatalf("declared the accepted set %d times, want once", len(got))
 	}
 }
 

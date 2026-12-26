@@ -35,7 +35,6 @@ package cplane
 import (
 	"context"
 	"fmt"
-	"maps"
 	"math/rand"
 	"net/netip"
 	"os"
@@ -180,24 +179,20 @@ type modelState struct {
 	// failedFromFwd is the forwarding before the failed composition, and
 	// vagueFwd the triggers the forwarding may hold while fwdVague.
 	failedFromFwd, vagueFwd []string
-	// heldSID is a LOCAL_SID set that failed and is held for retry, and
-	// sidParked the routes its failed commit withdrew (devStop): off until
-	// a re-derivation or a new declaration.
-	heldSID     *mDecl
-	heldSIDAddr map[string]netip.Addr
-	sidParked   map[mRoute]bool
-	// parked is the routes a stopped binding edit withdrew and did not
-	// advertise again (devEditStopped), off until the edit runs again.
-	parked map[mRoute]bool
 	// seen is the bindings the routes still follow while an edit waits
 	// for the replay's publication (devReplayWait); nil follows bound.
 	seen     map[string]string
 	fwd      []string
 	held     *mDecl
 	heldAddr map[string]netip.Addr
-	// heldAdv is an ADVERTISE declaration held for retry (devWhole).
-	heldAdv     *mDecl
-	heldAdvAddr map[string]netip.Addr
+	// frozen, when not nil, is the wire an ADVERTISE declaration that a
+	// refused composition superseded may still hold (devRefusedSupersedes,
+	// devRefusedRebuild): a re-derivation only withdraws, and advertises
+	// nothing, until the refused composition is gone and a retry or a
+	// binding edit re-derives the declaration again. freezePending asks
+	// for it to be taken from what the step left on the wire.
+	frozen        map[string]string
+	freezePending bool
 	// The daemon's side.
 	bound      map[string]string // VRF -> RD; absent is unbound
 	scope      map[string]bool
@@ -206,8 +201,11 @@ type modelState struct {
 	draining   map[netip.Addr]bool
 	locators   map[string]bool
 	bLease     map[string]bool // keys ownerB holds
-	operator   map[string]bool // keys a producer without a lease holds
-	bHeadend   bool
+	// leaseWait: ownerB let go of a key a route of the plugin waits for,
+	// which goes out at the next retry (devLeaseWake).
+	leaseWait bool
+	operator  map[string]bool // keys a producer without a lease holds
+	bHeadend  bool
 	// Injected failures, which stop at heal.
 	failAdv, failWd map[string]bool // by prefix
 	failFwd         bool
@@ -248,9 +246,10 @@ func (s *modelState) clone() *modelState {
 	c.sids = cloneMap(s.sids)
 	c.sidLocator = cloneMap(s.sidLocator)
 	c.draining = cloneMap(s.draining)
-	c.parked = cloneMap(s.parked)
-	c.sidParked = cloneMap(s.sidParked)
 	c.vagueKeys = cloneMap(s.vagueKeys)
+	if s.frozen != nil {
+		c.frozen = cloneMap(s.frozen)
+	}
 	return &c
 }
 
@@ -299,13 +298,6 @@ func (s *modelState) apply(d mDecl, addr map[string]netip.Addr) { s.applyStaged(
 func (s *modelState) applyStaged(d mDecl, addr map[string]netip.Addr, staged bool) {
 	switch d.kind {
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
-		s.heldSID = nil
-		if s.today.has(devStop) && s.sidCommitStops(d.sids, addr) {
-			if s.strict {
-				s.heldSID, s.heldSIDAddr = &d, cloneMap(addr)
-			}
-			return
-		}
 		s.applySIDs(d.sids, addr)
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
 		if s.refuses(d) || (s.today.has(devWhole) && s.waits(d, addr)) {
@@ -316,15 +308,17 @@ func (s *modelState) applyStaged(d mDecl, addr map[string]netip.Addr, staged boo
 			if s.strict {
 				s.held, s.heldAddr, s.heldNewer = &d, cloneMap(addr), true
 			}
-			if s.today.has(devRefusedSupersedes) {
-				// The refused commit is newer than the ADVERTISE
-				// declaration held for retry, which turns stale.
-				s.heldAdv = nil
+			if s.today.has(devRefusedSupersedes) && s.strict {
+				// The refused commit is newer than the standing
+				// ADVERTISE declaration, whose re-derivations only
+				// withdraw from now on.
+				if s.hasStanding && !s.fromComp && s.frozen == nil {
+					s.freezePending = true
+				}
 			}
 			return
 		}
-		// An ADVERTISE declaration held for retry is older, and stale.
-		s.held, s.heldAdv = nil, nil
+		s.held = nil
 		s.compFailed = s.today.has(devCompHeld) && s.strict && s.compApplyFails(d, addr)
 		if s.compFailed {
 			s.failedFromFwd = slices.Clone(s.fwd)
@@ -333,22 +327,12 @@ func (s *modelState) applyStaged(d mDecl, addr map[string]netip.Addr, staged boo
 		s.fwd = slices.Clone(d.fwd)
 		s.compValid = true
 	default:
-		if s.strict || !s.today.has(devOldPending) {
-			// Every commit replaces what was held of its kind.
-			s.heldAdv = nil
-		}
+		// An ADVERTISE declaration is refused whole only for the plugin's
+		// own error; every route of an accepted one stands or waits on its
+		// own.
 		if s.refuses(d) {
 			return
 		}
-		if s.today.has(devWhole) && s.waits(d, addr) {
-			s.holdAdvertise(d, addr, staged)
-			return
-		}
-		if s.today.has(devStop) && s.stops(d, addr) {
-			s.holdAdvertise(d, addr, staged)
-			return
-		}
-		s.heldAdv = nil
 		s.heldNewer = false
 		s.accept(d, addr)
 	}
@@ -393,63 +377,6 @@ func (s *modelState) dropFailedHold(prevWire map[string]string) {
 		s.vagueKeys[key+"|"+sid] = true
 	}
 	s.vagueFwd = append(slices.Clone(s.failedFromFwd), s.fwd...)
-}
-
-// holdAdvertise keeps a failed ADVERTISE declaration for retry, as today's
-// code does with an input policy and at publication (devNoRetry), and as the
-// promise does for every failed route.
-func (s *modelState) holdAdvertise(d mDecl, addr map[string]netip.Addr, staged bool) {
-	if s.strict || staged || !s.today.has(devNoRetry) {
-		s.heldAdv, s.heldAdvAddr = &d, cloneMap(addr)
-	}
-}
-
-// stops applies d the way AdvertiseSet.Apply does (devStop): the keys it
-// drops are withdrawn in key order, then all of its keys advertised in key
-// order, and the first failure stops it. What it left on the wire becomes the
-// declaration. It reports whether it failed.
-func (s *modelState) stops(d mDecl, addr map[string]netip.Addr) bool {
-	next := s.clone()
-	next.accept(d, addr)
-	// It tries the keys a producer without a lease holds too.
-	next.operator = map[string]bool{}
-	want := next.expected()
-	wire := cloneMap(s.wire)
-	failed := false
-	for _, key := range sortedKeys(s.wire) {
-		if _, keep := want[key]; keep {
-			continue
-		}
-		if s.failWd[keyPrefix(key)] {
-			failed = true
-			break
-		}
-		delete(wire, key)
-	}
-	if !failed {
-		for _, key := range sortedKeys(want) {
-			if s.failAdv[keyPrefix(key)] || s.operator[key] {
-				failed = true
-				break
-			}
-			wire[key] = want[key]
-		}
-	}
-	if !failed {
-		return false
-	}
-	if !maps.Equal(wire, s.wire) {
-		var standing []mWant
-		for _, w := range append(slices.Clone(next.standing), s.standing...) {
-			key := wireKey(s.bound[w.vrf], w.prefix)
-			if sid, ok := wire[key]; ok && sid == w.sid.String() {
-				standing = append(standing, w)
-				delete(wire, key)
-			}
-		}
-		s.standing, s.hasStanding, s.fromComp = standing, true, false
-	}
-	return true
 }
 
 // sortedKeys orders wire keys as AdvertiseSet does (family, RD, prefix).
@@ -499,7 +426,8 @@ func (s *modelState) refusesForwarding(d mDecl) bool {
 
 func (s *modelState) accept(d mDecl, addr map[string]netip.Addr) {
 	s.fromComp = d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
-	s.compUnowned, s.compForgotten, s.sidParked = false, false, nil
+	s.compUnowned, s.compForgotten = false, false
+	s.frozen, s.freezePending = nil, false
 	if !s.compFailed {
 		s.vague, s.vagueKeys = false, nil
 		s.fwdVague = s.fwdVague && !s.fromComp
@@ -532,17 +460,65 @@ func (s *modelState) editBinding(vrf, rd string) {
 	}
 	if s.seen == nil {
 		s.rebuildForgotten()
-		s.sidParked = nil
+		s.thaw()
+	}
+	if s.seen == nil && s.today.has(devRefusedRebuild) && s.held != nil && s.heldNewer && s.acceptsHeld() {
+		// The edit rebuilds from the held composition, which the edit
+		// lets through now.
+		s.applyHeld()
 	}
 	if s.seen == nil && ((s.today.has(devRefusedRebuild) && s.held != nil && s.heldNewer) ||
 		(s.today.has(devRebuildUnowned) && s.fromComp && s.compUnowned)) {
 		// The edit rebuilds the composition -- the refused one held for
 		// retry, or one naming a SID the plugin no longer owns -- which
-		// fails after the routes were withdrawn.
-		s.standing, s.compValid = nil, false
+		// fails after the routes were withdrawn. An earlier ADVERTISE
+		// declaration stays, its routes off until it is re-derived once
+		// the refused composition is gone.
+		if s.fromComp || !s.hasStanding {
+			s.standing, s.compValid = nil, false
+		} else {
+			s.frozen, s.freezePending, s.compValid = map[string]string{}, false, false
+		}
 	}
 	if s.seen == nil {
 		s.resolve()
+	}
+}
+
+// acceptsHeld reports whether the held composition would be accepted now.
+func (s *modelState) acceptsHeld() bool {
+	return !s.refuses(*s.held) && !(s.today.has(devWhole) && s.waits(*s.held, s.heldAddr))
+}
+
+// applyHeld applies the held composition.
+func (s *modelState) applyHeld() {
+	d, addr := *s.held, s.heldAddr
+	s.held = nil
+	s.accept(d, addr)
+	s.fwd = slices.Clone(d.fwd)
+	s.compValid = true
+}
+
+// thaw ends a freeze once no refused composition is held: the retry of the
+// edit, or the edit, re-derives the declaration again.
+func (s *modelState) thaw() {
+	if s.held == nil {
+		s.frozen, s.freezePending = nil, false
+	}
+}
+
+// observed takes what the model reads of the step's outcome: the wire a
+// freeze keeps, from the routes the model wanted that are still there.
+func (s *modelState) observed(st modelStep) {
+	if !s.freezePending {
+		return
+	}
+	s.freezePending = false
+	s.frozen = map[string]string{}
+	for key, sid := range s.wire {
+		if st.wire[key] == sid {
+			s.frozen[key] = sid
+		}
 	}
 }
 
@@ -561,80 +537,25 @@ func (s *modelState) rebuildForgotten() {
 	}
 }
 
-// editStopped is a binding edit that a composition committed during a replay
-// stops after its first advertisement (devEditStopped): the routes it moved
-// and had not advertised yet stay off until the edit runs again.
-func (s *modelState) editStopped(vrf, rd string, d mDecl, addr map[string]netip.Addr) {
-	stops := s.today.has(devEditStopped) && s.published && !s.dead && !s.editWaits() && s.strict && !s.ready
-	before := s.wire
+// editThenCommit is a binding edit during which the plugin commits d.
+func (s *modelState) editThenCommit(vrf, rd string, d mDecl, addr map[string]netip.Addr) {
 	s.editBinding(vrf, rd)
-	if stops {
-		after := s.expected()
-		if keys := sortedKeys(after); len(keys) > 0 {
-			for _, w := range s.standing {
-				key := wireKey(s.bound[w.vrf], w.prefix)
-				if sid, ok := after[key]; ok && key != keys[0] && before[key] != sid {
-					if s.parked == nil {
-						s.parked = map[mRoute]bool{}
-					}
-					s.parked[mRoute{w.prefix, w.vrf, ""}] = true
-				}
-			}
-		}
-	}
 	s.commit(d, addr)
 }
 
 func (s *modelState) clear() {
-	s.standing, s.hasStanding, s.fromComp, s.fwd, s.held, s.heldAdv, s.heldSID, s.sidParked = nil, true, false, nil, nil, nil, nil, nil
-	s.compValid, s.compCommitted, s.seen, s.parked = false, false, nil, nil
+	s.standing, s.hasStanding, s.fromComp, s.fwd, s.held = nil, true, false, nil, nil
+	s.compValid, s.compCommitted, s.seen = false, false, nil
 	s.compForgotten = false
+	s.frozen, s.freezePending = nil, false
 	s.heldNewer, s.compUnowned, s.compFailed, s.vague, s.fwdVague, s.vagueKeys = false, false, false, false, false, nil
 }
 
 // dropHeld is what a replay, a trap or a lost input does to what waits:
 // nothing staged or held for retry survives it.
 func (s *modelState) dropHeld() {
-	s.staged, s.stagedAddr, s.held, s.heldAdv, s.heldSID = nil, nil, nil, nil, nil
+	s.staged, s.stagedAddr, s.held = nil, nil, nil
 	s.compCommitted = false
-}
-
-// sidCommitStops reports whether a LOCAL_SID commit fails today (devStop):
-// it withdraws the routes naming a SID that changes by applying the rest
-// again (AdvertiseSet.Apply), and a refusal of one of those fails the
-// commit, which leaves the SIDs as they were. The routes it withdrew stay
-// off (sidParked).
-func (s *modelState) sidCommitStops(want []LocalSID, addr map[string]netip.Addr) bool {
-	kept := map[netip.Addr]bool{}
-	for _, d := range want {
-		if old, ok := s.sids[d.Name]; ok && old == addr[d.Name] {
-			kept[old] = true
-		}
-	}
-	changes, fails := false, false
-	for _, w := range s.standing {
-		key := wireKey(s.bound[w.vrf], w.prefix)
-		if s.wire[key] != w.sid.String() {
-			continue
-		}
-		if !kept[w.sid] && !s.draining[w.sid] {
-			changes = true
-		} else if s.failAdv[w.prefix] || s.operator[key] {
-			fails = true
-		}
-	}
-	if !changes || !fails {
-		return false
-	}
-	for _, w := range s.standing {
-		if !kept[w.sid] && !s.draining[w.sid] {
-			if s.sidParked == nil {
-				s.sidParked = map[mRoute]bool{}
-			}
-			s.sidParked[mRoute{w.prefix, w.vrf, ""}] = true
-		}
-	}
-	return true
 }
 
 // applySIDs applies a LOCAL_SID set. A name moved to another locator drains
@@ -703,8 +624,7 @@ func (s *modelState) expected() map[string]string {
 		if s.today.has(devLocator) {
 			locOK = w.locOK
 		}
-		parked := s.parked[mRoute{w.prefix, w.vrf, ""}] || s.sidParked[mRoute{w.prefix, w.vrf, ""}]
-		if !s.scope[w.vrf] || !ok || !s.owns(w.sid) || !locOK || parked {
+		if !s.scope[w.vrf] || !ok || !s.owns(w.sid) || !locOK {
 			continue
 		}
 		key := wireKey(rd, w.prefix)
@@ -725,6 +645,13 @@ func (s *modelState) expected() map[string]string {
 		}
 		out[key] = pick.sid
 	}
+	if s.frozen != nil && !s.fromComp {
+		for key, sid := range out {
+			if s.frozen[key] != sid {
+				delete(out, key)
+			}
+		}
+	}
 	return out
 }
 
@@ -736,7 +663,6 @@ func (s *modelState) publish(now sidAddrs) {
 		return
 	}
 	s.published, s.ready = true, true
-	s.parked = nil
 	edited := s.seen != nil
 	if edited {
 		// The publication applies the edit that waited for it.
@@ -754,6 +680,12 @@ func (s *modelState) publish(now sidAddrs) {
 		if d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
 			addrs[i] = now
 		}
+		if s.today.has(devRefusedSupersedes) && s.strict && d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE &&
+			slices.ContainsFunc(staged[i+1:], func(c mDecl) bool { return c.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION }) {
+			// A composition committed after it, refused or not, makes it
+			// stale.
+			continue
+		}
 		s.applyStaged(d, addrs[i], true)
 	}
 }
@@ -767,28 +699,19 @@ func (s *modelState) retry() {
 	if s.cleanupOwed && !s.anyFailWd() {
 		s.cleanupOwed = false
 	}
+	s.leaseWait = false
+	if !s.fromComp && slices.ContainsFunc(s.standing, func(w mWant) bool { return !w.locOK }) {
+		// A route whose locator was not registered when it resolved left
+		// the re-derivation owed, and the retry resolves every route.
+		s.resolve()
+	}
 	if s.compFailed && s.live() && !s.compApplyFails(mDecl{routes: s.standingRoutes(), fwd: s.fwd}, nil) {
 		// The retry applies the composition whole.
 		s.compFailed, s.vague, s.fwdVague, s.vagueKeys = false, false, false, nil
 	}
-	if s.parked != nil && !s.editWaits() {
-		// The stopped edit is retried once it would not wait.
-		s.parked = nil
-	}
-	if s.heldSID != nil && s.live() {
-		d, addr := *s.heldSID, s.heldSIDAddr
-		s.applyStaged(d, addr, true)
-	}
-	if s.heldAdv != nil && s.live() {
-		d, addr := *s.heldAdv, s.heldAdvAddr
-		s.heldAdv = nil
-		s.applyStaged(d, addr, true)
-	}
-	if s.held != nil && s.live() && !s.refuses(*s.held) && !(s.today.has(devWhole) && s.waits(*s.held, s.heldAddr)) {
-		d, addr := *s.held, s.heldAddr
-		s.held = nil
-		s.accept(d, addr)
-		s.fwd = slices.Clone(d.fwd)
+	s.thaw()
+	if s.held != nil && s.live() && s.acceptsHeld() {
+		s.applyHeld()
 	}
 }
 
@@ -1290,7 +1213,7 @@ var modelEvents = []modelEvent{
 		}},
 	{name: "composition during an RD edit", id: "E18", strict: true,
 		real:  func(w *modelWorld) { w.commitDuringEdit(declC2, mVRFA, mRDA2) },
-		model: func(s *modelState, o modelObs) { s.editStopped(mVRFA, mRDA2, declC2, o.addr) }},
+		model: func(s *modelState, o modelObs) { s.editThenCommit(mVRFA, mRDA2, declC2, o.addr) }},
 	{name: "locator second removed", id: "E19",
 		real:  func(w *modelWorld) { w.setLocator("second", false) },
 		model: func(s *modelState, _ modelObs) { s.locators["second"] = false }},
@@ -1312,8 +1235,13 @@ var modelEvents = []modelEvent{
 			return ""
 		}},
 	{name: "owner B lets the key go", id: "lease",
-		real:  func(w *modelWorld) { _, _ = w.p.advertise.Apply(context.Background(), ownerB, nil, unlimited) },
-		model: func(s *modelState, _ modelObs) { delete(s.bLease, bKey) }},
+		real: func(w *modelWorld) { _, _ = w.p.advertise.Apply(context.Background(), ownerB, nil, unlimited) },
+		model: func(s *modelState, _ modelObs) {
+			if s.bLease[bKey] && !s.fromComp && s.today.has(devLeaseWake) {
+				s.leaseWait = true
+			}
+			delete(s.bLease, bKey)
+		}},
 	{name: "a producer without a lease holds a key", id: "C-183",
 		real: func(w *modelWorld) {
 			w.wire.mu.Lock()
@@ -1572,6 +1500,7 @@ func (tr modelTrace) check(events []int, today deviationSet) []modelProblem {
 			s.dropFailedHold(step.prevWire)
 		}
 		ev.model(s, step.obs)
+		s.observed(step)
 		if ev.check != nil {
 			if what := ev.check(step); what != "" {
 				out = append(out, modelProblem{check: "real", step: i, what: what})
@@ -1668,9 +1597,8 @@ func wireDiff(got, want map[string]string) string {
 type modelLeft struct {
 	keys map[string]bool
 	fwd  bool
-	// stopped: a call failed, which stops an apply or a re-derivation
-	// before the keys after it (devStop); it lasts until a step whose
-	// calls all succeed.
+	// stopped: a call failed; it lasts until a step whose calls all
+	// succeed.
 	stopped *bool
 }
 
@@ -1702,13 +1630,13 @@ func checkStep(st modelStep, before, s *modelState, l modelLeft, step int) []mod
 			continue
 		}
 		left := (prevWire[key] == sid && (s.failWd[keyPrefix(key)] || s.failAdv[keyPrefix(key)] || s.failFwd || l.keys[key] || l.fwd)) ||
-			s.vagueKeys[key+"|"+sid] || (prevWire[key] == sid && *l.stopped && s.today.has(devStop))
+			s.vagueKeys[key+"|"+sid]
 		if !left {
 			add("wire", "%s %s is on the wire, model %q", key, sid, s.wire[key])
 		}
 	}
 	quiet := len(s.failAdv) == 0 && len(s.failWd) == 0 && !s.failFwd && len(l.keys) == 0 && !l.fwd && !*l.stopped && !s.vague &&
-		!s.compFailed && s.heldAdv == nil && s.heldSID == nil
+		!s.compFailed && !s.leaseWait
 	if quiet {
 		// Nothing failed, is left from a failure or waits for a retry:
 		// what the model wants is on the wire now.
@@ -1968,6 +1896,42 @@ func parseSequence(t *testing.T, events string) []int {
 	return out
 }
 
+// TestAdvertiseModelOne runs the sequence VINBERO_ADVERTISE_MODEL_SEQ names
+// (event names joined by " -> ", "strict: " in front for the world with an
+// input policy) and logs every step: the calls, the wire, and the model's
+// wire under the deviations VINBERO_ADVERTISE_MODEL_DEV (a bit mask, 0 by
+// default).
+func TestAdvertiseModelOne(t *testing.T) {
+	seq := os.Getenv("VINBERO_ADVERTISE_MODEL_SEQ")
+	if seq == "" {
+		t.Skip("VINBERO_ADVERTISE_MODEL_SEQ names no sequence")
+	}
+	strict := false
+	if len(seq) > 8 && seq[:8] == "strict: " {
+		strict, seq = true, seq[8:]
+	} else if len(seq) > 7 && seq[:7] == "plain: " {
+		seq = seq[7:]
+	}
+	dev, _ := strconv.Atoi(os.Getenv("VINBERO_ADVERTISE_MODEL_DEV"))
+	events := parseSequence(t, seq)
+	tr := traceReal(t, strict, events)
+	s := newModelState(strict, deviationSet(dev), tr.addr)
+	s.settle()
+	for i, e := range events {
+		st := tr.steps[i]
+		modelEvents[e].model(s, st.obs)
+		s.observed(st)
+		s.settle()
+		t.Logf("step %d %s\n  calls %+v\n  real  %v fwd %v\n  model %v fwd %v standing %+v fromComp %v held %v frozen %v", i, modelEvents[e].name, st.calls, st.wire, st.fwd, s.wire, s.fwd, s.standing, s.fromComp, s.held != nil, s.frozen)
+	}
+	t.Logf("settled real %v fwd %v", tr.settled.wire, tr.settled.fwd)
+	if dev != 0 {
+		t.Logf("problems under %b: %+v", dev, tr.check(events, deviationSet(dev)))
+	}
+	run := runModel(t, strict, events, true)
+	t.Logf("problems %+v explained by %b", run.problems, run.explainedBy)
+}
+
 // --- known deviations ------------------------------------------------------
 
 // deviation is a rule today's code follows instead of the promise. The model
@@ -1993,18 +1957,15 @@ func (d deviationSet) has(bit deviationSet) bool { return d >= 0 && d&bit != 0 }
 const (
 	devFlap deviationSet = 1 << iota
 	devWhole
-	devStop
-	devNoRetry
 	devCheckLate
 	devLocator
 	devReplayWait
-	devEditStopped
-	devOldPending
 	devRefusedRebuild
 	devRebuildUnowned
 	devCompHeld
 	devRebuildNothing
 	devRefusedSupersedes
+	devLeaseWake
 )
 
 // knownDeviations is indexed by bit position. A pull request that removes a
@@ -2012,17 +1973,9 @@ const (
 var knownDeviations = []deviation{
 	{id: "C-175", name: "flap", doc: "ja:1015-1016", what: "applying a composition withdraws every route of the owner and advertises the ones it keeps again",
 		strict: true, repro: "advertise A1 -> compose C1"},
-	{id: "new", name: "whole", what: "a declaration with one route that cannot be resolved now (VRF without a binding, SID not the plugin's, " +
-		"locator not registered, key another owner leases) is refused whole and the previous one stays; " +
-		"with an input policy, or at publication, it is held for retry",
-		repro: "unbind vpn-b -> advertise A1"},
-	{id: "C-183", name: "stop", doc: "ja:978-979", what: "an ADVERTISE declaration, and the re-advertisement of the kept routes when a LOCAL_SID commit " +
-		"withdraws the routes of a SID that changes, stop at the first key the session refuses or whose withdrawal fails; " +
-		"the keys after it are not advertised, and what it left on the wire becomes the declaration. A LOCAL_SID commit " +
-		"stopped so fails, and keeps its SIDs",
-		repro: "a producer without a lease holds a key -> advertise A2"},
-	{id: "new", name: "no retry", what: "a failed ADVERTISE commit of a plugin without an input policy is not retried",
-		repro: "advertise of 10.1 fails -> advertise A1"},
+	{id: "new", name: "whole", what: "a composition with one route that cannot be resolved now (VRF without a binding, SID not the plugin's, " +
+		"locator not registered) is refused whole and the previous one stays; with an input policy it is held for retry",
+		strict: true, repro: "unbind vpn-b -> compose C2"},
 	{id: "C-167", name: "check late", what: "a composition refused for a headend another owner holds has withdrawn every route of the owner first, " +
 		"and they stay off while it is refused",
 		strict: true, repro: "compose C1 -> owner B takes a headend -> compose a taken headend"},
@@ -2032,17 +1985,10 @@ var knownDeviations = []deviation{
 	{id: "new", name: "replay wait", doc: "ja:1022-1024", what: "during a replay a binding edit to a plugin that committed or applied a composition waits for the " +
 		"publication, also for its ADVERTISE routes, and the routes keep the old RD or the unbound VRF meanwhile",
 		strict: true, repro: "compose C1 -> replay begins -> vpn-a new RD"},
-	{id: "new", name: "edit stopped", doc: "ja:1007-1008", what: "a composition committed during a replay stops a binding edit after its first advertisement; " +
-		"the routes the edit had withdrawn from the old RD stay off the wire until the publication, the empty wire " +
-		"the replay's wait (ja:1022-1024) is there to avoid",
-		strict: true, repro: "advertise A1 -> replay begins -> composition during an RD edit"},
-	{id: "C-201", name: "old pending", what: "a commit of a plugin without an input policy that fails leaves an older declaration held for retry, " +
-		"which the retry then applies over it",
-		repro: "re-register -> advertise A1 -> advertise of 10.1 fails -> publish -> " +
-			"a producer without a lease holds a key -> advertise A2 -> failures stop -> " +
-			"the producer without a lease lets go -> retry"},
 	{id: "C-169", name: "refused rebuild", doc: "ja:1005-1006", what: "while a refused composition is held for retry, a binding edit rebuilds from it: " +
-		"the plugin's routes, also those of an earlier ADVERTISE declaration, are withdrawn, and the rebuild fails",
+		"the plugin's routes, also those of an earlier ADVERTISE declaration, are withdrawn, and the rebuild fails. The " +
+		"ADVERTISE declaration's routes come back at the retry or edit after the refused composition is gone (a replay " +
+		"began); once the edit lets the held composition through, the rebuild applies it",
 		strict: true, repro: "compose C1 -> compose out of scope -> vpn-a new RD"},
 	{id: "new", name: "rebuild unowned", doc: "ja:1015-1016", what: "a binding edit or a drain deadline rebuilds a composition as a whole, which fails while one of " +
 		"its routes names a SID the plugin released or that drained: every route of the composition goes, not only that one",
@@ -2055,9 +2001,13 @@ var knownDeviations = []deviation{
 		"and withdraws the composition's routes; its forwarding stays (docs/design/ja/cplane-plugin.md, 適用し直す " +
 		"composition がないとき)",
 		strict: true, repro: "compose C2 -> replay begins -> publish -> vpn-a new RD"},
-	{id: "new", name: "refused supersedes", what: "a composition commit that is refused makes an older ADVERTISE declaration held for retry stale, " +
-		"and the retry drops it",
+	{id: "new", name: "refused supersedes", what: "a composition commit that is refused makes an older ADVERTISE declaration held for retry, or staged " +
+		"before it, stale, and the retry or the publication drops it; the standing ADVERTISE declaration is superseded " +
+		"too, so a binding edit or its retry only withdraws what moved or was unbound until the refused composition is gone",
 		strict: true, repro: "advertise of 10.1 fails -> advertise A1 -> compose out of scope"},
+	{id: "new", name: "lease wake", what: "a route of an ADVERTISE declaration that waits for a key another owner holds goes out at the next " +
+		"retry after the owner lets the key go, not when it does",
+		repro: "owner B takes a key -> advertise A2 -> owner B lets the key go"},
 }
 
 // Not reached by this world: C-160 needs an opaque route that carries an RD.

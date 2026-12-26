@@ -1,7 +1,10 @@
 package cplane
 
 import (
+	"bytes"
 	"context"
+	"errors"
+	"fmt"
 
 	"go.uber.org/zap"
 
@@ -10,12 +13,119 @@ import (
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 )
 
-// holdAdvertiseDeclLocked records routes, resolved by the scope check, as the
+// RoutesWaitingError is what the commit of an ADVERTISE declaration returns
+// when the host accepted the declaration but some of its routes are not on
+// the wire: their VRF has no binding, they name a SID the plugin does not
+// hold, another owner leases their key, BGP refused them. The declaration
+// replaced the previous one all the same, its other routes are advertised,
+// and the routes left out follow on their own as what they wait for changes
+// (Err says what). A declaration the host refused returns any other error and
+// changes nothing.
+type RoutesWaitingError struct {
+	Declared, Waiting int
+	Err               error
+}
+
+func (e *RoutesWaitingError) Error() string {
+	msg := fmt.Sprintf("advertise: the declaration of %d routes was accepted, and %d of them wait to be advertised", e.Declared, e.Waiting)
+	if e.Err != nil {
+		msg += ": " + e.Err.Error()
+	}
+	return msg
+}
+
+func (e *RoutesWaitingError) Unwrap() error { return e.Err }
+
+// Accepted reports that the declaration was taken, which a host function
+// tells the plugin apart from a refusal.
+func (e *RoutesWaitingError) Accepted() bool { return true }
+
+// acceptedWaiting reports whether err is a declaration accepted with routes
+// waiting rather than a failure.
+func acceptedWaiting(err error) bool {
+	var waiting *RoutesWaitingError
+	return errors.As(err, &waiting)
+}
+
+// checkAdvertiseDeclLocked refuses an ADVERTISE declaration whole for what is
+// the plugin's to get right, before anything changes: a route outside its
+// scope (family, VRF, Prefix-SID Sub-Sub-TLV, large community, or an SRv6 SID
+// or unicast prefix outside the locators it holds), an endpoint behavior it
+// did not claim, an RD it spelled into an opaque NLRI, one route declared
+// twice, more routes than its quota or than a VRF's binding caps one writer
+// at. What depends on the daemon's state -- a binding, a registered locator,
+// a SID it holds, a lease, BGP -- does not refuse the declaration: such a
+// route waits on its own (reconcileAdvertisedLocked). Called with applyMu
+// held.
+func (p *PluginOps) checkAdvertiseDeclLocked(routes []AdvertisedRoute) error {
+	if len(routes) == 0 {
+		return nil
+	}
+	if p.advertise == nil || p.advertise.adv == nil {
+		return errors.New("advertise: this daemon has no BGP session to originate through")
+	}
+	if cap, bounded := limitOf(p.quotas.MaxAdvertisedRoutes); bounded && len(routes) > cap {
+		return &QuotaError{What: "advertised routes", Declared: len(routes), Quota: cap}
+	}
+	if p.guard == nil {
+		return errors.New("advertise: this plugin has no scope, so it may not originate routes")
+	}
+	seen := make(map[string]struct{}, len(routes))
+	for _, r := range routes {
+		if err := p.checkAdvertisedRouteLocked(r); err != nil {
+			return err
+		}
+		id := r.id()
+		if _, dup := seen[id]; dup {
+			return fmt.Errorf("advertise: %s %s declared twice in VRF %q", r.Family, r.Prefix, r.VRF)
+		}
+		seen[id] = struct{}{}
+	}
+	return p.guard.checkAdvertiseSet(routes)
+}
+
+// checkAdvertisedRouteLocked is the part of checkAdvertiseDeclLocked for one
+// route. Called with applyMu held.
+func (p *PluginOps) checkAdvertisedRouteLocked(r AdvertisedRoute) error {
+	if err := p.guard.scope.CheckAdvertised(r); err != nil {
+		return err
+	}
+	if err := CheckAdvertisedBehavior(r, p.behaviors); err != nil {
+		return err
+	}
+	if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok && spec.HasRD {
+		if spec.RDOffset+8 > len(r.OpaqueNLRI) {
+			return fmt.Errorf("advertise: %s opaque NLRI length %d too short for RD at offset %d", r.Family, len(r.OpaqueNLRI), spec.RDOffset)
+		}
+		if !bytes.Equal(r.OpaqueNLRI[spec.RDOffset:spec.RDOffset+8], make([]byte, 8)) {
+			return fmt.Errorf("advertise: %s opaque NLRI must leave RD bytes [%d:%d) zeroed; RD is derived from VRF %q",
+				r.Family, spec.RDOffset, spec.RDOffset+8, r.VRF)
+		}
+	}
+	// Containment in the locators it holds is the plugin's to get right
+	// once they are all registered; before that, the route waits.
+	if p.locatorMissing() {
+		return nil
+	}
+	if r.Family == bgp.FamilyIPv6Unicast {
+		_, err := p.guard.resolveUnicast(r)
+		return err
+	}
+	if r.SRv6SID != "" {
+		return p.guard.sidInScope(r)
+	}
+	return nil
+}
+
+// holdAdvertiseDeclLocked records routes, as the plugin wrote them, as the
 // declaration the owner's routes come from (advertiseDecl), committed as seq.
 // Re-deriving it with the bindings of the time is what a binding edit and its
 // retry do, so a newer declaration also ends a retry still owed for an older
 // one. Called with applyMu held.
 func (p *PluginOps) holdAdvertiseDeclLocked(routes []AdvertisedRoute, seq uint64) {
+	if seq != p.advertiseDeclSeq || !p.advertiseDeclHeld {
+		p.advertiseSIDBound = nil
+	}
 	p.advertiseDecl = append([]AdvertisedRoute(nil), routes...)
 	p.advertiseDeclHeld = true
 	p.advertiseDeclSeq = seq
@@ -29,11 +139,13 @@ func (p *PluginOps) holdAdvertiseDeclLocked(routes []AdvertisedRoute, seq uint64
 // them over. Called with applyMu held.
 func (p *PluginOps) forgetAdvertiseDeclLocked() {
 	p.advertisedIndependently = false
+	p.advertiseSIDBound = nil
 	p.advertiseDecl = nil
 	p.advertiseDeclHeld = false
 	p.advertiseDeclSeq = 0
 	p.mu.Lock()
 	p.advertiseReconcileOwed = false
+	p.advertiseWaiting = 0
 	p.mu.Unlock()
 }
 
@@ -47,11 +159,12 @@ func (p *PluginOps) withdrawAllLocked(ctx context.Context) error {
 	return p.advertise.WithdrawOwner(ctx, p.owner)
 }
 
-// unownedKey names a route whose SID is not the plugin's any more, by its
-// family, prefix and SID and not its RD, so a live route and the declared one
-// it came from agree.
+// unownedKey names a route whose SID is not the plugin's any more, by the
+// route it is (id, which leaves the RD out) and its SID, so a live route and
+// the declared one it came from agree, and two opaque routes on one SID are
+// told apart by their NLRIs.
 func unownedKey(r AdvertisedRoute) string {
-	return r.Family.String() + "\x1f" + r.Prefix + "\x1f" + r.SRv6SID
+	return r.id() + "\x1f" + r.SRv6SID
 }
 
 // keepDeclaredLocked drops from advertiseDecl the routes keep refuses, so a
@@ -92,6 +205,19 @@ func (p *PluginOps) reconcileBindingAdvertisedLocked(ctx context.Context) (int, 
 		// (beginInputReplay), and the declaration then decides the routes
 		// again. Applying the composition forgets the declaration.
 		p.setAdvertiseReconcileOwed(err != nil || !p.declAppliedOverLocked())
+		return n, err
+	}
+	if p.newerAdvertiseHeldLocked() {
+		// A newer ADVERTISE declaration is still to be applied -- held
+		// for retry after the host refused it at the publication -- and
+		// may leave out what the kept one declares: the edit only takes
+		// away what the bindings refuse or moved until it applies, which
+		// re-derives it.
+		// The edit stays owed, so the kept declaration is re-derived in
+		// full if the held one goes without applying (a newer commit or a
+		// restart drops it).
+		n, err := p.reconcileAdvertisedLocked(ctx, reconcileMode{withdrawOnly: true})
+		p.setAdvertiseReconcileOwed(true)
 		return n, err
 	}
 	// Routes a rebuild still owes withdrawing are not the plugin's to keep,
@@ -245,37 +371,59 @@ func (p *PluginOps) inheritAdvertiseDecl(old *PluginOps) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.inheritAdvertiseDeclLocked(old)
+	p.countInheritedWaitsLocked()
 }
 
 // inheritAdvertiseDeclInScope is inheritAdvertiseDecl for a plugin
 // without an input policy whose takeover pruned what p's capabilities or
 // scope no longer cover. A route p may not advertise -- without the
-// capability, outside its scope, or naming a SID or a behavior that is not
-// p's -- is left out, so a later re-registration that allows it again does
-// not put it back without a declaration. What only a binding refuses stays:
-// a binding edit decides that.
+// capability, outside its scope, naming a behavior p did not claim, or a
+// SID that left p after the route went out -- is left out, so a later
+// re-registration that allows it again does not put it back without a
+// declaration. What only a binding refuses stays: a binding edit decides
+// that. So does a route waiting for a SID p was not given yet: the
+// declaration that names it was accepted, and p's next local SID apply
+// decides it.
 func (p *PluginOps) inheritAdvertiseDeclInScope(old *PluginOps) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	bound := old.advertiseSIDBound
 	p.inheritAdvertiseDeclLocked(old)
 	if !p.advertiseDeclHeld {
 		return
 	}
+	liveSIDs := p.liveSIDKeys()
 	p.keepDeclaredLocked(func(r AdvertisedRoute) bool {
 		if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil {
 			return false
 		}
 		// A unicast route names no VRF, so all of its check is p's: the
 		// prefix must lie in a locator p was granted.
-		if r.Family == bgp.FamilyIPv6Unicast {
+		if r.Family == bgp.FamilyIPv6Unicast && !p.locatorMissing() {
 			if _, err := p.guard.resolveAdvertised(r); err != nil {
 				return false
 			}
 		}
-		_, err := p.bindOwnedAdvertisementSID(r, false)
-		return err == nil
+		if CheckAdvertisedBehavior(r, p.behaviors) != nil {
+			return false
+		}
+		if _, err := p.bindOwnedAdvertisementSID(r, false); err != nil {
+			_, wasBound := bound[unownedKey(r)]
+			_, live := liveSIDs[unownedKey(r)]
+			return !wasBound && !live
+		}
+		return true
 	})
 	p.advertisedIndependently = p.advertisedIndependently && len(p.advertiseDecl) > 0
+	p.countInheritedWaitsLocked()
+}
+
+// Recount after pruning, since the new scope may have dropped a waiting route.
+func (p *PluginOps) countInheritedWaitsLocked() {
+	if p.advertiseDeclHeld && p.advertise != nil {
+		live := p.advertise.LiveRoutes(p.owner)
+		p.noteAdvertiseWaiting(reconcileMode{fromDecl: true}, len(p.advertiseDecl)-countDeclaredLive(p.advertiseDecl, live))
+	}
 }
 
 // inheritAdvertiseDeclLocked is inheritAdvertiseDecl for a caller holding

@@ -340,10 +340,10 @@ func strictRoute(prefix string) *v1.PluginAdvertisedRoute {
 	return &v1.PluginAdvertisedRoute{Family: "vpnv4", Vrf: testVRF, Prefix: prefix, Srv6Sid: fixtureSID.String(), NextHop: "2001:db8::1"}
 }
 
-// A declaration that failed part way is not what a binding edit re-derives:
-// the plugin was told it failed, and only what it left on the wire is the
-// plugin's.
-func TestAFailedDeclarationIsNotReDerived(t *testing.T) {
+// A declaration whose advertisement failed for one route still stands: a
+// binding edit re-derives every route of it, the one that failed included,
+// and the plugin was told that route waits.
+func TestAFailedDeclarationIsReDerived(t *testing.T) {
 	ops, set, bindings := advertiseOps(t, NewLeases())
 	adv := set.adv.(*fakeAdvertiser)
 	if err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24")); err != nil {
@@ -352,8 +352,10 @@ func TestAFailedDeclarationIsNotReDerived(t *testing.T) {
 	adv.mu.Lock()
 	adv.failOn = "10.8.0.0/24"
 	adv.mu.Unlock()
-	if err := declareAdvertise(t, ops, declaredVPNRoute("10.8.0.0/24")); err == nil {
-		t.Fatal("a declaration whose advertisement failed reported success")
+	err := declareAdvertise(t, ops, declaredVPNRoute("10.8.0.0/24"))
+	var waiting *RoutesWaitingError
+	if !errors.As(err, &waiting) || waiting.Waiting != 1 {
+		t.Fatalf("a declaration whose advertisement failed: err = %v, want it accepted with its route waiting", err)
 	}
 	adv.mu.Lock()
 	adv.failOn = ""
@@ -363,8 +365,12 @@ func TestAFailedDeclarationIsNotReDerived(t *testing.T) {
 	if _, err := ops.ReconcileAdvertised(context.Background()); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	if live := set.LiveRoutes(ownerA); len(live) != 0 {
-		t.Fatalf("a binding edit originated %+v from a declaration that failed", live)
+	live := set.LiveRoutes(ownerA)
+	if len(live) != 1 || live[0].Prefix != "10.8.0.0/24" || !slices.Equal(live[0].RouteTargets, []string{"65000:999"}) {
+		t.Fatalf("after the binding edit the plugin originates %+v, want the declared route under the new RT", live)
+	}
+	if n := ops.PendingDeclarations(); n != 0 {
+		t.Fatalf("%d declarations pending after every route was advertised", n)
 	}
 }
 
@@ -962,9 +968,11 @@ func TestAWithdrawalStillOwedIsNotTakenForADeclaration(t *testing.T) {
 
 // A commit that turns out stale when it applies -- a later one of its kind
 // was committed and held for retry meanwhile -- leaves that retry held.
+// (An ADVERTISE declaration is not held this way: it stands, and what of it
+// is not advertised is owed route by route.)
 func TestAStaleCommitKeepsANewerRetry(t *testing.T) {
 	p, _, _ := strictAdvertiseOps(t)
-	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4
 	p.mu.Lock()
 	p.commits = 2
 	if p.lastDesired == nil {
@@ -1056,7 +1064,13 @@ func TestAnOlderAdvertiseRetryDoesNotUndoAFailedNewerComposition(t *testing.T) {
 		t.Fatalf("taking the key: %v", err)
 	}
 	if err := declareAdvertise(t, p, strictRoute("10.9.0.0/24")); err == nil {
-		t.Fatal("an advertisement onto a key another producer holds was applied")
+		t.Fatal("an advertisement onto a key another producer holds reported it advertised")
+	}
+	p.mu.Lock()
+	owed := p.advertiseReconcileOwed
+	p.mu.Unlock()
+	if !owed {
+		t.Fatal("the ADVERTISE route the lease refused is not owed")
 	}
 	// The newer composition drops 10.8.0.0/24 and fails advertising the rest.
 	adv.mu.Lock()
@@ -1068,17 +1082,9 @@ func TestAnOlderAdvertiseRetryDoesNotUndoAFailedNewerComposition(t *testing.T) {
 		t.Fatal("a composition whose advertisement failed was applied")
 	}
 	p.leases.Release(LeaseAdvertise, held.key(), ownerB)
-	// The retry of the ADVERTISE declaration runs before the composition's
-	// (RetryPending runs them in no set order).
-	p.mu.Lock()
-	retry := p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE]
-	p.mu.Unlock()
-	if retry == nil {
-		t.Fatal("the failed ADVERTISE declaration is not held for retry")
-	}
-	if err := p.applyTransaction(retry); err != nil {
-		t.Fatalf("retry: %v", err)
-	}
+	// The retry of the ADVERTISE declaration's route runs before the
+	// composition's.
+	p.retryAdvertiseReconcile()
 	for _, r := range p.advertise.LiveRoutes(p.owner) {
 		if r.Prefix == "10.9.0.0/24" {
 			t.Fatal("the older ADVERTISE declaration was applied over the newer composition")
@@ -1642,23 +1648,27 @@ func (h *advertiseHookAdvertiser) Advertise(ctx context.Context, r bgp.VPNRoute)
 	return h.fakeAdvertiser.Advertise(ctx, r)
 }
 
-// The input can be lost while an edit updates the routes that kept their
-// keys; the routes that moved are not advertised from it after.
+// The input can be lost while an edit advertises the routes it moved; the
+// routes after the one in flight are not advertised from it.
 func TestAnInputLostDuringAnUpdateIsNotAdvertisedFrom(t *testing.T) {
 	p, adv, _ := strictAdvertiseOps(t)
 	bindings := strictTwoVRFOps(t, p)
 	if err := declareAdvertise(t, p, strictRoute("10.9.0.0/24"), strictRouteInB("10.8.0.0/24")); err != nil {
 		t.Fatalf("declare: %v", err)
 	}
-	p.advertise.adv = &advertiseHookAdvertiser{fakeAdvertiser: adv, onAdvertise: func() { p.markInputLost(true) }}
-	blue, _ := bindings.Get(testVRF)
-	blue.RD = "65000:77"
-	bindings.set(testVRF, blue)
+	calls := 0
+	p.advertise.adv = &advertiseHookAdvertiser{fakeAdvertiser: adv, onAdvertise: func() {
+		calls++
+		p.markInputLost(true)
+	}}
+	for _, vrf := range []string{testVRF, "vpn-b"} {
+		b, _ := bindings.Get(vrf)
+		b.RD = "65000:7" + vrf[len(vrf)-1:]
+		bindings.set(vrf, b)
+	}
 	_, _ = p.ReconcileAdvertised(t.Context())
-	for _, r := range p.advertise.LiveRoutes(p.owner) {
-		if r.RD == "65000:77" {
-			t.Fatalf("the plugin originates %+v from an input lost during the edit", r)
-		}
+	if calls != 1 {
+		t.Fatalf("the edit advertised %d routes, the ones after the input was lost included", calls)
 	}
 }
 
@@ -2674,5 +2684,40 @@ func TestADrainCountsWhatItWithdrawsByKey(t *testing.T) {
 	}
 	if p.compositionHash != ([32]byte{}) {
 		t.Fatal("the composition is still taken for applied as a whole after a drain withdrew its route")
+	}
+}
+
+func TestATakeoverKeepsAUnicastRouteWaitingForItsLocator(t *testing.T) {
+	old, set, _ := advertiseOps(t, NewLeases())
+	locs := old.guard.locators.(*fakeLocatorSource)
+	main := locs.byName["main"]
+	delete(locs.byName, "main")
+	route := &v1.PluginAdvertisedRoute{Family: string(bgp.FamilyIPv6Unicast), Prefix: "fd00:1:0:1::/64", NextHop: "2001:db8::1"}
+	if err := declareAdvertise(t, old, route); !acceptedWaiting(err) {
+		t.Fatalf("declare: %v", err)
+	}
+	succ := successorOps(t, old, old.guard)
+	succ.inheritAdvertiseDeclInScope(old)
+	locs.byName["main"] = main
+	if _, err := succ.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := set.LiveCount(ownerA); got != 1 {
+		t.Fatalf("after registering locator got %d routes, want one", got)
+	}
+}
+
+func TestAFailedAdvertiseUpdateCountsAsWaiting(t *testing.T) {
+	ops, set, _ := advertiseOps(t, NewLeases())
+	r := declaredVPNRoute("10.0.8.0/24")
+	if err := declareAdvertise(t, ops, r); err != nil {
+		t.Fatal(err)
+	}
+	set.adv.(*fakeAdvertiser).failOn = r.Prefix
+	r.NextHop = "2001:db8::2"
+	err := declareAdvertise(t, ops, r)
+	var waiting *RoutesWaitingError
+	if !errors.As(err, &waiting) || waiting.Waiting != 1 {
+		t.Fatalf("wanted one update waiting, got %v", err)
 	}
 }

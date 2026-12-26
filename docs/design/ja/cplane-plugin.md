@@ -460,7 +460,7 @@ snapshot での回復は plugin の入力を作り直すもので、記録とは
 記録を持たない `headend.ApplySet` と `cplane.ApplyHeadendSet` は、常に全量
 apply です。
 
-同一 key を 2 owner が書く状況は宣言時に fail-closed で弾きます。desired
+headend では書き込みの前に key ごとに所有権を確かめます。desired
 set は owner ごとに差分を取るので、2 owner が同じ key を宣言すると互いに
 自分の集合としては一貫した view を持ったまま 1 つの map entry を奪い合い
 ます。BPF map については per-entry owner map が最終的な enforcement で、
@@ -966,6 +966,13 @@ host が提供するもの。すべて `vinbero` module から import します�
 | `apply_commit(gen) -> i32` | 差分を適用する |
 | `apply_abort(gen)` | transaction を捨てる |
 
+`apply_commit` は適用できたときに 0 を返し、適用できなかったときは 1 から 3 のどれか
+(別の owner が持つ key や使い切った quota による拒否は 2) を返します。ADVERTISE の宣言を受け付けた
+ものの経路の一部をまだ広告できないときと、宣言から外れた経路の withdraw が失敗して host が
+再試行するときは 4 を返します
+([ADVERTISE の宣言を受け付ける単位](#advertise-の宣言を受け付ける単位))。4 を知らない
+SDK はこれを失敗と見なして宣言し直しますが、同じ宣言を適用し直しても wire は変わりません。
+
 `log` と `now_monotonic` は determinism をあえて壊す穴です。sandbox には
 stdout も filesystem も無いので log が無いと plugin 作者に調査手段があり
 ません。clock が無いと liveness 系のロジックが書けません。それ以外の
@@ -1067,10 +1074,9 @@ plugin は VRF 名だけを宣言し、RD と RT は host が binding から埋�
 構造として消え、RD の表記揺れを scope 側で正規化する必要も無くなります。
 宣言に RD や RT が入っていたら、黙って無視せず拒否します。
 
-binding が受信専用で RD を持たない場合は、その VRF への広告を拒否します。
-operator が選んでいない RD で経路を出すことになるためです。同じく、binding が
-その family の export RT を 1 つも持たない場合も拒否します。RT が空だと誰も
-import しない経路になり、成功したように見えて誰にも届かないためです。
+ADVERTISE では、binding が受信専用で RD を持たない場合や、その family の export RT が
+ない場合は、その経路の広告を保留します。host が operator に代わって RD を選ぶことは
+できず、RT が空ではどの peer も経路を import しないためです。
 
 RT の導出が決めるのは経路を誰が import するかで、経路が実際にどこへ向かうかは
 prefix-SID TLV の SRv6 SID が決めます。導出だけでは、VRF blue に scope された
@@ -1081,8 +1087,33 @@ auto-exporter や operator の service SID も同一 locator 内に確保され�
 配下という照合だけでは他人の SID を裏に広告できてしまい、locator 名の plugin 間排他
 だけでは built-in や operator の確保を止められないためです。確保した SID の address を
 持つのは host なので、この照合は owner の live SID 集合を知る apply 経路で行います。
-まだ確保していない SID は失敗し、local SID の宣言が適用された後の reconcile が
-やり直します。next hop や grant 内の segment を縛らない理由は、次の節でまとめます。
+まだ確保していない SID を名指す経路は広告せずに待たせ、plugin が次に local SID の
+宣言を適用した時点で照合し直します。next hop や grant 内の segment を縛らない理由は、次の節でまとめます。
+
+### ADVERTISE の宣言を受け付ける単位
+
+host は ADVERTISE の宣言を plugin が書いたままの形で保持し、経路を 1 つずつ wire の経路と
+照合します。宣言全体を拒否して前の宣言を残すのは、宣言そのものが誤っているときです。
+解釈できない経路、同じ key の経路が 2 つあるとき (family の key の byte より後だけが違う
+opaque の NLRI は同じ key です)、scope の外 (family、VRF)、claim していない endpoint
+behavior、quota、宣言の時点で binding の上限を超えるとき、opaque の NLRI に RD を書いた
+ときがこれに当たります。経路を出せない理由が plugin の外の状態にあるときは、宣言を
+受け付け、その経路だけを待たせます。VRF の binding がない、locator が登録されていない、
+SID を plugin が持っていない、key を別の producer が持っている、binding の値を入れた経路を
+BGP か encoder が拒む、などです。公開前に staged になった宣言は commit で 0 を返している
+ので、公開の時点で拒否したときは host が保持し、worker の timer で再試行して、適用できるか
+新しい宣言に置き換わるまで `pending_declarations` に数えます。保持している間の binding の変更は、
+それが置き換える宣言の経路を withdraw するだけで、戻しません。
+
+公開後の commit で宣言を受け付け、待つ経路があるときは 4 を返し、宣言した経路の数、待っている経路の数と、その理由を log に
+残します。受け付けた宣言は前の宣言を置き換えており、待っている経路は出せるようになった
+時点で host が広告するので、plugin は宣言し直す必要がありません。binding がない経路は
+binding が変わった時点で、SID を持っていない経路は plugin が次に local SID の宣言を適用
+した時点で照合し直します。その時点でも SID を持っていなければ、その経路を宣言から除きます。
+key を別の producer が持っているとき、BGP が拒んだとき、
+locator が登録されていないときは worker の timer で再試行します。待っている経路がある間は、
+経路の数によらず plugin ごとに 1 つとして stats の `pending_declarations` に数えます。
+1 つの経路の withdraw や広告が失敗しても、残りの経路の照合は止まりません。
 
 ### scope が縛る軸と grant 内の自由
 
@@ -1131,8 +1162,8 @@ wire にある経路を残します。どれも wire にないとき (compositio
 広告するので、別の plugin が持つ key や、built-in exporter など別の producer が同じ NLRI を
 広告していて BGP が拒む経路があっても、残りの経路は止まりません。plugin が local SID を手放したために
 降ろした経路は、宣言に残っていても戻しません。その withdraw が失敗したときは SID も
-残るので、宣言からも外しません。適用が途中で失敗した宣言は元にせず、
-そのとき wire に残った経路を元にします。plugin には失敗を返しているためです。
+残るので、宣言からも外しません。一部の経路を広告できなかった宣言も、受け付けた宣言として
+再導出の元にします。
 input policy を持たない plugin を登録し直したときと、input policy を持つ plugin を同じ
 入力の権限と設定で登録し直して状態を保つときは、新しい instance が前の instance の
 ADVERTISE の宣言を引き継ぐので、登録し直す前に unbind で降ろした経路も、bind し直した
@@ -1974,9 +2005,11 @@ built-in に届きません。
   も同じで、交代中の宣言は保留し、instantiate が失敗したら適用しません。
   これが無いと、起動に失敗した instance の空宣言が前の instance の state を
   prune したまま残ります。
-- 宣言には commit 順の番号を振り、同じ kind でより新しい宣言が適用済みなら
-  古い方は適用しません。宣言は集合そのものの宣言なので、retry や staged の
-  drain で古い集合が新しい集合を上書きするのを防ぎます。
+- 宣言には commit 順の番号を振り、同じ kind でより新しい宣言を commit したら
+  古い方は適用しません。新しい宣言の適用が失敗しても同じで、再試行を待って
+  いた古い宣言は捨てます。宣言は集合そのものの宣言なので、retry や staged の
+  drain で古い集合が新しい集合を上書きするのを防ぎます。新しい宣言が失敗した
+  ことは plugin に返すので、plugin が宣言し直します。
 - publication は worker が end of replay と保留した live event を処理し終えた
   後の host 側 barrier で行います。EOR の成功だけでは公開しません。
   snapshot 対応の source では登録時の replay の有無によらず manager 自身の

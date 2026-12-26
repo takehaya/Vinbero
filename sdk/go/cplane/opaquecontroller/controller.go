@@ -112,7 +112,9 @@ func (c *Controller) localSIDs() []cplane.LocalSID {
 // to open a declaration of a kind the registration does not grant, and then
 // there is nothing of that kind to clear.
 func ignoreRefused(err error) error {
-	if errors.Is(err, cplane.ErrBeginRefused) {
+	// Accepted with a withdrawal the host retries on its own, the empty
+	// set stands as well.
+	if cplane.Accepted(err) || errors.Is(err, cplane.ErrBeginRefused) {
 		return nil
 	}
 	return err
@@ -207,7 +209,9 @@ func (c *Controller) reconcileAdvertise() {
 			OpaqueNLRI:       nlri,
 		})
 	}
-	if err := c.client.ApplyAdvertise(routes); err != nil {
+	// Accepted with routes waiting, the declaration stands: the host
+	// advertises them once they can go out.
+	if err := c.client.ApplyAdvertise(routes); !cplane.Accepted(err) {
 		c.advOwed = !errors.Is(err, cplane.ErrBeginRefused)
 		c.failed(declAdvertise, "opaquecontroller advertise: "+err.Error())
 		return

@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
+	"strings"
 
 	gp "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -357,11 +359,16 @@ func (p *PluginOps) normalizeComposition(m *v1.PluginApplyChunk) (compositionDes
 	if err := p.validateCompositionConflicts(&out); err != nil {
 		return out, err
 	}
+	keys := make(map[string]struct{}, len(m.BgpAdvertisements))
 	for _, a := range m.BgpAdvertisements {
 		r, err := p.normalizeBgpAdvertisement(a)
 		if err != nil {
 			return out, err
 		}
+		if _, dup := keys[r.key()]; dup {
+			return out, fmt.Errorf("advertise: %s %s declared twice", r.Family, r.Prefix)
+		}
+		keys[r.key()] = struct{}{}
 		out.routes = append(out.routes, r)
 	}
 	if len(out.routes) > p.quotas.MaxAdvertisedRoutes && p.quotas.MaxAdvertisedRoutes >= 0 {
@@ -476,13 +483,30 @@ func (p *PluginOps) applyComposition(txn *applyTxn, routesSuperseded bool) error
 		}
 	}
 	if len(d.routes) > 0 && !routesSuperseded {
-		if _, err = p.advertise.Apply(context.Background(), p.owner, d.routes, p.quotas.MaxAdvertisedRoutes); err != nil {
+		if err = p.advertiseComposedLocked(d.routes); err != nil {
 			return err
 		}
 	}
 	p.compositionHash = hash
 	p.compositionValid = true
 	return nil
+}
+
+// advertiseComposedLocked advertises a composition's routes, which the
+// composition's apply withdrew every route of the owner before, each on its
+// own in key order: a key another owner leases or BGP refuses fails that
+// route and not the rest. It returns every failure, joined, which leaves the
+// composition to be retried. Called with applyMu held.
+func (p *PluginOps) advertiseComposedLocked(routes []AdvertisedRoute) error {
+	sorted := slices.Clone(routes)
+	slices.SortFunc(sorted, func(a, b AdvertisedRoute) int { return strings.Compare(a.key(), b.key()) })
+	var errs []error
+	for _, r := range sorted {
+		if err := p.advertise.advertiseOne(context.Background(), p.owner, r); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func decodeAdvertisementNLRI(nlri gp.NLRI, w *v1.PluginBGPPath, r *AdvertisedRoute) error {

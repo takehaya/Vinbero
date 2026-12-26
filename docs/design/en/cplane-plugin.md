@@ -478,7 +478,7 @@ applied in full from an empty state.
 `headend.ApplySet` and `cplane.ApplyHeadendSet`, which keep no record, always do a full
 apply.
 
-Two owners writing the same key is refused fail-closed at declaration time. A desired set is
+For headend entries the host checks ownership before writing any declared key. A desired set is
 diffed per owner, so if two owners declare the same key, each keeps a view that is consistent
 as its own set while they fight over one map entry. For BPF maps, the per-entry owner map is
 the final enforcement; the lease is the front line that refuses early and names the other
@@ -1004,6 +1004,14 @@ What the host provides. All are imported from the `vinbero` module.
 | `apply_commit(gen) -> i32` | Applies the difference |
 | `apply_abort(gen)` | Discards the transaction |
 
+`apply_commit` returns 0 when it applied the declaration, and 1 to 3 when it did not (2 for
+a refusal because another owner holds a key or a quota is spent). It returns 4 when it accepted an
+ADVERTISE declaration whose routes cannot all be advertised yet, or whose withdrawal of a route it
+leaves out failed and is retried by the host
+([How the host accepts an ADVERTISE declaration](#how-the-host-accepts-an-advertise-declaration)).
+An SDK that does not know 4 takes it for a failure and declares again; applying the same
+declaration again does not change the wire.
+
 `log` and `now_monotonic` are holes that break determinism on purpose. The sandbox has
 neither stdout nor a filesystem, so without log a plugin author has no way to investigate.
 Without a clock, liveness logic cannot be written. No other nondeterministic input is added
@@ -1103,10 +1111,9 @@ inject routes into a VRF it is not bound to by attaching an extra RT. With deriv
 route disappears by construction, and the scope side no longer needs to normalize variant RD
 notations. A declaration that contains an RD or RT is refused, not silently ignored.
 
-If a binding is receive-only and has no RD, advertisements into that VRF are refused, because
-the route would go out with an RD the operator did not choose. Likewise, if a binding has no
-export RT for that family, the advertisement is refused. With empty RTs the route would be
-imported by no one, and it would look successful while reaching nobody.
+An ADVERTISE route waits if its binding is receive-only and has no RD, or if the family has
+no export RT. The host cannot choose an RD for the operator, and no peer would import the
+route with empty RTs.
 
 RT derivation decides who imports a route; where the route leads is decided by the SRv6
 SID in the prefix-SID TLV. With derivation alone, a plugin scoped to VRF blue could
@@ -1116,10 +1123,37 @@ The built-in auto-exporter and operator service SIDs are also allocated from the
 `locator.Manager` within the same locator, so a match on "under the locator" alone would let a
 plugin advertise behind someone else's SID, and exclusivity of locator names between plugins
 alone cannot stop built-in or operator allocations. The host holds the addresses of allocated
-SIDs, so this match is done in the apply path, which knows the owner's live SID set. A SID not
-yet allocated fails, and the reconcile after the local SID declaration is applied retries it.
-Why the next hop and the segments within a grant are not constrained is summarized in the next
+SIDs, so this match is done in the apply path, which knows the owner's live SID set. A route naming
+a SID not yet allocated is not advertised; it waits, and is matched again when the plugin next
+applies a local SID declaration. Why the next hop and the segments within a grant are not constrained is summarized in the next
 section.
+
+### How the host accepts an ADVERTISE declaration
+
+The host keeps an ADVERTISE declaration as the plugin wrote it and reconciles its routes one by
+one against the routes on the wire. It refuses the declaration as a whole, and keeps the previous
+one, when the declaration itself is wrong: a route it cannot parse, two routes with the same key
+(two opaque routes whose NLRIs differ only after the family's key bytes have one key), a route
+outside the scope (family, VRF), an endpoint behavior the plugin did not claim, the quota, more
+routes than the binding's limit at the time of the declaration, or an RD written into an opaque
+NLRI. When a route cannot go out because of state outside the plugin, the host accepts the
+declaration and only that route waits: the VRF has no binding, the locator is not registered,
+the plugin does not hold the SID, another producer holds the key, BGP or the encoder refuses it
+once the binding's values are filled in, and so on. A declaration staged before the plugin was
+published returned 0 at its commit, so when the host refuses it at the publication it holds it,
+retries it with the worker's timer and counts it in `pending_declarations` until it applies or a
+newer declaration replaces it. While it is held, a binding edit only withdraws routes of the
+declaration it replaces, and puts none back.
+
+A live commit accepted with routes waiting returns 4 and logs the counts and reasons. The
+accepted declaration has replaced the previous one, and the host advertises a waiting route once
+it can go out, so the plugin need not declare again. A route without a binding is matched again
+when the binding changes, and a route whose SID the plugin does not hold when the plugin next
+applies a local SID declaration. If the plugin still lacks the SID, the host drops that route
+from the declaration. When another producer holds the key, BGP refuses the route or
+the locator is not registered, the worker's timer retries it. While any route waits, the plugin
+counts once in the stats' `pending_declarations`, whatever the number of routes. A withdrawal or
+advertisement that fails for one route does not stop the reconcile of the rest.
 
 ### What scope constrains and what is free within a grant
 
@@ -1171,8 +1205,8 @@ because another producer such as the built-in exporter originates the same NLRI,
 back the rest. A route taken off the wire because the plugin
 released its local SID is not put back, even though the declaration still names it; if that
 withdrawal fails, the declaration keeps the route, because the SID stays too. A declaration
-whose application failed part way is not the starting point; the routes it left on the wire are,
-because the plugin was told it failed. When a plugin without an input policy is registered again,
+some of whose routes could not be advertised is still accepted, and is the starting point of
+the re-derivation. When a plugin without an input policy is registered again,
 or one with an input policy is registered again with the same input authority and configuration so
 that it keeps its state, the new instance takes over the previous instance's ADVERTISE declaration,
 so a route an unbind took off the wire before the re-registration comes back when the VRF is bound
@@ -2054,9 +2088,11 @@ Refresh, for example from another plugin's `unregister`.
   same: declarations during the swap are held, and if instantiate fails they are not applied.
   Without this, the empty declaration of an instance that failed to start would remain, having
   pruned the previous instance's state.
-- Declarations are numbered in commit order, and if a newer declaration of the same kind has been
-  applied, the older one is not applied. A declaration declares the set itself, so this keeps a
-  retry or a staged drain from overwriting a newer set with an older one.
+- Declarations are numbered in commit order, and once a newer declaration of the same kind is
+  committed, the older one is not applied. That holds when the newer one fails to apply too: an
+  older declaration waiting for a retry is discarded. A declaration declares the set itself, so this
+  keeps a retry or a staged drain from overwriting a newer set with an older one. The plugin is told
+  that the newer declaration failed, and declares again.
 - Publication happens at a host-side barrier after the worker has processed end of replay and the
   held live events. A successful EOR alone does not publish.
   For sources that support snapshots, the manager uses its own snapshot regardless of whether there
