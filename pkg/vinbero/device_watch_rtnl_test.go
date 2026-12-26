@@ -1,6 +1,7 @@
 package vinbero
 
 import (
+	"net"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -53,6 +54,32 @@ func newWatchTestVinbero(l2Maps *fakeL2Maps, l2Store *fakeL2Store) *Vinbero {
 		v.l2 = NewL2Circuits(l2Maps, l2Store, zap.NewNop())
 	}
 	return v
+}
+
+// The periodic sweep hands every interface to the circuits, so a rename the
+// link subscription missed is recorded rather than dropped at the next start.
+func TestSweepLinksFollowsAHeadendL2Rename(t *testing.T) {
+	mac := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x0a}
+	l2Maps := &fakeL2Maps{entries: map[circuitKey]bpf.HeadendEntry{}, esi: map[circuitKey][bpf.ESILen]byte{}}
+	l2Store := &fakeL2Store{}
+	v := newWatchTestVinbero(l2Maps, l2Store)
+	// The circuit was made under the name the interface had then.
+	v.l2.linkByIndex = func(ifindex uint32) (LinkID, bool, error) {
+		return LinkID{Name: "veth0", Ifindex: 7, MAC: mac}, ifindex == 7, nil
+	}
+	if err := v.l2.Create(circuitOn(LinkID{Name: "veth0", Ifindex: 7, MAC: mac}, 0, 100, [bpf.ESILen]byte{})); err != nil {
+		t.Fatal(err)
+	}
+	// The interface is named ac7 now, with the same ifindex and address.
+	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "ac7", Index: 7, HardwareAddr: mac}}
+	h := &countingLinkLookup{
+		byName:  map[string]netlink.Link{"ac7": link},
+		byIndex: map[int]netlink.Link{7: link},
+	}
+	v.sweepLinks(h)
+	if len(l2Store.file) != 1 || l2Store.file[0].Interface != "ac7" {
+		t.Errorf("saved circuits after the sweep = %+v, want the interface under ac7", l2Store.file)
+	}
 }
 
 // TestHandleLinkUpdateSkipsRTNLForUntrackedInterfaces verifies that RTM_DELLINK

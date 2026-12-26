@@ -274,6 +274,7 @@ func (v *Vinbero) sweepLinks(h linkLookup) {
 	v.bumMembersChanged(links...)
 	v.pruneDevices(present, watchLookup{h})
 	v.forgetStoppedPorts(links)
+	v.followHeadendL2(links)
 	v.pruneHeadendL2(h, present)
 	if v.mapOps != nil {
 		v.deleteStaticFdb(goneIfindex(h, present))
@@ -295,6 +296,21 @@ func (v *Vinbero) linkDeleted(ifindex int) {
 	}
 	v.devMu.Unlock()
 	saved()
+}
+
+// followHeadendL2 hands every interface to the L2 circuits, so a rename or a
+// new hardware address the subscription missed is recorded, and an interface
+// that replaced another on its ifindex drops the replaced one's circuit.
+func (v *Vinbero) followHeadendL2(links []netlink.Link) {
+	if v.l2 == nil {
+		return
+	}
+	ids := make([]LinkID, 0, len(links))
+	for _, l := range links {
+		a := l.Attrs()
+		ids = append(ids, LinkID{Name: a.Name, Ifindex: uint32(a.Index), MAC: a.HardwareAddr})
+	}
+	v.l2.follow(ids...)
 }
 
 // pruneHeadendL2 removes the headend_l2 entries of interfaces that are not
