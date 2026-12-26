@@ -41,10 +41,10 @@ H.Encaps.L2 sender (customer port)
        read-before-write skips the write if the existing entry is the same
        a remote entry (is_remote=1) is not overwritten
     ③ dst MAC check
-       ├─ broadcast/multicast → BUM meta + XDP_PASS → TC clone flood
-       ├─ fdb_map hit, local → XDP_PASS → bridge forwarding
+       ├─ broadcast/multicast → tc mode: BUM meta + XDP_PASS → TC clone flood / xdp mode: devmap flood
+       ├─ fdb_map hit, local → tc mode: XDP_PASS (bridge) / xdp mode: redirect to oif
        ├─ fdb_map hit, remote → bd_peer_map → SRv6 encap → redirect
-       └─ fdb_map miss → BUM meta + XDP_PASS → TC clone flood
+       └─ fdb_map miss → tc mode: BUM meta + XDP_PASS → TC clone flood / xdp mode: devmap flood
 
   When bd_id == 0:
     No MAC learning. Every frame is SRv6-encapsulated directly with H.Encaps.L2 (for P2P)
@@ -58,9 +58,9 @@ End.DT2 receiver
        bd_peer_reverse_map resolves outer src → peer_index in O(1)
        an entry that points at an Ethernet Segment peer (index 32 to 63) is not rewritten
     ④ fdb_map[(bd_id, dst_MAC)] lookup
-       ├─ hit, local → bpf_redirect(oif) (fast path)
-       ├─ hit, remote → XDP_PASS (prevents a routing loop)
-       └─ miss → bpf_redirect(bridge_ifindex) → bridge flood
+       ├─ hit, local → redirect to oif (fast path)
+       ├─ hit, remote → flood: devmap (xdp mode) or bridge_ifindex; drop if neither
+       └─ miss (or group dst) → flood: devmap (xdp mode) or bridge_ifindex; drop if neither
 
 FDB watcher (auxiliary)
   registered dynamically with FDBWatcher when the VrfBridgeAttach API is called
@@ -69,8 +69,7 @@ FDB watcher (auxiliary)
 
 ### BUM forwarding
 
-XDP can return only one action per packet, so it cannot clone packets.
-BUM traffic is forwarded to the remote PEs by cloning it once per PE in TC BPF.
+In the default `tc` mode (`settings.l2.bum_mode: tc`; for `xdp` mode, which floods through a devmap in XDP, see [bum_mode.md](bum_mode.md)), XDP returns only one action per packet and hands BUM replication to TC BPF. TC makes one clone per populated flood slot, skipping a peer with `flood_exclude` set and a peer on the source AC's Ethernet Segment; a slot with no peer gets none. If the frame cannot carry the BUM metadata, TC makes no clone and only the bridge's local flood remains. An xdp-mode BD whose devmap is missing (not built yet, or a BD the control plane cannot serve in xdp mode) keeps the TC path for BUM and leaves local unicast to the bridge, like a tc-mode BD. With a devmap, xdp mode redirects local unicast to another port and drops a frame whose MAC was learned on the ingress port itself (`L2_HAIRPIN_DROP`).
 
 Processing goes like this.
 1. XDP detects a BUM frame, writes vlan_id into the metadata with `bpf_xdp_adjust_meta`, and returns XDP_PASS
@@ -117,6 +116,6 @@ Both VRF devices and bridges are managed through the `VrfService` API as facets 
 
 Calling VrfBridgeAttach also registers the bridge with FDBWatcher. At registration, the FDB entries the bridge already has go into `fdb_map` as well. At daemon startup, all bridges and bridge facets in the state are registered before FDBWatcher starts, so the MACs the bridge learned before the restart also return to `fdb_map`. FDBWatcher subscribes to neighbour events first and then reads the existing FDB with a separate request. When the subscription ends (for example because the receive buffer overflowed), it subscribes again with the same backoff and logging as the keeper of the encap next hops ([vrf.md](vrf.md#neighbours-of-encap-next-hops)) and reads the existing FDB again. MACs learned or moved in the meantime enter `fdb_map` on that reread. MACs the bridge removed in the meantime stay in `fdb_map` until an ageing pass removes them. When reading the existing FDB fails (including when the kernel interrupts the dump), it reads again with the same backoff as the resubscription, and logs a warning (`netlink listing incomplete; retrying`) only when the error changes.
 
-Circuits created with `HeadendL2Create` (`headend_l2_map` and the ESI) are also saved in the state file and restored on restart. Ethernet Segments created with `EsCreate` (`esi_map`, including the DF and the RT4 RD chosen by the operator) are saved in the state file too and restored before the circuits, with or without `pin_maps` ([persistence.md](persistence.md#ethernet-segment)). The ESI of a BD peer created by hand survives only with `pin_maps`; peers and ES members created from BGP RT2 / RT3 / RT4 come back as the routes are received. The EVPN FDB entries and peers written by the previous BGP applier are removed before XDP is attached, with or without BGP, and if BGP is enabled they are written again as the routes are received. For details on both, see [persistence.md](persistence.md#l2-headend-circuits) and [vrf.md](vrf.md#persistence-and-boot). On delete or detach, both check that no SID refers to them and return an error if one does (deleting a VRF is also refused while an ingress AC, a vrf-bgp binding, or an attached bridge remains).
+Circuits created with `HeadendL2Create` (`headend_l2_map` and the ESI) are also saved in the state file and restored on restart. A saved circuit is restored only on the interface that still has its saved ifindex, name and MAC; if any changed, its record and its entry are removed and it must be created again, even with `pin_maps`. Ethernet Segments created with `EsCreate` (`esi_map`, including the DF and the RT4 RD chosen by the operator) are saved in the state file too and restored before the circuits, with or without `pin_maps` ([persistence.md](persistence.md#ethernet-segment)). The ESI of a BD peer created by hand survives only with `pin_maps`; peers and ES members created from BGP RT2 / RT3 / RT4 come back as the routes are received. The EVPN FDB entries and peers written by the previous BGP applier are removed before XDP is attached, with or without BGP, except under `settings.graceful_restart.enabled` with BGP enabled, where current-layout entries of the same local ASN are kept until the restart sweep, after earlier-layout flood-range ES peers of that ASN or with no owner (and the FDB entries pointing at them) are purged ([vrf.md](vrf.md#removing-bgp-entries-at-startup)). When BGP is enabled, routes are written again as they are received. For details on both, see [persistence.md](persistence.md#l2-headend-circuits) and [vrf.md](vrf.md#persistence-and-boot). On delete or detach, both check that no SID refers to them (ignoring the EVPN exporter's own SIDs on bridge detach) and return an error if one does: `VrfBridgeDetach` also refuses while an IRB facet remains, a non-exporter End.DT2/DT2M SID references the bridge by ifindex, or a runtime port is still attached to it, and `VrfDelete` also refuses while any ingress AC, `vrf-bgp` binding, attached bridge, IRB facet (on this VRF or referencing this L3 VRF), headend entry in that VRF (or an RPC/plugin owner record left without one), or plugin decap-VRF grant remains.
 
 For the dependencies between API calls and the order in which to use them, see [api_sequence.md](api_sequence.md).
