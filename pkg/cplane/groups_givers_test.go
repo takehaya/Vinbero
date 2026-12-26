@@ -201,3 +201,26 @@ func TestGroupsShrunkRemovalGoesWithItsSource(t *testing.T) {
 		t.Error("the shrunk group is still held after its source was withdrawn")
 	}
 }
+
+// A failed handoff can still free space for the next component.
+func TestGroupsShrunkRemovalFreesQuotaBeforeTheNextGroup(t *testing.T) {
+	p, f := compositionOps(t)
+	p.quotas.MaxHeadendEntries = 2
+	if err := putGroups(p, grp("old", [2]byte{1, 1}, [2]byte{2, 2})); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.CreateHeadendV4("10.0.0.5/32", groupEntry(5), bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	p.beginInputReplay()
+	if err := completeGroups(p, grp("new", [2]byte{1, 7}, [2]byte{5, 5}), grp("independent", [2]byte{3, 3})); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.finishInputReplay(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); err == nil || !strings.Contains(err.Error(), `group "new"`) {
+		t.Fatalf("publish: %v", err)
+	}
+	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.3/32/3")
+}

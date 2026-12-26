@@ -402,7 +402,6 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 			continue
 		}
 		wrote = wrote || headend.ChangedMaps(err)
-		wrote = p.shrinkRemovalsLocked(components[i]) || wrote
 		for _, g := range components[i] {
 			if g.removal {
 				sweepErrs = append(sweepErrs, fmt.Errorf("remove group %q the replay did not declare: %w", g.key, err))
@@ -465,6 +464,13 @@ func (p *PluginOps) applyApartLocked(sets [][]groupDeclared) []error {
 	errs := make([]error, len(sets))
 	for i, set := range sets {
 		errs[i] = p.applyHeadendGroups(set)
+		if errs[i] != nil {
+			// Free the entries this set can give up before the next
+			// set is checked against the quota.
+			if err := p.shrinkRemovalsLocked(set); err != nil {
+				errs[i] = errors.Join(errs[i], err)
+			}
+		}
 	}
 	return errs
 }
@@ -536,11 +542,11 @@ func (p *PluginOps) takesFrom(index map[string]int, names []map[headendOutput]bo
 // are, so a group is never applied in part of what it declared. Not while
 // the store is unsure of the maps: its apply would be a full one, which
 // removes what the failed apply wrote for the declared groups, and their
-// retry would write it again each time. It reports whether an apply failed
-// after it began to change the maps. The caller holds applyMu.
-func (p *PluginOps) shrinkRemovalsLocked(set []groupDeclared) bool {
+// retry would write it again each time. Stop on a partial write for the
+// same reason. The caller holds applyMu.
+func (p *PluginOps) shrinkRemovalsLocked(set []groupDeclared) error {
 	if len(set) < 2 || p.groups.unsure {
-		return false
+		return nil
 	}
 	index := make(map[string]int, len(set))
 	names := make([]map[headendOutput]bool, len(set))
@@ -561,18 +567,20 @@ func (p *PluginOps) shrinkRemovalsLocked(set []groupDeclared) bool {
 			given[j][o] = true
 		}
 	}
-	changed := false
+	var errs []error
 	for j, g := range set {
 		if !g.removal || len(given[j]) == 0 {
 			continue
 		}
 		g.keep = given[j]
 		if err := p.applyHeadendGroups([]groupDeclared{g}); err != nil {
-			changed = changed || headend.ChangedMaps(err)
-			p.logger.Debug("a group to remove could not be shrunk to the entries a refused group takes from it", zap.String("group", g.key), zap.Error(err))
+			errs = append(errs, fmt.Errorf("shrink group %q: %w", g.key, err))
+			if p.groups.unsure {
+				break
+			}
 		}
 	}
-	return changed
+	return errors.Join(errs...)
 }
 
 // shrinkingFirst orders sets by the entries each adds to what the plugin
