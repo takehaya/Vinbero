@@ -218,7 +218,7 @@ plugin を load する前に、validator は plugin が RO カテゴリの map �
 
 RO map の値を読むこと、読むだけの helper の引数 (lookup の key や `bpf_xdp_store_bytes` の入力) に渡すこと、program 自身の stack (`R10`) に書くことは拒否しません。RO map の値を変えて使うときは、先に stack か plugin 自身の map に写してください。
 
-pointer がどこを指し得るかは、制御フローに沿って追います。`bpf_map_lookup_elem` の戻り値、register 間の移動と pointer の加減算、stack への退避、BPF-to-BPF 関数の引数と戻り値です。経路が合流する点では、両方の map を合わせます。定数は値として追うので、定数どうしを比べる分岐は成り立つ側だけをたどります。lookup の結果を 0 と比べる 64 bit の比較は、NULL の経路と、pointer が 0 でない成功の経路を分け、同じ値として追っている退避先にも及びます。symbol や CO-RE の再配置を持つ即値、符号拡張する `mov`、符号付き除算は定数として扱いません。
+pointer がどこを指し得るかは、制御フローに沿って追います。`bpf_map_lookup_elem` の戻り値、register 間の移動と pointer の加減算、stack への退避、BPF-to-BPF 関数の引数と戻り値です。経路が合流する点では、両方の map を合わせます。定数は値として追うので、定数どうしを比べる分岐は成り立つ側だけをたどります。lookup の結果を 64 bit の `JEQ` か `JNE` で 0 と比べたときだけ、NULL と非 NULL の経路を分けます。同じ値として追っている stack 上の写しにもこの判定が及びます。symbol や CO-RE の再配置を持つ即値、符号拡張する `mov`、符号付き除算は定数として扱いません。
 
 この検査は kernel の verifier より粗いところがあり、RO map に書かないコードを拒否することがあります。
 
