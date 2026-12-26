@@ -128,6 +128,7 @@ type PluginOps struct {
 	groupEpochKeys           map[string]bool
 	groupComplete            bool
 	groupFailure             string
+	groupCleanupFailure      string
 	oversized                map[string]oversizedGroup
 	// groupRefused is why the host did not take a GROUPS transaction since
 	// the current replay began ("" when it took them all), groupRefusalNew
@@ -1157,6 +1158,9 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 func (p *PluginOps) applyCompositionTxnWithLocked(txn *applyTxn, saved advertiseDeclState) (restoreErr, err error) {
 	superseded := saved.held && saved.seq > txn.seq
 	err = p.applyComposition(txn, superseded)
+	if headend.ChangedMaps(err) {
+		p.groups.unsureCompositionSeq = txn.seq
+	}
 	if superseded {
 		_, restoreErr = p.restoreNewerAdvertiseLocked(saved, txn.seq)
 	}
@@ -1775,6 +1779,9 @@ func (p *PluginOps) markUnclean() (late bool) {
 func (p *PluginOps) matchInheritedGroups() (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	if err := p.recheckRemovedLocked(); err != nil {
+		return 0, err
+	}
 	p.headend.ForgetApplied(p.owner)
 	want := recordedHeadends(&p.groups)
 	var (

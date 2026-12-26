@@ -140,6 +140,12 @@ func (p *PluginOps) endGroupStateLocked() {
 // holds p.mu.
 func (p *PluginOps) groupStateLocked() string {
 	state := p.groupReplayStateLocked()
+	if p.groupCleanupFailure != "" {
+		if state != "" {
+			state += "\n"
+		}
+		state += p.groupCleanupFailure
+	}
 	if len(p.oversized) == 0 {
 		return state
 	}

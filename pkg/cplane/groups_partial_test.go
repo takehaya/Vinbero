@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -8,6 +9,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/headend"
 )
 
 // A group whose apply removed an entry and then failed to write does not
@@ -221,4 +223,86 @@ func TestGroupsCompositionHeldWithoutAWriteDoesNotKeepLeftovers(t *testing.T) {
 	if p.groups.unsure {
 		t.Error("still unsure after the retry removed what the failed apply wrote")
 	}
+}
+
+func TestGroupsSupersededCompositionDoesNotKeepPartialWrites(t *testing.T) {
+	p, f := compositionOps(t)
+	failCreate(f, "10.0.0.2/32")
+	if err := putComposition(p, forwardingComposition(1, [2]byte{1, 1}, [2]byte{2, 2})); err == nil {
+		t.Fatal("expected a partial write")
+	}
+	wantOwned(t, p, f, "10.0.0.1/32/1")
+	failCreate(f, "")
+	refused := forwardingComposition(2, [2]byte{3, 3})
+	refused.ForwardingHeadends[0].Entry.TriggerPrefix = "172.16.0.1/32"
+	if err := putComposition(p, refused); err == nil {
+		t.Fatal("expected the newer composition to be refused")
+	}
+	p.RetryPending()
+	wantOwned(t, p, f)
+}
+
+func TestGroupsCompositionClearsFailedCleanup(t *testing.T) {
+	p, f := compositionOps(t)
+	failCreate(f, "10.0.0.2/32")
+	putGroupsKept(t, p, grp("g", [2]byte{1, 1}, [2]byte{2, 2}))
+	failCreate(f, "")
+	failDelete(f, "10.0.0.1/32")
+	p.beginInputReplay()
+	if err := completeGroups(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.finishInputReplay(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); err == nil {
+		t.Fatal("expected cleanup to fail")
+	}
+	failDelete(f, "")
+	if err := putComposition(p, forwardingComposition(1, [2]byte{3, 3})); err != nil {
+		t.Fatal(err)
+	}
+	wantOwned(t, p, f, "10.0.0.3/32/3")
+	if _, _, failure := p.OutputState(); failure != "" {
+		t.Errorf("after cleanup: %q", failure)
+	}
+}
+
+type unreadableRemoval struct {
+	*serviceFake
+	fail bool
+}
+
+func (m *unreadableRemoval) GetHeadendV4OwnerIn(v uint32, prefix string) (bpf.OwnerTag, bool, error) {
+	owner, held, err := m.serviceFake.GetHeadendV4OwnerIn(v, prefix)
+	if m.fail && prefix == "10.0.0.1/32" && !held {
+		return "", false, errors.New("owner lookup failed")
+	}
+	return owner, held, err
+}
+
+func TestGroupsRecheckAfterFailedOwnerLookup(t *testing.T) {
+	p, f := compositionOps(t)
+	m := &unreadableRemoval{serviceFake: f}
+	r, err := headend.NewReconciler(m, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.headend = r
+	if err := putGroups(p, grp("a", [2]byte{1, 1})); err != nil {
+		t.Fatal(err)
+	}
+	m.fail = true
+	failCreate(f, "10.0.0.3/32")
+	if failure := putGroupsKept(t, p, grp("a", [2]byte{3, 3})); failure == "" {
+		t.Fatal("expected a partial write")
+	}
+	wantOwned(t, p, f)
+	m.fail = false
+	failCreate(f, "")
+	if err := f.CreateHeadendV4("10.0.0.1/32", groupEntry(9), bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	putGroupsKept(t, p, grp("a", [2]byte{1, 1}), grp("b", [2]byte{2, 2}))
+	wantOwned(t, p, f, "10.0.0.2/32/2")
 }

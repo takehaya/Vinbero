@@ -521,7 +521,9 @@ map を変え始めた後に apply が失敗したときは、その apply が�
 map で 1 件ずつ確かめ、owner の entry として残っていないものを group の記録から
 外します。記録に残すと、全量 apply がその entry を書き戻し、別の owner がその key を
 取った後は以後の apply がすべて拒否されるためです。確かめるのは消そうとした entry
-だけなので、手間は owner の entry 数によりません。消せなかった entry は記録に残し、
+だけなので、手間は owner の entry 数によりません。owner を読めなかったときは、
+記録を次に適用する前に、その address family の分をもう一度確かめます。
+消せなかった entry は記録に残し、
 削除を再試行します。次に apply が成功するか plugin の entry を取り除くまでは、分けて
 適用する前の全量 apply をしません。失敗した apply が、適用できなかった group の
 ために書いた entry をこの全量 apply が消し、すぐ後のその group の apply がまた書く
@@ -532,10 +534,11 @@ map で 1 件ずつ確かめ、owner の entry として残っていないもの
 失敗すれば消した entry をまた書くためです。この全量 apply が失敗したときは、
 14 秒の間は試し直さず、その後に保留中の group を再試行するとき (event の batch の
 前、GROUPS の commit の後、replay の公開のとき、worker の 15 秒の timer のとき) に
-試し直します。それまでは失敗を group の失敗として表示し続けます。
-replay の削除の失敗とは数えません。
-宣言が source の取り下げで捨てられた group や replay で宣言されなかった group の
-書きかけの entry は、これで消えます。
+試し直します。それまでは失敗を group の失敗として表示します。composition の適用で
+全量 apply が成功したときにもこの表示は消えます。掃除が失敗しても replay は閉じます。
+これで、source が取り下げられた group や replay で宣言されなかった group の
+書きかけの entry が消えます。失敗した composition を新しい宣言が置き換えたときは、
+その宣言が検査で拒否されても掃除します。
 
 まだ適用していない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
 です。key は 512 byte まで、source は group あたり 1,024 個までです。

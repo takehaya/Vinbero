@@ -541,8 +541,9 @@ When an apply fails after it began to change the map, the host looks up, one by 
 the entries that apply was removing, and takes out of the groups' record those the owner no
 longer holds. Kept in the record, they would be written back by a full apply, and once another
 owner takes the key, every later apply would be refused. Only the entries being removed are
-looked up, so the cost does not depend on how many entries the owner has. Entries it could not
-remove stay in the record and their removal is retried. Until the next apply that succeeds or
+looked up, so the cost does not depend on how many entries the owner has. If an owner lookup
+fails, the host retries the check for that address family before applying the record again.
+Entries it could not remove stay in the record and their removal is retried. Until the next apply that succeeds or
 until the plugin's entries are removed, the host does not do the full apply before applying
 groups apart: it would remove entries the failed apply wrote for a group it did not apply, and
 that group's own apply right after would write them again. When there is no group to apply in
@@ -553,10 +554,10 @@ is a full apply when it succeeds, and writes the entries again when it fails. Wh
 apply fails, it is not tried again within 14 seconds; after that, the next retry of the
 pending groups tries it (before an event batch, after a GROUPS commit, when a replay is
 published, or on the worker's 15-second timer). Until then its failure is shown as the group
-failure. It does not count as a failure of a replay's
-removal. This removes the partly written entries of
-a group whose declaration was dropped because its source was withdrawn, or which a replay did
-not declare.
+failure. A successful full apply clears this failure, even if a composition triggered the
+apply. A cleanup failure does not keep a replay open. Cleanup removes the partial writes
+of a group whose source was withdrawn or which a replay omitted. It also runs when a new
+composition supersedes the failed one, even if the new composition fails validation.
 
 The total of not-yet-applied declarations is capped at the same entry count and byte count as
 one GROUPS transaction. Keys are up to 512 bytes, and a group has up to 1,024 sources.

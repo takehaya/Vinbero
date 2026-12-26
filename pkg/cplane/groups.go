@@ -59,10 +59,12 @@ type groupStore struct {
 	// failed (settleUnsureLocked).
 	settleAfter time.Time
 	settleErr   error
-	// unsureByComposition is set when the apply that made the store
-	// unsure was the composition's: its retry writes again what a full
-	// apply of the store would remove.
-	unsureByComposition bool
+	// Only a retry of the same composition would write its partial
+	// outputs again. A newer commit supersedes it even if refused.
+	unsureCompositionSeq uint64
+	// unchecked holds removals whose owner lookup failed after a
+	// partial write. Resolve them before using the record again.
+	unchecked map[AddressFamily][]headend.ID
 	// sources is the plugin's source tracker, which indexes the groups by
 	// the sources they name; nil for a plugin without an input policy. It
 	// is set when the plugin is built and never changes.
@@ -343,9 +345,14 @@ func (t *groupTxn) removing() map[AddressFamily][]headend.ID {
 // full apply writes it back until that removal succeeds. What the declaration names
 // stays as recorded: the failed apply wrote or kept it, and the retry of
 // the declaration writes it. A group left with no outputs goes.
-func (t *groupTxn) dropGone(gone map[headendOutput]bool) {
-	s := t.store
-	for key := range t.next {
+func (s *groupStore) dropGone(gone map[headendOutput]bool) {
+	keys := make(map[string]bool)
+	for o := range gone {
+		if key, ok := s.byOutput[o]; ok {
+			keys[key] = true
+		}
+	}
+	for key := range keys {
 		old := s.groups[key]
 		if old == nil {
 			continue
@@ -409,7 +416,7 @@ func (s *groupStore) condemn(key string, gen uint64) {
 // outside the store. The next declaration is applied in full.
 func (s *groupStore) reset() {
 	s.groups, s.byOutput, s.stamp, s.condemned, s.left = nil, nil, 0, nil, nil
-	s.settleAfter, s.settleErr = time.Time{}, nil
+	s.settleAfter, s.settleErr, s.unsureCompositionSeq, s.unchecked = time.Time{}, nil, 0, nil
 	s.sources.groupsReset()
 }
 
@@ -443,7 +450,7 @@ func (s *groupStore) keepOnly(keep map[string]bool) {
 		delete(s.condemned, key)
 	}
 	s.stamp = 0
-	s.settleAfter, s.settleErr = time.Time{}, nil
+	s.settleAfter, s.settleErr, s.unsureCompositionSeq, s.unchecked = time.Time{}, nil, 0, nil
 }
 
 // keyed is the keys of the groups a GROUPS declaration made, sorted.
