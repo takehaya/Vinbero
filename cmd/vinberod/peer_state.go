@@ -213,9 +213,7 @@ func (plan *bootBGPPeerPlan) pendRuntimeRecords(policies map[string]struct{}, lg
 			plan.pendingPeerGroups[pg.Name] = reason
 		}
 	}
-	plan.allPeerGroups = slices.DeleteFunc(plan.allPeerGroups, func(pg bgp.PeerGroupConfig) bool {
-		return pendingRuntimeRecord(plan.pendingPeerGroups, pg.Name, plan.configPeerGroups, func(c bgp.PeerGroupConfig) bool { return c.Name == pg.Name })
-	})
+	plan.allPeerGroups = withoutPending(plan.configPeerGroups, plan.runtimePeerGroups, plan.pendingPeerGroups, func(pg bgp.PeerGroupConfig) string { return pg.Name })
 	pgIndex := make(map[string]bgp.PeerGroupConfig, len(plan.allPeerGroups))
 	for _, pg := range plan.allPeerGroups {
 		pgIndex[pg.Name] = pg
@@ -226,18 +224,14 @@ func (plan *bootBGPPeerPlan) pendRuntimeRecords(policies map[string]struct{}, lg
 			plan.pendingPeers[p.Key()] = reason
 		}
 	}
-	plan.allPeers = slices.DeleteFunc(plan.allPeers, func(p bgp.PeerConfig) bool {
-		return pendingRuntimeRecord(plan.pendingPeers, p.Key(), plan.configPeers, func(c bgp.PeerConfig) bool { return c.Key() == p.Key() })
-	})
+	plan.allPeers = withoutPending(plan.configPeers, plan.runtimePeers, plan.pendingPeers, bgp.PeerConfig.Key)
 	plan.pendingDynamicNeighbors = make(map[string]string)
 	for _, dn := range plan.runtimeDynamicNeighbors {
 		if reason := runtimeDynamicNeighborPendingReason(dn, pgIndex, plan.pendingPeerGroups); reason != "" {
 			plan.pendingDynamicNeighbors[dn.Prefix] = reason
 		}
 	}
-	plan.allDynamicNeighbors = slices.DeleteFunc(plan.allDynamicNeighbors, func(dn bgp.DynamicNeighborConfig) bool {
-		return pendingRuntimeRecord(plan.pendingDynamicNeighbors, dn.Prefix, plan.configDynamicNeighbors, func(c bgp.DynamicNeighborConfig) bool { return c.Prefix == dn.Prefix })
-	})
+	plan.allDynamicNeighbors = withoutPending(plan.configDynamicNeighbors, plan.runtimeDynamicNeighbors, plan.pendingDynamicNeighbors, func(dn bgp.DynamicNeighborConfig) string { return dn.Prefix })
 	warnPendingRuntimeRecords("BGP peer group", "peer_group", plan.pendingPeerGroups, lg)
 	warnPendingRuntimeRecords("BGP peer", "neighbor", plan.pendingPeers, lg)
 	warnPendingRuntimeRecords("BGP dynamic neighbor", "prefix", plan.pendingDynamicNeighbors, lg)
@@ -284,14 +278,19 @@ func checkConfigRefsToPendingGroups(peers []bgp.PeerConfig, dns []bgp.DynamicNei
 	return nil
 }
 
-// pendingRuntimeRecord reports whether the entry of an all list with key is
-// a pending saved record. A config entry of the same key is never one: the
-// saved record of a key the config declares is pruned before this.
-func pendingRuntimeRecord[T any](pending map[string]string, key string, configs []T, isKey func(T) bool) bool {
-	if _, ok := pending[key]; !ok {
-		return false
+// withoutPending is the all list of one kind of record: the config's
+// records, then the saved ones that are not pending. The merge has already
+// dropped the saved record of every key the config declares, so a key is
+// pending only for a saved record.
+func withoutPending[T any, K comparable](configs, runtime []T, pending map[K]string, key func(T) K) []T {
+	out := make([]T, 0, len(configs)+len(runtime))
+	out = append(out, configs...)
+	for _, r := range runtime {
+		if _, ok := pending[key(r)]; !ok {
+			out = append(out, r)
+		}
 	}
-	return !slices.ContainsFunc(configs, isKey)
+	return out
 }
 
 func warnPendingRuntimeRecords(kind, field string, pending map[string]string, lg *zap.Logger) {

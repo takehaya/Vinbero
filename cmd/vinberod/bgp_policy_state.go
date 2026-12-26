@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"slices"
 
 	"go.uber.org/zap"
 
@@ -122,9 +121,7 @@ func (plan *bootBGPPolicyPlan) pendRuntimeRecords(lg *zap.Logger) {
 			plan.pendingPolicies[p.Name] = reason
 		}
 	}
-	plan.allPolicies = slices.DeleteFunc(plan.allPolicies, func(p bgp.RoutePolicy) bool {
-		return pendingRuntimeRecord(plan.pendingPolicies, p.Name, plan.configPolicies, func(c bgp.RoutePolicy) bool { return c.Name == p.Name })
-	})
+	plan.allPolicies = withoutPending(plan.configPolicies, plan.runtimePolicies, plan.pendingPolicies, func(p bgp.RoutePolicy) string { return p.Name })
 	installed := plan.installedPolicyNames()
 	plan.pendingAssignments = make(map[bgp.PolicyAssignmentKey]string)
 	for _, a := range plan.runtimeAssignments {
@@ -136,12 +133,7 @@ func (plan *bootBGPPolicyPlan) pendRuntimeRecords(lg *zap.Logger) {
 			break
 		}
 	}
-	plan.allAssignments = slices.DeleteFunc(plan.allAssignments, func(a bgp.PolicyAssignment) bool {
-		if _, ok := plan.pendingAssignments[a.Key()]; !ok {
-			return false
-		}
-		return !slices.ContainsFunc(plan.configAssignments, func(c bgp.PolicyAssignment) bool { return c.Key() == a.Key() })
-	})
+	plan.allAssignments = withoutPending(plan.configAssignments, plan.runtimeAssignments, plan.pendingAssignments, bgp.PolicyAssignment.Key)
 	warnPendingRuntimeRecords("BGP route policy", "policy", plan.pendingPolicies, lg)
 	assignments := make(map[string]string, len(plan.pendingAssignments))
 	for key, reason := range plan.pendingAssignments {
