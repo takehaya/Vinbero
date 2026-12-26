@@ -270,24 +270,24 @@ func (s *VrfBgpServer) notifyBindingCommit(prev, updated vrfbgp.Binding, existed
 // under its own lock when its turn comes, so a call after the last edit of
 // a batch covers them all, and of two racing edits the later call sees
 // both.
-func (s *VrfBgpServer) followBindingEdit(mupRDs []string) {
+func (s *VrfBgpServer) followBindingEdit(mupRDs []string, vrfs ...string) {
 	s.followMUPExportRTs(mupRDs...)
 	if s.cplane != nil {
-		s.cplane.ReconcileAdvertised(context.Background())
+		s.cplane.ReconcileAdvertised(context.Background(), vrfs...)
 	}
 }
 
 // commitUnderLock runs commit under s.mu and, when it returns no error,
 // which means a binding was committed, runs followBindingEdit with the RDs
 // it returned after the lock is released.
-func (s *VrfBgpServer) commitUnderLock(commit func() ([]string, error)) error {
+func (s *VrfBgpServer) commitUnderLock(vrf string, commit func() ([]string, error)) error {
 	mupRDs, err := func() ([]string, error) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		return commit()
 	}()
 	if err == nil {
-		s.followBindingEdit(mupRDs)
+		s.followBindingEdit(mupRDs, vrf)
 	}
 	return err
 }
@@ -596,7 +596,11 @@ func (s *VrfBgpServer) VrfBgpBind(
 		mupRDs = append(mupRDs, rds...)
 	}
 	if len(resp.Bound) > 0 {
-		s.followBindingEdit(mupRDs)
+		var names []string
+		for _, b := range resp.Bound {
+			names = append(names, b.GetVrfName())
+		}
+		s.followBindingEdit(mupRDs, names...)
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -690,7 +694,7 @@ func (s *VrfBgpServer) VrfBgpUnbind(
 		resp.UnboundVrfNames = append(resp.UnboundVrfNames, name)
 	}
 	if unbound {
-		s.followBindingEdit(mupRDs)
+		s.followBindingEdit(mupRDs, resp.UnboundVrfNames...)
 	}
 	return connect.NewResponse(resp), nil
 }
@@ -730,7 +734,7 @@ func (s *VrfBgpServer) UpdateBinding(
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	var stored vrfbgp.Binding
-	err = s.commitUnderLock(func() ([]string, error) {
+	err = s.commitUnderLock(binding.VRFName, func() ([]string, error) {
 		if _, existed := s.mgr.Get(binding.VRFName); !existed {
 			// UpdateBinding is by name "update" and the design table reserves
 			// row-creation semantics for VrfBgpBind. Reject typoed --vrf names
@@ -767,7 +771,7 @@ func (s *VrfBgpServer) BatchModifyRouteTargets(
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("vrf_name is required"))
 	}
 	var stored vrfbgp.Binding
-	err := s.commitUnderLock(func() ([]string, error) {
+	err := s.commitUnderLock(vrfName, func() ([]string, error) {
 		b, ok := s.mgr.Get(vrfName)
 		if !ok {
 			return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("binding %q not found", vrfName))
@@ -927,7 +931,7 @@ func (s *VrfBgpServer) mutateOne(vrfName string, mutate func(*vrfbgp.Binding) er
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("vrf_name is required"))
 	}
 	var stored vrfbgp.Binding
-	err := s.commitUnderLock(func() ([]string, error) {
+	err := s.commitUnderLock(vrfName, func() ([]string, error) {
 		b, ok := s.mgr.Get(vrfName)
 		if !ok {
 			return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("binding %q not found", vrfName))

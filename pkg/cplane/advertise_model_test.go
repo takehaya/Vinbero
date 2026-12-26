@@ -132,9 +132,6 @@ type mWant struct {
 	prefix, vrf string
 	sid         netip.Addr
 	bound       bool
-	// locOK is whether the SID's locator was registered when the route was
-	// last resolved (devLocator).
-	locOK bool
 }
 
 type modelState struct {
@@ -201,11 +198,8 @@ type modelState struct {
 	draining   map[netip.Addr]bool
 	locators   map[string]bool
 	bLease     map[string]bool // keys ownerB holds
-	// leaseWait: ownerB let go of a key a route of the plugin waits for,
-	// which goes out at the next retry (devLeaseWake).
-	leaseWait bool
-	operator  map[string]bool // keys a producer without a lease holds
-	bHeadend  bool
+	operator   map[string]bool // keys a producer without a lease holds
+	bHeadend   bool
 	// Injected failures, which stop at heal.
 	failAdv, failWd map[string]bool // by prefix
 	failFwd         bool
@@ -435,17 +429,9 @@ func (s *modelState) accept(d mDecl, addr map[string]netip.Addr) {
 	s.standing = s.standing[:0:0]
 	for _, r := range d.routes {
 		sid := addr[r.sid]
-		s.standing = append(s.standing, mWant{prefix: r.prefix, vrf: r.vrf, sid: sid, locOK: s.locators[s.sidLocator[sid]]})
+		s.standing = append(s.standing, mWant{prefix: r.prefix, vrf: r.vrf, sid: sid})
 	}
 	s.hasStanding = true
-}
-
-// resolve re-resolves the routes, as a binding edit, a drain or a
-// publication does: it refreshes what devLocator remembers.
-func (s *modelState) resolve() {
-	for i := range s.standing {
-		s.standing[i].locOK = s.locators[s.sidLocator[s.standing[i].sid]]
-	}
 }
 
 // editBinding is an operator's binding edit, as the server reports it.
@@ -458,6 +444,12 @@ func (s *modelState) editBinding(vrf, rd string) {
 	} else {
 		s.bound[vrf] = rd
 	}
+	s.resourcesChanged()
+}
+
+// Until compositions share the route index a locator edit, like a
+// binding edit, can trigger a rebuild of the last composition.
+func (s *modelState) resourcesChanged() {
 	if s.seen == nil {
 		s.rebuildForgotten()
 		s.thaw()
@@ -479,9 +471,6 @@ func (s *modelState) editBinding(vrf, rd string) {
 		} else {
 			s.frozen, s.freezePending, s.compValid = map[string]string{}, false, false
 		}
-	}
-	if s.seen == nil {
-		s.resolve()
 	}
 }
 
@@ -621,9 +610,6 @@ func (s *modelState) expected() map[string]string {
 	for _, w := range s.standing {
 		rd, ok := bound[w.vrf]
 		locOK := s.locators[s.sidLocator[w.sid]]
-		if s.today.has(devLocator) {
-			locOK = w.locOK
-		}
 		if !s.scope[w.vrf] || !ok || !s.owns(w.sid) || !locOK {
 			continue
 		}
@@ -667,7 +653,6 @@ func (s *modelState) publish(now sidAddrs) {
 	if edited {
 		// The publication applies the edit that waited for it.
 		s.seen = nil
-		s.resolve()
 	}
 	defer func() {
 		if edited {
@@ -698,12 +683,6 @@ func (s *modelState) retry() {
 	}
 	if s.cleanupOwed && !s.anyFailWd() {
 		s.cleanupOwed = false
-	}
-	s.leaseWait = false
-	if !s.fromComp && slices.ContainsFunc(s.standing, func(w mWant) bool { return !w.locOK }) {
-		// A route whose locator was not registered when it resolved left
-		// the re-derivation owed, and the retry resolves every route.
-		s.resolve()
 	}
 	if s.compFailed && s.live() && !s.compApplyFails(mDecl{routes: s.standingRoutes(), fwd: s.fwd}, nil) {
 		// The retry applies the composition whole.
@@ -994,7 +973,7 @@ func (w *modelWorld) setRD(vrf, rd string) {
 	} else {
 		w.bindings.set(vrf, vrfbgp.Binding{VRFName: vrf, RD: rd, ExportRTs: []string{map[string]string{mVRFA: mRDA, mVRFB: mRDB}[vrf]}}.Normalize())
 	}
-	w.m.ReconcileAdvertised(context.Background())
+	w.m.ReconcileAdvertised(context.Background(), vrf)
 }
 
 // wireOf is what the plugin has on the wire: every route but ownerB's.
@@ -1126,12 +1105,7 @@ var modelEvents = []modelEvent{
 				// drained SID and fails after the routes were withdrawn.
 				s.standing, s.compValid = nil, false
 			}
-			if s.fromComp {
-				// Only a composition's rebuild re-resolves the
-				// routes; an ADVERTISE declaration loses only what
-				// names the drained SID.
-				s.resolve()
-			}
+
 		}},
 	{name: "replay begins", id: "E7", strict: true,
 		real: func(w *modelWorld) { w.p.beginInputReplay() },
@@ -1215,11 +1189,17 @@ var modelEvents = []modelEvent{
 		real:  func(w *modelWorld) { w.commitDuringEdit(declC2, mVRFA, mRDA2) },
 		model: func(s *modelState, o modelObs) { s.editThenCommit(mVRFA, mRDA2, declC2, o.addr) }},
 	{name: "locator second removed", id: "E19",
-		real:  func(w *modelWorld) { w.setLocator("second", false) },
-		model: func(s *modelState, _ modelObs) { s.locators["second"] = false }},
+		real: func(w *modelWorld) {
+			w.setLocator("second", false)
+			w.m.ReconcileLocator(context.Background(), "second")
+		},
+		model: func(s *modelState, _ modelObs) { s.locators["second"] = false; s.resourcesChanged() }},
 	{name: "locator second added", id: "E19",
-		real:  func(w *modelWorld) { w.setLocator("second", true) },
-		model: func(s *modelState, _ modelObs) { s.locators["second"] = true }},
+		real: func(w *modelWorld) {
+			w.setLocator("second", true)
+			w.m.ReconcileLocator(context.Background(), "second")
+		},
+		model: func(s *modelState, _ modelObs) { s.locators["second"] = true; s.resourcesChanged() }},
 	{name: "owner B takes a key", id: "lease",
 		real: func(w *modelWorld) {
 			_, _ = w.p.advertise.Apply(context.Background(), ownerB, []AdvertisedRoute{{
@@ -1235,11 +1215,11 @@ var modelEvents = []modelEvent{
 			return ""
 		}},
 	{name: "owner B lets the key go", id: "lease",
-		real: func(w *modelWorld) { _, _ = w.p.advertise.Apply(context.Background(), ownerB, nil, unlimited) },
+		real: func(w *modelWorld) {
+			_, _ = w.p.advertise.Apply(context.Background(), ownerB, nil, unlimited)
+			w.p.retryAdvertiseReconcile()
+		},
 		model: func(s *modelState, _ modelObs) {
-			if s.bLease[bKey] && !s.fromComp && s.today.has(devLeaseWake) {
-				s.leaseWait = true
-			}
 			delete(s.bLease, bKey)
 		}},
 	{name: "a producer without a lease holds a key", id: "C-183",
@@ -1636,7 +1616,7 @@ func checkStep(st modelStep, before, s *modelState, l modelLeft, step int) []mod
 		}
 	}
 	quiet := len(s.failAdv) == 0 && len(s.failWd) == 0 && !s.failFwd && len(l.keys) == 0 && !l.fwd && !*l.stopped && !s.vague &&
-		!s.compFailed && !s.leaseWait
+		!s.compFailed
 	if quiet {
 		// Nothing failed, is left from a failure or waits for a retry:
 		// what the model wants is on the wire now.
@@ -1958,14 +1938,12 @@ const (
 	devFlap deviationSet = 1 << iota
 	devWhole
 	devCheckLate
-	devLocator
 	devReplayWait
 	devRefusedRebuild
 	devRebuildUnowned
 	devCompHeld
 	devRebuildNothing
 	devRefusedSupersedes
-	devLeaseWake
 )
 
 // knownDeviations is indexed by bit position. A pull request that removes a
@@ -1979,9 +1957,6 @@ var knownDeviations = []deviation{
 	{id: "C-167", name: "check late", what: "a composition refused for a headend another owner holds has withdrawn every route of the owner first, " +
 		"and they stay off while it is refused",
 		strict: true, repro: "compose C1 -> owner B takes a headend -> compose a taken headend"},
-	{id: "new", name: "locator", what: "nothing re-resolves the routes when a locator is removed or registered: a route naming a SID in a removed " +
-		"locator stays on the wire until a binding edit, a composition's rebuild or a new declaration",
-		repro: "local SIDs s2 moved -> advertise A1 -> locator second removed"},
 	{id: "new", name: "replay wait", doc: "ja:1022-1024", what: "during a replay a binding edit to a plugin that committed or applied a composition waits for the " +
 		"publication, also for its ADVERTISE routes, and the routes keep the old RD or the unbound VRF meanwhile",
 		strict: true, repro: "compose C1 -> replay begins -> vpn-a new RD"},
@@ -2005,9 +1980,6 @@ var knownDeviations = []deviation{
 		"before it, stale, and the retry or the publication drops it; the standing ADVERTISE declaration is superseded " +
 		"too, so a binding edit or its retry only withdraws what moved or was unbound until the refused composition is gone",
 		strict: true, repro: "advertise of 10.1 fails -> advertise A1 -> compose out of scope"},
-	{id: "new", name: "lease wake", what: "a route of an ADVERTISE declaration that waits for a key another owner holds goes out at the next " +
-		"retry after the owner lets the key go, not when it does",
-		repro: "owner B takes a key -> advertise A2 -> owner B lets the key go"},
 }
 
 // Not reached by this world: C-160 needs an opaque route that carries an RD.

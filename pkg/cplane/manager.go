@@ -712,9 +712,22 @@ func newNamedAdvertiseSet(cfg ManagerConfig, leases *Leases) *AdvertiseSet {
 // The daemon calls it after a binding changes. Failures are logged per
 // plugin rather than returned: one plugin that cannot reconcile must not
 // stop the others from following the edit.
-func (m *Manager) ReconcileAdvertised(ctx context.Context) {
+func (m *Manager) ReconcileAdvertised(ctx context.Context, vrfs ...string) {
+	m.reconcileRoutes(ctx, "", vrfs)
+}
+
+// ReconcileLocator refreshes routes covered by a locator grant after its
+// registration or removal.
+func (m *Manager) ReconcileLocator(ctx context.Context, name string) {
+	m.reconcileRoutes(ctx, name, nil)
+}
+
+func (m *Manager) reconcileRoutes(ctx context.Context, locator string, vrfs []string) {
 	m.eachPluginUntilStable(func(p *plugin) {
-		withdrawn, err := p.ops.ReconcileAdvertised(ctx)
+		if locator != "" && (p.ops.guard == nil || !slices.Contains(p.ops.guard.scope.Locators, locator)) {
+			return
+		}
+		withdrawn, err := p.ops.ReconcileAdvertised(ctx, vrfs...)
 		if err != nil {
 			m.logger.Error("could not re-derive what a plugin advertises after a VRF binding changed",
 				zap.String("plugin", p.name), zap.Error(err))
@@ -2012,6 +2025,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 
 	// What is still queued when the plugin is stopped goes nowhere: a
 	// stopped plugin's instance is not called again.
+	ops.routeWake = p.worker.routeWake
 	p.worker.halted = p.isDead
 	if policy != nil {
 		p.worker.maxBatchEvents = policy.maxBatchEvents

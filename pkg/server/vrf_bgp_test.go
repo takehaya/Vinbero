@@ -1501,7 +1501,8 @@ func (f *fakeCplane) Stats() []cplane.PluginStats                         { retu
 func (f *fakeCplane) StatsFor(string) (cplane.PluginStats, bool)          { return cplane.PluginStats{}, false }
 func (f *fakeCplane) Unrestored() []cplane.UnrestoredPlugin               { return nil }
 func (f *fakeCplane) Forget(string) error                                 { return f.forgetErr }
-func (f *fakeCplane) ReconcileAdvertised(context.Context) {
+func (f *fakeCplane) ReconcileLocator(context.Context, string)            {}
+func (f *fakeCplane) ReconcileAdvertised(context.Context, ...string) {
 	f.reconciles++
 	if f.vrfMu == nil {
 		return
