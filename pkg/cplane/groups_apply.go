@@ -388,7 +388,8 @@ func (p *PluginOps) applyApartLocked(sets [][]groupDeclared) []error {
 // and gives up goes with it, so a swap between two groups is not split into
 // two halves that each find the other's entry taken. A group naming an
 // entry its holder keeps is not joined to it: the holder applies, and the
-// claim fails on its own.
+// claim fails on its own. The sets come in the order they are applied,
+// those that free the most entries first (shrinkingFirst).
 func (p *PluginOps) groupComponents(items []groupDeclared) [][]groupDeclared {
 	index := make(map[string]int, len(items))
 	names := make([]map[headendOutput]bool, len(items))
@@ -428,7 +429,51 @@ func (p *PluginOps) groupComponents(items []groupDeclared) [][]groupDeclared {
 	for _, r := range roots {
 		out = append(out, byRoot[r])
 	}
+	p.shrinkingFirst(out)
 	return out
+}
+
+// shrinkingFirst orders sets by the entries each adds to what the plugin
+// holds, fewest first, keeping the order of sets that add as many. A set
+// adds the entries it names that no group holds now, and frees those its
+// groups hold and it no longer names; an entry it takes from a group
+// outside it (a restored group it takes over) adds nothing. A removal or a
+// group that shrinks then frees its entries before a group that grows is
+// checked against the quota: under a full quota, a declaration that swaps
+// entries between groups apart would otherwise have every addition
+// refused while the old entries were still there, and leave none of
+// either until the retry.
+func (p *PluginOps) shrinkingFirst(sets [][]groupDeclared) {
+	type grown struct {
+		set []groupDeclared
+		n   int
+	}
+	order := make([]grown, len(sets))
+	for i, set := range sets {
+		order[i].set = set
+		named := map[headendOutput]bool{}
+		for _, g := range set {
+			maps.Copy(named, groupOutputs(g))
+		}
+		for o := range named {
+			if _, held := p.groups.byOutput[o]; !held {
+				order[i].n++
+			}
+		}
+		for _, g := range set {
+			if old := p.groups.groups[g.key]; old != nil {
+				for o := range old.headends {
+					if !named[o] {
+						order[i].n--
+					}
+				}
+			}
+		}
+	}
+	slices.SortStableFunc(order, func(a, b grown) int { return a.n - b.n })
+	for i := range order {
+		sets[i] = order[i].set
+	}
 }
 
 // groupOutputs is the entries g names, by their stored key. An entry whose
