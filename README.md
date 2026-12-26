@@ -26,9 +26,11 @@ https://github.com/takehaya/Vinbero-legacy/tree/master) has become outdated, so 
 
 The fastest way to get `vinberod` and `vinbero` is the one-liner installer,
 which pulls the latest GitHub release and drops both binaries into
-`/usr/local/bin`. It needs `curl`, `jq`, and `install` available. Checksum
-verification uses `sha256sum` when present and is skipped otherwise, and
-`--with-sdk` additionally needs `tar`.
+`/usr/local/bin`. Releases after v0.1.1 also publish `vinbero-cni` as a separate
+asset; until then build it (see [CNI plugin](#cni-plugin)). The installer needs
+`curl`, `jq`, and `install` available.
+Checksum verification uses `sha256sum` when present and is skipped otherwise,
+and `--with-sdk` additionally needs `tar`.
 
 ```bash
 # Latest release
@@ -47,14 +49,16 @@ see below.
 ### Build
 
 ```bash
-make protobuf-gen
-make bpf-gen
+# make protobuf-gen   # only after editing proto/
+# make bpf-gen        # only after editing src/
 make build
 ```
 
-This produces two binaries:
+This produces four binaries under `out/bin/`:
 - `out/bin/vinberod` — SRv6 daemon (XDP/TC dataplane + Connect RPC server)
 - `out/bin/vinbero` — CLI client for managing the daemon
+- `out/bin/vinbero-cni` — CNI plugin binary (install as `/opt/cni/bin/vinbero`; see [`docs/design/en/cni.md`](./docs/design/en/cni.md))
+- `out/bin/vinbero-ecmpdemo` — ECMP demo helper
 
 ### Run
 
@@ -114,7 +118,7 @@ vinbero hv4 list --all-vrfs            # every VRF; without it the global VRF (-
 vinbero hl2 create --interface eth1 --vlan-id 100 --src-addr fc00::1 --segments fc00::100,fc00::200 --bd-id 100
 
 # BUM flood peers
-vinbero peer create --bd-id 100 --src-addr fc00::1 --segments fc00::100,fc00::200
+vinbero peer create --bd-id 100 --src-addr fc00::1 --remote-src-addr fc00::200 --segments fc00::100,fc00::200
 
 # FDB (MAC address table)
 vinbero fdb list
@@ -178,14 +182,23 @@ Three cases are outside the reach of the completion script:
 
 | Command | Alias | Description |
 |---------|-------|-------------|
-| `sid-function` | `sid` | SRv6 SID endpoint functions (End, End.DT4, End.DT2, etc.) |
+| `sid-function` | `sid` | SRv6 SID endpoint functions (End, End.DT4, End.DT2, etc.) and SID holds (`sid hold`) |
 | `headend-v4` | `hv4` | SRv6 Headend for IPv4 (H.Encaps) |
-| `headend-v6` | `hv6` | SRv6 Headend for IPv6 (H.Encaps) |
+| `headend-v6` | `hv6` | SRv6 Headend for IPv6 (H.Encaps, H.Insert) |
 | `headend-l2` | `hl2` | SRv6 Headend for L2 frames (H.Encaps.L2) |
 | `bd-peer` | `peer` | Bridge Domain remote PE management |
-| `vrf` | | Linux VRF device management |
+| `es` | `ethernet-segment` | RFC 7432 Ethernet Segment (ESI) management |
+| `vrf` | | VRF devices, bridge / IRB facets, and ingress access circuits |
+| `device` | | Attach and detach interfaces on the data plane at runtime |
+| `locator` | `loc` | SRv6 locator management |
+| `vrf-bgp` | `vbgp` | VRF-to-BGP route-target bindings |
+| `bgp` | | BGP peers, peer groups, route policies, authentication, BFD, and local routes |
+| `sr-policy` | `srp` | Color-based SR Policy management |
+| `mup` | | Local BGP MUP routes (SAFI 85) |
 | `fdb` | | FDB (MAC address table) entries |
 | `vlan-table` | `vt` | VLAN cross-connect table for End.DX2V |
+| `headend-group` | `hgroup` | Inspect ECMP path groups resolved by the headend |
+| `prober` | | Inspect the SRv6 liveness prober |
 | `stats` | | Global and per-slot packet statistics |
 | `plugin` | | Register / unregister BPF plugins; manage control-plane plugins with `plugin cplane` |
 | `completion` | | Shell completion scripts |
@@ -273,23 +286,27 @@ See [`sdk/README.md`](./sdk/README.md) for the full SDK reference.
 
 ## CNI plugin
 
-`vinbero-cni` connects Kubernetes pods to a Vinbero VRF as a
-[Multus](https://github.com/k8snetworkplumbingwg/multus-cni) secondary
-network (L3 mode, IPv4). Each NetworkAttachmentDefinition maps to one VRF:
-the plugin creates a veth per pod, puts the host end on the XDP data plane
-through the node's `vinberod`, and installs the pod's /32 into the VRF table
-so `vinberod` advertises it as VPNv4. Pods on other nodes are reached over
-SRv6 (End.DT4). The primary CNI keeps handling ClusterIP, DNS and
-NetworkPolicy. Pods in different VRFs do not reach each other, so networks
-in different VRFs may use the same subnet (see cni.md for the conditions).
+`vinbero-cni` connects Kubernetes pods to a Vinbero VRF (L3 mode, VPNv4 /32
+routes over End.DT4) or to an EVPN bridge domain (`mode: "l2"`, EVPN RT2/RT3
+over End.DT2/DT2M) as a [Multus](https://github.com/k8snetworkplumbingwg/multus-cni)
+secondary network (IPv4 IPAM). In L3 mode, each NetworkAttachmentDefinition
+maps to one VRF: the plugin creates a veth per pod, puts the host end on the
+XDP data plane through the node's `vinberod`, and installs the pod's /32 into
+the VRF table so `vinberod` advertises it as VPNv4. In L2 mode, pods share a
+stretched Ethernet segment across nodes over SRv6 EVPN. The primary CNI keeps
+handling ClusterIP, DNS and NetworkPolicy. Pods in different VRFs or bridge
+domains do not reach each other, so separate tenants may use the same subnet
+(see [`docs/design/en/cni.md`](./docs/design/en/cni.md) for the conditions).
 
 1. Give every node an IPv6 underlay: a loopback address, routes to the other
    nodes' loopbacks and locators, and IP forwarding enabled.
-2. Install the binary on every node as `/opt/cni/bin/vinbero`.
-3. Run `vinberod --bgp-enabled` with `bgp.global.auto_advertise: true`,
-   `bgp.global.listen_port: 179`, a locator, the VPNv4 peers and, ideally, the
-   VRF and its binding (`redistribute: [static]`) in its config.
-4. Create a NetworkAttachmentDefinition:
+2. Copy `out/bin/vinbero-cni` (from `make build`; releases after v0.1.1 also
+   publish it) onto every node as `/opt/cni/bin/vinbero`.
+3. Run `vinberod --bgp-enabled` with `bgp.global.auto_advertise: true` (or
+   `evpn_auto_advertise: true` for L2 mode), `bgp.global.listen_port: 179`, a
+   locator, the VPNv4 or EVPN peers, the bridge domain (`vrfs.entries[].bridge`,
+   required in L2 mode), and ideally the VRF and its binding in its config.
+4. Create a NetworkAttachmentDefinition (L3 mode shown below):
 
 ```yaml
 apiVersion: k8s.cni.cncf.io/v1
@@ -309,9 +326,10 @@ spec:
     }
 ```
 
-See [`docs/design/en/cni.md`](./docs/design/en/cni.md) for every field, the
-ADD/DEL sequence, the node setup, the `vinberod` config and the current limits, and
-[`examples/cni-l3/`](./examples/cni-l3/) for a two-node run without Kubernetes.
+See [`docs/design/en/cni.md`](./docs/design/en/cni.md) for every field, L3 and
+L2 modes, the ADD/DEL sequence, the node setup, the `vinberod` config and the
+current limits, and [`examples/cni-l3/`](./examples/cni-l3/) and
+[`examples/cni-l2/`](./examples/cni-l2/) for two-node runs without Kubernetes.
 
 ## Examples
 

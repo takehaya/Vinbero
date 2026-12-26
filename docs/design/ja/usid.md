@@ -224,6 +224,31 @@ BGP からの経路は `pkg/bgp/apply` の applier 経由で headend map に入�
 
 BGP へ渡す SID Structure sub-sub-TLV は locator の長さで、F3216 なら LBL/LNL/FL/AL = 32/16/16/0 です。これは locator が払い出す service SID の構造であって、uN / uA 自身の構造ではありません。RFC 9252 の AL は behavior が実際に使う argument 幅で、合計が 128 になる必要はありません。
 
+### 自動の function の範囲 (GIB / LIB)
+
+RFC 9800 の Section 5 は、block の C-SID の値を、どのノードでも同じ意味を持つ GIB (uN と uT の node C-SID) と、1 つのノードの中でだけ意味を持つ LIB に分けてよいとしています。Section 9.2 は、NEXT-C-SID の End.X、End.T、End.DT*、End.DX* を LIB に置くよう勧めています。ほかのノードの node C-SID と同じ値の function は、その node C-SID を覆い隠します。ノード b002 で function 0x0011 の uA は blk:b002:0011::/64 に入り、uN の blk:b002::/48 より長く一致します。そのため、ノード 0011 へ向かう container [b002, 0011, ...] は、shift されずに uA へ渡ります。uDT4 が blk:b002:0011::/128 にあれば、0x0011 が最後の C-SID の container はそこに入ります。
+
+そこで、config や create の要求が `function_auto_start` と `function_auto_end` のどちらも指定しない uSID locator は、LIB の帯 0xE000〜0xFDFF (F3232 では 0xE0000000〜0xFDFFFFFF) から function を渡します。0xFE00 以上は、手で pin する function のために空けておきます。ほかの実装の `usid-f3216` 形式 (明示の LIB は 0xFE00 から、W-LIB は 0xFFF0 から) と同じ分け方です。block のノードは 0xE000 より下で番号付けしてください。classic と REPLACE-C-SID の locator は 16〜65534 のままです。function が 16 bit より狭いときは、範囲は function の最大値の手前で終わります (8 bit なら 16〜254)。16 が入らないときは 1 から始まります。設定は [configuration.md の bgp.locators[]](configuration.md#bgplocators) を参照してください。
+
+重なりは log で警告し、拒否はしません。前の版に向けて書いた範囲が動き続ける必要があるからです。
+
+- 登録のとき、uSID locator の自動の範囲が、同じ block の uSID locator (自分を含む) の node C-SID を含む場合
+- uSID locator で 0xE000 (F3232 では 0xE0000000) より下の function が使われている場合。locator ごとに 1 回だけで、自動で渡したもの、再起動の後に取り戻したもの、手で pin したもの、plugin が予約したもののうち最初の 1 つで警告します
+
+受け取った経路は検査しません。相手の SID の node C-SID が手元で使用中の function と一致するかを見るには、受け取った経路ごとに allocator を引き、すでに出した警告の記録を持つ必要があるからです。
+
+帯には 7,680 個の function が入ります。それより多く使うノードは、たとえば `function_auto_start: 0xe000` と `function_auto_end: 0xfffe` のように両方の境界を書きます。domain がノードをほかの値で番号付けしているなら、0xE000 より下の範囲でもかまいません。片方の境界だけを書くと、書いていない境界は uSID locator でも 16 または 65534 と読みます。そのため `function_auto_end: 0xfffe` だけでは 16〜65534 に戻り、その function は node C-SID と一致しえます。範囲がいっぱいになると、自動の割り当ては、locator の名前、その範囲、2 つの設定の名前を含み、両方を書くよう求めるエラーで失敗します。
+
+#### 前の版からの upgrade
+
+前の版は、範囲を書いていない `bgp.locators[]` の locator と、範囲の flag なしで `vinbero locator create` で作った locator に 16〜65534 を与えていました。upgrade の後は次のようになります。
+
+- `bgp.locators[]` の uSID locator で `function_auto_start` と `function_auto_end` を書いていないものは、新しい function を 0xE000 から渡します。前の版が割り当てた service SID は、最初の起動で値を保ちます。graceful restart が pin された map から取り戻すものと、state file の `service_sids` が VRF や bridge domain について記録しているものです ([persistence.md](persistence.md#auto-advertise-の-service-sid))。そのため、それらの経路は撤回されず、広告し直されることもありません。locator には両方の帯の function が混ざり、log はその locator について 1 回警告します。前の範囲を保つには `function_auto_start: 16` と `function_auto_end: 65534` を書きます。このときは、起動のたびに LIB の帯より下の function が使われているという警告が log に出ます。範囲が block の uSID locator の node C-SID を含めば、その警告も出ます
+- 範囲を明示した locator と、API で作って state file に保存された locator は、範囲が変わりません。意味が変わるのは、`bgp.locators[]` に `0` と `0` を両方書いた場合だけです。前の版は書いた 0 を書いていないものとして読んだので、これは 16〜65534 になりました。これからは自動の割り当てなしを意味します。片方の境界だけに書いた 0 は、今も 16 または 65534 と読みます
+- 範囲のない uSID locator では、手で pin した 0xE000〜0xFDFF の function が、自動で渡した function とぶつかることがあります。前の版では自動の SID は 16 から始まりましたが、これからは起動時に作る service SID などが 0xE000 から先に取ります。そのため、その後に登録する pin した function は使用中として失敗します。function は、既定の帯が空けている 0xFE00 以上に pin してください
+- 範囲が 0 と 0 の locator は、自動では何も渡しません。前の版では、classic の locator と、node の bit が 0 でない REPLACE-C-SID の locator は、function 0 を 1 回だけ渡していました
+- どちらの境界も指定しない create の要求 (`LocatorCreate`、`vinbero locator create`) は、behavior の既定を受け取ります。前の版では、境界のない `LocatorCreate` の要求は 0〜0 になり、その locator は、classic の locator と、node の bit が 0 でない REPLACE-C-SID の locator の function 0 のほかには自動で何も渡しませんでした。一方、2 つの flag を省いた `vinbero locator create` は 0x10〜0xFFFE を送っていたので、そうして作る uSID locator はこれからは LIB の帯を使います。flag を 1 つだけ指定したときは、もう片方は今も 0x10 または 0xFFFE です。前の版の vinberod は 2 つの flag のない create を 0〜0 にするので、daemon をまだ upgrade していないときは 2 つとも指定します。前の proto から作った client は 0 の field を送らないので、その 0 と 0 はこれからは未指定と読まれます。自動の割り当てのない locator を作るには、field が `optional` になったこの proto から作った client で 0 と 0 を送ります。たとえば `vinbero locator create --function-auto-start 0 --function-auto-end 0` です
+
 ### SID function の登録
 
 uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加えて `locator_ref` からも登録できます。`locator_ref` がどの形で SID を実体化するかは、action と locator の behavior で決まります。
