@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"fmt"
+	"slices"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -272,10 +273,14 @@ func (m *Manager) noteReplayPublished(p *plugin) {
 // host took every GROUPS transaction since the replay began, the refusal
 // shown in the output state ends here, and whole reports it. An epoch with
 // nothing to remove (the plugin holds no keyed group and has none pending)
-// ends here too, as there is nothing a statement could decide. Otherwise,
-// if the plugin has not stated its declaration complete, it is now in the
-// unstated state: what it held stays installed until it states it;
-// unstated reports whether that state began with this replay.
+// ends here too, as there is nothing a statement could decide. One with
+// nothing but groups the host holds stays open, for a later statement to end
+// them, but is not unstated: they have a bound of their own
+// (groups_restored.go, outputs_kept.go), and a plugin that declares no groups
+// owes no statement. Otherwise, if the plugin has not stated its declaration
+// complete, it is now in the unstated state: what it held stays installed
+// until it states it; unstated reports whether that state began with this
+// replay.
 func (p *PluginOps) settleReplay() (unstated, whole bool) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
@@ -295,9 +300,13 @@ func (p *PluginOps) settleGroupEpochLocked() bool {
 	if !p.groupEpoch || p.groupComplete || !p.groupsLiveLocked() {
 		return false
 	}
-	if len(p.groups.keyed()) == 0 && len(p.groupDecl) == 0 {
+	keyed := p.groups.keyed()
+	if len(keyed) == 0 && len(p.groupDecl) == 0 {
 		p.groupEpoch, p.groupEpochKeys = false, nil
 		p.endUnstatedLocked()
+		return false
+	}
+	if len(p.groupDecl) == 0 && !slices.ContainsFunc(keyed, func(key string) bool { return !isRestoredKey(key) }) {
 		return false
 	}
 	began := !p.groupUnstated

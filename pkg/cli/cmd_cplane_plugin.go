@@ -32,9 +32,11 @@ func cplaneSubcommand() *cli.Command {
 				Name:  "register",
 				Usage: "Register or upgrade a control-plane plugin",
 				Description: "Registering a name that is already running replaces that instance.\n" +
-					"Compatible forwarding state can be retained while the new instance replays.\n" +
-					"Changes to authorization or context configuration can remove old state first.\n" +
-					"Replacement does not guarantee loss-free handoff.\n" +
+					"What the new registration no longer allows is removed at once.\n" +
+					"With an input policy, an unchanged registration that inherits the groups and\n" +
+					"their sources starts no timer. Otherwise the host keeps eligible outputs until\n" +
+					"the new declarations take effect, for up to 5 seconds or stale_seconds if longer.\n" +
+					"An unrecovered input failure forces removal before replay.\n" +
 					"Without --wasm, run the native implementation selected by --native or --name.\n" +
 					"An omitted native version is resolved by the daemon.",
 				Flags: []cli.Flag{

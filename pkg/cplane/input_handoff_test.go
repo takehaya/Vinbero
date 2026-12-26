@@ -22,16 +22,18 @@ type handoffSource struct {
 
 func (s *handoffSource) setGate(entered, release chan struct{}) {
 	s.mu.Lock()
-	s.entered, s.release = entered, release
+	s.entered, s.release, s.enteredOnce = entered, release, sync.Once{}
 	s.mu.Unlock()
 }
 
 func (s *handoffSource) SnapshotTo(f []bgp.Family, h bgp.RouteHandler) error {
 	s.mu.Lock()
 	entered, release := s.entered, s.release
-	s.mu.Unlock()
 	if entered != nil {
 		s.enteredOnce.Do(func() { close(entered) })
+	}
+	s.mu.Unlock()
+	if entered != nil {
 		<-release
 	}
 	return s.compositionSource.SnapshotTo(f, h)
@@ -57,7 +59,9 @@ func (f *handoffMaps) CreateHeadendV4In(v uint32, prefix string, entry *bpf.Head
 }
 
 func (f *handoffMaps) DeleteMupUplinkV4Owned(id uint32, ep string, teid uint32, bits uint8, owner bpf.OwnerTag) error {
+	f.mu.Lock()
 	f.uplinkDeletes++
+	f.mu.Unlock()
 	return f.serviceFake.DeleteMupUplinkV4Owned(id, ep, teid, bits, owner)
 }
 
@@ -168,7 +172,7 @@ func TestInputHandoffRetainsForwardingUntilReplay(t *testing.T) {
 }
 
 func TestInputHandoffRevocationStillFlushes(t *testing.T) {
-	for _, change := range []string{"policy", "scope", "capability", "limits", "restore", "input_fault", "output_fault", "cleanup_pending", "dead"} {
+	for _, change := range []string{"policy", "capability", "restore", "input_fault", "cleanup_pending", "dead"} {
 		t.Run(change, func(t *testing.T) {
 			f := &handoffMaps{serviceFake: newServiceFake()}
 			src := &handoffSource{compositionSource: &compositionSource{newFakeSource()}}
@@ -191,12 +195,8 @@ func TestInputHandoffRevocationStillFlushes(t *testing.T) {
 			switch change {
 			case "policy":
 				next.Input.Contexts[0].Grants[0].RouteTargets = []string{"65000:8"}
-			case "scope":
-				next.Scope, _ = ParseScope(ScopeSpec{HeadendPrefixes: []string{"192.0.2.0/24"}})
 			case "capability":
 				delete(next.Capabilities, wasm.CapMUP)
-			case "limits":
-				next.Limits.CallTimeout = time.Second
 			case "restore":
 				m.Close(context.Background())
 				m = handoffManager(t, src, f, store)
@@ -210,11 +210,6 @@ func TestInputHandoffRevocationStillFlushes(t *testing.T) {
 				p := m.plugins["handoff"].ops
 				p.mu.Lock()
 				p.inputCleanupPending = true
-				p.mu.Unlock()
-			case "output_fault":
-				p := m.plugins["handoff"].ops
-				p.mu.Lock()
-				p.outputFailure = "injected failure"
 				p.mu.Unlock()
 			}
 			if change == "policy" || change == "capability" {
