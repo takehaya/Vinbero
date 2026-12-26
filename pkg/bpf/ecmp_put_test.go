@@ -91,7 +91,7 @@ func TestPutEcmpGroupValidation(t *testing.T) {
 		case c.is == nil && (err == nil || err.Error() != c.want):
 			t.Errorf("%s: err = %v, want %q", c.name, err, c.want)
 		}
-		if want := ecmpPathDsts(c.paths); len(want) > 0 && (len(notified) != 1 || len(notified[0]) != len(want)) {
+		if want := h.mapOps.ecmpPathDsts(c.paths); len(want) > 0 && (len(notified) != 1 || len(notified[0]) != len(want)) {
 			t.Errorf("%s: notified %v, want one notification of %v", c.name, notified, want)
 		}
 	}
