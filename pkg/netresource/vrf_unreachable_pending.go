@@ -239,7 +239,7 @@ func (m *ResourceManager) resolvePendingLocked() {
 			kept = append(kept, p)
 			continue
 		}
-		if left, err := m.releaseRoutesLocked(p.VRF, p.TableID, p.Families); err != nil {
+		if left, err := m.releaseRoutesLocked(p.VRF, p.TableID, p.Families, nil); err != nil {
 			m.logger.Error("cannot remove the unreachable default of a VRF create that ended before its record was saved; the next start tries again",
 				zap.String("vrf", p.VRF), zap.Uint32("table_id", p.TableID), zap.Error(err))
 			p.Families = left

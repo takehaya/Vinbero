@@ -200,6 +200,12 @@ func (m *ResourceManager) DeleteVrf(name string) error {
 		return err
 	}
 	link, err := netlink.LinkByName(name)
+	// The VRF devices are listed before this one goes when the record has
+	// routes to release: a listing the kernel interrupts must not leave the
+	// device deleted and the record kept, and the release below then decides
+	// on this listing, so it cannot fail there. A delete that releases
+	// nothing does not read them.
+	var devices []*netlink.Vrf
 	switch {
 	case err == nil:
 		// Mirror the adopt path's type check: if the managed VRF vanished
@@ -210,6 +216,11 @@ func (m *ResourceManager) DeleteVrf(name string) error {
 			m.logger.Warn("link with this name is not a VRF device; removing state entry only",
 				zap.String("name", name), zap.String("type", link.Type()))
 			break
+		}
+		if tracked, ok := m.GetVrfByName(name); ok && len(tracked.UnreachableDefaultAdded) > 0 {
+			if devices, err = listVrfDevices(); err != nil {
+				return fmt.Errorf("list VRF devices before deleting VRF %s: %w", name, err)
+			}
 		}
 		// The kernel releases the ports with the device, which takes
 		// their IPv6 addresses off as an enslave does (keepIPv6Addrs).
@@ -231,7 +242,7 @@ func (m *ResourceManager) DeleteVrf(name string) error {
 	m.mu.Lock()
 	idx := slices.IndexFunc(m.state.VRFs, func(v ManagedVrf) bool { return v.Name == name })
 	if idx >= 0 {
-		if err := m.releaseUnreachableLocked(idx); err != nil {
+		if err := m.releaseUnreachableLocked(idx, devices); err != nil {
 			m.mu.Unlock()
 			return fmt.Errorf("VRF %s: %w", name, err)
 		}

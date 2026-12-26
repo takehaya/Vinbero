@@ -595,6 +595,53 @@ func TestEnsureUnreachableDefaultWithoutIPv6(t *testing.T) {
 	}
 }
 
+// A VRF device listing the kernel interrupts (a link changed while it ran)
+// is tried again, so a port coming or going does not fail the delete or the
+// start that reads the devices of a table.
+func TestListVrfDevicesRetriesInterruptedDump(t *testing.T) {
+	orig := linkDump
+	t.Cleanup(func() { linkDump = orig })
+	calls := 0
+	linkDump = func() ([]netlink.Link, error) {
+		calls++
+		if calls == 1 {
+			return nil, netlink.ErrDumpInterrupted
+		}
+		return []netlink.Link{&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf-i"}, Table: 100}}, nil
+	}
+	got, err := listVrfDevices()
+	if err != nil {
+		t.Fatalf("listVrfDevices after an interrupted dump: %v", err)
+	}
+	if len(got) != 1 || got[0].Attrs().Name != "vrf-i" {
+		t.Errorf("devices = %+v, want vrf-i", got)
+	}
+	if calls < 2 {
+		t.Errorf("the listing ran %d times, want it tried again", calls)
+	}
+}
+
+// A VRF delete lists the VRF devices before it deletes the device: while the
+// kernel keeps interrupting that listing, the delete fails with the device
+// still there, ready to be retried.
+func TestDeleteVrfKeepsTheDeviceWhenTheVrfListingIsInterrupted(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	createVrfOrSkip(t, m, "vrf-d", 100, false)
+	orig := listLinks
+	t.Cleanup(func() { listLinks = orig })
+	listLinks = func() ([]netlink.Link, error) { return nil, netlink.ErrDumpInterrupted }
+	if err := m.DeleteVrf("vrf-d"); err == nil {
+		t.Fatal("DeleteVrf with every VRF device listing interrupted: want an error")
+	}
+	if _, err := netlink.LinkByName("vrf-d"); err != nil {
+		t.Fatalf("the VRF device was deleted though the listing failed: %v", err)
+	}
+	if _, ok := m.GetVrfByName("vrf-d"); !ok {
+		t.Error("the VRF record was dropped though the device was kept")
+	}
+}
+
 // On a host booted with ipv6.disable=1 a VRF is created with the IPv4
 // unreachable default only. Runs only on such a host (the VM job boots one).
 func TestCreateVrfIPv6Disabled(t *testing.T) {
