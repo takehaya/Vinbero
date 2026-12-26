@@ -134,6 +134,7 @@ func (m *Manager) AddAndCommit(loc *Locator, commit func() error) error {
 	}
 	m.entries[def.Name] = e
 	m.warnBlockOverlapsLocked(e)
+	def.warnUnroutable(m.logger)
 	// Restore only reservations still held when the save finishes.
 	for _, r := range m.reservations {
 		if r.Locator.Name == def.Name {

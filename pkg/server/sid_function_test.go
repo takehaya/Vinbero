@@ -358,8 +358,8 @@ func TestProtoToEntry_GtpArgsOffset(t *testing.T) {
 		{"GTP6.D offset 0", gtp6d, "fc00:1::1/128", 0, "END_M_GTP6_D requires args_offset"},
 		{"GTP6.D /128 offset 1", gtp6d, "fc00:1::1/128", 1, ""},
 		{"GTP6.D /128 offset 11", gtp6d, "fc00:1::1/128", 11, ""},
-		{"GTP6.D offset 12", gtp6d, "fc00:1::1/128", 12, "args_offset 12 out of range (0..11)"},
-		{"GTP6.D offset 263", gtp6d, "fc00:1::1/128", 263, "args_offset 263 out of range (0..11)"},
+		{"GTP6.D offset 12", gtp6d, "fc00:1::1/128", 12, "args_offset 12 out of range (1..11)"},
+		{"GTP6.D offset 263", gtp6d, "fc00:1::1/128", 263, "args_offset 263 out of range (1..11)"},
 		{"GTP6.D.Di offset 0", gtp6di, "fc00:1::1/128", 0, ""},
 		{"GTP6.D.Di /128 offset 11", gtp6di, "fc00:1::1/128", 11, ""},
 		{"GTP6.D.Di offset 12", gtp6di, "fc00:1::1/128", 12, "args_offset 12 out of range (0..11)"},
@@ -448,8 +448,9 @@ func TestHeadendv6ArgsOffsetBounds(t *testing.T) {
 		{gtp6d, 0, "H_M_GTP6_D requires args_offset"},
 		{gtp6d, 1, ""},
 		{gtp6d, 11, ""},
-		{gtp6d, 12, "args_offset must be 0-11"},
+		{gtp6d, 12, "args_offset must be 1-11 for H_M_GTP6_D"},
 		{encaps, 0, ""},
+		{encaps, 12, "args_offset must be 0-11"},
 		{gtp6dTEID, 0, ""},
 	} {
 		h := &v1.Headendv6{
