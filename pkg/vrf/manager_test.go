@@ -4,11 +4,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/netresource"
+	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
@@ -1532,6 +1535,79 @@ func TestManager_RemoveBridgeMemberWithoutRecord(t *testing.T) {
 	}
 }
 
+// A port the config declares under one name of an interface is refused for
+// removal under another name of it too: the kernel resolves the altname, and
+// the port would be enslaved again at the next start.
+func TestManager_RemoveBridgeMemberByAltName(t *testing.T) {
+	m := NewManager()
+	ops := &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 7}}
+	if _, err := m.AttachBridge("evi-100", Bridge{Name: "br100", BdID: 100, Members: []string{"eth1"}}, ops); err != nil {
+		t.Fatalf("AttachBridge: %v", err)
+	}
+	if err := m.SetConfigBridgeMembers("evi-100", "br100", []string{"alt1"}); err != nil {
+		t.Fatalf("SetConfigBridgeMembers: %v", err)
+	}
+	byName := linkByName
+	t.Cleanup(func() { linkByName = byName })
+	linkByName = func(string) (netlink.Link, error) {
+		return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eth1", AltNames: []string{"alt1"}, Index: 5}}, nil
+	}
+	if _, err := m.RemoveBridgeMember("evi-100", "eth1", ops); !errors.Is(err, ErrConfigMember) {
+		t.Errorf("removing a config member under its altname = %v, want ErrConfigMember", err)
+	}
+	if v, _ := m.Get("evi-100"); !slices.Contains(v.Bridge.Members, "eth1") {
+		t.Error("a refused removal changed the facet")
+	}
+}
+
+// A port the config declares is refused for removal under another name of
+// the same interface, and a lookup that fails for any reason but a missing
+// port fails the removal instead of letting it through.
+func TestManager_RemoveBridgeMemberChecksTheConfigByThePortsLookup(t *testing.T) {
+	inScratchNetns(t, func() {
+		r, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewResourceManager: %v", err)
+		}
+		port := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "p704"}}
+		if err := netlink.LinkAdd(port); err != nil {
+			t.Fatalf("make the port: %v", err)
+		}
+		if err := netlink.LinkAddAltName(port, "alt704"); err != nil {
+			t.Fatalf("add the altname: %v", err)
+		}
+		m := NewManager()
+		if _, err := m.AttachBridge("blue", Bridge{Name: "br704", BdID: 99, Members: []string{"alt704"}}, r); err != nil {
+			t.Fatalf("AttachBridge: %v", err)
+		}
+		if err := m.SetConfigBridgeMembers("blue", "br704", []string{"alt704"}); err != nil {
+			t.Fatalf("SetConfigBridgeMembers: %v", err)
+		}
+		before, err := netlink.LinkByName("p704")
+		if err != nil {
+			t.Fatalf("look the port up: %v", err)
+		}
+		if before.Attrs().MasterIndex == 0 {
+			t.Fatal("the port is not a bridge member")
+		}
+		byName := linkByName
+		t.Cleanup(func() { linkByName = byName })
+		linkByName = func(string) (netlink.Link, error) {
+			return nil, errors.New("injected netlink read failure")
+		}
+		if _, err := m.RemoveBridgeMember("blue", "p704", r); err == nil {
+			t.Error("a failed port lookup let the removal through")
+		}
+		after, err := netlink.LinkByName("p704")
+		if err != nil {
+			t.Fatalf("look the port up after the removal: %v", err)
+		}
+		if after.Attrs().MasterIndex == 0 {
+			t.Error("removed a port the config declares")
+		}
+	})
+}
+
 // AttachBridge drives ops with the owning VRF name, attaches the facet with
 // the returned ifindex, and rejects the invalid shapes before any netlink.
 func TestManager_AttachBridge(t *testing.T) {
@@ -1940,5 +2016,32 @@ func TestTableObserver(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("observed %v, want %v", got, want)
+	}
+}
+
+// The bd index stays in step with the bridge facets, so IRBInfoForBD finds a
+// bd without walking every VRF: a detached bridge and a deleted VRF leave
+// nothing pointing at them.
+func TestManager_BdIndex(t *testing.T) {
+	m := NewManager()
+	if _, err := m.SetBridge("evi-200", Bridge{Name: "br200", BdID: 200, Ifindex: 88}); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := m.byBd[200]; !ok || got != "evi-200" {
+		t.Fatalf("byBd[200] = %q, %v; want evi-200", got, ok)
+	}
+	m.RemoveBridge("evi-200")
+	if _, ok := m.byBd[200]; ok {
+		t.Errorf("after the detach: byBd = %v", m.byBd)
+	}
+	if _, err := m.SetBridge("evi-200", Bridge{Name: "br201", BdID: 201, Ifindex: 89}); err != nil {
+		t.Fatal(err)
+	}
+	if m.byBd[201] != "evi-200" {
+		t.Errorf("after the re-attach: byBd = %v", m.byBd)
+	}
+	m.Delete("evi-200")
+	if _, ok := m.byBd[201]; ok {
+		t.Errorf("after the VRF delete: byBd = %v", m.byBd)
 	}
 }
