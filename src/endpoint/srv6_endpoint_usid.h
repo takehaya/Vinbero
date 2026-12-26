@@ -198,7 +198,7 @@ static __always_inline enum usid_loop_result usid_relookup_and_dispatch(
     // whose payload is not a tunnel's is the kernel's to deliver, unless
     // the SID processes any upper-layer protocol.
     if (dispatch_type == DISPATCH_NOSRH &&
-        !nosrh_dispatchable(next->action, inner_proto))
+        !nosrh_dispatchable(next, inner_proto))
         return USID_LOOP_PASS_KERNEL;
     // A spent SRH an inserted policy left in front of the one next serves
     // (endpoint_pop_spent_srh). da is stale after a pop and not read again.

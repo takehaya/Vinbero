@@ -249,3 +249,24 @@ func TestB6CSIDSecondSRH(t *testing.T) {
 		checkBinding(t, h, pkt, want, XDP_PASS)
 	}
 }
+
+// A local shift to a classic B6 with no SRH or tunnel payload leaves
+// the packet for the kernel without spending a tail call on slot 11.
+func TestB6ClassicAfterShift(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	h.createSidFunctionUsid("fd00:1:f::/48", actionEndUn, 0, [16]byte{}, 4)
+	src, _ := ParseIPv6(bindingSrc)
+	segs, n, _ := ParseSegments([]string{bindingFirst})
+	h.createSidFunctionB6("fd00:1:a:b::/128", actionEndB6Encaps, modeHEncaps, src, segs, n)
+	if err := h.mapOps.ResetSlotStats(MapTypeEndpoint); err != nil {
+		t.Fatal(err)
+	}
+	pkt := bindingPacket(t, "fd00:1:f:a:b::", 0)
+	want := bytes.Clone(pkt)
+	want[21]--
+	copy(want[38:54], net.ParseIP("fd00:1:a:b::"))
+	checkBinding(t, h, pkt, want, XDP_PASS)
+	if got := slotCounts(t, h, MapTypeEndpoint)[uint32(actionEndB6Encaps)]; got != 0 {
+		t.Errorf("classic B6 invoked %d times without an SRH", got)
+	}
+}

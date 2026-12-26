@@ -724,7 +724,7 @@ static __always_inline int endpoint_local_redispatch(
     if (!ipv6_srh_follows(ip6h, data_end)) {
         dispatch = DISPATCH_NOSRH;
         inner = ip6h->nexthdr;
-        if (!nosrh_dispatchable(next->action, inner)) {
+        if (!nosrh_dispatchable(next, inner)) {
             *out_action = XDP_PASS;
             return 1;
         }
