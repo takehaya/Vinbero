@@ -156,7 +156,7 @@ binding の RPC は、state.json への書き込みが成功したときだけ�
 - interface が消えている、同じ名前の interface が別の ifindex で作り直されている、ifindex を別の interface が使っている (名前か hardware address が違う): 回線を戻さず、記録を消し、warning を出します。pin した map にその key の entry が残っていれば、それも消します。新しい interface が古い回線を引き継がないためです。回線が要るなら、その interface で作り直します
 - 一致する: entry と ESI を書き直します。pin した map では entry が残り ESI (`headend_l2_ext_map`) は消えているので、ここで ESI が戻ります
 
-稼働中の rename と hardware address の変更は、link watcher が記録に反映します。event を取りこぼしたときは sweep も反映します。1 つの ifindex で名前と hardware address の両方が変わったときは、その ifindex を引き継いだ別の interface なので、回線はそこへ移さず、起動時と同じく `headend_l2` の entry とともに消します。daemon が止まっている間の rename では回線は戻りません。
+稼働中の rename と hardware address の変更は、link watcher が記録に反映します。daemon が止まっている間の rename では回線は戻りません。
 
 復元は state を読んだ直後、VRF table の reconcile と XDP attach より前に行います。table を閉じるかの判断は `headend_l2_map` を見るので、pin の有無にかかわらず保存した回線のある table は開けておきます ([vrf.md](vrf.md#encap-の外側の経路))。
 

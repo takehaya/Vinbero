@@ -157,7 +157,7 @@ A circuit is identified by ifindex and VLAN, as in `headend_l2_map`. `interface`
 - The interface is gone, an interface with the same name was recreated with another ifindex, or another interface uses the ifindex (the name or hardware address differs): the circuit is not restored, the record is deleted, and a warning is printed. If an entry with that key remains in the pinned map, it is deleted too, so that a new interface does not inherit the old circuit. If you need the circuit, create it again on that interface
 - They match: the entry and the ESI are written again. In pinned maps the entry remains but the ESI (`headend_l2_ext_map`) is gone, so this is where the ESI comes back
 
-Renames and hardware address changes during operation are reflected in the record by the link watcher, and by its sweep when an event was missed. A name and a hardware address that both changed on one ifindex are another interface that took it: the circuit is not moved there but dropped, with its `headend_l2` entry, as at startup. After a rename while the daemon is stopped, the circuit is not restored.
+Renames and hardware address changes during operation are reflected in the record by the link watcher. After a rename while the daemon is stopped, the circuit is not restored.
 
 The restore happens right after the state is read, before the VRF table reconcile and XDP attach. The decision whether to close a table looks at `headend_l2_map`, so a table with a saved circuit is left open, with or without pinning ([vrf.md](vrf.md#outer-route-of-an-encap)).
 
