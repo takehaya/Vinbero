@@ -398,7 +398,7 @@ EVPN splits roles by route type. Vinbero handles these five:
 - RT2 (MAC/IP advertisement): distributes the location of one customer MAC. It is bound to an End.DT2U service SID, and unicast frames for that MAC are encapsulated toward the SID.
 - RT3 (Inclusive Multicast): distributes the flood destinations for BUM (broadcast / unknown-unicast / multicast). It is bound to an End.DT2M SID and signals Ingress Replication with the PMSI attribute.
 - RT4 (Ethernet Segment): for multi-homing, distributes the fact that one customer is attached to several PEs. It carries no service SID; the ES-Import RT ties together the PEs attached to the same segment.
-- RT5 (IP Prefix): distributes a prefix of a VRF as an L3 route. It carries an End.DT4 / End.DT6 SID, or End.DT46 with `evpn_rt5.use_dt46`, and the router MAC the binding configures in `evpn_rt5.router_mac`. Auto-advertise sends it for a binding with `evpn_rt5.enabled`, and `vinbero bgp advertise-evpn-prefix` sends one by hand (see [Installing received L3 routes](#installing-received-l3-routes-rt5--rt2-host-routes)). An RT5 that carries a gateway IP address is resolved through an RT2 that advertises that IP with an L3 service SID.
+- RT5 (IP Prefix): distributes a prefix of a VRF as an L3 route. It carries an End.DT4 / End.DT6 SID, or an End.DT46 SID when `evpn_rt5.use_dt46` is set and one is installed, and the router MAC the binding configures in `evpn_rt5.router_mac`. Auto-advertise sends it for a binding with `evpn_rt5.enabled`, and `vinbero bgp advertise-evpn-prefix` sends one by hand (see [Installing received L3 routes](#installing-received-l3-routes-rt5--rt2-host-routes)). An RT5 that carries a gateway IP address is resolved through an RT2 that advertises that IP with an L3 service SID.
 
 ```mermaid
 flowchart LR
@@ -597,7 +597,7 @@ flowchart LR
 
 ### Importing session routes
 
-For T1ST/T2ST session routes, the RT can decide import, as with L3VPN. Once any VRF binding declares a MUP family (mup_ipv4 / mup_ipv6), session routes of that family are imported only when they match the import RT of some binding, and dropped otherwise. A MUP route target of either direction counts as a declaration, so a binding that only exports the family also ends the default; with no binding importing that family, every received session route of it is dropped. ISD/DSD discovery routes skip this filter, because they arrive with the RTs of the gateways and PEs themselves and serve as input for resolution across VRFs. Withdrawals skip the filter too, so that a route accepted earlier can always be removed.
+For T1ST/T2ST session routes, the RT can decide import, as with L3VPN. Once any VRF binding declares a MUP family (mup_ipv4 / mup_ipv6), session routes of that family are imported only when they match the import RT of some binding, and dropped otherwise. A MUP route target of either direction counts as a declaration, so a binding that only exports the family also ends the default; with no binding importing that family, every received session route of it is dropped, unless `bgp.global.mup_default_allow` keeps the default (below). ISD/DSD discovery routes skip this filter, because they arrive with the RTs of the gateways and PEs themselves and serve as input for resolution across VRFs. Withdrawals skip the filter too, so that a route accepted earlier can always be removed.
 
 If no binding declares the family, every session route is accepted. Setting bgp.global.mup_default_allow keeps this default-allow even when a declaration exists.
 

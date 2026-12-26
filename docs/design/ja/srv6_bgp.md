@@ -398,7 +398,7 @@ EVPN は経路の種類 (route type) で役割が分かれます。Vinbero が�
 - RT2 (MAC/IP advertisement): 1 つの顧客 MAC の所在を配ります。End.DT2U service SID に紐付け、その MAC 宛ての unicast フレームを SID へ encap します。
 - RT3 (Inclusive Multicast): BUM (broadcast / unknown-unicast / multicast) の flood 宛先を配ります。End.DT2M SID に紐付け、PMSI 属性で Ingress Replication を示します。
 - RT4 (Ethernet Segment): multi-homing で、1 つの顧客が複数 PE に接続していることを配ります。service SID は載せず、ES-Import RT で同じ segment に接続する PE 同士を結びます。
-- RT5 (IP Prefix): VRF の prefix を L3 の経路として配ります。End.DT4 / End.DT6 の SID (`evpn_rt5.use_dt46` なら End.DT46) と、binding が `evpn_rt5.router_mac` に設定した router MAC を運びます。`evpn_rt5.enabled` の binding では auto-advertise が広報し、`vinbero bgp advertise-evpn-prefix` で 1 本ずつ手でも広報できます ([受信した L3 経路のインストール](#受信した-l3-経路のインストール-rt5--rt2-の-host-route))。gateway IP address を持つ RT5 は、その IP を L3 の service SID 付きで広報する RT2 で解決します。
+- RT5 (IP Prefix): VRF の prefix を L3 の経路として配ります。End.DT4 / End.DT6 の SID (`evpn_rt5.use_dt46` を設定し End.DT46 の SID があるときは End.DT46) と、binding が `evpn_rt5.router_mac` に設定した router MAC を運びます。`evpn_rt5.enabled` の binding では auto-advertise が広報し、`vinbero bgp advertise-evpn-prefix` で 1 本ずつ手でも広報できます ([受信した L3 経路のインストール](#受信した-l3-経路のインストール-rt5--rt2-の-host-route))。gateway IP address を持つ RT5 は、その IP を L3 の service SID 付きで広報する RT2 で解決します。
 
 ```mermaid
 flowchart LR
@@ -597,7 +597,7 @@ flowchart LR
 
 ### セッション経路の取り込み
 
-T1ST/T2ST のセッション経路は、L3VPN と同じく RT で取り込み可否を決められます。どれかの VRF binding が MUP family (mup_ipv4 / mup_ipv6) を宣言すると、その family のセッション経路は、どれかの binding の import RT に一致するときだけ取り込み、一致しなければ落とします。MUP の route target も方向を問わず宣言として数えるので、その family を export するだけの binding でも default-allow は終わります。そのときその family を import する binding が無ければ、受信したセッション経路はすべて落とします。ISD/DSD の discovery 経路はこのフィルタを通しません。gateway や PE 自身の RT で届き、VRF をまたいだ解決の材料になるためです。withdraw もフィルタを通さず、先に受理した経路を必ず撤去できるようにします。
+T1ST/T2ST のセッション経路は、L3VPN と同じく RT で取り込み可否を決められます。どれかの VRF binding が MUP family (mup_ipv4 / mup_ipv6) を宣言すると、その family のセッション経路は、どれかの binding の import RT に一致するときだけ取り込み、一致しなければ落とします。MUP の route target も方向を問わず宣言として数えるので、その family を export するだけの binding でも default-allow は終わります。そのときその family を import する binding が無ければ、受信したセッション経路はすべて落とします (`bgp.global.mup_default_allow` で default-allow を保つ場合を除きます。後述)。ISD/DSD の discovery 経路はこのフィルタを通しません。gateway や PE 自身の RT で届き、VRF をまたいだ解決の材料になるためです。withdraw もフィルタを通さず、先に受理した経路を必ず撤去できるようにします。
 
 その family を宣言した binding が 1 つもなければ、すべてのセッション経路を受け入れます。bgp.global.mup_default_allow を立てると、宣言があってもこの default-allow を維持できます。
 
@@ -653,7 +653,7 @@ VRF 間の fallback は無く、自 VRF に gate かセッションが無い GTP
 |---|---|
 | T1ST の downlink | {VRF, UE prefix} |
 | T2ST の uplink | {VRF, endpoint, TEID, TEID prefix 長}。prefix 長より後ろの TEID の bit は数えません |
-| どちらの entry の owner も | セッションの RD |
+| entry の owner | セッションの RD |
 
 同じ RD の 2 つのセッションのキーが 1 つのエントリを指す場合 (同じ UE prefix の 2 通りの書き方や、prefix 長より後ろだけが違う 2 つの TEID) も同じです。先に install されたセッションがエントリを持ち続けます。後から別の RD で届いたセッションは書かず、書き込みの失敗にも数えません。待ち始めたときと、エントリが別の RD に移ったときに info で log に出します。install されたセッションがエントリを手放すと (withdraw された、SID が解決できなくなった、別の VRF へ移った、import RT に一致しなくなった)、同じキーの残りのセッションをすぐに評価し直し、そのうち最初に install できたものがエントリを取ります。別の VRF に install されていてこの VRF へ移るセッションは、古いエントリを消す前にここへ書くので、先に評価します。待っているセッションはその後に、RD の 8 octet の符号化 (RFC 4364 §4.2) の順、つまり type、administrator、assigned number の順に評価し、経路の届いた順には依りません (65100:2 は 65100:10 より先です)。同じ RD のセッションがエントリを共有するときは、UE prefix の文字列の順か TEID の順です。1 回の binding の変更で複数のセッションが移るときは、移り先のエントリが空いているものから 1 つずつ、そのたびにこの順で最初のものを移すので、別の VRF へ移る holder が手放したエントリを、残りのセッションがこの順で取ります。VRF の変わらないセッションは移動より先に評価するので、エントリを手放すもの (SID が解決できなくなったもの) が先にエントリを空けます。移り先のエントリが空かないセッションは、古いエントリを手放して待ちます。移動が循環するときは、循環の最初のセッションの移り先を持つ holder がエントリを手放し、その後はほかのセッションと同じように、より小さい RD の後ろで待ちます (書き直すには source locator が要ります)。この順は書き込みが成功したときのものです。途中で書き込みや撤去に失敗すると、別のセッションがエントリを取ることがあります。失敗が求めた再試行はすべての書き込みが成功するまで続き、取れるセッションが待っている間にエントリを空けたままにはしません。セッションが届いたときや、エントリの空いている VRF へ移ったときも同じ順です。待っている T2ST は gate の参照を持ちません。graceful restart では、前の実行が残したエントリも、同じ RD のセッションが書き直すか掃除で消えるまで同じようにキーを持ち (エントリが記録するのは RD で、その RD のどのセッションが書いたかではないので、1 つのエントリを共有する同じ RD の 2 つのセッションでは、先に届き直したほうが取ります)、掃除の後に次のセッションを install します。先のエントリの撤去に失敗したときは、再試行が書き込みの失敗としてやり直し、撤去が成功してから次のセッションを書きます。
 
