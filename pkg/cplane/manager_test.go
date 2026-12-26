@@ -3,6 +3,7 @@ package cplane
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -932,6 +933,8 @@ func TestRestartReplaysTheRib(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
+	// Register returns before its own replay has read the rib.
+	waitFor(t, "the registration replay", func() bool { return src.snapshotCount() >= 1 })
 	before := src.snapshotCount()
 
 	// The guest traps on this, which costs the instance.
@@ -2268,6 +2271,167 @@ func TestAnUnrestoredPluginStillReservesItsGrant(t *testing.T) {
 	})
 	if err == nil || !errors.Is(err, ErrGrantHeld) {
 		t.Fatalf("a locator held by an unrestored plugin was granted to another: %v", err)
+	}
+}
+
+// A narrowing whose prune failed records the narrowed scope, but the entry
+// the prune could not remove still points at the slot the narrowing gave
+// up. That slot stays reserved: a plugin given it would have its program
+// run for the packets that match the entry left behind.
+func TestAFailedPruneReservesTheSlotsOfTheEntriesItLeft(t *testing.T) {
+	store := newTestStore(t)
+	src := newFakeSource()
+	m, ops := newTestManagerWithStoreAndClaims(t, src, store, newFakeClaims())
+	if err := m.Register(context.Background(), Registration{
+		Name: "declare", Module: declareModule(t),
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: testScope(),
+	}); err != nil {
+		t.Fatalf("register wide: %v", err)
+	}
+	if !src.emit("declare", bgp.RouteEvent{Family: bgp.FamilyVPNv4}) {
+		t.Fatal("emit found no handler")
+	}
+	waitDelivered(t, m, "declare")
+	// An entry of the plugin that points at a plugin slot, outside the
+	// narrowed scope, and that the map refuses to delete.
+	slot, _, err := bpf.PluginSlotRange(bpf.MapTypeHeadendV4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.CreateHeadendV4("10.98.0.0/24", &bpf.HeadendEntry{Mode: uint8(slot)}, bpf.OwnerPluginBundle("declare")); err != nil {
+		t.Fatal(err)
+	}
+	ops.failDelete("10.98.0.0/24")
+	var kept []uint32
+	for s := uint32(16); s <= 31; s++ {
+		if s != slot {
+			kept = append(kept, s)
+		}
+	}
+	narrow := mustScope(t, ScopeSpec{
+		Locators: []string{"main", "second", "late"}, VRFs: []string{testVRF},
+		HeadendPrefixes: []string{"10.0.0.0/16"},
+		HeadendV4Slots:  kept, HeadendV6Slots: kept,
+		EndpointSlots: []uint32{32, 33},
+	})
+	if err := m.Register(context.Background(), Registration{
+		Name: "declare", Module: declareModule(t),
+		Behaviors: []uint16{0x8001}, Capabilities: testCaps(), Scope: narrow,
+	}); err == nil {
+		t.Fatal("re-register reported success while state outside the new scope is still installed")
+	}
+	if _, ok := ops.getV4("10.98.0.0/24"); !ok {
+		t.Fatal("the entry the prune could not remove is gone")
+	}
+
+	other := func() error {
+		return m.Register(context.Background(), Registration{
+			Name: "other", Module: declareModule(t), Capabilities: testCaps(),
+			Scope: mustScope(t, ScopeSpec{
+				Locators: []string{"other-loc"}, VRFs: []string{testVRF},
+				HeadendPrefixes: []string{"10.0.0.0/16"},
+				HeadendV4Slots:  []uint32{slot},
+				EndpointSlots:   []uint32{40},
+			}),
+		})
+	}
+	if err := other(); !errors.Is(err, ErrGrantHeld) {
+		t.Fatalf("the slot a leftover entry points at was granted to another plugin: %v", err)
+	}
+	// A later record that does not read the maps, as the one a restart
+	// makes for a stored registration awaiting restore, keeps the slots.
+	m.recordUnrestored(Registration{Name: "declare"}, errors.New("registration awaiting restore"))
+	if err := other(); !errors.Is(err, ErrGrantHeld) {
+		t.Fatalf("after a record that did not read the maps, the slot was granted to another plugin: %v", err)
+	}
+	// A record that reads the maps and finds the entry gone frees the slot.
+	ops.failDelete("")
+	if err := ops.DeleteHeadendV4("10.98.0.0/24", bpf.OwnerPluginBundle("declare")); err != nil {
+		t.Fatal(err)
+	}
+	m.recordStopped(Registration{Name: "declare"}, errors.New("prune failed"))
+	if err := other(); err != nil {
+		t.Fatalf("a slot no entry points at any more is still reserved: %v", err)
+	}
+}
+
+// A start records every stored plugin whose manifest would not load, with
+// the slots its headend entries point at, from one listing of each headend
+// map rather than one per plugin; so does the end of the restore. The slots
+// stay reserved all the same.
+func TestStartReadsTheSlotsLeftFromOneListing(t *testing.T) {
+	store := newTestStore(t)
+	first, _, err := bpf.PluginSlotRange(bpf.MapTypeHeadendV4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops := newFakeHeadendOps()
+	names := []string{"left-a", "left-b", "left-c"}
+	for i, name := range names {
+		if err := store.Save(Registration{
+			Name: name, Module: declareModule(t), Capabilities: testCaps(),
+			Scope: mustScope(t, ScopeSpec{
+				Locators: []string{"loc-" + name}, VRFs: []string{testVRF},
+				HeadendPrefixes: []string{"10.0.0.0/16"},
+				HeadendV4Slots:  []uint32{first}, EndpointSlots: []uint32{uint32(32 + i)},
+			}),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// An entry outside its scope, as a failed prune leaves one.
+		prefix := fmt.Sprintf("10.9%d.0.0/24", i)
+		if err := ops.CreateHeadendV4(prefix, &bpf.HeadendEntry{Mode: uint8(first + 1 + uint32(i))}, bpf.OwnerPluginBundle(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	entries, _ := os.ReadDir(store.Dir())
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".wasm") {
+			if err := os.Remove(filepath.Join(store.Dir(), e.Name())); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if un := store.Unloadable(); len(un) != len(names) {
+		t.Fatalf("Unloadable() = %+v, want the %d plugins whose module is gone", un, len(names))
+	}
+
+	// One listing is a list of the entries and one of their owners, for
+	// each of the two families.
+	const oneListing = 4
+	ops.resetLists()
+	m, err := NewManager(ManagerConfig{
+		Source: newFakeSource(), Claims: newFakeClaims(), Headend: ops, Store: store,
+		EncapSource: testEncapSource, LocatorInfo: testLocators(), VRFBindings: testBindings(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close(context.Background()) })
+	if got := ops.lists(); got != oneListing {
+		t.Fatalf("the start listed the headend maps %d times for %d plugins, want %d (one listing)", got, len(names), oneListing)
+	}
+	ops.resetLists()
+	// Restore reports the manifests it could not read.
+	if err := m.Restore(context.Background()); err == nil {
+		t.Fatal("the restore of plugins whose module is gone reported no error")
+	}
+	if got := ops.lists(); got != oneListing {
+		t.Fatalf("the restore listed the headend maps %d times for %d plugins, want %d (one listing)", got, len(names), oneListing)
+	}
+	for i := range names {
+		slot := first + 1 + uint32(i)
+		err := m.Register(context.Background(), Registration{
+			Name: "other", Module: declareModule(t), Capabilities: testCaps(),
+			Scope: mustScope(t, ScopeSpec{
+				Locators: []string{"other-loc"}, VRFs: []string{testVRF},
+				HeadendPrefixes: []string{"10.0.0.0/16"},
+				HeadendV4Slots:  []uint32{slot}, EndpointSlots: []uint32{40},
+			}),
+		})
+		if !errors.Is(err, ErrGrantHeld) {
+			t.Fatalf("slot %d, which an entry of %s points at, was granted to another plugin: %v", slot, names[i], err)
+		}
 	}
 }
 

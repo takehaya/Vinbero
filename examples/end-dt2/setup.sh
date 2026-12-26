@@ -3,6 +3,7 @@
 # Setup End.DT2 L2VPN demonstration environment
 # Router1: H.Encaps.L2 (Vinbero) for forward path
 # Router3: End.DT2 (Vinbero) for forward path + H.Encaps.L2 (Vinbero) for return path
+# Return path uses Linux native End.DX2 on router1
 
 set -eu
 
@@ -55,7 +56,7 @@ print_info "Configuring SRv6 End.DT2 settings..."
 ns_sysctl "$ns_router1" net.ipv6.conf.${veth_rt1_h1}.seg6_enabled 1
 ns_sysctl "$ns_router1" net.ipv6.conf.${veth_rt1_rt2}.seg6_enabled 1
 
-# End.DX2 on router1 for return path (Linux native baseline)
+# End.DX2 on router1 for return path (Linux native; Vinbero does not replace it)
 run ip netns exec "$ns_router1" ip -6 route del local fc00:1::1 2>/dev/null || true
 run ip netns exec "$ns_router1" ip -6 route add local fc00:1::2/128 encap seg6local action End.DX2 oif "$veth_rt1_h1" dev lo
 

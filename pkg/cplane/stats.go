@@ -113,11 +113,15 @@ type PluginStats struct {
 	DroppedEvents uint64
 	// Restarts counts instances lost to a trap or an overrun budget since
 	// the last successful delivery or tick to an instance that had finished
-	// its replay.
+	// its replay, or, when more, the periodic callback's failures since its
+	// last success. The plugin is stopped once it exceeds the limit.
 	Restarts int
 	// Quarantined counts events the plugin asked the host to stop
 	// redelivering.
 	Quarantined uint64
+	// UnnamedRoutes counts the routes an input policy skipped because the
+	// host could not encode them and cannot name their path.
+	UnnamedRoutes uint64
 	// Snapshots counts rib replays delivered to it.
 	Snapshots uint64
 	// Dead reports a plugin left stopped after repeated failures. The
@@ -161,6 +165,7 @@ func instanceMemory(inst pluginInstance) wasm.MemoryStats {
 type counters struct {
 	mu          sync.Mutex
 	quarantined uint64
+	unnamed     uint64
 	snapshots   uint64
 	since       time.Time
 	// memoryPeak is the largest linear memory, in pages, of the instances
@@ -179,6 +184,20 @@ func (c *counters) addQuarantined(n int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.quarantined += uint64(n)
+}
+
+// addUnnamed counts a route skipped as unnamed and returns the count.
+func (c *counters) addUnnamed() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.unnamed++
+	return c.unnamed
+}
+
+func (c *counters) unnamedRoutes() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.unnamed
 }
 
 func (c *counters) addSnapshot() {
@@ -241,7 +260,7 @@ func (m *Manager) StatsFor(name string) (PluginStats, bool) {
 // statsFor gathers one plugin's numbers.
 func (m *Manager) statsFor(p *plugin) PluginStats {
 	m.mu.Lock()
-	restarts := p.restarts
+	restarts := max(p.restarts, p.tickFailures)
 	dead := p.isDead()
 	reg := p.reg
 	memory := instanceMemory(p.inst)
@@ -286,6 +305,7 @@ func (m *Manager) statsFor(p *plugin) PluginStats {
 		DroppedEvents:       p.worker.droppedCount(),
 		Restarts:            restarts,
 		Quarantined:         quarantined,
+		UnnamedRoutes:       p.counters.unnamedRoutes(),
 		Snapshots:           snapshots,
 		Dead:                dead,
 		PendingDeclarations: p.ops.PendingDeclarations(),

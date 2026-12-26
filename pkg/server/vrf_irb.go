@@ -73,8 +73,14 @@ func (s *VrfServer) VrfIrbAttach(
 
 	undo := func() error {
 		if prevIRB == nil {
+			// The facet goes only with the IRB: a teardown that fails
+			// (its state write too) leaves the IRB on the bridge and its
+			// record, which the facet must then still show.
+			if err := s.irbs.TeardownIRB(bridgeName); err != nil {
+				return err
+			}
 			s.mgr.RemoveIRB(vrfName)
-			return s.irbs.TeardownIRB(bridgeName)
+			return nil
 		}
 		if err := s.irbs.ConfigureIRB(bridgeName, prevIRB.L3VRF, prevIRB.AnycastMAC, prevIRB.AnycastIPv4, prevIRB.AnycastIPv6, vrfName, prevIRB.Mode, prevIRB.ArpNdSuppression); err != nil {
 			return err

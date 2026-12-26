@@ -103,8 +103,9 @@ type bgpComponents struct {
 	// installed, under graceful restart; nil otherwise. Built whether or
 	// not this run advertises, so they are reserved and swept either way.
 	retainedSIDs *export.RetainedSIDs
-	// sweepRetry tries the earlier run's SIDs the restart sweep could not
-	// remove again; nil without graceful restart.
+	// sweepRetry tries the earlier run's SIDs the sweep could not remove
+	// again: the restart sweep's under graceful restart, the start's
+	// without it (nil while that one left none).
 	sweepRetry *export.SweepRetrier
 	// serviceSIDRecords persists the VRF or bridge domain each auto-advertise
 	// service SID (End.DT4 / DT6 / DT2 / DT2M) was minted for; nil with BGP off.
@@ -173,6 +174,9 @@ func startDaemonWatchers(ctx context.Context, vin *vinbero.Vinbero, vrfBgpMgr *v
 		return fmt.Errorf("start the SID hold sweep: %w", err)
 	}
 	vin.StartAuxRelease(ctx)
+	// A closed VRF table whose unreachable default was removed by hand gets
+	// it back, instead of sending tenant packets to the main table.
+	vin.StartUnreachableDefaultKeeper(ctx)
 	// internal.bpf.fib_lookup_global "auto": the global VRF's lookups take
 	// the direct lookup while the namespace allows it.
 	if err := vin.StartFibLookupMode(ctx); err != nil {
@@ -241,8 +245,15 @@ func initBGPControlPlane(
 	restoredLocators []locator.Locator,
 	configLocators []string,
 	lg *zap.Logger,
-) (*bgpComponents, error) {
+) (_ *bgpComponents, err error) {
 	bc := &bgpComponents{}
+	// The start's sweep retrier (markInstalledSIDs) deletes SIDs: a failed
+	// start stops it before the maps close.
+	defer func() {
+		if err != nil {
+			bc.sweepRetry.Stop()
+		}
+	}()
 	// Register config-declared locators before VRF bindings: the
 	// auto-advertise exporter resolves each binding's default_locator at
 	// EnableVRF time, and EnableVRF runs at startup before any RPC arrives.
@@ -279,7 +290,7 @@ func initBGPControlPlane(
 	// Then every other installed SID's function, so no allocation hands out
 	// the address of an entry that is still installed.
 	if ops := vin.GetMapOperations(); ops != nil {
-		bc.installedSIDs = markInstalledSIDs(ops, locatorMgr, bgpEnabled, gracefulRestart, lg.Named("bgp.export"))
+		bc.installedSIDs, bc.sweepRetry = markInstalledSIDs(ops, locatorMgr, bgpEnabled, gracefulRestart, lg.Named("bgp.export"))
 	}
 	if !bgpEnabled {
 		return bc, nil
@@ -333,10 +344,14 @@ func initBGPControlPlane(
 	bc.applier.SetMUPDefaultAllow(cfg.BGP.Global.MupDefaultAllow)
 	// DF election writes through the Ethernet Segment book, under the lock
 	// its creates and deletes take. A segment whose RT4 this PE advertises
-	// takes part in the election from its first RT4 on.
+	// takes part in the election from its first RT4 on. Under graceful
+	// restart the earlier run's DF and Ethernet Segment members stay until
+	// the first End-of-RIB for EVPN or the restart sweep; set before any
+	// RT4 is received.
 	if es := vin.EthernetSegments(); es != nil {
 		es.SetRT4AutoAdvertise(cfg.BGP.Global.EVPNAutoAdvertise)
 		bc.applier.SetESBook(es)
+		bc.applier.KeepEarlierDF(es.KeptDF())
 	}
 	// The config vrf_bindings were registered before the applier existed,
 	// so program the uplink instance state (ifindex map) once here; later
@@ -777,7 +792,14 @@ func run(cliCtx *cli.Context) error {
 	// Whether or not this run restarts gracefully, an earlier one may have,
 	// and its drains come back from the inventory even when its maps did not.
 	peerRoutesUntil := peerRoutesHeldUntil(time.Now(), cfg.Setting.GracefulRestart)
-	vin, err := vinbero.NewVinbero(cfg, lg)
+	bgpEnabled := cliCtx.Bool("bgp-enabled")
+	var startOpts []vinbero.StartOption
+	if !bgpEnabled {
+		// Without BGP nothing would elect the Ethernet Segments' DF again or
+		// update their members, so a graceful restart does not keep them.
+		startOpts = append(startOpts, vinbero.ForgetEarlierSegments())
+	}
+	vin, err := vinbero.NewVinbero(cfg, lg, startOpts...)
 	if err != nil {
 		return fmt.Errorf("initialize vinbero: %w", err)
 	}
@@ -833,7 +855,6 @@ func run(cliCtx *cli.Context) error {
 	if n := xdpPlugins.RestoreRecorded(); n > 0 {
 		lg.Info("loaded the XDP plugins registered before this start", zap.Int("plugins", n))
 	}
-	bgpEnabled := cliCtx.Bool("bgp-enabled")
 	if err := bringUpDaemonDataPlane(cfg, bgpEnabled, vin, vrfBgpMgr, bindingVRFs, lg); err != nil {
 		return err
 	}
@@ -859,6 +880,7 @@ func run(cliCtx *cli.Context) error {
 	// server and the BGP route applier, so locators / VRF bindings created
 	// over RPC are visible to the BGP receive path.
 	locatorMgr := locator.NewManager()
+	locatorMgr.SetLogger(lg)
 	cplaneStore, err := openCplaneStore(cfg, locatorMgr, bgpEnabled, xdpPlugins.SetCplaneStoreUnavailable, lg)
 	if err != nil {
 		return err
@@ -873,6 +895,10 @@ func run(cliCtx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	// The start's sweep retrier, without graceful restart (with it,
+	// bc.sweepRetry is still nil here: the BGP runtime builds and stops its
+	// own). It deletes SIDs, so it stops before the maps close.
+	defer bc.sweepRetry.Stop()
 
 	var routeDemux *demux.Demux
 	vpnReplay := makeBGPReplayHook(bc, &routeDemux)
@@ -1168,7 +1194,13 @@ func startBGPRuntime(
 	// Nil without graceful restart.
 	restartSync := newRestartSync(cfg, bc, cplaneMgr.RestartDecided, lg)
 	if restartSync != nil {
-		routeDemux.SetEndOfRIBHandler(restartSync.EndOfRIB)
+		routeDemux.SetEndOfRIBHandler(func(peer netip.Addr, family bgp.Family) {
+			// The first one ends the hold on the earlier run's EVPN DF.
+			if family == bgp.FamilyEVPN {
+				bc.applier.EVPNEndOfRIB()
+			}
+			restartSync.EndOfRIB(peer, family)
+		})
 	}
 	// Plugins are stopped, not flushed, on shutdown: the daemon going away is
 	// not the operator taking a plugin away, and its entries should still be
@@ -1245,20 +1277,29 @@ func startBGPRuntime(
 
 // markInstalledSIDs keeps the installed SIDs' functions from new
 // allocations. Without graceful restart every stale exporter SID is swept at
-// once; with graceful restart both stale L3 and stale L2 service SIDs wait for
+// once, and the ones that could not be removed are tried again by the
+// returned retrier (nil when none are left), which the caller stops; with
+// graceful restart both stale L3 and stale L2 service SIDs wait for
 // newRestartSync's sweep after End-of-RIB. An exporter SID outside every
 // registered locator is swept only with BGP on and graceful restart off:
 // under graceful restart RetainSIDs' sweep removes it, and without BGP the
 // config's locators are not registered, so it may be one of theirs.
-func markInstalledSIDs(ops export.InstalledSIDOps, locs *locator.Manager, bgpEnabled, gracefulRestart bool, lg *zap.Logger) *export.InstalledSIDs {
+func markInstalledSIDs(ops export.InstalledSIDOps, locs *locator.Manager, bgpEnabled, gracefulRestart bool, lg *zap.Logger) (*export.InstalledSIDs, *export.SweepRetrier) {
 	installed := export.MarkInstalledSIDs(ops, locs, lg)
 	if !bgpEnabled || gracefulRestart {
 		installed.KeepUnbound()
 	}
-	if !gracefulRestart {
-		installed.SweepStale()
+	if gracefulRestart {
+		return installed, nil
 	}
-	return installed
+	installed.SweepStale()
+	pending := installed.Pending()
+	if pending == 0 {
+		return installed, nil
+	}
+	retry := export.NewSweepRetrier(func() (int, int) { return installed.SweepStale(), installed.Pending() }, lg)
+	retry.Pending(pending)
+	return installed, retry
 }
 
 // newRestartSync builds what removes the forwarding state the earlier run
@@ -1281,7 +1322,8 @@ func newRestartSync(cfg *config.Config, bc *bgpComponents, decided func(), lg *z
 			zap.String("reason", reason), zap.Duration("after", elapsed),
 			zap.Int("vpn_triggers", res.Triggers), zap.Int("vpn_groups", res.Groups),
 			zap.Int("evpn_fdb", res.EVPNFDB), zap.Int("evpn_peers", res.EVPNPeers),
-			zap.Int("evpn_groups", res.EVPNGroups), zap.Int("sr_policies", res.SRPolicies),
+			zap.Int("evpn_groups", res.EVPNGroups), zap.Int("evpn_segments_held", res.EVPNSegments),
+			zap.Int("sr_policies", res.SRPolicies),
 			zap.Int("mup_downlinks", res.MUPDownlinks), zap.Int("mup_uplinks", res.MUPUplinks),
 			zap.Int("svi_neighbors", res.SVINeighbors),
 			zap.Int("unicast_routes", res.Unicast), zap.Int("service_sids", sids),
@@ -1493,12 +1535,13 @@ func startBGPExporters(
 	}
 	// The Ethernet Segments restored from the state file were in esi_map
 	// before the session started, so a received RT4 elected their DF; this
-	// elects it once more, as EsCreate does, and advertises their RT4s.
+	// elects it once more, as EsCreate does, and advertises their RT4s. A
+	// segment KeepEarlierDF holds stays held.
 	var enableES func([bpf.ESILen]byte, string, [bpf.IPv6AddrLen]byte) error
 	if bc.evpnExporter != nil {
 		enableES = bc.evpnExporter.EnableES
 	}
-	resumeSegments(vin.GetResourceManager().EthernetSegments(), bc.applier.ReelectDF, enableES, lg)
+	resumeSegments(vin.GetResourceManager().EthernetSegments(), bc.applier.ElectRestoredDF, enableES, lg)
 	return cleanups, nil
 }
 
@@ -2571,6 +2614,7 @@ func configToLocator(lc config.LocatorConfig) (*locator.Locator, error) {
 			return nil, err
 		}
 	}
+	start, end := configFunctionAutoRange(lc, behavior)
 	return &locator.Locator{
 		Name:              lc.Name,
 		Prefix:            prefix,
@@ -2579,9 +2623,33 @@ func configToLocator(lc config.LocatorConfig) (*locator.Locator, error) {
 		FunctionLen:       lc.FunctionLen,
 		ArgumentLen:       lc.ArgumentLen,
 		Behavior:          behavior,
-		FunctionAutoStart: lc.FunctionAutoStart,
-		FunctionAutoEnd:   lc.FunctionAutoEnd,
+		FunctionAutoStart: start,
+		FunctionAutoEnd:   end,
 	}, nil
+}
+
+// configFunctionAutoRange returns the automatic range of a config locator:
+// the default of its behavior when neither bound is written, no automatic
+// allocation for 0 and 0 written out, and otherwise the bounds written. An
+// unwritten bound, or one written as 0, takes 16 or 65534: earlier versions
+// read a written 0 as unwritten, so a locator that names a bound keeps the
+// range it had.
+func configFunctionAutoRange(lc config.LocatorConfig, behavior locator.Behavior) (uint32, uint32) {
+	s, e := lc.FunctionAutoStart, lc.FunctionAutoEnd
+	if s == nil && e == nil {
+		return locator.DefaultFunctionAutoRange(behavior, lc.FunctionLen)
+	}
+	if s != nil && e != nil && *s == 0 && *e == 0 {
+		return 0, 0
+	}
+	start, end := locator.ClassicFunctionAutoStart, locator.ClassicFunctionAutoEnd
+	if s != nil && *s != 0 {
+		start = *s
+	}
+	if e != nil && *e != 0 {
+		end = *e
+	}
+	return start, end
 }
 
 func loadConfig(path string) (*config.Config, error) {

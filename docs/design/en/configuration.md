@@ -157,7 +157,7 @@ settings:
     path: /sys/fs/bpf/vinbero
 ```
 
-The pinned maps are the control maps listed in `pinnedControlMaps` in `pkg/bpf/bpf.go`: SIDs (`sid_function_map`, `sid_aux_map`), headends (`headend_v4_map`, `headend_v6_map`, `headend_l2_map`), the FDB and bd_peer, MUP F-TEID, `dx2v_map`, `sr_policy_map`, ECMP groups and `service_ingress_map`, each with its owner map. stats, slot_stats, PROG_ARRAY, `ecmp_live_map` and the like are not pinned. With `settings.graceful_restart`, PROG_ARRAY is pinned under a per-load name ([persistence.md](persistence.md#attaching-the-xdp-program)). For the conditions under which an existing pin can be reused, including the key size, see [persistence.md](persistence.md#pin-compatibility-conditions).
+The pinned maps are the control maps listed in `pinnedControlMaps` in `pkg/bpf/bpf.go`: SIDs (`sid_function_map`, `sid_aux_map`), headends (`headend_v4_map`, `headend_v6_map`, `headend_l2_map`), the FDB and bd_peer, MUP F-TEID, `dx2v_map`, `sr_policy_map`, ECMP groups and `service_ingress_map`, each with its owner map. The Ethernet Segments' `esi_map` and `esi_peer_map` (`pinnedRebuiltMaps`) are pinned too, but kept only by a graceful restart, and a pin of either with another layout is replaced instead of refusing the start ([persistence.md](persistence.md#ethernet-segment)). stats, slot_stats, PROG_ARRAY, `ecmp_live_map` and the like are not pinned. With `settings.graceful_restart`, PROG_ARRAY is pinned under a per-load name ([persistence.md](persistence.md#attaching-the-xdp-program)). For the conditions under which an existing pin can be reused, including the key size, see [persistence.md](persistence.md#pin-compatibility-conditions).
 
 ### `settings.graceful_restart.*`
 
@@ -167,6 +167,10 @@ This option keeps forwarding while vinberod restarts, whether the stop is planne
 |---|---|---|---|
 | `enabled` | bool | `false` | Enable graceful restart |
 | `restart_time_sec` | uint | `120` | Restart Time sent to the peer in the BGP Graceful Restart Capability (1..4095 seconds). A restarted vinberod also uses it as the limit on how long it keeps its previous state while waiting for the peer's End-of-RIB |
+| `families` | list of strings | all | Families that negotiate Graceful Restart: `vpnv4`, `vpnv6`, `evpn`, `sr_policy_ipv6`, `mup_ipv4`, `mup_ipv6`, `ipv4_unicast`, `ipv6_unicast` and the names of `bgp.global.opaque_families`. Without the key, all of them do. With `enabled`, an unknown name fails loading the configuration |
+| `long_lived.enabled` | bool | `false` | Negotiate Long-Lived Graceful Restart (RFC 9494) as well. Needs `enabled` |
+| `long_lived.restart_time_sec` | uint | `3600` | Long-lived Stale Time sent to the peer (1..16777215 seconds): how long the peer keeps this node's routes, marked LLGR_STALE, after the Restart Time has run out |
+| `long_lived.families` | list of strings | the Graceful Restart families | Families that negotiate Long-Lived Graceful Restart. When `families` is set, each must be in it |
 
 ```yaml
 settings:
@@ -209,7 +213,7 @@ settings:
 
 ### `settings.sid_hold_time_sec`
 
-The number of seconds a deleted SID's address is held for the owner that installed the SID. Packets that arrive at a held address are dropped, and only the same owner can install a SID at that address again. You can list holds with `vinbero sid hold list` and end one with `vinbero sid hold release`. With `0`, a deleted address is freed at once, and holds left by the previous run are also ended at startup.
+The number of seconds a deleted SID's address is held for the owner that installed the SID. Packets that arrive at a held address are dropped, and only the same owner can install a SID at that address again. You can list holds with `vinbero sid hold list` and end one with `vinbero sid hold release`. With `0`, a deleted address is freed at once, and holds left by the previous run are also ended at startup. A hold replaces the SID's entry with a marker; on a kernel that refuses to change an entry of a full LPM trie ([getting_started.md](getting_started.md#prerequisites)), a full `sid_function_map` takes the marker by a delete and a write, and if that write fails, the SID is removed without a hold, with a warning (`SID removed without a hold`). Likewise, when the owner takes a held address back there and neither its new SID nor the marker can be written after the delete, the address stays held for that owner with no entry: other owners are still refused at that address, but packets to it reach a covering SID, if any, instead of being dropped, a SID of a shorter prefix that covers it is not refused, and a restart ends the hold.
 
 A hold lasts through a restart only with `settings.pin_maps.enabled: true`, which keeps the held addresses in the pinned maps. The end of a hold is not saved, so a start holds each held address it finds for the whole hold time again. Without `pin_maps` (the default), every hold ends when vinberod stops: after a restart, the address of a SID deleted just before can be allocated to another VRF or plugin while remote nodes still send to it. vinberod logs a warning at startup when this setting is not `0` and `pin_maps` is disabled.
 
@@ -254,7 +258,7 @@ settings:
 
 ### `settings.entries.*.capacity`
 
-`max_entries` of each BPF map. The compile-time value in the ELF is 1024, but these keys can raise it at load time. The kernel does not allow shrinking it.
+`max_entries` of each BPF map, set at load time. Without the key a map gets the default below, which can be smaller than the size compiled into the ELF: `fdb_map` is 8192 there, and the ECMP group tables 4096 (`ecmp_path_map` 32768), but they are loaded with 1024 (`ecmp_path_map` 8192). `capacity: 0` keeps the ELF size. A pinned map keeps the size it was created with, so a changed capacity makes the pin incompatible ([persistence.md](persistence.md#pin-compatibility-conditions)).
 
 | Key | Default | Map |
 |---|---|---|
@@ -293,7 +297,7 @@ Sets where control-plane plugins ([cplane-plugin.md](cplane-plugin.md)) are stor
 | `quotas.max_local_sids` | `256` | Number of local SIDs one plugin can allocate. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | Maximum size of a WASM module to load |
 | `limits.max_memory_pages` | `1024` (64 MiB) | Limit on WASM linear memory, in 64 KiB pages. The maximum is 65536 (4 GiB); larger values are rejected at startup |
-| `limits.call_timeout_ms` | `2000` | Time limit for one call into the guest. When it is exceeded, the instance is recreated |
+| `limits.call_timeout_ms` | `2000` | Time limit for one call into the guest: the guest's code and the host's work for it, not the time a commit waits for another plugin's reconcile. When it is exceeded, the instance is recreated |
 | `limits.max_buffer_bytes` | `4194304` (4 MiB) | Maximum size of one event batch, return value or `apply_put` chunk. The Go SDK puts chunks of up to 32 KiB, so below 32768 the daemon warns at startup and native controllers size their chunks to this limit. A WASM plugin's chunk over it is refused and logged |
 
 ```yaml
@@ -334,7 +338,7 @@ The host reads the rest of what a module declares before compiling it as well. A
 | Data segments | 1,048,576 | 71,761 |
 | Entries of the name section | 1,048,576 | 1,310 (TinyGo; Go writes none) |
 
-What wazero allocates and keeps for a module then grows in proportion to its size, which `max_module_bytes` limits, rather than with the numbers it declares, although it can still be many times that size. The module wazero compiles is the host's rewritten copy, with the counter and the checks described in the plugin design. That copy is 11 to 20 percent larger than the original for the SDK examples; a charge of the counter takes about 20 bytes after a call of two, so a module of nothing but calls would grow twelvefold, and the host refuses a module whose copy would be more than 3 times its size plus 64 KiB, with an error that names the limit. Compiling the copy takes many times its size in memory and time, and `call_timeout_ms` does not cover that. Each charge is an if with a call in it and counts twice toward the limit on the blocks, loops and ifs of one function, and each check, a loop, once. That bounds what they add to compiling one function (4,999 calls with their charges, at the limit, compiled in 0.5 seconds), though not to a module of many such functions, and with the limit on mutable globals that limit keeps the memory wazero takes to reload the mutable globals after each call within about 200 MiB for a function. The counter is a mutable global the host adds and is not counted toward that limit. A block, loop or if whose type is a function type (a multi-value block, which none of the supported toolchains emit) counts that type's parameters and results toward the same limit, because wazero's compiler keeps a value for each at the head of a loop (blocks and ifs of such a type count the same way): a 12 KB function of 3,000 loops whose type has 1,000 parameters took 3.6 seconds and 391 MiB to compile. TinyGo turns each entry of a map literal inside a function into calls, so such a literal of a few thousand entries goes over the limit (one of 6,000 entries made 18,017); declared at package level, TinyGo builds the map when it compiles the plugin. These limits do not bound every cost of wazero's compiler that grows faster than a module's size. Branches and the locals read after a loop that branches back cost far more than their bytes too: an 11 KB function of 1,000 locals read after 1,000 such loops took about 3 seconds and 240 MiB to compile, and an 18 KB one with 2,000 loops 6 seconds and 475 MiB. A module of a few hundred kilobytes can still make the daemon take minutes and gigabytes to compile it. The host reads only the encodings of WebAssembly 2.0 and refuses later ones (typed references, recursive types, table initializers), which none of the supported toolchains emit, and a module that imports a table or a global, which neither the host nor WASI provides.
+What wazero allocates and keeps for a module then grows in proportion to its size, which `max_module_bytes` limits, rather than with the numbers it declares, although it can still be many times that size. The module wazero compiles is the host's rewritten copy, with the counter and the checks described in the plugin design. That copy is 11 to 20 percent larger than the original for the SDK examples; a charge of the counter takes about 20 bytes after a call of two, so a module of nothing but calls would grow twelvefold, and the host refuses a module whose copy would be more than 3 times its size plus 64 KiB, with an error that names the limit. Compiling the copy takes many times its size in memory and time, and `call_timeout_ms` does not cover that. Each charge is an if with a call in it and counts twice toward the limit on the blocks, loops and ifs of one function, and each check, a loop, once. That bounds what they add to compiling one function (4,999 calls with their charges, at the limit, compiled in 0.5 seconds), though not to a module of many such functions, and with the limit on mutable globals that limit keeps the memory wazero takes to reload the mutable globals after each call within about 200 MiB for a function. The counter is a mutable global the host adds and is not counted toward that limit. A block, loop or if whose type is a function type (a multi-value block, which none of the supported toolchains emit) counts that type's parameters and results toward the same limit, because wazero's compiler keeps a value for each at the head of a loop (blocks and ifs of such a type count the same way): a 12 KB function of 3,000 loops whose type has 1,000 parameters took 3.6 seconds and 391 MiB to compile. TinyGo turns each entry of a map literal inside a function into calls, so such a literal of a few thousand entries goes over the limit (one of 6,000 entries made 18,017); declared at package level, TinyGo builds the map when it compiles the plugin. These limits do not bound every cost of wazero's compiler that grows faster than a module's size. Branches and the locals read after a loop that branches back cost far more than their bytes too: an 11 KB function of 1,000 locals read after 1,000 such loops took about 3 seconds and 240 MiB to compile, and an 18 KB one with 2,000 loops 6 seconds and 475 MiB. A module of a few hundred kilobytes can still make the daemon take minutes and gigabytes to compile it. The host compiles a module before it takes the lock that registration, unregistration and the daemon's stop share, and one module at a time, so none of those waits for a compile, and two compiles do not take that time and memory at once. A registration whose request is cancelled returns at once, but wazero does not stop a compile it has started: it runs to its end, and the next registration's compile waits for it. The host reads only the encodings of WebAssembly 2.0 and refuses later ones (typed references, recursive types, table initializers), which none of the supported toolchains emit, and a module that imports a table or a global, which neither the host nor WASI provides.
 
 As a guide for the limit, the table below shows the linear memory size measured for the MUP composition controller (`sdk/examples/cplane-route-composition`) per number of sessions (ST1), after replay and 200 updates, taking the maximum over several runs.
 
@@ -375,6 +379,39 @@ Once vinberod is running, `vinbero bgp peer add` (PeerAdd) refuses a peer whose 
 ### `bgp.vrf_bindings[]`
 
 Creates the bindings between VRFs and route targets before the BGP sessions start receiving routes. A VRF has one binding. A VRF that uses several families, such as vpnv4 and evpn, lists them all under `families` in a single entry. A configuration with an entry whose `vrf_name` is empty, or with two entries for the same `vrf_name`, stops loading even when BGP is not enabled. This is because the second entry for a VRF would replace the first, and the first entry's route targets would be lost without a warning.
+
+### `bgp.locators[]`
+
+Registers SRv6 locators at startup, before the BGP sessions start, so that auto-advertise finds the `default_locator` of each binding. The keys are those of `vinbero locator create` (`LocatorCreate`).
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | — | Locator name |
+| `prefix` | string | — | IPv6 prefix, block + node bits long |
+| `block_len` / `node_len` / `function_len` / `argument_len` | uint8 | — | Bit lengths of the SID structure |
+| `behavior` | string | `classic` | `classic`, `usid` or `replace_csid` |
+| `function_auto_start` / `function_auto_end` | uint32 | the default of `behavior` (below) | Inclusive bounds of the functions handed out automatically. 0 and 0 mean no automatic allocation. Otherwise, when one bound is written, a bound not written or written as 0 is 16 or 65534, on a `usid` locator too |
+
+With neither bound written, a `usid` locator takes the LIB band 0xE000–0xFDFF (0xE0000000–0xFDFFFFFF with a 32-bit function), whose functions cannot equal a node C-SID numbered below 0xE000, and `classic` and `replace_csid` take 16–65534, ending below the largest value of a function narrower than 16 bits ([usid.md](usid.md#automatic-function-range-gib--lib)). The band holds 7,680 functions. A node that needs more writes both bounds, for example:
+
+```yaml
+bgp:
+  locators:
+    - name: LOC1
+      prefix: "fc00:0:b002::/48"
+      block_len: 32
+      node_len: 16
+      function_len: 16
+      behavior: usid
+      function_auto_start: 0xe000
+      function_auto_end: 0xfffe
+```
+
+Write both. A bound left out while the other is written reads as 16 or 65534, on a `usid` locator too: `function_auto_end: 0xfffe` alone gives 16–65534, the earlier range, whose functions can equal node C-SIDs of the block. The range above also covers 0xFE00 and up, which the default leaves for functions pinned by hand.
+
+When the range is full, an automatic allocation fails with an error that names the locator, its range and these two keys, and asks for both.
+
+Upgrade note: earlier versions gave a locator without these keys 16–65534. A `usid` locator without them now hands out new functions from 0xE000, while the service SIDs an earlier version allocated keep their values at the first start (graceful restart and `service_sids` in the state file), so their routes are not withdrawn. Earlier versions read a 0 written for these keys as unwritten, so `0` and `0` gave 16–65534; they now mean no automatic allocation, while a 0 written for one key still reads as 16 or 65534. Write `function_auto_start: 16` and `function_auto_end: 65534` to keep the earlier range; the log then warns at each start that a function below the LIB band is in use, and also when the range holds the node C-SID of a uSID locator of the block. On a `usid` locator without these keys, a function of 0xE000–0xFDFF pinned by hand can now meet one handed out automatically: the automatic SIDs, such as the service SIDs made at start, take 0xE000 and up first, so a pinned function registered after them fails as already in use. Pin functions from 0xFE00 up, which the default leaves free ([usid.md](usid.md#upgrade-from-an-earlier-version)).
 
 ### `vrfs.*`
 

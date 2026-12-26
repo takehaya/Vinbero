@@ -224,3 +224,27 @@ func TestFDBWatcherXDPRemoteHeldEventClaims(t *testing.T) {
 		t.Errorf("local entries written %v, want %s", ops.created, mac)
 	}
 }
+
+// The bridge's removal of a MAC on its old port, after XDP learned the host on
+// another port (it talks only to remote MACs, so the bridge never saw the
+// move), leaves the local entry, and so the MAC's RT2: remote PEs would flood
+// the MAC until the next reconciliation otherwise. Its removal on the port the
+// entry has withdraws it.
+func TestFDBWatcherKeepsTheRT2OfAMACOnAnotherPort(t *testing.T) {
+	mac := net.HardwareAddr{0xaa, 0, 0, 0, 0, 3}
+	sink := &fakeMACSink{}
+	w, ops, c := newMobilityTestWatcher(t, sink, net.HardwareAddr{0xaa, 0, 0, 0, 0, 0xff})
+	ops.elsewhere = map[string]bool{mac.String(): true}
+	w.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_DELNEIGH, Neigh: bridgeNeigh(mac)})
+	if len(sink.events) != 0 {
+		t.Errorf("the old port's removal withdrew a MAC still local on another port: %+v", sink.events)
+	}
+	ops.elsewhere = nil
+	w.handleNeighUpdate(netlink.NeighUpdate{Type: unix.RTM_DELNEIGH, Neigh: bridgeNeigh(mac)})
+	if want := []macEvent{{bdID: 100, mac: mac.String()}}; !slices.Equal(sink.events, want) {
+		t.Errorf("events %+v, want %+v", sink.events, want)
+	}
+	if _, releases := c.snapshot(); !slices.Contains(releases, mac.String()) {
+		t.Errorf("releases %v, want %s", releases, mac)
+	}
+}

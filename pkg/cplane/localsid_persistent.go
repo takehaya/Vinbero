@@ -45,8 +45,13 @@ func (l *LocalSIDSet) enablePersistence(store *Store) error {
 		if r.Draining {
 			// The drain resumes in its stored phase: a held one stays held
 			// until its name's SID installs; a draining one keeps its
-			// deadline.
-			got.drain = drainState{phase: drainDraining, deadline: time.Unix(r.DrainDeadline, 0)}
+			// deadline, but never one further away than a new drain's, which
+			// a clock set wrong when it was written could have given it.
+			deadline := time.Unix(r.DrainDeadline, 0)
+			if latest := l.now().Add(drainDeadline); deadline.After(latest) {
+				deadline = latest
+			}
+			got.drain = drainState{phase: drainDraining, deadline: deadline}
 			if r.DrainPhase == drainHeld.String() {
 				got.drain = drainState{phase: drainHeld}
 			}
@@ -224,6 +229,7 @@ func (l *LocalSIDSet) applyPersistentEntry(owner bpf.OwnerTag, name string, want
 		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...), decapVRF: want.DecapVRF,
 		argumentLen: want.ArgumentLen, prefixLen: prefixLen,
 		reservation: reservation, stranded: true, generation: generation,
+		restored: got.leftAt(sid),
 	})
 	if err != nil {
 		return AllocatedSID{}, false, err
@@ -585,12 +591,17 @@ func (l *LocalSIDSet) removePersistentSettling(owner bpf.OwnerTag, got Allocated
 		r.DrainDeadline = max(next.deadline.Unix(), 1)
 		r.DrainPhase = next.stored().String()
 	}
-	return l.writeDropping(records, func() {
+	var ended []string
+	if err := l.writeDropping(records, func() {
 		l.raiseGenerationLocked(owner, got.Name, got.generation)
 		delete(l.live[owner], got.Name)
 		l.trimHighGenLocked(owner, got.Name)
-		l.applyDrainsLocked(owner, to)
-	})
+		ended = l.applyDrainsLocked(owner, to)
+	}); err != nil {
+		return err
+	}
+	l.notifyEndedDrains(owner, ended, "")
+	return nil
 }
 
 // prepareSIDRemoval marks got unconfirmed, so DecapSID stops answering with
@@ -851,7 +862,8 @@ func (l *LocalSIDSet) settleOrphanHeldDrainsLocked(owner bpf.OwnerTag) error {
 		return fmt.Errorf("record that orphaned held local SIDs now drain: %w", err)
 	}
 	l.mu.Lock()
-	l.applyDrainsLocked(owner, to)
+	ended := l.applyDrainsLocked(owner, to)
 	l.mu.Unlock()
+	l.notifyEndedDrains(owner, ended, "")
 	return nil
 }

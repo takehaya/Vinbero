@@ -90,7 +90,7 @@ func TestXDPProgHeadendRefusesEndpointContext(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, dispatch := range []uint8{dispatchLocalSID, dispatchNoSRH, dispatchServiceReturn} {
 				h.setTailcallContext(t, dispatch, stale)
-				ret, out, err := tc.prog.Test(tc.pkt)
+				ret, out, err := runXDPProg(tc.prog, tc.pkt, xdpMdCtx{})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -101,7 +101,7 @@ func TestXDPProgHeadendRefusesEndpointContext(t *testing.T) {
 			}
 			// The same context from its own dispatcher is encapsulated.
 			h.setTailcallContext(t, tc.own, stale)
-			_, out, err := tc.prog.Test(tc.pkt)
+			_, out, err := runXDPProg(tc.prog, tc.pkt, xdpMdCtx{})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -125,7 +125,7 @@ func TestXDPProgEndpointRefusesHeadendContext(t *testing.T) {
 	}
 	for dispatch := uint8(dispatchLocalSID); dispatch <= dispatchServiceReturn; dispatch++ {
 		h.setTailcallContext(t, dispatch, [4]uint8{actionEnd})
-		ret, out, err := h.objs.TailcallEndpointEnd.Test(pkt)
+		ret, out, err := runXDPProg(h.objs.TailcallEndpointEnd, pkt, xdpMdCtx{})
 		if err != nil {
 			t.Fatal(err)
 		}

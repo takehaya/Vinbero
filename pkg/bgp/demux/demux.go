@@ -82,6 +82,9 @@ type Demux struct {
 	// than to the built-in appliers. Nil until SetClaimRegistry is called,
 	// in which case nothing is claimed.
 	claims *ClaimRegistry
+	// claimGen counts registry swaps and delegation changes, so the
+	// built-in view knows when routeClaimed may answer differently.
+	claimGen uint64
 	// ledger remembers which NLRIs were advertised under a claimed
 	// behavior, so a withdraw -- which carries no attributes to decide
 	// from -- inherits the decision its advertise made.
@@ -123,6 +126,7 @@ func (d *Demux) SetClaimRegistry(claims *ClaimRegistry) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.claims = claims
+	d.claimGen++
 }
 
 // SetVPNImportResolver installs the function that names the VRFs the
@@ -383,9 +387,10 @@ func (d *Demux) dispatch(ev bgp.RouteEvent) {
 // view does not merely delay convergence but actively prunes the state it
 // cannot see.
 //
-// Unlike the replay Register performs, this delivers on the calling
-// goroutine and returns when it is done, so the caller knows the view is
-// complete.
+// It delivers on the calling goroutine and returns when it is done, so the
+// caller knows the view is complete. A consumer registered with
+// RegisterQuiet, which replays nothing, takes its replay from this when it
+// chooses, on a goroutine of its own if it must not wait for it.
 func (d *Demux) SnapshotTo(families []bgp.Family, h bgp.RouteHandler) error {
 	if d == nil || h == nil {
 		return nil
@@ -497,6 +502,39 @@ func (d *Demux) RefreshBuiltinClaims() {
 	d.mu.RUnlock()
 	for _, view := range views {
 		view.refresh()
+	}
+}
+
+// ReleaseBuiltinClaims gives the built-in appliers what the claims on
+// codepoints kept from them, once those claims are released: a path of the
+// same prefix without such a codepoint, which a claimed path kept out of a
+// VRF, is delivered or has its exclusion lifted. The paths that carry a
+// released codepoint stay withheld until they change; delivered now, the
+// appliers would install a codepoint they do not implement as an ordinary
+// service SID. One that changed after the release and before this call was
+// delivered then, and stays delivered. Call it after the release;
+// RefreshBuiltinClaims would hand those paths over too.
+//
+// It walks the paths the views retain, in memory, and sends only what
+// changes, so it is meant for a release, not for every update.
+func (d *Demux) ReleaseBuiltinClaims(codepoints []uint16) {
+	if d == nil || len(codepoints) == 0 {
+		return
+	}
+	released := make(map[uint16]struct{}, len(codepoints))
+	for _, cp := range codepoints {
+		released[cp] = struct{}{}
+	}
+	d.mu.RLock()
+	var views []*builtinView
+	for _, c := range d.consumers {
+		if c.view != nil {
+			views = append(views, c.view)
+		}
+	}
+	d.mu.RUnlock()
+	for _, view := range views {
+		view.release(released)
 	}
 }
 
@@ -644,8 +682,13 @@ func familyNames(families []bgp.Family) []string {
 
 // SetDelegation installs an operator-approved route matcher. It changes neither
 // peer configuration nor plugin scope; callers must retract before publication.
+//
+// A matcher may read state the demux does not see. While one is installed,
+// the built-in view therefore asks the claims of every path of a prefix at
+// each of its events, as it does for a prefix with a claimed path.
 func (d *Demux) SetDelegation(name string, match func(bgp.RouteEvent) bool) {
 	d.mu.Lock()
+	d.claimGen++
 	if d.delegations == nil {
 		d.delegations = map[string]func(bgp.RouteEvent) bool{}
 	}

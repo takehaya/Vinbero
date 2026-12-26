@@ -25,6 +25,10 @@ graph LR
 - Unlike End.AS, the SID carries no segment list, so a changed chain needs no
   configuration change. Hop limit jitter within `--hop-limit-margin` does not
   rewrite the cache.
+- End.AD requires an SRH with `SL > 0` and segments only; reduced
+  encapsulation (no SRH) and SRHs carrying TLVs or padding (such as HMAC) are
+  dropped without touching the cache (see
+  [service_programming.md](../../docs/design/en/service_programming.md#endad-dynamic-proxy)).
 - The return direction (host2 to host1) is plain Linux forwarding and does
   not traverse the proxy.
 
