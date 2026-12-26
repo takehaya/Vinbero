@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -127,6 +128,8 @@ func TestServiceFoldPackets(t *testing.T) {
 		{"several", "fd00:1:3:4::", 2, 0x42, PolicyFold{Offset: 8, KindCSID: 2, BlockLen: 4}, []string{"fd00:2::1", "fd00:1:1:2::"}, "fd00:1:1:2:3:4::"},
 		{"terminal zero", "fd00:1:3:4::", 0x84, 0x41, PolicyFold{Offset: 16, KindCSID: 0x84, BlockLen: 4}, []string{"fd00:1:1:2::", "::"}, "::3:4"},
 		{"mixed replace16", "fd00:1:3::", 0x82, 0x41, PolicyFold{Offset: 14, KindCSID: 0x82, BlockLen: 4, BlockIndex: 1}, []string{"fd00:2::1", "fd00:1:1::", "::2"}, "::3:2"},
+		{"full replace container", "fd00:1:3:4::", 0x84, 0x41, PolicyFold{Offset: 12, KindCSID: 0x84, BlockLen: 4}, []string{"fd00:1:1:2::", "1:2:3:4:5:6:7:8", "::2:2"}, "::3:4:2:2"},
+		{"replace argument", "fd00:1:3:4::", 0x84, 0x41, PolicyFold{Offset: 12, KindCSID: 0x84, BlockLen: 4}, []string{"fd00:1:1:2::4", "::2:2"}, ""},
 		{"old route", "fd00:1:3:4::", 0, 0, PolicyFold{Offset: 8, KindCSID: 2, BlockLen: 4}, []string{"fd00:1:1:2::"}, ""},
 		{"old policy", "fd00:1:3:4::", 2, 0x42, PolicyFold{}, []string{"fd00:1:1:2::"}, ""},
 		{"wrong width", "fd00:1:3:4::", 4, 0x41, PolicyFold{Offset: 8, KindCSID: 2, BlockLen: 4}, []string{"fd00:1:1:2::"}, ""},
@@ -189,18 +192,13 @@ func TestServiceFoldFamilies(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.Mode = uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED)
-	for _, slots := range []uint8{0x42, 0, 0xff} {
-		e.FoldSlots = slots
-		if err = h.mapOps.CreateHeadendL2(1, 100, &e, [ESILen]byte{}); err != nil {
-			t.Fatal(err)
-		}
-		_, out = h.run(l2)
-		if slots != 0x42 {
-			want = netip.AddrFrom16(e.Segments[0])
-		}
-		if foldDA(t, out) != want || out[20] != 143 || !bytes.Equal(out[54:], l2) {
-			t.Fatalf("L2 slots %d: %x", slots, out)
-		}
+	// L2 ignores even a matching policy and nonzero padding.
+	if err = h.mapOps.CreateHeadendL2(1, 100, &e, [ESILen]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	_, out = h.run(l2)
+	if foldDA(t, out) != netip.AddrFrom16(e.Segments[0]) || out[20] != 143 || !bytes.Equal(out[54:], l2) {
+		t.Fatalf("L2: %x", out)
 	}
 }
 
@@ -246,61 +244,50 @@ func TestServiceFoldECMP(t *testing.T) {
 	}
 }
 
-func TestServiceFoldPublication(t *testing.T) {
+// Pinned policies written before the publication number was introduced
+// still steer traffic, even when the new route already has fold metadata.
+func TestServiceFoldPinnedPolicy(t *testing.T) {
 	h := newXDPTestHelper(t)
 	e := foldRoute("fd00:1:3:4::", 2, 0x42)
 	f := PolicyFold{Offset: 8, KindCSID: 2, BlockLen: 4}
+	installFold(t, h, e, f, "fd00:1:1:2::")
 	var pol BpfSrPolicyValue
-	seen := map[[16]byte]bool{{}: true}
-	for _, addr := range []string{"fd00:1:1:2::", "fd00:1:5:6::", "fd00:1:1:2::"} {
-		installFold(t, h, e, f, addr)
-		if err := h.objs.SrPolicyMap.Lookup(e.PolicyId, &pol); err != nil {
-			t.Fatal(err)
-		}
-		serial := pol.Segs[MaxSegments-1]
-		if seen[serial] {
-			t.Fatalf("missing or repeated serial for %s", addr)
-		}
-		seen[serial] = true
+	if err := h.objs.SrPolicyMap.Lookup(e.PolicyId, &pol); err != nil {
+		t.Fatal(err)
 	}
-	// A pinned #690 NEXT policy has the same boundary but no serial.
-	_, want := h.run(foldPacket(t))
 	pol.Segs[MaxSegments-1] = [16]byte{}
 	if err := h.objs.SrPolicyMap.Put(e.PolicyId, &pol); err != nil {
 		t.Fatal(err)
 	}
 	_, got := h.run(foldPacket(t))
-	if !bytes.Equal(got, want) || got[20] != 4 {
-		t.Fatalf("legacy NEXT policy: %x vs %x", got, want)
+	if got[20] != 43 || !bytes.Equal(got[62:78], e.Segments[0][:]) {
+		t.Fatalf("legacy NEXT policy: %x", got)
 	}
 }
 
-// Exercise element reuse. The second policy occupies the slot where
-// the first policy inserts its service. A stale offset must not overwrite it.
 func TestServiceFoldPolicyReuse(t *testing.T) {
-	t.Run("different boundaries", func(t *testing.T) {
-		checkFoldReuse(t, [2]string{"fd00:1:1:2::", "fd00:1:1:2:5:6::"}, [2]uint8{8, 12})
-	})
-	t.Run("same boundary, both halves change", func(t *testing.T) {
-		checkFoldReuse(t, [2]string{"fd00:1:1:2:5::", "fd00:1:a:b:c::"}, [2]uint8{10, 10})
-	})
-}
-
-func checkFoldReuse(t *testing.T, addrs [2]string, offsets [2]uint8) {
+	// Change one byte so even a torn transport is a known address. A
+	// stale NEXT descriptor could fold into the classic End (third SID)
+	// despite matching block, adjacent slot and free space.
+	addrs := []string{"fd00:1:1:2::", "fd00:1:1:2:5::", "fd00:1:1:2:6::"}
+	folds := []PolicyFold{{Offset: 8, KindCSID: 2, BlockLen: 4}, {Offset: 10, KindCSID: 2, BlockLen: 4}, {}}
 	h := newXDPTestHelper(t)
 	e := foldRoute("fd00:1:3:4::", 2, 0x42)
 	pkt := foldPacket(t)
-	var transports [2][]netip.Addr
-	var folds [2]PolicyFold
-	var frames [2][]byte
+	var transports [][]netip.Addr
+	var frames [][]byte
 	for i, addr := range addrs {
-		f := PolicyFold{Offset: offsets[i], KindCSID: 2, BlockLen: 4}
-		installFold(t, h, e, f, addr)
-		transports[i] = []netip.Addr{netip.MustParseAddr(addr)}
-		folds[i] = f
-		_, frames[i] = h.run(pkt)
-		if frames[i][20] != 4 {
-			t.Fatalf("not folded: %x", frames[i])
+		transports = append(transports, []netip.Addr{netip.MustParseAddr(addr)})
+		installFold(t, h, e, PolicyFold{}, addr)
+		_, plain := h.run(pkt)
+		frames = append(frames, plain)
+		if folds[i].Offset != 0 {
+			installFold(t, h, e, folds[i], addr)
+			_, folded := h.run(pkt)
+			if folded[20] != 4 {
+				t.Fatalf("not folded: %x", folded)
+			}
+			frames = append(frames, folded)
 		}
 	}
 	started := make(chan struct{})
@@ -310,7 +297,7 @@ func checkFoldReuse(t *testing.T, addrs [2]string, offsets [2]uint8) {
 		// Write each version twice so a CPU alternating between two
 		// hash elements also changes the contents of each element.
 		for i := 0; ; i++ {
-			if i == 4 {
+			if i == 2*len(addrs) {
 				close(started)
 			}
 			select {
@@ -319,7 +306,7 @@ func checkFoldReuse(t *testing.T, addrs [2]string, offsets [2]uint8) {
 				return
 			default:
 			}
-			j := (i / 2) % 2
+			j := (i / 2) % len(addrs)
 			if err := h.mapOps.UpsertSRPolicyWithFold(e.PolicyId, transports[j], folds[j]); err != nil {
 				done <- err
 				return
@@ -337,21 +324,11 @@ func checkFoldReuse(t *testing.T, addrs [2]string, offsets [2]uint8) {
 			t.Error(err)
 		}
 	}()
-	dropped := 0
 	for range 2000 {
 		action, out := h.run(pkt)
-		if action == XDP_DROP && len(out) == len(pkt) {
-			// Four consecutive inconsistencies must not bypass steering.
-			dropped++
-			continue
-		}
-		if action != XDP_PASS || (!bytes.Equal(out, frames[0]) && !bytes.Equal(out, frames[1])) {
+		if action != XDP_PASS || !slices.ContainsFunc(frames, func(frame []byte) bool { return bytes.Equal(out, frame) }) {
 			t.Fatalf("mixed policy: action %d, %x", action, out)
 		}
-	}
-	t.Logf("dropped %d of 2000 under concurrent updates", dropped)
-	if dropped == 2000 {
-		t.Fatal("no packets forwarded")
 	}
 }
 
@@ -367,32 +344,5 @@ func TestServiceFoldRequiresOneService(t *testing.T) {
 	if foldDA(t, out).String() != "fd00:1:1:2::" || out[20] != 43 || out[57] != 2 ||
 		!bytes.Equal(out[62:78], e.Segments[1][:]) || !bytes.Equal(out[78:94], e.Segments[0][:]) {
 		t.Fatalf("changed multi-service list: %x", out)
-	}
-}
-
-func TestServiceFoldL2References(t *testing.T) {
-	h := newXDPTestHelper(t)
-	e := foldRoute("fd00:1:3:4::", 2, 0x42)
-	e.Mode = uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2_RED)
-	e.PolicyId = 21
-	if err := h.mapOps.CreateHeadendL2(1, 100, &e, [ESILen]byte{}); err != nil {
-		t.Fatal(err)
-	}
-	e.PolicyId = 29
-	if err := h.objs.BdPeerMap.Put(BdPeerKey{BdId: 1, Index: 1}, &e); err != nil {
-		t.Fatal(err)
-	}
-	highest, err := h.mapOps.HighestSRPolicyIDInUse()
-	if err != nil || highest != 29 {
-		t.Fatalf("highest id = %d, err=%v", highest, err)
-	}
-	refs, err := h.mapOps.ReferencedSRPolicyIDs()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []uint32{21, 29} {
-		if _, ok := refs[id]; !ok {
-			t.Errorf("missing id %d in %v", id, refs)
-		}
 	}
 }

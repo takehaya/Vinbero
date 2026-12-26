@@ -396,17 +396,14 @@ When the service SID fits in the last [C-SID container](usid.md), they share tha
 Routes or policies retained in pinned maps without folding information still use separate entries.
 On downgrade the older headend ignores the extra information.
 
-The last slot of the policy list can never carry a transport SID because the headend reserves room for the service SID.
-On each write, vinberod stores a new serial number in bytes 4 through 11 of that slot.
-Before folding, XDP looks up the policy by ID before and after copying it and checks that the serial number stayed the same.
-For older entries with a zero serial number, XDP compares the copied transport and packing information with a fresh lookup.
-It retries when they disagree.
-If all four attempts disagree, XDP drops that packet to avoid bypassing a live policy.
+A policy with space for a service SID carries a serial number in bytes 4 through 11 of the unused tenth slot.
+Only a potential match needs two more lookups to check that serial around the copy.
+A classic End SID can have the same free bytes as a NEXT container, so the headend must pair the packing information with the right transport.
+If the serial is missing or changes, or the copied block or free space fails validation, XDP sends the service SID as a separate entry.
 A missing policy still sends the packet straight to the service SID.
 
 The policy list shown by `vinbero sr-policy list` keeps the original SIDs.
 On the wire, the [C-SID packer](usid.md) may fit more of them into one transport entry after an upgrade.
-The service SID still occupies its own entry.
 A policy update writes the transport and the free space in its last container to `sr_policy_map` together, without rewriting routes.
 Older readers ignore the three reserved bytes, and older writers leave them zero.
 For the effect on liveness probes, see [ECMP](ecmp.md).

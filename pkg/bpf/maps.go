@@ -3148,9 +3148,11 @@ func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []neti
 		}
 		val.Segs[i] = sid.As16()
 	}
-	// The service reserves the last slot. At offset 152 the serial is
-	// naturally aligned for a single XDP load. Old readers stop at Len.
-	binary.NativeEndian.PutUint64(val.Segs[MaxSegments-1][4:12], atomic.AddUint64(&policySerial, 1))
+	// Only fold candidates need a publication number. The final slot
+	// is reserved for the service, so no serial goes on the wire.
+	if fold.Offset != 0 {
+		binary.NativeEndian.PutUint64(val.Segs[MaxSegments-1][4:12], atomic.AddUint64(&policySerial, 1))
+	}
 	if err := m.objs.SrPolicyMap.Put(policyID, &val); err != nil {
 		return fmt.Errorf("put sr_policy_map[%d]: %w", policyID, err)
 	}
@@ -3213,23 +3215,33 @@ func (m *MapOperations) HighestSRPolicyIDInUse() (uint32, error) {
 	return highest, nil
 }
 
-// eachSRPolicyRef visits the references that can reach the built-in
-// headends, including L2 circuits and peers that opt into folding.
+// eachSRPolicyRef calls f with the policy_id of every entry of headend_v4/v6_map
+// (every VRF) and ecmp_path_map, 0 included.
 func (m *MapOperations) eachSRPolicyRef(f func(uint32)) error {
 	var entry HeadendEntry
-	for _, mp := range []*ebpf.Map{m.objs.HeadendV4Map, m.objs.HeadendV6Map, m.objs.EcmpPathMap} {
-		if err := iterateValues(mp, &entry, func() { f(entry.PolicyId) }); err != nil {
-			return err
-		}
+	var k4 HeadendV4Key
+	iter := m.objs.HeadendV4Map.Iterate()
+	for iter.Next(&k4, &entry) {
+		f(entry.PolicyId)
 	}
-	for _, mp := range []*ebpf.Map{m.objs.HeadendL2Map, m.objs.BdPeerMap} {
-		if err := iterateValues(mp, &entry, func() {
-			if entry.NumSegments == 1 && entry.FoldSlots != 0 {
-				f(entry.PolicyId)
-			}
-		}); err != nil {
-			return err
-		}
+	if err := iter.Err(); err != nil {
+		return fmt.Errorf("iterate headend v4 map: %w", err)
+	}
+	var k6 HeadendV6Key
+	iter = m.objs.HeadendV6Map.Iterate()
+	for iter.Next(&k6, &entry) {
+		f(entry.PolicyId)
+	}
+	if err := iter.Err(); err != nil {
+		return fmt.Errorf("iterate headend v6 map: %w", err)
+	}
+	var pk EcmpPathKey
+	iter = m.objs.EcmpPathMap.Iterate()
+	for iter.Next(&pk, &entry) {
+		f(entry.PolicyId)
+	}
+	if err := iter.Err(); err != nil {
+		return fmt.Errorf("iterate ecmp path map: %w", err)
 	}
 	return nil
 }
@@ -3250,7 +3262,8 @@ func (m *MapOperations) ListSRPolicyIDs() ([]uint32, error) {
 }
 
 // ReferencedSRPolicyIDs returns every non-zero policy_id a headend entry
-// refers to across VRFs, ECMP paths, L2 circuits and BD peers.
+// refers to: the triggers of headend_v4/v6_map of every VRF and the ECMP
+// paths of ecmp_path_map, which the XDP program composes with sr_policy_map.
 // An sr_policy_map entry none of them names forwards nothing.
 func (m *MapOperations) ReferencedSRPolicyIDs() (map[uint32]struct{}, error) {
 	refs := make(map[uint32]struct{})
@@ -3632,7 +3645,7 @@ func (m *MapOperations) DeleteEcmpLive(groupID uint32) error {
 // single-homing and skips the side-table write. The BD's local ESI and port
 // table are derived from its ACs (see deriveBdLocalEsi).
 func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *HeadendEntry, esi [ESILen]byte) error {
-	defer m.encapWrote(m.headendDsts(entry)...)
+	defer m.encapWrote(headendDst(entry)...)
 	key := buildHeadendL2Key(ifindex, vlanID)
 	touched := []uint16{entry.BdId}
 	defer func() { m.resyncBum(touched...) }() // after the unlock below
@@ -4158,7 +4171,7 @@ func (m *MapOperations) CreateBdPeer(bdID, index uint16, entry *HeadendEntry, es
 }
 
 func (m *MapOperations) createBdPeerLocked(bdID, index uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool) error {
-	defer m.encapWrote(m.headendDsts(entry)...)
+	defer m.encapWrote(headendDst(entry)...)
 	// Snapshot whatever the slot holds before touching it: a create is
 	// also the refresh path for an already-installed peer, and a partial
 	// failure must put the PREVIOUS state back, not roll forward to an
