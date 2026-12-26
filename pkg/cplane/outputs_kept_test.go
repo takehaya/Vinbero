@@ -2908,3 +2908,43 @@ func TestKeptServicesReadOnlyTheMapsDueAtExpiry(t *testing.T) {
 		}
 	}
 }
+
+// Only the second headend survives the failed removal. The successor
+// declares both keys again before losing input.
+func TestKeptOutputsProtectOnlySurvivorsAfterAnUncheckedRemoval(t *testing.T) {
+	old, f := compositionOps(t)
+	m := &unreadableRemoval{serviceFake: f}
+	r, err := headend.NewReconciler(m, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.headend = r
+	g := withSources(grp("g", [2]byte{1, 1}, [2]byte{2, 2}))
+	if err := putGroups(old, g); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.adoptRestored(context.Background(), false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := putGroups(old, g); err != nil {
+		t.Fatal(err)
+	}
+	m.fail = true
+	f.failDelete("10.0.0.2/32")
+	if putGroupsKept(t, old, withSources(grp("g", [2]byte{3, 3}))) == "" || len(old.groups.unchecked) == 0 {
+		t.Fatal("expected an unchecked removal")
+	}
+	wantOwned(t, old, f, "10.0.0.2/32/2")
+	m.fail = false
+	f.failDelete("")
+	p := takeOverComposition(t, old, f)
+	if err := putGroups(p, g); err != nil {
+		t.Fatal(err)
+	}
+	wantOwned(t, p, f, "10.0.0.1/32/1", "10.0.0.2/32/2")
+	p.noteInputLoss()
+	if err := p.cleanupInput(); err != nil {
+		t.Fatal(err)
+	}
+	wantOwned(t, p, f, "10.0.0.2/32/2")
+}
