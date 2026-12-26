@@ -829,3 +829,37 @@ func TestDeleteVrfKeepsOwnershipWhenRecheckFails(t *testing.T) {
 	}
 	wantUnreachable(t, 100, 0)
 }
+
+func TestDeleteVrfIgnoresNamesRecordedOnAnotherTable(t *testing.T) {
+	for _, name := range []string{"red", "outside"} {
+		t.Run(name, func(t *testing.T) {
+			withTestNetns(t)
+			m := newTestManager(t)
+			createVrfOrSkip(t, m, "blue", 100, false)
+			createVrfOrSkip(t, m, "red", 200, false)
+			red, err := netlink.LinkByName("red")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := netlink.LinkDel(red); err != nil {
+				t.Fatal(err)
+			}
+			// An unmanaged VRF on blue's table takes red's primary name
+			// or uses it as an altname. Neither makes it the recorded red.
+			d := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: name}, Table: 100}
+			if err := netlink.LinkAdd(d); err != nil {
+				t.Fatal(err)
+			}
+			if name != "red" {
+				if err := netlink.LinkAddAltName(d, "red"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantUnreachable(t, 100, 1)
+			if err := m.DeleteVrf("blue"); err != nil {
+				t.Fatal(err)
+			}
+			wantUnreachable(t, 100, 1)
+		})
+	}
+}

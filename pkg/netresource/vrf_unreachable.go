@@ -280,9 +280,14 @@ func (m *ResourceManager) releaseUnreachableLocked(idx int) error {
 // failed, or all of them when the VRF devices cannot be listed, with the
 // error. Callers hold m.mu.
 func (m *ResourceManager) releaseRoutesLocked(name string, table uint32, families []string) ([]string, error) {
+	tracked := map[string]bool{name: true} // the releasing VRF may have only a pending entry
 	for i := range m.state.VRFs {
 		o := &m.state.VRFs[i]
-		if !m.tablesOpen && o.Name != name && o.TableID == table && !o.OptedOut() {
+		if o.TableID != table {
+			continue
+		}
+		tracked[o.Name] = true
+		if !m.tablesOpen && o.Name != name && !o.OptedOut() {
 			o.addUnreachableFamilies(families)
 			m.logger.Info("unreachable default stays: another VRF uses the table",
 				zap.String("vrf", name), zap.String("kept_for", o.Name), zap.Uint32("table_id", table))
@@ -294,13 +299,10 @@ func (m *ResourceManager) releaseRoutesLocked(name string, table uint32, familie
 		return families, fmt.Errorf("list VRF devices: %w", err)
 	}
 	for _, d := range devices {
-		// The record may name the device by one of its names, its name or an
-		// altname (the kernel resolves a lookup through both).
-		if d.Table != table || slices.Contains(linkNames(d), name) {
+		// A device may reuse the name or altname of a VRF recorded
+		// on another table. Only records on this table count.
+		if d.Table != table || slices.ContainsFunc(linkNames(d), func(n string) bool { return tracked[n] }) {
 			continue
-		}
-		if slices.ContainsFunc(m.state.VRFs, func(t ManagedVrf) bool { return slices.Contains(linkNames(d), t.Name) }) {
-			continue // tracked, and opted out (checked above)
 		}
 		m.logger.Info("unreachable default stays: a VRF device Vinbero does not manage uses the table",
 			zap.String("vrf", name), zap.String("device", d.Attrs().Name), zap.Uint32("table_id", table))
