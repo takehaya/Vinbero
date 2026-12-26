@@ -174,3 +174,28 @@ func TestBumCopyDev_KernelPeerMoved(t *testing.T) {
 		t.Fatalf("the peer in the other namespace: %v", err)
 	}
 }
+
+// A lookup that fails right after the veth is made removes it again: left
+// without its alias, every later start would refuse it and fall back to the
+// source AC until an operator deleted it. Needs root.
+func TestBumCopyDev_KernelLookupFailureRemovesTheVeth(t *testing.T) {
+	withKernelNetns(t)
+	orig := bumCopyLinkByName
+	t.Cleanup(func() { bumCopyLinkByName = orig })
+	calls := 0
+	bumCopyLinkByName = func(name string) (netlink.Link, error) {
+		if calls == 0 {
+			calls++
+			return nil, errors.New("injected lookup failure")
+		}
+		return netlink.LinkByName(name)
+	}
+	if _, err := addBumCopyDev(); err == nil {
+		t.Fatal("addBumCopyDev succeeded with a failing lookup")
+	}
+	for _, name := range []string{bumCopyDevName, bumCopyPeerName} {
+		if _, err := netlink.LinkByName(name); !errors.As(err, &netlink.LinkNotFoundError{}) {
+			t.Errorf("%s left behind after the failed lookup: %v", name, err)
+		}
+	}
+}
