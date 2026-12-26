@@ -379,3 +379,29 @@ func TestPackSegments_ReplaceSpill(t *testing.T) {
 		}
 	}
 }
+
+func TestReplaceRestartKeepsArgument(t *testing.T) {
+	run := []SegmentSpec{tailReplace(1), tailReplace(2), tailReplace(3), tailReplace(4), tailReplace(5),
+		{SID: netip.MustParseAddr("fc00:0:1::"), Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}, Behavior: behaviorEndNextCSID},
+		{SID: netip.MustParseAddr("fc00:0:2:3:4::"), Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 16}, Behavior: 0x0018}}
+	// A legacy input may have argument bits above the two index bits.
+	// Restarting from D would silently lose the bits inherited from A.
+	run[0].SID = tailSID(tailBlock, 1, 0x10)
+	got, err := PackSegments(run, PackOptions{})
+	if err != nil || !slices.Contains(got.Segments, netip.IPv6Unspecified()) {
+		t.Fatalf("unsafe restart: %v %v", got, err)
+	}
+}
+
+func TestReplaceFoldBoundary(t *testing.T) {
+	for n, offset := range map[int]uint8{1: 16, 2: 12, 3: 8, 4: 4, 5: 16} {
+		var run []SegmentSpec
+		for i := range n {
+			run = append(run, tailReplace(uint32(i+1)))
+		}
+		got, err := PackSegments(run, PackOptions{ForSRPolicyTransport: true})
+		if err != nil || got.Fold != (bpf.PolicyFold{Offset: offset, KindCSID: bpf.FoldReplace | 4, BlockLen: 6}) {
+			t.Fatalf("%d SIDs: %v %v", n, got, err)
+		}
+	}
+}

@@ -352,8 +352,8 @@ On reading a zero slot, the endpoint loads the next entry as a full address ([RF
 That is why D has to appear in full.
 
 The restart costs one more entry than the older encoding.
-Vinbero uses it when a newly packed NEXT tail saves that entry in the same list.
-With no such saving or with only one REPLACE SID, Vinbero still sends the all-zero terminator (`::`) and continues to accept it from older headends.
+Vinbero uses it when a newly packed NEXT tail saves that entry in the same list and the original and restart SIDs both have zero arguments.
+Otherwise, including for just one REPLACE SID, Vinbero still sends the all-zero terminator (`::`) and continues to accept it from older headends.
 Only Vinbero interprets that extension as a request to load the next full address.
 For interoperability, end a run that would require it with a compatible plain SID as described in the table, or choose a different run length.
 

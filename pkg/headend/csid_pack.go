@@ -36,6 +36,7 @@ type PackOptions struct {
 type PackedSegments struct {
 	Segments []netip.Addr
 	Reduced  bool
+	HasCSID  bool // includes a single C-SID that takes a full entry
 	Fold     bpf.PolicyFold
 }
 
@@ -68,10 +69,12 @@ func PackSegments(segs []SegmentSpec, opts PackOptions) (PackedSegments, error) 
 			p.Segments = append(p.Segments, segs[i].SID)
 			i++
 		case bgp.SIDClassNextCSID:
+			p.HasCSID = true
 			next, compressed := p.packNextCSIDRun(segs, i)
 			p.Reduced = p.Reduced || compressed
 			i = next
 		case bgp.SIDClassReplaceCSID:
+			p.HasCSID = true
 			next, compressed, err := p.packReplaceCSIDRun(segs, i)
 			if err != nil {
 				return PackedSegments{}, err
@@ -423,14 +426,24 @@ func (p *packer) packReplaceCSIDRun(segs []SegmentSpec, start int) (int, bool, e
 		*out = append(*out, netip.AddrFrom16(container))
 	}
 	if !endsWithTail && (end < len(segs) || p.transport) {
-		fold := end == len(segs) && !isLocatorBlockSwap(segs[end-1].Behavior) && segs[start].Structure.ValidForCompression()
+		// R20 preserves the first SID's non-index argument bits. Never
+		// replace them with another SID's argument on a legacy input.
+		clean := allZeroBytes(firstRaw[blockBytes+csidBytes:])
+		fold := clean && end == len(segs) && !isLocatorBlockSwap(segs[end-1].Behavior) && segs[start].Structure.ValidForCompression()
+		if fold {
+			// A terminator leaves the whole entry free. A compatible
+			// service could take K-1 there without a full restart.
+			p.Fold = replaceFold((pos+1)*csidBytes, csidBytes, blockBytes)
+		}
 		if pos == k-1 {
-			if runLen > 1 {
-				p.splits = append(p.splits, replaceSplit{at: len(*out) - 1, restart: segs[end-2].SID, width: csidBytes, block: blockBytes, fold: fold})
+			if runLen > 1 && clean {
+				restart := segs[end-2].SID
+				raw := restart.As16()
+				if allZeroBytes(raw[blockBytes+csidBytes:]) {
+					p.splits = append(p.splits, replaceSplit{at: len(*out) - 1, restart: restart, width: csidBytes, block: blockBytes, fold: fold})
+				}
 			}
 			*out = append(*out, netip.IPv6Unspecified())
-		} else if fold {
-			p.Fold = replaceFold((pos+1)*csidBytes, csidBytes, blockBytes)
 		}
 	}
 	emitted := len(*out) - startOut
