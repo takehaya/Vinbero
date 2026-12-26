@@ -66,7 +66,11 @@ func EncodeRouteEvent(ev bgp.RouteEvent) *v1.PluginRoute {
 	case ev.MUP != nil:
 		out.Rd = ev.MUP.RD
 		out.Prefix = ev.MUP.Prefix
-		out.Srv6Sid = ev.MUP.SRv6SID
+		// An ISD has no label to fold transposed bits back from, so its
+		// SID is kept as sent; srv6_sid holds only a reassembled SID.
+		if ev.MUP.SIDStructure.TranspositionLen == 0 {
+			out.Srv6Sid = ev.MUP.SRv6SID
+		}
 		out.NextHop = ev.MUP.NextHop
 		out.RouteTargets = append(out.RouteTargets, ev.MUP.RTs...)
 		out.SidStructure = encodeSIDStructure(ev.MUP.SIDStructure)

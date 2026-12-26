@@ -80,3 +80,22 @@ func TestEncodeRouteEvent_EVPNColor(t *testing.T) {
 		}
 	}
 }
+
+// A MUP SID whose structure signals transposition is not reassembled (an
+// ISD has no label to fold the bits back from), so srv6_sid, which holds a
+// reassembled SID, stays empty; sid_structure says why.
+func TestEncodeRouteEvent_MUPTransposedSIDIsNotFlattened(t *testing.T) {
+	out := EncodeRouteEvent(bgp.RouteEvent{Family: bgp.FamilyMUPIPv4, MUP: &bgp.MUPRoute{
+		Type:         bgp.MUPRouteTypeISD,
+		Prefix:       "10.0.0.0/24",
+		SRv6SID:      "fd00:a:b::",
+		NextHop:      "2001:db8::1",
+		SIDStructure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16, TranspositionLen: 16, TranspositionOffset: 48},
+	}})
+	if out.GetSrv6Sid() != "" {
+		t.Errorf("srv6_sid = %q, want empty for a SID that is not reassembled", out.GetSrv6Sid())
+	}
+	if out.GetNextHop() != "2001:db8::1" || out.GetSidStructure().GetTranspositionLen() != 16 {
+		t.Errorf("next_hop, sid_structure = %q, %v", out.GetNextHop(), out.GetSidStructure())
+	}
+}

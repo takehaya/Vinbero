@@ -352,7 +352,9 @@ type PluginRoute struct {
 	// Srv6Sid is the service SID, already reassembled if the advertisement
 	// used RFC 9252 transposition. For EVPN it is the L2 service SID of an
 	// RT1, RT2 or RT3 and the L3 service SID of an RT5 (whose prefix is in
-	// prefix); the L3 service SID of an RT2 is only in bgp_path.
+	// prefix); the L3 service SID of an RT2 is only in bgp_path. A MUP
+	// route whose SID Structure signals transposition has no label to
+	// reassemble from, so it has none here; the SID as sent is in bgp_path.
 	Srv6Sid string `protobuf:"bytes,8,opt,name=srv6_sid,json=srv6Sid,proto3" json:"srv6_sid,omitempty"`
 	// NextHop as advertised.
 	NextHop string `protobuf:"bytes,9,opt,name=next_hop,json=nextHop,proto3" json:"next_hop,omitempty"`

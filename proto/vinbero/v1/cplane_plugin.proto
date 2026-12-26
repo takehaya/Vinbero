@@ -95,7 +95,9 @@ message PluginRoute {
   // Srv6Sid is the service SID, already reassembled if the advertisement
   // used RFC 9252 transposition. For EVPN it is the L2 service SID of an
   // RT1, RT2 or RT3 and the L3 service SID of an RT5 (whose prefix is in
-  // prefix); the L3 service SID of an RT2 is only in bgp_path.
+  // prefix); the L3 service SID of an RT2 is only in bgp_path. A MUP
+  // route whose SID Structure signals transposition has no label to
+  // reassemble from, so it has none here; the SID as sent is in bgp_path.
   string srv6_sid = 8;
   // NextHop as advertised.
   string next_hop = 9;
