@@ -74,9 +74,15 @@ func TestCreateVrfOnAnotherTableNamesTheRepair(t *testing.T) {
 	if err == nil {
 		t.Fatal("CreateVrf of a tracked VRF on another table: want an error")
 	}
-	for _, want := range []string{"vinbero vrf delete --name vrf-t", "state file", "deleting the kernel device alone does not help"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error %q does not name %q", err, want)
+	if strings.Contains(err.Error(), "state file") {
+		t.Errorf("the repair must preserve route ownership until delete: %v", err)
+	}
+	rest := err.Error()
+	for _, step := range []string{"start with table 100", "remove all references to vrf-t", "vinbero vrf delete --name vrf-t", "change the config to table 200"} {
+		var found bool
+		_, rest, found = strings.Cut(rest, step)
+		if !found {
+			t.Fatalf("missing or out-of-order repair step %q in %q", step, err)
 		}
 	}
 }

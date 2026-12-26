@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -763,8 +764,8 @@ func TestReconcileConfigOnAnotherTableKeepsRecordSetting(t *testing.T) {
 	if got, _ := m2.GetVrfByName("vrf-mv"); got.OptedOut() || len(got.UnreachableDefaultAdded) != 2 {
 		t.Errorf("record = %+v, want it not opted out and still owning both routes", got)
 	}
-	if _, err := m2.CreateVrf("vrf-mv", 200, nil, nil, true); err == nil {
-		t.Error("the config's VRF on table 200: want it refused")
+	if _, err := m2.CreateVrf("vrf-mv", 200, nil, nil, true); err == nil || !strings.Contains(err.Error(), "vinbero vrf delete --name vrf-mv") {
+		t.Errorf("table and opt-out both changed: got %v, want the table repair steps", err)
 	}
 }
 

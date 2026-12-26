@@ -51,6 +51,15 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 	if err := checkVrfTable(tableID); err != nil {
 		return 0, fmt.Errorf("VRF %s: %w", name, err)
 	}
+	// Reconcile ignores a config opt-out on a different table. Report
+	// the table mismatch first so the repair still works if both changed.
+	tracked, recorded := m.GetVrfByName(name)
+	if recorded && tracked.TableID != tableID {
+		return 0, fmt.Errorf("VRF %s is tracked with table %d, requested %d. "+
+			"To change tables, start with table %d in the config, remove all references to %s, "+
+			"run vinbero vrf delete --name %s, then change the config to table %d and restart",
+			name, tracked.TableID, tableID, tracked.TableID, name, name, tableID)
+	}
 	if err := m.checkUnreachableDefault(name, noUnreachableDefault); err != nil {
 		return 0, err
 	}
@@ -59,13 +68,7 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 		return 0, err
 	}
 	existing, self := existingDevice(name)
-	if tracked, ok := m.GetVrfByName(name); ok {
-		// Also when a device on the requested table has taken the name: the
-		// recorded members and unreachable default belong to the other one.
-		if tracked.TableID != tableID {
-			return 0, fmt.Errorf("VRF %s is tracked with table %d, requested %d: the table of a VRF cannot be changed; start once with table %d and delete the VRF (vinbero vrf delete --name %s), or remove its entry from the state file, then create it again on table %d (deleting the kernel device alone does not help: the next start makes it again from the record)",
-				name, tracked.TableID, tableID, tracked.TableID, name, tableID)
-		}
+	if recorded {
 		if err := m.planRecorded(&plan, name, self, tracked.Members, false); err != nil {
 			return 0, fmt.Errorf("VRF %s: %w", name, err)
 		}
