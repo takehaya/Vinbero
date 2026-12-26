@@ -39,6 +39,11 @@ func TestBgpPolicyServer_PendingBootRecords(t *testing.T) {
 	srv.SeedBootState(nil, nil, nil, []bgp.RoutePolicy{pol}, nil, []bgp.PolicyAssignment{assign})
 	srv.SeedPendingBootState(map[string]string{"waiting": `prefix defined set "gone-set" is gone`},
 		map[bgp.PolicyAssignmentKey]string{assign.Key(): `policy "waiting" is pending`})
+	// The start installs the reject that stands in for the pending
+	// assignment.
+	if err := sess.SetPolicyAssignment(ctx, PendingAssignmentReject(assign.Key()), false); err != nil {
+		t.Fatalf("SetPolicyAssignment of the stand-in: %v", err)
+	}
 
 	pols, err := srv.BgpPolicyList(ctx, connect.NewRequest(&v1.BgpPolicyListRequest{}))
 	if err != nil || len(pols.Msg.GetPolicies()) != 1 || pols.Msg.GetPolicies()[0].GetPendingReason() == "" {
@@ -72,6 +77,9 @@ func TestBgpPolicyServer_PendingBootRecords(t *testing.T) {
 	}
 	if got := resMgr.RuntimeBgpPolicyAssignments(); len(got) != 0 {
 		t.Fatalf("state file assignments after the delete = %+v, want none", got)
+	}
+	if live, err := sess.ListPolicyAssignments(ctx); err != nil || len(live) != 0 {
+		t.Fatalf("GoBGP assignments after the delete = %+v, %v; want the stand-in reject gone", live, err)
 	}
 
 	// Putting the policy again, without the missing set, installs it.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -105,14 +106,31 @@ func TestPrepareBootBGPPolicies_SavedRecordsNamingWhatIsGoneWaitPending(t *testi
 			t.Errorf("pending reason of assignment global/%s = %q, want it to name %s", dir, got, want)
 		}
 	}
-	if len(plan.allPolicies)+len(plan.allAssignments) != 0 {
-		t.Errorf("the speaker gets %v %v, want none of the pending records", plan.allPolicies, plan.allAssignments)
+	if len(plan.allPolicies) != 0 {
+		t.Errorf("the speaker gets policies %v, want none of the pending ones", plan.allPolicies)
+	}
+	// In place of each pending assignment the speaker gets one that rejects
+	// every route in its direction, the export one's default of accept too.
+	wantRejects := []bgp.PolicyAssignment{
+		{Target: bgp.PolicyTargetGlobal, Direction: bgp.PolicyDirectionImport, DefaultAction: bgp.RouteDispositionReject},
+		{Target: bgp.PolicyTargetGlobal, Direction: bgp.PolicyDirectionExport, DefaultAction: bgp.RouteDispositionReject},
+	}
+	if !reflect.DeepEqual(plan.allAssignments, wantRejects) {
+		t.Errorf("the speaker gets assignments %+v, want %+v", plan.allAssignments, wantRejects)
+	}
+	for _, key := range []bgp.PolicyAssignmentKey{wantRejects[0].Key(), wantRejects[1].Key()} {
+		if got := plan.pendingAssignments[key]; !strings.Contains(got, "is rejected") {
+			t.Errorf("pending reason of %v = %q, want it to say its routes are rejected", key, got)
+		}
 	}
 	if len(plan.runtimePolicies) != 2 || len(plan.runtimeAssignments) != 2 {
 		t.Errorf("runtime records %d/%d, want all 2/2 kept for the state file", len(plan.runtimePolicies), len(plan.runtimeAssignments))
 	}
-	if n := logs.FilterMessageSnippet("pending").Len(); n != 4 {
-		t.Errorf("%d pending warnings, want one per record (4)", n)
+	if n := logs.FilterMessageSnippet("pending").Len(); n != 2 {
+		t.Errorf("%d pending warnings, want one per policy (2)", n)
+	}
+	if n := logs.FilterMessageSnippet("is rejected").Len(); n != 2 {
+		t.Errorf("%d warnings of a rejecting assignment, want one per assignment (2)", n)
 	}
 	if res := load(); len(res.RuntimeBgpPolicies()) != 2 || len(res.RuntimeBgpPolicyAssignments()) != 2 {
 		t.Errorf("the state file lost records: %+v %+v", res.RuntimeBgpPolicies(), res.RuntimeBgpPolicyAssignments())

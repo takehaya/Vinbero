@@ -108,8 +108,10 @@ func (s *BgpPolicyServer) SeedBootState(
 // must also be in the runtime records SeedBootState gets, so the state file
 // keeps it. A pending record is listed with its reason and can be deleted;
 // BgpPolicyPut and BgpPolicyAssignmentSet replace it and install it, and an
-// assignment that would name a pending policy is refused. A pending
-// assignment of a policy put again waits for the next start.
+// assignment that would name a pending policy is refused. In place of a
+// pending assignment GoBGP has PendingAssignmentReject of its key, which
+// its replacement or deletion ends; a pending assignment of a policy put
+// again waits for the next start.
 func (s *BgpPolicyServer) SeedPendingBootState(policies map[string]string, assignments map[bgp.PolicyAssignmentKey]string) {
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
@@ -121,6 +123,15 @@ func (s *BgpPolicyServer) SeedPendingBootState(policies map[string]string, assig
 	for k, v := range assignments {
 		s.pendingAssignments[k] = v
 	}
+}
+
+// PendingAssignmentReject is the assignment GoBGP has in place of a saved
+// assignment of key that is pending: no policy and a default action of
+// reject, so every route in its direction for its target is rejected. What
+// the missing policy let through is not known, so the pending assignment
+// lets nothing through.
+func PendingAssignmentReject(key bgp.PolicyAssignmentKey) bgp.PolicyAssignment {
+	return bgp.PolicyAssignment{Target: key.Target, Direction: key.Direction, DefaultAction: bgp.RouteDispositionReject}
 }
 
 func (s *BgpPolicyServer) requireCtrl() error {
@@ -416,9 +427,9 @@ func (s *BgpPolicyServer) BgpPolicyAssignmentSet(ctx context.Context, req *conne
 	delete(s.pendingAssignments, key)
 	if err := s.persistAssignmentsLocked(); err != nil {
 		if wasPending {
-			// GoBGP did not have prev: take a out again and keep prev
-			// pending.
-			s.rollbackAssignmentSetLocked(context.WithoutCancel(ctx), key, prev, false, softReset)
+			// GoBGP had the reject that stands in for prev: put it back and
+			// keep prev pending.
+			s.rollbackAssignmentSetLocked(context.WithoutCancel(ctx), key, PendingAssignmentReject(key), true, softReset)
 			s.runtimeAssignments[key] = prev
 			s.pendingAssignments[key] = prevPending
 		} else {
@@ -488,15 +499,10 @@ func (s *BgpPolicyServer) BgpPolicyAssignmentDelete(ctx context.Context, req *co
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("policy assignment %s/%s not found", target, dir))
 	}
+	// GoBGP has prev, or for a pending prev the reject that stands in for it.
+	live := prev
 	if _, pending := s.pendingAssignments[key]; pending {
-		// GoBGP never had it.
-		delete(s.runtimeAssignments, key)
-		if err := s.persistAssignmentsLocked(); err != nil {
-			s.runtimeAssignments[key] = prev
-			return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist policy assignment delete %s/%s: %w", target, dir, err))
-		}
-		delete(s.pendingAssignments, key)
-		return connect.NewResponse(&v1.BgpPolicyAssignmentDeleteResponse{}), nil
+		live = PendingAssignmentReject(key)
 	}
 	softReset := req.Msg.GetSoftReset()
 	resetErr := s.ctrl.DeletePolicyAssignment(ctx, target, dir, softReset)
@@ -506,9 +512,10 @@ func (s *BgpPolicyServer) BgpPolicyAssignmentDelete(ctx context.Context, req *co
 	delete(s.runtimeAssignments, key)
 	if err := s.persistAssignmentsLocked(); err != nil {
 		s.runtimeAssignments[key] = prev
-		s.logAssignmentRollback("delete", target, dir, s.ctrl.SetPolicyAssignment(context.WithoutCancel(ctx), prev, softReset))
+		s.logAssignmentRollback("delete", target, dir, s.ctrl.SetPolicyAssignment(context.WithoutCancel(ctx), live, softReset))
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist policy assignment delete %s/%s: %w", target, dir, err))
 	}
+	delete(s.pendingAssignments, key)
 	if resetErr != nil {
 		return nil, softResetAfterAssignmentError("deleted", target, dir, resetErr)
 	}

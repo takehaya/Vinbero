@@ -153,3 +153,60 @@ func TestPendingSavedPeerInsideADynamicRangeIsNotAdmitted(t *testing.T) {
 		t.Errorf("%s after the delete: %+v, %v; want it still established", other, st, err)
 	}
 }
+
+// A saved assignment whose policy is gone waits pending and rejects every
+// route in its direction for its target, though its default action is
+// accept: the global export assignment sends the neighbor nothing, and the
+// neighbor's import assignment takes nothing from it. Deleting the
+// assignments ends the rejects.
+func TestPendingSavedAssignmentRejectsItsDirection(t *testing.T) {
+	ctx := context.Background()
+	const addr = "127.0.0.21"
+	res, _ := resourceManagerAt(t, `{"vrfs":[],"bridges":[],
+"runtime_bgp_peers":[{"neighbor":"127.0.0.21","peer_asn":65481,"passive":true,"families":["ipv6_unicast"]}],
+"runtime_bgp_policy_assignments":[
+ {"target":"global","direction":"export","policies":["gone"],"default_action":"accept"},
+ {"target":"127.0.0.21","direction":"import","policies":["gone"],"default_action":"accept"}]}`)
+	hub, _, pol, port := pendingLiveSpeaker(t, &config.Config{}, res)
+	policySrv := server.NewBgpPolicyServer(hub, res, zap.NewNop())
+	seedBootBGPPolicyServer(policySrv, pol)
+	const sent, taken = "2001:db8:77::/64", "2001:db8:78::/64"
+	if err := hub.AdvertiseUnicast(ctx, bgp.UnicastRoute{Prefix: sent, NextHop: "2001:db8::1"}); err != nil {
+		t.Fatal(err)
+	}
+	n := pendingLiveNeighbor(t, addr, port)
+	if err := n.AdvertiseUnicast(ctx, bgp.UnicastRoute{Prefix: taken, NextHop: "2001:db8::2"}); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(15 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		if st, err := hub.GetPeer(ctx, addr); err == nil && st.SessionState == "established" {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("the saved peer %s did not come up", addr)
+		}
+	}
+	if waitUnicastRoute(t, n, sent, 2*time.Second) {
+		t.Errorf("the neighbor got %s through a pending export assignment", sent)
+	}
+	if hasUnicastRoute(t, hub, taken) {
+		t.Errorf("the speaker took %s through a pending import assignment", taken)
+	}
+
+	for _, a := range []struct {
+		target string
+		dir    v1.BgpPolicyDirection
+	}{{"global", v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_EXPORT}, {addr, v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_IMPORT}} {
+		if _, err := policySrv.BgpPolicyAssignmentDelete(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentDeleteRequest{
+			Target: a.target, Direction: a.dir, SoftReset: true,
+		})); err != nil {
+			t.Fatalf("delete of the pending assignment %s/%v: %v", a.target, a.dir, err)
+		}
+	}
+	if !waitUnicastRoute(t, n, sent, 10*time.Second) {
+		t.Errorf("the neighbor did not get %s after the export assignment was deleted", sent)
+	}
+	if !waitUnicastRoute(t, hub, taken, 10*time.Second) {
+		t.Errorf("the speaker did not take %s after the import assignment was deleted", taken)
+	}
+}

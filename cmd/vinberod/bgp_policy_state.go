@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"go.uber.org/zap"
 
@@ -104,10 +105,10 @@ func prepareBootBGPPolicies(
 // pendRuntimeRecords leaves out of the start the policies and assignments
 // saved from the API that name something this start does not have: a
 // defined set or a family (an opaque family no longer in the config) for a
-// policy, a missing or pending policy for an assignment. Such a record was
-// valid when it was saved; it is kept in the state file, warned about once
-// here, shown pending by BgpPolicyService and installed at the first start
-// that has what it names. Records of the config are not checked here: the
+// policy, a missing or pending policy for an assignment, which rejects in
+// the meantime (pendAssignments). Such a record was valid when it was saved;
+// it is kept in the state file, warned about once here, shown pending by
+// BgpPolicyService and installed at the first start that has what it names. Records of the config are not checked here: the
 // config refers only to its own sets and policies, checked when it loads.
 // The work is one pass over the saved records.
 func (plan *bootBGPPolicyPlan) pendRuntimeRecords(lg *zap.Logger) {
@@ -122,24 +123,42 @@ func (plan *bootBGPPolicyPlan) pendRuntimeRecords(lg *zap.Logger) {
 		}
 	}
 	plan.allPolicies = withoutPending(plan.configPolicies, plan.runtimePolicies, plan.pendingPolicies, func(p bgp.RoutePolicy) string { return p.Name })
+	warnPendingRuntimeRecords("BGP route policy", "policy", plan.pendingPolicies, lg)
+	plan.pendAssignments(lg)
+}
+
+// pendAssignments leaves pending each saved assignment that names a policy
+// this start does not install, and installs in its place an assignment of no
+// policy with a default action of reject (server.PendingAssignmentReject):
+// every route in its direction for its target is rejected until a start has
+// the policies, or the assignment is replaced or deleted. That holds for a
+// saved default action of accept too, since what the missing policy
+// filtered is not known; the start never lets through more than the saved
+// assignment would. The saved assignment stays as it is in the state file.
+func (plan *bootBGPPolicyPlan) pendAssignments(lg *zap.Logger) {
 	installed := plan.installedPolicyNames()
 	plan.pendingAssignments = make(map[bgp.PolicyAssignmentKey]string)
+	var rejects []bgp.PolicyAssignment
 	for _, a := range plan.runtimeAssignments {
+		var missing, reasons []string
 		for _, name := range a.Policies {
-			if _, ok := installed[name]; ok {
-				continue
+			if _, ok := installed[name]; !ok {
+				missing = append(missing, name)
+				reasons = append(reasons, missingPolicyReason(name, plan.pendingPolicies))
 			}
-			plan.pendingAssignments[a.Key()] = missingPolicyReason(name, plan.pendingPolicies)
-			break
 		}
+		if len(missing) == 0 {
+			continue
+		}
+		reason := fmt.Sprintf("%s; every %s route of %s is rejected until a start has what it names, or the assignment is replaced or deleted",
+			strings.Join(reasons, "; "), a.Direction, a.Target)
+		plan.pendingAssignments[a.Key()] = reason
+		rejects = append(rejects, server.PendingAssignmentReject(a.Key()))
+		lg.Warn("BGP policy assignment saved from the API names a policy this start does not have; it is kept in the state file, and every route in its direction for its target is rejected until a start has the policy, or the assignment is replaced or deleted",
+			zap.String("target", a.Target), zap.String("direction", string(a.Direction)),
+			zap.Strings("missing_policies", missing), zap.String("reason", reason))
 	}
-	plan.allAssignments = withoutPending(plan.configAssignments, plan.runtimeAssignments, plan.pendingAssignments, bgp.PolicyAssignment.Key)
-	warnPendingRuntimeRecords("BGP route policy", "policy", plan.pendingPolicies, lg)
-	assignments := make(map[string]string, len(plan.pendingAssignments))
-	for key, reason := range plan.pendingAssignments {
-		assignments[key.Target+"/"+string(key.Direction)] = reason
-	}
-	warnPendingRuntimeRecords("BGP policy assignment", "assignment", assignments, lg)
+	plan.allAssignments = append(withoutPending(plan.configAssignments, plan.runtimeAssignments, plan.pendingAssignments, bgp.PolicyAssignment.Key), rejects...)
 }
 
 func runtimePolicyPendingReason(p bgp.RoutePolicy, setIdx map[bgp.DefinedSetKey]struct{}) string {
