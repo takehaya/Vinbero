@@ -239,8 +239,10 @@ type MapOperations struct {
 	// sidKeys indexes the keys of sid_function_map by prefix (sid_keys.go):
 	// nil until first needed. sidWrites counts the writes of the map
 	// (ListSidFunctions). Both guarded by sidLifecycle.
-	sidKeys   *bart.Table[LpmKeyV6]
-	sidWrites uint64
+	sidKeys         *sidKeyIndex
+	sidReservations sidReservations
+	sidRemoved      func(netip.Addr) // called after unlocking sidLifecycle
+	sidWrites       uint64
 	// REPLACE services by their address with index zero, under sidLifecycle.
 	replaceServices map[[16]byte]ReplaceServiceSID
 	// sidPutFault, set only by tests, fails a sid_function_map write of an
@@ -2076,8 +2078,13 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 		return false, fmt.Errorf("failed to build LPM key: %w", err)
 	}
 	m.sidLifecycle.Lock()
-	defer m.sidLifecycle.Unlock()
-	return m.deleteSidFunctionLocked(key, triggerPrefix, requester, force, true)
+	removed, err := m.deleteSidFunctionLocked(key, triggerPrefix, requester, force, true)
+	notify := m.sidRemoved
+	m.sidLifecycle.Unlock()
+	if removed && notify != nil {
+		notify(sidKeyPrefix(key).Addr())
+	}
+	return removed, err
 }
 
 func (m *MapOperations) deleteSidFunctionLocked(key *LpmKeyV6, triggerPrefix string, requester OwnerTag, force, allowHold bool) (bool, error) {
@@ -2570,7 +2577,7 @@ func (m *MapOperations) CreateHeadendV4(triggerPrefix string, entry *HeadendEntr
 // CreateHeadendV4In is CreateHeadendV4 for the entry of triggerPrefix in
 // VRF vrfID. The same prefix in two VRFs is two entries with their own owners.
 func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, entry *HeadendEntry, owner OwnerTag) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWrote(m.headendDsts(entry)...)
 	key, err := BuildHeadendV4Key(vrfID, triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
@@ -3004,7 +3011,7 @@ func (m *MapOperations) CreateHeadendV6(triggerPrefix string, entry *HeadendEntr
 // CreateHeadendV6In is CreateHeadendV6 for the entry of triggerPrefix in
 // VRF vrfID. The same prefix in two VRFs is two entries with their own owners.
 func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, entry *HeadendEntry, owner OwnerTag) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWrote(m.headendDsts(entry)...)
 	key, err := BuildHeadendV6Key(vrfID, triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
@@ -3093,18 +3100,23 @@ func (m *MapOperations) ListHeadendV6IDs() (map[HeadendID]*HeadendEntry, error) 
 // holds the C-SID width, with the high bit set for REPLACE.
 type PolicyFold struct {
 	Offset, KindCSID, BlockLen uint8
+	// BlockIndex names the full SID starting the final REPLACE run.
+	BlockIndex uint8
 }
 
 const FoldReplace uint8 = 0x80
 
 // UpsertSRPolicy installs (or atomically replaces) the transport SID list
 // shared by every headend entry whose policy_id == policyID. The XDP
-// headend prepends these SIDs to each route's own service SID. The write
-// is value-atomic, so a policy change never exposes a torn segment list,
-// and it is O(1) regardless of how many routes steer onto the policy.
+// headend prepends these SIDs to each route's own service SID. The update
+// is O(1) regardless of how many routes steer onto the policy.
 func (m *MapOperations) UpsertSRPolicy(policyID uint32, transport []netip.Addr) error {
 	return m.UpsertSRPolicyWithFold(policyID, transport, PolicyFold{})
 }
+
+// Use one sequence across policy IDs because a preallocated element can
+// move between keys. Start a new daemon above recent pinned publications.
+var policySerial = uint64(time.Now().UnixNano())
 
 // UpsertSRPolicyWithFold writes the transport and its fold boundary together.
 // The three reserved bytes are zero on older maps and ignored by older readers.
@@ -3125,7 +3137,15 @@ func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []neti
 	}
 	var val BpfSrPolicyValue
 	val.Len = uint8(len(transport))
-	val.Pad = [3]byte{fold.Offset, fold.KindCSID, fold.BlockLen}
+	val.FoldOff, val.FoldKindCsid, val.FoldBlockLen = fold.Offset, fold.KindCSID, fold.BlockLen
+	if fold.KindCSID&FoldReplace != 0 {
+		// Packed entries have no locator block. Identify its full SID,
+		// reserving zero for policies written without this information.
+		if int(fold.BlockIndex)+1 >= len(transport) {
+			return fmt.Errorf("sr_policy %d: no packed container after REPLACE block index %d", policyID, fold.BlockIndex)
+		}
+		val.FoldBlockLen |= (fold.BlockIndex + 1) << 4
+	}
 	for i, sid := range transport {
 		// Is6 already covers IPv4-mapped IPv6 (Is4In6 implies Is6), so this
 		// single check rejects only genuine IPv4 SIDs, matching the decode
@@ -3134,6 +3154,11 @@ func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []neti
 			return fmt.Errorf("sr_policy %d: segment %d (%s) is not an IPv6 SID", policyID, i, sid)
 		}
 		val.Segs[i] = sid.As16()
+	}
+	// Only fold candidates need a publication number. The final slot
+	// is reserved for the service, so no serial goes on the wire.
+	if fold.Offset != 0 {
+		binary.NativeEndian.PutUint64(val.Segs[MaxSegments-1][4:12], atomic.AddUint64(&policySerial, 1))
 	}
 	if err := m.objs.SrPolicyMap.Put(policyID, &val); err != nil {
 		return fmt.Errorf("put sr_policy_map[%d]: %w", policyID, err)
@@ -3303,7 +3328,7 @@ type EcmpPath struct {
 // letting them mask freshly installed paths would starve those paths until
 // the prober's next write. The prober re-registers after a group change.
 func (m *MapOperations) PutEcmpGroup(groupID uint32, paths []EcmpPath, owner OwnerTag) error {
-	defer m.encapWrote(ecmpPathDsts(paths)...)
+	defer m.encapWrote(m.ecmpPathDsts(paths)...)
 	if err := validateEcmpGroup(groupID, paths); err != nil {
 		return err
 	}
@@ -3402,7 +3427,7 @@ func (m *MapOperations) trimReplacedEcmpGroup(groupID uint32, n int) error {
 // without touching its siblings or the group info. pathIndex must already
 // be covered by the group's num_paths; use PutEcmpGroup to grow or shrink.
 func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEntry, requester OwnerTag) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWrote(m.headendDsts(entry)...)
 	if groupID == EcmpGroupNone {
 		return fmt.Errorf("ecmp group id 0 is the no-group sentinel")
 	}

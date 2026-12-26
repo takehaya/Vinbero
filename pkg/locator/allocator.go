@@ -147,6 +147,7 @@ func NewFunctionAllocator(loc *Locator) FunctionAllocator {
 // usage finite -- a 16-bit function fits 8 KiB, a 24-bit function 2 MiB,
 // a 32-bit function 512 MiB).
 type bitmapAllocator struct {
+	skipBusy    func(uint32) uint64
 	mu          sync.Mutex
 	bits        []uint64 // bit i set => function i in use
 	max         uint32   // inclusive upper bound on storable function
@@ -199,7 +200,7 @@ func (a *bitmapAllocator) Allocate(requested *uint32) (uint32, error) {
 	// Auto: scan [autoNext, autoEnd] using bits.TrailingZeros64 to skip 64
 	// slots per word. A near-full pool (FunctionLen=24, 99% occupied) walks
 	// ~256K words instead of ~16M bits.
-	if cand, ok := a.autoFindLocked(a.autoNext, a.autoEnd); ok {
+	if cand, ok := findAvailable(a.autoFindLocked, a.skipBusy, a.autoNext, a.autoEnd); ok {
 		a.takeAutoLocked(cand)
 		return cand, nil
 	}
@@ -209,7 +210,7 @@ func (a *bitmapAllocator) Allocate(requested *uint32) (uint32, error) {
 		clearBitRange(a.ahead, a.autoNext, a.autoEnd)
 	}
 	a.autoNext = a.autoStart
-	if cand, ok := a.autoFindLocked(a.autoStart, a.autoEnd); ok {
+	if cand, ok := findAvailable(a.autoFindLocked, a.skipBusy, a.autoStart, a.autoEnd); ok {
 		a.takeAutoLocked(cand)
 		return cand, nil
 	}
@@ -218,6 +219,35 @@ func (a *bitmapAllocator) Allocate(requested *uint32) (uint32, error) {
 		return cand, nil
 	}
 	return 0, ErrPoolExhausted
+}
+
+// findAvailable intersects the allocator cursor's free slots with the
+// installed prefix index. skipBusy advances past a whole occupied range.
+func findAvailable(find func(uint32, uint32) (uint32, bool), skipBusy func(uint32) uint64, from, to uint32) (uint32, bool) {
+	for {
+		if skipBusy != nil {
+			next := skipBusy(from)
+			if next > uint64(to) {
+				return 0, false
+			}
+			if next > uint64(from) {
+				from = uint32(next)
+				continue
+			}
+		}
+		fn, ok := find(from, to)
+		if !ok || skipBusy == nil || fn == from {
+			return fn, ok
+		}
+		next := skipBusy(fn)
+		if next == uint64(fn) {
+			return fn, true
+		}
+		if next > uint64(to) {
+			return 0, false
+		}
+		from = uint32(next)
+	}
 }
 
 // autoFindLocked returns the lowest function in [from, to] (inclusive) that
@@ -294,6 +324,10 @@ func (a *bitmapAllocator) forgetFreedLocked(function uint32) {
 }
 
 func (a *bitmapAllocator) Release(function uint32) {
+	a.release(function, true)
+}
+
+func (a *bitmapAllocator) release(function uint32, remember bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if function > a.max {
@@ -303,7 +337,7 @@ func (a *bitmapAllocator) Release(function uint32) {
 		return
 	}
 	a.clearLocked(function)
-	if function < a.autoStart || function > a.autoEnd {
+	if !remember || function < a.autoStart || function > a.autoEnd {
 		return
 	}
 	if a.ahead == nil {
@@ -344,6 +378,7 @@ func (a *bitmapAllocator) clearLocked(function uint32) {
 }
 
 type sparseAllocator struct {
+	skipBusy    func(uint32) uint64
 	mu          sync.Mutex
 	used        map[uint32]struct{}
 	max         uint32
@@ -376,13 +411,13 @@ func (a *sparseAllocator) Allocate(requested *uint32) (uint32, error) {
 		return a.allocateExplicitLocked(*requested)
 	}
 	// As in bitmapAllocator.Allocate.
-	if cand, ok := a.autoFindLocked(a.autoNext, a.autoEnd); ok {
+	if cand, ok := findAvailable(a.autoFindLocked, a.skipBusy, a.autoNext, a.autoEnd); ok {
 		a.takeAutoLocked(cand)
 		return cand, nil
 	}
 	clear(a.ahead)
 	a.autoNext = a.autoStart
-	if cand, ok := a.autoFindLocked(a.autoStart, a.autoEnd); ok {
+	if cand, ok := findAvailable(a.autoFindLocked, a.skipBusy, a.autoStart, a.autoEnd); ok {
 		a.takeAutoLocked(cand)
 		return cand, nil
 	}
@@ -464,6 +499,10 @@ func (a *sparseAllocator) takeAutoLocked(cand uint32) {
 }
 
 func (a *sparseAllocator) Release(function uint32) {
+	a.release(function, true)
+}
+
+func (a *sparseAllocator) release(function uint32, remember bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if function > a.max {
@@ -473,7 +512,7 @@ func (a *sparseAllocator) Release(function uint32) {
 		return
 	}
 	delete(a.used, function)
-	if function < a.autoStart || function > a.autoEnd {
+	if !remember || function < a.autoStart || function > a.autoEnd {
 		return
 	}
 	if function >= a.autoNext {

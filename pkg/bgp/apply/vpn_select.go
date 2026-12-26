@@ -42,6 +42,7 @@ func selectVPNPath(vr *bgp.VPNRoute, importAllowed bool) (*vpnPath, vpnDiagnosti
 		reduced: vr.SIDStructure.Classification(vr.EndpointBehavior) == bgp.SIDClassNextCSID,
 		nh:      vr.NextHop,
 	}
+	path.foldKind, path.foldSlots = serviceFold(vr)
 	if vr.Color == 0 {
 		return path, vpnPathOK
 	}
@@ -54,6 +55,41 @@ func selectVPNPath(vr *bgp.VPNRoute, importAllowed bool) (*vpnPath, vpnDiagnosti
 	}
 	path.steer = &policyKey{color: vr.Color, endpoint: endpoint}
 	return path, vpnPathOK
+}
+
+// serviceFold is independent of the policy, including whether it exists.
+// Store the block length too: identical prefix bytes at different locator
+// boundaries do not identify the same block. selectVPNPath validated the SID.
+func serviceFold(vr *bgp.VPNRoute) (kind, slots uint8) {
+	st := vr.SIDStructure
+	block := int(st.LocatorBlockLen) / 8
+	if block == 0 || block >= 16 || st.LocatorBlockLen%8 != 0 {
+		return 0, 0
+	}
+	raw := netip.MustParseAddr(vr.SRv6SID).As16()
+	var zero [16]byte
+	if slices.Equal(raw[block:], zero[block:]) {
+		return 0, 0 // a NEXT endpoint would see the end of the container
+	}
+	lnf := int(st.LocatorNodeLen) + int(st.FunctionLen)
+	// A REPLACE endpoint supplies the index itself. Only fold a service
+	// that accepts this argument and has no other argument bits to keep.
+	if st.ValidForCompression() && st.ArgumentLen >= 8 && (lnf == 16 || lnf == 32) &&
+		slices.Equal(raw[block+lnf/8:], zero[block+lnf/8:]) {
+		switch vr.EndpointBehavior {
+		case bgp.BehaviorEndDT4ReplaceCSID, bgp.BehaviorEndDT6ReplaceCSID, bgp.BehaviorEndDT46ReplaceCSID,
+			bgp.BehaviorEndDT4, bgp.BehaviorEndDT6, bgp.BehaviorEndDT46:
+			return bpf.FoldReplace | uint8(lnf/8), uint8(block<<4 | 1)
+		}
+	}
+	// NEXT must reconstruct the entire advertised suffix (Sec.6.2 S13).
+	width := int(st.LocatorNodeLen)
+	bits := lnf + int(st.ArgumentLen)
+	if bgp.IsReplaceCSIDBehavior(vr.EndpointBehavior) || (width != 16 && width != 32) ||
+		bits%width != 0 || block+bits/8 > 16 || !slices.Equal(raw[block+bits/8:], zero[block+bits/8:]) {
+		return 0, 0
+	}
+	return uint8(width / 8), uint8(block<<4 | bits/width)
 }
 
 // selectVPNMembers picks the paths to program, in a deterministic order.
@@ -138,11 +174,11 @@ func compareVPNPaths(ka vpnPathKey, a *vpnPath, kb vpnPathKey, b *vpnPath) int {
 func memberFingerprint(ms []*vpnPath) []string {
 	out := make([]string, len(ms))
 	for i, m := range ms {
-		if m.steer == nil {
-			out[i] = fmt.Sprintf("%s>%s;r=%t", m.sid, m.nh, m.reduced)
-			continue
+		target := m.sid
+		if m.steer != nil {
+			target = fmt.Sprintf("%s@%d/%s", m.sid, m.steer.color, m.steer.endpoint)
 		}
-		out[i] = fmt.Sprintf("%s@%d/%s>%s;r=%t", m.sid, m.steer.color, m.steer.endpoint, m.nh, m.reduced)
+		out[i] = fmt.Sprintf("%s>%s;r=%t;fold=%d/%d", target, m.nh, m.reduced, m.foldKind, m.foldSlots)
 	}
 	return out
 }
