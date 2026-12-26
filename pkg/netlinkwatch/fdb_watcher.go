@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -103,6 +104,9 @@ type FDBWatcher struct {
 	subscribe func(ch chan<- netlink.NeighUpdate, done <-chan struct{}, options netlink.NeighSubscribeOptions) error
 	// subSt follows the subscription and logs its state changes.
 	subSt *netlinksub.State
+	// rcvbufUnforced is set once the kernel refused to force the
+	// subscription's receive buffer (subscribeFDB).
+	rcvbufUnforced atomic.Bool
 	// started is set once Start subscribed. Guarded by mu.
 	started      bool
 	done         chan struct{}
@@ -281,13 +285,28 @@ func (w *FDBWatcher) Start(ctx context.Context) error {
 
 // subscribeFDB subscribes to neighbour updates in the calling thread's
 // network namespace. Closing stop ends the subscription.
+//
+// The receive buffer is 1 MiB, so that a burst of learning does not overflow
+// it. It is forced past net.core.rmem_max, which would otherwise cap it at
+// twice that limit (416 KiB with the default); where forcing is not
+// permitted (no CAP_NET_ADMIN), the watcher subscribes with the size
+// rmem_max allows, and does so from then on.
 func (w *FDBWatcher) subscribeFDB() (<-chan netlink.NeighUpdate, chan struct{}, error) {
 	updates := make(chan netlink.NeighUpdate, 256)
 	stop := make(chan struct{})
-	if err := w.subscribe(updates, stop, netlink.NeighSubscribeOptions{
-		ErrorCallback:     w.subSt.OnError,
-		ReceiveBufferSize: 1 << 20, // a burst of learning must not overflow it
-	}); err != nil {
+	opts := netlink.NeighSubscribeOptions{
+		ErrorCallback:          w.subSt.OnError,
+		ReceiveBufferSize:      1 << 20,
+		ReceiveBufferForceSize: !w.rcvbufUnforced.Load(),
+	}
+	err := w.subscribe(updates, stop, opts)
+	if err != nil && opts.ReceiveBufferForceSize && errors.Is(err, unix.EPERM) {
+		w.rcvbufUnforced.Store(true)
+		w.logger.Info("FDB watcher: the receive buffer cannot be forced to 1 MiB; net.core.rmem_max limits it", zap.Error(err))
+		opts.ReceiveBufferForceSize = false
+		err = w.subscribe(updates, stop, opts)
+	}
+	if err != nil {
 		close(stop)
 		return nil, nil, fmt.Errorf("subscribe to FDB updates: %w", err)
 	}

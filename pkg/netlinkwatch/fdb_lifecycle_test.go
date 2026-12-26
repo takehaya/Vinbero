@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -108,6 +110,41 @@ func TestFDBWatcherStartReturnsSubscribeError(t *testing.T) {
 		t.Fatal("Start should return the subscription error")
 	}
 	w.Stop()
+}
+
+// The subscription forces its receive buffer. Where the kernel does not
+// permit that, it subscribes without forcing, then and on every later
+// subscription.
+func TestFDBWatcherForcesTheReceiveBufferAndFallsBack(t *testing.T) {
+	var forced []bool
+	w := &FDBWatcher{
+		mapOps:    &fakeFdbMapOps{},
+		logger:    zap.NewNop(),
+		allowed:   make(map[int]uint16),
+		neighList: func(int, int) ([]netlink.Neigh, error) { return nil, nil },
+		subscribe: func(_ chan<- netlink.NeighUpdate, _ <-chan struct{}, o netlink.NeighSubscribeOptions) error {
+			forced = append(forced, o.ReceiveBufferForceSize)
+			if o.ReceiveBufferSize != 1<<20 {
+				t.Errorf("receive buffer %d, want 1 MiB", o.ReceiveBufferSize)
+			}
+			if o.ReceiveBufferForceSize {
+				return unix.EPERM
+			}
+			return nil
+		},
+		done: make(chan struct{}),
+	}
+	w.subSt = netlinksub.New(w.logger, "FDB")
+	for range 2 {
+		_, stop, err := w.subscribeFDB()
+		if err != nil {
+			t.Fatal(err)
+		}
+		close(stop)
+	}
+	if want := []bool{true, false, false}; !slices.Equal(forced, want) {
+		t.Fatalf("forced per subscribe call = %v, want %v", forced, want)
+	}
 }
 
 // A bridge registered after Start has its existing FDB synced then. A failed
