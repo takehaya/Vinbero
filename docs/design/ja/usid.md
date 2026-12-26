@@ -97,6 +97,7 @@ flowchart TD
 
 traceroute の probe が NEXT の shift または REPLACE の更新で hop limit 切れになると、Linux は更新後の DA を含むパケットを引用して ICMPv6 Time Exceeded を返せます。
 IPv6 forwarding を有効にし、入口での経路を `ip -6 route get <更新後の DA> from <送信元> iif <入口の device>` で確認します。
+応答には probe の送信元への戻り経路が必要で、`FORWARD` chain のルールでは応答を止められません。
 次の SID が自ノードにある場合、behavior に VRF を指定した場合、転送経路がない場合、CPU ごとの token bucket (毎秒 50 パケット、burst は 8 パケット) が空の場合は XDP で drop します。
 VLAN device が別の経路表を使うことがあるため、XDP から VLAN tag が見える probe も hop limit 切れで drop します。
 classic SID では引き続き応答を返さずに drop するので、traceroute には `*` と表示されます。
@@ -408,6 +409,7 @@ shift 回数の目安には `vinbero stats slot show` の uN、uT、uA、REPLACE
 | `CSID_END` | NEXT の argument が 0 になり、元の behavior に処理を渡した。SRH が無いときの上位層の処理も含む。REPLACE の index が 0 でも次の container に進めるので、こちらは数えない。 |
 | `CSID_FOLD` | L3 headend が SR Policy の転送列の最後の container に service SID を畳み込んだ。 |
 | `CSID_FOLD_FALLBACK` | 最初の検査には通ったが、policy の版を確認できなかったか、コピーした container が検査に通らず、service SID を独立した segment として末尾に足した。 |
+| `HOP_LIMIT_PASS` | NEXT の shift または REPLACE の更新後、hop limit 切れのパケットを XDP が Linux に渡した。 |
 
 policy が無い場合や、block の不一致や空き不足が最初の検査で分かった場合は、畳み込みのカウンタはどちらも増えません。バイト数には各処理を最初に行った時点のフレーム長を使います。畳み込みの 2 項目では encap 前の長さです。
 

@@ -97,6 +97,7 @@ flowchart TD
 
 For traceroute, Linux can send ICMPv6 Time Exceeded with the updated DA in the quoted packet after a NEXT shift or a REPLACE advance.
 Enable IPv6 forwarding and check the ingress route with `ip -6 route get <updated-DA> from <source> iif <ingress>`.
+The reply needs a route back to the probe source and bypasses the `FORWARD` chain.
 XDP drops expired packets if the next SID is local, the behavior is bound to a VRF, the lookup finds no forwarding route or the per-CPU bucket is empty (50 packets/s, burst of 8).
 XDP also drops expired probes with a visible VLAN tag because the VLAN device may use a different routing table.
 Classic transit SIDs still drop expired packets silently, so traceroute shows `*` there.
@@ -406,6 +407,7 @@ To estimate shifts, check the uN, uT, uA and REPLACE slots in `vinbero stats slo
 | `CSID_END` | The NEXT argument was zero. The endpoint applied the base behavior, including upper-layer processing without an SRH. A zero REPLACE index can advance to another container and does not count. |
 | `CSID_FOLD` | The L3 headend packed the service SID into the last transport container of the SR Policy. |
 | `CSID_FOLD_FALLBACK` | The service SID passed the initial checks, but the headend could not verify the policy version or the copied container. It appended the service SID as a separate segment. |
+| `HOP_LIMIT_PASS` | XDP passed an expired packet to Linux after a NEXT shift or REPLACE advance. |
 
 A missing policy, incompatible blocks or too little room detected in the initial check raise neither fold counter. The byte count uses the frame length at the first occurrence of each event, before encapsulation for the two fold counters.
 
