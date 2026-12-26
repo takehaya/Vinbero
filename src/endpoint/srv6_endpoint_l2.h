@@ -128,7 +128,7 @@ static __always_inline int dt2m_es_flood(struct xdp_md *ctx, __u16 bd_id, const 
 {
     __u64 pkt_len = (__u64)((long)ctx->data_end - (long)ctx->data);
     __u8 tags = xdp_frame_vlan_tags(ctx);
-    if (bpf_xdp_adjust_meta(ctx, -(int)sizeof(struct decap_meta)) != 0) {
+    if (xdp_meta_set_len(ctx, (int)sizeof(struct decap_meta)) != 0) {
         STATS_INC(STATS_ES_FLOOD_META_FAIL, pkt_len);
         int v = es_rx_bd_verdict(&es->bd_esi, bd_id, &es->sender);
         if (v == ES_RX_SPLIT_HORIZON)

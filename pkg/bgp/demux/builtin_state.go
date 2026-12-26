@@ -15,6 +15,12 @@ type routePath struct {
 type builtinGroup struct {
 	routes    map[routePath]bgp.RouteEvent
 	delivered map[routePath]bgp.RouteEvent
+	// plain records that no retained path was claimed when the group was
+	// last planned under the claims of epoch, so every path is delivered
+	// with nothing excluded. An event for an unclaimed path of a plain
+	// group then decides only that path; see updatePlain.
+	plain bool
+	epoch claimEpoch
 }
 
 // builtinDeliveryState retains paths and the delivery decisions made for them.
@@ -29,11 +35,22 @@ type builtinGroup struct {
 // bgp.RouteEvent.ExcludedVRFs) and still reach the applier for the rest. A
 // path vrfs cannot place (any other family, or no vrfs at all) withholds its
 // whole group when it is claimed.
+//
+// While no path of a group is claimed, an event decides only its own path,
+// so its cost does not grow with the paths of its prefix. The claims of the
+// other paths are read again when the epoch changes, on refresh, when a
+// retraction names a claimed path, and at every event while the claim
+// function may change its answers without a new epoch.
 type builtinDeliveryState struct {
 	groups map[string]*builtinGroup
 	key    func(bgp.RouteEvent) string
 	scans  map[*builtinScanState]struct{}
 	vrfs   func(bgp.RouteEvent) ([]uint32, bool)
+	// epoch names the claims the claim function answers from, and reports
+	// whether that function's answers change only with the epoch. A plain
+	// group planned under another epoch, or while they may change at any
+	// time, is planned again in full. Nil means the answers never change.
+	epoch func() (claimEpoch, bool)
 }
 
 // builtinDelivery is what one retained path should be to the applier: not
@@ -107,7 +124,80 @@ func (s *builtinDeliveryState) refresh(key string, isClaimed func(bgp.RouteEvent
 	if len(paths) == 0 {
 		return nil
 	}
+	g.plain = false
 	return s.update(g.routes[paths[0]], false, key, false, isClaimed)
+}
+
+// releaseGroup re-plans one group after the claims on codepoints were
+// released, and returns nil for a group with no path carrying one. Such a
+// path stays withheld: the applier would read its codepoint as an ordinary
+// service SID. The group's other paths get what those claims kept from
+// them. Unlike refresh, it sends nothing that did not change.
+//
+// The claims go before the release is planned, and an event in between
+// decides its path under the claims without them: an unclaimed path is
+// delivered. Such a path stays delivered; withholding it here would
+// withdraw what the applier was just given, and the path would stay away
+// until it changed again. A path delivered before the claim existed is not
+// one of them: the claim took it from the applier and from delivered.
+func (s *builtinDeliveryState) releaseGroup(key string, codepoints map[uint16]struct{}, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
+	g := s.groups[key]
+	if g == nil || !carriesAny(g.routes, codepoints) {
+		return nil
+	}
+	paths := sortedPaths(g.routes)
+	for _, path := range paths {
+		s.changed(g.routes[path])
+	}
+	// A path left withheld below breaks what a plain group promises, so
+	// the next event plans the group in full.
+	g.plain = false
+	// No longer claimed, a path that carries a released codepoint keeps
+	// no VRF from the others; it is only not delivered itself.
+	plan, _, _ := s.plan(g, isClaimed)
+	for path, route := range g.routes {
+		if _, released := codepoints[route.EndpointBehavior]; !released || isClaimed(route) {
+			continue
+		}
+		if _, sent := g.delivered[path]; sent {
+			continue
+		}
+		plan[path] = builtinDelivery{}
+	}
+	var actions []bgp.RouteEvent
+	for _, previous := range sortedPaths(g.delivered) {
+		if plan[previous].deliver {
+			continue
+		}
+		gone := g.delivered[previous]
+		gone.IsWithdraw, gone.ExcludedVRFs = true, nil
+		actions = append(actions, gone)
+		delete(g.delivered, previous)
+	}
+	for _, current := range paths {
+		want := plan[current]
+		if !want.deliver {
+			continue
+		}
+		if sent, ok := g.delivered[current]; ok && slices.Equal(sent.ExcludedVRFs, want.excluded) {
+			continue
+		}
+		route := g.routes[current]
+		route.ExcludedVRFs = want.excluded
+		actions = append(actions, route)
+		g.delivered[current] = route
+	}
+	return actions
+}
+
+// carriesAny reports whether a route carries one of codepoints.
+func carriesAny(routes map[routePath]bgp.RouteEvent, codepoints map[uint16]struct{}) bool {
+	for _, route := range routes {
+		if _, ok := codepoints[route.EndpointBehavior]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *builtinDeliveryState) handle(ev bgp.RouteEvent, claimedWithdraw bool, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
@@ -129,20 +219,31 @@ func (s *builtinDeliveryState) update(ev bgp.RouteEvent, retract bool, key strin
 	if retract && !isClaimed(ev) {
 		return nil
 	}
-	var actions []bgp.RouteEvent
+	// Read the epoch before the claims the group is decided from: a change
+	// after this read is then a new epoch at the next event.
+	epoch, stable := s.currentEpoch()
 	g := s.groups[key]
 	if g == nil {
 		g = &builtinGroup{routes: make(map[routePath]bgp.RouteEvent), delivered: make(map[routePath]bgp.RouteEvent)}
 		s.groups[key] = g
 	}
 	path := routePath{nlriKey(ev), ev.Source}
+	if !retract && g.plain && g.epoch == epoch && (ev.IsWithdraw || !isClaimed(ev)) {
+		actions := g.updatePlain(ev, path, claimedWithdraw)
+		if len(g.routes) == 0 {
+			delete(s.groups, key)
+		}
+		return actions
+	}
+	var actions []bgp.RouteEvent
 	_, known := g.routes[path]
 	if ev.IsWithdraw {
 		delete(g.routes, path)
 	} else {
 		g.routes[path] = ev
 	}
-	plan, whole := s.plan(g, isClaimed)
+	plan, whole, claimed := s.plan(g, isClaimed)
+	g.plain, g.epoch = stable && !claimed, epoch
 	retracted := false
 	for _, previous := range sortedPaths(g.delivered) {
 		if plan[previous].deliver {
@@ -188,19 +289,54 @@ func (s *builtinDeliveryState) update(ev bgp.RouteEvent, retract bool, key strin
 	return actions
 }
 
+// updatePlain is update for a plain group and an event whose path is not
+// claimed. Every other path stays delivered as it was, so only the event's
+// path changes: the same actions plan would give, without reading the other
+// paths. A withdraw retracts what was delivered, or passes through when
+// nothing was and the withdraw is not a claimed one.
+func (g *builtinGroup) updatePlain(ev bgp.RouteEvent, path routePath, claimedWithdraw bool) []bgp.RouteEvent {
+	if !ev.IsWithdraw {
+		g.routes[path] = ev
+		route := ev
+		route.ExcludedVRFs = nil
+		g.delivered[path] = route
+		return []bgp.RouteEvent{route}
+	}
+	sent, known := g.delivered[path]
+	delete(g.routes, path)
+	delete(g.delivered, path)
+	if known {
+		sent.IsWithdraw, sent.ExcludedVRFs = true, nil
+		return []bgp.RouteEvent{sent}
+	}
+	if claimedWithdraw {
+		return nil
+	}
+	return []bgp.RouteEvent{ev}
+}
+
+func (s *builtinDeliveryState) currentEpoch() (claimEpoch, bool) {
+	if s.epoch == nil {
+		return claimEpoch{}, true
+	}
+	return s.epoch()
+}
+
 // plan decides every retained path of g. A claimed path is never delivered.
 // An unclaimed one is kept out of the VRFs the claimed paths are placed in,
 // and is not delivered when that leaves it none. whole reports a claimed
-// path whose VRFs are unknown, which withholds the whole group.
-func (s *builtinDeliveryState) plan(g *builtinGroup, isClaimed func(bgp.RouteEvent) bool) (map[routePath]builtinDelivery, bool) {
+// path whose VRFs are unknown, which withholds the whole group, and claimed
+// whether any retained path is claimed.
+func (s *builtinDeliveryState) plan(g *builtinGroup, isClaimed func(bgp.RouteEvent) bool) (map[routePath]builtinDelivery, bool, bool) {
 	plan := make(map[routePath]builtinDelivery, len(g.routes))
 	taken := make(map[uint32]struct{})
-	whole := false
+	whole, claimed := false, false
 	for path, route := range g.routes {
 		if !isClaimed(route) {
 			continue
 		}
 		plan[path] = builtinDelivery{}
+		claimed = true
 		vrfs, ok := s.placement(route)
 		if !ok {
 			whole = true
@@ -239,7 +375,7 @@ func (s *builtinDeliveryState) plan(g *builtinGroup, isClaimed func(bgp.RouteEve
 		slices.Sort(excluded)
 		plan[path] = builtinDelivery{deliver: true, excluded: excluded}
 	}
-	return plan, whole
+	return plan, whole, claimed
 }
 
 // placement is the VRFs the applier places route in, deduplicated, and

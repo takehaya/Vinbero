@@ -360,6 +360,40 @@ func TestGuestTrapIsReportedNotFatal(t *testing.T) {
 	}
 }
 
+// A trap leaves the guest's memory as the failed call left it, so the
+// instance refuses every later call rather than run the guest again: the
+// host re-instantiates or stops the plugin, and nothing reaches the old one,
+// not even the free of the failed call's buffer.
+func TestInstanceRefusesCallsAfterAFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first func(*Instance) error
+	}{
+		{"handle_events", func(i *Instance) error {
+			_, err := i.HandleEvents(context.Background(), []byte("x"))
+			return err
+		}},
+		{"on_tick", func(i *Instance) error { return i.Tick(context.Background(), 1) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := mustInstantiate(t, "traponce", Config{})
+			if err := tc.first(inst); err == nil || errors.Is(err, ErrFailed) {
+				t.Fatalf("first call = %v, want the trap itself", err)
+			}
+			if _, err := inst.HandleEvents(context.Background(), []byte("x")); !errors.Is(err, ErrFailed) {
+				t.Fatalf("handle_events after the trap = %v, want ErrFailed", err)
+			}
+			if err := inst.Tick(context.Background(), 2); !errors.Is(err, ErrFailed) {
+				t.Fatalf("on_tick after the trap = %v, want ErrFailed", err)
+			}
+			// Not even free runs: the trapped call's buffer stays allocated.
+			if frees := inst.mod.ExportedGlobal("frees").Get(); frees != 0 {
+				t.Fatalf("the guest's free ran %d times after the trap", frees)
+			}
+		})
+	}
+}
+
 func TestModuleSizeLimit(t *testing.T) {
 	_, err := instantiate(t, "echo", Config{Limits: Limits{MaxModuleBytes: 8}})
 	if err == nil {

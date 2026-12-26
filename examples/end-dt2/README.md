@@ -58,6 +58,11 @@ sudo ip netns exec dt2-router3 ../../out/bin/vinberod -c vinbero_router3.yaml &
 
 ### 2. Configure router1 (forward path)
 
+When `--bd-id` is set, encapsulation uses the BD peers' segment lists, so
+`--segments` on `hl2 create` is unused (and optional). On the return path
+(`fc00:1::2`), router1 decapsulates with Linux native End.DX2 configured by
+`setup.sh`.
+
 ```bash
 # H.Encaps.L2: VLAN 100 → BD 100 → SRv6 encap
 sudo ip netns exec dt2-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \

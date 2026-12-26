@@ -15,8 +15,8 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
-// fakeEsiMap is esi_map in memory; it is empty at every start, as the map
-// is not pinned.
+// fakeEsiMap is esi_map in memory; bootSegments starts each run with an
+// empty one, as a start that keeps nothing of the earlier run's map does.
 type fakeEsiMap map[[bpf.ESILen]byte]bpf.EsiEntry
 
 func (f fakeEsiMap) CreateEsi(esi [bpf.ESILen]byte, e *bpf.EsiEntry) error {
@@ -186,9 +186,10 @@ func TestEthernetSegmentsSaveFailure(t *testing.T) {
 	}
 }
 
-// esi_map is not pinned, so a daemon killed between the map write and the
-// file write starts with what the file has: a create the RPC did not
-// confirm is gone, a delete it did not confirm is undone.
+// A daemon killed between the map write and the file write starts with what
+// the file has, as the restore writes every record (and, over a pinned map,
+// removes the entries no record has): a create the RPC did not confirm is
+// gone, a delete it did not confirm is undone.
 func TestEthernetSegmentsKilledBetweenMapAndFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	s, m, _ := bootSegments(t, path)

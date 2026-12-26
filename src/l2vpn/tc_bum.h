@@ -54,17 +54,49 @@ struct {
 
 // A tc BUM copy carries its request in skb->cb[]: the magic (cb[0]), the BD
 // (cb[1]), the flood slot (cb[2]), the circuit's VLAN as XDP read it (cb[3])
-// and the source AC (cb[4]). TC_CB_COPY_MAGIC marks this layout.
-// TC_CB_ENCAP_MAGIC (BUM_META_MARKER) is the layout before the copy device:
-// the copy is on its source AC, and cb[4] is not the request's, but
-// whatever the stack left there. A program of that layout runs until a
-// graceful restart replaces it, so its copies are still taken.
-#define TC_CB_COPY_MAGIC  0x564E4243 // "VNBC"
+// and the source AC (cb[4]).
+#define TC_CB_COPY_MAGIC 0x564E4243 // "VNBC"
+// The layout before the copy device: the same fields but the source AC,
+// and the copy back on its source AC. A program of that layout runs until a
+// graceful restart replaces it, so its copies in flight then are taken, but
+// only with the BUM metadata of the frame they were cloned from
+// (vinbero_tc_ingress) and for the BD of the AC they are on
+// (tc_cb_names_ac).
 #define TC_CB_ENCAP_MAGIC BUM_META_MARKER
 
+// Whether the request in skb->cb names the circuit of the AC skb is on:
+// {skb->ifindex, cb[3]} is an AC of the BD in cb[1]. A request on an AC can
+// be bytes the sender chose: the qdisc of a veth peer keeps its send time
+// in cb[0] and cb[1] (fq takes it from SO_TXTIME). Held to the AC's own BD,
+// such a request sends the frame to one peer of the BD it was sent into.
+static __always_inline bool tc_cb_names_ac(const struct __sk_buff *skb)
+{
+    struct headend_l2_key k = { .ifindex = skb->ifindex, .vlan_id = (__u16)skb->cb[3] };
+    if (skb->cb[3] > 0xffff)
+        return false;
+    struct headend_entry *l2 = bpf_map_lookup_elem(&headend_l2_map, &k);
+    return headend_should_encaps_l2_any(l2) && l2->bd_id != 0 && l2->bd_id == skb->cb[1];
+}
+
+// Whether skb is a copy tc_dispatch_bum_clones made: it carries the magic
+// and is on a device the copies are cloned into: the copy device, or the
+// source AC that cb[4] names (without a copy device, or one named while the
+// copy was on its way), for the AC's own circuit (tc_cb_names_ac). On any
+// other device skb->cb is not this program's request: a qdisc or GRO of
+// this node, or the stack of a veth peer, leaves its own bytes there, and a
+// copy sent on from a node, this one or another, carries no magic (the
+// encapsulation clears it before the redirect). Nothing but the copies
+// reaches the copy device, whose peer is down. A copy in flight on the copy
+// device while it is unnamed is not taken, and the device sends it nowhere.
 static __always_inline bool tc_cb_is_copy(const struct __sk_buff *skb)
 {
-    return skb->cb[0] == TC_CB_COPY_MAGIC || skb->cb[0] == TC_CB_ENCAP_MAGIC;
+    if (skb->cb[0] != TC_CB_COPY_MAGIC)
+        return false;
+    if (skb->ifindex == skb->cb[4])
+        return tc_cb_names_ac(skb);
+    __u32 key = 0;
+    __u32 *dev = bpf_map_lookup_elem(&tc_bum_copy_dev_map, &key);
+    return dev && *dev && skb->ifindex == *dev;
 }
 
 // A tc BUM copy takes at most this many VLAN tags out of skb->vlan_tci into
@@ -260,15 +292,8 @@ static __noinline int tc_do_single_pe_encap_impl(
 {
     __u16 vlan_id = (__u16)skb->cb[3];
     // The copy is on the copy device (tc_bum_copy_dev_map) or back on its
-    // source AC, which cb[4] names. A copy an earlier program made
-    // (TC_CB_ENCAP_MAGIC) is on its source AC.
-    // Both fields are loaded before the choice: a choice between the two
-    // ctx offsets followed by one load is refused by the verifier.
-    __u32 src_if = skb->ifindex;
-    __u32 cb_if = skb->cb[4];
-    asm volatile("" : "+r"(cb_if));
-    if (skb->cb[0] == TC_CB_COPY_MAGIC)
-        src_if = cb_if;
+    // source AC; cb[4] names the AC either way.
+    __u32 src_if = skb->cb[4];
     // The source AC's ingress VRF, resolved as the front door did for the
     // frame: the AC with the frame's VLAN.
     __u32 vrf_id;
@@ -277,11 +302,11 @@ static __noinline int tc_do_single_pe_encap_impl(
     struct bd_peer_key pk = { .bd_id = (__u16)cb_bd_id, .index = (__u16)cb_pe_index };
     struct headend_entry *entry = bpf_map_lookup_elem(&bd_peer_map, &pk);
     if (!entry || entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
-        return TC_ACT_SHOT;
+        goto drop;
 
     struct tc_vlan_tags tags;
     if (tc_take_vlan_tags(skb, vlan_id, &tags) != 0)
-        return TC_ACT_SHOT;
+        goto drop;
 
     int vlan_extra = tags.n == 1 ? 4 : (tags.n == 2 ? 8 : 0);
     __u16 l2_frame_len = (__u16)(skb->len) + (__u16)vlan_extra;
@@ -290,12 +315,12 @@ static __noinline int tc_do_single_pe_encap_impl(
     int srh_len = 0;
     int reduced_count = 0;
     if (tc_compute_pe_srh_len(entry, reduced, &no_srh, &reduced_count, &srh_len) != 0)
-        return TC_ACT_SHOT;
+        goto drop;
 
     int new_headers_len = (int)sizeof(struct ethhdr) + (int)sizeof(struct ipv6hdr) + srh_len;
 
     if (bpf_skb_change_head(skb, new_headers_len + vlan_extra, 0))
-        return TC_ACT_SHOT;
+        goto drop;
 
     void *data = (void *)(long)skb->data;
     void *data_end = (void *)(long)skb->data_end;
@@ -303,7 +328,7 @@ static __noinline int tc_do_single_pe_encap_impl(
     // Outer Ethernet
     struct ethhdr *new_eth = data;
     if ((void *)(new_eth + 1) > data_end)
-        return TC_ACT_SHOT;
+        goto drop;
 
     __builtin_memset(new_eth->h_dest, 0, ETH_ALEN);
     __builtin_memset(new_eth->h_source, 0, ETH_ALEN);
@@ -312,7 +337,7 @@ static __noinline int tc_do_single_pe_encap_impl(
     // Outer IPv6
     struct ipv6hdr *outer_ip6h = (struct ipv6hdr *)(new_eth + 1);
     if ((void *)(outer_ip6h + 1) > data_end)
-        return TC_ACT_SHOT;
+        goto drop;
 
     if (no_srh) {
         build_outer_ipv6(outer_ip6h, IPPROTO_ETHERNET, l2_frame_len,
@@ -324,18 +349,25 @@ static __noinline int tc_do_single_pe_encap_impl(
                          0 /* L2 dispatch does not hash; label 0 */);
         struct ipv6_sr_hdr *srh = (struct ipv6_sr_hdr *)(outer_ip6h + 1);
         if (tc_write_pe_srh(srh, data_end, entry, srh_len, reduced_count, reduced) != 0)
-            return TC_ACT_SHOT;
+            goto drop;
     }
 
     // FIB lookup for next-hop MAC
     __u32 ifindex;
     if (tc_srv6_fib_lookup_and_update(skb, outer_ip6h, new_eth, &ifindex, src_if, vrf_id) != 0)
-        return TC_ACT_SHOT;
+        goto drop;
 
     if (tc_restore_vlan_tags(skb, new_headers_len, &tags) != 0)
-        return TC_ACT_SHOT;
+        goto drop;
 
+    // The copy leaves without the request: through a veth, skb->cb reaches
+    // the peer's tc program as it is.
+    skb->cb[0] = 0;
     return bpf_redirect(ifindex, 0);
+
+drop:
+    STATS_INC(STATS_BUM_TC_COPY_DROP, skb->len);
+    return TC_ACT_SHOT;
 }
 
 static __noinline int tc_do_single_pe_encap(
@@ -348,6 +380,20 @@ static __noinline int tc_do_single_pe_encap_red(
     struct __sk_buff *skb, __u32 cb_bd_id, __u32 cb_pe_index)
 {
     return tc_do_single_pe_encap_impl(skb, cb_bd_id, cb_pe_index, true);
+}
+
+// Whether the peer in slot index of bd_id is on the Ethernet Segment of the
+// AC {ifindex, vlan}: RFC 9252 split horizon, as tc_bum_clone_slot checks
+// it.
+static __always_inline bool tc_peer_on_ac_segment(__u32 bd_id, __u32 index, __u32 ifindex, __u32 vlan)
+{
+    struct headend_l2_key k = { .ifindex = ifindex, .vlan_id = (__u16)vlan };
+    struct headend_l2_ext_val *src = bpf_map_lookup_elem(&headend_l2_ext_map, &k);
+    if (!src || esi_is_zero(src->esi))
+        return false;
+    struct bd_peer_l2_ext_key ek = { .bd_id = (__u16)bd_id, .index = (__u16)index };
+    struct bd_peer_l2_ext_val *pe = bpf_map_lookup_elem(&bd_peer_l2_ext_map, &ek);
+    return pe && esi_equal(pe->esi, src->esi);
 }
 
 // One flood slot of tc_dispatch_bum_clones: clone the frame to the slot's
@@ -384,8 +430,13 @@ __noinline int tc_bum_clone_slot(struct __sk_buff *skb, __u32 bd_id, __u32 index
 
     skb->cb[0] = TC_CB_COPY_MAGIC;
     skb->cb[2] = index;
+    // The clone goes through the CPU's backlog (netif_rx): with many peers
+    // a burst can fill it (netdev_max_backlog), and the kernel drops the
+    // clone and reports it here.
+    __u32 len = skb->len;
     long clone_ret = bpf_clone_redirect(skb, copy_if, BPF_F_INGRESS);
-    (void)clone_ret;
+    if (clone_ret != 0)
+        STATS_INC(STATS_BUM_TC_CLONE_FAIL, len);
     DEBUG_PRINT("TC dispatch: clone pe=%d ret=%ld\n", index, clone_ret);
     return 0;
 }

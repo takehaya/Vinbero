@@ -72,6 +72,9 @@ enum stats_counter {
     STATS_L2_NO_FLOOD_DROP   = 51,  // dropped: End.DT2/DT2M flood in a BD with neither a bridge nor an xdp-mode port map
     // A next segment that is a SID of this node (endpoint_local_redispatch).
     STATS_LOCAL_HANDOFF_DROP = 52,  // dropped: that SID is held for removal, or the hand-off to its slot failed (tail-call limit, empty slot)
+    // tc-mode BUM copies that are lost (l2vpn/tc_bum.h)
+    STATS_BUM_TC_COPY_DROP   = 53,  // tc: a copy dropped: a BD or slot out of range, a peer the flood leaves out, too many tags, no room for the headers, no route or neighbour for the outer header, or a copy not taken (l2vpn/tc_prog.c)
+    STATS_BUM_TC_CLONE_FAIL  = 54,  // tc: a copy bpf_clone_redirect did not make or deliver (copy device gone, or the CPU's backlog full)
     STATS_MAX,
 };
 

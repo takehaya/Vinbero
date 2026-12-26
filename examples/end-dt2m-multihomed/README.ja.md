@@ -52,12 +52,11 @@ veth レッグが生えます。split-horizon が無いと host1 からの BUM �
 
 ```bash
 sudo ./setup.sh
-# (各 PE で vinberod が ready になるのを待つ)
 sudo ./test.sh
 sudo ./teardown.sh
 ```
 
-`sudo BUM_MODE=xdp ./test.sh` で、同じテストを `settings.l2.bum_mode: xdp`（BUM を XDP で複製する。`docs/design/ja/bum_mode.md` を参照）で実行します。既定は `tc` です。`BUM_MODE=xdp-native` は、同じことを native XDP（`device_mode: driver`）で行います。
+`setup.sh` は namespace と link を作るだけで、`vinberod` は起動しません。`test.sh` が PE1・PE2・PE3 の `vinberod` を起動するので、先に手動で起動すると port と state ファイルが衝突します。`sudo BUM_MODE=xdp ./test.sh` で、BUM を XDP で複製する `settings.l2.bum_mode: xdp`（[bum_mode.md](../../docs/design/ja/bum_mode.md)）に切り替えて同じテストを実行します。既定は `tc` です。`BUM_MODE=xdp-native` は、同じことを native XDP（`device_mode: driver`）で行います。
 
 ## テストで検証する内容
 
@@ -79,16 +78,16 @@ sudo ./teardown.sh
    pin した `headend_l2_map` を消してから、何も設定し直さずに起動し直します。
    ES-1 (DF は PE2) と L2 headend の回線は PE1 の state file から戻ります
    (`esi_map` は pin しないので、戻る元は state file だけです)。End.DT2M SID と
-   BD peer は pin した map から戻ります。host2 の broadcast は引き続き PE2
+   BD peer は pin した map から戻ります（[persistence.md](../../docs/design/ja/persistence.md)）。host2 の broadcast は引き続き PE2
    経由でだけ host1 に届き、PE1 は host1 の broadcast を PE3 にだけ送ります。
 
 ## ステータス
 
-**データプレーン** (eBPF ロジック): `pkg/bpf/split_horizon_test.go` の
-BPF_PROG_TEST_RUN ベースのアサーションで完全にカバー済み。
-- `TestXDPProgEndDT2MSplitHorizonRX` (Phase C: RX 側 drop)
-- `TestXDPProgEndDT2MNonDFDrop` (Phase D: DF ゲート)
-- `TestBdPeerReverseEsi` (`bd_peer_reverse_map` への ESI 伝播)
+**データプレーン** (eBPF ロジック): `pkg/bpf/split_horizon_test.go` と
+`pkg/bpf/esi_map_test.go` のテストでカバー済みです。
+- `TestXDPProgEndDT2MSplitHorizonRX` (`split_horizon_test.go`、Phase C: RX 側 drop)
+- `TestXDPProgEndDT2MNonDFDrop` (`split_horizon_test.go`、Phase D: DF ゲート)
+- `TestBdPeerReverseEsi` (`esi_map_test.go`、`bd_peer_reverse_map` への ESI 伝播)
 
 **コントロールプレーン API** (Connect RPC): 同ディレクトリの
 `smoke_api.sh` で検証。vinberod を 1 台だけ立ち上げ (データプレーントラ
@@ -110,8 +109,7 @@ BPF_PROG_TEST_RUN ベースのアサーションで完全にカバー済み。
 | `smoke_api.sh` | API のみのスモーク (PE 1 台、データプレーン無し、10 秒以内に完走) |
 | `setup.sh` | 共有 CE ブリッジを含む 5-namespace トポロジー構築 |
 | `teardown.sh` | namespace / veth の撤去 |
-| `test.sh` | pcap + stats アサーション付きの E2E テスト |
-| `vinbero_pe1.yaml` | PE1 設定 (ES-1 local_attached) |
-| `vinbero_pe2.yaml` | PE2 設定 (ES-1 local_attached) |
-| `vinbero_p.yaml` | 中継ルータ設定 (End) |
-| `vinbero_pe3.yaml` | 出口 PE 設定 (シングルホーム) |
+| `test.sh` | pcap + stats アサーション付きの E2E テスト。PE1〜PE3 の起動と ES-1 登録も行う |
+| `vinbero_pe1.yaml` | PE1（`mh-pe1`）の daemon 設定。ES-1 は `test.sh` が RPC で登録する |
+| `vinbero_pe2.yaml` | PE2（`mh-pe2`）の daemon 設定。ES-1 は `test.sh` が RPC で登録する |
+| `vinbero_pe3.yaml` | シングルホームの出口 PE（`mh-pe3`）の daemon 設定。中継の `mh-p` は Linux `End` で動く |
