@@ -227,7 +227,8 @@ VRF に直結する subnet やノード自身のアドレスを **local prefix**
 operator がこれらを含む default route や集約経路を headend に設定しても、XDP は local prefix 宛てのパケットをそのまま kernel に渡します (`XDP_PASS`)。
 たとえば symmetric IRB の gateway は、自分宛ての ping に応答でき、同じ PE の別の bridge domain 宛てのパケットをそちらの SVI から転送できます。
 
-headend に一致すると、XDP は同じ VRF で宛先に一致する最長の headend prefix と最長の local prefix を比べます。
+XDP が local prefix の map を引くのは、一致した headend entry に `HEADEND_FLAG_COVERS_LOCAL` が立っているときだけです。
+このとき、同じ VRF で宛先に一致する最長の headend prefix と最長の local prefix を比べます。
 長い方を優先するので、直結する subnet の中に remote host の EVPN RT2 host route があれば、その host 宛てのパケットは引き続き remote PE に送ります。
 同じ長さなら、operator や plugin の entry と MUP の gate を最優先し、次に local prefix、最後に BGP で取り込んだ経路を使います。
 ノード自身のアドレス宛てのパケットを encap するには、そのアドレスに完全に一致する entry を operator が設定します。
@@ -235,6 +236,12 @@ headend に一致すると、XDP は同じ VRF で宛先に一致する最長の
 BGP は VPN 経路、EVPN の RT5 と RT2 の host route、MUP T1ST の downlink を取り込む際に `HEADEND_FLAG_YIELDS_LOCAL` を立てます。
 このため、別の PE が同じ anycast アドレスを広告しても、手元の gateway が応答できます。
 この flag を持たない旧版から引き継いだ entry は、BGP が書き直すまで同じ長さの local prefix より優先されます。
+
+vinberod は headend entry を書くたびに VRF ごとの索引を引き、その経路と同じか、その経路に含まれる local prefix があれば `HEADEND_FLAG_COVERS_LOCAL` を立てます。
+local prefix を map に追加する前にも、再起動時に引き継いだ entry を含め、その prefix を含むすべての headend entry にこの flag を立てます。
+調べるのは `/0` から local prefix 自身まで、長さごとに 1 件です。
+経路に含まれる最後の local prefix が消えても、経路を書き直すまで flag は残ります。
+その間は XDP が余分に 1 回 map を引くだけで、転送先は変わりません。
 
 vinberod は global VRF では main table と local table を、device を持つ VRF ではその device の table を読みます。
 複数の VRF が同じ table を使う場合は、VRF ごとに local prefix を登録します。

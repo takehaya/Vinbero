@@ -227,7 +227,8 @@ A default route or an aggregate in the headend table can cover a subnet connecte
 For these **local prefixes**, XDP passes the packet unchanged to the kernel (`XDP_PASS`) even when the operator installed the covering entry.
 For example, a symmetric IRB gateway can answer a ping to its own address and route a packet to another local bridge domain through its SVI.
 
-After a headend hit, XDP compares the longest matching headend prefix with the longest matching local prefix in the same VRF.
+XDP checks the local map only if the matching headend entry has `HEADEND_FLAG_COVERS_LOCAL`.
+In that case it compares the longest matching headend prefix with the longest matching local prefix in the same VRF.
 The longer prefix wins, so an EVPN RT2 host route inside a connected subnet still sends traffic to the remote host.
 On a tie, an operator entry, plugin entry or MUP gate takes precedence, followed by the local prefix, then a BGP import.
 To encapsulate traffic for the node's own address, install an operator entry for that exact address.
@@ -235,6 +236,12 @@ To encapsulate traffic for the node's own address, install an operator entry for
 BGP sets `HEADEND_FLAG_YIELDS_LOCAL` on imported VPN routes, EVPN RT5 and RT2 host routes, and MUP T1ST downlinks.
 That flag lets the local gateway answer even when another PE advertises the same anycast address.
 An entry retained from a build without the flag wins a tie until BGP rewrites it.
+
+When vinberod writes a headend entry, it checks the VRF's prefix index and sets `HEADEND_FLAG_COVERS_LOCAL` if the route contains a local prefix, including an exact match.
+Before adding a local prefix to the map, vinberod sets the flag on all covering entries, including those retained across a restart.
+It checks one prefix per length from `/0` through the local prefix itself.
+Removing the last local prefix under a route leaves the flag set until the next route write.
+In the meantime XDP makes an extra lookup and forwards as usual.
 
 vinberod reads the main and local tables for the global VRF and the device's table for each VRF with a device.
 If several VRFs share a kernel table, each gets its own copy of the local prefixes.

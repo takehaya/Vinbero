@@ -48,11 +48,36 @@ headend は encap するパケットを入口の VRF で route するので、�
 
 headend の表を引く前に、このノードの kernel が受け取るべきパケットを kernel へ渡します (XDP_PASS)。IPv6 では、宛先が multicast (ff00::/8) か link-local (fe80::/10) のパケットと、Neighbor Discovery のメッセージ (ICMPv6 の type 133 から 137) を宛先によらず渡します。ICMPv6 のヘッダの前に Hop-by-Hop か Destination Options のヘッダが 2 つまである Neighbor Discovery のメッセージも渡します。IPv4 では、宛先が multicast (224.0.0.0/4) か limited broadcast (255.255.255.255) のパケットです。これらは headend の経路で運ぶ対象ではありません。link-local と Neighbor Discovery はリンクの中で扱うパケットです。multicast は global scope のものも含めて headend では運ばず、kernel に multicast routing があればそちらに任せます。そのため VRF に `::/0` や `0.0.0.0/0` の entry があっても、CE の Neighbor Solicitation や multicast で送る OSPF の hello は remote PE へ encap されません。service proxy の戻りの L3 circuit も、IPv6 では同じ判定を使います ([service_programming.md](service_programming.md))。
 
-headend に一致したあと、XDP は VRF に直結する subnet、ノード自身のアドレス、directed broadcast を `local_prefix_v4_map` か `local_prefix_v6_map` で引きます。
+一致した headend entry に `HEADEND_FLAG_COVERS_LOCAL` が立っていれば、XDP は `local_prefix_v4_map` か `local_prefix_v6_map` を引きます。
+照合するのは VRF に直結する subnet、ノード自身のアドレス、directed broadcast です。
 長い prefix を優先するため、operator が設定した default route より直結する subnet が優先され、その中に remote host の host route があればそちらを使います。
 同じ長さなら、operator や plugin の entry と MUP の gate、[local prefix](vrf.md#connected-prefix-と自分のアドレス)、BGP で取り込んだ経路の順です。
 local prefix が優先されると、XDP はパケットをそのまま kernel に渡します。
 CE への static route など、ほかの kernel の経路については従来どおり headend を先に引きます。
+
+### local prefix の検索にかかる時間
+
+local prefix を含まない経路では、flag が立っていなければ検索を省けます。
+default route は、その VRF でアドレスファミリが同じ local prefix をすべて含みます。
+表は、直結する 2 つの subnet の間にある経路と default route について、H.Encaps のパケット 1 個を処理する時間を ns で示したものです。
+それぞれ、local prefix の map を導入する前の `f81c074c7` と、flag で検索の要否を判定する場合を比べました。
+
+`BenchmarkXDPHeadendLocalPrefixes` では、global VRF で local prefix に一致しない宛先のパケットを `vinbero_main` に渡します。
+local prefix の半数は偶数番の IPv4 `/24` または IPv6 `/64` の subnet で、残り半数はその中の host アドレスです。
+宛先 (`10.0.1.1` または `2001:db8:0:1::1`) は最初の隙間にあるため、検索すると trie を深くたどってから不一致と分かります。
+AMD EPYC 7282 で 1 パケットずつ `BPF_PROG_TEST_RUN` を 10 万回呼び、kernel が返す実行時間の平均を求めました。
+両者を交互に 5 回ずつ測り、中央値を載せています。
+
+| 種別 | local prefix 数 | 含まない経路 (導入前) | 同 (flag あり) | default route (導入前) | 同 (flag あり) |
+|---|---:|---:|---:|---:|---:|
+| IPv4 | 0 | 340.4 | 334.3 | 340.4 | 334.4 |
+| IPv4 | 10 | 340.9 | 333.1 | 336.9 | 351.1 |
+| IPv4 | 1,000 | 338.1 | 336.4 | 342.3 | 396.9 |
+| IPv4 | 10,000 | 338.2 | 339.0 | 337.8 | 431.1 |
+| IPv6 | 0 | 380.1 | 374.3 | 379.8 | 371.8 |
+| IPv6 | 10 | 381.3 | 371.7 | 375.8 | 398.5 |
+| IPv6 | 1,000 | 387.0 | 375.8 | 375.9 | 449.0 |
+| IPv6 | 10,000 | 378.7 | 375.2 | 376.3 | 489.6 |
 
 ## スコープ軸
 
