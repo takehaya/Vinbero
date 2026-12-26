@@ -40,10 +40,19 @@ type mupSlotTable struct {
 	// key without the VRF: the canonical UE prefix, the F-TEID.
 	t1stGroups map[string]map[mupT1STKey]struct{}
 	t2stGroups map[mupFTEID]map[mupT2STKey]struct{}
-	// t1stFreed / t2stFreed are the groups one of whose entries was let go
-	// since the last settleMUPSlotsLocked.
+	// Groups whose entries were released or passed to a session by
+	// the restart sweep since the last settleMUPSlotsLocked.
 	t1stFreed map[string]struct{}
 	t2stFreed map[mupFTEID]struct{}
+	// A tracked pass can visit a session during a move, takeover and
+	// slot settlement. Report a failed session once across those visits.
+	failures map[*mupSessionState]struct{}
+}
+
+func (t *mupSlotTable) recordFailure(st *mupSessionState) {
+	if t.failures != nil {
+		t.failures[st] = struct{}{}
+	}
 }
 
 // mupT1STSlot is the data-plane key of a downlink entry.
@@ -776,12 +785,16 @@ func (a *Applier) mupT2STMoveTarget(st *mupSessionState) (uint32, bool) {
 func (a *Applier) reconcileTrackedMUPLocked() int {
 	a.retryMUPOwnedCleanup()
 	a.retryMUPT1STStale()
+	a.mupSlots.failures = make(map[*mupSessionState]struct{})
+	defer func() { a.mupSlots.failures = nil }()
 	failed := a.payMUPGateDebt()
 	// Retry moves first. A successful move adopts its destination and
 	// lets the sweep release the retained gate in this same pass.
-	failed += a.reconcileAllMUPT1STLocked() + a.reconcileAllMUPT2STLocked()
-	failed += a.retrySweepRetainedMUPLocked() + a.settleMUPSlotsLocked()
-	return failed + len(a.mupT1STStale) + a.mupOwnedCleanupLeft()
+	a.reconcileAllMUPT1STLocked()
+	a.reconcileAllMUPT2STLocked()
+	failed += a.retrySweepRetainedMUPLocked()
+	a.settleMUPSlotsLocked()
+	return failed + len(a.mupSlots.failures) + len(a.mupT1STStale) + a.mupOwnedCleanupLeft()
 }
 
 // logMUPStandby logs once, when it starts or the holder's owner changes,

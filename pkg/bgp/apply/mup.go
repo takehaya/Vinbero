@@ -214,9 +214,6 @@ type mupSessionState struct {
 	// of the source locator and that this was logged, so the reconciles that
 	// every discovery-route event runs do not log it again.
 	awaitingSource bool
-	// The restart sweep runs after the tracked pass evaluates all sessions.
-	// It must not count a failed session again for its pending takeover.
-	lastWriteFailed bool
 	// heldBy is the owner of the entry that held the session's data-plane
 	// key when the session was last left unwritten for it (see
 	// mupSlotTable), so that this is logged once.
@@ -768,7 +765,11 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey, fresh mupFreshOwners) (succes
 	if !ok {
 		return true
 	}
-	defer func() { st.lastWriteFailed = !success }()
+	defer func() {
+		if !success {
+			a.mupSlots.recordFailure(st)
+		}
+	}()
 	a.reseekMUPT1ST(key, st)
 	r := &st.route
 	endpoint := st.endpoint
@@ -1523,7 +1524,11 @@ func (a *Applier) reconcileMUPT2ST(key mupT2STKey, fresh mupFreshOwners) (succes
 	if !ok {
 		return true
 	}
-	defer func() { st.lastWriteFailed = !success }()
+	defer func() {
+		if !success {
+			a.mupSlots.recordFailure(st)
+		}
+	}()
 	if st.withdrawn {
 		if (st.installedSID == "" && !st.gateHeld) || a.uninstallMUPT2ST(st) {
 			a.forgetMUPT2ST(key)

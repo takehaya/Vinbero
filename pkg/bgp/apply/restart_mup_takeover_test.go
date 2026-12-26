@@ -299,3 +299,36 @@ func TestMUPGR_SweepDuringFailedMoveBack(t *testing.T) {
 		t.Error("retry left earlier state or entries in vrf-a")
 	}
 }
+
+// The gate recovers on a tracked pass, but the stale session cannot
+// remove its newly acquired entry for the fresh session yet.
+func TestMUPGR_RetryFailedYieldAfterGateRecovers(t *testing.T) {
+	const rd, ep = "65000:100", "192.0.2.10"
+	dp := newMUPGRFake()
+	key := mupUplinkKey{0, ep, 16, 32}
+	earlier := &bpf.HeadendEntry{}
+	_ = dp.CreateMupUplinkV4Owned(0, ep, 16, 32, earlier, bpf.OwnerBGPMUP(65000, rd))
+	writer, err := headend.NewReconciler(&recoveryMaps{fakeHeadend: dp.fakeHeadend}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart(), WithHeadendWriter(writer))
+	a.SetTrackedRetry(func() {})
+	dp.createErr = errors.New("gate write failed")
+	a.Apply(mupAnchorT2ST("65000:200", ep, 16, 32))
+	a.Apply(stale(mupAnchorT2ST(rd, ep, 16, 32)))
+	_, _ = a.SweepRetained()
+	dp.createErr = nil
+	dp.failUplinkDel[key] = errors.New("delete failed")
+	var failed *TrackedWriteError
+	if err := a.ReconcileTracked(); !errors.As(err, &failed) || failed.MUP != 1 || dp.mupUplink[key] != earlier {
+		t.Fatalf("expected a failed yield with the earlier uplink intact, got %v", err)
+	}
+	delete(dp.failUplinkDel, key)
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	if owner := dp.uplinkV4Owners[mupV4MapKey(0, ep, 16, 32)]; owner != bpf.OwnerBGPMUP(65000, "65000:200") {
+		t.Fatalf("after retry the fresh session did not take the entry, owner = %q", owner)
+	}
+}
