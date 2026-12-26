@@ -162,7 +162,7 @@ func retainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 		if !ok || (recordedReplaceOnly && !r.recordedReplace(sid, key)) {
 			continue
 		}
-		r.retain(inv, key, entries[key.prefix.String()], dropped, len(prefixes) > len(key.prefixes()))
+		r.retain(inv, key, entries[key.prefix.String()], dropped)
 	}
 	if !recordedReplaceOnly {
 		records.dropAll(dropped)
@@ -180,13 +180,13 @@ func (r *RetainedSIDs) recordedReplace(sid netip.Addr, key serviceKey) bool {
 	if !ok || loc.Behavior != locator.BehaviorReplaceCSID {
 		return false
 	}
-	_, canonical := canonicalFunction(&loc, sid)
+	_, canonical := loc.CanonicalFunction(sid)
 	return canonical && (key.prefix.Bits() == 128 || key.prefix == loc.FunctionRange(sid))
 }
 
 // retain reserves one address, even if the daemon stopped between
 // installing the function prefix and retiring its old host entry.
-func (r *RetainedSIDs) retain(inv sidInventory, key serviceKey, entry *bpf.SidFunctionEntry, dropped map[netip.Addr]struct{}, shared bool) {
+func (r *RetainedSIDs) retain(inv sidInventory, key serviceKey, entry *bpf.SidFunctionEntry, dropped map[netip.Addr]struct{}) {
 	sid := key.prefix.Addr()
 	rs, err := r.reserve(inv, sid, entry)
 	if err != nil {
@@ -196,6 +196,7 @@ func (r *RetainedSIDs) retain(inv sidInventory, key serviceKey, entry *bpf.SidFu
 		dropped[sid] = struct{}{}
 		return
 	}
+	key.binding = rs.key.binding
 	rs.key = key
 	if key.prefix.Bits() != 128 {
 		loc, _ := r.locators.Get(rs.locator)
@@ -213,12 +214,12 @@ func (r *RetainedSIDs) retain(inv sidInventory, key serviceKey, entry *bpf.SidFu
 		}
 	}
 	if isL2ServiceAction(rs.action) {
-		r.retainL2(sid, rs, dropped, shared)
+		r.retainL2(sid, rs, dropped)
 		return
 	}
 	rs.vrf = r.recordedVRF(sid, rs.action)
 	if rs.vrf != "" && !r.vrfHoldsDevice(sid, rs) {
-		if r.removeNow(rs.key, shared) {
+		if r.removeNow(rs.key) {
 			dropped[sid] = struct{}{}
 			return
 		}
@@ -227,7 +228,7 @@ func (r *RetainedSIDs) retain(inv sidInventory, key serviceKey, entry *bpf.SidFu
 	r.kept[sid] = rs
 }
 
-func (r *RetainedSIDs) retainL2(sid netip.Addr, rs retainedSID, dropped map[netip.Addr]struct{}, shared bool) {
+func (r *RetainedSIDs) retainL2(sid netip.Addr, rs retainedSID, dropped map[netip.Addr]struct{}) {
 	rec, ok := r.records.lookup(sid)
 	if !ok || rec.Action != rs.action || rec.BdID == 0 || rec.BdID != rs.bdID {
 		r.logger.Info("graceful restart: no matching record names the bridge domain of an L2 service SID of the earlier run; no BD takes it back, and it is removed at the sweep",
@@ -237,7 +238,7 @@ func (r *RetainedSIDs) retainL2(sid netip.Addr, rs retainedSID, dropped map[neti
 		return
 	}
 	if !r.bridgeHoldsDevice(sid, rs) {
-		if r.removeNow(rs.key, shared) {
+		if r.removeNow(rs.key) {
 			dropped[sid] = struct{}{}
 			return
 		}
@@ -291,15 +292,13 @@ func (r *RetainedSIDs) vrfHoldsDevice(sid netip.Addr, rs retainedSID) bool {
 	return false
 }
 
-// removeNow deletes sid's entry and releases its function unless another
-// entry at the address still uses it. It reports whether the entry is gone.
-func (r *RetainedSIDs) removeNow(key serviceKey, shared bool) bool {
+// removeNow releases our reservation after both keys are gone. Siblings
+// protect their own addresses through the index.
+func (r *RetainedSIDs) removeNow(key serviceKey) bool {
 	if !r.delete(key) {
 		return false
 	}
-	if !shared {
-		r.locators.ReleaseSID(key.prefix.Addr())
-	}
+	r.locators.ReleaseBinding(key.prefix.Addr(), key.binding)
 	return true
 }
 
@@ -360,25 +359,19 @@ func (r *RetainedSIDs) serviceSIDs() (map[string]retainedSID, error) {
 
 // reserve takes sid's function in the locator that contains it.
 func (r *RetainedSIDs) reserve(inv sidInventory, sid netip.Addr, entry *bpf.SidFunctionEntry) (retainedSID, error) {
-	loc, ok := r.locators.FindByContaining(sid)
+	loc, fn, ok := locator.ClaimLocator(r.locators.List(), sid, false)
 	if !ok {
-		return retainedSID{}, fmt.Errorf("no registered locator contains it")
-	}
-	fn, ok, err := loc.ParseSID(sid)
-	if err != nil || !ok {
-		return retainedSID{}, fmt.Errorf("not a SID of locator %q", loc.Name)
-	}
-	if built, berr := loc.BuildSID(fn); berr != nil || built != sid {
-		return retainedSID{}, fmt.Errorf("not a function SID of locator %q", loc.Name)
+		return retainedSID{}, fmt.Errorf("no registered locator builds %s", sid)
 	}
 	aux, err := inv.GetSidAux(uint32(entry.AuxIndex))
 	if err != nil {
 		return retainedSID{}, fmt.Errorf("read aux: %w", err)
 	}
-	if _, _, err := r.locators.AllocateSID(loc.Name, &fn); err != nil {
+	_, binding, err := r.locators.AllocateSID(loc.Name, &fn)
+	if err != nil {
 		return retainedSID{}, fmt.Errorf("reserve function %d of locator %q: %w", fn, loc.Name, err)
 	}
-	rs := retainedSID{locator: loc.Name, action: entry.Action, auxIndex: entry.AuxIndex}
+	rs := retainedSID{key: serviceKey{binding: binding}, locator: loc.Name, action: entry.Action, auxIndex: entry.AuxIndex}
 	if isL2ServiceAction(entry.Action) {
 		rs.bdID, rs.ifindex = bpf.SidAuxL2Data(aux)
 	} else {
@@ -457,21 +450,18 @@ func (r *RetainedSIDs) SweepInactive(targets []ServiceSIDTarget, bindings *vrfbg
 	for _, t := range targets {
 		active[keyForTarget(t)] = t
 	}
-	reclaim := make(map[netip.Addr]string)
+
 	for sid, k := range r.kept {
 		key := keyForRecord(ServiceSIDRecord{VRF: k.vrf, BdID: k.bdID, Action: k.action})
 		t, ok := active[key]
-		if ok && r.targetMatchesLocked(t, k, bindings) {
-			if t.LocatorName == k.locator {
-				continue
-			}
-			reclaim[sid] = t.LocatorName
+		if ok && r.targetMatchesLocked(t, k, bindings) && t.LocatorName == k.locator {
+			continue
 		}
 		delete(r.kept, sid)
 		r.pending[sid] = k
 	}
 	if len(r.pending) > 0 {
-		r.sweepKeptLocked(reclaim)
+		r.sweepKeptLocked()
 	}
 }
 
@@ -582,7 +572,7 @@ func (r *RetainedSIDs) Sweep() int {
 	if len(r.pending) == 0 && len(r.pendingOrphans) == 0 {
 		return 0
 	}
-	return r.sweepKeptLocked(nil) + r.sweepOrphansLocked()
+	return r.sweepKeptLocked() + r.sweepOrphansLocked()
 }
 
 // Pending reports how many earlier-run SIDs the sweep could not remove yet.
@@ -637,12 +627,13 @@ func (r *RetainedSIDs) ActiveSIDs() []netip.Addr {
 	return out
 }
 
-func (r *RetainedSIDs) sweepKeptLocked(reclaim map[netip.Addr]string) int {
+func (r *RetainedSIDs) sweepKeptLocked() int {
 	current := r.currentServiceSIDs()
-	idx := buildSweepShareIndex(r.inv, r.locators)
+
 	n := 0
 	for sid, k := range r.pending {
 		if !r.stillEarlierRun(current, sid, k) {
+			r.locators.ReleaseBinding(sid, k.key.binding)
 			delete(r.pending, sid)
 			continue
 		}
@@ -654,99 +645,9 @@ func (r *RetainedSIDs) sweepKeptLocked(reclaim map[netip.Addr]string) int {
 			r.records.drop(sid)
 		}
 		n++
-		if idx != nil {
-			idx.releaseAfterSweep(k.key, r.locators, reclaim[sid])
-		}
+		r.locators.ReleaseBinding(sid, k.key.binding)
 	}
 	return n
-}
-
-// Retention binds the longest locator. MarkInstalledSIDs also occupies the
-// function in the configured parent. Give that slot back to ReserveTargets
-// for the same service, even if a longer entry shadows a nonzero index.
-// Install checks the range again and can fall back to the saved /128.
-// A sibling at the address itself still needs the binding.
-func (idx *sweepShareIndex) releaseAfterSweep(key serviceKey, locators *locator.Manager, reclaim string) {
-	sid := key.prefix.Addr()
-	shared := idx.releaseCheckAndDrop(key, locators)
-	if reclaim != "" && idx.byAddr[sid] == 0 {
-		if loc, ok := locators.Get(reclaim); ok && loc.Behavior == locator.BehaviorReplaceCSID {
-			if fn, ok := canonicalFunction(&loc, sid); ok {
-				locators.ReleaseOccupied(reclaim, fn)
-				shared = false
-			}
-		}
-	}
-	if !shared {
-		locators.ReleaseSID(sid)
-	}
-}
-
-// sweepShareIndex indexes installed sid_function_map prefixes once per Sweep
-// by masked address and locator FunctionRange so sweepKeptLocked checks shared
-// functions in O(1) without rescanning the BPF map for each removed SID.
-type sweepShareIndex struct {
-	prefixes map[string]struct{}
-	byAddr   map[netip.Addr]int
-	byRange  map[netip.Prefix]int
-	locs     []locator.Locator
-}
-
-func buildSweepShareIndex(inv sidInventory, locators *locator.Manager) *sweepShareIndex {
-	if inv == nil {
-		return nil
-	}
-	entries, err := inv.ListSidFunctions()
-	if err != nil {
-		return nil
-	}
-	idx := &sweepShareIndex{
-		prefixes: make(map[string]struct{}, len(entries)),
-		byAddr:   make(map[netip.Addr]int, len(entries)),
-		byRange:  make(map[netip.Prefix]int, len(entries)),
-		locs:     locators.List(),
-	}
-	for prefix := range entries {
-		idx.prefixes[prefix] = struct{}{}
-		p, err := netip.ParsePrefix(prefix)
-		if err != nil {
-			continue
-		}
-		addr := p.Masked().Addr()
-		idx.byAddr[addr]++
-		for i := range idx.locs {
-			if idx.locs[i].Prefix.Contains(addr) {
-				idx.byRange[idx.locs[i].FunctionRange(addr)]++
-			}
-		}
-	}
-	return idx
-}
-
-func (idx *sweepShareIndex) releaseCheckAndDrop(key serviceKey, locators *locator.Manager) bool {
-	sid := key.prefix.Addr()
-	for _, self := range key.prefixes() {
-		if _, existed := idx.prefixes[self]; existed {
-			delete(idx.prefixes, self)
-			idx.byAddr[sid]--
-			for i := range idx.locs {
-				if idx.locs[i].Prefix.Contains(sid) {
-					idx.byRange[idx.locs[i].FunctionRange(sid)]--
-				}
-			}
-		}
-	}
-	if idx.byAddr[sid] > 0 {
-		return true
-	}
-	if b, bound := locators.BindingOf(sid); bound {
-		if loc, ok := locators.Get(b.LocatorName); ok {
-			if idx.byRange[loc.FunctionRange(sid)] > 0 {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (r *RetainedSIDs) sweepOrphansLocked() int {
@@ -761,7 +662,7 @@ func (r *RetainedSIDs) sweepOrphansLocked() int {
 		// allocated: the new holder writes the address next, which ends
 		// this removal; if it gives the function back instead, a later
 		// pass removes the entry.
-		if _, bound := r.locators.BindingOf(sid); bound {
+		if r.locators.Reserved(sid) {
 			continue
 		}
 		if r.delete(o.key) {

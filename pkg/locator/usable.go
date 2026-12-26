@@ -31,17 +31,16 @@ type allocation struct {
 
 func (a allocation) functionRange() netip.Prefix { return a.layout.FunctionRange(a.sid) }
 
-func (m *Manager) allocate(name string, requested *uint32, prefixBits int) (allocation, error) {
+func (m *Manager) allocate(name string, requested *uint32) (allocation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	sid, b, err := m.allocateSIDLocked(name, requested, prefixBits)
+	sid, b, err := m.allocateSIDLocked(name, requested, true)
 	if err != nil {
 		return allocation{}, err
 	}
 	e := m.entries[name]
-	m.nextCheck++
-	m.checking[sid] = m.nextCheck
-	return allocation{sid: sid, binding: b, layout: *e.loc, entry: e, check: m.nextCheck}, nil
+	m.checking[sid] = b.generation
+	return allocation{sid: sid, binding: b, layout: *e.loc, entry: e, check: b.generation}, nil
 }
 
 // endCheckLocked stops listing a's SID as being checked, unless another
@@ -65,7 +64,7 @@ func (m *Manager) registered(a allocation) bool {
 func (m *Manager) keep(a allocation) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.entries[a.binding.LocatorName] != a.entry {
+	if m.entries[a.binding.LocatorName] != a.entry || m.checking[a.sid] != a.check {
 		return false
 	}
 	m.endCheckLocked(a)
@@ -79,10 +78,10 @@ func (m *Manager) keep(a allocation) bool {
 func (m *Manager) release(a allocation) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.endCheckLocked(a)
-	if m.entries[a.binding.LocatorName] != a.entry {
+	if m.entries[a.binding.LocatorName] != a.entry || m.checking[a.sid] != a.check {
 		return
 	}
+	m.endCheckLocked(a)
 	if _, reserved := m.reservedSIDs[a.sid]; reserved {
 		return
 	}
@@ -98,14 +97,8 @@ func (m *Manager) release(a allocation) {
 // locator entry is no longer registered once usable returns is refused with
 // ErrLocatorNotFound. A nil usable refuses nothing.
 func (m *Manager) AllocateUsableSID(name string, requested *uint32, usable func(netip.Prefix) error) (netip.Addr, Binding, error) {
-	return m.AllocateUsableSIDFor(name, requested, 128, usable)
-}
-
-// AllocateUsableSIDFor is AllocateUsableSID for a SID installed at a trigger
-// prefix of prefixBits (see AllocateSIDFor).
-func (m *Manager) AllocateUsableSIDFor(name string, requested *uint32, prefixBits int, usable func(netip.Prefix) error) (netip.Addr, Binding, error) {
 	if usable == nil {
-		return m.AllocateSIDFor(name, requested, prefixBits)
+		return m.AllocateSID(name, requested)
 	}
 	var refused []allocation
 	defer func() {
@@ -115,7 +108,7 @@ func (m *Manager) AllocateUsableSIDFor(name string, requested *uint32, prefixBit
 	}()
 	var last error
 	for {
-		a, err := m.allocate(name, requested, prefixBits)
+		a, err := m.allocate(name, requested)
 		if err != nil {
 			return netip.Addr{}, Binding{}, errors.Join(err, last)
 		}
@@ -143,14 +136,8 @@ func (m *Manager) AllocateUsableSIDFor(name string, requested *uint32, prefixBit
 // key was reserved while usable ran, that reservation is returned and the
 // checked function freed. A nil usable refuses nothing.
 func (m *Manager) AllocateUsableReservedSID(key, locatorName string, usable func(netip.Prefix) error) (netip.Addr, SIDReservation, error) {
-	return m.AllocateUsableReservedSIDFor(key, locatorName, 128, usable)
-}
-
-// AllocateUsableReservedSIDFor is AllocateUsableReservedSID for a SID
-// installed at a trigger prefix of prefixBits (see AllocateSIDFor).
-func (m *Manager) AllocateUsableReservedSIDFor(key, locatorName string, prefixBits int, usable func(netip.Prefix) error) (netip.Addr, SIDReservation, error) {
 	if usable == nil {
-		return m.allocateReservedSID(key, locatorName, prefixBits)
+		return m.AllocateReservedSID(key, locatorName)
 	}
 	if sid, r, ok, err := m.heldReservation(key, locatorName); err != nil || ok {
 		return sid, r, err
@@ -163,7 +150,7 @@ func (m *Manager) AllocateUsableReservedSIDFor(key, locatorName string, prefixBi
 	}()
 	var last error
 	for {
-		a, err := m.allocate(locatorName, nil, prefixBits)
+		a, err := m.allocate(locatorName, nil)
 		if err != nil {
 			if sid, r, ok, herr := m.existingReservation(key, locatorName); ok {
 				return sid, r, herr
@@ -237,7 +224,7 @@ func (m *Manager) reserve(key string, a allocation) (netip.Addr, SIDReservation,
 		}
 		return sid, r, true, err
 	}
-	if m.entries[a.binding.LocatorName] != a.entry {
+	if m.entries[a.binding.LocatorName] != a.entry || m.checking[a.sid] != a.check {
 		return netip.Addr{}, SIDReservation{}, false, nil
 	}
 	m.endCheckLocked(a)

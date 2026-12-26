@@ -34,8 +34,9 @@ var ErrLocatorInUse = errors.New("locator: still referenced by SID bindings")
 // pointers to entries; the locator value is copied on registration so
 // external mutation cannot reach the allocator state.
 type managerEntry struct {
-	loc   *Locator
-	alloc FunctionAllocator
+	loc      *Locator
+	alloc    FunctionAllocator
+	deleting bool
 	// warnedGIB is set once a function below the LIB band of a NEXT-C-SID
 	// locator was logged (noteFunctionLocked), so the warning comes once
 	// per locator and not once per SID.
@@ -49,6 +50,8 @@ type managerEntry struct {
 type Manager struct {
 	mu           sync.RWMutex
 	entries      map[string]*managerEntry
+	pending      map[string]Locator
+	index        SIDIndex
 	bindings     BindingTable
 	reservations map[string]SIDReservation
 	reservedSIDs map[netip.Addr]string
@@ -59,30 +62,18 @@ type Manager struct {
 	// removes that.
 	checking  map[netip.Addr]uint64
 	nextCheck uint64
-	// occupied holds, per SID address, the functions of other locators kept
-	// in use for it. Only one locator can hold the binding of an address, so
-	// a nested locator covering the same address takes an occupation
-	// instead; it goes back with the binding, whoever releases that.
-	occupied map[netip.Addr][]occupation
-	logger   *zap.Logger
-}
-
-// occupation is one locator's function kept in use for a SID address whose
-// binding another locator holds.
-type occupation struct {
-	LocatorName string
-	Function    uint32
+	logger    *zap.Logger
 }
 
 // NewManager returns a manager backed by an in-memory binding table.
 func NewManager() *Manager {
 	return &Manager{
 		entries:      make(map[string]*managerEntry),
+		pending:      make(map[string]Locator),
 		bindings:     NewBindingTable(),
 		reservations: make(map[string]SIDReservation),
 		reservedSIDs: make(map[netip.Addr]string),
 		checking:     make(map[netip.Addr]uint64),
-		occupied:     make(map[netip.Addr][]occupation),
 		logger:       zap.NewNop(),
 	}
 }
@@ -104,179 +95,74 @@ func (m *Manager) SetLogger(lg *zap.Logger) {
 // prefix, and the underlying Validate error when the definition itself
 // is malformed.
 func (m *Manager) Add(loc *Locator) error {
-	_, err := m.AddAndCommit(loc, nil, nil)
-	return err
+	return m.AddAndCommit(loc, nil)
 }
 
-// SIDClaim is one function of a locator that a SID installed outside it
-// already uses. Bind records that SID's own binding, so its delete releases
-// the function; without it the function is only kept from allocation, and
-// goes back with the binding of the address (another locator owns it).
-type SIDClaim struct {
-	Function uint32
-	// PrefixBits is the trigger prefix length of the installed entry the
-	// claim belongs to, recorded so only a delete of that prefix releases
-	// the function.
-	PrefixBits int
-	Bind       bool
-}
-
-// AddAndCommit registers loc together with the functions of the SIDs
-// already installed inside it, in one critical section: commit writes the
-// locator while no allocation can come from it, the claims are taken, and
-// the locator becomes visible only when both succeeded. A failure leaves
-// nothing registered and nothing allocated, so a locator this returns an
-// error for never holds a SID. It returns the SIDs whose binding it
-// recorded, for the caller's post-add hooks. A nil commit is Add.
-func (m *Manager) AddAndCommit(loc *Locator, claims []SIDClaim, commit func() error) ([]netip.Addr, error) {
+// AddAndCommit reserves the name and prefix before saving. Only the
+// published locator can issue SIDs. A save can block without holding mu.
+func (m *Manager) AddAndCommit(loc *Locator, commit func() error) error {
 	if err := loc.Validate(); err != nil {
-		return nil, err
+		return err
 	}
-	// Normalize away host bits: fd00:a::1/48 and fd00:a::/48 must be one
-	// locator, not two SID-colliding ones, and every consumer that
-	// compares or derives from the prefix (BuildSID, the SID-side
-	// delete guard, FindByContaining) assumes the masked form.
 	loc.Prefix = loc.Prefix.Masked()
+	def := *loc
+	m.mu.Lock()
+	if err := m.reserveLocatorLocked(def); err != nil {
+		m.mu.Unlock()
+		return err
+	}
+	m.mu.Unlock()
+
+	var err error
+	if commit != nil {
+		err = commit()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, err := m.newEntryLocked(loc)
+	delete(m.pending, def.Name)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	bound, occupied, err := m.claimLocked(e, claims)
-	if err != nil {
-		return nil, err
+	e := &managerEntry{loc: &def, alloc: NewFunctionAllocator(&def)}
+	skip := func(fn uint32) uint64 { return m.skipLiveLocked(e.loc, fn) }
+	switch a := e.alloc.(type) {
+	case *bitmapAllocator:
+		a.skipLive = skip
+	case *sparseAllocator:
+		a.skipLive = skip
 	}
-	if commit != nil {
-		if err := commit(); err != nil {
-			// The entry is never published, so the claims go with it.
-			m.forgetClaimsLocked(bound)
-			m.forgetOccupationsLocked(occupied)
-			return nil, err
-		}
-	}
-	m.entries[e.loc.Name] = e
+	m.entries[def.Name] = e
 	m.warnBlockOverlapsLocked(e)
+	// Restore only reservations still held when the save finishes.
 	for _, r := range m.reservations {
-		if r.Locator.Name == e.loc.Name {
+		if r.Locator.Name == def.Name {
+			// RestoreSIDReservations validated the layout and uniqueness.
+			_, _ = e.alloc.Allocate(&r.Function)
 			m.noteFunctionLocked(e, r.Function)
 		}
 	}
-	for _, c := range claims {
-		m.noteFunctionLocked(e, c.Function)
-	}
-	return bound, nil
+	return nil
 }
 
-// newEntryLocked builds the entry for loc once it is known to be
-// registrable, and takes the functions of the durable reservations that
-// name it. It publishes nothing: the caller inserts the entry.
-func (m *Manager) newEntryLocked(loc *Locator) (*managerEntry, error) {
-	if _, ok := m.entries[loc.Name]; ok {
-		return nil, fmt.Errorf("%w: %q", ErrLocatorExists, loc.Name)
+func (m *Manager) reserveLocatorLocked(loc Locator) error {
+	if _, ok := m.pending[loc.Name]; ok || m.entries[loc.Name] != nil {
+		return fmt.Errorf("%w: %q", ErrLocatorExists, loc.Name)
 	}
 	for _, e := range m.entries {
-		if e.loc.Prefix.Masked() == loc.Prefix.Masked() {
-			return nil, fmt.Errorf("%w: %s already used by %q", ErrLocatorPrefixInUse, loc.Prefix, e.loc.Name)
+		if e.loc.Prefix == loc.Prefix {
+			return fmt.Errorf("%w: %s already used by %q", ErrLocatorPrefixInUse, loc.Prefix, e.loc.Name)
 		}
 	}
-	// Copy so external callers cannot mutate the registered definition
-	// out from under the allocator.
-	copyLoc := *loc
-	copyLoc.Prefix = copyLoc.Prefix.Masked()
-	if err := m.checkReservationLocatorLocked(copyLoc); err != nil {
-		return nil, err
-	}
-	e := &managerEntry{loc: &copyLoc, alloc: NewFunctionAllocator(&copyLoc)}
-	for _, r := range m.reservations {
-		if r.Locator.Name != loc.Name {
-			continue
-		}
-		if _, err := e.alloc.Allocate(&r.Function); err != nil {
-			return nil, fmt.Errorf("restore SID reservation %q: %w", r.Key, err)
+	for _, other := range m.pending {
+		if other.Prefix == loc.Prefix {
+			return fmt.Errorf("%w: %s pending for %q", ErrLocatorPrefixInUse, loc.Prefix, other.Name)
 		}
 	}
-	return e, nil
-}
-
-// claimLocked takes the functions of the installed SIDs the locator is
-// added with. A binding recorded before a later claim fails is forgotten
-// again: the entry itself is never published on that path, and no
-// allocation could have come from it.
-func (m *Manager) claimLocked(e *managerEntry, claims []SIDClaim) (bound []netip.Addr, occupied []occupationAt, err error) {
-	fail := func(format string, args ...any) ([]netip.Addr, []occupationAt, error) {
-		m.forgetClaimsLocked(bound)
-		m.forgetOccupationsLocked(occupied)
-		return nil, nil, fmt.Errorf(format, args...)
+	if err := m.checkReservationLocatorLocked(loc); err != nil {
+		return err
 	}
-	for _, c := range claims {
-		sid, berr := e.loc.BuildSID(c.Function)
-		if berr != nil {
-			return fail("claim function 0x%x in locator %q: %w", c.Function, e.loc.Name, berr)
-		}
-		if _, aerr := e.alloc.Allocate(&c.Function); aerr != nil {
-			// A durable reservation already holds an occupied function;
-			// there is nothing left to keep from allocation.
-			if !c.Bind && errors.Is(aerr, ErrFunctionInUse) {
-				continue
-			}
-			return fail("claim function 0x%x in locator %q: %w", c.Function, e.loc.Name, aerr)
-		}
-		if !c.Bind {
-			// A nested locator covers the address but does not own its
-			// binding: the occupation goes back with that binding. Without
-			// one (it went since the take-in was decided) nothing would
-			// release it, so it stays as Occupy's.
-			if _, bound := m.bindings.Lookup(sid); !bound {
-				continue
-			}
-			m.occupied[sid] = append(m.occupied[sid], occupation{LocatorName: e.loc.Name, Function: c.Function})
-			occupied = append(occupied, occupationAt{sid: sid, name: e.loc.Name, fn: c.Function})
-			continue
-		}
-		b := Binding{LocatorName: e.loc.Name, Function: c.Function, Prefix: bindingPrefix(sid, c.PrefixBits)}
-		if rerr := m.bindings.Record(sid, b); rerr != nil {
-			return fail("claim function 0x%x in locator %q: %w", c.Function, e.loc.Name, rerr)
-		}
-		bound = append(bound, sid)
-	}
-	return bound, occupied, nil
-}
-
-// occupationAt is one occupation a claim pass added, so a failed pass can
-// take exactly that one back.
-type occupationAt struct {
-	sid  netip.Addr
-	name string
-	fn   uint32
-}
-
-// forgetOccupationsLocked takes back the occupations a claim pass added for a
-// locator that is not registered, and gives their functions back.
-func (m *Manager) forgetOccupationsLocked(added []occupationAt) {
-	for _, a := range added {
-		list := m.occupied[a.sid]
-		for i := len(list) - 1; i >= 0; i-- {
-			if list[i].LocatorName == a.name && list[i].Function == a.fn {
-				list = append(list[:i], list[i+1:]...)
-				break
-			}
-		}
-		if len(list) == 0 {
-			delete(m.occupied, a.sid)
-		} else {
-			m.occupied[a.sid] = list
-		}
-		m.releaseOccupiedLocked(a.name, a.fn)
-	}
-}
-
-// forgetClaimsLocked drops the bindings a claim pass recorded for a locator
-// that is not registered, so the same locator can be added again.
-func (m *Manager) forgetClaimsLocked(sids []netip.Addr) {
-	for _, sid := range sids {
-		m.bindings.Forget(sid)
-	}
+	m.pending[loc.Name] = loc
+	return nil
 }
 
 // warnBlockOverlapsLocked warns when the automatic range of a NEXT-C-SID
@@ -343,26 +229,40 @@ func (m *Manager) Delete(name string, force bool) error {
 	return m.DeleteAndCommit(name, force, nil)
 }
 
-// DeleteAndCommit removes a locator like Delete, calling commit once the
-// locator is known to be removable and before it is removed, under the
-// manager's lock: no allocation from the locator can come in between. When
-// commit fails nothing is removed and its error is returned. commit must not
-// call the manager. A nil commit is Delete.
+// DeleteAndCommit blocks new allocations from this locator until commit
+// returns. Existing users may release reservations while the save runs.
 func (m *Manager) DeleteAndCommit(name string, force bool, commit func() error) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.entries[name]; !ok {
+	e := m.entries[name]
+	if e == nil || e.deleting {
 		return fmt.Errorf("%w: %q", ErrLocatorNotFound, name)
 	}
-	used := m.bindings.ListByLocator(name)
-	if !force && len(used) > 0 {
-		return fmt.Errorf("%w: %q has %s", ErrLocatorInUse, name, describeBindings(used))
+	if !force {
+		if idx, ok := m.index.(sidCounts); ok {
+			n, err := idx.LiveSIDCount(e.loc.Prefix, e.loc.Prefix.Bits()+int(e.loc.FunctionLen), !e.loc.reservesZeroFunction())
+			if err != nil {
+				return err
+			}
+			if n > 0 {
+				return fmt.Errorf("%w: %q has %d installed SID addresses", ErrLocatorInUse, name, n)
+			}
+		}
+		if used := m.bindings.ListByLocator(name); len(used) > 0 {
+			return fmt.Errorf("%w: %q has %s", ErrLocatorInUse, name, describeBindings(used))
+		}
 	}
 	if commit != nil {
-		if err := commit(); err != nil {
+		e.deleting = true
+		m.mu.Unlock()
+		err := commit()
+		m.mu.Lock()
+		e.deleting = false
+		if err != nil {
 			return err
 		}
 	}
+	used := m.bindings.ListByLocator(name)
 	// A forced delete drops the bindings with the locator. They record
 	// which (locator, function) minted a SID, so keeping them would leave
 	// rows pointing at a locator that no longer exists -- and re-creating
@@ -372,11 +272,9 @@ func (m *Manager) DeleteAndCommit(name string, force bool, commit func() error) 
 		if _, reserved := m.reservedSIDs[sid]; !reserved {
 			m.bindings.Forget(sid)
 			delete(m.checking, sid)
-			m.releaseOccupationsLocked(sid)
 		}
 	}
 	delete(m.entries, name)
-	m.dropOccupationsOfLocked(name)
 	return nil
 }
 
@@ -432,7 +330,7 @@ func (m *Manager) LocatorOfSID(sid netip.Addr) (Locator, bool) {
 	if _, pending := m.checking[sid]; pending {
 		return m.findByContainingLocked(sid)
 	}
-	if b, ok := m.bindings.Lookup(sid); ok {
+	if b, ok := m.bindingLocked(sid); ok {
 		e, ok := m.entries[b.LocatorName]
 		if !ok {
 			return Locator{}, false
@@ -444,35 +342,14 @@ func (m *Manager) LocatorOfSID(sid netip.Addr) (Locator, bool) {
 
 // Occupy marks function in use in the locator named name without recording a
 // binding, so nothing but a restart or ReleaseOccupied releases it. It is for
-// a function no SID address can be named for; OccupyAt is the form that goes
-// back with the binding of the address the function serves.
+// a function that an installed SID uses through a nested locator
+// (export.MarkInstalledSIDs): the binding goes to one locator, the others only
+// keep it from allocation.
 func (m *Manager) Occupy(name string, function uint32) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.occupyLocked(name, function)
-}
-
-// OccupyAt marks function in use in the locator named name for the SID
-// address sid, whose binding another locator holds: the function goes back
-// when that binding does. It is what a nested locator takes for an address it
-// covers but does not own.
-func (m *Manager) OccupyAt(sid netip.Addr, name string, function uint32) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if err := m.occupyLocked(name, function); err != nil {
-		return err
-	}
-	// Without a binding at the address nothing would tell when to release
-	// it: it then stays as Occupy's, until a restart or ReleaseOccupied.
-	if _, bound := m.bindings.Lookup(sid); bound {
-		m.occupied[sid] = append(m.occupied[sid], occupation{LocatorName: name, Function: function})
-	}
-	return nil
-}
-
-func (m *Manager) occupyLocked(name string, function uint32) error {
 	e, ok := m.entries[name]
-	if !ok {
+	if !ok || e.deleting {
 		return fmt.Errorf("%w: %q", ErrLocatorNotFound, name)
 	}
 	if _, err := e.alloc.Allocate(&function); err != nil {
@@ -487,10 +364,6 @@ func (m *Manager) occupyLocked(name string, function uint32) error {
 func (m *Manager) ReleaseOccupied(name string, function uint32) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.releaseOccupiedLocked(name, function)
-}
-
-func (m *Manager) releaseOccupiedLocked(name string, function uint32) {
 	e, ok := m.entries[name]
 	if !ok {
 		return
@@ -508,37 +381,14 @@ func (m *Manager) releaseOccupiedLocked(name string, function uint32) {
 	e.alloc.Release(function)
 }
 
-// dropOccupationsOfLocked forgets every function the locator name kept in
-// use for another locator's address: its allocator goes with the locator.
-func (m *Manager) dropOccupationsOfLocked(name string) {
-	for sid, list := range m.occupied {
-		kept := list[:0]
-		for _, o := range list {
-			if o.LocatorName != name {
-				kept = append(kept, o)
-			}
-		}
-		if len(kept) == 0 {
-			delete(m.occupied, sid)
-			continue
-		}
-		m.occupied[sid] = kept
-	}
-}
-
-// releaseOccupationsLocked gives back the functions other locators kept in
-// use for sid, which is released with its binding.
-func (m *Manager) releaseOccupationsLocked(sid netip.Addr) {
-	for _, o := range m.occupied[sid] {
-		m.releaseOccupiedLocked(o.LocatorName, o.Function)
-	}
-	delete(m.occupied, sid)
-}
-
 // List returns a snapshot of every registered locator.
 func (m *Manager) List() []Locator {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.listLocked()
+}
+
+func (m *Manager) listLocked() []Locator {
 	out := make([]Locator, 0, len(m.entries))
 	for _, e := range m.entries {
 		out = append(out, *e.loc)
@@ -549,48 +399,29 @@ func (m *Manager) List() []Locator {
 // AllocateSID reserves a function in locatorName and returns the
 // materialized SID together with the binding that the caller must keep
 // alive until ReleaseSID is called. requested=nil triggers
-// auto-allocation, otherwise the value is pinned manually. The binding
-// names the SID itself as the trigger prefix; AllocateSIDFor names another.
+// auto-allocation, otherwise the value is pinned manually.
 func (m *Manager) AllocateSID(locatorName string, requested *uint32) (netip.Addr, Binding, error) {
-	return m.AllocateSIDFor(locatorName, requested, 128)
-}
-
-// AllocateSIDFor is AllocateSID for a SID installed at a trigger prefix of
-// prefixBits: 128 for a service SID, block + node + function for a uA or a
-// /64-shaped REPLACE-CSID entry, and an installed entry's own length when a
-// restart or a locator add marks it. Only a delete of that prefix releases
-// the function.
-func (m *Manager) AllocateSIDFor(locatorName string, requested *uint32, prefixBits int) (netip.Addr, Binding, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	sid, b, err := m.allocateSIDLocked(locatorName, requested, prefixBits)
+	sid, b, err := m.allocateSIDLocked(locatorName, requested, false)
 	if err == nil {
 		m.noteFunctionLocked(m.entries[locatorName], b.Function)
 	}
 	return sid, b, err
 }
 
-func (m *Manager) allocateSIDLocked(locatorName string, requested *uint32, prefixBits int) (netip.Addr, Binding, error) {
+func (m *Manager) allocateSIDLocked(locatorName string, requested *uint32, checkHolds bool) (netip.Addr, Binding, error) {
 	e, ok := m.entries[locatorName]
-	if !ok {
+	if !ok || e.deleting {
 		return netip.Addr{}, Binding{}, fmt.Errorf("%w: %q", ErrLocatorNotFound, locatorName)
 	}
 	if requested != nil {
-		return m.allocateExplicitLocked(e, locatorName, *requested, prefixBits)
+		return m.allocateExplicitLocked(e, locatorName, *requested, checkHolds)
 	}
-	return m.allocateAutoLocked(e, locatorName, prefixBits)
+	return m.allocateAutoLocked(e, locatorName, checkHolds)
 }
 
-// bindingPrefix is the trigger prefix a binding records: the SID at
-// prefixBits, or the SID's own /128 for an unknown length.
-func bindingPrefix(sid netip.Addr, prefixBits int) netip.Prefix {
-	if prefixBits <= 0 || prefixBits > 128 {
-		prefixBits = 128
-	}
-	return netip.PrefixFrom(sid, prefixBits).Masked()
-}
-
-func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, requested uint32, prefixBits int) (netip.Addr, Binding, error) {
+func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, requested uint32, checkHolds bool) (netip.Addr, Binding, error) {
 	fn, err := e.alloc.Allocate(&requested)
 	if err != nil {
 		return netip.Addr{}, Binding{}, err
@@ -600,8 +431,9 @@ func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, re
 		e.alloc.Release(fn)
 		return netip.Addr{}, Binding{}, err
 	}
-	b := Binding{LocatorName: locatorName, Function: fn, Prefix: bindingPrefix(sid, prefixBits)}
-	if err := m.bindings.Record(sid, b); err != nil {
+	m.nextCheck++
+	b := Binding{LocatorName: locatorName, Function: fn, generation: m.nextCheck}
+	if err := m.recordFreeLocked(sid, b, checkHolds); err != nil {
 		e.alloc.Release(fn)
 		return netip.Addr{}, Binding{}, fmt.Errorf("record binding: %w", err)
 	}
@@ -613,7 +445,7 @@ func (m *Manager) allocateExplicitLocked(e *managerEntry, locatorName string, re
 // Colliding functions are held temporarily so the allocator advances past
 // them, and released when the call returns so they remain available once the
 // other locator frees that address.
-func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string, prefixBits int) (netip.Addr, Binding, error) {
+func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string, checkHolds bool) (netip.Addr, Binding, error) {
 	if e.loc.FunctionAutoStart == 0 && e.loc.FunctionAutoEnd == 0 {
 		// 0 and 0 mean no automatic allocation. The allocator would still
 		// hand out function 0 of a locator that does not reserve it.
@@ -640,9 +472,10 @@ func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string, prefix
 			e.alloc.Release(fn)
 			return netip.Addr{}, Binding{}, err
 		}
-		b := Binding{LocatorName: locatorName, Function: fn, Prefix: bindingPrefix(sid, prefixBits)}
-		if err := m.bindings.Record(sid, b); err != nil {
-			if errors.Is(err, ErrBindingExists) {
+		m.nextCheck++
+		b := Binding{LocatorName: locatorName, Function: fn, generation: m.nextCheck}
+		if err := m.recordFreeLocked(sid, b, checkHolds); err != nil {
+			if errors.Is(err, ErrBindingExists) || errors.Is(err, ErrFunctionInUse) {
 				skipped = append(skipped, fn)
 				continue
 			}
@@ -650,6 +483,18 @@ func (m *Manager) allocateAutoLocked(e *managerEntry, locatorName string, prefix
 			return netip.Addr{}, Binding{}, fmt.Errorf("record binding: %w", err)
 		}
 		return sid, b, nil
+	}
+}
+
+// ReleaseBinding releases only the allocation the caller obtained. A
+// force-delete and re-add may have issued the address again meanwhile.
+func (m *Manager) ReleaseBinding(sid netip.Addr, b Binding) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if current, ok := m.bindings.Lookup(sid); ok && current == b && b.generation != 0 {
+		if _, reserved := m.reservedSIDs[sid]; !reserved {
+			m.releaseSIDLocked(sid)
+		}
 	}
 }
 
@@ -666,43 +511,6 @@ func (m *Manager) ReleaseSID(sid netip.Addr) {
 	m.releaseSIDLocked(sid)
 }
 
-// ReleaseOrRetarget gives the function behind b back to its locator when no
-// SID of the address is left (remaining is empty), and otherwise records the
-// most specific of remaining as the binding's trigger prefix, so that the
-// delete of that entry releases the function. It acts only while b is still
-// the binding recorded for sid, so an allocation that took the address in
-// between keeps its own. It reports whether the function is free again.
-func (m *Manager) ReleaseOrRetarget(sid netip.Addr, b Binding, remaining []netip.Prefix) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	cur, ok := m.bindings.Lookup(sid)
-	if !ok || cur != b {
-		return false
-	}
-	if len(remaining) == 0 {
-		if _, reserved := m.reservedSIDs[sid]; reserved {
-			return false
-		}
-		m.releaseSIDLocked(sid)
-		return true
-	}
-	best := remaining[0]
-	for _, p := range remaining[1:] {
-		if p.Bits() > best.Bits() {
-			best = p
-		}
-	}
-	next := cur
-	next.Prefix = best.Masked()
-	if _, ok := m.bindings.Forget(sid); !ok {
-		return false
-	}
-	if err := m.bindings.Record(sid, next); err != nil {
-		_ = m.bindings.Record(sid, cur)
-	}
-	return false
-}
-
 func (m *Manager) releaseSIDLocked(sid netip.Addr) {
 	b, ok := m.bindings.Forget(sid)
 	if !ok {
@@ -713,7 +521,6 @@ func (m *Manager) releaseSIDLocked(sid netip.Addr) {
 	if e != nil {
 		e.alloc.Release(b.Function)
 	}
-	m.releaseOccupationsLocked(sid)
 }
 
 // BindingOf returns the recorded (locator, function) for a sid, if any.
@@ -721,7 +528,56 @@ func (m *Manager) releaseSIDLocked(sid netip.Addr) {
 func (m *Manager) BindingOf(sid netip.Addr) (Binding, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.bindings.Lookup(sid)
+	return m.bindingLocked(sid)
+}
+
+// SIDIndex reads the installed prefixes at one address. Implementations
+// run under the manager lock and must not call back into the manager.
+type SIDIndex interface {
+	SIDAtAddress(netip.Addr) (live, held, csid bool, err error)
+}
+
+func (m *Manager) SetSIDIndex(idx SIDIndex) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.index = idx
+}
+
+// Reserved reports an outstanding allocation, including a restored
+// reservation without an entry. A live prefix alone is not a reservation.
+func (m *Manager) Reserved(sid netip.Addr) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	_, ok := m.bindings.Lookup(sid)
+	return ok
+}
+
+func (m *Manager) bindingLocked(sid netip.Addr) (Binding, bool) {
+	if b, ok := m.bindings.Lookup(sid); ok || m.index == nil {
+		return b, ok
+	}
+	live, _, csid, err := m.index.SIDAtAddress(sid)
+	if err != nil || !live {
+		return Binding{}, false
+	}
+	loc, fn, ok := ClaimLocator(m.listLocked(), sid, csid)
+	return Binding{LocatorName: loc.Name, Function: fn}, ok
+}
+
+// Only an allocation with its own identity check may take back a hold.
+// A live entry at the address blocks even a request of the same identity.
+// The RPC layer handles an exact pinned upsert separately.
+func (m *Manager) recordFreeLocked(sid netip.Addr, b Binding, checkHolds bool) error {
+	if m.index != nil {
+		live, held, _, err := m.index.SIDAtAddress(sid)
+		if err != nil {
+			return err
+		}
+		if live || (held && !checkHolds) {
+			return fmt.Errorf("%w: %s", ErrFunctionInUse, sid)
+		}
+	}
+	return m.bindings.Record(sid, b)
 }
 
 // DescribeBindings says how many SIDs are bound to the named locator and
@@ -757,4 +613,36 @@ func listSIDs(sids []netip.Addr) string {
 		out += fmt.Sprintf(" and %d more", len(sorted)-shown)
 	}
 	return out
+}
+
+// sidCounts is the range summary of the daemon's SIDIndex. A candidate
+// still goes through recordFreeLocked, including when the summary fails.
+type sidCounts interface {
+	LiveSIDCount(p netip.Prefix, width int, includeBase bool) (uint64, error)
+}
+
+// skipLiveLocked skips a full, aligned block containing fn. The largest
+// such block is found in at most FunctionLen probes. A uint64 result can
+// point just past a full 32-bit pool.
+func (m *Manager) skipLiveLocked(loc *Locator, fn uint32) uint64 {
+	idx, ok := m.index.(sidCounts)
+	if !ok {
+		return uint64(fn)
+	}
+	sid, err := loc.BuildSID(fn)
+	if err != nil {
+		return uint64(fn)
+	}
+	width := loc.Prefix.Bits() + int(loc.FunctionLen)
+	next := uint64(fn)
+	for shift := 0; shift <= int(loc.FunctionLen); shift++ {
+		p := netip.PrefixFrom(sid, width-shift).Masked()
+		n, err := idx.LiveSIDCount(p, width, true)
+		size := uint64(1) << shift
+		if err != nil || n < size {
+			break
+		}
+		next = uint64(fn)&^(size-1) + size
+	}
+	return next
 }

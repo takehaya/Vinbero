@@ -158,19 +158,12 @@ func TestAllocateUsidFunctionPrefix_PinnedOwnClaim(t *testing.T) {
 		t.Errorf("the rollback of a re-resolved prefix released the live claim: %v", err)
 	}
 
-	// The binding the allocation recorded tells the re-resolve apart, so it
-	// needs no read of the SID map: with the map closed the repeat still
-	// resolves to the prefix it minted.
+	// A closed map cannot prove a live upsert.
 	if err := objs.Close(); err != nil {
 		t.Fatal(err)
 	}
 	closed := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "loc1", &fn)
-	release, err = s.allocateUsidFunctionPrefix(closed, loc, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, &fn, nil)
-	if err != nil || closed.TriggerPrefix != prefix {
-		t.Fatalf("pinned own claim with the maps closed: err = %v, trigger = %q, want %q", err, closed.TriggerPrefix, prefix)
-	}
-	release()
-	if _, _, err := mgr.AllocateSID("loc1", &fn); !errors.Is(err, locator.ErrFunctionInUse) {
-		t.Errorf("the rollback of a re-resolved prefix released the live claim: %v", err)
+	if _, err := s.allocateUsidFunctionPrefix(closed, loc, v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, &fn, nil); err == nil {
+		t.Fatal("accepted retry without a readable entry")
 	}
 }

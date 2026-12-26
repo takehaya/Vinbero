@@ -179,7 +179,7 @@ nexthop を offset 0 に置いているので、uA の fall-through が `process
 
 ## コントロールプレーン
 
-data plane が引く table に、誰が何を書くかは次のとおりです。実線が書き込み、破線が読み取りです。`locator.Manager` だけは BPF map ではなく userspace の in-memory 構造で、CSID の重複を防ぐ allocator と binding 台帳を持ちます。
+実線は書き込み、破線は読み取りを表します。`locator.Manager` は userspace で割り当てと予約を管理します。割り当ての際には `sid_function_map` の key の index を参照します。
 
 ```mermaid
 flowchart LR
@@ -191,15 +191,14 @@ flowchart LR
     VAL --> CLAIM["claimLocatorFunction<br/>エントリの address が指す function を予約"]
     VAL --> PUT["MapOperations.CreateSidFunction"]
 
-    RPCD --> DEL["deleteOneSidFunction<br/>binding を確かめてから解放"]
-    DEL --> MGR
-    DEL --> DPUT["MapOperations.DeleteSidFunction"]
+    RPCD --> DEL["removeOneSidFunction"]
+    MGR -.->|"同じ address の prefix を確認"| SFM
+    DEL --> DPUT["MapOperations.RemoveSidFunction"]
     DPUT --> SFM
-    DEL -.->|"同じ address に別の entry が残るか確認"| SFM
 
-    RPC2 --> ADD["AddLocatorAndClaim<br/>保存と取り込みを同じ critical section で"]
+    RPC2 --> ADD["AddLocatorAndClaim<br/>保存後に locator を公開"]
 
-    CLAIM --> MGR["locator.Manager<br/>allocator + binding 台帳<br/>(in-memory)"]
+    CLAIM --> MGR["locator.Manager<br/>allocator と予約"]
     ADD --> MGR
     ADD -.->|"既存 SID を走査"| SFM
 
@@ -261,7 +260,7 @@ uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加�
 
 `End.M.GTP4.E` と `End.M.GTP6.E` は `args_offset × 8` bit 以下の `trigger_prefix` の明示指定だけを受け付けます。`locator_ref` は `/128` を払い出しますが、この 2 つは許されるどの offset でも DA の検査で `/128` を拒否するため、作成は rollback します。
 
-`locator_ref.function` を省略した自動割り当ては、呼び出しごとに別の C-SID を取るため冪等になりません。`uA` / `End.XLBS` 系や REPLACE 系の同じ prefix を upsert するときは `function` を固定します (`uN`、`uT`、`End.LBS` は function を取りません)。`/128` の action で function を固定しても upsert にはなりません。entry 自身の claim を見分けるのは function prefix の経路だけなので、同じ作成を繰り返すと `ErrFunctionInUse` で失敗します。SID を削除すると、そのアドレスに entry が残っていないときに限り、割り当てた function を locator の pool に戻します。`usid` locator は、action を問わず、locator と同じ prefix を trigger にする SID が 1 つでも残っていれば `force` なしでは削除できません。`locator_ref` からの登録ではこの割り当ても uSID の claim を兼ねるため、サーバは二重に claim しません。
+自動割り当てでは呼び出すたびに別の function を選びます。同じ prefix を更新するには `locator_ref.function` を固定します (`uN`、`uT`、`End.LBS` は function を取りません)。`uA`、`End.XLBS`、REPLACE 系は、その prefix にある operator の entry を更新できます。`/128` の場合は、operator の entry に記録した要求の identity も一致すれば、同じ要求を再送できます。hold の marker は稼働中の entry として扱いません。`usid` locator 自身の prefix を trigger にした SID が残っている間は、action にかかわらず `force` なしでは locator を削除できません。
 
 登録時の検査は次のとおりです。
 
@@ -272,7 +271,7 @@ uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加�
 - uA の nexthop は IPv6 アドレスのみです。`netip.ParseAddr` で解析し、IPv4 リテラル、IPv4-mapped 表記、unspecified を弾きます
 - link-local の uA の nexthop には interface を指定し (`fe80::1%eth0`、または `oif`)、ほかの nexthop に付けた zone は弾きます。data plane が転送できない nexthop (interface の無い link-local、multicast、loopback) は、End.X と同じく警告を log に残して受け付けます ([adjacency への転送](forwarding_model.md#adjacency-への転送))
 
-uA は 16 bit の function CSID を消費するので、その prefix を含む uSID locator があれば allocator に予約します。予約しないと同じ CSID が service SID にも払い出され、/128 が LPM で /64 に勝って uA の終端動作が置き換わります。この衝突は登録時にエラーにならず、データプレーンの誤転送として現れるため切り分けが困難です。予約は SID の削除と create の rollback で解放します。uA 以外の entry でも、address が locator の作る SID と一致するなら、その locator の function を同じ規則で予約します。uA と /64 の REPLACE 系で、その address の function を別の SID がすでに持っているときは、登録を拒否します (その SID を先に消します)。uSID locator の外に登録された uA は、衝突する相手がいないので予約しません。
+たとえば F3216 の uA と同じ address に service SID の `/128` を割り当てると、LPM では `/128` が `/64` に優先し、終端の packet が uA に届きません。そこで、どの action でも、locator が作る address に entry があればその function を使用中とします。別の SID がその address を使っているときは、uA や REPLACE の新規登録を拒否します。すでにある同じ prefix の更新は、別の長さの entry が同じ address に残っていても、再起動の前後とも受け付けます。
 
 ### CLI
 

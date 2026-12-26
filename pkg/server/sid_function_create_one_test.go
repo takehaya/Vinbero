@@ -110,8 +110,8 @@ func TestCreateOneSidFunctionRollback(t *testing.T) {
 		if !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
 			t.Fatalf("err = %v, want the owner mismatch", err)
 		}
-		if !fnFree(mgr, 0xa003) {
-			t.Error("CSID 0xa003 still claimed")
+		if fnFree(mgr, 0xa003) || mgr.Reserved(netip.MustParseAddr("fd00:aaaa:b002:a003::")) {
+			t.Error("CSID 0xa003 must be held only by the foreign entry")
 		}
 	})
 
@@ -121,11 +121,11 @@ func TestCreateOneSidFunctionRollback(t *testing.T) {
 		occupy("fd00:aaaa:b002:a004::/64")
 		sf := lref(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_UA, "loc1", u32(0xa004))
 		sf.Nexthop = "fe80::1"
-		if err := s.createOneSidFunction(sf); !errors.Is(err, bpf.ErrSIDHeld) {
+		if err := s.createOneSidFunction(sf); !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
 			t.Fatalf("err = %v, want the address refused", err)
 		}
-		if !fnFree(mgr, 0xa004) {
-			t.Error("function 0xa004 still claimed")
+		if fnFree(mgr, 0xa004) || mgr.Reserved(netip.MustParseAddr("fd00:aaaa:b002:a004::")) {
+			t.Error("function 0xa004 must be held only by the foreign entry")
 		}
 	})
 

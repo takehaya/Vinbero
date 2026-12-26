@@ -1108,19 +1108,17 @@ func (e *EVPNExporter) removeL2SID(sid netip.Addr, policy recordPolicy) error {
 		delete(e.keys, sid)
 		return nil
 	}
-	if err := e.keys.remove(e.sidOps, sid); err != nil {
-		if !removedDespiteError(e.sidOps, sid) {
-			e.logger.Warn("delete L2 endpoint SID; keeping it allocated to avoid reuse",
-				zap.String("sid", sid.String()), zap.Error(err))
-			return fmt.Errorf("delete SID %s: %w", e.keys.key(sid).prefix, err)
-		}
-		e.logger.Warn("delete L2 endpoint SID failed after the entry was removed; releasing its function",
+	if err := e.keys.remove(e.sidOps, sid, e.logger); err != nil {
+
+		e.logger.Warn("delete L2 endpoint SID; keeping it allocated to avoid reuse",
 			zap.String("sid", sid.String()), zap.Error(err))
+		return fmt.Errorf("delete SID %s: %w", e.keys.key(sid).prefix, err)
 	}
+	binding := e.keys.key(sid).binding
 	delete(e.keys, sid)
 	if policy == dropPersistedRecords {
 		e.records.drop(sid)
 	}
-	e.locators.ReleaseSID(sid)
+	e.locators.ReleaseBinding(sid, binding)
 	return nil
 }

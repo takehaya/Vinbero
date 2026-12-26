@@ -82,7 +82,15 @@ func (m *Manager) restoreReservationLocked(r SIDReservation) error {
 	if err := m.checkReservationLocatorLocked(r.Locator); err != nil {
 		return err
 	}
+	for _, pending := range m.pending {
+		if pending.Name == r.Locator.Name || pending.Prefix == r.Locator.Prefix {
+			return fmt.Errorf("%w: locator %q pending", ErrLocatorPrefixInUse, pending.Name)
+		}
+	}
 	for _, e := range m.entries {
+		if e.deleting && r.Locator.Name == e.loc.Name {
+			return fmt.Errorf("%w: %q", ErrLocatorNotFound, r.Locator.Name)
+		}
 		if e.loc.Name == r.Locator.Name && !e.loc.SameSIDLayout(r.Locator) {
 			return fmt.Errorf("SID reservation %q differs from locator %q", r.Key, e.loc.Name)
 		}
@@ -99,7 +107,7 @@ func (m *Manager) restoreReservationLocked(r SIDReservation) error {
 			return err
 		}
 	}
-	if err := m.bindings.Record(sid, Binding{LocatorName: r.Locator.Name, Function: r.Function, Prefix: bindingPrefix(sid, 128)}); err != nil {
+	if err := m.bindings.Record(sid, Binding{LocatorName: r.Locator.Name, Function: r.Function}); err != nil {
 		if e != nil {
 			e.alloc.Release(r.Function)
 		}
@@ -116,12 +124,6 @@ func (m *Manager) restoreReservationLocked(r SIDReservation) error {
 // AllocateReservedSID returns the allocation already held by key, or allocates
 // and reserves a new one atomically. It never creates a missing locator.
 func (m *Manager) AllocateReservedSID(key, locatorName string) (netip.Addr, SIDReservation, error) {
-	return m.allocateReservedSID(key, locatorName, 128)
-}
-
-// allocateReservedSID is AllocateReservedSID recording a trigger prefix of
-// prefixBits for a new reservation (see AllocateSIDFor).
-func (m *Manager) allocateReservedSID(key, locatorName string, prefixBits int) (netip.Addr, SIDReservation, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if key == "" {
@@ -137,7 +139,7 @@ func (m *Manager) allocateReservedSID(key, locatorName string, prefixBits int) (
 		sid, err := r.Locator.BuildSID(r.Function)
 		return sid, r, err
 	}
-	sid, b, err := m.allocateSIDLocked(locatorName, nil, prefixBits)
+	sid, b, err := m.allocateSIDLocked(locatorName, nil, false)
 	if err != nil {
 		return netip.Addr{}, SIDReservation{}, err
 	}

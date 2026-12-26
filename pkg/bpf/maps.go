@@ -239,7 +239,7 @@ type MapOperations struct {
 	// sidKeys indexes the keys of sid_function_map by prefix (sid_keys.go):
 	// nil until first needed. sidWrites counts the writes of the map
 	// (ListSidFunctions). Both guarded by sidLifecycle.
-	sidKeys   *bart.Table[LpmKeyV6]
+	sidKeys   *sidKeyIndex
 	sidWrites uint64
 	// REPLACE services by their address with index zero, under sidLifecycle.
 	replaceServices map[[16]byte]ReplaceServiceSID

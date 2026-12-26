@@ -365,7 +365,7 @@ func (m *MapOperations) SidFunctionIdentity(prefix string) (OwnerTag, sidhold.Id
 	}
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	if _, exists, err := m.exactSidFunctionEntry(key); err != nil || !exists {
+	if entry, exists, err := m.exactSidFunctionEntry(key); err != nil || !exists || m.sidHeldLocked(key, entry, exists) {
 		return "", "", false, err
 	}
 	row, hasRow, err := m.sidIdentRow(key)
@@ -405,30 +405,11 @@ func (m *MapOperations) SidAddressUsable(fn netip.Prefix, owner OwnerTag, id sid
 		return fmt.Errorf("failed to read the SID function keys: %w", err)
 	}
 	for _, key := range keys.Subnets(sidKeyPrefix(rng)) {
-		held, err := m.sidKeyHeldLocked(&key)
-		if err != nil {
-			return err
-		}
-		if err := m.refuseUnlessNamed(&key, want, named, held); err != nil {
+		if err := m.refuseUnlessNamed(&key.key, want, named, key.held); err != nil {
 			return err
 		}
 	}
 	return nil
-}
-
-// sidKeyHeldLocked reports whether key, a key of the index (sidKeysLocked),
-// is held. A key whose hold is kept is held without a read of the map: it
-// may have no entry (sidHeldLocked), and a lookup of it would answer with a
-// covering SID's entry. The caller holds sidLifecycle.
-func (m *MapOperations) sidKeyHeldLocked(key *LpmKeyV6) (bool, error) {
-	if _, kept := m.sidHolds[*key]; kept {
-		return true, nil
-	}
-	var entry SidFunctionEntry
-	if err := m.objs.SidFunctionMap.Lookup(key, &entry); err != nil {
-		return false, fmt.Errorf("failed to read SID function %s: %w", lpmKeyV6ToString(key), err)
-	}
-	return entry == heldSidEntry, nil
 }
 
 // refuseUnlessNamed returns the SIDHeldError of key unless its row names

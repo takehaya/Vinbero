@@ -316,6 +316,7 @@ func TestRetainedSweepKeepsASharedFunction(t *testing.T) {
 	inv.entries["fd00:1:1:12::/64"] = &bpf.SidFunctionEntry{Action: endpointActionDT4}
 	inv.owners["fd00:1:1:12::/64"] = bpf.OwnerRPC
 	r := retainEarlierRun(e, inv)
+	MarkInstalledSIDs(inv, e.locators, e.logger)
 	if n := r.Sweep(); n != 3 {
 		t.Fatalf("Sweep removed %d, want the 3 earlier SIDs no VRF took back", n)
 	}
@@ -323,16 +324,7 @@ func TestRetainedSweepKeepsASharedFunction(t *testing.T) {
 	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err == nil {
 		t.Fatal("the swept SID's function was released while fd00:1:1:12::/64 is still installed")
 	}
-	// The binding moved to the entry that remains, so its own delete
-	// releases the function.
-	addr := netip.MustParseAddr("fd00:1:1:12::")
-	b, ok := e.locators.BindingOf(addr)
-	if !ok || b.Prefix.Bits() != 64 {
-		t.Fatalf("binding = %+v, want it moved to fd00:1:1:12::/64", b)
-	}
-	if !e.locators.ReleaseOrRetarget(addr, b, nil) {
-		t.Fatal("releasing the moved binding did not free the function")
-	}
+	delete(inv.entries, "fd00:1:1:12::/64")
 	if _, _, err := e.locators.AllocateSID("LOC1", &fn); err != nil {
 		t.Errorf("the function is still in use after the last entry's delete: %v", err)
 	}
@@ -414,4 +406,22 @@ func TestRetainSIDsAdoptOnlyFromTheLocatorThatBindsThem(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (f *inventorySidOps) DeleteSidFunction(prefix string, owner bpf.OwnerTag) error {
+	if err := f.fakeSidOps.DeleteSidFunction(prefix, owner); err != nil {
+		return err
+	}
+	delete(f.entries, prefix)
+	delete(f.owners, prefix)
+	return nil
+}
+
+func (f *inventorySidOps) SIDAtAddress(sid netip.Addr) (bool, bool, bool, error) {
+	for prefix := range f.entries {
+		if p, err := netip.ParsePrefix(prefix); err == nil && p.Masked().Addr() == sid {
+			return true, false, false, nil
+		}
+	}
+	return false, false, false, nil
 }

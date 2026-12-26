@@ -179,7 +179,7 @@ The nexthop sits at offset 0, so uA's fall-through can pass the aux to `process_
 
 ## Control plane
 
-The figure shows who writes what into the tables the data plane looks up. Solid lines are writes and dashed lines are reads. Of the boxes in the figure, only `locator.Manager` is an in-memory userspace structure instead of a BPF map. It holds the allocator that prevents duplicate CSIDs, and the binding ledger.
+Solid lines show writes and dashed lines show reads. The userspace allocator in `locator.Manager` tracks reservations and checks the index of `sid_function_map` keys before issuing a function.
 
 ```mermaid
 flowchart LR
@@ -191,15 +191,14 @@ flowchart LR
     VAL --> CLAIM["claimLocatorFunction<br/>reserves the function the entry's address names"]
     VAL --> PUT["MapOperations.CreateSidFunction"]
 
-    RPCD --> DEL["deleteOneSidFunction<br/>checks the binding, then releases"]
-    DEL --> MGR
-    DEL --> DPUT["MapOperations.DeleteSidFunction"]
+    RPCD --> DEL["removeOneSidFunction"]
+    MGR -.->|"check prefixes at the address"| SFM
+    DEL --> DPUT["MapOperations.RemoveSidFunction"]
     DPUT --> SFM
-    DEL -.->|"check for another entry at the address"| SFM
 
-    RPC2 --> ADD["AddLocatorAndClaim<br/>save and take-in in one critical section"]
+    RPC2 --> ADD["AddLocatorAndClaim<br/>publish the locator after saving"]
 
-    CLAIM --> MGR["locator.Manager<br/>allocator + binding ledger<br/>(in-memory)"]
+    CLAIM --> MGR["locator.Manager<br/>allocator and reservations"]
     ADD --> MGR
     ADD -.->|"scan existing SIDs"| SFM
 
@@ -261,7 +260,7 @@ uN / uA / uT, the LBS family and the REPLACE family can be registered from a `lo
 
 `End.M.GTP4.E` and `End.M.GTP6.E` accept only an explicit `trigger_prefix` of at most `args_offset × 8` bits: a `locator_ref` would allocate a `/128`, which their DA check rejects at every permitted offset, and the create rolls back.
 
-Omitting `locator_ref.function` allocates a different C-SID on each call and is not idempotent; pin `function` for an upsert of the same `uA` / `End.XLBS` or REPLACE prefix (`uN`, `uT` and `End.LBS` take no function). A pinned function on a `/128` action is not an upsert: repeating the create fails with `ErrFunctionInUse`, because only the function-prefix branch recognizes the entry's own claim. Deleting a SID returns its allocated function to the locator pool once no entry remains at that address, and a `usid` locator cannot be deleted without `force` while any installed SID has the locator's exact prefix as its trigger, whatever its action. For a `locator_ref` registration that allocation also serves as the uSID claim, so the server does not claim it a second time.
+Automatic allocation selects a new function on each call. Pin `locator_ref.function` to update the same prefix (`uN`, `uT` and `End.LBS` take no function). For `uA`, `End.XLBS` and REPLACE, the operator can update an existing operator entry at that exact prefix. For a `/128`, a retry must also match the request identity recorded for that entry. A hold marker cannot establish a live entry. A SID triggered by the exact prefix of a `usid` locator prevents deletion of that locator without `force`, regardless of action.
 
 Registration checks the following.
 
@@ -272,7 +271,7 @@ Registration checks the following.
 - uA's nexthop must be an IPv6 address. It is parsed with `netip.ParseAddr`, and IPv4 literals, IPv4-mapped notation and the unspecified address are rejected
 - A link-local uA nexthop names its interface (`fe80::1%eth0`, or `oif`), and a zone on any other nexthop is rejected. One the data plane cannot forward to (link-local without an interface, multicast, loopback) is accepted with a warning in the log, as for End.X ([Forwarding to an adjacency](forwarding_model.md#forwarding-to-an-adjacency))
 
-uA consumes a 16-bit function CSID, so if a uSID locator contains its prefix, the CSID is reserved in that locator's allocator. Without the reservation, the same CSID could also be allocated to a service SID, and the /128 would win over the /64 in the LPM and replace uA's terminal behavior. Such a collision raises no error at registration and shows up only as misforwarding in the data plane, which makes it hard to track down. The reservation is released when the SID is deleted and when a create is rolled back. An entry of another action whose address a locator builds as a SID of its own reserves that locator's function by the same rule. A uA or /64-shaped REPLACE create whose address's function another SID already holds is refused; delete that SID first. A uA registered outside every uSID locator has nothing to collide with, so it is not reserved.
+For example, a service SID allocated at the address of an F3216 uA would win the longest prefix match with its `/128` over the uA’s `/64`. Terminal packets would miss the uA. An entry at an address the locator builds therefore occupies that function regardless of action. Creating a new uA or REPLACE prefix while another SID uses that address is refused. An existing operator prefix can still be updated before and after restart, even when another length shares the address.
 
 ### CLI
 

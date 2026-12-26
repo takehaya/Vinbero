@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -2197,7 +2198,8 @@ func TestAddLocatorAndClaimReplaceServicePrefix(t *testing.T) {
 	if err := s.AddLocatorAndClaim(&locator.Locator{Name: "r", Prefix: netip.MustParsePrefix("fd00:1:1::/48"), BlockLen: 32, NodeLen: 16, FunctionLen: 16, Behavior: locator.BehaviorReplaceCSID, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe}); err != nil {
 		t.Fatal(err)
 	}
-	if len(claimed) != 1 || claimed[0].String() != "fd00:1:1:10::" {
+	slices.SortFunc(claimed, netip.Addr.Compare)
+	if len(claimed) != 2 || claimed[0].String() != "fd00:1:1:10::" || claimed[1].String() != "fd00:1:1:11::" {
 		t.Fatalf("claimed %v", claimed)
 	}
 }
