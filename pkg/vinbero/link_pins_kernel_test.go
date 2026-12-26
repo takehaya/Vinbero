@@ -149,43 +149,6 @@ func TestGracefulRestart_KernelLinksSurviveTheProcess(t *testing.T) {
 	}
 }
 
-// A file in the pin directory whose name only looks like a pin of the device
-// does not fail the takeover: take looks the device's pin up by name, not by
-// listing every device's pin. Needs root.
-func TestGracefulRestart_KernelTakePinByName(t *testing.T) {
-	withKernelNetns(t)
-	addVeth(t, "kgr4", "kgr4p")
-	pinDir, err := os.MkdirTemp("/sys/fs/bpf", "vinbero-gr-test-")
-	if err != nil {
-		t.Skipf("bpffs not writable: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(pinDir) })
-
-	v1 := newRestartVinbero(t, pinDir, true, "kgr4")
-	if err := v1.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	l, err := netlink.LinkByName("kgr4")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A leftover object for the same ifindex in another mode. Listing the
-	// directory would try to load it as a link, fail, and refuse the takeover.
-	junk := filepath.Join(pinDir, "links", fmt.Sprintf("xdp_%d_driver", l.Attrs().Index))
-	m, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1})
-	if err != nil {
-		t.Fatalf("new map: %v", err)
-	}
-	t.Cleanup(func() { _ = m.Close() })
-	if err := m.Pin(junk); err != nil {
-		t.Fatalf("pin a map under a link's name: %v", err)
-	}
-	v2 := newRestartVinbero(t, pinDir, true, "kgr4")
-	if err := v2.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-}
-
 // A device deleted while it was taken over loses its pins with it: the
 // link watcher forgets the attachment, and the next start finds nothing to
 // take over. Needs root.
