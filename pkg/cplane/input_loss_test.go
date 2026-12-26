@@ -787,6 +787,29 @@ func TestTrackerDropsDuringAReplay(t *testing.T) {
 			t.Fatalf("an up-to-date group goes: %+v", due)
 		}
 	})
+	t.Run("equal drops do not bring a later loss forward", func(t *testing.T) {
+		tr := newSourceTracker(policy, zap.NewNop())
+		hand(tr, a, 1, "vpn")
+		name(tr)
+		for i := range uint64(2 * maxLossMarks) {
+			drop(tr, a, 2+i)
+		}
+		path := tr.paths[h]
+		for i := range path.losses { // all that was half of T_stale ago
+			path.losses[i].at = path.losses[i].at.Add(-tr.stale / 2)
+		}
+		hand(tr, b, 100, "vpn")
+		_, gen := tr.declarable(&v1.PluginGroupReplace{Key: "g", Context: "vpn", Sources: []uint64{h}, Headends: []*v1.PluginHeadendEntry{{}}})
+		drop(tr, a, 101) // differs from b, before the declaration checked above is applied
+		tr.name("g", &outputGroup{context: "vpn", sources: []uint64{h}, gen: gen}, true)
+		now := time.Now()
+		if due, _ := tr.takeDue(now.Add(tr.stale*3/4), false); len(due) != 0 {
+			t.Fatalf("the group goes before T_stale: %+v", due)
+		}
+		if due, _ := tr.takeDue(now.Add(tr.stale), false); len(due) != 1 {
+			t.Fatalf("the group stays past T_stale: %+v", due)
+		}
+	})
 	t.Run("a replay that does not hand the path loses it", func(t *testing.T) {
 		tr := newSourceTracker(policy, zap.NewNop())
 		hand(tr, a, 1, "vpn")

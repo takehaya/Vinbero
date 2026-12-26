@@ -733,7 +733,11 @@ func (t *sourceTracker) lostLocked(h uint64, path *sourcePath, ed *droppedEvent,
 		// out of date. One not indexed yet is judged by the mark
 		// (lostSinceLocked).
 		gen := from.gen
-		path.losses = recordLossMark(path.losses, gen, ed.at, t.stale, wasLost)
+		if !slices.ContainsFunc(path.losses, func(m lossMark) bool { return m.gen >= gen && !m.at.After(ed.at) }) {
+			// Once per value: a mark that covers these groups is as good,
+			// and the marks are few (maxLossMarks).
+			path.losses = recordLossMark(path.losses, gen, ed.at, t.stale, wasLost)
+		}
 		return t.condemnLostLocked(func(yield func(string) bool) {
 			for key := range t.named[h] {
 				if t.stamps[key] < gen && !yield(key) {
