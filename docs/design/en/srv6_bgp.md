@@ -253,8 +253,8 @@ Events queued during a listing wait until it finishes.
 | Change | What Vinbero checks |
 |---|---|
 | A route is deleted or replaced by an ineligible route | After processing queued events, Vinbero lists the affected address family in that table. Only the affected prefixes are at risk of withdrawal. Another eligible route for the same prefix keeps it advertised. |
-| A device goes down, disappears or loses carrier | Vinbero checks tables with tracked routes through that link. The kernel can remove routes without sending a route event. |
-| An IPv4 address or a nexthop object is deleted, or a link, address or nexthop subscription restarts | Vinbero checks all watched tables with tracked routes. |
+| A device goes down, disappears or loses carrier | Vinbero rereads the tables where it advertises a prefix through that link. The kernel can remove routes without sending a route event. |
+| An IPv4 address or a nexthop object is deleted, or a link, address or nexthop subscription restarts | Vinbero rereads every watched table where it advertises a prefix. |
 | An event is missed | Every minute a timer requests a check of all watched tables for missing routes and missing advertisements. |
 
 Link, address and nexthop events that trigger these checks also request a follow-up after 1 to 2 seconds.
@@ -263,7 +263,7 @@ An IPv4 deletion event can arrive before the route disappears, so Vinbero also s
 Checks requested by events and timers can merge.
 They share a wait of four times the previous check's duration, capped at 10 seconds.
 Pending checks run early before resubscription, a listing retry or synchronization of a new binding.
-The wait excludes the time to read the tables, so the timers give no deadline for withdrawal.
+The wait starts only after the previous check has finished reading its tables. On large tables, a withdrawal can therefore take longer than the figures above.
 
 A missing prefix triggers a second listing across both address families.
 Vinbero withdraws the prefix only if both listings miss it.
@@ -638,7 +638,7 @@ The first path determines the session (T1ST, T2ST) or discovery route (ISD, DSD)
 
 A withdrawal or a rejected update removes only the previous path from that source.
 Examples include a T1ST with TEID 0, an unusable gNB endpoint, an unusable discovery SID or a session rejected by the RT filter below.
-An unusable SID on the session itself counts as an absent SID.
+If the session route's own Prefix-SID is unusable (for example `::`), Vinbero ignores it. It then resolves the SID only from ISD (T1ST) or DSD (T2ST) routes and installs nothing while none matches.
 If another path remains, Vinbero uses the best remaining path.
 With two route reflectors, a withdrawal from one can therefore leave forwarding in place.
 Vinbero removes the route when its last path disappears.
@@ -762,7 +762,7 @@ At the restart sweep, a replayed session with the same owner, key and VRF can ta
 It can do so even while waiting for a write to succeed or a source locator to become available.
 The retained entry keeps forwarding until rewritten or removed.
 The sweep removes unclaimed entries.
-If removal fails, the next session waits for a successful retry.
+If removal fails, a T1ST of another RD waits for the retry. A T2ST of another RD tries to write the entry and logs a failed write until the removal succeeds.
 
 For GTP4 downlink, the outer IPv6 source also carries the outer IPv4 source of the GTP-U (RFC 9433 §6.6). To enable the embedding:
 
