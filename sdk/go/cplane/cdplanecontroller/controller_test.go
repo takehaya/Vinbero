@@ -137,3 +137,20 @@ func TestInputPolicyRefusedByName(t *testing.T) {
 		t.Fatalf("input envelope: calls=%d, error=%v; want a refusal that names input policies", host.calls, err)
 	}
 }
+
+func TestHeadendSurvivesUnusedMetadata(t *testing.T) {
+	data := strings.Replace(senderConfig, `"slot":32`, `"slot":32,"large_communities":["65000:1:1","65000:1:1"]`, 1)
+	g := cplane.Grants{Capabilities: []string{"headend", "local_sid"}, Behaviors: []uint32{0x8001}}
+	var warnings []string
+	log := func(level cplane.LogLevel, msg string) {
+		if level == cplane.LogWarn {
+			warnings = append(warnings, msg)
+		}
+	}
+	if _, err := New([]byte(data), g, &cplane.Client{Host: &countingHost{}}, log); err != nil {
+		t.Fatal(err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "large_communities") {
+		t.Fatalf("warnings %v", warnings)
+	}
+}

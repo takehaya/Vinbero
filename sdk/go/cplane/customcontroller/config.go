@@ -63,9 +63,9 @@ type Config struct {
 	// Otherwise an empty HeadendPrefixes accepts every IPv4 prefix.
 	ReceiveNone bool
 	AuxRaw      []byte
-	// ignored names the keys Resolve read but that the configuration does
-	// not use, for the controller to warn about.
-	ignored []string
+	// A disabled advertisement still needs an empty declaration to
+	// withdraw the previous instance's routes.
+	advertiseWarning string
 	// HeadendGroups declares the headends under an input policy one group
 	// per prefix (Client.ApplyGroups) rather than as one composition, so a
 	// route change costs the prefixes it touches.
@@ -81,7 +81,7 @@ type SubSubTLVSpec struct {
 
 func (c Config) allocates() bool { return c.Locator != "" && c.Slot != 0 }
 func (c Config) advertises() bool {
-	return c.allocates() && c.Prefix != "" && c.VRF != "" && c.NextHop != ""
+	return c.advertiseWarning == "" && c.allocates() && c.Prefix != "" && c.VRF != "" && c.NextHop != ""
 }
 
 // Routing is the JSON "routing" object. Every key is optional: an absent key
@@ -241,7 +241,21 @@ func (r Routing) resolveAdvertiseFields(g cplane.Grants, c *Config) error {
 		return fmt.Errorf("routing.next_hop: expected a usable IPv6 address (got %q)", *r.NextHop)
 	}
 	c.NextHop = nextHop.String()
-	return r.resolveAdvertiseMetadata(g, c)
+	if len(g.Capabilities) > 0 && (!slices.Contains(g.Capabilities, cplane.CapabilityAdvertise) ||
+		!slices.Contains(g.Capabilities, cplane.CapabilityLocalSID)) {
+		c.advertiseWarning = "advertisements disabled: registration needs both local_sid and advertise"
+		if keys := r.advertiseOnlyKeys(); len(keys) > 0 {
+			c.advertiseWarning += "; ignoring " + strings.Join(keys, " and ")
+		}
+		return nil
+	}
+	if err := r.resolveAdvertiseMetadata(g, c); err != nil {
+		if c.ReceiveNone || (len(g.Capabilities) > 0 && !slices.Contains(g.Capabilities, cplane.CapabilityHeadend)) {
+			return err
+		}
+		c.advertiseWarning = "advertisements disabled: " + err.Error()
+	}
+	return nil
 }
 
 func (r Routing) resolveAdvertiseMetadata(g cplane.Grants, c *Config) error {
@@ -313,8 +327,9 @@ func (r Routing) resolveReceiveMetadataFilters(c *Config) error {
 //     received routes' packets enter.
 //   - prefix_sid_sub_sub_tlvs and large_communities go with the
 //     advertisement and are held to the host's limits on it
-//     (cplane.CheckAdvertisedMetadata); a configuration that advertises
-//     nothing ignores them, and the controller warns that it does.
+//     (cplane.CheckAdvertisedMetadata). Without both local_sid and
+//     advertise grants the controller warns about unused metadata.
+//     Invalid metadata disables only advertisements when a headend can run.
 //
 // A value the configuration gives must lie within the grant on its axis
 // whenever the registration grants anything there. The check is advisory:
@@ -344,7 +359,9 @@ func (r Routing) Resolve(g cplane.Grants) (Config, error) {
 	c.HeadendGroups = r.HeadendGroups != nil && *r.HeadendGroups
 	advertises := r.Prefix != nil || r.VRF != nil || r.NextHop != nil
 	if !advertises {
-		c.ignored = r.advertiseOnlyKeys()
+		if keys := r.advertiseOnlyKeys(); len(keys) > 0 {
+			c.advertiseWarning = "ignoring " + strings.Join(keys, " and ") + " because no advertisement is configured"
+		}
 	}
 	if !advertises && r.Locator == nil && r.Slot == nil && r.DecapVRF == nil && r.ArgumentLen == nil {
 		return c, nil
