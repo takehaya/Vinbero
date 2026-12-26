@@ -508,7 +508,11 @@ struct {
 
 // Per-CPU scratch buffer for mid-packet editing (e.g., End.M.GTP6.D header save/restore).
 // Used to work around BPF stack limit (512 bytes) by storing temporary data in map memory.
-// Max size covers ETH(14) + IPv6(40) + SRH(8 + MAX_SEGMENTS*16 = 168) = 222 bytes.
+// End.M.GTP6.D saves Ethernet with room for two VLAN tags (22 bytes) and at
+// most 200 bytes of IPv6 header and SRH in 8-byte chunks: an SRH of up to 160
+// bytes, 9 segments and 8 bytes of TLVs. A packet with a longer SRH, a full
+// MAX_SEGMENTS list among them, goes to the kernel unchanged
+// (GTP6D_MAX_CHUNKS in srv6_gtp_endpoint.h).
 #define SCRATCH_BUF_SIZE 224
 
 struct scratch_buf {
