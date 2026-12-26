@@ -84,44 +84,56 @@ func firstAddr(addrs []netip.Addr) []netip.Addr {
 // Only a single NEXT container changes the outer destination. An on-link
 // route needs a neighbour for that exact address. Mirror fold_service_sid
 // for that case, keeping the bare SID too for a policy withdrawal.
-func (m *MapOperations) foldedHeadendDst(e *HeadendEntry) (netip.Addr, error) {
+func canFoldDst(e *HeadendEntry) bool {
+	return e != nil && e.NumSegments == 1 && e.PolicyId != 0 && e.FoldSlots != 0 &&
+		(e.FoldCsidLen == 2 || e.FoldCsidLen == 4)
+}
+
+type nextContainer struct {
+	dst              [IPv6AddrLen]byte
+	off, kind, block uint8
+}
+
+func singleNext(pol *BpfSrPolicyValue) nextContainer {
+	if pol.Len != 1 || pol.FoldKindCsid&FoldReplace != 0 ||
+		[8]byte(pol.Segs[MaxSegments-1][4:12]) == [8]byte{} {
+		return nextContainer{}
+	}
+	return nextContainer{pol.Segs[0], pol.FoldOff, pol.FoldKindCsid, pol.FoldBlockLen}
+}
+
+func (c nextContainer) foldedDst(e *HeadendEntry) netip.Addr {
 	var none netip.Addr
-	if e == nil || e.NumSegments != 1 || e.PolicyId == 0 || e.FoldSlots == 0 ||
-		(e.FoldCsidLen != 2 && e.FoldCsidLen != 4) {
-		return none, nil
-	}
-	var pol BpfSrPolicyValue
-	if err := m.objs.SrPolicyMap.Lookup(e.PolicyId, &pol); err != nil {
-		if errors.Is(err, ebpf.ErrKeyNotExist) {
-			return none, nil
-		}
-		return none, err
-	}
-	width, block, off := int(e.FoldCsidLen), int(pol.FoldBlockLen), int(pol.FoldOff)
+	width, block, off := int(e.FoldCsidLen), int(c.block), int(c.off)
 	size := int(e.FoldSlots&15) * width
-	if pol.Len != 1 || pol.FoldKindCsid != e.FoldCsidLen || block == 0 || block != int(e.FoldSlots>>4) ||
+	if c.kind != e.FoldCsidLen || block == 0 || block != int(e.FoldSlots>>4) ||
 		size == 0 || off < block+width || (off-block)%width != 0 || off+size > IPv6AddrLen {
-		return none, nil
+		return none
 	}
-	dst, sid := pol.Segs[0], e.Segments[0]
+	dst, sid := c.dst, e.Segments[0]
 	var zero [IPv6AddrLen]byte
 	if !bytes.Equal(dst[:block], sid[:block]) || !bytes.Equal(dst[off:], zero[off:]) ||
 		bytes.Equal(dst[off-width:off], zero[:width]) {
-		return none, nil
+		return none
 	}
 	copy(dst[off:], sid[block:block+size])
 	a, _ := segmentDst(dst)
-	return a, nil
+	return a
 }
 
 // The periodic resweep picks up a change to a policy that already has
 // members. A policy write itself never enumerates those members.
 func (m *MapOperations) headendDsts(e *HeadendEntry) []netip.Addr {
 	out := headendDst(e)
-	if m != nil && m.encapHook.Load() != nil {
-		if a, _ := m.foldedHeadendDst(e); a.IsValid() {
-			out = append(out, a)
-		}
+	if m == nil || m.encapHook.Load() == nil || !canFoldDst(e) {
+		return out
+	}
+	var pol BpfSrPolicyValue
+	if m.objs.SrPolicyMap.Lookup(e.PolicyId, &pol) != nil {
+		return out
+	}
+	if a := singleNext(&pol).foldedDst(e); a.IsValid() {
+		out = append(out, a)
 	}
 	return out
 }
@@ -161,6 +173,30 @@ func sidPolicyDst(entry *SidFunctionEntry, aux *SidAuxEntry) []netip.Addr {
 
 // ===== Full walk =====
 
+// Reuse the policy walk for every route and ECMP member in this sweep.
+// Cache just the single NEXT containers that could change the destination.
+func (m *MapOperations) policyDestinations(set map[netip.Addr]struct{}) (map[uint32]nextContainer, error) {
+	if m.objs.SrPolicyMap == nil {
+		return nil, nil
+	}
+	folds := make(map[uint32]nextContainer)
+	var id uint32
+	var pol BpfSrPolicyValue
+	it := m.objs.SrPolicyMap.Iterate()
+	for it.Next(&id, &pol) {
+		if pol.Len == 0 {
+			continue
+		}
+		if a, ok := segmentDst(pol.Segs[0]); ok {
+			set[a] = struct{}{}
+		}
+		if c := singleNext(&pol); c.off != 0 {
+			folds[id] = c
+		}
+	}
+	return folds, it.Err()
+}
+
 // EncapDestinations returns every outer IPv6 destination an encapsulation
 // can be sent to: the first segment of each headend entry (IPv4 and IPv6
 // headends, the MUP sessions, the ECMP paths, the L2 headend circuits and the
@@ -177,35 +213,27 @@ func (m *MapOperations) EncapDestinations() ([]netip.Addr, error) {
 		}
 	}
 	var errs []error
-	var foldErr error
+	folds, err := m.policyDestinations(set)
+	if err != nil {
+		errs = append(errs, err)
+	}
 	for _, mp := range []*ebpf.Map{
 		m.objs.HeadendV4Map, m.objs.HeadendV6Map, m.objs.MupUplinkV4Map, m.objs.MupUplinkV6Map,
 		m.objs.EcmpPathMap, m.objs.HeadendL2Map, m.objs.BdPeerMap,
 	} {
 		var e HeadendEntry
+		l3 := mp == m.objs.HeadendV4Map || mp == m.objs.HeadendV6Map || mp == m.objs.EcmpPathMap
 		if err := iterateValues(mp, &e, func() {
 			add(headendDst(&e))
-			if a, err := m.foldedHeadendDst(&e); err != nil {
-				foldErr = err
-			} else if a.IsValid() {
+			if !l3 || !canFoldDst(&e) {
+				return
+			}
+			if a := folds[e.PolicyId].foldedDst(&e); a.IsValid() {
 				set[a] = struct{}{}
 			}
 		}); err != nil {
 			errs = append(errs, err)
 		}
-	}
-	if foldErr != nil {
-		errs = append(errs, fmt.Errorf("read policy for folded destination: %w", foldErr))
-	}
-	var pol BpfSrPolicyValue
-	if err := iterateValues(m.objs.SrPolicyMap, &pol, func() {
-		if pol.Len > 0 {
-			if a, ok := segmentDst(pol.Segs[0]); ok {
-				set[a] = struct{}{}
-			}
-		}
-	}); err != nil {
-		errs = append(errs, err)
 	}
 	var svc ServiceIngressEntry
 	if err := iterateValues(m.objs.ServiceIngressMap, &svc, func() { add(serviceIngressDst(&svc)) }); err != nil {

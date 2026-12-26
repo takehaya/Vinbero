@@ -29,7 +29,8 @@ A service folded into the only NEXT container changes the outer destination.
 For an on-link underlay route, the [neighbour keeper](vrf.md) needs the neighbour for that exact address.
 A headend write supplies the combined address if the policy is present.
 If the policy arrives or changes later, the keeper discovers the new address at its next full resync (every 30 seconds).
-Until then, traffic that needs a new on-link neighbour may be dropped.
+Until the neighbour is known, the L3 headend returns `XDP_PASS`.
+The kernel resolves the neighbour and forwards the packet without waiting for the resync.
 
 ## Selection logic
 

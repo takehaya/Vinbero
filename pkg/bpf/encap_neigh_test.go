@@ -1397,6 +1397,10 @@ func TestEncapFoldedDestination(t *testing.T) {
 	if !slices.Contains(notified, want) {
 		t.Errorf("write missed %s: %v", want, notified)
 	}
+	second := foldRoute("fd00:1:7:8::", 2, 0x42)
+	if err := h.mapOps.PutEcmpGroup(17, []EcmpPath{{Entry: &second, Weight: 1}}, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
 	if err := h.mapOps.UpsertSRPolicyWithFold(1, []netip.Addr{netip.MustParseAddr("fd00:1:5:6::")}, f); err != nil {
 		t.Fatal(err)
 	}
@@ -1404,7 +1408,8 @@ func TestEncapFoldedDestination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if slices.Contains(got, want) || !slices.Contains(got, netip.MustParseAddr("fd00:1:5:6:3:4::")) {
+	if slices.Contains(got, want) || !slices.Contains(got, netip.MustParseAddr("fd00:1:5:6:3:4::")) ||
+		!slices.Contains(got, netip.MustParseAddr("fd00:1:5:6:7:8::")) {
 		t.Fatalf("resweep after replacement: %v", got)
 	}
 }

@@ -29,7 +29,8 @@ NEXT の container が 1 つだけなら、service SID を畳み込むと外側�
 underlay の経路が on-link の場合、[neighbour の管理処理](vrf.md) はその宛先自体を隣接解決する必要があります。
 headend を書くときに policy があれば、畳み込んだ宛先も通知します。
 後から policy が届いたり変わったりすると、30 秒ごとの全件の再同期で新しい宛先を拾います。
-それまでは、新しい on-link の neighbour が必要なパケットが落ちることがあります。
+neighbour が分かるまでは、L3 headend が `XDP_PASS` でパケットを kernel に渡します。
+kernel は再同期を待たずに隣接解決して転送します。
 
 ## 選択ロジック
 
