@@ -208,7 +208,8 @@ For an EVPN peer, RT2 writes the key using the locator base derived from the adv
 Without a SID Structure, the receiver assumes a /48 locator.
 RT3 supplies a flood slot without writing a reverse key.
 End.DT2M does not learn from a PE that shares an Ethernet Segment of the BD with this PE, because the frame may come from a host on that segment, which is local here.
-A single-homed host behind such an operator peer, with no RT2 for it, is therefore never learned, and unicast to it stays flooded.
+End.DT2M learns no MAC from such a PE.
+A single-homed host behind an operator peer that sends no RT2 is learned only from a unicast frame that arrives through End.DT2, and frames to it are flooded until then.
 
 For End.DT2 learning, match the sending PE's `source_locator` base to its `default_locator` base.
 If they differ, vinberod can warn and still advertise the route.
