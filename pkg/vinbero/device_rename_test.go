@@ -383,6 +383,30 @@ func TestAttachOnAReusedIfindex(t *testing.T) {
 	}
 }
 
+// The same with the name unchanged: a new interface took both the name and
+// the ifindex of a deleted one, so the recorded attachment's XDP link is off
+// that ifindex. The device is attached anew rather than reported attached
+// without a program.
+func TestAttachSameNameOnAReusedIfindex(t *testing.T) {
+	ops := newFakeLinkOps("veth9")
+	v := newTestVinbero(t, ops, filepath.Join(t.TempDir(), "state.json"))
+	if _, err := v.AttachDevice("veth9", ""); err != nil {
+		t.Fatal(err)
+	}
+	// The interface was deleted and another took its name and ifindex.
+	ops.reused = map[int]bool{10: true}
+	d, err := v.AttachDevice("veth9", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Name != "veth9" || ops.attaches != 2 || len(v.attached) != 1 || v.attached["veth9"] == nil {
+		t.Errorf("attach = %+v after %d attaches, attachments %v; want veth9 attached anew", d, ops.attaches, v.attached)
+	}
+	if got := stateDevices(v); len(got) != 1 || got[0].Name != "veth9" {
+		t.Errorf("state devices = %v, want veth9", got)
+	}
+}
+
 // A detach under the new name of a renamed interface, before the device
 // watch followed the rename, whose state write fails is retried under that
 // name: the retry writes the state, so no record of the old name is left

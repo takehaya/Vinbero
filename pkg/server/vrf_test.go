@@ -15,6 +15,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/vrf"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
@@ -3129,5 +3130,22 @@ func TestVrfPortCheckWarnsAboutARenamedDevice(t *testing.T) {
 	}
 	if n := logs.FilterMessageSnippet("VRF device not found by name").Len(); n != 1 {
 		t.Errorf("warnings = %v, want one that blue's device is not found by name", logs.All())
+	}
+}
+
+// A bridge an IRB record still names cannot be deleted: that refusal is a
+// precondition, not an internal failure, and the error names the detach that
+// frees the bridge.
+func TestVrfServer_BridgeDetachIRBInUseIsFailedPrecondition(t *testing.T) {
+	s, bridges, _, _, _ := newTestVrfServerBridge(nil)
+	if _, err := s.VrfBridgeAttach(context.Background(), connect.NewRequest(&v1.VrfBridgeAttachRequest{
+		VrfName: "evi-100", Bridge: &v1.Bridge{Name: "br100", BdId: 100},
+	})); err != nil {
+		t.Fatalf("VrfBridgeAttach: %v", err)
+	}
+	bridges.deleteErr = fmt.Errorf("br100 is the bridge of the IRB on bridge br100 (VRF evi-100): %w; detach the IRB first (vinbero vrf irb-detach --vrf evi-100)", netresource.ErrIRBInUse)
+	_, err := s.VrfBridgeDetach(context.Background(), connect.NewRequest(&v1.VrfBridgeDetachRequest{VrfName: "evi-100"}))
+	if connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "irb-detach") {
+		t.Fatalf("detach with an IRB using the bridge: %v, want FailedPrecondition naming the IRB detach", err)
 	}
 }
