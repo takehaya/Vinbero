@@ -292,7 +292,7 @@ Sets where control-plane plugins ([cplane-plugin.md](cplane-plugin.md)) are stor
 | `enabled` | `true` | Save registrations to `path` and restore them after a daemon restart. Registration and execution work even with `false` |
 | `native_enabled` | `true` | Allow registering native controllers built into the daemon |
 | `path` | `/var/lib/vinbero/cplane-plugins` | Where registrations are stored. A directory that does not exist and cannot be created does not stop the start: the daemon runs without the store and refuses the plugin RPCs ([persistence.md](persistence.md)) |
-| `quotas.max_headend_entries` | `4096` | Forwarding keys one plugin can hold: v4 and v6 headends, MUP uplinks, EVPN peers and EVPN MACs together. Equivalent service declarations share one key; shared MUP gates and reverse entries are not counted. A negative value means unlimited. One declaration can have up to 131072 entries. Whatever the quota, a declaration whose count in one family exceeds the capacity of its headend map (`headendv4.capacity` / `headendv6.capacity`, default 1024) is refused before anything is written |
+| `quotas.max_headend_entries` | `4096` | Forwarding keys one plugin can hold: v4 and v6 headends, MUP uplinks, EVPN peers and EVPN MACs together. Equivalent service declarations share one key; shared MUP gates and reverse entries are not counted. A negative value means unlimited. One declaration can have up to 131072 entries. Whatever the quota, a declaration whose count in one family exceeds the capacity of its headend map (`headendv4.capacity` / `headendv6.capacity`, default 1024) is refused; see below |
 | `quotas.max_advertised_routes` | `4096` | Number of routes one plugin can advertise. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `quotas.max_local_sids` | `256` | Number of local SIDs one plugin can allocate. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | Maximum size of a WASM module to load |
@@ -306,6 +306,8 @@ settings:
     limits:
       max_memory_pages: 2048   # 128 MiB
 ```
+
+The headend capacity is checked when the declaration is applied, and the headend write is refused before any of its entries are written. A composition declaration applies as a whole: before it checks the headend write it prunes the service entries it no longer names, and, if it advertises, withdraws the routes it advertised earlier; those do not come back when the write is refused. Keep a declaration within the map capacity rather than relying on the refusal to leave the old state in place.
 
 If you lower `max_local_sids` and restart, a plugin may still hold more local SIDs than the new quota. Even for such a plugin, only declarations that increase the number it holds are rejected. Declarations that do not exceed what it holds are accepted: the same set, a smaller set, and also a set with names swapped. The plugin can shrink toward the quota, and removals when its scope narrows are not blocked. The number held appears in the `SIDS` column of `vinbero plugin cplane stats` as `held/quota`.
 
@@ -364,7 +366,8 @@ The default of 64 MiB corresponds to the memory this controller needs for 8,192 
 
 - `max_paths` (input policy, default 4096) to at least the number of sessions plus the ISD and other routes.
 - `quotas.max_headend_entries` (default 4096) to at least the total of downlink and uplink entries, not counting shared MUP gates.
-- `max_memory_pages` (default 1024) to at least the value in the table above for that number of sessions.
+- `max_memory_pages` (default 1024, 64 MiB) to at least the table's MiB times 16 for that number of sessions (1 MiB is 16 pages), plus headroom.
+- `headendv4.capacity` / `headendv6.capacity` (default 1024) to hold that family's downlinks plus the `/32` gate each uplink claims; 8,192 v4 downlinks do not fit the default.
 - `call_timeout_ms` (default 2000): each call that changes the routes after a replay evaluates every session again, and the call that ends a replay evaluates all of them for the first time, which takes longest. On two cores of a busy server it took most of the default at 8,192 sessions and exceeded it at 16,384. Raise it together with the memory from about 8,192 sessions, or on a slower or busier host.
 
 A call that runs past the timeout stops the instance and removes its output, and the replay after the restart takes as long, so the plugin stays stopped after repeated restarts.
@@ -379,7 +382,7 @@ How `PluginRegister` treats a plugin that the validator finds writing a map the 
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `ro_enforce` | string | `warn` | What `PluginRegister` does with a write the validator finds. `warn` logs it and lets the registration go on, but the kernel still rejects a write to the 24 shared read-only maps that carry `BPF_F_RDONLY_PROG`, so only `headend_l2_ext_map`, and writes through the helpers listed in [plugin-sdk.md](plugin-sdk.md#ro-maps-enforced-by-the-kernel), still load. A write to an integrity map (`sid_function_map`, `sid_aux_map`, `tailcall_ctx_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_peer_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `sr_policy_map` and the four dispatch PROG_ARRAYs) is refused whatever this key says. `enforce` refuses every such registration. Any other value logs a warning and acts as `warn` |
+| `ro_enforce` | string | `warn` | What `PluginRegister` does with a write the validator finds. `warn` logs it and lets the registration go on, but the kernel still rejects a write to the 24 shared read-only maps that carry `BPF_F_RDONLY_PROG`, so only `headend_l2_ext_map`, and writes through the helpers listed in [plugin-sdk.md](plugin-sdk.md#ro-maps-enforced-by-the-kernel), still load. A write to an integrity map (`sid_function_map`, `sid_aux_map`, `tailcall_ctx_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_peer_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `sr_policy_map` and the four dispatch PROG_ARRAYs) is refused whatever this key says. `enforce` refuses every such registration. An empty value acts as `warn` without a warning; any other value logs a warning and acts as `warn` |
 
 `vinbero plugin validate` always reports as with `enforce`, whatever this key says ([plugin-sdk.md](plugin-sdk.md#ro-maps-enforced-by-the-kernel)).
 
@@ -394,7 +397,7 @@ The speaker's own identity and the switches for what it originates.
 | `local_asn` | uint32 | — | The AS this node announces |
 | `router_id` | string | — | BGP Identifier, an IPv4 address. Required when BGP is enabled: the speaker refuses to start without a valid one |
 | `listen_port` | int32 | `-1` | TCP port for inbound sessions. `-1` opens no listener, so the daemon coexists with a host BGP daemon and only dials out; `0` is 179. The listener opens after the configured peers are added |
-| `source_locator` | string | — | Name of the locator whose base is the outer source of the SRv6 encap for BGP-installed headends, and the prober's fallback source. A route received before the locator exists is written once it is registered |
+| `source_locator` | string | — | Name of the locator whose base is the outer source of the SRv6 encap for BGP-installed headends, and the prober's fallback source. A route received before the locator exists is written once it is registered. For EVPN, keep its base equal to the `default_locator` of each binding: a receiver keys the reverse map on the locator of the received SID, so a different base is not found and remote MAC learning fails |
 | `auto_advertise` | bool | `false` | Advertise the VRF-local prefixes that a binding's `redistribute` selects, without a `BgpRouteService` call |
 | `evpn_auto_advertise` | bool | `false` | Advertise locally learned bridge MACs (RT2), the RT3 of a bridge domain, and the RT4 of each locally attached Ethernet Segment that has an `rd`, without an RPC |
 | `next_hop` | string | — | IPv6 next hop on the routes the exporters originate, except the EVPN RT4, which names the Ethernet Segment's `local_pe_src_addr` so that every PE orders the DF candidates the same way. It is this PE's own address, on a local interface. Required when `auto_advertise` is on: the exporter refuses to start without a routable IPv6 address. Without one a bridge domain cannot be enabled for EVPN auto-advertise either, though at boot that failure is logged and the rest of the node starts. IPv4, `::`, loopback, link-local and multicast are refused, and it must not be a locator base |
@@ -402,7 +405,7 @@ The speaker's own identity and the switches for what it originates.
 | `underlay_max_prefixes` | uint32 | `0` | Cap on the underlay prefixes advertised. 0 means unlimited |
 | `sr_policy_max_policies` | uint32 | `0` | Cap on the local SR Policies `SrPolicyService` holds. 0 means unlimited; a create past it fails with a message naming this key |
 | `mup_max_routes` | uint32 | `0` | Cap on the local MUP routes `MupService` originates. 0 means unlimited; a create past it fails with a message naming this key |
-| `mup_default_allow` | bool | `false` | Install every received MUP route even when a binding declares a `mup_ipv*` family. The escape hatch while bindings migrate from the legacy form, which declares no MUP family: without it, one binding that opts into `mup_ipv*` narrows the others too |
+| `mup_default_allow` | bool | `false` | Install a T1ST or T2ST whose route targets match no binding while a binding declares its family; without it such a route is dropped. A family no binding declares is installed in the global VRF either way. The filter is per declared family (`mup_ipv4` does not restrict `mup_ipv6`) and covers T1ST and T2ST only; ISD and DSD bypass it. The escape hatch while bindings migrate from the legacy form, which declares no MUP family |
 | `opaque_families[]` | list | empty | Plugin-defined MP-BGP families, registered before the session starts (below) |
 
 ```yaml
@@ -417,7 +420,7 @@ bgp:
     next_hop: "2001:db8::1"
 ```
 
-With `auto_advertise`, a binding without `redistribute` is receive-only, and one with it advertises the prefixes of the listed protocols ([srv6_bgp.md](srv6_bgp.md#advertisement-and-withdrawal)).
+With `auto_advertise`, a binding without `redistribute` is receive-only for the VRF's own prefixes (VPN and RT5), and one with it advertises the prefixes of the listed protocols ([srv6_bgp.md](srv6_bgp.md#advertisement-and-withdrawal)). This does not stop EVPN auto-advertise: with `evpn_auto_advertise`, a binding with an EVPN export RT advertises its bridge domain's RT2 and RT3, and each locally attached Ethernet Segment with an `rd` advertises its RT4.
 
 ### `bgp.global.opaque_families[]`
 
@@ -430,10 +433,12 @@ A family whose NLRI a control-plane plugin defines. It is registered with GoBGP 
 | `fixed_len` | int | `0` | Bytes of the NLRI. 0 means length-delimited |
 | `header_before_len` | int | `0` | Bytes before the length field |
 | `length_field_len` | int | `0` | Bytes of the length field: 1 or 2 when `fixed_len` is 0, and not allowed with a `fixed_len` |
-| `key_bytes` | int | `0` | Bytes of the NLRI that are its key. At most `fixed_len`; with the length-delimited form, 0 or at least header plus length field |
+| `key_bytes` | int | `0` | Bytes of the NLRI that are its key; see below |
 | `has_rd` / `rd_offset` | bool / int | `false` / `0` | The NLRI carries an RD at this byte offset (0..248) |
 
 An NLRI is at most 256 bytes. A spec that breaks one of these rules stops the start.
+
+With a `fixed_len`, the key is the first `key_bytes` bytes of the NLRI, or the whole of it at 0. With the length-delimited form (`fixed_len: 0`), `key_bytes: 0` keys the whole NLRI. A nonzero value must be at least `header_before_len + length_field_len` and larger than `length_field_len`: the key holds the bytes before the length field and the bytes after it, never the length field itself, and is never empty. With no header and a one-byte length, `key_bytes: 1` is refused; on `[2,44,45]`, `key_bytes: 2` keys `44`. A fixed framing forbids both `header_before_len` and `length_field_len`. With `has_rd`, the eight RD bytes must not overlap the length field and must fit the key when `key_bytes` is nonzero, or `fixed_len` for a fixed NLRI.
 
 ### `bgp.peers[]`
 
@@ -442,7 +447,7 @@ One entry per neighbor. Exactly one of `neighbor` and `neighbor_interface` is se
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `neighbor` | string | — | The neighbor's IP address |
-| `neighbor_interface` | string | — | Unnumbered peering with the link-local neighbor on this interface (below) |
+| `neighbor_interface` | string | — | Unnumbered peering with the link-local neighbor on this interface (below). At most 15 printable ASCII characters, without space, `/` or `%` |
 | `peer_group` | string | — | A `bgp.peer_groups[]` entry this peer takes settings from |
 | `peer_asn` | uint32 | — | The neighbor's AS |
 | `description` | string | — | Free text shown in the peer's status |
@@ -494,7 +499,7 @@ TCP-MD5 or TCP-AO for one session. Secrets are referenced, never written here.
 | `tcp_ao_keychain` | string | — | Name of a `bgp.tcp_ao_keychains[]` entry. Required with `tcp_ao` |
 | `tcp_ao_send_id` | uint32 | `0` | The key this peer sends with (0..255) |
 
-Each mode takes only its own fields: `none` takes neither a secret nor a keychain, `md5` takes only `md5_password_ref`, and `tcp_ao` takes only the keychain and the send ID; a send ID written under another mode is ignored. A peer cannot use a different authentication mode from its peer group when both name one (`md5` and `tcp_ao` conflict), and `mode: none` or no `auth` block does not turn the group's authentication off: the peer takes the group's mode and secret. A `tcp_ao` peer whose send ID is 0 conflicts with a group whose send ID is not 0. The secret is read before the session starts; one that cannot be read stops the start, while a peer that is already pending keeps waiting and retries with that reason.
+Each mode takes only its own fields: `none` takes neither a secret nor a keychain, `md5` takes only `md5_password_ref`, and `tcp_ao` takes only the keychain and the send ID; a send ID written under another mode is ignored. A peer cannot use a different authentication mode from its peer group when both name one (`md5` and `tcp_ao` conflict), and `mode: none` or no `auth` block does not turn the group's authentication off: the peer takes the group's mode and secret. A `tcp_ao` peer whose send ID is 0 conflicts with a group whose send ID is not 0. The secret is read before the session starts; one that cannot be read stops the start, while a peer that is already pending keeps waiting and retries with that reason. A `file:` secret must be an absolute path to a regular file whose value, after one trailing newline is removed, is at most 80 bytes; it must be owned by root or the daemon's user, with no symlink in the path and no group or other permission bits. Otherwise the start fails. The same rules apply to a keychain's `master_key_ref`. A `tcp_ao` peer's send ID, including the default 0, must name a key of its keychain.
 
 ### `bgp.peers[].bfd.*`
 
@@ -507,13 +512,15 @@ BFD for one session.
 | `multiplier` | uint32 | `0` | Detection multiplier (0..255) |
 | `multihop` | bool | `false` | Multihop session |
 
+With `enabled: true`, a zero `min_tx_ms`, `min_rx_ms` or `multiplier` takes the peer group's value when the member's group enables BFD and sets one, and otherwise GoBGP's default: 1000 ms, 1000 ms and 3. The range checks apply only when BFD is enabled.
+
 ### `bgp.peer_groups[]`
 
 Settings shared by several peers. A peer that names a group takes the group's settings for the fields it leaves out.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `name` | string | — | Required, and unique |
+| `name` | string | — | Required, and unique. At most 128 bytes, without `/`, white space or control characters |
 | `peer_asn` | uint32 | — | The members' AS |
 | `description` | string | — | Free text kept on the peer group and returned by `PeerGroupList` (`vinbero bgp peer-group list --json`). It is not copied to the members, whose status shows their own `description` |
 | `local_address` | string | — | Source address of the members' sessions |
@@ -525,10 +532,12 @@ Settings shared by several peers. A peer that names a group takes the group's se
 | `add_paths_receive` | bool | `false` | Negotiate ADD-PATH receive |
 | `passive` | bool | `false` | The members do not dial out |
 | `auth.*` / `bfd.*` | block | — | As in a peer |
-| `import_policies` / `export_policies` | list of strings | empty | Policies applied to the members' sessions, in order |
+| `import_policies` / `export_policies` | list of strings | empty | Policies applied to the members' sessions, in order. A per-peer assignment replaces these for that neighbor and direction (`bgp.policy_assignments[]`) |
 | `default_import_action` / `default_export_action` | string | empty | `accept` or `reject` for a route no policy matched; empty leaves it |
 
 A member that leaves `hold_time_sec` out takes the group's, so it cannot set `keepalive_sec` alone; with its own `hold_time_sec` it may, and an omitted `keepalive_sec` is then a third of it.
+
+A value written on a member wins only when it is not the zero value: Vinbero hands the values to GoBGP, which fills a zero from the group. A member therefore cannot turn off a group's `passive` by writing `false`, set `ebgp_multihop` back to `0`, or write `hold_time_sec: 0` to shorten it; only a non-zero value of its own wins. `add_paths_receive` is inherited only when the member leaves `families` out: a member that names its own `families` must write `add_paths_receive: true` itself.
 
 ### `bgp.dynamic_neighbors[]`
 
@@ -559,7 +568,7 @@ A keychain needs at least one key.
 
 ### `bgp.defined_sets[]`
 
-Named sets that a policy matches against. At run time the same objects are written with `BgpDefinedSetPut` ([bgp_policy.proto](../../../proto/vinbero/v1/bgp_policy.proto)).
+Named sets that a policy matches against. At run time the same objects are written with `BgpDefinedSetPut` ([bgp_policy.proto](../../../proto/vinbero/v1/bgp_policy.proto)). A set declared here cannot be put or deleted through the RPC: it returns `FailedPrecondition`, so edit the file and restart.
 
 | Key | Type | Description |
 |---|---|---|
@@ -567,42 +576,44 @@ Named sets that a policy matches against. At run time the same objects are writt
 | `name` | string | Required, at most 128 bytes, and without a `/`, white space or control characters |
 | `list` | list of strings | The members, for every type but `prefix` |
 | `prefixes[].cidr` | string | A `prefix` set's entries, one family per set |
-| `prefixes[].mask_length_min` / `mask_length_max` | uint32 | Accepted mask lengths (0..255). With both left out, the prefix's own length |
+| `prefixes[].mask_length_min` / `mask_length_max` | uint32 | Accepted mask lengths. The set fails to load unless the prefix length P satisfies P ≤ min ≤ max ≤ 32 (IPv4) or 128 (IPv6); see below |
 
-A `prefix` set takes `prefixes` and no `list`, and needs at least one entry. A set whose type and name are both the same as another stops the start.
+A `prefix` set takes `prefixes` and no `list`; every set needs at least one entry, a `prefix` set in `prefixes` and the others in `list`. A set whose type and name are both the same as another stops the start.
+
+Both mask lengths left out means the prefix's own length; `mask_length_min` alone left out means the prefix length; `mask_length_max` alone left out means the family width. The check runs when the configuration loads, so a /24 with `mask_length_max: 33` fails even with BGP off.
 
 ### `bgp.policies[]`
 
-A route policy: an ordered list of statements, each with conditions and actions. At run time the same object is written with `BgpPolicyPut`.
+A route policy: an ordered list of statements, each with conditions and actions. At run time the same object is written with `BgpPolicyPut`. A policy declared here cannot be put or deleted through the RPC: it returns `FailedPrecondition`, so edit the file and restart.
 
 | Key | Type | Description |
 |---|---|---|
 | `name` | string | Required and unique, with the same character rules as a set name |
-| `statements[].name` | string | Required, and unique in the policy |
+| `statements[].name` | string | Required, and unique in the policy. At most 128 bytes, without `/`, white space or control characters |
 | `statements[].conditions.*_set` | block | `prefix_set`, `neighbor_set`, `as_path_set`, `community_set`, `ext_community_set`, `large_community_set`; each is `{name, option}` with `option` `any` (default), `all` (not for the two that match an address) or `invert` |
 | `statements[].conditions.as_path_length` | block | `{op, value}` with `op` `eq`, `ge` or `le` |
 | `statements[].conditions.families` | list | Apply only to these families |
 | `statements[].actions.disposition` | string | `accept` or `reject`; empty leaves the route to the next statement |
 | `statements[].actions.local_pref` | uint32 | LOCAL_PREF to set (1..4,294,967,295; 0 is refused) |
-| `statements[].actions.med` | block | `{op, value}` with `op` `set` (0..4,294,967,295) or `add` (a non-zero delta) |
+| `statements[].actions.med` | block | `{op, value}` with `op` `set` (0..4,294,967,295) or `add` (a non-zero delta within ±4,294,967,295) |
 | `statements[].actions.as_prepend` | block | `{asn, repeat}` with `repeat` 1..32 |
-| `statements[].actions.community` / `ext_community` / `large_community` | block | `{op, values}` with `op` `add`, `remove` or `replace` |
-| `statements[].actions.next_hop` | string | The next hop to set |
+| `statements[].actions.community` / `ext_community` / `large_community` | block | `{op, values}` with `op` `add`, `remove` or `replace`. `values` must not be empty; `remove` takes regular expressions, while `add` and `replace` take exact values |
+| `statements[].actions.next_hop` | string | `self` or an unzoned unicast IP address to set as the next hop |
 
 A policy that names a set which does not exist stops the start, as does a duplicate policy name.
 
 ### `bgp.policy_assignments[]`
 
-Which policies a session or the whole speaker applies, and in which direction. At run time the same object is written with `BgpPolicyAssignmentSet`.
+Which policies a session or the whole speaker applies, and in which direction. At run time the same object is written with `BgpPolicyAssignmentSet`. An assignment declared here cannot be set or deleted through the RPC: it returns `FailedPrecondition`, so edit the file and restart.
 
 | Key | Type | Description |
 |---|---|---|
-| `target` | string | `global`, or the neighbor's IP address |
+| `target` | string | `global`, or the neighbor's IP address. An address with a zone, such as a link-local `%interface`, is refused |
 | `direction` | string | `import` or `export` |
 | `policies` | list of strings | Policies applied in order; each must exist and appear once |
 | `default_action` | string | Required: `accept` or `reject` for a route no policy matched |
 
-Two entries for the same target and direction stop the start.
+Two entries for the same target and direction stop the start. An assignment replaces what the peer's group applies in that direction, even with `policies: []`; the group's lists are not merged in. List in the assignment every group policy the member should keep, or `default_action` alone decides its routes.
 
 ### `bgp.vrf_bindings[]`
 
@@ -612,15 +623,15 @@ Creates the bindings between VRFs and route targets before the BGP sessions star
 |---|---|---|---|
 | `vrf_name` | string | — | The VRF the binding belongs to. Required, and unique in the file |
 | `rd` | string | — | Route distinguisher for the routes auto-advertise originates. Required for auto-advertise; a receive-only binding may leave it out |
-| `default_locator` | string | — | Locator that mints the VRF's service SIDs. Required for auto-advertise unless `endpoint_behavior` names a plugin's SID, and for EVPN auto-advertise; a receive-only binding may leave it out |
+| `default_locator` | string | — | Locator that mints the VRF's service SIDs. Required for auto-advertise unless `endpoint_behavior` names a plugin's SID, and for EVPN auto-advertise; a receive-only binding may leave it out. For EVPN, its base must equal `bgp.global.source_locator` (see there) |
 | `families.<name>.route_targets[].rt` | string | — | A route target of that family. `<name>` is `vpnv4`, `vpnv6`, `evpn`, `mup_ipv4`, `mup_ipv6` or an opaque family that carries an RD |
 | `families.<name>.route_targets[].direction` | string | both | `import`, `export` or `both`; empty means `both` |
 | `import_rts` / `export_rts` | list of strings | empty | The legacy flat form. It expands to `vpnv4` and `vpnv6` only, so an EVPN binding needs `families`. Cannot be combined with `families` |
-| `redistribute` | list of strings | empty | Protocols of this VRF's own prefixes that auto-advertise originates: `connected` and `static`. Routes Vinbero installed itself are never re-advertised |
-| `max_prefixes` | uint32 | `0` | Cap on the prefixes auto-advertise originates for this VRF. 0 means unlimited |
+| `redistribute` | list of strings | empty | Protocols of this VRF's own prefixes that auto-advertise originates: `connected` and `static`. Routes Vinbero installed itself are never re-advertised. RT5 needs this list too |
+| `max_prefixes` | uint32 | `0` | Cap on the prefixes auto-advertise originates for this VRF, and separately on the RT2 advertisements of its bridge domain. 0 means unlimited in both. A MAC-only route and a MAC+IP route each take one place, and VPN and RT5 prefixes share one count |
 | `mup_gtp4_source_prefix` | string | empty | IPv6 prefix, at most /96, whose bits precede the session's IPv4 anchor in the outer source of a MUP GTP4 downlink (RFC 9433 §6.6). Requires `rd` |
 | `endpoint_behavior` | uint32 | `0` | `0`: the built-in End.DT4/End.DT6 on service SIDs from `default_locator`. Otherwise a codepoint in 0x8000–0xFFFE that a control-plane plugin claims; nothing is advertised until the plugin holds the SID |
-| `evpn_rt5.enabled` | bool | `false` | Advertise this VRF's prefixes as EVPN RT5 as well. Cannot be combined with `endpoint_behavior` |
+| `evpn_rt5.enabled` | bool | `false` | Advertise this VRF's prefixes as EVPN RT5 as well. Needs `auto_advertise`, a `redistribute` list and an EVPN export RT of this binding; without them nothing is advertised. Cannot be combined with `endpoint_behavior` |
 | `evpn_rt5.use_dt46` | bool | `false` | Advertise them with the VRF's End.DT46 SID instead of its End.DT4/End.DT6 |
 | `evpn_rt5.router_mac` | string | — | The Router's MAC carried in the RT5: a 48-bit MAC address |
 
@@ -679,7 +690,7 @@ Declares VRF objects at boot (see [vrf.md](vrf.md) for the design). Runtime chan
 | `vrfs.entries[].bridge.members` | []string | Interfaces to enslave to the bridge |
 | `vrfs.entries[].irb.l3_vrf` | string | VRF whose kernel device the gateway routes into. The entry's own VRF by default; it must exist with a `table_id`, and cannot be `global` |
 | `vrfs.entries[].irb.anycast_mac` | string | Required gateway MAC: 48 bits, unicast, non-zero |
-| `vrfs.entries[].irb.anycast_ipv4` / `anycast_ipv6` | string | Gateway address as a CIDR. At least one of the two is required. An unspecified, loopback, link-local or multicast address is refused; for IPv4, so is the network or broadcast address of a prefix shorter than /31 |
+| `vrfs.entries[].irb.anycast_ipv4` / `anycast_ipv6` | string | Gateway address as a CIDR. At least one of the two is required. The prefix length is 1..32 for IPv4 and 1..128 for IPv6 that is not IPv4-mapped, so `/0` is refused. An unspecified, loopback, link-local or multicast address is refused; for IPv4, so are the network and broadcast address of a prefix up to /30 and the limited broadcast 255.255.255.255 |
 | `vrfs.entries[].irb.mode` | string | `symmetric` (default) or `asymmetric` EVPN IRB |
 | `vrfs.entries[].irb.arp_nd_suppression` | bool | Fill the gateway's neighbour table from received RT2 MAC+IP routes, so traffic to a remote host is sent to its MAC. Always on with `asymmetric` |
 
@@ -700,7 +711,7 @@ vrfs:
 
 If you enable default_deny, be sure to map the interfaces that the underlay and the control plane use to some VRF as well, usually `global`. Unclassified ACs are dropped, so if you forget, BGP/NDP traffic to the host stops getting through.
 
-An `irb` needs a `bridge` facet on the same entry with a `bd_id` of 1..65535, and two entries with the same `bd_id` and `anycast_mac` are refused. The gateway is attached at start after every VRF device and bridge exists, so the order of the entries does not matter, and removing the entry does not detach it (`vinbero vrf irb-detach`). A bridge that cannot carry a gateway, such as a CNI L2 network's or one with IPv6 off, is logged and the rest of the node still starts. A bridge domain with an IRB gateway runs its BUM in tc mode even when it is set to xdp ([bum_mode.md](bum_mode.md#bridge-features-lost-in-xdp-mode)).
+An `irb` needs a `bridge` facet on the same entry with a `bd_id` of 1..65535, and two entries with the same `bd_id` and `anycast_mac` are refused. The gateway is attached at start after every VRF device and bridge exists, so the order of the entries does not matter, and removing the entry does not detach it (`vinbero vrf irb-detach`). A bridge that cannot carry a gateway, such as a CNI L2 network's or one with IPv6 off when the gateway has an `anycast_ipv6`, is logged and the rest of the node still starts; a gateway with only an IPv4 address attaches to a bridge with IPv6 off. A bridge domain with an IRB gateway runs its BUM in tc mode even when it is set to xdp ([bum_mode.md](bum_mode.md#bridge-features-lost-in-xdp-mode)).
 
 ### `prober.*`
 
