@@ -72,3 +72,43 @@ func TestEVPNPushWarnsOnceAboutAnUnroutableAddress(t *testing.T) {
 		}
 	}
 }
+
+// An SR Policy whose first segment, the outer destination at the headend,
+// is no node address is still advertised, with a warning. A later segment
+// may be a packed C-SID container whatever it reads as, so it draws none.
+func TestPushPolicyWarnsAboutAFirstSegmentThatIsNoNode(t *testing.T) {
+	resetUnroutableWarned()
+	ctx := context.Background()
+	core, logs := observer.New(zapcore.WarnLevel)
+	s := NewSession(zap.New(core))
+	startTestSession(t, s)
+
+	ok := advSRPolicy(172, 1, 100, "2001:db8:72::2", "2001:db8:72::1", "fd00:72::1", "::ffff:0.3.0.2")
+	if err := s.PushPolicy(ctx, ok); err != nil {
+		t.Fatalf("PushPolicy: %v", err)
+	}
+	if n := len(logs.FilterMessageSnippet(unroutableWarning).All()); n != 0 {
+		t.Fatalf("a node first segment drew %d warnings: %v", n, logs.All())
+	}
+	for _, first := range []string{"::ffff:192.0.2.72", "fe80::72:1"} {
+		p := advSRPolicy(173, 1, 100, "2001:db8:72::3", "2001:db8:72::1", first, "fd00:72::2")
+		if err := s.PushPolicy(ctx, p); err != nil {
+			t.Fatalf("PushPolicy with first segment %s: %v", first, err)
+		}
+	}
+	got := logs.FilterMessageSnippet(unroutableWarning).All()
+	if len(got) != 2 {
+		t.Fatalf("want two warnings, got %d: %v", len(got), logs.All())
+	}
+	for i, want := range []map[string]string{
+		{"route": "SR Policy", "field": "segment 0", "address": "::ffff:192.0.2.72", "reason": "IPv4-mapped"},
+		{"route": "SR Policy", "field": "segment 0", "address": "fe80::72:1", "reason": "link-local"},
+	} {
+		ctxMap := got[i].ContextMap()
+		for k, v := range want {
+			if ctxMap[k] != v {
+				t.Errorf("warning %d: %s = %v, want %q", i, k, ctxMap[k], v)
+			}
+		}
+	}
+}
