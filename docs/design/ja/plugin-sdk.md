@@ -529,11 +529,13 @@ vinbero -s http://127.0.0.1:8080 \
 
 plugin を登録する前、`plugin unregister` の後、または起動時に記録からの再 load に失敗したときは、plugin の slot は空になります。再 load に失敗すると、`could not load a recorded XDP plugin again; its slot stays empty`、`an XDP plugin record could not be read; its slot stays empty`、または `an XDP plugin registration did not complete before the daemon stopped; its slot stays empty until it is registered again` がログに出ます。BGP の auto-advertise が有効な場合、`endpoint` の slot への `plugin unregister` は program 削除の前に、その slot に向かう claimed SID を持つ VRF の広告経路を撤回します。
 
+SRH の無いパケットが `endpoint` の slot に届くのは、中身が IPv4、IPv6、Ethernet のときだけです。それ以外は入口では headend の判定に進み、再 dispatch では kernel へ戻り、slot は呼ばれません。
+
 空の slot を指す entry に一致したパケットの扱いは次のとおりです。
 
 | entry / dispatch | slot が空のときの扱い |
 |---|---|
-| `endpoint` の SID (入口からの dispatch、SRH の有無を問わない) | 到着したままのパケットを kernel が転送する場合は drop (`SLOT_EMPTY_DROP`)。それ以外は続く global VRF の headend 判定に進み、一致すれば encap、無ければ `XDP_PASS` で kernel へ渡す |
+| `endpoint` の SID (入口からの dispatch、SRH の有無を問わない) | 到着したままのパケットを kernel が転送する場合は drop (`SLOT_EMPTY_DROP`)。それ以外は続く global VRF の headend 判定に進み、encap する entry に一致すれば encap し (その entry の slot も空なら headend の行に従います)、無ければ `XDP_PASS` で kernel へ渡します |
 | `endpoint` の SID (前の local SID からの再 dispatch) | drop (`LOCAL_HANDOFF_DROP`) |
 | `headend_v4` / `headend_v6` (global VRF) | encap 無しのパケットを kernel が転送する場合は drop (`SLOT_EMPTY_DROP`)。それ以外は `XDP_PASS` で kernel へ |
 | `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` で kernel へ渡し、kernel が受信デバイスと ip rule に従って経路を引きます。AC が VRF device に enslave されていない場合や、l3mdev rule より前の rule が別の table を選ぶ場合は main table を引きます。`irb_routed` のパケットは drop (`PKT_PARSE_DROP`) し、asymmetric IRB から L3 転送に切り替わったパケットも対象です |

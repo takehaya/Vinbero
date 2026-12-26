@@ -529,11 +529,13 @@ SIDs, headend entries, BD peers and standalone aux indices owned by the slot sta
 
 A plugin slot is empty before a plugin is registered in it, after `plugin unregister`, or when startup fails to reload a recorded plugin (logged as `could not load a recorded XDP plugin again; its slot stays empty`, `an XDP plugin record could not be read; its slot stays empty` or `an XDP plugin registration did not complete before the daemon stopped; its slot stays empty until it is registered again`). When BGP auto-advertise is enabled, `plugin unregister` on an `endpoint` slot reconciles and withdraws exported routes for VRFs whose claimed SIDs dispatch to that slot before removing the program.
 
+Without an SRH, a packet reaches an `endpoint` slot only when its payload is IPv4, IPv6 or Ethernet; another payload continues to the headend stage from ingress, or returns to the kernel from a re-dispatch, without visiting the slot.
+
 Packets that match an entry pointing at an empty slot are handled as follows:
 
 | Entry / dispatch | Fate when the slot is empty |
 |---|---|
-| `endpoint` SID (from ingress, SRH or no-SRH) | Dropped (`SLOT_EMPTY_DROP`) when the kernel would forward the packet as it arrived; otherwise continues past the SID stage (a covering global-VRF headend entry may encapsulate it, else `XDP_PASS` to the kernel) |
+| `endpoint` SID (from ingress, SRH or no-SRH) | Dropped (`SLOT_EMPTY_DROP`) when the kernel would forward the packet as it arrived; otherwise continues past the SID stage, where a covering global-VRF headend entry may encapsulate it (if that entry's slot is empty too, the headend rows apply), else `XDP_PASS` to the kernel |
 | `endpoint` SID (re-dispatched from an earlier local SID) | Dropped (`LOCAL_HANDOFF_DROP`) |
 | `headend_v4` / `headend_v6` (global VRF) | Dropped (`SLOT_EMPTY_DROP`) when the kernel would forward it unencapsulated; otherwise `XDP_PASS` to the kernel |
 | `headend_v4` / `headend_v6` (tenant VRF) | `XDP_PASS` to the kernel, which routes the packet by the ingress device and ip rules; it uses the main table if the AC is not enslaved to its VRF device or an earlier rule selects another table. Packets marked `irb_routed` are dropped (`PKT_PARSE_DROP`), asymmetric IRB falling back to L3 routing included |
