@@ -5,6 +5,7 @@ import (
 	"sort"
 	"time"
 
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
 )
@@ -36,6 +37,17 @@ type outputGroup struct {
 	// gen is the source tracker's condemnation number read before the
 	// group's sources were checked (sources.go).
 	gen uint64
+	keptGroup
+}
+
+// keptGroup is, for a group the host holds since a registration replaced the
+// instance that declared it (outputs_kept.go), the kind of declaration whose
+// first complete one ends it, and when that registration was. It is zero for
+// every other group; a held one without it was left by an earlier run of the
+// daemon and waits for the restart's decision (groups_restored.go).
+type keptGroup struct {
+	endedBy v1.PluginApplyKind
+	since   time.Time
 }
 
 // groupStore is one plugin's applied groups. It is read and changed only
@@ -421,11 +433,16 @@ func (s *groupStore) reset() {
 }
 
 // sparedByCleanup is the keys of the groups a cleanup that is not strict
-// keeps: those naming a source and, with restored, the restored ones.
+// keeps: those naming a source, those held under KEEP and, with restored,
+// those left by a previous run.
 func (s *groupStore) sparedByCleanup(restored bool) map[string]bool {
 	keys := map[string]bool{}
 	for key, g := range s.groups {
-		if key != "" && len(g.sources) > 0 || restored && isRestoredKey(key) {
+		spared := key != "" && len(g.sources) > 0
+		if isRestoredKey(key) {
+			spared = restored && g.endedBy == 0 || s.sources.keepsOnLoss() && g.endedBy != 0
+		}
+		if spared {
 			keys[key] = true
 		}
 	}

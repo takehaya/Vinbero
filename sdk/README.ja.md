@@ -27,7 +27,7 @@ FDB の map の layout は 32 byte のままなので、pin 済みの既存の m
 data plane はパケットを入口の VRF で引き、別の VRF で引き直すことはありません。
 入口の VRF は `tailcall_ctx.vrf_id` で、access circuit の無い port では 0 です。
 このため、パケットの宛先で引くときは、`instance` にその vrf_id を入れ、`prefixlen` を 64 (IPv4) か 160 (IPv6) にします。
-`<vinbero/maps.h>` はすべての共有 map を宣言するので、data plane plugin はこれらの header (`VINBERO_SDK_VERSION` 7) でビルドしてください。
+`<vinbero/maps.h>` はすべての共有 map を宣言するので、data plane plugin はこれらの header (`VINBERO_SDK_VERSION` 8) でビルドしてください。
 登録は、headend map の key の型か大きさが違う ELF を拒否します。
 kernel は、`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map`、`sr_policy_map` を除く read-only の共有 map への store をすべて拒否します。この 4 本のうち `fdb_map`、`tailcall_ctx_map`、`sr_policy_map` への store は、`ro_enforce` の設定によらず登録時の validator が拒否します。`headend_l2_ext_map` への store を拒否するのは `plugin validate` と `enforce` のときで、`warn` では log に残して load を試みます (kernel が拒否する場合もあります)。
 詳しくは plugin SDK の設計資料を参照してください。
