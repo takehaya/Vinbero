@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"slices"
 
 	"connectrpc.com/connect"
@@ -147,19 +148,37 @@ func parseMUPRouteKey(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
 // spellings of one NLRI are one route: the prefix with its host bits clear,
 // the address in its short form, and a T2ST's TEID with the bits past its
 // TEID prefix length clear (the NLRI carries only the first teid_len bits).
+// An IPv4-mapped address takes its IPv4 form, and so does a mapped prefix
+// of /96 or longer: MUPRoute.Family files the route under mup_ipv4, so it
+// is encoded and keyed as IPv4 too. A T1ST's endpoint and source, which
+// pick its interwork behaviour, are unmapped alike.
 func canonicalizeMUPRoute(mr bgp.MUPRoute) bgp.MUPRoute {
 	switch mr.Type {
 	case bgp.MUPRouteTypeISD:
-		mr.Prefix = canonicalPrefix(mr.Prefix)
+		mr.Prefix = canonicalPrefix(unmapMUPPrefix(mr.Prefix))
 	case bgp.MUPRouteTypeDSD:
-		mr.Address = canonicalAddr(mr.Address)
+		mr.Address = canonicalUnmappedAddr(mr.Address)
 	case bgp.MUPRouteTypeT1ST:
-		mr.Prefix = canonicalPrefix(mr.Prefix)
+		mr.Prefix = canonicalPrefix(unmapMUPPrefix(mr.Prefix))
+		mr.Endpoint = canonicalUnmappedAddr(mr.Endpoint)
+		mr.Source = canonicalUnmappedAddr(mr.Source)
 	case bgp.MUPRouteTypeT2ST:
-		mr.Endpoint = canonicalAddr(mr.Endpoint)
+		mr.Endpoint = canonicalUnmappedAddr(mr.Endpoint)
 		mr.TEID = bgp.MaskT2STTEID(mr.TEID, mr.TEIDLen)
 	}
 	return mr
+}
+
+// unmapMUPPrefix writes an IPv4-mapped prefix of /96 or longer in its IPv4
+// form (::ffff:10.0.0.0/104 is 10.0.0.0/8). A shorter one names IPv6
+// addresses outside ::ffff:0:0/96 too and is returned as it is, as is any
+// other text.
+func unmapMUPPrefix(s string) string {
+	p, err := netip.ParsePrefix(s)
+	if err != nil || !p.Addr().Is4In6() || p.Bits() < 96 {
+		return s
+	}
+	return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).String()
 }
 
 // pushMUPRoute advertises mr through the MUPController method for its type.
