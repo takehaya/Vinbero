@@ -1,6 +1,7 @@
 package gobgp
 
 import (
+	"bytes"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -13,16 +14,24 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
-func TestGoBGPISDTrailingByte(t *testing.T) {
+func TestGoBGPISDCanonicalPluginPath(t *testing.T) {
 	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65000, 100)
-	n := gobgppkt.NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("192.0.2.0/25"))
-	wire, err := n.Serialize()
+	n := gobgppkt.NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("192.0.2.0/24"))
+	want := encodeBGPPath(mupPath(n), false)
+	if want.EncodingError != "" || len(want.RouteKey) == 0 {
+		t.Fatalf("canonical ISD: %+v", want)
+	}
+	padded := append(bytes.Clone(want.NLRI), 0)
+	padded[3]++ // GoBGP v3.7.0 includes the entire IPv4 address.
+	nlri, err := gobgppkt.NLRIFromSlice(gobgppkt.RF_MUP_IPv4, padded)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wire[3]++ // count the extra byte in this NLRI
-	if _, err := gobgppkt.NLRIFromSlice(gobgppkt.RF_MUP_IPv4, append(wire, 0)); err == nil {
-		t.Fatal("accepted an ISD with a byte after its prefix")
+	for _, withdraw := range []bool{false, true} {
+		got := encodeBGPPath(&apiutil.Path{Family: gobgppkt.RF_MUP_IPv4, Nlri: nlri, Withdrawal: withdraw}, false)
+		if got.EncodingError != "" || !bytes.Equal(got.RouteKey, want.RouteKey) || !bytes.Equal(got.NLRI, want.NLRI) {
+			t.Errorf("withdraw=%v: got %+v, want key %q and NLRI %x", withdraw, got, want.RouteKey, want.NLRI)
+		}
 	}
 }
 

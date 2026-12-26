@@ -76,9 +76,9 @@ require (
 //     window after the start (Hold Time, Restart Time and Long-Lived Stale
 //     Time) and in families whose routes have not gone to a session yet; a
 //     peer that is shut down is not waited for;
-//   - exact MUP ISD lengths, preservation of non-transitive extended
+//   - canonical MUP ISD encoding, preservation of non-transitive extended
 //     communities on removal of a route target, literal MRT directories
-//     and opaque SR Policy lists for segment types C to K.
+//     and opaque SR Policy lists for unsupported segment types.
 // The fork's fix/mup-policy-mrt branch builds on v4.11.0-mup-draft01.1.
 // If these land in upstream gobgp the replace directive can be dropped.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.1.0.20261226121420-f3050ce3c537
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.1.0.20261226124338-4baa6b917bb5

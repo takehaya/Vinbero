@@ -246,7 +246,7 @@ func decodeSRPolicyTunnel(attrs []gobgppkt.PathAttributeInterface) (uint32, []bg
 		case *gobgppkt.TunnelEncapSubTLVSRPreference:
 			preference = v.Preference
 		case *gobgppkt.TunnelEncapSubTLVUnknown:
-			// GoBGP preserves a list with a Type C to K segment as one
+			// GoBGP preserves a list with an unsupported segment as one
 			// opaque sub-TLV. Count it in the original list order.
 			if v.Type == gobgppkt.ENCAP_SUBTLV_TYPE_SRSEGMENT_LIST {
 				n++

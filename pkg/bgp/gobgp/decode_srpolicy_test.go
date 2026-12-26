@@ -202,9 +202,18 @@ func (j *typeJ) Len() int                     { return 60 }
 func (j *typeJ) String() string               { return "Type J" }
 func (j *typeJ) MarshalJSON() ([]byte, error) { return []byte(`"Type J"`), nil }
 
-// A Type J between two Type B segments invalidates that whole list.
-// A second, usable list and the preference must survive the UPDATE.
 func TestDecodeSRPolicy_TypeJOnTheWireKeepsOtherLists(t *testing.T) {
+	checkUnsupportedSegment(t, &typeJ{sid: netip.MustParseAddr("fd00:5::e")})
+}
+
+func TestDecodeSRPolicy_UnassignedSegmentKeepsOtherLists(t *testing.T) {
+	checkUnsupportedSegment(t, gobgppkt.NewTunnelEncapSubTLVUnknown(17, []byte{0, 0}))
+}
+
+// An unsupported segment between two Type B segments invalidates that
+// whole list. A second, usable list and the preference must survive.
+func checkUnsupportedSegment(t *testing.T, segment gobgppkt.TunnelEncapSubTLVInterface) {
+	t.Helper()
 	p, err := encodeSRPolicyPath(bgp.SRPolicy{
 		Color:            100,
 		Endpoint:         netip.MustParseAddr("2001:db8::2"),
@@ -217,7 +226,7 @@ func TestDecodeSRPolicy_TypeJOnTheWireKeepsOtherLists(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encodeSRPolicyPath: %v", err)
 	}
-	// Put the Type J between the two Type B segments of the UPDATE Vinbero
+	// Put the segment between the two Type B segments of the UPDATE Vinbero
 	// itself sends for the policy (ORIGIN, NO_ADVERTISE, Tunnel
 	// Encapsulation, MP_REACH_NLRI).
 	tlvs, _ := findSRPolicyTunnel(p.Attrs)
@@ -230,7 +239,7 @@ func TestDecodeSRPolicy_TypeJOnTheWireKeepsOtherLists(t *testing.T) {
 	if list == nil || len(list.Segments) != 2 {
 		t.Fatalf("encoded tunnel = %v, want one list of two segments", tlvs)
 	}
-	list.Segments = slices.Insert(list.Segments, 1, gobgppkt.TunnelEncapSubTLVInterface(&typeJ{sid: netip.MustParseAddr("fd00:5::e")}))
+	list.Segments = slices.Insert(list.Segments, 1, segment)
 	other := *list
 	other.Segments = list.Segments[2:]
 	for _, attr := range p.Attrs {

@@ -54,9 +54,9 @@ func TestPluginBGPReceivedST1Framings(t *testing.T) {
 	}
 }
 
-// The decoder rejects an ISD with trailing octets. Make the length
-// inconsistent in memory to check that a plugin still gets the RD and
-// prefix key when encoding fails, so it can withdraw the previous path.
+// Make the length inconsistent in memory to check that a plugin still
+// gets the RD and prefix key when encoding fails, so it can withdraw
+// the previous path.
 func TestPluginBGPUnencodableNLRIKeepsItsKey(t *testing.T) {
 	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65001, 1)
 	isd := gobgppkt.NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("10.1.0.0/24"))
