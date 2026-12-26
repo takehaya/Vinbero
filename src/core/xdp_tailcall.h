@@ -43,6 +43,8 @@
 
 // Context passed from dispatcher to tail call target via per-CPU map.
 // Dispatcher writes before bpf_tail_call; target reads on entry.
+// The per-CPU array aligns the value. Keep the union at offset 16 so
+// clang can copy a headend entry here with word loads and stores.
 struct tailcall_ctx {
     __u16 l3_offset;        // Distance from packet start to L3 header (14/18/22).
                             // Unused for DISPATCH_HEADEND_L2 (set to 0 by dispatcher).
@@ -78,10 +80,22 @@ struct tailcall_ctx {
         // re-lookup is expensive.
         struct headend_entry headend;
     };
-} __attribute__((packed));
+};
 
-// Keep struct tailcall_ctx pinned to the SDK v6 ABI size.
-_Static_assert(sizeof(struct tailcall_ctx) == 224,
-               "tailcall_ctx size must stay 224 bytes");
+// A plugin built with the packed definition reads these same bytes.
+_Static_assert(sizeof(struct tailcall_ctx) == 224 && _Alignof(struct tailcall_ctx) == 4,
+               "tailcall_ctx must stay 224 bytes and 4-byte aligned");
+_Static_assert(__builtin_offsetof(struct tailcall_ctx, l3_offset) == 0 &&
+               __builtin_offsetof(struct tailcall_ctx, dispatch_type) == 2 &&
+               __builtin_offsetof(struct tailcall_ctx, inner_proto) == 3 &&
+               __builtin_offsetof(struct tailcall_ctx, slot) == 4 &&
+               __builtin_offsetof(struct tailcall_ctx, irb_routed) == 5 &&
+               __builtin_offsetof(struct tailcall_ctx, svc_vlan_id) == 6 &&
+               __builtin_offsetof(struct tailcall_ctx, csid_end_seen) == 6 &&
+               __builtin_offsetof(struct tailcall_ctx, vrf_id) == 8 &&
+               __builtin_offsetof(struct tailcall_ctx, flow_hash) == 12 &&
+               __builtin_offsetof(struct tailcall_ctx, sid_entry) == 16 &&
+               __builtin_offsetof(struct tailcall_ctx, headend) == 16,
+               "tailcall_ctx offsets must match the SDK");
 
 #endif // XDP_TAILCALL_H
