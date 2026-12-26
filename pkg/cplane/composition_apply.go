@@ -249,6 +249,13 @@ func (p *PluginOps) finishForwardingLocked() error {
 	goal.done = true
 	if !p.inheritedGoal() {
 		p.keptServices = nil
+	} else {
+		// The services are the inherited set's now: they go at its
+		// deadline, with its headends, not at an earlier one carried
+		// from the instance before.
+		for key, since := range p.keptServices {
+			p.keptServices[key] = later(since, goal.txn.inherited)
+		}
 	}
 	if !goal.skipWarning {
 		p.warnEVPNHeadroom(goal.desired.peers)

@@ -282,6 +282,12 @@ func TestTakeoverDropsWaitingSIDOutsideKnownLocators(t *testing.T) {
 
 func takeoverComposition(t *testing.T, p *PluginOps) *PluginOps {
 	t.Helper()
+	return takeoverCompositionAt(t, p, time.Now())
+}
+
+// takeoverCompositionAt is takeoverComposition by a registration at at.
+func takeoverCompositionAt(t *testing.T, p *PluginOps, at time.Time) *PluginOps {
+	t.Helper()
 	p.retire()
 	next := compositionOpsWithRoutes(t, p.services.maps.(*serviceFake), p.advertise)
 	next.applyMu = p.applyMu
@@ -292,11 +298,57 @@ func takeoverComposition(t *testing.T, p *PluginOps) *PluginOps {
 	next.resolveMUPInstance = p.resolveMUPInstance
 	next.policy, next.caps, next.guard = p.policy, p.caps, p.guard
 	next.groups.sources = newSourceTracker(next.policy, next.logger)
-	if _, err := next.keepOutputs(t.Context(), p, time.Now()); err != nil {
+	if _, err := next.keepOutputs(t.Context(), p, at); err != nil {
 		t.Fatal(err)
 	}
 	publishComposition(t, next)
 	return next
+}
+
+// Z's composition is kept by A, registered at T0. A's own composition is
+// refused and held; B, registered at T1, inherits it and applies it. The
+// set B applied stays whole until T1 plus the hold: its uplink, EVPN peer
+// and FDB entry do not go at T0 plus the hold while its headend stays.
+// Past T1 plus the hold, all of it goes.
+func TestInheritedCompositionKeepsItsServicesToItsDeadline(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		set := NewAdvertiseSet(&fakeAdvertiser{}, NewLeases())
+		f := newServiceFake()
+		z := compositionOpsWithRoutes(t, f, set)
+		publishComposition(t, z)
+		if err := putComposition(z, desiredComposition(1)); err != nil {
+			t.Fatal(err)
+		}
+		a := takeoverCompositionAt(t, z, time.Now().Add(-50*time.Second))
+		resolve := a.resolveMUPInstance
+		a.resolveMUPInstance = func(string) (uint32, error) { return 0, errors.New("binding missing") }
+		if err := putComposition(a, desiredComposition(7)); err == nil {
+			t.Fatal("A's composition was not refused")
+		}
+		a.resolveMUPInstance = resolve
+		t1 := time.Now()
+		if late {
+			t1 = t1.Add(-40 * time.Second)
+		}
+		b := takeoverCompositionAt(t, a, t1)
+		b.RetryPending()
+		if b.forward == nil || !b.forward.done || b.forward.txn.inherited.IsZero() {
+			t.Fatal("B did not apply the inherited composition")
+		}
+		b.restoredHoldOverride = 30 * time.Second
+		b.expireKept()
+		if late {
+			b.RetryPending()
+			b.expireKept()
+			if n := len(f.v4) + len(f.uplinks) + len(f.peers) + len(f.fdb); n != 0 || b.PendingDeclarations() != 0 {
+				t.Errorf("past both deadlines: v4 %v uplinks %d peers %d fdb %d pending %d", f.v4, len(f.uplinks), len(f.peers), len(f.fdb), b.PendingDeclarations())
+			}
+			continue
+		}
+		if len(f.uplinks) != 1 || len(f.peers) != 1 || len(f.fdb) != 1 || f.v4["10.0.0.1/32"] == nil {
+			t.Errorf("past T0 plus the hold: v4 %v uplinks %d peers %d fdb %d", f.v4, len(f.uplinks), len(f.peers), len(f.fdb))
+		}
+	}
 }
 
 func TestTakeoverWithdrawalHoldsThePrune(t *testing.T) {
