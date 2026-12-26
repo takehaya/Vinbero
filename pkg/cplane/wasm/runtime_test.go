@@ -616,8 +616,9 @@ func TestRefusedConfigureCarriesTheGuestsReason(t *testing.T) {
 }
 
 // A free that fails leaves the delivery a success, is logged as a warning,
-// and fails the instance: the next call is refused.
-func TestFailedFreeIsAWarning(t *testing.T) {
+// and fails the instance: the next call is refused with an error that names
+// the free.
+func TestFailedFreeIsAWarningAndNamedByTheNextCall(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
 	inst := mustInstantiate(t, "freetrap", Config{Logger: zap.New(core)})
 	if _, err := inst.HandleEvents(context.Background(), []byte{1, 2, 3}); err != nil {
@@ -626,8 +627,9 @@ func TestFailedFreeIsAWarning(t *testing.T) {
 	if logs.FilterMessage("plugin free failed").Len() != 1 {
 		t.Fatalf("warnings = %v, want one for the failed free", logs.All())
 	}
-	if _, err := inst.HandleEvents(context.Background(), []byte{1, 2, 3}); !errors.Is(err, ErrFailed) {
-		t.Fatalf("next call error = %v, want ErrFailed", err)
+	_, err := inst.HandleEvents(context.Background(), []byte{1, 2, 3})
+	if !errors.Is(err, ErrFailed) || !strings.Contains(err.Error(), ExportFree+": ") {
+		t.Fatalf("next call error = %v, want ErrFailed naming %s", err, ExportFree)
 	}
 	if logs.FilterMessage("plugin free failed").Len() != 1 {
 		t.Fatalf("warnings = %v, want only the first failed free", logs.All())

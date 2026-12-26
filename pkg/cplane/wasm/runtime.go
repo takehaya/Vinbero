@@ -703,7 +703,7 @@ func (i *Instance) callWithBuffer(ctx context.Context, fn api.Function, buf []by
 // freeGuest returns a region to the guest allocator, best effort: the call
 // is already over, so a failing free is logged rather than returned. Like
 // any failed call it leaves the instance failed, and the next call is
-// refused. After a call that failed, the
+// refused with an error that names the free. After a call that failed, the
 // guest is not called at all: its allocator is in whatever state the trap
 // left it. The log is a warning, written at most once per instance, since
 // it says why the plugin stops.
@@ -718,7 +718,7 @@ func (i *Instance) freeGuest(ctx context.Context, ptr, length uint32) {
 	callCtx, cancel := i.callContext(ctx)
 	defer cancel()
 	if _, err := freeFn.Call(callCtx, uint64(ptr), uint64(length)); err != nil {
-		i.logger.Warn("plugin free failed", zap.Error(i.classify(callCtx, err)))
+		i.logger.Warn("plugin free failed", zap.Error(i.classify(callCtx, fmt.Errorf("%s: %w", ExportFree, err))))
 	}
 }
 
