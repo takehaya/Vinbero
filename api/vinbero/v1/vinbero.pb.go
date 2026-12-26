@@ -89,6 +89,8 @@ func (EsiRedundancyMode) EnumDescriptor() ([]byte, []int) {
 //   - End.DT2/DT2M: bd_id + bridge_name (L2 FDB lookup + bridge flood on miss)
 //   - End.DX2: oif (required; direct L2 output to specific interface)
 //   - End.DX2V: table_id (VLAN cross-connect table scope)
+//   - END_B6_ENCAPS_NEXT / END_B6_ENCAPS_REPLACE: End.B6.Encaps policy plus
+//     usid_block_len and csid_len as for uA or END_REPLACE respectively.
 //   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding; End.B6 takes
 //     1 to 9 segments and H_INSERT or H_INSERT_RED, End.B6.Encaps 1 to 10 segments and
 //     H_ENCAPS or H_ENCAPS_RED; UNSPECIFIED runs H_INSERT or H_ENCAPS; End.B6.Encaps
@@ -131,7 +133,7 @@ type SidFunction struct {
 	BridgeName     string              `protobuf:"bytes,12,opt,name=bridge_name,json=bridgeName,proto3" json:"bridge_name,omitempty"`                                         // Bridge device name (End.DT2/DT2M: FDB miss and flood redirect target)
 	Segments       []string            `protobuf:"bytes,13,rep,name=segments,proto3" json:"segments,omitempty"`                                                               // Policy segment list (End.B6/End.B6.Encaps/End.M.GTP6.D), IPv6 addresses other than ::
 	HeadendMode    Srv6HeadendBehavior `protobuf:"varint,14,opt,name=headend_mode,json=headendMode,proto3,enum=vinbero.v1.Srv6HeadendBehavior" json:"headend_mode,omitempty"` // Policy mode: H_INSERT or H_INSERT_RED (End.B6), H_ENCAPS or H_ENCAPS_RED (End.B6.Encaps)
-	ArgsOffset     uint32              `protobuf:"varint,15,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"`                                        // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions)
+	ArgsOffset     uint32              `protobuf:"varint,15,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"`                                        // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions). End.M.GTP6.D takes 1-11: it writes the arguments into the last SID (SRH[0]), and into the DA only when the next SID is the last, so 0 would overwrite that SID's locator; the other GTP behaviors take 0-11, End.M.GTP4.E 0-7, and End.M.GTP4.E / End.M.GTP6.E need a trigger prefix of at most args_offset*8 bits (0 works only with ::/0)
 	GtpV4SrcAddr   string              `protobuf:"bytes,16,opt,name=gtp_v4_src_addr,json=gtpV4SrcAddr,proto3" json:"gtp_v4_src_addr,omitempty"`                               // GTP4 outer IPv4 source address (End.M.GTP4.E)
 	TableId        uint32              `protobuf:"varint,17,opt,name=table_id,json=tableId,proto3" json:"table_id,omitempty"`                                                 // VLAN table ID (End.DX2V: VLAN cross-connect scope)
 	PluginAuxRaw   []byte              `protobuf:"bytes,18,opt,name=plugin_aux_raw,json=pluginAuxRaw,proto3" json:"plugin_aux_raw,omitempty"`                                 // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Mutually exclusive with plugin_aux_json and plugin_aux_index (giving two or more reports the SID in SidFunctionCreateResponse.errors and creates the other SIDs of the request). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report the bytes of an aux the daemon allocated, whichever field they came in, without trailing zero bytes (one byte is kept).
@@ -139,14 +141,14 @@ type SidFunction struct {
 	PluginAuxIndex uint32              `protobuf:"varint,20,opt,name=plugin_aux_index,json=pluginAuxIndex,proto3" json:"plugin_aux_index,omitempty"`                          // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw and plugin_aux_json. Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report it only for an index the SID's plugin slot owns (see aux_index).
 	// Allocate the SID from a registered locator pool. When
 	// locator_ref.function is omitted on a function-allocating action
-	// (classic/plugin actions, uA, End.XLBS, and the REPLACE behaviors), each
+	// (classic/plugin actions, uA, uB6, End.XLBS, and the REPLACE behaviors), each
 	// SidFunctionCreate allocates a fresh function; a retry can install another
 	// SID, but End.AS, End.AD and End.AM reject a different SID on the same
 	// live return circuit. uN, uT and End.LBS carry no function and always
 	// upsert the locator prefix itself.
 	//
 	// With locator_ref the locator determines usid_block_len and csid_len. To
-	// retry explicitly, pin locator_ref.function on uA, End.XLBS and the
+	// retry explicitly, pin locator_ref.function on uA, uB6, End.XLBS and the
 	// REPLACE behaviors; or clear locator_ref, repeat the returned
 	// trigger_prefix and, for a uSID or REPLACE action, the resolved lengths.
 	// An explicit NEXT-C-SID defaults to block 32 / C-SID 16; an explicit
@@ -160,7 +162,7 @@ type SidFunction struct {
 	//     function;
 	//   - uN / uT / End.LBS (USID locator required; locator_ref.function
 	//     rejected): the locator's /(block_len + node_len) prefix;
-	//   - uA / End.XLBS (USID locator) and the REPLACE behaviors
+	//   - uA / End.XLBS / END_B6_ENCAPS_NEXT (USID locator) and the REPLACE behaviors
 	//     (REPLACE_CSID locator, or USID locator with node_len +
 	//     function_len == 32): mint a function C-SID and materialize
 	//     /(block_len + node_len + function_len), claiming the C-SID.
@@ -199,14 +201,15 @@ type SidFunction struct {
 	// length in bits, 32 (default) or 48; supported layouts with csid_len are
 	// F3216 (32/16), F4816 (48/16), and F3232 (32/32). trigger_prefix covers
 	// block + node for uN / uT / END_LBS and block + node + function for
-	// uA / END_XLBS. For REPLACE-C-SID (END_REPLACE / END_X_REPLACE /
+	// uA / END_XLBS / END_B6_ENCAPS_NEXT. For REPLACE-C-SID (END_B6_ENCAPS_REPLACE,
+	// END_REPLACE / END_X_REPLACE /
 	// END_T_REPLACE, END_LBS_REPLACE / END_XLBS_REPLACE): the locator block
 	// length in bits, required unless derived from locator_ref, byte-aligned,
 	// with block + csid_len <= 120.
 	UsidBlockLen *uint32 `protobuf:"varint,29,opt,name=usid_block_len,json=usidBlockLen,proto3,oneof" json:"usid_block_len,omitempty"`
 	// C-SID length in bits (RFC 9800). For NEXT-C-SID (uN / uA / uT,
-	// END_LBS / END_XLBS): 16 (default) or 32 (with usid_block_len 32). For
-	// REPLACE-C-SID (END_REPLACE / END_X_REPLACE / END_T_REPLACE,
+	// END_LBS / END_XLBS, END_B6_ENCAPS_NEXT): 16 (default) or 32 (with usid_block_len 32). For
+	// REPLACE-C-SID (END_B6_ENCAPS_REPLACE, END_REPLACE / END_X_REPLACE / END_T_REPLACE,
 	// END_LBS_REPLACE / END_XLBS_REPLACE, Sec.4.2): 32 (default) or 16;
 	// trigger_prefix covers block + csid_len.
 	CsidLen *uint32 `protobuf:"varint,30,opt,name=csid_len,json=csidLen,proto3,oneof" json:"csid_len,omitempty"`
@@ -1255,7 +1258,7 @@ type Headendv4 struct {
 	// least one, except H_M_GTP4_D_TEID, which uses the segments of the
 	// session it looks up.
 	Segments   []string `protobuf:"bytes,5,rep,name=segments,proto3" json:"segments,omitempty"`
-	ArgsOffset uint32   `protobuf:"varint,6,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"` // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP4.D)
+	ArgsOffset uint32   `protobuf:"varint,6,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"` // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP4.D): H.M.GTP4.D takes 1-7, because it writes 9 bytes into the last SID and 0 would overwrite that SID's locator; the other modes take 0-15
 	// vrf_name is the VRF the entry belongs to: the entry is keyed by
 	// {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
 	// 0); any other name must be an existing VRF, and a request naming an
@@ -1899,7 +1902,7 @@ type Headendv6 struct {
 	// one, except H_M_GTP6_D_TEID, which uses the segments of the session it
 	// looks up.
 	Segments   []string `protobuf:"bytes,5,rep,name=segments,proto3" json:"segments,omitempty"`
-	ArgsOffset uint32   `protobuf:"varint,6,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"` // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP6.D)
+	ArgsOffset uint32   `protobuf:"varint,6,opt,name=args_offset,json=argsOffset,proto3" json:"args_offset,omitempty"` // Args.Mob.Session byte offset in SID (RFC 9433, for H.M.GTP6.D): 0-11, and H.M.GTP6.D takes 1-11, because it writes 5 bytes into the last SID and 0 would overwrite that SID's locator
 	// vrf_name is the VRF the entry belongs to: the entry is keyed by
 	// {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
 	// 0); any other name must be an existing VRF, and a request naming an

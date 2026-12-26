@@ -19,11 +19,10 @@ type inPlaceSIDFunctionOps interface {
 // changesInPlace reports whether want changes only what the SID's dispatch
 // entry carries -- its aux bytes or its slot -- on a SID this process
 // installed and confirmed, keeping its locator, address, prefix length
-// (argument length) and decap VRF. A record still loaded from the inventory
+// (argument length and CSID flavor) and decap VRF. A record still loaded from the inventory
 // keeps the restart path (adoptPinned or reinstall).
 func (a AllocatedSID) changesInPlace(want LocalSID) bool {
-	return !a.stranded && !a.fromInventory && a.Locator == want.Locator &&
-		a.decapVRF == want.DecapVRF && a.argumentLen == want.ArgumentLen && !a.matches(want)
+	return !a.stranded && !a.fromInventory && !a.movesAddress(want) && !a.matches(want)
 }
 
 // updateInPlace changes an eligible SID's slot and aux without removing its

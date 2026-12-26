@@ -16,7 +16,8 @@ type bdPeerMaps struct {
 
 // newBdPeerMap makes a private map like like. kind "" is a working map,
 // "full" one that fill leaves with no room for another entry, "bad" one
-// whose value size differs: a read of a key it holds and every write fail.
+// whose value size differs: a read of a key it holds and every write fail;
+// "badkey" one whose key size differs: every operation fails.
 func newBdPeerMap(t *testing.T, like *ebpf.Map, kind string, fill func(*ebpf.Map)) *ebpf.Map {
 	t.Helper()
 	spec := &ebpf.MapSpec{Type: ebpf.Hash, KeySize: like.KeySize(), ValueSize: like.ValueSize(), MaxEntries: 64}
@@ -25,6 +26,8 @@ func newBdPeerMap(t *testing.T, like *ebpf.Map, kind string, fill func(*ebpf.Map
 		spec.MaxEntries = 1
 	case "bad":
 		spec.ValueSize += 8
+	case "badkey":
+		spec.KeySize += 8
 	}
 	m, err := ebpf.NewMap(spec)
 	if err != nil {
@@ -96,6 +99,8 @@ func TestCreateBdPeerLockedSteps(t *testing.T) {
 			err: "failed to put bd peer L2 ESI ext: ", wantFwd: oldEntry, wantFlood: true, wantRev: oldRev},
 		{name: "ext write fails, no reverse", index: floodIdx, esi: esi, prevRev: true, ext: "full",
 			err: "failed to put bd peer L2 ESI ext: ", wantRev: oldRev},
+		{name: "stale ext delete fails, refresh", index: floodIdx, writeReverse: true, prevFwd: true, prevRev: true, ext: "badkey",
+			err: "delete stale bd peer L2 ESI ext: ", wantFwd: oldEntry, wantFlood: true, wantRev: oldRev},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

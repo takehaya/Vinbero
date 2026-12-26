@@ -281,6 +281,7 @@ Ethernet Segment、policy の保存も、binding と同じく、state.json の r
 **REPLACE-CSID locator の更新**。記録に保存するのは従来どおり SID のアドレスです。通常の再起動でも graceful restart でも、exporter は記録と一致する pin 済みの /128 を引き継ぎます。function までの prefix を登録し、次に /128 を hold の印を残さずに消します。印が残ると argument が 0 の packet が新しい prefix に届かないためです。途中で停止して両方の entry が残っても、次の起動で移行を終えます。保存済み SID の prefix を登録できないときは警告を出し、その SID だけ /128 と argument 長 0 を維持します。競合を解消するか map に空きを作ってから再起動すると、再び移行を試みます。
 
 **旧版への切り戻し**。新版を止める前に対象経路の広告を取り消し、相手が古い経路を破棄するのを待ちます。service SID の prefix が消えたことを確認してください。旧版は /128 だけを自分の entry と認識するため、pin した短い prefix が残ります。graceful restart で相手が新しい argument 長の経路を保持している間は、旧版の /128 に一致しない 0 以外の index が届くことがあります。
+uB6 に対応していない旧版は pin した entry を通常の End.B6.Encaps として扱うため、切り戻す前に `END_B6_ENCAPS_NEXT` と `END_B6_ENCAPS_REPLACE` の SID もすべて削除してください。
 
 auto-advertise の exporter が作った L3 の End.DT4 / End.DT6 / End.DT46 と EVPN の End.DT2 / End.DT2M の SID は、対象の VRF 名 (EVPN では `bd_id` と VRF 名) とともに `service_sids` に SID の順で保存します。SID を作ると記録を足し、VRF の unbind や bridge の detach など明示的な無効化で記録を消します。daemon の通常終了 (`SIGTERM` 等) では記録を残すため、次回の起動でも同じ VRF / bridge domain に同じ SID 値を再割り当てします (`pin_maps` や `graceful_restart` の有無を問いません)。
 
