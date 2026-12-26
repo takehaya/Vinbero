@@ -209,6 +209,10 @@ func (d *deltaApply) plan(c Change, key ID) {
 // checkQuota refuses an owner total after the delta above quota, or a
 // family above its map's capacity.
 func (d *deltaApply) checkQuota(quota int) error {
+	// A lower limit must not prevent the owner from shedding entries.
+	if len(d.write[AFv4])+len(d.write[AFv6]) == 0 && !d.empty() {
+		return nil
+	}
 	total := 0
 	for _, af := range []Family{AFv4, AFv6} {
 		rec := d.recs[af]

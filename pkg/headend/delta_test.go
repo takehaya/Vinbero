@@ -454,3 +454,20 @@ func TestApplyDeltaLateRefusalReleasesItsLeases(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyDeltaRemovesAboveALoweredQuota(t *testing.T) {
+	m := newCountedMaps()
+	r, _ := newRecordingReconciler(t, m)
+	var calls int
+	_, stamp, err := r.ApplyDelta(ownerA, 0, nil, 3, fullOf(declare(1, 2, 3), &calls))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.ApplyDelta(ownerA, stamp, []Change{drop4("10.0.0.3/32"), put4("10.0.0.1/32", 9)}, 1, fullOf(nil, &calls)); err == nil {
+		t.Fatal("allowed a changed value over quota")
+	}
+	res, _, err := r.ApplyDelta(ownerA, stamp, []Change{drop4("10.0.0.3/32")}, 1, fullOf(nil, &calls))
+	if err != nil || res.Pruned != 1 || calls != 1 {
+		t.Fatalf("shrink: %+v, %v, %d full calls", res, err, calls)
+	}
+}
