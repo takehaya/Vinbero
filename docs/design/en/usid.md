@@ -383,6 +383,20 @@ The check does not exclude transposition. FRR transposes the function uSID into 
 
 Interop with a third-party implementation is verified in `examples/interop-clab/scenarios/usid-l3vpn-2site/`. An FRR 10.2.1 usid-f3216 locator and a Vinbero uSID locator peer over iBGP, and the scenario checks label folding, the installation of H.Encaps.Red, ping in both directions, and, with tcpdump, that the wire carries no SRH in the Vinbero → FRR direction.
 
+## C-SID packet counters
+
+With `settings.enable_stats: true`, run `vinbero stats show`. Each counter counts a packet at most once, even across tail calls or if forwarding later fails.
+
+To estimate shifts, check the uN, uT, uA and REPLACE slots in `vinbero stats slot show`, keeping in mind that each invocation can perform zero or more shifts.
+
+| Counter | When it increases |
+|---|---|
+| `CSID_END` | The NEXT argument was zero. The endpoint applied the base behavior, including upper-layer processing without an SRH. A zero REPLACE index can advance to another container and does not count. |
+| `CSID_FOLD` | The L3 headend packed the service SID into the last transport container of the SR Policy. |
+| `CSID_FOLD_FALLBACK` | The service SID passed the initial checks, but the headend could not verify the policy version or the copied container. It appended the service SID as a separate segment. |
+
+A missing policy, incompatible blocks or too little room detected in the initial check raise neither fold counter. The byte count uses the frame length at the first occurrence of each event, before encapsulation for the two fold counters.
+
 ## Operational constraints
 
 - Dedicate trigger prefixes to uSID. The /48 of uN and the /64 of uA are wildcards, so every address within the prefix except the SID itself is treated as a container, and is shifted and forwarded whatever its upper-layer protocol. If you number the node's loopback out of the locator, a common setup in classic SRv6, BGP and SSH traffic to that address gets rewritten in the data path and never arrives

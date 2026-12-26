@@ -333,6 +333,8 @@ SDK v8 では、`struct headend_entry` を作るときに padding を含めて�
 共有する SR Policy は書き換えません。
 構造体の大きさとほかの field の位置は v7 と同じです。
 
+SDK v8 から、共有 map の値の構造体 `struct headend_entry`、`struct sid_aux_entry`、`struct service_ingress_entry` と、`struct tailcall_ctx` は 4 バイト境界に揃います (以前は 1 バイト)。大きさとオフセットは変わりません。自分の構造体の中で、大きさが 4 の倍数でないメンバー (たとえば `__u8` 1 個) の後ろにこれらを置いている場合は、ビルドし直すと手前に padding が入ります。その map にユーザー空間から書くプログラムのオフセットも確かめてください。
+
 plugin や map を直接書く処理で `policy_id` を設定する場合は、その entry が転送に使われる間、policy への参照を保持してください。
 BGP 経路から ID を写すだけでは参照数は増えません。
 最後の候補を取り下げて最後の経路が参照を手放すと、BGP の applier はその ID を再利用できます。
@@ -583,7 +585,7 @@ endpoint  32    plugin_counter  plugin_counter_aux  2026-04-23T10:15:00Z
 
 ### `stats_map` (vinbero 全体のカウンタ)
 
-`vinbero.yml` で `enable_stats: true` にすると、`vinbero stats show` は `stats_map` の全カウンタを表示します。`RX_PACKETS` は入口で 1 回数え、続く 4 件が action ごとの合計 (`PASS` / `DROP` / `REDIRECT` / `ABORTED`) です。その後に split horizon、BUM、decapsulation、adjacency、hand-over、drop 理由ごとの全体カウンタが並びます。
+`vinbero.yml` で `enable_stats: true` にすると、`vinbero stats show` は `stats_map` の全カウンタを表示します。`RX_PACKETS` は入口で 1 回数え、続く 4 件が action ごとの合計 (`PASS` / `DROP` / `REDIRECT` / `ABORTED`) です。その後に split horizon、BUM、decapsulation、adjacency、hand-over、[C-SID の処理](usid.md)、drop 理由ごとの全体カウンタが並びます。
 
 ```bash
 vinbero stats show
