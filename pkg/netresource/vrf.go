@@ -67,7 +67,7 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 	if err != nil {
 		return 0, err
 	}
-	existing, self := existingDevice(name)
+	existing, self := m.adoptableDevice(name)
 	if recorded {
 		if err := m.planRecorded(&plan, name, self, tracked.Members, false); err != nil {
 			return 0, fmt.Errorf("VRF %s: %w", name, err)

@@ -369,20 +369,69 @@ func TestRefusedRuntimeMemberDoesNotFailAttach(t *testing.T) {
 	}
 }
 
-// An interface whose name is only another link's altname is not the device a
-// create named: adopting it would put that link in the record, and a later
-// detach of the vanished device would delete it.
-func TestExistingDeviceRequiresTheName(t *testing.T) {
+// A create adopts a device renamed outside Vinbero through the altname that
+// keeps the Vinbero name, but not an altname of another managed device: that
+// device is not this one, and a later detach of this name would delete it.
+func TestAdoptableDeviceByNameOrOwnAltname(t *testing.T) {
 	byName := linkByName
 	t.Cleanup(func() { linkByName = byName })
-	other := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eth0", AltNames: []string{"br0"}, Index: 5}}
+
+	// Another managed bridge's altname is the requested name.
+	m := newTestManager(t)
+	m.mu.Lock()
+	m.state.Bridges = append(m.state.Bridges, ManagedBridge{Name: "br9", BdID: 9, Ifindex: 5})
+	m.mu.Unlock()
+	other := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "br9", AltNames: []string{"br1"}, Index: 5}}
 	linkByName = func(string) (netlink.Link, error) { return other, nil }
-	if l, idx := existingDevice("br0"); l != nil || idx != 0 {
-		t.Errorf("existingDevice matched an altname: %v, %d", l, idx)
+	if l, idx := m.adoptableDevice("br1"); l != nil || idx != 0 {
+		t.Errorf("adoptableDevice adopted another managed device by its altname: %v, %d", l, idx)
 	}
-	same := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "br0", Index: 6}}
+
+	// The device of this record under another name: the documented repair.
+	r := newTestManager(t)
+	r.mu.Lock()
+	r.state.VRFs = append(r.state.VRFs, ManagedVrf{Name: "vrf-r", TableID: 100, Ifindex: 6})
+	r.mu.Unlock()
+	own := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "vrf-blue", AltNames: []string{"vrf-r"}, Index: 6}}
+	linkByName = func(string) (netlink.Link, error) { return own, nil }
+	if l, idx := r.adoptableDevice("vrf-r"); l != own || idx != 6 {
+		t.Errorf("adoptableDevice = %v, %d, want the renamed device of the record", l, idx)
+	}
+
+	// The link's own name always counts.
+	same := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "br1", Index: 7}}
 	linkByName = func(string) (netlink.Link, error) { return same, nil }
-	if l, idx := existingDevice("br0"); l != same || idx != 6 {
-		t.Errorf("existingDevice = %v, %d, want the link named br0 and its ifindex", l, idx)
+	if l, idx := r.adoptableDevice("br1"); l != same || idx != 7 {
+		t.Errorf("adoptableDevice = %v, %d, want the link named br1", l, idx)
+	}
+}
+
+// A VRF device renamed outside Vinbero with its VRF name kept as an altname
+// is still adopted by a later create (the documented repair): the name
+// resolves through the altname, and creating a device under it would fail
+// because the name is taken.
+func TestCreateVrfAdoptsARenamedDeviceByItsAltname(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	createVrfOrSkip(t, m, "vrf-r", 100, false)
+	link, err := netlink.LinkByName("vrf-r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetName(link, "vrf-blue"); err != nil {
+		t.Fatalf("rename the VRF device: %v", err)
+	}
+	link, err = netlink.LinkByName("vrf-blue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkAddAltName(link, "vrf-r"); err != nil {
+		t.Fatalf("keep the VRF name as an altname: %v", err)
+	}
+	if _, err := m.CreateVrf("vrf-r", 100, nil, nil, false); err != nil {
+		t.Fatalf("CreateVrf after a rename with the VRF name as an altname: %v", err)
+	}
+	if got, _ := m.GetVrfByName("vrf-r"); got.Ifindex != uint32(link.Attrs().Index) {
+		t.Errorf("record ifindex = %d, want the renamed device %d", got.Ifindex, link.Attrs().Index)
 	}
 }

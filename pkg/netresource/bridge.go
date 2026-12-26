@@ -25,7 +25,7 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 	if err != nil {
 		return 0, err
 	}
-	existing, self := existingDevice(name)
+	existing, self := m.adoptableDevice(name)
 	// bd_id and the owning VRF are not kernel attributes, so identity is
 	// verified against the state entry: a tracked bridge cannot silently
 	// change bd_id (the data-plane FDB scope) or move to another VRF. That
