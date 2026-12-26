@@ -751,10 +751,12 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 // group if another owner has taken it. The caller holds applyMu.
 func (p *PluginOps) recheckRemovedLocked() error {
 	s := &p.groups
+	var errs []error
 	for af, ids := range s.unchecked {
 		removed, err := p.headend.Gone(p.owner, af, ids)
 		if err != nil {
-			return fmt.Errorf("check headends after a partial group apply: %w", err)
+			errs = append(errs, fmt.Errorf("check headends after a partial group apply: %w", err))
+			continue
 		}
 		gone := make(map[headendOutput]bool, len(removed))
 		for id := range removed {
@@ -763,7 +765,7 @@ func (p *PluginOps) recheckRemovedLocked() error {
 		s.dropGone(gone)
 		delete(s.unchecked, af)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // repairGroups applies an owner's keyed groups in full every

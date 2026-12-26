@@ -432,6 +432,23 @@ func (s *groupStore) sparedByCleanup(restored bool) map[string]bool {
 	return keys
 }
 
+// limitRecheck keeps only the probes needed before applying keep.
+func (s *groupStore) limitRecheck(keep map[string]bool) {
+	for af, ids := range s.unchecked {
+		need := ids[:0]
+		for _, id := range ids {
+			if key, ok := s.byOutput[headendOutput{af: af, id: id}]; ok && keep[key] {
+				need = append(need, id)
+			}
+		}
+		if len(need) == 0 {
+			delete(s.unchecked, af)
+		} else {
+			s.unchecked[af] = need
+		}
+	}
+}
+
 // keepOnly forgets every group but keep's, after the plugin's other
 // outputs were removed outside the store, or are owed removal. The kept
 // groups keep their condemnations; the next declaration is applied in full.
@@ -450,7 +467,7 @@ func (s *groupStore) keepOnly(keep map[string]bool) {
 		delete(s.condemned, key)
 	}
 	s.stamp = 0
-	s.settleAfter, s.settleErr, s.unsureCompositionSeq, s.unchecked = time.Time{}, nil, 0, nil
+	s.settleAfter, s.settleErr, s.unsureCompositionSeq = time.Time{}, nil, 0
 }
 
 // keyed is the keys of the groups a GROUPS declaration made, sorted.
