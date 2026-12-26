@@ -31,9 +31,10 @@ const (
 	RxVlanOffload_RX_VLAN_OFFLOAD_UNSPECIFIED RxVlanOffload = 0 // not read: the features could not be read, or an older daemon
 	RxVlanOffload_RX_VLAN_OFFLOAD_OFF         RxVlanOffload = 1 // the device leaves the tag in the frame
 	RxVlanOffload_RX_VLAN_OFFLOAD_TURNED_OFF  RxVlanOffload = 2 // vinberod turned it off; it is turned back on when the device leaves the data plane
-	// on, and vinberod could not turn it off (fixed, or the change failed):
-	// tagged frames reach XDP without their tag and are classified as untagged
-	// frames of the port
+	// on, and vinberod could not turn it off (fixed, or the change failed), or
+	// did not turn it off because it could not record the change: tagged
+	// frames reach XDP without their tag and are classified as untagged frames
+	// of the port
 	RxVlanOffload_RX_VLAN_OFFLOAD_ON RxVlanOffload = 3
 	// a software device (veth, bond, ...): its own feature takes no tag out;
 	// the device that hands it the frames decides (a veth's peer with
