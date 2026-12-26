@@ -136,11 +136,10 @@ var replaceCSIDBehaviors = map[uint16]uint16{
 // fillMUPSIDAttrs gives mr the SID Structure (fillMUPSIDStructure) and, for a
 // DSD, the endpoint behavior it is advertised with (dsdBehavior).
 func fillMUPSIDAttrs(mr bgp.MUPRoute, locators *locator.Manager, layout mupSIDLayout) bgp.MUPRoute {
-	mr.SIDStructure = fillMUPSIDStructure(mr, locators, layout)
-	if mr.Type != bgp.MUPRouteTypeDSD || mr.SRv6SID == "" || mr.EndpointBehavior != 0 {
-		return mr
+	if mr.Type == bgp.MUPRouteTypeDSD && mr.SRv6SID != "" && mr.EndpointBehavior == 0 {
+		mr.EndpointBehavior = dsdBehavior(mr, locators, layout)
 	}
-	mr.EndpointBehavior = dsdBehavior(mr, locators, layout)
+	mr.SIDStructure = fillMUPSIDStructure(mr, locators, layout)
 	return mr
 }
 

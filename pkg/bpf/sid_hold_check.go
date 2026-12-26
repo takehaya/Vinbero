@@ -1,6 +1,11 @@
 package bpf
 
 import (
+	"fmt"
+	"net/netip"
+
+	"go.uber.org/zap"
+
 	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
@@ -114,4 +119,116 @@ func (m *MapOperations) SidRowNames(prefix string, owner OwnerTag, id sidhold.Id
 // held key: it dispatches nothing and names no owner.
 func IsHeldSidEntry(e SidFunctionEntry) bool {
 	return e == heldSidEntry
+}
+
+// CheckServiceSIDRange excludes the old host key from a migration's
+// allocation check. Its device and record were checked during adoption,
+// even on versions that stored no identity row.
+func (m *MapOperations) CheckServiceSIDRange(fn netip.Prefix) error {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	keys, err := m.sidKeysLocked()
+	if err != nil {
+		return err
+	}
+	host := netip.PrefixFrom(fn.Addr(), 128)
+	for p := range keys.Subnets(fn) {
+		if p != host {
+			return fmt.Errorf("service prefix %s contains existing SID %s", fn, p)
+		}
+	}
+	return nil
+}
+
+// RemoveCoveredServiceSID retires the former /128 after the exporter has
+// installed its REPLACE prefix. A hold here would shadow the new entry for
+// packets whose argument is zero. Check both keys under the lifecycle lock
+// so a concurrent removal of the cover cannot turn this into a plain delete.
+func (m *MapOperations) RemoveCoveredServiceSID(prefix string, id sidhold.Identity) error {
+	cover, err := buildLpmKeyV6(prefix)
+	if err != nil {
+		return err
+	}
+	if cover.Prefixlen >= 128 || id == sidhold.Anonymous {
+		return fmt.Errorf("invalid service SID migration at %s", prefix)
+	}
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	next, err := m.builtinServiceLocked(cover)
+	if err != nil {
+		return err
+	}
+	host := *cover
+	host.Prefixlen = 128
+	old, exists, err := m.exactSidFunctionEntry(&host)
+	if err != nil {
+		return err
+	}
+	if !exists && !m.sidHeldLocked(&host, old, exists) {
+		return nil
+	}
+	// Check again under the same lock as the deletion. A more specific
+	// mapping at argument zero would take over the old SID's traffic.
+	keys, err := m.sidKeysLocked()
+	if err != nil {
+		return err
+	}
+	for p := range keys.Supernets(sidKeyPrefix(&host)) {
+		if p.Bits() < 128 && p.Bits() > int(cover.Prefixlen) {
+			return fmt.Errorf("%s shadows service prefix %s", p, prefix)
+		}
+	}
+	if m.sidHeldLocked(&host, old, exists) {
+		want, err := sidIdentRowFor(OwnerBuiltin, id)
+		if err != nil {
+			return err
+		}
+		if err := m.refuseUnlessNamed(&host, want, true, true); err != nil {
+			return err
+		}
+		return m.endSidHoldLocked(&host)
+	}
+	if err := m.checkServiceMoveLocked(&host, old, next); err != nil {
+		return err
+	}
+	gone, err := m.deleteSidFunctionLocked(&host, lpmKeyV6ToString(&host), OwnerBuiltin, false, false)
+	if gone && err != nil {
+		m.sidLog().Warn("removed the old service SID but could not clear its owner", zap.Error(err))
+		return nil
+	}
+	return err
+}
+
+func (m *MapOperations) builtinServiceLocked(key *LpmKeyV6) (SidFunctionEntry, error) {
+	entry, exists, err := m.exactSidFunctionEntry(key)
+	if err != nil {
+		return entry, err
+	}
+	owner, known, err := m.sidFunctionOwners.Lookup(key)
+	if err != nil {
+		return entry, err
+	}
+	if !exists || !known || owner != OwnerBuiltin || entry == heldSidEntry {
+		return entry, fmt.Errorf("no built-in service at %s", lpmKeyV6ToString(key))
+	}
+	return entry, nil
+}
+
+func (m *MapOperations) checkServiceMoveLocked(host *LpmKeyV6, old, next SidFunctionEntry) error {
+	if _, err := m.builtinServiceLocked(host); err != nil {
+		return err
+	}
+	before, err := m.GetSidAux(uint32(old.AuxIndex))
+	if err != nil {
+		return err
+	}
+	after, err := m.GetSidAux(uint32(next.AuxIndex))
+	if err != nil {
+		return err
+	}
+	old.AuxIndex = next.AuxIndex
+	if old != next || *before != *after {
+		return fmt.Errorf("service changed at %s", lpmKeyV6ToString(host))
+	}
+	return nil
 }

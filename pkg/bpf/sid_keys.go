@@ -99,3 +99,20 @@ func (m *MapOperations) heldKeysCovering(key *LpmKeyV6) []LpmKeyV6 {
 	}
 	return held
 }
+
+// HasSIDAtAddress checks for a sibling at the same masked address after a
+// partial delete. Supernets of a host key contain every possible sibling.
+func (m *MapOperations) HasSIDAtAddress(sid netip.Addr) (bool, error) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	keys, err := m.sidKeysLocked()
+	if err != nil {
+		return false, err
+	}
+	for p := range keys.Supernets(netip.PrefixFrom(sid, 128)) {
+		if p.Addr() == sid {
+			return true, nil
+		}
+	}
+	return false, nil
+}

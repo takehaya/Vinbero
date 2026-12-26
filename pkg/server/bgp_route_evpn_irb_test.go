@@ -12,6 +12,7 @@ import (
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"github.com/takehaya/vinbero/pkg/netresource"
 )
@@ -179,6 +180,11 @@ func TestBgpRoute_DualTLVEvpnMac_ValidationErrors(t *testing.T) {
 	}
 }
 
+func (f *fakeSidFunctions) GetSidFunctionExact(prefix string) (*bpf.SidFunctionEntry, bool, error) {
+	e, ok := f.entries[netip.MustParsePrefix(prefix)]
+	return &e, ok, nil
+}
+
 func TestBgpRoute_DualTLVEvpnMac_ReplaceCSIDAttrsAndRestore(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	res, err := netresource.NewResourceManager(path, zap.NewNop())
@@ -196,6 +202,13 @@ func TestBgpRoute_DualTLVEvpnMac_ReplaceCSIDAttrsAndRestore(t *testing.T) {
 
 	fe := &fakeEvpnAdv{}
 	s := NewBgpRouteServer(nil, nil, fe, nil, nil, locs)
+	installed := &fakeSidFunctions{entries: map[netip.Prefix]bpf.SidFunctionEntry{
+		netip.MustParsePrefix("fd00:aabb:ccdd:1111:10::/80"): {Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2)},
+		netip.MustParsePrefix("fd00:aabb:ccdd:1111:20::/80"): {Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4)},
+		netip.MustParsePrefix("fd00:aabb:ccdd:1111:21::/80"): {Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6)},
+		netip.MustParsePrefix("fd00:aabb:ccdd:1111:22::/80"): {Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46)},
+	}}
+	s.SetSidFunctionReader(installed, zap.NewNop())
 	s.SetStore(res)
 	ctx := context.Background()
 
@@ -225,7 +238,7 @@ func TestBgpRoute_DualTLVEvpnMac_ReplaceCSIDAttrsAndRestore(t *testing.T) {
 		t.Fatalf("BgpAdvertiseEvpnMac: err=%v adv=%d errs=%+v", err, len(resp.Msg.Advertised), resp.Msg.Errors)
 	}
 
-	wantStruct := bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16}
+	wantStruct := bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 48}
 	checkPushed := func(label string, pushed []bgp.EVPNRoute) {
 		t.Helper()
 		if len(pushed) != 3 {
@@ -266,6 +279,7 @@ func TestBgpRoute_DualTLVEvpnMac_ReplaceCSIDAttrsAndRestore(t *testing.T) {
 	}
 	fe2 := &fakeEvpnAdv{}
 	s2 := NewBgpRouteServer(nil, nil, fe2, nil, nil, locs)
+	s2.SetSidFunctionReader(installed, zap.NewNop())
 	s2.SetStore(res2)
 	if err := s2.Restore(ctx, res2.RuntimeBgpRoutes()); err != nil {
 		t.Fatalf("Restore: %v", err)
