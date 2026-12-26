@@ -256,10 +256,11 @@ func (x *BgpPeerAuth) GetTcpAoSendId() uint32 {
 	return 0
 }
 
-// BgpPeerBfdConfig configures built-in BFD for a peer or peer group. When
-// enabled is false, the remaining fields are ignored. On a peer in a
-// peer_group, zero-valued fields inherit from the group's BFD config before
-// applying the defaults below.
+// BgpPeerBfdConfig configures built-in BFD for a peer or peer group. A full
+// configuration ignores the other fields when enabled is false; an update_mask
+// that names a BFD field other than bfd.enabled requires the resulting peer's
+// own BFD to be enabled. On a peer in a peer_group, zero-valued fields inherit
+// from the group's BFD config before applying the defaults below.
 type BgpPeerBfdConfig struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache
@@ -351,30 +352,32 @@ type BgpPeerConfig struct {
 	RemotePort   uint32 `protobuf:"varint,5,opt,name=remote_port,json=remotePort,proto3" json:"remote_port,omitempty"`      // Remote TCP port, 0..65535 (0 = 179)
 	// BGP Hold Time in seconds, 0 or 3..65535. Outside a peer_group, 0 (with
 	// keepalive_sec 0) defaults to 90; in a peer_group, 0 inherits the group's
-	// timer.
+	// timer. The session uses the smaller of this and the peer's Hold Time, and
+	// a negotiated Hold Time of 0 disables periodic KEEPALIVEs.
 	HoldTimeSec uint32 `protobuf:"varint,6,opt,name=hold_time_sec,json=holdTimeSec,proto3" json:"hold_time_sec,omitempty"`
 	// KEEPALIVE interval in seconds; must be less than hold_time_sec (and
 	// requires hold_time_sec when non-zero). 0 defaults to hold_time_sec / 3
 	// (30 for the 90 s default), or inherits from peer_group when hold_time_sec
-	// is 0.
+	// is 0. When the peer offers a shorter Hold Time, KEEPALIVEs run at a third
+	// of that instead.
 	KeepaliveSec uint32 `protobuf:"varint,7,opt,name=keepalive_sec,json=keepaliveSec,proto3" json:"keepalive_sec,omitempty"`
 	// ConnectRetry timer in seconds. Outside a peer_group, 0 defaults to 5; in
 	// a peer_group, 0 inherits the group's timer.
 	ConnectRetrySec uint32 `protobuf:"varint,8,opt,name=connect_retry_sec,json=connectRetrySec,proto3" json:"connect_retry_sec,omitempty"`
-	// Negotiated address families ("vpnv4", "vpnv6", "ipv4_unicast",
-	// "ipv6_unicast", "sr_policy_ipv6", "evpn", "mup_ipv4", "mup_ipv6", or a
-	// configured opaque family). Outside a peer_group, empty defaults to the
-	// neighbor address's unicast family, or both "ipv4_unicast" and
-	// "ipv6_unicast" for neighbor_interface; in a peer_group, empty inherits
-	// the group's families.
+	// Address families offered for negotiation ("vpnv4", "vpnv6",
+	// "ipv4_unicast", "ipv6_unicast", "sr_policy_ipv6", "evpn", "mup_ipv4",
+	// "mup_ipv6", or a configured opaque family). An empty list uses a nonempty
+	// peer_group list, then the neighbor address's unicast family -- or both
+	// "ipv4_unicast" and "ipv6_unicast" for an unnumbered (neighbor_interface)
+	// peer.
 	Families          []string          `protobuf:"bytes,9,rep,name=families,proto3" json:"families,omitempty"`
 	Passive           bool              `protobuf:"varint,10,opt,name=passive,proto3" json:"passive,omitempty"`                                             // Accept inbound TCP connections only (do not dial out)
 	AddPathsReceive   bool              `protobuf:"varint,11,opt,name=add_paths_receive,json=addPathsReceive,proto3" json:"add_paths_receive,omitempty"`    // Negotiate ADD-PATH receive (RFC 7911)
-	EbgpMultihop      uint32            `protobuf:"varint,12,opt,name=ebgp_multihop,json=ebgpMultihop,proto3" json:"ebgp_multihop,omitempty"`               // eBGP multihop TTL, 0..255 (0 = disabled)
+	EbgpMultihop      uint32            `protobuf:"varint,12,opt,name=ebgp_multihop,json=ebgpMultihop,proto3" json:"ebgp_multihop,omitempty"`               // eBGP multihop TTL, 0..255 (0 inherits the peer group's setting, or disables multihop if the group supplies none)
 	AdminDown         bool              `protobuf:"varint,13,opt,name=admin_down,json=adminDown,proto3" json:"admin_down,omitempty"`                        // Hold the session administratively down
 	Auth              *BgpPeerAuth      `protobuf:"bytes,14,opt,name=auth,proto3" json:"auth,omitempty"`                                                    // Transport authentication; unset or NONE disables it (or inherits from peer_group)
 	Bfd               *BgpPeerBfdConfig `protobuf:"bytes,15,opt,name=bfd,proto3" json:"bfd,omitempty"`                                                      // Per-peer BFD settings; unset or enabled=false leaves BFD off (or inherits from peer_group)
-	NeighborInterface string            `protobuf:"bytes,16,opt,name=neighbor_interface,json=neighborInterface,proto3" json:"neighbor_interface,omitempty"` // Linux interface name (<= 15 ASCII chars) for unnumbered BGP (mutually exclusive with neighbor)
+	NeighborInterface string            `protobuf:"bytes,16,opt,name=neighbor_interface,json=neighborInterface,proto3" json:"neighbor_interface,omitempty"` // Linux interface name for unnumbered BGP (mutually exclusive with neighbor). After trimming, 1..15 printable ASCII characters, excluding spaces, / and %.
 	PeerGroup         string            `protobuf:"bytes,17,opt,name=peer_group,json=peerGroup,proto3" json:"peer_group,omitempty"`                         // Optional peer group name to inherit unset settings and policies from
 }
 
@@ -2346,8 +2349,8 @@ type BgpPeerGroupConfig struct {
 	PeerAsn             uint32            `protobuf:"varint,2,opt,name=peer_asn,json=peerAsn,proto3" json:"peer_asn,omitempty"` // Remote AS number; 0 lets members supply their own or accept any ASN on dynamic/unnumbered sessions
 	Description         string            `protobuf:"bytes,3,opt,name=description,proto3" json:"description,omitempty"`
 	LocalAddress        string            `protobuf:"bytes,4,opt,name=local_address,json=localAddress,proto3" json:"local_address,omitempty"`
-	HoldTimeSec         uint32            `protobuf:"varint,5,opt,name=hold_time_sec,json=holdTimeSec,proto3" json:"hold_time_sec,omitempty"`             // Hold Time in seconds, 0 or 3..65535 (0 with keepalive_sec 0 = 90; 0 with keepalive_sec > 0 stays 0 on the group, while member sessions inheriting 0 default to 90)
-	KeepaliveSec        uint32            `protobuf:"varint,6,opt,name=keepalive_sec,json=keepaliveSec,proto3" json:"keepalive_sec,omitempty"`            // KEEPALIVE interval in seconds (< hold_time_sec when hold_time_sec > 0; 0 = hold_time_sec / 3, or 30 when hold_time_sec is 0)
+	HoldTimeSec         uint32            `protobuf:"varint,5,opt,name=hold_time_sec,json=holdTimeSec,proto3" json:"hold_time_sec,omitempty"`             // Hold Time in seconds, 0 or 3..65535 (0 with keepalive_sec 0 = 90; 0 with keepalive_sec > 0 stays 0 on the group, while member sessions inheriting 0 default to 90; a member session uses the smaller of this and the peer's Hold Time)
+	KeepaliveSec        uint32            `protobuf:"varint,6,opt,name=keepalive_sec,json=keepaliveSec,proto3" json:"keepalive_sec,omitempty"`            // KEEPALIVE interval in seconds (< hold_time_sec when hold_time_sec > 0; 0 = hold_time_sec / 3, or 30 when hold_time_sec is 0; a third of a shorter negotiated Hold Time)
 	ConnectRetrySec     uint32            `protobuf:"varint,7,opt,name=connect_retry_sec,json=connectRetrySec,proto3" json:"connect_retry_sec,omitempty"` // ConnectRetry timer in seconds (0 = 5)
 	Families            []string          `protobuf:"bytes,8,rep,name=families,proto3" json:"families,omitempty"`                                         // Default address families for members that list none
 	EbgpMultihop        uint32            `protobuf:"varint,9,opt,name=ebgp_multihop,json=ebgpMultihop,proto3" json:"ebgp_multihop,omitempty"`            // eBGP multihop TTL, 0..255 (0 = disabled)
@@ -2357,8 +2360,8 @@ type BgpPeerGroupConfig struct {
 	Bfd                 *BgpPeerBfdConfig `protobuf:"bytes,13,opt,name=bfd,proto3" json:"bfd,omitempty"`
 	ImportPolicies      []string          `protobuf:"bytes,14,rep,name=import_policies,json=importPolicies,proto3" json:"import_policies,omitempty"`                  // BgpPolicyService policy names evaluated on import
 	ExportPolicies      []string          `protobuf:"bytes,15,rep,name=export_policies,json=exportPolicies,proto3" json:"export_policies,omitempty"`                  // BgpPolicyService policy names evaluated on export
-	DefaultImportAction string            `protobuf:"bytes,16,opt,name=default_import_action,json=defaultImportAction,proto3" json:"default_import_action,omitempty"` // "accept" | "reject" (empty installs no group assignment when import_policies is empty, falling back to "global", and accepts unmatched routes otherwise)
-	DefaultExportAction string            `protobuf:"bytes,17,opt,name=default_export_action,json=defaultExportAction,proto3" json:"default_export_action,omitempty"` // "accept" | "reject" (empty installs no group assignment when export_policies is empty, falling back to "global", and accepts unmatched routes otherwise)
+	DefaultImportAction string            `protobuf:"bytes,16,opt,name=default_import_action,json=defaultImportAction,proto3" json:"default_import_action,omitempty"` // "accept" | "reject". A per-peer assignment takes precedence; otherwise an empty action with empty import_policies installs no group assignment (the global one applies), and import_policies with no default action accepts unmatched routes
+	DefaultExportAction string            `protobuf:"bytes,17,opt,name=default_export_action,json=defaultExportAction,proto3" json:"default_export_action,omitempty"` // "accept" | "reject". A per-peer assignment takes precedence; otherwise an empty action with empty export_policies installs no group assignment (the global one applies), and export_policies with no default action accepts unmatched routes
 	ConfigOwned         bool              `protobuf:"varint,18,opt,name=config_owned,json=configOwned,proto3" json:"config_owned,omitempty"`                          // Output only: declared in config file (PeerGroupPut / PeerGroupDelete refuse it)
 }
 
@@ -2527,7 +2530,7 @@ type BgpDynamicNeighborConfig struct {
 
 	Prefix          string `protobuf:"bytes,1,opt,name=prefix,proto3" json:"prefix,omitempty"`                                             // IPv4 or IPv6 CIDR range admitted dynamically (IPv4-mapped IPv6 refused)
 	PeerGroup       string `protobuf:"bytes,2,opt,name=peer_group,json=peerGroup,proto3" json:"peer_group,omitempty"`                      // Existing peer group name (TCP-AO auth is not supported on dynamic ranges)
-	MaxDynamicPeers uint32 `protobuf:"varint,3,opt,name=max_dynamic_peers,json=maxDynamicPeers,proto3" json:"max_dynamic_peers,omitempty"` // Concurrent peer cap for this prefix (0 = 64, max 4096)
+	MaxDynamicPeers uint32 `protobuf:"varint,3,opt,name=max_dynamic_peers,json=maxDynamicPeers,proto3" json:"max_dynamic_peers,omitempty"` // Dynamic peer admission limit for this range (0 = 64, max 4096). Excess peers are disconnected from OPENSENT onward; concurrent connections can exceed the limit
 	// Require import_policies or default_import_action="reject" on peer_group
 	// unless allow_open_import is true.
 	AllowOpenImport bool `protobuf:"varint,4,opt,name=allow_open_import,json=allowOpenImport,proto3" json:"allow_open_import,omitempty"`
