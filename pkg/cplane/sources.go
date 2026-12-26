@@ -809,6 +809,7 @@ func (t *sourceTracker) takenOutDueLocked(seqs []uint64) {
 			}
 		}
 		if first >= 0 {
+			kept[first].seq = 0
 			t.takenOut[key] = []condemnation{kept[first]}
 		}
 	}
@@ -984,13 +985,27 @@ func (t *sourceTracker) dueLocked(seqs ...uint64) bool {
 	if len(t.takenOut) > 0 {
 		t.takenOutDueLocked(seqs)
 	}
+	// Only a pending event can still be superseded. Once due, the
+	// highest generation for a key covers all its earlier removals.
 	found := false
-	for i := range t.condemned {
-		if slices.Contains(seqs, t.condemned[i].seq) {
-			t.condemned[i].due = true
-			found = true
+	due := map[string]int{}
+	kept := t.condemned[:0]
+	for _, c := range t.condemned {
+		if !c.due && slices.Contains(seqs, c.seq) {
+			c.due, found = true, true
 		}
+		if c.due {
+			c.seq = 0
+			if i, ok := due[c.key]; ok {
+				kept[i].gen = max(kept[i].gen, c.gen)
+				continue
+			}
+			due[c.key] = len(kept)
+		}
+		kept = append(kept, c)
 	}
+	clear(t.condemned[len(kept):])
+	t.condemned = kept
 	return found
 }
 
@@ -1489,6 +1504,7 @@ func (t *sourceTracker) takeDue(now time.Time, all bool) (due []condemnation, re
 		}
 		kept = append(kept, c)
 	}
+	clear(t.condemned[len(kept):])
 	t.condemned = kept
 	for key, c := range t.lossCondemned {
 		if all || c.due || !now.Before(c.at.Add(t.stale)) {
