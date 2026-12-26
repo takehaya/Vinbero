@@ -221,7 +221,7 @@ pointer がどこを指し得るかは、制御フローに沿って追います
 
 この検査は kernel の verifier より粗いところがあり、RO map に書かないコードを拒否することがあります。
 
-- `__noinline` の関数は、すべての呼び出し元についてまとめて 1 回だけ解析します。引数と戻り値は、すべての呼び出しにわたって合わせます。
+- `__noinline` の関数は、すべての呼び出し元で 1 つの解析状態を共有します。各呼び出しの引数と戻り値をそこに合わせ、状態が変わると関数の block を解析し直します。
 - stack の 8 byte より短い値は、追う定数でも pointer でもない数値として扱い、CO-RE の再配置で offset が書き換わる stack アクセスは位置不明として扱います。実行時にしか決まらない位置への store (添字が変数の配列など) は、stack のどの読み込みにも、前後を問わず届き得るものとして扱います。
 - context から読んだ値と、helper が stack に書いた byte は、pointer かもしれないものとして扱います。
 - callback として区別するのは、program が address を取る関数のうち、命令の順で最初の 63 個だけです。それより後の関数はどれでもあり得るものとして扱うので、64 個目以降の関数を callback にして呼び出し元の stack の pointer を渡すと、自分自身を呼ぶ関数として拒否されることがあります。
@@ -253,7 +253,7 @@ ELF が共有 map (RO と RW の両方) に `.values` などで中身を宣言�
 
 plugin 独自の map-in-map (`ARRAY_OF_MAPS` / `HASH_OF_MAPS`) の `.values` に共有 map を入れた ELF も、同じく拒否します。静的検査は内側の map への書き込みを外側の map への書き込みとみなすので、共有 map への書き込みを見落とすためです。plugin 独自の map は入れられます。plugin 独自の `PROG_ARRAY` の `.values` に `--program` 以外の program を入れた ELF も拒否します。load と検査の対象は `--program` だけだからです。
 
-1 つの ELF に複数の program を入れて別々の slot に名前で登録できますが、load と検査の対象は `--program` の 1 本だけです。複数の program が共有する `__noinline` の関数で引数から tail call 先の `PROG_ARRAY` を選ぶときは、1 つの program の中ではどの経路でも同じ定数を引数に直接渡し、関数の中でその引数によって分岐してください。そうすれば検査は program ごとに選ばれる側だけをたどります。引数が実行時に決まる値とみなされると、関数が参照するすべての `PROG_ARRAY` に tail call し得るものとして扱います。endpoint と headend の `PROG_ARRAY` が混ざればどの種類の slot でも拒否し、headend の 3 本の間だけなら headend の slot で通ります。次の値は実行時に決まる値として扱われます。
+1 つの ELF に複数の program を入れて別々の slot に名前で登録できますが、load と検査の対象は `--program` の 1 本だけです。複数の program が共有する `__noinline` の関数で引数から tail call 先の `PROG_ARRAY` を選ぶときは、1 つの program の中ではどの経路でも同じ定数を引数に直接渡し、関数の中でその引数によって分岐してください。そうすれば検査は program ごとに選ばれる側だけをたどります。引数が実行時に決まる値とみなされると、検査が到達する `bpf_tail_call` のたびに、その引数が持ち得るすべての `PROG_ARRAY` を宛先とし得るものとして扱います。endpoint と headend の `PROG_ARRAY` が混ざればどの種類の slot でも拒否し、headend の 3 本の間だけなら headend の slot で通ります。次の値は実行時に決まる値として扱われます。
 
 - 8 byte より短い stack の変数 (`volatile __u32` など) に入れた定数
 - 別の `__noinline` の関数が pointer を通して呼び出し元の stack に書き、その位置の前の値と合わさった定数 (`set_kind(&slot, 1)` など)

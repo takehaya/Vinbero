@@ -221,7 +221,7 @@ To decide where a pointer may point, the check follows it along the control flow
 
 The check is coarser than the kernel verifier in a few ways, so it can reject code that never writes to an RO map:
 
-- A `__noinline` function is analysed once for all its callers: its arguments and its return value are merged over every call.
+- A `__noinline` function has one analysis state for all its callers: each call's arguments and return value are merged into it, and the check visits its blocks again as that state grows.
 - On the stack, values shorter than 8 bytes are plain scalars, not followed constants or pointers, and CO-RE-relocated stack offsets count as unknown positions. A store at a position known only at run time (an array with a variable index) may be read back by any later or earlier read of the stack.
 - Values read from the context, and bytes a helper wrote to the stack, may be pointers.
 - Only the first 63 functions, in instruction order, whose address the program takes are told apart as callbacks. Any later one may be any of them, so a 64th function used as a callback with a pointer to its caller's stack can be rejected as a function that calls itself.
@@ -253,7 +253,7 @@ If an ELF declares contents for a shared map, RO or RW, with `.values` or simila
 
 An ELF that puts a shared map into the `.values` of the plugin's own map-in-map (`ARRAY_OF_MAPS` / `HASH_OF_MAPS`) is rejected the same way. The static check treats a write to an inner map as a write to the outer map, so it would miss a write to the shared map. The plugin's own maps may go in. An ELF that puts a program other than `--program` into the `.values` of the plugin's own `PROG_ARRAY` is also rejected, because only `--program` is validated and loaded.
 
-One ELF can hold several programs, each registered by name in a different slot; only `--program` is loaded and checked. When programs share a `__noinline` function that picks the `PROG_ARRAY` to tail-call into from an argument, pass the same constant directly as the argument on every path within one program and branch on that argument inside the function: the check then follows only the side each program picks. If the argument counts as known only at run time, the function is treated as tail-calling into every `PROG_ARRAY` it mentions (rejected in every slot kind when endpoint and headend `PROG_ARRAY`s are mixed; allowed in a headend slot when choosing only among the three headend `PROG_ARRAY`s). A value counts as known only at run time when it is:
+One ELF can hold several programs, each registered by name in a different slot; only `--program` is loaded and checked. When programs share a `__noinline` function that picks the `PROG_ARRAY` to tail-call into from an argument, pass the same constant directly as the argument on every path within one program and branch on that argument inside the function: the check then follows only the side each program picks. If the argument counts as known only at run time, each `bpf_tail_call` the check reaches is treated as possibly targeting every `PROG_ARRAY` the argument may hold (rejected in every slot kind when endpoint and headend `PROG_ARRAY`s are mixed; allowed in a headend slot when choosing only among the three headend `PROG_ARRAY`s). A value counts as known only at run time when it is:
 
 - a constant held in a stack variable shorter than 8 bytes (such as `volatile __u32`);
 - a constant written to the caller's stack through a pointer by another `__noinline` function (`set_kind(&slot, 1)`, merged with the slot's previous value);
