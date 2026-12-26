@@ -66,6 +66,8 @@ RD と RT は、どちらも `管理者:番号` の形で書きます。config�
 
 route policy では、`ext_community` の defined set の entry と `ext_community` action の値を、`rt:` か `soo:` に続けて上の形で書きます (例: `rt:70000:100`)。GoBGP は set の entry と `remove` の値を正規表現として扱い、値を表示した文字列と比べます。この文字列では、4-octet AS は点で区切った形 (`1.4464:100`) になります。そこで、上の形で 1 つの値を表す entry は、その値にだけ一致します。vinbero がその値の文字列を、前後を固定し、点をエスケープして GoBGP に渡すためです。`rt:70000:100` と `rt:1.4464:100` は同じ route target に一致し、`rt:1.1:200` の点は `101:200` には一致しません。それ以外の entry は正規表現として GoBGP にそのまま渡り、この文字列と比べられます。正規表現の中では、4-octet AS を点で区切り、点をエスケープして書きます (`rt:^1\.4464:.*$`)。数だけの entry (`rt:70000`) は GoBGP の 32 bit の community の形で、2-octet AS と番号に分けて読みます (`1:4464`)。1 つの値の形をしていても正しい値でない entry は正規表現のまま GoBGP に渡り、点は任意の 1 文字に一致します (`rt:1.2.3:100` は `10203:100` に一致します)。点を含まず、どの値も一致しえない entry と `remove` の値は、API がエラーにします。数字とコロン 1 つで正しい値でないもの (範囲外の数 `rt:70000:70000` や余分な 0 の `rt:065000:1`) と、32 bit に収まらない数だけのもの (`rt:4294967296`) がこれに当たります。config か `state.json` にこのような entry があれば、vinberod は書いたとおりに読み込み、起動時に set か policy ごとに 1 つ警告を出します。`add` と `replace` の値は文字列と比べず値そのものを表すので、binding のほかで書く RT と同じく余分な 0 を落として読みます。一覧には entry を書いたとおりに表示します。以前の版の vinberod は、65535 を超える AS を 10 進で書いた `add` と `replace` の値 (`rt:70000:100`) を受け付けず、そのような値を持つ `state.json` からは起動しません。また、その版では set の entry `rt:70000:100` はふたたびどの値にも一致しません。以前の版に戻す前に、これらの値を点で区切った形 (`rt:1.4464:100`) で書き直してください。
 
+`ext_community` の `remove` は、条件に合う transitive な拡張コミュニティだけを取り除きます。経路の origin validation の結果など、non-transitive な拡張コミュニティは残ります。
+
 ### Vinbero での実装
 
 この区別とインストールを、Vinbero は次の役割分担で組んでいます。
@@ -262,7 +264,7 @@ SR Policy は path の定義で、{color, endpoint} で識別します (RFC 9256
 
 candidate は BGP で運ぶときは NLRI {distinguisher, color, endpoint} と Tunnel Encapsulation 属性で表します (RFC 9830, SAFI 73)。distinguisher は同じ {color, endpoint} に対する複数の出し手を区別します。
 
-BGP で受けた candidate は複数の Segment List を持てます。Vinbero が使う Segment List は、すべての segment が Type B (SRv6 SID) で、その SID が global scope の IPv6 unicast アドレスであるもの (IPv4 の SID、`::`、loopback、link-local、multicast、IPv4-mapped は不可) だけです。ほかの segment を 1 つでも含む list は、list ごと invalid にします (RFC 9256 §5.1)。残りの segment だけに縮めて使うことはしません。`<P1, adjacency, PE>` を `<P1, PE>` として入れると、traffic が送り手の求めた経路を外れるからです。Type A の segment は SR-MPLS の label で、SRv6 の headend は運べません。Type C〜H も SR-MPLS の segment で、node か adjacency を名指し、その SR-MPLS SID を持つこともあります。Type I〜K は IPv6 の node か adjacency を名指し、その SRv6 SID を持つこともあります (RFC 9831)。SID がなければ、解決には Vinbero の持たない topology database が要ります。weight が 0 の list と、segment を持たない list も invalid です。candidate は残りの list で続き、有効な list が 1 つも残らない candidate は選ばれず、preference が次の candidate が選ばれます。GoBGP は Type C〜K の segment を decode しないので、Type I〜K の segment が持つ SRv6 SID も使いません。GoBGP はそうした segment を含む Tunnel Encapsulation 属性を捨て (RFC 7606 の attribute discard)、session は保ちます。このため、その candidate は list を 1 つも持たずに届き、ほかの list が有効でも選ばれません。RFC 9830 §5 はここで treat-as-withdraw を求めています。candidate は選ばれないので転送は同じになりますが、一覧には残ります。Preference sub-TLV も属性とともに失われるので、preference は既定値で示されます。`SrPolicyList` は、各 candidate の元になる経路について、使わない list を理由とともに `invalid_segment_lists` に示します (`vinbero sr-policy list` では `INVALID_LISTS` 列)。vinberod は、この headend に宛てた受信経路の使わない list を、経路が初めて持ってきたときと変わったときに log に出します。graceful restart なしで peer が落ちた後など、withdraw の後に経路が改めて広告されたときにも出します。SID の検証を求める segment の V-flag には従いません。Type B だけの list はこれまでどおり使います。
+BGP で受けた candidate は複数の Segment List を持てます。Vinbero が使う Segment List は、すべての segment が Type B (SRv6 SID) で、その SID が global scope の IPv6 unicast アドレスであるもの (IPv4 の SID、`::`、loopback、link-local、multicast、IPv4-mapped は不可) だけです。ほかの segment を 1 つでも含む list は、list ごと invalid にします (RFC 9256 §5.1)。残りの segment だけに縮めて使うことはしません。`<P1, adjacency, PE>` を `<P1, PE>` として入れると、traffic が送り手の求めた経路を外れるからです。Type A の segment は SR-MPLS の label で、SRv6 の headend は運べません。Type C〜H も SR-MPLS の segment で、node か adjacency を名指し、その SR-MPLS SID を持つこともあります。Type I〜K は IPv6 の node か adjacency を名指し、その SRv6 SID を持つこともあります (RFC 9831)。SID がなければ、解決には Vinbero の持たない topology database が要ります。weight が 0 の list と、segment を持たない list も invalid です。candidate は残りの list で続き、有効な list が 1 つも残らない candidate は選ばれず、preference が次の candidate が選ばれます。GoBGP は各 segment の長さを検査します。Type C〜K の segment や、type の番号が未割り当ての segment があれば、list 全体を一まとまりのバイト列として保持します。Vinbero はその list を使いません。Type I〜K の segment が SRv6 SID を持つ場合も同じです。ほかの list と preference はそのまま使え、BGP session も続きます。`SrPolicyList` は、各 candidate の元になる経路について、使わない list を理由とともに `invalid_segment_lists` に示します (`vinbero sr-policy list` では `INVALID_LISTS` 列)。vinberod は、この headend に宛てた受信経路の使わない list を、経路が初めて持ってきたときと変わったときに log に出します。graceful restart なしで peer が落ちた後など、withdraw の後に経路が改めて広告されたときにも出します。SID の検証を求める segment の V-flag には従いません。Type B だけの list はこれまでどおり使います。
 
 ### active の選び方
 
@@ -535,7 +537,7 @@ MUP は経路の種類で役割が分かれ、方向ごとにペアになりま�
 
 - T1ST (session transformed type 1): per-UE の downlink セッションです。UE prefix・TEID・QFI・gNB endpoint を運び、MUP-PE が消費します。
 - T2ST (session transformed type 2): uplink の aggregate セッションです。endpoint と可変長の TEID prefix を運び、MUP-GW が消費します。
-- ISD (interwork segment discovery): interwork segment の到達性です。MUP-GW が広報し、T1ST の SID 解決に使います。
+- ISD (interwork segment discovery): interwork segment の到達性です。MUP-GW が広報し、T1ST の SID 解決に使います。GoBGP v3.6 や v3.7 のようにアドレス全体を送る peer もあります。GoBGP は prefix の後ろの余分な octet を無視し、送信時には prefix に必要な octet だけを送ります。どちらの形式で withdraw を受けても同じ経路を取り消します。指定された prefix 長に必要な octet が足りない場合はエラーです。GoBGP v3.6 と v3.7 は、短い形式を受け取れません。prefix がアドレス全体より短い ISD を受けると、その session の MUP を無効にします。このような ISD は policy で止めて、送らないでください。T1ST でもアドレス全体を送ります。UE の prefix がアドレス全体より短いと、draft の形式と見分けられず、TEID を誤って読みます。この版の peer には host prefix で送らせてください。
 - DSD (direct segment discovery): direct segment の到達性で、MUP Extended Community の segment id を持ちます。MUP-PE が広報し、T2ST の SID 解決に使います。
 
 ペアは downlink が T1ST + ISD、uplink が T2ST + DSD です。T1ST は TEID を exact 値で運びますが、T2ST は TEID を可変長 prefix で運び (EndpointAddressLength が endpoint と TEID の有効ビットを覆う)、1 経路で TEID 範囲を集約できます。これが uplink の data plane の選択を決めます。
@@ -642,6 +644,10 @@ Vinbero は経路や SR Policy を受け取るだけでなく、広報もでき�
   - 相手が戻るときに両側が同時に接続すると、この node から張った接続で session が確立した後に、相手からの接続も届くことがあります。GoBGP はこの接続を最大 5 秒保留し、その間に相手が閉じれば、接続の衝突 (RFC 4271 Section 6.8) とみなして session と stale の経路を保ちます。相手が閉じなければ、前の TCP が切れたことに気付かないまま相手が再起動したとみなし (RFC 4724 Section 4.2)、session を新しい接続に切り替えます。前の再起動から stale のまま残っている経路は、このとき消えます。
 
 上がらない neighbor があると、その neighbor の End-of-RIB を `restart_time_sec` まで待ちます。その間、他の neighbor への新しい経路の広告も遅れます (前回の経路は相手が保っています)。`admin_down: true` の neighbor は、この node の広告でも、受け直さなかった entry を消す前でも待ちません。session を開かないからです。上の時間のうちに有効にすると、その時点で足した neighbor と同じく、そこから再起動の処理に加わります。entry を消す前には、そのときも待ちません。
+
+## GoBGP の MRT dump
+
+Vinbero が使う GoBGP fork で MRT dump をローテーションするとき、Go の時刻レイアウトとして扱うのは `mrt-dump.config.file-name` の最後のファイル名だけです。`/var/log/bgp-20261225/20060102.dump` なら、ディレクトリ名の `bgp-20261225` は変わりません。ローテーションしない table dump ではファイル名も指定どおりです。これは `gobgpd` の設定で、`vinberod` にこの設定項目はありません。
 
 ## 今後の BGP SRv6 サービス
 
