@@ -518,6 +518,7 @@ func (s *Server) Setup() {
 
 	// FDB service (list, create/delete static entries)
 	fdbServer := NewFdbServer(s.mapOps)
+	fdbServer.logger = s.logger
 	path, handler = vinberov1connect.NewFdbServiceHandler(fdbServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered FdbService", zap.String("path", path))

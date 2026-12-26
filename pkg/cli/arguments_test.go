@@ -166,3 +166,25 @@ func TestPositionalArgumentsReachTheRequest(t *testing.T) {
 			rpc: get, want: &v1.HeadendGroupGetRequest{GroupId: 7}},
 	})
 }
+
+// urfave/cli reads no flag after a positional, so `release PREFIX --help`
+// would release PREFIX and send --help as another prefix. It is refused
+// before anything is released.
+func TestSidHoldReleaseRefusesATrailingFlag(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		http.Error(w, "test server", http.StatusTeapot)
+	}))
+	defer srv.Close()
+	app := NewApp()
+	app.Writer = io.Discard
+	app.ExitErrHandler = func(*cli.Context, error) {} // the default exits the process
+	err := app.Run([]string{"vinbero", "-s", srv.URL, "sid", "hold", "release", "fd00::1/128", "--help"})
+	if err == nil || !strings.Contains(err.Error(), "--help") {
+		t.Errorf("release with a trailing --help: err = %v, want a refusal naming it", err)
+	}
+	if requests.Load() != 0 {
+		t.Errorf("release with a trailing --help sent %d request(s), want none", requests.Load())
+	}
+}
