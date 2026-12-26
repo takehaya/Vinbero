@@ -1,0 +1,70 @@
+# containerlab topology for the evpn-rt5-irb-2site interop scenario.
+#
+# The example "Routing between subnets with RT5 and IRB" of
+# docs/design/en/srv6_bgp.md, run as written: two Vinbero PEs with one subnet
+# each, routed between over SRv6 by EVPN RT5 (the subnets) and RT2 (the hosts)
+# into the L3 VRF `blue`, with a symmetric IRB gateway on each bridge.
+#
+#   host1 --- pe1 ======= core ======= pe2 --- host2
+#   10.1.0.10/24   (Vinbero PE)    (Vinbero PE)   10.2.0.20/24
+#   gw 10.1.0.1    br100, bd 100   br200, bd 200  gw 10.2.0.1
+#
+# Both PEs are in AS 65000 and peer iBGP over their loopbacks. `core` is a
+# plain IPv6 router. Each host's default route (which replaces the one of
+# containerlab's management port eth0) points at its gateway, so
+# every packet between them goes through both gateways.
+name: evpn-rt5-irb-2site
+
+topology:
+  nodes:
+    host1:
+      kind: linux
+      image: alpine:3.20
+      exec:
+        - ip link set eth1 address aa:bb:cc:00:01:10
+        - ip addr add 10.1.0.10/24 dev eth1
+        - ip link set eth1 up
+        - ip route replace default via 10.1.0.1 dev eth1
+
+    pe1:
+      kind: linux
+      image: vinbero-interop:latest
+      binds:
+        - pe1/vinbero.yml:/vinbero.yml
+        - pe1/start.sh:/start.sh
+      exec:
+        - bash /start.sh
+
+    core:
+      kind: linux
+      image: alpine:3.20
+      binds:
+        - core/start.sh:/start.sh
+      exec:
+        - sh /start.sh
+
+    pe2:
+      kind: linux
+      image: vinbero-interop:latest
+      binds:
+        - pe2/vinbero.yml:/vinbero.yml
+        - pe2/start.sh:/start.sh
+      exec:
+        - bash /start.sh
+
+    host2:
+      kind: linux
+      image: alpine:3.20
+      exec:
+        - ip link set eth1 address aa:bb:cc:00:02:20
+        - ip addr add 10.2.0.20/24 dev eth1
+        - ip link set eth1 up
+        - ip route replace default via 10.2.0.1 dev eth1
+
+  links:
+    # Host <-> PE customer ports (one bridge domain on each PE).
+    - endpoints: [host1:eth1, pe1:eth2]
+    - endpoints: [host2:eth1, pe2:eth2]
+    # Provider underlay: pe1 <-> core <-> pe2.
+    - endpoints: [pe1:eth1, core:eth1]
+    - endpoints: [pe2:eth1, core:eth2]

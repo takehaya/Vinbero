@@ -101,6 +101,7 @@ jobs:
           - sr-policy-2site      # color-based SR Policy steering (local + multi-hop chain)
           - sr-policy-bgp-2site  # SR Policy learned over BGP (SAFI 73)
           - evpn-2site           # EVPN RT2 (MAC/IP) L2VPN over BGP (SAFI 70)
+          - evpn-rt5-irb-2site   # EVPN RT5 + IRB routing between subnets (guide example)
           - evpn-multihoming     # EVPN RT4 multi-homing: DF election + split-horizon
           - mup-2site            # BGP MUP (SAFI 85): controller advertises, gateway applies
           - mup-2site-multivrf   # per-VRF MUP uplink: two VPNs share one N3 endpoint + TEID

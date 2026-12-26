@@ -1,0 +1,35 @@
+# vinbero.yml of PE 1: the configuration of "Example: BGP L3VPN and EVPN
+# setup" in docs/design/en/getting_started.md, with this PE's router_id,
+# next_hop, locator prefix and neighbor. eth0 is containerlab's management
+# port here, so the underlay is eth1 and the host port eth2. The logger block
+# only makes the log plain text for CI.
+internal:
+  devices: [eth1, eth2] # eth1: underlay, eth2: L2 customer
+  bpf:
+    device_mode: generic
+  server:
+    bind: "127.0.0.1:8080"
+  logger:
+    level: info
+    format: text
+    no_color: true
+bgp:
+  global:
+    local_asn: 65000
+    router_id: "10.0.0.1"
+    listen_port: 179          # default -1 does not listen on TCP
+    source_locator: LOC1
+    auto_advertise: true      # export VRF routes as VPNv4/VPNv6
+    evpn_auto_advertise: true # export bridge FDB and flood SID as EVPN RT2/RT3
+    next_hop: "2001:db8::1"   # loopback IPv6 of this PE
+  locators:
+    - name: LOC1
+      prefix: fd00:1::/48
+      block_len: 32
+      node_len: 16
+      function_len: 16
+      argument_len: 64
+  peers:
+    - neighbor: "2001:db8::2"
+      peer_asn: 65000
+      families: [vpnv4, evpn]
