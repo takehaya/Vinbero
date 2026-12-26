@@ -69,15 +69,13 @@ func (l *LocalSIDSet) usableFor(owner bpf.OwnerTag, want LocalSID, generation ui
 
 // allocateSID hands out a SID for want that is not held or in use for
 // another identity (R16p-1).
-func (l *LocalSIDSet) allocateSID(owner bpf.OwnerTag, want LocalSID) (netip.Addr, error) {
+func (l *LocalSIDSet) allocateSID(owner bpf.OwnerTag, want LocalSID) (netip.Addr, locator.Binding, error) {
 	if a, ok := l.alloc.(usableSIDAllocator); ok {
 		if usable := l.usableFor(owner, want, 0); usable != nil {
-			sid, _, err := a.AllocateUsableSID(want.Locator, nil, usable)
-			return sid, err
+			return a.AllocateUsableSID(want.Locator, nil, usable)
 		}
 	}
-	sid, _, err := l.alloc.AllocateSID(want.Locator, nil)
-	return sid, err
+	return l.alloc.AllocateSID(want.Locator, nil)
 }
 
 // reserveSID is allocateSID for a persistent SID under key (R16p-2). A key

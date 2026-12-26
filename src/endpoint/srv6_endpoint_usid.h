@@ -317,16 +317,25 @@ static __always_inline int usid_forward(struct xdp_md *ctx, const struct sid_aux
     return xdp_drop_stat(fib_drop_counter, data_end - data);
 }
 
+// The base End or End.T can advance to another local NEXT container.
+static __always_inline void usid_count_end(struct xdp_md *ctx, struct tailcall_ctx *tctx)
+{
+    if (!enable_stats || tctx->csid_end_seen)
+        return;
+    tctx->csid_end_seen = 1;
+    STATS_INC(STATS_CSID_END, ctx->data_end - ctx->data);
+}
+
 static __always_inline int process_end_un_core(
     struct xdp_md *ctx,
-    struct sid_function_entry *entry,
+    struct tailcall_ctx *tctx,
     struct sid_aux_entry *aux,
     int is_ut,
     int usid_fmt,
-    __u8 dispatch_type,
-    __u8 inner_proto,
     __u16 l3_offset)
 {
+    struct sid_function_entry *entry = &tctx->sid_entry;
+    __u8 dispatch_type = tctx->dispatch_type, inner_proto = tctx->inner_proto;
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct ipv6hdr *ip6h = (struct ipv6hdr *)(data + l3_offset);
@@ -349,6 +358,7 @@ static __always_inline int process_end_un_core(
         return XDP_PASS;
     }
 
+    usid_count_end(ctx, tctx);
     if (dispatch_type == DISPATCH_NOSRH) {
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))
@@ -387,13 +397,13 @@ static __always_inline enum usid_ua_shift_result usid_ua_try_shift(
 
 static __always_inline int process_end_ua_core(
     struct xdp_md *ctx,
-    struct sid_function_entry *entry,
+    struct tailcall_ctx *tctx,
     struct sid_aux_entry *aux,
     int usid_fmt,
-    __u8 dispatch_type,
-    __u8 inner_proto,
     __u16 l3_offset)
 {
+    struct sid_function_entry *entry = &tctx->sid_entry;
+    __u8 dispatch_type = tctx->dispatch_type, inner_proto = tctx->inner_proto;
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct ipv6hdr *ip6h = (struct ipv6hdr *)(data + l3_offset);
@@ -413,6 +423,7 @@ static __always_inline int process_end_ua_core(
         return usid_forward(ctx, aux, l3_offset,
                             ctx->ingress_ifindex, STATS_USID_DROP);
 
+    usid_count_end(ctx, tctx);
     if (dispatch_type == DISPATCH_NOSRH) {
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))

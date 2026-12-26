@@ -2111,3 +2111,86 @@ func TestReleaseOwnerStopsAtAFailedWrite(t *testing.T) {
 		t.Fatal("the retry left SIDs")
 	}
 }
+
+// A declaration whose first step fails -- the inventory cannot be written, or
+// a route naming a SID it leaves out cannot be withdrawn -- still confirms the
+// SIDs it declares, and one refused as a whole confirms none.
+func TestDeclaredSIDSurvivesAFailedWithdrawalAfterAReplacement(t *testing.T) {
+	kept, changed := selfDecl("main", 33, 0), selfDecl("main", 34, 0)
+	gone := LocalSID{Name: "gone", Locator: "main", Slot: 33, ArgumentLen: 16}
+	for name, tc := range map[string]struct {
+		declared []LocalSID
+		behind   bool // the inventory is behind and cannot be written
+		held     bool
+	}{
+		"withdrawal fails":   {declared: []LocalSID{kept}, held: true},
+		"with a change":      {declared: []LocalSID{changed}, held: true},
+		"inventory fails":    {declared: []LocalSID{kept}, behind: true, held: true},
+		"declared twice":     {declared: []LocalSID{kept, kept}},
+		"one out of scope":   {declared: []LocalSID{kept, {Name: "b", Locator: "nowhere", Slot: 33}}},
+		"both, out of scope": {declared: []LocalSID{kept, {Name: "b", Locator: "nowhere", Slot: 33}}, behind: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newHandoverFixture(t)
+			ops, advertisements := handoverOps(t, f)
+			advertisements.adv = &fakeAdvertiser{failWithdraw: "10.7.0.0/24"}
+			applySIDs(t, ops, 1, kept, gone)
+			applyRoutes(t, ops, 2, vpnRoute("10.7.0.0/24", byName(f.apply([]LocalSID{kept, gone}), "gone").SID.String()))
+			f.set.MarkAwaitingRedeclare(ownerA, time.Now())
+			if tc.behind {
+				f.set.mu.Lock()
+				f.set.behind = true
+				f.set.mu.Unlock()
+				f.store.sids.write = scriptedInventoryWrites("fail")
+			}
+			if err := ops.applyTransaction(&applyTxn{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID, sids: tc.declared, seq: 3}); err == nil {
+				t.Fatal("the declaration was applied")
+			}
+			f.store.sids.write = writeFileAtomic
+			if _, err := f.set.ReleaseUnadoptedIf(ownerA, AllocatedSID.unadopted, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, held := f.set.live[ownerA]["self"]; held != tc.held {
+				t.Fatalf("the declared SID is there: %v, want %v", held, tc.held)
+			}
+		})
+	}
+}
+
+// A SID kept from a replaced instance that the new one declares, unchanged or
+// with another slot, serves on, wherever a SID that cannot be applied comes in
+// the same set and whether or not the inventory is stored.
+func TestDeclaredSIDSurvivesAFailingOneAfterAReplacement(t *testing.T) {
+	kept := LocalSID{Name: "m", Locator: "main", Slot: 33, AuxRaw: []byte{1, 2}, DecapVRF: "tenant-b"}
+	changed := LocalSID{Name: "changed", Locator: "main", Slot: 35}
+	for _, failing := range []string{"a", "z"} {
+		for _, stored := range []bool{true, false} {
+			t.Run(fmt.Sprintf("failing=%s/stored=%t", failing, stored), func(t *testing.T) {
+				set := newHandoverFixture(t).set
+				if !stored {
+					set = NewLocalSIDSet(inventoryAllocator(t), newFakeSIDOps(), newFakeGrantOps(), byIfindex(decapResolver))
+				}
+				installed, _, err := set.Apply(ownerA, []LocalSID{kept, changed}, unlimited)
+				if err != nil {
+					t.Fatal(err)
+				}
+				before, address := byName(installed, "m"), byName(installed, "changed").SID
+				set.MarkAwaitingRedeclare(ownerA, time.Now())
+				changed.Slot = 36
+				declared := []LocalSID{{Name: failing, Locator: "nowhere", Slot: 34}, kept, changed}
+				if _, _, err := set.Apply(ownerA, declared, unlimited); err == nil {
+					t.Fatal("a declaration naming an unregistered locator was accepted")
+				}
+				if _, err := set.ReleaseUnadoptedIf(ownerA, AllocatedSID.unadopted, nil); err != nil {
+					t.Fatal(err)
+				}
+				if live := set.live[ownerA]["m"]; live.SID != before.SID || !live.matches(kept) {
+					t.Fatalf("the SID declared unchanged is %+v, want %+v", live, before)
+				}
+				if live := set.live[ownerA]["changed"]; live.SID != address {
+					t.Fatalf("the SID declared with another slot is %+v, want it at %v", live, address)
+				}
+			})
+		}
+	}
+}

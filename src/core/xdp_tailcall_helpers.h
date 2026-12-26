@@ -4,6 +4,7 @@
 // This file must be included AFTER xdp_map.h (needs map declarations).
 // xdp_tailcall.h defines the struct/constants; this file provides the helpers.
 
+#include <stdbool.h>
 #include <linux/ipv6.h>
 #include <bpf/bpf_endian.h>
 
@@ -12,18 +13,22 @@
 
 // ========== Context Helpers ==========
 
-// Write endpoint context (used by both localsid and nosrh dispatchers).
-// `slot` is the tail-call index (= entry->action).
-static __always_inline int tailcall_ctx_write_sid(
+// Write the context of an endpoint. `slot` is the tail-call index
+// (= entry->action). `first_endpoint` is false when another endpoint has
+// already run on this packet (endpoint_handoff).
+static __always_inline int tailcall_ctx_write_sid_step(
     struct sid_function_entry *entry,
     __u16 l3_offset,
     __u8 dispatch_type,
     __u8 inner_proto,
-    __u8 slot)
+    __u8 slot,
+    bool first_endpoint)
 {
     __u32 key = TAILCALL_CTX_KEY;
     struct tailcall_ctx *tctx = bpf_map_lookup_elem(&tailcall_ctx_map, &key);
     if (!tctx) return -1;
+    if (enable_stats && first_endpoint)
+        tctx->csid_end_seen = 0;
     tctx->l3_offset = l3_offset;
     tctx->dispatch_type = dispatch_type;
     tctx->inner_proto = inner_proto;
@@ -31,6 +36,18 @@ static __always_inline int tailcall_ctx_write_sid(
     tctx->flow_hash = 0; // never carry a previous packet's hash into an endpoint
     __builtin_memcpy(&tctx->sid_entry, entry, sizeof(*entry));
     return 0;
+}
+
+// The same for the first endpoint of a packet (the localsid and nosrh
+// dispatchers).
+static __always_inline int tailcall_ctx_write_sid(
+    struct sid_function_entry *entry,
+    __u16 l3_offset,
+    __u8 dispatch_type,
+    __u8 inner_proto,
+    __u8 slot)
+{
+    return tailcall_ctx_write_sid_step(entry, l3_offset, dispatch_type, inner_proto, slot, true);
 }
 
 // Whether a packet without an SRH (DISPATCH_NOSRH) whose IPv6 Next Header

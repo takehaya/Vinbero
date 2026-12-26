@@ -88,6 +88,7 @@ type LocalSID struct {
 
 // AllocatedSID is what a declared local SID turned into.
 type AllocatedSID struct {
+	binding   locator.Binding
 	Name      string
 	SID       netip.Addr
 	Locator   string
@@ -123,10 +124,13 @@ type AllocatedSID struct {
 	// restart peers may still route to it. What a declaration changes at the
 	// same address keeps the mark.
 	restored bool
-	// awaitingRedeclare marks a persistent SID kept across a live strict-input
-	// config replacement so expireRestored bounds its lifetime if the
-	// replacement instance never redeclares it.
+	// awaitingRedeclare marks a SID the running instance has not declared,
+	// kept across the replacement of an instance or a lost input. keptSince
+	// is when a registration first kept it (outputs_kept.go), which bounds
+	// it; it is zero for one that an earlier run left and no instance
+	// declared since, which the restart's decision bounds (expireRestored).
 	awaitingRedeclare bool
+	keptSince         time.Time
 	// generation tells apart the SIDs one name has held across handovers
 	// (localsid_drain.go); it picks the reservation key.
 	generation uint32
@@ -324,7 +328,10 @@ func (l *LocalSIDSet) checkLocalSIDQuota(owner bpf.OwnerTag, declared, quota int
 // which would then be decapsulated into the new VRF. The whole declaration is
 // refused and the existing SID stays as it is; the plugin declares the new
 // binding under a new name (a new address) and drops the old name once its
-// routes have moved.
+// routes have moved. A SID kept from a replaced instance is not refused:
+// nothing the plugin declares holds it any more, and applyVolatileDesiredLocked
+// removes it and allocates another address, the one a flush at the
+// registration would have led to.
 func (l *LocalSIDSet) checkDecapVRFKept(owner bpf.OwnerTag, desired []LocalSID) error {
 	if l.inventory != nil {
 		// Persistent trackers hand a DecapVRF change over to a fresh SID
@@ -335,7 +342,7 @@ func (l *LocalSIDSet) checkDecapVRFKept(owner bpf.OwnerTag, desired []LocalSID) 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, want := range desired {
-		if got, held := l.live[owner][want.Name]; held && got.decapVRF != want.DecapVRF {
+		if got, held := l.live[owner][want.Name]; held && !got.keptFromReplaced() && got.decapVRF != want.DecapVRF {
 			return fmt.Errorf("%w: %q decapsulates into %q, not %q; declare it under a new name",
 				ErrDecapVRFChanged, want.Name, got.decapVRF, want.DecapVRF)
 		}
@@ -437,7 +444,7 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 		return AllocatedSID{}, err
 	}
 	updated := AllocatedSID{
-		Name: name, SID: got.SID, Locator: want.Locator, Structure: st,
+		binding: got.binding, Name: name, SID: got.SID, Locator: want.Locator, Structure: st,
 		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...),
 		decapVRF: want.DecapVRF, argumentLen: want.ArgumentLen, prefixLen: prefixLen, auxIndex: auxIndex,
 	}
@@ -446,6 +453,18 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 	l.mu.Unlock()
 	_ = l.changed(updated.decapVRF, nil)
 	return updated, nil
+}
+
+// Only the allocation returned to this writer can be released after a
+// forced locator replacement. Older allocators use address-only releases.
+func (l *LocalSIDSet) releaseAllocation(sid netip.Addr, b locator.Binding) {
+	if a, ok := l.alloc.(interface {
+		ReleaseBinding(netip.Addr, locator.Binding)
+	}); ok {
+		a.ReleaseBinding(sid, b)
+		return
+	}
+	l.alloc.ReleaseSID(sid)
 }
 
 func (l *LocalSIDSet) allocateAndInstall(
@@ -458,7 +477,7 @@ func (l *LocalSIDSet) allocateAndInstall(
 	if err != nil {
 		return AllocatedSID{}, err
 	}
-	sid, err := l.allocateSID(owner, want)
+	sid, binding, err := l.allocateSID(owner, want)
 	if err != nil {
 		return AllocatedSID{}, fmt.Errorf("local sid %q: allocate from %q: %w", name, want.Locator, err)
 	}
@@ -467,18 +486,18 @@ func (l *LocalSIDSet) allocateAndInstall(
 		if errors.Is(err, errInstallEntryStranded) {
 			l.mu.Lock()
 			current[name] = AllocatedSID{
-				Name: name, SID: sid, Locator: want.Locator, Structure: st,
+				binding: binding, Name: name, SID: sid, Locator: want.Locator, Structure: st,
 				slot: want.Slot, decapVRF: want.DecapVRF,
 				argumentLen: want.ArgumentLen, prefixLen: prefixLen, stranded: true,
 			}
 			l.mu.Unlock()
 			return AllocatedSID{}, err
 		}
-		l.alloc.ReleaseSID(sid)
+		l.releaseAllocation(sid, binding)
 		return AllocatedSID{}, err
 	}
 	allocated := AllocatedSID{
-		Name: name, SID: sid, Locator: want.Locator, Structure: st,
+		binding: binding, Name: name, SID: sid, Locator: want.Locator, Structure: st,
 		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...),
 		decapVRF: want.DecapVRF, argumentLen: want.ArgumentLen, prefixLen: prefixLen, auxIndex: auxIndex,
 	}
@@ -514,6 +533,7 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 		return nil, res, err
 	}
 
+	l.confirmDeclared(owner, byName)
 	if err := l.sweepLeftovers(owner); err != nil {
 		return nil, res, err
 	}
@@ -521,6 +541,45 @@ func (l *LocalSIDSet) Apply(owner bpf.OwnerTag, desired []LocalSID, quota int) (
 		return l.applyPersistent(owner, byName, names)
 	}
 	return l.applyVolatileLocked(owner, byName, names)
+}
+
+// ConfirmDeclared is what Apply does first with a set it accepts, for a
+// caller with steps of its own before Apply that can fail: a withdrawal, or a
+// write of the inventory.
+func (l *LocalSIDSet) ConfirmDeclared(owner bpf.OwnerTag, desired []LocalSID, quota int) {
+	l.opMu.Lock()
+	defer l.opMu.Unlock()
+	if byName, _, err := l.prepareDesired(owner, desired, quota); err == nil {
+		l.confirmDeclared(owner, byName)
+	}
+}
+
+// confirmDeclared ends the wait of each of owner's SIDs kept from a replaced
+// instance (MarkAwaitingRedeclare) whose name desired declares, as it serves
+// or with a change. It does so before anything in the set is applied: what
+// fails must not leave a declared SID to expire, and a change that is not
+// applied yet is tried again with the set. Without an inventory another decap
+// VRF is another SID, and the kept one waits on (checkDecapVRFKept). One an
+// earlier run of the daemon left has its entry checked first (adoptPinned).
+// Caller holds opMu.
+func (l *LocalSIDSet) confirmDeclared(owner bpf.OwnerTag, byName map[string]LocalSID) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	confirmed := make(map[string]bool)
+	for name, got := range l.live[owner] {
+		want, declared := byName[name]
+		if declared && !got.fromInventory && (l.inventory != nil || got.decapVRF == want.DecapVRF) {
+			confirmed[name] = true
+			got.declaredAgain()
+			l.live[owner][name] = got
+		}
+	}
+	// The name's older addresses wait with it.
+	for i := range l.draining[owner] {
+		if got := &l.draining[owner][i]; confirmed[got.Name] && !got.fromInventory {
+			got.declaredAgain()
+		}
+	}
 }
 
 func (l *LocalSIDSet) applyVolatileLocked(owner bpf.OwnerTag, byName map[string]LocalSID, names []string) ([]AllocatedSID, ApplyResult, error) {
@@ -577,7 +636,8 @@ func (l *LocalSIDSet) applyVolatileDesiredLocked(owner bpf.OwnerTag, current map
 			res.Updated++
 			continue
 		}
-		if held && got.Locator == want.Locator {
+		// Another decap VRF is another address (checkDecapVRFKept).
+		if held && got.Locator == want.Locator && got.decapVRF == want.DecapVRF {
 			updated, err := l.updateHeldSameLocator(owner, current, name, got, want)
 			if err != nil {
 				return nil, err
@@ -630,17 +690,6 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 	for _, got := range l.draining[owner] {
 		held[got.dispatchPrefix()] = struct{}{}
 	}
-	heldAddrs := make(map[netip.Addr]struct{})
-	for _, byName := range l.live {
-		for _, got := range byName {
-			heldAddrs[got.SID] = struct{}{}
-		}
-	}
-	for _, drains := range l.draining {
-		for _, got := range drains {
-			heldAddrs[got.SID] = struct{}{}
-		}
-	}
 	l.mu.Unlock()
 
 	entries, err := l.sids.ListSidFunctions()
@@ -648,12 +697,8 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 		return fmt.Errorf("local sid: list existing entries: %w", err)
 	}
 	prefixes := make([]string, 0, len(entries))
-	remaining := make(map[netip.Addr]int, len(entries))
 	for prefix := range entries {
 		prefixes = append(prefixes, prefix)
-		if p, err := netip.ParsePrefix(prefix); err == nil {
-			remaining[p.Masked().Addr()]++
-		}
 	}
 	sort.Strings(prefixes)
 
@@ -671,7 +716,9 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 		if err := l.sids.DeleteSidFunction(prefix, owner); err != nil {
 			return fmt.Errorf("local sid: sweep %s: %w", prefix, err)
 		}
-		l.releaseSweptAddress(prefix, heldAddrs, remaining)
+		// Leftovers have no allocation in this run. Removing the key
+		// updates the index. A reservation now at its address is another
+		// caller's, possibly taken just after the delete.
 	}
 
 	// Marked done only now. Setting it up front would turn one transient
@@ -682,26 +729,6 @@ func (l *LocalSIDSet) sweepLeftovers(owner bpf.OwnerTag) error {
 	l.swept[owner] = true
 	l.mu.Unlock()
 	return nil
-}
-
-// releaseSweptAddress gives back the function of a swept leftover entry,
-// which the daemon kept from new allocations at start because the entry was
-// installed (export.MarkInstalledSIDs). The function stays in use while a
-// live SID holds the address or another installed entry is still at it (a
-// different prefix length); remaining counts the entries left at each
-// address. The allocator ignores an address it has no binding for or that
-// is reserved.
-func (l *LocalSIDSet) releaseSweptAddress(prefix string, heldAddrs map[netip.Addr]struct{}, remaining map[netip.Addr]int) {
-	p, err := netip.ParsePrefix(prefix)
-	if err != nil || l.alloc == nil {
-		return
-	}
-	addr := p.Masked().Addr()
-	remaining[addr]--
-	if _, held := heldAddrs[addr]; held || remaining[addr] > 0 {
-		return
-	}
-	l.alloc.ReleaseSID(addr)
 }
 
 // ReleaseOwner removes every local SID an owner holds. It is what
@@ -715,7 +742,7 @@ func (l *LocalSIDSet) ReleaseOwner(owner bpf.OwnerTag) error {
 // each SID removal so concurrent strict input-loss escalation can stop a
 // sparing release before any local SID is removed ahead of sourced headends.
 func (l *LocalSIDSet) ReleaseOwnerIf(owner bpf.OwnerTag, allow func() bool) error {
-	return l.releaseOwnerIf(owner, allow, false)
+	return l.releaseOwnerIf(owner, allow, nil)
 }
 
 // ReleaseNotLeftIf is ReleaseOwnerIf but for the SIDs an earlier run of the
@@ -723,7 +750,13 @@ func (l *LocalSIDSet) ReleaseOwnerIf(owner bpf.OwnerTag, allow func() bool) erro
 // as after the restart, so expireRestored bounds it, and so does a held
 // drain; the other drains go on draining.
 func (l *LocalSIDSet) ReleaseNotLeftIf(owner bpf.OwnerTag, allow func() bool) error {
-	return l.releaseOwnerIf(owner, allow, true)
+	return l.releaseOwnerIf(owner, allow, AllocatedSID.leftByEarlierRun)
+}
+
+// ReleaseNotAwaitedIf is ReleaseOwnerIf but for the SIDs kept from the
+// instance a registration replaced, which go on waiting to be declared again.
+func (l *LocalSIDSet) ReleaseNotAwaitedIf(owner bpf.OwnerTag, allow func() bool) error {
+	return l.releaseOwnerIf(owner, allow, AllocatedSID.keptFromReplaced)
 }
 
 // leftByEarlierRun reports whether got was loaded from the inventory at
@@ -732,21 +765,31 @@ func (a AllocatedSID) leftByEarlierRun() bool {
 	return a.restored || a.fromInventory || a.awaitingRedeclare
 }
 
+// unadopted reports whether the running instance has not declared got.
+func (a AllocatedSID) unadopted() bool { return a.fromInventory || a.awaitingRedeclare }
+
+// keptFromReplaced reports whether got waits to be declared again since a
+// registration replaced the instance that declared it.
+func (a AllocatedSID) keptFromReplaced() bool { return a.unadopted() && !a.keptSince.IsZero() }
+
+// declaredAgain ends got's wait.
+func (a *AllocatedSID) declaredAgain() { a.awaitingRedeclare, a.keptSince = false, time.Time{} }
+
 // leftAt reports whether an earlier run's SID is at the address sid.
 func (a AllocatedSID) leftAt(sid netip.Addr) bool {
 	return a.restored && a.SID == sid
 }
 
 // toRelease is owner's current SIDs and the sorted names of those a release
-// removes. With keepLeft the ones an earlier run left are not among them and
-// wait to be declared again (ReleaseNotLeftIf).
-func (l *LocalSIDSet) toRelease(owner bpf.OwnerTag, keepLeft bool) (map[string]AllocatedSID, []string) {
+// removes. The ones keep names, if any, are not among them and wait to be
+// declared again (ReleaseNotLeftIf, ReleaseNotAwaitedIf).
+func (l *LocalSIDSet) toRelease(owner bpf.OwnerTag, keep func(AllocatedSID) bool) (map[string]AllocatedSID, []string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	current := l.live[owner]
 	names := make([]string, 0, len(current))
 	for name, got := range current {
-		if keepLeft && got.leftByEarlierRun() {
+		if keep != nil && keep(got) {
 			got.awaitingRedeclare = true
 			current[name] = got
 			continue
@@ -757,7 +800,7 @@ func (l *LocalSIDSet) toRelease(owner bpf.OwnerTag, keepLeft bool) (map[string]A
 	return current, names
 }
 
-func (l *LocalSIDSet) releaseOwnerIf(owner bpf.OwnerTag, allow func() bool, keepLeft bool) error {
+func (l *LocalSIDSet) releaseOwnerIf(owner bpf.OwnerTag, allow func() bool, keep func(AllocatedSID) bool) error {
 	l.opMu.Lock()
 	defer l.opMu.Unlock()
 	if allow != nil && !allow() {
@@ -771,7 +814,7 @@ func (l *LocalSIDSet) releaseOwnerIf(owner bpf.OwnerTag, allow func() bool, keep
 			return err
 		}
 	}
-	current, names := l.toRelease(owner, keepLeft)
+	current, names := l.toRelease(owner, keep)
 
 	var firstErr error
 	for _, name := range names {
@@ -807,7 +850,7 @@ func (l *LocalSIDSet) releaseOwnerIf(owner bpf.OwnerTag, allow func() bool, keep
 		l.mu.Unlock()
 	}
 	if allow == nil || allow() {
-		if err := l.releaseDrainingIf(owner, allow, keepLeft); err != nil && firstErr == nil {
+		if err := l.releaseDrainingIf(owner, allow, keep); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
@@ -1054,7 +1097,7 @@ func (l *LocalSIDSet) remove(owner bpf.OwnerTag, got AllocatedSID) error {
 	if err := l.removeEntry(owner, got); err != nil {
 		return err
 	}
-	l.alloc.ReleaseSID(got.SID)
+	l.releaseAllocation(got.SID, got.binding)
 	return nil
 }
 

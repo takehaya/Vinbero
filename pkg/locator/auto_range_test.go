@@ -151,8 +151,9 @@ func TestManager_WarnsGIBFunctionOncePerLocator(t *testing.T) {
 			t.Fatalf("pin %#x: %v", fn, err)
 		}
 	}
-	if err := m.Occupy("U", 0x13); err != nil {
-		t.Fatalf("Occupy: %v", err)
+	fn := uint32(0x13)
+	if _, _, err := m.AllocateUsableSID("U", &fn, func(netip.Prefix) error { return nil }); err != nil {
+		t.Fatalf("AllocateUsableSID: %v", err)
 	}
 	got := warnings(logs, "below the LIB band")
 	if len(got) != 1 || got[0].ContextMap()["function"] != "0x10" || got[0].ContextMap()["locator"] != "U" {

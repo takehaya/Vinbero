@@ -13,23 +13,15 @@ import (
 // underlying allocator state stays self-consistent.
 var ErrBindingExists = errors.New("locator: binding already recorded for SID")
 
-// Binding records which (locator, function) pair minted a given SID, so
-// SidFunctionDelete can return the function to the allocator. Phase 1
-// stores bindings in memory only; daemon restart loses them and the
-// operator is expected to re-create locators and SIDs via the control
-// plane. Phase 2 persists them through a BPF map (see plan §6-13).
+// Binding identifies an allocation. The table keeps outstanding reservations.
+// BindingOf also reports a live entry directly from the SID index.
 type Binding struct {
 	LocatorName string
 	Function    uint32
+	generation  uint64
 }
 
-// ListAll returns every recorded sid. Reserved for Phase 2 persistence
-// recovery (rebuild allocator bitmaps from the materialized bindings
-// after daemon restart). Implementation lives on the concrete type so
-// the interface stays minimal; callers go through *Manager.
-
-// BindingTable is the lookup surface used by the SID delete path. Safe
-// for concurrent use.
+// BindingTable holds outstanding reservations by address.
 type BindingTable interface {
 	Record(sid netip.Addr, b Binding) error
 	Lookup(sid netip.Addr) (Binding, bool)
@@ -42,6 +34,7 @@ type BindingTable interface {
 type inMemoryBindings struct {
 	mu       sync.RWMutex
 	bindings map[netip.Addr]Binding
+	change   func(netip.Addr, func())
 }
 
 // compile-time assertion that *inMemoryBindings satisfies the interface.
@@ -52,14 +45,49 @@ func NewBindingTable() BindingTable {
 	return &inMemoryBindings{bindings: make(map[netip.Addr]Binding)}
 }
 
-func (b *inMemoryBindings) Record(sid netip.Addr, binding Binding) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if existing, ok := b.bindings[sid]; ok {
-		return fmt.Errorf("%w: sid=%s, existing=%+v", ErrBindingExists, sid, existing)
+// attach runs under Manager.mu. The order for a mutation is Manager.mu,
+// sidLifecycle, then the table lock. Index lookups need only the last two.
+func (b *inMemoryBindings) attach(index SIDIndex) {
+	b.change = nil
+	if idx, ok := index.(interface {
+		SetSIDReservations(func(netip.Addr) bool, func() []netip.Addr)
+		ChangeSIDReservation(netip.Addr, func())
+	}); ok {
+		idx.SetSIDReservations(func(addr netip.Addr) bool { _, ok := b.Lookup(addr); return ok }, b.addresses)
+		b.change = idx.ChangeSIDReservation
 	}
-	b.bindings[sid] = binding
-	return nil
+}
+
+func (b *inMemoryBindings) addresses() []netip.Addr {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	out := make([]netip.Addr, 0, len(b.bindings))
+	for addr := range b.bindings {
+		out = append(out, addr)
+	}
+	return out
+}
+
+func (b *inMemoryBindings) mutate(addr netip.Addr, write func()) {
+	if b.change != nil {
+		b.change(addr, write)
+	} else {
+		write()
+	}
+}
+
+func (b *inMemoryBindings) Record(sid netip.Addr, binding Binding) error {
+	var err error
+	b.mutate(sid, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if existing, ok := b.bindings[sid]; ok {
+			err = fmt.Errorf("%w: sid=%s, existing=%+v", ErrBindingExists, sid, existing)
+			return
+		}
+		b.bindings[sid] = binding
+	})
+	return err
 }
 
 func (b *inMemoryBindings) Lookup(sid netip.Addr) (Binding, bool) {
@@ -70,14 +98,15 @@ func (b *inMemoryBindings) Lookup(sid netip.Addr) (Binding, bool) {
 }
 
 func (b *inMemoryBindings) Forget(sid netip.Addr) (Binding, bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	v, ok := b.bindings[sid]
-	if !ok {
-		return Binding{}, false
-	}
-	delete(b.bindings, sid)
-	return v, true
+	var v Binding
+	var ok bool
+	b.mutate(sid, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		v, ok = b.bindings[sid]
+		delete(b.bindings, sid)
+	})
+	return v, ok
 }
 
 func (b *inMemoryBindings) ListByLocator(locatorName string) []netip.Addr {

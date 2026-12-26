@@ -151,6 +151,12 @@ func TestRetainSIDs_L2AdoptOnlyFromTheLocatorThatBindsThem(t *testing.T) {
 		t.Fatalf("EnableBD: %v", err)
 	}
 	e.DisableBD(100)
+	e.locators.SetSIDIndex(inv)
+	recreateLOC1(t, e.locators, "fd00:1:1::/48")
+	if err := e.EnableBD(evpnTestBinding(), 100, 50); err != nil || len(inv.created) != 0 {
+		t.Fatalf("reuse with identical layout: %v, minted %v", err, inv.created)
+	}
+	e.DisableBD(100)
 	recreateLOC1(t, e.locators, "fd00:2:2::/48")
 	adv.pushedMcast = nil
 	if err := e.EnableBD(evpnTestBinding(), 100, 50); err != nil {
