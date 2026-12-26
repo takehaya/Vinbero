@@ -27,6 +27,7 @@ type fakeFdbMapOps struct {
 	onPort     map[uint32][]bpf.FdbKey       // learned local entries per port, for DeleteLearnedFdbOnPorts
 	portErr    error                         // returned by DeleteLearnedFdbOnPorts after its removals
 	findHook   func()                        // run by FindLearnedFdbOnPorts before its scan
+	listHook   func()                        // run by ListLocalDynamicFdb
 	rejectSeq  uint64
 	entries    int // latest ageing count, or -1 after a refused insert
 	capacity   int
@@ -88,6 +89,9 @@ func (f *fakeFdbMapOps) AgeLocalFdbEntries(_ uint64, inBD func(uint16) bool, kee
 }
 func (f *fakeFdbMapOps) ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error) {
 	f.localLists++
+	if f.listHook != nil {
+		f.listHook()
+	}
 	if bdID == 0 {
 		return f.local, nil
 	}

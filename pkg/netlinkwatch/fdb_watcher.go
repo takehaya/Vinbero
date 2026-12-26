@@ -1243,19 +1243,37 @@ func (w *FDBWatcher) DumpBridge(ifindexes ...int) error {
 	if len(sinks) == 0 || len(tc) == 0 && len(xdp) == 0 {
 		return errors.Join(errs...)
 	}
-	// applyMu holds the bridge's notifications back until the adds are
-	// written.
-	w.applyMu.Lock()
-	defer w.applyMu.Unlock()
-	var neighs []netlink.Neigh
-	if len(tc) > 0 {
-		var err error
-		if neighs, err = w.neighList(0, unix.AF_BRIDGE); err != nil {
-			errs = append(errs, fmt.Errorf("list bridge FDB: %w", err))
-			clear(tc)
-		}
+	neighs, err := w.replayBridges(sinks, tc)
+	if err != nil {
+		errs = append(errs, err)
+		clear(tc)
 	}
 	tcBDs := make(map[uint16]struct{}, len(tc))
+	for _, bdID := range tc {
+		tcBDs[bdID] = struct{}{}
+	}
+	if err := w.replayFdbMap(sinks, tcBDs, xdp, neighs); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// replayBridges lists the bridge FDB once and syncs the entries of the
+// tc-mode bridges tc names to fdb_map, advertising each, and returns the
+// listing. It holds applyMu, which keeps the bridge's notifications back
+// until the adds are written; the fdb_map pass of the replay after it needs
+// no such order, as announceIfLocal reads fdb_map again under localMu, and
+// a replay of xdp-mode BDs alone does not take it.
+func (w *FDBWatcher) replayBridges(sinks []MACSink, tc map[int]uint16) ([]netlink.Neigh, error) {
+	if len(tc) == 0 {
+		return nil, nil
+	}
+	w.applyMu.Lock()
+	defer w.applyMu.Unlock()
+	neighs, err := w.neighList(0, unix.AF_BRIDGE)
+	if err != nil {
+		return nil, fmt.Errorf("list bridge FDB: %w", err)
+	}
 	for i := range neighs {
 		n := &neighs[i]
 		bdID, ok := tc[n.MasterIndex]
@@ -1267,13 +1285,7 @@ func (w *FDBWatcher) DumpBridge(ifindexes ...int) error {
 		// then advertise RT2, so a MAC missing from the data plane is not advertised.
 		w.learnFromBridge(sinks, bdID, n, false)
 	}
-	for _, bdID := range tc {
-		tcBDs[bdID] = struct{}{}
-	}
-	if err := w.replayFdbMap(sinks, tcBDs, xdp, neighs); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
+	return neighs, nil
 }
 
 // replayTargets sorts the bridges a DumpBridge is given into those of tc-mode

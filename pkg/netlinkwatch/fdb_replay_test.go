@@ -100,3 +100,36 @@ func TestDumpBridgeListsOncePerReplay(t *testing.T) {
 		t.Errorf("announced %v, want %v", got, want)
 	}
 }
+
+// A replay holds the bridge's notifications back only while it lists the
+// bridge FDB and writes its adds: not while it lists fdb_map, and not at all
+// when it replays xdp-mode BDs alone.
+func TestDumpBridgeHoldsNotificationsOnlyForTheBridgeListing(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink) // bridge 10 of BD 100, tc mode
+	w.RegisterBridge(30, 300)
+	w.SetXDPLearnedBDs(func(bd uint16) bool { return bd == 300 })
+	w.neighList = func(int, int) ([]netlink.Neigh, error) {
+		if w.applyMu.TryLock() {
+			w.applyMu.Unlock()
+			t.Error("the bridge FDB was listed without holding the notifications back")
+		}
+		return nil, nil
+	}
+	held := 0
+	ops.listHook = func() {
+		if !w.applyMu.TryLock() {
+			held++
+			return
+		}
+		w.applyMu.Unlock()
+	}
+	for _, bridge := range []int{10, 30} {
+		if err := w.DumpBridge(bridge); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if held != 0 || ops.localLists != 2 {
+		t.Errorf("%d of %d fdb_map listings held the notifications back, want none", held, ops.localLists)
+	}
+}
