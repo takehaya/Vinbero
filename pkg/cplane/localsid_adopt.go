@@ -68,7 +68,8 @@ func (l *LocalSIDSet) adoptPinned(owner bpf.OwnerTag, got AllocatedSID, want Loc
 	adopted := got
 	adopted.Structure = st
 	adopted.auxIndex = auxIndex
-	adopted.stranded, adopted.recoverOwnerless, adopted.fromInventory, adopted.awaitingRedeclare = false, false, false, false
+	adopted.stranded, adopted.recoverOwnerless, adopted.fromInventory = false, false, false
+	adopted.declaredAgain()
 	if err := l.setInstalled(owner, adopted); err != nil {
 		return AllocatedSID{}, false, err
 	}

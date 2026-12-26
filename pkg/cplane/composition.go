@@ -16,6 +16,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	"github.com/takehaya/vinbero/pkg/headend"
 	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
 	"github.com/takehaya/vinbero/sdk/go/cplane/gobgppath"
 	"go.uber.org/zap"
@@ -186,8 +187,7 @@ func (p *PluginOps) normalizeMupUplink(u *v1.PluginMupUplink) (uplinkDesired, er
 	if !teidAllowed(teid, u.TeidBits, c.teids) {
 		return uplinkDesired{}, fmt.Errorf("TEID outside grant")
 	}
-	gate := netip.PrefixFrom(endpoint, 32).String()
-	if err = p.guard.checkHeadend(AFv4, gate, uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID)); err != nil {
+	if err = p.guard.checkUplinkGate(endpoint); err != nil {
 		return uplinkDesired{}, err
 	}
 	if p.resolveMUPInstance == nil {
@@ -203,6 +203,12 @@ func (p *PluginOps) normalizeMupUplink(u *v1.PluginMupUplink) (uplinkDesired, er
 	}
 	e.ArgsOffset = bpf.MupArgsOffsetNone
 	return uplinkDesired{instance: instance, endpoint: endpoint.String(), teid: teid, bits: uint8(u.TeidBits), entry: e}, nil
+}
+
+// checkUplinkGate refuses a MUP uplink whose endpoint's gate, the headend
+// entry in front of it, is outside the scope.
+func (g *Guard) checkUplinkGate(endpoint netip.Addr) error {
+	return g.checkHeadend(AFv4, netip.PrefixFrom(endpoint, 32).String(), uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_M_GTP4_D_TEID))
 }
 
 func (p *PluginOps) normalizeEvpnForward(v *v1.PluginEvpnForward) (peerDesired, error) {
@@ -404,9 +410,20 @@ func compositionDigest(m *v1.PluginApplyChunk, d compositionDesired) (hash [32]b
 }
 
 // applyComposedHeadends writes the composition's headend sets, as the
-// plugin's group "".
+// plugin's group "", in place of what the host kept of the composition of the
+// instance this one replaced (outputs_kept.go).
 func (p *PluginOps) applyComposedHeadends(d compositionDesired) error {
-	return p.applyHeadendGroups([]groupDeclared{{v4: d.v4, v6: d.v6}})
+	named := p.pendingClaimsLocked()
+	groups := []groupDeclared{{v4: d.v4, v6: d.v6}}
+	for _, key := range p.groups.heldFor(v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION) {
+		if !named[key] {
+			groups = append(groups, groupDeclared{key: key, removal: true})
+		}
+	}
+	if named != nil {
+		groups[0].nameClaims(named)
+	}
+	return p.applyProtectingLocked(groups, named)
 }
 
 // applyComposition orders dependents before their forwarding changes. Failure
@@ -466,7 +483,7 @@ func (p *PluginOps) applyComposition(txn *applyTxn, routesSuperseded bool) error
 		return err
 	}
 	if p.services != nil {
-		err = p.services.apply(p.owner, d.uplinks, d.peers)
+		err = p.applyServicesLocked(d)
 		if sweepRestored && p.services.holdsRestoredEVPN(p.owner) {
 			// The prune above handed the entries this declaration names to
 			// it, whether or not all of them could be written.
@@ -481,6 +498,7 @@ func (p *PluginOps) applyComposition(txn *applyTxn, routesSuperseded bool) error
 			return err
 		}
 	}
+	p.keptServices = nil
 	p.compositionHash = hash
 	p.compositionValid = true
 	p.warnEVPNHeadroom(d.peers)
@@ -947,4 +965,48 @@ func (p *PluginOps) compositionSeq(txn *applyTxn) uint64 {
 		seq = txn.seq
 	}
 	return seq
+}
+
+// pendingClaimsLocked protects groups committed during replay but still
+// waiting for Publish to finish applying the staged compositions. Resolve
+// names before holding the VRFs of the composition. The caller holds applyMu.
+func (p *PluginOps) pendingClaimsLocked() map[string]bool {
+	if !p.groups.keepsAny() {
+		return nil
+	}
+	named := map[string]bool{}
+	for _, pg := range p.pendingGroupsLocked() {
+		p.nameHeldGroups(pg.g, named)
+	}
+	return named
+}
+
+// applyServicesLocked also handles a full headend map while adding a
+// MUP gate. The service map lock is released before making room.
+func (p *PluginOps) applyServicesLocked(d compositionDesired) error {
+	apply := func() error { return p.services.apply(p.owner, d.uplinks, d.peers) }
+	err := apply()
+	var full *headend.MapFullError
+	if !errors.As(err, &full) {
+		return err
+	}
+	remove := p.keptBesides(full, p.pendingClaimsLocked())
+	if len(remove) == 0 {
+		return err
+	}
+	if err := p.replaceGroupsLocked(remove, nil); err != nil {
+		return err
+	}
+	return apply()
+}
+
+// waitingCompositionLocked includes a rebuild of an applied revision and
+// the interval when RetryPending has taken it out of the queue. The caller
+// holds applyMu and mu.
+func (p *PluginOps) waitingCompositionLocked() *applyTxn {
+	t := p.latestComposition
+	if t != nil && (!p.compositionValid || t.seq > p.lastApplied[t.kind]) {
+		return t
+	}
+	return nil
 }
