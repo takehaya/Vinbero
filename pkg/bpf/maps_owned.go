@@ -164,7 +164,7 @@ func (m *MapOperations) CreateFdbOwned(bdID uint16, mac net.HardwareAddr, entry 
 	}
 	value := *entry
 	if value.IsRemote == 0 && value.Oif != 0 {
-		value.PeerIndex, _ = m.circuitVlan(bdID, value.Oif)
+		value.PeerIndex = m.circuitVlan(bdID, value.Oif)
 	}
 	m.controlLifecycle.Lock()
 	defer m.controlLifecycle.Unlock()

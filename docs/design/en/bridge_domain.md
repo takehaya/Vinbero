@@ -216,9 +216,10 @@ The receiver can install the RT2 MAC in the FDB even when the frame's source mis
 
 A local entry also records the VLAN of the circuit its MAC is behind, in the two bytes where a remote entry keeps its `peer_index` (0 for an untagged circuit, or none).
 XDP learning writes the VLAN of the circuit the frame came in on, and writes it again when the host moves to another circuit of the same port; only a move to another port is reported, as the advertised MAC stays the same.
-An entry that the bridge of a tc mode BD reports, and a MAC taken over from a remote entry, keep the VLAN XDP wrote while the entry stays on the same port, and get 0 otherwise. The bridge does not tell which circuit of the port a host is on, or whether it is on one at all: a host that sends untagged on a port whose only circuit has a VLAN is behind no circuit. A host behind a circuit gets the VLAN from XDP with its next frame.
-A static entry (`FdbCreate`) takes the VLAN of the one circuit its port has in the BD, and 0 when the port has none or several there. It takes the VLAN when it is written and does not follow later changes of the circuits.
-Entries written by an earlier version hold 0: a learned one gets the VLAN with the host's next frame, a static one when it is written again.
+The bridge watcher in tc mode, a MAC takeover and a static entry created with `FdbCreate` identify only the port and BD.
+If the port has exactly one circuit in that BD, they record its VLAN. Otherwise they record 0.
+This also applies when the watcher replays a bridge entry. If a host sends untagged on a port whose only circuit in the BD uses VLAN 200, a bridge entry for that host selects VLAN 200 too.
+Entries from earlier versions hold 0. XDP learning or bridge replay updates a dynamic entry. Write a static entry again to pick up a change in the port's circuits.
 
 When End.DT2U, or End.DT2M on an FDB hit, sends a frame without a tag to a local entry whose VLAN is not 0, and `{port, VLAN}` is still a circuit of the BD, it adds an 802.1Q tag with that VLAN and priority 0 before the redirect.
 This is how a host behind a `{port, VLAN}` circuit receives what another PE sends untagged: a frame routed by asymmetric IRB, which leaves the ingress PE without a tag, or a frame from an untagged circuit of the BD on the other PE.

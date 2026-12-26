@@ -110,8 +110,8 @@ func fdbVlan(t *testing.T, h *xdpTestHelper, bd uint16, mac net.HardwareAddr) (o
 
 // A static entry takes the VLAN of the one circuit its port has in the BD,
 // and 0 when it has none or several; the answer follows the circuits as they
-// are created, moved and deleted. An entry the bridge reports keeps the VLAN
-// the XDP learner wrote for the same port, and gets 0 otherwise.
+// are created, moved and deleted. The bridge watcher uses the same rule
+// when learning, moving or replaying a MAC.
 func TestFdbLocalEntriesTakeTheCircuitVlan(t *testing.T) {
 	h := newXDPTestHelper(t)
 	src, _ := ParseIPv6("fd00:1:1::1")
@@ -126,7 +126,7 @@ func TestFdbLocalEntriesTakeTheCircuitVlan(t *testing.T) {
 	mac := func(i byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 1, i} }
 	static := func(i byte, oif uint32, bd uint16) uint16 {
 		t.Helper()
-		h.createFdbEntry(bd, mac(i), oif)
+		must(t, "CreateFdb", h.mapOps.CreateFdb(bd, mac(i), &FdbEntry{Oif: oif, IsStatic: 1}))
 		_, vlan := fdbVlan(t, h, bd, mac(i))
 		return vlan
 	}
@@ -178,17 +178,24 @@ func TestFdbLocalEntriesTakeTheCircuitVlan(t *testing.T) {
 		_, vlan := fdbVlan(t, h, 10, mac(i))
 		return vlan
 	}
-	// A host the bridge sees untagged on a port whose one circuit has a
-	// VLAN is behind no circuit: XDP never learned it.
-	if got := learn(7, 21); got != 0 {
-		t.Errorf("new entry on a port with one circuit: VLAN %d, want 0", got)
+	if got := learn(7, 22); got != 302 {
+		t.Errorf("new bridge entry: VLAN %d, want 302", got)
 	}
-	must(t, "put", h.objs.FdbMap.Put(buildFdbKey(10, mac(8)), &FdbEntry{Oif: 22, PeerIndex: 302, LastSeen: 1}))
+	must(t, "put legacy entry", h.objs.FdbMap.Put(buildFdbKey(10, mac(8)), &FdbEntry{Oif: 22, LastSeen: 1}))
 	if got := learn(8, 22); got != 302 {
-		t.Errorf("entry the XDP learner wrote on the port: VLAN %d, want 302", got)
+		t.Errorf("replayed entry: VLAN %d, want 302", got)
 	}
+	circuit(21, 201, 10)
+	if got := learn(8, 21); got != 201 {
+		t.Errorf("moved to another port: VLAN %d, want 201", got)
+	}
+	circuit(21, 202, 10)
 	if got := learn(8, 21); got != 0 {
-		t.Errorf("moved to another port: VLAN %d, want 0", got)
+		t.Errorf("ambiguous circuit: VLAN %d, want 0", got)
+	}
+	must(t, "DeleteHeadendL2", h.mapOps.DeleteHeadendL2(22, 302))
+	if got := learn(7, 22); got != 0 {
+		t.Errorf("no remaining circuit: VLAN %d, want 0", got)
 	}
 }
 
@@ -285,7 +292,7 @@ func TestDT2DeliversToTheCircuitsVlan(t *testing.T) {
 			}{
 				{"routed to a VLAN circuit", routed, 200, withTag(routedInner, 200)},
 				{"routed to an untagged circuit", routedPE1Vlan, 0, routedInner},
-				{"bridged with a tag", bridged, 200, bridgedIn},
+				{"bridged with a different tag", bridged, 300, bridgedIn},
 			} {
 				t.Run(mode.name+"/"+action.name+"/"+tc.name, func(t *testing.T) {
 					h := pe2(t, mode.consts, action.id, tc.vlan, env.hostBMAC)
@@ -296,6 +303,28 @@ func TestDT2DeliversToTheCircuitsVlan(t *testing.T) {
 				})
 			}
 		}
+		t.Run(mode.name+"/End.DT2M/segment", func(t *testing.T) {
+			h := newXDPTestHelperWithConstants(t, mode.consts)
+			h.createSidFunctionWithBD("fc00:2::200/128", actionEndDT2M, 200)
+			esi := [ESILen]byte{0, 0xe1, 1}
+			local, _ := ParseIPv6("fc00:2::1")
+			es := NewEsiEntry(EsiConfig{LocalAttached: true, LocalPeSrcAddr: local, DfPeSrcAddr: local})
+			must(t, "CreateEsi", h.mapOps.CreateEsi(esi, es))
+			ac := &HeadendEntry{BdId: 200, Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), SrcAddr: local, NumSegments: 1}
+			must(t, "CreateHeadendL2", h.mapOps.CreateHeadendL2(21, 300, ac, esi))
+			if mode.name == "tc" {
+				ok, err := h.mapOps.LearnFdb(200, env.hostBMAC, 21, false)
+				must(t, "LearnFdb", err)
+				if !ok {
+					t.Fatal("bridge entry was not installed")
+				}
+			} else {
+				must(t, "CreateFdb", h.mapOps.CreateFdb(200, env.hostBMAC, &FdbEntry{Oif: 21, IsStatic: 1}))
+			}
+			if ret, out := h.run(routedPE1Vlan); ret != XDP_REDIRECT || !bytes.Equal(out, withTag(routedInner, 300)) {
+				t.Fatalf("segment port: action %d frame %x, want redirect with VLAN 300", ret, out)
+			}
+		})
 	}
 
 	// An entry that outlives its circuit gives no tag.

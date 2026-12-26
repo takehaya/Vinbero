@@ -7,9 +7,8 @@ import "slices"
 // and End.DT2M give an untagged frame to that MAC the circuit's tag before
 // they send it to the port, while {oif, VLAN} is still a circuit of the BD
 // (src/endpoint/srv6_endpoint_l2.h); an earlier version's entry holds 0. The
-// XDP learner writes the VLAN of the circuit the frame came in on, and
-// LearnFdb keeps it. A static entry takes it from the port's circuits in the
-// BD (circuitVlan).
+// XDP learner knows the circuit the frame came in on. The bridge watcher
+// and static FDB requests identify only a port, so they use circuitVlan.
 
 // maxVlanID is the largest VLAN ID. A circuit an earlier version saved with
 // a larger one takes no frame, and gives no entry a VLAN.
@@ -22,21 +21,21 @@ type l2PortKey struct {
 }
 
 // circuitVlan returns the VLAN of the one circuit port ifindex has in BD bd,
-// and 0 when it has none or several; several reports the latter. It takes
+// and 0 when it has none or several. It takes
 // headendL2Lifecycle, so the caller holds neither it nor a lock taken
 // under it. The circuits are read from headend_l2_map once; when that read
 // fails the answer is 0, as for no circuit.
-func (m *MapOperations) circuitVlan(bd uint16, ifindex uint32) (vlan uint16, several bool) {
+func (m *MapOperations) circuitVlan(bd uint16, ifindex uint32) uint16 {
 	m.headendL2Lifecycle.Lock()
 	defer m.headendL2Lifecycle.Unlock()
 	if m.circuitVlans == nil && !m.loadCircuitVlansLocked() {
-		return 0, false
+		return 0
 	}
 	vlans := m.circuitVlans[l2PortKey{bd, ifindex}]
 	if len(vlans) != 1 {
-		return 0, len(vlans) > 1
+		return 0
 	}
-	return vlans[0], false
+	return vlans[0]
 }
 
 // loadCircuitVlansLocked reads circuitVlans from headend_l2_map. The caller
