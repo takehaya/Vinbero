@@ -8,8 +8,16 @@ SDK は版を固定した GoBGP の packet model を公開しますが、GoBGP �
 
 登録で `CplanePluginRegisterRequest.input.version = 1` か `vinbero plugin cplane register --input-policy policy.json` を指定すると、この API を使います。
 policy は、名前を付けた context と、family、route target、peer、prefix による grant を定めます。
-route target を使う family には、明示的な RT の grant が必要です。
-unicast の grant には、peer と prefix の両方の制限が必要です。
+VPN、EVPN、MUP、RD を持つ opaque family では、route target を指定します。
+RD を持たない opaque family では peer が必須で、route target と prefix は指定できません。
+`ipv6_unicast` と `sr_policy_ipv6` では peer と prefix がともに必須で、route target は指定できません。
+plugin は `ipv4_unicast` を購読できません。
+
+prefix を指定すると、経路の prefix 全体がその範囲に収まるときに一致します。
+SR Policy では endpoint を /128 として照合します。ただし、color だけで選ぶ経路 (endpoint が `::`) に一致するのは `::/0` だけです。`::/128` には一致しません。
+MUP では ISD と T1ST の prefix を使い、DSD の address と T2ST の endpoint は host prefix として扱います。
+opaque 経路と RT5 以外の EVPN 経路には照合する prefix がないので、受け取るには prefix を省きます。
+
 1 つの grant の中の制限は AND で組み合わさり、複数の grant は OR で組み合わさります。
 1 つの path が複数の context に属することはありますが、View はその path を 1 回だけ保存します。
 configure の envelope に入るのは、context の名前と family、context ごとの MUP の出力の scope、host が一度に渡す path の最大数、WASM の instance の call timeout、それに operator の元の payload と codec の識別子だけです。
