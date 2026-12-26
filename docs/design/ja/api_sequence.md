@@ -68,6 +68,8 @@ sequenceDiagram
 
 `bd_id > 0` の回線は、BD peer の `src_addr` と `segments` を使って encap します (回線自身の値は使いません)。`BdPeerCreate` の `remote_src_addr` に対向 PE の外側送信元アドレスを指定すると `bd_peer_reverse_map` に登録され、End.DT2 がその PE から届いたフレームの送信元 MAC を学習します。
 
+上のシーケンスは R3 にだけ SID を登録しています。逆方向の通信にも同じ構成が要ります。R1 にも BD 100 の bridge を用意し、`fc00:1::2/128` をその bridge 宛ての `End.DT2` として登録してください。これが無いと、R3 が `fc00:1::2` へ送ったフレームは R1 で SID に一致せず、decap されません。
+
 ---
 
 ## L2VPN（P2P）セットアップ
@@ -218,7 +220,7 @@ sequenceDiagram
 
 SR Policy が未着またはwithdrawの場合、sr_policy_map の lookup が miss し、経路は bare な service SID へ fallback します。policy_id は steering 経路を refcount し、参照も candidate も無くなった時点で回収して再利用します。
 
-`SrPolicyCreate` に `advertise: true` を指定すると、ローカル定義の policy を distinguisher 0 としてそのまま BGP へ広報できます。同じ `{color, endpoint}` の distinguisher 0 に対しては、`SrPolicyCreate{advertise: true}` と `BgpAdvertiseSrPolicy` (`BgpWithdrawSrPolicy` を含む) は互いを拒否し、片方の service だけが広報を管理します。
+`SrPolicyCreate` に `advertise: true` を指定すると、ローカル定義の policy を distinguisher 0 としてそのまま BGP へ広報できます。同じ `{color, endpoint}` の distinguisher 0 に対しては、`SrPolicyCreate{advertise: true}` と `BgpAdvertiseSrPolicy` (`BgpWithdrawSrPolicy` を含む) は互いを拒否し、片方の service だけが広報を管理します。広報には in-process の BGP speaker (`--bgp-enabled`) と有効な IPv6 の `bgp.global.next_hop` が必要です。ローカルの policy は広報の検査より先に適用されるため、広報がエラーになってもローカルの policy は残ることがあります。
 
 > 注記: 広報先の FRR 10.2 は SR Policy (SAFI 73) を受信しません。`BgpAdvertiseSrPolicy` の相互接続は SR Policy を受信できる実装 (Cisco IOS XR / Nokia SR OS / GoBGP / Vinbero) を peer に置いた場合に実現できます。
 
@@ -281,17 +283,17 @@ sequenceDiagram
     V-->>Op: [{mode: H.Encaps, trigger_prefix: "10.0.0.0/24"},<br/>{mode: H.Encaps.Red, trigger_prefix: "10.1.0.0/24"}]
 ```
 
-`mode` は、その map の `PROG_ARRAY` に組み込みの program がある値と plugin の slot (`16-31`) だけを受け付け、`UNSPECIFIED`、IPv4 の `H.Insert`、L2 の mode などは作成時に拒否します。作成時点では slot に plugin が登録されているかは検査しません。登録するまでの間、global VRF の entry では kernel が転送するパケットを encap なしで出さないよう drop (`SLOT_EMPTY_DROP`) し、転送しないパケット (自ノード宛て、経路の無い宛先) は kernel へ渡します。tenant VRF の entry のパケットは kernel がその VRF で経路を引きます ([troubleshooting.md](troubleshooting.md#ingress-vrf--パース--srh--hop-limit))。
+`mode` は、その map の `PROG_ARRAY` に組み込みの program がある値と plugin の slot (`16-31`) だけを受け付け、`UNSPECIFIED`、IPv4 の `H.Insert`、L2 の mode などは作成時に拒否します。作成時点では slot に plugin が登録されているかは検査しません。登録するまでの間、global VRF の entry では kernel が転送するパケットを encap なしで出さないよう drop (`SLOT_EMPTY_DROP`) し、転送しないパケット (自ノード宛て、経路の無い宛先) は kernel へ渡します。tenant VRF の entry のパケットも kernel がその VRF で経路を引きますが、IRB のパケットは tail call に失敗した時点で drop (`PKT_PARSE_DROP`) します ([troubleshooting.md](troubleshooting.md#ingress-vrf--パース--srh--hop-limit))。
 
 | service と `mode` | `segments` の個数 | `src_addr` の検査 |
 |---|---|---|
-| `Headendv4`: `H.Encaps`、`H.Encaps.Red`、`H.M.GTP4.D`<br/>`Headendv6`: `H.Encaps`、`H.Encaps.Red`、`H.M.GTP6.D` | 1〜10 個 | 他のノードから到達できる IPv6 ユニキャスト (IPv4、IPv4-mapped、loopback、link-local、multicast、zone 付きは拒否)、または空文字 / `::` (このとき送信元は `::` で送出) |
+| `Headendv4`: `H.Encaps`、`H.Encaps.Red`、`H.M.GTP4.D`<br/>`Headendv6`: `H.Encaps`、`H.Encaps.Red`、`H.M.GTP6.D` | 1〜10 個 | IPv6 ユニキャスト (IPv4、IPv4-mapped、loopback、link-local、multicast、zone 付きは拒否。到達性は検査しません)、または空文字 / `::` (このとき送信元は `::` で送出) |
 | `Headendv6`: `H.Insert` | 1〜9 個 (元の宛先も SRH に入るため) | パケットに書かない (元の送信元を維持)。空文字または IP アドレスとして読めることだけを検査 |
 | `Headendv6`: `H.Insert.Red` | 1〜10 個 | `H.Insert` と同じ |
 | `Headendv4`: `H.M.GTP4.D` (F-TEID)<br/>`Headendv6`: `H.M.GTP6.D` (F-TEID) | 0〜10 個 (session の segment を使用) | パケットに書かない (session の送信元を使用)。空文字または IP アドレスとして読めることだけを検査 |
 | plugin slot (`16-31`、`Headendv4` / `Headendv6`) | 0〜10 個 (CLI では `--segments` を省略可) | `H.Encaps` と同じ (空文字と `::` も可) |
 
-`segments` では空文字と `::` は常に拒否します。先頭の要素は外側の宛先になるため、他のノードから到達できる IPv6 ユニキャストに限ります (IPv4、IPv4-mapped、loopback、link-local、multicast、zone 付きは拒否)。2 個目以降は SRH にだけ入るため、RFC 9800 の packed REPLACE-C-SID container (128 bit が上の範囲と同じ値になりうる) を許し、IPv4、`::`、zone 付きだけを拒否します。`Get` は指定した prefix ちょうどの entry だけを返し (それを含む広い prefix しか無ければ `NotFound`)、`Delete` もその prefix の entry が無ければ `not found` で始まるエラーを返します。
+`segments` では空文字と `::` は常に拒否します。先頭の要素は外側の宛先になるため、他のノードから到達できる IPv6 ユニキャストに限ります (IPv4、IPv4-mapped、loopback、link-local、multicast、zone 付きは拒否)。API が検査するのはアドレスの種類とスコープだけなので、到達性は運用者が確認してください。2 個目以降は SRH にだけ入るため、RFC 9800 の packed REPLACE-C-SID container (128 bit が上の範囲と同じ値になりうる) を許し、IPv4、`::`、zone 付きだけを拒否します。`Get` は指定した prefix ちょうどの entry だけを返し (それを含む広い prefix しか無ければ `NotFound`)、`Delete` もその prefix の entry が無ければ `not found` で始まるエラーを返します。
 
 headend の entry は `{vrf_id, prefix}` で区別されます。`vrf_name` を省略した要求は、List と Flush を含めて global VRF (vrf_id 0) の entry を扱い、全 VRF は `all_vrfs` で指定します。名前を指定するとその VRF の entry になり、存在しない VRF は拒否します (VRF は作りません)。data plane はパケットを入口の AC の VRF の entry で引きます ([vrf.md](vrf.md#headend-entry-の-vrf))。
 
@@ -495,7 +497,8 @@ sequenceDiagram
 | `H.M.GTP6.D` (`Headendv6`) | 5 バイト | `1`〜`11` (`0` は拒否) | `H.M.GTP4.D` と同じ | IPv6 prefix |
 | `End.M.GTP6.D` (`SidFunction`) | 5 バイト | `1`〜`11` (`0` は拒否) | 最後の SID (`SRH[0]`) に書き、次の SID が最後のときだけ外側 DA にも書く (自身の SID には書かない) | `/128` で登録可 |
 | `End.M.GTP4.E` / `End.M.GTP6.E` (`SidFunction`) | 9 バイト (`GTP4.E`) / 5 バイト (`GTP6.E`) | `0`〜`7` (`GTP4.E`) / `0`〜`11` (`GTP6.E`) | 自身の宛先アドレスから読む | `args_offset × 8` bit 以下 (`7` なら `/56` 以下、`8` なら `/64` 以下) |
-| `End.M.GTP6.D.Di` (`SidFunction`) と非 GTP の headend mode | 不使用 | `0`〜`11` (`GTP6.D.Di`、`Headendv6`) / `0`〜`15` (`Headendv4`) | 無視 (`F-TEID` の headend mode は session の offset を使用) | 通常の prefix 条件 |
+| `End.M.GTP6.D.Di` (`SidFunction`) と `Args.Mob.Session` を書かない headend mode | 不使用 | `0`〜`11` (`GTP6.D.Di`、`Headendv6`) / `0`〜`15` (`Headendv4`) | 無視 | 通常の prefix 条件 |
+| F-TEID の gate: `H.M.GTP4.D` (F-TEID、`Headendv4`) / `H.M.GTP6.D` (F-TEID、`Headendv6`) | gate では不使用 | `0`〜`15` (`Headendv4`) / `0`〜`11` (`Headendv6`) | 無視。送信元、segment、offset は session の entry が決め、`MUP_ARGS_OFFSET_NONE` なら引数を書き込まない | IPv4 / IPv6 prefix |
 
 `SRH[0]` より手前の SID は設定した値のまま送るため、`/128` の SID にも一致します (上の例では `fc00:3::3` に引数が入り、外側宛先の `fc00:2::1` は変わりません)。
 
@@ -552,11 +555,13 @@ sequenceDiagram
     Note right of FDB: is_static=1のエントリは削除されない
 ```
 
-**is_remote フラグの意味:**
-- `is_remote=0`: ローカル CE から学習した MAC (H.Encaps.L2 または FDBWatcher が記録)
-- `is_remote=1`: リモート PE から SRv6 経由で受信した MAC (外側送信元が `bd_peer_reverse_map` に一致したときに End.DT2 が記録し、EVPN peer は広報元 PE のアドレス、`BdPeerCreate` は `remote_src_addr`、省略時は `src_addr` をキーにする)
+`fdb_map` の値は `fdb_entry` です。`is_remote` が転送先の種類を選び、どちらもフレームが届く前から学習または設定できます (`FdbCreate`、BGP RT2、control-plane plugin)。
+- `is_remote=0`: ローカルの port `oif` (H.Encaps.L2 や FDBWatcher が学習したもの、`FdbCreate` が書いたもの)
+- `is_remote=1`: `peer_index` (外側送信元が `bd_peer_reverse_map` に一致したときに End.DT2 が学習したもの、BGP RT2 や plugin が書いたもの)。EVPN peer では、service SID を locator 長でマスクしたアドレス (SID に使える構造が無ければ `/48`) を reverse map のキーにするため、SID の locator の外から送信する PE は一致しません。`BdPeerCreate` は `remote_src_addr` を登録し、省略時は `src_addr` を使います。
 
-`settings.fdb_aging_seconds` の既定値は 300 秒です。`0` にすると全体のエージングは止まりますが、kernel bridge にエントリを持たない XDP 単独のローカル学習エントリだけは 30 秒周期の pass で 300 秒でエージングされます。
+ローカル・リモートとも、新しい動的 entry には BD の学習上限 (`settings.l2.bridge_domains[].max_learned_macs`) の空きが要ります。上限に達すると、新しい MAC からのフレームは転送しますが MAC は学習せず、その MAC 宛てのフレームは flood します。End.DT2 は plugin 所有の peer (owner tag が `plugin:` で始まる) を学習しません。この除外は peer の dispatch 先ではなく owner tag で決まるため、plugin slot を使う operator の peer からは学習します。
+
+`settings.fdb_aging_seconds` の既定値は 300 秒です。`0` にすると全体のエージングは止まりますが、xdp mode の BD と、FDBWatcher に bridge を登録した tc mode の BD では、30 秒周期の pass が 300 秒を超えたローカルの動的 entry をエージングします。kernel の bridge がまだ持っている entry は残します。bridge を登録していない tc mode の BD はこの pass の対象外です。
 
 ---
 
@@ -626,7 +631,7 @@ sequenceDiagram
 
 **plugin 実装の制約:** 出口ごとに `tailcall_epilogue()` を経由して return する（統計を記録する）か、登録した slot と同じ種類の PROG_ARRAY へ `bpf_tail_call` で渡すこと（登録時にサーバが検査しますが、簡単な静的検査なので素の return を見逃すことがあります。[plugin-sdk.md](plugin-sdk.md#戻りの契約)）
 
-`PluginUnregister` は SID、L3 headend entry、BD peer がその slot を参照していても拒否せず、その slot 向けに確保した独立 aux も解放しません。独立 aux が残っていれば警告をログに出すため、`PluginAuxFree` または `PluginAuxPurge` で解放します。slot が空の間、global VRF の SID と L3 headend entry は kernel が転送するパケットを drop (`SLOT_EMPTY_DROP`) します。転送しないパケットは、headend entry ではそのまま kernel へ渡し、SID では後段の global VRF の `headend_v6_map` を引いてから一致しなければ kernel へ渡します。tenant VRF の L3 headend entry のパケットは kernel がその VRF で経路を引き、空の `headend_l2` slot を使う BD peer 宛ての既知ユニキャストは drop (`PKT_PARSE_DROP`) されます。
+`PluginUnregister` は SID、L3 headend entry、BD peer がその slot を参照していても拒否せず、その slot 向けに確保した独立 aux も解放しません。独立 aux が残っていれば警告をログに出すため、`PluginAuxFree` または `PluginAuxPurge` で解放します。slot が空の間、最初の dispatch に失敗したパケットのうち kernel が転送するものは drop (`SLOT_EMPTY_DROP`) します。headend entry では転送しないパケットをそのまま kernel へ渡し、SID では後段の global VRF の `headend_v6_map` を引いてから一致しなければ kernel へ渡します。SRH が無いとき、endpoint の plugin slot に入るのは内側が IPv4、IPv6、Ethernet のパケットだけです。behavior から次の local SID への引き渡しに失敗したパケットは drop し、`LOCAL_HANDOFF_DROP` を数えます。tenant VRF の L3 headend entry のパケットは通常 kernel がその VRF で経路を引きますが、IRB のパケットは tail call に失敗した時点で drop (`PKT_PARSE_DROP`) し、空の `headend_l2` slot を使う BD peer 宛ての既知ユニキャストも drop (`PKT_PARSE_DROP`) されます。
 
 ### plugin aux (SID 単位の設定値)
 
@@ -718,7 +723,7 @@ sequenceDiagram
     V-->>Op: FailedPrecondition:<br/>"bridge is referenced by SID fc00:3::3/128"
 ```
 
-`VrfDelete` は ingress AC、`vrf-bgp` binding、attach 済みの bridge facet、この VRF に付いた IRB facet (または別の VRF からこの L3 VRF を参照する IRB facet)、この VRF に残る headend entry、SID 参照、plugin の decap-VRF grant のいずれかが残っている間は拒否します。先に `VrfAcRemove`、`VrfBgpUnbind`、`VrfIrbDetach`、`VrfBridgeDetach`、`Headendv4/v6Delete` または `Flush`、`SidFunctionDelete`、または control-plane plugin の宣言からの除去や `CplanePluginUnregister` で参照を外してから削除します ([vrf.md](vrf.md#削除))。
+`VrfDelete` は ingress AC、`vrf-bgp` binding、attach 済みの bridge facet、この VRF に付いた IRB facet (または別の VRF からこの L3 VRF を参照する IRB facet)、この VRF に残る headend entry、SID 参照、plugin の decap-VRF grant のいずれかが残っている間は拒否します。先に `VrfAcRemove`、`VrfBgpUnbind`、`VrfIrbDetach`、`VrfBridgeDetach`、`Headendv4/v6Delete` または `Flush`、`SidFunctionDelete`、または control-plane plugin の宣言からの除去や `CplanePluginUnregister` で参照を外してから削除します ([vrf.md](vrf.md#削除))。headend の entry が消えても RPC や plugin の所有者記録だけが残っていることがあり、その記録があるだけでも削除は拒否されます。RPC の記録は対象 VRF の scoped flush (`Headendv4Flush` / `Headendv6Flush`) で、plugin の記録は所有する plugin 側 (宣言の変更または登録解除) で消してください。
 
 **エラーレスポンス構造:**
 ```
@@ -787,16 +792,16 @@ sequenceDiagram
     V-->>Op: Deleted
 ```
 
-`VrfBridgeDetach` は bridge facet を外して bridge を削除するだけで、VRF オブジェクト自体は残ります。VRF ごと消すときは最後に `VrfDelete` を呼びます。
+`VrfBridgeDetach` は bridge facet を外して bridge を削除するだけで、VRF オブジェクト自体は残ります。VRF ごと消すときは最後に `VrfDelete` を呼びます。SID の `bridge_name` と `vrf_name` は Linux の interface 名で解決するため、失敗するのは interface が無いときだけです (`uT` / `End.T(REP)` では VRF でない link も拒否します)。headend の `vrf_name` は登録済みの VRF ID でなければなりません。
 
 | 順序を誤った呼び出し | 返されるエラー |
 |---|---|
-| `VrfBridgeAttach` より前に `bridge_name` 付きで `SidFunctionCreate` (`End.DT2` / `End.DT2M`) | entry ごとのエラー: `bridge "<name>": ...` (interface 未存在) |
-| `VrfCreate` より前に `vrf_name` 付きで `SidFunctionCreate` (`End.DT4` / `DT6` / `DT46` / `End.T` / `uT` / `End.T(REP)`) | entry ごとのエラー: `vrf "<name>": ...` (interface 未存在、`uT` / `End.T(REP)` では VRF device でない場合も拒否) |
-| `VrfCreate` より前に `vrf_name` 付きで `Headendv4Create` / `Headendv6Create` | entry ごとのエラー: `unknown VRF "<name>"` |
+| `interface` の無い `bridge_name` を指定して `SidFunctionCreate` (`End.DT2` / `End.DT2M`) | entry ごとのエラー: `bridge "<name>": ...` (interface 未存在) |
+| `interface` の無い `vrf_name` を指定して `SidFunctionCreate` (`End.DT4` / `DT6` / `DT46` / `End.T` / `uT` / `End.T(REP)`) | entry ごとのエラー: `vrf "<name>": ...` (interface 未存在)。`uT` / `End.T(REP)` は VRF でない link も `"<name>" is a <type> device, not a vrf` で拒否 |
+| 登録済みでない `vrf_name` を指定して `Headendv4Create` / `Headendv6Create` | entry ごとのエラー: `unknown VRF "<name>"` |
 | `PluginRegister` より前に `plugin_aux_json` 付きで `SidFunctionCreate` | entry ごとのエラー: `plugin at slot <N> does not declare <program>_aux BTF; register a plugin that uses VINBERO_PLUGIN_AUX_TYPE` |
-| IRB facet、exporter 以外の SID、または実行時に追加した port (`VrfBridgeMemberAdd`) が残ったまま `VrfBridgeDetach` | `FailedPrecondition` (残っている IRB facet、参照中の SID、または実行時追加 port を通知) |
-| AC、binding、bridge、IRB、headend entry、SID、plugin の decap-VRF grant が残ったまま `VrfDelete` | entry ごとのエラー (残っている参照を通知し、AC・binding・facet・headend entry では外し方も併記) |
+| IRB facet が残る、exporter 以外の End.DT2/DT2M が bridge の ifindex を参照している、または実行時に追加した port (`VrfBridgeMemberAdd`) がまだ enslave されている状態で `VrfBridgeDetach` | `FailedPrecondition` (残っている IRB facet、参照中の SID、または実行時追加 port を通知) |
+| AC、binding、bridge、IRB、headend entry、SID、plugin の decap-VRF grant が残っている、または headend の値の無い RPC / plugin の所有者記録が残ったまま `VrfDelete` | entry ごとのエラー (残っている参照を通知し、AC・binding・facet・headend entry では外し方も併記) |
 
 ### 一括削除 (Flush)
 
@@ -823,12 +828,12 @@ sequenceDiagram
 
 ## 再起動時のReconcile
 
-`state.json` からは、管理対象の kernel device (Bridge、VRF、IRB facet、実行時に attach した device) に加え、VRF ID、実行時の AC と ingress policy、API で作った L2 headend 回線 (`HeadendL2Create`)、Ethernet Segment (`EsCreate`)、実行時の locator、実行時の `vrf-bgp` binding を復元します。`--bgp-enabled` で起動したときは、さらに自動広報の service SID、ローカル SR Policy、MUP 経路、明示的な BGP 広報、実行時の BGP peer・keychain・policy も復元します。`settings.pin_maps.enabled` を有効にすると、pin された制御 BPF map も `/sys/fs/bpf/<path>/` から再利用し、map だけに書かれる entry (SID、L3 headend、静的 FDB、operator の BD peer、VLAN table、SID hold) も引き継がれます。
+`state.json` からは、管理対象の kernel device (Bridge、VRF、IRB facet、実行時に attach した device) に加え、VRF ID、実行時の AC と ingress policy、API で作った L2 headend 回線 (`HeadendL2Create`)、Ethernet Segment (`EsCreate`)、実行時の locator、実行時の `vrf-bgp` binding を復元します。`--bgp-enabled` で起動したときは、さらに自動広報の service SID、ローカル SR Policy、MUP 経路、明示的な BGP 広報、実行時の BGP peer・keychain・policy も復元します。消えた管理対象の Bridge と VRF は作り直します。実行時に attach した device は、残っていれば reattach し、消えていれば記録を削除します。保存した L2 回線は、保存時と同じ ifindex、名前、MAC を持つ interface にだけ戻します。どれかが変わっていれば、その記録と entry を削除し、`pin_maps` が有効でも回線を作り直す必要があります。`settings.pin_maps.enabled` を有効にすると、pin された制御 BPF map も `settings.pin_maps.path` (既定 `/sys/fs/bpf/vinbero`) から再利用し、map だけに書かれる entry (SID、L3 headend、静的 FDB、operator の BD peer、VLAN table、SID hold) も引き継がれます。
 
 ```mermaid
 sequenceDiagram
     participant V as Vinbero
-    participant P as /sys/fs/bpf/vinbero/
+    participant P as settings.pin_maps.path
     participant S as state.json
     participant K as Linux Kernel
 
@@ -856,4 +861,4 @@ sequenceDiagram
     V->>V: AC、locator、binding を復元し、<br/>(BGP 有効時) service SID、SR Policy、経路を復元
 ```
 
-詳細は [persistence.md](persistence.md) を参照してください。pin が無効のとき、`state.json` に記録を持たない BPF map 直接書き込みの entry (`sid create`、`hv4` / `hv6 create`、`peer create`、`vt create`、`fdb create`、SID hold) は空で起動するため、外部コントローラから再投入します。
+詳細は [persistence.md](persistence.md) を参照してください。pin が無効のとき、`state.json` に記録を持たない BPF map 直接書き込みの entry (`sid create`、`hv4` / `hv6 create`、`peer create`、`vt create`、`fdb create`、SID hold) は空で起動するため、外部コントローラから再投入します。`settings.sid_hold_time_sec` の既定値は `0` で、hold は無効です。正の値なら、削除した `/48` 以上の SID をその時間だけ保持します。hold が再起動を越えるのは `pin_maps` があるときだけで、再起動時は pin 済みの hold の期間を最初から数え直します。pin しない hold は再起動で消え、外部のコントローラから再投入することもできません。
