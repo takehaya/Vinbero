@@ -77,19 +77,20 @@ func TestMupServer_DSDBehaviorOnReplaceCSIDLocator(t *testing.T) {
 		sids    *fakeSidFunctions
 		address string
 		want    uint16
+		al      uint8
 	}{
 		{"End.DT46", &fakeSidFunctions{entries: map[netip.Prefix]bpf.SidFunctionEntry{
 			netip.MustParsePrefix(sid + "/80"): dtEntry(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46),
-		}}, "10.0.0.2", bgp.BehaviorEndDT46ReplaceCSID},
-		{"no SID function, IPv4 address", newFakeSidFunctions(t), "10.0.0.2", bgp.BehaviorEndDT4ReplaceCSID},
-		{"no SID function, IPv6 address", newFakeSidFunctions(t), "2001:db8::2", bgp.BehaviorEndDT6ReplaceCSID},
+		}}, "10.0.0.2", bgp.BehaviorEndDT46ReplaceCSID, 48},
+		{"no SID function, IPv4 address", newFakeSidFunctions(t), "10.0.0.2", bgp.BehaviorEndDT4ReplaceCSID, 0},
+		{"no SID function, IPv6 address", newFakeSidFunctions(t), "2001:db8::2", bgp.BehaviorEndDT6ReplaceCSID, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			adv := &fakeMUPController{}
 			s := NewMupServer(adv, mupTestNH, 0, nil, locs)
 			s.SetSidFunctionReader(tc.sids, zap.NewNop())
 			mupCreate(t, s, &v1.BgpMupRoute{RouteType: "dsd", Rd: "65100:12", Address: tc.address, Srv6Sid: sid})
-			if len(adv.pushedDSD) != 1 || adv.pushedDSD[0].EndpointBehavior != tc.want {
+			if len(adv.pushedDSD) != 1 || adv.pushedDSD[0].EndpointBehavior != tc.want || adv.pushedDSD[0].SIDStructure.ArgumentLen != tc.al {
 				t.Fatalf("DSD pushes = %+v, want one with behavior %#x", adv.pushedDSD, tc.want)
 			}
 		})

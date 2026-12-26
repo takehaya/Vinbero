@@ -221,10 +221,11 @@ func TestApplier_EVPNReversePeersIndex(t *testing.T) {
 		if _, ok := a.evpn.reversePeers[evpnReverseKey{bdID: 100, rsrc: mustSrc(srcR)}][evpnPeerKey{100, sidA}]; !ok {
 			t.Errorf("peer of %s not indexed under its new remote source", sidA)
 		}
-		// The entry of the source it left may point at it: the tracked pass
-		// settles it, and that one only.
-		if _, owed := a.evpn.reverseOwed[evpnReverseKey{bdID: 100, rsrc: mustSrc(srcP)}]; !owed || len(a.evpn.reverseOwed) != 1 {
-			t.Errorf("settlements owed after the move = %v, want the entry of %s only", a.evpn.reverseOwed, srcP)
+		// The move settles the old source immediately, leaving it on
+		// the peer still using it.
+		checkNoneOwed(t, a, "after the move")
+		if rv, ok := fh.reverse[reverseKey{100, mustSrc(srcP)}]; !ok || rv.index != a.evpn.peers[evpnPeerKey{100, sidB}].index {
+			t.Errorf("reverse entry for %s = (%+v, %v), want the peer of %s", srcP, rv, ok, sidB)
 		}
 		if err := a.ReconcileTracked(); err != nil {
 			t.Fatalf("ReconcileTracked: %v", err)

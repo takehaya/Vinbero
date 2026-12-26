@@ -66,7 +66,7 @@ func (e *Exporter) buildEVPNRT5Route(st *vrfState, prefix netip.Prefix) (bgp.EVP
 		RouterMAC:          st.binding.EVPNRT5.RouterMAC,
 	}
 	if src, ok := e.l3SourceOf(st); ok {
-		r.L3SIDStructure = src.structure
+		r.L3SIDStructure = e.keys.structure(sid, src.structure)
 		if src.behavior == locator.BehaviorReplaceCSID {
 			r.L3EndpointBehavior = replaceCSIDRT5Behavior(st.binding.EVPNRT5.UseDT46 && st.dt46SID.IsValid(), addr.Is4())
 		}

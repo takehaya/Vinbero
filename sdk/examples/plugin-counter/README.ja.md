@@ -57,6 +57,7 @@ VINBERO_PLUGIN(plugin_counter)
 
 `VINBERO_PLUGIN` マクロは `SEC("xdp")` のラッパーを生成し、すべての `return` が `tailcall_epilogue` を通る構造を強制します。
 本体は普通の int を返すだけで、統計の記録が保証されます。
+上の抜粋では aux の読み取りを省いています。実際の `plugin.c` は `plugin_counter_aux.increment` も読み、SID に aux が無ければ 1 ずつ加算します。`test.sh` は `--plugin-aux-json '{"increment": 10}'` を渡します。
 
 ## クイックスタート
 

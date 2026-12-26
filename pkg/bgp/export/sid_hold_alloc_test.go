@@ -23,13 +23,18 @@ var (
 // holdOpsForExport loads the maps with identity rows and a hold time.
 func holdOpsForExport(t *testing.T) *bpf.MapOperations {
 	t.Helper()
+	return holdOpsWithLogger(t, zap.NewNop())
+}
+
+func holdOpsWithLogger(t *testing.T, logger *zap.Logger) *bpf.MapOperations {
+	t.Helper()
 	objs, err := bpf.ReadCollection(nil, nil)
 	if err != nil {
 		t.Skipf("BPF collection load failed (needs sudo): %v", err)
 	}
 	t.Cleanup(func() { _ = objs.Close() })
 	ops := bpf.NewMapOperations(objs)
-	if err := ops.OpenSidIdentities("", zap.NewNop()); err != nil {
+	if err := ops.OpenSidIdentities("", logger); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ops.CloseSidIdentities() })

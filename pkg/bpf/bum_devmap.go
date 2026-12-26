@@ -1538,7 +1538,8 @@ func (m *MapOperations) SetBumDevmapSync(s *BumDevmapSync) {
 
 // resyncBum rebuilds a BD's devmaps after a mutation. Errors are logged by
 // the sync, not returned: the authoritative maps are already written, and
-// the next mutation or route change retries.
+// the next mutation of the BD's flood slots or ports, or the route watch's
+// retry of a failed build, tries again.
 func (m *MapOperations) resyncBum(bdIDs ...uint16) {
 	m.bumMu.Lock()
 	s := m.bum
@@ -1550,6 +1551,23 @@ func (m *MapOperations) resyncBum(bdIDs ...uint16) {
 		if err := s.SyncBD(bd); err != nil {
 			s.logger.Warn("xdp BUM: devmap rebuild failed", zap.Uint16("bd_id", bd), zap.Error(err))
 		}
+	}
+}
+
+// resyncBumAt is resyncBum for a write of the bd_peer slots indexes of
+// bdID. Only the flood slots feed the devmaps (resolveBDSlotsLocked reads no
+// other), so a write of the Ethernet Segment or unicast range, which an RT2
+// or a segment makes, rebuilds nothing.
+func (m *MapOperations) resyncBumAt(bdID uint16, indexes ...uint16) {
+	if slices.ContainsFunc(indexes, FloodPeerRange.Contains) {
+		m.resyncBum(bdID)
+	}
+}
+
+// resyncBumIn is resyncBumAt for a write of a slot of range r.
+func (m *MapOperations) resyncBumIn(bdID uint16, r BdPeerRange) {
+	if r == FloodPeerRange {
+		m.resyncBum(bdID)
 	}
 }
 

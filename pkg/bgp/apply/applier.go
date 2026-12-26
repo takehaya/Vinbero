@@ -111,12 +111,7 @@ type Applier struct {
 	// (default: no-op). Swapped in via SetProber before the session starts.
 	prober prober.Registry
 	// vpnGroups aggregates the paths learned for each VPN prefix into one
-	// ECMP group, guarded by vpnMu: the GoBGP RouteHandler goroutine applies
-	// routes (applyVPN), and an SR Policy transport change re-registers the
-	// affected groups' probe targets (reprobeSRPolicy) -- which the
-	// SRPolicyService CRUD handlers can trigger from an RPC goroutine. Same
-	// pattern as mupMu / evpnMu. NewApplier's startup reset runs before any
-	// of that and needs no lock.
+	// ECMP group. vpnMu serializes route updates and reconciliation.
 	vpnMu sync.Mutex
 	// vpnQuiet and vpnQuietDenied, guarded by vpnMu, count import-RT denials
 	// instead of logging each one while QuietVPNDenials runs.
@@ -261,9 +256,6 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 	for _, option := range options {
 		option(a)
 	}
-	// A policy's installed transport changing invalidates the probe journeys
-	// registered for the groups steered onto it; the hook re-registers them.
-	a.srPolicy.onTransportChange = a.reprobeSRPolicy
 	// A policy whose map write or removal failed is retried by the tracked
 	// pass; one that failed during a replay waits for the pass after it.
 	a.srPolicy.onWriteFailed = func() {
@@ -323,6 +315,14 @@ func (a *Applier) Close() {
 	if a == nil || a.srPolicy == nil {
 		return
 	}
+	// Finish a failed walk even if shutdown cancelled the tracked retry.
+	// If it still fails, the next startup sweeps dangling learned MACs
+	// before reuse, including holds in a shared allocator on reload.
+	a.evpnMu.Lock()
+	if a.evpn != nil && (len(a.evpn.learnedBehind) != 0 || a.evpn.learnedDangling) {
+		a.removeLearnedBehind()
+	}
+	a.evpnMu.Unlock()
 	a.srPolicy.close()
 }
 

@@ -496,3 +496,40 @@ func TestXDPProgHeadendL2LeavesRemoteEntriesAsTheyAre(t *testing.T) {
 		t.Errorf("ES pointer = index %d last_seen %d, want untouched", es.PeerIndex, es.LastSeen)
 	}
 }
+
+// A failed slot stays held through a flush. A sweep after reload can release
+// it, but a walk started before its next removal cannot release it twice.
+func TestBdPeerCleanupReleasesOnlyCompletedHolds(t *testing.T) {
+	m := newXDPTestHelper(t).mapOps
+	owner := OwnerBGPEVPN(65000)
+	take := func(want uint16) {
+		t.Helper()
+		idx, err := m.CreateBdPeerAtFreeIndexOwned(100, rangeTestPeer(t, int(want), true), [ESILen]byte{}, rangeTestSrc(int(want)), true, owner)
+		if err != nil || idx != want {
+			t.Fatalf("allocated %d, %v, want %d", idx, err, want)
+		}
+	}
+	hold := func(idx uint16) {
+		t.Helper()
+		if existed, err := m.DeleteBdPeerAndHold(100, idx, owner); !existed || err != nil {
+			t.Fatalf("delete %d: existed %v, err %v", idx, existed, err)
+		}
+	}
+	base := UnicastPeerRange.Base
+	take(base)
+	take(base + 1)
+	hold(base)
+	hold(base + 1)
+	old := m.BeginBdPeerCleanup(nil)
+	m.BeginBdPeerCleanup(nil)(map[BdPeerKey]struct{}{{BdId: 100, Index: base}: {}})
+	if _, err := m.FlushBdPeers(100); err != nil {
+		t.Fatal(err)
+	}
+	take(base + 1)
+	hold(base + 1)
+	old(nil)
+	take(base)
+	take(base + 2)
+	m.BeginBdPeerCleanup(nil)(nil)
+	take(base + 1)
+}

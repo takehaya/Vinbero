@@ -27,9 +27,9 @@ FDB の map の layout は 32 byte のままなので、pin 済みの既存の m
 data plane はパケットを入口の VRF で引き、別の VRF で引き直すことはありません。
 入口の VRF は `tailcall_ctx.vrf_id` で、access circuit の無い port では 0 です。
 このため、パケットの宛先で引くときは、`instance` にその vrf_id を入れ、`prefixlen` を 64 (IPv4) か 160 (IPv6) にします。
-`<vinbero/maps.h>` はすべての共有 map を宣言するので、data plane plugin はこれらの header (`VINBERO_SDK_VERSION` 6) でビルドしてください。
+`<vinbero/maps.h>` はすべての共有 map を宣言するので、data plane plugin はこれらの header (`VINBERO_SDK_VERSION` 7) でビルドしてください。
 登録は、headend map の key の型か大きさが違う ELF を拒否します。
-kernel は、`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map`、`sr_policy_map` を除く read-only の共有 map への store をすべて拒否します。この 4 本への store を止めるのは、登録時の validator だけです。
+kernel は、`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map`、`sr_policy_map` を除く read-only の共有 map への store をすべて拒否します。この 4 本のうち `fdb_map`、`tailcall_ctx_map`、`sr_policy_map` への store は、`ro_enforce` の設定によらず登録時の validator が拒否します。`headend_l2_ext_map` への store を拒否するのは `plugin validate` と `enforce` のときで、`warn` では log に残して load を試みます (kernel が拒否する場合もあります)。
 詳しくは plugin SDK の設計資料を参照してください。
 lookup の例と raw の key の layout は [plugin-sdk.md](../docs/design/ja/plugin-sdk.md#headend-map-の-key) を参照してください。
 
@@ -62,6 +62,8 @@ validator はさらに、entry 関数の各 exit の手前 64 命令以内に `t
 検査は経路ではなく、object file の中の距離で判断するためです。
 そのような関数は `__always_inline` にするか、`bpf_tail_call` を entry に置いたままにしてください。
 詳しくは `docs/design/ja/plugin-sdk.md` を参照してください。
+
+`endpoint` の plugin が `sid_endpoint_progs` の組み込み slot にパケットを渡すとき、組み込み側は plugin の SID の `sid_aux_entry` を読みません。固有の aux を要する behavior (`End.X`、`End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M`、`End.M.GTP4.E`、`End.M.GTP6.E`、service proxy、uSID、`REPLACE-CSID`) は aux が `NULL` になるため drop します。`End.B6` と `End.B6.Encaps` は SRH があるときだけ drop し、SRH が無ければ kernel に渡します。組み込みの L3 decapsulation (`End.DT4`、`End.DT6`、`End.DT46`、`End.DX4`、`End.DX6`) は decapsulation 先の VRF を `plugin_endt_vrf_map` だけから読みます。この grant を書くのは `decap_vrf` 付きで local SID を確保した control plane plugin だけで、grant が無ければ `vinbero sid create` で作った plugin の SID も含めて drop します。組み込みの `End`、`End.AN`、`End.T` は、SRH が正しく、`Segments Left > 0` で Hop Limit が 2 以上なら segment list を進めます。`USD` flavor で segment list の終端に達したときは、SRH 無し (reduced encap) では IPv4 / IPv6 の payload に同じ VRF grant が必要で、無ければ drop します。Ethernet の payload はそのまま通します。SRH あり (`Segments Left == 0`) では VRF grant 無しに入口 interface の table で IPv4 / IPv6 の payload を decapsulate します。`USD` flavor と grant を同時に設定する API はありません。`vinbero sid create` は flavor だけを、control plane plugin の local SID は grant だけを設定できます。
 
 plugin は `VINBERO_PLUGIN(name)` マクロで書くことを推奨します。
 このマクロは、必ず `tailcall_epilogue` を通って return する `SEC("xdp")` のラッパーを生成します。
@@ -133,7 +135,7 @@ sudo make install-sdk
        --type endpoint --index 32 --prog plugin.o --program my_plugin
    ```
    daemon は登録を state file の隣に記録し、plugin が登録解除されるまで、起動のたびに同じ ELF を同じ slot に load し直します。
-   plugin 自身が所有する map は、再起動の後は空から始まります。
+   plugin 自身が所有する map は、再起動の後は ELF の初期値から始まります。
 
 ## plugin aux で SID ごとの設定を渡す
 
@@ -193,8 +195,12 @@ SDK の well-known な typedef である `vinbero_mac_t`、`vinbero_ipv4_t`、`v
 vinbero plugin aux alloc  --map-type endpoint --slot 32 --json '{...}'
 vinbero plugin aux update --map-type endpoint --slot 32 --index 1 --json '{...}'
 vinbero plugin aux get    --map-type endpoint --slot 32 --index 1
+vinbero plugin aux list   --map-type endpoint --slot 32 --match-slot
 vinbero plugin aux free   --map-type endpoint --slot 32 --index 1
+vinbero plugin aux purge  --map-type endpoint --slot 32
 ```
+
+`PluginUnregister` は slot が持つ aux の index を解放しません。`purge` は plugin が登録されていない slot にだけ使え、登録中は `FailedPrecondition` を返すので、`vinbero plugin unregister` の後に実行するか、先に個別の index を `free` してください。SID が参照している index は残して報告され、解放または `purge` されるまでは、その slot に次に登録した plugin が引き継ぎます。
 
 独立 aux の entry は、`settings.pin_maps.enabled` が true でない限り、**daemon の再起動を跨いで保存されません**。
 詳しくは [`docs/design/ja/persistence.md`](../docs/design/ja/persistence.md) を参照してください。
@@ -229,7 +235,13 @@ member の前に padding がある型には、`Get` がエラーを返します�
 - `examples/plugin-end/` は、SRv6 End を endpoint の plugin として書き、パケットの書き換えを subprogram で行う例です。
   `pkg/bpf/plugin_slot_bench_test.go` が built-in の End と比べます。
 - `examples/plugin-h-encaps/` は、IPv4 の SRv6 H.Encaps を headend_v4 の plugin として書いた例です。
-  同じテストが built-in の H.Encaps と比べます。
+  同じテストが組み込みの H.Encaps と比べます。
+- `examples/plugin-counter-l2/` は、`headend_l2` の slot で BD ごとにフレームを数え、組み込みの H.Encaps.L2 に渡す例です。
+- `examples/plugin-custom-sh/` は、`<vinbero/headend_l2_helpers.h>` を使って `headend_l2` の slot で送信側の EVPN split horizon を行う例です。
+- `examples/plugin-custom-behavior/` は、`examples/cplane-custom-behavior/` と対になる独自 endpoint behavior の data plane 側で、VRF grant を通じて組み込みの End.DT4 に渡します。
+- `examples/plugin-custom-cdplane-behavior/` は、`examples/cplane-custom-cdplane-behavior/` と対になり、BTF aux の外側 IPv6 送信元 prefix の条件を通ったパケットを組み込みの End.DT4 に渡す例です。
+- `examples/plugin-opaque-session/` は、`examples/cplane-opaque-session/` と対になり、raw aux の session 引数と一致する 32 bit の SID 引数を持つパケットを組み込みの End.DT4 に渡す例です。
+- `examples/plugin-counter-evil/` と `examples/plugin-slot-evil/` は、`make sdk-test-negative` が検証する負の例です。
 
 ## 観測
 
@@ -239,7 +251,7 @@ member の前に padding がある型には、`Get` がエラーを返します�
   vinbero plugin list --type endpoint  # PROG_ARRAY で絞り込む
   vinbero plugin list -v               # owned / shared RO / shared RW の map を展開する
   ```
-- action ごとの全体のカウンタ (RX / PASS / DROP / REDIRECT / ABORTED) を表示します。
+- 全体の XDP / TC カウンタ (入口で 1 回数える RX、action ごとの合計 PASS / DROP / REDIRECT / ABORTED、split horizon、BUM、decap、hand-over、drop 理由ごとのカウンタ) を表示します。事象を数えるカウンタは、同じパケットを複数に計上します。
   ```
   vinbero stats show
   ```

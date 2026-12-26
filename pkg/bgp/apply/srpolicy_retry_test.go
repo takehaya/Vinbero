@@ -10,6 +10,8 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/prober"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -159,7 +161,7 @@ type failingPolicyDP struct {
 	written map[uint32][]netip.Addr
 }
 
-func (d *failingPolicyDP) UpsertSRPolicy(id uint32, transport []netip.Addr) error {
+func (d *failingPolicyDP) UpsertSRPolicyWithFold(id uint32, transport []netip.Addr, fold bpf.PolicyFold) error {
 	if d.full.Load() {
 		return errMapFull("sr_policy_map")
 	}
@@ -272,7 +274,7 @@ func TestSRPolicyGR_SweepRemovesEarlierTransportWhileWriteFails(t *testing.T) {
 	if got, ok := fm.current[7]; ok {
 		t.Fatalf("map[7] = %v after the sweep, want no entry while the write fails", got)
 	}
-	if tr := tbl.probeTransportOf(7); len(tr) != 0 {
+	if tr := (prober.Target{Policy: tbl.probePolicy(7)}).Transport(); len(tr) != 0 {
 		t.Fatalf("probe transport = %v, want none while the map holds none", tr)
 	}
 	if n := tbl.retryFailed(); n != 1 {
@@ -378,11 +380,11 @@ type cappedPolicyMap struct {
 	capacity int
 }
 
-func (c *cappedPolicyMap) UpsertSRPolicy(id uint32, transport []netip.Addr) error {
+func (c *cappedPolicyMap) UpsertSRPolicyWithFold(id uint32, transport []netip.Addr, fold bpf.PolicyFold) error {
 	if _, ok := c.current[id]; !ok && len(c.current) >= c.capacity {
 		return errMapFull("sr_policy_map")
 	}
-	return c.fakePolicyMap.UpsertSRPolicy(id, transport)
+	return c.fakePolicyMap.UpsertSRPolicyWithFold(id, transport, fold)
 }
 
 // In one tracked pass the removals come before the writes, so a write that
@@ -413,7 +415,7 @@ type cappedGRDP struct {
 	capacity int
 }
 
-func (d *cappedGRDP) UpsertSRPolicy(id uint32, tr []netip.Addr) error {
+func (d *cappedGRDP) UpsertSRPolicyWithFold(id uint32, tr []netip.Addr, fold bpf.PolicyFold) error {
 	d.mu.Lock()
 	_, ok := d.policies[id]
 	full := !ok && len(d.policies) >= d.capacity
@@ -421,7 +423,7 @@ func (d *cappedGRDP) UpsertSRPolicy(id uint32, tr []netip.Addr) error {
 	if full {
 		return errMapFull("sr_policy_map")
 	}
-	return d.srPolicyGRDP.UpsertSRPolicy(id, tr)
+	return d.srPolicyGRDP.UpsertSRPolicyWithFold(id, tr, fold)
 }
 
 // Under graceful restart the earlier run's entries take room in

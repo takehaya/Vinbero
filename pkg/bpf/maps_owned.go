@@ -3,6 +3,7 @@ package bpf
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"strings"
 
@@ -180,8 +181,8 @@ func (m *MapOperations) DeleteFdbOwned(bdID uint16, mac net.HardwareAddr, owner 
 func (m *MapOperations) CreateBdPeerOwned(bdID, index uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool, owner OwnerTag) error {
 	// Success or not, the xdp-mode devmap follows whatever bd_peer_map
 	// holds afterwards, rollbacks included. The rebuild runs once per
-	// public call, after the lock is released.
-	defer m.resyncBum(bdID)
+	// public call, after the lock is released, and only for a flood slot.
+	defer m.resyncBumAt(bdID, index)
 	m.bdPeerLifecycle.Lock()
 	defer m.bdPeerLifecycle.Unlock()
 	return m.createBdPeerOwnedLocked(bdID, index, entry, esi, remoteSrc, writeReverse, owner)
@@ -210,6 +211,30 @@ func (m *MapOperations) checkBdPeerReverseOwnerLocked(bdID, index uint16, remote
 	return nil
 }
 
+// DeleteBdPeerReverseIfOwned drops a former source of a peer rewritten in
+// place. Leave a reverse entry another peer has taken since the rewrite.
+func (m *MapOperations) DeleteBdPeerReverseIfOwned(bdID, index uint16, remoteSrc [IPv6AddrLen]byte, owner OwnerTag) error {
+	m.bdPeerLifecycle.Lock()
+	defer m.bdPeerLifecycle.Unlock()
+	key := BdPeerReverseKey{BdId: bdID, SrcAddr: remoteSrc}
+	var current BdPeerReverseVal
+	if err := m.objs.BdPeerReverseMap.Lookup(&key, &current); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil
+		}
+		return err
+	}
+	if current.Index != index {
+		return nil
+	}
+	tag, owned, err := m.GetBdPeerOwner(bdID, index)
+	if err != nil || !owned || tag != owner {
+		return err
+	}
+	_, err = deleteMapKeyExisted(m.objs.BdPeerReverseMap, &key)
+	return err
+}
+
 func (m *MapOperations) createBdPeerOwnedLocked(bdID, index uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool, owner OwnerTag) error {
 	defer m.encapWrote(headendDst(entry)...)
 	if entry == nil {
@@ -219,6 +244,9 @@ func (m *MapOperations) createBdPeerOwnedLocked(bdID, index uint16, entry *Heade
 		return fmt.Errorf("bd %d: %w", bdID, err)
 	}
 	key := &BdPeerKey{BdId: bdID, Index: index}
+	if _, held := m.bdPeerHeld[*key]; held {
+		return fmt.Errorf("%w: bd %d peer %d awaits learned MAC removal", ErrBdPeerRangeFull, bdID, index)
+	}
 	owned, err := checkControlOwner[BdPeerKey, HeadendEntry](m.objs.BdPeerMap, m.bdPeerOwners, key, owner, false)
 	if err != nil {
 		return err
@@ -266,7 +294,8 @@ type BdPeerUpdate struct {
 // in place: the forward entry and its ESI side entry. The reverse map is
 // not touched, so an update cannot move a reverse entry another peer of the
 // BD shares. All updates run under one lifecycle lock and the BD's BUM
-// state is rebuilt once, however many peers change. It returns one error
+// state is rebuilt once, however many peers change, and not at all when
+// none of them is a flood slot. It returns one error
 // per update (nil where the update was written); a slot that is no longer
 // present is an error, not a create.
 func (m *MapOperations) UpdateBdPeersOwned(bdID uint16, updates []BdPeerUpdate, owner OwnerTag) []error {
@@ -274,7 +303,11 @@ func (m *MapOperations) UpdateBdPeersOwned(bdID uint16, updates []BdPeerUpdate, 
 	if len(updates) == 0 {
 		return errs
 	}
-	defer m.resyncBum(bdID)
+	indexes := make([]uint16, len(updates))
+	for i, u := range updates {
+		indexes[i] = u.Index
+	}
+	defer m.resyncBumAt(bdID, indexes...)
 	m.bdPeerLifecycle.Lock()
 	defer m.bdPeerLifecycle.Unlock()
 	var noRemoteSrc [IPv6AddrLen]byte
@@ -296,8 +329,8 @@ func (m *MapOperations) UpdateBdPeersOwned(bdID uint16, updates []BdPeerUpdate, 
 // of that range in this BD runs the hook SetBdPeerFreedHook installed.
 func (m *MapOperations) CreateBdPeerAtFreeIndexOwned(bdID uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte, writeReverse bool, owner OwnerTag) (uint16, error) {
 	defer m.notifyBdPeerFreed()
-	defer m.resyncBum(bdID)
-	m.bdPeerLifecycle.Lock()
+	defer m.resyncBumIn(bdID, PeerRangeFor(entry))
+	m.lockBdPeerForFreeIndex(bdID, PeerRangeFor(entry))
 	defer m.bdPeerLifecycle.Unlock()
 	return m.createBdPeerAtFreeIndexLocked(bdID, entry, esi, remoteSrc, writeReverse, owner)
 }
@@ -314,8 +347,8 @@ func (m *MapOperations) CreateBdPeerAtFreeIndexOwned(bdID uint16, entry *Headend
 // most MaxBumNexthops for an operator peer, which is a flood peer.
 func (m *MapOperations) CreateOperatorBdPeer(bdID uint16, entry *HeadendEntry, esi [ESILen]byte, remoteSrc [IPv6AddrLen]byte) (index uint16, created bool, err error) {
 	defer m.notifyBdPeerFreed()
-	defer m.resyncBum(bdID)
-	m.bdPeerLifecycle.Lock()
+	defer m.resyncBumIn(bdID, PeerRangeFor(entry))
+	m.lockBdPeerForFreeIndex(bdID, PeerRangeFor(entry))
 	defer m.bdPeerLifecycle.Unlock()
 	if entry == nil {
 		return 0, false, errors.New("nil BD peer entry")
@@ -420,7 +453,7 @@ func (m *MapOperations) createBdPeerAtFreeIndexLocked(bdID uint16, entry *Headen
 		return r.End(), fmt.Errorf("%w: bd %d: all %d %s peer indices are in use", ErrBdPeerRangeFull, bdID, r.Count, r.Name)
 	}
 	delete(m.bdPeerStarved, rk)
-	if _, err := m.deleteBdPeerOwnedLocked(bdID, index, owner); err != nil {
+	if _, err := m.deleteBdPeerOwnedLocked(bdID, index, owner, false); err != nil {
 		return index, err
 	}
 	return index, m.createBdPeerOwnedLocked(bdID, index, entry, esi, remoteSrc, writeReverse, owner)
@@ -428,10 +461,53 @@ func (m *MapOperations) createBdPeerAtFreeIndexLocked(bdID uint16, entry *Headen
 
 func (m *MapOperations) DeleteBdPeerOwned(bdID, index uint16, owner OwnerTag) (bool, error) {
 	defer m.notifyBdPeerFreed()
-	defer m.resyncBum(bdID)
+	defer m.resyncBumAt(bdID, index)
 	m.bdPeerLifecycle.Lock()
 	defer m.bdPeerLifecycle.Unlock()
-	return m.deleteBdPeerOwnedLocked(bdID, index, owner)
+	return m.deleteBdPeerOwnedLocked(bdID, index, owner, false)
+}
+
+// DeleteBdPeerAndHold removes a unicast peer but keeps its index out of
+// circulation until the caller has removed the MACs learned behind it.
+func (m *MapOperations) DeleteBdPeerAndHold(bdID, index uint16, owner OwnerTag) (bool, error) {
+	if !UnicastPeerRange.Contains(index) {
+		return m.DeleteBdPeerOwned(bdID, index, owner)
+	}
+	m.bdPeerLifecycle.Lock()
+	defer m.bdPeerLifecycle.Unlock()
+	return m.deleteBdPeerOwnedLocked(bdID, index, owner, true)
+}
+
+// BeginBdPeerCleanup snapshots the holds a learned FDB walk can release.
+// A nil set means a sweep of all dangling entries, including after reload.
+// Call the result only after a successful listing, with any slots whose
+// entries could not be removed. A newer hold survives an older walk.
+func (m *MapOperations) BeginBdPeerCleanup(slots map[BdPeerKey]struct{}) func(map[BdPeerKey]struct{}) {
+	m.bdPeerLifecycle.Lock()
+	var held map[BdPeerKey]uint64
+	if slots == nil {
+		held = maps.Clone(m.bdPeerHeld)
+	} else {
+		held = make(map[BdPeerKey]uint64, len(slots))
+		for k := range slots {
+			if gen, ok := m.bdPeerHeld[k]; ok {
+				held[k] = gen
+			}
+		}
+	}
+	m.bdPeerLifecycle.Unlock()
+	return func(left map[BdPeerKey]struct{}) {
+		defer m.notifyBdPeerFreed()
+		m.bdPeerLifecycle.Lock()
+		defer m.bdPeerLifecycle.Unlock()
+		for k, gen := range held {
+			if _, failed := left[k]; failed || m.bdPeerHeld[k] != gen {
+				continue
+			}
+			delete(m.bdPeerHeld, k)
+			m.noteBdPeerFreedLocked(k.BdId, k.Index)
+		}
+	}
 }
 
 // checkBdPeerIndex refuses an index outside the flood, Ethernet Segment and
@@ -495,7 +571,7 @@ func (m *MapOperations) notifyBdPeerFreed() {
 		(*f)()
 	}
 }
-func (m *MapOperations) deleteBdPeerOwnedLocked(bdID, index uint16, owner OwnerTag) (bool, error) {
+func (m *MapOperations) deleteBdPeerOwnedLocked(bdID, index uint16, owner OwnerTag, hold bool) (bool, error) {
 	key := &BdPeerKey{BdId: bdID, Index: index}
 	owned, err := checkControlOwner[BdPeerKey, HeadendEntry](m.objs.BdPeerMap, m.bdPeerOwners, key, owner, false)
 	if err != nil {
@@ -517,7 +593,13 @@ func (m *MapOperations) deleteBdPeerOwnedLocked(bdID, index uint16, owner OwnerT
 	if err := m.bdPeerOwners.Delete(key); err != nil {
 		return true, err
 	}
-	if existed || owned {
+	if hold {
+		if m.bdPeerHeld == nil {
+			m.bdPeerHeld = make(map[BdPeerKey]uint64)
+		}
+		m.bdPeerHoldGen++
+		m.bdPeerHeld[*key] = m.bdPeerHoldGen
+	} else if existed || owned {
 		m.noteBdPeerFreedLocked(bdID, index)
 	}
 	return existed, nil

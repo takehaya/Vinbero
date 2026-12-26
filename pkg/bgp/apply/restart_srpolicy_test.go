@@ -32,7 +32,7 @@ func newSRPolicyGRDP() *srPolicyGRDP {
 	}
 }
 
-func (d *srPolicyGRDP) UpsertSRPolicy(id uint32, tr []netip.Addr) error {
+func (d *srPolicyGRDP) UpsertSRPolicyWithFold(id uint32, tr []netip.Addr, fold bpf.PolicyFold) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.policies[id] = slices.Clone(tr)
