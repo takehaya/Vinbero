@@ -161,7 +161,7 @@ The pinned maps are the control maps listed in `pinnedControlMaps` in `pkg/bpf/b
 
 ### `settings.graceful_restart.*`
 
-This option keeps forwarding while vinberod restarts, whether the stop is planned or a crash. It pins the XDP / TC links so they stay attached while the daemon is down, and keeps forwarding on the routes learned over BGP until they are received again. It is disabled by default and needs `settings.pin_maps.enabled`; without it, loading the configuration fails. For how it works and what it covers, see [graceful restart in persistence.md](persistence.md#graceful-restart) and [graceful restart in srv6_bgp.md](srv6_bgp.md#graceful-restart). Data plane retention works even for a daemon that does not use BGP.
+This option keeps forwarding while vinberod restarts, whether the stop is planned or a crash. It pins the XDP / TC links so they stay attached while the daemon is down, and keeps forwarding on the routes learned over BGP until they are received again. It is disabled by default and needs `settings.pin_maps.enabled`; without it, loading the configuration fails. For how it works and what it covers, see [graceful restart in persistence.md](persistence.md#graceful-restart) and [graceful restart in srv6_bgp.md](srv6_bgp.md#graceful-restart). Data plane retention works even for a daemon that does not use BGP. If the tail-call tables of this load cannot be pinned, no link is pinned either: vinberod logs `graceful restart: the data plane detaches when vinberod stops`, and a stop of that run detaches the data plane.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
@@ -292,7 +292,7 @@ Sets where control-plane plugins ([cplane-plugin.md](cplane-plugin.md)) are stor
 | `enabled` | `true` | Save registrations to `path` and restore them after a daemon restart. Registration and execution work even with `false` |
 | `native_enabled` | `true` | Allow registering native controllers built into the daemon |
 | `path` | `/var/lib/vinbero/cplane-plugins` | Where registrations are stored. A directory that does not exist and cannot be created does not stop the start: the daemon runs without the store and refuses the plugin RPCs ([persistence.md](persistence.md)) |
-| `quotas.max_headend_entries` | `4096` | Headend keys one plugin can hold (v4 and v6 combined). A negative value means unlimited. One declaration can have up to 131072 entries. Whatever the quota, a declaration whose count in one family exceeds the capacity of its headend map (`headendv4.capacity` / `headendv6.capacity`, default 1024) is refused before anything is written |
+| `quotas.max_headend_entries` | `4096` | Forwarding keys one plugin can hold: v4 and v6 headends, MUP uplinks, EVPN peers and EVPN MACs together. Equivalent service declarations share one key; shared MUP gates and reverse entries are not counted. A negative value means unlimited. One declaration can have up to 131072 entries. Whatever the quota, a declaration whose count in one family exceeds the capacity of its headend map (`headendv4.capacity` / `headendv6.capacity`, default 1024) is refused before anything is written |
 | `quotas.max_advertised_routes` | `4096` | Number of routes one plugin can advertise. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `quotas.max_local_sids` | `256` | Number of local SIDs one plugin can allocate. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | Maximum size of a WASM module to load |
@@ -317,7 +317,7 @@ The memory a WASM plugin uses appears in the `MEM_PAGES` column of `vinbero plug
 
 WebAssembly tables are not linear memory and are not counted against `max_memory_pages`. wazero keeps them on the daemon's Go heap at 8 bytes per entry, so the host bounds them separately with a fixed limit that has no setting: all of a plugin's tables together hold at most 1,048,576 entries (8 MiB, plus the spare capacity Go may keep when `table.grow` extends a table). A module whose tables declare initial sizes larger than that in total is refused at registration with an error that names the limit. What is left of the limit after the initial sizes is room to grow, handed out in table order: every table is given a maximum of its initial size plus the room the tables before it left, or the maximum it declared if that is lower. `table.grow` past a table's maximum fails and returns -1 to the guest. As with linear memory, the limit applies to each instance, so while a plugin is registered again its old and new instances can hold up to twice as much for a moment. Modules built with Go use one table of about 6,400 to 8,300 entries for the SDK examples, and modules built with TinyGo one of a few hundred.
 
-The host reads the rest of what a module declares before compiling it as well. A module whose lengths and counts (of a section, a name, a vector of functions or of element or data entries) do not fit in its own bytes is refused, because wazero would allocate them before finding out. wazero also keeps a structure for every item a module declares, however short its encoding, and does more for some: seven bytes can declare 2^32 − 1 locals, its compiler takes time and memory that grow with the square of a function's parameters, and time that grows with the square of the blocks, loops and ifs in one function, keeps a value for every result of every call, compiles an entry function for every type, declares every global in every function and reloads every mutable global after every call. So the host refuses a module that declares more than the following fixed limits, which have no setting, and the error names the limit.
+The host reads what a module declares before compiling it, and refuses a module that declares more than the fixed limits below; none of them has a setting, and the error names the limit. A module whose declared lengths and counts (of a section, a name, a vector of functions or of element or data entries) do not fit in its own bytes is refused before that, because wazero would allocate them before finding out.
 
 | What a module declares | Limit | Most in the SDK examples |
 |---|---|---|
@@ -338,7 +338,17 @@ The host reads the rest of what a module declares before compiling it as well. A
 | Data segments | 1,048,576 | 71,761 |
 | Entries of the name section | 1,048,576 | 1,310 (TinyGo; Go writes none) |
 
-What wazero allocates and keeps for a module then grows in proportion to its size, which `max_module_bytes` limits, rather than with the numbers it declares, although it can still be many times that size. The module wazero compiles is the host's rewritten copy, with the counter and the checks described in the plugin design. That copy is 11 to 20 percent larger than the original for the SDK examples; a charge of the counter takes about 20 bytes after a call of two, so a module of nothing but calls would grow twelvefold, and the host refuses a module whose copy would be more than 3 times its size plus 64 KiB, with an error that names the limit. Compiling the copy takes many times its size in memory and time, and `call_timeout_ms` does not cover that. Each charge is an if with a call in it and counts twice toward the limit on the blocks, loops and ifs of one function, and each check, a loop, once. That bounds what they add to compiling one function (4,999 calls with their charges, at the limit, compiled in 0.5 seconds), though not to a module of many such functions, and with the limit on mutable globals that limit keeps the memory wazero takes to reload the mutable globals after each call within about 200 MiB for a function. The counter is a mutable global the host adds and is not counted toward that limit. A block, loop or if whose type is a function type (a multi-value block, which none of the supported toolchains emit) counts that type's parameters and results toward the same limit, because wazero's compiler keeps a value for each at the head of a loop (blocks and ifs of such a type count the same way): a 12 KB function of 3,000 loops whose type has 1,000 parameters took 3.6 seconds and 391 MiB to compile. TinyGo turns each entry of a map literal inside a function into calls, so such a literal of a few thousand entries goes over the limit (one of 6,000 entries made 18,017); declared at package level, TinyGo builds the map when it compiles the plugin. These limits do not bound every cost of wazero's compiler that grows faster than a module's size. Branches and the locals read after a loop that branches back cost far more than their bytes too: an 11 KB function of 1,000 locals read after 1,000 such loops took about 3 seconds and 240 MiB to compile, and an 18 KB one with 2,000 loops 6 seconds and 475 MiB. A module of a few hundred kilobytes can still make the daemon take minutes and gigabytes to compile it. The host compiles a module before it takes the lock that registration, unregistration and the daemon's stop share, and one module at a time, so none of those waits for a compile, and two compiles do not take that time and memory at once. A registration whose request is cancelled returns at once, but wazero does not stop a compile it has started: it runs to its end, and the next registration's compile waits for it. The host reads only the encodings of WebAssembly 2.0 and refuses later ones (typed references, recursive types, table initializers), which none of the supported toolchains emit, and a module that imports a table or a global, which neither the host nor WASI provides.
+Some declarations cost far more than their bytes, which is what these limits bound:
+
+- A block, loop or if whose type is a function type (a multi-value block, which none of the supported toolchains emit) counts that type's parameters and results toward the limit of one function, as does the code the host inserts (each charge of its counter twice). A 12 KB function of 3,000 loops whose type has 1,000 parameters took 3.6 seconds and 391 MiB to compile.
+- TinyGo turns each entry of a map literal inside a function into calls, so a literal of a few thousand entries goes over the limit (one of 6,000 entries made 18,017); declared at package level, TinyGo builds the map when it compiles the plugin.
+- Branches and locals read after a loop that branches back cost far more than their bytes: an 11 KB function of 1,000 locals read after 1,000 such loops took about 3 seconds and 240 MiB, and an 18 KB one with 2,000 loops 6 seconds and 475 MiB.
+
+A module of a few hundred kilobytes can therefore still take the daemon minutes and gigabytes to compile.
+
+What wazero keeps for a module grows in proportion to the size of the copy it compiles, which `max_module_bytes` limits, rather than with the numbers it declares; it can still be many times that size. The copy is the module the host rewrote, with the counter and the checks described in the plugin design: 11 to 20 percent larger than the original for the SDK examples, and up to twelvefold for a module of nothing but calls (a charge takes about 20 bytes and follows every call, which takes two). The host therefore refuses a module whose copy would be more than 3 times its size plus 64 KiB, with an error that names the limit. Compiling the copy takes many times its size in memory and time, and `call_timeout_ms` does not cover that.
+
+The host compiles a module before it takes the lock that registration, unregistration and the daemon's stop share, and one module at a time, so none of those waits for a compile, and two compiles do not take that time and memory at once. A registration whose request is cancelled returns at once, but wazero does not stop a compile it has started: it runs to its end, and the next registration's compile waits for it. The host reads only the encodings of WebAssembly 2.0 and refuses later ones (typed references, recursive types, table initializers), which none of the supported toolchains emit, and a module that imports a table or a global, which neither the host nor WASI provides.
 
 As a guide for the limit, the table below shows the linear memory size measured for the MUP composition controller (`sdk/examples/cplane-route-composition`) per number of sessions (ST1), after replay and 200 updates, taking the maximum over several runs.
 
@@ -350,7 +360,104 @@ As a guide for the limit, the table below shows the linear memory size measured 
 | 8,192 | 44 MiB | 48 MiB |
 | 16,384 | over 64 MiB | over 64 MiB |
 
-The default of 64 MiB corresponds to the memory this controller needs for 8,192 sessions. To hold that many sessions, raise the input policy's `max_paths` (default 4096) to at least the number of sessions plus the ISD and other routes, and `quotas.max_headend_entries` (default 4096) to at least the total of downlink and uplink entries, not counting shared MUP gates. The number of sessions is also limited by time. Each call that changes the routes after a replay evaluates every session again, and the call that ends a replay, which evaluates all of them for the first time, takes longest: on two cores of a busy server it took most of the `call_timeout_ms` default (2 seconds) at 8,192 sessions and exceeded it at 16,384. A call that runs past the timeout stops the instance and removes its output, and the replay after the restart takes as long, so the plugin stays stopped after repeated restarts. From about 8,192 sessions, or on a slower or busier host, raise the call timeout together with memory. The host passes the call timeout to a WASM instance in its configure envelope, and the SDK's evaluation sizes the work it allows from it (2^19 units at 2 seconds, in proportion up to 2^31 - 1 units), so for a guest built with an SDK that reads the field, a raised timeout also lets an evaluation do more work before it reports its input incomplete. The values change with the controller, the build toolchain and the host, so check the actual values with the harness's `MemoryStats`, with `MEM_PAGES` and with the time of a replay, and add headroom.
+The default of 64 MiB corresponds to the memory this controller needs for 8,192 sessions. To hold that many sessions, raise the other limits with it:
+
+- `max_paths` (input policy, default 4096) to at least the number of sessions plus the ISD and other routes.
+- `quotas.max_headend_entries` (default 4096) to at least the total of downlink and uplink entries, not counting shared MUP gates.
+- `max_memory_pages` (default 1024) to at least the value in the table above for that number of sessions.
+- `call_timeout_ms` (default 2000): each call that changes the routes after a replay evaluates every session again, and the call that ends a replay evaluates all of them for the first time, which takes longest. On two cores of a busy server it took most of the default at 8,192 sessions and exceeded it at 16,384. Raise it together with the memory from about 8,192 sessions, or on a slower or busier host.
+
+A call that runs past the timeout stops the instance and removes its output, and the replay after the restart takes as long, so the plugin stays stopped after repeated restarts.
+
+The host passes the call timeout to a WASM instance in its configure envelope, and the SDK's evaluation sizes the work it allows from it (2^19 units at 2 seconds, in proportion up to 2^31 - 1 units), so for a guest built with an SDK that reads the field, a raised timeout also lets an evaluation do more work before it reports its input incomplete.
+
+The values change with the controller, the build toolchain and the host, so check the actual values with the harness's `MemoryStats`, with `MEM_PAGES` and with the time of a replay, and add headroom. The input limits themselves are described in [the route API sizing](../../../sdk/cplane-route-api.md).
+
+### `settings.validate.*`
+
+How `PluginRegister` treats a plugin that the validator finds writing a map the data plane reads.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `ro_enforce` | string | `warn` | `warn` logs the write and still loads the plugin; `enforce` refuses the registration. Any other value logs a warning and acts as `warn` |
+
+`vinbero plugin validate` always reports as with `enforce`, whatever this key says ([plugin-sdk.md](plugin-sdk.md#ro-maps-enforced-by-the-kernel)).
+
+The `bgp.*` sections follow. The in-process speaker starts only with `--bgp-enabled`, but the section is read and checked at start either way (keys, peer timers and `vrf_bindings`), and the whole file is read at start, so a change applies at the next start. What each protocol does with the values is in [srv6_bgp.md](srv6_bgp.md).
+
+### `bgp.global.*`
+
+The speaker's own identity and the switches for what it originates.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `local_asn` | uint32 | — | The AS this node announces |
+| `router_id` | string | — | BGP Identifier, an IPv4 address. Required when BGP is enabled: the speaker refuses to start without a valid one |
+| `listen_port` | int32 | `-1` | TCP port for inbound sessions. `-1` opens no listener, so the daemon coexists with a host BGP daemon and only dials out; `0` is 179. The listener opens after the configured peers are added |
+| `source_locator` | string | — | Name of the locator whose base is the outer source of the SRv6 encap for BGP-installed headends, and the prober's fallback source. A route received before the locator exists is written once it is registered |
+| `auto_advertise` | bool | `false` | Advertise the VRF-local prefixes that a binding's `redistribute` selects, without a `BgpRouteService` call |
+| `evpn_auto_advertise` | bool | `false` | Advertise locally learned bridge MACs (RT2) and the RT3/RT4 of a bridge domain without an RPC |
+| `next_hop` | string | — | IPv6 next hop on every route the exporters originate: this PE's own address, on a local interface. Required when `auto_advertise` or `evpn_auto_advertise` is on: without a routable IPv6 address the exporter refuses to start and a bridge domain cannot be enabled for EVPN. IPv4, `::`, loopback, link-local and multicast are refused, and it must not be a locator base |
+| `underlay_redistribute` | list of strings | empty | Protocols whose main-table IPv6 prefixes are advertised as IPv6 unicast: `connected` (kernel routes) and `static` (`RTPROT_STATIC` only; an unqualified `ip route add` uses `RTPROT_BOOT` and is not advertised). Empty means no underlay advertisement. Applied only with `auto_advertise` |
+| `underlay_max_prefixes` | uint32 | `0` | Cap on the underlay prefixes advertised. 0 means unlimited |
+| `sr_policy_max_policies` | uint32 | `0` | Cap on the local SR Policies `SrPolicyService` holds. 0 means unlimited; a create past it fails with a message naming this key |
+| `mup_max_routes` | uint32 | `0` | Cap on the local MUP routes `MupService` originates. 0 means unlimited; a create past it fails with a message naming this key |
+| `mup_default_allow` | bool | `false` | Install every received MUP route even when a binding declares a `mup_ipv*` family. The escape hatch while bindings migrate from the legacy form, which declares no MUP family: without it, one binding that opts into `mup_ipv*` narrows the others too |
+| `opaque_families[]` | list | empty | Plugin-defined MP-BGP families, registered before the session starts (below) |
+
+```yaml
+bgp:
+  global:
+    local_asn: 65000
+    router_id: 10.0.0.1
+    listen_port: 179
+    source_locator: LOC1
+    auto_advertise: true
+    evpn_auto_advertise: true
+    next_hop: "2001:db8::1"
+```
+
+With `auto_advertise`, a binding without `redistribute` is receive-only, and one with it advertises the prefixes of the listed protocols ([srv6_bgp.md](srv6_bgp.md#advertisement-and-withdrawal)).
+
+### `bgp.global.opaque_families[]`
+
+A family whose NLRI a control-plane plugin defines. It is registered with GoBGP before the session starts, so `families` lists, `vrf_bindings` and the graceful restart keys can name it.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | — | The name used in `families` and in status. Required, and not one of the built-in family names |
+| `afi` / `safi` | uint16 / uint8 | — | AFI and SAFI. Both non-zero, and not a pair a built-in family uses |
+| `fixed_len` | int | `0` | Bytes of the NLRI. 0 means length-delimited |
+| `header_before_len` | int | `0` | Bytes before the length field |
+| `length_field_len` | int | `0` | Bytes of the length field: 1 or 2 when `fixed_len` is 0, and not allowed with a `fixed_len` |
+| `key_bytes` | int | `0` | Bytes of the NLRI that are its key. At most `fixed_len`; with the length-delimited form, 0 or at least header plus length field |
+| `has_rd` / `rd_offset` | bool / int | `false` / `0` | The NLRI carries an RD at this byte offset (0..248) |
+
+An NLRI is at most 256 bytes. A spec that breaks one of these rules stops the start.
+
+### `bgp.peers[]`
+
+One entry per neighbor. Exactly one of `neighbor` and `neighbor_interface` is set. The Hold Time and KEEPALIVE interval are described in the next section.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `neighbor` | string | — | The neighbor's IP address |
+| `neighbor_interface` | string | — | Unnumbered peering with the link-local neighbor on this interface (below) |
+| `peer_group` | string | — | A `bgp.peer_groups[]` entry this peer takes settings from |
+| `peer_asn` | uint32 | — | The neighbor's AS |
+| `description` | string | — | Free text shown in the peer's status |
+| `local_address` | string | — | Source address of the session |
+| `remote_port` | uint32 | `0` (179) | The neighbor's TCP port. 0..65535, 0 means 179 |
+| `families` | list of strings | empty | Families negotiated: `vpnv4`, `vpnv6`, `ipv4_unicast`, `ipv6_unicast`, `sr_policy_ipv6`, `evpn`, `mup_ipv4`, `mup_ipv6`, and the names of `bgp.global.opaque_families`. Empty takes the peer group's list, else the unicast family of the neighbor's address (both for an unnumbered peer) |
+| `passive` | bool | `false` | Do not dial out; accept the neighbor's connection only |
+| `connect_retry_sec` | uint32 | `5` | ConnectRetry timer. GoBGP's own default is 120 |
+| `add_paths_receive` | bool | `false` | Negotiate ADD-PATH receive (RFC 7911), so the neighbor may send several paths for one prefix |
+| `ebgp_multihop` | uint32 | `0` | TTL of a multihop eBGP session (0..255). 0 leaves it single-hop |
+| `admin_down` | bool | `false` | Configure the peer without starting its session |
+| `auth.*` | block | — | TCP-MD5 or TCP-AO (below) |
+| `bfd.*` | block | — | BFD (below) |
+
+An unnumbered peer whose link is not ready at start waits as pending rather than stopping the start; see the section after the timers.
 
 ### `bgp.peers[]` timers
 
@@ -376,9 +483,148 @@ A change to the settings of an unnumbered peer that was added, or to the peer gr
 
 Once vinberod is running, `vinbero bgp peer add` (PeerAdd) refuses a peer whose interface has two or more link-local neighbour entries, and the peer is not added. A configuration that is wrong without looking at the neighbour table (an MD5 secret that cannot be read, a peer group that does not exist) still stops the start, as before.
 
+### `bgp.peers[].auth.*`
+
+TCP-MD5 or TCP-AO for one session. Secrets are referenced, never written here.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `mode` | string | `none` | `none`, `md5` (TCP-MD5) or `tcp_ao` (TCP-AO, RFC 5925) |
+| `md5_password_ref` | string | — | Where the MD5 secret is: `file:/absolute/path` or `env:VAR_NAME`. A raw secret is refused |
+| `tcp_ao_keychain` | string | — | Name of a `bgp.tcp_ao_keychains[]` entry. Required with `tcp_ao` |
+| `tcp_ao_send_id` | uint32 | `0` | The key this peer sends with (0..255) |
+
+Each mode takes only its own fields: `none` takes neither a secret nor a keychain, `md5` takes only `md5_password_ref`, and `tcp_ao` takes only the keychain and the send ID. A peer's mode must match its peer group's, and a `tcp_ao` peer whose send ID is 0 conflicts with a group whose send ID is not 0. The secret is read when the session starts; one that cannot be read makes the peer pending, as above.
+
+### `bgp.peers[].bfd.*`
+
+BFD for one session.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enabled` | bool | `false` | Run BFD for this session |
+| `min_tx_ms` / `min_rx_ms` | uint32 | `0` | Desired minimum transmit interval, and required minimum receive interval, in milliseconds (at most 4,294,967) |
+| `multiplier` | uint32 | `0` | Detection multiplier (0..255) |
+| `multihop` | bool | `false` | Multihop session |
+
+### `bgp.peer_groups[]`
+
+Settings shared by several peers. A peer that names a group takes the group's settings for the fields it leaves out.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `name` | string | — | Required, and unique |
+| `peer_asn` | uint32 | — | The members' AS |
+| `description` | string | — | Free text shown in the members' status |
+| `local_address` | string | — | Source address of the members' sessions |
+| `hold_time_sec` | uint32 | `90` | 3..65535 |
+| `keepalive_sec` | uint32 | a third of `hold_time_sec` | Must be smaller than it |
+| `connect_retry_sec` | uint32 | `5` | ConnectRetry timer |
+| `families` | list of strings | empty | Families negotiated, as in a peer |
+| `ebgp_multihop` | uint32 | `0` | TTL of a multihop eBGP session (0..255) |
+| `add_paths_receive` | bool | `false` | Negotiate ADD-PATH receive |
+| `passive` | bool | `false` | The members do not dial out |
+| `auth.*` / `bfd.*` | block | — | As in a peer |
+| `import_policies` / `export_policies` | list of strings | empty | Policies applied to the members' sessions, in order |
+| `default_import_action` / `default_export_action` | string | empty | `accept` or `reject` for a route no policy matched; empty leaves it |
+
+A member that leaves `hold_time_sec` out takes the group's, so it cannot set `keepalive_sec` alone; with its own `hold_time_sec` it may, and an omitted `keepalive_sec` is then a third of it.
+
+### `bgp.dynamic_neighbors[]`
+
+Admit inbound sessions from a range without configuring each neighbor.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `prefix` | string | — | Source range whose connections are admitted, as a CIDR. IPv4-mapped IPv6 is refused |
+| `peer_group` | string | — | Group applied to the admitted peers. Required |
+| `max_dynamic_peers` | uint32 | `64` | Most sessions admitted from the range (0 gives 64; at most 4096) |
+| `allow_open_import` | bool | `false` | Admit peers whose group has no import policy |
+
+The group must have `import_policies`, `default_import_action: reject`, or this entry must set `allow_open_import: true`; a group with `tcp_ao` cannot serve dynamic neighbors. Two entries whose prefixes are the same after masking stop the start.
+
+### `bgp.tcp_ao_keychains[]`
+
+Keys for TCP-AO, named by a peer's `auth.tcp_ao_keychain`.
+
+| Key | Type | Description |
+|---|---|---|
+| `name` | string | Required, and unique |
+| `keys[].send_id` / `keys[].receive_id` | uint32 | Key IDs for sending and receiving (0..255), each unique within the keychain |
+| `keys[].algorithm` | string | `hmac-sha-1-96`, `aes-128-cmac-96`, `hmac-sha-256-96` or `hmac-sha-256-128` |
+| `keys[].master_key_ref` | string | `file:/absolute/path` or `env:VAR_NAME` |
+| `keys[].exclude_tcp_options` | bool | Do not cover the TCP options |
+
+A keychain needs at least one key.
+
+### `bgp.defined_sets[]`
+
+Named sets that a policy matches against. At run time the same objects are written with `BgpDefinedSetPut` ([bgp_policy.proto](../../../proto/vinbero/v1/bgp_policy.proto)).
+
+| Key | Type | Description |
+|---|---|---|
+| `type` | string | `prefix`, `neighbor`, `as_path`, `community`, `ext_community` or `large_community` |
+| `name` | string | Required, at most 128 bytes, and without a `/`, white space or control characters |
+| `list` | list of strings | The members, for every type but `prefix` |
+| `prefixes[].cidr` | string | A `prefix` set's entries, one family per set |
+| `prefixes[].mask_length_min` / `mask_length_max` | uint32 | Accepted mask lengths (0..255). With both left out, the prefix's own length |
+
+A `prefix` set takes `prefixes` and no `list`, and needs at least one entry. A set whose type and name are both the same as another stops the start.
+
+### `bgp.policies[]`
+
+A route policy: an ordered list of statements, each with conditions and actions. At run time the same object is written with `BgpPolicyPut`.
+
+| Key | Type | Description |
+|---|---|---|
+| `name` | string | Required and unique, with the same character rules as a set name |
+| `statements[].name` | string | Required, and unique in the policy |
+| `statements[].conditions.*_set` | block | `prefix_set`, `neighbor_set`, `as_path_set`, `community_set`, `ext_community_set`, `large_community_set`; each is `{name, option}` with `option` `any` (default), `all` (not for the two that match an address) or `invert` |
+| `statements[].conditions.as_path_length` | block | `{op, value}` with `op` `eq`, `ge` or `le` |
+| `statements[].conditions.families` | list | Apply only to these families |
+| `statements[].actions.disposition` | string | `accept` or `reject`; empty leaves the route to the next statement |
+| `statements[].actions.local_pref` | uint32 | LOCAL_PREF to set (1..4,294,967,295; 0 is refused) |
+| `statements[].actions.med` | block | `{op, value}` with `op` `set` (0..4,294,967,295) or `add` (a non-zero delta) |
+| `statements[].actions.as_prepend` | block | `{asn, repeat}` with `repeat` 1..32 |
+| `statements[].actions.community` / `ext_community` / `large_community` | block | `{op, values}` with `op` `add`, `remove` or `replace` |
+| `statements[].actions.next_hop` | string | The next hop to set |
+
+A policy that names a set which does not exist stops the start, as does a duplicate policy name.
+
+### `bgp.policy_assignments[]`
+
+Which policies a session or the whole speaker applies, and in which direction. At run time the same object is written with `BgpPolicyAssignmentSet`.
+
+| Key | Type | Description |
+|---|---|---|
+| `target` | string | `global`, or the neighbor's IP address |
+| `direction` | string | `import` or `export` |
+| `policies` | list of strings | Policies applied in order; each must exist and appear once |
+| `default_action` | string | Required: `accept` or `reject` for a route no policy matched |
+
+Two entries for the same target and direction stop the start.
+
 ### `bgp.vrf_bindings[]`
 
-Creates the bindings between VRFs and route targets before the BGP sessions start receiving routes. A VRF has one binding. A VRF that uses several families, such as vpnv4 and evpn, lists them all under `families` in a single entry. A configuration with an entry whose `vrf_name` is empty, or with two entries for the same `vrf_name`, stops loading even when BGP is not enabled. This is because the second entry for a VRF would replace the first, and the first entry's route targets would be lost without a warning.
+Creates the bindings between VRFs and route targets before the BGP sessions start receiving routes. A VRF has one binding, which lists every family it uses in one `families` map.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `vrf_name` | string | — | The VRF the binding belongs to. Required, and unique in the file |
+| `rd` | string | — | Route distinguisher for the routes auto-advertise originates. Required for auto-advertise; a receive-only binding may leave it out |
+| `default_locator` | string | — | Locator that mints the VRF's service SIDs. Required for auto-advertise and for EVPN |
+| `families.<name>.route_targets[].rt` | string | — | A route target of that family. `<name>` is `vpnv4`, `vpnv6`, `evpn`, `mup_ipv4`, `mup_ipv6` or an opaque family that carries an RD |
+| `families.<name>.route_targets[].direction` | string | both | `import`, `export` or `both`; empty means `both` |
+| `import_rts` / `export_rts` | list of strings | empty | The legacy flat form. It expands to `vpnv4` and `vpnv6` only, so an EVPN binding needs `families`. Cannot be combined with `families` |
+| `redistribute` | list of strings | empty | Protocols of this VRF's own prefixes that auto-advertise originates: `connected` and `static`. Routes Vinbero installed itself are never re-advertised |
+| `max_prefixes` | uint32 | `0` | Cap on the prefixes auto-advertise originates for this VRF. 0 means unlimited |
+| `mup_gtp4_source_prefix` | string | empty | IPv6 prefix, at most /96, whose bits precede the session's IPv4 anchor in the outer source of a MUP GTP4 downlink (RFC 9433 §6.6). Requires `rd` |
+| `endpoint_behavior` | uint32 | `0` | `0`: the built-in End.DT4/End.DT6 on service SIDs from `default_locator`. Otherwise a codepoint in 0x8000–0xFFFE that a control-plane plugin claims; nothing is advertised until the plugin holds the SID |
+| `evpn_rt5.enabled` | bool | `false` | Advertise this VRF's prefixes as EVPN RT5 as well. Cannot be combined with `endpoint_behavior` |
+| `evpn_rt5.use_dt46` | bool | `false` | Advertise them with the VRF's End.DT46 SID instead of its End.DT4/End.DT6 |
+| `evpn_rt5.router_mac` | string | — | The Router's MAC carried in the RT5: a 48-bit MAC address |
+
+An entry whose `vrf_name` is empty, or two entries for the same `vrf_name`, stop loading even when BGP is not enabled: the second entry would replace the first, and the first entry's route targets would be lost without a warning. A route target, an RD, a family name, a direction or an `endpoint_behavior` outside these rules also stops loading.
 
 ### `bgp.locators[]`
 
@@ -431,6 +677,11 @@ Declares VRF objects at boot (see [vrf.md](vrf.md) for the design). Runtime chan
 | `vrfs.entries[].bridge.name` | string | Name of the L2 facet's bridge device. Delivery target of End.DT2/DT2M |
 | `vrfs.entries[].bridge.bd_id` | uint16 | Bridge Domain ID (1..65535). This facet is the only source of the EVPN bridge domain; EVPN routes received by the same VRF's binding are installed into this bd |
 | `vrfs.entries[].bridge.members` | []string | Interfaces to enslave to the bridge |
+| `vrfs.entries[].irb.l3_vrf` | string | VRF whose kernel device the gateway routes into. The entry's own VRF by default; it must exist with a `table_id`, and cannot be `global` |
+| `vrfs.entries[].irb.anycast_mac` | string | Required gateway MAC: 48 bits, unicast, non-zero |
+| `vrfs.entries[].irb.anycast_ipv4` / `anycast_ipv6` | string | Gateway address as a CIDR. At least one of the two is required; a network or broadcast address of a prefix shorter than /31, and an unspecified, loopback, link-local or multicast address, are refused |
+| `vrfs.entries[].irb.mode` | string | `symmetric` (default) or `asymmetric` EVPN IRB |
+| `vrfs.entries[].irb.arp_nd_suppression` | bool | Fill the gateway's neighbour table from received RT2 MAC+IP routes, so traffic to a remote host is sent to its MAC. Always on with `asymmetric` |
 
 ```yaml
 vrfs:
@@ -449,9 +700,17 @@ vrfs:
 
 If you enable default_deny, be sure to map the interfaces that the underlay and the control plane use to some VRF as well, usually `global`. Unclassified ACs are dropped, so if you forget, BGP/NDP traffic to the host stops getting through.
 
+An `irb` needs a `bridge` facet on the same entry with a `bd_id` of 1..65535, and two entries with the same `bd_id` and `anycast_mac` are refused. The gateway is attached at start after every VRF device and bridge exists, so the order of the entries does not matter, and removing the entry does not detach it (`vinbero vrf irb-detach`). A bridge that cannot carry a gateway, such as a CNI L2 network's or one with IPv6 off, is logged and the rest of the node still starts. A bridge domain with an IRB gateway runs its BUM in tc mode even when it is set to xdp ([bum_mode.md](bum_mode.md#bridge-features-lost-in-xdp-mode)).
+
 ### `prober.*`
 
-Configures the SRv6 liveness prober for ECMP path groups. When enabled, it sends an ICMPv6 echo self-probe for each group member and masks paths that stop answering in `ecmp_live_map`. It requires the BGP applier (`--bgp-enabled`) and a resolvable `bgp.global.source_locator`; if these are not met, vinberod logs a warning and starts with the prober disabled. See the prober section of ecmp.md for details.
+Configures the SRv6 liveness prober for ECMP path groups. When enabled, it sends an ICMPv6 echo self-probe for each group member and masks paths that stop answering in `ecmp_live_map`. It requires the BGP applier (`--bgp-enabled`) and a probe source this node owns: `bgp.global.next_hop` when it is set, otherwise the base of `bgp.global.source_locator`. The address must be assigned to an interface, because the echo replies come back to it without SRv6. If a condition is not met, vinberod logs a warning and starts with the prober off. See the prober section of ecmp.md for details.
+
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `enable` | bool | `false` | Start the prober |
+| `interval_ms` | uint32 | `100` | Interval between the probes of one path; 0 means 100 |
+| `multiplier` | uint32 | `3` | Consecutive unanswered probes that mark a path down, and answered ones that mark it up; 0 means 3 |
 
 ```yaml
 prober:
