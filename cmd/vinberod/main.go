@@ -1532,7 +1532,7 @@ func startBGPExporters(
 	// EVPN exporter. The sink is set here, after the FDBWatcher has already
 	// started (StartFDBWatcher, above), so MACs present at that boot replay
 	// of the existing FDB are NOT captured; VrfBridgeAttach / VrfBgpBind and
-	// the boot loop below replay a bridge's existing FDB via the coordinator.
+	// the boot pass below replay the existing FDB via the coordinator.
 	if bc.evpnExporter != nil {
 		vin.GetFDBWatcher().SetMACSink(bc.evpnExporter)
 		if nw := vin.GetNeighWatcher(); nw != nil {
@@ -1563,11 +1563,13 @@ func startBGPExporters(
 		// must run after startBGPSpeaker (the RT3 push needs a started session;
 		// one that fails waits for the next bind) and after SetMACSink above (the FDB
 		// replay reaches the exporter only once the sink is wired).
+		var exporting []vrfbgp.Binding
 		for _, b := range vrfBgpMgr.List() {
 			if len(b.ExportRTsForFamily(bgp.FamilyEVPN)) > 0 {
-				bc.evpnCoord.EnableOrWarn(b)
+				exporting = append(exporting, b)
 			}
 		}
+		bc.evpnCoord.EnableOrWarn(exporting...)
 	}
 	// The Ethernet Segments restored from the state file were in esi_map
 	// before the session started, so a received RT4 elected their DF; this

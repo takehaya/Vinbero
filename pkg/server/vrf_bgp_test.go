@@ -2012,3 +2012,24 @@ func TestVrfBgpBind_GlobalBindingKeepsItsIdentity(t *testing.T) {
 		t.Errorf("after a restart: %+v, want %q", l, want)
 	}
 }
+
+func TestEnableOrWarnReplaysNewBridgesTogether(t *testing.T) {
+	facets := map[string]vrf.Bridge{
+		"first":   {BdID: 100, Ifindex: 5},
+		"refused": {BdID: 200, Ifindex: 6},
+		"last":    {BdID: 300, Ifindex: 7},
+	}
+	var calls [][]int
+	c := NewEvpnCoordinator(&fakeEvpnBridge{refuse: refuseLocator("missing")},
+		func(name string) (vrf.Bridge, bool) { br, ok := facets[name]; return br, ok },
+		func(ids ...int) error { calls = append(calls, ids); return nil }, zap.NewNop())
+	bindings := []vrfbgp.Binding{
+		{VRFName: "first"}, {VRFName: "refused", DefaultLocator: "missing"},
+		{VRFName: "no-bridge"}, {VRFName: "last"},
+	}
+	c.EnableOrWarn(bindings...)
+	c.EnableOrWarn(bindings...)
+	if len(calls) != 1 || !slices.Equal(calls[0], []int{5, 7}) {
+		t.Fatalf("replays %v, want one replay of newly enabled bridges 5 and 7", calls)
+	}
+}

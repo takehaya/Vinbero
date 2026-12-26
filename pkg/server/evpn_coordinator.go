@@ -139,23 +139,9 @@ func (c *EvpnCoordinator) Check(b vrfbgp.Binding) error {
 // replay failure is only logged: live FDB events still cover what is learned
 // afterwards.
 func (c *EvpnCoordinator) Enable(b vrfbgp.Binding) error {
-	br, ok := c.facet(b.VRFName)
-	if !ok {
-		c.logger.Debug("EVPN binding has no bridge facet yet",
-			zap.String("vrf", b.VRFName))
-		return nil
-	}
-	enabled, err := c.exporter.ApplyBD(b, br.BdID, br.Ifindex)
-	if err != nil {
+	br, enabled, err := c.applyBD(b)
+	if err != nil || !enabled {
 		return err
-	}
-	if !enabled {
-		// Already enabled with the same advertisements: its RT2s are the
-		// MACs the exporter follows, so no FDB replay. ApplyBD has still
-		// looked each remembered MAC up in fdb_map. Still sync IRB in case
-		// L3 VRF export state changed since the last bind.
-		c.syncIRBForVRFWithFallback(b.VRFName, b.DefaultLocator)
-		return nil
 	}
 	if err := c.replayFDB(int(br.Ifindex)); err != nil {
 		// Replay MACs already in the bridge's FDB (e.g. a pre-existing bridge) so
@@ -167,6 +153,29 @@ func (c *EvpnCoordinator) Enable(b vrfbgp.Binding) error {
 	}
 	c.syncIRBForVRFWithFallback(b.VRFName, b.DefaultLocator)
 	return nil
+}
+
+// applyBD reports whether the caller needs to replay the bridge FDB and
+// then sync IRB. An unchanged binding only needs the IRB sync, done here.
+func (c *EvpnCoordinator) applyBD(b vrfbgp.Binding) (vrf.Bridge, bool, error) {
+	br, ok := c.facet(b.VRFName)
+	if !ok {
+		c.logger.Debug("EVPN binding has no bridge facet yet",
+			zap.String("vrf", b.VRFName))
+		return br, false, nil
+	}
+	enabled, err := c.exporter.ApplyBD(b, br.BdID, br.Ifindex)
+	if err != nil {
+		return br, false, err
+	}
+	if !enabled {
+		// Already enabled with the same advertisements: its RT2s are the
+		// MACs the exporter follows, so no FDB replay. ApplyBD has still
+		// looked each remembered MAC up in fdb_map. Still sync IRB in case
+		// L3 VRF export state changed since the last bind.
+		c.syncIRBForVRFWithFallback(b.VRFName, b.DefaultLocator)
+	}
+	return br, enabled, nil
 }
 
 // SyncIRBForVRF synchronizes NeighWatcher registration, L3 VRF service SIDs,
@@ -288,24 +297,41 @@ func (c *EvpnCoordinator) ReplayFDB(vrfNames ...string) error {
 			ifindexes = append(ifindexes, int(br.Ifindex))
 		}
 	}
+	return c.replayBridges(ifindexes)
+}
+
+func (c *EvpnCoordinator) replayBridges(ifindexes []int) error {
 	if len(ifindexes) == 0 {
 		return nil
 	}
 	if err := c.replayFDB(ifindexes...); err != nil {
 		c.logger.Warn("replay bridge FDB for EVPN RT2 auto-advertise",
-			zap.Strings("vrfs", vrfNames), zap.Error(err))
+			zap.Ints("bridge_ifindexes", ifindexes), zap.Error(err))
 		return err
 	}
 	return nil
 }
 
-// EnableOrWarn is Enable for a caller that has no request to fail: the boot
-// pass and VrfBridgeAttach (the bridge is usable without auto-advertise). A
-// failure is logged.
-func (c *EvpnCoordinator) EnableOrWarn(b vrfbgp.Binding) {
-	if err := c.Enable(b); err != nil {
-		c.logger.Warn("enable EVPN auto-advertise for bridge domain",
-			zap.String("vrf", b.VRFName), zap.Error(err))
+// EnableOrWarn logs each failed enable and replays all newly enabled
+// bridges together. At boot this costs one FDB dump for the whole pass.
+func (c *EvpnCoordinator) EnableOrWarn(bindings ...vrfbgp.Binding) {
+	var ifindexes []int
+	var enabled []vrfbgp.Binding
+	for _, b := range bindings {
+		br, replay, err := c.applyBD(b)
+		if err != nil {
+			c.logger.Warn("enable EVPN auto-advertise for bridge domain",
+				zap.String("vrf", b.VRFName), zap.Error(err))
+			continue
+		}
+		if replay {
+			ifindexes = append(ifindexes, int(br.Ifindex))
+			enabled = append(enabled, b)
+		}
+	}
+	_ = c.replayBridges(ifindexes)
+	for _, b := range enabled {
+		c.syncIRBForVRFWithFallback(b.VRFName, b.DefaultLocator)
 	}
 }
 
