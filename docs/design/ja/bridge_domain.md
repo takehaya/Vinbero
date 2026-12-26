@@ -207,6 +207,8 @@ End.DT2 が remote の MAC を学習するには、フレームの外側の送�
 EVPN の peer では、RT2 が広告した SRv6 SID から locator の base を求め、逆引きの key として書き込みます。
 SID Structure がないときは /48 の locator とみなします。
 RT3 は flood slot だけを用意し、逆引きの key は書きません。
+End.DT2M は、この PE と BD の Ethernet Segment を共有する PE からは学習しません。そのフレームはその segment 上のホストから来た可能性があり、そのホストはここではローカルだからです。
+operator の peer の背後にいて RT2 を持たない single-homed のホストは、そのため学習されず、そのホストへの unicast は flood のままになります。
 
 End.DT2 で MAC を学習するには、送信側の PE で `source_locator` と `default_locator` の base を揃えます。
 異なる場合も、vinberod は警告を出したうえで経路を広告できます。
