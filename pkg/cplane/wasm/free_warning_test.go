@@ -14,7 +14,9 @@ import (
 // has spent its log budget: it is the line that says why the plugin stops.
 func TestFreeThatRunsOutOfTimeIsLoggedPastTheBudget(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
-	inst := mustInstantiate(t, "freetrap", Config{Logger: zap.New(core), Limits: Limits{CallTimeout: 50 * time.Millisecond}})
+	inst := mustInstantiate(t, "freetrap", Config{Logger: zap.New(core)})
+	// A short budget only now, so that instantiation is not held to it.
+	inst.limits.CallTimeout = 50 * time.Millisecond
 	inst.logMu.Lock()
 	inst.logWindow, inst.logCount = time.Now(), logBurst
 	inst.logMu.Unlock()
