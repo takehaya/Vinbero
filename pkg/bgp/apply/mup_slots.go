@@ -686,6 +686,7 @@ func (a *Applier) reconcileTrackedMUPLocked() int {
 // data-plane key. It is not a failure: the session is written when that
 // entry is let go.
 func (a *Applier) logMUPStandby(st *mupSessionState, typ string, holder bpf.OwnerTag, fields ...zap.Field) {
+	st.failure.clear()
 	if st.heldBy == holder {
 		return
 	}

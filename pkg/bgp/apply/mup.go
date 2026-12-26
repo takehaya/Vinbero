@@ -844,6 +844,8 @@ func (a *Applier) composeMUPT1ST(st *mupSessionState, endpoint netip.Addr) (stri
 	r := &st.route
 	base, layout := a.resolveInterworkSID(st, endpoint)
 	if base == "" {
+		// No write is wanted now. A failed removal has its own note.
+		st.failure.clear()
 		if st.installedSID != "" {
 			a.uninstallMUPT1ST(st)
 		}
@@ -858,6 +860,7 @@ func (a *Applier) composeMUPT1ST(st *mupSessionState, endpoint netip.Addr) (stri
 	}
 	st.deferLogged = false
 	if layout.err != nil {
+		st.failure.clear()
 		// The rejection was logged when the route that carries the SID was
 		// received (logMUPISDArgsLayout / mupT1STOwnLayout), not here on
 		// every reconcile.
@@ -1087,6 +1090,7 @@ func (a *Applier) mupEncapSource(st *mupSessionState, key, value string) ([16]by
 		if st.installedSID != "" && st.installedSrc != ([16]byte{}) {
 			return st.installedSrc, true
 		}
+		st.failure.clear()
 		if st.installedSID == "" && !st.awaitingSource {
 			st.awaitingSource = true
 			a.logger.Warn("MUP session not installed until the source locator is registered",
@@ -1577,6 +1581,7 @@ func (a *Applier) deferMUPT2STNoSID(st *mupSessionState) bool {
 		// so the next reconcile retries the removal.
 		return a.mupFailed()
 	}
+	st.failure.clear()
 	// Log the deferral only on the transition into it (see reconcileMUPT1ST).
 	st.heldBy = ""
 	if !st.deferLogged {
