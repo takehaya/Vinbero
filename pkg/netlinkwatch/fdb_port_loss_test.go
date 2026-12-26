@@ -157,3 +157,30 @@ func TestForgetPortMACsLearnsDuringItsScan(t *testing.T) {
 		t.Errorf("learned %v, want %s", ops.created, learned)
 	}
 }
+
+// A removed circuit takes along the MACs learned on its port in its bridge
+// domain only; those of the port's other bridge domains stay, and in a
+// tc-mode bridge domain so do the ones the bridge holds on that port.
+func TestForgetCircuitMACsKeepsOtherBridgeDomains(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink) // bridge 10 of BD 100, tc mode
+	learned := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 1}}
+	held := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 2}}
+	otherBD := bpf.FdbKey{BdId: 200, Mac: [6]byte{2, 0, 0, 0, 0, 3}}
+	otherPort := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 4}}
+	ops.onPort = map[uint32][]bpf.FdbKey{5: {learned, held, otherBD}, 6: {otherPort}}
+	w.neighList = func(int, int) ([]netlink.Neigh, error) {
+		return []netlink.Neigh{{LinkIndex: 5, MasterIndex: 10, HardwareAddr: net.HardwareAddr(held.Mac[:]), State: netlink.NUD_REACHABLE}}, nil
+	}
+	n, err := w.ForgetCircuitMACs(func(bd uint16, oif uint32) bool { return bd == 100 && oif == 5 })
+	if n != 1 || err != nil {
+		t.Fatalf("ForgetCircuitMACs = %d, %v; want 1, nil", n, err)
+	}
+	want := []macEvent{{bdID: 100, mac: net.HardwareAddr(learned.Mac[:]).String()}}
+	if !slices.Equal(sink.events, want) {
+		t.Errorf("sink events = %+v, want %+v", sink.events, want)
+	}
+	if !slices.Equal(ops.onPort[5], []bpf.FdbKey{held, otherBD}) || len(ops.onPort[6]) != 1 {
+		t.Errorf("left %v, want the held MAC, the other BD's and the other port's", ops.onPort)
+	}
+}

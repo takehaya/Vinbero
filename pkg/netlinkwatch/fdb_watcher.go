@@ -906,14 +906,34 @@ func (w *FDBWatcher) withdrawAged(aged []bpf.AgedFdbEntry) {
 // without localMu, so a port that flaps does not hold up learning for a scan
 // each time; the removal checks each key it found again, under localMu.
 func (w *FDBWatcher) ForgetPortMACs(lost func(oif uint32) bool) (int, error) {
+	return w.forgetLearned(lost, nil)
+}
+
+// ForgetCircuitMACs does what ForgetPortMACs does for the MACs of the bridge
+// domains and ports gone selects: L2 circuits removed while their interface
+// stays. The MACs the port learned for its other circuits' bridge domains
+// stay; another circuit of the same bridge domain on that port learns its
+// MACs again from its next frames.
+func (w *FDBWatcher) ForgetCircuitMACs(gone func(bdID uint16, oif uint32) bool) (int, error) {
+	return w.forgetLearned(func(uint32) bool { return true }, gone)
+}
+
+// forgetLearned removes the learned local MACs on the ports lost selects,
+// of the bridge domain and port circuit selects (nil: any), that the bridge
+// does not hold there.
+func (w *FDBWatcher) forgetLearned(lost func(oif uint32) bool, circuit func(bdID uint16, oif uint32) bool) (int, error) {
 	kernel := w.dumpBridgeFDB()
-	found, err := w.mapOps.FindLearnedFdbOnPorts(lost, kernel.holds)
+	keep := kernel.holds
+	if circuit != nil {
+		keep = func(k bpf.FdbKey, oif uint32) bool { return !circuit(k.BdId, oif) || kernel.holds(k, oif) }
+	}
+	found, err := w.mapOps.FindLearnedFdbOnPorts(lost, keep)
 	if err != nil {
 		return 0, err
 	}
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(found, lost, kernel.holds)
+	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(found, lost, keep)
 	if err == nil && kernel.unknown {
 		err = errors.New("the bridge FDB could not be read: the MACs of tc-mode bridge domains stay for now")
 	}

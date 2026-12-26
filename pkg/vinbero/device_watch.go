@@ -422,10 +422,11 @@ func recordMatches(match func(uint32) bool, picked map[uint32]struct{}) func(uin
 	}
 }
 
-// macForgetter removes the MACs learned on lost ports and withdraws them
-// (*netlinkwatch.FDBWatcher).
+// macForgetter removes the MACs learned on lost ports, or on removed
+// circuits, and withdraws them (*netlinkwatch.FDBWatcher).
 type macForgetter interface {
 	ForgetPortMACs(lost func(oif uint32) bool) (int, error)
+	ForgetCircuitMACs(gone func(bdID uint16, oif uint32) bool) (int, error)
 }
 
 type portMACs struct{ f macForgetter }
@@ -561,6 +562,29 @@ func (v *Vinbero) flushLostPorts(h linkLookup, sweep bool) {
 	clear(v.gonePorts)
 	for ifindex := range stopped {
 		v.lostPorts = addPort(v.lostPorts, ifindex)
+	}
+}
+
+// forgetCircuitMACs removes the MACs learned on L2 circuits that a delete
+// or a flush removed while their interface stays, in their bridge domains,
+// and withdraws them (L2Circuits.forgetMACs). Nothing else would: the port
+// keeps running, and frames other PEs send to those MACs would go on being
+// sent out of a port no circuit serves until ageing. Before the FDB watcher
+// runs, they are left to ageing.
+func (v *Vinbero) forgetCircuitMACs(gone map[circuitBD]struct{}) {
+	w := v.portFDB.Load()
+	if w == nil {
+		return
+	}
+	n, err := w.f.ForgetCircuitMACs(func(bd uint16, oif uint32) bool {
+		_, ok := gone[circuitBD{oif, bd}]
+		return ok
+	})
+	if err != nil {
+		v.logger.Warn("forget the MACs learned on a removed L2 circuit; they stay until ageing", zap.Error(err))
+	}
+	if n > 0 {
+		v.logger.Info("Forgot the MACs learned on removed L2 circuits", zap.Int("count", n), zap.Int("circuits", len(gone)))
 	}
 }
 

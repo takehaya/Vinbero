@@ -703,6 +703,7 @@ func (v *Vinbero) InitResourceManager() error {
 			return fmt.Errorf("%w (repair the state file, settings.state_path, and restart)", err)
 		}
 		l2 = NewL2Circuits(v.mapOps, resMgr, v.logger)
+		l2.forgetMACs = v.forgetCircuitMACs
 		if err := l2.restore(); err != nil {
 			return fmt.Errorf("%w (repair the state file, settings.state_path, and restart)", err)
 		}

@@ -3,6 +3,7 @@ package vinbero
 import (
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -17,6 +18,9 @@ type fakeMACForgetter struct {
 	probe []uint32
 	calls [][]uint32
 	err   error // returned by the next call
+	// circuitProbe and circuitCalls are the same for ForgetCircuitMACs.
+	circuitProbe []circuitBD
+	circuitCalls [][]circuitBD
 }
 
 func (f *fakeMACForgetter) ForgetPortMACs(lost func(uint32) bool) (int, error) {
@@ -30,6 +34,18 @@ func (f *fakeMACForgetter) ForgetPortMACs(lost func(uint32) bool) (int, error) {
 	err := f.err
 	f.err = nil
 	return len(picked), err
+}
+
+// ForgetCircuitMACs records the circuits of circuitProbe that gone selected.
+func (f *fakeMACForgetter) ForgetCircuitMACs(gone func(bdID uint16, oif uint32) bool) (int, error) {
+	var picked []circuitBD
+	for _, c := range f.circuitProbe {
+		if gone(c.bd, c.ifindex) {
+			picked = append(picked, c)
+		}
+	}
+	f.circuitCalls = append(f.circuitCalls, picked)
+	return len(picked), nil
 }
 
 func newPortLossVinbero(t *testing.T) (*Vinbero, *fakeL2Maps, *fakeMACForgetter) {
@@ -265,5 +281,31 @@ func TestLinkWatcherRetriesAFailedFlushOfADeletedCircuit(t *testing.T) {
 	deliver(v, linkState(map[int]uint32{8: unix.IFF_UP}), portUpdate(unix.RTM_NEWLINK, "eth8", 8, unix.IFF_UP))
 	if n := len(f.calls); n != 4 || !slices.Equal(f.calls[3], []uint32{8}) {
 		t.Errorf("calls = %v, want the last loss of port 8 flushed at once", f.calls)
+	}
+}
+
+// A circuit removed over the API takes along the MACs learned on it in its
+// bridge domain, and a flush those of every circuit it removed; the port
+// keeps running, so no loss of the port would remove them. A failed delete
+// removes none.
+func TestRemovedCircuitsForgetTheirMACs(t *testing.T) {
+	v, l2Maps, f := newPortLossVinbero(t)
+	v.l2.forgetMACs = v.forgetCircuitMACs
+	f.circuitProbe = []circuitBD{{7, 100}, {7, 200}, {8, 100}}
+
+	l2Maps.failDel = true
+	if err := v.l2.Delete(7, 10); err == nil {
+		t.Fatal("the injected delete failure was not returned")
+	}
+	l2Maps.failDel = false
+	if err := v.l2.Delete(7, 10); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.l2.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	want := [][]circuitBD{{{7, 100}}, {{7, 200}}}
+	if !reflect.DeepEqual(f.circuitCalls, want) {
+		t.Errorf("forgot %v, want %v", f.circuitCalls, want)
 	}
 }

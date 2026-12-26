@@ -78,6 +78,18 @@ type L2Circuits struct {
 	// it.
 	vlanDevice func(name string) (dev portVLAN, found bool, err error)
 	logger     *zap.Logger
+	// forgetMACs removes the MACs learned on the circuits a Delete or a
+	// Flush removed from headend_l2, by port and bridge domain, and is
+	// called after the lock is released. Nil (until Vinbero sets it) leaves
+	// them to ageing.
+	forgetMACs func(gone map[circuitBD]struct{})
+}
+
+// circuitBD is the port and the bridge domain of a removed circuit, which
+// the MACs learned on it carry in fdb_map.
+type circuitBD struct {
+	ifindex uint32
+	bd      uint16
 }
 
 // NewL2Circuits returns the circuit book over maps and store. A nil store
@@ -221,8 +233,19 @@ func (c *L2Circuits) createLocked(ckt L2Circuit) error {
 // crash in between leaves a record the next start finishes instead of
 // restoring. An entry without a record (left in pinned maps by a version
 // that did not save circuits) is removed from the map only. With neither,
-// the error wraps ebpf.ErrKeyNotExist.
+// the error wraps ebpf.ErrKeyNotExist. Once the entry is gone, the MACs
+// learned on the circuit go too (forgetMACs), even if the last save fails.
 func (c *L2Circuits) Delete(ifindex uint32, vlan uint16) error {
+	bd, err := c.deleteOne(ifindex, vlan)
+	if bd != 0 && c.forgetMACs != nil {
+		c.forgetMACs(map[circuitBD]struct{}{{ifindex, bd}: {}})
+	}
+	return err
+}
+
+// deleteOne is Delete under the lock. It returns the bridge domain of the
+// entry it removed from headend_l2, or 0.
+func (c *L2Circuits) deleteOne(ifindex uint32, vlan uint16) (uint16, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var recs []netresource.ManagedL2Circuit
@@ -234,8 +257,12 @@ func (c *L2Circuits) Delete(ifindex uint32, vlan uint16) error {
 	if i >= 0 && !recs[i].Deleting {
 		recs[i].Deleting = true
 		if err := c.store.SaveL2Circuits(recs); err != nil {
-			return fmt.Errorf("the circuit is not deleted: %w", err)
+			return 0, fmt.Errorf("the circuit is not deleted: %w", err)
 		}
+	}
+	var bd uint16
+	if e, err := c.maps.GetHeadendL2(ifindex, vlan); err == nil {
+		bd = e.BdId
 	}
 	err := c.maps.DeleteHeadendL2(ifindex, vlan)
 	if errors.Is(err, ebpf.ErrKeyNotExist) && i >= 0 {
@@ -243,18 +270,18 @@ func (c *L2Circuits) Delete(ifindex uint32, vlan uint16) error {
 	}
 	if err != nil {
 		if i >= 0 {
-			return fmt.Errorf("%w (the state file marks the circuit as being deleted: repeat the delete, or the next start removes it)", err)
+			return 0, fmt.Errorf("%w (the state file marks the circuit as being deleted: repeat the delete, or the next start removes it)", err)
 		}
-		return err
+		return 0, err
 	}
 	if i < 0 {
-		return nil
+		return bd, nil
 	}
 	recs = slices.Delete(recs, i, i+1)
 	if err := c.store.SaveL2Circuits(recs); err != nil {
-		return fmt.Errorf("the circuit is removed from the data plane, but the state file still marks it as being deleted (repeat the delete, or the next start removes it): %w", err)
+		return bd, fmt.Errorf("the circuit is removed from the data plane, but the state file still marks it as being deleted (repeat the delete, or the next start removes it): %w", err)
 	}
-	return nil
+	return bd, nil
 }
 
 // DeleteVanished removes the saved circuit of a name that no longer resolves
@@ -296,8 +323,18 @@ func (c *L2Circuits) DeleteVanished(name string, vlan uint16) (bool, error) {
 }
 
 // Flush removes every circuit, the ones without a record included, the same
-// way Delete removes one.
+// way Delete removes one, the MACs learned on them included.
 func (c *L2Circuits) Flush() (uint32, error) {
+	n, gone, err := c.flush()
+	if len(gone) > 0 && c.forgetMACs != nil {
+		c.forgetMACs(gone)
+	}
+	return n, err
+}
+
+// flush is Flush under the lock. It returns the circuits it removed from
+// headend_l2.
+func (c *L2Circuits) flush() (uint32, map[circuitBD]struct{}, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var recs []netresource.ManagedL2Circuit
@@ -307,23 +344,51 @@ func (c *L2Circuits) Flush() (uint32, error) {
 			recs[i].Deleting = true
 		}
 		if err := c.store.SaveL2Circuits(recs); err != nil {
-			return 0, fmt.Errorf("the circuits are not flushed: %w", err)
+			return 0, nil, fmt.Errorf("the circuits are not flushed: %w", err)
 		}
 	}
+	gone, _ := c.circuitBDs()
 	n, err := c.maps.DeleteHeadendL2Where(func(uint32) bool { return true })
 	if err != nil {
+		// Only the circuits whose entry is gone take their MACs along.
+		left, ok := c.circuitBDs()
+		for k := range left {
+			delete(gone, k)
+		}
+		if !ok {
+			gone = nil
+		}
 		if len(recs) > 0 {
 			err = fmt.Errorf("%w (the state file marks the circuits as being deleted: repeat the flush, or the next start removes them)", err)
 		}
-		return uint32(n), err
+		return uint32(n), gone, err
 	}
 	if len(recs) == 0 {
-		return uint32(n), nil
+		return uint32(n), gone, nil
 	}
 	if err := c.store.SaveL2Circuits(nil); err != nil {
-		return uint32(n), fmt.Errorf("the circuits are removed from the data plane, but the state file still marks them as being deleted (repeat the flush, or the next start removes them): %w", err)
+		return uint32(n), gone, fmt.Errorf("the circuits are removed from the data plane, but the state file still marks them as being deleted (repeat the flush, or the next start removes them): %w", err)
 	}
-	return uint32(n), nil
+	return uint32(n), gone, nil
+}
+
+// circuitBDs lists the port and bridge domain of each headend_l2 entry, for
+// a Flush to forget the MACs of the circuits it removes. A failed listing
+// is logged and reported by ok: the MACs are then left to ageing.
+func (c *L2Circuits) circuitBDs() (_ map[circuitBD]struct{}, ok bool) {
+	if c.forgetMACs == nil {
+		return nil, false
+	}
+	entries, err := c.maps.ListHeadendL2()
+	if err != nil {
+		c.logger.Warn("list the L2 circuits; the MACs learned on those a flush removes stay until ageing", zap.Error(err))
+		return nil, false
+	}
+	out := make(map[circuitBD]struct{}, len(entries))
+	for k, e := range entries {
+		out[circuitBD{k.Ifindex, e.BdId}] = struct{}{}
+	}
+	return out, true
 }
 
 // hasIfindex reports whether ifindex has any saved circuit record or
