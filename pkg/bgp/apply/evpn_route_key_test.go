@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
 )
 
 // rt2IP is rt2From for a single-homed MAC advertised with a host address
@@ -101,7 +102,7 @@ func rt3From(rd, origin, sid string) bgp.RouteEvent {
 func floodSIDs(fh *fakeHeadend) []string {
 	var out []string
 	for _, e := range fh.bdPeers {
-		if e.FloodExclude == 0 {
+		if e.Flags&bpf.HeadendFlagFloodExclude == 0 {
 			out = append(out, netip.AddrFrom16(e.Segments[0]).String())
 		}
 	}

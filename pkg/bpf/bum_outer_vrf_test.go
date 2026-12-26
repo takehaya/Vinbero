@@ -393,7 +393,7 @@ func TestTCBumCopyRequestOnlyOnTheCopyDevice(t *testing.T) {
 // A tc-mode BUM copy that tc drops on the copy device is counted in
 // BUM_TC_COPY_DROP: a slot that does not fit the key, a slot with no peer,
 // and a slot whose peer the flood leaves out (an RT2 unicast peer, set
-// flood_exclude).
+// HeadendFlagFloodExclude).
 func TestTCBumCopyDropIsCounted(t *testing.T) {
 	e := newBumOuterEnv(t)
 	e.setVrf(t, 1)
@@ -402,7 +402,7 @@ func TestTCBumCopyDropIsCounted(t *testing.T) {
 	segs, n, _ := ParseSegments([]string{bumOuterSID})
 	unicast := &HeadendEntry{
 		Mode:        uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
-		NumSegments: n, SrcAddr: src, Segments: segs, FloodExclude: 1,
+		NumSegments: n, SrcAddr: src, Segments: segs, Flags: HeadendFlagFloodExclude,
 	}
 	must(t, "CreateBdPeer", e.h.mapOps.CreateBdPeer(bumTestBD, 4, unicast, [ESILen]byte{}, [IPv6AddrLen]byte{}, false))
 	before := readStatPackets(t, e.h)["BUM_TC_COPY_DROP"]

@@ -1,7 +1,7 @@
 # plugin-custom-sh
 
 This EVPN multi-homing reference implements a custom Split-Horizon filter on the TX side.
-A headend L2 plugin (`headend_l2` slot, Vinbero SDK v3+) compares the ESI of the source AC with the ESI of the destination peer, and drops the frame when both carry the same non-zero ESI.
+A headend L2 plugin (`headend_l2` slot, added in SDK v3; build with v5 or later headers, `VINBERO_SDK_VERSION` 7) compares the ESI of the source AC with the ESI of the destination peer, and drops the frame when both carry the same non-zero ESI.
 It applies a stricter rule on the TX side, on top of the built-in RFC 7432 §8.3 split-horizon, which runs on the RX side in the `NON_DF_DROP` path.
 
 ## Using the SDK helpers

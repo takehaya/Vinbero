@@ -544,3 +544,46 @@ func TestInputPrepareRejectsRouteWithoutPayload(t *testing.T) {
 		t.Fatal("held state from an event before the error was dropped")
 	}
 }
+
+func TestInputSRPolicyGrant(t *testing.T) {
+	const peer = "192.0.2.1"
+	for _, tc := range []struct {
+		endpoint, prefix, from string
+		want                   bool
+	}{
+		{"2001:db8::1", "2001:db8::/64", peer, true},
+		{"2001:db8::1", "2001:db8::1/128", peer, true},
+		{"2001:db8::1", "2001:db8:1::/64", peer, false},
+		{"2001:db8::1", "::/0", "192.0.2.2", false},
+		{"::", "::/0", peer, true},
+		{"::", "::/1", peer, false},
+		{"::", "::/128", peer, false},
+		{"::", "0.0.0.0/0", peer, false},
+	} {
+		grant := &v1.CplaneInputGrant{Families: []string{"sr_policy_ipv6"}, Prefixes: []string{tc.prefix}, Peers: []string{peer}}
+		policy, err := parseInputPolicy(&v1.CplaneInputPolicy{Version: 1, Contexts: []*v1.CplaneInputContext{
+			{Name: "policy", Grants: []*v1.CplaneInputGrant{grant}},
+		}}, []bgp.Family{bgp.FamilySRPolicyIPv6})
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := gp.NewSRPolicy(gp.RF_SR_POLICY_IPv6, gp.SRPolicyIPv6NLRILen, 1, 100, netip.MustParseAddr(tc.endpoint).AsSlice())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := gobgppath.Encode(gp.RF_SR_POLICY_IPv6, n, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := &v1.PluginRoute{Family: "sr_policy_ipv6", Peer: tc.from, BgpPath: &v1.PluginBGPPath{
+			Codec: p.Codec, Afi: uint32(p.AFI), Safi: uint32(p.SAFI), Nlri: p.NLRI, RouteKey: []byte(n.String()),
+		}}
+		out, err := (&inputDelivery{policy: policy}).prepare(inputBatch(r))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if (len(out.Events) == 1) != tc.want {
+			t.Errorf("endpoint %s from %s, grant %s: got %d events, want match %t", tc.endpoint, tc.from, tc.prefix, len(out.Events), tc.want)
+		}
+	}
+}

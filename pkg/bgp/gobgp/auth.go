@@ -116,6 +116,15 @@ func (s *Session) ProbeTCPMD5() error { return ProbeTCPMD5() }
 
 func (s *Session) ProbeTCPAO() error { return ProbeTCPAO() }
 
+func (s *Session) ignoreUnusedSendID(a *auth.PeerAuth, owner zap.Field) {
+	if a.TcpAoSendID == 0 || a.Mode.Normalized() == auth.AuthModeTCPAO {
+		return
+	}
+	s.logger.Warn("ignoring tcp_ao_send_id because only TCP-AO uses it",
+		owner, zap.String("auth_mode", string(a.Mode.Normalized())), zap.Uint8("tcp_ao_send_id", a.TcpAoSendID))
+	a.TcpAoSendID = 0
+}
+
 func applyPeerAuth(peer *gobgpapi.Peer, p bgp.PeerConfig) (*auth.Secret, error) {
 	if err := p.Auth.Validate(); err != nil {
 		return nil, err

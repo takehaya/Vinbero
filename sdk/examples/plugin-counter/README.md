@@ -56,6 +56,7 @@ VINBERO_PLUGIN(plugin_counter)
 
 The `VINBERO_PLUGIN` macro generates the `SEC("xdp")` wrapper and forces every `return` through `tailcall_epilogue`.
 The body only has to return a plain int, and statistics recording is guaranteed.
+The excerpt omits the aux lookup: `plugin.c` also reads `plugin_counter_aux.increment` and defaults the step to 1 when the SID has no aux (`test.sh` passes `--plugin-aux-json '{"increment": 10}'`).
 
 ## Quick start
 

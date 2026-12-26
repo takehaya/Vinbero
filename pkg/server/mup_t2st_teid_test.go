@@ -280,3 +280,56 @@ func TestMupT2STMissScansUnrestoredOnce(t *testing.T) {
 	s.unrestored = append(s.unrestored, rec)
 	check("teid_len 16")
 }
+
+// The /0 misses share a key, but only TEID 2 matches an unrestored /32.
+// Once the batch removes that /32, even 2/0 must succeed.
+func TestMupT2STBatchReusesUnrestoredKeys(t *testing.T) {
+	route := func(teid, length uint32) *v1.BgpMupRoute {
+		return &v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "192.0.2.1", Teid: teid, TeidLen: length}
+	}
+	items := []*v1.BgpMupRoute{route(1, 0), route(2, 0), route(1, 0), route(3, 0)}
+	for _, viaBGP := range []bool{false, true} {
+		adv := &countingMUPController{}
+		s := NewMupServer(adv, mupTestNH, 0, nil, nil)
+		bs := NewBgpRouteServer(&fakeAdvertiser{}, nil, nil, adv, nil, nil)
+		s.SetConflictCheck(bs.HasMupRoute)
+		bs.SetMupConflictCheck(s.HasRoute)
+		rec := netresource.ManagedMupRoute{RouteType: "t2st", RD: "65000:1", Endpoint: "192.0.2.1", TEID: 2, TEIDLen: 32}
+		s.unrestored = []netresource.ManagedMupRoute{rec}
+		rec.TEID = 5
+		s.unrestored = append(s.unrestored, rec)
+		rec.TEID = 4
+		bs.persist.unrestored.Mup = []netresource.ManagedMupRoute{rec}
+		if viaBGP {
+			s.unrestored, bs.persist.unrestored.Mup = bs.persist.unrestored.Mup, s.unrestored
+		}
+		run := func(routes []*v1.BgpMupRoute) {
+			t.Helper()
+			var errs []*v1.OperationError
+			if viaBGP {
+				w, err := bs.BgpWithdrawMup(t.Context(), connect.NewRequest(&v1.BgpWithdrawMupRequest{Routes: routes}))
+				if err != nil || len(w.Msg.Withdrawn) != len(routes)-1 {
+					t.Fatalf("BgpWithdrawMup: %v %v", err, w)
+				}
+				errs = w.Msg.Errors
+			} else {
+				d, err := s.MupDelete(t.Context(), connect.NewRequest(&v1.MupDeleteRequest{Routes: routes}))
+				if err != nil {
+					t.Fatal(err)
+				}
+				errs = d.Msg.Errors
+			}
+			if len(errs) != 1 || errs[0].TriggerPrefix != mupRouteID(items[1]) || !strings.Contains(errs[0].Reason, "teid_len 32") {
+				t.Fatalf("viaBGP=%t: errors %v, want only 2/0 to report 2/32", viaBGP, errs)
+			}
+		}
+		run(items)
+		if limit := len(items) + len(s.unrestored) + len(bs.persist.unrestored.Mup); adv.rdCalls > limit {
+			t.Errorf("viaBGP=%t: %d RD conversions, want at most %d", viaBGP, adv.rdCalls, limit)
+		}
+		run([]*v1.BgpMupRoute{items[1], route(2, 32), items[1]})
+		if len(adv.wdT2ST) != 3 {
+			t.Errorf("viaBGP=%t: withdraws %v, want one /0 per batch and one /32", viaBGP, adv.wdT2ST)
+		}
+	}
+}

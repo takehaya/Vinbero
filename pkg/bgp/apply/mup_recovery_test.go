@@ -11,6 +11,8 @@ import (
 	"github.com/takehaya/vinbero/pkg/headend"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 type recoveryMaps struct {
@@ -18,6 +20,8 @@ type recoveryMaps struct {
 	owners4                                   map[bpf.MupUplinkV4Key]bpf.OwnerTag
 	owners6                                   map[bpf.MupUplinkV6Key]bpf.OwnerTag
 	failDelete, failGateDelete, failInventory bool
+	// deletes counts the uplink removals tried.
+	deletes int
 }
 
 func (m *recoveryMaps) ListMupUplinkV4Owners() (map[bpf.MupUplinkV4Key]bpf.OwnerTag, error) {
@@ -44,6 +48,7 @@ func recoveryKey6(instance uint32, ep string, teid uint32, bits uint8) bpf.MupUp
 	return k
 }
 func (m *recoveryMaps) DeleteMupUplinkV4Owned(instance uint32, ep string, teid uint32, bits uint8, owner bpf.OwnerTag) error {
+	m.deletes++
 	if m.failDelete {
 		return errors.New("delete failed")
 	}
@@ -55,6 +60,7 @@ func (m *recoveryMaps) DeleteMupUplinkV4Owned(instance uint32, ep string, teid u
 	return nil
 }
 func (m *recoveryMaps) DeleteMupUplinkV6Owned(instance uint32, ep string, teid uint32, bits uint8, owner bpf.OwnerTag) error {
+	m.deletes++
 	if m.failDelete {
 		return errors.New("delete failed")
 	}
@@ -170,7 +176,7 @@ func TestMUPRekeyDeleteFailureRetainsRecoveryDependency(t *testing.T) {
 		t.Fatal(err)
 	}
 	a := NewApplier(m, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithHeadendWriter(r))
-	st := &mupSessionState{mupSessionPath: mupSessionPath{route: bgp.MUPRoute{RD: "65000:7", Endpoint: "192.0.2.1", TEID: 1, TEIDLen: 32}}, installedSID: "fd00:2::1", instance: 0}
+	st := &mupSessionState{mupSessionPath: mupSessionPath{endpoint: netip.MustParseAddr("192.0.2.1"), route: bgp.MUPRoute{RD: "65000:7", Endpoint: "192.0.2.1", TEID: 1, TEIDLen: 32}}, installedSID: "fd00:2::1", instance: 0}
 	m.owners4[recoveryKey4(0, "192.0.2.1", 1, 32)] = owner
 	dp := a.mupT2STDataPlane(netip.MustParseAddr(st.route.Endpoint), st.route.Endpoint)
 	if err := a.acquireMUPGate(0, dp.gatePrefix, dp.gateMode, bpf.OwnerBGPMUPGate(65000), dp.createGate); err != nil {
@@ -261,5 +267,130 @@ func TestMUPStartupCleanupDropsRemnantAnotherOwnerHolds(t *testing.T) {
 	}
 	if len(a.mupRecovery.pending) != 0 || m.owners4[key] != bpf.OwnerPluginBundle("other") {
 		t.Errorf("pending=%v owner=%v", a.mupRecovery.pending, m.owners4[key])
+	}
+}
+
+// A remnant whose removal keeps failing is retried by the tracked pass, and
+// not by each MUP route: a route costs no walk of the remnants, and the
+// failure is logged once.
+func TestMUPOwnedCleanupIsLeftToTheTrackedPass(t *testing.T) {
+	owner := bpf.OwnerBGPMUP(65000, "65000:7")
+	m := &recoveryMaps{fakeHeadend: newFakeHeadend(), owners4: map[bpf.MupUplinkV4Key]bpf.OwnerTag{
+		recoveryKey4(0, "192.0.2.1", 1, 32): owner, recoveryKey4(0, "192.0.2.1", 2, 32): owner,
+	}, failDelete: true}
+	core, logs := observer.New(zapcore.DebugLevel)
+	a := NewApplier(m, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core))
+	start := m.deletes
+	for i := range 10 {
+		a.Apply(mupDSD("65000:1", "192.0.2.50", 0, uint32(i+1), "fd00:3:3:c::"))
+	}
+	if m.deletes != start {
+		t.Errorf("MUP routes tried %d remnant removals, want none", m.deletes-start)
+	}
+	for range 3 {
+		if err := a.ReconcileTracked(); err == nil {
+			t.Fatal("ReconcileTracked succeeded although the removals fail")
+		}
+	}
+	if got := m.deletes - start; got != 3*2 {
+		t.Errorf("three tracked passes tried %d removals, want 6", got)
+	}
+	const msg = "MUP startup cleanup; retaining gate"
+	if n := errorLogs(logs, msg); n != 2 {
+		t.Errorf("%q logged %d times for two remnants, want 2", msg, n)
+	}
+	m.failDelete = false
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	if len(m.owners4) != 0 {
+		t.Errorf("remnants left: %v", m.owners4)
+	}
+}
+
+// The restart sweep hands each uplink it fails to remove to the owned cleanup
+// without trying the cleanup again for each one: the sweep tries each removal
+// once, and the tracked pass the rest.
+func TestMUPSweepHandsFailedUplinksToTheTrackedPass(t *testing.T) {
+	owner := bpf.OwnerBGPMUP(65000, "65000:7")
+	const n = 8
+	owners := map[bpf.MupUplinkV4Key]bpf.OwnerTag{}
+	for i := range n {
+		owners[recoveryKey4(0, "192.0.2.1", uint32(i+1), 32)] = owner
+	}
+	m := &recoveryMaps{fakeHeadend: newFakeHeadend(), owners4: owners}
+	a := NewApplier(m, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	requests := 0
+	a.SetTrackedRetry(func() { requests++ })
+	m.failDelete = true
+	start := m.deletes
+	if _, err := a.SweepRetained(); err == nil {
+		t.Fatal("SweepRetained succeeded although the removals fail")
+	}
+	if got := m.deletes - start; got != n {
+		t.Errorf("the sweep tried %d removals of %d uplinks, want %d", got, n, n)
+	}
+	if requests == 0 {
+		t.Error("the sweep left removals and did not ask for the tracked pass")
+	}
+	if len(a.mupRecovery.pending) != n {
+		t.Fatalf("pending remnants = %d, want %d", len(a.mupRecovery.pending), n)
+	}
+	m.failDelete = false
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked = %v", err)
+	}
+	if len(m.owners4) != 0 {
+		t.Errorf("uplinks left: %d", len(m.owners4))
+	}
+}
+
+// A recovery gate whose restore fails is logged once while it fails the same
+// way, and again when it fails after a restore went through.
+func TestMUPRecoveryGateFailureIsLoggedOncePerCause(t *testing.T) {
+	owner := bpf.OwnerBGPMUP(65000, "65000:7")
+	m := &recoveryMaps{fakeHeadend: newFakeHeadend(), owners4: map[bpf.MupUplinkV4Key]bpf.OwnerTag{
+		recoveryKey4(0, "192.0.2.1", 1, 32): owner,
+	}, failDelete: true}
+	m.createErr = errors.New("gate update failed")
+	r, err := headend.NewReconciler(m, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zapcore.DebugLevel)
+	a := NewApplier(m, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core), WithHeadendWriter(r))
+	const msg = "restore MUP recovery gate"
+	for range 2 {
+		_ = a.ReconcileTracked()
+	}
+	if n := errorLogs(logs, msg); n != 1 {
+		t.Fatalf("%q logged %d times over a failure that repeats, want 1", msg, n)
+	}
+	m.createErr = nil
+	_ = a.ReconcileTracked()
+	m.createErr = errors.New("gate update failed")
+	_ = a.ReconcileTracked()
+	if n := errorLogs(logs, msg); n != 2 {
+		t.Errorf("%q logged %d times for a failure after a restore went through, want 2", msg, n)
+	}
+}
+
+func TestMUPRecoveryFailedGateAcquireIsLoggedOnce(t *testing.T) {
+	m := &recoveryMaps{fakeHeadend: newFakeHeadend(), owners4: map[bpf.MupUplinkV4Key]bpf.OwnerTag{
+		recoveryKey4(0, "192.0.2.1", 1, 32): bpf.OwnerBGPMUP(65000, "65000:7"),
+	}, failDelete: true}
+	m.createErr = errors.New("gate update failed")
+	core, logs := observer.New(zapcore.ErrorLevel)
+	a := NewApplier(m, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.New(core))
+	for range 2 {
+		_ = a.ReconcileTracked()
+	}
+	if n := errorLogs(logs, "restore MUP recovery gate"); n != 1 {
+		t.Errorf("restore failures logged %d times, want 1", n)
+	}
+	// The gate was never acquired. No release is owed.
+	m.failDelete, m.failGateDelete = false, true
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("cleanup after the remnant went away: %v", err)
 	}
 }

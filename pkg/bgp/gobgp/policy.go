@@ -412,10 +412,7 @@ func (s *Session) clearAssignmentInGoBGPLocked(ctx context.Context, srv *gobgpsr
 }
 
 func (s *Session) peerGroupFallbackAssignmentLocked(existing *gobgpapi.Peer, dir bgp.PolicyDirection, peerAddr string) *gobgpapi.PolicyAssignment {
-	pgName := existing.GetConf().GetPeerGroup()
-	if pgName == "" {
-		pgName = existing.GetState().GetPeerGroup()
-	}
+	pgName := peerGroupNameOfAPI(existing)
 	if pgName == "" {
 		return nil
 	}

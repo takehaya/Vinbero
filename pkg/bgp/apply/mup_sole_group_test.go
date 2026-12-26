@@ -74,11 +74,11 @@ func soleGroupWorld(t *testing.T, c soleGroupCase) (*Applier, *mupOwnedUplinkFak
 		a.mupMu.Lock()
 		if c.uplink {
 			k := mupT2STKeyOf(ev.MUP)
-			a.mupT2ST[k] = &mupSessionState{mupSessionPath: mupSessionPath{route: *ev.MUP}, fam: bgp.FamilyMUPIPv4}
+			a.mupT2ST[k] = &mupSessionState{mupSessionPath: mupSessionPath{endpoint: netip.MustParseAddr(ev.MUP.Endpoint), route: *ev.MUP}, fam: bgp.FamilyMUPIPv4}
 			a.trackMUPT2ST(k)
 		} else {
 			k := mupT1STKey{rd: ev.MUP.RD, prefix: ev.MUP.Prefix}
-			a.mupT1ST[k] = &mupSessionState{mupSessionPath: mupSessionPath{route: *ev.MUP,
+			a.mupT1ST[k] = &mupSessionState{mupSessionPath: mupSessionPath{endpoint: netip.MustParseAddr(ev.MUP.Endpoint), route: *ev.MUP,
 				ownLayout: mupDownlinkArgsLayout(true, ev.MUP.SIDStructure, ev.MUP.EndpointBehavior)}, fam: bgp.FamilyMUPIPv4}
 			a.trackMUPT1ST(k)
 		}

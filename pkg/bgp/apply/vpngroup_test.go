@@ -324,7 +324,7 @@ func TestVPNGroup_FreedGroupAsksForTheWaitingWrite(t *testing.T) {
 		t.Fatalf("capacity retry asked for %d times with no write waiting, want 0", asked)
 	}
 
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnEvent("10.2.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	if _, ok := fh.v4created["10.2.0.0/24"]; ok {
 		t.Fatal("prefix written although its group write failed")
@@ -357,7 +357,7 @@ func TestVPNGroup_PrefixWaitingForTheSourceAsksForNoRoom(t *testing.T) {
 	a.SetCapacityRetry(countTrackedOnly(t, &asked))
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnEvent("10.2.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	fh.putEcmpErr = nil
 	if err := locs.Delete("LOC1", false); err != nil {
@@ -574,7 +574,7 @@ func TestVPNGroup_FreedTriggerAsksForTheWaitingWrite(t *testing.T) {
 	asked := 0
 	a.SetCapacityRetry(countTrackedOnly(t, &asked))
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
-	fh.createErr = errors.New("headend map full")
+	fh.createErr = errTrieFull("headend map")
 	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	fh.createErr = nil
 
@@ -595,10 +595,10 @@ func TestVPNGroup_FailedGroupDeleteAsksForTheWaitingWrite(t *testing.T) {
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	asked := 0
 	a.SetCapacityRetry(countTrackedOnly(t, &asked))
-	fh.createErr = errors.New("headend map full") // the group alone is written
+	fh.createErr = errTrieFull("headend map") // the group alone is written
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	fh.createErr = nil
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	fh.putEcmpErr = nil
 
@@ -607,7 +607,7 @@ func TestVPNGroup_FailedGroupDeleteAsksForTheWaitingWrite(t *testing.T) {
 	if asked != 1 {
 		t.Fatalf("capacity retry asked for %d times after a failed group delete, want 1", asked)
 	}
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	if err := a.ReconcileTracked(); err == nil {
 		t.Fatal("ReconcileTracked succeeded although the group delete fails")
 	}
@@ -637,7 +637,7 @@ func TestVPNGroup_DeleteThatKeepsFailingAsksOnce(t *testing.T) {
 			asked := 0
 			a.SetCapacityRetry(countTrackedOnly(t, &asked))
 			a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
-			fh.putEcmpErr = errors.New("ecmp_group_map full")
+			fh.putEcmpErr = errMapFull("ecmp_group_map")
 			a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 			fail(fh)
 			for range 5 {
@@ -657,7 +657,7 @@ func TestVPNGroup_RetiringAnUnwrittenPrefixAsksForNothing(t *testing.T) {
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	asked := 0
 	a.SetCapacityRetry(countTrackedOnly(t, &asked))
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
@@ -716,10 +716,10 @@ func TestVPNGroup_FreedGroupAloneAsksForTheWaitingWrite(t *testing.T) {
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	asked := 0
 	a.SetCapacityRetry(countTrackedOnly(t, &asked))
-	fh.createErr = errors.New("headend map full")
+	fh.createErr = errTrieFull("headend map")
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	fh.createErr = nil
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	fh.putEcmpErr = nil
 	if asked != 0 {
@@ -891,7 +891,7 @@ func TestVPNGroup_PolicyTheDataPlaneCannotNameIsNotHeld(t *testing.T) {
 	}
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	recolor(a)
 	if n := len(a.srPolicy.byKey); n != 1 {
 		t.Errorf("policies held for a prefix never written = %d, want 1", n)
@@ -917,7 +917,7 @@ func TestVPNGroup_ReadvertisedUnwrittenPathHoldsNoPolicy(t *testing.T) {
 	const prefix = "10.0.0.0/24"
 	for name, unwritable := range map[string]func(*fakeHeadend) *Applier{
 		"map full": func(fh *fakeHeadend) *Applier {
-			fh.putEcmpErr = errors.New("ecmp_group_map full")
+			fh.putEcmpErr = errMapFull("ecmp_group_map")
 			return NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 		},
 		"no source locator": func(fh *fakeHeadend) *Applier {
@@ -956,7 +956,7 @@ func TestVPNGroup_ReadvertisedUnwrittenPathLeavesNoRecord(t *testing.T) {
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	rkA := vpnRouteKey{family: bgp.FamilyVPNv4, prefix: prefix, path: vpnPathKey{rd: "65000:1", source: bgp.PathSource{Peer: netip.MustParseAddr("fd00::1")}}}
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	fh.deleteErr = errors.New("headend map busy")
 	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", true))
@@ -1008,7 +1008,7 @@ func TestVPNGroup_RetirementRecordGoesWhenThePrefixComesBack(t *testing.T) {
 	const prefix = "10.0.0.0/24"
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	fh.deleteErr = errors.New("headend map busy")
 	for i := range 20 {
 		rd := fmt.Sprintf("65000:%d", i)
@@ -1057,7 +1057,7 @@ func TestVPNGroup_EvictionsOfAnUnwrittenPrefixLeaveNoRecord(t *testing.T) {
 	const prefix = "10.0.0.0/24"
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	for i := range 4 * maxPathsPerDest { // each comes before the ones already there
 		a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", i), fmt.Sprintf("fd00:1:1:%x::", 0xfff-i), fmt.Sprintf("fd00::%x", i+1), false))
 	}
@@ -1197,7 +1197,7 @@ func TestVPNGroup_WithdrawFromAnUnwrittenPrefixLeavesNoRecord(t *testing.T) {
 	const prefix = "10.0.0.0/24"
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	fillPathBound(a, prefix)
 	for i := range 4 {
 		rd := fmt.Sprintf("65000:%d", 900+i)
@@ -1301,7 +1301,7 @@ func TestVPNGroup_PolicyOfAFailedReplaceIsHeld(t *testing.T) {
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false))
-	fh.putEcmpErr = errors.New("ecmp_path_map full")
+	fh.putEcmpErr = errMapFull("ecmp_path_map")
 	steered := vpnEvent(prefix, "65000:800", "fd00:1:1:f00::", "fd00::800", false)
 	steered.VPN.Color = 100
 	a.Apply(steered)
@@ -1354,7 +1354,7 @@ func TestVPNGroup_RecordOfATriggerOnlyPathGoesWithTheTrigger(t *testing.T) {
 		t.Fatal("A's record outlived the trigger, the last thing that held it")
 	}
 
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	for i := range bpf.EcmpMaxPaths { // the members, all ahead of A
 		a.Apply(vpnEvent(prefix, fmt.Sprintf("65000:%d", 10+i), fmt.Sprintf("fd00:1:1:1%02x::", i), fmt.Sprintf("fd00::%x", 10+i), false))
 	}
@@ -1382,7 +1382,7 @@ func TestVPNGroup_PathTheTriggerAloneHoldsLeavingWhileTheGroupFails(t *testing.T
 	// The same SID under an RD that comes first: the group holds B alone.
 	a.Apply(vpnEvent(prefix, "65000:0", "fd00:1:1:a::", "fd00::2", false))
 	fh.createErr = nil
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", true))
 	fh.putEcmpErr = nil
 	if hold := a.vpnGroups.stuck[dk][rkA]; hold != holdsTrigger || !slices.Contains(a.vpnGroups.placed[rkA], 0) {
@@ -1421,7 +1421,7 @@ func TestVPNGroup_TriggerOnlyPathHoldsOnlyThePolicyTheTriggerNames(t *testing.T)
 	if d := a.vpnGroups.dests[dk]; d.triggerSteer != nil {
 		t.Fatalf("the trigger names policy %v, want none: its writes failed", *d.triggerSteer)
 	}
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(pathA(42, true))
 	if held := a.vpnGroups.dests[dk].heldPolicies; len(held) != 0 {
 		t.Errorf("held policies %v, want none: no entry was written with A's policy", held)
@@ -1472,7 +1472,7 @@ func TestVPNGroup_GroupWrittenWithoutAPathLeavesItToTheTrigger(t *testing.T) {
 	a.Apply(vpnEvent(prefix, "65000:2", "fd00:1:1:b::", "fd00::2", false))
 	rkA := vpnRouteKey{family: bgp.FamilyVPNv4, prefix: prefix, path: vpnPathKey{rd: "65000:1", source: bgp.PathSource{Peer: netip.MustParseAddr("fd00::1")}}}
 
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", true))
 	fh.putEcmpErr = nil
 	fh.createErr = errors.New("headend map busy")
@@ -1501,7 +1501,7 @@ func TestVPNGroup_RoomTheTrackedPassFreesAsksForAnother(t *testing.T) {
 	asked := 0
 	a.SetCapacityRetry(countTrackedOnly(t, &asked))
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
-	fh.putEcmpErr = errors.New("ecmp_group_map full")
+	fh.putEcmpErr = errMapFull("ecmp_group_map")
 	a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	fh.delEcmpErr = errors.New("delete ecmp_path_map[1,0]: busy")
 	a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
@@ -1535,7 +1535,7 @@ func TestVPNGroup_DeleteRefusedForAnotherOwnerAsksForNothing(t *testing.T) {
 			if name == "trigger" {
 				a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false)) // written in full
 			}
-			fh.putEcmpErr = errors.New("ecmp_group_map full")
+			fh.putEcmpErr = errMapFull("ecmp_group_map")
 			a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
 			takeOver(fh)
 			a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
@@ -1565,8 +1565,9 @@ func TestVPNGroup_DeleteAfterTheEntryIsWrittenAgainAsksAgain(t *testing.T) {
 			asked := 0
 			a.SetCapacityRetry(countTrackedOnly(t, &asked))
 			a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false))
-			fh.putEcmpFailures.Store(1)
+			fh.putEcmpErr = errMapFull("ecmp_group_map")
 			a.Apply(vpnEvent("10.1.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", false)) // waits for room
+			fh.putEcmpErr = nil
 			tc.fail(fh)
 			a.Apply(vpnEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", "fd00::1", true))
 			if asked != 1 {

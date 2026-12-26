@@ -46,7 +46,7 @@ const (
 //     entry pointing here is a control-plane pointer MAC learning leaves
 //     alone.
 //   - [UnicastPeerIndexBase, +MaxUnicastPeersPerBd): known-unicast peers,
-//     RT2 (End.DT2U) and plugin unicast-only peers (FloodExclude set). They
+//     RT2 (End.DT2U) and plugin unicast-only peers (HeadendFlagFloodExclude set). They
 //     are never flooded to and do not take a flood slot.
 const (
 	MaxBumNexthops       = 32
@@ -103,10 +103,10 @@ var (
 )
 
 // PeerRangeFor is the range a new peer is allocated from: the unicast range
-// for an entry that is never flooded to (FloodExclude), the flood slots
+// for an entry that is never flooded to (HeadendFlagFloodExclude), the flood slots
 // otherwise.
 func PeerRangeFor(entry *HeadendEntry) BdPeerRange {
-	if entry != nil && entry.FloodExclude != 0 {
+	if entry != nil && entry.Flags&HeadendFlagFloodExclude != 0 {
 		return UnicastPeerRange
 	}
 	return FloodPeerRange
@@ -208,6 +208,9 @@ type MapOperations struct {
 	fdbOwners         *entryOwnerMap
 	bdPeerOwners      *entryOwnerMap
 	controlLifecycle  sync.Mutex
+	// Both ageing and LearnFdb publish under controlLifecycle. The watcher
+	// can read the latest observation without holding that lock to log it.
+	fdbUsage atomic.Pointer[fdbObservation]
 	// staticFdbOifs holds at least every oif a local static FDB entry of
 	// the RPC names, and those of unowned entries the last walk saw
 	// (fdb_static_oif.go); nil until DeleteStaticFdbWhere has walked the
@@ -238,6 +241,8 @@ type MapOperations struct {
 	// (ListSidFunctions). Both guarded by sidLifecycle.
 	sidKeys   *bart.Table[LpmKeyV6]
 	sidWrites uint64
+	// REPLACE services by their address with index zero, under sidLifecycle.
+	replaceServices map[[16]byte]ReplaceServiceSID
 	// sidPutFault, set only by tests, fails a sid_function_map write of an
 	// install or an in-place change (putSidEntry) before it is made.
 	sidPutFault func(*SidFunctionEntry) error
@@ -282,6 +287,8 @@ type MapOperations struct {
 	// holds it for one walk. The operator RPCs and the BGP and plugin
 	// reconcilers share no lock above this layer.
 	headendLifecycle sync.Mutex
+	localMu          sync.Mutex // protects only the index, never held over a map operation
+	locals           map[uint32]*bart.Lite
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
@@ -307,6 +314,10 @@ type MapOperations struct {
 	// FindFreeBdPeerIndex answers are stale by the time the lock is
 	// dropped and must not feed a separate create.
 	bdPeerLifecycle sync.Mutex
+	// bdPeerHeld keeps a removed unicast slot unavailable until a walk
+	// clears its learned MACs. Both fields are guarded by bdPeerLifecycle.
+	bdPeerHeld    map[BdPeerKey]uint64
+	bdPeerHoldGen uint64
 	// bdPeerStarved holds the {BD, range} pairs a CreateBdPeerAtFreeIndex
 	// found full; bdPeerFreed is set when an index of such a pair is freed
 	// and makes the public call that freed it run onBdPeerFreed once the
@@ -314,10 +325,18 @@ type MapOperations struct {
 	bdPeerStarved map[bdPeerRangeKey]struct{}
 	bdPeerFreed   atomic.Bool
 	onBdPeerFreed atomic.Pointer[func()]
+	// learnedOwed holds the bd_peer slots the operator's deletes freed
+	// whose learned remote MACs no walk has removed yet (oweLearned,
+	// DeleteLearnedRemoteFdbBehind). Guarded by learnedOwedMu, which is
+	// taken after bdPeerLifecycle and never held across a walk.
+	learnedOwedMu    sync.Mutex
+	learnedOwed      map[BdPeerKey]uint64 // the generation each slot was owed with
+	learnedOwedGen   uint64
+	onLearnedRemoved atomic.Pointer[func()]
 
-	// bum rebuilds the xdp-mode BUM devmaps after every bd_peer and
-	// headend_l2 mutation (nil: no BD runs in xdp mode), once per public
-	// call. It only reads the maps and takes its own lock; the bd_peer
+	// bum rebuilds the xdp-mode BUM devmaps after every headend_l2
+	// mutation and every bd_peer mutation of a flood slot (nil: no BD runs
+	// in xdp mode), once per public call. It only reads the maps and takes its own lock; the bd_peer
 	// writers call it after releasing bdPeerLifecycle.
 	bumMu sync.Mutex
 	bum   *BumDevmapSync
@@ -1661,7 +1680,7 @@ var ErrNoSIDIdentity = errors.New("a SID install must name what it is installed 
 // identity (sidhold.Anonymous), kept for tests. Production callers name
 // theirs.
 func (m *MapOperations) CreateSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag) error {
-	return m.createSidFunction(triggerPrefix, entry, aux, owner, sidhold.Anonymous)
+	return m.createSidFunction(triggerPrefix, entry, aux, owner, sidhold.Anonymous, nil)
 }
 
 // CreateSidFunctionAs adds a SID function entry and optional aux data.
@@ -1674,10 +1693,10 @@ func (m *MapOperations) CreateSidFunctionAs(triggerPrefix string, entry *SidFunc
 	if id == sidhold.Anonymous {
 		return ErrNoSIDIdentity
 	}
-	return m.createSidFunction(triggerPrefix, entry, aux, owner, id)
+	return m.createSidFunction(triggerPrefix, entry, aux, owner, id, nil)
 }
 
-func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag, id sidhold.Identity) error {
+func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFunctionEntry, aux *SidAuxEntry, owner OwnerTag, id sidhold.Identity, service *ReplaceServiceSID) error {
 	if aux == nil && *entry == heldSidEntry {
 		return ErrHeldMarkerEntry
 	}
@@ -1705,6 +1724,9 @@ func (m *MapOperations) createSidFunction(triggerPrefix string, entry *SidFuncti
 			_ = m.auxAlloc.FreeOwner(uint32(entry.AuxIndex), AuxOwnerBuiltin)
 		}
 		return err
+	}
+	if service != nil {
+		m.trackReplaceServiceLocked(*service)
 	}
 	m.releaseSupersededBuiltinAux(key, plan.superseded, entry.AuxIndex)
 	return nil
@@ -2055,6 +2077,10 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	}
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
+	return m.deleteSidFunctionLocked(key, triggerPrefix, requester, force, true)
+}
+
+func (m *MapOperations) deleteSidFunctionLocked(key *LpmKeyV6, triggerPrefix string, requester OwnerTag, force, allowHold bool) (bool, error) {
 	if !force {
 		if _, err := checkEntryOwner(m.sidFunctionOwners, key, requester); err != nil {
 			return false, err
@@ -2071,7 +2097,7 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	if m.sidHeldLocked(key, cur, exists) {
 		return false, nil
 	}
-	holding := m.sidHoldTime > 0 && m.sidIdents != nil
+	holding := allowHold && m.sidHoldTime > 0 && m.sidIdents != nil
 	if exists && holding && sidHoldable(key) {
 		return m.holdSidLocked(key, cur)
 	}
@@ -2377,7 +2403,7 @@ func (m *MapOperations) sidSnapshotLocked(prefix string, entry SidFunctionEntry)
 
 // ===== Stats Map Operations =====
 
-const StatsMax = 55
+const StatsMax = 56
 
 var StatsCounterName = [StatsMax]string{
 	"RX_PACKETS", "PASS", "DROP", "REDIRECT", "ABORTED",
@@ -2398,6 +2424,7 @@ var StatsCounterName = [StatsMax]string{
 	"SLOT_EMPTY_DROP", "SEGMENTS_LEFT_DROP", "L2_NO_FLOOD_DROP",
 	"LOCAL_HANDOFF_DROP",
 	"BUM_TC_COPY_DROP", "BUM_TC_CLONE_FAIL",
+	"HOP_LIMIT_KERNEL",
 }
 
 type AggregatedStats struct {
@@ -2554,6 +2581,8 @@ func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, en
 	if err != nil {
 		return err
 	}
+	prefix := netip.PrefixFrom(netip.AddrFrom4(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
+	entry = m.withLocalCover(vrfID, prefix, entry)
 	return putMainAndOwner(m.objs.HeadendV4Map, m.headendV4Owners, key, entry, owner, alreadyOwned, "headend v4", nil, m)
 }
 
@@ -2986,6 +3015,8 @@ func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, en
 	if err != nil {
 		return err
 	}
+	prefix := netip.PrefixFrom(netip.AddrFrom16(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
+	entry = m.withLocalCover(vrfID, prefix, entry)
 	return putMainAndOwner(m.objs.HeadendV6Map, m.headendV6Owners, key, entry, owner, alreadyOwned, "headend v6", nil, m)
 }
 
@@ -3056,12 +3087,28 @@ func (m *MapOperations) ListHeadendV6IDs() (map[HeadendID]*HeadendEntry, error) 
 
 // ===== SR Policy Map Operations =====
 
+// PolicyFold describes the unused part of the final transport container,
+// in bytes. Offset is the boundary after the occupied prefix (NEXT) or
+// before the occupied suffix (REPLACE). Zero disables folding. KindCSID
+// holds the C-SID width, with the high bit set for REPLACE.
+type PolicyFold struct {
+	Offset, KindCSID, BlockLen uint8
+}
+
+const FoldReplace uint8 = 0x80
+
 // UpsertSRPolicy installs (or atomically replaces) the transport SID list
 // shared by every headend entry whose policy_id == policyID. The XDP
 // headend prepends these SIDs to each route's own service SID. The write
 // is value-atomic, so a policy change never exposes a torn segment list,
 // and it is O(1) regardless of how many routes steer onto the policy.
 func (m *MapOperations) UpsertSRPolicy(policyID uint32, transport []netip.Addr) error {
+	return m.UpsertSRPolicyWithFold(policyID, transport, PolicyFold{})
+}
+
+// UpsertSRPolicyWithFold writes the transport and its fold boundary together.
+// The three reserved bytes are zero on older maps and ignored by older readers.
+func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []netip.Addr, fold PolicyFold) error {
 	defer m.encapWrote(firstAddr(transport)...)
 	// policy_id 0 is the "no steering" sentinel in the headend entry, so the
 	// XDP program never looks it up; an sr_policy_map[0] entry would be dead.
@@ -3078,6 +3125,7 @@ func (m *MapOperations) UpsertSRPolicy(policyID uint32, transport []netip.Addr) 
 	}
 	var val BpfSrPolicyValue
 	val.Len = uint8(len(transport))
+	val.Pad = [3]byte{fold.Offset, fold.KindCSID, fold.BlockLen}
 	for i, sid := range transport {
 		// Is6 already covers IPv4-mapped IPv6 (Is4In6 implies Is6), so this
 		// single check rejects only genuine IPv4 SIDs, matching the decode
@@ -3955,7 +4003,7 @@ func (m *MapOperations) LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs
 func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) ([]AgedFdbEntry, error) {
 	m.controlLifecycle.Lock()
 	defer m.controlLifecycle.Unlock()
-	now, toDelete, err := m.agedFdbKeysLocked(maxAgeNs, scope)
+	now, toDelete, entries, err := m.agedFdbKeysLocked(maxAgeNs, scope)
 	if err != nil {
 		return nil, err
 	}
@@ -3970,20 +4018,56 @@ func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEnt
 			deleted = append(deleted, aged)
 		}
 	}
+	m.observeFdbLocked(entries - len(deleted))
 	return deleted, nil
 }
 
-// agedFdbKeysLocked scans the FDB for the dynamic entries older than
-// maxAgeNs that scope (nil: every entry) accepts, and returns them with the
-// time it measured their age against. The caller holds controlLifecycle.
-func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) (uint64, []FdbKey, error) {
+type fdbObservation struct {
+	entries    int
+	refusalSeq uint64
+}
+
+// observeFdbLocked publishes the count and the refusal sequence together.
+// A walk can finish before the watcher handles a refused insert. Keep the
+// sequence across walks so it can still report that failure before recovery.
+// The caller holds controlLifecycle.
+func (m *MapOperations) observeFdbLocked(entries int) {
+	var seq uint64
+	if prev := m.fdbUsage.Load(); prev != nil {
+		if prev.entries == entries {
+			return
+		}
+		seq = prev.refusalSeq
+	}
+	if entries < 0 {
+		seq++
+	}
+	m.fdbUsage.Store(&fdbObservation{entries, seq})
+}
+
+// FdbMapUsage reports the latest ageing count (-1 after E2BIG), capacity
+// and the sequence of refused inserts. Consecutive refusals share a number.
+func (m *MapOperations) FdbMapUsage() (entries, capacity int, refusalSeq uint64) {
+	if obs := m.fdbUsage.Load(); obs != nil {
+		return obs.entries, int(m.objs.FdbMap.MaxEntries()), obs.refusalSeq
+	}
+	return 0, 0, 0
+}
+
+// agedFdbKeysLocked counts all entries, including static and owned ones,
+// and selects dynamic entries older than maxAgeNs that scope accepts.
+// controlLifecycle serializes deletions. The count is best effort because
+// XDP can learn during the walk.
+func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) (uint64, []FdbKey, int, error) {
 	var key FdbKey
 	var entry FdbEntry
 	iter := m.objs.FdbMap.Iterate()
 
 	now := CurrentKtimeNs()
 	var toDelete []FdbKey
+	entries := 0
 	for iter.Next(&key, &entry) {
+		entries++
 		if entry.IsStatic != 0 || entry.LastSeen == 0 {
 			continue
 		}
@@ -3995,9 +4079,9 @@ func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, Fd
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return now, nil, fmt.Errorf("failed to iterate fdb map: %w", err)
+		return now, nil, 0, fmt.Errorf("failed to iterate fdb map: %w", err)
 	}
-	return now, toDelete, nil
+	return now, toDelete, entries, nil
 }
 
 // deleteAgedFdbEntryLocked deletes the FDB entry k and its owner record if
@@ -4209,7 +4293,21 @@ func (m *MapOperations) putBdPeerL2ExtLocked(bdID, index uint16, esi [ESILen]byt
 // re-pin it, or the next peer allocated onto the slot collides with the
 // stale ledger.
 func (m *MapOperations) DeleteBdPeer(bdID, index uint16) (bool, error) {
-	return m.DeleteBdPeerOwned(bdID, index, OwnerRPC)
+	defer m.notifyBdPeerFreed()
+	defer m.resyncBumAt(bdID, index)
+	m.bdPeerLifecycle.Lock()
+	defer m.bdPeerLifecycle.Unlock()
+	key := BdPeerKey{BdId: bdID, Index: index}
+	_, hadOwner, _ := m.bdPeerOwners.Lookup(&key)
+	existed, err := m.deleteBdPeerOwnedLocked(bdID, index, OwnerRPC, false)
+	if err == nil && (existed || hadOwner) {
+		// Owed before the freed slot is announced: a create at a free
+		// index takes it before a walk (the caller's
+		// DeleteLearnedRemoteFdbBehind, or the create's own) has removed
+		// the MACs learned behind it only when no other slot is free.
+		m.oweLearned(key)
+	}
+	return existed, err
 }
 
 func (m *MapOperations) drainBdPeerReverseLocked(bdID, index uint16) (func() error, error) {
@@ -4412,7 +4510,7 @@ func (m *MapOperations) GetBdPeer(bdID, index uint16) (*HeadendEntry, error) {
 // a transient read failure is an error, never a mismatch.
 func (m *MapOperations) DeleteBdPeerIfFirstSegment(bdID, index uint16, seg [IPv6AddrLen]byte) (existed, matched bool, err error) {
 	defer m.notifyBdPeerFreed()
-	defer m.resyncBum(bdID)
+	defer m.resyncBumAt(bdID, index)
 	m.bdPeerLifecycle.Lock()
 	defer m.bdPeerLifecycle.Unlock()
 	var cur HeadendEntry
@@ -4426,7 +4524,10 @@ func (m *MapOperations) DeleteBdPeerIfFirstSegment(bdID, index uint16, seg [IPv6
 	if cur.NumSegments < 1 || cur.Segments[0] != seg {
 		return true, false, nil
 	}
-	ex, derr := m.deleteBdPeerOwnedLocked(bdID, index, OwnerRPC)
+	ex, derr := m.deleteBdPeerOwnedLocked(bdID, index, OwnerRPC, false)
+	if derr == nil {
+		m.oweLearned(BdPeerKey{BdId: bdID, Index: index}) // as DeleteBdPeer
+	}
 	return ex, true, derr
 }
 
@@ -4446,13 +4547,27 @@ func (m *MapOperations) FindFreeBdPeerIndex(bdID uint16) uint16 {
 // nor an owner record of the BD holds, and false if there is none.
 func (m *MapOperations) findFreeBdPeerIndexLocked(bdID uint16, r BdPeerRange) (uint16, bool) {
 	var entry HeadendEntry
+	owedFree, haveOwed := uint16(0), false
 	for i := r.Base; i < r.End(); i++ {
 		key := &BdPeerKey{BdId: bdID, Index: i}
 		err := m.objs.BdPeerMap.Lookup(key, &entry)
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			if _, held := m.bdPeerHeld[*key]; held {
+				continue
+			}
 			if _, owned, oerr := m.bdPeerOwners.Lookup(key); oerr != nil {
 				return 0, false
 			} else if owned {
+				continue
+			}
+			if m.learnedOwedAt(*key) {
+				// MACs learned behind its earlier peer may still point
+				// at it (a walk could not remove them): any other free
+				// slot is taken first, and this one only when there is
+				// none, rather than leave the peer out.
+				if !haveOwed {
+					owedFree, haveOwed = i, true
+				}
 				continue
 			}
 			return i, true
@@ -4464,7 +4579,7 @@ func (m *MapOperations) findFreeBdPeerIndexLocked(bdID uint16, r BdPeerRange) (u
 			return 0, false
 		}
 	}
-	return 0, false
+	return owedFree, haveOwed
 }
 
 // ListBdPeers returns all BD peer entries
@@ -4705,13 +4820,26 @@ func (m *MapOperations) FlushFdb(bdID uint16, keepStatic bool) (uint32, error) {
 
 // FlushBdPeers removes BD peer entries, optionally scoped to a single BD.
 // bdID == 0 means all BDs. The companion reverse-map entries are cleaned
-// up transitively via DeleteBdPeer.
-func (m *MapOperations) FlushBdPeers(bdID uint16) (uint32, error) {
+// up transitively via DeleteBdPeer, and the remote MACs the data plane
+// learned behind the removed peers go after them, with one listing of the
+// FDB (DeleteLearnedRemoteFdbBehind).
+func (m *MapOperations) FlushBdPeers(bdID uint16) (count uint32, err error) {
 	// Snapshot and delete under one critical section: a slot deleted and
 	// re-created by a concurrent writer between the two would otherwise be
 	// flushed as if it were the snapshotted peer.
-	// One devmap rebuild per BD touched, not per peer, after the lock.
+	// One devmap rebuild per BD whose flood slots it touched, not per
+	// peer, after the lock.
 	touched := map[uint16]struct{}{}
+	freed := map[BdPeerKey]struct{}{}
+	defer func() { // last, also when the flush stopped early
+		// The freed slots are owed already, so the rebuild and the freed
+		// notice need not wait for this walk. What it cannot remove stays
+		// owed (ErrLearnedFdbOwed); it is the error only of a flush that
+		// did all else.
+		if _, lerr := m.DeleteLearnedRemoteFdbBehind(freed); lerr != nil && err == nil {
+			err = fmt.Errorf("flush bd_peer: removed %d peers, but not all the MACs learned behind them: %w", count, lerr)
+		}
+	}()
 	defer m.notifyBdPeerFreed()
 	defer func() {
 		for bd := range touched {
@@ -4732,7 +4860,6 @@ func (m *MapOperations) FlushBdPeers(bdID uint16) (uint32, error) {
 	if err := iter.Err(); err != nil {
 		return 0, fmt.Errorf("flush bd_peer: snapshot: %w", err)
 	}
-	var count uint32
 	for _, key := range keys {
 		if bdID != 0 && key.BdId != bdID {
 			continue
@@ -4752,12 +4879,16 @@ func (m *MapOperations) FlushBdPeers(bdID uint16) (uint32, error) {
 		if owned && tag != OwnerRPC {
 			continue
 		}
-		touched[key.BdId] = struct{}{}
-		existed, err := m.deleteBdPeerOwnedLocked(key.BdId, key.Index, OwnerRPC)
+		if FloodPeerRange.Contains(key.Index) {
+			touched[key.BdId] = struct{}{}
+		}
+		existed, err := m.deleteBdPeerOwnedLocked(key.BdId, key.Index, OwnerRPC, false)
 		if err != nil {
 			return count, fmt.Errorf("flush bd_peer: delete bd=%d idx=%d: %w",
 				key.BdId, key.Index, err)
 		}
+		freed[key] = struct{}{}
+		m.oweLearned(key) // before the unlock: a create that takes it removes them first
 		if existed {
 			count++
 		}

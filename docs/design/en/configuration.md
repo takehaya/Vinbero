@@ -183,6 +183,8 @@ settings:
 
 If the peer vinberod enables it too, each side keeps the other's routes while the other restarts.
 
+With `long_lived` on, the routes of a peer whose Restart Time ran out are kept for the Long-lived Stale Time and delivered again marked LLGR_STALE. For every built-in family (`vpnv4`, `vpnv6`, `ipv4_unicast`, `ipv6_unicast`, `sr_policy_ipv6`, `evpn`, `mup_ipv4`, `mup_ipv6`) the applier then prefers a route without the mark to a stale one, as RFC 9494 §4.4 asks, and removes a stale route that carries NO_LLGR. For MUP this also decides which RD's session holds an entry several RDs share ([srv6_bgp.md](srv6_bgp.md#srv6-mup-mobile-user-plane)).
+
 With a neighbor that has `bgp.peers[].passive` set, reconnecting after a restart is left to the peer. Some peers do not connect until the Restart Time has passed; see [graceful restart in srv6_bgp.md](srv6_bgp.md#graceful-restart).
 
 ### `settings.state_path`
@@ -256,6 +258,10 @@ settings:
 
 `fdb_map` is one table for the MACs of every BD (`settings.entries.fdb.capacity`). Without a cap, one circuit that sends from many source MACs can fill it, after which no BD learns a new MAC and the entries a route or an RPC writes fail too. `max_learned_macs` keeps a BD below its share. A place is free again as soon as vinberod removes an entry (by ageing, a lost circuit, a bridge notification or a flush). The cap is soft: CPUs that learn at the same moment, and additions the data plane makes while vinberod writes the count, can take a BD some entries over it until the count is taken again, every 30 seconds. At the cap a host that moves here from another PE is not taken over either: the entry of the other PE's RT2 stays until that PE withdraws it. vinberod logs a warning when a BD reaches its cap.
 
+vinberod warns once when an ageing pass finds `fdb_map` full after deletions (including MACs learned by XDP in the count), or a bridge insert fails with `E2BIG`. It logs recovery when a later pass finds room. With `settings.fdb_aging_seconds: 0`, the local pass skips the walk if there is no registered bridge, no XDP-mode BUM, no local MAC sink and no route applier claiming local MACs. A bridge-free tc-mode headend can still learn in XDP. If those MACs fill the map while the pass is idle, there is no warning.
+
+Free unused FDB entries to make room now. To increase `settings.entries.fdb.capacity` on pinned maps, [schedule a rebuild](persistence.md#rebuilding-pinned-maps) and reapply the pinned state. Changing the capacity alone prevents startup.
+
 ### `settings.entries.*.capacity`
 
 `max_entries` of each BPF map, set at load time. Without the key a map gets the default below, which can be smaller than the size compiled into the ELF: `fdb_map` is 8192 there, and the ECMP group tables 4096 (`ecmp_path_map` 32768), but they are loaded with 1024 (`ecmp_path_map` 8192). `capacity: 0` keeps the ELF size. A pinned map keeps the size it was created with, so a changed capacity makes the pin incompatible ([persistence.md](persistence.md#pin-compatibility-conditions)).
@@ -265,6 +271,7 @@ settings:
 | `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE) |
 | `headendv4.capacity` | `1024` | `headend_v4_map` |
 | `headendv6.capacity` | `1024` | `headend_v6_map` |
+| `local_prefix.capacity` | `16384` | Limit per family for the unpinned `local_prefix_v4_map` and `local_prefix_v6_map`. The [longest prefix](vrf.md#connected-prefixes-and-own-addresses) wins. Equal prefixes rank operator, plugin or MUP gate first, then local, then BGP. |
 | `headend_l2.capacity` | `1024` | `headend_l2_map` |
 | `fdb.capacity` | `1024` | `fdb_map`, shared by the MACs of every BD (see `settings.l2.bridge_domains[].max_learned_macs`) |
 | `bd_peer.capacity` | `1024` | `bd_peer_map` |

@@ -53,7 +53,7 @@ func grConfig(enabled bool) *config.Config {
 // whose state is kept, with the Restart State bit only after a restart that
 // kept the forwarding state.
 func TestBGPPeerConfigsGracefulRestart(t *testing.T) {
-	peers, err := bgpPeerConfigs(grConfig(false), true)
+	peers, err := bgpPeerConfigs(grConfig(false), true, zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestBGPPeerConfigsGracefulRestart(t *testing.T) {
 		}
 	}
 	for _, restarted := range []bool{false, true} {
-		peers, err := bgpPeerConfigs(grConfig(true), restarted)
+		peers, err := bgpPeerConfigs(grConfig(true), restarted, zap.NewNop())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -84,7 +84,7 @@ func TestBGPPeerConfigsGracefulRestart(t *testing.T) {
 func TestBGPPeerConfigsRejectsUnknownFamily(t *testing.T) {
 	cfg := grConfig(true)
 	cfg.BGP.Peers[0].Families = []string{"vpnv5"}
-	if _, err := bgpPeerConfigs(cfg, false); err == nil {
+	if _, err := bgpPeerConfigs(cfg, false, zap.NewNop()); err == nil {
 		t.Fatal("unknown family accepted")
 	}
 }
@@ -97,7 +97,7 @@ func TestRestartWaits(t *testing.T) {
 		t.Fatal("restart sync built without graceful restart")
 	}
 	// Default full-family GR waits for both vpnv4 and evpn.
-	peers, err := bgpPeerConfigs(grConfig(true), false)
+	peers, err := bgpPeerConfigs(grConfig(true), false, zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestRestartWaits(t *testing.T) {
 	// Restricting GracefulRestart.Families excludes evpn-only peers.
 	restricted := grConfig(true)
 	restricted.Setting.GracefulRestart.Families = []string{"vpnv4"}
-	peers, err = bgpPeerConfigs(restricted, false)
+	peers, err = bgpPeerConfigs(restricted, false, zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestBuildBootGR_LLGRAndFamilies(t *testing.T) {
 	}
 	pgs, err := configPeerGroupSpecs([]config.BGPPeerGroupConfig{
 		{Name: "pg1", PeerASN: 65001, Families: []string{"evpn"}},
-	}, gr)
+	}, gr, zap.NewNop())
 	if err != nil {
 		t.Fatalf("configPeerGroupSpecs: %v", err)
 	}

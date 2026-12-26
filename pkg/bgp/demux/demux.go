@@ -482,6 +482,11 @@ func (d *Demux) RetractClaimedFromBuiltins() {
 				zap.String("family", string(fam)), zap.Error(err))
 		}
 	}
+	// VPN and EVPN RT5 paths of one prefix can occur in different
+	// families. Finish the walk before deciding each group once.
+	for _, c := range builtins {
+		scans[c].finish()
+	}
 	if retracted > 0 {
 		d.logger.Info("retracted routes from the built-in appliers because their behavior is now claimed",
 			zap.Int("routes", retracted))

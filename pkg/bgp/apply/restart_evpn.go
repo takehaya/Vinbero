@@ -35,8 +35,12 @@ type retainedEVPNState struct {
 	// irbNeigh holds earlier-run kernel SVI NUD_PERMANENT | NTF_EXT_LEARNED
 	// neighbors on active IRB bridges.
 	irbNeigh map[retainedIRBNeighKey]struct{}
-	// fdb maps earlier-run OwnerBGPEVPN FDB keys to their recorded peer_index.
-	fdb map[bpf.FdbKey]uint16
+	// fdb maps earlier-run OwnerBGPEVPN FDB keys to their recorded
+	// peer_index, and fdbAt indexes them by that peer, so that a peer going
+	// during the restart window finds its own entries without a walk of all
+	// of them. Change both with putFDB, dropFDB and clearFDB.
+	fdb   map[bpf.FdbKey]uint16
+	fdbAt map[bpf.BdPeerKey]map[bpf.FdbKey]struct{}
 	// floodPeers maps {bdID, canonicalSID} -> index for [0..31] OwnerBGPEVPN peers.
 	floodPeers map[evpnPeerKey]uint16
 	// esPeers maps {bdID, ESI} -> retainedESPeer for [32..63] OwnerBGPEVPN peers.
@@ -59,12 +63,44 @@ func newRetainedEVPNState() *retainedEVPNState {
 	return &retainedEVPNState{
 		irbNeigh:     make(map[retainedIRBNeighKey]struct{}),
 		fdb:          make(map[bpf.FdbKey]uint16),
+		fdbAt:        make(map[bpf.BdPeerKey]map[bpf.FdbKey]struct{}),
 		floodPeers:   make(map[evpnPeerKey]uint16),
 		esPeers:      make(map[esDestKey]retainedESPeer),
 		unicastPeers: make(map[evpnPeerKey]uint16),
 		extraPeers:   make(map[bpf.BdPeerKey]uint32),
 		groups:       make(map[uint32]struct{}),
 	}
+}
+
+// putFDB records the earlier run's FDB entry k pointing at the peer at idx.
+func (re *retainedEVPNState) putFDB(k bpf.FdbKey, idx uint16) {
+	re.dropFDB(k)
+	re.fdb[k] = idx
+	at := bpf.BdPeerKey{BdId: k.BdId, Index: idx}
+	if re.fdbAt[at] == nil {
+		re.fdbAt[at] = make(map[bpf.FdbKey]struct{})
+	}
+	re.fdbAt[at][k] = struct{}{}
+}
+
+// dropFDB forgets the earlier run's FDB entry k.
+func (re *retainedEVPNState) dropFDB(k bpf.FdbKey) {
+	idx, ok := re.fdb[k]
+	if !ok {
+		return
+	}
+	delete(re.fdb, k)
+	at := bpf.BdPeerKey{BdId: k.BdId, Index: idx}
+	delete(re.fdbAt[at], k)
+	if len(re.fdbAt[at]) == 0 {
+		delete(re.fdbAt, at)
+	}
+}
+
+// clearFDB forgets every FDB entry of the earlier run.
+func (re *retainedEVPNState) clearFDB() {
+	clear(re.fdb)
+	clear(re.fdbAt)
 }
 
 func (re *retainedEVPNState) empty() bool {
@@ -109,7 +145,7 @@ func (a *Applier) retainEarlierEVPN() {
 	// allocates clear of the ones in the map.
 	a.inventoryRetainedEVPNGroups(re)
 	if !listed {
-		clear(re.fdb)
+		re.clearFDB()
 		clear(re.groups)
 	}
 	if !re.empty() {
@@ -184,7 +220,7 @@ func (a *Applier) inventoryRetainedEVPNFDB(re *retainedEVPNState, owner bpf.Owne
 		if fe := fdbs[k]; fe != nil {
 			peerIdx = fe.PeerIndex
 		}
-		re.fdb[k] = peerIdx
+		re.putFDB(k, peerIdx)
 	}
 	return true
 }
@@ -307,7 +343,7 @@ func (a *Applier) adoptRetainedFDBLocked(bdID uint16, mac net.HardwareAddr) {
 	}
 	fk := bpf.FdbKey{BdId: bdID}
 	copy(fk.Mac[:], mac)
-	delete(re.fdb, fk)
+	re.dropFDB(fk)
 }
 
 func (a *Applier) takeRetainedFloodPeerLocked(pk evpnPeerKey) (uint16, bool) {
@@ -436,11 +472,10 @@ func (a *Applier) retainedFDBBehindLocked(bdID, index uint16) []bpf.FdbKey {
 	if re == nil {
 		return nil
 	}
-	var keys []bpf.FdbKey
-	for fk, idx := range re.fdb {
-		if fk.BdId == bdID && idx == index {
-			keys = append(keys, fk)
-		}
+	at := re.fdbAt[bpf.BdPeerKey{BdId: bdID, Index: index}]
+	keys := make([]bpf.FdbKey, 0, len(at))
+	for fk := range at {
+		keys = append(keys, fk)
 	}
 	return keys
 }
@@ -475,7 +510,7 @@ func (a *Applier) removeRetainedFDBBehindLocked(bdID, index uint16) bool {
 			ok = false
 			continue
 		}
-		delete(a.evpn.retained.fdb, fk)
+		a.evpn.retained.dropFDB(fk)
 		if err == nil {
 			removed = true
 		}
@@ -656,12 +691,12 @@ func (a *Applier) sweepRetainedEVPNFDBLocked(
 			continue
 		}
 		if tag, owned, oerr := a.fdbBd.GetFdbOwner(fk.BdId, mac); oerr == nil && owned && tag != owner {
-			delete(re.fdb, fk)
+			re.dropFDB(fk)
 			continue
 		}
 		err := a.fdbBd.DeleteFdbOwned(fk.BdId, mac, owner)
 		if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
-			delete(re.fdb, fk)
+			re.dropFDB(fk)
 			continue
 		}
 		if err != nil {
@@ -670,7 +705,7 @@ func (a *Applier) sweepRetainedEVPNFDBLocked(
 			*errs = append(*errs, fmt.Errorf("EVPN FDB bd %d %s: %w", fk.BdId, mac, err))
 			continue
 		}
-		delete(re.fdb, fk)
+		re.dropFDB(fk)
 		out.EVPNFDB++
 	}
 	return len(awaiting)
@@ -749,7 +784,7 @@ func (a *Applier) sweepOneRetainedEVPNPeerLocked(
 	if tag, owned, oerr := a.fdbBd.GetBdPeerOwner(bdID, idx); oerr == nil && owned && tag != owner {
 		return true
 	}
-	existed, err := a.fdbBd.DeleteBdPeerOwned(bdID, idx, owner)
+	existed, err := a.deleteEVPNPeer(bdID, idx, owner)
 	if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
 		return true
 	}

@@ -283,8 +283,12 @@ func initBGPControlPlane(
 		bc.serviceSIDRecords = export.NewServiceSIDRecords(
 			serviceSIDStateStore{res: vin.GetResourceManager(), logger: lg}, lg.Named("bgp.export"))
 	}
-	if gracefulRestart && restarted {
-		bc.retainedSIDs = export.RetainSIDs(vin.GetMapOperations(), locatorMgr, bc.serviceSIDRecords,
+	if bgpEnabled && (restarted || !gracefulRestart) {
+		retain := export.RetainSIDs
+		if !gracefulRestart {
+			retain = export.RetainRecordedReplaceSIDs
+		}
+		bc.retainedSIDs = retain(vin.GetMapOperations(), locatorMgr, bc.serviceSIDRecords,
 			vrfBridgeResolver{vrfs: vrfBgpMgr.VRF()}, lg.Named("bgp.export"))
 	}
 	// Then every other installed SID's function, so no allocation hands out
@@ -392,7 +396,7 @@ func initBGPControlPlane(
 		bc.vrfExp = bc.exporter
 	}
 	initEVPNExporter(cfg, vin, locatorMgr, vrfBgpMgr, bc, lg)
-	reserveSavedServiceSIDs(cfg, vrfBgpMgr, locatorMgr, bc.serviceSIDRecords)
+	reserveSavedServiceSIDs(cfg, vrfBgpMgr, locatorMgr, bc.serviceSIDRecords, bc.retainedSIDs)
 	return bc, nil
 }
 
@@ -569,13 +573,12 @@ func buildDaemonCplaneManager(
 	lg *zap.Logger,
 ) (*cplane.Manager, error) {
 	return cplane.NewManager(cplane.ManagerConfig{
-		AllowNative:            cfg.Setting.CplanePlugins.NativeEnabled,
-		EVPNEntriesRemoved:     evpnEntriesRemoved,
-		PeerRoutesHeldUntil:    peerRoutesUntil,
-		Source:                 routeDemux,
-		SIDHoldTime:            time.Duration(cfg.Setting.SidHoldTimeSec) * time.Second,
-		AwaitRestartDecision:   cfg.Setting.GracefulRestart.Enabled,
-		RetryForwardingCleanup: bc.applier.RetryMUPOwnedCleanup,
+		AllowNative:          cfg.Setting.CplanePlugins.NativeEnabled,
+		EVPNEntriesRemoved:   evpnEntriesRemoved,
+		PeerRoutesHeldUntil:  peerRoutesUntil,
+		Source:               routeDemux,
+		SIDHoldTime:          time.Duration(cfg.Setting.SidHoldTimeSec) * time.Second,
+		AwaitRestartDecision: cfg.Setting.GracefulRestart.Enabled,
 		ResolveInputTarget: func(ev bgp.RouteEvent) (string, uint16, bool) {
 			if ev.EVPN != nil {
 				if ev.EVPN.Type == bgp.EVPNRouteTypeIPPrefix {
@@ -855,7 +858,18 @@ func run(cliCtx *cli.Context) error {
 	if n := xdpPlugins.RestoreRecorded(); n > 0 {
 		lg.Info("loaded the XDP plugins registered before this start", zap.Int("plugins", n))
 	}
-	if err := bringUpDaemonDataPlane(cfg, bgpEnabled, vin, vrfBgpMgr, bindingVRFs, lg); err != nil {
+	// Stopped before vin.Close above closes the maps it writes.
+	stopLocalPrefixes := func() {}
+	defer func() { stopLocalPrefixes() }()
+	startLocal := func() error {
+		stop, err := startLocalPrefixes(ctx, vrfBgpMgr.VRF(), vin.GetMapOperations(), lg)
+		if err != nil {
+			return err
+		}
+		stopLocalPrefixes = stop
+		return nil
+	}
+	if err := bringUpDaemonDataPlane(cfg, bgpEnabled, vin, vrfBgpMgr, bindingVRFs, startLocal, lg); err != nil {
 		return err
 	}
 	// The boot's creates and adopts are done: from here on a create that
@@ -983,12 +997,17 @@ func xdpPluginRecordDir(statePath string) string {
 	return filepath.Join(filepath.Dir(statePath), "xdp-plugins")
 }
 
+// bringUpDaemonDataPlane restores the VRFs and what the start removes of an
+// earlier run, runs startLocal (the local prefix maps, which are not pinned,
+// are filled then), and attaches the devices. Under a graceful restart the
+// devices are taken over later still (TakeOverPrograms).
 func bringUpDaemonDataPlane(
 	cfg *config.Config,
 	bgpEnabled bool,
 	vin *vinbero.Vinbero,
 	vrfBgpMgr *vrfbgp.Manager,
 	bindingVRFs []string,
+	startLocal func() error,
 	lg *zap.Logger,
 ) error {
 	return bringUpDataPlane(func() error {
@@ -1007,7 +1026,10 @@ func bringUpDaemonDataPlane(
 		purgeEarlierSVINeighbors(apply.NewNetlinkSVINeighPurgeOps(), vrfBgpMgr.VRF().List(), bgpEnabled, cfg.Setting.GracefulRestart.Enabled, lg)
 		// After the EVPN sweep, which removes what the applier wrote under
 		// the earlier peer index layout: what is left there stops the start.
-		return vin.GetMapOperations().CheckBdPeerLayout()
+		if err := vin.GetMapOperations().CheckBdPeerLayout(); err != nil {
+			return err
+		}
+		return startLocal()
 	}, func() error {
 		if err := vin.AttachConfigDevices(); err != nil {
 			return fmt.Errorf("attach devices: %w", err)
@@ -1171,13 +1193,16 @@ func startBGPRuntime(
 			lg.Warn("reserving the behaviors of stored control-plane plugins", zap.Error(err))
 		}
 	}
-	// The applier and the plugins ask for the bridge FDB to be run through
-	// the RT2 path again when they removed remote FDB entries no route
-	// rewrote: entries of the earlier run, and MACs learned behind a removed
-	// peer.
+	// The applier, the plugins and the operator's peer deletes ask for the
+	// bridge FDB to be run through the RT2 path again when they removed
+	// remote FDB entries no route rewrote: entries of the earlier run, and
+	// MACs learned behind a removed peer.
 	bridgeReplay := newBridgeReplayer(evpnBridgeReplay(vrfBgpMgr.List, bc.evpnCoord))
 	cleanups = append(cleanups, bridgeReplay.Stop)
 	bc.applier.SetEarlierFDBRemoved(bridgeReplay.Request)
+	if ops := vin.GetMapOperations(); ops != nil {
+		ops.SetLearnedRemovedHook(bridgeReplay.Request)
+	}
 	cplaneMgr, err := buildDaemonCplaneManager(cfg, vin, bc, routeDemux, claimRegistry, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore,
 		peerRoutesUntil, bridgeReplay.Request, lg)
 	if err != nil {
@@ -1259,6 +1284,17 @@ func startBGPRuntime(
 	cleanups = append(cleanups, bridgeReplay.Stop)
 	if err != nil {
 		return nil, err
+	}
+	if restartSync == nil && bc.retainedSIDs != nil {
+		// Only saved REPLACE SIDs waited for adoption. No GR timer
+		// protects the ones that boot export did not take back.
+		r := bc.retainedSIDs
+		r.Sweep()
+		if pending := r.Pending(); pending != 0 {
+			retry := export.NewSweepRetrier(func() (int, int) { return r.Sweep(), r.Pending() }, lg)
+			retry.Pending(pending)
+			cleanups = append(cleanups, retry.Stop)
+		}
 	}
 	finishBootServiceSIDs(bc, locatorMgr)
 	if restartSync != nil {
@@ -1734,7 +1770,7 @@ func longLivedGRFamilies(cfg *config.Config, grFams []bgp.Family) []bgp.Family {
 // opaque families, and restarted sets the Restart State and Forwarding State
 // bits: the pinned maps an earlier run left were found, so the forwarding
 // state survived.
-func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error) {
+func bgpPeerConfigs(cfg *config.Config, restarted bool, lg *zap.Logger) ([]bgp.PeerConfig, error) {
 	gr := buildBootGR(cfg, restarted)
 	peers := make([]bgp.PeerConfig, 0, len(cfg.BGP.Peers))
 	for _, p := range cfg.BGP.Peers {
@@ -1753,7 +1789,7 @@ func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error
 			}
 			families = append(families, fam)
 		}
-		peerAuth, err := configPeerAuth(p.Auth)
+		peerAuth, err := configPeerAuth(p.Auth, lg, zap.String("neighbor", label))
 		if err != nil {
 			return nil, fmt.Errorf("peer %s auth: %w", label, err)
 		}
@@ -1776,6 +1812,9 @@ func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error
 			KeepaliveSec:      p.KeepaliveSec,
 			Families:          families,
 			Passive:           p.Passive,
+			PassiveSet:        p.PassiveSet,
+			EbgpMultihopSet:   p.EbgpMultihopSet,
+			AddPathsSet:       p.AddPathsSet,
 			ConnectRetrySec:   p.ConnectRetrySec,
 			AddPathsReceive:   p.AddPathsReceive,
 			EbgpMultihop:      uint8(p.EbgpMultihop),
@@ -1813,20 +1852,20 @@ func warnPassiveGracefulRestart(peers []bgp.PeerConfig, peerGroups []bgp.PeerGro
 		pgIndex[pg.Name] = pg
 	}
 	for _, p := range peers {
-		if !p.Passive && !pgIndex[p.PeerGroup].Passive {
+		if !p.Passive && (p.PassiveSet || !pgIndex[p.PeerGroup].Passive) {
 			continue
 		}
 		warnPassiveGRNeighbor(p, pgIndex, zap.String("neighbor", p.Key()), lg)
 	}
 	for _, dn := range ranges {
-		// A range neighbor negotiates graceful restart only for the
-		// families of its peer group: a group without families sends no
-		// tuple.
+		// With no group families, the range supplies the transport
+		// address for the same unicast default as a numbered peer.
 		pg, ok := pgIndex[dn.PeerGroup]
-		if !ok || len(pg.Families) == 0 {
+		prefix, err := netip.ParsePrefix(dn.Prefix)
+		if !ok || err != nil {
 			continue
 		}
-		member := bgp.PeerConfig{PeerGroup: pg.Name, GracefulRestart: pg.GracefulRestart}
+		member := bgp.PeerConfig{Neighbor: prefix.Addr().String(), PeerGroup: pg.Name, GracefulRestart: pg.GracefulRestart}
 		warnPassiveGRNeighbor(member, pgIndex, zap.String("dynamic_neighbor_prefix", dn.Prefix), lg)
 	}
 }

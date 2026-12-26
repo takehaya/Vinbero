@@ -129,6 +129,11 @@ func TestDumpTableRoutesReadsALargeFirstRoute_Kernel(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("dumpTableRoutes read %d routes, want 2: %v", len(got), routeKeys(got))
 	}
+	// A device-filtered listing must still reach the following route.
+	linked, err := listLinkRoutes(unix.AF_INET, 100, l.Attrs().Index)
+	if err != nil || !slices.ContainsFunc(linked, func(r netlink.Route) bool { return r.Dst.String() == "200.0.0.0/24" }) {
+		t.Fatalf("filtered listing missed the route after the large one: %v, %v", routeKeys(linked), err)
+	}
 	// Where the kernel cannot allocate the larger buffer, it uses the one of
 	// a socket that never received: a dump of one family then ends with no
 	// route and no error, and a dump of both families fails, which is why a

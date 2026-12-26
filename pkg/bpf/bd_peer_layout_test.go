@@ -52,7 +52,7 @@ func TestBdPeerLayoutMatchesC(t *testing.T) {
 }
 
 // The ranges do not overlap and leave no gap, the flood range is the 32
-// slots, and the allocator's choice follows FloodExclude.
+// slots, and the allocator's choice follows HeadendFlagFloodExclude.
 func TestBdPeerRanges(t *testing.T) {
 	ranges := []BdPeerRange{FloodPeerRange, EsPeerRange, UnicastPeerRange}
 	for i, a := range ranges {
@@ -71,8 +71,8 @@ func TestBdPeerRanges(t *testing.T) {
 	if !LegacyEsPeerRange.Contains(8) || !LegacyEsPeerRange.Contains(39) || LegacyEsPeerRange.Contains(40) {
 		t.Errorf("earlier ES range = %s, want [8, 40)", LegacyEsPeerRange)
 	}
-	if got := PeerRangeFor(&HeadendEntry{FloodExclude: 1}); got != UnicastPeerRange {
-		t.Errorf("FloodExclude entry allocates from %s", got)
+	if got := PeerRangeFor(&HeadendEntry{Flags: HeadendFlagFloodExclude}); got != UnicastPeerRange {
+		t.Errorf("HeadendFlagFloodExclude entry allocates from %s", got)
 	}
 	if got := PeerRangeFor(&HeadendEntry{}); got != FloodPeerRange {
 		t.Errorf("flood entry allocates from %s", got)
@@ -86,14 +86,14 @@ func TestBdPeerRanges(t *testing.T) {
 		{7, HeadendEntry{}, true},
 		{8, HeadendEntry{}, true},
 		{MaxBumNexthops - 1, HeadendEntry{}, true},
-		{MaxBumNexthops - 1, HeadendEntry{FloodExclude: 1}, true},
-		{EsPeerIndexBase, HeadendEntry{FloodExclude: 1}, true},
-		{UnicastPeerIndexBase, HeadendEntry{FloodExclude: 1}, true},
+		{MaxBumNexthops - 1, HeadendEntry{Flags: HeadendFlagFloodExclude}, true},
+		{EsPeerIndexBase, HeadendEntry{Flags: HeadendFlagFloodExclude}, true},
+		{UnicastPeerIndexBase, HeadendEntry{Flags: HeadendFlagFloodExclude}, true},
 		{UnicastPeerIndexBase, HeadendEntry{}, false},
-		{UnicastPeerRange.End(), HeadendEntry{FloodExclude: 1}, false},
+		{UnicastPeerRange.End(), HeadendEntry{Flags: HeadendFlagFloodExclude}, false},
 	} {
 		if err := checkBdPeerIndex(c.index, &c.entry); (err == nil) != c.ok {
-			t.Errorf("checkBdPeerIndex(%d, FloodExclude=%d) = %v, want ok=%v", c.index, c.entry.FloodExclude, err, c.ok)
+			t.Errorf("checkBdPeerIndex(%d, HeadendFlagFloodExclude=%d) = %v, want ok=%v", c.index, c.entry.Flags, err, c.ok)
 		}
 	}
 	for _, c := range []struct {

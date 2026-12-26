@@ -87,3 +87,55 @@ func TestRecursiveEmbedding(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestPointerCycle(t *testing.T) {
+	type Link *Link
+	type Chain **Chain
+	type Config struct {
+		Version
+		Next  Link
+		Links []Chain
+	}
+	var c Config
+	data := []byte(`{"schema_version":1,"Next":null,"Links":[null],"typo":1}`)
+	if err := json.Unmarshal(data, &c); err != nil {
+		t.Fatal(err)
+	}
+	if got := UnknownKeys(data, &c); !reflect.DeepEqual(got, []string{"typo"}) {
+		t.Fatalf("UnknownKeys = %v, want only typo", got)
+	}
+	if err := Decode([]byte(`{"schema_version":1,"Links":[]}`), 1, &c); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []string{
+		`{"schema_version":1,"Next":{}}`,
+		`{"schema_version":1,"Links":[1]}`,
+	} {
+		if err := Decode([]byte(input), 1, &c); err == nil || !strings.Contains(err.Error(), "pointer cycle") {
+			t.Fatalf("Decode(%s) = %v, want pointer cycle error", input, err)
+		}
+	}
+}
+
+// At one embedding depth encoding/json prefers a tagged field over an
+// untagged field of the same name. Check the type it actually decodes.
+func TestPointerCycleInShadowedField(t *testing.T) {
+	type Link *Link
+	var c struct {
+		Version
+		Next  Link
+		Value int `json:"Next"`
+	}
+	data := []byte(`{"schema_version":1,"Next":1}`)
+	if err := Decode(data, 1, &c); err != nil || c.Value != 1 {
+		t.Errorf("Decode: %v, value %d, want 1", err, c.Value)
+	}
+	var reverse struct {
+		Version
+		Next  int
+		Value Link `json:"Next"`
+	}
+	if err := checkKeys(data, reflect.TypeOf(&reverse)); err == nil || !strings.Contains(err.Error(), "pointer cycle") {
+		t.Errorf("checkKeys: %v, want pointer cycle error", err)
+	}
+}

@@ -132,6 +132,7 @@ func (t *srPolicyTable) initGracefulRestart(store SRPolicyIDStore, retain bool) 
 		t.retainedMapIDs = make(map[uint32]struct{})
 		t.loadSavedIDsLocked(store)
 		t.inventoryRetainedMapIDsLocked()
+		t.earlierMaxID = t.nextID
 		t.logger.Info("graceful restart: retaining SR Policy IDs until sweep",
 			zap.Int("saved_ids", len(t.retainedIDs)),
 			zap.Int("map_ids", len(t.retainedMapIDs)),
@@ -299,8 +300,7 @@ func (t *srPolicyTable) removeUnreferencedLocked(ids []uint32, refs map[uint32]s
 			continue
 		}
 		if err := t.mapOps.DeleteSRPolicy(id); err != nil {
-			t.logger.Error("delete sr_policy_map entry of the earlier run",
-				zap.Uint32("policy_id", id), zap.Error(err))
+			t.logEarlierFailureLocked(id, "delete sr_policy_map entry of the earlier run", err)
 			if t.retainedMapIDs == nil {
 				t.retainedMapIDs = make(map[uint32]struct{})
 			}
@@ -346,15 +346,21 @@ func (t *srPolicyTable) close() {
 
 // sweepRetained ends SR Policy retention, garbage-collects unreferenced empty
 // states, and deletes every earlier-run sr_policy_map entry no active policy
-// uses. Must only be called AFTER all earlier-run VPN triggers and groups are
-// gone so no surviving headend trigger still points at a deleted policy_id.
-func (t *srPolicyTable) sweepRetained() (removed, failed int, errs []error) {
+// uses, except the ids in keep. Called with a nil keep only once all
+// earlier-run VPN triggers and groups are gone, so that no surviving headend
+// trigger still points at a deleted policy_id. While some remain, keep holds
+// the ids the data plane still refers to: those stay, with their ids (kept),
+// until a later sweep no longer finds the reference.
+func (t *srPolicyTable) sweepRetained(keep map[uint32]struct{}) (removed, failed int, errs []error) {
 	t.mu.Lock()
-	if !t.retaining && len(t.retainedMapIDs) == 0 && len(t.retainedIDs) == 0 {
+	if !t.retaining && len(t.retainedMapIDs) == 0 && len(t.retainedIDs) == 0 && len(t.kept) == 0 {
 		t.mu.Unlock()
 		return 0, 0, nil
 	}
 	t.retaining = false
+	t.keepEarlierLocked(keep)
+	// As at any sweep, a policy received from now on gets a new id: a kept
+	// one stays with the trigger that names it.
 	for _, id := range t.retainedIDs {
 		if id != 0 {
 			t.retainedMapIDs[id] = struct{}{}
@@ -374,9 +380,14 @@ func (t *srPolicyTable) sweepRetained() (removed, failed int, errs []error) {
 			delete(t.retainedMapIDs, id)
 			continue
 		}
+		// The entry of a policy this run took back and has no transport
+		// for goes, as it would at a sweep after the triggers; its id stays
+		// kept.
+		if _, kept := t.kept[id]; kept && !adopted {
+			continue
+		}
 		if err := t.mapOps.DeleteSRPolicy(id); err != nil {
-			t.logger.Error("graceful restart: delete stale sr_policy_map entry",
-				zap.Uint32("policy_id", id), zap.Error(err))
+			t.logEarlierFailureLocked(id, "graceful restart: delete stale sr_policy_map entry", err)
 			failed++
 			errs = append(errs, fmt.Errorf("SR Policy %d: %w", id, err))
 			continue
@@ -384,6 +395,11 @@ func (t *srPolicyTable) sweepRetained() (removed, failed int, errs []error) {
 		delete(t.retainedMapIDs, id)
 		t.freed = true
 		removed++
+	}
+	for id := range t.earlierFailures {
+		if _, pending := t.retainedMapIDs[id]; !pending {
+			delete(t.earlierFailures, id)
+		}
 	}
 
 	// Reap policies that stayed alive only because t.retaining was true,
@@ -403,7 +419,7 @@ func (t *srPolicyTable) sweepRetained() (removed, failed int, errs []error) {
 
 // notifyRoomFreedIfWaiting fires the room-freed hook when an entry was
 // removed outside the tracked pass (by SweepRetained) while a key waits for a
-// write or a removal that failed. Must be called without t.mu held.
+// write that found the map full. Must be called without t.mu held.
 func (t *srPolicyTable) notifyRoomFreedIfWaiting() {
 	t.mu.Lock()
 	freed := t.takeRoomFreedLocked()
@@ -413,7 +429,33 @@ func (t *srPolicyTable) notifyRoomFreedIfWaiting() {
 
 func (t *srPolicyTable) hasPendingSweep() bool {
 	t.mu.Lock()
-	pending := t.retaining || len(t.retainedMapIDs) > 0 || len(t.retainedIDs) > 0
+	pending := t.retaining || len(t.retainedMapIDs) > 0 || len(t.retainedIDs) > 0 || len(t.kept) > 0
 	t.mu.Unlock()
 	return pending
+}
+
+// keepEarlierLocked records as kept the ids of keep the earlier run may have
+// used; a nil keep keeps none. Caller holds t.mu.
+func (t *srPolicyTable) keepEarlierLocked(keep map[uint32]struct{}) {
+	t.kept = nil
+	for id := range keep {
+		if id == 0 || id > t.earlierMaxID {
+			continue
+		}
+		if t.kept == nil {
+			t.kept = make(map[uint32]struct{})
+		}
+		t.kept[id] = struct{}{}
+	}
+}
+
+// logEarlierFailureLocked logs a failed removal of the earlier-run entry id
+// once while it fails the same way. Caller holds t.mu.
+func (t *srPolicyTable) logEarlierFailureLocked(id uint32, msg string, err error) {
+	if t.earlierFailures == nil {
+		t.earlierFailures = make(map[uint32]failureNote)
+	}
+	note := t.earlierFailures[id]
+	note.log(t.logger, msg, err, zap.Uint32("policy_id", id))
+	t.earlierFailures[id] = note
 }

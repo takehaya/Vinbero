@@ -66,6 +66,8 @@ RD と RT は、どちらも `管理者:番号` の形で書きます。config�
 
 route policy では、`ext_community` の defined set の entry と `ext_community` action の値を、`rt:` か `soo:` に続けて上の形で書きます (例: `rt:70000:100`)。GoBGP は set の entry と `remove` の値を正規表現として扱い、値を表示した文字列と比べます。この文字列では、4-octet AS は点で区切った形 (`1.4464:100`) になります。そこで、上の形で 1 つの値を表す entry は、その値にだけ一致します。vinbero がその値の文字列を、前後を固定し、点をエスケープして GoBGP に渡すためです。`rt:70000:100` と `rt:1.4464:100` は同じ route target に一致し、`rt:1.1:200` の点は `101:200` には一致しません。それ以外の entry は正規表現として GoBGP にそのまま渡り、この文字列と比べられます。正規表現の中では、4-octet AS を点で区切り、点をエスケープして書きます (`rt:^1\.4464:.*$`)。数だけの entry (`rt:70000`) は GoBGP の 32 bit の community の形で、2-octet AS と番号に分けて読みます (`1:4464`)。1 つの値の形をしていても正しい値でない entry は正規表現のまま GoBGP に渡り、点は任意の 1 文字に一致します (`rt:1.2.3:100` は `10203:100` に一致します)。点を含まず、どの値も一致しえない entry と `remove` の値は、API がエラーにします。数字とコロン 1 つで正しい値でないもの (範囲外の数 `rt:70000:70000` や余分な 0 の `rt:065000:1`) と、32 bit に収まらない数だけのもの (`rt:4294967296`) がこれに当たります。config か `state.json` にこのような entry があれば、vinberod は書いたとおりに読み込み、起動時に set か policy ごとに 1 つ警告を出します。`add` と `replace` の値は文字列と比べず値そのものを表すので、binding のほかで書く RT と同じく余分な 0 を落として読みます。一覧には entry を書いたとおりに表示します。以前の版の vinberod は、65535 を超える AS を 10 進で書いた `add` と `replace` の値 (`rt:70000:100`) を受け付けず、そのような値を持つ `state.json` からは起動しません。また、その版では set の entry `rt:70000:100` はふたたびどの値にも一致しません。以前の版に戻す前に、これらの値を点で区切った形 (`rt:1.4464:100`) で書き直してください。
 
+`ext_community` の `remove` は、条件に合う transitive な拡張コミュニティだけを取り除きます。経路の origin validation の結果など、non-transitive な拡張コミュニティは残ります。
+
 ### Vinbero での実装
 
 この区別とインストールを、Vinbero は次の役割分担で組んでいます。
@@ -73,7 +75,7 @@ route policy では、`ext_community` の defined set の entry と `ext_communi
 - BGP speaker: default では gobgp を in-process で動かして実現します。gobgp が peer と VPNv4/VPNv6 を交換し、受信した経路を route handler へ渡します。BGP speaker は差し替え可能な interface で、gobgp はその default 実装です。
 - route handler (applier): 受信経路ごとに RD・prefix・service SID・RT・next hop を取り出します。
 - VRF と RT の対応: VRF ごとの RT は config か RPC で事前に登録し、VRF 名を鍵にした map で保持します。RPC で登録した binding は state file にも保存し、再起動では BGP session の起動より前に戻します ([persistence.md](persistence.md#vrf-の-bgp-binding))。binding は family (vpnv4 / vpnv6 / evpn / mup_ipv4 / mup_ipv6) ごとに RT と import/export の方向を持てます。applier は経路の RT を該当 family の import RT と照合し、どれにも一致しない経路を落とします。
-- encap entry の生成: 一致した経路を H.Encaps の headend エントリ (segments = [service SID]) に変換し、{vrf_id, prefix} を鍵にした eBPF の LPM trie (headend map) へ、import RT が一致したすべての VRF の vrf_id で書きます。1 つの経路を複数の VRF が import すれば、それぞれの VRF に入ります。宛先は {VRF, family, prefix} ごとに 1 つの ECMP group を持ち、同じ VRF に入る別の PE (RD) の path だけが同じ group にまとまります。VRF の決定は RT だけで行い、RD は path を区別するためだけに使います。その family を RT 付きで宣言する binding が無い間は default-allow で、vrf_id 0 (global VRF) に書きます。書き込みには owner tag を付け、後で同じ owner の経路だけを正確に withdraw できるようにします。withdraw は RT を運ばないので、applier は path ごとに入れた VRF を記録しておき、記録したすべての VRF から外します。data plane は入口の AC が分類した VRF の entry だけを引くので、tenant の CE の口はその VRF の access circuit にします ([vrf.md](vrf.md#access-circuit-の無い-binding))。
+- encap entry の生成: 一致した経路を H.Encaps の headend エントリ (segments = [service SID]) に変換し、{vrf_id, prefix} を鍵にした eBPF の LPM trie (headend map) へ、import RT が一致したすべての VRF の vrf_id で書きます。1 つの経路を複数の VRF が import すれば、それぞれの VRF に入ります。宛先は {VRF, family, prefix} ごとに 1 つの ECMP group を持ち、同じ VRF に入る別の PE (RD) の path だけが同じ group にまとまります。VRF の決定は RT だけで行い、RD は path を区別するためだけに使います。その family を RT 付きで宣言する binding が無い間は default-allow で、vrf_id 0 (global VRF) に書きます。RT は方向を問わず宣言として数えるので、vpnv4 を export するだけの binding でも vpnv4 の default-allow は終わります。そのとき vpnv4 を import する binding が無ければ、受信した vpnv4 の経路はすべて落とします。書き込みには owner tag を付け、後で同じ owner の経路だけを正確に withdraw できるようにします。withdraw は RT を運ばないので、applier は path ごとに入れた VRF を記録しておき、記録したすべての VRF から外します。data plane は入口の AC が分類した VRF の entry だけを引くので、tenant の CE の口はその VRF の access circuit にします ([vrf.md](vrf.md#access-circuit-の無い-binding))。
 - encap source: outer の送信元 IPv6 は、設定したローカル locator の prefix から取ります。`vinbero locator create` で登録した locator も state file に保存し、再起動では binding の適用と BGP session の起動より前に戻すので、`bgp.global.source_locator` と binding の `default_locator` は最初に届いた経路と最初の auto-advertise から解決できます ([persistence.md](persistence.md#locator))。auto-advertise の service SID (End.DT4 / DT6 / DT2 / DT2M) は state file の `service_sids` に保存し、再起動でも同じ VRF / bridge domain と locator で再利用します ([persistence.md](persistence.md#auto-advertise-の-service-sid))。
 
 BGP の UPDATE は属性全体の暗黙の置換なので、applier は追跡済み NLRI の再広告が使えない内容になったときも withdraw と同じ撤去を行います。service SID が使えなくなった再広告 (空のほか、remote PE に届かないアドレス、つまり `::`、loopback、link-local、multicast、IPv4-mapped。空には decode 時の検証で不正と判定された場合を含む) は、L3VPN の headend エントリ、EVPN RT2 の FDB / bd_peer、RT3 の flood bd_peer、per-EVI A-D の aliasing 寄与、MUP ISD/DSD ではその neighbor から受けた path を撤去してから読み飛ばします (discovery が使う path が変わると、そこから SID を解決していたセッションを解決し直し、最後の path が消えると discovery も消えます)。EVPN の RT1/RT2/RT3 では、再広告が置き換えるのは同じ neighbor から受けた前の経路だけです。next hop が前と違っていても置き換え、ほかの neighbor から受けた経路があればそれに切り替えます (後述の「EVPN の経路を複数の neighbor から受けた場合」)。MUP の経路も同じです (SRv6 MUP の「route type と方向」)。RT がどの import filter にも一致しなくなった再広告の撤去は、filter を持つ経路種別、つまり L3VPN、EVPN RT2/RT3 と per-EVI A-D (bridge-domain binding 不一致)、MUP の session route (T1ST/T2ST) に適用します。MUP の discovery route (ISD/DSD) は cross-VRF 解決のため import-RT filter を意図的に迂回するので、RT 不一致による撤去はありません。
@@ -106,7 +108,7 @@ XDP の data plane は、受信が headend エントリを引いて H.Encaps し
 
 受信経路の取り込み可否は、届いた時点で 1 度だけ判定します。gobgp の watch は同じ経路を送り直さないので、判定の材料が後から変わったときは、applier が gobgp の loc-rib にある受信済みの VPN 経路を受け取り直して評価し直します。結果は新しく届いた場合と同じになるので、取り込みと撤去の両方が起きます。
 
-- binding の変更: vpnv4 / vpnv6 の RT を持つ binding が 1 つも無い family は、受信した経路をすべて取り込みます (default-allow)。binding の作成、更新、削除、RT や family の追加と削除でその family の import 判定が変わると、評価し直します。import RT が増えれば、それまで落としていた経路が入ります。RT や binding が減れば、どの VRF も import しなくなった経路が data plane から消えます。最初の binding で default-allow は終わり、global VRF に入っていた経路は import する VRF へ移ります。RT が import されるかどうかだけでなく、どの VRF が import するかが変わる変更 (別の VRF が既に import している RT を足す場合や、RT を別の VRF へ移す場合) でも評価し直します。経路は import しなくなった VRF から外れ、新しく import する VRF に入ります。同じ内容で bind し直すなど、判定が変わらない変更では評価し直しません。MUP の family (mup_ipv4 / mup_ipv6) の変更も同じように MUP の loc-rib を評価し直します。EVPN の family の変更は EVPN の loc-rib を評価し直し、どの VRF の bridge domain にも入らなくなった RT2、RT3、per-EVI の Ethernet A-D が install したエントリを撤去します。bridge の detach も同じく評価し直します ([vrf.md](vrf.md#bridge-facet))。bridge facet を持つ VRF に EVPN の import RT を足したときも、同じように EVPN の loc-rib を受信経路に適用し直します。この評価し直しは非同期で、RPC は取り消しの完了を待ちません。import RT を外した直後は、外した VRF に経路が残っている間があります (後述の再試行で消えるまで)。
+- binding の変更: vpnv4 / vpnv6 の RT をどちらかの方向で持つ binding が 1 つも無い family は、受信した経路をすべて取り込みます (default-allow)。binding の作成、更新、削除、RT や family の追加と削除でその family の import 判定が変わると、評価し直します。import RT が増えれば、それまで落としていた経路が入ります。RT や binding が減れば、どの VRF も import しなくなった経路が data plane から消えます。最初の binding で default-allow は終わり、global VRF に入っていた経路は import する VRF へ移ります。RT が import されるかどうかだけでなく、どの VRF が import するかが変わる変更 (別の VRF が既に import している RT を足す場合や、RT を別の VRF へ移す場合) でも評価し直します。経路は import しなくなった VRF から外れ、新しく import する VRF に入ります。同じ内容で bind し直すなど、判定が変わらない変更では評価し直しません。MUP の family (mup_ipv4 / mup_ipv6) の変更も同じように MUP の loc-rib を評価し直します。EVPN の family の変更は EVPN の loc-rib を評価し直し、どの VRF の bridge domain にも入らなくなった RT2、RT3、per-EVI の Ethernet A-D が install したエントリを撤去します。bridge の detach も同じく評価し直します ([vrf.md](vrf.md#bridge-facet))。bridge facet を持つ VRF に EVPN の import RT を足したときも、同じように EVPN の loc-rib を受信経路に適用し直します。この評価し直しは非同期で、RPC は取り消しの完了を待ちません。import RT を外した直後は、外した VRF に経路が残っている間があります (後述の再試行で消えるまで)。
 - source locator の登録: headend エントリの送信元は `bgp.global.source_locator` の locator から取るので、この locator が無い間に届いた経路は、取り込んでも書き込めません。ただし `mup_gtp4_source_prefix` で送信元を埋め込む GTP4 の T1ST は書き込みます (L3VPN では prefix ごと、MUP ではセッションごとに 1 回 warning を出します)。`vinbero locator create` でこの locator を登録すると、その RPC の中で書き込みます。対象は追跡している L3VPN の経路と MUP のセッション経路 (T1ST/T2ST) で、EVPN は続けて loc-rib を受け取り直して書き込みます。書き込みに失敗した経路があれば log に残し、locator の登録は成功させたうえで、後述の再試行に任せます。
 - source locator を別の prefix で登録し直したとき: 書き込み済みのエントリも、登録の RPC の中で送信元を新しい prefix に書き換えます。peer が経路を送り直す必要はありません。対象は、L3VPN の ECMP group と trigger、EVPN の RT2 (unicast) と RT3 (BUM) の bd_peer、EVPN aliasing の group と ES peer、MUP の T1ST と T2ST です。EVPN の bd_peer は同じ index のまま書き換えるので、FDB のエントリと BUM の flood の slot は変わりません。MUP T2ST の gate は送信元を持たないので書き換えません。ECMP group を書き換えると liveness の bitmap は初期化されますが、prober は登録し直す時点の down の判定を引き継ぎます。書き換えに失敗したエントリは、後述の再試行で書き直します (その間、bd_peer は元の送信元のまま、aliasing の segment は PE ごとの転送に戻ります)。bd_peer の書き換えは bridge domain ごとにまとめ、BUM の flood の状態はその BD について 1 回だけ作り直します。bd_peer_reverse_map のエントリは相手 PE の送信元を鍵に index と ESI を持つだけで、自分の送信元に依らないので書き換えません。同じ prefix で登録し直した場合は、何も書き換えません。`mup_gtp4_source_prefix` で VRF ごとの送信元を埋め込む GTP4 の T1ST は、locator を使わないので、その送信元のままです。plugin が src_addr を省略して宣言した headend エントリは、宣言したときの送信元のままで、plugin が宣言し直すまで変わりません。
 - source locator の削除: 書き込み済みのエントリは、持っている送信元のまま転送を続けます。削除時に warning を 1 回出します。新しいエントリ (届いた経路の最初の書き込み) は、locator を登録し直すまで書き込みません。送信元を埋め込む GTP4 の T1ST は待たせません。書き込み済みのエントリへの変更は待たせず、そのエントリが持っている送信元で書き込みます。その間に埋め込みが無くなった GTP4 の T1ST は、最後に見た locator のアドレスで書き込み、一度も見ていなければ、持っている送信元で書き込みます。ECMP や aliasing の group から抜けた member はすぐに外れ、MUP の SID の解決し直しや、書き込み済みの PE の背後で新しく学習した MAC もそのまま反映します。送信元が記録されていない aliasing の segment は、PE ごとの転送に戻します。経路が無くなったエントリの撤去も、locator が無くても行います。
@@ -120,16 +122,18 @@ binding の変更による評価し直しは、RPC とは別の goroutine で非
 受け取り直し、locator の登録、受信経路の処理で data plane への書き込みや撤去に失敗した場合は、同じ goroutine が再試行します (unicast の kernel の経路は、別の goroutine が再試行します)。再試行の中身は、失敗に必要なものだけです。
 
 - applier が追跡している状態 (L3VPN の ECMP group、MUP のセッション、EVPN の bd_peer の書き換えと aliasing の segment、sr_policy_map の SR Policy の entry) の書き込みや撤去の失敗は、追跡している状態を書き直す処理だけをもう一度行います。loc-rib は読み直しません。受信経路の処理で起きた失敗も、ここに入ります。graceful restart の掃除で消せなかった前回の VPN の trigger と ECMP group の撤去も、ここでやり直します。
+  - 同じ失敗を繰り返す書き込みや撤去は、entry (L3VPN の prefix、SR Policy、MUP のセッション、消せずに残った MUP の uplink) ごとに、error として 1 回だけ log に出します。最初に失敗したときと、エラーの内容が変わったとき、entry を一度書き込めた後に失敗したときに出します。その間の再試行では debug として出し、失敗が残った再試行ごとに、まだ失敗している書き込みの数を 1 行出します。
+  - この daemon が持つ MUP の uplink のうち消せなかったもの (前回の起動が残したものや、別の VRF に移ったセッションが残したもの) は、この処理と、VRF の binding を変えたときに消し直します。MUP の経路を受け取るたびや、control-plane plugin の batch ごとには消し直しません。
 - IPv6 unicast の prefix は、kernel への書き込みか撤去に失敗すると書き直し待ちになり、unicast の kernel の経路だけを書き直す処理で書き直します。kernel にまだ経路が無い prefix の最初の書き込みも、claim していた plugin が経路を手放した後の書き込みも同じです。書き直す時点で、どこかの peer が経路を広告していればその経路を書き込み、どの peer も広告していなければ撤去します。書き直し待ちは、書き込みか撤去が成功するまで続きます。一時的な失敗で優先度の低い経路を書き込んだ prefix ([IPv6 unicast の経路を複数の peer から受けた場合](#ipv6-unicast-の経路を複数の-peer-から受けた場合)) では、それより優先する経路を書き込めるか、それらが試し直さない理由で失敗するまで続きます。
   - 経路を書き込めない間も、kernel に前の経路があれば消しません。gobgp は変わらない経路を送り直さないので、消すと、広告されている prefix の経路が無いままになりえます。graceful restart で前回の起動が残した経路も、受け直した prefix のものは書き込めるまで残します。
   - 再試行の回数、間隔、止まった後の 5 分は、ほかの family と別に数えます。next hop に届かない経路は peer が広告している限り失敗し続けうるので、一緒に数えると、L3VPN、MUP、EVPN の再試行まで止まったままになるためです。binding の変更や locator の登録では、unicast の経路を書き直しません。
   - 書き直しに失敗しても、prefix ごとには log に出しません。1 回の処理につき 1 行の error に、失敗した数と最後の失敗の内容を出します。
-- EVPN の RT2 と RT3 は、設置、切り替え、撤去のどれに失敗しても、追跡している状態を書き直す処理の中でやり直します。gobgp は次の更新を送らないためです。撤去できていない bd_peer は index を確保したままにし、同じ SID の経路がまた届けば書き直して使います。
+- EVPN の RT2 と RT3 は、設置、切り替え、撤去のどれに失敗しても、追跡している状態を書き直す処理の中でやり直します。gobgp は次の更新を送らないためです。撤去できていない bd_peer は index を確保したままにし、同じ SID の経路がまた届けば書き直して使います。bd_peer を書き終えた PE の RT2 がまた届いても、bd_peer の中身（source、encap mode、ESI、相手 PE の source）が変わるときと、前の書き込みが失敗していたときにだけ書き直します。書き込みは 1 回ごとに、bd_peer を書くすべての処理が共有する lock の下での十数回の map 操作になるためです。書き込みに失敗した bd_peer は、追跡している状態を書き直す処理でも書き直すので、次の RT2 を待ちません。そこで書くのは bd_peer と `bd_peer_l2_ext_map` のエントリです。`bd_peer_reverse_map` のエントリは、その PE のエントリを決め直す処理が書くので、どちらも相手が済むのを待ちません。どちらも送信元は今の source locator から取ります。locator が移ったときの書き換えに失敗した bd_peer を、前の送信元でまた書くことはありません。失敗した書き込みで消えた bd_peer があれば、それを指していた `bd_peer_reverse_map` のエントリも消えているので、そのエントリも書き直します。
 - loc-rib を読めなかった場合は、その受け取り直し全体をもう一度行います。
 
 再試行の間隔は 1 秒から倍々に延ばし、最大 30 秒です。再試行は 1 回の失敗につき 6 回まで (1、2、4、8、16、30 秒後で、合わせて約 1 分) で、受信経路の処理で失敗した書き込みや撤去は、その前に待たずに 1 回やり直します。それでも失敗する場合は、まだ失敗している書き込みの数を error で 1 行だけ log に出して、いったん止めます。flood の list が上限に達した bridge domain、別の owner が持つエントリ、満杯の map のように、待っても直らない失敗で loc-rib を読み続けないためです。新しい要求 (binding の変更、locator の登録) は、再試行の待ち時間を待たずにすぐ実行し、待っていた再試行もそこに含め、回数と間隔を最初から数え直します。受信経路の処理で書き込みに失敗したことによる要求は、数え直しません。再試行が続いている間はその次の再試行に含め、待ち時間と回数はそのまま数えます。再試行が止まった後は 5 分間、失敗による要求をすぐには実行しません。失敗し続ける書き込みが、受信経路の更新のたびに再試行をやり直すことがないようにするためです。追跡している状態の失敗が残っているか、この 5 分の間に新しく失敗したときは、5 分たった時点で、追跡している状態を書き直す処理を再試行します。withdraw された経路のように、次の更新が届かないものも、ここで撤去し直します。binding の変更や locator の登録があれば、5 分を待たずに再試行します (unicast の kernel の経路を除きます)。
 
-L3VPN の ECMP group や trigger を消したときに、書き込みに失敗したまま待っている L3VPN (EVPN RT5 を含む) の prefix があれば、追跡している状態を書き直す処理をすぐに行います。`ecmp_group_map` が満杯で書き込めなかった prefix を、空きができた時点で書き込むためです。source locator の登録を待っている prefix や、エントリを組み立てられない prefix は、空きができても書き込めないので、待っている prefix に数えません。group を消すのは、prefix の最後の経路の withdraw と、graceful restart の掃除です。消すのに失敗したときも、失敗するまでに entry を消していることがあるので同じです。ただし、書き込んだ後の同じ entry について行うのは、最初に失敗したときの 1 回だけです。別の owner が持っている entry で消せなかったときは、何も消していないので行いません。ただし、追跡している状態を書き直す処理の中で失敗したときは、その処理の再試行に任せます。同じように、追跡の上限 ([ecmp.md](ecmp.md#l3vpn-の-path-集約)) や EVPN RT5 の GW-IP 解決テーブルの上限で捨てた経路があるときに withdraw 等で枠が空くと、その family (L3VPN なら `vpnv4` / `vpnv6`、EVPN RT5 なら `evpn`) の loc-rib をすぐに受け取り直します。捨てた経路は記録していないので、受け取り直さないと、広告され続けていても取り込まれないためです。GW-IP 解決テーブルは、gateway IP を持つ RT5 (4096 本まで) と、どれかの VRF が取り込む、使える L3 SID を持つ RT2 の path (8192 本まで) を持ちます。どの RT5 もその IP を指していない RT2 も、空きがある間は持っておきます。後から来た RT5 がすぐに gateway を見つけられるようにするためです。テーブルが満杯のときは、RT5 が IP を指している RT2 が、どの RT5 も IP を指していない RT2 の場所を取ります。場所を取られた RT2 と、満杯のテーブルに届いた、どの RT5 も IP を指していない RT2 は、受け取り直さずに捨てます。大きな fabric の host の RT2 で、host の withdraw のたびに loc-rib を受け取り直さないためです。こうして捨てた RT2 の IP を RT5 が待ち始めると、EVPN の loc-rib を受け取り直します (捨てた IP が 8192 を超えた後は、どの gateway IP でも受け取り直します)。RT5 が IP を指している RT2 を断るのは、テーブルの path がすべてその種類のときだけで、枠が空くと受け取り直します。枠が空くのは、withdraw の後と、別の path の IP を指していた RT5 がその IP を指さなくなった後です。RT5 と、そうした RT2 を断ったことは、枠が空くまでの間に 1 回だけ log に出します。再試行が続いている間は、その次の再試行を待ち時間を待たずに行い、回数はそのまま数えます。再試行が止まった後の 5 分の間でも、追跡している状態を書き直す処理を 1 回だけ行い、それが失敗すると 5 分をそこから数え直します。loc-rib の受け取り直しは、binding の変更による要求と同じく、回数を最初から数えて行います。それでも loc-rib を読めずに再試行が止まったときは、5 分たった時点でその family をもう一度受け取り直します。
+L3VPN の ECMP group や trigger を消したときに、map が満杯で書き込めずに待っている L3VPN (EVPN RT5 を含む) の prefix があれば、追跡している状態を書き直す処理をすぐに行います。`ecmp_group_map` が満杯で書き込めなかった prefix を、空きができた時点で書き込むためです。source locator の登録を待っている prefix、エントリを組み立てられない prefix、ほかの理由で書き込みに失敗した prefix は、空きができても書き込めないので、待っている prefix に数えません。ほかの理由には、同じ VRF と prefix の `hv4 create` のように、別の owner が entry を持っていて trigger を拒まれた場合があります。これらも前述の再試行では書き直します。trigger の entry を最初から別の owner が持っていた prefix は、最後の経路が withdraw されると group を消し、別の owner の entry はそのまま残します。group を消すのは、prefix の最後の経路の withdraw と、graceful restart の掃除です。消すのに失敗したときも、失敗するまでに entry を消していることがあるので同じです。ただし、書き込んだ後の同じ entry について行うのは、最初に失敗したときの 1 回だけです。別の owner が持っている entry で消せなかったときは、何も消していないので行いません。ただし、追跡している状態を書き直す処理の中で失敗したときは、その処理の再試行に任せます。同じように、追跡の上限 ([ecmp.md](ecmp.md#l3vpn-の-path-集約)) や EVPN RT5 の GW-IP 解決テーブルの上限で捨てた経路があるときに withdraw 等で枠が空くと、その family (L3VPN なら `vpnv4` / `vpnv6`、EVPN RT5 なら `evpn`) の loc-rib をすぐに受け取り直します。捨てた経路は記録していないので、受け取り直さないと、広告され続けていても取り込まれないためです。GW-IP 解決テーブルは、gateway IP を持つ RT5 (4096 本まで) と、どれかの VRF が取り込む、使える L3 SID を持つ RT2 の path (8192 本まで) を持ちます。どの RT5 もその IP を指していない RT2 も、空きがある間は持っておきます。後から来た RT5 がすぐに gateway を見つけられるようにするためです。テーブルが満杯のときは、RT5 が IP を指している RT2 が、どの RT5 も IP を指していない RT2 の場所を取ります。場所を取られた RT2 と、満杯のテーブルに届いた、どの RT5 も IP を指していない RT2 は、受け取り直さずに捨てます。大きな fabric の host の RT2 で、host の withdraw のたびに loc-rib を受け取り直さないためです。こうして捨てた RT2 の IP を RT5 が待ち始めると、EVPN の loc-rib を受け取り直します (捨てた IP が 8192 を超えた後は、どの gateway IP でも受け取り直します)。RT5 が IP を指している RT2 を断るのは、テーブルの path がすべてその種類のときだけで、枠が空くと受け取り直します。枠が空くのは、withdraw の後と、別の path の IP を指していた RT5 がその IP を指さなくなった後です。RT5 と、そうした RT2 を断ったことは、枠が空くまでの間に 1 回だけ log に出します。再試行が続いている間は、その次の再試行を待ち時間を待たずに行い、回数はそのまま数えます。再試行が止まった後の 5 分の間でも、追跡している状態を書き直す処理を 1 回だけ行い、それが失敗すると 5 分をそこから数え直します。loc-rib の受け取り直しは、binding の変更による要求と同じく、回数を最初から数えて行います。それでも loc-rib を読めずに再試行が止まったときは、5 分たった時点でその family をもう一度受け取り直します。
 
 ### IPv6 unicast の経路を複数の peer から受けた場合
 
@@ -189,11 +193,38 @@ VPN 経路と IPv6 unicast 経路は、BGP に渡す前に値を検査します�
 
 広報は VRF ごとに行います。auto-advertise は binding の VRF の kernel table を見て、その VRF の RD、export RT、その VRF の End.DT4/DT6 の SID で経路を出します。2 つの VRF が同じ prefix を持っていても、RD が違えば別の経路として広報され、受信側では RT で別々の VRF に入ります。同じ RD を 2 つの VRF に付けると、同じ prefix の経路は BGP で 1 つになるので、VRF ごとに別の RD を使います。
 
-binding の `redistribute` は、`connected` で protocol kernel の経路を、`static` で protocol static の経路を広報します。kernel が VRF の port と VRF device の address に合わせて table に入れる経路のうち、`connected` が広報するのは subnet の経路 (`10.1.1.0/24`、`2001:db8:1::/64` など) と、address 自身の local の経路 (`10.1.1.1/32`、`2001:db8:1::1/128` など) です。VRF device や loopback 用の dummy device に付けた IPv4 の /32 は local の経路しか持たないので、この経路で広報されます。type が broadcast、anycast、multicast の経路は広報しません。IPv4 の subnet の broadcast address の経路、forwarding が有効な host で kernel が入れる IPv6 の subnet-router anycast address の経路、`ff00::/8` の経路がこれにあたります。IPv6 の link-local (`fe80::/10`) と multicast (`224.0.0.0/4`、`ff00::/8`) の範囲に収まる prefix も、type と protocol によらず広報しません。kernel が port ごとに入れる `fe80::/64` と link-local address の local の経路がこれにあたります。IPv4-mapped address の範囲 (`::ffff:0:0/96`) の IPv6 の prefix も広報しません。これらはどれも、それだけで経路の要る宛先ではありません。broadcast address と anycast address は subnet の経路の中にあり、受信側の Vinbero は IPv6 の link-local と multicast の宛先のパケットを headend の表を引く前に自分の kernel へ渡すので ([forwarding_model.md](forwarding_model.md))、これらの経路を広報しても `max_prefixes` の枠と受信側の表の entry を使うだけです。IPv4 の link-local の範囲 (`169.254.0.0/16`) の prefix は、ほかの unicast の prefix と同じように広報します。`169.254.169.254/32` への static の経路や、tunnel に付けた `169.254.10.1/30` の address の subnet の経路がこれにあたります。headend はこの範囲の宛先もほかの unicast と同じように encap し ([forwarding_model.md](forwarding_model.md))、kernel がこの範囲の経路を自分から入れることもありません。この subnet の broadcast address の経路は、type によって除きます。static の blackhole の経路は広報します。static の default 経路 (`0.0.0.0/0`、`::/0`) も広報するので、PE はこれで VPN のほかの PE に default を送れます。Vinbero が VRF の table に足す `unreachable default` は protocol が boot なので広報しません ([vrf.md](vrf.md#kernel-device-facet))。underlay の広報は `::/0` を出しません。plugin の SID で出す VRF の広報と、main table の IPv6 prefix を出す underlay の広報 (`bgp.global.underlay_redistribute`) も、同じ経路を除きます。同じ prefix に広報する経路と除く経路があるときは、広報する経路が残っている間だけ prefix を広報します。
+REPLACE-CSID locator では、exporter は service SID の prefix を登録してから経路を広告し、経路を取り消してから prefix を消します。VPNv4、VPNv6、EVPN RT5、対称 IRB の RT2 に載せる 2 つの SID、RT2 と RT3 の End.DT2U と End.DT2M が対象です。prefix 長は LBL + LNL + FL です。[RFC 9800 §6.1](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.1) の圧縮条件に従い、128 からこの和を引いた値を argument 長として広告します。NEXT-CSID と classic の service SID は従来どおり /128 で登録し、argument 長は 0 です。
+
+運用者が経路を広告しても service SID は登録されません。広告の前に function までの prefix を明示して対応する End.DT の entry を登録してください。広告時と再広告時には function までの prefix と、container index が取り得る 4 通りまたは 8 通りの宛先を確認します。別の service に届く宛先があれば、argument 長を 0 にします。再起動時には exporter も pin 済みの prefix を引き継ぐ前に同じ確認を行い、argument が 0 の宛先が別の entry に一致するときは、別の SID を割り当てます。[更新と旧版への切り戻し](persistence.md#auto-advertise-の-service-sid) も参照してください。
+
+binding の `redistribute` は、指定した kernel の protocol の経路だけを広報します。
+
+| キーワード | kernel の protocol |
+|---|---|
+| `connected` | kernel: VRF の port と VRF device の address に合わせて kernel が table に入れる経路 |
+| `static` | static: operator か controller が `ip route add ... proto static` で入れた経路 |
+
+これらの経路のうち、どれを広報するかは次の表のとおりです。同じ除き方を、main table の IPv6 prefix を出す underlay の広報 (`bgp.global.underlay_redistribute`) と、plugin の SID で出す VRF の広報にもします。
+
+| 経路 | 広報するか | 理由 |
+|---|---|---|
+| address の subnet の経路 (`10.1.1.0/24`、`2001:db8:1::/64` など) と、address 自身の local の経路 (`10.1.1.1/32`、`2001:db8:1::1/128` など)。protocol は kernel | する | 上の `connected` の場合です |
+| VRF device や loopback 用の dummy device に付けた IPv4 の /32 | する | local の経路しか持たないので、その経路で広報します |
+| type が broadcast、anycast、multicast の経路: IPv4 の subnet の broadcast address、forwarding が有効な host で kernel が入れる IPv6 の subnet-router anycast address、`ff00::/8` | しない | subnet の経路の中にあるか、multicast です |
+| IPv6 の link-local の範囲 (`fe80::/10`) に収まる prefix。type と protocol によらず、kernel が port ごとに入れる `fe80::/64` と link-local address の local の経路も含みます | しない | 受信側の Vinbero はこれらの宛先のパケットを headend の表を引く前に自分の kernel へ渡します ([forwarding_model.md](forwarding_model.md)) |
+| multicast の範囲 (`224.0.0.0/4`、`ff00::/8`) に収まる prefix | しない | 同じです |
+| IPv4-mapped address の範囲 (`::ffff:0:0/96`) に収まる IPv6 の prefix | しない | kernel は IPv6 の長さを持つ IPv4 address として返すので、有効な prefix になりません |
+| IPv4 の link-local unicast (`169.254.0.0/16`)。たとえば `169.254.169.254/32` への static 経路や直結の `169.254.10.0/30` | する | 通常の unicast と同じ扱いです。受信側では [local prefix](vrf.md#connected-prefix-と自分のアドレス) が、それを含む BGP の取り込み経路に優先します。prefix 長が同じ場合も同様です。 |
+| static の blackhole の経路 | する | ほかで届く prefix やここで落とす prefix を operator が広報するためです |
+| static の default 経路 (`0.0.0.0/0`、`::/0`) | する | PE が VPN のほかの PE に default を送れます。underlay の広報は `::/0` を出しません |
+| Vinbero が VRF の table に足す `unreachable default` | しない | protocol が boot です ([vrf.md](vrf.md#kernel-device-facet)) |
+| protocol を指定せずに `ip route add` で追加した経路 | しない | 既定の protocol は `boot` です。手動で追加する経路を `static` で再配布するには `proto static` を指定します。 |
+
+同じ prefix に複数の経路があるときは、対象の経路が 1 つでも残っている間はその prefix を広報します。
 
 binding の RT は family と方向ごとに持ちます。`vinbero vrf-bgp update` は、RT のフラグが指定した family と方向だけを置き換え、残りは保存済みの値のままにします。`--import-rts` は vpnv4 と vpnv6 の import を、`--export-rts` は同じ 2 つの family の export を、`--rt FAMILY:RT[:DIRECTION]` はその family のその方向 (省略時は両方向) を置き換えます。`--import-rts ""` のように空の値を渡すと、その方向の RT を消します。`vrf-bgp bind` は binding 全体を置き換えるので、一部だけを変えるときは `update` を使います。`--rt` と `--import-rts` / `--export-rts` は併用できません。API でも、`families` と食い違う `import_rts` / `export_rts` を持つ要求は、一覧のほうが黙って捨てられないように拒否します。`VrfBgpList` で読んだ binding は両方を持ちますが、`families` だけを書き換えてそのまま `UpdateBinding` に送れます。ただし family をすべて消すときは、`import_rts` / `export_rts` も空にします。`families` が空の要求では、残した一覧が vpnv4 と vpnv6 の RT として展開されるためです。読んだままの一覧は、サーバーが持つ一覧と同じ間だけ受け付けます。`families` を変えた要求を送り直すときは、binding を読み直すか、`import_rts` / `export_rts` を空にします。`update` は保存済みの binding を読んでから全体を送るので、その間にほかの操作が変えた内容は上書きされます。同時に変更しうるときは `vrf-bgp rt add` / `rt remove` を使います。
 
-広報している VRF の RD、VRF ID、`default_locator` (plugin の `endpoint_behavior` を持たない VRF の場合)、export RT、`redistribute` (空でない別の組への変更)、`max_prefixes`、`endpoint_behavior`、`evpn_rt5`、VRF の device を変える bind や update は、新しい binding で VRF を有効にし直すので、経路をいったん取り消して広報し直します。`default_locator` を `--force` で消し、同じ名前で別の prefix や layout で登録し直した後の同じ bind も同じです。VRF の End.DT4/DT6/DT46 の SID はもうその locator の SID ではないので、それを消し、いまの locator から SID を割り当て直します。その bind までは、VRF の経路は SID を切り出した locator の SID Structure と behavior のままです。同じ prefix と layout で登録し直した locator は install 済みの SID を取り戻すので、同じ bind はその SID を使い続けます。`redistribute` の無い L3 VRF を bridge domain の symmetric IRB が使っているとき (MAC+IP の RT2 のため)、その SID も、次にそれらの bridge domain の IRB を同期するときに同じように割り当て直します。`redistribute` を外す bind や update は、VRF の経路を取り消します。bridge domain の symmetric IRB がその VRF を L3 VRF として使っていて、binding が VRF ID、`default_locator` (省略も可) と L3 の export RT を保ち、VRF の device も同じで、SID がまだその locator のものである間は、End.DT4/DT6 の SID (`evpn_rt5.use_dt46` なら End.DT46 も) を残し、MAC+IP の RT2 はその SID を指したままです。それ以外では SID を消し、bind の後の IRB の同期で別の SID を割り当てます。`redistribute` を戻すと、同じ SID で経路を広報し直します。その前に確かめられる理由で有効にできない変更は、何も取り消す前に拒否し、VRF は今の binding のまま同じ SID で広報を続けます。その理由は、RD が無いこと、`default_locator` が無いか、その locator が登録されていないこと (plugin の `endpoint_behavior` を持たない VRF の場合)、`evpn_rt5` と plugin の `endpoint_behavior` を併せて指定したこと、`redistribute` に知らない語があること、VRF の device を解決できないか、その routing table が予約されているか別の VRF が広報していること、下の plugin の codepoint の規則が禁じる RD であることです。試して初めて分かる失敗 (SID を割り当てられないか書き込めない、table を読めない) は、今も取り消しの後に起き、そのときは直前の binding を保存済みの SID で有効にし直します。
+広報している VRF の RD、VRF ID、`default_locator` (plugin の `endpoint_behavior` を持たない VRF の場合)、export RT、`redistribute` (空でない別の組への変更)、`max_prefixes`、`endpoint_behavior`、`evpn_rt5`、VRF の device を変える bind や update は、新しい binding で VRF を有効にし直すので、経路をいったん取り消して広報し直します。`default_locator` を `--force` で消し、同じ名前で別の prefix や layout で登録し直した後の同じ bind も同じです。VRF の End.DT4/DT6/DT46 の SID はもうその locator の SID ではないので、それを消し、いまの locator から SID を割り当て直します。その bind までは、VRF の経路は SID を切り出した locator の SID Structure と behavior のままです。同じ prefix と layout で登録し直した locator は install 済みの SID を取り戻すので、同じ bind はその SID を使い続けます。`redistribute` の無い L3 VRF を bridge domain の symmetric IRB が使っているとき (MAC+IP の RT2 のため)、その SID も、次にそれらの bridge domain の IRB を同期するときに同じように割り当て直します。`redistribute` を外す bind や update は、VRF の経路を取り消します。bridge domain の symmetric IRB がその VRF を L3 VRF として使っていて、binding が VRF ID、`default_locator` (省略も可) と L3 の export RT を保ち、VRF の device も同じで、SID がまだその locator のものである間は、End.DT4/DT6 の SID (`evpn_rt5.use_dt46` なら End.DT46 も) を残し、MAC+IP の RT2 はその SID を指したままです。それ以外では SID を消しと保存済みの記録、bind の後の IRB の同期で別の SID を割り当てます。`redistribute` を戻すと、同じ SID で経路を広報し直します。その前に確かめられる理由で有効にできない変更は、何も取り消す前に拒否し、VRF は今の binding のまま同じ SID で広報を続けます。その理由は、RD が無いこと、`default_locator` が無いか、その locator が登録されていないこと (plugin の `endpoint_behavior` を持たない VRF の場合)、`evpn_rt5` と plugin の `endpoint_behavior` を併せて指定したこと、`redistribute` に知らない語があること、VRF の device を解決できないか、その routing table が予約されているか別の VRF が広報していること、下の plugin の codepoint の規則が禁じる RD であることです。試して初めて分かる失敗 (SID を割り当てられないか書き込めない、table を読めない) は、今も取り消しの後に起き、そのときは直前の binding を保存済みの SID で有効にし直します。
 
 binding の `max_prefixes` は、その VRF から広報する経路の数の上限です。どの prefix が上限の内に入るかは、経路が届いた順で決まります。上限で出せなかった prefix は覚えていて、広報済みの経路が取り消されて枠が空くと、prefix の小さい順に広報します。main table の IPv6 prefix を IPv6 unicast で出す underlay の広報も、`bgp.global.underlay_max_prefixes` の上限を同じように扱います。
 
@@ -213,9 +244,49 @@ binding の `endpoint_behavior` は、auto-advertise が経路に付ける servi
 
 受信側では、この codepoint を持つ経路は claim している plugin に配られ、built-in の applier は install しません ([cplane-plugin.md](cplane-plugin.md#behavior-の-claim))。
 
-auto-advertise は kernel の経路の event を購読してから、binding の table の既存の経路を別の request で読んで広報します。購読が終わったとき (受信 buffer の溢れなど) は、encap の next hop の keeper と同じ待ち方と log で購読し直し ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))、table を読み直します。広報済みで table から消えた prefix を先に取り消し、その間に増えた経路をそれから広報します (`max_prefixes` の枠を先に空けるためです)。table の読み込みが失敗したとき (kernel が dump を中断したときを含みます) は、購読し直しと同じ待ち方で読み直し、warning (`netlink listing incomplete; retrying`) を error が変わったときだけ出します。実行中に bind した VRF の table も、event を受けるのと同じ goroutine で同じように読み、失敗すれば同じ待ち方で読み直します。読み込みが終わる前に、その VRF の広報に関わる内容を変えて bind し直すと、前の読み込みの結果は捨て、新しい binding の `redistribute` で読み直します。前の binding だけが redistribute していた protocol の経路は広報しません。RTM_DELROUTE を受けたときは、その後ろに溜まっている経路の event を先に処理してから、消えた経路の address family で table を読み、広報する経路 (redistribute する protocol の経路のうち、上の type と prefix の条件で除かないもの) が消えた経路の prefix に 1 本も残っていないときだけ、その prefix を取り消します。広報している prefix の経路を RTM_NEWROUTE (NLM_F_REPLACE) で広報しない経路 (redistribute しない protocol の経路や、除く type の経路) に置き換えたときも、置き換えられた経路が消えたものとして同じように table を読みます。kernel は置き換えられた経路の RTM_DELROUTE を送らないためです。経路の残った prefix はあるものとして、前に取り消した prefix は消えたものとして広報にもう一度渡すので、どちらもほかの kernel の経路の event と同じように見直されます (plugin に SID をもう一度問い合わせます)。読み込みで見つからないほかの prefix は、それぞれの event に任せます。kernel は同じ prefix のほかの経路 (metric の大きい経路や、IPv6 multipath の残りの next hop) で転送を続け、その経路については event を送らないためです。kernel は IPv4 の RTM_DELROUTE を経路を table から外す前に送ることがあるので、prefix を残したときは、消えた経路の link を通る prefix を広報している table を 1 秒から 2 秒後にもう一度読みます。どの読み込みでも、取り消す対象の広報済みの prefix が見つからなければ table をもう一度読み、そこでも見つからないときだけ取り消します。読んでいる間に変わった table の dump は、経路を読み飛ばすことがあるためです。2 回目の読み込みは両方の address family を読みます。1 つの family の dump では、最初の経路が kernel の最初の buffer に入らないと、dump は error なしに空で終わりますが、両方の family の dump は失敗し (Linux 7.0 での動作です)、失敗した読み込みでは何も取り消さないためです。このとき広報するのは 2 回目の読み込みにある prefix だけです。RTM_DELROUTE の後の読み込みが失敗したときは prefix の広報を続け、同じ待ち方で table を読み直して、経路の無くなった prefix を取り消します。kernel は次の IPv4 の経路を、RTM_DELROUTE を送らずに消します。削除された device や down にした device の経路 (pod の netns と一緒に消えた veth の /32 など)、最後の IPv4 address を失った device を通る経路、削除された nexthop object や carrier を失った device の nexthop object を使う経路です。kernel の version によっては、削除された address を preferred source にしていた経路も同じように消えます。static の経路は、device を up に戻しても戻りません。そのため link、address、nexthop の event も購読します。link の削除、down、carrier の喪失の通知を受けたときは、その link を通る prefix を広報している table を読み直します。IPv4 address や nexthop object の削除を受けたときと、これらの購読を始め直すたびには、広報している prefix のあるすべての table を読み直します。どちらの場合も、広報済みで table から消えた prefix を取り消します。1 秒から 2 秒後に同じ table をもう一度読みます。kernel はこれらの event を経路を消す前に送り、event の直前に足された経路の通知が event より後に経路の購読に届いて、もう一度広報されることがあるためです。これらの読み直しは取り消しだけで、残っている経路は広報し直しません (次の段落のとおり、port の carrier が無い間に控えた経路は除きます)。さらに、すべての table を 1 分ごとに読み直します。この読み直しでは、event が間に合わなかった削除の経路の prefix を取り消し、table にあるのに広報していない prefix (2 回の読み込みがどちらも経路を読み飛ばして取り消したものなど) を広報し直します。これらの読み込み (RTM_DELROUTE の後、link、address、nexthop の event の後、その 1 秒から 2 秒後、1 分ごと) は table 全体を読むので、かかる時間は table の大きさとともに増えます。そのため、この読み込みを 1 回終えたら、それにかかった時間の 4 倍 (最大 10 秒) が経つまで次の読み込みを待ち、その間に求められた取り消しの確認と読み直しは次の読み込みでまとめて扱います (ほかの経路の event はそのつど扱います)。経路の event を受ける goroutine は待つ間も event を受け続け、1 回の読み込みが 2.5 秒未満である限り、待ってから行う読み込みに使う時間はその goroutine の時間の 5 分の 1 以下になります。取り消しはこの待ちの分だけ遅れることがあり、link、address、nexthop の event の 1 秒から 2 秒後の読み込みは、最初の読み込みの後の待ちが明けてから行い、待ちで最初の読み込みがその時刻より後になったときは最初の読み込みが兼ねます。待ちは読んだ table によらず直前の読み込みで決まるので、無視できる長さになるのはこれらの読み込みが読む table が小さいときだけです。小さな table の取り消しも、大きな table を読んだ直前の読み込みに応じて待ちます。購読し直す前、読み込みの失敗後の読み直しの前、実行中に bind した VRF の table を読む前には、待っている読み込みをすぐに行い、取り消しを table ごとに event の順に保ちます。この読み込みで table を読めなかったときは、続く読み込みがその table から消えた prefix を順不同で取り消します。この読み込みは上の 5 分の 1 の外で行い、次の読み込みの待ちを短くしません。table を読む request は strict checking (`NETLINK_GET_STRICT_CHK`) を付けた socket から送り、kernel にはその table の経路だけを返させます。strict checking を受け付けない kernel はすべての table の経路を返し、vinberod がほかの table の経路を捨てます。読み込みでは、ほかの family の経路と cloned の経路を header で読み飛ばし、残りの経路を encapsulation を除いて decode するので、netlink library が全体を decode できない経路 (HMAC TLV を持つ SRv6 encapsulation の経路など) があっても、その table の読み込みは失敗しません。読む table の経路で、message からはみ出す attribute や、運ぶもの (device、metric、table の数値、via、multipath の next hop) に足りない長さの attribute を持つものは、読み込みを失敗させます。kernel はこうした経路を送りません。経路の購読は library が decode できない event を捨てて error を報告するので、その error を受けたときは購読し直した後と同じようにすべての table を読み、table にある prefix をすべて広報にもう一度渡して経路の event と同じように見直させ、1 秒から 2 秒後にもう一度読んで、消えた prefix を取り消します。どちらの読み込みも上の待ちが明けてから行い、待ちで最初の読み込みが 2 回目の時刻より後になったときは、その 1 回が両方を兼ねます。
+### auto-advertise が kernel の table に追従するしくみ
 
-port の carrier が落ちても、kernel はその port を通る経路を table に残し、経路の event を送りません。carrier が戻ったときも送りません。このため auto-advertise は、link の通知と、vinberod の起動時と link の購読を始めるたびに行うすべての link の読み出しから、port ごとの状態を追います。port は up で carrier がある (`IFF_RUNNING` か `IFF_LOWER_UP`) 間は IPv4 を、up で running (`IFF_RUNNING`) の間は IPv6 を転送します。dormant の port が転送するのは IPv4 だけです。next hop がすべて、その family を転送しない port を通る unicast の経路は、それらの port がどれもその状態になって 1 秒 (2 回目の読み直しまでの待ち) が経つと、table に無い経路として扱います。その 1 秒の間は、広報している prefix を残し、広報していない prefix は広報しません。carrier の喪失の通知を受けると、table をすぐと 1 秒から 2 秒後に読み直し、2 回目の読み直しで、そうした経路しか残っていない prefix を取り消します。このため、1 秒以内に carrier が戻れば BGP の update は出ません。2 回目の読み直しより長く carrier が落ちると、その port だけを通る prefix ごとに取り消しが 1 回出て、carrier が戻ったときに広報が 1 回出ます。通知かすべての link の読み出しで port が転送に戻ったか無くなったことがわかると、そうした経路のあった table を読み直して prefix を広報し直します。その間に足された経路も広報します。vinberod の起動前から carrier の無い port を通る経路は広報しません。multipath の経路は、転送する port を通る next hop が 1 つでもあれば prefix を残します。同じ prefix にほかの port を通る経路があるときも残します。local の経路、scope が host の経路、next hop の device を持たない経路 (blackhole の経路など)、bridge を通る経路は、carrier によらず広報します。bridge は、どの port も転送していない間は carrier がありませんが、それを通る IRB は bridge domain のリモートの host に届くためです。main table の IPv6 prefix を出す underlay の広報と、plugin の SID で出す VRF の広報も同じです。
+auto-advertise は経路の event を購読してから、監視対象の kernel の経路表を読みます。
+経路の追加は event が届き次第、`max_prefixes` と後述の carrier の条件に従って処理します。
+一覧の読み込み中に届いた event は、読み終えてから処理します。
+
+| 変化 | Vinbero が確認する範囲 |
+|---|---|
+| 経路が削除されたか、広報対象外の経路に置き換わった | 待ち行列の event を処理してから、その table で該当するアドレス family の経路を一覧で読みます。撤回を検討するのは該当する prefix だけです。同じ prefix に広報対象の経路がほかに残っていれば広報を続けます。 |
+| device が down になった、削除された、または carrier を失った | その link を通る prefix を広報している table を読み直します。kernel が経路の event を送らずに経路を消すことがあるためです。 |
+| IPv4 アドレスか nexthop object が削除された、または link、アドレス、nexthop のいずれかの購読を再開した | 監視中の table のうち、prefix を広報しているものをすべて読み直します。 |
+| event を取りこぼした | 毎分、タイマーが監視対象の全 table について経路の消失と広報漏れの確認を要求します。 |
+
+上の確認を伴う link、アドレス、nexthop の event では、1〜2 秒後にも再確認を要求します。
+IPv4 の削除通知は経路が消える前に届くことがあるため、削除対象の prefix がまだ見えるときも再確認を予約します。
+
+event とタイマーが要求した確認は、まとめて行うことがあります。
+通常は全 table を通じて、前回の確認にかかった時間の 4 倍 (最大 10 秒) 待ってから次の確認を始めます。
+再購読、一覧の読み込みの再試行、新しい binding の同期に進む前には、待たずに保留中の確認を済ませます。
+待ち時間は、前回の確認が経路表を読み終えてから数えます。そのため大きな table では、撤回が上の数字より遅れることがあります。
+
+見つからない prefix があれば、IPv4 と IPv6 の両方を読み直します。
+2 回とも見つからなかった prefix だけを撤回します。
+読み込みに失敗した table からは何も撤回せず、[間隔を空けて再試行](vrf.md#encap-の-next-hop-の-neighbour)します。
+netlink の strict filtering が使えないと、1 つの table の確認でも全 table を読むことがあります。
+
+経路の購読が切れたら再購読し、監視対象の全 table を読み直します。
+経路の event を decode できないときは、全件の再通知と、時間を置いた撤回の確認を要求します。
+実行中に `redistribute` を指定した binding を追加すると、その table の読み込みがバックグラウンドで始まります。
+広報条件が変わらない再 bind では、進行中の読み込み結果をそのまま使います。
+
+**carrier が落ちたとき**は、転送できる next hop がなくても kernel に経路が残ることがあります。
+Vinbero は link の event を追い、起動時と再購読時には全 link を読みます。
+up の port は、IPv4 では `IFF_RUNNING` か `IFF_LOWER_UP`、IPv6 では `IFF_RUNNING` があれば転送できます。
+どの next hop もその経路のアドレス family を転送できないときは、その経路の新規広報を控えます。
+すでに広報している prefix は少なくとも 1 秒間維持します。
+その後の確認で広報対象の経路が残っていなければ、prefix を撤回します。
+転送が再開すると、該当する table を読み直し、その間に追加された経路も含めて広報します。
+device が down になって kernel が削除した static 経路は、追加し直す必要があります。
+
+local 経路、scope が host の経路、next hop の device がない経路、bridge を通る経路は carrier の確認から除きます。
+bridge ではローカルの port がどれも転送できなくても、IRB でリモートの host に届くためです。
+underlay の IPv6 経路や plugin の SID で広報する経路にも同じ条件を適用します。
 
 ### VPNv4 の経路と Extended Next Hop Encoding
 
@@ -260,7 +331,7 @@ SR Policy は path の定義で、{color, endpoint} で識別します (RFC 9256
 
 candidate は BGP で運ぶときは NLRI {distinguisher, color, endpoint} と Tunnel Encapsulation 属性で表します (RFC 9830, SAFI 73)。distinguisher は同じ {color, endpoint} に対する複数の出し手を区別します。
 
-BGP で受けた candidate は複数の Segment List を持てます。Vinbero が使う Segment List は、すべての segment が Type B (SRv6 SID) で、その SID が global scope の IPv6 unicast アドレスであるもの (IPv4 の SID、`::`、loopback、link-local、multicast、IPv4-mapped は不可) だけです。ほかの segment を 1 つでも含む list は、list ごと invalid にします (RFC 9256 §5.1)。残りの segment だけに縮めて使うことはしません。`<P1, adjacency, PE>` を `<P1, PE>` として入れると、traffic が送り手の求めた経路を外れるからです。Type A の segment は SR-MPLS の label で、SRv6 の headend は運べません。Type C〜H も SR-MPLS の segment で、node か adjacency を名指し、その SR-MPLS SID を持つこともあります。Type I〜K は IPv6 の node か adjacency を名指し、その SRv6 SID を持つこともあります (RFC 9831)。SID がなければ、解決には Vinbero の持たない topology database が要ります。weight が 0 の list と、segment を持たない list も invalid です。candidate は残りの list で続き、有効な list が 1 つも残らない candidate は選ばれず、preference が次の candidate が選ばれます。GoBGP は Type C〜K の segment を decode しないので、Type I〜K の segment が持つ SRv6 SID も使いません。GoBGP はそうした segment を含む Tunnel Encapsulation 属性を捨て (RFC 7606 の attribute discard)、session は保ちます。このため、その candidate は list を 1 つも持たずに届き、ほかの list が有効でも選ばれません。RFC 9830 §5 はここで treat-as-withdraw を求めています。candidate は選ばれないので転送は同じになりますが、一覧には残ります。Preference sub-TLV も属性とともに失われるので、preference は既定値で示されます。`SrPolicyList` は、各 candidate の元になる経路について、使わない list を理由とともに `invalid_segment_lists` に示します (`vinbero sr-policy list` では `INVALID_LISTS` 列)。vinberod は、この headend に宛てた受信経路の使わない list を、経路が初めて持ってきたときと変わったときに log に出します。graceful restart なしで peer が落ちた後など、withdraw の後に経路が改めて広告されたときにも出します。SID の検証を求める segment の V-flag には従いません。Type B だけの list はこれまでどおり使います。
+BGP で受けた candidate は複数の Segment List を持てます。Vinbero が使う Segment List は、すべての segment が Type B (SRv6 SID) で、その SID が global scope の IPv6 unicast アドレスであるもの (IPv4 の SID、`::`、loopback、link-local、multicast、IPv4-mapped は不可) だけです。ほかの segment を 1 つでも含む list は、list ごと invalid にします (RFC 9256 §5.1)。残りの segment だけに縮めて使うことはしません。`<P1, adjacency, PE>` を `<P1, PE>` として入れると、traffic が送り手の求めた経路を外れるからです。Type A の segment は SR-MPLS の label で、SRv6 の headend は運べません。Type C〜H も SR-MPLS の segment で、node か adjacency を名指し、その SR-MPLS SID を持つこともあります。Type I〜K は IPv6 の node か adjacency を名指し、その SRv6 SID を持つこともあります (RFC 9831)。SID がなければ、解決には Vinbero の持たない topology database が要ります。weight が 0 の list と、segment を持たない list も invalid です。candidate は残りの list で続き、有効な list が 1 つも残らない candidate は選ばれず、preference が次の candidate が選ばれます。GoBGP は各 segment の長さを検査します。Type C〜K の segment や、type の番号が未割り当ての segment があれば、list 全体を一まとまりのバイト列として保持します。Vinbero はその list を使いません。Type I〜K の segment が SRv6 SID を持つ場合も同じです。ほかの list と preference はそのまま使え、BGP session も続きます。`SrPolicyList` は、各 candidate の元になる経路について、使わない list を理由とともに `invalid_segment_lists` に示します (`vinbero sr-policy list` では `INVALID_LISTS` 列)。vinberod は、この headend に宛てた受信経路の使わない list を、経路が初めて持ってきたときと変わったときに log に出します。graceful restart なしで peer が落ちた後など、withdraw の後に経路が改めて広告されたときにも出します。SID の検証を求める segment の V-flag には従いません。Type B だけの list はこれまでどおり使います。
 
 ### active の選び方
 
@@ -316,11 +387,19 @@ flowchart LR
 
 policy_id は、それを指す経路の数で参照を数えます。経路も candidate も無くなった {color, endpoint} は table から外し、空いた番号は free list (slice) に戻して次の {color, endpoint} で再利用します。
 
-sr_policy_map が書き込みを拒んだとき (満杯のときなど) も、SR Policy は table に残り、経路は map にあるものを使い続けます。前の transport か、entry が無ければ service SID への直行です。撤去に失敗したときも、同じように古い transport が残ります。applier は、前述の追跡している状態の再試行の中で entry を書き直し、または撤去し直します。policy の再広告は要りません。書き込みを待つ SR Policy がある間に、ほかの SR Policy の entry の撤去や、graceful restart の掃除による前回の entry の撤去で空きができたときは、ECMP group のときと同じく、再試行が止まった後の 5 分の間でもすぐにその再試行を行います。書き込みを拒まれた local の SR Policy でも `SrPolicyCreate` は成功します。`SrPolicyList` (`vinbero sr-policy list`) は、transport が sr_policy_map に入っている candidate だけを active と表示します。最初の書き込みを拒まれた policy には active な candidate がなく、新しく選んだ candidate の書き込みを拒まれている間は、map に transport が残っている candidate が active のままです。graceful restart では、前回の起動がその policy の policy_id に残した transport を、前回のほかの entry と同じく掃除まで残します。この起動が書いたものではないので、その間 active と表示する candidate はありません。掃除がそれを消した後は、書き込みが通るまで、経路は probe と同じく service SID へ直行します。
+sr_policy_map が書き込みを拒んだとき (満杯のときなど) も、SR Policy は table に残り、経路は map にあるものを使い続けます。前の transport か、entry が無ければ service SID への直行です。撤去に失敗したときも、同じように古い transport が残ります。applier は、前述の追跡している状態の再試行の中で entry を書き直し、または撤去し直します。policy の再広告は要りません。sr_policy_map が満杯で書き込みを待つ SR Policy がある間に、ほかの SR Policy の entry の撤去や、graceful restart の掃除による前回の entry の撤去で空きができたときは、ECMP group のときと同じく、再試行が止まった後の 5 分の間でもすぐにその再試行を行います。書き込みを拒まれた local の SR Policy でも `SrPolicyCreate` は成功します。`SrPolicyList` (`vinbero sr-policy list`) は、transport が sr_policy_map に入っている candidate だけを active と表示します。最初の書き込みを拒まれた policy には active な candidate がなく、新しく選んだ candidate の書き込みを拒まれている間は、map に transport が残っている candidate が active のままです。graceful restart では、前回の起動がその policy の policy_id に残した transport を、前回のほかの entry と同じく掃除まで残します。この起動が書いたものではないので、その間 active と表示する candidate はありません。掃除がそれを消した後は、書き込みが通るまで、経路は probe と同じく service SID へ直行します。
 
 ### 転送時の合成
 
 転送のときに初めて、transport と service SID を合成します。policy_id があれば transport テーブルを引き、その transport segment の並びの末尾に、経路自身の service SID をつなげます。これが実際にパケットへ載せる segment list です (RFC 9252 §8)。
+
+更新後も `vinbero sr-policy list` には元の SID が並びます。
+パケット上では [C-SID の詰め方](usid.md) が変わり、転送列の 1 entry に入る SID が増える場合があります。
+service SID は引き続き単独の entry に入ります。
+policy を変更すると、転送列と最後の container の空き位置をまとめて `sr_policy_map` に 1 回書き込みます。
+経路の書き直しはありません。
+予約済みの 3 byte は古い版では読み飛ばし、書くときは 0 を入れます。
+死活監視への影響は [ECMP](ecmp.md) を参照してください。
 
 ```mermaid
 flowchart LR
@@ -348,12 +427,21 @@ auto-advertise を有効にする bridge domain には、それぞれ別の RD �
 
 ### route type と service SID
 
-EVPN は経路の種類 (route type) で役割が分かれます。Vinbero が扱うのは次の 4 つです。
+EVPN は経路の種類 (route type) で役割が分かれます。Vinbero が扱うのは次の 5 つです。
 
 - RT1 (Ethernet A-D): multi-homed segment についての集合的な主張を配ります。per-ES 形式 (Ethernet Tag = MAX-ET) は mass withdraw の signal と Single-Active bit を、per-EVI 形式は aliasing の着地先になる End.DT2U SID を運びます。詳細は [ecmp.md](./ecmp.md) の EVPN RT1 の節を参照してください。広報は `vinbero bgp advertise-evpn-ad` で、per-ES と per-EVI を対で出します。
 - RT2 (MAC/IP advertisement): 1 つの顧客 MAC の所在を配ります。End.DT2U service SID に紐付け、その MAC 宛ての unicast フレームを SID へ encap します。
 - RT3 (Inclusive Multicast): BUM (broadcast / unknown-unicast / multicast) の flood 宛先を配ります。End.DT2M SID に紐付け、PMSI 属性で Ingress Replication を示します。
 - RT4 (Ethernet Segment): multi-homing で、1 つの顧客が複数 PE に接続していることを配ります。service SID は載せず、ES-Import RT で同じ segment に接続する PE 同士を結びます。
+- RT5 (IP Prefix) は VRF の prefix を L3 経路として広報します。
+  再配布対象の prefix を RT5 で自動広報するには、binding の `evpn_rt5.enabled` を有効にし、EVPN の export RT を 1 つ以上設定します。
+  自動広報ではアドレスの family に応じて End.DT4 または End.DT6 の SID を載せます。
+  `evpn_rt5.use_dt46` が有効で End.DT46 の SID が install 済みなら、その SID を使います。
+  router MAC は `evpn_rt5.router_mac` を設定したときだけ載せます。
+  `vinbero bgp advertise-evpn-prefix` で手動広報するときは、`--sid` の代わりに `--gw-ip` でゼロ以外の gateway IP を指定できます。
+  この場合も router MAC は省略できます。
+  gateway を解決するには、RT5 を取り込む VRF ごとに、その IP と有効な L3 service SID を持つ RT2 を取り込む必要があります。
+  [受信した L3 経路のインストール](#受信した-l3-経路のインストール-rt5--rt2-の-host-route) を参照してください。
 
 ```mermaid
 flowchart LR
@@ -369,7 +457,7 @@ flowchart LR
 受信した RT2/RT3 は、L3VPN と同じ流れで bd へ落とします。
 
 1. RD で区別する。同じ MAC でも RD が違えば別経路として共存します。
-2. RT で取り込み先の VRF を決め、その VRF の bridge facet から bd を得る。経路の RT が binding の import RT に一致し、かつ binding の VRF に bridge facet が付いているときだけ取り込みます (facet の無い binding は fail-closed で match しません)。
+2. RT で取り込み先の VRF を決め、その VRF の bridge facet から bd を得る。経路の RT が binding の import RT に一致し、かつ binding の VRF に bridge facet が付いているときだけ取り込みます (facet の無い binding は fail-closed で match しません)。RT を import する bridge facet 付きの VRF が複数あるときは、経路は VRF 名が最小の VRF の bridge domain にだけ入ります (一致するすべての VRF に入れる L3VPN と違います)。
 3. service SID へ向ける install にする。RT2 なら相手の End.DT2U SID を segment に持つ bd_peer を作り、`fdb_map[bd, MAC]` をその peer へ向けます。以後その MAC 宛ての L2 フレームは XDP headend が SID へ H.Encaps.L2 します。RT3 なら相手の End.DT2M SID への flood 用 bd_peer を作り、BUM をそこへ複製します。
 
 RT2 の台帳の鍵は NLRI の鍵と同じ `{RD, Ethernet Tag, MAC, IP}` です。MAC だけの RT2 と、同じ MAC に host の IP を付けた RT2 は別の経路として数え、片方が withdraw されても、もう片方があれば `fdb_map[bd, MAC]` を残します。`fdb_map[bd, MAC]` は、その MAC の行き先を変える広告が最後に届いた経路のものです。別の経路が withdraw されても、エントリは書き換えません。その経路が withdraw されたときは、残りの経路のうち、広告が最後に届いたもので書き直します。
@@ -403,7 +491,7 @@ flowchart LR
 
 RT5 (IP Prefix) と、IP アドレスと L3 service SID を持つ RT2 (Dual-TLV、symmetric IRB) の host route は L3 の経路です。L3VPN の経路と同じく VRF の headend エントリとして install し、bridge facet を必要としません。bridge facet を持ち、kernel device も AC も持たない VRF には host route を入れません。これは経路が届いたときと、EVPN の loc-rib を評価し直すときに判断します。そのような VRF でも、取り込む RT5 は入れます。まだその VRF で packet を引くことはありませんが、最初の device や AC より先に bind した VRF は、その間に届いた RT5 を、device や AC が付いた時点で評価し直さずに route します。
 
-- EVPN の RT を持つ binding が 1 つも無い間は、受信した RT5 と host route をすべて global VRF に install します。vpnv4 / vpnv6 の RT を持つ binding が無い間の L3VPN の経路と同じです。EVPN の RT を持つ最初の binding でこの既定は終わります。bridge facet だけを持つ VRF の binding、つまり L2 だけの EVPN instance の binding でも終わります。EVPN を bridge するだけの PE が、border leaf の default route も含めて、すべての tenant の RT5 と host route を global VRF に install しないようにするためです。後で述べるように vpnv4 / vpnv6 の import RT で host route を取り込む symmetric IRB の L3 VRF は、それだけでは既定を終わらせません。既定が終わると、global VRF にあった経路はそれを取り込む VRF へ移り、ほかは撤去します。EVPN の RT を持つ最後の binding を unbind すると、経路は global VRF に戻ります。どちらのときも EVPN の loc-rib を評価し直し、vinberod は warning を出します。既定が終わった後に EVPN import RT を持つ VRF がどれも bridge facet だけを持つとき (L2 だけの EVI の binding で終わったときなど) は、RT5 はそれらの VRF に入りますが、device か AC が付くまでそこで packet を引くことはありません。warning はそのことを言い、それらの VRF の名前を挙げます。既定が効いている間は、global VRF に install する最初の経路についても、既定が始まるたびに 1 度 warning を出します。
+- EVPN の RT を持つ binding が 1 つも無い間は、受信した RT5 と host route をすべて global VRF に install します。vpnv4 / vpnv6 の RT を持つ binding が無い間の L3VPN の経路と同じです。EVPN の RT を持つ最初の binding でこの既定は終わります。bridge facet だけを持つ VRF の binding、つまり L2 だけの EVPN instance の binding でも終わります。EVPN の RT も方向を問わず数えるので、EVPN の RT を export するだけの binding でもこの既定は終わります。EVPN を bridge するだけの PE が、border leaf の default route も含めて、すべての tenant の RT5 と host route を global VRF に install しないようにするためです。後で述べるように vpnv4 / vpnv6 の import RT で host route を取り込む symmetric IRB の L3 VRF は、それだけでは既定を終わらせません。既定が終わると、global VRF にあった経路はそれを取り込む VRF へ移り、ほかは撤去します。EVPN の RT を持つ最後の binding を unbind すると、経路は global VRF に戻ります。どちらのときも EVPN の loc-rib を評価し直し、vinberod は warning を出します。既定が終わった後に EVPN import RT を持つ VRF がどれも bridge facet だけを持つとき (L2 だけの EVI の binding で終わったときなど) は、RT5 はそれらの VRF に入りますが、device か AC が付くまでそこで packet を引くことはありません。warning はそのことを言い、それらの VRF の名前を挙げます。既定が効いている間は、global VRF に install する最初の経路についても、既定が始まるたびに 1 度 warning を出します。
 - RT5 は、その RT のどれかを EVPN import RT に持つ binding の VRF すべてに入れます。
 - host route も同じ VRF に入れます。加えて、EVPN import RT を持たない binding の VRF が symmetric IRB の bridge domain の L3 VRF なら、IPv4 の host route をその vpnv4 import RT で、IPv6 の host route をその vpnv6 import RT で取り込みます。これは auto-advertise がそのような bridge domain の配下の host の RT2 に付ける RT と同じ規則です。その RT2 には bridge domain の EVPN export RT と、L3 VRF の EVPN export RT、L3 VRF が持たなければその vpnv4 と vpnv6 の export RT が付きます。L3 VRF を同じ形で bind した Vinbero の PE 同士は、EVPN RT でも vpnv4 / vpnv6 の RT だけでも、L3 VRF を bind した family の IP の host route を互いに install します (vpnv6 の RT だけで bind した L3 VRF は、その RT で IPv4 の host route を取り込みません)。EVPN import RT も、そこへ route する symmetric IRB facet も持たない VRF は、vpnv4 / vpnv6 の RT で EVPN の経路を取り込みません。RT2 に別の RT を付ける PE (L3 VNI の RT を付ける FRR など) から取り込むには、その RT を L3 VRF の EVPN import RT にします。
 - symmetric IRB facet の attach と detach は、その L3 VRF が vpnv4 / vpnv6 の import RT で host route を取り込むとき、EVPN の loc-rib を評価し直します。その VRF の vpnv4 / vpnv6 の import RT を変えたときも同じです。
@@ -414,7 +502,7 @@ RT5 (IP Prefix) と、IP アドレスと L3 service SID を持つ RT2 (Dual-TLV�
 route reflector を 2 台置くと、同じ NLRI の経路が neighbor の数だけ届きます。applier は RT1 (per-ES と per-EVI)、RT2、RT3 の経路を neighbor ごと (ADD-PATH では path ごと) に覚えます。RT2 と RT3 は、NLRI ごとに 1 本を選んで data plane に反映します。RT1 は選ばずに、すべての経路を数えます。per-ES の経路がどれか 1 本でも PE を指している間、その PE を segment に接続しているものとして扱い、per-EVI の経路が指す PE のうち接続しているものを aliasing の member にします。ただし、segment の per-ES の経路のどれかが Single-Active と言っていれば、どの PE のものであっても aliasing しません ([ecmp.md](./ecmp.md) を参照)。RT4 も neighbor ごとに数えます。
 
 - 選ぶ順は、neighbor のアドレスの小さい順、同じ neighbor なら ADD-PATH の path id の小さい順です。届いた順には依りません。LOCAL_PREF、AS_PATH、MED は見ません。
-- 選んだ経路が withdraw されると、残りの経路へ切り替えます。切り替えでは、新しい bd_peer を用意し、RT2 なら FDB エントリを書き換えてから、古い bd_peer を外します。bd_peer の index が満杯のときなど、選んだ経路の bd_peer を用意できない間は、次の順の経路を使います。どの経路も用意できなければ、古い bd_peer を外して index を空けてからもう一度試します。ただし、RT2 の経路が古い bd_peer と同じ SID を指していて、その bd_peer の書き直しに失敗したときは、古い状態を残し、追跡している状態を書き直す処理でやり直します。古い bd_peer を外すと、作り直しに source locator が要り、locator が無い間は MAC を失うためです。FDB エントリ、flood 用 bd_peer、aliasing の member を撤去するのは、最後の経路が withdraw されたときだけです。gobgp は残った経路を送り直さないので、applier が覚えておきます。bd_peer を外すときは、data plane がその bd_peer の背後で学習した remote の MAC も、index を別の bd_peer に渡す前に消します。残すと、同じ index に入る別の bd_peer へ既知 unicast が届くためです。
+- 選んだ経路が withdraw されると、残りの経路へ切り替えます。切り替えでは、新しい bd_peer を用意し、RT2 なら FDB エントリを書き換えてから、古い bd_peer を外します。bd_peer の index が満杯のときなど、選んだ経路の bd_peer を用意できない間は、次の順の経路を使います。どの経路も用意できなければ、古い bd_peer を外して index を空けてからもう一度試します。ただし、RT2 の経路が古い bd_peer と同じ SID を指していて、その bd_peer の書き直しに失敗したときは、古い状態を残し、追跡している状態を書き直す処理でやり直します。古い bd_peer を外すと、作り直しに source locator が要り、locator が無い間は MAC を失うためです。FDB エントリ、flood 用 bd_peer、aliasing の member を撤去するのは、最後の経路が withdraw されたときだけです。gobgp は残った経路を送り直さないので、applier が覚えておきます。bd_peer を外すときは、data plane がその bd_peer の背後で学習した remote の MAC も、applier が index を別の bd_peer に渡す前に消します。残すと、同じ index に入る別の bd_peer へ既知 unicast が届くためです。そのような MAC があるのは、`bd_peer_reverse_map` のエントリを持つ unicast（RT2）の bd_peer だけです。flood（RT3）の bd_peer や ES peer を外すときは FDB を読みません。1 つの経路のイベントで外す unicast の bd_peer は、イベントの終わりに FDB を 1 回読むだけで済ませます。追跡している状態を書き直す処理で外すものも、その処理の終わりに 1 回読むだけです。ただし、その間にイベントや処理が空いた index を取るときは、先に読みます。学習した MAC を消し終えるまで、共有の allocator は外した unicast の bd_peer の index を確保しておきます。削除に失敗したときは、再試行に成功するまで applier にも plugin にもその index を渡しません。空きが確保中の index しかないときは満杯と扱い、index を解放した時点で EVPN の経路を再生します。plugin は保留中の宣言を自分で再試行します。
 - 使えない内容 (RT がどの binding にも一致しない、SID が使えないなど) の経路は覚えません。その neighbor から受けた前の経路も捨てます。import 面が広がったときは、loc-rib の snapshot からすべての経路を受け直します。
 - 同じ MAC の RT2 が複数の NLRI にあるときの順番は、広告が届いた順で決まり、書き込めた順や、失敗してやり直した順では変わりません。import の変更で bridge domain が変わっても、順番は引き継ぎます。最後の広告が別の bridge domain 向けだった経路は、別の path で残った bridge domain では、ほかのどの経路よりも後ろに並びます。その経路が FDB エントリを持っている間も、その bridge domain 向けに広告された経路が書き込まれれば、エントリはそれらのうち順番が最後の経路へ移ります。MAC Mobility の sequence number (RFC 7432 §15.1) が大きい経路は、届いた順によらず、小さい経路より後ろに並びます。届いた順で決まるのは sequence number が同じ経路の間だけで、extended community の無い経路は 0 とします。選び直しただけのときや、同じ内容の経路が別の neighbor から届いただけのときは、別の NLRI の経路が書いた `fdb_map[bd, MAC]` を書き換えません。選ばれていない neighbor の経路は、RT が変わって別の bridge domain を指しても、順番も bridge domain も変えません。ただし MAC Mobility の sequence number と sticky は数えます。RT2 の sequence number は、どの neighbor から届いた経路も含めたうちの最大値です (後述の MAC Mobility を参照)。host が別の PE へ移った後に、移動元の PE の経路が neighbor の間で切り替わっても、MAC は移動先を指したままです。
 - per-ES A-D の mass withdraw は、その PE と segment を指す per-ES の経路が、RD と neighbor を問わず 1 本も無くなったときに働きます。PE が戻るまで、その PE と segment を指す RT2 の経路は、選ばれていなかったものも含めて使いません。詳細は [ecmp.md](./ecmp.md) の mass withdraw の節を参照してください。
@@ -533,14 +621,29 @@ MUP は経路の種類で役割が分かれ、方向ごとにペアになりま�
 
 - T1ST (session transformed type 1): per-UE の downlink セッションです。UE prefix・TEID・QFI・gNB endpoint を運び、MUP-PE が消費します。
 - T2ST (session transformed type 2): uplink の aggregate セッションです。endpoint と可変長の TEID prefix を運び、MUP-GW が消費します。
-- ISD (interwork segment discovery): interwork segment の到達性です。MUP-GW が広報し、T1ST の SID 解決に使います。
+- ISD (interwork segment discovery): interwork segment の到達性です。MUP-GW が広報し、T1ST の SID 解決に使います。GoBGP v3.6 や v3.7 のようにアドレス全体を送る peer もあります。GoBGP は prefix の後ろの余分な octet を無視し、送信時には prefix に必要な octet だけを送ります。どちらの形式で withdraw を受けても同じ経路を取り消します。指定された prefix 長に必要な octet が足りない場合はエラーです。GoBGP v3.6 と v3.7 は、短い形式を受け取れません。prefix がアドレス全体より短い ISD を受けると、その session の MUP を無効にします。このような ISD は policy で止めて、送らないでください。T1ST でもアドレス全体を送ります。UE の prefix がアドレス全体より短いと、draft の形式と見分けられず、TEID を誤って読みます。この版の peer には host prefix で送らせてください。
 - DSD (direct segment discovery): direct segment の到達性で、MUP Extended Community の segment id を持ちます。MUP-PE が広報し、T2ST の SID 解決に使います。
 
 ペアは downlink が T1ST + ISD、uplink が T2ST + DSD です。T1ST は TEID を exact 値で運びますが、T2ST は TEID を可変長 prefix で運び (EndpointAddressLength が endpoint と TEID の有効ビットを覆う)、1 経路で TEID 範囲を集約できます。これが uplink の data plane の選択を決めます。
 
-TEID が 0 の T1ST は、MUP draft が malformed として treat-as-withdraw を求めるので、セッションとして扱いません。applier は何も install せず、同じ path (peer と path ID) が前に広報した {RD, prefix} の経路を TEID によらず取り除きます。NLRI の鍵に TEID は入らず、新しい広報が前の広報を置き換えるためです。import RT がどの VRF にも一致しなくなった T1ST の再広報も、withdraw も同じ扱いです。GoBGP は、import policy が拒んだ再広報を、新しい TEID を持つ withdraw にして渡すためです。SDK の MUP controller も TEID が 0 の T1ST を使いません。
+TEID が 0 の T1ST は不正な経路です。
+Vinbero は同じ path から同じ RD と UE prefix で届いていた T1ST の撤回として扱います。
+T1ST の経路のキーには TEID が含まれないため、前の TEID が違っていても撤回されます。
+import policy が拒否した更新を GoBGP が新しい TEID 付きの撤回に変えた場合も同じです。
+SDK の MUP controller も TEID が 0 の T1ST を使いません。
 
-applier は、unicast や EVPN の経路と同じく、MUP の経路の path を送り元 (peer と path ID) ごとにすべて保持します。GoBGP は neighbor ごとの path を渡し、1 つが withdraw されてもほかの path を送り直さないためです。セッション (T1ST、T2ST) と discovery route (ISD、DSD) には、次の順で最初の path の経路を使います。LLGR_STALE の付かない path を付いた path より先にし (RFC 9494)、その次は peer アドレス、path ID の順です。届いた順序にはよりません。withdraw や、applier が使わない広報 (TEID が 0、使えない gNB endpoint、discovery route の使えない SID、どの VRF の import RT にも一致しない。セッションの経路の使えない SID は、ないものとして扱うだけです) は、その path が前に送った経路だけを取り除きます。ほかの path が残っていれば、その時点で最初の path の経路としてセッションや discovery route を続けます。このため route reflector が 2 台なら、片方からの withdraw では downlink も uplink も消えません。セッションや discovery route は、最後の path と一緒に撤去します。VRF binding の変更でどの VRF も import しなくなった path も、同じように取り除きます。1 つの経路が保持する path は、この順の先頭から 32 までです。残せなかった path は、空きができても送り直されません。次の広報か MUP の loc-rib replay で戻ります。
+Vinbero は MUP の経路ごとに、peer と path ID の組み合わせを区別して最大 32 本の path を保持します。
+long-lived graceful restart で保持していることを示す community `LLGR_STALE` (RFC 9494) が付いていない path を優先します。
+同じ条件なら、到着順によらず peer アドレス、path ID の順で選びます。
+先頭の path でセッション (T1ST、T2ST) または discovery 経路 (ISD、DSD) が決まります。
+
+撤回や受け入れられない更新が届くと、その送り元の直前の path だけを取り除きます。
+たとえば T1ST の TEID が 0 の場合、gNB endpoint や discovery 経路の SID が使えない場合、セッションが後述の RT フィルタで拒否された場合です。
+セッション経路自身の Prefix-SID が使えない場合 (`::` など) は、その SID を無視します。SID は ISD (T1ST) か DSD (T2ST) からだけ解決し、一致する経路がない間は何も登録しません。
+ほかに path が残っていれば、その中で最も優先順位の高いものを使います。
+このため route reflector が 2 台あれば、片方から撤回が届いても転送を続けられます。
+最後の path が消えると経路を撤去します。
+先頭の 32 本に入らなかった path は、再広報かローカルの MUP 経路表 (Loc-RIB) の再処理で戻ることがあります。
 
 ```mermaid
 flowchart LR
@@ -552,16 +655,23 @@ flowchart LR
 
 ### セッション経路の取り込み
 
-T1ST/T2ST のセッション経路は、L3VPN と同じく RT で取り込み可否を決められます。どれかの VRF binding が MUP family (mup_ipv4 / mup_ipv6) を宣言すると、その family のセッション経路は、どれかの binding の import RT に一致するときだけ取り込み、一致しなければ落とします。ISD/DSD の discovery 経路はこのフィルタを通しません。gateway や PE 自身の RT で届き、VRF をまたいだ解決の材料になるためです。withdraw もフィルタを通さず、先に受理した経路を必ず撤去できるようにします。
+Vinbero は T1ST と T2ST の経路について、`mup_ipv4` と `mup_ipv6` の family ごとに import RT を照合します。
+複数の binding に一致した場合は、名前が辞書順で最初の VRF にセッションを取り込みます。
 
-その family を宣言した binding が 1 つもなければ、すべてのセッション経路を受け入れます。bgp.global.mup_default_allow を立てると、宣言があってもこの default-allow を維持できます。
+binding にその family の import RT か export RT を設定することを、family の**宣言**と呼びます。
+どの import RT にも一致しないセッションの path を拒否するのは、その family の宣言があり、かつ `bgp.global.mup_default_allow` が無効のときだけです。
+この条件で export RT だけを設定し、どの binding にも import RT がなければ、その family のセッションはすべて拒否されます。
+宣言がない場合や `bgp.global.mup_default_allow` が有効な場合は、一致しないセッションを global VRF (VRF ID 0) に取り込みます。
+
+ISD と DSD の discovery 経路は VRF をまたいだ SID 解決に使うため、このフィルタの対象外です。
+先に受け入れた path を撤去できるように、撤回も対象外です。
 
 ### SID 解決 (segment discovery)
 
 L3VPN/EVPN は service SID を経路自身の Prefix-SID で運びますが、MUP は加えて、セッション経路が segment discovery 経路から SID を解決できます (RFC 9433 §3)。controller はセッション状態だけを配り、SID は各 gateway/PE が相手の discovery 経路から引きます。
 
-- T1ST → ISD: gNB endpoint を含む ISD prefix の longest-match で interwork SID を解決します。gNB endpoint が未指定のアドレスか解釈できない T1ST は downlink を install せず、withdraw と同じく、同じ path から置き換えるセッションを撤去します。
-- T2ST → DSD: 同じ segment id を持つ DSD から direct SID を解決します。segment id は MUP Extended Community の Direct Segment Identifier で、3 つの形式 (draft-ietf-bess-mup-safi-01 §3.2 の 2-octet AS、IPv4 address、4-octet AS) のどれでも読みます。sub-type が値の形式を決めるので、sub-type と 6 octet の値の両方が一致するときに同じ segment id とします (§3.3.12)。Vinbero が広報する DSD と T2ST は 2-octet AS の形式だけを使います。Go の control-plane SDK の MUP projection (`sdk/go/cplane/mup`) は 3 つの形式をすべて読み、sub-type と 6 octet (`DirectSegment.SubType`、`High`、`Low`) で照合します。applier と違うのは 3 つの場合です。値が 0:0 の 2-octet AS の identifier を segment として扱います。applier はこれを identifier が無いことと区別できません。また、Direct Segment Identifier を 2 つ持つ経路や、Interwork Segment などほかの sub-type の MUP Extended Community を持つ経路は退けます。applier はそうした経路でも最初の Direct Segment Identifier を使い、残りは無視します。
+- T1ST → ISD: gNB endpoint を含む ISD prefix の longest-match で interwork SID を解決します。prefix 長が同じ ISD の間では、LLGR_STALE の付かないものを付いたものより先にし (RFC 9494 §4.4)、次に SID の小さいものを選びます。prefix の長い stale の ISD は、prefix の短い stale でない ISD より優先します。両者は別の経路だからです。gNB endpoint が未指定のアドレスか解釈できない T1ST は downlink を install せず、withdraw と同じく、同じ path から置き換えるセッションを撤去します。
+- T2ST → DSD: 同じ segment id を持つ DSD から direct SID を解決します。同じ segment id の DSD が複数あれば、LLGR_STALE の付かないものを付いたものより先にし、次に SID の小さいものを選びます。segment id は MUP Extended Community の Direct Segment Identifier で、3 つの形式 (draft-ietf-bess-mup-safi-01 §3.2 の 2-octet AS、IPv4 address、4-octet AS) のどれでも読みます。sub-type が値の形式を決めるので、sub-type と 6 octet の値の両方が一致するときに同じ segment id とします (§3.3.12)。Vinbero が広報する DSD と T2ST は 2-octet AS の形式だけを使います。Go の control-plane SDK の MUP projection (`sdk/go/cplane/mup`) は 3 つの形式をすべて読み、sub-type と 6 octet (`DirectSegment.SubType`、`High`、`Low`) で照合します。applier と違うのは 3 つの場合です。値が 0:0 の 2-octet AS の identifier を segment として扱います。applier はこれを identifier が無いことと区別できません。また、Direct Segment Identifier を 2 つ持つ経路や、Interwork Segment などほかの sub-type の MUP Extended Community を持つ経路は退けます。applier はそうした経路でも最初の Direct Segment Identifier を使い、残りは無視します。
 - セッション経路が自分の Prefix-SID を載せる構成も可能で、その場合は discovery で解決できないときの fallback になります。
 
 解決は同じ VPN の中に限定します。所属の判定は L3VPN と同じく RT で行い、セッション経路と discovery 経路の RT リストが少なくとも 1 つ重なるときだけ解決の候補にします。RD は広報者ごとに経路を一意にする鍵であって VPN の境界ではないので、cross-vendor 構成で同じ VPN の経路が別々の RD で届いても解決できます。別 VPN の経路がより具体的な prefix や同じ segment id を広報して他セッションの SID を奪うことは、RT が重ならない限り起きません。
@@ -572,7 +682,7 @@ BGP は到着順を保証しないので、discovery 経路が後から届いた
 
 ISD/DSD を広報するとき、Prefix-SID には SID とともに endpoint behavior を載せます。ISD なら End.M.GTP4.E / End.M.GTP6.E です。DSD なら、SID を longest-match で覆う SID function の End.DT4 / End.DT6 / End.DT46 です。そのような SID function が無いときは、address の family に合わせて End.DT4 / End.DT6 を載せ、SID を示した warning を log に出します。REPLACE-C-SID の locator の SID では、VPN 経路と同じく、その behavior の REPLACE-C-SID 版 (RFC 9800) を載せます。T1ST が自身の SID を載せるときは、UE prefix ではなく gNB endpoint の family に合わせて End.M.GTP4.E / End.M.GTP6.E を載せます。behavior を見て downlink の合成可否を決める受信実装があるためです。SID が登録済みの locator に属するときは、その locator の構成から SID Structure sub-sub-TLV (RFC 9252) を導いて合わせて載せます。SID の locator block で next hop tracking する受信実装が、構造の分からない SID を unreachable と扱うためです。複数の locator prefix が同じ SID を含むときは SID を払い出した locator から、払い出しの記録が無ければ longest-match の locator から導き、locator に属さない SID では省略します。
 
-ISD では、function と argument の長さを locator ではなく、SID を実行する End.M.GTP4.E / End.M.GTP6.E から導きます。argument はその SID function の args_offset の位置から始まり、locator の function 長と一致するとは限らないためです。SID を longest-match で覆う SID function を引き、locator block と locator node の長さは locator から、function 長は args_offset×8 から locator の長さを引いた値、argument 長は End.M.GTP4.E なら 72 (IPv4 DA と Args.Mob.Session)、End.M.GTP6.E なら 40 (Args.Mob.Session) とします。たとえば locator が 32/16/16/64 で End.M.GTP4.E の args_offset が 7 なら、ISD は 32/16/8/72 を広告します。SID function が無いとき、その behavior が ISD の behavior (IPv4 prefix なら End.M.GTP4.E、IPv6 prefix なら End.M.GTP6.E) と違うとき、function 長が 0 以下になるとき (argument が locator の中か直後から始まる)、argument が SID の 128 bit からはみ出すときは、locator 由来の構造のまま広告し、SID を示した warning を log に出します。function 長 0 を除くのは、SID Structure から引数の位置を導く受信側がその構造を拒否するためです。DSD、T1ST、T2ST は常に locator 由来の構造です。ただし DSD の End.DT* は argument を取らないので、DSD の argument 長は 0 です (RFC 9252 §3.2.1.1)。`sid create`、`sid delete`、`sid flush`、`sid hold release` (SidFunctionService) で SID function が変わったとき、SID の hold の掃除が hold を終えたとき、`locator create` / `locator delete` で locator が変わったときは、`mup create` と `bgp advertise-mup` の ISD と DSD のうち、変わった prefix が SID を含むものを導き直し、構造か behavior が変わったものを広告し直します (hold された address はそれを覆う短い SID function を隠すので、hold が終わると SID を実行する function が変わることがあります)。再起動後、SID function を作り直す前に復元した経路は (`pin_maps: false` のとき)、最初は locator 由来の構造で出て、SID function を作ったときに直ります。変更が SID に触れない経路は見ません。ほかの部品が入れる SID function (cplane plugin や VRF の auto-advertise) ではこれは起きないので、そのような経路は SID function を変えたあとで `mup update` (または `bgp advertise-mup`) で広告し直してください。
+ISD では、function と argument の長さを locator ではなく、SID を実行する End.M.GTP4.E / End.M.GTP6.E から導きます。argument はその SID function の args_offset の位置から始まり、locator の function 長と一致するとは限らないためです。SID を longest-match で覆う SID function を引き、locator block と locator node の長さは locator から、function 長は args_offset×8 から locator の長さを引いた値、argument 長は End.M.GTP4.E なら 72 (IPv4 DA と Args.Mob.Session)、End.M.GTP6.E なら 40 (Args.Mob.Session) とします。たとえば locator が 32/16/16/64 で End.M.GTP4.E の args_offset が 7 なら、ISD は 32/16/8/72 を広告します。SID function が無いとき、その behavior が ISD の behavior (IPv4 prefix なら End.M.GTP4.E、IPv6 prefix なら End.M.GTP6.E) と違うとき、function 長が 0 以下になるとき (argument が locator の中か直後から始まる)、argument が SID の 128 bit からはみ出すときは、locator 由来の構造のまま広告し、SID を示した warning を log に出します。function 長 0 を除くのは、SID Structure から引数の位置を導く受信側がその構造を拒否するためです。T1ST と T2ST は locator 由来の構造です。DSD の argument 長は運用者が広告する VPN 経路と同じで、対応する REPLACE-CSID の service prefix が登録されているときだけ 0 以外の値になります。`sid create`、`sid delete`、`sid flush`、`sid hold release` (SidFunctionService) で SID function が変わったとき、SID の hold の掃除が hold を終えたとき、`locator create` / `locator delete` で locator が変わったときは、`mup create` と `bgp advertise-mup` の ISD と DSD のうち、変わった prefix が SID を含むものを導き直し、構造か behavior が変わったものを広告し直します (hold された address はそれを覆う短い SID function を隠すので、hold が終わると SID を実行する function が変わることがあります)。再起動後、SID function を作り直す前に復元した経路は (`pin_maps: false` のとき)、最初は locator 由来の構造で出て、SID function を作ったときに直ります。変更が SID に触れない経路は見ません。ほかの部品が入れる SID function (cplane plugin や VRF の auto-advertise) ではこれは起きないので、そのような経路は SID function を変えたあとで `mup update` (または `bgp advertise-mup`) で広告し直してください。
 
 T1ST の NLRI framing は draft-mpmz-bess-mup-safi の版で異なります。Vinbero は source 付きの -03 形式と source なしの -01 形式の両方を decode し、source なしの広報は -01 の形式 (末尾の SourceAddressLength を省略した 23 byte) で出します。-01 だけを話す peer との interop のためです。
 
@@ -592,11 +702,99 @@ downlink で引数を書き込む位置 (args offset、SID の先頭からの by
 
 longest-match で選んだ ISD が拒否されたときも、より短い ISD や T1ST 自身の SID には切り替えません。導いた offset とその根拠 (SID Structure の長さ、または SID Structure なしの既定値 7) は ISD の広告を受けるたびに `MUP ISD downlink args offset` として info ログに 1 行出し、拒否したときは理由を warning で広告ごとに 1 回出します。SID Structure だけを変えた再広告でも、新しい offset で合成し直して install し直します。この判定は SDK の `mup.ArgsOffset` と同じ規則です。
 
-uplink の状態は VRF 単位に分離できます。VRF に `vinbero vrf ac-add` で ingress access circuit ({interface, VLAN}) を宣言すると、その VRF は vrf_id を持ち (`vrf.Manager` が allocate)、ingress front door が `ingress_vrf_map` を {ifindex, vlan} で引いて vrf_id を決め `tailcall_ctx.vrf_id` に載せます。import RT が一致した T2ST の F-TEID エントリはその vrf_id をキーに含めて install されるので、複数の VRF が同じ N3 endpoint アドレス空間と TEID 空間を使っても衝突しません。gate も headend エントリなので、入口の VRF で引かれます。そのため gate はセッションの VRF に置き、{VRF, endpoint} ごとに参照を数えます。同じ endpoint でも VRF が違えば別の gate です。VRF 間の fallback は無く、自 VRF に gate かセッションが無い GTP-U はそのまま素通しになります。T1ST の downlink も、セッションの VRF に {VRF, UE prefix} で書きます。DN 側の口はその VRF の AC にします。1 つのセッションは 1 つの VRF にだけ入り、import RT が複数の VRF に一致すれば VRF 名が最小のものです。binding の無い MUP family (default-allow) と `mup_default_allow` で受け入れたセッションのうち、どの binding にも一致しないものは global VRF (vrf_id 0) に入ります。BGP binding の RT 変更や unbind は、セッションが一致する VRF が変わり得るので、install 済みの T1ST と T2ST を新しい VRF へ移します (新しい VRF に書いてから古い VRF のものを消します)。どの binding にも一致しなくなったセッションは撤去し、MUP の loc-rib を評価し直すので、後から import した binding には受信済みのセッションが入ります。ingress 分類は VRF object の facet で、BGP binding (`vrfbgp`) は同じ VRF を name で Ensure する別 facet です。interop の検証構成は `examples/interop-clab/scenarios/mup-2site-multivrf` で、同一の {endpoint, TEID} を持つ 2 つの VPN が ingress access interface だけで分離されることを assert します。
+uplink の状態は VRF 単位に分離できます。しくみは次のとおりです。
 
-同じセッションを複数の RD が運ぶことがあります (2 台の controller が同じ UE を広告する場合など)。セッションが書くエントリのキーには RD が入らず (T1ST は {VRF, UE prefix}、T2ST は {VRF, endpoint, TEID, TEID prefix 長} で、prefix 長より後ろの TEID の bit は数えません)、エントリの owner が RD を持つので、install されるのはそのうちの 1 つのセッションだけです。同じ RD の 2 つのセッションのキーが 1 つのエントリを指す場合 (同じ UE prefix の 2 通りの書き方や、prefix 長より後ろだけが違う 2 つの TEID) も同じです。先に install されたセッションがエントリを持ち続けます。後から別の RD で届いたセッションは書かず、書き込みの失敗にも数えません。待ち始めたときと、エントリが別の RD に移ったときに info で log に出します。install されたセッションがエントリを手放すと (withdraw された、SID が解決できなくなった、別の VRF へ移った、import RT に一致しなくなった)、同じキーの残りのセッションをすぐに評価し直し、そのうち最初に install できたものがエントリを取ります。別の VRF に install されていてこの VRF へ移るセッションは、古いエントリを消す前にここへ書くので、先に評価します。待っているセッションはその後に、RD の 8 octet の符号化 (RFC 4364 §4.2) の順、つまり type、administrator、assigned number の順に評価し、経路の届いた順には依りません (65100:2 は 65100:10 より先です)。同じ RD のセッションがエントリを共有するときは、UE prefix の文字列の順か TEID の順です。1 回の binding の変更で複数のセッションが移るときは、移り先のエントリが空いているものから 1 つずつ、そのたびにこの順で最初のものを移すので、別の VRF へ移る holder が手放したエントリを、残りのセッションがこの順で取ります。VRF の変わらないセッションは移動より先に評価するので、エントリを手放すもの (SID が解決できなくなったもの) が先にエントリを空けます。移り先のエントリが空かないセッションは、古いエントリを手放して待ちます。移動が循環するときは、循環の最初のセッションの移り先を持つ holder がエントリを手放し、その後はほかのセッションと同じように、より小さい RD の後ろで待ちます (書き直すには source locator が要ります)。この順は書き込みが成功したときのものです。途中で書き込みや撤去に失敗すると、別のセッションがエントリを取ることがあります。失敗が求めた再試行はすべての書き込みが成功するまで続き、取れるセッションが待っている間にエントリを空けたままにはしません。セッションが届いたときや、エントリの空いている VRF へ移ったときも同じ順です。待っている T2ST は gate の参照を持ちません。graceful restart では、前の実行が残したエントリも、同じ RD のセッションが書き直すか掃除で消えるまで同じようにキーを持ち (エントリが記録するのは RD で、その RD のどのセッションが書いたかではないので、1 つのエントリを共有する同じ RD の 2 つのセッションでは、先に届き直したほうが取ります)、掃除の後に次のセッションを install します。先のエントリの撤去に失敗したときは、再試行が書き込みの失敗としてやり直し、撤去が成功してから次のセッションを書きます。
+1. VRF に `vinbero vrf ac-add` で ingress access circuit ({interface, VLAN}) を宣言します。その VRF は vrf_id を持ちます (`vrf.Manager` が allocate します)。
+2. ingress front door が `ingress_vrf_map` を {ifindex, vlan} で引いて vrf_id を決め、`tailcall_ctx.vrf_id` に載せます。
+3. import RT が一致した T2ST の F-TEID エントリは、その vrf_id をキーに含めて install されるので、複数の VRF が同じ N3 endpoint アドレス空間と TEID 空間を使っても衝突しません。
+4. gate も headend エントリなので、入口の VRF で引かれます。そのため gate はセッションの VRF に置き、{VRF, endpoint} ごとに参照を数えます。同じ endpoint でも VRF が違えば別の gate です。
+5. T1ST の downlink も、セッションの VRF に {VRF, UE prefix} で書きます。DN 側の口はその VRF の AC にします。
 
-GTP4 の downlink では、outer IPv6 の送信元が GTP-U の外側 IPv4 送信元の運び手を兼ねます (RFC 9433 §6.6)。VRF binding に mup_gtp4_source_prefix を設定すると、セッションの RD から binding を引き、その prefix の直後に UPF の IPv4 anchor を埋め込んだアドレスを outer 送信元にします。受信側 MUP-GW の End.M.GTP4.E は、prefix 長の位置 (v4src position) から IPv4 を取り出して gNB へ送る GTP-U の送信元にします。Vinbero の End.M.GTP4.E では sid create の gtp_v4_src_position でこの位置を設定すると抽出し、代わりに gtp_v4_src_addr を設定すると静的な送信元を使います。position は BGP でシグナルされないので、embed 側の prefix 長と受信側の設定位置は運用で一致させます。anchor は、T1ST の Source Address が IPv4 の global unicast アドレスならそのアドレスです。draft-ietf-bess-mup-safi-01 は Source Address を SRv6 header の送信元とし (§3.3.9)、IPv4 の送信元については、設定した prefix から IPv6 アドレスを作ってよいとしています (§3.1.5.3、Source Address TLV についての記述)。IPv4 の global unicast の Source Address のない T1ST は、同じ RD の T2ST のうち TEID prefix がこのセッションの TEID を覆うものの endpoint を anchor にします。5G では downlink の TEID を gNB が、uplink の TEID を UPF が割り当てるので、これで UPF が見つかるのは、controller が広報する T2ST の TEID prefix が downlink の TEID を覆うときだけです。endpoint が未指定のアドレス (`0.0.0.0` や `::`) の T2ST は UPF を指さないので、log に残すだけで、uplink にも anchor にもしません。withdraw された T2ST は、uplink エントリの削除が失敗して再試行を待つあいだも、その時点で anchor から外します。その RD の downlink は、ほかの anchor か plain の送信元で書き直します。どちらの場合も、controller が UPF の N3 アドレスをセッション状態として配れば追加の設定はいりません。IPv6 の Source Address は使いません。GTP6 の downlink は locator 由来の送信元のままで、IPv6 の Source Address を持つ GTP4 の downlink は T2ST に fallback します。prefix が VRF binding 単位なので、VRF ごとに別の source pool と v4src position を使えます。prefix 未設定や anchor 未着のときは locator 由来の encap source に fallback し、binding を変更したらその RD の install 済み downlink を再 reconcile して、embed のやり直しや plain source への復帰を反映します。
+入口の VRF に gate かセッションがなければ、GTP-U はそのまま通過します。
+ほかの VRF は検索しません。
+AC と BGP binding は名前で同じ VRF を指しますが、binding を変更しても入口の分類は変わりません。
+`examples/interop-clab/scenarios/mup-2site-multivrf` では、{endpoint, TEID} が同じ 2 つの VPN を入口の interface で分けています。
+
+RT の変更や binding の解除後は、既存のセッションにも同じ取り込み条件を適用します。
+その family の最後の宣言を外すと、一致しなくなったセッションは global VRF に移ります。
+宣言が残っていて `bgp.global.mup_default_allow` が無効なら、一致する path がなくなったセッションを撤去します。
+MUP の Loc-RIB を再処理するので、後から追加した binding でも受信済みの経路を取り込めます。
+移動先のエントリが空いていれば、通常は移動先に書き込んでから元のエントリを撤去します。
+ただし、再起動時に引き継いでまだ書き直していないエントリは先に撤去します。
+
+同じセッションを複数の RD が運ぶことがあります (2 台の controller が同じ UE を広告する場合など)。data plane のキーには RD が入らないので、install されるのはそのうちの 1 つのセッションだけです。
+
+| entry | キー |
+|---|---|
+| T1ST の downlink | {VRF, UE prefix} |
+| T2ST の uplink | {VRF, endpoint, TEID, TEID prefix 長}。prefix 長より後ろの TEID の bit は数えません |
+| エントリの owner (T1ST、T2ST 共通) | 自 AS 番号とセッションの RD |
+
+同じ RD のセッション同士でも、TEID の違いが prefix 長より後ろの bit だけならキーは同じです。
+通常は先に install したセッションがエントリを使い続けます。
+同じキーの別のセッションは空きを待ちます。
+待機中の T2ST は gate の参照を持ちません。
+Vinbero は待機の開始と owner の交代を info レベルで記録します。
+待機は書き込み失敗に数えません。
+
+残っているすべての path に `LLGR_STALE` が付いたセッションを **stale**、それ以外を **fresh** と呼びます。
+同じキーの fresh なセッションで SID が解決し、外側の送信元アドレスも使えるときは、stale なセッションがエントリを譲ります。
+元のセッションが fresh に戻っても、それだけでエントリを取り戻すことはありません。
+
+セッションが撤回されたり、SID を解決できなくなったり、VRF が変わったり、取り込みの対象から外れたりすると、Vinbero は同じキーのほかのセッションをすぐに調べます。
+次の順で最初に install できるセッションが空いたエントリを使います。
+
+1. 別の VRF に install 済みで、そこから移ってくるセッションを待機中のセッションより優先します。
+2. 移動するセッション同士でも待機中のセッション同士でも、fresh なものを stale なものより優先します。
+3. それでも決まらなければ、RD の 8 byte を type、administrator、assigned number の順で比較します (RFC 4364 §4.2)。
+   たとえば到着順によらず `65100:2` が `65100:10` より先です。
+   RD も同じなら、T1ST は UE prefix の文字列順、T2ST は TEID 順です。
+
+binding の変更で複数のセッションが移るときは、同じ VRF に残るセッションを先に確認します。
+次に移動先のエントリが空いているセッションを、上の順で 1 つずつ移します。
+移動先が空かなければ、元のエントリを手放して待ちます。
+移動先が循環するときは、先頭のセッションの移動先を使っているセッションがエントリを手放し、待機に回ります。
+再び install するには外側の送信元が必要です。
+GTP4 の downlink では、後述の方法で IPv4 アドレスを埋め込んで送信元を作ることもできます。
+書き込みや撤去に失敗すると再試行するため、別のセッションがエントリを得ることがあります。
+
+graceful restart で前回のエントリを残している間は、同じ owner だけがそのキーを使えます。
+同じ owner でキーが重なるときは、再受信した順に、最初に書き込めるセッションがエントリを引き継ぎます。
+再起動後の掃除の時点で、同じ owner、キー、VRF のセッションを再受信し、SID が解決していれば、エントリを引き継げます。
+書き込みの再試行や source locator を待っている間も引継ぎができます。
+書き直すか撤去するまで、前回のエントリで転送を続けます。
+掃除では引き継がれなかったエントリを撤去します。
+撤去に失敗した場合、別の RD の T1ST は再試行の成功を待ちます。別の RD の T2ST はエントリの書き込みを試み、撤去が成功するまで書き込みの失敗をログに出します。
+
+GTP4 の downlink では、outer IPv6 の送信元が GTP-U の外側 IPv4 送信元の運び手を兼ねます (RFC 9433 §6.6)。埋め込むには、次のようにします。
+
+1. セッションの RD と同じ `rd` を持つ binding の `mup_gtp4_source_prefix` に、長さが /96 以下の IPv6 prefix を指定します。
+   import RT で選ばれる VRF は別のことがあります。
+   同じ RD の binding がない場合や複数ある場合、その RD では警告を出さずに埋め込みを無効にします。
+2. 受信側の MUP-GW で End.M.GTP4.E を作るときは、`vinbero sid create` の `--gtp-v4-src-position` に prefix 長を bit 単位で指定します。
+   この位置は BGP では通知されません。
+   IPv4 の送信元を固定する場合は、代わりに `--gtp-v4-src-addr` を指定します。
+
+prefix の直後に埋め込む address (anchor) は、次の順で選びます。
+
+1. T1ST の Source Address が IPv4 の global unicast アドレスならそのアドレスです。draft-ietf-bess-mup-safi-01 は Source Address を SRv6 header の送信元とし (§3.3.9)、IPv4 の送信元については、設定した prefix から IPv6 アドレスを作ってよいとしています (§3.1.5.3、Source Address TLV についての記述)。
+2. それ以外の場合は、同じ RD で IPv4 endpoint を持つ T2ST のうち、TEID prefix が downlink の TEID に一致するものを調べます。
+   最も長く一致する TEID prefix を選びます。
+   同じ長さなら fresh な T2ST を優先し、さらに同じ条件なら最小の IPv4 アドレスを選びます。
+3. anchor がなければ locator から決めた送信元を使います。
+
+5G では downlink の TEID を gNB が、uplink の TEID を UPF が割り当てます。
+T2ST から UPF の N3 アドレスを得るには、controller が downlink の TEID を含む TEID prefix を T2ST で広報する必要があります。
+endpoint が未指定アドレス (`0.0.0.0` または `::`) の T2ST はログに記録し、uplink にも anchor にも使いません。
+GTP6 では常に locator から決めた送信元を使います。
+
+T2ST を撤回すると、uplink の撤去を再試行している間も、その T2ST は直ちに anchor の候補から外れます。
+T2ST が増減したり `LLGR_STALE` の有無が変わったりしたときは、anchor のアドレスが変わる UE prefix と、その prefix で競合するセッションだけを再評価します。
+より長い prefix で anchor が決まっている downlink は、短い prefix が変わっても影響を受けません。
+内容の変わらない T2ST の再広報では downlink を再評価しません。
+
+送信元の prefix を設定していなければ、locator から決めた送信元を使います。
+binding を変更すると、その RD で install 済みの downlink に新しい prefix を反映するか、locator から決めた送信元に戻します。
 
 egress 側の End.M.GTP4.E / End.M.GTP6.E は、SRH 付きの encap に加えて、SRH を省いた reduced encap (RFC 8986 §4.1.1) の単一 SID パケットも受理します。H.Encaps reduced で出す送信側との interop のためです。
 
@@ -620,13 +818,25 @@ flowchart LR
 
 Vinbero は経路や SR Policy を受け取るだけでなく、広報もできます。ローカルの顧客 prefix を service SID 付きで VPN 経路として広報し、ローカル定義の SR Policy を SAFI 73 で広報できます。広報した SR Policy は {distinguisher, color, endpoint} で管理し、取り消しもこの鍵で行います。どの SR Policy にも route target か NO_ADVERTISE を付けます ([宛先の headend](#宛先の-headend-route-target-と-no_advertise))。MUP も同じく広報でき、MUP-C は T1ST/T2ST を、MUP-GW/MUP-PE はそれぞれ自分の ISD/DSD を出します。この node が出す経路は、どの family でも NLRI で取り消します。GoBGP は RIB を走査せずにその経路を見つけます。GoBGP がすでに経路を取り下げていても、key の持ち主による取り消しは成功します。ある producer が広報した経路を、別の producer が別の key で引き継ぐこともできず、その広報は error で拒否されます。MUP 経路は route type と NLRI の鍵 (ISD は {RD, prefix}、DSD は {RD, address}、T1ST は {RD, prefix}、T2ST は {RD, endpoint, TEID, TEID prefix 長}) で管理します。T1ST の TEID は鍵に入らないので、同じ prefix に新しい TEID を広報すると前の経路を置き換え、削除と withdraw は TEID を見ません。T1ST の RQI は経路とともに残り、`mup list` にも出ますが、広報はされません。T1ST の NLRI には RQI の field がないので、受け取った PE は 0 として扱います。T2ST の TEID は TEID prefix 長より後ろのビットを 0 にしてから扱うので、そこだけが違う 2 つの TEID は 1 つの経路です。NLRI はその後ろのビットを運ばないからです。削除や取り消しでこの鍵に一致する T2ST がなければ、同じ RD と endpoint を持つ経路の TEID と、各項目で指定した TEID を照合します。このときは指定した TEID の後ろのビットを 0 にしません。TEID が一致して prefix 長だけが違う経路があれば、error でその長さを示します。なければその項目の処理は成功します。例えば、RD、endpoint、TEID が同じで prefix 長が違う T2ST が 2 つあるとします。片方の削除に成功してから同じ削除を繰り返すと、もう片方が残っている間は error になります。route target を指定しない MUP 経路 (`mup create` と `bgp advertise-mup`) は、RD の VRF binding がその経路の family (mup_ipv4 / mup_ipv6) に持つ export RT で広報します。RD の binding がないか、2 つの binding が同じ RD を持つときは route target を付けません。binding の作成、RT の変更、RD の変更、unbind でこの export RT が変わると、その RD の該当する経路を新しい RT で広報し直します。広報し直しに失敗した経路は warning の log に出し、その binding の RD か MUP の export RT がまた変わるか、経路を更新するか、再起動するまで前の RT のままです。指定した route target はそのまま使い、binding に追従しません。`mup list` は経路が実際に持つ route target を返し、binding から取ったものには `route_targets_derived` を付けます。`route_targets_derived` を付けた経路を `mup update` に渡すと、route target を binding から取り直すので、一覧をそのまま送り返しても binding への追従は続きます。
 
-この node が出す EVPN 経路には、EVPN auto-advertise と `bgp advertise-evpn-*` の RPC という 2 つの書き手があり、session はこれを producer 名 (`vinbero:export` と `vinbero:operator`) で分けます。auto-advertise と RPC の VPN 経路と同じ扱いです。auto-advertise は RT2、RT3、RT4 を、RPC はそれに加えて RT1 を送ります。片方が EVPN 経路の key を持つ間、session はもう片方による同じ経路の広報を拒否します。もう片方が取り消そうとすると、warning を log に出します。auto-advertise や plugin が key を持つ VPN 経路、unicast 経路、EVPN 経路は、operator には取り消せません。GoBGP がすでに経路を取り下げていても、RPC はその key の error に持ち主の名前を示します。取り消しで operator 自身の記録を消した場合や、誰も key を持っていない場合は成功します。auto-advertise は拒否された RT2 を pass ごとに出し直し、拒否は MAC ごとに 1 度だけ log に出すので、operator が自分の経路を取り消せば auto-advertise の経路が出ます。同じ key ({RD, Ethernet Tag} または {RD, ESI}) の RT3 や RT4 を別の next hop で広報し直すと、NLRI の originating router の IP が変わるので、前の経路を先に取り消してから置き換えます。EVPN 経路も、ほかの family と同じく NLRI で取り消します。GoBGP は、同じ MAC の RT2 を別の ESI とより大きい MAC Mobility sequence number で受け取ると local の RT2 を自分で取り下げます (RFC 7432 §15)。その後の auto-advertise による取り消しも成功します。auto-advertise はその RT2 の記録を消し、MAC を学習し直したときにまた広報します。
+この node が出す EVPN 経路には、EVPN auto-advertise と `bgp advertise-evpn-*` の RPC という 2 つの書き手があり、session はこれを producer 名 (`vinbero:export` と `vinbero:operator`) で分けます。auto-advertise と RPC の VPN 経路と同じ扱いです。auto-advertise は RT2、RT3、RT4、RT5 を、RPC はそれに加えて RT1 を送ります。片方が EVPN 経路の key を持つ間、session はもう片方による同じ経路の広報を拒否します。もう片方が取り消そうとすると、warning を log に出します。auto-advertise や plugin が key を持つ VPN 経路、unicast 経路、EVPN 経路は、operator には取り消せません。GoBGP がすでに経路を取り下げていても、RPC はその key の error に持ち主の名前を示します。取り消しで operator 自身の記録を消した場合や、誰も key を持っていない場合は成功します。auto-advertise は拒否された RT2 を pass ごとに出し直し、拒否は MAC ごとに 1 度だけ log に出すので、operator が自分の経路を取り消せば auto-advertise の経路が出ます。同じ key ({RD, Ethernet Tag} または {RD, ESI}) の RT3 や RT4 を別の next hop で広報し直すと、NLRI の originating router の IP が変わるので、前の経路を先に取り消してから置き換えます。EVPN 経路も、ほかの family と同じく NLRI で取り消します。GoBGP は、同じ MAC の RT2 を別の ESI とより大きい MAC Mobility sequence number で受け取ると local の RT2 を自分で取り下げます (RFC 7432 §15)。その後の auto-advertise による取り消しも成功します。auto-advertise はその RT2 の記録を消し、MAC を学習し直したときにまた広報します。
 
 ## graceful restart
 
 `settings.graceful_restart.enabled` を有効にすると、vinberod は BGP Graceful Restart (RFC 4724) を各 session で交換し、再起動の間も、graceful restart の family の転送を続けます。graceful restart の family は、組み込みの family (`vpnv4`、`vpnv6`、`evpn`、`sr_policy_ipv6`、`mup_ipv4`、`mup_ipv6`、`ipv4_unicast`、`ipv6_unicast`) と、設定した opaque family です。`settings.graceful_restart.families` に書くと、その一部だけにできます。この節では VPNv4 / VPNv6、IPv6 unicast、EVPN の動作を説明します。`settings.pin_maps.enabled` が必要です。転送の状態 (headend の entry、ECMP group、EVPN の entry、SID) は pin した map に残るためです。data plane 側の扱いは [persistence.md](persistence.md#graceful-restart) にあります。
 
 - **Capability**: 各 neighbor に、Restart Time (`restart_time_sec`) と、family ごとの tuple を、graceful restart の family のうちその neighbor に設定したものについて送ります。相手は、それ以外の family の経路を、session が閉じた時点でいつもどおり消します。
+- **Long-lived graceful restart (LLGR)** では、再起動中も転送を続ける相手 (**helper**) が、通常の Restart Time を過ぎても path を保持できます (RFC 9494)。
+  LLGR を使うには `settings.graceful_restart.enabled` と `settings.graceful_restart.long_lived.enabled` の両方を有効にします。
+  `settings.graceful_restart.long_lived.families` で graceful restart の対象のうち LLGR を使う family を絞れます。
+  graceful restart の設定で対象外の family を指定するとエラーになります。
+  - `settings.graceful_restart.restart_time_sec` で Restart Time を設定します (1 から 4095 秒、既定 120 秒)。
+    `settings.graceful_restart.long_lived.restart_time_sec` で相手に通知する Long-lived Stale Time を設定します (1 から 16777215 秒、既定 3600 秒)。
+    [configuration.md](configuration.md#settingsgraceful_restart) を参照してください。
+  - 保持時間が延びるのは、LLGR の使用に合意した family だけです。
+    Restart Time が過ぎると、helper は `NO_LLGR` が付いた path を撤去します。
+    残りの stale な path は、通知された Long-lived Stale Time を上限に保持できます。
+  - 同じ経路に利用できる fresh な path があれば、Vinbero は `LLGR_STALE` が付いた path よりもそちらを優先します。
+    `LLGR_STALE` と `NO_LLGR` の両方が付いた path は撤回されたものとして扱います。
 - **停止 (この node が restarting speaker)**: auto-advertise は経路を withdraw せず、session は NOTIFICATION を送らずに閉じます。相手 (helper) は TCP が閉じたのを見て、この node の経路を stale として Restart Time の間保ち、転送にも使い続けます。crash でも TCP が閉じるので同じです。graceful restart を交換していない session には、今までどおり NOTIFICATION (Cease) を送ります。
 - **起動**: 前回の map が残っていれば、OPEN の Restart State bit と各 family の Forwarding State bit を立てます。GoBGP は、全 neighbor から End-of-RIB を受けるまで (または `restart_time_sec` まで) この node の経路の広告を待ち (selection deferral)、その後で経路と End-of-RIB を送ります。相手は、受け直さなかった stale の経路をそこで消します。
   - `bgp.dynamic_neighbors` の range から受け入れた neighbor も、設定した neighbor と同じに扱います。次の項目の時間のうちに接続してくれば、OPEN で両方の bit を立てます。再起動の処理が終わる前なら、GoBGP は、まだどの session にも送っていない family の広告の前に、その End-of-RIB も待ちます。その時間のうちに接続し直した range の neighbor は、もう一度は待ちません。接続し直し続ける neighbor が広告を止め続けないようにするためです。前回の entry を消す処理は、range の neighbor を待ちません ([persistence.md](persistence.md#graceful-restart))。
@@ -636,10 +846,17 @@ Vinbero は経路や SR Policy を受け取るだけでなく、広報もでき�
   - TCP の listen (`bgp.global.listen_port`) は、neighbor をすべて足した後に始めます。それより前に届いた接続は kernel が拒否し (ECONNREFUSED)、相手は connect retry の間隔で接続し直します。先に listen すると、GoBGP はまだ足していない neighbor の接続を受けてすぐに閉じます。FRR はその後 30 秒ほど接続し直さないため、`restart_time_sec` が先に過ぎることがあります。そうなると、前回の applier がその neighbor の経路から書いた entry を、経路を受け直す直前に消してしまい、その経路あての転送が止まります。graceful restart を使わない起動でも、listen は neighbor を足した後に始めます。
   - `passive: true` の neighbor には、再起動の後もこの node から接続しないので、session が戻るには相手が接続してくる必要があります。graceful restart の family (上の Capability を参照) をその neighbor に設定していると、相手は helper としてこの node の再起動を待ちます。helper の中には、待つ間 (この node が伝えた Restart Time の間) は自分から接続しないものがあります。FRR 10.2.1 がこの状態で接続しないことを確かめています。FRR は待つ間 (`PEER_STATUS_NSF_WAIT`) は、passive の neighbor と同じく connect timer を止めます ([bgpd/bgp_fsm.c の `bgp_timer_set`、`case Active`](https://github.com/FRRouting/frr/blob/frr-10.2.1/bgpd/bgp_fsm.c#L358-L379))。そうした相手との session は Restart Time が過ぎるまで戻りません。`restart_time_sec` を変えずに再起動したなら、それはこの node の `restart_time_sec` が過ぎるのとほぼ同じ頃です。経路がそれより後に届くと、前回の applier がその neighbor の経路から書いた entry が先に消え、経路を受け直すまで転送が止まります。graceful restart を使うときは、そうした相手との間では `passive` をこの node ではなく相手の側に付けてください。vinberod は、graceful restart が有効なとき、そうした `passive` の neighbor ごとに、起動のたびに warning を 1 行出します。`passive` や family を `peer_group` から受け継ぐ neighbor も対象です。`bgp.dynamic_neighbors` の range も、その `peer_group` が自分の family のどれかで graceful restart を交換するなら、range ごとに warning を出します。range の neighbor には、この node から接続しないからです。
 - **受信した経路**: 前回の applier が書いた entry は、起動時に消さずに残します。新しい session で経路が届くと同じ entry を書き直し、全 neighbor の End-of-RIB が届くか、起動が終わってから `restart_time_sec` が過ぎると、届かなかった分を消します。EVPN では、受け直した経路が FDB entry を同じ場所に、bridge domain の peer を同じ index に書き直します ([persistence.md](persistence.md#graceful-restart-での-evpn-の-entry))。End-of-RIB は経路と同じ購読で届き、その前の経路を applier が書いた後に数えます。このため neighbor は、demux が購読した後に足します (GoBGP は購読の時点で受けていた End-of-RIB を、その前の経路の再送より先に渡すためです)。
-- **helper として**: 相手が graceful restart を交換していれば、相手の再起動の間、相手の経路を stale として保ちます。この node の applier には withdraw が届かないので、entry もそのまま残ります。相手が戻って End-of-RIB を送ると、GoBGP が受け直さなかった経路を withdraw し、applier が entry を消します。FRR は既定で helper として動くので、FRR の側に設定は要りません。
+- graceful restart の helper として動作するときは、通常の Restart Time の間、相手の path で転送を続けます。
+  再起動だけで path の優先順位が下がることはありません。
+  相手が復帰して End-of-RIB を送ると、GoBGP は再受信しなかった path を撤去します。
+  FRR は既定で helper として動作します。
   - 相手が戻るときに両側が同時に接続すると、この node から張った接続で session が確立した後に、相手からの接続も届くことがあります。GoBGP はこの接続を最大 5 秒保留し、その間に相手が閉じれば、接続の衝突 (RFC 4271 Section 6.8) とみなして session と stale の経路を保ちます。相手が閉じなければ、前の TCP が切れたことに気付かないまま相手が再起動したとみなし (RFC 4724 Section 4.2)、session を新しい接続に切り替えます。前の再起動から stale のまま残っている経路は、このとき消えます。
 
 上がらない neighbor があると、その neighbor の End-of-RIB を `restart_time_sec` まで待ちます。その間、他の neighbor への新しい経路の広告も遅れます (前回の経路は相手が保っています)。`admin_down: true` の neighbor は、この node の広告でも、受け直さなかった entry を消す前でも待ちません。session を開かないからです。上の時間のうちに有効にすると、その時点で足した neighbor と同じく、そこから再起動の処理に加わります。entry を消す前には、そのときも待ちません。
+
+## GoBGP の MRT dump
+
+Vinbero が使う GoBGP fork で MRT dump をローテーションするとき、Go の時刻レイアウトとして扱うのは `mrt-dump.config.file-name` の最後のファイル名だけです。`/var/log/bgp-20261225/20060102.dump` なら、ディレクトリ名の `bgp-20261225` は変わりません。ローテーションしない table dump ではファイル名も指定どおりです。これは `gobgpd` の設定で、`vinberod` にこの設定項目はありません。
 
 ## 今後の BGP SRv6 サービス
 

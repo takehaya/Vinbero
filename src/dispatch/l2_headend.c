@@ -219,7 +219,7 @@ static __always_inline struct headend_entry *try_bd_peer_lookup(
     return NULL;
 }
 
-static __noinline int try_l2_headend(
+static __always_inline int try_l2_headend(
     struct xdp_md *ctx,
     __u32 ifindex,
     __u16 vlan_id,

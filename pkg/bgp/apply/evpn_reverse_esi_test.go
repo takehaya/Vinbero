@@ -201,8 +201,9 @@ func TestApplier_EVPNSharedReverseEntryFollowsBothPeers(t *testing.T) {
 			t.Fatalf("reverse entry after a failed handover = (%+v, %v), want it kept on index %d", rv, ok, idxB)
 		}
 		// The tracked pass fails to hand it over, before the removals and
-		// after: the peer still stays.
-		fh.FailBdPeerWrites(2)
+		// after, and to write again the peer it was to go to between them:
+		// the peer still stays.
+		fh.FailBdPeerWrites(3)
 		if err := a.ReconcileTracked(); err == nil {
 			t.Fatal("ReconcileTracked reported no failure with the handover failing")
 		}
@@ -371,6 +372,7 @@ func TestApplier_EVPNSharedReverseEntryFollowsBothPeers(t *testing.T) {
 			t.Fatalf("side ESI of %s after a failed update = %x, want it unchanged", sidA, got)
 		}
 		fh.FailBdPeerUpdates(2) // both settlements of the pass
+		fh.FailBdPeerWrites(1)  // the write of the unsure peer between them
 		if err := a.ReconcileTracked(); err == nil {
 			t.Error("ReconcileTracked reported no failure with a side entry still failing: nothing would retry it")
 		}
@@ -390,7 +392,7 @@ func TestApplier_EVPNSharedReverseEntryFollowsBothPeers(t *testing.T) {
 		r := bpf.UnicastPeerRange
 		for idx := r.Base; idx < r.End(); idx++ {
 			if _, used := fh.bdPeers[bdPeerKey{100, idx}]; !used {
-				fh.bdPeers[bdPeerKey{100, idx}] = &bpf.HeadendEntry{FloodExclude: 1}
+				fh.bdPeers[bdPeerKey{100, idx}] = &bpf.HeadendEntry{Flags: bpf.HeadendFlagFloodExclude}
 			}
 		}
 		writes := fh.reverseWrites
