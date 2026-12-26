@@ -52,6 +52,10 @@ type fakeSource struct {
 	rib         []bgp.RouteEvent
 	snapshots   int
 	snapshotErr error
+	// heldFrom, when snapshotGate is set, is the first snapshot that waits
+	// for the gate to close before it reads the rib.
+	heldFrom     int
+	snapshotGate chan struct{}
 }
 
 func newFakeSource() *fakeSource {
@@ -122,10 +126,17 @@ func (f *fakeSource) SnapshotTo(_ []bgp.Family, h bgp.RouteHandler) error {
 		f.mu.Unlock()
 		return err
 	}
-	rib := append([]bgp.RouteEvent(nil), f.rib...)
-	f.mu.Unlock()
-	f.mu.Lock()
 	f.snapshots++
+	gate := f.snapshotGate
+	if f.snapshots < f.heldFrom {
+		gate = nil
+	}
+	f.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	f.mu.Lock()
+	rib := append([]bgp.RouteEvent(nil), f.rib...)
 	f.mu.Unlock()
 	for _, ev := range rib {
 		h(ev)
@@ -146,6 +157,20 @@ func (f *fakeSource) seedRib(events ...bgp.RouteEvent) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.rib = append(f.rib, events...)
+}
+
+// holdSnapshotsAfterNext makes every snapshot after the next one wait until
+// the returned function is called; the test's cleanup calls it too.
+func (f *fakeSource) holdSnapshotsAfterNext(t *testing.T) (release func()) {
+	t.Helper()
+	gate := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(gate) }) }
+	t.Cleanup(release)
+	f.mu.Lock()
+	f.heldFrom, f.snapshotGate = f.snapshots+2, gate
+	f.mu.Unlock()
+	return release
 }
 
 func (f *fakeSource) snapshotCount() int {

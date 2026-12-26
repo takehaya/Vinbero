@@ -112,12 +112,18 @@ func TestReplayAfterAnOverflowedHoldWaits(t *testing.T) {
 			}
 		})
 	}
+	// The next replay clears the wait once it has read the rib: it reads
+	// only after the wait has been looked at.
+	release := src.holdSnapshotsAfterNext(t)
+	began := time.Now()
 	m.snapshot(p)
 	m.mu.Lock()
-	wait := time.Until(p.snapshotRetryAt)
+	retryAt, backoff := p.snapshotRetryAt, p.snapshotBackoff
 	m.mu.Unlock()
-	if wait <= 0 {
-		t.Fatal("the replay after an overflowed hold may start at once")
+	release()
+	if backoff < snapshotRetryMin || retryAt.Before(began.Add(backoff)) {
+		t.Fatalf("the replay after an overflowed hold may start at once: backoff %v, retry %v after the replay began",
+			backoff, retryAt.Sub(began))
 	}
 }
 
