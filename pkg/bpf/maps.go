@@ -933,16 +933,12 @@ func (m *MapOperations) auxReferenceCounts() (map[uint32]int, error) {
 // auxReferrer returns the key of an entry of sid_function_map that refers
 // to idx. The caller holds sidLifecycle.
 func (m *MapOperations) auxReferrer(idx uint32) (LpmKeyV6, bool, error) {
-	var key LpmKeyV6
-	var entry SidFunctionEntry
-	iter := m.objs.SidFunctionMap.Iterate()
-	for iter.Next(&key, &entry) {
-		if uint32(entry.AuxIndex) == idx {
-			return key, true, nil
-		}
+	keys, err := m.sidKeysLocked()
+	if err != nil {
+		return LpmKeyV6{}, false, fmt.Errorf("index SID function map for aux references: %w", err)
 	}
-	if err := iter.Err(); err != nil {
-		return LpmKeyV6{}, false, fmt.Errorf("scan the SID function map for aux references: %w", err)
+	for key := range keys.byAux[idx] {
+		return key, true, nil
 	}
 	return LpmKeyV6{}, false, nil
 }
