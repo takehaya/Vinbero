@@ -18,6 +18,10 @@ type oversizedGroup struct {
 	key          string
 	count, limit int
 	unit         string
+	// Used only until commit, to ignore a stale declaration just as for
+	// a group that fits. No source data is retained for diagnostics.
+	context string
+	sources []uint64
 }
 
 // Limit diagnostics separately from the entries that fit. Allow 1 KiB
@@ -28,9 +32,10 @@ func oversizedLimit(entries, bytes int) int {
 }
 
 type checkedChunk struct {
-	raw       []byte
-	size      int
-	oversized []oversizedGroup
+	raw         []byte
+	size        int
+	oversized   []oversizedGroup
+	sourceBytes int
 }
 
 // splitGroups runs after chunkCost validated the wire records, before
@@ -59,6 +64,10 @@ func (c *checkedChunk) splitGroups(entries, bytes int) error {
 		}
 		if limit := oversizedLimit(entries, bytes); len(c.oversized) >= limit {
 			return fmt.Errorf("too many oversized groups, limit %d", limit)
+		}
+		c.sourceBytes += len(g.context) + 8*cap(g.sources)
+		if c.sourceBytes > bytes {
+			return fmt.Errorf("oversized group sources exceed %d bytes", bytes)
 		}
 		c.oversized = append(c.oversized, g)
 		kept = append(kept, c.raw[start:pos-n]...)
@@ -116,11 +125,14 @@ func oversizedRecord(record []byte, entries, bytes, total int) (oversizedGroup, 
 	if g.unit == "" {
 		return g, nil
 	}
-	if err := checkSkippedGroup(payload); err != nil {
+	if err := g.checkSkippedGroup(payload); err != nil {
 		return g, err
 	}
 	if len(key) > maxGroupKeyBytes {
 		return g, fmt.Errorf("invalid oversized group key of %d bytes, limit %d", len(key), maxGroupKeyBytes)
+	}
+	if count == 0 || len(g.sources) == 0 {
+		g.context, g.sources = "", nil
 	}
 	g.key = string(key)
 	return g, checkGroup(&v1.PluginGroupReplace{Key: g.key})
@@ -129,8 +141,8 @@ func oversizedRecord(record []byte, entries, bytes, total int) (oversizedGroup, 
 // An oversized record bypasses Unmarshal. Check the strings and packed
 // sources here so a malformed declaration still fails as a whole. The
 // cost walk already checked the boundaries of the fields and messages.
-func checkSkippedGroup(raw []byte) error {
-	sources := 0
+func (g *oversizedGroup) checkSkippedGroup(raw []byte) error {
+	var context []byte
 	for len(raw) > 0 {
 		num, typ, n := protowire.ConsumeTag(raw)
 		raw = raw[n:]
@@ -138,7 +150,9 @@ func checkSkippedGroup(raw []byte) error {
 		field := raw[:size]
 		raw = raw[size:]
 		if num == 3 && typ == protowire.VarintType {
-			sources++
+			if err := g.addSources(field); err != nil {
+				return err
+			}
 		}
 		if typ != protowire.BytesType {
 			continue
@@ -149,14 +163,12 @@ func checkSkippedGroup(raw []byte) error {
 			if !utf8.Valid(value) {
 				return fmt.Errorf("invalid UTF-8 in group")
 			}
+			if num == 2 {
+				context = value
+			}
 		case 3:
-			for len(value) > 0 {
-				_, n := protowire.ConsumeVarint(value)
-				if n < 0 {
-					return protowire.ParseError(n)
-				}
-				value = value[n:]
-				sources++
+			if err := g.addSources(value); err != nil {
+				return err
 			}
 		case 4:
 			if err := checkSkippedHeadend(value); err != nil {
@@ -164,8 +176,21 @@ func checkSkippedGroup(raw []byte) error {
 			}
 		}
 	}
-	if sources > maxGroupSources {
-		return fmt.Errorf("group names %d sources, limit %d", sources, maxGroupSources)
+	g.context = string(context)
+	return nil
+}
+
+func (g *oversizedGroup) addSources(raw []byte) error {
+	for len(raw) > 0 {
+		if len(g.sources) >= maxGroupSources {
+			return fmt.Errorf("group names more than %d sources", maxGroupSources)
+		}
+		h, n := protowire.ConsumeVarint(raw)
+		if n < 0 {
+			return protowire.ParseError(n)
+		}
+		g.sources = append(g.sources, h)
+		raw = raw[n:]
 	}
 	return nil
 }
@@ -185,6 +210,15 @@ func checkSkippedHeadend(raw []byte) error {
 	return nil
 }
 
+func (g oversizedGroup) declarable(t *sourceTracker) bool {
+	if t == nil || len(g.sources) == 0 {
+		return true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.liveLocked(g.sources, g.context)
+}
+
 // checkOversizedLocked also bounds the diagnostic records independently
 // of the entries the host actually takes. The caller holds p.mu.
 func (p *PluginOps) checkOversizedLocked(txn *applyTxn, seen map[string]bool, kept []*v1.PluginGroupReplace) error {
@@ -194,15 +228,22 @@ func (p *PluginOps) checkOversizedLocked(txn *applyTxn, seen map[string]bool, ke
 			n--
 		}
 	}
+	valid := txn.oversized[:0]
 	for _, g := range txn.oversized {
 		if seen[g.key] {
 			return fmt.Errorf("group %q declared twice", g.key)
 		}
 		seen[g.key] = true
+		if !g.declarable(p.groups.sources) {
+			continue
+		}
+		g.context, g.sources = "", nil
+		valid = append(valid, g)
 		if _, ok := p.oversized[g.key]; !ok {
 			n++
 		}
 	}
+	txn.oversized = valid
 	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS
 	if limit := oversizedLimit(p.entryLimit(kind), p.byteLimit(kind)); n > limit {
 		return &pendingLimitError{fmt.Sprintf("too many oversized groups, limit %d", limit)}

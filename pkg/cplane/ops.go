@@ -251,11 +251,12 @@ type applyTxn struct {
 	bytes int
 	// entries carry the VRF name each declares; it is resolved to an id
 	// when the set is applied, as locators are.
-	entries   []declaredHeadend
-	routes    []AdvertisedRoute
-	sids      []LocalSID
-	groups    []*v1.PluginGroupReplace
-	oversized []oversizedGroup
+	entries              []declaredHeadend
+	routes               []AdvertisedRoute
+	sids                 []LocalSID
+	groups               []*v1.PluginGroupReplace
+	oversized            []oversizedGroup
+	oversizedSourceBytes int
 	// complete is a GROUPS transaction's statement that the plugin has
 	// declared every group it wants since its last replay began.
 	complete bool
@@ -670,6 +671,10 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 		if limit := oversizedLimit(p.entryLimit(txn.kind), p.byteLimit(txn.kind)); len(txn.oversized)+len(checked.oversized) > limit {
 			return fmt.Errorf("apply put: too many oversized groups, limit %d", limit)
 		}
+		if limit := p.byteLimit(txn.kind); txn.oversizedSourceBytes+checked.sourceBytes > limit {
+			return fmt.Errorf("apply put: oversized group sources exceed %d bytes", limit)
+		}
+		txn.oversizedSourceBytes += checked.sourceBytes
 		txn.oversized = append(txn.oversized, checked.oversized...)
 		txn.groups = append(txn.groups, msg.GroupReplaces...)
 		txn.complete = txn.complete || msg.GroupsComplete

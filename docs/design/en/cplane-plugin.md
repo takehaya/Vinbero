@@ -590,7 +590,10 @@ replaying. Once the host receives the declarations of a replay done later for an
 plugin aborts a transaction itself, there is no replay.
 
 If one group alone exceeds the transaction's entry or byte limit, the host skips that group
-before decoding its headends. At commit, the host reports the key, count and limit in the
+before decoding its headends. The host still checks its sources at commit and ignores a
+group with an invalid source. The contexts and source handles saved for this check are
+bounded together by the transaction byte limit. For a group with valid sources or none,
+the host reports the key, count and limit in the
 output status and applies the other groups as usual. It drops any pending replacement for
 that key and keeps the group's last applied entries. The key still counts as declared for the
 replay. The host does not replay the input for this failure. A replacement that fits or a new

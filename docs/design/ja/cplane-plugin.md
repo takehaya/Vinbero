@@ -547,7 +547,8 @@ map で 1 件ずつ確かめ、owner の entry として残っていないもの
 (復元した group から引き継ぐ entry は数に入れません)。削除する group と entry の減る
 group が先に entry を空け、その後で増える group を quota と照らします。quota いっぱいの
 plugin の group を replay ですべて入れ替えるときも、入る分の新しい group は適用されます。
-古い entry が残るうちにすべての追加を拒否し、再試行まで何も残らない、ということはありません。 ある組が拒否されて古い group を縮めた結果、空きが増えたときは、
+古い entry が残るうちにすべての追加を拒否し、再試行まで何も残らない、ということはありません。
+ある組が拒否されて古い group を縮めた結果、空きが増えたときは、
 それより前に quota で拒否された組を同じ処理の中でもう一度試します。
 
 host が受け取った宣言の commit は、適用できずに残した group があっても成功を
@@ -568,8 +569,11 @@ plugin の入力を replay し直し、その replay で plugin が宣言した�
 やめた状態は終わります。plugin が自分で transaction を abort したときは replay しません。
 
 1 つの group だけで transaction の entry 数か byte 数の上限を超えるときは、
-host はその group の headend を復号せずに読み飛ばします。commit のときに
-出力の状態に key、entry 数または byte 数と上限を表示し、ほかの group は普段どおり
+host はその group の headend を復号せずに読み飛ばします。source は普段どおり
+commit のときに確かめ、無効な source を挙げた group は無視します。検査のために
+残す context と source handle は、合わせて transaction の byte 数の上限までです。
+source が有効なときや source が無いときは、出力の状態に key、entry 数または
+byte 数と上限を表示し、ほかの group は普段どおり
 適用します。同じ key の保留中の宣言は破棄し、前に適用した entry は残します。
 replay ではその key を宣言済みとして扱います。この失敗で入力を replay し直すことは
 ありません。上限に収まる宣言で置き換えるか、次の replay が始まると表示が消えます。

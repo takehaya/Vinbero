@@ -769,3 +769,20 @@ func TestGroupsOversizedDiagnosticsBoundedByBytes(t *testing.T) {
 	}
 	t.Fatal("the diagnostic keys alone exceed the byte limit")
 }
+
+func TestGroupsOversizedInvalidSourceDoesNotDeclareKey(t *testing.T) {
+	p, f, _ := trackedOps(t)
+	if err := putGroups(p, withSources(grp("a", [2]byte{1, 1}))); err != nil {
+		t.Fatal(err)
+	}
+	p.beginInputReplay()
+	p.maxEntries = 1
+	if err := completeGroups(p, grp("a", [2]byte{2, 2}, [2]byte{3, 3})); err != nil {
+		t.Fatal(err)
+	}
+	publishReplay(t, p)
+	wantOwned(t, p, f)
+	if _, _, failure := p.OutputState(); failure != "" {
+		t.Errorf("an invalid source left a diagnostic: %q", failure)
+	}
+}
