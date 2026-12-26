@@ -234,12 +234,10 @@ func (s *BgpPeerServer) DynamicNeighborDelete(ctx context.Context, req *connect.
 		s.runtimeDynamicNeighbors[prefix] = prev
 		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("persist dynamic neighbor delete %s: %w", prefix, err))
 	}
-	if _, pending := s.pendingDynamicNeighbors[prefix]; pending {
-		// GoBGP never had it.
-		delete(s.pendingDynamicNeighbors, prefix)
-		return connect.NewResponse(&v1.DynamicNeighborDeleteResponse{}), nil
-	}
-	if err := s.mgr.DeleteDynamicNeighbor(context.WithoutCancel(ctx), prev.Prefix, prev.PeerGroup); err != nil {
+	// Deleting a pending range lifts its exclusion from broader ranges.
+	_, pending := s.pendingDynamicNeighbors[prefix]
+	err = s.mgr.DeleteDynamicNeighbor(context.WithoutCancel(ctx), prev.Prefix, prev.PeerGroup)
+	if err != nil && !(pending && errors.Is(err, bgp.ErrDynamicNeighborNotFound)) {
 		s.runtimeDynamicNeighbors[prefix] = prev
 		if perr := s.persistDynamicNeighborsLocked(); perr != nil {
 			s.logger.Error("failed to revert persisted dynamic neighbor after delete failure",
@@ -247,6 +245,7 @@ func (s *BgpPeerServer) DynamicNeighborDelete(ctx context.Context, req *connect.
 		}
 		return nil, classifyPeerError(err)
 	}
+	delete(s.pendingDynamicNeighbors, prefix)
 	return connect.NewResponse(&v1.DynamicNeighborDeleteResponse{}), nil
 }
 

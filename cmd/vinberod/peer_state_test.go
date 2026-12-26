@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,6 +41,8 @@ func (r *recordingBootSession) PutPeerGroup(_ context.Context, pg bgp.PeerGroupC
 	r.events = append(r.events, "peer_group:"+pg.Name)
 	return nil
 }
+
+func (*recordingBootSession) ExcludeDynamicAtBoot(netip.Prefix, bool) {}
 
 func (r *recordingBootSession) AddBootPeer(_ context.Context, p bgp.PeerConfig) error {
 	r.events = append(r.events, "peer:"+p.Key())

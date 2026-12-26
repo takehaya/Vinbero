@@ -87,7 +87,8 @@ type Session struct {
 	// async GoBGP FSM adminStateCh operation converges before a subsequent
 	// UpdatePeer/EnablePeer/DisablePeer observes or overrides it.
 	// Lock order when multiple mutexes are held: adminMu -> policyMu -> dynMu -> srvMu.
-	adminMu sync.Mutex
+	adminMu   sync.Mutex
+	admission *dynamicAdmission
 
 	policyMu            sync.Mutex
 	definedSets         map[bgp.DefinedSetKey]bgp.DefinedSet
@@ -312,6 +313,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	clear(s.peerGroups)
 	clear(s.dynamicGroups)
 	clear(s.dynamicRanges)
+	s.admission = nil
 	clear(s.staticPeers)
 	clear(s.unnumberedAddrs)
 	clear(s.pendingUnnumbered)
@@ -976,6 +978,9 @@ func (s *Session) DeletePeer(ctx context.Context, neighbor string) error {
 	srv := s.bgpServer()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
+	}
+	if held, err := s.admission.releasePeer(ctx, srv, neighbor); held {
+		return err
 	}
 	if s.deletePendingUnnumbered(neighbor) {
 		s.logger.Info("BGP pending unnumbered peer deleted", zap.String("neighbor_interface", strings.TrimSpace(neighbor)))

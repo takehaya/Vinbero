@@ -210,3 +210,37 @@ func TestPendingSavedAssignmentRejectsItsDirection(t *testing.T) {
 		t.Errorf("the speaker did not take %s after the import assignment was deleted", taken)
 	}
 }
+
+// The covering range is added after startup. The pending, more specific
+// range keeps its addresses until its saved record is deleted.
+func TestPendingRangeInsideLaterDynamicRange(t *testing.T) {
+	ctx := context.Background()
+	res, _ := resourceManagerAt(t, `{"vrfs":[],"bridges":[],"runtime_bgp_dynamic_neighbors":[{"prefix":"127.0.0.16/28","peer_group":"gone","allow_open_import":true}]}`)
+	cfg := &config.Config{BGP: config.BGPConfig{
+		PeerGroups: []config.BGPPeerGroupConfig{{Name: "accept", Families: []string{"ipv6_unicast"}}},
+	}}
+	hub, srv, _, port := pendingLiveSpeaker(t, cfg, res)
+	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
+		Prefix: "127.0.0.0/24", PeerGroup: "accept", AllowOpenImport: true,
+	}})); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "2001:db8:77::/64"
+	if err := hub.AdvertiseUnicast(ctx, bgp.UnicastRoute{Prefix: prefix, NextHop: "2001:db8::1"}); err != nil {
+		t.Fatal(err)
+	}
+	held := pendingLiveNeighbor(t, "127.0.0.21", port)
+	other := pendingLiveNeighbor(t, "127.0.0.33", port)
+	if !waitUnicastRoute(t, other, prefix, 15*time.Second) {
+		t.Fatal("address outside the pending range did not receive the prefix")
+	}
+	if waitUnicastRoute(t, held, prefix, time.Second) {
+		t.Error("pending range admitted a session through its covering range")
+	}
+	if _, err := srv.DynamicNeighborDelete(ctx, connect.NewRequest(&v1.DynamicNeighborDeleteRequest{Prefix: "127.0.0.16/28"})); err != nil {
+		t.Fatal(err)
+	}
+	if !waitUnicastRoute(t, held, prefix, 15*time.Second) {
+		t.Error("deleting the pending range did not lift the exclusion")
+	}
+}

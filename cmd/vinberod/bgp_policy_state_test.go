@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -52,6 +53,8 @@ func (r *recordingPolicyBootSession) PutPeerGroup(_ context.Context, pg bgp.Peer
 	r.events = append(r.events, "peer_group:"+pg.Name)
 	return nil
 }
+
+func (*recordingPolicyBootSession) ExcludeDynamicAtBoot(netip.Prefix, bool) {}
 
 func (r *recordingPolicyBootSession) AddBootPeer(_ context.Context, p bgp.PeerConfig) error {
 	r.events = append(r.events, "peer:"+p.Key())

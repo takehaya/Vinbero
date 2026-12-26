@@ -52,6 +52,7 @@ func (defaultBootAuthProber) ProbeTCPMD5() error { return gobgp.ProbeTCPMD5() }
 func (defaultBootAuthProber) ProbeTCPAO() error  { return gobgp.ProbeTCPAO() }
 
 type bootPeerSession interface {
+	ExcludeDynamicAtBoot(netip.Prefix, bool)
 	// AddBootPeer adds a neighbor at start. An unnumbered peer whose
 	// neighbor its link's neighbour table does not single out is queued as
 	// pending with the reason instead of failing the start.
@@ -554,6 +555,9 @@ func applyBootBGPPeersThenListen(
 		}
 	}
 	holdPendingPeers(ctx, session, plan, lg)
+	for prefix := range plan.pendingDynamicNeighbors {
+		session.ExcludeDynamicAtBoot(netip.MustParsePrefix(prefix), false)
+	}
 	for _, dn := range plan.allDynamicNeighbors {
 		if err := session.AddDynamicNeighbor(ctx, dn); err != nil {
 			return err
@@ -577,15 +581,18 @@ func applyBootBGPPeersThenListen(
 // address and never admits the address through a dynamic neighbor range, so
 // the record lets through no more than the peer it describes would. A peer
 // group that is gone cannot be written, so the record itself is not added.
-// Deleting the record deletes the neighbor. A hold the speaker refuses is
-// warned about, and the start goes on.
+// Deleting the record deletes the neighbor. If a numbered hold fails,
+// exclude its address from dynamic ranges before opening the listener.
 func holdPendingPeers(ctx context.Context, session bootPeerSession, plan *bootBGPPeerPlan, lg *zap.Logger) {
 	for _, p := range plan.runtimePeers {
 		if _, ok := plan.pendingPeers[p.Key()]; !ok {
 			continue
 		}
 		if err := session.AddBootPeer(ctx, pendingPeerHold(p)); err != nil {
-			lg.Warn("pending BGP peer saved from the API could not be held administratively down; a dynamic neighbor range that covers its address may admit it",
+			if addr, parseErr := netip.ParseAddr(p.Key()); parseErr == nil {
+				session.ExcludeDynamicAtBoot(netip.PrefixFrom(addr, addr.BitLen()), true)
+			}
+			lg.Warn("could not install an administratively down neighbor for a pending BGP peer; excluding its address from dynamic ranges",
 				zap.String("neighbor", p.Key()), zap.Error(err))
 		}
 	}
