@@ -539,13 +539,16 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
 	}
-	if err := m.recordInventoryOwners(); err != nil {
+	// Nothing writes the entries an earlier run left before the restore,
+	// so one listing of the headend maps serves every record made here.
+	slotsLeft := m.headendSlotsLeft()
+	if err := m.recordInventoryOwners(slotsLeft); err != nil {
 		return nil, err
 	}
 	if cfg.Store != nil {
 		for _, u := range cfg.Store.Unloadable() {
 			reg := Registration{Name: u.Name, Input: u.Input, Scope: u.Scope, Behaviors: u.Behaviors}
-			m.recordStopped(reg, u.Reason)
+			m.recordUnrestoredWith(reg, u.Reason, slotsLeft(u.Name))
 			m.reserveInputDelegation(reg)
 		}
 		regs, _ := cfg.Store.List()
@@ -568,8 +571,8 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 // inventories as not restored. A crash during first publication can leave
 // inventory before the registration manifest exists: this keeps those owners
 // visible and their grants reserved, including when their WASM cannot be
-// loaded.
-func (m *Manager) recordInventoryOwners() error {
+// loaded. slotsLeft reads the slots their headend entries point at.
+func (m *Manager) recordInventoryOwners(slotsLeft func(string) headendSlotsRead) error {
 	for name, scope := range m.localSIDs.inventoryScopes() {
 		m.recordUnrestored(Registration{Name: name, Scope: scope}, fmt.Errorf("local SID inventory awaiting plugin registration"))
 	}
@@ -579,7 +582,8 @@ func (m *Manager) recordInventoryOwners() error {
 	}
 	for owner := range owners {
 		if parsed, ok, e := bpf.ParsePluginOwnerTag(string(owner)); e == nil && ok && parsed.IsBundle() {
-			m.recordStopped(Registration{Name: parsed.Bundle}, fmt.Errorf("forwarding inventory awaiting plugin registration"))
+			m.recordUnrestoredWith(Registration{Name: parsed.Bundle}, fmt.Errorf("forwarding inventory awaiting plugin registration"),
+				slotsLeft(parsed.Bundle))
 		}
 	}
 	return nil
@@ -1525,13 +1529,16 @@ func (m *Manager) Restore(ctx context.Context) error {
 	// were already reserved by ListClaims, which reads behaviors regardless
 	// of version, so routes carrying its codepoint are still withheld from
 	// the built-in appliers.
+	// No plugin writes the entries of one whose manifest would not load,
+	// so one listing serves them all.
+	slotsLeft := m.headendSlotsLeft()
 	for _, u := range m.store.Unloadable() {
 		m.logger.Warn("a stored plugin could not be restored; its state is left in place",
 			zap.String("plugin", u.Name), zap.Error(u.Reason))
 		reg := Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}
 		// The record supplies the policy that was read when the manager was
 		// built, if the manifest can no longer be read.
-		reg = m.recordStopped(reg, u.Reason)
+		reg = m.recordUnrestoredWith(reg, u.Reason, slotsLeft(u.Name))
 		// Reserved when the manager was built, unless the manifest could
 		// not be read then. A plugin restored above, whose files went
 		// missing since, holds its own.
@@ -1634,11 +1641,12 @@ func (m *Manager) recordUnrestored(reg Registration, cause error) Registration {
 }
 
 // recordStopped is recordUnrestored for a plugin whose state stays in the
-// maps after a failure: a failed prune, a restore that failed, a manifest
-// that would not load, forwarding state without a manifest. The slots its
-// headend entries point at stay reserved with the record. Reading them
-// lists the headend maps once per family; it runs on those failures only,
-// not on the paths a running plugin takes.
+// maps after a failure: a failed prune, a restore that failed, a removal
+// that waits for its retry. The slots its headend entries point at stay
+// reserved with the record. Reading them lists the headend maps once per
+// family; it runs on those failures only, not on the paths a running plugin
+// takes. A start records the plugins whose manifest would not load and the
+// owners of forwarding state from one listing instead (headendSlotsLeft).
 func (m *Manager) recordStopped(reg Registration, cause error) Registration {
 	return m.recordUnrestoredWith(reg, cause, m.headendSlotsInUse(reg.Name))
 }
@@ -1699,20 +1707,64 @@ func (m *Manager) headendSlotsInUse(name string) headendSlotsRead {
 				zap.String("plugin", name), zap.Error(err))
 			continue
 		}
-		slots := map[uint32]struct{}{}
-		for _, d := range held {
-			if d.Entry != nil && isPluginHeadendSlot(d.Entry.Mode) {
-				slots[uint32(d.Entry.Mode)] = struct{}{}
-			}
-		}
-		sorted := slices.Sorted(maps.Keys(slots))
-		if af == AFv4 {
-			out.slots.HeadendV4Slots, out.v4 = sorted, true
-		} else {
-			out.slots.HeadendV6Slots, out.v6 = sorted, true
-		}
+		out.set(af, pluginHeadendSlots(held))
 	}
 	return out
+}
+
+// headendSlotsLeft lists the headend maps once, at its first call, and
+// returns what headendSlotsInUse would return for a plugin, from that
+// listing. It is for the records of a start, where many plugins are
+// recorded and nothing writes their entries in between.
+func (m *Manager) headendSlotsLeft() func(name string) headendSlotsRead {
+	var (
+		listed  bool
+		byOwner [2]map[bpf.OwnerTag][]HeadendDesired
+		read    [2]bool
+	)
+	families := [2]AddressFamily{AFv4, AFv6}
+	return func(name string) headendSlotsRead {
+		if !listed {
+			listed = true
+			for i, af := range families {
+				held, err := m.headend.EntriesByOwner(af)
+				if err != nil {
+					m.logger.Warn("could not read the headend entries the stopped plugins left; "+
+						"the slots they use are reserved only as far as their scopes cover them", zap.Error(err))
+					continue
+				}
+				byOwner[i], read[i] = held, true
+			}
+		}
+		var out headendSlotsRead
+		owner := bpf.OwnerPluginBundle(name)
+		for i, af := range families {
+			if read[i] {
+				out.set(af, pluginHeadendSlots(byOwner[i][owner]))
+			}
+		}
+		return out
+	}
+}
+
+// set records the slots read for one family.
+func (r *headendSlotsRead) set(af AddressFamily, slots []uint32) {
+	if af == AFv4 {
+		r.slots.HeadendV4Slots, r.v4 = slots, true
+	} else {
+		r.slots.HeadendV6Slots, r.v6 = slots, true
+	}
+}
+
+// pluginHeadendSlots returns the plugin slots held entries point at, sorted.
+func pluginHeadendSlots(held []HeadendDesired) []uint32 {
+	slots := map[uint32]struct{}{}
+	for _, d := range held {
+		if d.Entry != nil && isPluginHeadendSlot(d.Entry.Mode) {
+			slots[uint32(d.Entry.Mode)] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(slots))
 }
 
 // isUnrestored reports whether name is recorded as unrestored.
