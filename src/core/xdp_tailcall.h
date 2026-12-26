@@ -43,6 +43,8 @@
 
 // Context passed from dispatcher to tail call target via per-CPU map.
 // Dispatcher writes before bpf_tail_call; target reads on entry.
+// The per-CPU array aligns the value. Keep the union at offset 16 so
+// clang can copy a headend entry here with word loads and stores.
 struct tailcall_ctx {
     __u16 l3_offset;        // Distance from packet start to L3 header (14/18/22).
                             // Unused for DISPATCH_HEADEND_L2 (set to 0 by dispatcher).
@@ -54,12 +56,13 @@ struct tailcall_ctx {
                             // from sid_entry.action / headend.mode so the epilogue
                             // doesn't need to switch on dispatch_type for union access.
     __u8  irb_routed;       // 0 = normal, 1 = Symmetric IRB routed handoff; preserves 4-byte alignment for vrf_id
-    __u16 svc_vlan_id;      // DISPATCH_SERVICE_RETURN only: the circuit VLAN the
-                            // front door matched (needed by the End.AD return
-                            // target to key ad_cache_map; the Ethernet-circuit
-                            // l3_offset=0 contract erases it from the offsets).
-                            // Set by tailcall_ctx_set_svc_vlan on every service
-                            // dispatch; stale for other dispatch types.
+    union {
+        // Service return needs the circuit VLAN for the End.AD cache key,
+        // even on an Ethernet circuit with l3_offset = 0.
+        __u16 svc_vlan_id;
+        // Endpoints use this byte until the last local SID of the packet.
+        __u8 csid_end_seen;
+    };
     __u32 vrf_id;           // Ingress VRF (front door), set once at the XDP entry
                             // (xdp_main) before dispatch. Lives outside the union
                             // so the dispatcher's union memcpy preserves it; read
@@ -77,10 +80,22 @@ struct tailcall_ctx {
         // re-lookup is expensive.
         struct headend_entry headend;
     };
-} __attribute__((packed));
+};
 
-// Keep struct tailcall_ctx pinned to the SDK v6 ABI size.
-_Static_assert(sizeof(struct tailcall_ctx) == 224,
-               "tailcall_ctx size must stay 224 bytes");
+// A plugin built with the packed definition reads these same bytes.
+_Static_assert(sizeof(struct tailcall_ctx) == 224 && _Alignof(struct tailcall_ctx) == 4,
+               "tailcall_ctx must stay 224 bytes and 4-byte aligned");
+_Static_assert(__builtin_offsetof(struct tailcall_ctx, l3_offset) == 0 &&
+               __builtin_offsetof(struct tailcall_ctx, dispatch_type) == 2 &&
+               __builtin_offsetof(struct tailcall_ctx, inner_proto) == 3 &&
+               __builtin_offsetof(struct tailcall_ctx, slot) == 4 &&
+               __builtin_offsetof(struct tailcall_ctx, irb_routed) == 5 &&
+               __builtin_offsetof(struct tailcall_ctx, svc_vlan_id) == 6 &&
+               __builtin_offsetof(struct tailcall_ctx, csid_end_seen) == 6 &&
+               __builtin_offsetof(struct tailcall_ctx, vrf_id) == 8 &&
+               __builtin_offsetof(struct tailcall_ctx, flow_hash) == 12 &&
+               __builtin_offsetof(struct tailcall_ctx, sid_entry) == 16 &&
+               __builtin_offsetof(struct tailcall_ctx, headend) == 16,
+               "tailcall_ctx offsets must match the SDK");
 
 #endif // XDP_TAILCALL_H
