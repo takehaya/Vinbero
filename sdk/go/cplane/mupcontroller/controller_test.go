@@ -271,3 +271,15 @@ var testGrants = cplane.Grants{
 	Capabilities:    []string{cplane.CapabilityHeadend, cplane.CapabilityMUP},
 	HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.0.2.0/24")},
 }
+
+func TestMUPRequestsSessionWithdrawalsOnRefusal(t *testing.T) {
+	r := &recorder{}
+	c, err := New(inputConfig(`,"observe_only":false`), testGrants, r, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Update(replay(fixtures(t, 256)))
+	if len(r.sets) != 1 || !r.sets[0].PruneMUPOnRefusal {
+		t.Fatal("missing withdrawal request")
+	}
+}

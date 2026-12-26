@@ -163,7 +163,7 @@ func (c *Controller) reconcile() {
 	for _, issue := range status.Issues {
 		c.log(cplane.LogWarn, fmt.Sprintf("%s: %s: %s", issue.Rule, issue.Code, issue.Reason))
 	}
-	set := cplane.Composition{Revision: status.Revision}
+	set := cplane.Composition{Revision: status.Revision, PruneMUPOnRefusal: true}
 	c.down.Range(func(pair resolve.Pair[mup.ST1, mup.ISD]) {
 		entry, err := mup.BuildDownlink(pair, c.downContext)
 		if err != nil {
@@ -211,7 +211,7 @@ func (c *Controller) reconcile() {
 		c.dropOutOfScope(&set)
 	}
 	if !c.observeOnly {
-		if err := c.client.ApplyComposition(set); err != nil {
+		if err := c.client.ApplyComposition(set); !cplane.Accepted(err) {
 			c.log(cplane.LogWarn, fmt.Sprintf("revision %d apply failed: %v", set.Revision, err))
 			return
 		}

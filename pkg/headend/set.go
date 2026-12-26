@@ -158,9 +158,8 @@ func (r Result) Total() int { return r.Created + r.Updated + r.Pruned }
 // and entries are applied in sorted order so a retry repeats the same
 // sequence rather than a map-iteration reshuffle.
 //
-// Leases are taken for the whole declared set before anything is written,
-// so a set overlapping another owner's key is rejected before it has
-// changed the data plane.
+// A quota, lease or ownership refusal still removes omitted entries.
+// It writes no additions or replacements. Malformed sets change nothing.
 //
 // This function keeps no state, so every call is a full apply: it reads
 // what the owner holds from the maps and rewrites every declared entry.
@@ -171,6 +170,7 @@ func ApplySet(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, af Famil
 }
 
 type familySet struct {
+	group   bool // full fallback for an atomic group replacement
 	af      Family
 	desired []Desired
 	byID    map[ID]*bpf.HeadendEntry
@@ -263,10 +263,13 @@ func prepareFamilySets(ops MapOps, sets []familySet, quota int, held heldCount) 
 		if err := prepareFamilySet(ops, &sets[i], &present); err != nil {
 			return err
 		}
+		total += len(sets[i].keys)
+	}
+	// A policy refusal can still apply removals. Validate every family first.
+	for i := range sets {
 		if err := enforceCapacity(ops, sets[i].af, len(sets[i].keys)); err != nil {
 			return err
 		}
-		total += len(sets[i].keys)
 	}
 	if quota < 0 {
 		return nil
@@ -342,7 +345,7 @@ type CapacityOps interface {
 }
 
 // enforceCapacity refuses an owner holding more entries of a family than
-// its map can hold, whatever its quota, before anything is written. The
+// its map can hold, whatever its quota, before any additions. The
 // map is shared by every writer, so such a set could only be written in
 // part, filling the map for all of them on the way, and its every retry
 // would write the same part again.
@@ -369,7 +372,7 @@ func enforceEntryQuota(total, quota int) error {
 	return nil
 }
 
-// checkSetOwnership refuses the apply before it writes anything when a key
+// checkSetOwnership prevents new values from being written when a key
 // it is about to write belongs to someone else. A key a diff leaves alone
 // is the owner's by its record; its lease is still checked when the apply
 // takes the leases of the whole declared set.
@@ -455,10 +458,9 @@ func applySets(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []
 	return res, err
 }
 
-// applyFamilySets reserves every declared key before pruning either
-// family. A single-family caller still counts retained keys in the other
-// family, through held. A set with a base is applied as a diff against it;
-// one without is applied in full.
+// applyFamilySets checks the entire declaration before applying it.
+// A failed group replacement must preserve the previous group, even when
+// ApplyDelta had to fall back to the complete set.
 //
 // touched reports whether a failure came after the apply began to change
 // the maps. Before that the maps are as they were; after it, what the
@@ -470,17 +472,22 @@ func applyFamilySets(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, s
 	if ops == nil {
 		return res, false, errors.New("apply headend set: nil map ops")
 	}
-	if err := prepareFamilySets(ops, sets, quota, held); err != nil {
+	err = prepareFamilySets(ops, sets, quota, held)
+	var over *ownership.QuotaError
+	if err != nil && !errors.As(err, &over) {
 		return res, false, err
 	}
 	for i := range sets {
 		sets[i].planWrites()
 	}
-	if err := checkSetOwnership(ops, leases, owner, sets); err != nil {
-		return res, false, err
+	if err == nil {
+		err = checkSetOwnership(ops, leases, owner, sets)
 	}
-	if err := takeSetLeases(ops, leases, owner, sets); err != nil {
-		return res, false, err
+	if err == nil {
+		err = takeSetLeases(ops, leases, owner, sets)
+	}
+	if err != nil {
+		return pruneRefused(ops, leases, owner, sets, err, over != nil)
 	}
 	if err := pruneStaleHeadends(ops, leases, owner, sets, &res); err != nil {
 		return res, true, err
@@ -491,12 +498,89 @@ func applyFamilySets(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, s
 	return res, false, nil
 }
 
+// pruneRefused trusts only the omission of a key from a valid set. A
+// read failure is not a policy decision. Report it without changing maps.
+func pruneRefused(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet, refusal error, over bool) (res Result, touched bool, err error) {
+	group := len(sets) > 0 && sets[0].group
+	if !over && (group || (!errors.Is(refusal, bpf.ErrEntryOwnerMismatch) && !errors.Is(refusal, ownership.ErrLeaseHeld))) {
+		return res, false, refusal
+	}
+	if err := planSetRemovals(ops, owner, sets); err != nil {
+		return res, false, errors.Join(refusal, err)
+	}
+	if !hasRemovals(sets) {
+		return res, false, refusal
+	}
+	var shrink bool
+	if over {
+		shrink, err = onlyRemoves(ops, sets)
+		if err != nil {
+			return res, false, errors.Join(refusal, err)
+		}
+	}
+	if shrink {
+		// The quota was lowered. Retake leases for the unchanged entries,
+		// but never rewrite them or add a new key above the limit.
+		for i := range sets {
+			sets[i].write = nil
+		}
+		refusal = takeSetLeases(ops, leases, owner, sets)
+		if refusal == nil {
+			for _, x := range sets {
+				res.Unchanged += len(x.keys)
+			}
+		}
+	}
+	if group && refusal != nil {
+		return res, false, refusal
+	}
+	err = pruneStaleHeadends(ops, leases, owner, sets, &res)
+	return res, true, errors.Join(refusal, err)
+}
+
+func hasRemovals(sets []familySet) bool {
+	for _, x := range sets {
+		if len(x.stale) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// A full apply has no record to compare with. Read the retained values
+// only when a shrinking set would otherwise exceed the quota.
+func onlyRemoves(ops MapOps, sets []familySet) (bool, error) {
+	for _, x := range sets {
+		for _, k := range x.write {
+			if x.base != nil || !x.holds(k) {
+				return false, nil
+			}
+		}
+	}
+	for _, x := range sets {
+		if len(x.write) == 0 {
+			continue
+		}
+		entries, err := listEntries(ops, x.af)
+		if err != nil {
+			return false, err
+		}
+		for _, k := range x.write {
+			if entries[k] == nil || *entries[k] != *x.byID[k] {
+				return false, nil
+			}
+		}
+	}
+	return true, nil
+}
+
 // takeSetLeases leases every declared key and works out what each family
 // prunes. On failure it releases what it took.
 func takeSetLeases(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, sets []familySet) error {
 	rollback := func() {
-		for _, x := range sets {
+		for i, x := range sets {
 			releaseAll(leases, x.af, x.taken, owner)
+			sets[i].taken = nil
 		}
 	}
 	for i := range sets {
@@ -509,12 +593,19 @@ func takeSetLeases(ops MapOps, leases *ownership.Leases, owner bpf.OwnerTag, set
 			}
 		}
 	}
+	if err := planSetRemovals(ops, owner, sets); err != nil {
+		rollback()
+		return err
+	}
+	return nil
+}
+
+func planSetRemovals(ops MapOps, owner bpf.OwnerTag, sets []familySet) error {
 	for i := range sets {
-		if sets[i].base == nil {
+		if sets[i].base == nil && sets[i].current == nil {
 			var err error
 			sets[i].current, err = ownedIDs(ops, owner, sets[i].af)
 			if err != nil {
-				rollback()
 				return err
 			}
 		}

@@ -58,7 +58,7 @@ func (r *Reconciler) ApplyDelta(owner bpf.OwnerTag, since Stamp, changes []Chang
 	recs, ok := r.deltaBase(owner, since)
 	if !ok {
 		v4, v6 := full()
-		res, touched, err := r.applyRecorded(owner, []familySet{{af: AFv4, desired: v4}, {af: AFv6, desired: v6}}, quota)
+		res, touched, err := r.applyRecorded(owner, []familySet{{af: AFv4, desired: v4, group: true}, {af: AFv6, desired: v6, group: true}}, quota)
 		switch {
 		case err != nil && touched:
 			return res, 0, &changedMapsError{err}
@@ -209,6 +209,10 @@ func (d *deltaApply) plan(c Change, key ID) {
 // checkQuota refuses an owner total after the delta above quota, or a
 // family above its map's capacity.
 func (d *deltaApply) checkQuota(quota int) error {
+	// A lower limit must not prevent the owner from shedding entries.
+	if len(d.write[AFv4])+len(d.write[AFv6]) == 0 && !d.empty() {
+		return nil
+	}
 	total := 0
 	for _, af := range []Family{AFv4, AFv6} {
 		rec := d.recs[af]

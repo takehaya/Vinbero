@@ -454,3 +454,37 @@ func TestApplyDeltaLateRefusalReleasesItsLeases(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyDeltaRemovesAboveALoweredQuota(t *testing.T) {
+	m := newCountedMaps()
+	r, _ := newRecordingReconciler(t, m)
+	var calls int
+	_, stamp, err := r.ApplyDelta(ownerA, 0, nil, 3, fullOf(declare(1, 2, 3), &calls))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.ApplyDelta(ownerA, stamp, []Change{drop4("10.0.0.3/32"), put4("10.0.0.1/32", 9)}, 1, fullOf(nil, &calls)); err == nil {
+		t.Fatal("allowed a changed value over quota")
+	}
+	res, _, err := r.ApplyDelta(ownerA, stamp, []Change{drop4("10.0.0.3/32")}, 1, fullOf(nil, &calls))
+	if err != nil || res.Pruned != 1 || calls != 1 {
+		t.Fatalf("shrink: %+v, %v, %d full calls", res, err, calls)
+	}
+}
+
+// A group fallback still has to replace the group as a unit. Only a
+// replacement that removes entries and changes nothing else may shrink
+// above a lowered limit.
+func TestApplyDeltaFallbackRefusesMixedChangesAboveQuota(t *testing.T) {
+	m := newCountedMaps()
+	r, _ := newRecordingReconciler(t, m)
+	mustApply(t, r, ownerA, declare(1, 2, 3), 3)
+	r.ForgetApplied(ownerA)
+	calls := 0
+	if res, _, err := r.ApplyDelta(ownerA, 0, nil, 1, fullOf(declare(7, 2), &calls)); err == nil || res.Pruned != 0 || ChangedMaps(err) {
+		t.Fatalf("refused group: %+v, %v", res, err)
+	}
+	if res, _, err := r.ApplyDelta(ownerA, 0, nil, 1, fullOf(declare(1, 2), &calls)); err != nil || res.Pruned != 1 || calls != 2 {
+		t.Fatalf("removal: %+v, %v", res, err)
+	}
+}

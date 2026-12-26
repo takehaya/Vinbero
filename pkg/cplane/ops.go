@@ -1620,7 +1620,7 @@ func ValidateChunkInScope(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk, sco
 // transaction was opened for.
 func checkChunkKind(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 	var unexpected []string
-	if (compositionCount(msg) > 0 || msg.DesiredRevision != 0) && kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
+	if (compositionCount(msg) > 0 || msg.DesiredRevision != 0 || msg.PruneMupOnRefusal) && kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
 		unexpected = append(unexpected, "composition outputs")
 	}
 	if len(msg.GetHeadendEntries()) > 0 &&
