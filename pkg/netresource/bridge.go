@@ -51,6 +51,11 @@ func (m *ResourceManager) CreateBridge(name string, bdID uint16, members []strin
 	if existing != nil {
 		ifindex, err = m.adoptBridgeDevice(existing, name, &plan)
 	} else {
+		if !known {
+			if err := refuseTemplateName("bridge", name); err != nil {
+				return 0, err
+			}
+		}
 		done = "creating"
 		ifindex, err = m.createBridgeNetlink(name, &plan)
 	}

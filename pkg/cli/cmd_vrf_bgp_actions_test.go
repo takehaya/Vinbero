@@ -75,17 +75,21 @@ func TestVrfBgpBindReportsServerRefusal(t *testing.T) {
 	}
 }
 
-// unbind reports the VRFs the server could not remove and exits non-zero.
+// unbind reports the VRFs the server could not remove on stderr and exits
+// non-zero.
 func TestVrfBgpUnbindReportsErrors(t *testing.T) {
 	unbind := &rpc[v1.VrfBgpUnbindRequest, v1.VrfBgpUnbindResponse]{procedure: vinberov1connect.VrfBgpServiceVrfBgpUnbindProcedure}
 	run := vinberoCLI(t, unbind)
 	unbind.resp = &v1.VrfBgpUnbindResponse{Errors: []*v1.OperationError{{TriggerPrefix: "tenant-a", Reason: "still referenced"}}}
-	out, _, err := run("vrf-bgp", "unbind", "--vrf", "tenant-a")
+	out, errOut, err := run("vrf-bgp", "unbind", "--vrf", "tenant-a")
 	if err == nil {
 		t.Fatalf("unbind reported success: stdout=%q", out)
 	}
-	if out != "error: tenant-a: still referenced\n" {
-		t.Errorf("stdout = %q, want the failing VRF named", out)
+	if errOut != "error: tenant-a: still referenced\n" {
+		t.Errorf("stderr = %q, want the failing VRF named", errOut)
+	}
+	if out != "" {
+		t.Errorf("stdout = %q, want the error on stderr only", out)
 	}
 }
 
