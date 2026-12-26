@@ -149,7 +149,17 @@ type mupDSDEntry struct {
 type mupSessionPath struct {
 	mupPathOrigin
 	route     bgp.MUPRoute
+	endpoint  netip.Addr
 	ownLayout mupArgsLayout
+}
+
+// Only these inputs affect Args.Mob.Session. Resolution, source selection
+// and retries still run when the session can reuse the composed SID.
+type mupComposition struct {
+	base             string
+	endpoint         netip.Addr
+	teid             uint32
+	offset, qfi, rqi uint8
 }
 
 // mupSessionState holds a session route (T1ST or T2ST) plus the SID currently
@@ -216,14 +226,16 @@ type mupSessionState struct {
 	uePrefix string
 	// t1stPeers / t2stPeers are the session's group (mupSlotTable): the
 	// sessions that share its data-plane key, itself included.
-	t1stPeers map[mupT1STKey]struct{}
-	t2stPeers map[mupT2STKey]struct{}
-	// anchorFiled records that a T2ST is among its RD's anchors
+	t1stPeers   map[mupT1STKey]struct{}
+	t2stPeers   map[mupT2STKey]struct{}
+	composition mupComposition
+	composedSID string
+	// anchor records that a T2ST is among its RD's anchors
 	// (mupRDIndex). seeking and seekTEID record how a T1ST is filed among
 	// its RD's downlinks that seek an anchor.
-	anchorFiled bool
-	seeking     bool
-	seekTEID    uint32
+	anchor   *mupAnchor
+	seeking  bool
+	seekTEID uint32
 }
 
 // putMUPSessionPath records p as its source's path of an existing session.
@@ -663,7 +675,7 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 		rr.SRv6SID = ""
 		r = &rr
 	}
-	p := mupSessionPath{mupPathOrigin: o, route: *r, ownLayout: a.mupT1STOwnLayout(r, endpoint)}
+	p := mupSessionPath{mupPathOrigin: o, endpoint: endpoint, route: *r, ownLayout: a.mupT1STOwnLayout(r, endpoint)}
 	// The session is updated in place on a re-advertise so installedSID is
 	// preserved; reconcile then no-ops when the resolved SID is unchanged
 	// (the data plane must not churn on a BGP refresh or current=true replay).
@@ -746,7 +758,7 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 	}
 	a.reseekMUPT1ST(key, st)
 	r := &st.route
-	endpoint, _ := netip.ParseAddr(r.Endpoint) // validated in applyMUPT1ST
+	endpoint := st.endpoint
 
 	composed, offset, ok := a.composeMUPT1ST(st, endpoint)
 	if !ok {
@@ -866,6 +878,10 @@ func (a *Applier) composeMUPT1ST(st *mupSessionState, endpoint netip.Addr) (stri
 		return "", 0, false
 	}
 
+	args := mupComposition{base: base, endpoint: endpoint, teid: r.TEID, offset: layout.offset, qfi: r.QFI, rqi: r.RQI}
+	if args == st.composition {
+		return st.composedSID, layout.offset, true
+	}
 	// GTP6 args carry only TEID+QFI (the gNB IPv6 lives in the End.M.GTP6.E aux);
 	// GTP4 args also carry the gNB IPv4 destination.
 	var composed string
@@ -884,6 +900,7 @@ func (a *Applier) composeMUPT1ST(st *mupSessionState, endpoint netip.Addr) (stri
 		}
 		return "", 0, false
 	}
+	st.composition, st.composedSID = args, composed
 	return composed, layout.offset, true
 }
 
@@ -1152,7 +1169,8 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 		a.reconcileMUPT1STGroupsOf(moved)
 		return
 	}
-	if ep, err := netip.ParseAddr(r.Endpoint); err != nil || ep.IsUnspecified() {
+	endpoint, err := netip.ParseAddr(r.Endpoint)
+	if err != nil || endpoint.IsUnspecified() {
 		// The unspecified address names no UPF: the data plane keys no uplink
 		// on it, and it is no anchor for the GTP4 source embed.
 		a.logger.Error("unusable MUP T2ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
@@ -1169,7 +1187,7 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 		rr.SRv6SID = ""
 		r = &rr
 	}
-	p := mupSessionPath{mupPathOrigin: o, route: *r}
+	p := mupSessionPath{mupPathOrigin: o, endpoint: endpoint, route: *r}
 	// The session is updated in place on a re-advertise so installedSID (and
 	// the gate reference it implies) is preserved; reconcile no-ops when the
 	// resolved SID is unchanged, so a BGP refresh never re-acquires the gate.
@@ -1237,7 +1255,7 @@ func (a *Applier) withdrawMUPT2ST(key mupT2STKey, st *mupSessionState) []mupT1ST
 // It reports false when a write failed and the session stayed where it was.
 func (a *Applier) rekeyMUPT2ST(st *mupSessionState, inst uint32) bool {
 	r := &st.route
-	endpoint, _ := netip.ParseAddr(r.Endpoint) // validated at apply time
+	endpoint := st.endpoint
 	dp := a.mupT2STDataPlane(endpoint, r.Endpoint)
 	owner := bpf.OwnerBGPMUP(a.localASN, r.RD)
 	fteid := newMUPFTEID(endpoint, r.TEID, r.TEIDLen)
@@ -1473,7 +1491,7 @@ func (a *Applier) reconcileMUPT2ST(key mupT2STKey) bool {
 		return a.mupFailed()
 	}
 	r := &st.route
-	endpoint, _ := netip.ParseAddr(r.Endpoint) // validated in applyMUPT2ST
+	endpoint := st.endpoint
 	dp := a.mupT2STDataPlane(endpoint, r.Endpoint)
 	gateOwner := bpf.OwnerBGPMUPGate(a.localASN)
 	sid := a.resolveDirectSID(r)
@@ -1557,7 +1575,7 @@ func (a *Applier) standbyMUPT2ST(st *mupSessionState) (standby, ok bool) {
 		return false, true
 	}
 	r := &st.route
-	endpoint, _ := netip.ParseAddr(r.Endpoint)
+	endpoint := st.endpoint
 	slot := mupT2STSlot{instance: st.instance, fteid: newMUPFTEID(endpoint, r.TEID, r.TEIDLen)}
 	holder, blocked := a.mupSlots.t2stBlocked(slot, a.mupSessionOwner(st), mupT2STKeyOf(r))
 	if !blocked {
@@ -1599,7 +1617,7 @@ func (a *Applier) syncMUPT2STVRF(st *mupSessionState, dp mupT2STDataPlane, gateO
 
 func (a *Applier) programMUPT2STUplink(st *mupSessionState, dp mupT2STDataPlane, gateOwner bpf.OwnerTag, entry *bpf.HeadendEntry) bool {
 	r := &st.route
-	endpoint, _ := netip.ParseAddr(r.Endpoint)
+	endpoint := st.endpoint
 	owner := bpf.OwnerBGPMUP(a.localASN, r.RD)
 	if st.installedSID != "" {
 		// SID changed (a different DSD now resolves) or the source did (the
@@ -1644,7 +1662,7 @@ func (a *Applier) programMUPT2STUplink(st *mupSessionState, dp mupT2STDataPlane,
 // retry; an entry another owner holds counts as removed.
 func (a *Applier) uninstallMUPT2ST(st *mupSessionState) bool {
 	r := &st.route
-	endpoint, _ := netip.ParseAddr(r.Endpoint)
+	endpoint := st.endpoint
 	dp := a.mupT2STDataPlane(endpoint, r.Endpoint)
 	if st.installedSID != "" {
 		// An entry another owner holds now is not this session's to remove

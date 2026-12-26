@@ -1,60 +1,96 @@
 package apply
 
 import (
+	"container/heap"
 	"net/netip"
-	"slices"
-
-	"github.com/takehaya/vinbero/pkg/bgp"
 )
 
-// The GTP4 downlink source embed (mupGTP4DownlinkSrc) takes the UPF IPv4
-// anchor of a downlink without a usable IPv4 Source Address from the T2STs of
-// its RD: the IPv4 endpoint of the one whose TEID prefix covers the
-// downlink's TEID, the longest prefix first and the lowest endpoint among
-// equals. mupRDIndex keeps what that choice needs per RD, so that choosing an
-// anchor costs the same however many sessions the RD has, and finding the
-// downlinks whose anchor an uplink changes looks only at those its TEID
-// prefix covers:
-//
-//   - anchors holds the endpoints of the RD's T2STs (withdrawn ones are no
-//     anchor) by TEID prefix, parsed and sorted, so the anchor for a TEID is
-//     the first endpoint of the longest prefix that has one.
-//   - seekers holds the downlinks whose source embed looks for an anchor by
-//     the same TEID prefixes, for each prefix length an uplink of the RD has
-//     had, so the downlinks an uplink of one TEID prefix may anchor are one
-//     lookup.
-//   - t1st holds every downlink of the RD, for a change of its binding.
-//
-// An uplink that is advertised again changes nothing here, so it evaluates no
-// downlink; one that arrives or goes evaluates only the downlinks whose anchor
-// it changes.
+// A downlink that needs a GTP4 anchor looks up its TEID in its RD's
+// binary prefix tree. Each node holds the IPv4 endpoints of exactly that
+// prefix. Leaves also hold all the downlinks seeking that TEID. A change
+// follows at most 32 edges, plus the paths to any affected downlinks.
 type mupRDIndex struct {
-	t1st map[mupT1STKey]struct{}
-	// anchors maps a TEID prefix to the endpoints of the T2STs with that
-	// prefix, one per T2ST (two TEIDs that differ past the prefix length
-	// can share an endpoint), in ascending order. anchorLens counts the
-	// T2STs per prefix length.
-	anchors    map[mupTEIDPrefix][]netip.Addr
-	anchorLens [33]int
-	// seekTEID is the TEID of each downlink that seeks an anchor; seekers
-	// files them by TEID prefix for each length in seekLens.
-	seekTEID map[mupT1STKey]uint32
-	seekers  map[mupTEIDPrefix]map[mupT1STKey]struct{}
-	seekLens uint64
+	t1st map[mupT1STKey]struct{} // all downlinks, for a binding change
+	root *mupTEIDNode
 }
 
-// mupTEIDPrefix is the first bits bits of a TEID (the rest zero).
-type mupTEIDPrefix struct {
-	teid uint32
-	bits uint8
+type mupTEIDNode struct {
+	child   [2]*mupTEIDNode
+	anchors mupAnchors
+	seekers map[mupT1STKey]struct{}
+	// open means at least one seeker here depends on an ancestor for
+	// its anchor. A more specific anchor hides the whole subtree.
+	open bool
 }
 
-func newMUPTEIDPrefix(teid uint32, bits uint8) mupTEIDPrefix {
-	return mupTEIDPrefix{teid: maskMUPTEID(teid, bits), bits: bits}
+// An uplink remembers its position so removing it need not search even
+// when many uplinks share one prefix (including two with the same endpoint).
+type mupAnchor struct {
+	ep    netip.Addr
+	index int
 }
 
-func (x *mupRDIndex) empty() bool {
-	return len(x.t1st) == 0 && len(x.anchors) == 0
+type mupAnchors []*mupAnchor
+
+func (h mupAnchors) Len() int           { return len(h) }
+func (h mupAnchors) Less(i, j int) bool { return h[i].ep.Less(h[j].ep) }
+func (h mupAnchors) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+func (h *mupAnchors) Push(v any) {
+	a := v.(*mupAnchor)
+	a.index = len(*h)
+	*h = append(*h, a)
+}
+func (h *mupAnchors) Pop() any {
+	last := len(*h) - 1
+	a := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	return a
+}
+
+func (n *mupTEIDNode) first(fallback netip.Addr) netip.Addr {
+	if len(n.anchors) != 0 {
+		return n.anchors[0].ep
+	}
+	return fallback
+}
+
+func (n *mupTEIDNode) exposed() bool { return n != nil && n.open }
+
+// edit visits one prefix, passing the best less-specific endpoint to f.
+// On the way back it prunes empty nodes and records which branches a
+// change higher up can affect. The high bit is the next edge at each step.
+func (n *mupTEIDNode) edit(teid uint32, bits uint8, fallback netip.Addr, f func(*mupTEIDNode, netip.Addr)) *mupTEIDNode {
+	if n == nil {
+		n = &mupTEIDNode{}
+	}
+	if bits == 0 {
+		f(n, fallback)
+	} else {
+		i := teid >> 31
+		n.child[i] = n.child[i].edit(teid<<1, bits-1, n.first(fallback), f)
+	}
+	if len(n.anchors) == 0 && len(n.seekers) == 0 && n.child == [2]*mupTEIDNode{} {
+		return nil
+	}
+	n.open = len(n.anchors) == 0 && (len(n.seekers) > 0 || n.child[0].exposed() || n.child[1].exposed())
+	return n
+}
+
+// affected returns only the downlinks that use this prefix or its fallback.
+func (n *mupTEIDNode) affected(keys []mupT1STKey) []mupT1STKey {
+	for k := range n.seekers {
+		keys = append(keys, k)
+	}
+	for _, c := range n.child {
+		if c.exposed() {
+			keys = c.affected(keys)
+		}
+	}
+	return keys
 }
 
 // mupRD returns rd's index, made when create is set.
@@ -71,7 +107,7 @@ func (a *Applier) mupRD(rd string, create bool) *mupRDIndex {
 }
 
 func (a *Applier) dropMUPRDIfEmpty(rd string, x *mupRDIndex) {
-	if x.empty() {
+	if len(x.t1st) == 0 && x.root == nil {
 		delete(a.mupByRD, rd)
 	}
 }
@@ -80,140 +116,63 @@ func (a *Applier) dropMUPRDIfEmpty(rd string, x *mupRDIndex) {
 // given TEID: the lowest endpoint among the T2STs of the longest TEID prefix
 // that covers it.
 func (a *Applier) mupT2STAnchor(rd string, teid uint32) (netip.Addr, bool) {
-	x := a.mupByRD[rd]
-	if x == nil {
-		return netip.Addr{}, false
-	}
-	return x.anchorFor(teid, 0)
-}
-
-// anchorFor is mupT2STAnchor among the prefixes of at least minBits bits.
-func (x *mupRDIndex) anchorFor(teid uint32, minBits uint8) (netip.Addr, bool) {
-	for bits := 32; bits >= int(minBits); bits-- {
-		if x.anchorLens[bits] == 0 {
-			continue
-		}
-		if eps := x.anchors[newMUPTEIDPrefix(teid, uint8(bits))]; len(eps) > 0 {
-			return eps[0], true
+	var best netip.Addr
+	if x := a.mupByRD[rd]; x != nil {
+		for n := x.root; n != nil; {
+			best = n.first(best)
+			n = n.child[teid>>31]
+			teid <<= 1
 		}
 	}
-	return netip.Addr{}, false
+	return best, best.IsValid()
 }
 
-// mupT2STAnchorAddr returns the endpoint a T2ST anchors downlinks with:
-// only IPv4 endpoints of a TEID prefix of at most 32 bits are anchors.
-func mupT2STAnchorAddr(key mupT2STKey) (netip.Addr, bool) {
-	if key.teidLen > 32 {
-		return netip.Addr{}, false
-	}
-	ep, err := netip.ParseAddr(key.endpoint)
-	if err != nil || !ep.Is4() {
-		return netip.Addr{}, false
-	}
-	return ep, true
-}
-
-// addMUPT2STAnchor files a T2ST that is not withdrawn among its RD's
-// anchors, once. It returns the downlinks whose anchor this changes.
-func (a *Applier) addMUPT2STAnchor(key mupT2STKey, st *mupSessionState) []mupT1STKey {
-	ep, ok := mupT2STAnchorAddr(key)
-	if !ok || st.anchorFiled {
-		return nil
-	}
-	st.anchorFiled = true
+// editMUPAnchor compares the effective address, including the fallback,
+// before visiting any seekers. Changing the winning prefix alone does
+// not change the source embedded in the downlink.
+func (a *Applier) editMUPAnchor(key mupT2STKey, change func(*mupAnchors)) []mupT1STKey {
 	x := a.mupRD(key.rd, true)
-	if x.anchors == nil {
-		x.anchors = make(map[mupTEIDPrefix][]netip.Addr)
-	}
-	p := newMUPTEIDPrefix(key.teid, key.teidLen)
-	eps := x.anchors[p]
-	i, found := slices.BinarySearchFunc(eps, ep, netip.Addr.Compare)
-	x.anchors[p] = slices.Insert(eps, i, ep)
-	x.anchorLens[p.bits]++
-	if i > 0 || found {
-		return nil // the first endpoint of the prefix stays
-	}
-	return a.mupAnchorMoved(key.rd, x, p)
-}
-
-// dropMUPT2STAnchor takes a T2ST out of its RD's anchors, when it is filed.
-// It returns the downlinks whose anchor this changes.
-func (a *Applier) dropMUPT2STAnchor(key mupT2STKey, st *mupSessionState) []mupT1STKey {
-	if !st.anchorFiled {
-		return nil
-	}
-	st.anchorFiled = false
-	ep, _ := mupT2STAnchorAddr(key)
-	x := a.mupRD(key.rd, false)
-	p := newMUPTEIDPrefix(key.teid, key.teidLen)
-	eps := x.anchors[p]
-	i, found := slices.BinarySearchFunc(eps, ep, netip.Addr.Compare)
-	if !found {
-		return nil
-	}
-	eps = slices.Delete(eps, i, i+1)
-	x.anchorLens[p.bits]--
-	if len(eps) == 0 {
-		delete(x.anchors, p)
-	} else {
-		x.anchors[p] = eps
-	}
 	var moved []mupT1STKey
-	if i == 0 && (len(eps) == 0 || eps[0] != ep) {
-		moved = a.mupAnchorMoved(key.rd, x, p)
-	}
+	x.root = x.root.edit(key.teid, key.teidLen, netip.Addr{}, func(n *mupTEIDNode, fallback netip.Addr) {
+		before := n.first(fallback)
+		change(&n.anchors)
+		if before == n.first(fallback) {
+			return
+		}
+		if _, ok := a.mupGTP4SrcPrefixForRD(key.rd); ok {
+			moved = n.affected(nil)
+		}
+	})
 	a.dropMUPRDIfEmpty(key.rd, x)
 	return moved
 }
 
-// mupAnchorMoved returns the downlinks of rd that take their anchor from the
-// TEID prefix p, whose first endpoint has just changed: those p covers and
-// no longer prefix with an endpoint covers. Only downlinks whose RD's binding
-// embeds the anchor are looked at; a binding change evaluates every
-// downlink of the RD (ReconcileMUPGTP4SrcForRD).
-func (a *Applier) mupAnchorMoved(rd string, x *mupRDIndex, p mupTEIDPrefix) []mupT1STKey {
-	if _, ok := a.mupGTP4SrcPrefixForRD(rd); !ok {
+func (a *Applier) addMUPT2STAnchor(key mupT2STKey, st *mupSessionState) []mupT1STKey {
+	ep := st.endpoint
+	if key.teidLen > 32 || !ep.Is4() || st.anchor != nil {
 		return nil
 	}
-	x.fileSeekers(p.bits)
-	var moved []mupT1STKey
-	for k := range x.seekers[p] {
-		if _, longer := x.anchorFor(x.seekTEID[k], p.bits+1); !longer {
-			moved = append(moved, k)
-		}
-	}
-	return moved
+	st.anchor = &mupAnchor{ep: ep}
+	return a.editMUPAnchor(key, func(h *mupAnchors) { heap.Push(h, st.anchor) })
 }
 
-// fileSeekers files every seeking downlink of the RD under its bits-bit
-// TEID prefix, the first time an uplink of that prefix length changes the
-// anchors. The files are kept while the RD has downlinks, so a prefix
-// length costs this walk once.
-func (x *mupRDIndex) fileSeekers(bits uint8) {
-	if x.seekLens&(1<<bits) != 0 {
-		return
+func (a *Applier) dropMUPT2STAnchor(key mupT2STKey, st *mupSessionState) []mupT1STKey {
+	if st.anchor == nil {
+		return nil
 	}
-	x.seekLens |= 1 << bits
-	for k, teid := range x.seekTEID {
-		x.fileSeeker(k, newMUPTEIDPrefix(teid, bits))
-	}
-}
-
-func (x *mupRDIndex) fileSeeker(k mupT1STKey, p mupTEIDPrefix) {
-	if x.seekers == nil {
-		x.seekers = make(map[mupTEIDPrefix]map[mupT1STKey]struct{})
-	}
-	addToSet(&x.seekers, p, k)
+	i := st.anchor.index
+	st.anchor = nil
+	return a.editMUPAnchor(key, func(h *mupAnchors) { heap.Remove(h, i) })
 }
 
 // mupT1STSeeks reports whether the GTP4 source embed of a downlink takes its
 // anchor from a T2ST: a GTP4 session without a usable IPv4 Source Address
 // (mupGTP4DownlinkSrc).
-func mupT1STSeeks(r *bgp.MUPRoute) bool {
-	if ep, err := netip.ParseAddr(r.Endpoint); err != nil || !ep.Is4() {
+func mupT1STSeeks(st *mupSessionState) bool {
+	if !st.endpoint.Is4() {
 		return false
 	}
-	_, own := mupT1STSourceV4(r)
+	_, own := mupT1STSourceV4(&st.route)
 	return !own
 }
 
@@ -231,7 +190,7 @@ func (a *Applier) indexMUPT1ST(key mupT1STKey, st *mupSessionState) {
 // route it is (the path that comes first) may have changed. Every change of
 // that route is followed by an evaluation of the session, which calls this.
 func (a *Applier) reseekMUPT1ST(key mupT1STKey, st *mupSessionState) {
-	seeks := mupT1STSeeks(&st.route)
+	seeks := mupT1STSeeks(st)
 	teid := st.route.TEID
 	if seeks == st.seeking && (!seeks || teid == st.seekTEID) {
 		return
@@ -247,24 +206,18 @@ func (a *Applier) reseekMUPT1ST(key mupT1STKey, st *mupSessionState) {
 	if !seeks {
 		return
 	}
-	if x.seekTEID == nil {
-		x.seekTEID = make(map[mupT1STKey]uint32)
-	}
-	x.seekTEID[key] = teid
-	for bits := range uint8(33) {
-		if x.seekLens&(1<<bits) != 0 {
-			x.fileSeeker(key, newMUPTEIDPrefix(teid, bits))
+	x.root = x.root.edit(teid, 32, netip.Addr{}, func(n *mupTEIDNode, _ netip.Addr) {
+		if n.seekers == nil {
+			n.seekers = make(map[mupT1STKey]struct{})
 		}
-	}
+		n.seekers[key] = struct{}{}
+	})
 }
 
 func (x *mupRDIndex) unfileSeeker(key mupT1STKey, teid uint32) {
-	delete(x.seekTEID, key)
-	for bits := range uint8(33) {
-		if x.seekLens&(1<<bits) != 0 {
-			removeFromSet(x.seekers, newMUPTEIDPrefix(teid, bits), key)
-		}
-	}
+	x.root = x.root.edit(teid, 32, netip.Addr{}, func(n *mupTEIDNode, _ netip.Addr) {
+		delete(n.seekers, key)
+	})
 }
 
 // unindexMUPT1ST takes a downlink that is forgotten out of its RD's index.
@@ -278,11 +231,6 @@ func (a *Applier) unindexMUPT1ST(key mupT1STKey, st *mupSessionState) {
 		st.seeking = false
 	}
 	delete(x.t1st, key)
-	if len(x.t1st) == 0 {
-		// No downlink is left to seek: the files go with them, and are
-		// made again for the prefix lengths that change next.
-		x.seekers, x.seekLens = nil, 0
-	}
 	a.dropMUPRDIfEmpty(key.rd, x)
 }
 

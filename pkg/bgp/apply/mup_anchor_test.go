@@ -68,6 +68,28 @@ func TestApplyMUP_T2STEvaluatesOnlyTheDownlinksItAnchors(t *testing.T) {
 	}
 }
 
+// A more specific prefix can win without changing the embedded address.
+// Change the binding silently so any unnecessary evaluation is observable.
+func TestApplyMUP_T2STSameAnchorAcrossPrefixLengths(t *testing.T) {
+	const rd, upf = "65000:100", "172.16.0.1"
+	fh := newFakeHeadend()
+	a := newMUPApplierWithGTP4Src(t, fh, rd, "fd00:aa::/64")
+	a.Apply(mupAnchorT2ST(rd, upf, 0, 0))
+	for _, ue := range []string{"10.1.0.1/32", "10.1.0.2/32"} {
+		a.Apply(mupAnchorT1ST(rd, ue, "203.0.113.5", 1))
+	}
+	bindMUPGTP4Src(t, a.vrfBindings, "vrf-mup", rd, "fd00:bb::/64")
+	ev := mupAnchorT2ST(rd, upf, 1, 32)
+	a.Apply(ev)
+	ev.IsWithdraw = true
+	a.Apply(ev)
+	for _, ue := range []string{"10.1.0.1/32", "10.1.0.2/32"} {
+		if e := fh.v4created[ue]; e == nil || e.SrcAddr[3] != 0xaa {
+			t.Errorf("downlink %s changed while its anchor stayed %s", ue, upf)
+		}
+	}
+}
+
 // mupAnchorReference is the anchor choice computed from scratch: the IPv4
 // endpoint of the T2ST of the RD, not withdrawn, whose TEID prefix covers
 // teid, the longest prefix first and the lowest endpoint among equals.
