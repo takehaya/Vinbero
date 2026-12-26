@@ -54,12 +54,13 @@ Local known unicast skips the bridge and goes with `bpf_redirect` to the output 
 
 Receiving side (after End.DT2 / End.DT2M decap): on an FDB miss, instead of a redirect to the bridge, the frame is broadcast through `bum_local_map[bd_id]`, which holds local ACs only. Its entries carry the egress program too, which sends these copies as they are: in native XDP they carry no BUM metadata, and in generic XDP the ingress program writes a plan for the flood that says it is one after decap (`decap`). The DF and RX split horizon checks come before this and do not change. In a BD that mixes ports on no segment with ports on a segment, or that has ports on several segments, a flood that leaves out some ports is handed to tc as in tc mode, and tc sends it to the remaining ports ([srv6_bgp.md](srv6_bgp.md#multi-homing-rt4--df-election--split-horizon)).
 
-The control plane rebuilds the devmap from `headend_l2_map`, `bd_peer_map` and the BD's mode, on every HeadendL2 / BdPeer create and delete, at startup, and when routes change. It creates a new inner map and then replaces the entry in the outer map. The inner map's size is the number of entries it will hold (local AC devices plus slots) rounded up to a power of 2, with a minimum of 4. A broadcast walks every bucket of the DEVMAP_HASH, so a small BD gets by with a small devmap.
+The control plane rebuilds the devmap from `headend_l2_map`, `bd_peer_map` and the BD's mode, on every HeadendL2 create and delete and every BdPeer create, update and delete in the flood slots, at startup, and when routes change. A peer of the Ethernet Segment or unicast range (an RT2's or a segment's) is never flooded to, so writing it does not rebuild the devmap. It creates a new inner map and then replaces the entry in the outer map. The inner map's size is the number of entries it will hold (local AC devices plus slots) rounded up to a power of 2, with a minimum of 4. A broadcast walks every bucket of the DEVMAP_HASH, so a small BD gets by with a small devmap.
 
 Each build gets a number, and the slot keys include it. Before the replacement, the control plane writes the set of slots that build put into the devmap, along with the number, to `bum_slots_map[bd_id]`. A frame read during a rebuild may get the number and the set from different builds. Even then it is never sent to the wrong place. If the number is not in the devmap, the key is not found and the frame takes the tc mode path. If the set is smaller, copies for the slots missing from it have no item in the plan, and the egress program drops them (step 3 in the next section). The ingress program looks up in the devmap only the slots in this set, with keys of that number. If even one is missing, the devmap it got belongs to another build, either because a replacement is in progress or because the kernel removed an entry when a device was unregistered, so the frame takes the tc mode path (`BUM_XDP_FALLBACK`). This keeps it from broadcasting copies for slots that have no plan item. A BD whose set is empty broadcasts through `bum_local_map[bd_id]`, which has no slot entries. A BD with no devmap, before one is created or when the BD has no local AC, falls back to the TC mode path and counts `BUM_XDP_FALLBACK`. An AC or slot whose device has disappeared is left out of the devmap with a warning, and the devmap is built from the rest. When a device that exists cannot be added, the build fails instead (see the failures below).
 
-For BDs that xdp mode cannot handle correctly, the control plane creates no devmap. There are four such cases.
+For BDs that xdp mode cannot handle correctly, the control plane creates no devmap. There are five such cases.
 
+- A BD with an IRB gateway (`vinbero vrf irb-attach`). Hosts resolve the anycast gateway by ARP/ND through the bridge, and xdp mode delivers BUM nowhere near it.
 - A BD whose ACs do not all have the same VLAN ID. xdp mode sends a frame with its VLAN tag as it is (see below).
 - A BD with more than 256 AC devices and slots in total.
 - A BD whose flood slot peers sit behind 9 or more uplinks. The plan holds up to 8 uplinks (next section).
@@ -188,7 +189,8 @@ Copies dropped before a rebuild are lost. Right after a route change, a few fram
 | IGMP / MLD snooping | Not available | All multicast is flooded to the whole BD |
 | Bridge netfilter (nftables bridge family, ebtables) | Has no effect | Frames do not pass through the bridge |
 | Visibility in `bridge fdb show` | Not visible | Learned MACs are only in `fdb_map` (check them with `vinbero fdb list`) |
-| The host's own IP on the BD (an IP on the bridge, IRB) | Not available | BUM addressed to the host does not reach the host either |
+| An IP the operator puts on the bridge | Not available | BUM addressed to the host does not reach the host either |
+| Vinbero’s EVPN IRB gateway | The BD runs in tc mode | BUM falls back to tc so ARP and ND reach the bridge. In either mode, XDP checks the gateway MAC and can pass frames for local destinations to Linux |
 
 Keep BDs that need these features in `tc` mode.
 

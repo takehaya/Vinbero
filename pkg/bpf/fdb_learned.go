@@ -3,6 +3,7 @@ package bpf
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 
 	"github.com/cilium/ebpf"
@@ -330,4 +331,200 @@ func (m *MapOperations) fdbLearnAdjust(bdID uint16, up bool) {
 		return
 	}
 	_ = m.objs.FdbLearnCapMap.Update(uint32(bdID), &c, ebpf.UpdateExist)
+}
+
+// DeleteLearnedRemoteFdbBehind removes the unowned dynamic remote entries the
+// data plane learned behind any of the bd_peer slots, and behind the slots
+// still owed (oweLearned), with one listing of fdb_map, and returns how many
+// it removed. A caller that removed the peers of slots calls it after: an
+// entry left there sends known unicast to whichever peer takes the slot next.
+// Each entry is removed as DeleteLearnedRemoteFdb does, so one a local
+// observation or an owner took since the listing stays. One learned behind a
+// peer that took a slot meanwhile goes too, and is learned again. The slots
+// of an entry it could not remove, all of them when it could not list, stay
+// owed (ErrLearnedFdbOwed): a create at a free index takes one only when no
+// other slot of its range is free, the next call removes their entries too,
+// and so does such a create (lockBdPeerForFreeIndex).
+func (m *MapOperations) DeleteLearnedRemoteFdbBehind(slots map[BdPeerKey]struct{}) (int, error) {
+	m.learnedOwedMu.Lock()
+	want := make(map[BdPeerKey]uint64, len(slots)+len(m.learnedOwed))
+	for k := range slots {
+		want[k] = 0
+	}
+	maps.Copy(want, m.learnedOwed)
+	m.learnedOwedMu.Unlock()
+	return m.deleteLearnedOwed(want)
+}
+
+// ErrLearnedFdbOwed reports that DeleteLearnedRemoteFdbBehind could not remove
+// every learned MAC behind its slots: those slots stay owed.
+var ErrLearnedFdbOwed = errors.New("learned remote MACs behind freed bd_peer slots are still to be removed")
+
+// oweLearned records that the MACs learned behind the slot k are to be
+// removed: until a walk has, a create at a free index takes k only when no
+// other slot of its range is free. The deletes of the operator's peers call
+// it as each slot is freed, before the slot can be given to another writer.
+func (m *MapOperations) oweLearned(k BdPeerKey) {
+	m.learnedOwedMu.Lock()
+	defer m.learnedOwedMu.Unlock()
+	m.oweLearnedLocked(k)
+}
+
+func (m *MapOperations) oweLearnedLocked(k BdPeerKey) {
+	if m.learnedOwed == nil {
+		m.learnedOwed = make(map[BdPeerKey]uint64)
+	}
+	m.learnedOwedGen++
+	m.learnedOwed[k] = m.learnedOwedGen
+}
+
+// deleteLearnedOwed removes the learned MACs behind the slots of want with
+// one walk. want maps each slot to the generation it was owed with (0: not
+// owed). A slot is forgotten only if no call owed it again during the walk,
+// which runs without learnedOwedMu so that a create that checks for owed
+// slots does not wait for it; the slots it could not finish are owed again.
+func (m *MapOperations) deleteLearnedOwed(want map[BdPeerKey]uint64) (int, error) {
+	if len(want) == 0 {
+		return 0, nil
+	}
+	slots := make(map[BdPeerKey]struct{}, len(want))
+	for k := range want {
+		slots[k] = struct{}{}
+	}
+	removed, left, err := m.deleteLearnedRemoteFdbAt(slots)
+	if err != nil && left == nil {
+		// Could not list: the slots owed before stay owed. One the caller
+		// named that held nothing (gen 0) is not made owed by it.
+		left = make(map[BdPeerKey]struct{})
+		for k, gen := range want {
+			if gen != 0 {
+				left[k] = struct{}{}
+			}
+		}
+	}
+	m.settleLearnedOwed(want, left)
+	if removed > 0 {
+		if f := m.onLearnedRemoved.Load(); f != nil {
+			// A remote entry refuses the same MAC seen on a local port.
+			(*f)()
+		}
+	}
+	if err != nil {
+		err = errors.Join(ErrLearnedFdbOwed, err)
+	}
+	return removed, err
+}
+
+// settleLearnedOwed forgets the slots of want no call owed again during the
+// walk and owes those of left again.
+func (m *MapOperations) settleLearnedOwed(want map[BdPeerKey]uint64, left map[BdPeerKey]struct{}) {
+	m.learnedOwedMu.Lock()
+	defer m.learnedOwedMu.Unlock()
+	for k, gen := range want {
+		if cur, owed := m.learnedOwed[k]; owed && cur == gen {
+			delete(m.learnedOwed, k)
+		}
+	}
+	for k := range left {
+		m.oweLearnedLocked(k)
+	}
+}
+
+// SetLearnedRemovedHook installs what DeleteLearnedRemoteFdbBehind calls after
+// it removed learned remote entries: a MAC that moved to a local port while
+// one stood was refused there, and a replay of the bridge FDB takes it in.
+// f must not block or call back into the map operations.
+func (m *MapOperations) SetLearnedRemovedHook(f func()) {
+	m.onLearnedRemoved.Store(&f)
+}
+
+// learnedOwedAt reports whether the slot k is still owed. The caller holds
+// bdPeerLifecycle (findFreeBdPeerIndexLocked).
+func (m *MapOperations) learnedOwedAt(k BdPeerKey) bool {
+	m.learnedOwedMu.Lock()
+	defer m.learnedOwedMu.Unlock()
+	_, owed := m.learnedOwed[k]
+	return owed
+}
+
+// owedLearnedIn returns the slots of range r in bdID still owed, with their
+// generations, or nil.
+func (m *MapOperations) owedLearnedIn(bdID uint16, r BdPeerRange) map[BdPeerKey]uint64 {
+	m.learnedOwedMu.Lock()
+	defer m.learnedOwedMu.Unlock()
+	if len(m.learnedOwed) == 0 {
+		return nil
+	}
+	// A flush can leave work in many other bridge domains. Probe only
+	// the requested range, at most MaxUnicastPeersPerBd slots.
+	var want map[BdPeerKey]uint64
+	for i := r.Base; i < r.End(); i++ {
+		k := BdPeerKey{BdId: bdID, Index: i}
+		if gen, owed := m.learnedOwed[k]; owed {
+			if want == nil {
+				want = make(map[BdPeerKey]uint64)
+			}
+			want[k] = gen
+		}
+	}
+	return want
+}
+
+// lockBdPeerForFreeIndex takes bdPeerLifecycle for a create at a free index
+// of range r in bdID after a walk has removed the learned MACs owed behind
+// the slots of r. The search for a free index takes a slot still owed (one a
+// walk could not finish, or one a delete owes while the create waits for the
+// lock) only when no other slot of the range is free
+// (findFreeBdPeerIndexLocked). The walk runs without the lock
+// (it takes controlLifecycle).
+func (m *MapOperations) lockBdPeerForFreeIndex(bdID uint16, r BdPeerRange) {
+	_, _ = m.deleteLearnedOwed(m.owedLearnedIn(bdID, r))
+	m.bdPeerLifecycle.Lock()
+}
+
+// deleteLearnedRemoteFdbAt is DeleteLearnedRemoteFdbBehind for the slots
+// want. It returns how many entries it removed and, when it could list the
+// FDB, the slots of the entries it could not remove (nil for none).
+func (m *MapOperations) deleteLearnedRemoteFdbAt(want map[BdPeerKey]struct{}) (int, map[BdPeerKey]struct{}, error) {
+	type learned struct {
+		key   FdbKey
+		index uint16
+	}
+	var (
+		found []learned
+		key   FdbKey
+		entry FdbEntry
+	)
+	it := m.objs.FdbMap.Iterate()
+	for it.Next(&key, &entry) {
+		if entry.IsRemote == 0 || entry.IsStatic != 0 {
+			continue
+		}
+		if _, behind := want[BdPeerKey{BdId: key.BdId, Index: entry.PeerIndex}]; behind {
+			found = append(found, learned{key: key, index: entry.PeerIndex})
+		}
+	}
+	if err := it.Err(); err != nil {
+		return 0, nil, fmt.Errorf("list fdb_map: %w", err)
+	}
+	removed := 0
+	var (
+		left map[BdPeerKey]struct{}
+		errs []error
+	)
+	for _, l := range found {
+		gone, err := m.DeleteLearnedRemoteFdb(l.key.BdId, net.HardwareAddr(l.key.Mac[:]), l.index)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("bd %d mac %s: %w", l.key.BdId, net.HardwareAddr(l.key.Mac[:]), err))
+			if left == nil {
+				left = make(map[BdPeerKey]struct{})
+			}
+			left[BdPeerKey{BdId: l.key.BdId, Index: l.index}] = struct{}{}
+			continue
+		}
+		if gone {
+			removed++
+		}
+	}
+	return removed, left, errors.Join(errs...)
 }

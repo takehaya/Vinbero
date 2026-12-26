@@ -48,7 +48,7 @@ func (a *Applier) sweepOwnedEVPNEntries() (int, bool) {
 		if tag != owner {
 			continue
 		}
-		if _, err := a.fdbBd.DeleteBdPeerOwned(key.BdId, key.Index, owner); err != nil {
+		if _, err := a.deleteEVPNPeer(key.BdId, key.Index, owner); err != nil {
 			a.logger.Error("sweep owned EVPN peer", zap.Error(err))
 			complete = false
 			continue

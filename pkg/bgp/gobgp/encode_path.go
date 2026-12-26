@@ -31,11 +31,8 @@ func encodeBGPPath(p *apiutil.Path, bestKnown bool) *bgp.EncodedBGPPath {
 		return out
 	}
 	nlri := copyPacketValue(reflect.ValueOf(p.Nlri)).Interface().(gobgppkt.NLRI)
-	// The destination key comes from the decoded fields, not from the
-	// bytes: an NLRI the codec decoded but cannot encode again (a MUP
-	// route with trailing octets) keeps the identity of its path, so a
-	// consumer can withdraw what it showed of that path instead of failing
-	// on a path it cannot name.
+	// Derive the destination key from the decoded fields before encoding.
+	// Even if serialization fails, a consumer can withdraw the previous path.
 	key, keyErr := packetRouteKey(nlri)
 	if keyErr == nil {
 		out.RouteKey = key

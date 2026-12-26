@@ -121,12 +121,6 @@ type vpnDest struct {
 	// until one completes, so a group that holds members the trigger write
 	// did not follow is never taken for unchanged.
 	installed []string
-	// groupLayout is the groupFingerprint the group was last written with:
-	// set when a group write succeeds, whether or not the trigger write after
-	// it does, and nil from the moment a group write starts or a retirement
-	// begins. reprobeVPNGroupLocked rebuilds the probe targets only while the
-	// desired members still match it.
-	groupLayout []string
 	// src is the encapsulation source the group's members carry, set when
 	// the group is written (hasSrc) and kept while the group may still be
 	// in the data plane, including after a failed trigger write or a failed
@@ -139,14 +133,6 @@ type vpnDest struct {
 	// of the source locator and that this was logged, so a replay does not
 	// log it again for every such prefix.
 	awaitingSource bool
-	// probed reports whether the prober currently holds a registration
-	// that matches the group's actual data-plane layout. It turns false
-	// when a group write fails (reconcile unregisters and the group is
-	// fail-open over mixed-generation slots) and true again only after a
-	// successful write + Register. reprobeSRPolicy keys on it: a non-nil
-	// `installed` alone only says a write once succeeded, and re-imposing
-	// a bitmap over a group whose last write failed would break fail-open.
-	probed bool
 	// refused records the BGP families of paths left out at maxPathsPerDest
 	// (refused or evicted) since the destination last had room. A single
 	// destination can hold both L3VPN (vpnv4/vpnv6) and EVPN RT5 (evpn)
@@ -702,10 +688,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	}
 	d.awaitingSource = false
 	fingerprint := groupFingerprint(ms, src)
-	// Unchanged only if the prober also still holds the group: a failed
-	// write or an SR Policy change it could not follow unregisters it, and
-	// only a rewrite registers it again.
-	if slices.Equal(fingerprint, d.installed) && d.probed {
+	if slices.Equal(fingerprint, d.installed) {
 		// The members may be new records of paths advertised again unchanged,
 		// and the trigger mirrors the first as it was written.
 		d.setTrigger(ms[0])
@@ -739,7 +722,7 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// Only a reconcile whose group and trigger writes both succeed records a
 	// fingerprint again, so a later reconcile back to the old member set
 	// rewrites the group instead of taking it for unchanged.
-	d.installed, d.groupLayout = nil, nil
+	d.installed = nil
 	if d.groupWritten {
 		for _, m := range ms {
 			m.stamped, m.grouped = true, true // a failed replace may leave it written
@@ -754,7 +737,6 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		// bit positions mask the wrong members. Unregister drops the bitmap
 		// and returns the group to fail-open until a retry rebuilds it.
 		a.prober.Unregister(d.groupID)
-		d.probed = false
 		a.vpnGroups.waiting.record(dk, err)
 		return a.vpnFailed()
 	}
@@ -768,8 +750,6 @@ func (a *Applier) reconcileVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 		dsts[i] = m.nh
 	}
 	a.prober.Register(d.groupID, a.probeTargets(paths, dsts))
-	d.probed = true
-	d.groupLayout = fingerprint
 	d.groupWritten = true
 	d.groupDeleteAsked = false
 	d.groupWrites++
@@ -866,9 +846,13 @@ func (a *Applier) ReconcileTracked() error {
 	a.mupMu.Unlock()
 
 	a.evpnMu.Lock()
+	// Retrying a segment teardown in reconcileEVPNSource can remove
+	// several unicast peers. Include them in the pass's one FDB walk.
+	a.evpn.learnedLater = true
 	evpnFailed = a.reconcileEVPNSource()
 	evpnFailed += a.retryEVPNRoutes()
 	evpnFailed += a.retrySweepRetainedEVPNLocked()
+	a.evpn.learnedLater, a.evpn.learnedNoted = false, false
 	if !a.removeLearnedBehind() {
 		evpnFailed++
 	}
@@ -888,7 +872,7 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	// A failed retirement can remove the trigger or part of the group. An
 	// unchanged re-advertisement must rebuild both instead of taking the
 	// installed-fingerprint shortcut over that partially removed state.
-	d.installed, d.groupLayout = nil, nil
+	d.installed = nil
 	err := a.deleteTrigger(dk.vrf, dk.family, dk.prefix)
 	// A refusal for another owner of a trigger neither this run nor the
 	// earlier one wrote (an operator's headend held the same VRF and prefix

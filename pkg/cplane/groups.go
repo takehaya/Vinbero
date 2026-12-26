@@ -3,6 +3,7 @@ package cplane
 import (
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
@@ -53,6 +54,17 @@ type groupStore struct {
 	// one. While it is set, the store's groups are not applied in full on
 	// their own (applyApartLocked).
 	unsure bool
+	// settleAfter and settleErr are when the full apply that removes what
+	// a failed apply left may be tried again after it failed, and why it
+	// failed (settleUnsureLocked).
+	settleAfter time.Time
+	settleErr   error
+	// Only a retry of the same composition would write its partial
+	// outputs again. A newer commit supersedes it even if refused.
+	unsureCompositionSeq uint64
+	// unchecked holds removals whose owner lookup failed after a
+	// partial write. Resolve them before using the record again.
+	unchecked map[AddressFamily][]headend.ID
 	// sources is the plugin's source tracker, which indexes the groups by
 	// the sources they name; nil for a plugin without an input policy. It
 	// is set when the plugin is built and never changes.
@@ -75,6 +87,14 @@ type groupReplace struct {
 	sources []uint64
 	v4, v6  []HeadendDesired
 	gen     uint64
+	// keep is outputs the group holds now and keeps as they are, though
+	// v4 and v6 do not name them: the entries a refused group of the same
+	// declaration claims from it (shrinkRemovalsLocked).
+	keep map[headendOutput]bool
+	// shrinks marks a group that only gives up outputs (a removal that
+	// keeps some), nothing else of it changing: its sources and stamp
+	// stay, and so do the tracker's index and the group's condemnations.
+	shrinks bool
 }
 
 // groupTxn is a declaration checked against the store and not yet applied.
@@ -85,6 +105,8 @@ type groupTxn struct {
 	// claimed is every output a replaced group names, by group.
 	claimed map[headendOutput]string
 	changes []headend.Change
+	// shrinks is the replaced groups that only give up outputs.
+	shrinks map[string]bool
 }
 
 // begin checks a declaration replacing the given groups and works out the
@@ -103,6 +125,12 @@ func (s *groupStore) begin(replaces []groupReplace) (*groupTxn, error) {
 			return nil, err
 		}
 		t.next[g.key] = next
+		if g.shrinks && next != nil {
+			if t.shrinks == nil {
+				t.shrinks = map[string]bool{}
+			}
+			t.shrinks[g.key] = true
+		}
 	}
 	t.changes = t.diff()
 	return t, nil
@@ -123,6 +151,9 @@ func (t *groupTxn) build(g groupReplace) (*outputGroup, error) {
 				return nil, err
 			}
 		}
+	}
+	if err := t.keep(out, g); err != nil {
+		return nil, err
 	}
 	if len(out.headends) == 0 {
 		return nil, nil
@@ -159,6 +190,31 @@ func (t *groupTxn) add(out *outputGroup, key string, af AddressFamily, d Headend
 	}
 	t.claimed[o] = key
 	out.headends[o] = *d.Entry
+	return nil
+}
+
+// keep adds the outputs g keeps as they are and does not name, at the
+// value the store holds. Each must be g's now.
+func (t *groupTxn) keep(out *outputGroup, g groupReplace) error {
+	held := t.store.groups[g.key]
+	for o := range g.keep {
+		if _, named := out.headends[o]; named {
+			continue
+		}
+		var e bpf.HeadendEntry
+		ok := held != nil && t.store.byOutput[o] == g.key
+		if ok {
+			e, ok = held.headends[o]
+		}
+		if !ok {
+			return fmt.Errorf("headend %s %s to keep is not held by group %q", o.af, o.id, g.key)
+		}
+		if other, claimed := t.claimed[o]; claimed {
+			return fmt.Errorf("headend %s %s declared by groups %q and %q", o.af, o.id, other, g.key)
+		}
+		t.claimed[o] = g.key
+		out.headends[o] = e
+	}
 	return nil
 }
 
@@ -244,13 +300,85 @@ func (t *groupTxn) commit(stamp headend.Stamp) {
 					delete(s.byOutput, o)
 				}
 			}
-			s.sources.name(key, old, false)
+			if !t.shrinks[key] {
+				s.sources.name(key, old, false)
+			}
 		}
 	}
 	for key, next := range t.next {
+		if t.shrinks[key] {
+			s.groups[key] = next
+			for o := range next.headends {
+				s.byOutput[o] = key
+			}
+			continue
+		}
 		s.install(key, next)
 	}
 	s.stamp = stamp
+}
+
+// removing is what the declaration removes: the outputs the replaced
+// groups hold and no group of the declaration names, by family.
+func (t *groupTxn) removing() map[AddressFamily][]headend.ID {
+	out := map[AddressFamily][]headend.ID{}
+	for key := range t.next {
+		if old := t.store.groups[key]; old != nil {
+			for o := range old.headends {
+				if _, named := t.claimed[o]; !named {
+					out[o.af] = append(out[o.af], o.id)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// dropGone takes out of the store's record the outputs the declaration
+// removed and the maps no longer hold under the owner (gone), after its
+// apply failed once it had begun to change the maps. A record of them
+// would make a full apply of the store write them back, and be refused
+// once another owner takes the key. What the owner still holds stays
+// recorded, so a full apply does not have to remove it before anything
+// else, and its removal is retried. An entry whose delete failed after
+// its value went and before its owner record did counts as held, and a
+// full apply writes it back until that removal succeeds. What the declaration names
+// stays as recorded: the failed apply wrote or kept it, and the retry of
+// the declaration writes it. A group left with no outputs goes.
+func (s *groupStore) dropGone(gone map[headendOutput]bool) {
+	keys := make(map[string]bool)
+	for o := range gone {
+		if key, ok := s.byOutput[o]; ok {
+			keys[key] = true
+		}
+	}
+	for key := range keys {
+		old := s.groups[key]
+		if old == nil {
+			continue
+		}
+		kept := &outputGroup{context: old.context, sources: old.sources, gen: old.gen, headends: make(map[headendOutput]bpf.HeadendEntry, len(old.headends))}
+		for o, e := range old.headends {
+			if !gone[o] {
+				kept.headends[o] = e
+				continue
+			}
+			if s.byOutput[o] == key {
+				delete(s.byOutput, o)
+			}
+		}
+		switch {
+		case len(kept.headends) == len(old.headends):
+		case len(kept.headends) == 0:
+			s.sources.name(key, old, false)
+			delete(s.groups, key)
+			delete(s.condemned, key)
+		default:
+			// Same sources and stamp: the tracker's index and the
+			// group's condemnations stay as they are.
+			s.groups[key] = kept
+		}
+	}
 }
 
 // install puts one replaced group in place. A replacement stamped after
@@ -288,6 +416,7 @@ func (s *groupStore) condemn(key string, gen uint64) {
 // outside the store. The next declaration is applied in full.
 func (s *groupStore) reset() {
 	s.groups, s.byOutput, s.stamp, s.condemned, s.left = nil, nil, 0, nil, nil
+	s.settleAfter, s.settleErr, s.unsureCompositionSeq, s.unchecked = time.Time{}, nil, 0, nil
 	s.sources.groupsReset()
 }
 
@@ -301,6 +430,23 @@ func (s *groupStore) sparedByCleanup(restored bool) map[string]bool {
 		}
 	}
 	return keys
+}
+
+// limitRecheck keeps only the probes needed before applying keep.
+func (s *groupStore) limitRecheck(keep map[string]bool) {
+	for af, ids := range s.unchecked {
+		need := ids[:0]
+		for _, id := range ids {
+			if key, ok := s.byOutput[headendOutput{af: af, id: id}]; ok && keep[key] {
+				need = append(need, id)
+			}
+		}
+		if len(need) == 0 {
+			delete(s.unchecked, af)
+		} else {
+			s.unchecked[af] = need
+		}
+	}
 }
 
 // keepOnly forgets every group but keep's, after the plugin's other
@@ -321,6 +467,7 @@ func (s *groupStore) keepOnly(keep map[string]bool) {
 		delete(s.condemned, key)
 	}
 	s.stamp = 0
+	s.settleAfter, s.settleErr, s.unsureCompositionSeq = time.Time{}, nil, 0
 }
 
 // keyed is the keys of the groups a GROUPS declaration made, sorted.

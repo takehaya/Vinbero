@@ -2,6 +2,7 @@ package gobgp
 
 import (
 	"bytes"
+	"net/netip"
 	"testing"
 
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
@@ -53,37 +54,23 @@ func TestPluginBGPReceivedST1Framings(t *testing.T) {
 	}
 }
 
-// An Interwork Segment Discovery route with an octet past its prefix is
-// decoded by the codec but cannot be encoded again. The path reports the
-// encoding error and keeps the destination key of its RD and prefix, the
-// key of the same route without the octet, so a plugin's input can take
-// back what it showed of the path instead of failing on a path it cannot
-// name.
+// Make the length inconsistent in memory to check that a plugin still
+// gets the RD and prefix key when encoding fails, so it can withdraw
+// the previous path.
 func TestPluginBGPUnencodableNLRIKeepsItsKey(t *testing.T) {
-	isd := []byte{
-		0x01, 0x00, 0x01, 0x00, // 3GPP 5G, ISD, Length (set below)
-		0x00, 0x00, 0xfd, 0xe9, 0x00, 0x00, 0x00, 0x01, // RD 65001:1
-		0x18, 0x0a, 0x01, 0x00, // 10.1.0.0/24
-	}
-	encode := func(raw []byte) *apiutil.Path {
-		raw = append([]byte{}, raw...)
-		raw[3] = byte(len(raw) - 4)
-		nlri, err := gobgppkt.NLRIFromSlice(gobgppkt.RF_MUP_IPv4, raw)
-		if err != nil {
-			t.Fatalf("decode: %v", err)
-		}
-		return &apiutil.Path{Family: gobgppkt.RF_MUP_IPv4, Nlri: nlri}
-	}
-	valid := encodeBGPPath(encode(isd), false)
+	rd := gobgppkt.NewRouteDistinguisherTwoOctetAS(65001, 1)
+	isd := gobgppkt.NewMUPInterworkSegmentDiscoveryRoute(rd, netip.MustParsePrefix("10.1.0.0/24"))
+	valid := encodeBGPPath(mupPath(isd), false)
 	if valid.EncodingError != "" || len(valid.RouteKey) == 0 {
 		t.Fatalf("valid route: error %q, key %q", valid.EncodingError, valid.RouteKey)
 	}
-	got := encodeBGPPath(encode(append(append([]byte{}, isd...), 0xff)), false)
+	isd.Length++
+	got := encodeBGPPath(mupPath(isd), false)
 	if got.EncodingError == "" {
-		t.Fatal("the trailing octet was encoded")
+		t.Fatal("encoded an ISD with an inconsistent length")
 	}
 	if !bytes.Equal(got.RouteKey, valid.RouteKey) {
-		t.Fatalf("RouteKey = %q, want the key without the octet %q", got.RouteKey, valid.RouteKey)
+		t.Fatalf("RouteKey = %q, want the original key %q", got.RouteKey, valid.RouteKey)
 	}
 	if got.NLRI != nil {
 		t.Fatalf("NLRI %x of a route that did not encode", got.NLRI)
