@@ -106,7 +106,8 @@ func TestWithdrawEVPNMacAfterGoBGPWithdrewIt(t *testing.T) {
 		MAC: "02:00:00:00:00:10", SRv6SID: "fd00:2::10", NextHop: "2001:db8::2",
 	}
 	key := bgp.EVPNMACKey{RD: local.RD, MAC: local.MAC}
-	if err := s.PushEVPNMac(ctx, local); err != nil {
+	exporter := s.AsEVPNProducer(ProducerExport)
+	if err := exporter.PushEVPNMac(ctx, local); err != nil {
 		t.Fatalf("PushEVPNMac: %v", err)
 	}
 	ourNLRI := "[type:macadv][rd:65000:100][etag:0][mac:02:00:00:00:00:10]"
@@ -143,7 +144,13 @@ func TestWithdrawEVPNMacAfterGoBGPWithdrewIt(t *testing.T) {
 		return !ok
 	})
 
-	if err := s.WithdrawEVPNMac(ctx, key); err != nil {
+	// The exporter still owns the key, though GoBGP removed its path.
+	err = s.AsEVPNProducer(ProducerOperator).WithdrawEVPNMac(ctx, key)
+	if !errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) || !strings.Contains(err.Error(), ProducerExport) ||
+		!strings.Contains(err.Error(), ProducerOperator+" cannot withdraw") || strings.Contains(err.Error(), "advertis") {
+		t.Fatalf("operator withdraw after MAC mobility = %v, want only the ownership conflict", err)
+	}
+	if err := exporter.WithdrawEVPNMac(ctx, key); err != nil {
 		t.Fatalf("WithdrawEVPNMac of an RT2 gobgp withdrew: %v", err)
 	}
 	rk, _ := s.canonicalRouteKey(evpnAdvKey(key.RD, 0, key.MAC, ""))

@@ -286,7 +286,7 @@ func (s *BgpRouteServer) SetStore(store BgpRouteStore) {
 	s.persist.mu.Unlock()
 }
 
-func (s *BgpRouteServer) SetMupConflictCheck(fn func(mupLocalKey) bool) {
+func (s *BgpRouteServer) SetMupConflictCheck(fn func(mupLocalKey, *t2stLengths) bool) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.mupConflictCheck = fn
@@ -298,27 +298,10 @@ func (s *BgpRouteServer) SetSrPolicyConflictCheck(fn func(uint32, netip.Addr) bo
 	s.srPolicyConflictCheck = fn
 }
 
-func (s *BgpRouteServer) HasMupRoute(key mupLocalKey) bool {
+func (s *BgpRouteServer) HasMupRoute(key mupLocalKey, lengths *t2stLengths) bool {
 	s.persist.mu.RLock()
 	defer s.persist.mu.RUnlock()
-	if _, ok := s.persist.mup[key]; ok {
-		return true
-	}
-	for _, r := range s.persist.unrestored.Mup {
-		if mr, err := parseManagedMUPRoute(r); err == nil {
-			mr.RD = canonicalizeRD(s.mup, mr.RD)
-			if mupKeyFor(mr) == key {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// hasMUPRouteAnywhere reports whether this service or MupService holds a
-// route under key, restored or not.
-func (s *BgpRouteServer) hasMUPRouteAnywhere(key mupLocalKey) bool {
-	return s.HasMupRoute(key) || (s.mupConflictCheck != nil && s.mupConflictCheck(key))
+	return hasMupRoute(s.mup, s.persist.mup, s.persist.unrestored.Mup, key, lengths)
 }
 
 func (s *BgpRouteServer) HasSrPolicy(key bgp.SRPolicyKey) bool {

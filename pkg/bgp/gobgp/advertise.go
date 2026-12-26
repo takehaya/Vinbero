@@ -165,17 +165,12 @@ func (s *Session) withdrawAs(_ context.Context, key bgp.RouteKey, producer strin
 	return s.deleteTrackedLocked(srv, key)
 }
 
-// heldByAnotherLocked answers the withdraw by producer of key, which holder
-// advertised and which therefore stays. The operator's RPCs get an error
-// wrapping bgp.ErrAdvertisedByAnotherProducer, so a withdraw that leaves
-// the route advertised is not reported as done. Every other producer (the
-// exporter, a plugin, the bare session) gets nil: each withdraws what it
-// believes it advertised, and an error would only make it retry a withdraw
-// that cannot remove another producer's route. A key never advertised is
-// no error for anyone, so a withdraw stays idempotent. The caller holds
-// s.advMu.
+// heldByAnotherLocked reports the owner of the key to the operator.
+// GoBGP may already have withdrawn the path, for example after MAC
+// mobility. Other producers get nil so they do not retry a withdraw
+// that cannot remove another producer's route. The caller holds s.advMu.
 func (s *Session) heldByAnotherLocked(key bgp.RouteKey, holder, producer string) error {
-	s.logger.Warn("not withdrawing a route another producer advertised",
+	s.logger.Warn("not withdrawing a route whose key another producer holds",
 		zap.String("prefix", key.Prefix),
 		zap.String("rd", key.RD),
 		zap.String("holder", producerName(holder)),
@@ -183,7 +178,7 @@ func (s *Session) heldByAnotherLocked(key bgp.RouteKey, holder, producer string)
 	if producer != ProducerOperator {
 		return nil
 	}
-	return fmt.Errorf("withdraw %s: %w: %s holds it and keeps advertising it; %s did not advertise it",
+	return fmt.Errorf("withdraw %s: %w: %s owns the key, %s cannot withdraw it",
 		key.Prefix, bgp.ErrAdvertisedByAnotherProducer, producerName(holder), producerName(producer))
 }
 

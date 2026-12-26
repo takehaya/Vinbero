@@ -15,10 +15,9 @@ import (
 var (
 	ErrSessionNotStarted     = errors.New("bgp: session not started")
 	ErrSessionAlreadyStarted = errors.New("bgp: session already started")
-	// ErrAdvertisedByAnotherProducer refuses a route whose NLRI another
-	// producer of the same session already advertises: its advertisement,
-	// and the operator's withdraw of it, which would leave it advertised.
-	ErrAdvertisedByAnotherProducer = errors.New("bgp: route already advertised by another producer")
+	// ErrAdvertisedByAnotherProducer reports that another producer owns
+	// the key or NLRI in this session. GoBGP may have withdrawn the path.
+	ErrAdvertisedByAnotherProducer = errors.New("bgp: route ownership conflict")
 	ErrPeerNotFound                = errors.New("bgp: peer not found")
 	ErrPeerGroupNotFound           = errors.New("bgp: peer group not found")
 	ErrPeerGroupInUse              = errors.New("bgp: peer group is in use")

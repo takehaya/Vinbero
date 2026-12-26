@@ -218,7 +218,7 @@ func (s *BgpRouteServer) advertiseOneMupLocked(ctx context.Context, b *routeBatc
 	}
 	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	key := mupKeyFor(mr)
-	if s.mupConflictCheck != nil && s.mupConflictCheck(key) {
+	if s.mupConflictCheck != nil && s.mupConflictCheck(key, nil) {
 		return fmt.Errorf("MUP route %s is already managed by MupService", mupRouteID(r))
 	}
 	mr = resolveMUPRouteTargets(mr, s.vrfBindings)
@@ -227,7 +227,7 @@ func (s *BgpRouteServer) advertiseOneMupLocked(ctx context.Context, b *routeBatc
 		return err
 	}
 	rec := managedMupFromRoute(mr)
-	matchMup := matchMupKey(s.mup, key)
+	matchMup := matchMupKey(s.mup, key, nil)
 	persistBgpUpsert(b, s.persist, s.persist.mup, key, rec, &s.persist.unrestored.Mup, matchMup,
 		func(ctx context.Context, key mupLocalKey, prev netresource.ManagedMupRoute, hadPrev bool) error {
 			if !hadPrev {
@@ -261,13 +261,17 @@ func (s *BgpRouteServer) withdrawOneMupLocked(ctx context.Context, b *routeBatch
 	}
 	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	key := mupKeyFor(mr)
-	if s.mupConflictCheck != nil && s.mupConflictCheck(key) {
+	lengths := otherT2STLengths(key, r)
+	if s.mupConflictCheck != nil && s.mupConflictCheck(key, lengths) {
 		return fmt.Errorf("MUP route %s is managed by MupService; use MupDelete", mupRouteID(r))
 	}
-	matchMup := matchMupKey(s.mup, key)
+	matchMup := matchMupKey(s.mup, key, lengths)
 	d := persistBgpDelete(b, s.persist, s.persist.mup, key, &s.persist.unrestored.Mup, matchMup)
-	if !d.repeat && !d.changed() {
-		if err := t2stOtherTEIDLen(r, mr, s.hasMUPRouteAnywhere); err != nil {
+	if !d.repeat && !d.changed() && lengths != nil {
+		s.persist.mu.RLock()
+		collectT2STLengths(s.persist.mup, key, lengths)
+		s.persist.mu.RUnlock()
+		if proceed, err := claimMissingT2ST(b, key, r, lengths); !proceed {
 			return err
 		}
 	}

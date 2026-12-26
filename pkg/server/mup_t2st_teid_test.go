@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -166,4 +167,116 @@ func TestMupT2STDeleteRepeatedBesideAnotherLengthIsRefused(t *testing.T) {
 	if got := mupListRoutes(t, s); len(got) != 1 || got[0].GetTeidLen() != 16 {
 		t.Errorf("MupList = %v, want the /16 alone", got)
 	}
+}
+
+// 1/0 and 2/0 name the same NLRI. Only the latter names the TEID of
+// 2/32, so on a miss only that item should report the other length.
+func TestMupT2STBatchChecksEachSuppliedTEID(t *testing.T) {
+	ctx := t.Context()
+	route := func(teid, length uint32) *v1.BgpMupRoute {
+		return &v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "192.0.2.1", Teid: teid, TeidLen: length, SegmentId2: 65000, SegmentId4: 1, NextHop: mupTestNH}
+	}
+	a, b := route(1, 0), route(2, 0)
+	for _, items := range [][]*v1.BgpMupRoute{{a, b}, {b, a}} {
+		adv, badv := &fakeMUPController{}, &fakeMUPController{}
+		s := NewMupServer(adv, mupTestNH, 0, nil, nil)
+		bs := NewBgpRouteServer(&fakeAdvertiser{}, nil, nil, badv, nil, nil)
+		store := &countingRouteStore{}
+		s.SetStore(store)
+		bs.SetStore(store)
+		routes := []*v1.BgpMupRoute{route(2, 32), route(0, 0)}
+		if r := mupCreate(t, s, routes...); len(r.Errors) != 0 {
+			t.Fatal(r.Errors)
+		}
+		r, err := bs.BgpAdvertiseMup(ctx, connect.NewRequest(&v1.BgpAdvertiseMupRequest{Routes: routes}))
+		if err != nil || len(r.Msg.Errors) != 0 {
+			t.Fatalf("BgpAdvertiseMup: %v %v", err, r)
+		}
+		run := func(wantErrors int) {
+			t.Helper()
+			m, err := s.MupDelete(ctx, connect.NewRequest(&v1.MupDeleteRequest{Routes: items}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			w, err := bs.BgpWithdrawMup(ctx, connect.NewRequest(&v1.BgpWithdrawMupRequest{Routes: items}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rpc, errs := range map[string][]*v1.OperationError{"MupDelete": m.Msg.Errors, "BgpWithdrawMup": w.Msg.Errors} {
+				if len(errs) != wantErrors || (wantErrors == 1 && (errs[0].TriggerPrefix != mupRouteID(b) || !strings.Contains(errs[0].Reason, "teid_len 32"))) {
+					t.Errorf("%s starting with TEID %d: errors %v, want %d", rpc, items[0].Teid, errs, wantErrors)
+				}
+			}
+			if got := w.Msg.Withdrawn; len(got) != 2-wantErrors || (wantErrors == 1 && got[0].Teid != a.Teid) {
+				t.Errorf("BgpWithdrawMup starting with TEID %d: withdrawn %v", items[0].Teid, got)
+			}
+		}
+		store.err = errors.New("save failed")
+		run(2) // Both report the failed save, and the /0 is put back.
+		store.err = nil
+		run(0) // Both share its removal.
+		if len(adv.wdT2ST) != 1 || len(badv.wdT2ST) != 1 {
+			t.Fatalf("withdraws %v, %v, want one each", adv.wdT2ST, badv.wdT2ST)
+		}
+		run(1) // Only 2/32 remains.
+	}
+}
+
+type countingMUPController struct {
+	fakeMUPController
+	rdCalls int
+}
+
+func (c *countingMUPController) CanonicalRD(rd string) (string, error) {
+	c.rdCalls++
+	return rd, nil
+}
+
+// TEID 0 can match every length. Count the RD conversions to catch a
+// scan of either service's unrestored list for each candidate length.
+func TestMupT2STMissScansUnrestoredOnce(t *testing.T) {
+	ctx := t.Context()
+	adv := &countingMUPController{}
+	s := NewMupServer(adv, mupTestNH, 0, nil, nil)
+	bs := NewBgpRouteServer(&fakeAdvertiser{}, nil, nil, adv, nil, nil)
+	s.SetConflictCheck(bs.HasMupRoute)
+	bs.SetMupConflictCheck(s.HasRoute)
+	routes := []*v1.BgpMupRoute{{RouteType: "t2st", Rd: "65000:1", Endpoint: "192.0.2.1", TeidLen: 32}}
+	check := func(want string) {
+		t.Helper()
+		limit := 1 + len(s.unrestored) + len(bs.persist.unrestored.Mup)
+		verify := func(rpc string, errs []*v1.OperationError) {
+			t.Helper()
+			if adv.rdCalls > limit {
+				t.Errorf("%s: %d RD conversions, want at most %d", rpc, adv.rdCalls, limit)
+			}
+			if (want == "" && len(errs) != 0) || (want != "" && (len(errs) != 1 || !strings.Contains(errs[0].Reason, want))) {
+				t.Errorf("%s: errors %v, want %q", rpc, errs, want)
+			}
+		}
+		adv.rdCalls = 0
+		m, err := s.MupDelete(ctx, connect.NewRequest(&v1.MupDeleteRequest{Routes: routes}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify("MupDelete", m.Msg.Errors)
+		adv.rdCalls = 0
+		w, err := bs.BgpWithdrawMup(ctx, connect.NewRequest(&v1.BgpWithdrawMupRequest{Routes: routes}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify("BgpWithdrawMup", w.Msg.Errors)
+	}
+	check("")
+	rec := netresource.ManagedMupRoute{RouteType: "t2st", RD: "65000:1", Endpoint: "192.0.2.1", TEID: 1, TEIDLen: 32}
+	s.unrestored = []netresource.ManagedMupRoute{rec}
+	rec.TEID = 2
+	bs.persist.unrestored.Mup = []netresource.ManagedMupRoute{rec}
+	check("")
+	rec.TEID, rec.TEIDLen = 0, 24
+	bs.persist.unrestored.Mup = append(bs.persist.unrestored.Mup, rec)
+	check("teid_len 24")
+	rec.TEIDLen = 16
+	s.unrestored = append(s.unrestored, rec)
+	check("teid_len 16")
 }

@@ -72,7 +72,7 @@ type MupServer struct {
 	following     mupFollowIndex[struct{}] // routes whose RTs follow their binding
 	sidRoutes     mupSIDIndex[struct{}]    // ISDs and DSDs by SID (FollowSidFunctions)
 	unrestored    []netresource.ManagedMupRoute
-	conflictCheck func(mupLocalKey) bool
+	conflictCheck func(mupLocalKey, *t2stLengths) bool
 }
 
 func NewMupServer(advertiser bgp.MUPController, nextHop string, maxRoutes uint32, vrfBindings *vrfbgp.Manager, locators *locator.Manager) *MupServer {
@@ -101,25 +101,26 @@ func (s *MupServer) SetStore(store MupRouteStore) {
 	s.store = store
 }
 
-func (s *MupServer) SetConflictCheck(fn func(mupLocalKey) bool) {
+func (s *MupServer) SetConflictCheck(fn func(mupLocalKey, *t2stLengths) bool) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.conflictCheck = fn
 }
 
-func (s *MupServer) HasRoute(key mupLocalKey) bool {
+func (s *MupServer) HasRoute(key mupLocalKey, lengths *t2stLengths) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.routes[key]; ok {
+	return hasMupRoute(s.advertiser, s.routes, s.unrestored, key, lengths)
+}
+
+// On a miss the conflict check and the deletion each see every unrestored
+// record once. Collect the lengths for the diagnostic during those passes.
+func hasMupRoute[V any](adv any, routes map[mupLocalKey]V, unrestored []netresource.ManagedMupRoute, key mupLocalKey, lengths *t2stLengths) bool {
+	if _, ok := routes[key]; ok || slices.ContainsFunc(unrestored, matchMupKey(adv, key, lengths)) {
 		return true
 	}
-	for _, rec := range s.unrestored {
-		if mr, err := parseManagedMUPRoute(rec); err == nil {
-			mr.RD = canonicalizeRD(s.advertiser, mr.RD)
-			if mupKeyFor(mr) == key {
-				return true
-			}
-		}
+	if lengths != nil {
+		collectT2STLengths(routes, key, lengths)
 	}
 	return false
 }
@@ -347,7 +348,7 @@ func (s *MupServer) upsertOneLocked(ctx context.Context, b *routeBatch, r *v1.Bg
 	mr = resolveMUPRouteTargets(mr, s.vrfBindings)
 
 	key := mupKeyFor(mr)
-	if s.conflictCheck != nil && s.conflictCheck(key) {
+	if s.conflictCheck != nil && s.conflictCheck(key, nil) {
 		return fmt.Errorf("MUP route %s is already advertised by BgpRouteService", mupRouteID(r))
 	}
 	if err := s.checkCapLocked(key); err != nil {
@@ -378,7 +379,7 @@ func (s *MupServer) checkCapLocked(key mupLocalKey) error {
 func (s *MupServer) setPersistedLocked(b *routeBatch, key mupLocalKey, mr bgp.MUPRoute) {
 	s.mu.Lock()
 	prev, hadPrev := s.routes[key]
-	dropUnrestored(b, &s.mu, &s.unrestored, matchMupKey(s.advertiser, key))
+	dropUnrestored(b, &s.mu, &s.unrestored, matchMupKey(s.advertiser, key, nil))
 	s.setRouteLocked(key, mr)
 	s.mu.Unlock()
 	b.change(func() {
@@ -425,14 +426,18 @@ func (s *MupServer) snapshotManagedLocked() []netresource.ManagedMupRoute {
 }
 
 // matchMupKey selects the records of the MUP route key.
-func matchMupKey(adv any, key mupLocalKey) func(netresource.ManagedMupRoute) bool {
+func matchMupKey(adv any, key mupLocalKey, lengths *t2stLengths) func(netresource.ManagedMupRoute) bool {
 	return func(rec netresource.ManagedMupRoute) bool {
 		mr, err := parseManagedMUPRoute(rec)
 		if err != nil {
 			return false
 		}
 		mr.RD = canonicalizeRD(adv, mr.RD)
-		return mupKeyFor(mr) == key
+		k := mupKeyFor(mr)
+		if lengths != nil && k.typ == key.typ && k.rd == key.rd && k.endpoint == key.endpoint && k.teid == lengths.teid {
+			lengths.found[k.teidLen] = true
+		}
+		return k == key
 	}
 }
 
@@ -477,16 +482,17 @@ func (s *MupServer) deleteOneLocked(ctx context.Context, b *routeBatch, r *v1.Bg
 	}
 	mr.RD = canonicalizeRD(s.advertiser, mr.RD)
 	key := mupKeyFor(mr)
-	if s.conflictCheck != nil && s.conflictCheck(key) {
+	lengths := otherT2STLengths(key, r)
+	if s.conflictCheck != nil && s.conflictCheck(key, lengths) {
 		return fmt.Errorf("MUP route %s is advertised by BgpRouteService; use BgpWithdrawMup", mupRouteID(r))
 	}
 	if first, ok := b.claim(key); !ok {
 		b.sameAs(first, nil)
 		return nil
 	}
-	prev, existed, removed := s.removePersistedLocked(b, key)
-	if !existed && len(removed) == 0 {
-		if err := t2stOtherTEIDLen(r, mr, s.hasMUPRouteAnywhere); err != nil {
+	prev, existed, removed := s.removePersistedLocked(b, key, lengths)
+	if !existed && len(removed) == 0 && lengths != nil {
+		if proceed, err := claimMissingT2ST(b, key, r, lengths); !proceed {
 			return err
 		}
 	}
@@ -503,48 +509,70 @@ func (s *MupServer) deleteOneLocked(ctx context.Context, b *routeBatch, r *v1.Bg
 	return nil
 }
 
-// hasMUPRouteAnywhere reports whether this service or BgpRouteService holds
-// a route under key, restored or not.
-func (s *MupServer) hasMUPRouteAnywhere(key mupLocalKey) bool {
-	return s.HasRoute(key) || (s.conflictCheck != nil && s.conflictCheck(key))
+// A different length matters only if the stored TEID prefix equals the
+// supplied TEID as given. A shorter prefix that merely covers it is fine.
+type t2stLengths struct {
+	teid  uint32
+	found [33]bool
 }
 
-// t2stOtherTEIDLen refuses the delete or the withdraw r of a T2ST that
-// matches no route (mr, parsed from r) when stored holds one with the same
-// RD, endpoint and TEID, the TEID of r as it was given, under another
-// teid_len: the request removes nothing, and the error names the teid_len
-// to use. A route whose TEID only shares the leading bits of r's is
-// another route (a shorter TEID prefix that covers r's), not a mistyped
-// length, so a delete repeated after its route is gone stays a success, as
-// does a key with no route at all. A TEID with zero bits at its end
-// can be the TEID of routes of several lengths, and a repeated delete of
-// one of them is then refused, naming another: the error only reports that
-// route, it does not ask for its removal. It makes one lookup per length
-// (33), each as costly as the conflict check a delete already makes.
-func t2stOtherTEIDLen(r *v1.BgpMupRoute, mr bgp.MUPRoute, stored func(mupLocalKey) bool) error {
-	teid := r.GetTeid()
-	if mr.Type != bgp.MUPRouteTypeT2ST {
+func otherT2STLengths(key mupLocalKey, r *v1.BgpMupRoute) *t2stLengths {
+	if key.typ != bgp.MUPRouteTypeT2ST {
 		return nil
 	}
-	for l := uint8(0); l <= 32; l++ {
-		other := mr
-		other.TEIDLen = l
-		other.TEID = teid
-		if l != mr.TEIDLen && bgp.MaskT2STTEID(teid, l) == teid && stored(mupKeyFor(other)) {
-			return fmt.Errorf("no T2ST %s with teid_len %d, so nothing was removed; a T2ST with this RD, endpoint and TEID has teid_len %d", mupRouteID(r), mr.TEIDLen, l)
+	return &t2stLengths{teid: r.GetTeid()}
+}
+
+// The caller holds the lock of routes. Its keys already have the bits
+// beyond teidLen cleared, so look up the supplied TEID without masking it.
+func collectT2STLengths[V any](routes map[mupLocalKey]V, key mupLocalKey, lengths *t2stLengths) {
+	if len(routes) == 0 {
+		return
+	}
+	key.teid = lengths.teid
+	for l := range lengths.found {
+		if uint8(l) == key.teidLen || bgp.MaskT2STTEID(key.teid, uint8(l)) != key.teid {
+			continue
+		}
+		other := key
+		other.teidLen = uint8(l)
+		if _, ok := routes[other]; ok {
+			lengths.found[l] = true
+			return // Report the shortest matching length across both services.
 		}
 	}
-	return nil
+}
+
+// claimMissingT2ST releases the claim on a key that had no record. Only
+// an actual removal (including its rollback) applies to every spelling of
+// the key. On a miss each item must pass the check with its own TEID.
+// Those that pass still share one withdraw after the save.
+func claimMissingT2ST(b *routeBatch, key mupLocalKey, r *v1.BgpMupRoute, lengths *t2stLengths) (bool, error) {
+	delete(b.claimed, key)
+	for l, found := range lengths.found {
+		if found && uint8(l) != key.teidLen {
+			return false, fmt.Errorf("no T2ST %s with teid_len %d, so nothing was removed; a T2ST with this RD, endpoint and TEID has teid_len %d", mupRouteID(r), key.teidLen, l)
+		}
+	}
+	type missingT2ST mupLocalKey
+	if first, ok := b.claim(missingT2ST(key)); !ok {
+		b.sameAs(first, nil)
+		return false, nil
+	}
+	return true, nil
 }
 
 // removePersistedLocked removes the route of key and its unrestored records
 // from memory for the batch b, and returns what it removed.
-func (s *MupServer) removePersistedLocked(b *routeBatch, key mupLocalKey) (bgp.MUPRoute, bool, []netresource.ManagedMupRoute) {
+func (s *MupServer) removePersistedLocked(b *routeBatch, key mupLocalKey, lengths *t2stLengths) (bgp.MUPRoute, bool, []netresource.ManagedMupRoute) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	prev, existed := s.routes[key]
-	removed := dropUnrestored(b, &s.mu, &s.unrestored, matchMupKey(s.advertiser, key))
+	removed := dropUnrestored(b, &s.mu, &s.unrestored, matchMupKey(s.advertiser, key, lengths))
 	if !existed {
+		if lengths != nil && len(removed) == 0 {
+			collectT2STLengths(s.routes, key, lengths)
+		}
 		return bgp.MUPRoute{}, false, removed
 	}
 	s.deleteRouteLocked(key)
