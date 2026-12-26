@@ -701,8 +701,12 @@ If removal fails, the next session waits for a successful retry.
 
 For GTP4 downlink, the outer IPv6 source also carries the outer IPv4 source of the GTP-U (RFC 9433 §6.6). To enable the embedding:
 
-1. Give the binding whose `rd` equals the session's RD a `mup_gtp4_source_prefix`: an IPv6 prefix of /96 or shorter. The binding must have an `rd`. The prefix comes from that binding, not from the binding of the VRF the session's RT imports it into: when no binding has the session's RD, or two bindings have it, the embedding is off, and nothing is logged about the embedding.
-2. On the receiving MUP-GW, set the position where End.M.GTP4.E extracts the IPv4 address with `gtp_v4_src_position` of `sid create`, equal to the prefix length; `gtp_v4_src_addr` sets a static source instead. The position is not signaled over BGP, so keep the prefix length on the embedding side and the configured position on the receiving side in line.
+1. Set `mup_gtp4_source_prefix` to an IPv6 prefix of /96 or shorter on the binding whose `rd` matches the session's RD.
+   The import RT may select a different VRF.
+   If no binding or more than one binding has that RD, Vinbero silently disables embedding for that RD.
+2. On the receiving MUP-GW, set `--gtp-v4-src-position` in `vinbero sid create` for End.M.GTP4.E to the prefix length in bits.
+   BGP does not signal this position.
+   For a fixed IPv4 source, use `--gtp-v4-src-addr` instead.
 
 The address embedded after the prefix (the anchor) is chosen in this order:
 

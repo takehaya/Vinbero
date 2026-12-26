@@ -701,8 +701,12 @@ graceful restart で前回のエントリを残している間は、同じ owner
 
 GTP4 の downlink では、outer IPv6 の送信元が GTP-U の外側 IPv4 送信元の運び手を兼ねます (RFC 9433 §6.6)。埋め込むには、次のようにします。
 
-1. セッションの RD と同じ `rd` を持つ binding に `mup_gtp4_source_prefix` を設定します。IPv6 の /96 以下の prefix で、binding には `rd` が要ります。prefix は、セッションの RT が取り込む VRF の binding ではなく、その RD を持つ binding のものです。セッションの RD を持つ binding が無いとき、または 2 つあるときは埋め込みをせず、埋め込みについては何も log に出しません。
-2. 受信側 MUP-GW では、End.M.GTP4.E が IPv4 address を取り出す位置を、`sid create` の `gtp_v4_src_position` で prefix 長に合わせます。代わりに `gtp_v4_src_addr` を設定すると静的な送信元を使います。position は BGP でシグナルされないので、埋め込む側の prefix 長と受信側の設定位置は運用で一致させます。
+1. セッションの RD と同じ `rd` を持つ binding の `mup_gtp4_source_prefix` に、長さが /96 以下の IPv6 prefix を指定します。
+   import RT で選ばれる VRF は別のことがあります。
+   同じ RD の binding がない場合や複数ある場合、その RD では警告を出さずに埋め込みを無効にします。
+2. 受信側の MUP-GW で End.M.GTP4.E を作るときは、`vinbero sid create` の `--gtp-v4-src-position` に prefix 長を bit 単位で指定します。
+   この位置は BGP では通知されません。
+   IPv4 の送信元を固定する場合は、代わりに `--gtp-v4-src-addr` を指定します。
 
 prefix の直後に埋め込む address (anchor) は、次の順で選びます。
 
