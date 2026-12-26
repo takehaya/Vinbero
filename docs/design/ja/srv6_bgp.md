@@ -330,6 +330,14 @@ sr_policy_map が書き込みを拒んだとき (満杯のときなど) も、SR
 
 転送のときに初めて、transport と service SID を合成します。policy_id があれば transport テーブルを引き、その transport segment の並びの末尾に、経路自身の service SID をつなげます。これが実際にパケットへ載せる segment list です (RFC 9252 §8)。
 
+更新後も `vinbero sr-policy list` には元の SID が並びます。
+パケット上では [C-SID の詰め方](usid.md) が変わり、転送列の 1 entry に入る SID が増える場合があります。
+service SID は引き続き単独の entry に入ります。
+policy を変更すると、転送列と最後の container の空き位置をまとめて `sr_policy_map` に 1 回書き込みます。
+経路の書き直しはありません。
+予約済みの 3 byte は古い版では読み飛ばし、書くときは 0 を入れます。
+死活監視への影響は [ECMP](ecmp.md) を参照してください。
+
 ```mermaid
 flowchart LR
     T["transport (SR Policy)<br/>T1, T2"]
