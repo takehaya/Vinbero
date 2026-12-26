@@ -2343,6 +2343,12 @@ func (p *PluginOps) withdrawSIDRoutesLocked(ctx context.Context, addresses map[n
 	if p.advertise == nil {
 		return 0, nil
 	}
+	if p.index != nil && !p.liveSIDLeavesLocked(addresses) {
+		// Nothing to withdraw. The scan is over the live routes' distinct
+		// SIDs, and the index and the retry delays stay.
+		p.dropLeavingSIDsLocked(ctx, nil, addresses)
+		return 0, nil
+	}
 	retained := func(route AdvertisedRoute) bool {
 		sid, _ := netip.ParseAddr(route.SRv6SID)
 		_, unchanged := addresses[sid]
@@ -2388,6 +2394,18 @@ func (p *PluginOps) withdrawSIDRoutesLocked(ctx context.Context, addresses map[n
 		p.filterRoutesLocked(declared)
 	}
 	return n, err
+}
+
+// liveSIDLeavesLocked reports whether a live route of the plugin names a
+// SID outside addresses, by the index's live record. Called with applyMu
+// held and an index.
+func (p *PluginOps) liveSIDLeavesLocked(addresses map[netip.Addr]struct{}) bool {
+	for sid := range p.index.liveSID {
+		if _, unchanged := addresses[sid]; !unchanged {
+			return true
+		}
+	}
+	return false
 }
 
 // dropLeavingSIDsLocked is the index's side of a withdrawal of the routes

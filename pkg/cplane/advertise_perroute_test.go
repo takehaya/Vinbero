@@ -578,16 +578,22 @@ func TestABindingEditStaysOwedWhileANewerDeclarationIsHeld(t *testing.T) {
 }
 
 // attemptCounter counts the advertisements tried per prefix, the refused
-// ones included.
+// ones included. It refuses the prefixes in refuse as well as the fake's
+// failOn.
 type attemptCounter struct {
 	*fakeAdvertiser
 	attempts map[string]int
+	refuse   map[string]bool
 }
 
 func (a *attemptCounter) Advertise(ctx context.Context, r bgp.VPNRoute) error {
 	a.mu.Lock()
 	a.attempts[r.Prefix]++
+	refused := a.refuse[r.Prefix]
 	a.mu.Unlock()
+	if refused {
+		return errors.New("refused")
+	}
 	return a.fakeAdvertiser.Advertise(ctx, r)
 }
 
@@ -640,5 +646,41 @@ func TestALocalSIDChangeKeepsTheRetryDelayOfARefusedKey(t *testing.T) {
 	ops.applyMu.Unlock()
 	if failed != 1 {
 		t.Fatalf("%d keys keep a retry delay, want 10.8's", failed)
+	}
+}
+
+// A SID given up none of whose routes is on the wire, here because BGP
+// refused the one naming it, withdraws nothing. The other refused key keeps
+// its retry delay all the same.
+func TestALocalSIDLeavingWithNoLiveRouteKeepsTheRetryDelay(t *testing.T) {
+	ops, set, _ := advertiseOps(t, NewLeases())
+	adv := &attemptCounter{fakeAdvertiser: &fakeAdvertiser{}, attempts: map[string]int{},
+		refuse: map[string]bool{"10.6.0.0/24": true, "10.8.0.0/24": true}}
+	set.adv = adv
+	if err := commitLocalSIDs(t, ops,
+		&v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33},
+		&v1.PluginLocalSid{Name: "t", Locator: "main", Slot: 33}); err != nil {
+		t.Fatalf("local SIDs: %v", err)
+	}
+	onT := declaredVPNRoute("10.6.0.0/24")
+	onT.Srv6Sid = "fd00:1::2"
+	_ = declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24"), declaredVPNRoute("10.8.0.0/24"), onT)
+	if adv.attempts["10.8.0.0/24"] != 1 {
+		t.Fatalf("10.8 tried %d times at the commit", adv.attempts["10.8.0.0/24"])
+	}
+	if err := commitLocalSIDs(t, ops, &v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33}); err != nil {
+		t.Fatalf("local SIDs: %v", err)
+	}
+	if n := adv.attempts["10.8.0.0/24"]; n != 1 {
+		t.Errorf("the SID's departure tried the refused 10.8 again at once (%d attempts)", n)
+	}
+	if n := adv.attempts["10.7.0.0/24"]; n != 1 {
+		t.Errorf("10.7, whose SID stayed, was advertised %d times", n)
+	}
+	ops.applyMu.Lock()
+	failed := len(ops.index.failed)
+	ops.applyMu.Unlock()
+	if failed != 1 {
+		t.Errorf("%d keys keep a retry delay, want 10.8's", failed)
 	}
 }
