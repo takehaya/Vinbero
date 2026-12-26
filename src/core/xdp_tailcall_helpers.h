@@ -4,9 +4,9 @@
 // This file must be included AFTER xdp_map.h (needs map declarations).
 // xdp_tailcall.h defines the struct/constants; this file provides the helpers.
 
+#include <stdbool.h>
 #include <linux/ipv6.h>
 #include <bpf/bpf_endian.h>
-
 #include "core/xdp_tailcall.h"
 #include "core/xdp_stats.h"
 
@@ -19,11 +19,15 @@ static __always_inline int tailcall_ctx_write_sid(
     __u16 l3_offset,
     __u8 dispatch_type,
     __u8 inner_proto,
-    __u8 slot)
+    __u8 slot,
+    bool handoff)
 {
     __u32 key = TAILCALL_CTX_KEY;
     struct tailcall_ctx *tctx = bpf_map_lookup_elem(&tailcall_ctx_map, &key);
     if (!tctx) return -1;
+    // A service return enters its first endpoint with a headend context.
+    if (enable_stats && (!handoff || tctx->dispatch_type == DISPATCH_SERVICE_RETURN))
+        tctx->csid.seen = 0;
     tctx->l3_offset = l3_offset;
     tctx->dispatch_type = dispatch_type;
     tctx->inner_proto = inner_proto;
@@ -158,7 +162,7 @@ static __always_inline struct tailcall_ctx *tailcall_ctx_read_endpoint(void)
 }
 
 // Read context in a built-in headend program (headend_v4/v6/l2_progs). An
-// endpoint dispatch writes only the 4 bytes of sid_entry into the union, so the
+// endpoint dispatch writes only sid_entry and stats bits into the union, so the
 // rest of headend is what the last headend packet on this CPU left there, the
 // segment list of another tenant included. Such a context reads as none, and
 // every caller drops on that.

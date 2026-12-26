@@ -71,6 +71,8 @@ vinbero stats slot reset
 
 | カウンタ | 原因 | 確認・対処 |
 |---|---|---|
+| `CSID_FOLD` | 転送列の最後の container に service SID を畳み込んだ | 畳み込みの 2 項目がどちらも 0 なら、policy、block、C-SID の長さ、[container](usid.md) の空きを確認する |
+| `CSID_FOLD_FALLBACK` | 畳み込みの候補が policy の版かコピー後の検査に通らず、service SID が別の segment になった | policy の更新と、最後の container の書き込み先が空いているかを確認する |
 | `HOP_LIMIT_KERNEL` | L3 headend (H.Encaps、H.Encaps.Red、H.Insert、H.Insert.Red) が、TTL か Hop Limit が 1 以下の VLAN tag 付きパケットを、そのまま kernel へ渡した。kernel は port の VLAN device の table で応答する。VLAN device の無い `{port, vlan}` の AC では、他の host あてのフレームとして捨て、port の `rx_otherhost_dropped` にしか数えない | ルーティングループの有無と送信側の初期 TTL / Hop Limit を確認する。送信側に ICMP Time Exceeded を返すには、AC の VLAN device を作る |
 | `ENCAP_FIB_DROP` | Headend 外側 IPv6 の `bpf_fib_lookup` が `blackhole` / `unreachable` / `prohibit` を返した (L2 Headend および End.AS / End.AD 復路では隣接未解決も含む) | `ip -6 route get <SID>` でアンダーレイ経路を確認する |
 | `ENCAP_NO_NEIGH_PASS` | L3 Headend や End.AM 復路の外側 IPv6 経路はあるが隣接 (NDP) が未解決のため、NDP 解決を促す目的でカーネルへ `XDP_PASS` した。End.M.GTP4.E / End.M.GTP6.E では、gNB への経路はあるが隣接 (ARP / NDP) が未解決のため、lookup の答えを付けて TC へ引き継いだ。TC はそれを `bpf_redirect_neigh` で送る (`DECAP_TC_NEIGH` に計上される) | `ip -6 neigh show` (IPv4 の gNB では `ip neigh show`) でネクストホップの状態を確認する。定常的に増える場合は L2 到達性を確認する |
@@ -89,6 +91,10 @@ vinbero stats slot reset
 | `DECAP_PROTO_DROP` | End.DT46 / L2 decap (End.DX2・End.DX2V・End.DT2・End.DT2M) で未対応の内側プロトコル (`nexthdr`) を受信した。SRH の有無によらず、L2 decap が受け取るのは Ethernet フレームだけで、nexthop 付きの End.DX4 / End.DX6 が受け取るのは nexthop と同じ IP version の内側パケットだけ。L2 decap は、SRH の無い IPv4 や IPv6 の payload のうち、kernel が転送しないもの (この node のアドレスあて) を kernel へ渡す | 送信側 Headend の encap モードと受信側 SID action の組み合わせを確認する |
 | `ADJ_HANDED` / `ADJ_TC_NEIGH` | uA / End.X(REP) / End.X USD / nexthop 付きの End.DX4・End.DX6 の隣接未解決を TC の `bpf_redirect_neigh` へ引き継いだ。link-local の nexthop へは End.X も含めて毎パケット引き継ぐ | 一時的な NDP 解決で増える。link-local の adjacency ではパケットごとに増える |
 | `ADJ_DROP` / `ADJ_META_FAIL` | 設定した adjacency への経路が解決不能、または XDP metadata 確保失敗で破棄した。nexthop が data plane の転送しないもの (interface の無い link-local、multicast、loopback) で、作成時に警告を log に残して受け付けた SID では、shift する uA、End.X(REP)、USD がすべてのパケットをここで破棄する | SID に設定した `nexthop` への経路、作成時の log の警告、NIC の metadata 対応を確認する |
+| `CSID_SHIFT` | NEXT で container を shift したか、REPLACE で次の C-SID を取り出した | 0 のままなら、パケットの active SID と残りの C-SID を確認する |
+| `CSID_LOCAL_LOOP` | uN または uT が次の local SID を同じ program で処理した | 同じ action、同じ aux index の SID が続いているか確認する |
+| `CSID_REDISPATCH` | C-SID の endpoint が tail call で次の local SID に処理を渡した | `vinbero stats slot show` で次の SID の slot を確認する |
+| `CSID_END` | NEXT の argument が 0 で元の behavior に処理を渡した | 想定より多ければ、送信側の headend がどこで container を区切ったか確認する |
 | `USID_DROP` | uN / uA / uT で aux の block 長不正、LBS 変換失敗、held SID、uT の未解決 FIB、またはローカル再ディスパッチに失敗した | `vinbero sid get --trigger-prefix <SID>` または `vinbero --json sid list` で uSID prefix・block 長・VRF 紐付けを確認する |
 | `REPLACE_CSID_DROP` | REPLACE-CSID で aux 設定不正、コンテナ境界超過、または未解決 FIB | C-SID 長 (16/32 bit) と SRH コンテナ構成を確認する |
 | `LOCAL_HANDOFF_DROP` | 次の segment がこのノードの SID だった (End、End.T、End.AN、REPLACE-CSID、End.M.GTP6.D、End.B6、service proxy の復路の後) が、その SID が撤去のため保持中だったか、slot への引き渡しに失敗した (kernel が 1 パケットに許す tail call 33 回の上限、または program の無い slot) | `vinbero sid get --trigger-prefix <SID>` で SID を、segment list で上限を超える数の local SID が続いていないかを確認する |

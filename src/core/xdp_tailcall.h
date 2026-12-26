@@ -73,6 +73,10 @@ struct tailcall_ctx {
     union {
         // Endpoint (localsid/nosrh). Aux is re-looked up by target.
         struct sid_function_entry sid_entry;
+        struct {
+            struct sid_function_entry entry;
+            __u8 seen; // stats bits carried between local SIDs of one packet
+        } csid;
         // Headend (the union's size anchor). Copied because LPM trie
         // re-lookup is expensive.
         struct headend_entry headend;

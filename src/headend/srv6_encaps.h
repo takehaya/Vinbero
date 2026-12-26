@@ -195,7 +195,7 @@ static __always_inline void prepend_transport(struct headend_entry *entry,
 // chain past the verifier's 512-byte limit.
 // This global subprogram verifies once across all three VLAN offsets.
 // Return a scalar (1 for composition) as required by the 6.1 verifier.
-__noinline int compose_sr_policy(struct headend_entry *entry)
+__noinline int compose_sr_policy(struct xdp_md *ctx, struct headend_entry *entry)
 {
     if (!entry)
         return 0;
@@ -219,7 +219,9 @@ __noinline int compose_sr_policy(struct headend_entry *entry)
     // container. Never apply an earlier publication's flavor to that SID.
     // Only candidates pay for checking the publication around the copy.
     __u64 serial = 0;
-    if (can_fold_service(entry, pol, tlen, pol->fold_off, pol->fold_kind_csid, pol->fold_block_len)) {
+    bool candidate = can_fold_service(entry, pol, tlen, pol->fold_off,
+                                      pol->fold_kind_csid, pol->fold_block_len);
+    if (candidate) {
         serial = policy_serial(pol);
         if (serial) {
             struct sr_policy_value *src = bpf_map_lookup_elem(&sr_policy_map, &pid);
@@ -237,15 +239,18 @@ __noinline int compose_sr_policy(struct headend_entry *entry)
             fold_service_sid(entry, tlen - 1, off, kind, info))
             total = tlen;
     }
+    if (enable_stats && candidate)
+        STATS_INC(total == tlen ? STATS_CSID_FOLD : STATS_CSID_FOLD_FALLBACK,
+                  ctx->data_end - ctx->data);
     entry->num_segments = (__u8)total;
     entry->policy_id = 0; // composed entry is terminal; never re-resolve
     return 1;
 }
 
-static __always_inline void resolve_sr_policy(struct headend_entry *entry)
+static __always_inline void resolve_sr_policy(struct xdp_md *ctx, struct headend_entry *entry)
 {
     if (entry->policy_id)
-        compose_sr_policy(entry);
+        compose_sr_policy(ctx, entry);
 }
 
 // Unified H.Encaps / H.Encaps.Red core implementation (RFC 8986 Section 5.1)
@@ -407,7 +412,7 @@ static __always_inline int do_h_encaps_v4(
     struct xdp_md *ctx, struct ethhdr *eth, struct iphdr *iph,
     struct headend_entry *entry, __u32 vrf_id, __u16 l3_offset)
 {
-    resolve_sr_policy(entry);
+    resolve_sr_policy(ctx, entry);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
@@ -422,7 +427,7 @@ static __always_inline int do_h_encaps_v6(
     struct xdp_md *ctx, struct ethhdr *eth, struct ipv6hdr *inner_ip6h,
     struct headend_entry *entry, __u32 vrf_id, __u16 l3_offset)
 {
-    resolve_sr_policy(entry);
+    resolve_sr_policy(ctx, entry);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
@@ -437,7 +442,7 @@ static __always_inline int do_h_encaps_red_v4(
     struct xdp_md *ctx, struct ethhdr *eth, struct iphdr *iph,
     struct headend_entry *entry, __u32 vrf_id, __u16 l3_offset)
 {
-    resolve_sr_policy(entry);
+    resolve_sr_policy(ctx, entry);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 
@@ -452,7 +457,7 @@ static __always_inline int do_h_encaps_red_v6(
     struct xdp_md *ctx, struct ethhdr *eth, struct ipv6hdr *inner_ip6h,
     struct headend_entry *entry, __u32 vrf_id, __u16 l3_offset)
 {
-    resolve_sr_policy(entry);
+    resolve_sr_policy(ctx, entry);
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
 

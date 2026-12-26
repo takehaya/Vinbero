@@ -76,6 +76,13 @@ enum stats_counter {
     STATS_BUM_TC_COPY_DROP   = 53,  // tc: a copy dropped: a BD or slot out of range, a peer the flood leaves out, too many tags, no room for the headers, no route or neighbour for the outer header, or a copy not taken (l2vpn/tc_prog.c)
     STATS_BUM_TC_CLONE_FAIL  = 54,  // tc: a copy bpf_clone_redirect did not make or deliver (copy device gone, or the CPU's backlog full)
     STATS_HOP_LIMIT_KERNEL   = 55,  // passed to kernel: a VLAN-tagged packet an L3 headend would let expire (headend_expired)
+    // C-SID events, once per packet even across endpoint tail calls.
+    STATS_CSID_SHIFT         = 56,  // NEXT shift or REPLACE advance to a packed C-SID
+    STATS_CSID_LOCAL_LOOP    = 57,  // uN/uT continued in the same program
+    STATS_CSID_REDISPATCH    = 58,  // a C-SID endpoint handed off to another local SID
+    STATS_CSID_END           = 59,  // NEXT argument zero, use the base behavior
+    STATS_CSID_FOLD          = 60,  // service SID packed into the final transport container
+    STATS_CSID_FOLD_FALLBACK = 61,  // candidate failed the publication or copy checks
     STATS_MAX,
 };
 
@@ -95,10 +102,10 @@ struct {
 
 // Increment statistics counter
 // When enable_stats is 0, the verifier optimizes this away
-static __always_inline void stats_inc(enum stats_counter counter, __u64 bytes)
+static __always_inline struct stats_entry *stats_inc(enum stats_counter counter, __u64 bytes)
 {
     if (!enable_stats)
-        return;
+        return NULL;
 
     __u32 key = counter;
     struct stats_entry *stats = bpf_map_lookup_elem(&stats_map, &key);
@@ -106,6 +113,7 @@ static __always_inline void stats_inc(enum stats_counter counter, __u64 bytes)
         stats->packets++;
         stats->bytes += bytes;
     }
+    return stats;
 }
 
 // Helper macro for cleaner code

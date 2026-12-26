@@ -387,6 +387,21 @@ transposition は判定から除外しません。FRR は `format usid-f3216` �
 
 第三者実装との interop は `examples/interop-clab/scenarios/usid-l3vpn-2site/` で検証します。FRR 10.2.1 の usid-f3216 locator と Vinbero の uSID locator を iBGP で対向させ、label fold、H.Encaps.Red の設置、双方向 ping、Vinbero → FRR 方向の wire に SRH が無いことを tcpdump で確認します。
 
+## C-SID のパケット数
+
+`settings.enable_stats: true` にして `vinbero stats show` を実行します。tail call をまたいでも、各カウンタが同じパケットを数えるのは 1 回までです。例えば uN が同じ program で 2 回 shift して別のノードに転送すると、`CSID_SHIFT` と `CSID_LOCAL_LOOP` がそれぞれ 1 増えます。その後に転送が失敗しても、それまでの処理は数えます。
+
+| カウンタ | 数える条件 |
+|---|---|
+| `CSID_SHIFT` | uN、uT、uA が NEXT の container を shift したか、REPLACE が詰めてある C-SID を DA に書き込んだ。container を使い切って完全な SID を読み込む場合は数えない。 |
+| `CSID_LOCAL_LOOP` | shift 後の DA が同じ action、同じ aux index の local SID に一致し、uN または uT が同じ program で処理を続けた。 |
+| `CSID_REDISPATCH` | uN、uT、End(REPLACE) から次の local SID への tail call が成功した。同じ slot に入り直した場合も含む。 |
+| `CSID_END` | NEXT の argument が 0 になり、元の behavior に処理を渡した。SRH が無いときの上位層の処理も含む。REPLACE の index が 0 でも次の container に進めるので、こちらは数えない。 |
+| `CSID_FOLD` | L3 headend が SR Policy の転送列の最後の container に service SID を畳み込んだ。 |
+| `CSID_FOLD_FALLBACK` | 最初の検査には通ったが、policy の版を確認できなかったか、コピーした container が検査に通らず、service SID を独立した segment として末尾に足した。 |
+
+policy が無い場合や、block の不一致や空き不足が最初の検査で分かった場合は、畳み込みのカウンタはどちらも増えません。バイト数には各処理を最初に行った時点のフレーム長を使います。畳み込みの 2 項目では encap 前の長さです。
+
 ## 運用上の制約
 
 - trigger prefix は uSID 専用にしてください。uN の /48 と uA の /64 は wildcard なので、その prefix に入るアドレスは SID 自身を除いてすべて container とみなされ、upper-layer protocol に関係なく shift されて転送されます。classic SRv6 でよくある、locator の中にノードの loopback も採番する構成にすると、そのアドレス宛の BGP や SSH が data path 側で書き換えられて到達しなくなります

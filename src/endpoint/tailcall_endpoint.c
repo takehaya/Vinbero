@@ -543,8 +543,7 @@ int tailcall_endpoint_end_un(struct xdp_md *ctx)
         TAILCALL_RETURN(ctx,xdp_drop_ctx(ctx, STATS_USID_DROP));
 
     int action = CALL_WITH_CONST_L3(l3_off, process_end_un_core, ctx,
-                                    &tctx->sid_entry, aux, 0, fmt,
-                                    tctx->dispatch_type, tctx->inner_proto);
+                                    tctx, aux, 0, fmt);
     // USD on a no-SRH container that ends here: same decap shape as
     // End.DT46's nosrh branch. The uN aux has no VRF, so nosrh_fib_*
     // falls back to the ingress ifindex.
@@ -569,8 +568,7 @@ int tailcall_endpoint_end_ut(struct xdp_md *ctx)
         TAILCALL_RETURN(ctx,xdp_drop_ctx(ctx, STATS_USID_DROP));
 
     int action = CALL_WITH_CONST_L3(l3_off, process_end_un_core, ctx,
-                                    &tctx->sid_entry, aux, 1, fmt,
-                                    tctx->dispatch_type, tctx->inner_proto);
+                                    tctx, aux, 1, fmt);
     // USD decap in the VRF: the aux carries the ifindex in its leading
     // bytes, which is exactly what nosrh_decap_and_fib consumes.
     if (action == USID_RET_USD_NOSRH)
@@ -598,12 +596,10 @@ static __always_inline int end_replace_tailcall(struct xdp_md *ctx, int is_endx)
     int action;
     if (aux->usid.csid_len_bytes == 4)
         action = CALL_WITH_CONST_L3(l3_off, process_end_replace_core, ctx,
-                                    &tctx->sid_entry, aux, is_endx, 4,
-                                    tctx->dispatch_type, tctx->inner_proto);
+                                    tctx, aux, is_endx, 4);
     else if (aux->usid.csid_len_bytes == 2)
         action = CALL_WITH_CONST_L3(l3_off, process_end_replace_core, ctx,
-                                    &tctx->sid_entry, aux, is_endx, 2,
-                                    tctx->dispatch_type, tctx->inner_proto);
+                                    tctx, aux, is_endx, 2);
     else
         return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
 
@@ -641,8 +637,7 @@ int tailcall_endpoint_end_ua(struct xdp_md *ctx)
         TAILCALL_RETURN(ctx,xdp_drop_ctx(ctx, STATS_USID_DROP));
 
     int action = CALL_WITH_CONST_L3(l3_off, process_end_ua_core, ctx,
-                                    &tctx->sid_entry, aux, fmt,
-                                    tctx->dispatch_type, tctx->inner_proto);
+                                    tctx, aux, fmt);
     // USD on a bare uA SID with no SRH: decap and forward the exposed
     // packet over the adjacency.
     if (action == USID_RET_USD_NOSRH)

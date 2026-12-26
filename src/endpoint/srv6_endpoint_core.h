@@ -646,6 +646,30 @@ static __always_inline struct sid_function_entry *local_sid_lookup(const __u8 *a
     return bpf_map_lookup_elem(&sid_function_map, &key);
 }
 
+// Each endpoint event takes one stats lookup even when several local
+// C-SIDs run on the same packet. The context is already in hand.
+static __always_inline struct stats_entry *csid_count_once(
+    struct tailcall_ctx *tctx, enum stats_counter counter, __u32 bytes)
+{
+    __u8 bit = 1U << (counter - STATS_CSID_SHIFT);
+    if (!enable_stats || (tctx->csid.seen & bit))
+        return NULL;
+    tctx->csid.seen |= bit;
+    return stats_inc(counter, bytes);
+}
+
+// Keep the stats paths out of the many inlined handoff sites in End(REP).
+static __noinline struct stats_entry *csid_count_handoff(struct tailcall_ctx *tctx, __u32 bytes)
+{
+    if (tctx->dispatch_type == DISPATCH_SERVICE_RETURN)
+        return NULL;
+    if (tctx->slot == SRV6_LOCAL_ACTION_END_UN ||
+        tctx->slot == SRV6_LOCAL_ACTION_END_UT ||
+        tctx->slot == SRV6_LOCAL_ACTION_END_REPLACE)
+        return csid_count_once(tctx, STATS_CSID_REDISPATCH, bytes);
+    return NULL;
+}
+
 // Hand the packet to the slot of another local SID, next. Does not return
 // when the tail call succeeds; returns on failure (empty slot, tail-call
 // limit, no context), and the caller drops the packet.
@@ -661,10 +685,17 @@ static __always_inline void endpoint_handoff(
     struct tailcall_ctx *tctx = tailcall_ctx_read();
     if (!tctx)
         return;
-    tailcall_count_slot(tctx, (void *)(long)ctx->data_end - (void *)(long)ctx->data);
+    __u32 bytes = ctx->data_end - ctx->data;
+    tailcall_count_slot(tctx, bytes);
+    struct stats_entry *counted = enable_stats ? csid_count_handoff(tctx, bytes) : NULL;
     __u8 slot = next->action;
-    if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type, inner_proto, slot) == 0)
+    if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type, inner_proto, slot, true) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, slot);
+    // Only failure returns. Undo the increment unless stats were reset.
+    if (counted && counted->packets && counted->bytes >= bytes) {
+        counted->packets--;
+        counted->bytes -= bytes;
+    }
     tctx->dispatch_type = DISPATCH_HANDOFF_FAILED;
 }
 
