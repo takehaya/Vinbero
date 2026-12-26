@@ -220,7 +220,7 @@ sequenceDiagram
 
 SR Policy が未着またはwithdrawの場合、sr_policy_map の lookup が miss し、経路は bare な service SID へ fallback します。policy_id は steering 経路を refcount し、参照も candidate も無くなった時点で回収して再利用します。
 
-`SrPolicyCreate` に `advertise: true` を指定すると、ローカル定義の policy を distinguisher 0 としてそのまま BGP へ広報できます。同じ `{color, endpoint}` の distinguisher 0 に対しては、`SrPolicyCreate{advertise: true}` と `BgpAdvertiseSrPolicy` (`BgpWithdrawSrPolicy` を含む) は互いを拒否し、片方の service だけが広報を管理します。広報には in-process の BGP speaker (`--bgp-enabled`) と有効な IPv6 の `bgp.global.next_hop` が必要です。ローカルの policy は広報の検査より先に適用されるため、広報がエラーになってもローカルの policy は残ることがあります。最初の segment は policy を入れた headend での外側の宛先です。それが loopback、link-local、multicast の address のように、ほかの node から届かない address のときも、広報はそのまま送り、vinberod が address ごとに 1 回 warning を出します。2 番目以降の segment は packed C-SID container でもよいので、この検査をしません。
+`SrPolicyCreate` に `advertise: true` を指定すると、ローカル定義の policy を distinguisher 0 としてそのまま BGP へ広報できます。同じ `{color, endpoint}` の distinguisher 0 に対しては、`SrPolicyCreate{advertise: true}` と `BgpAdvertiseSrPolicy` (`BgpWithdrawSrPolicy` を含む) は互いを拒否し、片方の service だけが広報を管理します。広報には in-process の BGP speaker (`--bgp-enabled`) と有効な IPv6 の `bgp.global.next_hop` が必要です。ローカルの policy は広報の検査より先に適用されるため、広報がエラーになってもローカルの policy は残ることがあります。最初の segment は policy を入れた headend での外側の宛先です。それが loopback、link-local、multicast の address のように、ほかの node から届かない address のときも、広報はそのまま送り、vinberod は address ごとに多くても 1 回 warning を出します。2 番目以降の segment は packed C-SID container でもよいので、この検査をしません。
 
 > 注記: 広報先の FRR 10.2 は SR Policy (SAFI 73) を受信しません。`BgpAdvertiseSrPolicy` の相互接続は SR Policy を受信できる実装 (Cisco IOS XR / Nokia SR OS / GoBGP / Vinbero) を peer に置いた場合に実現できます。
 
