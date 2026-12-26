@@ -2268,9 +2268,10 @@ Refresh, for example from another plugin's `unregister`.
 - Before publication the host stages at most one complete set of each kind. GROUPS keeps
   the latest replacement for each key. The limits on open transactions, entries and bytes
   still apply. A timed takeover can also carry a refused set through replay until its deadline.
-  At publication the staged local SID set applies first, so the routes resolve against the SIDs
-  the plugin last stated. ADVERTISE and COMPOSITION both state the routes, so the later of the
-  two staged sets applies first, and once it is applied the earlier one finds the routes taken:
+  At publication the staged sets apply in commit order. While a staged local SID set applied later
+  gives SIDs up, a route naming one of them waits instead of going out, and a route the plugin
+  moved off such a SID before is updated in place. ADVERTISE and COMPOSITION both state the
+  routes, so the later of the two staged sets applies first, and once it is applied the earlier one finds the routes taken:
   an earlier ADVERTISE is not applied, and an earlier composition writes only its forwarding. The
   routes that leave are thus withdrawn before that composition removes the forwarding they lead
   to. If the later set is refused, the earlier one states the routes, and the later one replaces

@@ -2415,7 +2415,7 @@ func (p *PluginOps) withdrawSIDRoutesLocked(ctx context.Context, addresses map[n
 		return 0, nil
 	}
 	// The index refreshes the keys of the routes that leave, which can
-	// advertise another candidate. A declaration a newer route statement
+	// advertise another candidate. A declaration a newer ADVERTISE
 	// replaces only loses routes (newerAdvertiseCommittedLocked).
 	indexed := p.index != nil && !p.newerAdvertiseCommittedLocked()
 	if indexed && !p.liveSIDLeavesLocked(addresses) {

@@ -2186,8 +2186,9 @@ built-in に届きません。
 - 公開前に保留する集合は kind ごとに最大 1 つです。GROUPS では key ごとに最新の宣言を
   残します。open transaction の数、entry 数、byte 数の上限も適用します。期限付きで出力を
   引き継ぐ場合は、前の instance で保留した宣言も期限まで replay をまたいで保持できます。
-  公開のときは保留した local SID の集合を最初に適用し、経路は plugin が最後に宣言した SID で
-  照合します。ADVERTISE と COMPOSITION はどちらも経路を宣言するので、保留した 2 つのうち後に
+  公開のときは保留した集合を commit した順に適用します。後で適用する local SID の集合が手放す
+  SID を指す経路は、その集合を適用するまで広告せずに待たせます。plugin がそうした SID から先に
+  移した経路は、その場で更新します。ADVERTISE と COMPOSITION はどちらも経路を宣言するので、保留した 2 つのうち後に
   commit したほうを先に適用します。それを適用したあとは、先に commit したほうから見て経路は
   決まっています。先の ADVERTISE は適用せず、先の composition は転送だけを書き込みます。
   そのため、外れる経路は、その composition がその経路の行き先の転送を消す前に withdraw します。
