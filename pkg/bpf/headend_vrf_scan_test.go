@@ -3,6 +3,7 @@ package bpf
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 )
@@ -121,5 +122,86 @@ func TestHeadendVRFChecksHoldTheLockWithoutExactNextKey(t *testing.T) {
 	}
 	if steps == 0 || free != 0 {
 		t.Errorf("the lock was free at %d of %d keys of the checks' walks", free, steps)
+	}
+}
+
+// A writer that keeps deleting the key a walk stands on sends each NextKey
+// back to the first key, so the walk would never end. It gives up after as
+// many keys as the map holds, and the purge and the VRF checks walk again
+// with the writers held off.
+func TestHeadendVRFWalksEndUnderChurn(t *testing.T) {
+	if !lpmNextKeyExact() {
+		t.Skip("NextKey of this kernel is not exact: the walks hold the lock")
+	}
+	m := headendTestOps(t)
+	const n = 20
+	for i := range n {
+		for _, vrf := range []uint32{5, 6} {
+			if err := m.CreateHeadendV4In(vrf, fmt.Sprintf("10.0.%d.0/24", i), &HeadendEntry{Mode: 2, NumSegments: 1}, foreignOwner); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// The writer moves the entry the walk stands on to the other half of
+	// 10.0.0.0/15, whenever it can take the lock as the writers do.
+	moves := 0
+	headendVRFScanStep = func(walked *ebpf.Map, key any) {
+		if walked != m.objs.HeadendV4Map || !m.headendLifecycle.TryLock() {
+			return
+		}
+		defer m.headendLifecycle.Unlock()
+		k := *key.(*HeadendV4Key)
+		var e HeadendEntry
+		if err := walked.Lookup(&k, &e); err != nil {
+			return
+		}
+		if err := walked.Delete(&k); err != nil {
+			t.Error(err)
+			return
+		}
+		k.Addr[1] ^= 1
+		if err := walked.Put(&k, &e); err != nil {
+			t.Error(err)
+		}
+		moves++
+	}
+	t.Cleanup(func() { headendVRFScanStep = nil })
+	// within runs f, which must end within 30 s after the churn made one
+	// of its walks give up: more moves than the map holds keys.
+	within := func(what string, f func() error) {
+		t.Helper()
+		before := moves
+		done := make(chan error, 1)
+		go func() { done <- f() }()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s: %v", what, err)
+			}
+		case <-time.After(30 * time.Second):
+			t.Fatalf("%s did not end after %d moves", what, moves)
+		}
+		if moves-before <= int(m.objs.HeadendV4Map.MaxEntries()) {
+			t.Errorf("%s: %d moves; no walk met the churn it is to give up on", what, moves-before)
+		}
+	}
+	var refs HeadendVRFRefs
+	within("HeadendVRFRefs", func() (err error) { refs, err = m.HeadendVRFRefs(6); return err })
+	total := 0
+	for _, c := range refs.Entries {
+		total += c
+	}
+	if total != n {
+		t.Errorf("vrf 6 counted %d entries, want %d", total, n)
+	}
+	within("PurgeHeadendVRFs", func() error {
+		_, err := m.PurgeHeadendVRFs(func(id uint32) bool { return id != 5 })
+		return err
+	})
+	// vrf 5 has no key left: the check walks every key of vrf 6.
+	var used bool
+	within("HeadendVRFInUse", func() (err error) { used, err = m.HeadendVRFInUse(5); return err })
+	if used {
+		t.Error("vrf 5 is in use after the purge")
 	}
 }
