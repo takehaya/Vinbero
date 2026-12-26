@@ -340,10 +340,10 @@ func TestStartWithAgingIntervalStopsCleanly(t *testing.T) {
 }
 
 // DumpBridge propagates a failure to list the bridge's kernel FDB instead of
-// replaying an empty set.
+// replaying an empty set, and does not list fdb_map for nothing.
 func TestDumpBridgeReturnsBridgeListError(t *testing.T) {
 	sink := &fakeMACSink{}
-	w, _ := newSinkTestWatcher(sink)
+	w, ops := newSinkTestWatcher(sink)
 	w.neighList = func(int, int) ([]netlink.Neigh, error) {
 		return nil, errors.New("results may be incomplete or inconsistent")
 	}
@@ -352,6 +352,9 @@ func TestDumpBridgeReturnsBridgeListError(t *testing.T) {
 	}
 	if len(sink.events) != 0 {
 		t.Errorf("a failed listing replayed %+v", sink.events)
+	}
+	if ops.localLists != 0 {
+		t.Errorf("fdb_map was listed %d times for a replay left with no bridge domain", ops.localLists)
 	}
 }
 
