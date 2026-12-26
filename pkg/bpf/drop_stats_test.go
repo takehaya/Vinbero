@@ -325,3 +325,45 @@ func TestDropReasonStats_EncapNoNeigh(t *testing.T) {
 		}
 	})
 }
+
+// L2 and service return tail-call from BPF subprograms. A successful
+// target counts the action, while an empty slot leaves it to vinbero_main.
+func TestCircuitActionCountedOnce(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	src, _ := ParseIPv6("fc00:2::100")
+	segs, n, _ := ParseSegments([]string{"fc00:3::3"})
+	const l2 = uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+	check := func(vlan uint16) {
+		t.Helper()
+		pkt := buildPlainIPv4(t)
+		if vlan != 0 {
+			var err error
+			pkt, err = buildVlanTaggedIPv4Packet(vlan, net.ParseIP("10.0.0.9").To4(), net.ParseIP("172.0.2.1").To4())
+			must(t, "build packet", err)
+		}
+		delta := statDelta(t, h)
+		ret, _ := h.runOnIfindex(pkt, 1)
+		counter := map[uint32]string{XDP_DROP: "DROP", XDP_REDIRECT: "REDIRECT"}[ret]
+		if rx, got := delta("RX_PACKETS"), delta(counter); rx != 1 || got != 1 {
+			t.Errorf("VLAN %d: action %d, RX_PACKETS=%d %s=%d, want 1/1", vlan, ret, rx, counter, got)
+		}
+	}
+	for _, vlan := range []uint16{0, 100} {
+		h.createHeadendL2Entry(1, vlan, src, segs, n, 0)
+		check(vlan)
+	}
+	must(t, "empty L2 slot", h.objs.HeadendL2Progs.Delete(l2))
+	check(0)
+
+	// A service circuit takes precedence over an L2 circuit on the same port.
+	for _, vlan := range []uint16{0, 100} {
+		_, err := h.mapOps.CreateServiceIngress(1, vlan, &ServiceIngressEntry{
+			Behavior: SvcRetAS, InnerTypeMask: SvcInnerIPv4,
+			Encap: HeadendEntry{Mode: modeHEncaps, NumSegments: n, SrcAddr: src, Segments: segs},
+		})
+		must(t, "create service ingress", err)
+		check(vlan)
+	}
+	must(t, "empty service slot", h.objs.ServiceReturnProgs.Delete(uint32(SvcRetAS)))
+	check(100)
+}
