@@ -282,7 +282,7 @@ There is one exception: helpers that declare an argument they write their result
 
 The static check above is what stops this: it rejects a plugin that passes a value of any of the 28 RO maps to these arguments. For maps that are not integrity maps, `ro_enforce=warn` only logs it, as with other writes.
 
-Of the remaining 4 maps, only `fdb_map` and `tailcall_ctx_map` are written by vinbero's own programs. Vinbero only reads `headend_l2_ext_map` and passes its value pointer to the global function `tc_bum_clone_slot`, and no program writes `sr_policy_map`; neither of the two carries the flag. For all 4, only the static check stops plugin writes, and the validator refuses every write it finds to the 3 integrity maps among them, `tailcall_ctx_map`, `fdb_map` and `sr_policy_map`, whatever `ro_enforce` says.
+Of the remaining 4 maps, only `fdb_map` and `tailcall_ctx_map` are written by vinbero's own programs. No BPF program writes `headend_l2_ext_map` (the control plane writes it) or `sr_policy_map`; neither of the two carries the flag. For all 4, only the static check stops plugin writes, and the validator refuses every write it finds to the 3 integrity maps among them, `tailcall_ctx_map`, `fdb_map` and `sr_policy_map`, whatever `ro_enforce` says.
 
 This is a breaking change. Writes to the 24 maps fail registration even with `ro_enforce=warn`, because the kernel verifier rejects them with `write into map forbidden`. All that `warn` still lets through are writes to `headend_l2_ext_map`, the one of the remaining 4 that is not an integrity map, and writes by the helpers in the table above. Fix an out-of-tree plugin as follows.
 
