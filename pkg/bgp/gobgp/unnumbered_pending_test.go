@@ -109,6 +109,30 @@ func TestBootUnnumberedPeerWithTwoLinkLocalNeighborsIsPending(t *testing.T) {
 // after a wait that grows, and shows the reason in its status. A hard reset
 // tries it again at once.
 func TestPendingUnnumberedPeerLogsEachReasonOnceAndBacksOff(t *testing.T) {
+	// The retry worker needs an up interface, and the pending reason
+	// depends on both its addresses and its neighbour table.
+	const child = "VINBERO_PENDING_RETRY_NETNS"
+	if os.Getenv(child) == "" {
+		if os.Geteuid() != 0 {
+			t.Skip("requires root for the network namespace")
+		}
+		ns := fmt.Sprintf("vb-retry-%d", os.Getpid())
+		runIP(t, "netns", "add", ns)
+		t.Cleanup(func() { runIP(t, "netns", "del", ns) })
+		runIP(t, "-n", ns, "link", "set", "lo", "up")
+		runIP(t, "-n", ns, "-6", "addr", "add", "fe80::1/64", "dev", "lo", "nodad")
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("ip", "netns", "exec", ns, exe, "-test.run=^"+t.Name()+"$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("pending peer in %s: %v\n%s", ns, err, out)
+		}
+		return
+	}
+
 	core, logs := observer.New(zapcore.WarnLevel)
 	s := NewSession(zap.New(core))
 	s.unnumberedRetryInterval = 20 * time.Millisecond
