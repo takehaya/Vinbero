@@ -34,7 +34,7 @@ func newSIDDependencyFixture(t *testing.T) *sidDependencyFixture {
 	}
 	f.oldSID = allocated[0].SID
 	f.advertisements = NewAdvertiseSet(f.advertiser, NewLeases())
-	if _, err := f.advertisements.Apply(context.Background(), ownerA, []AdvertisedRoute{
+	if _, err := putRoutes(context.Background(), f.advertisements, ownerA, []AdvertisedRoute{
 		vpnRoute("10.7.0.0/24", f.oldSID.String()),
 	}, unlimited); err != nil {
 		t.Fatal(err)

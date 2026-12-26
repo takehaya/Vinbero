@@ -254,7 +254,7 @@ func TestCompositionAdvertisementChecksTheClaim(t *testing.T) {
 				t.Fatal(err)
 			}
 			adv := &fakeAdvertiser{}
-			p.advertise = NewAdvertiseSet(adv, p.leases)
+			useAdvertiseSet(p, NewAdvertiseSet(adv, p.leases))
 			err = putComposition(p, compositionBehaviorChunk(t, alloc[0].SID, tt.behavior))
 			if tt.ok {
 				if err != nil {

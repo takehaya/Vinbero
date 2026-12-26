@@ -82,7 +82,7 @@ func TestCompositionStatsReportIncompleteInventory(t *testing.T) {
 func TestCompositionSIDPartialWithdrawalReportsFailure(t *testing.T) {
 	f := newSIDDependencyFixture(t)
 	routes := []AdvertisedRoute{vpnRoute("10.7.0.0/24", f.oldSID.String()), vpnRoute("10.8.0.0/24", f.oldSID.String())}
-	if _, err := f.advertisements.Apply(context.Background(), ownerA, routes, unlimited); err != nil {
+	if _, err := putRoutes(context.Background(), f.advertisements, ownerA, routes, unlimited); err != nil {
 		t.Fatal(err)
 	}
 	f.advertiser.failWithdraw = "10.8.0.0/24"
@@ -103,7 +103,7 @@ func TestRetiredBindingCallbackCannotWithdrawReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	// A replacement has the same owner but a different desired advertisement.
-	if _, err := f.advertisements.Apply(context.Background(), ownerA, []AdvertisedRoute{vpnRoute("10.8.0.0/24", "fd00:1::2")}, unlimited); err != nil {
+	if _, err := putRoutes(context.Background(), f.advertisements, ownerA, []AdvertisedRoute{vpnRoute("10.8.0.0/24", "fd00:1::2")}, unlimited); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.ops.ReconcileAdvertised(t.Context()); err != nil {

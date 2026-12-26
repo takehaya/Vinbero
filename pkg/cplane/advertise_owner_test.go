@@ -46,7 +46,7 @@ func TestOwnerClearFencesCapturedRouteWork(t *testing.T) {
 	if err := p.applyTransaction(captured); err != nil {
 		t.Fatal(err)
 	}
-	if p.advertiseDeclHeld || set.LiveCount(ownerA) != 0 {
+	if p.advertiseDeclHeld.Load() || set.LiveCount(ownerA) != 0 {
 		t.Fatal("captured commit revived a cleared declaration")
 	}
 }
@@ -93,21 +93,6 @@ func TestOwnerRefreshLeavesRevisionsWithTheirInstance(t *testing.T) {
 	}
 	if desired, applied, failure := succ.OutputState(); desired != 0 || applied != 0 || failure != "" {
 		t.Fatalf("inherited revision %d/%d, failure %s", applied, desired, failure)
-	}
-}
-
-func TestOwnerDirectApplyAfterClear(t *testing.T) {
-	set := NewAdvertiseSet(&fakeAdvertiser{}, NewLeases())
-	for _, prefix := range []string{"10.7.0.0/24", "10.8.0.0/24"} {
-		if _, err := set.Apply(t.Context(), ownerA, []AdvertisedRoute{vpnRoute(prefix, "fd00:1::1")}, unlimited); err != nil {
-			t.Fatal(err)
-		}
-		if set.WithdrawalOwed(ownerA) {
-			t.Fatal("the new declaration owes a withdrawal")
-		}
-		if err := set.WithdrawOwner(t.Context(), ownerA); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 
@@ -200,4 +185,11 @@ func TestOwnerDrainDropsAnUnboundRouteAfterHandoff(t *testing.T) {
 	if len(w.p.advertiseDecl) != 0 {
 		t.Fatal("hidden route still names a released SID")
 	}
+}
+
+// useAdvertiseSet gives p the advertise set and, as NewPluginOps does, the
+// owner's route intent kept there, which successive registrations share.
+func useAdvertiseSet(p *PluginOps, set *AdvertiseSet) {
+	p.advertise = set
+	p.routeIntent = set.intent(p.owner)
 }

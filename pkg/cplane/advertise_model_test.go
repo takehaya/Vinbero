@@ -663,7 +663,7 @@ func newModelWorld(t testing.TB, strict bool) *modelWorld {
 		w.p.caps[wasm.CapLocalSID] = struct{}{}
 		w.p.policy.contexts[0].families = append(w.p.policy.contexts[0].families, "vpnv4")
 		w.p.localSIDs = w.fix.set
-		w.p.advertise = NewAdvertiseSet(w.wire, w.p.leases)
+		useAdvertiseSet(w.p, NewAdvertiseSet(w.wire, w.p.leases))
 	} else {
 		w.fwd = newFakeHeadendOps()
 		w.p = w.newPlainOps(NewAdvertiseSet(w.wire, NewLeases()), false, nil)
@@ -1001,7 +1001,7 @@ var modelEvents = []modelEvent{
 		model: func(s *modelState, _ modelObs) { s.locators["second"] = true }},
 	{name: "owner B takes a key", id: "lease",
 		real: func(w *modelWorld) {
-			_, _ = w.p.advertise.Apply(context.Background(), ownerB, []AdvertisedRoute{{
+			_, _ = putRoutes(context.Background(), w.p.advertise, ownerB, []AdvertisedRoute{{
 				Family: bgp.FamilyVPNv4, VRF: mVRFA, RD: mRDA, Prefix: mP2, SRv6SID: bSID, NextHop: "2001:db8::2", RouteTargets: []string{mRDA}}}, unlimited)
 		},
 		model: func(s *modelState, o modelObs) { s.bLease[bKey] = o.bLease },
@@ -1015,7 +1015,7 @@ var modelEvents = []modelEvent{
 		}},
 	{name: "owner B lets the key go", id: "lease",
 		real: func(w *modelWorld) {
-			_, _ = w.p.advertise.Apply(context.Background(), ownerB, nil, unlimited)
+			_, _ = putRoutes(context.Background(), w.p.advertise, ownerB, nil, unlimited)
 			w.p.retryOwnerRoutes()
 		},
 		model: func(s *modelState, _ modelObs) {
@@ -1212,6 +1212,11 @@ func traceReal(t *testing.T, strict bool, events []int) modelTrace {
 		prev := w.wireOf()
 		modelEvents[e].real(w)
 		tr.steps = append(tr.steps, snap(prev))
+		// As production wires it: one route intent per owner, kept by
+		// the advertise set and shared by every registration.
+		if w.p.routeIntent != w.p.advertise.intent(w.p.owner) {
+			t.Fatalf("after %s the plugin's route intent is not the owner's", modelEvents[e].name)
+		}
 	}
 	// The failures stop and the retries run out: the worker's, the
 	// sweeper's, and the operator's of an unregistration.
@@ -1424,9 +1429,14 @@ func checkOrder(calls []modelCall, before, s *modelState, prevWire map[string]st
 			add("withdraw before forwarding goes", "%s withdrawn after the forwarding was removed", c.key)
 		}
 	}
-	// A route the step does not change stays on the wire.
+	// A route the step does not change stays on the wire. A composition's
+	// route carries the endpoint behavior of its forwarding and an
+	// ADVERTISE route none, so a route that moves between the two kinds of
+	// declaration changes even at the same key and SID; with the old
+	// forwarding pruned it cannot keep its old value while the new
+	// forwarding is incomplete (behindBarrier).
 	for _, c := range calls {
-		if c.op != "withdraw" || c.fail {
+		if c.op != "withdraw" || c.fail || before.fromComp != s.fromComp {
 			continue
 		}
 		if sid := prevWire[c.key]; sid != "" && before.wire[c.key] == sid && s.wire[c.key] == sid {
@@ -1583,6 +1593,8 @@ var modelSequences = []struct {
 		"replay begins -> compose C1 -> advertise A1 -> publish"},
 	{"the same with the ADVERTISE first", true,
 		"replay begins -> advertise A1 -> compose C1 -> publish"},
+	{"a route that moves from an ADVERTISE to a composition while its forwarding fails changes its behavior", true,
+		"compose C1 -> forwarding fails -> advertise A1 -> compose C1 forwarding only"},
 }
 
 // parseSequence reads event names joined by " -> ".

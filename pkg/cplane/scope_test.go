@@ -372,7 +372,7 @@ func TestChangedBindingRedrivesWhatAPluginAdvertises(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ops: %v", err)
 	}
-	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{{
+	if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{{
 		Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
 		NextHop: "2001:db8::1", RouteTargets: []string{testRD},
 	}}, unlimited); err != nil {
@@ -417,7 +417,7 @@ func TestLoweredCapWithdrawsWhatNoLongerFits(t *testing.T) {
 		{Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24", NextHop: "2001:db8::1"},
 		{Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.1.0/24", NextHop: "2001:db8::1"},
 	}
-	if _, err := set.Apply(context.Background(), ownerA, desired, unlimited); err != nil {
+	if _, err := putRoutes(context.Background(), set, ownerA, desired, unlimited); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
 
@@ -454,7 +454,7 @@ func TestRemovedBindingWithdrawsThePluginsRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ops: %v", err)
 	}
-	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{{
+	if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{{
 		Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
 		NextHop: "2001:db8::1",
 	}}, unlimited); err != nil {
@@ -539,7 +539,7 @@ func TestARDChangeRetiresTheOldKeyEvenWhenTheNewOneIsTaken(t *testing.T) {
 		Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
 		NextHop: "2001:db8::1",
 	}
-	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{route}, unlimited); err != nil {
+	if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{route}, unlimited); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
 
@@ -753,7 +753,7 @@ func TestPruneKeepsSIDUntilItsAdvertisementIsWithdrawn(t *testing.T) {
 				}
 				routes = append(routes, vpnRoute(prefix, sid.SID.String()))
 			}
-			if _, err := advertise.Apply(context.Background(), ownerA, routes, unlimited); err != nil {
+			if _, err := putRoutes(context.Background(), advertise, ownerA, routes, unlimited); err != nil {
 				t.Fatal(err)
 			}
 			caps, wantRemaining := testCaps(), 1
@@ -980,7 +980,7 @@ func TestANonCanonicalBindingRDDoesNotFlapOnReconcile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ops: %v", err)
 	}
-	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{{
+	if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{{
 		Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
 		SRv6SID: "fd00:1::1", NextHop: "2001:db8::1",
 	}}, unlimited); err != nil {
@@ -1059,7 +1059,7 @@ func TestReconcileIsConsistentUnderAConcurrentBindingEdit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ops: %v", err)
 	}
-	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{{
+	if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{{
 		Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
 		SRv6SID: "fd00:1::1", NextHop: "2001:db8::1",
 	}}, unlimited); err != nil {

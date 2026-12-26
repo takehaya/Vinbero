@@ -129,7 +129,7 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	goal.skipWarning = p.forward != nil && p.forward.done && reflect.DeepEqual(p.forward.desired.peers, d.peers)
 	p.forward = goal
 	p.forwardPending.Store(true)
-	if (!p.advertiseDeclHeld || p.advertiseDeclSeq < txn.seq) && !p.newerAdvertisePublishingLocked(txn.seq) {
+	if (!p.advertiseDeclHeld.Load() || p.advertiseDeclSeq < txn.seq) && !p.newerAdvertisePublishingLocked(txn.seq) {
 		p.holdAdvertiseDeclLocked(d.routes, txn.seq)
 		p.routeHoldsForLocked(txn)
 		p.composed = true
@@ -198,7 +198,7 @@ func (p *PluginOps) behindBarrier(r AdvertisedRoute) (AdvertisedRoute, bool) {
 // A new declaration or partial SID withdrawal invalidates the index.
 // Rebuild it once, then retry only keys still holding up the prune.
 func (p *PluginOps) withdrawBeforePruneLocked() error {
-	if p.advertise == nil || !p.advertiseDeclHeld {
+	if p.advertise == nil || !p.advertiseDeclHeld.Load() {
 		return p.payRebuildWithdrawLocked()
 	}
 	var err error

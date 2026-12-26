@@ -122,13 +122,12 @@ func (p *PluginOps) checkAdvertisedRouteLocked(r AdvertisedRoute) error {
 // retry do, so a newer declaration also ends a retry still owed for an older
 // one. Called with applyMu held.
 func (p *PluginOps) holdAdvertiseDeclLocked(routes []AdvertisedRoute, seq uint64) {
-	if seq != p.advertiseDeclSeq || !p.advertiseDeclHeld {
+	if seq != p.advertiseDeclSeq || !p.advertiseDeclHeld.Load() {
 		p.advertiseSIDBound = nil
 	}
 	p.resetIndexLocked()
-	p.cleared.Store(false)
 	p.advertiseDecl = append([]AdvertisedRoute(nil), routes...)
-	p.advertiseDeclHeld = true
+	p.advertiseDeclHeld.Store(true)
 	p.advertiseDeclSeq = seq
 	p.retryRoutes.Store(false)
 }
@@ -139,8 +138,7 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 	p.advertiseSIDBound = nil
 	p.resetIndexLocked()
 	p.advertiseDecl = nil
-	p.advertiseDeclHeld = false
-	p.cleared.Store(true)
+	p.advertiseDeclHeld.Store(false)
 	p.mu.Lock()
 	clearAt := p.order.Add(1)
 	p.clearOrder.Store(clearAt)
@@ -188,7 +186,7 @@ func (p *PluginOps) filterRoutesLocked(keep func(AdvertisedRoute) bool) {
 	if len(p.keptRoutes) > 0 {
 		defer p.trimRouteHoldsLocked()
 	}
-	if !p.advertiseDeclHeld {
+	if !p.advertiseDeclHeld.Load() {
 		return
 	}
 	kept := p.advertiseDecl[:0:0]
@@ -230,17 +228,17 @@ func (p *PluginOps) reconcileBindingAdvertisedLocked(ctx context.Context) (int, 
 	// Routes a rebuild still owes withdrawing are not the plugin's to keep,
 	// nor to take for a declaration: they go first.
 	if err := p.payRebuildWithdrawLocked(); err != nil {
-		p.retryRoutes.Store(p.advertiseDeclHeld)
+		p.retryRoutes.Store(p.advertiseDeclHeld.Load())
 		return 0, err
 	}
-	if !p.advertiseDeclHeld {
+	if !p.advertiseDeclHeld.Load() {
 		if live := p.advertise.LiveRoutes(p.owner); len(live) > 0 {
 			p.holdAdvertiseDeclLocked(live, 0)
 
 		}
 	}
 	n, err := p.reconcileAdvertisedLocked(ctx, standingRoutes)
-	p.retryRoutes.Store(err != nil && p.advertiseDeclHeld)
+	p.retryRoutes.Store(err != nil && p.advertiseDeclHeld.Load())
 	return n, err
 }
 
@@ -304,7 +302,7 @@ func (p *PluginOps) restrictOwnerRoutesLocked() {
 		p.discardForwardingLocked()
 	}
 	bound := p.advertiseSIDBound
-	if !p.advertiseDeclHeld {
+	if !p.advertiseDeclHeld.Load() {
 		return
 	}
 	liveSIDs := p.liveSIDKeys()
@@ -348,7 +346,7 @@ func (p *PluginOps) mayAdvertise(r AdvertisedRoute) bool {
 
 // Recount after pruning, since the new scope may have dropped a waiting route.
 func (p *PluginOps) countOwnerWaitsLocked() {
-	if p.advertiseDeclHeld && p.advertise != nil {
+	if p.advertiseDeclHeld.Load() && p.advertise != nil {
 		live := p.advertise.LiveRoutes(p.owner)
 		keep, capped, _, _ := p.resolveDeclaredLocked(p.advertiseDecl, standingRoutes, live)
 		p.indexRoutesLocked(keep, capped, live)

@@ -55,23 +55,6 @@ func TestHeadendQuotaCountsBothFamilies(t *testing.T) {
 	}
 }
 
-func TestAdvertiseQuota(t *testing.T) {
-	set := NewAdvertiseSet(&fakeAdvertiser{}, NewLeases())
-	routes := []AdvertisedRoute{
-		vpnRoute("10.0.1.0/24", "fd00:2::1"),
-		vpnRoute("10.0.2.0/24", "fd00:2::2"),
-	}
-	if _, err := set.Apply(context.Background(), ownerA, routes, 1); err == nil {
-		t.Fatal("more routes than the quota were accepted")
-	}
-	if set.LiveCount(ownerA) != 0 {
-		t.Fatal("a refused declaration originated something")
-	}
-	if _, err := set.Apply(context.Background(), ownerA, routes, 2); err != nil {
-		t.Fatalf("a declaration within the quota was refused: %v", err)
-	}
-}
-
 func TestLocalSIDQuota(t *testing.T) {
 	set := NewLocalSIDSet(&fakeAllocator{}, newFakeSIDOps(), nil, nil)
 	sids := []LocalSID{

@@ -696,7 +696,7 @@ func TestHandoverDeadlineWithComposition(t *testing.T) {
 	p.caps[wasm.CapLocalSID] = struct{}{}
 	p.policy.contexts[0].families = append(p.policy.contexts[0].families, "vpnv4")
 	p.localSIDs = f.set
-	p.advertise = NewAdvertiseSet(&fakeAdvertiser{}, p.leases)
+	useAdvertiseSet(p, NewAdvertiseSet(&fakeAdvertiser{}, p.leases))
 	alloc, _, err := f.set.Apply(p.owner, []LocalSID{selfDecl("main", 33, 0)}, unlimited)
 	if err != nil {
 		t.Fatal(err)

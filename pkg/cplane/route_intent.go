@@ -16,18 +16,21 @@ import (
 type routeIntent struct {
 	order          atomic.Uint64
 	clearOrder     atomic.Uint64
-	cleared        atomic.Bool
 	edits          routeEdits
 	retryRoutes    atomic.Bool
 	forwardPending atomic.Bool
 	waiting        atomic.Int64
 	suppressed     atomic.Int64
+	// advertiseDeclHeld: a declaration decides the owner's routes. Atomic
+	// so a status read outside applyMu can tell an owner-wide withdrawal
+	// owed (AdvertiseSet.WithdrawalOwed): one is owed once the owner was
+	// cleared (clearOrder) and has not declared since.
+	advertiseDeclHeld atomic.Bool
 
 	forward             *forwardingGoal
 	composed            bool
 	index               *routeIndex
 	advertiseDecl       []AdvertisedRoute
-	advertiseDeclHeld   bool
 	advertiseDeclSeq    uint64
 	advertiseSIDBound   map[string]struct{}
 	advertiseWaitReason error

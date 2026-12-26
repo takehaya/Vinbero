@@ -753,7 +753,7 @@ func TestARecommittedCompositionSupersedesAnOlderAdvertise(t *testing.T) {
 	if len(live) != 1 || live[0].Prefix != "10.7.0.0/24" {
 		t.Fatalf("the plugin originates %+v, want the newer composition's route", live)
 	}
-	if !p.advertiseDeclHeld || !p.composed {
+	if !p.advertiseDeclHeld.Load() || !p.composed {
 		t.Fatal("the older ADVERTISE declaration is still kept")
 	}
 }
@@ -1227,8 +1227,8 @@ func TestAReplayBegunDuringTheWithdrawalKeepsTheDeclaration(t *testing.T) {
 	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	if !p.advertiseDeclHeld || p.edits.pending() {
-		t.Fatalf("declaration kept %v, edit owed %v; want only the declaration", p.advertiseDeclHeld, p.edits.pending())
+	if !p.advertiseDeclHeld.Load() || p.edits.pending() {
+		t.Fatalf("declaration kept %v, edit owed %v; want only the declaration", p.advertiseDeclHeld.Load(), p.edits.pending())
 	}
 	if live := p.advertise.LiveRoutes(p.owner); len(live) != 1 || live[0].Prefix != "10.9.0.0/24" || live[0].RD != "65000:77" {
 		t.Fatalf("the plugin originates %+v, want the declared route under the new RD", live)
@@ -1689,7 +1689,7 @@ func drainOps(t *testing.T, composed map[string]string) (*PluginOps, *handoverFi
 	p.caps[wasm.CapLocalSID] = struct{}{}
 	p.policy.contexts[0].families = append(p.policy.contexts[0].families, "vpnv4")
 	p.localSIDs = f.set
-	p.advertise = NewAdvertiseSet(&fakeAdvertiser{}, p.leases)
+	useAdvertiseSet(p, NewAdvertiseSet(&fakeAdvertiser{}, p.leases))
 	alloc, _, err := f.set.Apply(p.owner, []LocalSID{selfDecl("main", 33, 0), drainKept}, unlimited)
 	if err != nil {
 		t.Fatal(err)
@@ -2514,7 +2514,7 @@ func TestAReDerivationStaysOwedUntilTheCompositionApplies(t *testing.T) {
 func TestADrainKeepsTheRemainingDeclaration(t *testing.T) {
 	p, f, _ := drainOps(t, map[string]string{"10.7.0.0/24": "self", "10.9.0.0/24": "kept"})
 	drainDuringAnEdit(t, p, f)
-	if !p.advertiseDeclHeld {
+	if !p.advertiseDeclHeld.Load() {
 		t.Fatal("a drain discarded the declaration")
 	}
 }
@@ -2530,8 +2530,8 @@ func TestAPartlyWithdrawingDeclarationAdvertisesIndependently(t *testing.T) {
 	if err := declareAdvertise(t, p, strictRoute("10.9.0.0/24")); err == nil {
 		t.Fatal("a declaration whose withdrawal failed reported success")
 	}
-	if !p.advertiseDeclHeld || p.composed {
-		t.Fatalf("declaration kept %v, advertised independently %v; want both", p.advertiseDeclHeld, !p.composed)
+	if !p.advertiseDeclHeld.Load() || p.composed {
+		t.Fatalf("declaration kept %v, advertised independently %v; want both", p.advertiseDeclHeld.Load(), !p.composed)
 	}
 }
 
@@ -2582,7 +2582,7 @@ func TestADrainCountsWhatItWithdrawsByKey(t *testing.T) {
 	live := p.advertise.LiveRoutes(p.owner)
 	other := live[0]
 	other.VRF, other.RD, other.SRv6SID = "vpn-b", "65000:2", sids["kept"].String()
-	if _, err := p.advertise.Apply(t.Context(), p.owner, append(live, other), unlimited); err != nil {
+	if _, err := putRoutes(t.Context(), p.advertise, p.owner, append(live, other), unlimited); err != nil {
 		t.Fatalf("adding vpn-b's route: %v", err)
 	}
 	p.guard.bindings.(*fakeBindingSource).set("vpn-b", vrfbgp.Binding{VRFName: "vpn-b", RD: "65000:2", ExportRTs: []string{"65000:2"}}.Normalize())
@@ -2593,7 +2593,7 @@ func TestADrainCountsWhatItWithdrawsByKey(t *testing.T) {
 	if live := p.advertise.LiveRoutes(p.owner); len(live) != 1 || live[0].VRF != "vpn-b" {
 		t.Fatalf("after the drain the plugin originates %+v, want vpn-b's route alone", live)
 	}
-	if !p.advertiseDeclHeld {
+	if !p.advertiseDeclHeld.Load() {
 		t.Fatal("a drain discarded the declaration")
 	}
 }

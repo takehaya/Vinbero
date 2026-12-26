@@ -1297,7 +1297,7 @@ func (p *PluginOps) reconcileAfterLocalSIDsLocked(allocated []AllocatedSID) {
 	}
 	before := p.appliedSIDs
 	p.appliedSIDs = sids
-	if p.advertise == nil || !p.advertiseDeclHeld || p.newerAdvertiseCommittedLocked() {
+	if p.advertise == nil || !p.advertiseDeclHeld.Load() || p.newerAdvertiseCommittedLocked() {
 		return
 	}
 	if p.index != nil {
@@ -2498,7 +2498,7 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeChe
 	}
 	held := p.advertise.LiveRoutes(p.owner)
 	declared := held
-	if mode == standingRoutes && p.advertiseDeclHeld {
+	if mode == standingRoutes && p.advertiseDeclHeld.Load() {
 		declared = p.advertiseDecl
 	}
 	if len(held) == 0 && len(declared) == 0 {
@@ -2509,7 +2509,7 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeChe
 		return 0, nil
 	}
 	keep, capped, waits, errs := p.resolveDeclaredLocked(declared, mode, held)
-	if mode == standingRoutes && p.advertiseDeclHeld {
+	if mode == standingRoutes && p.advertiseDeclHeld.Load() {
 		p.indexRoutesLocked(keep, capped, held)
 	}
 	keep = onePerKey(keep, held)
@@ -2517,7 +2517,7 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeChe
 	if err != nil {
 		errs = append(errs, err)
 	}
-	if mode == standingRoutes && p.advertiseDeclHeld {
+	if mode == standingRoutes && p.advertiseDeclHeld.Load() {
 		p.recordProgressLocked(keep, held, now)
 		p.advertiseWaitReason = errors.Join(waits...)
 	}

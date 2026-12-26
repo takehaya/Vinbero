@@ -172,155 +172,6 @@ func NewAdvertiseSet(adv Advertiser, leases *Leases) *AdvertiseSet {
 	}
 }
 
-// partlyAdvertisedError is the failure of an Apply that had accepted the set:
-// a route could not be withdrawn or advertised, and the ones after it in the
-// stable order were not tried.
-type partlyAdvertisedError struct {
-	error
-	desired map[string]AdvertisedRoute // normalized, as in the live set
-}
-
-func (e *partlyAdvertisedError) Unwrap() error { return e.error }
-
-// Apply makes owner's advertised routes match desired exactly.
-//
-// Withdrawals run before advertisements, so a route moving between RDs is
-// never briefly present twice, and both phases run in a stable order so a
-// retry repeats the same sequence. Once both phases can begin, a failure is a
-// partlyAdvertisedError.
-func (a *AdvertiseSet) Apply(ctx context.Context, owner bpf.OwnerTag, desired []AdvertisedRoute, quota int) (ApplyResult, error) {
-	var res ApplyResult
-	if owner == "" {
-		return res, bpf.ErrEmptyOwner
-	}
-	if len(desired) > 0 && a.adv == nil {
-		return res, errors.New("advertise: this daemon has no BGP session to originate through")
-	}
-
-	adv := a.advertiserFor(owner)
-	byKey, keys, err := a.prepareDesired(desired)
-	if err != nil {
-		return res, err
-	}
-
-	if cap, bounded := limitOf(quota); bounded && len(keys) > cap {
-		return res, &QuotaError{What: "advertised routes", Declared: len(keys), Quota: cap}
-	}
-
-	// The lease is the only thing standing between two owners originating
-	// the same NLRI: gobgp's AddPath silently supersedes, so the second
-	// advertisement would replace the first with no error anywhere.
-	if a.leases != nil {
-		if _, err := a.leases.AcquireAll(LeaseAdvertise, keys, owner); err != nil {
-			return res, err
-		}
-	}
-
-	current, stale := a.liveSnapshot(owner, byKey)
-	res.Pruned, err = a.withdrawStale(ctx, adv, owner, stale, current, keys)
-	if err != nil {
-		return res, &partlyAdvertisedError{err, byKey}
-	}
-
-	a.intent(owner).cleared.Store(false)
-	sort.Strings(keys)
-	res.Created, res.Updated, err = a.originateDesired(ctx, adv, owner, keys, byKey, current)
-	if err != nil {
-		return res, &partlyAdvertisedError{err, byKey}
-	}
-	return res, nil
-}
-
-// prepareDesired validates and normalizes every declared route, returning
-// the routes keyed by NLRI and the keys in declaration order.
-//
-// Every route is validated and normalized before anything is withdrawn.
-// The withdraw phase runs first, so a single malformed route found later
-// would take the live routes with it and leave the plugin advertising
-// nothing -- a typo in one declaration is not a reason to retract the rest.
-func (a *AdvertiseSet) prepareDesired(desired []AdvertisedRoute) (map[string]AdvertisedRoute, []string, error) {
-	byKey := make(map[string]AdvertisedRoute, len(desired))
-	keys := make([]string, 0, len(desired))
-	for _, r := range desired {
-		r, err := a.prepareOne(r, byKey)
-		if err != nil {
-			return nil, nil, err
-		}
-		byKey[r.key()] = r
-		keys = append(keys, r.key())
-	}
-	return byKey, keys, nil
-}
-
-// prepareOne validates and normalizes one declared route, which must not
-// share its key with one in byKey.
-func (a *AdvertiseSet) prepareOne(r AdvertisedRoute, byKey map[string]AdvertisedRoute) (AdvertisedRoute, error) {
-	r, err := normalizeAdvertised(r)
-	if err != nil {
-		return r, err
-	}
-	// Canonicalized and checked by the encoder before the key is built,
-	// so the key is the NLRI as it goes on the wire and a route the
-	// encoder would refuse is refused here, before the withdraw phase has
-	// touched anything.
-	if r, err = a.canonicalize(r); err != nil {
-		return r, err
-	}
-	if _, dup := byKey[r.key()]; dup {
-		return r, fmt.Errorf("advertise: %s %s declared twice", r.Family, r.Prefix)
-	}
-	return r, nil
-}
-
-// liveSnapshot returns the routes the owner currently originates and the
-// keys among them it no longer declares, sorted so the withdraw phase runs
-// in a stable order. It records an empty set for an owner that has none.
-func (a *AdvertiseSet) liveSnapshot(owner bpf.OwnerTag, byKey map[string]AdvertisedRoute) (map[string]AdvertisedRoute, []string) {
-	a.mu.Lock()
-	current := a.live[owner]
-	if current == nil {
-		current = make(map[string]AdvertisedRoute)
-		a.live[owner] = current
-	}
-	stale := make([]string, 0, len(current))
-	for k := range current {
-		if _, keep := byKey[k]; !keep {
-			stale = append(stale, k)
-		}
-	}
-	a.mu.Unlock()
-	sort.Strings(stale)
-	return current, stale
-}
-
-// withdrawStale retracts the routes the owner no longer declares and
-// returns how many it retracted.
-//
-// A failed withdrawal stops the phase. Nothing declared was originated
-// yet, so the leases on those keys describe NLRIs this owner does not
-// advertise; holding them would deny another plugin a route this one never
-// took, so they are released before the error goes out.
-func (a *AdvertiseSet) withdrawStale(ctx context.Context, adv Advertiser, owner bpf.OwnerTag, stale []string, current map[string]AdvertisedRoute, keys []string) (int, error) {
-	pruned := 0
-	for _, k := range stale {
-		a.mu.Lock()
-		route := current[k]
-		a.mu.Unlock()
-		if err := adv.Withdraw(ctx, route.routeKey()); err != nil {
-			a.releaseUnoriginated(keys, current, owner)
-			return pruned, fmt.Errorf("advertise: withdraw %s %s: %w", route.Family, route.Prefix, err)
-		}
-		a.mu.Lock()
-		delete(current, k)
-		a.mu.Unlock()
-		if a.leases != nil {
-			a.leases.Release(LeaseAdvertise, k, owner)
-		}
-		pruned++
-	}
-	return pruned, nil
-}
-
 // WithdrawExcept withdraws every route owner originates whose key is not in
 // keep, each on its own in a stable order, and originates nothing: a failed
 // withdrawal does not stop the rest. It returns how many it withdrew, the
@@ -426,8 +277,8 @@ func (a *AdvertiseSet) originateOne(ctx context.Context, adv Advertiser, owner b
 	return nil
 }
 
-// releaseOneUnoriginated is releaseUnoriginated for one key, without a copy
-// of the owner's live routes.
+// releaseOneUnoriginated frees the lease on key k unless owner originates
+// it already (current).
 func (a *AdvertiseSet) releaseOneUnoriginated(k string, current map[string]AdvertisedRoute, owner bpf.OwnerTag) {
 	if a.leases == nil {
 		return
@@ -440,56 +291,9 @@ func (a *AdvertiseSet) releaseOneUnoriginated(k string, current map[string]Adver
 	}
 }
 
-// originateDesired advertises the declared routes in sorted-key order and
-// records each one that succeeded.
-//
-// A failed advertisement releases the leases of the routes from that key
-// onward that were not advertised, so a key this owner does not hold
-// cannot deny another one, then returns the wrapped error.
-func (a *AdvertiseSet) originateDesired(ctx context.Context, adv Advertiser, owner bpf.OwnerTag, keys []string, byKey map[string]AdvertisedRoute, current map[string]AdvertisedRoute) (created, updated int, err error) {
-	for _, k := range keys {
-		route := byKey[k]
-		if err := a.originate(ctx, adv, route); err != nil {
-			a.releaseUnoriginated(keys[indexOf(keys, k):], current, owner)
-			return created, updated, fmt.Errorf("advertise: %s %s: %w", route.Family, route.Prefix, err)
-		}
-		a.mu.Lock()
-		_, existed := current[k]
-		current[k] = route
-		a.mu.Unlock()
-		if existed {
-			updated++
-		} else {
-			created++
-		}
-	}
-	return created, updated, nil
-}
-
-// releaseUnoriginated frees the leases on declared keys this owner does
-// not actually advertise, leaving alone the ones it already originates.
-func (a *AdvertiseSet) releaseUnoriginated(keys []string, current map[string]AdvertisedRoute, owner bpf.OwnerTag) {
-	if a.leases == nil {
-		return
-	}
-	a.mu.Lock()
-	live := make(map[string]struct{}, len(current))
-	for k := range current {
-		live[k] = struct{}{}
-	}
-	a.mu.Unlock()
-	for _, k := range keys {
-		if _, ok := live[k]; ok {
-			continue
-		}
-		a.leases.Release(LeaseAdvertise, k, owner)
-	}
-}
-
 // WithdrawOwner retracts everything an owner has originated. It is what
 // unregistering runs.
 func (a *AdvertiseSet) WithdrawOwner(ctx context.Context, owner bpf.OwnerTag) error {
-	a.intent(owner).cleared.Store(true)
 	return a.withdrawMatching(ctx, owner, nil)
 }
 
@@ -548,7 +352,7 @@ func (a *AdvertiseSet) WithdrawalOwed(owner bpf.OwnerTag) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	intent := a.intents[owner]
-	return intent != nil && intent.cleared.Load() && len(a.live[owner]) > 0
+	return intent != nil && !intent.advertiseDeclHeld.Load() && intent.clearOrder.Load() > 0 && len(a.live[owner]) > 0
 }
 
 // LiveRoutes is what an owner currently originates, in the form a
@@ -950,16 +754,6 @@ func CheckAdvertisedBehavior(r AdvertisedRoute, claimed []uint16) error {
 	return fmt.Errorf("advertise: %s %s carries endpoint behavior 0x%04X, which this plugin's registration does not claim (%s); "+
 		"a plugin may advertise only a behavior it claimed, or 0 for the family default",
 		r.Family, r.Prefix, b, claims)
-}
-
-// indexOf finds a key's position in a sorted slice.
-func indexOf(keys []string, want string) int {
-	for i, k := range keys {
-		if k == want {
-			return i
-		}
-	}
-	return len(keys)
 }
 
 // DecodeAdvertisedRoute converts a plugin's declaration into the internal

@@ -320,7 +320,7 @@ func TestDiedTakingOverKeepsWhatThePredecessorHeld(t *testing.T) {
 		t.Fatalf("claims %v: the behavior the predecessor claimed went with its outputs still installed", got)
 	}
 	succ.ops.applyMu.Lock()
-	held := succ.ops.advertiseDeclHeld
+	held := succ.ops.advertiseDeclHeld.Load()
 	succ.ops.applyMu.Unlock()
 	if !held {
 		t.Fatal("the stopped plugin does not hold its predecessor's ADVERTISE declaration")
@@ -1021,7 +1021,7 @@ func TestBindingEditWithoutAnInputPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{{
+			if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{{
 				Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
 				NextHop: "2001:db8::1", RouteTargets: []string{testRD},
 			}}, unlimited); err != nil {
