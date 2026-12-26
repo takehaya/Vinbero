@@ -1637,7 +1637,7 @@ func TestVPNGroup_RefusedPrefixesReplayedInBatches(t *testing.T) {
 // retirement nothing is armed, so a replay that refuses again does not repeat.
 func TestVPNGroup_RefusedPrefixesReplayedAfterADelay(t *testing.T) {
 	old := refusedReplayDelay
-	refusedReplayDelay = 20 * time.Millisecond
+	refusedReplayDelay = 300 * time.Millisecond
 	t.Cleanup(func() { refusedReplayDelay = old })
 	fh := newFakeHeadend()
 	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
@@ -1670,7 +1670,7 @@ func TestVPNGroup_RefusedPrefixesReplayedAfterADelay(t *testing.T) {
 		t.Fatal("refused prefixes still wait with free slots after the delay")
 	}
 	refuse() // what the replay delivers again: 3 fit, the rest is refused
-	time.Sleep(5 * refusedReplayDelay)
+	time.Sleep(3 * refusedReplayDelay)
 	select {
 	case f := <-asked:
 		t.Fatalf("asked for %v again without a retirement, want nothing", f)

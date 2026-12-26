@@ -241,8 +241,9 @@ type vpnGroupTable struct {
 	tracking bool
 	// refused are the families of the routes a new destination was refused
 	// for (maxTrackedVPNDests, or no group id left) since their families
-	// were last asked to be replayed. replay are the families whose refused routes have room
-	// now: a replay of their loc-rib delivers those routes again.
+	// were last asked to be replayed. replay are the families whose
+	// refused routes have room now: a replay of their loc-rib delivers
+	// those routes again.
 	refused map[bgp.Family]struct{}
 	replay  map[bgp.Family]struct{}
 	// dropped counts the refusals of a new destination at
