@@ -3,7 +3,6 @@ package bpf
 import (
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/cilium/ebpf"
 )
@@ -144,12 +143,23 @@ func TestHeadendVRFWalksEndUnderChurn(t *testing.T) {
 	}
 	// The writer moves the entry the walk stands on to the other half of
 	// 10.0.0.0/15, whenever it can take the lock as the writers do.
-	moves := 0
+	limit := int(m.objs.HeadendV4Map.MaxEntries()) + 1
+	var moves int
+	var locked bool
 	headendVRFScanStep = func(walked *ebpf.Map, key any) {
-		if walked != m.objs.HeadendV4Map || !m.headendLifecycle.TryLock() {
+		if walked != m.objs.HeadendV4Map {
+			return
+		}
+		if !m.headendLifecycle.TryLock() {
+			locked = true
 			return
 		}
 		defer m.headendLifecycle.Unlock()
+		// Stop the writer even if the walk has no bound, so a regression
+		// fails the assertion below without leaving a goroutine behind.
+		if moves == limit {
+			return
+		}
 		k := *key.(*HeadendV4Key)
 		var e HeadendEntry
 		if err := walked.Lookup(&k, &e); err != nil {
@@ -166,27 +176,18 @@ func TestHeadendVRFWalksEndUnderChurn(t *testing.T) {
 		moves++
 	}
 	t.Cleanup(func() { headendVRFScanStep = nil })
-	// within runs f, which must end within 30 s after the churn made one
-	// of its walks give up: more moves than the map holds keys.
-	within := func(what string, f func() error) {
+	checkRetry := func(what string, f func() error) {
 		t.Helper()
-		before := moves
-		done := make(chan error, 1)
-		go func() { done <- f() }()
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("%s: %v", what, err)
-			}
-		case <-time.After(30 * time.Second):
-			t.Fatalf("%s did not end after %d moves", what, moves)
+		moves, locked = 0, false
+		if err := f(); err != nil {
+			t.Fatalf("%s: %v", what, err)
 		}
-		if moves-before <= int(m.objs.HeadendV4Map.MaxEntries()) {
-			t.Errorf("%s: %d moves; no walk met the churn it is to give up on", what, moves-before)
+		if moves != limit || !locked {
+			t.Errorf("%s: %d moves, locked walk %v; want %d moves and a locked retry", what, moves, locked, limit)
 		}
 	}
 	var refs HeadendVRFRefs
-	within("HeadendVRFRefs", func() (err error) { refs, err = m.HeadendVRFRefs(6); return err })
+	checkRetry("HeadendVRFRefs", func() (err error) { refs, err = m.HeadendVRFRefs(6); return err })
 	total := 0
 	for _, c := range refs.Entries {
 		total += c
@@ -194,13 +195,13 @@ func TestHeadendVRFWalksEndUnderChurn(t *testing.T) {
 	if total != n {
 		t.Errorf("vrf 6 counted %d entries, want %d", total, n)
 	}
-	within("PurgeHeadendVRFs", func() error {
+	checkRetry("PurgeHeadendVRFs", func() error {
 		_, err := m.PurgeHeadendVRFs(func(id uint32) bool { return id != 5 })
 		return err
 	})
 	// vrf 5 has no key left: the check walks every key of vrf 6.
 	var used bool
-	within("HeadendVRFInUse", func() (err error) { used, err = m.HeadendVRFInUse(5); return err })
+	checkRetry("HeadendVRFInUse", func() (err error) { used, err = m.HeadendVRFInUse(5); return err })
 	if used {
 		t.Error("vrf 5 is in use after the purge")
 	}
