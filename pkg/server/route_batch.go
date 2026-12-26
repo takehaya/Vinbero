@@ -37,6 +37,8 @@ type routeBatch struct {
 	// owned holds the unrestored lists (dropUnrestored) the request has a
 	// copy of its own of.
 	owned map[any]struct{}
+	// T2ST deletes look up unrestored keys of both services under opMu.
+	localT2ST, otherT2ST unrestoredT2ST
 }
 
 // routeAlias is an entry that names the key of an earlier entry of a
@@ -99,7 +101,7 @@ func (b *routeBatch) reinserted() { b.resave = append(b.resave, b.cur) }
 
 // dropUnrestored removes the records match selects from *list, a table's
 // unrestored records, for the batch b and returns them. The caller holds mu,
-// which guards *list.
+// which guards *list. A nil match means the key is known to be absent.
 //
 // The first entry of the request that removes a record keeps *list as it
 // was and gives the request a copy of its own, which this entry and the
@@ -110,6 +112,9 @@ func (b *routeBatch) reinserted() { b.resave = append(b.resave, b.cur) }
 // order is the saved file's, and among the records of one MUP route key a
 // restart keeps the last one that restores (restoreLastOf).
 func dropUnrestored[V any](b *routeBatch, mu sync.Locker, list *[]V, match func(V) bool) []V {
+	if match == nil {
+		return nil
+	}
 	first := slices.IndexFunc(*list, match)
 	if first < 0 {
 		return nil

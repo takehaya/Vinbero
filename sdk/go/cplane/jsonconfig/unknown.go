@@ -13,7 +13,8 @@ import (
 // level and inside arrays. A key inside an array element is named with its
 // index, as in "sessions[1].prefx", and a key inside a map value with the
 // map key, as in `peers["a"].addr`. The list is sorted. A value of a type
-// with its own UnmarshalJSON method is not looked into. Field names follow
+// with its own UnmarshalJSON method or a cycle of pointer types is not
+// looked into. Field names follow
 // encoding/json's matching, a direct field before an embedded one, but not
 // its rule for a name two embedded fields claim at the same depth, which
 // encoding/json drops: such a key counts as known.
@@ -30,11 +31,8 @@ func UnknownKeys(data []byte, v any) []string {
 }
 
 func unknownIn(data []byte, t reflect.Type, path string, keys *[]string) {
-	for t != nil && t.Kind() == reflect.Pointer {
-		t = t.Elem()
-	}
-	// A type with its own UnmarshalJSON decides which keys it reads.
-	if t == nil || reflect.PointerTo(t).Implements(unmarshalerType) {
+	t, err := deref(t)
+	if err != nil || t == nil {
 		return
 	}
 	switch t.Kind() {
