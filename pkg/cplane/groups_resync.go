@@ -139,6 +139,23 @@ func (p *PluginOps) endGroupStateLocked() {
 // host did not take, or one the plugin has not stated complete. The caller
 // holds p.mu.
 func (p *PluginOps) groupStateLocked() string {
+	state := p.groupReplayStateLocked()
+	if p.groupCleanupFailure != "" {
+		if state != "" {
+			state += "\n"
+		}
+		state += p.groupCleanupFailure
+	}
+	if len(p.oversized) == 0 {
+		return state
+	}
+	if state == "" {
+		return p.oversizedFailuresLocked()
+	}
+	return state + "\n" + p.oversizedFailuresLocked()
+}
+
+func (p *PluginOps) groupReplayStateLocked() string {
 	reason, stopped := p.refusal.state()
 	switch {
 	case reason == "" && p.groupUnstated:
