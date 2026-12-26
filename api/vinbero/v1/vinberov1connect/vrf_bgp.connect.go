@@ -85,11 +85,12 @@ type VrfBgpServiceClient interface {
 	VrfBgpBind(context.Context, *connect.Request[v1.VrfBgpBindRequest]) (*connect.Response[v1.VrfBgpBindResponse], error)
 	VrfBgpUnbind(context.Context, *connect.Request[v1.VrfBgpUnbindRequest]) (*connect.Response[v1.VrfBgpUnbindResponse], error)
 	VrfBgpList(context.Context, *connect.Request[v1.VrfBgpListRequest]) (*connect.Response[v1.VrfBgpListResponse], error)
-	// Full-replace and atomic batch mutation on a single binding.
-	// UpdateBinding overwrites the binding's families and other fields
-	// entirely (client is responsible for read-modify-write); the
-	// expected_version field is reserved for future optimistic
-	// concurrency control (P2) and is ignored when empty in P0.
+	// Full-replace and atomic batch mutation on an existing binding (returns
+	// NOT_FOUND if unbound; use VrfBgpBind to create). UpdateBinding
+	// overwrites the binding's families and other fields entirely (client is
+	// responsible for read-modify-write). expected_version must be empty: a
+	// non-empty value is refused with UNIMPLEMENTED until optimistic
+	// concurrency control exists.
 	UpdateBinding(context.Context, *connect.Request[v1.UpdateBindingRequest]) (*connect.Response[v1.UpdateBindingResponse], error)
 	// BatchModifyRouteTargets applies a list of route-target add/remove
 	// operations on a single binding atomically: any op failing rolls
@@ -256,11 +257,12 @@ type VrfBgpServiceHandler interface {
 	VrfBgpBind(context.Context, *connect.Request[v1.VrfBgpBindRequest]) (*connect.Response[v1.VrfBgpBindResponse], error)
 	VrfBgpUnbind(context.Context, *connect.Request[v1.VrfBgpUnbindRequest]) (*connect.Response[v1.VrfBgpUnbindResponse], error)
 	VrfBgpList(context.Context, *connect.Request[v1.VrfBgpListRequest]) (*connect.Response[v1.VrfBgpListResponse], error)
-	// Full-replace and atomic batch mutation on a single binding.
-	// UpdateBinding overwrites the binding's families and other fields
-	// entirely (client is responsible for read-modify-write); the
-	// expected_version field is reserved for future optimistic
-	// concurrency control (P2) and is ignored when empty in P0.
+	// Full-replace and atomic batch mutation on an existing binding (returns
+	// NOT_FOUND if unbound; use VrfBgpBind to create). UpdateBinding
+	// overwrites the binding's families and other fields entirely (client is
+	// responsible for read-modify-write). expected_version must be empty: a
+	// non-empty value is refused with UNIMPLEMENTED until optimistic
+	// concurrency control exists.
 	UpdateBinding(context.Context, *connect.Request[v1.UpdateBindingRequest]) (*connect.Response[v1.UpdateBindingResponse], error)
 	// BatchModifyRouteTargets applies a list of route-target add/remove
 	// operations on a single binding atomically: any op failing rolls

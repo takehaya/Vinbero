@@ -55,7 +55,10 @@ View は path を、peer と ADD-PATH ID を含む、host が渡す識別子で 
 不正な形式の属性を持つ path は隔離されます。
 識別子が欠けているか budget を超えると、次に完全な replay が来るまで入力全体が無効になります。この replay は host が待ちを置いて自分で始めます。
 host が decode できても encode し直せない path は、decode した値から host が識別子を求められればその識別子を保ちます。この path はどの context にも入らないので、plugin に渡していた path には後述の key だけの withdraw が届きます。識別子も求められない path は渡されず、入力を無効にもしません。host はその path を log に出し、数を数えます (`Manager.StatsFor` が返す plugin の stats の `UnnamedRoutes`。API では返しません)。
-path が最後の許可された context を失うと、host は key だけの withdraw を送り、新しい属性は明かしません。
+更新で path が最後の許可された context を失うと、host は key だけの withdraw を送り、新しい属性も NLRI も明かしません。
+この withdraw に入るのは family、peer、path ID、`BGPPath.RouteKey` と、opaque family では `OpaqueRouteKey` です。
+plugin がまだ保持している path の BGP の withdraw にも同じものが入り、opaque family では withdraw の `OpaqueNLRI` も入ります。peer が withdraw に入れたもの (GoBGP が withdraw として扱う update では、その update のもの) か、session が終わったときなど GoBGP が自分で path を取り下げるときは、GoBGP が保持していたものです。
+input policy を持つ plugin が受け取る withdraw には、どれも `BGPPath.NLRI` がありません。NLRI の無い path を拒否する `gobgppath.Decode` ではなく、`Route.BGPKey()` で識別してください。
 `Range` は、その callback の間だけ読み取り専用で借りた packet model を渡します。
 `gobgppath.Encode` は、serialize の前にそれをコピーします。
 byte の budget が測るのは、保持している encode 済みのデータと管理の overhead で、Go runtime の正確な heap の使用量ではありません。
@@ -136,6 +139,7 @@ context guest の local SID の宣言は、replay の barrier の後に行って
 | BGP の広告 | `advertise`、context の family、VRF と locator の scope、確保した SID の所有権 |
 
 これらの検査に通らない entry が 1 つあると、host は composition 全体を拒否するので、controller はそうした entry を送らずに除いてください。
+context の family を検査するのは、context を名指す composition の広告だけです。`Client.ApplyAdvertise` で送る集合は context を名指さないので、host はほかの広告と同じく登録で検査し (`advertise` capability、host が広告できる family か、scope の opaque family と VRF と locator、SID の所有、claim した behavior、許可された metadata)、input context の family では検査しません。plugin は受け取らない family の経路も広告できます。
 capability、headend の prefix、VRF は grants (`guest.Grants()`) にあります。
 MUP の uplink の scope の残りは envelope にあります。`InputContext.MUPOutput` は context が委譲する MUP の route type、`endpoint_prefixes`、`teid_prefixes` を持ち、`MUPOutputScope.Uplink` は host が uplink を拒否する理由を返します。
 host がそれを送らないとき `MUPOutput` は nil です。この field より古い host のときと、それを入れると envelope が `max_buffer_bytes` を超えるときで、後者では host は call timeout より先にこの field を外します。

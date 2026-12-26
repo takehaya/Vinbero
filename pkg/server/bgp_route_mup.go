@@ -116,6 +116,33 @@ func parseMUPRoute(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
 	return canonicalizeMUPRoute(mr), nil
 }
 
+// parseMUPRouteKey is parseMUPRoute for a delete or a withdraw, which read
+// only the route type and the fields of its key (mup.proto): it fills in and
+// checks those alone. A route sent back with a QFI, RQI or segment id out of
+// range is still removed. A T2ST's teid_len is part of its key, and is
+// checked as on create.
+func parseMUPRouteKey(r *v1.BgpMupRoute) (bgp.MUPRoute, error) {
+	typ, err := mupRouteType(r.GetRouteType())
+	if err != nil {
+		return bgp.MUPRoute{}, err
+	}
+	mr := bgp.MUPRoute{Type: typ, RD: vpnid.Canonical(r.GetRd())}
+	switch typ {
+	case bgp.MUPRouteTypeISD, bgp.MUPRouteTypeT1ST:
+		mr.Prefix = r.GetPrefix()
+	case bgp.MUPRouteTypeDSD:
+		mr.Address = r.GetAddress()
+	case bgp.MUPRouteTypeT2ST:
+		if err := validateMUPRange(r.GetTeidLen(), 0, 0, 0); err != nil {
+			return bgp.MUPRoute{}, err
+		}
+		mr.Endpoint = r.GetEndpoint()
+		mr.TEID = r.GetTeid()
+		mr.TEIDLen = uint8(r.GetTeidLen())
+	}
+	return canonicalizeMUPRoute(mr), nil
+}
+
 // canonicalizeMUPRoute writes the key fields of mr in one form, so two
 // spellings of one NLRI are one route: the prefix with its host bits clear,
 // the address in its short form, and a T2ST's TEID with the bits past its
@@ -191,7 +218,7 @@ func (s *BgpRouteServer) advertiseOneMupLocked(ctx context.Context, b *routeBatc
 	}
 	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	key := mupKeyFor(mr)
-	if s.mupConflictCheck != nil && s.mupConflictCheck(key) {
+	if s.mupConflictCheck != nil && s.mupConflictCheck(key, nil) {
 		return fmt.Errorf("MUP route %s is already managed by MupService", mupRouteID(r))
 	}
 	mr = resolveMUPRouteTargets(mr, s.vrfBindings)
@@ -200,7 +227,7 @@ func (s *BgpRouteServer) advertiseOneMupLocked(ctx context.Context, b *routeBatc
 		return err
 	}
 	rec := managedMupFromRoute(mr)
-	matchMup := matchMupKey(s.mup, key)
+	matchMup := matchMupKey(s.mup, key, nil)
 	persistBgpUpsert(b, s.persist, s.persist.mup, key, rec, &s.persist.unrestored.Mup, matchMup,
 		func(ctx context.Context, key mupLocalKey, prev netresource.ManagedMupRoute, hadPrev bool) error {
 			if !hadPrev {
@@ -228,17 +255,26 @@ func (s *BgpRouteServer) BgpWithdrawMup(
 }
 
 func (s *BgpRouteServer) withdrawOneMupLocked(ctx context.Context, b *routeBatch, r *v1.BgpMupRoute) error {
-	mr, err := parseMUPRoute(r)
+	mr, err := parseMUPRouteKey(r)
 	if err != nil {
 		return err
 	}
 	mr.RD = canonicalizeRD(s.mup, mr.RD)
 	key := mupKeyFor(mr)
-	if s.mupConflictCheck != nil && s.mupConflictCheck(key) {
+	lengths := otherT2STLengths(key, r)
+	if s.mupConflictCheck != nil && s.mupConflictCheck(key, lengths) {
 		return fmt.Errorf("MUP route %s is managed by MupService; use MupDelete", mupRouteID(r))
 	}
-	matchMup := matchMupKey(s.mup, key)
+	matchMup := matchMupKey(s.mup, key, lengths)
 	d := persistBgpDelete(b, s.persist, s.persist.mup, key, &s.persist.unrestored.Mup, matchMup)
+	if !d.repeat && !d.changed() && lengths != nil {
+		s.persist.mu.RLock()
+		collectT2STLengths(s.persist.mup, key, lengths)
+		s.persist.mu.RUnlock()
+		if proceed, err := claimMissingT2ST(b, key, r, lengths); !proceed {
+			return err
+		}
+	}
 	withdrawAfterSave(b, d, func(ctx context.Context) error {
 		if err := withdrawMUPRoute(ctx, s.mup, mr); err != nil {
 			return err
