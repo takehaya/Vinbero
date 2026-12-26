@@ -1734,7 +1734,7 @@ func longLivedGRFamilies(cfg *config.Config, grFams []bgp.Family) []bgp.Family {
 // opaque families, and restarted sets the Restart State and Forwarding State
 // bits: the pinned maps an earlier run left were found, so the forwarding
 // state survived.
-func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error) {
+func bgpPeerConfigs(cfg *config.Config, restarted bool, lg *zap.Logger) ([]bgp.PeerConfig, error) {
 	gr := buildBootGR(cfg, restarted)
 	peers := make([]bgp.PeerConfig, 0, len(cfg.BGP.Peers))
 	for _, p := range cfg.BGP.Peers {
@@ -1753,7 +1753,7 @@ func bgpPeerConfigs(cfg *config.Config, restarted bool) ([]bgp.PeerConfig, error
 			}
 			families = append(families, fam)
 		}
-		peerAuth, err := configPeerAuth(p.Auth)
+		peerAuth, err := configPeerAuth(p.Auth, lg, zap.String("neighbor", label))
 		if err != nil {
 			return nil, fmt.Errorf("peer %s auth: %w", label, err)
 		}

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/auth"
@@ -472,7 +473,7 @@ bgp:
 	if err != nil {
 		t.Fatal(err)
 	}
-	peers, err := bgpPeerConfigs(cfg, false)
+	peers, err := bgpPeerConfigs(cfg, false, zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -498,5 +499,31 @@ bgp:
 	got, err := managedToPeerConfig(legacy, nil)
 	if err != nil || got.PassiveSet || got.EbgpMultihopSet || !got.AddPathsSet || got.AddPathsReceive {
 		t.Fatalf("legacy member with its own families = %+v, %v", got, err)
+	}
+}
+
+func TestBootWarnsBeforeNarrowingIgnoredSendIDs(t *testing.T) {
+	cfg, err := config.Load(`
+bgp:
+  peer_groups:
+    - {name: leaves, peer_asn: 65002, auth: {tcp_ao_send_id: 256}}
+  peers:
+    - {neighbor: 192.0.2.1, peer_group: leaves, auth: {tcp_ao_send_id: 257}}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	core, logs := observer.New(zap.WarnLevel)
+	plan, err := prepareBootBGPPeers(cfg, false, nil, fakeBootProber{}, zap.New(core))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []uint32{256, 257} {
+		if logs.FilterField(zap.Uint32("tcp_ao_send_id", id)).Len() != 1 {
+			t.Errorf("missing warning for tcp_ao_send_id %d: %v", id, logs.All())
+		}
+	}
+	if plan.configPeers[0].Auth.TcpAoSendID != 0 || plan.configPeerGroups[0].Auth.TcpAoSendID != 0 {
+		t.Fatal("ignored send ID reached the session")
 	}
 }

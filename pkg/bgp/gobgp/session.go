@@ -540,6 +540,7 @@ func (s *Session) addPeer(ctx context.Context, p bgp.PeerConfig, queueAmbiguous 
 		return fmt.Errorf("%w: %s", bgp.ErrPeerGroupNotFound, strings.TrimSpace(p.PeerGroup))
 	}
 	key := p.Key()
+	s.ignoreUnusedSendID(&p.Auth, zap.String("neighbor", key))
 	if pgPtr != nil {
 		if err := auth.ValidateMemberGroupAuth(key, p.Auth, pgPtr.Auth); err != nil {
 			return fmt.Errorf("add peer %s: %w", key, err)
@@ -684,6 +685,7 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 		return bgp.UpdatePeerResult{}, fmt.Errorf("%w: %s", bgp.ErrPeerGroupNotFound, strings.TrimSpace(p.PeerGroup))
 	}
 	key := p.Key()
+	s.ignoreUnusedSendID(&p.Auth, zap.String("neighbor", key))
 	if pgPtr != nil {
 		if err := auth.ValidateMemberGroupAuth(key, p.Auth, pgPtr.Auth); err != nil {
 			return bgp.UpdatePeerResult{}, fmt.Errorf("update peer %s: %w", key, err)

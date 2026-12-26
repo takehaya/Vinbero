@@ -36,7 +36,7 @@ func TestWarnPassiveGracefulRestart(t *testing.T) {
 				{Neighbor: "2001:db8::3", PeerASN: 65000, Families: []string{"evpn"}, Passive: true},
 				{Neighbor: "2001:db8::4", PeerASN: 65000, Families: []string{"evpn", "vpnv6"}, Passive: true},
 			}
-			peers, err := bgpPeerConfigs(cfg, true)
+			peers, err := bgpPeerConfigs(cfg, true, zap.NewNop())
 			if err != nil {
 				t.Fatal(err)
 			}

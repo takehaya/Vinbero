@@ -70,11 +70,11 @@ func prepareBootBGPPeers(
 	if err != nil {
 		return nil, err
 	}
-	cfgPGs, err := configPeerGroupSpecs(cfg.BGP.PeerGroups, gr)
+	cfgPGs, err := configPeerGroupSpecs(cfg.BGP.PeerGroups, gr, lg)
 	if err != nil {
 		return nil, err
 	}
-	cfgPeers, err := bgpPeerConfigs(cfg, restarted)
+	cfgPeers, err := bgpPeerConfigs(cfg, restarted, lg)
 	if err != nil {
 		return nil, err
 	}
@@ -432,14 +432,14 @@ func managedPeerKey(rec netresource.ManagedBgpPeer) string {
 	return canonicalBootAddr(rec.Neighbor)
 }
 
-func configPeerGroupSpecs(in []config.BGPPeerGroupConfig, gr *bgp.GracefulRestart) ([]bgp.PeerGroupConfig, error) {
+func configPeerGroupSpecs(in []config.BGPPeerGroupConfig, gr *bgp.GracefulRestart, lg *zap.Logger) ([]bgp.PeerGroupConfig, error) {
 	out := make([]bgp.PeerGroupConfig, 0, len(in))
 	for i, pg := range in {
 		families, err := parseBootFamilies(pg.Families)
 		if err != nil {
 			return nil, fmt.Errorf("bgp.peer_groups[%d] (%s): %w", i, pg.Name, err)
 		}
-		peerAuth, err := configPeerAuth(pg.Auth)
+		peerAuth, err := configPeerAuth(pg.Auth, lg, zap.String("peer_group", pg.Name))
 		if err != nil {
 			return nil, fmt.Errorf("bgp.peer_groups[%d] (%s) auth: %w", i, pg.Name, err)
 		}
@@ -709,7 +709,7 @@ func managedToPeerConfig(rec netresource.ManagedBgpPeer, gr *bgp.GracefulRestart
 	}, nil
 }
 
-func configPeerAuth(in *config.BGPPeerAuthConfig) (auth.PeerAuth, error) {
+func configPeerAuth(in *config.BGPPeerAuthConfig, lg *zap.Logger, owner zap.Field) (auth.PeerAuth, error) {
 	if in == nil {
 		return auth.PeerAuth{Mode: auth.AuthModeNone}, nil
 	}
@@ -721,7 +721,14 @@ func configPeerAuth(in *config.BGPPeerAuthConfig) (auth.PeerAuth, error) {
 		Mode:           mode,
 		MD5PasswordRef: auth.AuthRef(in.MD5PasswordRef),
 		TcpAoKeychain:  strings.TrimSpace(in.TcpAoKeychain),
-		TcpAoSendID:    uint8(in.TcpAoSendID),
+	}
+	// YAML bounds the ID only for TCP-AO. Log the original value before
+	// narrowing so an ignored 256 does not silently become 0.
+	if mode == auth.AuthModeTCPAO {
+		pa.TcpAoSendID = uint8(in.TcpAoSendID)
+	} else if in.TcpAoSendID != 0 {
+		lg.Warn("ignoring tcp_ao_send_id because only TCP-AO uses it",
+			owner, zap.String("auth_mode", string(mode)), zap.Uint32("tcp_ao_send_id", in.TcpAoSendID))
 	}
 	if err := pa.Validate(); err != nil {
 		return auth.PeerAuth{}, err

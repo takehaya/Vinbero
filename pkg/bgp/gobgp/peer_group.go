@@ -63,6 +63,7 @@ func (s *Session) PutPeerGroup(ctx context.Context, pg bgp.PeerGroupConfig) erro
 	if err := s.validatePeerGroupPoliciesLocked(norm); err != nil {
 		return err
 	}
+	s.ignoreUnusedSendID(&norm.Auth, zap.String("peer_group", norm.Name))
 	if err := s.validatePeerGroupTcpAoKeychain(ctx, srv, norm.Auth); err != nil {
 		return fmt.Errorf("put peer group %q: %w", norm.Name, err)
 	}
