@@ -1,7 +1,7 @@
 # plugin-custom-sh
 
 EVPN multi-homing の参考実装で、TX 側の独自の Split-Horizon filter です。
-headend L2 の plugin (`headend_l2` slot、SDK v3 で追加) が、送信元の AC の ESI と宛先の peer の ESI を比べます。ビルドには v5 以降の header (`VINBERO_SDK_VERSION` 6) を使ってください。
+headend L2 の plugin (`headend_l2` slot、SDK v3 で追加) が、送信元の AC の ESI と宛先の peer の ESI を比べます。ビルドには v5 以降の header (`VINBERO_SDK_VERSION` 7) を使ってください。
 両方が同じ非ゼロの ESI なら、frame を drop します。
 用途は、built-in の RFC 7432 §8.3 の SH (`NON_DF_DROP` の処理、RX 側) に加えて、TX 側でより厳しい rule を適用することです。
 

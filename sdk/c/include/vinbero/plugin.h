@@ -95,12 +95,17 @@
  *       names by prefix, so SEC("tc_acl") is a tc program: use
  *       SEC("xdp")); and map types an XDP program cannot use, except
  *       BPF_MAP_TYPE_STACK_TRACE, which the loader only creates.
+ *   v7: struct headend_entry holds a flags byte where flood_exclude was:
+ *       test entry->flags & HEADEND_FLAG_FLOOD_EXCLUDE. The bit and the
+ *       layout are the same, so plugin ELFs compiled against v6 headers
+ *       still load and read it; a source that names flood_exclude has to
+ *       be changed.
  *
  * Version bumps are additive unless a bump note above says BREAKING.
  * Plugins compiled against an older SDK remain valid across additive
  * bumps only.
  */
-#define VINBERO_SDK_VERSION 6
+#define VINBERO_SDK_VERSION 7
 
 /*
  * VINBERO_PLUGIN(name) — recommended entry macro for plugin authors.

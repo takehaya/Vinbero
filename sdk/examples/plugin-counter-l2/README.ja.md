@@ -1,6 +1,6 @@
 # plugin-counter-l2
 
-L2 headend plugin の最小の例です。`headend_l2` の slot は Vinbero SDK v3 で加わりましたが、ビルドには現行の header (v5 以降、`VINBERO_SDK_VERSION` 6) を使ってください。古い header は共有 map を前の key や値の大きさで宣言するため、登録で拒否されます。
+L2 headend plugin の最小の例です。`headend_l2` の slot は Vinbero SDK v3 で加わりましたが、ビルドには現行の header (v5 以降、`VINBERO_SDK_VERSION` 7) を使ってください。古い header は共有 map を前の key や値の大きさで宣言するため、登録で拒否されます。
 `headend_l2_progs` の plugin slot (16-31 の範囲で、慣例では 16) に登録されます。
 BD の転送が remote peer に encap すると決めた直後、その peer の mode がこの slot のときに呼ばれます。
 
