@@ -371,6 +371,7 @@ func (p *PluginOps) inheritAdvertiseDecl(old *PluginOps) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.inheritAdvertiseDeclLocked(old)
+	p.countInheritedWaitsLocked()
 }
 
 // inheritAdvertiseDeclInScope is inheritAdvertiseDecl for a plugin
@@ -414,6 +415,15 @@ func (p *PluginOps) inheritAdvertiseDeclInScope(old *PluginOps) {
 		return true
 	})
 	p.advertisedIndependently = p.advertisedIndependently && len(p.advertiseDecl) > 0
+	p.countInheritedWaitsLocked()
+}
+
+// Recount after pruning, since the new scope may have dropped a waiting route.
+func (p *PluginOps) countInheritedWaitsLocked() {
+	if p.advertiseDeclHeld && p.advertise != nil {
+		live := p.advertise.LiveRoutes(p.owner)
+		p.noteAdvertiseWaiting(reconcileMode{fromDecl: true}, len(p.advertiseDecl)-countDeclaredLive(p.advertiseDecl, live))
+	}
 }
 
 // inheritAdvertiseDeclLocked is inheritAdvertiseDecl for a caller holding

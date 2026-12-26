@@ -385,6 +385,9 @@ func TestATakeoverKeepsARouteWaitingForItsSID(t *testing.T) {
 	if err := succ.Publish(); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
+	if got := succ.PendingDeclarations(); got != 1 {
+		t.Fatalf("after takeover got %d pending declarations, want 1", got)
+	}
 	if err := commitLocalSIDs(t, succ,
 		&v1.PluginLocalSid{Name: "s", Locator: "main", Slot: 33},
 		&v1.PluginLocalSid{Name: "t", Locator: "main", Slot: 33}); err != nil {
