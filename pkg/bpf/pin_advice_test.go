@@ -8,15 +8,15 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-// A pin mismatch tells the operator to detach the links the earlier run left
-// attached before removing the pin directory: with graceful_restart on, those
-// links keep forwarding, and the pin directory holds them.
-func TestIncompatiblePinErrorAdvisesDetachingTheLinks(t *testing.T) {
-	const pinPath = "/sys/fs/bpf/vinbero"
+func TestIncompatiblePinErrorPointsToPlannedRebuild(t *testing.T) {
+	const pinPath = "/sys/fs/bpf/site-a"
 	err := incompatiblePinError(&ebpf.CollectionSpec{Maps: map[string]*ebpf.MapSpec{}}, pinPath, errors.New("boom"))
-	for _, want := range []string{"remove the pin directory", "start once with it off", pinPath + "/links"} {
+	for _, want := range []string{pinPath, "forwarding interruption", "docs/design/en/persistence.md#rebuilding-pinned-maps"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error does not say %q: %v", want, err)
 		}
+	}
+	if strings.Contains(err.Error(), "remove the pin directory") {
+		t.Errorf("unsafe shortcut in %v", err)
 	}
 }

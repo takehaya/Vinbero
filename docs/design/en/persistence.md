@@ -425,7 +425,7 @@ When a map with the same name exists in the pin dir at startup, before using it 
 None of these can be changed after a BPF map is created, so if even one differs, the load fails and the daemon does not start. Pinned maps are never deleted automatically, and their entries are never converted to another layout. The exception is when the flags differ only in the presence of `BPF_F_RDONLY_PROG`: such maps are recreated at startup as described in [Moving to `BPF_F_RDONLY_PROG`](#moving-to-bpf_f_rdonly_prog). Another is `esi_map` and `esi_peer_map`, whose pins are removed and the maps created anew, as described above. The error shows the names of the mismatched maps, the pin dir, and the difference that cilium/ebpf reports (for example `KeySize: 8 changed to 12`).
 
 ```
-pinned maps in /sys/fs/bpf/vinbero do not match this build (headend_v4_map, headend_v4_owner_map): stop vinberod, remove the pin directory and apply the configuration again (with graceful_restart on, start once with it off before removing the pin directory: that detaches the links under /sys/fs/bpf/vinbero/links, which the earlier run left attached): ...
+pinned maps in /sys/fs/bpf/vinbero do not match this build (headend_v4_map, headend_v4_owner_map): rebuilding pins requires a planned forwarding interruption (see docs/design/en/persistence.md#rebuilding-pinned-maps): ...
 ```
 
 The key size is one of the compatibility conditions. For example, the key of `headend_v4_map` / `headend_v6_map` and of their owner maps is `{prefixlen, vrf_id, prefix}`: 12 bytes for IPv4 and 24 bytes for IPv6 (for the layout, see [plugin-sdk.md](plugin-sdk.md#headend-map-keys)). Pins created by a build with a different key layout are refused for a key size mismatch, both the main maps and the owner maps. Deleting only the main maps does not fix startup.
@@ -436,19 +436,16 @@ Typical causes of a mismatch:
 - Vinbero was replaced by a version with a different struct layout for a map's key or value. Versions in which the plugin SDK's `VINBERO_SDK_VERSION` is bumped as BREAKING are such versions
 - A map name changed (the old pin is left unused)
 
-On a mismatch, stop the daemon, delete the pin dir, start the daemon, and then put the state back. If `graceful_restart` was on, start once with it off first: startup detaches the `links/` pins before it checks the pin compatibility conditions ([Attaching the XDP program](#attaching-the-xdp-program)), so the earlier programs' links are gone before the pin dir that holds them is deleted. That start may stop at the pin mismatch.
+### Rebuilding pinned maps
 
-```bash
-# with graceful_restart on: start once with it off (this detaches links/; stopping at the pin mismatch is fine)
-sudo systemctl stop vinberod
-sudo systemctl start vinberod
-# turn graceful_restart back on, then delete the pin dir and start
-sudo systemctl stop vinberod
-sudo rm -rf /sys/fs/bpf/vinbero
-sudo systemctl start vinberod
-```
+If the capacity change was accidental, restore the old value first. A rebuild **interrupts forwarding** and discards all pinned control state, including SIDs, headends, owners, SR Policies and ECMP groups. Schedule an outage, drain traffic and prepare the entries and plugin declarations to reapply.
 
-Deleting the pin dir deletes all the pinned control state: SIDs, headends, owners, SR Policies, ECMP groups and so on. Apply again the entries put in through RPC or vinbero and the plugin declarations; BGP-derived entries come back when the sessions come up and the routes are received again.
+1. In the configuration used by this instance, record the original settings and edit both `settings.graceful_restart.enabled` and `settings.graceful_restart.long_lived.enabled` to `false`. Leaving long-lived graceful restart on fails validation before link cleanup. Keep `settings.pin_maps.path` at the path the previous run used.
+2. Prevent automatic restarts and stop this instance if it is still running. A second instance cannot acquire the lock to clean up the links. Record the old link IDs with `bpftool link show pinned <path>` for each XDP and TCX pin under `<settings.pin_maps.path>/links/`. Start `vinberod` once with the edited file. Startup attempts to detach the previous XDP and TCX links before checking the pins. This ends forwarding through the old programs. The mismatch may still prevent startup.
+3. Verify that the old `xdp_*` and `tcx_*` pins are gone from `<settings.pin_maps.path>/links/` and that `bpftool link show` no longer lists the old links. Check the log for errors detaching links or releasing previous generations. If either check fails or cleanup logged an error, **leave the directory intact** and correct the problem. A failed start alone proves nothing about cleanup.
+4. Stop the temporary `vinberod` instance and keep automatic restarts disabled. Even with graceful restart off, this start can pin a BUM map. Check the shutdown log for release errors and verify that no `links/progs/<id>/bum_flood_map` pin remains. If cleanup failed or a pin remains, stop here and leave the directory intact so the next start can retry cleanup.
+5. Verify that `settings.pin_maps.path` names a directory dedicated to this instance. Remove only that directory.
+6. Restore both restart settings and the original automatic restart policy, start `vinberod` with the intended configuration and reapply the entries added through RPC or `vinbero` and the plugin declarations. BGP entries return as the sessions come up and routes arrive.
 
 ### BD peer indexes
 
@@ -463,7 +460,7 @@ Pins written with the layout in which flood slots and RT2 peers share 0–7 and 
 the pinned bridge-domain maps hold Ethernet Segment peers in the flood [0, 32) range (1 in all): peer {bd 300, index 10} with ECMP group 81 (no owner). ...
 ```
 
-When startup is refused, either start with BGP enabled, which works for ownerless peers (rule 1 deletes them), or stop the daemon, delete the pin dir and put the state back. If `graceful_restart` was on, start once with it off before deleting the pin dir ([pin compatibility conditions](#pin-compatibility-conditions)). Operator peers (`vinbero peer create`) and plugin flood peers keep being used as flood slots, whichever slot they are in.
+For ownerless peers, start with BGP enabled (rule 1). Otherwise, [rebuild the pinned maps](#rebuilding-pinned-maps). Operator peers (`vinbero peer create`) and plugin flood peers keep being used as flood slots, whichever slot they are in.
 
 The maps that hold the sets of flood slots (`bd_flood_slots_map`, `bum_slots_map`) are not pinned. They are rebuilt at startup from `bd_peer_map` and the devmap construction.
 
@@ -482,17 +479,17 @@ The aux of an entry with a builtin action is always allocated by vinberod, which
 
 Entries with an action in the plugin range are not checked, because the action does not tell who owns the aux. Control-plane plugin local SIDs have a plugin slot as their action, but their aux is allocated by vinberod.
 
-An entry in the plugin range may refer to an untagged index, or to a `builtin` index that other entries also refer to. This is state left behind by earlier versions, which could free a plugin aux that a SID still referred to. Such an index is restored as owned by `reserved`. If it went back to the free pool, it would be handed to another SID, and deleting the original SID would erase that SID's aux. A control-plane plugin SID is also not taken over with such an index, because the other SID could then use its decap grant as well. SIDs that the plugin declares again are recreated with a new index, and a SID that was draining is removed, without a grant, after the period for which peers keep its routes. A `reserved` index is freed neither by SID deletion nor by `vinbero plugin aux free` or `purge`, and is not written to `aux_owner_map` either. It is decided again from the entries at every startup, so it returns to the free pool at the first startup after every SID that refers to it is gone, and an index with the `builtin` tag that only one SID refers to goes back to `builtin`. `vinbero plugin aux list` shows its owner as `reserved`. Each `reserved` index takes one slot away from the free pool, so on a node where the `sid_function` capacity has no headroom, startup can fail partway because a SID cannot be created. This failure happens before the RPC server starts, so the SIDs cannot be deleted through RPC. Start with fewer SIDs in the configuration (for example by removing a VRF binding for the time being), delete the plugin-range SIDs that refer to `reserved` indexes, then restore the configuration and start vinberod again. If no SID can be removed from the configuration, do as for the [pin compatibility conditions](#pin-compatibility-conditions): stop the daemon, delete the pin dir, start the daemon, and then recreate the configuration and the plugin-range SIDs.
+An entry in the plugin range may refer to an untagged index, or to a `builtin` index that other entries also refer to. This is state left behind by earlier versions, which could free a plugin aux that a SID still referred to. Such an index is restored as owned by `reserved`. If it went back to the free pool, it would be handed to another SID, and deleting the original SID would erase that SID's aux. A control-plane plugin SID is also not taken over with such an index, because the other SID could then use its decap grant as well. SIDs that the plugin declares again are recreated with a new index, and a SID that was draining is removed, without a grant, after the period for which peers keep its routes. A `reserved` index is freed neither by SID deletion nor by `vinbero plugin aux free` or `purge`, and is not written to `aux_owner_map` either. It is decided again from the entries at every startup, so it returns to the free pool at the first startup after every SID that refers to it is gone, and an index with the `builtin` tag that only one SID refers to goes back to `builtin`. `vinbero plugin aux list` shows its owner as `reserved`. Each `reserved` index takes one slot away from the free pool, so on a node where the `sid_function` capacity has no headroom, startup can fail partway because a SID cannot be created. This failure happens before the RPC server starts, so the SIDs cannot be deleted through RPC. Start with fewer SIDs in the configuration (for example by removing a VRF binding for the time being), delete the plugin-range SIDs that refer to `reserved` indexes, then restore the configuration and start vinberod again. If no SID can be removed from the configuration, [rebuild the pinned maps](#rebuilding-pinned-maps) and recreate the plugin-range SIDs.
 
 Previously, when `aux_owner_map` was empty, vinberod rebuilt the owners by assuming a plugin owner for every entry whose action was in the plugin range. That gave the aux of control-plane plugin local SIDs a plugin owner tag, and `vinbero plugin aux free` or `vinbero plugin aux purge` would overwrite that SID's aux with 0 and free the index. Also, vinberod started with an empty allocator even if `RecoverAuxIndices` failed, so it could hand an index that an entry referred to to another SID. Now the owner is never guessed, and startup also stops when `aux_owner_map` cannot be read.
 
 The error on refusal looks like this:
 
 ```
-initialize vinbero: pinned maps in /sys/fs/bpf/vinbero are not usable by this build: stop vinberod, remove the pin directory and apply the configuration again (with graceful_restart on, start once with it off before removing the pin directory: that detaches the links under /sys/fs/bpf/vinbero/links, which the earlier run left attached): aux_owner_map lacks the builtin owner tag of aux indices that SID entries refer to (3 entries)
+initialize vinbero: pinned maps in /sys/fs/bpf/vinbero are not usable by this build: rebuilding pins requires a planned forwarding interruption (see docs/design/en/persistence.md#rebuilding-pinned-maps): aux_owner_map lacks the builtin owner tag of aux indices that SID entries refer to (3 entries)
 ```
 
-The remedy is the same as for the [pin compatibility conditions](#pin-compatibility-conditions): stop the daemon, delete the pin dir, start the daemon, and apply the configuration again.
+To recover, [rebuild the pinned maps](#rebuilding-pinned-maps).
 
 You hit this refusal only when you deleted the `aux_owner_map` pin alone by hand, or when the owner tags became unreadable. A pin dir from a version without `aux_owner_map` has a different headend map key size, so it is refused by the [pin compatibility conditions](#pin-compatibility-conditions) before this check.
 
@@ -537,8 +534,8 @@ XDP and TC (TCX) programs are attached with bpf_link.
   - Pinned tail call tables of loads that no pinned XDP link uses (loads whose startup failed after pinning) are removed by the next startup
   - After the replacement, the previous generation's pins are removed. `bum_flood_map` is emptied before removal to break the reference cycle between the flood devmap and the egress program. A start with `graceful_restart` disabled removes them together with the links
   - Until the replacement, the previous programs' stats and FDB learning events go into the previous maps and are discarded. Registered XDP plugins are loaded again into the new programs' `PROG_ARRAY` at the start of startup, so plugin slots are never empty before or after the replacement ([Plugin registration](#plugin-registration))
-  - If the daemon does not come back, the programs keep running with the previous state. To remove them, start once with `graceful_restart` disabled (the `links/` pins are removed at the very start of startup, before any other stage, so they come off even if startup fails later; they are removed even with `pin_maps` disabled). Deleting the `links/` pins by hand also removes them, but with BUM in xdp mode this deletes `links/progs/<id>/bum_flood_map` without emptying it, and that load's maps and programs then remain until the host reboots ([bum_mode.md](bum_mode.md#requirements-and-limitations))
-  - Starting with a changed `pin_maps.path` neither takes over nor removes the links under the previous path. The attach for those devices fails, so before changing it, start once with `graceful_restart` disabled, or delete `links/` under the previous path
+  - If the daemon does not come back, the programs keep running with the previous state. To detach them, follow steps 1–4 of [Rebuilding pinned maps](#rebuilding-pinned-maps), including stopping the temporary daemon. Keep the control maps and restore the original settings before the next start. Deleting the `links/` pins by hand also removes them, but with BUM in xdp mode this deletes `links/progs/<id>/bum_flood_map` without emptying it, and that load's maps and programs then remain until the host reboots ([bum_mode.md](bum_mode.md#requirements-and-limitations))
+  - A changed `pin_maps.path` leaves the old links attached and prevents a new attach. Before changing the path, follow the same steps at the old path.
 - If another process has XDP attached, the attach fails. Remove it with `ip link set dev <iface> xdp off` before starting
 
 Devices attached at runtime with `vinbero device attach` are recorded in `devices` in `state.json` and attached again at the next startup. Entries whose interface is gone are dropped without stopping startup. For details, see [device_attach.md](device_attach.md).
@@ -585,7 +582,7 @@ Maps that only the control plane writes are created with `BPF_F_RDONLY_PROG` ([p
 
 All maps are recreated, including those whose flag already matches, for the sake of upgrades under `graceful_restart`. The previous programs keep forwarding with the maps they hold, and the new maps are used from the moment the daemon's own programs replace them at the end of startup ([Attaching the XDP program](#attaching-the-xdp-program)). The previous programs read some maps as sets, such as peers and owners (`bd_peer_map` and `bd_peer_owner_map`), or learned FDB entries and the peers they point to. If only some maps were recreated, maps that this startup rewrites would be paired with maps left from the previous run, and the previous programs would forward with inconsistent state. When everything is recreated, the previous programs use the previous complete set and this startup uses the new complete set. The only thing that writes to the previous maps is the previous programs' FDB learning; MACs learned before the replacement are learned again after it (until then they are flooded as unknown unicast). Changes that this startup wrote before the replacement take effect in forwarding at the moment of the replacement.
 
-On a downgrade (going back to a build without the flag), the old build refuses the pins with this flag as a mismatch and does not start. Delete the pin dir, start the old build, and put the state back (the steps above). The same applies when the first start of a newer build that recreated the pins fails, for example at the verifier: the previous build cannot use those pins either, so going back to it means deleting the pin dir.
+On a downgrade to a build without the flag, the old build refuses pins with this flag. [Rebuild the pinned maps](#rebuilding-pinned-maps) using the old build for the final start. This also applies when the newer build recreated the pins but failed on its first start, for example at the verifier.
 
 ## Graceful restart
 
@@ -660,11 +657,11 @@ Plugin local SIDs and the routes of the VRFs that use them have these limits:
 - A slot whose recorded XDP plugin could not be loaded again stays empty. Until the plugin is registered again, packets to SIDs and headend entries that dispatch to that slot are dropped and counted as `SLOT_EMPTY_DROP` when the kernel would forward them, and go on when it would not (an address of this node, a destination without a route); the packets of a headend entry in a tenant VRF go to the kernel, which routes them in that VRF. The routes of VRFs that use those SIDs are not advertised. Registering again is possible only after the RPC server starts, that is, after the replacement.
 - Maps that an XDP plugin owns itself (counters and the like) start empty after a restart.
 
-To stop completely, so that peers also delete the routes, set `graceful_restart.enabled` to false, restart, and then stop.
+To stop completely, so that peers also delete the routes, set both `graceful_restart.enabled` and `graceful_restart.long_lived.enabled` to false, restart, and then stop.
 
 ## Restart checklist
 
-Steps for a safe restart in production:
+If the schema changed and the pins are incompatible, [rebuild the pinned maps](#rebuilding-pinned-maps) instead of following this checklist. For a routine restart, proceed as follows.
 
 1. If possible, drain traffic through upstream routing, for example by reducing SIDs or detaching through BGP
 2. Stop `vinberod`
@@ -676,8 +673,6 @@ Steps for a safe restart in production:
    - L2 headend circuits, locators, Ethernet Segments, auto-advertised service SIDs, and, with `--bgp-enabled`, local SR Policies, local MUP routes and operator BGP advertisements come back from `state.json` in either case, so there is no need to reapply them
 6. XDP plugins are loaded again from their registration records, so there is no need to register them again. Register again with `vinbero plugin register` only when changing the ELF. A plugin that fails the new version's checks is not loaded and its slot stays empty, so check the log for warnings ([plugin-sdk.md](plugin-sdk.md#ro-maps-enforced-by-the-kernel)). Control-plane plugins are restored from the plugin store too, but a native one only while the new daemon has the same native identity, which a build changes when it changes the Go version, `go.mod`, `go.sum`, or the Go sources of the control-plane SDK or the native adapters (`identity.go` lists them). Otherwise it is left unrestored (`native implementation identity changed` in the log and in `vinbero plugin cplane stats`): its forwarding state stays pinned and the routes delegated to it stay away from the built-in applier, but nothing is updated until it is registered again under the same name with the flags it was registered with (`vinbero plugin cplane register --name <plugin> ...`, [cplane-plugin.md](cplane-plugin.md#when-a-stored-registration-fails-current-checks))
 7. Confirm health by watching traffic (`vinbero stats show`, `stats slot show`)
-
-When the schema changed, run `rm -rf /sys/fs/bpf/vinbero/` after step 3 and then restart.
 
 ## Possible future extensions
 
