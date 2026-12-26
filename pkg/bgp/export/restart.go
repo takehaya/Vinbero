@@ -303,8 +303,14 @@ func (r *RetainedSIDs) removeNow(key serviceKey) bool {
 	if !r.delete(key) {
 		return false
 	}
-	r.locators.ReleaseBinding(key.prefix.Addr(), key.binding)
+	r.release(key)
 	return true
+}
+
+func (r *RetainedSIDs) release(key serviceKey) {
+	// Without this binding a nested locator may supply the route's layout.
+	r.locators.ReleaseBinding(key.prefix.Addr(), key.binding)
+	r.records.serviceChanged(key)
 }
 
 // Only the exporters create built-in service entries. Prefer the covering
@@ -637,11 +643,11 @@ func (r *RetainedSIDs) sweepKeptLocked() int {
 	n := 0
 	for sid, k := range r.pending {
 		if !r.stillEarlierRun(current, sid, k) {
-			r.locators.ReleaseBinding(sid, k.key.binding)
+			r.release(k.key)
 			delete(r.pending, sid)
 			continue
 		}
-		if !r.delete(k.key) {
+		if !r.removeNow(k.key) {
 			continue
 		}
 		delete(r.pending, sid)
@@ -649,7 +655,6 @@ func (r *RetainedSIDs) sweepKeptLocked() int {
 			r.records.drop(sid)
 		}
 		n++
-		r.locators.ReleaseBinding(sid, k.key.binding)
 	}
 	return n
 }
@@ -671,6 +676,7 @@ func (r *RetainedSIDs) sweepOrphansLocked() int {
 		}
 		if r.delete(o.key) {
 			delete(r.pendingOrphans, sid)
+			r.records.serviceChanged(o.key)
 			n++
 		}
 	}
@@ -722,7 +728,6 @@ func (r *RetainedSIDs) delete(key serviceKey) bool {
 			return false
 		}
 	}
-	r.records.serviceChanged(key)
 	return true
 }
 

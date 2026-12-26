@@ -620,3 +620,32 @@ func TestReplaceServiceFailedHostRestoreNotifiesRoutes(t *testing.T) {
 		t.Fatalf("service changes %v after rollback", changed)
 	}
 }
+
+// Once the retained allocation is gone, operator routes derive their
+// structure from the longest matching locator.
+func TestRetainedSweepRefreshAfterRelease(t *testing.T) {
+	ops := &inventorySidOps{fakeSidOps: &fakeSidOps{}, entries: map[string]*bpf.SidFunctionEntry{}, owners: map[string]bpf.OwnerTag{}, aux: map[uint32]*bpf.SidAuxEntry{}}
+	ops.add(repSID+"/80", endpointActionDT4, 10, bpf.OwnerBuiltin)
+	recs := savedService(repSID, endpointActionDT4)
+	locs := replaceCSIDLocatorManager(t, "LOC1")
+	r := RetainSIDs(ops, locs, recs, mapResolver{"vrf1": 10}, zap.NewNop())
+	if err := locs.Add(&locator.Locator{
+		Name: "nested", Prefix: netip.MustParsePrefix("fd00:aabb:ccdd:1111::/72"),
+		BlockLen: 56, NodeLen: 16, FunctionLen: 16, ArgumentLen: 40,
+		Behavior: locator.BehaviorClassic, FunctionAutoStart: 1, FunctionAutoEnd: 0xfffe,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sid := netip.MustParseAddr(repSID)
+	if loc, _ := locs.LocatorOfSID(sid); loc.Name != "LOC1" {
+		t.Fatalf("retained SID bound to %q", loc.Name)
+	}
+	var seen string
+	recs.SetServiceChangeHook(func(addr netip.Addr) {
+		loc, _ := locs.LocatorOfSID(addr)
+		seen = loc.Name
+	})
+	if n := r.Sweep(); n != 1 || seen != "nested" {
+		t.Fatalf("removed %d, route refresh saw locator %q", n, seen)
+	}
+}
