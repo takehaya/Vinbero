@@ -16,7 +16,7 @@ graph LR
 
 **パケットの流れ（gNB→UPF）:**
 1. gNBがGTP-U/IPv4パケットを送信 (TEID, QFI付き)
-2. **router1 (H.M.GTP4.D)**: GTP-Uを剥離、SRv6でカプセル化。Args.Mob.Session (IPv4Dst, TEID, QFI) を End.M.GTP4.E SID へ single segment で encode
+2. **router1 (H.M.GTP4.D)**: GTP-Uを剥離、SRv6でカプセル化。Args.Mob.Session (IPv4Dst, QFI, TEID) を End.M.GTP4.E SID へ single segment で encode
 3. router2: 素の IPv6 として transit (localsid なし、single segment なので End hop は無い)
 4. **router3 (End.M.GTP4.E)**: SRv6を剥離、SIDからTEID/QFIを decode、GTP-U/IPv4で再カプセル化
 5. UPFがGTP-U/IPv4パケットを受信
@@ -88,8 +88,8 @@ sudo ip netns exec gtp4-router1 ../../out/bin/vinbero -s http://127.0.0.1:8082 \
 SID内のオフセット7からArgs.Mob.Sessionが encode されます:
 
 ```
-SID (128 bit): [LOC:FUNCT (56 bit)][IPv4DstAddr (32 bit)][TEID (32 bit)][QFI(6)|R(1)|U(1)]
-                byte 0-6              byte 7-10             byte 11-14     byte 15
+SID (128 bit): [LOC:FUNCT (56 bit)][IPv4DstAddr (32 bit)][QFI(6)|R(1)|U(1)][TEID (32 bit)]
+                byte 0-6              byte 7-10             byte 11            byte 12-15
 ```
 
 各エントリの `--args-offset` でオフセットを指定します。

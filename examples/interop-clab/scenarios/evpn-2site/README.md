@@ -55,7 +55,13 @@ header.
 4. **Binding and locator across a restart.** pe-osaka's `vbctl vrf-bgp bind`
    and `vbctl locator create` are not repeated after its vinberod restarts:
    the binding and LOC1 (the source locator) come back from the state file,
-   and pe-tokyo's RT2 installs ce-tokyo's MAC into bd 100 again.
+   and pe-tokyo's RT2 installs ce-tokyo's MAC into bd 100 again. `state.json`
+   also restores `br100`, the `hl2` circuit and the `bgp advertise-evpn-*`
+   routes, whereas the `END_DT2` and `END_DT2M` SIDs from `vbctl sid create`
+   are map-only and require `settings.pin_maps.enabled` (`test.sh` checks the
+   restored control plane and RT2 FDB entry, not data-plane decap after the
+   restart; see
+   [persistence.md](../../../../docs/design/en/persistence.md)).
 
 `test.sh` first checks that core has tcpdump, which the captures on the core
 links run with. core fetches it with `apk add` at boot, retried up to five
@@ -71,9 +77,11 @@ vbctl, ip and bridge state of both PEs, core's tool check, `/tmp/apk.log` and
 ## Scope
 
 RT2 (unicast) + RT3 (Inclusive Multicast / BUM flood); the customer hosts
-resolve ARP dynamically over the flood. Multi-homing (RT4 / ESI / DF election)
-and the advertise of data-plane-learned MACs are later phases; here each PE
-advertises its customer MAC and its flood endpoint explicitly at boot.
+resolve ARP dynamically over the flood. This scenario does not use
+multi-homing (RT4 / ESI / DF election; see
+[evpn-multihoming](../evpn-multihoming/)) or auto-advertising of
+data-plane-learned MACs (`bgp.global.evpn_auto_advertise`); each PE advertises
+its customer MAC and its flood endpoint explicitly at boot.
 
 ## Run
 
@@ -100,8 +108,9 @@ Each PE (see `pe-*/start.sh` and `pe-*/vinbero.yml`):
   `br100`;
 - binds bd 100 (the bridge facet of VRF `evi-100`) to the EVPN import route
   target `65000:100` with `vbctl vrf-bgp bind` in `start.sh`, after attaching
-  `br100` and before the SID/headend setup, so a peer's RT2/RT3 that arrives
-  early is not dropped for lack of a bridge-domain binding;
+  `br100` and before the SID/headend setup. An RT2 or RT3 that arrives before
+  the bind is dropped on arrival and replayed from the BGP RIB when the bind
+  adds the import RT; binding early avoids that initial gap;
 - advertises its customer MAC with `vbctl bgp advertise-evpn-mac` (End.DT2U SID)
   and its flood endpoint with `vbctl bgp advertise-evpn-imet` (End.DT2M SID).
 
