@@ -11,12 +11,12 @@ option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 // supplies in full (VPN, IPv6 unicast, SR Policy, EVPN RT1-RT5, and MUP)
 // through the in-process BGP speaker, persisting them across restarts. Local
 // state (VRF prefixes, underlay prefixes, EVPN RT2/RT3/RT4/RT5) is
-// advertised automatically when bgp.global.auto_advertise,
-// bgp.global.evpn_auto_advertise, or bgp.global.underlay_redistribute is
-// configured; do not advertise the same route NLRI through both
-// BgpRouteService and automatic advertisement. MUP routes and advertised
-// distinguisher-0 SR Policies already owned by MupService or SrPolicyService
-// are rejected in OperationError.
+// advertised automatically when the matching bgp.global setting is on
+// (auto_advertise, evpn_auto_advertise or underlay_redistribute); do not
+// advertise the same route NLRI through both BgpRouteService and automatic
+// advertisement. MUP routes and advertised distinguisher-0 SR Policies
+// already owned by MupService or SrPolicyService are rejected in
+// OperationError.
 //
 // Requires --bgp-enabled; otherwise the RPCs return FailedPrecondition.
 service BgpRouteService {
