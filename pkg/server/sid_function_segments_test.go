@@ -110,3 +110,36 @@ func TestSidFunctionGetReturnsSegmentsCreateTakesBack(t *testing.T) {
 		t.Fatalf("segments after create from Get = %q", again)
 	}
 }
+
+// Get writes a segment outside ::ffff:0:0/96 exactly as before, when
+// bpf.FormatSegments wrote it: only a mapped-looking container changes
+// form. Every pattern of zero and non-zero groups is tried, so the
+// placement of "::" is compared too.
+func TestFormatSIDSegmentsKeepsTheTextOfUnmappedSegments(t *testing.T) {
+	values := []uint16{0x0001, 0x00ff, 0xabcd, 0xffff}
+	for pattern := range 1 << 8 {
+		var segs [bpf.MaxSegments][bpf.IPv6AddrLen]uint8
+		for s := range bpf.MaxSegments {
+			for g := range 8 {
+				if pattern&(1<<g) == 0 {
+					continue
+				}
+				v := values[(g+s+pattern)%len(values)]
+				segs[s][2*g], segs[s][2*g+1] = byte(v>>8), byte(v)
+			}
+		}
+		got := formatSIDSegments(segs, bpf.MaxSegments)
+		old := bpf.FormatSegments(segs, bpf.MaxSegments)
+		for s := range bpf.MaxSegments {
+			if netip.AddrFrom16(segs[s]).Is4In6() {
+				if want := netip.AddrFrom16(segs[s]).String(); got[s] != want {
+					t.Fatalf("mapped segment %x = %q, want %q", segs[s], got[s], want)
+				}
+				continue
+			}
+			if got[s] != old[s] {
+				t.Fatalf("segment %x = %q, bpf.FormatSegments wrote %q", segs[s], got[s], old[s])
+			}
+		}
+	}
+}
