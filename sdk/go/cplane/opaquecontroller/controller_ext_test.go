@@ -278,10 +278,6 @@ func TestNewRejects(t *testing.T) {
 			"opaquecontroller: next_hop is required to advertise sessions", nil},
 		{"sender with a bad next hop", strings.Replace(senderConfig, `"2001:db8::1"`, `"pe2"`, 1), senderGrants, allFeatures,
 			`opaquecontroller: next_hop "pe2" is not an IP address`, nil},
-		{"argument narrower than the session argument", strings.Replace(senderConfig, `"argument_len":32`, `"argument_len":31`, 1), senderGrants, allFeatures,
-			"opaquecontroller: argument_len 31 cannot carry the 32-bit session argument", nil},
-		{"one-bit argument", strings.Replace(senderConfig, `"argument_len":32`, `"argument_len":1`, 1), senderGrants, allFeatures,
-			"opaquecontroller: argument_len 1 cannot carry", nil},
 		{"unclaimed behavior", strings.Replace(senderConfig, `"behavior":65360`, `"behavior":65361`, 1), senderGrants, allFeatures,
 			"opaquecontroller: behavior 0xFF51 is advertised but not claimed by the registration", nil},
 		{"receive VRF outside the grant", `{"receive_vrf":"vpn-z"}`, withGrants(receiverGrants, func(g *cplane.Grants) { g.VRFs = []string{"vpn-b"} }), allFeatures,
@@ -1053,5 +1049,18 @@ func TestRepeatedPrefix(t *testing.T) {
 	a := h.declared(t, cplane.Advertise)
 	if len(a) != 1 || len(a[0].AdvertisedRoutes) != 2 || len(logs.lines) != 1 || !logs.has(cplane.LogWarn, "opaquecontroller: sessions for 10.200.1.0/24") {
 		t.Fatalf("advertisements %v, warnings %v", a, logs.lines)
+	}
+}
+
+func TestNarrowArgument(t *testing.T) {
+	for _, width := range []int{1, 16, 31} {
+		host := &recordingHost{features: allFeatures}
+		cfg := strings.Replace(senderConfig, `"argument_len":32`, fmt.Sprintf(`"argument_len":%d`, width), 1)
+		c, logs := newController(t, cfg, senderGrants, host)
+		c.Update([]cplane.Event{localSIDEvent("slice-session", "fd00:1:1:40::")})
+		adv := host.declared(t, cplane.Advertise)
+		if len(adv) != 1 || len(adv[0].AdvertisedRoutes) != 2 || len(logs.lines) != 1 || !logs.has(cplane.LogWarn, fmt.Sprintf("opaquecontroller: argument_len %d", width)) || !strings.Contains(logs.lines[0].msg, "32 bits") {
+			t.Fatalf("width %d: advertisements %v, warnings %v", width, adv, logs.lines)
+		}
 	}
 }

@@ -177,8 +177,7 @@ func checkAdvertise(cfg Config, g cplane.Grants, log func(cplane.LogLevel, strin
 			"and the host advertises only a claimed behavior: register with --behavior 0x%04X", cfg.Behavior, cfg.Behavior)
 	}
 	if cfg.ArgumentLen > 0 && cfg.ArgumentLen < sessionArgBits {
-		return fmt.Errorf("opaquecontroller: argument_len %d cannot carry the %d-bit session argument; use 0 or at least %d",
-			cfg.ArgumentLen, sessionArgBits, sessionArgBits)
+		log(cplane.LogWarn, fmt.Sprintf("opaquecontroller: argument_len %d is too short for the bundled receiver, which writes %d bits into the SID", cfg.ArgumentLen, sessionArgBits))
 	}
 	counts := make(map[netip.Prefix]int, len(cfg.Sessions))
 	for _, s := range cfg.Sessions {
