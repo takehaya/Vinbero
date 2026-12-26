@@ -139,25 +139,21 @@ func sweepBeforeFail(p *PluginOps, fail func(error)) func(error) {
 // sweepDelivered removes what the delivery that just returned condemned.
 func (p *PluginOps) sweepDelivered() { p.groups.sources.delivered(); p.sweepCondemned(false, false) }
 
-// removeUnshownSources runs when a replay is published: a group naming a
-// source the replay did not show in the group's context is removed,
-// whether or not the plugin stated its declaration complete.
-func (p *PluginOps) removeUnshownSources() {
-	t := p.groups.sources
-	if t == nil {
-		return
-	}
+// removeUnshownSources publishes the replay and removes groups naming a
+// source it did not show, even without a complete declaration.
+func (p *PluginOps) removeUnshownSources(epoch uint64) error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	unshown, gen, open := t.published(p.groups.groups)
-	if !open {
-		return
+	unshown, gen, open, err := p.publishInputLocked(epoch)
+	if err != nil || !open {
+		return err
 	}
 	for _, key := range unshown {
 		p.groups.condemn(key, gen)
 	}
-	err := p.removeCondemnedLocked()
-	t.noteRemoval(time.Now(), len(p.groups.condemned), err)
+	err = p.removeCondemnedLocked()
+	p.groups.sources.noteRemoval(time.Now(), len(p.groups.condemned), err)
+	return nil
 }
 
 // settleCondemned removes every condemned group of a plugin whose worker

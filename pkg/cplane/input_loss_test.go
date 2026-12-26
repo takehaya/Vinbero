@@ -2680,3 +2680,47 @@ func TestPendingGroupWhenAReplayReturnsToTheOldRoute(t *testing.T) {
 	publishReplay(t, p)
 	wantOwned(t, p, f)
 }
+
+// The tracker sees a drop before the manager marks the input lost. Even
+// in between, the replay cannot judge a lost path as one it never showed.
+func TestLossBeforePruningLeavesTheReplayUnpublished(t *testing.T) {
+	p, f, d := lossOps(t, lossKeep)
+	a, b := lossRoute(t, "fd00:2::1"), lossRoute(t, "fd00:2::2")
+	tr := d.sources
+	tr.see(a, 1)
+	installVPNGroup(t, p, handVPNRoute(t, d, a, 1))
+	p.beginInputReplay()
+	tr.beginReplay(2)
+	handVPNRoute(t, d, b, 3)
+	epoch, err := p.markInputReady()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.see(a, 4)
+	tr.dropped(a, 4)
+	if err := p.removeUnshownSources(epoch); err == nil || !tr.unpublished {
+		t.Error("published the replay after a drop")
+	}
+	p.noteInputLoss()
+	p.sweepCondemned(false, false)
+	wantOwned(t, p, f, "10.1.0.0/24/1")
+
+	// Another attempt still compares a drop with the installed A.
+	p.beginInputReplay()
+	tr.beginReplay(5)
+	handVPNRoute(t, d, b, 6)
+	if _, err := p.markInputReady(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.removeUnshownSources(epoch); err == nil || !tr.unpublished {
+		t.Error("an old publication pruned a new replay")
+	}
+	tr.see(a, 7)
+	tr.dropped(a, 7)
+	p.noteInputLoss()
+	if err := p.finishInputReplay(); err == nil {
+		t.Error("published a failed replay")
+	}
+	p.sweepCondemned(false, false)
+	wantOwned(t, p, f, "10.1.0.0/24/1")
+}

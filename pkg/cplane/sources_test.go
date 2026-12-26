@@ -1718,7 +1718,9 @@ func TestSourcesSwapDuringAPublicationKeepsShownGroups(t *testing.T) {
 			}
 			tracker.handOver(next)
 		}()
-		p.removeUnshownSources()
+		if err := p.finishInputReplay(); err != nil {
+			t.Fatal(err)
+		}
 		<-done
 		if got := len(p.groups.groups); got != n {
 			t.Fatalf("%d of %d groups left after the publication", got, n)
@@ -1880,4 +1882,12 @@ func TestSourcesReplayAtThePathLimit(t *testing.T) {
 	if len(tr.paths) > tr.limit || !woken || !tr.report() || tr.live(nil, "vpn") {
 		t.Fatalf("after the snapshot: %d paths, limit %d, woken %v, overflowed %v", len(tr.paths), tr.limit, woken, tr.overflowed)
 	}
+}
+
+// published exercises the tracker's judgment alone, including what it
+// would remove if the manager published a replay after a drop.
+func (t *sourceTracker) published(groups map[string]*outputGroup) ([]string, uint64, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.publishLocked(groups)
 }

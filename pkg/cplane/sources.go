@@ -88,6 +88,9 @@ type sourceTracker struct {
 	// handoffs: a path not handed since may be live all the same, and only
 	// the publication tells, so a handoff removes no group for it.
 	unpublished bool
+	// A drop reaches the tracker before the manager marks the input
+	// lost. It already prevents this replay from publishing.
+	replayLost bool
 	// startsQueued counts the replay starts queued to the worker that it
 	// has not handled yet (beginReplay). Such a replay may already have
 	// read a path the tracker has no record of, and hand it in a context
@@ -653,6 +656,9 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 		h = t.handle(key)
 	}
 	t.mu.Lock()
+	if t.unpublished {
+		t.replayLost = true
+	}
 	path := t.paths[h]
 	if !identified {
 		path = nil
@@ -692,7 +698,7 @@ func (t *sourceTracker) dropped(r *v1.PluginRoute, seq uint64) {
 // puts the path in no context tells it nothing when it was not shown the
 // path either. While a replay has not handed the path yet, what the plugin
 // was handed before it counts. The replay's copy is then compared with the
-// drop (hand), and a replay that does not hand the path loses it (published).
+// drop (hand), and a replay that does not hand the path loses it (publishLocked).
 func (p *sourcePath) differs(seq uint64) bool {
 	s := p.seen
 	if s == nil || s.seq != seq {
@@ -1148,7 +1154,7 @@ func (t *sourceTracker) beginReplay(seq uint64) {
 	// groups declared before that one: prior stays.
 	restarted := t.unpublished
 	t.replayStart, t.overflowed = seq, false
-	t.unpublished, t.unordered = true, false
+	t.unpublished, t.unordered, t.replayLost = true, false, false
 	for h, path := range t.paths {
 		if !restarted && len(path.handed) > 0 {
 			path.prior = &handedState{contextKey: path.handedKey, digest: path.handedDigest, gen: path.handedGen}
@@ -1158,15 +1164,14 @@ func (t *sourceTracker) beginReplay(seq uint64) {
 	}
 }
 
-// published runs when a replay was published. An event seen before the
+// publishLocked runs when a replay is published. An event seen before the
 // replay began is in what the replay read, so it no longer restricts a
 // path. It returns the groups naming a source the replay did not show in
 // their context, with a condemnation number newer than every group's stamp.
 // They are judged under the same lock: a closed tracker, whose paths the
 // successor judges, returns false, and one closed right after has judged.
-func (t *sourceTracker) published(groups map[string]*outputGroup) (unshown []string, gen uint64, open bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+// The caller holds t.mu.
+func (t *sourceTracker) publishLocked(groups map[string]*outputGroup) (unshown []string, gen uint64, open bool) {
 	if t.closed {
 		return nil, 0, false
 	}
