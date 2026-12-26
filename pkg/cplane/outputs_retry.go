@@ -133,7 +133,7 @@ func (p *PluginOps) expireWorkLocked(b *keptBounds) error {
 		if p.keptServices == nil {
 			p.keptServices = outputHolds[serviceOutput]{}
 		}
-		err := p.services.selectServices(p.owner, compositionDesired{}, func(k serviceOutput, _ bool) bool {
+		err := p.services.selectServices(p.owner, compositionDesired{}, nil, func(k serviceOutput, _ bool) bool {
 			if _, ok := p.keptServices[k]; !ok {
 				p.keptServices[k] = since
 			}
