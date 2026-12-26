@@ -33,6 +33,9 @@ type Links map[uint32]LinkInfo
 // listLinks lists the host's interfaces; tests replace it.
 var listLinks = netlink.LinkList
 
+// linkByName looks an interface up; tests replace it.
+var linkByName = netlink.LinkByName
+
 // linkDumpAttempts is how many times a link listing the kernel interrupted
 // (a link changed while it ran) is tried.
 const linkDumpAttempts = 5
@@ -62,7 +65,7 @@ func SnapshotLinks() (Links, error) {
 // checking an untagged AC port without dumping every port of the VRF. A
 // missing interface returns an empty map and no error.
 func SnapshotLink(name string) (Links, error) {
-	l, err := netlink.LinkByName(name)
+	l, err := linkByName(name)
 	if errors.As(err, &netlink.LinkNotFoundError{}) {
 		return Links{}, nil
 	}
