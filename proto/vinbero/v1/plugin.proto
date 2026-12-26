@@ -333,7 +333,8 @@ message CplanePluginStat {
   uint64 dropped_events = 4;
   // Restarts counts instances lost to a trap or an overrun budget since
   // the last successful delivery or tick to an instance that had finished
-  // its replay.
+  // its replay, or, when more, the periodic callback's failures since its
+  // last success. The plugin is stopped once it exceeds the limit.
   uint32 restarts = 5;
   // Quarantined counts events the plugin asked the host to stop
   // redelivering.

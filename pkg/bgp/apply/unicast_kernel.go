@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/netip"
+	"os"
 	"slices"
 	"strconv"
 
@@ -251,7 +252,7 @@ func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, er
 		err = a.fib.Add(r)
 		switch {
 		case err == nil:
-			a.unicastInstalledLocked(p, unicastRoute{hop: hop, via: via}, refused)
+			a.unicastInstalledLocked(p, unicastRoute{hop: hop, via: via}, refused, false)
 			a.unicast.setGateways(p, tried)
 			return true, nil
 		case gatewayRefused(err):
@@ -272,6 +273,17 @@ func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, er
 func gatewayRefused(err error) bool {
 	return slices.ContainsFunc([]error{unix.EHOSTUNREACH, unix.ENETUNREACH, unix.ENETDOWN, unix.EINVAL},
 		func(target error) bool { return errors.Is(err, target) })
+}
+
+// writeRetryable reports whether err is a failure of a route write that the
+// same write can get past later: the socket's buffer or the kernel's memory
+// ran short, the request was interrupted or timed out, or the kernel was busy.
+// Any other error, such as a route the netlink library refuses to encode,
+// fails again the same way.
+func writeRetryable(err error) bool {
+	return errors.Is(err, os.ErrDeadlineExceeded) ||
+		slices.ContainsFunc([]error{unix.ENOBUFS, unix.ENOMEM, unix.EAGAIN, unix.EINTR, unix.EBUSY, unix.ETIMEDOUT},
+			func(target error) bool { return errors.Is(err, target) })
 }
 
 // kernelRouteGone writes p's route again after the kernel reported it removed,

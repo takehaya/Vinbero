@@ -632,6 +632,50 @@ func OwnedEntries(ops MapOps, owner bpf.OwnerTag, af Family) ([]Desired, error) 
 	for key := range owned {
 		keys = append(keys, key)
 	}
+	return desiredOf(entries, keys), nil
+}
+
+// EntriesByOwner is OwnedEntries for every owner of a family at once, from
+// one listing of the map and its owners. An entry with no recorded owner is
+// left out.
+func EntriesByOwner(ops MapOps, af Family) (map[bpf.OwnerTag][]Desired, error) {
+	if ops == nil {
+		return nil, errors.New("headend entries by owner: nil map ops")
+	}
+	if af != AFv4 && af != AFv6 {
+		return nil, fmt.Errorf("invalid headend family %d", af)
+	}
+	entries, err := listEntries(ops, af)
+	if err != nil {
+		return nil, err
+	}
+	v := perVRF(ops)
+	list := v.ListHeadendV4OwnerIDs
+	if af == AFv6 {
+		list = v.ListHeadendV6OwnerIDs
+	}
+	owners, err := list()
+	if err != nil {
+		return nil, fmt.Errorf("list %s owners: %w", af, err)
+	}
+	keys := make(map[bpf.OwnerTag][]ID)
+	for key, owner := range owners {
+		if owner != "" {
+			keys[owner] = append(keys[owner], key)
+		}
+	}
+	out := make(map[bpf.OwnerTag][]Desired, len(keys))
+	for owner, held := range keys {
+		if desired := desiredOf(entries, held); len(desired) > 0 {
+			out[owner] = desired
+		}
+	}
+	return out, nil
+}
+
+// desiredOf returns the entries of keys that are present, in key order, as
+// copies in the form a declaration has. It sorts keys.
+func desiredOf(entries map[ID]*bpf.HeadendEntry, keys []ID) []Desired {
 	sortIDs(keys)
 	out := make([]Desired, 0, len(keys))
 	for _, key := range keys {
@@ -642,7 +686,7 @@ func OwnedEntries(ops MapOps, owner bpf.OwnerTag, af Family) ([]Desired, error) 
 		copied := *entry
 		out = append(out, Desired{VRF: key.VRF, TriggerPrefix: key.Prefix, Entry: &copied})
 	}
-	return out, nil
+	return out
 }
 
 // perVRF returns ops as a VRFMapOps: ops itself when it implements one,
