@@ -370,8 +370,8 @@ func collectDesiredEVPN(desired []peerDesired) (map[string]peerDesired, map[bpf.
 			if old.entry.SrcAddr != p.entry.SrcAddr {
 				return nil, nil, fmt.Errorf("ambiguous EVPN peer source")
 			}
-			if p.entry.FloodExclude == 0 {
-				old.entry.FloodExclude = 0
+			if p.entry.Flags&bpf.HeadendFlagFloodExclude == 0 {
+				old.entry.Flags &^= bpf.HeadendFlagFloodExclude
 			}
 			old.macs = append(old.macs, p.macs...)
 			want[key] = old

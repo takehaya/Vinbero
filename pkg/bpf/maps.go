@@ -46,7 +46,7 @@ const (
 //     entry pointing here is a control-plane pointer MAC learning leaves
 //     alone.
 //   - [UnicastPeerIndexBase, +MaxUnicastPeersPerBd): known-unicast peers,
-//     RT2 (End.DT2U) and plugin unicast-only peers (FloodExclude set). They
+//     RT2 (End.DT2U) and plugin unicast-only peers (HeadendFlagFloodExclude set). They
 //     are never flooded to and do not take a flood slot.
 const (
 	MaxBumNexthops       = 32
@@ -103,10 +103,10 @@ var (
 )
 
 // PeerRangeFor is the range a new peer is allocated from: the unicast range
-// for an entry that is never flooded to (FloodExclude), the flood slots
+// for an entry that is never flooded to (HeadendFlagFloodExclude), the flood slots
 // otherwise.
 func PeerRangeFor(entry *HeadendEntry) BdPeerRange {
-	if entry != nil && entry.FloodExclude != 0 {
+	if entry != nil && entry.Flags&HeadendFlagFloodExclude != 0 {
 		return UnicastPeerRange
 	}
 	return FloodPeerRange

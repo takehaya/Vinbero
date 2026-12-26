@@ -962,7 +962,7 @@ func setupAsymmetricIRBEnv(t *testing.T, vlanID uint16, l2Mode vinberov1.Srv6Hea
 
 	if err := h.mapOps.CreateBdPeer(bd200, peerIdx, &HeadendEntry{
 		Mode: uint8(l2Mode), NumSegments: pe2Num,
-		SrcAddr: srcAddr, Segments: pe2Segs, BdId: bd200, FloodExclude: 1,
+		SrcAddr: srcAddr, Segments: pe2Segs, BdId: bd200, Flags: HeadendFlagFloodExclude,
 	}, [ESILen]byte{}, [IPv6AddrLen]byte{}, false); err != nil {
 		t.Fatalf("CreateBdPeer(bd200): %v", err)
 	}

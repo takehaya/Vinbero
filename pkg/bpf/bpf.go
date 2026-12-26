@@ -130,6 +130,12 @@ func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) error 
 			maps:       []string{"headend_v6_map", "headend_v6_owner_map"},
 		},
 		{
+			setting:    "local_prefix",
+			capacity:   entries.LocalPrefix.Capacity,
+			multiplier: 1,
+			maps:       []string{"local_prefix_v4_map", "local_prefix_v6_map"},
+		},
+		{
 			setting:    "headend_l2",
 			capacity:   entries.HeadendL2.Capacity,
 			multiplier: 1,

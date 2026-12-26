@@ -796,6 +796,9 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 		return true
 	}
 
+	// An imported route: it yields to a local prefix of the VRF on the same
+	// prefix, as the VPN routes do (createHeadend). The gates do not.
+	entry.Flags |= bpf.HeadendFlagYieldsLocal
 	createHeadend, _ := a.mupT1STHeadendFns(uePrefix)
 	if err := createHeadend(vrfID, r.Prefix, entry, owner); err != nil {
 		a.logger.Error("install MUP T1ST headend",

@@ -163,7 +163,7 @@ struct headend_entry {
     __u8 segments[MAX_SEGMENTS][IPV6_ADDR_LEN]; // SID list; with policy_id != 0 holds only the per-route service SID(s)
     __u16 bd_id;                            // Bridge Domain ID (for H.Encaps.L2)
     __u8 args_offset;                       // Args byte offset within SID (RFC 9433 Args.Mob.Session)
-    __u8 flood_exclude;                     // 1 = skip this peer in the BUM flood (RT2 unicast End.DT2U); 0 = flooded (default: manual bd_peer / RT3 End.DT2M)
+    __u8 flags;                             // HEADEND_FLAG_* bits; 0 = none
     // ECMP group escape (0 = single-path entry, exactly the pre-ECMP
     // behavior). When set, the dispatcher hashes the inner flow and swaps
     // this entry for ecmp_path_map[{group_id, selected}] before the tail
@@ -173,6 +173,20 @@ struct headend_entry {
     // and every existing zero-initialized entry stays single-path.
     __u32 group_id;
 } __attribute__((packed));
+
+// Bits of headend_entry.flags. Each has a meaning in one kind of entry only,
+// and every reader tests its own bit.
+//
+// HEADEND_FLAG_FLOOD_EXCLUDE (bd_peer_map entries): skip this peer in the BUM
+// flood. RT2 sets it on its unicast End.DT2U peer; manual bd_peer entries and
+// the RT3 End.DT2M peer leave it clear and are flooded.
+#define HEADEND_FLAG_FLOOD_EXCLUDE 0x01
+// HEADEND_FLAG_YIELDS_LOCAL (headend_v4_map / headend_v6_map entries): on the
+// same prefix as a local prefix (local_prefix_v4_map / v6_map), the local
+// prefix wins and the packet goes to the kernel. The BGP import sets it on the
+// routes it writes; an entry without it (an operator's, a plugin's, a MUP
+// gate, or one written by an earlier build) wins that tie.
+#define HEADEND_FLAG_YIELDS_LOCAL  0x02
 
 // Sentinel for headend_entry.args_offset meaning "do not patch Args.Mob.Session".
 // Used by the F-TEID uplink behavior (H.M.GTP4.D_TEID): when the resolved

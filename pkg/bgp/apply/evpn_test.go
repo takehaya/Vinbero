@@ -76,8 +76,8 @@ func TestApplier_EVPNRT2Install(t *testing.T) {
 	if peer.Segments[0] != netip.MustParseAddr("fd00:2:2:d2::").As16() {
 		t.Errorf("bd_peer Segments[0] = %v, want remote DT2U SID", peer.Segments[0])
 	}
-	if peer.FloodExclude != 1 {
-		t.Errorf("RT2 unicast (End.DT2U) peer must be flood-excluded; FloodExclude = %d", peer.FloodExclude)
+	if peer.Flags&bpf.HeadendFlagFloodExclude == 0 {
+		t.Errorf("RT2 unicast (End.DT2U) peer must be flood-excluded; bpf.HeadendFlagFloodExclude = %d", peer.Flags)
 	}
 }
 
@@ -349,8 +349,8 @@ func TestApplier_EVPNRT3Install(t *testing.T) {
 		if p.Segments[0] != netip.MustParseAddr("fd00:2:2:24::").As16() {
 			t.Errorf("RT3 bd_peer Segments[0] = %v, want End.DT2M SID", p.Segments[0])
 		}
-		if p.FloodExclude != 0 {
-			t.Errorf("RT3 BUM (End.DT2M) peer must be flooded; FloodExclude = %d", p.FloodExclude)
+		if p.Flags&bpf.HeadendFlagFloodExclude != 0 {
+			t.Errorf("RT3 BUM (End.DT2M) peer must be flooded; bpf.HeadendFlagFloodExclude = %d", p.Flags)
 		}
 	}
 }
@@ -371,7 +371,7 @@ func TestApplier_EVPNRT3ReadvertiseAndWithdraw(t *testing.T) {
 }
 
 // RT2 (unicast, End.DT2U) and RT3 (BUM, End.DT2M) for the same BD coexist as
-// two distinct bd_peers. The unicast peer is flood-excluded (flood_exclude=1)
+// two distinct bd_peers. The unicast peer is flood-excluded (HeadendFlagFloodExclude set)
 // and owns the reverse-map entry; the BUM peer is flooded and does not write
 // the reverse map (it would collide on the index-less {bd_id, remote-src} key).
 func TestApplier_EVPNRT2AndRT3Coexist(t *testing.T) {

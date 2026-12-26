@@ -20,7 +20,7 @@ func rangeTestPeer(t *testing.T, n int, floodExclude bool) *HeadendEntry {
 	}
 	e := &HeadendEntry{Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: num, SrcAddr: src, Segments: segs, BdId: 100}
 	if floodExclude {
-		e.FloodExclude = 1
+		e.Flags |= HeadendFlagFloodExclude
 	}
 	return e
 }
@@ -30,7 +30,7 @@ func rangeTestSrc(n int) [IPv6AddrLen]byte {
 	return a
 }
 
-// A flood peer takes a flood slot and a FloodExclude (RT2) peer an index of
+// A flood peer takes a flood slot and a HeadendFlagFloodExclude (RT2) peer an index of
 // the unicast range, so 32 of each fit one bridge domain; each range fails
 // on its own with ErrBdPeerRangeFull once full: the 33rd flood peer and the
 // 65th unicast peer.
@@ -79,7 +79,7 @@ func TestBdPeerExplicitIndexChecked(t *testing.T) {
 		{UnicastPeerRange.End(), true}, // past the unicast range
 	} {
 		if err := m.CreateBdPeer(100, c.index, rangeTestPeer(t, 1, c.floodExclude), noESI, noSrc, false); err == nil {
-			t.Errorf("index %d (FloodExclude=%v) was accepted", c.index, c.floodExclude)
+			t.Errorf("index %d (HeadendFlagFloodExclude=%v) was accepted", c.index, c.floodExclude)
 		}
 	}
 	for _, i := range []uint16{7, 8, MaxBumNexthops - 1} {
@@ -378,7 +378,7 @@ func TestXDPProgEndDT2LearnMovesUnicastPointer(t *testing.T) {
 	h.createSidFunctionWithBD("fd00:1:100::10/128", actionEndDT2, bdID)
 	sender, _ := ParseIPv6("fd00:1:1::1")
 	senderIdx := uint16(UnicastPeerIndexBase + 1)
-	e := &HeadendEntry{Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: 1, SrcAddr: sender, FloodExclude: 1}
+	e := &HeadendEntry{Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: 1, SrcAddr: sender, Flags: HeadendFlagFloodExclude}
 	if err := h.mapOps.CreateBdPeer(bdID, senderIdx, e, [ESILen]byte{}, sender, true); err != nil {
 		t.Fatalf("CreateBdPeer: %v", err)
 	}
@@ -412,7 +412,7 @@ func TestXDPProgEndDT2LearnStopsAtTheCap(t *testing.T) {
 	bdID := uint16(100)
 	h.createSidFunctionWithBD("fd00:1:100::10/128", actionEndDT2, bdID)
 	sender, _ := ParseIPv6("fd00:1:1::1")
-	e := &HeadendEntry{Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: 1, SrcAddr: sender, FloodExclude: 1}
+	e := &HeadendEntry{Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: 1, SrcAddr: sender, Flags: HeadendFlagFloodExclude}
 	if err := h.mapOps.CreateBdPeer(bdID, UnicastPeerIndexBase, e, [ESILen]byte{}, sender, true); err != nil {
 		t.Fatalf("CreateBdPeer: %v", err)
 	}

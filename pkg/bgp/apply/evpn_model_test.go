@@ -116,7 +116,7 @@ func (m evpnModel) check(t *testing.T, fh *fakeHeadend, departed map[esMemberKey
 	}
 	got := map[string]bool{}
 	for k, e := range fh.bdPeers {
-		if sid := fmt.Sprint(k.bdID, " ", netip.AddrFrom16(e.Segments[0])); e.FloodExclude == 0 {
+		if sid := fmt.Sprint(k.bdID, " ", netip.AddrFrom16(e.Segments[0])); e.Flags&bpf.HeadendFlagFloodExclude == 0 {
 			if got[sid] {
 				t.Fatalf("two flood peers for %s", sid)
 			}

@@ -1,0 +1,82 @@
+package bpf
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+
+	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
+)
+
+// Bits of HeadendEntry.Flags (HEADEND_FLAG_* in src/core/xdp_prog.h). Each
+// has a meaning in one kind of entry only; readers test their own bit.
+const (
+	// HeadendFlagFloodExclude (bd_peer_map entries): the BUM flood skips
+	// this peer. RT2 sets it on its unicast End.DT2U peer.
+	HeadendFlagFloodExclude uint8 = 0x01
+	// HeadendFlagYieldsLocal (headend_v4_map / headend_v6_map entries): on
+	// the same prefix as a local prefix of the VRF, the local prefix wins
+	// and the packet goes to the kernel. The BGP import sets it on the
+	// routes it writes; an entry without it wins that tie.
+	HeadendFlagYieldsLocal uint8 = 0x02
+)
+
+// ErrLocalPrefixFull is wrapped by PutLocalPrefix when the map of the
+// prefix's family holds as many entries as its capacity.
+var ErrLocalPrefixFull = errors.New("local prefix map full")
+
+// PutLocalPrefix writes prefix as a local prefix of vrfID into
+// local_prefix_v4_map or local_prefix_v6_map: a packet of the VRF to a
+// destination inside it goes to the kernel unless a more specific headend
+// entry, or one of the same prefix without HeadendFlagYieldsLocal, covers it.
+// The local prefix watcher is the maps' only writer.
+func (m *MapOperations) PutLocalPrefix(vrfID uint32, prefix netip.Prefix) error {
+	var err error
+	if prefix.Addr().Is4() {
+		var key *HeadendV4Key
+		if key, err = BuildHeadendV4Key(vrfID, prefix.String()); err == nil {
+			err = m.objs.LocalPrefixV4Map.Update(key, key.Prefixlen, ebpf.UpdateAny)
+		}
+	} else {
+		var key *HeadendV6Key
+		if key, err = BuildHeadendV6Key(vrfID, prefix.String()); err == nil {
+			err = m.objs.LocalPrefixV6Map.Update(key, key.Prefixlen, ebpf.UpdateAny)
+		}
+	}
+	if errors.Is(err, unix.ENOSPC) {
+		// An LPM trie at its capacity refuses a new key with ENOSPC.
+		return fmt.Errorf("local prefix %s of vrf %d: %w", prefix, vrfID, ErrLocalPrefixFull)
+	}
+	if err != nil {
+		return fmt.Errorf("local prefix %s of vrf %d: %w", prefix, vrfID, err)
+	}
+	return nil
+}
+
+// DeleteLocalPrefix removes a local prefix PutLocalPrefix wrote. A prefix
+// the map does not hold is no error.
+func (m *MapOperations) DeleteLocalPrefix(vrfID uint32, prefix netip.Prefix) error {
+	var err error
+	if prefix.Addr().Is4() {
+		var key *HeadendV4Key
+		if key, err = BuildHeadendV4Key(vrfID, prefix.String()); err == nil {
+			err = m.objs.LocalPrefixV4Map.Delete(key)
+		}
+	} else {
+		var key *HeadendV6Key
+		if key, err = BuildHeadendV6Key(vrfID, prefix.String()); err == nil {
+			err = m.objs.LocalPrefixV6Map.Delete(key)
+		}
+	}
+	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("remove local prefix %s of vrf %d: %w", prefix, vrfID, err)
+	}
+	return nil
+}
+
+// LocalPrefixCapacity is how many local prefixes of each family the maps
+// hold at most (settings.entries.local_prefix.capacity).
+func (m *MapOperations) LocalPrefixCapacity() int {
+	return int(m.objs.LocalPrefixV4Map.MaxEntries())
+}

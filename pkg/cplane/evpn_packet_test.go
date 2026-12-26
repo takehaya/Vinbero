@@ -142,7 +142,7 @@ func evpnPacketLifecycle(t *testing.T, onWire bool) {
 					}
 					pk := bpf.BdPeerKey{BdId: 100, Index: value.PeerIndex}
 					peer := peers[pk]
-					if peer == nil || peerOwners[pk] != bpf.OwnerPluginBundle(reg.Name) || peer.NumSegments != 1 || peer.Segments[0] != netip.MustParseAddr("fd00:2::1").As16() || peer.SrcAddr != netip.MustParseAddr("fd00:feed::1").As16() || peer.FloodExclude != 1 {
+					if peer == nil || peerOwners[pk] != bpf.OwnerPluginBundle(reg.Name) || peer.NumSegments != 1 || peer.Segments[0] != netip.MustParseAddr("fd00:2::1").As16() || peer.SrcAddr != netip.MustParseAddr("fd00:feed::1").As16() || peer.Flags&bpf.HeadendFlagFloodExclude == 0 {
 						t.Fatalf("wrong peer %s: %+v", stage, peer)
 					}
 				} else if value != nil || len(owners) != 0 || len(peers) != 0 || len(peerOwners) != 0 {

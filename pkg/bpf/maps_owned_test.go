@@ -281,7 +281,7 @@ func TestBdPeerRemoteInventory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := m.CreateBdPeerAtFreeIndexOwned(100, &HeadendEntry{NumSegments: 1, FloodExclude: 1}, [ESILen]byte{}, [16]byte{}, false, owner)
+	plain, err := m.CreateBdPeerAtFreeIndexOwned(100, &HeadendEntry{NumSegments: 1, Flags: HeadendFlagFloodExclude}, [ESILen]byte{}, [16]byte{}, false, owner)
 	if err != nil {
 		t.Fatal(err)
 	}

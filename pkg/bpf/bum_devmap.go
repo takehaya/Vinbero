@@ -660,7 +660,7 @@ func (s *BumDevmapSync) resolveBDSlotsLocked(bdID uint16, acs []bumAC) ([]bumSlo
 		if err != nil {
 			return slots, false, fmt.Errorf("bd %d: read bd_peer %d: %w", bdID, i, err)
 		}
-		if peer.FloodExclude != 0 || peer.NumSegments < 1 {
+		if peer.Flags&HeadendFlagFloodExclude != 0 || peer.NumSegments < 1 {
 			continue
 		}
 		up, others, disagree, err := s.resolveUplink(acs, vrfs, &peer)

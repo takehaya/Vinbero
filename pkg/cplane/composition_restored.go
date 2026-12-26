@@ -273,7 +273,7 @@ func restoredPeerMatches(p peerDesired, slot bpf.BdPeerKey, e *bpf.HeadendEntry,
 	if e == nil || slot.BdId != p.bd || !bpf.PeerRangeFor(&p.entry).Contains(slot.Index) {
 		return false
 	}
-	if e.NumSegments != p.entry.NumSegments || e.Segments != p.entry.Segments || e.FloodExclude != p.entry.FloodExclude {
+	if e.NumSegments != p.entry.NumSegments || e.Segments != p.entry.Segments || (e.Flags^p.entry.Flags)&bpf.HeadendFlagFloodExclude != 0 {
 		return false
 	}
 	return len(remotes) == 0 || slices.Contains(remotes, p.remote)

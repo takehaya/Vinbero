@@ -948,7 +948,10 @@ func (a *Applier) encapSource() ([16]byte, error) {
 	return loc.Prefix.Masked().Addr().As16(), nil
 }
 
+// createHeadend writes an imported route's entry. Imported routes yield to a
+// local prefix of the VRF on the same prefix (bpf.HeadendFlagYieldsLocal).
 func (a *Applier) createHeadend(vrfID uint32, fam bgp.Family, prefix string, entry *bpf.HeadendEntry, owner bpf.OwnerTag) error {
+	entry.Flags |= bpf.HeadendFlagYieldsLocal
 	switch fam {
 	case bgp.FamilyVPNv4:
 		return a.headend.CreateHeadendV4In(vrfID, prefix, entry, owner)
