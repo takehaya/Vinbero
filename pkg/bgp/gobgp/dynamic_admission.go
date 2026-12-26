@@ -25,27 +25,34 @@ type dynamicAdmission struct {
 
 // ExcludeDynamicAtBoot reserves a pending range or a single address before
 // the first AddDynamicNeighbor. A static address wins even over a host range.
+// A stopped session has nothing to exclude.
 func (s *Session) ExcludeDynamicAtBoot(p netip.Prefix, peer bool) {
 	s.adminMu.Lock()
 	defer s.adminMu.Unlock()
-	if s.admission == nil {
+	s.srvMu.Lock()
+	if s.server != nil && s.admission == nil {
 		s.admission = &dynamicAdmission{
 			split:  make(map[netip.Prefix]bool),
 			groups: make(map[netip.Prefix]string),
 			held:   make(map[netip.Prefix]bool),
 		}
 	}
+	d := s.admission
+	s.srvMu.Unlock()
+	if d == nil {
+		return
+	}
 	if peer {
-		s.admission.held[p] = true
+		d.held[p] = true
 	} else {
-		s.admission.groups[p] = ""
+		d.groups[p] = ""
 	}
 	for bits := p.Bits() - 1; bits >= 0; bits-- {
 		parent := netip.PrefixFrom(p.Addr(), bits).Masked()
-		if s.admission.split[parent] {
+		if d.split[parent] {
 			break
 		}
-		s.admission.split[parent] = true
+		d.split[parent] = true
 	}
 }
 

@@ -49,6 +49,11 @@ type Session struct {
 
 	srvMu  sync.RWMutex
 	server *gobgpsrv.BgpServer
+	// admission is the exclusion state of the server's dynamic ranges, nil
+	// until a start excludes something (ExcludeDynamicAtBoot). The pointer
+	// is guarded by srvMu and detached with server; its maps by adminMu.
+	// Read both through serverAndAdmission.
+	admission *dynamicAdmission
 	// serveDone closes after Serve has published all of its shutdown state.
 	serveDone <-chan struct{}
 	// deferredListenPort is the port StartListening opens, while Start
@@ -87,8 +92,7 @@ type Session struct {
 	// async GoBGP FSM adminStateCh operation converges before a subsequent
 	// UpdatePeer/EnablePeer/DisablePeer observes or overrides it.
 	// Lock order when multiple mutexes are held: adminMu -> policyMu -> dynMu -> srvMu.
-	adminMu   sync.Mutex
-	admission *dynamicAdmission
+	adminMu sync.Mutex
 
 	policyMu            sync.Mutex
 	definedSets         map[bgp.DefinedSetKey]bgp.DefinedSet
@@ -126,6 +130,15 @@ func (s *Session) bgpServer() *gobgpsrv.BgpServer {
 	s.srvMu.RLock()
 	defer s.srvMu.RUnlock()
 	return s.server
+}
+
+// serverAndAdmission is bgpServer with the admission state of that server,
+// read together so that a concurrent Stop cannot detach one between the two
+// reads.
+func (s *Session) serverAndAdmission() (*gobgpsrv.BgpServer, *dynamicAdmission) {
+	s.srvMu.RLock()
+	defer s.srvMu.RUnlock()
+	return s.server, s.admission
 }
 
 // compile-time assertions for the interfaces *Session satisfies.
@@ -296,6 +309,7 @@ func (s *Session) Stop(ctx context.Context) error {
 	srv := s.server
 	serveDone := s.serveDone
 	s.server = nil
+	s.admission = nil
 	s.serveDone = nil
 	s.srvMu.Unlock()
 	s.keyHashMu.Lock()
@@ -313,7 +327,6 @@ func (s *Session) Stop(ctx context.Context) error {
 	clear(s.peerGroups)
 	clear(s.dynamicGroups)
 	clear(s.dynamicRanges)
-	s.admission = nil
 	clear(s.staticPeers)
 	clear(s.unnumberedAddrs)
 	clear(s.pendingUnnumbered)
@@ -975,11 +988,11 @@ func (s *Session) DisablePeer(ctx context.Context, neighbor, communication strin
 func (s *Session) DeletePeer(ctx context.Context, neighbor string) error {
 	s.adminMu.Lock()
 	defer s.adminMu.Unlock()
-	srv := s.bgpServer()
+	srv, adm := s.serverAndAdmission()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
-	if held, err := s.admission.releasePeer(ctx, srv, neighbor); held {
+	if held, err := adm.releasePeer(ctx, srv, neighbor); held {
 		return err
 	}
 	if s.deletePendingUnnumbered(neighbor) {

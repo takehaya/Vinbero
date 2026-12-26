@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 	"testing"
+	"time"
 
 	gobgpapi "github.com/osrg/gobgp/v4/api"
 	"go.uber.org/zap"
@@ -83,4 +84,35 @@ func TestDynamicAdmissionNestedExclusions(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(host, "")
+}
+
+// Deleting pending ranges while Stop runs reads the admission state with
+// the server it belongs to, so Stop cannot detach one between the reads.
+// Run with -race.
+func TestDynamicAdmissionDeleteDuringStop(t *testing.T) {
+	ctx := context.Background()
+	hub := NewSession(zap.NewNop())
+	if err := hub.Start(ctx, bgp.GlobalConfig{LocalASN: 65480, RouterID: "198.51.100.80", ListenPort: -1}); err != nil {
+		t.Fatal(err)
+	}
+	var pending []string
+	for i := 1; i <= 32; i++ {
+		p := netip.PrefixFrom(netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}), 32)
+		hub.ExcludeDynamicAtBoot(p, false)
+		pending = append(pending, p.String())
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for _, p := range pending {
+			if err := hub.DeleteDynamicNeighbor(ctx, p, "gone"); err != nil {
+				return
+			}
+		}
+	}()
+	time.Sleep(200 * time.Microsecond)
+	if err := hub.Stop(ctx); err != nil {
+		t.Error(err)
+	}
+	<-done
 }
