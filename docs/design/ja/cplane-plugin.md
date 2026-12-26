@@ -944,7 +944,7 @@ host が書いた入力の buffer は呼び出しが返った後に、`handle_ev
 status の buffer は host が写した後に、host が guest の `free` を呼んで返します。
 guest はどちらも解放しません。同じ領域を 2 回 `free` すると、free list を持つ
 allocator は同じ番地を 2 か所に渡します。
-呼び出しが失敗した後 (trap、exit、時間切れ) は、host は `free` も含めて guest を
+呼び出しが失敗した後 (trap、exit、時間切れ、呼び出し元の取り消し) は、host は `free` も含めて guest を
 二度と呼ばず、instance は失敗した状態になります。
 
 guest が export するもの。
@@ -1482,7 +1482,7 @@ grants を誤読しても宣言が拒否されるだけで、書ける範囲は�
 WASM の guest の `configure` が 0 以外を返すと、登録は `INVALID_ARGUMENT` で拒否され、
 error には guest が `configure` の中で最後に出した warning か error の log の行が
 有効な UTF-8 の 512 byte 以内で入ります (Go SDK は `Configure` が返した error を log に出します)。
-log の rate limit でその行が log に出なかったときも同じで、制御文字、書式文字 (Cf)、行と段落の区切り文字は空白に変わります。
+log の rate limit でその行が log に出なかったときも同じで、制御文字、書式文字、行と段落の区切り文字は空白に変わります。
 trap したか時間切れになった `configure` は `INTERNAL` で、その error にも同じ行が入ります。
 native の controller の error はそのまま入ります。
 
