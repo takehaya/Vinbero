@@ -8,18 +8,21 @@ option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 
 // VrfBgpService binds a VRF to its BGP route-target policy across all
 // supported address families (L3VPN VPNv4 / VPNv6, EVPN, MUP IPv4 /
-// IPv6, and registered RD-bearing opaque families). A received route is
-// accepted only when one of its route targets matches the binding's
-// per-family import RTs; advertised routes carry the per-family export
-// RTs. default_locator names the locator the VRF's local Endpoint SIDs are
+// IPv6, and registered RD-bearing opaque families). Per-family import RTs
+// select the VRFs a received route enters; a VPN family with no binding
+// defaults to the global VRF. MUP filters session routes only when the
+// family is bound and mup_default_allow is false. Plugin input grants select
+// RD-bearing opaque routes by RT independently of these bindings.
+// Advertised routes carry the binding's per-family export RTs.
+// default_locator names the locator the VRF's local Endpoint SIDs are
 // allocated from.
 //
-// VrfBgpBind creates the VRF object in VrfService if absent. When L3VPN
-// auto-advertise is on and redistribute is non-empty, the VRF's Linux VRF
-// device must exist and (when endpoint_behavior is 0) default_locator must
-// be registered in LocatorService. When EVPN auto-advertise is on and the
-// binding exports EVPN route targets, default_locator must be registered in
-// LocatorService once a bridge is attached via VrfService.VrfBridgeAttach.
+// VrfBgpBind creates the VRF object in VrfService if absent. With
+// auto-advertise on, L3 export of a binding with redistribute requires an RD,
+// a Linux VRF device and (unless endpoint_behavior claims a SID) a registered
+// default_locator; EVPN bridge export requires an RD and a registered
+// default_locator. Binding while a bridge is attached checks both; attaching
+// the bridge afterwards can succeed with export disabled and a warning.
 //
 // API surface is the primary operator interface. YAML config (in
 // pkg/config/) is a thin bootstrap form; runtime changes go through
