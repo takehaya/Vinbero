@@ -3,7 +3,8 @@ package cplane
 import (
 	"testing"
 
-	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // A composition output's segment list follows the headend entry's rule:
@@ -41,19 +42,37 @@ func TestOutputSegmentsTakeAPackedContainerAfterTheFirst(t *testing.T) {
 	}
 }
 
-// An EVPN forward output is a BD peer sent with H.Encaps.L2, which takes
-// at most 9 segments (bpf.MaxHeadendSegments); an H.Encaps output takes 10.
-func TestOutputEntrySegmentLimitByMode(t *testing.T) {
+// A tc-mode bridge domain can flood to a peer with all ten segments.
+// The XDP headroom limit must not prevent the composition from applying.
+func TestCompositionEVPNTenSegmentsWarns(t *testing.T) {
+	p, maps := compositionOps(t)
+	core, logs := observer.New(zap.WarnLevel)
+	p.logger = zap.New(core)
 	ten := []string{"fd00::1", "fd00::2", "fd00::3", "fd00::4", "fd00::5", "fd00::6", "fd00::7", "fd00::8", "fd00::9", "fd00::a"}
-	l2 := uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
-	l3 := uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS)
-	if _, err := outputEntry(ten[:9], "fd00::99", l2); err != nil {
-		t.Errorf("H.Encaps.L2 with 9 segments: %v", err)
+	m := evpnUpdateSet(1, ten...)
+	v := m.EvpnForwards[0]
+	v.Mac, v.Flood = "", true
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := outputEntry(ten, "fd00::99", l2); err == nil {
-		t.Error("H.Encaps.L2 with 10 segments accepted")
+	if len(maps.peerEntries) != 1 {
+		t.Fatalf("want one flood peer, got %v", maps.peerEntries)
 	}
-	if _, err := outputEntry(ten, "fd00::99", l3); err != nil {
-		t.Errorf("H.Encaps with 10 segments: %v", err)
+	for _, entry := range maps.peerEntries {
+		if entry.NumSegments != 10 || entry.FloodExclude != 0 {
+			t.Fatalf("want all ten segments on a flood peer, got %+v", entry)
+		}
+	}
+	m.DesiredRevision++
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	if logs.FilterField(zap.Int("limit", 9)).Len() != 1 {
+		t.Errorf("want one warning about XDP headroom, got %v", logs.All())
+	}
+	m.DesiredRevision++
+	v.Segments = append(ten, "fd00::b")
+	if err := putComposition(p, m); err == nil {
+		t.Error("accepted 11 segments")
 	}
 }

@@ -513,7 +513,11 @@ service BdPeerService {
 message BdPeer {
   uint32 bd_id = 1; // Bridge Domain ID this peer belongs to, 1-65535
   string src_addr = 2; // Outer IPv6 source address for SRv6 encap
-  repeated string segments = 3; // Segment list to reach this PE: 1-9 IPv6 addresses with H_ENCAPS_L2, 1-10 with H_ENCAPS_L2_RED or a plugin slot (whose BUM copies in an xdp-mode BD take 9 at most)
+  // 1-10 IPv6 addresses. With 10, H_ENCAPS_L2 exceeds the usual XDP
+  // headroom for unicast and BUM copies, but tc can still flood to this
+  // peer. H_ENCAPS_L2_RED fits all 10. A plugin slot uses H_ENCAPS_L2
+  // for BUM copies.
+  repeated string segments = 3;
   // Headend mode: H_ENCAPS_L2 (also when UNSPECIFIED), H_ENCAPS_L2_RED, or
   // a headend_l2 plugin slot (16-31), which unicast frames to this peer
   // are sent through. The slot is not checked for a plugin: until one is

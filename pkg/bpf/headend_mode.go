@@ -95,7 +95,8 @@ func ValidateHeadendMode(mapType string, mode uint32) error {
 // headendModeEncapsL2 is H_ENCAPS_L2.
 const headendModeEncapsL2 = 3
 
-// MaxHeadendSegments is how many segments an entry with mode can carry.
+// MaxHeadendSegments is how many segments XDP can carry in this mode.
+// A BD peer can still take MaxSegments for flooding in tc mode.
 // H.Insert (non-reduced) also writes the original destination into the
 // SRH, so it takes one less than the SRH holds and drops every packet of
 // an entry with more. H.Encaps.L2 puts an Ethernet header, an IPv6 header

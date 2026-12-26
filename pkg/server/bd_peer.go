@@ -11,14 +11,16 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"go.uber.org/zap"
 )
 
 type BdPeerServer struct {
 	mapOps *bpf.MapOperations
+	logger *zap.Logger
 }
 
 func NewBdPeerServer(mapOps *bpf.MapOperations) *BdPeerServer {
-	return &BdPeerServer{mapOps: mapOps}
+	return &BdPeerServer{mapOps: mapOps, logger: zap.NewNop()}
 }
 
 func (s *BdPeerServer) BdPeerCreate(
@@ -178,7 +180,12 @@ func (s *BdPeerServer) createPeer(peer *v1.BdPeer) error {
 	// peer the operator already created with the same entry and ESI keeps
 	// its slot: a repeated create succeeds without taking another one,
 	// which would send each BUM frame to the peer once more.
-	_, _, err = s.mapOps.CreateOperatorBdPeer(entry.BdId, entry, esi, remoteSrc)
+	index, _, err := s.mapOps.CreateOperatorBdPeer(entry.BdId, entry, esi, remoteSrc)
+	if limit := bpf.MaxHeadendSegments(uint32(entry.Mode)); err == nil && int(entry.NumSegments) > limit {
+		s.logger.Warn("BD peer exceeds H.Encaps.L2 headroom in XDP: unicast and XDP flood copies can be dropped, but tc can still flood to this peer",
+			zap.Uint16("bd_id", entry.BdId), zap.Uint16("index", index),
+			zap.Int("segments", int(entry.NumSegments)), zap.Int("limit", limit))
+	}
 	return err
 }
 

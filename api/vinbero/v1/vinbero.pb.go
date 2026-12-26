@@ -3469,9 +3469,13 @@ type BdPeer struct {
 	sizeCache     protoimpl.SizeCache
 	unknownFields protoimpl.UnknownFields
 
-	BdId     uint32   `protobuf:"varint,1,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`         // Bridge Domain ID this peer belongs to, 1-65535
-	SrcAddr  string   `protobuf:"bytes,2,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"` // Outer IPv6 source address for SRv6 encap
-	Segments []string `protobuf:"bytes,3,rep,name=segments,proto3" json:"segments,omitempty"`              // Segment list to reach this PE: 1-9 IPv6 addresses with H_ENCAPS_L2, 1-10 with H_ENCAPS_L2_RED or a plugin slot (whose BUM copies in an xdp-mode BD take 9 at most)
+	BdId    uint32 `protobuf:"varint,1,opt,name=bd_id,json=bdId,proto3" json:"bd_id,omitempty"`         // Bridge Domain ID this peer belongs to, 1-65535
+	SrcAddr string `protobuf:"bytes,2,opt,name=src_addr,json=srcAddr,proto3" json:"src_addr,omitempty"` // Outer IPv6 source address for SRv6 encap
+	// 1-10 IPv6 addresses. With 10, H_ENCAPS_L2 exceeds the usual XDP
+	// headroom for unicast and BUM copies, but tc can still flood to this
+	// peer. H_ENCAPS_L2_RED fits all 10. A plugin slot uses H_ENCAPS_L2
+	// for BUM copies.
+	Segments []string `protobuf:"bytes,3,rep,name=segments,proto3" json:"segments,omitempty"`
 	// Headend mode: H_ENCAPS_L2 (also when UNSPECIFIED), H_ENCAPS_L2_RED, or
 	// a headend_l2 plugin slot (16-31), which unicast frames to this peer
 	// are sent through. The slot is not checked for a plugin: until one is
