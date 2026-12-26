@@ -6,6 +6,16 @@ import (
 	"testing"
 )
 
+// outerLocator contains addCommitLocator's addresses without being able to
+// hold their bindings: a classic locator over fd00:aaaa::/32.
+func outerLocator() *Locator {
+	return &Locator{
+		Name: "outer", Prefix: netip.MustParsePrefix("fd00:aaaa::/32"),
+		BlockLen: 32, NodeLen: 0, FunctionLen: 32, ArgumentLen: 64,
+		Behavior: BehaviorClassic, FunctionAutoStart: 1, FunctionAutoEnd: 0xffff,
+	}
+}
+
 func addCommitLocator() *Locator {
 	return &Locator{
 		Name:              "loc1",
@@ -65,13 +75,8 @@ func TestManager_AddAndCommit(t *testing.T) {
 			t.Fatalf("allocate the owner's SID: %v", err)
 		}
 		// A locator that contains the address but cannot hold its binding.
-		outer := &Locator{
-			Name: "outer", Prefix: netip.MustParsePrefix("fd00:aaaa::/32"),
-			BlockLen: 32, NodeLen: 0, FunctionLen: 32, ArgumentLen: 64,
-			Behavior: BehaviorClassic, FunctionAutoStart: 1, FunctionAutoEnd: 0xffff,
-		}
 		outerFn := uint32(0xb002c001)
-		if _, err := m.AddAndCommit(outer, []SIDClaim{{Function: outerFn}}, nil); err != nil {
+		if _, err := m.AddAndCommit(outerLocator(), []SIDClaim{{Function: outerFn}}, nil); err != nil {
 			t.Fatalf("add the outer locator: %v", err)
 		}
 		if _, _, err := m.AllocateSID("outer", &outerFn); !errors.Is(err, ErrFunctionInUse) {
@@ -80,6 +85,43 @@ func TestManager_AddAndCommit(t *testing.T) {
 		m.ReleaseSID(sid)
 		if _, _, err := m.AllocateSID("outer", &outerFn); err != nil {
 			t.Fatalf("the occupation outlived the binding: %v", err)
+		}
+	})
+
+	t.Run("an occupation without a binding at the address is not recorded", func(t *testing.T) {
+		m := NewManager()
+		if _, err := m.AddAndCommit(addCommitLocator(), []SIDClaim{{Function: 0xc009}}, nil); err != nil {
+			t.Fatalf("AddAndCommit: %v", err)
+		}
+		if len(m.occupied) != 0 {
+			t.Errorf("an occupation with no binding to release it was recorded: %v", m.occupied)
+		}
+	})
+
+	t.Run("deleting a locator drops the occupations it holds", func(t *testing.T) {
+		m := NewManager()
+		if _, err := m.AddAndCommit(addCommitLocator(), nil, nil); err != nil {
+			t.Fatalf("add the owner: %v", err)
+		}
+		ownerFn := uint32(0xc001)
+		if _, _, err := m.AllocateSID("loc1", &ownerFn); err != nil {
+			t.Fatalf("allocate the owner's SID: %v", err)
+		}
+		if _, err := m.AddAndCommit(outerLocator(), []SIDClaim{{Function: 0xb002c001}}, nil); err != nil {
+			t.Fatalf("add the outer locator: %v", err)
+		}
+		if len(m.occupied) == 0 {
+			t.Fatal("the occupation was not recorded")
+		}
+		if err := m.Delete("outer", false); err != nil {
+			t.Fatalf("delete the outer locator: %v", err)
+		}
+		for sid, list := range m.occupied {
+			for _, o := range list {
+				if o.LocatorName == "outer" {
+					t.Errorf("the deleted locator's occupation at %s survived", sid)
+				}
+			}
 		}
 	})
 

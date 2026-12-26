@@ -224,7 +224,12 @@ func (m *Manager) claimLocked(e *managerEntry, claims []SIDClaim) (bound []netip
 		}
 		if !c.Bind {
 			// A nested locator covers the address but does not own its
-			// binding: the occupation goes back with that binding.
+			// binding: the occupation goes back with that binding. Without
+			// one (it went since the take-in was decided) nothing would
+			// release it, so it stays as Occupy's.
+			if _, bound := m.bindings.Lookup(sid); !bound {
+				continue
+			}
 			m.occupied[sid] = append(m.occupied[sid], occupation{LocatorName: e.loc.Name, Function: c.Function})
 			occupied = append(occupied, occupationAt{sid: sid, name: e.loc.Name, fn: c.Function})
 			continue
@@ -371,6 +376,7 @@ func (m *Manager) DeleteAndCommit(name string, force bool, commit func() error) 
 		}
 	}
 	delete(m.entries, name)
+	m.dropOccupationsOfLocked(name)
 	return nil
 }
 
@@ -500,6 +506,24 @@ func (m *Manager) releaseOccupiedLocked(name string, function uint32) {
 		return
 	}
 	e.alloc.Release(function)
+}
+
+// dropOccupationsOfLocked forgets every function the locator name kept in
+// use for another locator's address: its allocator goes with the locator.
+func (m *Manager) dropOccupationsOfLocked(name string) {
+	for sid, list := range m.occupied {
+		kept := list[:0]
+		for _, o := range list {
+			if o.LocatorName != name {
+				kept = append(kept, o)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m.occupied, sid)
+			continue
+		}
+		m.occupied[sid] = kept
+	}
 }
 
 // releaseOccupationsLocked gives back the functions other locators kept in
