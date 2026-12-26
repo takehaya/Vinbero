@@ -864,3 +864,27 @@ func TestDeleteVrfIgnoresNamesRecordedOnAnotherTable(t *testing.T) {
 		})
 	}
 }
+
+// A VRF adopted under an altname that is a format template to the kernel
+// ('%') is not made again under that name once its device is gone.
+func TestCreateVrf_RecordedTemplateNameIsNotMadeAgain(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	live := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "live-vtpl"}, Table: 210}
+	if err := netlink.LinkAdd(live); err != nil {
+		t.Skipf("kernel lacks the vrf module: %v", err)
+	}
+	if err := netlink.LinkAddAltName(live, "rv%d"); err != nil {
+		t.Skipf("altname: %v", err)
+	}
+	createVrfOrSkip(t, m, "rv%d", 210, false)
+	if err := netlink.LinkDel(live); err != nil {
+		t.Fatalf("LinkDel: %v", err)
+	}
+	if _, err := m.CreateVrf("rv%d", 210, nil, nil, false); err == nil || !strings.Contains(err.Error(), "altname") {
+		t.Errorf("CreateVrf of the recorded template name: %v, want a refusal that names the altname", err)
+	}
+	if l, err := netlink.LinkByName("rv0"); err == nil {
+		t.Errorf("left the device %s (ifindex %d)", l.Attrs().Name, l.Attrs().Index)
+	}
+}

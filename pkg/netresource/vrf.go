@@ -37,6 +37,16 @@ func refuseTemplateName(kind, name string) error {
 	return fmt.Errorf("%s %s: the kernel reads a '%%' in a new device name as a format template (a number replaces it), so the device would not have that name; use a name without '%%'", kind, name)
 }
 
+// refuseRecordedTemplateName refuses to make the device of a recorded name
+// with a '%': only a record adopted under such an altname has one, and
+// LinkAdd would make a device under another name.
+func refuseRecordedTemplateName(kind, name string) error {
+	if !strings.ContainsRune(name, '%') {
+		return nil
+	}
+	return fmt.Errorf("%s %s is gone, and a new device cannot take the name: the kernel reads its '%%' as a format template. Create a %s device with %s as an altname, or remove the %s from the config and delete it", kind, name, kind, name, kind)
+}
+
 // CreateVrf creates (or idempotently adopts) the kernel VRF device and
 // persists it. On a persist failure the kernel device and the in-memory
 // record are NOT rolled back: the error is returned with the device's
@@ -360,6 +370,9 @@ func (m *ResourceManager) ensureVrfInState(name string, tableID uint32, plan mem
 // it added, and on a failure those whose removal failed. records are the
 // tracked VRFs (checkTable, which runs before the device is made).
 func (m *ResourceManager) createVrfNetlink(records []ManagedVrf, name string, tableID uint32, plan *memberPlan, enableL3mdevRule, noUnreachableDefault bool) (uint32, []string, error) {
+	if err := refuseRecordedTemplateName("VRF", name); err != nil {
+		return 0, nil, err
+	}
 	mayClose, err := m.checkTable(records, name, tableID, plan.portNames(), noUnreachableDefault)
 	if err != nil {
 		return 0, nil, fmt.Errorf("VRF %s: %w", name, err)
