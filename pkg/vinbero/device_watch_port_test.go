@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -18,9 +19,8 @@ type fakeMACForgetter struct {
 	probe []uint32
 	calls [][]uint32
 	err   error // returned by the next call
-	// circuitProbe and circuitCalls are the same for ForgetCircuitMACs.
-	circuitProbe []circuitBD
-	circuitCalls [][]circuitBD
+	// circuitCalls records the circuits of each ForgetCircuitMACs call.
+	circuitCalls [][]netlinkwatch.CircuitPort
 }
 
 func (f *fakeMACForgetter) ForgetPortMACs(lost func(uint32) bool) (int, error) {
@@ -36,16 +36,9 @@ func (f *fakeMACForgetter) ForgetPortMACs(lost func(uint32) bool) (int, error) {
 	return len(picked), err
 }
 
-// ForgetCircuitMACs records the circuits of circuitProbe that gone selected.
-func (f *fakeMACForgetter) ForgetCircuitMACs(gone func(bdID uint16, oif uint32) bool) (int, error) {
-	var picked []circuitBD
-	for _, c := range f.circuitProbe {
-		if gone(c.bd, c.ifindex) {
-			picked = append(picked, c)
-		}
-	}
-	f.circuitCalls = append(f.circuitCalls, picked)
-	return len(picked), nil
+// ForgetCircuitMACs records the circuits it is given.
+func (f *fakeMACForgetter) ForgetCircuitMACs(circuits ...netlinkwatch.CircuitPort) {
+	f.circuitCalls = append(f.circuitCalls, circuits)
 }
 
 func newPortLossVinbero(t *testing.T) (*Vinbero, *fakeL2Maps, *fakeMACForgetter) {
@@ -291,7 +284,6 @@ func TestLinkWatcherRetriesAFailedFlushOfADeletedCircuit(t *testing.T) {
 func TestRemovedCircuitsForgetTheirMACs(t *testing.T) {
 	v, l2Maps, f := newPortLossVinbero(t)
 	v.l2.forgetMACs = v.forgetCircuitMACs
-	f.circuitProbe = []circuitBD{{7, 100}, {7, 200}, {8, 100}}
 
 	l2Maps.failDel = true
 	if err := v.l2.Delete(7, 10); err == nil {
@@ -304,7 +296,7 @@ func TestRemovedCircuitsForgetTheirMACs(t *testing.T) {
 	if _, err := v.l2.Flush(); err != nil {
 		t.Fatal(err)
 	}
-	want := [][]circuitBD{{{7, 100}}, {{7, 200}}}
+	want := [][]netlinkwatch.CircuitPort{{{Ifindex: 7, BdID: 100}}, {{Ifindex: 7, BdID: 200}}}
 	if !reflect.DeepEqual(f.circuitCalls, want) {
 		t.Errorf("forgot %v, want %v", f.circuitCalls, want)
 	}

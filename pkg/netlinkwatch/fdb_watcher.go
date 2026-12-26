@@ -143,6 +143,11 @@ type FDBWatcher struct {
 	fdbFullMu     sync.Mutex
 	fdbFull       bool
 	fdbRefusalSeq uint64
+	// circuitMu guards goneCircuits, the removed L2 circuits whose MACs
+	// wait for runCircuitForget, and circuitWake, which wakes it.
+	circuitMu    sync.Mutex
+	goneCircuits map[CircuitPort]struct{}
+	circuitWake  chan struct{}
 }
 
 // NewFDBWatcher creates a new FDB watcher
@@ -284,6 +289,10 @@ func (w *FDBWatcher) Start(ctx context.Context) error {
 
 	w.wg.Go(func() {
 		w.runLearnCapRecount(ctx)
+	})
+
+	w.wg.Go(func() {
+		w.runCircuitForget(ctx)
 	})
 
 	// Start aging timer if configured
@@ -933,13 +942,85 @@ func (w *FDBWatcher) ForgetPortMACs(lost func(oif uint32) bool) (int, error) {
 	return w.forgetLearned(lost, nil)
 }
 
-// ForgetCircuitMACs does what ForgetPortMACs does for the MACs of the bridge
-// domains and ports gone selects: L2 circuits removed while their interface
-// stays. The MACs the port learned for its other circuits' bridge domains
-// stay; another circuit of the same bridge domain on that port learns its
-// MACs again from its next frames.
-func (w *FDBWatcher) ForgetCircuitMACs(gone func(bdID uint16, oif uint32) bool) (int, error) {
-	return w.forgetLearned(func(uint32) bool { return true }, gone)
+// CircuitPort is the port and the bridge domain of an L2 circuit, which the
+// MACs learned on it carry in fdb_map.
+type CircuitPort struct {
+	Ifindex uint32
+	BdID    uint16
+}
+
+// ForgetCircuitMACs queues for removal the MACs of the given circuits, L2
+// circuits removed while their interface stays, and returns at once. A
+// goroutine of the watcher removes and withdraws them as ForgetPortMACs does,
+// in one scan of fdb_map for every circuit queued until it gets to them, so
+// a request that removes many circuits does not cost a scan each. The MACs
+// the port learned for its other circuits' bridge domains stay; another
+// circuit of the same bridge domain on that port learns its MACs again from
+// its next frames. Before Start and after Stop nothing removes them: they
+// are left to ageing.
+func (w *FDBWatcher) ForgetCircuitMACs(circuits ...CircuitPort) {
+	w.circuitMu.Lock()
+	defer w.circuitMu.Unlock()
+	if w.goneCircuits == nil {
+		w.goneCircuits = make(map[CircuitPort]struct{}, len(circuits))
+	}
+	for _, c := range circuits {
+		w.goneCircuits[c] = struct{}{}
+	}
+	select {
+	case w.circuitWakeLocked() <- struct{}{}:
+	default: // a pass is due already
+	}
+}
+
+// circuitWakeLocked returns the channel that wakes runCircuitForget. The
+// caller holds circuitMu.
+func (w *FDBWatcher) circuitWakeLocked() chan struct{} {
+	if w.circuitWake == nil {
+		w.circuitWake = make(chan struct{}, 1)
+	}
+	return w.circuitWake
+}
+
+// runCircuitForget removes the MACs of the queued circuits each time
+// ForgetCircuitMACs wakes it.
+func (w *FDBWatcher) runCircuitForget(ctx context.Context) {
+	w.circuitMu.Lock()
+	wake := w.circuitWakeLocked()
+	w.circuitMu.Unlock()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.done:
+			return
+		case <-wake:
+			w.forgetQueuedCircuits()
+		}
+	}
+}
+
+// forgetQueuedCircuits removes, in one pass, the MACs of the circuits
+// queued so far. A failure is logged: the MACs it did not remove are left
+// to ageing.
+func (w *FDBWatcher) forgetQueuedCircuits() {
+	w.circuitMu.Lock()
+	gone := w.goneCircuits
+	w.goneCircuits = nil
+	w.circuitMu.Unlock()
+	if len(gone) == 0 {
+		return
+	}
+	n, err := w.forgetLearned(func(uint32) bool { return true }, func(bd uint16, oif uint32) bool {
+		_, ok := gone[CircuitPort{Ifindex: oif, BdID: bd}]
+		return ok
+	})
+	if err != nil {
+		w.logger.Warn("forget the MACs learned on removed L2 circuits; those left stay until ageing", zap.Error(err))
+	}
+	if n > 0 {
+		w.logger.Info("Forgot the MACs learned on removed L2 circuits", zap.Int("count", n), zap.Int("circuits", len(gone)))
+	}
 }
 
 // forgetLearned removes the learned local MACs on the ports lost selects,

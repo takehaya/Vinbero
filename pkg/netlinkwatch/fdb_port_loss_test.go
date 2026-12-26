@@ -1,6 +1,7 @@
 package netlinkwatch
 
 import (
+	"context"
 	"errors"
 	"net"
 	"slices"
@@ -172,15 +173,49 @@ func TestForgetCircuitMACsKeepsOtherBridgeDomains(t *testing.T) {
 	w.neighList = func(int, int) ([]netlink.Neigh, error) {
 		return []netlink.Neigh{{LinkIndex: 5, MasterIndex: 10, HardwareAddr: net.HardwareAddr(held.Mac[:]), State: netlink.NUD_REACHABLE}}, nil
 	}
-	n, err := w.ForgetCircuitMACs(func(bd uint16, oif uint32) bool { return bd == 100 && oif == 5 })
-	if n != 1 || err != nil {
-		t.Fatalf("ForgetCircuitMACs = %d, %v; want 1, nil", n, err)
-	}
+	w.ForgetCircuitMACs(CircuitPort{Ifindex: 5, BdID: 100})
+	w.forgetQueuedCircuits()
 	want := []macEvent{{bdID: 100, mac: net.HardwareAddr(learned.Mac[:]).String()}}
 	if !slices.Equal(sink.events, want) {
 		t.Errorf("sink events = %+v, want %+v", sink.events, want)
 	}
 	if !slices.Equal(ops.onPort[5], []bpf.FdbKey{held, otherBD}) || len(ops.onPort[6]) != 1 {
 		t.Errorf("left %v, want the held MAC, the other BD's and the other port's", ops.onPort)
+	}
+}
+
+// The circuits queued before a pass are removed in one scan of fdb_map, and
+// a pass with nothing queued scans nothing.
+func TestForgetCircuitMACsQueuesForOneScan(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink)
+	a := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 1}}
+	b := bpf.FdbKey{BdId: 200, Mac: [6]byte{2, 0, 0, 0, 0, 2}}
+	ops.onPort = map[uint32][]bpf.FdbKey{5: {a}, 6: {b}}
+	scans := 0
+	ops.findHook = func() { scans++ }
+	w.ForgetCircuitMACs(CircuitPort{Ifindex: 5, BdID: 100})
+	w.ForgetCircuitMACs(CircuitPort{Ifindex: 6, BdID: 200})
+	w.forgetQueuedCircuits()
+	w.forgetQueuedCircuits()
+	if scans != 1 || len(sink.events) != 2 || len(ops.onPort[5])+len(ops.onPort[6]) != 0 {
+		t.Errorf("%d scans, events %+v, left %v; want one scan removing both", scans, sink.events, ops.onPort)
+	}
+}
+
+// Started, the watcher removes the queued circuits' MACs on its own.
+func TestForgetCircuitMACsRunsAfterStart(t *testing.T) {
+	sink := newChanMACSink()
+	w, ops := newSinkTestWatcher(nil)
+	w.AddMACSink(sink)
+	w.subscribe = func(chan<- netlink.NeighUpdate, <-chan struct{}, netlink.NeighSubscribeOptions) error { return nil }
+	ops.onPort = map[uint32][]bpf.FdbKey{5: {{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 1}}}}
+	if err := w.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer w.Stop()
+	w.ForgetCircuitMACs(CircuitPort{Ifindex: 5, BdID: 100})
+	if got := sink.next(t); got.added || got.bdID != 100 {
+		t.Errorf("event %+v, want the withdraw of the circuit's MAC", got)
 	}
 }
