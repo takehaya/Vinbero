@@ -13,10 +13,9 @@
 // verifier then refuses any program store into them, a plugin's included,
 // however the plugin derives the pointer. Syscall writes from the control
 // plane still succeed. Maps vinbero's programs write (fdb_map learning, the
-// per-CPU tailcall_ctx_map), headend_l2_ext_map (passed by value pointer to
-// the global tc_bum_clone_slot) and sr_policy_map lack it; the validator alone
-// checks those. TestReadOnlyMapsCarryRdonlyProg keeps this in step with
-// pkg/bpf/maps.go.
+// per-CPU tailcall_ctx_map) and headend_l2_ext_map (passed by value pointer to
+// the global tc_bum_clone_slot) lack it; the validator alone checks those.
+// TestReadOnlyMapsCarryRdonlyProg keeps this in step with pkg/bpf/maps.go.
 
 // SID Function map (IPv6 LPM Trie)
 // Key: IPv6 prefix (trigger_prefix)
@@ -226,6 +225,7 @@ struct {
     __type(key, __u32);
     __type(value, struct sr_policy_value);
     __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } sr_policy_map SEC(".maps");
 
 // ========== ECMP path groups ==========

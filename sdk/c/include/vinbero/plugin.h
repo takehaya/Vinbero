@@ -107,6 +107,10 @@
  *       bytes instead of 1. A struct of your own that holds one of them
  *       behind a member whose size is not a multiple of 4 gains padding
  *       when it is built again.
+ *       sr_policy_map is declared with BPF_F_RDONLY_PROG too, so the
+ *       kernel verifier refuses a plugin store into it as into the other
+ *       read-only maps. ELFs built against older headers still load: the
+ *       loader gives their declaration the live flags.
  *
  * Version bumps are additive unless a bump note above says BREAKING.
  * Plugins compiled against an older SDK remain valid across additive
