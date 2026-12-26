@@ -99,7 +99,12 @@ func (r *ServiceSIDRecords) SetServiceChangeHook(f func(netip.Addr)) {
 // during a rebind may be removed again if a later step fails. Recheck
 // operator routes on both changes, including rollback and restart sweep.
 func (r *ServiceSIDRecords) serviceChanged(k serviceKey) {
-	if r != nil && r.onServiceChange != nil && k.layout.Behavior == locator.BehaviorReplaceCSID {
+	// Orphaned or stale exporter prefixes can have no recorded layout.
+	// Only REPLACE services install a key shorter than a host.
+	if r == nil || r.onServiceChange == nil || !k.prefix.IsValid() {
+		return
+	}
+	if k.prefix.Bits() < 128 || k.layout.Behavior == locator.BehaviorReplaceCSID {
 		r.onServiceChange(k.prefix.Addr())
 	}
 }

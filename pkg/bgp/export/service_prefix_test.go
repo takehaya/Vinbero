@@ -552,3 +552,20 @@ func TestReplaceServiceIndexWarningAfterBridgeRestart(t *testing.T) {
 		t.Fatalf("plugin warnings: %+v", got)
 	}
 }
+
+// A missing aux leaves the prefix without a retained layout. Until the
+// sweep, an operator route can still see the prefix in sid_function_map.
+func TestOrphanServiceSweepNotifiesRoutes(t *testing.T) {
+	ops := &inventorySidOps{fakeSidOps: &fakeSidOps{}, entries: map[string]*bpf.SidFunctionEntry{}, owners: map[string]bpf.OwnerTag{}, aux: map[uint32]*bpf.SidAuxEntry{}}
+	ops.add(repSID+"/80", endpointActionDT4, 10, bpf.OwnerBuiltin)
+	aux := ops.aux
+	ops.aux = nil
+	recs := savedService(repSID, endpointActionDT4)
+	r := RetainSIDs(ops, replaceCSIDLocatorManager(t, "LOC1"), recs, mapResolver{"vrf1": 10}, zap.NewNop())
+	ops.aux = aux
+	var changed []netip.Addr
+	recs.SetServiceChangeHook(func(sid netip.Addr) { changed = append(changed, sid) })
+	if n := r.Sweep(); n != 1 || !slices.Equal(changed, []netip.Addr{netip.MustParseAddr(repSID)}) {
+		t.Fatalf("removed %d, service changes %v", n, changed)
+	}
+}
