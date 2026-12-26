@@ -50,8 +50,9 @@ devmap は control plane が `headend_l2_map`、`bd_peer_map`、BD のモード�
 
 組み立てるたびに番号を振り、slot の key にその番号を入れます。差し替えの前に、その組み立てで devmap に入れた slot の集合と番号を `bum_slots_map[bd_id]` に書きます。組み立て直しの最中に読んだフレームは、番号と集合を別々の組み立てから読むことがあります。その場合も送り先を誤ることはありません。devmap にない番号なら key が見つからず tc モードの経路へ回り、集合が小さければ、入っていない slot のコピーは plan に項目がなく、egress program が破棄します（次節の手順 3）。ingress program は、この集合の slot だけを、その番号の key で devmap から引きます。1 つでも見つからなければ、引いた devmap は別の組み立てのもの（差し替えの最中や、デバイスの登録解除で kernel が消したエントリーがある場合）なので、そのフレームは tc モードの経路へ回します（`BUM_XDP_FALLBACK`）。plan の項目がない slot のコピーを broadcast しないためです。集合が空の BD は、slot のエントリーを持たない `bum_local_map[bd_id]` で broadcast します。devmap がない BD（作成前や、ローカル AC がない BD）は TC モードの経路にフォールバックし、`BUM_XDP_FALLBACK` を数えます。デバイスが消えている AC や slot は、警告を出して devmap から外し、残りで組み立てます。存在するデバイスを加えられないときは、組み立てを失敗にします（後述の失敗の扱い）。
 
-xdp モードで正しく扱えない BD には、control plane は devmap を作りません。次の 4 つです。
+xdp モードで正しく扱えない BD には、control plane は devmap を作りません。次の 5 つです。
 
+- IRB の gateway を持つ BD (`vinbero vrf irb-attach`)。ホストは anycast gateway を bridge 越しの ARP/ND で解決しますが、xdp モードは BUM を bridge に届けません。
 - AC の VLAN ID が揃っていない BD。xdp モードはフレームを VLAN tag ごとそのまま送ります（後述）。
 - AC のデバイスと slot の合計が 256 を超える BD。
 - flood slot の peer の uplink が 9 個以上ある BD。plan は uplink を 8 個まで持ちます（次節）。
@@ -180,7 +181,8 @@ BD の devmap の組み立て（map の作成、存在する AC や uplink の d
 | IGMP / MLD snooping | 使えない | multicast はすべて BD 全体へ flood する |
 | bridge netfilter（nftables bridge family、ebtables） | 効かない | フレームが bridge を通らない |
 | `bridge fdb show` での可視化 | 見えない | 学習は `fdb_map` だけ（`vinbero fdb list` で確認する） |
-| BD 上のホスト自身の IP（bridge に IP を置く、IRB） | 使えない | 宛先がホストの BUM もホストに渡らない |
+| bridge に演算子が置いた IP | 使えない | 宛先がホストの BUM もホストに渡らない |
+| Vinbero の EVPN IRB の gateway | BD は tc モードで動く | BD が自動で tc モードになるので、anycast gateway を解決する ARP/ND は bridge に届く。gateway の MAC 宛てのフレームはどちらのモードでも XDP で経路を引く |
 
 これらが必要な BD は `tc` モードのままにしてください。
 
