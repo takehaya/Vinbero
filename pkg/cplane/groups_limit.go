@@ -261,3 +261,21 @@ func (p *PluginOps) oversizedFailuresLocked() string {
 	}
 	return strings.Join(reasons, "\n")
 }
+
+// recordOversizedLocked supersedes pending declarations whose new
+// headends cannot fit. The caller holds p.mu.
+func (p *PluginOps) recordOversizedLocked(oversized []oversizedGroup) {
+	for _, g := range oversized {
+		if p.groupDecl[g.key] != nil {
+			p.dropPendingGroupLocked(g.key)
+			if len(p.groupDecl) == 0 && !p.groupSweepDueLocked() {
+				// There will be no retry to replace the old failure.
+				p.groupFailure = ""
+			}
+		}
+		if p.oversized == nil {
+			p.oversized = map[string]oversizedGroup{}
+		}
+		p.oversized[g.key] = g
+	}
+}

@@ -786,3 +786,21 @@ func TestGroupsOversizedInvalidSourceDoesNotDeclareKey(t *testing.T) {
 		t.Errorf("an invalid source left a diagnostic: %q", failure)
 	}
 }
+
+func TestGroupsOversizedReplacementClearsPriorFailure(t *testing.T) {
+	p, f := compositionOps(t)
+	p.maxEntries = 1
+	if err := f.CreateHeadendV4("10.0.0.5/32", groupEntry(5), bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	if failure := putGroupsKept(t, p, grp("a", [2]byte{5, 5})); !strings.Contains(failure, "10.0.0.5") {
+		t.Fatalf("initial failure: %q", failure)
+	}
+	if err := putGroups(p, grp("a", [2]byte{2, 2}, [2]byte{3, 3})); err != nil {
+		t.Fatal(err)
+	}
+	p.RetryPending()
+	if _, _, failure := p.OutputState(); strings.Contains(failure, "10.0.0.5") || !strings.Contains(failure, "limit 1") {
+		t.Errorf("after replacement: %q", failure)
+	}
+}

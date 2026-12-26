@@ -21,11 +21,13 @@ import (
 // transaction. Each leaves the plugin having declared a group the host does
 // not hold.
 var groupRefusals = map[string]func(t *testing.T, p *PluginOps){
-	"commit over the pending limit": func(t *testing.T, p *PluginOps) {
+	"aggregate entry limit": func(t *testing.T, p *PluginOps) {
 		p.maxEntries = p.groupEntries + 1
 		defer func() { p.maxEntries = 0 }()
-		if err := putGroups(p, grp("c", [2]byte{3, 3}, [2]byte{4, 4})); err == nil {
-			t.Fatal("a commit over the pending limit was accepted")
+		// Each group fits alone. Together they exceed the pending
+		// limit, or the transaction limit if nothing was pending.
+		if err := putGroups(p, grp("c", [2]byte{3, 3}), grp("e", [2]byte{4, 4})); err == nil {
+			t.Fatal("a declaration over the aggregate limit was accepted")
 		}
 	},
 	"failed put": func(t *testing.T, p *PluginOps) {

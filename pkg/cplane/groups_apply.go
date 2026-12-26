@@ -117,13 +117,7 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 	if p.groupDecl == nil {
 		p.groupDecl = make(map[string]*pendingGroup, len(kept))
 	}
-	for _, g := range txn.oversized {
-		p.dropPendingGroupLocked(g.key)
-		if p.oversized == nil {
-			p.oversized = map[string]oversizedGroup{}
-		}
-		p.oversized[g.key] = g
-	}
+	p.recordOversizedLocked(txn.oversized)
 	for i, g := range kept {
 		delete(p.oversized, g.Key)
 		p.groupDecl[g.Key] = &pendingGroup{g: g, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: keptBytes[i]}
@@ -324,7 +318,9 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	}
 	errs := make([]error, 0, len(failed)+1)
 	for _, key := range slices.Sorted(maps.Keys(failed)) {
-		errs = append(errs, failed[key])
+		if p.groupDecl[key] == pending[key] {
+			errs = append(errs, failed[key])
+		}
 	}
 	err := errors.Join(append(errs, sweepErr)...)
 	p.groupFailure, p.groupCleanupFailure = "", ""
