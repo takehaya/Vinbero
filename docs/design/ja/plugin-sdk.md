@@ -325,7 +325,7 @@ struct headend_entry *he = bpf_map_lookup_elem(&headend_v4_map, &key);
 
 この key は `VINBERO_SDK_VERSION` 5 以降の header で定義されています。登録時の検証は、plugin が宣言した `headend_v4_map` / `headend_v6_map` の BTF key 型名が `headend_v4_key` / `headend_v6_key` であることを確かめ、違えば header の更新を促すエラーで拒否します。BTF の無い ELF でも、key サイズが合わなければロード時の map 差し替え (`MapReplacements`) が拒否します。`<vinbero/maps.h>` は共有 map をすべて宣言するので、これを include する plugin は v5 以降の header でビルドし直してください。
 
-SDK v8 では、`struct headend_entry` を作るときに padding を含めて全体を 0 で初期化してください。
+SDK v8 では、`struct headend_entry` を作るときに padding を含めて全体を 0 で初期化してください。SDK v8 から、`struct headend_entry` と `struct tailcall_ctx` は 4 バイト境界に揃います (以前は 1 バイト)。大きさとオフセットは変わりません。自分の構造体の中で、大きさが 4 の倍数でないメンバー (たとえば `__u8` 1 個) の後ろにこれらを置いている場合は、ビルドし直すと手前に padding が入ります。その map にユーザー空間から書くプログラムのオフセットも確かめてください。
 組み込みの headend に tail call で渡す場合も同じです。
 旧 `_pad_policy` の 2 byte を `fold_csid_len` と `fold_slots` に使います。
 0 のままなら service SID を畳み込みません。

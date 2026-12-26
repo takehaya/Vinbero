@@ -103,6 +103,10 @@
  *   v8: zero-initialize struct headend_entry. The two bytes formerly
  *       named _pad_policy now describe service SID folding. Zero keeps
  *       the old behavior. The size and all other offsets are unchanged.
+ *       struct headend_entry and struct tailcall_ctx are aligned to 4
+ *       bytes instead of 1. A struct of your own that holds one of them
+ *       behind a member whose size is not a multiple of 4 gains padding
+ *       when it is built again.
  *
  * Version bumps are additive unless a bump note above says BREAKING.
  * Plugins compiled against an older SDK remain valid across additive

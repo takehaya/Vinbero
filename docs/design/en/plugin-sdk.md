@@ -325,7 +325,7 @@ The raw keys that `bpftool map dump` shows have the same form. On a little-endia
 
 This key is defined in the `VINBERO_SDK_VERSION` 5 and later headers. At registration, validation checks that the BTF key type names of the `headend_v4_map` / `headend_v6_map` a plugin declares are `headend_v4_key` / `headend_v6_key`, and otherwise rejects the plugin with an error that asks you to update the headers. For an ELF without BTF, the map replacement at load time (`MapReplacements`) still rejects a key of the wrong size. `<vinbero/maps.h>` declares every shared map, so rebuild any plugin that includes it with the v5 or later headers.
 
-In SDK v8, zero-initialize the whole `struct headend_entry`, including padding, even when passing it to a built-in headend by tail call.
+In SDK v8, zero-initialize the whole `struct headend_entry`, including padding, even when passing it to a built-in headend by tail call. `struct headend_entry` and `struct tailcall_ctx` are aligned to 4 bytes from SDK v8 on (1 byte before), with the same size and offsets. If a struct of your own holds one of them behind a member whose size is not a multiple of 4, for example a single `__u8`, rebuilding it adds padding in front of the member, so check the program that writes the map from user space.
 The two bytes formerly called `_pad_policy` now hold `fold_csid_len` and `fold_slots`.
 Leave them zero to disable service SID folding.
 Stray values can change the encapsulation of the packet the plugin hands off.
