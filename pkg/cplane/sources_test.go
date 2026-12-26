@@ -1835,7 +1835,7 @@ func TestSourcesHandoffCondemnsOnEventsSeenBySuccessor(t *testing.T) {
 	m, src, ops, p := sourcesManager(t, customInputPolicy(1, 0))
 	twoRoutes(t, m, src, ops, p)
 	ctx := context.Background()
-	next, err := m.build(ctx, p.reg)
+	next, err := m.build(ctx, p.reg, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

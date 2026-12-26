@@ -76,7 +76,7 @@ func (h *host) Commit(generation uint64) cplane.Status {
 		h.ops.ApplyAbort(generation)
 		return cplane.StatusInternal
 	}
-	if err := h.ops.ApplyCommit(generation); err != nil {
+	if err := wasm.ApplyCommit(h.active, h.ops, generation); err != nil {
 		h.applyLog.Warn(h.logger, "plugin apply_commit failed", err.Error())
 		var denied interface{ Denied() bool }
 		if errors.As(err, &denied) && denied.Denied() {
