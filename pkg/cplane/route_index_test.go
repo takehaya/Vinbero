@@ -138,3 +138,18 @@ func TestFailedWithdrawalWaitsBeforeAnotherVRFTakesTheKey(t *testing.T) {
 		t.Fatalf("after retry: %v", live)
 	}
 }
+
+func TestRepeatingLocalSIDsPreservesTheBGPRetryDelay(t *testing.T) {
+	w := newModelWorld(t, false)
+	w.wire.failAdv[mP1] = true
+	if err := w.commit(declA1); !acceptedWaiting(err) {
+		t.Fatalf("commit: %v", err)
+	}
+	w.heal()
+	if err := w.commit(localSIDDecl(mSIDsBoth)); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.wireOf(); len(got) != 1 {
+		t.Fatalf("repeating unchanged SIDs retried the failed route: %v", got)
+	}
+}

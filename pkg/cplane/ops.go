@@ -1313,10 +1313,18 @@ func (p *PluginOps) reconcileAfterLocalSIDsLocked(allocated []AllocatedSID) {
 	if p.advertise == nil || !p.advertiseDeclHeld || p.declSupersededLocked() || p.newerAdvertiseCommittedLocked() {
 		return
 	}
-	p.mu.Lock()
-	waiting := p.advertiseWaiting > 0 || p.advertiseReconcileOwed
-	p.mu.Unlock()
-	if same && !waiting {
+	if same && p.index != nil {
+		// An unchanged allocation ends the wait for a missing SID.
+		// It must not restart the retry delay of a failed BGP write.
+		drop := map[netip.Addr]struct{}{}
+		for sid := range p.index.bySID {
+			if !p.localSIDs.OwnsSID(p.owner, sid) {
+				drop[sid] = struct{}{}
+			}
+		}
+		if len(drop) > 0 {
+			_ = p.expireSIDsLocked(context.Background(), drop)
+		}
 		return
 	}
 	p.keepDeclaredLocked(func(r AdvertisedRoute) bool {
