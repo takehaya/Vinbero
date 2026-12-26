@@ -667,7 +667,7 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	}
 
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
-		if limit := p.entryLimit(txn.kind); len(txn.oversized)+len(checked.oversized) > limit {
+		if limit := oversizedLimit(p.entryLimit(txn.kind), p.byteLimit(txn.kind)); len(txn.oversized)+len(checked.oversized) > limit {
 			return fmt.Errorf("apply put: too many oversized groups, limit %d", limit)
 		}
 		txn.oversized = append(txn.oversized, checked.oversized...)

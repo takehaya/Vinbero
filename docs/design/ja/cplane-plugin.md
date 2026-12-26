@@ -572,8 +572,9 @@ host はその group の headend を復号せずに読み飛ばします。commi
 適用します。同じ key の保留中の宣言は破棄し、前に適用した entry は残します。
 replay ではその key を宣言済みとして扱います。この失敗で入力を replay し直すことは
 ありません。上限に収まる宣言で置き換えるか、次の replay が始まると表示が消えます。
-この記録の件数は、transaction ごと、plugin ごとに、それぞれ transaction 1 つ分の
-entry 数を上限とします。残りの group は合わせて上限に収めてください。
+この記録の件数は transaction ごと、plugin ごとに別に制限します。transaction の
+byte 数の上限 1 KiB につき 1 件とし、少なくとも 1 件、多くても transaction の
+entry 数の上限までとします。残りの group は合わせて上限に収めてください。
 
 replay は plugin の状態を全部言い直すものです。plugin は replay の間に、残し
 たい group をすべて宣言します。経路が届くたびに宣言しても、replay の終わりに

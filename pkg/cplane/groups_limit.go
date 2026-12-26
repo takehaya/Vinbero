@@ -20,6 +20,13 @@ type oversizedGroup struct {
 	unit         string
 }
 
+// Limit diagnostics separately from the entries that fit. Allow 1 KiB
+// for a key of up to 512 bytes and its metadata. Even a smaller custom
+// budget must be able to name one group.
+func oversizedLimit(entries, bytes int) int {
+	return min(entries, max(1, bytes/1024))
+}
+
 type checkedChunk struct {
 	raw       []byte
 	size      int
@@ -50,8 +57,8 @@ func (c *checkedChunk) splitGroups(entries, bytes int) error {
 		if g.key == "" {
 			continue
 		}
-		if len(c.oversized) >= entries {
-			return fmt.Errorf("too many oversized groups, limit %d", entries)
+		if limit := oversizedLimit(entries, bytes); len(c.oversized) >= limit {
+			return fmt.Errorf("too many oversized groups, limit %d", limit)
 		}
 		c.oversized = append(c.oversized, g)
 		kept = append(kept, c.raw[start:pos-n]...)
@@ -196,7 +203,8 @@ func (p *PluginOps) checkOversizedLocked(txn *applyTxn, seen map[string]bool, ke
 			n++
 		}
 	}
-	if limit := p.entryLimit(v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS); n > limit {
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS
+	if limit := oversizedLimit(p.entryLimit(kind), p.byteLimit(kind)); n > limit {
 		return &pendingLimitError{fmt.Sprintf("too many oversized groups, limit %d", limit)}
 	}
 	return nil

@@ -743,3 +743,29 @@ func TestGroupsEpochRemovalFailingPartwayRetriesOnlyWhatFailed(t *testing.T) {
 		t.Errorf("after the retry: epoch %t, pending %d", p.groupEpoch, p.PendingDeclarations())
 	}
 }
+
+func TestGroupsOversizedDiagnosticsBoundedByBytes(t *testing.T) {
+	p, _ := compositionOps(t)
+	p.maxBytes = 4096
+	big := grp(strings.Repeat("k", maxGroupKeyBytes), [2]byte{1, 1})
+	big.Headends[0].Segments = []string{strings.Repeat("x", 4096)}
+	g, err := p.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.ApplyAbort(g)
+	for i := range 10 {
+		big.Key = fmt.Sprintf("%d%s", i, big.Key[1:])
+		raw, err := proto.Marshal(&v1.PluginApplyChunk{GroupReplaces: []*v1.PluginGroupReplace{big}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.ApplyPut(g, raw); err != nil {
+			if i == 0 || !strings.Contains(err.Error(), "too many oversized groups") {
+				t.Fatalf("put %d: %v", i, err)
+			}
+			return
+		}
+	}
+	t.Fatal("the diagnostic keys alone exceed the byte limit")
+}
