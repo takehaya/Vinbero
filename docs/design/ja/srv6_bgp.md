@@ -637,7 +637,7 @@ downlink で引数を書き込む位置 (args offset、SID の先頭からの by
 
 longest-match で選んだ ISD が拒否されたときも、より短い ISD や T1ST 自身の SID には切り替えません。導いた offset とその根拠 (SID Structure の長さ、または SID Structure なしの既定値 7) は ISD の広告を受けるたびに `MUP ISD downlink args offset` として info ログに 1 行出し、拒否したときは理由を warning で広告ごとに 1 回出します。SID Structure だけを変えた再広告でも、新しい offset で合成し直して install し直します。この判定は SDK の `mup.ArgsOffset` と同じ規則です。
 
-uplink の状態は VRF 単位に分離できます。分離するには、次のようにします。
+uplink の状態は VRF 単位に分離できます。しくみは次のとおりです。
 
 1. VRF に `vinbero vrf ac-add` で ingress access circuit ({interface, VLAN}) を宣言します。その VRF は vrf_id を持ちます (`vrf.Manager` が allocate します)。
 2. ingress front door が `ingress_vrf_map` を {ifindex, vlan} で引いて vrf_id を決め、`tailcall_ctx.vrf_id` に載せます。

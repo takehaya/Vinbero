@@ -637,7 +637,7 @@ The position where downlink writes the arguments (args offset, in bytes from the
 
 Even when the ISD chosen by longest match is rejected, resolution does not switch to a shorter ISD or to the T1ST's own SID. Each time an ISD advertisement is received, the derived offset and its basis (the SID Structure lengths, or the default of 7 without a SID Structure) are logged as one info line, `MUP ISD downlink args offset`; on rejection, the reason is logged as a warning once per advertisement. Even when a re-advertisement changes only the SID Structure, the downlink is recomposed with the new offset and installed again. This check follows the same rules as the SDK's `mup.ArgsOffset`.
 
-Uplink state can be separated per VRF. To do that:
+Uplink state can be separated per VRF. It works as follows:
 
 1. Declare an ingress access circuit ({interface, VLAN}) on the VRF with `vinbero vrf ac-add`. The VRF gets a vrf_id (allocated by `vrf.Manager`).
 2. The ingress front door looks up `ingress_vrf_map` by {ifindex, vlan} and puts the vrf_id in `tailcall_ctx.vrf_id`.
