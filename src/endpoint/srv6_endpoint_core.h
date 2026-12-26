@@ -648,26 +648,37 @@ static __always_inline struct sid_function_entry *local_sid_lookup(const __u8 *a
 
 // Each endpoint event takes one stats lookup even when several local
 // C-SIDs run on the same packet. The context is already in hand.
-static __always_inline struct stats_entry *csid_count_once(
+static __always_inline void csid_count_once(
     struct tailcall_ctx *tctx, enum stats_counter counter, __u32 bytes)
 {
     __u8 bit = 1U << (counter - STATS_CSID_SHIFT);
     if (!enable_stats || (tctx->csid.seen & bit))
-        return NULL;
+        return;
     tctx->csid.seen |= bit;
-    return stats_inc(counter, bytes);
+    STATS_INC(counter, bytes);
 }
 
-// Keep the stats paths out of the many inlined handoff sites in End(REP).
-static __noinline struct stats_entry *csid_count_handoff(struct tailcall_ctx *tctx, __u32 bytes)
+// Consume any pending handoff to the outgoing slot. Leave the first
+// C-SID handoff for the receiving slot to count, with the length before
+// that slot changes the packet. Keep this out of End(REP)'s inlined sites.
+static __noinline void csid_prepare_handoff(struct tailcall_ctx *tctx, __u32 bytes)
 {
-    if (tctx->dispatch_type == DISPATCH_SERVICE_RETURN)
-        return NULL;
+    csid_finish_handoff(tctx);
+    tctx->csid.handoff_bytes = 0;
+    if (tctx->dispatch_type == DISPATCH_SERVICE_RETURN) {
+        // The union held a headend entry until this first endpoint.
+        tctx->csid.seen = 0;
+        return;
+    }
+    __u8 bit = 1U << (STATS_CSID_REDISPATCH - STATS_CSID_SHIFT);
+    if (tctx->csid.seen & bit)
+        return;
     if (tctx->slot == SRV6_LOCAL_ACTION_END_UN ||
         tctx->slot == SRV6_LOCAL_ACTION_END_UT ||
-        tctx->slot == SRV6_LOCAL_ACTION_END_REPLACE)
-        return csid_count_once(tctx, STATS_CSID_REDISPATCH, bytes);
-    return NULL;
+        tctx->slot == SRV6_LOCAL_ACTION_END_REPLACE) {
+        tctx->csid.seen |= bit;
+        tctx->csid.handoff_bytes = bytes;
+    }
 }
 
 // Hand the packet to the slot of another local SID, next. Does not return
@@ -687,15 +698,11 @@ static __always_inline void endpoint_handoff(
         return;
     __u32 bytes = ctx->data_end - ctx->data;
     tailcall_count_slot(tctx, bytes);
-    struct stats_entry *counted = enable_stats ? csid_count_handoff(tctx, bytes) : NULL;
+    if (enable_stats)
+        csid_prepare_handoff(tctx, bytes);
     __u8 slot = next->action;
     if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type, inner_proto, slot, true) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, slot);
-    // Only failure returns. Undo the increment unless stats were reset.
-    if (counted && counted->packets && counted->bytes >= bytes) {
-        counted->packets--;
-        counted->bytes -= bytes;
-    }
     tctx->dispatch_type = DISPATCH_HANDOFF_FAILED;
 }
 

@@ -60,6 +60,29 @@ func TestCSIDStatsNext(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkCSIDStats(t, h, packet("fd00:1:a:c::", 64), "CSID_SHIFT")
+	// A failed second handoff must not erase the first successful one.
+	checkCSIDStats(t, h, packet("fd00:1:a:b:c::", 64), "CSID_SHIFT", "CSID_REDISPATCH")
+}
+
+// Run the receiving slot alone. Publishing the count in the caller and
+// rolling it back on failure would let readers see a spurious increment.
+func TestCSIDStatsReceivingSlot(t *testing.T) {
+	h := newXDPTestHelperWithStats(t)
+	pkt, err := buildUsidIPv6Packet(net.ParseIP("fd00:2::1"), net.ParseIP("fd00:1:a::"), 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := struct {
+		Entry        BpfSidFunctionEntry
+		HandoffBytes uint32
+	}{BpfSidFunctionEntry{Action: actionEnd}, uint32(len(pkt))}
+	h.setTailcallContext(t, dispatchNoSRH, pending)
+	if _, _, err := runXDPProg(h.objs.TailcallEndpointEnd, pkt, xdpMdCtx{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readStatPackets(t, h)["CSID_REDISPATCH"]; got != 1 {
+		t.Fatalf("receiving slot counted %d redispatches, want 1", got)
+	}
 }
 
 func TestCSIDStatsReplace(t *testing.T) {

@@ -102,10 +102,10 @@ struct {
 
 // Increment statistics counter
 // When enable_stats is 0, the verifier optimizes this away
-static __always_inline struct stats_entry *stats_inc(enum stats_counter counter, __u64 bytes)
+static __always_inline void stats_inc(enum stats_counter counter, __u64 bytes)
 {
     if (!enable_stats)
-        return NULL;
+        return;
 
     __u32 key = counter;
     struct stats_entry *stats = bpf_map_lookup_elem(&stats_map, &key);
@@ -113,7 +113,6 @@ static __always_inline struct stats_entry *stats_inc(enum stats_counter counter,
         stats->packets++;
         stats->bytes += bytes;
     }
-    return stats;
 }
 
 // Helper macro for cleaner code

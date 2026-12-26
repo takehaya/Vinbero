@@ -75,6 +75,7 @@ struct tailcall_ctx {
         struct sid_function_entry sid_entry;
         struct {
             struct sid_function_entry entry;
+            __u32 handoff_bytes; // nonzero for the receiving slot to count
             __u8 seen; // stats bits carried between local SIDs of one packet
         } csid;
         // Headend (the union's size anchor). Copied because LPM trie

@@ -25,9 +25,10 @@ static __always_inline int tailcall_ctx_write_sid(
     __u32 key = TAILCALL_CTX_KEY;
     struct tailcall_ctx *tctx = bpf_map_lookup_elem(&tailcall_ctx_map, &key);
     if (!tctx) return -1;
-    // A service return enters its first endpoint with a headend context.
-    if (enable_stats && (!handoff || tctx->dispatch_type == DISPATCH_SERVICE_RETURN))
+    if (!handoff && enable_stats) {
         tctx->csid.seen = 0;
+        tctx->csid.handoff_bytes = 0;
+    }
     tctx->l3_offset = l3_offset;
     tctx->dispatch_type = dispatch_type;
     tctx->inner_proto = inner_proto;
@@ -207,6 +208,16 @@ static __always_inline void tailcall_count_slot(const struct tailcall_ctx *tctx,
     }
 }
 
+// Count in the receiving slot, either when it hands off again or in its
+// epilogue. DISPATCH_HANDOFF_FAILED skips this and the slot counter.
+static __always_inline void csid_finish_handoff(const struct tailcall_ctx *tctx)
+{
+    if (enable_stats &&
+        (tctx->dispatch_type == DISPATCH_LOCALSID || tctx->dispatch_type == DISPATCH_NOSRH) &&
+        tctx->csid.handoff_bytes)
+        STATS_INC(STATS_CSID_REDISPATCH, tctx->csid.handoff_bytes);
+}
+
 // ========== Tail Call Epilogue ==========
 //
 // A tail call replaces the current BPF frame. Dispatchers must inline
@@ -229,8 +240,10 @@ int tailcall_epilogue(struct xdp_md *ctx, int action)
 
     // Per-slot invocation counter.
     struct tailcall_ctx *tctx = tailcall_ctx_read();
-    if (tctx)
+    if (tctx) {
+        csid_finish_handoff(tctx);
         tailcall_count_slot(tctx, pkt_len);
+    }
 
     return xdp_final_action(action);
 }
