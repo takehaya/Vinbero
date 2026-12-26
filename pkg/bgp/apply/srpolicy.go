@@ -299,15 +299,19 @@ func (t *srPolicyTable) ref(color uint32, endpoint netip.Addr) uint32 {
 
 // unref releases one steering route's reference and garbage-collects the
 // policy when nothing references it and it carries no candidate paths.
-func (t *srPolicyTable) unref(color uint32, endpoint netip.Addr) {
+// It reports when the last live reference to an id protected by the
+// restart sweep went away. The sweep may now be able to release it.
+func (t *srPolicyTable) unref(color uint32, endpoint netip.Addr) bool {
 	key := policyKey{color: color, endpoint: endpoint}
 	t.mu.Lock()
 	st := t.byKey[key]
 	if st == nil || st.refs == 0 {
 		t.mu.Unlock()
-		return
+		return false
 	}
 	st.refs--
+	_, protected := t.kept[st.id]
+	recheck := protected && st.refs == 0
 	was := t.failedLocked(key)
 	t.gc(key, st)
 	failed := !was && t.failedLocked(key)
@@ -315,6 +319,7 @@ func (t *srPolicyTable) unref(color uint32, endpoint netip.Addr) {
 	t.mu.Unlock()
 	t.notifyWriteFailed(failed)
 	t.notifyRoomFreed(freed)
+	return recheck
 }
 
 // idOf returns the policy_id already reserved for {color, endpoint}, or 0

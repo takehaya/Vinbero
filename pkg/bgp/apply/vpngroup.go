@@ -952,7 +952,7 @@ func (a *Applier) holdPolicy(d *vpnDest, p *vpnPath) {
 	// trigger mirrors names only the policy the trigger was written with.
 	named := p.grouped || (p.stamped && d.triggerSteer != nil && *d.triggerSteer == k)
 	if _, held := d.heldPolicies[k]; held || !named {
-		a.srPolicy.unref(k.color, k.endpoint) // one held reference is enough
+		a.unrefVPNPolicyLocked(k) // one held reference is enough
 		return
 	}
 	if d.heldPolicies == nil {
@@ -970,7 +970,7 @@ func (a *Applier) releaseHeldPolicies(d *vpnDest, keep *policyKey) {
 		if keep != nil && k == *keep {
 			continue
 		}
-		a.srPolicy.unref(k.color, k.endpoint)
+		a.unrefVPNPolicyLocked(k)
 		delete(d.heldPolicies, k)
 	}
 }

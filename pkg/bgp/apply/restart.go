@@ -48,7 +48,8 @@ type retainedState struct {
 	srPolicyDeferred bool
 	// The earlier run's triggers and groups can only disappear. Remember
 	// how many were left at the last successful partial sweep so a tracked
-	// pass can skip the reference inventory until another one goes away.
+	// pass can skip the inventory until a retained entry or the last live
+	// reference to a protected policy goes away.
 	srPolicyVPNLeft int
 }
 
@@ -597,11 +598,35 @@ func (a *Applier) dropRetainedTriggerLocked(dk vpnDestKey) bool {
 	}
 	delete(r.triggers, k)
 	switch {
-	case !r.swept || len(r.triggers) > 0:
+	case !r.swept:
+	case len(r.triggers) > 0:
+		a.recheckKeptSRPoliciesLocked()
 	case len(a.vpnGroups.retainedIDs) == 0 && !r.srPolicyDeferred:
 		a.retained = nil
 	default:
 		a.vpnWriteFailed = true
 	}
 	return true
+}
+
+// unrefVPNPolicyLocked releases a live route's reference. The inventory
+// cannot distinguish live triggers from retained ones. When this was the
+// last live reference, the next pass must check the id again even if all
+// the earlier triggers are still in place. Callers hold vpnMu.
+func (a *Applier) unrefVPNPolicyLocked(k policyKey) {
+	if a.srPolicy.unref(k.color, k.endpoint) {
+		a.recheckKeptSRPoliciesLocked()
+	}
+}
+
+// recheckKeptSRPoliciesLocked asks for one ordinary tracked pass after a
+// protected reference may have gone. A zero count means the inventory is
+// already due or has not run yet. Callers hold vpnMu.
+func (a *Applier) recheckKeptSRPoliciesLocked() {
+	r := a.retained
+	if r == nil || r.srPolicyVPNLeft == 0 || !a.srPolicy.hasPendingSweep() {
+		return
+	}
+	r.srPolicyVPNLeft = 0
+	a.vpnWriteFailed = true
 }

@@ -661,24 +661,63 @@ func TestSRPolicyGR_OneUnwrittenTriggerOutlastsAnother(t *testing.T) {
 		dp.v4owners[prefix] = bpf.OwnerBGPVPN(65000, "")
 		dp.policies[id] = []netip.Addr{netip.MustParseAddr("fc00:1::1")}
 	}
-	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "missing", 65000, zap.NewNop(), WithGracefulRestart())
 	t.Cleanup(a.Close)
-	dp.createErr = errors.New("cannot replace trigger")
+	asked := 0
+	a.SetTrackedRetry(func() { asked++ })
 	for _, prefix := range []string{first, second} {
 		a.Apply(vpnEvent(prefix, "65000:1", "fd00:1:1:a::", "fd00::1", false))
 	}
 	if _, err := a.SweepRetained(); err != nil || len(dp.policies) != 2 {
 		t.Fatalf("sweep with two unwritten triggers: policies=%v err=%v", dp.policies, err)
 	}
+	if asked != 0 {
+		t.Fatal("waiting for the source locator should not start a retry series")
+	}
 	a.Apply(vpnEvent(first, "65000:1", "fd00:1:1:a::", "fd00::1", true))
+	if asked != 1 {
+		t.Errorf("partial withdrawal asked for %d passes, want 1", asked)
+	}
 	if dp.v4created[first] != nil || dp.v4created[second] == nil {
 		t.Fatalf("expected only the second trigger after withdrawal, got %v", dp.v4created)
 	}
 	delete(dp.refs, 9)
-	if err := a.ReconcileTracked(); err == nil {
-		t.Fatal("the second trigger still cannot be written")
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
 	}
 	if len(dp.policies) != 1 || dp.policies[12] == nil {
 		t.Fatalf("policies after one trigger went away = %v, want only 12", dp.policies)
+	}
+}
+
+// The inventory sees live entries too. A saved id that only a live route
+// names can be released when that route goes, even if the set of retained
+// triggers has not changed.
+func TestSRPolicyGR_LiveRouteDropsTheLastReferenceToASavedID(t *testing.T) {
+	a, dp, ep := keptIDSetup(t)
+	// The older trigger has no policy. Only the live one uses 9.
+	dp.v4created["10.5.0.0/24"].PolicyId = 0
+	a.Apply(coloredVPN("10.1.0.0/24", 7, ep, false))
+	if id := dp.v4created["10.1.0.0/24"].PolicyId; id != 9 {
+		t.Fatalf("live trigger names policy %d, want 9", id)
+	}
+	if _, err := a.SweepRetained(); err == nil {
+		t.Fatal("the older trigger still cannot be removed")
+	}
+	asked := 0
+	a.SetTrackedRetry(func() { asked++ })
+	asked = 0
+	dp.deleteErr = nil
+	a.Apply(coloredVPN("10.1.0.0/24", 7, ep, true))
+	if asked != 1 {
+		t.Errorf("live withdrawal asked for %d passes, want 1", asked)
+	}
+	delete(dp.refs, 9)
+	dp.deleteErr = errors.New("still cannot remove the earlier trigger")
+	if err := a.ReconcileTracked(); err == nil {
+		t.Fatal("the older trigger still cannot be removed")
+	}
+	if id := a.srPolicy.idOf(7, ep); id != 0 {
+		t.Errorf("policy keeps id %d after the last reference went", id)
 	}
 }

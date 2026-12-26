@@ -811,7 +811,7 @@ func (a *Applier) upsertVPNPath(dk vpnDestKey, pk vpnPathKey, path *vpnPath) boo
 		// Refused by a bound. The reference just taken would otherwise pin
 		// a policy no path holds.
 		if want != nil {
-			a.srPolicy.unref(want.color, want.endpoint)
+			a.unrefVPNPolicyLocked(*want)
 		}
 		return false
 	}
