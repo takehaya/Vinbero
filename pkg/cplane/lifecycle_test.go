@@ -3,6 +3,7 @@ package cplane
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"runtime"
 	"slices"
 	"strings"
@@ -38,13 +39,24 @@ func fenced(p *plugin) bool { return p.ops.generation().fenced() }
 // the registration's result.
 func replacingInTheWindow(t *testing.T, m *Manager, src *fakeSource, p *plugin, ev bgp.RouteEvent) (*plugin, func(), <-chan error) {
 	t.Helper()
+	return registeringInTheWindow(t, m, src, p, ev, p.reg)
+}
+
+// registeringInTheWindow is replacingInTheWindow with the registration reg.
+func registeringInTheWindow(t *testing.T, m *Manager, src *fakeSource, p *plugin, ev bgp.RouteEvent, reg Registration) (*plugin, func(), <-chan error) {
+	t.Helper()
 	entered, release := stall(t, p)
 	src.emit(p.name, ev)
 	waitEntered(t, entered)
 	done := make(chan error, 1)
-	go func() { done <- m.Register(context.Background(), p.reg) }()
+	go func() { done <- m.Register(context.Background(), reg) }()
 	var succ *plugin
 	waitFor(t, "the new generation to be current", func() bool {
+		select {
+		case err := <-done:
+			t.Fatalf("the registration ended before its generation was current: %v", err)
+		default:
+		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		succ = m.plugins[p.name]
@@ -136,9 +148,7 @@ func TestDiedTakingOverRemovesAfterThePredecessorRetires(t *testing.T) {
 	}
 
 	release()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+	stoppedBeforeTakeover(t, <-done)
 	if ops.countV4() != 0 {
 		t.Fatalf("left after the predecessor retired: %v", sortedV4(ops))
 	}
@@ -158,9 +168,7 @@ func TestNoHandoverIntoADeadGeneration(t *testing.T) {
 	succ, release, done := replacingInTheWindow(t, m, src, old, r1)
 	m.markPluginDead(succ)
 	release()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+	stoppedBeforeTakeover(t, <-done)
 	succ.ops.applyMu.Lock()
 	keyed := len(succ.ops.groups.keyed())
 	succ.ops.applyMu.Unlock()
@@ -196,10 +204,17 @@ func diedTakingOverWithoutPolicy(t *testing.T) (*Manager, *fakeHeadendOps, *plug
 	succ, release, done := replacingInTheWindow(t, m, src, old, customBehaviorRoute("10.0.1.0/24", "fd00:2::101"))
 	m.markPluginDead(succ)
 	release()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
+	stoppedBeforeTakeover(t, <-done)
 	return m, ops, old, succ, logs
+}
+
+// stoppedBeforeTakeover checks that a registration reports a plugin that
+// stopped before it took over.
+func stoppedBeforeTakeover(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, ErrStoppedBeforeTakeover) {
+		t.Fatalf("the registration returned %v, want %v", err, ErrStoppedBeforeTakeover)
+	}
 }
 
 const keptOutputsLog = "the previous instance's outputs stay installed"
@@ -211,10 +226,11 @@ func TestDiedTakingOverWithoutPolicyIsShown(t *testing.T) {
 	if st, _ := m.StatsFor(succ.name); !st.Dead {
 		t.Fatalf("stats: %+v", st)
 	}
-	// Fenced though it has no input policy: it never held the owner, and
-	// the previous instance's outputs must not be written through it.
-	if got := succ.ops.generation(); got != genDiedTakingOver {
-		t.Fatalf("state %d, want died taking over (fenced)", got)
+	// Fenced while the previous instance may still write; once that is
+	// retired it is all there is of the plugin and is kept dead, as a
+	// holder without an input policy is.
+	if got := succ.ops.generation(); got != genDeadKept {
+		t.Fatalf("state %d, want dead and kept", got)
 	}
 	errs := logs.FilterLevelExact(zapcore.ErrorLevel).FilterMessageSnippet(keptOutputsLog).Len()
 	if errs != 1 {
@@ -233,6 +249,150 @@ func TestDiedTakingOverWithoutPolicyKeepsOutputs(t *testing.T) {
 	}
 	if logs.FilterMessageSnippet("until the plugin is replaced or unregistered").Len() != 1 {
 		t.Fatalf("the log does not say until when: %v", logs.All())
+	}
+}
+
+// A registration that narrows the scope of a plugin without an input
+// policy is in force although the new instance dies before it takes over:
+// what the predecessor installed outside the new scope is removed, as the
+// handover would have removed it, and the registration reports the stop.
+// Before, it returned success and the stopped plugin kept the entries its
+// new grants no longer cover.
+func TestNarrowingDiedTakingOverRemovesWhatTheNewScopeDrops(t *testing.T) {
+	// The native build of the example: a narrowed scope compiles the wasm
+	// module again, which under -race can outlast the wait for the window.
+	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+	m, src, ops := exampleManager(t)
+	src.emit("custom-behavior", customBehaviorRoute("10.0.0.0/24", "fd00:2::100"))
+	src.emit("custom-behavior", customBehaviorRoute("10.1.0.0/24", "fd00:2::101"))
+	waitDelivered(t, m, "custom-behavior")
+	m.mu.Lock()
+	old := m.plugins["custom-behavior"]
+	m.mu.Unlock()
+	if !installed(ops, "10.0.0.0/24") || !installed(ops, "10.1.0.0/24") {
+		t.Fatalf("not installed: %v", sortedV4(ops))
+	}
+	narrowed := old.reg
+	narrowed.Scope = testScope()
+	narrowed.Scope.HeadendPrefixes = []netip.Prefix{netip.MustParsePrefix("10.0.0.0/16"), netip.MustParsePrefix("fd00::/16")}
+	// The plugin's own configuration has to stay inside its scope.
+	narrowed.Config = []byte(`{"schema_version":1,"routing":{"headend_prefixes":["10.0.0.0/16"]}}`)
+	succ, release, done := registeringInTheWindow(t, m, src, old, customBehaviorRoute("10.0.1.0/24", "fd00:2::102"), narrowed)
+	m.markPluginDead(succ)
+	release()
+	stoppedBeforeTakeover(t, <-done)
+	if installed(ops, "10.1.0.0/24") {
+		t.Fatalf("an entry outside the new scope is still installed: %v", sortedV4(ops))
+	}
+	if !installed(ops, "10.0.0.0/24") {
+		t.Fatalf("an entry inside the new scope is gone: %v", sortedV4(ops))
+	}
+	if got := succ.ops.generation(); got != genDeadKept {
+		t.Fatalf("state %d, want dead and kept", got)
+	}
+	if st, _ := m.StatsFor("custom-behavior"); !st.Dead {
+		t.Fatalf("stats: %+v", st)
+	}
+}
+
+// A plugin whose new instance stops before it takes over keeps what its
+// predecessor held: the behaviors it claimed, whose outputs may still be
+// installed, stay kept from the built-in appliers until the plugin leaves,
+// and so does its ADVERTISE declaration, which a binding edit re-derives.
+func TestDiedTakingOverKeepsWhatThePredecessorHeld(t *testing.T) {
+	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+	m, src, _ := exampleManager(t)
+	src.emit("custom-behavior", customBehaviorRoute("10.0.0.0/24", "fd00:2::100"))
+	waitDelivered(t, m, "custom-behavior")
+	m.mu.Lock()
+	old := m.plugins["custom-behavior"]
+	m.mu.Unlock()
+	old.ops.applyMu.Lock()
+	old.ops.holdAdvertiseDeclLocked(nil, 0)
+	old.ops.applyMu.Unlock()
+	dropped := old.reg
+	dropped.Behaviors = nil
+	succ, release, done := registeringInTheWindow(t, m, src, old, customBehaviorRoute("10.0.1.0/24", "fd00:2::102"), dropped)
+	m.markPluginDead(succ)
+	release()
+	stoppedBeforeTakeover(t, <-done)
+	if got := m.rawClaims().Claims("custom-behavior"); !slices.Contains(got, 0x8001) {
+		t.Fatalf("claims %v: the behavior the predecessor claimed went with its outputs still installed", got)
+	}
+	succ.ops.applyMu.Lock()
+	held := succ.ops.advertiseDeclHeld
+	succ.ops.applyMu.Unlock()
+	if !held {
+		t.Fatal("the stopped plugin does not hold its predecessor's ADVERTISE declaration")
+	}
+	if err := m.Unregister(context.Background(), "custom-behavior"); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.rawClaims().Claims("custom-behavior"); len(got) != 0 {
+		t.Fatalf("claims %v left after the unregistration", got)
+	}
+}
+
+// With an input policy the owner's state of a plugin that stopped before it
+// took over is removed, and the behaviors the registration drops are
+// released. While that removal fails and waits for its retry, the outputs
+// are still installed: the plugin keeps its predecessor's claims and stays
+// recorded as unrestored, so the slots its entries point at stay reserved.
+func TestDiedTakingOverWithAFailedRemovalKeepsWhatThePredecessorHeld(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "removed", true: "removal failed"}[fail], func(t *testing.T) {
+			m, src, ops, old := sourcesManager(t, customInputPolicy(1, 0))
+			_, r1 := twoRoutes(t, m, src, ops, old)
+			if !slices.Contains(m.rawClaims().Claims(old.name), 0x8001) {
+				t.Fatal("the plugin claims no 0x8001 to drop")
+			}
+			dropped := old.reg
+			dropped.Behaviors = nil
+			succ, release, done := registeringInTheWindow(t, m, src, old, r1, dropped)
+			m.markPluginDead(succ)
+			if fail {
+				ops.failDelete("10.1.0.0/24")
+			}
+			release()
+			stoppedBeforeTakeover(t, <-done)
+			claimed := slices.Contains(m.rawClaims().Claims(old.name), 0x8001)
+			listed := slices.ContainsFunc(m.Unrestored(), func(u UnrestoredPlugin) bool { return u.Name == old.name })
+			if fail {
+				if got := succ.ops.generation(); got != genDeadRemoving {
+					t.Fatalf("state %d, want the removal pending", got)
+				}
+				if !claimed || !listed {
+					t.Fatalf("with the removal pending: claimed %v, listed as unrestored %v; want both", claimed, listed)
+				}
+				// The record names what is still claimed on its behalf.
+				for _, u := range m.Unrestored() {
+					if u.Name == old.name && !slices.Contains(u.Behaviors, 0x8001) {
+						t.Fatalf("the record lists behaviors %v, want the kept 0x8001", u.Behaviors)
+					}
+				}
+				return
+			}
+			if claimed || listed {
+				t.Fatalf("after the removal: claimed %v, listed as unrestored %v; want neither", claimed, listed)
+			}
+		})
+	}
+}
+
+// A restore whose new instance stopped before it took over registered the
+// plugin, as a stopped one that holds its state: it is not listed as
+// unrestored as well, which would also keep Forget from removing it.
+func TestRestoreStoppedBeforeTakeoverIsNotUnrestored(t *testing.T) {
+	m, _, _ := exampleManager(t)
+	m.mu.Lock()
+	p := m.plugins["custom-behavior"]
+	m.mu.Unlock()
+	m.markPluginDead(p)
+	m.restoreOne(p.reg, false, errors.Join(errors.New("cplane: plugin \"custom-behavior\""), ErrStoppedBeforeTakeover))
+	for _, u := range m.Unrestored() {
+		if u.Name == "custom-behavior" {
+			t.Fatalf("listed as unrestored while registered: %+v", u)
+		}
 	}
 }
 
@@ -511,14 +671,16 @@ func TestWindowFailuresThroughTheWorker(t *testing.T) {
 			}
 
 			release()
-			if err := <-done; err != nil {
-				t.Fatal(err)
-			}
+			err := <-done
 			if c.dies {
+				stoppedBeforeTakeover(t, err)
 				if got := succ.ops.generation(); got != genDeadRemoved || ops.countV4() != 0 {
 					t.Fatalf("after the window: state %d, entries %v", got, sortedV4(ops))
 				}
 				return
+			}
+			if err != nil {
+				t.Fatal(err)
 			}
 			if !slices.Contains(ops.takeWrites(), "delete v4 10.1.0.0/24") {
 				t.Fatal("the owed cleanup did not run once the generation held the owner")

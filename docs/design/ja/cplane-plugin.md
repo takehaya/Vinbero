@@ -1038,7 +1038,10 @@ plugin や built-in service SID の配下を指す広告を止められないた
 locator の排他はどちらも登録時に拒否します。prune や restore に失敗した plugin は
 running registry から外れますが、state と claim を map に残したままなので、その
 slot と locator も forget されるまで予約し続けます。そうしないと別名の plugin が
-同じ grant を取り、残存 state と衝突するためです。prefix scope は排他にしません。
+同じ grant を取り、残存 state と衝突するためです。残った headend entry が指す slot も、
+記録するときに map から読んで、併せて予約します。prune に失敗した縮小では狭めた
+scope を記録しますが、消せなかった entry は手放した slot へ packet を送り続けるためです。
+prefix scope は排他にしません。
 operator が意図的に重ねることがあり、実際の衝突は per-entry の owner と lease が
 調停します。
 
@@ -1547,9 +1550,15 @@ service SID として自分の owner で install します。plugin が同じ pr
   取り残されます。
 - unregister では owner の状態の flush が成功してから claim を解放します
   (lifecycle の節)。解放は取得と対称ではありません。取得時は rib を遡って
-  built-in から withdraw しますが、解放時に rib を built-in へ流し直すことは
-  しません。解放後の advertise や、同じ転送 prefix の別 path の更新・withdraw で
-  再評価された経路は built-in に配られ、通常の service SID として扱われます。
+  built-in から withdraw しますが、解放時に、解放した codepoint を持つ path を
+  built-in へ流し直すことはしません。解放後の advertise や、同じ転送 prefix の別 path の
+  更新・withdraw で再評価された経路は built-in に配られ、通常の service SID として
+  扱われます。claim を持つ path が VRF から締め出していた同じ prefix の別の path は、
+  path の変化を待たず、解放の時点で built-in に渡します。unregister、forget、behavior を
+  外す upgrade (登録が引き継いだ後) のどれでも同じです。claim はこの受け渡しより先に
+  外れます。upgrade では subscribe の時点、unregister では直前です。その間に変化した、
+  解放した codepoint を持つ path は、解放後に再評価された経路と同じくその時点で
+  built-in に配られ、解放の時点でも配られたままにします。
   flush が先なので、claim が防いでいた owner 衝突 -- plugin の
   書き込みと built-in の install が同じ prefix を奪い合い、誤った意味の entry が
   traffic を運び続けること -- は起きません。ただし flush が保証するのは衝突が
@@ -1929,9 +1938,10 @@ built-in に届きません。
   新しい instance が owner の状態を書いたり消したりできるのは、旧 instance を止めて状態の引継ぎ (または権限外の撤去) を終えてからです。
   引継ぎの前に新しい instance が止まると、host は input policy の有無にかかわらず、その場で宣言を受け付けなくします。
   旧 instance がまだ書ける間は、何も消しません。
-  旧 instance を止めた後は引継ぎをしません。input policy を持つ plugin では owner の状態を全部消し、失敗したら上と同じく再試行します。
-  input policy を持たない plugin では、旧 instance の最後の出力が、plugin を置き換えるか登録を解除するまで残り、更新されません。
+  旧 instance を止めた後は引継ぎをしません。input policy を持つ plugin では owner の状態を全部消し、失敗したら上と同じく再試行します。この撤去が失敗したときは、plugin は旧 instance が claim していた behavior を持ち続け、unrestored として記録されるので、その entry が指す slot も予約されたままです。どちらも、その後に再試行が成功しても、plugin を登録し直すか登録を解除するまで続きます。
+  input policy を持たない plugin では、旧 instance の最後の出力が、plugin を置き換えるか登録を解除するまで残り、更新されません。ただし、新しい capability や scope が覆わなくなったものは、引継ぎで撤去するのと同じく撤去します。権限を狭める登録は、plugin が止まっても効力を持ちます。その後の plugin は、引継ぎの後に止まった plugin と同じく、owner を持つ止まった plugin として残ります。旧 instance が宣言した広告を、新しい権限が許さなくなったものを除いて引き継ぎ、binding の編集に追従します。旧 instance が claim していた behavior も持ち続けます。残った出力がその behavior を持つことがあるので、新しい登録が外した behavior の path は、plugin を登録し直すか登録を解除するまで built-in applier に渡しません。永続化する登録は自分の behavior だけを挙げるので、再起動の後はその通りに claim します。
   plugin は stats で dead と出て、host はそのことを error として 1 回 log に出します。
+  どちらの場合も、登録は plugin が引継ぎの前に止まったことを示す error を返します。それでも新しい登録は永続化するので、再起動では新しい権限で復元します。復元がこのように終わったときは、plugin を止まった plugin として登録します。状態の撤去が失敗したときは unrestored にも挙げ、上のとおり登録し直すか登録を解除するまで挙げ続けます。新しい権限が覆わなくなったものの撤去が失敗したときは、prune の失敗と同じく登録は失敗します ([capability の削除と scope の縮小](#capability-の削除と-scope-の縮小) を参照)。
   引継ぎの途中で止まったときは、引継ぎを終えてから、owner を持つ plugin として止めます。
   引継ぎは plugin の event を待たず、自身の map と経路の操作だけを待つので、timeout はありません。
   引継ぎが失敗したときは新しい instance を閉じ、登録は失敗して、plugin は unrestored として残ります。

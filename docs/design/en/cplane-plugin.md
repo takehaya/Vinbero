@@ -1076,7 +1076,9 @@ built-in service SID's space cannot be stopped. Slot and locator exclusivity are
 enforced at registration. A plugin whose prune or restore failed leaves the running registry
 but keeps its state and claims in the maps, so its slots and locators stay reserved until it
 is forgotten. Otherwise a plugin under another name could take the same grants and collide
-with the leftover state. Prefix scopes are not exclusive. Operators sometimes overlap them on
+with the leftover state. The headend slots its leftover entries point at are reserved with them,
+read from the maps when it is recorded: a narrowing whose prune failed records the narrowed
+scope, and an entry it could not remove still sends packets to a slot it gave up. Prefix scopes are not exclusive. Operators sometimes overlap them on
 purpose, and actual conflicts are arbitrated by per-entry owners and leases.
 
 Locator exclusivity is checked by name. If locators with nested prefixes under different
@@ -1616,10 +1618,17 @@ So taking and releasing claims is matched against the flow of routes.
   stranded with nothing to implement them.
 - On unregister, the claim is released only after the flush of the owner's state succeeds
   (see the lifecycle section). Release is not symmetric with taking. When taking, the rib is
-  walked back and routes are withdrawn from the built-in applier; when releasing, the rib is
-  not fed back to the built-in applier. Routes re-evaluated after the release, through an
-  advertise or an update or withdraw of another path for the same forwarding prefix, are
-  delivered to the built-in applier and treated as ordinary service SIDs.
+  walked back and routes are withdrawn from the built-in applier; when releasing, the paths
+  that carry the released codepoint are not fed back to the built-in applier. Routes
+  re-evaluated after the release, through an advertise or an update or withdraw of another path
+  for the same forwarding prefix, are delivered to the built-in applier and treated as ordinary
+  service SIDs. The other paths of a prefix, which a claimed path kept out of a VRF, are handed to
+  the built-in applier at the release itself, without waiting for a path to change. This holds
+  for unregister, for forget, and for an upgrade that drops a behavior (once the registration
+  has taken over). The claim goes before that hand-over: an upgrade drops it when it
+  subscribes, unregister just before. A path carrying the released codepoint that changes in
+  between is delivered then, like any path re-evaluated after the release, and the release
+  leaves it delivered.
   Because the flush comes first, the owner collision the claim was preventing (the plugin's
   writes and the built-in install fighting over the same prefix, while an entry with the
   wrong meaning keeps carrying traffic) does not happen. But all the flush guarantees is that
@@ -2010,9 +2019,10 @@ Refresh, for example from another plugin's `unregister`.
   The new instance can write or delete the owner's state only after the old instance has stopped and the state takeover (or the removal of what is out of permission) has finished.
   If the new instance stops before the takeover, the host immediately stops accepting its declarations, with or without an input policy.
   While the old instance can still write, nothing is deleted.
-  After the old instance has stopped, there is no takeover. For a plugin with an input policy, all of the owner's state is deleted, and failures are retried as above.
-  For a plugin without an input policy, the old instance's last outputs remain, not updated, until the plugin is replaced or unregistered.
+  After the old instance has stopped, there is no takeover. For a plugin with an input policy, all of the owner's state is deleted, and failures are retried as above. If that removal fails, the plugin keeps the behaviors the old instance claimed and is recorded as unrestored, so the slots its entries point at stay reserved; both last until it is registered again or unregistered, even when a retry succeeds meanwhile.
+  For a plugin without an input policy, the old instance's last outputs remain, not updated, until the plugin is replaced or unregistered, except what the new capabilities or scope no longer cover: that is removed as the takeover would have removed it, so a registration that narrows the grants is in force although its plugin stopped. The plugin is then kept as a stopped plugin that holds the owner, as one that stops after the takeover is: it keeps what the old instance declared to advertise, less what the new grants no longer allow, and follows binding edits. It also keeps the behaviors the old instance claimed, which the outputs left installed may carry, so the paths with a behavior the new registration drops stay away from the built-in appliers until the plugin is registered again or unregistered. The persisted registration names only its own behaviors, so after a restart they are claimed as it says.
   The plugin shows as dead in stats, and the host logs this once as an error.
+  In both cases the registration returns an error saying that the plugin stopped before it took over. The new registration is persisted all the same, so a restart restores the new grants. A restore that ends so registers the plugin as stopped; it is also listed as unrestored when the removal of its state failed, and then, as above, until it is registered again or unregistered. If removing what the new grants no longer cover fails, the registration fails as a failed prune does (see [Removing capabilities and narrowing scope](#removing-capabilities-and-narrowing-scope)).
   If the new instance stops in the middle of the takeover, the takeover is finished first, and then it is stopped as a plugin that holds the owner.
   The takeover does not wait on plugin events, only on its own map and route operations, so there is no timeout.
   If the takeover fails, the new instance is closed, the registration fails, and the plugin remains as unrestored.

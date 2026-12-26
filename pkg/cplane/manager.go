@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"reflect"
 	"slices"
@@ -48,6 +49,14 @@ type BuiltinRetractor interface {
 // rolls back claims that live updates may already have observed.
 type BuiltinClaimRefresher interface {
 	RefreshBuiltinClaims()
+}
+
+// BuiltinClaimReleaser gives the built-in appliers, once a plugin's claims
+// on codepoints are released, the routes of the same prefixes those claims
+// kept from them, and keeps withholding the paths that carry a released
+// codepoint. *demux.Demux provides it.
+type BuiltinClaimReleaser interface {
+	ReleaseBuiltinClaims(codepoints []uint16)
 }
 
 // QuietSource can add a consumer without replaying to it, for a consumer
@@ -539,13 +548,16 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
 	}
-	if err := m.recordInventoryOwners(); err != nil {
+	// Nothing writes the entries an earlier run left before the restore,
+	// so one listing of the headend maps serves every record made here.
+	slotsLeft := m.headendSlotsLeft()
+	if err := m.recordInventoryOwners(slotsLeft); err != nil {
 		return nil, err
 	}
 	if cfg.Store != nil {
 		for _, u := range cfg.Store.Unloadable() {
 			reg := Registration{Name: u.Name, Input: u.Input, Scope: u.Scope, Behaviors: u.Behaviors}
-			m.recordUnrestored(reg, u.Reason)
+			m.recordUnrestoredWith(reg, u.Reason, slotsLeft(u.Name))
 			m.reserveInputDelegation(reg)
 		}
 		regs, _ := cfg.Store.List()
@@ -568,8 +580,8 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 // inventories as not restored. A crash during first publication can leave
 // inventory before the registration manifest exists: this keeps those owners
 // visible and their grants reserved, including when their WASM cannot be
-// loaded.
-func (m *Manager) recordInventoryOwners() error {
+// loaded. slotsLeft reads the slots their headend entries point at.
+func (m *Manager) recordInventoryOwners(slotsLeft func(string) headendSlotsRead) error {
 	for name, scope := range m.localSIDs.inventoryScopes() {
 		m.recordUnrestored(Registration{Name: name, Scope: scope}, fmt.Errorf("local SID inventory awaiting plugin registration"))
 	}
@@ -579,7 +591,8 @@ func (m *Manager) recordInventoryOwners() error {
 	}
 	for owner := range owners {
 		if parsed, ok, e := bpf.ParsePluginOwnerTag(string(owner)); e == nil && ok && parsed.IsBundle() {
-			m.recordUnrestored(Registration{Name: parsed.Bundle}, fmt.Errorf("forwarding inventory awaiting plugin registration"))
+			m.recordUnrestoredWith(Registration{Name: parsed.Bundle}, fmt.Errorf("forwarding inventory awaiting plugin registration"),
+				slotsLeft(parsed.Bundle))
 		}
 	}
 	return nil
@@ -822,6 +835,13 @@ func (m *Manager) heldGrantsExcept(name string) []heldGrants {
 			continue
 		}
 		held = append(held, grantsOf(other+" (unrestored)", u.scope))
+		// The slots its headend entries left in the maps point at can lie
+		// outside that scope: a narrowing whose prune failed records the
+		// narrowed scope, and the entries it could not remove still send
+		// packets to the slots it gave up.
+		if len(u.headendSlots.HeadendV4Slots)+len(u.headendSlots.HeadendV6Slots) > 0 {
+			held = append(held, grantsOf(other+" (headend entries left in the maps)", u.headendSlots))
+		}
 	}
 	m.unrestoredMu.Unlock()
 
@@ -1196,15 +1216,27 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 
 	err = m.handOver(ctx, reg, p, old, preserveInput)
 	windowEnded = true
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrStoppedBeforeTakeover) {
 		return err
 	}
-	m.exposeCommittedClaims(previousClaims, reg.Behaviors, wasInactive)
-
-	if (m.claims != nil && len(reg.Behaviors) > 0) || (policy != nil && policy.hasDelegation()) {
-		if r, ok := m.source.(BuiltinRetractor); ok {
-			r.RetractClaimedFromBuiltins()
-		}
+	// A plugin stopped before it took over still holds what it was
+	// granted, as a dead holder does. One that keeps its predecessor's
+	// outputs -- without an input policy, or with one whose removal
+	// failed and waits for its retry -- holds the behaviors its
+	// predecessor claimed as well: those outputs may carry them. The
+	// second case is read from the record diedTakingOver made, not from
+	// the generation again, which the retry timer may have moved since.
+	claims := reg.Behaviors
+	recorded := err != nil && m.isUnrestored(reg.Name)
+	if err != nil && (p.ops.generation() == genDeadKept || recorded) {
+		claims = m.keepPredecessorClaims(reg.Name, previousClaims, reg.Behaviors)
+	}
+	m.commitClaims(claims, policy, previousClaims, wasInactive)
+	if recorded {
+		m.setUnrestoredBehaviors(reg.Name, claims)
+	}
+	if err != nil {
+		return err
 	}
 
 	if m.snapshots != nil {
@@ -1246,6 +1278,43 @@ func (m *Manager) checkRegistrable(reg Registration, policy *inputPolicy) error 
 		return errManagerClosed
 	}
 	return m.checkInputRegistration(reg, policy)
+}
+
+// commitClaims makes claims a registration's claims in force, keeps the
+// built-in appliers off what it claims or has delegated, and gives them
+// what the codepoints it dropped kept from them.
+func (m *Manager) commitClaims(claims []uint16, policy *inputPolicy, previousClaims []uint16, wasInactive bool) {
+	m.exposeCommittedClaims(previousClaims, claims, wasInactive)
+	m.releaseToBuiltins(droppedCodepoints(previousClaims, claims))
+	if (m.claims != nil && len(claims) > 0) || (policy != nil && policy.hasDelegation()) {
+		if r, ok := m.source.(BuiltinRetractor); ok {
+			r.RetractClaimedFromBuiltins()
+		}
+	}
+}
+
+// keepPredecessorClaims claims for name, a plugin whose new instance stopped
+// before it took over and that keeps its predecessor's outputs, the
+// behaviors its predecessor claimed as well as those its registration asks
+// for, and returns them. What the predecessor declared for a behavior the
+// registration drops may still be installed, and the stopped plugin cannot
+// remove it, so the paths carrying the behavior stay away from the
+// built-in appliers until the plugin is registered again or unregistered,
+// either of which releases them. The registration persisted names only
+// its own behaviors, so a restart does not keep them.
+func (m *Manager) keepPredecessorClaims(name string, previousClaims, behaviors []uint16) []uint16 {
+	raw := m.rawClaims()
+	union := unionCodepoints(previousClaims, behaviors)
+	if raw == nil || len(union) == len(behaviors) {
+		return behaviors
+	}
+	if err := raw.Replace(name, union); err != nil {
+		m.logger.Error("could not keep the behaviors of a plugin that stopped before it took over; "+
+			"routes carrying them reach the built-in appliers",
+			zap.String("plugin", name), zap.Error(err))
+		return behaviors
+	}
+	return union
 }
 
 // takeOverOwnerState decides what a new generation does with the state
@@ -1416,7 +1485,7 @@ func (m *Manager) failPrune(ctx context.Context, reg Registration, p *plugin, re
 			zap.String("plugin", reg.Name), zap.Error(err))
 	}
 
-	m.recordUnrestored(reg, fmt.Errorf("capability or scope reduction could not be applied: %w", cause))
+	m.recordStopped(reg, fmt.Errorf("capability or scope reduction could not be applied: %w", cause))
 	m.logger.Error("could not remove the state a plugin held outside its new capabilities or scope; "+
 		"the plugin is stopped and that state is still installed",
 		zap.String("plugin", reg.Name), zap.Int("removed", removed), zap.Error(cause))
@@ -1484,44 +1553,7 @@ func (m *Manager) Restore(ctx context.Context) error {
 	regs, listErr := m.store.List()
 	for _, reg := range regs {
 		delegates := m.reserveInputDelegation(reg)
-		if err := m.Register(ctx, reg); err != nil {
-			m.logger.Error("could not restore a plugin from the store",
-				zap.String("plugin", reg.Name), zap.Error(err))
-			// One that is running and only could not be saved applies
-			// its routes itself.
-			if delegates && !m.isPluginLive(reg.Name) {
-				m.warnDelegationKept(reg.Name)
-			}
-			// Its behaviors are re-reserved. Register rolls its own claim
-			// back when it fails -- which is right for an operator's
-			// registration, where nothing was reserved before it -- but a
-			// restore is the other case: the reservation was taken before
-			// the demux started, precisely so routes carrying a codepoint
-			// nothing implements are withheld from the built-in appliers.
-			// Letting the rollback stand would hand them over to be
-			// installed as ordinary service SIDs, which is forwarding that
-			// is silently wrong rather than visibly absent.
-			if len(reg.Behaviors) > 0 && m.claims != nil {
-				if err := m.claims.Replace(reg.Name, reg.Behaviors); err != nil {
-					m.logger.Error("could not keep the behaviors of a plugin that failed to restore; "+
-						"routes carrying them will be installed with the wrong meaning",
-						zap.String("plugin", reg.Name), zap.Error(err))
-				} else {
-					m.logger.Warn("keeping the behaviors of a plugin that could not be restored; "+
-						"routes carrying them are not installed until it is registered again",
-						zap.String("plugin", reg.Name), zap.Uint16s("behaviors", reg.Behaviors))
-				}
-			}
-			// Recorded so it is visible. The daemon is still holding its
-			// state and its claim; an operator who cannot see that has no
-			// way to connect the routes going nowhere to the plugin that
-			// failed to start.
-			m.recordUnrestored(reg, err)
-			continue
-		}
-		m.clearUnrestored(reg.Name)
-		m.logger.Info("restored a control-plane plugin from the store",
-			zap.String("plugin", reg.Name))
+		m.restoreOne(reg, delegates, m.Register(ctx, reg))
 	}
 
 	// A manifest that would not even load -- an older format, most often --
@@ -1530,13 +1562,16 @@ func (m *Manager) Restore(ctx context.Context) error {
 	// were already reserved by ListClaims, which reads behaviors regardless
 	// of version, so routes carrying its codepoint are still withheld from
 	// the built-in appliers.
+	// No plugin writes the entries of one whose manifest would not load,
+	// so one listing serves them all.
+	slotsLeft := m.headendSlotsLeft()
 	for _, u := range m.store.Unloadable() {
 		m.logger.Warn("a stored plugin could not be restored; its state is left in place",
 			zap.String("plugin", u.Name), zap.Error(u.Reason))
 		reg := Registration{Name: u.Name, Input: u.Input, Behaviors: u.Behaviors, Scope: u.Scope}
 		// The record supplies the policy that was read when the manager was
 		// built, if the manifest can no longer be read.
-		reg = m.recordUnrestored(reg, u.Reason)
+		reg = m.recordUnrestoredWith(reg, u.Reason, slotsLeft(u.Name))
 		// Reserved when the manager was built, unless the manifest could
 		// not be read then. A plugin restored above, whose files went
 		// missing since, holds its own.
@@ -1546,6 +1581,58 @@ func (m *Manager) Restore(ctx context.Context) error {
 	}
 	m.logWaitingDrains()
 	return listErr
+}
+
+// restoreOne ends the restore of reg, whose registration returned err:
+// delegates reports whether its input delegation was reserved.
+func (m *Manager) restoreOne(reg Registration, delegates bool, err error) {
+	if errors.Is(err, ErrStoppedBeforeTakeover) {
+		// Registered, as a stopped plugin that holds its state and
+		// claims. It is also listed as unrestored when the removal of
+		// its state failed (diedTakingOver), until it is registered
+		// again or unregistered, even if a retry succeeds meanwhile.
+		m.logger.Error("a restored plugin stopped before it took over",
+			zap.String("plugin", reg.Name), zap.Error(err))
+		return
+	}
+	if err != nil {
+		m.logger.Error("could not restore a plugin from the store",
+			zap.String("plugin", reg.Name), zap.Error(err))
+		// One that is running and only could not be saved applies
+		// its routes itself.
+		if delegates && !m.isPluginLive(reg.Name) {
+			m.warnDelegationKept(reg.Name)
+		}
+		// Its behaviors are re-reserved. Register rolls its own claim
+		// back when it fails -- which is right for an operator's
+		// registration, where nothing was reserved before it -- but a
+		// restore is the other case: the reservation was taken before
+		// the demux started, precisely so routes carrying a codepoint
+		// nothing implements are withheld from the built-in appliers.
+		// Letting the rollback stand would hand them over to be
+		// installed as ordinary service SIDs, which is forwarding that
+		// is silently wrong rather than visibly absent.
+		if len(reg.Behaviors) > 0 && m.claims != nil {
+			if err := m.claims.Replace(reg.Name, reg.Behaviors); err != nil {
+				m.logger.Error("could not keep the behaviors of a plugin that failed to restore; "+
+					"routes carrying them will be installed with the wrong meaning",
+					zap.String("plugin", reg.Name), zap.Error(err))
+			} else {
+				m.logger.Warn("keeping the behaviors of a plugin that could not be restored; "+
+					"routes carrying them are not installed until it is registered again",
+					zap.String("plugin", reg.Name), zap.Uint16s("behaviors", reg.Behaviors))
+			}
+		}
+		// Recorded so it is visible. The daemon is still holding its
+		// state and its claim; an operator who cannot see that has no
+		// way to connect the routes going nowhere to the plugin that
+		// failed to start.
+		m.recordStopped(reg, err)
+		return
+	}
+	m.clearUnrestored(reg.Name)
+	m.logger.Info("restored a control-plane plugin from the store",
+		zap.String("plugin", reg.Name))
 }
 
 // warnDelegationKept logs that the routes delegated to a plugin that could not
@@ -1574,11 +1661,31 @@ type UnrestoredPlugin struct {
 	// one's state is still pinned in the maps. Empty for a manifest that
 	// would not even load, since its scope was never parsed.
 	scope Scope
+	// headendSlots holds the plugin slots the headend entries it left in
+	// the maps point at, as headend v4 and v6 slots, read when it was
+	// recorded after a failure. They stay reserved as its scope does.
+	headendSlots Scope
 }
 
 // recordUnrestored records reg as not restored and returns it with the scope
 // and the input policy of the name's previous record where it has none.
 func (m *Manager) recordUnrestored(reg Registration, cause error) Registration {
+	return m.recordUnrestoredWith(reg, cause, headendSlotsRead{})
+}
+
+// recordStopped is recordUnrestored for a plugin whose state stays in the
+// maps after a failure: a failed prune, a restore that failed, a removal
+// that waits for its retry. The slots its headend entries point at stay
+// reserved with the record. Reading them lists the headend maps once per
+// family; it runs on those failures only, not on the paths a running plugin
+// takes. A start records the plugins whose manifest would not load and the
+// owners of forwarding state from one listing instead (headendSlotsLeft).
+func (m *Manager) recordStopped(reg Registration, cause error) Registration {
+	return m.recordUnrestoredWith(reg, cause, m.headendSlotsInUse(reg.Name))
+}
+
+func (m *Manager) recordUnrestoredWith(reg Registration, cause error, read headendSlotsRead) Registration {
+	headendSlots := read.slots
 	m.unrestoredMu.Lock()
 	defer m.unrestoredMu.Unlock()
 	if old, ok := m.unrestored[reg.Name]; ok {
@@ -1588,16 +1695,128 @@ func (m *Manager) recordUnrestored(reg Registration, cause error) Registration {
 		if reg.Input == nil {
 			reg.Input = old.input
 		}
+		// A family whose maps were not read -- a registration awaiting
+		// restore reads none, a failed listing leaves one out -- keeps the
+		// slots an earlier record read: the entries may still be there.
+		if !read.v4 {
+			headendSlots.HeadendV4Slots = old.headendSlots.HeadendV4Slots
+		}
+		if !read.v6 {
+			headendSlots.HeadendV6Slots = old.headendSlots.HeadendV6Slots
+		}
 	}
 	m.unrestored[reg.Name] = UnrestoredPlugin{
-		Name:      reg.Name,
-		input:     reg.Input,
-		Behaviors: append([]uint16(nil), reg.Behaviors...),
-		Reason:    cause.Error(),
-		Since:     time.Now(),
-		scope:     reg.Scope,
+		Name:         reg.Name,
+		input:        reg.Input,
+		Behaviors:    append([]uint16(nil), reg.Behaviors...),
+		Reason:       cause.Error(),
+		Since:        time.Now(),
+		scope:        reg.Scope,
+		headendSlots: headendSlots,
 	}
 	return reg
+}
+
+// headendSlotsRead is what headendSlotsInUse read: the slots, and for each
+// family whether its maps were read.
+type headendSlotsRead struct {
+	slots  Scope
+	v4, v6 bool
+}
+
+// headendSlotsInUse returns the plugin slots the headend entries owned by
+// name point at, as the headend slots of a scope. A family whose maps
+// cannot be read is left out, marked unread, and the failure logged: the
+// record keeps that family's slots from the name's earlier record, and
+// still reserves the plugin's scope.
+func (m *Manager) headendSlotsInUse(name string) headendSlotsRead {
+	var out headendSlotsRead
+	owner := bpf.OwnerPluginBundle(name)
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		held, err := m.headend.OwnedEntries(owner, af)
+		if err != nil {
+			m.logger.Warn("could not read the headend entries a stopped plugin left; "+
+				"the slots they use are reserved only as far as its scope covers them",
+				zap.String("plugin", name), zap.Error(err))
+			continue
+		}
+		out.set(af, pluginHeadendSlots(held))
+	}
+	return out
+}
+
+// headendSlotsLeft lists the headend maps once, at its first call, and
+// returns what headendSlotsInUse would return for a plugin, from that
+// listing. It is for the records of a start, where many plugins are
+// recorded and nothing writes their entries in between.
+func (m *Manager) headendSlotsLeft() func(name string) headendSlotsRead {
+	var (
+		listed  bool
+		byOwner [2]map[bpf.OwnerTag][]HeadendDesired
+		read    [2]bool
+	)
+	families := [2]AddressFamily{AFv4, AFv6}
+	return func(name string) headendSlotsRead {
+		if !listed {
+			listed = true
+			for i, af := range families {
+				held, err := m.headend.EntriesByOwner(af)
+				if err != nil {
+					m.logger.Warn("could not read the headend entries the stopped plugins left; "+
+						"the slots they use are reserved only as far as their scopes cover them", zap.Error(err))
+					continue
+				}
+				byOwner[i], read[i] = held, true
+			}
+		}
+		var out headendSlotsRead
+		owner := bpf.OwnerPluginBundle(name)
+		for i, af := range families {
+			if read[i] {
+				out.set(af, pluginHeadendSlots(byOwner[i][owner]))
+			}
+		}
+		return out
+	}
+}
+
+// set records the slots read for one family.
+func (r *headendSlotsRead) set(af AddressFamily, slots []uint32) {
+	if af == AFv4 {
+		r.slots.HeadendV4Slots, r.v4 = slots, true
+	} else {
+		r.slots.HeadendV6Slots, r.v6 = slots, true
+	}
+}
+
+// pluginHeadendSlots returns the plugin slots held entries point at, sorted.
+func pluginHeadendSlots(held []HeadendDesired) []uint32 {
+	slots := map[uint32]struct{}{}
+	for _, d := range held {
+		if d.Entry != nil && isPluginHeadendSlot(d.Entry.Mode) {
+			slots[uint32(d.Entry.Mode)] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(slots))
+}
+
+// isUnrestored reports whether name is recorded as unrestored.
+func (m *Manager) isUnrestored(name string) bool {
+	m.unrestoredMu.Lock()
+	defer m.unrestoredMu.Unlock()
+	_, ok := m.unrestored[name]
+	return ok
+}
+
+// setUnrestoredBehaviors records behaviors as the codepoints claimed on
+// behalf of name's unrestored record.
+func (m *Manager) setUnrestoredBehaviors(name string, behaviors []uint16) {
+	m.unrestoredMu.Lock()
+	defer m.unrestoredMu.Unlock()
+	if u, ok := m.unrestored[name]; ok {
+		u.Behaviors = slices.Clone(behaviors)
+		m.unrestored[name] = u
+	}
 }
 
 func (m *Manager) clearUnrestored(name string) {
@@ -1617,7 +1836,7 @@ func (m *Manager) Unrestored() []UnrestoredPlugin {
 	out := make([]UnrestoredPlugin, 0, len(m.unrestored))
 	for _, u := range m.unrestored {
 		u.Behaviors = slices.Clone(u.Behaviors)
-		u.input, u.scope = nil, Scope{}
+		u.input, u.scope, u.headendSlots = nil, Scope{}, Scope{}
 		out = append(out, u)
 	}
 	m.unrestoredMu.Unlock()
@@ -1945,11 +2164,26 @@ func (m *Manager) releaseReservations(name string, refresh bool) {
 		// re-advertise retained paths matching those claims. After release,
 		// live updates, refreshes and RIB replay use the current claims and
 		// delegation; they may deliver those paths with built-in semantics.
+		// The release itself hands over only the other paths of their
+		// prefixes, which the claims kept from the built-in appliers.
+		released := m.claims.Claims(name)
 		m.claims.Release(name)
+		m.releaseToBuiltins(released)
 	}
 	m.dropRefusal(name)
 	m.setFlushPending(name, false)
 	m.clearUnrestored(name)
+}
+
+// releaseToBuiltins tells the source that the claims on codepoints were
+// released.
+func (m *Manager) releaseToBuiltins(codepoints []uint16) {
+	if len(codepoints) == 0 {
+		return
+	}
+	if r, ok := m.source.(BuiltinClaimReleaser); ok {
+		r.ReleaseBuiltinClaims(codepoints)
+	}
 }
 
 // teardown stops delivery and closes an instance without touching the

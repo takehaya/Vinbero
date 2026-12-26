@@ -505,6 +505,39 @@ func (d *Demux) RefreshBuiltinClaims() {
 	}
 }
 
+// ReleaseBuiltinClaims gives the built-in appliers what the claims on
+// codepoints kept from them, once those claims are released: a path of the
+// same prefix without such a codepoint, which a claimed path kept out of a
+// VRF, is delivered or has its exclusion lifted. The paths that carry a
+// released codepoint stay withheld until they change; delivered now, the
+// appliers would install a codepoint they do not implement as an ordinary
+// service SID. One that changed after the release and before this call was
+// delivered then, and stays delivered. Call it after the release;
+// RefreshBuiltinClaims would hand those paths over too.
+//
+// It walks the paths the views retain, in memory, and sends only what
+// changes, so it is meant for a release, not for every update.
+func (d *Demux) ReleaseBuiltinClaims(codepoints []uint16) {
+	if d == nil || len(codepoints) == 0 {
+		return
+	}
+	released := make(map[uint16]struct{}, len(codepoints))
+	for _, cp := range codepoints {
+		released[cp] = struct{}{}
+	}
+	d.mu.RLock()
+	var views []*builtinView
+	for _, c := range d.consumers {
+		if c.view != nil {
+			views = append(views, c.view)
+		}
+	}
+	d.mu.RUnlock()
+	for _, view := range views {
+		view.release(released)
+	}
+}
+
 // ReplayBuiltin replays the RIB through a registered applier's live view.
 // In particular, EVPN import-surface rescue must retain the same path history
 // as live delivery so a later claim retracts every installed sibling path.
