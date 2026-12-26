@@ -190,3 +190,26 @@ func TestVPNGroup_WithdrawRetiresAPrefixWhoseTriggerAnotherOwnerHolds(t *testing
 		t.Errorf("ReconcileTracked = %v, want nothing left to do", err)
 	}
 }
+
+// Both reconciliation and gc can try the last candidate's removal.
+func TestSRPolicyTable_DeleteFailureIsLoggedOnceAcrossGC(t *testing.T) {
+	fm := newFakePolicyMap()
+	core, logs := observer.New(zapcore.ErrorLevel)
+	tbl := newSRPolicyTable(fm, zap.New(core))
+	p := policy(200, "2001:db8::1", bgpCand(1, 100, "fd00:2::"))
+	tbl.apply(p, testSource, false)
+	fm.deleteErr = errors.New("policy map busy")
+	tbl.apply(p, testSource, true)
+	for range 3 {
+		if n := tbl.retryFailed(); n != 1 {
+			t.Fatalf("retryFailed = %d, want 1", n)
+		}
+	}
+	if n := logs.Len(); n != 1 {
+		t.Errorf("logged %d errors for the same removal, want 1", n)
+	}
+	fm.deleteErr = nil
+	if n := tbl.retryFailed(); n != 0 {
+		t.Errorf("retryFailed after recovery = %d, want 0", n)
+	}
+}

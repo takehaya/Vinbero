@@ -539,7 +539,7 @@ func (a *Applier) SetEarlierFDBRemoved(f func()) {
 // flushVPNFreedLocked hands what the holder of vpnMu freed to the capacity
 // retry: the families with refused routes that have room now, and the
 // tracked pass when a group or trigger was removed (vpnGroupTable.freed)
-// while a destination waits for a write that failed. During a replay it
+// while a destination waits for room. During a replay it
 // leaves the record for the tracked pass that follows the replay. Callers
 // hold vpnMu.
 func (a *Applier) flushVPNFreedLocked() {
@@ -554,7 +554,7 @@ func (a *Applier) flushVPNFreedLocked() {
 	if f == nil {
 		return
 	}
-	tracked := t.freed && t.writeWaiting()
+	tracked := t.freed && len(t.waiting) != 0
 	t.freed = false
 	families := slices.Sorted(maps.Keys(t.replay))
 	clear(t.replay)

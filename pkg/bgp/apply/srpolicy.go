@@ -148,12 +148,8 @@ type policyState struct {
 	// REPLACE-C-SID containers are never sliced mid-container). nil when no
 	// intermediate transport segments need to be traversed by the probe.
 	probeTransport []netip.Addr
-	// waitsForRoom records that the key is in srPolicyTable.failed because
-	// its write found sr_policy_map full (roomCanCure), so a removal may let
-	// it succeed. failure is how its last write or removal failed, logged
-	// once while it keeps failing that way.
-	waitsForRoom bool
-	failure      failureNote
+	// The last write or removal error, logged once while it persists.
+	failure failureNote
 }
 
 // setPath records src's path for candidate cid, in place of the one src sent
@@ -213,7 +209,8 @@ type srPolicyTable struct {
 	// failed holds the keys whose sr_policy_map entry does not match the
 	// table because a write or a removal failed (a full map, for one).
 	// retryFailed makes them again from the tracked pass.
-	failed map[policyKey]struct{}
+	failed  map[policyKey]struct{}
+	waiting roomWaiters[policyKey]
 	// onWriteFailed, when set, is invoked -- outside the table lock -- after
 	// a write or a removal for a key failed outside retryFailed, so the
 	// applier asks for a tracked pass.
@@ -426,29 +423,18 @@ func (t *srPolicyTable) notifyWriteFailed(failed bool) {
 // look while some key waits for a write that found the map full, and clears
 // the record. A removal that failed, or a write that failed otherwise, is not
 // waiting for room: the failure's own series of tracked passes retries it.
-// It looks at the failing keys only. Caller holds t.mu.
+// Caller holds t.mu.
 func (t *srPolicyTable) takeRoomFreedLocked() bool {
-	freed := t.freed && t.roomWaitingLocked()
+	freed := t.freed && len(t.waiting) != 0
 	t.freed = false
 	return freed
-}
-
-// roomWaitingLocked reports whether a failing key waits for room. Caller
-// holds t.mu.
-func (t *srPolicyTable) roomWaitingLocked() bool {
-	for key := range t.failed {
-		if st := t.byKey[key]; st != nil && st.waitsForRoom {
-			return true
-		}
-	}
-	return false
 }
 
 // settledLocked records that the map entry of key matches st again. Caller
 // holds t.mu.
 func (t *srPolicyTable) settledLocked(key policyKey, st *policyState) {
 	delete(t.failed, key)
-	st.waitsForRoom = false
+	delete(t.waiting, key)
 	st.failure.clear()
 }
 
@@ -499,6 +485,7 @@ func (t *srPolicyTable) failedRemovalsFirstLocked() []policyKey {
 		st := t.byKey[key]
 		if st == nil {
 			delete(t.failed, key)
+			delete(t.waiting, key)
 			continue
 		}
 		if _, _, ok := bestCandidate(st.candidates); ok {
@@ -611,14 +598,14 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 	_, hasRetained := t.retainedMapIDs[st.id]
 	if st.installed != nil || hasRetained {
 		if err := t.mapOps.DeleteSRPolicy(st.id); err != nil {
-			st.failure.log(t.logger, "gc: delete sr_policy_map entry", err,
+			st.failure.log(t.logger, "delete sr_policy_map entry", err,
 				zap.Uint32("policy_id", st.id))
 			// Keep the state (and its id) so the stale map entry is never
 			// orphaned under a reused id. The tracked pass (retryFailed),
 			// or the graceful restart sweep for a retained id, retries.
 			if st.installed != nil {
 				t.failed[key] = struct{}{}
-				st.waitsForRoom = false
+				delete(t.waiting, key)
 			}
 			return
 		}
@@ -627,7 +614,7 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 		delete(t.retainedMapIDs, st.id)
 		t.freed = true
 	}
-	delete(t.failed, key)
+	t.settledLocked(key, st)
 	delete(t.byKey, key)
 	if st.id != 0 {
 		t.freeIDs = append(t.freeIDs, st.id)
@@ -656,7 +643,7 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 					zap.Uint32("policy_id", st.id))
 				// The old transport stays in the map; retryFailed removes it.
 				t.failed[key] = struct{}{}
-				st.waitsForRoom = false
+				delete(t.waiting, key)
 				return false
 			}
 			st.installed = nil
@@ -698,7 +685,7 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 			// entry, so the routes go to their service SID); retryFailed
 			// writes it again.
 			t.failed[key] = struct{}{}
-			st.waitsForRoom = roomCanCure(err)
+			t.waiting.record(key, err)
 			return false
 		}
 		// Clone so `installed` does not alias the packed slice: the
