@@ -120,3 +120,19 @@ func TestCompositionCountsRetainedMACsWhileWithdrawalFails(t *testing.T) {
 		t.Fatal("group did not use the quota freed by pruning")
 	}
 }
+
+func TestCompositionRetryResolvesTheCurrentMUPInstance(t *testing.T) {
+	p, f := compositionOps(t)
+	id := uint32(7)
+	p.resolveMUPInstance = func(string) (uint32, error) { return id, nil }
+	f.failOn = "10.0.0.1/32"
+	if err := putComposition(p, desiredComposition(1)); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	id = 8
+	f.failOn = ""
+	p.RetryPending()
+	if _, ok := f.uplinks[serviceKey(8, "192.0.2.1", 256, 32)]; !ok {
+		t.Fatal("retry used a stale instance")
+	}
+}

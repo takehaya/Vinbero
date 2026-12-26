@@ -123,7 +123,11 @@ func (p *PluginOps) retryForwarding() {
 	ready := p.gen.followsBindings() && !p.bindingEditWaitsLocked()
 	p.mu.Unlock()
 	if ready && p.forward != nil && !p.forward.done {
-		_ = p.finishForwardingLocked()
+		if err := p.refreshForwardingLocked(); err != nil {
+			p.mu.Lock()
+			p.outputFailure = err.Error()
+			p.mu.Unlock()
+		}
 	}
 }
 
@@ -267,11 +271,11 @@ func (p *PluginOps) discardForwardingLocked() {
 // A VRF binding notification only changes the advertised routes.
 func (p *PluginOps) refreshForwardingLocked() error {
 	goal := p.forward
-	if goal == nil || !goal.done {
+	if goal == nil {
 		return nil
 	}
 	raw := goal.txn.composition
-	if len(raw.MupUplinks)+len(raw.ForwardingHeadends) == 0 {
+	if goal.done && len(raw.MupUplinks)+len(raw.ForwardingHeadends) == 0 {
 		return nil
 	}
 	d, err := p.normalizeForwarding(raw)
@@ -281,9 +285,12 @@ func (p *PluginOps) refreshForwardingLocked() error {
 	old := goal.desired
 	d.routes = old.routes
 	if reflect.DeepEqual(old, d) {
-		return nil
+		if goal.done {
+			return nil
+		}
+		return p.finishForwardingLocked()
 	}
-	next := &forwardingGoal{txn: goal.txn, desired: d}
+	next := &forwardingGoal{txn: goal.txn, desired: d, pruned: goal.pruned}
 	if err = p.checkForwardingLocked(next); err != nil {
 		return err
 	}
