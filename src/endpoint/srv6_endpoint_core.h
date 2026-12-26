@@ -665,7 +665,7 @@ static __always_inline void endpoint_handoff(
     __u8 slot = next->action;
     // A service return still has the circuit VLAN in place of csid_end_seen.
     bool first_endpoint = tctx->dispatch_type == DISPATCH_SERVICE_RETURN;
-    if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type, inner_proto, slot, first_endpoint) == 0)
+    if (tailcall_ctx_write_sid_step(next, l3_offset, dispatch_type, inner_proto, slot, first_endpoint) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, slot);
     tctx->dispatch_type = DISPATCH_HANDOFF_FAILED;
 }

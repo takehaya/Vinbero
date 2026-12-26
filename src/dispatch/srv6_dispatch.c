@@ -277,7 +277,7 @@ static __always_inline int process_srv6_decap_nosrh(
     if (!nosrh_dispatchable(entry->action, nh) && !nosrh_gtp6_d_bound(ctx, entry, ip6h))
         return XDP_PASS;
 
-    if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_NOSRH, nh, entry->action, true) == 0)
+    if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_NOSRH, nh, entry->action) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, entry->action);
 
     return slot_empty_verdict(ctx, l3_offset, 0, 0);
@@ -315,7 +315,7 @@ static __always_inline int process_srv6_localsid(
     if (endpoint_pop_spent_srh(ctx, l3_offset, entry->action) != 0)
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
-    if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_LOCALSID, 0, entry->action, true) == 0)
+    if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_LOCALSID, 0, entry->action) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, entry->action);
 
     return slot_empty_verdict(ctx, l3_offset, 0, 0);
