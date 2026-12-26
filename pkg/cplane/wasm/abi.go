@@ -81,8 +81,12 @@ const FeatureScopedBGPMetadata uint64 = 16
 // opaque_route_key, and scope-authorized opaque_families grants).
 const FeatureOpaqueFamilies uint64 = 32
 
+// FeatureLocalSIDCSID says the host installs NEXT local SIDs at the
+// locator's function prefix and retains the plugin's behavior codepoint.
+const FeatureLocalSIDCSID uint64 = 64
+
 // HostFeatures is the bitmap input_features reports.
-const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata | FeatureOpaqueFamilies
+const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata | FeatureOpaqueFamilies | FeatureLocalSIDCSID
 
 // HostModule is the import module name for Vinbero's capability functions.
 // WASI runtime services are linked separately as wasi_snapshot_preview1.

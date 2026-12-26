@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 )
@@ -299,7 +300,13 @@ func TestDeleteLearnedFdbOnPortsRemovesOnlyLearnedLocalEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	held := *buildFdbKey(100, mac(7))
-	removed, err := m.DeleteLearnedFdbOnPorts(func(oif uint32) bool { return oif == 5 }, func(k FdbKey) bool { return k == held })
+	lost := func(oif uint32) bool { return oif == 5 }
+	keep := func(k FdbKey, _ uint32) bool { return k == held }
+	found, err := m.FindLearnedFdbOnPorts(lost, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed, err := m.DeleteLearnedFdbOnPorts(found, lost, keep, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,5 +326,126 @@ func TestDeleteLearnedFdbOnPortsRemovesOnlyLearnedLocalEntries(t *testing.T) {
 	}
 	if _, err := m.GetFdb(100, mac(6)); err != nil {
 		t.Errorf("the owned entry was removed: %v", err)
+	}
+}
+
+// FindLearnedFdbOnPorts scans without controlLifecycle, so learning goes on
+// during the scan. DeleteLearnedFdbOnPorts checks each key it is given again:
+// an entry that moved to another port, or that keep now keeps, since the scan
+// stays.
+func TestFindLearnedFdbOnPortsScansWithoutTheLock(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, b} }
+	for b := byte(1); b <= 3; b++ {
+		if err := m.objs.FdbMap.Put(buildFdbKey(100, mac(b)), &FdbEntry{Oif: 5, BdId: 100, LastSeen: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lost := func(oif uint32) bool { return oif == 5 }
+	keptNow := false
+	keep := func(k FdbKey, _ uint32) bool { return keptNow && k == *buildFdbKey(100, mac(3)) }
+
+	var found []FdbKey
+	var err error
+	done := make(chan struct{})
+	m.controlLifecycle.Lock()
+	go func() {
+		defer close(done)
+		found, err = m.FindLearnedFdbOnPorts(lost, keep)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("the scan waited for controlLifecycle")
+	}
+	m.controlLifecycle.Unlock()
+	<-done
+	if err != nil || len(found) != 3 {
+		t.Fatalf("found %v, %v; want the three entries", found, err)
+	}
+
+	if _, err := m.LearnFdb(100, mac(2), 6, false); err != nil {
+		t.Fatal(err)
+	}
+	keptNow = true
+	removed, err := m.DeleteLearnedFdbOnPorts(found, lost, keep, 0)
+	if err != nil || len(removed) != 1 || removed[0] != *buildFdbKey(100, mac(1)) {
+		t.Fatalf("removed %v, %v; want only the entry still on the lost port", removed, err)
+	}
+	for b := byte(2); b <= 3; b++ {
+		if _, err := m.GetFdb(100, mac(b)); err != nil {
+			t.Errorf("entry %d was removed: %v", b, err)
+		}
+	}
+}
+
+// TestFindLearnedFdbOnPortsScansAgainWhenDeletesAbortIt checks that a scan
+// the control plane's deletes restart until the iterator gives up is done
+// again under controlLifecycle instead of failing.
+func TestFindLearnedFdbOnPortsScansAgainWhenDeletesAbortIt(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, b} }
+	for b := byte(1); b <= 3; b++ {
+		if err := m.objs.FdbMap.Put(buildFdbKey(100, mac(b)), &FdbEntry{Oif: 5, BdId: 100, LastSeen: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lost := func(oif uint32) bool { return oif == 5 }
+	// The key the scan stands on is deleted at each step, so the next step
+	// starts over from the first key (a hash map's next key of a missing
+	// key), and the key deleted the step before is written back: the first
+	// scan never ends, and the iterator gives up after max_entries steps.
+	// The churn ends with every entry back, before the second scan.
+	churn := int(m.objs.FdbMap.MaxEntries()) + 1
+	var pending *FdbKey
+	put := func(k *FdbKey) {
+		if err := m.objs.FdbMap.Put(k, &FdbEntry{Oif: 5, BdId: 100, LastSeen: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := func(k FdbKey, _ uint32) bool {
+		if churn == 0 {
+			return false
+		}
+		churn--
+		if err := m.objs.FdbMap.Delete(&k); err != nil {
+			t.Fatal(err)
+		}
+		if pending != nil {
+			put(pending)
+		}
+		pending = &k
+		if churn == 0 {
+			put(pending)
+		}
+		return false
+	}
+	found, err := m.FindLearnedFdbOnPorts(lost, keep)
+	if err != nil {
+		t.Fatalf("scan failed: %v", err)
+	}
+	seen := map[FdbKey]bool{}
+	for _, k := range found {
+		seen[k] = true
+	}
+	if len(seen) != 3 {
+		t.Fatalf("found %v; want the three entries", found)
+	}
+}
+
+// A port that recovered after the scan can learn the same MAC on the same port.
+func TestDeleteLearnedFdbOnPortsRechecksLastSeen(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	key := buildFdbKey(100, net.HardwareAddr{2, 0, 0, 0, 0, 1})
+	lost := func(oif uint32) bool { return oif == 5 }
+	keep := func(FdbKey, uint32) bool { return false }
+	for _, seen := range []uint64{10, 11, 9} {
+		if err := m.objs.FdbMap.Put(key, &FdbEntry{Oif: 5, BdId: 100, LastSeen: seen}); err != nil {
+			t.Fatal(err)
+		}
+		removed, err := m.DeleteLearnedFdbOnPorts([]FdbKey{*key}, lost, keep, 10)
+		if err != nil || (len(removed) == 1) != (seen < 10) {
+			t.Fatalf("last seen %d, cutoff 10: removed %v, err %v", seen, removed, err)
+		}
 	}
 }

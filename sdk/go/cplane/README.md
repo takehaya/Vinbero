@@ -264,6 +264,10 @@ commit does not guarantee notification delivery when the host queue is full.
 An unchanged address and SID structure already delivered to this instance need
 not be notified again.
 
+To match a uSID container through the function, set `LocalSID.CSIDFlavor` to `CSIDFlavorNext` on a uSID locator and leave `ArgumentLen` at zero.
+`ApplyLocalSIDs` returns `ErrNoLocalSIDCSID` before sending anything if the host lacks `FeatureLocalSIDCSID`.
+The [XDP plugin](../../../docs/design/en/plugin-sdk.md) shifts the container.
+
 To allocate a parameterized SRv6 behavior (`LOC:FUNC:ARG::`, RFC 8986 §3.1),
 set `LocalSID.ArgumentLen` to the bit width of the argument accepted immediately
 after `LOC:FUNC` (`0 < ArgumentLen <= locator.ArgumentLen`). Setting a non-zero

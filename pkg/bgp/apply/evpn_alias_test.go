@@ -290,7 +290,7 @@ func TestApplier_EVPNAliasingDissolveRepointsMacs(t *testing.T) {
 	}
 }
 
-// A MAC that arrives on an aliased segment while many other {ESI, PE} pairs
+// A MAC that arrives on an aliased segment while many other segments
 // are indexed must still be indexed: its entry points at the ES peer, and the
 // dissolve finds the entries to point back only through the index. Unindexed,
 // it would keep the freed ES-peer index, which the next segment gets.
@@ -299,7 +299,7 @@ func TestApplier_EVPNAliasingDissolveRepointsMacsOfAManyPairIndex(t *testing.T) 
 	a, fh := aliasSegment(t, esi)
 	for i := 0; i < maxTrackedESIs*maxMembersPerESI; i++ {
 		other := [10]byte{0xee, byte(i >> 8), byte(i)}
-		a.evpn.macsByES[esMemberKey{esi: other, pe: "fd00::9"}] = map[evpnFdbKey]struct{}{}
+		a.evpn.macsByES[esDestKey{bdID: 100, esi: other}] = map[evpnFdbKey]struct{}{}
 	}
 	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN,
 		EVPN: rt2From("65000:100:2", "aa:bb:cc:00:00:01", "fd00:2:2:d2::", "fd00::2", esi)})

@@ -103,7 +103,7 @@ type delayedAgeOps struct {
 	afterWalk func()
 }
 
-func (d delayedAgeOps) AgeFdbEntries(ns uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {
+func (d delayedAgeOps) AgeFdbEntries(ns uint64, keep func(bpf.FdbKey, uint32) bool) ([]bpf.AgedFdbEntry, error) {
 	aged, err := d.fakeFdbMapOps.AgeFdbEntries(ns, keep)
 	d.afterWalk()
 	return aged, err

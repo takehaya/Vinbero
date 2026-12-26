@@ -76,6 +76,7 @@ static __always_inline void fdb_learn_source(
             return;
         struct fdb_entry learn_val = {
             .oif = ctx->ingress_ifindex,
+            .peer_index = vlan_id, // a local entry's circuit VLAN
             .last_seen = bpf_ktime_get_ns(),
         };
         if (bpf_map_update_elem(&fdb_map, &key, &learn_val, BPF_NOEXIST) != 0)
@@ -95,12 +96,15 @@ static __always_inline void fdb_learn_source(
             fdb_report_held(&key, ctx->ingress_ifindex, vlan_id, false);
         return;
     }
-    if (!old.is_remote && old.oif != ctx->ingress_ifindex) {
-        union fdb_forward next = { .oif = ctx->ingress_ifindex };
+    // A host that moves to another port, or to another circuit of the
+    // same port, takes the entry with it. Only a move to another port is
+    // reported: the advertised MAC stays the same.
+    if (!old.is_remote && (old.oif != ctx->ingress_ifindex || old.vlan_id != vlan_id)) {
+        union fdb_forward next = { .oif = ctx->ingress_ifindex, .vlan_id = vlan_id };
         if (fdb_replace_forward(existing, old, next)) {
             __u64 now = bpf_ktime_get_ns();
             existing->last_seen = now;
-            if (bum_mode == BUM_MODE_XDP &&
+            if (bum_mode == BUM_MODE_XDP && old.oif != ctx->ingress_ifindex &&
                 fdb_event_budget_take(&fdb_move_budget_map, now, FDB_MOVE_EVENTS_PER_CPU))
                 bum_fdb_event_emit(key.bd_id, eth->h_source, ctx->ingress_ifindex,
                                    FDB_EVENT_MOVE);

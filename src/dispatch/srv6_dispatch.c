@@ -274,7 +274,7 @@ static __always_inline int process_srv6_decap_nosrh(
     if (sid_entry_is_held(entry))
         return XDP_DROP;
 
-    if (!nosrh_dispatchable(entry->action, nh) && !nosrh_gtp6_d_bound(ctx, entry, ip6h))
+    if (!nosrh_dispatchable(entry, nh) && !nosrh_gtp6_d_bound(ctx, entry, ip6h))
         return XDP_PASS;
 
     if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_NOSRH, nh, entry->action) == 0)
@@ -312,7 +312,7 @@ static __always_inline int process_srv6_localsid(
     // SID removed from it.
     if (sid_entry_is_held(entry))
         return XDP_DROP;
-    if (endpoint_pop_spent_srh(ctx, l3_offset, entry->action) != 0)
+    if (endpoint_pop_spent_srh(ctx, l3_offset, entry) != 0)
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
 
     if (tailcall_ctx_write_sid(entry, l3_offset, DISPATCH_LOCALSID, 0, entry->action) == 0)

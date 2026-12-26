@@ -50,3 +50,5 @@ sudo ./setup.sh
 sudo ./test.sh
 sudo ./teardown.sh
 ```
+
+XDP plugin と controller は aux の payload の並びを共有します (`sdk/examples/plugin-opaque-session/plugin.c` の `struct plugin_opaque_session_aux` と、`sdk/examples/cplane-opaque-session/controller.go` の `EncodeAux`)。どちらも schema version 2 を持ちます。片方を変えたら、もう片方も同じ version で作り直してください。endpoint はその version だけを受け付けます。

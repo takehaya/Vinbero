@@ -317,3 +317,26 @@ func TestListSidFunctionsKeepsAWalkNoWriteCameDuring(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestFreePluginAuxDoesNotWalkTheMap(t *testing.T) {
+	const frees = 64
+	m := sidScaleOps(t, 4000)
+	tag := AuxOwnerPluginTag(MapTypeEndpoint, EndpointPluginBase)
+	// Build the startup index before measuring steady-state frees.
+	m.SetSIDReservations(nil, nil)
+	count, walk := sidWalk(t, m)
+	took := fastestOf3(func() {
+		for range frees {
+			idx, err := m.AllocPluginAux(tag)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.FreePluginAux(idx, tag); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if took > 10*walk {
+		t.Errorf("%d frees in a map of %d took %.1f walks", frees, count, float64(took)/float64(walk))
+	}
+}

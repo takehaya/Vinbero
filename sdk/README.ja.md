@@ -20,6 +20,7 @@ native の登録では、daemon にコンパイル済みの実装を選びます
 FDB を読む data plane plugin は、これらの header でビルドし直してください。
 一貫した 1 つの転送の snapshot を得るには `fdb_read_forward()` を使い、peer を引くときは lookup key の BD ID を使います。
 field を別々に load すると、同時に起きた MAC 学習の更新が混ざることがあります。
+local エントリー (`is_remote` が 0) は、remote エントリーが `peer_index` を置く場所に回線の VLAN (`vlan_id`) を持つので、peer の index として読む前に `is_remote` を確かめます。
 FDB の map の layout は 32 byte のままなので、pin 済みの既存の map を移行する必要はありません。
 
 `headend_v4_map` と `headend_v6_map` の key は `struct headend_v4_key` と `struct headend_v6_key` で、形は `{prefixlen, instance, addr}` です。

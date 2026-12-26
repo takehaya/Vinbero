@@ -3,11 +3,16 @@ package apply
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"math/rand/v2"
 	"net/netip"
 	"testing"
 
+	"go.uber.org/zap"
+
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
 func esPath(rd, peer string, pathID uint32) bgp.RouteEvent {
@@ -514,5 +519,141 @@ func TestEVPNMembershipFailedWriteDoesNotElect(t *testing.T) {
 	failedWrite()
 	if *asks != 0 || dfAddr(f, testESI) != "fd00:9::" {
 		t.Fatalf("failed write of an attached segment asked for %d replays, DF %s", *asks, dfAddr(f, testESI))
+	}
+}
+
+// A failed esi_peer_map write asks for the tracked pass, and that pass
+// writes it: no other RT4 of the segment, ReelectDF or replay may come.
+func TestEVPNMembershipTrackedPassRetriesFailedWrites(t *testing.T) {
+	a, f := evpnApplier(t)
+	asked := 0
+	a.SetTrackedRetry(func() { asked++ })
+	seedLocalEsi(f, testESI, "fd00:3::")
+	ev := esPath("65000:1", "192.0.2.1", 1)
+	f.esPeerCreateErr = errors.New("create failed")
+	a.Apply(ev)
+	if asked == 0 {
+		t.Fatal("a failed create did not ask for the tracked pass")
+	}
+	if err := a.ReconcileTracked(); err == nil {
+		t.Error("the tracked pass reported no failure while the create still fails")
+	}
+	f.esPeerCreateErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked: %v", err)
+	}
+	if len(f.esPeers) != 1 || len(a.evpn.esOwed) != 0 {
+		t.Fatalf("the tracked pass did not write the member: peers=%v owed=%v", f.esPeers, a.evpn.esOwed)
+	}
+
+	asked = 0
+	f.esPeerDeleteErr = errors.New("delete failed")
+	ev.IsWithdraw = true
+	a.Apply(ev)
+	if asked == 0 {
+		t.Fatal("a failed delete did not ask for the tracked pass")
+	}
+	f.esPeerDeleteErr = nil
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatalf("ReconcileTracked: %v", err)
+	}
+	if len(f.esPeers) != 0 || len(a.evpn.esApplied) != 0 || len(a.evpn.esOwed) != 0 {
+		t.Fatalf("the tracked pass did not delete the member: peers=%v applied=%v owed=%v", f.esPeers, a.evpn.esApplied, a.evpn.esOwed)
+	}
+}
+
+// esOutOfLine walks every peer the ledgers know and returns those whose
+// esi_peer_map entry is not as wanted: what a sync of all segments would
+// write.
+func esOutOfLine(a *Applier) map[esPeerKey]struct{} {
+	out := map[esPeerKey]struct{}{}
+	check := func(peer esPeerKey) {
+		_, applied := a.evpn.esApplied[peer]
+		wanted := a.esPeerWanted(peer)
+		if applied && !wanted && !a.esEarlierLocked(peer) || !applied && wanted {
+			out[peer] = struct{}{}
+		}
+	}
+	for peer := range a.evpn.esApplied {
+		check(peer)
+	}
+	for peer := range a.evpn.esRefs {
+		check(peer)
+	}
+	for esi, h := range a.evpn.esHeld {
+		for src := range h.cands {
+			check(esPeerKey{esi: esi, source: src})
+		}
+	}
+	return out
+}
+
+// The owed peers are those a walk of every segment finds out of line, after
+// every step of a random sequence of RT4s, attachments, failed writes, holds
+// and tracked passes, so syncing the event's segment and the owed peers is
+// as good as syncing all.
+func TestEVPNMembershipOwedMatchesAFullWalk(t *testing.T) {
+	esis := [][bpf.ESILen]byte{{0, 1}, {0, 2}, {0, 3}}
+	pes := []string{"fd00:1::", "fd00:2::", "fd00:3::"}
+	for seed := range int64(40) {
+		rng := rand.New(rand.NewPCG(uint64(seed), 1))
+		fh := newFakeHeadend()
+		// The earlier run left a member of each segment; the third is
+		// neither attached nor held.
+		for i, esi := range esis {
+			if i < 2 {
+				seedLocalEsi(fh, esi, "fd00:9::")
+			}
+			fh.esPeers[esPeerKey{esi: esi, source: netip.MustParseAddr(pes[i]).As16()}] = struct{}{}
+		}
+		a := NewApplier(heldDFDP{fakeHeadend: fh}, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(), WithGracefulRestart())
+		a.KeepEarlierDF(esis[:2])
+		for step := range 300 {
+			esi := esis[rng.IntN(len(esis))]
+			var op string
+			switch n := rng.IntN(10); {
+			case n < 5:
+				r := rt4(esi, pes[rng.IntN(len(pes))])
+				r.RD = fmt.Sprintf("65000:%d", rng.IntN(2))
+				ev := bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: r, Source: bgp.PathSource{Peer: netip.MustParseAddr("192.0.2.1")}, IsWithdraw: rng.IntN(3) == 0}
+				op = fmt.Sprintf("RT4 %v %s %s withdraw=%v", esi, r.RD, r.NextHop, ev.IsWithdraw)
+				a.Apply(ev)
+			case n == 5:
+				if _, ok := fh.esis[esi]; ok {
+					delete(fh.esis, esi)
+				} else {
+					seedLocalEsi(fh, esi, "fd00:9::")
+				}
+				op = fmt.Sprintf("es create/delete %v", esi)
+				a.ReelectDF(esi)
+			case n == 6:
+				fh.esPeerCreateErr, fh.esPeerDeleteErr = nil, nil
+				if rng.IntN(2) == 0 {
+					fh.esPeerCreateErr = errors.New("create failed")
+				}
+				if rng.IntN(2) == 0 {
+					fh.esPeerDeleteErr = errors.New("delete failed")
+				}
+				op = "write failures changed"
+			case n == 7 && rng.IntN(20) == 0:
+				// Rare: it ends every hold, and the holds are under test.
+				op = "End-of-RIB"
+				a.EVPNEndOfRIB()
+			default:
+				op = "tracked pass"
+				_ = a.ReconcileTracked()
+			}
+			a.evpn.esMu.Lock()
+			want := esOutOfLine(a)
+			got := maps.Clone(a.evpn.esOwed)
+			applied := maps.Clone(a.evpn.esApplied)
+			a.evpn.esMu.Unlock()
+			if !maps.Equal(got, want) {
+				t.Fatalf("seed %d step %d (%s): owed %v, a full walk finds %v", seed, step, op, got, want)
+			}
+			if !maps.Equal(applied, fh.esPeers) {
+				t.Fatalf("seed %d step %d (%s): applied %v, esi_peer_map %v", seed, step, op, applied, fh.esPeers)
+			}
+		}
 	}
 }

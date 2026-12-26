@@ -13,15 +13,12 @@ cplane half は [`../cplane-custom-behavior`](../cplane-custom-behavior/README.j
 
 ## 何をするか
 
-自分の SID が受けたパケットを数え、decap と転送のために vinbero の End.DT4 に渡します。
-slot を持つ behavior は、ふつうはここで独自の処理をします。
-slot を持つ理由はそこにあります。
-ただ、この example が扱うのは各部のつなぎ方で、そこが正しく作るのが難しい部分です。
+plugin は自分の SID 宛てのパケットを数えます。
+`next_csid_format` を指定すると、control plane 側が NEXT を宣言し、`plugin_raw[0]` に形式を書き込みます（F3216 は 1、F4816 は 2、F3232 は 3）。
+argument が 0 以外なら、plugin は node と function を取り除き、`XDP_PASS` を返して shift 後のパケットの転送を Linux に任せます。
+次の宛先が自ノードでも kernel に経路が必要です。
 
-直接転送せずに引き渡すのは、手抜きではありません。
-plugin は `bpf_redirect` を呼べません。
-パケット単位の redirect はすべて epilogue か vinbero の PROG_ARRAY を通ります。
-そのため、plugin がパケットの処理を終える方法は、検証済みの slot への tail call です。
+argument が 0 の場合と形式を省いた場合は、組み込みの End.DT4 に渡して decap します。
 cplane half は local SID を確保するときに、許可された scope の VRF を使って `decap_vrf` を要求しなければなりません。
 host はその VRF を SID の aux が参照する grant に記録し、End.DT4 は共有の tail call context からその grant を読みます。
 grant が無ければ、End.DT4 は受信 interface の table に fallback せずにパケットを drop します。

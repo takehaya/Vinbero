@@ -417,8 +417,37 @@ func (a *Applier) withdrawEVPNPerEVIAD(ak evpnEviADKey) {
 	if !ok {
 		return
 	}
-	delete(a.evpn.eviAD, ak)
+	a.setEviAD(ak, nil)
 	a.reconcileESKey(esDestKey{bdID: st.bdID, esi: ak.esi})
+}
+
+// setEviAD records st as what per-EVI A-D path ak contributes, or forgets ak
+// when st is nil, and keeps eviADByES in line. Caller holds evpnMu.
+func (a *Applier) setEviAD(ak evpnEviADKey, st *eviADState) {
+	if old, ok := a.evpn.eviAD[ak]; ok {
+		bds := a.evpn.eviADByES[ak.esi]
+		delete(bds[old.bdID], ak)
+		if len(bds[old.bdID]) == 0 {
+			delete(bds, old.bdID)
+		}
+		if len(bds) == 0 {
+			delete(a.evpn.eviADByES, ak.esi)
+		}
+		delete(a.evpn.eviAD, ak)
+	}
+	if st == nil {
+		return
+	}
+	a.evpn.eviAD[ak] = *st
+	bds := a.evpn.eviADByES[ak.esi]
+	if bds == nil {
+		bds = make(map[uint16]map[evpnEviADKey]struct{})
+		a.evpn.eviADByES[ak.esi] = bds
+	}
+	if bds[st.bdID] == nil {
+		bds[st.bdID] = make(map[evpnEviADKey]struct{})
+	}
+	bds[st.bdID][ak] = struct{}{}
 }
 
 // syncEVPNPerEVI tracks a path of a per-EVI Ethernet A-D route, the carrier of
@@ -438,7 +467,7 @@ func (a *Applier) syncEVPNPerEVI(ak evpnEviADKey, r *bgp.EVPNRoute, bdID uint16,
 	if old, known := a.evpn.eviAD[ak]; known && old.bdID != bdID {
 		a.withdrawEVPNPerEVIAD(ak)
 	}
-	a.evpn.eviAD[ak] = eviADState{bdID: bdID, pe: r.NextHop, sid: r.SRv6SID, reduced: isNextCSIDL2Route(r), llgrStale: llgrStale, rts: r.RTs}
+	a.setEviAD(ak, &eviADState{bdID: bdID, pe: r.NextHop, sid: r.SRv6SID, reduced: isNextCSIDL2Route(r), llgrStale: llgrStale, rts: r.RTs})
 	a.reconcileESKey(esDestKey{bdID: bdID, esi: r.ESI})
 }
 
@@ -510,10 +539,8 @@ func (a *Applier) collectESMembers(dk esDestKey) []esMember {
 	perPE := make(map[string]esMember)
 	aliasable := make(map[string]bool)
 	esStale := make(map[string]bool)
-	for ak, st := range a.evpn.eviAD {
-		if ak.esi != dk.esi || st.bdID != dk.bdID {
-			continue
-		}
+	for ak := range a.evpn.eviADByES[dk.esi][dk.bdID] {
+		st := a.evpn.eviAD[ak]
 		// Once per PE: it can have many routes of both kinds.
 		ok, seen := aliasable[st.pe]
 		if !seen {
@@ -561,29 +588,18 @@ func (a *Applier) collectESMembers(dk esDestKey) []esMember {
 // state for the segment: a per-ES A-D arriving or leaving changes member
 // eligibility in all of them. A failure is recorded by reconcileESKey.
 func (a *Applier) reconcileESDestsForESI(esi [bpf.ESILen]byte) {
-	seen := make(map[uint16]struct{})
-	for ak, st := range a.evpn.eviAD {
-		if ak.esi != esi {
-			continue
-		}
-		if _, dup := seen[st.bdID]; dup {
-			continue
-		}
-		seen[st.bdID] = struct{}{}
-		a.reconcileESKey(esDestKey{bdID: st.bdID, esi: esi})
-	}
 	// Also visit dests whose eviAD state is already gone: a dissolve that
 	// had to stop halfway (sweep failure) survives with no per-EVI entry
-	// left to find it, and this is its retry path.
-	for dk := range a.evpn.esDests {
-		if dk.esi != esi {
-			continue
+	// left to find it, and this is its retry path. Both sets are taken
+	// before the first reconcile, which may change either.
+	bds := slices.Collect(maps.Keys(a.evpn.eviADByES[esi]))
+	for bdID := range a.evpn.esDestsByES[esi] {
+		if _, ok := a.evpn.eviADByES[esi][bdID]; !ok {
+			bds = append(bds, bdID)
 		}
-		if _, dup := seen[dk.bdID]; dup {
-			continue
-		}
-		seen[dk.bdID] = struct{}{}
-		a.reconcileESKey(dk)
+	}
+	for _, bdID := range bds {
+		a.reconcileESKey(esDestKey{bdID: bdID, esi: esi})
 	}
 }
 
@@ -852,8 +868,29 @@ func (a *Applier) allocESDest(dk esDestKey) (*esDest, esOutcome) {
 	if retained {
 		d.retainedPeer, d.retainedOldGroupID = true, rp.groupID
 	}
-	a.evpn.esDests[dk] = d
+	a.setESDest(dk, d)
 	return d, esDone
+}
+
+// setESDest records d as the dest of dk, or forgets dk's when d is nil, and
+// keeps esDestsByES in line. Caller holds evpnMu.
+func (a *Applier) setESDest(dk esDestKey, d *esDest) {
+	if d != nil {
+		a.evpn.esDests[dk] = d
+		bds := a.evpn.esDestsByES[dk.esi]
+		if bds == nil {
+			bds = make(map[uint16]struct{})
+			a.evpn.esDestsByES[dk.esi] = bds
+		}
+		bds[dk.bdID] = struct{}{}
+		return
+	}
+	delete(a.evpn.esDests, dk)
+	bds := a.evpn.esDestsByES[dk.esi]
+	delete(bds, dk.bdID)
+	if len(bds) == 0 {
+		delete(a.evpn.esDestsByES, dk.esi)
+	}
 }
 
 func esFingerprint(members []esMember, src [bpf.IPv6AddrLen]byte) []string {
@@ -1100,14 +1137,9 @@ func (a *Applier) fdbTargetIndex(st evpnFdbState) (uint16, bool) {
 // and remove others in the index.
 func (a *Applier) segmentMacs(dk esDestKey) []evpnFdbKey {
 	var out []evpnFdbKey
-	for k, macs := range a.evpn.macsByES {
-		if k.esi != dk.esi {
-			continue
-		}
-		for fk := range macs {
-			if st, ok := a.evpn.fdb[fk]; ok && st.bdID == dk.bdID {
-				out = append(out, fk)
-			}
+	for fk := range a.evpn.macsByES[dk] {
+		if _, ok := a.evpn.fdb[fk]; ok {
+			out = append(out, fk)
 		}
 	}
 	slices.SortFunc(out, func(x, y evpnFdbKey) int {

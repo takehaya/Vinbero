@@ -2,7 +2,9 @@ package apply
 
 import (
 	"errors"
+	"maps"
 	"net/netip"
+	"slices"
 
 	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
@@ -54,7 +56,7 @@ func (a *Applier) applyEVPNEthernetSegment(ev bgp.RouteEvent) {
 	// brings esLocal back in line after a read that failed.
 	entry, local := a.refreshESLocal(r.ESI)
 	defer func() {
-		a.syncESPeers()
+		a.syncESPeersOf(r.ESI)
 		a.electDF(r.ESI, entry)
 	}()
 	defer a.handESReplayOwedLocked()
@@ -113,6 +115,8 @@ func (a *Applier) removeESPathLocked(k esPathKey, peer esPeerKey) {
 		return
 	}
 	delete(a.evpn.esRefs, peer)
+	// No longer a member, so syncESPeersOf does not find it among them.
+	a.noteESPeerLocked(peer)
 	delete(a.evpn.esMembers[peer.esi], netip.AddrFrom16(peer.source).String())
 	if len(a.evpn.esMembers[peer.esi]) == 0 {
 		delete(a.evpn.esMembers, peer.esi)
@@ -240,8 +244,12 @@ func (a *Applier) handESReplayOwedLocked() {
 	(*f)([]bgp.Family{bgp.FamilyEVPN})
 }
 
-// syncESPeers separates desired membership from successful map writes. Failed
-// creates/deletes remain pending and retry on the next RT4, replay or ReelectDF.
+// syncESPeersOf separates desired membership from successful map writes, for
+// the members of esi and the peers owed a write (esOwed, see
+// noteESPeerLocked): only these can be out of line with esi_peer_map, so an
+// RT4 costs the members of its own segment, not those of every segment. A
+// failed write stays owed, and asks for the tracked pass, which retries the
+// owed peers (retryOwedESPeersLocked).
 // The map has no other writer; it does not contain unicast peer indexes. It is
 // pinned with pin_maps: a start empties it, but a graceful restart, which
 // records what the earlier run wrote as applied (KeepEarlierDF). Even failed
@@ -249,31 +257,109 @@ func (a *Applier) handESReplayOwedLocked() {
 // Only the members of segments this PE attaches (esLocal) are written; those
 // of a segment that is no longer attached are deleted, except the earlier
 // run's members of a held segment (esHeld). Caller holds esMu.
-func (a *Applier) syncESPeers() {
-	for peer := range a.evpn.esApplied {
-		if a.esPeerWanted(peer) || a.esEarlierLocked(peer) {
-			continue
-		}
-		if err := a.fdbBd.DeleteEsiPeer(peer.esi, peer.source); err != nil {
-			a.logger.Error("delete EVPN RX membership; retry pending", zap.Error(err))
-			continue
-		}
-		delete(a.evpn.esApplied, peer)
+func (a *Applier) syncESPeersOf(esi [bpf.ESILen]byte) {
+	failed := a.syncESPeerSet(a.esMemberPeers(esi)) > 0
+	a.flushTrackedFailure(&failed)
+}
+
+// retryOwedESPeersLocked writes the peers owed a write, for the tracked pass
+// and a replay, and returns how many writes failed. Caller holds esMu.
+func (a *Applier) retryOwedESPeersLocked() int {
+	if len(a.evpn.esOwed) == 0 {
+		return 0
 	}
-	for peer := range a.evpn.esRefs {
-		if _, applied := a.evpn.esApplied[peer]; applied || !a.esPeerWanted(peer) {
-			continue
+	return a.syncESPeerSet(nil)
+}
+
+// esMemberPeers returns the members of esi. Caller holds esMu.
+func (a *Applier) esMemberPeers(esi [bpf.ESILen]byte) []esPeerKey {
+	members := a.evpn.esMembers[esi]
+	out := make([]esPeerKey, 0, len(members))
+	for s := range members {
+		if addr, err := netip.ParseAddr(s); err == nil {
+			out = append(out, esPeerKey{esi: esi, source: addr.As16()})
 		}
-		if len(a.evpn.esApplied) >= maxESPaths {
-			a.logger.Error("EVPN RX membership full; retry pending")
-			return
-		}
-		if err := a.fdbBd.CreateEsiPeer(peer.esi, peer.source); err != nil {
-			a.logger.Error("create EVPN RX membership; retry pending", zap.Error(err))
-			continue
-		}
-		a.evpn.esApplied[peer] = struct{}{}
 	}
+	return out
+}
+
+// syncESPeerSet brings peers and the owed peers in line with esi_peer_map,
+// deletions first so that they make room for the creations, and returns how
+// many writes failed. A map with no room stops the creations: the peers left
+// stay owed. Caller holds esMu.
+func (a *Applier) syncESPeerSet(peers []esPeerKey) int {
+	owed := slices.Collect(maps.Keys(a.evpn.esOwed))
+	failed := 0
+	for _, set := range [][]esPeerKey{peers, owed} {
+		for _, peer := range set {
+			if !a.deleteESPeerIfUnwanted(peer) {
+				failed++
+			}
+		}
+	}
+	for _, set := range [][]esPeerKey{peers, owed} {
+		for _, peer := range set {
+			ok, full := a.createESPeerIfWanted(peer)
+			if full {
+				return failed
+			}
+			if !ok {
+				failed++
+			}
+		}
+	}
+	return failed
+}
+
+// deleteESPeerIfUnwanted deletes peer from esi_peer_map when it is written
+// there and neither wanted nor held, and reports false when the deletion
+// failed. Caller holds esMu.
+func (a *Applier) deleteESPeerIfUnwanted(peer esPeerKey) bool {
+	defer a.noteESPeerLocked(peer)
+	if _, applied := a.evpn.esApplied[peer]; !applied || a.esPeerWanted(peer) || a.esEarlierLocked(peer) {
+		return true
+	}
+	if err := a.fdbBd.DeleteEsiPeer(peer.esi, peer.source); err != nil {
+		a.logger.Error("delete EVPN RX membership; retry pending", zap.Error(err))
+		return false
+	}
+	delete(a.evpn.esApplied, peer)
+	return true
+}
+
+// createESPeerIfWanted writes peer to esi_peer_map when it is wanted there and
+// not written yet. ok is false when the write failed, and full is true when
+// the map has no room. Caller holds esMu.
+func (a *Applier) createESPeerIfWanted(peer esPeerKey) (ok, full bool) {
+	defer a.noteESPeerLocked(peer)
+	if _, applied := a.evpn.esApplied[peer]; applied || !a.esPeerWanted(peer) {
+		return true, false
+	}
+	if len(a.evpn.esApplied) >= maxESPaths {
+		a.logger.Error("EVPN RX membership full; retry pending")
+		return true, true
+	}
+	if err := a.fdbBd.CreateEsiPeer(peer.esi, peer.source); err != nil {
+		a.logger.Error("create EVPN RX membership; retry pending", zap.Error(err))
+		return false, false
+	}
+	a.evpn.esApplied[peer] = struct{}{}
+	return true, false
+}
+
+// noteESPeerLocked keeps esOwed: peer is in it when esi_peer_map is not as
+// wanted for it, written and neither wanted nor held, or wanted and not
+// written. It is called wherever that may change for a peer that is not a
+// member of its segment any more, which syncESPeersOf does not visit, and for
+// each peer a sync visits. Caller holds esMu.
+func (a *Applier) noteESPeerLocked(peer esPeerKey) {
+	_, applied := a.evpn.esApplied[peer]
+	wanted := a.esPeerWanted(peer)
+	if applied && !wanted && !a.esEarlierLocked(peer) || !applied && wanted {
+		a.evpn.esOwed[peer] = struct{}{}
+		return
+	}
+	delete(a.evpn.esOwed, peer)
 }
 
 // esPeerWanted reports whether peer belongs in esi_peer_map: an RT4 path names

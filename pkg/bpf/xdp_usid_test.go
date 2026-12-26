@@ -118,7 +118,7 @@ func TestXDPProgEndUn(t *testing.T) {
 		}
 	})
 
-	t.Run("hop limit exhausted drops before shift", func(t *testing.T) {
+	t.Run("expired shift without a route drops", func(t *testing.T) {
 		pkt, err := buildUsidIPv6Packet(src, net.ParseIP("fd00:aaaa:bbbb:cccc::"), 1)
 		if err != nil {
 			t.Fatal(err)
@@ -127,8 +127,8 @@ func TestXDPProgEndUn(t *testing.T) {
 		if ret != XDP_DROP {
 			t.Errorf("expected XDP_DROP, got %d", ret)
 		}
-		if got, want := outPktDA(t, out), net.ParseIP("fd00:aaaa:bbbb:cccc::"); !got.Equal(want) {
-			t.Errorf("DA = %v, want %v (unshifted)", got, want)
+		if got, want := outPktDA(t, out), net.ParseIP("fd00:aaaa:cccc::"); !got.Equal(want) {
+			t.Errorf("DA = %v, want %v (shifted)", got, want)
 		}
 	})
 

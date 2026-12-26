@@ -3,8 +3,10 @@ package apply
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -25,7 +27,18 @@ import (
 const (
 	maxTrackedVPNDests = 4096
 	maxPathsPerDest    = 32
+	// refusedReplayBatch is the room a retirement waits for before it asks
+	// for the replay of routes refused a destination, when more were
+	// refused than there is room for: a table held at maxTrackedVPNDests
+	// then reads the loc-rib once per refusedReplayBatch retirements, not
+	// at each (see roomAfterRetire).
+	refusedReplayBatch = 64
 )
+
+// refusedReplayDelay is how long routes refused a destination wait at most
+// for a batch of room after a retirement: when it runs out, their families
+// are replayed (Applier.armRefusedReplayLocked).
+var refusedReplayDelay = 10 * time.Second
 
 // vpnDestKey is what paths aggregate onto: one ECMP group per {VRF, family,
 // prefix}. The same prefix in two VRFs is two groups, so paths that two
@@ -215,6 +228,11 @@ type vpnGroupTable struct {
 	// Applier.SweepRetained.
 	retain      bool
 	retainedIDs []uint32
+	// staleIDs are the earlier run's groups a start without graceful
+	// restart could not delete (reset); the tracked pass deletes them
+	// again (retryStaleGroupsLocked). The value is true if allocID
+	// skipped the id and needs it back on freeIDs once deletion succeeds.
+	staleIDs map[uint32]bool
 	// freed records that a group or trigger was removed since the holder of
 	// vpnMu last looked (Applier.flushVPNFreedLocked): a destination whose
 	// write failed for want of room may now be written.
@@ -223,11 +241,23 @@ type vpnGroupTable struct {
 	// tracking is set while ReconcileTracked runs (see deleteFailed).
 	tracking bool
 	// refused are the families of the routes a new destination was refused
-	// for (maxTrackedVPNDests, or no group id left) since a destination was
-	// last retired. replay are the families whose refused routes have room
-	// now: a replay of their loc-rib delivers those routes again.
+	// for (maxTrackedVPNDests, or no group id left) since their families
+	// were last asked to be replayed. replay are the families whose
+	// refused routes have room now: a replay of their loc-rib delivers
+	// those routes again.
 	refused map[bgp.Family]struct{}
 	replay  map[bgp.Family]struct{}
+	// dropped counts the refusals of a new destination at
+	// maxTrackedVPNDests since their families were last asked to be
+	// replayed. The first is logged with its prefix, and the request logs
+	// how many there were, so a replay that refuses the same prefixes
+	// again logs one line, not one each. droppedDests are the destinations
+	// refused meanwhile and not written since, up to refusedReplayBatch of
+	// them: roomAfterRetire waits for as many free slots, and refusedTimer
+	// for refusedReplayDelay after a retirement.
+	dropped      int
+	droppedDests map[vpnDestKey]struct{}
+	refusedTimer *time.Timer
 }
 
 // stuckHold is what in the data plane may hold a path whose removal from a
@@ -385,7 +415,10 @@ func (t *vpnGroupTable) groupOwner() bpf.OwnerTag {
 // triggers keep forwarding over every path, and their ids are recorded for
 // the sweep. New groups are allocated above them, so none of them is handed
 // to another prefix while a trigger may still name it.
-func (t *vpnGroupTable) reset() {
+// reset takes stock of the earlier run's groups at construction: it keeps them
+// under graceful restart, and deletes them otherwise. It reports whether a
+// deletion failed, so that the tracked pass is asked for.
+func (t *vpnGroupTable) reset() bool {
 	owners, err := t.ecmp.ListEcmpGroupOwners()
 	if err != nil {
 		t.logger.Error("list ecmp group owners; stale groups may be left behind", zap.Error(err))
@@ -401,21 +434,29 @@ func (t *vpnGroupTable) reset() {
 			continue
 		}
 		if err := t.ecmp.DeleteEcmpGroup(id, mine); err != nil {
-			t.logger.Error("sweep stale ecmp group", zap.Uint32("group_id", id), zap.Error(err))
+			t.logger.Error("sweep stale ecmp group; retrying", zap.Uint32("group_id", id), zap.Error(err))
+			if t.staleIDs == nil {
+				t.staleIDs = make(map[uint32]bool)
+			}
+			t.staleIDs[id] = false
 			continue
 		}
 		t.logger.Info("swept ecmp group left by a previous run", zap.Uint32("group_id", id))
 	}
 
 	// The kept groups are known from the owner table even if the group
-	// table cannot be read below: allocate above them either way.
+	// table cannot be read below. A failed delete may have removed the
+	// group but left its paths. Reserve that id individually in staleIDs
+	// so a single high id cannot exhaust the VPN range.
 	for _, id := range t.retainedIDs {
-		t.nextID = max(t.nextID, id)
+		if id < esGroupIDBase {
+			t.nextID = max(t.nextID, id)
+		}
 	}
 	groups, err := t.ecmp.ListEcmpGroups()
 	if err != nil {
 		t.logger.Error("list ecmp groups; id allocation may collide with surviving groups", zap.Error(err))
-		return
+		return len(t.staleIDs) > 0
 	}
 	for id := range groups {
 		// The partition at esGroupIDBase belongs to the EVPN segment groups
@@ -432,13 +473,60 @@ func (t *vpnGroupTable) reset() {
 		t.logger.Info("resuming ecmp group id allocation above surviving groups",
 			zap.Uint32("highest_in_use", t.nextID))
 	}
+	return len(t.staleIDs) > 0
+}
+
+// retryStaleGroupsLocked deletes again the earlier run's groups that the start
+// could not (vpnGroupTable.reset), and returns how many still fail. No
+// destination of this run holds one of their ids: reset keeps them off the
+// allocator. Once the last is gone, the sr_policy_map
+// entries of the earlier run that only their paths named are unreferenced,
+// and the SR Policy table's retry removes them as the start does
+// (removeEarlierRun). Callers hold vpnMu.
+func (a *Applier) retryStaleGroupsLocked() int {
+	t := a.vpnGroups
+	if len(t.staleIDs) == 0 {
+		return 0
+	}
+	owner := t.groupOwner()
+	for id, skipped := range t.staleIDs {
+		err := t.ecmp.DeleteEcmpGroup(id, owner)
+		switch {
+		case errors.Is(err, bpf.ErrEntryOwnerMismatch):
+			t.logger.Warn("an ECMP group of the earlier run has another owner by now; leaving it",
+				zap.Uint32("group_id", id), zap.Error(err))
+			// As for another owner's surviving group at reset, allocate above it.
+			if id < esGroupIDBase {
+				t.reserveID(id)
+			}
+		case err != nil:
+			t.logger.Debug("sweep stale ecmp group", zap.Uint32("group_id", id), zap.Error(err))
+			continue
+		default:
+			t.logger.Info("swept ecmp group left by a previous run", zap.Uint32("group_id", id))
+			if skipped {
+				a.freeVPNGroupIDLocked(id)
+			}
+			t.freed = true
+		}
+		delete(t.staleIDs, id)
+	}
+	if len(t.staleIDs) == 0 {
+		t.staleIDs = nil
+		if _, ok := a.srPolicy.mapOps.(srPolicyRefInventory); ok {
+			a.srPolicy.mu.Lock()
+			a.srPolicy.earlierPending = true
+			a.srPolicy.mu.Unlock()
+		}
+	}
+	return len(t.staleIDs)
 }
 
 // reserveID keeps allocID off id, which a trigger left in place names. The
 // group itself may be gone (the restart sweep removes the earlier groups while
 // a prefix delivered again still waits for its write): given to another prefix,
-// the id would send the trigger's traffic there. Like reset it runs before any
-// id is allocated. id is below esGroupIDBase.
+// the id would send the trigger's traffic there. A group taken over by
+// another owner during cleanup also reserves its id. id is below esGroupIDBase.
 func (t *vpnGroupTable) reserveID(id uint32) {
 	t.nextID = max(t.nextID, id)
 }
@@ -449,13 +537,16 @@ func (t *vpnGroupTable) allocID() (uint32, error) {
 		t.freeIDs = t.freeIDs[:n-1]
 		return id, nil
 	}
-	if t.nextID+1 >= esGroupIDBase {
-		// The ids at and above esGroupIDBase belong to the EVPN segment
-		// groups; crossing over would collide with their allocator.
-		return 0, fmt.Errorf("ecmp group id space exhausted")
+	// Only successfully deleted groups enter freeIDs. On the sequential
+	// path skip each pending deletion once, stopping before the EVPN range.
+	for t.nextID < esGroupIDBase-1 {
+		t.nextID++
+		if _, stale := t.staleIDs[t.nextID]; !stale {
+			return t.nextID, nil
+		}
+		t.staleIDs[t.nextID] = true
 	}
-	t.nextID++
-	return t.nextID, nil
+	return 0, fmt.Errorf("ecmp group id space exhausted")
 }
 
 // upsert records one path for a prefix and returns the destination to
@@ -466,6 +557,12 @@ func (t *vpnGroupTable) upsert(dk vpnDestKey, pk vpnPathKey, p *vpnPath) (*vpnDe
 	if !ok {
 		if d = t.newDest(dk); d == nil {
 			t.refused[pk.replayFamily(dk.family)] = struct{}{}
+			if t.droppedDests == nil {
+				t.droppedDests = make(map[vpnDestKey]struct{})
+			}
+			if len(t.droppedDests) < refusedReplayBatch {
+				t.droppedDests[dk] = struct{}{}
+			}
 			return nil, nil, false
 		}
 	}
@@ -501,9 +598,12 @@ func (d *vpnDest) markRefused(fam bgp.Family) {
 // newDest starts tracking dk, or returns nil when a bound refuses it.
 func (t *vpnGroupTable) newDest(dk vpnDestKey) *vpnDest {
 	if len(t.dests) >= maxTrackedVPNDests {
-		t.logger.Warn("VPN destination table full; dropping prefix",
-			zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix),
-			zap.Int("limit", maxTrackedVPNDests))
+		if t.dropped == 0 {
+			t.logger.Warn("VPN destination table full; dropping prefix and counting further refusals until replay",
+				zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix),
+				zap.Int("limit", maxTrackedVPNDests))
+		}
+		t.dropped++
 		return nil
 	}
 	id, err := t.allocID()
@@ -514,6 +614,7 @@ func (t *vpnGroupTable) newDest(dk vpnDestKey) *vpnDest {
 	}
 	d := &vpnDest{groupID: id, paths: make(map[vpnPathKey]*vpnPath)}
 	t.dests[dk] = d
+	delete(t.droppedDests, dk)
 	return d
 }
 
@@ -558,13 +659,82 @@ func (t *vpnGroupTable) roomAfterMove(dk vpnDestKey) {
 	clear(d.refused)
 }
 
-// roomAfterRetire records, after a destination was retired, the families
-// whose routes were refused a destination: there is a free slot and id now.
-func (t *vpnGroupTable) roomAfterRetire() {
-	for f := range t.refused {
+// freeVPNGroupIDLocked returns an id to the allocator. A route refused
+// the last id while a stale group held it needs the same replay as one
+// waiting for a destination to retire. Callers hold vpnMu.
+func (a *Applier) freeVPNGroupIDLocked(id uint32) {
+	t := a.vpnGroups
+	t.freeIDs = append(t.freeIDs, id)
+	if len(t.dests) < maxTrackedVPNDests && t.roomAfterRetire() {
+		a.armRefusedReplayLocked()
+	}
+}
+
+// roomAfterRetire records the families whose routes were refused a
+// destination now that there is a free slot and id.
+// When more destinations were refused than there are free slots, it waits
+// for as many, or for refusedReplayBatch of them, so that each replay takes
+// in a batch of the refused routes and a table held at its limit does not
+// read the loc-rib at every retirement. It reports whether refused routes
+// still wait, for the caller to arm the timer that ends the wait.
+func (t *vpnGroupTable) roomAfterRetire() bool {
+	if len(t.refused) == 0 {
+		return false
+	}
+	free := maxTrackedVPNDests - len(t.dests)
+	if free < len(t.droppedDests) {
+		return true
+	}
+	t.replayRefused(free)
+	return false
+}
+
+// replayRefused moves the families of the refused routes to replay, with one
+// line that says how many refusals there were.
+func (t *vpnGroupTable) replayRefused(free int) {
+	if t.refusedTimer != nil {
+		t.refusedTimer.Stop()
+		t.refusedTimer = nil
+	}
+	families := slices.Sorted(maps.Keys(t.refused))
+	t.logger.Warn("VPN routes were dropped for want of a destination; requesting replay of their families",
+		zap.Int("refusals", t.dropped), zap.Int("free", free), zap.Any("families", families))
+	for _, f := range families {
 		t.replay[f] = struct{}{}
 	}
 	clear(t.refused)
+	clear(t.droppedDests)
+	t.dropped = 0
+}
+
+// armRefusedReplayLocked ends, after refusedReplayDelay, the wait of refused
+// routes for a batch of room: in a network that withdraws fewer prefixes
+// than were refused, or none after a few, the routes that fit would wait
+// otherwise until the next withdrawal. Their families are replayed then even
+// when the table has filled up again: a refused path of a prefix written
+// meanwhile needs no slot. Only another retirement arms the timer again, so a
+// table held at its limit replays at most once per retirement. Callers hold
+// vpnMu.
+func (a *Applier) armRefusedReplayLocked() {
+	t := a.vpnGroups
+	if t.refusedTimer != nil {
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(refusedReplayDelay, func() {
+		a.vpnMu.Lock()
+		defer a.vpnMu.Unlock()
+		if t.refusedTimer != timer {
+			return // stopped by a replay asked for meanwhile
+		}
+		t.refusedTimer = nil
+		if len(t.refused) == 0 {
+			return
+		}
+		t.replayRefused(maxTrackedVPNDests - len(t.dests))
+		a.flushVPNFreedLocked()
+	})
+	t.refusedTimer = timer
 }
 
 // remove drops one path. It returns the destination when one still exists,
@@ -829,6 +999,7 @@ func (a *Applier) ReconcileTracked() error {
 		}
 	}
 	vpnFailed += a.retrySweepRetainedLocked()
+	vpnFailed += a.retryStaleGroupsLocked()
 	a.vpnGroups.tracking = false
 	// Reported by the return value; nothing for flushTrackedFailure. A
 	// destination visited before this pass freed room asks for another.
@@ -853,6 +1024,9 @@ func (a *Applier) ReconcileTracked() error {
 	evpnFailed = a.reconcileEVPNSource()
 	evpnFailed += a.retryEVPNRoutes()
 	evpnFailed += a.retrySweepRetainedEVPNLocked()
+	a.evpn.esMu.Lock()
+	evpnFailed += a.retryOwedESPeersLocked()
+	a.evpn.esMu.Unlock()
 	a.evpn.learnedLater, a.evpn.learnedNoted = false, false
 	if !a.removeLearnedBehind() {
 		evpnFailed++
@@ -914,11 +1088,10 @@ func (a *Applier) retireVPNGroup(dk vpnDestKey, d *vpnDest) bool {
 	a.releaseHeldPolicies(d, nil)
 	delete(a.vpnGroups.dests, dk)
 	a.vpnGroups.settled(dk, nil)
-	a.vpnGroups.freeIDs = append(a.vpnGroups.freeIDs, d.groupID)
+	a.freeVPNGroupIDLocked(d.groupID)
 	if d.groupWritten {
 		a.vpnGroups.freed = true
 	}
-	a.vpnGroups.roomAfterRetire()
 	a.logger.Info("VPN prefix withdrawn",
 		zap.Uint32("vrf_id", dk.vrf), zap.String("prefix", dk.prefix), zap.Uint32("group_id", d.groupID))
 	return true

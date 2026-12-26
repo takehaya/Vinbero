@@ -386,7 +386,7 @@ struct ecmp_path_key {
 
 // Capacity of the plugin_raw variant in sid_aux_entry, and the pinned size
 // of the whole union. Chosen larger than every behavior variant (the
-// biggest is headend_entry / b6_policy, 208 bytes) so plugin_raw is the
+// biggest is b6_csid, 212 bytes) so plugin_raw is the
 // layout anchor: the union stays a fixed 256 bytes and behavior variants
 // can grow (up to this cap) without rippling the map value size or the
 // plugin ABI. A _Static_assert below guards the invariant. Mirrored on the
@@ -394,12 +394,17 @@ struct ecmp_path_key {
 // (plugins must be recompiled).
 #define SID_AUX_PLUGIN_RAW_MAX 256
 
+// Slot 11 also serves compressed binding SIDs. Mark them in the high
+// flavor bit so dispatch and the locator index need no second map read.
+// The aux holds the kind and geometry. Classic entries have this bit clear.
+#define B6_CSID_FLAG 0x80
+
 // SID Function entry – generic fields (LPM trie value, kept small).
 // aux_index == 0 is the sentinel for "no aux data"; action-specific fields
 // (including VRF ifindex for End.T/DT*) live in sid_aux_entry variants.
 struct sid_function_entry {
     __u8 action;                  // srv6_local_action enum
-    __u8 flavor;                  // srv6_local_flavor enum (PSP, USP, USD)
+    __u8 flavor;                  // srv6_local_flavor enum (PSP, USP, USD), or B6_CSID_FLAG
     __u16 aux_index;              // Index into sid_aux_map (0 = no aux)
 } __attribute__((packed));
 
@@ -479,6 +484,12 @@ struct sid_aux_entry {
         // End.B6/End.B6.Encaps: policy headend configuration
         // Replaces the former end_b6_policy_map (LPM trie).
         struct headend_entry b6_policy;                    // 208 bytes
+        struct {
+            struct headend_entry policy;
+            __u8 kind;
+            __u8 block_len_bytes;
+            __u8 csid_len_bytes;
+        } b6_csid;
 
         // End.T/DT4/DT6/DT46: VRF-aware FIB lookup target. uT and
         // End.T(REPLACE) alias it through their leading bytes (usid).
@@ -573,6 +584,9 @@ SID_AUX_OFFSET(gtp6e.args_offset, 0);
 SID_AUX_OFFSET(gtp6e.src_addr, 8);
 SID_AUX_OFFSET(gtp6e.dst_addr, 24);
 SID_AUX_OFFSET(b6_policy, 0);
+SID_AUX_OFFSET(b6_csid.kind, 208);
+SID_AUX_OFFSET(b6_csid.block_len_bytes, 209);
+SID_AUX_OFFSET(b6_csid.csid_len_bytes, 210);
 SID_AUX_OFFSET(l3vrf.vrf_ifindex, 0);
 SID_AUX_OFFSET(l3vrf.vrf_device, 4);
 SID_AUX_OFFSET(service.iface_out, 0);
@@ -623,7 +637,7 @@ struct fdb_entry {
     __u32 oif;                     // Local: output interface index, Remote: 0
     __u8 is_remote;                // 0=local, 1=remote (use bd_peer_map)
     __u8 is_static;                // 1=static (never aged out), 0=dynamic (BPF-learned)
-    __u16 peer_index;              // bd_peer_map index (when is_remote=1)
+    __u16 peer_index;              // Remote: bd_peer_map index. Local: VLAN of the MAC's circuit (0 = none)
     __u16 bd_id;                   // Legacy copy; forwarding uses fdb_key.bd_id
     __u8 _pad[2];
     __u64 last_seen;               // Best-effort aging timestamp, not part of the forwarding identity

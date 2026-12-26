@@ -5,12 +5,17 @@
 
 // The first map-value word is the complete mutable forwarding identity.
 // bd_id comes from the lookup key; ESI belongs to the userspace-published node.
+// A remote entry names its bd_peer (peer_index); a local one the VLAN of the
+// circuit the MAC is behind (vlan_id, 0 for none), in the same two bytes.
 union fdb_forward {
     struct {
         __u32 oif;
         __u8 is_remote;
         __u8 is_static;
-        __u16 peer_index;
+        union {
+            __u16 peer_index;
+            __u16 vlan_id;
+        };
     };
     __u64 word;
 };

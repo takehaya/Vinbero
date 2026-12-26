@@ -24,6 +24,7 @@ The L2 headend dispatcher handles only frames of a circuit whose mode is H.Encap
 | `<vinbero/plugin.h>` | Main entry point. `VINBERO_PLUGIN(name)`, `tailcall_ctx_read()`, `tailcall_epilogue()` |
 | `<vinbero/maps.h>`   | Shared eBPF map declarations (`sid_function_map`, `fdb_map`, `stats_map`, ...) |
 | `<vinbero/types.h>`  | Public types `sid_function_entry`, `headend_entry`, `sid_aux_entry`, `headend_v4_key` / `headend_v6_key` |
+| `<vinbero/csid.h>` | Zero-argument tests and shifts for NEXT function SIDs |
 | `<vinbero/helpers.h>` | Macros that satisfy the verifier (`TAILCALL_BOUND_L3OFF`, `CALL_WITH_CONST_L3`, `TAILCALL_PARSE_SRH`, `TAILCALL_AUX_LOOKUP`) |
 
 `<vinbero/plugin.h>` includes the other headers it needs, so `<vinbero/plugin.h>` and `<vinbero/maps.h>` are usually enough.
@@ -98,6 +99,20 @@ Typical uses:
 - If `sid_entry.aux_index != 0`, look up `sid_aux_map` again with `aux_index` (0 is the "no aux" sentinel)
 - On the headend side, `headend` holds the segments, the flavor and so on
 
+### Shifting a NEXT-C-SID destination
+
+For a [local SID declared with NEXT](cplane-plugin.md), check the bounds of the entire IPv6 header and pass the 16 destination bytes to the helpers in `<vinbero/csid.h>`.
+Call them inside a `__noinline` function so that the packet stores stay outside the entry body.
+For F3216, test `vinbero_csid_f3216_arg_is_zero(da)` first.
+If the argument is zero, run the terminal behavior.
+Otherwise `vinbero_csid_f3216_shift(da)` removes the node and function, moves the remaining C-SIDs next to the block and zeroes the vacated bytes.
+Use `f4816` or `f3232` in both names for those formats.
+
+Return `XDP_PASS` after the shift so Linux looks up the new destination in the FIB and decrements Hop Limit when forwarding.
+Enable IPv6 forwarding and install a route to the next node.
+The helpers compile into the plugin and do no local redispatch, even if the next SID is local.
+Without an SRH the dispatcher sends plugin slots only tunnel payloads (IPv4, IPv6 or Ethernet).
+
 ### Return contract
 
 A plugin must end in one of these ways:
@@ -138,6 +153,8 @@ It also rejects an ELF that calls any of the following helpers. A plugin decides
 
 - `bpf_redirect`, `bpf_redirect_map`, `bpf_redirect_neigh`, `bpf_redirect_peer`, `bpf_xdp_output`
 - `bpf_xdp_adjust_meta`. The tc ingress program on the same port sends a packet to the egress device and next hop written in the XDP metadata ([forwarding_model.md](forwarding_model.md#forwarding-after-decap)). If a plugin could write the metadata, it could send packets to an interface in a VRF it has no grant for. A plugin cannot use it to pass values to the tc program either
+
+The static check rejects no other helper, `bpf_probe_read_kernel`, `bpf_probe_read_kernel_str`, `bpf_probe_read_user` and `bpf_probe_read_user_str` among them. The argument each of them writes counts as memory the call writes, so the read-only check applies to it as it does to any other write.
 
 The program must be `SEC("xdp")`. A program whose section name does not name a type, such as `SEC("plugin")`, is validated and loaded as XDP. cilium/ebpf maps a section name to a program type by prefix, so a section whose name starts with another type's name, such as `SEC("tc_acl")` or `SEC("socket_filter")`, gets that type and is rejected. Other types such as `SEC("tc")` are rejected, and so are `SEC("xdp/devmap")`, `SEC("xdp/cpumap")` and `SEC("xdp.frags")`. The map types an ELF declares are limited too: the ones an XDP program can use (`HASH`, `ARRAY`, `LPM_TRIE`, `RINGBUF` and the like, their per-CPU and LRU variants, and map-in-map), plus `STACK_TRACE`, which can be created but not used from an XDP program. `STRUCT_OPS`, `SK_STORAGE`, `CGROUP_ARRAY` and others are rejected even when unused. The same applies to the inner maps of a map-in-map.
 
@@ -644,7 +661,7 @@ Since Phase 1c, the `PluginList` RPC returns the names of the owned maps declare
 - `sdk/examples/plugin-h-encaps/`: IPv4 H.Encaps written as a headend_v4 plugin. The same two tests compare it with the built-in H.Encaps
 - `sdk/examples/plugin-counter-l2/`: per-BD packet counter in a `headend_l2` slot, handing off to built-in H.Encaps.L2
 - `sdk/examples/plugin-custom-sh/`: TX-side EVPN split-horizon filter in a `headend_l2` slot using `<vinbero/headend_l2_helpers.h>`
-- `sdk/examples/plugin-custom-behavior/`: data-plane half of an operator-defined SRv6 endpoint behavior paired with `sdk/examples/cplane-custom-behavior/`, handing off to built-in End.DT4 through a VRF grant
+- `sdk/examples/plugin-custom-behavior/`: data-plane half of an operator-defined SRv6 endpoint behavior paired with `sdk/examples/cplane-custom-behavior/`, shifting a NEXT container or handing off to built-in End.DT4 through a VRF grant
 - `sdk/examples/plugin-custom-cdplane-behavior/`: outer IPv6 source-prefix endpoint policy in BTF aux paired with `sdk/examples/cplane-custom-cdplane-behavior/`, handing off to built-in End.DT4
 - `sdk/examples/plugin-opaque-session/`: 32-bit SID argument check against negotiated session parameters in raw aux paired with `sdk/examples/cplane-opaque-session/`, handing off to built-in End.DT4
 - `sdk/examples/plugin-counter-evil/` and `sdk/examples/plugin-slot-evil/`: negative validator fixtures checked by `make sdk-test-negative`

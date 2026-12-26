@@ -56,6 +56,13 @@ type EndtVRFGrantOps interface {
 	DeleteEndtVRFGrant(auxIndex uint32) error
 }
 
+// CSIDFlavorNext selects prefix dispatch for a plugin on a uSID locator.
+const CSIDFlavorNext = v1.PluginCSIDFlavor_PLUGIN_CSID_FLAVOR_NEXT
+
+func isStandardCSIDBehavior(code uint16) bool {
+	return bgp.IsNextCSIDBehavior(code) || bgp.IsReplaceCSIDBehavior(code)
+}
+
 // LocalSID is one SID a plugin wants to exist, pointing at its own
 // data-plane half.
 type LocalSID struct {
@@ -80,10 +87,16 @@ type LocalSID struct {
 	DecapVRF string
 	// ArgumentLen, when non-zero, is the bit width of the argument this SID's
 	// behavior accepts immediately after LOC:FUNC (0 < ArgumentLen <=
-	// locator.ArgumentLen). Zero installs an exact /128 dispatch entry with
+	// locator.ArgumentLen). Without NEXT, zero installs a /128 entry with
 	// AL=0 in SID Structure; non-zero installs at /(LBL+LNL+FL) in
 	// sid_function_map and advertises AL=ArgumentLen.
 	ArgumentLen uint32
+	// CSIDFlavorNext matches the function prefix with AL=0. The trailing
+	// C-SIDs belong to the container, not to the plugin's own argument.
+	CSIDFlavor v1.PluginCSIDFlavor
+	// ExpectedCSIDFormat is checked before reconciliation. The inventory
+	// already records the actual locator layout.
+	ExpectedCSIDFormat string
 }
 
 // AllocatedSID is what a declared local SID turned into.
@@ -102,6 +115,7 @@ type AllocatedSID struct {
 	// deletion resolves the current index in the map layer, never from this cache.
 	decapVRF    string
 	argumentLen uint32
+	csidFlavor  v1.PluginCSIDFlavor
 	prefixLen   uint8
 	auxIndex    uint32
 	// stranded marks a record whose install or removal did not complete.
@@ -151,8 +165,7 @@ func (a AllocatedSID) matches(want LocalSID) bool {
 	if a.stranded {
 		return false
 	}
-	return a.Locator == want.Locator && a.slot == want.Slot &&
-		a.decapVRF == want.DecapVRF && a.argumentLen == want.ArgumentLen &&
+	return !a.movesAddress(want) && a.slot == want.Slot &&
 		bytes.Equal(a.auxRaw, want.AuxRaw)
 }
 
@@ -288,6 +301,11 @@ func (l *LocalSIDSet) prepareDesired(owner bpf.OwnerTag, desired []LocalSID, quo
 		if err := validateLocalSID(s); err != nil {
 			return nil, nil, err
 		}
+		if s.CSIDFlavor == CSIDFlavorNext {
+			if _, _, err := resolveLocalSIDLayout(l.alloc, s); err != nil {
+				return nil, nil, err
+			}
+		}
 		if _, dup := byName[s.Name]; dup {
 			return nil, nil, fmt.Errorf("local sid: %q declared twice", s.Name)
 		}
@@ -357,22 +375,31 @@ func formatSIDPrefix(sid netip.Addr, prefixLen uint8) string {
 	return fmt.Sprintf("%s/%d", sid, prefixLen)
 }
 
-func checkLocatorArgumentLen(sidName string, loc locator.Locator, argLen uint32) error {
-	if argLen > uint32(loc.ArgumentLen) {
+func (s LocalSID) checkLocator(loc locator.Locator) error {
+	if s.CSIDFlavor == CSIDFlavorNext {
+		format, ok := loc.CSIDFormat()
+		if !ok {
+			return fmt.Errorf("local sid %q: NEXT requires a uSID locator, got %q", s.Name, loc.Name)
+		}
+		if s.ExpectedCSIDFormat != "" && s.ExpectedCSIDFormat != format.Name {
+			return fmt.Errorf("local sid %q: expected %s, locator %q uses %s", s.Name, s.ExpectedCSIDFormat, loc.Name, format.Name)
+		}
+	}
+	if s.ArgumentLen > uint32(loc.ArgumentLen) {
 		return fmt.Errorf("local sid %q: argument_len %d exceeds locator %q argument_len %d",
-			sidName, argLen, loc.Name, loc.ArgumentLen)
+			s.Name, s.ArgumentLen, loc.Name, loc.ArgumentLen)
 	}
 	return nil
 }
 
-func layoutFromLocator(loc locator.Locator, argLen uint32) (uint8, bgp.SIDStructure) {
+func (s LocalSID) layoutFromLocator(loc locator.Locator) (uint8, bgp.SIDStructure) {
 	st := bgp.SIDStructure{
 		LocatorBlockLen: loc.BlockLen,
 		LocatorNodeLen:  loc.NodeLen,
 		FunctionLen:     loc.FunctionLen,
-		ArgumentLen:     uint8(argLen),
+		ArgumentLen:     uint8(s.ArgumentLen),
 	}
-	if argLen == 0 {
+	if s.ArgumentLen == 0 && s.CSIDFlavor == 0 {
 		return 128, st
 	}
 	return loc.BlockLen + loc.NodeLen + loc.FunctionLen, st
@@ -380,27 +407,48 @@ func layoutFromLocator(loc locator.Locator, argLen uint32) (uint8, bgp.SIDStruct
 
 func resolveLocalSIDLayout(alloc SIDAllocator, want LocalSID) (uint8, bgp.SIDStructure, error) {
 	getter, hasLayout := alloc.(locatorLayoutLookup)
-	if want.ArgumentLen == 0 {
+	if want.ArgumentLen == 0 && want.CSIDFlavor == 0 {
 		if hasLayout {
 			if loc, ok := getter.Get(want.Locator); ok {
-				p, st := layoutFromLocator(loc, 0)
+				p, st := want.layoutFromLocator(loc)
 				return p, st, nil
 			}
 		}
 		return 128, bgp.SIDStructure{}, nil
 	}
 	if !hasLayout {
-		return 0, bgp.SIDStructure{}, fmt.Errorf("local sid %q: locator %q layout unavailable for argument_len %d",
-			want.Name, want.Locator, want.ArgumentLen)
+		return 0, bgp.SIDStructure{}, fmt.Errorf("local sid %q: locator %q layout unavailable for prefix dispatch",
+			want.Name, want.Locator)
 	}
 	loc, ok := getter.Get(want.Locator)
 	if !ok {
 		return 0, bgp.SIDStructure{}, fmt.Errorf("local sid %q: %w: %q", want.Name, locator.ErrLocatorNotFound, want.Locator)
 	}
-	if err := checkLocatorArgumentLen(want.Name, loc, want.ArgumentLen); err != nil {
+	if err := want.checkLocator(loc); err != nil {
 		return 0, bgp.SIDStructure{}, err
 	}
-	p, st := layoutFromLocator(loc, want.ArgumentLen)
+	p, st := want.layoutFromLocator(loc)
+	return p, st, nil
+}
+
+// Without a store, the locator can be replaced between checking the
+// declaration and allocating the SID. Use the allocation's own layout
+// before installing a NEXT prefix or reusing one on redeclaration.
+func (l *LocalSIDSet) boundLayout(got AllocatedSID, want LocalSID) (uint8, bgp.SIDStructure, error) {
+	a, ok := l.alloc.(interface {
+		LocatorForBinding(netip.Addr, locator.Binding) (locator.Locator, bool)
+	})
+	if !ok || (want.CSIDFlavor == 0 && got.csidFlavor == 0) {
+		return resolveLocalSIDLayout(l.alloc, want)
+	}
+	loc, ok := a.LocatorForBinding(got.SID, got.binding)
+	if !ok {
+		return 0, bgp.SIDStructure{}, fmt.Errorf("local sid %q: locator %q no longer holds the allocation for %s", want.Name, want.Locator, got.SID)
+	}
+	if err := want.checkLocator(loc); err != nil {
+		return 0, bgp.SIDStructure{}, err
+	}
+	p, st := want.layoutFromLocator(loc)
 	return p, st, nil
 }
 
@@ -411,9 +459,12 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 	got AllocatedSID,
 	want LocalSID,
 ) (AllocatedSID, error) {
-	prefixLen, st, err := resolveLocalSIDLayout(l.alloc, want)
+	prefixLen, st, err := l.boundLayout(got, want)
 	if err != nil {
 		return AllocatedSID{}, err
+	}
+	if got.matches(want) {
+		return got, nil
 	}
 	if prefixLen == got.prefixLen {
 		// Only the slot or the aux bytes changed: keep the entry (updateInPlace).
@@ -435,6 +486,7 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 		strandedGot := got
 		strandedGot.Structure = st
 		strandedGot.argumentLen = want.ArgumentLen
+		strandedGot.csidFlavor = want.CSIDFlavor
 		strandedGot.prefixLen = prefixLen
 		strandedGot.stranded = true
 		strandedGot.auxIndex = 0
@@ -446,7 +498,7 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 	updated := AllocatedSID{
 		binding: got.binding, Name: name, SID: got.SID, Locator: want.Locator, Structure: st,
 		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...),
-		decapVRF: want.DecapVRF, argumentLen: want.ArgumentLen, prefixLen: prefixLen, auxIndex: auxIndex,
+		decapVRF: want.DecapVRF, argumentLen: want.ArgumentLen, csidFlavor: want.CSIDFlavor, prefixLen: prefixLen, auxIndex: auxIndex,
 	}
 	l.mu.Lock()
 	current[name] = updated
@@ -481,6 +533,13 @@ func (l *LocalSIDSet) allocateAndInstall(
 	if err != nil {
 		return AllocatedSID{}, fmt.Errorf("local sid %q: allocate from %q: %w", name, want.Locator, err)
 	}
+	if want.CSIDFlavor == CSIDFlavorNext {
+		prefixLen, st, err = l.boundLayout(AllocatedSID{SID: sid, binding: binding}, want)
+		if err != nil {
+			l.releaseAllocation(sid, binding)
+			return AllocatedSID{}, err
+		}
+	}
 	auxIndex, err := l.install(owner, sid, prefixLen, want, 0)
 	if err != nil {
 		if errors.Is(err, errInstallEntryStranded) {
@@ -488,7 +547,7 @@ func (l *LocalSIDSet) allocateAndInstall(
 			current[name] = AllocatedSID{
 				binding: binding, Name: name, SID: sid, Locator: want.Locator, Structure: st,
 				slot: want.Slot, decapVRF: want.DecapVRF,
-				argumentLen: want.ArgumentLen, prefixLen: prefixLen, stranded: true,
+				argumentLen: want.ArgumentLen, csidFlavor: want.CSIDFlavor, prefixLen: prefixLen, stranded: true,
 			}
 			l.mu.Unlock()
 			return AllocatedSID{}, err
@@ -499,7 +558,7 @@ func (l *LocalSIDSet) allocateAndInstall(
 	allocated := AllocatedSID{
 		binding: binding, Name: name, SID: sid, Locator: want.Locator, Structure: st,
 		slot: want.Slot, auxRaw: append([]byte(nil), want.AuxRaw...),
-		decapVRF: want.DecapVRF, argumentLen: want.ArgumentLen, prefixLen: prefixLen, auxIndex: auxIndex,
+		decapVRF: want.DecapVRF, argumentLen: want.ArgumentLen, csidFlavor: want.CSIDFlavor, prefixLen: prefixLen, auxIndex: auxIndex,
 	}
 	l.mu.Lock()
 	current[name] = allocated
@@ -631,7 +690,7 @@ func (l *LocalSIDSet) applyVolatileDesiredLocked(owner bpf.OwnerTag, current map
 		got, held := current[name]
 		l.mu.Unlock()
 
-		if held && got.matches(want) {
+		if held && got.csidFlavor == 0 && got.matches(want) {
 			out = append(out, got)
 			res.Updated++
 			continue
@@ -877,15 +936,8 @@ func (l *LocalSIDSet) LiveSIDs(owner bpf.OwnerTag) []LocalSID {
 	defer l.mu.Unlock()
 	current := l.live[owner]
 	out := make([]LocalSID, 0, len(current))
-	for name, got := range current {
-		out = append(out, LocalSID{
-			Name:        name,
-			Locator:     got.Locator,
-			Slot:        got.slot,
-			AuxRaw:      append([]byte(nil), got.auxRaw...),
-			DecapVRF:    got.decapVRF,
-			ArgumentLen: got.argumentLen,
-		})
+	for _, got := range current {
+		out = append(out, got.declaration())
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -952,19 +1004,26 @@ func (l *LocalSIDSet) OwnsSID(owner bpf.OwnerTag, sid netip.Addr) bool {
 // draining SID is still owned until its deadline: the routes naming it stay
 // valid while the plugin moves them to the SID that replaced it.
 func (l *LocalSIDSet) SIDStructure(owner bpf.OwnerTag, sid netip.Addr) (bgp.SIDStructure, bool) {
+	st, _, ok := l.sidLayout(owner, sid)
+	return st, ok
+}
+
+// sidLayout also reports the flavor. An exact SID and a NEXT SID on the
+// same locator both advertise AL=0, but only NEXT requires a structure.
+func (l *LocalSIDSet) sidLayout(owner bpf.OwnerTag, sid netip.Addr) (bgp.SIDStructure, v1.PluginCSIDFlavor, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	for _, got := range l.live[owner] {
 		if got.SID == sid && !got.stranded {
-			return got.Structure, true
+			return got.Structure, got.csidFlavor, true
 		}
 	}
 	for _, got := range l.draining[owner] {
 		if got.SID == sid && !got.stranded && got.drain.phase.owned() {
-			return got.Structure, true
+			return got.Structure, got.csidFlavor, true
 		}
 	}
-	return bgp.SIDStructure{}, false
+	return bgp.SIDStructure{}, 0, false
 }
 
 // install writes the dispatch entry that points a SID at the plugin's
@@ -1130,6 +1189,21 @@ func validateLocalSID(s LocalSID) error {
 		return fmt.Errorf("local sid %q: decap VRF name is %d bytes, limit %d",
 			s.Name, len(s.DecapVRF), maxLocalSIDNameLen)
 	}
+	if s.CSIDFlavor != 0 && s.CSIDFlavor != CSIDFlavorNext {
+		return fmt.Errorf("local sid %q: unsupported csid_flavor %d", s.Name, s.CSIDFlavor)
+	}
+	switch s.ExpectedCSIDFormat {
+	case "":
+	case locator.CSIDFormatF3216.Name, locator.CSIDFormatF4816.Name, locator.CSIDFormatF3232.Name:
+		if s.CSIDFlavor != CSIDFlavorNext {
+			return fmt.Errorf("local sid %q: expected_csid_format requires NEXT", s.Name)
+		}
+	default:
+		return fmt.Errorf("local sid %q: expected_csid_format must be F3216, F4816 or F3232", s.Name)
+	}
+	if s.CSIDFlavor == CSIDFlavorNext && s.ArgumentLen != 0 {
+		return fmt.Errorf("local sid %q: NEXT requires argument_len zero", s.Name)
+	}
 	if s.ArgumentLen > 128 {
 		return fmt.Errorf("local sid %q: argument_len %d exceeds 128 bits", s.Name, s.ArgumentLen)
 	}
@@ -1150,12 +1224,14 @@ func DecodeLocalSID(in *v1.PluginLocalSid) (LocalSID, error) {
 		return LocalSID{}, errors.New("local sid: nil declaration")
 	}
 	out := LocalSID{
-		Name:        in.GetName(),
-		Locator:     in.GetLocator(),
-		Slot:        in.GetSlot(),
-		AuxRaw:      append([]byte(nil), in.GetAuxRaw()...),
-		DecapVRF:    in.GetDecapVrf(),
-		ArgumentLen: in.GetArgumentLen(),
+		Name:               in.GetName(),
+		Locator:            in.GetLocator(),
+		Slot:               in.GetSlot(),
+		AuxRaw:             append([]byte(nil), in.GetAuxRaw()...),
+		DecapVRF:           in.GetDecapVrf(),
+		ArgumentLen:        in.GetArgumentLen(),
+		CSIDFlavor:         in.GetCsidFlavor(),
+		ExpectedCSIDFormat: in.GetExpectedCsidFormat(),
 	}
 	return out, validateLocalSID(out)
 }

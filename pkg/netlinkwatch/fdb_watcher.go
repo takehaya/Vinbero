@@ -63,11 +63,12 @@ type macSinkEntry struct {
 type fdbMapOps interface {
 	LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error)
 	DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, oif uint32) error
-	AgeFdbEntries(maxAgeNs uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error)
-	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error)
+	AgeFdbEntries(maxAgeNs uint64, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.AgedFdbEntry, error)
+	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.AgedFdbEntry, error)
 	LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs uint64) bool
 	ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error)
-	DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(bpf.FdbKey) bool) ([]bpf.FdbKey, error)
+	FindLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.FdbKey, error)
+	DeleteLearnedFdbOnPorts(found []bpf.FdbKey, lost func(oif uint32) bool, keep func(k bpf.FdbKey, oif uint32) bool, beforeNs uint64) ([]bpf.FdbKey, error)
 	RecountLearnedFdb() ([]uint16, error)
 	FdbLearnFull(bdID uint16) bool
 	FdbMapUsage() (entries, capacity int, refusalSeq uint64)
@@ -206,14 +207,21 @@ func (w *FDBWatcher) UnregisterBridge(ifindex int) {
 // it has no bridge). Meanwhile a bridge attached again with the same bd_id
 // would forward to the old bridge's ports, and EVPN would advertise their
 // MACs again. A replay of the bridge's FDB that read it before the
-// unregistration learns nothing afterwards (learnFromBridge).
+// unregistration learns nothing afterwards (learnFromBridge). The scan of
+// fdb_map runs under localMu, unlike that of ForgetPortMACs: a learnFromBridge
+// that read the registration before the unregistration must have written its
+// entry before the scan reads fdb_map.
 func (w *FDBWatcher) ForgetBridgeDomain(bdID uint16, onPort func(oif uint32) bool) error {
 	if onPort == nil {
 		onPort = func(uint32) bool { return true }
 	}
+	keep := func(k bpf.FdbKey, _ uint32) bool { return k.BdId != bdID }
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(onPort, func(k bpf.FdbKey) bool { return k.BdId != bdID })
+	gone, err := w.mapOps.FindLearnedFdbOnPorts(onPort, keep)
+	if err == nil {
+		gone, err = w.mapOps.DeleteLearnedFdbOnPorts(gone, onPort, keep, 0)
+	}
 	w.mu.RLock()
 	sinks := w.snapshotMACSinks()
 	w.mu.RUnlock()
@@ -284,10 +292,14 @@ func (w *FDBWatcher) Start(ctx context.Context) error {
 func (w *FDBWatcher) subscribeFDB() (<-chan netlink.NeighUpdate, chan struct{}, error) {
 	updates := make(chan netlink.NeighUpdate, 256)
 	stop := make(chan struct{})
-	if err := w.subscribe(updates, stop, netlink.NeighSubscribeOptions{
-		ErrorCallback:     w.subSt.OnError,
-		ReceiveBufferSize: 1 << 20, // a burst of learning must not overflow it
-	}); err != nil {
+	err := netlinksub.Subscribe(func(force bool) error {
+		return w.subscribe(updates, stop, netlink.NeighSubscribeOptions{
+			ErrorCallback:          w.subSt.OnError,
+			ReceiveBufferSize:      1 << 20,
+			ReceiveBufferForceSize: force,
+		})
+	})
+	if err != nil {
 		close(stop)
 		return nil, nil, fmt.Errorf("subscribe to FDB updates: %w", err)
 	}
@@ -410,11 +422,16 @@ func (w *FDBWatcher) learnLocal(bdID uint16, mac net.HardwareAddr, oif uint32, c
 	return claimed && local, learnErr
 }
 
+// xdpEventRetryWait is how long StartXDPEvents waits after a failed read
+// before it reads again.
+var xdpEventRetryWait = 100 * time.Millisecond
+
 // StartXDPEvents delivers XDP-learned local MACs to the MAC sinks as adds.
 // For an add or a move the data plane already wrote the fdb_map entry, so
 // nothing is synced; for FdbEventRemoteHeld the local entry is written here
 // once the remote one gives way. Aging withdraws them through the usual
-// ageAndWithdraw path. The source is closed on Stop.
+// ageAndWithdraw path. A failed read is tried again after xdpEventRetryWait.
+// The source is closed on Stop.
 func (w *FDBWatcher) StartXDPEvents(src FdbEventSource) {
 	w.wg.Go(func() {
 		<-w.done
@@ -427,12 +444,13 @@ func (w *FDBWatcher) StartXDPEvents(src FdbEventSource) {
 				if errors.Is(err, bpf.ErrFdbEventsClosed) {
 					return
 				}
+				w.logger.Debug("XDP FDB event read failed", zap.Error(err))
+				// A failure that lasts must not spin a core.
 				select {
 				case <-w.done:
 					return
-				default:
+				case <-time.After(xdpEventRetryWait):
 				}
-				w.logger.Debug("XDP FDB event read failed", zap.Error(err))
 				continue
 			}
 			if ev.BdID == 0 || !isUnicastMAC(ev.MAC) {
@@ -518,27 +536,17 @@ type bridgeFDB struct {
 	unknown bool
 }
 
-// holds reports whether the bridge still has an entry for k, or might have.
-func (f *bridgeFDB) holds(k bpf.FdbKey) bool {
+// holds reports whether the bridge still has an entry for k on port oif, the
+// port of the fdb_map entry, or might have. A MAC it holds only on another
+// port is not held there: XDP has seen the host on oif since, or the host
+// left oif for a port XDP does not watch, and the bridge sends no
+// notification that would remove the entry on oif.
+func (f *bridgeFDB) holds(k bpf.FdbKey, oif uint32) bool {
 	if f.unknown {
 		_, ok := f.bds[k.BdId]
 		return ok
 	}
-	_, ok := f.held[k]
-	return ok
-}
-
-// holdsOn reports, for DeleteLearnedFdbOnPorts, whether the bridge still has
-// an entry for k on a port lost selects, or might have. A MAC it holds only on
-// another port is not held there: XDP has seen the host on the lost port
-// since, and the bridge sends no notification about that port.
-func (f *bridgeFDB) holdsOn(lost func(oif uint32) bool) func(bpf.FdbKey) bool {
-	return func(k bpf.FdbKey) bool {
-		if f.unknown {
-			return f.holds(k)
-		}
-		return slices.ContainsFunc(f.held[k], lost)
-	}
+	return slices.Contains(f.held[k], oif)
 }
 
 // mayAdvertise reports whether a local MAC of the BD may be advertised: the BD
@@ -701,7 +709,7 @@ func (w *FDBWatcher) runAging(ctx context.Context) {
 const (
 	localAgingDefault  = 300 * time.Second
 	localAgingInterval = 30 * time.Second
-	// recentlySeen is how recently XDP must have seen a MAC for an expiry in
+	// recentlySeen is how recently fdb_map must have been refreshed for an expiry in
 	// the bridge not to count as the host being gone.
 	recentlySeen = uint64(30 * time.Second)
 )
@@ -791,11 +799,12 @@ func (w *FDBWatcher) ageLocal(maxAgeNs uint64) {
 }
 
 // ageAndWithdraw runs one BPF aging pass and withdraws the RT2 for each aged
-// locally-learned MAC. A MAC the bridge of a tc-mode BD still holds stays: the
-// kernel owns its lifetime, ages it on its own clock and reports the removal,
-// and it sends no event that could put back an entry removed here. Entries
-// that XDP learned without a bridge entry behind them still age here, so they
-// cannot stay advertised with no data-plane entry behind them.
+// locally-learned MAC. A MAC the bridge of a tc-mode BD still holds on the
+// port of its entry stays: the kernel owns its lifetime, ages it on its own
+// clock and reports the removal, and it sends no event that could put back an
+// entry removed here. Entries that XDP learned without a bridge entry behind
+// them on their port still age here, so they cannot stay advertised with no
+// data-plane entry behind them.
 func (w *FDBWatcher) ageAndWithdraw(maxAgeNs uint64) {
 	kernel := w.dumpBridgeFDB()
 	defer w.reconcileLocalMACs(kernel)
@@ -878,12 +887,21 @@ func (w *FDBWatcher) withdrawAged(aged []bpf.AgedFdbEntry) {
 // entry and its RT2 (forgetFromBridge). It returns how
 // many MACs it removed; on an error, those removed before it are withdrawn
 // too. When the dump of the bridges failed, the MACs of tc-mode BDs all stay
-// and the error asks the caller to try again.
+// and the error asks the caller to try again. The scan of fdb_map runs
+// without localMu, so a port that flaps does not hold up learning for a scan
+// each time; the removal checks each key it found again, under localMu.
 func (w *FDBWatcher) ForgetPortMACs(lost func(oif uint32) bool) (int, error) {
+	// The port can come back while we dump the bridge or scan fdb_map.
+	// Keep MACs learned or refreshed since the start of the dump.
+	beforeNs := bpf.CurrentKtimeNs()
 	kernel := w.dumpBridgeFDB()
+	found, err := w.mapOps.FindLearnedFdbOnPorts(lost, kernel.holds)
+	if err != nil {
+		return 0, err
+	}
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(lost, kernel.holdsOn(lost))
+	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(found, lost, kernel.holds, beforeNs)
 	if err == nil && kernel.unknown {
 		err = errors.New("the bridge FDB could not be read: the MACs of tc-mode bridge domains stay for now")
 	}
@@ -1069,52 +1087,74 @@ func isUnicastMAC(mac net.HardwareAddr) bool {
 	return len(mac) == 6 && mac[0]&0x01 == 0
 }
 
-// DumpBridge replays a registered bridge's existing kernel FDB through the same
-// sync-then-advertise path as a live add, for EVPN RT2 auto-advertise. The
-// boot-time replay of the existing FDB in Start only reaches the sink if it was set
-// before Start; a bridge registered later (or whose sink is wired after Start)
-// needs this to pick up MACs already learned. Each MAC is re-synced into the BPF
-// fdb_map (idempotent, and a backstop for a failed Start-time Put) and advertised
-// only on success; the sink dedups, so a replay is idempotent. A no-op when no
-// sink is set.
-func (w *FDBWatcher) DumpBridge(ifindex int) error {
-	w.mu.RLock()
-	bdID, ok := w.allowed[ifindex]
-	sinks := w.snapshotMACSinks()
-	xdp := ok && w.isXDPLearnedLocked(bdID)
-	w.mu.RUnlock()
-	if !ok {
-		return fmt.Errorf("bridge ifindex %d is not registered", ifindex)
-	}
+// DumpBridge replays the registered bridges for EVPN RT2 auto-advertise.
+// One kernel FDB dump covers all tc-mode bridges. Only xdp-mode BDs
+// need a listing of fdb_map. A missing registration or a failed listing
+// does not prevent replay of the other bridges.
+func (w *FDBWatcher) DumpBridge(ifindexes ...int) error {
+	sinks, tc, xdp, errs := w.replayTargets(ifindexes)
 	if len(sinks) == 0 {
-		return nil
+		return errors.Join(errs...)
 	}
-	if xdp {
-		// The bridge never learned this BD's MACs; fdb_map has them.
-		byBD, err := w.mapOps.ListLocalDynamicFdb(bdID)
+	if len(tc) > 0 {
+		neighs, err := w.neighList(0, unix.AF_BRIDGE)
 		if err != nil {
-			return fmt.Errorf("list XDP-learned FDB: %w", err)
+			errs = append(errs, fmt.Errorf("list bridge FDB: %w", err))
+		} else {
+			for i := range neighs {
+				n := &neighs[i]
+				if bdID, ok := tc[n.MasterIndex]; ok && isUnicastMAC(n.HardwareAddr) {
+					w.learnFromBridge(sinks, bdID, n, false)
+				}
+			}
 		}
-		for _, mac := range byBD[bdID] {
-			w.notifyMAC(sinks, bdID, mac, true)
-		}
-		return nil
 	}
-	// neighList(0, AF_BRIDGE) lists every bridge FDB entry; filter by MasterIndex
-	// to this bridge, mirroring the live handleNeighUpdate path.
-	neighs, err := w.neighList(0, unix.AF_BRIDGE)
+	if len(xdp) > 0 {
+		if err := w.replayXDP(sinks, xdp); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// replayTargets sorts the bridges a DumpBridge is given into those of tc-mode
+// BDs (by ifindex) and the xdp-mode BDs, and reports the ones not
+// registered.
+func (w *FDBWatcher) replayTargets(ifindexes []int) (sinks []MACSink, tc map[int]uint16, xdp map[uint16]struct{}, errs []error) {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+	sinks = w.snapshotMACSinks()
+	tc = make(map[int]uint16, len(ifindexes))
+	xdp = make(map[uint16]struct{})
+	for _, ifindex := range ifindexes {
+		bdID, ok := w.allowed[ifindex]
+		switch {
+		case !ok:
+			errs = append(errs, fmt.Errorf("bridge ifindex %d is not registered", ifindex))
+		case w.isXDPLearnedLocked(bdID):
+			xdp[bdID] = struct{}{}
+		default:
+			tc[ifindex] = bdID
+		}
+	}
+	return sinks, tc, xdp, errs
+}
+
+func (w *FDBWatcher) replayXDP(sinks []MACSink, xdp map[uint16]struct{}) error {
+	var only uint16 // zero lists all BDs
+	if len(xdp) == 1 {
+		for bd := range xdp {
+			only = bd
+		}
+	}
+	byBD, err := w.mapOps.ListLocalDynamicFdb(only)
 	if err != nil {
-		return fmt.Errorf("list bridge FDB: %w", err)
+		return fmt.Errorf("list XDP-learned FDB: %w", err)
 	}
-	for i := range neighs {
-		n := &neighs[i]
-		if n.MasterIndex != ifindex || !isUnicastMAC(n.HardwareAddr) {
-			continue
+	for bd := range xdp {
+		for _, mac := range byBD[bd] {
+			w.notifyMAC(sinks, bd, mac, true)
 		}
-		// Same path as a live add: re-sync the BPF fdb_map (idempotent for entries
-		// already present, and a backstop if a Start-time Put had failed) and only
-		// then advertise RT2, so a MAC missing from the data plane is not advertised.
-		w.learnFromBridge(sinks, bdID, n, false)
 	}
 	return nil
 }

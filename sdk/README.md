@@ -18,6 +18,7 @@ New eBPF and WASM code is supplied as an artifact; native registration selects a
 
 Rebuild data-plane plugins that read the FDB against these headers.
 Use `fdb_read_forward()` for one coherent forwarding snapshot and the lookup key's BD ID for peer lookups; separate field loads can mix concurrent MAC-learning updates.
+A local entry (`is_remote` 0) holds the VLAN of its circuit (`vlan_id`) where a remote entry holds `peer_index`, so check `is_remote` before reading a peer index.
 The FDB map layout remains 32 bytes, so existing pinned maps do not need migration.
 
 `headend_v4_map` and `headend_v6_map` are keyed by `struct headend_v4_key` and `struct headend_v6_key`: `{prefixlen, instance, addr}`, where `instance` is the vrf_id in big-endian and `prefixlen` counts its 32 bits ahead of the address prefix.

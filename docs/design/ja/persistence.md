@@ -281,6 +281,7 @@ Ethernet Segment、policy の保存も、binding と同じく、state.json の r
 **REPLACE-CSID locator の更新**。記録に保存するのは従来どおり SID のアドレスです。通常の再起動でも graceful restart でも、exporter は記録と一致する pin 済みの /128 を引き継ぎます。function までの prefix を登録し、次に /128 を hold の印を残さずに消します。印が残ると argument が 0 の packet が新しい prefix に届かないためです。途中で停止して両方の entry が残っても、次の起動で移行を終えます。保存済み SID の prefix を登録できないときは警告を出し、その SID だけ /128 と argument 長 0 を維持します。競合を解消するか map に空きを作ってから再起動すると、再び移行を試みます。
 
 **旧版への切り戻し**。新版を止める前に対象経路の広告を取り消し、相手が古い経路を破棄するのを待ちます。service SID の prefix が消えたことを確認してください。旧版は /128 だけを自分の entry と認識するため、pin した短い prefix が残ります。graceful restart で相手が新しい argument 長の経路を保持している間は、旧版の /128 に一致しない 0 以外の index が届くことがあります。
+uB6 に対応していない旧版は pin した entry を通常の End.B6.Encaps として扱うため、切り戻す前に `END_B6_ENCAPS_NEXT` と `END_B6_ENCAPS_REPLACE` の SID もすべて削除してください。
 
 auto-advertise の exporter が作った L3 の End.DT4 / End.DT6 / End.DT46 と EVPN の End.DT2 / End.DT2M の SID は、対象の VRF 名 (EVPN では `bd_id` と VRF 名) とともに `service_sids` に SID の順で保存します。SID を作ると記録を足し、VRF の unbind や bridge の detach など明示的な無効化で記録を消します。daemon の通常終了 (`SIGTERM` 等) では記録を残すため、次回の起動でも同じ VRF / bridge domain に同じ SID 値を再割り当てします (`pin_maps` や `graceful_restart` の有無を問いません)。
 
@@ -417,7 +418,7 @@ pin されるのは map だけで、control plane 側の採番状態は再起動
 
 `graceful_restart` なしでは、生き残った id は使い切りで、対応する policy が再広告されると新しい id を取ります。`graceful_restart` では {color, endpoint} と policy_id の対応を `state.json` に保存し、再び受け取った policy は保存した id を取り戻します。id は uint32 なので枯渇は実質問題になりません。
 
-`--bgp-enabled` で `graceful_restart` なしの起動では、前回の `sr_policy_map` の entry を BGP の applier を作るときに消します。起動処理が前回の trigger と ECMP group を消した後で、経路が届く前です。`headend_v4/v6_map` の trigger か `ecmp_path_map` の path がまだ指している entry は使われているので残します。消せなかった entry は [書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) の仕組みで消し直します。起動時に map を読めなかったときは、消す処理全体をその仕組みでやり直します。これが無いと、再起動のたびに policy 1 つにつき 1 entry が残り、数回の再起動で `sr_policy_map` (`sr_policy.capacity`) が埋まります。`graceful_restart` では、entry は掃除まで残します ([graceful restart](#graceful-restart))。BGP を無効にした起動では次の `--bgp-enabled` の起動まで残りますが、起動処理が BGP の trigger を消すので、その間に entry を指すものはありません。
+`--bgp-enabled` で `graceful_restart` なしの起動では、前回の `sr_policy_map` の entry を BGP の applier を作るときに消します。起動処理が前回の trigger と ECMP group を消した後で、経路が届く前です。`headend_v4/v6_map` の trigger か `ecmp_path_map` の path がまだ指している entry は使われているので残します。消せなかった entry は [書き込みに失敗したときの再試行](srv6_bgp.md#書き込みに失敗したときの再試行) の仕組みで消し直します。起動時に map を読めなかったときは、消す処理全体をその仕組みでやり直します。起動処理が消せなかった前回の ECMP group も同じ再試行で消し (その id は新しい group に渡しません)、そうした group が残らず消えた後で、その path だけが指していた entry も消します。これが無いと、再起動のたびに policy 1 つにつき 1 entry が残り、数回の再起動で `sr_policy_map` (`sr_policy.capacity`) が埋まります。`graceful_restart` では、entry は掃除まで残します ([graceful restart](#graceful-restart))。BGP を無効にした起動では次の `--bgp-enabled` の起動まで残りますが、起動処理が BGP の trigger を消すので、その間に entry を指すものはありません。
 
 ### pin の互換条件
 

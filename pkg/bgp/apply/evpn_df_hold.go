@@ -33,7 +33,7 @@ var _ esPeerInventory = (*bpf.MapOperations)(nil)
 // members no RT4 brought back and elects from the RT4s received.
 //
 // The members of a segment that is not held are taken as written too, so
-// syncESPeers removes those no RT4 brings back. Call before the BGP session
+// syncESPeersOf removes those no RT4 brings back. Call before the BGP session
 // starts, also with no segment to hold; without graceful restart it does
 // nothing (a start then begins with esi_peer_map empty).
 func (a *Applier) KeepEarlierDF(esis [][bpf.ESILen]byte) {
@@ -87,6 +87,15 @@ func (a *Applier) holdEarlierLocked(esi [bpf.ESILen]byte) {
 		a.evpn.esHeld = make(map[[bpf.ESILen]byte]*heldES)
 	}
 	a.evpn.esHeld[esi] = h
+	a.noteHeldESPeersLocked(esi, h)
+}
+
+// noteHeldESPeersLocked notes the candidates h, the hold of esi, has or had,
+// whose deletion from esi_peer_map the hold puts off. Caller holds esMu.
+func (a *Applier) noteHeldESPeersLocked(esi [bpf.ESILen]byte, h *heldES) {
+	for src := range h.cands {
+		a.noteESPeerLocked(esPeerKey{esi: esi, source: src})
+	}
 }
 
 // isOperatorDFLocked reports whether df is the DF the operator recorded for
@@ -110,7 +119,7 @@ func (a *Applier) keepsOperatorDFLocked(esi [bpf.ESILen]byte, op [bpf.IPv6AddrLe
 }
 
 // adoptEarlierESPeersLocked records the members the earlier run left in
-// esi_peer_map as written (esApplied), so syncESPeers removes those no RT4
+// esi_peer_map as written (esApplied), so syncESPeersOf removes those no RT4
 // brings back once their segment is no longer held. It reports false when
 // the map cannot be listed: the DF is then elected as at any start, and the
 // end of the hold lists the map again (retryESPeerAdoptionLocked). Caller
@@ -125,7 +134,9 @@ func (a *Applier) adoptEarlierESPeersLocked(inv esPeerInventory) bool {
 		if len(a.evpn.esApplied) >= maxESPaths {
 			break // esi_peer_map has room for no more
 		}
-		a.evpn.esApplied[esPeerKey{esi: p.Esi, source: p.Source}] = struct{}{}
+		peer := esPeerKey{esi: p.Esi, source: p.Source}
+		a.evpn.esApplied[peer] = struct{}{}
+		a.noteESPeerLocked(peer)
 	}
 	return true
 }
@@ -163,10 +174,12 @@ func (a *Applier) heldDFLocked(esi [bpf.ESILen]byte, cands []netip.Addr) (netip.
 // longer stands over it. It reports whether esi was held. Caller holds
 // esMu.
 func (a *Applier) endHoldLocked(esi [bpf.ESILen]byte) bool {
-	if _, held := a.evpn.esHeld[esi]; !held {
+	h, held := a.evpn.esHeld[esi]
+	if !held {
 		return false
 	}
 	delete(a.evpn.esHeld, esi)
+	a.noteHeldESPeersLocked(esi, h)
 	return true
 }
 
@@ -179,6 +192,7 @@ func (a *Applier) forgetEarlierLocked(peer esPeerKey) {
 		return
 	}
 	delete(a.evpn.esHeld[peer.esi].cands, peer.source)
+	a.noteESPeerLocked(peer)
 	a.logger.Info("graceful restart: a PE the earlier run had on an Ethernet Segment withdrew its RT4; it no longer counts until the hold ends",
 		zap.String("pe", netip.AddrFrom16(peer.source).String()))
 }
@@ -205,10 +219,14 @@ func (a *Applier) releaseEarlierDF() int {
 	}
 	a.evpn.esHeld = nil
 	entries := make(map[[bpf.ESILen]byte]*bpf.EsiEntry, len(held))
-	for esi := range held {
+	var members []esPeerKey
+	for esi, h := range held {
+		a.noteHeldESPeersLocked(esi, h)
 		entries[esi], _ = a.refreshESLocal(esi)
+		members = append(members, a.esMemberPeers(esi)...)
 	}
-	a.syncESPeers()
+	failed := a.syncESPeerSet(members) > 0
+	a.flushTrackedFailure(&failed)
 	a.handESReplayOwedLocked()
 	for esi, entry := range entries {
 		a.electDF(esi, entry)
