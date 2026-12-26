@@ -700,8 +700,8 @@ static __always_inline void endpoint_handoff(
 // packet: DISPATCH_LOCALSID while an SRH follows the IPv6 header (this one,
 // or after a pop another one that an End.B6.Insert upstream had put behind
 // it), DISPATCH_NOSRH with the packet's nexthdr otherwise, under the front
-// door's rule for such packets (nosrh_dispatchable). Pointers are
-// re-derived here because a pop moves the packet.
+// door's rule for such packets (nosrh_dispatchable, nosrh_gtp6_d_bound).
+// Pointers are re-derived here because a pop moves the packet.
 //
 // Each re-dispatch costs one tail call, so a chain of local SIDs longer
 // than the kernel's tail-call limit (33) fails closed partway, counted as
@@ -736,7 +736,7 @@ static __always_inline int endpoint_local_redispatch(
     if (!ipv6_srh_follows(ip6h, data_end)) {
         dispatch = DISPATCH_NOSRH;
         inner = ip6h->nexthdr;
-        if (!nosrh_dispatchable(next->action, inner)) {
+        if (!nosrh_dispatchable(next->action, inner) && !nosrh_gtp6_d_bound(ctx, next, ip6h)) {
             *out_action = XDP_PASS;
             return 1;
         }
