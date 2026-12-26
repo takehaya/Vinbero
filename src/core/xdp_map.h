@@ -427,7 +427,7 @@ struct {
 } esi_map SEC(".maps");
 
 // Host-managed RT4 ES membership: {ESI, exact outer IPv6 source} -> present.
-// Unpinned like esi_map; rebuilt from RT4 replay, not from RT2 FDB state.
+// Pinned like esi_map when pin_maps is enabled; rebuilt from RT4 replay, not from RT2 FDB state.
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, struct esi_peer_key);

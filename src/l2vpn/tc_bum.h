@@ -290,6 +290,12 @@ static __noinline int tc_do_single_pe_encap_impl(
     __u32 cb_pe_index,
     bool reduced)
 {
+    // A copy can still arrive aggregated (e.g. GSO before generic XDP).
+    // Segmentation after change_head would repeat the whole aggregate's
+    // IPv6 Payload Length on every segment. Drop only this remote copy.
+    if (skb->gso_size)
+        goto drop;
+
     __u16 vlan_id = (__u16)skb->cb[3];
     // The copy is on the copy device (tc_bum_copy_dev_map) or back on its
     // source AC; cb[4] names the AC either way.

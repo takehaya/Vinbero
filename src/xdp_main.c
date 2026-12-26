@@ -42,18 +42,26 @@ static __always_inline int process_l3(struct xdp_md *ctx, __u16 l3_offset, __u16
     return XDP_PASS;
 }
 
-static __always_inline int process_vlan_packet(
+// Keep a single call site for each circuit dispatcher, tagged or not.
+// Both inline here so a successful tail call replaces vinbero_main itself.
+static __always_inline int process_packet(
     struct xdp_md *ctx,
     struct ethhdr *eth,
     void *data_end,
     __u64 pkt_len)
 {
-    struct vlan_hdr *vhdr = (void *)(eth + 1);
-    if ((void *)(vhdr + 1) > data_end)
-        return XDP_PASS;
-
-    __u16 vlan_id = bpf_ntohs(vhdr->h_vlan_TCI) & 0x0FFF;
-    __u16 inner_proto = vhdr->h_vlan_encapsulated_proto;
+    __u16 inner_proto = eth->h_proto;
+    __u16 vlan_id = 0;
+    __u16 l3_offset = 14;
+    if (inner_proto == bpf_htons(ETH_P_8021Q) ||
+        inner_proto == bpf_htons(ETH_P_8021AD)) {
+        struct vlan_hdr *vhdr = (void *)(eth + 1);
+        if ((void *)(vhdr + 1) > data_end)
+            return XDP_PASS;
+        vlan_id = bpf_ntohs(vhdr->h_vlan_TCI) & 0x0FFF;
+        inner_proto = vhdr->h_vlan_encapsulated_proto;
+        l3_offset = 18;
+    }
     __u32 vrf_id = 0;
 
     // Ingress VRF front door: resolve {ifindex, vlan} -> vrf_id once, gate
@@ -74,7 +82,7 @@ static __always_inline int process_vlan_packet(
     // IFACE-IN is a dedicated circuit, so a hit preempts every other
     // ingress role of the port; a miss costs one hash lookup.
     int svc_action = try_service_return(ctx, ctx->ingress_ifindex, vlan_id,
-                                        18, inner_proto);
+                                        l3_offset, inner_proto);
     if (svc_action >= 0)
         return svc_action;
 
@@ -90,6 +98,9 @@ static __always_inline int process_vlan_packet(
         // No configured circuit took the unknown tag: it never reaches L3.
         return xdp_drop_stat(STATS_VLAN_UNMAPPED_DROP, pkt_len);
     }
+
+    if (l3_offset == 14)
+        return process_l3(ctx, 14, inner_proto, vrf_id);
 
     void *data = (void *)(long)ctx->data;
     data_end = (void *)(long)ctx->data_end;
@@ -108,42 +119,6 @@ static __always_inline int process_vlan_packet(
         return process_l3(ctx, 22, v2b->h_vlan_encapsulated_proto, vrf_id);
     }
     return process_l3(ctx, 18, inner_proto, vrf_id);
-}
-
-static __always_inline int process_untagged_packet(
-    struct xdp_md *ctx,
-    __u16 eth_proto,
-    __u64 pkt_len)
-{
-    __u32 vrf_id = 0;
-
-    // Front door with vlan_id 0 (untagged AC).
-    int vrf_verdict = resolve_ingress_vrf(ctx, 0, &vrf_id);
-    if (vrf_verdict != INGRESS_VRF_CONTINUE) {
-        if (vrf_verdict == XDP_DROP)
-            STATS_INC(STATS_VRF_DENY_DROP, pkt_len);
-        return vrf_verdict;
-    }
-    tailcall_ctx_set_vrf(vrf_id);
-
-    // Service-proxy return path (untagged circuit). Same ordering
-    // rationale as the VLAN branch above.
-    int svc_action = try_service_return(ctx, ctx->ingress_ifindex, 0,
-                                        14, eth_proto);
-    if (svc_action >= 0)
-        return svc_action;
-
-    __u32 irb_vrf_id = 0;
-    int l2_action = try_l2_headend(ctx, ctx->ingress_ifindex, 0, pkt_len, &irb_vrf_id);
-    if (l2_action >= 0)
-        return l2_action;
-
-    if (l2_action == L2_RESULT_IRB_ROUTE) {
-        vrf_id = irb_vrf_id;
-        tailcall_ctx_set_irb_vrf(vrf_id);
-    }
-
-    return process_l3(ctx, 14, eth_proto, vrf_id);
 }
 
 // ========== Main XDP Entry Point ==========
@@ -168,18 +143,11 @@ int vinbero_main(struct xdp_md *ctx)
     if ((void *)(eth + 1) > data_end)
         goto out;
 
-    __u16 eth_proto = eth->h_proto;
-    if (eth_proto == bpf_htons(ETH_P_8021Q) ||
-        eth_proto == bpf_htons(ETH_P_8021AD)) {
-        action = process_vlan_packet(ctx, eth, data_end, pkt_len);
-    } else {
-        action = process_untagged_packet(ctx, eth_proto, pkt_len);
-    }
+    action = process_packet(ctx, eth, data_end, pkt_len);
 
 out:
-    // Note: When tail call succeeds, this epilogue is NOT reached.
-    // Each tail call target runs tailcall_epilogue() instead.
-    // This path handles: L2 headend, tail call fallback (empty slot), XDP_PASS.
+    // Only paths without a successful tail call reach here, including
+    // circuit decisions made locally and the fallback for an empty slot.
     stats_action_inc(action, pkt_len);
 
     return xdp_final_action(action);
