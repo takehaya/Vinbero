@@ -760,12 +760,14 @@ func TestCallBudgetStopsConstantLengthFills(t *testing.T) {
 		Name:   "constant-fills",
 		Module: plugin(pages, 1, work, []byte{0, opEnd}),
 		Ops:    &recordingOps{},
-		Limits: Limits{CallTimeout: 50 * time.Millisecond},
 	})
 	if err != nil {
 		t.Fatalf("instantiate: %v", err)
 	}
 	defer func() { _ = inst.Close(context.Background()) }()
+	// Only the call below is bounded this tightly: a loaded machine needs
+	// longer than this to set up 64 MiB of memory.
+	inst.limits.CallTimeout = 50 * time.Millisecond
 	start := time.Now()
 	_, err = inst.HandleEvents(context.Background(), nil)
 	if err == nil {
