@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -477,5 +478,77 @@ func TestReplaceServiceOrdinaryRestartRecreatedBridge(t *testing.T) {
 	}
 	if got := e.SIDsForBD(100); !slices.Equal(got, want) {
 		t.Fatalf("recreated bridge got %v, want %v", got, want)
+	}
+}
+
+func TestReplaceServiceIndexWarning(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	ops := holdOpsWithLogger(t, zap.New(core))
+	locs := replaceCSIDLocatorManager(t, "LOC1")
+	e := newHoldExporter(ops, locs)
+	sid, err := e.installEndpointSID(refA, "LOC1", 10, endpointActionDT4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	create := func(suffix string) {
+		t.Helper()
+		if err := ops.CreateSidFunctionAs(sid.String()+suffix, &bpf.SidFunctionEntry{Action: endpointActionDT6}, bpf.NewSidAuxL3Vrf(30), bpf.OwnerRPC, sidhold.Operator("op")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create("4/128") // outside the four indices of a 32-bit CSID
+	create("2/127") // shadows two indices, one warning
+	create("2/127") // upsert
+	got := logs.TakeAll()
+	if len(got) != 1 || got[0].ContextMap()["service_sid"] != sid.String() || got[0].ContextMap()["vrf"] != refA.Name || got[0].ContextMap()["index"] != uint8(2) {
+		t.Fatalf("operator warnings: %+v", got)
+	}
+	if hit, err := ops.GetSidFunction(sid.String() + "3"); err != nil || hit.Action != endpointActionDT6 {
+		t.Fatalf("operator entry did not win: %v %v", hit, err)
+	}
+	if err := ops.ForceDeleteSidFunction(sid.String() + "/80"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.ReleaseSidHold(sid.String() + "/80"); err != nil {
+		t.Fatal(err)
+	}
+	create("1/128")
+	if logs.Len() != 0 {
+		t.Fatalf("warnings after removal: %+v", logs.All())
+	}
+}
+
+func TestReplaceServiceIndexWarningAfterBridgeRestart(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	ops := holdOpsWithLogger(t, zap.New(core))
+	locs := locator.NewManager()
+	loc := locator.Locator{Name: "LOC1", Prefix: netip.MustParsePrefix("fd00:1234:5600::/40"), BlockLen: 32, NodeLen: 8, FunctionLen: 8, Behavior: locator.BehaviorReplaceCSID, FunctionAutoStart: 0x10, FunctionAutoEnd: 0x20}
+	if err := locs.Add(&loc); err != nil {
+		t.Fatal(err)
+	}
+	sid, err := loc.BuildSID(0x12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := bindingVRF(evpnTestBinding())
+	id := sidhold.EVPN(ref, 100, endpointActionDT2U)
+	if err := ops.CreateSidFunctionAs(sid.String()+"/48", &bpf.SidFunctionEntry{Action: endpointActionDT2U}, bpf.NewSidAuxL2(100, 50), bpf.OwnerBuiltin, id); err != nil {
+		t.Fatal(err)
+	}
+	recs := NewServiceSIDRecords(&memSIDStore{}, zap.NewNop())
+	recs.putBD(sid, ref.Name, 100, endpointActionDT2U)
+	r := RetainSIDsWithBridges(ops, locs, recs, nil, mapBridgeResolver{100: 50}, zap.NewNop())
+	e := NewEVPNExporter(&fakeEVPNAdv{}, ops, locs, "2001:db8::1", zap.NewNop())
+	e.SetRetainedSIDs(r)
+	if err := e.EnableBD(evpnTestBinding(), 100, 50); err != nil {
+		t.Fatal(err)
+	}
+	owner := bpf.OwnerPluginBundle("test")
+	if err := ops.CreateSidFunctionAs(sid.String()+"7/128", &bpf.SidFunctionEntry{Action: 32}, nil, owner, sidhold.Plugin(string(owner), "other", sidhold.VRFRef{}, 0)); err != nil {
+		t.Fatal(err)
+	}
+	got := logs.All()
+	if len(got) != 1 || got[0].ContextMap()["service_sid"] != sid.String() || got[0].ContextMap()["bd_id"] != uint16(100) || got[0].ContextMap()["index"] != uint8(7) {
+		t.Fatalf("plugin warnings: %+v", got)
 	}
 }

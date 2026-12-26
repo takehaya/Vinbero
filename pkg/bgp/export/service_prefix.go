@@ -62,6 +62,16 @@ type serviceInstall struct {
 	keys     serviceInstalls
 }
 
+func (s serviceInstall) create(p netip.Prefix, width uint8, key serviceSIDKey, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, id sidhold.Identity) error {
+	if ops, ok := s.ops.(interface {
+		CreateReplaceServiceSID(bpf.ReplaceServiceSID, *bpf.SidFunctionEntry, *bpf.SidAuxEntry, sidhold.Identity) error
+	}); ok && p.Bits() < 128 {
+		service := bpf.ReplaceServiceSID{Prefix: p, Width: width, VRF: key.vrf, BdID: key.bdID}
+		return ops.CreateReplaceServiceSID(service, entry, aux, id)
+	}
+	return s.ops.CreateSidFunctionAs(p.String(), entry, aux, bpf.OwnerBuiltin, id)
+}
+
 func (s serviceInstall) install(key serviceSIDKey, name string, id sidhold.Identity, aux *bpf.SidAuxEntry, prior *bdState) (netip.Addr, error) {
 	loc, ok := s.locators.Get(name)
 	if !ok {
@@ -96,7 +106,7 @@ func (s serviceInstall) install(key serviceSIDKey, name string, id sidhold.Ident
 		p = loc.FunctionRange(sid)
 	}
 	entry := &bpf.SidFunctionEntry{Action: key.action}
-	err = s.ops.CreateSidFunctionAs(p.String(), entry, aux, bpf.OwnerBuiltin, id)
+	err = s.create(p, loc.NodeLen+loc.FunctionLen, key, entry, aux, id)
 	if err != nil && p.Bits() < 128 && sid == saved {
 		s.warn(sid, err)
 		p = hostKey(sid)
@@ -146,7 +156,8 @@ func (s serviceInstall) migrate(sid netip.Addr, k *retainedSID, id sidhold.Ident
 		aux, err := s.ops.(sidInventory).GetSidAux(uint32(k.auxIndex))
 		entry := &bpf.SidFunctionEntry{Action: k.action}
 		if err == nil {
-			err = s.ops.CreateSidFunctionAs(p.String(), entry, aux, bpf.OwnerBuiltin, id)
+			key := serviceSIDKey{vrf: k.vrf, bdID: k.bdID, action: k.action}
+			err = s.create(p, loc.NodeLen+loc.FunctionLen, key, entry, aux, id)
 		}
 		if err != nil {
 			s.warn(sid, err)

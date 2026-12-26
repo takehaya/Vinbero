@@ -77,6 +77,7 @@ func (m *MapOperations) sidKeyPut(key *LpmKeyV6) {
 // sid_function_map, or found absent there, and counts the write
 // (sidWrites). The caller holds sidLifecycle.
 func (m *MapOperations) sidKeyDeleted(key *LpmKeyV6) {
+	m.forgetReplaceServiceLocked(key)
 	m.sidWrites++
 	if m.sidKeys != nil {
 		m.sidKeys.Delete(sidKeyPrefix(key))

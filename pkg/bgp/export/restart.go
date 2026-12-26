@@ -205,6 +205,12 @@ func (r *RetainedSIDs) retain(inv sidInventory, key serviceKey, entry *bpf.SidFu
 			r.kept[sid] = rs
 			return
 		}
+		if ops, ok := r.sidOps.(interface{ TrackRetainedServiceSID(bpf.ReplaceServiceSID) }); ok {
+			rec, _ := r.records.lookup(sid)
+			ops.TrackRetainedServiceSID(bpf.ReplaceServiceSID{
+				Prefix: key.prefix, Width: loc.NodeLen + loc.FunctionLen, VRF: rec.VRF, BdID: rs.bdID,
+			})
+		}
 	}
 	if isL2ServiceAction(rs.action) {
 		r.retainL2(sid, rs, dropped, shared)
