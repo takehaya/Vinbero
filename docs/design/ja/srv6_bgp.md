@@ -238,14 +238,16 @@ binding の `endpoint_behavior` は、auto-advertise が経路に付ける servi
 
 ### auto-advertise が kernel の table に追従するしくみ
 
-auto-advertise は、binding の kernel の table にある経路のうち、上の条件で除かないものと、広報している経路を一致させます。変化は kernel の event で知り、table を読み直して自分の見落としを正します。経路の追加はすぐに広報します。取り消しは、table を読んで、その prefix に広報する経路が 1 本も残っていないと確かめてから行います。
+auto-advertise は、binding の kernel の table にある経路のうち、上の条件で除かないものと、広報している経路を一致させます。変化は kernel の event で知り、table を読み直して自分の見落としを正します。経路の追加は、`max_prefixes` と下の carrier の条件が許す限りすぐに広報します。取り消しは、table を読んで、その prefix に広報する経路が 1 本も残っていないと確かめてから行います。
 
 | kernel の table の変化 | 広報が追従する時期 |
 |---|---|
-| 経路が足される | すぐ |
+| 経路が足される | すぐ。ただし `max_prefixes` で控えられた prefix と、port に carrier が無い経路は除きます (後述) |
 | 経路が消える (RTM_DELROUTE)、または広報しない経路に置き換わる (NLM_F_REPLACE) | table を読んだ後。prefix に広報する経路が残っていないときだけ取り消します。同じ prefix のほかの経路 (metric の大きい経路や、IPv6 multipath の残りの next hop) があれば広報を続けます。kernel は IPv4 の RTM_DELROUTE を経路を外す前に送ることがあるので、残した prefix は 1 秒から 2 秒後にもう一度読みます |
-| kernel が event なしに経路を消す: 削除された device や down にした device の経路、最後の IPv4 address を失った device を通る経路、削除された nexthop object や carrier を失った device の nexthop object を使う経路、kernel の version によっては削除された address を preferred source にしていた経路 | link、address、nexthop の event の後。その link を通る prefix を広報している table (address と nexthop の event では、広報している prefix のあるすべての table) をすぐに読み、1 秒から 2 秒後にもう一度読みます。この読み直しは取り消しだけで、残っている経路は広報し直しません (port の carrier が無い間に控えた経路の prefix は除きます) |
+| kernel が event なしに経路を消す: 削除された device や down にした device の経路、最後の IPv4 address を失った device を通る経路、削除された nexthop object や carrier を失った device の nexthop object を使う経路、kernel の version によっては削除された address を preferred source にしていた経路 | link の event の後と、IPv4 address か nexthop object が削除されたとき。その link を通る prefix を広報している table (address と nexthop の event では、広報している prefix のあるすべての table) をすぐに読み、1 秒から 2 秒後にもう一度読みます。これらの購読を始め直すたびにも、すべての table を読みます。この読み直しは取り消しだけで、残っている経路は広報し直しません (port の carrier が無い間に控えた経路の prefix は除きます) |
 | event が間に合わなかった変化 | 1 分以内。すべての table を 1 分ごとに読み直します。この読み直しは、table にあるのに広報していない prefix の広報もやり直します |
+
+経路が残った prefix は広報にあるものとして、取り消し済みの prefix は消えたものとして広報に渡し直すので、ほかの kernel の経路の event と同じように見直されます (plugin に SID をもう一度問い合わせます)。
 
 static の経路は、device を up に戻しても戻りません。これは kernel の動作で、広報もそれに従います。
 
@@ -253,11 +255,11 @@ static の経路は、device を up に戻しても戻りません。これは k
 
 - 広報済みの prefix が見つからない読み込みは、もう一度読みます。2 回とも見つからないときだけ取り消します。読んでいる間に変わった table の dump は、経路を読み飛ばすことがあるためです。
 - 失敗した読み込みでは何も取り消しません。購読し直しと同じ待ち方で読み直し、warning (`netlink listing incomplete; retrying`) は error が変わったときだけ出します。
-- event の購読が終わったとき (受信 buffer の溢れなど) は、encap の next hop の keeper と同じ待ち方と log で購読し直し ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))、すべての table を読みます。消えた prefix を先に取り消してから増えた経路を広報し、`max_prefixes` の枠を先に空けます。
+- event の購読が終わったとき (受信 buffer の溢れなど) は、encap の next hop の keeper と同じ待ち方と log で購読し直し ([vrf.md](vrf.md#encap-の-next-hop-の-neighbour))、すべての table を読みます。消えた prefix を先に取り消してから増えた経路を広報し、`max_prefixes` の枠を先に空けます。netlink のライブラリが decode できない event は購読を終わらせず、error として報告されるので、そのときも同じようにすべての table を読みます。
 
-これらの読み込みは table 全体を読むので、かかる時間は table の大きさとともに増えます。1 回読んだら、かかった時間の 4 倍 (最大 10 秒) が経つまで次の読み込みを待ち、その間に求められた取り消しは次の読み込みでまとめて扱います。経路の追加は待ちません。待ち時間は直前の読み込みに従い、どの table を読んだかは問わないので、大きい table が 1 つあると、小さい table の取り消しも最大 10 秒待つことがあります。
+これらの読み込みは table 全体を読むので、かかる時間は table の大きさとともに増えます。1 回読んだら、かかった時間の 4 倍 (最大 10 秒) が経つまで次の読み込みを待ち、その間に求められた取り消しは次の読み込みでまとめて扱います。経路の追加はこの待ちに邪魔されません。読み込みの間に届いた経路の event は、その読み込みが終わってから扱います。待ち時間は直前の読み込みに従い、どの table を読んだかは問わないので、大きい table が 1 つあると、小さい table の取り消しも最大 10 秒待つことがあります。
 
-実行中に bind した VRF の table も同じように読みます。netlink のライブラリが全体を decode できない経路 (HMAC TLV を持つ SRv6 encapsulation の経路など) があっても、その table の読み込みは失敗しません。
+実行中に bind した VRF の table も同じように読みます。読み込みが終わる前にその VRF を bind し直すと、前の読み込みの結果は捨て、新しい `redistribute` で読み直します。netlink のライブラリが全体を decode できない経路 (HMAC TLV を持つ SRv6 encapsulation の経路など) があっても、その table の読み込みは失敗しません。
 
 port の carrier が落ちても、kernel はその port を通る経路を table に残し、経路の event を送りません。carrier が戻ったときも送りません。このため auto-advertise は、link の通知と、vinberod の起動時と link の購読を始めるたびに行うすべての link の読み出しから、port ごとの状態を追います。port は up で carrier がある (`IFF_RUNNING` か `IFF_LOWER_UP`) 間は IPv4 を、up で running (`IFF_RUNNING`) の間は IPv6 を転送します。dormant の port が転送するのは IPv4 だけです。next hop がすべて、その family を転送しない port を通る unicast の経路は、それらの port がどれもその状態になって 1 秒 (2 回目の読み直しまでの待ち) が経つと、table に無い経路として扱います。その 1 秒の間は、広報している prefix を残し、広報していない prefix は広報しません。carrier の喪失の通知を受けると、table をすぐと 1 秒から 2 秒後に読み直し、2 回目の読み直しで、そうした経路しか残っていない prefix を取り消します。このため、1 秒以内に carrier が戻れば BGP の update は出ません。2 回目の読み直しより長く carrier が落ちると、その port だけを通る prefix ごとに取り消しが 1 回出て、carrier が戻ったときに広報が 1 回出ます。通知かすべての link の読み出しで port が転送に戻ったか無くなったことがわかると、そうした経路のあった table を読み直して prefix を広報し直します。その間に足された経路も広報します。vinberod の起動前から carrier の無い port を通る経路は広報しません。multipath の経路は、転送する port を通る next hop が 1 つでもあれば prefix を残します。同じ prefix にほかの port を通る経路があるときも残します。local の経路、scope が host の経路、next hop の device を持たない経路 (blackhole の経路など)、bridge を通る経路は、carrier によらず広報します。bridge は、どの port も転送していない間は carrier がありませんが、それを通る IRB は bridge domain のリモートの host に届くためです。main table の IPv6 prefix を出す underlay の広報と、plugin の SID で出す VRF の広報も同じです。
 
