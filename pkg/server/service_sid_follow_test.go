@@ -3,7 +3,10 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math/rand"
 	"net/netip"
+	"reflect"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -164,4 +167,56 @@ func TestServiceSIDRouteIndexFollowsSavedChanges(t *testing.T) {
 		t.Fatalf("withdrawal: %v %v", resp, err)
 	}
 	check("")
+}
+
+func TestServiceSIDRouteIndexAgainstLiveRecords(t *testing.T) {
+	ctx := context.Background()
+	store := &toggledBgpRouteStore{}
+	start := func() *BgpRouteServer {
+		s := NewBgpRouteServer(&fakeAdvertiser{}, nil, nil, nil, nil, nil)
+		s.SetStore(store)
+		return s
+	}
+	s := start()
+	rng := rand.New(rand.NewSource(983))
+	for step := range 300 {
+		prefix := fmt.Sprintf("10.1.%d.0/24", rng.Intn(12))
+		store.fail = false
+		switch rng.Intn(6) {
+		case 0:
+			saved := s.persist.snapshot()
+			s = start()
+			if err := s.Restore(ctx, saved); err != nil {
+				t.Fatalf("step %d restore: %v", step, err)
+			}
+		case 1, 2:
+			_, err := s.BgpWithdraw(ctx, connect.NewRequest(&v1.BgpWithdrawRequest{Keys: []*v1.BgpRouteKey{{
+				Family: "vpnv4", Prefix: prefix, Rd: "65000:200",
+			}}}))
+			if err != nil {
+				t.Fatalf("step %d withdraw: %v", step, err)
+			}
+		default:
+			store.fail = rng.Intn(4) == 0
+			sid := fmt.Sprintf("fd00:%x::", rng.Intn(4)+1)
+			resp, err := s.BgpAdvertiseVpn(ctx, connect.NewRequest(&v1.BgpAdvertiseVpnRequest{Routes: []*v1.BgpVpnRoute{{
+				Family: "vpnv4", Prefix: prefix, Rd: "65000:200", Srv6Sid: sid, NextHop: "2001:db8::1",
+			}}}))
+			if err != nil || (len(resp.Msg.Errors) > 0) != store.fail {
+				t.Fatalf("step %d advertise: %v %v", step, resp, err)
+			}
+		}
+		want := make(map[netip.Addr]map[any]struct{})
+		for key, route := range s.persist.vpn {
+			addr := netip.MustParseAddr(route.SRv6SID)
+			if want[addr] == nil {
+				want[addr] = make(map[any]struct{})
+			}
+			want[addr][key] = struct{}{}
+		}
+		got := s.persist.byService
+		if len(got) != len(want) || len(want) > 0 && !reflect.DeepEqual(got, want) {
+			t.Fatalf("step %d: index %v, live records %v", step, got, want)
+		}
+	}
 }
