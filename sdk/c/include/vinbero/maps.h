@@ -11,8 +11,11 @@
  * sr_policy_map / stats_map) as read-only; writing corrupts the data plane
  * or stats observed by user space. scratch_map is per-CPU and safe for
  * transient buffering. sr_policy_map and headend_l2_ext_map do not carry
- * BPF_F_RDONLY_PROG: no vinbero program writes either, so only the
- * load-time validator refuses a plugin store into them, and it cannot
+ * BPF_F_RDONLY_PROG: no BPF program writes either, so the kernel does not
+ * stop a plugin store into them. The load-time validator refuses one into
+ * sr_policy_map whatever ro_enforce says, and into headend_l2_ext_map
+ * under plugin validate and ro_enforce=enforce; a warn server logs a store
+ * into headend_l2_ext_map and loads the plugin. The validator cannot
  * follow every pointer (plugin-sdk.md, "known gap"). Earlier vinbero
  * versions gave a plugin an empty sr_policy_map of its own; a plugin that
  * wrote into that copy is now refused at registration.
