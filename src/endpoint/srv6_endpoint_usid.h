@@ -363,7 +363,7 @@ static __always_inline int process_end_un_core(
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))
             return USID_RET_USD_NOSRH;
-        return XDP_PASS;
+        return endpoint_nosrh_not_decapsulated(ctx, inner_proto, l3_offset);
     }
 
     void *srh_ptr = (void *)(ip6h + 1);
@@ -428,7 +428,7 @@ static __always_inline int process_end_ua_core(
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))
             return USID_RET_USD_NOSRH;
-        return XDP_PASS;
+        return endpoint_nosrh_not_decapsulated(ctx, inner_proto, l3_offset);
     }
 
     void *srh_ptr = (void *)(ip6h + 1);

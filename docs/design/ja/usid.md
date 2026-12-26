@@ -118,7 +118,7 @@ container に自ノードの uSID が連続して並ぶことがあります。�
 
 - 同じ entry に再ヒットした場合は loop 内で続けて shift します。上限は 5 回で、F3216 の container が最大 6 uSID を持つことから導かれます (F4816 は 4 回、F3232 は 2 回)
 - 別の local entry にヒットした場合は、その entry の action と aux で tailcall context を書き直し、対応する slot へ tail call します。別の uN でも、terminal behavior でも同じ扱いです。slot が空か context の書き込みに失敗した場合は fail-closed で drop します
-- ただし SRH の無いパケットには例外があります。ヒットした entry が uN / uA / uT / REPLACE-C-SID のいずれでもなく、inner protocol が IPIP / IPv6 / Ethernet のいずれでもない場合は tail call せず kernel に渡します。これは no-SRH dispatcher と同じ条件です。tail call した先の組み込みの slot も、SRH の無いパケットの upper-layer ヘッダを SRH として読みません。End、End.AN、End.T は USD flavor で inner が IPIP / IPv6 なら decap し、それ以外は kernel に渡します。ほかの組み込みの slot は SRH の有無で処理を分けるか、IPv6 の Next Header が type 4 の Routing header (SRH) でなければ drop します。plugin の slot にも SRH の無いパケットが届くので、plugin が dispatch type (`DISPATCH_NOSRH`) で見分けるか、Next Header と Routing Type の両方を調べる必要があります。SDK の `TAILCALL_PARSE_SRH` は SRH でなければ drop します
+- ただし SRH の無いパケットには例外があります。ヒットした entry が uN / uA / uT / REPLACE-C-SID のいずれでもなく、inner protocol が IPIP / IPv6 / Ethernet のいずれでもない場合は tail call せず kernel に渡します。これは no-SRH dispatcher と同じ条件です。tail call した先の組み込みの slot も、SRH の無いパケットの upper-layer ヘッダを SRH として読みません。End、End.AN、End.T は USD flavor で inner が IPIP / IPv6 なら decap し、それ以外は kernel に渡します。ただし tunnel の payload は、kernel が転送するなら `DECAP_PROTO_DROP` として drop します。ほかの組み込みの slot は SRH の有無で処理を分けるか、IPv6 の Next Header が type 4 の Routing header (SRH) でなければ drop します。plugin の slot にも SRH の無いパケットが届くので、plugin が dispatch type (`DISPATCH_NOSRH`) で見分けるか、Next Header と Routing Type の両方を調べる必要があります。SDK の `TAILCALL_PARSE_SRH` は SRH でなければ drop します
 - 自ノードのどの SID でもない場合は転送します
 
 uA はこの loop を持ちません。uA は adjacency へ転送する behavior なので、RFC 9800 Sec.4.1.2 のとおり、同じ uA が container に 2 回現れるなら adjacency も 2 回通るのが正しい挙動です。
@@ -135,7 +135,7 @@ neighbour 未解決を表す `BPF_FIB_LKUP_RET_NO_NEIGH` だけは扱いが分�
 
 ### container がこのノードで終わる場合
 
-Argument がゼロになったら classic behavior へ fall through します。SRH があれば `process_end` または `process_end_x` を呼びます。SRH がなければ segment list のない classic End なので、RFC 8986 Sec.4.1 に従って upper layer、つまり kernel に渡します。
+Argument がゼロになったら classic behavior へ fall through します。SRH があれば `process_end` または `process_end_x` を呼びます。SRH がなければ segment list のない classic End なので、RFC 8986 Sec.4.1 に従って upper layer、つまり kernel に渡します。ただし、SID が decapsulate しない tunnel の payload (IPIP、IPv6、Ethernet) は、kernel が転送しないとき (この node のアドレスあてなど) だけ kernel に渡します。USD flavor が無いときと、payload が Ethernet フレームのときがこれにあたります。kernel はそのパケットを変えずに SID を覆う経路へ送るので、転送するときは `DECAP_PROTO_DROP` として drop します。classic の End、End.T、End.X と REPLACE-C-SID の SID も、SRH が無ければ同じように扱います。
 
 この経路には 2 つの形があります。1 つは shift を 1 回も行わなかった場合で、DA は uN SID そのものです。もう 1 つは container が自ノードの uSID だけで構成されていた場合で、DA は shift されて uN SID まで縮んでいます。どちらも kernel が見る DA は自ノードの SID なので、書き換え済みのパケットを渡してよいのはここだけです。ただしこれは uN SID がノードのローカルアドレスとして設定されていることを前提にします。設定がないと kernel は locator prefix の経路でルーティングを試みます。
 

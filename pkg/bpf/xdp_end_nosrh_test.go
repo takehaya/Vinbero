@@ -280,3 +280,80 @@ func TestXDPProgPluginEndTNoSRHUSD(t *testing.T) {
 		}
 	})
 }
+
+// A tunnel payload without an SRH that an End, End.X or End.T family SID
+// does not decapsulate (no USD, or an Ethernet frame) goes to the kernel
+// only when the kernel would not forward it: as it arrived, it would go
+// back towards the route covering the SID. Any other upper-layer header
+// still goes to the kernel.
+func TestXDPProgEndNoSRHTunnelNotDecapsulated(t *testing.T) {
+	port := slotEmptyEnv(t) // routes fd00:5e:5e::/48, owns fd00:5e::1
+	h := newXDPTestHelperWithStats(t)
+	tunnel := func(dst string, nh byte) []byte {
+		pkt, err := buildEncapsulatedPacketNoSRH(net.ParseIP("2001:db8:1::1"), net.ParseIP(dst),
+			net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"), innerTypeIPv4)
+		must(t, "build "+dst, err)
+		pkt[ethHeaderLen+6] = nh
+		return pkt
+	}
+	icmp := func(dst string) []byte {
+		pkt, err := buildUsidIPv6Packet(net.ParseIP("2001:db8:1::1"), net.ParseIP(dst), 64)
+		must(t, "build "+dst, err)
+		return pkt
+	}
+	var adj [16]byte
+	copy(adj[:], net.ParseIP("fd00:5e::2").To16())
+	const ipip, ethernet = 4, 143
+	for _, c := range []struct {
+		name   string
+		sid    string
+		create func(sid string)
+		pkt    []byte
+		want   uint32
+	}{
+		{"End, routed", "fd00:5e:5e::7/128",
+			func(s string) { h.createSidFunction(s, actionEnd) }, tunnel("fd00:5e:5e::7", ipip), XDP_DROP},
+		{"End, the kernel's own address", "fd00:5e::1/128",
+			func(s string) { h.createSidFunction(s, actionEnd) }, tunnel("fd00:5e::1", ipip), XDP_PASS},
+		{"End, no route", "fd00:7f::7/128",
+			func(s string) { h.createSidFunction(s, actionEnd) }, tunnel("fd00:7f::7", ipip), XDP_PASS},
+		{"End USD, Ethernet", "fd00:5e:5e::7/128",
+			func(s string) { h.createSidFunctionWithFlavor(s, actionEnd, flavorUSD) }, tunnel("fd00:5e:5e::7", ethernet), XDP_DROP},
+		{"End.T", "fd00:5e:5e::7/128",
+			func(s string) { h.createSidFunctionWithVRF(s, actionEndT, 0) }, tunnel("fd00:5e:5e::7", ipip), XDP_DROP},
+		{"End.X", "fd00:5e:5e::7/128",
+			func(s string) { h.createSidFunctionWithNexthop(s, actionEndX, adj) }, tunnel("fd00:5e:5e::7", ipip), XDP_DROP},
+		{"uN", "fd00:5e:5e::/48",
+			func(s string) { h.createSidFunctionUsid(s, actionEndUn, 0, [16]byte{}, usidBlockLenBytes) }, tunnel("fd00:5e:5e::", ipip), XDP_DROP},
+		{"uN, ICMPv6", "fd00:5e:5e::/48",
+			func(s string) { h.createSidFunctionUsid(s, actionEndUn, 0, [16]byte{}, usidBlockLenBytes) }, icmp("fd00:5e:5e::"), XDP_PASS},
+		{"uT", "fd00:5e:5e::/48",
+			func(s string) { h.createSidFunctionUsidVrf(s, 0, 0, usidBlockLenBytes) }, tunnel("fd00:5e:5e::", ipip), XDP_DROP},
+		{"uA", "fd00:5e:5e::/48",
+			func(s string) { h.createSidFunctionUsid(s, actionEndUa, 0, adj, usidBlockLenBytes) }, tunnel("fd00:5e:5e::", ipip), XDP_DROP},
+		{"End(REPLACE)", "fd00:5e:5e:1:2::/80",
+			func(s string) { h.createSidFunctionReplace(s, actionEndReplace, 0, [16]byte{}, 4) }, tunnel("fd00:5e:5e:1:2::", ipip), XDP_DROP},
+		{"End.X(REPLACE)", "fd00:5e:5e:1:2::/80",
+			func(s string) { h.createSidFunctionReplace(s, actionEndXReplace, 0, adj, 4) }, tunnel("fd00:5e:5e:1:2::", ipip), XDP_DROP},
+	} {
+		// Not a subtest: the namespace belongs to this goroutine's thread.
+		c.create(c.sid)
+		before := readStatPackets(t, h)["DECAP_PROTO_DROP"]
+		ret, out := h.runOnIfindex(c.pkt, port)
+		must(t, "delete "+c.sid, h.mapOps.DeleteSidFunction(c.sid, OwnerRPC))
+		if ret != c.want {
+			t.Errorf("%s: action = %d, want %d", c.name, ret, c.want)
+			continue
+		}
+		if c.want == XDP_PASS && !bytes.Equal(out[:len(c.pkt)], c.pkt) {
+			t.Errorf("%s: the packet was modified", c.name)
+		}
+		want := before
+		if c.want == XDP_DROP {
+			want++
+		}
+		if got := readStatPackets(t, h)["DECAP_PROTO_DROP"]; got != want {
+			t.Errorf("%s: DECAP_PROTO_DROP = %d, want %d", c.name, got, want)
+		}
+	}
+}
