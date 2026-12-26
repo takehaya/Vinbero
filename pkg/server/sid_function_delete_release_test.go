@@ -27,7 +27,6 @@ func sidRuleMapOps(t *testing.T) *bpf.MapOperations {
 	return ops
 }
 
-
 // A delete that removed nothing must not release the function of an
 // allocation whose SID entry is not written yet: the exporter allocates an
 // address before it installs it, and a repeated delete of an old prefix at

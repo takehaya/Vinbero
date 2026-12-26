@@ -354,6 +354,27 @@ func (m *MapOperations) coveringHold(key *LpmKeyV6, p *sidInstall) error {
 	return nil
 }
 
+// SidFunctionIdentity returns the owner and identity recorded for the SID
+// function entry installed exactly at prefix, and whether such an entry
+// with an identity row is there. A covering entry of a shorter prefix is
+// not it, and neither is an entry whose row is missing.
+func (m *MapOperations) SidFunctionIdentity(prefix string) (OwnerTag, sidhold.Identity, bool, error) {
+	key, err := buildLpmKeyV6(prefix)
+	if err != nil {
+		return "", "", false, fmt.Errorf("failed to build LPM key: %w", err)
+	}
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	if _, exists, err := m.exactSidFunctionEntry(key); err != nil || !exists {
+		return "", "", false, err
+	}
+	row, hasRow, err := m.sidIdentRow(key)
+	if err != nil || !hasRow {
+		return "", "", false, err
+	}
+	return row.owner(), row.identity(), true, nil
+}
+
 // SidAddressUsable reports whether an allocator may hand out the SIDs of
 // the function range fn to an install of id by owner (R16). It refuses when a
 // held key of another identity covers fn or lies in it, or when a live entry

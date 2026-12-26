@@ -330,7 +330,7 @@ func (s *SidFunctionServer) createOneSidFunction(sidFunc *v1.SidFunction) error 
 	// Output only: the response echoes the request, whose index (a Get result
 	// created again) is not the one this create allocates.
 	sidFunc.AuxIndex = 0
-	releaseLocatorSID, err := s.resolveLocatorRefFor(sidFunc, s.usableFor(id))
+	releaseLocatorSID, err := s.resolveLocatorRefFor(sidFunc, id, s.usableFor(id))
 	if err != nil {
 		return err
 	}
@@ -657,8 +657,38 @@ func (s *SidFunctionServer) pinnedFunctionIsOurs(loc locator.Locator, prefixBits
 	return prefix, ours, nil
 }
 
+// pinnedAddressIsOurs reports the /128 prefix a pinned classic locator_ref
+// address materializes to when id's own installed entry holds that address:
+// the repeat of a request that was installed already. An unpinned request,
+// any other allocation failure, and an address the locator cannot build are
+// not ours.
+func (s *SidFunctionServer) pinnedAddressIsOurs(name string, requested *uint32, allocErr error, id sidhold.Identity) (string, error) {
+	if requested == nil || s.mapOps == nil || id == sidhold.Anonymous ||
+		!errors.Is(allocErr, locator.ErrFunctionInUse) {
+		return "", nil
+	}
+	loc, ok := s.locatorMgr.Get(name)
+	if !ok {
+		return "", nil
+	}
+	sid, err := loc.BuildSID(*requested)
+	if err != nil {
+		return "", nil
+	}
+	prefix := sid.String() + "/128"
+	owner, identity, installed, err := s.mapOps.SidFunctionIdentity(prefix)
+	if err != nil {
+		return "", fmt.Errorf("read the SID at %s: %w", prefix, err)
+	}
+	if !installed || owner != bpf.OwnerRPC || identity != id {
+		return "", nil
+	}
+	return prefix, nil
+}
+
 // resolveLocatorRef materializes a SID prefix from sidFunc.LocatorRef and
-// returns the rollback that undoes whatever it allocated. The shape is
+// returns the rollback that undoes whatever it allocated. It is
+// resolveLocatorRefFor without an identity or a usable check. The shape is
 // action-dependent:
 //
 //   - classic actions: mint a full 128-bit service SID, materialized as a
@@ -671,7 +701,7 @@ func (s *SidFunctionServer) pinnedFunctionIsOurs(loc locator.Locator, prefixBits
 //     The allocation doubles as the uSID claim, so claimUsidFunction is
 //     skipped for locator_ref entries.
 func (s *SidFunctionServer) resolveLocatorRef(sidFunc *v1.SidFunction) (func(), error) {
-	return s.resolveLocatorRefFor(sidFunc, nil)
+	return s.resolveLocatorRefFor(sidFunc, sidhold.Anonymous, nil)
 }
 
 // usableFor returns the check an allocation for the request identity id
@@ -684,8 +714,11 @@ func (s *SidFunctionServer) usableFor(id sidhold.Identity) func(netip.Prefix) er
 }
 
 // resolveLocatorRefFor is resolveLocatorRef with usable asked about every
-// address it allocates (AllocateUsableSID).
-func (s *SidFunctionServer) resolveLocatorRefFor(sidFunc *v1.SidFunction, usable func(netip.Prefix) error) (func(), error) {
+// address it allocates (AllocateUsableSID), and with a pinned address that
+// allocation refuses accepted when id's own entry is installed there: a
+// client that lost the response repeats the same request, and the repeat is
+// an upsert of the address the pinned function names.
+func (s *SidFunctionServer) resolveLocatorRefFor(sidFunc *v1.SidFunction, id sidhold.Identity, usable func(netip.Prefix) error) (func(), error) {
 	noop := func() {}
 	ref := sidFunc.GetLocatorRef()
 	if ref == nil {
@@ -741,6 +774,16 @@ func (s *SidFunctionServer) resolveLocatorRefFor(sidFunc *v1.SidFunction, usable
 
 	sid, _, err := s.locatorMgr.AllocateUsableSID(ref.GetName(), requested, usable)
 	if err != nil {
+		// The repeat of a request that pinned this function finds its own
+		// entry at the address and is an upsert of it, not a collision.
+		ours, oerr := s.pinnedAddressIsOurs(ref.GetName(), requested, err, id)
+		if oerr != nil {
+			return noop, oerr
+		}
+		if ours != "" {
+			sidFunc.TriggerPrefix = ours
+			return noop, nil
+		}
 		return noop, fmt.Errorf("locator %q: %w", ref.GetName(), err)
 	}
 	// 128-bit SID materializes as a /128 trigger_prefix so the rest of
