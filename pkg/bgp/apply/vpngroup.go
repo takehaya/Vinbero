@@ -230,8 +230,9 @@ type vpnGroupTable struct {
 	retainedIDs []uint32
 	// staleIDs are the earlier run's groups a start without graceful
 	// restart could not delete (reset); the tracked pass deletes them
-	// again (retryStaleGroupsLocked).
-	staleIDs []uint32
+	// again (retryStaleGroupsLocked). The value is true if allocID
+	// skipped the id and needs it back on freeIDs once deletion succeeds.
+	staleIDs map[uint32]bool
 	// freed records that a group or trigger was removed since the holder of
 	// vpnMu last looked (Applier.flushVPNFreedLocked): a destination whose
 	// write failed for want of room may now be written.
@@ -434,21 +435,20 @@ func (t *vpnGroupTable) reset() bool {
 		}
 		if err := t.ecmp.DeleteEcmpGroup(id, mine); err != nil {
 			t.logger.Error("sweep stale ecmp group; retrying", zap.Uint32("group_id", id), zap.Error(err))
-			t.staleIDs = append(t.staleIDs, id)
+			if t.staleIDs == nil {
+				t.staleIDs = make(map[uint32]bool)
+			}
+			t.staleIDs[id] = false
 			continue
 		}
 		t.logger.Info("swept ecmp group left by a previous run", zap.Uint32("group_id", id))
 	}
 
 	// The kept groups are known from the owner table even if the group
-	// table cannot be read below: allocate above them either way. So are
-	// the groups whose delete failed, which the group table may no longer
-	// list (the delete can fail after it removed the group but not its
-	// paths): handed to a route of this run before the tracked pass deletes
-	// them, such an id would keep the earlier paths, and the sr_policy_map
-	// entries they name, past that pass. An id at or above esGroupIDBase is
-	// not this allocator's (see below).
-	for _, id := range slices.Concat(t.retainedIDs, t.staleIDs) {
+	// table cannot be read below. A failed delete may have removed the
+	// group but left its paths. Reserve that id individually in staleIDs
+	// so a single high id cannot exhaust the VPN range.
+	for _, id := range t.retainedIDs {
 		if id < esGroupIDBase {
 			t.nextID = max(t.nextID, id)
 		}
@@ -489,37 +489,44 @@ func (a *Applier) retryStaleGroupsLocked() int {
 		return 0
 	}
 	owner := t.groupOwner()
-	var kept []uint32
-	for _, id := range t.staleIDs {
+	for id, skipped := range t.staleIDs {
 		err := t.ecmp.DeleteEcmpGroup(id, owner)
 		switch {
 		case errors.Is(err, bpf.ErrEntryOwnerMismatch):
 			t.logger.Warn("an ECMP group of the earlier run has another owner by now; leaving it",
 				zap.Uint32("group_id", id), zap.Error(err))
+			// As for another owner's surviving group at reset, allocate above it.
+			if id < esGroupIDBase {
+				t.reserveID(id)
+			}
 		case err != nil:
-			kept = append(kept, id)
 			t.logger.Debug("sweep stale ecmp group", zap.Uint32("group_id", id), zap.Error(err))
+			continue
 		default:
 			t.logger.Info("swept ecmp group left by a previous run", zap.Uint32("group_id", id))
+			if skipped {
+				t.freeIDs = append(t.freeIDs, id)
+			}
 			t.freed = true
 		}
+		delete(t.staleIDs, id)
 	}
-	t.staleIDs = kept
-	if len(kept) == 0 {
+	if len(t.staleIDs) == 0 {
+		t.staleIDs = nil
 		if _, ok := a.srPolicy.mapOps.(srPolicyRefInventory); ok {
 			a.srPolicy.mu.Lock()
 			a.srPolicy.earlierPending = true
 			a.srPolicy.mu.Unlock()
 		}
 	}
-	return len(kept)
+	return len(t.staleIDs)
 }
 
 // reserveID keeps allocID off id, which a trigger left in place names. The
 // group itself may be gone (the restart sweep removes the earlier groups while
 // a prefix delivered again still waits for its write): given to another prefix,
-// the id would send the trigger's traffic there. Like reset it runs before any
-// id is allocated. id is below esGroupIDBase.
+// the id would send the trigger's traffic there. A group taken over by
+// another owner during cleanup also reserves its id. id is below esGroupIDBase.
 func (t *vpnGroupTable) reserveID(id uint32) {
 	t.nextID = max(t.nextID, id)
 }
@@ -530,13 +537,16 @@ func (t *vpnGroupTable) allocID() (uint32, error) {
 		t.freeIDs = t.freeIDs[:n-1]
 		return id, nil
 	}
-	if t.nextID+1 >= esGroupIDBase {
-		// The ids at and above esGroupIDBase belong to the EVPN segment
-		// groups; crossing over would collide with their allocator.
-		return 0, fmt.Errorf("ecmp group id space exhausted")
+	// Only successfully deleted groups enter freeIDs. On the sequential
+	// path skip each pending deletion once, stopping before the EVPN range.
+	for t.nextID < esGroupIDBase-1 {
+		t.nextID++
+		if _, stale := t.staleIDs[t.nextID]; !stale {
+			return t.nextID, nil
+		}
+		t.staleIDs[t.nextID] = true
 	}
-	t.nextID++
-	return t.nextID, nil
+	return 0, fmt.Errorf("ecmp group id space exhausted")
 }
 
 // upsert records one path for a prefix and returns the destination to
