@@ -79,25 +79,28 @@ type ServiceSIDStore interface {
 // same VRF or bridge domain and locator. A nil *ServiceSIDRecords records
 // nothing.
 type ServiceSIDRecords struct {
-	mu          sync.Mutex
-	store       ServiceSIDStore
-	logger      *zap.Logger
-	recs        map[netip.Addr]ServiceSIDRecord
-	byKey       map[serviceSIDKey]map[netip.Addr]struct{}
-	reserved    map[serviceSIDKey]reservedServiceSID
-	onReinstall func(netip.Addr)
+	mu              sync.Mutex
+	store           ServiceSIDStore
+	logger          *zap.Logger
+	recs            map[netip.Addr]ServiceSIDRecord
+	byKey           map[serviceSIDKey]map[netip.Addr]struct{}
+	reserved        map[serviceSIDKey]reservedServiceSID
+	onServiceChange func(netip.Addr)
 }
 
-// SetReinstallHook registers the operator route handler before export starts.
-// A saved REPLACE SID can come back with a different prefix length. Call
-// after installation, outside the records and SID map locks.
-func (r *ServiceSIDRecords) SetReinstallHook(f func(netip.Addr)) {
-	r.onReinstall = f
+// SetServiceChangeHook registers the operator route handler before export
+// starts. The hook runs outside the records and SID map locks, but under
+// the exporter's lock and must not call back into the exporter.
+func (r *ServiceSIDRecords) SetServiceChangeHook(f func(netip.Addr)) {
+	r.onServiceChange = f
 }
 
-func (r *ServiceSIDRecords) reinstalled(sid netip.Addr) {
-	if r != nil && r.onReinstall != nil {
-		r.onReinstall(sid)
+// A saved address may come back at /128. Conversely a prefix installed
+// during a rebind may be removed again if a later step fails. Recheck
+// operator routes on both changes, including rollback and restart sweep.
+func (r *ServiceSIDRecords) serviceChanged(k serviceKey) {
+	if r != nil && r.onServiceChange != nil && k.layout.Behavior == locator.BehaviorReplaceCSID {
+		r.onServiceChange(k.prefix.Addr())
 	}
 }
 

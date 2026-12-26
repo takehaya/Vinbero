@@ -924,7 +924,7 @@ func run(cliCtx *cli.Context) error {
 
 	srv := server.NewServer(cfg, vin.GetMapOperations(), vin.GetResourceManager(), vin.GetFDBWatcher(), locatorMgr, vrfBgpMgr, bc.advertiser, bc.srPolicyAdv, bc.evpnAdv, bc.mupAdv, bc.applier, bc.vrfExp, bc.evpnCoord, bc.evpnES, vpnReplay, lg)
 	if bc.serviceSIDRecords != nil {
-		bc.serviceSIDRecords.SetReinstallHook(srv.FollowServiceSID)
+		bc.serviceSIDRecords.SetServiceChangeHook(srv.FollowServiceSID)
 	}
 	srv.SetNeighWatcher(vin.GetNeighWatcher())
 	srv.SetDeviceAttacher(vin)

@@ -69,7 +69,7 @@ func (p *bgpRoutePersistence) indexServiceLocked(key, record any, add bool) {
 	}
 }
 
-// FollowServiceSID runs when the exporter reinstalls a saved REPLACE
+// FollowServiceSID runs when the exporter installs or removes a REPLACE
 // service. The address can stay the same while the new key is a /128.
 // Refresh only operator advertisements that name it, without changing
 // their saved inputs or holding a persistence lock across a BGP call.
@@ -81,7 +81,7 @@ func (s *Server) FollowServiceSID(sid netip.Addr) {
 	defer r.opMu.Unlock()
 	for key := range r.persist.byService[sid] {
 		if err := r.pushServiceRouteLocked(ctx, key); err != nil && r.layout.logger != nil {
-			r.layout.logger.Warn("could not refresh operator route after service SID reinstall",
+			r.layout.logger.Warn("could not refresh operator route after service SID change",
 				zap.String("sid", sid.String()), zap.Any("key", key), zap.Error(err))
 		}
 	}

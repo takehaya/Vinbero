@@ -1120,11 +1120,12 @@ func (e *EVPNExporter) removeL2SID(sid netip.Addr, policy recordPolicy) error {
 			zap.String("sid", sid.String()), zap.Error(err))
 		return fmt.Errorf("delete SID %s: %w", e.keys.key(sid).prefix, err)
 	}
-	binding := e.keys.key(sid).binding
+	key := e.keys.key(sid)
 	delete(e.keys, sid)
 	if policy == dropPersistedRecords {
 		e.records.drop(sid)
 	}
-	e.locators.ReleaseBinding(sid, binding)
+	e.locators.ReleaseBinding(sid, key.binding)
+	e.records.serviceChanged(key)
 	return nil
 }

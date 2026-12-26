@@ -1090,10 +1090,11 @@ func (e *Exporter) removeEndpointSID(sid netip.Addr, policy recordPolicy) {
 		e.logger.Warn("delete Endpoint SID; keeping its function allocated", zap.String("sid", sid.String()), zap.Error(err))
 		return
 	}
-	binding := e.keys.key(sid).binding
+	key := e.keys.key(sid)
 	delete(e.keys, sid)
 	if policy == dropPersistedRecords {
 		e.records.drop(sid)
 	}
-	e.locators.ReleaseBinding(sid, binding)
+	e.locators.ReleaseBinding(sid, key.binding)
+	e.records.serviceChanged(key)
 }

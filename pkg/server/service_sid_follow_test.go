@@ -13,6 +13,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
+	"github.com/takehaya/vinbero/pkg/sidhold"
 	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
@@ -22,8 +23,27 @@ func (serviceSIDFixture) Resolve(string) (uint32, uint32, error)                
 func (serviceSIDFixture) ServiceSIDRecords() []export.ServiceSIDRecord          { return nil }
 func (serviceSIDFixture) SaveServiceSIDRecords([]export.ServiceSIDRecord) error { return nil }
 
+type failingDT6Ops struct {
+	*bpf.MapOperations
+	fail bool
+}
+
+func (o *failingDT6Ops) CreateReplaceServiceSID(service bpf.ReplaceServiceSID, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, id sidhold.Identity) error {
+	if o.fail && entry.Action == uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6) {
+		return errors.New("DT6 prefix install failed")
+	}
+	return o.MapOperations.CreateReplaceServiceSID(service, entry, aux, id)
+}
+
+func (o *failingDT6Ops) CreateSidFunctionAs(prefix string, entry *bpf.SidFunctionEntry, aux *bpf.SidAuxEntry, owner bpf.OwnerTag, id sidhold.Identity) error {
+	if o.fail && entry.Action == uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6) {
+		return errors.New("DT6 host install failed")
+	}
+	return o.MapOperations.CreateSidFunctionAs(prefix, entry, aux, owner, id)
+}
+
 func TestOperatorRouteFollowsServiceSIDFallback(t *testing.T) {
-	ops := sidRuleMapOps(t)
+	ops := &failingDT6Ops{MapOperations: sidRuleMapOps(t)}
 	locs := locator.NewManager()
 	locs.SetSIDIndex(ops)
 	loc := locator.Locator{Name: "rep", Prefix: netip.MustParsePrefix("fd00:aabb:ccdd:1111::/64"),
@@ -46,7 +66,7 @@ func TestOperatorRouteFollowsServiceSIDFallback(t *testing.T) {
 	s := NewBgpRouteServer(fa, nil, nil, nil, bindings, locs)
 	s.SetSidFunctionReader(ops, log)
 	srv := &Server{bgpRouteSrv: s, mupSrv: NewMupServer(nil, "", 0, bindings, locs)}
-	records.SetReinstallHook(srv.FollowServiceSID)
+	records.SetServiceChangeHook(srv.FollowServiceSID)
 	const sid = "fd00:aabb:ccdd:1111:10::"
 	req := connect.NewRequest(&v1.BgpAdvertiseVpnRequest{Routes: []*v1.BgpVpnRoute{{
 		Family: "vpnv4", Prefix: "10.1.0.0/24", Rd: "65000:200", RouteTargets: []string{"65000:200"},
@@ -72,6 +92,22 @@ func TestOperatorRouteFollowsServiceSIDFallback(t *testing.T) {
 	}
 	if got := fa.vpn[len(fa.vpn)-1]; got.SIDStructure.ArgumentLen != 0 || got.Key() != fa.vpn[0].Key() {
 		t.Fatalf("operator route after /128 fallback: %+v", got)
+	}
+	// The next attempt can widen DT4, but its DT6 install fails and
+	// the exporter rolls DT4 back. Peers must not use the lost prefix.
+	if err := ops.DeleteSidFunction(sid+"9/128", bpf.OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	ops.fail = true
+	binding.RD = "65000:102"
+	if err := e.AddVRF(binding); err == nil {
+		t.Fatal("expected failed DT6 install")
+	}
+	if _, ok, err := ops.GetSidFunctionExact(sid + "/80"); err != nil || ok {
+		t.Fatalf("DT4 prefix after rollback: present=%t err=%v", ok, err)
+	}
+	if got := fa.vpn[len(fa.vpn)-1]; got.SIDStructure.ArgumentLen != 0 {
+		t.Fatalf("operator route after rollback: %+v", got)
 	}
 }
 
