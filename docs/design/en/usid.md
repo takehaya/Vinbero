@@ -67,7 +67,7 @@ flowchart TD
     TC -->|"other slots"| OTHER["existing End-family behaviors<br/>(outside this figure)"]
     AUX -->|"block_len_bytes / csid_len_bytes<br/>none of F3216 / F4816 / F3232"| DROP["XDP_DROP"]
     AUX --> ARG{"Argument = 0?"}
-    ARG -->|yes| TERM["fall through to classic End / End.X / End.T<br/>no SRH: decap with USD and an IPv4 / IPv6 payload,<br/>otherwise XDP_PASS"]
+    ARG -->|yes| TERM["fall through to classic End / End.X / End.T<br/>no SRH: decap with USD and an IPv4 / IPv6 payload,<br/>otherwise XDP_PASS (a tunnel payload the kernel would forward: DECAP_PROTO_DROP)"]
     ARG -->|no| HL{"hop limit ≤ 1?"}
     HL -->|yes| DROP
     HL -->|no| SHIFT["decrement hop limit by 1<br/>shift Argument to just after LBL"]

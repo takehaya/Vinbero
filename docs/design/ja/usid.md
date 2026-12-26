@@ -67,7 +67,7 @@ flowchart TD
     TC -->|"それ以外の slot"| OTHER["既存の End 系 behavior<br/>(この図の対象外)"]
     AUX -->|"block_len_bytes / csid_len_bytes が<br/>F3216 / F4816 / F3232 のどれでもない"| DROP["XDP_DROP"]
     AUX --> ARG{"Argument = 0 か"}
-    ARG -->|yes| TERM["classic End / End.X / End.T へ fall through<br/>SRH 無しなら、USD で中身が IPv4 / IPv6 のとき decap、<br/>それ以外は XDP_PASS"]
+    ARG -->|yes| TERM["classic End / End.X / End.T へ fall through<br/>SRH 無しなら、USD で中身が IPv4 / IPv6 のとき decap、<br/>それ以外は XDP_PASS (kernel が転送する tunnel の payload は DECAP_PROTO_DROP)"]
     ARG -->|no| HL{"hop limit ≤ 1 か"}
     HL -->|yes| DROP
     HL -->|no| SHIFT["hop limit を 1 減らし<br/>Argument を LBL 直後へ shift"]
