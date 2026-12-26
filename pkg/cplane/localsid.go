@@ -431,6 +431,27 @@ func resolveLocalSIDLayout(alloc SIDAllocator, want LocalSID) (uint8, bgp.SIDStr
 	return p, st, nil
 }
 
+// Without a store, the locator can be replaced between checking the
+// declaration and allocating the SID. Use the allocation's own layout
+// before installing a NEXT prefix or reusing one on redeclaration.
+func (l *LocalSIDSet) boundLayout(got AllocatedSID, want LocalSID) (uint8, bgp.SIDStructure, error) {
+	a, ok := l.alloc.(interface {
+		LocatorForBinding(netip.Addr, locator.Binding) (locator.Locator, bool)
+	})
+	if !ok || (want.CSIDFlavor == 0 && got.csidFlavor == 0) {
+		return resolveLocalSIDLayout(l.alloc, want)
+	}
+	loc, ok := a.LocatorForBinding(got.SID, got.binding)
+	if !ok {
+		return 0, bgp.SIDStructure{}, fmt.Errorf("local sid %q: locator %q no longer holds the allocation for %s", want.Name, want.Locator, got.SID)
+	}
+	if err := want.checkLocator(loc); err != nil {
+		return 0, bgp.SIDStructure{}, err
+	}
+	p, st := want.layoutFromLocator(loc)
+	return p, st, nil
+}
+
 func (l *LocalSIDSet) updateHeldSameLocator(
 	owner bpf.OwnerTag,
 	current map[string]AllocatedSID,
@@ -438,9 +459,12 @@ func (l *LocalSIDSet) updateHeldSameLocator(
 	got AllocatedSID,
 	want LocalSID,
 ) (AllocatedSID, error) {
-	prefixLen, st, err := resolveLocalSIDLayout(l.alloc, want)
+	prefixLen, st, err := l.boundLayout(got, want)
 	if err != nil {
 		return AllocatedSID{}, err
+	}
+	if got.matches(want) {
+		return got, nil
 	}
 	if prefixLen == got.prefixLen {
 		// Only the slot or the aux bytes changed: keep the entry (updateInPlace).
@@ -508,6 +532,13 @@ func (l *LocalSIDSet) allocateAndInstall(
 	sid, binding, err := l.allocateSID(owner, want)
 	if err != nil {
 		return AllocatedSID{}, fmt.Errorf("local sid %q: allocate from %q: %w", name, want.Locator, err)
+	}
+	if want.CSIDFlavor == CSIDFlavorNext {
+		prefixLen, st, err = l.boundLayout(AllocatedSID{SID: sid, binding: binding}, want)
+		if err != nil {
+			l.releaseAllocation(sid, binding)
+			return AllocatedSID{}, err
+		}
 	}
 	auxIndex, err := l.install(owner, sid, prefixLen, want, 0)
 	if err != nil {
@@ -659,7 +690,7 @@ func (l *LocalSIDSet) applyVolatileDesiredLocked(owner bpf.OwnerTag, current map
 		got, held := current[name]
 		l.mu.Unlock()
 
-		if held && got.matches(want) {
+		if held && got.csidFlavor == 0 && got.matches(want) {
 			out = append(out, got)
 			res.Updated++
 			continue

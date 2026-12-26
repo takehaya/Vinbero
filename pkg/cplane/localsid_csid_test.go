@@ -210,3 +210,73 @@ func TestLocalSIDNextFormatMismatch(t *testing.T) {
 		t.Fatal("ignored a mismatched format on redeclaration")
 	}
 }
+
+// replacingNextAllocator changes the locator after validation, before the
+// address is reserved. A non-forced delete is still possible at that point.
+type replacingNextAllocator struct {
+	*locator.Manager
+}
+
+func (a replacingNextAllocator) AllocateSID(name string, requested *uint32) (netip.Addr, locator.Binding, error) {
+	if err := a.Delete(name, false); err != nil {
+		return netip.Addr{}, locator.Binding{}, err
+	}
+	loc := locator.Locator{Name: name, Prefix: netip.MustParsePrefix("fc00:2:3:4::/64"),
+		BlockLen: 48, NodeLen: 16, FunctionLen: 16, Behavior: locator.BehaviorUSID, FunctionAutoStart: 1, FunctionAutoEnd: 16}
+	if err := a.Add(&loc); err != nil {
+		return netip.Addr{}, locator.Binding{}, err
+	}
+	return a.Manager.AllocateSID(name, requested)
+}
+
+func TestLocalSIDNextLocatorReplacedDuringAllocation(t *testing.T) {
+	for _, expected := range []string{"F3216", ""} {
+		a := replacingNextAllocator{argumentTestLocators(t)}
+		ops := newFakeSIDOps()
+		set := NewLocalSIDSet(a, ops, nil, nil)
+		got, _, err := set.Apply(ownerA, []LocalSID{{Name: "svc", Slot: 33, Locator: "usid", CSIDFlavor: CSIDFlavorNext, ExpectedCSIDFormat: expected}}, unlimited)
+		if expected != "" {
+			if err == nil || ops.installs != 0 {
+				t.Fatal("installed despite changed geometry")
+			}
+			if err := a.Delete("usid", false); err != nil {
+				t.Fatalf("allocation leaked: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got[0].Structure.LocatorBlockLen != 48 || ops.entries[got[0].SID.String()+"/80"] == nil {
+			t.Fatalf("used layout from before allocation: %+v", got)
+		}
+	}
+}
+
+func TestLocalSIDNextLocatorReplacedBeforeRedeclaration(t *testing.T) {
+	mgr, ops := argumentTestLocators(t), newFakeSIDOps()
+	set := NewLocalSIDSet(mgr, ops, nil, nil)
+	want := LocalSID{Name: "svc", Slot: 33, Locator: "usid", CSIDFlavor: CSIDFlavorNext, ExpectedCSIDFormat: "F3216", AuxRaw: []byte{1}}
+	got, _, err := set.Apply(ownerA, []LocalSID{want}, unlimited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.Delete("usid", true); err != nil {
+		t.Fatal(err)
+	}
+	loc := locator.Locator{Name: "usid", Prefix: netip.MustParsePrefix("fc00:2:3:4::/64"),
+		BlockLen: 48, NodeLen: 16, FunctionLen: 16, Behavior: locator.BehaviorUSID, FunctionAutoStart: 1, FunctionAutoEnd: 16}
+	if err := mgr.Add(&loc); err != nil {
+		t.Fatal(err)
+	}
+	want.ExpectedCSIDFormat = "F4816"
+	for _, aux := range []byte{1, 2} {
+		want.AuxRaw = []byte{aux}
+		if _, _, err := set.Apply(ownerA, []LocalSID{want}, unlimited); err == nil {
+			t.Errorf("reused stale SID with aux %d", aux)
+		}
+	}
+	if ops.installs != 1 || ops.entries[got[0].SID.String()+"/64"] == nil {
+		t.Fatal("replaced old dispatch entry")
+	}
+}

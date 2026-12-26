@@ -290,6 +290,20 @@ func (m *Manager) Get(name string) (Locator, bool) {
 	return *e.loc, true
 }
 
+// LocatorForBinding returns the layout that minted sid only while the
+// allocation is still current. A forced delete can reuse the same locator
+// name and even the same address with a different generation.
+func (m *Manager) LocatorForBinding(sid netip.Addr, b Binding) (Locator, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	current, ok := m.bindings.Lookup(sid)
+	e := m.entries[b.LocatorName]
+	if !ok || current != b || b.generation == 0 || e == nil || e.deleting {
+		return Locator{}, false
+	}
+	return *e.loc, true
+}
+
 // FindByContaining returns the registered locator whose Prefix covers addr,
 // or ok=false when no locator owns it. When nested locator prefixes cover
 // addr the longest prefix wins, so the result does not flap with map
