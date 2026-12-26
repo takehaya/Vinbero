@@ -40,10 +40,12 @@ graph LR
 
 ## Configuring the group
 
-The BGP applier is the intended writer of ECMP groups and no operator RPC
-exists yet, so this example uses `vinbero-ecmpdemo` (built by `make build`
-into `out/bin/`), a demo tool that writes the daemon's group tables through
-its map file descriptors:
+The BGP applier is the intended writer of ECMP groups. `vinbero hgroup list`
+and `vinbero hgroup get <group-id>` (`HeadendGroupList` / `HeadendGroupGet`)
+inspect installed groups, while no operator RPC writes them yet, so this
+example uses `vinbero-ecmpdemo` (built by `make build` into `out/bin/`), a
+demo tool that writes global-VRF triggers and the daemon's group tables
+through its map file descriptors:
 
 ```bash
 # Install a 2-path group, cloning mode/src from the trigger entry

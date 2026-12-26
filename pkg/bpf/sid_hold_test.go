@@ -13,6 +13,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/sidhold"
@@ -328,6 +329,30 @@ func TestSidHold_IdentityChangeAtALiveKey(t *testing.T) {
 	if _, ok, owner, _, hasRow := rows(t, m, q); ok || owner != "" || hasRow {
 		t.Error("zero hold: a removal left something")
 	}
+}
+
+// An operator's re-create of its live SID under another identity deletes the
+// old row first; when the entry write then fails, the old SID stays live and
+// gets its row back, so its removal holds it for the old identity, which can
+// install over the hold.
+func TestSidHold_FailedIdentityChangeKeepsTheLiveRow(t *testing.T) {
+	m := holdOps(t, holdTime, 0)
+	const p = "fd00:1:a::3/128"
+	mustCreateAs(t, m, p, OwnerRPC, idA)
+	m.sidPutFault = func(*SidFunctionEntry) error { return unix.ENOMEM }
+	err := m.CreateSidFunctionAs(p, &SidFunctionEntry{Action: actionEndX}, nil, OwnerRPC, idB)
+	m.sidPutFault = nil
+	if err == nil {
+		t.Fatal("the create succeeded through a failed entry write")
+	}
+	if entry, ok, owner, id, hasRow := rows(t, m, p); !ok || entry.Action != actionEnd || owner != OwnerRPC || !hasRow || id != idA {
+		t.Fatalf("entry %+v (%v), owner %q, row %v naming %q: want the old SID with its row", entry, ok, owner, hasRow, id)
+	}
+	if err := m.DeleteSidFunction(p, OwnerRPC); err != nil {
+		t.Fatal(err)
+	}
+	wantHeld(t, createAs(m, p, OwnerRPC, idB), idA)
+	mustCreateAs(t, m, p, OwnerRPC, idA)
 }
 
 // H13, H14: with a zero hold time a row that cannot be written does not

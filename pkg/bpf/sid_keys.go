@@ -14,11 +14,13 @@ func sidKeyPrefix(key *LpmKeyV6) netip.Prefix {
 
 // sidKeysLocked returns the index of the keys of sid_function_map by
 // prefix, which answers which keys lie in a range without a walk of the
-// map (SidAddressUsable). It is built by one walk when first needed and
-// then kept by every write of the map, which MapOperations makes under
-// sidLifecycle (plugins only read the map: GetSharedReadOnlyMaps); a write
-// that fails leaves the map, and so the index, as it was. Each prefix maps
-// to the key as stored, address bytes included. The caller holds
+// map (SidAddressUsable). It holds the keys of the map and the keys whose
+// hold is kept without its marker (sidHeldLocked). It is built by one walk
+// when first needed and then kept by every write of the map, which
+// MapOperations makes under sidLifecycle (plugins only read the map:
+// GetSharedReadOnlyMaps); a write that fails leaves the map, and so the
+// index, as it was, except where putSidKey says otherwise. Each prefix
+// maps to the key as stored, address bytes included. The caller holds
 // sidLifecycle.
 func (m *MapOperations) sidKeysLocked() (*bart.Table[LpmKeyV6], error) {
 	if m.sidKeys != nil {
@@ -31,8 +33,34 @@ func (m *MapOperations) sidKeysLocked() (*bart.Table[LpmKeyV6], error) {
 	}); err != nil {
 		return nil, err
 	}
+	for k := range m.sidHolds { // a held key is stored masked, as the map stores it
+		keys.Insert(sidKeyPrefix(&k), k)
+	}
 	m.sidKeys = keys
 	return keys, nil
+}
+
+// putSidKey writes value at key of sid_function_map through putLPM and
+// keeps the index and the count of writes. A key written stays in the
+// index. A key whose entry is lost leaves it, unless its hold is kept: a
+// take-back that lost the marker keeps the key held without an entry
+// (sidHeldLocked), and the index keeps it until the hold ends
+// (endSidHoldLocked), so SidAddressUsable finds it. A write that fails
+// otherwise leaves the keys as they were but counts as a write, since
+// putLPM may have deleted the key and put it back while a listing walked
+// the map. The caller holds sidLifecycle.
+func (m *MapOperations) putSidKey(key *LpmKeyV6, value *SidFunctionEntry, putBack bool) (lost bool, err error) {
+	lost, err = m.putLPM(m.objs.SidFunctionMap, key, value, putBack)
+	_, kept := m.sidHolds[*key]
+	switch {
+	case err == nil:
+		m.sidKeyPut(key)
+	case lost && !kept:
+		m.sidKeyDeleted(key)
+	default:
+		m.sidWrites++
+	}
+	return lost, err
 }
 
 // sidKeyPut records in the index a key just written to sid_function_map,

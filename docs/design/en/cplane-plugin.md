@@ -163,6 +163,13 @@ RIB scan results. `builtinView` serializes state transitions and callback calls 
 the existing lock. The delivery history is a record of what was decided to pass to the
 callback; it does not show that the kernel was updated. VPN uses family / prefix and
 other families use the NLRI as the aggregation key, through the same transition logic.
+While no path of a group is claimed, an event decides only its own path, so its cost does
+not grow with the number of paths of its prefix (one prefix in many VRFs arrives as one path
+per RD). The claims of the other paths are read again at the group's next event after a
+claim or delegation changes, on Refresh, and on a RIB rescan that finds a claimed path.
+While a delegation matcher is installed (the control-plane plugin manager installs one for
+every plugin registered with an input policy) every event reads them, because a matcher can
+depend on configuration the demux does not see, such as a VRF's import route targets.
 
 The demux enforces two rules.
 
@@ -352,7 +359,11 @@ and leaves identical entries untouched. It does not scan the whole owner map eit
 declaration is still the full set, so from the plugin's side the result is the same as a
 full apply. This covers headend v4/v6 declarations and the composition headend. The
 composition's MUP uplink and EVPN service map are separate applies and do not use this
-record.
+record. They read the owner's entries from the maps on every apply. A MAC whose FDB entry
+already holds the declared value is not written again, and an endpoint gate is written once
+per apply however many uplinks it fronts; uplinks and peers are written again each time. So an
+entry changed in a map behind the owner's back is put right by the next apply that reaches the
+maps.
 
 For a composition, if the declaration (excluding the revision) is byte-for-byte identical
 to the last successfully applied one and the values derived from it are also the same, only
@@ -805,6 +816,17 @@ avoid stale forwarding chooses `REMOVE` or `STRICT`. This check assumes the loca
 setting is the same across the whole domain, and that a node keeps its holds through a
 restart, which needs `settings.pin_maps` there ([configuration.md](configuration.md#settingssid_hold_time_sec)).
 
+T_stale also sets how long restored outputs wait for their plugin after a daemon restart:
+that hold is max(5 seconds, T_stale) under `KEEP` and `REMOVE` ([daemon restart and restored
+groups](#daemon-restart-and-restored-groups)). A longer T_stale therefore keeps the previous
+run's headend entries, local SIDs and EVPN entries in place longer before they go; the cost is
+that stale rows stay in the maps for that time. The check above counts from an update that was
+lost while the daemon was up. It does not count the time the daemon was down, nor the time from
+the start until the restart is settled (`settings.graceful_restart.restart_time_sec`), during
+which a restored output may also forward. An operator who wants `settings.sid_hold_time_sec` to
+cover a restart as well sets it to the longest outage, plus the time until the restart is
+settled, plus 25 seconds, plus T_stale (or 5 seconds when that is longer).
+
 For an owner with keyed groups, the sweeper runs a full apply every 30 seconds even without a
 declaration, and repairs entries changed outside the reconciler. When the apply fails, it waits
 for the next 30 seconds. When the deadline comes while groups cannot be written to the map, as
@@ -837,8 +859,9 @@ the host now takes over the headend without deleting it.
   synchronization is settled. If graceful restart is disabled, it counts as settled at
   startup. The first complete declaration of a replay started after it is settled deletes the
   groups that were not taken over. Whatever happens to the replay, the remaining restored groups
-  and local SIDs not yet taken over are deleted 5 seconds after it is settled. A declaration of
-  local SIDs that leaves a restored SID out deletes it at once.
+  and local SIDs not yet taken over are deleted once the hold after settlement is over:
+  5 seconds, or T_stale when `stale_seconds` sets it longer (see the input loss and T_stale
+  section). A declaration of local SIDs that leaves a restored SID out deletes it at once.
 
 With `settings.graceful_restart.enabled`, the EVPN entries of a plugin (`PluginEvpnForward`)
 are kept across the daemon's restart in the same way. This needs no mark, because a composition
@@ -862,8 +885,8 @@ states all of the plugin's EVPN entries each time.
   no composition took over: FDB entries first, then the peers. A kept FDB entry that a
   composition declares but could not write yet is one of them, and the retry of the
   composition writes that MAC. A kept peer goes together with the owner's FDB entries that
-  still point at it. Whatever happens to the replay, they are deleted 5 seconds after it is
-  settled. A deletion that fails is tried again every second.
+  still point at it. Whatever happens to the replay, they are deleted once the hold after
+  settlement is over. A deletion that fails is tried again every second.
 - Until they are deleted, the kept entries are held beside the declared ones, so for that
   time the owner can hold more forwarding entries than `quotas.max_headend_entries` allows.
 - A flush of the owner (unregistration, registering again while running) deletes the kept
@@ -899,16 +922,17 @@ or an instance traps while they exist depends on `on_input_loss`.
   this run.
 - `KEEP` protects these outputs only for a time. The headend and EVPN entries are protected until
   the first complete declaration of a replay started after synchronization is settled has been
-  applied, or until 5 seconds after it is settled, whichever comes first. Local SIDs are
-  protected until 5 seconds after it is settled. A queue overflow after that deletes them like
+  applied, or until the hold after settlement is over, whichever comes first. Local SIDs are
+  protected until that hold is over. A queue overflow after that deletes them like
   the other outputs that name no sources.
 - When the plugin stops, and for faults where the host cannot show correct input, everything is
   deleted under any setting, including what the previous run left.
 
 There are three limits an operator sees.
 
-- The limit after settlement is fixed at 5 seconds and cannot be changed by configuration.
-  Outputs the replay did not declare again within those 5 seconds (including local SIDs not
+- The limit after settlement is 5 seconds by default. Under `KEEP` or `REMOVE`, a longer
+  `stale_seconds` lengthens it to T_stale; a shorter one changes nothing, so the default stays
+  5 seconds. Outputs the replay did not declare again within that time (including local SIDs not
   yet taken over) disappear for a while and are written again when they are declared.
 - When `on_input_loss` is `REMOVE` or `STRICT`, a queue overflow while outputs of the previous
   run exist deletes those outputs, and they do not come back until the replay declares them
@@ -917,7 +941,8 @@ There are three limits an operator sees.
   again, while it is running, a plugin that has restored groups or local SIDs not yet taken
   over deletes the restored groups and the owner's other outputs and rebuilds them from the new
   registration's replay. Its local SIDs within the new scope are kept as for any replacement of
-  a plugin with an input policy, and go if the replay does not declare them within 5 seconds.
+  a plugin with an input policy, and go if the replay does not declare them within the hold
+  (5 seconds, or T_stale when longer).
 
 ## ABI
 
@@ -1317,9 +1342,10 @@ packet for the old VRF that arrives while a peer has not yet processed the withd
 VRF's route is still decapped into the old VRF. With the store enabled, a replacement of a plugin
 with an input policy keeps its in-scope local SIDs too, so the handover works with an input policy
 as well, but the replacement withdraws the plugin's routes first, and a SID the replacement does
-not declare again within 5 seconds is removed. Only an input fault, a pending input cleanup, input
-the replaced instance left unprocessed or a flush still pending from an earlier failure makes the
-replacement flush the SIDs as with the store disabled. A draining SID whose locator, slot or VRF the scope no longer grants is removed at once,
+not declare again within the hold (5 seconds, or T_stale when longer) is removed. Only an input
+fault, a pending input cleanup, input the replaced instance left unprocessed or a flush still
+pending from an earlier failure makes the replacement flush the SIDs as with the store disabled.
+A draining SID whose locator, slot or VRF the scope no longer grants is removed at once,
 so to move a SID, add the new VRF or locator to the scope first and remove the old one once the
 drain has ended, at most 10 minutes after the change. A scope that grants two VRFs or locators no
 longer gives a default for them, so the plugin has to be told which one to use for the rest of its
@@ -1417,6 +1443,10 @@ deleting it. It writes the new aux to another aux index, writes that index's gra
 SID, and then rewrites the entry of the same key with the new slot and aux index. Rewriting one
 key of an LPM trie happens at once from the reader's point of view, so a packet is processed with
 either the old pair or the new pair, and there is no instant when the SID cannot be found. The
+exception is a full `sid_function_map` on a kernel that refuses to change an entry of a full LPM
+trie ([getting_started.md](getting_started.md#prerequisites)): the host deletes the entry and
+writes it again, and if that write fails, writes the old entry back (if that fails too, the SID has
+no entry and the change returns an error). The
 address does not change either, so routes using that SID are not withdrawn. The old aux index may
 still be in use by packets that have finished reading the entry, so the host waits 1 second,
 deletes the grant, and then releases it. If the release fails, the index and the SID's prefix are
@@ -2441,9 +2471,9 @@ decap grants back (the grant map is not pinned). Those outside the scope are del
 deleted (except the EVPN entries kept with graceful restart), so the routes using its SIDs are
 advertised again only by its declarations after the replay. Its headend entries are kept as restored
 groups only with the mark. A restored SID that a declaration of the plugin leaves out is deleted by
-that declaration, and one the plugin never declares is deleted 5 seconds after graceful restart
-synchronization is settled. A plugin whose restore failed before registration keeps its state without
-deleting it and does not advertise routes.
+that declaration, and one the plugin never declares is deleted once the hold after settlement
+is over: 5 seconds, or T_stale when longer. A plugin whose restore failed before registration
+keeps its state without deleting it and does not advertise routes.
 
 The daemon restores plugins before adding BGP neighbors and waits at most 5 seconds until every plugin
 has applied its first declaration. This gets the VRF routes advertised with plugin SIDs into BGP before this

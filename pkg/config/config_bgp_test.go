@@ -161,11 +161,10 @@ bgp:
 	if loc.Behavior != "classic" {
 		t.Errorf("locator Behavior = %q, want classic (default)", loc.Behavior)
 	}
-	if loc.FunctionAutoStart != 16 {
-		t.Errorf("locator FunctionAutoStart = %d, want 16 (default)", loc.FunctionAutoStart)
-	}
-	if loc.FunctionAutoEnd != 65534 {
-		t.Errorf("locator FunctionAutoEnd = %d, want 65534 (default)", loc.FunctionAutoEnd)
+	// An unwritten automatic range stays unset: the daemon picks the
+	// default of the behavior (locator.DefaultFunctionAutoRange).
+	if loc.FunctionAutoStart != nil || loc.FunctionAutoEnd != nil {
+		t.Errorf("locator function auto range = %v, %v, want both unset", loc.FunctionAutoStart, loc.FunctionAutoEnd)
 	}
 	if len(cfg.BGP.VrfBindings) != 1 {
 		t.Fatalf("VrfBindings len = %d, want 1", len(cfg.BGP.VrfBindings))
