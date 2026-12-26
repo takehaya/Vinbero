@@ -135,11 +135,13 @@ func (s *builtinDeliveryState) refresh(key string, isClaimed func(bgp.RouteEvent
 // them. Unlike refresh, it sends nothing that did not change.
 //
 // The claims go before the release is planned, and an event in between
-// decides its path under the claims without them: an unclaimed path is
-// delivered. Such a path stays delivered; withholding it here would
-// withdraw what the applier was just given, and the path would stay away
-// until it changed again. A path delivered before the claim existed is not
-// one of them: the claim took it from the applier and from delivered.
+// plans its group under the claims without them, which delivers an
+// unclaimed path that carries a released codepoint too. Such a path stays
+// delivered; withholding it here would withdraw what the applier was just
+// given, and the path would stay away until it changed again. A path
+// delivered before the claim existed is normally not in delivered any more:
+// taking the claim retracted it. One that is, because that retraction did
+// not run, stays with the applier as well, which holds it.
 func (s *builtinDeliveryState) releaseGroup(key string, codepoints map[uint16]struct{}, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
 	g := s.groups[key]
 	if g == nil || !carriesAny(g.routes, codepoints) {

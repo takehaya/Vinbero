@@ -33,7 +33,7 @@ type BgpRouteServer struct {
 	layout                mupSIDLayout
 	opMu                  *sync.Mutex
 	persist               *bgpRoutePersistence
-	mupConflictCheck      func(mupLocalKey) bool
+	mupConflictCheck      func(mupLocalKey, *t2stLengths) bool
 	srPolicyConflictCheck func(uint32, netip.Addr) bool
 	// mupFollowing holds the advertised MUP routes whose route targets
 	// follow their binding (FollowBindingRouteTargets). Guarded by opMu.
@@ -146,6 +146,16 @@ func (s *BgpRouteServer) BgpWithdraw(
 	return connect.NewResponse(resp), nil
 }
 
+// An operator's withdraw succeeds if it removed the operator's record,
+// even if another producer now holds the key. Otherwise the operator
+// needs to know who holds it.
+func withdrawnRecord(err error, removed bool) error {
+	if removed && errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
+		return nil
+	}
+	return err
+}
+
 func prefixMismatch(fam bgp.Family, prefix string) bool {
 	p, err := netip.ParsePrefix(prefix)
 	if err != nil {
@@ -234,7 +244,7 @@ func (s *BgpRouteServer) withdrawVPNRouteLocked(ctx context.Context, b *routeBat
 		return nil
 	}
 	b.after(func(ctx context.Context) error {
-		err := s.advertiser.Withdraw(ctx, key)
+		err := withdrawnRecord(s.advertiser.Withdraw(ctx, key), d.changed())
 		if err == nil {
 			return nil
 		}

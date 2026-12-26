@@ -63,7 +63,7 @@ func bdPeerCommand() *cli.Command {
 			},
 			{
 				Name:  "delete",
-				Usage: "Delete all peers for a Bridge Domain",
+				Usage: "Delete the operator's peers of a Bridge Domain (BGP and plugin flood peers stay)",
 				Flags: []cli.Flag{
 					&cli.UintFlag{Name: "bd-id", Required: true},
 				},

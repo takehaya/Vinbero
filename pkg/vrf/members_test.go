@@ -4,9 +4,32 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 )
+
+// SnapshotLinks tries a listing the kernel interrupts (a link changed while
+// it ran) again, so a port coming or going does not fail the check that
+// reads the host's interfaces.
+func TestSnapshotLinksRetriesInterruptedDump(t *testing.T) {
+	orig := listLinks
+	t.Cleanup(func() { listLinks = orig })
+	calls := 0
+	listLinks = func() ([]netlink.Link, error) {
+		calls++
+		if calls == 1 {
+			return nil, netlink.ErrDumpInterrupted
+		}
+		return nil, nil
+	}
+	if _, err := SnapshotLinks(); err != nil {
+		t.Fatalf("SnapshotLinks after an interrupted dump: %v", err)
+	}
+	if calls < 2 {
+		t.Errorf("the listing ran %d times, want it tried again", calls)
+	}
+}
 
 // membersFixture: vrf-a (device ifindex 10, closed) has as members an
 // attached port with its untagged AC (eth3), an attached port without one

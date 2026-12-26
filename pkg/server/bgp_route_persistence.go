@@ -191,13 +191,15 @@ func persistBgpDelete[K comparable, V any](b *routeBatch, p *bgpRoutePersistence
 }
 
 // withdrawAfterSave withdraws the route of d once the batch saved its
-// removal, and puts the records back when the withdraw fails.
+// removal, and puts the records back when the withdraw fails. A route
+// another producer holds is a failure only when d removed no record of the
+// operator's (withdrawnRecord).
 func withdrawAfterSave[K comparable, V any](b *routeBatch, d bgpDeletion[K, V], withdraw func(context.Context) error) {
 	if d.repeat {
 		return
 	}
 	b.after(func(ctx context.Context) error {
-		if err := withdraw(ctx); err != nil {
+		if err := withdrawnRecord(withdraw(ctx), d.changed()); err != nil {
 			d.reinsert(b)
 			return err
 		}
@@ -284,7 +286,7 @@ func (s *BgpRouteServer) SetStore(store BgpRouteStore) {
 	s.persist.mu.Unlock()
 }
 
-func (s *BgpRouteServer) SetMupConflictCheck(fn func(mupLocalKey) bool) {
+func (s *BgpRouteServer) SetMupConflictCheck(fn func(mupLocalKey, *t2stLengths) bool) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	s.mupConflictCheck = fn
@@ -296,21 +298,10 @@ func (s *BgpRouteServer) SetSrPolicyConflictCheck(fn func(uint32, netip.Addr) bo
 	s.srPolicyConflictCheck = fn
 }
 
-func (s *BgpRouteServer) HasMupRoute(key mupLocalKey) bool {
+func (s *BgpRouteServer) HasMupRoute(key mupLocalKey, lengths *t2stLengths) bool {
 	s.persist.mu.RLock()
 	defer s.persist.mu.RUnlock()
-	if _, ok := s.persist.mup[key]; ok {
-		return true
-	}
-	for _, r := range s.persist.unrestored.Mup {
-		if mr, err := parseManagedMUPRoute(r); err == nil {
-			mr.RD = canonicalizeRD(s.mup, mr.RD)
-			if mupKeyFor(mr) == key {
-				return true
-			}
-		}
-	}
-	return false
+	return hasMupRoute(s.mup, s.persist.mup, s.persist.unrestored.Mup, key, lengths)
 }
 
 func (s *BgpRouteServer) HasSrPolicy(key bgp.SRPolicyKey) bool {
