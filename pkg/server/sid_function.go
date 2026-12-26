@@ -175,6 +175,7 @@ func (s *SidFunctionServer) SidFunctionCreate(
 	}
 	s.warnSIDPorts(resp.Created)
 	s.warnIgnoredDXVrfName(resp.Created)
+	s.warnIgnoredGtp6dDiPolicy(resp.Created)
 	return connect.NewResponse(resp), nil
 }
 
@@ -268,6 +269,28 @@ func (s *SidFunctionServer) warnIgnoredDXVrfName(created []*v1.SidFunction) {
 	}
 	s.logger.Warn("End.DX4 / End.DX6 SIDs were created with vrf_name, which they ignore: "+
 		"they do not look the decapsulated packet up in a VRF; use End.DT4 / End.DT6 for that",
+		zap.Strings("sids", sids))
+}
+
+// warnIgnoredGtp6dDiPolicy names the created End.M.GTP6.D.Di SIDs that
+// were given segments or a src_addr. Drop-In has no bound SR Policy
+// (buildGtp6dAux stores neither), so a GTP-U/IPv6 packet without an SRH is
+// not encapsulated by them as End.M.GTP6.D's would be. Such SIDs are
+// accepted because they forward today; the warning says that the fields do
+// nothing.
+func (s *SidFunctionServer) warnIgnoredGtp6dDiPolicy(created []*v1.SidFunction) {
+	var sids []string
+	for _, f := range created {
+		if f.GetAction() == v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_M_GTP6_D_DI &&
+			(len(f.GetSegments()) > 0 || !srcAddrOmitted(f.GetSrcAddr())) {
+			sids = append(sids, sidFunctionErrorIdentifier(f))
+		}
+	}
+	if len(sids) == 0 {
+		return
+	}
+	s.logger.Warn("End.M.GTP6.D.Di SIDs were created with segments or src_addr, which they ignore: "+
+		"Drop-In has no bound SR Policy; use End.M.GTP6.D to encapsulate GTP-U/IPv6 packets without an SRH",
 		zap.Strings("sids", sids))
 }
 
