@@ -292,7 +292,7 @@ control-plane plugin ([cplane-plugin.md](cplane-plugin.md)) の保存先と、1 
 | `enabled` | `true` | 登録を `path` に保存し、daemon の再起動後に戻す。`false` でも登録と実行はできる |
 | `native_enabled` | `true` | daemon に組み込んだ native controller の登録を許す |
 | `path` | `/var/lib/vinbero/cplane-plugins` | 登録の保存先。directory がなく作れないときも起動は止めず、store なしで動いて plugin の RPC を断る ([persistence.md](persistence.md)) |
-| `quotas.max_headend_entries` | `4096` | plugin ごとに、group を含む v4 と v6 の headend の key、MUP uplink、EVPN peer、MAC entry を合計する。共有する MUP gate と graceful restart のためだけに残している entry は数えない。負の値で無制限。1 回の宣言は 131072 件まで。quota にかかわらず、family ごとの数が headend map の容量 (`headendv4.capacity` / `headendv6.capacity`、既定 1024) を超える宣言は、書き込む前に拒否する |
+| `quotas.max_headend_entries` | `4096` | plugin ごとに、group を含む v4 と v6 の headend の key、MUP uplink、EVPN peer、MAC entry を合計する。共有する MUP gate と graceful restart のためだけに残している EVPN peer と MAC entry は数えない。負の値で無制限。1 回の宣言は 131072 件まで。quota にかかわらず、family ごとの数が headend map の容量 (`headendv4.capacity` / `headendv6.capacity`、既定 1024) を超える宣言は、書き込む前に拒否する |
 | `quotas.max_advertised_routes` | `4096` | 1 plugin が広告できる経路の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_local_sids` | `256` | 1 plugin が確保できる local SID の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | 読み込む WASM module の大きさの上限 |
