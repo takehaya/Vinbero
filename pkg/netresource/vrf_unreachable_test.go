@@ -888,3 +888,91 @@ func TestCreateVrf_RecordedTemplateNameIsNotMadeAgain(t *testing.T) {
 		t.Errorf("left the device %s (ifindex %d)", l.Attrs().Name, l.Attrs().Index)
 	}
 }
+
+// The repairs that the refusal of a gone template-named VRF gives work when
+// an IRB uses the VRF: an altname on a VRF device with the recorded table,
+// or the removal of the record together with the IRB records that name it,
+// from the state file or with the detach and the delete. Removing only the
+// VRF's record leaves the IRB record, which stops the start on the missing
+// device.
+func TestReconcile_RecordedTemplateNameRepairs(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	live := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "live-vtpl"}, Table: 210}
+	makeVrf := func() {
+		t.Helper()
+		if err := netlink.LinkAdd(live); err != nil {
+			t.Skipf("kernel lacks the vrf module: %v", err)
+		}
+		if err := netlink.LinkAddAltName(live, "rv%d"); err != nil {
+			t.Skipf("altname: %v", err)
+		}
+	}
+	makeVrf()
+	createVrfOrSkip(t, m, "rv%d", 210, true)
+	if _, err := m.CreateBridge("br-tpl", 100, nil, "red"); err != nil {
+		t.Fatalf("CreateBridge: %v", err)
+	}
+	if err := m.ConfigureIRB("br-tpl", "rv%d", "02:00:00:00:01:00", "10.10.0.1/24", "", "red", "asymmetric", true); err != nil {
+		t.Fatalf("ConfigureIRB: %v", err)
+	}
+	if err := netlink.LinkDel(live); err != nil {
+		t.Fatalf("LinkDel: %v", err)
+	}
+	saved, err := os.ReadFile(m.StatePath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// start loads the saved state with edit applied, as an operator's edit
+	// of the file would leave it.
+	start := func(edit func(*ManagedState)) *ResourceManager {
+		t.Helper()
+		if err := os.WriteFile(m.StatePath(), saved, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		r, err := NewResourceManager(m.StatePath(), zap.NewNop())
+		if err != nil {
+			t.Fatalf("NewResourceManager: %v", err)
+		}
+		if edit != nil {
+			edit(r.state)
+		}
+		return r
+	}
+	err = start(nil).Reconcile()
+	for _, want := range []string{"table 210", "irb-detach", "IRB record"} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Reconcile without the device: %v, want a refusal that names %q", err, want)
+		}
+	}
+	if err := start(func(s *ManagedState) { s.VRFs = nil }).Reconcile(); err == nil || !strings.Contains(err.Error(), "l3_vrf") {
+		t.Errorf("Reconcile without the VRF's record only: %v, want the IRB's l3_vrf lookup to fail", err)
+	}
+	if err := start(func(s *ManagedState) { s.VRFs, s.IRBs = nil, nil }).Reconcile(); err != nil {
+		t.Errorf("Reconcile without the VRF's record and its IRB records: %v", err)
+	}
+	makeVrf()
+	r := start(nil)
+	if err := r.Reconcile(); err != nil {
+		t.Fatalf("Reconcile with the altname on a VRF device with the recorded table: %v", err)
+	}
+	if err := netlink.LinkDel(live); err != nil {
+		t.Fatalf("LinkDel: %v", err)
+	}
+	if err := r.DeleteVrf("rv%d"); err == nil || !strings.Contains(err.Error(), "irb-detach") {
+		t.Errorf("DeleteVrf while the IRB uses the VRF: %v, want a refusal that names the IRB's detach", err)
+	}
+	if err := r.TeardownIRB("br-tpl"); err != nil {
+		t.Fatalf("TeardownIRB without the VRF device: %v", err)
+	}
+	if err := r.DeleteVrf("rv%d"); err != nil {
+		t.Fatalf("DeleteVrf after the IRB's detach: %v", err)
+	}
+	r, err = NewResourceManager(m.StatePath(), zap.NewNop())
+	if err != nil {
+		t.Fatalf("NewResourceManager: %v", err)
+	}
+	if err := r.Reconcile(); err != nil {
+		t.Errorf("Reconcile after the detach and the delete: %v", err)
+	}
+}

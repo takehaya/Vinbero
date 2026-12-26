@@ -230,7 +230,7 @@ func (m *ResourceManager) ensureBridgeInState(name string, bdID uint16, plan mem
 // device, so a failed create leaves nothing behind. Does not touch
 // ResourceManager state — caller is responsible for that.
 func (m *ResourceManager) createBridgeNetlink(name string, plan *memberPlan) (uint32, error) {
-	if err := refuseRecordedTemplateName("bridge", name); err != nil {
+	if err := refuseRecordedTemplateName("bridge", name, "a bridge device", "vinbero vrf bridge-detach"); err != nil {
 		return 0, err
 	}
 	bridge := &netlink.Bridge{
