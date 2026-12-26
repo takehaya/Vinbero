@@ -25,7 +25,7 @@ const (
 	sidArgBits     = 32
 	// sidArgOffset is the bit where the endpoint reads the argument: it
 	// compares the third 32-bit word of the destination address
-	// (plugin-opaque-session), so LOC:FUNC must be 64 bits long.
+	// (plugin-opaque-session).
 	sidArgOffset       = 64
 	maxGroupsPerCommit = 256
 )
@@ -392,6 +392,7 @@ type Controller struct {
 	view          *cplane.OpaqueRouteView
 	localSID      string
 	sidStructure  cplane.SIDStructure
+	sessions      []SessionSpec // sessions to advertise with this SID
 	agreedVer     uint8
 	advDirty      bool
 	dirtyPrefixes map[string]struct{}
@@ -423,8 +424,6 @@ const (
 	declLocalSID declKind = 1 << iota
 	declAdvertise
 	declHeadend
-	// declSIDLayout is a local SID whose argument the endpoint cannot read.
-	declSIDLayout
 )
 
 // NewFromConfigure starts the controller from the bytes the host passes to
@@ -522,7 +521,7 @@ func start(cfg Config, g cplane.Grants, inputErr error, client *cplane.Client, l
 		for i, arg := range cfg.unaccepted {
 			left[i] = strconv.FormatUint(uint64(arg), 10)
 		}
-		log(cplane.LogWarn, fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for %s",
+		log(cplane.LogWarn, fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; aux omits %s",
 			maxSessionArgs, someOf(left)))
 	}
 	c := &Controller{
@@ -611,9 +610,13 @@ func (c *Controller) trackEvents(events []cplane.Event) (sidUpdated, replayEnded
 				if ev.LocalSID.SID != "" {
 					c.awaitSID = false
 				}
-				if c.localSID != ev.LocalSID.SID || c.sidStructure != ev.LocalSID.SIDStructure || (c.redeclareAdv && ev.LocalSID.SID != "") {
+				changed := c.localSID != ev.LocalSID.SID || c.sidStructure != ev.LocalSID.SIDStructure
+				if changed {
 					c.localSID = ev.LocalSID.SID
 					c.sidStructure = ev.LocalSID.SIDStructure
+					c.sessions = c.sessionsForSID()
+				}
+				if changed || (c.redeclareAdv && ev.LocalSID.SID != "") {
 					c.redeclareAdv = false
 					sidUpdated = true
 				}
@@ -697,41 +700,45 @@ func (c *Controller) failed(kind declKind, msg string) {
 
 func (c *Controller) applied(kind declKind) { c.failing &^= kind }
 
-// sidReadable reports whether the endpoint reads the argument where a peer
-// writes it into the local SID: WithSIDArgument writes it after LOC:FUNC,
-// and the endpoint reads it at sidArgOffset. Advertising another SID would
-// draw traffic the endpoint drops, so it is logged once as an error and
-// the advertisements are withdrawn instead.
-func (c *Controller) sidReadable() bool {
+// Compute the same destination as a peer and compare the word read by
+// plugin-opaque-session against the entire aux, including prev_session_arg.
+// A layout we cannot model is not evidence that the endpoint drops traffic.
+func (c *Controller) sessionsForSID() []SessionSpec {
+	if c.localSID == "" || !c.cfg.advertises {
+		return nil
+	}
+	base, err := netip.ParseAddr(c.localSID)
+	if err != nil {
+		c.log(cplane.LogWarn, "opaque-session cannot check local SID: "+err.Error())
+		return c.cfg.LocalSessions
+	}
 	st := c.sidStructure
-	at := int(st.LocatorBlockLen) + int(st.LocatorNodeLen) + int(st.FunctionLen)
-	if at == sidArgOffset && st.ArgumentLen >= sidArgBits && st.TranspositionLen == 0 && st.TranspositionOffset == 0 {
-		c.applied(declSIDLayout)
-		return true
+	var kept []SessionSpec
+	var dropped []string
+	for _, s := range c.cfg.LocalSessions {
+		dst, err := cplane.WithSIDArgument(base, st, sidArgBits, uint64(s.SessionArg))
+		if err != nil {
+			c.log(cplane.LogWarn, "opaque-session cannot check endpoint word: "+err.Error())
+			return c.cfg.LocalSessions
+		}
+		addr := dst.As16()
+		word := binary.BigEndian.Uint32(addr[sidArgOffset/8:])
+		if slices.Contains(c.cfg.args, word) {
+			kept = append(kept, s)
+		} else {
+			dropped = append(dropped, fmt.Sprintf("%s (argument %d, word %d)", s.parsed, s.SessionArg, word))
+		}
 	}
-	if c.failing&declSIDLayout == 0 {
-		c.log(cplane.LogError, fmt.Sprintf("opaque-session local SID %s has SID structure %d/%d/%d/%d (block/node/function/argument): "+
-			"the endpoint reads the %d-bit argument at bit %d, so its locator needs block, node and function lengths that add up to %d; "+
-			"not advertising the local sessions",
-			c.localSID, st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen, st.ArgumentLen, sidArgBits, sidArgOffset, sidArgOffset))
+	if len(dropped) > 0 {
+		c.log(cplane.LogWarn, fmt.Sprintf("opaque-session local SID %s structure %d/%d/%d/%d: endpoint rejects the word at bit %d for %s; omitting these sessions",
+			c.localSID, st.LocatorBlockLen, st.LocatorNodeLen, st.FunctionLen, st.ArgumentLen, sidArgOffset, someOf(dropped)))
 	}
-	c.failing |= declSIDLayout
-	return false
+	return kept
 }
 
 func (c *Controller) reconcileAdvertise() {
-	if c.localSID == "" || !c.cfg.advertises || !c.sidReadable() {
-		if err := c.client.ApplyAdvertise(nil); err != nil {
-			c.advDirty = !errors.Is(err, cplane.ErrBeginRefused)
-			c.failed(declAdvertise, "opaque-session withdraw: "+err.Error())
-			return
-		}
-		c.advDirty = false
-		c.applied(declAdvertise)
-		return
-	}
-	routes := make([]cplane.AdvertisedRoute, 0, len(c.cfg.LocalSessions))
-	for _, s := range c.cfg.LocalSessions {
+	routes := make([]cplane.AdvertisedRoute, 0, len(c.sessions))
+	for _, s := range c.sessions {
 		nlri, err := EncodeOpaqueSessionNLRI(OpaqueSessionNLRI{
 			Prefix:     s.parsed,
 			MinVer:     c.cfg.MinVer,

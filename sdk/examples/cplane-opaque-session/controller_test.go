@@ -802,7 +802,7 @@ func TestController_TooManySessionArguments(t *testing.T) {
 	}
 	// The warning names a few and counts the rest: the host refuses a log
 	// line longer than 4096 bytes.
-	want := fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; dropping traffic for 64, 65, 66, 67, 68, 69, 70, 71 and %d more",
+	want := fmt.Sprintf("opaque-session the endpoint accepts at most %d session arguments; aux omits 64, 65, 66, 67, 68, 69, 70, 71 and %d more",
 		maxSessionArgs, extra-maxLogged)
 	if !slices.Contains(warnings, want) {
 		t.Errorf("warnings %q, want %q", warnings, want)
@@ -836,16 +836,14 @@ func TestController_AdvertisesAfterEveryLocalSIDDeclaration(t *testing.T) {
 	}
 }
 
-// The endpoint reads the session argument at bit 64 of the destination. A
-// local SID on a locator whose LOC:FUNC is not 64 bits long would draw
-// traffic the endpoint drops, so the controller withdraws the advertisements
-// and says why once, until a SID it can use arrives.
+// The /80 layout puts zero in the endpoint word for this session.
+// The next SID event restores the normal /64 layout at the same address.
 func TestController_DoesNotAdvertiseASIDTheEndpointCannotRead(t *testing.T) {
 	host := newFakeHost()
-	var errs []string
+	var warnings []string
 	log := func(level cplane.LogLevel, msg string) {
-		if level == cplane.LogError {
-			errs = append(errs, msg)
+		if level == cplane.LogWarn {
+			warnings = append(warnings, msg)
 		}
 	}
 	ctrl, err := NewController([]byte(retryConfig), testGrants, &cplane.Client{Host: host}, log)
@@ -862,11 +860,42 @@ func TestController_DoesNotAdvertiseASIDTheEndpointCannotRead(t *testing.T) {
 	if len(host.last[cplane.Advertise]) != 0 {
 		t.Fatal("advertised the SID at the end of a replay")
 	}
-	if len(errs) != 1 || !strings.Contains(errs[0], "48/16/16/32") || !strings.Contains(errs[0], "bit 64") {
-		t.Fatalf("errors = %q, want one naming the structure and bit 64", errs)
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "48/16/16/32") || !strings.Contains(warnings[0], "bit 64") {
+		t.Fatalf("warnings = %q, want one naming the structure and bit 64", warnings)
 	}
 	ctrl.Update([]cplane.Event{sidEvent("fd00:100:0:10::")})
 	if len(host.last[cplane.Advertise]) == 0 {
 		t.Fatal("did not advertise a SID with a 64-bit LOC:FUNC")
+	}
+}
+
+// After a /56, argument 1 puts 256 in the endpoint word, which is
+// accepted during rotation. Argument 2 puts 512 there, which is not.
+func TestController_EndpointWord(t *testing.T) {
+	h := newFakeHost()
+	cfg := withKeys(t, map[string]string{"local_sessions": `[
+		{"prefix":"10.1.0.0/24","session_arg":0},
+		{"prefix":"10.1.1.0/24","session_arg":1},
+		{"prefix":"10.1.2.0/24","session_arg":2}]`}, `"initial_agreed_ver":1,"prev_session_arg":256,`)
+	var warnings []string
+	c, err := NewController([]byte(cfg), testGrants, &cplane.Client{Host: h}, func(level cplane.LogLevel, msg string) {
+		if level == cplane.LogWarn {
+			warnings = append(warnings, msg)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := sidEvent("fd00:100:0:100::")
+	ev.LocalSID.SIDStructure.FunctionLen = 8
+	c.Update([]cplane.Event{ev})
+	c.Update(bgpReplay())
+	for i := range 3 {
+		if bytes.Contains(h.last[cplane.Advertise], []byte{10, 1, byte(i), 0, 24}) != (i < 2) {
+			t.Errorf("session %d in %x", i, h.last[cplane.Advertise])
+		}
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "10.1.2.0/24") {
+		t.Fatalf("warnings %v", warnings)
 	}
 }
