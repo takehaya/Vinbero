@@ -230,7 +230,7 @@ tc モードの BD では、kernel の bridge の FDB を `fdb_map` に写し、
 
 attachment circuit が動かなくなったとき（carrier を失ったときや down にされたとき）や、その interface が削除されたときは、どちらのモードの BD でも、vinberod はその port で学習した MAC をすぐに `fdb_map` から消し、RT2 を取り下げます。kernel の bridge が転送をやめた port を flush するのと同じです。xdp モードの BD ではこれをする bridge がなく、それらの MAC は ageing まで残り、ほかの PE がそれらに送ったフレームは失われていました。static のエントリー (削除された interface のものは前述のとおり消えます)、route が書いたエントリー、tc モードの BD で bridge がその port にまだ持っているエントリーは残ります。bridge は carrier を失っても static のエントリーを残し、動的なエントリーは自分で消して通知するからです。bridge がその MAC を別の port に持っているときは消します。ホストが bridge に見えないまま失われた port に移ったので、bridge が古い port の MAC を消しても、`fdb_map` のエントリーと RT2 は残るためです。また動くようになった circuit は、次のフレームから MAC を学習します。link の監視は XDP を attach した interface について、続けて届いた link の通知を処理し終えるたびに、それぞれの interface の状態を読み直してから、その間に失われた port をまとめて 1 回の `fdb_map` の走査で確かめます。1 分ごとにも確かめるので、見落とした喪失もそのときに拾います。FDB の監視が動き出す前と、走査が失敗した後は、次の走査か 1 分ごとの確認まで消すのを待ちます。
 
-interface を残したまま `hl2 delete` や `hl2 flush` で消した circuit も、FDB の監視が動いていれば、その port がその BD で学習した MAC を同じように消します。port は動き続けるので、以前はほかに消すものがなく ageing まで残り、ほかの PE がそれらに送ったフレームは、どの circuit も受け持たない port から出ていっていました。その port がほかの BD の circuit のために学習した MAC は残ります。同じ BD のほかの circuit がその port に残っている間は、その BD の MAC もその port に残ります。`fdb_map` からは、どちらの circuit が学習したかがわからないためです。
+interface を残したまま `hl2 delete` や `hl2 flush` で消した回線と、`hl2 create` で別の BD の回線に置き換えた回線も、FDB の監視が動いていれば、その port がその回線の BD で学習した MAC を同じように消します。port は動き続けるので、以前はほかに消すものがなく ageing まで残り、ほかの PE がそれらに送ったフレームは、どの回線も受け持たない port から出ていっていました。その port がほかの BD の回線のために学習した MAC は残ります。同じ BD のほかの回線がその port に残っている間は、その BD の MAC もその port に残ります。`fdb_map` からは、どちらの回線が学習したかがわからないためです。
 
 ## 設定例
 

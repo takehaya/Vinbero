@@ -163,28 +163,47 @@ func indexOfCircuit(recs []netresource.ManagedL2Circuit, ifindex uint32, vlan ui
 	})
 }
 
+// otherCircuitOfBD reports whether recs has a circuit of bridge domain bd on
+// the port other than the one of vlan. fdb_map does not tell which circuit
+// of a port learned a MAC: while another circuit of the bridge domain stays
+// on the port, its MACs stay.
+func otherCircuitOfBD(recs []netresource.ManagedL2Circuit, ifindex uint32, vlan, bd uint16) bool {
+	return slices.ContainsFunc(recs, func(r netresource.ManagedL2Circuit) bool {
+		return r.Ifindex == ifindex && r.VLAN != vlan && r.BdID == bd
+	})
+}
+
 // Create writes the circuit and saves it. The entry it replaces, if any, is
 // read first: when the write, the check that the interface still exists or
 // the save fails, the map gets that entry back, so a failed create changes
 // neither the map nor the state file. The caller passes the circuits a
 // request created to CheckCreated, which logs those that are part of a
-// bridge-domain setup the data plane cannot serve (l2_setup_check.go).
+// bridge-domain setup the data plane cannot serve (l2_setup_check.go). A
+// circuit that replaces one of another bridge domain removes the MACs learned
+// on the port in that bridge domain (forgetMACs), as Delete does.
 func (c *L2Circuits) Create(ckt L2Circuit) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.createLocked(ckt)
+	left, err := c.createLocked(ckt)
+	c.mu.Unlock()
+	if left != 0 && c.forgetMACs != nil {
+		c.forgetMACs(map[circuitBD]struct{}{{ckt.Link.Ifindex, left}: {}})
+	}
+	return err
 }
 
-func (c *L2Circuits) createLocked(ckt L2Circuit) error {
+// createLocked is Create under the lock. It returns the bridge domain the
+// circuit left, whose MACs on the port are to go: that of the entry it
+// replaced, when it is another and no other circuit of it stays on the port.
+func (c *L2Circuits) createLocked(ckt L2Circuit) (uint16, error) {
 	ifindex, vlan := ckt.Link.Ifindex, ckt.VLAN
 	prev, err := c.maps.GetHeadendL2(ifindex, vlan)
 	if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-		return fmt.Errorf("read the entry the circuit replaces: %w", err)
+		return 0, fmt.Errorf("read the entry the circuit replaces: %w", err)
 	}
 	var prevESI [bpf.ESILen]byte
 	if prev != nil {
 		if prevESI, err = c.maps.GetHeadendL2Esi(ifindex, vlan); err != nil {
-			return fmt.Errorf("read the ESI of the entry the circuit replaces: %w", err)
+			return 0, fmt.Errorf("read the ESI of the entry the circuit replaces: %w", err)
 		}
 	}
 	undo := func(cause error) error {
@@ -200,7 +219,7 @@ func (c *L2Circuits) createLocked(ckt L2Circuit) error {
 		return cause
 	}
 	if err := c.maps.CreateHeadendL2(ifindex, vlan, ckt.Entry, ckt.ESI); err != nil {
-		return undo(err)
+		return 0, undo(err)
 	}
 	// The interface can vanish between the lookup and the write, and the
 	// link watcher would then not see the entry. A rename the watcher
@@ -208,14 +227,21 @@ func (c *L2Circuits) createLocked(ckt L2Circuit) error {
 	// interface has now. Another hardware address on the ifindex is another
 	// interface that took it, and counts as the old one gone.
 	if link, found, err := c.linkByIndex(ifindex); err == nil && (!found || !bytes.Equal(link.MAC, ckt.Link.MAC)) {
-		return undo(ErrL2InterfaceGone)
+		return 0, undo(ErrL2InterfaceGone)
 	} else if err == nil {
 		ckt.Link.Name = link.Name
 	}
+	var left uint16
+	if prev != nil && prev.BdId != ckt.Entry.BdId {
+		left = prev.BdId
+	}
 	if c.store == nil {
-		return nil
+		return left, nil
 	}
 	recs := c.store.L2Circuits()
+	if otherCircuitOfBD(recs, ifindex, vlan, left) {
+		left = 0
+	}
 	rec := circuitRecord(ckt)
 	if i := indexOfCircuit(recs, ifindex, vlan); i >= 0 {
 		recs[i] = rec
@@ -223,9 +249,9 @@ func (c *L2Circuits) createLocked(ckt L2Circuit) error {
 		recs = append(recs, rec)
 	}
 	if err := c.store.SaveL2Circuits(recs); err != nil {
-		return undo(fmt.Errorf("the circuit is not created: %w", err))
+		return 0, undo(fmt.Errorf("the circuit is not created: %w", err))
 	}
-	return nil
+	return left, nil
 }
 
 // Delete removes the circuit of an interface and VLAN. A saved circuit is
@@ -278,11 +304,7 @@ func (c *L2Circuits) deleteOne(ifindex uint32, vlan uint16) (uint16, error) {
 	if i < 0 {
 		return bd, nil
 	}
-	// fdb_map does not tell which circuit of a port learned a MAC: while
-	// another circuit of the bridge domain stays on the port, its MACs stay.
-	if slices.ContainsFunc(recs, func(r netresource.ManagedL2Circuit) bool {
-		return r.Ifindex == ifindex && r.VLAN != vlan && r.BdID == bd
-	}) {
+	if otherCircuitOfBD(recs, ifindex, vlan, bd) {
 		bd = 0
 	}
 	recs = slices.Delete(recs, i, i+1)

@@ -585,3 +585,28 @@ func TestDeleteForgetsTheMACsOfItsBridgeDomainOnItsPort(t *testing.T) {
 		t.Errorf("forgot %v, want %v", forgot, want)
 	}
 }
+
+// A create that replaces a circuit by one of another bridge domain removes
+// the MACs of the old bridge domain on the port, unless another circuit of
+// it stays there; a create in the same bridge domain removes none.
+func TestCreateInAnotherBridgeDomainForgetsTheOldOnesMACs(t *testing.T) {
+	l := LinkID{Name: "veth0", Ifindex: 7, MAC: macA}
+	c, _, _ := newTestCircuits(map[uint32]LinkID{7: l})
+	var forgot []map[circuitBD]struct{}
+	c.forgetMACs = func(gone map[circuitBD]struct{}) { forgot = append(forgot, gone) }
+	for _, ckt := range []L2Circuit{
+		circuitOn(l, 10, 100, [bpf.ESILen]byte{}),
+		circuitOn(l, 10, 100, [bpf.ESILen]byte{}), // same bridge domain
+		circuitOn(l, 20, 300, [bpf.ESILen]byte{}),
+		circuitOn(l, 30, 300, [bpf.ESILen]byte{}),
+		circuitOn(l, 30, 200, [bpf.ESILen]byte{}), // VLAN 20 of BD 300 stays
+		circuitOn(l, 10, 200, [bpf.ESILen]byte{}), // leaves BD 100
+	} {
+		if err := c.Create(ckt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if want := []map[circuitBD]struct{}{{{7, 100}: {}}}; !reflect.DeepEqual(forgot, want) {
+		t.Errorf("forgot %v, want %v", forgot, want)
+	}
+}
