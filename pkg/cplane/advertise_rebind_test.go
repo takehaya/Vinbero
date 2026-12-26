@@ -2706,3 +2706,18 @@ func TestATakeoverKeepsAUnicastRouteWaitingForItsLocator(t *testing.T) {
 		t.Fatalf("after registering locator got %d routes, want one", got)
 	}
 }
+
+func TestAFailedAdvertiseUpdateCountsAsWaiting(t *testing.T) {
+	ops, set, _ := advertiseOps(t, NewLeases())
+	r := declaredVPNRoute("10.0.8.0/24")
+	if err := declareAdvertise(t, ops, r); err != nil {
+		t.Fatal(err)
+	}
+	set.adv.(*fakeAdvertiser).failOn = r.Prefix
+	r.NextHop = "2001:db8::2"
+	err := declareAdvertise(t, ops, r)
+	var waiting *RoutesWaitingError
+	if !errors.As(err, &waiting) || waiting.Waiting != 1 {
+		t.Fatalf("wanted one update waiting, got %v", err)
+	}
+}

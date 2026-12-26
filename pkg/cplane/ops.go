@@ -2470,7 +2470,7 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode reconcil
 		errs = append(errs, err)
 	}
 	if mode.fromDecl && p.advertiseDeclHeld {
-		p.noteAdvertiseWaiting(mode, len(p.advertiseDecl)-countDeclaredLive(p.advertiseDecl, now))
+		p.noteAdvertiseWaiting(mode, len(p.advertiseDecl)-countResolvedLive(keep, now))
 		p.noteSIDsBoundLocked(now)
 		p.advertiseWaitReason = errors.Join(waits...)
 	}
@@ -2499,6 +2499,22 @@ func (p *PluginOps) noteAdvertiseWaiting(mode reconcileMode, waiting int) {
 	p.mu.Lock()
 	p.advertiseWaiting = waiting
 	p.mu.Unlock()
+}
+
+// A failed update leaves an older value on the wire, sometimes at the
+// same key. Only the exact route the host resolved satisfies the declaration.
+func countResolvedLive(keep, live []AdvertisedRoute) int {
+	on := make(map[string]AdvertisedRoute, len(live))
+	for _, r := range live {
+		on[r.key()] = r
+	}
+	n := 0
+	for _, r := range keep {
+		if h, ok := on[r.key()]; ok && reflect.DeepEqual(h, r) {
+			n++
+		}
+	}
+	return n
 }
 
 // countDeclaredLive counts the declared routes on the wire, by the route
