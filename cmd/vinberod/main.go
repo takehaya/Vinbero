@@ -1979,7 +1979,7 @@ func seedAndLoadVRFs(cfg config.VRFsConfig, mgr *vrf.Manager, resMgr *netresourc
 	if err := seedVrfIRBs(resMgr, mgr); err != nil {
 		return fmt.Errorf("vrf: %w", err)
 	}
-	if err := loadVRFs(cfg, mgr, resMgr, resMgr, resMgr, lg); err != nil {
+	if err := loadVRFs(cfg, mgr, resMgr, resMgr, netresource.BootIRBOps{ResourceManager: resMgr}, lg); err != nil {
 		return fmt.Errorf("vrf: %w", err)
 	}
 	return restoreVRFPolicy(cfg, mgr, resMgr, lg)

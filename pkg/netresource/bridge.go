@@ -254,11 +254,14 @@ func (m *ResourceManager) createBridgeNetlink(name string, plan *memberPlan) (ui
 // that tests can make the listing fail.
 var listLinks = listLinksRetried
 
+// linkDump is netlink.LinkList; tests replace it to interrupt the listing.
+var linkDump = netlink.LinkList
+
 func listLinksRetried() ([]netlink.Link, error) {
 	var err error
 	for range dumpAttempts {
 		var links []netlink.Link
-		if links, err = netlink.LinkList(); !errors.Is(err, netlink.ErrDumpInterrupted) {
+		if links, err = linkDump(); !errors.Is(err, netlink.ErrDumpInterrupted) {
 			return links, err
 		}
 	}

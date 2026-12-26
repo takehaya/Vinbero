@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/vishvananda/netlink"
@@ -474,6 +475,44 @@ func TestReconcileConfigChangesOptOut(t *testing.T) {
 	wantUnreachable(t, 100, 1)
 }
 
+// A VRF device renamed outside Vinbero can keep its VRF name as an altname.
+// The release that an opt-out makes must still know the device as its own:
+// it is not an unmanaged device that keeps the routes, so they go and the
+// table opens.
+func TestReconcileConfigChangesOptOutOfARenamedVrfDevice(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	createVrfOrSkip(t, m, "vrf-r", 100, false)
+	wantUnreachable(t, 100, 1)
+	link, err := netlink.LinkByName("vrf-r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetName(link, "vrf-blue"); err != nil {
+		t.Fatalf("rename the VRF device: %v", err)
+	}
+	link, err = netlink.LinkByName("vrf-blue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkAddAltName(link, "vrf-r"); err != nil {
+		t.Fatalf("keep the VRF name as an altname: %v", err)
+	}
+
+	m2, err := NewResourceManager(m.statePath, zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2.SetConfigUnreachableDefault(map[string]bool{"vrf-r": true})
+	if err := m2.Reconcile(); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	wantUnreachable(t, 100, 0)
+	if got, _ := m2.GetVrfByName("vrf-r"); !got.OptedOut() || len(got.UnreachableDefaultAdded) != 0 {
+		t.Errorf("state = %+v, want opted out with nothing added", got)
+	}
+}
+
 // The state records the setting under no_unreachable_default and leaves it
 // out while undecided; the added families round-trip. Unprivileged.
 func TestManagedVrfUnreachableDefaultState(t *testing.T) {
@@ -554,6 +593,53 @@ func TestEnsureUnreachableDefaultWithoutIPv6(t *testing.T) {
 	}
 	if len(removed) != 1 || removed[0] != "0.0.0.0/0" {
 		t.Errorf("removed = %v, want the IPv4 route taken back", removed)
+	}
+}
+
+// A VRF device listing the kernel interrupts (a link changed while it ran)
+// is tried again, so a port coming or going does not fail the delete or the
+// start that reads the devices of a table.
+func TestListVrfDevicesRetriesInterruptedDump(t *testing.T) {
+	orig := linkDump
+	t.Cleanup(func() { linkDump = orig })
+	calls := 0
+	linkDump = func() ([]netlink.Link, error) {
+		calls++
+		if calls == 1 {
+			return nil, netlink.ErrDumpInterrupted
+		}
+		return []netlink.Link{&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "vrf-i"}, Table: 100}}, nil
+	}
+	got, err := listVrfDevices()
+	if err != nil {
+		t.Fatalf("listVrfDevices after an interrupted dump: %v", err)
+	}
+	if len(got) != 1 || got[0].Attrs().Name != "vrf-i" {
+		t.Errorf("devices = %+v, want vrf-i", got)
+	}
+	if calls < 2 {
+		t.Errorf("the listing ran %d times, want it tried again", calls)
+	}
+}
+
+// A VRF delete lists the VRF devices before it deletes the device: while the
+// kernel keeps interrupting that listing, the delete fails with the device
+// still there, ready to be retried.
+func TestDeleteVrfKeepsTheDeviceWhenTheVrfListingIsInterrupted(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	createVrfOrSkip(t, m, "vrf-d", 100, false)
+	orig := listLinks
+	t.Cleanup(func() { listLinks = orig })
+	listLinks = func() ([]netlink.Link, error) { return nil, netlink.ErrDumpInterrupted }
+	if err := m.DeleteVrf("vrf-d"); err == nil {
+		t.Fatal("DeleteVrf with every VRF device listing interrupted: want an error")
+	}
+	if _, err := netlink.LinkByName("vrf-d"); err != nil {
+		t.Fatalf("the VRF device was deleted though the listing failed: %v", err)
+	}
+	if _, ok := m.GetVrfByName("vrf-d"); !ok {
+		t.Error("the VRF record was dropped though the device was kept")
 	}
 }
 
@@ -678,7 +764,103 @@ func TestReconcileConfigOnAnotherTableKeepsRecordSetting(t *testing.T) {
 	if got, _ := m2.GetVrfByName("vrf-mv"); got.OptedOut() || len(got.UnreachableDefaultAdded) != 2 {
 		t.Errorf("record = %+v, want it not opted out and still owning both routes", got)
 	}
-	if _, err := m2.CreateVrf("vrf-mv", 200, nil, nil, true); err == nil {
-		t.Error("the config's VRF on table 200: want it refused")
+	if _, err := m2.CreateVrf("vrf-mv", 200, nil, nil, true); err == nil || !strings.Contains(err.Error(), "vinbero vrf delete --name vrf-mv") {
+		t.Errorf("table and opt-out both changed: got %v, want the table repair steps", err)
+	}
+}
+
+// Another manager can put a VRF on the table while DeleteVrf is saving
+// the addresses of the ports that will lose their master.
+func TestDeleteVrfRechecksTableUsersAfterPreflight(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	port := addDummy(t, "port1")
+	if _, err := m.CreateVrf("blue", 100, []string{"port1"}, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	wantUnreachable(t, 100, 1)
+	orig := addrDump
+	t.Cleanup(func() { addrDump = orig })
+	added := false
+	addrDump = func(idx, family int) ([]netlink.Addr, error) {
+		if !added && idx == port.Attrs().Index {
+			if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "outside"}, Table: 100}); err != nil {
+				t.Fatal(err)
+			}
+			added = true
+		}
+		return orig(idx, family)
+	}
+	if err := m.DeleteVrf("blue"); err != nil {
+		t.Fatal(err)
+	}
+	if !added {
+		t.Fatal("DeleteVrf did not read the port's addresses")
+	}
+	wantUnreachable(t, 100, 1)
+}
+
+func TestDeleteVrfKeepsOwnershipWhenRecheckFails(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	createVrfOrSkip(t, m, "blue", 100, false)
+	before, _ := m.GetVrfByName("blue")
+	orig := listVrfDevices
+	t.Cleanup(func() { listVrfDevices = orig })
+	calls := 0
+	listVrfDevices = func() ([]*netlink.Vrf, error) {
+		calls++
+		if calls == 2 {
+			return nil, netlink.ErrDumpInterrupted
+		}
+		return orig()
+	}
+	if err := m.DeleteVrf("blue"); !errors.Is(err, netlink.ErrDumpInterrupted) {
+		t.Fatalf("delete with failed recheck: got %v, want interrupted dump", err)
+	}
+	if _, err := netlink.LinkByName("blue"); !errors.As(err, &netlink.LinkNotFoundError{}) {
+		t.Fatalf("expected the VRF device to be gone, got %v", err)
+	}
+	if got, ok := m.GetVrfByName("blue"); !ok || !slices.Equal(got.UnreachableDefaultAdded, before.UnreachableDefaultAdded) {
+		t.Fatalf("lost route ownership after failed recheck: %+v", got)
+	}
+	wantUnreachable(t, 100, 1)
+	if err := m.DeleteVrf("blue"); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	wantUnreachable(t, 100, 0)
+}
+
+func TestDeleteVrfIgnoresNamesRecordedOnAnotherTable(t *testing.T) {
+	for _, name := range []string{"red", "outside"} {
+		t.Run(name, func(t *testing.T) {
+			withTestNetns(t)
+			m := newTestManager(t)
+			createVrfOrSkip(t, m, "blue", 100, false)
+			createVrfOrSkip(t, m, "red", 200, false)
+			red, err := netlink.LinkByName("red")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := netlink.LinkDel(red); err != nil {
+				t.Fatal(err)
+			}
+			// An unmanaged VRF on blue's table takes red's primary name
+			// or uses it as an altname. Neither makes it the recorded red.
+			d := &netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: name}, Table: 100}
+			if err := netlink.LinkAdd(d); err != nil {
+				t.Fatal(err)
+			}
+			if name != "red" {
+				if err := netlink.LinkAddAltName(d, "red"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantUnreachable(t, 100, 1)
+			if err := m.DeleteVrf("blue"); err != nil {
+				t.Fatal(err)
+			}
+			wantUnreachable(t, 100, 1)
+		})
 	}
 }

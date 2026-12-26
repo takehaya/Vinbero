@@ -51,6 +51,15 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 	if err := checkVrfTable(tableID); err != nil {
 		return 0, fmt.Errorf("VRF %s: %w", name, err)
 	}
+	// Reconcile ignores a config opt-out on a different table. Report
+	// the table mismatch first so the repair still works if both changed.
+	tracked, recorded := m.GetVrfByName(name)
+	if recorded && tracked.TableID != tableID {
+		return 0, fmt.Errorf("VRF %s is tracked with table %d, requested %d. "+
+			"To change tables, start with table %d in the config, remove all references to %s, "+
+			"run vinbero vrf delete --name %s, then change the config to table %d and restart",
+			name, tracked.TableID, tableID, tracked.TableID, name, name, tableID)
+	}
 	if err := m.checkUnreachableDefault(name, noUnreachableDefault); err != nil {
 		return 0, err
 	}
@@ -59,12 +68,7 @@ func (m *ResourceManager) CreateVrf(name string, tableID uint32, members []strin
 		return 0, err
 	}
 	existing, self := existingDevice(name)
-	if tracked, ok := m.GetVrfByName(name); ok {
-		// Also when a device on the requested table has taken the name: the
-		// recorded members and unreachable default belong to the other one.
-		if tracked.TableID != tableID {
-			return 0, fmt.Errorf("VRF %s is tracked with table %d, requested %d (delete it first to change tables)", name, tracked.TableID, tableID)
-		}
+	if recorded {
 		if err := m.planRecorded(&plan, name, self, tracked.Members, false); err != nil {
 			return 0, fmt.Errorf("VRF %s: %w", name, err)
 		}
@@ -210,6 +214,14 @@ func (m *ResourceManager) DeleteVrf(name string) error {
 			m.logger.Warn("link with this name is not a VRF device; removing state entry only",
 				zap.String("name", name), zap.String("type", link.Type()))
 			break
+		}
+		if tracked, ok := m.GetVrfByName(name); ok && len(tracked.UnreachableDefaultAdded) > 0 {
+			// Check that we can list devices before touching the VRF.
+			// Release must list them again: another VRF may join the
+			// table while we save and restore port addresses.
+			if _, err := listVrfDevices(); err != nil {
+				return fmt.Errorf("list VRF devices before deleting VRF %s: %w", name, err)
+			}
 		}
 		// The kernel releases the ports with the device, which takes
 		// their IPv6 addresses off as an enslave does (keepIPv6Addrs).
