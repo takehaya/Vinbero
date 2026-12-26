@@ -120,12 +120,19 @@ func TestIRB_StartListsTheAddressesOnce(t *testing.T) {
 		}
 	}
 
-	if err := m2.ConfigureIRB(fmt.Sprintf("br%d", 100+irbs), "tenant-a", "02:00:00:00:01:ff",
+	newBr, _ := netlink.LinkByName(fmt.Sprintf("br%d", 100+irbs))
+	beforeAttach := perLink()
+	if err := m2.ConfigureIRB(newBr.Attrs().Name, "tenant-a", "02:00:00:00:01:ff",
 		"10.10.99.1/24", "2001:db8:99::1/64", "evi-new", "asymmetric", false); err != nil {
 		t.Fatalf("ConfigureIRB: %v", err)
 	}
 	if got := host(); got != 1 {
 		t.Errorf("an attach dumped the addresses of every link (%d dumps after the start's one)", got-1)
+	}
+	for idx, n := range perLink() {
+		if idx != newBr.Attrs().Index && n != beforeAttach[idx] {
+			t.Errorf("the attach of %s listed the addresses of ifindex %d", newBr.Attrs().Name, idx)
+		}
 	}
 }
 
@@ -187,8 +194,9 @@ func TestDumpLinkAddrsMatchesAddrList(t *testing.T) {
 				}
 				return fmt.Sprint(v)
 			}
+			// DAD may end between the two reads, so TENTATIVE is not compared.
 			out = append(out, fmt.Sprintf("%s peer=%v flags=%#x scope=%d label=%q bcast=%v lft=%s/%s",
-				a.IPNet, a.Peer, a.Flags, a.Scope, a.Label, a.Broadcast, lft(a.ValidLft), lft(a.PreferedLft)))
+				a.IPNet, a.Peer, a.Flags&^unix.IFA_F_TENTATIVE, a.Scope, a.Label, a.Broadcast, lft(a.ValidLft), lft(a.PreferedLft)))
 		}
 		slices.Sort(out)
 		return out
