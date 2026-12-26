@@ -632,7 +632,7 @@ func (d *inputDelivery) holdRoute(ev *v1.PluginEvent, key sdk.BGPPathKey, contex
 // identity, so the plugin cannot keep the payload it no longer receives.
 // When the event is an update that took the path out of every context, its
 // opaque NLRI is the new path's, which the plugin may not see, and is left
-// out; a BGP withdraw's is the NLRI being removed and is kept.
+// out; a BGP withdraw's is the one the peer sent in it and is kept.
 func (d *inputDelivery) releaseRoute(ev *v1.PluginEvent, key sdk.BGPPathKey) *v1.PluginEvent {
 	delete(d.held, key)
 	r := ev.Route

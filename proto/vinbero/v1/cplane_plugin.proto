@@ -103,7 +103,8 @@ message PluginRoute {
   string next_hop = 9;
   // RouteTargets attached to the route.
   repeated string route_targets = 10;
-  // Color from the Color extended community, 0 when absent.
+  // Color from the Color extended community of a VPN, SR Policy, opaque,
+  // or EVPN RT2 or RT5 route; 0 when absent or for any other route.
   uint32 color = 11;
   // MAC and IpAddr are set for EVPN MAC/IP routes.
   string mac = 12;

@@ -360,7 +360,8 @@ type PluginRoute struct {
 	NextHop string `protobuf:"bytes,9,opt,name=next_hop,json=nextHop,proto3" json:"next_hop,omitempty"`
 	// RouteTargets attached to the route.
 	RouteTargets []string `protobuf:"bytes,10,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`
-	// Color from the Color extended community, 0 when absent.
+	// Color from the Color extended community of a VPN, SR Policy, opaque,
+	// or EVPN RT2 or RT5 route; 0 when absent or for any other route.
 	Color uint32 `protobuf:"varint,11,opt,name=color,proto3" json:"color,omitempty"`
 	// MAC and IpAddr are set for EVPN MAC/IP routes.
 	Mac    string `protobuf:"bytes,12,opt,name=mac,proto3" json:"mac,omitempty"`
