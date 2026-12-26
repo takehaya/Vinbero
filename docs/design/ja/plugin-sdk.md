@@ -392,7 +392,7 @@ SDK は次の well-known typedef/struct を提供しており、encoder はこ�
 
 SDK の prefix 型には `{"prefix_len": 24, "addr": "10.0.0.0"}` の形も使えます。両方の field が必須で、`prefix_len` は IPv4 で 32、IPv6 で 128 までです。`addr` は field の型のとおりに書くので、`vinbero_ipv4_t` / `vinbero_ipv6_t` でなく `__u8` の配列で宣言した `addr` には hex で書きます (`"0a000000"`)。
 
-JSON の payload は 1 つの object です。`null` と、object の後ろに続くデータは拒否します。省いた field は 0 になるので、すべて 0 に戻すときは `{}` を渡します。BTF の JSON encoder が扱うのは struct、配列、typedef、`const` / `volatile`、プレーン整数、上の SDK 型で、`enum`、`union`、pointer、bitfield の member は拒否します (`pkg/server/plugin_aux_encode.go`)。`enum`、`union`、pointer を含む `<program>_aux` でも登録は通るので、`--plugin-aux-hex` (`plugin_aux_raw`) で渡すか、JSON を使うなら `enum` を固定幅の整数 (`__u8`、`__u32`) で宣言してください。
+JSON の payload は 1 つの object です。`null` と、object の後ろに続くデータは拒否します。省いた field は 0 になるので、すべて 0 に戻すときは `{}` を渡します。BTF の JSON encoder が扱うのは struct、配列、typedef、`const` / `volatile`、1・2・4・8 byte の整数、上の SDK 型です (`pkg/server/plugin_aux_encode.go`)。`enum`、`union`、pointer、bitfield の member は拒否しますが、省いた `enum`、`union`、pointer の member は encode しないので、それらを省く限り JSON でも使えます。bitfield は省いても失敗するため、そのような aux は raw bytes (`--plugin-aux-hex`) で渡してください。`enum`、`union`、pointer を持つ aux の struct も登録は通ります。`enum` を JSON で設定するには、固定幅の整数 (`__u8`、`__u32`) で宣言してください。
 
 登録時の検証は `<program>_aux` の型もたどり、次の ELF を拒否します (`pkg/bpf/plugin_aux_layout.go`)。`plugin validate` でも確かめられます。
 
