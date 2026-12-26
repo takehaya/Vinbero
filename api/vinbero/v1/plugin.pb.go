@@ -1328,11 +1328,11 @@ type CplanePluginRegisterRequest struct {
 	// ordinary service SID. Standardized codepoints cannot be claimed.
 	EndpointBehaviors []uint32 `protobuf:"varint,5,rep,packed,name=endpoint_behaviors,json=endpointBehaviors,proto3" json:"endpoint_behaviors,omitempty"`
 	// Capabilities are what this plugin is allowed to do, by name:
-	// "headend", "advertise", "local_sid", "mup", "evpn". The daemon links
-	// only the host functions they cover (and checks "mup" / "evpn" on input
-	// delegations), so a capability that was not granted cannot be exercised.
-	// An empty list leaves the plugin able to observe and to log, which is a
-	// real way to run one.
+	// "headend", "advertise", "local_sid", "mup", "evpn". Any write
+	// capability links the shared apply functions; the host then checks each
+	// operation against the capability it needs, and "mup" / "evpn" against
+	// input delegations. An empty list leaves the plugin able to observe and to
+	// log, which is a real way to run one.
 	Capabilities []string `protobuf:"bytes,7,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
 	// TickIntervalMs asks for the plugin's on_tick export to be called at
 	// this rate. Zero leaves it undriven, which is right for a purely
@@ -2817,7 +2817,10 @@ type CplaneInputGrant struct {
 	// on others.
 	RouteTargets []string `protobuf:"bytes,2,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`
 	// Up to 128 IPv4/IPv6 CIDR prefixes; required for ipv6_unicast and
-	// sr_policy_ipv6, forbidden on non-RD opaque families.
+	// sr_policy_ipv6, forbidden on non-RD opaque families. A grant that sets
+	// prefixes matches only routes with a prefix: SR Policy routes carry none
+	// (so an sr_policy_ipv6 grant matches nothing today), and neither do
+	// opaque routes or EVPN routes other than RT5. Omit prefixes for those.
 	Prefixes []string `protobuf:"bytes,3,rep,name=prefixes,proto3" json:"prefixes,omitempty"`
 	// Up to 128 peer addresses or CIDR prefixes; required for non-RT families
 	// (ipv6_unicast, sr_policy_ipv6, and non-RD opaque families).

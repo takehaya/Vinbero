@@ -28,9 +28,11 @@ service PluginService {
   rpc PluginAuxFree(PluginAuxFreeRequest) returns (PluginAuxFreeResponse);
   // Free every aux index owned by (map_type, slot) that no SID refers to.
   // Refused with FailedPrecondition while a plugin is registered in the
-  // slot: call PluginUnregister first. Until a purge, a plugin registered
-  // again in the slot inherits its aux. An index a SID still refers to is
-  // kept and reported in in_use_indices.
+  // slot: call PluginUnregister first. A successful purge reports the kept,
+  // SID-referenced indices in in_use_indices; if another index fails to
+  // free, the RPC returns INTERNAL naming the kept indices and the earlier
+  // frees stand. A plugin registered again in the slot inherits the indices
+  // still owned by it, including those kept after a purge.
   rpc PluginAuxPurge(PluginAuxPurgeRequest) returns (PluginAuxPurgeResponse);
   // Enumerate aux indices currently owned by the given filter. Empty
   // filter returns all live indices.
@@ -208,11 +210,11 @@ message CplanePluginRegisterRequest {
   // ordinary service SID. Standardized codepoints cannot be claimed.
   repeated uint32 endpoint_behaviors = 5;
   // Capabilities are what this plugin is allowed to do, by name:
-  // "headend", "advertise", "local_sid", "mup", "evpn". The daemon links
-  // only the host functions they cover (and checks "mup" / "evpn" on input
-  // delegations), so a capability that was not granted cannot be exercised.
-  // An empty list leaves the plugin able to observe and to log, which is a
-  // real way to run one.
+  // "headend", "advertise", "local_sid", "mup", "evpn". Any write
+  // capability links the shared apply functions; the host then checks each
+  // operation against the capability it needs, and "mup" / "evpn" against
+  // input delegations. An empty list leaves the plugin able to observe and to
+  // log, which is a real way to run one.
   repeated string capabilities = 7;
   // TickIntervalMs asks for the plugin's on_tick export to be called at
   // this rate. Zero leaves it undriven, which is right for a purely
@@ -509,7 +511,10 @@ message CplaneInputGrant {
   // on others.
   repeated string route_targets = 2;
   // Up to 128 IPv4/IPv6 CIDR prefixes; required for ipv6_unicast and
-  // sr_policy_ipv6, forbidden on non-RD opaque families.
+  // sr_policy_ipv6, forbidden on non-RD opaque families. A grant that sets
+  // prefixes matches only routes with a prefix: SR Policy routes carry none
+  // (so an sr_policy_ipv6 grant matches nothing today), and neither do
+  // opaque routes or EVPN routes other than RT5. Omit prefixes for those.
   repeated string prefixes = 3;
   // Up to 128 peer addresses or CIDR prefixes; required for non-RT families
   // (ipv6_unicast, sr_policy_ipv6, and non-RD opaque families).
