@@ -7,9 +7,7 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
-	"github.com/takehaya/vinbero/pkg/sidhold"
 )
 
 // ServiceSIDRecord names the VRF (for End.DT4/End.DT6) or bridge domain (for
@@ -345,17 +343,6 @@ func (r *ServiceSIDRecords) lookupPreferredLocked(key serviceSIDKey) (netip.Addr
 		}
 	}
 	return best, found
-}
-
-func allocatePreferredOrNew(
-	locators *locator.Manager,
-	sidOps SidOps,
-	records *ServiceSIDRecords,
-	key serviceSIDKey,
-	locatorName string,
-	id sidhold.Identity,
-) (netip.Addr, error) {
-	return allocatePreferredOrNewUsable(locators, records, key, locatorName, usableFor(sidOps, bpf.OwnerBuiltin, id))
 }
 
 func allocatePreferredOrNewUsable(

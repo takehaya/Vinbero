@@ -53,6 +53,7 @@ func irbConfigEqual(a, b *BDIRBExportConfig) bool {
 		a.L3Info.V6SID == b.L3Info.V6SID &&
 		a.L3Info.DT46SID == b.L3Info.DT46SID &&
 		a.L3Info.Structure == b.L3Info.Structure &&
+		a.L3Info.legacy == b.L3Info.legacy &&
 		a.L3Info.LocBehavior == b.L3Info.LocBehavior &&
 		sameStringSet(a.L3Info.L3ExportRTs, b.L3Info.L3ExportRTs)
 }
@@ -326,7 +327,7 @@ func (e *EVPNExporter) buildIRBHostRouteLocked(st *bdState, cfg *BDIRBExportConf
 		MAC:              key.MAC,
 		IPAddr:           ip.String(),
 		SRv6SID:          st.sidStr,
-		SIDStructure:     st.structure,
+		SIDStructure:     e.keys.structure(st.sid, st.structure),
 		EndpointBehavior: evpnL2BehaviorForLocator(st.locBehavior, bgp.BehaviorEndDT2UReplaceCSID),
 		NextHop:          e.nextHop,
 		RemoteSrc:        st.remoteSrc,
@@ -341,6 +342,9 @@ func (e *EVPNExporter) buildIRBHostRouteLocked(st *bdState, cfg *BDIRBExportConf
 	r.L3RTs = slices.Clone(cfg.L3Info.L3ExportRTs)
 	r.L3SRv6SID = l3SID.String()
 	r.L3SIDStructure = cfg.L3Info.Structure
+	if slices.Contains(cfg.L3Info.legacy[:], l3SID) {
+		r.L3SIDStructure.ArgumentLen = 0
+	}
 	r.L3EndpointBehavior = l3Beh
 	r.RouterMAC = cfg.RouterMAC
 	return r, true

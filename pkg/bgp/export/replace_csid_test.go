@@ -47,7 +47,7 @@ func TestExporterReplaceCSID_VPNAndEVPNRT5(t *testing.T) {
 		v6SID:   netip.MustParseAddr("fd00:aabb:ccdd:1111:11::"),
 		dt46SID: netip.MustParseAddr("fd00:aabb:ccdd:1111:12::"),
 	}
-	wantStruct := bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16}
+	wantStruct := bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 48}
 
 	r4 := e.buildVPNRoute(st, netip.MustParsePrefix("10.1.0.0/24"))
 	if r4.EndpointBehavior != bgp.BehaviorEndDT4ReplaceCSID {
@@ -105,7 +105,7 @@ func TestEVPNExporterReplaceCSID_RT2AndRT3(t *testing.T) {
 	if got := adv.pushedMcast[0].EndpointBehavior; got != bgp.BehaviorEndDT2MReplaceCSID {
 		t.Errorf("RT3 EndpointBehavior = %#04x, want %#04x", got, bgp.BehaviorEndDT2MReplaceCSID)
 	}
-	wantStruct := bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16}
+	wantStruct := bgp.SIDStructure{LocatorBlockLen: 48, LocatorNodeLen: 16, FunctionLen: 16, ArgumentLen: 48}
 	if adv.pushedMcast[0].SIDStructure != wantStruct {
 		t.Errorf("RT3 SIDStructure = %+v, want %+v", adv.pushedMcast[0].SIDStructure, wantStruct)
 	}

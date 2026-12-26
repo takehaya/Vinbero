@@ -2072,6 +2072,10 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	}
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
+	return m.deleteSidFunctionLocked(key, triggerPrefix, requester, force, true)
+}
+
+func (m *MapOperations) deleteSidFunctionLocked(key *LpmKeyV6, triggerPrefix string, requester OwnerTag, force, allowHold bool) (bool, error) {
 	if !force {
 		if _, err := checkEntryOwner(m.sidFunctionOwners, key, requester); err != nil {
 			return false, err
@@ -2088,7 +2092,7 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 	if m.sidHeldLocked(key, cur, exists) {
 		return false, nil
 	}
-	holding := m.sidHoldTime > 0 && m.sidIdents != nil
+	holding := allowHold && m.sidHoldTime > 0 && m.sidIdents != nil
 	if exists && holding && sidHoldable(key) {
 		return m.holdSidLocked(key, cur)
 	}

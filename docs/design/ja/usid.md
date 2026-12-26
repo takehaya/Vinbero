@@ -346,6 +346,10 @@ REPLACE の run の最後の C-SID として詰めた SID には、argument の�
 
 L3VPN の advertise 側は、RFC 9252 の SID Structure Sub-Sub-TLV を VPNv4 / VPNv6 経路に付けます。構造は SID を払い出した locator から取るので、F3216 の uSID locator の経路は 32/16/16/0 を運びます。auto-advertise (`pkg/bgp/export`) は binding の default locator から、operator-explicit の `BgpAdvertiseVpn` は SID を含む locator の検索から構造を得ます。構造を持たない経路は従来どおり Sub-Sub-TLV なしで出るため、wire 互換は保たれます。
 
+`replace_csid` locator では、auto-advertise は End.DT4、End.DT6、End.DT46、End.DT2U、End.DT2M を function の末尾までの prefix で登録します。locator の設定で `argument_len` を 0 にしても、SID Structure には残りの bit 数を argument 長として載せます。例えば 48/16/16 なら /80 で登録し、48/16/16/48 で広告します。下位 bit に 0 以外の container index が入っていても同じ entry に一致します。範囲内に運用者や plugin が登録した長い prefix があれば、最長一致でそちらを使います。新規割り当てではほかの所有者の SID を含む function を飛ばします。
+
+End.DT2M の argument には RFC 9800 [§4.2.7](https://www.rfc-editor.org/rfc/rfc9800.html#section-4.2.7) が別の用途を定めています。Vinbero は split horizon に Local Bias を使います。argument 長を広告しても Arg.FE2 による filtering は行いません。
+
 受信側は peer の SID Structure を decode して経路に載せ、applier は uSID 形状の経路を H.Encaps.Red として設置します (`buildHeadendEntryFrom` の `reduced`)。経路が uSID 形状かどうかは `SIDStructure.Classification` が `SIDClassNextCSID` を返すかで決まり、その条件は、endpoint behavior が REPLACE-C-SID の codepoint でない、Argument なし、function 長が 0 か node 長と同じ、block と node の長さが 32/16、48/16、32/32 のどれか、の 4 つです。ECMP member の fingerprint にもこのフラグが入るので、flavor が変わると group が reconcile されます。
 
 transposition は判定から除外しません。FRR は `format usid-f3216` でも function uSID を VPN label に転置して送るため、転置の有無を uSID の印にはできません。decoder が label を畳み戻してから applier が走るので、設置される SID は常にフルの micro-SID です。この緩和により classic の 32/16/16/0 転置経路 (FRR の classic locator も同形) も H.Encaps.Red になりますが、RFC 8986 は単一 segment の SRH 省略を SID の由来によらず許しており、FRR の End.DT4 が SRH なしの encap を decap することは interop lab で確認済みです。
