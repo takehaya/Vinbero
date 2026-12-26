@@ -250,3 +250,23 @@ func (m *MapOperations) checkServiceMoveLocked(host *LpmKeyV6, old, next SidFunc
 	}
 	return nil
 }
+
+// ServiceSIDMatches checks the four or eight possible REPLACE indices.
+// A more specific entry can use the same action with a different VRF or
+// bridge. When only a nonzero index is shadowed, the original address
+// still works as an uncompressed SID.
+func ServiceSIDMatches(sids interface {
+	GetSidFunction(string) (*SidFunctionEntry, error)
+}, addr netip.Addr, width uint8, entry SidFunctionEntry) (zero, all bool) {
+	if width != 16 && width != 32 {
+		return false, false
+	}
+	for i := 0; i < 128/int(width); i++ {
+		hit, err := sids.GetSidFunction(addr.String())
+		if err != nil || hit == nil || *hit != entry {
+			return i > 0, false
+		}
+		addr = addr.Next()
+	}
+	return true, true
+}

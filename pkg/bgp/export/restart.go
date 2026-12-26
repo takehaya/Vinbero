@@ -413,10 +413,31 @@ func (r *RetainedSIDs) takeBackLocked(sid netip.Addr, k retainedSID, inst servic
 		}
 	}
 	inst.migrate(sid, &k, id)
+	if !r.checkIndicesLocked(sid, &k, loc) {
+		r.kept[sid] = k // sweep the actual key if migration already ran
+		return false
+	}
 	inst.keys[sid] = k.key
 	delete(r.kept, sid)
 	r.adopted[sid] = k
 	return true
+}
+
+// An operator may have installed a longer prefix after the previous
+// allocation. Check once at adoption and cache the decision for all routes.
+func (r *RetainedSIDs) checkIndicesLocked(sid netip.Addr, k *retainedSID, loc locator.Locator) bool {
+	reader, ok := r.sidOps.(interface {
+		GetSidFunction(string) (*bpf.SidFunctionEntry, error)
+	})
+	if !ok || k.key.prefix.Bits() == 128 || k.key.alsoHost {
+		return true
+	}
+	zero, all := bpf.ServiceSIDMatches(reader, sid, loc.NodeLen+loc.FunctionLen, bpf.SidFunctionEntry{Action: k.action, AuxIndex: k.auxIndex})
+	k.key.shadowed = !all
+	if !all {
+		r.logger.Warn("REPLACE service prefix does not serve all indices; cannot advertise its argument length", zap.String("sid", sid.String()), zap.Bool("argument_zero_matches", zero))
+	}
+	return zero
 }
 
 // boundTo reports whether sid is still bound to the locator named

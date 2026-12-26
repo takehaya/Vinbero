@@ -331,3 +331,36 @@ func TestReplaceServiceRejectsRecreatedVRF(t *testing.T) {
 		t.Fatalf("old hold: %+v %v", holds, err)
 	}
 }
+
+func TestReplaceServiceRestartWithShadowedIndex(t *testing.T) {
+	ops := holdOpsForExport(t)
+	id := sidhold.VRF(bindingVRF(testBinding()), endpointActionDT4)
+	if err := ops.CreateSidFunctionAs(repSID+"/80", &bpf.SidFunctionEntry{Action: endpointActionDT4}, bpf.NewSidAuxL3Vrf(10), bpf.OwnerBuiltin, id); err != nil {
+		t.Fatal(err)
+	}
+	for _, index := range []string{"2", ""} {
+		if err := ops.CreateSidFunctionAs(repSID+index+"/128", &bpf.SidFunctionEntry{Action: endpointActionDT4}, bpf.NewSidAuxL3Vrf(20), bpf.OwnerRPC, sidhold.Operator("op")); err != nil {
+			t.Fatal(err)
+		}
+		locs := replaceCSIDLocatorManager(t, "LOC1")
+		recs := savedService(repSID, endpointActionDT4)
+		r := RetainSIDs(ops, locs, recs, mapResolver{"vrf1": 10}, zap.NewNop())
+		e := newHoldExporter(ops, locs)
+		e.SetRetainedSIDs(r)
+		e.SetServiceSIDRecords(recs)
+		sid, err := e.installEndpointSID(bindingVRF(testBinding()), "LOC1", 10, endpointActionDT4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if index == "" {
+			if sid.String() == repSID {
+				t.Error("reused a SID with argument zero shadowed")
+			}
+			continue
+		}
+		loc, _ := locs.Get("LOC1")
+		if sid.String() != repSID || e.keys.structure(sid, bgp.ServiceSIDStructure(loc)).ArgumentLen != 0 || e.keys.key(sid).prefix.Bits() != 80 {
+			t.Fatalf("unsafe advertisement or wrong teardown key: %+v", e.keys)
+		}
+	}
+}

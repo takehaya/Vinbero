@@ -697,31 +697,13 @@ func serviceStructure(sids SidFunctionReader, loc locator.Locator, sid string, b
 		p := loc.FunctionRange(addr)
 		entry, found, err := reader.GetSidFunctionExact(p.String())
 		if err == nil && found && entry != nil && matchesService(entry.Action, behavior) {
-			if p.Addr() == addr && serviceIndicesMatch(sids, addr, loc, *entry) {
+			if _, all := bpf.ServiceSIDMatches(sids, addr, loc.NodeLen+loc.FunctionLen, *entry); p.Addr() == addr && all {
 				return st
 			}
 		}
 	}
 	st.ArgumentLen = 0
 	return st
-}
-
-// A more specific entry can use the same action with a different VRF
-// or bridge. Verify all four or eight possible REPLACE container indices
-// before telling a peer it can compress an operator's SID.
-func serviceIndicesMatch(sids SidFunctionReader, addr netip.Addr, loc locator.Locator, entry bpf.SidFunctionEntry) bool {
-	width := int(loc.NodeLen) + int(loc.FunctionLen)
-	if width != 16 && width != 32 {
-		return false
-	}
-	for i := 0; i < 128/width; i++ {
-		hit, err := sids.GetSidFunction(addr.String())
-		if err != nil || hit == nil || *hit != entry {
-			return false
-		}
-		addr = addr.Next()
-	}
-	return true
 }
 
 func matchesService(action uint8, behavior uint16) bool {

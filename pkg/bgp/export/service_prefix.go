@@ -17,6 +17,7 @@ import (
 type serviceKey struct {
 	prefix   netip.Prefix
 	alsoHost bool
+	shadowed bool // an indexed argument reaches another service
 }
 
 func hostKey(sid netip.Addr) netip.Prefix { return netip.PrefixFrom(sid, 128) }
@@ -38,7 +39,7 @@ func (m serviceInstalls) key(sid netip.Addr) serviceKey {
 }
 
 func (m serviceInstalls) structure(sid netip.Addr, st bgp.SIDStructure) bgp.SIDStructure {
-	if k, ok := m[sid]; ok && (k.prefix.Bits() == 128 || k.alsoHost) {
+	if k, ok := m[sid]; ok && (k.prefix.Bits() == 128 || k.alsoHost || k.shadowed) {
 		st.ArgumentLen = 0
 	}
 	return st
@@ -153,6 +154,19 @@ func (s serviceInstall) migrate(sid netip.Addr, k *retainedSID, id sidhold.Ident
 		}
 		k.auxIndex = entry.AuxIndex
 		k.key = serviceKey{prefix: p, alsoHost: true}
+	}
+	if !k.key.alsoHost {
+		// A restart after creating the prefix can still find a hold.
+		// A live /128 at this point belongs to someone else.
+		check, ok := s.ops.(interface {
+			SidHeldForInstall(string, bpf.OwnerTag, sidhold.Identity) (bool, error)
+		})
+		if !ok {
+			return
+		}
+		if held, err := check.SidHeldForInstall(hostKey(sid).String(), bpf.OwnerBuiltin, id); err != nil || !held {
+			return
+		}
 	}
 	if err := s.retireHost(&k.key, id); err != nil {
 		s.warn(sid, err)
