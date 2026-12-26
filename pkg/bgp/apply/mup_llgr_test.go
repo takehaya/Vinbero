@@ -1,6 +1,7 @@
 package apply
 
 import (
+	"fmt"
 	"net/netip"
 	"testing"
 
@@ -251,5 +252,26 @@ func TestApplyMUP_StaleSessionGivesTheEntryToAFreshOneMovingInWithoutLocator(t *
 		if got := owner(); got != bpf.OwnerBGPMUP(65000, "65100:2") {
 			t.Errorf("uplink=%v: entry in vrf-a owned by %q, want the fresh 65100:2 that moved in", uplink, got)
 		}
+	}
+}
+
+// All contenders are stale, so a refresh has exactly the same slot work
+// as when all are fresh. Sorting a new copy of the group per contender
+// adds at least one allocation for every RD.
+func TestApplyMUP_StaleUplinkRefreshDoesNotSortPerSession(t *testing.T) {
+	const n = 32
+	refresh := func(llgr bool) float64 {
+		d := newDupRDApplier(t, newMUPOwnedUplinkFake())
+		var ev bgp.RouteEvent
+		for i := range n {
+			ev = dupT2ST(fmt.Sprintf("65100:%d", i+1), false)
+			ev.LLGRStale = llgr
+			d.Apply(ev)
+		}
+		return testing.AllocsPerRun(5, func() { d.Apply(ev) })
+	}
+	fresh, staleAllocs := refresh(false), refresh(true)
+	if staleAllocs >= fresh+n {
+		t.Fatalf("refresh allocations for %d RDs: fresh %.0f, stale %.0f", n, fresh, staleAllocs)
 	}
 }

@@ -763,7 +763,7 @@ func (a *Applier) mupT1STOwnLayout(r *bgp.MUPRoute, endpoint netip.Addr) mupArgs
 // unchanged SID is a no-op so re-resolution does not churn the data plane.
 // It reports false when a data-plane write failed, which a later reconcile
 // can fix.
-func (a *Applier) reconcileMUPT1ST(key mupT1STKey) (success bool) {
+func (a *Applier) reconcileMUPT1ST(key mupT1STKey, fresh mupFreshOwners) (success bool) {
 	st, ok := a.mupT1ST[key]
 	if !ok {
 		return true
@@ -798,8 +798,8 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) (success bool) {
 	if st.installedSID == "" || st.headendVRF != vrfID {
 		holder, blocked = a.mupSlots.t1stBlocked(slot, owner, key)
 	}
-	if !blocked {
-		holder, blocked = a.mupT1STYields(key, st, vrfID)
+	if !blocked && st.llgrStale {
+		holder, blocked = fresh[vrfID]
 	}
 	if blocked {
 		// Another session holds the UE prefix in this VRF, or a fresh one
@@ -1518,7 +1518,7 @@ func (a *Applier) ReconcileMUPGTP4SrcForRD(rd string) {
 // tears the session down and waits for its DSD; a changed SID re-Puts the F-TEID
 // entry without touching the gate. It reports false when a data-plane write
 // or delete failed, which a later reconcile can fix.
-func (a *Applier) reconcileMUPT2ST(key mupT2STKey) (success bool) {
+func (a *Applier) reconcileMUPT2ST(key mupT2STKey, fresh mupFreshOwners) (success bool) {
 	st, ok := a.mupT2ST[key]
 	if !ok {
 		return true
@@ -1548,7 +1548,7 @@ func (a *Applier) reconcileMUPT2ST(key mupT2STKey) (success bool) {
 		return false
 	}
 
-	if standby, ok := a.standbyMUPT2ST(key, st); standby {
+	if standby, ok := a.standbyMUPT2ST(key, st, fresh); standby {
 		return ok
 	}
 	src, ok := a.mupEncapSource(st, "endpoint", r.Endpoint)
@@ -1613,16 +1613,20 @@ func (a *Applier) deferMUPT2STNoSID(st *mupSessionState) bool {
 // this LLGR_STALE one, and leaves the session waiting
 // without the entry or a gate reference if so. ok is false when giving up a
 // gate reference kept from a failed write failed.
-func (a *Applier) standbyMUPT2ST(key mupT2STKey, st *mupSessionState) (standby, ok bool) {
+func (a *Applier) standbyMUPT2ST(key mupT2STKey, st *mupSessionState, fresh mupFreshOwners) (standby, ok bool) {
 	// A session installed in its instance (syncMUPT2STVRF moved it) holds
 	// the entry itself: nobody else writes an entry that is held. It gives
-	// it up only to a fresh session when it is LLGR_STALE (mupT2STYields).
-	holder, blocked := a.mupT2STYields(key, st)
+	// it up only to a fresh session when it is LLGR_STALE.
+	var holder bpf.OwnerTag
+	blocked := false
 	r := &st.route
-	if !blocked && st.installedSID == "" {
+	if st.installedSID == "" {
 		endpoint := st.endpoint
 		slot := mupT2STSlot{instance: st.instance, fteid: newMUPFTEID(endpoint, r.TEID, r.TEIDLen)}
 		holder, blocked = a.mupSlots.t2stBlocked(slot, a.mupSessionOwner(st), key)
+	}
+	if !blocked && st.llgrStale {
+		holder, blocked = fresh[st.instance]
 	}
 	if !blocked {
 		st.heldBy = ""

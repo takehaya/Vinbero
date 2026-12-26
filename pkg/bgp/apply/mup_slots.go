@@ -307,57 +307,54 @@ func compareMUPSessions(x, y *mupSessionState, rdX, rdY string) int {
 	return compareMUPRD(rdX, rdY)
 }
 
-// A session that is LLGR_STALE does not keep, or take, an entry it shares
-// with a session that is not stale: the entry goes to the fresh one, as
-// RFC 9494 §4.4 makes a stale route least preferred. Otherwise the session
-// that holds an entry keeps it. mupT1STYields and mupT2STYields return the
-// owner of the first fresh session of the group, in group order, that would
-// write the entry the stale session st wants: the same VRF, an SID that
-// resolves, and a source to write it with. A fresh session that could not
-// write it would leave the key without an entry. The group is the sessions
-// of the same data-plane key under other RDs, so this does not grow with
-// the table.
-func (a *Applier) mupT1STYields(key mupT1STKey, st *mupSessionState, vrfID uint32) (bpf.OwnerTag, bool) {
-	if !st.llgrStale {
-		return "", false
+// A stale session yields its slot to a fresh session that can write
+// it (RFC 9494 §4.4). Pick the first such owner per VRF in group order.
+// Compute this once per step, since a move may change the source a
+// session can reuse. Never sort the group again for each stale session.
+type mupFreshOwners map[uint32]bpf.OwnerTag
+
+func (ops mupGroupOps[K]) freshOwners(keys []K) mupFreshOwners {
+	if !slices.ContainsFunc(keys, func(k K) bool { return ops.sessions[k].llgrStale }) {
+		return nil
 	}
-	for _, k := range a.mupT1STGroupKeys(mupT1STGroupOf(key)) {
-		p := a.mupT1ST[k]
-		if k == key || p.llgrStale {
+	var owners mupFreshOwners
+	for _, k := range keys {
+		p := ops.sessions[k]
+		if p.withdrawn || p.llgrStale {
 			continue
 		}
-		inst, _ := a.mupVRFForRoute(p.fam, &p.route)
-		if a.mupHeadendVRF(inst) != vrfID {
+		vrf, owner := ops.candidate(p)
+		if owner == "" || owners[vrf] != "" {
 			continue
 		}
-		ep := p.endpoint
-		if base, layout := a.resolveInterworkSID(p, ep); base == "" || layout.err != nil {
-			continue
+		if owners == nil {
+			owners = make(mupFreshOwners)
 		}
-		if _, embedded := a.mupGTP4DownlinkSrc(&p.route, ep); embedded || a.mupHasEncapSource(p) {
-			return a.mupSessionOwner(p), true
-		}
+		owners[vrf] = owner
 	}
-	return "", false
+	return owners
 }
 
-func (a *Applier) mupT2STYields(key mupT2STKey, st *mupSessionState) (bpf.OwnerTag, bool) {
-	if !st.llgrStale {
-		return "", false
+func (a *Applier) mupT1STCandidate(p *mupSessionState) (uint32, bpf.OwnerTag) {
+	inst, accepted := a.mupVRFForRoute(p.fam, &p.route)
+	if !accepted {
+		return 0, ""
 	}
-	for _, k := range a.mupT2STGroupKeys(mupFTEIDOf(key)) {
-		p := a.mupT2ST[k]
-		if k == key || p.withdrawn || p.llgrStale {
-			continue
-		}
-		if inst, accepted := a.mupVRFForRoute(p.fam, &p.route); !accepted || inst != st.instance {
-			continue
-		}
-		if a.resolveDirectSID(&p.route) != "" && a.mupHasEncapSource(p) {
-			return a.mupSessionOwner(p), true
-		}
+	if base, layout := a.resolveInterworkSID(p, p.endpoint); base == "" || layout.err != nil {
+		return 0, ""
 	}
-	return "", false
+	if _, embedded := a.mupGTP4DownlinkSrc(&p.route, p.endpoint); !embedded && !a.mupHasEncapSource(p) {
+		return 0, ""
+	}
+	return a.mupHeadendVRF(inst), a.mupSessionOwner(p)
+}
+
+func (a *Applier) mupT2STCandidate(p *mupSessionState) (uint32, bpf.OwnerTag) {
+	inst, accepted := a.mupVRFForRoute(p.fam, &p.route)
+	if !accepted || a.resolveDirectSID(&p.route) == "" || !a.mupHasEncapSource(p) {
+		return 0, ""
+	}
+	return inst, a.mupSessionOwner(p)
 }
 
 // mupHasEncapSource reports whether session p has an outer source to write
@@ -420,7 +417,7 @@ func (a *Applier) reconcileAllMUPT1STLocked() int {
 			markFreed(&shared, mupSessionUEPrefix(st))
 			continue
 		}
-		failed += mupFailures(a.reconcileMUPT1ST(k))
+		failed += mupFailures(a.reconcileMUPT1ST(k, nil))
 	}
 	for g := range shared {
 		failed += a.reconcileMUPT1STGroupInOrder(g)
@@ -436,7 +433,7 @@ func (a *Applier) reconcileAllMUPT2STLocked() int {
 			markFreed(&shared, mupFTEIDOf(k))
 			continue
 		}
-		failed += mupFailures(a.reconcileMUPT2ST(k))
+		failed += mupFailures(a.reconcileMUPT2ST(k, nil))
 	}
 	for g := range shared {
 		failed += a.reconcileMUPT2STGroupInOrder(g)
@@ -501,7 +498,7 @@ func settleMUPRound[G comparable](rounds *map[G]int, g G) bool {
 // reconcileMUPGroup come to that one evaluation.
 func (a *Applier) reconcileMUPT1STGroup(g string) int {
 	if k, alone := soleMUPSession(a.mupSlots.t1stGroups[g]); alone {
-		return mupFailures(a.reconcileMUPT1ST(k))
+		return mupFailures(a.reconcileMUPT1ST(k, nil))
 	}
 	return a.reconcileMUPT1STGroupInOrder(g)
 }
@@ -511,13 +508,15 @@ func (a *Applier) reconcileMUPT1STGroupInOrder(g string) int {
 		keys:      func() []mupT1STKey { return a.mupT1STGroupKeys(g) },
 		stays:     a.mupT1STStays,
 		classify:  a.mupT1STMove,
+		sessions:  a.mupT1ST,
+		candidate: a.mupT1STCandidate,
 		reconcile: a.reconcileMUPT1ST,
 	})
 }
 
 func (a *Applier) reconcileMUPT2STGroup(g mupFTEID) int {
 	if k, alone := soleMUPSession(a.mupSlots.t2stGroups[g]); alone {
-		return mupFailures(a.reconcileMUPT2ST(k))
+		return mupFailures(a.reconcileMUPT2ST(k, nil))
 	}
 	return a.reconcileMUPT2STGroupInOrder(g)
 }
@@ -527,6 +526,8 @@ func (a *Applier) reconcileMUPT2STGroupInOrder(g mupFTEID) int {
 		keys:      func() []mupT2STKey { return a.mupT2STGroupKeys(g) },
 		stays:     a.mupT2STStays,
 		classify:  a.mupT2STMove,
+		sessions:  a.mupT2ST,
+		candidate: a.mupT2STCandidate,
 		reconcile: a.reconcileMUPT2ST,
 	})
 }
@@ -557,7 +558,17 @@ type mupGroupOps[K comparable] struct {
 	keys      func() []K
 	stays     func(K) bool
 	classify  func(K) (mupMoveKind, K)
-	reconcile func(K) bool
+	sessions  map[K]*mupSessionState
+	candidate func(*mupSessionState) (uint32, bpf.OwnerTag)
+	reconcile func(K, mupFreshOwners) bool
+}
+
+// step takes a fresh view of the group after any moves or withdrawals
+// in the previous step.
+func (ops mupGroupOps[K]) step() ([]K, func(K) bool) {
+	keys := ops.keys()
+	fresh := ops.freshOwners(keys)
+	return keys, func(k K) bool { return ops.reconcile(k, fresh) }
 }
 
 // reconcileMUPGroup evaluates one group in three steps. The sessions that
@@ -570,14 +581,17 @@ type mupGroupOps[K comparable] struct {
 // the retry the failure asks for goes on until every write succeeds.
 func reconcileMUPGroup[K comparable](ops mupGroupOps[K]) int {
 	failed := 0
-	for _, k := range ops.keys() {
-		if ops.stays(k) && !ops.reconcile(k) {
+	keys, reconcile := ops.step()
+	for _, k := range keys {
+		if ops.stays(k) && !reconcile(k) {
 			failed++
 		}
 	}
-	failed += settleMUPMoves(ops.keys(), ops.classify, ops.reconcile)
-	for _, k := range ops.keys() {
-		if !ops.reconcile(k) {
+	keys, reconcile = ops.step()
+	failed += settleMUPMoves(keys, ops.classify, reconcile)
+	keys, reconcile = ops.step()
+	for _, k := range keys {
+		if !reconcile(k) {
 			failed++
 		}
 	}
