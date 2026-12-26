@@ -264,9 +264,8 @@ func TestBumRetriesAFailedNeighbourMark(t *testing.T) {
 	}
 }
 
-// A next hop that cannot be kept resolved is warned about once, not on every
-// rebuild that retries it, and its recovery is logged once.
-func TestBumWarnsOnceWhenAFloodNextHopCannotBeKept(t *testing.T) {
+// A successful retry says only that the kernel accepted neighbour management.
+func TestBumWarnsOnceWhenNeighbourManagementFails(t *testing.T) {
 	h := newXDPBumHelper(t)
 	up := dummyIfindex(t, "bumw-up")
 	core, logs := observer.New(zapcore.InfoLevel)
@@ -285,16 +284,16 @@ func TestBumWarnsOnceWhenAFloodNextHopCannotBeKept(t *testing.T) {
 	if err := s.SyncAll(); err != nil {
 		t.Fatal(err)
 	}
-	warns := logs.FilterLevelExact(zapcore.WarnLevel).FilterMessageSnippet("cannot keep a flood slot's next hop resolved")
+	warns := logs.FilterLevelExact(zapcore.WarnLevel).FilterMessage("xdp BUM: cannot manage the neighbour entry for a flood next hop")
 	if n := warns.Len(); n != 1 {
-		t.Fatalf("warned %d times while the next hop kept failing, want 1", n)
+		t.Fatalf("warned %d times while neighbour management kept failing, want 1", n)
 	}
 
 	markErr = nil
 	if err := s.SyncAll(); err != nil {
 		t.Fatal(err)
 	}
-	infos := logs.FilterLevelExact(zapcore.InfoLevel).FilterMessageSnippet("kept resolved again")
+	infos := logs.FilterLevelExact(zapcore.InfoLevel).FilterMessage("xdp BUM: can manage the neighbour entry for a flood next hop again")
 	if n := infos.Len(); n != 1 {
 		t.Fatalf("logged the recovery %d times, want 1", n)
 	}
