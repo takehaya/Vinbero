@@ -18,6 +18,10 @@ var (
 	ErrPersist = errors.New("persist state")
 	// ErrEnslavedElsewhere: the port already has another master.
 	ErrEnslavedElsewhere = errors.New("port is enslaved to another device")
+	// ErrBridgeRecreated: the managed bridge's device was removed and made
+	// again outside Vinbero under the same name; the watcher of the bridge
+	// still follows the old device's ifindex.
+	ErrBridgeRecreated = errors.New("the bridge device was recreated outside Vinbero")
 )
 
 // enslave makes master the port's master. A port already enslaved to master
@@ -50,9 +54,16 @@ func (m *ResourceManager) enslave(port, master netlink.Link, move bool) error {
 }
 
 // AddBridgeMember enslaves one more port to a managed bridge and records it
-// as a runtime member. Adding a port that is already a member succeeds.
+// as a runtime member. Adding a port that is already a member succeeds. A
+// bridge device that is not the one it was created or adopted as (removed
+// and made again outside Vinbero under the same name, with another ifindex)
+// is refused with ErrBridgeRecreated: the FDB watcher filters on the
+// recorded ifindex, so a MAC learned on the new device would not be
+// advertised, and a workload on it would be unreachable from other nodes.
+// The bridge has to be attached again.
 func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
-	if _, ok := m.GetBridgeByName(bridge); !ok {
+	mb, ok := m.GetBridgeByName(bridge)
+	if !ok {
 		return fmt.Errorf("bridge %s is not managed", bridge)
 	}
 	br, err := bridgeLink(bridge)
@@ -61,6 +72,10 @@ func (m *ResourceManager) AddBridgeMember(bridge, member string) error {
 	}
 	if br == nil {
 		return fmt.Errorf("bridge %s: there is no bridge device of that name", bridge)
+	}
+	if mb.Ifindex != 0 && br.Attrs().Index != int(mb.Ifindex) {
+		return fmt.Errorf("%w: bridge %s has ifindex %d, its record %d; attach the bridge again so the FDB watcher follows the new device",
+			ErrBridgeRecreated, bridge, br.Attrs().Index, mb.Ifindex)
 	}
 	port, err := netlink.LinkByName(member)
 	if errors.As(err, &netlink.LinkNotFoundError{}) {
