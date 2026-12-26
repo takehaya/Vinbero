@@ -77,6 +77,9 @@ type RetainedSIDs struct {
 	resolver VRFResolver
 	bridges  BridgeResolver
 	logger   *zap.Logger
+	// On ordinary restart a stale entry and the saved allocation have
+	// different lifetimes. Only boot pruning knows which services are gone.
+	ordinaryRestart bool
 	// kept are reserved and wait for a VRF; adopted were handed to one in
 	// this run. orphans could not be reserved (their locator is gone, or
 	// another holds the function): nothing can take them back, and Sweep
@@ -128,15 +131,16 @@ func RetainRecordedReplaceSIDs(ops SidOps, locators *locator.Manager, records *S
 
 func retainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRecords, resolver VRFResolver, bridges BridgeResolver, logger *zap.Logger, recordedReplaceOnly bool) *RetainedSIDs {
 	r := &RetainedSIDs{
-		sidOps:   sidOps,
-		locators: locators,
-		records:  records,
-		resolver: resolver,
-		bridges:  bridges,
-		logger:   logger,
-		kept:     make(map[netip.Addr]retainedSID),
-		adopted:  make(map[netip.Addr]retainedSID),
-		orphans:  make(map[netip.Addr]retainedSID),
+		ordinaryRestart: recordedReplaceOnly,
+		sidOps:          sidOps,
+		locators:        locators,
+		records:         records,
+		resolver:        resolver,
+		bridges:         bridges,
+		logger:          logger,
+		kept:            make(map[netip.Addr]retainedSID),
+		adopted:         make(map[netip.Addr]retainedSID),
+		orphans:         make(map[netip.Addr]retainedSID),
 
 		pending:        make(map[netip.Addr]retainedSID),
 		pendingOrphans: make(map[netip.Addr]retainedSID),
@@ -160,7 +164,9 @@ func retainSIDs(sidOps SidOps, locators *locator.Manager, records *ServiceSIDRec
 		}
 		r.retain(inv, key, entries[key.prefix.String()], dropped, len(prefixes) > len(key.prefixes()))
 	}
-	records.dropAll(dropped)
+	if !recordedReplaceOnly {
+		records.dropAll(dropped)
+	}
 	logger.Info("graceful restart: keeping the service SIDs of the earlier run",
 		zap.Int("sids", len(r.kept)), zap.Int("unreserved", len(r.orphans)))
 	return r
@@ -599,10 +605,11 @@ func (r *RetainedSIDs) ClaimOrphan(sid netip.Addr) {
 	}
 }
 
-// ActiveSIDs returns the earlier-run SIDs still tracked (kept, adopted, or
-// pending removal), so boot-time record pruning leaves them for the sweep.
+// ActiveSIDs protects records awaiting the graceful restart sweep from
+// boot pruning. On ordinary restart the exporters alone name active SIDs,
+// even if a stale entry still awaits a retry.
 func (r *RetainedSIDs) ActiveSIDs() []netip.Addr {
-	if r == nil {
+	if r == nil || r.ordinaryRestart {
 		return nil
 	}
 	r.mu.Lock()
@@ -633,7 +640,9 @@ func (r *RetainedSIDs) sweepKeptLocked() int {
 			continue
 		}
 		delete(r.pending, sid)
-		r.records.drop(sid)
+		if !r.ordinaryRestart {
+			r.records.drop(sid)
+		}
 		n++
 		// Another entry at the address (a shorter prefix) or in the same
 		// function range (e.g. a uSID uA sharing the function) still uses it.

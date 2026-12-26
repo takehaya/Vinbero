@@ -389,6 +389,11 @@ func TestReplaceServiceOrdinaryRestartFullPool(t *testing.T) {
 	}
 	targets := []ServiceSIDTarget{{VRF: "vrf1", Action: endpointActionDT4, LocatorName: "LOC1"}, {VRF: "vrf1", Action: endpointActionDT6, LocatorName: "LOC1"}}
 	r.SweepInactive(targets, bindings)
+	// The boot exporter still needs saved addresses. PruneInactive decides
+	// which records to discard only after all services have started.
+	if len(recs.recs) != 2 {
+		t.Fatalf("sweep discarded saved allocations: %v", recs.recs)
+	}
 	recs.ReserveTargets(locs, targets)
 	e := New(&fakeAdvertiser{}, ops, locs, bindings, fakeResolver{ifindex: 20, table: testTable}, "2001:db8::1", UnderlayConfig{}, zap.NewNop())
 	e.SetRetainedSIDs(r)
@@ -398,5 +403,79 @@ func TestReplaceServiceOrdinaryRestartFullPool(t *testing.T) {
 	}
 	if len(ops.deleted) != 2 {
 		t.Fatalf("old SIDs left: %v", ops.entries)
+	}
+}
+
+// Each saved function is above the first free one. Losing a record would
+// silently renumber the service even though its owner has not changed.
+func TestReplaceServiceOrdinaryRestartReusesSavedSIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		ifindex    uint32
+		missingAux bool
+	}{
+		{"recreated VRF device", 20, false},
+		{"orphan", 10, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			locs := replaceCSIDLocatorManager(t, "LOC1")
+			ops := &inventorySidOps{fakeSidOps: &fakeSidOps{}, entries: map[string]*bpf.SidFunctionEntry{}, owners: map[string]bpf.OwnerTag{}, aux: map[uint32]*bpf.SidAuxEntry{}}
+			recs := NewServiceSIDRecords(&memSIDStore{}, zap.NewNop())
+			want := map[uint8]string{endpointActionDT4: "fd00:aabb:ccdd:1111:12::", endpointActionDT6: "fd00:aabb:ccdd:1111:13::"}
+			var targets []ServiceSIDTarget
+			for action, sid := range want {
+				ops.add(sid+"/128", action, 10, bpf.OwnerBuiltin)
+				recs.put(netip.MustParseAddr(sid), "vrf1", action)
+				targets = append(targets, ServiceSIDTarget{VRF: "vrf1", Action: action, LocatorName: "LOC1"})
+			}
+			if tc.missingAux {
+				clear(ops.aux)
+			}
+			r := RetainRecordedReplaceSIDs(ops, locs, recs, mapResolver{"vrf1": tc.ifindex}, zap.NewNop())
+			MarkInstalledSIDs(ops, locs, zap.NewNop()).SweepStale()
+			bindings := vrfbgp.NewManager()
+			if err := bindings.Bind(testBinding()); err != nil {
+				t.Fatal(err)
+			}
+			r.SweepInactive(targets, bindings)
+			recs.ReserveTargets(locs, targets)
+			e := New(&fakeAdvertiser{}, ops, locs, bindings, fakeResolver{ifindex: tc.ifindex, table: testTable}, "2001:db8::1", UnderlayConfig{}, zap.NewNop())
+			e.SetRetainedSIDs(r)
+			e.SetServiceSIDRecords(recs)
+			if _, err := e.EnableVRF(testBinding()); err != nil {
+				t.Fatal(err)
+			}
+			for action, sid := range want {
+				if got, _ := sidForAction(ops.created, action); got != sid+"/80" {
+					t.Errorf("action %d installed %s, want %s/80", action, got, sid)
+				}
+			}
+		})
+	}
+}
+
+type restartDevices struct {
+	mapResolver
+	mapBridgeResolver
+}
+
+func TestReplaceServiceOrdinaryRestartRecreatedBridge(t *testing.T) {
+	locs := replaceCSIDLocatorManager(t, "LOC1")
+	ops := &inventorySidOps{fakeSidOps: &fakeSidOps{}, entries: map[string]*bpf.SidFunctionEntry{}, owners: map[string]bpf.OwnerTag{}, aux: map[uint32]*bpf.SidAuxEntry{}}
+	recs := NewServiceSIDRecords(&memSIDStore{}, zap.NewNop())
+	want := []string{"fd00:aabb:ccdd:1111:12::/80", "fd00:aabb:ccdd:1111:13::/80"}
+	for i, action := range []uint8{endpointActionDT2U, endpointActionDT2M} {
+		ops.addL2(want[i], action, 100, 50, bpf.OwnerBuiltin)
+		recs.putBD(netip.MustParsePrefix(want[i]).Addr(), "evi100", 100, action)
+	}
+	r := RetainRecordedReplaceSIDs(ops, locs, recs, restartDevices{mapBridgeResolver: mapBridgeResolver{100: 60}}, zap.NewNop())
+	e := NewEVPNExporter(&fakeEVPNAdv{}, ops, locs, "2001:db8::1", zap.NewNop())
+	e.SetRetainedSIDs(r)
+	e.SetServiceSIDRecords(recs)
+	if err := e.EnableBD(evpnTestBinding(), 100, 60); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.SIDsForBD(100); !slices.Equal(got, want) {
+		t.Fatalf("recreated bridge got %v, want %v", got, want)
 	}
 }
