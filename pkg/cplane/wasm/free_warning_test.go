@@ -2,6 +2,7 @@ package wasm
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -9,9 +10,9 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
-// A free that closes the module is logged even when the plugin has spent
-// its log budget: it is the only line that says why the next call fails.
-func TestFreeThatClosesTheModuleIsLoggedPastTheBudget(t *testing.T) {
+// A free that runs out of time is logged as a warning even when the plugin
+// has spent its log budget: it is the line that says why the plugin stops.
+func TestFreeThatRunsOutOfTimeIsLoggedPastTheBudget(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
 	inst := mustInstantiate(t, "freetrap", Config{Logger: zap.New(core), Limits: Limits{CallTimeout: 50 * time.Millisecond}})
 	inst.logMu.Lock()
@@ -24,6 +25,9 @@ func TestFreeThatClosesTheModuleIsLoggedPastTheBudget(t *testing.T) {
 		t.Fatal("the free that ran out of time left the module open")
 	}
 	if n := logs.FilterMessage("plugin free failed").Len(); n != 1 {
-		t.Fatalf("%d warnings for the free that closed the module, want 1", n)
+		t.Fatalf("%d warnings for the free that ran out of time, want 1", n)
+	}
+	if _, err := inst.HandleEvents(context.Background(), []byte{1}); !errors.Is(err, ErrFailed) || !errors.Is(err, ErrCallTimeout) {
+		t.Fatalf("next call error = %v, want ErrFailed with the free's ErrCallTimeout", err)
 	}
 }

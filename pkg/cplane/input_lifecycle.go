@@ -18,8 +18,8 @@ func (p *PluginOps) holdInputReplay() {
 }
 
 // beginInputReplay starts a replay's input afresh. The worker of a dead
-// plugin still reaches a replay queued before the death: it changes
-// nothing (see failedAfterStopLocked).
+// plugin hands it nothing still queued; a replay that reaches here anyway,
+// past a death the worker had not yet seen, changes nothing.
 func (p *PluginOps) beginInputReplay() {
 	if !p.strictInputs {
 		return
@@ -170,8 +170,8 @@ func (p *PluginOps) failInputSparing(reason string) error {
 	return p.failInputAs(reason, false, recoverNow)
 }
 
-// failInputAs also runs on a dead plugin, whose worker still prepares and
-// delivers what was queued before the death.
+// failInputAs also runs on a dead plugin, whose worker reports what was
+// queued before the death as dropped instead of handing it over.
 func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk) error {
 	if !p.strictInputs {
 		return nil

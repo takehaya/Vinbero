@@ -362,6 +362,40 @@ func TestGuestTrapIsReportedNotFatal(t *testing.T) {
 	}
 }
 
+// A trap leaves the guest's memory as the failed call left it, so the
+// instance refuses every later call rather than run the guest again: the
+// host re-instantiates or stops the plugin, and nothing reaches the old one,
+// not even the free of the failed call's buffer.
+func TestInstanceRefusesCallsAfterAFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		first func(*Instance) error
+	}{
+		{"handle_events", func(i *Instance) error {
+			_, err := i.HandleEvents(context.Background(), []byte("x"))
+			return err
+		}},
+		{"on_tick", func(i *Instance) error { return i.Tick(context.Background(), 1) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inst := mustInstantiate(t, "traponce", Config{})
+			if err := tc.first(inst); err == nil || errors.Is(err, ErrFailed) {
+				t.Fatalf("first call = %v, want the trap itself", err)
+			}
+			if _, err := inst.HandleEvents(context.Background(), []byte("x")); !errors.Is(err, ErrFailed) {
+				t.Fatalf("handle_events after the trap = %v, want ErrFailed", err)
+			}
+			if err := inst.Tick(context.Background(), 2); !errors.Is(err, ErrFailed) {
+				t.Fatalf("on_tick after the trap = %v, want ErrFailed", err)
+			}
+			// Not even free runs: the trapped call's buffer stays allocated.
+			if frees := inst.mod.ExportedGlobal("frees").Get(); frees != 0 {
+				t.Fatalf("the guest's free ran %d times after the trap", frees)
+			}
+		})
+	}
+}
+
 func TestModuleSizeLimit(t *testing.T) {
 	_, err := instantiate(t, "echo", Config{Limits: Limits{MaxModuleBytes: 8}})
 	if err == nil {
@@ -581,9 +615,8 @@ func TestRefusedConfigureCarriesTheGuestsReason(t *testing.T) {
 	}
 }
 
-// A free that fails leaves the delivery a success, and is logged as a
-// warning: it may have closed the module, and the next call then fails
-// for a reason no other line records.
+// A free that fails leaves the delivery a success, is logged as a warning,
+// and fails the instance: the next call is refused.
 func TestFailedFreeIsAWarning(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
 	inst := mustInstantiate(t, "freetrap", Config{Logger: zap.New(core)})
@@ -593,19 +626,11 @@ func TestFailedFreeIsAWarning(t *testing.T) {
 	if logs.FilterMessage("plugin free failed").Len() != 1 {
 		t.Fatalf("warnings = %v, want one for the failed free", logs.All())
 	}
-}
-
-// A free that fails on every call is logged within the plugin's log budget.
-func TestFailedFreeWarningsSpendTheLogBudget(t *testing.T) {
-	core, logs := observer.New(zap.WarnLevel)
-	inst := mustInstantiate(t, "freetrap", Config{Logger: zap.New(core)})
-	for range 2 * logBurst {
-		if _, err := inst.HandleEvents(context.Background(), []byte{1}); err != nil {
-			t.Fatalf("handle events: %v", err)
-		}
+	if _, err := inst.HandleEvents(context.Background(), []byte{1, 2, 3}); !errors.Is(err, ErrFailed) {
+		t.Fatalf("next call error = %v, want ErrFailed", err)
 	}
-	if n := logs.FilterMessage("plugin free failed").Len(); n > logBurst {
-		t.Fatalf("%d warnings for %d failed frees, budget %d", n, 2*logBurst, logBurst)
+	if logs.FilterMessage("plugin free failed").Len() != 1 {
+		t.Fatalf("warnings = %v, want only the first failed free", logs.All())
 	}
 }
 
