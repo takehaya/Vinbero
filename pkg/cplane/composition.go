@@ -313,7 +313,7 @@ func (p *PluginOps) normalizeBgpAdvertisement(a *v1.PluginBgpAdvertisement) (Adv
 	if !contextFamily(c, string(r.Family)) {
 		return AdvertisedRoute{}, fmt.Errorf("advertised family outside context")
 	}
-	return r, nil
+	return normalizeAdvertised(r)
 }
 
 func (p *PluginOps) normalizeForwarding(m *v1.PluginApplyChunk) (compositionDesired, error) {

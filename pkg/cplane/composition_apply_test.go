@@ -1,6 +1,8 @@
 package cplane
 
 import (
+	"bytes"
+	"net/netip"
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -134,5 +136,30 @@ func TestCompositionRetryResolvesTheCurrentMUPInstance(t *testing.T) {
 	p.RetryPending()
 	if _, ok := f.uplinks[serviceKey(8, "192.0.2.1", 256, 32)]; !ok {
 		t.Fatal("retry used a stale instance")
+	}
+}
+
+func TestCompositionChecksTheNextHopBeforeAcceptance(t *testing.T) {
+	for _, hop := range []string{"ff02::1", "2001:db8::2"} {
+		t.Run(hop, func(t *testing.T) {
+			p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24")
+			f := p.services.maps.(*serviceFake)
+			m.DesiredRevision++
+			for i, attr := range m.BgpAdvertisements[0].Path.Attributes {
+				m.BgpAdvertisements[0].Path.Attributes[i] = bytes.ReplaceAll(attr, netip.MustParseAddr("2001:db8::1").AsSlice(), netip.MustParseAddr(hop).AsSlice())
+			}
+			if hop == "2001:db8::2" {
+				f.failOn = "10.0.0.1/32"
+				m.ForwardingHeadends = desiredComposition(2).ForwardingHeadends
+			}
+			a, w := adv.counts()
+			err := putComposition(p, m)
+			if err == nil || acceptedWaiting(err) != (hop == "2001:db8::2") {
+				t.Fatalf("unexpected acceptance: %v", err)
+			}
+			if adds, withdrawals := adv.counts(); a != adds || w != withdrawals || p.advertise.LiveCount(p.owner) != 1 {
+				t.Fatal("working route changed before forwarding")
+			}
+		})
 	}
 }

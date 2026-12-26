@@ -204,10 +204,32 @@ func (p *PluginOps) finishForwardingLocked() error {
 
 func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
 	d := goal.desired
-	goal.pruned = true
+	// A failed addition alone cannot invalidate the old route. A service
+	// prune or a group replacement that drops keys can remove forwarding
+	// even when a later write fails.
+	if p.serviceEntries != 0 {
+		n, err := p.services.combinedCount(p.owner, d)
+		if err != nil {
+			return err
+		}
+		if n > d.serviceCount {
+			goal.pruned = true
+		}
+	}
 	p.serviceEntries = -1
 	if err := p.services.prune(p.owner, d.uplinks, d.peers); err != nil {
 		return err
+	}
+	if old := p.groups.groups[""]; old != nil {
+		for key := range old.headends {
+			if kind, kept := goal.reserved[key]; !kept || kind == "gate" {
+				goal.pruned = true
+				break
+			}
+		}
+	}
+	if p.services == nil {
+		p.serviceEntries = 0
 	}
 	if err := p.applyComposedHeadends(d); err != nil {
 		return err
