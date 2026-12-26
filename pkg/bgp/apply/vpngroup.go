@@ -866,9 +866,13 @@ func (a *Applier) ReconcileTracked() error {
 	a.mupMu.Unlock()
 
 	a.evpnMu.Lock()
+	// Retrying a segment teardown in reconcileEVPNSource can remove
+	// several unicast peers. Include them in the pass's one FDB walk.
+	a.evpn.learnedLater = true
 	evpnFailed = a.reconcileEVPNSource()
 	evpnFailed += a.retryEVPNRoutes()
 	evpnFailed += a.retrySweepRetainedEVPNLocked()
+	a.evpn.learnedLater, a.evpn.learnedNoted = false, false
 	if !a.removeLearnedBehind() {
 		evpnFailed++
 	}

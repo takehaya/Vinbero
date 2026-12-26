@@ -1189,13 +1189,16 @@ func startBGPRuntime(
 			lg.Warn("reserving the behaviors of stored control-plane plugins", zap.Error(err))
 		}
 	}
-	// The applier and the plugins ask for the bridge FDB to be run through
-	// the RT2 path again when they removed remote FDB entries no route
-	// rewrote: entries of the earlier run, and MACs learned behind a removed
-	// peer.
+	// The applier, the plugins and the operator's peer deletes ask for the
+	// bridge FDB to be run through the RT2 path again when they removed
+	// remote FDB entries no route rewrote: entries of the earlier run, and
+	// MACs learned behind a removed peer.
 	bridgeReplay := newBridgeReplayer(evpnBridgeReplay(vrfBgpMgr.List, bc.evpnCoord))
 	cleanups = append(cleanups, bridgeReplay.Stop)
 	bc.applier.SetEarlierFDBRemoved(bridgeReplay.Request)
+	if ops := vin.GetMapOperations(); ops != nil {
+		ops.SetLearnedRemovedHook(bridgeReplay.Request)
+	}
 	cplaneMgr, err := buildDaemonCplaneManager(cfg, vin, bc, routeDemux, claimRegistry, headendReconciler, locatorMgr, vrfBgpMgr, cplaneStore,
 		peerRoutesUntil, bridgeReplay.Request, lg)
 	if err != nil {

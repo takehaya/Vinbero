@@ -363,3 +363,30 @@ func TestOwnedMupUplinkFirstWriteDoesNotWalkTheMap(t *testing.T) {
 		t.Fatalf("a key an untagged entry only covers: %v", err)
 	}
 }
+
+func TestBdPeerReverseDeleteChecksOwnerAndIndex(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	owner := OwnerBGPEVPN(65000)
+	src := rangeTestSrc(1)
+	idx, err := m.CreateBdPeerAtFreeIndexOwned(100, rangeTestPeer(t, 1, true), [ESILen]byte{}, src, true, owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		index uint16
+		tag   OwnerTag
+		want  int
+	}{
+		{idx, OwnerPluginBundle("other"), 1},
+		{idx + 1, owner, 1},
+		{idx, owner, 0},
+		{idx, owner, 0},
+	} {
+		if err := m.DeleteBdPeerReverseIfOwned(100, tc.index, src, tc.tag); err != nil {
+			t.Fatal(err)
+		}
+		if remotes, err := m.ListBdPeerRemotes(); err != nil || len(remotes) != tc.want {
+			t.Fatalf("after delete by %v at %d, got %v, %v", tc.tag, tc.index, remotes, err)
+		}
+	}
+}

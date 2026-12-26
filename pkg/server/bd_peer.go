@@ -56,6 +56,15 @@ func (s *BdPeerServer) BdPeerDelete(
 		Errors:       make([]*v1.OperationError, 0),
 	}
 
+	// The remote MACs the data plane learned behind the removed peers go
+	// after them, with one listing of the FDB for the whole request: left
+	// there, they would send known unicast to whichever peer takes a slot
+	// next. Every slot the request deleted is walked, empty ones too: a
+	// slot freed by an earlier run of the daemon, or by a delete whose walk
+	// failed before a restart, still has its MACs, and the record of what
+	// is owed does not survive a restart. A MAC learned behind a slot
+	// without a peer points nowhere.
+	freed := map[bpf.BdPeerKey]struct{}{}
 	for _, bdID := range req.Msg.BdIds {
 		if bdID > math.MaxUint16 {
 			resp.Errors = append(resp.Errors, &v1.OperationError{
@@ -85,13 +94,20 @@ func (s *BdPeerServer) BdPeerDelete(
 					TriggerPrefix: fmt.Sprintf("bd_%d_idx_%d", bdID, i),
 					Reason:        err.Error(),
 				})
-			} else if existed {
-				deleted = true
+			} else {
+				freed[bpf.BdPeerKey{BdId: uint16(bdID), Index: i}] = struct{}{}
+				deleted = deleted || existed
 			}
 		}
 		if deleted {
 			resp.DeletedBdIds = append(resp.DeletedBdIds, bdID)
 		}
+	}
+	if _, err := s.mapOps.DeleteLearnedRemoteFdbBehind(freed); err != nil {
+		resp.Errors = append(resp.Errors, &v1.OperationError{
+			TriggerPrefix: "learned_fdb",
+			Reason:        fmt.Sprintf("remove the MACs learned behind the deleted peers: %v", err),
+		})
 	}
 
 	return connect.NewResponse(resp), nil
@@ -106,9 +122,12 @@ func (s *BdPeerServer) BdPeerFlush(
 		return nil, err
 	}
 	count, err := s.mapOps.FlushBdPeers(uint16(req.Msg.BdId))
-	if err != nil {
+	if err != nil && !errors.Is(err, bpf.ErrLearnedFdbOwed) {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
+	// The peers are gone; MACs learned behind them that could not be
+	// removed yet stay owed, and go before any create hands their slots
+	// out, so the flush itself succeeded.
 	return connect.NewResponse(&v1.BdPeerFlushResponse{DeletedCount: count}), nil
 }
 
