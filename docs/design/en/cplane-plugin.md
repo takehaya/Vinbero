@@ -695,10 +695,11 @@ handled the same way.
   NLRI, nexthop, community, large community, extended community, local preference, MED, AS
   path, and MUP and EVPN information), the groups that name that path are affected.
   Affected groups forward with their last state for up to T_stale from the time the event
-  was dropped, and then the host deletes them. While a replay has not passed the path again
-  yet, the content is compared with what was passed before the replay started. If the replay
-  is published without passing it, the path counts as lost from the time the event was
-  dropped, even if the content is the same.
+  was dropped, and then the host deletes them. Until a replay is published, a declaration
+  changes no group, so the content is compared with what was passed before the replay
+  started. If it is the same, the groups applied after that was passed are not affected. If
+  the replay is published without passing the path, the path counts as lost from the time the
+  event was dropped.
 - `REMOVE`: as with `KEEP`, only the paths the dropped event touched are examined, and when
   the content differs, the host deletes the affected groups at once.
 - `STRICT`: losing even one input deletes all groups and all outputs that name no sources at

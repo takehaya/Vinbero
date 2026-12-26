@@ -673,9 +673,10 @@ queue があふれて live event を捨てたときは、`on_input_loss` の指�
   large community、extended community、local preference、MED、AS path、MUP や
   EVPN 情報を含む全 field) と違うときに、その path を挙げる group が影響を受けます。
   影響を受けた group は、event を捨てた時点から最大 T_stale の間は最後の状態で
-  転送し、その後に host が消します。replay の途中で、その path をまだ渡し直して
-  いないときは、replay が始まる前に渡した内容と比べます。replay が渡し直さない
-  まま公開されたときは、内容が同じでも、捨てた時点で失ったものとして扱います。
+  転送し、その後に host が消します。replay を公開するまでは、plugin が宣言しても
+  group は変わりません。そこでこの間は、replay が始まる前に渡した内容と比べます。
+  同じなら、その内容を渡した後に適用した group は影響を受けません。replay が path を
+  渡し直さないまま公開されたときは、捨てた時点で失ったものとして扱います。
 - `REMOVE`: `KEEP` と同じく捨てた event が触れた path だけを調べ、内容が違うときに
   影響を受けた group を host がすぐに消します。
 - `STRICT`: 1 件でも入力を失うと、すべての group と source を挙げない出力を

@@ -485,89 +485,238 @@ func TestUnchangedDropDuringAReplayKeepsTheGroup(t *testing.T) {
 	}
 }
 
-// The tracker's side of a drop while a replay is unpublished: the drop is
-// compared with what the plugin had before the replay until the replay hands
-// the path, then with the replay's copy.
-func TestTrackerDropsDuringAReplay(t *testing.T) {
-	const keep = v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP
-	groups := func(h uint64) map[string]*outputGroup {
-		return map[string]*outputGroup{"g": {context: "vpn", sources: []uint64{h}}}
+// A replay handed the plugin a changed route, and the live event saying the same
+// is dropped before the replay is published. The plugin's declaration waited for
+// the publication, which the drop puts off, so the installed group still says the
+// old value: it goes at T_stale under keep and at once under remove, however
+// long the next replay takes. A dropped event saying the old value leaves it.
+func TestDropAfterTheReplaysCopyIsComparedWithTheInstalledGroup(t *testing.T) {
+	const prefix, oldSID, newSID = "10.1.1.0/24", "fd00:2::2", "fd00:2::99"
+	for _, loss := range []v1.CplaneInputLoss{v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE} {
+		for _, dropped := range []string{oldSID, newSID} {
+			t.Run(loss.String()+"/"+dropped, func(t *testing.T) {
+				m, src, ops, p, r0 := lossSources(t, loss)
+				const stale = 200 * time.Millisecond
+				setStale(p, stale)
+				src.setRib(r0, vpnPath(t, prefix, newSID))
+				// The first replay stops with everything handed; the second, which
+				// the drop asks for, before its start is handled.
+				handed, second := make(chan struct{}), make(chan struct{})
+				firstGate, secondGate := make(chan struct{}), make(chan struct{})
+				var first, last sync.Once
+				open := func() { first.Do(func() { close(firstGate) }) }
+				release := func() { open(); last.Do(func() { close(secondGate) }) }
+				t.Cleanup(release)
+				var starts int
+				ready := make(chan struct{})
+				if !p.worker.submitBarrier(func() {
+					prepare, call := p.worker.prepare, p.worker.handler
+					p.worker.prepare = func(batch *v1.PluginEventBatch) (*v1.PluginEventBatch, error) {
+						for _, ev := range batch.Events {
+							if ev.Kind == v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY {
+								if starts++; starts == 2 {
+									close(second)
+									<-secondGate
+								}
+							}
+						}
+						return prepare(batch)
+					}
+					p.worker.handler = func(ctx context.Context, raw []byte) ([]byte, error) {
+						var batch v1.PluginEventBatch
+						if err := proto.Unmarshal(raw, &batch); err != nil {
+							return nil, err
+						}
+						for _, ev := range batch.Events {
+							if ev.Kind == v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY && starts == 1 {
+								close(handed)
+								<-firstGate
+							}
+						}
+						return call(ctx, raw)
+					}
+					close(ready)
+				}) {
+					t.Fatal("could not install the stalls")
+				}
+				<-ready
+				fill := fillQueue(t, src, p, r0)
+				src.emit("custom-behavior", r0) // dropped: a replay is owed
+				fill()
+				waitEntered(t, handed)
+				if !installed(ops, prefix) {
+					t.Fatalf("the group went before the drop: %v", v4(ops))
+				}
+				batch := m.routeBatch(vpnPath(t, prefix, dropped))
+				p.input.tracker().see(batch.Events[0].Route, batch.Events[0].Sequence)
+				p.worker.reportDrop(delivery{batch: batch, live: true})
+				open()
+				waitEntered(t, second)
+				if dropped == newSID {
+					waitFor(t, "the removal of the group that says the old value", func() bool { return !installed(ops, prefix) })
+				} else {
+					time.Sleep(2 * stale)
+					if !installed(ops, prefix) {
+						t.Fatalf("the group went, though the newest route is the one it was declared from: %v", v4(ops))
+					}
+				}
+				if !installed(ops, "10.1.0.0/24") {
+					t.Fatalf("a group of an untouched source went: %v", v4(ops))
+				}
+				release()
+				waitFor(t, "the replay", func() bool {
+					st, _ := m.StatsFor("custom-behavior")
+					return st.DeliveryIdle && st.InputReady
+				})
+				if got := v4(ops); !slices.Equal(got, []string{"10.1.0.0/24", prefix}) {
+					t.Fatalf("after the replay: %v", got)
+				}
+			})
+		}
 	}
+}
+
+// The tracker's side of a drop while a replay is unpublished. No group is
+// applied then, so the installed ones say what the plugin had before the
+// replay: a drop of that very value leaves the groups declared from it, and
+// any other leaves none, whatever the replay handed since. Whether the path
+// is live is judged by what the replay hands.
+func TestTrackerDropsDuringAReplay(t *testing.T) {
+	const prefix, oldSID, newSID = "10.1.0.0/24", "fd00:2::1", "fd00:2::99"
+	a, b := EncodeRouteEvent(vpnPath(t, prefix, oldSID)), EncodeRouteEvent(vpnPath(t, prefix, newSID))
+	key, _ := inputSDKRoute(a).BGPKey()
+	h := sourceHandle(key)
 	hand := func(tr *sourceTracker, r *v1.PluginRoute, seq uint64, contexts ...string) {
-		key, _ := inputSDKRoute(r).BGPKey()
 		tr.hand(key, seq, contexts, routeContextKey(r), routeDigest(r))
 	}
 	drop := func(tr *sourceTracker, r *v1.PluginRoute, seq uint64) {
 		tr.see(r, seq)
 		tr.dropped(r, seq)
 	}
-	affected := func(tr *sourceTracker) bool {
-		due, _ := tr.takeDue(time.Now().Add(tr.stale), false)
-		return len(due) > 0
+	name := func(tr *sourceTracker) *outputGroup {
+		_, gen := tr.declarable(&v1.PluginGroupReplace{Key: "g", Context: "vpn", Sources: []uint64{h}, Headends: []*v1.PluginHeadendEntry{{}}})
+		g := &outputGroup{context: "vpn", sources: []uint64{h}, gen: gen}
+		tr.name("g", g, true)
+		return g
 	}
-	// start is a published tracker (lossTracker) with a second replay begun
-	// at seq 10, and the same route with another SID.
-	start := func(t *testing.T) (*sourceTracker, *v1.PluginRoute, *v1.PluginRoute, uint64) {
-		tr, r, h := lossTracker(t, keep)
-		tr.published(groups(h))
+	const (
+		dead    = 1 << iota // the path is not live after the steps
+		gone                // the group goes, at T_stale under keep and at once under remove
+		unshown             // publishing the replay removes the group
+	)
+	for _, tc := range []struct {
+		name string
+		do   func(tr *sourceTracker) // a second replay began at seq 10; the group is declared from a
+		want int
+	}{
+		{"the same value", func(tr *sourceTracker) { drop(tr, a, 11) }, dead | unshown}, // not handed yet
+		{"the same value, then the copy", func(tr *sourceTracker) { drop(tr, a, 11); hand(tr, a, 10, "vpn") }, 0},
+		{"the same value after the copy", func(tr *sourceTracker) { hand(tr, a, 10, "vpn"); drop(tr, a, 11) }, 0},
+		{"another value", func(tr *sourceTracker) { drop(tr, b, 11) }, dead | gone | unshown},
+		{"another value, then an older copy", func(tr *sourceTracker) { drop(tr, b, 11); hand(tr, a, 10, "vpn") }, dead | gone | unshown},
+		{"another value the replay handed", func(tr *sourceTracker) { hand(tr, b, 10, "vpn"); drop(tr, b, 11) }, gone},
+		{"the same value after the replay handed another", func(tr *sourceTracker) { hand(tr, b, 10, "vpn"); drop(tr, a, 11) }, dead | unshown},
+		{"the same value, then another copy", func(tr *sourceTracker) { drop(tr, a, 11); hand(tr, b, 10, "vpn") }, dead | unshown},
+		{"the same value, handed in no context", func(tr *sourceTracker) { hand(tr, a, 10); drop(tr, a, 11) }, dead | unshown},
+		{"the same value in a second attempt", func(tr *sourceTracker) {
+			hand(tr, b, 10, "vpn")
+			tr.beginReplay(12)
+			drop(tr, a, 13)
+			hand(tr, a, 12, "vpn")
+		}, 0},
+		{"another value in a second attempt", func(tr *sourceTracker) {
+			hand(tr, b, 10, "vpn")
+			tr.beginReplay(12)
+			drop(tr, b, 13)
+		}, dead | gone | unshown},
+	} {
+		for _, loss := range []v1.CplaneInputLoss{v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE} {
+			t.Run(tc.name+"/"+loss.String(), func(t *testing.T) {
+				raw := customInputPolicy(1, 0)
+				raw.OnInputLoss = loss
+				policy, err := parseInputPolicy(raw, []bgp.Family{bgp.FamilyVPNv4})
+				if err != nil {
+					t.Fatal(err)
+				}
+				tr := newSourceTracker(policy, zap.NewNop())
+				hand(tr, a, 1, "vpn")
+				g := name(tr)
+				groups := map[string]*outputGroup{"g": g}
+				tr.beginReplay(10)
+				tc.do(tr)
+				if live := tr.live([]uint64{h}, "vpn"); live == (tc.want&dead != 0) {
+					t.Errorf("live: %v", live)
+				}
+				at := time.Now()
+				if loss == v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP {
+					if due, _ := tr.takeDue(at, false); len(due) != 0 {
+						t.Errorf("due before T_stale under keep: %+v", due)
+					}
+					at = at.Add(tr.stale)
+				}
+				due, _ := tr.takeDue(at, false)
+				if removed := len(due) == 1 && due[0].gen > g.gen; removed != (tc.want&gone != 0) || len(due) > 1 {
+					t.Errorf("removed for the loss: %v (%+v)", removed, due)
+				}
+				if left, _, _ := tr.published(groups); (len(left) == 1) != (tc.want&unshown != 0) {
+					t.Errorf("removed at the publication: %v", left)
+				}
+			})
+		}
+	}
+
+	policy, err := parseInputPolicy(customInputPolicy(1, 0), []bgp.Family{bgp.FamilyVPNv4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("the group is older than what the plugin was handed", func(t *testing.T) {
+		tr := newSourceTracker(policy, zap.NewNop())
+		hand(tr, a, 1, "vpn")
+		g := name(tr)
+		hand(tr, b, 2, "vpn") // nothing was declared from it
 		tr.beginReplay(10)
-		return tr, r, EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", "fd00:2::99")), h
+		drop(tr, b, 11)
+		if due, _ := tr.takeDue(time.Now().Add(tr.stale), false); len(due) != 1 || due[0].gen <= g.gen {
+			t.Fatalf("the group declared from the older value stays: %+v", due)
+		}
+	})
+	// The registration is updated while the plugin declares from b: the
+	// registry switched before the apply, so the declaration is discarded and
+	// the group its successor adopts still says a.
+	for _, adoptFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("the declaration was lost to a handoff/adopted before the drop=%t", adoptFirst), func(t *testing.T) {
+			old, tr := newSourceTracker(policy, zap.NewNop()), newSourceTracker(policy, zap.NewNop())
+			hand(old, a, 1, "vpn")
+			groups := map[string]*outputGroup{"g": name(old)}
+			hand(old, b, 2, "vpn")
+			old.handOver(tr)
+			tr.beginReplay(10)
+			if adoptFirst {
+				tr.adopt(groups)
+			}
+			drop(tr, b, 11)
+			if !adoptFirst {
+				tr.adopt(groups)
+			}
+			if due, _ := tr.takeDue(time.Now().Add(tr.stale), false); len(due) != 1 || due[0].gen <= groups["g"].gen {
+				t.Fatalf("the group declared from the older value stays: %+v", due)
+			}
+		})
 	}
-	t.Run("unchanged", func(t *testing.T) {
-		tr, r, _, h := start(t)
-		drop(tr, r, 11)
-		hand(tr, r, 10, "vpn")
-		if !tr.live([]uint64{h}, "vpn") || affected(tr) {
-			t.Fatal("an unchanged route was lost")
-		}
-		if unshown, _, _ := tr.published(groups(h)); len(unshown) != 0 {
-			t.Fatalf("removed when the replay was published: %v", unshown)
-		}
-	})
-	t.Run("changed", func(t *testing.T) {
-		tr, _, changed, h := start(t)
-		drop(tr, changed, 11)
-		if tr.live([]uint64{h}, "vpn") || !affected(tr) {
-			t.Fatal("a changed route was not lost")
-		}
-	})
-	t.Run("the replay's copy is older than the drop", func(t *testing.T) {
-		tr, r, changed, h := start(t)
-		drop(tr, r, 11)
-		hand(tr, changed, 10, "vpn")
-		if tr.live([]uint64{h}, "vpn") || !affected(tr) {
-			t.Fatal("a copy that differs from the newest event is live")
-		}
-	})
-	t.Run("the replay does not hand the path", func(t *testing.T) {
-		tr, r, _, h := start(t)
-		drop(tr, r, 11)
-		if unshown, _, _ := tr.published(groups(h)); len(unshown) != 1 {
-			t.Fatalf("a group whose source the replay did not show stayed: %v", unshown)
-		}
+	t.Run("a replay that does not hand the path loses it", func(t *testing.T) {
+		tr := newSourceTracker(policy, zap.NewNop())
+		hand(tr, a, 1, "vpn")
+		tr.beginReplay(10)
+		drop(tr, a, 11)
+		tr.published(nil)
 		if !tr.lossAffects(nil) {
 			t.Fatal("the plugin lacks the path, and nothing says so")
 		}
 	})
-	t.Run("the replay hands the path in no context", func(t *testing.T) {
-		tr, r, _, h := start(t)
-		hand(tr, r, 10)
-		drop(tr, r, 11)
-		if tr.live([]uint64{h}, "vpn") || !affected(tr) {
-			t.Fatal("a route the plugin is not shown any more was not lost")
-		}
-	})
-	t.Run("a replay begun again before it was published", func(t *testing.T) {
-		tr, r, changed, _ := start(t)
-		hand(tr, changed, 10, "vpn")
-		tr.beginReplay(12)
-		drop(tr, r, 13)
-		if affected(tr) {
-			t.Fatal("the group was declared from this very route")
-		}
-	})
-	t.Run("a path gone before the replay is forgotten when it is published", func(t *testing.T) {
-		tr, _, _, _ := start(t)
+	t.Run("a path that is gone is forgotten when the replay is published", func(t *testing.T) {
+		tr := newSourceTracker(policy, zap.NewNop())
+		hand(tr, a, 1, "vpn")
+		tr.beginReplay(10)
 		tr.published(nil)
 		if n := len(tr.paths); n != 0 {
 			t.Fatalf("%d paths kept", n)

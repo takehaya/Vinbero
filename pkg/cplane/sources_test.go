@@ -1133,9 +1133,9 @@ func TestSourcesHandoffDuringAReplay(t *testing.T) {
 					handPath(tr, "one", 1, "x", "y")
 					handPath(tr, "two", 2, "x")
 					groups := map[string]*outputGroup{
-						"one-x": {context: "x", sources: []uint64{h1}},
-						"one-y": {context: "y", sources: []uint64{h1}},
-						"two-x": {context: "x", sources: []uint64{h2}},
+						"one-x": {context: "x", sources: []uint64{h1}, gen: tr.gen},
+						"one-y": {context: "y", sources: []uint64{h1}, gen: tr.gen},
+						"two-x": {context: "x", sources: []uint64{h2}, gen: tr.gen},
 					}
 					for key, g := range groups {
 						tr.name(key, g, true)
@@ -1278,6 +1278,7 @@ func TestSourcesEventBeforeTheGroupsArriveFollowsItsDelivery(t *testing.T) {
 					tr := newSourceTracker(parsed, zap.NewNop())
 					g := &outputGroup{context: "vpn", sources: []uint64{tr.handle(key)}}
 					deliver(tr, adv, 1, "vpn")
+					g.gen = tr.gen
 					tr.name("g", g, true)
 					tr.beginReplay(3)
 					deliver(tr, adv, 4, "vpn")
@@ -1427,15 +1428,17 @@ func TestSourcesLateHandCountsForTheSuccessor(t *testing.T) {
 			handoff   []string // what a handoff does instead of want, when it cannot tell
 			forgotten bool     // no record of the path is left
 		}{
-			{name: "the old value dropped after", steps: []step{late(hand(changed, 5, "vpn")), see(adv, 6), drop(adv, 6)}, want: []string{loss}},
-			{name: "the old value dropped before", steps: []step{see(adv, 6), drop(adv, 6), late(hand(changed, 5, "vpn"))}, want: []string{loss}},
-			{name: "the change dropped after", steps: []step{late(hand(changed, 5, "vpn")), see(changed, 6), drop(changed, 6)}, handoff: []string{loss}},
+			// One tracker knows that the group was declared from adv.
+			{name: "the old value dropped after", steps: []step{late(hand(changed, 5, "vpn")), see(adv, 6), drop(adv, 6)}, handoff: []string{loss}},
+			{name: "the old value dropped before", steps: []step{see(adv, 6), drop(adv, 6), late(hand(changed, 5, "vpn"))}, handoff: []string{loss}},
+			// The group still says the old value, and the drop puts off the replay that changes it.
+			{name: "the change dropped after", steps: []step{late(hand(changed, 5, "vpn")), see(changed, 6), drop(changed, 6)}, want: []string{loss}},
 			{
 				// A replay holds the live change back until after its own copy.
-				name:   "held behind a replay copy",
-				before: []step{hand(adv, 6, "vpn")},
-				steps:  []step{late(hand(changed, 5, "vpn")), see(adv, 7), drop(adv, 7)},
-				want:   []string{loss},
+				name:    "held behind a replay copy",
+				before:  []step{hand(adv, 6, "vpn")},
+				steps:   []step{late(hand(changed, 5, "vpn")), see(adv, 7), drop(adv, 7)},
+				handoff: []string{loss},
 			},
 			{
 				name:    "a newer value handed first",
@@ -1469,7 +1472,6 @@ func TestSourcesLateHandCountsForTheSuccessor(t *testing.T) {
 				steps:     []step{late(replay(6)), late(hand(adv, 7))},
 			},
 			{
-				// One tracker knows that the group was declared from adv.
 				name:    "an equal drop after a replay the old instance begins late",
 				steps:   []step{late(replay(6)), see(adv, 7), drop(adv, 7)},
 				handoff: []string{loss},
@@ -1481,6 +1483,7 @@ func TestSourcesLateHandCountsForTheSuccessor(t *testing.T) {
 					g := &outputGroup{context: "vpn", sources: []uint64{tr.handle(key)}}
 					groups := map[string]*outputGroup{"g": g}
 					deliver(tr, adv, 1, "vpn")
+					g.gen = tr.gen
 					tr.name("g", g, true)
 					tr.beginReplay(3)
 					deliver(tr, adv, 4, "vpn")
@@ -1589,10 +1592,10 @@ func TestSourcesReplayLeavesOtherPathsGenerations(t *testing.T) {
 	_, h2 := pathKeyOf("two")
 	handPath(old, "one", 1, "x", "y")
 	handPath(old, "two", 2, "x")
-	gone := &outputGroup{context: "y", sources: []uint64{h1}}
+	gone := &outputGroup{context: "y", sources: []uint64{h1}, gen: old.gen}
 	kept := map[string]*outputGroup{
-		"one-x": {context: "x", sources: []uint64{h1}},
-		"two-x": {context: "x", sources: []uint64{h2}},
+		"one-x": {context: "x", sources: []uint64{h1}, gen: old.gen},
+		"two-x": {context: "x", sources: []uint64{h2}, gen: old.gen},
 	}
 	old.name("one-y", gone, true)
 	for key, g := range kept {
