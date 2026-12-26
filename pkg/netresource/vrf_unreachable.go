@@ -254,14 +254,13 @@ var listVrfDevices = func() ([]*netlink.Vrf, error) {
 // releaseUnreachableLocked gives up the routes the VRF at idx added, for a
 // delete or for an opt-out (releaseRoutesLocked). The record at idx no
 // longer lists them afterwards, except the families whose removal failed.
-// devices is the VRF device listing to decide on, nil to list them now.
 // Callers hold m.mu.
-func (m *ResourceManager) releaseUnreachableLocked(idx int, devices []*netlink.Vrf) error {
+func (m *ResourceManager) releaseUnreachableLocked(idx int) error {
 	v := &m.state.VRFs[idx]
 	if len(v.UnreachableDefaultAdded) == 0 {
 		return nil
 	}
-	left, err := m.releaseRoutesLocked(v.Name, v.TableID, v.UnreachableDefaultAdded, devices)
+	left, err := m.releaseRoutesLocked(v.Name, v.TableID, v.UnreachableDefaultAdded)
 	v.UnreachableDefaultAdded = left
 	return err
 }
@@ -279,9 +278,8 @@ func (m *ResourceManager) releaseUnreachableLocked(idx int, devices []*netlink.V
 //
 // It returns the families that are still name's: those whose removal
 // failed, or all of them when the VRF devices cannot be listed, with the
-// error. devices is the listing to decide on, nil to list them now. Callers
-// hold m.mu.
-func (m *ResourceManager) releaseRoutesLocked(name string, table uint32, families []string, devices []*netlink.Vrf) ([]string, error) {
+// error. Callers hold m.mu.
+func (m *ResourceManager) releaseRoutesLocked(name string, table uint32, families []string) ([]string, error) {
 	for i := range m.state.VRFs {
 		o := &m.state.VRFs[i]
 		if !m.tablesOpen && o.Name != name && o.TableID == table && !o.OptedOut() {
@@ -291,11 +289,9 @@ func (m *ResourceManager) releaseRoutesLocked(name string, table uint32, familie
 			return nil, nil
 		}
 	}
-	if devices == nil {
-		var err error
-		if devices, err = listVrfDevices(); err != nil {
-			return families, fmt.Errorf("list VRF devices: %w", err)
-		}
+	devices, err := listVrfDevices()
+	if err != nil {
+		return families, fmt.Errorf("list VRF devices: %w", err)
 	}
 	for _, d := range devices {
 		// The record may name the device by one of its names, its name or an
@@ -743,7 +739,7 @@ func (m *ResourceManager) decideUnreachableLocked(idx int) error {
 	}
 	v.setNoUnreachableDefault(no)
 	if no || m.tablesOpen {
-		return m.releaseUnreachableLocked(idx, nil)
+		return m.releaseUnreachableLocked(idx)
 	}
 	return nil
 }

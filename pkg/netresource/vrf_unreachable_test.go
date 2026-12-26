@@ -767,3 +767,65 @@ func TestReconcileConfigOnAnotherTableKeepsRecordSetting(t *testing.T) {
 		t.Error("the config's VRF on table 200: want it refused")
 	}
 }
+
+// Another manager can put a VRF on the table while DeleteVrf is saving
+// the addresses of the ports that will lose their master.
+func TestDeleteVrfRechecksTableUsersAfterPreflight(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	port := addDummy(t, "port1")
+	if _, err := m.CreateVrf("blue", 100, []string{"port1"}, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	wantUnreachable(t, 100, 1)
+	orig := addrDump
+	t.Cleanup(func() { addrDump = orig })
+	added := false
+	addrDump = func(idx, family int) ([]netlink.Addr, error) {
+		if !added && idx == port.Attrs().Index {
+			if err := netlink.LinkAdd(&netlink.Vrf{LinkAttrs: netlink.LinkAttrs{Name: "outside"}, Table: 100}); err != nil {
+				t.Fatal(err)
+			}
+			added = true
+		}
+		return orig(idx, family)
+	}
+	if err := m.DeleteVrf("blue"); err != nil {
+		t.Fatal(err)
+	}
+	if !added {
+		t.Fatal("DeleteVrf did not read the port's addresses")
+	}
+	wantUnreachable(t, 100, 1)
+}
+
+func TestDeleteVrfKeepsOwnershipWhenRecheckFails(t *testing.T) {
+	withTestNetns(t)
+	m := newTestManager(t)
+	createVrfOrSkip(t, m, "blue", 100, false)
+	before, _ := m.GetVrfByName("blue")
+	orig := listVrfDevices
+	t.Cleanup(func() { listVrfDevices = orig })
+	calls := 0
+	listVrfDevices = func() ([]*netlink.Vrf, error) {
+		calls++
+		if calls == 2 {
+			return nil, netlink.ErrDumpInterrupted
+		}
+		return orig()
+	}
+	if err := m.DeleteVrf("blue"); !errors.Is(err, netlink.ErrDumpInterrupted) {
+		t.Fatalf("delete with failed recheck: got %v, want interrupted dump", err)
+	}
+	if _, err := netlink.LinkByName("blue"); !errors.As(err, &netlink.LinkNotFoundError{}) {
+		t.Fatalf("expected the VRF device to be gone, got %v", err)
+	}
+	if got, ok := m.GetVrfByName("blue"); !ok || !slices.Equal(got.UnreachableDefaultAdded, before.UnreachableDefaultAdded) {
+		t.Fatalf("lost route ownership after failed recheck: %+v", got)
+	}
+	wantUnreachable(t, 100, 1)
+	if err := m.DeleteVrf("blue"); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	wantUnreachable(t, 100, 0)
+}
