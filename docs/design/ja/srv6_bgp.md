@@ -535,7 +535,7 @@ MUP は経路の種類で役割が分かれ、方向ごとにペアになりま�
 
 - T1ST (session transformed type 1): per-UE の downlink セッションです。UE prefix・TEID・QFI・gNB endpoint を運び、MUP-PE が消費します。
 - T2ST (session transformed type 2): uplink の aggregate セッションです。endpoint と可変長の TEID prefix を運び、MUP-GW が消費します。
-- ISD (interwork segment discovery): interwork segment の到達性です。MUP-GW が広報し、T1ST の SID 解決に使います。GoBGP v3.6 や v3.7 のようにアドレス全体を送る peer もあります。GoBGP は prefix の後ろの余分な octet を無視し、送信時には prefix に必要な octet だけを送ります。どちらの形式で withdraw を受けても同じ経路を取り消します。指定された prefix 長に必要な octet が足りない場合はエラーです。
+- ISD (interwork segment discovery): interwork segment の到達性です。MUP-GW が広報し、T1ST の SID 解決に使います。GoBGP v3.6 や v3.7 のようにアドレス全体を送る peer もあります。GoBGP は prefix の後ろの余分な octet を無視し、送信時には prefix に必要な octet だけを送ります。どちらの形式で withdraw を受けても同じ経路を取り消します。指定された prefix 長に必要な octet が足りない場合はエラーです。GoBGP v3.6 と v3.7 は、短い形式を受け取れません。prefix がアドレス全体より短い ISD を受けると、その session の MUP を無効にします。このような ISD は policy で止めて、送らないでください。T1ST でもアドレス全体を送ります。UE の prefix がアドレス全体より短いと、draft の形式と見分けられず、TEID を誤って読みます。この版の peer には host prefix で送らせてください。
 - DSD (direct segment discovery): direct segment の到達性で、MUP Extended Community の segment id を持ちます。MUP-PE が広報し、T2ST の SID 解決に使います。
 
 ペアは downlink が T1ST + ISD、uplink が T2ST + DSD です。T1ST は TEID を exact 値で運びますが、T2ST は TEID を可変長 prefix で運び (EndpointAddressLength が endpoint と TEID の有効ビットを覆う)、1 経路で TEID 範囲を集約できます。これが uplink の data plane の選択を決めます。
