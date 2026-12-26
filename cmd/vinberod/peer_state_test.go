@@ -638,7 +638,9 @@ func TestRuntimePeerPresenceKeys(t *testing.T) {
 func TestPrepareBootBGPPeers_SavedRecordsNamingWhatIsGoneWaitPending(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	state := `{"vrfs":[],"bridges":[],
-"runtime_bgp_peer_groups":[{"name":"rt-group","peer_asn":65003,"families":["vpnv4"],"import_policies":["gone-policy"]}],
+"runtime_bgp_peer_groups":[
+ {"name":"rt-group","peer_asn":65003,"families":["vpnv4"],"import_policies":["gone-policy"]},
+ {"name":"rt-kept","peer_asn":65004,"families":["vpnv4"],"import_policies":["kept-policy"]}],
 "runtime_bgp_peers":[
  {"neighbor":"2001:db8::2","peer_group":"rr-clients","families":["vpnv4"]},
  {"neighbor":"2001:db8::3","peer_asn":65000,"families":["zz_gone_opaque"]},
@@ -663,8 +665,9 @@ func TestPrepareBootBGPPeers_SavedRecordsNamingWhatIsGoneWaitPending(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
+	policies := &bootBGPPolicyPlan{allPolicies: []bgp.RoutePolicy{{Name: "kept-policy"}}}
 	core, logs := observer.New(zap.WarnLevel)
-	plan, err := prepareBootBGPPeers(cfg, false, load(), nil, fakeBootProber{}, zap.New(core))
+	plan, err := prepareBootBGPPeers(cfg, false, load(), policies, fakeBootProber{}, zap.New(core))
 	if err != nil {
 		t.Fatalf("the start stops: %v", err)
 	}
@@ -686,17 +689,28 @@ func TestPrepareBootBGPPeers_SavedRecordsNamingWhatIsGoneWaitPending(t *testing.
 			t.Errorf("pending reason of range %s = %q, want it to name %s", prefix, got, want)
 		}
 	}
-	if len(plan.allPeers)+len(plan.allPeerGroups)+len(plan.allDynamicNeighbors) != 0 {
-		t.Errorf("the speaker gets %v %v %v, want none of the pending records", plan.allPeers, plan.allPeerGroups, plan.allDynamicNeighbors)
+	if len(plan.allPeers)+len(plan.allDynamicNeighbors) != 0 || len(plan.allPeerGroups) != 1 || plan.allPeerGroups[0].Name != "rt-kept" {
+		t.Errorf("the speaker gets %v %v %v, want only rt-kept, whose policy is installed", plan.allPeers, plan.allPeerGroups, plan.allDynamicNeighbors)
 	}
-	if len(plan.runtimePeers) != 4 || len(plan.runtimePeerGroups) != 1 || len(plan.runtimeDynamicNeighbors) != 2 {
-		t.Errorf("runtime records %d/%d/%d, want all 4/1/2 kept for the state file", len(plan.runtimePeers), len(plan.runtimePeerGroups), len(plan.runtimeDynamicNeighbors))
+	if len(plan.runtimePeers) != 4 || len(plan.runtimePeerGroups) != 2 || len(plan.runtimeDynamicNeighbors) != 2 {
+		t.Errorf("runtime records %d/%d/%d, want all 4/2/2 kept for the state file", len(plan.runtimePeers), len(plan.runtimePeerGroups), len(plan.runtimeDynamicNeighbors))
 	}
 	if n := logs.FilterMessageSnippet("pending").Len(); n != 7 {
 		t.Errorf("%d pending warnings, want one per record (7)", n)
 	}
-	if res := load(); len(res.RuntimeBgpPeers()) != 4 || len(res.RuntimeBgpPeerGroups()) != 1 || len(res.RuntimeBgpDynamicNeighbors()) != 2 {
+	if res := load(); len(res.RuntimeBgpPeers()) != 4 || len(res.RuntimeBgpPeerGroups()) != 2 || len(res.RuntimeBgpDynamicNeighbors()) != 2 {
 		t.Errorf("the state file lost records: %+v %+v %+v", res.RuntimeBgpPeers(), res.RuntimeBgpPeerGroups(), res.RuntimeBgpDynamicNeighbors())
+	}
+
+	// A peer of the config that joins the pending group refuses the start
+	// with an error that says the group is pending.
+	withPeer, err := config.Load(head + "  peers:\n    - {neighbor: 2001:db8::9, peer_group: rt-group}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prepareBootBGPPeers(withPeer, false, load(), policies, fakeBootProber{}, zap.NewNop()); err == nil ||
+		!strings.Contains(err.Error(), `names peer group "rt-group", a saved group left pending`) {
+		t.Errorf("config peer joining a pending group: err = %v, want the refusal that says the group is pending", err)
 	}
 
 	// The next start that has the peer group finds its member and range.

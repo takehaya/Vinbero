@@ -147,6 +147,9 @@ func prepareBootBGPPeers(
 	if err := checkConfigPeerGroupPolicies(cfgPGs, installed); err != nil {
 		return nil, err
 	}
+	if err := checkConfigRefsToPendingGroups(cfgPeers, cfgDNs, plan.pendingPeerGroups); err != nil {
+		return nil, err
+	}
 	if err := preflightBootPeers(plan, prober, lg); err != nil {
 		return nil, err
 	}
@@ -264,6 +267,23 @@ func checkConfigPeerGroupPolicies(groups []bgp.PeerGroupConfig, installed map[st
 	return nil
 }
 
+// checkConfigRefsToPendingGroups refuses the start when a peer or range of
+// the config joins a saved peer group left pending, with an error that says
+// so; the preflight would only say the group is not found.
+func checkConfigRefsToPendingGroups(peers []bgp.PeerConfig, dns []bgp.DynamicNeighborConfig, pendingGroups map[string]string) error {
+	for _, p := range peers {
+		if reason, ok := pendingGroups[p.PeerGroup]; ok && p.PeerGroup != "" {
+			return fmt.Errorf("peer %s in the config names peer group %q, a saved group left pending: %s", p.Key(), p.PeerGroup, reason)
+		}
+	}
+	for _, dn := range dns {
+		if reason, ok := pendingGroups[dn.PeerGroup]; ok {
+			return fmt.Errorf("dynamic neighbor %s in the config names peer group %q, a saved group left pending: %s", dn.Prefix, dn.PeerGroup, reason)
+		}
+	}
+	return nil
+}
+
 // pendingRuntimeRecord reports whether the entry of an all list with key is
 // a pending saved record. A config entry of the same key is never one: the
 // saved record of a key the config declares is pruned before this.
@@ -294,7 +314,7 @@ func runtimePeerGroupPendingReason(pg bgp.PeerGroupConfig, kcIndex map[string]au
 		names []string
 	}{{"import", pg.ImportPolicies}, {"export", pg.ExportPolicies}} {
 		for _, name := range ref.names {
-			if _, ok := policies[name]; !ok {
+			if _, ok := policies[name]; !ok && policies != nil {
 				return fmt.Sprintf("%s policy %q is not installed at this start (missing, or pending itself)", ref.dir, name)
 			}
 		}
