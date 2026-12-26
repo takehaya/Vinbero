@@ -644,7 +644,7 @@ func (i *Instance) freeGuest(ctx context.Context, ptr, length uint32) {
 	// log budget: a free that fails on every call must not cost a line
 	// per call.
 	if i.mod.IsClosed() || i.logAllowed() {
-		i.logger.Warn("plugin free failed", zap.String("plugin", i.name), zap.Error(i.classify(callCtx, err)))
+		i.logger.Warn("plugin free failed", zap.Error(i.classify(callCtx, err)))
 	}
 }
 
