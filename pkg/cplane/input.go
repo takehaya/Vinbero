@@ -432,6 +432,16 @@ func nativePrefix(n gp.NLRI) (netip.Prefix, bool) {
 		return r.Prefix, r.Prefix.IsValid()
 	case *gp.LabeledVPNIPAddrPrefix:
 		return r.Prefix, r.Prefix.IsValid()
+	case *gp.SRPolicyNLRI:
+		endpoint, ok := netip.AddrFromSlice(r.Endpoint)
+		if !ok || !endpoint.Is6() {
+			return netip.Prefix{}, false
+		}
+		if endpoint.IsUnspecified() {
+			// A color-only policy needs a grant covering all IPv6 endpoints.
+			return netip.PrefixFrom(endpoint, 0), true
+		}
+		return netip.PrefixFrom(endpoint, 128), true
 	case *gp.EVPNNLRI:
 		if p, ok := r.RouteTypeData.(*gp.EVPNIPPrefixRoute); ok {
 			return netip.PrefixFrom(p.IPPrefix, int(p.IPPrefixLength)).Masked(), true

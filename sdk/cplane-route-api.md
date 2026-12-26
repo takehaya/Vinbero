@@ -8,7 +8,16 @@ The SDK exposes the pinned GoBGP **packet model**; it does not expose the GoBGP 
 
 Registration opts in with `CplanePluginRegisterRequest.input.version = 1` or `vinbero plugin cplane register --input-policy policy.json`.
 The policy defines named contexts and grants by family, route target, peer, and prefix.
-Route-target families require explicit RT grants; unicast grants require both peer and prefix restrictions.
+VPN, EVPN, MUP and opaque families with an RD require explicit route targets.
+Opaque families without an RD require peers and forbid route targets and prefixes.
+Both `ipv6_unicast` and `sr_policy_ipv6` require peers and prefixes and forbid route targets.
+Plugins cannot subscribe to `ipv4_unicast`.
+
+A grant prefix must contain the whole route prefix. For SR Policy the host uses the endpoint as a /128.
+A color-only policy (endpoint `::`) matches only `::/0`, even if the grant lists `::/128`.
+For MUP the host uses the ISD or T1ST prefix, the DSD address or the T2ST endpoint. The last two count as host prefixes.
+Omit prefixes to receive opaque routes or EVPN routes other than RT5. They have no prefix to match.
+
 Each grant combines its restrictions with AND; multiple grants combine with OR.
 A path may belong to several contexts, but the View stores it once.
 The configure envelope contains only context names and families, each context's MUP output scope, the most paths the host delivers at once, the call timeout of a WASM instance, plus the operator's original payload and codec identifier.
