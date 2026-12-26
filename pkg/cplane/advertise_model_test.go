@@ -162,6 +162,10 @@ type modelState struct {
 	locators   map[string]bool
 	bLease     map[string]bool // keys ownerB holds
 	operator   map[string]bool // keys a producer without a lease holds
+	// awaitRetry: keys such a producer let go while the plugin wanted
+	// them. BGP refused the plugin's route, and nothing tells the host
+	// when the producer lets go: the key goes out at its retry.
+	awaitRetry map[string]bool
 	bHeadend   bool
 	// Injected failures, which stop at heal.
 	failAdv, failWd map[string]bool // by prefix
@@ -181,7 +185,7 @@ func newModelState(strict bool, addr map[string]netip.Addr) *modelState {
 		sidLocator: map[netip.Addr]string{},
 		draining:   map[netip.Addr]bool{},
 		locators:   map[string]bool{"main": true, "second": true},
-		bLease:     map[string]bool{}, operator: map[string]bool{},
+		bLease:     map[string]bool{}, operator: map[string]bool{}, awaitRetry: map[string]bool{},
 		failAdv: map[string]bool{}, failWd: map[string]bool{},
 		wire: map[string]string{}, wireVRF: map[string]string{},
 	}
@@ -198,7 +202,7 @@ func (s *modelState) clone() *modelState {
 	for _, m := range []*map[string]string{&c.bound, &c.wire, &c.wireVRF} {
 		*m = cloneMap(*m)
 	}
-	for _, m := range []*map[string]bool{&c.scope, &c.locators, &c.bLease, &c.operator, &c.failAdv, &c.failWd} {
+	for _, m := range []*map[string]bool{&c.scope, &c.locators, &c.bLease, &c.operator, &c.awaitRetry, &c.failAdv, &c.failWd} {
 		*m = cloneMap(*m)
 	}
 	c.sids = cloneMap(s.sids)
@@ -301,6 +305,7 @@ func (s *modelState) refusesForwarding(d mDecl) bool {
 
 func (s *modelState) accept(d mDecl, addr map[string]netip.Addr) {
 	s.fromComp = d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
+	s.awaitRetry = map[string]bool{} // a new declaration tries every key
 
 	s.standing = s.standing[:0:0]
 	for _, r := range d.routes {
@@ -506,6 +511,17 @@ func (s *modelState) retry() {
 
 	if s.held != nil && s.live() && s.acceptsHeld() {
 		s.applyHeld()
+	}
+	s.awaitRetry = map[string]bool{}
+}
+
+// letGo is the producer without a lease giving key up. A route of the
+// plugin it held back goes out at the key's retry.
+func (s *modelState) letGo(key string) {
+	held := s.operator[key]
+	delete(s.operator, key)
+	if want, _ := s.expected(); held && want[key] != "" {
+		s.awaitRetry[key] = true
 	}
 }
 
@@ -1038,7 +1054,7 @@ var modelEvents = []modelEvent{
 		model: func(s *modelState, o modelObs) { s.operator[bKey] = o.operator }},
 	{name: "the producer without a lease lets go", id: "C-183",
 		real:  func(w *modelWorld) { w.wire.mu.Lock(); delete(w.wire.operator, bKey); w.wire.mu.Unlock() },
-		model: func(s *modelState, _ modelObs) { delete(s.operator, bKey) }},
+		model: func(s *modelState, _ modelObs) { s.letGo(bKey) }},
 	{name: "owner B takes a headend", id: "C-167", strict: true,
 		real: func(w *modelWorld) {
 			if err := w.p.leases.Acquire(LeaseHeadendV4, mTaken, ownerB); err == nil {
@@ -1369,7 +1385,7 @@ func checkStep(st modelStep, before, s *modelState, l modelLeft, step int, passi
 		// Nothing failed, is left from a failure or waits for a retry:
 		// what the model wants is on the wire now.
 		for _, key := range sortedKeys(s.wire) {
-			if sid := s.wire[key]; st.wire[key] != sid {
+			if sid := s.wire[key]; st.wire[key] != sid && !s.awaitRetry[key] {
 				add("missing", "%s %s is not on the wire (have %q)", key, sid, st.wire[key])
 			}
 		}
@@ -1605,6 +1621,8 @@ var modelSequences = []struct {
 		"advertise out of scope -> advertise A1 -> local SIDs s2 moved -> local SIDs s1 -> local SIDs s1 s2 -> vpn-b shares vpn-a's RD -> advertise A2"},
 	{"a staged local SID set applies before the staged routes, so one naming a SID it releases does not go out", false,
 		"re-register, A2 declared in the build -> local SIDs s1 -> publish"},
+	{"a key another producer refused goes out at its retry, not when the producer lets go", false,
+		"a producer without a lease holds a key -> advertise A2 -> advertise out of scope -> trap restart -> unbind vpn-b -> the producer without a lease lets go -> local SIDs s1 s2 -> trap restart"},
 	{"a check of the live routes at a takeover does not move a route the declaration no longer names", false,
 		"publish -> vpn-b shares vpn-a's RD -> advertise A1 -> withdraw of 10.1 fails -> withdraw of 10.1 fails -> advertise A2 -> vpn-a new RD -> re-register without vpn-b"},
 }
