@@ -11,6 +11,8 @@ Bridge Domain（BD）の BUM（broadcast、未知 unicast、multicast）フレ�
 
 tc モードは、BUM フレームのリモートへのコピーを vinberod が作る copy device (`vinbero-bum`) の ingress に clone し、そこで encap して uplink へ送ります。copy device には XDP の program が無いので、コピーが XDP の program をもう一度通ることはありません。tc はコピーの要求を、copy device の上か、要求が名指す送信元の AC (copy device が無いときのコピーの行き先) の上でだけ `skb->cb` から読み、コピーを送る前に消します。そのため、veth で直接つないだ 2 つの node は、generic XDP でも、相手のコピーを要求として受け取りません。仕組みと、copy device を作れないときの動作は [fdb_vrf.md](fdb_vrf.md#bum転送) を参照してください。
 
+tc が BUM フレームを 1 つずつ encap できるように、XDP は CPU ごとに連続するフレームの metadata を変えて、GRO がまとめないようにします。それでも GSO の packet が tc に届くと、uplink で分割した後も各 packet の IPv6 Payload Length に分割前の長さが残ることがあります。そこで tc はリモート向けのコピーだけを破棄し、`BUM_TC_COPY_DROP` に数えます。ローカルへの転送は続きます。GSO の通信でこの値が増えるときは、フレームがまとまる場所に応じて送信側の segmentation offload か AC の GRO を無効にしてください。
+
 ## flood slot と BD の node 数
 
 BD のリモート PE は `bd_peer_map` の `{bd_id, index}` に入ります。index の範囲で役割が決まります。
@@ -221,4 +223,4 @@ settings:
 
 split horizon で落としたコピーは、TC モードと同じ `SPLIT_HORIZON_TX` に数えます。
 
-tc モードは、失ったコピーを 2 つのカウンタに数えます。`BUM_TC_CLONE_FAIL` は、`bpf_clone_redirect` が作れなかった、または届けられなかった clone の数です。`BUM_TC_COPY_DROP` は、tc が copy device の上、または送信元の AC に戻った先で破棄したコピーの数です。BD や slot が範囲外、slot に peer が無いか flood が外す peer (`flood_exclude`、送信元の AC の Ethernet Segment) である、tc が受け取らなかったコピー ([fdb_vrf.md](fdb_vrf.md#bum転送))、tag が 3 つ以上ある、外側のヘッダーを置く場所が無い、外側のヘッダーの route や解決済みの neighbour が無い、のどれかです。tc モードの clone は 1 つずつカーネルの CPU ごとの backlog (`netif_rx`) を通ります。backlog は、その CPU のすべての device で合わせて `net.core.netdev_max_backlog` 個 (既定は 1000) のパケットを持てます。1 つのフレームは flood の peer 1 つにつき 1 つの場所を使うので、peer が 32 ある BD に 64 フレームがまとめて来ると、2048 の場所が要ります。入りきらない分はカーネルが破棄し、その clone を `BUM_TC_CLONE_FAIL` に数えます。同じ backlog を通るその CPU のほかの device (veth、tun、RPS を使う NIC) のフレームも、backlog が埋まっている間に来たものは一緒に失われます (`/proc/net/softnet_stat` の 2 列目)。flood の peer が 16 以上なら、`netdev_max_backlog` を上げるか、xdp モードを使ってください。
+tc モードは、失ったコピーを 2 つのカウンタに数えます。`BUM_TC_CLONE_FAIL` は、`bpf_clone_redirect` が作れなかった、または届けられなかった clone の数です。`BUM_TC_COPY_DROP` は、tc が copy device の上、または送信元の AC に戻った先で破棄したコピーの数です。BD や slot が範囲外、slot に peer が無いか flood が外す peer (`flood_exclude`、送信元の AC の Ethernet Segment) である、tc が受け取らなかったコピー ([fdb_vrf.md](fdb_vrf.md#bum転送))、GSO の packet、tag が 3 つ以上ある、外側のヘッダーを置く場所が無い、外側のヘッダーの route や解決済みの neighbour が無い、のどれかです。tc モードの clone は 1 つずつカーネルの CPU ごとの backlog (`netif_rx`) を通ります。backlog は、その CPU のすべての device で合わせて `net.core.netdev_max_backlog` 個 (既定は 1000) のパケットを持てます。1 つのフレームは flood の peer 1 つにつき 1 つの場所を使うので、peer が 32 ある BD に 64 フレームがまとめて来ると、2048 の場所が要ります。入りきらない分はカーネルが破棄し、その clone を `BUM_TC_CLONE_FAIL` に数えます。同じ backlog を通るその CPU のほかの device (veth、tun、RPS を使う NIC) のフレームも、backlog が埋まっている間に来たものは一緒に失われます (`/proc/net/softnet_stat` の 2 列目)。flood の peer が 16 以上なら、`netdev_max_backlog` を上げるか、xdp モードを使ってください。

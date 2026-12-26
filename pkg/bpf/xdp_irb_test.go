@@ -142,7 +142,7 @@ func verifyBUMPass(t *testing.T, label string, pkt []byte, ret uint32, out []byt
 	if ret != XDP_PASS {
 		t.Fatalf("%s: ret=%d, want XDP_PASS", label, ret)
 	}
-	// XDP writes an 8-byte BUM metadata prefix ("VNBU" << 32 | vlan_id) before XDP_PASS.
+	// XDP writes an 8-byte BUM metadata prefix ("VNBU", sequence, VLAN) before XDP_PASS.
 	if len(out) < 8+len(pkt) {
 		t.Fatalf("%s: output len=%d too short for BUM meta + frame (%d)", label, len(out), 8+len(pkt))
 	}
