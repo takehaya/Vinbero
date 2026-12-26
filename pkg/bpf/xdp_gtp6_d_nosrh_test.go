@@ -218,3 +218,34 @@ func TestXDPProgGtp6DPayloadLengthPastFrame(t *testing.T) {
 		})
 	}
 }
+
+// GTP-U without an SRH can reach a bound End.M.GTP6.D after a SID of this
+// node advanced to it: an End with PSP popped the SRH, or uN shifted the
+// End.M.GTP6.D's uSID into place. It runs that SID, as when the packet
+// arrives so, instead of going to the kernel unconverted.
+func TestXDPProgEndMGtp6DWithoutSRHAfterLocalSID(t *testing.T) {
+	const src = "fd00:200::1"
+	segs := []string{"fd00:d1::100", "fd00:d2::200"}
+	in4s, in4d := net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4()
+	t.Run("uN shift", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionUsid("fd00:1:100::/48", actionEndUn, 0, [16]byte{}, usidBlockLenBytes)
+		h.createSidFunctionGTP6DPolicy("fd00:1:d6::/48", 8, src, segs)
+		pkt, err := buildGTPUv6Packet(net.ParseIP("2001:db8:1::9"), net.ParseIP("fd00:1:100:d6::"), 0x12345678, 9, in4s, in4d)
+		must(t, "build", err)
+		in := append([]byte(nil), pkt...)
+		ret, out := h.run(pkt)
+		verifyGTPHeadendOutput(t, ret, in, out, len(segs))
+	})
+	t.Run("End with PSP", func(t *testing.T) {
+		h := newXDPTestHelper(t)
+		h.createSidFunctionWithFlavor("fc00:1::e/128", actionEnd, flavorPSP)
+		h.createSidFunctionGTP6DPolicy("fc00:3::d6/128", 8, src, segs)
+		pkt, err := buildSRv6WithGTPUPayload(net.ParseIP("fc00::1"), net.ParseIP("fc00:1::e"), net.ParseIP("fc00:3::d6"),
+			0x12345678, 9, 8, in4s, in4d)
+		must(t, "build", err)
+		in := append([]byte(nil), pkt...)
+		ret, out := h.run(pkt)
+		verifyGTPHeadendOutput(t, ret, in, out, len(segs))
+	})
+}

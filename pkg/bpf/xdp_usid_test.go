@@ -899,7 +899,9 @@ func TestXDPProgEndXUSDAdjacency(t *testing.T) {
 }
 
 // Flavor NONE keeps the pre-USD behavior on tunnelled no-SRH terminals:
-// the packet goes to the kernel with the outer header intact. Pinned so the
+// the packet goes to the kernel with the outer header intact (the test's
+// namespace has no route the kernel would forward it by, see
+// TestXDPProgEndNoSRHTunnelNotDecapsulated). Pinned so the
 // USD branch cannot widen to flavorless entries by accident.
 func TestXDPProgEndUnNoSrhTunnelledFlavorNonePassesUp(t *testing.T) {
 	h := newXDPTestHelper(t)

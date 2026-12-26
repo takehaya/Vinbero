@@ -13,10 +13,9 @@
 // verifier then refuses any program store into them, a plugin's included,
 // however the plugin derives the pointer. Syscall writes from the control
 // plane still succeed. Maps vinbero's programs write (fdb_map learning, the
-// per-CPU tailcall_ctx_map), headend_l2_ext_map (passed by value pointer to
-// the global tc_bum_clone_slot) and sr_policy_map lack it; the validator alone
-// checks those. TestReadOnlyMapsCarryRdonlyProg keeps this in step with
-// pkg/bpf/maps.go.
+// per-CPU tailcall_ctx_map) and headend_l2_ext_map (passed by value pointer to
+// the global tc_bum_clone_slot) lack it; the validator alone checks those.
+// TestReadOnlyMapsCarryRdonlyProg keeps this in step with pkg/bpf/maps.go.
 
 // SID Function map (IPv6 LPM Trie)
 // Key: IPv6 prefix (trigger_prefix)
@@ -226,6 +225,7 @@ struct {
     __type(key, __u32);
     __type(value, struct sr_policy_value);
     __uint(max_entries, 1024);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } sr_policy_map SEC(".maps");
 
 // ========== ECMP path groups ==========
@@ -508,7 +508,11 @@ struct {
 
 // Per-CPU scratch buffer for mid-packet editing (e.g., End.M.GTP6.D header save/restore).
 // Used to work around BPF stack limit (512 bytes) by storing temporary data in map memory.
-// Max size covers ETH(14) + IPv6(40) + SRH(8 + MAX_SEGMENTS*16 = 168) = 222 bytes.
+// End.M.GTP6.D saves Ethernet with room for two VLAN tags (22 bytes) and at
+// most 200 bytes of IPv6 header and SRH in 8-byte chunks: an SRH of up to 160
+// bytes, 9 segments and 8 bytes of TLVs. A packet with a longer SRH, a full
+// MAX_SEGMENTS list among them, goes to the kernel unchanged
+// (GTP6D_MAX_CHUNKS in srv6_gtp_endpoint.h).
 #define SCRATCH_BUF_SIZE 224
 
 struct scratch_buf {
