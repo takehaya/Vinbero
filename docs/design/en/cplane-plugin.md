@@ -1247,6 +1247,13 @@ with the next binding change.
 
 ### Headend VRFs and prefixes
 
+For a valid HEADEND_V4 or HEADEND_V6 set the host removes the owner's omitted entries
+even when an ownership conflict, lease, quota or map capacity prevents additions. The host
+reports the refusal and writes no new or changed values. A change that only removes entries
+can proceed after a quota reduction even if the remaining count still exceeds the limit.
+A malformed declaration changes nothing. A refused group or composition keeps its previous
+forwarding.
+
 The key of `headend_v4_map` is `{vrf_id, prefix}`. A plugin can declare a VRF by name per entry
 (`PluginHeadendEntry.vrf`, `HeadendEntry.VRF` in the SDK); omitting it or writing `global` means
 the global VRF (vrf_id 0). A VRF other than the global VRF that is not in the scope's VRF list

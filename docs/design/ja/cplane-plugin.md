@@ -1205,6 +1205,12 @@ binding の変更を各 plugin に反映している間に登録し
 
 ### headend の VRF と prefix
 
+正しい形式の HEADEND_V4、HEADEND_V6 の宣言では、所有者や lease の衝突、quota、map の
+容量のために追加できなくても、宣言から外れた owner の entry は削除します。host は拒否を
+通知し、追加も値の変更も行いません。quota を引き下げた後も、削除だけなら残る数が上限を
+超えていても適用します。形式に誤りがある宣言では何も変えません。group や composition を
+拒否したときは従来の転送を残します。
+
 `headend_v4_map` の key は `{vrf_id, prefix}` です。plugin は entry ごとに
 VRF を名前で宣言でき (`PluginHeadendEntry.vrf`、SDK の `HeadendEntry.VRF`)、
 省略するか `global` と書くと global VRF (vrf_id 0) です。global VRF 以外は

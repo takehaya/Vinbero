@@ -221,8 +221,8 @@ func TestReconcilerDiffEnforcesTheQuota(t *testing.T) {
 }
 
 // Ownership is enforced as before on a diff: a key it would add that
-// another owner holds refuses the whole declaration before anything is
-// written, and so does a lease another owner holds on a key the diff
+// another owner holds refuses all writes of new values, and so does
+// a lease another owner holds on a key the diff
 // would leave alone.
 func TestReconcilerDiffEnforcesOwnership(t *testing.T) {
 	maps := newCountedMaps()
@@ -539,4 +539,76 @@ func TestReconcilerDiffsVRFEntries(t *testing.T) {
 		t.Errorf("moved VRF = %+v", res)
 	}
 	wantWrites(t, maps, "delete v4 vrf 5 10.0.0.0/24", "create v4 vrf 6 10.0.0.0/24")
+}
+
+// Policy refusals still retire omitted keys. No changed value or new key
+// can slip through with the removals, even on a full apply.
+func TestRefusedSetStillPrunes(t *testing.T) {
+	for _, reason := range []string{"owner", "lease", "quota"} {
+		for _, cold := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cold=%t", reason, cold), func(t *testing.T) {
+				m := newCountedMaps()
+				r, _ := newRecordingReconciler(t, m)
+				mustApply(t, r, ownerA, declare(1, 2), -1)
+				if cold {
+					r.ForgetApplied(ownerA)
+				}
+				const blocked = "10.0.0.3/32"
+				q := -1
+				switch reason {
+				case "owner":
+					if err := m.CreateHeadendV4In(0, blocked, entry(7), bpf.OwnerRPC); err != nil {
+						t.Fatal(err)
+					}
+				case "lease":
+					if err := r.leases.Acquire(ownership.LeaseHeadendV4, blocked, ownerB); err != nil {
+						t.Fatal(err)
+					}
+				case "quota":
+					q = 2
+				}
+				res, err := r.ApplySet(ownerA, AFv4, declare(1, 9, 3, 4)[1:], q)
+				if err == nil || res.Pruned != 1 || res.Total() != 1 {
+					t.Fatalf("refusal: %+v, %v", res, err)
+				}
+				if _, _, ok := m.v4Entry("10.0.0.1/32"); ok {
+					t.Fatal("omitted entry remains")
+				}
+				if _, ok := r.leases.HolderOf(ownership.LeaseHeadendV4, "10.0.0.1/32"); ok {
+					t.Fatal("omitted key still leased")
+				}
+				if old, holder, _ := m.v4Entry("10.0.0.2/32"); holder != ownerA || old != *entry(2) {
+					t.Fatal("retained entry changed")
+				}
+				if _, _, ok := m.v4Entry("10.0.0.4/32"); ok {
+					t.Fatal("addition survived refusal")
+				}
+				mustApply(t, r, ownerA, declare(1, 2), -1)
+				if _, _, ok := m.v4Entry("10.0.0.1/32"); !ok {
+					t.Fatal("stale record suppressed re-addition")
+				}
+			})
+		}
+	}
+}
+
+func TestFullSetOnlyRemovesAboveQuota(t *testing.T) {
+	m := newCountedMaps()
+	r, _ := newRecordingReconciler(t, m)
+	mustApply(t, r, ownerA, declare(1, 2, 3), 3)
+	r.ForgetApplied(ownerA)
+	res, err := r.ApplySet(ownerA, AFv4, declare(1, 2), 1)
+	if err != nil || res.Pruned != 1 || res.Unchanged != 2 {
+		t.Fatalf("shrinking set: %+v, %v", res, err)
+	}
+}
+
+func TestOverQuotaMalformedSetLeavesBothFamiliesAlone(t *testing.T) {
+	m := newCountedMaps()
+	r, _ := newRecordingReconciler(t, m)
+	mustApply(t, r, ownerA, declare(1, 2), 2)
+	_, err := r.ApplySets(ownerA, declare(1, 2, 3)[1:], []Desired{{TriggerPrefix: "invalid", Entry: entry(1)}}, 1)
+	if _, _, ok := m.v4Entry("10.0.0.1/32"); err == nil || !ok {
+		t.Fatal("malformed declaration removed a working entry")
+	}
 }

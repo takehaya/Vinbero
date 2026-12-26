@@ -58,7 +58,7 @@ func (r *Reconciler) ApplyDelta(owner bpf.OwnerTag, since Stamp, changes []Chang
 	recs, ok := r.deltaBase(owner, since)
 	if !ok {
 		v4, v6 := full()
-		res, touched, err := r.applyRecorded(owner, []familySet{{af: AFv4, desired: v4}, {af: AFv6, desired: v6}}, quota)
+		res, touched, err := r.applyRecorded(owner, []familySet{{af: AFv4, desired: v4, group: true}, {af: AFv6, desired: v6, group: true}}, quota)
 		switch {
 		case err != nil && touched:
 			return res, 0, &changedMapsError{err}

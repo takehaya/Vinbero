@@ -335,8 +335,7 @@ func TestApplyHeadendSetIgnoresUnownedEntries(t *testing.T) {
 	}
 }
 
-// A set overlapping another owner's key must be rejected before anything
-// is written, so a rejected declaration leaves no partial state.
+// A lease conflict prevents every addition in the set.
 func TestApplyHeadendSetRejectsLeasedKeyBeforeWriting(t *testing.T) {
 	ops := newFakeHeadendOps()
 	leases := NewLeases()

@@ -121,7 +121,7 @@ func (r *Reconciler) ApplySet(owner bpf.OwnerTag, af Family, desired []Desired, 
 }
 
 // ApplySets replaces both families under one owner lock, reserving all desired
-// keys before pruning and enforcing the quota on the final combined set.
+// keys before writing additions. A policy refusal still prunes omitted keys.
 func (r *Reconciler) ApplySets(owner bpf.OwnerTag, v4, v6 []Desired, quota int) (Result, error) {
 	unlock := r.lockOwner(owner)
 	defer unlock()

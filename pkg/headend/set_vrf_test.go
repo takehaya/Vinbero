@@ -313,7 +313,7 @@ func TestApplySetSamePrefixAcrossVRFs(t *testing.T) {
 	if _, err := ApplySet(maps, leases, ownerB, AFv4, []Desired{{VRF: 5, TriggerPrefix: "10.0.0.0/24", Entry: entry(9)}}, -1); err != nil {
 		t.Fatalf("owner B in vrf 5: %v", err)
 	}
-	_, err = ApplySet(maps, leases, ownerB, AFv4, []Desired{{VRF: 6, TriggerPrefix: "10.0.0.0/24", Entry: entry(9)}}, -1)
+	_, err = ApplySet(maps, leases, ownerB, AFv4, []Desired{{VRF: 5, TriggerPrefix: "10.0.0.0/24", Entry: entry(9)}, {VRF: 6, TriggerPrefix: "10.0.0.0/24", Entry: entry(9)}}, -1)
 	var lerr *ownership.LeaseError
 	if !errors.As(err, &lerr) {
 		t.Errorf("owner B in vrf 6 = %v, want a lease conflict", err)
