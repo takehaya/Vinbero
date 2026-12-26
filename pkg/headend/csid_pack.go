@@ -36,7 +36,6 @@ type PackOptions struct {
 type PackedSegments struct {
 	Segments []netip.Addr
 	Reduced  bool
-	HasCSID  bool // includes a single C-SID that takes a full entry
 	Fold     bpf.PolicyFold
 }
 
@@ -69,12 +68,10 @@ func PackSegments(segs []SegmentSpec, opts PackOptions) (PackedSegments, error) 
 			p.Segments = append(p.Segments, segs[i].SID)
 			i++
 		case bgp.SIDClassNextCSID:
-			p.HasCSID = true
 			next, compressed := p.packNextCSIDRun(segs, i)
 			p.Reduced = p.Reduced || compressed
 			i = next
 		case bgp.SIDClassReplaceCSID:
-			p.HasCSID = true
 			next, compressed, err := p.packReplaceCSIDRun(segs, i)
 			if err != nil {
 				return PackedSegments{}, err

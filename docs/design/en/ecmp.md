@@ -198,7 +198,6 @@ Even after a mass withdraw, the RT2 routes stay in BGP and arrive again in a loc
 The probe is an SRv6 self-probe. It sends an ICMPv6 echo request with the transport part of the member's segment list in the SRH, with the routable address of the advertising PE (the BGP next hop) as the final destination. The remote side needs only the kernel's ICMPv6 reply, and `seg6_enabled` when the probe carries an SRH (below); no peer implementation such as BFD is required. The member's terminal segment is the remote service SID, so it is not part of the probe's path. A service SID is not End, so a packet with an SRH whose segments left is non-zero is dropped there and the probe cannot work. A member whose next hop cannot be determined is unprobeable and is pinned up. Taking a path down because it cannot be probed would turn a mere lack of information into a reroute.
 
 A probe carries an SRH when at least one transport entry precedes the PE address.
-After an upgrade this includes a policy with a single SID if it uses NEXT or REPLACE.
 Linux drops a packet with an SRH before it reads Segments Left unless `seg6_enabled` is set both in `net.ipv6.conf.all` and on the interface the packet arrives on. A Vinbero PE hands the probe to the kernel too, because its destination is the PE's loopback, not a SID. On a PE where `seg6_enabled` is 0, the kernel default, such probes get no reply (unless a segment before the PE removes the SRH, as End with PSP does) and the prober takes a healthy path down. A waypoint that is a plain address of a Linux node, processed by the kernel's own SRH handling rather than a seg6local route, needs the same. On the PEs probed through such SR Policies, set `sysctl -w net.ipv6.conf.all.seg6_enabled=1 net.ipv6.conf.<interface>.seg6_enabled=1` for each interface the probes can arrive on, and `net.ipv6.conf.default.seg6_enabled=1` for interfaces created later. Put them in the host's sysctl configuration so that they survive a reboot.
 
 On the send side, the prober builds IPv6 + SRH + ICMPv6 itself on an IPPROTO_RAW socket (the checksum is computed for the final destination, following RFC 8200). On the receive side, a kernel filter on the ICMPv6 raw socket lets only echo replies through. A reply is matched by its source address and by a random cookie per probe (the echo payload), so pings from unrelated processes and spoofed replies cannot keep a dead path up. The verdict folds in whether the previous round got a reply at send time, and also counts a late reply to the previous round's probe as alive, so paths with an RTT of less than 2 intervals can be handled. It has hysteresis: multiplier consecutive misses take a path down, and the same number of consecutive replies bring it back up.
@@ -209,17 +208,18 @@ Each time the applier writes a group, it replaces the member set with `Register(
 
 The settings are `prober: {enable, interval_ms, multiplier}`, and they require the BGP applier and an encap source. The state can be viewed with `ProberService` / `vinbero prober status`, which shows the up/down state, miss streak and RTT of each path.
 
-For a policy with NEXT or REPLACE segments, the probe uses the complete packed transport list installed for traffic, including the last NEXT or REPLACE container.
-Each group refers to a shared copy of the policy.
-After a successful policy write, the next probe round uses the new transport and starts changed paths as up.
-A failed write leaves probes on the previous transport.
-The final destination and the address used for the ICMPv6 checksum remain the PE's routable address.
+An SR Policy probe checks the path to the advertising PE's loopback. It does not test the PE's own SID.
+On Linux, including Linux with routes installed by FRR, an End or next-csid End on the PE drops an echo it would have to forward to its own loopback.
+For every policy, the applier therefore omits the last transport SID before packing the probe's waypoints.
+A one-SID policy sends a plain echo without an SRH.
+For longer lists, the last packed container can differ from the one used for traffic.
+For example, with two uN SIDs, the probe visits the first uN and then goes to the PE's loopback.
+The PE address is also the destination used for the ICMPv6 checksum.
 Differences in the SRH and flow label can lead probes and traffic down different ECMP paths.
 
-Check the last transport SID before upgrading.
-A Linux End on the PE can discard a probe forwarded to its own loopback, causing a healthy path to appear down.
-For a classic list, even one with segment metadata, the prober continues to omit the last transport SID for this reason.
-For a list with C-SIDs, use a final waypoint that can forward to the PE address.
+The applier packs the waypoints once per policy change. All groups using the policy share that list.
+The next probe round uses the new list and starts changed paths as up.
+A failed policy write leaves probes on the previous path.
 
 Interop testing is done by the failure injection of sr-policy-2site (down when the waypoint End SID is deleted, up when it is restored).
 

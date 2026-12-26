@@ -115,7 +115,16 @@ func TestSRPolicyReplaceCSID_PackAndInstall(t *testing.T) {
 
 func TestSRPolicyReplaceCSID_ProberDoesNotSliceContainers(t *testing.T) {
 	endpoint := netip.MustParseAddr("fd00::2")
-	for _, count := range []int{1, 2, 3, 5, 6, 12} {
+	first, _ := replaceHop32(0x11110001)
+	full := packedContainer32(0x11110005, 0x11110004, 0x11110003, 0x11110002)
+	for count, want := range map[int][]netip.Addr{
+		1:  nil,
+		2:  {first, netip.IPv6Unspecified()},
+		3:  {first, packedContainer32(0, 0, 0, 0x11110002)},
+		5:  {first, packedContainer32(0, 0x11110004, 0x11110003, 0x11110002)},
+		6:  {first, full, netip.IPv6Unspecified()},
+		12: {first, full, packedContainer32(0x11110009, 0x11110008, 0x11110007, 0x11110006), packedContainer32(0, 0, 0x1111000b, 0x1111000a)},
+	} {
 		fh := newFakeHeadend()
 		a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 		fp := newFakeProber()
@@ -129,7 +138,6 @@ func TestSRPolicyReplaceCSID_ProberDoesNotSliceContainers(t *testing.T) {
 		a.Apply(coloredVPNEvent("10.0.0.0/24", "65000:1", "fd00:1:1:a::", endpoint.String(), 100))
 		trigger := fh.v4created["10.0.0.0/24"]
 		targets := fp.registered[trigger.GroupId]
-		want := a.srPolicy.byKey[policyKey{color: 100, endpoint: endpoint}].installed
 		if len(targets) != 1 || targets[0].Dst != endpoint || !slices.Equal(targets[0].Transport(), want) {
 			t.Fatalf("%d hops: targets %+v, want %v to %s", count, targets, want, endpoint)
 		}

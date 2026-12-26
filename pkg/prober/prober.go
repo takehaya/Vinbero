@@ -29,8 +29,8 @@ import (
 	"go.uber.org/zap"
 )
 
-// Policy is shared by all targets using one SR Policy. A successful map
-// update publishes one immutable snapshot for the next probe round.
+// Policy is shared by all targets using one SR Policy. Each snapshot
+// holds the packed waypoints preceding the PE in the active policy.
 type Policy struct {
 	current atomic.Pointer[[]netip.Addr]
 }
@@ -40,7 +40,7 @@ func (p *Policy) Publish(segments []netip.Addr) {
 	p.current.Store(&snapshot)
 }
 
-// Transport returns a read-only snapshot of the installed transport.
+// Transport returns a read-only snapshot of the probe transport.
 func (t Target) Transport() []netip.Addr {
 	if t.Policy != nil {
 		if prefix := t.Policy.current.Load(); prefix != nil && len(*prefix) > 0 {

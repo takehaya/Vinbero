@@ -43,15 +43,13 @@ func TestPolicyChangeUpdatesSharedProbesWithoutRegisteringGroups(t *testing.T) {
 		t.Fatalf("registered %d groups", len(p.last))
 	}
 	p.calls = nil
-	meta := []bgp.SRPolicySegmentMeta{
-		{EndpointBehavior: 0x2b, Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}},
-		{EndpointBehavior: 0x2b, Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}},
-	}
-	for _, last := range []string{"2", "3"} {
-		policy := LocalSRPolicyWithMeta(100, ep, segs("fc00:0:1::", "fc00:0:"+last+"::"), meta, 100)
+	un := bgp.SRPolicySegmentMeta{EndpointBehavior: 0x2b, Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}}
+	meta := []bgp.SRPolicySegmentMeta{un, un, un}
+	for _, waypoint := range []string{"2", "3"} {
+		policy := LocalSRPolicyWithMeta(100, ep, segs("fc00:0:1::", "fc00:0:"+waypoint+"::", "fc00:0:4::"), meta, 100)
 		a.ApplyLocalSRPolicy(policy, false)
 		for _, ts := range p.last {
-			if len(ts) != 1 || ts[0].Dst != ep || !slices.Equal(ts[0].Transport(), segs("fc00:0:1:"+last+"::")) {
+			if len(ts) != 1 || ts[0].Dst != ep || !slices.Equal(ts[0].Transport(), segs("fc00:0:1:"+waypoint+"::")) {
 				t.Fatalf("probe targets %v, want one packed container to PE", ts)
 			}
 		}

@@ -202,7 +202,6 @@ mass withdraw の後も RT2 の経路は BGP に残っていて、loc-rib の re
 probe は SRv6 self-probe です。member の segment list の transport 部分を SRH に載せた ICMPv6 echo request を、広告元 PE の routable address (BGP next hop) を最終宛先として送ります。remote 側に必要なのは kernel の ICMPv6 応答と、probe が SRH を持つときの `seg6_enabled` (下に述べます) だけで、BFD のような相手側実装を要求しません。member の終端 segment は remote の service SID なので probe の経路に含めません。service SID は End ではないため、segments left が残った SRH 付き packet はそこで drop され、probe が成立しないからです。next hop が取れない member は unprobeable として常に up に固定します。probe できないことを理由に path を落とすと、単なる情報不足が reroute に化けるためです。
 
 PE のアドレスより前に転送列の entry が 1 つでもあれば probe に SRH が付きます。
-更新後は NEXT や REPLACE を使う policy なら SID が 1 つでも該当します。
 Linux は、`net.ipv6.conf.all` と packet が届いた interface の両方で `seg6_enabled` が有効でないかぎり、SRH 付きの packet を Segments Left を見る前に捨てます。probe の宛先は SID でなく PE の loopback なので、Vinbero の PE でも probe は kernel に渡ります。`seg6_enabled` が kernel の既定の 0 のままの PE では、こうした probe に応答がなく (PE の手前の segment が PSP 付きの End などで SRH を外す場合を除きます)、prober は正常な path を down にします。seg6local の route でなく kernel 自身の SRH 処理で扱う、Linux ノードの素のアドレスの waypoint も同じです。こうした SR Policy を通して probe される PE では、probe が届きうる interface ごとに `sysctl -w net.ipv6.conf.all.seg6_enabled=1 net.ipv6.conf.<interface>.seg6_enabled=1` を設定し、後から作る interface のために `net.ipv6.conf.default.seg6_enabled=1` も設定してください。再起動後も残るよう、host の sysctl の設定ファイルに書いてください。
 
 送信は IPPROTO_RAW socket で IPv6 + SRH + ICMPv6 を自前で組みます (checksum は RFC 8200 に従い最終宛先で計算)。受信は ICMPv6 raw socket に echo reply だけを通す kernel filter を掛けます。reply は送信元 address と、probe ごとの乱数 cookie (echo payload) の一致で照合するので、無関係な process の ping や偽装 reply が dead path を up に保てません。判定は送信時に前回 round の応答有無を畳む方式で、直前 round の probe への遅延応答も生存として数えるため、RTT が 2 interval 未満の path まで扱えます。multiplier 回連続の無応答で down、同じ回数の連続応答で up に戻るヒステリシスを持ちます。
@@ -213,17 +212,18 @@ applier は group を書き込むたびに `Register(groupID, targets)` で memb
 
 設定は `prober: {enable, interval_ms, multiplier}` で、BGP applier と encap source が前提です。状態は `ProberService` / `vinbero prober status` で per-path の up/down、miss streak、RTT を見られます。
 
-NEXT や REPLACE を使う policy では、probe は転送用に詰めた列を最後の NEXT や REPLACE の container までそのまま使います。
-各 group は policy ごとに 1 つの転送列を共有します。
-policy の書き込みに成功すると、次の probe から新しい列を使い、経路が変わった path は up から判定し直します。
-書き込みに失敗した場合は、以前の列を使い続けます。
-最終宛先と ICMPv6 の checksum に使うアドレスは引き続き PE の到達可能なアドレスです。
+SR Policy の probe で確認するのは広告元 PE の loopback までの経路です。PE 自身の SID の動作は確認しません。
+Linux では、PE 上の End や next-csid 付きの End で自分の loopback に転送しようとすると、kernel が echo request を破棄します。FRR が Linux に経路を設定した場合も同じです。
+このため、どの SR Policy でも applier は最後の transport SID を除いてから、probe が通る中継点を詰めます。
+SID が 1 つだけなら、SRH を付けずに echo request を送ります。
+SID が複数あると、最後の container の中身が実際の通信と異なることがあります。
+たとえば uN が 2 つ並ぶ場合、probe は最初の uN を経由して PE の loopback に向かいます。
+ICMPv6 の checksum の計算にも、宛先として PE のアドレスを使います。
 SRH や flow label の違いで、途中の ECMP で実際の通信とは異なる path を通る場合があります。
 
-更新前に転送列の最後の SID を確認してください。
-PE 上の Linux の End が自分の loopback 宛ての probe を破棄すると、正常な path でも down と判定されます。
-このため classic SID だけの列では segment metadata の有無にかかわらず、従来どおり最後の SID を probe から除きます。
-C-SID を使う場合は、PE のアドレスへ転送できる中継点を最後に指定してください。
+applier は policy の変更時に 1 回だけ probe 用の列を詰め、その policy を使うすべての group で共有します。
+次の probe から新しい列を使い、経路が変わった path は up から判定し直します。
+policy の書き込みに失敗した場合は、以前の経路を使い続けます。
 
 interop 検証は sr-policy-2site の failure-injection (waypoint End SID の削除で down、復元で up) が担います。
 

@@ -497,27 +497,65 @@ func TestPolicyFoldChangesWithoutChangingTransport(t *testing.T) {
 	c = makeReplaceCandidate(1, 100, 1, 2)
 	fm.upsertErr = errors.New("write failed")
 	apply()
-	if !slices.Equal(tr.Transport(), segs("fc00:0:1::")) {
+	if len(tr.Transport()) != 0 {
 		t.Fatalf("failed update changed probe: %v", tr.Transport())
 	}
 	fm.upsertErr = nil
 	tbl.retryFailed()
-	if got := fm.upserts[len(fm.upserts)-1]; got.fold != (bpf.PolicyFold{Offset: 12, KindCSID: bpf.FoldReplace | 4, BlockLen: 6}) || !slices.Equal(tr.Transport(), got.transport) {
-		t.Fatalf("retry did not publish REPLACE transport and fold together: %+v", got)
+	wantProbe := []netip.Addr{c.SegmentList[0], netip.IPv6Unspecified()}
+	if got := fm.upserts[len(fm.upserts)-1]; got.fold != (bpf.PolicyFold{Offset: 12, KindCSID: bpf.FoldReplace | 4, BlockLen: 6}) || !slices.Equal(tr.Transport(), wantProbe) {
+		t.Fatalf("retry did not publish REPLACE transport and fold together: %+v, probe %v", got, tr.Transport())
 	}
 }
 
-func TestClassicProbeStillSkipsLinuxEndWithMetadata(t *testing.T) {
+func TestPolicyProbeOmitsTerminalSIDBeforePacking(t *testing.T) {
+	un := bgp.SRPolicySegmentMeta{EndpointBehavior: 0x2b, Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}}
+	end := bgp.SRPolicySegmentMeta{EndpointBehavior: 1, Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16}}
+	for _, tc := range []struct {
+		name string
+		list []netip.Addr
+		meta []bgp.SRPolicySegmentMeta
+		want []netip.Addr
+	}{
+		{"two uN", segs("fc00:0:1::", "fc00:0:2::"), []bgp.SRPolicySegmentMeta{un, un}, segs("fc00:0:1::")},
+		{"one uN", segs("fc00:0:2::"), []bgp.SRPolicySegmentMeta{un}, nil},
+		{"uN and End", segs("fc00:0:1::", "fc00:0:2:1::"), []bgp.SRPolicySegmentMeta{un, end}, segs("fc00:0:1::")},
+		{"two End", segs("fd00:1::", "fd00:2::"), nil, segs("fd00:1::")},
+		{"annotated End", segs("fd00:1::", "fd00:2::"), []bgp.SRPolicySegmentMeta{end, end}, segs("fd00:1::")},
+		{"one End", segs("fd00:2::"), []bgp.SRPolicySegmentMeta{end}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl, fm := newTestTable()
+			c := bgpCand(1, 100)
+			c.SegmentList, c.SegmentMeta = tc.list, tc.meta
+			tbl.apply(policy(100, "2001:db8::2", c), testSource, false)
+			if len(fm.upserts) != 1 {
+				t.Fatalf("want one policy write, got %v", fm.upserts)
+			}
+			target := prober.Target{Policy: tbl.probePolicy(fm.upserts[0].id)}
+			if got := target.Transport(); !slices.Equal(got, tc.want) {
+				t.Fatalf("probe %v, want %v (installed %v)", got, tc.want, fm.upserts[0].transport)
+			}
+		})
+	}
+}
+
+func TestPolicyProbeChangesWithoutMapWrite(t *testing.T) {
 	tbl, fm := newTestTable()
-	for _, n := range []int{1, 2} {
-		c := bgpCand(1, 100, "fd00:1::", "fd00:2::")
-		c.SegmentList = c.SegmentList[:n]
-		c.SegmentMeta = make([]bgp.SRPolicySegmentMeta, n)
-		c.SegmentMeta[0].EndpointBehavior = 1
-		tbl.apply(policy(100, "2001:db8::2", c), testSource, false)
-		target := prober.Target{Policy: tbl.probePolicy(fm.upserts[0].id)}
-		if got := target.Transport(); !slices.Equal(got, c.SegmentList[:n-1]) {
-			t.Fatalf("plain End on the PE cannot forward to its own loopback, got %v", got)
-		}
+	c := bgpCand(1, 100, "fc00:0:1::", "fc00:0:2:1::")
+	c.SegmentMeta = []bgp.SRPolicySegmentMeta{
+		{EndpointBehavior: 0x2b, Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}},
+		{EndpointBehavior: 1, Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16, FunctionLen: 16}},
+	}
+	tbl.apply(policy(100, "2001:db8::2", c), testSource, false)
+	target := prober.Target{Policy: tbl.probePolicy(fm.upserts[0].id)}
+	if got := target.Transport(); !slices.Equal(got, c.SegmentList[:1]) {
+		t.Fatalf("probe via waypoint = %v", got)
+	}
+	// The same bytes advertised as one SID leave no waypoint to probe.
+	c = bgpCand(1, 100, "fc00:0:1:2:1::")
+	tbl.apply(policy(100, "2001:db8::2", c), testSource, false)
+	if got := target.Transport(); len(got) != 0 || len(fm.upserts) != 1 {
+		t.Fatalf("want a plain echo without another map write, got %v, writes %v", got, fm.upserts)
 	}
 }

@@ -625,8 +625,8 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 	t.markDirty()
 }
 
-// reconcile publishes the installed transport only after a successful
-// map update. Caller holds t.mu.
+// reconcile publishes the probe path only after the traffic path is in
+// the map. Caller holds t.mu.
 func (t *srPolicyTable) reconcile(key policyKey, st *policyState) {
 	if st.id == 0 {
 		// The id space ran out (allocID logged it): the key never steers,
@@ -654,6 +654,13 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) {
 		t.settledLocked(key, st)
 		return
 	}
+	// Different lists can produce the same map entry but different probes
+	// (a NEXT container may also be advertised as a single SID).
+	probe, err := packCandidateProbeTransport(best)
+	if err != nil {
+		t.logger.Warn("cannot pack SR Policy probe transport, probing endpoint directly",
+			zap.Uint32("policy_id", st.id), zap.Error(err))
+	}
 	bestID := candidateID{origin: best.Origin, distinguisher: best.Distinguisher}
 	if !slices.Equal(st.installed, packed.Segments) || st.fold != packed.Fold {
 		if err := t.mapOps.UpsertSRPolicyWithFold(st.id, packed.Segments, packed.Fold); err != nil {
@@ -675,14 +682,7 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) {
 	}
 	st.installedFrom = bestID
 	t.settledLocked(key, st)
-	// Classic policies traditionally end on the PE's Linux End,
-	// which cannot forward to its own loopback. Only those plain lists
-	// omit that last address. Never slice or repack a C-SID sequence.
-	tr := st.installed
-	if !packed.HasCSID {
-		tr = tr[:len(tr)-1]
-	}
-	st.probe.Publish(tr)
+	st.probe.Publish(probe)
 }
 
 func (t *srPolicyTable) probePolicy(id uint32) *prober.Policy {
@@ -715,6 +715,23 @@ func packCandidateTransport(c bgp.CandidatePath) (headend.PackedSegments, error)
 		return headend.PackedSegments{}, err
 	}
 	return headend.PackSegments(specs, headend.PackOptions{ForSRPolicyTransport: true})
+}
+
+// packCandidateProbeTransport takes the selected, validated candidate.
+// Linux End (including next-csid) cannot forward to its own loopback.
+// Drop the PE's SID before packing since it may share a container with a
+// waypoint. The PE address takes the place reserved for the service SID.
+func packCandidateProbeTransport(c bgp.CandidatePath) ([]netip.Addr, error) {
+	n := len(c.SegmentList) - 1
+	if n <= 0 {
+		return nil, nil
+	}
+	specs, err := candidateSegmentSpecs(c.SegmentList, c.SegmentMeta)
+	if err != nil {
+		return nil, err
+	}
+	packed, err := headend.PackSegments(specs[:n], headend.PackOptions{ForSRPolicyTransport: true})
+	return packed.Segments, err
 }
 
 // ValidateSRPolicyCandidate reports whether c's segment list and optional
