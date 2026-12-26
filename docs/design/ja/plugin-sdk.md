@@ -282,7 +282,7 @@ RO の 28 本のうち 24 本は `BPF_F_RDONLY_PROG` 付きで作ります。こ
 
 これを止めるのは上の静的検査で、RO の 28 本のどれかの値をこれらの引数に渡す plugin を拒否します。integrity map でない map については、ほかの書き込みと同じく `ro_enforce=warn` では log に残すだけです。
 
-残る 4 本のうち、vinbero 自身の program が書くのは `fdb_map` と `tailcall_ctx_map` だけです。`headend_l2_ext_map` を書くのは control plane で、BPF の program は値を読み、pointer を global 関数の `tc_bum_clone_slot` に渡すだけです。`sr_policy_map` も BPF の program は書きません。この 2 本には flag がありません。4 本とも、plugin の書き込みを止めるのは静的検査だけです。このうち integrity map の 3 本 (`tailcall_ctx_map`、`fdb_map`、`sr_policy_map`) への書き込みは、見つかれば `ro_enforce` によらず validator が拒否します。
+残る 4 本のうち、vinbero 自身の program が書くのは `fdb_map` と `tailcall_ctx_map` だけです。BPF の program は `headend_l2_ext_map` を読んで値の pointer を global 関数の `tc_bum_clone_slot` に渡すだけで、この map と `sr_policy_map` を書くのは control plane です。この 2 本には flag がありません。4 本とも、plugin の書き込みを止めるのは静的検査だけです。このうち integrity map の 3 本 (`tailcall_ctx_map`、`fdb_map`、`sr_policy_map`) への書き込みは、見つかれば `ro_enforce` によらず validator が拒否します。
 
 **破壊的な変更**: 24 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 4 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上の表の helper による書き込みだけになります。out-of-tree の plugin は次のように直します。
 
@@ -292,7 +292,7 @@ RO の 28 本のうち 24 本は `BPF_F_RDONLY_PROG` 付きで作ります。こ
 
 **起動時の load**: 登録の記録から load し直すときにも、この節と「戻りの契約」の規則 (RO map への書き込み、種類をまたぐ tail call、`SEC("xdp")` 以外の program など) を検査します。更新の前に、記録してある plugin を `vinbero plugin validate --type <種類>` で確かめてください。
 
-**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、組み込みの処理は aux を読むかどうかを決めるためにその action を読みます)、`fdb_map`、`headend_l2_ext_map`、`sr_policy_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。どの program も書かない `sr_policy_map` と `headend_l2_ext_map` は、`tc_bum_clone_slot` に map の値の pointer でなく ESI の写しを渡した上で `BPF_F_RDONLY_PROG` を付ければ閉じます。`fdb_map` と `tailcall_ctx_map` には構造の変更が要ります (たとえば plugin から戻った後の組み込み側が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
+**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、組み込みの処理は aux を読むかどうかを決めるためにその action を読みます)、`fdb_map`、`headend_l2_ext_map`、`sr_policy_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。vinbero 自身の program が書かない `sr_policy_map` と `headend_l2_ext_map` は、`tc_bum_clone_slot` に map の値の pointer でなく ESI の写しを渡した上で `BPF_F_RDONLY_PROG` を付ければ閉じます。`fdb_map` と `tailcall_ctx_map` には構造の変更が要ります (たとえば plugin から戻った後の組み込み側が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
 
 ### headend map の key
 
@@ -525,7 +525,7 @@ vinbero -s http://127.0.0.1:8080 \
 2. 同じ `--type` と `--index` で `vinbero plugin register` を実行する。
 3. `vinbero plugin list -v` で稼働中の program と map を確かめる。
 
-その slot を指す SID、headend entry、BD peer と、slot が所有する独立 aux の index はそのまま残ります。plugin の ELF が所有する map は新しく作られ、新しい ELF の初期値から始まります。前の program が書いたカウンタや table の entry は引き継ぎません。`xdp-plugins/` の記録は書き込みごとに原子的に置き換わります。load がエラーを返すと daemon は前の記録に戻します。復元に失敗した場合、program を差し替えた後に記録を完了する書き込みに失敗した場合、slot を変えた後に登録が panic した場合は、`vinbero plugin list -v` で稼働中の slot を確かめ、再起動の前に登録し直してください。起動時は、完了していない記録を読み飛ばします。
+その slot を指す SID、headend entry、BD peer と、slot が所有する独立 aux の index はそのまま残ります。plugin の ELF が所有する map は新しく作られ、新しい ELF の初期値から始まります。前の program が書いたカウンタや table の entry は引き継ぎません。`xdp-plugins/` の記録は書き込みごとに原子的に置き換わります。load がエラーを返すと daemon は前の記録に戻します。復元に失敗した場合と、program を差し替えた後に記録を完了する書き込みに失敗した場合は、`vinbero plugin list -v` で稼働中の slot を確かめ、再起動の前に登録し直してください。slot を変えている途中で登録が panic すると、その slot は一覧に出ず、記録も未完了のまま残るので、再起動の前に登録し直してください。起動時は、完了していない記録を読み飛ばします。
 
 ### 空の slot に向かうパケット
 
