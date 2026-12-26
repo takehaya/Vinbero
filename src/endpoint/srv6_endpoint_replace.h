@@ -400,16 +400,16 @@ static __always_inline int replace_step_container(
 // literals at every call site (the dead branches fold away).
 static __always_inline int process_end_replace_core(
     struct xdp_md *ctx,
-    struct tailcall_ctx *tctx,
+    struct sid_function_entry *entry,
     struct sid_aux_entry *aux,
     int is_endx,
     int csid_bytes,
+    __u8 dispatch_type,
+    __u8 inner_proto,
     __u16 l3_offset)
 {
     const __u8 idx_mask = (16 / csid_bytes) - 1; // K-1; K is a power of 2
 
-    struct sid_function_entry *entry = &tctx->sid_entry;
-    __u8 dispatch_type = tctx->dispatch_type, inner_proto = tctx->inner_proto;
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     struct ipv6hdr *ip6h = (struct ipv6hdr *)(data + l3_offset);
@@ -469,8 +469,6 @@ static __always_inline int process_end_replace_core(
                                is_endx, csid_bytes, idx, idx_mask, sl, last,
                                l3_offset, &step_action))
         return step_action;
-
-    csid_count_once(tctx, STATS_CSID_SHIFT, ctx->data_end - ctx->data);
 
     // PSP (the R20 insertion point) runs before the local re-dispatch for
     // the same reason as in the R09 branch above: the pop is this entry's

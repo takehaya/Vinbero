@@ -8,12 +8,12 @@ import (
 )
 
 // Check every C-SID counter for one frame, including the ones that must stay zero.
-func checkCSIDStats(t *testing.T, h *xdpTestHelper, pkt []byte, want ...string) {
+func checkCSIDStats(t *testing.T, h *xdpTestHelper, pkt []byte, want ...string) []byte {
 	t.Helper()
 	if err := h.mapOps.ResetStats(); err != nil {
 		t.Fatal(err)
 	}
-	h.run(pkt)
+	_, out := h.run(pkt)
 	stats, err := h.mapOps.ReadStats()
 	if err != nil {
 		t.Fatal(err)
@@ -31,6 +31,7 @@ func checkCSIDStats(t *testing.T, h *xdpTestHelper, pkt []byte, want ...string) 
 	if !slices.Equal(got, want) {
 		t.Errorf("C-SID counters = %v, want %v", got, want)
 	}
+	return out
 }
 
 func TestCSIDStatsNext(t *testing.T) {
@@ -48,53 +49,39 @@ func TestCSIDStatsNext(t *testing.T) {
 		return pkt
 	}
 	checkCSIDStats(t, h, packet("fd00:1:a:f::", 1))
-	checkCSIDStats(t, h, packet("fd00:1:a:f::", 64), "CSID_SHIFT")
+	checkCSIDStats(t, h, packet("fd00:1:a:f::", 64))
 	checkCSIDStats(t, h, packet("fd00:1:a::", 64), "CSID_END")
-	checkCSIDStats(t, h, packet("fd00:1:d:1:f::", 64), "CSID_SHIFT")
+	checkCSIDStats(t, h, packet("fd00:1:d:1:f::", 64))
 	checkCSIDStats(t, h, packet("fd00:1:d:1::", 64), "CSID_END")
-	checkCSIDStats(t, h, packet("fd00:1:a:a:a:f::", 64), "CSID_SHIFT", "CSID_LOCAL_LOOP")
-	checkCSIDStats(t, h, packet("fd00:1:a:b:f::", 64), "CSID_SHIFT", "CSID_REDISPATCH")
-	// Both uN and uT loop. The two handoffs and all shifts count once each.
-	checkCSIDStats(t, h, packet("fd00:1:a:a:b:c:c::", 64), "CSID_SHIFT", "CSID_LOCAL_LOOP", "CSID_REDISPATCH", "CSID_END")
-	if err := h.objs.SidEndpointProgs.Delete(uint32(actionEndUt)); err != nil {
-		t.Fatal(err)
-	}
-	checkCSIDStats(t, h, packet("fd00:1:a:c::", 64), "CSID_SHIFT")
-	// A failed second handoff must not erase the first successful one.
-	checkCSIDStats(t, h, packet("fd00:1:a:b:c::", 64), "CSID_SHIFT", "CSID_REDISPATCH")
-}
+	checkCSIDStats(t, h, packet("fd00:1:a:a:b:c:c::", 64), "CSID_END")
 
-// Run the receiving slot alone. Publishing the count in the caller and
-// rolling it back on failure would let readers see a spurious increment.
-func TestCSIDStatsReceivingSlot(t *testing.T) {
-	h := newXDPTestHelperWithStats(t)
-	pkt, err := buildUsidIPv6Packet(net.ParseIP("fd00:2::1"), net.ParseIP("fd00:1:a::"), 64)
+	// Both local containers end. The second uN advances to the last SID
+	// without counting the packet again.
+	first, second := net.ParseIP("fd00:1:a::"), net.ParseIP("fd00:1:b::")
+	last := net.ParseIP("fd00:2:1::")
+	pkt, err := buildSRv6Packet(net.ParseIP("fd00:2::1"), first, []net.IP{last, second, first}, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pending := struct {
-		Entry        BpfSidFunctionEntry
-		HandoffBytes uint32
-	}{BpfSidFunctionEntry{Action: actionEnd}, uint32(len(pkt))}
-	h.setTailcallContext(t, dispatchNoSRH, pending)
-	if _, _, err := runXDPProg(h.objs.TailcallEndpointEnd, pkt, xdpMdCtx{}); err != nil {
-		t.Fatal(err)
-	}
-	if got := readStatPackets(t, h)["CSID_REDISPATCH"]; got != 1 {
-		t.Fatalf("receiving slot counted %d redispatches, want 1", got)
+	out := checkCSIDStats(t, h, pkt, "CSID_END")
+	if got := outPktDA(t, out); !got.Equal(last) {
+		t.Errorf("DA = %v, want %v after both local SIDs", got, last)
 	}
 }
 
-func TestCSIDStatsReplace(t *testing.T) {
-	h := newXDPTestHelperWithStats(t)
-	h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndReplace, 0, [16]byte{}, 4)
-	segs := []net.IP{mkContainer32(0x510500aa, 0x11112222, 0, 0)}
-	for idx, want := range [][]string{nil, {"CSID_SHIFT"}, {"CSID_SHIFT", "CSID_REDISPATCH"}} {
-		pkt, err := buildSRv6Packet(net.ParseIP("fd00:1:1::1"), replDA(0x11112222, uint8(idx)), segs, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		checkCSIDStats(t, h, pkt, want...)
+func TestCSIDStatsServiceReturn(t *testing.T) {
+	s := newSvcLocalEnv(t)
+	s.h.createSidFunctionUsid("fd00:1:a::/48", actionEndUn, 0, [16]byte{}, 4)
+	// The circuit VLAN overlaps csid_end_seen. Set both bytes so a missing
+	// reset on the first endpoint would suppress CSID_END on either endian.
+	const vlan = 0x101
+	s.bindAS(vlan, SvcInnerIPv4, "fd00:1:a::")
+	r := s.runOn(s.returnedIPv4(vlan), true)
+	if got := r.endpoint[uint32(actionEndUn)]; got != 1 {
+		t.Fatalf("uN slot ran %d times, want 1: %s", got, s.describe(r))
+	}
+	if got := r.stats["CSID_END"]; got != 1 {
+		t.Errorf("CSID_END = %d after a service return into uN, want 1", got)
 	}
 }
 

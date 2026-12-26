@@ -54,12 +54,13 @@ struct tailcall_ctx {
                             // from sid_entry.action / headend.mode so the epilogue
                             // doesn't need to switch on dispatch_type for union access.
     __u8  irb_routed;       // 0 = normal, 1 = Symmetric IRB routed handoff; preserves 4-byte alignment for vrf_id
-    __u16 svc_vlan_id;      // DISPATCH_SERVICE_RETURN only: the circuit VLAN the
-                            // front door matched (needed by the End.AD return
-                            // target to key ad_cache_map; the Ethernet-circuit
-                            // l3_offset=0 contract erases it from the offsets).
-                            // Set by tailcall_ctx_set_svc_vlan on every service
-                            // dispatch; stale for other dispatch types.
+    union {
+        // Service return needs the circuit VLAN for the End.AD cache key,
+        // even on an Ethernet circuit with l3_offset = 0.
+        __u16 svc_vlan_id;
+        // Endpoints use this byte until the last local SID of the packet.
+        __u8 csid_end_seen;
+    };
     __u32 vrf_id;           // Ingress VRF (front door), set once at the XDP entry
                             // (xdp_main) before dispatch. Lives outside the union
                             // so the dispatcher's union memcpy preserves it; read
@@ -73,11 +74,6 @@ struct tailcall_ctx {
     union {
         // Endpoint (localsid/nosrh). Aux is re-looked up by target.
         struct sid_function_entry sid_entry;
-        struct {
-            struct sid_function_entry entry;
-            __u32 handoff_bytes; // nonzero for the receiving slot to count
-            __u8 seen; // stats bits carried between local SIDs of one packet
-        } csid;
         // Headend (the union's size anchor). Copied because LPM trie
         // re-lookup is expensive.
         struct headend_entry headend;

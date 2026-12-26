@@ -233,7 +233,7 @@ static __always_inline int usid_un_apply_shift(struct xdp_md *ctx, __u8 *da,
 static __always_inline enum usid_loop_result usid_shift_loop(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
-    struct tailcall_ctx *tctx,
+    const struct sid_function_entry *entry,
     const struct sid_aux_entry *aux,
     int usid_fmt,
     __u8 dispatch_type,
@@ -260,14 +260,10 @@ static __always_inline enum usid_loop_result usid_shift_loop(
         if (usid_un_apply_shift(ctx, da, usid_fmt, aux) != 0)
             return USID_LOOP_DROP;
 
-        if (enable_stats && i == 0)
-            csid_count_once(tctx, STATS_CSID_SHIFT, ctx->data_end - ctx->data);
         enum usid_loop_result next_r = usid_relookup_and_dispatch(
-            ctx, da, &tctx->sid_entry, dispatch_type, inner_proto, l3_offset);
+            ctx, da, entry, dispatch_type, inner_proto, l3_offset);
         if (next_r != USID_LOOP_CONTINUE)
             return next_r;
-        if (enable_stats && i == 0)
-            csid_count_once(tctx, STATS_CSID_LOCAL_LOOP, ctx->data_end - ctx->data);
     }
     if (usid_un_arg_is_zero(da, usid_fmt))
         return USID_LOOP_ARG_ZERO;
@@ -321,6 +317,15 @@ static __always_inline int usid_forward(struct xdp_md *ctx, const struct sid_aux
     return xdp_drop_stat(fib_drop_counter, data_end - data);
 }
 
+// The base End or End.T can advance to another local NEXT container.
+static __always_inline void usid_count_end(struct xdp_md *ctx, struct tailcall_ctx *tctx)
+{
+    if (!enable_stats || tctx->csid_end_seen)
+        return;
+    tctx->csid_end_seen = 1;
+    STATS_INC(STATS_CSID_END, ctx->data_end - ctx->data);
+}
+
 static __always_inline int process_end_un_core(
     struct xdp_md *ctx,
     struct tailcall_ctx *tctx,
@@ -337,7 +342,7 @@ static __always_inline int process_end_un_core(
     if ((void *)(ip6h + 1) > data_end)
         return XDP_DROP;
 
-    enum usid_loop_result r = usid_shift_loop(ctx, ip6h, tctx, aux, usid_fmt,
+    enum usid_loop_result r = usid_shift_loop(ctx, ip6h, entry, aux, usid_fmt,
                                               dispatch_type, inner_proto, l3_offset);
 
     if (r == USID_LOOP_DROP)
@@ -353,7 +358,7 @@ static __always_inline int process_end_un_core(
         return XDP_PASS;
     }
 
-    csid_count_once(tctx, STATS_CSID_END, ctx->data_end - ctx->data);
+    usid_count_end(ctx, tctx);
     if (dispatch_type == DISPATCH_NOSRH) {
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))
@@ -414,13 +419,11 @@ static __always_inline int process_end_ua_core(
         r = usid_ua_try_shift(ctx, ip6h, aux, 4, 12);
     if (r == USID_UA_DROP)
         return XDP_DROP;
-    if (r == USID_UA_SHIFTED) {
-        csid_count_once(tctx, STATS_CSID_SHIFT, ctx->data_end - ctx->data);
+    if (r == USID_UA_SHIFTED)
         return usid_forward(ctx, aux, l3_offset,
                             ctx->ingress_ifindex, STATS_USID_DROP);
-    }
 
-    csid_count_once(tctx, STATS_CSID_END, ctx->data_end - ctx->data);
+    usid_count_end(ctx, tctx);
     if (dispatch_type == DISPATCH_NOSRH) {
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))

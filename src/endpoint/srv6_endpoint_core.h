@@ -646,41 +646,6 @@ static __always_inline struct sid_function_entry *local_sid_lookup(const __u8 *a
     return bpf_map_lookup_elem(&sid_function_map, &key);
 }
 
-// Each endpoint event takes one stats lookup even when several local
-// C-SIDs run on the same packet. The context is already in hand.
-static __always_inline void csid_count_once(
-    struct tailcall_ctx *tctx, enum stats_counter counter, __u32 bytes)
-{
-    __u8 bit = 1U << (counter - STATS_CSID_SHIFT);
-    if (!enable_stats || (tctx->csid.seen & bit))
-        return;
-    tctx->csid.seen |= bit;
-    STATS_INC(counter, bytes);
-}
-
-// Consume any pending handoff to the outgoing slot. Leave the first
-// C-SID handoff for the receiving slot to count, with the length before
-// that slot changes the packet. Keep this out of End(REP)'s inlined sites.
-static __noinline void csid_prepare_handoff(struct tailcall_ctx *tctx, __u32 bytes)
-{
-    csid_finish_handoff(tctx);
-    tctx->csid.handoff_bytes = 0;
-    if (tctx->dispatch_type == DISPATCH_SERVICE_RETURN) {
-        // The union held a headend entry until this first endpoint.
-        tctx->csid.seen = 0;
-        return;
-    }
-    __u8 bit = 1U << (STATS_CSID_REDISPATCH - STATS_CSID_SHIFT);
-    if (tctx->csid.seen & bit)
-        return;
-    if (tctx->slot == SRV6_LOCAL_ACTION_END_UN ||
-        tctx->slot == SRV6_LOCAL_ACTION_END_UT ||
-        tctx->slot == SRV6_LOCAL_ACTION_END_REPLACE) {
-        tctx->csid.seen |= bit;
-        tctx->csid.handoff_bytes = bytes;
-    }
-}
-
 // Hand the packet to the slot of another local SID, next. Does not return
 // when the tail call succeeds; returns on failure (empty slot, tail-call
 // limit, no context), and the caller drops the packet.
@@ -696,12 +661,11 @@ static __always_inline void endpoint_handoff(
     struct tailcall_ctx *tctx = tailcall_ctx_read();
     if (!tctx)
         return;
-    __u32 bytes = ctx->data_end - ctx->data;
-    tailcall_count_slot(tctx, bytes);
-    if (enable_stats)
-        csid_prepare_handoff(tctx, bytes);
+    tailcall_count_slot(tctx, (void *)(long)ctx->data_end - (void *)(long)ctx->data);
     __u8 slot = next->action;
-    if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type, inner_proto, slot, true) == 0)
+    // A service return still has the circuit VLAN in place of csid_end_seen.
+    bool first_endpoint = tctx->dispatch_type == DISPATCH_SERVICE_RETURN;
+    if (tailcall_ctx_write_sid(next, l3_offset, dispatch_type, inner_proto, slot, first_endpoint) == 0)
         bpf_tail_call(ctx, &sid_endpoint_progs, slot);
     tctx->dispatch_type = DISPATCH_HANDOFF_FAILED;
 }

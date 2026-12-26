@@ -77,12 +77,9 @@ enum stats_counter {
     STATS_BUM_TC_CLONE_FAIL  = 54,  // tc: a copy bpf_clone_redirect did not make or deliver (copy device gone, or the CPU's backlog full)
     STATS_HOP_LIMIT_KERNEL   = 55,  // passed to kernel: a VLAN-tagged packet an L3 headend would let expire (headend_expired)
     // C-SID events, once per packet even across endpoint tail calls.
-    STATS_CSID_SHIFT         = 56,  // NEXT shift or REPLACE advance to a packed C-SID
-    STATS_CSID_LOCAL_LOOP    = 57,  // uN/uT continued in the same program
-    STATS_CSID_REDISPATCH    = 58,  // a C-SID endpoint handed off to another local SID
-    STATS_CSID_END           = 59,  // NEXT argument zero, use the base behavior
-    STATS_CSID_FOLD          = 60,  // service SID packed into the final transport container
-    STATS_CSID_FOLD_FALLBACK = 61,  // candidate failed the publication or copy checks
+    STATS_CSID_END           = 56,  // NEXT argument zero, use the base behavior
+    STATS_CSID_FOLD          = 57,  // service SID packed into the final transport container
+    STATS_CSID_FOLD_FALLBACK = 58,  // candidate failed the publication or copy checks
     STATS_MAX,
 };
 

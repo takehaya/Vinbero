@@ -596,10 +596,12 @@ static __always_inline int end_replace_tailcall(struct xdp_md *ctx, int is_endx)
     int action;
     if (aux->usid.csid_len_bytes == 4)
         action = CALL_WITH_CONST_L3(l3_off, process_end_replace_core, ctx,
-                                    tctx, aux, is_endx, 4);
+                                    &tctx->sid_entry, aux, is_endx, 4,
+                                    tctx->dispatch_type, tctx->inner_proto);
     else if (aux->usid.csid_len_bytes == 2)
         action = CALL_WITH_CONST_L3(l3_off, process_end_replace_core, ctx,
-                                    tctx, aux, is_endx, 2);
+                                    &tctx->sid_entry, aux, is_endx, 2,
+                                    tctx->dispatch_type, tctx->inner_proto);
     else
         return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
 

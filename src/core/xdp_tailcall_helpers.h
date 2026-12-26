@@ -7,6 +7,7 @@
 #include <stdbool.h>
 #include <linux/ipv6.h>
 #include <bpf/bpf_endian.h>
+
 #include "core/xdp_tailcall.h"
 #include "core/xdp_stats.h"
 
@@ -20,15 +21,13 @@ static __always_inline int tailcall_ctx_write_sid(
     __u8 dispatch_type,
     __u8 inner_proto,
     __u8 slot,
-    bool handoff)
+    bool first_endpoint)
 {
     __u32 key = TAILCALL_CTX_KEY;
     struct tailcall_ctx *tctx = bpf_map_lookup_elem(&tailcall_ctx_map, &key);
     if (!tctx) return -1;
-    if (!handoff && enable_stats) {
-        tctx->csid.seen = 0;
-        tctx->csid.handoff_bytes = 0;
-    }
+    if (first_endpoint)
+        tctx->csid_end_seen = 0;
     tctx->l3_offset = l3_offset;
     tctx->dispatch_type = dispatch_type;
     tctx->inner_proto = inner_proto;
@@ -163,7 +162,7 @@ static __always_inline struct tailcall_ctx *tailcall_ctx_read_endpoint(void)
 }
 
 // Read context in a built-in headend program (headend_v4/v6/l2_progs). An
-// endpoint dispatch writes only sid_entry and stats bits into the union, so the
+// endpoint dispatch writes only the 4 bytes of sid_entry into the union, so the
 // rest of headend is what the last headend packet on this CPU left there, the
 // segment list of another tenant included. Such a context reads as none, and
 // every caller drops on that.
@@ -208,16 +207,6 @@ static __always_inline void tailcall_count_slot(const struct tailcall_ctx *tctx,
     }
 }
 
-// Count in the receiving slot, either when it hands off again or in its
-// epilogue. DISPATCH_HANDOFF_FAILED skips this and the slot counter.
-static __always_inline void csid_finish_handoff(const struct tailcall_ctx *tctx)
-{
-    if (enable_stats &&
-        (tctx->dispatch_type == DISPATCH_LOCALSID || tctx->dispatch_type == DISPATCH_NOSRH) &&
-        tctx->csid.handoff_bytes)
-        STATS_INC(STATS_CSID_REDISPATCH, tctx->csid.handoff_bytes);
-}
-
 // ========== Tail Call Epilogue ==========
 //
 // A tail call replaces the current BPF frame. Dispatchers must inline
@@ -240,10 +229,8 @@ int tailcall_epilogue(struct xdp_md *ctx, int action)
 
     // Per-slot invocation counter.
     struct tailcall_ctx *tctx = tailcall_ctx_read();
-    if (tctx) {
-        csid_finish_handoff(tctx);
+    if (tctx)
         tailcall_count_slot(tctx, pkt_len);
-    }
 
     return xdp_final_action(action);
 }

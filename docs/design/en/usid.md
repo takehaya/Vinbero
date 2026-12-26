@@ -385,13 +385,12 @@ Interop with a third-party implementation is verified in `examples/interop-clab/
 
 ## C-SID packet counters
 
-With `settings.enable_stats: true`, run `vinbero stats show`. Each counter counts a packet at most once, even across tail calls. A packet can appear in several counters. For example, a uN that shifts twice in the same program and then forwards the packet to another node adds one to both `CSID_SHIFT` and `CSID_LOCAL_LOOP`. The counters record processing steps even if forwarding later fails.
+With `settings.enable_stats: true`, run `vinbero stats show`. Each counter counts a packet at most once, even across tail calls or if forwarding later fails.
+
+To estimate shifts, check the uN, uT, uA and REPLACE slots in `vinbero stats slot show`, keeping in mind that each invocation can perform zero or more shifts.
 
 | Counter | When it increases |
 |---|---|
-| `CSID_SHIFT` | uN, uT or uA shifted a NEXT container, or REPLACE installed a packed C-SID in the DA. Loading a full SID after a container ends does not count. |
-| `CSID_LOCAL_LOOP` | After a shift, uN or uT continued with another local SID with the same action and aux index in the same program. |
-| `CSID_REDISPATCH` | uN, uT or End(REPLACE) successfully tail-called a local SID, even if the new SID uses the same slot. |
 | `CSID_END` | The NEXT argument was zero. The endpoint applied the base behavior, including upper-layer processing without an SRH. A zero REPLACE index can advance to another container and does not count. |
 | `CSID_FOLD` | The L3 headend packed the service SID into the last transport container of the SR Policy. |
 | `CSID_FOLD_FALLBACK` | The service SID passed the initial checks, but the headend could not verify the policy version or the copied container. It appended the service SID as a separate segment. |
