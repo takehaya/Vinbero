@@ -296,16 +296,28 @@ func (v *Vinbero) attachLocked(name, mode string) (*deviceAttachment, error) {
 			ErrReservedDevice, name)
 	}
 	if a, ok := v.attached[name]; ok {
-		if a.Ifindex == ifindex {
-			if a.Mode != mode {
-				return nil, fmt.Errorf("%w: %s is attached in %s mode, requested %s (detach it first)", ErrModeConflict, name, a.Mode, mode)
+		switch {
+		case a.Ifindex != ifindex:
+			// Another interface has the name now: a's was renamed, or deleted
+			// and a new one took its name.
+			if err := v.vacateNameLocked(a); err != nil {
+				return nil, err
 			}
-			return a, nil
-		}
-		// Another interface has the name now: a's was renamed, or deleted
-		// and a new one took its name.
-		if err := v.vacateNameLocked(a); err != nil {
-			return nil, err
+		default:
+			on, err := v.linkOnLocked(a)
+			if err != nil || on {
+				// A failed read keeps the attachment: a lookup that says
+				// nothing about the link must not take a working device off
+				// the data plane.
+				if a.Mode != mode {
+					return nil, fmt.Errorf("%w: %s is attached in %s mode, requested %s (detach it first)", ErrModeConflict, name, a.Mode, mode)
+				}
+				return a, nil
+			}
+			// The name and ifindex are the same, but a's XDP link is off
+			// them: the interface was deleted and another took its name and
+			// ifindex. Attach the new one.
+			v.dropLocked(a, "interface is gone; another interface has its name and ifindex")
 		}
 	}
 	if a, ok := v.byIfindex[ifindex]; ok {
