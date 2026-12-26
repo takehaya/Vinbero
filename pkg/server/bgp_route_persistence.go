@@ -633,11 +633,6 @@ func (s *BgpRouteServer) buildVPNRoute(fam bgp.Family, prefix, rd string, rts []
 		Color:   color,
 	}
 	if loc, ok := locatorOfSIDString(vr.SRv6SID, s.locators); ok {
-		vr.SIDStructure = bgp.SIDStructure{
-			LocatorBlockLen: loc.BlockLen,
-			LocatorNodeLen:  loc.NodeLen,
-			FunctionLen:     loc.FunctionLen,
-		}
 		if loc.Behavior == locator.BehaviorReplaceCSID {
 			if fam == bgp.FamilyVPNv4 {
 				vr.EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
@@ -645,6 +640,7 @@ func (s *BgpRouteServer) buildVPNRoute(fam bgp.Family, prefix, rd string, rts []
 				vr.EndpointBehavior = bgp.BehaviorEndDT6ReplaceCSID
 			}
 		}
+		vr.SIDStructure = serviceStructure(s.layout.sids, loc, vr.SRv6SID, vr.EndpointBehavior)
 	}
 	return vr
 }
@@ -789,11 +785,6 @@ func (s *BgpRouteServer) buildEvpnPrefixRoute(
 	}
 	if sid != "" {
 		if loc, ok := locatorOfSIDString(sid, s.locators); ok {
-			route.L3SIDStructure = bgp.SIDStructure{
-				LocatorBlockLen: loc.BlockLen,
-				LocatorNodeLen:  loc.NodeLen,
-				FunctionLen:     loc.FunctionLen,
-			}
 			if endpointBehavior == 0 && loc.Behavior == locator.BehaviorReplaceCSID {
 				if pfx.Addr().Is4() {
 					route.L3EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
@@ -801,6 +792,7 @@ func (s *BgpRouteServer) buildEvpnPrefixRoute(
 					route.L3EndpointBehavior = bgp.BehaviorEndDT6ReplaceCSID
 				}
 			}
+			route.L3SIDStructure = serviceStructure(s.layout.sids, loc, sid, route.L3EndpointBehavior)
 		}
 	}
 	return route, nil

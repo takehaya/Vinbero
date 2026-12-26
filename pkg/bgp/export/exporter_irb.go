@@ -21,6 +21,7 @@ type L3IRBExportInfo struct {
 	V6SID       netip.Addr
 	DT46SID     netip.Addr
 	Structure   bgp.SIDStructure
+	legacy      [3]netip.Addr // SIDs still installed as /128 under a REPLACE locator
 	LocBehavior locator.Behavior
 	L3ExportRTs []string
 	Ready       bool
@@ -246,12 +247,21 @@ func (e *Exporter) buildL3IRBInfoLocked(st *vrfState, l3RTs []string) L3IRBExpor
 	if src, ok := e.l3SourceOf(st); ok {
 		structure, locBehavior = src.structure, src.behavior
 	}
+	var legacy [3]netip.Addr
+	if structure.ArgumentLen != 0 {
+		for i, sid := range [...]netip.Addr{st.v4SID, st.v6SID, st.dt46SID} {
+			if sid.IsValid() && e.keys.structure(sid, structure).ArgumentLen == 0 {
+				legacy[i] = sid
+			}
+		}
+	}
 	ready := len(l3RTs) > 0 && (st.v4SID.IsValid() || st.v6SID.IsValid() || st.dt46SID.IsValid())
 	return L3IRBExportInfo{
 		V4SID:       st.v4SID,
 		V6SID:       st.v6SID,
 		DT46SID:     st.dt46SID,
 		Structure:   structure,
+		legacy:      legacy,
 		LocBehavior: locBehavior,
 		L3ExportRTs: slices.Clone(l3RTs),
 		Ready:       ready,
