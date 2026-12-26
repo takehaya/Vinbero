@@ -3,6 +3,7 @@ package apply
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -148,7 +149,17 @@ type mupDSDEntry struct {
 type mupSessionPath struct {
 	mupPathOrigin
 	route     bgp.MUPRoute
+	endpoint  netip.Addr
 	ownLayout mupArgsLayout
+}
+
+// Only these inputs affect Args.Mob.Session. Resolution, source selection
+// and retries still run when the session can reuse the composed SID.
+type mupComposition struct {
+	base             string
+	endpoint         netip.Addr
+	teid             uint32
+	offset, qfi, rqi uint8
 }
 
 // mupSessionState holds a session route (T1ST or T2ST) plus the SID currently
@@ -215,8 +226,16 @@ type mupSessionState struct {
 	uePrefix string
 	// t1stPeers / t2stPeers are the session's group (mupSlotTable): the
 	// sessions that share its data-plane key, itself included.
-	t1stPeers map[mupT1STKey]struct{}
-	t2stPeers map[mupT2STKey]struct{}
+	t1stPeers   map[mupT1STKey]struct{}
+	t2stPeers   map[mupT2STKey]struct{}
+	composition mupComposition
+	composedSID string
+	// anchor records that a T2ST is among its RD's anchors
+	// (mupRDIndex). seeking and seekTEID record how a T1ST is filed among
+	// its RD's downlinks that seek an anchor.
+	anchor   *mupAnchor
+	seeking  bool
+	seekTEID uint32
 }
 
 // putMUPSessionPath records p as its source's path of an existing session.
@@ -545,9 +564,12 @@ func (a *Applier) dropMUPDSDPath(key mupDSDKey, src bgp.PathSource) (found, chan
 // endpoint. Falls back to the route's own Prefix-SID; "" means unresolvable
 // (defer the session). The selected ISD is used even when its layout is
 // rejected: a shorter ISD or the own SID is not tried instead. On a
-// longest-prefix tie across RDs the lexicographically lowest SID wins, then
-// the lowest RD, so resolution stays deterministic regardless of map
-// iteration order.
+// longest-prefix tie an ISD that is not LLGR_STALE wins over a stale one
+// (RFC 9494 §4.4: stale routes are least preferred), then the
+// lexicographically lowest SID, then the lowest RD, so resolution stays
+// deterministic regardless of map iteration order. A stale ISD of a longer
+// prefix still wins over a fresh one of a shorter prefix: they are
+// different routes, and the longest match picks among routes.
 func (a *Applier) resolveInterworkSID(st *mupSessionState, ep netip.Addr) (string, mupArgsLayout) {
 	r := &st.route
 	var best *mupISDEntry
@@ -558,7 +580,7 @@ func (a *Applier) resolveInterworkSID(st *mupSessionState, ep netip.Addr) (strin
 			continue
 		}
 		bits := e.prefix.Bits()
-		if bits > bestBits || (bits == bestBits && mupISDBefore(e.sid, k, best.sid, bestKey)) {
+		if bits > bestBits || (bits == bestBits && mupISDBefore(e, k, best, bestKey)) {
 			best, bestKey, bestBits = e, k, bits
 		}
 	}
@@ -568,41 +590,47 @@ func (a *Applier) resolveInterworkSID(st *mupSessionState, ep netip.Addr) (strin
 	return r.SRv6SID, st.ownLayout
 }
 
-// mupISDBefore orders ISDs of the same prefix length: by SID, then RD, then
-// the prefix as the route spelled it, so the same one wins however the map
-// iterates (two spellings of one prefix can carry different SID layouts).
-func mupISDBefore(sid string, k mupISDKey, bestSID string, best mupISDKey) bool {
-	if sid != bestSID {
-		return sid < bestSID
+// mupISDBefore orders ISDs of the same prefix length: fresh before
+// LLGR_STALE, then by SID, then RD, then the prefix as the route spelled it,
+// so the same one wins however the map iterates (two spellings of one
+// prefix can carry different SID layouts).
+func mupISDBefore(e *mupISDEntry, k mupISDKey, best *mupISDEntry, bestKey mupISDKey) bool {
+	if e.llgrStale != best.llgrStale {
+		return !e.llgrStale
 	}
-	if k.rd != best.rd {
-		return k.rd < best.rd
+	if e.sid != best.sid {
+		return e.sid < best.sid
 	}
-	return k.prefix < best.prefix
+	if k.rd != bestKey.rd {
+		return k.rd < bestKey.rd
+	}
+	return k.prefix < bestKey.prefix
 }
 
 // resolveDirectSID returns the direct SID for a T2ST: the DSD within the
 // session's VPN (RT-scoped) carrying the same MUP segment id. Falls back
 // to the route's own Prefix-SID; "" means unresolvable. A same-VPN
 // segment-id collision is logged at insert (applyMUPDSD); here we still
-// pick deterministically -- the lexicographically lowest SID -- so a
-// benign duplicate cannot make the F-TEID flap across reconciles.
+// pick deterministically -- a DSD that is not LLGR_STALE before a stale one
+// (RFC 9494 §4.4), then the lexicographically lowest SID -- so a benign
+// duplicate cannot make the F-TEID flap across reconciles.
 func (a *Applier) resolveDirectSID(r *bgp.MUPRoute) string {
 	seg := mupSegID(r)
 	if seg == mupSegIDNone {
 		return r.SRv6SID
 	}
-	best := ""
+	var best *mupDSDEntry
 	for _, e := range a.mupDSD {
 		if !rtsIntersect(e.rts, r.RTs) || e.segID != seg {
 			continue
 		}
-		if best == "" || e.sid < best {
-			best = e.sid
+		if best == nil || (e.llgrStale != best.llgrStale && !e.llgrStale) ||
+			(e.llgrStale == best.llgrStale && e.sid < best.sid) {
+			best = e
 		}
 	}
-	if best != "" {
-		return best
+	if best != nil {
+		return best.sid
 	}
 	return r.SRv6SID
 }
@@ -656,7 +684,7 @@ func (a *Applier) applyMUPT1ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 		rr.SRv6SID = ""
 		r = &rr
 	}
-	p := mupSessionPath{mupPathOrigin: o, route: *r, ownLayout: a.mupT1STOwnLayout(r, endpoint)}
+	p := mupSessionPath{mupPathOrigin: o, endpoint: endpoint, route: *r, ownLayout: a.mupT1STOwnLayout(r, endpoint)}
 	// The session is updated in place on a re-advertise so installedSID is
 	// preserved; reconcile then no-ops when the resolved SID is unchanged
 	// (the data plane must not churn on a BGP refresh or current=true replay).
@@ -732,14 +760,19 @@ func (a *Applier) mupT1STOwnLayout(r *bgp.MUPRoute, endpoint netip.Addr) mupArgs
 // unchanged SID is a no-op so re-resolution does not churn the data plane.
 // It reports false when a data-plane write failed, which a later reconcile
 // can fix.
-func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
+func (a *Applier) reconcileMUPT1ST(key mupT1STKey, fresh mupFreshOwners) (success bool) {
 	st, ok := a.mupT1ST[key]
 	if !ok {
 		return true
 	}
+	defer func() {
+		if !success {
+			a.mupSlots.recordFailure(st)
+		}
+	}()
+	a.reseekMUPT1ST(key, st)
 	r := &st.route
-	uePrefix, _ := netip.ParsePrefix(r.Prefix) // validated in applyMUPT1ST
-	endpoint, _ := netip.ParseAddr(r.Endpoint) // validated in applyMUPT1ST
+	endpoint := st.endpoint
 
 	composed, offset, ok := a.composeMUPT1ST(st, endpoint)
 	if !ok {
@@ -753,6 +786,12 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 	vrfID := a.mupHeadendVRF(instance)
 	owner := a.mupSessionOwner(st)
 	slot := mupT1STSlot{vrf: vrfID, prefix: mupSessionUEPrefix(st)}
+	if st.installedSID == mupEarlierRunSID && st.headendVRF != vrfID {
+		// The earlier run's entry the session took over stays in the VRF
+		// its route left only until the session moves: it has no source
+		// of its own to write the new one with before removing it.
+		a.uninstallMUPT1ST(st)
+	}
 	// A session installed in this VRF holds the entry itself: nobody else
 	// writes an entry that is held.
 	var holder bpf.OwnerTag
@@ -760,9 +799,13 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 	if st.installedSID == "" || st.headendVRF != vrfID {
 		holder, blocked = a.mupSlots.t1stBlocked(slot, owner, key)
 	}
+	if !blocked && st.llgrStale {
+		holder, blocked = fresh[vrfID]
+	}
 	if blocked {
-		// Another session holds the UE prefix in this VRF. An entry this
-		// session has in the VRF its route left goes; a failed removal is
+		// Another session holds the UE prefix in this VRF, or a fresh one
+		// takes it from this LLGR_STALE one. An entry this session has
+		// there, or in the VRF its route left, goes; a failed removal is
 		// retried apart from the session (mupT1STStale).
 		if st.installedSID != "" {
 			a.uninstallMUPT1ST(st)
@@ -796,6 +839,7 @@ func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
 		return true
 	}
 
+	uePrefix, _ := netip.ParsePrefix(r.Prefix) // validated in applyMUPT1ST
 	createHeadend, _ := a.mupT1STHeadendFns(uePrefix)
 	if err := createHeadend(vrfID, r.Prefix, entry, owner); err != nil {
 		a.logger.Error("install MUP T1ST headend",
@@ -858,6 +902,10 @@ func (a *Applier) composeMUPT1ST(st *mupSessionState, endpoint netip.Addr) (stri
 		return "", 0, false
 	}
 
+	args := mupComposition{base: base, endpoint: endpoint, teid: r.TEID, offset: layout.offset, qfi: r.QFI, rqi: r.RQI}
+	if args == st.composition {
+		return st.composedSID, layout.offset, true
+	}
 	// GTP6 args carry only TEID+QFI (the gNB IPv6 lives in the End.M.GTP6.E aux);
 	// GTP4 args also carry the gNB IPv4 destination.
 	var composed string
@@ -876,6 +924,7 @@ func (a *Applier) composeMUPT1ST(st *mupSessionState, endpoint netip.Addr) (stri
 		}
 		return "", 0, false
 	}
+	st.composition, st.composedSID = args, composed
 	return composed, layout.offset, true
 }
 
@@ -936,38 +985,6 @@ func mupT1STSourceV4(r *bgp.MUPRoute) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	return src, true
-}
-
-// mupT2STAnchor returns the UPF IPv4 anchor for a downlink session: the IPv4
-// endpoint of a same-RD T2ST whose TEID prefix matches teid. The longest
-// TEID-prefix match wins; among equals the lexicographically smallest endpoint
-// keeps the choice deterministic across map iteration order. A withdrawn
-// session kept only to retry the removal of its entry is no anchor.
-func (a *Applier) mupT2STAnchor(rd string, teid uint32) (netip.Addr, bool) {
-	var (
-		best    netip.Addr
-		bestLen = -1
-	)
-	for key, st := range a.mupT2ST {
-		if key.rd != rd || key.teidLen > 32 || st.withdrawn {
-			continue
-		}
-		ep, err := netip.ParseAddr(key.endpoint)
-		if err != nil || !ep.Is4() {
-			continue
-		}
-		var mask uint32
-		if key.teidLen > 0 {
-			mask = ^uint32(0) << (32 - key.teidLen)
-		}
-		if (teid & mask) != (key.teid & mask) {
-			continue
-		}
-		if int(key.teidLen) > bestLen || (int(key.teidLen) == bestLen && ep.Less(best)) {
-			best, bestLen = ep, int(key.teidLen)
-		}
-	}
-	return best, bestLen >= 0
 }
 
 // embedV4AfterPrefix places the 32 bits of v4 immediately after the prefix
@@ -1077,9 +1094,11 @@ func (a *Applier) mupEncapSource(st *mupSessionState, key, value string) ([16]by
 		if st.installedSID != "" && st.installedSrc != ([16]byte{}) {
 			return st.installedSrc, true
 		}
-		if st.installedSID == "" && !st.awaitingSource {
+		if !st.awaitingSource {
+			// Also a session that has only the entry the earlier run
+			// wrote for it (mupEarlierRunSID).
 			st.awaitingSource = true
-			a.logger.Warn("MUP session not installed until the source locator is registered",
+			a.logger.Warn("MUP session not written until the source locator is registered",
 				zap.String(key, value), zap.Error(err))
 		}
 		return src, false
@@ -1162,21 +1181,25 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 		}
 		if !empty {
 			// Another path's route takes over; the key, and so the
-			// anchor it gives a downlink, stay.
+			// anchor it gives a downlink, stay, unless the session is
+			// LLGR_STALE now.
+			moved := a.refileMUPT2STAnchor(key, st)
 			a.reconcileMUPT2STGroup(mupFTEIDOf(key))
+			a.reconcileMUPT1STGroupsOf(moved)
 			return
 		}
-		st.withdrawn = true
 		// A withdrawn session is no anchor any more (mupT2STAnchor), also
-		// while the removal of its entry fails and is retried: the RD's
-		// downlinks are written again either way.
+		// while the removal of its entry fails and is retried: the
+		// downlinks it anchored are written again either way.
+		moved := a.withdrawMUPT2ST(key, st)
 		if (st.installedSID == "" && !st.gateHeld) || a.uninstallMUPT2ST(st) {
 			a.forgetMUPT2ST(key)
 		}
-		a.reconcileMUPT1STForGTP4Src(r.RD)
+		a.reconcileMUPT1STGroupsOf(moved)
 		return
 	}
-	if ep, err := netip.ParseAddr(r.Endpoint); err != nil || ep.IsUnspecified() {
+	endpoint, err := netip.ParseAddr(r.Endpoint)
+	if err != nil || endpoint.IsUnspecified() {
 		// The unspecified address names no UPF: the data plane keys no uplink
 		// on it, and it is no anchor for the GTP4 source embed.
 		a.logger.Error("unusable MUP T2ST endpoint", zap.String("endpoint", r.Endpoint), zap.Error(err))
@@ -1193,10 +1216,14 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 		rr.SRv6SID = ""
 		r = &rr
 	}
-	p := mupSessionPath{mupPathOrigin: o, route: *r}
+	p := mupSessionPath{mupPathOrigin: o, endpoint: endpoint, route: *r}
 	// The session is updated in place on a re-advertise so installedSID (and
 	// the gate reference it implies) is preserved; reconcile no-ops when the
 	// resolved SID is unchanged, so a BGP refresh never re-acquires the gate.
+	// Only a session that arrives, or comes back, or turns LLGR_STALE or
+	// fresh, changes the anchors of the RD's downlinks: the key is the
+	// anchor, and another path of the same key changes nothing else there.
+	var moved []mupT1STKey
 	st, ok := a.mupT2ST[key]
 	switch {
 	case !ok && len(a.mupT2ST) >= maxMUPSessions:
@@ -1206,14 +1233,17 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 	case !ok:
 		st = &mupSessionState{mupSessionPath: p}
 		a.mupT2ST[key] = st
-		a.trackMUPT2ST(key)
+		moved = a.trackMUPT2ST(key)
 	case st.withdrawn:
 		// Every earlier path is gone, and the session was kept only to
 		// remove its entry: p is its one path now.
 		st.mupSessionPath, st.others = p, nil
 		st.withdrawn = false
+		moved = a.addMUPT2STAnchor(key, st)
 	case !a.putMUPSessionPath(st, p, "T2ST"):
 		return
+	default:
+		moved = a.refileMUPT2STAnchor(key, st)
 	}
 	st.fam = fam
 	// A re-advertise can land on a different vrf_id when the bindings moved
@@ -1227,7 +1257,15 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 		st.instance = vrfID
 	}
 	a.reconcileMUPT2STGroup(mupFTEIDOf(key))
-	a.reconcileMUPT1STForGTP4Src(r.RD)
+	a.reconcileMUPT1STGroupsOf(moved)
+}
+
+// withdrawMUPT2ST marks a session whose every path is gone. It is kept
+// only until its entry and gate reference are removed, and is no anchor
+// from now on: it returns the downlinks whose anchor that changes.
+func (a *Applier) withdrawMUPT2ST(key mupT2STKey, st *mupSessionState) []mupT1STKey {
+	st.withdrawn = true
+	return a.dropMUPT2STAnchor(key, st)
 }
 
 // rekeyMUPT2ST moves an installed uplink session's F-TEID entry to a new
@@ -1248,7 +1286,7 @@ func (a *Applier) applyMUPT2ST(fam bgp.Family, r *bgp.MUPRoute, o mupPathOrigin,
 // It reports false when a write failed and the session stayed where it was.
 func (a *Applier) rekeyMUPT2ST(st *mupSessionState, inst uint32) bool {
 	r := &st.route
-	endpoint, _ := netip.ParseAddr(r.Endpoint) // validated at apply time
+	endpoint := st.endpoint
 	dp := a.mupT2STDataPlane(endpoint, r.Endpoint)
 	owner := bpf.OwnerBGPMUP(a.localASN, r.RD)
 	fteid := newMUPFTEID(endpoint, r.TEID, r.TEIDLen)
@@ -1260,6 +1298,16 @@ func (a *Applier) rekeyMUPT2ST(st *mupSessionState, inst uint32) bool {
 		st.instance = inst
 		a.logMUPStandby(st, "T2ST uplink", holder,
 			zap.String("endpoint", r.Endpoint), zap.Uint32("teid", r.TEID), zap.Uint32("vrf_id", inst))
+		return true
+	}
+	if st.installedSID == mupEarlierRunSID {
+		// The earlier run's entry the session took over carries an SID it
+		// does not know, so it cannot be moved: it goes, and the session
+		// writes its own in the new instance.
+		if !a.uninstallMUPT2ST(st) {
+			return false
+		}
+		st.instance = inst
 		return true
 	}
 	// The entry moves as it is written; a new source is the reconcile's job.
@@ -1380,7 +1428,8 @@ func (a *Applier) ReconcileMUPUplinkInstances() {
 		a.logger.Warn("MUP session no longer matches a VRF import RT; removing it",
 			zap.String("type", "T2ST"), zap.String("rd", st.route.RD),
 			zap.String("endpoint", st.route.Endpoint), zap.Strings("rts", st.route.RTs))
-		st.withdrawn = true
+		// Every downlink is evaluated below, those it anchored too.
+		a.withdrawMUPT2ST(key, st)
 		if (st.installedSID == "" && !st.gateHeld) || a.uninstallMUPT2ST(st) {
 			a.forgetMUPT2ST(key)
 		}
@@ -1437,36 +1486,15 @@ func (a *Applier) dropUnacceptedMUPPaths(st *mupSessionState, typ string) (dropp
 	return len(paths) > 0, empty
 }
 
-// reconcileMUPT1STForGTP4Src re-reconciles rd's downlink sessions after its
-// T2ST table changed. Only relevant when rd's binding carries a GTP4 source
-// prefix: the embedded source of a session without an IPv4 Source Address
-// follows its same-RD T2ST anchor (mupGTP4DownlinkSrc), so a T2ST arriving
-// after its T1ST upgrades the install, and a withdraw reverts it to the
-// plain encap source. Reconcile no-ops on sessions whose SID and source are
-// unchanged, such as those whose anchor is their own Source Address. Gating on the
-// prefix here is safe: an embed-installed session whose prefix later
-// disappears is reverted by ReconcileMUPGTP4SrcForRD (the binding-mutation
-// hook), not by this T2ST-driven path.
-func (a *Applier) reconcileMUPT1STForGTP4Src(rd string) {
-	if _, ok := a.mupGTP4SrcPrefixForRD(rd); !ok {
-		return
-	}
-	a.reconcileMUPT1STOfRDLocked(rd)
-}
-
 // reconcileMUPT1STOfRDLocked re-reconciles rd's downlink sessions, each with
 // its group, so that one does not take a free entry ahead of a lower RD's
 // session waiting for it (see mupSlotTable).
 func (a *Applier) reconcileMUPT1STOfRDLocked(rd string) {
-	groups := make(map[string]struct{})
-	for k := range a.mupT1ST {
-		if k.rd == rd {
-			groups[mupT1STGroupOf(k)] = struct{}{}
-		}
+	x := a.mupRD(rd, false)
+	if x == nil {
+		return
 	}
-	for g := range groups {
-		a.reconcileMUPT1STGroup(g)
-	}
+	a.reconcileMUPT1STGroupsOf(slices.Collect(maps.Keys(x.t1st)))
 }
 
 // ReconcileMUPGTP4SrcForRD re-reconciles every installed T1ST downlink under
@@ -1491,11 +1519,16 @@ func (a *Applier) ReconcileMUPGTP4SrcForRD(rd string) {
 // tears the session down and waits for its DSD; a changed SID re-Puts the F-TEID
 // entry without touching the gate. It reports false when a data-plane write
 // or delete failed, which a later reconcile can fix.
-func (a *Applier) reconcileMUPT2ST(key mupT2STKey) bool {
+func (a *Applier) reconcileMUPT2ST(key mupT2STKey, fresh mupFreshOwners) (success bool) {
 	st, ok := a.mupT2ST[key]
 	if !ok {
 		return true
 	}
+	defer func() {
+		if !success {
+			a.mupSlots.recordFailure(st)
+		}
+	}()
 	if st.withdrawn {
 		if (st.installedSID == "" && !st.gateHeld) || a.uninstallMUPT2ST(st) {
 			a.forgetMUPT2ST(key)
@@ -1503,8 +1536,12 @@ func (a *Applier) reconcileMUPT2ST(key mupT2STKey) bool {
 		}
 		return a.mupFailed()
 	}
+	// Every change of the session's route is followed by this evaluation:
+	// one that turned it LLGR_STALE or fresh (a binding change that drops
+	// only its fresh paths) moves it among the anchors.
+	a.reconcileMUPT1STGroupsOf(a.refileMUPT2STAnchor(key, st))
 	r := &st.route
-	endpoint, _ := netip.ParseAddr(r.Endpoint) // validated in applyMUPT2ST
+	endpoint := st.endpoint
 	dp := a.mupT2STDataPlane(endpoint, r.Endpoint)
 	gateOwner := bpf.OwnerBGPMUPGate(a.localASN)
 	sid := a.resolveDirectSID(r)
@@ -1516,7 +1553,7 @@ func (a *Applier) reconcileMUPT2ST(key mupT2STKey) bool {
 		return false
 	}
 
-	if standby, ok := a.standbyMUPT2ST(st); standby {
+	if standby, ok := a.standbyMUPT2ST(key, st, fresh); standby {
 		return ok
 	}
 	src, ok := a.mupEncapSource(st, "endpoint", r.Endpoint)
@@ -1577,20 +1614,25 @@ func (a *Applier) deferMUPT2STNoSID(st *mupSessionState) bool {
 }
 
 // standbyMUPT2ST reports whether another RD's session holds the F-TEID entry
-// the session would write in its instance, and leaves the session waiting
+// the session would write in its instance, or a fresh session takes it from
+// this LLGR_STALE one, and leaves the session waiting
 // without the entry or a gate reference if so. ok is false when giving up a
 // gate reference kept from a failed write failed.
-func (a *Applier) standbyMUPT2ST(st *mupSessionState) (standby, ok bool) {
-	if st.installedSID != "" {
-		// Installed in its instance (syncMUPT2STVRF moved it), so it holds
-		// the entry itself: nobody else writes an entry that is held.
-		st.heldBy = ""
-		return false, true
-	}
+func (a *Applier) standbyMUPT2ST(key mupT2STKey, st *mupSessionState, fresh mupFreshOwners) (standby, ok bool) {
+	// A session installed in its instance (syncMUPT2STVRF moved it) holds
+	// the entry itself: nobody else writes an entry that is held. It gives
+	// it up only to a fresh session when it is LLGR_STALE.
+	var holder bpf.OwnerTag
+	blocked := false
 	r := &st.route
-	endpoint, _ := netip.ParseAddr(r.Endpoint)
-	slot := mupT2STSlot{instance: st.instance, fteid: newMUPFTEID(endpoint, r.TEID, r.TEIDLen)}
-	holder, blocked := a.mupSlots.t2stBlocked(slot, a.mupSessionOwner(st), mupT2STKeyOf(r))
+	if st.installedSID == "" {
+		endpoint := st.endpoint
+		slot := mupT2STSlot{instance: st.instance, fteid: newMUPFTEID(endpoint, r.TEID, r.TEIDLen)}
+		holder, blocked = a.mupSlots.t2stBlocked(slot, a.mupSessionOwner(st), key)
+	}
+	if !blocked && st.llgrStale {
+		holder, blocked = fresh[st.instance]
+	}
 	if !blocked {
 		st.heldBy = ""
 		return false, true
@@ -1630,7 +1672,7 @@ func (a *Applier) syncMUPT2STVRF(st *mupSessionState, dp mupT2STDataPlane, gateO
 
 func (a *Applier) programMUPT2STUplink(st *mupSessionState, dp mupT2STDataPlane, gateOwner bpf.OwnerTag, entry *bpf.HeadendEntry) bool {
 	r := &st.route
-	endpoint, _ := netip.ParseAddr(r.Endpoint)
+	endpoint := st.endpoint
 	owner := bpf.OwnerBGPMUP(a.localASN, r.RD)
 	if st.installedSID != "" {
 		// SID changed (a different DSD now resolves) or the source did (the
@@ -1675,7 +1717,7 @@ func (a *Applier) programMUPT2STUplink(st *mupSessionState, dp mupT2STDataPlane,
 // retry; an entry another owner holds counts as removed.
 func (a *Applier) uninstallMUPT2ST(st *mupSessionState) bool {
 	r := &st.route
-	endpoint, _ := netip.ParseAddr(r.Endpoint)
+	endpoint := st.endpoint
 	dp := a.mupT2STDataPlane(endpoint, r.Endpoint)
 	if st.installedSID != "" {
 		// An entry another owner holds now is not this session's to remove

@@ -159,10 +159,13 @@ type Applier struct {
 	// entries whose removal failed; the tracked pass retries both.
 	// mupSlots records which session holds each data-plane entry that
 	// sessions of several RDs share.
+	// mupByRD indexes the sessions of each RD by what the GTP4 source
+	// anchor of a downlink is chosen with (mupRDIndex).
 	mupMu        sync.Mutex
 	mupT1ST      map[mupT1STKey]*mupSessionState
 	mupT2ST      map[mupT2STKey]*mupSessionState
 	mupSlots     mupSlotTable
+	mupByRD      map[string]*mupRDIndex
 	mupISD       map[mupISDKey]*mupISDEntry
 	mupDSD       map[mupDSDKey]*mupDSDEntry
 	mupGateRefs  map[mupGateKey]int
