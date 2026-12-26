@@ -48,3 +48,31 @@ func TestAPublicationDoesNotAdvertiseFromADeclarationAStagedCompositionReplaces(
 		}
 	}
 }
+
+// Two VRFs share an RD and declare one prefix; vpn-a's route (on s1) holds
+// the key. While a newer ADVERTISE is held for retry, a local SID set
+// without s1 withdraws vpn-a's route, and the kept declaration does not
+// advertise vpn-b's in its place: it only loses routes until the held one
+// applies.
+func TestALeavingSIDDoesNotAdvertiseFromADeclarationANewerHeldOneReplaces(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.setRD(mVRFB, mRDA)
+	_ = w.commit(declA2)
+	w.p.beginInputReplay()
+	_ = w.commit(declAOut) // refused at the publication (vpn-z is out of scope) and held
+	w.m.publish(w.pl, nil)
+	w.p.mu.Lock()
+	held := w.p.pending[declAOut.kind] != nil
+	w.p.mu.Unlock()
+	if !held {
+		t.Fatal("the refused ADVERTISE is not held for retry")
+	}
+	w.log.take()
+	_ = w.commit(localSIDDecl([]LocalSID{{Name: "s2", Locator: "main", Slot: 34}}))
+	calls := w.log.take()
+	for _, c := range calls {
+		if c.op == "advertise" {
+			t.Fatalf("%s %s went out from the kept declaration while a newer ADVERTISE is held: %+v", c.key, c.sid, calls)
+		}
+	}
+}

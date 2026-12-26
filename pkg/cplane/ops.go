@@ -2414,7 +2414,11 @@ func (p *PluginOps) withdrawSIDRoutesLocked(ctx context.Context, addresses map[n
 	if p.advertise == nil {
 		return 0, nil
 	}
-	if p.index != nil && !p.liveSIDLeavesLocked(addresses) {
+	// The index refreshes the keys of the routes that leave, which can
+	// advertise another candidate. A declaration a newer route statement
+	// replaces only loses routes (newerAdvertiseCommittedLocked).
+	indexed := p.index != nil && !p.newerAdvertiseCommittedLocked()
+	if indexed && !p.liveSIDLeavesLocked(addresses) {
 		// Nothing to withdraw. The scan is over the live routes' distinct
 		// SIDs, and the index and the retry delays stay.
 		p.dropLeavingSIDsLocked(ctx, nil, addresses)
@@ -2458,7 +2462,7 @@ func (p *PluginOps) withdrawSIDRoutesLocked(ctx context.Context, addresses map[n
 	if err == nil {
 		// The declaration loses the routes only once they are off the
 		// wire: a failure leaves the SID, and the plugin may keep it.
-		if p.index != nil {
+		if indexed && p.index != nil {
 			p.dropLeavingSIDsLocked(ctx, routes, addresses)
 			return n, nil
 		}
