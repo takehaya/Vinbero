@@ -540,6 +540,12 @@ replay の削除の失敗とは数えません。
 まだ適用していない宣言の合計は、GROUPS の transaction 1 つと同じ entry 数と byte 数まで
 です。key は 512 byte まで、source は group あたり 1,024 個までです。
 
+分けて適用する group は、plugin が今持つ entry に足す数の少ない組から順に適用します
+(復元した group から引き継ぐ entry は数に入れません)。削除する group と entry の減る
+group が先に entry を空け、その後で増える group を quota と照らします。quota いっぱいの
+plugin の group を replay ですべて入れ替えるときも、入る分の新しい group は適用されます。
+古い entry が残るうちにすべての追加を拒否し、再試行まで何も残らない、ということはありません。
+
 host が受け取った宣言の commit は、適用できずに残した group があっても成功を
 返し、残した group は plugin の出力の状態 (output failure) に名前が出ます。
 plugin は同じ宣言を送り直しません。commit が失敗するのは host が何も受け取ら
@@ -744,6 +750,17 @@ cleanup を保留にして公開を止めます。例外は 1 つです。daemon
 ([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。`KEEP` と
 `REMOVE` では、この削除は source を挙げる group の headend を残します。削除が
 失敗しても、消すはずだった group は記録から外し、後の全量 apply で書き戻しません。
+MUP の uplink を消せなくても EVPN の FDB entry と BD peer は消します。FDB entry を
+消せないときに残すのは、その entry が指す BD peer だけです。service entry を消せなくても
+headend は消します。ほかのものは消したうえで、失敗を返します。ほかの flush (登録の解除、
+scope の縮小) も同じです。composition は、挙げなくなった uplink と EVPN の entry を別々に
+消し、uplink を書けないときも EVPN の entry は書きます。ただし EVPN の entry を挙げる
+composition は、prune が成功した後にしかそれを書きません。また、古い BD peer を消すと、
+それを指す MAC も消えます。composition が別の peer へ移す MAC も含みます。そのため、
+挙げなくなった uplink か FDB entry を消せないときは、挙げなくなった FDB entry だけを消し、
+古い BD peer は再試行まで残します。古い BD peer を消せないときはそこで止まります。それより
+前に消した古い peer と、それらか消せなかった peer を指していた MAC は消えたままで、新しい
+peer と移す MAC は prune が成功するまで書きません。
 この削除は、worker の timer に加えて sweeper も 1 秒から 15 秒まで間隔を倍に
 しながら再試行します。
 
@@ -909,7 +926,8 @@ plugin の EVPN の entry を毎回すべて述べるので、印は要りませ
   composition が宣言したのにまだ書き込めていない残した FDB entry も、このとき消し、
   composition の再試行で書きます。残した peer は、それをまだ指している owner の
   FDB entry とともに消します。replay がどうなっても、決まってから同じ期限がたてば消します。
-  消せなかった分は 1 秒ごとに消し直します。
+  消せなかった分は 1 秒ごとに消し直します。消せない残した FDB entry が残すのは、その entry が
+  指す peer だけです。
 - 残した entry は、消えるまで、宣言した entry に加えて owner が持ちます。その間は、
   owner が持つ転送の entry の数が `quotas.max_headend_entries` を超える場合があります。
 - owner の flush (登録解除、動いている間の再登録) は、残した entry もほかの状態と

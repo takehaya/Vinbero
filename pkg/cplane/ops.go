@@ -1989,10 +1989,13 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 
-	if err := p.flushServicesLocked(); err != nil {
-		return 0, err
-	}
+	// Service entries that cannot be removed do not keep the headends
+	// forwarding: both are removed, and the first failure is returned.
+	servicesErr := p.flushServicesLocked()
 	removed, firstErr := p.pruneOutOfScopeHeadendsLocked()
+	if servicesErr != nil {
+		firstErr = servicesErr
+	}
 
 	sidRemoved, abort, err := p.pruneOutOfScopeLocalSIDsLocked(ctx)
 	removed += sidRemoved
@@ -2043,12 +2046,9 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 			return 0, err
 		}
 	}
-	if err := p.flushServicesLocked(); err != nil {
-		return 0, err
-	}
 	var (
 		removed  int
-		firstErr error
+		firstErr = p.flushServicesLocked() // the headends go even so
 	)
 	p.headend.ForgetApplied(p.owner)
 	for _, af := range []AddressFamily{AFv4, AFv6} {
@@ -2593,9 +2593,9 @@ func (p *PluginOps) Flush() error {
 			return err
 		}
 	}
-	if err := p.flushServicesLocked(); err != nil {
-		return err
-	}
+	// Service entries that cannot be removed do not keep the headends
+	// forwarding: the headends are removed even so.
+	firstErr = p.flushServicesLocked()
 
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		if _, err := p.headend.PruneOwner(p.owner, af); err != nil && firstErr == nil {

@@ -129,19 +129,19 @@ func (s *compositionMaps) holdRestoredEVPN(owner bpf.OwnerTag, inScope func(bd u
 	delete(s.restored, owner)
 	delete(s.flushOwesReplay, owner)
 	delete(s.peers, owner)
-	if err := s.applyUplinks(owner, nil, true); err != nil {
-		return err
-	}
+	// An uplink that cannot be removed does not hold back the EVPN entries,
+	// as in flush.
+	uplinkErr := s.applyUplinks(owner, nil, false)
 	if s.maps == nil {
-		return nil
+		return uplinkErr
 	}
 	fdbs, err := s.maps.ListFdbOwners()
 	if err != nil {
-		return err
+		return errors.Join(uplinkErr, err)
 	}
 	peers, err := s.maps.ListBdPeerOwners()
 	if err != nil {
-		return err
+		return errors.Join(uplinkErr, err)
 	}
 	rs := &restoredEVPN{fdb: map[bpf.FdbKey]struct{}{}, peers: map[bpf.BdPeerKey]struct{}{}}
 	for k, o := range fdbs {
@@ -160,12 +160,12 @@ func (s *compositionMaps) holdRestoredEVPN(owner bpf.OwnerTag, inScope func(bd u
 	}
 	// What is left outside the restored entries is out of scope.
 	if err := s.applyEVPN(owner, nil, true); err != nil {
-		return err
+		return errors.Join(uplinkErr, err)
 	}
 	if countOwner(fdbs, owner) > len(rs.fdb) && s.fdbRemoved != nil {
 		s.fdbRemoved()
 	}
-	return nil
+	return uplinkErr
 }
 
 // giveBackLeft makes the entries an earlier run left under owner restored
@@ -311,7 +311,9 @@ func (s *compositionMaps) sweepRestoredEVPN(owner bpf.OwnerTag) (bool, error) {
 		}
 		rs.removedFdb(k)
 	}
-	if len(errs) == 0 && len(rs.peers) > 0 {
+	// A restored FDB entry that cannot be removed keeps only the peer it
+	// points at (sweepRestoredPeers), not every restored peer.
+	if len(rs.peers) > 0 {
 		n, peerErrs := s.sweepRestoredPeers(owner, rs)
 		removed += n
 		errs = append(errs, peerErrs...)
