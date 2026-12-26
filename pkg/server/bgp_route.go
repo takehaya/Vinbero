@@ -146,14 +146,9 @@ func (s *BgpRouteServer) BgpWithdraw(
 	return connect.NewResponse(resp), nil
 }
 
-// withdrawnRecord is the outcome of an operator's withdraw after the RPC
-// removed its own record of the route, if it had one (removed). The session
-// refuses to withdraw a route another producer (the exporter, a plugin)
-// holds, and that route stays advertised. With a record, the operator's
-// route is what the withdraw asked to remove and it is gone, so that is a
-// success, as before. Without one, the operator never advertised the route
-// and the withdraw removed nothing: the error says who holds it, instead of
-// reporting a withdraw that left the route advertised.
+// An operator's withdraw succeeds if it removed the operator's record,
+// even if another producer now holds the key. Otherwise the operator
+// needs to know who holds it.
 func withdrawnRecord(err error, removed bool) error {
 	if removed && errors.Is(err, bgp.ErrAdvertisedByAnotherProducer) {
 		return nil

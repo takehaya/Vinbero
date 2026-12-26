@@ -48,12 +48,11 @@ message MupUpdateResponse {
 
 // Delete reuses BgpMupRoute (like BgpWithdrawMup): only the route type and its
 // key fields are read; the rest are ignored, a T1ST's TEID too. A key that
-// matches no route is no error, except a T2ST whose RD, endpoint and TEID
-// (exactly as given) match a route of another teid_len: that is an error
-// naming the route's teid_len, since the delete would remove nothing. So a
-// delete repeated after it removed its route is refused too while another
-// T2ST with the same RD, endpoint and TEID (as given) but another teid_len
-// remains.
+// matches no route succeeds with one exception. For a T2ST with the same
+// RD and endpoint, the service compares each item's TEID before masking
+// with the stored TEID. A match at another teid_len is an error naming
+// that length. This also applies to a repeated delete after the first
+// one removed its route.
 message MupDeleteRequest {
   repeated BgpMupRoute routes = 1;
 }
