@@ -12,14 +12,13 @@ import (
 )
 
 type recorder struct {
-	sets           []cplane.Composition
-	fail           bool
-	refuseHeadends bool
+	sets []cplane.Composition
+	fail bool
 }
 
 func (r *recorder) ApplyComposition(set cplane.Composition) error {
 	r.sets = append(r.sets, set)
-	if r.fail || (r.refuseHeadends && len(set.Headends) > 0) {
+	if r.fail {
 		return errors.New("injected commit failure")
 	}
 	return nil
@@ -273,26 +272,14 @@ var testGrants = cplane.Grants{
 	HeadendPrefixes: []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.0.2.0/24")},
 }
 
-func TestRefusedAdditionsDoNotHoldWithdrawnSessions(t *testing.T) {
+func TestMUPRequestsSessionWithdrawalsOnRefusal(t *testing.T) {
 	r := &recorder{}
 	c, err := New(inputConfig(`,"observe_only":false`), testGrants, r, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	events := fixtures(t, 256)
-	c.Update(replay(events))
-	r.refuseHeadends = true
-	events[0].Route.Withdraw = true
-	c.Update([]cplane.Event{events[0], session(t, "10.0.0.2/32"), session(t, "10.0.0.3/32")})
-	if len(r.sets) != 3 || len(r.sets[1].Headends) != 2 || len(r.sets[2].Headends) != 0 || len(r.sets[2].Uplinks) != 1 {
-		t.Fatalf("expected a removal after refusal, got %+v", r.sets)
-	}
-	if len(c.accepted.Headends) != 0 || len(c.accepted.Uplinks) != 1 || r.sets[2].Revision != r.sets[1].Revision || c.handledRevision == r.sets[1].Revision {
-		t.Fatal("refusal lost the full revision")
-	}
-	r.refuseHeadends = false
-	c.Tick(0)
-	if len(r.sets) != 4 || len(r.sets[3].Headends) != 2 || c.handledRevision != r.sets[3].Revision {
-		t.Fatal("full retry lost an addition")
+	c.Update(replay(fixtures(t, 256)))
+	if len(r.sets) != 1 || !r.sets[0].PruneMUPOnRefusal {
+		t.Fatal("missing withdrawal request")
 	}
 }

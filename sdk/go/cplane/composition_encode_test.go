@@ -179,3 +179,15 @@ func TestRawAttributesWithoutCustomMetadataPassTheGate(t *testing.T) {
 		})
 	}
 }
+
+func TestCompositionRequestsMUPWithdrawals(t *testing.T) {
+	rec := &recordingHost{}
+	c := &cplane.Client{Host: rec}
+	if err := c.ApplyComposition(cplane.Composition{Revision: 1, PruneMUPOnRefusal: true}); err != nil {
+		t.Fatal(err)
+	}
+	m := &v1.PluginApplyChunk{}
+	if err := proto.Unmarshal(rec.chunks[0], m); err != nil || !m.PruneMupOnRefusal {
+		t.Fatalf("missing MUP withdrawal request: %v", err)
+	}
+}

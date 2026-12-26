@@ -1506,9 +1506,11 @@ grants には含まれない値です。host は grants かこの scope の外�
 log に出して (1 つの revision で 8 個を超える分は数だけ)、残りを適用します。envelope がこの field を入れると `max_buffer_bytes` を超えるときは、
 host は call timeout より先にこの field を外し、guest は ST2 の委譲、endpoint、TEID の検査を host に任せます。
 
-host が差し替えを拒否した場合、MUP の controller は、取り下げられた session を撤去するために
-別の composition を宣言します。経路の一覧に残る key には前の値を使い、次の event か tick で
-revision 全体の適用を再試行します。
+MUP の controller は `prune_mup_on_refusal` を指定して、差し替えとは別に撤去を求めます。
+受け入れ済みの composition と新しい composition がともにこの指定を持ち、headend と MUP uplink
+だけを含む場合、host は quota や所有権の検査で差し替えを拒否しても、宣言から消えた session を
+撤去します。残す session には前の値を使い、revision 全体の適用を再試行します。古い host は
+この指定を無視します。経路の広告や EVPN には適用しません。
 
 context の grant の `route_targets` は、binding の RT と[同じ形](srv6_bgp.md#rd-と-rt-の書き方)で
 書きます。host は、経路の extended communities 属性にある 8 byte の値と比べます。IPv6 address を

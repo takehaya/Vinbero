@@ -1573,9 +1573,11 @@ scope, so the MUP composition controller leaves such entries out, logs each the 
 left out (beyond eight in one revision, only their number), and applies the rest. The host leaves the field out before the call timeout when the envelope would pass
 `max_buffer_bytes` with it; the guest then leaves the ST2 delegation, endpoint and TEID checks to the host.
 
-If the host refuses a replacement, the MUP controller submits a separate composition to
-remove withdrawn sessions. It keeps the previous values for keys still present in the
-route view and retries the complete revision on the next event or tick.
+The MUP controller sets `prune_mup_on_refusal` to request withdrawals separately from
+the replacement. If both the accepted and new compositions set this flag and contain only
+headends and MUP uplinks, a quota or ownership refusal still removes omitted sessions.
+The host keeps the previous values for retained sessions and retries the full revision.
+An older host ignores the flag. This option does not apply to advertisements or EVPN.
 
 A context grant's `route_targets` are written in the
 [same form](srv6_bgp.md#writing-rd-and-rt) as a binding's RTs. The host compares them with the

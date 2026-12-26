@@ -454,6 +454,9 @@ message PluginApplyChunk {
   // since that replay began. Without it nothing is removed for not having
   // been declared.
   bool groups_complete = 10;
+  // For a forwarding-only MUP replacement, also request removal of omitted
+  // sessions if the host refuses the additions for quota or ownership.
+  bool prune_mup_on_refusal = 11;
 }
 
 // PluginConfig is the operator's configuration for a plugin instance,

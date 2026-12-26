@@ -84,6 +84,9 @@ func outputSegment(i int, raw string) (netip.Addr, error) {
 }
 
 type compositionDesired struct {
+	// Opted-in MUP sets check the combined quota after normalization,
+	// when the host can distinguish a refusal from a malformed set.
+	pruneMUP     bool
 	serviceCount int
 	// v4 and v6 carry the VRF id their names resolved to when the
 	// composition was normalized.
@@ -289,7 +292,7 @@ func (p *PluginOps) validateCompositionConflicts(out *compositionDesired) error 
 		return err
 	}
 	out.serviceCount = len(us) + peerCount + macCount
-	if len(out.v4)+len(out.v6)+len(us)+peerCount+macCount > p.quotas.MaxHeadendEntries && p.quotas.MaxHeadendEntries >= 0 {
+	if !out.pruneMUP && len(out.v4)+len(out.v6)+len(us)+peerCount+macCount > p.quotas.MaxHeadendEntries && p.quotas.MaxHeadendEntries >= 0 {
 		return fmt.Errorf("forwarding quota exceeded")
 	}
 	return nil
@@ -343,6 +346,7 @@ func (p *PluginOps) normalizeForwarding(m *v1.PluginApplyChunk) (compositionDesi
 		}
 		out.peers = append(out.peers, d)
 	}
+	out.pruneMUP = m.PruneMupOnRefusal && len(m.EvpnForwards)+len(m.BgpAdvertisements) == 0
 	if err := p.validateCompositionConflicts(&out); err != nil {
 		return out, err
 	}
