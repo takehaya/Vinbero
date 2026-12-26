@@ -1340,7 +1340,7 @@ func (w *FDBWatcher) replayFdbMap(sinks []MACSink, tc, xdp map[uint16]struct{}, 
 	for bdID, macs := range byBD {
 		if _, ok := xdp[bdID]; ok {
 			for _, mac := range macs {
-				w.notifyMAC(sinks, bdID, mac, true)
+				w.announceIfLocal(sinks, bdID, mac)
 			}
 			continue
 		}

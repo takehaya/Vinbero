@@ -133,3 +133,20 @@ func TestDumpBridgeHoldsNotificationsOnlyForTheBridgeListing(t *testing.T) {
 		t.Errorf("%d of %d fdb_map listings held the notifications back, want none", held, ops.localLists)
 	}
 }
+
+// A circuit flush can withdraw a MAC after the replay listed it. Sinks
+// must not see a new add for that stale snapshot.
+func TestDumpBridgeSkipsWithdrawnXDPMAC(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink)
+	w.SetXDPLearnedBDs(func(bd uint16) bool { return bd == 100 })
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	ops.local = map[uint16][]net.HardwareAddr{100: {mac}}
+	ops.listHook = func() { ops.gone = map[string]bool{mac.String(): true} }
+	if err := w.DumpBridge(10); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.events) != 0 {
+		t.Fatalf("replayed a withdrawn MAC: %+v", sink.events)
+	}
+}
