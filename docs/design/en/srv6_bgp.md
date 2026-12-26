@@ -477,15 +477,15 @@ Advertising a subnet prefix in **RT5** gives the other PE a route to the subnet 
 
 #### One subnet on each of two PEs
 
-Follow the [EVPN setup example](getting_started.md#example-bgp-l3vpn-and-evpn-setup) to prepare the underlay, EVPN session, bridge and L2 headend circuit on each PE.
-Use `evi-100` (BD 100) on PE 1 and `evi-200` (BD 200) on PE 2.
-On each PE, register its own classic locator as `LOC1` and set `bgp.global.source_locator` to that name.
-Set `next_hop` to a reachable IPv6 address of that PE and enable both `auto_advertise` and `evpn_auto_advertise`.
+Follow the [EVPN example](getting_started.md#example-bgp-l3vpn-and-evpn-setup) for the underlay, EVPN session, bridge and L2 headend circuit.
+On PE 1, keep `evi-100` and replace its binding with the `bind` below.
+On PE 2, create `evi-200` (bridge `br200`) instead of `evi-100`.
+Use `--bd-id 200` for both `bridge-attach` and `hl2 create`, set `--src-addr` to PE 2's IPv6 address and use the `bind` below.
 
-Use the same EVPN route target (RT) `65000:500` for the tenant L3 VRF `blue` on both PEs.
-Give each BD its own RT and configure only the local BD on each PE.
-Use a distinct RD for each binding on each PE.
-Use new VRFs and BDs for this example because `bind` replaces an existing binding.
+In `bgp.global` on each PE, set `source_locator` to its classic locator `LOC1` and `next_hop` to its reachable IPv6 address.
+Enable `auto_advertise` and `evpn_auto_advertise`.
+Share EVPN route target (RT) `65000:500` for L3 VRF `blue` across both PEs.
+Use a separate RT per BD and a distinct RD per binding.
 
 On PE 1, give host `10.1.0.10/24` the gateway `10.1.0.1`.
 
@@ -519,29 +519,29 @@ vinbero sid list
 vinbero headend-v4 list --vrf blue
 ```
 
-- In `irb-list`, check that the BD has `blue` under `L3_VRF` and the default `symmetric` under `MODE`.
-- In `sid list`, find the local End.DT4 SID for `blue`.
-- In `headend-v4 list`, look for `10.2.0.0/24` on PE 1 and `10.1.0.0/24` on PE 2. Check that `SEGMENTS` contains the other PE's End.DT4 SID. Once the other PE learns its host's IP and MAC, look for a `/32` with the same SID.
+- Check `irb-list` for `L3_VRF` `blue` and the default `MODE` `symmetric`.
+- Find the local End.DT4 SID for `blue` in `sid list`.
+- In `headend-v4 list`, look for the other PE's End.DT4 SID in `SEGMENTS`. PE 1 gets `10.2.0.0/24` and the gateway `10.2.0.1/32` via RT5. Once PE 2 learns the host, PE 1 also gets `10.2.0.20/32` via RT2. On PE 2, check for `10.1.0.0/24`, `10.1.0.1/32` and `10.1.0.10/32`.
 
 Finally, ping `10.2.0.20` from `10.1.0.10` to check both the forward and return paths.
 
 #### Prefix and host advertisements
 
-`--evpn-rt5` sets [`evpn_rt5.enabled` on the binding](configuration.md#bgpvrf_bindings).
-With this option, `auto_advertise` advertises the routes selected by `redistribute` as RT5.
-Here, assigning the gateway address to the bridge adds a connected route to the table of `blue`.
+With `--evpn-rt5` ([`evpn_rt5.enabled`](configuration.md#bgpvrf_bindings)), the PE advertises the routes selected by `redistribute` as RT5.
+On PE 2, `connected` includes the gateway's own `10.2.0.1/32`.
 The [rules for advertisement and withdrawal](#advertisement-and-withdrawal) apply to RT5 too.
 A VRF can advertise RT5 without IRB.
 
 The bridge serves as the switched virtual interface (SVI) in the L3 VRF.
 When the SVI learns a host MAC and IP address, `evpn_auto_advertise` advertises the pair in an RT2.
 With symmetric IRB, the RT2 carries the BD's End.DT2U SID and RT plus the L3 VRF's service SID and RT.
-It uses End.DT46 if available, otherwise End.DT4 for IPv4 and End.DT6 for IPv6.
+Adding `--evpn-rt5-dt46` to `--evpn-rt5` on the L3 VRF selects End.DT46.
+The defaults are End.DT4 for IPv4 and End.DT6 for IPv6.
 The Router's MAC comes from the BD's `anycast_mac`.
 RT5 has a separate `router_mac` setting, so the RT5 in this example carries no router MAC.
 
-Symmetric IRB also needs `auto_advertise` to supply the L3 SID for MAC+IP advertisements.
-With a binding and an export RT for the L3 VRF, it can advertise hosts even when `redistribute` is empty.
+To advertise hosts with symmetric IRB, also enable `bgp.global.auto_advertise`.
+With a binding and an export RT for the L3 VRF, the PE can advertise hosts even when `redistribute` is empty.
 In that case it originates no RT5.
 The receiving PE imports the RT2 IP as a `/32` for IPv4 or a `/128` for IPv6.
 See [Installing received L3 routes](#installing-received-l3-routes-rt5--rt2-host-routes) for when VPN RTs can be used.

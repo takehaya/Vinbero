@@ -113,36 +113,36 @@ XDP のローカル学習はリモートエントリを上書きしません。E
 
 ## IRB の転送
 
-[RT5 と IRB の設定例](srv6_bgp.md#rt5-と-irb-で-subnet-間をルーティングする) で、`10.1.0.10` が `10.2.0.20` に送る frame の宛先 MAC は、BD 100 の gateway の MAC です。
-XDP は L2 headend 回線で BD を特定し、BD と宛先 MAC の組が gateway に一致すると、宛先 MAC を FDB で引く前に IP packet を `blue` でルーティングします。
+[RT5 と IRB の例](srv6_bgp.md#rt5-と-irb-で-subnet-間をルーティングする) で、`10.1.0.10` は `10.2.0.20` 宛の packet を BD 100 の gateway MAC に送ります。
+XDP は L2 headend 回線から BD を特定し、宛先 MAC がその BD の gateway に一致すると、FDB を引く前に `blue` でルーティングします。
+
+両方式とも、XDP は headend 経路かリモートの BD peer を選んでから TTL または Hop Limit を確認します。
+値が 1 以下なら `HOP_LIMIT_DROP` で破棄し、それ以外は 1 減らします。
 
 ### 対称 IRB
 
-PE 1 は local SID の検索を飛ばし、`blue` の L3 headend table で宛先 IP を引きます。
-`10.2.0.20/32` (RT2) があればその経路を、なければ `10.2.0.0/24` (RT5) を使い、PE 2 の End.DT4 に向けて IP packet を encap します。
-PE 2 は decap して自分の `blue` の FIB で宛先を引きます。
-両 PE がそれぞれ IP を引くので、PE 1 は BD 200 の FDB を必要としません。
+PE 1 は宛先が自分の SID でも SID として処理せず、`blue` の headend 経路を引きます。
+`10.2.0.20/32` (RT2) があればその経路を、なければ `10.2.0.0/24` (RT5) を使い、PE 2 の End.DT4 に向けて encap します。
+PE 2 が decap して自分の `blue` の FIB を引くので、PE 1 に BD 200 の FDB は不要です。
 
-PE 1 で headend 経路が見つからないときや、[ローカルの経路が優先されるとき](vrf.md#connected-prefix-と自分のアドレス) は、XDP は packet を kernel に渡します。
-一方、encap のために TTL または Hop Limit を 1 減らした後に headend への tail call が失敗すると、packet を破棄します (`PKT_PARSE_DROP`)。
-減らす前の値が 1 以下なら `HOP_LIMIT_DROP` です。
+headend 経路がないときや[ローカル経路が優先されるとき](vrf.md#connected-prefix-と自分のアドレス)は、XDP は packet をそのまま kernel に渡します。
+選んだ経路の slot に program がなければ `PKT_PARSE_DROP` で破棄します。
 
 ### 非対称 IRB
 
-PE 1 でルーティングし、PE 2 で bridge する場合、PE 1 の入口の BD 100 に `irb-attach` で `--mode asymmetric` を指定します。
-PE 1 にも出口の BD 200 とその SVI を用意し、RT `65000:200` で BD 200 の RT2 を取り込みます。
+PE 1 でルーティングし、PE 2 で bridge するには、PE 1 の入口の BD 100 に `irb-attach` で `--mode asymmetric` を指定します。
+PE 1 にも出口の BD 200 を作り、`irb-attach` で `blue` に接続して `10.2.0.0/24` 内の gateway を設定します。
+RT `65000:200` で BD 200 の RT2 を取り込みます。
 
-PE 1 は `blue` の kernel FIB を引いて出口の SVI と宛先 MAC を求めます。
-取り込んだ MAC+IP を SVI の neighbour table に登録するかどうかは、出口の BD 200 の設定で決まります。
-BD 200 にも `--mode asymmetric` を指定すると、`arp_nd_suppression` の値にかかわらず登録します。
-BD 200 を対称 IRB のまま使う場合は `--arp-nd-suppression` を指定します。
+PE 1 は `blue` の kernel FIB から出口の SVI と宛先 MAC を求めます。
+取り込んだ MAC+IP を SVI の neighbour table に登録するには、BD 200 にも `--mode asymmetric` を指定するか、対称 IRB のまま `--arp-nd-suppression` を指定します。
 
-出口の BD の FDB がリモートの PE を指し、その BD peer があれば、XDP は TTL または Hop Limit を 1 減らして送信元と宛先の MAC を書き換え、frame を L2 で encap します。
-neighbour が未解決のときや、FDB に宛先がない、宛先がローカル、BD peer がないときは、frame を変更せず kernel に渡します。
-FIB が unreachable を返すと、L3 headend の検索に進むため、直接接続していない subnet へは RT5 を使えます。
+BD 200 の FDB がリモートの PE を指し、BD peer があれば、XDP は送信元と宛先の MAC を書き換えて L2 で encap します。
+neighbour が未解決のときや、FDB に宛先がない、宛先がローカル、BD peer がないときは frame をそのまま kernel に渡します。
+[`blue` の table を閉じる unreachable default](vrf.md#kernel-device-facet) に一致すると、XDP は L3 headend 経路を引き、RT5 を使えます。
+開いた table で経路がなければ kernel に渡します。
 
-どちらの方式でも、IRB gateway を持つ BD の [BUM 転送](bum_mode.md) には tc を使います。
-gateway の ARP と ND を kernel bridge に届けるためです。
+IRB gateway を持つ BD の [BUM 転送](bum_mode.md) には tc を使います。
 
 ## リソース管理
 

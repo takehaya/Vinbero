@@ -113,36 +113,36 @@ For the index ranges of `bd_peer_map` and the number of nodes that fit in one BD
 
 ## IRB forwarding
 
-In the [RT5 and IRB example](srv6_bgp.md#routing-between-subnets-with-rt5-and-irb), `10.1.0.10` sends a frame for `10.2.0.20` to the gateway MAC of BD 100.
-XDP identifies the BD from the L2 headend circuit and checks the BD and destination MAC against the gateways before looking up the MAC in the FDB.
-A match sends the IP packet to `blue` for routing.
+In the [RT5 and IRB example](srv6_bgp.md#routing-between-subnets-with-rt5-and-irb), `10.1.0.10` sends packets for `10.2.0.20` to the gateway MAC of BD 100.
+XDP identifies the BD from the L2 headend circuit and routes in `blue` before consulting the FDB if the destination MAC matches the BD's gateway.
+
+In both modes, XDP checks the TTL or Hop Limit after selecting the headend route or remote BD peer.
+It drops the packet with `HOP_LIMIT_DROP` if the value is 1 or less and decrements it by one otherwise.
 
 ### Symmetric IRB
 
-PE 1 skips the local SID lookup and looks up the destination IP in the L3 headend table of `blue`.
-It uses `10.2.0.20/32` (RT2) if present, otherwise `10.2.0.0/24` (RT5), and encapsulates the IP packet to the End.DT4 SID on PE 2.
-PE 2 decapsulates and looks up the destination in its own FIB for `blue`.
-Since both PEs route the packet, PE 1 needs no FDB for BD 200.
+PE 1 looks up the headend route in `blue` even if the destination matches a local SID, bypassing SID processing.
+It uses `10.2.0.20/32` (RT2) if present, otherwise `10.2.0.0/24` (RT5), and encapsulates to PE 2's End.DT4 SID.
+PE 2 decapsulates and consults its own FIB for `blue`, so PE 1 needs no FDB for BD 200.
 
-If PE 1 finds no headend route or [a local route takes precedence](vrf.md#connected-prefixes-and-own-addresses), XDP passes the packet to the kernel.
-Once it has decremented the TTL or Hop Limit for encapsulation, a failed tail call to the headend program drops the packet (`PKT_PARSE_DROP`).
-A TTL or Hop Limit of 1 or less before the decrement causes `HOP_LIMIT_DROP`.
+If no headend route matches or [a local route takes precedence](vrf.md#connected-prefixes-and-own-addresses), XDP passes the packet unchanged to the kernel.
+If the selected route's program slot is empty, XDP drops the packet with `PKT_PARSE_DROP`.
 
 ### Asymmetric IRB
 
-To route on PE 1 and bridge on PE 2, set `--mode asymmetric` on ingress BD 100 with `irb-attach` on PE 1.
-Also configure egress BD 200 and its SVI on PE 1 and import the RT2s for BD 200 with RT `65000:200`.
+To route on PE 1 and bridge on PE 2, use `irb-attach` with `--mode asymmetric` on ingress BD 100 on PE 1.
+On PE 1, also create egress BD 200 and use `irb-attach` to connect it to `blue` with a gateway in `10.2.0.0/24`.
+Import its RT2s with RT `65000:200`.
 
 PE 1 looks up the egress SVI and destination MAC in the kernel FIB for `blue`.
-The setting on egress BD 200 determines whether imported MAC+IP routes populate the SVI neighbour table.
-Setting `--mode asymmetric` on BD 200 as well populates it regardless of `arp_nd_suppression`.
-If BD 200 stays in symmetric mode, set `--arp-nd-suppression` on that BD.
+To install imported MAC+IP pairs in the SVI neighbour table, set `--mode asymmetric` on BD 200 too, or keep it symmetric and set `--arp-nd-suppression`.
 
-If the egress BD's FDB points to a remote PE and the BD peer exists, XDP decrements the TTL or Hop Limit, rewrites both MAC addresses and encapsulates the frame at L2.
-It passes the frame unchanged to the kernel if the neighbour is unresolved, the FDB entry is missing or local, or the BD peer is missing.
-If the FIB returns unreachable, XDP tries the L3 headend lookup, so it can still use RT5 for an off-link subnet.
+If the FDB in BD 200 points to a remote PE and the BD peer exists, XDP rewrites both MACs and encapsulates at L2.
+It passes the frame unchanged to the kernel for an unresolved neighbour, a missing or local FDB entry or a missing BD peer.
+If the lookup hits the [unreachable default that closes the table](vrf.md#kernel-device-facet) for `blue`, XDP tries the L3 headend lookup and can use RT5.
+A miss in an open table passes the packet to the kernel.
 
-In both modes a BD with an IRB gateway uses tc for [BUM forwarding](bum_mode.md) so that ARP and ND reach the kernel bridge.
+A BD with an IRB gateway uses tc for [BUM forwarding](bum_mode.md).
 
 ## Resource management
 

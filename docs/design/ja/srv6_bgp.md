@@ -473,22 +473,22 @@ flowchart LR
 
 ### RT5 と IRB で subnet 間をルーティングする
 
-**IRB** (Integrated Routing and Bridging) を使うと、bridge domain (BD) の host は、最寄りの PE を default gateway にして別の subnet と通信できます。
-**RT5** で subnet の prefix を広報すれば、相手の PE は個々の host の MAC を覚える前から、その subnet への経路を持てます。
+**IRB** (Integrated Routing and Bridging) では、bridge domain (BD) の host が最寄りの PE を gateway にして別の subnet と通信します。
+**RT5** で subnet を広報すると、相手の PE は host の MAC を学習する前からその subnet への経路を持てます。
 
 #### 2 台の PE で subnet を 1 つずつ収容する
 
-[EVPN の設定例](getting_started.md#bgp-による-l3vpn--evpn-のセットアップ例) に従い、underlay、EVPN session、各 PE の bridge と L2 headend 回線まで用意します。
-この例では PE 1 に `evi-100` (BD 100)、PE 2 に `evi-200` (BD 200) を作ります。
-各 PE で自分の classic locator を `LOC1` として登録し、`bgp.global` の `source_locator` に指定します。
-`next_hop` はその PE の到達可能な IPv6 address にし、`auto_advertise` と `evpn_auto_advertise` を両方とも有効にします。
+[EVPN の設定例](getting_started.md#bgp-による-l3vpn--evpn-のセットアップ例) に従い、underlay、EVPN session、bridge、L2 headend 回線を用意します。
+PE 1 は `evi-100` を使い、下の `bind` で binding を置き換えます。
+PE 2 は `evi-100` の代わりに `evi-200` (bridge `br200`) を作り、`bridge-attach` と `hl2 create` に `--bd-id 200` を指定します。
+`--src-addr` は PE 2 の IPv6 address にし、`bind` は下の例を使います。
 
-両 PE で tenant の L3 VRF を `blue` とし、EVPN の route target (RT) `65000:500` を共用します。
-BD の RT は別々にし、各 PE には自分の BD だけを作ります。
-RD は PE ごと、binding ごとに変えます。
-`bind` は既存の binding を置き換えるので、ここでは新しい VRF と BD を使います。
+各 PE の `bgp.global` で `source_locator` は自 PE の classic locator `LOC1`、`next_hop` は対向から届く自 PE の IPv6 address にします。
+`auto_advertise` と `evpn_auto_advertise` を有効にします。
+両 PE の L3 VRF `blue` で EVPN route target (RT) `65000:500` を共用します。
+RT は BD ごとに、RD は binding ごとに変えます。
 
-PE 1 では `10.1.0.10/24` の host の gateway を `10.1.0.1` にします。
+PE 1 側の host `10.1.0.10/24` の gateway を `10.1.0.1` にします。
 
 ```bash
 vinbero vrf create --name blue --table-id 500 --enable-l3mdev-rule
@@ -500,7 +500,7 @@ vinbero vrf irb-attach --vrf evi-100 --l3-vrf blue \
   --anycast-mac 02:00:00:00:01:01 --anycast-ipv4 10.1.0.1/24
 ```
 
-PE 2 では `10.2.0.20/24` の host の gateway を `10.2.0.1` にします。
+PE 2 側の host `10.2.0.20/24` の gateway を `10.2.0.1` にします。
 
 ```bash
 vinbero vrf create --name blue --table-id 500 --enable-l3mdev-rule
@@ -512,7 +512,7 @@ vinbero vrf irb-attach --vrf evi-200 --l3-vrf blue \
   --anycast-mac 02:00:00:00:02:01 --anycast-ipv4 10.2.0.1/24
 ```
 
-各 host から自分の gateway に ping を送り、両 PE で次の 3 点を確認します。
+各 host から gateway に ping を送り、両 PE で確認します。
 
 ```bash
 vinbero vrf irb-list
@@ -520,44 +520,42 @@ vinbero sid list
 vinbero headend-v4 list --vrf blue
 ```
 
-- `irb-list` で、各 BD の `L3_VRF` が `blue`、`MODE` が既定の `symmetric` になっているか。
-- `sid list` で、自分の `blue` に End.DT4 の SID があるか。
-- `headend-v4 list` で、PE 1 に `10.2.0.0/24`、PE 2 に `10.1.0.0/24` があり、`SEGMENTS` に相手の End.DT4 の SID があるか。相手の PE が host の IP と MAC を学習すると、同じ SID を使う `/32` も入ります。
+- `irb-list` で `L3_VRF` が `blue`、`MODE` が既定の `symmetric` か確認します。
+- `sid list` で自分の `blue` の End.DT4 SID を調べます。
+- `headend-v4 list` で相手の End.DT4 SID が `SEGMENTS` にある経路を見ます。PE 1 には RT5 の `10.2.0.0/24` と gateway の `10.2.0.1/32` が入り、PE 2 が host を学習すると `10.2.0.20/32` (RT2) も入ります。PE 2 では `10.1.0.0/24`、`10.1.0.1/32`、`10.1.0.10/32` を確認します。
 
-最後に `10.1.0.10` から `10.2.0.20` に ping を送り、復路も含めて確認します。
+最後に `10.1.0.10` から `10.2.0.20` への ping で往復を確認します。
 
 #### Prefix と host の広報
 
-`--evpn-rt5` は [binding の `evpn_rt5.enabled`](configuration.md#bgpvrf_bindings) に対応します。
-`auto_advertise` が `redistribute` で選んだ経路を RT5 で広報します。
-この例では bridge に gateway の IP を付けると、`blue` の table にできる connected route が対象になります。
+`--evpn-rt5` ([`evpn_rt5.enabled`](configuration.md#bgpvrf_bindings)) を指定すると、`redistribute` で選んだ経路を RT5 で広報します。
+PE 2 の `connected` には gateway 自身の `10.2.0.1/32` も含まれます。
 [広報と取り消し](#広報と取り消し) の条件は RT5 にも適用します。
 IRB を使わない VRF でも RT5 を広報できます。
 
 L3 VRF に接続した bridge が SVI (Switched Virtual Interface) になります。
 SVI で host の MAC と IP を学習すると、`evpn_auto_advertise` がその組を RT2 で広報します。
 対称 IRB では、BD の End.DT2U と RT に加え、L3 VRF の service SID と RT を載せます。
-L3 SID は End.DT46 があればそれを使い、なければ IPv4 には End.DT4、IPv6 には End.DT6 を使います。
+L3 VRF で `--evpn-rt5` に `--evpn-rt5-dt46` を加えると End.DT46、既定では IPv4 に End.DT4、IPv6 に End.DT6 を使います。
 Router's MAC は BD の `anycast_mac` です。
 RT5 の `router_mac` は別の設定で、この例の RT5 には載りません。
 
-対称 IRB の MAC+IP の広報にも、L3 SID を用意する `auto_advertise` が必要です。
-L3 VRF の binding と export RT があれば、`redistribute` が空でも host を広報できます。
-この場合、RT5 は出ません。
+対称 IRB で host を広報するには `bgp.global.auto_advertise` も有効にします。
+L3 VRF に binding と export RT があれば、`redistribute` が空でも host を広報できます (RT5 は出ません)。
 受信側は RT2 の IP を IPv4 なら `/32`、IPv6 なら `/128` として取り込みます。
-VPN の RT を使える条件は[受信した L3 経路のインストール](#受信した-l3-経路のインストール-rt5--rt2-の-host-route)を参照してください。
+[VPN の RT を使える条件](#受信した-l3-経路のインストール-rt5--rt2-の-host-route)も参照してください。
 
 #### 再起動と制約
 
 `vinberod` は再起動時に [IRB の記録](persistence.md#runtime-の-bgp-peerpolicyirb) を使って gateway を戻します。
-設定ファイルにも同じ VRF の binding があれば、そちらが [CLI で作った binding](persistence.md#vrf-の-bgp-binding) より優先されます。
+同じ VRF では、設定ファイルの binding が [CLI の binding](persistence.md#vrf-の-bgp-binding) に優先します。
 BGP と両方の自動広報を有効にして起動すると、VRF の経路と SVI の neighbour を読み直して広報します。
 service SID は保存したものを優先し、使えなければ割り当て直します。
 
 - `irb-attach` の `--vrf` には bridge を持つ VRF、`--l3-vrf` には kernel の VRF device を持つ VRF を指定します。両方を兼ねる VRF なら `--l3-vrf` を省略できます。どちらにも `global` は使えません。
 - gateway には 0 以外の 48 bit の unicast MAC と、IPv4、IPv6 の少なくとも一方の host address を prefix 長付きで指定します。[node の IP stack への経路を閉じた bridge](vrf.md#bridge-facet) には設定できません。
 - plugin の `endpoint_behavior` を指定した L3 VRF では RT5 の自動広報を有効にできず、対称 IRB の RT2 に載せる L3 SID も用意できません。
-- 非対称 IRB (`--mode asymmetric`) の MAC+IP の RT2 には BD の SID と RT だけを載せ、L3 SID を載せません。宛先 BD を入口の PE にも用意する理由は [IRB の転送](fdb_vrf.md#irb-の転送) で説明します。
+- 非対称 IRB (`--mode asymmetric`) の MAC+IP の RT2 には BD の SID と RT だけを載せます。宛先 BD を入口の PE にも用意する理由は [IRB の転送](fdb_vrf.md#irb-の転送) で説明します。
 
 ### 受信経路のインストール (RT2 / RT3)
 
