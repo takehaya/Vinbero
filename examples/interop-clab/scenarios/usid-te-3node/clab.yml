@@ -1,0 +1,57 @@
+name: usid-te-3node
+
+topology:
+  nodes:
+    ce-tokyo:
+      kind: linux
+      image: alpine:3.20
+      exec:
+        - ip addr add 10.1.0.10/24 dev eth1
+        - ip link set eth1 up
+        - ip route replace 10.2.0.0/24 via 10.1.0.1
+
+    # Reuse the uSID lab's PE setup. Route the core's /48 through eth1
+    # and let test.sh change the SR Policy while the VPN route stays up.
+    pe-tokyo:
+      kind: linux
+      image: vinbero-interop:latest
+      binds:
+        - ../usid-l3vpn-2site/vinbero/vinbero.yml:/vinbero.yml
+        - ../usid-l3vpn-2site/vinbero/start.sh:/start.sh
+      exec:
+        - bash /start.sh
+        - ip -6 route replace fd00:200:3::/48 via 2001:db8:1::2 dev eth1
+
+    core:
+      kind: linux
+      image: frr-interop:10.2.1
+      # Start FRR only after core.sh enables isisd and both ports.
+      cmd: tail -f /dev/null
+      binds:
+        - core.conf:/etc/frr/frr.conf
+        - core.sh:/start.sh
+      exec:
+        - sh /start.sh
+
+    pe-osaka:
+      kind: linux
+      image: frr-interop:10.2.1
+      binds:
+        - frr.conf:/etc/frr/frr.conf
+        - ../usid-l3vpn-2site/frr/start.sh:/start.sh
+      exec:
+        - sh /start.sh
+
+    ce-osaka:
+      kind: linux
+      image: alpine:3.20
+      exec:
+        - ip addr add 10.2.0.10/24 dev eth1
+        - ip link set eth1 up
+        - ip route replace 10.1.0.0/24 via 10.2.0.1
+
+  links:
+    - endpoints: [ce-tokyo:eth1, pe-tokyo:eth2]
+    - endpoints: [pe-tokyo:eth1, core:eth1]
+    - endpoints: [core:eth2, pe-osaka:eth2]
+    - endpoints: [ce-osaka:eth1, pe-osaka:eth1]

@@ -9,6 +9,8 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -67,5 +69,26 @@ func TestFdbListReportsAge(t *testing.T) {
 	e := resp.Msg.Entries[0]
 	if e.LastSeen != lastSeen || e.AgeNs == nil || *e.AgeNs < before-lastSeen || *e.AgeNs > after-lastSeen {
 		t.Errorf("entry = %v, want last_seen %d and age_ns in [%d, %d]", e, lastSeen, before-lastSeen, after-lastSeen)
+	}
+}
+
+// A static entry for a group MAC is accepted, as before, but warned about:
+// the data plane floods a group destination and never steers it by the entry.
+func TestFdbCreateWarnsAboutAGroupMAC(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	s := NewFdbServer(bpf.NewMapOperations(objs))
+	core, observed := observer.New(zap.WarnLevel)
+	s.logger = zap.New(core)
+	if _, err := s.FdbCreate(context.Background(), connect.NewRequest(&v1.FdbCreateRequest{
+		BdId: 10, Mac: "01:00:5e:00:00:01", Oif: 1,
+	})); err != nil {
+		t.Fatalf("FdbCreate: %v", err)
+	}
+	if observed.FilterMessageSnippet("group MAC").Len() == 0 {
+		t.Error("a group MAC was accepted without a warning")
 	}
 }

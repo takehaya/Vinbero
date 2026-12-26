@@ -2,8 +2,11 @@ package apply
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
+	"sync"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -133,5 +136,128 @@ func TestEarlierRunUnicastAtBootMissAndDeleteFailure(t *testing.T) {
 	}
 	if kf.has(p1) || kf.has(p2) {
 		t.Fatalf("after unicast retry: p1=%v p2=%v, want both removed", kf.has(p1), kf.has(p2))
+	}
+}
+
+// The graceful restart sweep and the removal at stop list the routes again
+// after a listing that missed one without saying so, so no route of an
+// earlier run or of this one stays. A route this run holds stays at the
+// sweep.
+func TestUnicastSweepAndCleanupListAgain(t *testing.T) {
+	p1, p2, p3 := netip.MustParsePrefix("2001:db8:1::/48"), netip.MustParsePrefix("2001:db8:2::/48"), netip.MustParsePrefix("2001:db8:3::/48")
+	t.Run("graceful restart sweep", func(t *testing.T) {
+		// The boot's listing misses one of the earlier run's routes.
+		f := &partialFib{kernelFib: newKernelFib(p1, p2), plan: []string{"miss one"}}
+		a := newUnicastApplier(t, f, true, zap.NewNop())
+		announceUnicast(a, p3)
+		swept, err := a.SweepRetained()
+		if err != nil || swept.Unicast != 2 {
+			t.Errorf("SweepRetained = %+v, %v; want 2 unicast routes removed", swept, err)
+		}
+		if f.has(p1) || f.has(p2) || !f.has(p3) {
+			t.Errorf("after the sweep: %s %v, %s %v, %s %v; want only the announced %s", p1, f.has(p1), p2, f.has(p2), p3, f.has(p3), p3)
+		}
+	})
+	t.Run("stop", func(t *testing.T) {
+		f := &partialFib{kernelFib: newKernelFib(p1, p2)}
+		a := newUnicastApplier(t, f, true, zap.NewNop())
+		announceUnicast(a, p3)
+		f.plan = []string{"miss one"}
+		if err := a.CleanupFIB(); err != nil {
+			t.Fatal(err)
+		}
+		if f.has(p1) || f.has(p2) || f.has(p3) {
+			t.Errorf("after CleanupFIB: %s %v, %s %v, %s %v; want none", p1, f.has(p1), p2, f.has(p2), p3, f.has(p3))
+		}
+	})
+}
+
+// A route this run wrote goes at stop even when the listing that succeeded
+// after a failed one misses it.
+func TestCleanupFIBRemovesRecordedRouteAListingMissed(t *testing.T) {
+	p := netip.MustParsePrefix("2001:db8:1::/48")
+	f := &partialFib{kernelFib: newKernelFib()}
+	a := newUnicastApplier(t, f, false, zap.NewNop())
+	announceUnicast(a, p)
+	if !f.has(p) {
+		t.Fatal("the announced route was not written")
+	}
+	f.plan = []string{"fail", "miss one"}
+	if err := a.CleanupFIB(); err != nil {
+		t.Fatal(err)
+	}
+	if f.has(p) || f.deleteCount() != 1 {
+		t.Errorf("after CleanupFIB: present %v, deletes %d; want gone after one delete", f.has(p), f.deleteCount())
+	}
+}
+
+// A partial listing can leave an earlier run's route behind. If every
+// subsequent attempt fails, report that failure and still remove each
+// recorded prefix once, including the one the listing missed.
+func TestCleanupFIBReportsFailedRelist(t *testing.T) {
+	f := &partialFib{kernelFib: newKernelFib()}
+	a := newUnicastApplier(t, f, false, zap.NewNop())
+	p := netip.MustParsePrefix("2001:db8:1::/48")
+	q := netip.MustParsePrefix("2001:db8:2::/48")
+	announceUnicast(a, p)
+	announceUnicast(a, q)
+	f.plan = []string{"miss one", "fail", "fail", "fail", "fail"}
+	if err := a.CleanupFIB(); err == nil {
+		t.Error("CleanupFIB lost the final listing error")
+	}
+	if f.has(p) || f.has(q) || f.deleteCount() != 2 {
+		t.Errorf("after CleanupFIB: %s %v, %s %v, deletes %d; want both gone after two deletes", p, f.has(p), q, f.has(q), f.deleteCount())
+	}
+}
+
+// The graceful restart sweep that lists the routes again holds the unicast
+// lock for one removal at a time, so an announcement that arrives meanwhile
+// is written before the sweep has removed every route it found.
+func TestUnicastSweepRelistLetsAnnouncementIn(t *testing.T) {
+	var old []netip.Prefix
+	for i := range 10 {
+		old = append(old, netip.MustParsePrefix(fmt.Sprintf("2001:db8:%x::/48", i)))
+	}
+	// The boot's listing fails, so the sweep finds every route by listing.
+	f := &partialFib{kernelFib: newKernelFib(old...), plan: []string{"fail"}}
+	a := newUnicastApplier(t, f, true, zap.NewNop())
+	first := make(chan struct{})
+	ready := make(chan struct{})
+	var once sync.Once
+	f.onWrite = func() {
+		once.Do(func() {
+			close(first)
+			<-ready
+		})
+		// The only write that could start after the last delete is the
+		// announcement. Check here, before it releases the unicast lock.
+		if n := f.deleteCount(); n >= len(old) {
+			t.Errorf("the announcement was written after %d removals, want fewer than %d", n, len(old))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.SweepRetained()
+		done <- err
+	}()
+	select {
+	case <-first:
+	case err := <-done:
+		t.Fatalf("sweep ended before the first delete: %v", err)
+	}
+	p := netip.MustParsePrefix("2001:db8:ffff::/48")
+	close(ready)
+	announceUnicast(a, p)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !f.has(p) {
+		t.Errorf("announced route %s missing after the sweep", p)
+	}
+	for _, q := range old {
+		if f.has(q) {
+			t.Errorf("route %s of the earlier run left after the sweep", q)
+		}
 	}
 }
