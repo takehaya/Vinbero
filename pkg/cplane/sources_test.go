@@ -407,7 +407,13 @@ func TestSourcesTrapWaitsForTheSweeperRemoval(t *testing.T) {
 	}
 }
 
+// setStale changes the stale bound of a built plugin. Production sets it
+// once, before the sweeper starts, so restoredHold reads it under applyMu
+// alone; a test changing it later takes applyMu too, before the tracker's
+// mu as the lock order says.
 func setStale(p *plugin, d time.Duration) {
+	p.ops.applyMu.Lock()
+	defer p.ops.applyMu.Unlock()
 	p.input.sources.mu.Lock()
 	defer p.input.sources.mu.Unlock()
 	p.input.sources.stale = d
