@@ -851,6 +851,11 @@ func printPoliciesTable(policies []*v1.BgpRoutePolicy) {
 		rows = append(rows, []string{p.GetName(), owner, strings.Join(stmtNames, ",")})
 	}
 	printTable(headers, rows)
+	for _, p := range policies {
+		if r := p.GetPendingReason(); r != "" {
+			fmt.Printf("pending policy %s: %s\n", p.GetName(), r)
+		}
+	}
 }
 
 func printPolicyAssignmentsTable(assignments []*v1.BgpPolicyAssignment) {
@@ -870,4 +875,9 @@ func printPolicyAssignmentsTable(assignments []*v1.BgpPolicyAssignment) {
 		})
 	}
 	printTable(headers, rows)
+	for _, a := range assignments {
+		if r := a.GetPendingReason(); r != "" {
+			fmt.Printf("pending assignment %s/%s: %s\n", a.GetTarget(), formatProtoEnum(a.GetDirection(), "BGP_POLICY_DIRECTION_"), r)
+		}
+	}
 }

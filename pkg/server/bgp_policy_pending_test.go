@@ -1,0 +1,92 @@
+package server
+
+import (
+	"context"
+	"path/filepath"
+	"testing"
+
+	"connectrpc.com/connect"
+	"go.uber.org/zap"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bgp/gobgp"
+	"github.com/takehaya/vinbero/pkg/netresource"
+)
+
+// A saved policy and assignment the start left out pending are listed with
+// their reason, kept by every save and deleted without GoBGP; an assignment
+// may not newly name a pending policy, and putting the policy again
+// installs it.
+func TestBgpPolicyServer_PendingBootRecords(t *testing.T) {
+	ctx := context.Background()
+	sess := gobgp.NewSession(zap.NewNop())
+	if err := sess.Start(ctx, bgp.GlobalConfig{LocalASN: 65001, RouterID: "192.0.2.1", ListenPort: -1}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = sess.Stop(ctx) }()
+	resMgr, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewBgpPolicyServer(sess, resMgr, zap.NewNop())
+	pol := bgp.RoutePolicy{Name: "waiting", Statements: []bgp.PolicyStatement{{
+		Name:       "10",
+		Conditions: bgp.PolicyConditions{PrefixSet: &bgp.MatchSetRef{Name: "gone-set"}},
+		Actions:    bgp.PolicyActions{Disposition: bgp.RouteDispositionAccept},
+	}}}
+	assign := bgp.PolicyAssignment{Target: bgp.PolicyTargetGlobal, Direction: bgp.PolicyDirectionExport, Policies: []string{"waiting"}, DefaultAction: bgp.RouteDispositionAccept}
+	srv.SeedBootState(nil, nil, nil, []bgp.RoutePolicy{pol}, nil, []bgp.PolicyAssignment{assign})
+	srv.SeedPendingBootState(map[string]string{"waiting": `prefix defined set "gone-set" is gone`},
+		map[bgp.PolicyAssignmentKey]string{assign.Key(): `policy "waiting" is pending`})
+
+	pols, err := srv.BgpPolicyList(ctx, connect.NewRequest(&v1.BgpPolicyListRequest{}))
+	if err != nil || len(pols.Msg.GetPolicies()) != 1 || pols.Msg.GetPolicies()[0].GetPendingReason() == "" {
+		t.Fatalf("BgpPolicyList = %v, %v; want the pending policy with its reason", pols, err)
+	}
+	assigns, err := srv.BgpPolicyAssignmentList(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentListRequest{}))
+	if err != nil || len(assigns.Msg.GetAssignments()) != 1 || assigns.Msg.GetAssignments()[0].GetPendingReason() == "" {
+		t.Fatalf("BgpPolicyAssignmentList = %v, %v; want the pending assignment with its reason", assigns, err)
+	}
+	if _, err := srv.BgpPolicyAssignmentSet(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentSetRequest{Assignment: &v1.BgpPolicyAssignment{
+		Target: "global", Direction: v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_IMPORT, Policies: []string{"waiting"},
+		DefaultAction: v1.BgpRouteDisposition_BGP_ROUTE_DISPOSITION_ACCEPT,
+	}})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("an assignment naming a pending policy = %v, want FailedPrecondition", err)
+	}
+
+	// An unrelated save keeps the pending records.
+	if _, err := srv.BgpPolicyPut(ctx, connect.NewRequest(&v1.BgpPolicyPutRequest{Policy: &v1.BgpRoutePolicy{
+		Name: "other", Statements: []*v1.BgpPolicyStatement{{Name: "10", Actions: &v1.BgpPolicyActions{Disposition: v1.BgpRouteDisposition_BGP_ROUTE_DISPOSITION_REJECT}}},
+	}})); err != nil {
+		t.Fatalf("BgpPolicyPut: %v", err)
+	}
+	if got := resMgr.RuntimeBgpPolicies(); len(got) != 2 {
+		t.Fatalf("state file policies = %+v, want the pending one kept", got)
+	}
+
+	if _, err := srv.BgpPolicyAssignmentDelete(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentDeleteRequest{
+		Target: "global", Direction: v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_EXPORT,
+	})); err != nil {
+		t.Fatalf("delete of the pending assignment: %v", err)
+	}
+	if got := resMgr.RuntimeBgpPolicyAssignments(); len(got) != 0 {
+		t.Fatalf("state file assignments after the delete = %+v, want none", got)
+	}
+
+	// Putting the policy again, without the missing set, installs it.
+	if _, err := srv.BgpPolicyPut(ctx, connect.NewRequest(&v1.BgpPolicyPutRequest{Policy: &v1.BgpRoutePolicy{
+		Name: "waiting", Statements: []*v1.BgpPolicyStatement{{Name: "10", Actions: &v1.BgpPolicyActions{Disposition: v1.BgpRouteDisposition_BGP_ROUTE_DISPOSITION_ACCEPT}}},
+	}})); err != nil {
+		t.Fatalf("BgpPolicyPut of the pending policy: %v", err)
+	}
+	if _, err := srv.BgpPolicyAssignmentSet(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentSetRequest{Assignment: &v1.BgpPolicyAssignment{
+		Target: "global", Direction: v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_EXPORT, Policies: []string{"waiting"},
+		DefaultAction: v1.BgpRouteDisposition_BGP_ROUTE_DISPOSITION_ACCEPT,
+	}})); err != nil {
+		t.Fatalf("an assignment of the installed policy: %v", err)
+	}
+	if _, err := srv.BgpPolicyDelete(ctx, connect.NewRequest(&v1.BgpPolicyDeleteRequest{Name: "other"})); err != nil {
+		t.Fatalf("BgpPolicyDelete: %v", err)
+	}
+}
