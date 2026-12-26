@@ -448,9 +448,15 @@ func (m *MapOperations) learnedOwedAt(k BdPeerKey) bool {
 func (m *MapOperations) owedLearnedIn(bdID uint16, r BdPeerRange) map[BdPeerKey]uint64 {
 	m.learnedOwedMu.Lock()
 	defer m.learnedOwedMu.Unlock()
+	if len(m.learnedOwed) == 0 {
+		return nil
+	}
+	// A flush can leave work in many other bridge domains. Probe only
+	// the requested range, at most MaxUnicastPeersPerBd slots.
 	var want map[BdPeerKey]uint64
-	for k, gen := range m.learnedOwed {
-		if k.BdId == bdID && r.Contains(k.Index) {
+	for i := r.Base; i < r.End(); i++ {
+		k := BdPeerKey{BdId: bdID, Index: i}
+		if gen, owed := m.learnedOwed[k]; owed {
 			if want == nil {
 				want = make(map[BdPeerKey]uint64)
 			}

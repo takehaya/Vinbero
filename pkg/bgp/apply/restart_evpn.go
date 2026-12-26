@@ -784,7 +784,7 @@ func (a *Applier) sweepOneRetainedEVPNPeerLocked(
 	if tag, owned, oerr := a.fdbBd.GetBdPeerOwner(bdID, idx); oerr == nil && owned && tag != owner {
 		return true
 	}
-	existed, err := a.fdbBd.DeleteBdPeerOwned(bdID, idx, owner)
+	existed, err := a.deleteEVPNPeer(bdID, idx, owner)
 	if errors.Is(err, bpf.ErrEntryOwnerMismatch) {
 		return true
 	}

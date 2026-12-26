@@ -190,3 +190,16 @@ func TestLearnedOwedSlotsAreTakenLast(t *testing.T) {
 		t.Errorf("still owed after the walk: %v", owed)
 	}
 }
+
+func TestOwedLearnedInOnlyProbesTheRequestedRange(t *testing.T) {
+	m := &MapOperations{}
+	first := BdPeerKey{BdId: 100, Index: UnicastPeerRange.Base}
+	last := BdPeerKey{BdId: 100, Index: UnicastPeerRange.End() - 1}
+	for _, k := range []BdPeerKey{first, last, {BdId: 100, Index: 0}, {BdId: 101, Index: first.Index}} {
+		m.oweLearned(k)
+	}
+	got := m.owedLearnedIn(100, UnicastPeerRange)
+	if len(got) != 2 || got[first] != m.learnedOwed[first] || got[last] != m.learnedOwed[last] {
+		t.Fatalf("owed unicast slots of BD 100 = %v", got)
+	}
+}

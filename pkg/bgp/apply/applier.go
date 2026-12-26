@@ -316,6 +316,14 @@ func (a *Applier) Close() {
 	if a == nil || a.srPolicy == nil {
 		return
 	}
+	// Finish a failed walk even if shutdown cancelled the tracked retry.
+	// If it still fails, the next startup sweeps dangling learned MACs
+	// before reuse, including holds in a shared allocator on reload.
+	a.evpnMu.Lock()
+	if a.evpn != nil && (len(a.evpn.learnedBehind) != 0 || a.evpn.learnedDangling) {
+		a.removeLearnedBehind()
+	}
+	a.evpnMu.Unlock()
 	a.srPolicy.close()
 }
 

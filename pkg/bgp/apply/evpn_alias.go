@@ -170,6 +170,8 @@ func (a *Applier) esGroupOwner() bpf.OwnerTag {
 // is about to remove.
 func (a *Applier) resetEVPNGroups() {
 	if _, ok := a.sweepEVPNState(); !ok {
+		a.evpn.learnedDangling = true
+		a.trackedRetry.ask()
 		a.logger.Error("EVPN startup sweep incomplete; what could not be removed is logged above")
 	}
 	a.seedEVPNGroupIDs()
@@ -203,6 +205,7 @@ func isESSweepIndex(bd, index uint16, peers map[bpf.BdPeerKey]*bpf.HeadendEntry)
 // takes the index from the reverse entry of a live peer) and stays. It
 // reports how many it removed and whether it could remove them all.
 func (a *Applier) sweepDanglingLearnedFDB() (int, bool) {
+	finish := a.beginPeerCleanup(nil)
 	peers, err := a.fdbBd.ListBdPeers()
 	if err != nil {
 		a.logger.Error("list bd_peers; learned MACs of removed peers may be left behind", zap.Error(err))
@@ -238,6 +241,12 @@ func (a *Applier) sweepDanglingLearnedFDB() (int, bool) {
 		}
 		if gone {
 			removed++
+		}
+	}
+	if ok {
+		finish(nil)
+		if a.evpn != nil {
+			clear(a.evpn.learnedBehind)
 		}
 	}
 	return removed, ok

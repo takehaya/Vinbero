@@ -307,6 +307,10 @@ type MapOperations struct {
 	// FindFreeBdPeerIndex answers are stale by the time the lock is
 	// dropped and must not feed a separate create.
 	bdPeerLifecycle sync.Mutex
+	// bdPeerHeld keeps a removed unicast slot unavailable until a walk
+	// clears its learned MACs. Both fields are guarded by bdPeerLifecycle.
+	bdPeerHeld    map[BdPeerKey]uint64
+	bdPeerHoldGen uint64
 	// bdPeerStarved holds the {BD, range} pairs a CreateBdPeerAtFreeIndex
 	// found full; bdPeerFreed is set when an index of such a pair is freed
 	// and makes the public call that freed it run onBdPeerFreed once the
@@ -4223,7 +4227,7 @@ func (m *MapOperations) DeleteBdPeer(bdID, index uint16) (bool, error) {
 	defer m.bdPeerLifecycle.Unlock()
 	key := BdPeerKey{BdId: bdID, Index: index}
 	_, hadOwner, _ := m.bdPeerOwners.Lookup(&key)
-	existed, err := m.deleteBdPeerOwnedLocked(bdID, index, OwnerRPC)
+	existed, err := m.deleteBdPeerOwnedLocked(bdID, index, OwnerRPC, false)
 	if err == nil && (existed || hadOwner) {
 		// Owed before the freed slot is announced: a create at a free
 		// index takes it before a walk (the caller's
@@ -4448,7 +4452,7 @@ func (m *MapOperations) DeleteBdPeerIfFirstSegment(bdID, index uint16, seg [IPv6
 	if cur.NumSegments < 1 || cur.Segments[0] != seg {
 		return true, false, nil
 	}
-	ex, derr := m.deleteBdPeerOwnedLocked(bdID, index, OwnerRPC)
+	ex, derr := m.deleteBdPeerOwnedLocked(bdID, index, OwnerRPC, false)
 	if derr == nil {
 		m.oweLearned(BdPeerKey{BdId: bdID, Index: index}) // as DeleteBdPeer
 	}
@@ -4476,6 +4480,9 @@ func (m *MapOperations) findFreeBdPeerIndexLocked(bdID uint16, r BdPeerRange) (u
 		key := &BdPeerKey{BdId: bdID, Index: i}
 		err := m.objs.BdPeerMap.Lookup(key, &entry)
 		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			if _, held := m.bdPeerHeld[*key]; held {
+				continue
+			}
 			if _, owned, oerr := m.bdPeerOwners.Lookup(key); oerr != nil {
 				return 0, false
 			} else if owned {
@@ -4803,7 +4810,7 @@ func (m *MapOperations) FlushBdPeers(bdID uint16) (count uint32, err error) {
 		if FloodPeerRange.Contains(key.Index) {
 			touched[key.BdId] = struct{}{}
 		}
-		existed, err := m.deleteBdPeerOwnedLocked(key.BdId, key.Index, OwnerRPC)
+		existed, err := m.deleteBdPeerOwnedLocked(key.BdId, key.Index, OwnerRPC, false)
 		if err != nil {
 			return count, fmt.Errorf("flush bd_peer: delete bd=%d idx=%d: %w",
 				key.BdId, key.Index, err)

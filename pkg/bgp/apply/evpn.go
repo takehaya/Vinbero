@@ -409,9 +409,8 @@ type evpnTable struct {
 	// while the tracked pass retries the EVPN routes and removals: the
 	// peers they remove share one walk of the FDB, made before evpnMu is
 	// let go (drainLearnedBehind, or removeLearnedBehind in the tracked
-	// pass). Only for that span: until the walk, another writer of the
-	// unicast range (a plugin) may be given a freed index, and would get
-	// known unicast for the MACs learned behind it.
+	// pass). The allocator holds the unicast indexes until the walk
+	// removes their learned MACs.
 	learnedLater bool
 	// learnedNoted records that a removal was put off while learnedLater
 	// was set: only then does drainLearnedBehind walk. One owed from before
@@ -1272,6 +1271,27 @@ func (a *Applier) releaseEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnP
 	}
 }
 
+// The shared allocator keeps even a plugin from reusing an index before
+// its learned MACs are gone. The FDB walk itself runs outside the lock.
+type bdPeerHolder interface {
+	DeleteBdPeerAndHold(uint16, uint16, bpf.OwnerTag) (bool, error)
+	BeginBdPeerCleanup(map[bpf.BdPeerKey]struct{}) func(map[bpf.BdPeerKey]struct{})
+}
+
+func (a *Applier) deleteEVPNPeer(bd, index uint16, owner bpf.OwnerTag) (bool, error) {
+	if h, ok := a.fdbBd.(bdPeerHolder); ok {
+		return h.DeleteBdPeerAndHold(bd, index, owner)
+	}
+	return a.fdbBd.DeleteBdPeerOwned(bd, index, owner)
+}
+
+func (a *Applier) beginPeerCleanup(slots map[bpf.BdPeerKey]struct{}) func(map[bpf.BdPeerKey]struct{}) {
+	if h, ok := a.fdbBd.(bdPeerHolder); ok {
+		return h.BeginBdPeerCleanup(slots)
+	}
+	return func(map[bpf.BdPeerKey]struct{}) {}
+}
+
 // removeEVPNPeer removes pk's bd_peer and its record, and reports whether it is
 // gone. While it is still in the map the record stays (see evpnPeerState.refs):
 // without it the slot would leak and nothing would stop a flood peer from
@@ -1283,7 +1303,7 @@ func (a *Applier) removeEVPNPeer(peers map[evpnPeerKey]*evpnPeerState, pk evpnPe
 		a.forgetEVPNPeer(peers, pk, st)
 		return true
 	}
-	existed, err := a.fdbBd.DeleteBdPeerOwned(pk.bdID, st.index, bpf.OwnerBGPEVPN(a.localASN))
+	existed, err := a.deleteEVPNPeer(pk.bdID, st.index, bpf.OwnerBGPEVPN(a.localASN))
 	if err != nil {
 		a.logger.Error("delete EVPN bd_peer",
 			zap.Uint16("bd_id", pk.bdID), zap.Uint16("index", st.index), zap.Bool("still_installed", existed), zap.Error(err))
@@ -1364,9 +1384,11 @@ func (a *Applier) removeLearnedBehind() bool {
 		}
 	}
 	if len(a.evpn.learnedBehind) > 0 {
+		finish := a.beginPeerCleanup(a.evpn.learnedBehind)
 		left, n, listed := a.deleteLearnedAt(a.evpn.learnedBehind)
 		removed += n
 		if listed {
+			finish(left)
 			a.evpn.learnedBehind = left
 		}
 		ok = ok && listed && len(left) == 0

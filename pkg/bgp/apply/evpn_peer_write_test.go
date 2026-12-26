@@ -268,3 +268,94 @@ func TestEVPNUnicastPeersTheTrackedPassRemovesShareOneWalk(t *testing.T) {
 		t.Error("the tracked pass left the removals put off for the next caller")
 	}
 }
+
+// Fail the listing after the peer has gone, while another writer can
+// allocate from the same range.
+type failedPeerWalk struct {
+	*bpf.MapOperations
+	fail       bool
+	beforeList func()
+}
+
+func (d *failedPeerWalk) ListFdb() (map[bpf.FdbKey]*bpf.FdbEntry, error) {
+	if d.beforeList != nil {
+		d.beforeList()
+		d.beforeList = nil
+	}
+	if d.fail {
+		return nil, errors.New("injected FDB listing failure")
+	}
+	return d.MapOperations.ListFdb()
+}
+
+func TestEVPNPeerSlotWaitsForLearnedMACs(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("loading BPF maps requires privileges: %v", err)
+	}
+	defer objs.Close()
+	a, _ := evpnApplier(t)
+	d := &failedPeerWalk{MapOperations: bpf.NewMapOperations(objs)}
+	a.fdbBd = d
+	r := rt2("aa:bb:cc:00:00:01", "fd00:2:2:d2::")
+	r.RemoteSrc = "fd00:2:2::"
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: r})
+	st := a.evpn.peers[evpnPeerKey{100, r.SRv6SID}]
+	if st == nil {
+		t.Fatal("RT2 peer not installed")
+	}
+	k := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 2}}
+	v := bpf.FdbEntry{BdId: 100, IsRemote: 1, PeerIndex: st.index}
+	if err := objs.FdbMap.Put(&k, &v); err != nil {
+		t.Fatal(err)
+	}
+	owner := bpf.OwnerPluginBundle("other")
+	peer := &bpf.HeadendEntry{BdId: 100, FloodExclude: 1, NumSegments: 1}
+	peer.Segments[0] = [16]byte{0xfd, 15: 9}
+	create := func() (uint16, error) {
+		return d.CreateBdPeerAtFreeIndexOwned(100, peer, [10]byte{}, [16]byte{}, false, owner)
+	}
+	// Fill the range, then make BGP wait for the freed hook.
+	for i := 1; i < bpf.MaxUnicastPeersPerBd; i++ {
+		if _, err := create(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls := 0
+	d.SetBdPeerFreedHook(func() { calls++ })
+	if _, err := create(); !errors.Is(err, bpf.ErrBdPeerRangeFull) {
+		t.Fatalf("full range: %v", err)
+	}
+	d.fail = true
+	d.beforeList = func() {
+		if idx, err := create(); !errors.Is(err, bpf.ErrBdPeerRangeFull) || calls != 0 {
+			t.Fatalf("during cleanup, plugin got index %d, err %v, freed notices %d", idx, err, calls)
+		}
+	}
+	a.Apply(bgp.RouteEvent{Family: bgp.FamilyEVPN, EVPN: r, IsWithdraw: true})
+	if d.beforeList != nil {
+		t.Fatal("withdrawal did not walk the FDB")
+	}
+	if _, err := d.GetBdPeer(100, st.index); err == nil {
+		t.Fatal("withdrawal left its peer installed")
+	}
+	if idx, err := create(); !errors.Is(err, bpf.ErrBdPeerRangeFull) || calls != 0 {
+		t.Fatalf("before cleanup, plugin got index %d, err %v, freed notices %d", idx, err, calls)
+	}
+	if err := d.CreateBdPeerOwned(100, st.index, peer, [10]byte{}, [16]byte{}, false, owner); !errors.Is(err, bpf.ErrBdPeerRangeFull) {
+		t.Fatalf("named write to held index: %v", err)
+	}
+	if err := a.ReconcileTracked(); err == nil || calls != 0 {
+		t.Fatalf("failed retry: %v, freed notices %d", err, calls)
+	}
+	d.fail = false
+	if err := a.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := d.ListFdb(); err != nil || len(entries) != 0 {
+		t.Fatalf("after retry: FDB %v, err %v", entries, err)
+	}
+	if idx, err := create(); err != nil || idx != st.index || calls != 1 {
+		t.Fatalf("after cleanup, plugin got index %d, err %v, freed notices %d", idx, err, calls)
+	}
+}
