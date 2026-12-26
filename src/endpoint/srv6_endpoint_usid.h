@@ -258,11 +258,13 @@ static __always_inline int csid_hop_take_token(void)
 // Only a forwarding route on ingress can take the advanced packet to
 // ip6_forward for Time Exceeded. Exclude local SIDs (including held ones)
 // and table-bound behaviors: XDP_PASS cannot select the SID's VRF.
-// Keep this cold path out of the per-format and per-VLAN copies.
+// Linux receives a tagged frame on its VLAN device, whose table may
+// differ from the ingress port's. Keep this cold path out of the copies
+// for each format and VLAN depth.
 static __noinline int csid_hop_expired(struct xdp_md *ctx, struct ipv6hdr *ip6h,
-                                       __u32 bound_ifindex)
+                                       __u16 l3_offset, __u32 bound_ifindex)
 {
-    if (bound_ifindex)
+    if (l3_offset != ETH_HLEN || bound_ifindex)
         goto drop;
 
     struct bpf_fib_lookup p = {
@@ -314,7 +316,7 @@ static __always_inline enum usid_loop_result usid_shift_loop(
             return USID_LOOP_DROP;
         if (ip6h->hop_limit <= 1) {
             __u32 bound = is_ut ? aux->l3vrf.vrf_ifindex : 0;
-            return csid_hop_expired(ctx, ip6h, bound) == XDP_PASS
+            return csid_hop_expired(ctx, ip6h, l3_offset, bound) == XDP_PASS
                  ? USID_LOOP_PASS_KERNEL : USID_LOOP_DROP;
         }
         ip6h->hop_limit--;
@@ -472,7 +474,7 @@ static __always_inline int process_end_ua_core(
         return XDP_DROP;
     if (r == USID_UA_SHIFTED) {
         if (ip6h->hop_limit <= 1)
-            return csid_hop_expired(ctx, ip6h, 0);
+            return csid_hop_expired(ctx, ip6h, l3_offset, 0);
         ip6h->hop_limit--;
         return usid_forward(ctx, aux, l3_offset,
                             ctx->ingress_ifindex, STATS_USID_DROP);

@@ -240,7 +240,7 @@ static __always_inline int replace_exhaust_container(
         return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
     srh->segments_left = nsl;
     if (ip6h->hop_limit <= 1)
-        return csid_hop_expired(ctx, ip6h, is_endx ? 0 : aux->l3vrf.vrf_ifindex);
+        return csid_hop_expired(ctx, ip6h, l3_offset, is_endx ? 0 : aux->l3vrf.vrf_ifindex);
     ip6h->hop_limit--;
     // PSP inserted after R09 (RFC 9800 Sec.4.2.8) runs first --
     // it is this entry's own obligation and must not be skipped
@@ -462,7 +462,7 @@ static __always_inline int process_end_replace_core(
         return step_action;
 
     if (ip6h->hop_limit <= 1)
-        return csid_hop_expired(ctx, ip6h, is_endx ? 0 : aux->l3vrf.vrf_ifindex);
+        return csid_hop_expired(ctx, ip6h, l3_offset, is_endx ? 0 : aux->l3vrf.vrf_ifindex);
     ip6h->hop_limit--;
 
     // PSP (the R20 insertion point) runs before the local re-dispatch for

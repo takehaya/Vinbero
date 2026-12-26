@@ -4,7 +4,6 @@ import (
 	"net"
 	"testing"
 
-	"github.com/cilium/ebpf"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -154,11 +153,23 @@ func TestCSIDHopEmptyBucket(t *testing.T) {
 	h.createSidFunctionUsid("fd10:1:a::/48", actionEndUn, 0, [16]byte{}, 4)
 	pkt, err := buildUsidIPv6Packet(net.ParseIP(dlSnd6), net.ParseIP("fd10:1:a:c::"), 1)
 	must(t, "NEXT", err)
+	if ret, _ := h.run(pkt); ret != XDP_PASS {
+		t.Fatalf("full bucket: action %d", ret)
+	}
+	var full []uint64
+	must(t, "read bucket", h.objs.CsidHopBucket.Lookup(uint32(0), &full))
+	used := 0
+	for _, deadline := range full {
+		if deadline != 0 {
+			used++
+		}
+	}
+	if used != 1 {
+		t.Fatalf("one pass consumed a token on %d CPUs, want 1", used)
+	}
+
 	// Put the refill time far in the future on every CPU so scheduling
 	// cannot decide whether the next packet gets a token.
-	n, err := ebpf.PossibleCPU()
-	must(t, "possible CPUs", err)
-	full := make([]uint64, n)
 	for i := range full {
 		full[i] = 1 << 62
 	}
@@ -196,5 +207,28 @@ func TestCSIDHopIngress(t *testing.T) {
 				t.Fatalf("IRB %t: action %d DA %v", irb, ret, outPktDA(t, out))
 			}
 		})
+	}
+}
+
+// The ingress port has a forwarding route, but the kernel would look up
+// a tagged packet on the VLAN device, which can belong to a different VRF.
+func TestCSIDHopTaggedIngress(t *testing.T) {
+	h, _ := csidHopEnv(t)
+	h.createSidFunctionUsid("fd10:1:a::/48", actionEndUn, 0, [16]byte{}, 4)
+	h.createSidFunctionReplace("fd00:aabb:ccdd:1111:2222::/80", actionEndReplace, 0, [16]byte{}, 4)
+	src := net.ParseIP(dlSnd6)
+	next, err := buildUsidIPv6Packet(src, net.ParseIP("fd10:1:a:c::"), 1)
+	must(t, "NEXT", err)
+	rep, err := buildSRv6Packet(src, replDA(0x11112222, 0), []net.IP{mkContainer32(0, 0, 0, 0x33334444)}, 1)
+	must(t, "REPLACE", err)
+	setPktHopLimit(t, rep, 1)
+	for _, pkt := range [][]byte{next, rep} {
+		for _, off := range []int{18, 22} {
+			delta := statDelta(t, h)
+			ret, _ := h.run(wrapForL3Off(pkt, off))
+			if ret != XDP_DROP || delta("HOP_LIMIT_DROP") != 1 || delta("HOP_LIMIT_PASS") != 0 {
+				t.Errorf("%v offset %d: action %d, pass/drop +%d/%d", outPktDA(t, pkt), off, ret, delta("HOP_LIMIT_PASS"), delta("HOP_LIMIT_DROP"))
+			}
+		}
 	}
 }

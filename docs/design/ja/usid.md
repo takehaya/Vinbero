@@ -70,7 +70,7 @@ flowchart TD
     ARG -->|yes| TERM["classic End / End.X / End.T へ fall through<br/>SRH 無しなら、USD で中身が IPv4 / IPv6 のとき decap、<br/>それ以外は XDP_PASS"]
     ARG -->|no| ADV["Argument を locator block の直後へ shift"]
     ADV --> HL{"hop limit ≤ 1 か"}
-    HL -->|yes| EXP{"DA は他ノードあてで入口に経路があり、<br/>VRF の指定がなく token があるか"}
+    HL -->|yes| EXP{"VLAN tag がなく、DA は他ノードあてで入口に経路があり、<br/>VRF の指定がなく token があるか"}
     EXP -->|yes| KERNEL["hop limit を保って XDP_PASS"]
     EXP -->|no| DROP
     HL -->|no| SHIFT["hop limit を 1 減らす"]
@@ -98,6 +98,7 @@ flowchart TD
 traceroute の probe が NEXT の shift または REPLACE の更新で hop limit 切れになると、Linux は更新後の DA を含むパケットを引用して ICMPv6 Time Exceeded を返せます。
 IPv6 forwarding を有効にし、入口での経路を `ip -6 route get <更新後の DA> from <送信元> iif <入口の device>` で確認します。
 次の SID が自ノードにある場合、behavior に VRF を指定した場合、転送経路がない場合、CPU ごとの token bucket (毎秒 50 パケット、burst は 8 パケット) が空の場合は XDP で drop します。
+VLAN device が別の経路表を使うことがあるため、XDP から VLAN tag が見える probe も hop limit 切れで drop します。
 classic SID では引き続き応答を返さずに drop するので、traceroute には `*` と表示されます。
 
 offset はすべてコンパイル時定数で、SID 構造ごとに別の組を持ちます。tail call の冒頭で `usid_resolve_format` が `aux->usid.block_len_bytes` と `csid_len_bytes` から構造を決め (古い F3216 の entry が持つ `csid_len_bytes` 0 は 2 byte とみなします)、F3216 / F4816 / F3232 のどれでもない entry はそこで drop します。

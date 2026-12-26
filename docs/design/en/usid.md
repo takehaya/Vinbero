@@ -70,7 +70,7 @@ flowchart TD
     ARG -->|yes| TERM["fall through to classic End / End.X / End.T<br/>no SRH: decap with USD and an IPv4 / IPv6 payload,<br/>otherwise XDP_PASS"]
     ARG -->|no| ADV["shift the Argument past the locator block"]
     ADV --> HL{"hop limit ≤ 1?"}
-    HL -->|yes| EXP{"nonlocal DA, ingress route,<br/>no VRF binding and token available?"}
+    HL -->|yes| EXP{"untagged, nonlocal DA, ingress route,<br/>no VRF binding and token available?"}
     EXP -->|yes| KERNEL["XDP_PASS with hop limit unchanged"]
     EXP -->|no| DROP
     HL -->|no| SHIFT["decrement hop limit by 1"]
@@ -98,6 +98,7 @@ flowchart TD
 For traceroute, Linux can send ICMPv6 Time Exceeded with the updated DA in the quoted packet after a NEXT shift or a REPLACE advance.
 Enable IPv6 forwarding and check the ingress route with `ip -6 route get <updated-DA> from <source> iif <ingress>`.
 XDP drops expired packets if the next SID is local, the behavior is bound to a VRF, the lookup finds no forwarding route or the per-CPU bucket is empty (50 packets/s, burst of 8).
+XDP also drops expired probes with a visible VLAN tag because the VLAN device may use a different routing table.
 Classic transit SIDs still drop expired packets silently, so traceroute shows `*` there.
 
 All offsets are compile-time constants, with one set per SID structure. At the start of the tail call, `usid_resolve_format` picks the structure from `aux->usid.block_len_bytes` and `csid_len_bytes` (a `csid_len_bytes` of 0, which older F3216 entries hold, counts as 2 bytes), and an entry that is none of F3216 / F4816 / F3232 is dropped there.
