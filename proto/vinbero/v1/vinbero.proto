@@ -602,10 +602,15 @@ message EthernetSegment {
   bool local_attached = 2; // true if this PE attaches to the ES
   // local_pe_src_addr is the IPv6 source this PE uses in H.Encaps.L2 for this
   // ES. Required when local_attached=true so DF judgement can compare against
-  // df_pe_src_addr. Ignored otherwise.
+  // df_pe_src_addr. With BGP on it must then be a routable IPv6 address (not
+  // IPv4, IPv4-mapped, ::, loopback, link-local or multicast), as DF election
+  // and RT4 need; without BGP any IP address other than ::. Ignored
+  // otherwise.
   string local_pe_src_addr = 3;
   // df_pe_src_addr names the current Designated Forwarder for this ES. Empty
-  // means "no DF configured yet" (all attached PEs forward BUM, DF=implicit).
+  // means "no DF configured yet" (all attached PEs forward BUM, DF=implicit);
+  // otherwise, with BGP on, it is a routable IPv6 address, as
+  // local_pe_src_addr.
   // With BGP on, a DF given in EsCreate or EsSetDf stays until BGP DF
   // election receives an RT4 of another PE for the ES (not for an ES with an
   // rd while EVPN auto-advertise is on, whose DF BGP DF election decides at
@@ -646,7 +651,10 @@ message EsListResponse {
 
 message EsSetDfRequest {
   string esi = 1;
-  string df_pe_src_addr = 2; // IPv6 of the PE promoted to DF
+  // IPv6 of the PE promoted to DF. With BGP on, a routable address, as
+  // local_pe_src_addr of EthernetSegment, and empty and :: are refused
+  // (EsClearDf clears the DF); without BGP, empty and :: clear it.
+  string df_pe_src_addr = 2;
 }
 message EsSetDfResponse {
   EthernetSegment updated = 1;

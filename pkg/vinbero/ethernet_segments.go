@@ -9,6 +9,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/evpn"
 	"github.com/takehaya/vinbero/pkg/netresource"
@@ -48,6 +49,12 @@ type EthernetSegments struct {
 	mu    sync.Mutex
 	maps  esiMaps
 	store esStore // nil: nothing is saved
+	// keepEarlierDF makes restore keep the DF esi_map holds for a segment
+	// the state file restores unchanged: under graceful restart the map is
+	// pinned and holds the DF the earlier run elected (Vinbero.keepSegments).
+	keepEarlierDF bool
+	// kept are the segments restore kept the earlier DF of (KeptDF).
+	kept [][bpf.ESILen]byte
 	// operatorDF holds the designated forwarder the operator gave each
 	// segment (es create, es df-set), the one the state file records. The
 	// BGP DF election keeps it while it has no RT4 of another PE to elect
@@ -59,6 +66,12 @@ type EthernetSegments struct {
 	withRD  map[[bpf.ESILen]byte]struct{}
 	rt4Auto bool
 	logger  *zap.Logger
+}
+
+// esiLister lists esi_map. *bpf.MapOperations satisfies it; a store
+// without it has no entries restore did not write.
+type esiLister interface {
+	ListEsi() (map[[bpf.ESILen]byte]*bpf.EsiEntry, error)
 }
 
 // NewEthernetSegments returns the segment book over maps and store. A nil
@@ -75,11 +88,40 @@ func NewEthernetSegments(maps esiMaps, store esStore, logger *zap.Logger) *Ether
 }
 
 // SetRT4AutoAdvertise tells the book that EVPN auto-advertise is on, so a
-// segment with an RD has its RT4 advertised. Call before serving.
+// segment with an RD has its RT4 advertised. vinberod calls it once at start
+// when the BGP speaker is on, before serving, so it also warns about the
+// restored segments whose addresses DF election cannot use.
 func (s *EthernetSegments) SetRT4AutoAdvertise(on bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.rt4Auto = on
+	s.warnAddrsElectionCannotUseLocked()
+}
+
+// warnAddrsElectionCannotUseLocked warns about each saved segment with an
+// address es create and es df-set refuse while the BGP speaker is on: an
+// attached segment's local_pe_src_addr, or a DF, that no PE can name in an
+// RT4. Such a segment was saved while BGP was off, where the static DF check
+// compares bytes only; it stays as it is. Caller holds mu.
+func (s *EthernetSegments) warnAddrsElectionCannotUseLocked() {
+	if s.store == nil {
+		return
+	}
+	for _, r := range s.store.EthernetSegments() {
+		if r.LocalAttached {
+			s.warnAddrElectionCannotUse(r.ESI, "local_pe_src_addr", r.LocalPeSrcAddr)
+		}
+		if r.DfPeSrcAddr != "" {
+			s.warnAddrElectionCannotUse(r.ESI, "df_pe_src_addr", r.DfPeSrcAddr)
+		}
+	}
+}
+
+func (s *EthernetSegments) warnAddrElectionCannotUse(esi, field, addr string) {
+	if _, err := bgp.ValidateIPv6NextHop(addr); err != nil {
+		s.logger.Warn("Ethernet Segment in the state file has an address BGP DF election cannot use; no PE can name it in an RT4, so more than one PE or none may be the DF (create the segment again with a routable IPv6 address)",
+			zap.String("esi", esi), zap.String("field", field), zap.String("addr", addr))
+	}
 }
 
 // recordLocked keeps what the operator gave esi: its DF (all-zero is none)
@@ -368,7 +410,11 @@ func (s *EthernetSegments) setDFEntry(esi [bpf.ESILen]byte, df [bpf.IPv6AddrLen]
 // attached, so a circuit's first frame meets its segment's split-horizon
 // and DF checks, and the BGP DF election finds the local attachment from the
 // first RT4. A segment names no interface and is restored as it was; the
-// circuits on it follow their own interfaces (L2Circuits.restore). A record
+// circuits on it follow their own interfaces (L2Circuits.restore). The map
+// is pinned with pin_maps, so an entry no record has is removed: the map
+// then holds the state file's segments only, as when it was not pinned.
+// With keepEarlierDF, an attached segment whose entry the earlier run left
+// as its record restores it keeps the DF in the map (see KeptDF). A record
 // that does not decode, two records of one ESI and a map write that fails
 // stop the start.
 func (s *EthernetSegments) restore() error {
@@ -393,18 +439,81 @@ func (s *EthernetSegments) restore() error {
 				zap.String("esi", r.ESI), zap.Error(err))
 		}
 	}
+	if err := s.removeUnrecordedLocked(seen); err != nil {
+		return err
+	}
 	for _, r := range recs {
 		esi, entry, _ := SegmentEntry(r)
+		// The operator's DF is the record's, not one restore keeps.
+		operatorDF := entry.DfPeSrcAddr
+		if s.keepEarlierDF && s.keepDFLocked(esi, entry) {
+			s.kept = append(s.kept, esi)
+		}
 		if err := s.maps.CreateEsi(esi, entry); err != nil {
 			return fmt.Errorf("restore the Ethernet Segment %s: %w", r.ESI, err)
 		}
-		s.recordLocked(esi, entry.DfPeSrcAddr, r.RD)
+		s.recordLocked(esi, operatorDF, r.RD)
 		if entry.RedundancyMode == uint8(v1.EsiRedundancyMode_ESI_REDUNDANCY_MODE_SINGLE_ACTIVE) {
 			s.logger.Warn(SingleActiveWarning, zap.String("esi", r.ESI))
 		}
 	}
 	if len(recs) > 0 {
-		s.logger.Info("Ethernet Segments restored from the state file", zap.Int("segments", len(recs)))
+		s.logger.Info("Ethernet Segments restored from the state file",
+			zap.Int("segments", len(recs)), zap.Int("earlier_df_kept", len(s.kept)))
 	}
 	return nil
+}
+
+// removeUnrecordedLocked removes the entries of esi_map whose ESI is not in
+// recorded: an earlier run's create that was not saved, or a segment of a
+// state file that was replaced. Caller holds mu.
+func (s *EthernetSegments) removeUnrecordedLocked(recorded map[[bpf.ESILen]byte]bool) error {
+	l, ok := s.maps.(esiLister)
+	if !ok {
+		return nil
+	}
+	entries, err := l.ListEsi()
+	if err != nil {
+		return fmt.Errorf("list the Ethernet Segments in esi_map: %w", err)
+	}
+	for esi := range entries {
+		if recorded[esi] {
+			continue
+		}
+		if err := s.maps.DeleteEsi(esi); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("remove the Ethernet Segment %s the state file does not have: %w", bpf.FormatESI(esi), err)
+		}
+	}
+	return nil
+}
+
+// keepDFLocked gives entry the DF esi_map holds for esi when the segment
+// is attached and the map's entry is entry but for its DF, and reports
+// whether it did. Caller holds mu.
+func (s *EthernetSegments) keepDFLocked(esi [bpf.ESILen]byte, entry *bpf.EsiEntry) bool {
+	if entry.LocalAttached == 0 {
+		return false
+	}
+	prev, err := s.maps.GetEsi(esi)
+	if err != nil {
+		return false
+	}
+	same := *prev
+	same.DfPeSrcAddr = entry.DfPeSrcAddr
+	if same != *entry {
+		return false
+	}
+	entry.DfPeSrcAddr = prev.DfPeSrcAddr
+	return true
+}
+
+// KeptDF returns the attached segments whose DF restore kept as the earlier
+// run left it in esi_map, under graceful restart. BGP DF election keeps it,
+// and the members the earlier run left in esi_peer_map, until the first
+// End-of-RIB for EVPN or the restart sweep (apply.Applier.KeepEarlierDF):
+// until then the RT4s it would elect from may not all be back.
+func (s *EthernetSegments) KeptDF() [][bpf.ESILen]byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.kept)
 }

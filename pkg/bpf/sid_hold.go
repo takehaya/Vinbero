@@ -263,9 +263,10 @@ type sidInstall struct {
 	key          *LpmKeyV6
 	owner        OwnerTag
 	row          sidIdentRow
-	named        bool // the install names an identity
-	writeRow     bool // a row naming the caller is to be written
-	dropRow      bool // a row names someone else: an identity change, or a row a crash left
+	named        bool        // the install names an identity
+	writeRow     bool        // a row naming the caller is to be written
+	dropRow      bool        // a row names someone else: an identity change, or a row a crash left
+	droppedRow   sidIdentRow // the row dropRow deletes, put back while the old entry stays
 	newKey       bool
 	live         bool             // a live entry is there: old
 	old          SidFunctionEntry // put back when its owner row cannot be written
@@ -292,7 +293,7 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 	if err != nil {
 		return nil, err
 	}
-	held := exists && cur == heldSidEntry
+	held := m.sidHeldLocked(key, cur, exists)
 	// A held key, at the key or covering it, refuses everyone its row does
 	// not name before the owner check: an owner row a removal left there
 	// means nothing (H5).
@@ -314,11 +315,29 @@ func (m *MapOperations) planSidInstall(key *LpmKeyV6, owner OwnerTag, id sidhold
 		if m.sidHoldTime > 0 && hasRow && !(row.owner() == OwnerRPC && owner == OwnerRPC) {
 			return nil, &SIDHeldError{Prefix: lpmKeyV6ToString(key), Owner: row.owner(), Identity: row.identity()}
 		}
-		p.dropRow, p.superseded, p.live, p.old = hasRow, cur.AuxIndex, true, cur
+		p.dropRow, p.droppedRow, p.superseded, p.live, p.old = hasRow, row, cur.AuxIndex, true, cur
 	default: // a row here was left by a crash: it goes first, so it can never name the new SID
 		p.newKey, p.dropRow = true, hasRow
 	}
 	return p, nil
+}
+
+// sidHeldLocked reports whether key, whose exact entry is cur (exists), is
+// held: its entry is the held marker, or it has no entry and its hold is
+// kept, after a take-back lost the marker (putSidEntry: the new entry and
+// the marker were both refused after the delete). Such a hold keeps its row
+// and its time, refuses installs at it and removals as a marker does, keeps
+// allocations away (SidAddressUsable: the index of the keys keeps the key
+// while the hold lasts, putSidKey), and is listed and released. Packets
+// to it find a covering entry or none, an install of a covering prefix is
+// not refused (coveringHold would have to read the map for every hold under
+// it), and a restart, which finds holds by their marker, ends it.
+func (m *MapOperations) sidHeldLocked(key *LpmKeyV6, cur SidFunctionEntry, exists bool) bool {
+	if exists {
+		return cur == heldSidEntry
+	}
+	_, kept := m.sidHolds[*key]
+	return kept
 }
 
 // coveringHold refuses an install under a held key of another identity.
@@ -365,15 +384,30 @@ func (m *MapOperations) SidAddressUsable(fn netip.Prefix, owner OwnerTag, id sid
 		return fmt.Errorf("failed to read the SID function keys: %w", err)
 	}
 	for _, key := range keys.Subnets(sidKeyPrefix(rng)) {
-		var entry SidFunctionEntry
-		if err := m.objs.SidFunctionMap.Lookup(&key, &entry); err != nil {
-			return fmt.Errorf("failed to read SID function %s: %w", lpmKeyV6ToString(&key), err)
+		held, err := m.sidKeyHeldLocked(&key)
+		if err != nil {
+			return err
 		}
-		if err := m.refuseUnlessNamed(&key, want, named, entry == heldSidEntry); err != nil {
+		if err := m.refuseUnlessNamed(&key, want, named, held); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// sidKeyHeldLocked reports whether key, a key of the index (sidKeysLocked),
+// is held. A key whose hold is kept is held without a read of the map: it
+// may have no entry (sidHeldLocked), and a lookup of it would answer with a
+// covering SID's entry. The caller holds sidLifecycle.
+func (m *MapOperations) sidKeyHeldLocked(key *LpmKeyV6) (bool, error) {
+	if _, kept := m.sidHolds[*key]; kept {
+		return true, nil
+	}
+	var entry SidFunctionEntry
+	if err := m.objs.SidFunctionMap.Lookup(key, &entry); err != nil {
+		return false, fmt.Errorf("failed to read SID function %s: %w", lpmKeyV6ToString(key), err)
+	}
+	return entry == heldSidEntry, nil
 }
 
 // refuseUnlessNamed returns the SIDHeldError of key unless its row names
@@ -417,7 +451,9 @@ func (m *MapOperations) heldError(key *LpmKeyV6, row sidIdentRow, hasRow bool) e
 // writeSidInstall writes p with entry: a row already at the key that names
 // someone else goes first, then a new key's row ahead, the owner row and the
 // entry (writeOwnerAndEntry), and an existing key's row behind. Rows this
-// install added go again when it fails; no failure deletes an entry.
+// install added go again when it fails, and a row it deleted comes back
+// while the live entry it named is still there; no failure deletes an entry.
+// The row goes first so that a crash cannot leave it naming the new entry.
 func (m *MapOperations) writeSidInstall(p *sidInstall, entry *SidFunctionEntry) error {
 	if p.dropRow {
 		if err := m.deleteSidIdentRow(p.key); err != nil {
@@ -439,6 +475,7 @@ func (m *MapOperations) writeSidInstall(p *sidInstall, entry *SidFunctionEntry) 
 		if rowAdded {
 			_ = m.deleteSidIdentRow(p.key)
 		}
+		m.restoreDroppedRow(p)
 		var w sidWriteError
 		if errors.As(err, &w) {
 			return m.sidCapacityError(w.what, w.err)
@@ -452,6 +489,26 @@ func (m *MapOperations) writeSidInstall(p *sidInstall, entry *SidFunctionEntry) 
 		}
 	}
 	return nil
+}
+
+// restoreDroppedRow puts back the identity row a failed install of p deleted
+// in front of a live entry that is still there, so that entry keeps its
+// identity: its removal holds it for its owner, who can install over it.
+func (m *MapOperations) restoreDroppedRow(p *sidInstall) {
+	if !p.dropRow || !p.live {
+		return
+	}
+	cur, exists, err := m.exactSidFunctionEntry(p.key)
+	if err == nil && (!exists || cur != p.old) {
+		return // the entry is not the one the row named
+	}
+	if err == nil {
+		err = m.sidIdents.Put(p.key, &p.droppedRow)
+	}
+	if err != nil {
+		m.sidLog().Warn("SID identity not put back after a failed install; the SID is unknown",
+			zap.String("prefix", lpmKeyV6ToString(p.key)), zap.Error(err))
+	}
 }
 
 // writeOwnerAndEntry writes the caller's owner row, unless it is there, and
@@ -496,18 +553,25 @@ func (m *MapOperations) writeOwnerAndEntry(p *sidInstall, entry *SidFunctionEntr
 }
 
 // putSidEntry writes the entry of an install or an in-place change
-// (sidPutFault lets tests fail it).
+// (sidPutFault lets tests fail it). A full map on an older kernel takes the
+// change of a live key by a delete and a write (putLPM); if neither the new
+// entry nor the old one can be written after the delete, the key has no
+// entry, and the aux index the old one referred to is freed by
+// ReleaseDueAux. The caller holds sidLifecycle.
 func (m *MapOperations) putSidEntry(key *LpmKeyV6, e *SidFunctionEntry) error {
 	if m.sidPutFault != nil {
 		if err := m.sidPutFault(e); err != nil {
 			return err
 		}
 	}
-	if err := m.objs.SidFunctionMap.Put(key, e); err != nil {
-		return err
+	lost, err := m.putSidKey(key, e, true)
+	if lost {
+		m.auxCollectPending = true
+		m.sidLog().Error("SID entry or held marker removed: the full sid_function_map took neither the new entry nor the old one back",
+			zap.String("prefix", lpmKeyV6ToString(key)), zap.Error(err))
+		err = fmt.Errorf("%w (the key has no entry now: its old one could not be put back)", err)
 	}
-	m.sidKeyPut(key)
-	return nil
+	return err
 }
 
 // auxReferencedAt reads the entry now at key and reports whether it refers
@@ -535,18 +599,42 @@ func (e sidWriteError) Error() string { return e.what + ": " + e.err.Error() }
 // holdSidLocked replaces the live entry cur at key by the held marker and
 // starts its hold; the identity row stays. Steps after the marker that fail
 // are logged; an aux index whose grant is not withdrawn stays allocated and
-// is tried again by ReleaseDueAux.
-func (m *MapOperations) holdSidLocked(key *LpmKeyV6, cur SidFunctionEntry) error {
-	if err := m.objs.SidFunctionMap.Put(key, &heldSidEntry); err != nil {
-		return fmt.Errorf("hold SID function entry: %w", err)
+// is tried again by ReleaseDueAux. A full map on an older kernel takes the
+// marker by a delete and a write (putLPM); when the write fails after the
+// delete, the SID is removed without a hold (unheldSidLocked). gone reports
+// that the live entry is no longer there, also with an error.
+func (m *MapOperations) holdSidLocked(key *LpmKeyV6, cur SidFunctionEntry) (gone bool, err error) {
+	lost, err := m.putSidKey(key, &heldSidEntry, false)
+	if lost {
+		return true, m.unheldSidLocked(key, cur, err)
 	}
-	m.sidKeyPut(key)
+	if err != nil {
+		return false, fmt.Errorf("hold SID function entry: %w", err)
+	}
 	m.sidHolds[*key] = m.sidNow().Add(m.sidHoldTime)
 	// H15: under the SID lock, the marker write that just succeeded is the
 	// read of the entry; it no longer refers to this index.
 	m.releaseAux(key, uint32(cur.AuxIndex))
 	if err := m.sidFunctionOwners.Delete(key); err != nil {
 		m.sidLog().Warn("SID held; cleanup incomplete", zap.String("prefix", lpmKeyV6ToString(key)), zap.Error(err))
+	}
+	return true, nil
+}
+
+// unheldSidLocked finishes the removal of the live entry cur, whose key
+// holdSidLocked deleted but could not write the held marker at (err): as a
+// removal without a hold, it releases the aux index and deletes the owner
+// and identity rows. A failed owner-row delete is returned, as a plain
+// removal returns it, so the caller can try the removal again.
+func (m *MapOperations) unheldSidLocked(key *LpmKeyV6, cur SidFunctionEntry, err error) error {
+	m.sidLog().Warn("SID removed without a hold: the held marker could not be written",
+		zap.String("prefix", lpmKeyV6ToString(key)), zap.Error(err))
+	m.releaseAux(key, uint32(cur.AuxIndex))
+	if err := m.deleteSidOwnerRow(key); err != nil {
+		return fmt.Errorf("failed to delete SID function owner: %w", err)
+	}
+	if err := m.deleteSidIdentRow(key); err != nil {
+		m.sidLog().Warn("SID identity row left after a removal", zap.String("prefix", lpmKeyV6ToString(key)), zap.Error(err))
 	}
 	return nil
 }
@@ -572,8 +660,8 @@ func (m *MapOperations) endSidHoldLocked(key *LpmKeyV6) error {
 		if err := deleteMapKey(m.objs.SidFunctionMap, key); err != nil {
 			return fmt.Errorf("delete held SID: %w", err)
 		}
-		m.sidKeyDeleted(key)
 	}
+	m.sidKeyDeleted(key) // also a hold without its marker, kept in the index
 	delete(m.sidHolds, *key)
 	return m.deleteSidIdentRow(key)
 }
@@ -590,7 +678,7 @@ func (m *MapOperations) ReleaseSidHold(prefix string) error {
 	if err != nil {
 		return err
 	}
-	if !exists || cur != heldSidEntry {
+	if !m.sidHeldLocked(key, cur, exists) {
 		return fmt.Errorf("%w: %s", ErrSIDNotHeld, prefix)
 	}
 	row, _, _ := m.sidIdentRow(key)
@@ -603,9 +691,14 @@ func (m *MapOperations) ReleaseSidHold(prefix string) error {
 func (m *MapOperations) ListSidHolds() ([]SidHold, error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
-	held, _, err := m.scanSidKeys()
+	held, all, err := m.scanSidKeys()
 	if err != nil {
 		return nil, err
+	}
+	for key := range m.sidHolds {
+		if _, ok := all[key]; !ok { // a hold without its marker (sidHeldLocked)
+			held = append(held, key)
+		}
 	}
 	out := make([]SidHold, 0, len(held))
 	for _, key := range held {

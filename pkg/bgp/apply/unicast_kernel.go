@@ -64,6 +64,9 @@ func (a *Applier) kernelRoutesChanged(c netlinkwatch.MainRouteChanges) error {
 	written, failed := 0, 0
 	var example error
 	count := func(p netip.Prefix, wrote bool, err error) {
+		if errors.Is(err, errAwaitingCopy) {
+			return // written again once the copy of the main table is filled
+		}
 		if err != nil {
 			failed++
 			example = fmt.Errorf("%s: %w", p, err)
@@ -238,6 +241,7 @@ func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, er
 		if hop == nh {
 			break
 		}
+		waits := a.unicast.waits(hop)
 		r, via, err := a.buildUnicastRoute(p, hop)
 		if err != nil {
 			refused = append(refused, fmt.Errorf("next hop %s: %w", hop, err))
@@ -251,13 +255,14 @@ func (a *Applier) moveToPreferredLocked(p netip.Prefix, nh netip.Addr) (bool, er
 			a.unicast.setGateways(p, tried)
 			return true, nil
 		case gatewayRefused(err):
-			refused = append(refused, fmt.Errorf("next hop %s: %w", hop, err))
+			refused = append(refused, refusal(hop, err, waits))
 		default: // what the kernel holds is not known any more
 			err = a.writeUnicastLocked(p)
 			return err == nil, err
 		}
 	}
 	a.unicast.setGateways(p, tried)
+	a.unwarnedRefusedLocked(p, nh, refused)
 	return false, nil
 }
 

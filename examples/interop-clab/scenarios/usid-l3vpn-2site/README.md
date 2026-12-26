@@ -4,7 +4,8 @@
 
 The uSID (NEXT-C-SID F3216, RFC 9800) variant of
 [`l3vpn-2site`](../l3vpn-2site/): both PEs use uSID locators — FRR with
-`format usid-f3216`, Vinbero with a `--behavior usid` locator. It
+`format usid-f3216`, Vinbero with `behavior: usid` under `bgp.locators` in
+`vinbero.yml`. It
 verifies the **control plane** — micro-SID VPN routes carrying the RFC
 9252 SID Structure 32/16/16/0 (FRR still transposes the function uSID
 into the VPN label; Vinbero folds it back), and Vinbero recognizing the
@@ -63,11 +64,14 @@ Container images are shared across the interop-clab library in
 This scenario has no VRF binding with import route targets, so every
 received VPN route is accepted (default-allow) and installed in the global
 VRF. The CE port (`eth2`) has no access circuit, so its packets are looked up
-in the global VRF too. `test.sh` checks the routes there: `headend-v4 list --vrf global`. To run it
-as a tenant VRF instead, the CE port needs an access circuit of the VRF
-(`vbctl vrf ac-add`) and the VRF a binding that imports the routes' route
-targets; the routes are then installed in that VRF only, and no packet of
-the global VRF reaches them.
+in the global VRF too. `test.sh` checks the routes there (`headend-v4 list --vrf global`).
+
+To run as a tenant VRF instead:
+
+1. Make the CE port (`eth2`) an access circuit of the VRF (`vbctl vrf ac-add`).
+2. Bind the VRF to import the routes' route targets (`vbctl vrf-bgp bind`), so
+   the routes are installed in that VRF only and packets in the global VRF do
+   not reach them.
 
 ## Run
 
@@ -116,8 +120,13 @@ precondition before pinging — a slow settle cannot cause a spurious
   terminator and both FRR and Vinbero refuse it in uSID mode).
 - XDP attaches in **generic** mode — containerlab veth links have no
   native XDP.
-- The `core/`, `frr/` and `vinbero/` `start.sh` scripts and `frr/frr.conf`
-  carry the remaining setup glue — VRF creation order, source-locator
-  registration, loopback-sourced iBGP, the static `fd00:100:1::/48` route
-  (in `frr.conf`) that FRR validates the SRv6 service SID against,
-  `net.vrf.strict_mode` — documented in their inline comments.
+- `vinbero/vinbero.yml` declares the source locator `LOC1` (`behavior: usid`)
+  under `bgp.locators`, so it is registered at startup and FRR's first routes
+  are installed as they arrive. Creating it over RPC in `start.sh` would work
+  too: registering the source locator installs the routes received while it
+  was missing, within that RPC. The
+  `core/`, `frr/` and `vinbero/` `start.sh` scripts and `frr/frr.conf` carry
+  the remaining setup glue — VRF creation order, loopback-sourced iBGP, the
+  static `fd00:100:1::/48` route (in `frr.conf`) that FRR validates the SRv6
+  service SID against, and `net.vrf.strict_mode` — documented in their inline
+  comments.

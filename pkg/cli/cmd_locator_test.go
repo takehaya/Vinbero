@@ -8,6 +8,7 @@ import (
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/api/vinbero/v1/vinberov1connect"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestLocatorCreateRequest(t *testing.T) {
@@ -18,12 +19,25 @@ func TestLocatorCreateRequest(t *testing.T) {
 		return &v1.LocatorCreateRequest{Locators: []*v1.Locator{l}}
 	}
 	checkRequests(t, []fakeRPC{create}, []requestCase{
-		// Help: --behavior classic, auto range 0x10..0xFFFE, no argument bits.
+		// Help: --behavior classic, no argument bits, and no auto range, so
+		// that the daemon picks the default of the behavior.
 		{name: "defaults", args: base,
-			want: loc(&v1.Locator{Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_CLASSIC, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xFFFE})},
+			want: loc(&v1.Locator{Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_CLASSIC})},
+		{name: "uSID without an auto range leaves both bounds unset",
+			args: append(base, "--behavior", "usid"),
+			want: loc(&v1.Locator{Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_USID})},
+		{name: "only the end keeps the start at 0x10",
+			args: append(base, "--function-auto-end", "0x1ff"),
+			want: loc(&v1.Locator{Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_CLASSIC, FunctionAutoStart: proto.Uint32(0x10), FunctionAutoEnd: proto.Uint32(0x1ff)})},
+		{name: "only the start keeps the end at 0xFFFE",
+			args: append(base, "--behavior", "usid", "--function-auto-start", "0x100"),
+			want: loc(&v1.Locator{Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_USID, FunctionAutoStart: proto.Uint32(0x100), FunctionAutoEnd: proto.Uint32(0xFFFE)})},
+		{name: "an explicit 0 and 0 is sent",
+			args: append(base, "--function-auto-start", "0", "--function-auto-end", "0"),
+			want: loc(&v1.Locator{Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_CLASSIC, FunctionAutoStart: proto.Uint32(0), FunctionAutoEnd: proto.Uint32(0)})},
 		{name: "uSID with argument bits and an auto range",
 			args: append(base, "--behavior", "usid", "--argument-len", "64", "--function-auto-start", "0x100", "--function-auto-end", "0x1ff"),
-			want: loc(&v1.Locator{Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_USID, ArgumentLen: 64, FunctionAutoStart: 0x100, FunctionAutoEnd: 0x1ff})},
+			want: loc(&v1.Locator{Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_USID, ArgumentLen: 64, FunctionAutoStart: proto.Uint32(0x100), FunctionAutoEnd: proto.Uint32(0x1ff)})},
 	})
 	checkRejected(t, create, []rejectCase{
 		{name: "unknown behavior", args: append(base, "--behavior", "flat"), wantErr: "unknown value: flat"},
@@ -60,8 +74,8 @@ func TestLocatorDelete(t *testing.T) {
 
 func TestLocatorListAndGet(t *testing.T) {
 	locs := []*v1.Locator{
-		{Name: "LOC1", Prefix: "fd00:1:1::/48", Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_CLASSIC, BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe},
-		{Name: "LOC2", Prefix: "fd00:2::/48", Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_USID, BlockLen: 32, NodeLen: 16, FunctionLen: 16, FunctionAutoStart: 0xe000, FunctionAutoEnd: 0xffff},
+		{Name: "LOC1", Prefix: "fd00:1:1::/48", Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_CLASSIC, BlockLen: 32, NodeLen: 16, FunctionLen: 16, ArgumentLen: 64, FunctionAutoStart: proto.Uint32(0x10), FunctionAutoEnd: proto.Uint32(0xfffe)},
+		{Name: "LOC2", Prefix: "fd00:2::/48", Behavior: v1.LocatorBehaviorMode_LOCATOR_BEHAVIOR_MODE_USID, BlockLen: 32, NodeLen: 16, FunctionLen: 16, FunctionAutoStart: proto.Uint32(0xe000), FunctionAutoEnd: proto.Uint32(0xffff)},
 	}
 	list := &rpc[v1.LocatorListRequest, v1.LocatorListResponse]{procedure: vinberov1connect.LocatorServiceLocatorListProcedure, resp: &v1.LocatorListResponse{Locators: locs}}
 	get := &rpc[v1.LocatorGetRequest, v1.LocatorGetResponse]{procedure: vinberov1connect.LocatorServiceLocatorGetProcedure, resp: &v1.LocatorGetResponse{Locator: locs[0]}}

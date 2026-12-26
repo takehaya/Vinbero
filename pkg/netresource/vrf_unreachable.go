@@ -6,6 +6,7 @@ import (
 	"net"
 	"slices"
 
+	"github.com/takehaya/vinbero/pkg/netlinksub"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -52,8 +53,10 @@ func unreachableDefault(tableID uint32, family string) *netlink.Route {
 // different route and stays the one lookups use, and a route already at this
 // metric (the operator's own unreachable default, or one added before a
 // restart) is kept as it is and not counted as added. A host without IPv6
-// (ipv6.disable=1) gets the IPv4 route only, with one log line. Its only
-// callers, the create and the adopt, run checkTable first.
+// (ipv6.disable=1) gets the IPv4 route only, with one log line. On a
+// failure the routes it added are removed again, and it returns those whose
+// removal failed, which are still Vinbero's. Its only callers, the create and
+// the adopt, run checkTable first.
 func (m *ResourceManager) ensureUnreachableDefault(tableID uint32) ([]string, error) {
 	if m.tablesOpen {
 		return nil, nil
@@ -75,20 +78,35 @@ func (m *ResourceManager) ensureUnreachableDefault(tableID uint32) ([]string, er
 					zap.Uint32("table_id", tableID))
 			}
 		default:
-			_ = m.removeUnreachableFamilies(tableID, added) // a failure is logged there
-			return nil, fmt.Errorf("add unreachable default %s to table %d: %w", r.Dst, tableID, err)
+			left := m.removeFamiliesLeft(tableID, added)
+			return left, fmt.Errorf("add unreachable default %s to table %d: %w", r.Dst, tableID, err)
 		}
 	}
 	return added, nil
 }
 
 // removeUnreachableFamilies removes the unreachable defaults of the given
-// families from the table. One already gone is not an error; any other
-// failure is logged and returned.
+// families from the table. One already gone is not an error, and neither is
+// an IPv6 default at the metric that is not an unreachable route: the kernel
+// does not compare the type of an IPv6 route it deletes, so that route, put
+// there in place of the unreachable default, is looked up and left alone
+// (ipv6UnreachableAtMetric). Any other failure is logged and returned.
 func (m *ResourceManager) removeUnreachableFamilies(tableID uint32, families []string) error {
 	var errs []error
 	for _, family := range families {
 		r := unreachableDefault(tableID, family)
+		if family == familyIPv6 {
+			there, err := m.ipv6UnreachableAtMetric(tableID)
+			if err != nil {
+				m.logger.Warn("cannot remove an unreachable default",
+					zap.Uint32("table_id", tableID), zap.String("family", family), zap.Error(err))
+				errs = append(errs, fmt.Errorf("remove unreachable default %s from table %d: %w", r.Dst, tableID, err))
+				continue
+			}
+			if !there {
+				continue
+			}
+		}
 		if err := routeDel(r); err != nil && !errors.Is(err, unix.ESRCH) {
 			m.logger.Warn("cannot remove an unreachable default",
 				zap.Uint32("table_id", tableID), zap.String("family", family), zap.Error(err))
@@ -96,6 +114,124 @@ func (m *ResourceManager) removeUnreachableFamilies(tableID uint32, families []s
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// removeFamiliesLeft removes the unreachable defaults of the given families
+// from the table, one family at a time, and returns the families whose
+// removal failed (logged by removeUnreachableFamilies): their routes are
+// still in the table and still Vinbero's.
+func (m *ResourceManager) removeFamiliesLeft(tableID uint32, families []string) []string {
+	left, _ := m.removeFamiliesLeftErr(tableID, families)
+	return left
+}
+
+// removeFamiliesLeftErr is removeFamiliesLeft with the removals' errors,
+// joined.
+func (m *ResourceManager) removeFamiliesLeftErr(tableID uint32, families []string) ([]string, error) {
+	var left []string
+	var errs []error
+	for _, f := range families {
+		if err := m.removeUnreachableFamilies(tableID, []string{f}); err != nil {
+			left = append(left, f)
+			errs = append(errs, err)
+		}
+	}
+	return left, errors.Join(errs...)
+}
+
+// listTableRoutesNoEncap lists one family of a table's routes, the table
+// only (netlinksub.ListTableRoutesNoEncap); tests replace it.
+var listTableRoutesNoEncap = netlinksub.ListTableRoutesNoEncap
+
+// ipv6UnreachableAtMetric reports whether the IPv6 default of the table at
+// the unreachable default's metric and protocol is an unreachable route. It
+// is false when there is none, and false with an info line when another
+// route is there: the operator's, which a delete must not take. It reads the
+// table's IPv6 routes, once per removal: a removal comes with a delete, an
+// opt-out or a table held open, not with a route.
+func (m *ResourceManager) ipv6UnreachableAtMetric(table uint32) (bool, error) {
+	routes, err := defaultsAtMetric(table, netlink.FAMILY_V6)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range routes {
+		if r.Protocol != unix.RTPROT_BOOT {
+			continue
+		}
+		if r.Type == unix.RTN_UNREACHABLE {
+			return true, nil
+		}
+		m.logger.Info("the IPv6 default at the unreachable default's metric is another route; it is left in the table",
+			zap.Uint32("table_id", table), zap.Int("type", r.Type))
+		return false, nil
+	}
+	return false, nil
+}
+
+// defaultsAtMetric returns the default routes of family in table at the
+// unreachable default's metric, of any protocol and type. It reads that
+// family of the table's routes. No such table, or no such family on the
+// host, has none.
+func defaultsAtMetric(table uint32, family int) ([]netlink.Route, error) {
+	var routes []netlink.Route
+	var err error
+	for range dumpAttempts {
+		if routes, err = listTableRoutesNoEncap(family, table); !errors.Is(err, netlink.ErrDumpInterrupted) {
+			break
+		}
+	}
+	switch {
+	case errors.Is(err, unix.ENOENT), errors.Is(err, unix.EOPNOTSUPP), errors.Is(err, unix.EAFNOSUPPORT):
+		return nil, nil
+	case err != nil:
+		name := "IPv4"
+		if family == netlink.FAMILY_V6 {
+			name = "IPv6"
+		}
+		return nil, fmt.Errorf("list the %s routes of table %d: %w", name, table, err)
+	}
+	var out []netlink.Route
+	for _, r := range routes {
+		if r.Priority != unreachableDefaultMetric {
+			continue
+		}
+		if r.Dst != nil {
+			if ones, _ := r.Dst.Mask.Size(); ones != 0 {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+// familiesTableLacks returns the families of families for which table holds
+// no default route at the unreachable default's metric (defaultsAtMetric).
+// The add of a family the table holds one for finds it there and does not
+// make it Vinbero's, so that family is not marked pending: after a crash the
+// next start would count the route there, the operator's, as Vinbero's. A
+// family whose routes cannot be read is returned, as a lacking one is, with
+// a warning. It reads each family of the table once.
+func (m *ResourceManager) familiesTableLacks(table uint32, families []string) []string {
+	var out []string
+	for _, f := range families {
+		family := netlink.FAMILY_V4
+		if f == familyIPv6 {
+			family = netlink.FAMILY_V6
+		}
+		routes, err := defaultsAtMetric(table, family)
+		// A route with a TOS does not meet the add, which has none.
+		routes = slices.DeleteFunc(routes, func(r netlink.Route) bool { return r.Tos != 0 })
+		if err != nil {
+			m.logger.Warn("cannot read a VRF table before adding its unreachable default; the route is recorded as pending, and if vinberod ends before the VRF's record is saved, the next start counts a route already there as Vinbero's",
+				zap.Uint32("table_id", table), zap.String("family", f), zap.Error(err))
+		}
+		if err == nil && len(routes) > 0 {
+			continue
+		}
+		out = append(out, f)
+	}
+	return out
 }
 
 // listVrfDevices returns the kernel's VRF devices; tests replace it.
@@ -114,7 +250,21 @@ var listVrfDevices = func() ([]*netlink.Vrf, error) {
 }
 
 // releaseUnreachableLocked gives up the routes the VRF at idx added, for a
-// delete or for an opt-out. Other users of the table decide what happens to
+// delete or for an opt-out (releaseRoutesLocked). The record at idx no
+// longer lists them afterwards, except the families whose removal failed.
+// Callers hold m.mu.
+func (m *ResourceManager) releaseUnreachableLocked(idx int) error {
+	v := &m.state.VRFs[idx]
+	if len(v.UnreachableDefaultAdded) == 0 {
+		return nil
+	}
+	left, err := m.releaseRoutesLocked(v.Name, v.TableID, v.UnreachableDefaultAdded)
+	v.UnreachableDefaultAdded = left
+	return err
+}
+
+// releaseRoutesLocked gives up the families of table's unreachable default
+// that the VRF name owns. Other users of the table decide what happens to
 // them:
 //
 //   - another tracked VRF on the table that did not opt out still wants the
@@ -124,44 +274,35 @@ var listVrfDevices = func() ([]*netlink.Vrf, error) {
 //     Vinbero's;
 //   - otherwise they are removed.
 //
-// The record at idx no longer lists them afterwards, unless the removal
-// failed. Callers hold m.mu.
-func (m *ResourceManager) releaseUnreachableLocked(idx int) error {
-	v := &m.state.VRFs[idx]
-	if len(v.UnreachableDefaultAdded) == 0 {
-		return nil
-	}
+// It returns the families that are still name's: those whose removal
+// failed, or all of them when the VRF devices cannot be listed, with the
+// error. Callers hold m.mu.
+func (m *ResourceManager) releaseRoutesLocked(name string, table uint32, families []string) ([]string, error) {
 	for i := range m.state.VRFs {
 		o := &m.state.VRFs[i]
-		if !m.tablesOpen && i != idx && o.TableID == v.TableID && !o.OptedOut() {
-			o.addUnreachableFamilies(v.UnreachableDefaultAdded)
+		if !m.tablesOpen && o.Name != name && o.TableID == table && !o.OptedOut() {
+			o.addUnreachableFamilies(families)
 			m.logger.Info("unreachable default stays: another VRF uses the table",
-				zap.String("vrf", v.Name), zap.String("kept_for", o.Name), zap.Uint32("table_id", v.TableID))
-			v.UnreachableDefaultAdded = nil
-			return nil
+				zap.String("vrf", name), zap.String("kept_for", o.Name), zap.Uint32("table_id", table))
+			return nil, nil
 		}
 	}
 	devices, err := listVrfDevices()
 	if err != nil {
-		return fmt.Errorf("list VRF devices: %w", err)
+		return families, fmt.Errorf("list VRF devices: %w", err)
 	}
 	for _, d := range devices {
-		if d.Table != v.TableID || d.Attrs().Name == v.Name {
+		if d.Table != table || d.Attrs().Name == name {
 			continue
 		}
 		if slices.ContainsFunc(m.state.VRFs, func(t ManagedVrf) bool { return t.Name == d.Attrs().Name }) {
 			continue // tracked, and opted out (checked above)
 		}
 		m.logger.Info("unreachable default stays: a VRF device Vinbero does not manage uses the table",
-			zap.String("vrf", v.Name), zap.String("device", d.Attrs().Name), zap.Uint32("table_id", v.TableID))
-		v.UnreachableDefaultAdded = nil
-		return nil
+			zap.String("vrf", name), zap.String("device", d.Attrs().Name), zap.Uint32("table_id", table))
+		return nil, nil
 	}
-	if err := m.removeUnreachableFamilies(v.TableID, v.UnreachableDefaultAdded); err != nil {
-		return err
-	}
-	v.UnreachableDefaultAdded = nil
-	return nil
+	return m.removeFamiliesLeftErr(table, families)
 }
 
 // checkUnreachableDefault refuses a create that asks a tracked VRF for the
@@ -470,8 +611,12 @@ func (m *ResourceManager) recordTableOpened(table uint32, c L2CircuitOnTable, fa
 }
 
 // listTableRoutes lists a table's routes of one family; tests replace it.
+// It reads only what says where a route sends a packet
+// (netlinksub.ListTableRoutesNoEncap), so a route on the host whose
+// encapsulation the netlink library cannot decode, such as a seg6 one with
+// an HMAC TLV, does not fail the listing.
 var listTableRoutes = func(table uint32, family int) ([]netlink.Route, error) {
-	return netlink.RouteListFiltered(family, &netlink.Route{Table: int(table)}, netlink.RT_FILTER_TABLE)
+	return netlinksub.ListTableRoutesNoEncap(family, table)
 }
 
 // dumpAttempts is how many times a route dump the kernel interrupted (a
@@ -496,6 +641,9 @@ func listTableRoutesRetried(table uint32, family int) ([]netlink.Route, error) {
 func unreachableDefaultLeft(table uint32) error {
 	for _, family := range []int{netlink.FAMILY_V4, netlink.FAMILY_V6} {
 		routes, err := listTableRoutesRetried(table, family)
+		if errors.Is(err, unix.ENOENT) {
+			continue // no such table
+		}
 		if err != nil {
 			if family == netlink.FAMILY_V6 && (errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EAFNOSUPPORT)) {
 				continue // no IPv6 on the host
@@ -506,7 +654,10 @@ func unreachableDefaultLeft(table uint32) error {
 			if r.Type != unix.RTN_UNREACHABLE {
 				continue
 			}
-			if ones, _ := r.Dst.Mask.Size(); r.Dst == nil || ones == 0 {
+			if r.Dst == nil {
+				return fmt.Errorf("table %d still has an unreachable default", table)
+			}
+			if ones, _ := r.Dst.Mask.Size(); ones == 0 {
 				return fmt.Errorf("table %d still has an unreachable default (%s)", table, r.Dst)
 			}
 		}
@@ -529,28 +680,55 @@ func (m *ResourceManager) SetTablesClosed(closed bool) {
 // for each VRF it declares with a kernel device, by name. Reconcile applies
 // it to the state's records before it touches any table, so a setting in
 // the config takes effect on the first start after it is written, over
-// whatever the state file recorded. Call it before Reconcile.
+// whatever the state file recorded. A record on another table than the one
+// SetConfigVrfDevices gives the VRF keeps its own setting: the config's VRF
+// is refused when the config is applied, and its setting is not for that
+// table. Call it before Reconcile.
 func (m *ResourceManager) SetConfigUnreachableDefault(noUnreachableDefault map[string]bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.configNoUnreachable = noUnreachableDefault
 }
 
+// configTable returns the table the config gives the VRF name
+// (SetConfigVrfDevices).
+func (m *ResourceManager) configTable(name string) (uint32, bool) {
+	for _, d := range m.configDevices {
+		if d.Name == name {
+			return d.TableID, true
+		}
+	}
+	return 0, false
+}
+
+// startOptOutLocked is the unreachable-default setting the start gives the
+// record v (decideUnreachableLocked): the config's when it declares the VRF
+// on the record's table, else the recorded one, else false.
+func (m *ResourceManager) startOptOutLocked(v ManagedVrf) bool {
+	no, declared := m.configNoUnreachable[v.Name]
+	if table, ok := m.configTable(v.Name); declared && ok && table != v.TableID {
+		declared = false
+	}
+	if declared {
+		return no
+	}
+	return v.OptedOut()
+}
+
 // decideUnreachableLocked settles the record's unreachable-default setting
-// at boot: the config's when it declares the VRF, else the recorded one,
-// else (a record from before the setting existed) the default, which adds
-// the routes. A record that now opts out releases the routes it added.
+// at boot: the config's when it declares the VRF on the record's table,
+// else the recorded one, else (a record from before the setting existed)
+// the default, which adds the routes. A record that now opts out releases the routes it added.
 // Callers hold m.mu.
 func (m *ResourceManager) decideUnreachableLocked(idx int) error {
 	v := &m.state.VRFs[idx]
-	no, declared := m.configNoUnreachable[v.Name]
-	switch {
-	case declared:
-	case v.NoUnreachableDefault != nil:
-		no = *v.NoUnreachableDefault
-	default:
-		no = false
+	if table, ok := m.configTable(v.Name); ok && table != v.TableID {
+		if _, declared := m.configNoUnreachable[v.Name]; declared {
+			m.logger.Warn("the config declares the VRF on another table than its record; the config's no_unreachable_default is not applied to the record",
+				zap.String("vrf", v.Name), zap.Uint32("table_id", v.TableID), zap.Uint32("config_table_id", table))
+		}
 	}
+	no := m.startOptOutLocked(*v)
 	if v.NoUnreachableDefault != nil && *v.NoUnreachableDefault != no {
 		m.logger.Info("VRF unreachable-default setting changed by the config",
 			zap.String("vrf", v.Name), zap.Bool("no_unreachable_default", no))

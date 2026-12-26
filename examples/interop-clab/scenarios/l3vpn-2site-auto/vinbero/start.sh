@@ -2,10 +2,11 @@
 # Bring up the Vinbero PE (pe-tokyo) for the auto-advertise variant.
 #
 # Unlike l3vpn-2site, this scenario does NOT call `vbctl sid create` or
-# `vbctl bgp advertise-vpn`. The locator (LOC1), the vrf-cust binding, and the
-# auto_advertise toggle are declared in vinbero.yml; the exporter mints the
-# End.DT4/DT6 service SID and advertises the VRF-local customer prefix on its
-# own once it sees the route in the vrf-cust table.
+# `vbctl bgp advertise-vpn`. The locator (LOC1) and the auto_advertise toggle
+# are declared in vinbero.yml, and `vbctl vrf-bgp bind` below binds vrf-cust;
+# the exporter then mints the End.DT4/DT6 service SID and advertises the
+# VRF-local customer prefix on its own once it sees the route in the vrf-cust
+# table.
 #
 # Interfaces:
 #   eth1  pe-tokyo <-> core   underlay 2001:db8:1::/64  (pe-tokyo = ::1)
@@ -72,9 +73,9 @@ mount -t bpf bpf /sys/fs/bpf 2>/dev/null || true
 mkdir -p /etc/vinbero
 cp /vinbero.yml /etc/vinbero/vinbero.yaml
 
-# Start the daemon. LOC1, the vrf-cust binding, and auto_advertise are all in
-# vinbero.yml, so no vbctl calls are needed: the exporter mints the End.DT4/DT6
-# SID and advertises 10.1.0.0/24 by itself.
+# Start the daemon. LOC1 and auto_advertise are in vinbero.yml; the vrf-cust
+# binding is made below with `vbctl vrf-bgp bind`, after which the exporter
+# mints the End.DT4/DT6 SID and advertises 10.1.0.0/24 by itself.
 /usr/local/bin/vinberod --bgp-enabled -c /etc/vinbero/vinbero.yaml \
     > /var/log/vinberod.log 2>&1 &
 echo $! > /var/run/vinberod.pid
