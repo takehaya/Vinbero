@@ -25,6 +25,7 @@ type fakeFdbMapOps struct {
 	elsewhere map[string]bool               // MACs whose entry DeleteLearnedFdb keeps (it is on another port)
 	onPort    map[uint32][]bpf.FdbKey       // learned local entries per port, for DeleteLearnedFdbOnPorts
 	portErr   error                         // returned by DeleteLearnedFdbOnPorts after its removals
+	findHook  func()                        // run by FindLearnedFdbOnPorts before its scan
 	rejectSeq uint64
 	entries   int // latest ageing count, or -1 after a refused insert
 	capacity  int
@@ -54,6 +55,7 @@ func (f *fakeFdbMapOps) DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, _ ui
 	f.gone[mac.String()] = true
 	return nil
 }
+
 // oifOf is the port of the aged entry a.
 func (f *fakeFdbMapOps) oifOf(a bpf.AgedFdbEntry) uint32 {
 	if oif, ok := f.agedOif[a.MAC.String()]; ok {
@@ -90,7 +92,25 @@ func (f *fakeFdbMapOps) ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.Hardw
 	return map[uint16][]net.HardwareAddr{bdID: f.local[bdID]}, nil
 }
 
-func (f *fakeFdbMapOps) DeleteLearnedFdbOnPorts(lost func(uint32) bool, keep func(bpf.FdbKey, uint32) bool) ([]bpf.FdbKey, error) {
+func (f *fakeFdbMapOps) FindLearnedFdbOnPorts(lost func(uint32) bool, keep func(bpf.FdbKey, uint32) bool) ([]bpf.FdbKey, error) {
+	if f.findHook != nil {
+		f.findHook()
+	}
+	var out []bpf.FdbKey
+	for oif, keys := range f.onPort {
+		if !lost(oif) {
+			continue
+		}
+		for _, k := range keys {
+			if !keep(k, oif) {
+				out = append(out, k)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeFdbMapOps) DeleteLearnedFdbOnPorts(found []bpf.FdbKey, lost func(uint32) bool, keep func(bpf.FdbKey, uint32) bool) ([]bpf.FdbKey, error) {
 	var out []bpf.FdbKey
 	for oif, keys := range f.onPort {
 		if !lost(oif) {
@@ -98,10 +118,10 @@ func (f *fakeFdbMapOps) DeleteLearnedFdbOnPorts(lost func(uint32) bool, keep fun
 		}
 		var kept []bpf.FdbKey
 		for _, k := range keys {
-			if keep(k, oif) {
-				kept = append(kept, k)
-			} else {
+			if slices.Contains(found, k) && !keep(k, oif) {
 				out = append(out, k)
+			} else {
+				kept = append(kept, k)
 			}
 		}
 		f.onPort[oif] = kept

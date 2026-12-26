@@ -68,7 +68,8 @@ type fdbMapOps interface {
 	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.AgedFdbEntry, error)
 	LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs uint64) bool
 	ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error)
-	DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.FdbKey, error)
+	FindLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.FdbKey, error)
+	DeleteLearnedFdbOnPorts(found []bpf.FdbKey, lost func(oif uint32) bool, keep func(k bpf.FdbKey, oif uint32) bool) ([]bpf.FdbKey, error)
 	RecountLearnedFdb() ([]uint16, error)
 	FdbLearnFull(bdID uint16) bool
 	FdbMapUsage() (entries, capacity int, refusalSeq uint64)
@@ -210,14 +211,21 @@ func (w *FDBWatcher) UnregisterBridge(ifindex int) {
 // it has no bridge). Meanwhile a bridge attached again with the same bd_id
 // would forward to the old bridge's ports, and EVPN would advertise their
 // MACs again. A replay of the bridge's FDB that read it before the
-// unregistration learns nothing afterwards (learnFromBridge).
+// unregistration learns nothing afterwards (learnFromBridge). The scan of
+// fdb_map runs under localMu, unlike that of ForgetPortMACs: a learnFromBridge
+// that read the registration before the unregistration must have written its
+// entry before the scan reads fdb_map.
 func (w *FDBWatcher) ForgetBridgeDomain(bdID uint16, onPort func(oif uint32) bool) error {
 	if onPort == nil {
 		onPort = func(uint32) bool { return true }
 	}
+	keep := func(k bpf.FdbKey, _ uint32) bool { return k.BdId != bdID }
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(onPort, func(k bpf.FdbKey, _ uint32) bool { return k.BdId != bdID })
+	gone, err := w.mapOps.FindLearnedFdbOnPorts(onPort, keep)
+	if err == nil {
+		gone, err = w.mapOps.DeleteLearnedFdbOnPorts(gone, onPort, keep)
+	}
 	w.mu.RLock()
 	sinks := w.snapshotMACSinks()
 	w.mu.RUnlock()
@@ -894,12 +902,18 @@ func (w *FDBWatcher) withdrawAged(aged []bpf.AgedFdbEntry) {
 // entry and its RT2 (forgetFromBridge). It returns how
 // many MACs it removed; on an error, those removed before it are withdrawn
 // too. When the dump of the bridges failed, the MACs of tc-mode BDs all stay
-// and the error asks the caller to try again.
+// and the error asks the caller to try again. The scan of fdb_map runs
+// without localMu, so a port that flaps does not hold up learning for a scan
+// each time; the removal checks each key it found again, under localMu.
 func (w *FDBWatcher) ForgetPortMACs(lost func(oif uint32) bool) (int, error) {
 	kernel := w.dumpBridgeFDB()
+	found, err := w.mapOps.FindLearnedFdbOnPorts(lost, kernel.holds)
+	if err != nil {
+		return 0, err
+	}
 	w.localMu.Lock()
 	defer w.localMu.Unlock()
-	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(lost, kernel.holds)
+	gone, err := w.mapOps.DeleteLearnedFdbOnPorts(found, lost, kernel.holds)
 	if err == nil && kernel.unknown {
 		err = errors.New("the bridge FDB could not be read: the MACs of tc-mode bridge domains stay for now")
 	}

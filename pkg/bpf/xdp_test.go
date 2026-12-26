@@ -975,10 +975,17 @@ func TestFdbLearnCapCountFollowsControlPlaneRemovals(t *testing.T) {
 		do   func() error
 	}{
 		{"a lost port", func() error {
-			_, err := m.DeleteLearnedFdbOnPorts(func(oif uint32) bool { return oif == 5 }, func(FdbKey, uint32) bool { return false })
+			lost, keep := func(oif uint32) bool { return oif == 5 }, func(FdbKey, uint32) bool { return false }
+			found, err := m.FindLearnedFdbOnPorts(lost, keep)
+			if err == nil {
+				_, err = m.DeleteLearnedFdbOnPorts(found, lost, keep)
+			}
 			return err
 		}},
-		{"ageing", func() error { _, err := m.AgeFdbEntries(1_000_000_000, func(FdbKey, uint32) bool { return false }); return err }},
+		{"ageing", func() error {
+			_, err := m.AgeFdbEntries(1_000_000_000, func(FdbKey, uint32) bool { return false })
+			return err
+		}},
 		{"the removal of a remote entry", func() error { _, err := m.DeleteLearnedRemoteFdb(100, mac(3), 2); return err }},
 		{"a route's entry", func() error {
 			return m.CreateFdbOwned(100, mac(4), &FdbEntry{IsRemote: 1, PeerIndex: 3}, OwnerBGPEVPN(65000))

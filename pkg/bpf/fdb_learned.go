@@ -131,21 +131,22 @@ func (m *MapOperations) DeleteLearnedRemoteFdb(bdID uint16, mac net.HardwareAddr
 	return true, nil
 }
 
-// DeleteLearnedFdbOnPorts removes the unowned dynamic local entries whose
+// onLostPort reports whether e is a dynamic local entry on a port lost
+// selects.
+func onLostPort(e *FdbEntry, lost func(oif uint32) bool) bool {
+	return e.IsRemote == 0 && e.IsStatic == 0 && e.Oif != 0 && lost(e.Oif)
+}
+
+// FindLearnedFdbOnPorts returns the keys of the dynamic local entries whose
 // port lost selects (an interface that went down or away) and that keep,
 // asked with the key and the entry's port, does not keep (the bridge of a
-// tc-mode BD still holds them there), and returns
-// the keys it removed, also when it stops on an error. Remote, static and
-// owned entries stay. lost and keep are asked about each dynamic local
-// entry, so they must be cheap (a set lookup). The scan reads fdb_map once
-// per call, like the ageing pass and the kernel bridge's own flush of a
-// port.
-func (m *MapOperations) DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(k FdbKey, oif uint32) bool) ([]FdbKey, error) {
-	m.controlLifecycle.Lock()
-	defer m.controlLifecycle.Unlock()
-	onLostPort := func(e *FdbEntry) bool {
-		return e.IsRemote == 0 && e.IsStatic == 0 && e.Oif != 0 && lost(e.Oif)
-	}
+// tc-mode BD still holds them there), for DeleteLearnedFdbOnPorts. lost and
+// keep are asked about each dynamic local entry, so they must be cheap (a set
+// lookup). It reads fdb_map once, like the ageing pass and the kernel
+// bridge's own flush of a port, and takes no lock, so learning goes on
+// during the scan: what it returns is a snapshot that DeleteLearnedFdbOnPorts
+// checks again key by key.
+func (m *MapOperations) FindLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(k FdbKey, oif uint32) bool) ([]FdbKey, error) {
 	var (
 		key   FdbKey
 		entry FdbEntry
@@ -153,13 +154,23 @@ func (m *MapOperations) DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep
 	)
 	iter := m.objs.FdbMap.Iterate()
 	for iter.Next(&key, &entry) {
-		if onLostPort(&entry) && !keep(key, entry.Oif) {
+		if onLostPort(&entry, lost) && !keep(key, entry.Oif) {
 			found = append(found, key)
 		}
 	}
 	if err := iter.Err(); err != nil {
 		return nil, fmt.Errorf("scan fdb map: %w", err)
 	}
+	return found, nil
+}
+
+// DeleteLearnedFdbOnPorts removes those of the keys FindLearnedFdbOnPorts
+// found that are still unowned dynamic local entries on a port lost selects
+// and that keep does not keep, and returns the keys it removed, also when it
+// stops on an error. Remote, static and owned entries stay.
+func (m *MapOperations) DeleteLearnedFdbOnPorts(found []FdbKey, lost func(oif uint32) bool, keep func(k FdbKey, oif uint32) bool) ([]FdbKey, error) {
+	m.controlLifecycle.Lock()
+	defer m.controlLifecycle.Unlock()
 	var removed []FdbKey
 	for i := range found {
 		k := &found[i]
@@ -168,9 +179,9 @@ func (m *MapOperations) DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep
 		} else if owned {
 			continue
 		}
-		// The learners may have moved the MAC to another port since the
-		// scan: such an entry stays. A snapshot relative to them, as in
-		// DeleteLearnedFdb.
+		// The learners may have moved the MAC to another port, or written
+		// it, since the scan: such an entry stays. A snapshot relative to
+		// the BPF learners, as in DeleteLearnedFdb.
 		var current FdbEntry
 		if err := m.objs.FdbMap.Lookup(k, &current); err != nil {
 			if errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -178,7 +189,7 @@ func (m *MapOperations) DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep
 			}
 			return removed, err
 		}
-		if !onLostPort(&current) || keep(*k, current.Oif) {
+		if !onLostPort(&current, lost) || keep(*k, current.Oif) {
 			continue
 		}
 		existed, err := deleteMapKeyExisted(m.objs.FdbMap, k)

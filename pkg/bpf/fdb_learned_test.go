@@ -5,6 +5,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf"
 )
@@ -299,7 +300,13 @@ func TestDeleteLearnedFdbOnPortsRemovesOnlyLearnedLocalEntries(t *testing.T) {
 		t.Fatal(err)
 	}
 	held := *buildFdbKey(100, mac(7))
-	removed, err := m.DeleteLearnedFdbOnPorts(func(oif uint32) bool { return oif == 5 }, func(k FdbKey, _ uint32) bool { return k == held })
+	lost := func(oif uint32) bool { return oif == 5 }
+	keep := func(k FdbKey, _ uint32) bool { return k == held }
+	found, err := m.FindLearnedFdbOnPorts(lost, keep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed, err := m.DeleteLearnedFdbOnPorts(found, lost, keep)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,5 +326,55 @@ func TestDeleteLearnedFdbOnPortsRemovesOnlyLearnedLocalEntries(t *testing.T) {
 	}
 	if _, err := m.GetFdb(100, mac(6)); err != nil {
 		t.Errorf("the owned entry was removed: %v", err)
+	}
+}
+
+// FindLearnedFdbOnPorts scans without controlLifecycle, so learning goes on
+// during the scan. DeleteLearnedFdbOnPorts checks each key it is given again:
+// an entry that moved to another port, or that keep now keeps, since the scan
+// stays.
+func TestFindLearnedFdbOnPortsScansWithoutTheLock(t *testing.T) {
+	m := newOwnedTestMaps(t)
+	mac := func(b byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 0, b} }
+	for b := byte(1); b <= 3; b++ {
+		if err := m.objs.FdbMap.Put(buildFdbKey(100, mac(b)), &FdbEntry{Oif: 5, BdId: 100, LastSeen: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lost := func(oif uint32) bool { return oif == 5 }
+	keptNow := false
+	keep := func(k FdbKey, _ uint32) bool { return keptNow && k == *buildFdbKey(100, mac(3)) }
+
+	var found []FdbKey
+	var err error
+	done := make(chan struct{})
+	m.controlLifecycle.Lock()
+	go func() {
+		defer close(done)
+		found, err = m.FindLearnedFdbOnPorts(lost, keep)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Error("the scan waited for controlLifecycle")
+	}
+	m.controlLifecycle.Unlock()
+	<-done
+	if err != nil || len(found) != 3 {
+		t.Fatalf("found %v, %v; want the three entries", found, err)
+	}
+
+	if _, err := m.LearnFdb(100, mac(2), 6, false); err != nil {
+		t.Fatal(err)
+	}
+	keptNow = true
+	removed, err := m.DeleteLearnedFdbOnPorts(found, lost, keep)
+	if err != nil || len(removed) != 1 || removed[0] != *buildFdbKey(100, mac(1)) {
+		t.Fatalf("removed %v, %v; want only the entry still on the lost port", removed, err)
+	}
+	for b := byte(2); b <= 3; b++ {
+		if _, err := m.GetFdb(100, mac(b)); err != nil {
+			t.Errorf("entry %d was removed: %v", b, err)
+		}
 	}
 }
