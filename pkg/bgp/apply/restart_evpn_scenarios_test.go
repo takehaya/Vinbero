@@ -263,7 +263,7 @@ func TestGracefulRestartEVPN_DisabledSweepsAtBoot(t *testing.T) {
 func TestGracefulRestartEVPN_LeavesOtherOwners(t *testing.T) {
 	dp := earlierEVPNRun(t)
 	plugin := bpf.OwnerPluginBundle("evpn-imet")
-	pluginPeer := &bpf.HeadendEntry{NumSegments: 1, FloodExclude: 1}
+	pluginPeer := &bpf.HeadendEntry{NumSegments: 1, Flags: bpf.HeadendFlagFloodExclude}
 	pluginIdx, err := dp.CreateBdPeerAtFreeIndexOwned(100, pluginPeer, [bpf.ESILen]byte{}, [bpf.IPv6AddrLen]byte{}, false, plugin)
 	if err != nil {
 		t.Fatal(err)
@@ -647,7 +647,7 @@ func TestGracefulRestartEVPN_FailedRemovalIsRetried(t *testing.T) {
 	}
 	unicast := 0
 	for _, e := range dp.bdPeers {
-		if e.FloodExclude != 0 {
+		if e.Flags&bpf.HeadendFlagFloodExclude != 0 {
 			unicast++
 		}
 	}

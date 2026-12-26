@@ -400,6 +400,7 @@ settings:
 - `scratch_map`, `tailcall_ctx_map`: per-CPU の ephemeral 一時領域
 - `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `service_return_progs` (PROG_ARRAY): プログラム FD が毎回異なるので、次の process が引き継ぐ形では pin しない。`graceful_restart` では、attach したまま残る program のために、5 つとも load ごとの名前で pin する ([XDP program の attach](#xdp-program-の-attach))
 - `ecmp_live_map`: prober の生死判定は意図的に pin しません。restart 前の古い判定が path を blackhole しないよう、prober が再登録するまでは miss = 全 path live に倒します
+- `local_prefix_v4_map`, `local_prefix_v6_map`: VRF の connected prefix と自分のアドレスは、起動のたびに program の attach (graceful restart では device の引き継ぎ) の前に kernel の table から読み直します ([vrf.md](vrf.md#connected-prefix-と自分のアドレス))
 
 ### in-memory の採番と pin された参照
 
@@ -450,7 +451,7 @@ key のサイズも互換条件に含まれます。たとえば `headend_v4_map
 
 `bd_peer_map` の index は範囲ごとに役割が決まっています (0〜31 が flood slot、32〜63 が Ethernet Segment の peer、64〜127 が RT2 などの unicast だけの peer。[bum_mode.md](bum_mode.md#flood-slot-と-bd-の-node-数))。key と value の形は同じなので、[互換条件](#pin-の互換条件) では違いを検出できません。そこで起動時、XDP の attach の前に次を行います。
 
-flood slot と RT2 の peer が 0〜7 を共有し、Ethernet Segment の peer を 8〜39 に置く配置で書かれた pin も、同じ手順で扱います。その配置の Ethernet Segment の peer は ECMP group を持ちます (`flood_exclude` も立っています)。flood slot に ECMP group を持つ peer を書くものはほかにありません。
+flood slot と RT2 の peer が 0〜7 を共有し、Ethernet Segment の peer を 8〜39 に置く配置で書かれた pin も、同じ手順で扱います。その配置の Ethernet Segment の peer は ECMP group を持ちます (`HEADEND_FLAG_FLOOD_EXCLUDE` も立っています)。flood slot に ECMP group を持つ peer を書くものはほかにありません。
 
 1. BGP を有効にした起動では、BGP の applier が書いた EVPN の FDB と peer を消します (index に関係なく owner で判断します。前回の起動と `bgp.global.local_asn` が違えば、前回の ASN の applier の分も消します)。BGP を無効にした起動でも、BGP の applier の owner を持つ entry が残っていれば、どの ASN の分も同じく消します。あわせて、Ethernet Segment の peer の範囲 (32〜63) から、owner の無い peer とそれを指す FDB を消します。8〜31 では、ECMP group を持つ peer (その配置の Ethernet Segment の peer) だけを同じ規則で消し、ほかの peer は flood slot の peer として残します。消した peer を指していた学習済みの MAC (owner が無く static でない remote の FDB) も消します。この MAC は、BGP を無効にした起動でも毎回消します。残すと、同じ index に後から入る別の peer (別の PE の flood peer など) へ既知 unicast が届くためです。`graceful_restart` を有効にして BGP を有効にした起動では、同じ ASN の applier の entry を掃除まで残します ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry))。8–31 にある Ethernet Segment の peer のうち、同じ ASN の applier のものと owner の無いものは、この起動でも消します。それを指す FDB も消します。残した peer を指す学習済みの MAC は peer とともに残し、存在しない peer を指すものだけを消します。
 2. BGP の有無にかかわらず、flood slot (0〜31) に ECMP group を持つ peer が残っていれば、起動を拒否します。BGP の applier 以外の owner を持つ peer や、BGP を無効にした起動で、BGP の applier の entry がほかに無いときに残った owner の無い peer で、推測では消しません。エラーには BD、index、group、owner が並びます。

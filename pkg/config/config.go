@@ -745,11 +745,15 @@ type EntriesConfig struct {
 	SidFunction EntryCapacityConfig `yaml:"sid_function,omitempty"`
 	Headendv4   EntryCapacityConfig `yaml:"headendv4,omitempty"`
 	Headendv6   EntryCapacityConfig `yaml:"headendv6,omitempty"`
-	HeadendL2   EntryCapacityConfig `yaml:"headend_l2,omitempty"`
-	Fdb         EntryCapacityConfig `yaml:"fdb,omitempty"`
-	BdPeer      EntryCapacityConfig `yaml:"bd_peer,omitempty"`
-	VlanTable   EntryCapacityConfig `yaml:"vlan_table,omitempty"`
-	SrPolicy    EntryCapacityConfig `yaml:"sr_policy,omitempty"`
+	// LocalPrefix sizes local_prefix_v4_map and local_prefix_v6_map, each:
+	// the connected prefixes and own addresses of the VRFs, which vinberod
+	// writes there. 0 keeps the built-in 16384.
+	LocalPrefix LocalPrefixCapacityConfig `yaml:"local_prefix,omitempty"`
+	HeadendL2   EntryCapacityConfig       `yaml:"headend_l2,omitempty"`
+	Fdb         EntryCapacityConfig       `yaml:"fdb,omitempty"`
+	BdPeer      EntryCapacityConfig       `yaml:"bd_peer,omitempty"`
+	VlanTable   EntryCapacityConfig       `yaml:"vlan_table,omitempty"`
+	SrPolicy    EntryCapacityConfig       `yaml:"sr_policy,omitempty"`
 	// EcmpGroup sizes the ECMP group tables: ecmp_group_map / owner / live
 	// get this capacity directly, ecmp_path_map gets capacity x 8 (one slot
 	// per possible path).
@@ -762,6 +766,11 @@ type EntriesConfig struct {
 	// bpf.MaxSegments (10) segments, fixed when the data plane is built.
 	// vinberod warns when it is set to another value.
 	MaxSegments int `yaml:"max_segments,omitempty" default:"10"`
+}
+
+// LocalPrefixCapacityConfig sets the limit for each local prefix trie.
+type LocalPrefixCapacityConfig struct {
+	Capacity int `yaml:"capacity,omitempty" default:"16384"`
 }
 
 // EntryCapacityConfig holds capacity setting for a single entry type

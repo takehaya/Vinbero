@@ -225,6 +225,9 @@ type Manager struct {
 	// symIRBL3 counts, per L3 VRF name, the Symmetric IRB facets that
 	// route into it (IsSymmetricIRBL3). Guarded by mu.
 	symIRBL3 map[string]int
+	// tableObserver hears of the kernel table of each VRF with a device
+	// facet (SetTableObserver). Guarded by mu.
+	tableObserver func(table, vrfID uint32, present bool)
 }
 
 type runtimeACKey struct {
@@ -641,6 +644,9 @@ func (m *Manager) DeleteIfBare(name string, id uint32) bool {
 
 func (m *Manager) deleteLocked(name string, v *VRF) {
 	m.noteIRBLocked(v.IRB, -1)
+	if v.Device != nil {
+		m.noteTableLocked(v.Device.TableID, v.ID, false)
+	}
 	delete(m.byName, name)
 	delete(m.byID, v.ID)
 	delete(m.deleting, name)
@@ -1062,8 +1068,37 @@ func (m *Manager) SetDevice(name string, d Device) (VRF, error) {
 	}
 	dd := d
 	dd.Members = append([]string(nil), d.Members...)
+	if old := v.Device; old != nil && old.TableID != dd.TableID {
+		m.noteTableLocked(old.TableID, v.ID, false)
+	}
 	v.Device = &dd
+	m.noteTableLocked(dd.TableID, v.ID, true)
 	return v.clone(), nil
+}
+
+// SetTableObserver has f told, from now on, of the kernel table of each VRF
+// with a device facet: present when a facet is attached (again), not present
+// when the VRF goes or its facet moves to another table. It returns the
+// tables of the VRFs that have a device facet now, so that a caller misses
+// none. f runs under the manager's lock: it must not block or call the
+// manager.
+func (m *Manager) SetTableObserver(f func(table, vrfID uint32, present bool)) map[uint32][]uint32 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.tableObserver = f
+	tables := make(map[uint32][]uint32)
+	for _, v := range m.byName {
+		if v.Device != nil && v.Device.TableID != 0 {
+			tables[v.Device.TableID] = append(tables[v.Device.TableID], v.ID)
+		}
+	}
+	return tables
+}
+
+func (m *Manager) noteTableLocked(table, vrfID uint32, present bool) {
+	if m.tableObserver != nil && table != 0 {
+		m.tableObserver(table, vrfID, present)
+	}
 }
 
 // CreateDevice creates (or adopts) the kernel VRF device through ops and

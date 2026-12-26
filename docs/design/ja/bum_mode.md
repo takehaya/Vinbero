@@ -76,7 +76,7 @@ plan の中身は次のとおりです。
 - uplink ごと（最大 8 個）の項目: uplink の ifindex、送る slot の集合（32 ビット。ビット i が slot i、小さい順に割り当てる）、個数 `n`、割り当て済みの数 `next_idx`、そのデバイスがこの BD のローカル AC でもあるか（`local`。送信元 AC 自身なら 0）。項目は、devmap に slot のエントリーがある uplink すべてに作ります（送る slot が 0 個でも）
 - ingress 時点の `ctx->data`（共有バッファの検出用、後述）
 
-送る slot は ingress で決めます。対象は、`bum_slots_map` の集合にあって devmap にエントリーがあり（uplink にはそのエントリーの ifindex を使う）、`bd_peer_map` に peer があり、`flood_exclude` でなく、送信元 AC と同じ Ethernet Segment にない（RFC 9252 の split horizon）slot です。判定の規則は TC モードの `tc_dispatch_bum_clones` と同じで、split horizon で除いた slot は `SPLIT_HORIZON_TX` に数えます。encap のヘッダーは plan に入れず、egress program が `bd_peer_map` から引きます。ヘッダーまで入れると、CPU 数 × 1024 × 32 slot 分の容量が要るためです。
+送る slot は ingress で決めます。対象は、`bum_slots_map` の集合にあって devmap にエントリーがあり（uplink にはそのエントリーの ifindex を使う）、`bd_peer_map` に peer があり、`HEADEND_FLAG_FLOOD_EXCLUDE` がなく、送信元 AC と同じ Ethernet Segment にない（RFC 9252 の split horizon）slot です。判定の規則は TC モードの `tc_dispatch_bum_clones` と同じで、split horizon で除いた slot は `SPLIT_HORIZON_TX` に数えます。encap のヘッダーは plan に入れず、egress program が `bd_peer_map` から引きます。ヘッダーまで入れると、CPU 数 × 1024 × 32 slot 分の容量が要るためです。
 
 egress program の手順は次のとおりです。
 
@@ -85,7 +85,7 @@ egress program の手順は次のとおりです。
 3. `ctx->egress_ifindex` で uplink の項目を探し、`idx = next_idx++` とします。項目がなければ、slot のエントリーがないデバイス、つまりローカル AC へのコピーなので、そのまま `XDP_PASS` で送ります。ただし、そのデバイスが送信元 AC なら、コピーは自分のフレームが戻ってきたものなので、数えずに破棄します。BD のローカル AC（flood の devmap の key）でないときは破棄し、`BUM_PLAN_SURPLUS` を数えます。それは、plan が組み立て直しの最中に読んだ slot の集合から漏れた slot のコピーで、encap せずに uplink へ出してはいけないためです。
 4. `idx < n` なら、集合の `idx` 番目の slot の peer へ encap し、FIB の出力先がエントリーの uplink と一致することを確かめてから、`XDP_PASS` で送ります。
 5. `idx == n` で `local` が 1 なら、そのデバイスのローカル AC へのコピーとして、そのまま `XDP_PASS` で送ります。コピーはどれも同じなので、どのコピーをローカル用にしても結果は変わりません。
-6. それ以外は破棄し、`BUM_PLAN_SURPLUS` を数えます。devmap のエントリーは uplink の先の peer の数だけあるので、split horizon や `flood_exclude` で ingress が除いた分だけコピーが余ります。入力ポートが uplink でもあるときは、slot を使い切った後の最初のコピーが送信元 AC 自身へのもの（そこでは `local` は 0）で、数えずに破棄します。
+6. それ以外は破棄し、`BUM_PLAN_SURPLUS` を数えます。devmap のエントリーは uplink の先の peer の数だけあるので、split horizon や `HEADEND_FLAG_FLOOD_EXCLUDE` で ingress が除いた分だけコピーが余ります。入力ポートが uplink でもあるときは、slot を使い切った後の最初のコピーが送信元 AC 自身へのもの（そこでは `local` は 0）で、数えずに破棄します。
 
 ### 「最新の seq」で足りる理由
 
@@ -221,4 +221,4 @@ settings:
 
 split horizon で落としたコピーは、TC モードと同じ `SPLIT_HORIZON_TX` に数えます。
 
-tc モードは、失ったコピーを 2 つのカウンタに数えます。`BUM_TC_CLONE_FAIL` は、`bpf_clone_redirect` が作れなかった、または届けられなかった clone の数です。`BUM_TC_COPY_DROP` は、tc が copy device の上、または送信元の AC に戻った先で破棄したコピーの数です。BD や slot が範囲外、slot に peer が無いか flood が外す peer (`flood_exclude`、送信元の AC の Ethernet Segment) である、tc が受け取らなかったコピー ([fdb_vrf.md](fdb_vrf.md#bum転送))、tag が 3 つ以上ある、外側のヘッダーを置く場所が無い、外側のヘッダーの route や解決済みの neighbour が無い、のどれかです。tc モードの clone は 1 つずつカーネルの CPU ごとの backlog (`netif_rx`) を通ります。backlog は、その CPU のすべての device で合わせて `net.core.netdev_max_backlog` 個 (既定は 1000) のパケットを持てます。1 つのフレームは flood の peer 1 つにつき 1 つの場所を使うので、peer が 32 ある BD に 64 フレームがまとめて来ると、2048 の場所が要ります。入りきらない分はカーネルが破棄し、その clone を `BUM_TC_CLONE_FAIL` に数えます。同じ backlog を通るその CPU のほかの device (veth、tun、RPS を使う NIC) のフレームも、backlog が埋まっている間に来たものは一緒に失われます (`/proc/net/softnet_stat` の 2 列目)。flood の peer が 16 以上なら、`netdev_max_backlog` を上げるか、xdp モードを使ってください。
+tc モードは、失ったコピーを 2 つのカウンタに数えます。`BUM_TC_CLONE_FAIL` は、`bpf_clone_redirect` が作れなかった、または届けられなかった clone の数です。`BUM_TC_COPY_DROP` は、tc が copy device の上、または送信元の AC に戻った先で破棄したコピーの数です。BD や slot が範囲外、slot に peer が無いか flood が外す peer (`HEADEND_FLAG_FLOOD_EXCLUDE`、送信元の AC の Ethernet Segment) である、tc が受け取らなかったコピー ([fdb_vrf.md](fdb_vrf.md#bum転送))、tag が 3 つ以上ある、外側のヘッダーを置く場所が無い、外側のヘッダーの route や解決済みの neighbour が無い、のどれかです。tc モードの clone は 1 つずつカーネルの CPU ごとの backlog (`netif_rx`) を通ります。backlog は、その CPU のすべての device で合わせて `net.core.netdev_max_backlog` 個 (既定は 1000) のパケットを持てます。1 つのフレームは flood の peer 1 つにつき 1 つの場所を使うので、peer が 32 ある BD に 64 フレームがまとめて来ると、2048 の場所が要ります。入りきらない分はカーネルが破棄し、その clone を `BUM_TC_CLONE_FAIL` に数えます。同じ backlog を通るその CPU のほかの device (veth、tun、RPS を使う NIC) のフレームも、backlog が埋まっている間に来たものは一緒に失われます (`/proc/net/softnet_stat` の 2 列目)。flood の peer が 16 以上なら、`netdev_max_backlog` を上げるか、xdp モードを使ってください。

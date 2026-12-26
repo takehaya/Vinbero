@@ -221,7 +221,7 @@ func (p *PluginOps) normalizeEvpnForward(v *v1.PluginEvpnForward) (peerDesired, 
 	}
 	e.BdId = uint16(c.spec.BridgeDomain)
 	if !v.Flood {
-		e.FloodExclude = 1
+		e.Flags |= bpf.HeadendFlagFloodExclude
 	}
 	remote, err := outputAddress(v.RemoteSrc)
 	if err != nil {

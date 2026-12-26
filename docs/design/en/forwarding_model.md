@@ -83,7 +83,36 @@ Before the headend tables are looked up, link-scoped, multicast and limited-broa
 | IPv6 (also used by L3 service-proxy return circuits; [service_programming.md](service_programming.md)) | Multicast destinations (`ff00::/8`), link-local destinations (`fe80::/10`), and Neighbor Discovery messages (ICMPv6 types 133 to 137, including those preceded by up to two Hop-by-Hop or Destination Options headers) regardless of destination |
 | IPv4 | Multicast destinations (`224.0.0.0/4`) and limited broadcast (`255.255.255.255`) |
 
-Packets to this node's own unicast addresses and to IPv4 subnet directed broadcast addresses are not excluded; if a headend entry covers them, that entry processes them like any other unicast.
+XDP skips the local lookup unless the matching headend entry has `HEADEND_FLAG_COVERS_LOCAL`.
+For a marked entry, XDP checks the VRF's connected subnets, the node's own addresses and directed broadcasts in `local_prefix_v4_map` or `local_prefix_v6_map`.
+The longer prefix wins.
+Even an operator's default route yields to a connected subnet, while an imported host route can still reach a remote host within it.
+On a tie, an operator entry, plugin entry or MUP gate wins, followed by the [local prefix](vrf.md#connected-prefixes-and-own-addresses), then the BGP route.
+If the local prefix wins, XDP hands the packet unchanged to the kernel.
+Other kernel routes, including static routes to a CE, still follow the headend lookup.
+
+### Cost of the local lookup
+
+XDP skips the lookup for a route marked as covering no local prefix.
+A default route covers every local prefix of its address family in the VRF.
+The table shows the time per H.Encaps packet in nanoseconds for a route between two local subnets and for the default route.
+Each pair compares the same route on `f81c074c7` (before local maps) and with the flag.
+
+`BenchmarkXDPHeadendLocalPrefixes` passes a packet with a non-local destination to `vinbero_main` in the global VRF.
+Half the local prefixes are even-numbered IPv4 `/24` or IPv6 `/64` subnets and half are host addresses in those subnets.
+The destination (`10.0.1.1` or `2001:db8:0:1::1`) lies in the first gap, so a lookup follows the trie deep into a shared prefix before missing.
+Each value is the median of five interleaved runs of 100,000 single-packet `BPF_PROG_TEST_RUN` calls on an AMD EPYC 7282, using the kernel's program duration.
+
+| Family | Local prefixes | Disjoint, before | Disjoint, with flag | Default, before | Default, with flag |
+|---|---:|---:|---:|---:|---:|
+| IPv4 | 0 | 340.4 | 334.3 | 340.4 | 334.4 |
+| IPv4 | 10 | 340.9 | 333.1 | 336.9 | 351.1 |
+| IPv4 | 1,000 | 338.1 | 336.4 | 342.3 | 396.9 |
+| IPv4 | 10,000 | 338.2 | 339.0 | 337.8 | 431.1 |
+| IPv6 | 0 | 380.1 | 374.3 | 379.8 | 371.8 |
+| IPv6 | 10 | 381.3 | 371.7 | 375.8 | 398.5 |
+| IPv6 | 1,000 | 387.0 | 375.8 | 375.9 | 449.0 |
+| IPv6 | 10,000 | 378.7 | 375.2 | 376.3 | 489.6 |
 
 ## Scope axes
 

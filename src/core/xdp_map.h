@@ -104,6 +104,32 @@ struct {
     __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
 } headend_v6_map SEC(".maps");
 
+// Local prefixes of each VRF (LPM Tries): the connected prefixes and the own
+// addresses (route types local, broadcast and anycast) of the VRF's kernel
+// tables, written by vinberod's local prefix watcher alone. Key: the headend
+// key of the prefix. Value: the key's own prefixlen (HEADEND_KEY_VRF_BITS +
+// the prefix length). process_headend_v4/v6 look a destination up here only
+// after it hit a headend entry, and hand it to the kernel when that entry is
+// not more specific than the local prefix (srv6_dispatch.c). Not pinned:
+// vinberod fills them before its programs are attached or take over. Their
+// capacity is settings.entries.local_prefix.capacity; without preallocation
+// an entry costs memory only once written.
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct headend_v4_key);
+    __type(value, __u32);
+    __uint(max_entries, 16384);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
+} local_prefix_v4_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct headend_v6_key);
+    __type(value, __u32);
+    __uint(max_entries, 16384);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
+} local_prefix_v6_map SEC(".maps");
+
 // MUP uplink F-TEID map (LPM Trie) for BGP MUP T2ST (draft-mpmz-bess-mup-safi).
 // Key: {prefixlen, instance, outer GTP-U dst IPv4, TEID}. Value: headend_entry
 // holding the direct SID segment list. The H.M.GTP4.D_TEID behavior, gated by a

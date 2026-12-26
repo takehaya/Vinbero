@@ -46,7 +46,7 @@ const (
 //     entry pointing here is a control-plane pointer MAC learning leaves
 //     alone.
 //   - [UnicastPeerIndexBase, +MaxUnicastPeersPerBd): known-unicast peers,
-//     RT2 (End.DT2U) and plugin unicast-only peers (FloodExclude set). They
+//     RT2 (End.DT2U) and plugin unicast-only peers (HeadendFlagFloodExclude set). They
 //     are never flooded to and do not take a flood slot.
 const (
 	MaxBumNexthops       = 32
@@ -103,10 +103,10 @@ var (
 )
 
 // PeerRangeFor is the range a new peer is allocated from: the unicast range
-// for an entry that is never flooded to (FloodExclude), the flood slots
+// for an entry that is never flooded to (HeadendFlagFloodExclude), the flood slots
 // otherwise.
 func PeerRangeFor(entry *HeadendEntry) BdPeerRange {
-	if entry != nil && entry.FloodExclude != 0 {
+	if entry != nil && entry.Flags&HeadendFlagFloodExclude != 0 {
 		return UnicastPeerRange
 	}
 	return FloodPeerRange
@@ -285,6 +285,8 @@ type MapOperations struct {
 	// holds it for one walk. The operator RPCs and the BGP and plugin
 	// reconcilers share no lock above this layer.
 	headendLifecycle sync.Mutex
+	localMu          sync.Mutex // protects only the index, never held over a map operation
+	locals           map[uint32]*bart.Lite
 
 	// headendL2Lifecycle serializes headend_l2 writes with the derivation of
 	// each BD's local ESI from its ACs, which reads the whole map.
@@ -2557,6 +2559,8 @@ func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, en
 	if err != nil {
 		return err
 	}
+	prefix := netip.PrefixFrom(netip.AddrFrom4(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
+	entry = m.withLocalCover(vrfID, prefix, entry)
 	return putMainAndOwner(m.objs.HeadendV4Map, m.headendV4Owners, key, entry, owner, alreadyOwned, "headend v4", nil, m)
 }
 
@@ -2989,6 +2993,8 @@ func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, en
 	if err != nil {
 		return err
 	}
+	prefix := netip.PrefixFrom(netip.AddrFrom16(key.Addr), int(key.Prefixlen-headendKeyVRFBits))
+	entry = m.withLocalCover(vrfID, prefix, entry)
 	return putMainAndOwner(m.objs.HeadendV6Map, m.headendV6Owners, key, entry, owner, alreadyOwned, "headend v6", nil, m)
 }
 

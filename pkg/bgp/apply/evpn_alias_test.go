@@ -103,8 +103,8 @@ func TestApplier_EVPNAliasingFormsGroup(t *testing.T) {
 	if es.GroupId < esGroupIDBase {
 		t.Errorf("ES peer group id %#x not in the EVPN partition", es.GroupId)
 	}
-	if es.FloodExclude != 1 {
-		t.Errorf("ES peer must be flood-excluded; FloodExclude=%d", es.FloodExclude)
+	if es.Flags&bpf.HeadendFlagFloodExclude == 0 {
+		t.Errorf("ES peer must be flood-excluded; bpf.HeadendFlagFloodExclude=%d", es.Flags)
 	}
 	paths := fh.ecmpGroups[es.GroupId]
 	if len(paths) != 2 {

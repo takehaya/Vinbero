@@ -684,6 +684,9 @@ func desiredOf(entries map[ID]*bpf.HeadendEntry, keys []ID) []Desired {
 			continue
 		}
 		copied := *entry
+		// The map writer derives coverage independently of the owner's
+		// declaration. A change to it alone must not trigger a rewrite.
+		copied.Flags &^= bpf.HeadendFlagCoversLocal
 		out = append(out, Desired{VRF: key.VRF, TriggerPrefix: key.Prefix, Entry: &copied})
 	}
 	return out

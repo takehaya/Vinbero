@@ -202,7 +202,7 @@ func TestPurgeEarlierBGPStateUnderGracefulRestartKeepsOwnASNAndPurgesForeign(t *
 		return &bpf.HeadendEntry{Mode: uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS), NumSegments: n, Segments: segs}
 	}
 	l2Entry := func() *bpf.HeadendEntry {
-		return &bpf.HeadendEntry{Mode: uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: n, Segments: segs, BdId: 100, FloodExclude: 1}
+		return &bpf.HeadendEntry{Mode: uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), NumSegments: n, Segments: segs, BdId: 100, Flags: bpf.HeadendFlagFloodExclude}
 	}
 	if err := m.CreateHeadendV4In(0, "10.2.0.0/24", l3Entry(), bpf.OwnerBGPVPN(localASN, "")); err != nil {
 		t.Fatal(err)
