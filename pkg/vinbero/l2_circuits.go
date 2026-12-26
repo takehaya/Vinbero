@@ -243,8 +243,9 @@ func (c *L2Circuits) Delete(ifindex uint32, vlan uint16) error {
 	return err
 }
 
-// deleteOne is Delete under the lock. It returns the bridge domain of the
-// entry it removed from headend_l2, or 0.
+// deleteOne is Delete under the lock. It returns the bridge domain whose
+// MACs on the port are to go: that of the entry it removed from headend_l2,
+// or 0.
 func (c *L2Circuits) deleteOne(ifindex uint32, vlan uint16) (uint16, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -276,6 +277,13 @@ func (c *L2Circuits) deleteOne(ifindex uint32, vlan uint16) (uint16, error) {
 	}
 	if i < 0 {
 		return bd, nil
+	}
+	// fdb_map does not tell which circuit of a port learned a MAC: while
+	// another circuit of the bridge domain stays on the port, its MACs stay.
+	if slices.ContainsFunc(recs, func(r netresource.ManagedL2Circuit) bool {
+		return r.Ifindex == ifindex && r.VLAN != vlan && r.BdID == bd
+	}) {
+		bd = 0
 	}
 	recs = slices.Delete(recs, i, i+1)
 	if err := c.store.SaveL2Circuits(recs); err != nil {

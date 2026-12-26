@@ -954,10 +954,8 @@ type CircuitPort struct {
 // goroutine of the watcher removes and withdraws them as ForgetPortMACs does,
 // in one scan of fdb_map for every circuit queued until it gets to them, so
 // a request that removes many circuits does not cost a scan each. The MACs
-// the port learned for its other circuits' bridge domains stay; another
-// circuit of the same bridge domain on that port learns its MACs again from
-// its next frames. Before Start and after Stop nothing removes them: they
-// are left to ageing.
+// the port learned for its other circuits' bridge domains stay. Before Start
+// and after Stop nothing removes them: they are left to ageing.
 func (w *FDBWatcher) ForgetCircuitMACs(circuits ...CircuitPort) {
 	w.circuitMu.Lock()
 	defer w.circuitMu.Unlock()
@@ -1307,6 +1305,9 @@ func (w *FDBWatcher) replayTargets(ifindexes []int) (sinks []MACSink, tc map[int
 // bridge aged them while XDP still saw them), as the reconciliation pass
 // announces them. neighs is the listing of the bridge FDB the replay used.
 func (w *FDBWatcher) replayFdbMap(sinks []MACSink, tc, xdp map[uint16]struct{}, neighs []netlink.Neigh) error {
+	if len(tc)+len(xdp) == 0 {
+		return nil
+	}
 	var only uint16 // the one BD of the replay, or 0: every BD
 	if len(tc)+len(xdp) == 1 {
 		for bd := range tc {

@@ -558,3 +558,30 @@ func TestL2CircuitsRestoreRefuses(t *testing.T) {
 		t.Error("restore guessed past a failed lookup")
 	}
 }
+
+// A deleted circuit takes along the MACs of its bridge domain on its port,
+// unless another circuit of that bridge domain stays on the port: fdb_map
+// does not tell which of them learned a MAC.
+func TestDeleteForgetsTheMACsOfItsBridgeDomainOnItsPort(t *testing.T) {
+	l := LinkID{Name: "veth0", Ifindex: 7, MAC: macA}
+	c, _, _ := newTestCircuits(map[uint32]LinkID{7: l})
+	var forgot []map[circuitBD]struct{}
+	c.forgetMACs = func(gone map[circuitBD]struct{}) { forgot = append(forgot, gone) }
+	for _, ckt := range []L2Circuit{circuitOn(l, 10, 100, [bpf.ESILen]byte{}), circuitOn(l, 30, 100, [bpf.ESILen]byte{})} {
+		if err := c.Create(ckt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.Delete(7, 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(forgot) != 0 {
+		t.Fatalf("forgot %v while VLAN 30 of the same bridge domain stays on the port", forgot)
+	}
+	if err := c.Delete(7, 30); err != nil {
+		t.Fatal(err)
+	}
+	if want := []map[circuitBD]struct{}{{{7, 100}: {}}}; !reflect.DeepEqual(forgot, want) {
+		t.Errorf("forgot %v, want %v", forgot, want)
+	}
+}
