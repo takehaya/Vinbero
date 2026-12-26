@@ -558,7 +558,7 @@ sequenceDiagram
 ```
 
 `fdb_map` stores an `fdb_entry`. The `is_remote` flag selects the forward target, and either kind can be learned or provisioned before any frame arrives (`FdbCreate`, BGP RT2, a control-plane plugin):
-- `is_remote=0`: a local port `oif` (learned by H.Encaps.L2 or FDBWatcher, or written by `FdbCreate`)
+- `is_remote=0`: a local port `oif` (learned by H.Encaps.L2 or FDBWatcher, or written by `FdbCreate`), and in the place of `peer_index` the VLAN of the circuit behind it ([bridge_domain.md](bridge_domain.md#a-frame-from-the-core-gets-the-tag-of-its-circuit))
 - `is_remote=1`: a `peer_index` (learned by End.DT2 when the outer source matches `bd_peer_reverse_map`, or written by BGP RT2 or a plugin). For EVPN peers the reverse-map key is the service SID masked to its locator length, or `/48` when the SID carries no usable structure, so a PE that sources outside its SID locator does not match; `BdPeerCreate` registers `remote_src_addr`, falling back to `src_addr` when it is omitted
 
 New dynamic entries, local and remote, also need room under the bridge domain's learning cap (`settings.l2.bridge_domains[].max_learned_macs`): once the BD holds that many, a frame from a new MAC is still forwarded, but the MAC is not learned and frames to it are flooded. End.DT2 skips plugin-owned peers (the owner tag starts with `plugin:`); the exemption follows the owner tag, not the peer's dispatch mode, so an operator-created peer that uses a plugin slot is still learned from.

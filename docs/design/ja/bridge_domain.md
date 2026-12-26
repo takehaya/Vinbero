@@ -212,6 +212,22 @@ End.DT2 で MAC を学習するには、送信側の PE で `source_locator` と
 異なる場合も、vinberod は警告を出したうえで経路を広告できます。
 受信側では、フレームの送信元が逆引きの key と一致しなくても、RT2 で受けた MAC を FDB に登録できます。
 
+### コアから届くフレームに回線の tag を付ける
+
+local エントリーは、MAC がいる回線の VLAN も記録します。場所は、remote エントリーが `peer_index` を置く 2 byte です (untagged の回線や回線が無いときは 0)。
+XDP の学習は、フレームが入ってきた回線の VLAN を書き、ホストが同じポートの別の回線へ移ると書き直します。知らせるのは別のポートへの移動だけです。広告する MAC は変わらないからです。
+tc mode の BD の bridge が知らせるエントリーと、remote エントリーから引き継いだ MAC は、同じポートにいる間は XDP が書いた VLAN を保ち、それ以外では 0 を取ります。bridge は、ホストがポートのどの回線にいるのか、そもそも回線にいるのかを知らせません。VLAN の回線しか無いポートで tag 無しで送るホストは、どの回線にもいません。回線にいるホストは、次のフレームで XDP から VLAN を得ます。
+static エントリー (`FdbCreate`) は、そのポートが BD に持つ回線が 1 つならその VLAN を、無いときや複数あるときは 0 を取ります。VLAN は書いたときに取り、その後の回線の変更には追従しません。
+以前の版が書いたエントリーは 0 を持ちます。学習したエントリーはホストの次のフレームで、static エントリーは書き直したときに VLAN を得ます。
+
+End.DT2U と、FDB に当たったときの End.DT2M は、tag の無いフレームを VLAN が 0 でない local エントリーへ送るとき、`{port, VLAN}` がまだその BD の回線であれば、redirect の前にその VLAN と優先度 0 の 802.1Q の tag を付けます。
+これで、`{port, VLAN}` の回線の先のホストが、ほかの PE が tag 無しで送るフレームを受け取れます。非対称 IRB で route したフレーム (入口の PE を tag 無しで出ます) や、ほかの PE の BD の untagged の回線から来たフレームがそれにあたります。
+tag は回線のもので、それを知っているのは回線がある PE だけです。RFC 7432 の 6.1 節も、VLAN の変換をフレームを届ける PE に置いています。
+tag の付いたフレームはそのまま送ります。tag を取り除いたり置き換えたりはしないので、別の VLAN の回線から来たフレームは、これまでどおりその VLAN のままです。
+FDB に無くて flood するフレームと、XDP が 1 つの PE の回線の間で転送するフレームには tag を付けません。
+回線の tag の種類は記録しないので、802.1ad や QinQ のフレームを受ける回線にも 802.1Q の tag を付けます。
+untagged の回線では End.DT2U の比較が 1 つ増えます。tag を付けるときは回線の lookup が 1 回増えます。
+
 ### 学習の保護
 
 XDP のローカル学習はリモートエントリを上書きしません。End.DT2で「このMACはPE3の先にいる」と学習した内容が、H.Encaps.L2側のローカル学習で壊されることを防ぎます。local の frame はリモートエントリの経過時間も更新しないので、この PE に移ってきたホストの frame が、core から学習したリモートエントリを生かし続けることはありません。xdp モードの BD では学習で置き換えられない MAC の通知で、tc モードの BD では bridge の通知で control plane が MAC を引き継ぎます。そうでなければエントリは ageing で消え (`fdb_aging_seconds` が 0 より大きいとき)、ホストの次の frame で local として学習されます。group bit の立った送信元 MAC (broadcast と multicast) は 1 台のホストを指さないので、local でも core からでも学習せず、group MAC 宛ての frame は FDB を引かずに flood します。tc モードの BD の kernel の bridge が port で学習したと通知した MAC は、End.DT2 が学習したリモートエントリを置き換え、受信した RT2 のエントリにも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。

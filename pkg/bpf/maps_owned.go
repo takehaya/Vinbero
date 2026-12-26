@@ -155,13 +155,19 @@ func (m *MapOperations) DeleteMupUplinkV6Owned(instance uint32, endpoint string,
 	return deleteControlEntry[MupUplinkV6Key, HeadendEntry](m.objs.MupUplinkV6Map, m.mupUplinkV6Owners, key, owner, true)
 }
 
+// CreateFdbOwned writes the FDB entry of mac in bdID for owner. A local entry
+// takes the VLAN of its oif's circuit in the BD (circuitVlan) as it is
+// written; it does not follow later circuit changes.
 func (m *MapOperations) CreateFdbOwned(bdID uint16, mac net.HardwareAddr, entry *FdbEntry, owner OwnerTag) error {
 	if len(mac) != 6 || entry == nil {
 		return errors.New("FDB requires an Ethernet MAC and entry")
 	}
+	value := *entry
+	if value.IsRemote == 0 && value.Oif != 0 {
+		value.PeerIndex, _ = m.circuitVlan(bdID, value.Oif)
+	}
 	m.controlLifecycle.Lock()
 	defer m.controlLifecycle.Unlock()
-	value := *entry
 	// RPC callers retain their explicit static/dynamic setting. Route-owned
 	// entries must survive aging and BPF remote-MAC learning.
 	if owner != OwnerRPC {

@@ -212,6 +212,22 @@ For End.DT2 learning, match the sending PE's `source_locator` base to its `defau
 If they differ, vinberod can warn and still advertise the route.
 The receiver can install the RT2 MAC in the FDB even when the frame's source misses the reverse key.
 
+### A frame from the core gets the tag of its circuit
+
+A local entry also records the VLAN of the circuit its MAC is behind, in the two bytes where a remote entry keeps its `peer_index` (0 for an untagged circuit, or none).
+XDP learning writes the VLAN of the circuit the frame came in on, and writes it again when the host moves to another circuit of the same port; only a move to another port is reported, as the advertised MAC stays the same.
+An entry that the bridge of a tc mode BD reports, and a MAC taken over from a remote entry, keep the VLAN XDP wrote while the entry stays on the same port, and get 0 otherwise. The bridge does not tell which circuit of the port a host is on, or whether it is on one at all: a host that sends untagged on a port whose only circuit has a VLAN is behind no circuit. A host behind a circuit gets the VLAN from XDP with its next frame.
+A static entry (`FdbCreate`) takes the VLAN of the one circuit its port has in the BD, and 0 when the port has none or several there. It takes the VLAN when it is written and does not follow later changes of the circuits.
+Entries written by an earlier version hold 0: a learned one gets the VLAN with the host's next frame, a static one when it is written again.
+
+When End.DT2U, or End.DT2M on an FDB hit, sends a frame without a tag to a local entry whose VLAN is not 0, and `{port, VLAN}` is still a circuit of the BD, it adds an 802.1Q tag with that VLAN and priority 0 before the redirect.
+This is how a host behind a `{port, VLAN}` circuit receives what another PE sends untagged: a frame routed by asymmetric IRB, which leaves the ingress PE without a tag, or a frame from an untagged circuit of the BD on the other PE.
+The tag belongs to the circuit, and only the PE the circuit is on knows it; RFC 7432 section 6.1 likewise places the VLAN translation on the PE that delivers the frame.
+A frame that carries a tag is sent as it is: no tag is removed or replaced, so a frame from a circuit of another VLAN keeps that VLAN, as before.
+A frame flooded after an FDB miss gets no tag, and neither does a frame XDP switches between the circuits of one PE.
+The tag type of a circuit is not recorded, so a circuit that takes 802.1ad or QinQ frames gets an 802.1Q tag too.
+An untagged circuit costs End.DT2U one more compare; the tag costs one lookup of the circuit.
+
 ### Protecting what was learned
 
 Local learning in XDP does not overwrite remote entries. This keeps local learning on the H.Encaps.L2 side from clobbering what End.DT2 learned ("this MAC is behind PE3"). Nor does a local frame refresh a remote entry's age, so the frames of a host that moved here do not keep its remote entry learned from the core alive: the control plane takes the MAC over on the held report of an xdp mode BD or the bridge's notification of a tc mode BD, and otherwise the entry ages out (with `fdb_aging_seconds` above 0) and the host's next frame learns it as local. A source MAC with the group bit (broadcast or multicast) names no single host and is not learned, locally or from the core, and a frame to a group MAC is flooded without an FDB lookup. A MAC that the kernel bridge of a tc-mode BD reports learning on a port does replace a remote entry that End.DT2 learned, and takes the place of the entry of a received RT2 by MAC Mobility (see [srv6_bgp.md](./srv6_bgp.md#mac-mobility)).
