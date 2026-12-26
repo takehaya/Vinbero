@@ -221,9 +221,9 @@ XDP のローカル学習はリモートエントリを上書きしません。E
 tc モードの BD では、kernel の bridge の FDB を `fdb_map` に写し、EVPN の自動広告では RT2 にします。
 
 - bridge の port の MAC と bridge 自身の MAC は `fdb_map` には写しますが、RT2 にはしません。decap したフレームは bridge の送信経路に redirect されるので、host には届かないためです。`bridge fdb add MAC dev tap0 master` のように operator が port に置いた MAC は RT2 にします
-- bridge が持っている MAC の寿命は kernel が決めます。`settings.fdb_aging_seconds` の ageing は、bridge が `fdb_map` のエントリーと同じ port に持っている local MAC を消しません。`ageing_time` で消えたときの通知で withdraw します。static エントリーも bridge が消すまで残ります。bridge がその MAC を持っていない port のエントリー (ホストが attachment circuit でない bridge の port に移ったときなど、bridge は別の port に持っています) は、bridge のエントリーがないときと同じく、XDP が最後に見た時刻で ageing します。消えると RT2 を取り下げ、bridge がその MAC をまた知らせたとき (MAC を学習し直したときや、vinberod の起動時のように FDB を replay したとき) に RT2 に戻します。それまでは remote の PE からは flooding でホストに届きます
-- XDP が直近 30 秒以内に見ている MAC は、bridge が ageing で消しても `fdb_map` にも RT2 にも残します。ホストが remote とだけ通信していると bridge からは見えないためです。XDP からも見えなくなると ageing で消えます。起動時や広告を変える bind で BD の EVPN 自動広告を有効にしたときは、bridge の FDB の replay がこうした MAC も広告します。次の周期を待ちません
-- それより長く静かだった MAC は bridge の ageing で RT2 を取り下げます。XDP がまた学習すると、ageing の周期ごとに RT2 に戻します
+- どちらの ageing 処理でも、bridge が `fdb_map` と同じ port に持つ local MAC は残します。ホストが別の bridge port に移ると、XDP が移動先の port を監視していなくても、古い entry は通常どおり ageing で消え、RT2 も取り下げます。bridge が MAC を学習し直すか、vinberod が FDB を replay すると、再び RT2 を広告できます。
+- bridge が MAC の期限切れを通知しても、直近 30 秒以内に `fdb_map` の entry が更新されていれば、entry と RT2 を残します。XDP を通して remote とだけ通信するホストは bridge から見えないためです。bridge の FDB を replay したときも時刻を更新します。その後に更新がなければ ageing で消えます。
+- 同じ port にある、最後の更新から 30 秒を過ぎた entry は、bridge が期限切れを通知すると RT2 を取り下げます。XDP がまた学習すると、次の ageing の周期で RT2 に戻します。
 - ホストが別の port に移り、remote とだけ通信していると、XDP は `fdb_map` の entry を新しい port に書き換えますが、bridge は古い port に MAC を持ったままです。古い port の MAC を bridge が消しても (port の down や ageing)、`fdb_map` の entry は新しい port にあるので残し、RT2 も取り下げません
 
 どちらのモードの BD でも、RT2 を広告した MAC が `fdb_map` の local エントリーでなくなったときは、次の周期（`fdb_aging_seconds: 0` なら 30 秒ごと、そうでなければ `fdb_aging_seconds` ごと）に RT2 を取り下げます。ホストが別の PE に移り、core から届いたフレームで data plane がその MAC を remote として学習し直したときや、受信した RT2 がその MAC を書き換えたときです。どちらも通知を出さず、local の ageing は remote のエントリーを見ないためです。ageing で消えた remote のエントリーも、その MAC の RT2 が残っていれば取り下げます。

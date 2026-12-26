@@ -4014,7 +4014,7 @@ func (m *MapOperations) AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint1
 }
 
 // LocalFdbSeen reports whether a local entry exists for the MAC and, when
-// withinNs is non-zero, whether XDP saw it that recently.
+// withinNs is non-zero, whether XDP or the bridge refreshed it that recently.
 func (m *MapOperations) LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs uint64) bool {
 	var e FdbEntry
 	if err := m.objs.FdbMap.Lookup(buildFdbKey(bdID, mac), &e); err != nil || e.IsRemote != 0 {
