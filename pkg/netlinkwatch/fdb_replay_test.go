@@ -2,6 +2,7 @@ package netlinkwatch
 
 import (
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -38,5 +39,30 @@ func TestDumpBridgeAppliesARemovalDuringItAfterIt(t *testing.T) {
 	}
 	if len(ops.created) != 1 || len(ops.deleted) != 1 || !ops.gone[mac.String()] {
 		t.Errorf("created %v, deleted %v: want the add, then the removal", ops.created, ops.deleted)
+	}
+}
+
+// In a tc-mode BD a replay also announces the local MACs only fdb_map holds,
+// as the reconciliation pass does: XDP learned them and the bridge aged them
+// while XDP still saw them. A device's own address is not announced, and a
+// MAC the bridge holds goes through the bridge's path once.
+func TestDumpBridgeAnnouncesWhatOnlyFdbMapHolds(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink) // bridge 10 of BD 100, tc mode
+	w.deviceAddr = func(int) (net.HardwareAddr, error) { return ownMAC, nil }
+	inBridge := net.HardwareAddr{0xaa, 0, 0, 0, 0, 0x61}
+	onlyMap := net.HardwareAddr{0xaa, 0, 0, 0, 0, 0x62}
+	w.neighList = func(int, int) ([]netlink.Neigh, error) {
+		return []netlink.Neigh{
+			{Family: unix.AF_BRIDGE, MasterIndex: 10, LinkIndex: 3, HardwareAddr: inBridge, State: netlink.NUD_REACHABLE},
+			{Family: unix.AF_BRIDGE, MasterIndex: 10, LinkIndex: 3, HardwareAddr: ownMAC, State: netlink.NUD_PERMANENT},
+		}, nil
+	}
+	ops.local = map[uint16][]net.HardwareAddr{100: {inBridge, onlyMap, ownMAC}}
+	if err := w.DumpBridge(10); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := addsOf(sink), []string{inBridge.String(), onlyMap.String()}; !slices.Equal(got, want) {
+		t.Errorf("announced %v, want %v", got, want)
 	}
 }

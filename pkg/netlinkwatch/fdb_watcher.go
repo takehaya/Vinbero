@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"sync"
@@ -588,14 +589,36 @@ func (f *bridgeFDB) mayAdvertise(bd uint16, mac net.HardwareAddr) bool {
 // is logged and reported through unknown, so aging and reconciliation that do
 // not depend on it can continue.
 func (w *FDBWatcher) dumpBridgeFDB() *bridgeFDB {
+	bdOf := w.tcBridges()
+	if len(bdOf) == 0 {
+		return w.bridgeFDBOf(bdOf, nil)
+	}
+	neighs, err := w.neighList(0, unix.AF_BRIDGE)
+	if err != nil {
+		w.logger.Warn("FDB aging: dump the bridge FDB", zap.Error(err))
+		f := w.bridgeFDBOf(bdOf, nil)
+		f.unknown = true
+		return f
+	}
+	return w.bridgeFDBOf(bdOf, neighs)
+}
+
+// tcBridges returns the BD of each registered bridge of a tc-mode BD, by the
+// bridge's ifindex.
+func (w *FDBWatcher) tcBridges() map[int]uint16 {
 	w.mu.RLock()
+	defer w.mu.RUnlock()
 	bdOf := make(map[int]uint16, len(w.allowed))
 	for ifindex, bd := range w.allowed {
 		if !w.isXDPLearnedLocked(bd) {
 			bdOf[ifindex] = bd
 		}
 	}
-	w.mu.RUnlock()
+	return bdOf
+}
+
+// bridgeFDBOf sorts a listing of the bridge FDB by the bridges of bdOf.
+func (w *FDBWatcher) bridgeFDBOf(bdOf map[int]uint16, neighs []netlink.Neigh) *bridgeFDB {
 	f := &bridgeFDB{
 		bds:     make(map[uint16]struct{}, len(bdOf)),
 		held:    make(map[bpf.FdbKey][]uint32),
@@ -603,15 +626,6 @@ func (w *FDBWatcher) dumpBridgeFDB() *bridgeFDB {
 	}
 	for _, bd := range bdOf {
 		f.bds[bd] = struct{}{}
-	}
-	if len(bdOf) == 0 {
-		return f
-	}
-	neighs, err := w.neighList(0, unix.AF_BRIDGE)
-	if err != nil {
-		w.logger.Warn("FDB aging: dump the bridge FDB", zap.Error(err))
-		f.unknown = true
-		return f
 	}
 	for i := range neighs {
 		n := &neighs[i]
@@ -1137,8 +1151,10 @@ func isUnicastMAC(mac net.HardwareAddr) bool {
 // before Start; a bridge registered later (or whose sink is wired after Start)
 // needs this to pick up MACs already learned. Each MAC is re-synced into the BPF
 // fdb_map (idempotent, and a backstop for a failed Start-time Put) and advertised
-// only on success; the sink dedups, so a replay is idempotent. A no-op when no
-// sink is set.
+// only on success; the sink dedups, so a replay is idempotent. In a tc-mode BD
+// the local MACs only fdb_map holds are announced too, as the reconciliation
+// pass announces them (reconcileLocalMACs); in an xdp-mode BD fdb_map holds
+// them all. A no-op when no sink is set.
 func (w *FDBWatcher) DumpBridge(ifindex int) error {
 	w.mu.RLock()
 	bdID, ok := w.allowed[ifindex]
@@ -1180,6 +1196,24 @@ func (w *FDBWatcher) DumpBridge(ifindex int) error {
 		// already present, and a backstop if a Start-time Put had failed) and only
 		// then advertise RT2, so a MAC missing from the data plane is not advertised.
 		w.learnFromBridge(sinks, bdID, n, false)
+	}
+	// The local MACs only fdb_map holds (XDP learned them, and the bridge
+	// aged them while XDP still saw them) are announced as the
+	// reconciliation pass announces them, not only at its next run.
+	byBD, err := w.mapOps.ListLocalDynamicFdb(bdID)
+	if err != nil {
+		return fmt.Errorf("list the local MACs of fdb_map: %w", err)
+	}
+	if len(byBD[bdID]) == 0 {
+		return nil
+	}
+	ofBD := w.tcBridges()
+	maps.DeleteFunc(ofBD, func(_ int, bd uint16) bool { return bd != bdID })
+	kernel := w.bridgeFDBOf(ofBD, neighs)
+	for _, mac := range byBD[bdID] {
+		if _, held := kernel.held[bpf.FdbKey{BdId: bdID, Mac: [6]byte(mac)}]; !held && kernel.mayAdvertise(bdID, mac) {
+			w.announceIfLocal(sinks, bdID, mac)
+		}
 	}
 	return nil
 }
