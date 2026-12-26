@@ -923,6 +923,12 @@ func (c *Controller) applyGroupBatch(batch []cplane.GroupReplace, complete bool)
 		c.log(cplane.LogInfo, "opaque-session input not ready; waiting for replay")
 		return false
 	}
+	// commitGroups stops at a refused batch. The host replays the input
+	// after a commit it failed, and the replay declares every group again.
+	// The only GroupError this controller can get names a headend_vrf on a
+	// host without FeatureHeadendVRF (the text of ErrNoHeadendVRF); every
+	// group with an entry carries that VRF, so no such group can be
+	// declared there.
 	c.log(cplane.LogWarn, "opaque-session groups: "+err.Error())
 	return false
 }
