@@ -98,6 +98,33 @@ static __always_inline int slot_empty_verdict(struct xdp_md *ctx, __u32 l3_offse
     return srv6_fib_kernel_verdict(ctx, l3_offset, is_v4, STATS_SLOT_EMPTY_DROP);
 }
 
+// Local prefixes of each VRF (LPM Tries): the connected prefixes and the own
+// addresses (route types local, broadcast and anycast) of the VRF's kernel
+// tables, written by vinberod's local prefix watcher alone. Key: the headend
+// key of the prefix. Value: the key's own prefixlen (HEADEND_KEY_VRF_BITS +
+// the prefix length). process_headend_v4/v6 look a destination up here only
+// after it hit a headend entry, and hand it to the kernel when that entry is
+// not more specific than the local prefix. Not pinned: vinberod fills them
+// before its programs are attached or take over. Their capacity is
+// settings.entries.local_prefix.capacity; without preallocation an entry
+// costs memory only once written. Declared here and not in xdp_map.h, which
+// the plugin SDK includes: a plugin would get empty copies of them.
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct headend_v4_key);
+    __type(value, __u32);
+    __uint(max_entries, 16384);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
+} local_prefix_v4_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct headend_v6_key);
+    __type(value, __u32);
+    __uint(max_entries, 16384);
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
+} local_prefix_v6_map SEC(".maps");
+
 // local_prefix_takes_v4/v6 report whether a local prefix of the VRF
 // (local_prefix_v4_map / v6_map, written by vinberod for the connected
 // prefixes and own addresses of the VRF's kernel tables) takes a packet whose
