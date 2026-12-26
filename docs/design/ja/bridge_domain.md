@@ -82,10 +82,6 @@ eth0 の VLAN 100 に入ってきたフレームを BD 100 として扱います
   2 個目以降には IPv6 アドレスのほか、packed 形式の REPLACE-C-SID container（RFC 9800）も使えます。
   どの segment にも `::` と zone 付きのアドレスは使えません。
 - `bd_id` は 0-65535、`vlan_id` は 0-4095 です。範囲外の値は、切り詰めて別の BD や VLAN にせず拒否します。以前の版が 4095 を超える `vlan_id` で保存した回線は、`hl2 delete` で消せます。
-- `src_addr` は、この PE が peer へ送る frame の outer source です。`remote_src_addr` は、peer からこの PE に届く frame の outer source、つまり peer 側の `src_addr` です。End.DT2 は、outer source が `remote_src_addr` の frame の inner source MAC をこの peer へ学習し、peer の `esi` をその frame に当てます。省略すると `src_addr` を使います。この field が無かったころと同じ動作で、相手の PE がこちらの `src_addr` で送ってこない限り、どの frame にも一致せず、相手側の MAC 宛ての unicast は flood され続けます。BGP の EVPN で同じ bridge domain に経路を受けている PE や、plugin が MAC を持つ peer を置く PE を `remote_src_addr` に指定しないでください。逆引きの entry は PE ごとに 1 つで、先に書いた側が持つため、後から来た側 (この create、その PE の RT2 の peer、または plugin の peer) は書けません。
-- `src_addr`、`segments`、`mode`、`esi` が同じ operator の peer がすでにあれば、新しい flood slot を取らずに成功を返し、その peer の slot に書き直します。その slot の逆引きは、この要求の `remote_src_addr` (省略時は `src_addr`) だけになり、前に指定した source は外れます。owner の記録が無い同じ内容の peer (owner を記録しない版が pin した map に残ったもの) も operator の peer として扱います。client の再試行や、`pin_maps` で残った map に設定 script をもう一度流しても、新しい slot は増えません。ただし、これより前の版が同じ peer をすでに 2 つの slot に入れていた場合、書き直すのは番号の小さい slot だけで、もう 1 つは残ります。BD の operator の peer を `peer delete --bd-id` ですべて消してから作り直してください。
-- `peer delete --bd-id` (`BdPeerDelete`) は、その BD の operator の peer を消します。BGP (IMET 経路) や plugin が入れた flood peer は、`peer flush` と同じく残し、error にもしません。
-- `peer delete` と `peer flush` は、消す peer の背後で End.DT2 が学習した remote の MAC も、コマンドごとに FDB を 1 回読んで消します。残すと、その slot を次に使う peer へ既知 unicast が届くためです。`FdbCreate` で書いた entry と static な entry は残します。MAC は、それを送ってくる peer の背後でまた学習されます。その間にローカルの port へ移った MAC のために、vinberod は bridge の FDB をもう一度 EVPN の処理に通します。それらの MAC を消し終えるまでは、その slot は、その範囲にほかの空いた slot がないときにだけ peer (operator、plugin、BGP EVPN のどれのものでも) に渡します。消せなかったときは、その範囲に次の peer を置く前と、次の `peer delete` か `peer flush` で、もう一度消します。`peer delete` はそれをエラーとして返し、`peer flush` は消した peer の数を返します。
 - `mode` は H.Encaps.L2 (省略時) か H.Encaps.L2.Red です。dispatcher はこの 2 つ以外の mode の回線を回線なしとして扱うので、ほかの mode と plugin の slot は拒否します。
 
 ### ② SidFunctionCreate でdecap後のBDを指定する
@@ -126,9 +122,21 @@ BD 100にリモートPEを追加します。BUM trafficが発生すると、こ�
   header に 222 byte 必要なため、使える headroom が 216 byte だと XDP は unicast のフレームと xdp モードの BUM のコピーを破棄します。
   tc モードの BD ではこの peer にも flood できます。
   H.Encaps.L2.Red ならどちらのモードでも 10 個分が収まります。
-- plugin の slot が処理するのは unicast だけです。
+- `mode` には H.Encaps.L2（既定）、H.Encaps.L2.Red、headend_l2 の plugin の slot（16～31）のいずれかを指定します。
+  plugin の slot が処理するのは unicast だけです。
+  空の slot も指定できますが、plugin を登録するまで、この peer 宛ての unicast は破棄されます。
   BUM のコピーには H.Encaps.L2 を使うため、segment が 10 個のときの警告は XDP で送る BUM のコピーだけが対象です（`BUM_EGRESS_DROP`）。
-- `mode` は H.Encaps.L2 (省略時)、H.Encaps.L2.Red、または headend_l2 の plugin の slot (16-31) です。slot を指定すると、この peer への unicast は plugin を通ります。slot に plugin が登録されているかは検査しないので、登録するまで、この peer への unicast は捨てられます。BUM のコピーは H.Encaps.L2 で encap します。
+- `src_addr` にはこの PE の外側の送信元、`remote_src_addr` には相手の PE の外側の送信元を指定します。
+  どちらにも SRv6 の node のアドレスを使います。
+  `src_addr` を省略するか `::` にすると、この PE は `::` で送信します。
+- End.DT2 は受信したフレームの外側の送信元を逆引きし、内側の送信元 MAC を学習して peer の `esi` を適用します。
+  `remote_src_addr` だけを指定した場合も、逆引きの key は `remote_src_addr` です。
+  `remote_src_addr` を省略するか `::` にすると、key は `src_addr` です。
+  両方とも省略すると key は `::` です。
+- BGP の EVPN で同じ bridge domain に経路を受けている PE や、plugin が MAC を持つ peer を置く PE を `remote_src_addr` に指定しないでください。逆引きの entry は PE ごとに 1 つで、先に書いた側が持つため、後から来た側 (この create、その PE の RT2 の peer、または plugin の peer) は書けません。
+- `src_addr`、`segments`、`mode`、`esi` が同じ operator の peer がすでにあれば、新しい flood slot を取らずに成功を返し、その peer の slot に書き直します。その slot の逆引きは、この要求の `remote_src_addr` （省略時と `::` のときは `src_addr`） だけになり、前に指定した source は外れます。owner の記録が無い同じ内容の peer (owner を記録しない版が pin した map に残ったもの) も operator の peer として扱います。client の再試行や、`pin_maps` で残った map に設定 script をもう一度流しても、新しい slot は増えません。ただし、これより前の版が同じ peer をすでに 2 つの slot に入れていた場合、書き直すのは番号の小さい slot だけで、もう 1 つは残ります。BD の operator の peer を `peer delete --bd-id` ですべて消してから作り直してください。
+- `peer delete --bd-id` (`BdPeerDelete`) は、その BD の operator の peer を消します。BGP (IMET 経路) や plugin が入れた flood peer は、`peer flush` と同じく残し、error にもしません。
+- `peer delete` と `peer flush` は、消す peer の背後で End.DT2 が学習した remote の MAC も、コマンドごとに FDB を 1 回読んで消します。残すと、その slot を次に使う peer へ既知 unicast が届くためです。`FdbCreate` で書いた entry と static な entry は残します。MAC は、それを送ってくる peer の背後でまた学習されます。その間にローカルの port へ移った MAC のために、vinberod は bridge の FDB をもう一度 EVPN の処理に通します。それらの MAC を消し終えるまでは、その slot は、その範囲にほかの空いた slot がないときにだけ peer (operator、plugin、BGP EVPN のどれのものでも) に渡します。消せなかったときは、その範囲に次の peer を置く前と、次の `peer delete` か `peer flush` で、もう一度消します。`peer delete` はそれをエラーとして返し、`peer flush` は消した peer の数を返します。
 
 `FdbCreate` で静的な entry を作るときの `oif` は、このホストの interface の ifindex でなければなりません。静的な entry は学習で置き換わらないので、存在しない ifindex を書くと、その entry を削除するまで、End.DT2 で受けたその MAC 宛てのフレームはその ifindex への redirect になって捨てられます。ローカルの port から入るユニキャストフレームも、xdp mode で devmap を持つ BD では同じく捨てられます。tc mode の BD と devmap を持たない BD では bridge に渡し、その先は bridge の転送に従います。BD 0 の静的な entry は、`bd_id` 0 の End.DT2 が引くので作れます。静的な entry の interface が削除されると、vinberod はその entry を消し (link watcher が削除の通知で、または次の sweep で。sweep は watch の購読中に 1 分ごとに動きます)、BD、MAC、ifindex を付けて `Removed a static FDB entry of a deleted interface` を log に出します。学習がその MAC を存在する port で取れるようにするためです。対象は `FdbCreate` が書いた entry です。XDP plugin が `fdb_map` に書いたものなど持ち主の記録の無いローカルの静的な entry も、watcher が FDB を走査するときに消します。走査するのは起動後に 1 回と、その後はその走査で見つけた entry か、それ以降に `FdbCreate` が書いた entry の interface が削除されたときだけです。EVPN と control-plane plugin の entry はそれぞれの持ち主が消します。同じ名前で作り直した interface は別の ifindex を持つので、entry を作り直してください。別の network namespace に移した interface (`ip link set X netns N`) もここでは削除として扱います。watcher がその interface が無いと判断した時点で entry を消し、interface を戻しても (たいてい同じ ifindex を持ちます) entry は戻りません。
 
@@ -189,13 +197,20 @@ host1 → eth0 → XDP:
 
 ```
 SRv6パケット → End.DT2 decap → inner frame:
-  src MAC = 11:22:33:44:55:66 は PE3(peer_index=0) の先にいると記録する
-  → fdb_map[(BD100, 11:22:33:44:55:66)] = { remote, peer_index=0 }
+  src MAC = 02:22:33:44:55:66 は PE3(peer_index=0) の先にいると記録する
+  → fdb_map[(BD100, 02:22:33:44:55:66)] = { remote, peer_index=0 }
 ```
 
 次にこのMACへのユニキャストが来たら、BUM floodせずに直接PE3へSRv6 encapします。
 
-End.DT2 が遠くの MAC を学習するのは、フレームの外側の送信元が、その BD の peer の逆引きの key と一致したときだけです。key は peer の `remote_src_addr`、省略時は `src_addr` です (上の ③)。EVPN の peer の key は、広告する SRv6 SID から作る locator の base (その外側の送信元) で、BGP next hop ではありません。SID Structure が無いときは /48 の locator とみなします。この逆引きを書くのは RT2 で、RT3 は flood slot を与えるだけで書きません。`default_locator` A の SID を広告しながら `source_locator` B で送る PE は、A で記録され、frame は B を運ぶので何も学習されません。2 つの base を揃えてください。`peer create` で作った operator の peer は、要求の `remote_src_addr` に相手の送信元を書かない限り自分の `src_addr` が key なので、相手が自分のアドレスで送ってくる場合は `remote_src_addr` を書いてください。書かないと何も学習せず、相手側の MAC 宛てのユニキャストは全 peer への flood のままです。
+End.DT2 が遠くの MAC を学習するには、フレームの外側の送信元がその BD の逆引きの key と一致する必要があります。
+EVPN の peer では、RT2 が広告した SRv6 SID から locator の base を求め、逆引きの key として書き込みます。
+SID Structure がないときは /48 の locator とみなします。
+RT3 は flood slot だけを用意し、逆引きの key は書きません。
+
+End.DT2 で MAC を学習するには、送信側の PE で `source_locator` と `default_locator` の base を揃えます。
+異なる場合も、vinberod は警告を出したうえで経路を広告できます。
+受信側では、フレームの送信元が逆引きの key と一致しなくても、RT2 で受けた MAC を FDB に登録できます。
 
 ### 学習の保護
 
