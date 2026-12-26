@@ -133,6 +133,13 @@ func (s *builtinDeliveryState) refresh(key string, isClaimed func(bgp.RouteEvent
 // path stays withheld: the applier would read its codepoint as an ordinary
 // service SID. The group's other paths get what those claims kept from
 // them. Unlike refresh, it sends nothing that did not change.
+//
+// The claims go before the release is planned, and an event in between
+// decides its path under the claims without them: an unclaimed path is
+// delivered. Such a path stays delivered; withholding it here would
+// withdraw what the applier was just given, and the path would stay away
+// until it changed again. A path delivered before the claim existed is not
+// one of them: the claim took it from the applier and from delivered.
 func (s *builtinDeliveryState) releaseGroup(key string, codepoints map[uint16]struct{}, isClaimed func(bgp.RouteEvent) bool) []bgp.RouteEvent {
 	g := s.groups[key]
 	if g == nil || !carriesAny(g.routes, codepoints) {
@@ -149,9 +156,13 @@ func (s *builtinDeliveryState) releaseGroup(key string, codepoints map[uint16]st
 	// no VRF from the others; it is only not delivered itself.
 	plan, _, _ := s.plan(g, isClaimed)
 	for path, route := range g.routes {
-		if _, released := codepoints[route.EndpointBehavior]; released && !isClaimed(route) {
-			plan[path] = builtinDelivery{}
+		if _, released := codepoints[route.EndpointBehavior]; !released || isClaimed(route) {
+			continue
 		}
+		if _, sent := g.delivered[path]; sent {
+			continue
+		}
+		plan[path] = builtinDelivery{}
 	}
 	var actions []bgp.RouteEvent
 	for _, previous := range sortedPaths(g.delivered) {

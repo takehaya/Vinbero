@@ -1620,7 +1620,10 @@ So taking and releasing claims is matched against the flow of routes.
   service SIDs. The other paths of a prefix, which a claimed path kept out of a VRF, are handed to
   the built-in applier at the release itself, without waiting for a path to change. This holds
   for unregister, for forget, and for an upgrade that drops a behavior (once the registration
-  has taken over).
+  has taken over). The claim goes before that hand-over: an upgrade drops it when it
+  subscribes, unregister just before. A path carrying the released codepoint that changes in
+  between is delivered then, like any path re-evaluated after the release, and the release
+  leaves it delivered.
   Because the flush comes first, the owner collision the claim was preventing (the plugin's
   writes and the built-in install fighting over the same prefix, while an entry with the
   wrong meaning keeps carrying traffic) does not happen. But all the flush guarantees is that

@@ -1550,7 +1550,10 @@ service SID として自分の owner で install します。plugin が同じ pr
   更新・withdraw で再評価された経路は built-in に配られ、通常の service SID として
   扱われます。claim を持つ path が VRF から締め出していた同じ prefix の別の path は、
   path の変化を待たず、解放の時点で built-in に渡します。unregister、forget、behavior を
-  外す upgrade (登録が引き継いだ後) のどれでも同じです。
+  外す upgrade (登録が引き継いだ後) のどれでも同じです。claim はこの受け渡しより先に
+  外れます。upgrade では subscribe の時点、unregister では直前です。その間に変化した、
+  解放した codepoint を持つ path は、解放後に再評価された経路と同じくその時点で
+  built-in に配られ、解放の時点でも配られたままにします。
   flush が先なので、claim が防いでいた owner 衝突 -- plugin の
   書き込みと built-in の install が同じ prefix を奪い合い、誤った意味の entry が
   traffic を運び続けること -- は起きません。ただし flush が保証するのは衝突が

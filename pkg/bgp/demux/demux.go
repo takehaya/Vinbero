@@ -510,8 +510,9 @@ func (d *Demux) RefreshBuiltinClaims() {
 // VRF, is delivered or has its exclusion lifted. The paths that carry a
 // released codepoint stay withheld until they change; delivered now, the
 // appliers would install a codepoint they do not implement as an ordinary
-// service SID. Call it after the release; RefreshBuiltinClaims would hand
-// those paths over too.
+// service SID. One that changed after the release and before this call was
+// delivered then, and stays delivered. Call it after the release;
+// RefreshBuiltinClaims would hand those paths over too.
 //
 // It walks the paths the views retain, in memory, and sends only what
 // changes, so it is meant for a release, not for every update.
