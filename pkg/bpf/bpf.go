@@ -327,8 +327,10 @@ func incompatiblePinError(spec *ebpf.CollectionSpec, pinPath string, err error) 
 		_ = m.Close()
 	}
 	return fmt.Errorf("pinned maps in %s do not match this build (%s): "+
-		"stop vinberod, remove the pin directory and apply the configuration again: %w",
-		pinPath, strings.Join(names, ", "), err)
+		"stop vinberod, remove the pin directory and apply the configuration again "+
+		"(with graceful_restart on, start once with it off before removing the pin directory: "+
+		"that detaches the links under %s/links, which the earlier run left attached): %w",
+		pinPath, strings.Join(names, ", "), pinPath, err)
 }
 
 // endpointBuiltinProgs maps each built-in srv6_local_action to the program

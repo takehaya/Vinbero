@@ -699,7 +699,8 @@ func TestPinnedMapShrinkAndBPFReferencedMismatchRefused(t *testing.T) {
 		if !errors.Is(err, ebpf.ErrMapIncompatible) {
 			t.Fatalf("error = %v, want ebpf.ErrMapIncompatible", err)
 		}
-		if !strings.Contains(err.Error(), "sid_function_owner_map") || !strings.Contains(err.Error(), "remove the pin directory") {
+		if !strings.Contains(err.Error(), "sid_function_owner_map") || !strings.Contains(err.Error(), "remove the pin directory") ||
+			!strings.Contains(err.Error(), "start once with it off") {
 			t.Fatalf("error %q lacks map name or operator recovery instructions", err.Error())
 		}
 
@@ -769,7 +770,8 @@ func TestPinnedMapShrinkAndBPFReferencedMismatchRefused(t *testing.T) {
 		if !errors.Is(err, ebpf.ErrMapIncompatible) {
 			t.Fatalf("ReadCollection error = %v, want ebpf.ErrMapIncompatible", err)
 		}
-		if !strings.Contains(err.Error(), "bd_peer_l2_ext_map") || !strings.Contains(err.Error(), "remove the pin directory") {
+		if !strings.Contains(err.Error(), "bd_peer_l2_ext_map") || !strings.Contains(err.Error(), "remove the pin directory") ||
+			!strings.Contains(err.Error(), "start once with it off") {
 			t.Fatalf("ReadCollection error %q lacks map name or recovery instructions", err.Error())
 		}
 

@@ -244,9 +244,12 @@ func recoverPinnedCollectionState(cfg *config.Config, obj *bpf.BpfObjects, logge
 	// indices would hand those indices out again, so the start stops here.
 	if err := mapOps.RecoverAuxIndices(); err != nil {
 		if errors.Is(err, bpf.ErrAuxOwnersMissing) {
+			pinPath := bpf.PinPath(cfg)
 			return nil, nil, fmt.Errorf("pinned maps in %s are not usable by this build: "+
-				"stop vinberod, remove the pin directory and apply the configuration again: %w",
-				cfg.Setting.PinMaps.Path, err)
+				"stop vinberod, remove the pin directory and apply the configuration again "+
+				"(with graceful_restart on, start once with it off before removing the pin directory: "+
+				"that detaches the links under %s/links, which the earlier run left attached): %w",
+				pinPath, pinPath, err)
 		}
 		return nil, nil, fmt.Errorf("recover the aux index owners: %w", err)
 	}

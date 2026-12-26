@@ -289,6 +289,7 @@ func TestCheckBdPeerLayout(t *testing.T) {
 		"peer {bd 101, index 9} with ECMP group 78 (no owner)",
 		"peer {bd 101, index 31} with ECMP group 79 (" + string(OwnerBGPEVPN(65001)) + ")",
 		"(2 in all)",
+		"start once with it off",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("refusal does not name %q: %v", want, err)

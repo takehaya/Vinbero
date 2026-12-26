@@ -69,7 +69,8 @@ func TestAuxOwnersMissingRefusesStart_Kernel(t *testing.T) {
 		t.Fatal("started with aux indices whose owners are unknown")
 	}
 	if !errors.Is(err, bpf.ErrAuxOwnersMissing) ||
-		!strings.Contains(err.Error(), pinDir) || !strings.Contains(err.Error(), "remove the pin directory") {
+		!strings.Contains(err.Error(), pinDir) || !strings.Contains(err.Error(), "remove the pin directory") ||
+		!strings.Contains(err.Error(), "start once with it off") {
 		t.Fatalf("start error %q, want ErrAuxOwnersMissing naming %s and the pin directory guidance", err, pinDir)
 	}
 

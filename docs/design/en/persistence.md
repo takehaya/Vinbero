@@ -425,7 +425,7 @@ When a map with the same name exists in the pin dir at startup, before using it 
 None of these can be changed after a BPF map is created, so if even one differs, the load fails and the daemon does not start. Pinned maps are never deleted automatically, and their entries are never converted to another layout. The exception is when the flags differ only in the presence of `BPF_F_RDONLY_PROG`: such maps are recreated at startup as described in [Moving to `BPF_F_RDONLY_PROG`](#moving-to-bpf_f_rdonly_prog). Another is `esi_map` and `esi_peer_map`, whose pins are removed and the maps created anew, as described above. The error shows the names of the mismatched maps, the pin dir, and the difference that cilium/ebpf reports (for example `KeySize: 8 changed to 12`).
 
 ```
-pinned maps in /sys/fs/bpf/vinbero do not match this build (headend_v4_map, headend_v4_owner_map): stop vinberod, remove the pin directory and apply the configuration again: ...
+pinned maps in /sys/fs/bpf/vinbero do not match this build (headend_v4_map, headend_v4_owner_map): stop vinberod, remove the pin directory and apply the configuration again (with graceful_restart on, start once with it off before removing the pin directory: that detaches the links under /sys/fs/bpf/vinbero/links, which the earlier run left attached): ...
 ```
 
 The key size is one of the compatibility conditions. For example, the key of `headend_v4_map` / `headend_v6_map` and of their owner maps is `{prefixlen, vrf_id, prefix}`: 12 bytes for IPv4 and 24 bytes for IPv6 (for the layout, see [plugin-sdk.md](plugin-sdk.md#headend-map-keys)). Pins created by a build with a different key layout are refused for a key size mismatch, both the main maps and the owner maps. Deleting only the main maps does not fix startup.
@@ -436,9 +436,13 @@ Typical causes of a mismatch:
 - Vinbero was replaced by a version with a different struct layout for a map's key or value. Versions in which the plugin SDK's `VINBERO_SDK_VERSION` is bumped as BREAKING are such versions
 - A map name changed (the old pin is left unused)
 
-On a mismatch, stop the daemon, delete the pin dir, start the daemon, and then put the state back.
+On a mismatch, stop the daemon, delete the pin dir, start the daemon, and then put the state back. If `graceful_restart` was on, start once with it off first: startup detaches the `links/` pins before it checks the pin compatibility conditions ([Attaching the XDP program](#attaching-the-xdp-program)), so the earlier programs' links are gone before the pin dir that holds them is deleted. That start may stop at the pin mismatch.
 
 ```bash
+# with graceful_restart on: start once with it off (this detaches links/; stopping at the pin mismatch is fine)
+sudo systemctl stop vinberod
+sudo systemctl start vinberod
+# turn graceful_restart back on, then delete the pin dir and start
 sudo systemctl stop vinberod
 sudo rm -rf /sys/fs/bpf/vinbero
 sudo systemctl start vinberod
@@ -459,7 +463,7 @@ Pins written with the layout in which flood slots and RT2 peers share 0–7 and 
 the pinned bridge-domain maps hold Ethernet Segment peers in the flood [0, 32) range (1 in all): peer {bd 300, index 10} with ECMP group 81 (no owner). ...
 ```
 
-When startup is refused, either start with BGP enabled, which works for ownerless peers (rule 1 deletes them), or stop the daemon, delete the pin dir and put the state back. Operator peers (`vinbero peer create`) and plugin flood peers keep being used as flood slots, whichever slot they are in.
+When startup is refused, either start with BGP enabled, which works for ownerless peers (rule 1 deletes them), or stop the daemon, delete the pin dir and put the state back. If `graceful_restart` was on, start once with it off before deleting the pin dir ([pin compatibility conditions](#pin-compatibility-conditions)). Operator peers (`vinbero peer create`) and plugin flood peers keep being used as flood slots, whichever slot they are in.
 
 The maps that hold the sets of flood slots (`bd_flood_slots_map`, `bum_slots_map`) are not pinned. They are rebuilt at startup from `bd_peer_map` and the devmap construction.
 
@@ -485,7 +489,7 @@ Previously, when `aux_owner_map` was empty, vinberod rebuilt the owners by assum
 The error on refusal looks like this:
 
 ```
-initialize vinbero: pinned maps in /sys/fs/bpf/vinbero are not usable by this build: stop vinberod, remove the pin directory and apply the configuration again: aux_owner_map lacks the builtin owner tag of aux indices that SID entries refer to (3 entries)
+initialize vinbero: pinned maps in /sys/fs/bpf/vinbero are not usable by this build: stop vinberod, remove the pin directory and apply the configuration again (with graceful_restart on, start once with it off before removing the pin directory: that detaches the links under /sys/fs/bpf/vinbero/links, which the earlier run left attached): aux_owner_map lacks the builtin owner tag of aux indices that SID entries refer to (3 entries)
 ```
 
 The remedy is the same as for the [pin compatibility conditions](#pin-compatibility-conditions): stop the daemon, delete the pin dir, start the daemon, and apply the configuration again.

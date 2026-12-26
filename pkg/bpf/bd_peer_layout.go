@@ -55,6 +55,8 @@ func (m *MapOperations) CheckBdPeerLayout() error {
 	return fmt.Errorf("the pinned bridge-domain maps hold Ethernet Segment peers in the %s range (%d in all): %s. "+
 		"They were written under the layout in which flood slots and RT2 peers share [0, 8) and Ethernet Segment peers take [8, 40). "+
 		"Start vinberod with BGP enabled, which removes the ones with no owner, "+
-		"or stop vinberod, remove the pin directory and configure the bridge domains again",
+		"or stop vinberod, remove the pin directory and configure the bridge domains again "+
+		"(with graceful_restart on, start once with it off before removing the pin directory: "+
+		"that detaches the links under links/, which the earlier run left attached)",
 		FloodPeerRange, len(found), list)
 }

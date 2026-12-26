@@ -424,7 +424,7 @@ pin されるのは map だけで、control plane 側の採番状態は再起動
 これらは BPF map の作成後に変えられないため、1 つでも違えば load は失敗し、daemon は起動しません。pin された map を自動で削除したり、entry を別の layout に変換したりはしません。例外は flags のうち `BPF_F_RDONLY_PROG` の有無だけが違う場合で、[`BPF_F_RDONLY_PROG` への移行](#bpf_f_rdonly_prog-への移行) のとおり起動時に作り直します。もう 1 つの例外は `esi_map` と `esi_peer_map` で、上に述べたとおり pin を消して map を新しく作ります。エラーには合わない map の名前と pin dir、cilium/ebpf が報告する差分 (例: `KeySize: 8 changed to 12`) が出ます。
 
 ```
-pinned maps in /sys/fs/bpf/vinbero do not match this build (headend_v4_map, headend_v4_owner_map): stop vinberod, remove the pin directory and apply the configuration again: ...
+pinned maps in /sys/fs/bpf/vinbero do not match this build (headend_v4_map, headend_v4_owner_map): stop vinberod, remove the pin directory and apply the configuration again (with graceful_restart on, start once with it off before removing the pin directory: that detaches the links under /sys/fs/bpf/vinbero/links, which the earlier run left attached): ...
 ```
 
 key のサイズも互換条件に含まれます。たとえば `headend_v4_map` / `headend_v6_map` とそれぞれの owner map の key は `{prefixlen, vrf_id, prefix}` で、IPv4 が 12 byte、IPv6 が 24 byte です (layout は [plugin-sdk.md](plugin-sdk.md#headend-map-の-key) を参照)。key の layout が違う build で作られた pin は、本体と owner map のどちらも key サイズの不一致で拒否されます。本体だけを消しても起動は直りません。
@@ -435,9 +435,13 @@ key のサイズも互換条件に含まれます。たとえば `headend_v4_map
 - map の key か value の struct layout が違う Vinbero に入れ替えた。plugin SDK の `VINBERO_SDK_VERSION` が BREAKING として上がる版がこれにあたります
 - map 名が変わった (古い pin は使われずに残ります)
 
-不一致のときは daemon を止めて pin dir を削除し、起動してから状態を入れ直してください。
+不一致のときは daemon を止めて pin dir を削除し、起動してから状態を入れ直してください。`graceful_restart` を有効にしていたときは、その前に `graceful_restart` を無効にした設定で一度起動します。起動の最初、pin の互換条件を確かめるより前に `links/` の pin を外すので ([XDP program の attach](#xdp-program-の-attach))、前回の program が転送を続けている link を外したあとで pin dir を削除できます。この起動は pin の不一致で止まってかまいません。
 
 ```bash
+# graceful_restart を有効にしていたとき: 無効にした設定で一度起動する (links/ を外す。pin の不一致で止まってよい)
+sudo systemctl stop vinberod
+sudo systemctl start vinberod
+# graceful_restart を有効に戻し、pin dir を消してから起動する
 sudo systemctl stop vinberod
 sudo rm -rf /sys/fs/bpf/vinbero
 sudo systemctl start vinberod
@@ -458,7 +462,7 @@ flood slot と RT2 の peer が 0〜7 を共有し、Ethernet Segment の peer �
 the pinned bridge-domain maps hold Ethernet Segment peers in the flood [0, 32) range (1 in all): peer {bd 300, index 10} with ECMP group 81 (no owner). ...
 ```
 
-拒否されたときは、owner の無い peer なら BGP を有効にして起動する (1 の規則で消します) か、daemon を止めて pin dir を消し、状態を入れ直してください。operator の peer (`vinbero peer create`) と plugin の flood peer は、どの slot にあっても flood slot のまま使われ続けます。
+拒否されたときは、owner の無い peer なら BGP を有効にして起動する (1 の規則で消します) か、daemon を止めて pin dir を消し、状態を入れ直してください。`graceful_restart` を有効にしていたときは、pin dir を消す前に無効にして一度起動します ([pin の互換条件](#pin-の互換条件))。operator の peer (`vinbero peer create`) と plugin の flood peer は、どの slot にあっても flood slot のまま使われ続けます。
 
 flood slot の集合を持つ map (`bd_flood_slots_map`、`bum_slots_map`) は pin しません。起動時に `bd_peer_map` と devmap の組み立てから作り直します。
 
@@ -484,7 +488,7 @@ plugin の範囲の entry が、タグの無い index や、ほかの entry も�
 拒否したときのエラーは次のとおりです。
 
 ```
-initialize vinbero: pinned maps in /sys/fs/bpf/vinbero are not usable by this build: stop vinberod, remove the pin directory and apply the configuration again: aux_owner_map lacks the builtin owner tag of aux indices that SID entries refer to (3 entries)
+initialize vinbero: pinned maps in /sys/fs/bpf/vinbero are not usable by this build: stop vinberod, remove the pin directory and apply the configuration again (with graceful_restart on, start once with it off before removing the pin directory: that detaches the links under /sys/fs/bpf/vinbero/links, which the earlier run left attached): aux_owner_map lacks the builtin owner tag of aux indices that SID entries refer to (3 entries)
 ```
 
 対処は [pin の互換条件](#pin-の互換条件) と同じで、daemon を止めて pin dir を削除し、起動してから設定を適用し直します。
