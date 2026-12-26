@@ -81,6 +81,8 @@ func TestApplyMUP_T2STSameAnchorAcrossPrefixLengths(t *testing.T) {
 	bindMUPGTP4Src(t, a.vrfBindings, "vrf-mup", rd, "fd00:bb::/64")
 	ev := mupAnchorT2ST(rd, upf, 1, 32)
 	a.Apply(ev)
+	ev.LLGRStale = true
+	a.Apply(ev)
 	ev.IsWithdraw = true
 	a.Apply(ev)
 	for _, ue := range []string{"10.1.0.1/32", "10.1.0.2/32"} {
@@ -92,9 +94,11 @@ func TestApplyMUP_T2STSameAnchorAcrossPrefixLengths(t *testing.T) {
 
 // mupAnchorReference is the anchor choice computed from scratch: the IPv4
 // endpoint of the T2ST of the RD, not withdrawn, whose TEID prefix covers
-// teid, the longest prefix first and the lowest endpoint among equals.
+// teid, the longest prefix first, then fresh before LLGR_STALE, then the
+// lowest endpoint.
 func mupAnchorReference(a *Applier, rd string, teid uint32) (netip.Addr, bool) {
 	var best netip.Addr
+	bestStale := false
 	bestLen := -1
 	for key, st := range a.mupT2ST {
 		if key.rd != rd || key.teidLen > 32 || st.withdrawn {
@@ -104,8 +108,9 @@ func mupAnchorReference(a *Applier, rd string, teid uint32) (netip.Addr, bool) {
 		if err != nil || !ep.Is4() || maskMUPTEID(teid, key.teidLen) != maskMUPTEID(key.teid, key.teidLen) {
 			continue
 		}
-		if int(key.teidLen) > bestLen || (int(key.teidLen) == bestLen && ep.Less(best)) {
-			best, bestLen = ep, int(key.teidLen)
+		if int(key.teidLen) > bestLen || (int(key.teidLen) == bestLen &&
+			(st.llgrStale != bestStale && !st.llgrStale || st.llgrStale == bestStale && ep.Less(best))) {
+			best, bestStale, bestLen = ep, st.llgrStale, int(key.teidLen)
 		}
 	}
 	return best, bestLen >= 0
@@ -114,8 +119,8 @@ func mupAnchorReference(a *Applier, rd string, teid uint32) (netip.Addr, bool) {
 // The incremental anchor choice gives what a full recompute gives, and every
 // written downlink carries the source a full evaluation would write, over a
 // random sequence of uplinks and downlinks that arrive, change and go, from
-// two route sources, across two RDs (one with the GTP4 source embed), with
-// failed uplink removals and binding changes.
+// two route sources, LLGR_STALE or not, across two RDs (one with the GTP4
+// source embed), with failed uplink removals and binding changes.
 func TestMUPGTP4AnchorMatchesFullRecompute(t *testing.T) {
 	for seed := range uint64(40) {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) { checkMUPAnchorRandom(t, seed) })
@@ -171,6 +176,7 @@ func checkMUPAnchorRandom(t *testing.T, seed uint64) {
 		}
 		if ev.MUP != nil {
 			ev.Source = srcs[rng.IntN(len(srcs))]
+			ev.LLGRStale = !ev.IsWithdraw && rng.IntN(4) == 0
 			a.Apply(ev)
 			fh.mupUplinkDelErr = nil
 		}

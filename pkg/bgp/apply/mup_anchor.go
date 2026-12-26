@@ -28,12 +28,18 @@ type mupTEIDNode struct {
 type mupAnchor struct {
 	ep    netip.Addr
 	index int
+	stale bool
 }
 
 type mupAnchors []*mupAnchor
 
-func (h mupAnchors) Len() int           { return len(h) }
-func (h mupAnchors) Less(i, j int) bool { return h[i].ep.Less(h[j].ep) }
+func (h mupAnchors) Len() int { return len(h) }
+func (h mupAnchors) Less(i, j int) bool {
+	if h[i].stale != h[j].stale {
+		return !h[i].stale
+	}
+	return h[i].ep.Less(h[j].ep)
+}
 func (h mupAnchors) Swap(i, j int) {
 	h[i], h[j] = h[j], h[i]
 	h[i].index, h[j].index = i, j
@@ -113,8 +119,8 @@ func (a *Applier) dropMUPRDIfEmpty(rd string, x *mupRDIndex) {
 }
 
 // mupT2STAnchor returns the UPF IPv4 anchor for a downlink of rd with the
-// given TEID: the lowest endpoint among the T2STs of the longest TEID prefix
-// that covers it.
+// given TEID: the longest covering prefix, then fresh before LLGR_STALE,
+// then the lowest endpoint.
 func (a *Applier) mupT2STAnchor(rd string, teid uint32) (netip.Addr, bool) {
 	var best netip.Addr
 	if x := a.mupByRD[rd]; x != nil {
@@ -152,7 +158,7 @@ func (a *Applier) addMUPT2STAnchor(key mupT2STKey, st *mupSessionState) []mupT1S
 	if key.teidLen > 32 || !ep.Is4() || st.anchor != nil {
 		return nil
 	}
-	st.anchor = &mupAnchor{ep: ep}
+	st.anchor = &mupAnchor{ep: ep, stale: st.llgrStale}
 	return a.editMUPAnchor(key, func(h *mupAnchors) { heap.Push(h, st.anchor) })
 }
 
@@ -163,6 +169,18 @@ func (a *Applier) dropMUPT2STAnchor(key mupT2STKey, st *mupSessionState) []mupT1
 	i := st.anchor.index
 	st.anchor = nil
 	return a.editMUPAnchor(key, func(h *mupAnchors) { heap.Remove(h, i) })
+}
+
+// Update the existing anchor in place. Removing and adding it would
+// expose a temporary fallback even when the winning address stays put.
+func (a *Applier) refileMUPT2STAnchor(key mupT2STKey, st *mupSessionState) []mupT1STKey {
+	if st.anchor == nil || st.anchor.stale == st.llgrStale {
+		return nil
+	}
+	return a.editMUPAnchor(key, func(h *mupAnchors) {
+		st.anchor.stale = st.llgrStale
+		heap.Fix(h, st.anchor.index)
+	})
 }
 
 // mupT1STSeeks reports whether the GTP4 source embed of a downlink takes its

@@ -282,10 +282,15 @@ func (a *Applier) sweepRetainedMUPLocked(out *RetainedSweep, errs *[]error) {
 }
 
 // sweepRetainedMUPEntriesLocked removes the earlier run's downlinks and
-// uplinks rm still records. Caller holds mupMu.
+// uplinks rm still records, but for those a session of this run delivered
+// again has not written yet (takeOverEarlierMUPT1STLocked). Caller holds
+// mupMu.
 func (a *Applier) sweepRetainedMUPEntriesLocked(rm *retainedMUPState, out *RetainedSweep, errs *[]error) {
 	for e := range rm.t1st {
 		delete(rm.t1st, e)
+		if a.takeOverEarlierMUPT1STLocked(e) {
+			continue
+		}
 		if a.removeMUPT1STEntry(e) {
 			out.MUPDownlinks++
 			continue
@@ -295,6 +300,9 @@ func (a *Applier) sweepRetainedMUPEntriesLocked(rm *retainedMUPState, out *Retai
 	}
 	for rk := range rm.t2st {
 		delete(rm.t2st, rk)
+		if a.takeOverEarlierMUPT2STLocked(rk) {
+			continue
+		}
 		var err error
 		if rk.endpoint.Is4() {
 			err = a.mupUplink.DeleteMupUplinkV4Owned(rk.instance, rk.endpoint.String(), rk.teid, rk.bits, rk.owner)
@@ -322,6 +330,86 @@ func (a *Applier) sweepRetainedMUPEntriesLocked(rm *retainedMUPState, out *Retai
 		}
 		out.MUPUplinks++
 	}
+}
+
+// mupEarlierRunSID is the installedSID of a session that took over an entry
+// the earlier run wrote for it: the session has that entry, whatever SID it
+// carries, so the session's next evaluation writes it, or removes it when
+// the session can no longer be written, as for any entry it wrote itself.
+const mupEarlierRunSID = "earlier run"
+
+// takeOverEarlierMUPT1STLocked gives the earlier run's downlink entry e,
+// which the sweep would remove, to the session of this run that has the
+// same key and owner, wants it in the same VRF, resolves an SID, and has
+// not written it yet: its route was delivered again, but its write failed
+// or waits for the source locator. Of two such sessions of one owner (two
+// spellings of one UE prefix) the first in group order takes it; one whose
+// SID does not resolve would only remove it. The entry then keeps forwarding until the session writes
+// it, as a VPN trigger of a destination with paths does, and goes with the
+// session. It reports whether a session took it, and evaluates that
+// session. Caller holds mupMu.
+func (a *Applier) takeOverEarlierMUPT1STLocked(e mupT1STEntry) bool {
+	for _, k := range a.mupT1STGroupKeys(e.prefix) {
+		st := a.mupT1ST[k]
+		if st.installedSID != "" || a.mupSessionOwner(st) != e.owner {
+			continue
+		}
+		if inst, _ := a.mupVRFForRoute(st.fam, &st.route); a.mupHeadendVRF(inst) != e.vrf {
+			continue
+		}
+		ep := st.endpoint
+		if base, layout := a.resolveInterworkSID(st, ep); base == "" || layout.err != nil {
+			continue
+		}
+		st.installedSID, st.headendVRF = mupEarlierRunSID, e.vrf
+		a.mupSlots.holdT1ST(mupT1STSlot{vrf: e.vrf, prefix: e.prefix}, e.owner, k)
+		a.logger.Info("graceful restart: the earlier run's MUP T1ST downlink passes to its session, received again but not written yet",
+			zap.Uint32("vrf_id", e.vrf), zap.String("ue_prefix", e.prefix))
+		a.reconcileMUPT1STGroup(e.prefix)
+		return true
+	}
+	return false
+}
+
+// takeOverEarlierMUPT2STLocked is takeOverEarlierMUPT1STLocked for an
+// uplink entry (two sessions of one owner share it when their TEIDs differ
+// only past the prefix length). The session takes a reference to the gate of its VRF with
+// it, which keeps the gate when the sweep releases the retained one; when
+// that fails the entry is swept as before.
+func (a *Applier) takeOverEarlierMUPT2STLocked(rk mupRecoveryKey) bool {
+	g := newMUPFTEID(rk.endpoint, rk.teid, rk.bits)
+	for _, k := range a.mupT2STGroupKeys(g) {
+		st := a.mupT2ST[k]
+		if st.withdrawn || st.installedSID != "" || a.mupSessionOwner(st) != rk.owner {
+			continue
+		}
+		if inst, accepted := a.mupVRFForRoute(st.fam, &st.route); !accepted || inst != rk.instance {
+			continue
+		}
+		if a.resolveDirectSID(&st.route) == "" {
+			continue
+		}
+		gateVRF := a.mupHeadendVRF(rk.instance)
+		if st.gateHeld && st.gateVRF != gateVRF {
+			continue
+		}
+		if !st.gateHeld {
+			dp := a.mupT2STDataPlane(rk.endpoint, st.route.Endpoint)
+			if err := a.acquireMUPGate(gateVRF, dp.gatePrefix, dp.gateMode, bpf.OwnerBGPMUPGate(a.localASN), dp.createGate); err != nil {
+				a.logger.Error("graceful restart: hold the gate of an earlier MUP T2ST uplink for its session; sweeping the uplink",
+					zap.Uint32("vrf_id", gateVRF), zap.String("endpoint", st.route.Endpoint), zap.Error(err))
+				return false
+			}
+			st.gateHeld, st.gateVRF = true, gateVRF
+		}
+		st.instance, st.installedSID = rk.instance, mupEarlierRunSID
+		a.mupSlots.holdT2ST(mupT2STSlot{instance: rk.instance, fteid: g}, rk.owner, k)
+		a.logger.Info("graceful restart: the earlier run's MUP T2ST uplink passes to its session, received again but not written yet",
+			zap.Uint32("instance", rk.instance), zap.Stringer("endpoint", rk.endpoint), zap.Uint32("teid", rk.teid))
+		a.reconcileMUPT2STGroup(g)
+		return true
+	}
+	return false
 }
 
 func (a *Applier) releaseRetainedMUPGatesLocked(rm *retainedMUPState, out *RetainedSweep, errs *[]error) {

@@ -282,10 +282,11 @@ func mupRDEncoding(s string) ([8]byte, bool) {
 // compareMUPSessions is the order in which the sessions of one group are
 // evaluated: those that have an entry first, so that one letting its entry
 // go, or moving it to another VRF, does so before a waiting session looks
-// for a free entry; then by RD (compareMUPRD). So among the sessions that
+// for a free entry; then those that are not LLGR_STALE before stale ones
+// (RFC 9494 §4.4); then by RD (compareMUPRD). So among the sessions that
 // can take a free entry, one that is installed in another VRF and moves
 // takes it first (it is never left without an entry), and of the waiting
-// ones the lowest RD.
+// ones the lowest RD of those that are fresh.
 func compareMUPSessions(x, y *mupSessionState, rdX, rdY string) int {
 	ix := x != nil && x.installedSID != ""
 	iy := y != nil && y.installedSID != ""
@@ -295,7 +296,78 @@ func compareMUPSessions(x, y *mupSessionState, rdX, rdY string) int {
 		}
 		return 1
 	}
+	sx := x != nil && x.llgrStale
+	sy := y != nil && y.llgrStale
+	if sx != sy {
+		if sy {
+			return -1
+		}
+		return 1
+	}
 	return compareMUPRD(rdX, rdY)
+}
+
+// A session that is LLGR_STALE does not keep, or take, an entry it shares
+// with a session that is not stale: the entry goes to the fresh one, as
+// RFC 9494 §4.4 makes a stale route least preferred. Otherwise the session
+// that holds an entry keeps it. mupT1STYields and mupT2STYields return the
+// owner of the first fresh session of the group, in group order, that would
+// write the entry the stale session st wants: the same VRF, an SID that
+// resolves, and a source to write it with. A fresh session that could not
+// write it would leave the key without an entry. The group is the sessions
+// of the same data-plane key under other RDs, so this does not grow with
+// the table.
+func (a *Applier) mupT1STYields(key mupT1STKey, st *mupSessionState, vrfID uint32) (bpf.OwnerTag, bool) {
+	if !st.llgrStale {
+		return "", false
+	}
+	for _, k := range a.mupT1STGroupKeys(mupT1STGroupOf(key)) {
+		p := a.mupT1ST[k]
+		if k == key || p.llgrStale {
+			continue
+		}
+		inst, _ := a.mupVRFForRoute(p.fam, &p.route)
+		if a.mupHeadendVRF(inst) != vrfID {
+			continue
+		}
+		ep := p.endpoint
+		if base, layout := a.resolveInterworkSID(p, ep); base == "" || layout.err != nil {
+			continue
+		}
+		if _, embedded := a.mupGTP4DownlinkSrc(&p.route, ep); embedded || a.mupHasEncapSource(p) {
+			return a.mupSessionOwner(p), true
+		}
+	}
+	return "", false
+}
+
+func (a *Applier) mupT2STYields(key mupT2STKey, st *mupSessionState) (bpf.OwnerTag, bool) {
+	if !st.llgrStale {
+		return "", false
+	}
+	for _, k := range a.mupT2STGroupKeys(mupFTEIDOf(key)) {
+		p := a.mupT2ST[k]
+		if k == key || p.withdrawn || p.llgrStale {
+			continue
+		}
+		if inst, accepted := a.mupVRFForRoute(p.fam, &p.route); !accepted || inst != st.instance {
+			continue
+		}
+		if a.resolveDirectSID(&p.route) != "" && a.mupHasEncapSource(p) {
+			return a.mupSessionOwner(p), true
+		}
+	}
+	return "", false
+}
+
+// mupHasEncapSource reports whether session p has an outer source to write
+// with: the source locator's, or for a session written before the one it
+// was written with (mupEncapSource).
+func (a *Applier) mupHasEncapSource(p *mupSessionState) bool {
+	if _, err := a.encapSource(); err == nil {
+		return true
+	}
+	return p.installedSID != "" && (p.locatorSrc != [16]byte{} || p.installedSrc != [16]byte{})
 }
 
 // mupT1STGroupKeys returns the sessions of one downlink group in the order
