@@ -301,7 +301,7 @@ func (w *redirectWatch) subscribe() error {
 		s.Close()
 		return fmt.Errorf("join the netdev %s group: %w", netdevGroupMgmt, err)
 	}
-	if err := s.SetReceiveBufferSize(1<<20, false); err != nil {
+	if err := netlinksub.SetReceiveBuffer(s, 1<<20); err != nil {
 		s.Close()
 		return fmt.Errorf("netdev subscription buffer: %w", err)
 	}

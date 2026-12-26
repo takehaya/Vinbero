@@ -85,10 +85,13 @@ func (v *Vinbero) WatchDevices() error {
 func subscribeLinks(ns netns.NsHandle, st *netlinksub.State) (<-chan netlink.LinkUpdate, chan struct{}, error) {
 	updates := make(chan netlink.LinkUpdate, 256)
 	sub := make(chan struct{})
-	err := netlink.LinkSubscribeWithOptions(updates, sub, netlink.LinkSubscribeOptions{
-		Namespace:         &ns,
-		ReceiveBufferSize: 1 << 20,
-		ErrorCallback:     st.OnError,
+	err := netlinksub.Subscribe(func(force bool) error {
+		return netlink.LinkSubscribeWithOptions(updates, sub, netlink.LinkSubscribeOptions{
+			Namespace:              &ns,
+			ReceiveBufferSize:      1 << 20,
+			ReceiveBufferForceSize: force,
+			ErrorCallback:          st.OnError,
+		})
 	})
 	if err != nil {
 		close(sub)
