@@ -684,11 +684,12 @@ func TestApplyBDAfterLocatorReadd(t *testing.T) {
 	}
 }
 
-// A locator force-deleted and registered again with the same prefix after
-// the enable drops the allocation of the bridge domain's SIDs. Binding the
-// same binding again then installs SIDs the locator counts as allocated and
-// removes the earlier ones, instead of keeping SIDs nothing records.
-func TestApplyBDReenablesSIDsWhoseAllocationAForcedDeleteDropped(t *testing.T) {
+// SIDs that nothing records any more are replaced: a forced delete drops their
+// reservations, and this exporter has no index of the installed SIDs. vinberod
+// attaches one and then keeps them (TestApplyBDAfterLocatorReadd). The same
+// bind installs SIDs the locator counts as allocated and removes the earlier
+// ones.
+func TestApplyBDReplacesSIDsThatNothingRecords(t *testing.T) {
 	e, _, sid := newTestEVPNExporter(t)
 	b := evpnTestBinding()
 	if enabled, err := e.ApplyBD(b, 100, 10); err != nil || !enabled {
