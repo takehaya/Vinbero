@@ -370,72 +370,36 @@ func (c *L2Circuits) deleteWhere(match func(ifindex uint32) bool) (int, error) {
 
 // follow records a new name or hardware address of an interface that has
 // circuits, so a rename the daemon saw does not keep the circuit from being
-// restored. An interface whose name and hardware address both changed is
-// another interface that took the ifindex of a deleted one: its circuit is
-// dropped, as the deleted interface's is. links is every interface the
-// caller knows of (one from a link event, all of them from a sweep), so the
-// records are walked once however many there are.
-func (c *L2Circuits) follow(links ...LinkID) {
+// restored.
+func (c *L2Circuits) follow(link LinkID) {
 	if c.store == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	recs := c.store.L2Circuits()
-	byIndex := make(map[uint32]LinkID, len(links))
-	for _, l := range links {
-		byIndex[l.Ifindex] = l
+	mac := ""
+	if len(link.MAC) > 0 {
+		mac = link.MAC.String()
 	}
-	kept := make([]netresource.ManagedL2Circuit, 0, len(recs))
 	changed := false
-	for _, r := range recs {
-		link, ok := byIndex[r.Ifindex]
-		mac := ""
-		if len(link.MAC) > 0 {
-			mac = link.MAC.String()
-		}
-		if !ok || (r.Interface == link.Name && r.MAC == mac) {
-			kept = append(kept, r)
-			continue
-		}
-		if r.Interface != link.Name && macChanged(r.MAC, link.MAC) {
-			// Another interface took the ifindex of a deleted one.
-			if c.maps != nil {
-				if err := c.maps.DeleteHeadendL2(r.Ifindex, r.VLAN); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
-					c.logger.Warn("the circuit of an interface that another interface replaced is not removed yet; the next sweep tries again",
-						zap.Uint32("ifindex", r.Ifindex), zap.String("was", r.Interface), zap.String("now", link.Name), zap.Error(err))
-					kept = append(kept, r)
-					continue
-				}
-			}
-			c.logger.Info("L2 headend circuit dropped: another interface has its ifindex",
-				zap.Uint32("ifindex", r.Ifindex), zap.String("was", r.Interface), zap.String("now", link.Name),
-				zap.String("was_mac", r.MAC), zap.String("mac", mac))
-			changed = true
+	for i := range recs {
+		if recs[i].Ifindex != link.Ifindex || (recs[i].Interface == link.Name && recs[i].MAC == mac) {
 			continue
 		}
 		c.logger.Info("L2 headend circuit follows its interface",
-			zap.Uint32("ifindex", r.Ifindex), zap.String("was", r.Interface), zap.String("now", link.Name),
-			zap.String("was_mac", r.MAC), zap.String("mac", mac))
-		r.Interface, r.MAC = link.Name, mac
-		kept = append(kept, r)
+			zap.Uint32("ifindex", link.Ifindex), zap.String("was", recs[i].Interface), zap.String("now", link.Name),
+			zap.String("mac", mac))
+		recs[i].Interface, recs[i].MAC = link.Name, mac
 		changed = true
 	}
 	if !changed {
 		return
 	}
-	if err := c.store.DropL2Circuits(kept); err != nil {
+	if err := c.store.DropL2Circuits(recs); err != nil {
 		c.logger.Warn("the new interface name of an L2 headend circuit is not saved yet; until it is, the next start does not restore the circuit",
 			zap.Error(err))
 	}
-}
-
-// macChanged reports whether the interface's hardware address changed. An
-// empty saved address says nothing (a record from before addresses were
-// saved, or a device without one), so it does not count as a change on its
-// own.
-func macChanged(saved string, hw net.HardwareAddr) bool {
-	return (saved != "" || len(hw) > 0) && !sameMAC(hw, saved)
 }
 
 func (c *L2Circuits) dropReasonForRestore(r netresource.ManagedL2Circuit) (string, error) {

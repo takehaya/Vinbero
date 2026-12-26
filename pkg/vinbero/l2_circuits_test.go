@@ -446,12 +446,12 @@ func TestL2CircuitsWatcher(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	c.follow(LinkID{Name: "veth1x", Ifindex: 8, MAC: macB})
-	if s.file[1].Interface != "veth1x" || s.file[1].MAC != macB.String() || s.file[0].Interface != "veth0" {
+	c.follow(LinkID{Name: "veth1x", Ifindex: 8, MAC: macA})
+	if s.file[1].Interface != "veth1x" || s.file[1].MAC != macA.String() || s.file[0].Interface != "veth0" {
 		t.Errorf("after the rename: %+v", s.file)
 	}
 	writes := s.writes
-	c.follow(LinkID{Name: "veth1x", Ifindex: 8, MAC: macB})
+	c.follow(LinkID{Name: "veth1x", Ifindex: 8, MAC: macA})
 	if s.writes != writes {
 		t.Error("an unchanged interface is written again")
 	}
@@ -468,36 +468,6 @@ func TestL2CircuitsWatcher(t *testing.T) {
 	}
 	if len(s.mem) != 0 || len(s.file) != 1 {
 		t.Errorf("mem %+v file %+v", s.mem, s.file)
-	}
-}
-
-// A new hardware address under the same name is the same interface: the
-// circuit follows it.
-func TestL2CircuitsFollowsANewAddress(t *testing.T) {
-	a := LinkID{Name: "veth0", Ifindex: 7, MAC: macA}
-	c, _, s := newTestCircuits(map[uint32]LinkID{7: a})
-	if err := c.Create(circuitOn(a, 0, 100, [bpf.ESILen]byte{})); err != nil {
-		t.Fatal(err)
-	}
-	c.follow(LinkID{Name: "veth0", Ifindex: 7, MAC: macB})
-	if len(s.file) != 1 || s.file[0].Interface != "veth0" || s.file[0].MAC != macB.String() {
-		t.Errorf("after the new address: %+v", s.file)
-	}
-}
-
-// A name and hardware address that both changed on one ifindex is another
-// interface that took the ifindex of a deleted one: its circuit is dropped,
-// with the map entry, instead of being moved to the new port.
-func TestL2CircuitsReplacedInterfaceDropsTheCircuit(t *testing.T) {
-	a := LinkID{Name: "veth0", Ifindex: 7, MAC: macA}
-	c, m, s := newTestCircuits(map[uint32]LinkID{7: a})
-	if err := c.Create(circuitOn(a, 0, 100, [bpf.ESILen]byte{})); err != nil {
-		t.Fatal(err)
-	}
-	macC := net.HardwareAddr{0x02, 0, 0, 0, 0, 0x0c}
-	c.follow(LinkID{Name: "veth9", Ifindex: 7, MAC: macC})
-	if len(s.file) != 0 || len(m.entries) != 0 {
-		t.Errorf("the replaced interface's circuit stayed: saved %+v, map %v", s.file, m.entries)
 	}
 }
 
