@@ -960,19 +960,14 @@ func TestRestartReplaysTheRib(t *testing.T) {
 	}
 	// Register returns before its own replay has read the rib.
 	waitFor(t, "the registration replay", func() bool { return src.snapshotCount() >= 1 })
-	before := src.snapshotCount()
 
-	// The guest traps on this, which costs the instance.
+	// The guest traps on any route, this one or the replayed one, which
+	// costs the instance. A registration replays once, so every further
+	// snapshot is a restart's. Do not count from here instead: the restarts
+	// the replayed route causes may all have happened by now.
 	src.emit("trap", bgp.RouteEvent{Family: bgp.FamilyVPNv4})
 	waitDelivered(t, m, "trap")
-
-	deadline := time.Now().Add(5 * time.Second)
-	for src.snapshotCount() == before {
-		if time.Now().After(deadline) {
-			t.Fatal("the restarted plugin was never replayed the rib")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	waitFor(t, "the replay to the restarted plugin", func() bool { return src.snapshotCount() >= 2 })
 }
 
 // maxRestarts bounds consecutive failures, not a plugin's lifetime total:
