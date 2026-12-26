@@ -1305,7 +1305,8 @@ accepted declaration has replaced the previous one, and the host advertises a wa
 it can go out, so the plugin need not declare again. A route without a binding is matched again
 when the binding changes, and a route whose SID the plugin does not hold when the plugin next
 applies a local SID declaration. If the plugin still lacks the SID, the host drops that route
-from the declaration. A binding edit resolves the routes of the edited VRF. A locator registration or removal
+from the declaration. A local SID apply resolves again only the routes naming a SID that left or
+arrived, and a key BGP refused keeps its retry delay. A binding edit resolves the routes of the edited VRF. A locator registration or removal
 refreshes the plugins with that grant. Releasing a lease wakes the workers waiting for that key.
 After a BGP error the worker retries the failed keys. It waits at least one second between
 attempts and doubles the delay up to a minute. While any route waits, the plugin
@@ -2266,6 +2267,9 @@ Refresh, for example from another plugin's `unregister`.
 - Before publication the host stages at most one complete set of each kind. GROUPS keeps
   the latest replacement for each key. The limits on open transactions, entries and bytes
   still apply. A timed takeover can also carry a refused set through replay until its deadline.
+  ADVERTISE and COMPOSITION both state the routes, so at publication only the later of the two
+  staged sets does: an earlier ADVERTISE is not applied, and an earlier composition writes only
+  its forwarding.
 - Changes and deletions of a local SID happen after the withdraw of the advertisements that refer to
   it succeeds. Ordinary commits, publication, retries and narrowing of authorization use the same
   processing. If the withdraw fails, the SID is kept. Whether to advertise after the change is
