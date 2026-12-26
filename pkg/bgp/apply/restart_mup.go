@@ -284,18 +284,23 @@ func (a *Applier) sweepRetainedMUPLocked(out *RetainedSweep, errs *[]error) {
 // sweepRetainedMUPEntriesLocked removes the earlier run's downlinks and
 // uplinks rm still records, but for those a session of this run delivered
 // again has not written yet (takeOverEarlierMUPT1STLocked). Caller holds
-// mupMu.
-func (a *Applier) sweepRetainedMUPEntriesLocked(rm *retainedMUPState, out *RetainedSweep, errs *[]error) {
+// mupMu. The result counts pending takeovers that the tracked pass has
+// not already counted as failed writes.
+func (a *Applier) sweepRetainedMUPEntriesLocked(rm *retainedMUPState, out *RetainedSweep, errs *[]error) int {
+	pending := 0
 	for e := range rm.t1st {
-		taken, err := a.takeOverEarlierMUPT1STLocked(e)
+		session, err := a.takeOverEarlierMUPT1STLocked(e)
 		if err != nil {
+			if !session.lastWriteFailed {
+				pending++
+			}
 			a.mupFailed()
 			out.Failed++
 			*errs = append(*errs, fmt.Errorf("MUP T1ST vrf %d %s: %w", e.vrf, e.prefix, err))
 			continue
 		}
 		delete(rm.t1st, e)
-		if taken {
+		if session != nil {
 			continue
 		}
 		if a.removeMUPT1STEntry(e) {
@@ -306,15 +311,18 @@ func (a *Applier) sweepRetainedMUPEntriesLocked(rm *retainedMUPState, out *Retai
 		*errs = append(*errs, fmt.Errorf("MUP T1ST vrf %d %s: delete failed (queued for retry)", e.vrf, e.prefix))
 	}
 	for rk := range rm.t2st {
-		taken, err := a.takeOverEarlierMUPT2STLocked(rk)
+		session, err := a.takeOverEarlierMUPT2STLocked(rk)
 		if err != nil {
+			if !session.lastWriteFailed {
+				pending++
+			}
 			a.mupFailed()
 			out.Failed++
 			*errs = append(*errs, fmt.Errorf("MUP T2ST %s teid %d: %w", rk.endpoint, rk.teid, err))
 			continue
 		}
 		delete(rm.t2st, rk)
-		if taken {
+		if session != nil {
 			continue
 		}
 		if rk.endpoint.Is4() {
@@ -343,6 +351,7 @@ func (a *Applier) sweepRetainedMUPEntriesLocked(rm *retainedMUPState, out *Retai
 		}
 		out.MUPUplinks++
 	}
+	return pending
 }
 
 // mupEarlierRunSID is the installedSID of a session that took over an entry
@@ -360,7 +369,7 @@ const mupEarlierRunSID = "earlier run"
 // SID does not resolve would only remove it. On error the sweep keeps
 // the slot and retries the takeover on the next tracked pass. Caller
 // holds mupMu.
-func (a *Applier) takeOverEarlierMUPT1STLocked(e mupT1STEntry) (bool, error) {
+func (a *Applier) takeOverEarlierMUPT1STLocked(e mupT1STEntry) (*mupSessionState, error) {
 	for _, k := range a.mupT1STGroupKeys(e.prefix) {
 		st := a.mupT1ST[k]
 		if a.mupSessionOwner(st) != e.owner {
@@ -376,23 +385,23 @@ func (a *Applier) takeOverEarlierMUPT1STLocked(e mupT1STEntry) (bool, error) {
 		if st.installedSID != "" {
 			// A failed move leaves the session holding its previous VRF's
 			// entry. It cannot hold this one too until the move succeeds.
-			return false, errors.New("waiting for the downlink to move back")
+			return st, errors.New("waiting for the downlink to move back")
 		}
 		st.installedSID, st.headendVRF = mupEarlierRunSID, e.vrf
 		a.mupSlots.holdT1ST(mupT1STSlot{vrf: e.vrf, prefix: e.prefix}, e.owner, k)
 		a.logger.Info("graceful restart: the earlier run's MUP T1ST downlink passes to its session, received again but not written yet",
 			zap.Uint32("vrf_id", e.vrf), zap.String("ue_prefix", e.prefix))
 		a.reconcileMUPT1STGroup(e.prefix)
-		return true, nil
+		return st, nil
 	}
-	return false, nil
+	return nil, nil
 }
 
 // takeOverEarlierMUPT2STLocked is takeOverEarlierMUPT1STLocked for an
 // uplink entry (two sessions of one owner share it when their TEIDs differ
 // only past the prefix length). Keep the retained gate reference until
 // the session has acquired its own, even if writing the shared gate fails.
-func (a *Applier) takeOverEarlierMUPT2STLocked(rk mupRecoveryKey) (bool, error) {
+func (a *Applier) takeOverEarlierMUPT2STLocked(rk mupRecoveryKey) (*mupSessionState, error) {
 	g := newMUPFTEID(rk.endpoint, rk.teid, rk.bits)
 	for _, k := range a.mupT2STGroupKeys(g) {
 		st := a.mupT2ST[k]
@@ -407,12 +416,12 @@ func (a *Applier) takeOverEarlierMUPT2STLocked(rk mupRecoveryKey) (bool, error) 
 		}
 		gateVRF := a.mupHeadendVRF(rk.instance)
 		if st.installedSID != "" || (st.gateHeld && st.gateVRF != gateVRF) {
-			return false, errors.New("waiting for the uplink to move back")
+			return st, errors.New("waiting for the uplink to move back")
 		}
 		if !st.gateHeld {
 			dp := a.mupT2STDataPlane(rk.endpoint, st.route.Endpoint)
 			if err := a.acquireMUPGate(gateVRF, dp.gatePrefix, dp.gateMode, bpf.OwnerBGPMUPGate(a.localASN), dp.createGate); err != nil {
-				return false, fmt.Errorf("acquire gate reference: %w", err)
+				return st, fmt.Errorf("acquire gate reference: %w", err)
 			}
 			st.gateHeld, st.gateVRF = true, gateVRF
 		}
@@ -421,9 +430,9 @@ func (a *Applier) takeOverEarlierMUPT2STLocked(rk mupRecoveryKey) (bool, error) 
 		a.logger.Info("graceful restart: the earlier run's MUP T2ST uplink passes to its session, received again but not written yet",
 			zap.Uint32("instance", rk.instance), zap.Stringer("endpoint", rk.endpoint), zap.Uint32("teid", rk.teid))
 		a.reconcileMUPT2STGroup(g)
-		return true, nil
+		return st, nil
 	}
-	return false, nil
+	return nil, nil
 }
 
 func (a *Applier) releaseRetainedMUPGatesLocked(rm *retainedMUPState, out *RetainedSweep, errs *[]error) {
@@ -490,8 +499,7 @@ func (a *Applier) retrySweepRetainedMUPLocked() int {
 	// A failed removal is counted by the cleanup queue. Only failed
 	// takeovers remain in the inventory itself.
 	var entries RetainedSweep
-	a.sweepRetainedMUPEntriesLocked(rm, &entries, &errs)
-	out.Failed += len(rm.t1st) + len(rm.t2st)
+	out.Failed += a.sweepRetainedMUPEntriesLocked(rm, &entries, &errs)
 	a.releaseRetainedMUPGatesLocked(rm, &out, &errs)
 	if rm.empty() {
 		a.mupRetained = nil

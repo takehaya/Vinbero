@@ -240,8 +240,9 @@ func TestMUPGR_SharedGateWriteFailsAtSweep(t *testing.T) {
 	if dp.mupUplink[key] != earlier || dp.v4created[ep+"/32"] == nil {
 		t.Fatal("sweep removed the earlier uplink or its gate")
 	}
-	if err := a.ReconcileTracked(); err == nil || dp.mupUplink[key] != earlier || dp.v4created[ep+"/32"] == nil {
-		t.Fatalf("failed retry lost the entry or its gate, err = %v", err)
+	var failed *TrackedWriteError
+	if err := a.ReconcileTracked(); !errors.As(err, &failed) || failed.MUP != 1 || dp.mupUplink[key] != earlier || dp.v4created[ep+"/32"] == nil {
+		t.Fatalf("want one failed session with its entry and gate retained, got %v", err)
 	}
 	dp.createErr = nil
 	if err := a.ReconcileTracked(); err != nil {

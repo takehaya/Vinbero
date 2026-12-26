@@ -214,6 +214,9 @@ type mupSessionState struct {
 	// of the source locator and that this was logged, so the reconciles that
 	// every discovery-route event runs do not log it again.
 	awaitingSource bool
+	// The restart sweep runs after the tracked pass evaluates all sessions.
+	// It must not count a failed session again for its pending takeover.
+	lastWriteFailed bool
 	// heldBy is the owner of the entry that held the session's data-plane
 	// key when the session was last left unwritten for it (see
 	// mupSlotTable), so that this is logged once.
@@ -760,11 +763,12 @@ func (a *Applier) mupT1STOwnLayout(r *bgp.MUPRoute, endpoint netip.Addr) mupArgs
 // unchanged SID is a no-op so re-resolution does not churn the data plane.
 // It reports false when a data-plane write failed, which a later reconcile
 // can fix.
-func (a *Applier) reconcileMUPT1ST(key mupT1STKey) bool {
+func (a *Applier) reconcileMUPT1ST(key mupT1STKey) (success bool) {
 	st, ok := a.mupT1ST[key]
 	if !ok {
 		return true
 	}
+	defer func() { st.lastWriteFailed = !success }()
 	a.reseekMUPT1ST(key, st)
 	r := &st.route
 	endpoint := st.endpoint
@@ -1514,11 +1518,12 @@ func (a *Applier) ReconcileMUPGTP4SrcForRD(rd string) {
 // tears the session down and waits for its DSD; a changed SID re-Puts the F-TEID
 // entry without touching the gate. It reports false when a data-plane write
 // or delete failed, which a later reconcile can fix.
-func (a *Applier) reconcileMUPT2ST(key mupT2STKey) bool {
+func (a *Applier) reconcileMUPT2ST(key mupT2STKey) (success bool) {
 	st, ok := a.mupT2ST[key]
 	if !ok {
 		return true
 	}
+	defer func() { st.lastWriteFailed = !success }()
 	if st.withdrawn {
 		if (st.installedSID == "" && !st.gateHeld) || a.uninstallMUPT2ST(st) {
 			a.forgetMUPT2ST(key)
