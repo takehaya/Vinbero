@@ -11,7 +11,13 @@ Bridge Domain（BD）の BUM（broadcast、未知 unicast、multicast）フレ�
 
 tc モードは、BUM フレームのリモートへのコピーを vinberod が作る copy device (`vinbero-bum`) の ingress に clone し、そこで encap して uplink へ送ります。copy device には XDP の program が無いので、コピーが XDP の program をもう一度通ることはありません。tc はコピーの要求を、copy device の上か、要求が名指す送信元の AC (copy device が無いときのコピーの行き先) の上でだけ `skb->cb` から読み、コピーを送る前に消します。そのため、veth で直接つないだ 2 つの node は、generic XDP でも、相手のコピーを要求として受け取りません。仕組みと、copy device を作れないときの動作は [fdb_vrf.md](fdb_vrf.md#bum転送) を参照してください。
 
-tc が BUM フレームを 1 つずつ encap できるように、XDP は CPU ごとに連続するフレームの metadata を変えて、GRO がまとめないようにします。それでも GSO の packet が tc に届くと、uplink で分割した後も各 packet の IPv6 Payload Length に分割前の長さが残ることがあります。そこで tc はリモート向けのコピーだけを破棄し、`BUM_TC_COPY_DROP` に数えます。ローカルへの転送は続きます。GSO の通信でこの値が増えるときは、フレームがまとまる場所に応じて送信側の segmentation offload か AC の GRO を無効にしてください。
+tc が BUM フレームを 1 つずつ encap できるように、native XDP は CPU ごとに連続するフレームの metadata を変えて、GRO がまとめないようにします。
+それでも GSO の packet が tc に届くと、uplink で分割した後も各 packet の IPv6 Payload Length に分割前の長さが残ることがあります。
+そこで tc はリモート向けのコピーだけを破棄し、`BUM_TC_COPY_DROP` に数えます。
+ローカルへの転送は続きます。
+
+generic XDP では、kernel が XDP の実行前にまとめた TCP フレームを flood するとき、veth の uplink で分割せずに送れる場合でも、tc はリモート向けのコピーをすべて破棄します。
+この破棄を避けるには、native XDP を使うか、AC のポートとその対向の両方で GRO と TSO を無効にしてください。
 
 ## flood slot と BD の node 数
 
