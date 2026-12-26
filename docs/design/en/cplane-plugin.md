@@ -536,9 +536,10 @@ one GROUPS transaction. Keys are up to 512 bytes, and a group has up to 1,024 so
 
 Groups applied apart go in the order of the entries each set adds to what the plugin holds,
 fewest first (an entry a set takes over from a restored group adds none): removals and groups
-that shrink free their entries before a group that grows is checked against the quota. A replay that replaces every group of a plugin at its quota then
-applies the new groups that fit, instead of having every addition refused while the old entries
-are still there and nothing left until the retry.
+that shrink free their entries before a group that grows is checked against the quota. A replay
+that replaces every group of a plugin at its quota then applies the new groups that fit,
+instead of having every addition refused while the old entries are still there and nothing left
+until the retry.
 
 A commit of a declaration the host received returns success even if some groups could not be
 applied and were kept; the kept groups are named in the plugin's output status (output
@@ -746,21 +747,20 @@ local SIDs and EVPN entries that the previous run left
 ([daemon restart and restored groups](#daemon-restart-and-restored-groups)). Under `KEEP` and
 `REMOVE`, this deletion keeps the headend of groups that name sources. Even if the deletion
 fails, the groups that were to be deleted are removed from the record and are not written back
-by a later full apply. A MUP uplink that cannot be deleted does
-not keep the EVPN FDB entries and BD peers forwarding, an FDB entry that cannot be deleted keeps
-only the BD peer it points at, and service entries that cannot be deleted do not keep the
-headends: the others are deleted all the same, and the deletion reports the failure. The other
-flushes (unregistration, a narrowed scope) do the same. A composition prunes the uplinks and
-the EVPN entries it no longer names separately, and when an uplink cannot be written it still
-writes its EVPN entries. A composition that names EVPN entries, though, writes them only after
-a prune that succeeded, and deleting a stale BD peer deletes the MACs that point at it, those
-the composition moves to another peer included. So when an uplink or an FDB entry it no longer
-names cannot be deleted, it deletes the FDB entries it no longer names and keeps its stale BD
-peers until the retry. When a stale BD peer cannot be deleted, it stops there: the stale peers
-deleted before it and the MACs that pointed at them or at the peer that failed stay deleted,
-and its new peers and moved MACs are not written until a prune succeeds. In addition to the
-worker's timer, the sweeper retries this deletion with an interval doubling from 1 second to
-15 seconds.
+by a later full apply. A MUP uplink that cannot be deleted does not keep the EVPN FDB entries
+and BD peers forwarding, an FDB entry that cannot be deleted keeps only the BD peer it points
+at, and service entries that cannot be deleted do not keep the headends: the others are deleted
+all the same, and the deletion reports the failure. The other flushes (unregistration, a
+narrowed scope) do the same. A composition prunes the uplinks and the EVPN entries it no longer
+names separately, and when an uplink cannot be written it still writes its EVPN entries. A
+composition that names EVPN entries, though, writes them only after a prune that succeeded, and
+deleting a stale BD peer deletes the MACs that point at it, those the composition moves to
+another peer included. So when an uplink or an FDB entry it no longer names cannot be deleted,
+it deletes the FDB entries it no longer names and keeps its stale BD peers until the retry.
+When a stale BD peer cannot be deleted, it stops there: the stale peers deleted before it and
+the MACs that pointed at them or at the peer that failed stay deleted, and its new peers and
+moved MACs are not written until a prune succeeds. In addition to the worker's timer, the
+sweeper retries this deletion with an interval doubling from 1 second to 15 seconds.
 
 When an instance traps, the transaction is discarded. Under `KEEP` and `REMOVE`, outputs that
 name no sources are deleted, and groups that name sources are kept and declared again in the
