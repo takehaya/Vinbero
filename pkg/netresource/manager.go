@@ -230,27 +230,6 @@ func (m *ResourceManager) reconcileVrfsAndIRBs(before []byte) error {
 	return m.reconcileIRBsLocked()
 }
 
-// reconcileIRBsLocked puts every recorded IRB on its bridge. An IRB whose
-// bridge no longer takes one is logged and skipped. Callers hold m.mu.
-func (m *ResourceManager) reconcileIRBsLocked() error {
-	for i := range m.state.IRBs {
-		irb := &m.state.IRBs[i]
-		err := m.reconcileIRBLocked(irb)
-		if errors.Is(err, ErrIRBBridgeClosed) {
-			// The bridge has changed under the record (a CNI L2 network took
-			// it): the gateway cannot work there, and the rest of the node
-			// can. The record stays for a detach or a repaired bridge.
-			m.logger.Error("Reconcile: not putting the IRB on its bridge; detach the IRB or repair the bridge",
-				zap.String("bridge", irb.BridgeName), zap.String("vrf", irb.OwnerVRF), zap.Error(err))
-			continue
-		}
-		if err != nil {
-			return m.reconcileFix("irb "+irb.BridgeName, err)
-		}
-	}
-	return nil
-}
-
 // dropRecordedPendingLocked drops what is pending for the VRFs that have a
 // record on the table: the VRF pass has recorded what it added, and added
 // nothing for a VRF it did not reach. What a create without a record left

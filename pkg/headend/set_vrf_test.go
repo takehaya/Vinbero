@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"sort"
 	"sync"
 	"testing"
@@ -422,5 +423,40 @@ func TestReconcilerWriterIsGlobal(t *testing.T) {
 	}
 	if n, err := r.OwnedCount(ownerA, AFv4); err != nil || n != 1 {
 		t.Errorf("owned count = %d %v, want 1", n, err)
+	}
+}
+
+// EntriesByOwner gives each owner what OwnedEntries gives it, from one
+// listing.
+func TestEntriesByOwnerMatchesOwnedEntries(t *testing.T) {
+	maps := newVRFMaps()
+	leases := ownership.NewLeases()
+	if _, err := ApplySet(maps, leases, ownerA, AFv4, []Desired{
+		{VRF: 6, TriggerPrefix: "10.0.0.0/24", Entry: entry(6)},
+		{TriggerPrefix: "10.0.0.0/24", Entry: entry(1)},
+	}, -1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplySet(maps, leases, ownerB, AFv4, []Desired{{TriggerPrefix: "10.1.0.0/24", Entry: entry(2)}}, -1); err != nil {
+		t.Fatal(err)
+	}
+	byOwner, err := EntriesByOwner(maps, AFv4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byOwner) != 2 {
+		t.Fatalf("EntriesByOwner = %v, want the entries of two owners", byOwner)
+	}
+	for _, owner := range []bpf.OwnerTag{ownerA, ownerB} {
+		want, err := OwnedEntries(maps, owner, AFv4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(byOwner[owner], want) {
+			t.Errorf("EntriesByOwner[%s] = %v, want %v", owner, byOwner[owner], want)
+		}
+	}
+	if v6, err := EntriesByOwner(maps, AFv6); err != nil || len(v6) != 0 {
+		t.Fatalf("EntriesByOwner(v6) = %v %v, want none", v6, err)
 	}
 }

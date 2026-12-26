@@ -174,7 +174,31 @@ func (m *ResourceManager) adoptVrfDevice(records []ManagedVrf, link netlink.Link
 	return uint32(link.Attrs().Index), added, nil
 }
 
+// recordedPortsOf returns the recorded members of the VRF name that are
+// ports of its device link: one lookup per member of this VRF.
+func (m *ResourceManager) recordedPortsOf(name string, link netlink.Link) []netlink.Link {
+	m.mu.RLock()
+	idx := slices.IndexFunc(m.state.VRFs, func(v ManagedVrf) bool { return v.Name == name })
+	var members []string
+	if idx >= 0 {
+		members = slices.Clone(m.state.VRFs[idx].Members)
+	}
+	m.mu.RUnlock()
+	var ports []netlink.Link
+	for _, member := range members {
+		if port, err := netlink.LinkByName(member); err == nil && port.Attrs().MasterIndex == link.Attrs().Index {
+			ports = append(ports, port)
+		}
+	}
+	return ports
+}
+
+// DeleteVrf deletes the kernel VRF device and its record. It refuses while
+// an IRB record names the VRF as its L3 VRF (refuseIRBUser).
 func (m *ResourceManager) DeleteVrf(name string) error {
+	if err := m.refuseIRBUser(name); err != nil {
+		return err
+	}
 	link, err := netlink.LinkByName(name)
 	switch {
 	case err == nil:
@@ -187,7 +211,9 @@ func (m *ResourceManager) DeleteVrf(name string) error {
 				zap.String("name", name), zap.String("type", link.Type()))
 			break
 		}
-		if err := netlink.LinkDel(link); err != nil {
+		// The kernel releases the ports with the device, which takes
+		// their IPv6 addresses off as an enslave does (keepIPv6Addrs).
+		if err := m.keepIPv6AddrsOf(m.recordedPortsOf(name, link), func() error { return netlink.LinkDel(link) }); err != nil {
 			return fmt.Errorf("delete VRF %s: %w", name, err)
 		}
 	case errors.As(err, &netlink.LinkNotFoundError{}):

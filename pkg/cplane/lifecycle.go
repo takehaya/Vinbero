@@ -2,9 +2,17 @@ package cplane
 
 import (
 	"context"
+	"errors"
+	"fmt"
 
 	"go.uber.org/zap"
 )
+
+// ErrStoppedBeforeTakeover is a registration whose new instance failed
+// before it took the owner over from its predecessor: the plugin is
+// stopped, as one past the restart limit is, and the registration did not
+// take effect.
+var ErrStoppedBeforeTakeover = errors.New("plugin stopped before it took over")
 
 // generationState is a generation's life: one *plugin, one PluginOps, one
 // worker, from the registration that builds it until a successor or an
@@ -33,8 +41,9 @@ const (
 	genHandingOver
 	// genDiedTakingOver: died before the handover. Fenced; removes nothing.
 	// The registration decides, once the predecessor is retired, whether a
-	// removal is owed; without an input policy it stays here, the
-	// predecessor's last outputs installed.
+	// removal is owed; without an input policy it is then all there is of
+	// the plugin and is kept dead as a holder is (genDeadKept), the
+	// predecessor's last outputs installed as far as its grants cover them.
 	genDiedTakingOver
 	// genDiedHandingOver: died while the handover ran. Not fenced, since the
 	// handover writes through these ops; it dies as the holder once the
@@ -60,7 +69,7 @@ var generationMoves = map[generationState][]generationState{
 	genHolds:           {genDeadKept, genDeadRemoving, genRetired},
 	genTakingOver:      {genHandingOver, genDiedTakingOver, genRetired},
 	genHandingOver:     {genHolds, genDiedHandingOver, genRetired},
-	genDiedTakingOver:  {genDeadRemoving, genRetired},
+	genDiedTakingOver:  {genDeadRemoving, genDeadKept, genRetired},
 	genDiedHandingOver: {genDeadKept, genDeadRemoving, genRetired},
 	genDeadKept:        {genRetired},
 	genDeadRemoving:    {genDeadRemoved, genRetired},
@@ -278,15 +287,19 @@ func (p *PluginOps) owesInputCleanup() bool {
 // owesRemoval makes the removal of the owner's state owed by a generation
 // that died while taking over, once its predecessor is retired: it is all
 // there is of the plugin. Only a plugin with an input policy removes its
-// state when it dies; without one it stays as it is.
+// state when it dies; without one it keeps it, dead as a holder without
+// one is (genDeadKept), and follows binding edits from then on.
 func (p *PluginOps) owesRemoval() bool {
-	if !p.strictInputs {
-		return false
-	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if !p.strictInputs {
+		if p.gen == genDiedTakingOver {
+			p.moveLocked(genDeadKept)
+		}
+		return false
+	}
 	return p.oweRemovalLocked()
 }
 
@@ -297,8 +310,7 @@ func (p *PluginOps) owesRemoval() bool {
 // meanwhile runs once p holds the owner.
 func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
 	if !p.ops.beginHandover() {
-		m.finishDiedTakingOver(p)
-		return nil
+		return m.diedTakingOver(ctx, reg, p, old)
 	}
 	err := m.takeOverOwnerState(ctx, reg, p, old, preserveInput)
 	m.endHandover(ctx, p)
@@ -350,12 +362,54 @@ func (m *Manager) endRegistration(ctx context.Context, p, unstopped *plugin) {
 	}
 }
 
+// diedTakingOver ends a registration whose new generation died while it
+// took over. What the handover would have removed goes all the same: the
+// whole owner's state with an input policy (finishDiedTakingOver), and
+// without one what the new grants no longer cover, so that a narrowed
+// registration is in force although its plugin is stopped. The
+// registration is persisted, as a failed prune's is, so a restart restores
+// the grants asked for, and it reports the stop; the caller commits its
+// claims, which the stopped plugin holds. A removal that failed leaves the
+// plugin recorded as unrestored until it is registered again or unregistered,
+// even if a retry succeeds meanwhile. Kept as a holder, p also takes
+// over what old declared to advertise, less what p may not, and a binding
+// edit old or p left owed, as after a takeover.
+func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p, old *plugin) error {
+	m.finishDiedTakingOver(p)
+	if p.ops.generation() == genDeadKept {
+		if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
+			return m.failPrune(ctx, reg, p, removed, err)
+		} else if removed > 0 {
+			m.logger.Info("removed the state outside a stopped plugin's new capabilities or scope",
+				zap.String("plugin", reg.Name), zap.Int("removed", removed))
+		}
+		if old != nil {
+			p.ops.inheritAdvertiseDeclInScope(old.ops)
+		}
+		m.reconcileOwedBindings(ctx, p)
+	}
+	if err := m.store.Save(reg); err != nil {
+		m.logger.Error("could not persist the registration of a plugin that stopped before it took over",
+			zap.String("plugin", reg.Name), zap.Error(err))
+	}
+	if p.ops.generation() == genDeadRemoving {
+		// The removal failed and waits for its retry: the slots its
+		// entries point at stay reserved, as a failed prune's do.
+		m.recordStopped(reg, errors.New("the removal of the state of a plugin that stopped before it took over is pending"))
+	} else {
+		m.clearUnrestored(reg.Name)
+	}
+	return fmt.Errorf("cplane: plugin %q: %w; it failed before the previous instance's state was taken over",
+		reg.Name, ErrStoppedBeforeTakeover)
+}
+
 // finishDiedTakingOver runs where the handover would have, once the
 // predecessor is retired, for a generation that died while taking over.
 // With an input policy it owes the removal of the owner's state, the
 // predecessor's last writes included, which the host runs now and retries
 // on the worker's timer. Without one, the predecessor's last outputs stay
-// installed, as a dead plugin's do, and the operator is told.
+// installed, as far as the handover leaves them, as a dead plugin's do,
+// and the operator is told.
 func (m *Manager) finishDiedTakingOver(p *plugin) {
 	// It adopts no groups: what the source handoff kept for that goes.
 	p.ops.groups.sources.adopt(nil)
@@ -368,7 +422,7 @@ func (m *Manager) finishDiedTakingOver(p *plugin) {
 		return
 	}
 	m.logger.Error("a replacing control-plane plugin stopped before it took over; "+
-		"the previous instance's outputs stay installed, no longer updated, "+
+		"the previous instance's outputs stay installed, as far as its grants cover them, "+
 		"until the plugin is replaced or unregistered",
 		zap.String("plugin", p.name))
 }
