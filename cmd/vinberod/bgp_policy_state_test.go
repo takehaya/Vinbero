@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"net/netip"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -24,8 +24,9 @@ import (
 )
 
 type recordingPolicyBootSession struct {
-	events   []string
-	excluded []netip.Prefix
+	events []string
+	// failHolds makes every administratively down neighbor fail to add.
+	failHolds bool
 }
 
 func (r *recordingPolicyBootSession) PutDefinedSet(_ context.Context, set bgp.DefinedSet) error {
@@ -53,11 +54,11 @@ func (r *recordingPolicyBootSession) PutPeerGroup(_ context.Context, pg bgp.Peer
 	return nil
 }
 
-func (r *recordingPolicyBootSession) ExcludeDynamicAtBoot(p netip.Prefix, _ bool) {
-	r.excluded = append(r.excluded, p)
-}
-
 func (r *recordingPolicyBootSession) AddBootPeer(_ context.Context, p bgp.PeerConfig) error {
+	if p.AdminDown && r.failHolds {
+		r.events = append(r.events, "peer-down-failed:"+p.Key())
+		return errors.New("refused")
+	}
 	if p.AdminDown {
 		r.events = append(r.events, "peer-down:"+p.Key())
 	} else {
@@ -144,12 +145,12 @@ func TestPrepareBootBGPPolicies_SavedRecordsNamingWhatIsGoneWaitPending(t *testi
 	}
 	// The assignment of one peer holds that peer instead: a peer of the
 	// config there is added administratively down, and an address without a
-	// peer is excluded from the dynamic ranges.
+	// peer gets an administratively down neighbor of the local ASN.
 	if held := plan.heldPeers; len(held) != 1 || held["192.0.2.9"] != plan.pendingAssignments[peerKey] {
 		t.Errorf("held peers %v, want 192.0.2.9 with the reason of its assignment", held)
 	}
 	for _, peer := range []string{"192.0.2.9", "192.0.2.10"} {
-		peerPlan, err := prepareBootBGPPeers(&config.Config{BGP: config.BGPConfig{Peers: []config.BGPPeerConfig{{
+		peerPlan, err := prepareBootBGPPeers(&config.Config{BGP: config.BGPConfig{Global: config.BGPGlobalConfig{LocalASN: 65000}, Peers: []config.BGPPeerConfig{{
 			Neighbor: peer, PeerASN: 65009, Families: []string{"ipv4_unicast"},
 		}}}}, false, load(), plan, fakeBootProber{}, zap.NewNop())
 		if err != nil {
@@ -159,12 +160,15 @@ func TestPrepareBootBGPPolicies_SavedRecordsNamingWhatIsGoneWaitPending(t *testi
 		if err := applyBootBGPPeersThenListen(context.Background(), sess, peerPlan, nil, nil, zap.NewNop()); err != nil {
 			t.Fatal(err)
 		}
-		want, wantExcluded := []string{"peer-down:192.0.2.9", "listen"}, []netip.Prefix(nil)
+		want := []string{"peer-down:192.0.2.9", "listen"}
 		if peer != "192.0.2.9" {
-			want, wantExcluded = []string{"peer:" + peer, "listen"}, []netip.Prefix{netip.MustParsePrefix("192.0.2.9/32")}
+			want = []string{"peer:" + peer, "peer-down:192.0.2.9", "listen"}
+			if len(peerPlan.holds) != 1 || peerPlan.holds[0].PeerASN != 65000 {
+				t.Errorf("holds %+v, want one neighbor of the local ASN", peerPlan.holds)
+			}
 		}
-		if !slices.Equal(sess.events, want) || !slices.Equal(sess.excluded, wantExcluded) {
-			t.Errorf("config peer %s: boot %v, excluded %v; want %v, %v", peer, sess.events, sess.excluded, want, wantExcluded)
+		if !slices.Equal(sess.events, want) {
+			t.Errorf("config peer %s: boot %v; want %v", peer, sess.events, want)
 		}
 		// A graceful restart does not wait for End-of-RIB from the held peer.
 		waits, _ := restartWaits(peerPlan.allPeers, nil, nil, zap.NewNop())
@@ -183,16 +187,6 @@ func TestPrepareBootBGPPolicies_SavedRecordsNamingWhatIsGoneWaitPending(t *testi
 	}
 	if res := load(); len(res.RuntimeBgpPolicies()) != 2 || len(res.RuntimeBgpPolicyAssignments()) != 4 {
 		t.Errorf("the state file lost records: %+v %+v", res.RuntimeBgpPolicies(), res.RuntimeBgpPolicyAssignments())
-	}
-
-	// A peer group of the config that names the pending policy cannot be
-	// installed; the start says so before the speaker is up.
-	groupCfg := &config.Config{BGP: config.BGPConfig{PeerGroups: []config.BGPPeerGroupConfig{{
-		Name: "pg-cfg", PeerASN: 65010, Families: []string{"ipv4_unicast"}, ImportPolicies: []string{"rt-set-gone"},
-	}}}}
-	if _, err := prepareBootBGPPeers(groupCfg, false, load(), plan, fakeBootProber{}, zap.NewNop()); err == nil ||
-		!strings.Contains(err.Error(), `peer_group "pg-cfg" in the config names import policy "rt-set-gone"`) {
-		t.Errorf("config group naming a pending policy: err = %v, want the refusal that names both", err)
 	}
 
 	// The next start that has the defined set installs the policy and its

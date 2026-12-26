@@ -134,3 +134,38 @@ func TestPendingAssignmentFailedSaveKeepsRejectInPlace(t *testing.T) {
 		t.Fatalf("replacement: %v, assignments %+v, pending %v, saved %+v", err, ctrl.assignments, srv.pendingAssignments, store.assigns)
 	}
 }
+
+// An address held for a pending import and a pending export assignment
+// keeps only the reason of the one left when the other is set, and opens
+// when both are gone.
+func TestPendingAssignmentsOfOneAddressRebuildTheHeldReason(t *testing.T) {
+	ctx := context.Background()
+	ctrl := newFakePolicyController()
+	srv := NewBgpPolicyServer(ctrl, &failingPolicyStore{}, zap.NewNop())
+	imp := bgp.PolicyAssignment{Target: "192.0.2.9", Direction: bgp.PolicyDirectionImport, Policies: []string{"gone-in"}}
+	exp := bgp.PolicyAssignment{Target: "192.0.2.9", Direction: bgp.PolicyDirectionExport, Policies: []string{"gone-out"}}
+	srv.SeedBootState(nil, nil, nil, nil, nil, []bgp.PolicyAssignment{imp, exp})
+	type update struct{ addr, reason string }
+	var updates []update
+	srv.SeedPendingBootState(nil, map[bgp.PolicyAssignmentKey]string{imp.Key(): "import waits", exp.Key(): "export waits"},
+		func(_ context.Context, addr, reason string) error {
+			updates = append(updates, update{addr, reason})
+			return nil
+		})
+	if got := HeldPeerReason(srv.pendingAssignments, "192.0.2.9"); got != "import waits; export waits" {
+		t.Fatalf("held reason %q, want both, import first", got)
+	}
+	if _, err := srv.BgpPolicyAssignmentSet(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentSetRequest{Assignment: &v1.BgpPolicyAssignment{
+		Target: "192.0.2.9", Direction: v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_IMPORT, DefaultAction: v1.BgpRouteDisposition_BGP_ROUTE_DISPOSITION_REJECT,
+	}})); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.BgpPolicyAssignmentDelete(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentDeleteRequest{
+		Target: "192.0.2.9", Direction: v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_EXPORT,
+	})); err != nil {
+		t.Fatal(err)
+	}
+	if want := []update{{"192.0.2.9", "export waits"}, {"192.0.2.9", ""}}; !slices.Equal(updates, want) {
+		t.Fatalf("held peer updates %v, want %v", updates, want)
+	}
+}

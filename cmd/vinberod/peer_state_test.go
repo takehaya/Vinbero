@@ -43,8 +43,6 @@ func (r *recordingBootSession) PutPeerGroup(_ context.Context, pg bgp.PeerGroupC
 	return nil
 }
 
-func (*recordingBootSession) ExcludeDynamicAtBoot(netip.Prefix, bool) {}
-
 func (r *recordingBootSession) AddBootPeer(_ context.Context, p bgp.PeerConfig) error {
 	r.events = append(r.events, "peer:"+p.Key())
 	return nil
@@ -706,17 +704,6 @@ func TestPrepareBootBGPPeers_SavedRecordsNamingWhatIsGoneWaitPending(t *testing.
 		t.Errorf("the state file lost records: %+v %+v %+v", res.RuntimeBgpPeers(), res.RuntimeBgpPeerGroups(), res.RuntimeBgpDynamicNeighbors())
 	}
 
-	// A peer of the config that joins the pending group refuses the start
-	// with an error that says the group is pending.
-	withPeer, err := config.Load(head + "  peers:\n    - {neighbor: 2001:db8::9, peer_group: rt-group}\n")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := prepareBootBGPPeers(withPeer, false, load(), policies, fakeBootProber{}, zap.NewNop()); err == nil ||
-		!strings.Contains(err.Error(), `names peer group "rt-group", a saved group left pending`) {
-		t.Errorf("config peer joining a pending group: err = %v, want the refusal that says the group is pending", err)
-	}
-
 	// The next start that has the peer group finds its member and range.
 	cfg, err = config.Load(head + "  peer_groups:\n    - {name: rr-clients, peer_asn: 65000, families: [vpnv4]}\n")
 	if err != nil {
@@ -756,7 +743,8 @@ func TestWithoutPendingChecksOnlyRuntimeKeys(t *testing.T) {
 }
 
 // A start without pending records makes its lists as it did before saved
-// records could wait: no key of a saved record is computed for nothing.
+// records could wait: no key of a saved record is computed for nothing, and
+// no hold or range check allocates.
 func TestBootWithoutPendingRecordsLooksNothingUp(t *testing.T) {
 	var runtime []bgp.PeerConfig
 	for i := 1; i <= 64; i++ {
@@ -766,10 +754,12 @@ func TestBootWithoutPendingRecordsLooksNothingUp(t *testing.T) {
 	sess := &recordingPolicyBootSession{}
 	ctx, lg := context.Background(), zap.NewNop()
 	allocs := testing.AllocsPerRun(10, func() {
-		holdPendingPeers(ctx, sess, plan, lg)
+		plan.holdPendingPeers()
+		_ = addBootHolds(ctx, sess, plan.holds, lg)
+		_ = server.RangeCoverReason("192.0.2.0/24", plan.pendingDynamicNeighbors, plan.unheldPeers)
 	})
-	if allocs != 0 || len(sess.events) != 0 {
-		t.Errorf("holdPendingPeers without pending peers: %v allocations, events %v; want none", allocs, sess.events)
+	if allocs != 0 || len(sess.events) != 0 || len(plan.holds) != 0 {
+		t.Errorf("holds without pending peers: %v allocations, events %v, holds %v; want none", allocs, sess.events, plan.holds)
 	}
 	all := withoutPending(nil, runtime, map[string]string(nil), func(bgp.PeerConfig) string {
 		t.Fatal("key computed without pending records")
@@ -777,5 +767,40 @@ func TestBootWithoutPendingRecordsLooksNothingUp(t *testing.T) {
 	})
 	if len(all) != len(runtime) {
 		t.Errorf("all peers = %d, want %d", len(all), len(runtime))
+	}
+}
+
+// When the neighbor that holds a pending record's address cannot be added,
+// each dynamic neighbor range that covers the address waits, as does each
+// range that covers a pending range, with the reason; the other ranges are
+// added.
+func TestRangesCoveringWhatAPendingRecordClosesWait(t *testing.T) {
+	plan := &bootBGPPeerPlan{
+		holds: []bgp.PeerConfig{heldAddressHold("192.0.2.21", 65000)},
+		allDynamicNeighbors: []bgp.DynamicNeighborConfig{
+			{Prefix: "192.0.2.0/24", PeerGroup: "g"},
+			{Prefix: "192.0.2.128/25", PeerGroup: "g"},
+			{Prefix: "198.51.100.0/24", PeerGroup: "g"},
+		},
+		pendingDynamicNeighbors: map[string]string{"198.51.100.16/28": `peer group "gone" is neither in the config nor saved from the API`},
+	}
+	sess := &recordingPolicyBootSession{failHolds: true}
+	core, logs := observer.New(zap.WarnLevel)
+	if err := applyBootBGPPeersThenListen(context.Background(), sess, plan, nil, nil, zap.New(core)); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"peer-down-failed:192.0.2.21", "dynamic:192.0.2.128/25@g", "listen"}; !slices.Equal(sess.events, want) {
+		t.Errorf("boot %v, want %v", sess.events, want)
+	}
+	for prefix, want := range map[string]string{"192.0.2.0/24": "it covers 192.0.2.21", "198.51.100.0/24": "range 198.51.100.16/28"} {
+		if got := plan.pendingDynamicNeighbors[prefix]; !strings.Contains(got, want) {
+			t.Errorf("reason of the range %s = %q, want it to name %s", prefix, got, want)
+		}
+	}
+	if _, ok := plan.unheldPeers["192.0.2.21"]; !ok {
+		t.Errorf("unheld peers %v, want 192.0.2.21", plan.unheldPeers)
+	}
+	if n := logs.FilterMessageSnippet("range waits").Len(); n != 2 {
+		t.Errorf("%d warnings of a waiting range, want 2", n)
 	}
 }

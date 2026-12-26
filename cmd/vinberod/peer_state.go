@@ -35,13 +35,24 @@ type bootBGPPeerPlan struct {
 	// key, the reason for each record saved from the API that this start
 	// leaves out because it names something the start does not have
 	// (pendRuntimeRecords). Such a record stays in the runtime list, so the
-	// state file keeps it, and is not in the all list the speaker gets.
+	// state file keeps it, and is not in the all list the speaker gets. A
+	// range of the config or saved that covers what a pending record keeps
+	// closed waits too (applyBootBGPPeersThenListen).
 	pendingPeers            map[string]string
 	pendingPeerGroups       map[string]string
 	pendingDynamicNeighbors map[string]string
 	// heldPeers gives, by address, the reason a saved policy assignment of
 	// that address is pending (bootBGPPolicyPlan.heldPeers).
 	heldPeers map[string]string
+	// holds are the administratively down neighbors that keep the address
+	// of a pending peer, or of a pending assignment without a peer, closed
+	// (holdPendingPeers, holdPeers).
+	holds []bgp.PeerConfig
+	// localASN is the ASN of a hold without a record (heldAddressHold).
+	localASN uint32
+	// unheldPeers gives, by address, why a numbered hold failed; a dynamic
+	// neighbor range that covers the address waits (addBootHolds).
+	unheldPeers map[string]string
 }
 
 type bootAuthProber interface {
@@ -55,7 +66,6 @@ func (defaultBootAuthProber) ProbeTCPMD5() error { return gobgp.ProbeTCPMD5() }
 func (defaultBootAuthProber) ProbeTCPAO() error  { return gobgp.ProbeTCPAO() }
 
 type bootPeerSession interface {
-	ExcludeDynamicAtBoot(netip.Prefix, bool)
 	// AddBootPeer adds a neighbor at start. An unnumbered peer whose
 	// neighbor its link's neighbour table does not single out is queued as
 	// pending with the reason instead of failing the start.
@@ -142,22 +152,16 @@ func prepareBootBGPPeers(
 		configKeychains:         cfgKCs,
 		runtimeKeychains:        rtKCs,
 		allKeychains:            append(append([]auth.TcpAoKeychainSpec(nil), cfgKCs...), rtKCs...),
+		localASN:                cfg.BGP.Global.LocalASN,
 	}
 	var installed map[string]struct{}
-	if len(rtPGs)+len(rtPeers)+len(rtDNs) > 0 || policies != nil && len(policies.pendingPolicies) > 0 {
+	if len(rtPGs) > 0 {
 		installed = policies.installedPolicyNames()
 	}
 	plan.pendRuntimeRecords(installed, lg)
+	plan.holdPendingPeers()
 	if policies != nil && len(policies.heldPeers) > 0 {
 		plan.holdPeers(policies.heldPeers)
-	}
-	if policies != nil && len(policies.pendingPolicies) > 0 {
-		if err := checkConfigPeerGroupPolicies(cfgPGs, installed); err != nil {
-			return nil, err
-		}
-	}
-	if err := checkConfigRefsToPendingGroups(cfgPeers, cfgDNs, plan.pendingPeerGroups); err != nil {
-		return nil, err
 	}
 	if err := preflightBootPeers(plan, prober, lg); err != nil {
 		return nil, err
@@ -251,58 +255,33 @@ func (plan *bootBGPPeerPlan) pendRuntimeRecords(policies map[string]struct{}, lg
 
 // holdPeers keeps each address that a pending policy assignment names
 // closed as a pending peer is: a peer there is added administratively down,
-// so no restart waits for it either, and an address without a peer is
-// excluded from the dynamic ranges. BgpPeerServer refuses to change the
-// peer and opens the address (ReleaseHeldPeer).
+// so no restart waits for it either, and an address without a peer gets an
+// administratively down neighbor of its own (heldAddressHold), which a
+// dynamic neighbor range never takes over. The neighbor of a pending peer
+// already holds its address. BgpPeerServer refuses to change the peer and
+// opens the address (UpdateHeldPeer).
 func (plan *bootBGPPeerPlan) holdPeers(held map[string]string) {
 	plan.heldPeers = held
+	free := maps.Clone(held)
 	for i := range plan.allPeers {
 		if _, ok := held[plan.allPeers[i].Key()]; ok {
 			plan.allPeers[i].AdminDown = true
+			delete(free, plan.allPeers[i].Key())
+		}
+	}
+	for _, addr := range slices.Sorted(maps.Keys(free)) {
+		if _, pending := plan.pendingPeers[addr]; !pending {
+			plan.holds = append(plan.holds, heldAddressHold(addr, plan.localASN))
 		}
 	}
 }
 
-// checkConfigPeerGroupPolicies refuses the start before the speaker is up when
-// a saved policy is pending and a peer group of the config names a policy
-// this start does not install. GoBGP would refuse the group later, with an
-// error that does not say the policy may be pending; with no pending policy
-// it is left to GoBGP, as before. A nil set means no policy plan was made,
-// and nothing is checked.
-func checkConfigPeerGroupPolicies(groups []bgp.PeerGroupConfig, installed map[string]struct{}) error {
-	if installed == nil {
-		return nil
-	}
-	for _, pg := range groups {
-		for _, ref := range []struct {
-			dir   string
-			names []string
-		}{{"import", pg.ImportPolicies}, {"export", pg.ExportPolicies}} {
-			for _, name := range ref.names {
-				if _, ok := installed[name]; !ok {
-					return fmt.Errorf("peer_group %q in the config names %s policy %q, which this start does not install: it is not defined, or the saved policy of that name is pending (see the warning above)", pg.Name, ref.dir, name)
-				}
-			}
-		}
-	}
-	return nil
-}
-
-// checkConfigRefsToPendingGroups refuses the start when a peer or range of
-// the config joins a saved peer group left pending, with an error that says
-// so; the preflight would only say the group is not found.
-func checkConfigRefsToPendingGroups(peers []bgp.PeerConfig, dns []bgp.DynamicNeighborConfig, pendingGroups map[string]string) error {
-	for _, p := range peers {
-		if reason, ok := pendingGroups[p.PeerGroup]; ok && p.PeerGroup != "" {
-			return fmt.Errorf("peer %s in the config names peer group %q, a saved group left pending: %s", p.Key(), p.PeerGroup, reason)
-		}
-	}
-	for _, dn := range dns {
-		if reason, ok := pendingGroups[dn.PeerGroup]; ok {
-			return fmt.Errorf("dynamic neighbor %s in the config names peer group %q, a saved group left pending: %s", dn.Prefix, dn.PeerGroup, reason)
-		}
-	}
-	return nil
+// heldAddressHold is the neighbor holdPeers adds at an address without a
+// peer. Any ASN does: the neighbor is administratively down, so GoBGP never
+// sends or takes an OPEN for it and never compares the ASN with a peer's;
+// it only needs one to take the neighbor. The local ASN is always set.
+func heldAddressHold(addr string, localASN uint32) bgp.PeerConfig {
+	return bgp.PeerConfig{Neighbor: addr, PeerASN: localASN, Passive: true, AdminDown: true}
 }
 
 // markPending records reason for key in *m, made at the first pending
@@ -590,29 +569,27 @@ func applyBootBGPPeersThenListen(
 			return err
 		}
 	}
-	// An address of heldPeers without a peer (holdPeers) is excluded from the
-	// dynamic ranges.
-	held := maps.Clone(plan.heldPeers)
 	for _, p := range plan.allPeers {
-		if len(held) > 0 {
-			delete(held, p.Key())
-		}
 		if err := session.AddBootPeer(ctx, p); err != nil {
 			return err
 		}
 	}
-	for addr := range held {
-		a := netip.MustParseAddr(addr)
-		session.ExcludeDynamicAtBoot(netip.PrefixFrom(a, a.BitLen()), true)
-	}
-	holdPendingPeers(ctx, session, plan, lg)
-	for prefix := range plan.pendingDynamicNeighbors {
-		session.ExcludeDynamicAtBoot(netip.MustParsePrefix(prefix), false)
-	}
+	plan.unheldPeers = addBootHolds(ctx, session, plan.holds, lg)
+	var waiting map[string]string
 	for _, dn := range plan.allDynamicNeighbors {
+		if reason := server.RangeCoverReason(dn.Prefix, plan.pendingDynamicNeighbors, plan.unheldPeers); reason != "" {
+			reason += "; it waits for a start without that record"
+			markPending(&waiting, dn.Prefix, reason)
+			lg.Warn("BGP dynamic neighbor range waits, so that it does not admit what a pending record keeps closed",
+				zap.String("prefix", dn.Prefix), zap.String("reason", reason))
+			continue
+		}
 		if err := session.AddDynamicNeighbor(ctx, dn); err != nil {
 			return err
 		}
+	}
+	for prefix, reason := range waiting {
+		markPending(&plan.pendingDynamicNeighbors, prefix, reason)
 	}
 	if err := session.StartListening(ctx); err != nil {
 		return err
@@ -621,7 +598,7 @@ func applyBootBGPPeersThenListen(
 		peerSrv.SetGracefulRestart(gr)
 		peerSrv.SeedBootState(plan.configPeers, plan.runtimePeers, plan.configKeychains, plan.runtimeKeychains)
 		peerSrv.SeedPeerGroupBootState(plan.configPeerGroups, plan.runtimePeerGroups, plan.configDynamicNeighbors, plan.runtimeDynamicNeighbors)
-		peerSrv.SeedPendingBootState(plan.pendingPeers, plan.pendingPeerGroups, plan.pendingDynamicNeighbors, plan.heldPeers)
+		peerSrv.SeedPendingBootState(plan.pendingPeers, plan.pendingPeerGroups, plan.pendingDynamicNeighbors, plan.heldPeers, plan.unheldPeers)
 	}
 	return nil
 }
@@ -632,24 +609,35 @@ func applyBootBGPPeersThenListen(
 // address and never admits the address through a dynamic neighbor range, so
 // the record lets through no more than the peer it describes would. A peer
 // group that is gone cannot be written, so the record itself is not added.
-// Deleting the record deletes the neighbor. If a numbered hold fails,
-// exclude its address from dynamic ranges before opening the listener.
-func holdPendingPeers(ctx context.Context, session bootPeerSession, plan *bootBGPPeerPlan, lg *zap.Logger) {
+// Deleting the record deletes the neighbor.
+func (plan *bootBGPPeerPlan) holdPendingPeers() {
 	if len(plan.pendingPeers) == 0 {
 		return
 	}
 	for _, p := range plan.runtimePeers {
-		if _, ok := plan.pendingPeers[p.Key()]; !ok {
-			continue
-		}
-		if err := session.AddBootPeer(ctx, pendingPeerHold(p)); err != nil {
-			if addr, parseErr := netip.ParseAddr(p.Key()); parseErr == nil {
-				session.ExcludeDynamicAtBoot(netip.PrefixFrom(addr, addr.BitLen()), true)
-			}
-			lg.Warn("could not install an administratively down neighbor for a pending BGP peer; excluding its address from dynamic ranges",
-				zap.String("neighbor", p.Key()), zap.Error(err))
+		if _, ok := plan.pendingPeers[p.Key()]; ok {
+			plan.holds = append(plan.holds, pendingPeerHold(p))
 		}
 	}
+}
+
+// addBootHolds adds the holds before the listener opens. A hold that fails
+// is warned about, and the address of a numbered one is returned with the
+// error, so that a dynamic neighbor range that covers it waits.
+func addBootHolds(ctx context.Context, session bootPeerSession, holds []bgp.PeerConfig, lg *zap.Logger) map[string]string {
+	var unheld map[string]string
+	for _, h := range holds {
+		err := session.AddBootPeer(ctx, h)
+		if err == nil {
+			continue
+		}
+		lg.Warn("could not add the administratively down neighbor that holds the address of a pending BGP record; a dynamic neighbor range that covers the address waits",
+			zap.String("neighbor", h.Key()), zap.Error(err))
+		if h.NeighborInterface == "" {
+			markPending(&unheld, h.Key(), err.Error())
+		}
+	}
+	return unheld
 }
 
 // pendingPeerHold is the neighbor holdPendingPeers adds for pending peer p.

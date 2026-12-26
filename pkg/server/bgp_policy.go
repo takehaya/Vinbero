@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 
 	"connectrpc.com/connect"
@@ -45,10 +46,11 @@ type BgpPolicyServer struct {
 	// stays in its runtime map, so every save keeps it.
 	pendingPolicies    map[string]string
 	pendingAssignments map[bgp.PolicyAssignmentKey]string
-	// releaseHeldPeer opens the address of a pending assignment of one peer
-	// once no pending assignment of it is left (BgpPeerServer.ReleaseHeldPeer).
-	releaseHeldPeer func(context.Context, string) error
-	logger          *zap.Logger
+	// updateHeldPeer gives the address of a pending assignment of one peer
+	// the reasons still pending for it, and opens it when none is left
+	// (BgpPeerServer.UpdateHeldPeer).
+	updateHeldPeer func(ctx context.Context, addr, reason string) error
+	logger         *zap.Logger
 }
 
 var _ vinberov1connect.BgpPolicyServiceHandler = (*BgpPolicyServer)(nil)
@@ -114,13 +116,14 @@ func (s *BgpPolicyServer) SeedBootState(
 // BgpPolicyPut and BgpPolicyAssignmentSet replace it and install it, and an
 // assignment that would name a pending policy is refused. In place of a
 // pending assignment GoBGP has PendingAssignmentReject of its key, or the
-// start keeps its peer address closed and release opens it once its last
-// pending assignment is replaced or deleted (PendingAssignmentRejects).
+// start keeps its peer address closed; updateHeld gives the address the
+// reasons left after each replacement or deletion and opens it once none is
+// (PendingAssignmentRejects, HeldPeerReason).
 // A pending assignment of a policy put again waits for the next start.
-func (s *BgpPolicyServer) SeedPendingBootState(policies map[string]string, assignments map[bgp.PolicyAssignmentKey]string, release func(context.Context, string) error) {
+func (s *BgpPolicyServer) SeedPendingBootState(policies map[string]string, assignments map[bgp.PolicyAssignmentKey]string, updateHeld func(ctx context.Context, addr, reason string) error) {
 	s.policyMu.Lock()
 	defer s.policyMu.Unlock()
-	s.releaseHeldPeer = release
+	s.updateHeldPeer = updateHeld
 	s.pendingPolicies = make(map[string]string, len(policies))
 	for k, v := range policies {
 		s.pendingPolicies[k] = v
@@ -144,10 +147,23 @@ func PendingAssignmentReject(key bgp.PolicyAssignmentKey) bgp.PolicyAssignment {
 // in place of a pending assignment of key: for a global one, and for an
 // IPv6 link-local address, which an unnumbered peer has and a start cannot
 // hold, since it learns the address later. Any other address is held
-// closed instead (BgpPeerServer.ReleaseHeldPeer).
+// closed instead (BgpPeerServer.UpdateHeldPeer).
 func PendingAssignmentRejects(key bgp.PolicyAssignmentKey) bool {
 	addr, err := netip.ParseAddr(key.Target)
 	return key.Target == bgp.PolicyTargetGlobal || err == nil && addr.Is6() && addr.IsLinkLocalUnicast()
+}
+
+// HeldPeerReason is the reason the address target stays closed: the
+// reasons of its pending assignments, import first, or "" when none is
+// pending.
+func HeldPeerReason(pending map[bgp.PolicyAssignmentKey]string, target string) string {
+	var reasons []string
+	for _, dir := range []bgp.PolicyDirection{bgp.PolicyDirectionImport, bgp.PolicyDirectionExport} {
+		if reason, ok := pending[bgp.PolicyAssignmentKey{Target: target, Direction: dir}]; ok {
+			reasons = append(reasons, reason)
+		}
+	}
+	return strings.Join(reasons, "; ")
 }
 
 func (s *BgpPolicyServer) requireCtrl() error {
@@ -566,12 +582,8 @@ func (s *BgpPolicyServer) changePendingAssignmentLocked(ctx context.Context, pre
 		return classifyPolicyError(err)
 	}
 	delete(s.pendingAssignments, key)
-	other := bgp.PolicyAssignmentKey{Target: key.Target, Direction: bgp.PolicyDirectionImport}
-	if key.Direction == bgp.PolicyDirectionImport {
-		other.Direction = bgp.PolicyDirectionExport
-	}
-	if _, waits := s.pendingAssignments[other]; !waits && !PendingAssignmentRejects(key) && s.releaseHeldPeer != nil {
-		if rerr := s.releaseHeldPeer(ctx, key.Target); rerr != nil {
+	if !PendingAssignmentRejects(key) && s.updateHeldPeer != nil {
+		if rerr := s.updateHeldPeer(ctx, key.Target, HeldPeerReason(s.pendingAssignments, key.Target)); rerr != nil {
 			s.logger.Error("could not open the peer address of a pending policy assignment that was set or deleted",
 				zap.String("target", key.Target), zap.Error(rerr))
 		}

@@ -40,7 +40,7 @@ func TestBgpPeerServer_PendingBootRecords(t *testing.T) {
 	srv.SeedPendingBootState(
 		map[string]string{"198.51.100.7": `peer group "gone" is gone`},
 		map[string]string{"waiting": `import policy "gone-policy" is gone`},
-		map[string]string{"203.0.113.0/24": `peer group "waiting" is pending`}, nil,
+		map[string]string{"203.0.113.0/24": `peer group "waiting" is pending`}, nil, nil,
 	)
 
 	list, err := srv.PeerList(ctx, connect.NewRequest(&v1.PeerListRequest{}))
@@ -86,6 +86,25 @@ func TestBgpPeerServer_PendingBootRecords(t *testing.T) {
 	if err != nil || len(ranges.Msg.GetDynamicNeighbors()) != 1 || ranges.Msg.GetDynamicNeighbors()[0].GetPendingReason() == "" {
 		t.Fatalf("DynamicNeighborList = %v, %v; want the pending range with its reason", ranges, err)
 	}
+	// A new range that covers the pending one would admit its addresses
+	// into another group.
+	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{
+		PeerGroup: &v1.BgpPeerGroupConfig{Name: "other", PeerAsn: 65050, Families: []string{"vpnv4"}, DefaultImportAction: "reject"},
+	})); err != nil {
+		t.Fatalf("PeerGroupPut: %v", err)
+	}
+	for _, prefix := range []string{"203.0.0.0/16", "203.0.113.0/24"} {
+		if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{
+			DynamicNeighbor: &v1.BgpDynamicNeighborConfig{Prefix: prefix, PeerGroup: "other"},
+		})); err == nil {
+			t.Fatalf("DynamicNeighborAdd %s over the pending range succeeded", prefix)
+		}
+	}
+	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{
+		DynamicNeighbor: &v1.BgpDynamicNeighborConfig{Prefix: "203.0.113.128/25", PeerGroup: "other"},
+	})); err != nil {
+		t.Fatalf("DynamicNeighborAdd inside the pending range: %v", err)
+	}
 
 	if _, err := srv.PeerDelete(ctx, connect.NewRequest(&v1.PeerDeleteRequest{Neighbor: "198.51.100.7"})); err != nil {
 		t.Fatalf("PeerDelete of a pending peer: %v", err)
@@ -96,8 +115,13 @@ func TestBgpPeerServer_PendingBootRecords(t *testing.T) {
 	if _, err := srv.DynamicNeighborDelete(ctx, connect.NewRequest(&v1.DynamicNeighborDeleteRequest{Prefix: "203.0.113.0/24"})); err != nil {
 		t.Fatalf("DynamicNeighborDelete of a pending range: %v", err)
 	}
-	if n := len(resMgr.RuntimeBgpPeers()) + len(resMgr.RuntimeBgpDynamicNeighbors()); n != 1 {
-		t.Fatalf("state file after the deletes holds %d peers and ranges, want only the added peer", n)
+	if n := len(resMgr.RuntimeBgpPeers()) + len(resMgr.RuntimeBgpDynamicNeighbors()); n != 2 {
+		t.Fatalf("state file after the deletes holds %d peers and ranges, want only the added peer and range", n)
+	}
+	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{
+		DynamicNeighbor: &v1.BgpDynamicNeighborConfig{Prefix: "203.0.0.0/16", PeerGroup: "other"},
+	})); err != nil {
+		t.Fatalf("DynamicNeighborAdd once the pending range is deleted: %v", err)
 	}
 
 	// Putting the group again, without the missing policy, installs it.
@@ -117,7 +141,7 @@ func TestBgpPeerServer_PendingBootRecords(t *testing.T) {
 	}
 }
 
-// releaseRecorder records the peers ReleaseHeldPeer changes in GoBGP.
+// releaseRecorder records the peers UpdateHeldPeer changes in GoBGP.
 type releaseRecorder struct {
 	bgp.PeerManager
 	calls []string
@@ -134,9 +158,10 @@ func (r *releaseRecorder) DeletePeer(_ context.Context, addr string) error {
 }
 
 // Opening the address of a pending policy assignment enables the peer of a
-// record there, drops the exclusion of an address without a peer, and leaves
-// the address of a pending peer to that peer's own hold.
-func TestBgpPeerServer_ReleaseHeldPeer(t *testing.T) {
+// record there, deletes the neighbor that holds an address without a peer,
+// and leaves the address of a pending peer to that peer's own hold. A
+// reason that is still pending only replaces the shown one.
+func TestBgpPeerServer_UpdateHeldPeer(t *testing.T) {
 	ctx := context.Background()
 	rec := &releaseRecorder{}
 	resMgr, err := netresource.NewResourceManager(filepath.Join(t.TempDir(), "state.json"), zap.NewNop())
@@ -149,14 +174,39 @@ func TestBgpPeerServer_ReleaseHeldPeer(t *testing.T) {
 		{Neighbor: "192.0.2.2", PeerASN: 65002, AdminDown: true},
 		{Neighbor: "192.0.2.3", PeerGroup: "gone"},
 	}, nil, nil)
-	held := map[string]string{"192.0.2.1": "held", "192.0.2.2": "held", "192.0.2.3": "held", "192.0.2.4": "held"}
-	srv.SeedPendingBootState(map[string]string{"192.0.2.3": `peer group "gone" is gone`}, nil, nil, held)
+	held := map[string]string{"192.0.2.1": "import; export", "192.0.2.2": "held", "192.0.2.3": "held", "192.0.2.4": "held"}
+	srv.SeedPendingBootState(map[string]string{"192.0.2.3": `peer group "gone" is gone`}, nil, nil, held, nil)
+	if err := srv.UpdateHeldPeer(ctx, "192.0.2.1", "export"); err != nil {
+		t.Fatal(err)
+	}
+	if got := srv.heldPeers["192.0.2.1"]; got != "export" || len(rec.calls) != 0 {
+		t.Fatalf("held reason %q, GoBGP calls %v; want only the export reason and no call", got, rec.calls)
+	}
 	for _, addr := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.4"} {
-		if err := srv.ReleaseHeldPeer(ctx, addr); err != nil {
-			t.Fatalf("ReleaseHeldPeer(%s): %v", addr, err)
+		if err := srv.UpdateHeldPeer(ctx, addr, ""); err != nil {
+			t.Fatalf("UpdateHeldPeer(%s): %v", addr, err)
 		}
 	}
 	if want := []string{"enable:192.0.2.1", "delete:192.0.2.4"}; !slices.Equal(rec.calls, want) {
 		t.Fatalf("GoBGP calls %v, want %v", rec.calls, want)
+	}
+}
+
+// A range that covers the address of a pending record whose hold failed is
+// refused until the record is deleted.
+func TestRangeCoverReason(t *testing.T) {
+	pending := map[string]string{"203.0.113.0/24": "", "2001:db8:1::/64": ""}
+	unheld := map[string]string{"198.51.100.7": "refused"}
+	for prefix, covers := range map[string]bool{
+		"203.0.0.0/16": true, "203.0.113.0/24": true, "203.0.113.0/25": false,
+		"198.51.100.0/24": true, "198.51.100.7/32": true, "198.51.100.8/29": false,
+		"2001:db8::/32": true, "0.0.0.0/0": true, "::/0": true, "192.0.2.0/24": false,
+	} {
+		if got := RangeCoverReason(prefix, pending, unheld) != ""; got != covers {
+			t.Errorf("RangeCoverReason(%s) covers = %v, want %v", prefix, got, covers)
+		}
+	}
+	if RangeCoverReason("0.0.0.0/0", nil, nil) != "" {
+		t.Error("nothing pending, yet a range waits")
 	}
 }

@@ -771,7 +771,7 @@ func (s *Session) AddDynamicNeighbor(ctx context.Context, dn bgp.DynamicNeighbor
 	s.dynMu.Lock()
 	defer s.dynMu.Unlock()
 
-	srv, adm := s.serverAndAdmission()
+	srv := s.bgpServer()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
@@ -800,7 +800,12 @@ func (s *Session) AddDynamicNeighbor(ctx context.Context, dn bgp.DynamicNeighbor
 		}
 		s.dynamicGroups[name] = true
 	}
-	if err := adm.change(ctx, srv, parsedPrefix, "", name); err != nil {
+	if err := srv.AddDynamicNeighbor(ctx, &gobgpapi.AddDynamicNeighborRequest{
+		DynamicNeighbor: &gobgpapi.DynamicNeighbor{
+			Prefix:    norm.Prefix,
+			PeerGroup: name,
+		},
+	}); err != nil {
 		return fmt.Errorf("add dynamic neighbor %s (peer_group=%s): %w", norm.Prefix, norm.PeerGroup, err)
 	}
 	rk := dynamicRangeKey{prefix: norm.Prefix, peerGroup: norm.PeerGroup}
@@ -827,15 +832,9 @@ func (s *Session) DeleteDynamicNeighbor(ctx context.Context, prefix, peerGroup s
 	s.adminMu.Lock()
 	defer s.adminMu.Unlock()
 
-	srv, adm := s.serverAndAdmission()
+	srv := s.bgpServer()
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
-	}
-	p = p.Masked()
-	if adm != nil {
-		if name, ok := adm.groups[p]; ok && name == "" {
-			return adm.change(ctx, srv, p, "", "")
-		}
 	}
 	s.dynMu.Lock()
 	rk, found := s.findDynamicRangeLocked(canonPrefix, pg)
@@ -843,7 +842,10 @@ func (s *Session) DeleteDynamicNeighbor(ctx context.Context, prefix, peerGroup s
 	if !found {
 		return fmt.Errorf("%w: %s (peer_group=%s)", bgp.ErrDynamicNeighborNotFound, canonPrefix, pg)
 	}
-	if err := adm.change(ctx, srv, p, dynamicGroupName(rk.peerGroup, p), ""); err != nil {
+	if err := srv.DeleteDynamicNeighbor(ctx, &gobgpapi.DeleteDynamicNeighborRequest{
+		Prefix:    rk.prefix,
+		PeerGroup: dynamicGroupName(rk.peerGroup, p),
+	}); err != nil {
 		return fmt.Errorf("delete dynamic neighbor %s (peer_group=%s): %w", rk.prefix, rk.peerGroup, err)
 	}
 

@@ -158,9 +158,10 @@ func TestPendingSavedPeerInsideADynamicRangeIsNotAdmitted(t *testing.T) {
 // A saved assignment whose policy is gone waits pending and lets nothing
 // through, though its default action is accept. The import assignment of
 // peer .21 keeps it administratively down, with the reason in its row, and
-// it cannot be enabled; the one of .25 keeps that address out of the
-// dynamic range, while .22 comes up through the range; the global export
-// assignment sends nothing. Deleting each assignment ends what it closed.
+// it cannot be enabled; the one of .25 holds that address with an
+// administratively down neighbor, which the dynamic range does not take
+// over, while .22 comes up through the range; the global export assignment
+// sends nothing. Deleting each assignment ends what it closed.
 func TestPendingSavedAssignmentLetsNothingThrough(t *testing.T) {
 	ctx := context.Background()
 	const addr, ranged, other = "127.0.0.21", "127.0.0.25", "127.0.0.22"
@@ -208,9 +209,11 @@ func TestPendingSavedAssignmentLetsNothingThrough(t *testing.T) {
 			t.Fatalf("%s, held by a pending assignment, is established", a)
 		}
 	}
-	got, err := peerSrv.PeerGet(ctx, connect.NewRequest(&v1.PeerGetRequest{Neighbor: addr}))
-	if err != nil || !strings.Contains(got.Msg.GetPeer().GetPendingReason(), "import policy assignment of 127.0.0.21 is pending") {
-		t.Fatalf("held peer = %v, %v; want the assignment as its reason", got, err)
+	for _, a := range []string{addr, ranged} {
+		got, err := peerSrv.PeerGet(ctx, connect.NewRequest(&v1.PeerGetRequest{Neighbor: a}))
+		if err != nil || !strings.Contains(got.Msg.GetPeer().GetPendingReason(), "import policy assignment of "+a+" is pending") {
+			t.Fatalf("held address %s = %v, %v; want the assignment as its reason", a, got, err)
+		}
 	}
 
 	deleteAssignment := func(target string, dir v1.BgpPolicyDirection) {
@@ -243,36 +246,145 @@ func waitEstablished(t *testing.T, s *gobgp.Session, addr string, within time.Du
 	return false
 }
 
-// The covering range is added after startup. The pending, more specific
-// range keeps its addresses until its saved record is deleted.
-func TestPendingRangeInsideLaterDynamicRange(t *testing.T) {
+// A range that covers a pending range waits, with the reason in its row,
+// so that it does not admit the pending range's addresses; a range beside
+// it works, and a covering range added later is refused while the pending
+// range is saved.
+func TestRangeCoveringAPendingRangeWaits(t *testing.T) {
 	ctx := context.Background()
 	res, _ := resourceManagerAt(t, `{"vrfs":[],"bridges":[],"runtime_bgp_dynamic_neighbors":[{"prefix":"127.0.0.16/28","peer_group":"gone","allow_open_import":true}]}`)
 	cfg := &config.Config{BGP: config.BGPConfig{
-		PeerGroups: []config.BGPPeerGroupConfig{{Name: "accept", Families: []string{"ipv6_unicast"}}},
+		PeerGroups: []config.BGPPeerGroupConfig{{Name: "accept", Families: []string{"ipv6_unicast"}, HoldTimeSec: 30, KeepaliveSec: 10, ConnectRetrySec: 1}},
+		DynamicNeighbors: []config.BGPDynamicNeighborConfig{
+			{Prefix: "127.0.0.0/24", PeerGroup: "accept", AllowOpenImport: true},
+			{Prefix: "127.0.1.0/24", PeerGroup: "accept", AllowOpenImport: true},
+		},
 	}}
 	hub, srv, _, port := pendingLiveSpeaker(t, cfg, res)
-	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
-		Prefix: "127.0.0.0/24", PeerGroup: "accept", AllowOpenImport: true,
-	}})); err != nil {
-		t.Fatal(err)
-	}
 	const prefix = "2001:db8:77::/64"
 	if err := hub.AdvertiseUnicast(ctx, bgp.UnicastRoute{Prefix: prefix, NextHop: "2001:db8::1"}); err != nil {
 		t.Fatal(err)
 	}
 	held := pendingLiveNeighbor(t, "127.0.0.21", port)
-	other := pendingLiveNeighbor(t, "127.0.0.33", port)
-	if !waitUnicastRoute(t, other, prefix, 15*time.Second) {
-		t.Fatal("address outside the pending range did not receive the prefix")
+	beside := pendingLiveNeighbor(t, "127.0.1.33", port)
+	if !waitUnicastRoute(t, beside, prefix, 15*time.Second) {
+		t.Fatal("an address of the range beside it did not receive the prefix")
 	}
 	if waitUnicastRoute(t, held, prefix, time.Second) {
-		t.Error("pending range admitted a session through its covering range")
+		t.Error("an address of the pending range came up through the covering range")
+	}
+	list, err := srv.DynamicNeighborList(ctx, connect.NewRequest(&v1.DynamicNeighborListRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dn := range list.Msg.GetDynamicNeighbors() {
+		if waits := dn.GetPrefix() != "127.0.1.0/24"; waits != (dn.GetPendingReason() != "") {
+			t.Errorf("range %s: pending reason %q", dn.GetPrefix(), dn.GetPendingReason())
+		}
+	}
+	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
+		Prefix: "127.0.0.0/16", PeerGroup: "accept", AllowOpenImport: true,
+	}})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Errorf("a covering range added later = %v, want FailedPrecondition", err)
 	}
 	if _, err := srv.DynamicNeighborDelete(ctx, connect.NewRequest(&v1.DynamicNeighborDeleteRequest{Prefix: "127.0.0.16/28"})); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
+		Prefix: "127.0.0.16/28", PeerGroup: "accept", AllowOpenImport: true,
+	}})); err != nil {
+		t.Fatalf("adding the range again in a group that exists: %v", err)
+	}
 	if !waitUnicastRoute(t, held, prefix, 15*time.Second) {
-		t.Error("deleting the pending range did not lift the exclusion")
+		t.Error("the range added again did not admit its address")
+	}
+}
+
+// A saved peer whose group is gone and a saved assignment of its address
+// whose policy is gone share one neighbor. Setting or deleting the
+// assignment, then deleting the peer, leaves the address free.
+func TestPendingPeerAndAssignmentOfOneAddressEndFree(t *testing.T) {
+	ctx := context.Background()
+	const addr = "127.0.0.21"
+	res, _ := resourceManagerAt(t, `{"vrfs":[],"bridges":[],
+"runtime_bgp_peers":[{"neighbor":"127.0.0.21","peer_asn":65481,"peer_group":"gone"}],
+"runtime_bgp_policy_assignments":[{"target":"127.0.0.21","direction":"import","policies":["gone"],"default_action":"accept"}]}`)
+	cfg := &config.Config{BGP: config.BGPConfig{
+		PeerGroups: []config.BGPPeerGroupConfig{{Name: "accept", Families: []string{"ipv6_unicast"}}},
+	}}
+	hub, peerSrv, pol, _ := pendingLiveSpeaker(t, cfg, res)
+	policySrv := server.NewBgpPolicyServer(hub, res, zap.NewNop())
+	seedBootBGPPolicyServer(policySrv, pol, peerSrv)
+
+	if _, err := peerSrv.PeerDelete(ctx, connect.NewRequest(&v1.PeerDeleteRequest{Neighbor: addr})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Fatalf("PeerDelete before the assignment = %v, want FailedPrecondition", err)
+	}
+	if _, err := policySrv.BgpPolicyAssignmentDelete(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentDeleteRequest{
+		Target: addr, Direction: v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_IMPORT,
+	})); err != nil {
+		t.Fatalf("assignment delete: %v", err)
+	}
+	if st, err := hub.GetPeer(ctx, addr); err != nil || !st.AdminDown {
+		t.Fatalf("the pending peer lost its hold with the assignment: %+v, %v", st, err)
+	}
+	if _, err := peerSrv.PeerDelete(ctx, connect.NewRequest(&v1.PeerDeleteRequest{Neighbor: addr})); err != nil {
+		t.Fatalf("PeerDelete of the pending peer: %v", err)
+	}
+	if st, err := hub.GetPeer(ctx, addr); err == nil {
+		t.Errorf("after both records are deleted the speaker still has a neighbor at %s: admin_down=%v state=%s", addr, st.AdminDown, st.SessionState)
+	}
+	list, err := peerSrv.PeerList(ctx, connect.NewRequest(&v1.PeerListRequest{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range list.Msg.GetPeers() {
+		if p.GetNeighbor() == addr {
+			t.Errorf("PeerList still shows %s with no saved record: admin_state=%s", addr, p.GetAdminState())
+		}
+	}
+	if _, err := peerSrv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{Neighbor: addr, PeerAsn: 65481}})); err != nil {
+		t.Errorf("PeerAdd at %s after both records are deleted: %v", addr, err)
+	}
+}
+
+// A peer group of the config that names a pending policy, or a peer of the
+// config that joins a pending group, still stops the start before the
+// listener opens: GoBGP refuses the group or the peer.
+func TestConfigNamingAPendingRecordStopsTheStart(t *testing.T) {
+	ctx := context.Background()
+	res, _ := resourceManagerAt(t, `{"vrfs":[],"bridges":[],
+"runtime_bgp_policies":[{"name":"rt-pol","statements":[{"name":"10","conditions":{"prefix_set":{"name":"gone-set"}},"actions":{"disposition":"accept"}}]}],
+"runtime_bgp_peer_groups":[{"name":"rt-group","peer_asn":65003,"families":["ipv6_unicast"],"import_policies":["gone-policy"]}]}`)
+	for _, c := range []struct {
+		cfg  *config.Config
+		want string
+	}{
+		{&config.Config{BGP: config.BGPConfig{PeerGroups: []config.BGPPeerGroupConfig{{
+			Name: "pg-cfg", PeerASN: 65010, Families: []string{"ipv6_unicast"}, ImportPolicies: []string{"rt-pol"},
+		}}}}, `policy not found: import policy "rt-pol"`},
+		{&config.Config{BGP: config.BGPConfig{Peers: []config.BGPPeerConfig{{
+			Neighbor: "192.0.2.9", PeerGroup: "rt-group",
+		}}}}, `peer_group "rt-group" not found`},
+	} {
+		name, cfg := c.want, c.cfg
+		lg := zap.NewNop()
+		pol, err := prepareBootBGPPolicies(cfg, res, lg)
+		if err != nil {
+			t.Fatalf("%s: prepareBootBGPPolicies: %v", name, err)
+		}
+		plan, err := prepareBootBGPPeers(cfg, false, res, pol, fakeBootProber{}, lg)
+		if err == nil {
+			hub := gobgp.NewSession(lg)
+			if err := hub.Start(ctx, bgp.GlobalConfig{LocalASN: 65480, RouterID: "198.51.100.80", ListenPort: -1}); err != nil {
+				t.Fatal(err)
+			}
+			if err = applyBootBGPPolicies(ctx, hub, pol); err == nil {
+				err = applyBootBGPPeersThenListen(ctx, hub, plan, nil, nil, lg)
+			}
+			_ = hub.Stop(ctx)
+		}
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("start = %v, want it stopped with %s", err, name)
+		}
 	}
 }

@@ -57,7 +57,10 @@ type BgpPeerServer struct {
 	// heldPeers gives, by address, the reason a saved policy assignment of
 	// the address is pending; the start keeps the address closed.
 	heldPeers map[string]string
-	logger    *zap.Logger
+	// unheldPeers gives, by address, why the start could not hold the
+	// address of a pending record closed (SeedPendingBootState).
+	unheldPeers map[string]string
+	logger      *zap.Logger
 }
 
 var _ vinberov1connect.BgpPeerServiceHandler = (*BgpPeerServer)(nil)
@@ -137,35 +140,44 @@ func (s *BgpPeerServer) SeedBootState(
 // deletion deletes; it is listed once, as the pending record. It cannot be
 // updated, enabled, disabled or reset, and a new peer or range cannot join a
 // pending group; PeerGroupPut replaces a pending group and installs it, and
-// its pending members and ranges wait for the next start. held gives, by
-// address, why the start keeps an address closed for a pending policy
-// assignment: the peer there, administratively down, cannot be changed,
-// added or deleted until ReleaseHeldPeer, and its status gives the reason.
-func (s *BgpPeerServer) SeedPendingBootState(peers, groups, dynamicNeighbors, held map[string]string) {
+// its pending members and ranges wait for the next start. dynamicNeighbors
+// also has the ranges, of the config or saved, that wait because they cover
+// a pending range or an address of unheld, where the start could not add
+// the neighbor that holds a pending record's address; a new range that
+// covers one is refused. held gives, by address, why the start keeps an
+// address closed for a pending policy assignment: the peer there, or a
+// neighbor of its own, administratively down, cannot be changed, added or
+// deleted until UpdateHeldPeer opens it, and its status gives the reason.
+func (s *BgpPeerServer) SeedPendingBootState(peers, groups, dynamicNeighbors, held, unheld map[string]string) {
 	s.peerMu.Lock()
 	defer s.peerMu.Unlock()
 	s.pendingPeers = clonePendingReasons(peers)
 	s.pendingPeerGroups = clonePendingReasons(groups)
 	s.pendingDynamicNeighbors = clonePendingReasons(dynamicNeighbors)
 	s.heldPeers = clonePendingReasons(held)
+	s.unheldPeers = clonePendingReasons(unheld)
 }
 
-// ReleaseHeldPeer opens the address that the start kept closed for a
-// pending policy assignment of it, once no such assignment is left: a peer
-// there takes the admin state of its record, and an address without one is
-// admitted by the dynamic neighbor ranges again (deleting it drops the
-// exclusion and nothing else). The address of a pending peer stays closed
-// by the pending peer.
-func (s *BgpPeerServer) ReleaseHeldPeer(ctx context.Context, addr string) error {
+// UpdateHeldPeer sets reason as the reason the start keeps addr closed for
+// the pending policy assignments of it, and opens the address once reason
+// is empty: a peer there takes the admin state of its record, and the
+// neighbor that held an address without one is deleted. The address of a
+// pending peer stays closed by the pending peer.
+func (s *BgpPeerServer) UpdateHeldPeer(ctx context.Context, addr, reason string) error {
 	s.peerMu.Lock()
 	defer s.peerMu.Unlock()
 	if _, ok := s.heldPeers[addr]; !ok {
+		return nil
+	}
+	if reason != "" {
+		s.heldPeers[addr] = reason
 		return nil
 	}
 	delete(s.heldPeers, addr)
 	if _, pending := s.pendingPeers[addr]; pending {
 		return nil
 	}
+	delete(s.unheldPeers, addr)
 	p, ok := s.runtimePeers[addr]
 	if !ok {
 		p, ok = s.configPeers[addr]
@@ -450,6 +462,7 @@ func (s *BgpPeerServer) PeerDelete(ctx context.Context, req *connect.Request[v1.
 	// (the start's holdPendingPeers); deleting the record deletes it.
 	pendingReason, wasPending := s.pendingPeers[neighbor]
 	delete(s.pendingPeers, neighbor)
+	delete(s.unheldPeers, neighbor)
 	delCtx := context.WithoutCancel(ctx)
 	if err := s.mgr.DeletePeer(delCtx, neighbor); err != nil {
 		if _, getErr := s.mgr.GetPeer(delCtx, neighbor); errors.Is(getErr, bgp.ErrPeerNotFound) {

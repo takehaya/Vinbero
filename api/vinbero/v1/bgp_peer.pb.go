@@ -841,9 +841,10 @@ type BgpPeerStatus struct {
 	// last try to add it failed (interface down, neighbor not known yet or not
 	// unique, secret not readable); for a peer saved from the API, what it
 	// names that the start did not find (a peer group, a keychain, a family),
-	// until a start finds it; for a peer the speaker holds administratively
-	// down because a saved policy assignment of its address is pending, that
-	// assignment and what it misses, until the assignment is set or deleted.
+	// until a start finds it; for a peer, or a neighbor without a record, the
+	// speaker holds administratively down because a saved policy assignment
+	// of its address is pending, that assignment and what it misses, until
+	// the assignment is set or deleted.
 	// Empty otherwise.
 	PendingReason string `protobuf:"bytes,29,opt,name=pending_reason,json=pendingReason,proto3" json:"pending_reason,omitempty"`
 }
@@ -2557,7 +2558,10 @@ type BgpDynamicNeighborConfig struct {
 	// Output only: set for a range saved from the API that the start left out,
 	// because its peer group is missing, pending or no longer fit for a dynamic
 	// range. The range is kept in the state file and admitted at the first
-	// start that finds its group fit.
+	// start that finds its group fit. Also set for a range of the config or
+	// the API that waits because it covers such a range, or the address of a
+	// pending peer or assignment that could not be held, until a start
+	// without that record.
 	PendingReason *string `protobuf:"bytes,6,opt,name=pending_reason,json=pendingReason,proto3,oneof" json:"pending_reason,omitempty"`
 }
 
