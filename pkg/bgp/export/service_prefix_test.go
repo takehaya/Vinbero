@@ -569,3 +569,54 @@ func TestOrphanServiceSweepNotifiesRoutes(t *testing.T) {
 		t.Fatalf("removed %d, service changes %v", n, changed)
 	}
 }
+
+func TestOrphanHostSweepNotifiesRoutes(t *testing.T) {
+	ops := &inventorySidOps{fakeSidOps: &fakeSidOps{}, entries: map[string]*bpf.SidFunctionEntry{}, owners: map[string]bpf.OwnerTag{}, aux: map[uint32]*bpf.SidAuxEntry{}}
+	ops.add(repSID+"/128", endpointActionDT46, 10, bpf.OwnerBuiltin)
+	recs := savedService(repSID, endpointActionDT46)
+	locs := locator.NewManager()
+	r := RetainSIDs(ops, locs, recs, mapResolver{"vrf1": 10}, zap.NewNop())
+	loc, ok := replaceCSIDLocatorManager(t, "LOC1").Get("LOC1")
+	if !ok {
+		t.Fatal("missing test locator")
+	}
+	if err := locs.Add(&loc); err != nil {
+		t.Fatal(err)
+	}
+	sid := netip.MustParseAddr(repSID)
+	r.ClaimOrphan(sid)
+	// A DSD now derives its endpoint behavior from the host entry.
+	var changed []netip.Addr
+	recs.SetServiceChangeHook(func(addr netip.Addr) { changed = append(changed, addr) })
+	if n := r.Sweep(); n != 1 || !slices.Equal(changed, []netip.Addr{sid}) {
+		t.Fatalf("removed %d, service changes %v", n, changed)
+	}
+}
+
+type failedHostRestore struct{ failedHostRemoval }
+
+func (failedHostRestore) CreateSidFunctionAs(string, *bpf.SidFunctionEntry, *bpf.SidAuxEntry, bpf.OwnerTag, sidhold.Identity) error {
+	return errors.New("cannot restore host")
+}
+
+// An operator advertisement can observe the prefix between its creation
+// and host retirement. Even an install rolled back here must notify it.
+func TestReplaceServiceFailedHostRestoreNotifiesRoutes(t *testing.T) {
+	ops := holdOpsForExport(t)
+	locs := replaceCSIDLocatorManager(t, "LOC1")
+	e := newHoldExporter(ops, locs)
+	e.sidOps = failedHostRestore{failedHostRemoval{ops}}
+	recs := savedService(repSID, endpointActionDT4)
+	e.SetServiceSIDRecords(recs)
+	var changed []netip.Addr
+	recs.SetServiceChangeHook(func(sid netip.Addr) { changed = append(changed, sid) })
+	if _, err := e.installEndpointSID(bindingVRF(testBinding()), "LOC1", 10, endpointActionDT4); err == nil {
+		t.Fatal("expected host restore failure")
+	}
+	if entries, err := ops.ListSidFunctions(); err != nil || len(entries) != 0 {
+		t.Fatalf("after rollback: %v %v", entries, err)
+	}
+	if !slices.Equal(changed, []netip.Addr{netip.MustParseAddr(repSID)}) {
+		t.Fatalf("service changes %v after rollback", changed)
+	}
+}

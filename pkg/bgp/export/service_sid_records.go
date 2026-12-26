@@ -99,12 +99,13 @@ func (r *ServiceSIDRecords) SetServiceChangeHook(f func(netip.Addr)) {
 // during a rebind may be removed again if a later step fails. Recheck
 // operator routes on both changes, including rollback and restart sweep.
 func (r *ServiceSIDRecords) serviceChanged(k serviceKey) {
-	// Orphaned or stale exporter prefixes can have no recorded layout.
-	// Only REPLACE services install a key shorter than a host.
+	// An orphan or a stale key may have no recorded layout. Recheck
+	// hosts too in that case: a locator may have returned before the
+	// sweep, and a DSD takes its endpoint behavior from the host.
 	if r == nil || r.onServiceChange == nil || !k.prefix.IsValid() {
 		return
 	}
-	if k.prefix.Bits() < 128 || k.layout.Behavior == locator.BehaviorReplaceCSID {
+	if !k.layout.Prefix.IsValid() || k.prefix.Bits() < 128 || k.layout.Behavior == locator.BehaviorReplaceCSID {
 		r.onServiceChange(k.prefix.Addr())
 	}
 }

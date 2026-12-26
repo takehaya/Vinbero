@@ -426,6 +426,7 @@ func (r *RetainedSIDs) takeBackLocked(sid netip.Addr, k retainedSID, inst servic
 		return false
 	}
 	inst.migrate(sid, &k, id)
+	defer inst.records.serviceChanged(k.key)
 	if !r.checkIndicesLocked(sid, &k, loc) {
 		r.kept[sid] = k // sweep the actual key if migration already ran
 		return false
@@ -433,7 +434,6 @@ func (r *RetainedSIDs) takeBackLocked(sid netip.Addr, k retainedSID, inst servic
 	inst.keys[sid] = k.key
 	delete(r.kept, sid)
 	r.adopted[sid] = k
-	inst.records.serviceChanged(k.key)
 	return true
 }
 

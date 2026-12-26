@@ -125,6 +125,9 @@ func (s serviceInstall) install(key serviceSIDKey, name string, id sidhold.Ident
 		return netip.Addr{}, err
 	}
 	k := serviceKey{prefix: p, binding: binding, layout: loc}
+	// A concurrent operator advertisement can already see the prefix.
+	// Recheck it even if retiring the old host forces a rollback.
+	defer s.records.serviceChanged(k)
 	if p.Bits() < 128 {
 		// A normal stop or a non-GR sweep may have left a held /128.
 		if err := s.retireHost(&k, id); err != nil {
@@ -139,7 +142,6 @@ func (s serviceInstall) install(key serviceSIDKey, name string, id sidhold.Ident
 		}
 	}
 	s.keys[sid] = k
-	s.records.serviceChanged(k)
 	return sid, nil
 }
 

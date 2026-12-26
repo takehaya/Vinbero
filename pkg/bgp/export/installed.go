@@ -144,6 +144,9 @@ func (s *InstalledSIDs) SweepStale() int {
 		}
 		return sids[i].Addr().Less(sids[j].Addr())
 	})
+	// The host and prefix of an interrupted migration are consecutive.
+	// Refresh the address once, after both removals have been attempted.
+	changed := sids[:0]
 	n := 0
 	for _, p := range sids {
 		sid := p.Addr()
@@ -159,8 +162,13 @@ func (s *InstalledSIDs) SweepStale() int {
 			continue
 		}
 		delete(s.stale, p)
-		s.records.serviceChanged(serviceKey{prefix: p})
+		if len(changed) == 0 || changed[len(changed)-1].Addr() != sid {
+			changed = append(changed, p)
+		}
 		n++
+	}
+	for _, p := range changed {
+		s.records.serviceChanged(serviceKey{prefix: p})
 	}
 	if n > 0 {
 		s.logger.Info("removed the earlier run's exporter SIDs nothing took back", zap.Int("sids", n))
