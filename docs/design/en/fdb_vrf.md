@@ -42,6 +42,7 @@ H.Encaps.L2 sender (customer port)
        a remote entry (is_remote=1) is not overwritten
     ③ dst MAC check
        ├─ broadcast/multicast → tc mode: BUM meta + XDP_PASS → TC clone flood / xdp mode: devmap flood
+       ├─ IRB gateway MAC → route in the L3 VRF
        ├─ fdb_map hit, local → tc mode: XDP_PASS (bridge) / xdp mode: redirect to oif
        ├─ fdb_map hit, remote → bd_peer_map → SRv6 encap → redirect
        └─ fdb_map miss → tc mode: BUM meta + XDP_PASS → TC clone flood / xdp mode: devmap flood
@@ -129,10 +130,13 @@ A TTL or Hop Limit of 1 or less before the decrement causes `HOP_LIMIT_DROP`.
 
 ### Asymmetric IRB
 
-To route on PE 1 and bridge on PE 2, also configure the destination BD 200 and its SVI on PE 1 and import the RT2s for BD 200.
+To route on PE 1 and bridge on PE 2, set `--mode asymmetric` on ingress BD 100 with `irb-attach` on PE 1.
+Also configure egress BD 200 and its SVI on PE 1 and import the RT2s for BD 200 with RT `65000:200`.
+
 PE 1 looks up the egress SVI and destination MAC in the kernel FIB for `blue`.
-For this lookup, asymmetric IRB populates the SVI neighbour table from imported remote MAC+IP routes regardless of `arp_nd_suppression`.
-Enable `arp_nd_suppression` to populate that table with symmetric IRB.
+The setting on egress BD 200 determines whether imported MAC+IP routes populate the SVI neighbour table.
+Setting `--mode asymmetric` on BD 200 as well populates it regardless of `arp_nd_suppression`.
+If BD 200 stays in symmetric mode, set `--arp-nd-suppression` on that BD.
 
 If the egress BD's FDB points to a remote PE and the BD peer exists, XDP decrements the TTL or Hop Limit, rewrites both MAC addresses and encapsulates the frame at L2.
 It passes the frame unchanged to the kernel if the neighbour is unresolved, the FDB entry is missing or local, or the BD peer is missing.

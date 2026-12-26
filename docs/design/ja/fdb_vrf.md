@@ -42,6 +42,7 @@ H.Encaps.L2 送信側（customer port）
        リモートエントリ（is_remote=1）は上書きしない
     ③ dst MACチェック
        ├─ broadcast/multicast → tc mode は BUM meta + XDP_PASS → TC clone flood、xdp mode は devmap flood
+       ├─ IRB gateway MAC → L3 VRF でルーティング
        ├─ fdb_map hit, local → tc mode は XDP_PASS（bridge 転送）、xdp mode は oif へ redirect
        ├─ fdb_map hit, remote → bd_peer_map → SRv6 encap → redirect
        └─ fdb_map miss → tc mode は BUM meta + XDP_PASS → TC clone flood、xdp mode は devmap flood
@@ -128,10 +129,13 @@ PE 1 で headend 経路が見つからないときや、[ローカルの経路�
 
 ### 非対称 IRB
 
-PE 1 でルーティングし、PE 2 で bridge するには、PE 1 にも宛先の BD 200 とその SVI を用意し、BD 200 の RT2 を取り込みます。
+PE 1 でルーティングし、PE 2 で bridge する場合、PE 1 の入口の BD 100 に `irb-attach` で `--mode asymmetric` を指定します。
+PE 1 にも出口の BD 200 とその SVI を用意し、RT `65000:200` で BD 200 の RT2 を取り込みます。
+
 PE 1 は `blue` の kernel FIB を引いて出口の SVI と宛先 MAC を求めます。
-そのため、非対称 IRB では `arp_nd_suppression` の設定にかかわらず、取り込んだリモートの MAC+IP を SVI の neighbour table に登録します。
-対称 IRB でこの登録を行うには `arp_nd_suppression` を有効にします。
+取り込んだ MAC+IP を SVI の neighbour table に登録するかどうかは、出口の BD 200 の設定で決まります。
+BD 200 にも `--mode asymmetric` を指定すると、`arp_nd_suppression` の値にかかわらず登録します。
+BD 200 を対称 IRB のまま使う場合は `--arp-nd-suppression` を指定します。
 
 出口の BD の FDB がリモートの PE を指し、その BD peer があれば、XDP は TTL または Hop Limit を 1 減らして送信元と宛先の MAC を書き換え、frame を L2 で encap します。
 neighbour が未解決のときや、FDB に宛先がない、宛先がローカル、BD peer がないときは、frame を変更せず kernel に渡します。
