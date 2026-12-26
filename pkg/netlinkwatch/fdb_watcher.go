@@ -954,8 +954,9 @@ type CircuitPort struct {
 // goroutine of the watcher removes and withdraws them as ForgetPortMACs does,
 // in one scan of fdb_map for every circuit queued until it gets to them, so
 // a request that removes many circuits does not cost a scan each. The MACs
-// the port learned for its other circuits' bridge domains stay. Before Start
-// and after Stop nothing removes them: they are left to ageing.
+// the port learned for its other circuits' bridge domains stay. What is
+// queued before Start is removed once Start runs; after Stop nothing removes
+// them, and they are left to ageing.
 func (w *FDBWatcher) ForgetCircuitMACs(circuits ...CircuitPort) {
 	w.circuitMu.Lock()
 	defer w.circuitMu.Unlock()
