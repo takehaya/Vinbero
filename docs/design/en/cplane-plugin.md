@@ -981,7 +981,8 @@ holds no reference to guest memory, because linear memory can move when it grows
 The host calls the guest's `free` for the input buffer it wrote, after the call returns,
 and for the status buffer `handle_events` returned, after it has copied it. The guest must
 not free either: a second `free` of one region makes an allocator with a free list hand
-out the same address twice.
+out the same address twice. After a call that failed (a trap, an exit or a timeout), the
+host calls nothing in the guest again, `free` included, and the instance is failed.
 
 What the guest exports:
 

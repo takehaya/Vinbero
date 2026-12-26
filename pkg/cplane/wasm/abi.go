@@ -22,9 +22,10 @@
 // same for the status buffer handle_events returns, once it has copied
 // it. The guest must not free either of them itself: free would then run
 // twice on one region, which an allocator with a free list turns into one
-// address handed out twice. The host keeps no reference to guest memory
-// after a call returns -- linear memory can move when it grows, so a
-// retained Go slice would silently point at a stale page.
+// address handed out twice. After a call that failed, the host calls
+// nothing in the guest again, free included. The host keeps no reference
+// to guest memory after a call returns -- linear memory can move when it
+// grows, so a retained Go slice would silently point at a stale page.
 //
 // Guest exports:
 //

@@ -944,6 +944,8 @@ host が書いた入力の buffer は呼び出しが返った後に、`handle_ev
 status の buffer は host が写した後に、host が guest の `free` を呼んで返します。
 guest はどちらも解放しません。同じ領域を 2 回 `free` すると、free list を持つ
 allocator は同じ番地を 2 か所に渡します。
+呼び出しが失敗した後 (trap、exit、時間切れ) は、host は `free` も含めて guest を
+二度と呼ばず、instance は失敗した状態になります。
 
 guest が export するもの。
 
