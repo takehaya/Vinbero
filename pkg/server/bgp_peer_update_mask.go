@@ -64,11 +64,16 @@ func checkMaskedSettingsApply(out *v1.BgpPeerConfig, paths []string) error {
 // clearUnnamedPeerDefaults clears, of the fields a peer group fills in, the
 // ones that paths does not name and that prev, a peer in no group, stores
 // with the defaults it got for leaving them out: its address's families,
-// timers 90/30 and connect-retry 5. A peer that joins a group then takes
-// them from the group as a peer added to it does, and keeps any value it
-// was given. A member that moves to another group stores only the values
-// it was given and keeps them all.
+// timers 90/30, connect-retry 5 and ADD-PATH receive off. A peer joining
+// a group takes these settings from the group and keeps any values that
+// differ from the defaults. A member moving between groups keeps all
+// its own settings.
 func clearUnnamedPeerDefaults(out *v1.BgpPeerConfig, prev bgp.PeerConfig, paths []string) {
+	// A standalone peer saves no ADD-PATH presence marker. Treat false
+	// the same before and after a restart unless the join names it.
+	if !prev.AddPathsReceive && !slices.Contains(paths, "add_paths_receive") {
+		out.AddPathsReceive = nil
+	}
 	if !slices.Contains(paths, "families") &&
 		slices.Equal(prev.Families, defaultPeerFamilies(prev.Neighbor, prev.NeighborInterface)) {
 		out.Families = nil

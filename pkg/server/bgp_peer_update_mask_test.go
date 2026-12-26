@@ -151,12 +151,12 @@ func TestPeerUpdateMaskJoiningAGroupInherits(t *testing.T) {
 	ctx := context.Background()
 	srv, _ := newMaskTestServer(t)
 	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{PeerGroup: &v1.BgpPeerGroupConfig{
-		Name: "spines", PeerAsn: 65030, Families: []string{"vpnv6", "evpn"}, HoldTimeSec: 9, KeepaliveSec: 3,
+		Name: "spines", PeerAsn: 65030, AddPathsReceive: true, Families: []string{"vpnv6", "evpn"}, HoldTimeSec: 9, KeepaliveSec: 3,
 	}})); err != nil {
 		t.Fatalf("PeerGroupPut: %v", err)
 	}
 	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{Peer: &v1.BgpPeerConfig{
-		Neighbor: "2001:db8::3", PeerAsn: 65030,
+		Neighbor: "2001:db8::3", PeerAsn: 65030, AddPathsReceive: proto.Bool(false),
 	}})); err != nil {
 		t.Fatalf("PeerAdd: %v", err)
 	}
@@ -176,6 +176,12 @@ func TestPeerUpdateMaskJoiningAGroupInherits(t *testing.T) {
 	}
 	if p := st.Msg.GetPeer(); !slices.Equal(p.GetFamilies(), []string{"vpnv6", "evpn"}) || p.GetHoldTimeSec() != 9 {
 		t.Fatalf("live peer after joining spines: families %v hold %d, want the group's", p.GetFamilies(), p.GetHoldTimeSec())
+	}
+
+	// A standalone peer records no ADD-PATH override. Joining without
+	// naming it must inherit both before and after a restart.
+	if !st.Msg.GetPeer().GetAddPathsReceive() {
+		t.Fatal("peer joining spines did not inherit ADD-PATH receive")
 	}
 
 	if _, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{
@@ -215,6 +221,17 @@ func TestPeerUpdateMaskJoiningAGroupInherits(t *testing.T) {
 	if got := srv.runtimePeers["2001:db8::3"]; got.PeerGroup != "" || !slices.Equal(got.Families, []bgp.Family{bgp.FamilyIPv6Unicast}) ||
 		got.HoldTimeSec != 90 || got.KeepaliveSec != 30 || got.ConnectRetrySec != 7 || got.PeerASN != 65030 {
 		t.Fatalf("peer after leaving its group = %+v", got)
+	}
+
+	// An explicit false on the join itself still wins.
+	resp, err := srv.PeerUpdate(ctx, maskedUpdate(&v1.BgpPeerConfig{
+		Neighbor: "2001:db8::3", PeerGroup: "spines", AddPathsReceive: proto.Bool(false),
+	}, "peer_group", "add_paths_receive"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Msg.GetPeer().GetAddPathsReceive() {
+		t.Fatal("peer joining spines ignored explicit ADD-PATH receive off")
 	}
 }
 

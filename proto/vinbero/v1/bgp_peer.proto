@@ -213,11 +213,11 @@ message PeerUpdateRequest {
   // "description", "families", "auth" or "bfd.min_tx_ms") are taken from
   // peer. Omitting a named optional field restores inheritance. Every other
   // field keeps its stored value, including the ones a peer group fills in.
-  // When the update puts a peer that is in no peer group into one, the
-  // families and timers it does not name and that equal the defaults a peer
-  // outside a group gets (its address's families, hold 90 with keepalive 30,
-  // connect-retry 5) are cleared, so that they come from the group as for a
-  // peer added to it; values that differ from those defaults stay. Otherwise
+  // When a standalone peer joins a group, it inherits the settings that
+  // the mask omits and that match the standalone defaults (its address's
+  // families, hold 90 with keepalive 30, connect-retry 5, ADD-PATH receive
+  // off). To keep ADD-PATH receive off, name add_paths_receive in the mask
+  // and set it to false. Values that differ from those defaults stay. Otherwise
   // naming hold_time_sec leaves keepalive_sec as stored; name both.
   // neighbor and neighbor_interface cannot be named, a bfd setting other
   // than bfd.enabled needs the peer's own BFD on, and an update that names an
