@@ -525,6 +525,8 @@ vinbero headend-v4 list --vrf blue
 
 Finally, ping `10.2.0.20` from `10.1.0.10` to check both the forward and return paths.
 
+The interop scenario [evpn-rt5-irb-2site](../../../examples/interop-clab/scenarios/evpn-rt5-irb-2site/README.md) runs these commands on two PEs and checks these lists and the pings, also before the hosts are learned, across a restart of `vinberod` and with asymmetric IRB on PE 1.
+
 #### Prefix and host advertisements
 
 With `--evpn-rt5` ([`evpn_rt5.enabled`](configuration.md#bgpvrf_bindings)), the PE advertises the routes selected by `redistribute` as RT5.
