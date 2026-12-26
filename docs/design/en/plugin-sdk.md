@@ -328,7 +328,7 @@ Maps that an ELF declares on its own, such as `BPF_MAP_TYPE_HASH` / `PERCPU_ARRA
 
 ### Plugin aux (per-SID configuration)
 
-To pass a plugin a setting that differs per SID, put any struct you like in `sid_aux_entry.plugin_raw` (256 bytes). This keeps configuration 1:1 with the SID without adding shared maps. Plugin aux is read only by `endpoint` SIDs (`sid_function_entry.aux_index`): although `vinbero plugin aux` accepts `--map-type headend_v4|headend_v6|headend_l2`, `headend_entry` has no `aux_index`, so headend entries and BD peers cannot refer to an aux entry (keep per-instance headend state in a plugin-owned map instead).
+To pass a plugin a setting that differs per SID, put any struct you like in `sid_aux_entry.plugin_raw` (256 bytes). This keeps configuration 1:1 with the SID without adding shared maps. Only an `endpoint` SID carries an aux index (`sid_function_entry.aux_index`): although `vinbero plugin aux` accepts `--map-type headend_v4|headend_v6|headend_l2`, `headend_entry` has no `aux_index`, so a headend plugin is given no aux reference and headend entries and BD peers cannot name an aux entry. A headend plugin can still declare `sid_aux_map` and read it by index, but nothing tells it which index belongs to which entry; keep per-instance headend state in a plugin-owned map.
 
 The plugin author declares the struct as `struct <program>_aux` and keeps it in BTF with the `VINBERO_PLUGIN_AUX_TYPE` macro:
 

@@ -328,7 +328,7 @@ ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言する�
 
 ### plugin aux (SID 単位の設定値)
 
-SID ごとに異なる設定値を plugin へ渡したい場合、`sid_aux_entry.plugin_raw` (256 バイト) に任意の構造体を置けます。共有 map を増やさず、SID と 1:1 で構成を持てるのが利点です。plugin aux を読むのは `endpoint` の SID (`sid_function_entry.aux_index`) だけです。`vinbero plugin aux` は `--map-type headend_v4|headend_v6|headend_l2` も受け付けますが、`headend_entry` には `aux_index` が無いため headend entry や BD peer から aux は参照できません。headend の設定は plugin 固有の map に置いてください。
+SID ごとに異なる設定値を plugin へ渡したい場合、`sid_aux_entry.plugin_raw` (256 バイト) に任意の構造体を置けます。共有 map を増やさず、SID と 1:1 で構成を持てるのが利点です。aux の index を持つのは `endpoint` の SID (`sid_function_entry.aux_index`) だけです。`vinbero plugin aux` は `--map-type headend_v4|headend_v6|headend_l2` も受け付けますが、`headend_entry` には `aux_index` が無いため、headend の plugin に aux の index は渡らず、headend entry や BD peer から aux は参照できません。headend の plugin も `sid_aux_map` を宣言して index で読むことはできますが、どの index がどの entry のものかは分かりません。headend の設定は plugin 固有の map に置いてください。
 
 plugin 作者は `struct <program>_aux` という名前で構造体を宣言し、`VINBERO_PLUGIN_AUX_TYPE` マクロで BTF に残します:
 
