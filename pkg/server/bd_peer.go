@@ -187,12 +187,25 @@ func (s *BdPeerServer) createPeer(peer *v1.BdPeer) error {
 	// its slot: a repeated create succeeds without taking another one,
 	// which would send each BUM frame to the peer once more.
 	index, _, err := s.mapOps.CreateOperatorBdPeer(entry.BdId, entry, esi, remoteSrc)
-	if limit := bpf.MaxHeadendSegments(uint32(entry.Mode)); err == nil && int(entry.NumSegments) > limit {
-		s.logger.Warn("BD peer exceeds H.Encaps.L2 headroom in XDP: unicast and XDP flood copies can be dropped, but tc can still flood to this peer",
-			zap.Uint16("bd_id", entry.BdId), zap.Uint16("index", index),
+	if err != nil {
+		return err
+	}
+	s.warnPeerHeadroom(entry, index)
+	return nil
+}
+
+func (s *BdPeerServer) warnPeerHeadroom(entry *bpf.HeadendEntry, index uint16) {
+	mode := uint32(entry.Mode)
+	msg := "BD peer exceeds H.Encaps.L2 headroom in XDP: unicast and XDP flood copies can be dropped"
+	if isHeadendPluginSlot(entry.Mode) {
+		// A plugin handles unicast only. bum_egress.c uses the full SRH.
+		mode = uint32(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+		msg = "BD peer uses a plugin slot: XDP flood copies can be dropped because the H.Encaps.L2 headers exceed XDP headroom"
+	}
+	if limit := bpf.MaxHeadendSegments(mode); int(entry.NumSegments) > limit {
+		s.logger.Warn(msg, zap.Uint16("bd_id", entry.BdId), zap.Uint16("index", index),
 			zap.Int("segments", int(entry.NumSegments)), zap.Int("limit", limit))
 	}
-	return err
 }
 
 // bdPeerFreedReplay is the hook the map operations call when a bridge

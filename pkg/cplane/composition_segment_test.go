@@ -71,6 +71,14 @@ func TestCompositionEVPNTenSegmentsWarns(t *testing.T) {
 		t.Errorf("want one warning about XDP headroom, got %v", logs.All())
 	}
 	m.DesiredRevision++
+	v.Mac, v.Flood = "02:00:00:00:00:01", false
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	if logs.FilterField(zap.Bool("flood", false)).Len() != 1 {
+		t.Errorf("want a warning identifying the unicast-only output, got %v", logs.All())
+	}
+	m.DesiredRevision++
 	v.Segments = append(ten, "fd00::b")
 	if err := putComposition(p, m); err == nil {
 		t.Error("accepted 11 segments")

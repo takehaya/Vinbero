@@ -81,4 +81,12 @@ func TestBdPeerTenSegmentsWarns(t *testing.T) {
 	if logs.Len() != 1 {
 		t.Errorf("unexpected warning for H.Encaps.L2.Red: %v", logs.All())
 	}
+	peer.Mode = pluginSlot
+	peer.SrcAddr = "fc00::b"
+	if err := s.createPeer(peer); err != nil {
+		t.Fatal(err)
+	}
+	if logs.Len() != 2 || !strings.Contains(logs.All()[1].Message, "flood") || strings.Contains(logs.All()[1].Message, "unicast") {
+		t.Errorf("want a warning about XDP flood copies only for a plugin slot, got %v", logs.All())
+	}
 }

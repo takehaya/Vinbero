@@ -488,7 +488,7 @@ func (p *PluginOps) applyComposition(txn *applyTxn, routesSuperseded bool) error
 }
 
 // Warn once per changed composition, even if many MACs use the same peer.
-// A ten-segment peer can still receive flood copies in tc mode.
+// A ten-segment flood peer can still receive copies in tc mode.
 func (p *PluginOps) warnEVPNHeadroom(peers []peerDesired) {
 	for i := range peers {
 		e := &peers[i].entry
@@ -496,8 +496,9 @@ func (p *PluginOps) warnEVPNHeadroom(peers []peerDesired) {
 		if int(e.NumSegments) <= limit {
 			continue
 		}
-		p.logger.Warn("EVPN output exceeds H.Encaps.L2 headroom in XDP: unicast and XDP flood copies can be dropped, but tc can still flood to this peer",
+		p.logger.Warn("EVPN output exceeds H.Encaps.L2 headroom in XDP: unicast and XDP flood copies can be dropped. This limit does not apply to tc flooding",
 			zap.Uint16("bd_id", e.BdId), zap.String("remote_src", netip.AddrFrom16(peers[i].remote).String()),
+			zap.Bool("flood", e.FloodExclude == 0),
 			zap.Int("segments", int(e.NumSegments)), zap.Int("limit", limit))
 		return
 	}
