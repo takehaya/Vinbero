@@ -214,13 +214,13 @@ binding の `redistribute` は、指定した kernel の protocol の経路だ�
 | IPv6 の link-local の範囲 (`fe80::/10`) に収まる prefix。type と protocol によらず、kernel が port ごとに入れる `fe80::/64` と link-local address の local の経路も含みます | しない | 受信側の Vinbero はこれらの宛先のパケットを headend の表を引く前に自分の kernel へ渡します ([forwarding_model.md](forwarding_model.md)) |
 | multicast の範囲 (`224.0.0.0/4`、`ff00::/8`) に収まる prefix | しない | 同じです |
 | IPv4-mapped address の範囲 (`::ffff:0:0/96`) に収まる IPv6 の prefix | しない | kernel は IPv6 の長さを持つ IPv4 address として返すので、有効な prefix になりません |
-| IPv4 の link-local の範囲 (`169.254.0.0/16`) に収まる prefix。`169.254.169.254/32` への static の経路や、tunnel に付けた `169.254.10.1/30` の address の subnet の経路など | する | headend はこの範囲の宛先もほかの unicast と同じように encap し ([forwarding_model.md](forwarding_model.md))、kernel がこの範囲の経路を自分から入れることもありません。この subnet の broadcast address の経路は type によって除きます |
+| IPv4 の link-local unicast (`169.254.0.0/16`)。たとえば `169.254.169.254/32` への static 経路や直結の `169.254.10.0/30` | する | 通常の unicast と同じ扱いです。受信側では [local prefix](vrf.md#connected-prefix-と自分のアドレス) が、それを含む BGP の取り込み経路に優先します。prefix 長が同じ場合も同様です。 |
 | static の blackhole の経路 | する | ほかで届く prefix やここで落とす prefix を operator が広報するためです |
 | static の default 経路 (`0.0.0.0/0`、`::/0`) | する | PE が VPN のほかの PE に default を送れます。underlay の広報は `::/0` を出しません |
 | Vinbero が VRF の table に足す `unreachable default` | しない | protocol が boot です ([vrf.md](vrf.md#kernel-device-facet)) |
-| `proto static` を付けずに `ip route add` で入れた経路 | しない | protocol が boot で `static` の対象外なので、手で入れた経路が VPN に漏れません |
+| protocol を指定せずに `ip route add` で追加した経路 | しない | 既定の protocol は `boot` です。手動で追加する経路を `static` で再配布するには `proto static` を指定します。 |
 
-除いた経路は `max_prefixes` の枠と受信側の表の entry を使うだけなので、除いても失うものはありません。同じ prefix に広報する経路と除く経路があるときは、広報する経路が残っている間だけ prefix を広報します。
+同じ prefix に複数の経路があるときは、対象の経路が 1 つでも残っている間はその prefix を広報します。
 
 binding の RT は family と方向ごとに持ちます。`vinbero vrf-bgp update` は、RT のフラグが指定した family と方向だけを置き換え、残りは保存済みの値のままにします。`--import-rts` は vpnv4 と vpnv6 の import を、`--export-rts` は同じ 2 つの family の export を、`--rt FAMILY:RT[:DIRECTION]` はその family のその方向 (省略時は両方向) を置き換えます。`--import-rts ""` のように空の値を渡すと、その方向の RT を消します。`vrf-bgp bind` は binding 全体を置き換えるので、一部だけを変えるときは `update` を使います。`--rt` と `--import-rts` / `--export-rts` は併用できません。API でも、`families` と食い違う `import_rts` / `export_rts` を持つ要求は、一覧のほうが黙って捨てられないように拒否します。`VrfBgpList` で読んだ binding は両方を持ちますが、`families` だけを書き換えてそのまま `UpdateBinding` に送れます。ただし family をすべて消すときは、`import_rts` / `export_rts` も空にします。`families` が空の要求では、残した一覧が vpnv4 と vpnv6 の RT として展開されるためです。読んだままの一覧は、サーバーが持つ一覧と同じ間だけ受け付けます。`families` を変えた要求を送り直すときは、binding を読み直すか、`import_rts` / `export_rts` を空にします。`update` は保存済みの binding を読んでから全体を送るので、その間にほかの操作が変えた内容は上書きされます。同時に変更しうるときは `vrf-bgp rt add` / `rt remove` を使います。
 
