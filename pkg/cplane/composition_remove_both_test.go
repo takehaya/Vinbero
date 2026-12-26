@@ -301,9 +301,8 @@ func TestRestoredEVPNTakenOverDespiteAnUplink(t *testing.T) {
 }
 
 // A composition that names MACs and drops an uplink whose removal fails
-// leaves its EVPN entries as they are: removing the stale peer would remove
-// the MACs it moves to another peer, and nothing writes them until a prune
-// succeeds.
+// keeps its stale peers: removing one would remove the MACs it moves to
+// another peer, and nothing writes them until a prune succeeds.
 func TestCompositionKeepsMovedMACsPastAFailedUplinkRemoval(t *testing.T) {
 	f := earlierEVPNComposition(t)
 	p := compositionOpsOn(t, f)

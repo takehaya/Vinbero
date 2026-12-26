@@ -515,10 +515,10 @@ group を全量で適用することがあります。map を
 です。key は 512 byte まで、source は group あたり 1,024 個までです。
 
 分けて適用する group は、plugin が今持つ entry に足す数の少ない組から順に適用します
-(restored group から引き継ぐ entry は数に入れません)。削除する group と entry の減る
-group が先に entry を空け、その後で増える group を quota と照らします。quota いっぱいの plugin の group を replay ですべて入れ替えるときも、
-入る分の新しい group は適用されます。古い entry が残るうちにすべての追加を拒否し、
-再試行まで何も残らない、ということはありません。
+(復元した group から引き継ぐ entry は数に入れません)。削除する group と entry の減る
+group が先に entry を空け、その後で増える group を quota と照らします。quota いっぱいの
+plugin の group を replay ですべて入れ替えるときも、入る分の新しい group は適用されます。
+古い entry が残るうちにすべての追加を拒否し、再試行まで何も残らない、ということはありません。
 
 host が受け取った宣言の commit は、適用できずに残した group があっても成功を
 返し、残した group は plugin の出力の状態 (output failure) に名前が出ます。
