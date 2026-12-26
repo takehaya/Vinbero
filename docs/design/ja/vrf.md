@@ -221,12 +221,49 @@ control plane plugin が存在しない VRF を宣言すると、その集合は
 
 data plane は、front door が入口の AC から決めた vrf_id で headend の表を引きます。tenant VRF のパケットはその VRF の entry だけに一致し、一致しなければ global VRF を引き直さずに kernel へ渡します (XDP_PASS)。AC の無い入口のパケットは global VRF の entry を引きます。
 
+### connected prefix と自分のアドレス
+
+VRF に直結する subnet やノード自身のアドレスを **local prefix** として扱います。
+operator がこれらを含む default route や集約経路を headend に設定しても、XDP は local prefix 宛てのパケットをそのまま kernel に渡します (`XDP_PASS`)。
+たとえば symmetric IRB の gateway は、自分宛ての ping に応答でき、同じ PE の別の bridge domain 宛てのパケットをそちらの SVI から転送できます。
+
+headend に一致すると、XDP は同じ VRF で宛先に一致する最長の headend prefix と最長の local prefix を比べます。
+長い方を優先するので、直結する subnet の中に remote host の EVPN RT2 host route があれば、その host 宛てのパケットは引き続き remote PE に送ります。
+同じ長さなら、operator や plugin の entry と MUP の gate を最優先し、次に local prefix、最後に BGP で取り込んだ経路を使います。
+ノード自身のアドレス宛てのパケットを encap するには、そのアドレスに完全に一致する entry を operator が設定します。
+
+BGP は VPN 経路、EVPN の RT5 と RT2 の host route、MUP T1ST の downlink を取り込む際に `HEADEND_FLAG_YIELDS_LOCAL` を立てます。
+このため、別の PE が同じ anycast アドレスを広告しても、手元の gateway が応答できます。
+この flag を持たない旧版から引き継いだ entry は、BGP が書き直すまで同じ長さの local prefix より優先されます。
+
+vinberod は global VRF では main table と local table を、device を持つ VRF ではその device の table を読みます。
+複数の VRF が同じ table を使う場合は、VRF ごとに local prefix を登録します。
+対象は type が local、broadcast、anycast の経路と、直結する経路 (protocol が kernel で、出力先の device が 1 つあり、gateway がないもの) です。
+IPv6 の link-local と multicast は XDP がもともと kernel へ渡すので、map から除きます。
+IPv4 の link-local アドレスは含めます。
+CE への static route など、ほかの kernel の経路については従来どおり headend を先に引きます。
+
+vinberod は VRF と prefix を key にして、local prefix を `local_prefix_v4_map` と `local_prefix_v6_map` に書きます。
+容量は既定で各 16,384 件です ([`settings.entries.local_prefix.capacity`](configuration.md#settingsentriescapacity))。
+メモリは entry を追加するたびに確保します。
+通常、IPv4 アドレスを 1 つ設定すると、subnet、アドレス自身、directed broadcast の 3 件が加わります。
+map が満杯になると、vinberod は最初に入らなかった prefix を 1 回だけ警告に記録し、空きができるたびに待っている prefix を書き込みます。
+それまでは map に入った entry だけで判定します。
+件数は `vinbero_bpf_map_entries{map}` で確認できます。
+local prefix は headend の容量を使わず、一覧と Flush の RPC の対象にも、VRF の削除を妨げる条件にもなりません。
+
+vinberod は起動時に VRF を復元してから、program を attach する前 (graceful restart では device を引き継ぐ前) に、pin しないこの 2 つの map を埋めます。
+起動時に table の一覧を取得できなければ、attach する前に起動を中止します。
+経路と link の変更は netlink で追い、VRF を作るとその table を読み、削除するとその VRF の local prefix も消します。
+device が down したり削除されたりすると、Linux が通知なしに IPv4 経路を消すことがあります。
+vinberod は device と table の組ごとに索引を持ち、該当する device の経路だけを確認します。
+
 ### tenant が届く範囲
 
 tenant VRF の AC から入ったパケットが届くのは、次の 2 つだけです。
 
 - その VRF の headend entry が指す SID。entry は operator と plugin がその VRF に書いたものと、その VRF が import RT で取り込んだ BGP の経路です
-- headend に一致しなければ、kernel のその VRF の table にある宛先 (同じノードの、その VRF の port の先)
+- headend に一致しないか、上の判定で local prefix が優先されれば、kernel のその VRF の table にある宛先 (同じノードの、その VRF の port の先)。kernel はパケットを入口の table で引きます。それがその VRF の table になるのは、入口が VRF device に enslave されている場合だけです ([local SID と AC](#local-sid-と-ac))
 
 global VRF と別の VRF の headend entry、このノードの local SID ([local SID と AC](#local-sid-と-ac))、main table の経路には届きません。main table に進まないのは、Vinbero が管理する VRF の table が unreachable default で終わり、入口が VRF device に enslave されている場合です。そうでない構成は [local SID と AC](#local-sid-と-ac) の一覧にあります。kernel が `BPF_FIB_LOOKUP_TBID` を受け付けない場合と `internal.bpf.fib_lookup_tbid: "off"` の場合も table は unreachable default で終わりません ([encap の外側の経路](#encap-の外側の経路))。
 

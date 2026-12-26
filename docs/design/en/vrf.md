@@ -221,12 +221,48 @@ If a control plane plugin declares a VRF that does not exist, that set is refuse
 
 The data plane looks up the headend tables with the vrf_id that the front door decided from the ingress AC. Packets in a tenant VRF match only that VRF's entries; if nothing matches, they are handed to the kernel (XDP_PASS) without a second lookup in the global VRF. Packets from an ingress without an AC look up the global VRF's entries.
 
+### Connected prefixes and own addresses
+
+A default route or an aggregate in the headend table can cover a subnet connected to the VRF or an address of the node itself.
+For these **local prefixes**, XDP passes the packet unchanged to the kernel (`XDP_PASS`) even when the operator installed the covering entry.
+For example, a symmetric IRB gateway can answer a ping to its own address and route a packet to another local bridge domain through its SVI.
+
+After a headend hit, XDP compares the longest matching headend prefix with the longest matching local prefix in the same VRF.
+The longer prefix wins, so an EVPN RT2 host route inside a connected subnet still sends traffic to the remote host.
+On a tie, an operator entry, plugin entry or MUP gate takes precedence, followed by the local prefix, then a BGP import.
+To encapsulate traffic for the node's own address, install an operator entry for that exact address.
+
+BGP sets `HEADEND_FLAG_YIELDS_LOCAL` on imported VPN routes, EVPN RT5 and RT2 host routes, and MUP T1ST downlinks.
+That flag lets the local gateway answer even when another PE advertises the same anycast address.
+An entry retained from a build without the flag wins a tie until BGP rewrites it.
+
+vinberod reads the main and local tables for the global VRF and the device's table for each VRF with a device.
+If several VRFs share a kernel table, each gets its own copy of the local prefixes.
+It includes routes of type local, broadcast and anycast, and connected routes (protocol kernel, one output device, no gateway).
+XDP already passes IPv6 link-local and multicast traffic to the kernel, so the maps omit those destinations.
+IPv4 link-local addresses count as local prefixes.
+For other kernel routes, such as a static route to a CE, XDP still checks the headend table first.
+
+vinberod stores local prefixes by VRF and prefix in `local_prefix_v4_map` and `local_prefix_v6_map`.
+Each holds 16,384 entries by default ([`settings.entries.local_prefix.capacity`](configuration.md#settingsentriescapacity)) and allocates memory as entries are added.
+An IPv4 address on a subnet typically adds three entries for the subnet, the address and the directed broadcast.
+When a map fills up, vinberod logs the first prefix that did not fit and retries waiting prefixes as space opens up.
+Until then the lookup uses the entries that fit.
+The metric `vinbero_bpf_map_entries{map}` gives the entry count.
+Local prefixes consume no headend capacity, stay outside the headend listing and Flush RPCs, and do not prevent VRF deletion.
+
+At startup vinberod restores the VRFs and populates the unpinned maps before attaching programs or taking over devices during graceful restart.
+If vinberod cannot finish the initial table listing, startup stops before attachment.
+It follows route and link changes over netlink, lists each new VRF's table and removes its prefixes when the VRF goes away.
+Linux can remove IPv4 routes silently when a device goes down or disappears.
+vinberod indexes routes by device and table so it can check just that device's routes.
+
 ### What a tenant can reach
 
 A packet that enters from an AC of a tenant VRF can reach only these two things:
 
 - SIDs that the VRF's headend entries point to. The entries are the ones that operators and plugins wrote into the VRF, and the BGP routes that the VRF imported by import RT
-- if no headend entry matches, destinations in the kernel's table for that VRF (behind that VRF's ports on the same node)
+- if no headend entry matches, or a local prefix wins the comparison above, destinations in the kernel's table for that VRF (behind that VRF's ports on the same node). The kernel looks the packet up in the table of its ingress, which is the VRF's table only for an ingress enslaved to the VRF device ([Local SIDs and ACs](#local-sids-and-acs))
 
 It cannot reach the headend entries of the global VRF or of other VRFs, this node's local SIDs ([Local SIDs and ACs](#local-sids-and-acs)), or routes in the main table. It does not go on to the main table when the table of the Vinbero-managed VRF ends in an unreachable default and the ingress is enslaved to the VRF device. Configurations where this does not hold are listed in [Local SIDs and ACs](#local-sids-and-acs). When the kernel does not accept `BPF_FIB_LOOKUP_TBID`, or with `internal.bpf.fib_lookup_tbid: "off"`, the table does not end in an unreachable default either ([Outer route of an encap](#outer-route-of-an-encap)).
 

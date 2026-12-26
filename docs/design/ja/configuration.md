@@ -265,6 +265,7 @@ settings:
 | `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE) |
 | `headendv4.capacity` | `1024` | `headend_v4_map` |
 | `headendv6.capacity` | `1024` | `headend_v6_map` |
+| `local_prefix.capacity` | `16384` | pin しない `local_prefix_v4_map` と `local_prefix_v6_map` それぞれの上限。[長い prefix](vrf.md#connected-prefix-と自分のアドレス) を優先します。同じ長さなら operator や plugin の entry と MUP の gate、local prefix、BGP 経路の順です。 |
 | `headend_l2.capacity` | `1024` | `headend_l2_map` |
 | `fdb.capacity` | `1024` | `fdb_map`。全 BD の MAC で共有します (`settings.l2.bridge_domains[].max_learned_macs` を参照) |
 | `bd_peer.capacity` | `1024` | `bd_peer_map` |

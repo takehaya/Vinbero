@@ -265,6 +265,7 @@ settings:
 | `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE) |
 | `headendv4.capacity` | `1024` | `headend_v4_map` |
 | `headendv6.capacity` | `1024` | `headend_v6_map` |
+| `local_prefix.capacity` | `16384` | Limit per family for the unpinned `local_prefix_v4_map` and `local_prefix_v6_map`. The [longest prefix](vrf.md#connected-prefixes-and-own-addresses) wins. Equal prefixes rank operator, plugin or MUP gate first, then local, then BGP. |
 | `headend_l2.capacity` | `1024` | `headend_l2_map` |
 | `fdb.capacity` | `1024` | `fdb_map`, shared by the MACs of every BD (see `settings.l2.bridge_domains[].max_learned_macs`) |
 | `bd_peer.capacity` | `1024` | `bd_peer_map` |
