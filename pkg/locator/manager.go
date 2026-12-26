@@ -448,6 +448,26 @@ func (m *Manager) ReleaseSID(sid netip.Addr) {
 	m.releaseSIDLocked(sid)
 }
 
+// ReleaseBinding is ReleaseSID for a caller that read the binding earlier
+// and has to give back that one: it releases the function only while b is
+// still the binding recorded for sid. A caller that captured the binding
+// before it removed the SID's entry uses it so that an allocation which
+// took the address in between -- one whose entry is not written yet --
+// keeps its binding.
+func (m *Manager) ReleaseBinding(sid netip.Addr, b Binding) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	cur, ok := m.bindings.Lookup(sid)
+	if !ok || cur != b {
+		return false
+	}
+	if _, reserved := m.reservedSIDs[sid]; reserved {
+		return false
+	}
+	m.releaseSIDLocked(sid)
+	return true
+}
+
 func (m *Manager) releaseSIDLocked(sid netip.Addr) {
 	b, ok := m.bindings.Forget(sid)
 	if !ok {

@@ -1222,6 +1222,21 @@ func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
 		}
 		claimedByOtherUA = owned && !releasesUsidClaim
 	}
+	// Take the binding this SID holds before the entry is gone. It goes back
+	// to the pool only for a SID this call removed, and only while that very
+	// binding is still the one recorded: an allocation that took the address
+	// in between (the BGP exporter can hold one whose entry it has not
+	// written yet) keeps its own, and a delete that removed nothing -- a
+	// repeated delete, a mistyped prefix -- releases nothing.
+	var bound locator.Binding
+	boundFound := false
+	if s.locatorMgr != nil {
+		if p, perr := netip.ParsePrefix(prefix); perr == nil && !claimedByOtherUA {
+			if releasesUsidClaim || p.Bits() == 128 {
+				bound, boundFound = s.locatorMgr.BindingOf(p.Masked().Addr())
+			}
+		}
+	}
 	// A SID removed before a later step failed is finished here too (P3a):
 	// a retry finds no entry and could not find its circuit.
 	removed, err := s.mapOps.RemoveSidFunction(prefix, bpf.OwnerRPC)
@@ -1229,15 +1244,11 @@ func (s *SidFunctionServer) removeOneSidFunction(prefix string) (bool, error) {
 		return false, err
 	}
 	// Locator-minted SIDs return their function value to the pool, and so
-	// does a uA entry that claimed its function CSID. Bindings for direct
-	// trigger_prefix SIDs simply miss the lookup (Manager.ReleaseSID is a
-	// no-op for unknown sids) -- except when a uA holds a claim at that very
-	// address, which a /128 on the uA's base address shares. Ask who owns it.
-	if s.locatorMgr != nil {
-		if p, perr := netip.ParsePrefix(prefix); perr == nil && !claimedByOtherUA {
-			if (releasesUsidClaim || p.Bits() == 128) && !s.entryRemainsAt(p.Masked().Addr()) {
-				s.locatorMgr.ReleaseSID(p.Masked().Addr())
-			}
+	// does a uA entry that claimed its function CSID. An entry another SID
+	// sharing the address still depends on keeps its function.
+	if removed && boundFound {
+		if p, perr := netip.ParsePrefix(prefix); perr == nil && !s.entryRemainsAt(p.Masked().Addr()) {
+			s.locatorMgr.ReleaseBinding(p.Masked().Addr(), bound)
 		}
 	}
 	// End.B6 policy is cleaned up automatically with the aux entry.
