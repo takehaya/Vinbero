@@ -77,7 +77,7 @@ message SidFunction {
   string bridge_name = 12; // Bridge device name (End.DT2/DT2M: FDB miss and flood redirect target)
   repeated string segments = 13; // Policy segment list (End.B6/End.B6.Encaps/End.M.GTP6.D), IPv6 addresses other than ::
   Srv6HeadendBehavior headend_mode = 14; // Policy mode: H_INSERT or H_INSERT_RED (End.B6), H_ENCAPS or H_ENCAPS_RED (End.B6.Encaps)
-  uint32 args_offset = 15; // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions). End.M.GTP6.D takes 1-11, because it writes the arguments into the SID it sends the packet to and 0 would overwrite that SID's locator; the other GTP behaviors take 0-11, End.M.GTP4.E 0-7
+  uint32 args_offset = 15; // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions). End.M.GTP6.D takes 1-11: it writes the arguments into the last SID (SRH[0]), and into the DA only when the next SID is the last, so 0 would overwrite that SID's locator; the other GTP behaviors take 0-11, End.M.GTP4.E 0-7, and End.M.GTP4.E / End.M.GTP6.E need a trigger prefix of at most args_offset*8 bits (0 works only with ::/0)
   string gtp_v4_src_addr = 16; // GTP4 outer IPv4 source address (End.M.GTP4.E)
   uint32 table_id = 17; // VLAN table ID (End.DX2V: VLAN cross-connect scope)
   bytes plugin_aux_raw = 18; // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Mutually exclusive with plugin_aux_json and plugin_aux_index (giving two or more reports the SID in SidFunctionCreateResponse.errors and creates the other SIDs of the request). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report the bytes of an aux the daemon allocated, whichever field they came in, without trailing zero bytes (one byte is kept).
