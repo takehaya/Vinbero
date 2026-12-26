@@ -52,7 +52,8 @@ message MupUpdateResponse {
 // (exactly as given) match a route of another teid_len: that is an error
 // naming the route's teid_len, since the delete would remove nothing. So a
 // delete repeated after it removed its route is refused too while another
-// T2ST with the same RD, endpoint and TEID but another teid_len remains.
+// T2ST with the same RD, endpoint and TEID (as given) but another teid_len
+// remains.
 message MupDeleteRequest {
   repeated BgpMupRoute routes = 1;
 }

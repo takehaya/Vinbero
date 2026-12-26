@@ -79,8 +79,13 @@ func TestMupT2STDeleteUnderAnotherTEIDLenIsAnError(t *testing.T) {
 	s := NewMupServer(adv, mupTestNH, 0, nil, nil)
 	mupCreate(t, s, t2st(24))
 	resp, err := s.MupDelete(ctx, connect.NewRequest(&v1.MupDeleteRequest{Routes: []*v1.BgpMupRoute{t2st(0), t2st(16)}}))
-	if err != nil || len(resp.Msg.Errors) != 2 || !strings.Contains(resp.Msg.Errors[0].Reason, "teid_len 24") {
+	if err != nil || len(resp.Msg.Errors) != 2 {
 		t.Fatalf("MupDelete under teid_len 0 and 16: %v %v, want two errors naming teid_len 24", err, resp.Msg.GetErrors())
+	}
+	for _, e := range resp.Msg.Errors {
+		if !strings.Contains(e.Reason, "teid_len 24") {
+			t.Errorf("error %q, want it to name teid_len 24", e.Reason)
+		}
 	}
 	if got := mupListRoutes(t, s); len(got) != 1 {
 		t.Fatalf("MupList = %v, want the route still there", got)
@@ -131,5 +136,34 @@ func TestMupT2STDeleteAgainBesideACoveringRouteSucceeds(t *testing.T) {
 	}
 	if got := mupListRoutes(t, s); len(got) != 2 {
 		t.Errorf("MupList = %v, want the /16 and the /0 routes", got)
+	}
+}
+
+// The known limit of the check, as mup.proto states it: while a T2ST with
+// the RD, endpoint and TEID of a delete remains under another teid_len, the
+// delete repeated after it removed its own route is refused, naming that
+// route's teid_len, and the remaining route stays.
+func TestMupT2STDeleteRepeatedBesideAnotherLengthIsRefused(t *testing.T) {
+	ctx := context.Background()
+	t2st := func(teidLen uint32) *v1.BgpMupRoute {
+		return &v1.BgpMupRoute{RouteType: "t2st", Rd: "65000:1", Endpoint: "192.0.2.1", Teid: 0x12340000, TeidLen: teidLen, SegmentId2: 65000, SegmentId4: 1, NextHop: mupTestNH}
+	}
+	s := NewMupServer(&fakeMUPController{}, mupTestNH, 0, nil, nil)
+	mupCreate(t, s, t2st(16), t2st(24))
+	del := func() *v1.MupDeleteResponse {
+		resp, err := s.MupDelete(ctx, connect.NewRequest(&v1.MupDeleteRequest{Routes: []*v1.BgpMupRoute{t2st(24)}}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.Msg
+	}
+	if r := del(); len(r.Errors) != 0 {
+		t.Fatalf("first MupDelete of the /24: %v, want no error", r.Errors)
+	}
+	if r := del(); len(r.Errors) != 1 || !strings.Contains(r.Errors[0].Reason, "teid_len 16") {
+		t.Errorf("repeated MupDelete of the /24: %v, want one error naming teid_len 16", r.Errors)
+	}
+	if got := mupListRoutes(t, s); len(got) != 1 || got[0].GetTeidLen() != 16 {
+		t.Errorf("MupList = %v, want the /16 alone", got)
 	}
 }
