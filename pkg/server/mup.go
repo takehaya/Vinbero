@@ -485,8 +485,8 @@ func (s *MupServer) deleteOneLocked(ctx context.Context, b *routeBatch, r *v1.Bg
 		return nil
 	}
 	prev, existed, removed := s.removePersistedLocked(b, key)
-	if !existed && len(removed) == 0 {
-		if err := t2stOtherTEIDLen(r, mr, s.hasMUPRouteAnywhere); err != nil {
+	if !existed && len(removed) == 0 && key.typ == bgp.MUPRouteTypeT2ST {
+		if proceed, err := claimMissingT2ST(b, key, r, mr, s.hasMUPRouteAnywhere); !proceed {
 			return err
 		}
 	}
@@ -507,6 +507,23 @@ func (s *MupServer) deleteOneLocked(ctx context.Context, b *routeBatch, r *v1.Bg
 // a route under key, restored or not.
 func (s *MupServer) hasMUPRouteAnywhere(key mupLocalKey) bool {
 	return s.HasRoute(key) || (s.conflictCheck != nil && s.conflictCheck(key))
+}
+
+// claimMissingT2ST releases the claim on a key that had no record. Only
+// an actual removal (including its rollback) applies to every spelling of
+// the key. On a miss each item must pass the check with its own TEID.
+// Those that pass still share one withdraw after the save.
+func claimMissingT2ST(b *routeBatch, key mupLocalKey, r *v1.BgpMupRoute, mr bgp.MUPRoute, stored func(mupLocalKey) bool) (bool, error) {
+	delete(b.claimed, key)
+	if err := t2stOtherTEIDLen(r, mr, stored); err != nil {
+		return false, err
+	}
+	type missingT2ST mupLocalKey
+	if first, ok := b.claim(missingT2ST(key)); !ok {
+		b.sameAs(first, nil)
+		return false, nil
+	}
+	return true, nil
 }
 
 // t2stOtherTEIDLen refuses the delete or the withdraw r of a T2ST that

@@ -266,8 +266,8 @@ func (s *BgpRouteServer) withdrawOneMupLocked(ctx context.Context, b *routeBatch
 	}
 	matchMup := matchMupKey(s.mup, key)
 	d := persistBgpDelete(b, s.persist, s.persist.mup, key, &s.persist.unrestored.Mup, matchMup)
-	if !d.repeat && !d.changed() {
-		if err := t2stOtherTEIDLen(r, mr, s.hasMUPRouteAnywhere); err != nil {
+	if !d.repeat && !d.changed() && key.typ == bgp.MUPRouteTypeT2ST {
+		if proceed, err := claimMissingT2ST(b, key, r, mr, s.hasMUPRouteAnywhere); !proceed {
 			return err
 		}
 	}
