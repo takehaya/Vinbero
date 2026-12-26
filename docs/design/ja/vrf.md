@@ -508,10 +508,10 @@ RPC は `VrfService` に集約されています。
 `vrf show` は 1 つの表で全 facet を出します。持たない facet の列は `-` になります。
 
 ```
-VRF       VRF_ID  TABLE_ID  IFINDEX  BD_ID  BRIDGE  INTERFACE  VLAN
-vrf-cust  1       100       3        -      -       -          -
-evi-100   2       -         -        100    br100   -          -
-vpn-a     3       -         -        -      -       eth1       0
+VRF       VRF_ID  TABLE_ID  IFINDEX  BD_ID  BRIDGE  IRB_VRF   IRB_MAC            INTERFACE  VLAN
+vrf-cust  1       100       3        -      -       -         -                  -          -
+evi-100   2       -         -        100    br100   vrf-cust  02:00:00:00:01:01  -          -
+vpn-a     3       -         -        -      -       -         -                  eth1       0
 ```
 
 ## config
