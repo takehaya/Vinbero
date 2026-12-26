@@ -103,53 +103,16 @@ func (p memberPlan) portNames() []string {
 }
 
 // existingDevice looks up the device a create would make or adopt, and its
-// ifindex (0: none). The kernel resolves an altname too, which the create
-// path allows for a device renamed outside Vinbero (see adoptableDevice). A
-// failed lookup is taken as an absent device: if it is there after all, the
-// create fails on its name.
+// ifindex (0: none). Only a link whose own name is name counts: another
+// interface's altname is not this device, and adopting it would put it in the
+// record and let a later detach delete it. A failed lookup is taken as an
+// absent device: if it is there after all, the create fails on its name.
 func existingDevice(name string) (netlink.Link, int) {
 	link, err := linkByName(name)
-	if err != nil {
+	if err != nil || link.Attrs().Name != name {
 		return nil, 0
 	}
 	return link, link.Attrs().Index
-}
-
-// adoptableDevice is existingDevice for a create: the link the name resolves
-// to, by its own name or by an altname (the documented repair for a device
-// renamed outside Vinbero, which keeps its Vinbero name as an altname). An
-// altname that belongs to a device this package tracks under another name is
-// not this device: adopting it would put that device in this record, and a
-// later detach of this name would delete it.
-func (m *ResourceManager) adoptableDevice(name string) (netlink.Link, int) {
-	link, idx := existingDevice(name)
-	if link == nil || link.Attrs().Name == name || !m.trackedUnderAnotherName(uint32(idx), name) {
-		return link, idx
-	}
-	m.logger.Warn("a name resolves to an altname of another managed device; creating a device with this name instead of adopting that one",
-		zap.String("name", name), zap.String("device", link.Attrs().Name), zap.Uint32("ifindex", uint32(idx)))
-	return nil, 0
-}
-
-// trackedUnderAnotherName reports whether ifindex is the device of a VRF or
-// bridge record whose name is not name.
-func (m *ResourceManager) trackedUnderAnotherName(ifindex uint32, name string) bool {
-	if ifindex == 0 {
-		return false
-	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, v := range m.state.VRFs {
-		if v.Ifindex == ifindex && v.Name != name {
-			return true
-		}
-	}
-	for _, b := range m.state.Bridges {
-		if b.Ifindex == ifindex && b.Name != name {
-			return true
-		}
-	}
-	return false
 }
 
 // mergeMembers is the member list of a record after a create or adopt: what
