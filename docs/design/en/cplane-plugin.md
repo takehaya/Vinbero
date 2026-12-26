@@ -998,6 +998,11 @@ What crosses the boundary is byte buffers in linear memory, with protobuf carryi
 structure (`proto/vinbero/v1/cplane_plugin.proto`). Buffers are owned by the guest; the
 host has the guest's alloc reserve space before it writes. After a call returns, the host
 holds no reference to guest memory, because linear memory can move when it grows.
+The host calls the guest's `free` for the input buffer it wrote, after the call returns,
+and for the status buffer `handle_events` returned, after it has copied it. The guest must
+not free either: a second `free` of one region makes an allocator with a free list hand
+out the same address twice. After a call that failed (a trap, an exit, a timeout or a cancelled caller), the
+host calls nothing in the guest again, `free` included, and the instance is failed.
 
 What the guest exports:
 
@@ -1558,6 +1563,13 @@ plugin that misreads its grants only gets its declarations refused; what it can 
 grow.
 Detecting in `configure` that a configuration value disagrees with the grants, and failing, is
 the plugin's choice; doing so lets the operator notice the mistake at registration time.
+When a WASM guest's `configure` returns nonzero, the registration is refused with
+`INVALID_ARGUMENT`, and the error carries the last warning or error line the guest logged
+during `configure` (the Go SDK logs the error `Configure` returned), as valid UTF-8 of at most 512 bytes, whether
+or not the log's rate limit let it through, with control and format characters and line
+and paragraph separators turned into spaces. A
+`configure` that traps or runs out of time is `INTERNAL`, and its error carries the same line.
+A native controller's error is carried as it is.
 
 A guest that does not import `grants` runs independently of this function. A guest that does not
 call the Go SDK's `guest.Grants()` does not include the import at all. A guest that imports it is

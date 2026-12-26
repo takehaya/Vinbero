@@ -350,13 +350,19 @@ type PluginRoute struct {
 	// Prefix in CIDR form.
 	Prefix string `protobuf:"bytes,7,opt,name=prefix,proto3" json:"prefix,omitempty"`
 	// Srv6Sid is the service SID, already reassembled if the advertisement
-	// used RFC 9252 transposition.
+	// used RFC 9252 transposition. For EVPN it is the L2 service SID of an
+	// RT1, RT2 or RT3 and the L3 service SID of an RT5 (whose prefix is in
+	// prefix); the L3 service SID of an RT2 is only in bgp_path. A MUP
+	// route whose SID Structure signals transposition has no label to
+	// reassemble from, so it has none here; the SID as sent is in bgp_path.
 	Srv6Sid string `protobuf:"bytes,8,opt,name=srv6_sid,json=srv6Sid,proto3" json:"srv6_sid,omitempty"`
 	// NextHop as advertised.
 	NextHop string `protobuf:"bytes,9,opt,name=next_hop,json=nextHop,proto3" json:"next_hop,omitempty"`
 	// RouteTargets attached to the route.
 	RouteTargets []string `protobuf:"bytes,10,rep,name=route_targets,json=routeTargets,proto3" json:"route_targets,omitempty"`
-	// Color from the Color extended community, 0 when absent.
+	// Color: the color in an SR Policy route's NLRI, or the Color extended
+	// community of a VPN, opaque, or EVPN RT2 or RT5 route; 0 when absent
+	// or for any other route.
 	Color uint32 `protobuf:"varint,11,opt,name=color,proto3" json:"color,omitempty"`
 	// MAC and IpAddr are set for EVPN MAC/IP routes.
 	Mac    string `protobuf:"bytes,12,opt,name=mac,proto3" json:"mac,omitempty"`
@@ -370,8 +376,9 @@ type PluginRoute struct {
 	BgpPath *PluginBGPPath `protobuf:"bytes,17,opt,name=bgp_path,json=bgpPath,proto3" json:"bgp_path,omitempty"`
 	// Operator-authorized input memberships; supplied only with input API v1.
 	Contexts []string `protobuf:"bytes,18,rep,name=contexts,proto3" json:"contexts,omitempty"`
-	// SID Structure Sub-Sub-TLV (RFC 9252 Section 3.2.1.1) decoded from the
-	// route's SRv6 service SID, absent when the route carries none.
+	// SID Structure Sub-Sub-TLV (RFC 9252 Section 3.2.1.1) of the service
+	// SID in srv6_sid, or of the transposed MUP SID left out of it; absent
+	// when the route carries none.
 	SidStructure *PluginSidStructure `protobuf:"bytes,19,opt,name=sid_structure,json=sidStructure,proto3" json:"sid_structure,omitempty"`
 	// Custom SRv6 Information Sub-Sub-TLVs (types 2-254) decoded from the
 	// route's SRv6 service SID (RFC 9252 Section 2).
