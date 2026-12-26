@@ -620,7 +620,11 @@ MUP splits roles by route type, and the route types pair up by direction.
 
 The pairs are T1ST + ISD for downlink and T2ST + DSD for uplink. T1ST carries the TEID as an exact value, while T2ST carries it as a variable-length prefix (EndpointAddressLength covers the endpoint and the significant bits of the TEID), so one route can aggregate a TEID range. The uplink data plane is designed around this difference (see below).
 
-A T1ST with TEID 0 is not handled as a session, because the MUP draft calls it malformed and requires treat-as-withdraw. The applier installs nothing and drops the route the same path (peer and path ID) advertised before for the {RD, prefix}, whatever its TEID, since the NLRI key does not include the TEID and a new advertisement replaces the earlier one. A T1ST re-advertisement whose import RT no longer matches any VRF is handled the same way, and so is a withdraw: GoBGP turns a re-advertisement its import policy refuses into a withdraw that carries the new TEID. The SDK's MUP controller does not use T1STs with TEID 0 either.
+A T1ST with TEID 0 is malformed.
+Vinbero treats it as a withdrawal of the previous T1ST from the same path for that RD and UE prefix.
+The TEID is outside the T1ST route key, so the withdrawal applies even if the previous TEID differed.
+The same rule applies when GoBGP turns an update rejected by import policy into a withdrawal carrying the new TEID.
+The SDK's MUP controller also ignores T1STs with TEID 0.
 
 Vinbero keeps up to 32 paths per MUP route, one per peer and path ID.
 It prefers paths without the `LLGR_STALE` community (RFC 9494), which marks paths retained under long-lived graceful restart.
@@ -628,7 +632,7 @@ It breaks ties by peer address and then path ID, regardless of arrival order.
 The first path determines the session (T1ST, T2ST) or discovery route (ISD, DSD).
 
 A withdrawal or a rejected update removes only the previous path from that source.
-Examples include TEID 0, an unusable gNB endpoint, an unusable discovery SID or a session rejected by the RT filter below.
+Examples include a T1ST with TEID 0, an unusable gNB endpoint, an unusable discovery SID or a session rejected by the RT filter below.
 An unusable SID on the session itself counts as an absent SID.
 If another path remains, Vinbero uses the best remaining path.
 With two route reflectors, a withdrawal from one can therefore leave forwarding in place.
@@ -651,7 +655,7 @@ If several bindings match, the session goes to the VRF whose name comes first in
 A binding **declares** a family if it sets an import or export RT for that family.
 Vinbero drops unmatched session paths only if a binding declares the family and `bgp.global.mup_default_allow` is off.
 An export-only declaration can therefore block every session of that family if no binding imports it.
-Otherwise, unmatched sessions use the global VRF (VRF ID 0).
+If no binding declares the family or `bgp.global.mup_default_allow` is on, unmatched sessions use the global VRF (VRF ID 0).
 
 ISD and DSD discovery routes bypass this filter because they resolve SIDs across VRFs.
 Withdrawals also bypass it so that previously accepted paths can be removed.
@@ -709,7 +713,8 @@ After an RT change or unbind, Vinbero applies the same import rules to existing 
 Removing the last declaration of a family moves unmatched sessions to the global VRF.
 If a declaration remains and `bgp.global.mup_default_allow` is off, Vinbero removes sessions with no matching path.
 Replaying the MUP Loc-RIB lets a later binding import routes already received.
-When a session moves to a free entry, Vinbero writes the new entry before removing the old one.
+When a session moves to a free entry, Vinbero normally writes the new entry before removing the old one.
+If the session took over an entry at restart and has yet to rewrite it, Vinbero removes that entry first.
 
 Several RDs can carry the same session, for example when two controllers advertise the same UE. The data plane key holds no RD, so only one of those sessions is installed:
 
@@ -734,8 +739,8 @@ When a session is withdrawn, loses SID resolution, changes VRF or loses import e
 It gives the free entry to the first session it can install, in this order.
 
 1. An installed session moving from another VRF comes before waiting sessions.
-2. Among waiting sessions, fresh sessions come before stale ones.
-3. Within each group, Vinbero compares the eight bytes of the RD (type, administrator, assigned number, RFC 4364 §4.2).
+2. Within each group, fresh sessions come before stale ones.
+3. To break ties, Vinbero compares the eight bytes of the RD (type, administrator, assigned number, RFC 4364 §4.2).
    For example, `65100:2` precedes `65100:10` regardless of arrival order.
    Ties within one RD go by UE prefix text for T1ST or TEID for T2ST.
 
@@ -743,12 +748,13 @@ When a binding change moves several sessions, Vinbero checks sessions staying in
 It then moves sessions with a free destination entry one at a time in the order above.
 If the destination remains occupied, the moving session releases its old entry and waits.
 In a cycle of moves, the holder of the first session's destination releases that entry and joins the wait.
-It needs a source locator to install again.
+To install again it needs a usable outer source, which a GTP4 downlink can obtain by embedding an IPv4 address as described below.
 Vinbero retries failed writes and removals, so a failure can change which session gets the entry.
 
 During graceful restart, an entry retained from the previous run reserves its key for its owner.
 If several sessions of that owner share the key, the first replayed session that can write the entry takes it.
-At the restart sweep, a replayed session with the same owner, key and VRF can take over the entry if its SID resolves, even while it waits for a write to succeed or a source locator to become available.
+At the restart sweep, a replayed session with the same owner, key and VRF can take over the entry if its SID resolves.
+It can do so even while waiting for a write to succeed or a source locator to become available.
 The retained entry keeps forwarding until rewritten or removed.
 The sweep removes unclaimed entries.
 If removal fails, the next session waits for a successful retry.

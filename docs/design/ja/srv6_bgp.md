@@ -620,7 +620,11 @@ MUP は経路の種類で役割が分かれ、方向ごとにペアになりま�
 
 ペアは downlink が T1ST + ISD、uplink が T2ST + DSD です。T1ST は TEID を exact 値で運びますが、T2ST は TEID を可変長 prefix で運び (EndpointAddressLength が endpoint と TEID の有効ビットを覆う)、1 経路で TEID 範囲を集約できます。これが uplink の data plane の選択を決めます。
 
-TEID が 0 の T1ST は、MUP draft が malformed として treat-as-withdraw を求めるので、セッションとして扱いません。applier は何も install せず、同じ path (peer と path ID) が前に広報した {RD, prefix} の経路を TEID によらず取り除きます。NLRI の鍵に TEID は入らず、新しい広報が前の広報を置き換えるためです。import RT がどの VRF にも一致しなくなった T1ST の再広報も、withdraw も同じ扱いです。GoBGP は、import policy が拒んだ再広報を、新しい TEID を持つ withdraw にして渡すためです。SDK の MUP controller も TEID が 0 の T1ST を使いません。
+TEID が 0 の T1ST は不正な経路です。
+Vinbero は同じ path から同じ RD と UE prefix で届いていた T1ST の撤回として扱います。
+T1ST の経路のキーには TEID が含まれないため、前の TEID が違っていても撤回されます。
+import policy が拒否した更新を GoBGP が新しい TEID 付きの撤回に変えた場合も同じです。
+SDK の MUP controller も TEID が 0 の T1ST を使いません。
 
 Vinbero は MUP の経路ごとに、peer と path ID の組み合わせを区別して最大 32 本の path を保持します。
 long-lived graceful restart で保持していることを示す community `LLGR_STALE` (RFC 9494) が付いていない path を優先します。
@@ -628,7 +632,7 @@ long-lived graceful restart で保持していることを示す community `LLGR
 先頭の path でセッション (T1ST、T2ST) または discovery 経路 (ISD、DSD) が決まります。
 
 撤回や受け入れられない更新が届くと、その送り元の直前の path だけを取り除きます。
-たとえば TEID が 0 の場合、gNB endpoint や discovery 経路の SID が使えない場合、セッションが後述の RT フィルタで拒否された場合です。
+たとえば T1ST の TEID が 0 の場合、gNB endpoint や discovery 経路の SID が使えない場合、セッションが後述の RT フィルタで拒否された場合です。
 セッション自身の SID が使えない場合は、SID がないものとして扱います。
 ほかに path が残っていれば、その中で最も優先順位の高いものを使います。
 このため route reflector が 2 台あれば、片方から撤回が届いても転送を続けられます。
@@ -709,7 +713,8 @@ RT の変更や binding の解除後は、既存のセッションにも同じ�
 その family の最後の宣言を外すと、一致しなくなったセッションは global VRF に移ります。
 宣言が残っていて `bgp.global.mup_default_allow` が無効なら、一致する path がなくなったセッションを撤去します。
 MUP の Loc-RIB を再処理するので、後から追加した binding でも受信済みの経路を取り込めます。
-移動先のエントリが空いていれば、移動先に書き込んでから元のエントリを撤去します。
+移動先のエントリが空いていれば、通常は移動先に書き込んでから元のエントリを撤去します。
+ただし、再起動時に引き継いでまだ書き直していないエントリは先に撤去します。
 
 同じセッションを複数の RD が運ぶことがあります (2 台の controller が同じ UE を広告する場合など)。data plane のキーには RD が入らないので、install されるのはそのうちの 1 つのセッションだけです。
 
@@ -734,8 +739,8 @@ Vinbero は待機の開始と owner の交代を info レベルで記録しま�
 次の順で最初に install できるセッションが空いたエントリを使います。
 
 1. 別の VRF に install 済みで、そこから移ってくるセッションを待機中のセッションより優先します。
-2. 待機中のセッションでは、fresh なものを stale なものより優先します。
-3. 各グループ内では RD の 8 byte を type、administrator、assigned number の順で比較します (RFC 4364 §4.2)。
+2. 移動するセッション同士でも待機中のセッション同士でも、fresh なものを stale なものより優先します。
+3. それでも決まらなければ、RD の 8 byte を type、administrator、assigned number の順で比較します (RFC 4364 §4.2)。
    たとえば到着順によらず `65100:2` が `65100:10` より先です。
    RD も同じなら、T1ST は UE prefix の文字列順、T2ST は TEID 順です。
 
@@ -743,12 +748,14 @@ binding の変更で複数のセッションが移るときは、同じ VRF に�
 次に移動先のエントリが空いているセッションを、上の順で 1 つずつ移します。
 移動先が空かなければ、元のエントリを手放して待ちます。
 移動先が循環するときは、先頭のセッションの移動先を使っているセッションがエントリを手放し、待機に回ります。
-再び install するには source locator が必要です。
+再び install するには外側の送信元が必要です。
+GTP4 の downlink では、後述の方法で IPv4 アドレスを埋め込んで送信元を作ることもできます。
 書き込みや撤去に失敗すると再試行するため、別のセッションがエントリを得ることがあります。
 
 graceful restart で前回のエントリを残している間は、同じ owner だけがそのキーを使えます。
 同じ owner でキーが重なるときは、再受信した順に、最初に書き込めるセッションがエントリを引き継ぎます。
-再起動後の掃除の時点で、同じ owner、キー、VRF のセッションを再受信し、SID が解決していれば、書き込みの再試行や source locator を待つ間もエントリを引き継げます。
+再起動後の掃除の時点で、同じ owner、キー、VRF のセッションを再受信し、SID が解決していれば、エントリを引き継げます。
+書き込みの再試行や source locator を待っている間も引継ぎができます。
 書き直すか撤去するまで、前回のエントリで転送を続けます。
 掃除では引き継がれなかったエントリを撤去します。
 撤去に失敗すると、次のセッションは再試行が成功するまで待ちます。
