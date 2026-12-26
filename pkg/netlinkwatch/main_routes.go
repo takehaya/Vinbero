@@ -165,11 +165,13 @@ func newMainRouteWatch(ns netns.NsHandle, logger *zap.Logger, handle func(MainRo
 // subscribe opens the route event stream; closing end ends it.
 func (w *mainRouteWatch) subscribe() (<-chan netlink.RouteUpdate, chan struct{}, error) {
 	updates, end := make(chan netlink.RouteUpdate, 256), make(chan struct{})
-	if err := netlink.RouteSubscribeWithOptions(updates, end, netlink.RouteSubscribeOptions{
-		Namespace:              &w.ns,
-		ReceiveBufferSize:      1 << 20,
-		ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(),
-		ErrorCallback:          w.sub.OnError,
+	if err := netlinksub.Subscribe(func(force bool) error {
+		return netlink.RouteSubscribeWithOptions(updates, end, netlink.RouteSubscribeOptions{
+			Namespace:              &w.ns,
+			ReceiveBufferSize:      1 << 20,
+			ReceiveBufferForceSize: force,
+			ErrorCallback:          w.sub.OnError,
+		})
 	}); err != nil {
 		close(end)
 		return nil, nil, fmt.Errorf("subscribe to the main routing table: %w", err)

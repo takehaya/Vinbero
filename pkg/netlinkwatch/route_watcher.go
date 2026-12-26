@@ -430,12 +430,14 @@ func (w *RouteWatcher) takePending() pendingPrune {
 func (w *RouteWatcher) subscribeRoutes() (<-chan netlink.RouteUpdate, chan struct{}, error) {
 	updates := make(chan netlink.RouteUpdate, 256)
 	stop := make(chan struct{})
-	if err := w.subscribe(updates, stop, netlink.RouteSubscribeOptions{
-		// A larger socket buffer reduces the chance of an ENOBUFS overflow
-		// during a route-churn burst.
-		ReceiveBufferSize:      1 << 20,
-		ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(),
-		ErrorCallback:          w.onRouteSubError,
+	if err := netlinksub.Subscribe(func(force bool) error {
+		return w.subscribe(updates, stop, netlink.RouteSubscribeOptions{
+			// A larger socket buffer reduces the chance of an ENOBUFS
+			// overflow during a route-churn burst.
+			ReceiveBufferSize:      1 << 20,
+			ReceiveBufferForceSize: force,
+			ErrorCallback:          w.onRouteSubError,
+		})
 	}); err != nil {
 		close(stop)
 		return nil, nil, fmt.Errorf("subscribe to route updates: %w", err)

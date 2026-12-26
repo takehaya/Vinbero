@@ -1324,10 +1324,12 @@ func subscribeRouteEvents(st *netlinksub.State) (*routeSub, error) {
 		skipped:  make(chan struct{}, 1),
 		done:     make(chan struct{}),
 	}
-	err := netlink.RouteSubscribeWithOptions(r.routes, r.done, netlink.RouteSubscribeOptions{
-		ErrorCallback:          func(err error) { r.onError(st, err) },
-		ReceiveBufferSize:      1 << 20, // a full table load must not overflow it
-		ReceiveBufferForceSize: netlinksub.ForceReceiveBuffer(),
+	err := netlinksub.Subscribe(func(force bool) error {
+		return netlink.RouteSubscribeWithOptions(r.routes, r.done, netlink.RouteSubscribeOptions{
+			ErrorCallback:          func(err error) { r.onError(st, err) },
+			ReceiveBufferSize:      1 << 20, // a full table load must not overflow it
+			ReceiveBufferForceSize: force,
+		})
 	})
 	if err != nil {
 		close(r.done)

@@ -12,9 +12,9 @@ import (
 // CAP_NET_ADMIN). SO_RCVBUF caps the size at rmem_max, 212992 bytes on many
 // distributions, so a subscription that asks for 1 MiB with it gets a fifth
 // of that, and a burst of events overflows it sooner. Every subscription
-// asks with the force when this is true (the library's ReceiveBufferForceSize,
-// SetReceiveBuffer) and without it otherwise, which works as before. It is
-// probed once, on a netlink socket of its own.
+// asks with the force when this is true (Subscribe, SetReceiveBuffer) and
+// without it otherwise, which works as before. It is probed once, on a
+// netlink socket of its own.
 var ForceReceiveBuffer = sync.OnceValue(probeForceReceiveBuffer)
 
 func probeForceReceiveBuffer() bool {
@@ -34,4 +34,18 @@ func SetReceiveBuffer(s *nl.NetlinkSocket, size int) error {
 		return nil
 	}
 	return s.SetReceiveBufferSize(size, false)
+}
+
+// Subscribe calls subscribe, which subscribes with the library's options and
+// sets their ReceiveBufferForceSize to force: with force true when
+// ForceReceiveBuffer allows it, and again with force false when that is not
+// allowed or the subscription is refused, as SetReceiveBuffer does for a
+// socket subscribed by hand. The force can be refused after the probe
+// allowed it, for a subscription in another network namespace or once the
+// process has dropped CAP_NET_ADMIN.
+func Subscribe(subscribe func(force bool) error) error {
+	if ForceReceiveBuffer() && subscribe(true) == nil {
+		return nil
+	}
+	return subscribe(false)
 }
