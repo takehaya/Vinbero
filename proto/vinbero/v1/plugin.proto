@@ -26,10 +26,13 @@ service PluginService {
   // Zero the entry and release the index back to the allocator. Refused
   // with FailedPrecondition while a SID refers to the index.
   rpc PluginAuxFree(PluginAuxFreeRequest) returns (PluginAuxFreeResponse);
-  // Free every aux index owned by (map_type, slot). Use after
-  // PluginUnregister to release indices that were not freed by
-  // PluginAuxFree before the slot was retired. An index a SID still refers
-  // to is kept and reported.
+  // Free every aux index owned by (map_type, slot) that no SID refers to.
+  // Refused with FailedPrecondition while a plugin is registered in the
+  // slot: call PluginUnregister first. A successful purge reports the kept,
+  // SID-referenced indices in in_use_indices; if another index fails to
+  // free, the RPC returns INTERNAL naming the kept indices and the earlier
+  // frees stand. A plugin registered again in the slot inherits the indices
+  // still owned by it, including those kept after a purge.
   rpc PluginAuxPurge(PluginAuxPurgeRequest) returns (PluginAuxPurgeResponse);
   // Enumerate aux indices currently owned by the given filter. Empty
   // filter returns all live indices.
@@ -156,19 +159,20 @@ message PluginAuxPurgeResponse {
 
 message PluginAuxListRequest {
   // Filter behaviour:
-  //   - both empty: return all live aux indices (builtin + plugin)
-  //   - map_type set: restrict to plugin-owned indices for that map type
-  //   - map_type + slot + match_slot=true: restrict to that exact slot.
-  //     match_slot is required because slot=0 is a valid uint32 zero
-  //     value but never a valid plugin slot; without the boolean we
-  //     could not distinguish "no slot filter" from "slot 0".
+  //   - map_type empty: return all live aux indices (builtin + plugin);
+  //     slot and match_slot are ignored
+  //   - map_type set, match_slot=false: restrict to plugin-owned indices
+  //     for that map type; an unknown map_type is refused with
+  //     INVALID_ARGUMENT
+  //   - map_type set, match_slot=true: restrict to that exact plugin
+  //     slot; a slot outside the map type's plugin range, 0 included, is
+  //     refused with INVALID_ARGUMENT.
   string map_type = 1;
   uint32 slot = 2;
   // match_slot disambiguates "filter only by map_type" (false) from
-  // "filter by both map_type and slot" (true). Plugin slots start at
-  // the per-map-type base, so a zero slot with match_slot=true falls
-  // outside the valid range and surfaces an empty result -- safer than
-  // overloading slot=0 as the wildcard.
+  // "filter by both map_type and slot" (true). When true with map_type set,
+  // a slot outside the map type's plugin range, 0 included, is refused with
+  // INVALID_ARGUMENT.
   bool match_slot = 3;
 }
 
@@ -206,11 +210,11 @@ message CplanePluginRegisterRequest {
   // ordinary service SID. Standardized codepoints cannot be claimed.
   repeated uint32 endpoint_behaviors = 5;
   // Capabilities are what this plugin is allowed to do, by name:
-  // "headend", "advertise", "local_sid". The daemon links only the host
-  // functions they cover, so a capability that was not granted is not a
-  // call that fails but a function the module cannot reach. An empty list
-  // leaves the plugin able to observe and to log, which is a real way to
-  // run one.
+  // "headend", "advertise", "local_sid", "mup", "evpn". Any write
+  // capability links the shared apply functions; the host then checks each
+  // operation against the capability it needs, and "mup" / "evpn" against
+  // input delegations. An empty list leaves the plugin able to observe and to
+  // log, which is a real way to run one.
   repeated string capabilities = 7;
   // TickIntervalMs asks for the plugin's on_tick export to be called at
   // this rate. Zero leaves it undriven, which is right for a purely
@@ -248,18 +252,22 @@ message CplanePluginScope {
   // IPv6 unicast prefixes it may advertise: what a plugin legitimately
   // originates there is its own SID space.
   repeated string locators = 1;
-  // Vrfs are the VRFs this plugin may originate VPN routes into, by name.
-  // The route distinguisher and the route targets come from the VRF's
-  // binding rather than from the plugin, so a plugin cannot name a VPN it
-  // was not given.
+  // Vrfs are the VRFs this plugin may originate VPN and RD-bearing
+  // opaque-family routes into, decapsulate its local SIDs into
+  // (decap_vrf), install headend entries in, and delegate MUP session
+  // routes in (CplaneInputContext.mup_vrf), by name. The route
+  // distinguisher and route targets of an advertised route come from the
+  // VRF's binding rather than from the plugin, so a plugin cannot name a
+  // VPN it was not given. The global VRF needs no entry here for a headend
+  // entry or for an empty mup_vrf.
   repeated string vrfs = 2;
   // HeadendPrefixes bound the trigger prefixes this plugin may install
   // headend entries for, in CIDR form. A declared prefix must be
   // contained in one of them.
   //
-  // This is the one surface with no name to bind to: the headend maps are
-  // keyed on the destination prefix alone, with no VRF and no locator in
-  // the key, so the region has to be spelled out.
+  // The headend maps are keyed by VRF and destination prefix, and a prefix
+  // has no owner the way a locator or VRF does, so the region of prefixes
+  // has to be spelled out. The VRF of an entry is checked against vrfs.
   repeated string headend_prefixes = 3;
   // HeadendV4Slots, HeadendV6Slots and EndpointSlots are the plugin
   // PROG_ARRAY slots this plugin's own data-plane half occupies (16-31 for
@@ -433,8 +441,14 @@ message CplanePluginForgetRequest {
 message CplanePluginForgetResponse {}
 
 message CplaneInputPolicy {
+  // Policy schema version; must be 1.
   uint32 version = 1;
+  // Up to 64 named input contexts (unique names of 1..63 bytes, each with
+  // 1..64 grants).
   repeated CplaneInputContext contexts = 2;
+  // Maximum concurrent paths the host holds in the plugin's input view; 0
+  // means 4096, at most 65536. Exceeding it fails the input strictly,
+  // removing the plugin's outputs until a replay completes.
   uint32 max_paths = 3;
   // Opt-in grouping of contiguous snapshot replay route events and already
   // queued live BGP route events, without waiting. 0 or 1 preserves one
@@ -475,11 +489,11 @@ enum CplaneInputLoss {
 }
 
 message CplaneInputContext {
-  string name = 1;
-  repeated CplaneInputGrant grants = 2;
+  string name = 1; // Unique within the policy, 1..63 bytes
+  repeated CplaneInputGrant grants = 2; // 1..64 grants
   // Empty explicitly selects the global MUP instance when delegation is granted.
   string mup_vrf = 3;
-  uint32 bridge_domain = 4;
+  uint32 bridge_domain = 4; // 1..65535 when delegate_evpn is true
   // Session route types (3=ST1, 4=ST2) delegated from the built-in applier.
   repeated uint32 delegate_mup_types = 5;
   bool delegate_evpn = 6;
@@ -489,10 +503,20 @@ message CplaneInputContext {
 }
 
 message CplaneInputGrant {
-  // Families must be among the ones the plugin subscribes to.
+  // 1..8 families, each among the ones the plugin subscribes to.
   // "ipv4_unicast" is refused, as in CplanePluginRegisterRequest.families.
   repeated string families = 1;
+  // Up to 128 route targets; required for RT-based families (vpnv4, vpnv6,
+  // evpn, mup_ipv4, mup_ipv6, and RD-bearing opaque families) and forbidden
+  // on others.
   repeated string route_targets = 2;
+  // Up to 128 IPv4/IPv6 CIDR prefixes; required for ipv6_unicast and
+  // sr_policy_ipv6, forbidden on non-RD opaque families. A grant that sets
+  // prefixes matches only routes with a prefix: SR Policy routes carry none
+  // (so an sr_policy_ipv6 grant matches nothing today), and neither do
+  // opaque routes or EVPN routes other than RT5. Omit prefixes for those.
   repeated string prefixes = 3;
+  // Up to 128 peer addresses or CIDR prefixes; required for non-RT families
+  // (ipv6_unicast, sr_policy_ipv6, and non-RD opaque families).
   repeated string peers = 4;
 }

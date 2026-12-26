@@ -8,18 +8,19 @@ import "vinbero/v1/enums.proto";
 option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 
 // MupService manages local (operator-defined) BGP MUP routes (SAFI 85,
-// draft-mpmz-bess-mup-safi) and auto-advertises them. CRUD originates this
-// node's MUP routes -- Interwork Segment Discovery (ISD), Direct Segment
+// draft-mpmz-bess-mup-safi) and advertises them into BGP. CRUD originates
+// this node's MUP routes -- Interwork Segment Discovery (ISD), Direct Segment
 // Discovery (DSD), and the Type-1 / Type-2 Session Transformed routes
-// (T1ST/T2ST) -- into BGP, tracking them in an in-memory table so MupList can
-// report what this node originates. It is the managed counterpart of the
-// fire-and-forget `BgpRouteService.BgpAdvertiseMup`; both originate over the
-// same RIB, so do not manage one route through both paths (a withdraw on one
-// drops the shared NLRI the other still lists).
+// (T1ST/T2ST) -- persisting them to the runtime state file and tracking them
+// so MupList can report what this service originates. Both MupService and
+// `BgpRouteService.BgpAdvertiseMup` persist their routes and reject
+// cross-service mutations on a route key owned by the other service.
 //
 // The route shape is the same `BgpMupRoute` the explicit advertise path uses.
-// The whole service requires the in-process BGP speaker (--bgp-enabled);
-// without it the RPCs fail with FailedPrecondition.
+// `bgp.global.mup_max_routes` caps how many local MUP routes this service
+// holds (0 = unlimited; new routes past the cap are reported in
+// OperationError). The whole service requires the in-process BGP speaker
+// (--bgp-enabled); without it the RPCs fail with FailedPrecondition.
 service MupService {
   rpc MupCreate(MupCreateRequest) returns (MupCreateResponse);
   rpc MupUpdate(MupUpdateRequest) returns (MupUpdateResponse);

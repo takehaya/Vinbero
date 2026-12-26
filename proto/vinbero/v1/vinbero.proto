@@ -12,7 +12,11 @@ option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 // Each SID is identified by a trigger_prefix (IPv6 CIDR) and maps to an action
 // that determines how matching SRv6 packets are processed.
 //
-// Depends on: VrfService (vrf_name via VrfCreate, bridge_name via VrfBridgeAttach must exist before use)
+// End.DT2 and End.DT2M resolve a supplied bridge_name. A supplied vrf_name
+// must resolve to a network interface on the host (created via VrfService or
+// outside the daemon), except when plugin_aux_index bypasses lookup; uT and
+// END_T_REPLACE require a Linux VRF device. locator_ref requires a locator
+// registered in LocatorService.
 service SidFunctionService {
   rpc SidFunctionCreate(SidFunctionCreateRequest) returns (SidFunctionCreateResponse);
   rpc SidFunctionDelete(SidFunctionDeleteRequest) returns (SidFunctionDeleteResponse);
@@ -30,9 +34,9 @@ service SidFunctionService {
 // SidFunction represents a single SRv6 Endpoint function configuration.
 // The action field determines which optional fields are relevant:
 //   - End.DT4/DT6/DT46: vrf_name (VRF-aware FIB lookup)
-//   - uT (END_UT): trigger_prefix (/48) + vrf_name (required; shift-and-forward in the VRF table)
+//   - uT (END_UT): trigger_prefix (block + node, e.g. /48) + vrf_name (required; shift-and-forward in the VRF table)
 //   - End.T(REP) (END_T_REPLACE): trigger_prefix (block + C-SID) + usid_block_len + vrf_name (required; REPLACE walk in the VRF table)
-//   - End.DT2: bd_id + bridge_name (L2 FDB lookup + bridge flood on miss)
+//   - End.DT2/DT2M: bd_id + bridge_name (L2 FDB lookup + bridge flood on miss)
 //   - End.DX2: oif (required; direct L2 output to specific interface)
 //   - End.DX2V: table_id (VLAN cross-connect table scope)
 //   - End.B6/End.B6.Encaps: segments + headend_mode + src_addr (policy binding; End.B6 takes
@@ -69,35 +73,44 @@ message SidFunction {
   uint32 arg_dst_offset = 8; // Bit offset for destination in SID Args
   uint32 oif = 9; // Output interface index (End.DX2: direct L2 output, required; End.X, uA, End.X(REP), End.DX6: the interface of a link-local nexthop, ignored with any other)
   string vrf_name = 10; // VRF device name, resolved to an ifindex for the FIB lookup (End.T/DT4/DT6/DT46: optional; uT and END_T_REPLACE: required)
-  uint32 bd_id = 11; // Bridge Domain ID (End.DT2: FDB scope for MAC learning)
-  string bridge_name = 12; // Bridge device name (End.DT2: redirect target on FDB miss)
+  uint32 bd_id = 11; // Bridge Domain ID (End.DT2/DT2M: FDB scope for MAC learning)
+  string bridge_name = 12; // Bridge device name (End.DT2/DT2M: FDB miss and flood redirect target)
   repeated string segments = 13; // Policy segment list (End.B6/End.B6.Encaps/End.M.GTP6.D), IPv6 addresses other than ::
   Srv6HeadendBehavior headend_mode = 14; // Policy mode: H_INSERT or H_INSERT_RED (End.B6), H_ENCAPS or H_ENCAPS_RED (End.B6.Encaps)
   uint32 args_offset = 15; // Args.Mob.Session byte offset in SID (RFC 9433, for GTP functions)
   string gtp_v4_src_addr = 16; // GTP4 outer IPv4 source address (End.M.GTP4.E)
   uint32 table_id = 17; // VLAN table ID (End.DX2V: VLAN cross-connect scope)
-  bytes plugin_aux_raw = 18; // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report the bytes of an aux the daemon allocated, whichever field they came in, without trailing zero bytes (one byte is kept).
-  string plugin_aux_json = 19; // Plugin-defined auxiliary payload as JSON; server encodes via plugin BTF. Mutually exclusive with plugin_aux_raw. Requires a plugin action, like plugin_aux_raw.
-  uint32 plugin_aux_index = 20; // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw / plugin_aux_json. Requires action >= EndpointPluginBase. Get / List report it only for an index the SID's plugin slot owns (see aux_index).
+  bytes plugin_aux_raw = 18; // Plugin-defined auxiliary payload (<= 256 bytes, cast by plugin via VINBERO_PLUGIN_AUX_CAST). Mutually exclusive with plugin_aux_json and plugin_aux_index (giving two or more reports the SID in SidFunctionCreateResponse.errors and creates the other SIDs of the request). Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report the bytes of an aux the daemon allocated, whichever field they came in, without trailing zero bytes (one byte is kept).
+  string plugin_aux_json = 19; // Plugin-defined auxiliary payload as JSON; server encodes via plugin BTF. Mutually exclusive with plugin_aux_raw and plugin_aux_index. Requires a plugin action (EndpointPluginBase..EndpointProgMax-1).
+  uint32 plugin_aux_index = 20; // Reference an aux index previously returned by PluginAuxAlloc. Mutually exclusive with plugin_aux_raw and plugin_aux_json. Requires a plugin action (EndpointPluginBase..EndpointProgMax-1). Get / List report it only for an index the SID's plugin slot owns (see aux_index).
 
-  // Allocate the SID from a registered locator pool. Mutually exclusive
-  // with trigger_prefix: requests that set both fields are rejected with
-  // a per-entry error, and requests that set neither are likewise
-  // rejected at the SidFunctionCreate boundary. The materialized
-  // trigger_prefix (which List / Get report regardless of how the entry
-  // was created) is action-dependent: classic actions mint a full /128
-  // service SID from locator.prefix + locator_ref.function; uN / uT take
-  // the uSID locator's own prefix (no function -- locator_ref.function is
-  // rejected); uA and the 32-bit REPLACE-CSID behaviors mint a function
-  // CSID and materialize block + node + function as a /64 (the allocation
-  // doubles as the uSID claim). uN/uA/uT, the LBS aliases, and the
-  // REPLACE behaviors require a usid-behavior locator. For the
-  // function-minting actions only (uA, End.XLBS, and the REPLACE
-  // behaviors) with locator_ref.function omitted, every create mints a
-  // fresh function -- a retried request is NOT idempotent and installs a
-  // second SID; pin the function (or reuse the returned trigger_prefix)
-  // for idempotent upserts. uN/uT/End.LBS always resolve to the locator
-  // prefix itself, so their retries are ordinary upserts of one key.
+  // Allocate the SID from a registered locator pool. When
+  // locator_ref.function is omitted on a function-allocating action
+  // (classic/plugin actions, uA, End.XLBS, and the REPLACE behaviors), each
+  // SidFunctionCreate allocates a fresh function; a retry can install another
+  // SID, but End.AS, End.AD and End.AM reject a different SID on the same
+  // live return circuit. uN, uT and End.LBS carry no function and always
+  // upsert the locator prefix itself.
+  //
+  // With locator_ref the locator determines usid_block_len and csid_len. To
+  // retry explicitly, pin locator_ref.function on uA, End.XLBS and the
+  // REPLACE behaviors; or clear locator_ref, repeat the returned
+  // trigger_prefix and, for a uSID or REPLACE action, the resolved lengths.
+  // An explicit NEXT-C-SID defaults to block 32 / C-SID 16; an explicit
+  // REPLACE-C-SID needs a positive byte-aligned usid_block_len and defaults
+  // to a 32-bit C-SID (so a /64 from a 48/16 locator is refused without it).
+  //
+  // Mutually exclusive with trigger_prefix: setting both or neither reports
+  // the entry in SidFunctionCreateResponse.errors. The materialized
+  // trigger_prefix (which Get / List report) depends on the action:
+  //   - classic and plugin actions: /128 service SID from locator.prefix +
+  //     function;
+  //   - uN / uT / End.LBS (USID locator required; locator_ref.function
+  //     rejected): the locator's /(block_len + node_len) prefix;
+  //   - uA / End.XLBS (USID locator) and the REPLACE behaviors
+  //     (REPLACE_CSID locator, or USID locator with node_len +
+  //     function_len == 32): mint a function C-SID and materialize
+  //     /(block_len + node_len + function_len), claiming the C-SID.
   optional LocatorRef locator_ref = 21;
 
   // End.M.GTP4.E: extract the GTP-U outer IPv4 source from the outer IPv6
@@ -129,19 +142,21 @@ message SidFunction {
   // (up to 63 ASCII characters). SidFunctionList then doubles as the
   // service registration point for NF discovery.
   optional string service_name = 28;
-  // uN / uA / uT (NEXT-C-SID, RFC 9800): locator block length in bits.
-  // Only the F3216 structure (32) is supported today; omitted defaults to
-  // 32. The trigger_prefix must cover exactly block + node for uN / uT
-  // (e.g. /48) and block + node + function for uA (e.g. /64); uA reuses
-  // nexthop. For END_REPLACE / END_X_REPLACE / END_T_REPLACE this is the
-  // REPLACE-CSID locator block length instead: required, byte-aligned,
-  // and block + csid_len must not exceed 120 bits.
+  // NEXT-C-SID (uN / uA / uT, END_LBS / END_XLBS, RFC 9800): locator block
+  // length in bits, 32 (default) or 48; supported layouts with csid_len are
+  // F3216 (32/16), F4816 (48/16), and F3232 (32/32). trigger_prefix covers
+  // block + node for uN / uT / END_LBS and block + node + function for
+  // uA / END_XLBS. For REPLACE-C-SID (END_REPLACE / END_X_REPLACE /
+  // END_T_REPLACE, END_LBS_REPLACE / END_XLBS_REPLACE): the locator block
+  // length in bits, required unless derived from locator_ref, byte-aligned,
+  // with block + csid_len <= 120.
   optional uint32 usid_block_len = 29;
 
-  // END_REPLACE / END_X_REPLACE / END_T_REPLACE (RFC 9800 Sec.4.2): the
-  // C-SID length (LNFL) in bits, 32 (default) or 16. The trigger_prefix
-  // must cover exactly block + C-SID; END_X_REPLACE reuses nexthop, and
-  // END_T_REPLACE requires vrf_name (the walk's FIB context).
+  // C-SID length in bits (RFC 9800). For NEXT-C-SID (uN / uA / uT,
+  // END_LBS / END_XLBS): 16 (default) or 32 (with usid_block_len 32). For
+  // REPLACE-C-SID (END_REPLACE / END_X_REPLACE / END_T_REPLACE,
+  // END_LBS_REPLACE / END_XLBS_REPLACE, Sec.4.2): 32 (default) or 16;
+  // trigger_prefix covers block + csid_len.
   optional uint32 csid_len = 30;
 
   // END_LBS / END_XLBS / END_LBS_REPLACE / END_XLBS_REPLACE (RFC 9800
@@ -258,8 +273,11 @@ message Headendv4 {
   // {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
   // 0); any other name must be an existing VRF, and a request naming an
   // unknown one is refused (no VRF is created). Responses leave it empty
-  // for the global VRF. The data plane looks up the global VRF only, so an
-  // entry of another VRF is stored, listed and removable but not used.
+  // for the global VRF. The data plane matches a packet against the
+  // entries of its classified ingress VRF or an IRB bridge's target L3 VRF,
+  // without falling back to the global VRF; with ingress classification off,
+  // or an ordinary permitted miss, ingress is the global VRF. Under
+  // default-deny an unmapped port is passed or dropped before this lookup.
   string vrf_name = 7;
   // vrf_id is the VRF's id, server-assigned and set in responses. A
   // request may leave it 0 or repeat the id vrf_name resolves to.
@@ -339,8 +357,11 @@ message Headendv6 {
   // {vrf_id, trigger_prefix}. Empty or "global" is the global VRF (vrf_id
   // 0); any other name must be an existing VRF, and a request naming an
   // unknown one is refused (no VRF is created). Responses leave it empty
-  // for the global VRF. The data plane looks up the global VRF only, so an
-  // entry of another VRF is stored, listed and removable but not used.
+  // for the global VRF. The data plane matches a packet against the
+  // entries of its classified ingress VRF or an IRB bridge's target L3 VRF,
+  // without falling back to the global VRF; with ingress classification off,
+  // or an ordinary permitted miss, ingress is the global VRF. Under
+  // default-deny an unmapped port is passed or dropped before this lookup.
   string vrf_name = 7;
   // vrf_id is the VRF's id, server-assigned and set in responses. A
   // request may leave it 0 or repeat the id vrf_name resolves to.
@@ -498,7 +519,9 @@ message VlanTableFlushResponse {
 // When a BUM frame (broadcast/unknown-unicast/multicast) is detected, Vinbero
 // sends SRv6-encapsulated copies to all registered peers in the same BD.
 //
-// Depends on: HeadendL2Service (bd_id must match an existing HeadendL2 entry)
+// BdPeerCreate does not require a circuit or SID. Ordinary bridging and
+// End.DT2 / End.DT2M use peers in their BD; asymmetric IRB can select a peer
+// in the egress SVI's BD.
 service BdPeerService {
   rpc BdPeerCreate(BdPeerCreateRequest) returns (BdPeerCreateResponse);
   rpc BdPeerDelete(BdPeerDeleteRequest) returns (BdPeerDeleteResponse);
@@ -787,7 +810,9 @@ message VrfBridgeMemberRemoveResponse {
 // HeadendL2Service manages L2 frame SRv6 encapsulation (H.Encaps.L2).
 // Frames arriving on a specific interface+VLAN are encapsulated with SRv6 headers.
 //
-// Depends on: VrfService (the bridge must be attached via VrfBridgeAttach if bd_id > 0)
+// interface_name must name an existing network interface on the host. When
+// bd_id > 0, HeadendL2Create does not check that a bridge is attached via
+// VrfService beforehand.
 service HeadendL2Service {
   rpc HeadendL2Create(HeadendL2CreateRequest) returns (HeadendL2CreateResponse);
   rpc HeadendL2Delete(HeadendL2DeleteRequest) returns (HeadendL2DeleteResponse);
@@ -878,15 +903,15 @@ message StatsResetResponse {}
 // Per-slot invocation counter entry (one per PROG_ARRAY slot).
 // name: human-readable label (built-in enum name, or "plugin:<program>", or empty for reserved).
 message SlotStatsEntry {
-  string map_type = 1; // "endpoint" | "headend_v4" | "headend_v6"
-  uint32 slot = 2; // 0-63 (endpoint) / 0-31 (headend)
+  string map_type = 1; // "endpoint" | "headend_v4" | "headend_v6" | "headend_l2" | "service_return"
+  uint32 slot = 2; // 0-63 (endpoint) / 0-31 (headend_*) / 0-7 (service_return)
   string name = 3;
   uint64 packets = 4;
   uint64 bytes = 5;
 }
 
 message StatsSlotShowRequest {
-  repeated string map_types = 1; // empty = all three types
+  repeated string map_types = 1; // empty = all five types
   bool include_empty = 2; // include packets==0 slots (default: hide)
 }
 message StatsSlotShowResponse {
@@ -894,7 +919,7 @@ message StatsSlotShowResponse {
 }
 
 message StatsSlotResetRequest {
-  repeated string map_types = 1; // empty = reset all three types
+  repeated string map_types = 1; // empty = reset all five types
 }
 message StatsSlotResetResponse {}
 
