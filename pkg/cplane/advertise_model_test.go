@@ -451,7 +451,7 @@ func (s *modelState) expected() (map[string]string, map[string]string) {
 // ADVERTISE and COMPOSITION
 // both state the routes, so only the newer of the two staged ones does: an
 // older ADVERTISE is not applied, and an older composition only writes its
-// forwarding.
+// forwarding. If the newer one is refused, the older one states them.
 func (s *modelState) publish(now sidAddrs) {
 	if s.dead || (s.strict && (s.fault || s.cleanupOwed)) {
 		return
@@ -470,11 +470,18 @@ func (s *modelState) publish(now sidAddrs) {
 		}
 		newest = i
 	}
+	other := -1 // the newest staged declaration of the other kind
+	for i, d := range staged {
+		if newest >= 0 && d.kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && d.kind != staged[newest].kind {
+			other = i
+		}
+	}
+	refused := newest >= 0 && s.refuses(staged[newest])
 	for i, d := range staged {
 		switch {
 		case d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
 			continue
-		case i == newest:
+		case i == newest, i == other && refused:
 		case d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
 			s.applyForwarding(d, addrs[i])
 			continue
@@ -1621,6 +1628,12 @@ var modelSequences = []struct {
 		"advertise out of scope -> advertise A1 -> local SIDs s2 moved -> local SIDs s1 -> local SIDs s1 s2 -> vpn-b shares vpn-a's RD -> advertise A2"},
 	{"a staged local SID set applies before the staged routes, so one naming a SID it releases does not go out", false,
 		"re-register, A2 declared in the build -> local SIDs s1 -> publish"},
+	{"the newer staged ADVERTISE withdraws the routes that leave before the older composition prunes their forwarding", true,
+		"compose C1 -> replay begins -> compose C2 -> advertise A1 -> publish"},
+	{"an older staged composition states the routes when the newer ADVERTISE is refused", true,
+		"compose C1 -> replay begins -> compose C2 -> advertise out of scope -> publish"},
+	{"an older staged ADVERTISE states the routes when the newer composition is refused, and the composition takes them at its retry", true,
+		"owner B takes a headend -> replay begins -> advertise A1 -> compose a taken headend -> publish -> owner B lets the headend go -> retry"},
 	{"a key another producer refused goes out at its retry, not when the producer lets go", false,
 		"a producer without a lease holds a key -> advertise A2 -> advertise out of scope -> trap restart -> unbind vpn-b -> the producer without a lease lets go -> local SIDs s1 s2 -> trap restart"},
 	{"a check of the live routes at a takeover does not move a route the declaration no longer names", false,
@@ -1735,5 +1748,39 @@ func TestTheRestoredStateKeepsNoAdvertisedRoute(t *testing.T) {
 	}
 	if got := w.wireOf(); len(got) != 2 {
 		t.Fatalf("a declaration after the adoption advertised %v", got)
+	}
+}
+
+// Declarations applied together go in applyOrder: the local SID set first,
+// then the newer of ADVERTISE and COMPOSITION in the places the two kinds
+// take, the rest in commit order. A retry of held declarations, which come
+// from a map, goes in the same order.
+func TestApplyOrder(t *testing.T) {
+	const (
+		ls   = v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID
+		adv  = v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE
+		comp = v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
+		v4   = v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4
+	)
+	for _, tc := range []struct {
+		in, want []uint64
+	}{
+		{[]uint64{1, 2, 3, 4}, []uint64{4, 3, 2, 1}}, // comp 1, v4 2, adv 3, ls 4: adv 3 takes comp 1's place
+		{[]uint64{2, 3, 4, 7}, []uint64{4, 2, 7, 3}}, // comp 7 is the newer
+		{[]uint64{1, 3, 5, 6}, []uint64{3, 5, 1, 6}}, // both ADVERTISEs go before comp 1, v4 6 keeps its place
+		{[]uint64{2, 3, 5}, []uint64{2, 3, 5}},
+	} {
+		kinds := map[uint64]v1.PluginApplyKind{1: comp, 2: v4, 3: adv, 4: ls, 5: adv, 6: v4, 7: comp}
+		in := make([]*applyTxn, 0, len(tc.in))
+		for _, seq := range tc.in {
+			in = append(in, &applyTxn{kind: kinds[seq], seq: seq})
+		}
+		var got []uint64
+		for _, txn := range applyOrder(in) {
+			got = append(got, txn.seq)
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("applyOrder(%v) = %v, want %v", tc.in, got, tc.want)
+		}
 	}
 }

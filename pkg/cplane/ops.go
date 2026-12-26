@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -44,12 +45,10 @@ type PluginOps struct {
 	serviceEntries int
 	routeWake      chan struct{}
 	lastDesired    map[v1.PluginApplyKind]uint64
-	// publishingAdvertise and publishingComposition are the newest
-	// ADVERTISE and COMPOSITION commits among the staged ones a Publish is
-	// applying, 0 outside one. Both kinds state the owner's routes, so the
-	// older of the two staged statements does not take them
-	// (newerAdvertiseCommittedLocked, isStale). Guarded by mu.
-	publishingAdvertise, publishingComposition uint64
+	// publishingAdvertise is the newest ADVERTISE commit among the staged
+	// ones a Publish is applying, 0 outside one
+	// (newerAdvertiseCommittedLocked). Guarded by mu.
+	publishingAdvertise uint64
 	// retrying is the held declarations a RetryPending is applying, nil
 	// outside one (newerAdvertiseCommittedLocked). Guarded by mu.
 	retrying map[v1.PluginApplyKind]*applyTxn
@@ -770,20 +769,17 @@ func (p *PluginOps) Publish() error {
 	epoch := p.inputEpoch
 	p.published = true
 	p.numberStagedLocked()
-	staged := localSIDsFirst(p.staged)
+	staged := applyOrder(p.staged)
 	p.staged = nil
 	for _, txn := range staged {
-		switch txn.kind {
-		case v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE:
+		if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
 			p.publishingAdvertise = max(p.publishingAdvertise, txn.seq)
-		case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
-			p.publishingComposition = max(p.publishingComposition, txn.seq)
 		}
 	}
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
-		p.publishingAdvertise, p.publishingComposition = 0, 0
+		p.publishingAdvertise = 0
 		p.mu.Unlock()
 	}()
 
@@ -823,16 +819,54 @@ func (p *PluginOps) Publish() error {
 	return firstErr
 }
 
-// localSIDsFirst orders staged declarations for publication: the local SID
-// set first, the rest in commit order. Routes are then resolved against the
-// SIDs the plugin last stated, so a route naming a SID that set releases
-// does not go out only to be withdrawn when the set applies.
-func localSIDsFirst(staged []*applyTxn) []*applyTxn {
-	out := slices.Clone(staged)
+// applyOrder orders declarations applied together, staged ones at the
+// publication or held ones at a retry, given in commit order.
+//
+// The local SID set goes first. Routes are then resolved against the SIDs
+// the plugin last stated, so a route naming a SID that set releases does
+// not go out only to be withdrawn when the set applies.
+//
+// ADVERTISE and COMPOSITION both state the owner's routes. Of the two, the
+// kind committed last goes first, in the places the two kinds take. Once it
+// applied, the older one finds the routes taken: an older ADVERTISE is stale
+// (isStale) and an older composition writes only its forwarding
+// (applyCompositionTxnLocked). Its routes therefore do not go out to be
+// replaced at once, and the routes that leave are withdrawn before an older
+// composition prunes the forwarding they lead to. If the newer one is
+// refused, the older one states the routes, as it would had the newer one
+// been committed later and refused, and the newer one replaces them at its
+// retry. The rest keep commit order.
+func applyOrder(txns []*applyTxn) []*applyTxn {
+	out := slices.Clone(txns)
 	slices.SortStableFunc(out, func(a, b *applyTxn) int {
 		return boolOrder(b.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID) - boolOrder(a.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID)
 	})
+	var slots []int
+	var newer, older []*applyTxn
+	last, lastSeq := v1.PluginApplyKind_PLUGIN_APPLY_KIND_UNSPECIFIED, uint64(0)
+	for i, txn := range out {
+		if statesRoutes(txn.kind) {
+			slots = append(slots, i)
+			if txn.seq >= lastSeq {
+				last, lastSeq = txn.kind, txn.seq
+			}
+		}
+	}
+	for _, i := range slots {
+		if out[i].kind == last {
+			newer = append(newer, out[i])
+		} else {
+			older = append(older, out[i])
+		}
+	}
+	for j, txn := range append(newer, older...) {
+		out[slots[j]] = txn
+	}
 	return out
+}
+
+func statesRoutes(kind v1.PluginApplyKind) bool {
+	return kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
 }
 
 func boolOrder(b bool) int {
@@ -924,6 +958,11 @@ func (p *PluginOps) RetryPending() {
 	}
 	pending := p.pending
 	p.pending = nil
+	held := make([]*applyTxn, 0, len(pending))
+	for _, txn := range pending {
+		held = append(held, txn)
+	}
+	slices.SortFunc(held, func(a, b *applyTxn) int { return cmp.Compare(a.seq, b.seq) })
 	// Still to be applied while they are retried, as held ones are
 	// (newerAdvertiseCommittedLocked).
 	p.retrying = pending
@@ -933,7 +972,7 @@ func (p *PluginOps) RetryPending() {
 		p.retrying = nil
 		p.mu.Unlock()
 	}()
-	for _, txn := range pending {
+	for _, txn := range applyOrder(held) {
 		if err := p.retryHeld(txn); err != nil {
 			// Said once at a level an operator watches, then quietly.
 			// A declaration naming something that does not exist retries
@@ -1724,7 +1763,7 @@ func (p *PluginOps) isStale(txn *applyTxn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady)) || txn.seq < p.lastDesired[txn.kind] || (txn.seq != 0 && (txn.seq < p.lastApplied[txn.kind] || txn.seq < p.clearOrder.Load())) ||
-		(txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && txn.seq != 0 && (txn.seq < p.advertiseDeclSeq || txn.seq < p.publishingComposition))
+		(txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && txn.seq != 0 && txn.seq < p.advertiseDeclSeq)
 }
 
 // markApplied records this transaction as the newest of its kind, once its
