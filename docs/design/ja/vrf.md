@@ -108,12 +108,25 @@ Vinbero を通さずに、起動後に閉じた table の VRF へ enslave され
 
 閉じた VRF の device に enslave したまま AC にしていない interface は vrf_id 0 なので、encap の外側も入口で引き、VRF table の unreachable default で drop になります。直すには、その interface を VRF の AC にする (`vinbero vrf ac-add`、config の `vrfs.entries[].acs`) か、VRF を `no_unreachable_default` にします。
 
-vinberod は、閉じた VRF の member のうち data plane が分類する port (XDP が動く port と、XDP が動く port の VLAN subinterface) で、その VRF の AC でないものを 1 つずつ warning に出します。warning を出すのは次のときです。
+**閉じた VRF の member の警告**。vinberod は起動時に XDP を attach した後、閉じた VRF の member のうち、XDP が分類するのにその VRF の AC がない port ごとに警告を出します。
+XDP が動く port の VLAN subinterface も対象です。
+たとえば AC `{eth1, 100}` があれば `eth1.100` には警告が出ません。
+dummy device、bridge、SVI など XDP が見ない member は対象外です。
+member を指定して VRF を作り、その後で AC を追加する手順では、この警告は出ません。
 
-- 起動時 (XDP を attach した後)
-- `VrfAcRemove` でそのような port が残ったとき。member を指定した `VrfCreate` の直後に `VrfAcAdd` する通常の手順では出ません。この確認は削除した AC が覆っていた port だけを確かめるので、同じ VRF のほかの未登録 member はここでは重ねて出しません (自身の AC 削除時、起動時、および `VrfShow` で出ます)
+`VrfAcRemove` はロックを解放した後で、閉じた VRF の member を確認します。
+Vinbero の XDP が attach されていないと分かっている port は確認しません。
+記録した ifindex は Linux が再利用することがあるため、VRF device は名前または altname と table で特定します。
+device が見つからなければ member の確認を省きます。
 
-VLAN subinterface `eth1.100` は AC `{eth1, 100}` があれば対象外です。dummy、bridge、SVI のように XDP が見ない member は対象外です。今の状態は `vinbero vrf show` (`VrfShow` の `members_without_ac`) で見られます。この確認のため、`VrfShow` は host の interface をすべて読みます。要求に `skip_member_check` を付けると読まずに答え、`members_without_ac` は空になります。CNI plugin は pod の ADD のたびに VRF を確かめるので、`skip_member_check` を付けます。pod の DEL で呼ぶ `VrfAcRemove` の後の確認は、`VrfAcRemove` の lock を外してから、削除した AC が覆っていた port だけを確かめます。table が unreachable default で終わらない VRF では kernel を何も読みません。Vinbero の XDP を attach していない interface も同様です (pod の DEL で先に `DetachDevice` を正常に終えた veth を含みます)。Vinbero が attach したままの interface では、VLAN なしの AC ならその interface 1 つだけを ifindex で引きます。detach の失敗などで状態が不確かな場合も同様に確認します。VLAN ありの AC に限って、その VRF の device の port と VLAN 親を読みます。Vinbero が attach したままの interface を確かめるときは、その前に VRF の device を名前で 1 度読みます。起動時の warning、`VrfShow`、`VrfAcRemove` の後の確認は、どれも VRF の device を後述のとおり名前か altname で探します。VRF の記録に残る ifindex は使いません。device が見つからない VRF の port は出しません。
+- VLAN なしの AC で ifindex が分かるときは、その port だけを確認します。
+- VLAN 付きの AC では VRF の member と VLAN の親を読み、削除した AC が対象としていた port を調べます。
+- attach 状態が不確かで ifindex も不明な場合は、VLAN なしの AC でも全 member を確認します。
+  このときはほかの member の警告も再び出ることがあります。
+
+`vinbero vrf show` の `members_without_ac` で該当する port を確認できます。
+`VrfShow` は request で `skip_member_check` を指定しない限り、host の全 interface を読みます。
+CNI plugin は pod の ADD でこの指定をするため、応答の一覧は空になります。
 
 VRF を指定していない local SID は、VRF device に enslave した port から来たパケットも受け付けます。local SID を引くのは vrf_id 0 のパケットだけです。VRF device に enslave した port でも、その port を覆う AC が無ければ、パケットは vrf_id 0 になります。VRF を指定していない SID は、入口の port (XDP が動く port) を ifindex にして FIB を引きます。その port が VRF device に enslave されていると、lookup は l3mdev rule があれば VRF の table へ進みます。rule が無ければ main を引きます。どちらになるかは、Vinbero が設定しない host の状態で決まります。
 
@@ -122,13 +135,17 @@ vinberod は、そのような port を warning に出します。対象は XDP 
 - port の AC のどれかを global VRF が持つ場合 (VLAN は問いません)
 - AC `{port, 0}` を持つ VRF が無く、default deny でない場合
 
-warning を出すのは次のときです。
+**local SID の警告**は、開いた VRF と閉じた VRF の両方が対象です。
 
-- 起動時 (そのような port を 1 つずつ出します)
-- 入口の port で引く SID を `SidFunctionCreate` が作ったとき。host の interface を 1 度読み、開いた VRF と閉じた VRF の両方のそのような port と、その SID を 1 つの warning に並べます。config、BGP、plugin が足す SID は、起動時の warning だけで確かめます
-- `VrfAcRemove` の後の確認 (これまでどおり、閉じた VRF だけが対象です)
+- 起動時は該当する port ごとに 1 回警告を出します。
+  閉じた VRF の member の警告に含まれる port は除きます。
+- `SidFunctionCreate` で入口の port を使って経路を引く SID を作ると、該当する port と SID を 1 つの警告にまとめます。
+  設定ファイル、BGP、plugin が SID を追加したときは、この確認を行いません。
 
-閉じた VRF の port のうち、上の warning が出すものは重ねて出しません。`VrfShow` の `members_without_ac` は、上の warning が出さないそのような port も並べます。どの場合も拒否はしません。直すには、その port を VRF の AC にするか、VRF device から外します。
+AC を削除したときに行うのは、上の member の確認だけです。
+`members_without_ac` には local SID の警告の対象になる port も含まれます。
+どちらの警告も操作を妨げません。
+解消するには、port をその VRF の AC にするか、VRF device から外します。
 
 入口の port で引く SID は behaviour で決まります。End.T、End.DT4 / DT6 / DT46、uT、End.T(REP) は、`vrf_name` が無いときだけ入口の port で引きます。`vrf_name` があれば、その device で引きます。ほかの behaviour は `vrf_name` を使いません。End.DX2、End.DX2V、End.DT2、End.DT2M は FIB を引かずに転送し (SRH の無い IPv4 や IPv6 の payload を kernel が転送するかを引くのは、drop するか kernel へ渡すかを決めるためだけです)、End.AM は static MAC へ送るので、対象外です。End.M.GTP6.D.Di、End.BM、End.S、End.BPF はパケットを kernel へ渡すので対象外です。End.AS と End.AD は、inner が IPv4 か IPv6 で `service_mac` が無いときだけ入口の port で引きます。ほかの behaviour は、plugin の SID も含めて対象です。
 

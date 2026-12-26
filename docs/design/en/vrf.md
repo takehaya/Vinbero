@@ -108,12 +108,25 @@ If a port with a circuit is enslaved after startup to a VRF with a closed table 
 
 An interface that is enslaved to the device of a closed VRF but not made an AC is in vrf_id 0, so the outer header of its encap is also looked up on the ingress, and the packet is dropped by the VRF table's unreachable default. To fix it, make the interface an AC of the VRF (`vinbero vrf ac-add`, `vrfs.entries[].acs` in the config) or set the VRF to `no_unreachable_default`.
 
-vinberod prints a warning for each member of a closed VRF that is a port the data plane classifies (a port where XDP runs, or a VLAN subinterface of such a port) and is not an AC of that VRF. The warning is printed:
+**Closed VRF members.** At startup, after attaching XDP, vinberod warns about each member of a closed VRF that XDP classifies but no AC of that VRF covers.
+This includes VLAN subinterfaces of XDP ports.
+For example, the AC `{eth1, 100}` covers `eth1.100`.
+The check skips members outside XDP, such as dummy devices, bridges and SVIs.
+Creating a VRF with members and then adding ACs does not trigger this warning.
 
-- at startup, after XDP is attached;
-- after a `VrfAcRemove` that leaves such a port behind. It is not printed in the usual sequence of a `VrfCreate` with members followed right away by `VrfAcAdd`, and it checks only the ports that the removed AC covered; other members of the same VRF without an AC are not reported again here; they are reported when their own AC is removed, at startup, and in `VrfShow`.
+`VrfAcRemove` checks the members of a closed VRF after releasing its lock.
+It skips ports known to have no Vinbero XDP attachment.
+It identifies the VRF device by name or altname and table because Linux can reuse the saved ifindex.
+If it cannot find the device, it skips the member check.
 
-The VLAN subinterface `eth1.100` is excluded if the AC `{eth1, 100}` exists. Members that XDP does not see, such as dummy, bridge and SVI, are excluded. The current state is shown by `vinbero vrf show` (`members_without_ac` in `VrfShow`). For this check, `VrfShow` reads all of the host's interfaces. With `skip_member_check` in the request it answers without reading them, and `members_without_ac` is empty. The CNI plugin checks the VRF on every pod ADD, so it sets `skip_member_check`. The check after the `VrfAcRemove` called on a pod DEL runs after `VrfAcRemove` releases its lock. For a VRF whose table does not end in an unreachable default, nothing is read from the kernel. The same goes for an interface that does not have Vinbero's XDP attached (including a veth whose `DetachDevice` already completed successfully in the pod DEL). For an interface that Vinbero still has attached, an AC without a VLAN reads only that one interface, by ifindex. The same check is made when the state is uncertain, for example after a failed detach. Only for an AC with a VLAN does it read the ports of the VRF's device and the VLAN parents. Before checking an interface that Vinbero still has attached, it reads the VRF's device once by name. The startup warning, `VrfShow` and the check after `VrfAcRemove` all find the VRF's device by name or altname, as described below. They do not use the ifindex kept in the VRF's record. Ports of a VRF whose device cannot be found are not reported.
+- For an untagged AC with a known ifindex, it checks just that port.
+- For a tagged AC, it reads the VRF members and VLAN parents to find the ports the AC covered.
+- If attachment is uncertain and the ifindex is unknown, it checks all members even for an untagged AC.
+  Warnings for other members can then recur.
+
+`vinbero vrf show` lists affected ports in `members_without_ac`.
+`VrfShow` reads all host interfaces unless the request sets `skip_member_check`.
+The CNI plugin sets this option on pod ADD, so the list is empty in that response.
 
 A local SID without a VRF also accepts packets from ports enslaved to a VRF device. Only packets with vrf_id 0 look up local SIDs, and a packet from a port enslaved to a VRF device still has vrf_id 0 if no AC covers that port. A SID without a VRF does its FIB lookup with the ingress port (the port where XDP runs) as the ifindex. If that port is enslaved to a VRF device, the lookup goes to the VRF's table when the l3mdev rule exists, and to main when it does not. Which of the two happens depends on host state that Vinbero does not configure.
 
@@ -122,13 +135,16 @@ vinberod reports such ports in a warning: the ports where XDP runs that are ensl
 - the global VRF owns any of the port's ACs, whatever the VLAN;
 - no VRF has the AC `{port, 0}` and default deny is off.
 
-The warning is printed:
+**Local SID warnings** apply to both open and closed VRFs.
 
-- at startup, once for each such port;
-- when `SidFunctionCreate` creates a SID that looks up on the ingress port. It reads the host's interfaces once and lists, in one warning, such ports of both open and closed VRFs together with that SID. SIDs that the config, BGP or plugins add are checked only by the startup warning;
-- the check after a `VrfAcRemove` (only closed VRFs, as before).
+- At startup, vinberod warns once per affected port, skipping ports already covered by the closed VRF member warning.
+- When `SidFunctionCreate` creates a SID that looks up routes on the ingress port, vinberod lists the affected ports and SIDs in one warning.
+  SIDs added by configuration, BGP or plugins do not trigger this check.
 
-Ports of closed VRFs that the warning above already reports are not reported again. `members_without_ac` in `VrfShow` also lists such ports that the warning above does not report. None of these refuse anything. To fix it, make the port an AC of the VRF or remove it from the VRF device.
+Removing an AC triggers only the separate member check above.
+`members_without_ac` also includes ports affected by the local SID warning.
+These warnings do not block the operation.
+To correct the configuration, make the port an AC of its VRF or remove it from the VRF device.
 
 Which SIDs look up on the ingress port depends on the behavior. End.T, End.DT4 / DT6 / DT46, uT and End.T(REP) look up on the ingress port only when they have no `vrf_name`; with a `vrf_name` they look up on that device. Other behaviors do not use `vrf_name`. End.DX2, End.DX2V, End.DT2 and End.DT2M forward without a FIB lookup (they look up only whether the kernel would forward a no-SRH IPv4 or IPv6 payload, to drop it or hand it over), and End.AM sends to a static MAC, so they are excluded. End.M.GTP6.D.Di, End.BM, End.S and End.BPF hand packets to the kernel, so they are excluded. End.AS and End.AD look up on the ingress port only when the inner packet is IPv4 or IPv6 and there is no `service_mac`. Every other behavior is covered, plugin SIDs included.
 
