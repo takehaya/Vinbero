@@ -6,6 +6,7 @@ import (
 	"net"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 )
 
 // LearnFdb mirrors a local observation (the kernel bridge, or the XDP
@@ -49,6 +50,9 @@ func (m *MapOperations) LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, 
 		err = m.objs.FdbMap.Update(key, &value, flags)
 		if errors.Is(err, ebpf.ErrKeyExist) || errors.Is(err, ebpf.ErrKeyNotExist) {
 			continue
+		}
+		if errors.Is(err, unix.E2BIG) {
+			m.observeFdbLocked(-1)
 		}
 		if err == nil && flags == ebpf.UpdateNoExist {
 			m.fdbLearnCounted(bdID)

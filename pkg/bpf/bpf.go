@@ -305,6 +305,9 @@ func ReadCollection(constants map[string]any, cfg *config.Config) (*BpfObjects, 
 	return objs, nil
 }
 
+// PinRebuildGuide covers link detachment and restoring the lost control state.
+const PinRebuildGuide = "docs/design/en/persistence.md#rebuilding-pinned-maps"
+
 // incompatiblePinError explains a load refused because a map pinned under
 // pinPath does not match the map this build declares: its type, key size,
 // value size, max_entries or flags differ. It names every such map. The
@@ -327,8 +330,8 @@ func incompatiblePinError(spec *ebpf.CollectionSpec, pinPath string, err error) 
 		_ = m.Close()
 	}
 	return fmt.Errorf("pinned maps in %s do not match this build (%s): "+
-		"stop vinberod, remove the pin directory and apply the configuration again: %w",
-		pinPath, strings.Join(names, ", "), err)
+		"rebuilding pins requires a planned forwarding interruption (see %s): %w",
+		pinPath, strings.Join(names, ", "), PinRebuildGuide, err)
 }
 
 // endpointBuiltinProgs maps each built-in srv6_local_action to the program

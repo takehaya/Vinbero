@@ -256,6 +256,10 @@ settings:
 
 `fdb_map` は全 BD の MAC で共有する 1 つの table です (`settings.entries.fdb.capacity`)。上限がないと、多くの送信元 MAC からフレームを送る circuit が 1 つあれば table が埋まり、どの BD も新しい MAC を学習できなくなり、route や RPC によるエントリーの書き込みも失敗します。`max_learned_macs` で BD ごとの取り分を抑えられます。vinberod がエントリーを消すと (ageing、circuit の喪失、bridge の通知、flush)、その分はすぐに空きます。上限は厳密ではありません。同時に学習する CPU があるときや、vinberod が数を書く間に data plane が数を足したときは、30 秒ごとに数え直すまで、BD が上限をいくらか超えることがあります。上限に達した BD では、ほかの PE からこの PE に移ってきたホストも引き継ぎません。ほかの PE の RT2 のエントリーは、その PE が RT2 を取り下げるまで残ります。BD が上限に達すると vinberod は warning を log に出します。
 
+ageing で古い entry を削除したあとも `fdb_map` が満杯なら、vinberod は warning を 1 回出します。XDP が学習した MAC も数に含みます。bridge からの登録が `E2BIG` で失敗したときも同じ warning を出し、次の ageing 以降に空きを確認すると info を出します。`settings.fdb_aging_seconds: 0` で、登録した bridge、xdp モードの BUM、ローカル MAC の通知先、ローカル MAC を引き取る経路の applier がどれもない場合、ローカルの ageing は map を走査しません。bridge のない tc モードの headend でも XDP は MAC を学習します。このときに XDP の学習で map が埋まっても warning は出ません。
+
+すぐに空きを作るには、不要な FDB entry を削除します。pin した map の `settings.entries.fdb.capacity` を増やすには、転送を止める時間を確保して [map を作り直し](persistence.md#pin-した-map-の作り直し)、状態を入れ直します。capacity だけを変更すると起動できません。
+
 ### `settings.entries.*.capacity`
 
 各 BPF map の `max_entries` で、ロード時に決まります。キーがなければ下の表のデフォルトになり、ELF にコンパイルした値より小さいことがあります。ELF では `fdb_map` が 8192、ECMP group の table が 4096 (`ecmp_path_map` は 32768) ですが、ロード時は 1024 (`ecmp_path_map` は 8192) です。`capacity: 0` と書くと ELF の値のままです。pin した map は作ったときの大きさのままなので、capacity を変えると pin と合わなくなります ([persistence.md](persistence.md#pin-の互換条件))。
