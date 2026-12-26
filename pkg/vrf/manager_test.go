@@ -260,6 +260,26 @@ func (f *fakeDeviceOps) DeleteVrf(name string) error {
 	return nil
 }
 
+// A new VRF or bridge whose name has a '%' is refused with a clear message
+// before any netlink: the kernel would create the device under another name.
+func TestManager_RefusesTemplateNames(t *testing.T) {
+	m := NewManager()
+	dev := &fakeDeviceOps{ifindexes: map[string]uint32{}}
+	if _, err := m.CreateDevice("blue%d", Device{TableID: 300}, dev); err == nil || !strings.Contains(err.Error(), "format template") {
+		t.Errorf("CreateDevice with a template name = %v, want a refusal naming the format template", err)
+	}
+	if len(dev.created) != 0 {
+		t.Errorf("a template VRF name reached the kernel: created %v", dev.created)
+	}
+	ops := &fakeBridgeOps{ifindexes: map[string]uint32{"br100": 7}}
+	if _, err := m.AttachBridge("evi-100", Bridge{Name: "br%d", BdID: 100}, ops); err == nil || !strings.Contains(err.Error(), "format template") {
+		t.Errorf("AttachBridge with a template name = %v, want a refusal naming the format template", err)
+	}
+	if len(ops.created) != 0 {
+		t.Errorf("a template bridge name reached the kernel: created %v", ops.created)
+	}
+}
+
 // CreateDevice drives ops, allocates the identity, and attaches the facet
 // with the returned ifindex; the reserved global name and a zero table are
 // rejected before any netlink call.

@@ -18,6 +18,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -1101,6 +1102,18 @@ func (m *Manager) noteTableLocked(table, vrfID uint32, present bool) {
 	}
 }
 
+// refuseTemplateName refuses a new device name with a '%': the kernel reads
+// it as a format template ("%d" becomes a number), so the device is made
+// under another name and a lookup by the name asked for fails. An existing
+// device cannot carry one, so only a create is checked (a stored record is
+// never refused).
+func refuseTemplateName(subject, name string) error {
+	if strings.ContainsRune(name, '%') {
+		return fmt.Errorf("%s %q: the kernel reads a '%%' in a new device name as a format template (a number replaces it), so the device would not have that name; use a name without '%%'", subject, name)
+	}
+	return nil
+}
+
 // CreateDevice creates (or adopts) the kernel VRF device through ops and
 // attaches the facet with the resulting ifindex. The netlink call runs before
 // any identity is allocated and outside m.mu (the same rule as Reconcile's
@@ -1112,6 +1125,9 @@ func (m *Manager) noteTableLocked(table, vrfID uint32, present bool) {
 // Callers serialize concurrent device mutations (VrfServer.mu); the manager
 // lock alone does not order two CreateDevice calls' netlink phases.
 func (m *Manager) CreateDevice(name string, d Device, ops DeviceOps) (VRF, error) {
+	if err := refuseTemplateName("vrf", name); err != nil {
+		return VRF{}, err
+	}
 	if err := validateDeviceName(name); err != nil {
 		return VRF{}, err
 	}
@@ -1268,6 +1284,9 @@ func (m *Manager) SetBridge(name string, b Bridge) (VRF, error) {
 // attaches the facet all the same and returns the VRF with the error, as
 // CreateDevice does.
 func (m *Manager) AttachBridge(name string, b Bridge, ops BridgeOps) (VRF, error) {
+	if err := refuseTemplateName(fmt.Sprintf("vrf %q: bridge", name), b.Name); err != nil {
+		return VRF{}, err
+	}
 	if err := validateBridgeFacet(name, b); err != nil {
 		return VRF{}, err
 	}
