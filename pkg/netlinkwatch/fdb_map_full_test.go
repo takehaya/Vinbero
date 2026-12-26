@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -89,10 +90,68 @@ func TestFdbMapFullFromBridgeSyncWarnsOnce(t *testing.T) {
 }
 
 func TestFdbMapOtherErrorsDoNotWarnFull(t *testing.T) {
-	w, logs := fullTestWatcher(&fakeFdbMapOps{createErr: unix.ENOMEM}, 1024)
+	w, logs := fullTestWatcher(&fakeFdbMapOps{createErr: unix.ENOMEM, entries: 1024}, 1024)
 	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
 	w.syncAndNotify(nil, 10, mac, 1, false)
 	if n := logs.FilterMessageSnippet(fdbFullLog).Len(); n != 0 {
 		t.Fatalf("ENOMEM triggered %d full-map warnings, want none", n)
+	}
+}
+
+type delayedAgeOps struct {
+	*fakeFdbMapOps
+	afterWalk func()
+}
+
+func (d delayedAgeOps) AgeFdbEntries(ns uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {
+	aged, err := d.fakeFdbMapOps.AgeFdbEntries(ns, keep)
+	d.afterWalk()
+	return aged, err
+}
+
+func TestFdbMapOldWalkCannotClearNewerFailure(t *testing.T) {
+	ops := &fakeFdbMapOps{entries: 1, createErr: unix.E2BIG}
+	w, logs := fullTestWatcher(ops, 2)
+	reject := func() {
+		w.syncAndNotify(nil, 10, net.HardwareAddr{2, 0, 0, 0, 0, 1}, 1, false)
+	}
+	// The walk found room, then a bridge insert failed before the watcher
+	// could log the result of the walk.
+	w.mapOps = delayedAgeOps{ops, reject}
+	w.ageAndWithdraw(1e9)
+	reject()
+	if logs.FilterMessageSnippet(fdbFullLog).Len() != 1 || logs.FilterMessageSnippet("has room again").Len() != 0 {
+		t.Fatalf("stale recovery after failed insert: %v", logs.All())
+	}
+	w.mapOps = ops
+	ops.entries = 1
+	w.ageAndWithdraw(1e9)
+	if logs.FilterMessageSnippet("has room again").Len() != 1 {
+		t.Fatalf("missing recovery from a later walk: %v", logs.All())
+	}
+}
+
+type delayedLearnOps struct {
+	*fakeFdbMapOps
+	afterInsert func()
+}
+
+func (d delayedLearnOps) LearnFdb(bd uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error) {
+	local, err := d.fakeFdbMapOps.LearnFdb(bd, mac, oif, moved)
+	d.afterInsert()
+	return local, err
+}
+
+func TestFdbMapRecoveryBeforeFailedInsertReturns(t *testing.T) {
+	ops := &fakeFdbMapOps{createErr: unix.E2BIG}
+	w, logs := fullTestWatcher(ops, 2)
+	w.mapOps = delayedLearnOps{ops, func() {
+		ops.entries = 1
+		w.ageAndWithdraw(1e9)
+	}}
+	w.syncAndNotify(nil, 10, net.HardwareAddr{2, 0, 0, 0, 0, 1}, 1, false)
+	got := logs.All()
+	if len(got) != 2 || !strings.Contains(got[0].Message, fdbFullLog) || !strings.Contains(got[1].Message, "has room again") {
+		t.Fatalf("want one warning followed by recovery, got %v", got)
 	}
 }

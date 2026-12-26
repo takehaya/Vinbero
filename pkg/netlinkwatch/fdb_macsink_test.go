@@ -24,12 +24,17 @@ type fakeFdbMapOps struct {
 	elsewhere map[string]bool               // MACs whose entry DeleteLearnedFdb keeps (it is on another port)
 	onPort    map[uint32][]bpf.FdbKey       // learned local entries per port, for DeleteLearnedFdbOnPorts
 	portErr   error                         // returned by DeleteLearnedFdbOnPorts after its removals
-	full      []uint16                      // returned by RecountLearnedFdb
-	entries   int                           // counted entries of fdb_map, returned by the ageing calls
-	capacity  int                           // FdbMapCapacity
+	rejectSeq uint64
+	entries   int // latest ageing count, or -1 after a refused insert
+	capacity  int
+	full      []uint16 // returned by RecountLearnedFdb
 }
 
 func (f *fakeFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, _ uint32, _ bool) (bool, error) {
+	if errors.Is(f.createErr, unix.E2BIG) && f.entries >= 0 {
+		f.rejectSeq++
+		f.entries = -1
+	}
 	if f.createErr != nil {
 		return false, f.createErr
 	}
@@ -48,26 +53,26 @@ func (f *fakeFdbMapOps) DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, _ ui
 	f.gone[mac.String()] = true
 	return nil
 }
-func (f *fakeFdbMapOps) AgeFdbEntries(_ uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, int, error) {
+func (f *fakeFdbMapOps) AgeFdbEntries(_ uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {
 	var out []bpf.AgedFdbEntry
 	for _, a := range f.aged {
 		if a.IsRemote || !keep(bpf.FdbKey{BdId: a.BDID, Mac: [6]byte(a.MAC)}) {
 			out = append(out, a)
 		}
 	}
-	return out, f.entries, nil
+	return out, nil
 }
 func (f *fakeFdbMapOps) LocalFdbSeen(_ uint16, mac net.HardwareAddr, _ uint64) bool {
 	return !f.gone[mac.String()]
 }
-func (f *fakeFdbMapOps) AgeLocalFdbEntries(_ uint64, inBD func(uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, int, error) {
+func (f *fakeFdbMapOps) AgeLocalFdbEntries(_ uint64, inBD func(uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {
 	var out []bpf.AgedFdbEntry
 	for _, a := range f.aged {
 		if !a.IsRemote && inBD(a.BDID) && !keep(bpf.FdbKey{BdId: a.BDID, Mac: [6]byte(a.MAC)}) {
 			out = append(out, a)
 		}
 	}
-	return out, f.entries, nil
+	return out, nil
 }
 func (f *fakeFdbMapOps) ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error) {
 	if bdID == 0 {
@@ -99,7 +104,7 @@ func (f *fakeFdbMapOps) RecountLearnedFdb() ([]uint16, error) { return f.full, n
 
 func (f *fakeFdbMapOps) FdbLearnFull(bdID uint16) bool { return slices.Contains(f.full, bdID) }
 
-func (f *fakeFdbMapOps) FdbMapCapacity() int { return f.capacity }
+func (f *fakeFdbMapOps) FdbMapUsage() (int, int, uint64) { return f.entries, f.capacity, f.rejectSeq }
 
 type macEvent struct {
 	bdID  uint16

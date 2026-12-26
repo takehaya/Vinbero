@@ -63,14 +63,14 @@ type macSinkEntry struct {
 type fdbMapOps interface {
 	LearnFdb(bdID uint16, mac net.HardwareAddr, oif uint32, moved bool) (bool, error)
 	DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, oif uint32) error
-	AgeFdbEntries(maxAgeNs uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, int, error)
-	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, int, error)
+	AgeFdbEntries(maxAgeNs uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error)
+	AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error)
 	LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs uint64) bool
 	ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error)
 	DeleteLearnedFdbOnPorts(lost func(oif uint32) bool, keep func(bpf.FdbKey) bool) ([]bpf.FdbKey, error)
 	RecountLearnedFdb() ([]uint16, error)
 	FdbLearnFull(bdID uint16) bool
-	FdbMapCapacity() int
+	FdbMapUsage() (entries, capacity int, refusalSeq uint64)
 }
 
 // FdbEventSource yields the local MACs the XDP learner installs in
@@ -128,8 +128,9 @@ type FDBWatcher struct {
 	// fdbFullMu guards fdbFull, whether the last look at fdb_map found it
 	// full, so that filling and room coming back are each logged once
 	// rather than per MAC or per ageing pass.
-	fdbFullMu sync.Mutex
-	fdbFull   bool
+	fdbFullMu     sync.Mutex
+	fdbFull       bool
+	fdbRefusalSeq uint64
 }
 
 // NewFDBWatcher creates a new FDB watcher
@@ -773,7 +774,7 @@ func (w *FDBWatcher) ageLocal(maxAgeNs uint64) {
 	}
 	kernel := w.dumpBridgeFDB()
 	defer w.reconcileLocalMACs(kernel)
-	aged, entries, err := w.mapOps.AgeLocalFdbEntries(maxAgeNs, func(bdID uint16) bool {
+	aged, err := w.mapOps.AgeLocalFdbEntries(maxAgeNs, func(bdID uint16) bool {
 		if _, tc := kernel.bds[bdID]; tc {
 			return true
 		}
@@ -785,7 +786,7 @@ func (w *FDBWatcher) ageLocal(maxAgeNs uint64) {
 		w.logger.Warn("FDB aging error", zap.Error(err))
 		return
 	}
-	w.noteFdbMapUsage(entries)
+	w.noteFdbMapUsage()
 	w.withdrawAged(aged)
 }
 
@@ -798,40 +799,39 @@ func (w *FDBWatcher) ageLocal(maxAgeNs uint64) {
 func (w *FDBWatcher) ageAndWithdraw(maxAgeNs uint64) {
 	kernel := w.dumpBridgeFDB()
 	defer w.reconcileLocalMACs(kernel)
-	aged, entries, err := w.mapOps.AgeFdbEntries(maxAgeNs, kernel.holds)
+	aged, err := w.mapOps.AgeFdbEntries(maxAgeNs, kernel.holds)
 	if err != nil {
 		w.logger.Warn("FDB aging error", zap.Error(err))
 		return
 	}
-	w.noteFdbMapUsage(entries)
+	w.noteFdbMapUsage()
 	w.withdrawAged(aged)
 }
 
-// noteFdbMapUsage records how full the ageing pass counted fdb_map. It logs a
-// warning when the map first fills, and an info when room comes back, never
-// once per MAC or per pass. capacity is max_entries, the value of
-// settings.entries.fdb.capacity.
-func (w *FDBWatcher) noteFdbMapUsage(entries int) {
-	capacity := w.mapOps.FdbMapCapacity()
+// Read the latest observation inside the logging lock. An ageing pass
+// returning late must not announce room after a newer refused insert.
+func (w *FDBWatcher) noteFdbMapUsage() {
+	w.fdbFullMu.Lock()
+	defer w.fdbFullMu.Unlock()
+	entries, capacity, seq := w.mapOps.FdbMapUsage()
 	if capacity <= 0 {
 		return
 	}
-	w.noteFdbFull(entries >= capacity, entries, capacity)
+	if seq != w.fdbRefusalSeq {
+		w.fdbRefusalSeq = seq
+		w.logFdbUsageLocked(-1, capacity)
+	}
+	if entries >= 0 {
+		w.logFdbUsageLocked(entries, capacity)
+	}
 }
 
-// noteFdbFull logs a change of the fdb_map full state. When full, new MACs
-// cannot be installed, so they are flooded rather than learned and advertised;
-// resizing pinned maps requires a rebuild. entries is below
-// zero when nothing measured it (a bridge sync that was refused): the log then
-// gives only the capacity.
-func (w *FDBWatcher) noteFdbFull(full bool, entries, capacity int) {
-	w.fdbFullMu.Lock()
-	changed := full != w.fdbFull
-	w.fdbFull = full
-	w.fdbFullMu.Unlock()
-	if !changed {
+func (w *FDBWatcher) logFdbUsageLocked(entries, capacity int) {
+	full := entries < 0 || entries >= capacity
+	if full == w.fdbFull {
 		return
 	}
+	w.fdbFull = full
 	fields := []zap.Field{zap.Int("capacity", capacity)}
 	if entries >= 0 {
 		fields = append(fields, zap.Int("entries", entries))
@@ -1043,12 +1043,7 @@ func (w *FDBWatcher) syncAndNotify(sinks []MACSink, bdID uint16, mac net.Hardwar
 	local, err := w.learnLocal(bdID, mac, uint32(linkIndex), claim)
 	if err != nil {
 		if errors.Is(err, unix.E2BIG) {
-			// fdb_map is full, so this MAC is not learned, never advertised,
-			// and its frames keep flooding. Say so once: the ageing pass
-			// reports the same state from its count.
-			if capacity := w.mapOps.FdbMapCapacity(); capacity > 0 {
-				w.noteFdbFull(true, -1, capacity)
-			}
+			w.noteFdbMapUsage()
 		}
 		w.logger.Debug("Failed to sync FDB entry to BPF map",
 			zap.String("mac", mac.String()), zap.Uint16("bd_id", bdID), zap.Error(err))

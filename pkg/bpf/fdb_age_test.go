@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"errors"
 	"net"
 	"slices"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cilium/ebpf"
+	"golang.org/x/sys/unix"
 )
 
 // fdbAgeMaps returns a MapOperations whose FDB and FDB owner maps are
@@ -87,12 +89,9 @@ func TestAgeFdbEntries(t *testing.T) {
 		}
 		return true
 	}
-	got, scanned, err := m.ageFdbEntries(uint64(time.Second), scope)
+	got, err := m.ageFdbEntries(uint64(time.Second), scope)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if scanned != len(entries) {
-		t.Errorf("scanned %d entries, want %d", scanned, len(entries))
 	}
 	var names []string
 	for _, a := range got {
@@ -126,7 +125,7 @@ func TestAgeFdbEntries(t *testing.T) {
 	if err := fdb.Put(&k, &FdbEntry{LastSeen: old}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, err := m.ageFdbEntries(uint64(time.Second), nil); err != nil || len(got) != 2 {
+	if got, err := m.ageFdbEntries(uint64(time.Second), nil); err != nil || len(got) != 2 {
 		t.Errorf("nil scope: %v (%v), want entries 6 and 20", got, err)
 	}
 }
@@ -145,7 +144,7 @@ func TestAgeFdbEntriesErrors(t *testing.T) {
 	if err := owners.Put(&k, make([]byte, owners.ValueSize())); err != nil {
 		t.Fatal(err)
 	}
-	got, _, err := m.ageFdbEntries(uint64(time.Second), nil)
+	got, err := m.ageFdbEntries(uint64(time.Second), nil)
 	if err == nil || got == nil || len(got) != 0 {
 		t.Errorf("owner read failure: %v (%v), want an empty list and the error", got, err)
 	}
@@ -158,8 +157,46 @@ func TestAgeFdbEntriesErrors(t *testing.T) {
 	if err := fdb.Put(&k, make([]byte, fdb.ValueSize())); err != nil {
 		t.Fatal(err)
 	}
-	got, _, err = m.ageFdbEntries(uint64(time.Second), nil)
+	got, err = m.ageFdbEntries(uint64(time.Second), nil)
 	if err == nil || !strings.HasPrefix(err.Error(), "failed to iterate fdb map: ") || got != nil {
 		t.Errorf("scan failure: %v (%v), want nil and the iterate error", got, err)
+	}
+}
+
+func TestFdbMapUsageAfterAgeing(t *testing.T) {
+	m, fdb, _ := fdbAgeMaps(t, newXDPTestHelper(t), false, false)
+	capacity := int(fdb.MaxEntries())
+	for i := range capacity {
+		k := fdbAgeKey(byte(i))
+		e := FdbEntry{IsStatic: 1}
+		if i == 0 {
+			e = FdbEntry{LastSeen: CurrentKtimeNs() - uint64(10*time.Second)}
+		}
+		if err := fdb.Put(&k, &e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aged, err := m.AgeFdbEntries(uint64(time.Second), nil)
+	entries, limit, _ := m.FdbMapUsage()
+	if limit != capacity {
+		t.Fatalf("capacity %d, want %d", limit, capacity)
+	}
+	if err != nil || len(aged) != 1 || entries != capacity-1 {
+		t.Fatalf("aged %d, remaining %d, err %v, want 1 and %d", len(aged), entries, err, capacity-1)
+	}
+	if _, err := m.LearnFdb(10, aged[0].MAC, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.LearnFdb(10, net.HardwareAddr{2, 0, 0, 0, 1, 0}, 1, false); !errors.Is(err, unix.E2BIG) {
+		t.Fatalf("insert into full map: %v, want E2BIG", err)
+	}
+	if entries, _, seq := m.FdbMapUsage(); entries >= 0 || seq != 1 {
+		t.Fatalf("failed insert left a stale count of %d", entries)
+	}
+	if _, err := m.AgeLocalFdbEntries(0, func(uint16) bool { return true }, nil); err != nil {
+		t.Fatal(err)
+	}
+	if entries, _, seq := m.FdbMapUsage(); entries != capacity-1 || seq != 1 {
+		t.Fatalf("later walk: entries %d, refusal sequence %d, want %d and 1", entries, seq, capacity-1)
 	}
 }
