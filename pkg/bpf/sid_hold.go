@@ -509,6 +509,9 @@ func (m *MapOperations) writeSidInstall(p *sidInstall, entry *SidFunctionEntry) 
 			m.sidLog().Warn("SID identity not written; the SID is unknown", zap.String("prefix", lpmKeyV6ToString(p.key)), zap.Error(err))
 		}
 	}
+	if p.owner != OwnerBuiltin && !p.live {
+		m.warnShadowedServiceLocked(p.key)
+	}
 	return nil
 }
 
@@ -632,6 +635,7 @@ func (m *MapOperations) holdSidLocked(key *LpmKeyV6, cur SidFunctionEntry) (gone
 	if err != nil {
 		return false, fmt.Errorf("hold SID function entry: %w", err)
 	}
+	m.forgetReplaceServiceLocked(key)
 	m.sidHolds[*key] = m.sidNow().Add(m.sidHoldTime)
 	// H15: under the SID lock, the marker write that just succeeded is the
 	// read of the entry; it no longer refers to this index.

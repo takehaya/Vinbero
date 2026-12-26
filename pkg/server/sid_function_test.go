@@ -2177,3 +2177,27 @@ func TestAddLocatorAndClaim_InvokesOnClaimedSID(t *testing.T) {
 		t.Fatalf("uSID onClaimedSID got %v, want [%s]", claimed, wantUSID)
 	}
 }
+
+func TestAddLocatorAndClaimReplaceServicePrefix(t *testing.T) {
+	objs, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Skipf("BPF collection load failed (needs sudo): %v", err)
+	}
+	t.Cleanup(func() { _ = objs.Close() })
+	m := locator.NewManager()
+	ops := bpf.NewMapOperations(objs)
+	s := NewSidFunctionServer(ops, nil, m, nil)
+	for prefix, owner := range map[string]bpf.OwnerTag{"fd00:1:1:10::/64": bpf.OwnerBuiltin, "fd00:1:1:11::/64": bpf.OwnerRPC} {
+		if err := ops.CreateSidFunction(prefix, &bpf.SidFunctionEntry{Action: uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4)}, bpf.NewSidAuxL3Vrf(10), owner); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var claimed []netip.Addr
+	s.SetOnClaimedSID(func(sid netip.Addr) { claimed = append(claimed, sid) })
+	if err := s.AddLocatorAndClaim(&locator.Locator{Name: "r", Prefix: netip.MustParsePrefix("fd00:1:1::/48"), BlockLen: 32, NodeLen: 16, FunctionLen: 16, Behavior: locator.BehaviorReplaceCSID, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe}); err != nil {
+		t.Fatal(err)
+	}
+	if len(claimed) != 1 || claimed[0].String() != "fd00:1:1:10::" {
+		t.Fatalf("claimed %v", claimed)
+	}
+}

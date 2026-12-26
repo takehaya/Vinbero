@@ -683,21 +683,51 @@ func evpnAdTrigger(rd, esi string, etag uint32) string {
 	return fmt.Sprintf("rd=%s esi=%s etag=%d", rd, esi, etag)
 }
 
-// evpnL2SIDAttrs returns the SID Structure and optional REPLACE-C-SID endpoint
-// behavior for an EVPN L2 route's service SID. A receiver takes the
-// advertising PE's outer source from the locator length in the structure, and
-// assumes /48 without one. End.DT2U and End.DT2M carry no argument, so
-// ArgumentLen is 0 as for End.DT4 / End.DT6.
+// Operator routes do not install SIDs. Only advertise an argument when
+// the matching service prefix is already present, including on replay.
+func serviceStructure(sids SidFunctionReader, loc locator.Locator, sid string, behavior uint16) bgp.SIDStructure {
+	st := bgp.ServiceSIDStructure(loc)
+	if st.ArgumentLen == 0 {
+		return st
+	}
+	reader, ok := sids.(interface {
+		GetSidFunctionExact(string) (*bpf.SidFunctionEntry, bool, error)
+	})
+	if addr, err := netip.ParseAddr(sid); ok && err == nil {
+		p := loc.FunctionRange(addr)
+		entry, found, err := reader.GetSidFunctionExact(p.String())
+		if err == nil && found && entry != nil && matchesService(entry.Action, behavior) {
+			if _, all := bpf.ServiceSIDMatches(sids, addr, loc.NodeLen+loc.FunctionLen, *entry); p.Addr() == addr && all {
+				return st
+			}
+		}
+	}
+	st.ArgumentLen = 0
+	return st
+}
+
+func matchesService(action uint8, behavior uint16) bool {
+	switch behavior {
+	case bgp.BehaviorEndDT4ReplaceCSID:
+		return action == uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT4)
+	case bgp.BehaviorEndDT6ReplaceCSID:
+		return action == uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT6)
+	case bgp.BehaviorEndDT46ReplaceCSID:
+		return action == uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT46)
+	case bgp.BehaviorEndDT2UReplaceCSID:
+		return action == uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2)
+	case bgp.BehaviorEndDT2MReplaceCSID:
+		return action == uint8(v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_DT2M)
+	}
+	return false
+}
+
 func (s *BgpRouteServer) evpnL2SIDAttrs(sid string, replaceBehavior uint16) (bgp.SIDStructure, uint16) {
 	loc, ok := locatorOfSIDString(sid, s.locators)
 	if !ok {
 		return bgp.SIDStructure{}, 0
 	}
-	st := bgp.SIDStructure{
-		LocatorBlockLen: loc.BlockLen,
-		LocatorNodeLen:  loc.NodeLen,
-		FunctionLen:     loc.FunctionLen,
-	}
+	st := serviceStructure(s.layout.sids, loc, sid, replaceBehavior)
 	if loc.Behavior == locator.BehaviorReplaceCSID {
 		return st, replaceBehavior
 	}
@@ -713,19 +743,13 @@ func (s *BgpRouteServer) populateEvpnMacSIDAttrs(route *bgp.EVPNRoute) {
 	if !ok {
 		return
 	}
-	route.L3SIDStructure = bgp.SIDStructure{
-		LocatorBlockLen: loc.BlockLen,
-		LocatorNodeLen:  loc.NodeLen,
-		FunctionLen:     loc.FunctionLen,
+	if route.L3EndpointBehavior == 0 && loc.Behavior == locator.BehaviorReplaceCSID {
+		route.L3EndpointBehavior = bgp.BehaviorEndDT6ReplaceCSID
+		if ip, err := netip.ParseAddr(route.IPAddr); err == nil && ip.Unmap().Is4() {
+			route.L3EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
+		}
 	}
-	if route.L3EndpointBehavior != 0 || loc.Behavior != locator.BehaviorReplaceCSID {
-		return
-	}
-	if ip, err := netip.ParseAddr(route.IPAddr); err == nil && ip.Unmap().Is4() {
-		route.L3EndpointBehavior = bgp.BehaviorEndDT4ReplaceCSID
-		return
-	}
-	route.L3EndpointBehavior = bgp.BehaviorEndDT6ReplaceCSID
+	route.L3SIDStructure = serviceStructure(s.layout.sids, loc, route.L3SRv6SID, route.L3EndpointBehavior)
 }
 
 func (s *BgpRouteServer) BgpAdvertiseEvpnPrefix(

@@ -239,16 +239,20 @@ func (s *MupServer) appendUnrestored(rec netresource.ManagedMupRoute) {
 
 // fillMUPSIDStructure returns the SID Structure mr is advertised with: the
 // locator layout of its SID, with the function and argument of the interwork
-// function for an ISD (isdSIDStructure) and no argument for a DSD, whose
-// End.DT4 / End.DT6 / End.DT46 takes none (RFC 9252 §3.2.1.1).
+// function for an ISD (isdSIDStructure) and the installed End.DT
+// service layout for a DSD.
 func fillMUPSIDStructure(mr bgp.MUPRoute, locators *locator.Manager, layout mupSIDLayout) bgp.SIDStructure {
 	if !mr.SIDStructure.IsZero() {
 		return mr.SIDStructure
 	}
-	st := sidStructureFromLocators(mr.SRv6SID, locators)
 	if mr.Type == bgp.MUPRouteTypeDSD {
-		st.ArgumentLen = 0
+		loc, ok := locatorOfSIDString(mr.SRv6SID, locators)
+		if !ok {
+			return bgp.SIDStructure{}
+		}
+		return serviceStructure(layout.sids, loc, mr.SRv6SID, mr.EndpointBehavior)
 	}
+	st := sidStructureFromLocators(mr.SRv6SID, locators)
 	if mr.Type != bgp.MUPRouteTypeISD || st.IsZero() || layout.sids == nil {
 		return st
 	}

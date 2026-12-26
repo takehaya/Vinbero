@@ -126,7 +126,7 @@ func TestMarkInstalledSIDs(t *testing.T) {
 func stale(s *InstalledSIDs) []string {
 	var out []string
 	for sid := range s.stale {
-		out = append(out, sid.String())
+		out = append(out, sid.Addr().String())
 	}
 	slices.Sort(out)
 	return out
@@ -336,5 +336,28 @@ func TestSweepStaleRemovesExporterSIDsOutsideEveryLocator(t *testing.T) {
 	}
 	if free(t, m, 0x10) {
 		t.Fatal("the sweep released function 0x10, which another SID holds")
+	}
+}
+
+func TestSweepStaleBothReplaceKeys(t *testing.T) {
+	m := locator.NewManager()
+	for _, l := range []*locator.Locator{
+		{Name: "outer", Prefix: netip.MustParsePrefix("fd00:1::/32"), BlockLen: 16, NodeLen: 16, FunctionLen: 32, Behavior: locator.BehaviorClassic, ArgumentLen: 64, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe},
+		{Name: "rep", Prefix: netip.MustParsePrefix("fd00:1:1::/48"), BlockLen: 32, NodeLen: 16, FunctionLen: 16, Behavior: locator.BehaviorReplaceCSID, FunctionAutoStart: 0x10, FunctionAutoEnd: 0xfffe},
+	} {
+		if err := m.Add(l); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := newInstalledFake()
+	f.owners["fd00:1:1:10::/128"] = bpf.OwnerBuiltin
+	f.owners["fd00:1:1:10::/64"] = bpf.OwnerBuiltin
+	s := MarkInstalledSIDs(f, m, zap.NewNop())
+	if n := s.SweepStale(); n != 2 {
+		t.Fatalf("swept %d", n)
+	}
+	fn := uint32(0x10010)
+	if _, _, err := m.AllocateSID("outer", &fn); err != nil {
+		t.Fatalf("outer function not released: %v", err)
 	}
 }
