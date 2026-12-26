@@ -110,6 +110,36 @@ Local learning in XDP does not overwrite remote entries. This keeps local learni
 
 For the index ranges of `bd_peer_map` and the number of nodes that fit in one BD (32 remote PEs, 33 nodes in total), see [bum_mode.md](bum_mode.md#flood-slots-and-the-number-of-nodes-in-a-bd). MAC learning rewrites an FDB entry in the same way whether the peer it learned from is in a flood slot or in the unicast range. The only entries it does not rewrite are those the control plane pointed at an Ethernet Segment peer.
 
+## IRB forwarding
+
+In the [RT5 and IRB example](srv6_bgp.md#routing-between-subnets-with-rt5-and-irb), `10.1.0.10` sends a frame for `10.2.0.20` to the gateway MAC of BD 100.
+XDP identifies the BD from the L2 headend circuit and checks the BD and destination MAC against the gateways before looking up the MAC in the FDB.
+A match sends the IP packet to `blue` for routing.
+
+### Symmetric IRB
+
+PE 1 skips the local SID lookup and looks up the destination IP in the L3 headend table of `blue`.
+It uses `10.2.0.20/32` (RT2) if present, otherwise `10.2.0.0/24` (RT5), and encapsulates the IP packet to the End.DT4 SID on PE 2.
+PE 2 decapsulates and looks up the destination in its own FIB for `blue`.
+Since both PEs route the packet, PE 1 needs no FDB for BD 200.
+
+If PE 1 finds no headend route or [a local route takes precedence](vrf.md#connected-prefixes-and-own-addresses), XDP passes the packet to the kernel.
+Once it has decremented the TTL or Hop Limit for encapsulation, a failed tail call to the headend program drops the packet (`PKT_PARSE_DROP`).
+A TTL or Hop Limit of 1 or less before the decrement causes `HOP_LIMIT_DROP`.
+
+### Asymmetric IRB
+
+To route on PE 1 and bridge on PE 2, also configure the destination BD 200 and its SVI on PE 1 and import the RT2s for BD 200.
+PE 1 looks up the egress SVI and destination MAC in the kernel FIB for `blue`.
+For this lookup, asymmetric IRB populates the SVI neighbour table from imported remote MAC+IP routes regardless of `arp_nd_suppression`.
+Enable `arp_nd_suppression` to populate that table with symmetric IRB.
+
+If the egress BD's FDB points to a remote PE and the BD peer exists, XDP decrements the TTL or Hop Limit, rewrites both MAC addresses and encapsulates the frame at L2.
+It passes the frame unchanged to the kernel if the neighbour is unresolved, the FDB entry is missing or local, or the BD peer is missing.
+If the FIB returns unreachable, XDP tries the L3 headend lookup, so it can still use RT5 for an off-link subnet.
+
+In both modes a BD with an IRB gateway uses tc for [BUM forwarding](bum_mode.md) so that ARP and ND reach the kernel bridge.
+
 ## Resource management
 
 Both VRF devices and bridges are managed through the `VrfService` API as facets of a first-class VRF object (see [vrf.md](vrf.md)). Vinbero creates the resources over netlink and persists them in a JSON state file. On restart, Reconcile restores the state, and at boot the resources are seeded into the VRF objects as facets.

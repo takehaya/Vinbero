@@ -110,6 +110,36 @@ XDP のローカル学習はリモートエントリを上書きしません。E
 
 `bd_peer_map` の index の範囲と、1 BD に入る node 数（リモート PE 32 台、計 33 node）は [bum_mode.md](bum_mode.md#flood-slot-と-bd-の-node-数) を参照してください。MAC 学習は、学習先の peer が flood slot でも unicast の範囲でも同じように FDB エントリを書き換えます。書き換えないのは、制御プレーンが Ethernet Segment の peer を指したエントリだけです。
 
+## IRB の転送
+
+[RT5 と IRB の設定例](srv6_bgp.md#rt5-と-irb-で-subnet-間をルーティングする) で、`10.1.0.10` が `10.2.0.20` に送る frame の宛先 MAC は、BD 100 の gateway の MAC です。
+XDP は L2 headend 回線で BD を特定し、BD と宛先 MAC の組が gateway に一致すると、宛先 MAC を FDB で引く前に IP packet を `blue` でルーティングします。
+
+### 対称 IRB
+
+PE 1 は local SID の検索を飛ばし、`blue` の L3 headend table で宛先 IP を引きます。
+`10.2.0.20/32` (RT2) があればその経路を、なければ `10.2.0.0/24` (RT5) を使い、PE 2 の End.DT4 に向けて IP packet を encap します。
+PE 2 は decap して自分の `blue` の FIB で宛先を引きます。
+両 PE がそれぞれ IP を引くので、PE 1 は BD 200 の FDB を必要としません。
+
+PE 1 で headend 経路が見つからないときや、[ローカルの経路が優先されるとき](vrf.md#connected-prefix-と自分のアドレス) は、XDP は packet を kernel に渡します。
+一方、encap のために TTL または Hop Limit を 1 減らした後に headend への tail call が失敗すると、packet を破棄します (`PKT_PARSE_DROP`)。
+減らす前の値が 1 以下なら `HOP_LIMIT_DROP` です。
+
+### 非対称 IRB
+
+PE 1 でルーティングし、PE 2 で bridge するには、PE 1 にも宛先の BD 200 とその SVI を用意し、BD 200 の RT2 を取り込みます。
+PE 1 は `blue` の kernel FIB を引いて出口の SVI と宛先 MAC を求めます。
+そのため、非対称 IRB では `arp_nd_suppression` の設定にかかわらず、取り込んだリモートの MAC+IP を SVI の neighbour table に登録します。
+対称 IRB でこの登録を行うには `arp_nd_suppression` を有効にします。
+
+出口の BD の FDB がリモートの PE を指し、その BD peer があれば、XDP は TTL または Hop Limit を 1 減らして送信元と宛先の MAC を書き換え、frame を L2 で encap します。
+neighbour が未解決のときや、FDB に宛先がない、宛先がローカル、BD peer がないときは、frame を変更せず kernel に渡します。
+FIB が unreachable を返すと、L3 headend の検索に進むため、直接接続していない subnet へは RT5 を使えます。
+
+どちらの方式でも、IRB gateway を持つ BD の [BUM 転送](bum_mode.md) には tc を使います。
+gateway の ARP と ND を kernel bridge に届けるためです。
+
 ## リソース管理
 
 VRF device も Bridge も `VrfService` API で、一級 VRF オブジェクトの facet として管理します ([vrf.md](vrf.md) 参照)。Vinbero が netlink でリソースを作成し、JSON状態ファイルで永続化します。再起動時にはReconcileで状態を復元し、boot 時に VRF オブジェクトへ facet として seed されます。
