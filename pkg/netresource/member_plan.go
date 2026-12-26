@@ -215,7 +215,7 @@ func (m *ResourceManager) enslavePorts(plan *memberPlan, master netlink.Link) (u
 			plan.ports = append(plan.ports, p)
 			continue
 		}
-		err := enslave(p.link, master, !p.runtime)
+		err := m.enslave(p.link, master, !p.runtime)
 		if err != nil && p.runtime {
 			m.warnRuntimeNotEnslaved(master.Attrs().Name, p.name, err)
 			continue // it had no master to give it back to
@@ -232,15 +232,16 @@ func (m *ResourceManager) enslavePorts(plan *memberPlan, master netlink.Link) (u
 	return undo, nil
 }
 
-// restoreMaster gives a port back the master it had when it was resolved. A
-// failure is logged: the caller already returns the error that led here.
+// restoreMaster gives a port back the master it had when it was resolved,
+// with its configured IPv6 addresses (keepIPv6Addrs). A failure is logged:
+// the caller already returns the error that led here.
 func (m *ResourceManager) restoreMaster(p memberPort) {
-	var err error
-	if prev := p.link.Attrs().MasterIndex; prev != 0 {
-		err = netlink.LinkSetMasterByIndex(p.link, prev)
-	} else {
-		err = netlink.LinkSetNoMaster(p.link)
-	}
+	err := m.keepIPv6Addrs(p.link, func() error {
+		if prev := p.link.Attrs().MasterIndex; prev != 0 {
+			return netlink.LinkSetMasterByIndex(p.link, prev)
+		}
+		return netlink.LinkSetNoMaster(p.link)
+	})
 	if err != nil {
 		m.logger.Warn("cannot give a member port back to the master it had before a failed create",
 			zap.String("member", p.name), zap.Int("master_ifindex", p.link.Attrs().MasterIndex), zap.Error(err))
