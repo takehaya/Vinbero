@@ -367,3 +367,65 @@ func TestSRPolicyTable_DeleteFailureIsLoggedOnceAcrossGC(t *testing.T) {
 		t.Errorf("retryFailed after recovery = %d, want 0", n)
 	}
 }
+
+// A session may stop asking for a write before it succeeds. A subsequent
+// attempt is a new failure even if it returns the same error.
+func TestMUPFailureAfterDeferralIsLoggedAgain(t *testing.T) {
+	const rd = "65100:2"
+	for _, tc := range []struct {
+		name, msg string
+		event     bgp.RouteEvent
+	}{
+		{"downlink", "install MUP T1ST headend", dupT1ST(rd, 2, false)},
+		{"uplink", "install MUP T2ST gate", dupT2ST(rd, false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dp := newMUPOwnedUplinkFake()
+			d := newDupRDApplier(t, dp)
+			if tc.name == "downlink" {
+				d.Apply(dupT1ST(rd, 1, false))
+			}
+			dp.createErr = errors.New("headend map busy")
+			d.Apply(tc.event)
+			if n := errorLogs(d.logs, tc.msg); n != 1 {
+				t.Fatalf("first failure logged %d times, want 1", n)
+			}
+			noSID := tc.event
+			route := *noSID.MUP
+			route.SRv6SID = ""
+			noSID.MUP = &route
+			d.Apply(noSID)
+			if err := d.ReconcileTracked(); err != nil || len(dp.v4created) != 0 {
+				t.Fatalf("session did not settle without a SID: %v, entries %v", err, dp.v4created)
+			}
+			d.Apply(tc.event)
+			if n := errorLogs(d.logs, tc.msg); n != 2 {
+				t.Errorf("logged %d failures across deferral, want 2", n)
+			}
+		})
+	}
+}
+
+func TestMUPFailureAfterStandbyIsLoggedAgain(t *testing.T) {
+	dp := newMUPOwnedUplinkFake()
+	d := newDupRDApplier(t, dp)
+	dp.createErr = errors.New("headend map busy")
+	d.Apply(dupT1ST("65100:2", 2, false))
+	const msg = "install MUP T1ST headend"
+	if n := errorLogs(d.logs, msg); n != 1 {
+		t.Fatalf("first failure logged %d times, want 1", n)
+	}
+	dp.createErr = nil
+	d.Apply(dupT1ST("65100:1", 1, false))
+	if err := d.ReconcileTracked(); err != nil {
+		t.Fatal(err)
+	}
+	if _, teid := downlinkTEID(t, dp.fakeHeadend); teid != 1 {
+		t.Fatalf("installed TEID %d, want the other session's 1", teid)
+	}
+	dp.createErr = errors.New("headend map busy")
+	d.Apply(dupT1ST("65100:1", 1, true))
+	if n := errorLogs(d.logs, msg); n != 2 {
+		t.Errorf("logged %d errors across standby, want 2", n)
+	}
+}
