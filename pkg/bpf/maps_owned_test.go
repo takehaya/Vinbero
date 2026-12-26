@@ -94,6 +94,19 @@ func TestOwnedMupUplink(t *testing.T) {
 	if err != nil || len(inventory) != 1 {
 		t.Fatalf("restart inventory %v %v", inventory, err)
 	}
+	entries, err := restarted.ListMupUplinkV4()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("uplinks: %v, %v", entries, err)
+	}
+	for k := range inventory {
+		if _, ok := entries[k]; !ok {
+			t.Fatal("missing exact uplink")
+		}
+		k.Teid[3]++
+		if _, ok := entries[k]; ok {
+			t.Fatal("covering prefix matched a different TEID")
+		}
+	}
 	if err := m.objs.MupUplinkV4Map.Freeze(); err != nil {
 		t.Fatal(err)
 	}

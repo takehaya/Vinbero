@@ -105,6 +105,22 @@ func (m *MapOperations) CreateMupUplinkV4Owned(instance uint32, endpoint string,
 	value.GroupId = EcmpGroupNone
 	return putControlEntry(m.objs.MupUplinkV4Map, m.mupUplinkV4Owners, key, &value, owner, true, m)
 }
+
+// ListMupUplinkV4 returns the exact keys and values in one walk of the trie.
+// Looking up a missing key can return a covering TEID prefix.
+func (m *MapOperations) ListMupUplinkV4() (map[MupUplinkV4Key]HeadendEntry, error) {
+	m.controlLifecycle.Lock()
+	defer m.controlLifecycle.Unlock()
+	entries := map[MupUplinkV4Key]HeadendEntry{}
+	var k MupUplinkV4Key
+	var e HeadendEntry
+	it := m.objs.MupUplinkV4Map.Iterate()
+	for it.Next(&k, &e) {
+		entries[k] = e
+	}
+	return entries, it.Err()
+}
+
 func (m *MapOperations) DeleteMupUplinkV4Owned(instance uint32, endpoint string, teid uint32, bits uint8, owner OwnerTag) error {
 	key, err := buildMupUplinkV4Key(instance, endpoint, teid, bits)
 	if err != nil {
