@@ -221,3 +221,62 @@ func TestMupT2STBatchChecksEachSuppliedTEID(t *testing.T) {
 		run(1) // Only 2/32 remains.
 	}
 }
+
+type countingMUPController struct {
+	fakeMUPController
+	rdCalls int
+}
+
+func (c *countingMUPController) CanonicalRD(rd string) (string, error) {
+	c.rdCalls++
+	return rd, nil
+}
+
+// TEID 0 can match every length. Count the RD conversions to catch a
+// scan of either service's unrestored list for each candidate length.
+func TestMupT2STMissScansUnrestoredOnce(t *testing.T) {
+	ctx := t.Context()
+	adv := &countingMUPController{}
+	s := NewMupServer(adv, mupTestNH, 0, nil, nil)
+	bs := NewBgpRouteServer(&fakeAdvertiser{}, nil, nil, adv, nil, nil)
+	s.SetConflictCheck(bs.HasMupRoute)
+	bs.SetMupConflictCheck(s.HasRoute)
+	routes := []*v1.BgpMupRoute{{RouteType: "t2st", Rd: "65000:1", Endpoint: "192.0.2.1", TeidLen: 32}}
+	check := func(want string) {
+		t.Helper()
+		limit := 1 + len(s.unrestored) + len(bs.persist.unrestored.Mup)
+		verify := func(rpc string, errs []*v1.OperationError) {
+			t.Helper()
+			if adv.rdCalls > limit {
+				t.Errorf("%s: %d RD conversions, want at most %d", rpc, adv.rdCalls, limit)
+			}
+			if (want == "" && len(errs) != 0) || (want != "" && (len(errs) != 1 || !strings.Contains(errs[0].Reason, want))) {
+				t.Errorf("%s: errors %v, want %q", rpc, errs, want)
+			}
+		}
+		adv.rdCalls = 0
+		m, err := s.MupDelete(ctx, connect.NewRequest(&v1.MupDeleteRequest{Routes: routes}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify("MupDelete", m.Msg.Errors)
+		adv.rdCalls = 0
+		w, err := bs.BgpWithdrawMup(ctx, connect.NewRequest(&v1.BgpWithdrawMupRequest{Routes: routes}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify("BgpWithdrawMup", w.Msg.Errors)
+	}
+	check("")
+	rec := netresource.ManagedMupRoute{RouteType: "t2st", RD: "65000:1", Endpoint: "192.0.2.1", TEID: 1, TEIDLen: 32}
+	s.unrestored = []netresource.ManagedMupRoute{rec}
+	rec.TEID = 2
+	bs.persist.unrestored.Mup = []netresource.ManagedMupRoute{rec}
+	check("")
+	rec.TEID, rec.TEIDLen = 0, 24
+	bs.persist.unrestored.Mup = append(bs.persist.unrestored.Mup, rec)
+	check("teid_len 24")
+	rec.TEIDLen = 16
+	s.unrestored = append(s.unrestored, rec)
+	check("teid_len 16")
+}

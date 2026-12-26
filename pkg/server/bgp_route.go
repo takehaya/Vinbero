@@ -33,7 +33,7 @@ type BgpRouteServer struct {
 	layout                mupSIDLayout
 	opMu                  *sync.Mutex
 	persist               *bgpRoutePersistence
-	mupConflictCheck      func(mupLocalKey) bool
+	mupConflictCheck      func(mupLocalKey, *t2stLengths) bool
 	srPolicyConflictCheck func(uint32, netip.Addr) bool
 	// mupFollowing holds the advertised MUP routes whose route targets
 	// follow their binding (FollowBindingRouteTargets). Guarded by opMu.
