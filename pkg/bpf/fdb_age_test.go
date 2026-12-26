@@ -87,9 +87,12 @@ func TestAgeFdbEntries(t *testing.T) {
 		}
 		return true
 	}
-	got, err := m.ageFdbEntries(uint64(time.Second), scope)
+	got, scanned, err := m.ageFdbEntries(uint64(time.Second), scope)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if scanned != len(entries) {
+		t.Errorf("scanned %d entries, want %d", scanned, len(entries))
 	}
 	var names []string
 	for _, a := range got {
@@ -123,7 +126,7 @@ func TestAgeFdbEntries(t *testing.T) {
 	if err := fdb.Put(&k, &FdbEntry{LastSeen: old}); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := m.ageFdbEntries(uint64(time.Second), nil); err != nil || len(got) != 2 {
+	if got, _, err := m.ageFdbEntries(uint64(time.Second), nil); err != nil || len(got) != 2 {
 		t.Errorf("nil scope: %v (%v), want entries 6 and 20", got, err)
 	}
 }
@@ -142,7 +145,7 @@ func TestAgeFdbEntriesErrors(t *testing.T) {
 	if err := owners.Put(&k, make([]byte, owners.ValueSize())); err != nil {
 		t.Fatal(err)
 	}
-	got, err := m.ageFdbEntries(uint64(time.Second), nil)
+	got, _, err := m.ageFdbEntries(uint64(time.Second), nil)
 	if err == nil || got == nil || len(got) != 0 {
 		t.Errorf("owner read failure: %v (%v), want an empty list and the error", got, err)
 	}
@@ -155,7 +158,7 @@ func TestAgeFdbEntriesErrors(t *testing.T) {
 	if err := fdb.Put(&k, make([]byte, fdb.ValueSize())); err != nil {
 		t.Fatal(err)
 	}
-	got, err = m.ageFdbEntries(uint64(time.Second), nil)
+	got, _, err = m.ageFdbEntries(uint64(time.Second), nil)
 	if err == nil || !strings.HasPrefix(err.Error(), "failed to iterate fdb map: ") || got != nil {
 		t.Errorf("scan failure: %v (%v), want nil and the iterate error", got, err)
 	}

@@ -23,7 +23,7 @@ func TestAgeFdbEntriesKeep(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	aged, err := h.mapOps.AgeFdbEntries(1e9, func(k FdbKey) bool {
+	aged, _, err := h.mapOps.AgeFdbEntries(1e9, func(k FdbKey) bool {
 		m := net.HardwareAddr(k.Mac[:]).String()
 		return m == held.String() || m == remote.String()
 	})

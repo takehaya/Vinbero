@@ -1007,10 +1007,20 @@ func (s *BumDevmapSync) keepNeighsLocked(bd uint16, slots []bumSlot, seen map[st
 			}
 			seen[key] = struct{}{}
 			if err := s.keepNeigh(up.Ifindex, up.Nexthop); err != nil {
+				// Warn once when a next hop first fails, not on every rebuild
+				// that retries it, and say when it resolves again: frames to
+				// an unresolved next hop are flooded or dropped.
+				if _, marked := s.markFailed[key]; !marked {
+					s.logger.Warn("xdp BUM: cannot keep a flood slot's next hop resolved; frames to it are flooded or dropped until it resolves",
+						zap.Uint16("bd_id", bd), zap.Uint16("index", sl.index),
+						zap.String("next_hop", key), zap.Error(err))
+				}
 				s.markFailed[key] = 0
-				s.logger.Debug("xdp BUM: cannot keep a flood slot's next hop resolved",
-					zap.Uint16("bd_id", bd), zap.Uint16("index", sl.index), zap.Error(err))
 				continue
+			}
+			if _, marked := s.markFailed[key]; marked {
+				s.logger.Info("xdp BUM: a flood slot's next hop is kept resolved again",
+					zap.Uint16("bd_id", bd), zap.String("next_hop", key))
 			}
 			delete(s.markFailed, key)
 		}

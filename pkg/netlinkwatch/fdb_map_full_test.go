@@ -1,0 +1,88 @@
+package netlinkwatch
+
+import (
+	"net"
+	"testing"
+
+	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
+	"golang.org/x/sys/unix"
+)
+
+const fdbFullLog = "FDB map is full"
+
+// fullTestWatcher is a watcher whose ageing passes run (a tc-mode bridge is
+// registered) and whose logs are captured.
+func fullTestWatcher(ops *fakeFdbMapOps, capacity int) (*FDBWatcher, *observer.ObservedLogs) {
+	core, logs := observer.New(zapcore.InfoLevel)
+	ops.capacity = capacity
+	return &FDBWatcher{
+		mapOps:    ops,
+		logger:    zap.New(core),
+		allowed:   map[int]uint16{5: 10},
+		neighList: func(int, int) ([]netlink.Neigh, error) { return nil, nil },
+		done:      make(chan struct{}),
+	}, logs
+}
+
+// A count at capacity warns once, not on every ageing pass, and the room that
+// comes back is logged once; the map filling again warns again.
+func TestFdbMapFullWarnsOnceAndLogsRoomAgain(t *testing.T) {
+	ops := &fakeFdbMapOps{entries: 4}
+	w, logs := fullTestWatcher(ops, 4)
+	w.ageLocal(uint64(localAgingDefault))
+	w.ageLocal(uint64(localAgingDefault))
+	if n := logs.FilterMessageSnippet(fdbFullLog).Len(); n != 1 {
+		t.Fatalf("warned %d times while full, want 1", n)
+	}
+	if got := logs.FilterMessageSnippet(fdbFullLog).All()[0].ContextMap()["entries"]; got != int64(4) {
+		t.Errorf("warning entry count = %v, want the 4 the pass counted", got)
+	}
+
+	ops.entries = 3
+	w.ageLocal(uint64(localAgingDefault))
+	if n := logs.FilterMessageSnippet("has room again").Len(); n != 1 {
+		t.Fatalf("logged room %d times, want 1", n)
+	}
+
+	ops.entries = 4
+	w.ageLocal(uint64(localAgingDefault))
+	if n := logs.FilterMessageSnippet(fdbFullLog).Len(); n != 2 {
+		t.Fatalf("warned %d times after filling again, want 2", n)
+	}
+}
+
+// The default ageing pass (settings.fdb_aging_seconds) reports the same.
+func TestFdbMapFullFromTheDefaultAgeingPass(t *testing.T) {
+	ops := &fakeFdbMapOps{entries: 4}
+	w, logs := fullTestWatcher(ops, 4)
+	w.ageAndWithdraw(1e9)
+	if n := logs.FilterMessageSnippet(fdbFullLog).Len(); n != 1 {
+		t.Fatalf("the default ageing pass warned %d times about a full map, want 1", n)
+	}
+}
+
+// A bridge sync the full map refused (E2BIG) warns once, however many MACs it
+// turns away; another error stays at debug.
+func TestFdbMapFullFromBridgeSyncWarnsOnce(t *testing.T) {
+	ops := &fakeFdbMapOps{createErr: unix.E2BIG}
+	w, logs := fullTestWatcher(ops, 1024)
+	mac := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	w.syncAndNotify(nil, 10, mac, 1, false)
+	w.syncAndNotify(nil, 10, net.HardwareAddr{2, 0, 0, 0, 0, 2}, 1, false)
+	warns := logs.FilterMessageSnippet(fdbFullLog).All()
+	if len(warns) != 1 {
+		t.Fatalf("warned %d times for a full map, want 1", len(warns))
+	}
+	if _, ok := warns[0].ContextMap()["entries"]; ok {
+		t.Errorf("the bridge-sync warning reports an entry count nothing measured: %v", warns[0].ContextMap())
+	}
+
+	ops.createErr = unix.ENOMEM
+	w.syncAndNotify(nil, 10, mac, 1, false)
+	if n := logs.FilterMessageSnippet(fdbFullLog).Len(); n != 1 {
+		t.Fatalf("other errors changed the full-state log count to %d, want 1", n)
+	}
+}

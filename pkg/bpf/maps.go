@@ -3918,13 +3918,16 @@ type AgedFdbEntry struct {
 // AgeFdbEntries deletes dynamic FDB entries older than maxAgeNs nanoseconds.
 // Static entries (is_static=1) and entries with last_seen=0 are never aged out.
 // It returns the entries actually deleted so the caller can withdraw their RT2
-// advertisements; len() is the number deleted. BPF timestamps are best-effort
-// refreshes independent of the forwarding identity. The second lookup avoids
-// deleting entries already observed as fresh; refresh-versus-delete is not atomic.
+// advertisements; len() is the number deleted. It also returns entries, the
+// number of entries fdb_map held when it scanned, so a caller can tell a full
+// map from a nearly empty one without a second walk. BPF timestamps are
+// best-effort refreshes independent of the forwarding identity. The second
+// lookup avoids deleting entries already observed as fresh; refresh-versus-
+// delete is not atomic.
 //
 // keep, when set, leaves the locally learned entries it selects. A remote entry
 // ages regardless, even if its MAC is also kept locally.
-func (m *MapOperations) AgeFdbEntries(maxAgeNs uint64, keep func(FdbKey) bool) ([]AgedFdbEntry, error) {
+func (m *MapOperations) AgeFdbEntries(maxAgeNs uint64, keep func(FdbKey) bool) ([]AgedFdbEntry, int, error) {
 	return m.ageFdbEntries(maxAgeNs, func(k FdbKey, e FdbEntry) bool {
 		return keep == nil || e.IsRemote != 0 || !keep(k)
 	})
@@ -3932,7 +3935,7 @@ func (m *MapOperations) AgeFdbEntries(maxAgeNs uint64, keep func(FdbKey) bool) (
 
 // AgeLocalFdbEntries is AgeFdbEntries restricted to the locally learned
 // entries of the BDs inBD accepts, leaving those keep selects (nil: none).
-func (m *MapOperations) AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(FdbKey) bool) ([]AgedFdbEntry, error) {
+func (m *MapOperations) AgeLocalFdbEntries(maxAgeNs uint64, inBD func(bdID uint16) bool, keep func(FdbKey) bool) ([]AgedFdbEntry, int, error) {
 	return m.ageFdbEntries(maxAgeNs, func(k FdbKey, e FdbEntry) bool {
 		return e.IsRemote == 0 && inBD(k.BdId) && (keep == nil || !keep(k))
 	})
@@ -3952,38 +3955,59 @@ func (m *MapOperations) LocalFdbSeen(bdID uint16, mac net.HardwareAddr, withinNs
 	return e.LastSeen != 0 && e.LastSeen <= now && now-e.LastSeen <= withinNs
 }
 
-func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) ([]AgedFdbEntry, error) {
+func (m *MapOperations) ageFdbEntries(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) ([]AgedFdbEntry, int, error) {
 	m.controlLifecycle.Lock()
 	defer m.controlLifecycle.Unlock()
-	now, toDelete, err := m.agedFdbKeysLocked(maxAgeNs, scope)
+	now, toDelete, entries, err := m.agedFdbKeysLocked(maxAgeNs, scope)
 	if err != nil {
-		return nil, err
+		return nil, entries, err
 	}
 
 	deleted := make([]AgedFdbEntry, 0, len(toDelete))
 	for _, k := range toDelete {
 		aged, ok, err := m.deleteAgedFdbEntryLocked(k, now, maxAgeNs)
 		if err != nil {
-			return deleted, err
+			return deleted, entries, err
 		}
 		if ok {
 			deleted = append(deleted, aged)
 		}
 	}
-	return deleted, nil
+	return deleted, entries, nil
 }
 
 // agedFdbKeysLocked scans the FDB for the dynamic entries older than
 // maxAgeNs that scope (nil: every entry) accepts, and returns them with the
-// time it measured their age against. The caller holds controlLifecycle.
-func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) (uint64, []FdbKey, error) {
+// time it measured their age against and the number of entries the map held.
+// Every entry counts, static and owner-written ones included, as they all take
+// a place in fdb_map. A key deleted during the walk (a scope that mutates it, or
+// a BPF learner working alongside) makes the kernel start the walk over and
+// return some keys again, so the count is of distinct keys, kept in a set that
+// stops growing once capacity is reached: from there the map is full, which is
+// all the caller needs. The caller holds controlLifecycle.
+func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, FdbEntry) bool) (uint64, []FdbKey, int, error) {
 	var key FdbKey
 	var entry FdbEntry
 	iter := m.objs.FdbMap.Iterate()
 
+	capacity := m.FdbMapCapacity()
+	var seen map[FdbKey]struct{}
+	if capacity > 0 {
+		seen = make(map[FdbKey]struct{}, min(capacity, 4096))
+	}
 	now := CurrentKtimeNs()
 	var toDelete []FdbKey
+	entries := 0
 	for iter.Next(&key, &entry) {
+		if seen != nil {
+			if _, dup := seen[key]; !dup {
+				seen[key] = struct{}{}
+				entries++
+				if entries >= capacity {
+					seen = nil // full: the exact count no longer matters
+				}
+			}
+		}
 		if entry.IsStatic != 0 || entry.LastSeen == 0 {
 			continue
 		}
@@ -3995,9 +4019,20 @@ func (m *MapOperations) agedFdbKeysLocked(maxAgeNs uint64, scope func(FdbKey, Fd
 		}
 	}
 	if err := iter.Err(); err != nil {
-		return now, nil, fmt.Errorf("failed to iterate fdb map: %w", err)
+		return now, nil, entries, fmt.Errorf("failed to iterate fdb map: %w", err)
 	}
-	return now, toDelete, nil
+	return now, toDelete, entries, nil
+}
+
+// FdbMapCapacity is max_entries of fdb_map, the value set by
+// settings.entries.fdb.capacity. A count at this many entries means the next
+// insert fails with E2BIG. Zero when the collection has no fdb_map (a test's
+// partial collection).
+func (m *MapOperations) FdbMapCapacity() int {
+	if m.objs == nil || m.objs.FdbMap == nil {
+		return 0
+	}
+	return int(m.objs.FdbMap.MaxEntries())
 }
 
 // deleteAgedFdbEntryLocked deletes the FDB entry k and its owner record if

@@ -12,6 +12,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 )
 
@@ -259,6 +261,42 @@ func TestBumRetriesAFailedNeighbourMark(t *testing.T) {
 	defer mu.Unlock()
 	if marks < 2 {
 		t.Errorf("marked %d times, want the retry to mark again", marks)
+	}
+}
+
+// A next hop that cannot be kept resolved is warned about once, not on every
+// rebuild that retries it, and its recovery is logged once.
+func TestBumWarnsOnceWhenAFloodNextHopCannotBeKept(t *testing.T) {
+	h := newXDPBumHelper(t)
+	up := dummyIfindex(t, "bumw-up")
+	core, logs := observer.New(zapcore.InfoLevel)
+	s := NewBumDevmapSync(h.objs, func(uint16) uint8 { return BumModeXDP }, func(UplinkQuery) (BumUplink, error) {
+		return BumUplink{Ifindex: up, Nexthop: net.ParseIP("fd00::1")}, nil
+	}, zap.New(core))
+	s.retryPoll = 5 * time.Millisecond
+	var markErr error = unix.ENOBUFS
+	s.SetNeighKeeper(func(uint32, net.IP) error { return markErr })
+	h.bumAC(1)
+	createFloodPeer(t, h, 0)
+
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	warns := logs.FilterLevelExact(zapcore.WarnLevel).FilterMessageSnippet("cannot keep a flood slot's next hop resolved")
+	if n := warns.Len(); n != 1 {
+		t.Fatalf("warned %d times while the next hop kept failing, want 1", n)
+	}
+
+	markErr = nil
+	if err := s.SyncAll(); err != nil {
+		t.Fatal(err)
+	}
+	infos := logs.FilterLevelExact(zapcore.InfoLevel).FilterMessageSnippet("kept resolved again")
+	if n := infos.Len(); n != 1 {
+		t.Fatalf("logged the recovery %d times, want 1", n)
 	}
 }
 

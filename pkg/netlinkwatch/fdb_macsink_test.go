@@ -25,6 +25,8 @@ type fakeFdbMapOps struct {
 	onPort    map[uint32][]bpf.FdbKey       // learned local entries per port, for DeleteLearnedFdbOnPorts
 	portErr   error                         // returned by DeleteLearnedFdbOnPorts after its removals
 	full      []uint16                      // returned by RecountLearnedFdb
+	entries   int                           // counted entries of fdb_map, returned by the ageing calls
+	capacity  int                           // FdbMapCapacity
 }
 
 func (f *fakeFdbMapOps) LearnFdb(bdID uint16, mac net.HardwareAddr, _ uint32, _ bool) (bool, error) {
@@ -46,26 +48,26 @@ func (f *fakeFdbMapOps) DeleteLearnedFdb(bdID uint16, mac net.HardwareAddr, _ ui
 	f.gone[mac.String()] = true
 	return nil
 }
-func (f *fakeFdbMapOps) AgeFdbEntries(_ uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {
+func (f *fakeFdbMapOps) AgeFdbEntries(_ uint64, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, int, error) {
 	var out []bpf.AgedFdbEntry
 	for _, a := range f.aged {
 		if a.IsRemote || !keep(bpf.FdbKey{BdId: a.BDID, Mac: [6]byte(a.MAC)}) {
 			out = append(out, a)
 		}
 	}
-	return out, nil
+	return out, f.entries, nil
 }
 func (f *fakeFdbMapOps) LocalFdbSeen(_ uint16, mac net.HardwareAddr, _ uint64) bool {
 	return !f.gone[mac.String()]
 }
-func (f *fakeFdbMapOps) AgeLocalFdbEntries(_ uint64, inBD func(uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {
+func (f *fakeFdbMapOps) AgeLocalFdbEntries(_ uint64, inBD func(uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, int, error) {
 	var out []bpf.AgedFdbEntry
 	for _, a := range f.aged {
 		if !a.IsRemote && inBD(a.BDID) && !keep(bpf.FdbKey{BdId: a.BDID, Mac: [6]byte(a.MAC)}) {
 			out = append(out, a)
 		}
 	}
-	return out, nil
+	return out, f.entries, nil
 }
 func (f *fakeFdbMapOps) ListLocalDynamicFdb(bdID uint16) (map[uint16][]net.HardwareAddr, error) {
 	if bdID == 0 {
@@ -96,6 +98,8 @@ func (f *fakeFdbMapOps) DeleteLearnedFdbOnPorts(lost func(uint32) bool, keep fun
 func (f *fakeFdbMapOps) RecountLearnedFdb() ([]uint16, error) { return f.full, nil }
 
 func (f *fakeFdbMapOps) FdbLearnFull(bdID uint16) bool { return slices.Contains(f.full, bdID) }
+
+func (f *fakeFdbMapOps) FdbMapCapacity() int { return f.capacity }
 
 type macEvent struct {
 	bdID  uint16
