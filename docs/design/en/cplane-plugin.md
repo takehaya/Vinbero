@@ -933,7 +933,8 @@ states all of the plugin's EVPN entries each time.
   composition declares but could not write yet is one of them, and the retry of the
   composition writes that MAC. A kept peer goes together with the owner's FDB entries that
   still point at it. Whatever happens to the replay, they are deleted once the hold after
-  settlement is over. A deletion that fails is tried again every second.
+  settlement is over. A deletion that fails is tried again every second; a kept FDB entry that
+  cannot be deleted keeps only the peer it points at.
 - Until they are deleted, the kept entries are held beside the declared ones, so for that
   time the owner can hold more forwarding entries than `quotas.max_headend_entries` allows.
 - A flush of the owner (unregistration, registering again while running) deletes the kept

@@ -311,7 +311,9 @@ func (s *compositionMaps) sweepRestoredEVPN(owner bpf.OwnerTag) (bool, error) {
 		}
 		rs.removedFdb(k)
 	}
-	if len(errs) == 0 && len(rs.peers) > 0 {
+	// A restored FDB entry that cannot be removed keeps only the peer it
+	// points at (sweepRestoredPeers), not every restored peer.
+	if len(rs.peers) > 0 {
 		n, peerErrs := s.sweepRestoredPeers(owner, rs)
 		removed += n
 		errs = append(errs, peerErrs...)

@@ -543,3 +543,22 @@ func TestFlushRemovesThePeersBesideOneItCannotRemove(t *testing.T) {
 		}
 	}
 }
+
+// A sweep of restored EVPN entries whose removal of one FDB entry fails
+// keeps only the restored peer that entry points at.
+func TestRestoredSweepKeepsOnlyThePeerOfAnFDBEntryItCannotRemove(t *testing.T) {
+	f := earlierEVPNComposition(t)
+	p := restartedEVPNOps(t, f, true)
+	c, _ := net.ParseMAC(restoredMACC)
+	idxPE3 := fdbPeer(t, f, restoredMACC)
+	p.services.maps = &failOneFdb{serviceFake: f, key: fk(100, c)}
+	if left, err := p.services.sweepRestoredEVPN(p.owner); err == nil || !left {
+		t.Fatalf("sweep: left=%v err=%v, want C left and its failure", left, err)
+	}
+	if hasFdb(f, restoredMACA) || hasFdb(f, restoredMACB) || !hasFdb(f, restoredMACC) {
+		t.Errorf("FDB A %t, B %t, C %t, want only C", hasFdb(f, restoredMACA), hasFdb(f, restoredMACB), hasFdb(f, restoredMACC))
+	}
+	if _, ok := f.peers[bpf.BdPeerKey{BdId: 100, Index: idxPE3}]; len(f.peers) != 1 || !ok {
+		t.Errorf("peers %v left, want only the one C points at (%d)", f.peers, idxPE3)
+	}
+}

@@ -898,7 +898,8 @@ plugin の EVPN の entry を毎回すべて述べるので、印は要りませ
   composition が宣言したのにまだ書き込めていない残した FDB entry も、このとき消し、
   composition の再試行で書きます。残した peer は、それをまだ指している owner の
   FDB entry とともに消します。replay がどうなっても、決まってから同じ期限がたてば消します。
-  消せなかった分は 1 秒ごとに消し直します。
+  消せなかった分は 1 秒ごとに消し直します。消せない残した FDB entry が残すのは、その entry が
+  指す peer だけです。
 - 残した entry は、消えるまで、宣言した entry に加えて owner が持ちます。その間は、
   owner が持つ転送の entry の数が `quotas.max_headend_entries` を超える場合があります。
 - owner の flush (登録解除、動いている間の再登録) は、残した entry もほかの状態と
