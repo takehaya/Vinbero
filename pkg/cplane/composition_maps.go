@@ -224,6 +224,9 @@ func (s *compositionMaps) pruneUplinks(owner bpf.OwnerTag, want map[string]uplin
 }
 
 func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesired, write bool) error {
+	return s.updateUplinks(owner, desired, write, true)
+}
+func (s *compositionMaps) updateUplinks(owner bpf.OwnerTag, desired []uplinkDesired, write, prune bool) error {
 	if s.maps == nil {
 		if len(desired) > 0 {
 			return fmt.Errorf("MUP maps unavailable")
@@ -237,8 +240,10 @@ func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesir
 		}
 		want[u.key()] = u
 	}
-	if err := s.pruneUplinks(owner, want); err != nil {
-		return err
+	if prune {
+		if err := s.pruneUplinks(owner, want); err != nil {
+			return err
+		}
 	}
 	if !write {
 		return nil
@@ -638,6 +643,9 @@ func (s *compositionMaps) writeDesiredPeer(
 }
 
 func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, write bool) error {
+	return s.updateEVPN(owner, desired, write, true)
+}
+func (s *compositionMaps) updateEVPN(owner bpf.OwnerTag, desired []peerDesired, write, prune bool) error {
 	if s.maps == nil {
 		if len(desired) > 0 {
 			return fmt.Errorf("EVPN maps unavailable")
@@ -692,8 +700,10 @@ func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, w
 	for _, oldKey := range updates {
 		keepPeers[current[oldKey]] = true
 	}
-	if err := s.pruneStaleEVPN(owner, fdbs, peers, macWant, keepPeers, current, rs); err != nil {
-		return err
+	if prune {
+		if err := s.pruneStaleEVPN(owner, fdbs, peers, macWant, keepPeers, current, rs); err != nil {
+			return err
+		}
 	}
 	if !write {
 		return nil
@@ -768,6 +778,16 @@ func countOwner[K comparable](entries map[K]bpf.OwnerTag, owner bpf.OwnerTag) in
 // forwardingCount uses persistent owner reservations, including failed deletions.
 // Shared gates and peer reverse entries are dependencies, not extra quota units.
 func (s *compositionMaps) forwardingCount(owner bpf.OwnerTag) (int, error) {
+	return s.countForwarding(owner, compositionDesired{}, true)
+}
+
+// combinedCount counts the union while failed withdrawals hold old keys.
+// Several declarations can refer to the same peer, MAC or uplink.
+func (s *compositionMaps) combinedCount(owner bpf.OwnerTag, d compositionDesired) (int, error) {
+	return s.countForwarding(owner, d, false)
+}
+
+func (s *compositionMaps) countForwarding(owner bpf.OwnerTag, d compositionDesired, includeRestored bool) (int, error) {
 	if s == nil || s.maps == nil {
 		return 0, nil
 	}
@@ -787,12 +807,54 @@ func (s *compositionMaps) forwardingCount(owner bpf.OwnerTag) (int, error) {
 	if err != nil {
 		return n, err
 	}
-	n += countOwner(fdb, owner)
+
 	peers, err := s.maps.ListBdPeerOwners()
 	if err != nil {
 		return n, err
 	}
-	return n + countOwner(peers, owner), nil
+	// Stats include the whole inventory. Entries held solely for restart
+	// do not spend the quota until the plugin takes them over.
+	var held *restoredEVPN
+	if !includeRestored {
+		held = s.restored[owner]
+	}
+	for k, o := range fdb {
+		if o == owner && !held.holdsFdb(k) {
+			n++
+		}
+	}
+	for k, o := range peers {
+		if o == owner && !held.holdsPeer(k) {
+			n++
+		}
+	}
+	if d.serviceCount == 0 {
+		return n, nil
+	}
+	want, macs, err := collectDesiredEVPN(d.peers)
+	if err != nil {
+		return n, err
+	}
+	for key := range want {
+		if pk, ok := s.peers[owner][key]; !ok || peers[pk] != owner || held.holdsPeer(pk) {
+			n++
+		}
+	}
+	for key := range macs {
+		if fdb[key] != owner || held.holdsFdb(key) {
+			n++
+		}
+	}
+	uplinks := map[string]bool{}
+	for _, u := range d.uplinks {
+		uplinks[u.key()] = true
+	}
+	for k, o := range v4 {
+		if o == owner {
+			delete(uplinks, ownedUplink(k).key())
+		}
+	}
+	return n + len(uplinks), nil
 }
 
 // inventoryOwners includes main-map deletion failures whose owner reservation

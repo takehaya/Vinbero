@@ -105,7 +105,7 @@ func TestCompositionTeardownFencesCapturedWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	captured := p.latestComposition
+	captured := p.forward.txn
 	manager := &Manager{logger: zap.NewNop()}
 	manager.teardown(t.Context(), &plugin{ops: p, inst: inst})
 	if err := p.Flush(); err != nil {

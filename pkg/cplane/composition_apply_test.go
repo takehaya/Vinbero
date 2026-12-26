@@ -1,0 +1,244 @@
+package cplane
+
+import (
+	"bytes"
+	"errors"
+	"net/netip"
+	"testing"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+)
+
+func TestCompositionWriteRetriesLeaveALaterAdvertisementAlone(t *testing.T) {
+	p, adv, _, _ := compositionVPNFixture(t)
+	f := p.services.maps.(*serviceFake)
+	f.failOn = "10.0.0.1/32"
+	c := desiredComposition(2)
+	c.MupUplinks, c.EvpnForwards = nil, nil
+	if err := putComposition(p, c); err == nil {
+		t.Fatal("missing write failure")
+	}
+	if err := declareAdvertise(t, p, strictRoute("10.9.0.0/24")); err != nil {
+		t.Fatal(err)
+	}
+	a, w := adv.counts()
+	for range 3 {
+		p.RetryPending()
+	}
+	if after, withdrawn := adv.counts(); after != a || withdrawn != w || p.advertise.LiveCount(p.owner) != 1 {
+		t.Fatalf("later advertisement changed: %d adds, %d withdrawals", after-a, withdrawn-w)
+	}
+	f.failOn = ""
+	p.RetryPending()
+	if _, applied, _ := p.OutputState(); applied != 2 {
+		t.Fatalf("forwarding stopped at revision %d", applied)
+	}
+}
+
+func TestCompositionRejectsDuplicateBeforeWithdrawal(t *testing.T) {
+	p, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	c := desiredComposition(2)
+	c.MupUplinks, c.EvpnForwards = nil, nil
+	c.ForwardingHeadends = append(c.ForwardingHeadends, c.ForwardingHeadends[0])
+	a, w := adv.counts()
+	if err := putComposition(p, c); err == nil || acceptedWaiting(err) {
+		t.Fatalf("duplicate accepted: %v", err)
+	}
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if after, withdrawn := adv.counts(); after != a || withdrawn != w {
+		t.Fatal("refusal changed the previous revision")
+	}
+}
+
+func TestCompositionCountsServicesAgainstGroupsAndHeadends(t *testing.T) {
+	p, _ := compositionOps(t)
+	p.quotas.MaxHeadendEntries = 4
+	if err := putComposition(p, desiredComposition(1)); err != nil {
+		t.Fatal(err)
+	}
+	if putGroupsKept(t, p, grp("another", [2]byte{2, 1})) == "" {
+		t.Fatal("group spent the quota already used by services")
+	}
+	// A plugin with a context policy cannot open HEADEND transactions.
+	// Check the family set path against the same service inventory.
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4
+	entries, err := p.decodeChunkHeadends(kind, []*v1.PluginHeadendEntry{headendIn("", "10.0.0.2/32", "fd00:a::1"), headendIn("", "10.0.0.3/32", "fd00:a::1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.applyMu.Lock()
+	err = p.applyHeadendTxnLocked(&applyTxn{kind: kind, entries: entries})
+	p.applyMu.Unlock()
+	var quota *QuotaError
+	if !errors.As(err, &quota) {
+		t.Fatalf("expected a headend quota refusal, got %v", err)
+	}
+}
+
+func TestCompositionWithdrawalHoldsOnlyThePrune(t *testing.T) {
+	p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24", "10.8.0.0/24")
+	f := p.services.maps.(*serviceFake)
+	routes := m.BgpAdvertisements
+	m.DesiredRevision = 2
+	m.BgpAdvertisements = routes[:1]
+	m.ForwardingHeadends = desiredComposition(2).ForwardingHeadends
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	adv.failWithdraw = "10.7.0.0/24"
+	m.DesiredRevision = 3
+	m.BgpAdvertisements = routes[1:]
+	m.ForwardingHeadends[0].Entry.TriggerPrefix = "10.0.0.2/32"
+	if err := putComposition(p, m); !acceptedWaiting(err) {
+		t.Fatalf("withdrawal: %v", err)
+	}
+	if len(f.v4) != 2 || p.advertise.LiveCount(p.owner) != 2 {
+		t.Fatalf("while waiting: %d headends, %d advertisements", len(f.v4), p.advertise.LiveCount(p.owner))
+	}
+	adv.failWithdraw = ""
+	p.RetryPending()
+	if len(f.v4) != 1 || p.advertise.LiveCount(p.owner) != 1 {
+		t.Fatal("failed to finish pruning")
+	}
+}
+
+func TestCompositionCountsRetainedMACsWhileWithdrawalFails(t *testing.T) {
+	p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24", "10.8.0.0/24")
+	p.quotas.MaxHeadendEntries = 3
+	f := p.services.maps.(*serviceFake)
+	routes := m.BgpAdvertisements
+	m.DesiredRevision = 2
+	m.BgpAdvertisements = routes[:1]
+	m.EvpnForwards = desiredComposition(2).EvpnForwards
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	adv.failWithdraw = "10.7.0.0/24"
+	m.DesiredRevision = 3
+	m.BgpAdvertisements = routes[1:]
+	m.EvpnForwards[0].Mac = "02:00:00:00:00:02"
+	if err := putComposition(p, m); !acceptedWaiting(err) {
+		t.Fatalf("withdrawal: %v", err)
+	}
+	if len(f.fdb) != 2 || len(f.peers) != 1 {
+		t.Fatalf("got %d MACs and %d peers, want both MACs and one shared peer", len(f.fdb), len(f.peers))
+	}
+	if putGroupsKept(t, p, grp("another", [2]byte{2, 1})) == "" {
+		t.Fatal("group used the retained MAC's quota")
+	}
+	adv.failWithdraw = ""
+	p.RetryPending()
+	if len(f.fdb) != 1 || len(f.v4) != 1 {
+		t.Fatal("group did not use the quota freed by pruning")
+	}
+}
+
+func TestCompositionRetryResolvesTheCurrentMUPInstance(t *testing.T) {
+	p, f := compositionOps(t)
+	id := uint32(7)
+	p.resolveMUPInstance = func(string) (uint32, error) { return id, nil }
+	f.failOn = "10.0.0.1/32"
+	if err := putComposition(p, desiredComposition(1)); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	id = 8
+	f.failOn = ""
+	p.RetryPending()
+	if _, ok := f.uplinks[serviceKey(8, "192.0.2.1", 256, 32)]; !ok {
+		t.Fatal("retry used a stale instance")
+	}
+}
+
+func TestCompositionChecksTheNextHopBeforeAcceptance(t *testing.T) {
+	for _, hop := range []string{"ff02::1", "2001:db8::2"} {
+		t.Run(hop, func(t *testing.T) {
+			p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24")
+			f := p.services.maps.(*serviceFake)
+			m.DesiredRevision++
+			for i, attr := range m.BgpAdvertisements[0].Path.Attributes {
+				m.BgpAdvertisements[0].Path.Attributes[i] = bytes.ReplaceAll(attr, netip.MustParseAddr("2001:db8::1").AsSlice(), netip.MustParseAddr(hop).AsSlice())
+			}
+			if hop == "2001:db8::2" {
+				f.failOn = "10.0.0.1/32"
+				m.ForwardingHeadends = desiredComposition(2).ForwardingHeadends
+			}
+			a, w := adv.counts()
+			err := putComposition(p, m)
+			if err == nil || acceptedWaiting(err) != (hop == "2001:db8::2") {
+				t.Fatalf("unexpected acceptance: %v", err)
+			}
+			if adds, withdrawals := adv.counts(); a != adds || w != withdrawals || p.advertise.LiveCount(p.owner) != 1 {
+				t.Fatal("working route changed before forwarding")
+			}
+		})
+	}
+}
+
+func TestCompositionRetryClearsForwardingFailureWhileARouteWaits(t *testing.T) {
+	p, _, m, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	bindings := p.guard.bindings.(*fakeBindingSource)
+	blue, _ := bindings.Get(testVRF)
+	bindings.remove(testVRF)
+	f := p.services.maps.(*serviceFake)
+	f.failOn = "10.0.0.1/32"
+	m.DesiredRevision++
+	m.ForwardingHeadends = desiredComposition(2).ForwardingHeadends
+	if err := putComposition(p, m); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	f.failOn = ""
+	p.RetryPending()
+	bindings.set(testVRF, blue)
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if desired, applied, failure := p.OutputState(); desired != applied || failure != "" || p.PendingDeclarations() != 0 {
+		t.Fatalf("after recovery: desired %d, applied %d, failure %q", desired, applied, failure)
+	}
+}
+
+func TestCompositionPruneWaitsAcrossAPartialSIDWithdrawal(t *testing.T) {
+	p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24")
+	f := p.services.maps.(*serviceFake)
+	m.DesiredRevision = 2
+	m.ForwardingHeadends = desiredComposition(2).ForwardingHeadends
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	adv.failWithdraw = "10.7.0.0/24"
+	if err := putComposition(p, &v1.PluginApplyChunk{DesiredRevision: 3}); !acceptedWaiting(err) {
+		t.Fatalf("composition: %v", err)
+	}
+	if err := declareAdvertise(t, p, strictRoute("10.9.0.0/24")); !acceptedWaiting(err) {
+		t.Fatalf("advertise: %v", err)
+	}
+	if err := commitLocalSIDs(t, p); err == nil {
+		t.Fatal("expected a partial SID withdrawal")
+	}
+	if p.index != nil || p.advertise.LiveCount(p.owner) != 1 {
+		t.Fatal("expected one stale route after invalidation")
+	}
+	p.RetryPending()
+	if len(f.v4) != 1 {
+		t.Fatal("forwarding pruned before the old route was withdrawn")
+	}
+	adv.failWithdraw = ""
+	p.RetryPending()
+	if len(f.v4) != 0 {
+		t.Fatal("forwarding not pruned after withdrawal")
+	}
+}
+
+func TestCompositionExemptsOnlyEVPNKeptForRestart(t *testing.T) {
+	f := earlierEVPNComposition(t)
+	p := restartedEVPNOps(t, f, true)
+	p.quotas.MaxHeadendEntries = 1
+	if failure := putGroupsKept(t, p, grp("first", [2]byte{2, 1})); failure != "" {
+		t.Fatalf("restored entries spent the new declaration quota: %s", failure)
+	}
+	if failure := putGroupsKept(t, p, grp("extra", [2]byte{3, 1})); failure == "" {
+		t.Fatal("new entries exceeded quota during restart")
+	}
+}

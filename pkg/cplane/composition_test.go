@@ -290,7 +290,7 @@ func TestCompositionPermissionAndCleanup(t *testing.T) {
 		t.Fatalf("output stats %d %d %q", desired, applied, failure)
 	}
 }
-func TestCompositionLatestFailureSuppressesOldRetry(t *testing.T) {
+func TestCompositionRefusalKeepsAcceptedForwarding(t *testing.T) {
 	p, f := compositionOps(t)
 	old := desiredComposition(1)
 	f.failOn = "10.0.0.1/32"
@@ -304,8 +304,8 @@ func TestCompositionLatestFailureSuppressesOldRetry(t *testing.T) {
 	}
 	f.failOn = ""
 	p.RetryPending()
-	if len(f.uplinks) != 0 || len(f.v4) != 0 {
-		t.Fatal("old retry resurrected")
+	if len(f.uplinks) != 1 || len(f.v4) == 0 {
+		t.Fatal("a refused revision cancelled accepted forwarding")
 	}
 	if err := putComposition(p, old); err == nil {
 		t.Fatal("backwards revision accepted")

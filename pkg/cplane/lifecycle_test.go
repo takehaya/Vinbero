@@ -412,7 +412,7 @@ func TestUnregisterAfterDiedTakingOverLeavesNothing(t *testing.T) {
 	for _, p := range []*plugin{old, succ} {
 		_, _ = p.ops.ReconcileAdvertised(ctx)
 		p.ops.RetryPending()
-		_, _ = p.ops.reconcileComposition(ctx)
+		_, _ = p.ops.ReconcileAdvertised(ctx)
 	}
 	if ops.countV4() != 0 {
 		t.Fatalf("back after the unregistration: %v", sortedV4(ops))

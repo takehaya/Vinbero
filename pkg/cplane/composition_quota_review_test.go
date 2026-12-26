@@ -79,19 +79,19 @@ func TestCompositionStatsReportIncompleteInventory(t *testing.T) {
 	}
 }
 
-func TestCompositionSIDPartialWithdrawalInvalidatesCache(t *testing.T) {
+func TestCompositionSIDPartialWithdrawalReportsFailure(t *testing.T) {
 	f := newSIDDependencyFixture(t)
 	routes := []AdvertisedRoute{vpnRoute("10.7.0.0/24", f.oldSID.String()), vpnRoute("10.8.0.0/24", f.oldSID.String())}
 	if _, err := f.advertisements.Apply(context.Background(), ownerA, routes, unlimited); err != nil {
 		t.Fatal(err)
 	}
 	f.advertiser.failWithdraw = "10.8.0.0/24"
-	f.ops.compositionValid = true
+
 	f.ops.applyMu.Lock()
 	_, err := f.ops.withdrawSIDReferencesLocked(t.Context(), []LocalSID{{Name: "self", Locator: "main", Slot: 34}})
 	f.ops.applyMu.Unlock()
-	if err == nil || f.advertisements.LiveCount(ownerA) != 1 || f.ops.compositionValid {
-		t.Fatal("partial withdrawal preserved a valid composition cache")
+	if err == nil || f.advertisements.LiveCount(ownerA) != 1 {
+		t.Fatal("partial withdrawal lost the failure or left the wrong number of routes")
 	}
 }
 

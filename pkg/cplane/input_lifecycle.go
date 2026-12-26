@@ -51,7 +51,7 @@ func (p *PluginOps) beginInputReplay() {
 	p.open = map[uint64]*applyTxn{}
 	p.staged = nil
 	p.pending = nil
-	p.latestComposition = nil
+
 	p.startGroupEpochLocked()
 }
 
@@ -123,7 +123,7 @@ func (p *PluginOps) markInputLost(strict bool) {
 	p.inputCleanupPending = true
 	p.inputEpoch++
 	p.pending = nil
-	p.latestComposition = nil
+
 	p.staged = nil
 	p.open = map[uint64]*applyTxn{}
 	p.startGroupEpochLocked()
@@ -197,7 +197,7 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 	p.inputCleanupStrict = p.inputCleanupStrict || strict
 	p.inputReady = false
 	p.inputReplaying = false
-	p.latestComposition = nil
+
 	p.inputFault = reason
 	switch ask {
 	case recoverNow:
@@ -315,7 +315,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 			errs = append(errs, err)
 		}
 	}
-	p.compositionValid = false
+	p.discardForwardingLocked()
 	// An incomplete input cannot keep forwarding stale traffic while withdrawal
 	// retries. Keep advertising failures and their leases visible independently.
 	strict, errs = p.pruneAndReleaseSIDsLocked(strict, keepsLeft, errs)

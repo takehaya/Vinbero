@@ -201,6 +201,7 @@ func (p *PluginOps) startGroupEpochLocked() {
 func (p *PluginOps) inheritGroups(old *PluginOps) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	p.serviceEntries = old.serviceEntries
 	p.groups.groups, p.groups.byOutput, p.groups.stamp, p.groups.condemned = old.groups.groups, old.groups.byOutput, 0, nil
 	old.groups.groups, old.groups.byOutput, old.groups.stamp, old.groups.condemned = nil, nil, 0, nil
 	// The doubt about the maps goes with the groups: the sweeper can apply
@@ -494,7 +495,19 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 	if err != nil {
 		return err
 	}
-	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, p.quotas.MaxHeadendEntries, txn.full)
+	var quota int
+	if _, composition := txn.next[""]; composition && p.forward != nil {
+		quota = p.remainingQuota(p.forward.desired.serviceCount)
+	} else {
+		if err := p.checkReservedLocked(txn); err != nil {
+			return err
+		}
+		if err := p.countServicesLocked(); err != nil {
+			return err
+		}
+		quota = p.headendQuota()
+	}
+	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, quota, txn.full)
 	if err != nil {
 		// The stamp survives a refusal that wrote nothing, so the next
 		// apply is still the store's difference: a retry of many

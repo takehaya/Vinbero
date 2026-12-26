@@ -14,17 +14,18 @@ import (
 // it. A binding change resolves just that VRF, including its cap, then
 // competes with the already resolved routes at the old and new keys.
 type routeIndex struct {
-	releases  ownership.Notifications
-	watching  map[string]func()
-	byVRF     map[string]map[string]AdvertisedRoute
-	bySID     map[netip.Addr]map[string]bool
-	positions map[string]int
-	liveSID   map[netip.Addr]map[string]bool
-	byKey     map[string]map[string]AdvertisedRoute
-	resolved  map[string]string // declaration id -> candidate key
-	live      map[string]string // declaration id -> wire key
-	satisfied map[string]bool
-	failed    map[string]routeFailure
+	releases    ownership.Notifications
+	watching    map[string]func()
+	byVRF       map[string]map[string]AdvertisedRoute
+	bySID       map[netip.Addr]map[string]bool
+	positions   map[string]int
+	liveSID     map[netip.Addr]map[string]bool
+	byKey       map[string]map[string]AdvertisedRoute
+	resolved    map[string]string // declaration id -> candidate key
+	live        map[string]string // declaration id -> wire key
+	satisfied   map[string]bool
+	withdrawing map[string]bool
+	failed      map[string]routeFailure
 }
 
 type routeFailure struct {
@@ -48,7 +49,7 @@ func (p *PluginOps) indexRoutesLocked(candidates, live []AdvertisedRoute) {
 		byVRF: map[string]map[string]AdvertisedRoute{}, bySID: map[netip.Addr]map[string]bool{},
 		positions: map[string]int{}, liveSID: map[netip.Addr]map[string]bool{},
 		byKey: map[string]map[string]AdvertisedRoute{}, resolved: map[string]string{},
-		live: map[string]string{}, satisfied: map[string]bool{}, failed: map[string]routeFailure{},
+		live: map[string]string{}, satisfied: map[string]bool{}, failed: map[string]routeFailure{}, withdrawing: map[string]bool{},
 	}
 	for i, r := range p.advertiseDecl {
 		id := r.id()
@@ -258,8 +259,14 @@ func (p *PluginOps) retryKeysLocked() error {
 func (p *PluginOps) trackWithdrawalsLocked(stale []string, heldAt map[string]AdvertisedRoute, stuck map[string]struct{}, err error) {
 	for _, k := range stale {
 		if _, failed := stuck[heldAt[k].id()]; failed {
+			if p.index != nil {
+				p.index.withdrawing[k] = true
+			}
 			p.failedKeyLocked(k, err)
 		} else {
+			if p.index != nil {
+				delete(p.index.withdrawing, k)
+			}
 			p.failedKeyLocked(k, nil)
 		}
 	}

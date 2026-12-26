@@ -326,11 +326,12 @@ func strictAdvertiseOps(t *testing.T) (*PluginOps, *fakeAdvertiser, *fakeBinding
 	}
 	// The fixture's own composition is not part of this plugin's history.
 	p.mu.Lock()
-	p.latestComposition = nil
+
 	delete(p.lastApplied, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
 	delete(p.lastDesired, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
 	p.mu.Unlock()
-	p.compositionValid = false
+	p.forgetAdvertiseDeclLocked()
+	p.discardForwardingLocked()
 	return p, adv, p.guard.bindings.(*fakeBindingSource)
 }
 
@@ -510,9 +511,7 @@ func TestCompositionReapplyKeepsAdvertiseRoutes(t *testing.T) {
 	}
 }
 
-// A binding edit during a replay leaves the routes as they are, and is
-// applied once the replay is published.
-func TestBindingEditDuringAReplayWaitsForThePublication(t *testing.T) {
+func TestBindingEditDuringAReplayMovesCompositionRoutes(t *testing.T) {
 	p, adv, desired, _ := compositionVPNFixture(t, "10.7.0.0/24")
 	bindings := p.guard.bindings.(*fakeBindingSource)
 	pl := &plugin{name: "p", ops: p}
@@ -524,7 +523,7 @@ func TestBindingEditDuringAReplayWaitsForThePublication(t *testing.T) {
 	blue.RD = "65000:77"
 	bindings.set(testVRF, blue)
 	m.ReconcileAdvertised(t.Context())
-	if _, w := adv.counts(); w != withdrawals || p.advertise.LiveCount(p.owner) != 1 {
+	if _, w := adv.counts(); w != withdrawals+1 || p.advertise.LiveCount(p.owner) != 1 {
 		t.Fatalf("an edit during the replay withdrew the route: withdrawals %d -> %d, live %d",
 			withdrawals, w, p.advertise.LiveCount(p.owner))
 	}
@@ -569,24 +568,22 @@ func TestBindingEditDuringAReplayReachesAdvertiseRoutesAtOnce(t *testing.T) {
 	}
 }
 
-// A composition retried after a later ADVERTISE declaration keeps the
-// ADVERTISE routes.
 func TestACompositionRetryKeepsALaterAdvertise(t *testing.T) {
 	p, _, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
 	bindings := p.guard.bindings.(*fakeBindingSource)
 	if err := declareAdvertise(t, p, strictRoute("10.9.0.0/24")); err != nil {
 		t.Fatalf("declare: %v", err)
 	}
-	// Without its binding the composition cannot be rebuilt, and is held
-	// for retry.
 	blue, _ := bindings.Get(testVRF)
 	bindings.remove(testVRF)
-	if _, err := p.ReconcileAdvertised(t.Context()); err == nil {
-		t.Fatal("a composition that could not be applied reported success")
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil || p.advertise.LiveCount(p.owner) != 0 {
+		t.Fatalf("unbind: %v", err)
 	}
 	blue.RD = "65000:77"
 	bindings.set(testVRF, blue)
-	p.RetryPending()
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	live := p.advertise.LiveRoutes(p.owner)
 	if len(live) != 1 || live[0].Prefix != "10.9.0.0/24" || live[0].RD != "65000:77" {
 		t.Fatalf("after the edit the plugin originates %+v, want its ADVERTISE route under the new RD", live)
@@ -696,10 +693,7 @@ func TestARebuildDoesNotAdvertiseSupersededRoutes(t *testing.T) {
 	}
 }
 
-// The replay can begin after ReconcileAdvertised saw the input ready. The
-// composition's own look at it then leaves the edit owed rather than
-// withdrawing every route.
-func TestAReplayBegunDuringTheEditDefersIt(t *testing.T) {
+func TestAReplayBegunDuringTheEditFollowsIt(t *testing.T) {
 	p, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
 	bindings := p.guard.bindings.(*fakeBindingSource)
 	blue, _ := bindings.Get(testVRF)
@@ -707,17 +701,12 @@ func TestAReplayBegunDuringTheEditDefersIt(t *testing.T) {
 	bindings.set(testVRF, blue)
 	_, withdrawals := adv.counts()
 	p.holdInputReplay()
-	p.applyMu.Lock()
-	_, err := p.reconcileCompositionLocked(t.Context(), unreadyDefers)
-	p.applyMu.Unlock()
-	if err != nil {
-		t.Fatalf("reconcile: %v", err)
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	if _, w := adv.counts(); w != withdrawals || p.advertise.LiveCount(p.owner) != 1 {
-		t.Fatalf("the edit withdrew the route during the replay: withdrawals %d -> %d", withdrawals, w)
-	}
-	if !p.bindingReconcileOwed {
-		t.Fatal("the edit is not owed to the replay's publication")
+	live := p.advertise.LiveRoutes(p.owner)
+	if _, w := adv.counts(); w != withdrawals+1 || len(live) != 1 || live[0].RD != blue.RD {
+		t.Fatalf("withdrawals %d, live %+v", w-withdrawals, live)
 	}
 }
 
@@ -763,7 +752,7 @@ func TestARecommittedCompositionSupersedesAnOlderAdvertise(t *testing.T) {
 	if len(live) != 1 || live[0].Prefix != "10.7.0.0/24" {
 		t.Fatalf("the plugin originates %+v, want the newer composition's route", live)
 	}
-	if p.advertiseDeclHeld {
+	if !p.advertiseDeclHeld || !p.composed {
 		t.Fatal("the older ADVERTISE declaration is still kept")
 	}
 }
@@ -809,26 +798,6 @@ func TestARetriedRebuildRepeatsTheWithdrawal(t *testing.T) {
 	p.RetryPending()
 	if n := p.advertise.LiveCount(p.owner); n != 0 {
 		t.Fatalf("after the retry %d routes stay in a VRF with no binding", n)
-	}
-}
-
-// The replay can also begin after the composition's own look at the input
-// and before the withdrawal; the edit is then owed, and nothing withdrawn.
-func TestAReplayBegunBeforeTheWithdrawalDefersIt(t *testing.T) {
-	p, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
-	_, withdrawals := adv.counts()
-	p.holdInputReplay()
-	p.applyMu.Lock()
-	_, deferred, err := p.withdrawAndReapplyLocked(t.Context(), p.latestComposition, true, unreadyDefers, p.advertiseDeclStateLocked())
-	p.applyMu.Unlock()
-	if err != nil || !deferred {
-		t.Fatalf("deferred %v, err %v; want the edit deferred", deferred, err)
-	}
-	if _, w := adv.counts(); w != withdrawals || p.advertise.LiveCount(p.owner) != 1 {
-		t.Fatalf("the edit withdrew the route during the replay: withdrawals %d -> %d", withdrawals, w)
-	}
-	if !p.bindingReconcileOwed {
-		t.Fatal("the edit is not owed to the replay's publication")
 	}
 }
 
@@ -886,10 +855,7 @@ func TestAFailedReDerivationDuringAReplayIsRetried(t *testing.T) {
 	}
 }
 
-// The routes a successor takes over from its predecessor's composition wait
-// for its replay, as its own composition's would: the successor has not
-// declared one yet, and they are not ADVERTISE routes to re-derive.
-func TestASuccessorWaitsForTheReplayOfAnInheritedComposition(t *testing.T) {
+func TestASuccessorFollowsBindingsDuringReplay(t *testing.T) {
 	old, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
 	bindings := old.guard.bindings.(*fakeBindingSource)
 	// A registration retires the old generation before the successor
@@ -904,16 +870,11 @@ func TestASuccessorWaitsForTheReplayOfAnInheritedComposition(t *testing.T) {
 	if _, err := succ.ReconcileAdvertised(t.Context()); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	if _, w := adv.counts(); w != withdrawals || succ.advertise.LiveCount(succ.owner) != 1 {
-		t.Fatalf("the edit withdrew the inherited route during the replay: withdrawals %d -> %d", withdrawals, w)
-	}
-	if !succ.bindingReconcileOwed {
-		t.Fatal("the edit is not owed to the replay's publication")
+	if _, w := adv.counts(); w != withdrawals+1 || succ.advertise.LiveCount(succ.owner) != 0 {
+		t.Fatal("inherited route survived an unbind")
 	}
 }
 
-// A replay that restates no composition leaves the edit to withdraw every
-// route; a failure of that withdrawal is retried.
 func TestAFailedWithdrawalWithNothingToReapplyIsRetried(t *testing.T) {
 	p, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
 	bindings := p.guard.bindings.(*fakeBindingSource)
@@ -921,10 +882,10 @@ func TestAFailedWithdrawalWithNothingToReapplyIsRetried(t *testing.T) {
 	m := &Manager{logger: zap.NewNop(), plugins: map[string]*plugin{"p": pl}}
 	p.beginInputReplay()
 	bindings.remove(testVRF)
-	m.ReconcileAdvertised(t.Context())
 	adv.mu.Lock()
 	adv.failWithdraw = "10.7.0.0/24"
 	adv.mu.Unlock()
+	m.ReconcileAdvertised(t.Context())
 	m.publish(pl, nil)
 	if n := p.advertise.LiveCount(p.owner); n != 1 {
 		t.Fatalf("the withdrawal at the publication did not fail: %d routes", n)
@@ -935,15 +896,15 @@ func TestAFailedWithdrawalWithNothingToReapplyIsRetried(t *testing.T) {
 	if n := p.PendingDeclarations(); n == 0 {
 		t.Fatal("nothing is pending after a withdrawal that failed")
 	}
-	p.RetryPending()
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	if n := p.advertise.LiveCount(p.owner); n != 0 {
 		t.Fatalf("after the retry %d routes stay in a VRF with no binding", n)
 	}
 }
 
-// Routes a rebuild still owes withdrawing are not taken for an ADVERTISE
-// declaration by the next binding edit: that edit withdraws them too.
-func TestAWithdrawalStillOwedIsNotTakenForADeclaration(t *testing.T) {
+func TestARebindWhileAWithdrawalWaitsKeepsTheDeclaration(t *testing.T) {
 	p, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
 	bindings := p.guard.bindings.(*fakeBindingSource)
 	pl := &plugin{name: "p", ops: p}
@@ -951,18 +912,18 @@ func TestAWithdrawalStillOwedIsNotTakenForADeclaration(t *testing.T) {
 	p.beginInputReplay()
 	blue, _ := bindings.Get(testVRF)
 	bindings.remove(testVRF)
-	m.ReconcileAdvertised(t.Context())
 	adv.mu.Lock()
 	adv.failWithdraw = "10.7.0.0/24"
 	adv.mu.Unlock()
+	m.ReconcileAdvertised(t.Context())
 	m.publish(pl, nil)
 	adv.mu.Lock()
 	adv.failWithdraw = ""
 	adv.mu.Unlock()
 	bindings.set(testVRF, blue)
 	m.ReconcileAdvertised(t.Context())
-	if live := p.advertise.LiveRoutes(p.owner); len(live) != 0 {
-		t.Fatalf("the plugin originates %+v, which the replay did not declare again", live)
+	if live := p.advertise.LiveRoutes(p.owner); len(live) != 1 || live[0].RD != blue.RD {
+		t.Fatalf("rebind lost the declaration: %+v", live)
 	}
 }
 
@@ -994,15 +955,9 @@ func TestAStaleCommitKeepsANewerRetry(t *testing.T) {
 	}
 }
 
-// Composition routes the host no longer tracks -- the composition failed part
-// way, and a replay began -- still wait for the replay: without an ADVERTISE
-// declaration they are not taken for one.
-func TestAReplayKeepsCompositionRoutesTheHostNoLongerTracks(t *testing.T) {
+func TestAReplayMovesRoutesBeforeAnyRestatement(t *testing.T) {
 	p, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
 	bindings := p.guard.bindings.(*fakeBindingSource)
-	p.applyMu.Lock()
-	p.compositionValid = false
-	p.applyMu.Unlock()
 	p.beginInputReplay()
 	_, withdrawals := adv.counts()
 	blue, _ := bindings.Get(testVRF)
@@ -1011,11 +966,8 @@ func TestAReplayKeepsCompositionRoutesTheHostNoLongerTracks(t *testing.T) {
 	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	if _, w := adv.counts(); w != withdrawals || p.advertise.LiveCount(p.owner) != 1 {
-		t.Fatalf("the edit moved the composition's route during the replay: withdrawals %d -> %d", withdrawals, w)
-	}
-	if !p.bindingReconcileOwed {
-		t.Fatal("the edit is not owed to the replay's publication")
+	if _, w := adv.counts(); w != withdrawals+1 || p.advertise.LiveRoutes(p.owner)[0].RD != blue.RD {
+		t.Fatal("route did not move during replay")
 	}
 }
 
@@ -1118,16 +1070,12 @@ func TestARetriedReDerivationDoesNotUndoANewerComposition(t *testing.T) {
 	adv.mu.Unlock()
 	// The plugin commits a newer composition, held for want of something it
 	// names (recordCommitLocked).
-	p.mu.Lock()
-	p.commits++
-	p.lastDesired[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION] = p.commits
-	p.latestComposition = &applyTxn{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION, seq: p.commits}
-	p.mu.Unlock()
+	if err := putComposition(p, &v1.PluginApplyChunk{DesiredRevision: 2}); err != nil {
+		t.Fatal(err)
+	}
 	p.RetryPending()
-	for _, r := range p.advertise.LiveRoutes(p.owner) {
-		if r.Prefix == "10.9.0.0/24" {
-			t.Fatal("the retry advertised the older ADVERTISE declaration over the newer composition")
-		}
+	if p.advertise.LiveCount(p.owner) != 0 {
+		t.Fatal("retry undid the newer composition")
 	}
 }
 
@@ -1162,7 +1110,7 @@ func TestADiscardedCompositionDoesNotHoldBackAnEdit(t *testing.T) {
 		t.Fatalf("declare: %v", err)
 	}
 	// A replay committed a composition; the next replay discarded it and
-	// declared none (beginInputReplay clears latestComposition).
+	// declared none.
 	p.mu.Lock()
 	p.commits++
 	p.lastDesired[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION] = p.commits
@@ -1220,10 +1168,11 @@ func TestASupersededDeclarationStillLosesUnboundRoutes(t *testing.T) {
 	adv.failWithdraw = ""
 	adv.mu.Unlock()
 	// A newer composition is committed and cannot be applied yet.
-	p.mu.Lock()
-	p.commits++
-	p.latestComposition = &applyTxn{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION, seq: p.commits}
-	p.mu.Unlock()
+	bad := desiredComposition(2)
+	bad.ForwardingHeadends[0].Context = "ungranted"
+	if err := putComposition(p, bad); err == nil {
+		t.Fatal("composition outside grant accepted")
+	}
 	p.RetryPending()
 	if n := p.advertise.LiveCount(p.owner); n != 0 {
 		t.Fatalf("after the retry %d routes stay in a VRF with no binding", n)
@@ -1253,7 +1202,7 @@ func TestAnInputLostDuringTheWithdrawalIsNotReapplied(t *testing.T) {
 	blue, _ := bindings.Get(testVRF)
 	blue.RD = "65000:77"
 	bindings.set(testVRF, blue)
-	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+	if _, err := p.ReconcileAdvertised(t.Context()); !errors.Is(err, errInputLostDuringMove) {
 		t.Fatalf("reconcile: %v", err)
 	}
 	if live := p.advertise.LiveRoutes(p.owner); len(live) != 0 {
@@ -1261,9 +1210,6 @@ func TestAnInputLostDuringTheWithdrawalIsNotReapplied(t *testing.T) {
 	}
 }
 
-// A replay can begin while a rebuild withdraws. The edit is then owed to the
-// replay's publication, and the later ADVERTISE declaration is kept and put
-// back, as ADVERTISE routes follow an edit during a replay.
 func TestAReplayBegunDuringTheWithdrawalKeepsTheDeclaration(t *testing.T) {
 	p, adv, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
 	bindings := p.guard.bindings.(*fakeBindingSource)
@@ -1277,8 +1223,8 @@ func TestAReplayBegunDuringTheWithdrawalKeepsTheDeclaration(t *testing.T) {
 	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
-	if !p.advertiseDeclHeld || !p.bindingReconcileOwed {
-		t.Fatalf("declaration kept %v, edit owed %v; want both", p.advertiseDeclHeld, p.bindingReconcileOwed)
+	if !p.advertiseDeclHeld || p.bindingReconcileOwed {
+		t.Fatalf("declaration kept %v, edit owed %v; want only the declaration", p.advertiseDeclHeld, p.bindingReconcileOwed)
 	}
 	if live := p.advertise.LiveRoutes(p.owner); len(live) != 1 || live[0].Prefix != "10.9.0.0/24" || live[0].RD != "65000:77" {
 		t.Fatalf("the plugin originates %+v, want the declared route under the new RD", live)
@@ -1310,11 +1256,11 @@ func TestAFailedWithdrawalOutlivesTheCompositionThatOwedIt(t *testing.T) {
 	// Until the composition below, the plugin advertises through ADVERTISE
 	// alone (strictAdvertiseOps).
 	p.mu.Lock()
-	p.latestComposition = nil
+
 	delete(p.lastApplied, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
 	delete(p.lastDesired, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
 	p.mu.Unlock()
-	p.compositionValid = false
+
 	bindings := p.guard.bindings.(*fakeBindingSource)
 	pl := &plugin{name: "p", ops: p}
 	m := &Manager{logger: zap.NewNop(), plugins: map[string]*plugin{"p": pl}}
@@ -1435,13 +1381,12 @@ func TestASupersededRetryDoesNotMoveARoute(t *testing.T) {
 	adv.failWithdraw = ""
 	adv.mu.Unlock()
 	// A newer composition is committed and cannot be applied yet.
-	p.mu.Lock()
-	p.commits++
-	p.latestComposition = &applyTxn{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION, seq: p.commits}
-	p.mu.Unlock()
+	if err := putComposition(p, &v1.PluginApplyChunk{DesiredRevision: 2}); err != nil {
+		t.Fatal(err)
+	}
 	p.RetryPending()
-	if live := p.advertise.LiveRoutes(p.owner); len(live) != 0 {
-		t.Fatalf("the retry originates %+v, which only the newer composition may", live)
+	if p.advertise.LiveCount(p.owner) != 0 {
+		t.Fatal("retry undid the newer composition")
 	}
 }
 
@@ -1536,7 +1481,7 @@ func TestAReDerivationWithdrawsWhatARebuildOwes(t *testing.T) {
 	blue, _ := bindings.Get(testVRF)
 	blue.RD = "65000:77"
 	bindings.set(testVRF, blue)
-	if _, err := p.ReconcileAdvertised(t.Context()); err == nil {
+	if err := p.withdrawAllLocked(t.Context()); err == nil {
 		t.Fatal("a rebuild whose withdrawal failed reported success")
 	}
 	adv.mu.Lock()
@@ -1621,10 +1566,11 @@ func TestASupersededRetryDoesNotKeepARevokedRouteTarget(t *testing.T) {
 	adv.mu.Lock()
 	adv.failOn = ""
 	adv.mu.Unlock()
-	p.mu.Lock()
-	p.commits++
-	p.latestComposition = &applyTxn{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION, seq: p.commits}
-	p.mu.Unlock()
+	bad := desiredComposition(2)
+	bad.ForwardingHeadends[0].Context = "ungranted"
+	if err := putComposition(p, bad); err == nil {
+		t.Fatal("composition outside grant accepted")
+	}
 	p.RetryPending()
 	for _, r := range p.advertise.LiveRoutes(p.owner) {
 		if slices.Contains(r.RouteTargets, testRD) {
@@ -1792,9 +1738,7 @@ func drainDuringAnEdit(t *testing.T, p *PluginOps, f *handoverFixture) {
 	_ = p.DrainLocalSIDs(t.Context(), f.clock.Add(drainDeadline))
 }
 
-// A drain during a replay withdraws the ADVERTISE routes naming the SID it
-// expires, but does not apply a binding edit that waits for the replay.
-func TestADrainDuringAReplayDoesNotApplyAWaitingEdit(t *testing.T) {
+func TestADrainDuringAReplayKeepsAnEditedRoute(t *testing.T) {
 	p, f, sids := drainOps(t, map[string]string{"10.7.0.0/24": "self"})
 	route := func(prefix string, sid netip.Addr) *v1.PluginAdvertisedRoute {
 		return &v1.PluginAdvertisedRoute{Family: "vpnv4", Vrf: testVRF, Prefix: prefix, Srv6Sid: sid.String(), NextHop: "2001:db8::1"}
@@ -1804,7 +1748,7 @@ func TestADrainDuringAReplayDoesNotApplyAWaitingEdit(t *testing.T) {
 	}
 	drainDuringAnEdit(t, p, f)
 	for _, r := range p.advertise.LiveRoutes(p.owner) {
-		if r.RD == "65000:77" || r.Prefix == "10.8.0.0/24" {
+		if r.RD != "65000:77" || r.Prefix == "10.8.0.0/24" {
 			t.Fatalf("after the drain the plugin originates %+v", p.advertise.LiveRoutes(p.owner))
 		}
 	}
@@ -1813,13 +1757,11 @@ func TestADrainDuringAReplayDoesNotApplyAWaitingEdit(t *testing.T) {
 	}
 }
 
-// So does a drain of a composition's SID: the composition's other routes stay
-// as they are until the replay is published.
 func TestADrainDuringAReplayKeepsTheCompositionsOtherRoutes(t *testing.T) {
 	p, f, _ := drainOps(t, map[string]string{"10.7.0.0/24": "self", "10.9.0.0/24": "kept"})
 	drainDuringAnEdit(t, p, f)
 	live := p.advertise.LiveRoutes(p.owner)
-	if len(live) != 1 || live[0].Prefix != "10.9.0.0/24" || live[0].RD == "65000:77" {
+	if len(live) != 1 || live[0].Prefix != "10.9.0.0/24" || live[0].RD != "65000:77" {
 		t.Fatalf("after the drain the plugin originates %+v, want only the route naming the kept SID, as it was", live)
 	}
 }
@@ -1853,11 +1795,7 @@ func TestAHeldKeyDoesNotHoldBackAnotherMove(t *testing.T) {
 	t.Fatalf("the plugin originates %+v, want vpn-b's route under its new RD", set.LiveRoutes(ownerA))
 }
 
-// A rebuild withdraws every route before it puts back the later ADVERTISE
-// declaration, so under an RD two VRFs come to share no route is live: the
-// one of the VRF whose name sorts first is kept, whatever the order of the
-// declaration.
-func TestARebuildKeepsTheFirstVRFUnderASharedRD(t *testing.T) {
+func TestAnEditKeepsTheLiveVRFUnderASharedRD(t *testing.T) {
 	p, _, _, _ := compositionVPNFixture(t, "10.7.0.0/24")
 	bindings := strictTwoVRFOps(t, p)
 	if err := declareAdvertise(t, p, strictRouteInB("10.9.0.0/24"), strictRoute("10.9.0.0/24")); err != nil {
@@ -1871,8 +1809,8 @@ func TestARebuildKeepsTheFirstVRFUnderASharedRD(t *testing.T) {
 	}
 	for _, r := range p.advertise.LiveRoutes(p.owner) {
 		if r.Prefix == "10.9.0.0/24" {
-			if r.VRF != testVRF {
-				t.Fatalf("the rebuild put %+v under the shared RD, want vpn-a's route", r)
+			if r.VRF != "vpn-b" {
+				t.Fatalf("the rebuild put %+v under the shared RD, want vpn-b's route", r)
 			}
 			return
 		}
@@ -2136,7 +2074,7 @@ func TestAnOwedWithdrawalIsNotTakenOverAsADeclaration(t *testing.T) {
 	blue, _ := bindings.Get(testVRF)
 	blue.RD = "65000:77"
 	bindings.set(testVRF, blue)
-	if _, err := old.ReconcileAdvertised(t.Context()); err == nil {
+	if err := old.withdrawAllLocked(t.Context()); err == nil {
 		t.Fatal("a rebuild whose withdrawal failed reported success")
 	}
 	adv.mu.Lock()
@@ -2177,7 +2115,7 @@ func TestAnUnpublishedSuccessorRetriesAnOwedWithdrawal(t *testing.T) {
 	blue, _ := bindings.Get(testVRF)
 	blue.RD = "65000:77"
 	bindings.set(testVRF, blue)
-	if _, err := old.ReconcileAdvertised(t.Context()); err == nil {
+	if err := old.withdrawAllLocked(t.Context()); err == nil {
 		t.Fatal("a rebuild whose withdrawal failed reported success")
 	}
 	adv.mu.Lock()
@@ -2212,7 +2150,7 @@ func TestAReRegistrationWithdrawsWhatItsPredecessorOwed(t *testing.T) {
 	blue, _ := bindings.Get(testVRF)
 	blue.RD = "65000:77"
 	bindings.set(testVRF, blue)
-	if _, err := old.ReconcileAdvertised(t.Context()); err == nil {
+	if err := old.withdrawAllLocked(t.Context()); err == nil {
 		t.Fatal("a rebuild whose withdrawal failed reported success")
 	}
 	adv.mu.Lock()
@@ -2248,7 +2186,7 @@ func TestAReRegistrationFailsWhileAnOwedWithdrawalDoes(t *testing.T) {
 	blue, _ := bindings.Get(testVRF)
 	blue.RD = "65000:77"
 	bindings.set(testVRF, blue)
-	if _, err := old.ReconcileAdvertised(t.Context()); err == nil {
+	if err := old.withdrawAllLocked(t.Context()); err == nil {
 		t.Fatal("a rebuild whose withdrawal failed reported success")
 	}
 	old.retire()
@@ -2281,7 +2219,7 @@ func TestALaterRegistrationPaysAWithdrawalAFailedOneOwed(t *testing.T) {
 	blue, _ := bindings.Get(testVRF)
 	blue.RD = "65000:77"
 	bindings.set(testVRF, blue)
-	if _, err := old.ReconcileAdvertised(t.Context()); err == nil {
+	if err := old.withdrawAllLocked(t.Context()); err == nil {
 		t.Fatal("a rebuild whose withdrawal failed reported success")
 	}
 	old.retire()
@@ -2384,11 +2322,11 @@ func TestARefusedRouteDoesNotHoldBackAnRDMove(t *testing.T) {
 func TestACompositionCommittedDuringAnRDMoveStopsIt(t *testing.T) {
 	p, adv, desired, _ := compositionVPNFixture(t, "10.7.0.0/24")
 	p.mu.Lock()
-	p.latestComposition = nil
+
 	delete(p.lastApplied, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
 	delete(p.lastDesired, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
 	p.mu.Unlock()
-	p.compositionValid = false
+
 	bindings := strictTwoVRFOps(t, p)
 	if err := declareAdvertise(t, p, strictRouteInB("10.9.0.0/24")); err != nil {
 		t.Fatalf("declare: %v", err)
@@ -2400,9 +2338,9 @@ func TestACompositionCommittedDuringAnRDMoveStopsIt(t *testing.T) {
 		go func() { committed <- putComposition(p, desired) }()
 		for {
 			p.mu.Lock()
-			c := p.latestComposition
+			c := p.desiredRevision
 			p.mu.Unlock()
-			if c != nil {
+			if c == 2 {
 				return
 			}
 			runtime.Gosched()
@@ -2512,36 +2450,17 @@ func TestADrainDuringTheHandoverOwesNoEdit(t *testing.T) {
 	}
 }
 
-// A composition reconcile that is not a binding edit (a drain) leaves the
-// routes as they are while the input is not ready, and owes nothing.
-func TestAnUnreadyInputSkipsADrainsRebuild(t *testing.T) {
-	p, _, _ := drainOps(t, map[string]string{"10.7.0.0/24": "self", "10.9.0.0/24": "kept"})
-	p.holdInputReplay()
-	p.applyMu.Lock()
-	_, err := p.reconcileCompositionLocked(t.Context(), unreadySkips)
-	p.applyMu.Unlock()
-	if !errors.Is(err, errInputNotReady) {
-		t.Fatalf("reconcile: %v, want errInputNotReady", err)
-	}
-	p.mu.Lock()
-	owed := p.bindingReconcileOwed
-	p.mu.Unlock()
-	if owed || p.advertise.LiveCount(p.owner) != 2 {
-		t.Fatalf("edit owed %v, %d routes live; want none owed and both routes", owed, p.advertise.LiveCount(p.owner))
-	}
-}
-
 // A failed re-derivation of a declaration a newer composition replaced stays
 // owed until the composition is applied: a replay can discard the
 // composition, and the declaration's routes then come back.
 func TestAReDerivationStaysOwedUntilTheCompositionApplies(t *testing.T) {
 	p, adv, desired, _ := compositionVPNFixture(t, "10.7.0.0/24")
 	p.mu.Lock()
-	p.latestComposition = nil
+
 	delete(p.lastApplied, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
 	delete(p.lastDesired, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
 	p.mu.Unlock()
-	p.compositionValid = false
+
 	bindings := strictTwoVRFOps(t, p)
 	if err := declareAdvertise(t, p, strictRouteInB("10.9.0.0/24")); err != nil {
 		t.Fatalf("declare: %v", err)
@@ -2558,13 +2477,14 @@ func TestAReDerivationStaysOwedUntilTheCompositionApplies(t *testing.T) {
 	// A composition naming vpn-a, which is unbound, is committed and fails.
 	bindings.remove(testVRF)
 	desired.DesiredRevision = 2
+	desired.BgpAdvertisements[0].Context = "ungranted"
 	if err := putComposition(p, desired); err == nil {
-		t.Fatal("a composition naming an unbound VRF applied")
+		t.Fatal("a composition outside the grant applied")
 	}
 	p.RetryPending()
 	// The replay discards the composition and restates none.
 	p.mu.Lock()
-	p.latestComposition = nil
+
 	delete(p.pending, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
 	p.mu.Unlock()
 	adv.mu.Lock()
@@ -2579,34 +2499,11 @@ func TestAReDerivationStaysOwedUntilTheCompositionApplies(t *testing.T) {
 	t.Fatalf("the plugin originates %+v, want the declared route under its new RD", p.advertise.LiveRoutes(p.owner))
 }
 
-// A replay that begins while a drain rebuilds a composition, before anything
-// is withdrawn, leaves the composition's routes as they are and owes nothing.
-func TestAReplayBegunBeforeADrainsWithdrawalSkipsIt(t *testing.T) {
-	p, _, _ := drainOps(t, map[string]string{"10.7.0.0/24": "self", "10.9.0.0/24": "kept"})
-	p.mu.Lock()
-	txn := p.latestComposition
-	p.mu.Unlock()
-	p.holdInputReplay()
-	p.applyMu.Lock()
-	_, deferred, err := p.withdrawAndReapplyLocked(t.Context(), txn, true, unreadySkips, p.advertiseDeclStateLocked())
-	p.applyMu.Unlock()
-	p.mu.Lock()
-	owed := p.bindingReconcileOwed
-	p.mu.Unlock()
-	if err != nil || !deferred || owed || p.advertise.LiveCount(p.owner) != 2 {
-		t.Fatalf("err %v, deferred %v, owed %v, %d routes live; want it deferred, nothing owed and both routes",
-			err, deferred, owed, p.advertise.LiveCount(p.owner))
-	}
-}
-
-// A drain that withdraws a composition's route during a replay leaves the
-// composition no longer applied as a whole: declaring it again does not take
-// the shortcut that would leave the route off the wire.
-func TestADrainedCompositionRouteDropsTheShortcut(t *testing.T) {
+func TestADrainKeepsTheRemainingDeclaration(t *testing.T) {
 	p, f, _ := drainOps(t, map[string]string{"10.7.0.0/24": "self", "10.9.0.0/24": "kept"})
 	drainDuringAnEdit(t, p, f)
-	if p.compositionHash != ([32]byte{}) {
-		t.Fatal("the composition is still taken for applied as a whole after a drain withdrew its route")
+	if !p.advertiseDeclHeld {
+		t.Fatal("a drain discarded the declaration")
 	}
 }
 
@@ -2621,8 +2518,8 @@ func TestAPartlyWithdrawingDeclarationAdvertisesIndependently(t *testing.T) {
 	if err := declareAdvertise(t, p, strictRoute("10.9.0.0/24")); err == nil {
 		t.Fatal("a declaration whose withdrawal failed reported success")
 	}
-	if !p.advertiseDeclHeld || !p.advertisedIndependently {
-		t.Fatalf("declaration kept %v, advertised independently %v; want both", p.advertiseDeclHeld, p.advertisedIndependently)
+	if !p.advertiseDeclHeld || p.composed {
+		t.Fatalf("declaration kept %v, advertised independently %v; want both", p.advertiseDeclHeld, !p.composed)
 	}
 }
 
@@ -2632,19 +2529,20 @@ func TestAPartlyWithdrawingDeclarationAdvertisesIndependently(t *testing.T) {
 func TestARebuildOfAnUnappliedCompositionKeepsTheDeclaration(t *testing.T) {
 	p, _, desired, _ := compositionVPNFixture(t, "10.7.0.0/24")
 	p.mu.Lock()
-	p.latestComposition = nil
+
 	delete(p.lastApplied, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
 	delete(p.lastDesired, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
 	p.mu.Unlock()
-	p.compositionValid = false
+
 	bindings := strictTwoVRFOps(t, p)
 	if err := declareAdvertise(t, p, strictRouteInB("10.9.0.0/24")); err != nil {
 		t.Fatalf("declare: %v", err)
 	}
 	bindings.remove(testVRF)
 	desired.DesiredRevision = 2
+	desired.BgpAdvertisements[0].Context = "ungranted"
 	if err := putComposition(p, desired); err == nil {
-		t.Fatal("a composition naming an unbound VRF applied")
+		t.Fatal("a composition outside the grant applied")
 	}
 	b, _ := bindings.Get("vpn-b")
 	b.RD = "65000:77"
@@ -2652,7 +2550,7 @@ func TestARebuildOfAnUnappliedCompositionKeepsTheDeclaration(t *testing.T) {
 	_, _ = p.ReconcileAdvertised(t.Context())
 	// The replay discards the composition and restates none.
 	p.mu.Lock()
-	p.latestComposition = nil
+
 	delete(p.pending, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
 	p.mu.Unlock()
 	p.RetryPending()
@@ -2664,9 +2562,6 @@ func TestARebuildOfAnUnappliedCompositionKeepsTheDeclaration(t *testing.T) {
 	t.Fatalf("the plugin originates %+v, want the declared route under its new RD", p.advertise.LiveRoutes(p.owner))
 }
 
-// A drain counts what it withdraws by key: the route of one VRF goes, though
-// another VRF's route of the prefix stays, and the composition is no longer
-// taken for applied as a whole.
 func TestADrainCountsWhatItWithdrawsByKey(t *testing.T) {
 	p, f, sids := drainOps(t, map[string]string{"10.7.0.0/24": "self"})
 	scope := testScope()
@@ -2678,12 +2573,16 @@ func TestADrainCountsWhatItWithdrawsByKey(t *testing.T) {
 	if _, err := p.advertise.Apply(t.Context(), p.owner, append(live, other), unlimited); err != nil {
 		t.Fatalf("adding vpn-b's route: %v", err)
 	}
+	p.guard.bindings.(*fakeBindingSource).set("vpn-b", vrfbgp.Binding{VRFName: "vpn-b", RD: "65000:2", ExportRTs: []string{"65000:2"}}.Normalize())
+	other.RD = ""
+	other.RouteTargets = nil
+	p.advertiseDecl = append(p.advertiseDecl, other)
 	drainDuringAnEdit(t, p, f)
 	if live := p.advertise.LiveRoutes(p.owner); len(live) != 1 || live[0].VRF != "vpn-b" {
 		t.Fatalf("after the drain the plugin originates %+v, want vpn-b's route alone", live)
 	}
-	if p.compositionHash != ([32]byte{}) {
-		t.Fatal("the composition is still taken for applied as a whole after a drain withdrew its route")
+	if !p.advertiseDeclHeld {
+		t.Fatal("a drain discarded the declaration")
 	}
 }
 

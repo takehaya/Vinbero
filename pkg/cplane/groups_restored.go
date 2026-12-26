@@ -111,7 +111,7 @@ func (s *groupStore) restored() []string {
 func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	p.compositionValid = false
+
 	p.mu.Lock()
 	p.clearGroupsLocked()
 	p.mu.Unlock()
@@ -326,6 +326,7 @@ var errRestoredEVPNLeft = errors.New("restored EVPN entries are left")
 // took over (compositionMaps.sweepRestoredEVPN). It returns an error while
 // some are left, for the caller to try again. The caller holds applyMu.
 func (p *PluginOps) sweepRestoredEVPNLocked() error {
+	p.serviceEntries = -1
 	left, err := p.services.sweepRestoredEVPN(p.owner)
 	if err == nil && left {
 		err = errRestoredEVPNLeft
@@ -344,6 +345,7 @@ func (p *PluginOps) flushServicesLocked() error {
 	if p.services == nil {
 		return nil
 	}
+	p.serviceEntries = -1
 	if p.takeoverKeepsEVPN {
 		p.mu.Lock()
 		p.restoredState.kept = true
