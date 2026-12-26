@@ -841,7 +841,10 @@ type BgpPeerStatus struct {
 	// last try to add it failed (interface down, neighbor not known yet or not
 	// unique, secret not readable); for a peer saved from the API, what it
 	// names that the start did not find (a peer group, a keychain, a family),
-	// until a start finds it. Empty for a peer the speaker has.
+	// until a start finds it; for a peer the speaker holds administratively
+	// down because a saved policy assignment of its address is pending, that
+	// assignment and what it misses, until the assignment is set or deleted.
+	// Empty otherwise.
 	PendingReason string `protobuf:"bytes,29,opt,name=pending_reason,json=pendingReason,proto3" json:"pending_reason,omitempty"`
 }
 
