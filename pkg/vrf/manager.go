@@ -1354,16 +1354,23 @@ func (m *Manager) RemoveBridgeMember(name, member string, ops BridgeOps) (VRF, e
 // memberIsInConfig reports whether the config declares the port, under the
 // name the request uses or under another name of the same interface (an
 // altname): the kernel resolves either, so the port would be enslaved again
-// at the next start even when the removal named it by the other name.
-func memberIsInConfig(b *Bridge, member string) bool {
+// at the next start even when the removal named it by the other name. The
+// port is looked up with the same call the release uses (netlink.LinkByName),
+// so both see the same interface; a lookup that fails with anything but "no
+// such device" is returned, since the names cannot be compared without it.
+// A port that is gone is compared by the requested name alone.
+func memberIsInConfig(b *Bridge, member string) (bool, error) {
 	names := []string{member}
-	if links, err := SnapshotLink(member); err == nil {
-		for _, l := range links {
-			names = append(names, l.Name)
-			names = append(names, l.AltNames...)
-		}
+	link, err := linkByName(member)
+	switch {
+	case errors.As(err, &netlink.LinkNotFoundError{}):
+	case err != nil:
+		return false, fmt.Errorf("member %s lookup: %w", member, err)
+	case link != nil:
+		names = append(names, link.Attrs().Name)
+		names = append(names, link.Attrs().AltNames...)
 	}
-	return slices.ContainsFunc(b.ConfigMembers, func(n string) bool { return slices.Contains(names, n) })
+	return slices.ContainsFunc(b.ConfigMembers, func(n string) bool { return slices.Contains(names, n) }), nil
 }
 
 // changeBridgeMember runs ops outside m.mu, like AttachBridge; VrfServer.mu
@@ -1383,9 +1390,15 @@ func (m *Manager) changeBridgeMember(name, member string, add bool, ops BridgeOp
 	if v.Bridge.Name == member {
 		return VRF{}, fmt.Errorf("vrf %q: bridge %q cannot be its own member", name, member)
 	}
-	if !add && memberIsInConfig(v.Bridge, member) {
-		return VRF{}, fmt.Errorf("%w: %s is in vrfs.entries[].bridge.members of vrf %q and is enslaved to %s again on every start; remove it there and restart",
-			ErrConfigMember, member, name, v.Bridge.Name)
+	if !add {
+		inConfig, err := memberIsInConfig(v.Bridge, member)
+		if err != nil {
+			return VRF{}, err
+		}
+		if inConfig {
+			return VRF{}, fmt.Errorf("%w: %s is in vrfs.entries[].bridge.members of vrf %q and is enslaved to %s again on every start; remove it there and restart",
+				ErrConfigMember, member, name, v.Bridge.Name)
+		}
 	}
 	if add {
 		if err := ops.AddBridgeMember(v.Bridge.Name, member); err != nil {
