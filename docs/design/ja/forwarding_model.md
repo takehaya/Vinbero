@@ -227,7 +227,7 @@ vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifinde
 
 ## VLAN の tag が付いた入口
 
-入口のリンクが VLAN の tag (802.1Q、QinQ) を付けたフレームを受け取っても、Vinbero は tag の内側の IPv6 や IPv4 のヘッダを処理します。tag は入口のリンクのものなので、XDP で出口へ redirect するフレームからは tag を取り除きます。出口のリンクに合わせて tag を付けることはしません。
+入口のリンクが VLAN の tag (802.1Q、QinQ) を付けたフレームを受け取っても、Vinbero は tag の内側の IPv6 や IPv4 のヘッダを処理します。tag は入口のリンクのものなので、XDP で出口へ redirect するフレームからは tag を取り除きます。出口のリンクに合わせて tag を付けることはしません。tag を付けるのは、route した先の bridge domain の tag をフレームに付ける asymmetric IRB だけです (下記)。
 
 - decap する behavior (End.DT4/DT6/DT46、End.DX4/DX6、USD flavor) は、外側のヘッダと一緒に tag を取り除き、Ethernet ヘッダの EtherType を内側のパケットのもの (IPv4 なら 0x0800、IPv6 なら 0x86DD) にします。tc へ渡すフレームも同じです。
 - パケットを書き換えて送る behavior (End、End.T、End.AN、End.X、uN と uA の shift、REPLACE-CSID) は、出口へ redirect する前に tag を取り除きます。uA と End.X(REP) が adjacency の neighbour を解決できずに tc へ渡すフレーム、H.Insert と End.B6 の SRH の挿入、End.AM の service への転送と service からの戻りも同じです。
@@ -235,6 +235,7 @@ vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifinde
 - service からの戻りの L3 の回線は、tag が 1 つまでのフレームを処理します。QinQ のフレームが届くと、payload の型が合わないフレームとして kernel に渡します。
 - GTP-U を外す headend (H.M.GTP4.D、H.M.GTP6.D) は、H.Encaps と同じく、外側の IP、UDP、GTP-U のヘッダと一緒に tag を取り除きます。変換したフレームを kernel へ渡すときも tag はありません。End.M.GTP6.D は、SRH の後ろの GTP-U については、パケットを書き換えて送るほかの behavior と同じく、redirect する前に tag を取り除き、kernel へ渡すフレームには tag を付けたまま渡します。SRH の無い GTP-U は H.M.GTP6.D と同じく変換し、外側のヘッダと一緒に tag を取り除きます。End.M.GTP4.E と End.M.GTP6.E は外側の IPv6 ヘッダと一緒に tag を取り除くので、組み立てた GTP-U のフレームには tc や kernel へ渡すときも tag がありません。kernel はそのフレームを、入口の VLAN の device ではなく親の device で受け取ります。
 - フレーム全体を運ぶ L2 の headend と Ethernet 型の service の戻りの回線は対象外で、tag もフレームの一部として運びます。
+- anycast gateway MAC 宛てのフレームを別の bridge domain へ route して remote PE へ送る asymmetric IRB は、入口の tag を取り除き、宛先の bridge domain の 802.1Q の tag を priority 0 で付けます。VLAN ID は、この node にある宛先の bridge domain の回線がすべて持つ同じ値です。remote の End.DT2U はフレームをそのまま届けるので、フレームはそれらの回線から switch したフレームと同じ tag で届きます。これが成り立つのは、回線のフレームが 802.1Q の tag を 1 つ持つときです。回線から switch したフレームは 802.1ad の tag や 2 つの tag もそのまま運びますが、route したフレームに付くのは 802.1Q の tag 1 つです。宛先の bridge domain の回線がこの node に無いときや、回線の VLAN ID が揃っていないときは、tag を付けずに送ります。
 
 ## default と explicit という共通パターン
 

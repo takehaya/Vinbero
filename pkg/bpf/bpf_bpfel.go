@@ -233,7 +233,8 @@ type BpfHeadendEntry struct {
 	_           structs.HostLayout
 	Mode        uint8
 	NumSegments uint8
-	PadPolicy   uint16
+	FoldCsidLen uint8
+	FoldSlots   uint8
 	PolicyId    uint32
 	SrcAddr     [16]uint8
 	DstAddr     [16]uint8
@@ -367,10 +368,12 @@ type BpfSidFunctionEntry struct {
 }
 
 type BpfSrPolicyValue struct {
-	_    structs.HostLayout
-	Len  uint8
-	Pad  [3]uint8
-	Segs [10][16]uint8
+	_            structs.HostLayout
+	Len          uint8
+	FoldOff      uint8
+	FoldKindCsid uint8
+	FoldBlockLen uint8
+	Segs         [10][16]uint8
 }
 
 type BpfStatsEntry struct {
@@ -380,9 +383,9 @@ type BpfStatsEntry struct {
 }
 
 type BpfSviToBdVal struct {
-	_    structs.HostLayout
-	BdId uint16
-	Pad  uint16
+	_      structs.HostLayout
+	BdId   uint16
+	VlanId uint16
 }
 
 type BpfTailcallCtx struct {

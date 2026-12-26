@@ -246,7 +246,7 @@ func wantSidKeyIndex(t *testing.T, m *MapOperations) {
 	}
 	got := make(map[LpmKeyV6]bool)
 	for _, k := range keys.All() {
-		got[k] = true
+		got[k.key] = true
 	}
 	if !maps.Equal(got, want) {
 		t.Fatalf("index of the SID keys %v, want %v", got, want)
@@ -348,5 +348,45 @@ func TestFullLPM_FailedRewriteCountsAsAWrite(t *testing.T) {
 	}
 	if after := m.sidWriteCount(); after == before {
 		t.Fatalf("writes %d after a delete and a put-back, want more than %d", after, before)
+	}
+}
+
+// Compare the dense-pool summaries with an exhaustive count, including
+// shorter siblings, held keys and non-byte-aligned function fields.
+func TestSIDIndexCounts(t *testing.T) {
+	m := &MapOperations{sidKeys: new(sidKeyIndex)}
+	base := netip.MustParsePrefix("fd00:1:1::/48")
+	for fn := 0; fn < 256; fn++ {
+		addr := base.Addr().As16()
+		addr[6] = byte(fn)
+		k := LpmKeyV6{Addr: addr, Prefixlen: 128}
+		m.sidKeys.put(&k, SidFunctionEntry{Action: 1})
+		k.Prefixlen = 56
+		m.sidKeys.put(&k, SidFunctionEntry{Action: 1})
+		if fn%3 == 0 {
+			m.sidKeys.remove(sidKeyPrefix(&k))
+		}
+		if fn%2 == 0 {
+			k.Prefixlen = 128
+			m.sidKeys.put(&k, heldSidEntry)
+		}
+	}
+	for width := 48; width <= 56; width++ {
+		for bits := 48; bits <= width; bits++ {
+			for block := 0; block < 1<<(bits-48); block++ {
+				addr := base.Addr().As16()
+				addr[6] = byte(block << (56 - bits))
+				p := netip.PrefixFrom(netip.AddrFrom16(addr), bits)
+				var want uint64
+				for fn := int(addr[6]); fn < int(addr[6])+1<<(56-bits); fn += 1 << (56 - width) {
+					if fn%6 != 0 {
+						want++
+					}
+				}
+				if n, err := m.LiveSIDCount(p, width, true); err != nil || n != want {
+					t.Fatalf("%s /%d: %d %v, want %d", p, width, n, err, want)
+				}
+			}
+		}
 	}
 }

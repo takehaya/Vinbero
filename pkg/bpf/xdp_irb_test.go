@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"maps"
 	"net"
 	"os"
 	"runtime"
@@ -553,6 +555,119 @@ func TestSetIrbGatewaysAndReadMapUsage(t *testing.T) {
 	}
 	if len(svis) != 1 || svis[25].BdId != 200 {
 		t.Errorf("svi_to_bd_map after replace = %+v, want {25:200}", svis)
+	}
+}
+
+// TestSetIrbGatewaysTagsSviWithBdVlan checks that an svi_to_bd entry carries
+// the VLAN ID that its BD's circuits share, whether the circuits come before
+// or after the gateways, and 0 when they differ or the BD has none.
+func TestSetIrbGatewaysTagsSviWithBdVlan(t *testing.T) {
+	h := newXDPTestHelper(t)
+	srcAddr, _ := ParseIPv6("fc00:1::1")
+	segs, num, _ := ParseSegments([]string{"fc00:2::100"})
+	h.createHeadendL2Entry(1, 200, srcAddr, segs, num, 200)
+	if err := h.mapOps.SetIrbGateways(map[BdIrbGwKey]BdIrbGwVal{
+		{BdId: 100, Mac: [6]uint8{0x02, 0, 0, 0, 1, 0}}: {L3VrfId: 1, SviIfindex: 10, L3VrfIfindex: 99, Asymmetric: 1},
+		{BdId: 200, Mac: [6]uint8{0x02, 0, 0, 0, 2, 0}}: {L3VrfId: 1, SviIfindex: 20, L3VrfIfindex: 99, Asymmetric: 1},
+	}); err != nil {
+		t.Fatalf("SetIrbGateways: %v", err)
+	}
+	want := func(step string, want map[uint32]SviToBdVal) {
+		t.Helper()
+		got, err := h.mapOps.ListSviToBd()
+		if err != nil {
+			t.Fatalf("%s: ListSviToBd: %v", step, err)
+		}
+		if !maps.Equal(got, want) {
+			t.Fatalf("%s: svi_to_bd_map = %+v, want %+v", step, got, want)
+		}
+	}
+	move := func(ifindex uint32, vlan, bd uint16) {
+		t.Helper()
+		if err := h.mapOps.CreateHeadendL2(ifindex, vlan, &HeadendEntry{
+			Mode:        uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2),
+			NumSegments: num, SrcAddr: srcAddr, Segments: segs, BdId: bd,
+		}, [ESILen]byte{}); err != nil {
+			t.Fatalf("CreateHeadendL2(%d, %d, bd %d): %v", ifindex, vlan, bd, err)
+		}
+	}
+	want("circuit before the gateways", map[uint32]SviToBdVal{10: {BdId: 100}, 20: {BdId: 200, VlanId: 200}})
+
+	h.createHeadendL2Entry(2, 200, srcAddr, segs, num, 200)
+	want("second circuit of the same VLAN", map[uint32]SviToBdVal{10: {BdId: 100}, 20: {BdId: 200, VlanId: 200}})
+	h.createHeadendL2Entry(3, 300, srcAddr, segs, num, 200)
+	want("circuit of another VLAN", map[uint32]SviToBdVal{10: {BdId: 100}, 20: {BdId: 200}})
+	if err := h.mapOps.DeleteHeadendL2(3, 300); err != nil {
+		t.Fatalf("DeleteHeadendL2: %v", err)
+	}
+	want("circuit of another VLAN removed", map[uint32]SviToBdVal{10: {BdId: 100}, 20: {BdId: 200, VlanId: 200}})
+
+	h.createHeadendL2Entry(5, 100, srcAddr, segs, num, 100)
+	want("circuit after the gateways", map[uint32]SviToBdVal{10: {BdId: 100, VlanId: 100}, 20: {BdId: 200, VlanId: 200}})
+	if _, err := h.mapOps.DeleteHeadendL2Where(func(ifindex uint32) bool { return ifindex == 5 }); err != nil {
+		t.Fatalf("DeleteHeadendL2Where: %v", err)
+	}
+	want("last circuit removed", map[uint32]SviToBdVal{10: {BdId: 100}, 20: {BdId: 200, VlanId: 200}})
+
+	move(2, 200, 100)
+	want("circuit moved to the other BD", map[uint32]SviToBdVal{10: {BdId: 100, VlanId: 200}, 20: {BdId: 200, VlanId: 200}})
+	move(1, 200, 100)
+	want("BD left without circuits", map[uint32]SviToBdVal{10: {BdId: 100, VlanId: 200}, 20: {BdId: 200}})
+}
+
+// TestXDPAsymmetricIRB_RemoteEncapCarriesDestinationTag checks that a frame
+// routed into a bridge domain whose circuits are {port, VLAN} leaves with
+// that VLAN's 802.1Q tag, as a frame switched into it would, whether it came
+// in untagged (a tag pushed) or tagged (the tag replaced).
+func TestXDPAsymmetricIRB_RemoteEncapCarriesDestinationTag(t *testing.T) {
+	for _, srcVlan := range []uint16{0, 100} {
+		t.Run(fmt.Sprintf("ingress vlan %d", srcVlan), func(t *testing.T) {
+			env := setupAsymmetricIRBEnv(t, srcVlan, vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+			l2Segs, l2Num, _ := ParseSegments([]string{"fc00:2::100"})
+			env.h.createHeadendL2Entry(env.ingressIdx, 200, env.srcAddr, l2Segs, l2Num, 200)
+			innerEthOff := ethHeaderLen + ipv6HeaderLen + srhBaseLen + ipv6AddrLen
+
+			for _, tc := range []struct {
+				name    string
+				pkt     []byte
+				etype   uint16
+				ttlOff  int
+				checkV4 bool
+			}{
+				{"IPv4", buildIRBEthIPv4(t, env.hostAMAC, env.bd100GW, srcVlan, net.ParseIP("10.10.0.10"), net.ParseIP("10.20.0.20"), 64, 0x1234), 0x0800, 8, true},
+				{"IPv6", buildIRBEthIPv6(t, env.hostAMAC, env.bd100GW, srcVlan, net.ParseIP("2001:db8:10::10"), net.ParseIP("2001:db8:20::20"), 64), 0x86DD, 7, false},
+			} {
+				ret, out := env.h.runOnIfindex(tc.pkt, env.ingressIdx)
+				if ret != XDP_REDIRECT {
+					t.Fatalf("%s: ret=%d, want XDP_REDIRECT", tc.name, ret)
+				}
+				verifyOuterIPv6Header(t, out, env.srcAddr, env.pe2Segs[0])
+				if gotDMAC := net.HardwareAddr(out[innerEthOff : innerEthOff+6]); !bytes.Equal(gotDMAC, env.hostBMAC) {
+					t.Errorf("%s: inner DMAC = %s, want HostB %s", tc.name, gotDMAC, env.hostBMAC)
+				}
+				if gotSMAC := net.HardwareAddr(out[innerEthOff+6 : innerEthOff+12]); !bytes.Equal(gotSMAC, env.bd200GW) {
+					t.Errorf("%s: inner SMAC = %s, want BD200 GW %s", tc.name, gotSMAC, env.bd200GW)
+				}
+				if tpid := binary.BigEndian.Uint16(out[innerEthOff+12:]); tpid != 0x8100 {
+					t.Fatalf("%s: inner EtherType = 0x%04x, want 0x8100 (the tag of BD200)", tc.name, tpid)
+				}
+				if tci := binary.BigEndian.Uint16(out[innerEthOff+14:]); tci != 200 {
+					t.Errorf("%s: inner TCI = 0x%04x, want VLAN 200 with priority 0", tc.name, tci)
+				}
+				if et := binary.BigEndian.Uint16(out[innerEthOff+16:]); et != tc.etype {
+					t.Fatalf("%s: encapsulated EtherType = 0x%04x, want 0x%04x", tc.name, et, tc.etype)
+				}
+				l3Off := innerEthOff + ethHeaderLen + 4
+				if got := out[l3Off+tc.ttlOff]; got != 63 {
+					t.Errorf("%s: inner TTL/HopLimit = %d, want 63", tc.name, got)
+				}
+				if tc.checkV4 {
+					if res := ipv4HeaderChecksum(out[l3Off : l3Off+ipv4HeaderLen]); res != 0 {
+						t.Errorf("%s: inner IPv4 checksum residual = 0x%04x, want 0", tc.name, res)
+					}
+				}
+			}
+		})
 	}
 }
 

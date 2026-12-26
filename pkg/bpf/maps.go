@@ -239,8 +239,10 @@ type MapOperations struct {
 	// sidKeys indexes the keys of sid_function_map by prefix (sid_keys.go):
 	// nil until first needed. sidWrites counts the writes of the map
 	// (ListSidFunctions). Both guarded by sidLifecycle.
-	sidKeys   *bart.Table[LpmKeyV6]
-	sidWrites uint64
+	sidKeys         *sidKeyIndex
+	sidReservations sidReservations
+	sidRemoved      func(netip.Addr) // called after unlocking sidLifecycle
+	sidWrites       uint64
 	// REPLACE services by their address with index zero, under sidLifecycle.
 	replaceServices map[[16]byte]ReplaceServiceSID
 	// sidPutFault, set only by tests, fails a sid_function_map write of an
@@ -300,6 +302,16 @@ type MapOperations struct {
 	// table that have been warned about (noteBdLocalEsiOverflow), under
 	// headendL2Lifecycle.
 	bdLocalEsiWarned map[uint16]struct{}
+	// irbSvis lists, by BD, the SVIs svi_to_bd_map maps to it, as the last
+	// SetIrbGateways that succeeded wrote them: a change of the BD's
+	// circuits writes its VLAN ID into their entries again. Guarded by
+	// headendL2Lifecycle.
+	irbSvis map[uint16][]uint32
+	// bdVlans counts the circuits of each BD by VLAN ID (bdFrameVlan). It
+	// is built from headend_l2_map the first time an IRB SVI needs it and
+	// kept by every headend_l2 write after that, so a node without IRB
+	// never builds it. Guarded by headendL2Lifecycle.
+	bdVlans map[uint16]map[uint16]int
 
 	// bdPeerLifecycle serializes bd_peer create and delete for the same
 	// reason: the operator RPC path and the BGP applier write the forward,
@@ -2076,8 +2088,13 @@ func (m *MapOperations) deleteSidFunctionInternal(triggerPrefix string, requeste
 		return false, fmt.Errorf("failed to build LPM key: %w", err)
 	}
 	m.sidLifecycle.Lock()
-	defer m.sidLifecycle.Unlock()
-	return m.deleteSidFunctionLocked(key, triggerPrefix, requester, force, true)
+	removed, err := m.deleteSidFunctionLocked(key, triggerPrefix, requester, force, true)
+	notify := m.sidRemoved
+	m.sidLifecycle.Unlock()
+	if removed && notify != nil {
+		notify(sidKeyPrefix(key).Addr())
+	}
+	return removed, err
 }
 
 func (m *MapOperations) deleteSidFunctionLocked(key *LpmKeyV6, triggerPrefix string, requester OwnerTag, force, allowHold bool) (bool, error) {
@@ -2570,7 +2587,7 @@ func (m *MapOperations) CreateHeadendV4(triggerPrefix string, entry *HeadendEntr
 // CreateHeadendV4In is CreateHeadendV4 for the entry of triggerPrefix in
 // VRF vrfID. The same prefix in two VRFs is two entries with their own owners.
 func (m *MapOperations) CreateHeadendV4In(vrfID uint32, triggerPrefix string, entry *HeadendEntry, owner OwnerTag) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWrote(m.headendDsts(entry)...)
 	key, err := BuildHeadendV4Key(vrfID, triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
@@ -2926,20 +2943,147 @@ func deleteMapStale[K comparable, V any](m *ebpf.Map, old, want map[K]V, touched
 	return nil
 }
 
+// bdFrameVlan is the VLAN ID of the frames of a BD whose circuits on this
+// node count vlans by VLAN ID: the one they all share. A frame routed into
+// the BD leaves with it, as a frame switched into the BD would. No circuit,
+// circuits of different VLAN IDs, or an ID no tag can carry give 0
+// (untagged).
+func bdFrameVlan(vlans map[uint16]int) uint16 {
+	if len(vlans) != 1 {
+		return 0
+	}
+	for v := range vlans {
+		if v <= 0x0fff {
+			return v
+		}
+	}
+	return 0
+}
+
+// noteBdVlanLocked counts a circuit of VLAN vlan in bd (n = 1) or takes it
+// off (n = -1), once bdVlans is built. The caller holds headendL2Lifecycle.
+func (m *MapOperations) noteBdVlanLocked(bd, vlan uint16, n int) {
+	if m.bdVlans == nil || bd == 0 {
+		return
+	}
+	c := m.bdVlans[bd]
+	if c == nil {
+		c = make(map[uint16]int)
+		m.bdVlans[bd] = c
+	}
+	c[vlan] += n
+	if c[vlan] <= 0 {
+		delete(c, vlan)
+	}
+	if len(c) == 0 {
+		delete(m.bdVlans, bd)
+	}
+}
+
+// bdVlansLocked returns bdVlans, built with one read of headend_l2_map the
+// first time. The caller holds headendL2Lifecycle.
+func (m *MapOperations) bdVlansLocked() (map[uint16]map[uint16]int, error) {
+	if m.bdVlans != nil {
+		return m.bdVlans, nil
+	}
+	out := make(map[uint16]map[uint16]int)
+	var (
+		key   HeadendL2Key
+		entry HeadendEntry
+	)
+	iter := m.objs.HeadendL2Map.Iterate()
+	for iter.Next(&key, &entry) {
+		if entry.BdId == 0 {
+			continue
+		}
+		if out[entry.BdId] == nil {
+			out[entry.BdId] = make(map[uint16]int)
+		}
+		out[entry.BdId][key.VlanId]++
+	}
+	if err := iter.Err(); err != nil {
+		return nil, fmt.Errorf("scan headend_l2: %w", err)
+	}
+	m.bdVlans = out
+	return out, nil
+}
+
+// tagIrbSvisLocked sets each entry of svis to its BD's VLAN ID
+// (bdFrameVlan). The caller holds headendL2Lifecycle.
+func (m *MapOperations) tagIrbSvisLocked(svis map[uint32]SviToBdVal) error {
+	if len(svis) == 0 {
+		return nil
+	}
+	vlans, err := m.bdVlansLocked()
+	if err != nil {
+		return err
+	}
+	for svi, v := range svis {
+		v.VlanId = bdFrameVlan(vlans[v.BdId])
+		svis[svi] = v
+	}
+	return nil
+}
+
+// retagIrbSvisLocked writes the VLAN ID of each of bds again into the
+// svi_to_bd entries of its SVIs, after a change of its circuits. A BD
+// without an SVI costs nothing. The caller holds headendL2Lifecycle.
+func (m *MapOperations) retagIrbSvisLocked(bds ...uint16) error {
+	var svis map[uint32]SviToBdVal
+	for _, bd := range bds {
+		for _, svi := range m.irbSvis[bd] {
+			if svis == nil {
+				svis = make(map[uint32]SviToBdVal)
+			}
+			svis[svi] = SviToBdVal{BdId: bd}
+		}
+	}
+	if err := m.tagIrbSvisLocked(svis); err != nil {
+		return fmt.Errorf("tag svi to bd entries: %w", err)
+	}
+	var errs []error
+	for svi, v := range svis {
+		if err := m.objs.SviToBdMap.Put(&svi, &v); err != nil {
+			errs = append(errs, fmt.Errorf("failed to put svi to bd entry: %w", err))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // SetIrbGateways replaces bd_irb_gw_map and derives/reconciles svi_to_bd_map
 // all-or-nothing using snapshot-and-rollback so partial failures keep the prior state.
+// Each svi_to_bd entry carries its BD's VLAN ID (bdFrameVlan).
 func (m *MapOperations) SetIrbGateways(gateways map[BdIrbGwKey]BdIrbGwVal) error {
 	wantSvi, err := deriveSviToBd(gateways)
 	if err != nil {
 		return err
 	}
-	oldGw, err := m.listIrbGateways()
+	m.headendL2Lifecycle.Lock()
+	changed, err := m.setIrbGatewaysLocked(gateways, wantSvi)
+	m.headendL2Lifecycle.Unlock()
 	if err != nil {
 		return err
 	}
+	if changed {
+		m.resyncBumAll()
+	}
+	return nil
+}
+
+// setIrbGatewaysLocked is SetIrbGateways under headendL2Lifecycle, so that
+// no circuit change comes between the VLAN IDs it reads and the entries it
+// writes. It reports whether a gateway changed.
+func (m *MapOperations) setIrbGatewaysLocked(gateways map[BdIrbGwKey]BdIrbGwVal, wantSvi map[uint32]SviToBdVal) (bool, error) {
+	if err := m.tagIrbSvisLocked(wantSvi); err != nil {
+		return false, err
+	}
+	oldGw, err := m.listIrbGateways()
+	if err != nil {
+		return false, err
+	}
 	oldSvi, err := m.ListSviToBd()
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	var touchedGw []BdIrbGwKey
@@ -2953,24 +3097,26 @@ func (m *MapOperations) SetIrbGateways(gateways map[BdIrbGwKey]BdIrbGwVal) error
 	// exposing new gateways, and remove stale gateways before dropping old SVI->BD entries.
 	if err := putMapDiff(m.objs.SviToBdMap, oldSvi, wantSvi, &touchedSvi, "svi to bd"); err != nil {
 		rollback()
-		return err
+		return false, err
 	}
 	if err := putMapDiff(m.objs.BdIrbGwMap, oldGw, gateways, &touchedGw, "bd irb gw"); err != nil {
 		rollback()
-		return err
+		return false, err
 	}
 	if err := deleteMapStale(m.objs.BdIrbGwMap, oldGw, gateways, &touchedGw, "bd irb gw"); err != nil {
 		rollback()
-		return err
+		return false, err
 	}
 	if err := deleteMapStale(m.objs.SviToBdMap, oldSvi, wantSvi, &touchedSvi, "svi to bd"); err != nil {
 		rollback()
-		return err
+		return false, err
 	}
-	if len(touchedGw) > 0 {
-		m.resyncBumAll()
+	irbSvis := make(map[uint16][]uint32, len(wantSvi))
+	for svi, v := range wantSvi {
+		irbSvis[v.BdId] = append(irbSvis[v.BdId], svi)
 	}
-	return nil
+	m.irbSvis = irbSvis
+	return len(touchedGw) > 0, nil
 }
 
 // SetIrbPolicy writes the global IRB gate (index 0). A change rebuilds the
@@ -3004,7 +3150,7 @@ func (m *MapOperations) CreateHeadendV6(triggerPrefix string, entry *HeadendEntr
 // CreateHeadendV6In is CreateHeadendV6 for the entry of triggerPrefix in
 // VRF vrfID. The same prefix in two VRFs is two entries with their own owners.
 func (m *MapOperations) CreateHeadendV6In(vrfID uint32, triggerPrefix string, entry *HeadendEntry, owner OwnerTag) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWrote(m.headendDsts(entry)...)
 	key, err := BuildHeadendV6Key(vrfID, triggerPrefix)
 	if err != nil {
 		return fmt.Errorf("failed to build LPM key: %w", err)
@@ -3093,18 +3239,23 @@ func (m *MapOperations) ListHeadendV6IDs() (map[HeadendID]*HeadendEntry, error) 
 // holds the C-SID width, with the high bit set for REPLACE.
 type PolicyFold struct {
 	Offset, KindCSID, BlockLen uint8
+	// BlockIndex names the full SID starting the final REPLACE run.
+	BlockIndex uint8
 }
 
 const FoldReplace uint8 = 0x80
 
 // UpsertSRPolicy installs (or atomically replaces) the transport SID list
 // shared by every headend entry whose policy_id == policyID. The XDP
-// headend prepends these SIDs to each route's own service SID. The write
-// is value-atomic, so a policy change never exposes a torn segment list,
-// and it is O(1) regardless of how many routes steer onto the policy.
+// headend prepends these SIDs to each route's own service SID. The update
+// is O(1) regardless of how many routes steer onto the policy.
 func (m *MapOperations) UpsertSRPolicy(policyID uint32, transport []netip.Addr) error {
 	return m.UpsertSRPolicyWithFold(policyID, transport, PolicyFold{})
 }
+
+// Use one sequence across policy IDs because a preallocated element can
+// move between keys. Start a new daemon above recent pinned publications.
+var policySerial = uint64(time.Now().UnixNano())
 
 // UpsertSRPolicyWithFold writes the transport and its fold boundary together.
 // The three reserved bytes are zero on older maps and ignored by older readers.
@@ -3125,7 +3276,15 @@ func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []neti
 	}
 	var val BpfSrPolicyValue
 	val.Len = uint8(len(transport))
-	val.Pad = [3]byte{fold.Offset, fold.KindCSID, fold.BlockLen}
+	val.FoldOff, val.FoldKindCsid, val.FoldBlockLen = fold.Offset, fold.KindCSID, fold.BlockLen
+	if fold.KindCSID&FoldReplace != 0 {
+		// Packed entries have no locator block. Identify its full SID,
+		// reserving zero for policies written without this information.
+		if int(fold.BlockIndex)+1 >= len(transport) {
+			return fmt.Errorf("sr_policy %d: no packed container after REPLACE block index %d", policyID, fold.BlockIndex)
+		}
+		val.FoldBlockLen |= (fold.BlockIndex + 1) << 4
+	}
 	for i, sid := range transport {
 		// Is6 already covers IPv4-mapped IPv6 (Is4In6 implies Is6), so this
 		// single check rejects only genuine IPv4 SIDs, matching the decode
@@ -3134,6 +3293,11 @@ func (m *MapOperations) UpsertSRPolicyWithFold(policyID uint32, transport []neti
 			return fmt.Errorf("sr_policy %d: segment %d (%s) is not an IPv6 SID", policyID, i, sid)
 		}
 		val.Segs[i] = sid.As16()
+	}
+	// Only fold candidates need a publication number. The final slot
+	// is reserved for the service, so no serial goes on the wire.
+	if fold.Offset != 0 {
+		binary.NativeEndian.PutUint64(val.Segs[MaxSegments-1][4:12], atomic.AddUint64(&policySerial, 1))
 	}
 	if err := m.objs.SrPolicyMap.Put(policyID, &val); err != nil {
 		return fmt.Errorf("put sr_policy_map[%d]: %w", policyID, err)
@@ -3303,7 +3467,7 @@ type EcmpPath struct {
 // letting them mask freshly installed paths would starve those paths until
 // the prober's next write. The prober re-registers after a group change.
 func (m *MapOperations) PutEcmpGroup(groupID uint32, paths []EcmpPath, owner OwnerTag) error {
-	defer m.encapWrote(ecmpPathDsts(paths)...)
+	defer m.encapWrote(m.ecmpPathDsts(paths)...)
 	if err := validateEcmpGroup(groupID, paths); err != nil {
 		return err
 	}
@@ -3402,7 +3566,7 @@ func (m *MapOperations) trimReplacedEcmpGroup(groupID uint32, n int) error {
 // without touching its siblings or the group info. pathIndex must already
 // be covered by the group's num_paths; use PutEcmpGroup to grow or shrink.
 func (m *MapOperations) SetEcmpPath(groupID, pathIndex uint32, entry *HeadendEntry, requester OwnerTag) error {
-	defer m.encapWrote(headendDst(entry)...)
+	defer m.encapWrote(m.headendDsts(entry)...)
 	if groupID == EcmpGroupNone {
 		return fmt.Errorf("ecmp group id 0 is the no-group sentinel")
 	}
@@ -3633,7 +3797,7 @@ func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *He
 	defer func() { m.resyncBum(touched...) }() // after the unlock below
 	m.headendL2Lifecycle.Lock()
 	defer m.headendL2Lifecycle.Unlock()
-	var prev HeadendEntry
+	var prev HeadendEntry // BD 0 when there is none
 	if m.objs.HeadendL2Map.Lookup(key, &prev) == nil && prev.BdId != entry.BdId {
 		touched = append(touched, prev.BdId) // the AC left its old BD
 	}
@@ -3642,6 +3806,8 @@ func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *He
 	if err := m.objs.HeadendL2Map.Put(key, entry); err != nil {
 		return fmt.Errorf("failed to put headend L2 entry: %w", err)
 	}
+	m.noteBdVlanLocked(prev.BdId, vlanID, -1)
+	m.noteBdVlanLocked(entry.BdId, vlanID, 1)
 
 	var zero [ESILen]byte
 	var errs []error
@@ -3658,6 +3824,7 @@ func (m *MapOperations) CreateHeadendL2(ifindex uint32, vlanID uint16, entry *He
 	if esi != zero || hadESI || m.anyBdLocalEsi(touched) {
 		errs = append(errs, m.settleBdLocalEsi(touched...))
 	}
+	errs = append(errs, m.retagIrbSvisLocked(touched...))
 	return errors.Join(errs...)
 }
 
@@ -3675,7 +3842,9 @@ func (m *MapOperations) anyBdLocalEsi(bds []uint16) bool {
 
 // DeleteHeadendL2 removes a headend L2 entry from the map. The BD's local ESI
 // follows it; if that update fails it is retried on the next headend_l2
-// change, and the delete itself still succeeded.
+// change, and the delete itself still succeeded. The VLAN ID of the BD's
+// SVIs follows it too, and is written again by the next change of the BD's
+// circuits or of the IRB gateways.
 func (m *MapOperations) DeleteHeadendL2(ifindex uint32, vlanID uint16) error {
 	key := buildHeadendL2Key(ifindex, vlanID)
 	var bd uint16
@@ -3691,6 +3860,7 @@ func (m *MapOperations) DeleteHeadendL2(ifindex uint32, vlanID uint16) error {
 		return err
 	}
 	_ = m.settleBdLocalEsi(bd)
+	_ = m.retagIrbSvisLocked(bd)
 	return nil
 }
 
@@ -3705,6 +3875,7 @@ func (m *MapOperations) deleteHeadendL2Locked(key *HeadendL2Key) (uint16, error)
 	if err := m.objs.HeadendL2Map.Delete(key); err != nil {
 		return 0, fmt.Errorf("failed to delete headend L2 entry: %w", err)
 	}
+	m.noteBdVlanLocked(prev.BdId, key.VlanId, -1)
 	_ = m.objs.HeadendL2ExtMap.Delete(key)
 	return prev.BdId, nil
 }
@@ -3788,7 +3959,11 @@ func (m *MapOperations) DeleteHeadendL2Where(match func(ifindex uint32) bool) (i
 	}
 	// A periodic sweep comes through here with nothing to remove, which also
 	// retries a derivation that failed.
-	if err := m.settleBdLocalEsi(slices.Collect(maps.Keys(touched))...); err != nil {
+	bds := slices.Collect(maps.Keys(touched))
+	if err := m.settleBdLocalEsi(bds...); err != nil {
+		errs = append(errs, err)
+	}
+	if err := m.retagIrbSvisLocked(bds...); err != nil {
 		errs = append(errs, err)
 	}
 	return n, errors.Join(errs...)

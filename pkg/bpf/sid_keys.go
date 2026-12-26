@@ -1,6 +1,9 @@
 package bpf
 
 import (
+	"encoding/binary"
+	"fmt"
+	"math/bits"
 	"net/netip"
 
 	"github.com/gaissmai/bart"
@@ -22,20 +25,29 @@ func sidKeyPrefix(key *LpmKeyV6) netip.Prefix {
 // index, as it was, except where putSidKey says otherwise. Each prefix
 // maps to the key as stored, address bytes included. The caller holds
 // sidLifecycle.
-func (m *MapOperations) sidKeysLocked() (*bart.Table[LpmKeyV6], error) {
+func (m *MapOperations) sidKeysLocked() (*sidKeyIndex, error) {
 	if m.sidKeys != nil {
 		return m.sidKeys, nil
 	}
-	keys := new(bart.Table[LpmKeyV6])
+	keys := new(sidKeyIndex)
+	var readErr error
 	if err := eachKey(m.objs.SidFunctionMap, func(k *LpmKeyV6) bool {
-		keys.Insert(sidKeyPrefix(k), *k)
+		var entry SidFunctionEntry
+		if readErr = m.objs.SidFunctionMap.Lookup(k, &entry); readErr != nil {
+			return false
+		}
+		keys.put(k, entry)
 		return true
 	}); err != nil {
 		return nil, err
 	}
-	for k := range m.sidHolds { // a held key is stored masked, as the map stores it
-		keys.Insert(sidKeyPrefix(&k), k)
+	if readErr != nil {
+		return nil, readErr
 	}
+	for k := range m.sidHolds { // a held key is stored masked, as the map stores it
+		keys.put(&k, heldSidEntry)
+	}
+	keys.setReservations(m.sidReservations)
 	m.sidKeys = keys
 	return keys, nil
 }
@@ -54,7 +66,7 @@ func (m *MapOperations) putSidKey(key *LpmKeyV6, value *SidFunctionEntry, putBac
 	_, kept := m.sidHolds[*key]
 	switch {
 	case err == nil:
-		m.sidKeyPut(key)
+		m.sidKeyPut(key, *value)
 	case lost && !kept:
 		m.sidKeyDeleted(key)
 	default:
@@ -66,10 +78,10 @@ func (m *MapOperations) putSidKey(key *LpmKeyV6, value *SidFunctionEntry, putBac
 // sidKeyPut records in the index a key just written to sid_function_map,
 // and counts the write (sidWrites). The trie keeps one key per prefix,
 // with the bytes of its last write. The caller holds sidLifecycle.
-func (m *MapOperations) sidKeyPut(key *LpmKeyV6) {
+func (m *MapOperations) sidKeyPut(key *LpmKeyV6, entry SidFunctionEntry) {
 	m.sidWrites++
 	if m.sidKeys != nil {
-		m.sidKeys.Insert(sidKeyPrefix(key), *key)
+		m.sidKeys.put(key, entry)
 	}
 }
 
@@ -80,7 +92,7 @@ func (m *MapOperations) sidKeyDeleted(key *LpmKeyV6) {
 	m.forgetReplaceServiceLocked(key)
 	m.sidWrites++
 	if m.sidKeys != nil {
-		m.sidKeys.Delete(sidKeyPrefix(key))
+		m.sidKeys.remove(sidKeyPrefix(key))
 	}
 }
 
@@ -101,19 +113,220 @@ func (m *MapOperations) heldKeysCovering(key *LpmKeyV6) []LpmKeyV6 {
 	return held
 }
 
-// HasSIDAtAddress checks for a sibling at the same masked address after a
-// partial delete. Supernets of a host key contain every possible sibling.
-func (m *MapOperations) HasSIDAtAddress(sid netip.Addr) (bool, error) {
+// SIDAtAddress checks all prefixes with this masked address, including
+// ones shorter than a nested locator's function. A host has at most 129
+// supernets. Holds without a marker stay in the index until expiry.
+func (m *MapOperations) SIDAtAddress(sid netip.Addr) (live, held, csid bool, err error) {
 	m.sidLifecycle.Lock()
 	defer m.sidLifecycle.Unlock()
 	keys, err := m.sidKeysLocked()
 	if err != nil {
-		return false, err
+		return false, false, false, err
 	}
-	for p := range keys.Supernets(netip.PrefixFrom(sid, 128)) {
-		if p.Addr() == sid {
-			return true, nil
+	live, held, csid = keys.atAddress(sid)
+	return live, held, csid, nil
+}
+
+func (idx *sidKeyIndex) atAddress(sid netip.Addr) (live, held, csid bool) {
+	for p, k := range idx.Supernets(netip.PrefixFrom(sid, 128)) {
+		if p.Addr() != sid {
+			continue
+		}
+		if k.held {
+			held = true
+			continue
+		}
+		live = true
+		csid = csid || k.csid
+	}
+	return live, held, csid
+}
+
+type indexedSID struct {
+	key        LpmKeyV6
+	held, csid bool
+}
+
+// sidKeyIndex augments the prefix trie with counts for dense automatic
+// pools. Count a live address only once, regardless of prefix length or
+// how many siblings share it. The counts have no owner or release path
+// outside the index. A held key stays in the trie for identity checks.
+// A /128 with arbitrary low bits can add up to 32 distinct count entries.
+type sidKeyIndex struct {
+	bart.Table[indexedSID]
+	counts       [129]map[netip.Prefix]sidCounts
+	reservations sidReservations
+}
+
+func (idx *sidKeyIndex) put(key *LpmKeyV6, entry SidFunctionEntry) {
+	p := sidKeyPrefix(key)
+	before := idx.count(p.Addr())
+	idx.Insert(p, indexedSID{key: *key, held: entry == heldSidEntry, csid: SidActionClaimsCSID(entry.Action)})
+	idx.updateCounts(p.Addr(), before)
+}
+
+func (idx *sidKeyIndex) remove(p netip.Prefix) {
+	before := idx.count(p.Addr())
+	idx.Delete(p)
+	idx.updateCounts(p.Addr(), before)
+}
+
+// Three queries use the same distinct-address counts. Locator removal
+// needs live entries. Allocations also exclude reservations and, unless
+// they can check the identity, holds.
+type sidCounts struct{ live, busy, all int64 }
+
+func (idx *sidKeyIndex) count(addr netip.Addr) sidCounts {
+	live, held, _ := idx.atAddress(addr)
+	if live {
+		return sidCounts{1, 1, 1}
+	}
+	if idx.reservations.has != nil && idx.reservations.has(addr) {
+		return sidCounts{0, 1, 1}
+	}
+	if held {
+		return sidCounts{0, 0, 1}
+	}
+	return sidCounts{}
+}
+
+// Only the binding table stores reservations. Callbacks consult it under
+// sidLifecycle, never the locator manager lock. On attachment or restart,
+// fold any pre-existing reservations into the range counts once.
+type sidReservations struct {
+	has  func(netip.Addr) bool
+	list func() []netip.Addr
+}
+
+func (idx *sidKeyIndex) setReservations(r sidReservations) {
+	if old := idx.reservations.list; old != nil {
+		idx.reservations = sidReservations{}
+		for _, addr := range old() {
+			if idx.count(addr).live == 0 {
+				idx.updateCounts(addr, sidCounts{0, 1, 1})
+			}
 		}
 	}
-	return false, nil
+	if r.list != nil {
+		idx.reservations = r
+		for _, addr := range r.list() {
+			live, held, _ := idx.atAddress(addr)
+			if live {
+				continue
+			}
+			before := sidCounts{}
+			if held {
+				before.all = 1
+			}
+			idx.updateCounts(addr, before)
+		}
+	}
+}
+
+func (m *MapOperations) SetSIDReservations(has func(netip.Addr) bool, list func() []netip.Addr) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	m.sidReservations = sidReservations{has, list}
+	if m.sidKeys != nil {
+		m.sidKeys.setReservations(m.sidReservations)
+		return
+	}
+	// Build the index during startup inventory, before the first
+	// allocation. A read failure leaves it nil so the next access retries.
+	if m.objs != nil && m.objs.SidFunctionMap != nil {
+		if _, err := m.sidKeysLocked(); err != nil {
+			m.sidLog().Sugar().Warnf("cannot index installed SIDs at startup: %v", err)
+		}
+	}
+}
+
+// ChangeSIDReservation orders a binding table write with prefix changes
+// so a live, reserved address contributes only once to its range.
+func (m *MapOperations) ChangeSIDReservation(addr netip.Addr, change func()) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	if m.sidKeys == nil {
+		change()
+		return
+	}
+	before := m.sidKeys.count(addr)
+	change()
+	m.sidKeys.updateCounts(addr, before)
+}
+
+// A locator builds addresses ending in zeros. Classify each by the bit
+// length up to the last one. A nonzero function has at most 32 bits, so
+// only the preceding 32 prefix lengths can contain it. Function zero is
+// the base address, checked separately.
+func (idx *sidKeyIndex) updateCounts(addr netip.Addr, before sidCounts) {
+	after := idx.count(addr)
+	if after == before {
+		return
+	}
+	a := addr.As16()
+	width := 128 - bits.TrailingZeros64(binary.BigEndian.Uint64(a[8:]))
+	if width == 64 {
+		width -= bits.TrailingZeros64(binary.BigEndian.Uint64(a[:8]))
+	}
+	if idx.counts[width] == nil {
+		idx.counts[width] = make(map[netip.Prefix]sidCounts)
+	}
+	counts := idx.counts[width]
+	for i := max(0, width-32); i < width; i++ {
+		p := netip.PrefixFrom(addr, i).Masked()
+		n := counts[p]
+		n.live += after.live - before.live
+		n.busy += after.busy - before.busy
+		n.all += after.all - before.all
+		if n.all == 0 {
+			delete(counts, p)
+		} else {
+			counts[p] = n
+		}
+	}
+}
+
+// LiveSIDCount counts distinct live addresses in p with all bits after
+// width zero. A locator's function or any subrange spans at most 32 bits.
+func (m *MapOperations) LiveSIDCount(p netip.Prefix, width int, includeBase bool) (uint64, error) {
+	return m.sidCount(p, width, includeBase, func(n sidCounts) int64 { return n.live })
+}
+
+// BusySIDCount counts the canonical addresses excluded from a search.
+func (m *MapOperations) BusySIDCount(p netip.Prefix, width int, checkHolds bool) (uint64, error) {
+	return m.sidCount(p, width, true, func(n sidCounts) int64 {
+		if checkHolds {
+			return n.busy
+		}
+		return n.all
+	})
+}
+
+func (m *MapOperations) sidCount(p netip.Prefix, width int, includeBase bool, selectCount func(sidCounts) int64) (uint64, error) {
+	if !p.Addr().Is6() || !p.IsValid() || width < p.Bits() || width > 128 || width-p.Bits() > 32 {
+		return 0, fmt.Errorf("invalid SID range %s to /%d", p, width)
+	}
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	idx, err := m.sidKeysLocked()
+	if err != nil {
+		return 0, err
+	}
+	p = p.Masked()
+	var n uint64
+	if includeBase {
+		n = uint64(selectCount(idx.count(p.Addr())))
+	}
+	for i := p.Bits() + 1; i <= width; i++ {
+		n += uint64(selectCount(idx.counts[i][p]))
+	}
+	return n, nil
+}
+
+// SetSIDRemovalHook lets the allocator order recently freed functions by
+// deletion time. It is only a hint: the index decides availability.
+func (m *MapOperations) SetSIDRemovalHook(f func(netip.Addr)) {
+	m.sidLifecycle.Lock()
+	defer m.sidLifecycle.Unlock()
+	m.sidRemoved = f
 }

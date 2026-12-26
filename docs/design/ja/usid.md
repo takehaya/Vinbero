@@ -179,7 +179,7 @@ nexthop を offset 0 に置いているので、uA の fall-through が `process
 
 ## コントロールプレーン
 
-data plane が引く table に、誰が何を書くかは次のとおりです。実線が書き込み、破線が読み取りです。`locator.Manager` だけは BPF map ではなく userspace の in-memory 構造で、CSID の重複を防ぐ allocator と binding 台帳を持ちます。
+実線は書き込み、破線は読み取りを表します。`locator.Manager` は userspace で割り当てと予約を管理します。割り当ての際には `sid_function_map` の key の index を参照します。
 
 ```mermaid
 flowchart LR
@@ -188,21 +188,19 @@ flowchart LR
     OP --> RPC2["LocatorService<br/>LocatorCreate"]
 
     RPC1 --> VAL["protoToEntry<br/>prefix 長 / node CSID / function CSID<br/>nexthop / usid_block_len を検証"]
-    VAL --> CLAIM["claimUsidFunction<br/>uA の function CSID を予約"]
+    VAL --> CLAIM["claimLocatorFunction<br/>エントリの address が指す function を予約"]
     VAL --> PUT["MapOperations.CreateSidFunction"]
 
-    RPCD --> DEL["deleteOneSidFunction<br/>claim の所有者を確かめてから解放"]
-    DEL --> MGR
-    DEL --> DPUT["MapOperations.DeleteSidFunction"]
+    RPCD --> DEL["removeOneSidFunction"]
+    MGR -.->|"同じ address の prefix を確認"| SFM
+    DEL --> DPUT["MapOperations.RemoveSidFunction"]
     DPUT --> SFM
-    DEL -.->|"claim の所有者を確認"| SFM
 
-    RPC2 --> ADD["AddLocatorAndClaim<br/>Add と reconcile を同じ critical section で"]
+    RPC2 --> ADD["AddLocatorAndClaim<br/>保存後に locator を公開"]
 
-    CLAIM --> MGR["locator.Manager<br/>allocator + binding 台帳<br/>(in-memory)"]
+    CLAIM --> MGR["locator.Manager<br/>allocator と予約"]
     ADD --> MGR
-    ADD -.->|"既存 uA を走査"| SFM
-    CLAIM -.->|"claim の所有者を確認"| SFM
+    ADD -.->|"既存 SID を走査"| SFM
 
     PUT --> SFM[("sid_function_map (LPM)<br/>prefix → action + aux_index")]
     PUT --> SAM[("sid_aux_map<br/>usid variant: nexthop + block_len_bytes + csid_len_bytes")]
@@ -262,7 +260,7 @@ uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加�
 
 `End.M.GTP4.E` と `End.M.GTP6.E` は `args_offset × 8` bit 以下の `trigger_prefix` の明示指定だけを受け付けます。`locator_ref` は `/128` を払い出しますが、この 2 つは許されるどの offset でも DA の検査で `/128` を拒否するため、作成は rollback します。
 
-`locator_ref.function` を省略した自動割り当ては、呼び出しごとに別の C-SID を取るため冪等になりません。`uA` / `End.XLBS` 系や REPLACE 系の同じ prefix を upsert するときは `function` を固定します (`uN`、`uT`、`End.LBS` は function を取りません)。`/128` の action で function を固定しても upsert にはなりません。entry 自身の claim を見分けるのは function prefix の経路だけなので、同じ作成を繰り返すと `ErrFunctionInUse` で失敗します。SID を削除すると、そのアドレスに entry が残っていないときに限り、割り当てた function を locator の pool に戻します。`usid` locator は、action を問わず、locator と同じ prefix を trigger にする SID が 1 つでも残っていれば `force` なしでは削除できません。`locator_ref` からの登録ではこの割り当ても uSID の claim を兼ねるため、サーバは二重に claim しません。
+自動割り当てでは呼び出すたびに別の function を選びます。同じ prefix を更新するには `locator_ref.function` を固定します (`uN`、`uT`、`End.LBS` は function を取りません)。`uA`、`End.XLBS`、REPLACE 系は、その prefix にある operator の entry を更新できます。`/128` の場合は、operator の entry に記録した要求の identity も一致すれば、同じ要求を再送できます。hold の marker は稼働中の entry として扱いません。`usid` locator 自身の prefix を trigger にした SID が残っている間は、action にかかわらず `force` なしでは locator を削除できません。
 
 登録時の検査は次のとおりです。
 
@@ -273,7 +271,7 @@ uN / uA / uT、LBS 系、REPLACE 系は `trigger_prefix` の明示指定に加�
 - uA の nexthop は IPv6 アドレスのみです。`netip.ParseAddr` で解析し、IPv4 リテラル、IPv4-mapped 表記、unspecified を弾きます
 - link-local の uA の nexthop には interface を指定し (`fe80::1%eth0`、または `oif`)、ほかの nexthop に付けた zone は弾きます。data plane が転送できない nexthop (interface の無い link-local、multicast、loopback) は、End.X と同じく警告を log に残して受け付けます ([adjacency への転送](forwarding_model.md#adjacency-への転送))
 
-uA は 16 bit の function CSID を消費するので、その prefix を含む uSID locator があれば allocator に予約します。予約しないと同じ CSID が service SID にも払い出され、/128 が LPM で /64 に勝って uA の終端動作が置き換わります。この衝突は登録時にエラーにならず、データプレーンの誤転送として現れるため切り分けが困難です。予約は SID の削除と create の rollback で解放します。uSID locator の外に登録された uA は、衝突する相手がいないので予約しません。
+たとえば F3216 の uA と同じ address に service SID の `/128` を割り当てると、LPM では `/128` が `/64` に優先し、終端の packet が uA に届きません。そこで、どの action でも、locator が作る address に entry があればその function を使用中とします。別の SID がその address を使っているときは、uA や REPLACE の新規登録を拒否します。すでにある同じ prefix の更新は、別の長さの entry が同じ address に残っていても、再起動の前後とも受け付けます。
 
 ### CLI
 
@@ -344,6 +342,19 @@ End.LBS と End.XLBS で container を閉じます。
 従来どおり、表の REPLACE の末尾の行に挙げた behavior で、node 長が一致し、node が 0 でなく、byte 境界で終わる node と function が収まる場合は、全 bit が 0 の argument を省略できます。
 SRH の index 0 にある最後の container が複数の segment を表す場合、その container の直前の endpoint に PSP が付いていれば、そこで container を読み込むときに SRH を外します ([RFC 9800 §6.3 の規則 2](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.3))。
 残りの NEXT の shift は SRH がなくても進みます。
+
+VPN 経路の service SID が 1 つなら、headend はパケットごとに SR Policy の最後の container に入るかを調べます。
+たとえば F3216 で、uN を 2 つ詰めた `fd00:1:1:2::` に service SID `fd00:1:3:4::` を続けると、宛先は `fd00:1:1:2:3:4::` になります。
+これで全体が 1 個の container に収まるので、H.Encaps.Red は SRH を付けません。
+H.Encaps は SRH を付けます。
+複数の container にまたがる場合は、service SID を含む最後の NEXT container にも上の PSP の規則が適用されます。
+
+畳み込むには、block の長さと値、C-SID 長が一致し、コピーした container の空き領域がすべて 0 である必要があります。
+NEXT では、広告された node、function、argument が整数個の slot に収まり、その後の bit がすべて 0 なら、これらをまとめて末尾に写します。
+REPLACE では、列の先頭の完全な SID で block を照合し、次の空き slot に node と function を入れます。
+末尾が `::` なら位置 K-1 に入ります。
+対象は index を受け取れる End.DT4、End.DT6、End.DT46 で、AL が残り全体を占め、argument の値が 0 のものです。
+条件を満たさないときは従来どおり service SID を 128 bit のまま続けます。
 
 REPLACE の列が 1+mK 個の SID からなるとき、最後の SID は index 0 に来ます。
 その後に 128 bit の SID を続けるには、末尾から 2 番目の SID で列を始め直し、最後の C-SID を新しい container の K-1 に入れる方法があります。
