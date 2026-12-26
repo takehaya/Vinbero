@@ -151,11 +151,18 @@ func savedBindingVRFs(res *netresource.ResourceManager) []string {
 }
 
 // warnPendingBindingFamilies logs one warning for each family of a restored
-// binding that this run does not have (vrfbgp.PendingFamilyReason). The
-// binding is restored with the family, which stays in the state file and
-// takes effect at the first start that has it.
+// binding that this run does not have (vrfbgp.PendingFamilyReason), or one
+// for a binding that has none of its families and so waits
+// (vrfbgp.Binding.FamiliesPending). The binding is restored with the
+// family, which stays in the state file and takes effect at the first start
+// that has it.
 func warnPendingBindingFamilies(bindings []vrfbgp.Binding, lg *zap.Logger) {
 	for _, b := range bindings {
+		if b.FamiliesPending() {
+			lg.Warn("a VRF binding saved from the API names only families this run does not have; it is kept in the state file and waits, with no service SID, redistribution or import, until a start has one of them",
+				zap.String("vrf", b.VRFName), zap.Strings("families", bindingFamilyNames(b)))
+			continue
+		}
 		for fam := range b.Families {
 			if reason := vrfbgp.PendingFamilyReason(fam); reason != "" {
 				lg.Warn("a VRF binding saved from the API names a family this run does not have; the binding is restored and the family stays in the state file, pending",
@@ -163,6 +170,16 @@ func warnPendingBindingFamilies(bindings []vrfbgp.Binding, lg *zap.Logger) {
 			}
 		}
 	}
+}
+
+// bindingFamilyNames lists the families of b in canonical order.
+func bindingFamilyNames(b vrfbgp.Binding) []string {
+	fams := vrfbgp.CanonicalFamilyOrder(b.Families)
+	out := make([]string, 0, len(fams))
+	for _, f := range fams {
+		out = append(out, string(f))
+	}
+	return out
 }
 
 // restoreBindings brings the bindings made over the API back and starts

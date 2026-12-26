@@ -165,6 +165,24 @@ func PendingFamilyReason(fam bgp.Family) string {
 	return fmt.Sprintf("family %q is not a family this run can bind (an opaque family needs bgp.global.opaque_families with has_rd: true); it takes effect at the first start that has it", fam)
 }
 
+// FamiliesPending reports whether b declares families and this run has none
+// of them (PendingFamilyReason). Such a binding, restored from the state
+// file, waits: it is in no index, so it imports nothing, and auto-advertise
+// installs no service SID for it and redistributes nothing, until a start
+// has one of its families. A binding without families, and a binding with at
+// least one family of this run, is not waiting.
+func (b Binding) FamiliesPending() bool {
+	if len(b.Families) == 0 {
+		return false
+	}
+	for fam := range b.Families {
+		if ValidateFamily(string(fam)) == nil {
+			return false
+		}
+	}
+	return true
+}
+
 func sameSet(a, b []string) bool {
 	as, bs := slices.Clone(a), slices.Clone(b)
 	slices.Sort(as)
