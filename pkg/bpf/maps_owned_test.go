@@ -31,6 +31,7 @@ func newOwnedTestMaps(t *testing.T) *MapOperations {
 	o.MupUplinkV4OwnerMap = newMap(ebpf.Hash, uint32(binary.Size(MupUplinkV4Key{})), auxOwnerTagBytes)
 	o.MupUplinkV6OwnerMap = newMap(ebpf.Hash, uint32(binary.Size(MupUplinkV6Key{})), auxOwnerTagBytes)
 	o.FdbMap = newMap(ebpf.Hash, uint32(binary.Size(FdbKey{})), uint32(binary.Size(FdbEntry{})))
+	o.HeadendL2Map = newMap(ebpf.Hash, uint32(binary.Size(HeadendL2Key{})), uint32(binary.Size(HeadendEntry{}))) // read for a local entry's circuit VLAN
 	o.FdbOwnerMap = newMap(ebpf.Hash, uint32(binary.Size(FdbKey{})), auxOwnerTagBytes)
 	o.BdPeerMap = newMap(ebpf.Hash, uint32(binary.Size(BdPeerKey{})), uint32(binary.Size(HeadendEntry{})))
 	o.BdPeerOwnerMap = newMap(ebpf.Hash, uint32(binary.Size(BdPeerKey{})), auxOwnerTagBytes)

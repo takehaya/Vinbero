@@ -227,7 +227,7 @@ vinberod keeps the set of such devices in `redirect_tc_dev_map`, one bit per ifi
 
 ## VLAN-tagged ingress
 
-When the ingress link receives frames with a VLAN tag (802.1Q, QinQ), Vinbero still processes the IPv6 or IPv4 header inside the tag. The tag belongs to the ingress link, so it is removed from frames that XDP redirects to the egress. Vinbero does not add a tag to suit the egress link.
+When the ingress link receives frames with a VLAN tag (802.1Q, QinQ), Vinbero still processes the IPv6 or IPv4 header inside the tag. The tag belongs to the ingress link, so it is removed from frames that XDP redirects to the egress. Vinbero does not add a tag to suit the egress link, except the tag of an L2 circuit (the last item).
 
 - Behaviors that decapsulate (End.DT4/DT6/DT46, End.DX4/DX6, the USD flavor) remove the tag together with the outer header, and set the EtherType of the Ethernet header to that of the inner packet (0x0800 for IPv4, 0x86DD for IPv6). The same goes for frames handed to tc.
 - Behaviors that rewrite and send the packet (End, End.T, End.AN, End.X, the shift of uN and uA, REPLACE-CSID) remove the tag before redirecting to the egress. The same goes for frames that uA and End.X(REP) hand to tc because they could not resolve the adjacency's neighbour, for SRH insertion by H.Insert and End.B6, and for End.AM's forwarding to the service and the traffic returning from the service.
@@ -235,6 +235,7 @@ When the ingress link receives frames with a VLAN tag (802.1Q, QinQ), Vinbero st
 - The L3 return circuits from a service process frames with at most one tag. A QinQ frame is handed to the kernel as a frame whose payload type does not match.
 - The headends that remove GTP-U (H.M.GTP4.D, H.M.GTP6.D) remove the tags together with the outer IP, UDP and GTP-U headers, as H.Encaps does; a frame they have transformed and hand to the kernel has no tag either. End.M.GTP6.D removes the tags before a redirect and hands a frame to the kernel with its tags, as the other behaviors that rewrite and forward the packet do, for GTP-U behind an SRH; GTP-U without an SRH it converts as H.M.GTP6.D does, removing the tags with the outer headers. End.M.GTP4.E and End.M.GTP6.E remove the tags with the outer IPv6 header; the GTP-U frame they build has none, also when it goes to tc or to the kernel, which then receives it on the parent device, not on the ingress VLAN device.
 - The L2 headend, which carries whole frames, and Ethernet-type service return circuits are out of scope; they carry the tag as part of the frame.
+- End.DT2U, and End.DT2M on an FDB hit, give a frame without a tag the 802.1Q tag of the `{port, VLAN}` circuit its destination MAC is behind, and send a frame with a tag as it is ([bridge_domain.md](bridge_domain.md#a-frame-from-the-core-gets-the-tag-of-its-circuit)). A frame routed by asymmetric IRB leaves the ingress PE without a tag, and the PE that delivers it adds the circuit's.
 
 ## The common default / explicit pattern
 
@@ -262,7 +263,7 @@ These are the main tables that decide where packets go. owner says whether the k
 | ingress_vrf_map | {ifindex, vlan} | vrf_id | VRF (vrf_id) | eBPF | VrfService / config (`vrf.Manager`) |
 | mup_uplink_v4/v6_map | {vrf_id, endpoint, TEID prefix} (LPM) | direct SID | VRF (vrf_id) | eBPF | BGP applier (MUP T2ST; v4 and v6) / control-plane plugins (v4 only) |
 | headend_l2_map | {ifindex, vlan} | H.Encaps.L2 entry (bd, segments for direct encap) | port | eBPF | HeadendL2Service (saved in the state file and restored on restart) |
-| fdb_map | {bd, MAC} | `fdb_entry` (is_remote 0: local oif; 1: peer_index) | bridge domain | eBPF | FdbService / BGP applier (EVPN RT2) / FDBWatcher (bridge FDB) / XDP learning / control-plane plugins |
+| fdb_map | {bd, MAC} | `fdb_entry` (is_remote 0: local oif and the VLAN of its circuit; 1: peer_index) | bridge domain | eBPF | FdbService / BGP applier (EVPN RT2) / FDBWatcher (bridge FDB) / XDP learning / control-plane plugins |
 | bd_peer_map and others | bd / peer | End.DT2U/DT2M peer, flood, DF | bridge domain | eBPF | BdPeerService / BGP applier (EVPN) / control-plane plugins |
 | kernel VRF FIB | inner dst | next hop | kernel VRF | kernel | kernel (after decap) + `pkg/fib` (BGP IPv6 unicast) |
 

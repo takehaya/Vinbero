@@ -623,7 +623,7 @@ struct fdb_entry {
     __u32 oif;                     // Local: output interface index, Remote: 0
     __u8 is_remote;                // 0=local, 1=remote (use bd_peer_map)
     __u8 is_static;                // 1=static (never aged out), 0=dynamic (BPF-learned)
-    __u16 peer_index;              // bd_peer_map index (when is_remote=1)
+    __u16 peer_index;              // Remote: bd_peer_map index. Local: VLAN of the MAC's circuit (0 = none)
     __u16 bd_id;                   // Legacy copy; forwarding uses fdb_key.bd_id
     __u8 _pad[2];
     __u64 last_seen;               // Best-effort aging timestamp, not part of the forwarding identity

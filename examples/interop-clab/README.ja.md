@@ -12,7 +12,7 @@ graph LR
     PEER --- CE_B[顧客拠点 B]
 ```
 
-各シナリオは `scenarios/<name>/` の下で完結しており、共有の `Makefile` から `SCENARIO` 変数で選んで動かします。
+各シナリオは `scenarios/<name>/` にあり、共有の `Makefile` から `SCENARIO` 変数で選んで動かします。ただし `usid-te-3node` は、PE の設定に `usid-l3vpn-2site` のファイルを使います。
 
 ## シナリオ
 

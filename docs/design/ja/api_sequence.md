@@ -558,7 +558,7 @@ sequenceDiagram
 ```
 
 `fdb_map` の値は `fdb_entry` です。`is_remote` が転送先の種類を選び、どちらもフレームが届く前から学習または設定できます (`FdbCreate`、BGP RT2、control-plane plugin)。
-- `is_remote=0`: ローカルの port `oif` (H.Encaps.L2 や FDBWatcher が学習したもの、`FdbCreate` が書いたもの)
+- `is_remote=0`: ローカルの port `oif` (H.Encaps.L2 や FDBWatcher が学習したもの、`FdbCreate` が書いたもの) と、`peer_index` の場所に置くその先の回線の VLAN ([bridge_domain.md](bridge_domain.md#コアから届くフレームに回線の-tag-を付ける))
 - `is_remote=1`: `peer_index` (外側送信元が `bd_peer_reverse_map` に一致したときに End.DT2 が学習したもの、BGP RT2 や plugin が書いたもの)。EVPN peer では、service SID を locator 長でマスクしたアドレス (SID に使える構造が無ければ `/48`) を reverse map のキーにするため、SID の locator の外から送信する PE は一致しません。`BdPeerCreate` は `remote_src_addr` を登録し、省略時は `src_addr` を使います。
 
 ローカル・リモートとも、新しい動的 entry には BD の学習上限 (`settings.l2.bridge_domains[].max_learned_macs`) の空きが要ります。上限に達すると、新しい MAC からのフレームは転送しますが MAC は学習せず、その MAC 宛てのフレームは flood します。End.DT2 は plugin 所有の peer (owner tag が `plugin:` で始まる) を学習しません。この除外は peer の dispatch 先ではなく owner tag で決まるため、plugin slot を使う operator の peer からは学習します。

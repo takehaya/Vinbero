@@ -193,7 +193,7 @@ func TestReconcileTrackedSkipsSettledSegments(t *testing.T) {
 	a, fh, _, _, _ := evpnSourceLab(t)
 	reconcileTracked(t, a) // settles esSrc
 	for k := range a.evpn.eviAD {
-		delete(a.evpn.eviAD, k)
+		a.setEviAD(k, nil)
 	}
 	reconcileTracked(t, a)
 	if len(fh.ecmpGroups) != 1 {
