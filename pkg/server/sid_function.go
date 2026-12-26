@@ -1432,7 +1432,7 @@ func resolveUsidGeometry(sidFunc *v1.SidFunction) (locator.CSIDFormat, error) {
 		}
 	}
 	return locator.CSIDFormat{}, fmt.Errorf(
-		"uSID geometry block_len=%d csid_len=%d is not supported (supported: F3216 32/16, F4816 48/16, F3232 32/32)",
+		"uSID geometry usid_block_len=%d csid_len=%d is not supported (supported: F3216 32/16, F4816 48/16, F3232 32/32)",
 		blockLen, csidLen,
 	)
 }
@@ -1453,10 +1453,10 @@ func validateUsidTriggerPrefix(action v1.Srv6LocalAction, triggerPrefix string, 
 	blockBytes := int(format.BlockLenBytes())
 	csidBytes := int(format.CSIDLenBytes())
 	if bytesAllZero(p16[blockBytes : blockBytes+csidBytes]) {
-		return fmt.Errorf("uSID node CSID must be non-zero (0 is the container terminator)")
+		return fmt.Errorf("trigger_prefix: uSID node CSID must be non-zero (0 is the container terminator)")
 	}
 	if isUA && bytesAllZero(p16[blockBytes+csidBytes:blockBytes+2*csidBytes]) {
-		return fmt.Errorf("function CSID must be non-zero (0 is the container terminator)")
+		return fmt.Errorf("trigger_prefix: function CSID must be non-zero (0 is the container terminator)")
 	}
 	return nil
 }
@@ -1601,7 +1601,7 @@ func validateReplaceTriggerPrefix(triggerPrefix string, blockLen, csidLen uint32
 			return nil
 		}
 	}
-	return fmt.Errorf("REPLACE-CSID C-SID must be non-zero (0 is the container terminator)")
+	return fmt.Errorf("trigger_prefix: REPLACE-CSID C-SID must be non-zero (0 is the container terminator)")
 }
 
 // resolveReplaceNexthop parses the nexthop for END_X_REPLACE and rejects one on
@@ -1741,7 +1741,7 @@ func (s *SidFunctionServer) buildActionAux(
 		return buildGtp6eAux(sidFunc)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS:
-		return s.buildB6Aux(sidFunc)
+		return s.buildB6Aux(sidFunc, action)
 	case b6Next, b6Replace:
 		return s.buildB6CSIDAux(sidFunc, entry)
 	case v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_AS,
@@ -1904,24 +1904,26 @@ var b6Shapes = map[v1.Srv6LocalAction]b6Shape{
 // validateB6Policy refuses an End.B6 policy its program would drop every
 // packet of (no segments, too many) or run in another mode than the one
 // asked for.
-func validateB6Policy(sidFunc *v1.SidFunction) error {
-	action := v1.Srv6LocalAction(sidFunc.Action)
-	shape := b6Shapes[action]
+func validateB6Policy(sidFunc *v1.SidFunction, requested v1.Srv6LocalAction) error {
+	shape := b6Shapes[sidFunc.Action]
 	if n := len(sidFunc.Segments); n < 1 || n > shape.maxSegments {
-		return fmt.Errorf("%s takes 1 to %d segments, got %d", action, shape.maxSegments, n)
+		return fmt.Errorf("%s takes 1 to %d segments, got %d", requested, shape.maxSegments, n)
 	}
 	if !slices.Contains(shape.modes, sidFunc.HeadendMode) {
-		return fmt.Errorf("%s runs headend_mode %v, got %s", action, shape.modes[1:], sidFunc.HeadendMode)
+		return fmt.Errorf("%s runs headend_mode %v, got %s", requested, shape.modes[1:], sidFunc.HeadendMode)
 	}
 	return nil
 }
 
-func (s *SidFunctionServer) buildB6Aux(sidFunc *v1.SidFunction) (*bpf.SidAuxEntry, error) {
-	if err := validateB6Policy(sidFunc); err != nil {
+func (s *SidFunctionServer) buildB6Aux(sidFunc *v1.SidFunction, requested v1.Srv6LocalAction) (*bpf.SidAuxEntry, error) {
+	if err := validateB6Policy(sidFunc, requested); err != nil {
 		return nil, err
 	}
 	policyEntry, err := s.buildPolicyEntry(sidFunc)
 	if err != nil {
+		if isB6CSID(requested) {
+			return nil, fmt.Errorf("%s policy: %w", requested, err)
+		}
 		return nil, fmt.Errorf("policy: %w", err)
 	}
 	return bpf.NewSidAuxB6Policy(policyEntry), nil

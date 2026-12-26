@@ -63,6 +63,7 @@ func TestB6CSIDFields(t *testing.T) {
 		{"usid_block_len", func(f *v1.SidFunction) { f.UsidBlockLen = proto.Uint32(24) }},
 		{"csid_len", func(f *v1.SidFunction) { f.CsidLen = proto.Uint32(8) }},
 		{"trigger_prefix", func(f *v1.SidFunction) { f.TriggerPrefix = "fd00:1:a::/64" }},
+		{"trigger_prefix", func(f *v1.SidFunction) { f.TriggerPrefix = "fd00:1:0:b::/64" }},
 		{"trigger_prefix", func(f *v1.SidFunction) { f.TriggerPrefix = "fd00:1:a:b::/128" }},
 		{"src_addr", func(f *v1.SidFunction) { f.SrcAddr = "" }},
 		{"segments", func(f *v1.SidFunction) { f.Segments = nil }},
@@ -84,11 +85,26 @@ func TestB6CSIDFields(t *testing.T) {
 			f.UsidBlockLen = proto.Uint32(32)
 			f.TriggerPrefix = "fd00:1::/64"
 		}},
+		{"trigger_prefix", func(f *v1.SidFunction) {
+			f.Action = b6Replace
+			f.UsidBlockLen = proto.Uint32(32)
+			f.TriggerPrefix = "fd00:1:a:b::/128"
+		}},
+		{"segments", func(f *v1.SidFunction) {
+			f.Action = b6Replace
+			f.UsidBlockLen = proto.Uint32(32)
+			f.Segments = nil
+		}},
+		{"headend_mode", func(f *v1.SidFunction) {
+			f.Action = b6Replace
+			f.UsidBlockLen = proto.Uint32(32)
+			f.HeadendMode = v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_INSERT
+		}},
 	} {
 		sf := bindingRequest(b6Next)
 		c.change(sf)
-		if _, _, err := s.protoToEntry(sf); err == nil || !strings.Contains(err.Error(), c.field) {
-			t.Errorf("%v: %v, want %s", sf, err, c.field)
+		if _, _, err := s.protoToEntry(sf); err == nil || strings.Count(err.Error(), c.field) != 1 || !strings.Contains(err.Error(), sf.Action.String()) {
+			t.Errorf("%v: %v, want %s and one mention of %s", sf, err, sf.Action, c.field)
 		}
 	}
 }

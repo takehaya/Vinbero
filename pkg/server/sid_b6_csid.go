@@ -35,10 +35,10 @@ func bindingCSID(sf *v1.SidFunction) (bpf.B6CSID, error) {
 	if sf.Action == b6Next {
 		format, err := resolveUsidGeometry(sf)
 		if err != nil {
-			return bpf.B6CSID{}, fmt.Errorf("usid_block_len and csid_len: %w", err)
+			return bpf.B6CSID{}, err
 		}
 		if err := validateUsidTriggerPrefix(sf.Action, sf.TriggerPrefix, format); err != nil {
-			return bpf.B6CSID{}, fmt.Errorf("trigger_prefix: %w", err)
+			return bpf.B6CSID{}, err
 		}
 		return bpf.B6CSID{Kind: bpf.B6Next, BlockBytes: format.BlockLenBytes(), CSIDBytes: format.CSIDLenBytes()}, nil
 	}
@@ -54,7 +54,7 @@ func bindingCSID(sf *v1.SidFunction) (bpf.B6CSID, error) {
 		return bpf.B6CSID{}, fmt.Errorf("trigger_prefix must be an IPv6 prefix, got %q", sf.TriggerPrefix)
 	}
 	if err := validateReplaceTriggerPrefix(sf.TriggerPrefix, block, length); err != nil {
-		return bpf.B6CSID{}, fmt.Errorf("trigger_prefix: %w", err)
+		return bpf.B6CSID{}, err
 	}
 	return bpf.B6CSID{Kind: bpf.B6Replace, BlockBytes: uint8(block / 8), CSIDBytes: uint8(length / 8)}, nil
 }
@@ -62,10 +62,10 @@ func bindingCSID(sf *v1.SidFunction) (bpf.B6CSID, error) {
 func (s *SidFunctionServer) buildB6CSIDAux(sf *v1.SidFunction, entry *bpf.SidFunctionEntry) (*bpf.SidAuxEntry, error) {
 	shape, err := bindingCSID(sf)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", sf.Action, err)
 	}
 	base := v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_B6_ENCAPS
-	aux, err := s.buildB6Aux(cloneSidFunctionWithAction(sf, base))
+	aux, err := s.buildB6Aux(cloneSidFunctionWithAction(sf, base), sf.Action)
 	if err != nil {
 		return nil, err
 	}
