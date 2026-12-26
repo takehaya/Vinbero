@@ -85,8 +85,19 @@ func BenchmarkEndDT2ULocalHit(b *testing.B) {
 			if ret, _ := h.run(pkt); ret != XDP_REDIRECT {
 				b.Fatalf("action %d, want XDP_REDIRECT", ret)
 			}
+			// Decapsulation changes the packet. Give every test run a
+			// fresh outer header and report the kernel's time per frame.
+			var total float64
 			b.ResetTimer()
-			h.runRepeat(pkt, uint32(b.N))
+			for range b.N {
+				ret, d, err := h.objs.VinberoMain.Benchmark(pkt, 1, nil)
+				if err != nil || ret != XDP_REDIRECT {
+					b.Fatalf("DT2U: action %d, error %v", ret, err)
+				}
+				total += float64(d.Nanoseconds())
+			}
+			b.StopTimer()
+			b.ReportMetric(total/float64(b.N), "ns/pkt")
 		})
 	}
 }
