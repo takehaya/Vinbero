@@ -1463,9 +1463,10 @@ func checkOrder(calls []modelCall, before, s *modelState, prevWire map[string]st
 	// ADVERTISE route none, so a route that moves between the two kinds of
 	// declaration changes even at the same key and SID; with the old
 	// forwarding pruned it cannot keep its old value while the new
-	// forwarding is incomplete (behindBarrier).
+	// forwarding is incomplete (behindBarrier), which only a forwarding
+	// failure leaves.
 	for _, c := range calls {
-		if c.op != "withdraw" || c.fail || before.fromComp != s.fromComp {
+		if c.op != "withdraw" || c.fail || (before.fromComp != s.fromComp && s.failFwd) {
 			continue
 		}
 		if sid := prevWire[c.key]; sid != "" && before.wire[c.key] == sid && s.wire[c.key] == sid {
