@@ -346,7 +346,7 @@ Some declarations cost far more than their bytes, which is what these limits bou
 
 A module of a few hundred kilobytes can therefore still take the daemon minutes and gigabytes to compile.
 
-What wazero keeps for a module grows in proportion to the size of the copy it compiles, which `max_module_bytes` limits, rather than with the numbers it declares; it can still be many times that size. The copy is the module the host rewrote, with the counter and the checks described in the plugin design: 11 to 20 percent larger than the original for the SDK examples, and up to twelvefold for a module of nothing but calls (a charge takes about 20 bytes and follows every call, which takes two). The host therefore refuses a module whose copy would be more than 3 times its size plus 64 KiB, with an error that names the limit. Compiling the copy takes many times its size in memory and time, and `call_timeout_ms` does not cover that.
+What wazero keeps for a module grows with the module it reads, which `max_module_bytes` limits, rather than with the numbers it declares; it can still be many times that size. wazero compiles a copy that the host rewrote, with the counter and the checks described in the plugin design, and the copy can be larger than the module read: 11 to 20 percent larger for the SDK examples, and up to twelvefold for a module of nothing but calls (a charge takes about 20 bytes and follows every call, which takes two). The host therefore refuses a module whose copy would be more than 3 times its size plus 64 KiB, with an error that names the limit. Compiling the copy takes many times its size in memory and time, and `call_timeout_ms` does not cover that.
 
 The host compiles a module before it takes the lock that registration, unregistration and the daemon's stop share, and one module at a time, so none of those waits for a compile, and two compiles do not take that time and memory at once. A registration whose request is cancelled returns at once, but wazero does not stop a compile it has started: it runs to its end, and the next registration's compile waits for it. The host reads only the encodings of WebAssembly 2.0 and refuses later ones (typed references, recursive types, table initializers), which none of the supported toolchains emit, and a module that imports a table or a global, which neither the host nor WASI provides.
 
@@ -379,7 +379,7 @@ How `PluginRegister` treats a plugin that the validator finds writing a map the 
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `ro_enforce` | string | `warn` | `warn` logs the write and still loads the plugin; `enforce` refuses the registration. Any other value logs a warning and acts as `warn` |
+| `ro_enforce` | string | `warn` | `warn` logs a write to a shared read-only map and still loads the plugin, but a write to an integrity map (the SID tables, `tailcall_ctx_map`, the FDB and BD peer maps, the PROG_ARRAYs) is refused whatever this key says. `enforce` refuses both. Any other value logs a warning and acts as `warn` |
 
 `vinbero plugin validate` always reports as with `enforce`, whatever this key says ([plugin-sdk.md](plugin-sdk.md#ro-maps-enforced-by-the-kernel)).
 
@@ -397,7 +397,7 @@ The speaker's own identity and the switches for what it originates.
 | `source_locator` | string | — | Name of the locator whose base is the outer source of the SRv6 encap for BGP-installed headends, and the prober's fallback source. A route received before the locator exists is written once it is registered |
 | `auto_advertise` | bool | `false` | Advertise the VRF-local prefixes that a binding's `redistribute` selects, without a `BgpRouteService` call |
 | `evpn_auto_advertise` | bool | `false` | Advertise locally learned bridge MACs (RT2) and the RT3/RT4 of a bridge domain without an RPC |
-| `next_hop` | string | — | IPv6 next hop on every route the exporters originate: this PE's own address, on a local interface. Required when `auto_advertise` or `evpn_auto_advertise` is on: without a routable IPv6 address the exporter refuses to start and a bridge domain cannot be enabled for EVPN. IPv4, `::`, loopback, link-local and multicast are refused, and it must not be a locator base |
+| `next_hop` | string | — | IPv6 next hop on the routes the exporters originate, except the EVPN RT4, which names the Ethernet Segment's `local_pe_src_addr` so that every PE orders the DF candidates the same way. It is this PE's own address, on a local interface. Required when `auto_advertise` is on: the exporter refuses to start without a routable IPv6 address. Without one a bridge domain cannot be enabled for EVPN either, though at boot that failure is logged and the rest of the node starts. IPv4, `::`, loopback, link-local and multicast are refused, and it must not be a locator base |
 | `underlay_redistribute` | list of strings | empty | Protocols whose main-table IPv6 prefixes are advertised as IPv6 unicast: `connected` (kernel routes) and `static` (`RTPROT_STATIC` only; an unqualified `ip route add` uses `RTPROT_BOOT` and is not advertised). Empty means no underlay advertisement. Applied only with `auto_advertise` |
 | `underlay_max_prefixes` | uint32 | `0` | Cap on the underlay prefixes advertised. 0 means unlimited |
 | `sr_policy_max_policies` | uint32 | `0` | Cap on the local SR Policies `SrPolicyService` holds. 0 means unlimited; a create past it fails with a message naming this key |
@@ -421,7 +421,7 @@ With `auto_advertise`, a binding without `redistribute` is receive-only, and one
 
 ### `bgp.global.opaque_families[]`
 
-A family whose NLRI a control-plane plugin defines. It is registered with GoBGP before the session starts, so `families` lists, `vrf_bindings` and the graceful restart keys can name it.
+A family whose NLRI a control-plane plugin defines. It is registered with GoBGP before the session starts, so `families` lists and the graceful restart keys can name it, and a `vrf_bindings` entry can when the family carries an RD.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
@@ -494,7 +494,7 @@ TCP-MD5 or TCP-AO for one session. Secrets are referenced, never written here.
 | `tcp_ao_keychain` | string | — | Name of a `bgp.tcp_ao_keychains[]` entry. Required with `tcp_ao` |
 | `tcp_ao_send_id` | uint32 | `0` | The key this peer sends with (0..255) |
 
-Each mode takes only its own fields: `none` takes neither a secret nor a keychain, `md5` takes only `md5_password_ref`, and `tcp_ao` takes only the keychain and the send ID. A peer's mode must match its peer group's, and a `tcp_ao` peer whose send ID is 0 conflicts with a group whose send ID is not 0. The secret is read when the session starts; one that cannot be read makes the peer pending, as above.
+Each mode takes only its own fields: `none` takes neither a secret nor a keychain, `md5` takes only `md5_password_ref`, and `tcp_ao` takes only the keychain and the send ID. A peer cannot use a different mode from its peer group when both name one, and a `tcp_ao` peer whose send ID is 0 conflicts with a group whose send ID is not 0. The secret is read before the session starts; one that cannot be read stops the start, while a peer that is already pending keeps waiting and retries with that reason.
 
 ### `bgp.peers[].bfd.*`
 
@@ -679,7 +679,7 @@ Declares VRF objects at boot (see [vrf.md](vrf.md) for the design). Runtime chan
 | `vrfs.entries[].bridge.members` | []string | Interfaces to enslave to the bridge |
 | `vrfs.entries[].irb.l3_vrf` | string | VRF whose kernel device the gateway routes into. The entry's own VRF by default; it must exist with a `table_id`, and cannot be `global` |
 | `vrfs.entries[].irb.anycast_mac` | string | Required gateway MAC: 48 bits, unicast, non-zero |
-| `vrfs.entries[].irb.anycast_ipv4` / `anycast_ipv6` | string | Gateway address as a CIDR. At least one of the two is required; a network or broadcast address of a prefix shorter than /31, and an unspecified, loopback, link-local or multicast address, are refused |
+| `vrfs.entries[].irb.anycast_ipv4` / `anycast_ipv6` | string | Gateway address as a CIDR. At least one of the two is required. An unspecified, loopback, link-local or multicast address is refused; for IPv4, so is the network or broadcast address of a prefix shorter than /31 |
 | `vrfs.entries[].irb.mode` | string | `symmetric` (default) or `asymmetric` EVPN IRB |
 | `vrfs.entries[].irb.arp_nd_suppression` | bool | Fill the gateway's neighbour table from received RT2 MAC+IP routes, so traffic to a remote host is sent to its MAC. Always on with `asymmetric` |
 

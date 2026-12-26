@@ -346,7 +346,7 @@ host は compile の前に、module が宣言する内容を読み、下の固�
 
 そのため、数百 KB の module でも、daemon が compile に数分と数 GB を使うことがあります。
 
-wazero が module のために持つ量は、宣言された数ではなく、compile する写しの大きさに比例して増え、`max_module_bytes` で抑えられます。ただし、その量は写しの何倍にもなりえます。写しは、plugin の設計で述べる counter と検査を host が加えた module です。SDK の例では元より 11 から 20 % 大きく、call だけの module では 12 倍までになります (差し引きは 1 つ 20 byte ほどで、2 byte の call の後にも置くため)。そこで host は、写しが元の 3 倍と 64 KiB を超える module を、上限を示す error で拒否します。写しの compile にはその大きさの何倍もの memory と時間がかかり、`call_timeout_ms` はそれを対象にしません。
+wazero が module のために持つ量は、宣言された数ではなく、読む module の大きさに比例して増え、`max_module_bytes` で抑えられます。ただし、その量は module の何倍にもなりえます。wazero が compile するのは、plugin の設計で述べる counter と検査を host が加えた写しで、写しは読んだ module より大きくなります。SDK の例では 11 から 20 % 大きく、call だけの module では 12 倍までになります (差し引きは 1 つ 20 byte ほどで、2 byte の call の後にも置くため)。そこで host は、写しが元の 3 倍と 64 KiB を超える module を、上限を示す error で拒否します。写しの compile にはその大きさの何倍もの memory と時間がかかり、`call_timeout_ms` はそれを対象にしません。
 
 host は、登録、登録の解除、daemon の停止が共有する lock を取る前に、module を 1 つずつ compile します。そのため、これらはどれも compile を待たず、2 つの compile がその時間と memory を同時に使うこともありません。要求を取り消した登録はすぐに戻りますが、wazero は始めた compile を止めません。compile は最後まで走り、次の登録の compile はそれを待ちます。host は WebAssembly 2.0 の encoding だけを読み、それより後のもの (typed reference、recursive type、table の初期化式)、対応する toolchain がどれも出力しないもの、table や global を import する module (host も WASI も提供しません) を拒否します。
 
@@ -379,7 +379,7 @@ controller、build の toolchain、host で値は変わるので、実際の値�
 
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
-| `ro_enforce` | string | `warn` | `warn` は書き込みを log に出して plugin を読み込む。`enforce` は登録を拒否する。ほかの値は warning を出して `warn` として扱う |
+| `ro_enforce` | string | `warn` | `warn` は共有の読み取り専用 map への書き込みを log に出して plugin を読み込むが、integrity map (SID の table、`tailcall_ctx_map`、FDB と BD peer の map、PROG_ARRAY) への書き込みは、このキーによらず拒否する。`enforce` はどちらも拒否する。ほかの値は warning を出して `warn` として扱う |
 
 `vinbero plugin validate` は、このキーによらず常に `enforce` として報告します ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-map))。
 
@@ -397,7 +397,7 @@ speaker 自身の identity と、何を originate するかの設定です。
 | `source_locator` | string | — | BGP が入れた headend の SRv6 encap の外側の送信元を base から与える locator の名前。prober が `next_hop` を読まないときの送信元にもなります。locator より先に受けた経路は、登録された時点で書きます |
 | `auto_advertise` | bool | `false` | binding の `redistribute` が選ぶ VRF 内の経路を、`BgpRouteService` の呼び出しなしで広告する |
 | `evpn_auto_advertise` | bool | `false` | ローカルで学習した bridge の MAC (RT2) と、bridge domain の RT3 / RT4 を、RPC なしで広告する |
-| `next_hop` | string | — | exporter が originate する経路の BGP next hop。この PE 自身の、local な interface に付いた address です。`auto_advertise` か `evpn_auto_advertise` を有効にしたときは必須で、広告に使える IPv6 address が無いと exporter は起動せず、bridge domain も EVPN 用に有効にできません。IPv4、`::`、loopback、link-local、multicast は拒否し、locator の base は使えません |
+| `next_hop` | string | — | exporter が originate する経路の BGP next hop。EVPN の RT4 だけは、どの PE も DF の候補を同じ順に並べられるよう、Ethernet Segment の `local_pe_src_addr` を使います。この PE 自身の、local な interface に付いた address です。`auto_advertise` では必須で、広告に使える IPv6 address が無いと exporter は起動しません。EVPN でも、これが無いと bridge domain を有効にできませんが、起動時はその失敗を log に出して node の残りは起動します。IPv4、`::`、loopback、link-local、multicast は拒否し、locator の base は使えません |
 | `underlay_redistribute` | 文字列の list | 空 | main table の IPv6 prefix を IPv6 unicast として広告する protocol。`connected` (kernel の経路) と `static` (`RTPROT_STATIC` だけ。`ip route add` をそのまま使うと `RTPROT_BOOT` になり、広告しません)。空なら underlay の広告はしません。`auto_advertise` のときだけ効きます |
 | `underlay_max_prefixes` | uint32 | `0` | 広告する underlay の prefix の上限。0 で無制限 |
 | `sr_policy_max_policies` | uint32 | `0` | `SrPolicyService` が持つ local の SR Policy の上限。0 で無制限。超える作成は、このキーを示す error で失敗します |
@@ -421,7 +421,7 @@ bgp:
 
 ### `bgp.global.opaque_families[]`
 
-NLRI を control-plane plugin が定義する family です。session の開始前に GoBGP へ登録するので、`families` の list、`vrf_bindings`、graceful restart のキーから名前で指定できます。
+NLRI を control-plane plugin が定義する family です。session の開始前に GoBGP へ登録するので、`families` の list と graceful restart のキーから名前で指定でき、RD を持つ family は `vrf_bindings` からも指定できます。
 
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
@@ -494,7 +494,7 @@ session 1 つ分の TCP-MD5 か TCP-AO です。secret は参照だけを書き�
 | `tcp_ao_keychain` | string | — | `bgp.tcp_ao_keychains[]` の entry の名前。`tcp_ao` では必須です |
 | `tcp_ao_send_id` | uint32 | `0` | この peer が送信に使う key (0..255) |
 
-mode ごとに書ける field は決まっています。`none` は secret も keychain も取らず、`md5` は `md5_password_ref` だけ、`tcp_ao` は keychain と send ID だけです。peer の mode は peer group と同じでなければならず、send ID が 0 の `tcp_ao` の peer は、send ID が 0 でない group と衝突します。secret は session の開始時に読み、読めなければ上の pending になります。
+mode ごとに書ける field は決まっています。`none` は secret も keychain も取らず、`md5` は `md5_password_ref` だけ、`tcp_ao` は keychain と send ID だけです。peer group と違う mode は、どちらも mode を書いたときにだけ衝突し、send ID が 0 の `tcp_ao` の peer は、send ID が 0 でない group と衝突します。secret は session の開始前に読み、読めなければ起動を止めます。pending の peer だけは待ち続け、その理由で再試行します。
 
 ### `bgp.peers[].bfd.*`
 
@@ -679,7 +679,7 @@ VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md)
 | `vrfs.entries[].bridge.members` | []string | bridge に enslave する interface |
 | `vrfs.entries[].irb.l3_vrf` | string | gateway の経路を入れる VRF の kernel device。既定は同じ entry の VRF で、`table_id` を持つ VRF が必要です。`global` は使えません |
 | `vrfs.entries[].irb.anycast_mac` | string | 必須の gateway の MAC。48 bit で、unicast かつ 0 以外です |
-| `vrfs.entries[].irb.anycast_ipv4` / `anycast_ipv6` | string | gateway の address を CIDR で書きます。どちらか一方は必須です。/31 より短い prefix の network と broadcast、未指定、loopback、link-local、multicast の address は拒否します |
+| `vrfs.entries[].irb.anycast_ipv4` / `anycast_ipv6` | string | gateway の address を CIDR で書きます。どちらか一方は必須です。未指定、loopback、link-local、multicast の address は拒否し、IPv4 では /31 より短い prefix の network と broadcast も拒否します |
 | `vrfs.entries[].irb.mode` | string | `symmetric` (既定) か `asymmetric` の EVPN IRB |
 | `vrfs.entries[].irb.arp_nd_suppression` | bool | 受けた RT2 の MAC+IP の経路から gateway の neighbour table を埋め、遠くの host 宛ての通信をその MAC に送る。`asymmetric` では常に有効です |
 
