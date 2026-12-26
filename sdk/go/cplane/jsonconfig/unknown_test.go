@@ -3,6 +3,7 @@ package jsonconfig
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -50,5 +51,39 @@ func TestUnknownKeys(t *testing.T) {
 		if got := UnknownKeys([]byte(data), &unknownConfig{}); len(got) != 0 {
 			t.Fatalf("UnknownKeys(%q) = %q, want none", data, got)
 		}
+	}
+}
+
+// The first branch embeds itself and has a deeper match. Both lookups
+// must reach the shallower field in the second branch and stop on a miss.
+func TestRecursiveEmbedding(t *testing.T) {
+	type Deep struct {
+		Item string `json:"item"`
+	}
+	type Recursive struct {
+		Deep
+		*Recursive
+	}
+	type Shallow struct {
+		Item unknownSession `json:"item"`
+	}
+	type Config struct {
+		Version
+		Recursive
+		Shallow
+	}
+	data := []byte(`{"item":{"typo":1}}`)
+	if got := UnknownKeys(data, &Config{}); !reflect.DeepEqual(got, []string{"item.typo"}) {
+		t.Fatalf("shallower field: %v", got)
+	}
+	data = []byte(`{"schema_version":1,"missing":1}`)
+	if got := UnknownKeys(data, &Config{}); !reflect.DeepEqual(got, []string{"missing"}) {
+		t.Fatalf("unknown field: %v", got)
+	}
+	if err := Decode(data, 1, &Config{}); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("Decode: %v", err)
+	}
+	if err := Decode([]byte(`{"schema_version":1,"item":{"prefix":"p"}}`), 1, &Config{}); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"reflect"
 	"sort"
-	"strings"
 )
 
 // UnknownKeys lists the keys of the JSON configuration data that
@@ -49,7 +48,7 @@ func unknownIn(data []byte, t reflect.Type, path string, keys *[]string) {
 			if path != "" {
 				name = path + "." + key
 			}
-			field, ok := fieldNamed(t, key)
+			field, ok := fieldType(t, key, true)
 			if !ok {
 				*keys = append(*keys, name)
 				continue
@@ -73,49 +72,4 @@ func unknownIn(data []byte, t reflect.Type, path string, keys *[]string) {
 			unknownIn(value, t.Elem(), fmt.Sprintf("%s[%q]", path, key), keys)
 		}
 	}
-}
-
-// fieldNamed returns the type of t's field that encoding/json fills from
-// key, matching names without regard to case as encoding/json does. The
-// fields of an embedded struct without a json name count as t's own, below
-// t's direct fields: encoding/json fills the shallower one.
-func fieldNamed(t reflect.Type, key string) (reflect.Type, bool) {
-	var embedded []reflect.Type
-	for i := range t.NumField() {
-		f := t.Field(i)
-		tag := f.Tag.Get("json")
-		if tag == "-" {
-			continue
-		}
-		name, _, _ := strings.Cut(tag, ",")
-		if inner := promoted(f, name); inner != nil {
-			embedded = append(embedded, inner)
-			continue
-		}
-		if !f.IsExported() {
-			continue
-		}
-		if name == "" {
-			name = f.Name
-		}
-		if strings.EqualFold(name, key) {
-			return f.Type, true
-		}
-	}
-	for _, inner := range embedded {
-		if ft, ok := fieldNamed(inner, key); ok {
-			return ft, true
-		}
-	}
-	return nil, false
-}
-
-// promoted returns the struct type whose fields encoding/json
-// promotes from f: an embedded struct, or pointer to one, without a json
-// name.
-func promoted(f reflect.StructField, name string) reflect.Type {
-	if !f.Anonymous || name != "" {
-		return nil
-	}
-	return embeddedStruct(f.Type)
 }
