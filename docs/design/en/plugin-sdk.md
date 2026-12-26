@@ -223,7 +223,7 @@ To decide where a pointer may point, the check follows it along the control flow
 The check is coarser than the kernel verifier in a few ways, so it can reject code that never writes to an RO map:
 
 - A `__noinline` function has one analysis state for all its callers: each call's arguments and return value are merged into it, and the check visits its blocks again as that state grows.
-- On the stack, a store that can reach only one position replaces what it held, and a store into part of a position that holds a pointer leaves a scalar. Values shorter than 8 bytes are plain scalars, not followed constants or pointers, and CO-RE-relocated stack offsets count as unknown positions. A store at a position known only at run time (an array with a variable index) may be read back by any later or earlier read of the stack.
+- A store to a single known slot in the function's own stack frame replaces its contents. A partial store there turns a spilled pointer into a scalar. A store to the caller's frame merges the old and new values. Values shorter than 8 bytes are plain scalars. A store at an unknown offset (a variable index or a CO-RE relocation) may affect any stack read, even an earlier one.
 - A helper writes up to its length argument when that is a constant, up to its fixed output size, or up to the value size of a queue or stack map for `bpf_map_peek_elem` / `bpf_map_pop_elem`.
 - Values read from the context, and bytes a helper wrote to the stack, may be pointers.
 - Only the first 63 functions, in instruction order, whose address the program takes are told apart as callbacks. Any later one may be any of them, so a 64th function used as a callback with a pointer to its caller's stack can be rejected as a function that calls itself.
