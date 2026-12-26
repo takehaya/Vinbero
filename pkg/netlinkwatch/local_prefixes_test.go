@@ -126,6 +126,9 @@ func TestLocalPrefixWatcherFullMap(t *testing.T) {
 	w.put(lp("10.0.1.0/24"))
 	w.put(lp("10.0.1.1/32"))
 	w.put(lp("2001:db8::/64"))
+	if maps.puts != 3 {
+		t.Fatalf("got %d map writes, want only the three prefixes that fit", maps.puts)
+	}
 	if len(maps.held[0]) != 2 || len(w.waiting[0]) != 2 || len(maps.held[1]) != 1 {
 		t.Fatalf("held %v, waiting %v", maps.held, w.waiting)
 	}
@@ -207,11 +210,12 @@ func TestLocalPrefixResyncDropsObsoleteWaitingPrefixes(t *testing.T) {
 	w, _ := newMapWriter(t, m)
 	w.put(localPrefix{prefix: netip.MustParsePrefix("10.0.0.0/24")})
 	w.put(localPrefix{prefix: netip.MustParsePrefix("10.1.0.0/24")})
+	puts := m.puts
 	// Both went away while the socket was down.
 	if err := w.resync(); err != nil {
 		t.Fatal(err)
 	}
-	if m.puts != 2 || len(w.written) != 0 || len(w.waiting[0]) != 0 {
+	if m.puts != puts || len(w.written) != 0 || len(w.waiting[0]) != 0 {
 		t.Fatalf("reinstated an obsolete prefix after resync: %d puts, written %v, waiting %v", m.puts, w.written, w.waiting)
 	}
 }

@@ -768,7 +768,11 @@ func (w *LocalPrefixWatcher) put(lp localPrefix) {
 		return
 	}
 	fam := lp.family()
-	err := w.maps.PutLocalPrefix(lp.vrf, lp.prefix)
+	// Do not mark covering routes for a prefix that has to wait.
+	err := bpf.ErrLocalPrefixFull
+	if w.used[fam] < w.maps.LocalPrefixCapacity() {
+		err = w.maps.PutLocalPrefix(lp.vrf, lp.prefix)
+	}
 	switch {
 	case err == nil:
 		w.written[lp] = struct{}{}
