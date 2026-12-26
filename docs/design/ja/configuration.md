@@ -185,7 +185,7 @@ settings:
 
 `long_lived` を有効にすると、Restart Time が過ぎた相手の経路を Long-lived Stale Time の間保ち、LLGR_STALE を付けて届け直します。組み込みのすべての family (`vpnv4`、`vpnv6`、`ipv4_unicast`、`ipv6_unicast`、`sr_policy_ipv6`、`evpn`、`mup_ipv4`、`mup_ipv6`) で、applier は RFC 9494 §4.4 のとおり LLGR_STALE の付かない経路を付いた経路より優先し、NO_LLGR の付いた stale の経路は削除します。MUP では、複数の RD が共有するエントリをどの RD のセッションが持つかもこれで決まります ([srv6_bgp.md](srv6_bgp.md#srv6-mup-mobile-user-plane))。
 
-`bgp.peers[].passive` を付けた neighbor とは、再起動の後の再接続を相手に任せます。相手によっては Restart Time が過ぎるまで接続してこないので、[srv6_bgp.md の graceful restart](srv6_bgp.md#graceful-restart) を参照してください。
+peer に `passive: true` を指定した場合や group からその設定を引き継いだ場合、再起動後は相手からの接続を待ちます。相手によっては Restart Time が過ぎるまで接続してこないので、[srv6_bgp.md の graceful restart](srv6_bgp.md#graceful-restart) を参照してください。
 
 ### `settings.state_path`
 
@@ -380,7 +380,7 @@ compile 中でも plugin の登録を解除したり daemon を停止したり�
 - `headendv4.capacity` と `headendv6.capacity`（既定は各 1024）は、family ごとに下りの entry 数を数えて決めます。
   IPv4 では VRF ごとに、上りの endpoint のアドレス 1 つにつき `/32` を 1 件足します。
   同じ VRF で同じアドレスを使う上りはこの entry を共有します。
-  pin した map の容量を変える前に、[再構築の手順](persistence.md#pin-の互換条件)を確認してください。
+  pin した map の容量を変える前に、[map を作り直す](persistence.md#pin-した-map-の作り直し)時間を確保してください。
   容量が合わないと vinberod は起動できません。
 - `call_timeout_ms` (既定 2000): replay の後に経路が変わる呼び出しは毎回すべての session を評価し直し、replay を終えてすべての session を初めて評価する呼び出しが最も長くかかります。負荷の高い server の 2 core では、8,192 session で既定の大半を使い、16,384 session で超えました。8,192 前後より多い session を持つときや、遅い host、負荷の高い host では、memory と合わせて上げます。
 
@@ -411,7 +411,7 @@ speaker 自身の identity と、何を originate するかの設定です。
 | `local_asn` | uint32 | — | この node が名乗る AS |
 | `router_id` | string | — | BGP Identifier で、IPv4 の address です。BGP を有効にしたときは必須で、正しい値が無いと speaker は起動しません |
 | `listen_port` | int32 | `-1` | 相手からの session を受ける TCP の port。`-1` は listener を開かず、host の BGP daemon と同居して自分からだけ接続します。`0` は 179 です。listener は設定した peer を追加した後に開きます |
-| `source_locator` | string | — | BGP が設定した headend で SRv6 encap の外側の送信元に base を使う locator の名前。prober が `next_hop` を使えないときの送信元にもなります。先に受けた経路は locator の登録時に書き込みます |
+| `source_locator` | string | — | locator の名前。BGP が設定した headend は、この locator の base を SRv6 encap の外側の送信元に使います。prober も `next_hop` を省略したときだけこの base を使います。先に受けた経路は locator の登録時に書き込みます |
 | `auto_advertise` | bool | `false` | binding の `redistribute` が選ぶ VRF 内の経路を、`BgpRouteService` の呼び出しなしで広告する |
 | `evpn_auto_advertise` | bool | `false` | ローカルで学習した bridge の MAC (RT2)、bridge domain の RT3、`rd` を持つ local attached の Ethernet Segment ごとの RT4 を、RPC なしで広告する |
 | `next_hop` | string | — | exporter が originate する経路の BGP next hop。EVPN の RT4 だけは、どの PE も DF の候補を同じ順に並べられるよう、Ethernet Segment の `local_pe_src_addr` を使います。この PE 自身の、local な interface に付いた address です。`auto_advertise` では必須で、広告に使える IPv6 address が無いと exporter は起動しません。EVPN auto-advertise でも、これが無いと bridge domain を有効にできませんが、起動時はその失敗を log に出して node の残りは起動します。IPv4、`::`、loopback、link-local、multicast は拒否し、locator の base は使えません |

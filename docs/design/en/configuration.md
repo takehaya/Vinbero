@@ -185,7 +185,7 @@ If the peer vinberod enables it too, each side keeps the other's routes while th
 
 With `long_lived` on, the routes of a peer whose Restart Time ran out are kept for the Long-lived Stale Time and delivered again marked LLGR_STALE. For every built-in family (`vpnv4`, `vpnv6`, `ipv4_unicast`, `ipv6_unicast`, `sr_policy_ipv6`, `evpn`, `mup_ipv4`, `mup_ipv6`) the applier then prefers a route without the mark to a stale one, as RFC 9494 §4.4 asks, and removes a stale route that carries NO_LLGR. For MUP this also decides which RD's session holds an entry several RDs share ([srv6_bgp.md](srv6_bgp.md#srv6-mup-mobile-user-plane)).
 
-With a neighbor that has `bgp.peers[].passive` set, reconnecting after a restart is left to the peer. Some peers do not connect until the Restart Time has passed; see [graceful restart in srv6_bgp.md](srv6_bgp.md#graceful-restart).
+If `passive: true` is set on a peer or inherited from its group, vinberod waits for the neighbor to reconnect after a restart. Some peers do not connect until the Restart Time has passed; see [graceful restart in srv6_bgp.md](srv6_bgp.md#graceful-restart).
 
 ### `settings.state_path`
 
@@ -379,7 +379,7 @@ The default of 64 MiB corresponds to the memory this controller needs for 8,192 
 - Size `headendv4.capacity` and `headendv6.capacity` (default 1024 each) for the downlinks in each family.
   For IPv4, add one `/32` per distinct uplink endpoint address in each VRF.
   Uplinks to the same address in that VRF share the entry.
-  Before resizing a pinned map, plan to [rebuild it](persistence.md#pin-compatibility-conditions).
+  Before resizing a pinned map, plan to [rebuild it](persistence.md#rebuilding-pinned-maps).
   A size mismatch prevents startup.
 - `call_timeout_ms` (default 2000): each call that changes the routes after a replay evaluates every session again, and the call that ends a replay evaluates all of them for the first time, which takes longest. On two cores of a busy server it took most of the default at 8,192 sessions and exceeded it at 16,384. Raise it together with the memory from about 8,192 sessions, or on a slower or busier host.
 
@@ -410,7 +410,7 @@ The speaker's own identity and the switches for what it originates.
 | `local_asn` | uint32 | — | The AS this node announces |
 | `router_id` | string | — | BGP Identifier, an IPv4 address. Required when BGP is enabled: the speaker refuses to start without a valid one |
 | `listen_port` | int32 | `-1` | TCP port for inbound sessions. `-1` opens no listener, so the daemon coexists with a host BGP daemon and only dials out; `0` is 179. The listener opens after the configured peers are added |
-| `source_locator` | string | — | Locator whose base supplies the outer source for BGP-installed SRv6 headends and the prober's fallback source. Routes received before registration are written when the locator is registered |
+| `source_locator` | string | — | Locator whose base supplies the outer source for BGP-installed SRv6 headends. The prober uses this base only when `next_hop` is unset. Routes received before registration are written when the locator is registered |
 | `auto_advertise` | bool | `false` | Advertise the VRF-local prefixes that a binding's `redistribute` selects, without a `BgpRouteService` call |
 | `evpn_auto_advertise` | bool | `false` | Advertise locally learned bridge MACs (RT2), the RT3 of a bridge domain, and the RT4 of each locally attached Ethernet Segment that has an `rd`, without an RPC |
 | `next_hop` | string | — | IPv6 next hop on the routes the exporters originate, except the EVPN RT4, which names the Ethernet Segment's `local_pe_src_addr` so that every PE orders the DF candidates the same way. It is this PE's own address, on a local interface. Required when `auto_advertise` is on: the exporter refuses to start without a routable IPv6 address. Without one a bridge domain cannot be enabled for EVPN auto-advertise either, though at boot that failure is logged and the rest of the node starts. IPv4, `::`, loopback, link-local and multicast are refused, and it must not be a locator base |
