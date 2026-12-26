@@ -1921,10 +1921,10 @@ built-in に届きません。
   新しい instance が owner の状態を書いたり消したりできるのは、旧 instance を止めて状態の引継ぎ (または権限外の撤去) を終えてからです。
   引継ぎの前に新しい instance が止まると、host は input policy の有無にかかわらず、その場で宣言を受け付けなくします。
   旧 instance がまだ書ける間は、何も消しません。
-  旧 instance を止めた後は引継ぎをしません。input policy を持つ plugin では owner の状態を全部消し、失敗したら上と同じく再試行します。撤去が再試行を待つ間、plugin は旧 instance が claim していた behavior を持ち続け、unrestored として記録されたままなので、その entry が指す slot も予約されたままです。どちらも、その間に再試行が成功しても、plugin を登録し直すか登録を解除するまで続きます。
+  旧 instance を止めた後は引継ぎをしません。input policy を持つ plugin では owner の状態を全部消し、失敗したら上と同じく再試行します。この撤去が失敗したときは、plugin は旧 instance が claim していた behavior を持ち続け、unrestored として記録されるので、その entry が指す slot も予約されたままです。どちらも、その後に再試行が成功しても、plugin を登録し直すか登録を解除するまで続きます。
   input policy を持たない plugin では、旧 instance の最後の出力が、plugin を置き換えるか登録を解除するまで残り、更新されません。ただし、新しい capability や scope が覆わなくなったものは、引継ぎで撤去するのと同じく撤去します。権限を狭める登録は、plugin が止まっても効力を持ちます。その後の plugin は、引継ぎの後に止まった plugin と同じく、owner を持つ止まった plugin として残ります。旧 instance が宣言した広告を、新しい権限が許さなくなったものを除いて引き継ぎ、binding の編集に追従します。旧 instance が claim していた behavior も持ち続けます。残った出力がその behavior を持つことがあるので、新しい登録が外した behavior の path は、plugin を登録し直すか登録を解除するまで built-in applier に渡しません。永続化する登録は自分の behavior だけを挙げるので、再起動の後はその通りに claim します。
   plugin は stats で dead と出て、host はそのことを error として 1 回 log に出します。
-  どちらの場合も、登録は plugin が引継ぎの前に止まったことを示す error を返します。それでも新しい登録は永続化するので、再起動では新しい権限で復元します。復元がこのように終わったときは、plugin を止まった plugin として登録します。unrestored にも挙げるのは、上のとおり状態の撤去が再試行を待つ間だけです。新しい権限が覆わなくなったものの撤去が失敗したときは、prune の失敗と同じく登録は失敗します ([capability の削除と scope の縮小](#capability-の削除と-scope-の縮小) を参照)。
+  どちらの場合も、登録は plugin が引継ぎの前に止まったことを示す error を返します。それでも新しい登録は永続化するので、再起動では新しい権限で復元します。復元がこのように終わったときは、plugin を止まった plugin として登録します。状態の撤去が失敗したときは unrestored にも挙げ、上のとおり登録し直すか登録を解除するまで挙げ続けます。新しい権限が覆わなくなったものの撤去が失敗したときは、prune の失敗と同じく登録は失敗します ([capability の削除と scope の縮小](#capability-の削除と-scope-の縮小) を参照)。
   引継ぎの途中で止まったときは、引継ぎを終えてから、owner を持つ plugin として止めます。
   引継ぎは plugin の event を待たず、自身の map と経路の操作だけを待つので、timeout はありません。
   引継ぎが失敗したときは新しい instance を閉じ、登録は失敗して、plugin は unrestored として残ります。

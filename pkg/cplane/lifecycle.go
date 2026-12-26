@@ -370,7 +370,8 @@ func (m *Manager) endRegistration(ctx context.Context, p, unstopped *plugin) {
 // registration is persisted, as a failed prune's is, so a restart restores
 // the grants asked for, and it reports the stop; the caller commits its
 // claims, which the stopped plugin holds. A removal that failed leaves the
-// plugin recorded as unrestored until it is registered again. Kept as a holder, p also takes
+// plugin recorded as unrestored until it is registered again or unregistered,
+// even if a retry succeeds meanwhile. Kept as a holder, p also takes
 // over what old declared to advertise, less what p may not, and a binding
 // edit old or p left owed, as after a takeover.
 func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p, old *plugin) error {

@@ -1548,8 +1548,9 @@ func (m *Manager) Restore(ctx context.Context) error {
 func (m *Manager) restoreOne(reg Registration, delegates bool, err error) {
 	if errors.Is(err, ErrStoppedBeforeTakeover) {
 		// Registered, as a stopped plugin that holds its state and
-		// claims. It stays listed as unrestored only when the removal
-		// of its state failed and waits for its retry (diedTakingOver).
+		// claims. It is also listed as unrestored when the removal of
+		// its state failed (diedTakingOver), until it is registered
+		// again or unregistered, even if a retry succeeds meanwhile.
 		m.logger.Error("a restored plugin stopped before it took over",
 			zap.String("plugin", reg.Name), zap.Error(err))
 		return
