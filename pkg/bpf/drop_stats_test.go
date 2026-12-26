@@ -4,6 +4,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/cilium/ebpf/btf"
 	"github.com/vishvananda/netlink"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -20,6 +21,22 @@ func TestStatsCounterNamesSync(t *testing.T) {
 	}
 	if int(statsSpec.MaxEntries) != StatsMax {
 		t.Fatalf("StatsMax = %d, BPF stats_map max_entries = %d", StatsMax, statsSpec.MaxEntries)
+	}
+	var counters *btf.Enum
+	if err := spec.Types.TypeByName("stats_counter", &counters); err != nil {
+		t.Fatal(err)
+	}
+	if len(counters.Values) != StatsMax+1 {
+		t.Fatalf("stats_counter has %d values, want %d including STATS_MAX", len(counters.Values), StatsMax+1)
+	}
+	for i, v := range counters.Values {
+		want := "STATS_MAX"
+		if i < StatsMax {
+			want = "STATS_" + StatsCounterName[i]
+		}
+		if v.Name != want || v.Value != uint64(i) {
+			t.Errorf("stats_counter[%d] = %s (%d), want %s (%d)", i, v.Name, v.Value, want, i)
+		}
 	}
 	seen := make(map[string]int, StatsMax)
 	for i, name := range StatsCounterName {

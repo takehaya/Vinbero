@@ -138,6 +138,7 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [l3vpn-2site-auto](examples/interop-clab/scenarios/l3vpn-2site-auto/README.ja.md) | auto-advertise による SRv6 L3VPN（Vinbero ⇄ FRR）
 - [l3vpn-2site-gr](examples/interop-clab/scenarios/l3vpn-2site-gr/README.ja.md) | graceful restart（Vinbero ⇄ FRR）
 - [usid-l3vpn-2site](examples/interop-clab/scenarios/usid-l3vpn-2site/README.ja.md) | uSID による 2 拠点の SRv6 L3VPN（Vinbero ⇄ FRR）
+- [usid-te-3node](examples/interop-clab/scenarios/usid-te-3node/README.ja.md) | Linux の uN を経由する SR Policy（Vinbero → FRR → FRR）
 - [ecmp-2site](examples/interop-clab/scenarios/ecmp-2site/README.ja.md) | ECMP path group と prober による fast reroute（Vinbero ⇄ FRR ×2）
 - [sr-policy-2site](examples/interop-clab/scenarios/sr-policy-2site/README.ja.md) | color による SR Policy の steering（Vinbero ⇄ FRR）
 - [sr-policy-bgp-2site](examples/interop-clab/scenarios/sr-policy-bgp-2site/README.ja.md) | edge 同士の SR Policy の交換と TE（Vinbero ⇄ Vinbero）

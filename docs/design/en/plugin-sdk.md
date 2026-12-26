@@ -332,6 +332,8 @@ Stray values can change the encapsulation of the packet the plugin hands off.
 The headend leaves the shared SR Policy unchanged.
 The struct size and all other field offsets match v7.
 
+From SDK v8 on, the shared map values `struct headend_entry`, `struct sid_aux_entry` and `struct service_ingress_entry`, and `struct tailcall_ctx`, are aligned to 4 bytes (1 byte before). Their sizes and offsets stay the same. If a struct of your own holds one of them behind a member whose size is not a multiple of 4, for example a single `__u8`, building it again adds padding in front of it, so check the offsets in the program that writes the map from user space.
+
 A plugin or direct map writer that sets `policy_id` must own the reference for as long as the entry can forward.
 Copying an ID from a BGP route does not acquire a reference.
 The BGP applier can reuse that ID after it withdraws the last candidate and releases the last route.
@@ -582,7 +584,7 @@ For packet capture and debugging, the external tool [xdp-ninja](https://github.c
 
 ### `stats_map` (vinbero-wide global counters)
 
-With `enable_stats: true` in `vinbero.yml`, `vinbero stats show` prints all counters in `stats_map`: `RX_PACKETS` counts ingress once, the next four are the per-action totals (`PASS` / `DROP` / `REDIRECT` / `ABORTED`), and vinbero's other global XDP and TC counters follow (split horizon, BUM, decapsulation, adjacency, hand-over and drop reasons):
+With `enable_stats: true` in `vinbero.yml`, `vinbero stats show` prints all counters in `stats_map`: `RX_PACKETS` counts ingress once, the next four are the per-action totals (`PASS` / `DROP` / `REDIRECT` / `ABORTED`), and vinbero's other global XDP and TC counters follow (split horizon, BUM, decapsulation, adjacency, hand-over, [C-SID processing](usid.md) and drop reasons):
 
 ```bash
 vinbero stats show

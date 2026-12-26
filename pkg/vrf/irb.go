@@ -356,12 +356,11 @@ func (m *Manager) IRBInfoForBD(bdID uint16) (sviIfindex uint32, irb IRB, ok bool
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	for _, v := range m.byName {
-		if v.Bridge != nil && v.Bridge.BdID == bdID && v.IRB != nil {
-			return v.Bridge.Ifindex, *v.IRB, true
-		}
+	v, ok := m.byName[m.byBd[bdID]]
+	if !ok || v.Bridge == nil || v.Bridge.BdID != bdID || v.IRB == nil {
+		return 0, IRB{}, false
 	}
-	return 0, IRB{}, false
+	return v.Bridge.Ifindex, *v.IRB, true
 }
 
 type irbGatewaySnapEntry struct {

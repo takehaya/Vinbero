@@ -11,16 +11,18 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/vishvananda/netlink"
+	"go.uber.org/zap"
 )
 
 type FdbServer struct {
 	mapOps *bpf.MapOperations
 	// linkExists checks the oif of a static entry; tests replace it.
 	linkExists func(ifindex uint32) error
+	logger     *zap.Logger
 }
 
 func NewFdbServer(mapOps *bpf.MapOperations) *FdbServer {
-	return &FdbServer{mapOps: mapOps, linkExists: interfaceExists}
+	return &FdbServer{mapOps: mapOps, linkExists: interfaceExists, logger: zap.NewNop()}
 }
 
 // interfaceExists reports an ifindex no interface of this host has, as
@@ -131,6 +133,13 @@ func (s *FdbServer) FdbCreate(
 	}
 	if err := s.checkStaticOif(req.Msg.Oif); err != nil {
 		return nil, err
+	}
+	if mac[0]&1 != 0 {
+		// The data plane floods a group destination and never looks it up in
+		// the FDB, so the entry steers nothing. It is accepted, as before, and
+		// only warned about.
+		s.logger.Warn("static FDB entry for a group MAC; frames to a group address are flooded and never steered by the entry",
+			zap.Stringer("mac", mac), zap.Uint32("bd_id", req.Msg.BdId), zap.Uint32("oif", req.Msg.Oif))
 	}
 	entry := &bpf.FdbEntry{
 		Oif:      req.Msg.Oif,
