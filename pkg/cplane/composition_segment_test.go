@@ -75,10 +75,27 @@ func TestCompositionEVPNTenSegmentsWarns(t *testing.T) {
 	if err := putComposition(p, m); err != nil {
 		t.Fatal(err)
 	}
-	if logs.FilterField(zap.Bool("flood", false)).Len() != 1 {
+	if logs.FilterField(zap.Bool("output_flood", false)).Len() != 1 {
 		t.Errorf("want a warning identifying the unicast-only output, got %v", logs.All())
 	}
+	// Two outputs can share a peer. The warning identifies the first
+	// output even when a later output enables flooding for that peer.
+	flood := evpnUpdateSet(1, ten...).EvpnForwards[0]
+	flood.Mac, flood.Flood = "", true
+	m.EvpnForwards = append(m.EvpnForwards, flood)
+	for _, firstFlood := range []bool{false, true} {
+		logs.TakeAll()
+		m.DesiredRevision++
+		if err := putComposition(p, m); err != nil {
+			t.Fatal(err)
+		}
+		if logs.FilterField(zap.Int("evpn_forward_index", 0)).FilterField(zap.Bool("output_flood", firstFlood)).Len() != 1 {
+			t.Errorf("want a warning identifying the first output, got %v", logs.All())
+		}
+		m.EvpnForwards[0], m.EvpnForwards[1] = m.EvpnForwards[1], m.EvpnForwards[0]
+	}
 	m.DesiredRevision++
+	m.EvpnForwards = m.EvpnForwards[:1]
 	v.Segments = append(ten, "fd00::b")
 	if err := putComposition(p, m); err == nil {
 		t.Error("accepted 11 segments")
