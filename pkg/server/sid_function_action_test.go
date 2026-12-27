@@ -17,7 +17,7 @@ func TestProtoToEntryRefusesActionWithoutProgram(t *testing.T) {
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_BM,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_S,
 		v1.Srv6LocalAction_SRV6_LOCAL_ACTION_END_BPF,
-		31, 64, 99, 105, 255,
+		31, 64, 99, 107, 255,
 	} {
 		sf := &v1.SidFunction{Action: a, TriggerPrefix: "fc00:1::1/128"}
 		if _, _, err := s.protoToEntry(sf); err == nil || !strings.Contains(err.Error(), "no data-plane program") {

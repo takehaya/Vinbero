@@ -440,13 +440,25 @@ message PluginLocalSid {
   string decap_vrf = 5;
   // ArgumentLen, when non-zero, is the bit width of the argument this SID's
   // behavior accepts immediately after LOC:FUNC (0 < argument_len <=
-  // locator.argument_len). Zero (the default) installs an exact /128 dispatch
+  // locator.argument_len). With no CSID flavor, zero installs an exact /128 dispatch
   // entry with AL=0 in SID Structure. When non-zero, the host installs the
   // dispatch entry at /(block_len + node_len + function_len) in
   // sid_function_map so packets carrying arguments (LOC:FUNC:ARG::, RFC 8986
   // Section 3.1) match via LPM, and advertises SID Structure
   // (LBL/LNL/FL/argument_len) for this SID.
   uint32 argument_len = 6;
+  // NEXT matches block, node and function on a uSID locator. The remaining
+  // bits carry the next C-SIDs. argument_len must be zero. The plugin keeps
+  // its own endpoint behavior codepoint and shifts the destination itself.
+  PluginCSIDFlavor csid_flavor = 7;
+  // Optional install precondition for NEXT. When the endpoint expects a
+  // specific layout, require the locator to match F3216, F4816 or F3232.
+  string expected_csid_format = 8;
+}
+
+enum PluginCSIDFlavor {
+  PLUGIN_CSID_FLAVOR_UNSPECIFIED = 0;
+  PLUGIN_CSID_FLAVOR_NEXT = 1;
 }
 
 // PluginApplyChunk is one instalment of a declared set.

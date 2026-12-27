@@ -111,7 +111,7 @@ func TestPluginSDKMapsAreLinked(t *testing.T) {
 		}
 	}
 	if _, ok := integrityMapNames["sr_policy_map"]; !ok {
-		t.Error("sr_policy_map has no BPF_F_RDONLY_PROG, so a plugin write must be refused even with ro_enforce=warn")
+		t.Error("sr_policy_map steers every route on a policy, so a plugin write must be refused even with ro_enforce=warn")
 	}
 }
 

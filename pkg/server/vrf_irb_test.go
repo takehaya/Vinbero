@@ -271,7 +271,7 @@ func TestVrfServer_IRBCoordinatorAndNeighWatcherSync(t *testing.T) {
 			return vrf.Bridge{}, false
 		}
 		return *v.Bridge, true
-	}, func(int) error { return nil }, zap.NewNop())
+	}, func(...int) error { return nil }, zap.NewNop())
 	coord.SetIRB(mgr, vrfBgpMgr, l3Prov, neigh)
 
 	vrfSrv := NewVrfServer(mgr, prog, &fakeVrfDeviceOps{}, &fakeSidTable{}, vrfBgpMgr, bridges, &fakeFdbRegistrar{events: &events}, coord, nil, nil, nil)
@@ -368,7 +368,7 @@ func TestVrfBgpBind_FirstEVIBindPassesFallbackLocatorToIRB(t *testing.T) {
 			return vrf.Bridge{}, false
 		}
 		return *v.Bridge, true
-	}, func(int) error { return nil }, zap.NewNop())
+	}, func(...int) error { return nil }, zap.NewNop())
 	coord.SetIRB(mgr, vrfBgpMgr, l3Prov, neigh)
 
 	vrfSrv := NewVrfServer(mgr, prog, &fakeVrfDeviceOps{}, &fakeSidTable{}, vrfBgpMgr, bridges, &fakeFdbRegistrar{events: &events}, coord, nil, nil, nil)
@@ -479,7 +479,7 @@ func TestVrfServer_IRBAsymmetricAndSuppressionLifecycle(t *testing.T) {
 			return vrf.Bridge{}, false
 		}
 		return *v.Bridge, true
-	}, func(int) error { return nil }, zap.NewNop())
+	}, func(...int) error { return nil }, zap.NewNop())
 	coord.SetIRB(mgr, vrfBgpMgr, l3Prov, neigh)
 
 	replays := 0

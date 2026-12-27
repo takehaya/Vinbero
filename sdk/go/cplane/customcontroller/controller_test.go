@@ -261,3 +261,10 @@ func TestTypedConfigurationOwnsMutableValues(t *testing.T) {
 		t.Fatal("caller mutation changed routing filter")
 	}
 }
+
+func TestNextLocalSIDRequiresClaimToAdvertise(t *testing.T) {
+	data := []byte(`{"schema_version":1,"next_csid_format":"F3216","routing":{"behavior":19,"locator":"usid","slot":33,"vrf":"blue","prefix":"10.7.0.0/24","next_hop":"2001:db8::1"}}`)
+	if _, err := DecodeConfig(data, cplane.Grants{}); err == nil || !strings.Contains(err.Error(), "claim") {
+		t.Fatalf("NEXT with unclaimed family default: %v", err)
+	}
+}

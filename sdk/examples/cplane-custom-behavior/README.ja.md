@@ -218,6 +218,13 @@ host がほかの理由で拒否した composition は、log に出し、次に�
 }
 ```
 
+container の途中で C-SID を処理するには、`routing.locator` に uSID locator を指定し、`"schema_version": 1` と同じ階層に `"next_csid_format": "F3216"` を追加します。
+locator に合わせて `F3216`、`F4816`、`F3232` のいずれかを選び、`argument_len` は 0 のままにします。
+host は locator から prefix 長を決め、[XDP plugin](../plugin-custom-behavior/README.ja.md) は aux の形式を示す 1 byte から shift 幅を決めます。
+この例では `ExpectedCSIDFormat` を指定するので、形式が食い違うと host が SID の登録前に宣言を拒否します。
+広告には plugin が claim した codepoint をそのまま使います。
+従来の終端処理だけを行う場合は `next_csid_format` を省きます。
+
 `routing` の key はどれも省略できます。
 登録が値を決めているところでは、key を省くと plugin がその値を登録から取ります。
 

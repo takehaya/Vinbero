@@ -176,6 +176,7 @@ static __always_inline int usid_apply_shift(struct xdp_md *ctx, __u8 *da,
 
 static __always_inline enum usid_loop_result usid_relookup_and_dispatch(
     struct xdp_md *ctx,
+    struct ipv6hdr *ip6h,
     const __u8 *da,
     const struct sid_function_entry *entry,
     __u8 dispatch_type,
@@ -196,14 +197,16 @@ static __always_inline enum usid_loop_result usid_relookup_and_dispatch(
         return USID_LOOP_CONTINUE;
     // The no-SRH dispatcher's eligibility rule: a packet without an SRH
     // whose payload is not a tunnel's is the kernel's to deliver, unless
-    // the SID processes any upper-layer protocol.
+    // the SID processes any upper-layer protocol, or is an End.M.GTP6.D
+    // bound to a policy and the packet GTP-U.
     if (dispatch_type == DISPATCH_NOSRH &&
-        !nosrh_dispatchable(next->action, inner_proto))
+        !nosrh_dispatchable(next, inner_proto) &&
+        !nosrh_gtp6_d_bound(ctx, next, ip6h))
         return USID_LOOP_PASS_KERNEL;
     // A spent SRH an inserted policy left in front of the one next serves
     // (endpoint_pop_spent_srh). da is stale after a pop and not read again.
     if (dispatch_type == DISPATCH_LOCALSID &&
-        endpoint_pop_spent_srh(ctx, l3_offset, next->action) != 0) {
+        endpoint_pop_spent_srh(ctx, l3_offset, next) != 0) {
         STATS_INC(STATS_SRH_INVALID_DROP, ctx->data_end - ctx->data);
         return USID_LOOP_DROP;
     }
@@ -230,12 +233,79 @@ static __always_inline int usid_un_apply_shift(struct xdp_md *ctx, __u8 *da,
     return usid_apply_shift(ctx, da, 4, 8, aux);
 }
 
+// One bucket per CPU shared by NEXT and REPLACE. Store the time at which
+// the bucket will be full. Each pass moves it forward by one token interval,
+// with room for eight tokens (50 packets/s sustained).
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, __u32);
+    __type(value, __u64);
+    __uint(max_entries, 1);
+} csid_hop_bucket SEC(".maps");
+
+static __always_inline int csid_hop_take_token(void)
+{
+    const __u64 interval = 1000000000ULL / 50;
+    __u32 key = 0;
+    __u64 *full = bpf_map_lookup_elem(&csid_hop_bucket, &key);
+    if (!full)
+        return 0;
+    __u64 now = bpf_ktime_get_ns();
+    __u64 next = (*full > now ? *full : now) + interval;
+    if (next > now + 8 * interval)
+        return 0;
+    *full = next;
+    return 1;
+}
+
+// Only a forwarding route on ingress can take the advanced packet to
+// ip6_forward for Time Exceeded. Exclude local SIDs (including held ones)
+// and table-bound behaviors: XDP_PASS cannot select the SID's VRF.
+// Linux receives a tagged frame on its VLAN device, whose table may
+// differ from the ingress port's. Keep this cold path out of the copies
+// for each format and VLAN depth. Recompute ip6h here so the caller
+// need not spill it before checking the hop limit.
+static __noinline int csid_hop_expired(struct xdp_md *ctx,
+                                       __u16 l3_offset, __u32 bound_ifindex)
+{
+    if (l3_offset != ETH_HLEN || bound_ifindex)
+        goto drop;
+
+    void *data = (void *)(long)ctx->data;
+    struct ipv6hdr *ip6h = data + ETH_HLEN;
+    if ((void *)(ip6h + 1) > (void *)(long)ctx->data_end)
+        goto drop;
+
+    struct bpf_fib_lookup p = {
+        .family = AF_INET6,
+        .ifindex = ctx->ingress_ifindex,
+        .flowinfo = ipv6_flow_label(ip6h),
+    };
+    for (int i = 0; i < 4; i++) {
+        p.ipv6_src[i] = ip6h->saddr.s6_addr32[i];
+        p.ipv6_dst[i] = ip6h->daddr.s6_addr32[i];
+    }
+    if (local_sid_lookup((const __u8 *)p.ipv6_dst))
+        goto drop;
+    int ret = bpf_fib_lookup(ctx, &p, sizeof(p), 0);
+    if (ret != BPF_FIB_LKUP_RET_SUCCESS && ret != BPF_FIB_LKUP_RET_NO_NEIGH)
+        goto drop;
+    if (!csid_hop_take_token())
+        goto drop;
+    STATS_INC(STATS_HOP_LIMIT_PASS, ctx->data_end - ctx->data);
+    return XDP_PASS;
+drop:
+    STATS_INC(STATS_HOP_LIMIT_DROP, ctx->data_end - ctx->data);
+    return XDP_DROP;
+}
+
 static __always_inline enum usid_loop_result usid_shift_loop(
     struct xdp_md *ctx,
     struct ipv6hdr *ip6h,
     const struct sid_function_entry *entry,
     const struct sid_aux_entry *aux,
     int usid_fmt,
+    int is_ut,
     __u8 dispatch_type,
     __u8 inner_proto,
     __u16 l3_offset)
@@ -251,17 +321,17 @@ static __always_inline enum usid_loop_result usid_shift_loop(
         if (usid_un_arg_is_zero(da, usid_fmt))
             return USID_LOOP_ARG_ZERO;
 
-        if (ip6h->hop_limit <= 1) {
-            STATS_INC(STATS_HOP_LIMIT_DROP, ctx->data_end - ctx->data);
+        if (usid_un_apply_shift(ctx, da, usid_fmt, aux) != 0)
             return USID_LOOP_DROP;
+        if (ip6h->hop_limit <= 1) {
+            __u32 bound = is_ut ? aux->l3vrf.vrf_ifindex : 0;
+            return csid_hop_expired(ctx, l3_offset, bound) == XDP_PASS
+                 ? USID_LOOP_PASS_KERNEL : USID_LOOP_DROP;
         }
         ip6h->hop_limit--;
 
-        if (usid_un_apply_shift(ctx, da, usid_fmt, aux) != 0)
-            return USID_LOOP_DROP;
-
         enum usid_loop_result next_r = usid_relookup_and_dispatch(
-            ctx, da, entry, dispatch_type, inner_proto, l3_offset);
+            ctx, ip6h, da, entry, dispatch_type, inner_proto, l3_offset);
         if (next_r != USID_LOOP_CONTINUE)
             return next_r;
     }
@@ -342,7 +412,7 @@ static __always_inline int process_end_un_core(
     if ((void *)(ip6h + 1) > data_end)
         return XDP_DROP;
 
-    enum usid_loop_result r = usid_shift_loop(ctx, ip6h, entry, aux, usid_fmt,
+    enum usid_loop_result r = usid_shift_loop(ctx, ip6h, entry, aux, usid_fmt, is_ut,
                                               dispatch_type, inner_proto, l3_offset);
 
     if (r == USID_LOOP_DROP)
@@ -352,18 +422,15 @@ static __always_inline int process_end_un_core(
                             is_ut ? aux_vrf_or_ingress_ifindex(aux, ctx)
                                   : ctx->ingress_ifindex,
                             STATS_USID_DROP);
-    if (r == USID_LOOP_PASS_KERNEL) {
-        // The shifted DA is a local SID with nothing to do for this
-        // packet's upper-layer header (nosrh_dispatchable): the kernel's.
+    if (r == USID_LOOP_PASS_KERNEL)
         return XDP_PASS;
-    }
 
     usid_count_end(ctx, tctx);
     if (dispatch_type == DISPATCH_NOSRH) {
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))
             return USID_RET_USD_NOSRH;
-        return XDP_PASS;
+        return endpoint_nosrh_not_decapsulated(ctx, inner_proto, l3_offset);
     }
 
     void *srh_ptr = (void *)(ip6h + 1);
@@ -385,11 +452,6 @@ static __always_inline enum usid_ua_shift_result usid_ua_try_shift(
     __u8 *da = (__u8 *)&ip6h->daddr;
     if (usid_arg_is_zero(da, arg_off))
         return USID_UA_ARG_ZERO;
-    if (ip6h->hop_limit <= 1) {
-        STATS_INC(STATS_HOP_LIMIT_DROP, ctx->data_end - ctx->data);
-        return USID_UA_DROP;
-    }
-    ip6h->hop_limit--;
     if (usid_apply_shift(ctx, da, block_bytes, arg_off, aux) != 0)
         return USID_UA_DROP;
     return USID_UA_SHIFTED;
@@ -419,16 +481,20 @@ static __always_inline int process_end_ua_core(
         r = usid_ua_try_shift(ctx, ip6h, aux, 4, 12);
     if (r == USID_UA_DROP)
         return XDP_DROP;
-    if (r == USID_UA_SHIFTED)
+    if (r == USID_UA_SHIFTED) {
+        if (ip6h->hop_limit <= 1)
+            return csid_hop_expired(ctx, l3_offset, 0);
+        ip6h->hop_limit--;
         return usid_forward(ctx, aux, l3_offset,
                             ctx->ingress_ifindex, STATS_USID_DROP);
+    }
 
     usid_count_end(ctx, tctx);
     if (dispatch_type == DISPATCH_NOSRH) {
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))
             return USID_RET_USD_NOSRH;
-        return XDP_PASS;
+        return endpoint_nosrh_not_decapsulated(ctx, inner_proto, l3_offset);
     }
 
     void *srh_ptr = (void *)(ip6h + 1);

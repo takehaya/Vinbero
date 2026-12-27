@@ -24,6 +24,7 @@ L2 headend の dispatcher が扱うのは、mode が H.Encaps.L2 か H.Encaps.L2
 | `<vinbero/plugin.h>` | 主エントリ。`VINBERO_PLUGIN(name)`、`tailcall_ctx_read()`、`tailcall_epilogue()` |
 | `<vinbero/maps.h>`   | 共有eBPF map 宣言 (`sid_function_map`, `fdb_map`, `stats_map`, ...) |
 | `<vinbero/types.h>`  | `sid_function_entry`、`headend_entry`、`sid_aux_entry`、`headend_v4_key` / `headend_v6_key` の公開型 |
+| `<vinbero/csid.h>` | NEXT の function SID の argument が 0 かどうかの判定と shift |
 | `<vinbero/helpers.h>` | verifier対策マクロ (`TAILCALL_BOUND_L3OFF`, `CALL_WITH_CONST_L3`, `TAILCALL_PARSE_SRH`, `TAILCALL_AUX_LOOKUP`) |
 
 `<vinbero/plugin.h>` は他の必要ヘッダを間接 include するので、普通は `<vinbero/plugin.h>` と `<vinbero/maps.h>` だけで十分です。
@@ -98,6 +99,20 @@ struct tailcall_ctx {
 - `sid_entry.aux_index != 0` なら `aux_index` で `sid_aux_map` を再 lookup (0 は "aux なし" sentinel)
 - Headend 系なら `headend` に segments/flavor 等が入る
 
+### NEXT-C-SID の宛先を shift する
+
+[NEXT を宣言した local SID](cplane-plugin.md) では、IPv6 ヘッダ全体がパケット内に収まることを確認し、宛先の 16 byte を `<vinbero/csid.h>` の helper に渡します。
+パケットへの書き込みを entry 関数の外に置くため、helper は `__noinline` 関数の中で呼びます。
+F3216 ではまず `vinbero_csid_f3216_arg_is_zero(da)` で argument を調べます。
+0 なら終端の処理を行います。
+0 以外なら `vinbero_csid_f3216_shift(da)` で node と function を取り除き、後続の C-SID を block の直後に詰め、空いた末尾を 0 で埋めます。
+F4816 と F3232 では両方の関数名の `f3216` をそれぞれ `f4816`、`f3232` に替えます。
+
+shift 後に `XDP_PASS` を返すと、Linux が新しい宛先で FIB を引き、転送時に Hop Limit を減らします。
+IPv6 転送を有効にし、次の node への経路を設定してください。
+helper は plugin に組み込まれ、次の SID が自ノード宛てでも再 dispatch しません。
+SRH がない場合、dispatcher が plugin slot に渡すのは tunnel の payload（IPv4、IPv6、Ethernet）を持つパケットに限られます。
+
 ### 戻りの契約
 
 plugin は以下のいずれかで終わる必要があります:
@@ -124,9 +139,9 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 `endpoint` の plugin が `sid_endpoint_progs` の組み込み slot にパケットを渡すとき、組み込み側は `tctx->sid_entry` (`action` は plugin 範囲の `32..63`) に対して動き、plugin の SID の `sid_aux_entry` は読みません。
 
-- 固有の aux を要する組み込み behavior は aux が `NULL` になります。次の behavior はパケットを drop します: `End.X`、`End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M`、`End.M.GTP4.E`、`End.M.GTP6.E`、`End.AS`、`End.AD`、`End.AM`、`uN`、`uA`、`uT`、`REPLACE-CSID`、`End.LBS` / `End.XLBS`。`End.B6` と `End.B6.Encaps` は SRH があるときだけパケットを drop し、SRH が無ければ kernel に渡します。
+- 固有の aux を要する組み込み behavior は aux が `NULL` になります。次の behavior はパケットを drop します: `End.X`、`End.DX2`、`End.DX2V`、`End.DT2`、`End.DT2M`、`End.M.GTP4.E`、`End.M.GTP6.E`、`End.AS`、`End.AD`、`End.AM`、`uN`、`uA`、`uT`、`REPLACE-CSID`、`End.LBS` / `End.XLBS`。`End.B6` と `End.B6.Encaps` は SRH があるときだけパケットを drop し、SRH が無ければ kernel に渡します。ただし kernel が転送する tunnel の payload は `DECAP_PROTO_DROP` として drop します。
 - 組み込みの L3 decapsulation (`End.DT4`、`End.DT6`、`End.DT46`、`End.DX4`、`End.DX6`、SRH の有無を問わない) は、decapsulation 先の VRF を `plugin_endt_vrf_map[sid_entry.aux_index]` だけから読みます。この grant を書くのは `decap_vrf` 付きで local SID を確保した control plane plugin だけで、grant が無ければ `vinbero sid create` で作った plugin の SID も含めて入口の table にフォールバックせず drop します。
-- SRH が正しく `Segments Left > 0` のとき、組み込みの `End`、`End.AN`、`End.T` は Hop Limit が 1 以下ならパケットを drop し、2 以上なら segment list を進めます。`USD` flavor の plugin SID で segment list の終端に達したときは、SRH 無し (reduced encap) では IPv4 / IPv6 の payload に `plugin_endt_vrf_map` の VRF grant が必要で、無ければ drop します。Ethernet の payload はそのまま通します。SRH あり (`Segments Left == 0`) では VRF grant 無しに入口 interface の table で IPv4 / IPv6 の payload を decapsulate します。`USD` flavor と grant を同時に設定する API はありません。`vinbero sid create` は flavor だけを、control plane plugin の `LocalSID` は grant だけを設定できます。
+- SRH が正しく `Segments Left > 0` のとき、組み込みの `End`、`End.AN`、`End.T` は Hop Limit が 1 以下ならパケットを drop し、2 以上なら segment list を進めます。`USD` flavor の plugin SID で segment list の終端に達したときは、SRH 無し (reduced encap) では IPv4 / IPv6 の payload に `plugin_endt_vrf_map` の VRF grant が必要で、無ければ drop します。Ethernet の payload は変えずに kernel へ渡します。ただし kernel が転送するときは `DECAP_PROTO_DROP` として drop します。SRH あり (`Segments Left == 0`) では VRF grant 無しに入口 interface の table で IPv4 / IPv6 の payload を decapsulate します。`USD` flavor と grant を同時に設定する API はありません。`vinbero sid create` は flavor だけを、control plane plugin の `LocalSID` は grant だけを設定できます。
 
 種類をまたぐ tail call を拒否するのは、`struct tailcall_ctx` の union を endpoint と headend の program が別の型として読むためです。endpoint の plugin から H.Encaps に渡すと、SID の flavor が segment 数として読まれ、segment は同じ CPU が直前に処理した別のパケットのものになります。組み込みの program の側でも `dispatch_type` を確かめ、種類の合わない context なら drop します。headend の 3 つの PROG_ARRAY の間では tail call できますが、渡す先の program が読む形のパケットであることは plugin が確かめてください。たとえば `headend_l2` の slot では `l3_offset` が 0 なので、VLAN タグの付いたフレームを `headend_v4_progs` の H.Encaps に渡すと、IPv4 ヘッダを誤った位置から読みます。
 
@@ -138,6 +153,8 @@ bpf_tail_call(ctx, &my_private_progs, 0);
 
 - `bpf_redirect`、`bpf_redirect_map`、`bpf_redirect_neigh`、`bpf_redirect_peer`、`bpf_xdp_output`
 - `bpf_xdp_adjust_meta`。同じ port の tc ingress の program は、XDP の metadata に書かれた出口の device と next hop へパケットを送ります ([forwarding_model.md](forwarding_model.md#decap-後の転送))。plugin が metadata を書けると、grant の無い VRF の interface にも送れてしまいます。plugin から tc の program へ値を渡す用途にも使えません
+
+静的検証はほかの helper を拒否しません。`bpf_probe_read_kernel`、`bpf_probe_read_kernel_str`、`bpf_probe_read_user`、`bpf_probe_read_user_str` も静的検証では拒否しません。これらが書き込む先の引数も、ほかの書き込みと同じく read-only の検査を受けます。
 
 プログラムは `SEC("xdp")` でなければなりません。型を示さない section 名 (`SEC("plugin")` など) の program は、XDP として検査し load します。cilium/ebpf は section 名を前方一致で型に結び付けるので、`SEC("tc_acl")` や `SEC("socket_filter")` のように別の型の名前で始まる section はその型になり、拒否します。`SEC("tc")` などのほかの型と、`SEC("xdp/devmap")`、`SEC("xdp/cpumap")`、`SEC("xdp.frags")` は拒否します。ELF が宣言する map の型も、XDP の program が使えるもの (`HASH`、`ARRAY`、`LPM_TRIE`、`RINGBUF` などと、それらの per-CPU 版や LRU 版、map-in-map) と、作られるだけで XDP の program からは使えない `STACK_TRACE` に限ります。`STRUCT_OPS`、`SK_STORAGE`、`CGROUP_ARRAY` などは、使っていなくても拒否します。map-in-map の内側の map も同じです。
 
@@ -200,7 +217,7 @@ plugin が同名で宣言するとロード時に vinbero の実 map に差し�
 
 | カテゴリ | map 例 | 用途 | plugin の扱い |
 |---|---|---|---|
-| **Read-Only** (28 本) | `sid_function_map`, `sid_aux_map`, `headend_v4_map`, `headend_v6_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `headend_l2_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_map`, `esi_peer_map`, `bd_peer_l2_ext_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `dx2v_map`, `tailcall_ctx_map`, `ingress_vrf_map`, `ingress_policy_map`, `irb_policy_map`, `bd_irb_gw_map`, `svi_to_bd_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_live_map`, `service_ingress_map`, `plugin_endt_vrf_map`, `sr_policy_map` | ルーティング / BD / ESI / SR Policy などの制御状態 | 読み取りのみ。`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map`、`sr_policy_map` 以外の 24 本は kernel が書き込みを拒否する (下記) |
+| **Read-Only** (28 本) | `sid_function_map`, `sid_aux_map`, `headend_v4_map`, `headend_v6_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `headend_l2_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_map`, `esi_peer_map`, `bd_peer_l2_ext_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `dx2v_map`, `tailcall_ctx_map`, `ingress_vrf_map`, `ingress_policy_map`, `irb_policy_map`, `bd_irb_gw_map`, `svi_to_bd_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_live_map`, `service_ingress_map`, `plugin_endt_vrf_map`, `sr_policy_map` | ルーティング / BD / ESI / SR Policy などの制御状態 | 読み取りのみ。`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map` 以外の 25 本は kernel が書き込みを拒否する (下記) |
 | **Read-Write** (13 本) | `scratch_map`, `stats_map`, `slot_stats_endpoint`, `slot_stats_headend_v4`, `slot_stats_headend_v6`, `slot_stats_headend_l2`, `slot_stats_service_return`, `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `ad_cache_map`, `service_return_progs` | 統計 / scratch / cache / PROG_ARRAY | `scratch_map` は 1 パケットの処理中の作業領域として書き込み可。`stats_map` と `slot_stats_*` は vinbero 全体の統計で、書くのは `tailcall_epilogue` だけ (検査は通るが、直接書くと `vinbero stats show` の値が壊れる)。PROG_ARRAY は `bpf_tail_call` 専用で、`service_return_progs` へは tail call できない。plugin の状態は独自の map に置く |
 
 `<vinbero/maps.h>` が宣言する map のうち、owner tag (`aux_owner_map` と `*_owner_map`) は差し替えません。control plane が entry の持ち主を記録する map で、plugin の中では plugin 自身の空の map になるので、読まないでください。
@@ -270,7 +287,7 @@ plugin 独自の map-in-map (`ARRAY_OF_MAPS` / `HASH_OF_MAPS`) の `.values` に
 
 #### kernel が拒否する RO map
 
-RO の 28 本のうち 24 本は `BPF_F_RDONLY_PROG` 付きで作ります。この flag の map には、どの BPF program も書けません。verifier が map の値への store と atomic、値を書く helper の引数、`bpf_map_update_elem` / `bpf_map_delete_elem` を拒否します (`write into map forbidden`)。pointer の出どころは verifier が正確に追うので、上の静的検査が解決できない書き方 (kfunc が返した pointer を subprogram で書くなど) でも止まります。control plane の syscall からの書き込みは今までどおりできます。
+RO の 28 本のうち 25 本は `BPF_F_RDONLY_PROG` 付きで作ります。この flag の map には、どの BPF program も書けません。verifier が map の値への store と atomic、値を書く helper の引数、`bpf_map_update_elem` / `bpf_map_delete_elem` を拒否します (`write into map forbidden`)。pointer の出どころは verifier が正確に追うので、上の静的検査が解決できない書き方 (kfunc が返した pointer を subprogram で書くなど) でも止まります。control plane の syscall からの書き込みは今までどおりできます。
 
 例外があります。結果を書き込む引数を、読み取りの引数として宣言している helper です。kernel はこの引数に上の flag の map の値が渡されても拒否せず、helper が map の値に書きます。
 
@@ -283,17 +300,17 @@ RO の 28 本のうち 24 本は `BPF_F_RDONLY_PROG` 付きで作ります。こ
 
 これを止めるのは上の静的検査で、RO の 28 本のどれかの値をこれらの引数に渡す plugin を拒否します。integrity map でない map については、ほかの書き込みと同じく `ro_enforce=warn` では log に残すだけです。
 
-残る 4 本のうち、vinbero 自身の program が書くのは `fdb_map` と `tailcall_ctx_map` だけです。`headend_l2_ext_map` と `sr_policy_map` を書くのは control plane で、vinbero 自身の program はどちらも書きません。vinbero 自身の program は `headend_l2_ext_map` を読んで値の pointer を global 関数の `tc_bum_clone_slot` に渡します。この 2 本には flag がありません。4 本とも、plugin の書き込みを止めるのは静的検査だけです。このうち integrity map の 3 本 (`tailcall_ctx_map`、`fdb_map`、`sr_policy_map`) への書き込みは、見つかれば `ro_enforce` によらず validator が拒否します。
+残る 3 本のうち、vinbero 自身の program が書くのは `fdb_map` と `tailcall_ctx_map` だけです。`headend_l2_ext_map` を書くのは control plane で、vinbero 自身の program は書きませんが、読んで値の pointer を global 関数の `tc_bum_clone_slot` に渡すので、これにも flag がありません。3 本とも、plugin の書き込みを止めるのは静的検査だけです。このうち integrity map の 2 本 (`tailcall_ctx_map`、`fdb_map`) への書き込みは、見つかれば `ro_enforce` によらず validator が拒否します。
 
-**破壊的な変更**: 24 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 4 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上の表の helper による書き込みだけになります。out-of-tree の plugin は次のように直します。
+**破壊的な変更**: 25 本への書き込みは、`ro_enforce=warn` でも登録で失敗します (kernel の verifier が `write into map forbidden` で拒否します)。`warn` が通すのは、残る 3 本のうち integrity map でない `headend_l2_ext_map` への書き込みと、上の表の helper による書き込みだけになります。out-of-tree の plugin は次のように直します。
 
-- 24 本の map に書かない。plugin 自身の状態は、ELF で独自に宣言した map (登録時に新規作成されます) に置きます。
+- 25 本の map に書かない。plugin 自身の状態は、ELF で独自に宣言した map (登録時に新規作成されます) に置きます。
 - control plane に変えてほしい状態は、cplane plugin の宣言や RPC で control plane に渡します。
-- 古い SDK の header で build した plugin も、そのまま登録できます。loader が共有 map の宣言の flag と容量を実 map に合わせてから差し替えるためです。書き込みを含む plugin だけが拒否されます。
+- 古い SDK の header で build した plugin も、そのまま登録できます。loader が共有 map の宣言の flag と容量を実 map に合わせてから差し替えるためです。書き込みを含む plugin だけが拒否されます。verifier は、こうした map の値の pointer を global 関数 (static でない `__noinline` 関数) に渡すことも書き込みとみなすことがあるので、そうした plugin も拒否されることがあります。
 
 **起動時の load**: 登録の記録から load し直すときにも、この節と「戻りの契約」の規則 (RO map への書き込み、種類をまたぐ tail call、`SEC("xdp")` 以外の program など) を検査します。更新の前に、記録してある plugin を `vinbero plugin validate --type <種類>` で確かめてください。
 
-**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、組み込みの処理は aux を読むかどうかを決めるためにその action を読みます)、`fdb_map`、`headend_l2_ext_map`、`sr_policy_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。vinbero 自身の program が書かない `sr_policy_map` と `headend_l2_ext_map` は、`tc_bum_clone_slot` に map の値の pointer でなく ESI の写しを渡した上で `BPF_F_RDONLY_PROG` を付ければ閉じます。`fdb_map` と `tailcall_ctx_map` には構造の変更が要ります (たとえば plugin から戻った後の組み込み側が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
+**既知の残る穴**: `tailcall_ctx_map` (SID の action が入り、組み込みの処理は aux を読むかどうかを決めるためにその action を読みます)、`fdb_map`、`headend_l2_ext_map` への書き込みは静的検査だけに頼ります。静的検査は subprogram の中の解決できない書き込みを通すので、kfunc や dynptr から得た pointer と、kfunc に渡した callback の引数を通じた書き込みは止まりません。vinbero 自身の program が書かない `headend_l2_ext_map` は、`tc_bum_clone_slot` に map の値の pointer でなく ESI の写しを渡した上で `BPF_F_RDONLY_PROG` を付ければ閉じます。`fdb_map` と `tailcall_ctx_map` には構造の変更が要ります (たとえば plugin から戻った後の組み込み側が `tailcall_ctx_map` の action を信用せず `sid_function_map` を引き直す)。別の課題として扱います。
 
 ### headend map の key
 
@@ -645,7 +662,7 @@ Phase 1c で `PluginList` RPC が plugin ELF 内で宣言された owned map 名
 - `sdk/examples/plugin-h-encaps/` : IPv4 の H.Encaps を headend_v4 plugin として書いたもの。同じ 2 つの test が組み込みの H.Encaps と比べます
 - `sdk/examples/plugin-counter-l2/` : `headend_l2` の slot で BD ごとにフレームを数え、組み込みの H.Encaps.L2 に渡す例
 - `sdk/examples/plugin-custom-sh/` : `<vinbero/headend_l2_helpers.h>` を使い、`headend_l2` の slot で送信側の EVPN split horizon を行う例
-- `sdk/examples/plugin-custom-behavior/` : `sdk/examples/cplane-custom-behavior/` と対になる独自 SRv6 endpoint behavior の data plane 側で、VRF grant を通じて組み込みの End.DT4 に渡す例
+- `sdk/examples/plugin-custom-behavior/` : `sdk/examples/cplane-custom-behavior/` と対になる独自 SRv6 endpoint behavior の data plane 側で、NEXT の container を shift するか、VRF grant を通じて組み込みの End.DT4 に渡す例
 - `sdk/examples/plugin-custom-cdplane-behavior/` : `sdk/examples/cplane-custom-cdplane-behavior/` と対になり、BTF aux の外側 IPv6 送信元 prefix の条件を通ったパケットを組み込みの End.DT4 に渡す例
 - `sdk/examples/plugin-opaque-session/` : `sdk/examples/cplane-opaque-session/` と対になり、raw aux の session 引数と一致する 32 bit の SID 引数を持つパケットを組み込みの End.DT4 に渡す例
 - `sdk/examples/plugin-counter-evil/`、`sdk/examples/plugin-slot-evil/` : `make sdk-test-negative` が検証する負の例

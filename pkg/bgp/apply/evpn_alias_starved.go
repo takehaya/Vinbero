@@ -115,7 +115,7 @@ func (s *esStarvation) released(bdID uint16, index, slot bool) {
 // releaseESDestLocked forgets a dest whose programmed state is gone and
 // returns its group id. Caller holds evpnMu.
 func (a *Applier) releaseESDestLocked(dk esDestKey, d *esDest) {
-	delete(a.evpn.esDests, dk)
+	a.setESDest(dk, nil)
 	a.evpn.freeGroupIDs = append(a.evpn.freeGroupIDs, d.groupID)
 }
 

@@ -62,6 +62,23 @@ static __always_inline int l2_nosrh_not_a_frame(struct xdp_md *ctx, __u16 l3_off
     return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
 }
 
+// A packet without an SRH that an End, End.X, End.T or End.B6 family SID
+// (classic, NEXT-C-SID or REPLACE-CSID) or End.M.GTP6.D.Di does not
+// decapsulate, its IPv6 Next Header nh.
+// A tunnel payload (IPv4, IPv6, Ethernet) without the USD flavor, or an
+// Ethernet frame, which USD does not take, is treated as at an L2 SID
+// (l2_nosrh_not_a_frame): the kernel gets it when it is for this node, and
+// it is dropped as DECAP_PROTO_DROP when the kernel would forward it
+// unchanged towards the route covering the SID. Any other upper-layer header
+// goes to the kernel (RFC 8986 Sec.4.1.1).
+static __always_inline int endpoint_nosrh_not_decapsulated(struct xdp_md *ctx, __u8 nh,
+                                                           __u16 l3_offset)
+{
+    if (nh == IPPROTO_IPIP || nh == IPPROTO_IPV6 || nh == IPPROTO_ETHERNET)
+        return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
+    return XDP_PASS;
+}
+
 // Initialize endpoint context and perform common SL checks
 // Returns:
 //   0: Success, context initialized
@@ -214,8 +231,10 @@ static __always_inline int endpoint_strip_srh_len(
     // proves nothing about data itself.
     asm volatile("" : "+r"(data));
 
+    // At a constant offset the IPv6 bound also proves the Ethernet
+    // header fits. Variable offsets need a separate proof for data.
     struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end)
+    if (!__builtin_constant_p(l3_off) && (void *)(eth + 1) > data_end)
         return -1;
 
     struct ipv6hdr *ip6h = (struct ipv6hdr *)(data + l3_off);
@@ -241,7 +260,7 @@ static __always_inline int endpoint_strip_srh_len(
     data_end = (void *)(long)ctx->data_end;
 
     eth = data;
-    if ((void *)(eth + 1) > data_end)
+    if (!__builtin_constant_p(l3_off) && (void *)(eth + 1) > data_end)
         return -1;
 
     ip6h = (struct ipv6hdr *)(data + l3_off);
@@ -298,7 +317,7 @@ static __always_inline int endpoint_strip_srh_at(
 // the SID of the DA serves. The spent SRH is popped, as USP would pop it,
 // so that every behavior finds that SRH right behind the IPv6 header. One
 // is popped; a spent SRH behind it is left to the behavior. The C-SID
-// behaviors (uN, uA, uT, REPLACE-CSID) are not served this way: at Segments
+// behaviors (uN, uA, uT, uB6, REPLACE-CSID) are not served this way: at Segments
 // Left 0 their DA can still hold segments of the list. Nor is a plugin's
 // slot (END_BPF and the slots at ENDPOINT_PLUGIN_BASE), which reads the
 // packet as it arrived.
@@ -306,8 +325,10 @@ static __always_inline int endpoint_strip_srh_at(
 // Returns 0 when the packet is ready for the SID's behavior, popped or not,
 // and -1 when the pop failed (drop it, as SRH_INVALID_DROP). Pointers into
 // the packet are stale after a pop. unused: see srv6_fib_kernel_verdict.
-static __noinline __attribute__((unused)) int endpoint_pop_spent_srh(struct xdp_md *ctx, __u16 l3_offset, __u32 action)
+static __noinline __attribute__((unused)) int endpoint_pop_spent_srh(
+    struct xdp_md *ctx, __u16 l3_offset, const struct sid_function_entry *entry)
 {
+    __u8 action = entry->action;
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
     if (action >= SRV6_LOCAL_ACTION_END_UN || action == SRV6_LOCAL_ACTION_END_BPF)
@@ -315,13 +336,13 @@ static __noinline __attribute__((unused)) int endpoint_pop_spent_srh(struct xdp_
     if (l3_offset > 22)
         return 0;
     struct ipv6hdr *ip6h = data + l3_offset;
-    if ((void *)(ip6h + 1) > data_end || ip6h->nexthdr != IPPROTO_ROUTING)
-        return 0;
     struct ipv6_sr_hdr *srh = (struct ipv6_sr_hdr *)(ip6h + 1);
-    if ((void *)srh + 8 > data_end)
+    if ((void *)srh + 8 > data_end || ip6h->nexthdr != IPPROTO_ROUTING)
         return 0;
     if (srh->type != IPV6_SRCRT_TYPE_4 || srh->segments_left != 0 ||
         srh->nexthdr != IPPROTO_ROUTING)
+        return 0;
+    if (action == SRV6_LOCAL_ACTION_END_B6_ENCAPS && (entry->flavor & B6_CSID_FLAG))
         return 0;
     __u32 len = 8 + ((__u32)srh->hdrlen << 3);
     struct ipv6_sr_hdr *next = (void *)srh + len;
@@ -684,8 +705,8 @@ static __always_inline void endpoint_handoff(
 // packet: DISPATCH_LOCALSID while an SRH follows the IPv6 header (this one,
 // or after a pop another one that an End.B6.Insert upstream had put behind
 // it), DISPATCH_NOSRH with the packet's nexthdr otherwise, under the front
-// door's rule for such packets (nosrh_dispatchable). Pointers are
-// re-derived here because a pop moves the packet.
+// door's rule for such packets (nosrh_dispatchable, nosrh_gtp6_d_bound).
+// Pointers are re-derived here because a pop moves the packet.
 //
 // Each re-dispatch costs one tail call, so a chain of local SIDs longer
 // than the kernel's tail-call limit (33) fails closed partway, counted as
@@ -720,11 +741,11 @@ static __always_inline int endpoint_local_redispatch(
     if (!ipv6_srh_follows(ip6h, data_end)) {
         dispatch = DISPATCH_NOSRH;
         inner = ip6h->nexthdr;
-        if (!nosrh_dispatchable(next->action, inner)) {
+        if (!nosrh_dispatchable(next, inner) && !nosrh_gtp6_d_bound(ctx, next, ip6h)) {
             *out_action = XDP_PASS;
             return 1;
         }
-    } else if (endpoint_pop_spent_srh(ctx, l3_offset, next->action) != 0) {
+    } else if (endpoint_pop_spent_srh(ctx, l3_offset, next) != 0) {
         *out_action = xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
         return 1;
     }

@@ -83,7 +83,8 @@ static __always_inline int nosrh_decap_and_fib(struct xdp_md *ctx,
 // (DEFINE_ENDPOINT_LOCALSID_OR): RFC 8986 Sec.4.16.3 decapsulates an IPv4
 // or IPv6 payload for a USD SID, and every other packet is the SID's
 // upper-layer header, which the kernel processes or refuses (Sec.4.1.1),
-// as for classic End.X and uA without an SRH. The exposed packet is looked
+// as for classic End.X and uA without an SRH, unless the kernel would
+// forward it (endpoint_nosrh_not_decapsulated). The exposed packet is looked
 // up in End.T's VRF, or on the ingress interface; a plugin SID that handed
 // its packet to the built-in needs a VRF grant (resolve_decap_vrf).
 static __always_inline int endpoint_nosrh_usd(struct xdp_md *ctx,
@@ -92,10 +93,9 @@ static __always_inline int endpoint_nosrh_usd(struct xdp_md *ctx,
                                               __u16 l3_off)
 {
     __u8 nh = tctx->inner_proto;
-    if (tctx->sid_entry.flavor != SRV6_LOCAL_FLAVOR_USD)
-        return XDP_PASS;
-    if (nh != IPPROTO_IPIP && nh != IPPROTO_IPV6)
-        return XDP_PASS;
+    if (tctx->sid_entry.flavor != SRV6_LOCAL_FLAVOR_USD ||
+        (nh != IPPROTO_IPIP && nh != IPPROTO_IPV6))
+        return endpoint_nosrh_not_decapsulated(ctx, nh, l3_off);
     __u32 fib_ifindex;
     if (resolve_decap_vrf(&tctx->sid_entry, aux, ctx, &fib_ifindex) != 0)
         return XDP_DROP;
@@ -172,7 +172,8 @@ static __always_inline int nosrh_decap_and_adj(struct xdp_md *ctx,
 
 DEFINE_ENDPOINT_LOCALSID_OR(tailcall_endpoint_end, process_end,
                             endpoint_nosrh_usd(ctx, tctx, NULL, l3_off))
-DEFINE_ENDPOINT_LOCALSID(tailcall_endpoint_end_m_gtp6_d_di, process_end_m_gtp6_d_di)
+DEFINE_ENDPOINT_LOCALSID_OR(tailcall_endpoint_end_m_gtp6_d_di, process_end_m_gtp6_d_di,
+                            endpoint_nosrh_not_decapsulated(ctx, tctx->inner_proto, l3_off))
 // End.AN (service programming, SR-aware service): the packet processing
 // is exactly End — the co-located service understands the SRH itself.
 // The dedicated slot exists for per-SID accounting and as the anchor for
@@ -204,7 +205,7 @@ int tailcall_endpoint_end_x(struct xdp_md *ctx)
              tctx->inner_proto == IPPROTO_IPV6))
             TAILCALL_RETURN(ctx,nosrh_decap_and_adj(ctx, aux,
                                                     tctx->inner_proto, l3_off, ADJ_DECAP_ANY));
-        TAILCALL_RETURN(ctx,XDP_PASS);
+        TAILCALL_RETURN(ctx,endpoint_nosrh_not_decapsulated(ctx, tctx->inner_proto, l3_off));
     }
 
     struct ethhdr *eth;
@@ -215,8 +216,62 @@ int tailcall_endpoint_end_x(struct xdp_md *ctx)
     int action = CALL_WITH_CONST_L3(l3_off, process_end_x, ctx, ip6h, srh, &tctx->sid_entry, aux);
     TAILCALL_RETURN(ctx,action);
 }
-DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6, process_end_b6_insert)
-DEFINE_ENDPOINT_LOCALSID_AUX(tailcall_endpoint_end_b6_encaps, process_end_b6_encaps)
+DEFINE_ENDPOINT_LOCALSID_AUX_OR(tailcall_endpoint_end_b6, process_end_b6_insert,
+                                endpoint_nosrh_not_decapsulated(ctx, tctx->inner_proto, l3_off))
+SEC("xdp")
+int tailcall_endpoint_end_b6_encaps(struct xdp_md *ctx)
+{
+    struct tailcall_ctx *tctx = tailcall_ctx_read_endpoint();
+    if (!tctx) TAILCALL_RETURN(ctx, XDP_DROP);
+    TAILCALL_BOUND_L3OFF(tctx, l3_off);
+    TAILCALL_BUILTIN_AUX_LOOKUP(tctx, aux);
+    struct ethhdr *eth;
+    struct ipv6hdr *ip6h;
+    struct ipv6_sr_hdr *srh;
+    int action;
+    if (tctx->dispatch_type == DISPATCH_NOSRH) {
+        if (!(tctx->sid_entry.flavor & B6_CSID_FLAG))
+            TAILCALL_RETURN(ctx, endpoint_nosrh_not_decapsulated(ctx, tctx->inner_proto, l3_off));
+        if (!aux)
+            TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP));
+        // Without an SRH REPLACE ignores the index (RFC 9800 Sec.4.2).
+        if (aux->b6_csid.kind == B6_REPLACE)
+            TAILCALL_RETURN(ctx, endpoint_nosrh_not_decapsulated(ctx, tctx->inner_proto, l3_off));
+        if (aux->b6_csid.kind != B6_NEXT)
+            TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_USID_DROP));
+        ip6h = (void *)(long)ctx->data + l3_off;
+        if ((void *)(ip6h + 1) > (void *)(long)ctx->data_end)
+            TAILCALL_RETURN(ctx, XDP_DROP);
+        action = b6_next(ctx, ip6h, aux);
+        if (action == B6_USE_SRH) {
+            usid_count_end(ctx, tctx);
+            TAILCALL_RETURN(ctx, endpoint_nosrh_not_decapsulated(ctx, tctx->inner_proto, l3_off));
+        }
+    } else {
+        TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);
+        if (!aux)
+            TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP));
+        action = b6_advance(ctx, ip6h, srh, aux, tctx);
+        // S02-S03 of RFC 9800 A.4 and A.9. Only now do we know
+        // that SL=0 really exhausted this C-SID list. Apply the same
+        // single spent-header pop as classic B6, then serve the SRH
+        // behind it. A live C-SID in the first SRH always wins.
+        if (action == XDP_PASS && srh->nexthdr == IPPROTO_ROUTING &&
+            (tctx->sid_entry.flavor & B6_CSID_FLAG)) {
+            const struct sid_function_entry classic = { .action = SRV6_LOCAL_ACTION_END_B6_ENCAPS };
+            if (endpoint_pop_spent_srh(ctx, l3_off, &classic) != 0)
+                TAILCALL_RETURN(ctx, xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP));
+            TAILCALL_PARSE_SRH(ctx, l3_off, eth, ip6h, srh);
+            action = b6_advance(ctx, ip6h, srh, aux, tctx);
+        }
+    }
+    if (action != B6_ADVANCED)
+        TAILCALL_RETURN(ctx, action);
+    action = CALL_WITH_CONST_L3(l3_off, end_b6_encaps_core, ctx, &aux->b6_policy);
+    if (action == ENCAP_BUILT)
+        action = endpoint_run_built_local(ctx, ETH_HLEN);
+    TAILCALL_RETURN(ctx, action);
+}
 
 // ========== Pattern B: localsid + aux + SRH/no-SRH dual-path ==========
 //
@@ -579,7 +634,7 @@ int tailcall_endpoint_end_ut(struct xdp_md *ctx)
 // End / End.X with REPLACE-CSID (RFC 9800 Sec.4.2). The csid length
 // (LNFL) comes from the aux and selects one of two constant-folded core
 // variants; everything else mirrors the uN/uT shape, including the USD
-// no-SRH sentinel for End (End.X keeps XDP_PASS there, like uA).
+// no-SRH sentinel (FIB forward for End, the adjacency for End.X).
 static __always_inline int end_replace_tailcall(struct xdp_md *ctx, int is_endx)
 {
     struct tailcall_ctx *tctx = tailcall_ctx_read_endpoint();

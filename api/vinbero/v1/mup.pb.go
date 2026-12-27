@@ -220,7 +220,9 @@ func (x *MupUpdateResponse) GetErrors() []*OperationError {
 // RD and endpoint, the service compares each item's TEID before masking
 // with the stored TEID. A match at another teid_len is an error naming
 // that length. This also applies to a repeated delete after the first
-// one removed its route.
+// one removed its route. A TEID with bits past the route's teid_len, given
+// with another teid_len, is not caught: it does not match the stored T2ST,
+// so the delete succeeds and the route stays.
 type MupDeleteRequest struct {
 	state         protoimpl.MessageState
 	sizeCache     protoimpl.SizeCache

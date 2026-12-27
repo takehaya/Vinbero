@@ -42,6 +42,7 @@ H.Encaps.L2 sender (customer port)
        a remote entry (is_remote=1) is not overwritten
     ③ dst MAC check
        ├─ broadcast/multicast → tc mode: BUM meta + XDP_PASS → TC clone flood / xdp mode: devmap flood
+       ├─ IRB gateway MAC → route in the L3 VRF
        ├─ fdb_map hit, local → tc mode: XDP_PASS (bridge) / xdp mode: redirect to oif
        ├─ fdb_map hit, remote → bd_peer_map → SRv6 encap → redirect
        └─ fdb_map miss → tc mode: BUM meta + XDP_PASS → TC clone flood / xdp mode: devmap flood
@@ -104,17 +105,50 @@ Local learning in XDP does not overwrite remote entries. This keeps local learni
 | `sid_function_map` | IPv6 prefix (LPM) | action, flavor, aux_index | SID → endpoint function |
 | `sid_aux_map` | aux_index | vrf_ifindex, bd_id, bridge_ifindex | Per-behavior parameters of a SID |
 | `headend_l2_map` | (ifindex, vlan_id) | segments, src_addr, bd_id | Port+VLAN → L2 encap settings |
-| `fdb_map` | (bd_id, MAC) | oif, is_remote, peer_index, bd_id | MAC in a BD → where to send it |
+| `fdb_map` | (bd_id, MAC) | oif, is_remote, peer_index (local: the circuit's VLAN), bd_id | MAC in a BD → where to send it |
 | `bd_peer_map` | (bd_id, index) | headend_entry | Remote PEs in a BD. Index 0 to 31 are flood slots, 32 to 63 are Ethernet Segment peers, and 64 to 127 are unicast-only peers such as those from RT2 |
 | `bd_peer_reverse_map` | (bd_id, src_addr) | peer_index | Reverse lookup from outer src to peer_index |
 
 For the index ranges of `bd_peer_map` and the number of nodes that fit in one BD (32 remote PEs, 33 nodes in total), see [bum_mode.md](bum_mode.md#flood-slots-and-the-number-of-nodes-in-a-bd). MAC learning rewrites an FDB entry in the same way whether the peer it learned from is in a flood slot or in the unicast range. The only entries it does not rewrite are those the control plane pointed at an Ethernet Segment peer.
 
+## IRB forwarding
+
+In the [RT5 and IRB example](srv6_bgp.md#routing-between-subnets-with-rt5-and-irb), `10.1.0.10` sends packets for `10.2.0.20` to the gateway MAC of BD 100.
+XDP identifies the BD from the L2 headend circuit and routes in `blue` before consulting the FDB if the destination MAC matches the BD's gateway.
+
+In both modes, XDP checks the TTL or Hop Limit after selecting the headend route or remote BD peer.
+It drops the packet with `HOP_LIMIT_DROP` if the value is 1 or less and decrements it by one otherwise.
+
+### Symmetric IRB
+
+PE 1 looks up the headend route in `blue` even if the destination matches a local SID, bypassing SID processing.
+It uses `10.2.0.20/32` (RT2) if present, otherwise `10.2.0.0/24` (RT5), and encapsulates to PE 2's End.DT4 SID.
+PE 2 decapsulates and consults its own FIB for `blue`, so PE 1 needs no FDB for BD 200.
+
+If no headend route matches or [a local route takes precedence](vrf.md#connected-prefixes-and-own-addresses), XDP passes the packet unchanged to the kernel.
+If the selected route's program slot is empty, XDP drops the packet with `PKT_PARSE_DROP`.
+
+### Asymmetric IRB
+
+To route on PE 1 and bridge on PE 2, use `irb-attach` with `--mode asymmetric` on ingress BD 100 on PE 1.
+On PE 1, also create egress BD 200 and use `irb-attach` to connect it to `blue` with a gateway in `10.2.0.0/24`.
+Import its RT2s with RT `65000:200`.
+
+PE 1 looks up the egress SVI and destination MAC in the kernel FIB for `blue`.
+To install imported MAC+IP pairs in the SVI neighbour table, set `--mode asymmetric` on BD 200 too, or keep it symmetric and set `--arp-nd-suppression`.
+
+If the FDB in BD 200 points to a remote PE and the BD peer exists, XDP rewrites both MACs and encapsulates at L2.
+It passes the frame unchanged to the kernel for an unresolved neighbour, a missing or local FDB entry or a missing BD peer.
+If the lookup hits the [unreachable default that closes the table](vrf.md#kernel-device-facet) for `blue`, XDP tries the L3 headend lookup and can use RT5.
+A miss in an open table passes the packet to the kernel.
+
+A BD with an IRB gateway uses tc for [BUM forwarding](bum_mode.md).
+
 ## Resource management
 
 Both VRF devices and bridges are managed through the `VrfService` API as facets of a first-class VRF object (see [vrf.md](vrf.md)). Vinbero creates the resources over netlink and persists them in a JSON state file. On restart, Reconcile restores the state, and at boot the resources are seeded into the VRF objects as facets.
 
-Calling VrfBridgeAttach also registers the bridge with FDBWatcher. At registration, the FDB entries the bridge already has go into `fdb_map` as well. At daemon startup, all bridges and bridge facets in the state are registered before FDBWatcher starts, so the MACs the bridge learned before the restart also return to `fdb_map`. FDBWatcher subscribes to neighbour events first and then reads the existing FDB with a separate request. When the subscription ends (for example because the receive buffer overflowed), it subscribes again with the same backoff and logging as the keeper of the encap next hops ([vrf.md](vrf.md#neighbours-of-encap-next-hops)) and reads the existing FDB again. MACs learned or moved in the meantime enter `fdb_map` on that reread. MACs the bridge removed in the meantime stay in `fdb_map` until an ageing pass removes them. When reading the existing FDB fails (including when the kernel interrupts the dump), it reads again with the same backoff as the resubscription, and logs a warning (`netlink listing incomplete; retrying`) only when the error changes.
+Calling VrfBridgeAttach also registers the bridge with FDBWatcher. At registration, the FDB entries the bridge already has go into `fdb_map` as well. At daemon startup, all bridges and bridge facets in the state are registered before FDBWatcher starts, so the MACs the bridge learned before the restart also return to `fdb_map`. FDBWatcher subscribes to neighbour events first and then reads the existing FDB with a separate request. FDBWatcher requests a 1 MiB receive buffer. It uses `SO_RCVBUFFORCE` to exceed `net.core.rmem_max` when permitted and falls back to the kernel limit otherwise. When the subscription ends (for example because the receive buffer overflowed), it subscribes again with the same backoff and logging as the keeper of the encap next hops ([vrf.md](vrf.md#neighbours-of-encap-next-hops)) and reads the existing FDB again. MACs learned or moved in the meantime enter `fdb_map` on that reread. MACs the bridge removed in the meantime stay in `fdb_map` until an ageing pass removes them. Replaying a bridge entry refreshes its timestamp in `fdb_map`, so a bridge expiry (`NUD_STALE`) within the next 30 seconds leaves the entry and its RT2 in place even if XDP has seen no frames from that MAC. When reading the existing FDB fails (including when the kernel interrupts the dump), it reads again with the same backoff as the resubscription, and logs a warning (`netlink listing incomplete; retrying`) only when the error changes.
 
 Circuits created with `HeadendL2Create` (`headend_l2_map` and the ESI) are also saved in the state file and restored on restart. A saved circuit is restored only on the interface that still has its saved ifindex, name and MAC; if any changed, its record and its entry are removed and it must be created again, even with `pin_maps`. Ethernet Segments created with `EsCreate` (`esi_map`, including the DF and the RT4 RD chosen by the operator) are saved in the state file too and restored before the circuits, with or without `pin_maps` ([persistence.md](persistence.md#ethernet-segment)). The ESI of a BD peer created by hand survives only with `pin_maps`; peers and ES members created from BGP RT2 / RT3 / RT4 come back as the routes are received. The EVPN FDB entries and peers written by the previous BGP applier are removed before XDP is attached, with or without BGP, except under `settings.graceful_restart.enabled` with BGP enabled, where current-layout entries of the same local ASN are kept until the restart sweep, after earlier-layout flood-range ES peers of that ASN or with no owner (and the FDB entries pointing at them) are purged ([vrf.md](vrf.md#removing-bgp-entries-at-startup)). When BGP is enabled, routes are written again as they are received. For details on both, see [persistence.md](persistence.md#l2-headend-circuits) and [vrf.md](vrf.md#persistence-and-boot). On delete or detach, both check that no SID refers to them (ignoring the EVPN exporter's own SIDs on bridge detach) and return an error if one does: `VrfBridgeDetach` also refuses while an IRB facet remains, a non-exporter End.DT2/DT2M SID references the bridge by ifindex, or a runtime port is still attached to it, and `VrfDelete` also refuses while any ingress AC, `vrf-bgp` binding, attached bridge, IRB facet (on this VRF or referencing this L3 VRF), headend entry in that VRF (or an RPC/plugin owner record left without one), or plugin decap-VRF grant remains.
 

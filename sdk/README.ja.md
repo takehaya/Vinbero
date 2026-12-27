@@ -20,6 +20,7 @@ native の登録では、daemon にコンパイル済みの実装を選びます
 FDB を読む data plane plugin は、これらの header でビルドし直してください。
 一貫した 1 つの転送の snapshot を得るには `fdb_read_forward()` を使い、peer を引くときは lookup key の BD ID を使います。
 field を別々に load すると、同時に起きた MAC 学習の更新が混ざることがあります。
+local エントリー (`is_remote` が 0) は、remote エントリーが `peer_index` を置く場所に回線の VLAN (`vlan_id`) を持つので、peer の index として読む前に `is_remote` を確かめます。
 FDB の map の layout は 32 byte のままなので、pin 済みの既存の map を移行する必要はありません。
 
 `headend_v4_map` と `headend_v6_map` の key は `struct headend_v4_key` と `struct headend_v6_key` で、形は `{prefixlen, instance, addr}` です。
@@ -29,7 +30,7 @@ data plane はパケットを入口の VRF で引き、別の VRF で引き直�
 このため、パケットの宛先で引くときは、`instance` にその vrf_id を入れ、`prefixlen` を 64 (IPv4) か 160 (IPv6) にします。
 `<vinbero/maps.h>` はすべての共有 map を宣言するので、data plane plugin はこれらの header (`VINBERO_SDK_VERSION` 8) でビルドしてください。
 登録は、headend map の key の型か大きさが違う ELF を拒否します。
-kernel は、`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map`、`sr_policy_map` を除く read-only の共有 map への store をすべて拒否します。この 4 本のうち `fdb_map`、`tailcall_ctx_map`、`sr_policy_map` への store は、`ro_enforce` の設定によらず登録時の validator が拒否します。`headend_l2_ext_map` への store を拒否するのは `plugin validate` と `enforce` のときで、`warn` では log に残して load を試みます (kernel が拒否する場合もあります)。
+kernel は、`fdb_map`、`headend_l2_ext_map`、`tailcall_ctx_map` を除く read-only の共有 map への store をすべて拒否します。この 3 本のうち `fdb_map` と `tailcall_ctx_map` への store は、`ro_enforce` の設定によらず登録時の validator が拒否します。`headend_l2_ext_map` への store を拒否するのは `plugin validate` と `enforce` のときで、`warn` では log に残して load を試みます (kernel が拒否する場合もあります)。
 詳しくは plugin SDK の設計資料を参照してください。
 lookup の例と raw の key の layout は [plugin-sdk.md](../docs/design/ja/plugin-sdk.md#headend-map-の-key) を参照してください。
 

@@ -48,7 +48,7 @@ flowchart TD
 
 `sid_function_map` を引くのは、IRB を経由しない `vrf_id` 0 の IPv6 パケットだけです。tenant VRF の AC から入った IPv6 パケットや symmetric IRB で転送するパケットは、宛先がこのノードの local SID でも SID の表を引かずに headend の lookup へ進みます ([vrf.md](vrf.md#local-sid-と-ac))。`/48` 以上の SID を削除すると `settings.sid_hold_time_sec` のあいだ `sid_function_map` に保持状態の entry が残り (既定の `0` では保持しません)、一致したパケットは behavior も覆う headend も動かさずに drop します (`vinbero sid hold list` / `release`、[troubleshooting.md](troubleshooting.md))。保持中でなければ `sid_function_map` で behavior を引き、`sid_aux_map` のパラメータで配送先が決まります。decap 系 (End.DT4/DT6/DT46) は aux の `vrf_ifindex` が指す kernel VRF へ渡し、kernel の per-VRF FIB が転送します ([decap 後の転送](#decap-後の転送))。End.DT2/DT2M は bridge domain へ、End や End.X や GTP behavior は global の next hop へ向かいます。uSID の `uN`、`uA`、`uT` も同じ `sid_function_map` に `/128` でなく locator prefix の entry として載り、DA を書き換えながら転送します。F3216、F4816、F3232 の順に、`uN` / `uT` は `/48`、`/64`、`/64`、`uA` は `/64`、`/80`、`/96` を使います ([usid.md](usid.md))。
 
-End、End.T、End.AN、End.M.GTP6.D は、segment を進めた後の DA がこのノードの local SID なら、FIB を引かずにその SID の behavior へ tail call します。policy の最初の segment がこのノードの SID のときの End.B6 と、global VRF の IFACE-IN で受けた End.AS、End.AD、End.AM の復路も同じです ([service_programming.md](service_programming.md#このノードの次の-segment))。segment list が `[このノードの End, このノードの End.DT4]` のような場合です。自ノード宛ての DA を FIB で引くと、kernel に渡るか、経路に従ってノードの外へ出てしまい、次の SID の behavior が動かないためです。自ノードの PSP で SRH を取り除き、後ろに別の SRH が無ければ、次の SID には SRH の無いパケットとして渡します。その payload が IPv4、IPv6、Ethernet のいずれでもなく、次の SID が uSID でも REPLACE-C-SID でもなければ、behavior を動かさずに kernel へ渡します。behavior を動かす条件は SRH の無いパケットが外から届いたときと同じですが、外から届いたパケットと違い、headend の表は引きません。uN の shift と REPLACE-CSID の advance も同じように引き直します ([usid.md](usid.md))。End.X は adjacency へ送る behavior なので、次の segment が自ノードの SID でも引き直しません。こうして動かす SID ごとに tail call を 1 回使います。次の SID が撤去のため保持中のときや、引き渡しに失敗したとき (kernel が 1 パケットに許す tail call は 33 回まで、または slot に program が無い) はパケットを捨て、`LOCAL_HANDOFF_DROP` を数えます。uN の shift では `USID_DROP` を数えます。
+End、End.T、End.AN、End.M.GTP6.D は、segment を進めた後の DA がこのノードの local SID なら、FIB を引かずにその SID の behavior へ tail call します。policy の最初の segment がこのノードの SID のときの End.B6 と、global VRF の IFACE-IN で受けた End.AS、End.AD、End.AM の復路も同じです ([service_programming.md](service_programming.md#このノードの次の-segment))。segment list が `[このノードの End, このノードの End.DT4]` のような場合です。自ノード宛ての DA を FIB で引くと、kernel に渡るか、経路に従ってノードの外へ出てしまい、次の SID の behavior が動かないためです。自ノードの PSP で SRH を取り除き、後ろに別の SRH が無ければ、次の SID には SRH の無いパケットとして渡します。その payload が IPv4、IPv6、Ethernet のいずれでもなく、次の SID が uSID でも REPLACE-C-SID でもなく、`segments` を持つ End.M.GTP6.D あての GTP-U でもなければ、behavior を動かさずに kernel へ渡します。behavior を動かす条件は SRH の無いパケットが外から届いたときと同じですが、外から届いたパケットと違い、headend の表は引きません。uN の shift と REPLACE-CSID の advance も同じように引き直します ([usid.md](usid.md))。End.X は adjacency へ送る behavior なので、次の segment が自ノードの SID でも引き直しません。こうして動かす SID ごとに tail call を 1 回使います。次の SID が撤去のため保持中のときや、引き渡しに失敗したとき (kernel が 1 パケットに許す tail call は 33 回まで、または slot に program が無い) はパケットを捨て、`LOCAL_HANDOFF_DROP` を数えます。uN の shift では `USID_DROP` を数えます。
 
 L3 headend の段階に進んだパケットは、front door が決めた `vrf_id` (symmetric IRB と、asymmetric IRB から切り替わった場合の IRB の L3 VRF) を使って `headend_v4/v6_map` を `{vrf_id, prefix}` で引きます。tenant VRF のパケットはその VRF の entry だけに一致し、一致しなくても global VRF を引き直しません。AC の無い入口のパケットは global VRF (`vrf_id` 0) を引きます。BGP applier は取り込んだ VPN 経路を各 import 先 VRF に書き、RPC と plugin は指定した VRF (省略時は global VRF、[vrf.md](vrf.md#headend-entry-の-vrf)) に書くため、同じ prefix でも VRF ごとに別の転送先を持てます。一致した entry が ECMP group への参照のこともあります。パケットの flow hash が live な path を優先して重み付きで 1 本選び、フォールバックの segments を持たない参照が解決できないときはパケットを drop します (`ECMP_DEAD_DROP`、[ecmp.md](ecmp.md))。
 
@@ -227,7 +227,7 @@ vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifinde
 
 ## VLAN の tag が付いた入口
 
-入口のリンクが VLAN の tag (802.1Q、QinQ) を付けたフレームを受け取っても、Vinbero は tag の内側の IPv6 や IPv4 のヘッダを処理します。tag は入口のリンクのものなので、XDP で出口へ redirect するフレームからは tag を取り除きます。出口のリンクに合わせて tag を付けることはしません。
+入口のリンクが VLAN の tag (802.1Q、QinQ) を付けたフレームを受け取っても、Vinbero は tag の内側の IPv6 や IPv4 のヘッダを処理します。tag は入口のリンクのものなので、XDP で出口へ redirect するフレームからは tag を取り除きます。出口のリンクに合わせて tag を付けることはしません。L2 の回線の tag は例外です (最後の項目)。
 
 - decap する behavior (End.DT4/DT6/DT46、End.DX4/DX6、USD flavor) は、外側のヘッダと一緒に tag を取り除き、Ethernet ヘッダの EtherType を内側のパケットのもの (IPv4 なら 0x0800、IPv6 なら 0x86DD) にします。tc へ渡すフレームも同じです。
 - パケットを書き換えて送る behavior (End、End.T、End.AN、End.X、uN と uA の shift、REPLACE-CSID) は、出口へ redirect する前に tag を取り除きます。uA と End.X(REP) が adjacency の neighbour を解決できずに tc へ渡すフレーム、H.Insert と End.B6 の SRH の挿入、End.AM の service への転送と service からの戻りも同じです。
@@ -235,6 +235,7 @@ vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifinde
 - service からの戻りの L3 の回線は、tag が 1 つまでのフレームを処理します。QinQ のフレームが届くと、payload の型が合わないフレームとして kernel に渡します。
 - GTP-U を外す headend (H.M.GTP4.D、H.M.GTP6.D) は、H.Encaps と同じく、外側の IP、UDP、GTP-U のヘッダと一緒に tag を取り除きます。変換したフレームを kernel へ渡すときも tag はありません。End.M.GTP6.D は、SRH の後ろの GTP-U については、パケットを書き換えて送るほかの behavior と同じく、redirect する前に tag を取り除き、kernel へ渡すフレームには tag を付けたまま渡します。SRH の無い GTP-U は H.M.GTP6.D と同じく変換し、外側のヘッダと一緒に tag を取り除きます。End.M.GTP4.E と End.M.GTP6.E は外側の IPv6 ヘッダと一緒に tag を取り除くので、組み立てた GTP-U のフレームには tc や kernel へ渡すときも tag がありません。kernel はそのフレームを、入口の VLAN の device ではなく親の device で受け取ります。
 - フレーム全体を運ぶ L2 の headend と Ethernet 型の service の戻りの回線は対象外で、tag もフレームの一部として運びます。
+- End.DT2U と、FDB に当たったときの End.DT2M は、tag の無いフレームに、宛先の MAC がいる `{port, VLAN}` の回線の 802.1Q の tag を付け、tag の付いたフレームはそのまま送ります ([bridge_domain.md](bridge_domain.md#コアから届くフレームに回線の-tag-を付ける))。非対称 IRB で route したフレームは入口の PE を tag 無しで出て、届ける PE が回線の tag を付けます。
 
 ## default と explicit という共通パターン
 
@@ -262,7 +263,7 @@ vinberod は、こうした device の集合を `redirect_tc_dev_map` に ifinde
 | ingress_vrf_map | {ifindex, vlan} | vrf_id | VRF (vrf_id) | eBPF | VrfService / config (`vrf.Manager`) |
 | mup_uplink_v4/v6_map | {vrf_id, endpoint, TEID prefix} (LPM) | direct SID | VRF (vrf_id) | eBPF | BGP applier (MUP T2ST。v4 と v6) / control-plane plugin (v4 のみ) |
 | headend_l2_map | {ifindex, vlan} | H.Encaps.L2 エントリ (bd、direct encap の segment) | port | eBPF | HeadendL2Service (state ファイルに保存し、再起動時に戻す) |
-| fdb_map | {bd, MAC} | `fdb_entry` (is_remote 0: ローカルの oif、1: peer_index) | bridge domain | eBPF | FdbService / BGP applier (EVPN RT2) / FDBWatcher (bridge FDB) / XDP 学習 / control-plane plugin |
+| fdb_map | {bd, MAC} | `fdb_entry` (is_remote 0: ローカルの oif とその回線の VLAN、1: peer_index) | bridge domain | eBPF | FdbService / BGP applier (EVPN RT2) / FDBWatcher (bridge FDB) / XDP 学習 / control-plane plugin |
 | bd_peer_map ほか | bd / peer | End.DT2U/DT2M peer、flood、DF | bridge domain | eBPF | BdPeerService / BGP applier (EVPN) / control-plane plugin |
 | kernel VRF FIB | inner dst | next hop | kernel VRF | kernel | kernel (decap 後) + `pkg/fib` (BGP IPv6 unicast) |
 

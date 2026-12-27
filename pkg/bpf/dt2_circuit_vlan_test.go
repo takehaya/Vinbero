@@ -1,0 +1,408 @@
+package bpf
+
+import (
+	"bytes"
+	"encoding/binary"
+	"net"
+	"testing"
+
+	"github.com/google/gopacket"
+	"github.com/google/gopacket/layers"
+	vinberov1 "github.com/takehaya/vinbero/api/vinbero/v1"
+)
+
+const circuitVlanSID = "fd00:1:100::10"
+
+// encapInnerFrame wraps the Ethernet frame inner in the outer Ethernet,
+// IPv6 and SRH (one segment, SL 0) of an L2 frame a remote PE sends to sid.
+func encapInnerFrame(tb testing.TB, src, sid string, inner []byte) []byte {
+	tb.Helper()
+	eth := newTestEthernet(layers.EthernetTypeIPv6)
+	ip6 := &layers.IPv6{
+		Version: 6, SrcIP: net.ParseIP(src), DstIP: net.ParseIP(sid),
+		NextHeader: layers.IPProtocol(43), HopLimit: 64,
+	}
+	srh := []byte{143, 2, 4, 0, 0, 0, 0, 0}
+	srh = append(srh, net.ParseIP(sid).To16()...)
+	buf := gopacket.NewSerializeBuffer()
+	opts := gopacket.SerializeOptions{FixLengths: true}
+	payload := append(srh, inner...)
+	if err := gopacket.SerializeLayers(buf, opts, eth, ip6, gopacket.Payload(payload)); err != nil {
+		tb.Fatalf("serialize: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// innerFrame is an IPv4 frame from 02:00:00:00:00:01 to dst, with an
+// 802.1Q tag of vlan when tagged.
+func innerFrame(tb testing.TB, dst net.HardwareAddr, tagged bool, vlan uint16) []byte {
+	tb.Helper()
+	eth := &layers.Ethernet{SrcMAC: net.HardwareAddr{2, 0, 0, 0, 0, 1}, DstMAC: dst, EthernetType: layers.EthernetTypeIPv4}
+	ls := []gopacket.SerializableLayer{eth}
+	if tagged {
+		eth.EthernetType = layers.EthernetTypeDot1Q
+		ls = append(ls, &layers.Dot1Q{VLANIdentifier: vlan, Type: layers.EthernetTypeIPv4})
+	}
+	ip4 := &layers.IPv4{
+		Version: 4, IHL: 5, TTL: 63, Protocol: layers.IPProtocolUDP,
+		SrcIP: net.ParseIP("10.10.0.10").To4(), DstIP: net.ParseIP("10.20.0.20").To4(),
+	}
+	udp := &layers.UDP{SrcPort: 1000, DstPort: 2000}
+	if err := udp.SetNetworkLayerForChecksum(ip4); err != nil {
+		tb.Fatalf("checksum layer: %v", err)
+	}
+	ls = append(ls, ip4, udp, gopacket.Payload(newTestPayload(64)))
+	buf := gopacket.NewSerializeBuffer()
+	if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}, ls...); err != nil {
+		tb.Fatalf("serialize: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// BenchmarkEndDT2ULocalHit: End.DT2U to a MAC behind a local port, whose
+// circuit is untagged or VLAN 200, with the inner frame tagged or not.
+func BenchmarkEndDT2ULocalHit(b *testing.B) {
+	dst := net.HardwareAddr{2, 0, 0, 0, 0, 2}
+	for _, tc := range []struct {
+		name   string
+		vlan   uint16
+		tagged bool
+	}{
+		{"untagged circuit", 0, false},
+		{"tagged frame, VLAN circuit", 200, true},
+		{"untagged frame, VLAN circuit", 200, false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			h := newXDPTestHelper(b)
+			h.createSidFunctionWithBD(circuitVlanSID+"/128", actionEndDT2, benchBdID)
+			peer, _ := benchL2Peer(b)
+			peer.BdId = benchBdID
+			if err := h.mapOps.CreateHeadendL2(21, tc.vlan, peer, [ESILen]byte{}); err != nil {
+				b.Fatalf("CreateHeadendL2: %v", err)
+			}
+			h.createFdbEntry(benchBdID, dst, 21)
+			pkt := encapInnerFrame(b, benchPeerIPv6, circuitVlanSID, innerFrame(b, dst, tc.tagged, tc.vlan))
+			if ret, _ := h.run(pkt); ret != XDP_REDIRECT {
+				b.Fatalf("action %d, want XDP_REDIRECT", ret)
+			}
+			// Decapsulation changes the packet. Give every test run a
+			// fresh outer header and report the kernel's time per frame.
+			var total float64
+			b.ResetTimer()
+			for range b.N {
+				ret, d, err := h.objs.VinberoMain.Benchmark(pkt, 1, nil)
+				if err != nil || ret != XDP_REDIRECT {
+					b.Fatalf("DT2U: action %d, error %v", ret, err)
+				}
+				total += float64(d.Nanoseconds())
+			}
+			b.StopTimer()
+			b.ReportMetric(total/float64(b.N), "ns/pkt")
+		})
+	}
+}
+
+// withTag is frame with an 802.1Q tag of vlan (priority 0) behind its MACs.
+func withTag(frame []byte, vlan uint16) []byte {
+	out := append([]byte{}, frame[:12]...)
+	out = append(out, 0x81, 0x00, byte(vlan>>8), byte(vlan))
+	return append(out, frame[12:]...)
+}
+
+func fdbVlan(t *testing.T, h *xdpTestHelper, bd uint16, mac net.HardwareAddr) (oif uint32, vlan uint16) {
+	t.Helper()
+	e, err := h.mapOps.GetFdb(bd, mac)
+	must(t, "GetFdb", err)
+	if e.IsRemote != 0 {
+		t.Fatalf("FDB entry of %s in bd %d is remote, want local", mac, bd)
+	}
+	return e.Oif, e.PeerIndex
+}
+
+// A static entry takes the VLAN of the one circuit its port has in the BD,
+// and 0 when it has none or several; the answer follows the circuits as they
+// are created, moved and deleted. The bridge watcher uses the same rule
+// when learning, moving or replaying a MAC.
+func TestFdbLocalEntriesTakeTheCircuitVlan(t *testing.T) {
+	h := newXDPTestHelper(t)
+	src, _ := ParseIPv6("fd00:1:1::1")
+	segs, n, _ := ParseSegments([]string{"fd00:2::1"})
+	circuit := func(ifindex uint32, vlan, bd uint16) { h.createHeadendL2Entry(ifindex, vlan, src, segs, n, bd) }
+	circuit(21, 200, 10)
+	circuit(22, 300, 10)
+	circuit(22, 301, 10)
+	circuit(23, 0, 10)
+	circuit(24, 400, 20)
+	must(t, "put", h.objs.HeadendL2Map.Put(buildHeadendL2Key(26, 5000), &HeadendEntry{BdId: 10})) // an earlier version's
+	mac := func(i byte) net.HardwareAddr { return net.HardwareAddr{2, 0, 0, 0, 1, i} }
+	static := func(i byte, oif uint32, bd uint16) uint16 {
+		t.Helper()
+		must(t, "CreateFdb", h.mapOps.CreateFdb(bd, mac(i), &FdbEntry{Oif: oif, IsStatic: 1}))
+		_, vlan := fdbVlan(t, h, bd, mac(i))
+		return vlan
+	}
+	for _, tc := range []struct {
+		name string
+		oif  uint32
+		want uint16
+	}{
+		{"one circuit", 21, 200},
+		{"several circuits", 22, 0},
+		{"an untagged circuit", 23, 0},
+		{"a circuit in another BD only", 24, 0},
+		{"no circuit", 25, 0},
+		{"a circuit with no VLAN ID", 26, 0},
+	} {
+		if got := static(byte(tc.oif), tc.oif, 10); got != tc.want {
+			t.Errorf("%s: VLAN %d, want %d", tc.name, got, tc.want)
+		}
+	}
+
+	must(t, "DeleteHeadendL2", h.mapOps.DeleteHeadendL2(21, 200))
+	if got := static(3, 21, 10); got != 0 {
+		t.Errorf("circuit deleted: VLAN %d, want 0", got)
+	}
+	circuit(21, 250, 10)
+	if got := static(4, 21, 10); got != 250 {
+		t.Errorf("circuit created: VLAN %d, want 250", got)
+	}
+	circuit(21, 250, 20) // moves to BD 20
+	if got := static(5, 21, 10); got != 0 {
+		t.Errorf("circuit moved away: VLAN %d, want 0", got)
+	}
+	if got := static(5, 21, 20); got != 250 {
+		t.Errorf("circuit moved here: VLAN %d, want 250", got)
+	}
+	if _, err := h.mapOps.DeleteHeadendL2Where(func(ifindex uint32) bool { return ifindex == 22 }); err != nil {
+		t.Fatal(err)
+	}
+	circuit(22, 302, 10)
+	if got := static(6, 22, 10); got != 302 {
+		t.Errorf("port's other circuits removed: VLAN %d, want 302", got)
+	}
+
+	learn := func(i byte, oif uint32) uint16 {
+		t.Helper()
+		if ok, err := h.mapOps.LearnFdb(10, mac(i), oif, false); err != nil || !ok {
+			t.Fatalf("LearnFdb(%s, %d): %v %v", mac(i), oif, ok, err)
+		}
+		_, vlan := fdbVlan(t, h, 10, mac(i))
+		return vlan
+	}
+	if got := learn(7, 22); got != 302 {
+		t.Errorf("new bridge entry: VLAN %d, want 302", got)
+	}
+	must(t, "put legacy entry", h.objs.FdbMap.Put(buildFdbKey(10, mac(8)), &FdbEntry{Oif: 22, LastSeen: 1}))
+	if got := learn(8, 22); got != 302 {
+		t.Errorf("replayed entry: VLAN %d, want 302", got)
+	}
+	circuit(21, 201, 10)
+	if got := learn(8, 21); got != 201 {
+		t.Errorf("moved to another port: VLAN %d, want 201", got)
+	}
+	circuit(21, 202, 10)
+	if got := learn(8, 21); got != 0 {
+		t.Errorf("ambiguous circuit: VLAN %d, want 0", got)
+	}
+	must(t, "DeleteHeadendL2", h.mapOps.DeleteHeadendL2(22, 302))
+	if got := learn(7, 22); got != 0 {
+		t.Errorf("no remaining circuit: VLAN %d, want 0", got)
+	}
+}
+
+// The XDP learner writes the VLAN of the circuit the frame came in on, and
+// a host that moves to another circuit of the same port takes the entry
+// with it.
+func TestXDPLearnerWritesTheCircuitVlan(t *testing.T) {
+	h := newXDPTestHelper(t)
+	src, _ := ParseIPv6("fd00:1:1::1")
+	segs, n, _ := ParseSegments([]string{"fd00:2::1"})
+	host := net.HardwareAddr{2, 0, 0, 0, 0, 1}
+	for _, vlan := range []uint16{200, 300} {
+		h.createHeadendL2Entry(1, vlan, src, segs, n, 10)
+	}
+	for _, vlan := range []uint16{200, 300, 200} {
+		frame := innerFrame(t, net.HardwareAddr{2, 0, 0, 0, 0, 9}, true, vlan)
+		if _, _, err := runXDPProg(h.objs.VinberoMain, frame, xdpMdCtx{IngressIfindex: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if oif, got := fdbVlan(t, h, 10, host); oif != 1 || got != vlan {
+			t.Fatalf("after a frame on {1, %d}: oif %d VLAN %d", vlan, oif, got)
+		}
+	}
+}
+
+// pe2 is the PE that receives what PE1 sent: SID fc00:2::200 decapsulates
+// into BD 200 (action), where host B is behind the circuit {1, vlan}, from
+// which it sent a frame. An untagged circuit is {21, 0} instead, as port 1
+// is the uplink too, and the bridge's FDB names host B behind it.
+func pe2(t *testing.T, consts map[string]any, action uint8, vlan uint16, hostB net.HardwareAddr) *xdpTestHelper {
+	t.Helper()
+	h := newXDPTestHelperWithConstants(t, consts)
+	h.createSidFunctionWithBD("fc00:2::200/128", action, 200)
+	src, _ := ParseIPv6("fc00:2::1")
+	segs, n, _ := ParseSegments([]string{"fc00:1::1"})
+	port := uint32(1)
+	if vlan == 0 {
+		port = 21
+		h.createHeadendL2Entry(port, 0, src, segs, n, 200)
+		_, err := h.mapOps.LearnFdb(200, hostB, port, false)
+		must(t, "LearnFdb", err)
+	} else {
+		h.createHeadendL2Entry(port, vlan, src, segs, n, 200)
+		learn := buildIRBEthIPv4(t, hostB, net.HardwareAddr{2, 0, 0, 0, 0, 9}, vlan, net.ParseIP("10.20.0.20"), net.ParseIP("10.20.0.9"), 64, 1)
+		_, _, err := runXDPProg(h.objs.VinberoMain, learn, xdpMdCtx{IngressIfindex: port})
+		must(t, "run", err)
+	}
+	if oif, got := fdbVlan(t, h, 200, hostB); oif != port || got != vlan {
+		t.Fatalf("host B on oif %d VLAN %d, want %d and %d", oif, got, port, vlan)
+	}
+	return h
+}
+
+// A frame PE1 sends to a host of BD 200 behind PE2, through the programs of
+// both PEs. PE2 gives an untagged frame the tag of host B's circuit, and
+// sends a tagged frame and a frame to an untagged circuit as they are; PE1
+// sends a routed frame untagged whatever its own circuits in BD 200 are.
+func TestDT2DeliversToTheCircuitsVlan(t *testing.T) {
+	env := setupAsymmetricIRBEnv(t, 0, vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2)
+	const innerOff = ethHeaderLen + ipv6HeaderLen + srhBaseLen + ipv6AddrLen
+	pe1 := func(frame []byte) []byte {
+		t.Helper()
+		ret, out := env.h.runOnIfindex(frame, env.ingressIdx)
+		if ret != XDP_REDIRECT || len(out) <= innerOff {
+			t.Fatalf("PE1: action %d, %d bytes", ret, len(out))
+		}
+		return out
+	}
+	routed := pe1(buildIRBEthIPv4(t, env.hostAMAC, env.bd100GW, 0, net.ParseIP("10.10.0.10"), net.ParseIP("10.20.0.20"), 64, 0x1234))
+	// PE1 gets a circuit of BD 200 on VLAN 200; a host behind it sends to
+	// host B (bridged), and host A's routed frame stays untagged.
+	env.h.createHeadendL2Entry(env.ingressIdx, 200, env.srcAddr, env.pe2Segs, 1, 200)
+	bridgedIn := buildIRBEthIPv4(t, env.hostDMAC, env.hostBMAC, 200, net.ParseIP("10.20.0.40"), net.ParseIP("10.20.0.20"), 64, 0x4321)
+	bridged := pe1(bridgedIn)
+	routedPE1Vlan := pe1(buildIRBEthIPv4(t, env.hostAMAC, env.bd100GW, 0, net.ParseIP("10.10.0.10"), net.ParseIP("10.20.0.20"), 64, 0x1234))
+	routedInner := routed[innerOff:]
+	if !bytes.Equal(routedPE1Vlan[innerOff:], routedInner) || binary.BigEndian.Uint16(routedInner[12:]) != 0x0800 {
+		t.Fatalf("PE1 routed frame %x, with a VLAN circuit in BD 200 %x; want both untagged and equal", routedInner[:18], routedPE1Vlan[innerOff:innerOff+18])
+	}
+
+	for _, mode := range []struct {
+		name   string
+		consts map[string]any
+	}{{"tc", nil}, {"xdp", xdpBumConstants}} {
+		for _, action := range []struct {
+			name string
+			id   uint8
+		}{{"End.DT2U", actionEndDT2}, {"End.DT2M", actionEndDT2M}} {
+			for _, tc := range []struct {
+				name string
+				pkt  []byte
+				vlan uint16 // of host B's circuit on PE2
+				want []byte
+			}{
+				{"routed to a VLAN circuit", routed, 200, withTag(routedInner, 200)},
+				{"routed to an untagged circuit", routedPE1Vlan, 0, routedInner},
+				{"bridged with a different tag", bridged, 300, bridgedIn},
+			} {
+				t.Run(mode.name+"/"+action.name+"/"+tc.name, func(t *testing.T) {
+					h := pe2(t, mode.consts, action.id, tc.vlan, env.hostBMAC)
+					ret, out := h.run(tc.pkt)
+					if ret != XDP_REDIRECT || !bytes.Equal(out, tc.want) {
+						t.Fatalf("PE2: action %d frame\n%x\nwant XDP_REDIRECT and\n%x", ret, out, tc.want)
+					}
+				})
+			}
+		}
+		t.Run(mode.name+"/End.DT2M/segment", func(t *testing.T) {
+			h := newXDPTestHelperWithConstants(t, mode.consts)
+			h.createSidFunctionWithBD("fc00:2::200/128", actionEndDT2M, 200)
+			esi := [ESILen]byte{0, 0xe1, 1}
+			local, _ := ParseIPv6("fc00:2::1")
+			es := NewEsiEntry(EsiConfig{LocalAttached: true, LocalPeSrcAddr: local, DfPeSrcAddr: local})
+			must(t, "CreateEsi", h.mapOps.CreateEsi(esi, es))
+			ac := &HeadendEntry{BdId: 200, Mode: uint8(vinberov1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS_L2), SrcAddr: local, NumSegments: 1}
+			must(t, "CreateHeadendL2", h.mapOps.CreateHeadendL2(21, 300, ac, esi))
+			if mode.name == "tc" {
+				ok, err := h.mapOps.LearnFdb(200, env.hostBMAC, 21, false)
+				must(t, "LearnFdb", err)
+				if !ok {
+					t.Fatal("bridge entry was not installed")
+				}
+			} else {
+				must(t, "CreateFdb", h.mapOps.CreateFdb(200, env.hostBMAC, &FdbEntry{Oif: 21, IsStatic: 1}))
+			}
+			if ret, out := h.run(routedPE1Vlan); ret != XDP_REDIRECT || !bytes.Equal(out, withTag(routedInner, 300)) {
+				t.Fatalf("segment port: action %d frame %x, want redirect with VLAN 300", ret, out)
+			}
+		})
+	}
+
+	// An entry that outlives its circuit gives no tag.
+	h := pe2(t, nil, actionEndDT2, 200, env.hostBMAC)
+	must(t, "DeleteHeadendL2", h.mapOps.DeleteHeadendL2(1, 200))
+	if ret, out := h.run(routed); ret != XDP_REDIRECT || !bytes.Equal(out, routedInner) {
+		t.Fatalf("circuit deleted: action %d frame %x, want the frame untagged", ret, out)
+	}
+}
+
+// End.DT2M to a MAC behind a port of a BD with ports on a segment: the
+// frame gets the tag of the port's circuit, and the port the frame's sender
+// shares a segment with still gets nothing.
+func TestDT2MSegmentPortGetsTheCircuitsVlan(t *testing.T) {
+	dst := net.HardwareAddr{2, 0, 0, 0, 0, 2}
+	for _, mode := range []struct {
+		name   string
+		consts map[string]any
+	}{{"tc", xdpStatsConstants}, {"xdp", xdpBumConstants}} {
+		t.Run(mode.name, func(t *testing.T) {
+			h := newXDPTestHelperWithConstants(t, mode.consts)
+			c := newEsPortCase(t, h, [ESILen]byte{0, 0xe1, 1}, [ESILen]byte{})
+			must(t, "CreateEsiPeer", h.mapOps.CreateEsiPeer(c.es1, c.sender))
+			inner := innerFrame(t, dst, false, 0)
+			pkt := encapInnerFrame(t, net.IP(c.sender[:]).String(), esPortSID, inner)
+
+			h.createFdbEntry(100, dst, 12)
+			ret, frame, err := runXDPProg(h.objs.VinberoMain, pkt, xdpMdCtx{IngressIfindex: 1})
+			must(t, "run", err)
+			if ret != XDP_REDIRECT || !bytes.Equal(frame, withTag(inner, 100)) {
+				t.Fatalf("to the plain port: action %d frame %x, want XDP_REDIRECT with the circuit's tag 100", ret, frame)
+			}
+
+			must(t, "DeleteFdb", h.mapOps.DeleteFdb(100, dst))
+			h.createFdbEntry(100, dst, 11)
+			if ret, _ := c.run(t, pkt); ret != XDP_DROP {
+				t.Fatalf("to the segment's port: action %d, want XDP_DROP (split horizon)", ret)
+			}
+		})
+	}
+}
+
+// In an xdp mode BD, a host that moves to another circuit of the same port
+// takes its entry along without a move report: the advertised MAC is the
+// same. A move to another port is reported, as before.
+func TestXDPLearnerReportsOnlyAMoveToAnotherPort(t *testing.T) {
+	src := net.HardwareAddr{0, 0, 0, 0, 0, 1} // newTestEthernet's source
+	h := newXDPBumHelper(t)
+	h.bumAC(1)
+	installFloodDevmaps(t, h.objs)
+	rd := drainFdbEvents(t, h.objs)
+	for _, tc := range []struct {
+		name   string
+		before FdbEntry
+		report bool
+	}{
+		{"another circuit of the port", FdbEntry{Oif: 1, PeerIndex: 300, LastSeen: 1}, false},
+		{"another port", FdbEntry{Oif: 9, PeerIndex: 100, LastSeen: 1}, true},
+	} {
+		must(t, "put", h.objs.FdbMap.Put(buildFdbKey(bumTestBD, src), &tc.before))
+		h.run(vlanFrame(t, bcast))
+		ev, ok := nextFdbEvent(t, rd)
+		if ok != tc.report || ok && (ev.Kind != FdbEventMove || ev.Oif != 1) {
+			t.Fatalf("%s: event %+v (%v), want a move report %v", tc.name, ev, ok, tc.report)
+		}
+		if oif, vlan := fdbVlan(t, h, bumTestBD, src); oif != 1 || vlan != 100 {
+			t.Fatalf("%s: entry on oif %d VLAN %d, want 1 and 100", tc.name, oif, vlan)
+		}
+	}
+}

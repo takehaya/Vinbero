@@ -118,7 +118,7 @@ func TestXDPProgEndUn(t *testing.T) {
 		}
 	})
 
-	t.Run("hop limit exhausted drops before shift", func(t *testing.T) {
+	t.Run("expired shift without a route drops", func(t *testing.T) {
 		pkt, err := buildUsidIPv6Packet(src, net.ParseIP("fd00:aaaa:bbbb:cccc::"), 1)
 		if err != nil {
 			t.Fatal(err)
@@ -127,8 +127,8 @@ func TestXDPProgEndUn(t *testing.T) {
 		if ret != XDP_DROP {
 			t.Errorf("expected XDP_DROP, got %d", ret)
 		}
-		if got, want := outPktDA(t, out), net.ParseIP("fd00:aaaa:bbbb:cccc::"); !got.Equal(want) {
-			t.Errorf("DA = %v, want %v (unshifted)", got, want)
+		if got, want := outPktDA(t, out), net.ParseIP("fd00:aaaa:cccc::"); !got.Equal(want) {
+			t.Errorf("DA = %v, want %v (shifted)", got, want)
 		}
 	})
 
@@ -899,7 +899,9 @@ func TestXDPProgEndXUSDAdjacency(t *testing.T) {
 }
 
 // Flavor NONE keeps the pre-USD behavior on tunnelled no-SRH terminals:
-// the packet goes to the kernel with the outer header intact. Pinned so the
+// the packet goes to the kernel with the outer header intact (the test's
+// namespace has no route the kernel would forward it by, see
+// TestXDPProgEndNoSRHTunnelNotDecapsulated). Pinned so the
 // USD branch cannot widen to flavorless entries by accident.
 func TestXDPProgEndUnNoSrhTunnelledFlavorNonePassesUp(t *testing.T) {
 	h := newXDPTestHelper(t)

@@ -24,6 +24,7 @@ The L2 headend dispatcher handles only frames of a circuit whose mode is H.Encap
 | `<vinbero/plugin.h>` | Main entry point. `VINBERO_PLUGIN(name)`, `tailcall_ctx_read()`, `tailcall_epilogue()` |
 | `<vinbero/maps.h>`   | Shared eBPF map declarations (`sid_function_map`, `fdb_map`, `stats_map`, ...) |
 | `<vinbero/types.h>`  | Public types `sid_function_entry`, `headend_entry`, `sid_aux_entry`, `headend_v4_key` / `headend_v6_key` |
+| `<vinbero/csid.h>` | Zero-argument tests and shifts for NEXT function SIDs |
 | `<vinbero/helpers.h>` | Macros that satisfy the verifier (`TAILCALL_BOUND_L3OFF`, `CALL_WITH_CONST_L3`, `TAILCALL_PARSE_SRH`, `TAILCALL_AUX_LOOKUP`) |
 
 `<vinbero/plugin.h>` includes the other headers it needs, so `<vinbero/plugin.h>` and `<vinbero/maps.h>` are usually enough.
@@ -98,6 +99,20 @@ Typical uses:
 - If `sid_entry.aux_index != 0`, look up `sid_aux_map` again with `aux_index` (0 is the "no aux" sentinel)
 - On the headend side, `headend` holds the segments, the flavor and so on
 
+### Shifting a NEXT-C-SID destination
+
+For a [local SID declared with NEXT](cplane-plugin.md), check the bounds of the entire IPv6 header and pass the 16 destination bytes to the helpers in `<vinbero/csid.h>`.
+Call them inside a `__noinline` function so that the packet stores stay outside the entry body.
+For F3216, test `vinbero_csid_f3216_arg_is_zero(da)` first.
+If the argument is zero, run the terminal behavior.
+Otherwise `vinbero_csid_f3216_shift(da)` removes the node and function, moves the remaining C-SIDs next to the block and zeroes the vacated bytes.
+Use `f4816` or `f3232` in both names for those formats.
+
+Return `XDP_PASS` after the shift so Linux looks up the new destination in the FIB and decrements Hop Limit when forwarding.
+Enable IPv6 forwarding and install a route to the next node.
+The helpers compile into the plugin and do no local redispatch, even if the next SID is local.
+Without an SRH the dispatcher sends plugin slots only tunnel payloads (IPv4, IPv6 or Ethernet).
+
 ### Return contract
 
 A plugin must end in one of these ways:
@@ -124,9 +139,9 @@ The built-in endpoints (the built-in slots of `sid_endpoint_progs`) drop a packe
 
 When an `endpoint` plugin hands a packet to a built-in slot of `sid_endpoint_progs`, the built-in runs against `tctx->sid_entry` (whose `action` is in the plugin range `32..63`) and ignores the plugin SID's own `sid_aux_entry`:
 
-- Built-ins that require their own aux get `NULL`. These drop the packet: `End.X`, `End.DX2`, `End.DX2V`, `End.DT2`, `End.DT2M`, `End.M.GTP4.E`, `End.M.GTP6.E`, `End.AS`, `End.AD`, `End.AM`, `uN`, `uA`, `uT`, `REPLACE-CSID` and `End.LBS` / `End.XLBS`. `End.B6` and `End.B6.Encaps` drop the packet only when an SRH is present; without one, they hand it to the kernel.
+- Built-ins that require their own aux get `NULL`. These drop the packet: `End.X`, `End.DX2`, `End.DX2V`, `End.DT2`, `End.DT2M`, `End.M.GTP4.E`, `End.M.GTP6.E`, `End.AS`, `End.AD`, `End.AM`, `uN`, `uA`, `uT`, `REPLACE-CSID` and `End.LBS` / `End.XLBS`. `End.B6` and `End.B6.Encaps` drop the packet only when an SRH is present; without one, they hand it to the kernel, unless it carries a tunnel payload the kernel would forward, which they drop as `DECAP_PROTO_DROP`.
 - Built-in L3 decapsulation (`End.DT4`, `End.DT6`, `End.DT46`, `End.DX4` and `End.DX6`, with or without an SRH) reads the decapsulation VRF only from `plugin_endt_vrf_map[sid_entry.aux_index]`. Only a control-plane plugin allocating a local SID with `decap_vrf` writes that grant; without it — including a plugin SID created with `vinbero sid create` — the built-in drops the packet rather than falling back to the ingress table.
-- With a valid SRH and `Segments Left > 0`, built-in `End`, `End.AN` and `End.T` drop the packet if the Hop Limit is 1 or less and advance the segment list otherwise. For a plugin SID with the `USD` flavor at the end of the segment list, the no-SRH (reduced encap) path requires the same VRF grant in `plugin_endt_vrf_map` for an IPv4 or IPv6 payload and drops without it, while an Ethernet payload passes unchanged; with an SRH (`Segments Left == 0`) they decapsulate an IPv4 or IPv6 payload into the table of the ingress interface without a VRF grant. No API sets the `USD` flavor and a grant together: `vinbero sid create` sets the flavor but not the grant, and a control-plane plugin's `LocalSID` sets the grant but not the flavor.
+- With a valid SRH and `Segments Left > 0`, built-in `End`, `End.AN` and `End.T` drop the packet if the Hop Limit is 1 or less and advance the segment list otherwise. For a plugin SID with the `USD` flavor at the end of the segment list, the no-SRH (reduced encap) path requires the same VRF grant in `plugin_endt_vrf_map` for an IPv4 or IPv6 payload and drops without it, while an Ethernet payload goes to the kernel unchanged unless the kernel would forward it, which drops it as `DECAP_PROTO_DROP`; with an SRH (`Segments Left == 0`) they decapsulate an IPv4 or IPv6 payload into the table of the ingress interface without a VRF grant. No API sets the `USD` flavor and a grant together: `vinbero sid create` sets the flavor but not the grant, and a control-plane plugin's `LocalSID` sets the grant but not the flavor.
 
 Tail calls across kinds are rejected because endpoint and headend programs read the union in `struct tailcall_ctx` as different types. If an endpoint plugin handed a packet to H.Encaps, the SID's flavor would be read as the segment count, and the segments would belong to another packet the same CPU processed just before. The built-in programs also check `dispatch_type` and drop the packet when the context is of the wrong kind. Tail calls among the three headend PROG_ARRAYs are allowed, but the plugin has to make sure the packet has the shape the receiving program reads. In a `headend_l2` slot, for example, `l3_offset` is 0, so handing a VLAN-tagged frame to H.Encaps in `headend_v4_progs` makes it read the IPv4 header at the wrong offset.
 
@@ -138,6 +153,8 @@ It also rejects an ELF that calls any of the following helpers. A plugin decides
 
 - `bpf_redirect`, `bpf_redirect_map`, `bpf_redirect_neigh`, `bpf_redirect_peer`, `bpf_xdp_output`
 - `bpf_xdp_adjust_meta`. The tc ingress program on the same port sends a packet to the egress device and next hop written in the XDP metadata ([forwarding_model.md](forwarding_model.md#forwarding-after-decap)). If a plugin could write the metadata, it could send packets to an interface in a VRF it has no grant for. A plugin cannot use it to pass values to the tc program either
+
+The static check rejects no other helper, `bpf_probe_read_kernel`, `bpf_probe_read_kernel_str`, `bpf_probe_read_user` and `bpf_probe_read_user_str` among them. The argument each of them writes counts as memory the call writes, so the read-only check applies to it as it does to any other write.
 
 The program must be `SEC("xdp")`. A program whose section name does not name a type, such as `SEC("plugin")`, is validated and loaded as XDP. cilium/ebpf maps a section name to a program type by prefix, so a section whose name starts with another type's name, such as `SEC("tc_acl")` or `SEC("socket_filter")`, gets that type and is rejected. Other types such as `SEC("tc")` are rejected, and so are `SEC("xdp/devmap")`, `SEC("xdp/cpumap")` and `SEC("xdp.frags")`. The map types an ELF declares are limited too: the ones an XDP program can use (`HASH`, `ARRAY`, `LPM_TRIE`, `RINGBUF` and the like, their per-CPU and LRU variants, and map-in-map), plus `STACK_TRACE`, which can be created but not used from an XDP program. `STRUCT_OPS`, `SK_STORAGE`, `CGROUP_ARRAY` and others are rejected even when unused. The same applies to the inner maps of a map-in-map.
 
@@ -200,7 +217,7 @@ When a plugin declares a map with the same name, the loader replaces it with vin
 
 | Category | Example maps | Purpose | How plugins may use them |
 |---|---|---|---|
-| **Read-Only** (28 maps) | `sid_function_map`, `sid_aux_map`, `headend_v4_map`, `headend_v6_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `headend_l2_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_map`, `esi_peer_map`, `bd_peer_l2_ext_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `dx2v_map`, `tailcall_ctx_map`, `ingress_vrf_map`, `ingress_policy_map`, `irb_policy_map`, `bd_irb_gw_map`, `svi_to_bd_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_live_map`, `service_ingress_map`, `plugin_endt_vrf_map`, `sr_policy_map` | Control state such as routing, BDs, ESIs and SR Policies | Read only. The kernel rejects writes to the 24 maps other than `fdb_map`, `headend_l2_ext_map`, `tailcall_ctx_map` and `sr_policy_map` (see below) |
+| **Read-Only** (28 maps) | `sid_function_map`, `sid_aux_map`, `headend_v4_map`, `headend_v6_map`, `mup_uplink_v4_map`, `mup_uplink_v6_map`, `headend_l2_map`, `fdb_map`, `bd_peer_map`, `bd_peer_reverse_map`, `esi_map`, `esi_peer_map`, `bd_peer_l2_ext_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `dx2v_map`, `tailcall_ctx_map`, `ingress_vrf_map`, `ingress_policy_map`, `irb_policy_map`, `bd_irb_gw_map`, `svi_to_bd_map`, `ecmp_group_map`, `ecmp_path_map`, `ecmp_live_map`, `service_ingress_map`, `plugin_endt_vrf_map`, `sr_policy_map` | Control state such as routing, BDs, ESIs and SR Policies | Read only. The kernel rejects writes to the 25 maps other than `fdb_map`, `headend_l2_ext_map` and `tailcall_ctx_map` (see below) |
 | **Read-Write** (13 maps) | `scratch_map`, `stats_map`, `slot_stats_endpoint`, `slot_stats_headend_v4`, `slot_stats_headend_v6`, `slot_stats_headend_l2`, `slot_stats_service_return`, `sid_endpoint_progs`, `headend_v4_progs`, `headend_v6_progs`, `headend_l2_progs`, `ad_cache_map`, `service_return_progs` | Stats / scratch / cache / PROG_ARRAY | `scratch_map` may be written as a work area while one packet is processed. `stats_map` and `slot_stats_*` hold vinbero-wide stats that only `tailcall_epilogue` writes (validation lets a direct write through, but it corrupts what `vinbero stats show` reports). The PROG_ARRAYs are for `bpf_tail_call` only, and `service_return_progs` cannot be a tail call target. Keep plugin state in the plugin's own maps |
 
 Of the maps `<vinbero/maps.h>` declares, the owner tags (`aux_owner_map` and the `*_owner_map` maps) are not replaced. The control plane records the owner of each entry in them, and in a plugin they are empty maps of the plugin's own, so do not read them.
@@ -270,7 +287,7 @@ Plugins registered by an earlier version, whose registration records remain, go 
 
 #### RO maps enforced by the kernel
 
-Of the 28 RO maps, 24 are created with `BPF_F_RDONLY_PROG`. No BPF program can write to a map with this flag. The verifier rejects stores and atomics to the map's values, helper arguments that write a value, and `bpf_map_update_elem` / `bpf_map_delete_elem` (`write into map forbidden`). The verifier tracks the origin of a pointer precisely, so this also stops the patterns the static check above cannot resolve, such as writing in a subprogram through a pointer a kfunc returned. Writes from control plane syscalls work as before.
+Of the 28 RO maps, 25 are created with `BPF_F_RDONLY_PROG`. No BPF program can write to a map with this flag. The verifier rejects stores and atomics to the map's values, helper arguments that write a value, and `bpf_map_update_elem` / `bpf_map_delete_elem` (`write into map forbidden`). The verifier tracks the origin of a pointer precisely, so this also stops the patterns the static check above cannot resolve, such as writing in a subprogram through a pointer a kfunc returned. Writes from control plane syscalls work as before.
 
 There is one exception: helpers that declare an argument they write their result into as a read argument. The kernel does not reject a value of a map with the flag above for such an argument, and the helper writes into the map value.
 
@@ -283,17 +300,17 @@ There is one exception: helpers that declare an argument they write their result
 
 The static check above is what stops this: it rejects a plugin that passes a value of any of the 28 RO maps to these arguments. For maps that are not integrity maps, `ro_enforce=warn` only logs it, as with other writes.
 
-Of the remaining 4 maps, only `fdb_map` and `tailcall_ctx_map` are written by vinbero's own programs. The control plane writes `headend_l2_ext_map` and `sr_policy_map`, and no vinbero program writes either; vinbero's programs read `headend_l2_ext_map` and pass its value pointer to the global function `tc_bum_clone_slot`. Neither of the two carries the flag. For all 4, only the static check stops plugin writes, and the validator refuses every write it finds to the 3 integrity maps among them, `tailcall_ctx_map`, `fdb_map` and `sr_policy_map`, whatever `ro_enforce` says.
+Of the remaining 3 maps, only `fdb_map` and `tailcall_ctx_map` are written by vinbero's own programs. The control plane writes `headend_l2_ext_map`, and no vinbero program writes it, but vinbero's programs read it and pass its value pointer to the global function `tc_bum_clone_slot`, so it does not carry the flag either. For all 3, only the static check stops plugin writes, and the validator refuses every write it finds to the 2 integrity maps among them, `tailcall_ctx_map` and `fdb_map`, whatever `ro_enforce` says.
 
-This is a breaking change. Writes to the 24 maps fail registration even with `ro_enforce=warn`, because the kernel verifier rejects them with `write into map forbidden`. All that `warn` still lets through are writes to `headend_l2_ext_map`, the one of the remaining 4 that is not an integrity map, and writes by the helpers in the table above. Fix an out-of-tree plugin as follows.
+This is a breaking change. Writes to the 25 maps fail registration even with `ro_enforce=warn`, because the kernel verifier rejects them with `write into map forbidden`. All that `warn` still lets through are writes to `headend_l2_ext_map`, the one of the remaining 3 that is not an integrity map, and writes by the helpers in the table above. Fix an out-of-tree plugin as follows.
 
-- Do not write to the 24 maps. Keep the plugin's own state in maps the ELF declares itself, which are created fresh at registration.
+- Do not write to the 25 maps. Keep the plugin's own state in maps the ELF declares itself, which are created fresh at registration.
 - If you want the control plane to change some state, pass it to the control plane through cplane plugin declarations or RPCs.
-- A plugin built with the headers of an older SDK can still be registered as it is, because the loader matches the flags and capacity of the shared map declarations to the real maps before replacing them. Only plugins that contain writes are rejected.
+- A plugin built with the headers of an older SDK can still be registered as it is, because the loader matches the flags and capacity of the shared map declarations to the real maps before replacing them. Only plugins that contain writes are rejected. The verifier can count passing a value pointer of such a map to a global (non-static `__noinline`) function as a write, so such a plugin can be rejected too.
 
 When plugins are loaded again from their registration records at startup, the rules of this section and of "Return contract" are checked too: writes to RO maps, tail calls across kinds, programs other than `SEC("xdp")` and so on. Before upgrading, check the recorded plugins with `vinbero plugin validate --type <kind>`.
 
-A known gap remains. Writes to `tailcall_ctx_map` (which holds the SID's action; the built-ins read it to decide whether to read aux), `fdb_map`, `headend_l2_ext_map` and `sr_policy_map` rely on the static check alone. The static check lets unresolved writes inside subprograms through, so writes through pointers obtained from kfuncs or dynptrs, and through the arguments of callbacks passed to kfuncs, are not stopped. For `sr_policy_map` and `headend_l2_ext_map`, which no vinbero program writes, adding `BPF_F_RDONLY_PROG` (after passing `tc_bum_clone_slot` a copy of the ESI instead of the map value pointer) closes the gap. For `fdb_map` and `tailcall_ctx_map` it needs a structural change, for example making the built-ins that run after a plugin returns distrust the action in `tailcall_ctx_map` and look up `sid_function_map` again. That is handled as a separate issue.
+A known gap remains. Writes to `tailcall_ctx_map` (which holds the SID's action; the built-ins read it to decide whether to read aux), `fdb_map` and `headend_l2_ext_map` rely on the static check alone. The static check lets unresolved writes inside subprograms through, so writes through pointers obtained from kfuncs or dynptrs, and through the arguments of callbacks passed to kfuncs, are not stopped. For `headend_l2_ext_map`, which no vinbero program writes, adding `BPF_F_RDONLY_PROG` (after passing `tc_bum_clone_slot` a copy of the ESI instead of the map value pointer) closes the gap. For `fdb_map` and `tailcall_ctx_map` it needs a structural change, for example making the built-ins that run after a plugin returns distrust the action in `tailcall_ctx_map` and look up `sid_function_map` again. That is handled as a separate issue.
 
 ### Headend map keys
 
@@ -644,7 +661,7 @@ Since Phase 1c, the `PluginList` RPC returns the names of the owned maps declare
 - `sdk/examples/plugin-h-encaps/`: IPv4 H.Encaps written as a headend_v4 plugin. The same two tests compare it with the built-in H.Encaps
 - `sdk/examples/plugin-counter-l2/`: per-BD packet counter in a `headend_l2` slot, handing off to built-in H.Encaps.L2
 - `sdk/examples/plugin-custom-sh/`: TX-side EVPN split-horizon filter in a `headend_l2` slot using `<vinbero/headend_l2_helpers.h>`
-- `sdk/examples/plugin-custom-behavior/`: data-plane half of an operator-defined SRv6 endpoint behavior paired with `sdk/examples/cplane-custom-behavior/`, handing off to built-in End.DT4 through a VRF grant
+- `sdk/examples/plugin-custom-behavior/`: data-plane half of an operator-defined SRv6 endpoint behavior paired with `sdk/examples/cplane-custom-behavior/`, shifting a NEXT container or handing off to built-in End.DT4 through a VRF grant
 - `sdk/examples/plugin-custom-cdplane-behavior/`: outer IPv6 source-prefix endpoint policy in BTF aux paired with `sdk/examples/cplane-custom-cdplane-behavior/`, handing off to built-in End.DT4
 - `sdk/examples/plugin-opaque-session/`: 32-bit SID argument check against negotiated session parameters in raw aux paired with `sdk/examples/cplane-opaque-session/`, handing off to built-in End.DT4
 - `sdk/examples/plugin-counter-evil/` and `sdk/examples/plugin-slot-evil/`: negative validator fixtures checked by `make sdk-test-negative`

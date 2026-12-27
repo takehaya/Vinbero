@@ -99,7 +99,7 @@ func newEvpnCoordForTest(hook EvpnBridgeHook, mgr *vrfbgp.Manager) *EvpnCoordina
 	return NewEvpnCoordinator(
 		hook,
 		testFacetResolver(mgr.VRF()),
-		func(int) error { return nil },
+		func(...int) error { return nil },
 		zap.NewNop(),
 	)
 }
@@ -1199,7 +1199,7 @@ func TestAddRouteTarget_OnVPNv4FamilyDoesNotReFireEVPN(t *testing.T) {
 		"evi-mixed": {Name: "br100", BdID: 100, Ifindex: 5},
 	})
 	replays := 0
-	coord := NewEvpnCoordinator(hook, testFacetResolver(mgr.VRF()), func(int) error { replays++; return nil }, zap.NewNop())
+	coord := NewEvpnCoordinator(hook, testFacetResolver(mgr.VRF()), func(...int) error { replays++; return nil }, zap.NewNop())
 	s := NewVrfBgpServer(mgr, nil, coord, nil, nil)
 	if _, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
 		Bindings: []*v1.VrfBgpBinding{{
@@ -1295,7 +1295,7 @@ func TestUpdateBinding_MaxPrefixesAloneSkipsEVPNReFire(t *testing.T) {
 		"evi": {Name: "br100", BdID: 100, Ifindex: 5},
 	})
 	replays := 0
-	coord := NewEvpnCoordinator(hook, testFacetResolver(mgr.VRF()), func(int) error { replays++; return nil }, zap.NewNop())
+	coord := NewEvpnCoordinator(hook, testFacetResolver(mgr.VRF()), func(...int) error { replays++; return nil }, zap.NewNop())
 	s := NewVrfBgpServer(mgr, nil, coord, nil, nil)
 	if _, err := s.VrfBgpBind(context.Background(), connect.NewRequest(&v1.VrfBgpBindRequest{
 		Bindings: []*v1.VrfBgpBinding{{
@@ -2011,5 +2011,26 @@ func TestVrfBgpBind_GlobalBindingKeepsItsIdentity(t *testing.T) {
 	}
 	if l := restarted.List(); len(l) != 1 || identity(l[0]) != want {
 		t.Errorf("after a restart: %+v, want %q", l, want)
+	}
+}
+
+func TestEnableOrWarnReplaysNewBridgesTogether(t *testing.T) {
+	facets := map[string]vrf.Bridge{
+		"first":   {BdID: 100, Ifindex: 5},
+		"refused": {BdID: 200, Ifindex: 6},
+		"last":    {BdID: 300, Ifindex: 7},
+	}
+	var calls [][]int
+	c := NewEvpnCoordinator(&fakeEvpnBridge{refuse: refuseLocator("missing")},
+		func(name string) (vrf.Bridge, bool) { br, ok := facets[name]; return br, ok },
+		func(ids ...int) error { calls = append(calls, ids); return nil }, zap.NewNop())
+	bindings := []vrfbgp.Binding{
+		{VRFName: "first"}, {VRFName: "refused", DefaultLocator: "missing"},
+		{VRFName: "no-bridge"}, {VRFName: "last"},
+	}
+	c.EnableOrWarn(bindings...)
+	c.EnableOrWarn(bindings...)
+	if len(calls) != 1 || !slices.Equal(calls[0], []int{5, 7}) {
+		t.Fatalf("replays %v, want one replay of newly enabled bridges 5 and 7", calls)
 	}
 }

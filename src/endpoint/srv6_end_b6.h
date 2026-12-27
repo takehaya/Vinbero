@@ -46,7 +46,7 @@ static __always_inline __u8 b6_first_segment_mode(const struct headend_entry *po
 // older kernels only because clang dead-argument-eliminated `entry`
 // (End.B6 takes everything it needs from aux) -- keeping the boundary at 5
 // register arguments makes that ABI explicit instead of an optimizer
-// artifact. The 6-argument process_end_b6_* shims below preserve the
+// artifact. The 6-argument process_end_b6_insert shim preserves the
 // DEFINE_ENDPOINT_LOCALSID_AUX call shape.
 static __noinline int end_b6_insert_core(
     struct xdp_md *ctx,
@@ -143,31 +143,118 @@ static __always_inline int process_end_b6_insert(
     return action;
 }
 
-// End.B6.Encaps / End.B6.Encaps.Red (RFC 8986 Section 4.13)
-//
-// 1. Lookup policy from end_b6_policy_map
-// 2. Standard endpoint processing: decrement SL, update DA
-// 3. Encapsulate with outer IPv6+SRH (reuse H.Encaps core functions)
-//
-// Policy headend_entry.mode selects the variant:
-//   H_ENCAPS     -> do_h_encaps_mode_core
-//   H_ENCAPS_RED -> do_h_encaps_mode_core, reduced
-// Returns an XDP action, or ENCAP_BUILT (see b6_first_segment_mode).
-// Same 5-parameter __noinline boundary as end_b6_insert_core; see the
-// comment there.
-static __noinline int end_b6_encaps_core(
-    struct xdp_md *ctx,
-    struct ipv6hdr *ip6h,
-    struct ipv6_sr_hdr *srh,
-    struct sid_aux_entry *aux,
-    __u16 l3_offset)
+// RFC 9800 Sections 4.1.4 and 4.2.4. Only advance the inner DA here.
+// Even if that address is local, it is the first SID of the *outer*
+// policy that may be dispatched next.
+#define B6_NEXT 1
+#define B6_REPLACE 2
+#define B6_ADVANCED 0x41
+#define B6_USE_SRH  0x42
+
+static __always_inline int b6_shift(struct xdp_md *ctx, struct ipv6hdr *ip6h,
+                                    int block, int arg)
 {
-    if (!aux) return xdp_drop_ctx(ctx, STATS_PKT_PARSE_DROP);
-    struct headend_entry *policy = &aux->b6_policy;
+    __u8 *da = (__u8 *)&ip6h->daddr;
+    if (usid_arg_is_zero(da, arg))
+        return B6_USE_SRH;
+    if (ipv6_spend_hop(ip6h) != 0)
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
+    usid_shift(da, block, arg);
+    return B6_ADVANCED;
+}
+
+static __noinline int b6_next(struct xdp_md *ctx, struct ipv6hdr *ip6h,
+                              struct sid_aux_entry *aux)
+{
+    // Like uA, the SID covers both the node and the function.
+    __u8 block = aux->b6_csid.block_len_bytes;
+    __u8 len = aux->b6_csid.csid_len_bytes;
+    if (block == 4 && len == 2)
+        return b6_shift(ctx, ip6h, 4, 8);
+    if (block == 6 && len == 2)
+        return b6_shift(ctx, ip6h, 6, 10);
+    if (block == 4 && len == 4)
+        return b6_shift(ctx, ip6h, 4, 12);
+    return xdp_drop_ctx(ctx, STATS_USID_DROP);
+}
+
+static __always_inline int b6_replace_step(struct xdp_md *ctx, struct ipv6hdr *ip6h,
+    struct ipv6_sr_hdr *srh, __u8 block, int len)
+{
+    void *end = (void *)(long)ctx->data_end;
+    __u8 *da = (__u8 *)&ip6h->daddr;
+    __u8 mask = 16 / len - 1;
+    __u8 idx = da[15] & mask;
+    __u8 sl = srh->segments_left, last = srh->first_segment;
+    if (block < 1 || block > 15 - len)
+        return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
+    if (last >= MAX_SEGMENTS || srh->hdrlen < 2 * (last + 1))
+        return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
+
+    if (!sl) {
+        __u32 c;
+        if (!idx)
+            return XDP_PASS;
+        if (replace_read_csid(srh, end, sl, idx - 1, len, &c))
+            return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
+        if (!c)
+            return XDP_PASS;
+    }
+    if (ip6h->hop_limit <= 1)
+        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
+
+    // Only the block length is needed. The policy bytes are not a uSID
+    // adjacency or an LBS target block.
+    struct sid_aux_entry shape = { .usid.block_len_bytes = block };
+    __u8 exhaust = 0;
+    int step = idx ? replace_advance_in_container(srh, end, da, &shape,
+                                                  len, idx, mask, sl, last, &exhaust)
+                   : replace_cross_container(srh, end, da, &shape,
+                                             len, mask, sl, last, &exhaust);
+    if (step == REPLACE_STEP_COMMITTED) {
+        ip6h->hop_limit--;
+        return B6_ADVANCED;
+    }
+    // R06-R10: the next entry is a full SID, not another packed list.
+    if (step != REPLACE_STEP_EXHAUST || !exhaust ||
+        copy_segment_by_index(da, (void *)srh + 8, end, exhaust - 1))
+        return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
+    srh->segments_left = exhaust - 1;
+    ip6h->hop_limit--;
+    return B6_ADVANCED;
+}
+
+static __noinline int b6_replace(struct xdp_md *ctx, struct ipv6hdr *ip6h,
+    struct ipv6_sr_hdr *srh, struct sid_aux_entry *aux)
+{
+    __u8 block = aux->b6_csid.block_len_bytes;
+    if (aux->b6_csid.csid_len_bytes == 4)
+        return b6_replace_step(ctx, ip6h, srh, block, 4);
+    if (aux->b6_csid.csid_len_bytes == 2)
+        return b6_replace_step(ctx, ip6h, srh, block, 2);
+    return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
+}
+
+// NEXT with an empty Argument follows classic End.B6.Encaps (RFC 8986
+// Section 4.13). REPLACE has its own terminal and SRH advance rules.
+static __always_inline int b6_advance(struct xdp_md *ctx, struct ipv6hdr *ip6h,
+    struct ipv6_sr_hdr *srh, struct sid_aux_entry *aux, struct tailcall_ctx *tctx)
+{
+    __u8 kind = aux->b6_csid.kind;
+    if (kind) {
+        if (kind == B6_REPLACE)
+            return b6_replace(ctx, ip6h, srh, aux);
+        if (kind != B6_NEXT)
+            return xdp_drop_ctx(ctx, STATS_USID_DROP);
+        int action = b6_next(ctx, ip6h, aux);
+        if (action != B6_USE_SRH)
+            return action;
+        usid_count_end(ctx, tctx);
+    }
 
     // --- Phase 1: Endpoint processing ---
     struct endpoint_ctx ectx;
-    int ret = endpoint_init(&ectx, ctx, ip6h, srh, NULL, l3_offset);
+    int ret = endpoint_init(&ectx, ctx, ip6h, srh, NULL, tctx->l3_offset);
 
     if (ret == -1) {
         DEBUG_PRINT("End.B6.Encaps: SL=0, pass to upper layer\n");
@@ -192,6 +279,14 @@ static __noinline int end_b6_encaps_core(
         return xdp_drop_ctx(ctx, STATS_SRH_INVALID_DROP);
     }
 
+    return B6_ADVANCED;
+}
+
+// The inner DA and hop limit are final. Use the same H.Encaps(.Red)
+// builder and local first-segment handling for all three behaviors.
+static __noinline int end_b6_encaps_core(
+    struct xdp_md *ctx, struct headend_entry *policy, __u16 l3_offset)
+{
     // --- Phase 2: H.Encaps on the updated packet ---
     void *data = (void *)(long)ctx->data;
     void *data_end = (void *)(long)ctx->data_end;
@@ -223,21 +318,6 @@ static __noinline int end_b6_encaps_core(
     DEBUG_PRINT("End.B6.Encaps: Encapsulating with outer IPv6+SRH\n");
     return do_h_encaps_mode_core(ctx, &saved_eth, policy, IPPROTO_IPV6, inner_total_len, 0,
                                  reduced, mode, l3_offset);
-}
-
-static __always_inline int process_end_b6_encaps(
-    struct xdp_md *ctx,
-    struct ipv6hdr *ip6h,
-    struct ipv6_sr_hdr *srh,
-    struct sid_function_entry *entry,
-    struct sid_aux_entry *aux,
-    __u16 l3_offset)
-{
-    (void)entry; // unused: End.B6 parameters come from aux (see core comment)
-    int action = end_b6_encaps_core(ctx, ip6h, srh, aux, l3_offset);
-    if (action == ENCAP_BUILT)
-        action = endpoint_run_built_local(ctx, ETH_HLEN);
-    return action;
 }
 
 #endif // SRV6_END_B6_H

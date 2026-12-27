@@ -373,7 +373,7 @@ func newTestVrfServerBridge(hook EvpnBridgeHook) (*VrfServer, *fakeServerBridgeO
 	mgr := vrf.NewManager()
 	var evpn *EvpnCoordinator
 	if hook != nil {
-		evpn = NewEvpnCoordinator(hook, testFacetResolver(mgr), func(int) error { return nil }, zap.NewNop())
+		evpn = NewEvpnCoordinator(hook, testFacetResolver(mgr), func(...int) error { return nil }, zap.NewNop())
 	}
 	s := NewVrfServer(mgr, &fakeProgrammer{}, &fakeVrfDeviceOps{}, &fakeSidTable{}, bindings, bridges, fdb, evpn, nil, nil, nil)
 	s.resolve = fakeResolver

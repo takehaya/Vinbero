@@ -1501,7 +1501,7 @@ plugin store が有効なとき (`settings.cplane_plugins.enabled`、既定) は
 名前は新しい generation の新しい address を得て、その address を plugin に知らせます。古い SID は
 entry と古い VRF の grant と、それを指す経路を持ったまま drain します。古い SID は、plugin の
 どの経路も 30 秒の間それを指さず、change hook がそれ抜きで動いた後か、10 分たった後に消えます。
-10 分たったときは、まだそれを指す経路を先に withdraw します。locator か argument の長さを変える
+10 分たったときは、まだそれを指す経路を先に withdraw します。locator、argument の長さ、CSID flavor のいずれかを変える
 再宣言も同じように handover にします。動いている address の entry の VRF は変わらないので、古い VRF の
 経路の withdraw を相手がまだ処理していない間に届く、古い VRF 宛ての packet は、古い VRF へ
 decap されます。input policy を持つ動いている plugin を登録し直したときも、scope の中の local
@@ -1588,9 +1588,26 @@ map の集合を求め、分岐の合流点では和集合を取ります。BPF 
 semi-trusted 前提の best-effort です。第三者や tenant 提供の ELF を許す運用に広げる場合は、
 integrity map を plugin から参照させない host-owned な grant map など構造的な隔離が要ります。
 
+### plugin の SID を uSID の列に入れる
+
+`LOCAL_SID` の宣言で `LocalSID.CSIDFlavor` に `cplane.CSIDFlavorNext` を指定し、uSID locator を選びます。
+host は block、node、function までの prefix を `sid_function_map` に登録します（F3216 は /64、F4816 は /80、F3232 は /96）。
+残りの bit には後続の C-SID が入るため、`ArgumentLen` は 0 にします。
+endpoint が特定の形式を前提とする場合は、`LocalSID.ExpectedCSIDFormat` に `F3216`、`F4816`、`F3232` のいずれかを指定すると、形式が食い違う宣言を host が登録前に拒否します。
+node と function を取り除くのは [XDP plugin](plugin-sdk.md) です。
+指定を省くと（`CSIDFlavorNone`）、従来どおり argument のない SID は /128 で一致します。
+host が `FeatureLocalSIDCSID`（`input_features` の mask 64）に対応していなければ、Go SDK は transaction を開く前に `ErrNoLocalSIDCSID` を返します。
+
+SID の広告には、`0x8001` など、plugin 自身が claim した codepoint を使います。
+`ADVERTISE` の宣言には host が locator の SID Structure（AL=0）を付けます。
+composition で生の Prefix-SID を送るときは、plugin が同じ SID Structure を明記します。
+host はこの SID に標準の NEXT-C-SID の codepoint を指定すると拒否します。
+[RFC 9800 §6.2 の S12](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.2) に従う対向装置は、block が一致し、残りの領域に収まれば、この SID を container の末尾に追加できます。
+列の途中に置くときは、plugin の動作を知る運用者が明示的に container を組み立てます。
+
 ### 動いている SID の aux と slot の変更
 
-plugin が持っている SID を、名前、locator、argument の長さ、decap VRF を変えずに、aux の
+plugin が持っている SID を、名前、locator、argument の長さ、CSID flavor、decap VRF を変えずに、aux の
 bytes か slot だけを変えて宣言し直すと、host は dispatch entry を消さずに置き換えます。
 新しい aux を別の aux index に書き、decap SID ならその index の grant を書いてから、同じ
 key の entry を新しい slot と aux index に書き換えます。LPM trie の 1 key の書き換えは
@@ -1619,7 +1636,7 @@ aux の bytes か decap の VRF を持つ宣言への置き換えは、そのた
 間に 2 回変えると、index を 3 つ使います。1 秒の間のこのような置き換えの数が空きの index の数を
 超えると、足りない分の宣言は失敗し、古い組のまま
 残ります。再起動の直後に inventory から読んだまま、plugin がまだ宣言し直していない SID は、
-これまでどおり entry を消して作り直します。locator か argument の長さを変える宣言は、store が
+これまでどおり entry を消して作り直します。locator、argument の長さ、CSID flavor のいずれかを変える宣言は、store が
 有効なときは上の decap VRF と同じように名前を新しい address へ handover し、無効なときは entry を
 消して作り直します。
 entry が見つからないか、entry に owner の記録が無いときも作り直します。このときは、参照広告を
@@ -2609,6 +2626,10 @@ plugin 名、SID 名、address、locator 定義と function、slot、aux bytes�
 保存します。`local-sids.version` は inventory の導入済み marker です。
 plugin の manifest や WASM を更新しても、この inventory は置き換えません。
 
+`vinberod` を `CSIDFlavorNext` に対応する前の版に戻すときは、先に plugin がこの
+flavor で宣言した local SID をすべて撤去してください。`local-sids/state.json` に
+`csid_flavor` を含む記録が 1 件でも残っていると、旧版は起動できません。
+
 同じ plugin 名・SID 名・locator の address 構造なら、daemon 再起動後も同じ SID を
 返します。`pin_maps` が無効でも割り当ては維持します。prefix、block / node / function /
 argument の長さ、behavior が変わった locator は拒否します。auto-allocation の範囲変更は
@@ -2626,7 +2647,7 @@ inventory の記録と同じで、pin した map にもその宣言どおりの 
 同じ slot で flavor 無し、この host が割り当てた aux とその中身、aux が要らない宣言なら
 aux 無し) があれば、entry を消さずに引き継ぎ、decap の grant だけを書きます。grant の
 map は pin しないので、再起動の後は空だからです。pin した entry が記録どおりの SID で、
-locator、argument の長さ、decap VRF を変える再宣言は handover になります
+locator、argument の長さ、CSID flavor、decap VRF を変える再宣言は handover になります
 ([data plane 境界と aux](#data-plane-境界と-aux))。それ以外で一致しなければ dispatch を撤去して
 再作成し、この間に短い転送断があります。map の読み取りや VRF の解決、grant の書き込みに
 失敗したときは、何も消さずに宣言を失敗させ、次の再試行で引き継ぎます。この判定は

@@ -18,11 +18,11 @@ type failingAgeOps struct {
 	err error
 }
 
-func (f *failingAgeOps) AgeFdbEntries(uint64, func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {
+func (f *failingAgeOps) AgeFdbEntries(uint64, func(bpf.FdbKey, uint32) bool) ([]bpf.AgedFdbEntry, error) {
 	return nil, f.err
 }
 
-func (f *failingAgeOps) AgeLocalFdbEntries(uint64, func(uint16) bool, func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {
+func (f *failingAgeOps) AgeLocalFdbEntries(uint64, func(uint16) bool, func(bpf.FdbKey, uint32) bool) ([]bpf.AgedFdbEntry, error) {
 	return nil, f.err
 }
 
@@ -49,7 +49,7 @@ type countingFdbMapOps struct {
 	agedLocal     []bpf.AgedFdbEntry // what the local aging calls removed
 }
 
-func (c *countingFdbMapOps) AgeLocalFdbEntries(maxAgeNs uint64, inBD func(uint16) bool, keep func(bpf.FdbKey) bool) ([]bpf.AgedFdbEntry, error) {
+func (c *countingFdbMapOps) AgeLocalFdbEntries(maxAgeNs uint64, inBD func(uint16) bool, keep func(bpf.FdbKey, uint32) bool) ([]bpf.AgedFdbEntry, error) {
 	c.ageLocalCalls++
 	aged, err := c.fakeFdbMapOps.AgeLocalFdbEntries(maxAgeNs, inBD, keep)
 	c.agedLocal = append(c.agedLocal, aged...)

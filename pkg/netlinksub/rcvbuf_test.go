@@ -76,12 +76,6 @@ func TestSubscribeFallsBackWhenTheForceIsRefused(t *testing.T) {
 	}
 }
 
-// unforcedReceiveBuffer are the files whose subscription still asks for its
-// receive buffer without the force. Take a file out once it asks with it.
-var unforcedReceiveBuffer = map[string]bool{
-	"pkg/netlinkwatch/fdb_watcher.go": true,
-}
-
 // Every subscription that asks for a receive buffer asks past rmem_max when
 // the process may, and without the force when that is refused: the library's
 // options are built in a function that netlinksub.Subscribe calls and set
@@ -98,7 +92,7 @@ func TestSubscriptionsForceTheReceiveBuffer(t *testing.T) {
 			}
 			rel, _ := filepath.Rel(root, path)
 			rel = filepath.ToSlash(rel)
-			if unforcedReceiveBuffer[rel] || strings.HasPrefix(rel, "pkg/netlinksub/") {
+			if strings.HasPrefix(rel, "pkg/netlinksub/") {
 				return nil
 			}
 			f, err := parser.ParseFile(fset, path, nil, 0)

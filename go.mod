@@ -78,6 +78,12 @@ require (
 //     peer that is shut down is not waited for;
 //   - canonical MUP ISD encoding, preservation of non-transitive extended
 //     communities on removal of a route target, literal MRT directories
-//     and opaque SR Policy lists for unsupported segment types.
+//     and opaque SR Policy lists for unsupported segment types;
+//   - OPEN connection cleanup, locking during collision resolution and
+//     Cease on peer removal before Established;
+//   - withdrawal of stale routes after a Router ID change, EVPN MAC index
+//     cleanup and single-active decoding, and race-free tunnel sub-TLV encoding;
+//   - a peer's withdrawals still reach the RIB when the same UPDATE hits the
+//     prefix limit, and a deleted RPKI server stops reconnecting at once.
 // If these land in upstream gobgp the replace directive can be dropped.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.2
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.3

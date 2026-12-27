@@ -35,8 +35,7 @@
 //                       ^ replaced from SegList[SL][Idx']  (Idx' = Idx-1)
 //
 // Differences from the RFC pseudocode, shared with the rest of this
-// codebase: no ICMPv6 generation (R03/R14 and hop-limit exhaustion are
-// silent drops), and the segment list is bounded both by MAX_SEGMENTS
+// codebase: R03/R14 drop silently. The segment list is bounded by MAX_SEGMENTS
 // and by the declared Hdr Ext Len -- data_end alone is not enough,
 // because payload bytes follow the SRH and an inflated Last Entry would
 // otherwise let them be read as C-SIDs.
@@ -240,6 +239,8 @@ static __always_inline int replace_exhaust_container(
     if (copy_segment_by_index(da, seg_base, data_end, nsl) != 0)
         return xdp_drop_ctx(ctx, STATS_REPLACE_CSID_DROP);
     srh->segments_left = nsl;
+    if (ip6h->hop_limit <= 1)
+        return csid_hop_expired(ctx, l3_offset, is_endx ? 0 : aux->l3vrf.vrf_ifindex);
     ip6h->hop_limit--;
     // PSP inserted after R09 (RFC 9800 Sec.4.2.8) runs first --
     // it is this entry's own obligation and must not be skipped
@@ -272,7 +273,6 @@ enum replace_step_result {
 
 // R01-R11 & R19-R21: walk within the current container (idx != 0).
 static __always_inline int replace_advance_in_container(
-    struct ipv6hdr *ip6h,
     struct ipv6_sr_hdr *srh,
     void *data_end,
     __u8 *da,
@@ -296,7 +296,6 @@ static __always_inline int replace_advance_in_container(
     }
     // R19-R21: replace the C-SID part of the DA in place (or, for
     // End.LBS/End.XLBS, compose it on the target block).
-    ip6h->hop_limit--;
     if (replace_commit_csid(data_end, da, aux, c, idx, csid_bytes, idx_mask) != 0)
         return REPLACE_STEP_DROP;
     return REPLACE_STEP_COMMITTED;
@@ -319,7 +318,6 @@ static __always_inline int replace_is_zero_container(
 
 // R12-R18: cross into the next packed container (idx == 0).
 static __always_inline int replace_cross_container(
-    struct ipv6hdr *ip6h,
     struct ipv6_sr_hdr *srh,
     void *data_end,
     __u8 *da,
@@ -350,7 +348,6 @@ static __always_inline int replace_cross_container(
         return REPLACE_STEP_DROP;
     }
     srh->segments_left = nsl;
-    ip6h->hop_limit--;
     if (replace_commit_csid(data_end, da, aux, c, idx, csid_bytes, idx_mask) != 0)
         return REPLACE_STEP_DROP;
     return REPLACE_STEP_COMMITTED;
@@ -379,11 +376,11 @@ static __always_inline int replace_step_container(
     __u8 exhaust_sl = 0;
     int step;
     if (idx != 0)
-        step = replace_advance_in_container(ip6h, srh, data_end, da, aux,
+        step = replace_advance_in_container(srh, data_end, da, aux,
                                             csid_bytes, idx, idx_mask, sl, last,
                                             &exhaust_sl);
     else
-        step = replace_cross_container(ip6h, srh, data_end, da, aux,
+        step = replace_cross_container(srh, data_end, da, aux,
                                        csid_bytes, idx_mask, sl, last,
                                        &exhaust_sl);
     if (step == REPLACE_STEP_COMMITTED)
@@ -433,7 +430,7 @@ static __always_inline int process_end_replace_core(
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))
             return USID_RET_USD_NOSRH;
-        return XDP_PASS;
+        return endpoint_nosrh_not_decapsulated(ctx, inner_proto, l3_offset);
     }
 
     void *srh_ptr = (void *)(ip6h + 1);
@@ -458,17 +455,15 @@ static __always_inline int process_end_replace_core(
             return term_action;
     }
 
-    // The sequence advances: this node is a hop and spends a hop limit
-    // (same convention as endpoint_common_processing: exhaustion is a
-    // silent drop, no ICMPv6).
-    if (ip6h->hop_limit <= 1)
-        return xdp_drop_ctx(ctx, STATS_HOP_LIMIT_DROP);
-
     int step_action = XDP_DROP;
     if (replace_step_container(ctx, ip6h, srh, data_end, da, entry, aux,
                                is_endx, csid_bytes, idx, idx_mask, sl, last,
                                l3_offset, &step_action))
         return step_action;
+
+    if (ip6h->hop_limit <= 1)
+        return csid_hop_expired(ctx, l3_offset, is_endx ? 0 : aux->l3vrf.vrf_ifindex);
+    ip6h->hop_limit--;
 
     // PSP (the R20 insertion point) runs before the local re-dispatch for
     // the same reason as in the R09 branch above: the pop is this entry's

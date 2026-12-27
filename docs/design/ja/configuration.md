@@ -396,7 +396,7 @@ controller、build の toolchain、host で値は変わるので、実際の値�
 
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
-| `ro_enforce` | string | `warn` | `PluginRegister` が、validator の見つけた書き込みをどう扱うか。`warn` は log に出して登録を続けるが、`BPF_F_RDONLY_PROG` を持つ共有の読み取り専用 map 24 個への書き込みは kernel が拒否するので、読み込めるのは `headend_l2_ext_map` と、[plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-map) に並ぶ helper 経由の書き込みだけです。integrity map (`sid_function_map`、`sid_aux_map`、`tailcall_ctx_map`、`fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`esi_peer_map`、`mup_uplink_v4_map`、`mup_uplink_v6_map`、`sr_policy_map` と dispatch の PROG_ARRAY 4 つ) への書き込みは、このキーによらず拒否します。`enforce` はどちらの登録も拒否します。空の値は warning を出さずに `warn` として扱い、それ以外の値は warning を出して `warn` として扱います |
+| `ro_enforce` | string | `warn` | `PluginRegister` が、validator の見つけた書き込みをどう扱うか。`warn` は log に出して登録を続けるが、`BPF_F_RDONLY_PROG` を持つ共有の読み取り専用 map 25 個への書き込みは kernel が拒否するので、読み込めるのは `headend_l2_ext_map` と、[plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-map) に並ぶ helper 経由の書き込みだけです。integrity map (`sid_function_map`、`sid_aux_map`、`tailcall_ctx_map`、`fdb_map`、`bd_peer_map`、`bd_peer_reverse_map`、`esi_peer_map`、`mup_uplink_v4_map`、`mup_uplink_v6_map`、`sr_policy_map` と dispatch の PROG_ARRAY 4 つ) への書き込みは、このキーによらず拒否します。`enforce` はどちらの登録も拒否します。空の値は warning を出さずに `warn` として扱い、それ以外の値は warning を出して `warn` として扱います |
 
 `vinbero plugin validate` は、このキーによらず常に `enforce` として報告します ([plugin-sdk.md](plugin-sdk.md#kernel-が拒否する-ro-map))。
 

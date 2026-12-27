@@ -5,11 +5,13 @@ import (
 	"net"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
+	"golang.org/x/sys/unix"
 )
 
 // The MACs learned on a lost port are withdrawn from every sink and released
@@ -126,5 +128,59 @@ func TestForgetPortMACsAsksForARetryWithoutTheBridgeFDB(t *testing.T) {
 	}
 	if !slices.Equal(ops.onPort[5], []bpf.FdbKey{k}) || len(sink.events) != 0 {
 		t.Errorf("left %+v, sink events %+v; want the entry kept and nothing withdrawn", ops.onPort[5], sink.events)
+	}
+}
+
+// The scan of fdb_map for a lost port runs without localMu: a bridge
+// notification is learned during it rather than after it.
+func TestForgetPortMACsLearnsDuringItsScan(t *testing.T) {
+	w, ops := newSinkTestWatcher(&fakeMACSink{})
+	ops.onPort = map[uint32][]bpf.FdbKey{5: {{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 1}}}}
+	learned := net.HardwareAddr{2, 0, 0, 0, 0, 9}
+	ops.findHook = func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			w.handleNeighUpdate(bridgeUpdate(unix.RTM_NEWNEIGH, learned, netlink.NUD_REACHABLE))
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("a bridge notification waited for the scan of fdb_map")
+		}
+	}
+	n, err := w.ForgetPortMACs(func(oif uint32) bool { return oif == 5 })
+	if n != 1 || err != nil {
+		t.Fatalf("ForgetPortMACs = %d, %v; want 1, nil", n, err)
+	}
+	if !slices.Contains(ops.created, learned.String()) {
+		t.Errorf("learned %v, want %s", ops.created, learned)
+	}
+}
+
+// A port can recover while the bridge dump or the unlocked scan is in
+// progress. The empty dump predates both updates on that port.
+func TestForgetPortMACsKeepsUpdatesSinceBridgeDumpStarted(t *testing.T) {
+	sink := &fakeMACSink{}
+	w, ops := newSinkTestWatcher(sink)
+	old := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 1}}
+	refreshed := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 2}}
+	learned := bpf.FdbKey{BdId: 100, Mac: [6]byte{2, 0, 0, 0, 0, 3}}
+	ops.onPort = map[uint32][]bpf.FdbKey{5: {old, refreshed}}
+	ops.lastSeen = make(map[bpf.FdbKey]uint64)
+	w.neighList = func(int, int) ([]netlink.Neigh, error) {
+		ops.lastSeen[refreshed] = bpf.CurrentKtimeNs()
+		return nil, nil
+	}
+	ops.findHook = func() {
+		ops.onPort[5] = append(ops.onPort[5], learned)
+		ops.lastSeen[learned] = bpf.CurrentKtimeNs()
+	}
+	n, err := w.ForgetPortMACs(func(port uint32) bool { return port == 5 })
+	if err != nil || n != 1 || !slices.Equal(ops.onPort[5], []bpf.FdbKey{refreshed, learned}) {
+		t.Fatalf("removed %d, error %v, remaining %v", n, err, ops.onPort[5])
+	}
+	if len(sink.events) != 1 || sink.events[0].mac != net.HardwareAddr(old.Mac[:]).String() || sink.events[0].added {
+		t.Fatalf("want only the stale MAC withdrawn, got %+v", sink.events)
 	}
 }

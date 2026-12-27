@@ -756,6 +756,15 @@ func CheckAdvertisedBehavior(r AdvertisedRoute, claimed []uint16) error {
 		r.Family, r.Prefix, b, claims)
 }
 
+// CheckNextSIDBehavior checks advertisements of NEXT local SIDs in the
+// daemon and harness. The family default cannot stand in for a claim.
+func CheckNextSIDBehavior(r AdvertisedRoute, claimed []uint16) error {
+	if !slices.Contains(claimed, r.EndpointBehavior) || isStandardCSIDBehavior(r.EndpointBehavior) {
+		return fmt.Errorf("advertise: NEXT local SID %s requires the plugin's own claimed behavior, got 0x%04X", r.SRv6SID, r.EndpointBehavior)
+	}
+	return nil
+}
+
 // DecodeAdvertisedRoute converts a plugin's declaration into the internal
 // form.
 func DecodeAdvertisedRoute(in *v1.PluginAdvertisedRoute) (AdvertisedRoute, error) {

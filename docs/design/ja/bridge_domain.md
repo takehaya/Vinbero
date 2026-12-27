@@ -207,23 +207,43 @@ End.DT2 が remote の MAC を学習するには、フレームの外側の送�
 EVPN の peer では、RT2 が広告した SRv6 SID から locator の base を求め、逆引きの key として書き込みます。
 SID Structure がないときは /48 の locator とみなします。
 RT3 は flood slot だけを用意し、逆引きの key は書きません。
+End.DT2M は、この PE と BD の Ethernet Segment を共有する PE からは学習しません。そのフレームはその segment 上のホストから来た可能性があり、そのホストはここではローカルだからです。
+End.DT2M は、そのような PE からは MAC を学習しません。
+RT2 を送らない operator の peer の背後にいる single-homed のホストは、End.DT2 を通って届いた unicast のフレームからだけ学習し、それまではそのホスト宛てのフレームは flood されます。
 
 End.DT2 で MAC を学習するには、送信側の PE で `source_locator` と `default_locator` の base を揃えます。
 異なる場合も、vinberod は警告を出したうえで経路を広告できます。
 受信側では、フレームの送信元が逆引きの key と一致しなくても、RT2 で受けた MAC を FDB に登録できます。
 
+### コアから届くフレームに回線の tag を付ける
+
+local エントリーは、MAC がいる回線の VLAN も記録します。場所は、remote エントリーが `peer_index` を置く 2 byte です (untagged の回線や回線が無いときは 0)。
+XDP の学習は、フレームが入ってきた回線の VLAN を書き、ホストが同じポートの別の回線へ移ると書き直します。知らせるのは別のポートへの移動だけです。広告する MAC は変わらないからです。
+tc mode の bridge からの学習、MAC の引継ぎ、`FdbCreate` による static エントリーの作成では、ポートと BD だけが分かります。
+そのポートにその BD の回線が 1 つだけあれば、その回線の VLAN を記録します。回線がない場合や複数ある場合は 0 を記録します。
+bridge の FDB を読み直すときも同じです。たとえば、その BD の回線が VLAN 200 の 1 つだけなら、そのポートで tag なしのフレームを送るホストにも、bridge から学習したエントリーは VLAN 200 を使います。
+以前の版が書いたエントリーの値は 0 です。動的なエントリーは XDP が学習するか、bridge の FDB を読み直すと更新されます。static エントリーに回線の変更を反映するには、エントリーを書き直してください。
+
+End.DT2U と、FDB に当たったときの End.DT2M は、tag の無いフレームを VLAN が 0 でない local エントリーへ送るとき、`{port, VLAN}` がまだその BD の回線であれば、redirect の前にその VLAN と優先度 0 の 802.1Q の tag を付けます。
+これで、`{port, VLAN}` の回線の先のホストが、ほかの PE が tag 無しで送るフレームを受け取れます。非対称 IRB で route したフレーム (入口の PE を tag 無しで出ます) や、ほかの PE の BD の untagged の回線から来たフレームがそれにあたります。
+tag は回線のもので、それを知っているのは回線がある PE だけです。RFC 7432 の 6.1 節も、VLAN の変換をフレームを届ける PE に置いています。
+tag の付いたフレームはそのまま送ります。tag を取り除いたり置き換えたりはしないので、別の VLAN の回線から来たフレームは、これまでどおりその VLAN のままです。
+FDB に無くて flood するフレームと、XDP が 1 つの PE の回線の間で転送するフレームには tag を付けません。
+回線の tag の種類は記録しないので、802.1ad や QinQ のフレームを受ける回線にも 802.1Q の tag を付けます。
+untagged の回線では End.DT2U の比較が 1 つ増えます。tag を付けるときは回線の lookup が 1 回増えます。
+
 ### 学習の保護
 
-XDP のローカル学習はリモートエントリを上書きしません。End.DT2で「このMACはPE3の先にいる」と学習した内容が、H.Encaps.L2側のローカル学習で壊されることを防ぎます。local の frame はリモートエントリの経過時間も更新しないので、この PE に移ってきたホストの frame が、core から学習したリモートエントリを生かし続けることはありません。xdp モードの BD では学習で置き換えられない MAC の通知で、tc モードの BD では bridge の通知で control plane が MAC を引き継ぎます。そうでなければエントリは ageing で消え (`fdb_aging_seconds` が 0 より大きいとき)、ホストの次の frame で local として学習されます。group bit の立った送信元 MAC (broadcast と multicast) は 1 台のホストを指さないので、local でも core からでも学習せず、group MAC 宛ての frame は FDB を引かずに flood します。tc モードの BD の kernel の bridge が port で学習したと通知した MAC は、End.DT2 が学習したリモートエントリを置き換え、受信した RT2 のエントリにも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。
+XDP のローカル学習はリモートエントリを上書きしません。End.DT2で「このMACはPE3の先にいる」と学習した内容が、H.Encaps.L2側のローカル学習で壊されることを防ぎます。local の frame はリモートエントリの経過時間も更新しないので、この PE に移ってきたホストの frame が、core から学習したリモートエントリを生かし続けることはありません。xdp モードの BD では学習で置き換えられない MAC の通知で、tc モードの BD では bridge の通知で control plane が MAC を引き継ぎます。そうでなければエントリは ageing で消え (`fdb_aging_seconds` が 0 より大きいとき)、ホストの次の frame で local として学習されます。`fdb_aging_seconds: 0` ではリモートエントリは ageing で消えません。control plane が MAC を引き継ぐか、背後の peer と一緒に消すか、別の PE の RT2 が置き換えるまで残り、その間は BD の `max_learned_macs` の枠を 1 つ使います。リモートエントリで埋まった BD は新しい local の MAC を `fdb_map` に取り込まず、xdp モードの BD ではその MAC 宛ての frame が flood され、どちらのモードでもその RT2 は出ません。group bit の立った送信元 MAC (broadcast と multicast) は 1 台のホストを指さないので、local でも core からでも学習せず、group MAC 宛ての frame は FDB を引かずに flood します。tc モードの BD の kernel の bridge が port で学習したと通知した MAC は、End.DT2 が学習したリモートエントリを置き換え、受信した RT2 のエントリにも MAC Mobility で代わります ([srv6_bgp.md](./srv6_bgp.md#mac-mobility) を参照)。
 
 ### bridge の local エントリーと ageing
 
 tc モードの BD では、kernel の bridge の FDB を `fdb_map` に写し、EVPN の自動広告では RT2 にします。
 
 - bridge の port の MAC と bridge 自身の MAC は `fdb_map` には写しますが、RT2 にはしません。decap したフレームは bridge の送信経路に redirect されるので、host には届かないためです。`bridge fdb add MAC dev tap0 master` のように operator が port に置いた MAC は RT2 にします
-- bridge が持っている MAC の寿命は kernel が決めます。`settings.fdb_aging_seconds` の ageing は、bridge が持っている local MAC を消しません。`ageing_time` で消えたときの通知で withdraw します。static エントリーも bridge が消すまで残ります
-- XDP が直近 30 秒以内に見ている MAC は、bridge が ageing で消しても `fdb_map` にも RT2 にも残します。ホストが remote とだけ通信していると bridge からは見えないためです。XDP からも見えなくなると ageing で消えます
-- それより長く静かだった MAC は bridge の ageing で RT2 を取り下げます。XDP がまた学習すると、ageing の周期ごとに RT2 に戻します
+- どちらの ageing 処理でも、bridge が `fdb_map` と同じ port に持つ local MAC は残します。ホストが別の bridge port に移ると、XDP が移動先の port を監視していなくても、古い entry は通常どおり ageing で消え、RT2 も取り下げます。bridge が MAC を学習し直すか、vinberod が FDB を replay すると、再び RT2 を広告できます。
+- bridge が MAC の期限切れを通知しても、直近 30 秒以内に `fdb_map` の entry が更新されていれば、entry と RT2 を残します。XDP を通して remote とだけ通信するホストは bridge から見えないためです。bridge の FDB を replay したときも時刻を更新します。その後に更新がなければ ageing で消えます。
+- 同じ port にある、最後の更新から 30 秒を過ぎた entry は、bridge が期限切れを通知すると RT2 を取り下げます。XDP がまた学習すると、次の ageing の周期で RT2 に戻します。
 - ホストが別の port に移り、remote とだけ通信していると、XDP は `fdb_map` の entry を新しい port に書き換えますが、bridge は古い port に MAC を持ったままです。古い port の MAC を bridge が消しても (port の down や ageing)、`fdb_map` の entry は新しい port にあるので残し、RT2 も取り下げません
 
 どちらのモードの BD でも、RT2 を広告した MAC が `fdb_map` の local エントリーでなくなったときは、次の周期（`fdb_aging_seconds: 0` なら 30 秒ごと、そうでなければ `fdb_aging_seconds` ごと）に RT2 を取り下げます。ホストが別の PE に移り、core から届いたフレームで data plane がその MAC を remote として学習し直したときや、受信した RT2 がその MAC を書き換えたときです。どちらも通知を出さず、local の ageing は remote のエントリーを見ないためです。ageing で消えた remote のエントリーも、その MAC の RT2 が残っていれば取り下げます。

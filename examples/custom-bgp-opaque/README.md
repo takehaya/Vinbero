@@ -37,3 +37,5 @@ sudo ./setup.sh
 sudo ./test.sh
 sudo ./teardown.sh
 ```
+
+The XDP plugin and the controller share the layout of the aux payload (`struct plugin_opaque_session_aux` in `sdk/examples/plugin-opaque-session/plugin.c`, `EncodeAux` in `sdk/examples/cplane-opaque-session/controller.go`), and both carry schema version 2. A change to one needs the other built again with the same version: the endpoint accepts only that version.

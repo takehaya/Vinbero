@@ -58,6 +58,9 @@ enum Srv6LocalAction {
   SRV6_LOCAL_ACTION_END_LBS_REPLACE = 102; // End.LBS with REPLACE-CSID (RFC 9800 Sec.7.1.2)
   SRV6_LOCAL_ACTION_END_XLBS_REPLACE = 103; // End.XLBS with REPLACE-CSID (RFC 9800 Sec.7.2.2)
   SRV6_LOCAL_ACTION_END_T_REPLACE = 104; // End.T with REPLACE-CSID (RFC 9800 Sec.4.2; VRF-bound FIB)
+  // Both use End.B6.Encaps (slot 11). The aux selects the C-SID behavior.
+  SRV6_LOCAL_ACTION_END_B6_ENCAPS_NEXT = 105; // RFC 9800 Sec.4.1.4-5
+  SRV6_LOCAL_ACTION_END_B6_ENCAPS_REPLACE = 106; // RFC 9800 Sec.4.2.4-5
 }
 
 // Srv6ProxyInnerType is the service-programming proxy INNER-TYPE

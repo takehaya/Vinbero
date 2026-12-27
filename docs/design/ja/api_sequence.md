@@ -449,9 +449,11 @@ sequenceDiagram
 
 **ユースケース:** ドメイン境界でのSRv6ポリシーの切り替え（inter-domain SRv6）
 
-挿入した SRH は、その前に置かれた SRH の次の segment で終わります。policy は PSP なしで終えてもかまいません。Segments Left 0 の SRH の後ろに別の SRH がある packet を受けた SID は、RFC 8986 Sec.4.1 が次の header へ進むとおり、使い終えた SRH を除いて後ろの SRH を処理します。そのため、挿入した policy の最後の segment は End.DT4 でも、元の SRH に沿って進む End でもかまいません。network から届いた packet でも、この node の End や uN の shift が渡した packet でも同じです。除くのは使い終えた SRH 1 つで、その後ろの 2 つ目は SID の behavior に任せます。Segments Left 0 でも DA に segment が残りうる C-SID の behavior (uN、uA、uT、REPLACE-CSID) と plugin の SID には、届いたままの packet を渡すので、これらで終わる policy は PSP で終えます。
+挿入した SRH は、その前に置かれた SRH の次の segment で終わります。policy は PSP なしで終えてもかまいません。Segments Left 0 の SRH の後ろに別の SRH がある packet を受けた SID は、RFC 8986 Sec.4.1 が次の header へ進むとおり、使い終えた SRH を除いて後ろの SRH を処理します。そのため、挿入した policy の最後の segment は End.DT4 でも、元の SRH に沿って進む End でもかまいません。network から届いた packet でも、この node の End や uN の shift が渡した packet でも同じです。除くのは使い終えた SRH 1 つで、その後ろの 2 つ目は SID の behavior に任せます。uB6 は先頭の SRH で処理する C-SID が残っていないことを確かめてから、その SRH を除きます。ほかの C-SID の behavior (uN、uA、uT、REPLACE-CSID) と plugin の SID には、届いたままの packet を渡すので、これらで終わる policy は PSP で終えます。
 
 作成時の検査: End.B6 は 1〜9 個の segment と `H_INSERT` か `H_INSERT_RED`、End.B6.Encaps は 1〜10 個の segment と `H_ENCAPS` か `H_ENCAPS_RED` だけを受け付ける (`UNSPECIFIED` は `H_INSERT` / `H_ENCAPS` として動く)。segment が無い、多すぎる、または action が実行しない mode の SID は data plane がすべての packet を捨てるか別の mode で動くので、作成を失敗させる。End.DX2 も同じ理由で 0 でない `oif` を必須とする。End.B6.Encaps は `src_addr` を外側の IPv6 header の送信元に書くので、IPv6 address (`::` 以外) を必須とする。End.B6 の insert は `src_addr` を読まないので、省略してよい。最初の segment は外側の宛先なので IPv6 address でなければならず、IPv4、IPv4-mapped、`::`、zone 付きの address を拒否する。2 番目以降の segment は SRH の中だけを運ばれ、128 bit が IPv4-mapped address に見える packed REPLACE-C-SID container でもよいので、IPv4、`::`、zone 付きの address だけを拒否する。`Get` と `List` はそうした container を IPv4-mapped の形 (`::ffff:0.3.0.2`) で返し、`Create` はそれをそのまま受け付ける。End.AS と End.M.GTP6.D の segment も同じ規則に従う。
+
+[圧縮した SID 列の binding SID (uB6)](usid.md) を作るには、`END_B6_ENCAPS_NEXT` または `END_B6_ENCAPS_REPLACE` を選び、End.B6.Encaps と同じ項目で policy を指定します。prefix と長さはそれぞれ uA、End(REPLACE) と同じです。`locator_ref` を渡して function を割り当てることもできます。Get と List は指定した action と、bit 単位の block 長、C-SID 長を返します。
 
 ---
 
@@ -558,7 +560,7 @@ sequenceDiagram
 ```
 
 `fdb_map` の値は `fdb_entry` です。`is_remote` が転送先の種類を選び、どちらもフレームが届く前から学習または設定できます (`FdbCreate`、BGP RT2、control-plane plugin)。
-- `is_remote=0`: ローカルの port `oif` (H.Encaps.L2 や FDBWatcher が学習したもの、`FdbCreate` が書いたもの)
+- `is_remote=0`: ローカルの port `oif` (H.Encaps.L2 や FDBWatcher が学習したもの、`FdbCreate` が書いたもの) と、`peer_index` の場所に置くその先の回線の VLAN ([bridge_domain.md](bridge_domain.md#コアから届くフレームに回線の-tag-を付ける))
 - `is_remote=1`: `peer_index` (外側送信元が `bd_peer_reverse_map` に一致したときに End.DT2 が学習したもの、BGP RT2 や plugin が書いたもの)。EVPN peer では、service SID を locator 長でマスクしたアドレス (SID に使える構造が無ければ `/48`) を reverse map のキーにするため、SID の locator の外から送信する PE は一致しません。`BdPeerCreate` は `remote_src_addr` を登録し、省略時は `src_addr` を使います。
 
 ローカル・リモートとも、新しい動的 entry には BD の学習上限 (`settings.l2.bridge_domains[].max_learned_macs`) の空きが要ります。上限に達すると、新しい MAC からのフレームは転送しますが MAC は学習せず、その MAC 宛てのフレームは flood します。End.DT2 は plugin 所有の peer (owner tag が `plugin:` で始まる) を学習しません。この除外は peer の dispatch 先ではなく owner tag で決まるため、plugin slot を使う operator の peer からは学習します。
