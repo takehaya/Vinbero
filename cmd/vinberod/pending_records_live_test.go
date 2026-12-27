@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -393,5 +394,42 @@ func TestConfigNamingAPendingRecordStopsTheStart(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("start = %v, want it stopped with %s", err, name)
 		}
+	}
+}
+
+// A saved group that a waiting range of the config names cannot be changed
+// or deleted while the range waits: GoBGP does not have the range to check
+// the group against, and a group the range does not fit would stop the next
+// start. After the refusal the next start works and installs the range.
+func TestGroupOfAWaitingConfigRangeIsNotChanged(t *testing.T) {
+	ctx := context.Background()
+	res, _ := resourceManagerAt(t, `{"vrfs":[],"bridges":[],
+"runtime_bgp_peer_groups":[{"name":"live","default_import_action":"reject","families":["ipv6_unicast"]}],
+"runtime_bgp_dynamic_neighbors":[{"prefix":"127.0.0.16/28","peer_group":"gone","allow_open_import":true}]}`)
+	cfg := &config.Config{BGP: config.BGPConfig{
+		DynamicNeighbors: []config.BGPDynamicNeighborConfig{{Prefix: "127.0.0.0/24", PeerGroup: "live"}},
+	}}
+	hub, srv, _, _ := pendingLiveSpeaker(t, cfg, res)
+	if _, err := srv.DynamicNeighborDelete(ctx, connect.NewRequest(&v1.DynamicNeighborDeleteRequest{Prefix: "127.0.0.16/28"})); err != nil {
+		t.Fatal(err)
+	}
+	open := &v1.BgpPeerGroupConfig{Name: "live", Families: []string{"ipv6_unicast"}}
+	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{PeerGroup: open})); connect.CodeOf(err) != connect.CodeFailedPrecondition ||
+		!strings.Contains(err.Error(), "range 127.0.0.0/24 of the config, which waits") {
+		t.Fatalf("put of the group of a waiting config range = %v, want it refused, naming the range", err)
+	}
+	if _, err := srv.PeerGroupDelete(ctx, connect.NewRequest(&v1.PeerGroupDeleteRequest{Name: "live"})); connect.CodeOf(err) != connect.CodeFailedPrecondition ||
+		!strings.Contains(err.Error(), "which waits") {
+		t.Fatalf("delete of the group of a waiting config range = %v, want it refused, naming the range", err)
+	}
+	if err := hub.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	hub, srv, _, _ = pendingLiveSpeaker(t, cfg, res)
+	if ranges, err := hub.ListDynamicNeighbors(ctx); err != nil || len(ranges) != 1 {
+		t.Fatalf("ranges after the restart = %v, %v; want the range of the config", ranges, err)
+	}
+	if _, err := srv.PeerGroupPut(ctx, connect.NewRequest(&v1.PeerGroupPutRequest{PeerGroup: open})); !errors.Is(err, bgp.ErrDynamicNeighborOpenImport) {
+		t.Errorf("put of the group of an installed range without import protection = %v, want %v", err, bgp.ErrDynamicNeighborOpenImport)
 	}
 }

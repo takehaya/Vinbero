@@ -59,6 +59,9 @@ func (s *BgpPeerServer) PeerGroupPut(ctx context.Context, req *connect.Request[v
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
 			fmt.Errorf("peer group %q is declared in config; update vinbero.yml instead", pg.Name))
 	}
+	if err := s.refuseGroupOfWaitingRangeLocked(pg.Name); err != nil {
+		return nil, err
+	}
 	if err := s.checkAuthRefsLocked(pg.Auth); err != nil {
 		return nil, err
 	}
@@ -108,6 +111,9 @@ func (s *BgpPeerServer) PeerGroupDelete(ctx context.Context, req *connect.Reques
 	prev, ok := s.runtimePeerGroups[name]
 	if !ok {
 		return nil, connect.NewError(connect.CodeNotFound, fmt.Errorf("peer group %q not found", name))
+	}
+	if err := s.refuseGroupOfWaitingRangeLocked(name); err != nil {
+		return nil, err
 	}
 	if ref := s.peerGroupReferencedByLocked(name); ref != "" {
 		return nil, connect.NewError(connect.CodeFailedPrecondition,
@@ -279,6 +285,21 @@ func (s *BgpPeerServer) DynamicNeighborList(_ context.Context, _ *connect.Reques
 		return cmp.Compare(a.GetPeerGroup(), b.GetPeerGroup())
 	})
 	return connect.NewResponse(&v1.DynamicNeighborListResponse{DynamicNeighbors: out}), nil
+}
+
+// refuseGroupOfWaitingRangeLocked refuses a change of a peer group that a
+// waiting range of the config names. GoBGP does not have the range, so it
+// cannot check the group against it, and a group the range does not fit
+// would stop the next start, which preflights every range of the config.
+// The walk is over the pending and waiting ranges only.
+func (s *BgpPeerServer) refuseGroupOfWaitingRangeLocked(name string) error {
+	for prefix, reason := range s.pendingDynamicNeighbors {
+		if dn, ok := s.configDynamicNeighbors[prefix]; ok && dn.PeerGroup == name {
+			return connect.NewError(connect.CodeFailedPrecondition,
+				fmt.Errorf("peer group %q is named by the dynamic neighbor range %s of the config, which waits (%s); give the pending record it waits for back what it names, or delete that record, then restart before changing the group", name, prefix, reason))
+		}
+	}
+	return nil
 }
 
 func (s *BgpPeerServer) lookupPeerGroupLocked(name string) (bgp.PeerGroupConfig, bool) {
