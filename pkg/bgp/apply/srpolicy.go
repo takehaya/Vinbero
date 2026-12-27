@@ -192,9 +192,10 @@ type srPolicyTable struct {
 	// Graceful restart state (see restart_srpolicy.go): while retaining is true,
 	// gc does not delete or recycle retained policy IDs, and ensureState adopts
 	// saved IDs from retainedIDs before allocating fresh ones.
-	retaining      bool
-	retainedIDs    map[policyKey]uint32
-	retainedMapIDs map[uint32]struct{}
+	retaining        bool
+	inventoryPending bool // retry a partial inventory at the next restart sweep
+	retainedIDs      map[policyKey]uint32
+	retainedMapIDs   map[uint32]struct{}
 	// earlierMaxID is the highest id the earlier run may have used, as
 	// graceful restart found it (initGracefulRestart): ids above it are this
 	// run's.

@@ -17,7 +17,7 @@ type SRPolicyIDStore interface {
 	SaveSRPolicyIDs(map[string]uint32) error
 }
 
-// srPolicyInventory lists every policy_id currently present in sr_policy_map.
+// srPolicyInventory lists IDs from both policy maps, including partial results on error.
 // *bpf.MapOperations satisfies it.
 type srPolicyInventory interface {
 	ListSRPolicyIDs() ([]uint32, error)
@@ -131,7 +131,9 @@ func (t *srPolicyTable) initGracefulRestart(store SRPolicyIDStore, retain bool) 
 		t.retainedIDs = make(map[policyKey]uint32)
 		t.retainedMapIDs = make(map[uint32]struct{})
 		t.loadSavedIDsLocked(store)
-		t.inventoryRetainedMapIDsLocked()
+		if err := t.inventoryRetainedMapIDsLocked(); err != nil {
+			t.logger.Warn("graceful restart: incomplete SR Policy inventory, retrying at sweep", zap.Error(err))
+		}
 		t.earlierMaxID = t.nextID
 		t.logger.Info("graceful restart: retaining SR Policy IDs until sweep",
 			zap.Int("saved_ids", len(t.retainedIDs)),
@@ -172,25 +174,23 @@ func (t *srPolicyTable) loadSavedIDsLocked(store SRPolicyIDStore) {
 	}
 }
 
-func (t *srPolicyTable) inventoryRetainedMapIDsLocked() {
+func (t *srPolicyTable) inventoryRetainedMapIDsLocked() error {
 	inv, ok := t.mapOps.(srPolicyInventory)
 	if !ok {
-		return
+		return nil
 	}
 	ids, err := inv.ListSRPolicyIDs()
-	if err != nil {
-		t.logger.Warn("graceful restart: list sr_policy_map IDs; unreferenced entries may remain", zap.Error(err))
-		return
-	}
+	t.inventoryPending = err != nil
 	for _, id := range ids {
-		if id == 0 {
+		// On retry, replay may already have claimed or created this row.
+		if id == 0 || t.byID[id] != nil {
 			continue
 		}
 		t.retainedMapIDs[id] = struct{}{}
-		if id > t.nextID {
-			t.nextID = id
-		}
+		t.nextID = max(t.nextID, id)
+		t.earlierMaxID = max(t.earlierMaxID, id)
 	}
+	return err
 }
 
 // removeEarlierRun removes, on a start without graceful restart, the
@@ -356,11 +356,17 @@ func (t *srPolicyTable) close() {
 // until a later sweep no longer finds the reference.
 func (t *srPolicyTable) sweepRetained(keep map[uint32]struct{}) (removed, failed int, errs []error) {
 	t.mu.Lock()
-	if !t.retaining && len(t.retainedMapIDs) == 0 && len(t.retainedIDs) == 0 && len(t.kept) == 0 {
+	if !t.hasPendingSweepLocked() {
 		t.mu.Unlock()
 		return 0, 0, nil
 	}
 	t.retaining = false
+	if t.inventoryPending {
+		if err := t.inventoryRetainedMapIDsLocked(); err != nil {
+			failed++
+			errs = append(errs, fmt.Errorf("inventory SR Policy IDs: %w", err))
+		}
+	}
 	t.keepEarlierLocked(keep)
 	// As at any sweep, a policy received from now on gets a new id: a kept
 	// one stays with the trigger that names it.
@@ -432,9 +438,12 @@ func (t *srPolicyTable) notifyRoomFreedIfWaiting() {
 
 func (t *srPolicyTable) hasPendingSweep() bool {
 	t.mu.Lock()
-	pending := t.retaining || len(t.retainedMapIDs) > 0 || len(t.retainedIDs) > 0 || len(t.kept) > 0
-	t.mu.Unlock()
-	return pending
+	defer t.mu.Unlock()
+	return t.hasPendingSweepLocked()
+}
+
+func (t *srPolicyTable) hasPendingSweepLocked() bool {
+	return t.retaining || t.inventoryPending || len(t.retainedMapIDs) > 0 || len(t.retainedIDs) > 0 || len(t.kept) > 0
 }
 
 // keepEarlierLocked records as kept the ids of keep the earlier run may have
