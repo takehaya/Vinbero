@@ -2249,6 +2249,10 @@ func (p *PluginOps) pruneOutOfScope(ctx context.Context, restore bool, w *worker
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 
+	// Even a failed prune persists the narrower registration. A later
+	// widening must not revive routes this registration disallowed.
+	defer p.restrictOwnerRoutesLocked()
+
 	// Service entries that cannot be removed do not keep the headends
 	// forwarding: both are removed, and the first failure is returned.
 	servicesErr := p.flushServicesLocked()
@@ -2279,11 +2283,6 @@ func (p *PluginOps) pruneOutOfScope(ctx context.Context, restore bool, w *worker
 		}
 	} else {
 		removed += pruned
-	}
-	// A failed registration can leave a declaration but no predecessor
-	// in the registry. Restrict that declaration on a successful retry.
-	if firstErr == nil {
-		p.restrictOwnerRoutesLocked()
 	}
 	return removed, firstErr
 }

@@ -198,3 +198,38 @@ func TestOwnerLastCoveringGrant(t *testing.T) {
 		t.Fatal("revoking the last covering locator left the route declared")
 	}
 }
+
+func TestOwnerFailedPruneStillNarrowsRoutes(t *testing.T) {
+	w := newModelWorld(t, false)
+	const trigger = "10.99.0.0/24"
+	if err := declareV4(w.p, &v1.PluginHeadendEntry{TriggerPrefix: trigger, Segments: []string{"fd00:a::1"}, SrcAddr: "fd00:feed::1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.commit(declA1); err != nil {
+		t.Fatal(err)
+	}
+	w.scope = modelScope(mVRFA)
+	w.scope.HeadendPrefixes = []netip.Prefix{netip.MustParsePrefix("10.1.0.0/16")}
+	mid := w.newPlainOps(w.p.advertise, false, w.p.applyMu)
+	w.p.retire()
+	w.fwd.failDel = trigger
+	if _, err := mid.PruneOutOfScope(t.Context()); err == nil {
+		t.Fatal("expected headend prune error")
+	}
+	if got := w.wireOf(); len(got) != 1 || got[wireKey(mRDA, mP1)] == "" {
+		t.Fatalf("narrowed routes: %v", got)
+	}
+	mid.retire()
+	w.fwd.failDel = ""
+	w.scope = modelScope(mVRFA, mVRFB)
+	wide := w.newPlainOps(w.p.advertise, false, w.p.applyMu)
+	if _, err := wide.PruneOutOfScope(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wide.reconcileRouteEdits(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.wireOf(); len(got) != 1 || got[wireKey(mRDA, mP1)] == "" || len(wide.advertiseDecl) != 1 {
+		t.Fatalf("wider registration revived a revoked route: %v", got)
+	}
+}

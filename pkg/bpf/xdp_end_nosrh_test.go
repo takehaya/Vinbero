@@ -284,10 +284,10 @@ func TestXDPProgPluginEndTNoSRHUSD(t *testing.T) {
 }
 
 // A tunnel payload without an SRH that an End, End.X, End.T or End.B6
-// family SID or End.M.GTP6.D.Di does not decapsulate (no USD, or an
-// Ethernet frame) goes to the kernel only when the kernel would not forward
-// it: as it arrived, it would go back towards the route covering the SID.
-// Any other upper-layer header still goes to the kernel.
+// family SID, End.M.GTP6.D or End.M.GTP6.D.Di does not decapsulate (no USD,
+// or an Ethernet frame) goes to the kernel only when the kernel would not
+// forward it: as it arrived, it would go back towards the route covering the
+// SID. Any other upper-layer header still goes to the kernel.
 func TestXDPProgEndNoSRHTunnelNotDecapsulated(t *testing.T) {
 	port := slotEmptyEnv(t) // routes fd00:5e:5e::/48, owns fd00:5e::1
 	h := newXDPTestHelperWithStats(t)
@@ -314,7 +314,16 @@ func TestXDPProgEndNoSRHTunnelNotDecapsulated(t *testing.T) {
 	uB6 := func(kind uint8) func(string) {
 		return func(s string) { installBinding(t, h, s, B6CSID{kind, 4, 2}, modeHEncaps, 1) }
 	}
-	const ipip, ethernet = 4, 143
+	gtp6dSrc, _ := ParseIPv6("fd00:200::1")
+	gtp6dSegs, gtp6dN, _ := ParseSegments([]string{"fd00:d1::100"})
+	gtp6d := func(s string) {
+		aux := NewSidAuxGtp6dPolicy(8, gtp6dSrc, gtp6dSegs, gtp6dN)
+		must(t, "create "+s, h.mapOps.CreateSidFunction(s, &SidFunctionEntry{Action: actionEndMGTP6D}, aux, OwnerRPC))
+	}
+	gtp6dUnbound := func(s string) {
+		must(t, "create "+s, h.mapOps.CreateSidFunction(s, &SidFunctionEntry{Action: actionEndMGTP6D}, NewSidAuxGtp6d(8), OwnerRPC))
+	}
+	const ipip, ipv6, ethernet = 4, 41, 143
 	for _, c := range []struct {
 		name   string
 		sid    string
@@ -356,6 +365,12 @@ func TestXDPProgEndNoSRHTunnelNotDecapsulated(t *testing.T) {
 		{"uB6 NEXT, Argument 0, ICMPv6", "fd00:5e:5e:b::/64", uB6(B6Next), icmp("fd00:5e:5e:b::"), XDP_PASS},
 		{"uB6 REPLACE", "fd00:5e:5e:b::/64", uB6(B6Replace), tunnel("fd00:5e:5e:b::", ethernet), XDP_DROP},
 		{"uB6 REPLACE, ICMPv6", "fd00:5e:5e:b::/64", uB6(B6Replace), icmp("fd00:5e:5e:b::"), XDP_PASS},
+		{"End.M.GTP6.D", "fd00:5e:5e::7/128", gtp6d, tunnel("fd00:5e:5e::7", ipip), XDP_DROP},
+		{"End.M.GTP6.D, IPv6", "fd00:5e:5e::7/128", gtp6d, tunnel("fd00:5e:5e::7", ipv6), XDP_DROP},
+		{"End.M.GTP6.D, Ethernet", "fd00:5e:5e::7/128", gtp6d, tunnel("fd00:5e:5e::7", ethernet), XDP_DROP},
+		{"End.M.GTP6.D, no policy", "fd00:5e:5e::7/128", gtp6dUnbound, tunnel("fd00:5e:5e::7", ipip), XDP_DROP},
+		{"End.M.GTP6.D, ICMPv6", "fd00:5e:5e::7/128", gtp6d, icmp("fd00:5e:5e::7"), XDP_PASS},
+		{"End.M.GTP6.D, the kernel's own address", "fd00:5e::1/128", gtp6d, tunnel("fd00:5e::1", ipip), XDP_PASS},
 		{"End.M.GTP6.D.Di", "fd00:5e:5e::7/128",
 			func(s string) {
 				must(t, "create "+s, h.mapOps.CreateSidFunction(s, &SidFunctionEntry{Action: actionEndMGTP6DDI}, nil, OwnerRPC))
@@ -380,5 +395,19 @@ func TestXDPProgEndNoSRHTunnelNotDecapsulated(t *testing.T) {
 		if got := readStatPackets(t, h)["DECAP_PROTO_DROP"]; got != want {
 			t.Errorf("%s: DECAP_PROTO_DROP = %d, want %d", c.name, got, want)
 		}
+	}
+
+	// Valid GTP-U without an SRH to the same bound End.M.GTP6.D SID is still translated.
+	gtp6d("fd00:5e:5e::7/128")
+	defer func() { _ = h.mapOps.DeleteSidFunction("fd00:5e:5e::7/128", OwnerRPC) }()
+	gtpPkt, err := buildGTPUv6Packet(net.ParseIP("2001:db8:1::1"), net.ParseIP("fd00:5e:5e::7"), 0x12345678, 9,
+		net.ParseIP("172.16.0.1").To4(), net.ParseIP("172.16.0.2").To4())
+	must(t, "build GTP-U", err)
+	gtpIn := append([]byte(nil), gtpPkt...)
+	before := readStatPackets(t, h)["DECAP_PROTO_DROP"]
+	ret, out := h.runOnIfindex(gtpPkt, port)
+	verifyGTPHeadendOutput(t, ret, gtpIn, out, 1)
+	if got := readStatPackets(t, h)["DECAP_PROTO_DROP"]; got != before {
+		t.Errorf("valid GTP-U: DECAP_PROTO_DROP = %d, want %d", got, before)
 	}
 }

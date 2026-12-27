@@ -289,9 +289,13 @@ func NewLocalSIDSet(alloc SIDAllocator, sids SIDFunctionOps, grants EndtVRFGrant
 // to another decap VRF (checkDecapVRFKept).
 var ErrDecapVRFChanged = errors.New("local sid: the decap VRF of an existing SID cannot change")
 
+func (l *LocalSIDSet) canAllocate() bool {
+	return l != nil && l.alloc != nil && l.sids != nil
+}
+
 // prepareDesired validates the complete set before any dependent state changes.
 func (l *LocalSIDSet) prepareDesired(owner bpf.OwnerTag, desired []LocalSID, quota int) (map[string]LocalSID, []string, error) {
-	if len(desired) > 0 && (l.alloc == nil || l.sids == nil) {
+	if len(desired) > 0 && !l.canAllocate() {
 		return nil, nil, errors.New("local sid: this daemon cannot allocate SIDs")
 	}
 

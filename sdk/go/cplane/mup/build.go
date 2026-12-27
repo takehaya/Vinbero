@@ -37,7 +37,7 @@ func serviceForBuild(v resolve.Value[gobgppath.ServiceSID]) (gobgppath.ServiceSI
 		return gobgppath.ServiceSID{}, fmt.Errorf("service SID state=%d: %s", v.State, v.Reason)
 	}
 	s := v.Value
-	if !usableIP(s.Address) || !s.Address.Is6() || s.Flags != 0 {
+	if !usableIP(s.Address) || !s.Address.Is6() {
 		return s, fmt.Errorf("invalid_service_sid")
 	}
 	st := s.Structure

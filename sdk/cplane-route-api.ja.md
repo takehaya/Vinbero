@@ -169,7 +169,10 @@ layout の規則は `mup.ArgsOffset` で、built-in の MUP の applier も down
 ISD が SID Structure を持たないときの offset は 7 です。
 ST2+ISD と GTP6 の出力は、この profile では拒否されます。
 EVPN の helper は、single-homed の RT2/RT3 に対応します。
-条件は、ESI が 0、Ethernet tag が 0、next hop が IPv6 で、DT2U/DT2M の service SID が 1 つであることです。
+条件は、ESI が 0、Ethernet tag が 0、next hop が IPv6 で、DT2U/DT2M の service SID があることです。
+受信では、SDK の SID の reader（`gobgppath.ReadServiceSID`）は、最初の Service TLV の最初の SRv6 SID Information Sub-TLV を使い、SID Flags は無視します。
+RFC 9252 Section 3.1 が受信側に求めるとおりです。
+reader が最初の Information Sub-TLV を拒否しても、後ろの Information Sub-TLV で代わりにはしません。
 制御される EVPN の MAC の entry は静的で、plugin の peer は動的な remote MAC の entry を作りません。
 remote の PE は unicast の逆引きの対応を 1 つ持ち、別の flood peer がそれを置き換えることはありません。
 MAC mobility、aliasing、multihoming は、この profile の対象外です。
@@ -181,6 +184,7 @@ VPN の NLRI では、RD と label に 0 の placeholder を入れます。
 host は、許可された VRF の binding から RD と RT を導きます。
 SID Structure は保持します。
 label の transposition と、host が再現できない属性は拒否します。
+広告に載せられる SRv6 SID Information Sub-TLV は今も 1 つだけで、SID Flags が立っているものは host が拒否します。
 受信した未知の属性は、この出力の profile の外にあっても、入力の packet model からは読めます。
 
 host は、広告が依存する転送を変える前にその広告を withdraw し、転送の出力がすべて成功してから広告します。

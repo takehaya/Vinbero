@@ -308,6 +308,9 @@ func (c *Controller) buildHeadendEntry(r cplane.Route) (cplane.HeadendEntry, boo
 		}
 		targetSID = withArg
 	}
+	if !cplane.IsSRv6NodeAddr(targetSID) {
+		return cplane.HeadendEntry{}, false
+	}
 	return cplane.HeadendEntry{
 		TriggerPrefix: sess.Prefix.String(),
 		Segments:      []string{targetSID.String()},

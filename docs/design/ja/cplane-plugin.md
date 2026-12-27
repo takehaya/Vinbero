@@ -1255,8 +1255,10 @@ auto-exporter や operator の service SID も同一 locator 内に確保され�
 配下という照合だけでは他人の SID を裏に広告できてしまい、locator 名の plugin 間排他
 だけでは built-in や operator の確保を止められないためです。確保した SID の address を
 持つのは host なので、この照合は owner の live SID 集合を知る apply 経路で行います。
-まだ確保していない SID を名指す経路は広告せずに待たせ、plugin が次に local SID の
-宣言を適用した時点で照合し直します。next hop や grant 内の segment を縛らない理由は、次の節でまとめます。
+plugin が `local_sid` capability を持たないか、daemon が SID を確保できない構成なら、
+host は SID を指定した宣言を拒否します。daemon に VRF の binding の参照先がない場合も、
+VRF を指定した宣言を拒否します。SID を確保できる構成と権限があれば、まだ確保していない SID については、
+plugin が次に local SID の宣言を適用した時点で照合し直します。next hop や grant 内の segment を縛らない理由は、次の節でまとめます。
 
 ### ADVERTISE の宣言を受け付ける単位
 

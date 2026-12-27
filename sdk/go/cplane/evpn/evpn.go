@@ -113,7 +113,7 @@ func usable(a netip.Addr) bool {
 func forward(context string, source, remote netip.Addr, service gobgppath.ServiceSID, behavior bgp.SRBehavior) (cplane.EVPNForward, error) {
 	var out cplane.EVPNForward
 	st := service.Structure
-	if context == "" || !usable(source) || !usable(remote) || !usable(service.Address) || service.Flags != 0 || service.Behavior != uint16(behavior) {
+	if context == "" || !usable(source) || !usable(remote) || !usable(service.Address) || service.Behavior != uint16(behavior) {
 		return out, fmt.Errorf("unsupported EVPN forwarding profile")
 	}
 	if service.HasStructure && (int(st.LocatorBlock)+int(st.LocatorNode)+int(st.Function)+int(st.Argument) > 128 || st.TranspositionLength != 0 || st.TranspositionOffset != 0) {

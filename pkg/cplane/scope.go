@@ -436,7 +436,7 @@ func (g *Guard) bindAdvertisement(r AdvertisedRoute) (AdvertisedRoute, error) {
 func (s Scope) CheckAdvertised(r AdvertisedRoute) error {
 	switch r.Family {
 	case bgp.FamilyVPNv4, bgp.FamilyVPNv6:
-		if !s.allowsVRF(r.VRF) {
+		if r.VRF == "" || !s.allowsVRF(r.VRF) {
 			return fmt.Errorf("advertise: %s %s names VRF %q, which is outside this plugin's scope (%s)",
 				r.Family, r.Prefix, r.VRF, describe(s.VRFs, "no VRFs"))
 		}
@@ -462,7 +462,7 @@ func (s Scope) checkAdvertisedOpaque(r AdvertisedRoute, spec bgp.OpaqueFamilySpe
 		return fmt.Errorf("advertise: opaque family %s is outside this plugin's scope (%s)",
 			r.Family, describe(s.OpaqueFamilies, "no opaque families"))
 	}
-	if spec.HasRD && !s.allowsVRF(r.VRF) {
+	if spec.HasRD && (r.VRF == "" || !s.allowsVRF(r.VRF)) {
 		return fmt.Errorf("advertise: %s names VRF %q, which is outside this plugin's scope (%s)",
 			r.Family, r.VRF, describe(s.VRFs, "no VRFs"))
 	}
@@ -473,9 +473,6 @@ func (s Scope) checkAdvertisedOpaque(r AdvertisedRoute, spec bgp.OpaqueFamilySpe
 }
 
 func (g *Guard) stampOpaqueVRFRD(r AdvertisedRoute, spec bgp.OpaqueFamilySpec) (AdvertisedRoute, error) {
-	if g.bindings == nil {
-		return r, fmt.Errorf("advertise: %s names VRF %q, but this daemon has no VRF bindings", r.Family, r.VRF)
-	}
 	b, ok := g.bindings.Get(r.VRF)
 	if !ok {
 		return r, fmt.Errorf("advertise: %s names VRF %q, which has no BGP binding", r.Family, r.VRF)
@@ -534,10 +531,6 @@ func (g *Guard) resolveVPN(r AdvertisedRoute) (AdvertisedRoute, error) {
 		return r, fmt.Errorf("advertise: %s %s names no VRF, and a VPN route takes its route distinguisher from one",
 			r.Family, r.Prefix)
 	}
-	if g.bindings == nil {
-		return r, fmt.Errorf("advertise: %s %s names VRF %q, but this daemon has no VRF bindings to take a route distinguisher from",
-			r.Family, r.Prefix, r.VRF)
-	}
 	b, ok := g.bindings.Get(r.VRF)
 	if !ok {
 		return r, fmt.Errorf("advertise: %s %s names VRF %q, which has no BGP binding",
@@ -577,6 +570,9 @@ func (g *Guard) checkRouteGrant(r *AdvertisedRoute, previous *Guard) error {
 	}
 	if err := g.scope.CheckAdvertised(*r); err != nil {
 		return err
+	}
+	if r.VRF != "" && g.bindings == nil {
+		return fmt.Errorf("advertise: %s names VRF %q, but this daemon has no VRF bindings", r.Family, r.VRF)
 	}
 	var prefix netip.Prefix
 	var err error

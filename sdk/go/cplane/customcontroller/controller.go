@@ -135,6 +135,9 @@ func newController(config Config, client *cplane.Client, log func(cplane.LogLeve
 	if config.advertiseWarning != "" {
 		log(cplane.LogWarn, config.advertiseWarning)
 	}
+	for _, w := range config.vrfWarnings {
+		log(cplane.LogWarn, w)
+	}
 	if config.ReceiveNone {
 		log(cplane.LogInfo, "headend scope has no IPv4 prefix; accepting no IPv4 routes")
 	}
