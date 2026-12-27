@@ -273,6 +273,7 @@ func TestMapSilentReplacement(t *testing.T) {
 
 func TestMapStageAndPoison(t *testing.T) {
 	t.Run("dependency order", testMapStageOrder)
+	t.Run("charge the successor", testMapStageQuota)
 	m, f, r := mapManager(t, false)
 	p := policyRegister(t, m, r)
 	p.mu.Lock()
@@ -398,5 +399,28 @@ func testMapFailedRollback(t *testing.T) {
 		if err := m.Unregister(context.Background(), r.Name); err != nil || len(f.OwnerMaps(r.Name)) != 0 {
 			t.Errorf("unregister after failed rollback (upgrade=%t): %v, owners %v", upgrade, err, f.OwnerMaps(r.Name))
 		}
+	}
+}
+
+func testMapStageQuota(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	p := policyRegister(t, m, r)
+	if err := declareMaps(p, entry(backends, "a", "1"), entry(backends, "b", "2")); err != nil {
+		t.Fatal(err)
+	}
+	p.BeginInstance()
+	if err := declareMaps(p, entry(buckets, "c", "3")); err == nil {
+		t.Fatal("same controller exceeded its quota during replay")
+	}
+	p = policyRegister(t, m, r)
+	p.BeginInstance()
+	if err := declareMaps(p, entry(buckets, "c", "3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := declareMaps(p, entry(backends, "", "")); err != nil || f.tables[buckets].live["c"] != "3" {
+		t.Fatalf("lost the accepted set on publication: %v %v", err, f.log)
 	}
 }

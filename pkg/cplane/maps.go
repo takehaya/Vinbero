@@ -115,6 +115,20 @@ func (d *mapDeclaration) carry(prev mapDeclaration) {
 	d.order = order
 }
 
+// Reserve the keys of an accepted staged declaration before a live
+// commit can overtake its publication. Inherited sets have their own
+// deadline and do not count against the successor's declaration.
+func (p *PluginOps) chargeMapsLocked(t *applyTxn, s *mapOwner) {
+	if p.mapCounts == nil {
+		p.mapCounts = map[string]int{}
+	}
+	for id, set := range t.maps.sets {
+		if s == nil || s.tables[id].seq == t.seq {
+			p.mapCounts[id] = len(set)
+		}
+	}
+}
+
 func (p *PluginOps) checkMapsLocked(t *applyTxn) error {
 	if t.policyErr != nil {
 		return t.policyErr
@@ -136,6 +150,11 @@ func (p *PluginOps) checkMapsLocked(t *applyTxn) error {
 	n := 0
 	for _, set := range d.sets {
 		n += len(set)
+	}
+	for id, count := range p.mapCounts {
+		if _, named := d.sets[id]; !named {
+			n += count
+		}
 	}
 	if q := p.quotas.MaxMapEntries; q >= 0 && n > q {
 		return fmt.Errorf("map entry quota %d exceeded", q)
@@ -172,6 +191,9 @@ func (p *PluginOps) declareMapsLocked(t *applyTxn) error {
 	for id, m := range s.tables {
 		set, ok := d.sets[id]
 		if !ok || t.seq < m.seq {
+			if !m.inherited.IsZero() {
+				continue
+			}
 			set = m.declared
 		}
 		n += len(set)
@@ -191,6 +213,9 @@ func (p *PluginOps) declareMapsLocked(t *applyTxn) error {
 			m.held = nil
 		}
 	}
+	p.mu.Lock()
+	p.chargeMapsLocked(t, s)
+	p.mu.Unlock()
 	p.markApplied(t)
 	if err := p.reconcileMapsLocked(s); err != nil {
 		return &policyWaiting{err}
@@ -326,6 +351,9 @@ func (p *PluginOps) flushMapsLocked() error {
 	if s == nil {
 		return nil
 	}
+	p.mu.Lock()
+	p.mapCounts = nil
+	p.mu.Unlock()
 	for _, m := range s.tables {
 		m.declared, m.held, m.inherited = nil, nil, time.Time{}
 	}

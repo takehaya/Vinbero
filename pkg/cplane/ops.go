@@ -41,6 +41,7 @@ type PluginOps struct {
 	mapReplay          *worker
 	mapEpoch           uint64
 	mapPending         bool
+	mapCounts          map[string]int // current registration only, under mu
 	policies           *policyBook
 	policyName         string
 	policySweeper      *sweeper
@@ -830,6 +831,9 @@ func (p *PluginOps) Publish() error {
 	staged := applyOrder(p.staged)
 	p.staged = nil
 	for _, txn := range staged {
+		if txn.kind == mapKind {
+			p.chargeMapsLocked(txn, nil)
+		}
 		if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
 			p.publishingAdvertise = max(p.publishingAdvertise, txn.seq)
 		} else if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
@@ -1885,7 +1889,14 @@ func kindName(kind v1.PluginApplyKind) string {
 func (p *PluginOps) isStale(txn *applyTxn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady)) || (txn.kind != mapKind && (txn.seq < p.lastDesired[txn.kind] || txn.seq != 0 && txn.seq < p.lastApplied[txn.kind])) || (txn.seq != 0 && txn.seq < p.clearOrder.Load()) ||
+	if p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady)) {
+		return true
+	}
+	// MAP replaces only named tables. Each table tracks its own sequence.
+	if txn.kind != mapKind && (txn.seq < p.lastDesired[txn.kind] || txn.seq != 0 && txn.seq < p.lastApplied[txn.kind]) {
+		return true
+	}
+	return (txn.seq != 0 && txn.seq < p.clearOrder.Load()) ||
 		(txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && txn.seq != 0 && txn.seq < p.advertiseDeclSeq)
 }
 
