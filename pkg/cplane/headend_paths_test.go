@@ -970,3 +970,43 @@ func TestHeadendPathsRevokeProbeOnFailedPrune(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestHeadendPathsUnregisterAfterFailedEdit(t *testing.T) {
+	for _, failRemove := range []bool{false, true} {
+		t.Run(fmt.Sprint("retry=", failRemove), func(t *testing.T) {
+			p, s := compositionOps(t)
+			f := newPathFixture(t, s.fakeHeadendOps)
+			m, err := NewManager(ManagerConfig{Claims: newFakeClaims(), Headend: s, EncapSource: testEncapSource, ForwardingMaps: s, PathMaps: f, PathProber: f})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			defer m.Close(ctx)
+			p.paths = m.paths
+			p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+			m.plugins["compose"] = &plugin{name: "compose", ops: p, inst: fakeInstance{}}
+			g := grp("chain")
+			g.Headends = []*v1.PluginHeadendEntry{pathDeclaration("10.0.0.1/32", "fd00:2::1")}
+			if err := putGroups(p, g); err != nil {
+				t.Fatal(err)
+			}
+			f.failOn = g.Headends[0].TriggerPrefix
+			g.Headends[0].Paths[0].Weight++
+			if putGroupsKept(t, p, g) == "" || !p.groups.unsure {
+				t.Fatal("expected a failed replacement with a pending replay")
+			}
+			f.failOn = ""
+			if failRemove {
+				f.failRemove = true
+				if err := m.Unregister(ctx, "compose"); err == nil || m.paths.used != 1 {
+					t.Fatal("group cleanup failure was lost", err)
+				}
+				f.failRemove = false
+				// A second Unregister must succeed after the group can be removed.
+			}
+			if err := m.Unregister(ctx, "compose"); err != nil || len(f.v4)+len(f.groups)+len(f.probes)+m.paths.used != 0 {
+				t.Fatalf("unregister: %v, triggers=%d groups=%d probes=%d used=%d", err, len(f.v4), len(f.groups), len(f.probes), m.paths.used)
+			}
+		})
+	}
+}

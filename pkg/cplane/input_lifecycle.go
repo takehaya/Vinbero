@@ -432,12 +432,12 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict, restored bool) []error {
 	}
 	var errs []error
 	if len(keep) == 0 {
+		p.groups.reset()
 		for _, af := range []AddressFamily{AFv4, AFv6} {
 			if _, err := p.pruneFamilyLocked(af); err != nil {
 				errs = append(errs, err)
 			}
 		}
-		p.groups.reset()
 		p.groups.unsure = len(errs) > 0
 		return errs
 	}

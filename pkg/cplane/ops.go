@@ -2336,6 +2336,9 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 		firstErr = p.flushServicesLocked() // the headends go even so
 	)
 	p.headend.ForgetApplied(p.owner)
+	// A failed edit may have kept old groups for replay. No replay
+	// follows a flush, so release that protection before the sweeps.
+	p.groups.reset()
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		n, err := p.pruneFamilyLocked(af)
 		removed += n
@@ -2343,9 +2346,6 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 			firstErr = err
 		}
 	}
-	// Adoption may have built groups before it failed. The headends
-	// are gone now, so pruning SIDs must not apply those groups again.
-	p.groups.reset()
 	if firstErr == nil {
 		sidRemoved, _, err := p.pruneOutOfScopeLocalSIDsLocked(ctx)
 		removed += sidRemoved
@@ -2734,6 +2734,9 @@ func (p *PluginOps) Flush() error {
 	// Service entries that cannot be removed do not keep the headends
 	// forwarding: the headends are removed even so.
 	firstErr = p.flushServicesLocked()
+	// A failed edit may have kept old groups for replay. No replay
+	// follows a flush, so release that protection before the sweeps.
+	p.groups.reset()
 
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		if _, err := p.pruneFamilyLocked(af); err != nil && firstErr == nil {
@@ -2747,7 +2750,6 @@ func (p *PluginOps) Flush() error {
 			firstErr = err
 		}
 	}
-	p.groups.reset()
 	if p.leases != nil {
 		if firstErr != nil {
 			// Something is still installed. The steps above each keep the
