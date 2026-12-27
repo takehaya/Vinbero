@@ -45,7 +45,7 @@ func testApp() *cli.App {
 		Name:                 testProg,
 		Version:              "1.0.0",
 		EnableBashCompletion: true,
-		Flags:                []cli.Flag{&cli.StringFlag{Name: "server"}},
+		Flags:                []cli.Flag{&cli.StringFlag{Name: "server", Aliases: []string{"s"}}},
 		Commands: []*cli.Command{{
 			Name:  "sid",
 			Usage: "see `touch side-effect`",
@@ -401,6 +401,28 @@ func TestTabAfterHelpOrVersionOffersNoText(t *testing.T) {
 					t.Errorf("TAB on %q offered %q, want nothing", line, got)
 				}
 			})
+		}
+	}
+}
+
+func TestRunMixedFlagAliases(t *testing.T) {
+	dir, env, ranFile := tabEnvironment(t)
+	for _, args := range [][]string{
+		{"-s", "a", "--server=b", "sid", "delete", "--trigger-prefix", "fc00::1/128"},
+		{"sid", "-h", "--help", "delete"},
+	} {
+		cmd := exec.Command(filepath.Join(dir, "bin", testProg), append(args, completionFlag)...)
+		cmd.Env = append(env, guardedEnv+"=1", requestEnv+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil || len(out) != 0 {
+			t.Errorf("completion of %q = %v, %s; want no candidates or diagnostics", args, err, out)
+		}
+		if _, err := os.Stat(ranFile); !os.IsNotExist(err) {
+			t.Fatalf("completion of %q may have run the command: stat = %v", args, err)
+		}
+		cmd = exec.Command(filepath.Join(dir, "bin", testProg), args...)
+		cmd.Env = append(env, guardedEnv+"=1")
+		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "Cannot use two forms") {
+			t.Errorf("running %q = %v, %s; want a usage error", args, err, out)
 		}
 	}
 }
