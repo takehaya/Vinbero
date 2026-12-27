@@ -259,6 +259,7 @@ type applyTxn struct {
 	// when the set is applied, as locators are.
 	entries              []declaredHeadend
 	releasing            bool // retry a failed release even across a guest restart
+	accepted             bool // passed the quota when the plugin declared it, before the restart deadline
 	routes               []AdvertisedRoute
 	sids                 []LocalSID
 	groups               []*v1.PluginGroupReplace

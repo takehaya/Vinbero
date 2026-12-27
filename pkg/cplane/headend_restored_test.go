@@ -1107,3 +1107,37 @@ func TestRestoredHeadendsDeadlineKeepsAcceptedFamily(t *testing.T) {
 		})
 	}
 }
+
+// A complete replay whose apply failed before the quota check is checked
+// again by its retry.
+func TestRestoredHeadendsReplayRetryChecksQuota(t *testing.T) {
+	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+	r := newCustomRestartRig(t)
+	r.quota = 4
+	r.firstRun(t)
+	m, p := r.restore(t, true)
+	setRestoredHold(p, 30*time.Second)
+	if err := putChunk(p.ops, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6, &v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{
+		headendIn("", "fd00:10::/64", "fd00:2::300"), headendIn("", "fd00:11::/64", "fd00:2::301"),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	quietHeadendReplay(t, m, p)
+	m.headend.SetFullApplyInterval(0)
+	setListErr := func(err error) {
+		r.ops.mu.Lock()
+		defer r.ops.mu.Unlock()
+		r.ops.listErr = err
+	}
+	fault := errors.New("transient owner read failure")
+	setListErr(fault)
+	err := declareV4(p.ops, headendIn("", "10.1.0.0/24", "fd00:2::100"), headendIn("", "10.1.1.0/24", "fd00:2::101"), headendIn("", "10.1.9.0/24", "fd00:2::999"))
+	setListErr(nil)
+	if !errors.Is(err, fault) {
+		t.Fatalf("read error: %v", err)
+	}
+	p.ops.RetryPending()
+	if sid := v4FirstSegment(t, r.ops, "10.1.9.0/24"); sid == netip.MustParseAddr("fd00:2::999") {
+		t.Fatal("the retry changed an entry with five entries declared at quota four")
+	}
+}

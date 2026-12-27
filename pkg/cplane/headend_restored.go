@@ -106,8 +106,8 @@ func (h *headendHold) quota(q int) int {
 
 func (p *PluginOps) applyHeadendSetLocked(h *headendHold, af AddressFamily, txn *applyTxn, entries []HeadendDesired) (ApplyResult, error) {
 	quota := h.quota(p.headendQuota())
-	if txn.releasing {
-		quota = -1 // passed the quota before its write failed
+	if txn.accepted {
+		quota = -1
 	}
 	if h == nil || len(h.held[af]) == 0 {
 		return p.headend.ApplySet(p.owner, af, entries, quota)
@@ -190,7 +190,7 @@ func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
 		if len(h.held[af]) == 0 {
 			continue
 		}
-		txn := &applyTxn{kind: kind, seq: h.seq[af], complete: true}
+		txn := &applyTxn{kind: kind, seq: h.seq[af], complete: true, accepted: true}
 		if err := p.loadSurvivorsLocked(h, af); err != nil {
 			p.logger.Warn("could not read surviving headends", zap.Error(err))
 			retry = restoredRetryEvery
