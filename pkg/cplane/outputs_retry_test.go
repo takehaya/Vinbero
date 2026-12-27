@@ -367,7 +367,7 @@ func TestTakeoverWithdrawalHoldsThePrune(t *testing.T) {
 	if err := putComposition(next, m); !acceptedWaiting(err) {
 		t.Fatalf("withdrawal: %v", err)
 	}
-	if len(f.v4) != 2 || next.advertise.LiveCount(p.owner) != 1 {
+	if len(f.v4) != 1 || f.v4["10.0.0.1/32"] == nil || next.advertise.LiveCount(p.owner) != 1 {
 		t.Fatalf("waiting with %v and %d live routes", f.v4, next.advertise.LiveCount(p.owner))
 	}
 	adv.failWithdraw = ""
