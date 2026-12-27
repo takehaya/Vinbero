@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"encoding/binary"
+	"fmt"
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"golang.org/x/sys/unix"
@@ -11,10 +12,17 @@ import (
 )
 
 func TestControllerMapWrites(t *testing.T) {
-	program := roSpec("test", asm.Instructions{asm.LoadMapPtr(asm.R1, 0).WithReference("counter"), asm.FnMapDeleteElem.Call()})
+	program := roSpec("test", asm.Instructions{
+		asm.LoadMapPtr(asm.R1, 0).WithReference("pool"), asm.FnMapLookupElem.Call(),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("cache"), asm.FnMapLookupElem.Call(),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("counter"), asm.FnMapDeleteElem.Call(),
+	})
 	spec := &ebpf.CollectionSpec{Programs: map[string]*ebpf.ProgramSpec{"test": program}, Maps: map[string]*ebpf.MapSpec{
-		"counter": {Type: ebpf.Hash}, "cache": {Type: ebpf.LRUHash}, "pool": {Type: ebpf.Array}}}
-	allowed := ControllerMaps(spec, "test", []string{"counter", "cache", "pool"})
+		"unused": {Type: ebpf.Hash}, "counter": {Type: ebpf.Hash}, "cache": {Type: ebpf.LRUHash}, "pool": {Type: ebpf.Array}}}
+	allowed, err := ValidatePluginWithMaps(spec, "test", MapTypeEndpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(allowed) != 1 || allowed["pool"].Type != ebpf.Array {
 		t.Fatal(allowed)
 	}
@@ -108,11 +116,23 @@ func TestControllerMapInner(t *testing.T) {
 			outer.InnerMap.Name = "template"
 			outer.Contents = []ebpf.MapKV{{Key: uint32(0), Value: "counter"}}
 		}
-		if _, err := ValidatePluginForSlot(spec, "xdp_entry", MapTypeEndpoint, roSet()); err != nil {
+		allowed, err := ValidatePluginWithMaps(spec, "xdp_entry", MapTypeEndpoint)
+		if err != nil {
 			t.Fatal(err)
 		}
-		if allowed := ControllerMaps(spec, "xdp_entry", []string{"counter"}); len(allowed) > 0 {
+		if len(allowed) > 0 {
 			t.Fatalf("initializer=%t: inner map offered to controller: %v", initializer, allowed)
 		}
 	}
+}
+
+func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map[string]struct{}) error {
+	if len(roMaps) == 0 {
+		return nil
+	}
+	flow, err := analyzePluginFlow(spec.Instructions, coll)
+	if err != nil {
+		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
+	}
+	return (&roCheck{flow: flow, coll: coll, roMaps: roMaps}).checkROWrites(spec.Name)
 }

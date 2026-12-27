@@ -165,13 +165,13 @@ const ExitProximityWindow = 64
 // map, and a kfunc call while any of R1-R5 points into one, an argument or
 // not. ValidatePluginCollection knows both.
 func ValidatePluginProgram(spec *ebpf.ProgramSpec, roMaps map[string]struct{}) error {
-	return validatePluginProgram(spec, nil, "", roMaps)
+	return validatePluginProgram(spec, nil, "", &roCheck{roMaps: roMaps})
 }
 
 // validatePluginProgram is ValidatePluginProgram for a program of the ELF coll,
 // which can be nil, registered into a slot of mapType; "" means that the slot
 // is not known.
-func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, mapType string, roMaps map[string]struct{}) error {
+func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, mapType string, check *roCheck) error {
 	if spec == nil {
 		return fmt.Errorf("plugin ProgramSpec is nil")
 	}
@@ -237,20 +237,9 @@ func validatePluginProgram(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, ma
 		return err
 	}
 
-	// RO-write is run by ValidatePluginCollection AFTER the always-fatal
-	// validators, not from inside this function, so warn-mode callers
-	// (PluginRegister with ro_enforce=warn) can downgrade just that one
-	// error without skipping the rest of the validator. Keeping the
-	// parameter here for callers that still want the bundled behaviour
-	// (notably tests under pkg/bpf that exercise the asm-level enforcer
-	// without going through ValidatePluginCollection).
-	if roMaps != nil {
-		if err := checkROWrites(spec, coll, roMaps); err != nil {
-			return err
-		}
-	}
-
-	return nil
+	// Run last so warn mode can downgrade only a read-only violation.
+	check.flow = flow
+	return check.checkROWrites(spec.Name)
 }
 
 // ownTailCallMap is the PROG_ARRAY the error suggests to a plugin of a slot of
@@ -325,7 +314,7 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 //  6. checkMapReferences     — maps are loaded by name, from the ELF's own
 //     declarations
 //  7. validatePluginProgram  — epilogue/tail-call, forbidden helpers, exit
-//     proximity (called with roMaps==nil so RO-write runs separately below)
+//     proximity
 //  8. checkROWrites          — only step that may be warn-downgraded
 //
 // Steps 1-7 always fatal. Step 8 returns ErrPluginROWrite, which a caller
@@ -341,6 +330,10 @@ func ValidatePluginCollection(spec *ebpf.CollectionSpec, program string, roMaps 
 // roMaps == nil skips step 8 entirely (used by tests / callers that have
 // no shared-map context). Production callers pass SharedReadOnlyMapNamesSet().
 func ValidatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, roMaps map[string]struct{}) (*ebpf.ProgramSpec, error) {
+	return validatePluginForSlot(spec, program, mapType, &roCheck{coll: spec, roMaps: roMaps})
+}
+
+func validatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, check *roCheck) (*ebpf.ProgramSpec, error) {
 	if spec == nil {
 		return nil, fmt.Errorf("plugin CollectionSpec is nil")
 	}
@@ -377,21 +370,11 @@ func ValidatePluginForSlot(spec *ebpf.CollectionSpec, program, mapType string, r
 	if err := checkMapReferences(spec, target); err != nil {
 		return nil, err
 	}
-	if err := validatePluginProgram(target, spec, mapType, nil); err != nil {
+	err := validatePluginProgram(target, spec, mapType, check)
+	if err != nil && !errors.Is(err, ErrPluginROWrite) {
 		return nil, err
 	}
-
-	// RO-write is intentionally split out: it is the only validator
-	// failure mode that may be downgraded to a warn-only log under
-	// settings.validate.ro_enforce=warn. Returning the target spec
-	// alongside the error lets warn-mode callers proceed with the same
-	// program ref the strict path would have produced.
-	if roMaps != nil {
-		if err := checkROWrites(target, spec, roMaps); err != nil {
-			return target, err
-		}
-	}
-	return target, nil
+	return target, err
 }
 
 // validatePluginAuxType rejects plugin aux structs that would not fit in the
@@ -586,6 +569,7 @@ func (c *roCheck) addROMaps(at roViolation, target origin) {
 	names := c.flow.mapNames(target)
 	at.mixed = len(names) > 1 || target.stack != noStack || target.flags&originOther != 0
 	for _, name := range names {
+		delete(c.candidates, name)
 		if _, ro := c.roMaps[name]; !ro {
 			continue
 		}
@@ -688,10 +672,10 @@ const maxListedViolations = 32
 
 // roCheck collects the violations of one program.
 type roCheck struct {
-	removeWritten bool
-	flow          *pluginFlow
-	coll          *ebpf.CollectionSpec // the ELF, or nil
-	roMaps        map[string]struct{}
+	candidates map[string]PluginMapShape
+	flow       *pluginFlow
+	coll       *ebpf.CollectionSpec // the ELF, or nil
+	roMaps     map[string]struct{}
 
 	violations []roViolation // the first maxListedViolations
 	count      int           // all of them
@@ -699,13 +683,8 @@ type roCheck struct {
 }
 
 func (c *roCheck) add(v roViolation) {
-	if c.removeWritten {
-		if v.mapName == "" {
-			clear(c.roMaps)
-		} else {
-			delete(c.roMaps, v.mapName)
-		}
-		return
+	if v.mapName == "" {
+		clear(c.candidates)
 	}
 	c.count++
 	c.fatal = c.fatal || v.fatal
@@ -738,23 +717,21 @@ func (c *roCheck) add(v roViolation) {
 //
 // coll is the ELF the program is from, or nil. It tells the prototype of a
 // kfunc and which maps are Bloom filters.
-func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map[string]struct{}) error {
-	if len(roMaps) == 0 {
+func (check *roCheck) checkROWrites(name string) error {
+	if len(check.roMaps) == 0 {
 		return nil
 	}
-	flow, err := analyzePluginFlow(spec.Instructions, coll)
-	if err != nil {
-		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
+	if check.candidates != nil {
+		check.controllerMaps()
 	}
-	check := &roCheck{flow: flow, coll: coll, roMaps: roMaps}
-	flow.visit(func(i int, in asm.Instruction, st *flowState, entryBody bool) {
+	check.flow.visit(func(i int, in asm.Instruction, st *flowState, entryBody bool) {
 		check.checkStore(i, in, st, entryBody)
 		check.checkCall(i, in, st, entryBody)
 	})
 	if check.count == 0 {
 		return nil
 	}
-	return check.err(spec.Name)
+	return check.err(name)
 }
 
 // checkExitProximity verifies every exit instruction in the main program

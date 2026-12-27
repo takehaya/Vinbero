@@ -21,6 +21,7 @@ import (
 // remains open even when a replacement program takes over its slot.
 type slotMap struct {
 	*bpf.ControllerMap
+	kernelID         ebpf.MapID
 	owner, signature string
 }
 
@@ -84,7 +85,7 @@ func (s *PluginServer) OpenMapPins(root string, enabled bool) error {
 			return err
 		}
 		layout := bpf.PluginMapShape{Type: m.Type(), KeySize: m.KeySize(), ValueSize: m.ValueSize(), MaxEntries: m.MaxEntries(), Flags: m.Flags()}
-		s.tables[id] = &slotMap{&bpf.ControllerMap{Map: m, Layout: layout}, string(owner), parts[3]}
+		s.tables[id] = &slotMap{&bpf.ControllerMap{Map: m, Layout: layout}, 0, string(owner), parts[3]}
 	}
 	return nil
 }
@@ -94,7 +95,9 @@ func (s *PluginServer) CloseMaps() {
 	s.slotMu.Lock()
 	defer s.slotMu.Unlock()
 	for _, m := range s.tables {
-		_ = m.Close()
+		if m.Map != nil {
+			_ = m.Close()
+		}
 	}
 	clear(s.tables)
 }
@@ -112,15 +115,21 @@ func (s *PluginServer) BindMap(owner, id string) (cplane.PluginMap, bool, error)
 		}
 		return m.ControllerMap, false, nil
 	}
+	handle, err := ebpf.NewMapFromID(m.kernelID)
+	if err != nil {
+		return nil, false, err
+	}
 	if s.mapPins != "" {
-		if err := os.MkdirAll(s.mapPins, 0700); err != nil {
-			return nil, false, err
-		}
 		filename := fmt.Sprintf("%s-%x-%s", strings.Replace(id, "/", "-", 1), owner, m.signature)
-		if err := m.Pin(filepath.Join(s.mapPins, filename)); err != nil {
+		if err = os.MkdirAll(s.mapPins, 0700); err == nil {
+			err = handle.Pin(filepath.Join(s.mapPins, filename))
+		}
+		if err != nil {
+			_ = handle.Close()
 			return nil, false, err
 		}
 	}
+	m.Map = handle
 	m.owner = owner
 	return m.ControllerMap, true, nil
 }
@@ -137,7 +146,13 @@ func (s *PluginServer) ReleaseMap(owner, id string) error {
 			return err
 		}
 	}
-	m.owner = ""
+	_ = m.Close()
+	if m.kernelID == 0 { // restored pin without a program
+		delete(s.tables, id)
+	} else {
+		m.ControllerMap = &bpf.ControllerMap{Layout: m.Layout}
+		m.owner = ""
+	}
 	return nil
 }
 
@@ -184,17 +199,38 @@ func (s *PluginServer) reuseMapsLocked(prefix string, layouts map[string]bpf.Plu
 	return nil
 }
 
-func (s *PluginServer) installMapsLocked(prefix string, layouts map[string]bpf.PluginMapShape, coll *ebpf.Collection) {
+// Only maps referenced by the selected program qualify. Its kernel
+// reference keeps each ID live after the collection closes.
+func loadedMaps(prefix string, layouts map[string]bpf.PluginMapShape, coll *ebpf.Collection) (map[string]*slotMap, error) {
+	tables := make(map[string]*slotMap, len(layouts))
+	for name, layout := range layouts {
+		if !validPluginIdent(name) {
+			continue
+		}
+		info, err := coll.Maps[name].Info()
+		if err != nil {
+			return nil, err
+		}
+		id, ok := info.ID()
+		if !ok {
+			return nil, fmt.Errorf("no kernel ID for map %s", name)
+		}
+		tables[prefix+name] = &slotMap{&bpf.ControllerMap{Layout: layout}, id, "", mapSignature(layout)}
+	}
+	return tables, nil
+}
+
+func (s *PluginServer) installMapsLocked(prefix string, tables map[string]*slotMap) {
 	for id, m := range s.tables {
 		if strings.HasPrefix(id, prefix) && m.owner == "" {
-			_ = m.Close()
 			delete(s.tables, id)
 		}
 	}
-	for name, layout := range layouts {
-		id := prefix + name
-		if s.tables[id] == nil && validPluginIdent(name) {
-			s.tables[id] = &slotMap{&bpf.ControllerMap{Map: coll.DetachMap(name), Layout: layout}, "", mapSignature(layout)}
+	for id, m := range tables {
+		if bound := s.tables[id]; bound != nil {
+			bound.kernelID = m.kernelID
+		} else {
+			s.tables[id] = m
 		}
 	}
 }

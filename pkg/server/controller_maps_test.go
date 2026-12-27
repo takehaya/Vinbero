@@ -62,6 +62,9 @@ func TestControllerMapSlot(t *testing.T) {
 	}
 	register()
 	const id = "headend_v4:16/maglev"
+	if table := s.tables[id]; table == nil || table.Map != nil || table.kernelID == 0 {
+		t.Fatalf("unbound map: %+v", table)
+	}
 	h, fresh, err := s.BindMap("lb", id)
 	if err != nil || !fresh {
 		t.Fatalf("bind: %v %v", fresh, err)
@@ -107,7 +110,9 @@ func TestControllerMapSlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	spec.Maps["maglev"].MaxEntries++
+	layout := spec.layouts["maglev"]
+	layout.MaxEntries++
+	spec.layouts["maglev"] = layout
 	s.records.write = func(string, []byte) error {
 		t.Fatal("wrote an incompatible program to the slot record")
 		return nil
@@ -141,6 +146,17 @@ func TestControllerMapSlot(t *testing.T) {
 	if err := unregister(); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatal(err)
 	}
+	if err := s.ReleaseMap("lb", id); err != nil {
+		t.Fatal(err)
+	}
+	if h.(*bpf.ControllerMap).FD() != -1 {
+		t.Fatal("retained released descriptor")
+	}
+	h, fresh, err = s.BindMap("lb", id)
+	if err != nil || !fresh {
+		t.Fatalf("rebind: %v %v", fresh, err)
+	}
+	check()
 	if err := s.ReleaseMap("lb", id); err != nil {
 		t.Fatal(err)
 	}

@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
 	"golang.org/x/sys/unix"
 )
@@ -21,59 +20,48 @@ type PluginMapShape struct {
 	KeyType, ValueType                    string
 }
 
-// ControllerMaps returns private maps the selected program only reads.
-// Reuse the validator's data flow, collecting even writes beyond its log limit.
-func ControllerMaps(spec *ebpf.CollectionSpec, program string, owned []string) map[string]PluginMapShape {
-	candidates := map[string]struct{}{}
-	for _, name := range owned {
-		m := spec.Maps[name]
-		if m == nil || len(m.Contents) > 0 || m.Flags&(unix.BPF_F_RDONLY|unix.BPF_F_WRONLY) != 0 {
-			continue
-		}
-		switch m.Type {
-		case ebpf.Hash, ebpf.Array, ebpf.LPMTrie, ebpf.PerCPUHash, ebpf.PerCPUArray:
-			candidates[name] = struct{}{}
-		}
-	}
-	// A write through a map-in-map is attributed to the outer map.
-	// Exclude its inner maps even when no write was seen.
-	for _, in := range spec.Programs[program].Instructions {
-		outer := spec.Maps[in.Reference()]
-		if !in.IsLoadFromMap() || outer == nil || outer.Type != ebpf.ArrayOfMaps && outer.Type != ebpf.HashOfMaps {
-			continue
-		}
-		if outer.InnerMap != nil {
-			delete(candidates, outer.InnerMap.Name)
-		}
-		for _, kv := range outer.Contents {
-			name, _ := kv.Value.(string)
-			delete(candidates, name)
-		}
-	}
-	if len(candidates) == 0 {
-		return nil
-	}
-	flow, err := analyzePluginFlow(spec.Programs[program].Instructions, spec)
-	if err != nil {
-		return nil
-	}
-	check := roCheck{flow: flow, coll: spec, roMaps: candidates, removeWritten: true}
-	flow.visit(func(i int, in asm.Instruction, st *flowState, entry bool) {
-		check.checkStore(i, in, st, entry)
-		check.checkCall(i, in, st, entry)
-	})
-	out := make(map[string]PluginMapShape)
+// ValidatePluginWithMaps validates a slot and collects controller candidates
+// in the same pass, including writes beyond the diagnostic limit.
+func ValidatePluginWithMaps(spec *ebpf.CollectionSpec, program, mapType string) (map[string]PluginMapShape, error) {
+	check := &roCheck{coll: spec, roMaps: SharedReadOnlyMapNamesSet(), candidates: map[string]PluginMapShape{}}
+	_, err := validatePluginForSlot(spec, program, mapType, check)
+	return check.candidates, err
+}
+
+func (c *roCheck) controllerMaps() {
 	typeName := func(t btf.Type) string {
 		if t == nil {
 			return ""
 		}
 		return t.TypeName()
 	}
-	for name := range candidates {
-		m := spec.Maps[name]
-		out[name] = PluginMapShape{m.Type, m.KeySize, m.ValueSize, m.MaxEntries, m.Flags, typeName(m.Key), typeName(m.Value)}
+	excluded := sharedMapNamesSet()
+	inner := map[*ebpf.MapSpec]bool{}
+	// Writes through an inner map are attributed to the outer map.
+	for _, name := range c.flow.names {
+		m := c.coll.Maps[name]
+		if m == nil || m.Type != ebpf.ArrayOfMaps && m.Type != ebpf.HashOfMaps {
+			continue
+		}
+		if m.InnerMap != nil {
+			excluded[m.InnerMap.Name] = struct{}{}
+			inner[m.InnerMap] = true
+		}
+		for _, kv := range m.Contents {
+			ref, _ := kv.Value.(string)
+			excluded[ref] = struct{}{}
+		}
 	}
-	return out
+	for _, name := range c.flow.names {
+		m := c.coll.Maps[name]
+		if _, skip := excluded[name]; skip || m == nil || inner[m] || len(m.Contents) > 0 || m.Flags&(unix.BPF_F_RDONLY|unix.BPF_F_WRONLY) != 0 {
+			continue
+		}
+		switch m.Type {
+		case ebpf.Hash, ebpf.Array, ebpf.LPMTrie, ebpf.PerCPUHash, ebpf.PerCPUArray:
+			c.candidates[name] = PluginMapShape{m.Type, m.KeySize, m.ValueSize, m.MaxEntries, m.Flags, typeName(m.Key), typeName(m.Value)}
+		}
+	}
 }
 
 func (s PluginMapShape) array() bool { return s.Type == ebpf.Array || s.Type == ebpf.PerCPUArray }
