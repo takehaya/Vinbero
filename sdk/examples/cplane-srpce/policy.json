@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "max_paths": 16384,
+  "max_batch_events": 16,
+  "contexts": [{
+    "name": "area",
+    "grants": [{"families": ["ls"], "peers": ["192.0.2.1"]}]
+  }]
+}

@@ -252,6 +252,24 @@ sequenceDiagram
     Q->>G: start で view を破棄し end まで宣言を保留して再構築
 ```
 
+### BGP-LS の topology を受け取る
+
+plugin は BGP-LS speaker が広告した topology を読めます ([RFC 9552](https://www.rfc-editor.org/rfc/rfc9552.html)、[RFC 9514](https://www.rfc-editor.org/rfc/rfc9514.html))。
+[peer の families](configuration.md#bgppeers) に `ls` を加え、input context の grant に `ls` と受信元の peer を指定します。
+peer は address か prefix で指定し、route target と経路の prefix は指定できません。
+unnumbered peer には `fe80::2%eth0` のように interface の zone を付けた link-local address を指定します。その interface だけが対象です。
+grant がない状態で `--family ls` を指定すると、登録は失敗します。
+`--family` を省略した場合も、LS を受け取れるのは grant がある場合だけです。
+plugin を登録しても peer との session は変わりません。
+
+host は `input_features` の `FeatureLS` (8192) で対応を示し、`bgp_path` で topology を渡します。
+[srpce の例](../../../sdk/examples/cplane-srpce/README.ja.md) は Node と Link の広告を読み、書き込み権限なしで最短経路木を求めます。
+live の更新でも snapshot でも destination の key は GoBGP が serialize した NLRI 全体です。
+Node descriptor の中の sub-TLV も含め、未知の NLRI descriptor を保持する GoBGP を使ってください。
+その部分を読み飛ばす古い decoder では、別々の経路が 1 つにまとまったり、key を作れなかったりします。
+SDK は受け取った key の全 byte を保ちます。
+GoBGP または host が壊れた LS 属性を破棄した場合も、plugin には NLRI が届きます。
+
 ## behavior の claim
 
 plugin は登録時に claim する codepoint を宣言します。claim 済みの経路は
@@ -1858,7 +1876,7 @@ encode した bytes を guest の buffer に書きます。戻り値は message 
 guest の `alloc` を呼び返さない形にしたのは、host function 実行中の再入を許さない
 言語 runtime があるためです。中身は capability、family、claim した behavior、
 locator、VRF、headend prefix と各 slot です。family 以外の空 list はその軸に
-何も渡していないことを表し、family の空 list は全 family を表します。
+何も渡していないことを表し、family の空 list はデフォルトの family と、grant があれば `ls` を表します。
 値は instance の間は変わらず、登録し直すと新しい instance が新しい値を読みます。
 
 native backend は同じ bytes を adapter が decode し、共有 controller に渡します。
@@ -2275,7 +2293,7 @@ daemon を再起動すれば、保存した登録のまま restore されます�
 
 - 購読の family だけに書いていた場合は、`--family ipv4_unicast` を外して同じ名前で
   登録し直します。それが唯一の `--family` だった場合は、代わりに必要な family を
-  指定します。`--family` を 1 つも付けない登録は全 family の購読になります。
+  指定します。`--family` を省くとデフォルトの family と、grant があれば `ls` を購読します。
 - input policy の grant に書いていた場合は、先に `unregister` します。残っている
   input policy と違う policy での登録は拒否するためです。`unregister` は plugin の
   転送状態と広告を撤去し、claim と委譲を解放します。grant を直して登録し直すまで、

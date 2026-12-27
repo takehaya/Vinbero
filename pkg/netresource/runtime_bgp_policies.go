@@ -276,6 +276,7 @@ var internedPolicyTokens = map[string]string{
 	"sr_policy_ipv6": "sr_policy_ipv6",
 	"mup_ipv4":       "mup_ipv4",
 	"mup_ipv6":       "mup_ipv6",
+	"ls":             "ls",
 }
 
 func decodeStrictRoutePolicy(data []byte) (ManagedBgpRoutePolicy, error) {

@@ -11,6 +11,9 @@ policy は、名前を付けた context と、family、route target、peer、pre
 VPN、EVPN、MUP、RD を持つ opaque family では、route target を指定します。
 RD を持たない opaque family では peer が必須で、route target と prefix は指定できません。
 `ipv6_unicast` と `sr_policy_ipv6` では peer と prefix がともに必須で、route target は指定できません。
+`ls` では peer を明示します。
+Prefix NLRI も含めて、route target と経路の prefix は指定できません。
+topology は [`gobgppath.DecodeLS`](go/cplane/README.ja.md#bgp-ls-の入力) で読みます。
 plugin は `ipv4_unicast` を購読できません。
 
 prefix を指定すると、経路の prefix 全体がその範囲に収まるときに一致します。

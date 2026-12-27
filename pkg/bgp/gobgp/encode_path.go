@@ -58,6 +58,12 @@ func encodeBGPPath(p *apiutil.Path, bestKnown bool) *bgp.EncodedBGPPath {
 			break
 		}
 		owned := copyPacketValue(reflect.ValueOf(attr)).Interface().(gobgppkt.PathAttributeInterface)
+		if ls, ok := owned.(*gobgppkt.PathAttributeLs); ok && p.Family == gobgppkt.RF_LS {
+			if data := encodeLSAttribute(ls); data != nil {
+				out.Attributes = append(out.Attributes, data)
+			}
+			continue
+		}
 		data, err := owned.Serialize()
 		if err != nil {
 			out.EncodingError = fmt.Sprintf("encode attribute %d: %v", i, err)
@@ -69,6 +75,18 @@ func encodeBGPPath(p *apiutil.Path, bestKnown bool) *bgp.EncodedBGPPath {
 		out.Attributes = nil // Never expose a successful-looking partial attribute set.
 	}
 	return out
+}
+
+// Discard a malformed BGP-LS Attribute as a unit (RFC 9552), keeping
+// the NLRI and other attributes. GoBGP may skip a partial TLV header or
+// an End.X sub-TLV. Once those bytes are gone we cannot distinguish a
+// malformed sub-TLV from an unknown one. Never infer a shorter length.
+func encodeLSAttribute(a *gobgppkt.PathAttributeLs) []byte {
+	data, err := a.Serialize()
+	if err != nil || a.Length != 0 && len(data) != a.Len() {
+		return nil
+	}
+	return data
 }
 
 // Some packet serializers mutate nested TLV lengths. Copy the packet graph
@@ -170,6 +188,10 @@ func packetRouteKey(nlri gobgppkt.NLRI) ([]byte, error) {
 		}
 		key := append(rd, n.Prefix.Addr().AsSlice()...)
 		return append(key, byte(n.Prefix.Bits())), nil
+	case *gobgppkt.LsAddrPrefix:
+		// GoBGP keys the LS table on the full NLRI. String omits
+		// descriptors such as the OSPF area.
+		return n.Serialize()
 	case *gobgppkt.PluginOpaqueNLRI:
 		return n.RouteKey(), nil
 	default:
