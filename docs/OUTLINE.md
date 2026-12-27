@@ -55,6 +55,7 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 ### control plane plugin のサンプル
 
 - [BGP observer](sdk/examples/cplane-bgp-observer/README.ja.md) | 受信した経路を GoBGP の型で読み、ログに出す読み取り専用の plugin
+- [BGP-LS から求める最短経路](sdk/examples/cplane-srpce/README.ja.md) | topology と起点からの最短経路を log に出す
 - [独自の endpoint behavior（control plane）](sdk/examples/cplane-custom-behavior/README.ja.md) | operator 独自の SRv6 endpoint behavior を control plane から動かす
 - [Color steering](sdk/examples/cplane-color-steer/README.ja.md) | locator 経路から SR Policy の candidate を宣言する
 - [JSON で設定する Cplane と Dplane の behavior](sdk/examples/cplane-custom-cdplane-behavior/README.ja.md) | service SID の広告と、外側 IPv6 送信元のフィルタ

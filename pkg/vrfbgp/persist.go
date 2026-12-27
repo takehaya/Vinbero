@@ -60,7 +60,7 @@ func (m *Manager) Restored(vrfName string) bool {
 // their RD and route targets are put in canonical form, since an earlier
 // version saved them as they were typed. It runs at boot, before the bindings
 // are shared. A record that could not have been saved (no name, a name twice
-// or already bound, a built-in family a binding cannot name, an unknown
+// or already bound, a family a binding could never name, an unknown
 // direction, legacy lists that disagree with the families, an endpoint
 // behavior outside the range a binding may name) is refused rather than
 // repaired, like the rest of the state file. RD and route-target strings are
@@ -122,10 +122,9 @@ func restorable(b Binding) (Binding, error) {
 	}
 	b.EVPNRT5 = evpnRT5
 	for fam, fp := range b.Families {
-		// A built-in family a binding cannot name was never saved. Any
-		// other name may be an opaque family the config had when the
-		// binding was saved: it is restored, pending (PendingFamilyReason).
-		if bgp.IsBuiltinFamily(fam) {
+		// Before BGP-LS support a binding could name an opaque family
+		// called ls. Restore it like any missing opaque family, pending.
+		if fam != bgp.FamilyLS && bgp.IsBuiltinFamily(fam) {
 			if err := ValidateFamily(string(fam)); err != nil {
 				return Binding{}, err
 			}
@@ -157,8 +156,12 @@ func restorable(b Binding) (Binding, error) {
 // hold such a family: one saved while an opaque family was in
 // bgp.global.opaque_families with has_rd keeps it after the family left
 // the config or lost has_rd, and no route of it reaches the binding. The
-// family takes effect again at the first start that has it.
+// family takes effect again at the first start that has it, unless its
+// name is now reserved.
 func PendingFamilyReason(fam bgp.Family) string {
+	if fam == bgp.FamilyLS {
+		return "ls is now reserved for BGP-LS. Remove the old opaque family from this binding and add it under a new name"
+	}
 	if ValidateFamily(string(fam)) == nil {
 		return ""
 	}

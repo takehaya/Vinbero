@@ -233,7 +233,7 @@ func TestRegisterRefusesUnknownFamily(t *testing.T) {
 // Pin of unchanged behaviour: every deliverable family, alone or together, a
 // registered opaque family, and an empty list still register through every
 // entry point, and a late registration replays exactly what it subscribed
-// to (every deliverable family when it named none).
+// to (the default families when it named none).
 func TestRegisterAcceptsDeliverableFamilies(t *testing.T) {
 	spec := bgp.OpaqueFamilySpec{Name: "opaque-register", AFI: 1, SAFI: 98, FixedLen: 8, KeyBytes: 8}
 	registerOpaque(t, spec)
@@ -243,8 +243,8 @@ func TestRegisterAcceptsDeliverableFamilies(t *testing.T) {
 		families []bgp.Family
 		replayed []bgp.Family
 	}{
-		{"nil", nil, all},
-		{"empty", []bgp.Family{}, all},
+		{"nil", nil, bgp.WildcardFamilies()},
+		{"empty", []bgp.Family{}, bgp.WildcardFamilies()},
 		{"every deliverable family", all, all},
 	}
 	for _, f := range all {
@@ -271,7 +271,7 @@ func TestRegisterAcceptsDeliverableFamilies(t *testing.T) {
 				defer cancel()
 				want := tc.replayed
 				if ep.name == "RegisterBuiltin" && len(tc.families) == 0 {
-					want = append(slices.Clone(all), bgp.FamilyIPv4Unicast)
+					want = append(bgp.WildcardFamilies(), bgp.FamilyIPv4Unicast)
 				}
 				if !ep.replays {
 					want = nil
@@ -330,7 +330,7 @@ func TestOpaqueFamilyRegisteredAfterConsumer(t *testing.T) {
 }
 
 // A snapshot for a consumer that named no family lists the loc-rib once for
-// each deliverable family, including an opaque family registered since the last
+// each default family, including an opaque family registered since the last
 // one, and never for ipv4_unicast, which the session cannot list.
 func TestFullSnapshotListsTheDeliverableFamilies(t *testing.T) {
 	src := &fakeSource{}
@@ -412,8 +412,8 @@ func TestIPv4UnicastBuiltinOnlyDelivery(t *testing.T) {
 		t.Fatalf("builtin-v4 got %+v, want 1 ipv4_unicast", builtinExplicit.got)
 	}
 
-	// Late registration replay after Start: plugin replays DeliverableFamilies only;
-	// builtin replays DeliverableFamilies + ipv4_unicast.
+	// Late registration replay after Start: plugin replays WildcardFamilies only;
+	// builtin replays WildcardFamilies + ipv4_unicast.
 	var latePlugin, lateBuiltin collector
 	if _, err := d.Register("late-plugin", nil, latePlugin.handle); err != nil {
 		t.Fatalf("Register late-plugin: %v", err)

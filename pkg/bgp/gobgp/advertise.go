@@ -479,6 +479,8 @@ func vinberoFamilyToAPI(f bgp.Family) (gobgppkt.Family, error) {
 		return gobgppkt.RF_MUP_IPv4, nil
 	case bgp.FamilyMUPIPv6:
 		return gobgppkt.RF_MUP_IPv6, nil
+	case bgp.FamilyLS:
+		return gobgppkt.RF_LS, nil
 	default:
 		if spec, ok := bgp.LookupOpaqueFamily(f); ok {
 			return gobgppkt.NewFamily(spec.AFI, spec.SAFI), nil

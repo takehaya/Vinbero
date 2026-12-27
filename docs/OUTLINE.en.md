@@ -56,6 +56,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 ### Control-plane plugin examples
 
 - [BGP observer](sdk/examples/cplane-bgp-observer/README.md) | A read-only plugin that decodes received routes with GoBGP types and logs them
+- [BGP-LS shortest paths](sdk/examples/cplane-srpce/README.md) | Log the topology and shortest paths from a chosen root
 - [Custom endpoint behavior (control plane)](sdk/examples/cplane-custom-behavior/README.md) | Drive an operator's own SRv6 endpoint behavior from the control plane
 - [Color steering](sdk/examples/cplane-color-steer/README.md) | Declare SR Policy candidates from locator routes
 - [Cplane and Dplane behavior configured in JSON](sdk/examples/cplane-custom-cdplane-behavior/README.md) | Advertise a service SID and filter outer IPv6 sources
