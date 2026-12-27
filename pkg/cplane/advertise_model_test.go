@@ -1459,7 +1459,12 @@ func checkStep(st modelStep, before, s *modelState, l modelLeft, step int, passi
 	prevWire := st.prevWire
 	// Compare actual targets across the step. A preceding failed
 	// composition may never have installed its desired target.
-	if st.prevTarget != st.target && s.failWd[mP1] {
+	// Input cleanup deliberately removes stale forwarding even when
+	// BGP is down. A replacement composition must leave it intact.
+	if s.cleanupOwed && st.target != "" {
+		add("input cleanup", "stale target %s still installed", st.target)
+	}
+	if st.prevTarget != st.target && s.failWd[mP1] && !s.cleanupOwed && !s.dead {
 		for key, sid := range prevWire {
 			if keyPrefix(key) == mP1 && s.wire[key] == "" && st.wire[key] == sid {
 				add("forwarding changed", "%s still live, target changed from %s to %s", key, st.prevTarget, st.target)
