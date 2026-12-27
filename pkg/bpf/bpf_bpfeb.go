@@ -374,18 +374,20 @@ type BpfSrPolicyKey struct {
 	Id        uint32
 }
 
-type BpfSrPolicyValue struct {
-	_     structs.HostLayout
-	Lists [16]struct {
-		_            structs.HostLayout
-		Len          uint8
-		FoldOff      uint8
-		FoldKindCsid uint8
-		FoldBlockLen uint8
-		Segs         [10][16]uint8
-	}
+type BpfSrPolicyLists struct {
+	_      structs.HostLayout
+	Lists  [16]BpfSrPolicyValue
 	Cutoff [15]uint32
 	Count  uint32
+}
+
+type BpfSrPolicyValue struct {
+	_            structs.HostLayout
+	Len          uint8
+	FoldOff      uint8
+	FoldKindCsid uint8
+	FoldBlockLen uint8
+	Segs         [10][16]uint8
 }
 
 type BpfStatsEntry struct {
@@ -580,6 +582,7 @@ type BpfMapSpecs struct {
 	SlotStatsHeadendV4     *ebpf.MapSpec `ebpf:"slot_stats_headend_v4"`
 	SlotStatsHeadendV6     *ebpf.MapSpec `ebpf:"slot_stats_headend_v6"`
 	SlotStatsServiceReturn *ebpf.MapSpec `ebpf:"slot_stats_service_return"`
+	SrPolicyListsMap       *ebpf.MapSpec `ebpf:"sr_policy_lists_map"`
 	SrPolicyMap            *ebpf.MapSpec `ebpf:"sr_policy_map"`
 	StatsMap               *ebpf.MapSpec `ebpf:"stats_map"`
 	SviToBdMap             *ebpf.MapSpec `ebpf:"svi_to_bd_map"`
@@ -690,6 +693,7 @@ type BpfMaps struct {
 	SlotStatsHeadendV4     *ebpf.Map `ebpf:"slot_stats_headend_v4"`
 	SlotStatsHeadendV6     *ebpf.Map `ebpf:"slot_stats_headend_v6"`
 	SlotStatsServiceReturn *ebpf.Map `ebpf:"slot_stats_service_return"`
+	SrPolicyListsMap       *ebpf.Map `ebpf:"sr_policy_lists_map"`
 	SrPolicyMap            *ebpf.Map `ebpf:"sr_policy_map"`
 	StatsMap               *ebpf.Map `ebpf:"stats_map"`
 	SviToBdMap             *ebpf.Map `ebpf:"svi_to_bd_map"`
@@ -770,6 +774,7 @@ func (m *BpfMaps) Close() error {
 		m.SlotStatsHeadendV4,
 		m.SlotStatsHeadendV6,
 		m.SlotStatsServiceReturn,
+		m.SrPolicyListsMap,
 		m.SrPolicyMap,
 		m.StatsMap,
 		m.SviToBdMap,
