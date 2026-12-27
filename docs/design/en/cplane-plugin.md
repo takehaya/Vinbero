@@ -414,9 +414,9 @@ in the listing, and rewrites every declared entry. On success it rebuilds the re
 An incremental apply skips no checks. For every entry in the declaration it checks scope,
 prefix normalization and duplicates, VRF, and quota (the count in the declaration plus the
 count held in families not declared), and takes the lease on every key. A key whose lease
-another owner holds makes the whole declaration fail, even if its value has not changed.
+another owner holds blocks additions and updates, even if its value has not changed.
 Each key to be written is also checked against the BPF owner map before writing, and if even
-one belongs to another owner, nothing is written and the declaration is refused. The writes
+one belongs to another owner, only removals from a standalone set can proceed. The writes
 and deletes themselves are owner-checked on the BPF side too. For identical entries, only
 the owner lookup and the rewrite are skipped.
 
@@ -436,11 +436,10 @@ again at the next full apply.
 
 The record after a failure partway:
 
-- A refusal by checks, quota, ownership or lease happens before the map is touched, so the
-  record stays. The plugin's next declaration is applied as a difference as before, unless one
+- A refusal that leaves the map untouched also leaves the record in place. The plugin's next declaration is applied as a difference as before, unless one
   of the conditions above (an expired record, for one) calls for a full apply.
 - On a failure after the map started to change, the record for that apply's family is
-  discarded. How far the writes got is unknown without re-reading the map. The next
+  discarded. This includes removing omitted keys when additions are refused. How far the writes got is unknown without re-reading the map. The next
   declaration becomes a full apply, recomputes the difference from the map, and converges.
 
 "The previous set" is therefore the set of the last successful apply, and after a failure
@@ -478,7 +477,7 @@ applied in full from an empty state.
 `headend.ApplySet` and `cplane.ApplyHeadendSet`, which keep no record, always do a full
 apply.
 
-Two owners writing the same key is refused fail-closed at declaration time. A desired set is
+For headend entries the host checks ownership before writing any declared key. A desired set is
 diffed per owner, so if two owners declare the same key, each keeps a view that is consistent
 as its own set while they fight over one map entry. For BPF maps, the per-entry owner map is
 the final enforcement; the lease is the front line that refuses early and names the other
@@ -986,9 +985,13 @@ instance is applied that leaves it out:
   apply does ([incremental headend apply](#incremental-headend-apply)), it writes the same value.
   An advertisement declared with the same SID and attributes in a set of advertisements is not sent
   again, so the peers see nothing.
-- A composition that carries advertisements is different: applying the first composition of the new
-  instance withdraws all of the plugin's routes and then advertises those it declares, so the
-  peers see a withdrawal.
+- A composition also leaves unchanged advertisements on the wire. Once the host accepts the new
+  instance's route set, even with status 4, the registration deadline no longer applies to its
+  routes. The host retries failed updates and withdrawals one key at a time. A failed update
+  leaves the old value in use until the replacement succeeds.
+- During a timed takeover the host can retry unfinished forwarding and the previous instance's
+  last refused ADVERTISE or COMPOSITION set. These retries cannot extend the original deadline.
+  If the successor declares nothing, even the outputs installed by those retries expire.
 - A lower quota, such as `max_headend_entries`, does not delete the outputs above it at the
   registration. It applies to what the new instance declares.
 - An input loss before the new instance has declared its outputs follows `on_input_loss`. Under
@@ -1154,6 +1157,16 @@ What the host provides. All are imported from the `vinbero` module.
 | `apply_commit(gen) -> i32` | Applies the difference |
 | `apply_abort(gen)` | Discards the transaction |
 
+`apply_commit` returns 0 on success, including when the host stages a declaration for publication.
+A GROUPS commit also returns 0 when the host accepts it with individual groups pending or skips
+an oversized group. Check the output status for those failures. A rejected commit returns 1 to 3
+(2 for an ownership or quota conflict). It returns 4 when it accepted an
+ADVERTISE or COMPOSITION declaration and the host still has to retry forwarding, advertise a
+route or finish a withdrawal
+([How the host accepts an ADVERTISE declaration](#how-the-host-accepts-an-advertise-declaration)).
+An SDK that does not know 4 takes it for a failure and declares again; applying the same
+declaration again does not change the wire.
+
 `log` and `now_monotonic` are holes that break determinism on purpose. The sandbox has
 neither stdout nor a filesystem, so without log a plugin author has no way to investigate.
 Without a clock, liveness logic cannot be written. No other nondeterministic input is added
@@ -1253,10 +1266,9 @@ inject routes into a VRF it is not bound to by attaching an extra RT. With deriv
 route disappears by construction, and the scope side no longer needs to normalize variant RD
 notations. A declaration that contains an RD or RT is refused, not silently ignored.
 
-If a binding is receive-only and has no RD, advertisements into that VRF are refused, because
-the route would go out with an RD the operator did not choose. Likewise, if a binding has no
-export RT for that family, the advertisement is refused. With empty RTs the route would be
-imported by no one, and it would look successful while reaching nobody.
+An ADVERTISE route waits if its binding is receive-only and has no RD, or if the family has
+no export RT. The host cannot choose an RD for the operator, and no peer would import the
+route with empty RTs.
 
 RT derivation decides who imports a route; where the route leads is decided by the SRv6
 SID in the prefix-SID TLV. With derivation alone, a plugin scoped to VRF blue could
@@ -1266,10 +1278,52 @@ The built-in auto-exporter and operator service SIDs are also allocated from the
 `locator.Manager` within the same locator, so a match on "under the locator" alone would let a
 plugin advertise behind someone else's SID, and exclusivity of locator names between plugins
 alone cannot stop built-in or operator allocations. The host holds the addresses of allocated
-SIDs, so this match is done in the apply path, which knows the owner's live SID set. A SID not
-yet allocated fails, and the reconcile after the local SID declaration is applied retries it.
-Why the next hop and the segments within a grant are not constrained is summarized in the next
+SIDs, so this match is done in the apply path, which knows the owner's live SID set. A route naming
+a SID not yet allocated is not advertised; it waits, and is matched again when the plugin next
+applies a local SID declaration. Why the next hop and the segments within a grant are not constrained is summarized in the next
 section.
+
+### How the host accepts an ADVERTISE declaration
+
+The host keeps an ADVERTISE declaration as the plugin wrote it and reconciles its routes one by
+one against the routes on the wire. It refuses the declaration as a whole, and keeps the previous
+one, when the declaration itself is wrong: a route it cannot parse, two routes with the same key
+(two opaque routes whose NLRIs differ only after the family's key bytes have one key), a route
+outside the scope (family, VRF), an endpoint behavior the plugin did not claim, the quota, more
+routes than the binding's limit at the time of the declaration, or an RD written into an opaque
+NLRI. When a route cannot go out because of state outside the plugin, the host accepts the
+declaration and only that route waits: the VRF has no binding, the locator is not registered,
+the plugin does not hold the SID, another producer holds the key, BGP or the encoder refuses it
+once the binding's values are filled in, and so on. A declaration staged before the plugin was
+published returned 0 at its commit, so when the host refuses it at the publication it holds it,
+retries it with the worker's timer and counts it in `pending_declarations` until it applies or a
+newer declaration replaces it. While it is held, a binding edit only withdraws routes of the
+declaration it replaces, and puts none back.
+
+A live ADVERTISE or COMPOSITION commit returns 4 if the host accepts it with work still pending.
+This includes a failed withdrawal or a forwarding write even when every declared route is live.
+In Go, check `cplane.Accepted(err)` before resubmitting a declaration.
+The host logs the reason and retries the outstanding work.
+
+The host checks the accepted declaration against current bindings, locators and local SIDs.
+If a replay drops a refused ADVERTISE, the host resumes advertising eligible routes from the accepted declaration.
+For example, when two VRFs share a key and the previous winner loses its SID, the other route can take its place.
+A binding edit in another VRF cannot cancel that recovery.
+A route waiting for a local SID leaves the declaration if the plugin still lacks that SID after its next successful local SID apply.
+
+The host leaves unchanged paths on the wire.
+It withdraws every live reference to a departing SID before releasing it.
+After a BGP failure the worker waits at least one second before retrying that operation and doubles the delay up to a minute.
+An unrelated SID change preserves that delay.
+A newly accepted route declaration starts its own attempts. A new registration enforces its scope immediately.
+Releasing a lease wakes the workers waiting for that key.
+A failure on one route allows unrelated routes to proceed.
+The host counts pending work on the accepted declaration once per owner in `pending_declarations`, regardless of the number of routes.
+
+When two VRFs share a wire key, only one route is selected. The host counts the other routes
+and those excluded by a lowered VRF prefix cap in `suppressed_routes` (the `SUPPRESSED` column
+of `vinbero plugin cplane stats`). They remain declared. They do not cause status 4, count as
+pending or delay restoration. A binding change can make them eligible again.
 
 ### What scope constrains and what is free within a grant
 
@@ -1299,39 +1353,28 @@ the aux discriminator (see the data plane boundary section below).
 The binding's `MaxPrefixes` also applies to a plugin's advertisements, so that granting a VRF
 does not mean granting an unlimited VRF.
 
-Operators edit bindings while plugins are running, so derived values are re-derived when the
-binding changes. Unbind works the same way: routes for a VRF whose binding is gone are taken off
-the wire. The RD, RT and limit are fixed when a declaration is applied, so without this, changing
-an export RT would leave paths carrying the old RT on the wire until the plugin declares again.
-An event-driven plugin may not declare again for a long time. The declaration path refuses an
-out-of-range set as a whole, but this re-derivation withdraws what exceeds the limit. Refusing
-when the operator lowers the limit would leave all the routes in place, the opposite of what was
-asked.
-
-The re-derivation starts from the plugin's last applied ADVERTISE declaration, not from the
-routes still on the wire. Routes an unbind took off the wire come back when the VRF is bound
+A binding edit re-derives the affected VRF's routes from the last accepted ADVERTISE or
+COMPOSITION declaration. When the operator lowers the limit, the host withdraws the excess
+routes. Routes an unbind took off the wire come back when the VRF is bound
 again. When two VRFs that share an RD declare the same prefix, one route is advertised under the
-key: the one on the wire, or, when none of them is, as after a composition rebuild withdrew every
-route or when the route on the wire was a third VRF's that lost it, the one of the VRF whose name
-sorts first. When an RD change moves a route's key and another plugin holds the new key, or the
-advertisement to BGP fails, the re-derivation is retried on the worker's timer and counted in the
-stats' `pending_declarations` until it succeeds. The plugin's other routes are re-derived
+key. The route already on the wire keeps the key. If neither is on the wire, the VRF whose name
+sorts first wins. When another plugin holds the new key after an RD change or BGP refuses the
+advertisement, the worker retries the affected keys. The declaration counts once in
+`pending_declarations` until it succeeds. The plugin's other routes are re-derived
 meanwhile: each is advertised on its own, so a key another plugin holds, or a route BGP refuses
 because another producer such as the built-in exporter originates the same NLRI, does not hold
 back the rest. A route taken off the wire because the plugin
 released its local SID is not put back, even though the declaration still names it; if that
 withdrawal fails, the declaration keeps the route, because the SID stays too. A declaration
-whose application failed part way is not the starting point; the routes it left on the wire are,
-because the plugin was told it failed. When a plugin without an input policy is registered again,
+some of whose routes could not be advertised is still accepted, and is the starting point of
+the re-derivation. When a plugin without an input policy is registered again,
 or one with an input policy is registered again and the host does not delete its state
-([registering a running plugin again](#registering-a-running-plugin-again)), the new instance takes over the previous instance's ADVERTISE declaration,
+([registering a running plugin again](#registering-a-running-plugin-again)), the owner keeps the accepted declaration,
 so a route an unbind took off the wire before the re-registration comes back when the VRF is bound
 again. Routes the new instance may not advertise (it lacks the capability, the route is outside its
-scope, or it does not hold the SID or claim the endpoint behavior) are withdrawn at the
-re-registration and left out of what it takes over, so a later re-registration that allows them
-again does not put them back until the plugin declares them. A route kept off the wire only by a
-missing binding is taken over. A withdrawal of every route of the plugin that failed, for example
-in a composition rebuild, is owed by the plugin rather than the instance. When a plugin without an
+scope, it gave up the SID or it lacks the endpoint behavior claim) are withdrawn and removed
+from the declaration. Widening the scope later does not restore them. The owner retains a route
+waiting only for a binding, a missing locator or a SID it has yet to acquire. A withdrawal of every route of the plugin that failed is owed by the plugin rather than the instance. When a plugin without an
 input policy is registered again, it is done before the new instance re-derives the routes it takes
 over, so those routes do not move to a new RD; if it fails, the re-registration fails as it does
 when other state outside the new grants cannot be removed, and the next registration does it
@@ -1339,53 +1382,42 @@ first again. An instance with an input policy that keeps its state retries it. A
 re-derivation of ADVERTISE routes is not such a withdrawal: the new instance re-derives those
 routes with the binding's current values.
 
-Routes a plugin with an input policy advertises with ADVERTISE are re-derived the same way. For a
-plugin that uses a composition, whichever of the composition and the ADVERTISE declaration was
-declared later decides the routes. Declaring the composition again, even unchanged, withdraws the
-ADVERTISE routes and advertises the composition's. An ADVERTISE declaration made before it and
-waiting for a retry is not applied, also while the composition cannot be applied yet. A
-re-derivation still owed for such a declaration only withdraws the routes whose VRF is unbound or
-whose RD or route targets changed, and advertises nothing; it is retried until the composition is
-applied, because a replay can discard the composition, and the declaration then decides the routes
-again. A binding change then rebuilds the composition, which withdraws every route of the plugin,
-and the composition's retry advertises its routes once it can be applied. A composition committed
-while a re-derivation of an ADVERTISE declaration runs stops it before its next advertisement, and
-its retry then does the same. The reverse does not hold: a composition waiting for a retry is
-applied with its routes once it can be, even when the plugin has since committed an ADVERTISE
-declaration that is itself waiting for a retry; that declaration replaces the routes when it
-applies. Only an ADVERTISE declaration that changed the routes on the wire, in full or part way,
-takes the routes from a composition declared before it. When a replay
-is published, its declarations are applied in the order they were made, so a composition's routes
-can be on the wire briefly before an ADVERTISE declaration made after it replaces them. Rebuilding a composition for a binding change or a retry
-withdraws every route first. If ADVERTISE was declared after that composition, the composition's
-routes are not advertised, and the routes of the ADVERTISE declaration are advertised again once
-the rebuild is done. If the withdrawal fails, the composition's retry starts again from the
-withdrawal. When there is no composition to apply again, for example because the replay did not
-declare one, the withdrawal alone is retried and counted in `pending_declarations`.
+The host orders commits for each owner across registrations. A new instance can prepare
+declarations while its predecessor still runs. The host numbers those declarations together,
+in commit order, when it publishes them. A live commit after publication therefore takes
+precedence over the staged work. Binding edits during handoff wait for the new holder.
+When the plugin keeps its input state, the holder also retries unfinished forwarding.
+Clearing the owner invalidates older work, including a retry already taken from the queue.
 
-For a plugin that uses a composition, when a binding changes during a replay, the routes stay as
-they are and the change is applied when the replay is published. Declarations made during the
-replay are held until publication, so withdrawing at once would leave nothing on the wire for the
-length of the replay. A plugin with an input policy whose routes on the wire do not come from an
-ADVERTISE declaration counts as using a composition, also when the composition failed part way or
-was taken over from the instance it replaced. A local SID drain withdraws the ADVERTISE routes naming the SID it
-expires and re-derives nothing; during the replay, so it does with a composition's routes. If the replay keeps failing, routes in a VRF that was unbound also stay until
-publication. A plugin waiting for the cleanup after an input failure applies the change when the
-replay after the cleanup is published. A plugin that does not use a composition re-derives its
-ADVERTISE routes at once, even during a replay, and retries a failed re-derivation during the
-replay too. If the plugin is replaced before publication and its routes are taken over, the new
-instance applies the change, and so does a withdrawal the previous instance was still retrying.
-Routes the new instance took over from the previous instance's composition also wait for the
-publication of the new instance's replay. Routes it took over from an ADVERTISE declaration are
-re-derived at once, as for a plugin that does not use a composition, unless the new instance's
-replay has committed a composition by then. The instance that takes the routes over also takes over
-the ADVERTISE declaration, so a route an unbind took off the wire before the replacement comes back
-when the VRF is bound again. A plugin registered again while a binding change is being applied to
-each plugin also gets the change. To reach such plugins, the host goes over the plugin list up to
-four times, so a plugin replaced again each time before the change reaches it gets the change only
-with the next binding change.
+The latest accepted ADVERTISE or COMPOSITION declaration decides the routes. Before accepting a
+composition the host checks the grants, duplicate keys, headend ownership and leases, MUP gates
+and the quota. The quota includes keyed groups, uplinks, peers and MAC entries. A refused
+composition leaves the previous declaration in effect. The host retries it until a later commit
+of that kind or the start of a replay drops it.
+
+The host withdraws routes that leave before removing their forwarding. A failed withdrawal keeps
+the old forwarding in place. The host retries each failed withdrawal after its delay and
+resumes the composition's writes once all withdrawals succeed. New or changed routes
+wait for the composition's forwarding writes. Routes that stay unchanged remain on the wire.
+The host retries unfinished writes even during replay. A later ADVERTISE declaration replaces
+only the routes. Retrying the earlier forwarding leaves those routes alone.
+
+During replay, binding changes apply immediately to the accepted routes, including routes
+inherited from a previous instance. An unbind withdraws the affected routes and a new binding
+brings them back. Input loss clears the declaration and cancels pending forwarding. A SID drain
+withdraws the routes that use the expired SID.
+
+The manager records binding edits with the owner. After a handoff the new holder processes
+any edits still outstanding.
 
 ### Headend VRFs and prefixes
+
+For a valid HEADEND_V4 or HEADEND_V6 set the host removes the owner's omitted entries
+even when an ownership conflict, lease, quota or map capacity prevents additions. The host
+reports the refusal and writes no new or changed values. A change that only removes entries
+can proceed after a quota reduction even if the remaining count still exceeds the limit.
+A malformed declaration changes nothing. A refused group or composition keeps its previous
+forwarding unless the MUP controller also requests withdrawals with `prune_mup_on_refusal`.
 
 The key of `headend_v4_map` is `{vrf_id, prefix}`. A plugin can declare a VRF by name per entry
 (`PluginHeadendEntry.vrf`, `HeadendEntry.VRF` in the SDK); omitting it or writing `global` means
@@ -1631,7 +1663,9 @@ If the host lacks `FeatureLocalSIDCSID` (mask 64 in `input_features`), the Go SD
 Advertise the SID with the plugin's own claimed codepoint, such as `0x8001`.
 The host supplies the locator's SID Structure with AL=0 for an `ADVERTISE` declaration.
 A raw Prefix-SID in a composition must include that structure explicitly.
-The host rejects standard NEXT-C-SID codepoints for this SID.
+For an installed NEXT SID, the host refuses a declaration that uses a family default,
+a standard NEXT-C-SID codepoint or a behavior the plugin did not claim. It checks the
+behavior again before advertising a route that waited for its SID.
 A peer following [RFC 9800 §6.2, S12](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.2) can append the SID at the end of a container when the block matches and the fields fit.
 To place it in the middle, the operator must explicitly build the container knowing the plugin's behavior.
 
@@ -1732,6 +1766,12 @@ not in the grants. The host refuses a whole composition with one entry outside t
 scope, so the MUP composition controller leaves such entries out, logs each the first time it is
 left out (beyond eight in one revision, only their number), and applies the rest. The host leaves the field out before the call timeout when the envelope would pass
 `max_buffer_bytes` with it; the guest then leaves the ST2 delegation, endpoint and TEID checks to the host.
+
+The MUP controller sets `prune_mup_on_refusal` to request withdrawals separately from
+the replacement. If both the accepted and new compositions set this flag and contain only
+headends and MUP uplinks, a quota or ownership refusal still removes omitted sessions.
+The host keeps the previous values for retained sessions and retries the full revision.
+An older host ignores the flag. This option does not apply to advertisements or EVPN.
 
 A context grant's `route_targets` are written in the
 [same form](srv6_bgp.md#writing-rd-and-rt) as a binding's RTs. The host compares them with the
@@ -2235,9 +2275,9 @@ Refresh, for example from another plugin's `unregister`.
   same: declarations during the swap are held, and if instantiate fails they are not applied.
   Without this, the empty declaration of an instance that failed to start would remain, having
   pruned the previous instance's state.
-- Declarations are numbered in commit order, and if a newer declaration of the same kind has been
-  applied, the older one is not applied. A declaration declares the set itself, so this keeps a
-  retry or a staged drain from overwriting a newer set with an older one.
+- For complete sets, a newer commit of the same kind discards the older set held for retry,
+  even when the newer commit fails. GROUPS replaces pending declarations by group key.
+  Other keys stay pending until applied or removed.
 - Publication happens at a host-side barrier after the worker has processed end of replay and the
   held live events. A successful EOR alone does not publish.
   For sources that support snapshots, the manager uses its own snapshot regardless of whether there
@@ -2251,11 +2291,20 @@ Refresh, for example from another plugin's `unregister`.
   declaration applied describes the whole network, not whatever events happened to be in the queue.
   For a plugin that declares a desired set, this difference is the difference between converging and
   pruning everything it holds.
-- However many times the same kind is committed before publication, only the latest set is kept.
-  In addition to the limits on open transactions and on each set's entry count and byte count, the
-  number of staged sets kept is limited to the number of kinds. When the instance changes, earlier
-  pending declarations are discarded too, and the old instance's declarations are never retried
-  before the replay.
+- Before publication the host stages at most one complete set of each kind. GROUPS keeps
+  the latest replacement for each key. The limits on open transactions, entries and bytes
+  still apply. A timed takeover can also carry a refused set through replay until its deadline.
+  At publication the host applies staged sets in commit order. It checks a later local SID set
+  before deferring new advertisements that name a SID the set would release. A refused set
+  leaves the live routes and their declaration intact. A route moved to a retained SID first
+  is updated in place. ADVERTISE and COMPOSITION both state the
+  routes, so the later of the two staged sets applies first, and once it is applied the earlier one finds the routes taken:
+  an earlier ADVERTISE is not applied, and an earlier composition writes only its forwarding. The
+  routes that leave are thus withdrawn before that composition removes the forwarding they lead
+  to. If the host refuses the later set, it applies the earlier one in its original commit order,
+  before any SID release that followed it. An earlier composition can finish advertising the
+  paths it declared at publication even if a withdrawal or a forwarding write needs a retry.
+  The later set replaces those routes when its retry succeeds. Retries follow the same order.
 - Changes and deletions of a local SID happen after the withdraw of the advertisements that refer to
   it succeeds. Ordinary commits, publication, retries and narrowing of authorization use the same
   processing. If the withdraw fails, the SID is kept. Whether to advertise after the change is

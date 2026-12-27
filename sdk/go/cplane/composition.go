@@ -31,6 +31,9 @@ func (c *Client) ApplyComposition(set Composition) error {
 		var body, chunk wire.Encoder
 		if i == 0 {
 			chunk.Uint(8, set.Revision)
+			if set.PruneMUPOnRefusal {
+				chunk.Uint(11, 1)
+			}
 			return chunk
 		}
 		i--

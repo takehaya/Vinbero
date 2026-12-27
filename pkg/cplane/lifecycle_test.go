@@ -320,7 +320,7 @@ func TestDiedTakingOverKeepsWhatThePredecessorHeld(t *testing.T) {
 		t.Fatalf("claims %v: the behavior the predecessor claimed went with its outputs still installed", got)
 	}
 	succ.ops.applyMu.Lock()
-	held := succ.ops.advertiseDeclHeld
+	held := succ.ops.advertiseDeclHeld.Load()
 	succ.ops.applyMu.Unlock()
 	if !held {
 		t.Fatal("the stopped plugin does not hold its predecessor's ADVERTISE declaration")
@@ -412,7 +412,7 @@ func TestUnregisterAfterDiedTakingOverLeavesNothing(t *testing.T) {
 	for _, p := range []*plugin{old, succ} {
 		_, _ = p.ops.ReconcileAdvertised(ctx)
 		p.ops.RetryPending()
-		_, _ = p.ops.reconcileComposition(ctx)
+		_, _ = p.ops.ReconcileAdvertised(ctx)
 	}
 	if ops.countV4() != 0 {
 		t.Fatalf("back after the unregistration: %v", sortedV4(ops))
@@ -767,7 +767,7 @@ func TestBindingEditWaitsForTheHolder(t *testing.T) {
 		if applied := a != adds || w != withdrawals; applied != tc.applied {
 			t.Errorf("state %d: applied %v", tc.state, applied)
 		}
-		if owed := p.bindingReconcileOwed; owed != tc.owed {
+		if owed := p.edits.pending(); owed != tc.owed {
 			t.Errorf("state %d: owed %v", tc.state, owed)
 		}
 		if tc.state != genHandingOver {
@@ -783,7 +783,7 @@ func TestBindingEditWaitsForTheHolder(t *testing.T) {
 		if a, w := adv.counts(); a != adds+1 || w != withdrawals+1 {
 			t.Fatalf("the owed edit was not applied at the handover's end: adds %d withdrawals %d", a, w)
 		}
-		if p.bindingReconcileOwed {
+		if p.edits.pending() {
 			t.Fatal("the edit is still owed")
 		}
 	}
@@ -796,7 +796,7 @@ func TestBindingEditDuringTheWindowThroughTheManager(t *testing.T) {
 	succ, release, done := replacingInTheWindow(t, m, src, old, vpnPath(t, "10.1.0.0/24", "fd00:2::1"))
 	m.ReconcileAdvertised(context.Background())
 	succ.ops.mu.Lock()
-	owed := succ.ops.bindingReconcileOwed
+	owed := succ.ops.edits.pending()
 	succ.ops.mu.Unlock()
 	if !owed {
 		t.Fatalf("the edit during the window is not owed (state %d)", succ.ops.generation())
@@ -813,7 +813,7 @@ func TestBindingEditDuringTheWindowThroughTheManager(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		succ.ops.mu.Lock()
-		owed, ready := succ.ops.bindingReconcileOwed, succ.ops.inputReady
+		owed, ready := succ.ops.edits.pending(), succ.ops.inputReady
 		succ.ops.mu.Unlock()
 		if ready && !owed {
 			return
@@ -1021,7 +1021,7 @@ func TestBindingEditWithoutAnInputPolicy(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{{
+			if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{{
 				Family: bgp.FamilyVPNv4, VRF: testVRF, RD: testRD, Prefix: "10.7.0.0/24",
 				NextHop: "2001:db8::1", RouteTargets: []string{testRD},
 			}}, unlimited); err != nil {
@@ -1047,7 +1047,7 @@ func TestBindingEditWithoutAnInputPolicy(t *testing.T) {
 				t.Fatal(err)
 			}
 			ops.mu.Lock()
-			owed := ops.bindingReconcileOwed
+			owed := ops.edits.pending()
 			ops.mu.Unlock()
 			if retargeted() != tc.applied || owed != tc.owed {
 				t.Fatalf("applied %v, owed %v", retargeted(), owed)

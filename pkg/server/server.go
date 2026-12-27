@@ -455,6 +455,9 @@ func (s *Server) Setup() {
 
 	addLocator, delLocator := s.sourceLocatorHooks(sidFunctionServer.AddLocatorAndClaim, sidFunctionServer.DeleteLocatorGuarded, requestReplay)
 	locatorServer := NewLocatorServer(s.locatorMgr, addLocator, delLocator)
+	if s.cplaneMgr != nil {
+		locatorServer.changed = func(name string) { s.cplaneMgr.ReconcileLocator(context.Background(), name) }
+	}
 	path, handler := vinberov1connect.NewLocatorServiceHandler(locatorServer, limit)
 	s.mux.Handle(path, handler)
 	s.logger.Info("Registered LocatorService", zap.String("path", path))

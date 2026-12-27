@@ -211,6 +211,11 @@ func compositionOps(t *testing.T) (*PluginOps, *serviceFake) {
 // yet: a run of the daemon over maps an earlier run may have written.
 func compositionOpsOn(t *testing.T, f *serviceFake) *PluginOps {
 	t.Helper()
+	return compositionOpsWithRoutes(t, f, nil)
+}
+
+func compositionOpsWithRoutes(t *testing.T, f *serviceFake, set *AdvertiseSet) *PluginOps {
+	t.Helper()
 	r, err := headend.NewReconciler(f, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -228,7 +233,7 @@ func compositionOpsOn(t *testing.T, f *serviceFake) *PluginOps {
 		t.Fatal(err)
 	}
 	caps, _ := wasm.ParseCapabilities([]string{"headend", "mup", "evpn"})
-	p, err := NewPluginOps(PluginOpsConfig{Owner: bpf.OwnerPluginBundle("compose"), HeadendReconciler: r, Services: s, Policy: policy, StrictInputs: true, Capabilities: caps, Guard: NewGuard(scope, nil, nil), ResolveMUPInstance: func(string) (uint32, error) { return 7, nil }})
+	p, err := NewPluginOps(PluginOpsConfig{Advertise: set, Owner: bpf.OwnerPluginBundle("compose"), HeadendReconciler: r, Services: s, Policy: policy, StrictInputs: true, Capabilities: caps, Guard: NewGuard(scope, nil, nil), ResolveMUPInstance: func(string) (uint32, error) { return 7, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +306,7 @@ func TestCompositionPermissionAndCleanup(t *testing.T) {
 		t.Fatalf("output stats %d %d %q", desired, applied, failure)
 	}
 }
-func TestCompositionLatestFailureSuppressesOldRetry(t *testing.T) {
+func TestCompositionRefusalKeepsAcceptedForwarding(t *testing.T) {
 	p, f := compositionOps(t)
 	old := desiredComposition(1)
 	f.failOn = "10.0.0.1/32"
@@ -315,8 +320,11 @@ func TestCompositionLatestFailureSuppressesOldRetry(t *testing.T) {
 	}
 	f.failOn = ""
 	p.RetryPending()
-	if len(f.uplinks) != 0 || len(f.v4) != 0 {
-		t.Fatal("old retry resurrected")
+	if len(f.uplinks) != 1 || len(f.v4) == 0 {
+		t.Fatal("a refused revision cancelled accepted forwarding")
+	}
+	if desired, applied, failure := p.OutputState(); desired != 2 || applied != 1 || failure == "" {
+		t.Fatalf("after retry desired=%d applied=%d failure=%q", desired, applied, failure)
 	}
 	if err := putComposition(p, old); err == nil {
 		t.Fatal("backwards revision accepted")
@@ -578,5 +586,89 @@ func TestCompositionReconcilesHostInstanceChange(t *testing.T) {
 		if binary.BigEndian.Uint32(k.Instance[:]) != 8 {
 			t.Fatal("host-derived instance change ignored")
 		}
+	}
+}
+
+func TestMUPWithdrawsASessionTheHostRetried(t *testing.T) {
+	p, f := compositionOps(t)
+	set := func(revision uint64, prefixes ...string) *v1.PluginApplyChunk {
+		m := desiredComposition(revision)
+		m.PruneMupOnRefusal = true
+		m.EvpnForwards = nil
+		m.ForwardingHeadends = nil
+		for _, prefix := range prefixes {
+			h := desiredComposition(revision).ForwardingHeadends[0]
+			h.Entry.TriggerPrefix = prefix
+			m.ForwardingHeadends = append(m.ForwardingHeadends, h)
+		}
+		return m
+	}
+	const a, b, c, d = "10.0.0.1/32", "10.0.0.2/32", "10.0.0.3/32", "10.0.0.4/32"
+	if err := putComposition(p, set(1, a)); err != nil {
+		t.Fatal(err)
+	}
+	p.quotas.MaxHeadendEntries = 2
+	if err := putComposition(p, set(2, a, b)); err == nil {
+		t.Fatal("missing quota refusal")
+	}
+	p.quotas.MaxHeadendEntries = 3
+	p.RetryPending()
+	if f.v4[b] == nil {
+		t.Fatal("host did not retry the second session")
+	}
+	if err := putComposition(p, set(3, a, c, d)); err == nil || acceptedWaiting(err) {
+		t.Fatalf("missing refusal: %v", err)
+	}
+	if f.v4[b] != nil || f.v4[a] == nil || f.v4[c] != nil || len(f.uplinks) != 1 {
+		t.Fatal("the refusal did not apply just the withdrawals")
+	}
+	p.quotas.MaxHeadendEntries = 4
+	p.RetryPending()
+	if f.v4[b] != nil || f.v4[c] == nil || f.v4[d] == nil {
+		t.Fatal("lost the complete revision")
+	}
+}
+
+func TestMUPWithdrawalsOnOwnerConflictAreOptIn(t *testing.T) {
+	for _, prune := range []bool{true, false} {
+		p, f := compositionOps(t)
+		old := desiredComposition(1)
+		old.PruneMupOnRefusal = prune
+		old.EvpnForwards = nil
+		if err := putComposition(p, old); err != nil {
+			t.Fatal(err)
+		}
+		next := desiredComposition(2)
+		next.PruneMupOnRefusal = prune
+		next.EvpnForwards, next.MupUplinks = nil, nil
+		const key = "10.0.0.2/32"
+		next.ForwardingHeadends[0].Entry.TriggerPrefix = key
+		f.v4[key], f.owner4[key] = &bpf.HeadendEntry{}, bpf.OwnerTag("operator")
+		if err := putComposition(p, next); !errors.Is(err, bpf.ErrEntryOwnerMismatch) {
+			t.Fatalf("missing owner refusal: %v", err)
+		}
+		if (f.v4["10.0.0.1/32"] == nil) != prune || (len(f.uplinks) == 0) != prune || f.owner4[key] != "operator" {
+			t.Fatalf("wrong withdrawals with opt-in %v", prune)
+		}
+	}
+}
+
+func TestMUPDuplicateDoesNotWithdrawSessions(t *testing.T) {
+	p, f := compositionOps(t)
+	old := headendComposition(1, "10.0.0.1/32")
+	old.PruneMupOnRefusal = true
+	if err := putComposition(p, old); err != nil {
+		t.Fatal(err)
+	}
+	next := headendComposition(2, "10.0.0.2/32", "10.0.0.2/32")
+	next.PruneMupOnRefusal = true
+	if err := putComposition(p, next); err == nil || f.v4["10.0.0.1/32"] == nil {
+		t.Fatalf("duplicate removed the accepted session: %v", err)
+	}
+}
+
+func TestMUPInventoryErrorIsNotARefusal(t *testing.T) {
+	if refusedMUPAddition(errors.New("owner map unavailable")) {
+		t.Fatal("a map read failure would prune working sessions")
 	}
 }

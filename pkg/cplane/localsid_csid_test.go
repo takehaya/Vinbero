@@ -114,19 +114,27 @@ func TestLocalSIDNextAdvertisement(t *testing.T) {
 	}
 	p := &PluginOps{owner: ownerA, localSIDs: set, behaviors: []uint16{0x8001, 0x002b}}
 	r := AdvertisedRoute{Family: bgp.FamilyVPNv4, SRv6SID: got[0].SID.String(), EndpointBehavior: 0x8001}
-	if _, err := p.bindOwnedAdvertisementSID(r, true); err == nil {
+	p.guard = NewGuard(Scope{Locators: []string{"usid"}, VRFs: []string{"vpn-a"}}, argumentTestLocators(t), testBindings())
+	r.VRF = "vpn-a"
+	if err := p.checkRouteLocked(r, p.sidSnapshot()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.sidSnapshot().bind(r, true, p.behaviors); err == nil {
 		t.Fatal("accepted raw NEXT without SID Structure")
 	}
-	bound, err := p.bindOwnedAdvertisementSID(r, false)
+	bound, err := p.sidSnapshot().bind(r, false, p.behaviors)
 	if err != nil || bound.SIDStructure != got[0].Structure || bound.EndpointBehavior != 0x8001 {
 		t.Fatalf("bound %+v: %v", bound, err)
 	}
-	if _, err := p.bindOwnedAdvertisementSID(bound, true); err != nil {
+	if _, err := p.sidSnapshot().bind(bound, true, p.behaviors); err != nil {
 		t.Fatal(err)
 	}
 	for _, code := range []uint16{0, bgp.BehaviorEndDT4, 0x002b} {
 		r.EndpointBehavior = code
-		if _, err := p.bindOwnedAdvertisementSID(r, false); err == nil {
+		if err := p.checkRouteLocked(r, p.sidSnapshot()); err == nil {
+			t.Errorf("accepted NEXT declaration with behavior %#x", code)
+		}
+		if _, err := p.sidSnapshot().bind(r, false, p.behaviors); err == nil {
 			t.Fatalf("accepted behavior %#x", code)
 		}
 	}

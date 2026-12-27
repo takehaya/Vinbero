@@ -133,6 +133,7 @@ type PluginStats struct {
 	// something that does not exist yet, retried in the background. A
 	// plugin stuck this way looks idle in every other counter.
 	PendingDeclarations int
+	SuppressedRoutes    int
 	// HeadendEntries, AdvertisedRoutes and LocalSIDs are what it holds
 	// right now, against the quota that bounds each.
 	HeadendEntries   int
@@ -309,6 +310,7 @@ func (m *Manager) statsFor(p *plugin) PluginStats {
 		Snapshots:           snapshots,
 		Dead:                dead,
 		PendingDeclarations: p.ops.PendingDeclarations(),
+		SuppressedRoutes:    int(p.ops.suppressed.Load()),
 		HeadendEntries:      forwarding,
 		AdvertisedRoutes:    m.advertise.LiveCount(owner),
 		LocalSIDs:           m.localSIDs.LiveCount(owner),

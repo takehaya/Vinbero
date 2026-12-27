@@ -25,7 +25,7 @@ func compositionVPNFixture(t *testing.T, prefixes ...string) (*PluginOps, *fakeA
 		t.Fatal(err)
 	}
 	adv := &fakeAdvertiser{}
-	p.advertise = NewAdvertiseSet(adv, p.leases)
+	useAdvertiseSet(p, NewAdvertiseSet(adv, p.leases))
 	sid := gp.NewPathAttributePrefixSID(gp.NewSRv6ServiceTLV(gp.TLVTypeSRv6L3Service, gp.NewSRv6InformationSubTLV(alloc[0].SID, gp.END_DT4)))
 	m := &v1.PluginApplyChunk{DesiredRevision: 1}
 	for _, prefix := range prefixes {
@@ -105,7 +105,7 @@ func TestCompositionTeardownFencesCapturedWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	captured := p.latestComposition
+	captured := p.forward.txn
 	manager := &Manager{logger: zap.NewNop()}
 	manager.teardown(t.Context(), &plugin{ops: p, inst: inst})
 	if err := p.Flush(); err != nil {

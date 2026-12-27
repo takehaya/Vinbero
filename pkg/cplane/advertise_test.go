@@ -3,7 +3,10 @@ package cplane
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -99,10 +102,57 @@ func vpnRoute(prefix, sid string) AdvertisedRoute {
 	}
 }
 
+// putRoutes puts routes on the wire as owner's whole set, for tests that
+// need an owner's routes in place: a malformed or duplicate route, or more
+// than quota, is refused before anything changes; then what the set does
+// not name is withdrawn and each route is advertised on its own, the
+// per-route path a reconcile takes. It reports what it did and every
+// failure.
+func putRoutes(ctx context.Context, set *AdvertiseSet, owner bpf.OwnerTag, routes []AdvertisedRoute, quota int) (ApplyResult, error) {
+	var res ApplyResult
+	byKey := map[string]AdvertisedRoute{}
+	keep := map[string]struct{}{}
+	for _, r := range routes {
+		r, err := normalizeAdvertised(r)
+		if err == nil {
+			r, err = set.canonicalize(r)
+		}
+		if err != nil {
+			return res, err
+		}
+		if _, dup := byKey[r.key()]; dup {
+			return res, fmt.Errorf("advertise: %s %s declared twice", r.Family, r.Prefix)
+		}
+		byKey[r.key()], keep[r.key()] = r, struct{}{}
+	}
+	if limit, bounded := limitOf(quota); bounded && len(byKey) > limit {
+		return res, &QuotaError{What: "advertised routes", Declared: len(byKey), Quota: limit}
+	}
+	n, _, err := set.WithdrawExcept(ctx, owner, keep)
+	res.Pruned = n
+	if err != nil {
+		return res, err
+	}
+	var errs []error
+	for _, k := range slices.Sorted(maps.Keys(byKey)) {
+		_, existed := set.liveRoute(owner, k)
+		if err := set.advertiseOne(ctx, owner, byKey[k]); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if existed {
+			res.Updated++
+		} else {
+			res.Created++
+		}
+	}
+	return res, errors.Join(errs...)
+}
+
 func TestAdvertiseSetOriginates(t *testing.T) {
 	adv := &fakeAdvertiser{}
 	set := NewAdvertiseSet(adv, NewLeases())
-	res, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{
+	res, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{
 		vpnRoute("10.0.1.0/24", "fd00:2::1"),
 		vpnRoute("10.0.2.0/24", "fd00:2::2"),
 	}, unlimited)
@@ -124,13 +174,13 @@ func TestAdvertiseSetWithdrawsWhatIsNoLongerDeclared(t *testing.T) {
 	adv := &fakeAdvertiser{}
 	set := NewAdvertiseSet(adv, NewLeases())
 	ctx := context.Background()
-	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
+	if _, err := putRoutes(ctx, set, ownerA, []AdvertisedRoute{
 		vpnRoute("10.0.1.0/24", "fd00:2::1"),
 		vpnRoute("10.0.2.0/24", "fd00:2::2"),
 	}, unlimited); err != nil {
 		t.Fatalf("first apply: %v", err)
 	}
-	res, err := set.Apply(ctx, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited)
+	res, err := putRoutes(ctx, set, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited)
 	if err != nil {
 		t.Fatalf("second apply: %v", err)
 	}
@@ -154,10 +204,10 @@ func TestAdvertiseSetRefusesAnotherOwnersNLRI(t *testing.T) {
 	leases := NewLeases()
 	set := NewAdvertiseSet(adv, leases)
 	ctx := context.Background()
-	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited); err != nil {
+	if _, err := putRoutes(ctx, set, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited); err != nil {
 		t.Fatalf("first owner: %v", err)
 	}
-	_, err := set.Apply(ctx, ownerB, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::9")}, unlimited)
+	_, err := putRoutes(ctx, set, ownerB, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::9")}, unlimited)
 	if !errors.Is(err, ErrLeaseHeld) {
 		t.Fatalf("second owner got %v, want ErrLeaseHeld", err)
 	}
@@ -166,36 +216,12 @@ func TestAdvertiseSetRefusesAnotherOwnersNLRI(t *testing.T) {
 	}
 }
 
-// Withdrawals run before advertisements so a route moving between RDs is
-// never briefly present twice.
-func TestAdvertiseSetWithdrawsBeforeAdvertising(t *testing.T) {
-	adv := &fakeAdvertiser{}
-	set := NewAdvertiseSet(adv, NewLeases())
-	ctx := context.Background()
-	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited); err != nil {
-		t.Fatalf("setup: %v", err)
-	}
-	moved := vpnRoute("10.0.1.0/24", "fd00:2::1")
-	moved.RD = "65000:2"
-	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{moved}, unlimited); err != nil {
-		t.Fatalf("apply: %v", err)
-	}
-	adv.mu.Lock()
-	defer adv.mu.Unlock()
-	if len(adv.withdrawn) != 1 || adv.withdrawn[0].RD != "65000:1" {
-		t.Fatalf("withdrawals = %+v, want the old RD", adv.withdrawn)
-	}
-	if len(adv.advertise) != 2 || adv.advertise[1].RD != "65000:2" {
-		t.Fatalf("advertisements = %+v, want the new RD last", adv.advertise)
-	}
-}
-
 func TestAdvertiseSetWithdrawOwnerRetractsEverything(t *testing.T) {
 	adv := &fakeAdvertiser{}
 	leases := NewLeases()
 	set := NewAdvertiseSet(adv, leases)
 	ctx := context.Background()
-	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
+	if _, err := putRoutes(ctx, set, ownerA, []AdvertisedRoute{
 		vpnRoute("10.0.1.0/24", "fd00:2::1"),
 		vpnRoute("10.0.2.0/24", "fd00:2::2"),
 	}, unlimited); err != nil {
@@ -220,12 +246,12 @@ func TestAdvertiseSetWithdrawOwnerRetractsEverything(t *testing.T) {
 // accepting a declaration it will never send.
 func TestAdvertiseSetWithoutASession(t *testing.T) {
 	set := NewAdvertiseSet(nil, NewLeases())
-	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited); err == nil {
+	if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited); err == nil {
 		t.Fatal("a declaration was accepted with no advertiser")
 	}
 	// Declaring nothing is still fine: it is how a plugin says it wants
 	// nothing originated.
-	if _, err := set.Apply(context.Background(), ownerA, nil, unlimited); err != nil {
+	if _, err := putRoutes(context.Background(), set, ownerA, nil, unlimited); err != nil {
 		t.Fatalf("empty declaration: %v", err)
 	}
 }
@@ -249,7 +275,7 @@ func TestAdvertiseSetRejectsMalformed(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{tt.route}, unlimited); err == nil {
+			if _, err := putRoutes(ctx, set, ownerA, []AdvertisedRoute{tt.route}, unlimited); err == nil {
 				t.Fatal("a malformed declaration was accepted")
 			}
 		})
@@ -257,13 +283,15 @@ func TestAdvertiseSetRejectsMalformed(t *testing.T) {
 }
 
 func TestAdvertiseSetRejectsDuplicateNLRI(t *testing.T) {
-	set := NewAdvertiseSet(&fakeAdvertiser{}, NewLeases())
-	_, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{
-		vpnRoute("10.0.1.0/24", "fd00:2::1"),
-		vpnRoute("10.0.1.0/24", "fd00:2::2"),
-	}, unlimited)
-	if err == nil {
-		t.Fatal("the same NLRI declared twice was accepted")
+	ops, set, _ := advertiseOps(t, NewLeases())
+	other := declaredVPNRoute("10.7.0.0/24")
+	other.Srv6Sid = "fd00:1::2"
+	err := declareAdvertise(t, ops, declaredVPNRoute("10.7.0.0/24"), other)
+	if err == nil || !strings.Contains(err.Error(), "declared twice in VRF") {
+		t.Fatalf("the same NLRI declared twice: err = %v, want it refused", err)
+	}
+	if got := livePrefixes(set, ownerA); len(got) != 0 {
+		t.Fatalf("a refused declaration advertised %v", got)
 	}
 }
 
@@ -274,7 +302,7 @@ func TestAdvertiseSetCarriesTheBehaviorCodepoint(t *testing.T) {
 	set := NewAdvertiseSet(adv, NewLeases())
 	route := vpnRoute("10.0.1.0/24", "fd00:2::1")
 	route.EndpointBehavior = 0x8001
-	if _, err := set.Apply(context.Background(), ownerA, []AdvertisedRoute{route}, unlimited); err != nil {
+	if _, err := putRoutes(context.Background(), set, ownerA, []AdvertisedRoute{route}, unlimited); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 	adv.mu.Lock()
@@ -344,36 +372,6 @@ func TestDecodeAdvertisedRouteRejectsBadInput(t *testing.T) {
 	}
 }
 
-// One malformed route must not cost the plugin the routes it already has.
-// Apply withdraws before it advertises, so a declaration validated only at
-// send time retracts the live set and then fails.
-func TestOneBadRouteLeavesTheLiveSetAlone(t *testing.T) {
-	ctx := context.Background()
-	adv := &fakeAdvertiser{}
-	set := NewAdvertiseSet(adv, NewLeases())
-
-	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited); err != nil {
-		t.Fatalf("first apply: %v", err)
-	}
-	advertised, withdrawn := adv.counts()
-	if advertised != 1 {
-		t.Fatalf("advertised %d routes, want 1", advertised)
-	}
-
-	// The second route is nonsense. The first is unchanged and must stay.
-	_, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
-		vpnRoute("10.0.1.0/24", "fd00:2::1"),
-		vpnRoute("not-a-prefix", "fd00:2::2"),
-	}, unlimited)
-	if err == nil {
-		t.Fatal("a declaration containing a malformed prefix was accepted")
-	}
-	if _, nowWithdrawn := adv.counts(); nowWithdrawn != withdrawn {
-		t.Errorf("the failed declaration withdrew %d routes; it must withdraw none",
-			nowWithdrawn-withdrawn)
-	}
-}
-
 // The lease key has to be the NLRI as it goes on the wire. Two spellings
 // of one prefix leasing separately would let a second plugin originate a
 // route the first already holds, and gobgp's AddPath supersedes silently.
@@ -383,11 +381,11 @@ func TestPrefixIsNormalizedBeforeLeasing(t *testing.T) {
 	leases := NewLeases()
 	set := NewAdvertiseSet(adv, leases)
 
-	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited); err != nil {
+	if _, err := putRoutes(ctx, set, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited); err != nil {
 		t.Fatalf("owner A: %v", err)
 	}
 	// Same route, spelled with a host bit set.
-	_, err := set.Apply(ctx, ownerB, []AdvertisedRoute{vpnRoute("10.0.1.7/24", "fd00:2::9")}, unlimited)
+	_, err := putRoutes(ctx, set, ownerB, []AdvertisedRoute{vpnRoute("10.0.1.7/24", "fd00:2::9")}, unlimited)
 	if err == nil {
 		t.Fatal("a second owner took the same NLRI spelled differently")
 	}
@@ -485,12 +483,12 @@ func TestRouteDistinguisherIsCanonicalizedBeforeLeasing(t *testing.T) {
 	adv := &fakeAdvertiser{}
 	set := NewAdvertiseSet(adv, NewLeases())
 
-	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited); err != nil {
+	if _, err := putRoutes(ctx, set, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited); err != nil {
 		t.Fatalf("owner A: %v", err)
 	}
 	padded := vpnRoute("10.0.1.0/24", "fd00:2::9")
 	padded.RD = "065000:0001"
-	_, err := set.Apply(ctx, ownerB, []AdvertisedRoute{padded}, unlimited)
+	_, err := putRoutes(ctx, set, ownerB, []AdvertisedRoute{padded}, unlimited)
 	if err == nil {
 		t.Fatal("a second owner took the same NLRI with the RD spelled differently")
 	}
@@ -509,7 +507,7 @@ func TestFailedWithdrawKeepsTheRouteAndItsLease(t *testing.T) {
 	leases := NewLeases()
 	set := NewAdvertiseSet(adv, leases)
 
-	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited); err != nil {
+	if _, err := putRoutes(ctx, set, ownerA, []AdvertisedRoute{vpnRoute("10.0.1.0/24", "fd00:2::1")}, unlimited); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 	if err := set.WithdrawOwner(ctx, ownerA); err == nil {
@@ -530,7 +528,7 @@ func TestFailedWithdrawKeepsTheRouteAndItsLease(t *testing.T) {
 // anything is looked up or sent.
 func TestAdvertiseSetApplyRefusesAnEmptyOwner(t *testing.T) {
 	set := NewAdvertiseSet(&fakeAdvertiser{}, NewLeases())
-	_, err := set.Apply(context.Background(), "", []AdvertisedRoute{
+	_, err := putRoutes(context.Background(), set, "", []AdvertisedRoute{
 		vpnRoute("10.0.1.0/24", "fd00:2::1"),
 	}, unlimited)
 	if !errors.Is(err, bpf.ErrEmptyOwner) {
@@ -538,43 +536,10 @@ func TestAdvertiseSetApplyRefusesAnEmptyOwner(t *testing.T) {
 	}
 }
 
-// A route the encoder cannot canonicalize is refused during validation,
-// before the withdraw phase can take the live set down with it.
-func TestAdvertiseSetCanonicalizeFailureLeavesTheLiveSetAlone(t *testing.T) {
-	ctx := context.Background()
-	adv := &fakeAdvertiser{}
-	set := NewAdvertiseSet(adv, NewLeases())
-
-	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
-		vpnRoute("10.0.1.0/24", "fd00:2::1"),
-	}, unlimited); err != nil {
-		t.Fatalf("first apply: %v", err)
-	}
-	bad := vpnRoute("10.0.2.0/24", "fd00:2::2")
-	bad.RD = "notanrd"
-	_, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
-		vpnRoute("10.0.1.0/24", "fd00:2::1"),
-		bad,
-	}, unlimited)
-	if err == nil {
-		t.Fatal("a route the encoder cannot canonicalize was accepted")
-	}
-	if !strings.Contains(err.Error(), "notanrd") {
-		t.Errorf("error does not name the refused route distinguisher: %v", err)
-	}
-	if _, withdrawn := adv.counts(); withdrawn != 0 {
-		t.Errorf("the failed declaration withdrew %d routes", withdrawn)
-	}
-	if got := set.LiveCount(ownerA); got != 1 {
-		t.Errorf("live set holds %d routes, want the one already advertised", got)
-	}
-}
-
-// A failed advertisement leaves the routes already sent in place and frees
-// the leases of the declared routes that never went out: the failed one and
-// every one after it. Holding those leases would deny another plugin a
-// route this owner does not advertise.
-func TestAdvertiseSetFailedAdvertisementReleasesOnlyUnoriginatedLeases(t *testing.T) {
+// A failed advertisement does not hold back the other routes, and frees
+// the lease of the route that never went out: holding it would deny another
+// plugin a route this owner does not advertise.
+func TestAFailedAdvertisementReleasesOnlyItsLease(t *testing.T) {
 	ctx := context.Background()
 	leases := NewLeases()
 	adv := &fakeAdvertiser{failOn: "10.0.2.0/24"}
@@ -584,25 +549,20 @@ func TestAdvertiseSetFailedAdvertisementReleasesOnlyUnoriginatedLeases(t *testin
 		vpnRoute("10.0.2.0/24", "fd00:2::2"),
 		vpnRoute("10.0.3.0/24", "fd00:2::3"),
 	}
-	res, err := set.Apply(ctx, ownerA, desired, unlimited)
+	res, err := putRoutes(ctx, set, ownerA, desired, unlimited)
 	if err == nil {
 		t.Fatal("a failed advertisement was reported as success")
 	}
 	if !strings.Contains(err.Error(), "10.0.2.0/24") {
 		t.Errorf("error does not name the failed route: %v", err)
 	}
-	if res.Created != 1 {
-		t.Errorf("result = %+v, want the one route advertised before the failure", res)
+	if res.Created != 2 || set.LiveCount(ownerA) != 2 {
+		t.Errorf("result = %+v, live %d, want the two other routes advertised", res, set.LiveCount(ownerA))
 	}
-	if got := set.LiveCount(ownerA); got != 1 {
-		t.Errorf("live set holds %d routes, want the one advertised", got)
-	}
-	if _, held := leases.HolderOf(LeaseAdvertise, desired[0].key()); !held {
-		t.Error("the originated route lost its lease")
-	}
-	for _, r := range desired[1:] {
-		if holder, held := leases.HolderOf(LeaseAdvertise, r.key()); held {
-			t.Errorf("%s is still leased to %q after never being advertised", r.Prefix, holder)
+	for i, r := range desired {
+		_, held := leases.HolderOf(LeaseAdvertise, r.key())
+		if held != (i != 1) {
+			t.Errorf("%s leased %t", r.Prefix, held)
 		}
 	}
 }
@@ -614,13 +574,13 @@ func TestAdvertiseSetWithoutLeases(t *testing.T) {
 	adv := &fakeAdvertiser{}
 	set := NewAdvertiseSet(adv, nil)
 
-	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
+	if _, err := putRoutes(ctx, set, ownerA, []AdvertisedRoute{
 		vpnRoute("10.0.1.0/24", "fd00:2::1"),
 		vpnRoute("10.0.2.0/24", "fd00:2::2"),
 	}, unlimited); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	res, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
+	res, err := putRoutes(ctx, set, ownerA, []AdvertisedRoute{
 		vpnRoute("10.0.1.0/24", "fd00:2::1"),
 	}, unlimited)
 	if err != nil {
@@ -631,7 +591,7 @@ func TestAdvertiseSetWithoutLeases(t *testing.T) {
 			res, set.LiveCount(ownerA))
 	}
 	adv.failOn = "10.0.2.0/24"
-	if _, err := set.Apply(ctx, ownerA, []AdvertisedRoute{
+	if _, err := putRoutes(ctx, set, ownerA, []AdvertisedRoute{
 		vpnRoute("10.0.1.0/24", "fd00:2::1"),
 		vpnRoute("10.0.2.0/24", "fd00:2::2"),
 	}, unlimited); err == nil {

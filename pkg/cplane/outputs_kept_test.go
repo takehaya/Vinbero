@@ -539,6 +539,9 @@ func age(p *plugin, d time.Duration) {
 	p.ops.applyMu.Lock()
 	defer p.ops.applyMu.Unlock()
 	since := time.Now().Add(-d)
+	if p.ops.inheritedGoal() {
+		p.ops.forward.txn.inherited = since
+	}
 	for key := range p.ops.keptRoutes {
 		p.ops.keptRoutes[key] = since
 	}
@@ -1220,7 +1223,8 @@ func TestPartlyRefusedRoutesStayAdvertised(t *testing.T) {
 			r.adv.mu.Unlock()
 			before := r.outputs(t)
 			next := r.reg
-			next.Config = append(slices.Clone(next.Config), ' ')
+			// Change an attribute so the host actually has to send an update.
+			next.Config = []byte(strings.Replace(string(next.Config), "2001:db8:ff::2", "2001:db8:ff::3", 1))
 			r.takeRemovals()
 			r.register(t, next)
 			if st, _ := r.m.StatsFor(r.reg.Name); st.OutputFailure == "" && st.PendingDeclarations == 0 {
@@ -1299,6 +1303,7 @@ func TestRouteOffTheWireIsBounded(t *testing.T) {
 			p := r.plugin()
 			if owed {
 				refuse("")
+				allowRouteRetry(p.ops)
 				p.ops.RetryPending()
 				if routes() != 1 {
 					t.Fatal("setup: the route owed was not sent")
@@ -1359,6 +1364,7 @@ func TestFailedSetReplacesTheKeptDeclaration(t *testing.T) {
 		t.Fatal("setup: the set was applied")
 	}
 	fail("", "none")
+	allowRouteRetry(p.ops)
 	p.ops.RetryPending()
 	// Re-derivation now also finishes the failed withdrawal. Neither
 	// the omitted route nor the one off the wire belongs to the set.
@@ -1859,6 +1865,7 @@ func TestKeptWithdrawalSurvivesGroupRepair(t *testing.T) {
 
 	setRestoredHold(p, time.Nanosecond)
 	ops.expireKept()
+	allowRouteRetry(ops)
 	ops.RetryPending()
 	if ops.advertise.LiveCount(ops.owner) != 0 {
 		t.Errorf("omitted route still live, pending %d, waiting for %v", ops.PendingDeclarations(), awaited(p))
@@ -2340,8 +2347,8 @@ func TestKeptMACAfterFailedWrite(t *testing.T) {
 	}
 }
 
-// An unsuccessful update of a route's attributes leaves the old value
-// subject to expiry. A sibling whose value already matches stays live.
+// Once the set stands, the old value serves until the update succeeds.
+// Neither it nor an unchanged sibling is subject to the previous deadline.
 func TestKeptRouteAfterFailedUpdate(t *testing.T) {
 	r := newKeptRig(t, "groups", false)
 	sid := r.sid(t)
@@ -2362,8 +2369,8 @@ func TestKeptRouteAfterFailedUpdate(t *testing.T) {
 	}
 	setRestoredHold(p, time.Nanosecond)
 	p.ops.expireKept()
-	if routes := p.ops.advertise.LiveRoutes(p.ops.owner); len(routes) != 1 || routes[0].Prefix != same.Prefix {
-		t.Fatalf("after expiry: %+v, want just the unchanged route", routes)
+	if routes := p.ops.advertise.LiveRoutes(p.ops.owner); len(routes) != 2 || routes[0].NextHop == changed.NextHop {
+		t.Fatalf("after expiry: %+v, want both original values", routes)
 	}
 }
 
@@ -2806,5 +2813,18 @@ func TestKeptHeadendDuringPendingRebuild(t *testing.T) {
 	}
 	if f.v4["10.0.0.1/32"] == nil {
 		t.Errorf("evicted .1 while composition %d is pending, last applied %d", p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION].seq, p.lastApplied[v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION])
+	}
+}
+
+// Let the next worker pass retry a BGP failure without sleeping.
+func allowRouteRetry(p *PluginOps) {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	if p.edits.scheduled() {
+		p.edits.retry(1)
+	}
+	for key, f := range p.delays {
+		f.next = time.Time{}
+		p.delays[key] = f
 	}
 }

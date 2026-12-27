@@ -489,7 +489,7 @@ func printCplanePluginTable(plugins []*v1.CplanePluginStat) error {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	if len(plugins) > 0 {
 		if _, err := fmt.Fprintln(w,
-			"NAME\tBACKEND\tIMPLEMENTATION\tCAPABILITIES\tBEHAVIORS\tSTATE\tSINCE\tDROPPED\tRESTARTS\tQUARANTINED\tSNAPSHOTS\tPENDING\tHEADEND\tADVERTISED\tSIDS\tMEM_PAGES\tFAMILIES\tDELIVERY_IDLE"); err != nil {
+			"NAME\tBACKEND\tIMPLEMENTATION\tCAPABILITIES\tBEHAVIORS\tSTATE\tSINCE\tDROPPED\tRESTARTS\tQUARANTINED\tSNAPSHOTS\tPENDING\tHEADEND\tADVERTISED\tSIDS\tMEM_PAGES\tFAMILIES\tDELIVERY_IDLE\tSUPPRESSED"); err != nil {
 			return err
 		}
 	}
@@ -502,14 +502,14 @@ func printCplanePluginTable(plugins []*v1.CplanePluginStat) error {
 		if families == "" {
 			families = "all"
 		}
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d/%d\t%d/%d\t%d/%d\t%s\t%s\t%t\n",
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d/%d\t%d/%d\t%d/%d\t%s\t%s\t%t\t%d\n",
 			p.GetName(), p.GetBackend(), nativeImplementationLabel(p), caps, formatBehaviors(p.GetEndpointBehaviors()), cplanePluginStateLabel(p),
 			formatSince(p.GetSince().AsTime(), p.GetSince() != nil),
 			p.GetDroppedEvents(), p.GetRestarts(), p.GetQuarantinedEvents(), p.GetSnapshots(),
 			p.GetPendingDeclarations(),
 			p.GetHeadendEntries(), p.GetMaxHeadendEntries(),
 			p.GetAdvertisedRoutes(), p.GetMaxAdvertisedRoutes(),
-			p.GetLocalSids(), p.GetMaxLocalSids(), formatMemoryPages(p), families, p.GetDeliveryIdle()); err != nil {
+			p.GetLocalSids(), p.GetMaxLocalSids(), formatMemoryPages(p), families, p.GetDeliveryIdle(), p.GetSuppressedRoutes()); err != nil {
 			return err
 		}
 	}

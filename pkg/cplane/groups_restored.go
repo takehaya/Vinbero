@@ -163,7 +163,7 @@ func (s *groupStore) keptBy(unrecorded v1.PluginApplyKind, now time.Time) func(h
 func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool) (int, error) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	p.compositionValid = false
+
 	p.mu.Lock()
 	p.clearGroupsLocked()
 	p.mu.Unlock()
@@ -274,10 +274,8 @@ func (p *PluginOps) holdHeadendsLocked(kept func(headendOutput) keptGroup, snaps
 // place for adoption. Under graceful restart the EVPN service entries stay
 // too, as restored (flushServicesLocked). The caller holds applyMu.
 func (p *PluginOps) removeTransientForRestoreLocked(ctx context.Context) error {
-	if p.advertise != nil {
-		if err := p.withdrawAllLocked(ctx); err != nil {
-			return err
-		}
+	if err := p.withdrawAllLocked(ctx); err != nil {
+		return err
 	}
 	return p.flushServicesLocked()
 }
@@ -428,6 +426,7 @@ var errRestoredEVPNLeft = errors.New("restored EVPN entries are left")
 // took over (compositionMaps.sweepRestoredEVPN). It returns an error while
 // some are left, for the caller to try again. The caller holds applyMu.
 func (p *PluginOps) sweepRestoredEVPNLocked() error {
+	p.serviceEntries = -1
 	left, err := p.services.sweepRestoredEVPN(p.owner)
 	if err == nil && left {
 		err = errRestoredEVPNLeft
@@ -446,6 +445,7 @@ func (p *PluginOps) flushServicesLocked() error {
 	if p.services == nil {
 		return nil
 	}
+	p.serviceEntries = -1
 	if p.takeoverKeepsEVPN {
 		p.mu.Lock()
 		p.restoredState.kept = true

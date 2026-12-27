@@ -235,7 +235,7 @@ func TestL4OpaqueFamilyGuardRDStampingAndAntiSpoofing(t *testing.T) {
 	}
 	resolvedForOps := resolved
 	resolvedForOps.SRv6SID = ""
-	if _, err := advSet.Apply(context.Background(), ownerA, []AdvertisedRoute{resolvedForOps}, unlimited); err != nil {
+	if _, err := putRoutes(context.Background(), advSet, ownerA, []AdvertisedRoute{resolvedForOps}, unlimited); err != nil {
 		t.Fatalf("seed live opaque route: %v", err)
 	}
 	// Same-RD reconcile must retain the live route (0 withdrawn).
@@ -467,7 +467,7 @@ func TestOpaqueRetryAfterFailedWithdrawal(t *testing.T) {
 	ops.guard = NewGuard(Scope{VRFs: []string{"vpn-a"}, OpaqueFamilies: []string{string(spec.Name)}}, argumentTestLocators(t), bindings)
 	adv := &fakeOpaqueAdvertiser{fakeAdvertiser: &fakeAdvertiser{failWithdraw: "never"}}
 	set := NewAdvertiseSet(adv, NewLeases())
-	ops.advertise = set
+	useAdvertiseSet(ops, set)
 	route := func(prefix string) *v1.PluginAdvertisedRoute {
 		nlri, err := opaquecontroller.EncodeSliceSessionNLRI(opaquecontroller.SliceSessionNLRI{
 			Prefix: netip.MustParsePrefix(prefix), QFI: 5, SessionArg: 7,

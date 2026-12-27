@@ -328,14 +328,15 @@ func TestLocalSIDArgumentAdvertisementCoBinding(t *testing.T) {
 	if len(delivered) != 2 || delivered[1].GetSidStructure().GetArgumentLen() != 0 {
 		t.Fatalf("expected re-notification on argument_len change, got %+v", delivered)
 	}
-	// Advertising an unowned SID must be refused.
+	// A route on an unowned SID is not advertised: it waits for the
+	// plugin's next local SID apply, and the commit says why.
 	if err := commitChunk(v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE, &v1.PluginApplyChunk{
 		AdvertisedRoutes: []*v1.PluginAdvertisedRoute{{
 			Family: "vpnv4", Prefix: "10.1.0.0/24", Srv6Sid: "fd00:1:1:ff::",
 			EndpointBehavior: 0x8001, NextHop: "2001:db8::1", Vrf: "vpn-a",
 		}},
 	}); err == nil || !strings.Contains(err.Error(), "not one this plugin was allocated") {
-		t.Fatalf("unowned SID error = %v, want allocation ownership refusal", err)
+		t.Fatalf("unowned SID error = %v, want the route to wait for the SID", err)
 	}
 
 	// 4. Composition mode (raw BGP packet): requires matching SIDStructure when AL > 0.

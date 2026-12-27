@@ -50,8 +50,8 @@ func (p *PluginOps) beginInputReplay() {
 	}
 	p.open = map[uint64]*applyTxn{}
 	p.staged = nil
-	p.pending = nil
-	p.latestComposition = nil
+	p.resetReplayQueueLocked()
+
 	p.startGroupEpochLocked()
 }
 
@@ -73,6 +73,9 @@ func (p *PluginOps) markInputReady() error {
 	}
 	if p.inputFault != "" || p.inputCleanupPending {
 		return fmt.Errorf("input incomplete: %s", p.inputFault)
+	}
+	if p.published {
+		p.numberStagedLocked()
 	}
 	p.inputReady = true
 	p.inputReplaying = false
@@ -123,7 +126,7 @@ func (p *PluginOps) markInputLost(strict bool) {
 	p.inputCleanupPending = true
 	p.inputEpoch++
 	p.pending = nil
-	p.latestComposition = nil
+
 	p.staged = nil
 	p.open = map[uint64]*applyTxn{}
 	p.startGroupEpochLocked()
@@ -200,7 +203,7 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 	p.inputCleanupStrict = p.inputCleanupStrict || strict
 	p.inputReady = false
 	p.inputReplaying = false
-	p.latestComposition = nil
+
 	p.inputFault = reason
 	switch ask {
 	case recoverNow:
@@ -301,18 +304,16 @@ func (p *PluginOps) cleanupInputLocked() error {
 		return nil
 	}
 	var errs []error
-	if p.advertise != nil {
-		// Forgotten even if the withdrawal fails part way: what it left is
-		// withdrawn by the retry, and nothing may advertise from the
-		// declaration meanwhile.
-		if err := p.withdrawAllLocked(context.Background()); err != nil {
-			errs = append(errs, err)
-		}
+	// Forgotten even if the withdrawal fails part way: what it left is
+	// withdrawn by the retry, and nothing may advertise from the
+	// declaration meanwhile.
+	if err := p.withdrawAllLocked(context.Background()); err != nil {
+		errs = append(errs, err)
 	}
 	if err := p.flushServicesNotLeftLocked(left); err != nil {
 		errs = append(errs, err)
 	}
-	p.compositionValid = false
+	p.discardForwardingLocked()
 	// An incomplete input cannot keep forwarding stale traffic while withdrawal
 	// retries. Keep advertising failures and their leases visible independently.
 	strict, errs = p.pruneAndReleaseSIDsLocked(strict, left, errs)

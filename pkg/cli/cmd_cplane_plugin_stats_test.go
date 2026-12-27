@@ -76,7 +76,7 @@ func TestCplanePluginStatsReport(t *testing.T) {
 					Restarts:            2,
 					QuarantinedEvents:   1,
 					Snapshots:           3,
-					PendingDeclarations: 4,
+					PendingDeclarations: 4, SuppressedRoutes: 6,
 					HeadendEntries:      10,
 					MaxHeadendEntries:   20,
 					AdvertisedRoutes:    30,
@@ -120,7 +120,7 @@ func TestCplanePluginStatsReport(t *testing.T) {
 		{
 			"NAME": "p1", "BACKEND": "wasm", "IMPLEMENTATION": "-", "CAPABILITIES": "headend,advertise",
 			"BEHAVIORS": "0x8001", "STATE": "running", "SINCE": "-", "DROPPED": "5", "RESTARTS": "2",
-			"QUARANTINED": "1", "SNAPSHOTS": "3", "PENDING": "4", "HEADEND": "10/20", "ADVERTISED": "30/40",
+			"QUARANTINED": "1", "SNAPSHOTS": "3", "PENDING": "4", "SUPPRESSED": "6", "HEADEND": "10/20", "ADVERTISED": "30/40",
 			"SIDS": "50/60", "MEM_PAGES": "7/8/9", "FAMILIES": "vpnv4", "DELIVERY_IDLE": "true",
 		},
 		{

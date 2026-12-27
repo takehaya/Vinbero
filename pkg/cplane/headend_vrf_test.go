@@ -381,15 +381,10 @@ func TestCompositionHeadendPerVRF(t *testing.T) {
 	if len(d.v4) != 2 || d.v4[1].VRF != 5 {
 		t.Errorf("v4 = %+v", d.v4)
 	}
-	before, err := compositionDigest(m, d)
-	if err != nil {
-		t.Fatal(err)
-	}
 	vrfs.ids["tenant-a"] = 9
-	d, _ = p.normalizeComposition(m)
-	after, _ := compositionDigest(m, d)
-	if before == after {
-		t.Error("the digest does not change with the resolved VRF id")
+	d, err = p.normalizeComposition(m)
+	if err != nil || len(d.v4) != 2 || d.v4[1].VRF != 9 {
+		t.Fatalf("updated VRF: %+v, %v", d.v4, err)
 	}
 	other.Entry.Vrf = "tenant-b"
 	if _, err := p.normalizeComposition(m); err == nil {

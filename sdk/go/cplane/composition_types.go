@@ -3,11 +3,14 @@ package cplane
 // Composition replaces this plugin's whole forwarding and advertisement set.
 // The host installs forwarding before advertisements and withdraws before prune.
 type Composition struct {
-	Revision       uint64
-	Headends       []ForwardingHeadend
-	Uplinks        []MUPUplink
-	EVPN           []EVPNForward
-	Advertisements []RawAdvertisement
+	// PruneMUPOnRefusal requests withdrawals even when additions fail
+	// preflight. Applies only between two opted-in MUP forwarding sets.
+	PruneMUPOnRefusal bool
+	Revision          uint64
+	Headends          []ForwardingHeadend
+	Uplinks           []MUPUplink
+	EVPN              []EVPNForward
+	Advertisements    []RawAdvertisement
 }
 type ForwardingHeadend struct {
 	Context string
