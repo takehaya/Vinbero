@@ -243,7 +243,7 @@ func migrateReadOnlyPins(spec *ebpf.CollectionSpec, pinPath string) ([]string, e
 // or migratable.
 func pinsToRecreate(spec *ebpf.CollectionSpec, pinPath string) ([]pinnedMap, error) {
 	var pins []pinnedMap
-	needsMigration := false
+	lastChange := -1
 	for _, name := range pinnedControlMaps {
 		ms, ok := spec.Maps[name]
 		if !ok {
@@ -262,12 +262,19 @@ func pinsToRecreate(spec *ebpf.CollectionSpec, pinPath string) ([]pinnedMap, err
 		if !same && !migratable {
 			return nil, nil
 		}
-		needsMigration = needsMigration || migratable
+		if migratable {
+			lastChange = len(pins)
+		}
 		pins = append(pins, pinnedMap{name: name, spec: ms, path: path})
 	}
-	if !needsMigration {
+	if lastChange < 0 {
 		return nil, nil
 	}
+	// Leave a pin that triggers migration until the last rename. After
+	// an interruption the next start must still isolate all the maps
+	// from the programs attached by the earlier process.
+	last := len(pins) - 1
+	pins[lastChange], pins[last] = pins[last], pins[lastChange]
 	return pins, nil
 }
 

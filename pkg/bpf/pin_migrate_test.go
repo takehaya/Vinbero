@@ -120,7 +120,7 @@ func TestMigrateReadOnlyPins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(recreated, []string{"sid_function_map", "sid_aux_map", "bd_peer_owner_map"}) {
+	if !slices.Equal(recreated, []string{"sid_function_map", "bd_peer_owner_map", "sid_aux_map"}) {
 		t.Fatalf("recreated %v, want every pinned map", recreated)
 	}
 	for _, c := range []struct {
@@ -251,9 +251,23 @@ func TestWeightedPolicyPinUpgrade(t *testing.T) {
 	if err = old.Put(key, value); err != nil {
 		t.Fatal(err)
 	}
+	// The path pin already has the right layout. Interrupt migration
+	// after one rename. The next start must still detect the old layout
+	// and finish isolating all maps from the attached programs.
+	const paths = "ecmp_path_map"
+	pinOldBuildMap(t, spec, dir, paths, func(ms *ebpf.MapSpec) {
+		ms.Flags = spec.Maps[paths].Flags
+	})
+	pins, err := pinsToRecreate(spec, dir)
+	if err != nil || len(pins) != 2 {
+		t.Fatalf("migration plan: %v %v", pins, err)
+	}
+	if err = recreatePin(pins[0].spec, pins[0].path); err != nil {
+		t.Fatal(err)
+	}
 	for i := range 2 {
 		got, err := migrateReadOnlyPins(spec, dir)
-		if err != nil || len(got) != 1-i {
+		if err != nil || len(got) != 2*(1-i) {
 			t.Fatalf("migration %d: %v %v", i, got, err)
 		}
 	}
