@@ -101,3 +101,9 @@ go test -exec "sudo env PATH=$PATH VINBERO_CPLANE_EVPN_PACKET=1 VINBERO_CPLANE_E
 このテストは置き換えの間にトラフィックを送らず、BGP の session も確立しません。
 リモートでの decapsulation、EVPN 全般の相互運用性、損失の無い切り替えも検証しません。
 kernel 6.1 の CI job は、test-run の版を既存の BPF のロード検査とは別に実行します。
+
+## 後片付け
+
+```sh
+vinbero plugin cplane unregister --name evpn-imet
+```

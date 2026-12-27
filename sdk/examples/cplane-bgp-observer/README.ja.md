@@ -52,3 +52,9 @@ key だけで path を示す withdraw は、NLRI 無しで log に出ます。in
 native の実行は静的にリンクされ、WASM の memory の隔離も強制中断も無しに daemon の中で動きます。
 実装を更新するときは daemon を再ビルドし、保存された登録の native の identity が合わなくなったときは、その登録を明示的に更新します。
 native と WASM の差分テストは、encode した event の status、経路と withdraw の log、出力の transaction が無いことを比べます。
+
+## 後片付け
+
+```sh
+vinbero plugin cplane unregister --name bgp-observer
+```

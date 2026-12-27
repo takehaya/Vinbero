@@ -151,3 +151,9 @@ VINBERO_CPLANE_PARITY=1 go test ./pkg/cplane/native
 
 The parity tests replay the same GoBGP-encoded paths through both adapters and compare event statuses and output transactions, including retries and observation-only behavior.
 They complement manager tests of final map state; passing them does not establish a performance advantage.
+
+## Clean up
+
+```sh
+vinbero plugin cplane unregister --name mup-composition
+```

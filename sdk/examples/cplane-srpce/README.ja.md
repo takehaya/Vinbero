@@ -108,3 +108,9 @@ node は 1,000、片方向の link は 4,000、intent は 50 件で、各候補�
 metric を変更しても候補が変わらない場合を測りました。
 コンパイル、replay、event の配送にかかる時間は含みません。
 経由点が増えると、最短経路を求める回数も増えます。
+
+## 後片付け
+
+```sh
+vinbero plugin cplane unregister --name srpce
+```
