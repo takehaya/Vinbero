@@ -27,7 +27,8 @@ type policySet struct {
 
 // packLists admits lists in input order. Sort only the installed set so
 // reordering the same paths doesn't move flows to different intervals.
-func packLists(c bgp.CandidatePath, report func(bgp.WeightedSegmentList, string)) (policySet, error) {
+// A report callback can return false when it has all the lists it needs.
+func packLists(c bgp.CandidatePath, report func(bgp.WeightedSegmentList, string) bool) (policySet, error) {
 	var set policySet
 	var last error
 	for _, l := range c.Lists() {
@@ -51,8 +52,8 @@ func packLists(c bgp.CandidatePath, report func(bgp.WeightedSegmentList, string)
 				set.lists = append(set.lists, bpf.PolicyList{Segments: packed.Segments, Fold: packed.Fold, Weight: l.Weight})
 			}
 		}
-		if report != nil {
-			report(l, reason)
+		if report != nil && !report(l, reason) {
+			break
 		}
 	}
 	if len(set.lists) == 0 {
@@ -87,13 +88,14 @@ func (t *srPolicyTable) validateLists(color uint32, endpoint netip.Addr, c bgp.C
 // packing and sorting. The caller has checked that this candidate is written.
 func installedCandidate(cp bgp.CandidatePath) bgp.CandidatePath {
 	out := bgp.CandidatePath{Origin: cp.Origin, Distinguisher: cp.Distinguisher, Preference: cp.Preference}
-	_, _ = packLists(cp, func(l bgp.WeightedSegmentList, reason string) {
+	_, _ = packLists(cp, func(l bgp.WeightedSegmentList, reason string) bool {
 		if reason != "" {
-			return
+			return true
 		}
 		l.Segments = slices.Clone(l.Segments)
 		l.SegmentMeta = slices.Clone(l.SegmentMeta)
 		out.SegmentLists = append(out.SegmentLists, l)
+		return len(out.SegmentLists) < bpf.MaxPolicyLists
 	})
 	if len(out.SegmentLists) > 0 {
 		out.SegmentList = out.SegmentLists[0].Segments
@@ -104,10 +106,11 @@ func installedCandidate(cp bgp.CandidatePath) bgp.CandidatePath {
 
 func snapshotLists(c bgp.CandidatePath, active bool) []SegmentListSnapshot {
 	var lists []SegmentListSnapshot
-	_, _ = packLists(c, func(l bgp.WeightedSegmentList, reason string) {
+	_, _ = packLists(c, func(l bgp.WeightedSegmentList, reason string) bool {
 		l.Segments = slices.Clone(l.Segments)
 		l.SegmentMeta = slices.Clone(l.SegmentMeta)
 		lists = append(lists, SegmentListSnapshot{l, active && reason == "", reason})
+		return true
 	})
 	return lists
 }
