@@ -101,17 +101,17 @@ func (s *groupStore) restored() []string { return s.heldFor(0) }
 // heldFor is the keys of the groups the host holds until a declaration of
 // kind ends them, or with zero the restored ones, sorted.
 func (s *groupStore) heldFor(kind v1.PluginApplyKind) []string {
-	var keys, candidates []string
-	if kind == 0 {
-		candidates = s.keyed()
-	} else {
-		candidates = s.kept()
+	var keys []string
+	candidates := maps.Keys(s.groups)
+	if kind != 0 {
+		candidates = maps.Keys(s.keptKeys)
 	}
-	for _, key := range candidates {
+	for key := range candidates {
 		if isRestoredKey(key) && s.groups[key].endedBy == kind {
 			keys = append(keys, key)
 		}
 	}
+	slices.Sort(keys)
 	return keys
 }
 
@@ -565,7 +565,7 @@ func (m *Manager) adoptRestored(ctx context.Context, reg Registration, p *plugin
 	}
 	marked, err := m.store.GroupsMarked(reg.Name)
 	if err != nil {
-		m.logger.Warn("could not read whether a plugin declared keyed groups; flushing its state",
+		m.logger.Warn("could not read whether a plugin declared keyed groups",
 			zap.String("plugin", reg.Name), zap.Error(err))
 		return false
 	}
@@ -578,7 +578,7 @@ func (m *Manager) adoptRestored(ctx context.Context, reg Registration, p *plugin
 	m.mu.Unlock()
 	removed, err := p.ops.adoptRestored(ctx, decided, marked)
 	if err != nil {
-		m.logger.Warn("could not adopt the state of a plugin's earlier run; flushing its state",
+		m.logger.Warn("could not adopt the state of a plugin's earlier run",
 			zap.String("plugin", reg.Name), zap.Error(err))
 		return false
 	}

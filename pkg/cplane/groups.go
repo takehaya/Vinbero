@@ -503,8 +503,20 @@ func (s *groupStore) keepOnly(keep map[string]bool) {
 	s.settleAfter, s.settleErr, s.unsureCompositionSeq = time.Time{}, nil, 0
 }
 
+// Only the composition has an empty key.
 func (s *groupStore) hasKeyed() bool {
-	return len(s.groups) > 1 || len(s.groups) == 1 && s.groups[""] == nil
+	_, composition := s.groups[""]
+	return len(s.groups) > 1 || len(s.groups) == 1 && !composition
+}
+
+// hasDeclaredGroup excludes the composition and the host's own holds.
+func (s *groupStore) hasDeclaredGroup() bool {
+	for key := range s.groups {
+		if key != "" && !isRestoredKey(key) {
+			return true
+		}
+	}
+	return false
 }
 
 // keyed is the keys of the groups a GROUPS declaration made, sorted.

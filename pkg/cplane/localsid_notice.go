@@ -17,6 +17,32 @@ import (
 // leaves the address owed, and RetryLocalSIDNotices sends it again before
 // the next batch or on the worker's retry timer.
 
+// noticePartialLocalSIDs reports confirmed addresses after a failed
+// persistent apply. Keep tracking an address already reported or queued
+// while a change to that name waits. Never introduce an old address for a
+// change that did not apply. The caller holds applyMu.
+func (p *PluginOps) noticePartialLocalSIDs(desired []LocalSID) {
+	p.mu.Lock()
+	previous := p.liveSIDs // replaced as a whole
+	p.mu.Unlock()
+
+	var installed []AllocatedSID
+	l := p.localSIDs
+	l.mu.Lock()
+	for _, want := range desired {
+		got, ok := l.live[p.owner][want.Name]
+		if !ok || got.stranded || got.unadopted() {
+			continue
+		}
+		old := previous[want.Name]
+		if got.matches(want) || old.SID == got.SID && old.Structure == got.Structure {
+			installed = append(installed, got)
+		}
+	}
+	l.mu.Unlock()
+	p.noticeLocalSIDs(installed)
+}
+
 // noticeLocalSIDs records allocated as the live set and sends what the
 // instance has neither been handed nor has on its way. The caller holds
 // applyMu, which orders it with the other declarations.

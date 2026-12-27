@@ -2893,6 +2893,16 @@ func TestKeptServicesReadOnlyTheMapsDueAtExpiry(t *testing.T) {
 		t.Fatalf("commit: %v", err)
 	}
 	p.resolveMUPInstance = resolve
+	checkDueServices(t, p, f)
+	p.beginInputReplay()
+	if err := putComposition(p, c); err != nil {
+		t.Fatal(err)
+	}
+	checkDueServices(t, p, f)
+}
+
+func checkDueServices(t *testing.T, p *PluginOps, f *serviceFake) {
+	t.Helper()
 	for _, uplink := range []bool{true, false} {
 		for key := range p.keptServices {
 			since := time.Now()
@@ -2951,4 +2961,140 @@ func TestKeptOutputsProtectOnlySurvivorsAfterAnUncheckedRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantOwned(t, p, f, "10.0.0.2/32/2")
+}
+
+func TestStagedCompositionAtExpiry(t *testing.T) {
+	for _, step := range []string{
+		"replaying", "ready", "publishing", "replaced", "lost before ready",
+		"refused", "hold before refusal", "hold after refusal", "discarded",
+	} {
+		t.Run(step, func(t *testing.T) {
+			old, f := compositionOps(t)
+			c := desiredComposition(1)
+			if err := putComposition(old, c); err != nil {
+				t.Fatal(err)
+			}
+			p := takeOverComposition(t, old, f)
+			p.beginInputReplay()
+			if err := putComposition(p, c); err != nil {
+				t.Fatal(err)
+			}
+			switch step {
+			case "lost before ready":
+				p.groups.sources.replayLost = true
+				if err := p.finishInputReplay(); err == nil {
+					t.Fatal("expected loss before readiness")
+				}
+			case "ready", "publishing", "refused", "hold before refusal", "hold after refusal":
+				epoch, err := p.markInputReady()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if step == "publishing" {
+					done := make(chan error, 1)
+					func() {
+						p.applyMu.Lock()
+						defer p.applyMu.Unlock()
+						go func() { done <- p.Publish() }()
+						waitFor(t, "Publish to take the staged set", func() bool {
+							p.mu.Lock()
+							defer p.mu.Unlock()
+							return len(p.staged) == 0
+						})
+						p.mu.Lock()
+						defer p.mu.Unlock()
+						if txn, _ := p.expiryDeclarationsLocked(); txn == nil {
+							t.Error("lost protection while publication waited to apply")
+						}
+					}()
+					if err := <-done; err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				if step != "ready" {
+					if step == "hold before refusal" {
+						p.holdInputReplay()
+					} else {
+						p.groups.sources.replayLost = true
+					}
+					p.applyMu.Lock()
+					_, _, _, err = p.publishInputLocked(epoch)
+					p.applyMu.Unlock()
+					if err == nil || len(p.staged) == 0 {
+						t.Fatal("expected refused publication before the loss clears the staged set")
+					}
+					if step == "hold after refusal" {
+						p.holdInputReplay()
+					}
+				}
+			case "replaced":
+				changed := desiredComposition(2)
+				changed.ForwardingHeadends[0].Entry.Segments[0] = "fd00:a::2"
+				changed.MupUplinks[0].Segments[0] = "fd00:b::2"
+				changed.EvpnForwards[0].Segments[0] = "fd00:c::3"
+				if err := putComposition(p, changed); err != nil {
+					t.Fatal(err)
+				}
+			case "discarded":
+				p.beginInputReplay()
+			}
+			p.restoredHoldOverride = time.Nanosecond
+			wait := p.expireKept()
+			if step == "ready" || step == "replaying" {
+				if wait != restoredRetryEvery || f.v4["10.0.0.1/32"] == nil || len(f.uplinks) != 1 || len(f.peers) != 1 || len(f.fdb) != 1 {
+					t.Fatalf("matching declaration: retry %v, headends %v, services %v", wait, f.owner4, p.keptServices)
+				}
+			} else if wait != 0 || len(f.v4)+len(f.uplinks)+len(f.peers)+len(f.fdb) != 0 {
+				t.Fatalf("unexpected protection: retry %v, headends %v, services %v", wait, f.owner4, p.keptServices)
+			}
+		})
+	}
+}
+
+func TestFailedSnapshotStopsProtectingStagedEntries(t *testing.T) {
+	t.Run("same instance", func(t *testing.T) { checkFailedSnapshotExpiry(t, false) })
+	t.Run("restarted", func(t *testing.T) { checkFailedSnapshotExpiry(t, true) })
+}
+
+func checkFailedSnapshotExpiry(t *testing.T, restart bool) {
+	old, f := compositionOps(t)
+	c := desiredComposition(1)
+	if err := putComposition(old, c); err != nil {
+		t.Fatal(err)
+	}
+	p := takeOverComposition(t, old, f)
+	src := newFakeSource()
+	src.snapshotErr = errors.New("snapshot unavailable")
+	// Run the two queued callbacks ourselves, before another replay can start.
+	w := &worker{queue: make(chan delivery, 4)}
+	pl := &plugin{ops: p, worker: w}
+	m := &Manager{snapshots: src, logger: p.logger}
+	p.holdInputReplay()
+	m.replay(pl, nil, w.beginSnapshot())
+	m.plugins = map[string]*plugin{pl.name: pl}
+	if len(w.queue) != 2 || (<-w.queue).batch.Events[0].Kind != v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY {
+		t.Fatal("expected a start marker and a barrier without an end marker")
+	}
+	p.beginInputReplay()
+	if restart {
+		// The replacement handles the rest of the failed replay's queue.
+		p.BeginInstance()
+		pl.inst = &wasm.Instance{}
+	}
+	c.ForwardingHeadends = nil // the group takes over the headend
+	if err := putComposition(p, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := putGroups(p, withSources(grp("g", [2]byte{1, 1}))); err != nil {
+		t.Fatal(err)
+	}
+	p.restoredHoldOverride = time.Nanosecond
+	if wait := p.expireKept(); wait != restoredRetryEvery || f.v4["10.0.0.1/32"] == nil || len(f.uplinks) != 1 {
+		t.Fatalf("lost pending entries before the barrier, retry %v", wait)
+	}
+	(<-w.queue).complete()
+	if wait := p.expireKept(); wait != 0 || len(f.v4)+len(f.uplinks)+len(f.peers)+len(f.fdb) != 0 {
+		t.Fatalf("failed replay protected staged entries for %v", wait)
+	}
 }

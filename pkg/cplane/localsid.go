@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -187,6 +188,8 @@ func (a AllocatedSID) matches(want LocalSID) bool {
 // Without a store, names live only for this daemon run. Unknown entries whose
 // owner can be verified are swept once; ownerless legacy entries are left alone.
 type LocalSIDSet struct {
+	// Persistent installs and adoptions can unblock routes even on a failed apply.
+	installs atomic.Uint64
 	// opMu serializes complete reconciles, including inventory snapshots shared
 	// by different owners. mu below only protects short in-memory reads.
 	opMu            sync.Mutex
