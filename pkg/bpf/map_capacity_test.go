@@ -67,7 +67,7 @@ func TestOverrideMapCapacities(t *testing.T) {
 		"bd_peer_reverse_map":     2053,
 		"bd_peer_l2_ext_map":      2053,
 		"dx2v_map":                2054,
-		"sr_policy_map":           2055,
+		"sr_policy_map":           2056,
 		"ecmp_group_map":          2056,
 		"ecmp_group_owner_map":    2056,
 		"ecmp_live_map":           2056,
@@ -871,4 +871,49 @@ func TestPinnedMapShrinkAndBPFReferencedMismatchRefused(t *testing.T) {
 			t.Fatalf("owner after reload = (%q, %v, %v), want (%q, true, nil)", owner, ok, err, OwnerRPC)
 		}
 	})
+}
+
+func TestWeightedPolicyAtCapacity(t *testing.T) {
+	spec, err := LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{}
+	cfg.Setting.Entries.SrPolicy.Capacity = 1
+	if err = overrideMapCapacities(spec, cfg); err != nil {
+		t.Fatal(err)
+	}
+	ms := spec.Maps["sr_policy_map"]
+	if ms.MaxEntries != 2 {
+		t.Fatalf("need a spare trie slot for atomic replacement, got %d slots", ms.MaxEntries)
+	}
+	mp, err := ebpf.NewMap(ms)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mp.Close() }()
+	h := newXDPTestHelper(t)
+	objs := *h.objs
+	objs.SrPolicyMap = mp
+	ops := NewMapOperations(&objs)
+	if err = ops.UpsertSRPolicyLists(1, weightedLists()); err != nil {
+		t.Fatal(err)
+	}
+	ops = NewMapOperations(&objs)
+	if err = ops.UpsertSRPolicyLists(2, weightedLists()); !errors.Is(err, unix.ENOSPC) {
+		t.Fatalf("limit after restart: %v", err)
+	}
+	if err = ops.UpsertSRPolicyLists(1, weightedLists()[1:]); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := measureMapUsage("sr_policy_map", mp)
+	if err != nil || usage.Entries != 1 || usage.MaxEntries != 1 {
+		t.Fatalf("usage: %+v %v", usage, err)
+	}
+	if err = ops.DeleteSRPolicy(1); err != nil {
+		t.Fatal(err)
+	}
+	if err = ops.UpsertSRPolicyLists(2, weightedLists()); err != nil {
+		t.Fatal(err)
+	}
 }

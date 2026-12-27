@@ -191,6 +191,12 @@ type MapOperator interface {
 
 // MapOperations provides operations for BPF maps
 type MapOperations struct {
+	// Only this writer mutates the policy trie. Its final physical slot
+	// stays empty for gap-free replacement on older kernels (lpm_full.go).
+	policyMu       sync.Mutex
+	policyCount    int
+	policyCountErr error
+
 	objs *BpfObjects
 	// encapHook receives the outer destinations of every write that can
 	// add an encapsulation (SetEncapChangeHook); nil disables it.
@@ -378,7 +384,7 @@ func NewMapOperations(objs *BpfObjects) *MapOperations {
 	}
 	alloc := newIndexAllocator(auxMax)
 	alloc.ownerMap = newAuxOwnerMap(objs.AuxOwnerMap)
-	return &MapOperations{
+	ops := &MapOperations{
 		objs:              objs,
 		auxAlloc:          alloc,
 		sidFunctionOwners: newEntryOwnerMap(objs.SidFunctionOwnerMap),
@@ -391,6 +397,10 @@ func NewMapOperations(objs *BpfObjects) *MapOperations {
 		bdPeerOwners:      newEntryOwnerMap(objs.BdPeerOwnerMap),
 		sidHolds:          make(map[LpmKeyV6]time.Time),
 	}
+	if mp := objs.SrPolicyMap; mp != nil {
+		ops.policyCount, ops.policyCountErr = countMapKeys(mp, int(mp.KeySize()), uint64(mp.MaxEntries()))
+	}
+	return ops
 }
 
 // checkEntryOwner validates that caller is allowed to write or delete the
@@ -3153,19 +3163,50 @@ func (m *MapOperations) UpsertSRPolicyLists(policyID uint32, lists []PolicyList)
 		dsts = append(dsts, l.Segments[0])
 		total += uint64(max(1, l.Weight))
 	}
-	// Divide the full 32-bit hash space. The sum can use 36 bits.
+	// Hash zero is reserved. Divide 1..MaxUint32, leaving at least one
+	// reachable hash for every positive share even with extreme weights.
+	var prev uint32
 	for i := range set.Cutoff {
 		set.Cutoff[i] = math.MaxUint32
 		if i+1 < len(lists) {
 			sum += uint64(max(1, lists[i].Weight))
-			q, _ := bits.Div64(sum>>32, sum<<32, total)
-			set.Cutoff[i] = uint32(q)
+			hi, lo := bits.Mul64(sum, math.MaxUint32)
+			q, _ := bits.Div64(hi, lo, total)
+			remaining := uint32(len(lists) - i - 1)
+			prev = min(max(prev+1, uint32(q)), math.MaxUint32-remaining)
+			set.Cutoff[i] = prev
 		}
 	}
-	if err := m.objs.SrPolicyMap.Put(policyMapKey(policyID), &set); err != nil {
+	if err := m.putPolicy(policyMapKey(policyID), &set); err != nil {
 		return fmt.Errorf("put sr_policy_map[%d]: %w", policyID, err)
 	}
 	m.encapWrote(dsts...)
+	return nil
+}
+
+func (m *MapOperations) putPolicy(key BpfSrPolicyKey, set *BpfSrPolicyValue) error {
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	mp := m.objs.SrPolicyMap
+	if m.policyCountErr != nil {
+		m.policyCount, m.policyCountErr = countMapKeys(mp, int(mp.KeySize()), uint64(mp.MaxEntries()))
+		if m.policyCountErr != nil {
+			return m.policyCountErr
+		}
+	}
+	old, err := mp.LookupBytes(key)
+	if err != nil {
+		return err
+	}
+	if old == nil && m.policyCount >= int(mp.MaxEntries()-1) {
+		return unix.ENOSPC
+	}
+	if err = mp.Put(key, set); err != nil {
+		return err
+	}
+	if old == nil {
+		m.policyCount++
+	}
 	return nil
 }
 
@@ -3208,7 +3249,13 @@ func encodePolicyList(set *BpfSrPolicyValue, i int, policyID uint32, transport [
 // then miss the lookup in XDP and fall back to their bare service SID.
 // A missing entry is not an error (idempotent withdraw).
 func (m *MapOperations) DeleteSRPolicy(policyID uint32) error {
-	if err := m.objs.SrPolicyMap.Delete(policyMapKey(policyID)); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+	m.policyMu.Lock()
+	defer m.policyMu.Unlock()
+	existed, err := deleteMapKeyExisted(m.objs.SrPolicyMap, policyMapKey(policyID))
+	if existed {
+		m.policyCount--
+	}
+	if err != nil {
 		return fmt.Errorf("delete sr_policy_map[%d]: %w", policyID, err)
 	}
 	return nil

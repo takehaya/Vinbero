@@ -101,7 +101,7 @@ func validateMapCapacity(setting string, capacity, multiplier int) (uint32, erro
 
 func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) error {
 	if cfg == nil {
-		return nil
+		cfg = &config.Config{}
 	}
 	entries := cfg.Setting.Entries
 	overrides := []mapCapacityOverride{
@@ -195,6 +195,9 @@ func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) error 
 		if err != nil {
 			return err
 		}
+		if ov.setting == "sr_policy" && size == math.MaxUint32 {
+			return fmt.Errorf("sr_policy capacity needs one additional slot for replacement")
+		}
 		sizes[i] = size
 	}
 	for i, ov := range overrides {
@@ -206,6 +209,10 @@ func overrideMapCapacities(spec *ebpf.CollectionSpec, cfg *config.Config) error 
 				ms.MaxEntries = sizes[i]
 			}
 		}
+	}
+	// An old kernel refuses even a replacement in a full trie.
+	if ms := spec.Maps["sr_policy_map"]; ms != nil {
+		ms.MaxEntries++
 	}
 	return nil
 }

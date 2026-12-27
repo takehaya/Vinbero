@@ -233,11 +233,15 @@ func TestWeightedPolicyPinUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := overrideMapCapacities(spec, nil); err != nil {
+		t.Fatal(err)
+	}
 	const name = "sr_policy_map"
 	old, key, _ := pinOldBuildMap(t, spec, dir, name, func(ms *ebpf.MapSpec) {
 		ms.Type = ebpf.Hash
 		ms.Flags = unix.BPF_F_RDONLY_PROG
 		ms.KeySize = 4
+		ms.MaxEntries--
 		ms.ValueSize = 164
 		ms.Key = nil
 		ms.Value = nil

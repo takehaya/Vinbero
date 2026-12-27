@@ -860,11 +860,20 @@ func (t *srPolicyTable) list() []SRPolicySnapshot {
 		active, hasActive := st.written()
 		for cid, paths := range st.candidates {
 			cp := paths.selected()
+			lists := snapshotLists(cp, hasActive && cid == active)
+			// Legacy readers see one transport. Never advertise a refused
+			// list as the active transport to those readers.
+			for _, l := range lists {
+				if l.Reason == "" {
+					cp.SegmentList, cp.SegmentMeta = l.Segments, l.SegmentMeta
+					break
+				}
+			}
 			snap.Candidates = append(snap.Candidates, CandidateSnapshot{
 				Origin:              cp.Origin,
 				Distinguisher:       cp.Distinguisher,
 				Preference:          cp.Preference,
-				Lists:               snapshotLists(cp, hasActive && cid == active),
+				Lists:               lists,
 				SegmentList:         slices.Clone(cp.SegmentList),
 				SegmentMeta:         slices.Clone(cp.SegmentMeta),
 				Active:              hasActive && cid == active,

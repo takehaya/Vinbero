@@ -267,3 +267,33 @@ func TestWeightedPolicyFold(t *testing.T) {
 		t.Fatal(seen)
 	}
 }
+
+func TestWeightedPolicyCutoffs(t *testing.T) {
+	h := newXDPTestHelper(t)
+	const high = ^uint32(0)
+	for _, weights := range [][]uint32{{high, 1}, {high, 1, 1}, {1, high, high}, {high, high, high}, make([]uint32, MaxPolicyLists)} {
+		lists := make([]PolicyList, len(weights))
+		for i, w := range weights {
+			lists[i] = PolicyList{Weight: w, Segments: []netip.Addr{netip.MustParseAddr(fmt.Sprintf("fd00::%x", i+1))}}
+		}
+		if err := h.mapOps.UpsertSRPolicyLists(5, lists); err != nil {
+			t.Fatal(err)
+		}
+		var set BpfSrPolicyValue
+		if err := h.objs.SrPolicyMap.Lookup(policyMapKey(5), &set); err != nil {
+			t.Fatal(err)
+		}
+		var prev uint32
+		for i, c := range set.Cutoff {
+			if i+1 < len(weights) {
+				if c <= prev || c == high {
+					t.Errorf("unreachable list in %v: %v", weights, set.Cutoff)
+					break
+				}
+			} else if c != high {
+				t.Fatal(set.Cutoff)
+			}
+			prev = c
+		}
+	}
+}

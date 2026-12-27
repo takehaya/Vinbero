@@ -341,6 +341,7 @@ func TestValidatePluginCollection_BTF_HeadendKeyType(t *testing.T) {
 		keySize uint32
 		want    string // substring of the error; "" = accepted
 	}{
+		{"policy prefix-only key", "sr_policy_map", &btf.Struct{Name: "lpm_key_v4"}, 8, "sr_policy_key"},
 		{"v4 prefix-only key", "headend_v4_map", &btf.Struct{Name: "lpm_key_v4"}, 8, "headend_v4_key"},
 		{"v6 SID key", "headend_v6_map", &btf.Struct{Name: "lpm_key_v6"}, 20, "headend_v6_key"},
 		{"v4 current key", "headend_v4_map", &btf.Struct{Name: "headend_v4_key"}, 12, ""},

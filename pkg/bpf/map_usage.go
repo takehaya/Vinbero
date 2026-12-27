@@ -101,6 +101,9 @@ func measureMapUsage(name string, m *ebpf.Map) (MapUsage, error) {
 	if err != nil {
 		return MapUsage{}, fmt.Errorf("%s next_key: %w", name, err)
 	}
+	if name == "sr_policy_map" {
+		info.MaxEntries-- // exclude the replacement slot
+	}
 	return MapUsage{
 		Name:       name,
 		Entries:    count,

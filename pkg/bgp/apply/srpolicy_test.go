@@ -584,6 +584,9 @@ func TestWeightedPolicySources(t *testing.T) {
 			t.Fatal(err)
 		}
 		state := tbl.list()[0].Candidates[0]
+		if !slices.Equal(state.SegmentList, lists[1].Segments) || !slices.Equal(state.SegmentMeta, lists[1].SegmentMeta) {
+			t.Fatalf("legacy view: %v", state.SegmentList)
+		}
 		if !state.Active || len(state.Lists) != 3 || state.Lists[0].Installed || state.Lists[0].Reason == "" || !state.Lists[1].Installed || state.Lists[1].Weight != 1 || !state.Lists[2].Installed {
 			t.Fatal(state)
 		}

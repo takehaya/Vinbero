@@ -45,6 +45,7 @@ var expectedMapKeyTypes = map[string]string{
 	"headend_v4_map": "headend_v4_key",
 	"headend_v6_map": "headend_v6_key",
 	"bd_irb_gw_map":  "bd_irb_gw_key",
+	"sr_policy_map":  "sr_policy_key",
 }
 
 // validatePluginMapTypes checks that every shared map declared by the plugin

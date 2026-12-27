@@ -183,7 +183,9 @@ The weighted form does not support `--advertise`.
 
 XDP selects a live VPN or headend group member first.
 For a member with a policy, one lookup returns all its transports and fold boundaries.
-With multiple lists, XDP uses the existing inner flow hash to select a weighted interval in the full 32-bit range.
+With multiple lists, XDP uses the existing inner flow hash to select a weighted interval.
+Each installed list gets at least one nonzero hash value.
+The policy trie reserves one extra slot so policies can be replaced at the configured capacity even on older kernels.
 Reordering the same installed lists and weights leaves flows in place.
 The FIB checks the resulting packet length against the route MTU.
 The PE probe follows the first usable list in input order and does not measure the other lists separately.

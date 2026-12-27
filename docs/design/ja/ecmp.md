@@ -188,7 +188,9 @@ transport は list ごとに最大 9 entry に詰め、末尾に service SID の
 
 XDP はまず VPN や headend の group で生きている member を選びます。
 その member が policy を参照していれば、1 回の検索ですべての転送列と畳み込み位置を取得します。
-list が複数あれば、32 bit の範囲を weight に応じて区切り、計算済みの inner flow hash が入る区間で list を選びます。
+list が複数あれば、weight に応じて区間を分け、計算済みの inner flow hash が入る区間で list を選びます。
+採用した各 list には、0 以外の hash 値を少なくとも 1 つ割り当てます。
+古い kernel でも設定件数の上限で policy を差し替えられるよう、policy の trie には設定件数に加えて 1 件分の空きを確保します。
 採用した list と weight が同じなら、入力順を変えても各 flow は同じ list を通ります。
 FIB の検索時に、カプセル化後のパケット長と経路の MTU を照合します。
 PE への probe は入力順で最初に使える list を通ります。
