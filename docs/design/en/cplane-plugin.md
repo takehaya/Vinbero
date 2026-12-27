@@ -1279,9 +1279,11 @@ The built-in auto-exporter and operator service SIDs are also allocated from the
 `locator.Manager` within the same locator, so a match on "under the locator" alone would let a
 plugin advertise behind someone else's SID, and exclusivity of locator names between plugins
 alone cannot stop built-in or operator allocations. The host holds the addresses of allocated
-SIDs, so this match is done in the apply path, which knows the owner's live SID set. A route naming
-a SID not yet allocated is not advertised; it waits, and is matched again when the plugin next
-applies a local SID declaration. Why the next hop and the segments within a grant are not constrained is summarized in the next
+SIDs, so this match is done in the apply path, which knows the owner's live SID set.
+The host refuses a declaration naming a SID if the plugin lacks the `local_sid` capability
+or the daemon cannot allocate SIDs. It also refuses a declaration naming a VRF if the daemon
+has no source of VRF bindings. Otherwise a route naming a SID the plugin has yet to
+allocate waits for its next local SID declaration. Why the next hop and the segments within a grant are not constrained is summarized in the next
 section.
 
 ### How the host accepts an ADVERTISE declaration

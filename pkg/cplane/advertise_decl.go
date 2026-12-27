@@ -118,6 +118,12 @@ func (p *PluginOps) routeEligibilityLocked(r AdvertisedRoute, owned sidLayouts, 
 	}
 	var sidErr error
 	if r.SRv6SID != "" {
+		if !p.caps.Has(wasm.CapLocalSID) {
+			return r, routeDenied, errors.New("advertise: a route with a SID requires the local_sid capability")
+		}
+		if !p.localSIDs.canAllocate() {
+			return r, routeDenied, errors.New("advertise: this daemon cannot allocate SIDs")
+		}
 		sid, err := netip.ParseAddr(r.SRv6SID)
 		if err != nil {
 			return r, routeDenied, err
