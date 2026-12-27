@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -167,5 +168,31 @@ func TestPendingAssignmentsOfOneAddressRebuildTheHeldReason(t *testing.T) {
 	}
 	if want := []update{{"192.0.2.9", "export waits"}, {"192.0.2.9", ""}}; !slices.Equal(updates, want) {
 		t.Fatalf("held peer updates %v, want %v", updates, want)
+	}
+}
+
+// An assignment change that cannot end the hold of its address answers
+// that the change is saved, that the address is still closed, and what
+// ends that; the address stays held.
+func TestAssignmentChangeThatCannotOpenItsAddressSaysSo(t *testing.T) {
+	const addr = "192.0.2.17"
+	ctx := context.Background()
+	peers := NewBgpPeerServer(&releaseRecorder{deleteErr: errors.New("refused")}, nil, zap.NewNop())
+	peers.SeedPendingBootState(nil, nil, nil, map[string]string{addr: "held"}, nil)
+	srv := NewBgpPolicyServer(newFakePolicyController(), &failingPolicyStore{}, zap.NewNop())
+	prev := bgp.PolicyAssignment{Target: addr, Direction: bgp.PolicyDirectionExport, Policies: []string{"gone"}, DefaultAction: bgp.RouteDispositionAccept}
+	srv.SeedBootState(nil, nil, nil, nil, nil, []bgp.PolicyAssignment{prev})
+	srv.SeedPendingBootState(nil, map[bgp.PolicyAssignmentKey]string{prev.Key(): "held"}, peers.UpdateHeldPeer)
+	_, err := srv.BgpPolicyAssignmentDelete(ctx, connect.NewRequest(&v1.BgpPolicyAssignmentDeleteRequest{
+		Target: addr, Direction: v1.BgpPolicyDirection_BGP_POLICY_DIRECTION_EXPORT,
+	}))
+	if err == nil || !strings.Contains(err.Error(), "deleted and saved, but the address is still closed") || !strings.Contains(err.Error(), "until the next start") {
+		t.Fatalf("delete whose hold cannot end = %v, want it to say the change is saved and the address held until the next start", err)
+	}
+	if _, ok := srv.runtimeAssignments[prev.Key()]; ok {
+		t.Error("the assignment is still there")
+	}
+	if _, err := peers.PeerEnable(ctx, connect.NewRequest(&v1.PeerEnableRequest{Neighbor: addr})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Errorf("PeerEnable of the address still held = %v, want FailedPrecondition", err)
 	}
 }

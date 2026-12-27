@@ -583,9 +583,11 @@ func (s *BgpPolicyServer) changePendingAssignmentLocked(ctx context.Context, pre
 	}
 	delete(s.pendingAssignments, key)
 	if !PendingAssignmentRejects(key) && s.updateHeldPeer != nil {
-		if rerr := s.updateHeldPeer(ctx, key.Target, HeldPeerReason(s.pendingAssignments, key.Target)); rerr != nil {
-			s.logger.Error("could not open the peer address of a pending policy assignment that was set or deleted",
-				zap.String("target", key.Target), zap.Error(rerr))
+		if herr := s.updateHeldPeer(ctx, key.Target, HeldPeerReason(s.pendingAssignments, key.Target)); herr != nil {
+			// No session can come up at the address, so a soft reset
+			// that failed too has nothing to redo.
+			return connect.NewError(connect.CodeInternal,
+				fmt.Errorf("policy assignment %s/%s %s and saved, but the address is still closed: %w", key.Target, key.Direction, op, herr))
 		}
 	}
 	if err != nil {
