@@ -2196,7 +2196,7 @@ Modules are validated against an allowlist.
   that function.
 - WASI provides a clock, randomness and bounded sleep for the Go runtime. Host environment
   variables, arguments, filesystem mounts and sockets are not passed. stdin is EOF, and stdout is
-  discarded. The safety boundary is the usual linear memory limit and call timeout.
+  discarded. `max_memory_pages` limits guest linear memory but excludes host memory allocated by WASI `poll_oneoff`, and `random_get` can run past the call timeout.
   stderr keeps only the first 4 KiB of each export call and attaches it to the error on a WASM execution failure such as a trap or timeout.
   Ordinary plugin diagnostics use `vinbero.log`, which has the existing rate limit.
 - Only one memory, defined and exported by the guest. Imported memory is refused.

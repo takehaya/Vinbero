@@ -4,30 +4,32 @@ The Vinbero daemon (`vinberod`) reads its configuration from a single YAML file,
 
 ## File structure
 
-The top level has five sections:
+List the interfaces for XDP attachment at startup in `internal.devices`.
+For a node with just `eth0`, start with this file.
 
 ```yaml
-internal:    # daemon internals (devices, BPF, server bind, logger)
-  ...
-settings:    # behavior flags and map capacity
-  ...
-bgp:         # in-process BGP (the speaker runs only when started with --bgp-enabled; keys, peer timers and vrf_bindings are always checked)
-  ...
-vrfs:        # VRFs declared at boot
-  ...
-prober:      # liveness prober for ECMP path groups
-  ...
+internal:
+  devices: [eth0]
 ```
 
-If the file has a key that is not in this list, vinberod does not start and exits with an error. The error names the file, the key and its line, as in `vinbero.yml: invalid config: line 2: unknown key vrfs.default_denny`. When this check finds more than 20 problems, it shows the first 20 and only counts the rest, as in `and 5 more`. A value of the wrong type, such as `hold_time_sec: 9s`, passes this check and then fails while loading with the same error as before, and those errors are not capped. Earlier versions silently skipped unknown keys, so a misspelling such as `default_denny` or `graceful_restart.enable` left that setting at its default and the daemon started anyway. From this version on, the daemon refuses to start while such a key remains. Fix or remove the key the error names.
+Omit `devices` to attach interfaces later.
+`internal` also sets BPF options, the listen address and logging.
+Use `settings` for behavior and map sizes, `vrfs` for startup VRFs and `prober` for ECMP path group liveness.
+The in-process `bgp` speaker needs `--bgp-enabled`, but vinberod always checks keys, peer timers and `vrf_bindings`.
 
-Earlier versions also dropped values without a warning in the following cases, so these now stop with an error too.
+Unknown keys prevent startup.
+After `vinbero.yml: invalid config`, look for messages such as `line 2: unknown key vrfs.default_denny` and fix or remove the named key.
+Earlier versions ignored typos like `default_denny` or `graceful_restart.enable` and started with defaults.
+The check lists the first 20 problems and counts the rest (`and 5 more`).
+Type errors such as `hold_time_sec: 9s` still fail at decoding, without a count limit.
 
-- A list element with no value: a line with only `-`, or `null`. The whole element was dropped and the indexes of the elements after it shifted.
-- A number with a fractional part written for an integer key, such as `hold_time_sec: 0.5`. The fractional part was truncated, which in this example gave the default of 90. Numbers that are read as floating point and that float64 rounds, such as `9007199254740993.0` or `-9223372036854775809`, which is outside the int64 range, are treated the same way. Among floating-point numbers outside the range of the key's type, `9223372036854775808.0` written for an `int` or `int64` key silently became the most negative value in earlier versions. Ones written for a key of a narrower type, such as `-9.0` for an unsigned key or `block_len: 256.0`, were already errors in earlier versions, but the error gave only the line and not the key; it now names the key in the same form as for other values.
-- The same key written a second time through an alias. For keys with free-form names, as in `families`, the value written first was replaced.
-- A key with a free-form name, as in `families`, written as a bare number such as `220:` when a key of the same name also receives a non-null value through a merge (`<<`). The merged value replaced the one written. If you quote the key without a tag (`"220":`), the value you wrote is kept.
-- A second or later YAML document after a `---` separator, unless it is empty. Only the first document was read.
+These cases also prevent startup because earlier versions lost values.
+
+- A bare `-` or `null` in a list disappeared, shifting later indexes.
+- Fractional values in integer fields such as `hold_time_sec: 0.5` were truncated, here to 0 (default 90). Vinberod also rejects numbers rounded by float64, including `9007199254740993.0` and `-9223372036854775809` (outside int64). For `int` or `int64`, `9223372036854775808.0` became the minimum value. An unsigned `-9.0` or `block_len: 256.0` already failed but now names the key as well as the line.
+- Repeating a key through an alias overwrote the first value for free-form keys such as names in `families`.
+- For a numeric free-form key like `220:`, merging a non-null value of the same name with `<<` overwrote the explicit value. Quote the key without a tag (`"220":`) to keep it.
+- Only the first YAML document was read. Further documents after `---` must be empty.
 
 The only keys that are skipped are top-level keys that start with `x-`. Use them to hold YAML anchors that you reference further down.
 
@@ -41,7 +43,7 @@ vrfs:
 
 ## All fields
 
-### `internal.devices` (required)
+### `internal.devices`
 
 An array of the names of the interfaces to attach XDP to. The BPF objects built by `make bpf-gen` are attached to the ingress of each device. Interfaces created after startup can be added with `vinbero device attach` ([device_attach.md](device_attach.md)).
 
@@ -89,28 +91,10 @@ internal:
 
 If vinberod cannot listen on `bind`, for example because the port is in use or the address is not on any interface, it exits with a `start server: listen tcp ...` error. The `Vinbero started successfully` log line appears after listening has started. If the API listener stops after startup, vinberod logs the error and keeps forwarding and running BGP. It accepts no new API connections until vinberod is restarted.
 
-The same HTTP server exposes the following operational endpoints.
-
-- `GET /health`: liveness check (`200 OK`)
-- `GET /metrics`: metrics in the Prometheus exposition format (collected on demand at scrape time)
-  - Data plane: `vinbero_xdp_stats_enabled`, `vinbero_xdp_packets_total{counter}`, `vinbero_xdp_bytes_total{counter}`, `vinbero_xdp_slot_packets_total{map_type,slot,name}`, `vinbero_xdp_slot_bytes_total{map_type,slot,name}`
-  - BPF map usage: `vinbero_bpf_map_entries{map}`, `vinbero_bpf_map_max_entries{map}`
-  - BGP / Exporter: `vinbero_bgp_enabled`, `vinbero_bgp_peer_established{neighbor,peer_asn}`, `vinbero_bgp_peer_state_info{neighbor,peer_asn,state}`, `vinbero_bgp_export_prefixes{vrf}`, `vinbero_bgp_export_limit_reached{vrf}`, `vinbero_bgp_underlay_export_prefixes`, `vinbero_bgp_underlay_export_limit_reached`, `vinbero_bgp_evpn_export_macs{bd_id,vrf}`, `vinbero_bgp_evpn_export_rt3_advertised{bd_id,vrf}`, `vinbero_bgp_evpn_export_limit_reached{bd_id,vrf}`, `vinbero_bgp_evpn_export_ethernet_segments`
-  - Prober / control-plane plugins / scrape status: `vinbero_prober_enabled`, `vinbero_prober_path_up{group_id,path_index,dst}`, `vinbero_prober_path_rtt_seconds{group_id,path_index,dst}`, `vinbero_prober_path_transitions_total{group_id,path_index,dst}`, `vinbero_prober_path_miss_streak{group_id,path_index,dst}`, `vinbero_cplane_plugin_*`, `vinbero_scrape_success{subsystem}`
-  - Go / process runtime: `go_*`, `process_open_fds`, `process_resident_memory_bytes` and so on (the standard `prometheus/client_golang` collectors)
-
-One RPC request is at most 16 MiB, both compressed and decompressed. `PluginService`, which registers plugins, takes up to 64 MiB, or twice the sum of `max_module_bytes` and `max_buffer_bytes` under `settings.cplane_plugins.limits` (the defaults where they are not set) when that is more than 64 MiB. The input policy and scope of `CplanePluginRegister` count toward this size. A larger request fails with `resource_exhausted`. A client that sends many independent entries splits them over several requests. `BgpDefinedSetPut` and `BgpPolicyPut`, which replace a whole defined set or policy, and `BatchModifyRouteTargets`, which applies its operations together, cannot be split, so this size is their limit.
-
-A connection whose client stops sending is closed after the following times. The same holds for connections to `/health` and `/metrics`. How long a handler runs and how long the client takes to read the answer are not bounded.
-
-| What | Time |
-|---|---|
-| From the connection until the headers of the first request (HTTP/1.1) or the connection preface (HTTP/2) have arrived | 10 seconds |
-| On HTTP/1.1, from the first 4 bytes of a later request to the end of its headers | 10 seconds |
-| Receiving a request (on HTTP/1.1 from its first few bytes, on HTTP/2 the body after the headers) | 5 minutes |
-| A connection waiting for its next request (on HTTP/1.1 until the first 4 bytes of it) | 2 minutes |
-
-The 5 minutes do not grow while data keeps arriving. On HTTP/2, a connection whose headers stop halfway is also closed 2 minutes after no other request runs on it. When receiving a body takes more than 5 minutes, only that request fails and the connection stays open.
+Check liveness with `GET http://127.0.0.1:8080/health`.
+Expect `200 OK`.
+Scrape `/metrics` at the same address.
+See [HTTP limits and metrics](#http-limits-and-metrics).
 
 ### `internal.logger.*`
 
@@ -132,7 +116,9 @@ internal:
 
 ### `settings.enable_stats`
 
-`true` enables per-action global stats (`stats_map`) and per-slot invocation stats (`slot_stats_*`). On the BPF side it is substituted at compile time as `const volatile enable_stats`, and when it is `false` the whole stats write path becomes dead code, so the hot path pays nothing for it.
+Set `enable_stats: true` to count actions (`stats_map`) and slot invocations (`slot_stats_*`).
+Vinberod sets `const volatile enable_stats` at BPF load time.
+With the default `false`, the verifier eliminates the counter writes, so they cost nothing per packet.
 
 ```yaml
 settings:
@@ -166,10 +152,10 @@ This option keeps forwarding while vinberod restarts, whether the stop is planne
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | bool | `false` | Enable graceful restart |
-| `restart_time_sec` | uint | `120` | Restart Time sent to the peer in the BGP Graceful Restart Capability (1..4095 seconds). A restarted vinberod also uses it as the limit on how long it keeps its previous state while waiting for the peer's End-of-RIB |
+| `restart_time_sec` | uint32 | `120` | Restart Time sent to the peer in the BGP Graceful Restart Capability (1..4095 seconds). A restarted vinberod also uses it as the limit on how long it keeps its previous state while waiting for the peer's End-of-RIB |
 | `families` | list of strings | all | Families that negotiate Graceful Restart: `vpnv4`, `vpnv6`, `evpn`, `sr_policy_ipv6`, `mup_ipv4`, `mup_ipv6`, `ipv4_unicast`, `ipv6_unicast` and the names of `bgp.global.opaque_families`. Without the key, all of them do. Add `ls` explicitly to include BGP-LS. With `enabled`, an unknown name fails loading the configuration |
 | `long_lived.enabled` | bool | `false` | Negotiate Long-Lived Graceful Restart (RFC 9494) as well. Needs `enabled` |
-| `long_lived.restart_time_sec` | uint | `3600` | Long-lived Stale Time sent to the peer (1..16777215 seconds): how long the peer keeps this node's routes, marked LLGR_STALE, after the Restart Time has run out |
+| `long_lived.restart_time_sec` | uint32 | `3600` | Long-lived Stale Time sent to the peer (1..16777215 seconds): how long the peer keeps this node's routes, marked LLGR_STALE, after the Restart Time has run out |
 | `long_lived.families` | list of strings | the Graceful Restart families | Families that negotiate Long-Lived Graceful Restart. Each must be enabled for Graceful Restart. To list `ls` here, include it in `graceful_restart.families` too |
 
 ```yaml
@@ -202,7 +188,10 @@ settings:
 
 ### `settings.fdb_aging_seconds`
 
-The number of seconds after which End.DT2 FDB entries are removed by aging. `0` disables aging (static FDB only). Local MACs in a BD with `settings.l2.bum_mode: xdp`, however, are removed after 300 seconds even at `0`, the same as the bridge default (see [bum_mode.md](bum_mode.md)). The setting has no effect on local MACs that the bridge holds in a BD in tc mode; their lifetime is set by the bridge's `ageing_time`. Local MACs that the bridge does not hold are removed after 300 seconds even at `0` (see [bridge_domain.md](bridge_domain.md)).
+Set the lifetime in seconds of dynamic FDB entries, including remote MACs learned by End.DT2.
+At zero or below, learning continues but remote MACs do not age out.
+In tc mode, the bridge’s `ageing_time` controls the lifetime of local MACs it holds.
+At zero or below, other local MACs in [XDP-mode BDs](bum_mode.md) or on [monitored bridges](bridge_domain.md) still age out after 300 seconds.
 
 | Type | Default |
 |---|---|
@@ -215,24 +204,41 @@ settings:
 
 ### `settings.sid_hold_time_sec`
 
-The number of seconds a deleted SID's address is held for the owner that installed the SID. Packets that arrive at a held address are dropped, and only the same owner can install a SID at that address again. You can list holds with `vinbero sid hold list` and end one with `vinbero sid hold release`. With `0`, a deleted address is freed at once, and holds left by the previous run are also ended at startup. A hold replaces the SID's entry with a marker; on a kernel that refuses to change an entry of a full LPM trie ([getting_started.md](getting_started.md#prerequisites)), a full `sid_function_map` takes the marker by a delete and a write, and if that write fails, the SID is removed without a hold, with a warning (`SID removed without a hold`). Likewise, when the owner takes a held address back there and neither its new SID nor the marker can be written after the delete, the address stays held for that owner with no entry: other owners are still refused at that address, but packets to it reach a covering SID, if any, instead of being dropped, a SID of a shorter prefix that covers it is not refused, and a restart ends the hold.
-
-A hold lasts through a restart only with `settings.pin_maps.enabled: true`, which keeps the held addresses in the pinned maps. The end of a hold is not saved, so a start holds each held address it finds for the whole hold time again. Without `pin_maps` (the default), every hold ends when vinberod stops: after a restart, the address of a SID deleted just before can be allocated to another VRF or plugin while remote nodes still send to it. vinberod logs a warning at startup when this setting is not `0` and `pin_maps` is disabled.
-
-A SID whose prefix is shorter than /48 is never held: it is freed at once at any value, with an info log, and a hold of one left by an earlier version is ended at startup. A held address drops every IPv6 packet of the default VRF under it that no longer SID matches, so a hold of `::/0` or of another short prefix would drop the traffic to every address under it for the whole hold, SRv6 or not. The SIDs of the usual locators are /48 or longer (the uN, uT and End.LBS of an F3216 uSID locator are /48). A classic locator with a short prefix, or a REPLACE-C-SID locator with a short block, can give a shorter SID (block 16, node 8 and function 8 give a /32), and such a SID is not held either.
-
-When you set a value other than `0`, the allocations that avoid held addresses are those done by BGP, EVPN, `vinbero sid create --locator-ref`, and plugins allocating SIDs from a locator. Instead of using an address held for another owner, they allocate the next function value. A request that names a function value is rejected with a message saying that the address is held.
-
-The owner of a plugin's SID is determined by the plugin name, the SID name and the decap target VRF; the plugin module is not part of the owner. A plugin registered again under the same name therefore gets back the addresses held for the previous plugin, even if its module has changed. The decap target VRF is a VRF object: a VRF deleted and made again under the same name is another owner, so a plugin SID that decapped into the old one is not taken back, and the plugin's declaration gets a new address.
-
-| Type | Default | Range |
-|---|---|---|
-| uint | `0` (no hold) | 0..86400 |
+Set the hold time in seconds (uint32, 0..86400) to reserve a deleted SID's address for its owner.
+The default `0` frees it immediately and clears previous holds at startup.
+This example holds addresses for 60 seconds.
 
 ```yaml
 settings:
-  sid_hold_time_sec: 0
+  sid_hold_time_sec: 60
 ```
+
+A marker replaces the SID entry during the hold.
+Only the same owner can reclaim the address.
+Check holds with `vinbero sid hold list` and end one with `vinbero sid hold release`.
+When allocating from a locator, BGP, EVPN, `vinbero sid create --locator-ref` and plugins skip addresses held for others and try the next function.
+Explicitly requesting a function held for someone else returns a hold error.
+
+A module change still allows a plugin to reclaim a held address if the recorded plugin name, SID name, generation and decap VRF object match.
+If the decap VRF ID was unsaved at installation, the owner is unknown and nobody can reclaim the address during the hold.
+Recreating a VRF under the same name changes its identity.
+Moving a SID name while the old SID still serves creates a new generation.
+Both cases require another address.
+
+Set `settings.pin_maps.enabled: true` to keep holds across restarts.
+Pinned maps retain markers but no expiry times, so each recovered hold starts again for the full duration.
+With pinning off (the default), a nonzero hold time triggers a startup warning.
+Holds end at shutdown and another VRF or plugin can receive an address while remote nodes still send to it.
+
+In the default VRF a marker drops matching IPv6 traffic, even without SRv6, unless a longer SID matches.
+To avoid dropping traffic under broad prefixes like `::/0`, vinberod immediately frees SIDs shorter than /48, logs at info level and clears older holds for them at startup.
+Typical SIDs are /48 or longer (F3216 uN, uT and End.LBS are /48).
+Short classic locators and short REPLACE-C-SID blocks can produce shorter SIDs (block 16, node 8 and function 8 give /32).
+
+On [kernels that reject updates to full LPM tries](getting_started.md#prerequisites), vinberod deletes the entry before writing the marker in a full `sid_function_map`.
+If writing the marker fails, it logs `SID removed without a hold` and leaves no hold.
+If reclaiming an address fails to write either the new SID or the marker after deletion, the hold survives without a marker until expiry or restart.
+Other owners still cannot take the address, but a covering SID can be installed and receive the packets.
 
 ### `settings.l2.*`
 
@@ -241,9 +247,9 @@ BUM replication mode of Bridge Domains. See [bum_mode.md](bum_mode.md) for detai
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `bum_mode` | string | `tc` | Default for all BDs: `tc` or `xdp`. `xdp` is available when `internal.bpf.device_mode` is `generic` or `driver`, and not on PREEMPT_RT kernels. On kernels where the broadcast copies of generic XDP share a buffer, this is detected at startup and the BD runs in tc mode |
-| `bridge_domains[].bd_id` | int | - | BD to override |
+| `bridge_domains[].bd_id` | uint16 | - | BD to override (1..65535, unique in the list) |
 | `bridge_domains[].bum_mode` | string | follows the default | Mode for that BD |
-| `bridge_domains[].max_learned_macs` | int | `0` (no cap) | Most dynamic entries the BD may have in `fdb_map`: the MACs the data plane learns on its circuits or from the core, and those the kernel bridge reports (the bridge's own FDB is not capped). Beyond it a frame from a new MAC is still forwarded, but the MAC is not written to `fdb_map` and frames to it are flooded; in a tc mode BD the bridge still delivers them to the port it learned. Entries a route or an RPC writes are not counted |
+| `bridge_domains[].max_learned_macs` | uint32 | `0` (no cap) | Most dynamic entries the BD may have in `fdb_map`: the MACs the data plane learns on its circuits or from the core, and those the kernel bridge reports (the bridge's own FDB is not capped). Beyond it a frame from a new MAC is still forwarded, but the MAC is not written to `fdb_map` and frames to it are flooded; in a tc mode BD the bridge still delivers them to the port it learned. Entries a route or an RPC writes are not counted |
 
 ```yaml
 settings:
@@ -264,20 +270,23 @@ Free unused FDB entries to make room now. To increase `settings.entries.fdb.capa
 
 ### `settings.entries.*.capacity`
 
+Specify `capacity` as an integer from 0 to 4,294,967,295.
+For `ecmp_group.capacity` the maximum is 536,870,911 because each group needs eight path entries.
+
 `max_entries` of each BPF map, set at load time. Without the key a map gets the default below, which can be smaller than the size compiled into the ELF: `fdb_map` is 8192 there, and the ECMP group tables 4096 (`ecmp_path_map` 32768), but they are loaded with 1024 (`ecmp_path_map` 8192). `capacity: 0` keeps the ELF size. A pinned map keeps the size it was created with, so a changed capacity makes the pin incompatible ([persistence.md](persistence.md#pin-compatibility-conditions)).
 
 | Key | Default | Map |
 |---|---|---|
-| `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE) |
-| `headendv4.capacity` | `1024` | `headend_v4_map` |
-| `headendv6.capacity` | `1024` | `headend_v6_map` |
+| `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE), `sid_function_owner_map`, `sid_aux_map`, `aux_owner_map`, `plugin_endt_vrf_map` |
+| `headendv4.capacity` | `1024` | `headend_v4_map`, `headend_v4_owner_map` |
+| `headendv6.capacity` | `1024` | `headend_v6_map`, `headend_v6_owner_map` |
 | `local_prefix.capacity` | `16384` | Limit per family for the unpinned `local_prefix_v4_map` and `local_prefix_v6_map`. The [longest prefix](vrf.md#connected-prefixes-and-own-addresses) wins. Equal prefixes rank operator, plugin or MUP gate first, then local, then BGP. |
-| `headend_l2.capacity` | `1024` | `headend_l2_map` |
-| `fdb.capacity` | `1024` | `fdb_map`, shared by the MACs of every BD (see `settings.l2.bridge_domains[].max_learned_macs`) |
-| `bd_peer.capacity` | `1024` | `bd_peer_map` |
+| `headend_l2.capacity` | `1024` | `headend_l2_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `bd_es_port_map` |
+| `fdb.capacity` | `1024` | `fdb_map`, `fdb_owner_map`, shared by the MACs of every BD (see `settings.l2.bridge_domains[].max_learned_macs`) |
+| `bd_peer.capacity` | `1024` | `bd_peer_map`, `bd_peer_owner_map`, `bd_peer_reverse_map`, `bd_peer_l2_ext_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |
-| `ecmp_group.capacity` | `1024` | `ecmp_group_map` / owner / live (`ecmp_path_map` is 8 times this) |
+| `ecmp_group.capacity` | `1024` | `ecmp_group_map`, `ecmp_group_owner_map`, `ecmp_live_map` (`ecmp_path_map` is 8 times this) |
 | `service_ingress.capacity` | `1024` | `service_ingress_map` and `ad_cache_map` (both keyed by proxy circuit) |
 | `max_segments` | `10` | Has no effect: a segment list holds at most 10 segments, fixed when the data plane is built. Another value is accepted, and vinberod logs a warning at start |
 
@@ -292,11 +301,16 @@ settings:
 
 ### `settings.cplane_plugins.*`
 
-Sets where control-plane plugins ([cplane-plugin.md](cplane-plugin.md)) are stored, how much one plugin can hold (quotas), and how much it can use to run (limits). `0` or omission gives the default.
+Start vinberod with `--bgp-enabled` to register and run [control-plane plugins](cplane-plugin.md).
+`enabled` controls whether vinberod saves and restores registrations.
+With BGP off and `enabled: true`, vinberod still reserves stored local SIDs but does not restore plugins.
+
+`quotas` caps the entries each plugin can hold and `limits` sets execution limits.
+Omit a quota or limit or set it to `0` to use its default.
 
 | Key | Default | Description |
 |---|---|---|
-| `enabled` | `true` | Save registrations to `path` and restore them after a daemon restart. Registration and execution work even with `false` |
+| `enabled` | `true` | Save registrations to `path` and restore them when BGP starts. With `false` and BGP running, plugins can still register and run. Registrations stay in memory only and are lost on restart |
 | `native_enabled` | `true` | Allow registering native controllers built into the daemon |
 | `path` | `/var/lib/vinbero/cplane-plugins` | Where registrations are stored. A directory that does not exist and cannot be created does not stop the start: the daemon runs without the store and refuses the plugin RPCs ([persistence.md](persistence.md)) |
 | `quotas.max_headend_entries` | `4096` | One plugin shares this limit across v4 and v6 headend keys (including groups), MUP uplinks, EVPN peers and MAC entries. Equivalent service declarations share a key. Reverse entries, shared MUP gates and EVPN peers and MAC entries kept only for graceful restart are exempt. A negative value means unlimited. One declaration can have up to 131072 entries. Whatever the quota, a declaration whose count in one family exceeds the capacity of its headend map (`headendv4.capacity` / `headendv6.capacity`, default 1024) cannot add or update entries |
@@ -323,13 +337,25 @@ If you lower `max_local_sids` and restart, a plugin may still hold more local SI
 
 The `limits` values in effect at registration are saved with the registration. Restore after a restart uses the saved values, so a changed setting applies to plugins registered after the change. To apply it to an already registered plugin, register it again. Items not set in the configuration are not saved; they use the configuration at that time or the default. Native controllers are not subject to `max_module_bytes` and `max_memory_pages`, and `call_timeout_ms` is checked only when they call a host function and when processing returns, without stopping work in progress.
 
-The memory a WASM plugin uses appears in the `MEM_PAGES` column of `vinbero plugin cplane stats` as page counts in the form `current/peak/limit` ([cplane-plugin.md](cplane-plugin.md#operation)).
+Set `max_memory_pages` per WASM instance.
+The example above allows 128 MiB of linear memory (`2048` pages).
+The default allows 64 MiB (`1024` pages), or 512 MiB across eight instances.
+Check current, peak and maximum pages in [`MEM_PAGES`](cplane-plugin.md#operation) with `vinbero plugin cplane stats`.
 
-`max_memory_pages` is a limit and nothing is reserved in advance. Linear memory grows only as far as the guest uses it, so for a plugin that can reclaim memory, raising the limit does not change how much it uses. On the other hand, the memory a single misbehaving plugin can use also grows up to the limit, which is 64 MiB by default and 512 MiB in the worst case for 8 plugins. Modules built with an older SDK, in which the GC gets no chance to run during a call, may grow the heap up to the limit. When a plugin is registered again under the same name, the new instance is created before the old one is closed, so during that time one plugin can hold up to twice the limit. Linear memory lives on the daemon's Go heap, and while it grows the old and new buffers briefly exist side by side, so the daemon's RSS can grow by up to about three times the increase in linear memory.
+Raising the limit reserves no memory and need not increase usage if the guest reuses memory.
+A faulty plugin or an older SDK module whose GC cannot run during calls can exhaust the limit.
+As linear memory grows on the daemon's Go heap, old and new buffers can overlap and RSS can rise by roughly three times the increase.
+Registering the same name creates the replacement before closing the old instance, briefly allowing twice the linear memory and table space.
 
-WebAssembly tables are not linear memory and are not counted against `max_memory_pages`. wazero keeps them on the daemon's Go heap at 8 bytes per entry, so the host bounds them separately with a fixed limit that has no setting: all of a plugin's tables together hold at most 1,048,576 entries (8 MiB, plus the spare capacity Go may keep when `table.grow` extends a table). A module whose tables declare initial sizes larger than that in total is refused at registration with an error that names the limit. What is left of the limit after the initial sizes is room to grow, handed out in table order: every table is given a maximum of its initial size plus the room the tables before it left, or the maximum it declared if that is lower. `table.grow` past a table's maximum fails and returns -1 to the guest. As with linear memory, the limit applies to each instance, so while a plugin is registered again its old and new instances can hold up to twice as much for a moment. Modules built with Go use one table of about 6,400 to 8,300 entries for the SDK examples, and modules built with TinyGo one of a few hundred.
+WebAssembly tables have a separate fixed limit of 1,048,576 entries per instance across all tables.
+At eight bytes each on wazero's Go heap, that is 8 MiB plus spare capacity from `table.grow`.
+SDK examples use one table of about 6,400–8,300 entries with Go or a few hundred with TinyGo.
+If initial sizes exceed the total, registration fails with the limit in the error.
+Otherwise the host distributes the remaining entries in table order, adding to each initial size up to its declared maximum, if any.
+`table.grow` beyond that allocation fails and returns -1 to the guest.
 
-The host reads what a module declares before compiling it, and refuses a module that declares more than the fixed limits below; none of them has a setting, and the error names the limit. A module whose declared lengths and counts (of a section, a name, a vector of functions or of element or data entries) do not fit in its own bytes is refused before that, because wazero would allocate them before finding out.
+Before compilation, the host rejects declarations exceeding these fixed limits and reports the limit.
+It first rejects lengths and counts for sections, names and vectors of functions, elements or data that cannot fit in the module's bytes, because wazero would allocate before checking.
 
 | What a module declares | Limit | Most in the SDK examples |
 |---|---|---|
@@ -484,7 +510,7 @@ One entry per neighbor. Exactly one of `neighbor` and `neighbor_interface` is se
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `neighbor` | string | — | The neighbor's IP address |
+| `neighbor` | string | - | The neighbor's unicast IP address |
 | `neighbor_interface` | string | — | Unnumbered peering with the link-local neighbor on this interface (below). At most 15 printable ASCII characters, without space, `/` or `%` |
 | `peer_group` | string | — | A `bgp.peer_groups[]` entry this peer takes settings from |
 | `peer_asn` | uint32 | — | The neighbor's AS |
@@ -711,10 +737,14 @@ Registers SRv6 locators at startup, before the BGP sessions start, so that auto-
 | `name` | string | — | Locator name |
 | `prefix` | string | — | IPv6 prefix, block + node bits long |
 | `block_len` / `node_len` / `function_len` / `argument_len` | uint8 | — | Bit lengths of the SID structure |
-| `behavior` | string | `classic` | `classic`, `usid` or `replace_csid` |
-| `function_auto_start` / `function_auto_end` | uint32 | the default of `behavior` (below) | Inclusive bounds of the functions handed out automatically. 0 and 0 mean no automatic allocation. Otherwise, when one bound is written, a bound not written or written as 0 is 16 or 65534, on a `usid` locator too |
+| `behavior` | string | `classic` | `classic`, `usid` or `replace_csid` (also `replace-csid`) |
+| `function_auto_start` / `function_auto_end` | uint32 | By behavior | Inclusive automatic range. Both bounds must fit `function_len` and the start cannot exceed the end |
 
-With neither bound written, a `usid` locator takes the LIB band 0xE000–0xFDFF (0xE0000000–0xFDFFFFFF with a 32-bit function), whose functions cannot equal a node C-SID numbered below 0xE000, and `classic` and `replace_csid` take 16–65534, ending below the largest value of a function narrower than 16 bits ([usid.md](usid.md#automatic-function-range-gib--lib)). The band holds 7,680 functions. A node that needs more writes both bounds, for example:
+For 16-bit `usid`, omit both bounds, number node C-SIDs below 0xE000 and pin functions manually from 0xFE00 up.
+Automatic allocation uses the [LIB band](usid.md#automatic-function-range-gib--lib) 0xE000–0xFDFF (7,680 functions), or 0xE0000000–0xFDFFFFFF for 32 bits.
+
+To allocate more than 7,680 functions automatically with 16-bit `usid`, set both bounds.
+This example also allocates 0xFE00–0xFFFE automatically, using space normally reserved for manual assignments.
 
 ```yaml
 bgp:
@@ -729,11 +759,22 @@ bgp:
       function_auto_end: 0xfffe
 ```
 
-Write both. A bound left out while the other is written reads as 16 or 65534, on a `usid` locator too: `function_auto_end: 0xfffe` alone gives 16–65534, the earlier range, whose functions can equal node C-SIDs of the block. The range above also covers 0xFE00 and up, which the default leaves for functions pinned by hand.
+Exhaustion errors name the locator, range and both keys to set.
+A single missing or zero bound defaults to 16 for the start or 65534 for the end, even for `usid`.
+Setting only `function_auto_end: 0xfffe` gives 16–65534 and risks collisions with node C-SIDs.
+Two explicit zeros disable automatic allocation.
 
-When the range is full, an automatic allocation fails with an error that names the locator, its range and these two keys, and asks for both.
+Omitting both bounds for `classic` or `replace_csid` gives 16–65534.
+For narrower functions the range ends one below the maximum and starts at 1 if 16 does not fit (only 1 for one bit).
 
-Upgrade note: earlier versions gave a locator without these keys 16–65534. A `usid` locator without them now hands out new functions from 0xE000, while the service SIDs an earlier version allocated keep their values at the first start (graceful restart and `service_sids` in the state file), so their routes are not withdrawn. Earlier versions read a 0 written for these keys as unwritten, so `0` and `0` gave 16–65534; they now mean no automatic allocation, while a 0 written for one key still reads as 16 or 65534. Write `function_auto_start: 16` and `function_auto_end: 65534` to keep the earlier range; the log then warns at each start that a function below the LIB band is in use, and also when the range holds the node C-SID of a uSID locator of the block. On a `usid` locator without these keys, a function of 0xE000–0xFDFF pinned by hand can now meet one handed out automatically: the automatic SIDs, such as the service SIDs made at start, take 0xE000 and up first, so a pinned function registered after them fails as already in use. Pin functions from 0xFE00 up, which the default leaves free ([usid.md](usid.md#upgrade-from-an-earlier-version)).
+[Earlier versions](usid.md#upgrade-from-an-earlier-version) used 16–65534 for both omission and two zeros.
+To retain that range, set `function_auto_start: 16` and `function_auto_end: 65534`.
+A `usid` locator warns at each startup if a function below the LIB band is in use.
+It also warns if the range includes a node C-SID in the block.
+
+Without bounds, new 16-bit `usid` allocations start at 0xE000.
+Service SIDs recovered on first startup through graceful restart or `service_sids` in the state file retain their values and routes.
+Manual assignments made later fail if automatic allocation at startup already claimed the value.
 
 ### `vrfs.*`
 
@@ -741,7 +782,7 @@ Declares VRF objects at boot (see [vrf.md](vrf.md) for the design). Runtime chan
 
 | Key | Type | Description |
 |---|---|---|
-| `vrfs.default_deny` | bool | Drop packets from ingress ACs that are not classified into any VRF (global default-deny) |
+| `vrfs.default_deny` | bool | Apply `deny_action` to unclassified ingress ACs (default `false`) |
 | `vrfs.deny_action` | string | Action under default-deny: `drop` (default) or `pass` |
 | `vrfs.entries[].name` | string | VRF name. The reserved name `global` maps to vrf_id 0 (underlay); it can have ACs but not a kernel device |
 | `vrfs.entries[].table_id` | uint32 | A non-zero value creates a kernel VRF device (an existing device is adopted). The FIB lookup target of End.DT4/DT6/DT46. The kernel-reserved 253 (default), 254 (main) and 255 (local) cannot be used; specifying one stops startup ([vrf.md](vrf.md#kernel-device-facet)) |
@@ -749,9 +790,9 @@ Declares VRF objects at boot (see [vrf.md](vrf.md) for the design). Runtime chan
 | `vrfs.entries[].enable_l3mdev_rule` | bool | Omitted: while the VRF has ACs, add the l3mdev ip rule at prio 1000 if it is missing. `true`: also add it when the device is created or adopted. `false`: do not add it, and log a warning while the VRF has ACs. Requires `table_id` ([vrf.md](vrf.md#l3mdev-rule)) |
 | `vrfs.entries[].no_unreachable_default` | bool | Do not add the IPv4 / IPv6 `unreachable default` to the device's table. By default (false) it is added, so destinations not in the table stop there instead of going on to the main table. The value is applied at startup, taking precedence over the recorded state, and a changed value takes effect at the next startup (opting out removes the routes Vinbero added). Requires `table_id` |
 | `vrfs.entries[].acs[].interface` | string | Ingress interface to classify into this VRF |
-| `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0 = untagged) |
+| `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0..4095, 0 = untagged) |
 | `vrfs.entries[].bridge.name` | string | Name of the L2 facet's bridge device. Delivery target of End.DT2/DT2M |
-| `vrfs.entries[].bridge.bd_id` | uint16 | Bridge Domain ID (1..65535). This facet is the only source of the EVPN bridge domain; EVPN routes received by the same VRF's binding are installed into this bd |
+| `vrfs.entries[].bridge.bd_id` | uint32 | Bridge Domain ID (1..65535). This facet is the only source of the EVPN bridge domain; EVPN routes received by the same VRF's binding are installed into this bd |
 | `vrfs.entries[].bridge.members` | []string | Interfaces to enslave to the bridge |
 | `vrfs.entries[].irb.l3_vrf` | string | VRF whose kernel device the gateway routes into. The entry's own VRF by default; it must exist with a `table_id`, and cannot be `global` |
 | `vrfs.entries[].irb.anycast_mac` | string | Required gateway MAC: 48 bits, unicast, non-zero |
@@ -774,7 +815,11 @@ vrfs:
         - interface: eth2
 ```
 
-If you enable default_deny, be sure to map the interfaces that the underlay and the control plane use to some VRF as well, usually `global`. Unclassified ACs are dropped, so if you forget, BGP/NDP traffic to the host stops getting through.
+With `default_deny: true` and the default `drop`, assign underlay and control-plane interfaces to a VRF (usually `global`) so BGP and NDP can reach the host.
+With `pass`, unclassified packets go to Linux.
+
+Omit both `default_deny` and `deny_action` to restore any policy saved through the API.
+Setting either key selects the file’s policy and removes the saved API policy from the state file.
 
 An `irb` needs a `bridge` facet on the same entry with a `bd_id` of 1..65535, and two entries with the same `bd_id` and `anycast_mac` are refused. The gateway is attached at start after every VRF device and bridge exists, so the order of the entries does not matter, and removing the entry does not detach it (`vinbero vrf irb-detach`). A bridge that cannot carry a gateway, such as a CNI L2 network's or one with IPv6 off when the gateway has an `anycast_ipv6`, is logged and the rest of the node still starts; a gateway with only an IPv4 address attaches to a bridge with IPv6 off. A bridge domain with an IRB gateway runs its BUM in tc mode even when it is set to xdp ([bum_mode.md](bum_mode.md#bridge-features-lost-in-xdp-mode)).
 
@@ -856,3 +901,33 @@ vinberod takes no positional arguments. If there are extra words other than flag
 Earlier versions started with the wrong configuration even when there were extra words. If a unit file or startup script still has extra words, the daemon no longer starts from this version on. Remove the word the error names, and if it is the value of a boolean flag, join it with `=`. Removing only `false` from `--bgp-enabled false` enables BGP.
 
 Dynamic configuration that is not written in the YAML, such as SID functions, Headend, Bridge, VRF, FDB and plugins, is pushed to the daemon with the [`vinbero` CLI](getting_started.md) or over Connect RPC.
+
+## HTTP limits and metrics
+
+Keep RPC requests within 16 MiB both compressed and decompressed.
+`PluginService` allows the larger of 64 MiB and twice the sum of `max_module_bytes` and `max_buffer_bytes` under `settings.cplane_plugins.limits` (defaults if omitted).
+This includes the input policy and scope of `CplanePluginRegister`.
+Larger requests fail with `resource_exhausted`.
+Split independent entries across requests.
+`BgpDefinedSetPut` and `BgpPolicyPut` replace whole sets and policies, and `BatchModifyRouteTargets` applies all operations together, so each must fit in one request.
+
+These read deadlines include `/health` and `/metrics`.
+Handler execution and client reads have no time limit.
+
+| Deadline | Applies to |
+|---|---|
+| 10 seconds | Connection to complete first HTTP/1.1 headers or HTTP/2 preface |
+| 10 seconds | First four bytes to complete headers of each later HTTP/1.1 request |
+| 5 minutes | HTTP/1.1 request from its first few bytes or HTTP/2 body after headers, even while data arrives |
+| 2 minutes | Waiting for the next request (first four bytes on HTTP/1.1) |
+
+Incomplete HTTP/2 headers close the connection after two minutes with no other active request.
+An HTTP/2 body timeout fails only that request and leaves the connection open.
+
+`GET /metrics` collects these metrics on each scrape in Prometheus exposition format.
+
+- Data plane: `vinbero_xdp_stats_enabled`, `vinbero_xdp_packets_total{counter}`, `vinbero_xdp_bytes_total{counter}`, `vinbero_xdp_slot_packets_total{map_type,slot,name}`, `vinbero_xdp_slot_bytes_total{map_type,slot,name}`
+- BPF map usage: `vinbero_bpf_map_entries{map}`, `vinbero_bpf_map_max_entries{map}`
+- BGP / Exporter: `vinbero_bgp_enabled`, `vinbero_bgp_peer_established{neighbor,peer_asn}`, `vinbero_bgp_peer_state_info{neighbor,peer_asn,state}`, `vinbero_bgp_export_prefixes{vrf}`, `vinbero_bgp_export_limit_reached{vrf}`, `vinbero_bgp_underlay_export_prefixes`, `vinbero_bgp_underlay_export_limit_reached`, `vinbero_bgp_evpn_export_macs{bd_id,vrf}`, `vinbero_bgp_evpn_export_rt3_advertised{bd_id,vrf}`, `vinbero_bgp_evpn_export_limit_reached{bd_id,vrf}`, `vinbero_bgp_evpn_export_ethernet_segments`
+- Prober / control-plane plugins / scrape status: `vinbero_prober_enabled`, `vinbero_prober_path_up{group_id,path_index,dst}`, `vinbero_prober_path_rtt_seconds{group_id,path_index,dst}`, `vinbero_prober_path_transitions_total{group_id,path_index,dst}`, `vinbero_prober_path_miss_streak{group_id,path_index,dst}`, `vinbero_cplane_plugin_*`, `vinbero_scrape_success{subsystem}`
+- Go / process runtime: `go_*`, `process_open_fds`, `process_resident_memory_bytes` and so on (the standard `prometheus/client_golang` collectors)
