@@ -340,8 +340,22 @@ func (p *PluginOps) retryPolicies() time.Duration {
 		}
 		return 0
 	}
+	for {
+		now := time.Now()
+		due := p.policyDueLocked(s, state, now)
+		if due.IsZero() {
+			return 0
+		}
+		if wait := due.Sub(now); wait > 0 {
+			return wait
+		}
+		p.reconcilePoliciesLocked(s)
+		// The other hold can end before the next retry. Check both again.
+	}
+}
+
+func (p *PluginOps) policyDueLocked(s *policyState, state restoredState, now time.Time) time.Time {
 	due := s.next
-	now := time.Now()
 	expired := func(end time.Time) bool {
 		if due.IsZero() || end.Before(due) {
 			due = end
@@ -361,12 +375,5 @@ func (p *PluginOps) retryPolicies() time.Duration {
 			p.endPolicyHoldLocked(s)
 		}
 	}
-	if due.IsZero() {
-		return 0
-	}
-	if wait := due.Sub(now); wait > 0 {
-		return wait
-	}
-	p.reconcilePoliciesLocked(s)
-	return restoredRetryEvery
+	return due
 }

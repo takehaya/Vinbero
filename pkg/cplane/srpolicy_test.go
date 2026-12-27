@@ -543,6 +543,21 @@ func TestSRPolicyFailedSaveThenWithdrawal(t *testing.T) {
 }
 
 func TestSRPolicyTakeoverDeadline(t *testing.T) {
+	t.Run("adjacent deadlines", func(t *testing.T) {
+		c := srCandidate{Color: 100, Endpoint: netip.MustParseAddr("2001:db8::1"), Preference: 100, Segments: []netip.Addr{netip.MustParseAddr("fd00::1")}}
+		set := srSet{c.key(): c}
+		now := time.Now()
+		decision := now.Add(-restoredHoldAfterDecision)
+		gap := restoredRetryEvery / 2
+		s := &policyState{declared: set, installed: srSet{c.key(): c}, held: set, inherited: decision.Add(gap)}
+		p := &PluginOps{applyMu: new(sync.Mutex), gen: genHolds, policyName: "steer",
+			policies:      &policyBook{writer: &testPolicyWriter{}, owners: map[string]*policyState{"steer": s}},
+			restoredState: restoredState{decided: true, at: decision}}
+		wait := p.retryPolicies()
+		if len(s.held) != 0 || wait > gap || (wait == 0 && len(s.declared) != 0) {
+			t.Fatalf("after restart expiry, held=%d declared=%d next check in %v, want within %v", len(s.held), len(s.declared), wait, gap)
+		}
+	})
 	t.Run("death during handover", func(t *testing.T) {
 		for _, gen := range []generationState{genDiedTakingOver, genDiedHandingOver} {
 			s := &policyState{inherited: time.Now()}
