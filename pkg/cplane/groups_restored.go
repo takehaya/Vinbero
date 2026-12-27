@@ -102,11 +102,12 @@ func (s *groupStore) restored() []string { return s.heldFor(0) }
 // kind ends them, or with zero the restored ones, sorted.
 func (s *groupStore) heldFor(kind v1.PluginApplyKind) []string {
 	var keys []string
-	for _, key := range s.keyed() {
-		if isRestoredKey(key) && s.groups[key].endedBy == kind {
+	for key, g := range s.groups {
+		if isRestoredKey(key) && g.endedBy == kind {
 			keys = append(keys, key)
 		}
 	}
+	slices.Sort(keys)
 	return keys
 }
 
