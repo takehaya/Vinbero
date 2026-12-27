@@ -202,10 +202,13 @@ func (p *PluginOps) waitForFamily(af AddressFamily, txn *applyTxn) {
 // A partial write can leave a trigger outside both overlay views.
 // Check the actual survivors even when a previous view is still valid.
 func (p *PluginOps) loadSurvivorsLocked(h *headendHold, af AddressFamily, prefixes map[int]map[netip.Addr]bool) (bool, error) {
-	if prefixes == nil && h.view[af] != nil {
+	list := p.headend.OwnedEntries // expiry after a refusal needs a fresh read
+	if prefixes != nil {
+		list = p.headend.AppliedEntries
+	} else if h.view[af] != nil {
 		return false, nil
 	}
-	entries, err := p.headend.AppliedEntries(p.owner, af)
+	entries, err := list(p.owner, af)
 	if err != nil {
 		return false, err
 	}
