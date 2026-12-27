@@ -73,7 +73,7 @@ plugin が grant をどう扱っても、host はすべての宣言を登録と�
 そのため grant を読み違えた plugin は宣言を失うだけで、何も得ません。
 grant は instance の間は変わらず、新しい登録で新しい instance が始まります。
 `Grants` の空の list は、その軸で何も grant されていないことを表します。
-ただし `Families` の空の list は、すべての family を表します。
+ただし `Families` の空の list は、デフォルトの family と、grant があれば `ls` を表します。
 grant と矛盾する設定値は `Configure` から報告します。
 そうすれば、宣言が拒否される plugin を起動する代わりに、登録がその message で失敗します。
 
@@ -363,6 +363,20 @@ view は path を選ばず、その SID を組み合わせることもしませ�
 複数の入力 path が 1 つの転送の key に対応することがあります。
 選択は plugin の役目で、map の反復順に依存してはいけません。
 決定的な選択の policy と、local SID と広告の再試行の扱いは、例の共有 controller にある [`headendEntries`](customcontroller/controller.go) を参照してください。
+
+## BGP-LS の入力
+
+`Configure` で `cplane.FeatureLS` (8192) を確認し、入力の envelope を読みます。
+`ls` の event が届いたら、withdraw のときも差し替えに失敗したときも、`Route.BGPKey()` で元の path を削除します。
+広告には `gobgppath.DecodeLS(route)` を使います。
+Node、Link、IPv4 Prefix、IPv6 Prefix、SRv6 SID の各 NLRI を読み、入力の buffer から独立した `LSPath` を返します。
+
+`Attributes` には IGP、TE、prefix の metric、SR algorithm、広告された SID の endpoint behavior と algorithm、End.X SID が入ります。
+metric の nil は値がないことを表し、0 は有効な cost です。
+未知の TLV があっても受け取った key を保ちます。
+`DecodeLS` が LS 属性の破損を検出すると、`Attributes.Discarded` を true にして属性の各値を消し、NLRI を残します。
+GoBGP または host がすでに属性を破棄していた場合、`DecodeLS` には LS 属性が届かないため、この値は false のままです。
+replay の後で経路を計算する方法は [srpce の例](../../examples/cplane-srpce/README.ja.md) を参照してください。
 
 ## GoBGP のパケットモデルを読む
 

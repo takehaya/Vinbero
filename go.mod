@@ -86,4 +86,4 @@ require (
 //   - a peer's withdrawals still reach the RIB when the same UPDATE hits the
 //     prefix limit, and a deleted RPKI server stops reconnecting at once.
 // If these land in upstream gobgp the replace directive can be dropped.
-replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.3
+replace github.com/osrg/gobgp/v4 => github.com/takehaya/gobgp/v4 v4.11.0-mup-draft01.4

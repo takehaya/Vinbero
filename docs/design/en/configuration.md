@@ -153,10 +153,10 @@ This option keeps forwarding while vinberod restarts, whether the stop is planne
 |---|---|---|---|
 | `enabled` | bool | `false` | Enable graceful restart |
 | `restart_time_sec` | uint32 | `120` | Restart Time sent to the peer in the BGP Graceful Restart Capability (1..4095 seconds). A restarted vinberod also uses it as the limit on how long it keeps its previous state while waiting for the peer's End-of-RIB |
-| `families` | list of strings | all | Families that negotiate Graceful Restart: `vpnv4`, `vpnv6`, `evpn`, `sr_policy_ipv6`, `mup_ipv4`, `mup_ipv6`, `ipv4_unicast`, `ipv6_unicast` and the names of `bgp.global.opaque_families`. Without the key, all of them do. With `enabled`, an unknown name fails loading the configuration |
+| `families` | list of strings | all | Families that negotiate Graceful Restart: `vpnv4`, `vpnv6`, `evpn`, `sr_policy_ipv6`, `mup_ipv4`, `mup_ipv6`, `ipv4_unicast`, `ipv6_unicast` and the names of `bgp.global.opaque_families`. Without the key, all of them do. Add `ls` explicitly to include BGP-LS. With `enabled`, an unknown name fails loading the configuration |
 | `long_lived.enabled` | bool | `false` | Negotiate Long-Lived Graceful Restart (RFC 9494) as well. Needs `enabled` |
 | `long_lived.restart_time_sec` | uint32 | `3600` | Long-lived Stale Time sent to the peer (1..16777215 seconds): how long the peer keeps this node's routes, marked LLGR_STALE, after the Restart Time has run out |
-| `long_lived.families` | list of strings | the Graceful Restart families | Families that negotiate Long-Lived Graceful Restart. When `families` is set, each must be in it |
+| `long_lived.families` | list of strings | the Graceful Restart families | Families that negotiate Long-Lived Graceful Restart. Each must be enabled for Graceful Restart. To list `ls` here, include it in `graceful_restart.families` too |
 
 ```yaml
 settings:
@@ -169,7 +169,7 @@ settings:
 
 If the peer vinberod enables it too, each side keeps the other's routes while the other restarts.
 
-With `long_lived` on, the routes of a peer whose Restart Time ran out are kept for the Long-lived Stale Time and delivered again marked LLGR_STALE. For every built-in family (`vpnv4`, `vpnv6`, `ipv4_unicast`, `ipv6_unicast`, `sr_policy_ipv6`, `evpn`, `mup_ipv4`, `mup_ipv6`) the applier then prefers a route without the mark to a stale one, as RFC 9494 §4.4 asks, and removes a stale route that carries NO_LLGR. For MUP this also decides which RD's session holds an entry several RDs share ([srv6_bgp.md](srv6_bgp.md#srv6-mup-mobile-user-plane)).
+With `long_lived` on, the routes of a peer whose Restart Time ran out are kept for the Long-lived Stale Time and delivered again marked LLGR_STALE. For every built-in forwarding family (`vpnv4`, `vpnv6`, `ipv4_unicast`, `ipv6_unicast`, `sr_policy_ipv6`, `evpn`, `mup_ipv4`, `mup_ipv6`) the applier then prefers a route without the mark to a stale one, as RFC 9494 §4.4 asks, and removes a stale route that carries NO_LLGR. For MUP this also decides which RD's session holds an entry several RDs share ([srv6_bgp.md](srv6_bgp.md#srv6-mup-mobile-user-plane)).
 
 If `passive: true` is set on a peer or inherited from its group, vinberod waits for the neighbor to reconnect after a restart. Some peers do not connect until the Restart Time has passed; see [graceful restart in srv6_bgp.md](srv6_bgp.md#graceful-restart).
 
@@ -478,6 +478,8 @@ With `auto_advertise`, a binding without `redistribute` is receive-only for the 
 
 A family whose NLRI a control-plane plugin defines. It is registered with GoBGP before the session starts, so `families` lists, a policy statement's `conditions.families` and the graceful restart keys can name it, and a `vrf_bindings` entry can when the family carries an RD.
 
+The name `ls` is reserved for BGP-LS. If an older configuration uses it for an opaque family, `vinberod` with BGP disabled skips that declaration and logs one warning. Rename the family and update its references before enabling BGP, or the daemon will refuse to start.
+
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `name` | string | — | The name used in `families` and in status. Required, and not one of the built-in family names |
@@ -517,7 +519,7 @@ One entry per neighbor. Exactly one of `neighbor` and `neighbor_interface` is se
 | `description` | string | — | Free text shown in the peer's status |
 | `local_address` | string | — | Source address of the session |
 | `remote_port` | uint32 | `0` (179) | The neighbor's TCP port. 0..65535, 0 means 179 |
-| `families` | list of strings | empty | Families negotiated: `vpnv4`, `vpnv6`, `ipv4_unicast`, `ipv6_unicast`, `sr_policy_ipv6`, `evpn`, `mup_ipv4`, `mup_ipv6`, and the names of `bgp.global.opaque_families`. Empty takes the peer group's list, else the unicast family of the neighbor's address (both for an unnumbered peer) |
+| `families` | list of strings | empty | Families negotiated: `vpnv4`, `vpnv6`, `ipv4_unicast`, `ipv6_unicast`, `sr_policy_ipv6`, `evpn`, `mup_ipv4`, `mup_ipv6`, `ls`, and the names of `bgp.global.opaque_families`. Empty takes the peer group's list, else the unicast family of the neighbor's address (both for an unnumbered peer) |
 | `passive` | bool | `false` | Do not dial out; accept the neighbor's connection only |
 | `connect_retry_sec` | uint32 | `5` | ConnectRetry timer |
 | `add_paths_receive` | bool | `false` | Negotiate ADD-PATH receive (RFC 7911), so the neighbor may send several paths for one prefix |
@@ -527,6 +529,15 @@ One entry per neighbor. Exactly one of `neighbor` and `neighbor_interface` is se
 | `bfd.*` | block | — | BFD (below) |
 
 An unnumbered peer whose link is not ready at start waits as pending rather than stopping the start; see the section after the timers.
+
+To receive BGP-LS (AFI 16388, SAFI 71), set `families: [ls]` on a dedicated peer or add `ls` to the peer's existing list.
+The peer can also inherit `ls` from a peer group.
+The default unicast families never enable LS.
+The plugin only reads LS routes. GoBGP can advertise learned routes to other eligible LS peers.
+To prevent this, apply an export policy with `conditions.families: [ls]` and `actions.disposition: reject` before any matching accept rule.
+For [plugin delivery](cplane-plugin.md#bgp-ls-topology-input), set the peer grant and `max_paths` in the input policy.
+For 1,000 nodes and about 8,000 paths, allow at least 16,384 paths.
+The read-only example consumes no SR Policy entries.
 
 ### `bgp.peers[]` timers
 

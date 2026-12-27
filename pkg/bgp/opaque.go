@@ -57,7 +57,7 @@ func (r OpaqueRoute) Key() RouteKey {
 func IsBuiltinFamily(f Family) bool {
 	switch f {
 	case FamilyVPNv4, FamilyVPNv6, FamilyIPv4Unicast, FamilyIPv6Unicast,
-		FamilySRPolicyIPv6, FamilyEVPN, FamilyMUPIPv4, FamilyMUPIPv6:
+		FamilySRPolicyIPv6, FamilyEVPN, FamilyMUPIPv4, FamilyMUPIPv6, FamilyLS:
 		return true
 	default:
 		return false
