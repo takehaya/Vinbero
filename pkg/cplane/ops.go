@@ -1304,11 +1304,9 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 	}
 
 	// The scope is checked here rather than where the chunk was decoded,
-	// because part of what it is stated in terms of is registered over RPC
-	// after the daemon starts. A restored plugin declaring before its
-	// locator or its VRF binding exists fails, and this is the point the
-	// retry machinery covers; failing at decode time would leave that
-	// declaration with nothing to repair it.
+	// because locators and VRF bindings can be registered after startup.
+	// An eligible advertisement waits for them. Other outputs, such as
+	// a local SID allocation, can fail and need a declaration retry.
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
 		return p.applyCompositionTxnLocked(txn)
 	}
@@ -1539,7 +1537,10 @@ type sidLayout struct {
 	structure bgp.SIDStructure
 	flavor    v1.PluginCSIDFlavor
 }
-type sidLayouts map[netip.Addr]sidLayout
+
+// An unconfirmed entry still reserves its address but cannot serve a
+// path. Keep a nil layout for it until removal or repair is confirmed.
+type sidLayouts map[netip.Addr]*sidLayout
 
 // Snapshot under the SID lock once per pass. A draining address is
 // usable only in the phases in which the owner still serves it.
@@ -1553,13 +1554,15 @@ func (p *PluginOps) sidSnapshot() sidLayouts {
 	owned := make(sidLayouts, len(l.live[p.owner])+len(l.draining[p.owner]))
 	for _, s := range l.draining[p.owner] {
 		if !s.stranded && s.drain.phase.owned() {
-			owned[s.SID] = sidLayout{s.Structure, s.csidFlavor}
+			owned[s.SID] = &sidLayout{s.Structure, s.csidFlavor}
 		}
 	}
 	for _, s := range l.live[p.owner] {
-		if !s.stranded {
-			owned[s.SID] = sidLayout{s.Structure, s.csidFlavor}
+		if s.stranded {
+			owned[s.SID] = nil
+			continue
 		}
+		owned[s.SID] = &sidLayout{s.Structure, s.csidFlavor}
 	}
 	return owned
 }
@@ -1569,8 +1572,7 @@ func (owned sidLayouts) allows(r AdvertisedRoute) bool {
 		return true
 	}
 	sid, _ := netip.ParseAddr(r.SRv6SID)
-	_, ok := owned[sid]
-	return ok
+	return owned[sid] != nil
 }
 
 // bind enforces SID ownership and claimed behavior, then
@@ -1590,8 +1592,8 @@ func (owned sidLayouts) bind(r AdvertisedRoute, rawPacket bool, behaviors []uint
 	if err != nil {
 		return r, fmt.Errorf("advertise: %s %s SRv6 SID %q: %w", r.Family, r.Prefix, r.SRv6SID, err)
 	}
-	layout, ok := owned[sid]
-	if !ok {
+	layout := owned[sid]
+	if layout == nil {
 		return r, fmt.Errorf("advertise: %s %s SRv6 SID %s is not one this plugin was allocated; a plugin may advertise only its own SIDs, not another party's SID that shares its locator", r.Family, r.Prefix, r.SRv6SID)
 	}
 	st, flavor := layout.structure, layout.flavor
@@ -2380,10 +2382,13 @@ func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr
 		}
 	}
 	n, _, err := p.withdrawRoutesLocked(ctx, keys, mode)
-	if err != nil {
-		if n > 0 {
-			p.edits.retry(1)
-		}
+	if n > 0 {
+		p.edits.retry(1)
+	}
+	// A LOCAL_SID commit can still fail removing headends or SIDs.
+	// Filter its declaration only after Apply confirms the release.
+	// A scope revocation or an expired drain is already final.
+	if err != nil || (mode == sidChange && owned != nil) {
 		return n, err
 	}
 	p.filterRoutesLocked(func(r AdvertisedRoute) bool {
@@ -2391,9 +2396,6 @@ func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr
 		// An unallocated SID can be supplied by this very apply.
 		return err != nil || !drop(sid) || (owned != nil && !owned.allows(r))
 	})
-	if n > 0 {
-		p.edits.retry(1)
-	}
 	return n, nil
 }
 
@@ -2493,8 +2495,9 @@ func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, owned sidL
 	denied := make(map[string]struct{})
 	p.noteSIDsBoundLocked(held)
 	var waits, errs []error
-	for _, r := range declared {
+	for i, r := range declared {
 		resolved, state, err := p.routeEligibilityLocked(r, owned, p.advertiseGuard)
+		declared[i].locatorGrant = resolved.locatorGrant
 		switch state {
 		case routeDenied:
 			if mode != checkLiveScope {

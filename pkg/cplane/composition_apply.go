@@ -186,7 +186,12 @@ func (p *PluginOps) replacesForwardingLocked(g *groupTxn, d compositionDesired) 
 	if p.serviceEntries == 0 {
 		return false
 	}
-	return p.forward == nil || !reflect.DeepEqual(p.forward.desired.uplinks, d.uplinks) || !reflect.DeepEqual(p.forward.desired.peers, d.peers)
+	// A pending goal describes requested service values, not necessarily
+	// the ones installed. Even the same goal can still overwrite them.
+	if p.forward == nil || p.forwardPending.Load() || p.forward.abandoned {
+		return true
+	}
+	return !reflect.DeepEqual(p.forward.desired.uplinks, d.uplinks) || !reflect.DeepEqual(p.forward.desired.peers, d.peers)
 }
 
 func (p *PluginOps) forwardingAppliedLocked(goal *forwardingGoal) {

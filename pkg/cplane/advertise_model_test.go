@@ -1373,6 +1373,7 @@ func traceReal(t *testing.T, strict bool, events []int) modelTrace {
 	}
 	// The failures stop and the retries run out: the worker's, the
 	// sweeper's, and the operator's of an unregistration.
+	beforeRetry := w.wireOf()
 	w.heal()
 	for range 5 {
 		allowRouteRetry(w.p)
@@ -1384,7 +1385,7 @@ func traceReal(t *testing.T, strict bool, events []int) modelTrace {
 			_ = w.p.Flush()
 		}
 	}
-	tr.settled = snap(nil)
+	tr.settled = snap(beforeRetry)
 	// Read back the actual allocation table and every installed segment.
 	// Notices can outlive a released SID.
 	tr.allocated = sidAddrs{}
@@ -1434,10 +1435,16 @@ func (tr modelTrace) check(events []int) []modelProblem {
 		}
 		left.fwd = s.failFwd || (left.fwd && !slices.Equal(step.fwd, sortedCopy(s.fwd)))
 	}
+	checkWrites := !s.cleanupOwed && !s.dead
 	s.heal()
 	for range 3 {
 		s.retry(tr.settled.obs.addr)
 		s.settle()
+	}
+	if checkWrites {
+		checkForwardingOrder(tr.settled.calls, tr.settled.prevWire, s.wire, func(rule, format string, args ...any) {
+			out = append(out, modelProblem{check: rule, step: -1, what: fmt.Sprintf(format, args...)})
+		})
 	}
 	return append(out, checkSettled(tr, s)...)
 }
@@ -1912,6 +1919,8 @@ var modelSequences = []struct {
 	strict bool
 	events string
 }{
+	{"takeover cannot move an old value to the new RD after a failed SID update", false,
+		"advertise A1 -> advertise of 10.1 fails -> advertise via s2 -> re-register, vpn-a new RD in the handover"},
 	{"a binding edit completes forwarding after the last withdrawal succeeds", true,
 		"compose C1 -> vpn-a old RD -> vpn-b shares vpn-a's RD -> withdraw of 10.1 fails -> compose C2 -> failures stop -> vpn-a new RD"},
 	{"a partial withdrawal retains the SID until the last reference leaves", true,

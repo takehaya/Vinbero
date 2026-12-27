@@ -132,3 +132,24 @@ func TestOwnerLocatorWaitSurvivesAChangeOfScope(t *testing.T) {
 		t.Fatal("route did not recover with its locator")
 	}
 }
+
+func TestOwnerRevokesAnUnregisteredCoveringLocator(t *testing.T) {
+	old, _, bindings := advertiseOps(t, NewLeases())
+	locs := old.guard.locators.(*fakeLocatorSource)
+	old.guard = NewGuard(testScope(), locs, bindings)
+	r := &v1.PluginAdvertisedRoute{Family: string(bgp.FamilyIPv6Unicast), Prefix: "fd00:1:0:1::/64", NextHop: "2001:db8::1"}
+	if err := declareAdvertise(t, old, r); err != nil {
+		t.Fatal(err)
+	}
+	delete(locs.byName, "main")
+	if _, err := old.ReconcileAdvertised(t.Context()); err != nil || len(old.advertiseDecl) != 1 {
+		t.Fatalf("lost a grant waiting for its locator: %v", err)
+	}
+	scope := testScope()
+	scope.Locators = []string{"second", "late"}
+	next := successorOps(t, old, NewGuard(scope, locs, bindings))
+	takeOver(t, next, old)
+	if len(next.advertiseDecl) != 0 {
+		t.Fatal("an unrelated missing locator kept a revoked route")
+	}
+}

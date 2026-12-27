@@ -73,13 +73,15 @@ func (p *PluginOps) checkAdvertiseDeclLocked(routes []AdvertisedRoute) error {
 	}
 	owned := p.sidSnapshot()
 	seen := make(map[string]struct{}, len(routes))
-	for _, r := range routes {
+	for i, r := range routes {
 		if err := checkDeclaredRD(r); err != nil {
 			return err
 		}
-		if _, state, err := p.routeEligibilityLocked(r, owned, nil); state == routeDenied {
+		checked, state, err := p.routeEligibilityLocked(r, owned, nil)
+		if state == routeDenied {
 			return err
 		}
+		routes[i].locatorGrant = checked.locatorGrant
 		id := r.id()
 		if _, dup := seen[id]; dup {
 			return fmt.Errorf("advertise: %s %s declared twice in VRF %q", r.Family, r.Prefix, r.VRF)
@@ -126,7 +128,7 @@ func (p *PluginOps) routeEligibilityLocked(r AdvertisedRoute, owned sidLayouts, 
 			return r, routeDenied, err
 		}
 		layout, allocated := owned[sid]
-		if layout.flavor == CSIDFlavorNext {
+		if layout != nil && layout.flavor == CSIDFlavorNext {
 			if err := CheckNextSIDBehavior(r, p.behaviors); err != nil {
 				return r, routeDenied, err
 			}
@@ -135,7 +137,7 @@ func (p *PluginOps) routeEligibilityLocked(r AdvertisedRoute, owned sidLayouts, 
 			return r, routeDenied, fmt.Errorf("advertise: SID %s is no longer owned", sid)
 		}
 	}
-	if err := p.guard.checkRouteGrant(r, previous); err != nil {
+	if err := p.guard.checkRouteGrant(&r, previous); err != nil {
 		if _, wait := err.(locatorWait); wait {
 			return r, routeWaiting, err
 		}

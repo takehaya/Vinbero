@@ -281,9 +281,9 @@ type Guard struct {
 	bindings VRFBindingSource
 }
 
-// NewGuard builds the guard for one plugin. Either source may be nil, in
-// which case declarations that would need it are refused rather than
-// waved through.
+// NewGuard builds the guard for one plugin. Without a locator source
+// the host cannot verify coverage. Without a binding source a granted
+// VPN route waits for its binding.
 func NewGuard(scope Scope, locators LocatorSource, bindings VRFBindingSource) *Guard {
 	return &Guard{scope: scope, locators: locators, bindings: bindings}
 }
@@ -402,7 +402,7 @@ func (g *Guard) checkLocalSID(s LocalSID) error {
 // resolveAdvertised checks the grant before reading the binding. A missing
 // binding must not hide a revoked locator or an invalid SID.
 func (g *Guard) resolveAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
-	if err := g.checkRouteGrant(r, nil); err != nil {
+	if err := g.checkRouteGrant(&r, nil); err != nil {
 		return r, err
 	}
 	return g.bindAdvertisement(r)
@@ -571,11 +571,11 @@ func (g *Guard) resolveVPN(r AdvertisedRoute) (AdvertisedRoute, error) {
 // register. Keep that distinct from a prefix outside the grant.
 type locatorWait struct{ error }
 
-func (g *Guard) checkRouteGrant(r AdvertisedRoute, previous *Guard) error {
+func (g *Guard) checkRouteGrant(r *AdvertisedRoute, previous *Guard) error {
 	if g == nil {
 		return errors.New("advertise: this plugin has no scope, so it may not originate routes")
 	}
-	if err := g.scope.CheckAdvertised(r); err != nil {
+	if err := g.scope.CheckAdvertised(*r); err != nil {
 		return err
 	}
 	var prefix netip.Prefix
@@ -596,10 +596,10 @@ func (g *Guard) checkRouteGrant(r AdvertisedRoute, previous *Guard) error {
 	if err != nil {
 		return fmt.Errorf("advertise: %s %s: %w", r.Family, r.Prefix, err)
 	}
-	return g.checkRouteLocator(prefix, previous)
+	return g.checkRouteLocator(r, prefix, previous)
 }
 
-func (g *Guard) checkRouteLocator(prefix netip.Prefix, previous *Guard) error {
+func (g *Guard) checkRouteLocator(r *AdvertisedRoute, prefix netip.Prefix, previous *Guard) error {
 	if g.locators == nil {
 		return fmt.Errorf("advertise: no locators to check %s against", prefix)
 	}
@@ -611,27 +611,16 @@ func (g *Guard) checkRouteLocator(prefix netip.Prefix, previous *Guard) error {
 				missing = append(missing, name)
 			}
 		} else if prefixWithin(loc.Prefix, prefix) {
+			r.locatorGrant = name
 			return nil
 		}
 	}
 	// An unrelated missing locator does not extend a revoked grant.
 	// A genuine wait survives only while its locator is still granted.
-	if len(missing) > 0 && !g.revokedCoverage(previous, prefix) {
+	if len(missing) > 0 && (r.locatorGrant == "" || g.scope.allowsLocator(r.locatorGrant)) {
 		return locatorWait{fmt.Errorf("advertise: %s is outside the registered locators and %s not registered yet", prefix, describeMissing(missing))}
 	}
 	return fmt.Errorf("advertise: %s is not inside any locator this plugin holds (%s)", prefix, describe(g.scope.Locators, "no locators"))
-}
-
-func (g *Guard) revokedCoverage(previous *Guard, prefix netip.Prefix) bool {
-	if previous == nil || previous == g || previous.locators == nil {
-		return false
-	}
-	for _, name := range previous.scope.Locators {
-		if loc, ok := previous.locators.Get(name); ok && prefixWithin(loc.Prefix, prefix) && !g.scope.allowsLocator(name) {
-			return true
-		}
-	}
-	return false
 }
 
 // checkAdvertiseSet applies the per-VRF prefix cap the binding carries.

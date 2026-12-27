@@ -339,3 +339,27 @@ func TestOwnerHeldReleaseDefersNewAddressesOnlyOnDepartingSIDs(t *testing.T) {
 		t.Fatalf("held release: %+v", calls)
 	}
 }
+
+func TestReplacingReleaseAfterFailedSIDDelete(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	if err := w.commit(advertiseDecl(mRoute{mP1, mVRFA, "s1"})); err != nil {
+		t.Fatal(err)
+	}
+	w.fix.maps.delFailOn = w.addr["s1"].String() + "/128"
+	if err := w.commit(localSIDDecl(mSIDsBoth[1:])); err == nil || len(w.wireOf()) != 0 {
+		t.Fatalf("expected the SID delete to fail after withdrawal: %v, wire=%v", err, w.wireOf())
+	}
+	w.setRD(mVRFB, mRDB)
+	if len(w.wireOf()) != 0 {
+		t.Fatal("advertised while the SID was leaving")
+	}
+	w.fix.maps.delFailOn = ""
+	if err := w.commit(localSIDDecl(mSIDsBoth)); err != nil {
+		t.Fatal(err)
+	}
+	w.p.RetryPending()
+	if got := w.wireOf(); got[wireKey(mRDA, mP1)] != w.addr["s1"].String() {
+		t.Fatalf("replacing release lost the accepted route: wire=%v declared=%v", got, w.p.advertiseDecl)
+	}
+}

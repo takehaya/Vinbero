@@ -213,6 +213,12 @@ func (a *routePass) derive() error {
 // finish advertising the paths it stated. Include even successful paths
 // in this scope. An edit may narrow it but cannot add a replacement.
 func (a *routePass) restrictDuringHold() {
+	// During takeover the live value can predate a failed move. Only
+	// the accepted declaration can supply a replacement after pruning.
+	if a.mode == checkLiveScope {
+		a.pruneOnly = true
+		return
+	}
 	p := a.p
 	held := p.newerAdvertiseHeldLocked()
 	if held == nil {
