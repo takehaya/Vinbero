@@ -2432,6 +2432,8 @@ func (p *PluginOps) withdrawSIDRoutesLocked(ctx context.Context, addresses map[n
 	for _, route := range routes {
 		if retained(route) {
 			keep = append(keep, route)
+		} else if p.queuedWithdrawal(route.key()) {
+			return 0, errors.New("SID release waits for route withdrawal")
 		}
 	}
 	if len(keep) == len(routes) {
@@ -2468,6 +2470,11 @@ func (p *PluginOps) withdrawIndexedSIDsLocked(ctx context.Context, kept map[neti
 		if _, ok := kept[sid]; !ok {
 			drop[sid] = struct{}{}
 			for path := range paths {
+				// A held release runs before route retries every batch.
+				// Leave scheduled withdrawals to the queue, even if due.
+				if p.queuedWithdrawal(path.key) {
+					return 0, errors.New("SID release waits for route withdrawal")
+				}
 				keys = append(keys, path.key)
 			}
 		}
@@ -2639,7 +2646,7 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeChe
 		return 0, nil
 	}
 	keep, capped, waits, errs := p.resolveDeclaredLocked(declared, mode, held)
-	if mode == standingRoutes && p.advertiseDeclHeld.Load() {
+	if (mode == standingRoutes || mode == withdrawInvalid) && p.advertiseDeclHeld.Load() {
 		p.indexRoutesLocked(keep, capped, held)
 	}
 	keep = p.forwardableRoutes(keep, held)
@@ -2877,8 +2884,8 @@ func liveSIDKeysOf(live []AdvertisedRoute) map[string]struct{} {
 // applyReconciledLocked makes the owner's routes keep, route by route: what
 // moved to another key, or was dropped as out of scope, unbound or over the
 // cap, is withdrawn first, then every route that is new or changed is
-// advertised on its own. For withdrawals and SID drains that is all
-// (withdrawUnchangedLocked).
+// advertised on its own. Withdrawal-only checks and SID drains stop
+// after removing stale paths.
 //
 // A failure holds back only its own route: a withdrawal that fails leaves
 // that route at its old key (a route is not advertised under its new key
@@ -2888,40 +2895,24 @@ func liveSIDKeysOf(live []AdvertisedRoute) map[string]struct{} {
 //
 // Check for input loss before each advertisement. Called with applyMu held.
 func (p *PluginOps) applyReconciledLocked(ctx context.Context, keep, held []AdvertisedRoute, mode routeCheck, keys map[string]bool) ([]AdvertisedRoute, error) {
-	if mode == withdrawInvalid || mode == drainLiveSIDs {
-		return p.withdrawUnchangedLocked(ctx, keep, held)
+	prune := mode == withdrawInvalid || mode == drainLiveSIDs
+	heldAt, stuck, werr := p.withdrawStaleLocked(ctx, keep, held, prune)
+	if prune {
+		return p.liveAtLocked(keys), werr
 	}
-	// A key that passes from one VRF's route to another's -- two VRFs come
-	// to share an RD, and the one live under it was unbound -- is withdrawn
-	// too: the next route may fail to go out, and the old one must not stay.
-	heldAt := make(map[string]AdvertisedRoute, len(held))
-	want := map[string]string{}
-	for _, r := range keep {
-		want[r.key()] = r.id()
-	}
-	var stale []string
-	for _, r := range held {
-		heldAt[r.key()] = r
-		if want[r.key()] != r.id() {
-			stale = append(stale, r.key())
-		}
-	}
-	_, left, werr := p.advertise.withdrawKeys(ctx, p.owner, stale)
 	var errs []error
 	if werr != nil {
 		errs = append(errs, werr)
-	}
-	stuck := make(map[string]struct{}, len(left))
-	for _, r := range left {
-		stuck[r.id()] = struct{}{}
-	}
-	if mode == standingRoutes {
-		p.trackWithdrawalsLocked(stale, heldAt, stuck, werr)
 	}
 	sorted := slices.Clone(keep)
 	slices.SortFunc(sorted, func(a, b AdvertisedRoute) int { return strings.Compare(a.key(), b.key()) })
 	for _, r := range sorted {
 		if blockedByWithdrawal(r, heldAt, stuck) {
+			// The source now drives this move. Cancel a previous
+			// advertisement retry or lease watch at the destination.
+			if p.index != nil && !p.index.failed[r.key()].withdraw {
+				p.failedKeyLocked(r.key(), nil, false)
+			}
 			continue
 		}
 		if h, ok := p.advertise.liveRoute(p.owner, r.key()); ok && reflect.DeepEqual(h, r) {
@@ -2955,23 +2946,37 @@ func blockedByWithdrawal(r AdvertisedRoute, held map[string]AdvertisedRoute, stu
 	return (live && source) || moving
 }
 
-// withdrawUnchangedLocked keeps of held only the routes keep declares as they
-// are -- under the same key, from the same VRF, with the same route targets
-// -- and withdraws the rest, each on its own, originating nothing. It returns
-// what the owner originates after it. Called with applyMu held.
-func (p *PluginOps) withdrawUnchangedLocked(ctx context.Context, keep, held []AdvertisedRoute) ([]AdvertisedRoute, error) {
+// A key changing VRFs must go first in case its replacement fails.
+// A withdrawal-only check also removes a changed route target, since
+// it cannot update that path in place.
+func (p *PluginOps) withdrawStaleLocked(ctx context.Context, keep, held []AdvertisedRoute, prune bool) (map[string]AdvertisedRoute, map[string]struct{}, error) {
 	want := make(map[string]AdvertisedRoute, len(keep))
 	for _, r := range keep {
 		want[r.key()] = r
 	}
-	retained := make([]AdvertisedRoute, 0, len(held))
+	heldAt := make(map[string]AdvertisedRoute, len(held))
+	stuck := map[string]struct{}{}
+	var stale []string
 	for _, r := range held {
-		if w, ok := want[r.key()]; ok && w.VRF == r.VRF && slices.Equal(w.RouteTargets, r.RouteTargets) {
-			retained = append(retained, r)
+		k := r.key()
+		heldAt[k] = r
+		if w, ok := want[k]; ok && w.id() == r.id() && (!prune || slices.Equal(w.RouteTargets, r.RouteTargets)) {
+			continue
 		}
+		// Following a move to its other end can reach another
+		// failed withdrawal whose delay has not elapsed.
+		if p.queuedWithdrawal(k) && time.Now().Before(p.index.failed[k].next) {
+			stuck[r.id()] = struct{}{}
+			continue
+		}
+		stale = append(stale, k)
 	}
-	_, _, err := p.advertise.WithdrawExcept(ctx, p.owner, routeKeys(retained))
-	return p.advertise.LiveRoutes(p.owner), err
+	_, left, err := p.advertise.withdrawKeys(ctx, p.owner, stale)
+	for _, r := range left {
+		stuck[r.id()] = struct{}{}
+	}
+	p.trackWithdrawalsLocked(stale, heldAt, stuck, err)
+	return heldAt, stuck, err
 }
 
 func (p *PluginOps) reconcileStopLocked() error {

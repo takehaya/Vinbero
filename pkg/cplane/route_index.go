@@ -208,9 +208,13 @@ func (p *PluginOps) refreshKeysLocked(ctx context.Context, keys map[string]bool)
 		}
 	}
 	keep := p.forwardableRoutes(candidates, held)
-	now, err := p.applyReconciledLocked(ctx, keep, held, standingRoutes, keys)
+	mode := standingRoutes
+	if p.newerAdvertiseHeldLocked() {
+		mode = withdrawInvalid
+	}
+	now, err := p.applyReconciledLocked(ctx, keep, held, mode, keys)
 	p.recordProgressLocked(held, now)
-	p.retryRoutes.Store(p.index.pending() || err != nil)
+	p.retryRoutes.Store(mode == withdrawInvalid || p.index.pending() || err != nil)
 	return withdrawnPrefixes(held, now), err
 }
 
@@ -279,6 +283,10 @@ func (p *PluginOps) failedKeyLocked(k string, err error, withdraw bool) {
 
 func (x *routeIndex) pending() bool { return len(x.failed)+len(x.watching) > 0 }
 
+func (p *PluginOps) queuedWithdrawal(k string) bool {
+	return p.index != nil && p.routeWake != nil && p.index.failed[k].withdraw
+}
+
 func (p *PluginOps) retryKeysLocked() error {
 	keys := map[string]bool{}
 	x := p.index
@@ -297,6 +305,14 @@ func (p *PluginOps) retryKeysLocked() error {
 				break
 			}
 			keys[k] = true
+		}
+	}
+	if p.newerAdvertiseHeldLocked() {
+		for k := range keys {
+			if !x.failed[k].withdraw {
+				p.failedKeyLocked(k, nil, false)
+				delete(keys, k)
+			}
 		}
 	}
 	if len(keys) == 0 {

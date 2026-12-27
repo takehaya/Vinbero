@@ -124,3 +124,82 @@ func TestSIDReleaseDoesNotRestoreAnOldCompositionPath(t *testing.T) {
 		t.Fatalf("after recovery: %v", got)
 	}
 }
+
+func TestBlockedMoveReplacesTheDestinationRetry(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	w.wire.operator[wireKey(mRDB, mP1)] = true
+	if err := w.commit(advertiseDecl(mRoute{mP1, mVRFA, "s1"}, mRoute{mP1, mVRFB, "s2"})); !acceptedWaiting(err) {
+		t.Fatalf("expected destination refusal: %v", err)
+	}
+	allowRouteRetry(w.p)
+	w.wire.failWd[mP1] = true
+	w.setRD(mVRFA, mRDB)
+	w.log.take()
+	if len(w.p.index.failed) != 1 || w.p.index.withdrawing != 1 {
+		t.Fatalf("only the source withdrawal should be pending: %+v", w.p.index.failed)
+	}
+	w.p.RetryPending()
+	if calls := w.log.take(); len(calls) > 0 {
+		t.Fatalf("destination retry bypassed the withdrawal delay: %+v", calls)
+	}
+	delete(w.wire.operator, wireKey(mRDB, mP1))
+	w.heal()
+	allowRouteRetry(w.p)
+	w.p.RetryPending()
+	if got := w.wireOf(); len(got) != 1 || got[wireKey(mRDB, mP1)] != w.addr["s1"].String() {
+		t.Fatalf("after recovery: %v", got)
+	}
+}
+
+func TestHeldSetsRespectWithdrawalDelay(t *testing.T) {
+	for _, held := range []string{"local SID", "advertise"} {
+		t.Run(held, func(t *testing.T) {
+			w := newModelWorld(t, true)
+			w.p.routeWake = make(chan struct{}, 1)
+			if err := w.commit(compositionDecl([]string{mP1}, mRoute{mP1, mVRFA, "s1"})); err != nil {
+				t.Fatal(err)
+			}
+			w.wire.failWd[mP1] = true
+			c := compositionDecl([]string{mP2})
+			if held == "advertise" {
+				w.p.beginInputReplay()
+				if err := w.commit(c); err != nil {
+					t.Fatal(err)
+				}
+				if err := w.commit(declAOut); err != nil {
+					t.Fatal(err)
+				}
+				w.m.publish(w.pl, nil)
+			} else {
+				if err := w.commit(c); !acceptedWaiting(err) {
+					t.Fatalf("expected blocked composition: %v", err)
+				}
+				if err := w.commit(localSIDDecl(mSIDsBoth[1:])); err == nil {
+					t.Fatal("expected held SID release")
+				}
+			}
+			if !w.p.withdrawalsPending() || len(w.p.pending) == 0 {
+				t.Fatalf("expected held set and withdrawal: %+v, %+v", w.p.pending, w.log.take())
+			}
+			w.log.take()
+			w.p.RetryPending()
+			if calls := w.log.take(); len(calls) != 0 {
+				t.Fatalf("retried too soon: %+v", calls)
+			}
+			allowRouteRetry(w.p)
+			w.p.RetryPending()
+			w.p.RetryPending()
+			if calls := w.log.take(); len(calls) != 1 || calls[0].op != "withdraw" || !calls[0].fail {
+				t.Fatalf("want one attempt at the next deadline: %+v", calls)
+			}
+			w.heal()
+			allowRouteRetry(w.p)
+			w.p.RetryPending()
+			w.p.RetryPending()
+			if len(w.wireOf()) != 0 || w.p.forwardPending.Load() || (held == "local SID" && len(w.p.pending) > 0) {
+				t.Fatalf("after recovery: %v, %+v", w.wireOf(), w.log.take())
+			}
+		})
+	}
+}

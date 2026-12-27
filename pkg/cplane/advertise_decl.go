@@ -271,7 +271,12 @@ func (p *PluginOps) retryOwnerRoutes() {
 	if !due {
 		return
 	}
-	if p.index != nil && p.index.pending() && !p.newerAdvertiseHeldLocked() && !p.withdrawalOwed() {
+	// A held replacement may omit any of the old routes. Only its
+	// predecessor's scheduled withdrawals can still make progress.
+	if p.newerAdvertiseHeldLocked() && !p.withdrawalsPending() {
+		return
+	}
+	if p.index != nil && p.index.pending() && !p.withdrawalOwed() {
 		_ = p.retryKeysLocked()
 		return
 	}
