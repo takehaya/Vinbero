@@ -107,12 +107,8 @@ func (p *PluginOps) routesMatchLocked(owned sidLayouts) bool {
 		return false
 	}
 	for _, raw := range p.advertiseDecl {
-		r, err := p.guard.reconcileAdvertised(raw)
-		if err != nil {
-			return false
-		}
-		r, err = owned.bind(r, p.composed, p.behaviors)
-		if err != nil {
+		r, state, _ := p.routeEligibilityLocked(raw, owned, p.advertiseGuard)
+		if state != routeReady {
 			return false
 		}
 		if h, ok := p.advertise.liveRoute(p.owner, r.key()); !ok || !sameRoute(h, r) {
@@ -204,7 +200,7 @@ func (a *routePass) derive() error {
 			declared = p.declaredLiveLocked(a.held)
 		}
 	}
-	keep, capped, waits, errs := p.resolveDeclaredLocked(declared, a.owned, a.held)
+	keep, capped, waits, errs := p.resolveDeclaredLocked(declared, a.owned, a.held, a.mode)
 	a.want = onePerKey(keep, a.held)
 	a.restrictDuringHold()
 	a.suppressed = len(capped) + len(keep) - len(a.want)

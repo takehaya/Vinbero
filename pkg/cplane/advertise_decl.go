@@ -74,7 +74,10 @@ func (p *PluginOps) checkAdvertiseDeclLocked(routes []AdvertisedRoute) error {
 	owned := p.sidSnapshot()
 	seen := make(map[string]struct{}, len(routes))
 	for _, r := range routes {
-		if err := p.checkRouteLocked(r, owned); err != nil {
+		if err := checkDeclaredRD(r); err != nil {
+			return err
+		}
+		if _, state, err := p.routeEligibilityLocked(r, owned, nil); state == routeDenied {
 			return err
 		}
 		id := r.id()
@@ -86,27 +89,7 @@ func (p *PluginOps) checkAdvertiseDeclLocked(routes []AdvertisedRoute) error {
 	return p.guard.checkAdvertiseSet(routes)
 }
 
-// Check the plugin's claims against the SID snapshot for this declaration.
-func (p *PluginOps) checkRouteLocked(r AdvertisedRoute, owned sidLayouts) error {
-	if err := p.guard.scope.CheckAdvertised(r); err != nil {
-		return err
-	}
-	if err := CheckAdvertisedBehavior(r, p.behaviors); err != nil {
-		return err
-	}
-	// Refuse a bad NEXT claim before replacing the accepted declaration.
-	// A SID allocated later is checked again when the route is bound.
-	if r.SRv6SID != "" && p.localSIDs != nil {
-		sid, err := netip.ParseAddr(r.SRv6SID)
-		if err != nil {
-			return err
-		}
-		if owned[sid].flavor == CSIDFlavorNext {
-			if err := CheckNextSIDBehavior(r, p.behaviors); err != nil {
-				return err
-			}
-		}
-	}
+func checkDeclaredRD(r AdvertisedRoute) error {
 	if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok && spec.HasRD {
 		if spec.RDOffset+8 > len(r.OpaqueNLRI) {
 			return fmt.Errorf("advertise: %s opaque NLRI length %d too short for RD at offset %d", r.Family, len(r.OpaqueNLRI), spec.RDOffset)
@@ -116,19 +99,63 @@ func (p *PluginOps) checkRouteLocked(r AdvertisedRoute, owned sidLayouts) error 
 				r.Family, spec.RDOffset, spec.RDOffset+8, r.VRF)
 		}
 	}
-	// Containment in the locators it holds is the plugin's to get right
-	// once they are all registered; before that, the route waits.
-	if p.locatorMissing() {
-		return nil
+	return nil
+}
+
+type routeEligibility int
+
+const (
+	routeReady routeEligibility = iota
+	routeWaiting
+	routeDenied
+)
+
+// Decide whether this route may be live. Check every grant even when a
+// binding or SID is missing. A new statement has no previous registration.
+// A wait explains an accepted commit but never fails a scope prune.
+func (p *PluginOps) routeEligibilityLocked(r AdvertisedRoute, owned sidLayouts, previous *Guard) (AdvertisedRoute, routeEligibility, error) {
+	if !p.caps.Has(wasm.CapAdvertise) {
+		return r, routeDenied, errors.New("advertise: missing advertise capability")
 	}
-	if r.Family == bgp.FamilyIPv6Unicast {
-		_, err := p.guard.resolveUnicast(r)
-		return err
+	if err := CheckAdvertisedBehavior(r, p.behaviors); err != nil {
+		return r, routeDenied, err
 	}
 	if r.SRv6SID != "" {
-		return p.guard.sidInScope(r)
+		sid, err := netip.ParseAddr(r.SRv6SID)
+		if err != nil {
+			return r, routeDenied, err
+		}
+		layout, allocated := owned[sid]
+		if layout.flavor == CSIDFlavorNext {
+			if err := CheckNextSIDBehavior(r, p.behaviors); err != nil {
+				return r, routeDenied, err
+			}
+		}
+		if previous != nil && !allocated && p.advertisedSIDOnce(r) {
+			return r, routeDenied, fmt.Errorf("advertise: SID %s is no longer owned", sid)
+		}
 	}
-	return nil
+	if err := p.guard.checkRouteGrant(r, previous); err != nil {
+		if _, wait := err.(locatorWait); wait {
+			return r, routeWaiting, err
+		}
+		return r, routeDenied, err
+	}
+	// The live ledger can carry an RD stamped by the previous binding.
+	// The plugin's original bytes have already passed checkDeclaredRD.
+	if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok && spec.HasRD && r.RD != "" && spec.RDOffset+8 <= len(r.OpaqueNLRI) {
+		r.OpaqueNLRI = bytes.Clone(r.OpaqueNLRI)
+		clear(r.OpaqueNLRI[spec.RDOffset : spec.RDOffset+8])
+	}
+	resolved, err := p.guard.bindAdvertisement(r)
+	if err != nil {
+		return r, routeWaiting, err
+	}
+	resolved, err = owned.bind(resolved, p.composed, p.behaviors)
+	if err != nil {
+		return r, routeWaiting, err
+	}
+	return resolved, routeReady, nil
 }
 
 // holdAdvertiseDeclLocked records routes, as the plugin wrote them, as the
@@ -146,6 +173,7 @@ func (p *PluginOps) holdAdvertiseDeclLocked(routes []AdvertisedRoute, seq uint64
 	}
 	p.stopWatchingLocked()
 	p.advertiseDecl = append([]AdvertisedRoute(nil), routes...)
+	p.advertiseGuard = p.guard
 	p.advertiseDeclHeld.Store(true)
 	p.advertiseDeclSeq = seq
 	p.edits.retry(0)
@@ -158,6 +186,7 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 	p.stopWatchingLocked()
 	p.delays = nil
 	p.advertiseDecl = nil
+	p.advertiseGuard = nil
 	p.advertiseDeclHeld.Store(false)
 	p.mu.Lock()
 	clearAt := p.order.Add(1)
@@ -261,48 +290,9 @@ func (p *PluginOps) restrictOwnerRoutesLocked() {
 	if !p.strictInputs {
 		p.discardForwardingLocked()
 	}
-	bound := p.advertiseSIDBound
-	if !p.advertiseDeclHeld.Load() {
-		return
-	}
-	owned := p.sidSnapshot()
-	liveSIDs := p.liveSIDKeys()
-	p.filterRoutesLocked(func(r AdvertisedRoute) bool {
-		if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.checkRouteLocked(r, owned) != nil {
-			return false
-		}
-		if _, err := owned.bind(r, p.composed, p.behaviors); err != nil {
-			_, wasBound := bound[unownedKey(r)]
-			_, live := liveSIDs[unownedKey(r)]
-			return !wasBound && !live
-		}
-		return true
-	})
-
 	p.countOwnerWaitsLocked()
+	p.advertiseGuard = p.guard
 	p.prepareOwnerRoutes()
-}
-
-// mayAdvertise reports whether p's registration allows a route an earlier
-// instance advertised or declared: with the capability, inside its scope and
-// naming a SID and a behavior that are p's. What only a binding refuses is
-// allowed: a binding edit decides that. Called with applyMu held.
-func (p *PluginOps) mayAdvertise(r AdvertisedRoute, owned sidLayouts) bool {
-	if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil {
-		return false
-	}
-	// A unicast route names no VRF, so all of its check is p's: the
-	// prefix must lie in a locator p was granted.
-	if r.SRv6SID != "" && p.guard.sidInScope(r) != nil {
-		return false
-	}
-	if r.Family == bgp.FamilyIPv6Unicast {
-		if _, err := p.guard.resolveAdvertised(r); err != nil {
-			return false
-		}
-	}
-	_, err := owned.bind(r, false, p.behaviors)
-	return err == nil
 }
 
 // Recount after pruning. Takeover cannot advertise until it holds the
@@ -312,7 +302,7 @@ func (p *PluginOps) countOwnerWaitsLocked() {
 		return
 	}
 	live := p.advertise.routes(p.owner)
-	keep, capped, _, _ := p.resolveDeclaredLocked(p.advertiseDecl, p.sidSnapshot(), live)
+	keep, capped, _, _ := p.resolveDeclaredLocked(p.advertiseDecl, p.sidSnapshot(), live, retryOwner)
 	winners := onePerKey(keep, live)
 	p.recordRoutesLocked(winners, len(capped)+len(keep)-len(winners))
 	// The scope change can remove the last waiting path. Equal counts

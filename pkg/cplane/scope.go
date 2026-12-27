@@ -399,43 +399,30 @@ func (g *Guard) checkLocalSID(s LocalSID) error {
 	return nil
 }
 
-// resolveAdvertised fills in what the plugin is not allowed to say and
-// refuses what it may not name.
-//
-// A VPN route takes its route distinguisher and its route targets from the
-// binding of the VRF it names. The route targets are what decide which VRF
-// a peer imports the route into, so a plugin able to spell them could put
-// a route into a VPN it was never given -- checking them against the
-// binding would work, but deriving them removes the question along with
-// the canonicalization it would need.
-// reconcileAdvertised re-resolves an already-live route during binding or
-// authorization reconciliation. For RD-bearing opaque families the live route
-// carries host-stamped RD bytes in OpaqueNLRI, so this helper zeroes the RD
-// slot on a copy before delegating to resolveAdvertised, keeping plugin
-// declarations fail-closed against spoofed RDs.
-func (g *Guard) reconcileAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
-	if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok && spec.HasRD && spec.RDOffset+8 <= len(r.OpaqueNLRI) {
-		reset := append([]byte(nil), r.OpaqueNLRI...)
-		clear(reset[spec.RDOffset : spec.RDOffset+8])
-		r.OpaqueNLRI = reset
+// resolveAdvertised checks the grant before reading the binding. A missing
+// binding must not hide a revoked locator or an invalid SID.
+func (g *Guard) resolveAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
+	if err := g.checkRouteGrant(r, nil); err != nil {
+		return r, err
 	}
-	return g.resolveAdvertised(r)
+	return g.bindAdvertisement(r)
 }
 
-func (g *Guard) resolveAdvertised(r AdvertisedRoute) (AdvertisedRoute, error) {
-	if g == nil {
-		return r, fmt.Errorf("advertise: this plugin has no scope, so it may not originate routes")
-	}
+func (g *Guard) bindAdvertisement(r AdvertisedRoute) (AdvertisedRoute, error) {
 	switch r.Family {
 	case bgp.FamilyVPNv4, bgp.FamilyVPNv6:
 		return g.resolveVPN(r)
 	case bgp.FamilyIPv6Unicast:
-		return g.resolveUnicast(r)
+		return r, nil
 	default:
-		if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok {
-			return g.resolveOpaque(r, spec)
+		spec, ok := bgp.LookupOpaqueFamily(r.Family)
+		if !ok {
+			return r, fmt.Errorf("advertise: family %s cannot be originated by a plugin", r.Family)
 		}
-		return r, fmt.Errorf("advertise: family %s cannot be originated by a plugin", r.Family)
+		if spec.HasRD {
+			return g.stampOpaqueVRFRD(r, spec)
+		}
+		return r, nil
 	}
 }
 
@@ -483,24 +470,6 @@ func (s Scope) checkAdvertisedOpaque(r AdvertisedRoute, spec bgp.OpaqueFamilySpe
 		return fmt.Errorf("advertise: %s does not carry an RD and cannot name VRF %q", r.Family, r.VRF)
 	}
 	return nil
-}
-
-func (g *Guard) resolveOpaque(r AdvertisedRoute, spec bgp.OpaqueFamilySpec) (AdvertisedRoute, error) {
-	if err := g.scope.CheckAdvertised(r); err != nil {
-		return r, err
-	}
-	if spec.HasRD {
-		var err error
-		if r, err = g.stampOpaqueVRFRD(r, spec); err != nil {
-			return r, err
-		}
-	}
-	if r.SRv6SID != "" {
-		if err := g.sidInScope(r); err != nil {
-			return r, err
-		}
-	}
-	return r, nil
 }
 
 func (g *Guard) stampOpaqueVRFRD(r AdvertisedRoute, spec bgp.OpaqueFamilySpec) (AdvertisedRoute, error) {
@@ -565,9 +534,6 @@ func (g *Guard) resolveVPN(r AdvertisedRoute) (AdvertisedRoute, error) {
 		return r, fmt.Errorf("advertise: %s %s names no VRF, and a VPN route takes its route distinguisher from one",
 			r.Family, r.Prefix)
 	}
-	if err := g.scope.CheckAdvertised(r); err != nil {
-		return r, err
-	}
 	if g.bindings == nil {
 		return r, fmt.Errorf("advertise: %s %s names VRF %q, but this daemon has no VRF bindings to take a route distinguisher from",
 			r.Family, r.Prefix, r.VRF)
@@ -598,94 +564,74 @@ func (g *Guard) resolveVPN(r AdvertisedRoute) (AdvertisedRoute, error) {
 	}
 	r.RD = b.RD
 	r.RouteTargets = append([]string(nil), rts...)
-	// The route targets fix which VRF a peer imports the route into; the
-	// SRv6 SID fixes where the traffic actually lands. Deriving the route
-	// targets closes the import-hijack, but a plugin scoped to VRF blue
-	// could still advertise blue's prefixes behind VRF red's service SID
-	// and send blue's traffic wherever red's SID decapsulates. The SID a
-	// plugin may advertise is its own SID space, which is exactly the
-	// locators it was granted -- the same containment resolveUnicast holds
-	// the unicast prefix inside.
-	if r.SRv6SID != "" {
-		if err := g.sidInScope(r); err != nil {
-			return r, err
-		}
-	}
 	return r, nil
 }
 
-// sidInScope refuses a VPN route whose SRv6 SID is not inside one of the
-// plugin's granted locators.
-func (g *Guard) sidInScope(r AdvertisedRoute) error {
-	sid, err := netip.ParseAddr(r.SRv6SID)
+// A prefix or SID may be waiting for one of the granted locators to
+// register. Keep that distinct from a prefix outside the grant.
+type locatorWait struct{ error }
+
+func (g *Guard) checkRouteGrant(r AdvertisedRoute, previous *Guard) error {
+	if g == nil {
+		return errors.New("advertise: this plugin has no scope, so it may not originate routes")
+	}
+	if err := g.scope.CheckAdvertised(r); err != nil {
+		return err
+	}
+	var prefix netip.Prefix
+	var err error
+	switch {
+	case r.Family == bgp.FamilyIPv6Unicast:
+		if r.VRF != "" {
+			return fmt.Errorf("advertise: %s %s is not a VPN route, so it belongs to no VRF and cannot name %q", r.Family, r.Prefix, r.VRF)
+		}
+		prefix, err = netip.ParsePrefix(r.Prefix)
+	case r.SRv6SID != "":
+		var sid netip.Addr
+		sid, err = netip.ParseAddr(r.SRv6SID)
+		prefix = netip.PrefixFrom(sid, 128)
+	default:
+		return nil
+	}
 	if err != nil {
-		return fmt.Errorf("advertise: %s %s SRv6 SID %q: %w", r.Family, r.Prefix, r.SRv6SID, err)
+		return fmt.Errorf("advertise: %s %s: %w", r.Family, r.Prefix, err)
 	}
-	if len(g.scope.Locators) == 0 {
-		return fmt.Errorf("advertise: %s %s carries SRv6 SID %s, but this plugin's scope names no locators to hold it",
-			r.Family, r.Prefix, r.SRv6SID)
-	}
+	return g.checkRouteLocator(prefix, previous)
+}
+
+func (g *Guard) checkRouteLocator(prefix netip.Prefix, previous *Guard) error {
 	if g.locators == nil {
-		return fmt.Errorf("advertise: %s %s SRv6 SID %s cannot be checked against this plugin's locators, because this daemon has none",
-			r.Family, r.Prefix, r.SRv6SID)
+		return fmt.Errorf("advertise: no locators to check %s against", prefix)
 	}
 	var missing []string
 	for _, name := range g.scope.Locators {
 		loc, ok := g.locators.Get(name)
 		if !ok {
-			missing = append(missing, name)
-			continue
-		}
-		if loc.Prefix.Contains(sid) {
+			if previous == nil || previous == g || previous.scope.allowsLocator(name) {
+				missing = append(missing, name)
+			}
+		} else if prefixWithin(loc.Prefix, prefix) {
 			return nil
 		}
 	}
-	if len(missing) > 0 {
-		return fmt.Errorf("advertise: %s %s SRv6 SID %s is not inside any locator this plugin holds, and %s not registered yet",
-			r.Family, r.Prefix, r.SRv6SID, describeMissing(missing))
+	// An unrelated missing locator does not extend a revoked grant.
+	// A genuine wait survives only while its locator is still granted.
+	if len(missing) > 0 && !g.revokedCoverage(previous, prefix) {
+		return locatorWait{fmt.Errorf("advertise: %s is outside the registered locators and %s not registered yet", prefix, describeMissing(missing))}
 	}
-	return fmt.Errorf("advertise: %s %s SRv6 SID %s is not inside any locator this plugin holds (%s)",
-		r.Family, r.Prefix, r.SRv6SID, describe(g.scope.Locators, "no locators"))
+	return fmt.Errorf("advertise: %s is not inside any locator this plugin holds (%s)", prefix, describe(g.scope.Locators, "no locators"))
 }
 
-// resolveUnicast holds an IPv6 unicast advertisement inside the locators
-// the plugin was given.
-func (g *Guard) resolveUnicast(r AdvertisedRoute) (AdvertisedRoute, error) {
-	if r.VRF != "" {
-		return r, fmt.Errorf("advertise: %s %s is not a VPN route, so it belongs to no VRF and cannot name %q",
-			r.Family, r.Prefix, r.VRF)
+func (g *Guard) revokedCoverage(previous *Guard, prefix netip.Prefix) bool {
+	if previous == nil || previous == g || previous.locators == nil {
+		return false
 	}
-	pfx, err := netip.ParsePrefix(r.Prefix)
-	if err != nil {
-		return r, fmt.Errorf("advertise: %s prefix %q: %w", r.Family, r.Prefix, err)
-	}
-	if err := g.scope.CheckAdvertised(r); err != nil {
-		return r, err
-	}
-	if g.locators == nil {
-		return r, fmt.Errorf("advertise: %s %s cannot be checked against this plugin's locators, because this daemon has none",
-			r.Family, r.Prefix)
-	}
-	var missing []string
-	for _, name := range g.scope.Locators {
-		loc, ok := g.locators.Get(name)
-		if !ok {
-			// Retried rather than refused for good: locators are
-			// registered over RPC, and a plugin restored before its own
-			// locator exists is the ordinary case.
-			missing = append(missing, name)
-			continue
-		}
-		if prefixWithin(loc.Prefix, pfx) {
-			return r, nil
+	for _, name := range previous.scope.Locators {
+		if loc, ok := previous.locators.Get(name); ok && prefixWithin(loc.Prefix, prefix) && !g.scope.allowsLocator(name) {
+			return true
 		}
 	}
-	if len(missing) > 0 {
-		return r, fmt.Errorf("advertise: %s %s is not inside any locator this plugin holds, and %s not registered yet",
-			r.Family, r.Prefix, describeMissing(missing))
-	}
-	return r, fmt.Errorf("advertise: %s %s is not inside any locator this plugin holds (%s)",
-		r.Family, r.Prefix, describe(g.scope.Locators, "no locators"))
+	return false
 }
 
 // checkAdvertiseSet applies the per-VRF prefix cap the binding carries.

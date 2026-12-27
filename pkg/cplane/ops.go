@@ -2496,34 +2496,36 @@ func (p *PluginOps) noteSIDsBoundLocked(live []AdvertisedRoute) {
 	}
 }
 
-// resolveDeclaredLocked resolves the declared routes against the scope, the
-// bindings, the owner's SIDs and the VRF caps, one route per key. It returns
-// what resolved, why the routes that wait for something that tells the
-// plugin when it changes wait (the first few), and the errors of the routes
-// only a retry brings. Called with applyMu held.
-func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, owned sidLayouts, held []AdvertisedRoute) ([]AdvertisedRoute, []AdvertisedRoute, []error, []error) {
+// Resolve the whole declaration. Only an actual loss of permission
+// removes a route. During a scope check the input is the old live values,
+// which can differ from the declaration that will be checked separately.
+func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, owned sidLayouts, held []AdvertisedRoute, mode routeCheck) ([]AdvertisedRoute, []AdvertisedRoute, []error, []error) {
 	var capped []AdvertisedRoute
 	keep := make([]AdvertisedRoute, 0, len(declared))
-	unowned := make(map[string]struct{})
-	liveSIDs := liveSIDKeysOf(held)
+	denied := make(map[string]struct{})
+	p.noteSIDsBoundLocked(held)
 	var waits, errs []error
 	for _, r := range declared {
-		if !p.caps.Has(wasm.CapAdvertise) {
+		resolved, state, err := p.routeEligibilityLocked(r, owned, p.advertiseGuard)
+		switch state {
+		case routeDenied:
+			if mode != checkLiveScope {
+				denied[unownedKey(r)] = struct{}{}
+			}
 			continue
-		}
-		resolved, wait, err := p.resolveOneLocked(r, owned, liveSIDs)
-		switch {
-		case wait == waitSIDGone:
-			// Nor is it put back later: the SID is not the plugin's any
-			// more, and the declaration naming it is out of date.
-			unowned[unownedKey(r)] = struct{}{}
-			continue
-		case wait != waitNone:
+		case routeWaiting:
 			if len(waits) < maxWaitReasons {
 				waits = append(waits, err)
 			}
 			continue
-		case err != nil:
+		}
+		// Match the canonical keys in the ledger. A binding that makes
+		// a route unencodable cannot take a shared key from another VRF.
+		resolved, err = p.advertise.canonicalize(resolved)
+		if err == nil {
+			_, err = normalizeAdvertised(resolved)
+		}
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -2537,9 +2539,9 @@ func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, owned sidL
 	// (checkAdvertiseDeclLocked), which is where the plugin learns.
 	keep, capped = p.guard.trimToVRFCaps(keep)
 
-	if len(unowned) > 0 {
+	if len(denied) > 0 {
 		p.filterRoutesLocked(func(r AdvertisedRoute) bool {
-			_, gone := unowned[unownedKey(r)]
+			_, gone := denied[unownedKey(r)]
 			return !gone
 		})
 	}
@@ -2566,120 +2568,9 @@ func joinBounded(errs []error) error {
 	return errors.Join(append(kept[:maxWaitReasons:maxWaitReasons], fmt.Errorf("and %d more", len(kept)-maxWaitReasons))...)
 }
 
-// routeWait says why a declared route is not advertised now.
-type routeWait int
-
-const (
-	waitNone routeWait = iota
-	// waitBinding: its VRF has no binding it can be originated under, or
-	// the scope no longer allows it. A binding edit re-derives.
-	waitBinding
-	// waitSID: it names a SID the plugin does not hold, or one whose SID
-	// Structure it does not match. The plugin's next local SID apply
-	// re-derives.
-	waitSID
-	// waitSIDGone: it names a SID the plugin held when it was last
-	// advertised and holds no more; it leaves the declaration.
-	waitSIDGone
-)
-
-// resolveOneLocked resolves one declared route. A route that waits reports
-// why (routeWait), with the error that says it; otherwise an error is a
-// failure only a retry can bring back (a locator not registered yet, a route
-// its binding made invalid). Called with applyMu held.
-// liveSIDs is the owner's live routes by unownedKey (liveSIDKeys).
-func (p *PluginOps) resolveOneLocked(r AdvertisedRoute, owned sidLayouts, liveSIDs map[string]struct{}) (AdvertisedRoute, routeWait, error) {
-	// A route stays only if the VRF it names is still in scope and still
-	// has a binding, which is the same question the apply path asks. What
-	// comes back carries the binding's current RD and route targets.
-	resolved, err := p.guard.reconcileAdvertised(r)
-	if err != nil {
-		// Outside the scope -- it narrowed -- or without a binding, it
-		// waits; only a locator not registered yet is a retry's to notice.
-		if p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil || p.waitsForBinding(r) || !p.locatorMissing() {
-			return r, waitBinding, err
-		}
-		return r, waitNone, err
-	}
-	// The SID must still be one this plugin holds, and the behavior one it
-	// still claims: a plugin that released its local SID, or was
-	// re-registered without the claim, stops advertising the route on the
-	// next reconcile, the same bound the apply path applies.
-	resolved, err = owned.bind(resolved, p.composed, p.behaviors)
-	if err != nil {
-		if p.advertisedSIDOnce(r, liveSIDs) {
-			return r, waitSIDGone, err
-		}
-		return r, waitSID, err
-	}
-
-	// The RD comes off the binding verbatim, but the live keys were built
-	// from routes already canonicalized. An operator who spelled the
-	// binding's RD non-canonically (065000:0001 for 65000:1) would otherwise
-	// make every resolved key miss its live counterpart, so every route
-	// would look moved and flap on every reconcile. Canonicalize here so the
-	// keys agree and only a route that actually moved is treated as moved.
-	if resolved, err = p.advertise.canonicalize(resolved); err != nil {
-		return r, waitNone, err
-	}
-	// A route its binding made invalid (more route targets than a route
-	// carries) is left out before onePerKey, so it does not take a key from
-	// a valid route of another VRF, and fails, which is retried.
-	if _, err := normalizeAdvertised(resolved); err != nil {
-		return r, waitNone, err
-	}
-	return resolved, waitNone, nil
-}
-
-// waitsForBinding reports whether r names a VRF with no binding a route can
-// be originated under: none, a receive-only one, or one without an export
-// route target for r's family. A binding edit re-derives such a route.
-func (p *PluginOps) waitsForBinding(r AdvertisedRoute) bool {
-	if r.VRF == "" || p.guard == nil || p.guard.bindings == nil {
-		return false
-	}
-	b, ok := p.guard.bindings.Get(r.VRF)
-	return !ok || b.RD == "" || len(b.ExportRTsForFamily(r.Family)) == 0
-}
-
-// locatorMissing reports whether a locator the scope names is not
-// registered yet, which only a retry notices.
-func (p *PluginOps) locatorMissing() bool {
-	if p.guard == nil || p.guard.locators == nil {
-		return false
-	}
-	for _, name := range p.guard.scope.Locators {
-		if _, ok := p.guard.locators.Get(name); !ok {
-			return true
-		}
-	}
-	return false
-}
-
-// advertisedSIDOnce reports whether a route of r's prefix naming r's SID is
-// live (liveSIDs), or was advertised under the declaration and withdrawn for
-// its SID alone: a route whose SID left the plugin. A route that never went
-// out waits for the SID instead (the plugin's next local SID apply).
-func (p *PluginOps) advertisedSIDOnce(r AdvertisedRoute, liveSIDs map[string]struct{}) bool {
-	k := unownedKey(r)
-	if _, live := liveSIDs[k]; live {
-		return true
-	}
-	_, bound := p.advertiseSIDBound[k]
+func (p *PluginOps) advertisedSIDOnce(r AdvertisedRoute) bool {
+	_, bound := p.advertiseSIDBound[unownedKey(r)]
 	return bound
-}
-
-// liveSIDKeys is the owner's live routes by unownedKey: one
-// walk for a re-derivation, not one per route. Called with applyMu held.
-func (p *PluginOps) liveSIDKeys() map[string]struct{} {
-	return liveSIDKeysOf(p.advertise.routes(p.owner))
-}
-func liveSIDKeysOf(live []AdvertisedRoute) map[string]struct{} {
-	keys := make(map[string]struct{}, len(live))
-	for _, r := range live {
-		keys[unownedKey(r)] = struct{}{}
-	}
-	return keys
 }
 
 // withdrawnPrefixes counts what the plugin no longer originates at all, by
