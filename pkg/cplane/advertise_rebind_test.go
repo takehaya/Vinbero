@@ -1849,8 +1849,8 @@ func TestAnUnboundVRFsRouteGoesThoughTheNextOneFails(t *testing.T) {
 	}
 }
 
-// A drain re-derives nothing: an ADVERTISE route a newer composition replaced
-// is not moved to its binding's new RD by a drain of another route's SID.
+// ADVERTISE replaced the composition's 10.7 route. At the drain deadline
+// 10.8 loses its SID. Only 10.9 may follow the binding to the new RD.
 func TestADrainDoesNotMoveASupersededRoute(t *testing.T) {
 	p, f, sids := drainOps(t, map[string]string{"10.7.0.0/24": "self"})
 	route := func(prefix string, sid netip.Addr) *v1.PluginAdvertisedRoute {
@@ -1865,11 +1865,12 @@ func TestADrainDoesNotMoveASupersededRoute(t *testing.T) {
 	blue, _ := bindings.Get(testVRF)
 	blue.RD = "65000:77"
 	bindings.set(testVRF, blue)
-	_ = p.DrainLocalSIDs(t.Context(), f.clock.Add(drainDeadline))
-	for _, r := range p.advertise.LiveRoutes(p.owner) {
-		if r.RD == "65000:77" || r.Prefix == "10.8.0.0/24" {
-			t.Fatalf("after the drain the plugin originates %+v", p.advertise.LiveRoutes(p.owner))
-		}
+	if err := p.DrainLocalSIDs(t.Context(), f.clock.Add(drainDeadline)); err != nil {
+		t.Fatal(err)
+	}
+	live := p.advertise.LiveRoutes(p.owner)
+	if len(live) != 1 || live[0].Prefix != "10.9.0.0/24" || live[0].RD != blue.RD || live[0].SRv6SID != sids["kept"].String() {
+		t.Fatalf("after the drain the plugin originates %+v, want only 10.9 on the retained SID and current RD", live)
 	}
 }
 
