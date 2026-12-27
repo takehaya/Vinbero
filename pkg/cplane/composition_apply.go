@@ -115,6 +115,7 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 			if p.forward != nil && p.groups.unsure && p.groups.unsureCompositionSeq == p.forward.txn.seq && txn.seq > p.forward.txn.seq {
 				p.forward.abandoned = true
 				p.forwardPending.Store(false)
+				p.observeForwardingLocked()
 			}
 			p.outputFailure = err.Error()
 		}
@@ -324,6 +325,7 @@ func (p *PluginOps) discardForwardingLocked() {
 	p.forward = nil
 	p.serviceEntries = 0
 	p.forwardPending.Store(false)
+	p.observeForwardingLocked()
 }
 
 // A full refresh also follows changes to the host's forwarding identifiers.

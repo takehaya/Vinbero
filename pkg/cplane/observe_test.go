@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
 	selfview "github.com/takehaya/vinbero/sdk/go/cplane/observe"
@@ -573,5 +574,71 @@ func TestObservationStoppedWorker(t *testing.T) {
 		if !w.idle() || len(w.observe) != 0 || w.droppedCount() != 0 {
 			t.Fatalf("buffered=%v: submitted=%d processed=%d wakes=%d", buffered, w.submitted, w.processed, len(w.observe))
 		}
+	}
+}
+
+type pausedUplinkDelete struct {
+	*serviceFake
+	entered, release chan struct{}
+}
+
+func (f *pausedUplinkDelete) DeleteMupUplinkV4Owned(id uint32, ep string, teid uint32, bits uint8, owner bpf.OwnerTag) error {
+	close(f.entered)
+	<-f.release
+	return f.serviceFake.DeleteMupUplinkV4Owned(id, ep, teid, bits, owner)
+}
+
+func TestObservationDuringForwardingRefresh(t *testing.T) {
+	p, f := compositionOps(t)
+	o := observeForTest(p)
+	if err := putComposition(p, desiredComposition(1)); err != nil {
+		t.Fatal(err)
+	}
+	gate := &pausedUplinkDelete{f, make(chan struct{}), make(chan struct{})}
+	p.services.maps = gate
+	p.resolveMUPInstance = func(string) (uint32, error) { return 8, nil }
+	pl := &plugin{name: "p", ops: p, worker: o.worker, replayed: true}
+	m := &Manager{logger: p.logger}
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.ReconcileAdvertised(t.Context())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("refresh ended before the write: %v", err)
+	case <-gate.entered:
+	}
+	m.delivered(pl, &v1.PluginEventStatus{})
+	if !o.worker.caughtUp() {
+		t.Error("reported a failure before the write finished")
+	}
+	close(gate.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !o.worker.caughtUp() {
+		t.Fatal("successful refresh produced an observation")
+	}
+}
+
+// A host refresh can fall between a group commit and its first write, or
+// between attempts in a worker retry. Neither is a completed worker pass.
+func TestObservationRefreshLeavesWorkerResultsAlone(t *testing.T) {
+	p, _ := compositionOps(t)
+	o := observeForTest(p)
+	const kind = v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID
+	p.retrying = map[v1.PluginApplyKind]*applyTxn{kind: {kind: kind}}
+	p.groupDecl = map[string]*pendingGroup{"new": {}}
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !o.worker.caughtUp() {
+		t.Fatalf("host refresh published uncommitted results: %v", o.kinds)
+	}
+	p.retrying, p.groupDecl = nil, nil
+	p.observeKinds(false)
+	if !o.worker.caughtUp() {
+		t.Fatal("successful worker pass produced an observation")
 	}
 }

@@ -61,6 +61,10 @@ type observations struct {
 	active, start bool
 	replay        issues
 	pending       map[string]change
+
+	// The worker can hold a refused composition while a route pass is
+	// retrying an earlier one. Each reports only its own completed work.
+	heldComposition, forwardingFailed bool
 }
 
 type change struct{ before, after reason }
@@ -70,6 +74,10 @@ const observationDepth = 256
 func (o *observations) replace(part *issues, next issues) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.replaceLocked(part, next)
+}
+
+func (o *observations) replaceLocked(part *issues, next issues) {
 	old := *part
 	*part = next
 	if !o.active || o.start {
@@ -237,6 +245,9 @@ func (m *Manager) observeInstance(p *plugin, inst pluginInstance) {
 	}
 }
 
+// Only the worker samples pending declarations and groups, after the whole
+// batch or retry has finished. A concurrent route pass must not sample a
+// group waiting for its first apply or a retry between attempts.
 func (p *PluginOps) observeKinds(publish bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -248,14 +259,6 @@ func (p *PluginOps) observeKinds(publish bool) {
 	for k := range p.pending {
 		next[kindName(k)] = v1.PluginItemStatus_REASON_APPLY
 	}
-	// An external refresh can run between two retries. The worker
-	// samples again after it has finished the whole set.
-	for k := range p.retrying {
-		next[kindName(k)] = v1.PluginItemStatus_REASON_APPLY
-	}
-	if p.forwardPending.Load() {
-		next["composition"] = v1.PluginItemStatus_REASON_APPLY
-	}
 	if p.groupsLiveLocked() {
 		switch {
 		case len(p.groupDecl) != 0 || p.groupSweepDueLocked() || p.groupRefused != "" || p.groupFailure != "" || p.groupCleanupFailure != "":
@@ -264,16 +267,45 @@ func (p *PluginOps) observeKinds(publish bool) {
 			next["groups"] = v1.PluginItemStatus_REASON_GROUP_SIZE
 		}
 	}
-	o.replace(&o.kinds, next)
-	if publish {
-		o.mu.Lock()
-		if !o.active {
-			o.active, o.start = true, true
-			o.pending = make(map[string]change)
-			o.signalLocked()
-		}
-		o.mu.Unlock()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.heldComposition = next["composition"] != 0
+	if o.forwardingFailed {
+		next["composition"] = v1.PluginItemStatus_REASON_APPLY
 	}
+	o.replaceLocked(&o.kinds, next)
+	if publish && !o.active {
+		o.active, o.start = true, true
+		o.pending = make(map[string]change)
+		o.signalLocked()
+	}
+}
+
+// Called under applyMu after a forwarding pass or removal. A batch ending
+// during the writes continues to see the previous outcome.
+func (p *PluginOps) observeForwardingLocked() {
+	o := p.observations
+	if o == nil {
+		return
+	}
+	failed := p.forwardPending.Load()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.forwardingFailed == failed {
+		return
+	}
+	o.forwardingFailed = failed
+	if o.heldComposition {
+		return
+	}
+	next := issues{}
+	maps.Copy(next, o.kinds)
+	if failed {
+		next["composition"] = v1.PluginItemStatus_REASON_APPLY
+	} else {
+		delete(next, "composition")
+	}
+	o.replaceLocked(&o.kinds, next)
 }
 
 func (w *worker) logOversizedObservation() {

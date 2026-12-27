@@ -145,10 +145,8 @@ type routePass struct {
 // live paths as the next pass's declaration. A failed or held operation
 // can delay an update, but cannot make the worker forget its target.
 func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeCheck) (int, error) {
-	// A host edit can change forwarding without an event, a route change
-	// or a worker retry to report the composition's new status.
-	if mode == refreshHost && p.observations != nil {
-		defer p.observeKinds(false)
+	if p.observations != nil {
+		defer p.observeForwardingLocked()
 	}
 	if err := p.payRebuildWithdrawLocked(); err != nil {
 		return 0, err
