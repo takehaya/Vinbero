@@ -15,7 +15,7 @@ import (
 // Embed sources automatically so ordinary go build cannot reuse a stale generated
 // fingerprint. Tests are embedded by the globs but excluded from the digest.
 //
-//go:embed identity.go go.mod go.sum sdk/go/cplane/*.go sdk/go/cplane/*/*.go pkg/cplane/native/*.go
+//go:embed identity.go go.mod go.sum sdk/go/cplane/*.go sdk/go/cplane/*/*.go sdk/go/cplane/guest/query/*.go pkg/cplane/native/*.go
 var sources embed.FS
 
 // Source identifies the shared SDK, native adapter, dependency pins and compiler.
