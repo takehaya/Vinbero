@@ -1107,7 +1107,7 @@ func startBGPRuntime(
 	if err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
-	peerPlan, err := prepareBootBGPPeers(cfg, restarted, vin.GetResourceManager(), defaultBootAuthProber{}, lg)
+	peerPlan, err := prepareBootBGPPeers(cfg, restarted, vin.GetResourceManager(), policyPlan, defaultBootAuthProber{}, lg)
 	if err != nil {
 		return nil, fmt.Errorf("start BGP: %w", err)
 	}
@@ -1270,10 +1270,10 @@ func startBGPRuntime(
 			if rerr := srv.RestoreBGPRuntimeState(ctx); rerr != nil {
 				lg.Warn("restoring persisted operator BGP routes / MUP routes / SR policies", zap.Error(rerr))
 			}
-			if err := applyBootBGPPeersThenListen(ctx, bc.session, peerPlan, srv.BgpPeerServer(), buildBootGR(cfg, restarted)); err != nil {
+			if err := applyBootBGPPeersThenListen(ctx, bc.session, peerPlan, srv.BgpPeerServer(), buildBootGR(cfg, restarted), lg); err != nil {
 				return err
 			}
-			seedBootBGPPolicyServer(srv.BgpPolicyServer(), policyPlan)
+			seedBootBGPPolicyServer(srv.BgpPolicyServer(), policyPlan, srv.BgpPeerServer())
 			return nil
 		}, lg)
 	if stopAutoAdvertise != nil {

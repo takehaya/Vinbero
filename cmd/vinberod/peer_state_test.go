@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -130,9 +132,9 @@ func TestPrepareBootBGPPeers_FailClosedBeforeStartListening(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sess := &recordingBootSession{}
-			plan, err := prepareBootBGPPeers(tc.cfg, false, nil, tc.prober, zap.NewNop())
+			plan, err := prepareBootBGPPeers(tc.cfg, false, nil, nil, tc.prober, zap.NewNop())
 			if err == nil {
-				_ = applyBootBGPPeersThenListen(context.Background(), sess, plan, nil, nil)
+				_ = applyBootBGPPeersThenListen(context.Background(), sess, plan, nil, nil, zap.NewNop())
 				t.Fatalf("expected fail-closed boot error for %s, got nil", tc.name)
 			}
 			// Because prepareBootBGPPeers failed, StartListening was never reached.
@@ -186,7 +188,7 @@ func TestPrepareAndApplyBootBGPPeers_RestoresRuntimePeersBeforeListen(t *testing
 			Families: []string{"ipv6_unicast"},
 		}},
 	}}
-	plan, err := prepareBootBGPPeers(cfg, false, resMgr, fakeBootProber{}, zap.NewNop())
+	plan, err := prepareBootBGPPeers(cfg, false, resMgr, nil, fakeBootProber{}, zap.NewNop())
 	if err != nil {
 		t.Fatalf("prepareBootBGPPeers: %v", err)
 	}
@@ -196,7 +198,7 @@ func TestPrepareAndApplyBootBGPPeers_RestoresRuntimePeersBeforeListen(t *testing
 
 	sess := &recordingBootSession{}
 	peerSrv := server.NewBgpPeerServer(nil, resMgr, zap.NewNop())
-	if err := applyBootBGPPeersThenListen(context.Background(), sess, plan, peerSrv, nil); err != nil {
+	if err := applyBootBGPPeersThenListen(context.Background(), sess, plan, peerSrv, nil, zap.NewNop()); err != nil {
 		t.Fatalf("applyBootBGPPeersThenListen: %v", err)
 	}
 	want := []string{"keychain:kc-rt", "peer:192.0.2.2", "peer:192.0.2.10", "listen"}
@@ -238,7 +240,7 @@ func TestPrepareAndApplyBootBGPPeers_RestoresRuntimePeersBeforeListen(t *testing
 			Keys: []config.BGPTcpAoKeyConfig{{SendID: 1, ReceiveID: 1, Algorithm: "hmac-sha-1-96", MasterKeyRef: "file:" + keyPath}},
 		}},
 	}}
-	if _, err := prepareBootBGPPeers(cfgPromoteKC, false, reloaded, fakeBootProber{}, zap.NewNop()); err != nil {
+	if _, err := prepareBootBGPPeers(cfgPromoteKC, false, reloaded, nil, fakeBootProber{}, zap.NewNop()); err != nil {
 		t.Fatalf("prepareBootBGPPeers promoted keychain: %v", err)
 	}
 	reloaded2, err := netresource.NewResourceManager(statePath, zap.NewNop())
@@ -249,7 +251,7 @@ func TestPrepareAndApplyBootBGPPeers_RestoresRuntimePeersBeforeListen(t *testing
 		t.Fatalf("reloaded2 RuntimeTcpAoKeychains = %+v, want only kc-rt (kc-promoted pruned)", got)
 	}
 	// Removing kc-promoted from config on next boot must not resurrect its stale deleted.key ref.
-	if _, err := prepareBootBGPPeers(&config.Config{}, false, reloaded2, fakeBootProber{}, zap.NewNop()); err != nil {
+	if _, err := prepareBootBGPPeers(&config.Config{}, false, reloaded2, nil, fakeBootProber{}, zap.NewNop()); err != nil {
 		t.Fatalf("prepareBootBGPPeers after removing promoted keychain from config: %v", err)
 	}
 
@@ -267,7 +269,7 @@ func TestPrepareAndApplyBootBGPPeers_RestoresRuntimePeersBeforeListen(t *testing
 			Families: []string{"ipv4_unicast"},
 		}},
 	}}
-	planMapped, err := prepareBootBGPPeers(cfgMapped, false, reloaded2, fakeBootProber{}, zap.NewNop())
+	planMapped, err := prepareBootBGPPeers(cfgMapped, false, reloaded2, nil, fakeBootProber{}, zap.NewNop())
 	if err != nil {
 		t.Fatalf("prepareBootBGPPeers mapped: %v", err)
 	}
@@ -349,7 +351,7 @@ func TestPrepareAndApplyBootBGPPeers_PeerGroupsUnnumberedAndDynamicOrder(t *test
 		}},
 	}}
 
-	plan, err := prepareBootBGPPeers(cfg, false, resMgr, fakeBootProber{}, zap.NewNop())
+	plan, err := prepareBootBGPPeers(cfg, false, resMgr, nil, fakeBootProber{}, zap.NewNop())
 	if err != nil {
 		t.Fatalf("prepareBootBGPPeers: %v", err)
 	}
@@ -362,7 +364,7 @@ func TestPrepareAndApplyBootBGPPeers_PeerGroupsUnnumberedAndDynamicOrder(t *test
 
 	sess := &recordingBootSession{}
 	peerSrv := server.NewBgpPeerServer(nil, resMgr, zap.NewNop())
-	if err := applyBootBGPPeersThenListen(context.Background(), sess, plan, peerSrv, nil); err != nil {
+	if err := applyBootBGPPeersThenListen(context.Background(), sess, plan, peerSrv, nil, zap.NewNop()); err != nil {
 		t.Fatalf("applyBootBGPPeersThenListen: %v", err)
 	}
 
@@ -407,12 +409,12 @@ func TestPrepareAndApplyBootBGPPeers_PeerGroupsUnnumberedAndDynamicOrder(t *test
 			PeerGroup: "pg-open",
 		}},
 	}}
-	if _, err := prepareBootBGPPeers(badCfg, false, nil, fakeBootProber{}, zap.NewNop()); err == nil {
+	if _, err := prepareBootBGPPeers(badCfg, false, nil, nil, fakeBootProber{}, zap.NewNop()); err == nil {
 		t.Fatal("expected fail-closed preflight error for open-import dynamic neighbor")
 	}
 
-	// Verify boot preflight catches member/group auth conflicts for both config
-	// peers and saved runtime peers whose config peer group auth was edited.
+	// A saved runtime peer whose config peer group auth was edited is left
+	// pending with the conflict as its reason; the start goes on.
 	md5KeyPath := filepath.Join(dir, "boot-md5.key")
 	aoKeyPath := filepath.Join(dir, "boot-ao.key")
 	if err := os.WriteFile(md5KeyPath, []byte("boot-md5-secret\n"), 0o600); err != nil {
@@ -456,8 +458,15 @@ func TestPrepareAndApplyBootBGPPeers_PeerGroupsUnnumberedAndDynamicOrder(t *test
 			},
 		}},
 	}}
-	if _, err := prepareBootBGPPeers(editedCfg, false, conflictRes, fakeBootProber{}, zap.NewNop()); err == nil || !strings.Contains(err.Error(), "conflicts with peer group") {
-		t.Fatalf("prepareBootBGPPeers saved runtime peer vs edited config group = %v, want auth conflict error", err)
+	conflictPlan, err := prepareBootBGPPeers(editedCfg, false, conflictRes, nil, fakeBootProber{}, zap.NewNop())
+	if err != nil {
+		t.Fatalf("prepareBootBGPPeers saved runtime peer vs edited config group = %v, want the peer pending", err)
+	}
+	if r := conflictPlan.pendingPeers["198.51.100.77"]; !strings.Contains(r, "conflicts with peer group") {
+		t.Fatalf("pending reason = %q, want the auth conflict", r)
+	}
+	if len(conflictPlan.allPeers) != 0 || len(conflictPlan.runtimePeers) != 1 {
+		t.Fatalf("allPeers = %v, runtimePeers = %v; want the peer kept as a record only", conflictPlan.allPeers, conflictPlan.runtimePeers)
 	}
 }
 
@@ -514,7 +523,7 @@ bgp:
 		t.Fatal(err)
 	}
 	core, logs := observer.New(zap.WarnLevel)
-	plan, err := prepareBootBGPPeers(cfg, false, nil, fakeBootProber{}, zap.New(core))
+	plan, err := prepareBootBGPPeers(cfg, false, nil, nil, fakeBootProber{}, zap.New(core))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -555,7 +564,7 @@ bgp:
 		t.Fatal(err)
 	}
 	core, logs := observer.New(zap.WarnLevel)
-	if _, err := prepareBootBGPPeers(cfg, false, store, fakeBootProber{}, zap.New(core)); err != nil {
+	if _, err := prepareBootBGPPeers(cfg, false, store, nil, fakeBootProber{}, zap.New(core)); err != nil {
 		t.Fatal(err)
 	}
 	if logs.Len() != 3 {
@@ -621,5 +630,177 @@ func TestRuntimePeerPresenceKeys(t *testing.T) {
 				t.Errorf("restored %s as %+v", data, got)
 			}
 		})
+	}
+}
+
+// Peers, peer groups and dynamic neighbors saved from the API that name a
+// peer group, a keychain, a family or a policy the config no longer has do
+// not stop the start: each is left out pending with its reason, stays in the
+// state file, and is added at the first start that has what it names.
+func TestPrepareBootBGPPeers_SavedRecordsNamingWhatIsGoneWaitPending(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	state := `{"vrfs":[],"bridges":[],
+"runtime_bgp_peer_groups":[
+ {"name":"rt-group","peer_asn":65003,"families":["vpnv4"],"import_policies":["gone-policy"]},
+ {"name":"rt-kept","peer_asn":65004,"families":["vpnv4"],"import_policies":["kept-policy"]}],
+"runtime_bgp_peers":[
+ {"neighbor":"2001:db8::2","peer_group":"rr-clients","families":["vpnv4"]},
+ {"neighbor":"2001:db8::3","peer_asn":65000,"families":["zz_gone_opaque"]},
+ {"neighbor":"2001:db8::4","peer_asn":65000,"families":["vpnv4"],"auth":{"mode":"tcp_ao","tcp_ao_keychain":"kc-gone","tcp_ao_send_id":1}},
+ {"neighbor":"2001:db8::5","peer_group":"rt-group"}],
+"runtime_bgp_dynamic_neighbors":[
+ {"prefix":"2001:db8:1::/64","peer_group":"rr-clients","allow_open_import":true},
+ {"prefix":"2001:db8:2::/64","peer_group":"rt-group"}]}`
+	if err := os.WriteFile(path, []byte(state), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	load := func() *netresource.ResourceManager {
+		t.Helper()
+		res, err := netresource.NewResourceManager(path, zap.NewNop())
+		if err != nil {
+			t.Fatalf("state file refused: %v", err)
+		}
+		return res
+	}
+	const head = "internal:\n  devices: [lo]\nbgp:\n  global: {local_asn: 65000, router_id: 10.0.0.1}\n"
+	cfg, err := config.Load(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policies := &bootBGPPolicyPlan{allPolicies: []bgp.RoutePolicy{{Name: "kept-policy"}}}
+	core, logs := observer.New(zap.WarnLevel)
+	plan, err := prepareBootBGPPeers(cfg, false, load(), policies, fakeBootProber{}, zap.New(core))
+	if err != nil {
+		t.Fatalf("the start stops: %v", err)
+	}
+	for key, want := range map[string]string{
+		"2001:db8::2": `peer group "rr-clients"`,
+		"2001:db8::3": "zz_gone_opaque",
+		"2001:db8::4": `"kc-gone"`,
+		"2001:db8::5": `peer group "rt-group" is pending`,
+	} {
+		if got := plan.pendingPeers[key]; !strings.Contains(got, want) {
+			t.Errorf("pending reason of peer %s = %q, want it to name %s", key, got, want)
+		}
+	}
+	if got := plan.pendingPeerGroups["rt-group"]; !strings.Contains(got, `"gone-policy"`) {
+		t.Errorf("pending reason of rt-group = %q, want the missing policy", got)
+	}
+	for prefix, want := range map[string]string{"2001:db8:1::/64": `"rr-clients"`, "2001:db8:2::/64": `"rt-group" is pending`} {
+		if got := plan.pendingDynamicNeighbors[prefix]; !strings.Contains(got, want) {
+			t.Errorf("pending reason of range %s = %q, want it to name %s", prefix, got, want)
+		}
+	}
+	if len(plan.allPeers)+len(plan.allDynamicNeighbors) != 0 || len(plan.allPeerGroups) != 1 || plan.allPeerGroups[0].Name != "rt-kept" {
+		t.Errorf("the speaker gets %v %v %v, want only rt-kept, whose policy is installed", plan.allPeers, plan.allPeerGroups, plan.allDynamicNeighbors)
+	}
+	if len(plan.runtimePeers) != 4 || len(plan.runtimePeerGroups) != 2 || len(plan.runtimeDynamicNeighbors) != 2 {
+		t.Errorf("runtime records %d/%d/%d, want all 4/2/2 kept for the state file", len(plan.runtimePeers), len(plan.runtimePeerGroups), len(plan.runtimeDynamicNeighbors))
+	}
+	if n := logs.FilterMessageSnippet("pending").Len(); n != 7 {
+		t.Errorf("%d pending warnings, want one per record (7)", n)
+	}
+	if res := load(); len(res.RuntimeBgpPeers()) != 4 || len(res.RuntimeBgpPeerGroups()) != 2 || len(res.RuntimeBgpDynamicNeighbors()) != 2 {
+		t.Errorf("the state file lost records: %+v %+v %+v", res.RuntimeBgpPeers(), res.RuntimeBgpPeerGroups(), res.RuntimeBgpDynamicNeighbors())
+	}
+
+	// The next start that has the peer group finds its member and range.
+	cfg, err = config.Load(head + "  peer_groups:\n    - {name: rr-clients, peer_asn: 65000, families: [vpnv4]}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err = prepareBootBGPPeers(cfg, false, load(), nil, fakeBootProber{}, zap.NewNop())
+	if err != nil {
+		t.Fatalf("start with the group back: %v", err)
+	}
+	if _, pending := plan.pendingPeers["2001:db8::2"]; pending {
+		t.Error("the peer of rr-clients is still pending with its group back")
+	}
+	if _, pending := plan.pendingDynamicNeighbors["2001:db8:1::/64"]; pending {
+		t.Error("the range of rr-clients is still pending with its group back")
+	}
+}
+
+// Merging has already removed configuration-owned keys from the saved
+// list. Filtering must inspect each saved key once and no config keys.
+func TestWithoutPendingChecksOnlyRuntimeKeys(t *testing.T) {
+	for _, n := range []int{64, 128} {
+		cfg, saved := make([]int, n), make([]int, n)
+		pending := make(map[int]string, n)
+		for i := range n {
+			cfg[i], saved[i] = i, n+i
+			pending[n+i] = "gone"
+		}
+		calls := 0
+		got := withoutPending(cfg, saved, pending, func(k int) int {
+			calls++
+			return k
+		})
+		if calls != n || !slices.Equal(got, cfg) {
+			t.Fatalf("%d pending and %d config records: %d key checks, result %v", n, n, calls, got)
+		}
+	}
+}
+
+// A start without pending records makes its lists as it did before saved
+// records could wait: no key of a saved record is computed for nothing, and
+// no hold or range check allocates.
+func TestBootWithoutPendingRecordsLooksNothingUp(t *testing.T) {
+	var runtime []bgp.PeerConfig
+	for i := 1; i <= 64; i++ {
+		runtime = append(runtime, bgp.PeerConfig{Neighbor: netip.AddrFrom4([4]byte{192, 0, 2, byte(i)}).String()})
+	}
+	plan := &bootBGPPeerPlan{runtimePeers: runtime}
+	sess := &recordingPolicyBootSession{}
+	ctx, lg := context.Background(), zap.NewNop()
+	allocs := testing.AllocsPerRun(10, func() {
+		plan.holdPendingPeers()
+		_ = addBootHolds(ctx, sess, plan.holds, lg)
+		_ = server.RangeCoverReason("192.0.2.0/24", plan.pendingDynamicNeighbors, plan.unheldPeers)
+	})
+	if allocs != 0 || len(sess.events) != 0 || len(plan.holds) != 0 {
+		t.Errorf("holds without pending peers: %v allocations, events %v, holds %v; want none", allocs, sess.events, plan.holds)
+	}
+	all := withoutPending(nil, runtime, map[string]string(nil), func(bgp.PeerConfig) string {
+		t.Fatal("key computed without pending records")
+		return ""
+	})
+	if len(all) != len(runtime) {
+		t.Errorf("all peers = %d, want %d", len(all), len(runtime))
+	}
+}
+
+// When the neighbor that holds a pending record's address cannot be added,
+// each dynamic neighbor range that covers the address waits, as does each
+// range that covers a pending range, with the reason; the other ranges are
+// added.
+func TestRangesCoveringWhatAPendingRecordClosesWait(t *testing.T) {
+	plan := &bootBGPPeerPlan{
+		holds: []bgp.PeerConfig{heldAddressHold("192.0.2.21", 65000)},
+		allDynamicNeighbors: []bgp.DynamicNeighborConfig{
+			{Prefix: "192.0.2.0/24", PeerGroup: "g"},
+			{Prefix: "192.0.2.128/25", PeerGroup: "g"},
+			{Prefix: "198.51.100.0/24", PeerGroup: "g"},
+		},
+		pendingDynamicNeighbors: map[string]string{"198.51.100.16/28": `peer group "gone" is neither in the config nor saved from the API`},
+	}
+	sess := &recordingPolicyBootSession{failHolds: true}
+	core, logs := observer.New(zap.WarnLevel)
+	if err := applyBootBGPPeersThenListen(context.Background(), sess, plan, nil, nil, zap.New(core)); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"peer-down-failed:192.0.2.21", "dynamic:192.0.2.128/25@g", "listen"}; !slices.Equal(sess.events, want) {
+		t.Errorf("boot %v, want %v", sess.events, want)
+	}
+	for prefix, want := range map[string]string{"192.0.2.0/24": "it covers 192.0.2.21", "198.51.100.0/24": "range 198.51.100.16/28"} {
+		if got := plan.pendingDynamicNeighbors[prefix]; !strings.Contains(got, want) {
+			t.Errorf("reason of the range %s = %q, want it to name %s", prefix, got, want)
+		}
+	}
+	if _, ok := plan.unheldPeers["192.0.2.21"]; !ok {
+		t.Errorf("unheld peers %v, want 192.0.2.21", plan.unheldPeers)
+	}
+	if n := logs.FilterMessageSnippet("range waits").Len(); n != 2 {
+		t.Errorf("%d warnings of a waiting range, want 2", n)
 	}
 }

@@ -140,6 +140,11 @@ message BgpRoutePolicy {
   string name = 1;
   repeated BgpPolicyStatement statements = 2;
   bool config_owned = 3;
+  // Output only: set for a policy saved from the API that the start did not
+  // install, because it names a defined set or a family the start did not
+  // find. It is kept in the state file and installed at the first start that
+  // finds them; BgpPolicyPut replaces it and installs it now.
+  optional string pending_reason = 4;
 }
 
 message BgpPolicyAssignment {
@@ -149,6 +154,11 @@ message BgpPolicyAssignment {
   repeated string policies = 3;
   BgpRouteDisposition default_action = 4;
   bool config_owned = 5;
+  // Output only: set for an assignment saved from the API that the start did
+  // not apply, because it names a policy that is missing or pending. It is
+  // kept in the state file and applied at the first start that installs its
+  // policies; BgpPolicyAssignmentSet replaces it and applies it now.
+  optional string pending_reason = 6;
 }
 
 message BgpDefinedSetPutRequest {

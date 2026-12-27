@@ -712,6 +712,9 @@ func (m *Manager) BindingByRD(rd string) (Binding, bool) {
 		return Binding{}, false
 	}
 	for name := range names {
+		if m.index.keys[name].waiting {
+			return Binding{}, false
+		}
 		return m.StampSaved(m.bindings[name]), true
 	}
 	return Binding{}, false

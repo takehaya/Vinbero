@@ -282,6 +282,11 @@ func printBgpPeerGroupsTable(groups []*v1.BgpPeerGroupConfig) {
 		})
 	}
 	printTable(headers, rows)
+	for _, pg := range groups {
+		if r := pg.GetPendingReason(); r != "" {
+			fmt.Printf("pending peer group %s: %s\n", pg.GetName(), r)
+		}
+	}
 }
 
 func printBgpDynamicNeighborsTable(neighbors []*v1.BgpDynamicNeighborConfig) {
@@ -301,4 +306,9 @@ func printBgpDynamicNeighborsTable(neighbors []*v1.BgpDynamicNeighborConfig) {
 		})
 	}
 	printTable(headers, rows)
+	for _, dn := range neighbors {
+		if r := dn.GetPendingReason(); r != "" {
+			fmt.Printf("pending dynamic neighbor %s: %s\n", dn.GetPrefix(), r)
+		}
+	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"go.uber.org/zap"
 
@@ -22,6 +23,16 @@ type bootBGPPolicyPlan struct {
 	configAssignments  []bgp.PolicyAssignment
 	runtimeAssignments []bgp.PolicyAssignment
 	allAssignments     []bgp.PolicyAssignment
+	// pendingPolicies and pendingAssignments give, by key, the reason for
+	// each policy or assignment saved from the API that this start does not
+	// install because it names something the start does not have
+	// (pendRuntimeRecords). Such a record stays in the runtime list, so the
+	// state file keeps it, and is not in the all list.
+	pendingPolicies    map[string]string
+	pendingAssignments map[bgp.PolicyAssignmentKey]string
+	// heldPeers gives, by address, the reasons of the pending assignments of
+	// a peer address that the start keeps closed (pendAssignments).
+	heldPeers map[string]string
 }
 
 type bootPolicySession interface {
@@ -31,8 +42,10 @@ type bootPolicySession interface {
 }
 
 // prepareBootBGPPolicies merges config-owned and state.json runtime BGP route
-// policies, validates the complete merged DAG before the BGP speaker starts
-// listening, and prunes any runtime items promoted to config.
+// policies, leaves out as pending the saved ones that name something this
+// start does not have (pendRuntimeRecords), validates the rest of the merged
+// DAG before the BGP speaker starts listening, and prunes any runtime items
+// promoted to config.
 func prepareBootBGPPolicies(
 	cfg *config.Config,
 	resMgr *netresource.ResourceManager,
@@ -76,11 +89,10 @@ func prepareBootBGPPolicies(
 		allDefinedSets:     append(append([]bgp.DefinedSet(nil), cfgSets...), rtSets...),
 		configPolicies:     cfgPolicies,
 		runtimePolicies:    rtPols,
-		allPolicies:        append(append([]bgp.RoutePolicy(nil), cfgPolicies...), rtPols...),
 		configAssignments:  cfgAssignments,
 		runtimeAssignments: rtAssigns,
-		allAssignments:     append(append([]bgp.PolicyAssignment(nil), cfgAssignments...), rtAssigns...),
 	}
+	plan.pendRuntimeRecords(lg)
 	if err := validateBootPolicyDAG(plan); err != nil {
 		return nil, err
 	}
@@ -89,6 +101,118 @@ func prepareBootBGPPolicies(
 		return nil, err
 	}
 	return plan, nil
+}
+
+// pendRuntimeRecords leaves out of the start the policies and assignments
+// saved from the API that name something this start does not have: a
+// defined set or a family (an opaque family no longer in the config) for a
+// policy, a missing or pending policy for an assignment, which lets nothing
+// through in the meantime (pendAssignments). Such a record was valid when it
+// was saved; it is kept in the state file, warned about once here, shown
+// pending by BgpPolicyService and installed at the first start that has what
+// it names. Records of the config are not checked here: the config refers
+// only to its own sets and policies, checked when it loads. The work is one
+// pass over the saved records.
+func (plan *bootBGPPolicyPlan) pendRuntimeRecords(lg *zap.Logger) {
+	if len(plan.runtimePolicies)+len(plan.runtimeAssignments) == 0 {
+		plan.allPolicies = withoutPending[bgp.RoutePolicy, string](plan.configPolicies, nil, nil, nil)
+		plan.allAssignments = withoutPending[bgp.PolicyAssignment, bgp.PolicyAssignmentKey](plan.configAssignments, nil, nil, nil)
+		return
+	}
+	setIdx := make(map[bgp.DefinedSetKey]struct{}, len(plan.allDefinedSets))
+	for _, ds := range plan.allDefinedSets {
+		setIdx[bgp.DefinedSetKey{Type: ds.Type, Name: ds.Name}] = struct{}{}
+	}
+	for _, p := range plan.runtimePolicies {
+		if reason := runtimePolicyPendingReason(p, setIdx); reason != "" {
+			markPending(&plan.pendingPolicies, p.Name, reason)
+		}
+	}
+	plan.allPolicies = withoutPending(plan.configPolicies, plan.runtimePolicies, plan.pendingPolicies, func(p bgp.RoutePolicy) string { return p.Name })
+	warnPendingRuntimeRecords("BGP route policy", "policy", plan.pendingPolicies, lg)
+	plan.pendAssignments(lg)
+}
+
+// pendAssignments leaves pending each saved assignment that names a policy
+// this start does not install. What the missing policy let through is not
+// known, so the start lets nothing through in its place, even for a saved
+// default action of accept. An assignment of one peer address keeps that
+// address closed (heldPeers, bootBGPPeerPlan.holdPeers). A global one, and
+// one of a link-local address, is replaced by an assignment of no policy with a default action of reject
+// (server.PendingAssignmentRejects), which GoBGP applies to every peer that
+// would have used the saved one. Either lasts until a start has the
+// policies, or the assignment is replaced or deleted. The saved assignment
+// stays as it is in the state file.
+func (plan *bootBGPPolicyPlan) pendAssignments(lg *zap.Logger) {
+	installed := plan.installedPolicyNames()
+	var rejects []bgp.PolicyAssignment
+	for _, a := range plan.runtimeAssignments {
+		var missing, reasons []string
+		for _, name := range a.Policies {
+			if _, ok := installed[name]; !ok {
+				missing = append(missing, name)
+				reasons = append(reasons, missingPolicyReason(name, plan.pendingPolicies))
+			}
+		}
+		if len(missing) == 0 {
+			continue
+		}
+		closed := fmt.Sprintf("peer %s is administratively down and no dynamic neighbor range admits it", a.Target)
+		reject := server.PendingAssignmentRejects(a.Key())
+		if reject {
+			closed = fmt.Sprintf("every %s route that the assignment applies to is rejected", a.Direction)
+			rejects = append(rejects, server.PendingAssignmentReject(a.Key()))
+		}
+		reason := fmt.Sprintf("%s policy assignment of %s is pending (%s), so %s. Restore missing policies in the config or through the API and restart vinberod, or set or delete the assignment",
+			a.Direction, a.Target, strings.Join(reasons, "; "), closed)
+		if !reject {
+			markPending(&plan.heldPeers, a.Target, "")
+		}
+		markPending(&plan.pendingAssignments, a.Key(), reason)
+		lg.Warn("BGP policy assignment saved from the API names a policy this start does not have; it is kept in the state file and lets nothing through until a start has the policy, or the assignment is replaced or deleted",
+			zap.String("target", a.Target), zap.String("direction", string(a.Direction)),
+			zap.Strings("missing_policies", missing), zap.String("reason", reason))
+	}
+	for target := range plan.heldPeers {
+		plan.heldPeers[target] = server.HeldPeerReason(plan.pendingAssignments, target)
+	}
+	plan.allAssignments = append(withoutPending(plan.configAssignments, plan.runtimeAssignments, plan.pendingAssignments, bgp.PolicyAssignment.Key), rejects...)
+}
+
+func runtimePolicyPendingReason(p bgp.RoutePolicy, setIdx map[bgp.DefinedSetKey]struct{}) string {
+	var families []bgp.Family
+	for _, st := range p.Statements {
+		families = append(families, st.Conditions.Families...)
+	}
+	if reason := unknownFamiliesReason(families); reason != "" {
+		return reason
+	}
+	for _, ref := range p.ReferencedDefinedSets() {
+		if _, ok := setIdx[ref]; !ok {
+			return fmt.Sprintf("%s defined set %q is neither in the config nor saved from the API", ref.Type, ref.Name)
+		}
+	}
+	return ""
+}
+
+func missingPolicyReason(name string, pendingPolicies map[string]string) string {
+	if _, ok := pendingPolicies[name]; ok {
+		return fmt.Sprintf("policy %q is pending", name)
+	}
+	return fmt.Sprintf("policy %q is neither in the config nor saved from the API", name)
+}
+
+// installedPolicyNames names the policies applyBootBGPPolicies installs, the
+// ones a peer group may name. A nil plan installs none.
+func (plan *bootBGPPolicyPlan) installedPolicyNames() map[string]struct{} {
+	if plan == nil {
+		return nil
+	}
+	out := make(map[string]struct{}, len(plan.allPolicies))
+	for _, p := range plan.allPolicies {
+		out[p.Name] = struct{}{}
+	}
+	return out
 }
 
 // warnUnmatchableBootPolicies logs one warning per defined set or policy, from
@@ -135,7 +259,10 @@ func applyBootBGPPolicies(ctx context.Context, session bootPolicySession, plan *
 	return nil
 }
 
-func seedBootBGPPolicyServer(policySrv *server.BgpPolicyServer, plan *bootBGPPolicyPlan) {
+// seedBootBGPPolicyServer gives policySrv the records of the start. peerSrv
+// opens the address of a pending assignment of one peer when it is set or
+// deleted.
+func seedBootBGPPolicyServer(policySrv *server.BgpPolicyServer, plan *bootBGPPolicyPlan, peerSrv *server.BgpPeerServer) {
 	if policySrv == nil || plan == nil {
 		return
 	}
@@ -144,6 +271,11 @@ func seedBootBGPPolicyServer(policySrv *server.BgpPolicyServer, plan *bootBGPPol
 		plan.configPolicies, plan.runtimePolicies,
 		plan.configAssignments, plan.runtimeAssignments,
 	)
+	var updateHeld func(context.Context, string, string) error
+	if peerSrv != nil {
+		updateHeld = peerSrv.UpdateHeldPeer
+	}
+	policySrv.SeedPendingBootState(plan.pendingPolicies, plan.pendingAssignments, updateHeld)
 }
 
 func configPolicySpecs(cfg config.BGPConfig) ([]bgp.DefinedSet, []bgp.RoutePolicy, []bgp.PolicyAssignment, error) {
@@ -371,16 +503,25 @@ func managedToDefinedSet(rec netresource.ManagedBgpDefinedSet) (bgp.DefinedSet, 
 	}).Normalize()
 }
 
+// managedToRoutePolicy converts a saved policy. A family this run does not
+// know is kept as saved and not checked, so the policy can wait as pending
+// (pendRuntimeRecords); the rest is normalized and checked.
 func managedToRoutePolicy(rec netresource.ManagedBgpRoutePolicy) (bgp.RoutePolicy, error) {
 	stmts := make([]bgp.PolicyStatement, len(rec.Statements))
+	var unknown []string
 	for i, st := range rec.Statements {
 		stmts[i] = bgp.PolicyStatement{
 			Name:       st.Name,
 			Conditions: managedToConditions(st.Conditions),
 			Actions:    managedToActions(st.Actions),
 		}
+		for _, f := range stmts[i].Conditions.Families {
+			if !f.Valid() {
+				unknown = append(unknown, string(f))
+			}
+		}
 	}
-	return (bgp.RoutePolicy{Name: rec.Name, Statements: stmts}).Normalize()
+	return (bgp.RoutePolicy{Name: rec.Name, Statements: stmts}).NormalizeWithOpaque(unknown)
 }
 
 func managedToConditions(c netresource.ManagedBgpPolicyConditions) bgp.PolicyConditions {
