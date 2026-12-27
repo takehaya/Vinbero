@@ -2474,13 +2474,13 @@ name no sources, except map declarations and SR Policies, and keeps the groups f
 
 | output | trap | input loss | re-registration | unregister | daemon restart |
 |---|---|---|---|---|---|
-| headend entry of a full set | kept; the new instance declares it again | none: a plugin without an input policy has no input loss, and a queue overflow is repaired by a snapshot replay | kept until the new instance's first full declaration leaves it out; there is no timer | deleted after the advertisements and before the local SIDs | kept with `pin_maps` and graceful restart; the hold after settlement is 5 seconds or T_stale, or ends at the first complete declaration |
+| headend entry of a full set | kept; the new instance declares it again | none: a plugin without an input policy has no input loss, and a queue overflow is repaired by a snapshot replay | kept until the new instance's first full declaration leaves it out; there is no timer | deleted after the advertisements and before the local SIDs | kept with `pin_maps` and graceful restart; the hold after settlement is 5 seconds, or ends at the first complete declaration |
 | group with a key | kept; a group the replay has not reached goes after T_stale under `KEEP`, at once under `REMOVE` and `STRICT` | `KEEP`: affected groups forward for T_stale, then go; `REMOVE`: affected groups go at once; `STRICT`: every group goes at once | inherited with its sources if the registration is unchanged; otherwise kept until `groups_complete` or the deadline | deleted | kept as a restored group only for a plugin the store marks as having declared keyed groups |
 | composition: headend, MUP uplink, EVPN FDB entry and peer | deleted with the other outputs that name no sources, and declared again in the replay | deleted under all three modes; an EVPN entry kept from before a restart waits for its deadline under `KEEP` | kept until a composition declares it or the deadline | deleted | EVPN entries kept with graceful restart; the headend only as restored groups; MUP uplinks not restored |
 | advertisement | deleted | withdrawn under `KEEP`, deleted at once under `REMOVE` and `STRICT` | kept until a set or a composition declares it or the deadline; withdrawn at registration if the new scope or claim does not allow it | withdrawn first | not restored; the declarations advertise again |
-| SR Policy candidate | kept until the replacement declares its set or the deadline | removed by the input cleanup | kept until an accepted set or the deadline | removed | not restored on a cold start; with graceful restart the valid candidates are put back before the sweep |
+| SR Policy candidate | kept until the replacement declares its set or the deadline | removed by the input cleanup | kept until an accepted set or the deadline | removed | not restored on a cold start; with graceful restart the stored candidates are put back before the sweep, all of them or none |
 | local SID | deleted after the groups | released after every other deletion | kept in scope and taken over in place; removed if not declared within the hold | released after the headend, before the map rows | restored from the inventory and taken over in place |
-| private map declaration | kept; a replacement must restate it before the deadline | declared and held rows removed after the dispatch entries and local SIDs | a replacement must restate each inherited map before the deadline | removed after the dispatch entries and local SIDs | not restored; when the plugin declares again, the host reads the map and writes only the difference |
+| private map declaration | kept; a replacement must restate it before the deadline | declared and held rows removed after the dispatch entries and local SIDs | a replacement must restate each inherited map before the deadline | removed after the dispatch entries and local SIDs | the pinned rows are adopted: with graceful restart they are held until a complete declaration or 5 seconds after the decision; the declaration is diffed against the map and only the difference is written |
 | published set | `stale` until the next declaration | `pending`: the cleanup clears the set | kept for at most 5 seconds or T_stale, then `pending` | `absent` | `pending`; only the registration survives |
 
 ### Registering a running plugin again
@@ -2912,8 +2912,9 @@ it does not evict what is already there.
 Some limits are not settings. One declaration holds 4,096 to 131,072 entries and is bounded in
 decoded size as described in [the registration as seen by a plugin](#the-registration-as-seen-by-a-plugin).
 All plugins together can hold 1,024 ECMP groups on the node, including groups pending removal.
-One publication topic holds 65,536 keys even with a higher quota. Entries kept only for graceful
-restart are exempt from `quotas.max_headend_entries`. The input policy has its own bounds
+One publication topic holds 65,536 keys even with a higher quota, and an SR Policy set holds at most
+1,024 candidates, restored ones included. Entries kept only for graceful restart are exempt from
+`quotas.max_headend_entries`. The input policy has its own bounds
 ([Limits of the input policy](#limits-of-the-input-policy)).
 
 ## Known limitations

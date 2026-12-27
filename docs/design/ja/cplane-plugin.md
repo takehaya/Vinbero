@@ -2440,13 +2440,13 @@ input policy を持つ plugin では、復旧できる trap は map の宣言と
 
 | 出力 | trap | 入力の喪失 | 再登録 | 登録の解除 | daemon の再起動 |
 |---|---|---|---|---|---|
-| 全量宣言の headend entry | 残る。新しい instance が宣言し直す | 無い。input policy を持たない plugin なので入力の喪失がなく、queue の溢れは snapshot replay で直す | 新しい instance の最初の全量宣言が外すまで残る。期限は無い | 広告の後、local SID の前に消える | `pin_maps` と graceful restart で残る。同期が決まってからの保留は 5 秒か T_stale で、最初の完全な宣言で終わる |
+| 全量宣言の headend entry | 残る。新しい instance が宣言し直す | 無い。input policy を持たない plugin なので入力の喪失がなく、queue の溢れは snapshot replay で直す | 新しい instance の最初の全量宣言が外すまで残る。期限は無い | 広告の後、local SID の前に消える | `pin_maps` と graceful restart で残る。同期が決まってからの保留は 5 秒で、最初の完全な宣言で終わる |
 | key を持つ group | 残る。replay が届いていない group は `KEEP` なら T_stale の後に、`REMOVE` と `STRICT` ならすぐに消える | `KEEP`: 影響を受けた group は T_stale の間転送し、その後消える。`REMOVE`: すぐ消える。`STRICT`: すべての group がすぐ消える | 登録が変わっていなければ source ごと引き継ぐ。それ以外は `groups_complete` か期限まで残る | 消える | 前回の run で key を持つ group を宣言した印がある plugin だけ、復元した group として残る |
 | composition: headend、MUP の uplink、EVPN の FDB entry と peer | source を挙げないほかの出力と一緒に消え、replay で宣言し直す | 3 つのどれでも消える。再起動の前から残した EVPN の entry は `KEEP` なら期限まで待つ | composition が宣言するか期限が来るまで残る | 消える | EVPN の entry は graceful restart で残る。headend は復元した group としてだけ残る。MUP の uplink は戻らない |
 | 広告 | 消える | `KEEP` なら withdraw、`REMOVE` と `STRICT` ならすぐ消える | 集合か composition が宣言するか期限が来るまで残る。新しい scope か claim が許さない経路は登録時に withdraw する | 最初に withdraw する | 戻らない。宣言で広告し直す |
-| SR Policy の candidate | 差し替えの instance が集合を宣言するか期限が来るまで残る | 入力の cleanup で消える | 受け付けた集合か期限まで残る | 消える | 通常の起動では戻らない。graceful restart では有効な candidate を掃除の前に戻す |
+| SR Policy の candidate | 差し替えの instance が集合を宣言するか期限が来るまで残る | 入力の cleanup で消える | 受け付けた集合か期限まで残る | 消える | 通常の起動では戻らない。graceful restart では保存した candidate を掃除の前に戻す。1 つでも無効なら全部を戻さない |
 | local SID | group の後に消える | ほかのすべてを消した後に解放する | scope の中なら残し、その場で引き継ぐ。保留の間に宣言しなければ消える | headend の後に解放し、map の行はその後に消える | inventory から戻し、その場で引き継ぐ |
-| XDP map の宣言 | 残る。差し替えの controller は期限までに宣言し直す | 入力を失うと、宣言した行と保留した行を dispatch の entry と local SID の後に消す | 差し替えの instance は引き継いだ map を期限までに宣言し直す | dispatch の entry と local SID の後に消える | 戻らない。plugin が宣言し直すと、host は map を読み、差分だけを書く |
+| XDP map の宣言 | 残る。差し替えの controller は期限までに宣言し直す | 入力を失うと、宣言した行と保留した行を dispatch の entry と local SID の後に消す | 差し替えの instance は引き継いだ map を期限までに宣言し直す | dispatch の entry と local SID の後に消える | pin した行を引き継ぐ。graceful restart なら完全な宣言か同期が決まってから 5 秒まで保留し、宣言は map と比べて差分だけを書く |
 | 公開値 | 次の宣言まで `stale` | `pending`。cleanup で集合が消える | 最長 5 秒か T_stale 残り、`pending` になる | `absent` になる | `pending`。残るのは登録だけ |
 
 ### 動いている plugin の再登録
@@ -2850,7 +2850,7 @@ quota は 1 つの plugin が持てる状態を、制限は plugin が使える�
 設定ではない上限もあります。1 つの宣言が持てるのは 4,096 から 131,072 entry で、decode 後の
 大きさは [plugin から見た登録内容](#plugin-から見た登録内容) のとおりに縛られます。node 全体で
 plugin が持てる ECMP group は、撤去待ちを含めて 1,024 個です。1 つの topic が持てる key は、
-quota を上げても 65,536 件です。graceful restart のためだけに残す entry は
+quota を上げても 65,536 件で、SR Policy の集合は復元した分を含めて 1,024 candidate までです。graceful restart のためだけに残す entry は
 `quotas.max_headend_entries` の対象外です。input policy には別の制限があります
 ([input policy の制限](#input-policy-の制限))。
 
