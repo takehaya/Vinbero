@@ -151,6 +151,7 @@ type policyState struct {
 	issues, uncertain                issues
 	backoff                          time.Duration
 	next                             time.Time
+	inherited                        time.Time // first registration to keep this declaration
 }
 
 func (s *policyState) effective() srSet {
@@ -169,6 +170,8 @@ func (p *PluginOps) declarePoliciesLocked(txn *applyTxn) error {
 		return errors.New("SR Policy owner unavailable")
 	}
 	p.markApplied(txn)
+	// Even an identical set adopts the declaration without a map write.
+	s.inherited = time.Time{}
 	release := txn.complete && len(s.held) > 0
 	if release {
 		p.endPolicyHoldLocked(s)
@@ -290,6 +293,7 @@ func (p *PluginOps) flushPoliciesLocked() error {
 		return nil
 	}
 	p.endPolicyHoldLocked(s)
+	s.inherited = time.Time{}
 	s.declared = nil
 	p.reconcilePoliciesLocked(s)
 	if len(s.issues) > 0 {
@@ -325,23 +329,30 @@ func (p *PluginOps) retryPolicies() time.Duration {
 		return 0
 	}
 	due := s.next
+	now := time.Now()
+	expired := func(end time.Time) bool {
+		if due.IsZero() || end.Before(due) {
+			due = end
+		}
+		return !now.Before(end)
+	}
+	if !s.inherited.IsZero() && expired(s.inherited.Add(p.restoredHold())) {
+		s.inherited = time.Time{}
+		s.declared = nil
+	}
 	if state.decided && len(s.held) > 0 {
 		hold := restoredHoldAfterDecision
 		if p.restoredHoldOverride > 0 {
 			hold = p.restoredHoldOverride
 		}
-		end := state.at.Add(hold)
-		if due.IsZero() || end.Before(due) {
-			due = end
-		}
-		if !time.Now().Before(end) {
+		if expired(state.at.Add(hold)) {
 			p.endPolicyHoldLocked(s)
 		}
 	}
 	if due.IsZero() {
 		return 0
 	}
-	if wait := time.Until(due); wait > 0 {
+	if wait := due.Sub(now); wait > 0 {
 		return wait
 	}
 	p.reconcilePoliciesLocked(s)

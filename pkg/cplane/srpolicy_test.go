@@ -529,3 +529,64 @@ func TestSRPolicyFailedSaveThenWithdrawal(t *testing.T) {
 		t.Fatalf("restored %v, pending %d", restored.held, p.PendingDeclarations())
 	}
 }
+
+func TestSRPolicyTakeoverDeadline(t *testing.T) {
+	for _, adopt := range []bool{false, true} {
+		t.Run(fmt.Sprintf("adopt=%t", adopt), func(t *testing.T) {
+			m, w := policyManager(t, nil, false, 1)
+			r := policyReg(t)
+			r.Backend, r.NativeID, r.Module = BackendNative, "bgp-observer", nil
+			r.Families = []bgp.Family{bgp.FamilyVPNv4}
+			r.Input = customInputPolicy(1, 0)
+			if err := declarePolicies(policyRegister(t, m, r), candidate(100)); err != nil {
+				t.Fatal(err)
+			}
+			r.Scope.SRPolicyColors = []string{"100"}
+			p := policyRegister(t, m, r)
+			m.applyMu.Lock()
+			since := p.policyState().inherited
+			m.applyMu.Unlock()
+			if since.IsZero() || p.retryPolicies() <= 0 {
+				t.Fatal("silent replacement has no deadline")
+			}
+			p = policyRegister(t, m, r)
+			m.applyMu.Lock()
+			again := p.policyState().inherited
+			m.applyMu.Unlock()
+			if again != since {
+				t.Fatal("second replacement extended the deadline")
+			}
+			if adopt {
+				if err := declarePolicies(p, candidate(100)); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := declarePolicies(p, candidate(101)); err == nil {
+				t.Fatal("accepted revoked color")
+			}
+			w.failure(errors.New("withdrawal failed"))
+			m.applyMu.Lock()
+			p.restoredHoldOverride = time.Nanosecond
+			m.applyMu.Unlock()
+			p.policySweeper.wake()
+			p.policySweeper.waitIdle()
+			w.check(t, 1, "fd00::1")
+			if adopt {
+				w.mu.Lock()
+				defer w.mu.Unlock()
+				if w.calls != 1 {
+					t.Fatalf("identical declaration made %d extra writes", w.calls-1)
+				}
+				return
+			}
+			if p.PendingDeclarations() == 0 {
+				t.Fatal("failed expiry lost its retry")
+			}
+			w.failure(nil)
+			m.applyMu.Lock()
+			p.policyState().next = time.Now()
+			m.applyMu.Unlock()
+			p.retryPolicies()
+			w.check(t, 0, "")
+		})
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"go.uber.org/zap"
@@ -135,7 +136,7 @@ func (p *PluginOps) newPolicyStateLocked(retain bool) *policyState {
 }
 
 // Called after teardown, never while building the replacement. Keep the
-// owner's accepted declaration across instances. Revocation also prunes
+// owner's accepted declaration across traps. Revocation also prunes
 // deferred values, so a later widening cannot bring them back.
 func (m *Manager) takePolicies(p *plugin) error {
 	ops := p.ops
@@ -163,6 +164,12 @@ func (m *Manager) takePolicies(p *plugin) error {
 	maps.DeleteFunc(s.held, outside)
 	ops.mu.Lock()
 	ops.policySweeper = startSweeper(ops.retryPolicies)
+	if len(s.declared) > 0 {
+		if s.inherited.IsZero() {
+			s.inherited = time.Now()
+		}
+		ops.policySweeper.wake()
+	}
 	if len(s.held) > 0 {
 		ops.policyReplay = p.worker
 		p.worker.trackLive.Store(true)
