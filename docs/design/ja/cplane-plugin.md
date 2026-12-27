@@ -463,6 +463,10 @@ local SID の解放前に、host は両方の family で単独宣言の headend 
 再起動時に保留した宣言や再試行待ちの宣言も確認します。
 参照を取り除けない場合は SID を保持し、解放を再試行します。
 
+key 付き group や composition がその SID を使っている場合は、先にその宣言を差し替えるか撤去してください。
+host は group や composition の一部だけを削除せず、受理した宣言と適用済みの headend の両方から参照がなくなるまで SID の解放を再試行します。
+group が VRF の作成や他の owner による key の解放を待っている間も同じです。
+
 graceful restart では plugin store に保存した path の情報を、pin した group と現在の probe の許可範囲に照らして確認します。
 生死の bitmap は再起動で失われるので、残した group の probe を再開します。
 

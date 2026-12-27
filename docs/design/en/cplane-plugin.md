@@ -471,6 +471,10 @@ It removes references to the SID from plain segment lists and ECMP groups by wit
 It also checks declarations held for restart or waiting for a retry.
 If the host cannot remove a reference, it retains the SID and retries the withdrawal.
 
+If a keyed group or composition uses the SID, replace or withdraw that declaration first.
+The host keeps the group or composition intact and retries the SID withdrawal until neither the accepted declaration nor the installed headends reference the SID.
+This also applies while a group waits for a VRF or another owner.
+
 During graceful restart the host checks the saved path description in the plugin store against the pinned group and the current probe grants.
 It starts probes again for retained groups because the live bitmap is lost on restart.
 
