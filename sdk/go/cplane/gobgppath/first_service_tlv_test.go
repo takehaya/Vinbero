@@ -57,3 +57,29 @@ func TestReadersUseTheFirstInformationSubTLV(t *testing.T) {
 		t.Errorf("ReadCustomSubSubTLVs(nil Sub-TLV) = %v, %v; want ErrInvalidSID", got, err)
 	}
 }
+
+// The custom Sub-Sub-TLVs of a first SID that ReadServiceSID refuses are not
+// returned: a caller pairing them with another SID would apply the wrong
+// metadata.
+func TestReadCustomSubSubTLVsRefusesWhatReadServiceSIDRefuses(t *testing.T) {
+	mine, err := NewCustomSubSubTLV(2, []byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := NewCustomSubSubTLV(2, []byte{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tooLong := bgp.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 80, 0, 0)
+	attrs := []bgp.PathAttributeInterface{bgp.NewPathAttributePrefixSID(bgp.NewSRv6ServiceTLV(bgp.TLVTypeSRv6L3Service,
+		bgp.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00::1"), bgp.END_DT4, tooLong, mine),
+		bgp.NewSRv6InformationSubTLV(netip.MustParseAddr("fd00::2"), bgp.END_DT4, other),
+	))}
+	_, sidErr := ReadServiceSID(attrs, bgp.TLVTypeSRv6L3Service)
+	if !errors.Is(sidErr, ErrInvalidSID) {
+		t.Fatalf("ReadServiceSID error = %v; want ErrInvalidSID", sidErr)
+	}
+	if got, err := ReadCustomSubSubTLVs(attrs, bgp.TLVTypeSRv6L3Service); !errors.Is(err, ErrInvalidSID) || got != nil {
+		t.Errorf("ReadCustomSubSubTLVs = %v, %v; want nil, ErrInvalidSID", got, err)
+	}
+}

@@ -38,8 +38,12 @@ func NewCustomSubSubTLV(typ uint8, value []byte) (*bgp.PrefixSIDUnknownTLV, erro
 
 // ReadCustomSubSubTLVs returns custom SRv6 Information Sub-Sub-TLVs (types
 // 2..254) attached to the SRv6 service SID of serviceType that
-// ReadServiceSID reads.
+// ReadServiceSID reads. It returns ReadServiceSID's error when that SID is
+// refused, so the metadata of an unusable SID is never returned.
 func ReadCustomSubSubTLVs(attrs []bgp.PathAttributeInterface, serviceType bgp.TLVType) ([]cplane.PrefixSIDSubSubTLV, error) {
+	if _, err := ReadServiceSID(attrs, serviceType); err != nil {
+		return nil, err
+	}
 	info, err := firstSRv6InfoSubTLV(attrs, serviceType)
 	if err != nil {
 		return nil, err
