@@ -1657,7 +1657,9 @@ If the host lacks `FeatureLocalSIDCSID` (mask 64 in `input_features`), the Go SD
 Advertise the SID with the plugin's own claimed codepoint, such as `0x8001`.
 The host supplies the locator's SID Structure with AL=0 for an `ADVERTISE` declaration.
 A raw Prefix-SID in a composition must include that structure explicitly.
-The host rejects standard NEXT-C-SID codepoints for this SID.
+For an installed NEXT SID, the host refuses a declaration that uses a family default,
+a standard NEXT-C-SID codepoint or a behavior the plugin did not claim. It checks the
+behavior again before advertising a route that waited for its SID.
 A peer following [RFC 9800 §6.2, S12](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.2) can append the SID at the end of a container when the block matches and the fields fit.
 To place it in the middle, the operator must explicitly build the container knowing the plugin's behavior.
 
@@ -2286,9 +2288,10 @@ Refresh, for example from another plugin's `unregister`.
 - Before publication the host stages at most one complete set of each kind. GROUPS keeps
   the latest replacement for each key. The limits on open transactions, entries and bytes
   still apply. A timed takeover can also carry a refused set through replay until its deadline.
-  At publication the staged sets apply in commit order. While a staged local SID set applied later
-  gives SIDs up, a route naming one of them waits instead of going out, and a route the plugin
-  moved off such a SID before is updated in place. ADVERTISE and COMPOSITION both state the
+  At publication the host applies staged sets in commit order. It checks a later local SID set
+  before deferring new advertisements that name a SID the set would release. A refused set
+  leaves the live routes and their declaration intact. A route moved to a retained SID first
+  is updated in place. ADVERTISE and COMPOSITION both state the
   routes, so the later of the two staged sets applies first, and once it is applied the earlier one finds the routes taken:
   an earlier ADVERTISE is not applied, and an earlier composition writes only its forwarding. The
   routes that leave are thus withdrawn before that composition removes the forwarding they lead

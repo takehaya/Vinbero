@@ -1602,7 +1602,9 @@ host が `FeatureLocalSIDCSID`（`input_features` の mask 64）に対応して�
 SID の広告には、`0x8001` など、plugin 自身が claim した codepoint を使います。
 `ADVERTISE` の宣言には host が locator の SID Structure（AL=0）を付けます。
 composition で生の Prefix-SID を送るときは、plugin が同じ SID Structure を明記します。
-host はこの SID に標準の NEXT-C-SID の codepoint を指定すると拒否します。
+設定済みの NEXT SID に family の既定値、標準の NEXT-C-SID の codepoint、または plugin が
+claim していない behavior を指定すると、host は宣言を拒否します。SID の割り当てを待っていた
+経路は、広告する前にもう一度 behavior を検査します。
 [RFC 9800 §6.2 の S12](https://www.rfc-editor.org/rfc/rfc9800.html#section-6.2) に従う対向装置は、block が一致し、残りの領域に収まれば、この SID を container の末尾に追加できます。
 列の途中に置くときは、plugin の動作を知る運用者が明示的に container を組み立てます。
 
@@ -2204,9 +2206,10 @@ built-in に届きません。
 - 公開前に保留する集合は kind ごとに最大 1 つです。GROUPS では key ごとに最新の宣言を
   残します。open transaction の数、entry 数、byte 数の上限も適用します。期限付きで出力を
   引き継ぐ場合は、前の instance で保留した宣言も期限まで replay をまたいで保持できます。
-  公開のときは保留した集合を commit した順に適用します。後で適用する local SID の集合が手放す
-  SID を指す経路は、その集合を適用するまで広告せずに待たせます。plugin がそうした SID から先に
-  移した経路は、その場で更新します。ADVERTISE と COMPOSITION はどちらも経路を宣言するので、保留した 2 つのうち後に
+  公開のときは保留した集合を commit した順に適用します。host は後で適用する local SID の集合を
+  検査してから、その集合が手放す SID を指す経路の新しい広告を待たせます。集合を拒否した場合は、
+  広告中の経路とその宣言を残します。plugin が先に残る SID に移した経路はその場で更新します。
+  ADVERTISE と COMPOSITION はどちらも経路を宣言するので、保留した 2 つのうち後に
   commit したほうを先に適用します。それを適用したあとは、先に commit したほうから見て経路は
   決まっています。先の ADVERTISE は適用せず、先の composition は転送だけを書き込みます。
   そのため、外れる経路は、その composition がその経路の行き先の転送を消す前に withdraw します。
