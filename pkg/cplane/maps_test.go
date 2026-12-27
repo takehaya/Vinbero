@@ -774,6 +774,53 @@ func (f *stopDuringAdoption) OwnerMaps(owner string) []string {
 	return f.testMaps.OwnerMaps(owner)
 }
 
+func TestSRPolicyStopBeforeAdoption(t *testing.T) {
+	m, w := policyManager(t, nil, false, 0)
+	f := &stopDuringAdoption{testMaps: &testMaps{}}
+	m.mapBook.registry = f
+	r := strictMapRegistration(policyReg(t))
+	r.Input.OnInputLoss = v1.CplaneInputLoss_CPLANE_INPUT_LOSS_STRICT
+	p := policyRegister(t, m, r)
+	w.failure(errors.New("cannot install"))
+	if err := declarePolicies(p, candidate(100)); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	f.stop = func() {
+		m.markPluginDead(m.plugins[r.Name])
+		w.mu.Lock()
+		w.fail, w.refuseDelete = nil, true
+		w.mu.Unlock()
+	}
+	stoppedBeforeTakeover(t, m.Register(t.Context(), r))
+	w.check(t, 0, "")
+}
+
+func TestMapStopDuringHandover(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	r = strictMapRegistration(r)
+	r.Input.OnInputLoss = v1.CplaneInputLoss_CPLANE_INPUT_LOSS_STRICT
+	p := policyRegister(t, m, r)
+	f.fail = backends
+	if err := declareMaps(p, entry(backends, "a", "1"), entry(buckets, "a", "2")); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	f.dispatch.seedV4("10.1.0.0/24", p.owner)
+	stopped := false
+	f.dispatch.beforeDelete = func(string) {
+		stopped = true
+		m.markPluginDead(m.plugins[r.Name])
+		f.fail = buckets
+	}
+	if err := m.Register(t.Context(), r); err != nil {
+		t.Fatal(err)
+	}
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	if !stopped || slices.Contains(f.log, "+"+buckets) {
+		t.Fatalf("stopped %v, writes %v, buckets %v", stopped, f.log, f.tables[buckets].live)
+	}
+}
+
 // A stopped plugin without an input policy normally keeps its state for
 // inspection. It cannot keep what an earlier unregister already revoked.
 func TestMapStopDuringAdoptionAfterUnregister(t *testing.T) {

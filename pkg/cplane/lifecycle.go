@@ -118,6 +118,11 @@ func (p *PluginOps) moveLocked(to generationState) bool {
 	for _, next := range generationMoves[p.gen] {
 		if next == to {
 			p.gen = to
+			// Adoption and prune can retry pending writes before the
+			// stopped generation is ready to run its removal.
+			if to == genDeadRemoving || p.strictInputs && (to == genDiedTakingOver || to == genDiedHandingOver) {
+				p.cleanup, p.removeAllGroups = cleanupFull, true
+			}
 			return true
 		}
 	}
@@ -207,19 +212,7 @@ func (p *PluginOps) dieAsHolderLocked(fault string) {
 	if fault != "" {
 		p.inputFault = fault
 	}
-	p.oweRemovalLocked()
-}
-
-// oweRemovalLocked moves the generation to genDeadRemoving, where the
-// removal of the owner's state is owed. It shows as cleanup pending from
-// then on, which also keeps the sweeper from releasing a restored local SID
-// ahead of the headends. The caller holds applyMu and p.mu.
-func (p *PluginOps) oweRemovalLocked() bool {
-	if !p.moveLocked(genDeadRemoving) {
-		return false
-	}
-	p.cleanup, p.removeAllGroups = cleanupFull, true
-	return true
+	p.moveLocked(genDeadRemoving)
 }
 
 // beginHandover starts the registration's handover into these ops, unless
@@ -271,7 +264,7 @@ func (p *PluginOps) owesRemoval() bool {
 		}
 		return false
 	}
-	return p.oweRemovalLocked()
+	return p.moveLocked(genDeadRemoving)
 }
 
 // A cleanup belongs to the owner. While attached it is guarded by the

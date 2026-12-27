@@ -2249,9 +2249,9 @@ func (p *PluginOps) retire() {
 	// Interrupting a recoverable restart prevents group inheritance, but
 	// the trap alone does not revoke standing sets. A completed death
 	// cleanup stays complete. Unregister has a record with the manager.
-	if p.strictInputs && p.gen != genDeadRemoved && p.gen != genRemovalFailed {
+	if p.strictInputs && !p.gen.dead() {
 		switch {
-		case p.trapPending && !p.gen.dead():
+		case p.trapPending:
 			p.cleanup = max(p.cleanup, cleanupSpare)
 		case p.handoffUnclean:
 			p.cleanup = cleanupFull
