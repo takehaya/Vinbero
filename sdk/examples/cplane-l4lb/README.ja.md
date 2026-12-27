@@ -9,10 +9,11 @@ make l4lb
 [XDP program](../plugin-l4lb/README.ja.md) と WASM controller をビルドして登録し、198.51.100.1/32 を headend_v4 の slot 16 に向けます。
 空いている slot と未使用の trigger を使ってください。
 native でも同じ controller が動きます。
-native を有効にしてから、`vinbero plugin cplane register --name l4lb --family ipv4_unicast --tick-ms 1000 --capability map --headend-v4-slot 16 --map headend_v4:16/maglev` で差し替えます。
+native を有効にしてから、`vinbero plugin cplane register --name l4lb --family ipv6_unicast --tick-ms 1000 --capability map --headend-v4-slot 16 --map headend_v4:16/maglev` で差し替えます。
 
-信頼できる BGP peer から、転送先ごとに 192.0.2.0/24 の中の IPv4 /32 を一つ広告します。
-192.0.2.7 なら受信側の link で MAC address を 02:00:c0:00:02:07 に設定し、サービスの IP address 宛ての packet を受け取れるようにします。
+信頼できる BGP peer から、転送先ごとに 2001:db8:7::/120 の中の IPv6 /128 を一つ広告します。
+IPv6 address の末尾 1 byte を 02:00:00:00:00:xx の xx に使います。サービスの address は IPv4 のままです。
+2001:db8:7::7 なら受信側の link で MAC address を 02:00:00:00:00:07 に設定し、サービスの IP address 宛ての packet を受け取れるようにします。
 この IP address に対する ARP には応答しないでください。
 この例には専用の interface を使います。
 XDP program は XDP_TX で受信した interface から frame を送り出し、転送先が client に直接応答します。

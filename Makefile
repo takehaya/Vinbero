@@ -357,7 +357,7 @@ cplane-l4lb: ## Build the L4 load balancer controller
 l4lb: cplane-l4lb ## Register the L4 example with a running daemon
 	$(MAKE) -C sdk/examples/plugin-l4lb
 	vinbero plugin register --type headend_v4 --index 16 --prog sdk/examples/plugin-l4lb/plugin.o --program plugin_l4lb
-	vinbero plugin cplane register --name l4lb --wasm out/cplane-l4lb.wasm --family ipv4_unicast --tick-ms 1000 --capability map --headend-v4-slot 16 --map headend_v4:16/maglev
+	vinbero plugin cplane register --name l4lb --wasm out/cplane-l4lb.wasm --family ipv6_unicast --tick-ms 1000 --capability map --headend-v4-slot 16 --map headend_v4:16/maglev
 	vinbero headend-v4 create --trigger-prefix 198.51.100.1/32 --mode 16 --src-addr 2001:db8::1
 
 .PHONY: cplane-color-steer

@@ -374,7 +374,7 @@ not mean the map update is atomic.
 ### Populate a private XDP map
 
 Run `make l4lb` from the repository root to register both halves of the [IPv4 load balancer](../../../sdk/examples/cplane-l4lb/README.md).
-The controller builds a Maglev table from BGP /32 routes.
+The controller builds a Maglev table from IPv6 /128 routes received over BGP.
 The program in `headend_v4` slot 16 uses the inner flow hash to look up the backend MAC address.
 
 For another program, register the XDP half first.

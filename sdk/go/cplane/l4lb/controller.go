@@ -25,10 +25,10 @@ func New(g cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, strin
 		return nil, errors.New("grant map " + table)
 	}
 	c := &Controller{client: client, log: log}
-	pool := netip.MustParsePrefix("192.0.2.0/24")
+	pool := netip.MustParsePrefix("2001:db8:7::/120")
 	c.view.Accept = func(r cplane.Route) bool {
 		p, err := netip.ParsePrefix(r.Prefix)
-		return err == nil && r.Family == "ipv4_unicast" && p.Bits() == 32 && pool.Contains(p.Addr())
+		return err == nil && r.Family == "ipv6_unicast" && p.Bits() == 128 && pool.Contains(p.Addr())
 	}
 	return c, nil
 }
@@ -49,7 +49,9 @@ func (c *Controller) Tick(_ int64) {
 		return
 	}
 	var active [256]bool
-	c.view.Range(func(k cplane.PathKey, _ cplane.Route) { active[netip.MustParsePrefix(k.Prefix).Addr().As4()[3]] = true })
+	c.view.Range(func(k cplane.PathKey, _ cplane.Route) {
+		active[netip.MustParsePrefix(k.Prefix).Addr().As16()[15]] = true
+	})
 	if err := c.client.ApplyMaps(maglev(active)...); !cplane.Accepted(err) {
 		c.log(cplane.LogWarn, err.Error())
 		return
@@ -67,7 +69,7 @@ func maglev(active [256]bool) []cplane.MapEntry {
 	var peers []backend
 	for i, ok := range active {
 		if ok {
-			mac := []byte{2, 0, 192, 0, 2, byte(i)}
+			mac := []byte{2, 0, 0, 0, 0, byte(i)}
 			h := crc32.ChecksumIEEE(mac)
 			peers = append(peers, backend{int(h % size), 1 + int(h>>16)%(size-1), mac})
 		}

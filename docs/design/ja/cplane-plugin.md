@@ -362,7 +362,7 @@ map への適用が atomic だという意味ではありません。
 ### XDP program の map に書き込む
 
 リポジトリのルートで `make l4lb` を実行すると、[IPv4 の負荷分散の例](../../../sdk/examples/cplane-l4lb/README.ja.md) の controller と XDP program を一緒に登録できます。
-controller は BGP で受け取った /32 の経路から Maglev の表を作ります。
+controller は BGP で受け取った IPv6 /128 の経路から Maglev の表を作ります。
 `headend_v4` の slot 16 にある program は、内側の packet の flow hash でこの表を引き、転送先の MAC address を選びます。
 
 自分の program を使う場合は、先に XDP program を登録します。

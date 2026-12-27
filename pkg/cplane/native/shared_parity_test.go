@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/sdk/go/cplane"
 	"google.golang.org/protobuf/proto"
@@ -418,9 +419,13 @@ func TestColorSteerParity(t *testing.T) {
 }
 
 func TestL4LBParity(t *testing.T) {
-	grants := sharedGrants(t, &v1.PluginGrants{Capabilities: []string{"map"}, HeadendV4Slots: []uint32{16}, Maps: []string{"headend_v4:16/maglev"}})
+	const family = "ipv6_unicast"
+	if err := bgp.CheckDeliverableFamily(family); err != nil {
+		t.Fatal(err)
+	}
+	grants := sharedGrants(t, &v1.PluginGrants{Families: []string{family}, Capabilities: []string{"map"}, HeadendV4Slots: []uint32{16}, Maps: []string{"headend_v4:16/maglev"}})
 	instances, ops := sharedInstancesWithGrants(t, L4LB, nil, grants)
-	route := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Route: &v1.PluginRoute{Family: "ipv4_unicast", Prefix: "192.0.2.7/32", Peer: "192.0.2.1"}}
+	route := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Route: &v1.PluginRoute{Family: family, Prefix: "2001:db8:7::7/128", Peer: "2001:db8::1"}}
 	sharedDeliver(t, instances, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY, ReplaySource: cplane.BGPSource}, route)
 	sharedTick(t, instances, ops)
 	if len(ops[0].Calls) != 0 {
@@ -433,7 +438,7 @@ func TestL4LBParity(t *testing.T) {
 	if len(calls) != 3 || calls[0].Value != 8 || proto.Unmarshal(calls[1].Data, &out) != nil || len(out.MapEntries) != 257 {
 		t.Fatalf("wrong table, %d calls", len(calls))
 	}
-	if !bytes.Equal(out.MapEntries[256].Key, []byte{0, 1, 0, 0}) || !bytes.Equal(out.MapEntries[256].Value, []byte{2, 0, 192, 0, 2, 7}) {
+	if !bytes.Equal(out.MapEntries[256].Key, []byte{0, 1, 0, 0}) || !bytes.Equal(out.MapEntries[256].Value, []byte{2, 0, 0, 0, 0, 7}) {
 		t.Fatal(out.MapEntries[256])
 	}
 	route.Route.IsWithdraw = true
