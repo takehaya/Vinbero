@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -2521,5 +2522,256 @@ func TestSparingCleanupAppliesDeltaWithoutFullScan(t *testing.T) {
 	waitFor(t, "second sparing cleanup and replay", recovered)
 	if n := ops.lists(); n != 0 {
 		t.Fatalf("second sparing cleanup + replay triggered %d full map scans, want 0", n)
+	}
+}
+
+// Use the real VPN policy and group apply path with the in-memory map fixture.
+func lossOps(t *testing.T, loss v1.CplaneInputLoss) (*PluginOps, *serviceFake, *inputDelivery) {
+	t.Helper()
+	p, f := compositionOps(t)
+	policy, err := parseInputPolicy(inputPolicyWith(loss, 0), []bgp.Family{bgp.FamilyVPNv4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.policy = policy
+	p.groups.sources = newSourceTracker(policy, zap.NewNop())
+	return p, f, &inputDelivery{policy: policy, sources: p.groups.sources}
+}
+
+func handVPNRoute(t *testing.T, d *inputDelivery, r *v1.PluginRoute, seq uint64) uint64 {
+	t.Helper()
+	e, err := d.prepareRoute(&v1.PluginEvent{Route: r, Sequence: seq, Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE})
+	if err != nil || e == nil {
+		t.Fatalf("prepare %d returned %v, %v", seq, e, err)
+	}
+	d.sources.delivered()
+	return e.Route.SourceHandle
+}
+
+func lossRoute(t *testing.T, sid string) *v1.PluginRoute {
+	return EncodeRouteEvent(vpnPath(t, "10.1.0.0/24", sid))
+}
+
+func installVPNGroup(t *testing.T, p *PluginOps, h uint64) {
+	t.Helper()
+	g := vpnGroup("g", "vpn", "10.1.0.0/24", h)
+	g.Headends[0].Segments = []string{"fd00:2::1"}
+	if err := putGroups(p, g); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A replay replaces the source of a key. A withdrawal for its old source
+// is still in the queue when the replay installs the replacement, whose own
+// source may have changed since.
+func TestPendingGroupOutlivesAWithdrawalForItsOldSource(t *testing.T) {
+	for _, when := range []string{"pending", "writing"} {
+		t.Run(when, func(t *testing.T) {
+			p, f, tr := trackedOps(t)
+			w, one := pathKeyOf("one")
+			_, two := pathKeyOf("two")
+			handPath(tr, "one", 1, "mobile")
+			if err := putGroups(p, withSources(grp("g", [2]byte{1, 1}), one)); err != nil {
+				t.Fatal(err)
+			}
+			p.beginInputReplay()
+			tr.beginReplay(2)
+			handPath(tr, "one", 3, "mobile")
+			handPath(tr, "two", 4, "mobile")
+			if err := putGroups(p, withSources(grp("g", [2]byte{1, 2}), two)); err != nil {
+				t.Fatal(err)
+			}
+			r, _ := pathKeyOf("two")
+			key, _ := inputSDKRoute(r).BGPKey()
+			events := func(string) {
+				tr.hand(key, 5, []string{"mobile"}, "k", [32]byte{1})
+				tr.see(w, 6)
+			}
+			if when == "pending" {
+				events("")
+			} else {
+				f.beforeCreate = events
+			}
+			publishReplay(t, p)
+			wantOwned(t, p, f, "10.0.0.1/32/2")
+			handPath(tr, "one", 6)
+			p.sweepDelivered()
+			wantOwned(t, p, f, "10.0.0.1/32/2")
+		})
+	}
+}
+
+// A plugin need not declare a group again when a source changes and the
+// group does not: the retry of what it declared completes a partial write.
+func TestPendingGroupStandsWhenItsSourceChanges(t *testing.T) {
+	p, f, d := lossOps(t, lossRemove)
+	h := handVPNRoute(t, d, lossRoute(t, "fd00:2::1"), 1)
+	g := vpnGroup("g", "vpn", "10.1.0.0/24", h)
+	f.failOn = "10.1.9.0/24"
+	g.Headends = append(g.Headends, vpnGroup("", "vpn", f.failOn).Headends...)
+	if putGroupsKept(t, p, g) == "" {
+		t.Fatal("expected the second write to fail")
+	}
+	wantOwned(t, p, f, "10.1.0.0/24/1")
+	b := lossRoute(t, "fd00:2::2")
+	d.sources.see(b, 2)
+	handVPNRoute(t, d, b, 2)
+	f.failOn = ""
+	p.RetryPending()
+	wantOwned(t, p, f, "10.1.0.0/24/1", "10.1.9.0/24/1")
+}
+
+// The replay returns to the value from before it began, and the plugin
+// leaves its declaration from B as it is: the last one it made stands.
+func TestPendingGroupWhenAReplayReturnsToTheOldRoute(t *testing.T) {
+	p, f, d := lossOps(t, lossRemove)
+	a, b := lossRoute(t, "fd00:2::1"), lossRoute(t, "fd00:2::2")
+	handVPNRoute(t, d, a, 1)
+	p.beginInputReplay()
+	d.sources.beginReplay(2)
+	h := handVPNRoute(t, d, b, 3)
+	g := vpnGroup("g", "vpn", "10.1.0.0/24", h)
+	g.Headends[0].Segments = []string{"fd00:2::2"}
+	if err := putGroups(p, g); err != nil {
+		t.Fatal(err)
+	}
+	d.sources.see(a, 4)
+	handVPNRoute(t, d, a, 4)
+	publishReplay(t, p)
+	wantOwned(t, p, f, "10.1.0.0/24/2")
+}
+
+// The tracker sees a drop before the manager marks the input lost. Even
+// in between, the replay cannot judge a lost path as one it never showed.
+func TestLossBeforePruningLeavesTheReplayUnpublished(t *testing.T) {
+	p, f, d := lossOps(t, lossKeep)
+	a, b := lossRoute(t, "fd00:2::1"), lossRoute(t, "fd00:2::2")
+	tr := d.sources
+	tr.see(a, 1)
+	installVPNGroup(t, p, handVPNRoute(t, d, a, 1))
+	p.beginInputReplay()
+	tr.beginReplay(2)
+	handVPNRoute(t, d, b, 3)
+	epoch, err := p.markInputReady()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr.see(a, 4)
+	tr.dropped(a, 4)
+	if err := p.removeUnshownSources(epoch); err == nil || !tr.unpublished {
+		t.Error("published the replay after a drop")
+	}
+	p.noteInputLoss()
+	p.sweepCondemned(false, false)
+	wantOwned(t, p, f, "10.1.0.0/24/1")
+
+	// Another attempt still compares a drop with the installed A.
+	p.beginInputReplay()
+	tr.beginReplay(5)
+	handVPNRoute(t, d, b, 6)
+	if _, err := p.markInputReady(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.removeUnshownSources(epoch); err == nil || !tr.unpublished {
+		t.Error("an old publication pruned a new replay")
+	}
+	tr.see(a, 7)
+	tr.dropped(a, 7)
+	p.noteInputLoss()
+	if err := p.finishInputReplay(); err == nil {
+		t.Error("published a failed replay")
+	}
+	p.sweepCondemned(false, false)
+	wantOwned(t, p, f, "10.1.0.0/24/1")
+}
+
+// A replay that a loss kept from being published leaves nothing to apply,
+// also before the loss itself is marked: it would remove the KEEP groups.
+func TestReplayNotPublishedIsNotApplied(t *testing.T) {
+	p, f, d := lossOps(t, lossKeep)
+	a := lossRoute(t, "fd00:2::1")
+	b := EncodeRouteEvent(vpnPath(t, "10.1.8.0/24", "fd00:2::2"))
+	tr := d.sources
+	tr.see(a, 1)
+	installVPNGroup(t, p, handVPNRoute(t, d, a, 1))
+	p.recovery.failures = 1
+	p.beginInputReplay()
+	tr.beginReplay(2)
+	hb := handVPNRoute(t, d, b, 3)
+	if err := completeGroups(p, vpnGroup("b", "vpn", "10.1.8.0/24", hb)); err != nil {
+		t.Fatal(err)
+	}
+	epoch, err := p.markInputReady()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2 := lossRoute(t, "fd00:2::9")
+	tr.see(a2, 4)
+	tr.dropped(a2, 4)
+	if err := p.removeUnshownSources(epoch); err == nil || !tr.unpublished {
+		t.Fatalf("published the replay after a drop: err=%v unpublished=%v", err, tr.unpublished)
+	}
+	if p.recovery.recovered {
+		t.Fatal("a replay that was not published counts as a recovery")
+	}
+	p.RetryPending()
+	p.noteInputLoss()
+	p.sweepCondemned(false, false)
+	wantOwned(t, p, f, "10.1.0.0/24/1")
+}
+
+func TestCleanupDoesNotExtendTStale(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, f, d := lossOps(t, lossKeep)
+		a, b := lossRoute(t, "fd00:2::1"), lossRoute(t, "fd00:2::2")
+		tr := d.sources
+		tr.see(a, 1)
+		installVPNGroup(t, p, handVPNRoute(t, d, a, 1))
+		if err := putGroups(p, vpnGroup("no-source", "vpn", "10.1.9.0/24")); err != nil {
+			t.Fatal(err)
+		}
+		f.beforeDelete = func(prefix string) {
+			if prefix == "10.1.9.0/24" {
+				time.Sleep(3 * time.Second)
+			}
+		}
+		tr.see(b, 2)
+		tr.dropped(b, 2)
+		p.noteInputLoss()
+		// The two wakeups coalesced while the worker was blocked. No more input.
+		s := startSweeper(func() time.Time {
+			next := p.sweepCondemned(false, false)
+			if !next.IsZero() {
+				time.Sleep(time.Second) // other work before the timer is reset
+			}
+			return next
+		})
+		defer s.close()
+		tr.wake = s.wake
+		s.wake()
+		time.Sleep(tr.stale + time.Millisecond)
+		synctest.Wait()
+		wantOwned(t, p, f)
+	})
+}
+
+func TestDroppedExclusionsKeepOneDueRemovalPerGroup(t *testing.T) {
+	p, _, d := lossOps(t, lossKeep)
+	a := lossRoute(t, "fd00:2::1")
+	tr := d.sources
+	tr.see(a, 1)
+	installVPNGroup(t, p, handVPNRoute(t, d, a, 1))
+
+	// No sweep between drops, as while the sweeper waits for applyMu.
+	var last uint64
+	for i := uint64(2); i < 66; i++ {
+		w := EncodeRouteEvent(customInputRoute(t, "10.1.0.0/24", fmt.Sprintf("fd00:3::%x", i), "65000:2", false))
+		tr.see(w, i)
+		last = tr.gen
+		tr.dropped(w, i)
+		p.noteInputLoss()
+	}
+	if len(tr.condemned) != 1 || !tr.condemned[0].due || tr.condemned[0].gen != last || tr.condemned[0].seq != 0 {
+		t.Fatalf("one group, %d due context-exit records and %d loss records", len(tr.condemned), len(tr.lossCondemned))
 	}
 }
