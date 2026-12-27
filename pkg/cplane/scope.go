@@ -32,9 +32,8 @@ import (
 // safe default for a plugin whose operator said nothing about where it may
 // write.
 type Scope struct {
-	// Locators are the locators local SIDs may be allocated from. They
-	// also bound the IPv6 unicast prefixes the plugin may advertise: what
-	// it legitimately originates there is its own SID space.
+	// Locators allow local SID allocation and IPv6 advertisements
+	// within their prefixes. AdvertisePrefixes grants exact routes separately.
 	Locators []string
 	// VRFs are the VRFs VPN routes may be originated into, local SIDs may
 	// decap into, and headend entries may be installed in. The global VRF
@@ -62,7 +61,9 @@ type Scope struct {
 	LargeCommunityAdmins []uint32
 	// OpaqueFamilies are the operator-defined opaque BGP family names
 	// (configured under bgp.global.opaque_families) this plugin may originate.
-	OpaqueFamilies []string
+	OpaqueFamilies    []string
+	AdvertisePrefixes []string
+	Observe           []string
 }
 
 // LocatorSource resolves a locator name to what it covers.
@@ -117,11 +118,9 @@ func ScopeCoversCapabilities(caps wasm.Capabilities, scope Scope) error {
 				"so every local SID declaration would be refused", ErrScopeDoesNotCoverCapabilities, wasm.CapLocalSID)
 		}
 	}
-	// An advertising plugin needs one of the two: a VRF to originate VPN
-	// routes into, or a locator whose space it may advertise in IPv6
-	// unicast. Which of them it uses is the plugin's business.
-	if caps.Has(wasm.CapAdvertise) && len(scope.VRFs) == 0 && len(scope.Locators) == 0 && len(scope.OpaqueFamilies) == 0 {
-		return fmt.Errorf("%w: capability %q was granted but the scope names neither a VRF, a locator, nor an opaque family, "+
+	// An advertising plugin needs a grant for at least one family.
+	if caps.Has(wasm.CapAdvertise) && len(scope.VRFs) == 0 && len(scope.Locators) == 0 && len(scope.OpaqueFamilies) == 0 && len(scope.AdvertisePrefixes) == 0 {
+		return fmt.Errorf("%w: capability %q was granted but the scope names no VRF, locator, advertised prefix or opaque family, "+
 			"so every advertisement would be refused", ErrScopeDoesNotCoverCapabilities, wasm.CapAdvertise)
 	}
 	return nil
@@ -143,6 +142,8 @@ type ScopeSpec struct {
 	PrefixSIDSubSubTLVs  []uint32
 	LargeCommunityAdmins []uint32
 	OpaqueFamilies       []string
+	AdvertisePrefixes    []string
+	Observe              []string
 }
 
 // ParseScope turns the operator-facing form into a Scope, in the canonical
@@ -157,6 +158,11 @@ func ParseScope(spec ScopeSpec) (Scope, error) {
 		PrefixSIDSubSubTLVs:  dedupeUint32(spec.PrefixSIDSubSubTLVs),
 		LargeCommunityAdmins: dedupeUint32(spec.LargeCommunityAdmins),
 		OpaqueFamilies:       dedupeStrings(spec.OpaqueFamilies),
+		AdvertisePrefixes:    dedupeStrings(spec.AdvertisePrefixes),
+		Observe:              dedupeStrings(spec.Observe),
+	}
+	if err := validateAdvertisements(spec.AdvertisePrefixes); err != nil {
+		return Scope{}, err
 	}
 	for _, raw := range spec.HeadendPrefixes {
 		pfx, err := netip.ParsePrefix(raw)
@@ -235,7 +241,7 @@ func (s Scope) HeadendPrefixStrings() []string {
 func (s Scope) Empty() bool {
 	return len(s.Locators) == 0 && len(s.VRFs) == 0 && len(s.HeadendPrefixes) == 0 &&
 		len(s.HeadendV4Slots) == 0 && len(s.HeadendV6Slots) == 0 && len(s.EndpointSlots) == 0 &&
-		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0 && len(s.OpaqueFamilies) == 0
+		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0 && len(s.OpaqueFamilies) == 0 && len(s.AdvertisePrefixes) == 0 && len(s.Observe) == 0
 }
 
 // allowsLocator reports whether the plugin may name this locator.
@@ -441,8 +447,8 @@ func (s Scope) CheckAdvertised(r AdvertisedRoute) error {
 				r.Family, r.Prefix, r.VRF, describe(s.VRFs, "no VRFs"))
 		}
 	case bgp.FamilyIPv6Unicast:
-		if len(s.Locators) == 0 {
-			return fmt.Errorf("advertise: %s %s is outside this plugin's scope, which names no locators",
+		if len(s.Locators) == 0 && !s.advertises(r.Prefix) {
+			return fmt.Errorf("advertise: %s %s is outside this plugin's scope, which names no locators or matching prefix",
 				r.Family, r.Prefix)
 		}
 	default:
@@ -592,6 +598,10 @@ func (g *Guard) checkRouteGrant(r *AdvertisedRoute, previous *Guard) error {
 	if err != nil {
 		return fmt.Errorf("advertise: %s %s: %w", r.Family, r.Prefix, err)
 	}
+	if r.Family == bgp.FamilyIPv6Unicast && g.scope.advertises(prefix.String()) {
+		r.locatorGrant = ""
+		return nil
+	}
 	return g.checkRouteLocator(r, prefix, previous)
 }
 
@@ -613,7 +623,8 @@ func (g *Guard) checkRouteLocator(r *AdvertisedRoute, prefix netip.Prefix, previ
 	}
 	// An unrelated missing locator does not extend a revoked grant.
 	// A genuine wait survives only while its locator is still granted.
-	if len(missing) > 0 && (r.locatorGrant == "" || g.scope.allowsLocator(r.locatorGrant)) {
+	revoked := previous != nil && r.Family == bgp.FamilyIPv6Unicast && previous.scope.advertises(prefix.String())
+	if len(missing) > 0 && !revoked && (r.locatorGrant == "" || g.scope.allowsLocator(r.locatorGrant)) {
 		return locatorWait{fmt.Errorf("advertise: %s is outside the registered locators and %s not registered yet", prefix, describeMissing(missing))}
 	}
 	return fmt.Errorf("advertise: %s is not inside any locator this plugin holds (%s)", prefix, describe(g.scope.Locators, "no locators"))

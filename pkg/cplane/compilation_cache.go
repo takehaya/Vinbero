@@ -164,4 +164,6 @@ func ownRegistrationAuthority(reg *Registration) {
 	reg.Scope.PrefixSIDSubSubTLVs = slices.Clone(reg.Scope.PrefixSIDSubSubTLVs)
 	reg.Scope.LargeCommunityAdmins = slices.Clone(reg.Scope.LargeCommunityAdmins)
 	reg.Scope.OpaqueFamilies = slices.Clone(reg.Scope.OpaqueFamilies)
+	reg.Scope.AdvertisePrefixes = slices.Clone(reg.Scope.AdvertisePrefixes)
+	reg.Scope.Observe = slices.Clone(reg.Scope.Observe)
 }

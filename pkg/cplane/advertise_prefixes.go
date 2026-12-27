@@ -1,0 +1,87 @@
+package cplane
+
+import (
+	"fmt"
+	"net/netip"
+	"slices"
+
+	"github.com/gaissmai/bart"
+
+	"github.com/takehaya/vinbero/pkg/locator"
+)
+
+func validateAdvertisements(grants []string) error {
+	for _, raw := range grants {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p.Masked().String() != raw {
+			return fmt.Errorf("advertise_prefixes: use a canonical IPv6 network prefix instead of %q", raw)
+		}
+	}
+	return nil
+}
+
+// Unlike a locator, an explicit grant never covers more-specific routes.
+func (s Scope) advertises(prefix string) bool {
+	_, ok := slices.BinarySearch(s.AdvertisePrefixes, prefix)
+	return ok
+}
+
+func (m *Manager) checkAdvertisementSpace(prefixes []string) error {
+	if len(prefixes) == 0 || m.locatorInfo == nil {
+		return nil
+	}
+	l, ok := m.locatorInfo.(interface{ List() []locator.Locator })
+	if !ok {
+		return fmt.Errorf("advertise_prefixes: cannot check for conflicts without a locator listing")
+	}
+	held := heldGrants{owner: "a registered locator"}
+	for _, loc := range l.List() {
+		held.prefixes = append(held.prefixes, loc.Prefix.String())
+	}
+	return held.conflictingPrefix(prefixes)
+}
+
+func (h heldGrants) conflictingPrefix(prefixes []string) error {
+	if len(h.prefixes) == 0 || len(prefixes) == 0 {
+		return nil
+	}
+	// A disjoint pair of large grants needs one pass through each list.
+	// Find the specific conflicting grant only when reporting a refusal.
+	var held bart.Table[struct{}]
+	for _, raw := range h.prefixes {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return err
+		}
+		held.Insert(p, struct{}{})
+	}
+	for _, raw := range prefixes {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return err
+		}
+		if !held.OverlapsPrefix(p) {
+			continue
+		}
+		for _, taken := range h.prefixes {
+			q := netip.MustParsePrefix(taken)
+			if q.Overlaps(p) {
+				return fmt.Errorf("cplane: %w: %s overlaps %s held by %q", ErrGrantHeld, p, q, h.owner)
+			}
+		}
+	}
+	return nil
+}
+
+// WithLocator serializes an RPC locator creation with plugin registration.
+// Checking only when the plugin starts would let a later locator take its space.
+func (m *Manager) WithLocator(prefix netip.Prefix, add func() error) error {
+	m.registerMu.Lock()
+	defer m.registerMu.Unlock()
+	for _, h := range m.heldGrantsExcept("") {
+		if err := h.conflictingPrefix([]string{prefix.String()}); err != nil {
+			return err
+		}
+	}
+	return add()
+}

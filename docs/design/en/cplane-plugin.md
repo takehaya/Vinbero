@@ -1222,7 +1222,7 @@ The Go SDK returns the `OBSERVATION` bit (1024) only when `Observe` is set.
 A plugin that implements the ABI directly can return this bit from the same optional export.
 The host reports the same bit in `input_features`.
 ABI 1 still works if either side lacks the bit, in which case the guest receives no observations.
-No extra capability or operator setting is required.
+The `self` topic requires no extra capability or operator setting.
 
 Read `PluginEvent.observation` as a `PluginObservation`.
 On `self`, use the entire `key` as the identity and decode a present `value` as `PluginItemStatus`.
@@ -1258,6 +1258,43 @@ More than 256 distinct pending changes trigger a fresh self replay without dropp
 The host reserves room for the largest sequence number.
 If a replay marker cannot fit with that number, the host logs the problem and skips observations for the instance so the guest never waits for a missing end marker.
 If a single event would exceed the guest buffer limit, the host omits the text and sends the state and reason. It logs and skips an event that still cannot fit.
+
+## Observing a local service
+
+A plugin can withdraw an anycast address when its service link goes down.
+Grant the link with `--observe link:svc0` and the exact address with `--advertise-prefix 2001:db8:10::1/128`.
+The [anycast example](../../../sdk/examples/cplane-anycast/README.md) shows how to register it and check the result.
+
+Repeat `--observe` for each input the plugin needs.
+The host filters notifications before queuing them.
+Use the key to replace or remove one entry in the table for that topic.
+
+| Grant | Key | Value when present |
+|---|---|---|
+| `link:svc[0-9]` | Interface name such as `svc3` | `PluginLinkState` with Linux operational state and interface index. A down link still has a value. |
+| `route:blue:192.0.2.0/24` | `blue:192.0.2.0/24` | `PluginKernelRoute` with gateway, protocol number and metric of the lowest-metric unicast route for the exact prefix. Use `global` for the main table. |
+| `peer:2001:db8::2` | Neighbor address | `PluginPeerState` with the session state, such as `established`, and local address families. |
+
+Use a literal interface name or one `[0-9]` per decimal digit.
+Give prefixes and neighbor addresses in canonical form.
+An unbounded wildcard or a peer grant without an address cannot fit a fixed key budget.
+The host checks the possible keys against [`max_observed_keys`](configuration.md#settingscplane_plugins) at registration.
+
+On each instance, wait for `END_OF_REPLAY` on each granted topic before treating an absent key as a removal.
+The host stages declarations through the initial BGP and host observations, then publishes them and starts `self`.
+The existing deadlines for keeping earlier outputs still apply.
+The worker takes batches between BGP batches and keeps the last change per key.
+More than 256 pending keys restart just that topic's replay.
+After a netlink reconnect the host refreshes link and route observations from the kernel.
+Observation keys cannot serve as GROUPS source handles.
+
+Advertising also requires the `advertise` capability.
+Repeat `--advertise-prefix` to grant more exact IPv6 network prefixes.
+A grant never covers a longer prefix and confers no SID allocation rights.
+The daemon rejects overlaps with registered locators and other plugins' explicit grants, including grants held after a failed restore.
+It also checks new locators against existing grants.
+Re-registering with a smaller scope withdraws routes that have lost their grant.
+Inspect both lists with `vinbero plugin cplane stats`.
 
 ## Capabilities
 
@@ -1305,7 +1342,7 @@ is a per-object property, so it cannot express this pattern.
 | `local_sid` | Set of locator names | The declaration carries a locator name, and allocation is managed by `pkg/locator` |
 | decap_vrf of `local_sid` | Set of VRF names | Binds plugin dispatch's built-in decap to permitted VRFs (the same set as advertise) |
 | vpnv4 and vpnv6 advertise | Set of VRF names | RD and RT are derived from the binding |
-| ipv6_unicast advertise | Under the permitted locators | What a plugin may legitimately advertise here is its own SIDs |
+| ipv6_unicast advertise | Inside a granted locator or exactly one of the `advertise_prefixes` | Explicit grants allow service addresses outside locator space |
 | `headend` | List of trigger prefixes. For VRFs other than the global VRF, a set of VRF names (the same set as advertise) | A prefix has no name to bind to. A VRF is named in the declaration |
 
 In addition, the registration declares the PROG_ARRAY slots the plugin owns. For the headend, the v4 and

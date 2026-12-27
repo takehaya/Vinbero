@@ -72,6 +72,8 @@ type manifestScope struct {
 	PrefixSIDSubSubTLVs  []uint32 `json:"prefix_sid_sub_sub_tlvs,omitempty"`
 	LargeCommunityAdmins []uint32 `json:"large_community_admins,omitempty"`
 	OpaqueFamilies       []string `json:"opaque_families,omitempty"`
+	AdvertisePrefixes    []string `json:"advertise_prefixes,omitempty"`
+	Observe              []string `json:"observe,omitempty"`
 }
 
 // manifest is what is written beside a plugin's module.
@@ -310,6 +312,8 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 			PrefixSIDSubSubTLVs:  reg.Scope.PrefixSIDSubSubTLVs,
 			LargeCommunityAdmins: reg.Scope.LargeCommunityAdmins,
 			OpaqueFamilies:       reg.Scope.OpaqueFamilies,
+			AdvertisePrefixes:    reg.Scope.AdvertisePrefixes,
+			Observe:              reg.Scope.Observe,
 		},
 		TickMillis:     reg.TickInterval.Milliseconds(),
 		MaxModuleBytes: reg.Limits.MaxModuleBytes,
@@ -558,6 +562,8 @@ func (s *Store) Unloadable() []UnloadableManifest {
 						PrefixSIDSubSubTLVs:  m.Scope.PrefixSIDSubSubTLVs,
 						LargeCommunityAdmins: m.Scope.LargeCommunityAdmins,
 						OpaqueFamilies:       m.Scope.OpaqueFamilies,
+						AdvertisePrefixes:    m.Scope.AdvertisePrefixes,
+						Observe:              m.Scope.Observe,
 					}); sErr == nil {
 						scope = sc
 					}
@@ -778,6 +784,8 @@ func resolveManifestScope(name string, m manifest) (Scope, error) {
 		PrefixSIDSubSubTLVs:  sc.PrefixSIDSubSubTLVs,
 		LargeCommunityAdmins: sc.LargeCommunityAdmins,
 		OpaqueFamilies:       sc.OpaqueFamilies,
+		AdvertisePrefixes:    sc.AdvertisePrefixes,
+		Observe:              sc.Observe,
 	})
 	if err != nil {
 		return Scope{}, fmt.Errorf("cplane store: manifest for %q: %w", name, err)

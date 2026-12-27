@@ -32,6 +32,8 @@ type Grants struct {
 	PrefixSIDSubSubTLVs  []uint32
 	LargeCommunityAdmins []uint32
 	OpaqueFamilies       []string
+	AdvertisePrefixes    []string
+	Observe              []string
 }
 
 // Capability names as the registration grants them.
@@ -64,7 +66,7 @@ func DecodeGrants(data []byte) (Grants, error) {
 				return false
 			}
 			version = d.Uint
-		case 2, 3, 5, 6, 7, 13:
+		case 2, 3, 5, 6, 7, 13, 34, 35:
 			if d.Type != wire.Bytes {
 				return false
 			}
@@ -82,6 +84,10 @@ func DecodeGrants(data []byte) (Grants, error) {
 				prefixes = append(prefixes, value)
 			case 13:
 				g.OpaqueFamilies = append(g.OpaqueFamilies, value)
+			case 34:
+				g.AdvertisePrefixes = append(g.AdvertisePrefixes, value)
+			case 35:
+				g.Observe = append(g.Observe, value)
 			}
 		case 4, 8, 9, 10, 11, 12:
 			var target *[]uint32

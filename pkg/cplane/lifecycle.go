@@ -202,6 +202,11 @@ func (p *PluginOps) die(fault string) deathOutcome {
 // dieAsHolderLocked is the holder's death, of fault unless empty. The
 // caller holds applyMu and p.mu.
 func (p *PluginOps) dieAsHolderLocked(fault string) {
+	if o := p.observations; o != nil {
+		o.mu.Lock()
+		o.stopSourcesLocked()
+		o.mu.Unlock()
+	}
 	if !p.strictInputs {
 		p.moveLocked(genDeadKept)
 		return

@@ -88,6 +88,7 @@ func newApp() *cli.App {
 // typed nil leaks into an interface and server handlers' nil checks hold when
 // BGP or auto-advertise is disabled.
 type bgpComponents struct {
+	hostFeed     *cplane.HostFeed
 	session      *gobgp.Session
 	advertiser   bgp.RouteAdvertiser
 	srPolicyAdv  bgp.SRPolicyController
@@ -573,6 +574,7 @@ func buildDaemonCplaneManager(
 	lg *zap.Logger,
 ) (*cplane.Manager, error) {
 	return cplane.NewManager(cplane.ManagerConfig{
+		HostFeed:             bc.hostFeed,
 		AllowNative:          cfg.Setting.CplanePlugins.NativeEnabled,
 		EVPNEntriesRemoved:   evpnEntriesRemoved,
 		PeerRoutesHeldUntil:  peerRoutesUntil,
@@ -685,6 +687,7 @@ func buildDaemonCplaneManager(
 			MaxHeadendEntries:   cfg.Setting.CplanePlugins.Quotas.MaxHeadendEntries,
 			MaxAdvertisedRoutes: cfg.Setting.CplanePlugins.Quotas.MaxAdvertisedRoutes,
 			MaxLocalSIDs:        cfg.Setting.CplanePlugins.Quotas.MaxLocalSIDs,
+			MaxObservedKeys:     cfg.Setting.CplanePlugins.Quotas.MaxObservedKeys,
 		},
 		DefaultLimits: wasm.Limits{
 			MaxModuleBytes: cfg.Setting.CplanePlugins.Limits.MaxModuleBytes,
@@ -861,8 +864,9 @@ func run(cliCtx *cli.Context) error {
 	// Stopped before vin.Close above closes the maps it writes.
 	stopLocalPrefixes := func() {}
 	defer func() { stopLocalPrefixes() }()
+	feed := cplane.NewHostFeed(vrfBgpMgr.VRF())
 	startLocal := func() error {
-		stop, err := startLocalPrefixes(ctx, vrfBgpMgr.VRF(), vin.GetMapOperations(), lg)
+		stop, err := startLocalPrefixes(ctx, vrfBgpMgr.VRF(), vin.GetMapOperations(), feed, lg)
 		if err != nil {
 			return err
 		}
@@ -913,6 +917,11 @@ func run(cliCtx *cli.Context) error {
 	// bc.sweepRetry is still nil here: the BGP runtime builds and stops its
 	// own). It deletes SIDs, so it stops before the maps close.
 	defer bc.sweepRetry.Stop()
+	if bc.session != nil {
+		bc.hostFeed = feed
+		feed.Peers = bc.session.SnapshotPeers
+		bc.session.SetPeerObserver(feed.PeerActive, feed.Peer)
+	}
 
 	var routeDemux *demux.Demux
 	vpnReplay := makeBGPReplayHook(bc, &routeDemux)

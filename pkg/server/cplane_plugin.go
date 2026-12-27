@@ -126,6 +126,8 @@ func (s *PluginServer) CplanePluginRegister(
 		PrefixSIDSubSubTLVs:  msg.GetScope().GetPrefixSidSubSubTlvs(),
 		LargeCommunityAdmins: msg.GetScope().GetLargeCommunityAdmins(),
 		OpaqueFamilies:       msg.GetScope().GetOpaqueFamilies(),
+		AdvertisePrefixes:    msg.GetScope().GetAdvertisePrefixes(),
+		Observe:              msg.GetScope().GetObserve(),
 	})
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
@@ -228,6 +230,7 @@ func (s *PluginServer) CplanePluginStats(
 			MaxHeadendEntries:   uint32(st.Quotas.MaxHeadendEntries),
 			MaxAdvertisedRoutes: uint32(st.Quotas.MaxAdvertisedRoutes),
 			MaxLocalSids:        uint32(st.Quotas.MaxLocalSIDs),
+			MaxObservedKeys:     uint32(st.Quotas.MaxObservedKeys),
 			Since:               timestamppb.New(st.Since),
 			PendingDeclarations: uint32(st.PendingDeclarations),
 			SuppressedRoutes:    uint32(st.SuppressedRoutes),
@@ -244,6 +247,8 @@ func (s *PluginServer) CplanePluginStats(
 				PrefixSidSubSubTlvs:  st.Scope.PrefixSIDSubSubTLVs,
 				LargeCommunityAdmins: st.Scope.LargeCommunityAdmins,
 				OpaqueFamilies:       st.Scope.OpaqueFamilies,
+				AdvertisePrefixes:    st.Scope.AdvertisePrefixes,
+				Observe:              st.Scope.Observe,
 			},
 		})
 	}

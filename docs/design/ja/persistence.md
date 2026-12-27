@@ -375,6 +375,12 @@ API から登録した BGP の peer と policy の状態、および IRB も、`
 
 1 つの host で複数の vinberod を動かすときは、`settings.state_path` をそれぞれ別にします。`settings.pin_maps.path` も別にします。`pin_maps` を無効にしていても、起動時にこの path の下の `links/` に残った link を外し (`graceful_restart` が無効のとき)、そこに pin された制御 map を消すためです ([`pin_maps.enabled: false`](#pin_mapsenabled-false-default))。同じ file を共有すると、ほかの daemon の回線を自分の interface と照合して消し、ほかの daemon の locator、Ethernet Segment、policy を自分のものとして戻します (examples は daemon ごとに別の file を使います)。plugin の記録も別にします。XDP / TC plugin の記録は state file と同じ directory の `xdp-plugins/` に置くので、plugin を登録する daemon では `settings.state_path` を directory から分けます。control-plane plugin の記録は `settings.cplane_plugins.path` で分けます。この 2 つの directory には lock を取りません。
 
+control plane plugin の store は登録時の scope に `observe` と `advertise_prefixes` を保存します。
+再起動時に vinberod はその時点の quota、locator、ほかの owner の grant と照合します。
+競合した plugin は復元せず、`vinbero plugin cplane stats` に理由を表示します。
+graceful restart の有無にかかわらず、新しい instance には host がその時点の観測値を渡します。
+link、kernel の経路、BGP session の snapshot は store に残しません。
+
 vinberod は起動の最初に、state file (隣の `<state_path>.lock` を使います) と pin の directory に排他 lock (`flock`) を取り、process が終わるまで持ちます。state file は directory の symbolic link をたどった先の directory にある entry、pin の directory は `..` などを整理した path で lock するので、同じ file や directory を別の書き方で指定しても同じ lock になります。state file そのものが symbolic link だと、最初の保存がその link を普通の file で置き換えるので、link の先ではなくその entry を lock します。ほかの vinberod がどちらかを使っていれば、何も読み書きせずに起動を止めます。共有したまま 2 つ目を起動すると、動いている daemon の pin した link を外し、pin した map から BGP の entry を消してから attach に失敗して終わり、動いている daemon は消えた entry を書き直さないためです。
 
 ```text

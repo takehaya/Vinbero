@@ -45,7 +45,8 @@ import (
 // it while RPC handlers read it, so the pointer must not be touched
 // without the lock. Read it through bgpServer().
 type Session struct {
-	logger *zap.Logger
+	peerObserver atomic.Pointer[peerObserver]
+	logger       *zap.Logger
 
 	srvMu  sync.RWMutex
 	server *gobgpsrv.BgpServer
@@ -1008,6 +1009,7 @@ func (s *Session) deleteLivePeerLocked(ctx context.Context, srv *gobgpsrv.BgpSer
 	s.forgetDynamicPeerLocked(canonResolved)
 	s.dynMu.Unlock()
 	s.deletePeerDescription(neighbor)
+	s.forgetObservedPeer(canonResolved)
 	s.deletePeerDescription(canonResolved)
 	if iface != "" {
 		s.deletePeerDescription(iface)

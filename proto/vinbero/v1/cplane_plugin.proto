@@ -236,6 +236,25 @@ message PluginObservation {
   bool removed = 4;
 }
 
+// The key is the interface name.
+message PluginLinkState {
+  string oper = 1;
+  uint32 ifindex = 2;
+}
+
+// The key is <vrf>:<prefix>.
+message PluginKernelRoute {
+  string nexthop = 1;
+  uint32 protocol = 2;
+  uint32 metric = 3;
+}
+
+// The key is the neighbor address.
+message PluginPeerState {
+  string state = 1;
+  repeated string families = 2;
+}
+
 // Only outstanding items have a status. Retry times and attempt counts
 // never change it. Use reason for decisions and text for logging.
 message PluginItemStatus {
@@ -615,6 +634,10 @@ message PluginGrants {
   repeated uint32 prefix_sid_sub_sub_tlvs = 11;
   repeated uint32 large_community_admins = 12;
   repeated string opaque_families = 13;
+  // Exact IPv6 unicast prefixes outside locator space.
+  repeated string advertise_prefixes = 34;
+  // link:<pattern>, route:<vrf>:<prefix> or peer:<address>.
+  repeated string observe = 35;
 }
 
 message PluginForwardingHeadend {

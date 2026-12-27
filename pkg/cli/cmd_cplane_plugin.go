@@ -96,6 +96,12 @@ func cplaneSubcommand() *cli.Command {
 						Name:  "opaque-family",
 						Usage: "Operator-defined opaque BGP family name this plugin may originate (repeatable)",
 					},
+					&cli.StringSliceFlag{
+						Name: "advertise-prefix", Usage: "Exact IPv6 prefix outside locator space (repeatable)",
+					},
+					&cli.StringSliceFlag{
+						Name: "observe", Usage: "link:<pattern>, route:<vrf>:<prefix> or peer:<address> (repeatable)",
+					},
 					&cli.UintFlag{
 						Name: "tick-ms",
 						Usage: "Drive the plugin's periodic callback every N milliseconds; " +
@@ -274,7 +280,7 @@ func hasCplaneScope(s *v1.CplanePluginScope) bool {
 	return len(s.GetLocators()) > 0 || len(s.GetVrfs()) > 0 || len(s.GetHeadendPrefixes()) > 0 ||
 		len(s.GetHeadendV4Slots()) > 0 || len(s.GetHeadendV6Slots()) > 0 || len(s.GetEndpointSlots()) > 0 ||
 		len(s.GetPrefixSidSubSubTlvs()) > 0 || len(s.GetLargeCommunityAdmins()) > 0 ||
-		len(s.GetOpaqueFamilies()) > 0
+		len(s.GetOpaqueFamilies()) > 0 || len(s.GetAdvertisePrefixes()) > 0 || len(s.GetObserve()) > 0
 }
 
 func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
@@ -308,6 +314,8 @@ func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
 		PrefixSidSubSubTlvs:  subSubTLVs,
 		LargeCommunityAdmins: lcAdmins,
 		OpaqueFamilies:       c.StringSlice("opaque-family"),
+		AdvertisePrefixes:    c.StringSlice("advertise-prefix"),
+		Observe:              c.StringSlice("observe"),
 	}, nil
 }
 
@@ -326,12 +334,12 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 	fmt.Println()
 	fmt.Println("Scopes:")
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS\tOPAQUE FAMILIES"); err != nil {
+	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS\tOPAQUE FAMILIES\tADVERTISE PREFIXES\tOBSERVE"); err != nil {
 		return err
 	}
 	for _, p := range scoped {
 		s := p.GetScope()
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
 			p.GetName(),
 			joinOrDash(s.GetLocators()),
 			joinOrDash(s.GetVrfs()),
@@ -341,7 +349,7 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 			joinOrDash(formatSlots(s.GetEndpointSlots())),
 			joinOrDash(formatSlots(s.GetPrefixSidSubSubTlvs())),
 			joinOrDash(formatSlots(s.GetLargeCommunityAdmins())),
-			joinOrDash(s.GetOpaqueFamilies())); err != nil {
+			joinOrDash(s.GetOpaqueFamilies()), joinOrDash(s.GetAdvertisePrefixes()), joinOrDash(s.GetObserve())); err != nil {
 			return err
 		}
 	}

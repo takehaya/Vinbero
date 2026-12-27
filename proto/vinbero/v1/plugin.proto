@@ -248,9 +248,9 @@ message CplanePluginRegisterRequest {
 // that, so the region a plugin may write into is stated separately.
 message CplanePluginScope {
   // Locators are the SRv6 locators this plugin may allocate local SIDs
-  // from, by the name they were configured under. They also bound which
-  // IPv6 unicast prefixes it may advertise: what a plugin legitimately
-  // originates there is its own SID space.
+  // from, by the name they were configured under. The plugin may also
+  // advertise IPv6 unicast prefixes within these locators. Separate exact
+  // grants in advertise_prefixes cover addresses outside locator space.
   repeated string locators = 1;
   // Vrfs are the VRFs this plugin may originate VPN and RD-bearing
   // opaque-family routes into, decapsulate its local SIDs into
@@ -293,6 +293,10 @@ message CplanePluginScope {
   // OpaqueFamilies are the operator-defined opaque BGP family names
   // (configured under bgp.global.opaque_families) this plugin may originate.
   repeated string opaque_families = 9;
+  // Exact IPv6 unicast prefixes outside locator space.
+  repeated string advertise_prefixes = 30;
+  // link:<pattern>, route:<vrf>:<prefix> or peer:<address>.
+  repeated string observe = 31;
 }
 
 message CplanePluginRegisterResponse {
@@ -396,6 +400,7 @@ message CplanePluginStat {
   // Accepted routes left out by a VRF prefix cap or a shared wire key.
   // These do not delay restoration or count as pending declarations.
   uint32 suppressed_routes = 34;
+  uint32 max_observed_keys = 55;
 }
 
 // UnrestoredCplanePlugin is a plugin the store held that would not start.

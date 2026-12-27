@@ -171,6 +171,7 @@ func TestCplaneRegisterRequest(t *testing.T) {
 				"--locator", "loc1", "--vrf", "va", "--headend-prefix", "10.0.0.0/24",
 				"--headend-v4-slot", "16", "--headend-v6-slot", "18", "--endpoint-slot", "32",
 				"--prefix-sid-sub-sub-tlv", "2", "--large-community-admin", "65000", "--opaque-family", "foo",
+				"--advertise-prefix", "2001:db8::1/128", "--observe", "link:svc0", "--observe", "route:global:192.0.2.1/32",
 				"--tick-ms", "250", "--behavior", "0x8001"},
 			want: &v1.CplanePluginRegisterRequest{
 				Name:              "p1",
@@ -193,6 +194,8 @@ func TestCplaneRegisterRequest(t *testing.T) {
 					PrefixSidSubSubTlvs:  []uint32{2},
 					LargeCommunityAdmins: []uint32{65000},
 					OpaqueFamilies:       []string{"foo"},
+					AdvertisePrefixes:    []string{"2001:db8::1/128"},
+					Observe:              []string{"link:svc0", "route:global:192.0.2.1/32"},
 				},
 			}},
 		{name: "wasm module", rpc: register,
@@ -393,7 +396,8 @@ func TestPrintCplaneScopes(t *testing.T) {
 				HeadendPrefixes: []string{"10.0.0.0/24"}, HeadendV4Slots: []uint32{16},
 				HeadendV6Slots: []uint32{17}, EndpointSlots: []uint32{32},
 				PrefixSidSubSubTlvs: []uint32{2}, LargeCommunityAdmins: []uint32{65000},
-				OpaqueFamilies: []string{"foo"},
+				OpaqueFamilies:    []string{"foo"},
+				AdvertisePrefixes: []string{"2001:db8::1/128"}, Observe: []string{"link:svc0"},
 			}},
 		})
 	})
@@ -408,6 +412,7 @@ func TestPrintCplaneScopes(t *testing.T) {
 		"NAME": "p1", "LOCATORS": "loc1,loc2", "VRFS": "va", "HEADEND PREFIXES": "10.0.0.0/24",
 		"HEADEND V4 SLOTS": "16", "HEADEND V6 SLOTS": "17", "ENDPOINT SLOTS": "32",
 		"PREFIX-SID SUB-SUB-TLVS": "2", "LARGE COMMUNITY ADMINS": "65000", "OPAQUE FAMILIES": "foo",
+		"ADVERTISE PREFIXES": "2001:db8::1/128", "OBSERVE": "link:svc0",
 	}
 	for col, w := range want {
 		if rows[0][col] != w {

@@ -1183,7 +1183,7 @@ Go SDK は `Observe` を設定したときだけ `OBSERVATION` の bit (1024) �
 ABI を直接実装する plugin も、この任意の export で同じ bit を返せば通知を受け取れます。
 host は `input_features` で同じ bit を返します。
 どちらかがこの bit を返さない場合も ABI 1 のまま動作し、観測の event は届きません。
-capability の追加や operator による設定は不要です。
+`self` には capability の追加や operator による設定は不要です。
 
 `PluginEvent.observation` には `PluginObservation` が入ります。
 `self` では `key` 全体で項目を識別し、値があれば `value` を `PluginItemStatus` として decode します。
@@ -1221,6 +1221,44 @@ host は sequence 番号の最大値が入るだけの領域を確保します�
 その番号を付けた replay の印が収まらない場合、host はログに記録し、その instance には観測の event を送りません。
 開始の印だけを受け取った guest が終了の印を待ち続けるのを防ぐためです。
 1 件の event が guest の buffer の上限を超える場合、host は text を省いて state と reason を送ります。それでも収まらない場合はログに記録してその 1 件を飛ばします。
+
+## ローカルのサービスを観測する
+
+plugin は、サービス用の link が down になったら anycast のアドレスを撤回できます。
+`--observe link:svc0` で link の観測を、`--advertise-prefix 2001:db8:10::1/128` でそのアドレスの広告を許可します。
+登録方法と結果の確認手順は [anycast の例](../../../sdk/examples/cplane-anycast/README.ja.md) を参照してください。
+
+観測対象ごとに `--observe` を指定します。
+host は配信待ちの buffer に入れる前に通知を絞り込みます。
+plugin は topic ごとに表を持ち、key に対応する 1 件を更新または削除します。
+
+| grant | key | 値があるときの内容 |
+|---|---|---|
+| `link:svc[0-9]` | `svc3` などの interface 名 | `PluginLinkState` に Linux の稼働状態と ifindex が入る。down でも値がある |
+| `route:blue:192.0.2.0/24` | `blue:192.0.2.0/24` | `PluginKernelRoute` に、prefix が完全一致する unicast 経路のうち metric が最小の経路の gateway、protocol 番号、metric が入る。main table には `global` を指定する |
+| `peer:2001:db8::2` | neighbor のアドレス | `PluginPeerState` に `established` などの session の状態と自ノード側の address family が入る |
+
+interface 名はそのまま指定するか、数字 1 桁ごとに `[0-9]` を使います。
+prefix と neighbor のアドレスは正規形で書きます。
+範囲の定まらない wildcard やアドレスを指定しない peer の grant では key 数に上限を設けられません。
+host は登録時に、許可する key の数が [`max_observed_keys`](configuration.md#settingscplane_plugins) に収まるかを調べます。
+
+新しい instance で key がないことを理由に撤回するときは、許可された topic ごとに `END_OF_REPLAY` を待ちます。
+host は BGP と観測対象の最初の replay がすべて終わるまで宣言を預かり、公開してから `self` の配信を始めます。
+前の出力を保持する期限は変わりません。
+worker は BGP の batch の合間に観測値を取り出し、同じ key には最後の変化だけを残します。
+配信待ちの key が 256 個を超えると、その topic だけを replay し直します。
+netlink の再接続時は kernel から link と経路を読み直します。
+観測の key は GROUPS の source handle には使えません。
+
+広告には `advertise` capability も必要です。
+複数の IPv6 prefix を許可するときは `--advertise-prefix` を繰り返します。
+許可は指定した prefix に限り、より長い prefix の広告や SID の確保には及びません。
+登録済みの locator や別の plugin に個別に許可した prefix と重なると、daemon は登録を拒否します。
+復元に失敗した plugin が保持する grant も照合の対象です。
+新しく locator を登録するときも既存の grant と照合します。
+再登録で scope を狭めると、許可を失った経路は撤回されます。
+どちらの grant も `vinbero plugin cplane stats` で確認できます。
 
 ## capability
 
@@ -1268,7 +1306,7 @@ object 単位の性質なので、この形は表現できません。
 | `local_sid` | locator 名の集合 | 宣言が locator 名を持ち、割り当ては `pkg/locator` が管理する |
 | `local_sid` の decap_vrf | VRF 名の集合 | plugin dispatch の built-in decap を許可済み VRF へ縛る (advertise と同じ集合) |
 | advertise の vpnv4 と vpnv6 | VRF 名の集合 | RD と RT を binding から導出する |
-| advertise の ipv6_unicast | 許可された locator の配下 | plugin がここで広告する正当なものは自分の SID である |
+| advertise の ipv6_unicast | 許可された locator の配下、または `advertise_prefixes` のいずれかに完全一致 | 個別に許可すると locator の外のサービス用アドレスも広告できる |
 | `headend` | trigger prefix の list。global VRF 以外は VRF 名の集合 (advertise と同じ集合) | prefix には縛れる名前が存在しない。VRF は宣言が名前を持つ |
 
 加えて、plugin が所有する PROG_ARRAY slot を宣言します。headend は v4 と v6 の

@@ -713,7 +713,8 @@ type CplanePluginQuotas struct {
 	MaxAdvertisedRoutes int `yaml:"max_advertised_routes,omitempty"`
 	// MaxLocalSIDs bounds what one plugin takes from a locator, which is
 	// finite and shared with vinbero's own allocations.
-	MaxLocalSIDs int `yaml:"max_local_sids,omitempty"`
+	MaxLocalSIDs    int `yaml:"max_local_sids,omitempty"`
+	MaxObservedKeys int `yaml:"max_observed_keys,omitempty"`
 }
 
 // CplanePluginLimits is what one plugin may cost to run.

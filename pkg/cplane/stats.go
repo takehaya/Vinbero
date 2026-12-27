@@ -24,6 +24,7 @@ import (
 //
 // Zero means the default; a negative value means unbounded, which is a
 // deliberate escape hatch rather than a value anyone should reach for.
+// Observations always have a hard limit of 65,536 keys per topic.
 type Quotas struct {
 	// MaxHeadendEntries caps owned forwarding keys: v4/v6 headends, MUP
 	// uplinks, EVPN peers and EVPN MACs. Equivalent service declarations
@@ -35,7 +36,8 @@ type Quotas struct {
 	MaxAdvertisedRoutes int
 	// MaxLocalSIDs caps the SIDs one plugin may hold. A locator is finite
 	// and shared with vinbero's own allocations.
-	MaxLocalSIDs int
+	MaxLocalSIDs    int
+	MaxObservedKeys int
 }
 
 // DefaultQuotas are generous enough that an ordinary plugin never meets
@@ -46,6 +48,7 @@ func DefaultQuotas() Quotas {
 		MaxHeadendEntries:   4096,
 		MaxAdvertisedRoutes: 4096,
 		MaxLocalSIDs:        256,
+		MaxObservedKeys:     65536,
 	}
 }
 
@@ -60,6 +63,9 @@ func (q Quotas) withDefaults() Quotas {
 	}
 	if q.MaxLocalSIDs == 0 {
 		q.MaxLocalSIDs = d.MaxLocalSIDs
+	}
+	if q.MaxObservedKeys <= 0 || q.MaxObservedKeys > d.MaxObservedKeys {
+		q.MaxObservedKeys = d.MaxObservedKeys
 	}
 	return q
 }
