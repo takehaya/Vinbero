@@ -1360,7 +1360,11 @@ Read the raw `publication_key` and `value` bytes on updates and delete the key w
 The host delivers only changes to the granted topic between replays.
 A topic holds at most 65,536 keys.
 If the changes and removals together exceed that limit, the host replays just this topic.
-A slow reader can miss intermediate values.
+The first change after a quiet period reaches the reader immediately.
+Across all its publishers, the reader starts at most one update every 100 ms.
+The host combines intervening changes by key, so the reader can miss intermediate values.
+The initial replay and subsequent pages of the same update run without this delay.
+Two plugins that keep replying to each other can continue at this rate.
 Use a cumulative counter for a collector that needs totals.
 
 ## Capabilities

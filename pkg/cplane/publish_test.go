@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -326,6 +328,10 @@ func TestPublishRestartAndGrants(t *testing.T) {
 }
 
 func TestPublishDelayedReader(t *testing.T) {
+	synctest.Test(t, testPublishDelayedReader)
+}
+
+func testPublishDelayedReader(t *testing.T) {
 	m, _ := policyManager(t, nil, false, 0)
 	// Drive the wake queue explicitly, so the test controls the reader's lag.
 	var got []sdk.Event
@@ -344,6 +350,10 @@ func TestPublishDelayedReader(t *testing.T) {
 	drain := func(state string, kinds ...sdk.EventKind) {
 		t.Helper()
 		got = nil
+		if !w.idle() && len(w.publications) == 0 {
+			time.Sleep(100 * time.Millisecond)
+			synctest.Wait()
+		}
 		for len(w.publications) > 0 {
 			(<-w.publications).deliver()
 		}
@@ -383,7 +393,7 @@ func TestPublishDelayedReader(t *testing.T) {
 		k.Value = []byte{byte(i)}
 		put(p, k)
 	}
-	if len(w.publications) != 1 || len(reader.feed.queue) != 1 {
+	if len(w.publications) != 0 || w.idle() || len(reader.feed.queue) != 1 {
 		t.Fatal("wake not coalesced")
 	}
 	drain("current", row)

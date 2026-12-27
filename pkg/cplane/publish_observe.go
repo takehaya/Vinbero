@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 )
@@ -23,6 +24,8 @@ type publicationFeed struct {
 	dirty          map[string]bool
 	queue          []string
 	queued, closed bool
+	nextChange     time.Time
+	timer          *time.Timer
 
 	// Worker only. Finish one frozen batch sequence before the next diff.
 	seen     map[string]*publicationSnapshot
@@ -77,6 +80,11 @@ func (b *publicationBook) unsubscribe(p *plugin) {
 			delete(b.readers, name)
 		}
 	}
+	if f.timer != nil {
+		f.timer.Stop()
+		p.worker.publicationWork.Add(-1)
+		return
+	}
 	select {
 	case <-p.worker.publications:
 		p.worker.publicationWork.Add(-1)
@@ -90,10 +98,27 @@ func (f *publicationFeed) noteLocked(name string, replay bool) {
 	}
 	f.dirty[name] = f.dirty[name] || replay
 	if !f.queued {
-		f.queued = true
-		f.worker.publicationWork.Add(1)
-		f.worker.publications <- f
+		f.scheduleLocked()
 	}
+}
+
+// Count the delayed wake as work until delivery or unsubscribe. Only a
+// new change waits, never the remaining pages of a frozen snapshot.
+func (f *publicationFeed) scheduleLocked() {
+	f.queued = true
+	f.worker.publicationWork.Add(1)
+	if delay := time.Until(f.nextChange); delay > 0 && !f.end && len(f.keys) == 0 {
+		f.timer = time.AfterFunc(delay, func() {
+			f.book.mu.Lock()
+			defer f.book.mu.Unlock()
+			f.timer = nil
+			if !f.closed {
+				f.worker.publications <- f
+			}
+		})
+		return
+	}
+	f.worker.publications <- f
 }
 
 func (f *publicationFeed) deliver() {
@@ -119,8 +144,7 @@ func (f *publicationFeed) deliver() {
 	f.book.mu.Lock()
 	defer f.book.mu.Unlock()
 	if !f.closed && (len(f.queue) > 0 || f.end || len(f.keys) > 0) {
-		w.publicationWork.Add(1)
-		w.publications <- f
+		f.scheduleLocked()
 	} else {
 		f.queued = false
 	}
@@ -129,6 +153,9 @@ func (f *publicationFeed) deliver() {
 func (f *publicationFeed) advance() bool {
 	b := f.book
 	b.mu.Lock()
+	if f.initial == 0 {
+		f.nextChange = time.Now().Add(100 * time.Millisecond)
+	}
 	name := f.queue[0]
 	f.queue = f.queue[1:]
 	replay := f.dirty[name]
