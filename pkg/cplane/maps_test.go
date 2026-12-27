@@ -24,6 +24,7 @@ const (
 )
 
 type testMaps struct {
+	saved       MapOrder
 	failRelease string
 	dispatch    *fakeHeadendOps
 	tables      map[string]*testMap
@@ -55,6 +56,8 @@ func (f *testMaps) ReleaseMap(owner, id string) error {
 	f.tables[id].owner = ""
 	return nil
 }
+func (f *testMaps) LoadMapOrder(string) (MapOrder, error)       { return f.saved, nil }
+func (f *testMaps) SaveMapOrder(_ string, order MapOrder) error { f.saved = order; return nil }
 func (f *testMaps) MapOwners() map[string][]string {
 	owners := map[string][]string{}
 	for id, m := range f.tables {
@@ -184,6 +187,7 @@ func TestMapPartialFailure(t *testing.T) {
 	}
 }
 func TestMapRestartAndReplacement(t *testing.T) {
+	t.Run("restore order", testMapRestoreOrder)
 	m, f, r := mapManager(t, true)
 	a := f.tables[backends]
 	a.live["a"] = "1"
@@ -422,5 +426,24 @@ func testMapStageQuota(t *testing.T) {
 	}
 	if err := declareMaps(p, entry(backends, "", "")); err != nil || f.tables[buckets].live["c"] != "3" {
 		t.Fatalf("lost the accepted set on publication: %v %v", err, f.log)
+	}
+}
+
+func testMapRestoreOrder(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	p := policyRegister(t, m, r)
+	if err := declareMaps(p, entry(buckets, "b", "1"), entry(backends, "a", "2")); err != nil {
+		t.Fatal(err)
+	}
+	m.Close(context.Background())
+	b := mapBook{registry: f}
+	s, err := b.adopt(r.Name, r.Scope.Maps, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.log = nil
+	f.fail = backends
+	if _, err := s.apply(map[string]mapDiff{}); err == nil || !slices.Equal(f.log, []string{"-" + backends}) {
+		t.Fatalf("lost the declaration order on restart: %v %v", err, f.log)
 	}
 }

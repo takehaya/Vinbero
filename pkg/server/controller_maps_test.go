@@ -12,6 +12,7 @@ import (
 	"github.com/cilium/ebpf"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cplane"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
@@ -116,8 +117,15 @@ func TestControllerMapSlot(t *testing.T) {
 	}
 	s.records.write = nil
 	check()
+	order := cplane.MapOrder{Names: []string{id}, Quota: 123}
+	if err := s.SaveMapOrder("lb", order); err != nil {
+		t.Fatal(err)
+	}
 	s.CloseMaps()
 	s = start()
+	if got, err := s.LoadMapOrder("lb"); err != nil || !slices.Equal(got.Names, order.Names) || got.Quota != order.Quota {
+		t.Fatalf("reload order: %v %v", got, err)
+	}
 	if s.RestoreRecorded() != 1 {
 		t.Fatal("reload")
 	}

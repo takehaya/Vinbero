@@ -20,6 +20,14 @@ type PluginMap interface {
 	Write(put map[string]string, remove []string) error
 }
 
+// MapOrder is the only part of a declaration the kernel maps cannot
+// recover. The quota distinguishes a reduced limit from overlapping
+// declarations during a restart.
+type MapOrder struct {
+	Names []string
+	Quota int
+}
+
 // MapRegistry holds the FD until ReleaseMap. BindMap reports whether
 // this attempt acquired the binding (only those need rolling back).
 type MapRegistry interface {
@@ -27,6 +35,8 @@ type MapRegistry interface {
 	ReleaseMap(owner, id string) error
 	OwnerMaps(owner string) []string
 	MapOwners() map[string][]string
+	LoadMapOrder(string) (MapOrder, error)
+	SaveMapOrder(string, MapOrder) error
 }
 
 var mapID = regexp.MustCompile(`^(headend_v4|headend_v6|endpoint):([1-9][0-9]*)/[a-zA-Z_][a-zA-Z_0-9]{0,63}$`)
@@ -174,6 +184,7 @@ type mapState struct {
 // mapOwner belongs to the registration name, protected by applyMu. A
 // successful pass shares its immutable result with the declaration.
 type mapOwner struct {
+	saved    MapOrder
 	tables   map[string]*mapState
 	order    []string
 	retry    time.Time
@@ -296,9 +307,22 @@ func (s *mapOwner) apply(changes map[string]mapDiff) (string, error) {
 	return "", nil
 }
 
+func (p *PluginOps) applyMapsLocked(s *mapOwner, changes map[string]mapDiff) (string, error) {
+	q := p.quotas.MaxMapEntries
+	if len(s.order) > 0 && (!slices.Equal(s.saved.Names, s.order) || s.saved.Quota != q) {
+		order := MapOrder{Names: slices.Clone(s.order), Quota: q}
+		if err := p.mapBook.registry.SaveMapOrder(p.policyName, order); err != nil {
+			s.saved.Names = nil // a rename may have preceded a failed directory sync
+			return s.order[0], err
+		}
+		s.saved = order
+	}
+	return s.apply(changes)
+}
+
 func (p *PluginOps) reconcileMapsLocked(s *mapOwner) error {
 	changes := make(map[string]mapDiff, len(s.order))
-	id, err := s.apply(changes)
+	id, err := p.applyMapsLocked(s, changes)
 	s.problems = nil
 	s.retry = time.Time{}
 	if err == nil {

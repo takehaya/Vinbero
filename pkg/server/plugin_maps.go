@@ -3,6 +3,7 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -169,4 +170,54 @@ func (s *PluginServer) installMapsLocked(prefix string, layouts map[string]bpf.P
 			s.tables[id] = &slotMap{&bpf.ControllerMap{Map: coll.DetachMap(name), Layout: layout}, "", mapSignature(layout)}
 		}
 	}
+}
+
+// Keep only dependency order and the limit next to the recorded ELF.
+// Map contents live exclusively in bpffs.
+func (s *PluginServer) LoadMapOrder(owner string) (cplane.MapOrder, error) {
+	var order cplane.MapOrder
+	if s.records == nil || s.mapPins == "" {
+		return order, nil
+	}
+	if err := bpf.ValidatePluginBundleName(owner); err != nil {
+		return order, err
+	}
+	body, err := os.ReadFile(filepath.Join(s.records.dir, owner+".map-order"))
+	if os.IsNotExist(err) {
+		return order, nil
+	}
+	if err != nil {
+		return order, err
+	}
+	err = json.Unmarshal(body, &order)
+	return order, err
+}
+
+func (s *PluginServer) SaveMapOrder(owner string, order cplane.MapOrder) error {
+	if s.records == nil || s.mapPins == "" {
+		return nil
+	}
+	if err := bpf.ValidatePluginBundleName(owner); err != nil {
+		return err
+	}
+	path := filepath.Join(s.records.dir, owner+".map-order")
+	if len(order.Names) == 0 {
+		if err := os.Remove(path); os.IsNotExist(err) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+	} else {
+		if err := s.records.ensureDir(); err != nil {
+			return err
+		}
+		body, err := json.Marshal(order)
+		if err != nil {
+			return err
+		}
+		if err = s.records.writeFile(path, body); err != nil {
+			return err
+		}
+	}
+	return s.records.syncDir(s.records.dir)
 }

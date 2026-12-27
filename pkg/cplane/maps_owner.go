@@ -63,8 +63,22 @@ func (b *mapBook) adopt(name string, ids []string, retain bool) (*mapOwner, erro
 	}
 	s := b.owners[name]
 	if s == nil {
-		s = &mapOwner{tables: map[string]*mapState{}}
+		order, err := b.registry.LoadMapOrder(name)
+		if err != nil {
+			return nil, err
+		}
+		s = &mapOwner{tables: map[string]*mapState{}, saved: order}
 		b.owners[name] = s
+	}
+	if len(s.saved.Names) > 0 {
+		// A crash or a narrower grant can leave only some bindings.
+		var first []string
+		for _, id := range s.saved.Names {
+			if slices.Contains(ids, id) {
+				first = append(first, id)
+			}
+		}
+		ids = append(first, ids...)
 	}
 	for _, id := range ids {
 		if s.tables[id] != nil {
@@ -105,6 +119,9 @@ func (b *mapBook) release(name string, keep map[string]PluginMap) error {
 		s.order = slices.Delete(s.order, i, i+1)
 	}
 	if len(s.order) == 0 {
+		if err := b.registry.SaveMapOrder(name, MapOrder{}); err != nil {
+			return err
+		}
 		delete(b.owners, name)
 	}
 	return nil
@@ -137,7 +154,7 @@ func (m *Manager) takeMaps(p *plugin) error {
 		}
 		held += len(t.held)
 	}
-	if q := ops.quotas.MaxMapEntries; retain && q >= 0 && held > q {
+	if q := ops.quotas.MaxMapEntries; retain && q >= 0 && held > q && (s.saved.Quota <= 0 || s.saved.Quota > q) {
 		for _, t := range s.tables {
 			t.held = nil
 		}
