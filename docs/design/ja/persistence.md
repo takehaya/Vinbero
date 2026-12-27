@@ -465,6 +465,8 @@ key のサイズも互換条件に含まれます。たとえば `headend_v4_map
 - map の key か value の struct layout が違う Vinbero に入れ替えた。plugin SDK の `VINBERO_SDK_VERSION` が BREAKING として上がる版がこれにあたります
 - map 名が変わった (古い pin は使われずに残ります)
 
+pin した map をそのまま使って、headend の `paths` に対応していない版に戻す場合は、**先に `paths` を宣言する plugin をすべて登録解除してください**。plugin ごとに `vinbero plugin cplane unregister --name <name>` を実行し、成功を確認してから vinberod を停止します。古い data plane は主経路と予備経路を区別しないため、主経路が正常でも予備経路にトラフィックを送ることがあります。
+
 ### pin した map の作り直し
 
 誤って capacity を変えた場合は、まず元の値に戻してください。map を作り直すと、**転送が中断し**、SID、headend、owner、SR Policy、ECMP group など、pin していた制御状態がすべて消えます。作業時間を確保してトラフィックをほかの経路に移し、入れ直す entry と plugin の宣言を用意してください。
