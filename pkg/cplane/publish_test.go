@@ -74,6 +74,10 @@ func TestPublishAtomic(t *testing.T) {
 	if err := publishValues(p, items[:1024]...); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := decodePublications(items, -1); err == nil {
+		t.Fatal("aggregate byte limit ignored")
+	}
+	items[1024].Value = nil
 	if publishValues(p, items...) == nil {
 		t.Fatal("quota ignored")
 	}
@@ -167,7 +171,37 @@ func TestPublishExampleParity(t *testing.T) {
 	}
 }
 
+func testPublishTrapDuringCleanup(t *testing.T) {
+	p, f, _ := lossOps(t, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP)
+	p.caps[wasm.CapPublish] = struct{}{}
+	p.publications, p.policyName = &publicationBook{}, "writer"
+	if err := publishValues(p, &v1.PluginPublication{Key: []byte("x"), Value: []byte("y")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := putGroups(p, vpnGroup("s", "vpn", "10.1.8.0/24")); err != nil {
+		t.Fatal(err)
+	}
+	failDelete(f, "10.1.8.0/24")
+	for i := range 2 {
+		if err := p.failInputSparing("trap"); err == nil {
+			t.Fatal("expected a failed deletion")
+		}
+		if s := p.publications.get("writer"); s.state != "stale" || s.values["x"] != "y" {
+			t.Fatalf("trap %d: %s %v", i+1, s.state, s.values)
+		}
+	}
+	p.noteInputLoss()
+	failDelete(f, "")
+	if err := p.failInputSparing("trap after loss"); err != nil {
+		t.Fatal(err)
+	}
+	if s := p.publications.get("writer"); s.state != "pending" {
+		t.Fatal(s.state)
+	}
+}
+
 func TestPublishInputLossAfterTrap(t *testing.T) {
+	t.Run("second trap during cleanup", testPublishTrapDuringCleanup)
 	m, _ := policyManager(t, nil, false, 0)
 	r := publicationReg("source")
 	r.Input = customInputPolicy(1, 0)

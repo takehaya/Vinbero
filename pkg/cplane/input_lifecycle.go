@@ -239,9 +239,9 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 	p.inputReady = false
 	p.inputReplaying = false
 
-	// A trap restarts the guest with its standing policy declaration.
-	// A concurrent loss, or a loss whose cleanup is owed, takes precedence.
-	p.keepPublicationsOnTrap = p.publications != nil && ask != recoverAfterWait && !p.inputCleanupPending
+	// A second trap can arrive while the first trap's cleanup retries.
+	// Only actual loss wins over the standing publication in that case.
+	p.keepPublicationsOnTrap = p.publications != nil && ask != recoverAfterWait && (!p.inputCleanupPending || p.keepPublicationsOnTrap)
 	p.keepPoliciesOnTrap = p.policySweeper != nil && ask != recoverAfterWait && !p.inputCleanupPending
 	p.inputFault = reason
 	switch ask {
