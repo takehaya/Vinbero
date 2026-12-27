@@ -378,7 +378,7 @@ ADD-PATH one NLRI arrives as several paths and is withdrawn several times.
 
 ## What a plugin can write
 
-`bpf.MapOperations` is an all-powerful object with 101 methods, so it is not handed to
+`bpf.MapOperations` is an all-powerful object with over 200 methods, so it is not handed to
 plugins. There is a narrow interface per capability, and only the host functions for the
 declared capabilities are linked. An ability that is not declared is not "uncallable";
 it does not exist.
@@ -1031,6 +1031,10 @@ runs once for the failure: the later batches that fail again, and the live event
 replay, delete nothing more, and a replay that fails again runs it once more. A deletion that failed
 is retried until it succeeds. While the replay waits, `delivery_idle` is false.
 
+No command asks for this replay. The input policy cannot be changed while the plugin is
+registered, so raising `max_paths` means unregistering the plugin first, and the replay of the next
+registration brings the input back.
+
 The host logs the cause as a warning once per fault, and not again when a replay fails again for
 the same cause. When a replay brings the input back, it logs info once. The input fault in the
 plugin's stats (`input_fault`) shows, after the cause, the time until the next replay and the
@@ -1087,6 +1091,25 @@ for the next 30 seconds. When the deadline comes while groups cannot be written 
 during input loss or a replay, it keeps the deadline, checks every 30 seconds, and applies at the
 first chance once writing is possible. This apply does not stop even if the replay declares no
 groups.
+
+### Limits of the input policy
+
+The host checks the input policy at registration, and a value outside these bounds refuses the
+whole registration as `INVALID_ARGUMENT`.
+
+| item | bound |
+|---|---|
+| contexts | at most 64, each name unique and at most 63 bytes |
+| grants per context | 1 to 64 |
+| families per grant | 1 to 8, each one the registration subscribes to |
+| route targets, peers and prefixes per grant | at most 128 each |
+| `max_paths` | default 4096, at most 65536 |
+| `max_batch_events` | 0 (the default), 1, or 2 to 16 |
+| `stale_seconds` | 0 (5 seconds) or 1 to 30; only 0 under `STRICT` |
+
+Which lists a grant needs follows its family. An RT-based family (vpnv4, vpnv6, evpn or an opaque
+family with an RD) needs route targets. A unicast family needs peers and prefixes. `ls` and a
+non-RD opaque family need peers and neither route targets nor prefixes.
 
 ### Registering a running plugin again
 
@@ -1884,7 +1907,10 @@ set is lost on a session restart and is rebuilt from the plugin's declarations. 
 local SIDs with the store disabled or from before the inventory was introduced are described in
 the known limitations section.
 
-The manifest format version is 2. Scope is authorization information, so restoring a version 1
+A manifest records a format version: 2 for a plain registration, 3 with an input policy, 4 for
+native, and up to 9 once the later fields (SR Policy, probes, host grants, maps, publications) are
+present. A daemon refuses a version it does not write, so such a plugin stays unrestored. Scope is
+authorization information, so restoring a version 1
 manifest without scope (written by a build before scope was introduced) with an empty scope
 would delete at boot the forwarding state that plugin wrote. So version 1 is refused at restore,
 the state is left pinned, and the plugin drops to unrestored.
@@ -1946,7 +1972,8 @@ removed, and so is every SID at the registration when the host keeps nothing of 
 ([registering a running plugin again](#registering-a-running-plugin-again)).
 A draining SID whose locator, slot or VRF the scope no longer grants is removed at once,
 so to move a SID, add the new VRF or locator to the scope first and remove the old one once the
-drain has ended, at most 10 minutes after the change. A scope that grants two VRFs or locators no
+drain has ended, at most 10 minutes after the change. A handover counts the new SID and the draining
+one against `max_local_sids`, so a plugin at its SID quota cannot move one until it frees a SID. A scope that grants two VRFs or locators no
 longer gives a default for them, so the plugin has to be told which one to use for the rest of its
 declaration.
 
@@ -1966,32 +1993,20 @@ The locator's allocation position does not go back, so the next allocation does 
 address right away. However, when allocation wraps around the auto range, and after a daemon
 restart (the position starts from the beginning of the range), a removed address can become a
 SID of another VRF, and packets from a peer that has not yet processed the withdraw can be
-decapped there. This is a known constraint. With the store enabled, moving a SID by a handover
-avoids it. With the store disabled, a plugin that can give the SID another name can avoid it: add
+decapped there. This is a known constraint. `settings.sid_hold_time_sec` closes it for a time: a
+removed plugin SID's address stays held for its plugin name, SID name and decap VRF, so no one else
+allocates it, and the hold lasts through a restart only with `settings.pin_maps`. With the store
+enabled, moving a SID by a handover avoids it. With the store disabled, a plugin that can give the
+SID another name can avoid it: add
 the new VRF to the scope, declare under a new name, and once the routes have moved, remove the old
 name and the old VRF. The example plugin (`cplane-custom-behavior`) cannot, because its SID name is
 fixed to the single name `self`.
 
-Grant writes and VRF deletion share one leaf lock. A plugin's local SID install holds this lock
-from resolving the VRF name to an ifindex until writing the grant, and VrfDelete wraps
-everything from the grant reference check to the kernel device teardown in the same lock. This
-way a grant never points at an ifindex being released. If install comes first, VrfDelete's check
-sees the grant and refuses the deletion; if VrfDelete comes first, the device is gone and the
-install's resolution fails.
-This lock is taken only innermost, and inside it only the VRF manager's own lock and BPF maps are
-touched, so it does not deadlock with applyMu or the VRF mutation mutex. The VRF mutation mutex
-is not reused as the grant lock. A plugin install takes the grant lock while holding applyMu, so
-with the mutation mutex in its place an install would wait for every VRF RPC, and a path that
-waits for applyMu while holding the mutation mutex would deadlock with it (mutation mutex, then
-applyMu; applyMu, then mutation mutex). A binding update does not take applyMu under the mutation
-mutex: it releases the mutation mutex before `ReconcileAdvertised` takes applyMu, so that its wait
-for each plugin's applyMu and for GoBGP does not hold up the VRF, bridge, CNI and SID port check
-RPCs, which take the mutation mutex. The dedicated leaf lock takes no part in this inversion, so
-it closes the window safely.
-The install side's resolve checks that the kernel device exists in addition to the manager's
-record. A VrfDelete whose teardown got through netlink but whose state persist failed returns an
-error and leaves the old record in the manager, so trusting only the manager would allow writing
-a grant to a released ifindex.
+A grant never points at a VRF being deleted: a plugin's local SID install holds the grant lock
+from resolving the VRF to an ifindex until the grant is written, and `VrfDelete` holds the same
+lock from its grant check to the device teardown. If install comes first, the check sees the grant
+and refuses the deletion; if `VrfDelete` comes first, the resolution fails. The install also checks
+that the kernel device exists, not only the VRF manager's record.
 
 What this lock closes is a window within one daemon run. The grant map is not pinned, so the
 grant map a new run loads is empty, and grants pointing at old ifindexes are not carried over.
@@ -3180,9 +3195,10 @@ declaration that changes only the aux or slot of a SID whose apply was confirmed
 withdraw the referring advertisements; it saves the record and then, if the same owner's entry remains,
 rewrites it in place. If the entry or the owner record is missing, it falls back to removal and
 recreation ([Changing the aux and slot of a live SID](#changing-the-aux-and-slot-of-a-live-sid)).
-For any other content change, the referring advertisements are withdrawn and the old dispatch removed,
-and then the new declaration is saved and applied. An update within the same locator keeps the address.
-Even on a failure partway through a change, the allocation is not returned.
+For any other content change, the host hands the name over to a new address with the store enabled
+([The data plane boundary and aux](#the-data-plane-boundary-and-aux)); with the store disabled it
+withdraws the referring advertisements, removes the old dispatch and applies the new declaration, and
+refuses a change of the decap VRF. Even on a failure partway through a change, the allocation is not returned.
 
 Deletion goes in this order: withdraw the referring advertisements, remove the dispatch and grant, save
 and sync the deletion from the inventory, release the allocator reservation. On a failure partway,
@@ -3205,7 +3221,7 @@ several daemons share the same store are not supported.
 With the store disabled, SID names are kept only in memory, and address stability is limited to a single
 daemon run. With or without persistence, the data plane half's program has to be registered separately.
 
-## Not yet implemented
+## MUP and EVPN forwarding and what stays in the daemon
 
 MUP uplinks and EVPN bridge-domain forwarding can be declared as part of a composition
 (capabilities `mup` and `evpn`). The MUP uplink map has an owner map, and a reconcile rewrites only
@@ -3216,26 +3232,9 @@ as DF election itself is a non-goal of this design.
 
 ## Development workflow
 
-This mechanism is grown on `feature/cplane-plugin`. It does not go into main directly; once it has come
-together, a separate PR from the feature branch to main is opened and decided on.
-
-The initial submission is split into a stack of three. As one it would be 18.8k lines, too many for
-Copilot to review under its line limit. Later additions are also split into reviewable sizes and based
-on the feature branch.
-
-| branch | content |
-|---|---|
-| `cplane-plugin-1-foundation` | Foundation of the BGP demux and behavior claims |
-| `cplane-plugin-2-runtime` | WASM runtime and desired-set apply |
-| `cplane-plugin-phase-a` | advertise / local SID / capability / quota / interop |
-| `cplane-plugin-b1` | scope / separation of Vinbero's own producers / interop with an eBPF half |
-
-The next candidates are:
+Changes go to main through ordinary pull requests. The next candidates are:
 
 - A Rust SDK shim.
-- Producer separation for EVPN advertise. There are two writers, the exporter and operator RPCs, yet
-  they share an anonymous producer. An EVPN withdraw deletes the path without looking at the producer,
-  so adding a name is not enough.
 - Tracking of local SIDs from before the inventory was introduced, and of advertisements across restarts.
 - A reconcile at startup that checks the decap-grant map against the kernel and prunes stale grants
   (see the data plane boundary section).

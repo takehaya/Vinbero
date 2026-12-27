@@ -366,7 +366,7 @@ withdraw されるためです。
 
 ## plugin が書ける面
 
-`bpf.MapOperations` は 101 method の全能オブジェクトなので plugin には
+`bpf.MapOperations` は 200 以上の method を持つ全能オブジェクトなので plugin には
 渡しません。capability ごとに narrow interface を切り、宣言した capability
 に対応する host function だけを link します。宣言に無い能力は「呼べない」
 のではなく存在しません。
@@ -1020,6 +1020,9 @@ host が rib からその plugin の family の経路を読んで event にし (
 では削除をやり直さず、replay がまた失敗したときにもう 1 回削除します。失敗した削除は
 成功するまでやり直します。replay を待つ間は `delivery_idle` が false です。
 
+この replay を求める command はありません。登録中は input policy を変えられないので、
+`max_paths` を上げるにはいったん登録を解除します。次の登録の replay で入力が戻ります。
+
 host は原因を障害ごとに 1 回 warning として log に出します。同じ原因で replay が
 また失敗しても出しません。replay で入力が戻ると info を 1 回出します。plugin の
 stats の入力障害 (`input_fault`) には、原因の後に次の replay までの時間と、続けて
@@ -1073,6 +1076,25 @@ keyed group を持つ owner には、宣言が無くても sweeper が 30 秒ご
 期限が来たときは、期限を残したまま 30 秒ごとに確かめ、書けるようになった後の
 最初の機会に apply します。replay が group を宣言しなくても、この apply は止まり
 ません。
+
+### input policy の制限
+
+host は登録時に input policy を検査し、次の範囲を外れた値があれば登録全体を
+`INVALID_ARGUMENT` で拒否します。
+
+| 項目 | 範囲 |
+|---|---|
+| context | 64 個まで。名前は一意で 63 byte まで |
+| context ごとの grant | 1 から 64 |
+| grant ごとの family | 1 から 8。すべて登録が購読する family |
+| grant ごとの route target、peer、prefix | それぞれ 128 件まで |
+| `max_paths` | 既定 4096、最大 65536 |
+| `max_batch_events` | 0 (既定)、1、または 2 から 16 |
+| `stale_seconds` | 0 (5 秒) または 1 から 30。`STRICT` では 0 のみ |
+
+grant に必要な list は family で決まります。RT を使う family (vpnv4、vpnv6、evpn、RD を持つ
+opaque family) には route target が要ります。unicast の family には peer と prefix が要ります。
+`ls` と RD を持たない opaque family には peer が要り、route target と prefix は指定できません。
 
 ### 動いている plugin の再登録
 
@@ -1862,7 +1884,9 @@ store 有効時は SID inventory が guest より先に live 集合へ復元さ�
 session の再起動で失われ、plugin の宣言から作り直します。store 無効時や inventory
 導入前の local SID の制約は、既知の限界の節に記載しています。
 
-manifest の format version は 2 です。scope は認可情報なので、scope を持たない
+manifest の format version は、素の登録なら 2、input policy を持つ登録なら 3、native なら 4 で、
+SR Policy、probe、host grant、map、公開値の項目が加わると 9 まで上がります。daemon は自分が書かない
+version を拒否するので、その plugin は unrestored のまま残ります。scope は認可情報なので、scope を持たない
 version 1 の manifest (scope 導入前の build が書いたもの) を空 scope で restore
 すると、その plugin が書いた転送状態を boot 時に消してしまいます。そこで version 1 は
 restore を拒否し、状態を pinned のまま残して plugin を unrestored に落とします。
@@ -1921,7 +1945,8 @@ SID と、それを指す経路を残すので、同じく handover になりま
 どの SID も消します ([動いている plugin の再登録](#動いている-plugin-の再登録))。drain 中の SID は、
 その locator、slot、VRF を scope が許可しなくなるとすぐに消えます。そのため SID を移すときは、
 先に scope に新しい VRF か locator を加え、drain が終わってから (変えてから長くて 10 分後)
-古いものを外します。VRF か locator を 2 つ許可する scope からは、それらの既定値が決まらないので、
+古いものを外します。handover では新しい SID と drain 中の SID の両方が `max_local_sids` に数えられるので、
+SID の quota に達している plugin は、1 つ空けるまで SID を移せません。VRF か locator を 2 つ許可する scope からは、それらの既定値が決まらないので、
 宣言のほかの部分にどちらを使うかを plugin に指定する必要があります。
 
 store が無効なときは、再起動をまたいで drain を保つものが無いので、decap VRF を変える再宣言は
@@ -1939,29 +1964,18 @@ unregister、宣言から名前を外す)、その address は locator に返り
 位置は戻らないので、次の割り当てがすぐにその address を取ることはありません。ただし、割り当てが
 auto の範囲を一周したときと、daemon の再起動の後 (位置は範囲の先頭から始まります) には、
 外した address が別の VRF の SID になり、withdraw をまだ処理していない相手の packet がそこへ
-decap されることがあります。これは既知の制約です。store が有効なら、handover で SID を移せば
+decap されることがあります。これは既知の制約です。`settings.sid_hold_time_sec` を設定すると、消した plugin の SID の
+address は、plugin 名、SID 名、decap VRF に対してその間だけ保持され、ほかの誰も確保できません。保持が再起動をまたぐのは
+`settings.pin_maps` が有効なときだけです。store が有効なら、handover で SID を移せば
 避けられます。store が無効なときは、SID に別の名前を付けられる plugin なら避けられます。scope に
 新しい VRF を加えてから新しい名前で宣言し、経路が移ってから古い名前と古い VRF を外します。
 例の plugin (`cplane-custom-behavior`) は、SID の名前が `self` 1 つに決まっているので、この順序を
 取れません。
 
-grant の書き込みと VRF 削除は 1 本の leaf lock を共有します。plugin の local SID
-install は VRF 名を ifindex へ解決してから grant を書くまでこの lock を持ち、VrfDelete
-は grant 参照チェックから kernel device teardown までを同じ lock で囲みます。これで grant
-が解放中の ifindex を指すことがなくなります。install が先なら VrfDelete のチェックが
-grant を見て削除を拒み、VrfDelete が先なら device が消えて install の解決が失敗します。
-この lock は最内側でだけ取り、内側では VRF manager 自身の lock と BPF map しか触らないので
-applyMu や VRF mutation mutex と deadlock しません。VRF mutation mutex は grant lock に流用
-しません。plugin install は applyMu を持ったまま grant lock を取るので、mutation mutex を
-grant lock にすると install が VRF の RPC をすべて待つことになり、mutation mutex を持ったまま
-applyMu を待つ経路があれば deadlock します (mutation mutex から applyMu、applyMu から
-mutation mutex)。binding 更新は mutation mutex の下で applyMu を取りません。mutation mutex を
-放してから `ReconcileAdvertised` で applyMu を取ります。各 plugin の applyMu と GoBGP を待つ間、
-mutation mutex を取る VRF、bridge、CNI、SID port check の RPC を止めないためです。
-専用の leaf lock はこの逆転に関与しないので安全に閉じられます。
-install 側の resolve は manager の記録に加えて kernel の device 実在も照合します。teardown が
-netlink まで済んで state の persist だけ失敗した VrfDelete は error を返して manager に旧記録を
-残すので、manager だけを信じると解放済み ifindex へ grant を書けてしまうためです。
+grant が削除中の VRF を指すことはありません。plugin の local SID install は VRF 名を ifindex に
+解決してから grant を書くまで grant lock を持ち、`VrfDelete` は grant の確認から device の
+teardown まで同じ lock を持ちます。install が先なら確認が grant を見て削除を拒み、`VrfDelete` が
+先なら解決が失敗します。install は VRF manager の記録だけでなく、kernel の device の実在も確かめます。
 
 この lock が閉じるのは 1 つの daemon run の中の窓です。grant の map は pin しないので、新しい run
 が読み込む grant の map は空で、古い ifindex を指す grant は引き継ぎません。graceful restart では、
@@ -3123,8 +3137,9 @@ install が失敗した場合は成功通知せず、予約を保持して再試
 SID の aux か slot だけが変わった宣言は、参照広告を withdraw せず、記録を保存してから、同じ owner の
 entry が残っていればその場で書き換えます。entry か owner の記録が無ければ、撤去と再作成に戻り
 ます ([動いている SID の aux と slot の変更](#動いている-sid-の-aux-と-slot-の変更))。
-それ以外の内容変更時は参照広告を withdraw し、古い dispatch を撤去してから新しい宣言を
-保存・適用します。同じ locator 内の更新は address を維持します。変更途中の失敗でも割り当ては返しません。
+それ以外の内容変更では、store が有効なら名前を新しい address へ handover します
+([data plane 境界と aux](#data-plane-境界と-aux))。store が無効なら参照広告を withdraw し、古い
+dispatch を撤去してから新しい宣言を適用し、decap VRF の変更は拒否します。変更途中の失敗でも割り当ては返しません。
 
 削除は参照広告の withdraw、dispatch と grant の撤去、inventory からの削除を保存・同期、
 allocator の予約解放の順です。途中失敗では追跡を保持します。rename 後の fsync 失敗では
@@ -3143,7 +3158,7 @@ store をバックアップから復旧して再起動してください。store
 store 無効時の SID 名は memory のみで保持し、address の安定性は一回の daemon 実行内に
 限られます。永続化の有無にかかわらず、data plane half の program の登録は別途必要です。
 
-## まだ無いもの
+## MUP と EVPN の転送と daemon に残るもの
 
 MUP の uplink と EVPN の bridge-domain の転送は、composition の一部として宣言
 できます (capability の `mup` と `evpn`)。MUP の uplink map には owner map が
@@ -3155,26 +3170,9 @@ daemon に残り、plugin からは宣言できません。DF election のよう
 
 ## 開発の進め方
 
-この機構は `feature/cplane-plugin` に積んで育てます。main には直接入れず、
-まとまった時点で feature branch から main への PR を別に立てて判断します。
-
-初回投入は 3 本の stack に割ってあります。1 本にすると 18.8k 行になり、
-Copilot が行数上限でレビューできないためです。以後の追加も、レビューを
-受けられる大きさに割って feature branch を base にします。
-
-| branch | 内容 |
-|---|---|
-| `cplane-plugin-1-foundation` | BGP demux と behavior claim の土台 |
-| `cplane-plugin-2-runtime` | WASM runtime と desired-set apply |
-| `cplane-plugin-phase-a` | advertise / local SID / capability / quota / interop |
-| `cplane-plugin-b1` | scope / vinbero 自身の producer 分離 / eBPF half を持つ interop |
-
-次に足す候補は次のとおりです。
+変更は通常の pull request で main に入れます。次に足す候補は次のとおりです。
 
 - Rust の SDK shim。
-- EVPN advertise の producer 分離。exporter と operator の RPC の 2 つの書き手が
-  あるのに無名の producer を共有しています。EVPN の withdraw は producer を
-  見ずに path を消すので、名前を付けるだけでは足りません。
 - inventory 導入前の local SID と、再起動を跨ぐ広告の追跡。
 - 起動時に decap-grant map を kernel と突き合わせて stale な grant を刈る
   reconcile (data plane 境界の節)。
