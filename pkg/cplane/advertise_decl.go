@@ -271,14 +271,20 @@ func (p *PluginOps) reconcileBindingAdvertisedLocked(ctx context.Context) (int, 
 // release can wake the owner earlier, without changing any BGP deadline.
 func (p *PluginOps) retryOwnerRoutes() {
 	released := p.releases.Take()
-	if !released && !p.retryDue() {
+	if !released && !p.retryDue() && !p.pathCleanupDue() {
 		return
 	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	follows := p.gen.followsBindings() && !p.bindingEditWaitsLocked()
+	owns := p.gen.followsBindings()
+	follows := owns && !p.bindingEditWaitsLocked()
 	p.mu.Unlock()
+	if owns && p.pathCleanupDue() {
+		if err := p.sweepPathsLocked(); err != nil {
+			p.logger.Debug("plugin ECMP cleanup still pending", zap.Error(err))
+		}
+	}
 	if !follows || (!released && !p.retryDue()) {
 		return
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -291,13 +292,28 @@ func (p *PluginOps) deferredPaths() map[uint32]bool {
 	return ids
 }
 
-func (p *PluginOps) sweepPathsLocked() error {
+// Like route retries, a worker observes the deadline before taking applyMu.
+// An owner without a worker can drive the retry directly.
+func (p *PluginOps) pathCleanupDue() bool {
+	next := p.pathRetry.Load()
+	return next != 0 && (p.routeWake == nil || next <= time.Now().UnixNano())
+}
+
+func (p *PluginOps) sweepPathsLocked() (err error) {
 	o := p.pathOwner()
 	if o == nil {
 		return nil
 	}
+	defer func() {
+		if err != nil {
+			p.pathBackoff = nextBackoff(p.pathBackoff)
+			p.pathRetry.Store(time.Now().Add(p.pathBackoff).UnixNano())
+		} else if p.pathBackoff != 0 {
+			p.pathBackoff = 0
+			p.pathRetry.Store(0)
+		}
+	}()
 	if err := p.refreshPathRefs(o); err != nil {
-		o.cleanup = true
 		return err
 	}
 	if len(o.dirty) == 0 {
@@ -324,7 +340,6 @@ func (p *PluginOps) sweepPathsLocked() error {
 			p.paths.stop(id, g)
 		}
 	}
-	o.cleanup = len(errs) > 0
 	p.mu.Lock()
 	for af, count := range o.probed {
 		p.unprobed[af] = p.paths.prober == nil && count > 0

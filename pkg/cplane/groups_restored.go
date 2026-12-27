@@ -381,7 +381,7 @@ func (p *PluginOps) expireRestored() time.Duration {
 	defer p.applyMu.Unlock()
 	b := keptBounds{now: time.Now(), hold: p.restoredHold()}
 	h := p.headendHolds[p.owner]
-	if o := p.pathOwner(); o != nil && o.cleanup {
+	if o := p.pathOwner(); o != nil && p.pathCleanupDue() {
 		// The last trigger may have gone before its group deletion
 		// failed. Finish the cleanup only while this generation owns it.
 		p.mu.Lock()

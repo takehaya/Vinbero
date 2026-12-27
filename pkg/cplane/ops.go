@@ -1123,6 +1123,9 @@ func (p *PluginOps) PendingDeclarations() int {
 	defer p.mu.Unlock()
 	// A condemned group still installed waits on its removal.
 	n := len(p.pending) + p.groups.sources.pendingRemovals()
+	if p.pathRetry.Load() != 0 {
+		n++
+	}
 	if p.policyPending {
 		n++
 	}

@@ -411,7 +411,7 @@ func (p *PluginOps) expireKept() time.Duration {
 		}
 	}
 	p.mu.Unlock()
-	if o := p.pathOwner(); o != nil && o.cleanup && removes && p.sweepPathsLocked() != nil {
+	if removes && p.pathCleanupDue() && p.sweepPathsLocked() != nil {
 		b.retry()
 	}
 	if !p.keepsReplaced() {

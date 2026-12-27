@@ -1264,7 +1264,7 @@ func TestHeadendPathsExpiryDuringCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.failRemove = true
-	if err := commitPaths(p, AFv4); err == nil || len(f.v4) != 1 || !p.pathOwner().cleanup {
+	if err := commitPaths(p, AFv4); err == nil || len(f.v4) != 1 || p.pathRetry.Load() == 0 {
 		t.Fatal("expected a pending group deletion", err)
 	}
 	p.restoredState.decided = true

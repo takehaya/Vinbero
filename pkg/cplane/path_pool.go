@@ -60,7 +60,6 @@ type pathOwner struct {
 	probed  [2]int
 	dirty   map[uint32]*installedPath
 	repair  bool // a partial write needs a fresh inventory before any group can go
-	cleanup bool
 }
 
 type installedPath struct {

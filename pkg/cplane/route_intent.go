@@ -16,6 +16,8 @@ type routeIntent struct {
 	clearOrder atomic.Uint64
 	edits      routeEdits
 
+	pathRetry      atomic.Int64 // deadline of the last failed ECMP cleanup, or zero
+	pathBackoff    time.Duration
 	forwardPending atomic.Bool
 	waiting        atomic.Int64
 	suppressed     atomic.Int64

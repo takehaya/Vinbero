@@ -288,7 +288,7 @@ func (p *PluginOps) finishPoliciesLocked(s *policyState, next issues) {
 	}
 	s.next = time.Time{}
 	if len(next) > 0 {
-		s.backoff = min(time.Minute, max(time.Second, 2*s.backoff))
+		s.backoff = nextBackoff(s.backoff)
 		s.next = time.Now().Add(s.backoff)
 		if p.policySweeper != nil {
 			p.policySweeper.wake()
