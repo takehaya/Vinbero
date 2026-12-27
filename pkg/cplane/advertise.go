@@ -160,8 +160,8 @@ type AdvertiseSet struct {
 	// originated and not withdrawn.
 	live    map[bpf.OwnerTag]map[string]AdvertisedRoute
 	intents map[bpf.OwnerTag]*routeIntent
-	// Explicit grants can shrink before a withdrawal succeeds.
-	explicit bart.Table[bpf.OwnerTag]
+	// A locator or an explicit grant can go before withdrawal succeeds.
+	prefixes bart.Table[bpf.OwnerTag]
 
 	// producerMu guards the per-owner advertiser views, which are built on
 	// first use and kept because the session tracks paths by the name they
@@ -230,7 +230,7 @@ func (a *AdvertiseSet) withdrawOne(ctx context.Context, owner bpf.OwnerTag, k st
 	a.mu.Lock()
 	delete(a.live[owner], k)
 	if r.Family == bgp.FamilyIPv6Unicast {
-		a.explicit.Delete(netip.MustParsePrefix(r.Prefix))
+		a.prefixes.Delete(netip.MustParsePrefix(r.Prefix))
 	}
 	a.mu.Unlock()
 	if a.leases != nil {
@@ -288,14 +288,14 @@ func (a *AdvertiseSet) originateOne(ctx context.Context, adv Advertiser, owner b
 }
 
 // The owner serializes writes under applyMu. A grant can change while
-// the wire path stays the same. Keep any explicit reservation until
+// the wire path stays the same. Keep the prefix reserved until
 // withdrawOne confirms that the path is gone.
 func (a *AdvertiseSet) recordLive(owner bpf.OwnerTag, key string, r AdvertisedRoute) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.live[owner][key] = r
-	if r.Family == bgp.FamilyIPv6Unicast && r.locatorGrant == "" {
-		a.explicit.Insert(netip.MustParsePrefix(r.Prefix), owner)
+	if r.Family == bgp.FamilyIPv6Unicast {
+		a.prefixes.Insert(netip.MustParsePrefix(r.Prefix), owner)
 	}
 }
 

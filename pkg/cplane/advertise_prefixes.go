@@ -96,7 +96,7 @@ func (m *Manager) checkLivePrefixes(name string, grants []string) error {
 		if err != nil {
 			return err
 		}
-		for _, covers := range []iter.Seq2[netip.Prefix, bpf.OwnerTag]{a.explicit.Supernets(p), a.explicit.Subnets(p)} {
+		for _, covers := range []iter.Seq2[netip.Prefix, bpf.OwnerTag]{a.prefixes.Supernets(p), a.prefixes.Subnets(p)} {
 			for q, owner := range covers {
 				if name == "" || owner != self {
 					return fmt.Errorf("cplane: %w: %s overlaps live %s of %q", ErrGrantHeld, p, q, owner)

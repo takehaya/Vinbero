@@ -28,9 +28,13 @@ func TestAdvertiseGrantTransition(t *testing.T) {
 	if _, err := old.ReconcileAdvertised(t.Context()); err == nil || set.LiveCount(ownerA) != 1 {
 		t.Fatalf("wanted failed locator withdrawal, got %v", err)
 	}
+	m := Manager{unrestored: map[string]UnrestoredPlugin{}, advertise: set, locatorInfo: locs, localSIDs: &LocalSIDSet{}}
+	p := netip.MustParsePrefix("fd00:2::/64")
+	if err := m.checkGrantsExclusive("other", Scope{AdvertisePrefixes: []string{p.String()}}); !errors.Is(err, ErrGrantHeld) {
+		t.Errorf("covering grant accepted before re-registration despite failed withdrawal: %v", err)
+	}
 	sc.Locators = []string{"main"}
 	sc.AdvertisePrefixes = []string{key}
-	m := Manager{unrestored: map[string]UnrestoredPlugin{}, advertise: set, locatorInfo: locs, localSIDs: &LocalSIDSet{}}
 	if err := m.checkGrantsExclusive("a", sc); err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +58,7 @@ func TestAdvertiseGrantTransition(t *testing.T) {
 		t.Fatalf("wanted failed narrowing, got %v", err)
 	}
 	m.recordUnrestoredWith(Registration{Name: "a", Scope: sc}, errors.New("failed narrowing"), headendSlotsRead{})
-	p := netip.MustParsePrefix("fd00:2::/64")
+
 	if e := m.checkGrantsExclusive("other", Scope{AdvertisePrefixes: []string{p.String()}}); !errors.Is(e, ErrGrantHeld) {
 		t.Errorf("another plugin allowed overlapping prefix while /128 still live: %v", e)
 	}
