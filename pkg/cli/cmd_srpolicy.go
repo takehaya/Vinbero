@@ -198,14 +198,14 @@ func srPolicyCommand() *cli.Command {
 					if useJSON(c) {
 						return printJSON(resp.Msg.Entries)
 					}
-					headers := []string{"COLOR", "ENDPOINT", "POLICY_ID", "ORIGIN", "PREF", "ACTIVE", "WEIGHT", "INSTALLED", "SEGMENTS", "INVALID_LISTS"}
+					headers := []string{"COLOR", "ENDPOINT", "POLICY_ID", "ORIGIN", "PREF", "ACTIVE", "SEGMENTS", "WEIGHT", "INSTALLED", "INVALID_LISTS"}
 					var rows [][]string
 					for _, e := range resp.Msg.Entries {
 						rows = append(rows, retainedPolicyRows(e)...)
 						if len(e.Candidates) == 0 && len(e.RetainedLists) == 0 {
 							rows = append(rows, []string{
 								fmt.Sprintf("%d", e.Color), e.Endpoint, fmt.Sprintf("%d", e.PolicyId),
-								"-", "-", "-", "-", "-", "(awaiting candidate)", "-",
+								"-", "-", "-", "(awaiting candidate)", "-", "-", "-",
 							})
 							continue
 						}
@@ -232,7 +232,7 @@ func formatSRPolicyOrigin(o v1.SrPolicyOrigin) string {
 func retainedPolicyRows(e *v1.SrPolicyEntry) [][]string {
 	var rows [][]string
 	for _, l := range e.RetainedLists {
-		rows = append(rows, []string{fmt.Sprint(e.Color), e.Endpoint, fmt.Sprint(e.PolicyId), "-", "-", "retained", fmt.Sprint(l.Weight), "true", strings.Join(l.Segments, ","), "-"})
+		rows = append(rows, []string{fmt.Sprint(e.Color), e.Endpoint, fmt.Sprint(e.PolicyId), "-", "-", "retained", strings.Join(l.Segments, ","), fmt.Sprint(l.Weight), "true", "-"})
 	}
 	return rows
 }
@@ -250,7 +250,7 @@ func policyListRows(e *v1.SrPolicyEntry, c *v1.SrPolicyCandidate, active string)
 			weight = fmt.Sprint(l.Weight)
 			installed = strconv.FormatBool(l.Installed)
 		}
-		rows = append(rows, []string{fmt.Sprint(e.Color), e.Endpoint, fmt.Sprint(e.PolicyId), formatSRPolicyOrigin(c.Origin), fmt.Sprint(c.Preference), active, weight, installed, strings.Join(l.Segments, ","), strings.Trim(strings.Join([]string{invalid, l.Reason}, "; "), "; ")})
+		rows = append(rows, []string{fmt.Sprint(e.Color), e.Endpoint, fmt.Sprint(e.PolicyId), formatSRPolicyOrigin(c.Origin), fmt.Sprint(c.Preference), active, strings.Join(l.Segments, ","), weight, installed, strings.Trim(strings.Join([]string{invalid, l.Reason}, "; "), "; ")})
 		invalid = ""
 	}
 	return rows
