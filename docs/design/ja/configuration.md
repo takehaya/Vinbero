@@ -4,30 +4,33 @@ Vinbero の daemon (`vinberod`) は YAML ファイル 1 本で設定します (`
 
 ## ファイル構造
 
-トップレベルは 5 セクション:
+起動時に XDP を attach する interface を `internal.devices` に並べます。
+例えば `eth0` だけなら、次の設定で始められます。
 
 ```yaml
-internal:    # daemon 内部 (デバイス, BPF, server bind, logger)
-  ...
-settings:    # 挙動フラグと map capacity
-  ...
-bgp:         # in-process BGP (speaker は --bgp-enabled で起動したときだけ動く。キー、peer の timer、vrf_bindings の検査は常に行う)
-  ...
-vrfs:        # boot 時に宣言する VRF
-  ...
-prober:      # ECMP path group の liveness prober
-  ...
+internal:
+  devices: [eth0]
 ```
 
-この一覧にないキーがあると、vinberod は起動せずエラーで終了します。エラーはファイル名と、キーの名前と行を示します (`vinbero.yml: invalid config: line 2: unknown key vrfs.default_denny` など)。この検査で見つかった問題が 20 を超えるときは、最初の 20 を示し、残りは数だけを `and 5 more` のように示します。値の型が合わないもの (`hold_time_sec: 9s` など) は、この検査を通ったあとの読み込みで以前と同じエラーになり、こちらは数を絞りません。以前の版は知らないキーを黙って読み飛ばしていたため、`default_denny` や `graceful_restart.enable` のような綴りの誤りがあると、その設定は既定値のまま起動していました。この版からは、そうしたキーが残っていると daemon が起動しなくなります。エラーに出たキーを直すか、消してください。
+起動後に attach する場合は `devices` を省略できます。
+`internal` には BPF、待受アドレス、log の設定も書けます。
+動作と map 容量は `settings`、起動時の VRF は `vrfs`、ECMP path group の死活監視は `prober` で指定します。
+`bgp` の speaker は `--bgp-enabled` で起動しますが、キー、peer の timer、`vrf_bindings` は常に検査します。
 
-次の書き方も、以前の版では警告なしに値が落ちていたため、エラーで止めます。
+未知のキーがあると起動できません。
+`vinbero.yml: invalid config` に続く `line 2: unknown key vrfs.default_denny` などを見て、キーを直すか削除します。
+以前は `default_denny` や `graceful_restart.enable` などの誤記を無視し、既定値で起動していました。
+検査結果は先頭 20 件と残りの件数 (`and 5 more` など) を表示します。
+`hold_time_sec: 9s` などの型の誤りは、その後の読み込みで件数制限なく報告します。
 
-- 値のないリストの要素 (`-` だけの行や `null`)。要素ごと落ち、後ろの要素の番号がずれていました。
-- 整数のキーに書いた小数 (`hold_time_sec: 0.5` など)。小数点以下が切り捨てられ、この例では既定値の 90 になっていました。小数として読まれる数のうち、float64 で丸められるもの (`9007199254740993.0` や、int64 の範囲を外れる `-9223372036854775809`) も同じ扱いです。キーの型の範囲を外れる小数のうち、`int` や `int64` のキーに書いた `9223372036854775808.0` は、以前の版では警告なしに負の最小値へ変わっていました。それより狭い型のキーに書いたもの (符号なしのキーの `-9.0` や `block_len: 256.0` など) は以前の版でもエラーでしたが、行だけを示してキーを示さなかったので、ほかの値と同じ形でキーも示すようにしました。
-- 同じキーを alias でもう一度書いたもの。`families` のように名前が自由なキーでは、先に書いた値が置き換わっていました。
-- `families` のように名前が自由なキーを数字のまま書き (`220:` など)、同じ名前のキーに null 以外の値を merge (`<<`) でも渡したもの。merge で渡した値が置き換えていました。キーをタグなしの引用符で囲むと (`"220":`)、書いた値が残ります。
-- `---` で区切った 2 つ目以降の YAML document (中身のないものは除く)。読まれるのは最初の document だけでした。
+以前は次の場合も値が失われました。
+今は起動時にエラーになります。
+
+- リストの `-` だけの行や `null` は、要素が消えて後続の添字がずれていました。
+- 整数欄の `hold_time_sec: 0.5` は切り捨てで 0 になり、既定の 90 が使われました。float64 が丸める `9007199254740993.0` や int64 の範囲外の `-9223372036854775809` も拒否します。`int` や `int64` の `9223372036854775808.0` は最小値になっていました。符号なしの `-9.0` や `block_len: 256.0` は以前からエラーですが、今は行に加えてキーも示します。
+- alias で同じキーを繰り返すと、`families` など名前が自由なキーでは先の値が上書きされました。
+- そのキーを `220:` のように数字で書くと、`<<` で merge した同名の null 以外の値が優先されました。タグなしで `"220":` と書けば指定した値が残ります。
+- `---` 以降の YAML document は読み飛ばされました。空の document は今も使えます。
 
 トップレベルの `x-` で始まるキーだけは読み飛ばします。YAML の anchor を置いておき、下で参照するために使えます。
 
@@ -41,7 +44,7 @@ vrfs:
 
 ## 全フィールド一覧
 
-### `internal.devices` (必須)
+### `internal.devices`
 
 XDP をアタッチするインターフェース名の配列。`make bpf-gen` 済みの BPF オブジェクトが各デバイスの ingress に attach されます。起動後に作られる interface は `vinbero device attach` で追加できます ([device_attach.md](device_attach.md))。
 
@@ -89,28 +92,9 @@ internal:
 
 `bind` で listen できない場合 (port が使用中、address が interface に無いなど)、vinberod は `start server: listen tcp ...` の error で終了します。`Vinbero started successfully` の log は、listen を始めた後に出ます。起動後に API の待受が止まった場合は error を log に残し、転送と BGP は続けます。API への新しい接続は vinberod を再起動するまで受け付けません。
 
-同じ HTTP サーバに以下の運用エンドポイントを公開します。
-
-- `GET /health`: 生存確認 (`200 OK`)
-- `GET /metrics`: Prometheus exposition format のメトリクス (スクレイプ時にオンデマンド収集)
-  - データプレーン: `vinbero_xdp_stats_enabled`、`vinbero_xdp_packets_total{counter}`、`vinbero_xdp_bytes_total{counter}`、`vinbero_xdp_slot_packets_total{map_type,slot,name}`、`vinbero_xdp_slot_bytes_total{map_type,slot,name}`
-  - BPF map 使用量: `vinbero_bpf_map_entries{map}`、`vinbero_bpf_map_max_entries{map}`
-  - BGP / Exporter: `vinbero_bgp_enabled`、`vinbero_bgp_peer_established{neighbor,peer_asn}`、`vinbero_bgp_peer_state_info{neighbor,peer_asn,state}`、`vinbero_bgp_export_prefixes{vrf}`、`vinbero_bgp_export_limit_reached{vrf}`、`vinbero_bgp_underlay_export_prefixes`、`vinbero_bgp_underlay_export_limit_reached`、`vinbero_bgp_evpn_export_macs{bd_id,vrf}`、`vinbero_bgp_evpn_export_rt3_advertised{bd_id,vrf}`、`vinbero_bgp_evpn_export_limit_reached{bd_id,vrf}`、`vinbero_bgp_evpn_export_ethernet_segments`
-  - Prober / Control-plane plugin / スクレイプ状態: `vinbero_prober_enabled`、`vinbero_prober_path_up{group_id,path_index,dst}`、`vinbero_prober_path_rtt_seconds{group_id,path_index,dst}`、`vinbero_prober_path_transitions_total{group_id,path_index,dst}`、`vinbero_prober_path_miss_streak{group_id,path_index,dst}`、`vinbero_cplane_plugin_*`、`vinbero_scrape_success{subsystem}`
-  - Go / Process ランタイム: `go_*`、`process_open_fds`、`process_resident_memory_bytes` 等 (`prometheus/client_golang` 標準 Collector)
-
-1 つの RPC の要求の大きさは、圧縮した状態でも展開後でも 16 MiB までです。plugin を登録する `PluginService` だけは 64 MiB までで、`settings.cplane_plugins.limits` の `max_module_bytes` と `max_buffer_bytes` (書かなければ既定値) の合計の 2 倍が 64 MiB を超えるときは、その大きさまで受け付けます。`CplanePluginRegister` の input policy と scope も、この大きさに含みます。超えた要求は `resource_exhausted` で失敗します。独立した entry を多数送る client は、要求を分けてください。1 つの defined set や policy を置き換える `BgpDefinedSetPut` と `BgpPolicyPut`、まとめて適用する `BatchModifyRouteTargets` は分けられないので、この大きさが上限です。
-
-client が送信を止めた接続は、次の時間で閉じます。`/health` と `/metrics` への接続も同じです。handler の実行時間と、client が応答を読む時間は制限しません。
-
-| 対象 | 時間 |
-|---|---|
-| 接続してから、HTTP/1.1 は最初の要求の header、HTTP/2 は接続の始めに送る preface を受け取り終えるまで | 10 秒 |
-| HTTP/1.1 の 2 つ目以降の要求で、最初の 4 byte から header の終わりまで | 10 秒 |
-| 要求の受信 (HTTP/1.1 は要求の最初の数 byte が届いてから、HTTP/2 は header の後の body) | 5 分 |
-| 次の要求を待つ接続 (HTTP/1.1 は次の要求の最初の 4 byte まで) | 2 分 |
-
-5 分は、data が届き続けていても延びません。HTTP/2 では、header が途中で止まった接続も、ほかに処理中の要求が無くなってから 2 分で閉じます。body の受信が 5 分を超えたときは、その要求だけが失敗し、接続は残ります。
+上の例では `GET http://127.0.0.1:8080/health` で生存確認ができます (正常時は `200 OK`)。
+同じアドレスの `/metrics` から Prometheus の指標を取得できます。
+[HTTP の制限と指標](#http-の制限と指標) を参照してください。
 
 ### `internal.logger.*`
 
@@ -132,7 +116,9 @@ internal:
 
 ### `settings.enable_stats`
 
-`true` で per-action global stats (`stats_map`) と per-slot invocation stats (`slot_stats_*`) を有効化します。BPF 側は `const volatile enable_stats` としてコンパイル時置換され、`false` 時は stats 書き込み経路自体が dead code 化 (hot path コスト 0)。
+`true` で action ごとの統計 (`stats_map`) と slot ごとの呼び出し統計 (`slot_stats_*`) を有効にします。
+vinberod は BPF のロード時に `const volatile enable_stats` を設定します。
+既定の `false` では verifier が統計の書き込み処理を除くため、パケット処理に負荷がかかりません。
 
 ```yaml
 settings:
@@ -166,10 +152,10 @@ vinberod を再起動しても (計画した停止でも crash でも)、転送�
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
 | `enabled` | bool | `false` | graceful restart を有効にする |
-| `restart_time_sec` | uint | `120` | BGP の Graceful Restart Capability で相手に伝える Restart Time (1..4095 秒)。再起動した vinberod が、相手の End-of-RIB を待って前回の状態を保つ上限にも使います |
+| `restart_time_sec` | uint32 | `120` | BGP の Graceful Restart Capability で相手に伝える Restart Time (1..4095 秒)。再起動した vinberod が、相手の End-of-RIB を待って前回の状態を保つ上限にも使います |
 | `families` | 文字列の list | すべて | Graceful Restart を negotiate する family。`vpnv4`、`vpnv6`、`evpn`、`sr_policy_ipv6`、`mup_ipv4`、`mup_ipv6`、`ipv4_unicast`、`ipv6_unicast` と `bgp.global.opaque_families` の名前を書けます。キーがなければ、そのすべてです。`enabled` のとき、知らない名前があると設定の読み込みで失敗します |
 | `long_lived.enabled` | bool | `false` | Long-Lived Graceful Restart (RFC 9494) も negotiate する。`enabled` が必要です |
-| `long_lived.restart_time_sec` | uint | `3600` | 相手に伝える Long-lived Stale Time (1..16777215 秒)。Restart Time が尽きたあと、相手がこの node の経路を LLGR_STALE として保つ長さです |
+| `long_lived.restart_time_sec` | uint32 | `3600` | 相手に伝える Long-lived Stale Time (1..16777215 秒)。Restart Time が尽きたあと、相手がこの node の経路を LLGR_STALE として保つ長さです |
 | `long_lived.families` | 文字列の list | Graceful Restart の family | Long-Lived Graceful Restart を negotiate する family。`families` を書いたときは、そのどれかでなければなりません |
 
 ```yaml
@@ -202,7 +188,10 @@ settings:
 
 ### `settings.fdb_aging_seconds`
 
-End.DT2 の FDB エントリを aging で削除する秒数。`0` で aging 無効 (静的 FDB のみ)。ただし `settings.l2.bum_mode: xdp` の BD のローカルの MAC は、`0` のときも bridge の既定と同じ 300 秒で消します ([bum_mode.md](bum_mode.md) 参照)。tc モードの BD で bridge が持っているローカルの MAC には効きません。その寿命は bridge の `ageing_time` で決まります。bridge が持っていないローカルの MAC は `0` のときも 300 秒で消します ([bridge_domain.md](bridge_domain.md) 参照)。
+End.DT2 が学習したリモート MAC など、動的な FDB entry を削除するまでの秒数です。
+`0` 以下でも学習は続きますが、リモート MAC は時間が経っても削除されません。
+tc モードで bridge が保持するローカル MAC の寿命は bridge の `ageing_time` で決まります。
+それ以外のローカル MAC は、`0` 以下でも [XDP モードの BD](bum_mode.md) や [監視中の bridge](bridge_domain.md) では 300 秒で削除されます。
 
 | 型 | デフォルト |
 |---|---|
@@ -215,24 +204,38 @@ settings:
 
 ### `settings.sid_hold_time_sec`
 
-削除した SID のアドレスを、その SID を入れた主体のために保留しておく秒数です。保留中のアドレスに届いたパケットは捨て、そこへ SID を入れ直せるのは同じ主体だけです。保留は `vinbero sid hold list` で確認でき、`vinbero sid hold release` で終えられます。`0` では削除したアドレスをすぐに空け、起動時には前回の実行が残した保留も終えます。保留は SID の entry を保留の印で置き換えます。満杯の LPM trie の entry の書き換えを拒む kernel ([getting_started.md](getting_started.md#前提条件)) では、満杯の `sid_function_map` に印を書くときに entry を消してから書き、その書き込みに失敗すると、SID を保留せずに消して warning (`SID removed without a hold`) を出します。同じように、そこで主体が保留中のアドレスを取り戻すとき、消した後に新しい SID も印も書けなければ、アドレスは entry の無いまま、その主体のために保留を続けます。そのアドレスではほかの主体をこれまでどおり拒否しますが、そのアドレスへの packet は捨てずに、それを覆う SID があればそこへ届きます。それを覆う短い prefix の SID も拒否しません。再起動するとこの保留は終わります。
-
-保留が再起動を越えて続くのは `settings.pin_maps.enabled: true` のときだけです。保留中のアドレスは pin した map に残ります。保留の終わる時刻は保存しないので、起動は見つけた保留中のアドレスをそれぞれ改めて保留時間いっぱい保留します。`pin_maps` が無効 (既定) なら、保留はすべて vinberod の停止で終わります。再起動の後は、直前に削除した SID のアドレスが、ほかの node がまだそこへ送っている間に別の VRF や plugin に割り当てられることがあります。この設定が `0` でなく `pin_maps` が無効なら、vinberod は起動時に warning を出します。
-
-prefix が /48 より短い SID は保留しません。どの値でもすぐに空けて info の log を出し、以前の版が残したその保留も起動時に終えます。保留中のアドレスは、その下にある既定の VRF の IPv6 パケットのうち、より長い SID に一致しないものをすべて捨てます。そのため `::/0` などの短い prefix を保留すると、SRv6 かどうかによらず、その下のすべてのアドレスへの通信を保留の間ずっと捨ててしまいます。通常の locator が与える SID は /48 以上です (F3216 の uSID locator の uN、uT、End.LBS が /48 です)。prefix の短い classic の locator や、block の短い REPLACE-C-SID の locator は、より短い SID を与えることがあり (block 16、node 8、function 8 なら /32)、その SID も保留しません。
-
-`0` 以外の値を設定したとき、保留中のアドレスを割り当てで避けるのは、BGP、EVPN、`vinbero sid create --locator-ref`、plugin が locator から SID を割り当てる処理です。これらは、ほかの主体のために保留中のアドレスを使わずに、次の function の値を割り当てます。function の値を指定した要求は、そのアドレスが保留中であることを示して拒否します。
-
-plugin の SID の主体は、plugin の名前、SID の名前、decap 先の VRF で決まり、plugin のモジュールは主体に含みません。そのため、同じ名前で登録し直した plugin は、モジュールが変わっていても、前の plugin のために保留中のアドレスを取り戻します。decap 先の VRF は VRF の object で、削除して同じ名前で作り直した VRF は別の主体です。古い VRF へ decap していた plugin の SID は取り戻さず、plugin の宣言には新しいアドレスを割り当てます。
-
-| 型 | デフォルト | 範囲 |
-|---|---|---|
-| uint | `0` (保留しない) | 0..86400 |
+削除した SID のアドレスを元の所有者のために保留する秒数を指定します (uint32、0〜86400)。
+既定の `0` はすぐに解放し、起動時に以前の保留も解除します。
+次の例では 60 秒間保留します。
 
 ```yaml
 settings:
-  sid_hold_time_sec: 0
+  sid_hold_time_sec: 60
 ```
+
+保留中は SID の entry を保留の印に置き換え、同じ所有者だけに再登録を許します。
+`vinbero sid hold list` で確認し、`vinbero sid hold release` で解除できます。
+BGP、EVPN、`vinbero sid create --locator-ref`、plugin が locator から自動で割り当てるときは、他者の保留を避けて次の function を試します。
+他者の保留中の function を明示すると保留中というエラーになります。
+
+plugin の SID は、記録された plugin 名、SID 名とその世代、decap 先の VRF が一致すれば、module を差し替えても同じアドレスを使えます。
+SID の登録時に decap 先の VRF ID が未保存だと所有者を特定できず、保留が終わるまで誰も使えません。
+同名の VRF を作り直した場合も、旧 SID を使いながら同名の SID を別のアドレスに移して世代が変わった場合も、元のアドレスは取り戻せません。
+
+再起動後も保留するには `settings.pin_maps.enabled: true` を指定します。
+期限は保存しないため、起動時に pin した map で見つけた印から改めて指定秒数を数えます。
+既定の pin なしでは、保留を設定すると起動時に警告が出ます。
+停止時に保留が切れ、他の node がまだ送信中でも別の VRF や plugin にアドレスが渡り得ます。
+
+保留の印は、既定 VRF でより長い SID に一致しない IPv6 パケットを SRv6 以外も含めて捨てます。
+`::/0` などで広範囲の通信を止めないよう、/48 未満は即時に解放して info に記録し、旧版の保留も起動時に解除します。
+通常の SID は /48 以上です (F3216 の uN、uT、End.LBS は /48)。
+短い classic locator や短い block の REPLACE-C-SID (block 16、node 8、function 8 なら /32) も同じ基準です。
+
+[満杯の LPM trie の更新を拒む kernel](getting_started.md#前提条件) では、`sid_function_map` が満杯だと削除してから印を書きます。
+書けなければ保留せず、`SID removed without a hold` と警告します。
+所有者が取り戻す際に削除後の SID も印も書けなければ、印のない保留になり、再起動で消えます。
+他者は同じアドレスを使えませんが、より短い prefix の SID は登録でき、該当するパケットはその SID に届きます。
 
 ### `settings.l2.*`
 
@@ -241,9 +244,9 @@ Bridge Domain の BUM 複製モード。詳細は [bum_mode.md](bum_mode.md) を
 | フィールド | 型 | デフォルト | 説明 |
 |---|---|---|---|
 | `bum_mode` | string | `tc` | 全 BD の既定。`tc` か `xdp`。`xdp` は `internal.bpf.device_mode` が `generic` か `driver` のときに使え、PREEMPT_RT のカーネルでは使えない。generic XDP の broadcast のコピーがバッファを共有するカーネルでは、起動時に検出して tc で動く |
-| `bridge_domains[].bd_id` | int | - | 上書きする BD |
+| `bridge_domains[].bd_id` | uint16 | - | 設定を上書きする BD (1〜65535、重複不可) |
 | `bridge_domains[].bum_mode` | string | 既定に従う | その BD のモード |
-| `bridge_domains[].max_learned_macs` | int | `0` (上限なし) | その BD が `fdb_map` に持てる動的なエントリーの数の上限。data plane が circuit や core から学習した MAC と、kernel の bridge が通知した MAC を数えます (bridge 自身の FDB には上限を設けません)。上限を超えると、新しい MAC からのフレームは転送しますが MAC は `fdb_map` に書かず、その MAC 宛てのフレームは flood します。tc モードの BD では、bridge が学習した port にそのフレームを届けます。route や RPC が書いたエントリーは数えません |
+| `bridge_domains[].max_learned_macs` | uint32 | `0` (上限なし) | その BD が `fdb_map` に持てる動的なエントリーの数の上限。data plane が circuit や core から学習した MAC と、kernel の bridge が通知した MAC を数えます (bridge 自身の FDB には上限を設けません)。上限を超えると、新しい MAC からのフレームは転送しますが MAC は `fdb_map` に書かず、その MAC 宛てのフレームは flood します。tc モードの BD では、bridge が学習した port にそのフレームを届けます。route や RPC が書いたエントリーは数えません |
 
 ```yaml
 settings:
@@ -264,20 +267,23 @@ ageing で古い entry を削除したあとも `fdb_map` が満杯なら、vinb
 
 ### `settings.entries.*.capacity`
 
+`capacity` は 0〜4294967295 の整数で指定します。
+`ecmp_group.capacity` は 1 group に 8 path 分の領域が必要なため、上限は 536870911 です。
+
 各 BPF map の `max_entries` で、ロード時に決まります。キーがなければ下の表のデフォルトになり、ELF にコンパイルした値より小さいことがあります。ELF では `fdb_map` が 8192、ECMP group の table が 4096 (`ecmp_path_map` は 32768) ですが、ロード時は 1024 (`ecmp_path_map` は 8192) です。`capacity: 0` と書くと ELF の値のままです。pin した map は作ったときの大きさのままなので、capacity を変えると pin と合わなくなります ([persistence.md](persistence.md#pin-の互換条件))。
 
 | キー | デフォルト | 対応 map |
 |---|---|---|
-| `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE) |
-| `headendv4.capacity` | `1024` | `headend_v4_map` |
-| `headendv6.capacity` | `1024` | `headend_v6_map` |
+| `sid_function.capacity` | `1024` | `sid_function_map` (LPM_TRIE), `sid_function_owner_map`, `sid_aux_map`, `aux_owner_map`, `plugin_endt_vrf_map` |
+| `headendv4.capacity` | `1024` | `headend_v4_map`, `headend_v4_owner_map` |
+| `headendv6.capacity` | `1024` | `headend_v6_map`, `headend_v6_owner_map` |
 | `local_prefix.capacity` | `16384` | pin しない `local_prefix_v4_map` と `local_prefix_v6_map` それぞれの上限。[長い prefix](vrf.md#connected-prefix-と自分のアドレス) を優先します。同じ長さなら operator や plugin の entry と MUP の gate、local prefix、BGP 経路の順です。 |
-| `headend_l2.capacity` | `1024` | `headend_l2_map` |
-| `fdb.capacity` | `1024` | `fdb_map`。全 BD の MAC で共有します (`settings.l2.bridge_domains[].max_learned_macs` を参照) |
-| `bd_peer.capacity` | `1024` | `bd_peer_map` |
+| `headend_l2.capacity` | `1024` | `headend_l2_map`, `headend_l2_ext_map`, `bd_local_esi_map`, `bd_es_port_map` |
+| `fdb.capacity` | `1024` | `fdb_map`, `fdb_owner_map`。全 BD の MAC で共有します (`settings.l2.bridge_domains[].max_learned_macs` を参照) |
+| `bd_peer.capacity` | `1024` | `bd_peer_map`, `bd_peer_owner_map`, `bd_peer_reverse_map`, `bd_peer_l2_ext_map` |
 | `vlan_table.capacity` | `1024` | `dx2v_map` |
 | `sr_policy.capacity` | `1024` | `sr_policy_map` |
-| `ecmp_group.capacity` | `1024` | `ecmp_group_map` / owner / live (`ecmp_path_map` はこの 8 倍) |
+| `ecmp_group.capacity` | `1024` | `ecmp_group_map`, `ecmp_group_owner_map`, `ecmp_live_map` (`ecmp_path_map` はこの 8 倍) |
 | `service_ingress.capacity` | `1024` | `service_ingress_map` と `ad_cache_map` (どちらも proxy circuit がキー) |
 | `max_segments` | `10` | 効果はありません。segment list は最大 10 個で、data plane の build 時に決まります。別の値も受け付け、vinberod は起動時に warning を出します |
 
@@ -292,11 +298,16 @@ settings:
 
 ### `settings.cplane_plugins.*`
 
-control-plane plugin ([cplane-plugin.md](cplane-plugin.md)) の保存先と、1 つの plugin が持てる量 (quota) と実行に使える量 (limits) を決めます。`0` または省略で既定値になります。
+[control-plane plugin](cplane-plugin.md) を登録して実行するには、vinberod を `--bgp-enabled` で起動します。
+`enabled` は登録の保存と復元を切り替えます。
+BGP を無効にしても、`enabled: true` なら保存済みの local SID は予約されますが、plugin は復元されません。
+
+`quotas` は plugin ごとに保持できる件数、`limits` は実行時の上限を決めます。
+どちらも各項目を省略するか `0` にすると既定値を使います。
 
 | キー | デフォルト | 説明 |
 |---|---|---|
-| `enabled` | `true` | 登録を `path` に保存し、daemon の再起動後に戻す。`false` でも登録と実行はできる |
+| `enabled` | `true` | `true` なら登録を `path` に保存し、BGP の起動時に復元する。`false` でも BGP が動いていれば登録と実行ができるが、登録はメモリにしか残らず、再起動で失われる |
 | `native_enabled` | `true` | daemon に組み込んだ native controller の登録を許す |
 | `path` | `/var/lib/vinbero/cplane-plugins` | 登録の保存先。directory がなく作れないときも起動は止めず、store なしで動いて plugin の RPC を断る ([persistence.md](persistence.md)) |
 | `quotas.max_headend_entries` | `4096` | plugin ごとに、group を含む v4 と v6 の headend の key、MUP uplink、EVPN peer、MAC entry を合計する。同じ内容の service 宣言は 1 つの key を共有する。逆引きの entry、共有する MUP gate と graceful restart のためだけに残している EVPN peer と MAC entry は数えない。負の値で無制限。1 回の宣言は 131072 件まで。quota にかかわらず、family ごとの数が headend map の容量 (`headendv4.capacity` / `headendv6.capacity`、既定 1024) を超える宣言は、追加と更新を拒否する |
@@ -323,13 +334,25 @@ settings:
 
 `limits` は登録の時点の値を登録と一緒に保存します。再起動後の restore は保存した値を使うので、設定を変えた値はその後に登録した plugin に効きます。登録済みの plugin に当てるには登録し直します。設定で指定しなかった項目は保存せず、その時点の設定か既定値を使います。native controller は `max_module_bytes` と `max_memory_pages` の対象外で、`call_timeout_ms` は host の関数を呼んだときと処理が戻ったときに確かめるだけです (実行中の処理は止めません)。
 
-WASM の plugin が使っている memory は `vinbero plugin cplane stats` の `MEM_PAGES` に `現在/最大/上限` の page 数で出ます ([cplane-plugin.md](cplane-plugin.md#運用))。
+`max_memory_pages` は WASM の instance ごとに linear memory の上限を決めます。
+上の `2048` は 128 MiB、既定の `1024` は 64 MiB で、既定のまま 8 個動かすと最大 512 MiB です。
+`vinbero plugin cplane stats` の [`MEM_PAGES`](cplane-plugin.md#運用) で現在、ピーク、上限の page 数を確認できます。
 
-`max_memory_pages` は上限で、前もって確保はしません。linear memory は guest が使った分だけ伸びるので、memory を回収できる plugin なら、上限を上げても使う量は変わりません。その代わり、異常な plugin 1 つが使える memory も上限まで増えます (既定で 64 MiB。8 plugin なら最悪 512 MiB)。GC が呼び出しの間に動かない古い SDK で作った module は、上限まで heap を伸ばすことがあります。同じ名前で登録し直すときは新しい instance を作ってから古いものを閉じるので、その間は 1 plugin が上限の 2 倍まで持ちえます。linear memory は daemon の Go heap に載り、伸ばす間は古い buffer と新しい buffer が一時的に並ぶので、daemon の RSS は linear memory の増分の 3 倍ほどまで増えることがあります。
+上限まで事前に確保することはなく、guest がメモリを再利用できれば上限を上げても使用量は増えません。
+ただし、異常な plugin や呼び出し中に GC が進まない旧 SDK の module は上限まで使うことがあります。
+daemon の Go heap で拡張中の新旧 buffer が重なると、RSS が増加分の約 3 倍増えることがあります。
+同名で再登録すると、新しい instance を作ってから古い方を閉じるので、linear memory も table も一時的に 2 個分必要です。
 
-WebAssembly の table は linear memory ではなく、`max_memory_pages` の対象外です。wazero は table を daemon の Go heap に 1 entry 8 byte で持つので、host は設定の無い固定の上限で別に抑えます。1 つの plugin の table は全部合わせて 1,048,576 entry (8 MiB。`table.grow` で table を伸ばすときは Go が余分の容量を持つことがあります) までです。table の初期の大きさの合計がそれを超える module は登録の時点で拒否し、error に上限を書きます。上限から初期の大きさの合計を引いた残りは伸ばせる分で、table の順に配ります。各 table の最大値は、初期の大きさに前の table が残した伸ばせる分を足した値で、table が宣言した最大値のほうが小さければその値です。最大値を超える `table.grow` は失敗して guest に -1 を返します。linear memory と同じく上限は instance ごとなので、登録し直す間は古い instance と新しい instance で一時的に 2 倍まで持ちえます。SDK の例を Go で build した module は 6,400 から 8,300 entry ほどの table を 1 つ、TinyGo で build した module は数百 entry の table を 1 つ使います。
+WebAssembly の table には別の固定上限があります。
+1 instance の合計で 1,048,576 entry までです (wazero の Go heap で 1 entry 8 byte、計 8 MiB と `table.grow` 用の余剰分)。
+SDK の例は table 1 個で Go は約 6,400〜8,300 entry、TinyGo は数百です。
+初期値の合計が上限を超えると登録を拒否し、上限を表示します。
+残りは table 順に、宣言した最大値まで各初期値に加えます。
+割り当てを超える `table.grow` は失敗し、guest に -1 を返します。
 
-host は compile の前に、module が宣言する内容を読み、下の固定の上限を超える module を拒否します。上限に設定はなく、error はその上限を示します。section、名前、関数や element や data の vector の長さや数が module 自身の byte に収まらない module は、その前に拒否します。wazero はそれを確かめる前に確保するからです。
+host は compile 前に次の固定上限を検査し、超過時は上限を示して登録を拒否します。
+その前に、section、名前、関数や element、data の vector の長さや件数が module の byte 数に収まらない宣言も拒否します。
+wazero が検査前にメモリを確保するためです。
 
 | module が宣言するもの | 上限 | SDK の例での最大 |
 |---|---|---|
@@ -484,7 +507,7 @@ neighbor 1 つにつき 1 つの entry です。`neighbor` と `neighbor_interfa
 
 | キー | 型 | デフォルト | 説明 |
 |---|---|---|---|
-| `neighbor` | string | — | 相手の IP address |
+| `neighbor` | string | - | 相手の unicast IP address |
 | `neighbor_interface` | string | — | この interface の link-local の neighbor と組む unnumbered peer (下記)。15 文字以下の表示可能な ASCII で、空白、`/`、`%` は使えません |
 | `peer_group` | string | — | 設定を引き継ぐ `bgp.peer_groups[]` の entry |
 | `peer_asn` | uint32 | — | 相手の AS |
@@ -705,10 +728,15 @@ SRv6 の locator を、BGP session が始まる前の起動時に登録します
 | `name` | string | — | locator の名前 |
 | `prefix` | string | — | IPv6 prefix。長さは block と node の bit 数の和 |
 | `block_len` / `node_len` / `function_len` / `argument_len` | uint8 | — | SID 構造の bit 長 |
-| `behavior` | string | `classic` | `classic`、`usid`、`replace_csid` のいずれか |
-| `function_auto_start` / `function_auto_end` | uint32 | `behavior` の既定 (下記) | 自動で渡す function の範囲 (両端を含む)。0 と 0 は自動の割り当てなし。それ以外で片方の境界を書いたときは、書いていない境界と 0 を書いた境界は、`usid` の locator でも 16 または 65534 になる |
+| `behavior` | string | `classic` | `classic`、`usid`、`replace_csid` (`replace-csid` も可) |
+| `function_auto_start` / `function_auto_end` | uint32 | `behavior` による | 自動割り当ての下限と上限 (両端を含む)。どちらも `function_len` に収まり、下限は上限以下 |
 
-どちらも書かない場合、`usid` の locator は LIB の帯 0xE000〜0xFDFF (function が 32 bit なら 0xE0000000〜0xFDFFFFFF) を使います。この帯の function は、0xE000 より下で番号付けした node C-SID と一致しません。`classic` と `replace_csid` は 16〜65534 で、function が 16 bit より狭いときは、その最大値の手前で終わります ([usid.md](usid.md#自動の-function-の範囲-gib--lib))。帯には 7,680 個の function が入ります。それより多く使うノードは、たとえば次のように両方の境界を書きます。
+16 bit の `usid` は両方省略し、node C-SID を 0xE000 未満、手動の function を 0xFE00 以上にします。
+自動割り当てには [LIB の範囲](usid.md#自動の-function-の範囲-gib--lib) 0xE000〜0xFDFF (7,680 個) を使います。
+32 bit なら 0xE0000000〜0xFDFFFFFF です。
+
+16 bit の function を 7,680 個より多く自動で割り当てるには両端を書きます。
+次の例では手動用の 0xFE00〜0xFFFE も自動で使います。
 
 ```yaml
 bgp:
@@ -723,11 +751,22 @@ bgp:
       function_auto_end: 0xfffe
 ```
 
-両方を書いてください。片方だけを書くと、書いていない境界は `usid` の locator でも 16 または 65534 と読みます。`function_auto_end: 0xfffe` だけなら範囲は前の版と同じ 16〜65534 になり、その function は block の node C-SID と一致しえます。上の範囲は 0xFE00 以上も含みます。既定の範囲は、ここを手で pin する function のために空けています。
+範囲を使い切ると、エラーに locator、範囲、両方のキーが出ます。
+片方だけ省略するか 0 にすると、`usid` でも下限は 16、上限は 65534 で補います。
+`function_auto_end: 0xfffe` だけでは 16〜65534 になり、node C-SID と重なり得ます。
+両方 0 なら自動割り当てを止めます。
 
-範囲がいっぱいになると、自動の割り当ては、locator の名前、その範囲、この 2 つのキーを含み、両方を書くよう求めるエラーで失敗します。
+`classic` と `replace_csid` で両方省略すると 16〜65534 です。
+16 bit 未満では最大値の 1 つ手前まで、16 が入らなければ 1 からです (1 bit なら 1 のみ)。
 
-upgrade の注意: 前の版は、これらのキーのない locator に 16〜65534 を与えていました。これからは、キーのない `usid` の locator は新しい function を 0xE000 から渡します。前の版が割り当てた service SID は、最初の起動で値を保ちます (graceful restart と state file の `service_sids`)。そのため、それらの経路は撤回されません。前の版は、これらのキーに書いた 0 を書いていないものとして読んでいたので、`0` と `0` は 16〜65534 になりました。これからは自動の割り当てなしを意味します。片方のキーだけに書いた 0 は、今も 16 または 65534 と読みます。前の範囲を保つには `function_auto_start: 16` と `function_auto_end: 65534` を書きます。このときは、起動のたびに LIB の帯より下の function が使われているという警告が log に出ます。範囲が block の uSID locator の node C-SID を含めば、その警告も出ます。これらのキーのない `usid` の locator では、手で pin した 0xE000〜0xFDFF の function が、自動で渡した function とぶつかることがあります。起動時に作る service SID などの自動の SID が 0xE000 から先に取るので、その後に登録する pin した function は使用中として失敗します。function は、既定の範囲が空けている 0xFE00 以上に pin してください ([usid.md](usid.md#前の版からの-upgrade))。
+[旧版からの更新](usid.md#前の版からの-upgrade) 前は両方省略しても両方 0 でも 16〜65534 でした。
+この範囲を保つには `function_auto_start: 16` と `function_auto_end: 65534` を指定します。
+`usid` で LIB 未満の値を使うと起動ごとに警告が出ます。
+同じ block の node C-SID が範囲内にあっても警告が出ます。
+
+両方省略した 16 bit の `usid` では新しい割り当てが 0xE000 から始まります。
+初回起動時に graceful restart または state file の `service_sids` で復元した service SID は値を保ち、経路も撤回されません。
+起動時に自動で割り当てた値を後から手動で指定すると使用中のため失敗します。
 
 ### `vrfs.*`
 
@@ -735,7 +774,7 @@ VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md)
 
 | キー | 型 | 説明 |
 |---|---|---|
-| `vrfs.default_deny` | bool | どの VRF にも分類されない ingress AC のパケットを drop する (global default-deny) |
+| `vrfs.default_deny` | bool | 未分類の ingress AC に `deny_action` を適用する (既定は `false`) |
 | `vrfs.deny_action` | string | default-deny 時の動作。`drop` (デフォルト) か `pass` |
 | `vrfs.entries[].name` | string | VRF 名。予約名 `global` は vrf_id 0 (underlay) に対応し、AC は持てるが kernel device は持てない |
 | `vrfs.entries[].table_id` | uint32 | 0 以外で kernel VRF device を作成 (既存 device は adopt)。End.DT4/DT6/DT46 の FIB lookup 先。kernel が予約する 253 (default)、254 (main)、255 (local) は使えず、指定すると起動を止める ([vrf.md](vrf.md#kernel-device-facet)) |
@@ -743,9 +782,9 @@ VRF オブジェクトを boot 時に宣言します (設計は [vrf.md](vrf.md)
 | `vrfs.entries[].enable_l3mdev_rule` | bool | 省略: AC を持つ間、l3mdev ip rule が無ければ prio 1000 に足す。`true`: device の作成と adopt でも足す。`false`: 足さず、AC を持つ間は warning を出す。`table_id` が必要 ([vrf.md](vrf.md#l3mdev-rule)) |
 | `vrfs.entries[].no_unreachable_default` | bool | device の table に IPv4 / IPv6 の `unreachable default` を足さない。既定 (false) では足すので、table に無い宛先は main table へ進まずに止まる。値は起動時に state の記録より優先して当てはめ、変えた値は次の起動で効く (opt-out にすると Vinbero が足した経路を外す)。`table_id` が必要 |
 | `vrfs.entries[].acs[].interface` | string | この VRF に分類する ingress interface |
-| `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0 = untagged) |
+| `vrfs.entries[].acs[].vlan` | uint16 | VLAN ID (0..4095, 0 = untagged) |
 | `vrfs.entries[].bridge.name` | string | L2 facet の bridge device 名。End.DT2/DT2M の配送先 |
-| `vrfs.entries[].bridge.bd_id` | uint16 | Bridge Domain ID (1..65535)。EVPN の bridge domain はこの facet が唯一の出所で、同じ VRF の binding が受信した EVPN route はこの bd に install される |
+| `vrfs.entries[].bridge.bd_id` | uint32 | Bridge Domain ID (1..65535)。EVPN の bridge domain はこの facet が唯一の出所で、同じ VRF の binding が受信した EVPN route はこの bd に install される |
 | `vrfs.entries[].bridge.members` | []string | bridge に enslave する interface |
 | `vrfs.entries[].irb.l3_vrf` | string | gateway の経路を入れる VRF の kernel device。既定は同じ entry の VRF で、`table_id` を持つ VRF が必要です。`global` は使えません |
 | `vrfs.entries[].irb.anycast_mac` | string | 必須の gateway の MAC。48 bit で、unicast かつ 0 以外です |
@@ -768,7 +807,12 @@ vrfs:
         - interface: eth2
 ```
 
-default_deny を有効にする場合、underlay や control plane が使う interface も必ずどこかの VRF (通常は `global`) に map してください。未分類 AC が drop されるため、忘れると host 宛の BGP/NDP が通らなくなります。
+`default_deny: true` で既定の `drop` を使うときは、underlay と control plane の interface も VRF (通常は `global`) に割り当てます。
+未分類のままでは host 宛の BGP や NDP も届きません。
+`pass` なら未分類のパケットを Linux に渡します。
+
+`default_deny` と `deny_action` を両方省略すると、保存済みの API の設定があれば復元します。
+片方でも指定するとファイルの設定を使い、API の設定を state file から削除します。
 
 `irb` には同じ entry の `bridge` facet と、1..65535 の `bd_id` が要ります。`bd_id` と `anycast_mac` が同じ entry が 2 つあると拒否します。gateway は、すべての VRF device と bridge ができた後の起動時に attach するので、entry の順番は問いません。entry を消しても detach しません (`vinbero vrf irb-detach`)。gateway を持てない bridge (CNI の L2 の network が使っている、gateway が `anycast_ipv6` を持つのに IPv6 が切ってある、など) は log に出し、node の残りは起動します。IPv4 の address だけを持つ gateway は、IPv6 を切った bridge にも attach します。IRB の gateway を持つ bridge domain は、xdp を設定していても BUM を tc モードで複製します ([bum_mode.md](bum_mode.md#xdp-モードで失う-bridge-の機能))。
 
@@ -850,3 +894,33 @@ vinberod は位置引数を取りません。フラグ以外の余分な語が�
 以前の版は、余分な語があっても誤った設定のまま起動していました。unit file や起動スクリプトに余分な語が残っていると、この版からは daemon が起動しなくなります。エラーに出る語を取り除き、それが真偽値のフラグの値なら `=` でつないでください (`--bgp-enabled false` から `false` だけを消すと BGP が有効になります)。
 
 YAML に書かない動的設定 (SID function / Headend / Bridge / VRF / FDB / plugin 等) は [`vinbero` CLI](getting_started.md) もしくは Connect RPC で daemon に投入します。
+
+## HTTP の制限と指標
+
+RPC の要求は圧縮時も展開後も 16 MiB までです。
+`PluginService` の上限は 64 MiB です。
+`settings.cplane_plugins.limits` の `max_module_bytes` と `max_buffer_bytes` (省略時は既定値) の合計の 2 倍がこれを超えれば、その値を使います。
+`CplanePluginRegister` の入力 policy と scope も含みます。
+超過すると `resource_exhausted` になるので、独立した項目は分けて送ります。
+集合や policy 全体を置き換える `BgpDefinedSetPut` と `BgpPolicyPut`、操作をまとめて適用する `BatchModifyRouteTargets` は分割できません。
+
+受信の制限は `/health` と `/metrics` にも適用します。
+handler の実行と client の応答読み取りに時間制限はありません。
+
+| 期限 | 対象 |
+|---|---|
+| 10 秒 | 接続から HTTP/1.1 の最初の header または HTTP/2 の preface の受信完了まで |
+| 10 秒 | HTTP/1.1 の次の要求の先頭 4 byte から header の末尾まで |
+| 5 分 | HTTP/1.1 の要求 (先頭の数 byte から) または HTTP/2 の body (header の後から)。受信中も延長なし |
+| 2 分 | 次の要求待ち (HTTP/1.1 は先頭 4 byte まで) |
+
+HTTP/2 で header が途切れると、ほかの要求がなくなって 2 分後に接続を閉じます。
+body の時間切れはその要求だけが失敗し、接続は残ります。
+
+`GET /metrics` は要求ごとに次の指標を集め、Prometheus 形式で返します。
+
+- データプレーン: `vinbero_xdp_stats_enabled`、`vinbero_xdp_packets_total{counter}`、`vinbero_xdp_bytes_total{counter}`、`vinbero_xdp_slot_packets_total{map_type,slot,name}`、`vinbero_xdp_slot_bytes_total{map_type,slot,name}`
+- BPF map 使用量: `vinbero_bpf_map_entries{map}`、`vinbero_bpf_map_max_entries{map}`
+- BGP / Exporter: `vinbero_bgp_enabled`、`vinbero_bgp_peer_established{neighbor,peer_asn}`、`vinbero_bgp_peer_state_info{neighbor,peer_asn,state}`、`vinbero_bgp_export_prefixes{vrf}`、`vinbero_bgp_export_limit_reached{vrf}`、`vinbero_bgp_underlay_export_prefixes`、`vinbero_bgp_underlay_export_limit_reached`、`vinbero_bgp_evpn_export_macs{bd_id,vrf}`、`vinbero_bgp_evpn_export_rt3_advertised{bd_id,vrf}`、`vinbero_bgp_evpn_export_limit_reached{bd_id,vrf}`、`vinbero_bgp_evpn_export_ethernet_segments`
+- Prober / Control-plane plugin / スクレイプ状態: `vinbero_prober_enabled`、`vinbero_prober_path_up{group_id,path_index,dst}`、`vinbero_prober_path_rtt_seconds{group_id,path_index,dst}`、`vinbero_prober_path_transitions_total{group_id,path_index,dst}`、`vinbero_prober_path_miss_streak{group_id,path_index,dst}`、`vinbero_cplane_plugin_*`、`vinbero_scrape_success{subsystem}`
+- Go / Process ランタイム: `go_*`、`process_open_fds`、`process_resident_memory_bytes` 等 (`prometheus/client_golang` 標準 Collector)
