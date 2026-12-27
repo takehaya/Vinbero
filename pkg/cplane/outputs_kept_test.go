@@ -2065,7 +2065,7 @@ func TestKeptSharedMapProtectsOtherGroups(t *testing.T) {
 	// Each group grows by one entry, so the retries keep that order.
 	a, k := grp("a", [2]byte{0, 2}), grp("k", [2]byte{1, 3}, [2]byte{3, 1})
 	a.Sources, k.Sources = nil, nil
-	failed, err, _ := p.applyGroupsLocked(map[string]*v1.PluginGroupReplace{"a": a, "k": k}, false, false, nil)
+	failed, err, _ := p.applyGroupsLocked(map[string]*pendingGroup{"a": {g: a}, "k": {g: k}}, false, false, nil)
 	if err != nil || !errors.Is(failed["a"], syscall.ENOSPC) || !errors.Is(failed["k"], syscall.ENOSPC) || m.owner4["10.0.0.1/32"] != p.owner {
 		t.Fatalf("claimed headend displaced: owners %v, failed %v, sweep %v", m.owner4, failed, err)
 	}

@@ -145,6 +145,7 @@ type PluginOps struct {
 	// mu.
 	groupDecl                map[string]*pendingGroup
 	groupEntries, groupBytes int
+	groupCommit              uint64
 	groupEpoch               bool
 	groupEpochKeys           map[string]bool
 	groupComplete            bool
@@ -276,6 +277,7 @@ type applyTxn struct {
 	// entries carry the VRF name each declares; it is resolved to an id
 	// when the set is applied, as locators are.
 	entries              []declaredHeadend
+	pathDenied, staged   bool
 	pathCapacity         bool // the current pending reason for a family
 	releasing            bool // retry a failed release or capacity wait across a guest restart
 	accepted             bool // passed the quota when the plugin declared it, before the restart deadline
@@ -972,6 +974,9 @@ func (p *PluginOps) holdForRetry(txn *applyTxn) {
 // so the host retries it, and counts it pending, until it applies or a newer
 // commit of its kind replaces it.
 func (p *PluginOps) holdRefused(txn *applyTxn) {
+	if txn.pathDenied {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.gen.fenced() {
@@ -1252,6 +1257,7 @@ func (p *PluginOps) numberStagedLocked() {
 }
 
 func (p *PluginOps) stageCommitLocked(txn *applyTxn) {
+	txn.staged = true
 	// Declared before the plugin is live: hold it rather than apply
 	// it, so an instantiation that fails leaves nothing behind.
 	// Each kind declares a complete set. Keeping its older commits
@@ -1344,8 +1350,8 @@ func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func() b
 			h.seq[af] = max(h.seq[af], txn.seq)
 		}
 		if old := p.usage.waiting[af]; old != nil && old.seq < txn.seq {
-			p.usage.replace(&p.usage.family[af], nil)
 			p.usage.waiting[af] = nil
+			defer func() { p.usage.replace(&p.usage.family[af], p.familyPaths(AddressFamily(af))) }()
 		}
 	}
 	if !running {
@@ -1545,10 +1551,12 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	var res ApplyResult
 	var next pathView
 	for i, d := range txn.entries {
+		txn.entries[i].VRF = resolved[0][i].VRF
 		next.put(resolved[0][i].ID(), d.paths)
 	}
 	if !txn.accepted && !txn.releasing {
 		err = p.checkPathQuota(p.usage.family[af], next)
+		txn.pathDenied = err != nil
 	}
 	if err == nil {
 		err = p.preparePathsLocked([][]declaredHeadend{txn.entries}, resolved)
@@ -1558,21 +1566,14 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	} else if errors.Is(err, errPathCapacity) || errors.As(err, new(*QuotaError)) {
 		res, err = p.prunePathRefusalLocked(h, af, txn, resolved[0], err)
 	}
-	// A failed retirement cannot undo a successful declaration. A
-	// replacement awaiting pool space also owns its quota until superseded.
-	if err == nil || errors.Is(err, errPathCapacity) || txn.releasing {
-		p.usage.replace(&p.usage.family[af], next)
-		if err == nil {
-			p.usage.waiting[af] = nil
-		}
-	} else if refusedForwardingAddition(err) {
-		p.retainFamilyPaths(h, af, resolved[0])
-	}
-	p.retirePathsLocked()
-	if errors.Is(err, errPathCapacity) {
-		txn.pathCapacity = true
+	txn.pathCapacity = errors.Is(err, errPathCapacity)
+	if err == nil {
+		p.usage.waiting[af] = nil
+	} else if !txn.pathDenied && (txn.pathCapacity || txn.staged || txn.releasing) {
 		p.waitForFamily(af, txn)
 	}
+	p.retirePathsLocked()
+	p.usage.replace(&p.usage.family[af], p.familyPaths(af))
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
 	}
@@ -2373,6 +2374,8 @@ func (p *PluginOps) pruneOutOfScope(ctx context.Context, restore bool, w *worker
 	removed, firstErr := p.pruneOutOfScopeHeadendsLocked(snapshot)
 	if firstErr == nil && snapshot != nil {
 		firstErr = p.restoreHeadendsLocked(*snapshot, w)
+	} else {
+		p.rebuildPaths()
 	}
 	if servicesErr != nil {
 		firstErr = servicesErr
@@ -2417,22 +2420,12 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 	if err := p.withdrawAllLocked(ctx); err != nil {
 		return 0, err
 	}
-	var (
-		removed  int
-		firstErr = p.flushServicesLocked() // the headends go even so
-	)
+	firstErr := p.flushServicesLocked()
 	p.headend.ForgetApplied(p.owner)
-	// A failed edit may have kept old groups for replay. No replay
-	// follows a flush, so release that protection before the sweeps.
 	p.groups.reset()
-	p.usage = pathUsage{}
-	for _, af := range []AddressFamily{AFv4, AFv6} {
-		n, err := p.pruneFamilyLocked(af)
-		removed += n
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
+	defer p.rebuildPaths()
+	removed, err := p.pruneFamiliesLocked()
+	firstErr = errors.Join(firstErr, err)
 	p.retirePathsLocked()
 	if firstErr == nil {
 		sidRemoved, _, err := p.pruneOutOfScopeLocalSIDsLocked(ctx)
@@ -2831,18 +2824,14 @@ func (p *PluginOps) flush(policies bool) error {
 	// A failed edit may have kept old groups for replay. No replay
 	// follows a flush, so release that protection before the sweeps.
 	p.groups.reset()
-	p.usage = pathUsage{}
-
-	for _, af := range []AddressFamily{AFv4, AFv6} {
-		if _, err := p.pruneFamilyLocked(af); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
+	p.usage.waiting = [2]*applyTxn{}
+	defer p.rebuildPaths()
+	_, err := p.pruneFamiliesLocked()
 	// Flush owns the whole teardown and must report any remaining debt.
 	if p.pathRetry.Load() != 0 {
 		p.pathRetry.Store(1)
 	}
-	firstErr = errors.Join(firstErr, p.sweepPathsLocked())
+	firstErr = errors.Join(firstErr, err, p.sweepPathsLocked())
 	// Local SIDs last, and only once everything before them was removed,
 	// as the death's and the input's cleanups release them.
 	if p.localSIDs != nil && firstErr == nil {

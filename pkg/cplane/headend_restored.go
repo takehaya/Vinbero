@@ -29,6 +29,7 @@ type headendHold struct {
 // original keys still in scope. Later additions remain ordinary outputs.
 func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worker) (err error) {
 	defer p.retirePathsLocked()
+	defer p.rebuildPaths()
 	old := p.headendHolds[p.owner]
 	h := &headendHold{}
 	for af, entries := range snapshot {
@@ -41,7 +42,6 @@ func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worke
 				h.view[af][d.ID()] = d
 			}
 		}
-		p.adoptFamilyPaths(AddressFamily(af), h.view[af])
 		// A family with no remaining hold writes directly to the maps.
 		// Its snapshot can never be replayed by the overlay.
 		if len(h.held[af]) == 0 {
@@ -70,17 +70,6 @@ func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worke
 		p.headendSweeper = startSweeper(func() time.Time { return dueAt(p.expireRestored) })
 	}
 	return nil
-}
-
-func (p *PluginOps) adoptFamilyPaths(af AddressFamily, view map[headend.ID]HeadendDesired) {
-	if p.usage.waiting[af] != nil {
-		return
-	}
-	var accepted pathView
-	for id, d := range view {
-		accepted.put(id, p.setFor(d.Entry))
-	}
-	p.usage.replace(&p.usage.family[af], accepted)
 }
 
 // A failed prune can leave the trigger absent and its owner intact.
@@ -229,11 +218,8 @@ func (p *PluginOps) loadSurvivorsLocked(h *headendHold, af AddressFamily) error 
 }
 
 func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
-	defer func() {
-		if p.sweepPathsLocked() != nil {
-			retry = restoredRetryEvery
-		}
-	}()
+	defer p.rebuildPaths()
+	defer p.retirePathsLocked()
 	if p.vrfs != nil {
 		defer p.vrfs.HoldIDs()()
 	}
@@ -255,9 +241,6 @@ func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
 				txn.entries = append(txn.entries, declaredHeadend{HeadendDesired: d, VRFName: name, paths: p.setFor(d.Entry)})
 			}
 		}
-		if p.usage.waiting[af] == nil {
-			p.retainFamilyPaths(h, af, entries)
-		}
 		p.endHoldLocked(h, af)
 		// The plugin has been told that this set was accepted. What the
 		// hold kept in the other family must not refuse it now.
@@ -270,7 +253,8 @@ func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
 
 // A local SID cannot leave dispatch while a held route targets it. Also
 // discard a waiting value that would point back to the departing SID.
-func (p *PluginOps) dropSIDHeadendsLocked(h *headendHold, prefixes map[int]map[netip.Addr]bool) (err error) {
+func (p *PluginOps) dropSIDHeadendsLocked(overlay *headendHold, prefixes map[int]map[netip.Addr]bool) (err error) {
+	defer p.rebuildPaths()
 	defer p.retirePathsLocked()
 	if p.vrfs != nil {
 		defer p.vrfs.HoldIDs()()
@@ -280,15 +264,13 @@ func (p *PluginOps) dropSIDHeadendsLocked(h *headendHold, prefixes map[int]map[n
 			t.entries = slices.DeleteFunc(t.entries, func(d declaredHeadend) bool {
 				return d.paths.targetsSID(prefixes) || targetsSID(*d.Entry, prefixes)
 			})
-			for id, set := range p.usage.family[af] {
-				if set.targetsSID(prefixes) {
-					p.usage.add(set, -1)
-					delete(p.usage.family[af], id)
-				}
-			}
 		}
+		h := overlay
 		if h == nil || len(h.held[af]) == 0 {
-			continue
+			if o := p.pathOwner(); o == nil || len(o.refs[af]) == 0 {
+				continue
+			}
+			h = &headendHold{} // read this family without extending the other hold
 		}
 		if err := p.loadSurvivorsLocked(h, af); err != nil {
 			return err
@@ -305,8 +287,7 @@ func (p *PluginOps) dropSIDHeadendsLocked(h *headendHold, prefixes map[int]map[n
 			h.held[af], h.view[af] = held, view
 			return err
 		}
-		p.adoptFamilyPaths(af, h.view[af])
-		if len(h.held[af]) == 0 {
+		if h == overlay && len(h.held[af]) == 0 {
 			p.endHoldLocked(h, af)
 		}
 	}

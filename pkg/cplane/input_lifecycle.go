@@ -342,7 +342,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 		return nil
 	}
 	delete(p.headendHolds, p.owner)
-	defer p.rebuildGroupPaths()
+	defer p.rebuildPaths()
 	var errs []error
 	// Forgotten even if the withdrawal fails part way: what it left is
 	// withdrawn by the retry, and nothing may advertise from the
@@ -478,10 +478,8 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict, restored bool) []error {
 	var errs []error
 	if len(keep) == 0 {
 		p.groups.reset()
-		for _, af := range []AddressFamily{AFv4, AFv6} {
-			if _, err := p.pruneFamilyLocked(af); err != nil {
-				errs = append(errs, err)
-			}
+		if _, err := p.pruneFamiliesLocked(); err != nil {
+			errs = append(errs, err)
 		}
 		p.groups.unsure = len(errs) > 0
 		return errs

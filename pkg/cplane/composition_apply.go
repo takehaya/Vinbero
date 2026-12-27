@@ -105,6 +105,7 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 			var next pathView
 			next.include(d.v4, d.v6)
 			err = p.checkPathQuota(p.usage.composition, next)
+			txn.pathDenied = err != nil
 		}
 		if d.pruneMUP && refusedForwardingAddition(err) && !p.isStale(txn) {
 			if pruneErr := p.pruneMUPOmissionsLocked(txn.composition); pruneErr != nil {

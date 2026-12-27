@@ -47,8 +47,13 @@ const (
 // pendingGroup is one group declared and not applied yet, with what it
 // counts against the pending limits.
 type pendingGroup struct {
+	batch          uint64 // zero once admitted under applyMu
 	g              *v1.PluginGroupReplace
 	entries, bytes int
+}
+
+func (pg *pendingGroup) finished(err error) bool {
+	return err == nil || pg.batch != 0 && errors.As(err, new(*QuotaError))
 }
 
 // groupDeclared is one group after normalization, before its VRFs are
@@ -121,9 +126,10 @@ func (p *PluginOps) mergeGroupsLocked(txn *applyTxn) error {
 		p.groupDecl = make(map[string]*pendingGroup, len(kept))
 	}
 	p.recordOversizedLocked(txn.oversized)
+	p.groupCommit++
 	for i, g := range kept {
 		delete(p.oversized, g.Key)
-		p.groupDecl[g.Key] = &pendingGroup{g: g, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: keptBytes[i]}
+		p.groupDecl[g.Key] = &pendingGroup{g: g, batch: p.groupCommit, entries: groupsCount([]*v1.PluginGroupReplace{g}), bytes: keptBytes[i]}
 		if p.groupEpoch {
 			if p.groupEpochKeys == nil {
 				p.groupEpochKeys = map[string]bool{}
@@ -274,9 +280,9 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	// Copied entry by entry: a clone keeps the capacity a replay grew the
 	// map to, which would make every later apply cost the replay's size.
 	pending := make(map[string]*pendingGroup, len(p.groupDecl))
-	decl := make(map[string]*v1.PluginGroupReplace, len(p.groupDecl))
+
 	for key, pg := range p.groupDecl {
-		pending[key], decl[key] = pg, pg.g
+		pending[key] = pg
 	}
 	var declared map[string]bool
 	if sweep {
@@ -290,8 +296,8 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	sweepRestored := sweep && p.restoredSweepDueLocked(epoch)
 	p.mu.Unlock()
 
-	p.markGroupsLocked(decl)
-	failed, sweepErr, wrote := p.applyGroupsLocked(decl, sweep, sweepRestored, declared)
+	p.markGroupsLocked(pending)
+	failed, sweepErr, wrote := p.applyGroupsLocked(pending, sweep, sweepRestored, declared)
 	if failed == nil {
 		// The tracker handed over during the apply. Leave the declarations
 		// pending and the epoch open for the successor's replay.
@@ -307,7 +313,7 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for key, pg := range pending {
-		if _, bad := failed[key]; !bad && p.groupDecl[key] == pg {
+		if p.groupDecl[key] == pg && pg.finished(failed[key]) {
 			p.dropPendingGroupLocked(key)
 		}
 	}
@@ -334,7 +340,7 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 	}
 	errs := make([]error, 0, len(failed)+1)
 	for _, key := range slices.Sorted(maps.Keys(failed)) {
-		if p.groupDecl[key] == pending[key] {
+		if p.groupDecl[key] == nil || p.groupDecl[key] == pending[key] {
 			errs = append(errs, failed[key])
 		}
 	}
@@ -369,14 +375,14 @@ func (p *PluginOps) groupsLiveLocked() bool {
 // other stay together -- so one refused group (another owner's key, the
 // quota) does not hold back the others. In a component that fails, a
 // removal keeps only what the others take from it (shrinkRemovalsLocked).
-func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sweep, sweepRestored bool, declared map[string]bool) (map[string]error, error, bool) {
+func (p *PluginOps) applyGroupsLocked(decl map[string]*pendingGroup, sweep, sweepRestored bool, declared map[string]bool) (map[string]error, error, bool) {
 	failed := map[string]error{}
 	named := map[string]bool{}
 	items := make([]groupDeclared, 0, len(decl))
 	// Read before the sources are checked: a condemnation after it
 	// removes what this applies (sources.go).
 	for _, key := range slices.Sorted(maps.Keys(decl)) {
-		ok, gen := p.groups.sources.declarable(decl[key])
+		ok, gen := p.groups.sources.declarable(decl[key].g)
 		if !ok {
 			// The registry can switch even between two source checks.
 			// If handOver emptied the tracker, applying the other groups
@@ -388,10 +394,10 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 			// since the commit.
 			continue
 		}
-		g, err := p.normalizeGroup(decl[key])
+		g, err := p.normalizeGroup(decl[key].g)
 		if err != nil {
 			failed[key] = err
-			p.nameHeldGroups(decl[key], named)
+			p.nameHeldGroups(decl[key].g, named)
 			continue
 		}
 		g.gen = gen
@@ -410,6 +416,7 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*v1.PluginGroupReplace, sw
 			}
 		}
 	}
+	items = p.admitPaths(items, decl, failed)
 	if len(items) == 0 {
 		return failed, nil, false
 	}
@@ -737,6 +744,9 @@ func (p *PluginOps) nameHeldGroups(g *v1.PluginGroupReplace, named map[string]bo
 // normalized (its VRF was deleted and created again in between) fails the
 // apply, and the retry normalizes again. The caller holds applyMu.
 func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
+	if err := p.checkPathQuota(p.groupPathDelta(groups)); err != nil {
+		return err
+	}
 	return p.applyProtectingLocked(groups, nil)
 }
 
@@ -756,9 +766,6 @@ func (p *PluginOps) applyProtectingLocked(groups []groupDeclared, named map[stri
 	}
 	defer release()
 	defer p.retirePathsLocked()
-	if err = p.checkGroupPaths(groups); err != nil {
-		return err
-	}
 	if err = p.preparePathsLocked(sets, resolved); err != nil {
 		return err
 	}
@@ -882,8 +889,8 @@ func (p *PluginOps) replaceGroupsLocked(replaces []groupReplace, named map[strin
 		return err
 	}
 	for key, next := range txn.next {
-		p.countGroupPaths(key, next, 1)
-		p.countGroupPaths(key, p.groups.groups[key], -1)
+		p.countGroupPaths(&p.usage, key, next, 1)
+		p.countGroupPaths(&p.usage, key, p.groups.groups[key], -1)
 	}
 	txn.commit(stamp)
 	if p.groups.unsure {

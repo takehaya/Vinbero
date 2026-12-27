@@ -179,7 +179,7 @@ func (p *PluginOps) removeForbiddenLocked(ctx context.Context, old *PluginOps, n
 // segment. The caller holds applyMu.
 func (p *PluginOps) removeSIDHeadendsLocked(drop func(AllocatedSID) bool) error {
 	h := p.headendHolds[p.owner]
-	waiting := p.usage.waiting != [2]*applyTxn{}
+	waiting := p.usage.waiting != [2]*applyTxn{} || !p.strictInputs && p.pathOwner() != nil
 	if len(p.groups.groups) == 0 && h == nil && !waiting {
 		return nil
 	}
@@ -295,7 +295,7 @@ func (p *PluginOps) unrecordedEndedBy() v1.PluginApplyKind {
 // waiting for the restart's decision (Manager.settleRestartDecision). A
 // decision already made for p stays. The caller holds applyMu.
 func (p *PluginOps) carryRestoredLocked(old *PluginOps) {
-	p.rebuildGroupPaths()
+	p.rebuildPaths()
 	p.groups.left, old.groups.left = old.groups.left, nil
 	old.mu.Lock()
 	st := old.restoredState
@@ -444,7 +444,7 @@ func (p *PluginOps) expireKept() time.Duration {
 			if p.forward != nil && txn == p.forward.txn {
 				return p.forward.desired, groups
 			}
-			if d, err := p.normalizeComposition(txn.composition); err == nil && p.possiblePaths(d.v4, d.v6) {
+			if d, err := p.normalizeComposition(txn.composition); err == nil && !txn.pathDenied {
 				return d, groups
 			}
 		}
@@ -513,7 +513,7 @@ func (p *PluginOps) matchingHeadendsLocked(d compositionDesired, groups []*pendi
 		if ok, _ := p.groups.sources.declarable(pg.g); !ok {
 			continue
 		}
-		if g, err := p.normalizeGroup(pg.g); err == nil && p.possiblePaths(g.v4, g.v6) {
+		if g, err := p.normalizeGroup(pg.g); err == nil && pg.batch == 0 {
 			check(g.v4, g.v6)
 		}
 	}

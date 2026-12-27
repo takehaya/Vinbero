@@ -85,6 +85,7 @@ func TestHeadendPathsPendingEditCost(t *testing.T) {
 		p, s := compositionOps(t)
 		f := newPathFixture(t, s.fakeHeadendOps)
 		p.paths = &pathPool{maps: f, prober: f}
+		f.watch(p)
 		p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
 		p.quotas.MaxECMPGroups, p.quotas.MaxProbeTargets = 512, 512
 		group := func(i int, via string) groupDeclared {
@@ -226,6 +227,7 @@ func TestHeadendPathsCompositionCounts(t *testing.T) {
 	p, s := compositionOps(t)
 	f := newPathFixture(t, s.fakeHeadendOps)
 	p.paths = &pathPool{maps: f, prober: f}
+	f.watch(p)
 	p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
 	p.quotas.MaxECMPGroups, p.quotas.MaxProbeTargets = 1, 1
 	declare := func(rev uint64, via string) error {
@@ -266,6 +268,7 @@ func TestHeadendPathsCompositionCounts(t *testing.T) {
 	checkPathUsage(t, p)
 	next := compositionOpsOn(t, s)
 	next.paths, next.headend, next.applyMu, next.routeIntent = p.paths, p.headend, p.applyMu, p.routeIntent
+	f.watch(next)
 	next.guard.scope.ProbeDestinations = p.guard.scope.ProbeDestinations
 	next.inheritGroups(p)
 	checkPathUsage(t, next)
@@ -363,6 +366,7 @@ func TestHeadendPathsKeyedCleanupBackoff(t *testing.T) {
 	p, s := compositionOps(t)
 	f := newPathFixture(t, s.fakeHeadendOps)
 	p.paths = &pathPool{maps: f, prober: f}
+	f.watch(p)
 	p.routeWake = make(chan struct{}, 1)
 	p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
 	g := grp("chain")
@@ -492,4 +496,16 @@ func TestHeadendPathsWaitingForSID(t *testing.T) {
 		t.Fatal("retry restored a reference to the departed SID or dropped an unrelated path")
 	}
 	checkPathUsage(t, p, c)
+}
+
+// Every idle path fixture can be checked with a full recount. A keyed
+// edit must never pay for this walk in production.
+func checkPathCounters(t *testing.T, p *PluginOps) {
+	t.Helper()
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	want := p.pathViews()
+	if !maps.Equal(want.sets, p.usage.sets) || !maps.Equal(want.targets, p.usage.targets) {
+		t.Fatalf("path counters differ from declarations: sets %v want %v, targets %v want %v", p.usage.sets, want.sets, p.usage.targets, want.targets)
+	}
 }

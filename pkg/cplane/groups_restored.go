@@ -167,18 +167,16 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool
 	} else {
 		defer p.retirePathsLocked()
 		p.headend.ForgetApplied(p.owner)
-		for _, af := range []AddressFamily{AFv4, AFv6} {
-			pruned, perr := p.pruneFamilyLocked(af)
-			removed += pruned
-			if perr != nil {
-				return removed, perr
-			}
+		removed, err = p.pruneFamiliesLocked()
+		if err != nil {
+			return removed, err
 		}
 	}
 	// Load the restored groups before deciding which SIDs can go.
 	// A headend in scope can still point to a SID outside it.
 	p.headend.ForgetApplied(p.owner)
 	p.groups.reset()
+	defer p.rebuildPaths()
 	p.groups.groups, p.groups.byOutput, p.groups.left = map[string]*outputGroup{}, map[headendOutput]string{}, map[headendOutput]struct{}{}
 	if adoptGroups {
 		restored := func(headendOutput) keptGroup { return keptGroup{} }
@@ -545,7 +543,7 @@ func (p *PluginOps) expireUnadoptedSIDsLocked(due func(AllocatedSID) bool) bool 
 // before their first apply writes them: a start that finds the mark adopts
 // the owner's headends. A failed write is retried at the next apply; until
 // then a restart flushes, as without the mark. The caller holds applyMu.
-func (p *PluginOps) markGroupsLocked(decl map[string]*v1.PluginGroupReplace) {
+func (p *PluginOps) markGroupsLocked(decl map[string]*pendingGroup) {
 	if p.groupsMarked || p.markGroups == nil || len(decl) == 0 {
 		return
 	}

@@ -3,6 +3,8 @@ package cplane
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -74,22 +76,17 @@ func (p *PluginOps) checkPathQuota(old, next pathView) error {
 	if p.paths == nil {
 		return fmt.Errorf("headend path maps unavailable")
 	}
-	previous := old
-	p.usage.replace(&old, next)
-	defer p.usage.replace(&old, previous)
-	return p.usage.check(p.quotas)
-}
-
-// An unaccepted declaration that could never fit by itself cannot
-// extend takeover. This does not change the owner's counts.
-func (p *PluginOps) possiblePaths(v4, v6 []declaredHeadend) bool {
-	var u pathUsage
-	for _, set := range [][]declaredHeadend{v4, v6} {
-		for _, h := range set {
-			u.add(h.paths, 1)
+	// Reusing a set adds no targets, even above a reduced quota.
+	for _, set := range next {
+		if p.usage.sets[set.key] != 0 {
+			continue
 		}
+		previous := old
+		p.usage.replace(&old, next)
+		defer p.usage.replace(&old, previous)
+		return p.usage.check(p.quotas)
 	}
-	return u.check(p.quotas) == nil
+	return nil
 }
 
 func (u *pathUsage) check(quotas Quotas) error {
@@ -124,8 +121,7 @@ func (p *PluginOps) setForwardLocked(goal *forwardingGoal) {
 // groups only hold old outputs until replay or takeover ends.
 func keyedPaths(key string) bool { return key != "" && !isRestoredKey(key) }
 
-func (p *PluginOps) checkGroupPaths(groups []groupDeclared) error {
-	var old, next pathView
+func (p *PluginOps) groupPathDelta(groups []groupDeclared) (old, next pathView) {
 	for _, g := range groups {
 		if !keyedPaths(g.key) {
 			continue
@@ -139,25 +135,89 @@ func (p *PluginOps) checkGroupPaths(groups []groupDeclared) error {
 			}
 		}
 	}
-	return p.checkPathQuota(old, next)
+	return old, next
 }
 
-func (p *PluginOps) countGroupPaths(key string, g *outputGroup, n int) {
+// Decide each commit once, before splitting it into components. Staged
+// commits see earlier decisions in order. Only the store spends quota
+// after the pass, including the old values of components still waiting.
+func (p *PluginOps) admitPaths(items []groupDeclared, pending map[string]*pendingGroup, failed map[string]error) []groupDeclared {
+	batches := map[uint64][]groupDeclared{}
+	for _, g := range items {
+		if pg := pending[g.key]; pg == nil {
+			batches[0] = append(batches[0], g) // removals at the end of replay
+		} else if pg.batch != 0 {
+			batches[pg.batch] = append(batches[pg.batch], g)
+		}
+	}
+	for _, batch := range slices.Sorted(maps.Keys(batches)) {
+		old, next := p.groupPathDelta(batches[batch])
+		err := p.checkPathQuota(old, next)
+		if err == nil {
+			prev := old
+			p.usage.replace(&old, next)
+			defer p.usage.replace(&old, prev)
+		}
+		for _, g := range batches[batch] {
+			if err != nil {
+				failed[g.key] = err
+			} else if batch != 0 {
+				pending[g.key].batch = 0
+			}
+		}
+	}
+	return slices.DeleteFunc(items, func(g groupDeclared) bool { return failed[g.key] != nil })
+}
+
+func (p *PluginOps) countGroupPaths(u *pathUsage, key string, g *outputGroup, n int) {
 	if g != nil && keyedPaths(key) {
 		for _, e := range g.headends {
-			p.usage.add(p.setFor(&e), n)
+			u.add(p.setFor(&e), n)
 		}
 	}
 }
 
-// Only whole-store transitions (takeover and input cleanup) need a recount.
-func (p *PluginOps) rebuildGroupPaths() {
-	p.usage = pathUsage{}
-	p.setForwardLocked(p.forward)
-	for key, g := range p.groups.groups {
-		p.countGroupPaths(key, g, 1)
+// A waiting set owns its view until superseded. Otherwise the restart
+// overlay replaces the installed family, excluding restart-only keys.
+func (p *PluginOps) familyPaths(af AddressFamily) (v pathView) {
+	if t := p.usage.waiting[af]; t != nil {
+		v.include(t.entries, nil)
+		return v
 	}
+	h := p.headendHolds[p.owner]
+	if h != nil && len(h.held[af]) != 0 && h.view[af] != nil {
+		for id, d := range h.view[af] {
+			v.put(id, p.setFor(d.Entry))
+		}
+	} else if o := p.pathOwner(); o != nil && !p.strictInputs {
+		for id, g := range o.refs[af] {
+			if h == nil || h.held[af][id].Entry == nil {
+				v.put(id, o.groups[g].set)
+			}
+		}
+	}
+	return v
 }
+
+// Recount at whole-owner transitions. A keyed edit only updates the
+// references of the groups it replaces.
+func (p *PluginOps) pathViews() (u pathUsage) {
+	u.waiting = p.usage.waiting
+	for af := range u.family {
+		u.replace(&u.family[af], p.familyPaths(AddressFamily(af)))
+	}
+	for key, g := range p.groups.groups {
+		p.countGroupPaths(&u, key, g, 1)
+	}
+	if goal := p.forward; goal != nil && !goal.abandoned {
+		u.composition.include(goal.desired.v4, goal.desired.v6)
+		for _, s := range u.composition {
+			u.add(s, 1)
+		}
+	}
+	return u
+}
+func (p *PluginOps) rebuildPaths() { p.usage = p.pathViews() }
 
 // Resolve into fresh entries. A held view, retry or forwarding goal may
 // still be using the decoded declaration.
@@ -228,15 +288,25 @@ func (p *PluginOps) recoverPathsLocked() error {
 	return p.refreshPathRefs(p.pathOwner())
 }
 
-func (p *PluginOps) pruneFamilyLocked(af AddressFamily) (int, error) {
+func (p *PluginOps) pruneFamiliesLocked() (int, error) {
 	if err := p.recoverPathsLocked(); err != nil {
 		return 0, err
 	}
-	n, err := p.headend.PruneOwner(p.owner, af)
-	if err == nil {
-		p.recordFamily(af, nil)
+	var removed int
+	var errs []error
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		n, err := p.headend.PruneOwner(p.owner, af)
+		removed += n
+		if err == nil {
+			p.recordFamily(af, nil)
+		} else {
+			errs = append(errs, err)
+			if o := p.pathOwner(); o != nil {
+				o.repair = true
+			}
+		}
 	}
-	return n, err
+	return removed, errors.Join(errs...)
 }
 
 func (p *PluginOps) writeDeltaLocked(t *groupTxn, quota int) (ApplyResult, headend.Stamp, error) {
@@ -378,33 +448,16 @@ func (p *PluginOps) sweepPathsLocked() (err error) {
 	return errors.Join(errs...)
 }
 
-// A refusal can still remove omissions. Keep the old accepted values
-// for named survivors, excluding the keys held solely for restart.
-func (p *PluginOps) retainFamilyPaths(h *headendHold, af AddressFamily, keep []HeadendDesired) {
-	old := p.usage.family[af]
-	if len(old) == 0 {
-		return
-	}
-	var retained pathView
-	for _, d := range keep {
-		id := d.ID()
-		if h == nil || h.held[af][id].Entry == nil || h.view[af][id].Entry != nil {
-			retained.put(id, old[id])
-		}
-	}
-	p.usage.replace(&p.usage.family[af], retained)
-}
-
 // A valid standalone declaration can still remove omissions when the
 // remaining paths exceed quota or a new group cannot be allocated.
 // Retain actual values only. An unresolved group must never reach a map.
 func (p *PluginOps) prunePathRefusalLocked(h *headendHold, af AddressFamily, txn *applyTxn, resolved []HeadendDesired, refusal error) (ApplyResult, error) {
-	want := make(map[headend.ID]declaredHeadend, len(resolved))
-	for i, d := range resolved {
+	want := make(map[headend.ID]bool, len(resolved))
+	for _, d := range resolved {
 		if _, dup := want[d.ID()]; dup {
 			return ApplyResult{}, fmt.Errorf("apply %s set: %q declared twice", af, d.ID())
 		}
-		want[d.ID()] = txn.entries[i]
+		want[d.ID()] = true
 	}
 	installed, err := p.headend.OwnedEntries(p.owner, af)
 	if err != nil {
@@ -419,16 +472,8 @@ func (p *PluginOps) prunePathRefusalLocked(h *headendHold, af AddressFamily, txn
 		}
 	}
 	keep := make([]HeadendDesired, 0, len(installed))
-	matched := make(map[headend.ID]HeadendDesired, len(want))
 	for _, d := range installed {
-		declared, ok := want[d.ID()]
-		// A shrink above a lowered quota can keep only previously
-		// declared paths. Matching a held-only trigger would be growth.
-		prev := p.usage.family[af][d.ID()]
-		if ok && (declared.paths == nil || prev != nil && prev.key == declared.paths.key) && p.matchesHeadend(*d.Entry, declared) {
-			matched[d.ID()] = d
-		}
-		if ok || (h != nil && h.held[af][d.ID()].Entry != nil) {
+		if want[d.ID()] || (h != nil && h.held[af][d.ID()].Entry != nil) {
 			keep = append(keep, d)
 		}
 	}
@@ -436,13 +481,5 @@ func (p *PluginOps) prunePathRefusalLocked(h *headendHold, af AddressFamily, txn
 		return ApplyResult{}, refusal
 	}
 	res, err := p.writeFamilyLocked(af, keep, -1)
-	if len(matched) != len(want) {
-		return res, errors.Join(refusal, err)
-	}
-	// A shrink that succeeds above quota is an accepted declaration.
-	// The installed entries carry the resolved group IDs for replay.
-	if err == nil && h != nil && len(h.held[af]) != 0 {
-		h.view[af], h.seq[af] = matched, txn.seq
-	}
-	return res, err
+	return res, errors.Join(refusal, err)
 }
