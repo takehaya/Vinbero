@@ -467,3 +467,34 @@ func TestHostFeedPeerReadLimit(t *testing.T) {
 		t.Fatalf("reads %v, dirty %d", reads, len(f.dirty))
 	}
 }
+
+func TestHostFeedParkedRoutes(t *testing.T) {
+	f := NewHostFeed(nil)
+	lookups, dumps := 0, 0
+	f.lookup = func(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error) {
+		lookups++
+		return nil, unix.ENETUNREACH
+	}
+	f.dump = func(int, uint32, map[uint8]bool, func(*netlink.Route)) error { dumps++; return nil }
+	watchHost(t, f, "route:global:192.0.2.1/32", "route:global:192.0.2.2/32")
+	next := map[uint32]time.Time{}
+	now := time.Now()
+	f.refresh(t.Context(), now, next)
+	f.Link(netlink.LinkAttrs{Name: "other"}, false)
+	for i := 1; i < 10; i++ {
+		f.refresh(t.Context(), now.Add(time.Duration(i)*100*time.Millisecond), next)
+	}
+	if lookups != 4 || dumps != 1 {
+		t.Fatalf("during cooldown: %d lookups, %d dumps", lookups, dumps)
+	}
+	_, dst, _ := net.ParseCIDR("192.0.2.1/32")
+	f.Route(netlink.RouteUpdate{Route: netlink.Route{Table: unix.RT_TABLE_MAIN, Dst: dst}})
+	f.refresh(t.Context(), next[unix.RT_TABLE_MAIN].Add(-time.Millisecond), next)
+	if lookups != 5 {
+		t.Fatalf("hint should wake only one key: %d", lookups)
+	}
+	f.refresh(t.Context(), next[unix.RT_TABLE_MAIN], next)
+	if dumps != 2 || len(f.dirty) != 0 {
+		t.Fatalf("at deadline: %d dumps, %d dirty", dumps, len(f.dirty))
+	}
+}

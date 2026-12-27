@@ -1331,6 +1331,7 @@ A `throw` route can hide a unicast route for the same prefix, even a default rou
 The lookup can then report an unreachable network or return a route from another table. Neither result proves absence.
 When the lookup cannot settle the question, the daemon checks the unresolved prefixes together in one table dump, at most once per second per table.
 Only unicast routes count.
+While a prefix waits for that dump, the daemon skips further lookups unless it receives a new notification for that prefix.
 
 On each instance, wait for `END_OF_REPLAY` on each granted topic before treating an absent key as a removal.
 The host stages declarations through the initial BGP and host observations, then publishes them and starts `self`.

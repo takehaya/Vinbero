@@ -17,7 +17,7 @@ import (
 // Swap out the set before reading. Hints during a read belong to the
 // next pass, even when they concern a key being read right now.
 func (f *HostFeed) refresh(ctx context.Context, now time.Time, nextDump map[uint32]time.Time) {
-	dirty, seq := f.takeDirty(ctx, now)
+	dirty, seq := f.takeDirty(ctx, now, nextDump)
 	if len(dirty) == 0 {
 		return
 	}
@@ -29,7 +29,7 @@ func (f *HostFeed) refresh(ctx context.Context, now time.Time, nextDump map[uint
 
 type hostValues map[*hostEntry]proto.Message
 
-func (f *HostFeed) takeDirty(ctx context.Context, now time.Time) (map[*hostEntry]bool, uint64) {
+func (f *HostFeed) takeDirty(ctx context.Context, now time.Time, nextDump map[uint32]time.Time) (map[*hostEntry]bool, uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	// A cancelled reader must leave a new registration's work for its successor.
@@ -46,7 +46,7 @@ func (f *HostFeed) takeDirty(ctx context.Context, now time.Time) (map[*hostEntry
 	}
 	if f.all || f.allRoutes || settled {
 		for _, e := range f.entries {
-			if f.all || e.topic == "route" {
+			if _, waiting := f.dirty[e]; f.all || e.topic == "route" && !waiting {
 				f.dirty[e] = true
 			}
 		}
@@ -57,6 +57,13 @@ func (f *HostFeed) takeDirty(ctx context.Context, now time.Time) (map[*hostEntry
 	}
 	dirty, seq := f.dirty, f.seq
 	f.dirty = map[*hostEntry]bool{}
+	// A fresh hint sets the flag even if it arrived during the read.
+	for e, hinted := range dirty {
+		if !hinted && now.Before(nextDump[e.table]) {
+			f.dirty[e] = false
+			delete(dirty, e)
+		}
+	}
 	return dirty, seq
 }
 
@@ -114,8 +121,8 @@ func (f *HostFeed) deliver(dirty map[*hostEntry]bool, values hostValues, seq uin
 			value, _ = proto.Marshal(msg)
 		}
 		f.mu.Lock()
-		if !ok && len(e.observers) > 0 {
-			f.dirty[e] = true
+		if !ok && len(e.observers) > 0 && !f.dirty[e] {
+			f.dirty[e] = e.topic != "route"
 		}
 		if ok {
 			for w, first := range e.observers {

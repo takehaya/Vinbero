@@ -56,7 +56,7 @@ type HostFeed struct {
 	entries          map[hostKey]*hostEntry
 	routes           map[routeKey]map[*hostEntry]bool
 	links            map[int]*hostEntry
-	dirty            map[*hostEntry]bool
+	dirty            map[*hostEntry]bool // false parks a retry until its table can be dumped
 	all, allRoutes   bool
 	settle           time.Time
 	seq, linkVersion uint64
