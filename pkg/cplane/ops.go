@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -53,11 +52,11 @@ type PluginOps struct {
 	// retrying is the held declarations a RetryPending is applying, nil
 	// outside one (newerAdvertiseCommittedLocked). Guarded by mu.
 	retrying map[v1.PluginApplyKind]*applyTxn
-	// releasing is the SIDs the plugin holds that a local SID set applied
-	// later in the same publication or retry gives up (markReleasing). A
-	// route naming one waits until that set applied (sidIsOwned) instead of
-	// going out to be withdrawn when it does.
-	releasing atomic.Pointer[map[netip.Addr]struct{}]
+	// Before a later LOCAL_SID in the same batch, defer new paths
+	// outside its retained addresses. This never changes ownership.
+	// Both maps are guarded by applyMu.
+	retainedSIDs  map[netip.Addr]struct{}
+	deferredPaths map[string]bool
 	// appliedSIDs is the plugin's local SID addresses, with their
 	// structure, after its last local SID apply
 	// (reconcileAfterLocalSIDsLocked). Guarded by applyMu.
@@ -799,11 +798,11 @@ func (p *PluginOps) Publish() error {
 	// retrying the older one after the newer succeeded would put back the
 	// set the plugin had already replaced.
 	var firstErr error
-	release := p.markReleasing(staged)
+	release := p.prepareSIDBatch(staged)
 	for _, txn := range staged {
 		err := p.applySuperseding(txn)
 		if txn == release {
-			p.endReleasing()
+			p.finishSIDBatch()
 		}
 		if err != nil {
 			if acceptedWaiting(err) {
@@ -843,7 +842,7 @@ func (p *PluginOps) Publish() error {
 // refused, the older one states the routes, as it would had the newer one
 // been committed later and refused, and the newer one replaces them at its
 // retry. The rest keep commit order: a route statement committed before a
-// local SID set is applied before it (markReleasing), so a route the plugin
+// local SID set is applied before it (prepareSIDBatch), so a route the plugin
 // moves off a SID it then gives up is updated in place.
 func applyOrder(txns []*applyTxn) []*applyTxn {
 	out := slices.Clone(txns)
@@ -875,65 +874,64 @@ func statesRoutes(kind v1.PluginApplyKind) bool {
 	return kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
 }
 
-// markReleasing finds the last local SID set among declarations applied
-// together, in applyOrder. When a route statement is applied before it, the
-// SIDs the plugin holds and that set gives up are releasing until it is
-// applied: a route naming one waits rather than going out only to be
-// withdrawn when the set applies. It returns that set, or nil.
-func (p *PluginOps) markReleasing(txns []*applyTxn) *applyTxn {
-	last, routesBefore := -1, false
-	for i, txn := range txns {
-		if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
-			last = i
+// A route can move off a SID before a later set releases it. Do
+// that update in place, but avoid sending a new path that would be
+// withdrawn again in the same publication. Validate the whole set first.
+func (p *PluginOps) prepareSIDBatch(txns []*applyTxn) *applyTxn {
+	var last *applyTxn
+	routes := false
+	for _, txn := range txns {
+		routes = routes || statesRoutes(txn.kind)
+		if routes && txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
+			last = txn
 		}
 	}
-	if last < 0 || p.localSIDs == nil {
+	if last == nil || p.localSIDs == nil {
 		return nil
 	}
-	for _, txn := range txns[:last] {
-		routesBefore = routesBefore || statesRoutes(txn.kind)
-	}
-	if !routesBefore {
-		return nil
-	}
-	released, err := p.localSIDs.releasedBy(p.owner, txns[last].sids)
-	if err != nil || len(released) == 0 {
-		// A set that would be refused releases nothing.
-		return nil
-	}
-	p.releasing.Store(&released)
-	return txns[last]
-}
-
-// endReleasing ends what markReleasing began once its local SID set was
-// applied, refused or found stale. A route naming a SID the plugin still
-// holds then resolves again, unless a newer route statement is still to be
-// applied, which resolves its own.
-func (p *PluginOps) endReleasing() {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	released := p.releasing.Swap(nil)
-	if released == nil || p.advertise == nil || !p.advertiseDeclHeld.Load() || p.newerAdvertiseCommittedLocked() {
-		return
+	if p.isStale(last) || p.checkScope(last) != nil {
+		return nil
 	}
-	kept := map[netip.Addr]struct{}{}
-	for sid := range *released {
-		if p.localSIDs.OwnsSID(p.owner, sid) {
-			kept[sid] = struct{}{}
-		}
-	}
-	if len(kept) == 0 {
-		return
-	}
-	var err error
-	if p.index != nil {
-		err = p.moveSIDsLocked(context.Background(), nil, kept)
-	} else {
-		_, err = p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
-	}
+	kept, err := p.retainedAddressesLocked(last.sids)
 	if err != nil {
-		p.logger.Debug("routes naming a SID a local SID set kept could not all be resolved again", zap.Error(err))
+		return nil
 	}
+	p.retainedSIDs = kept
+	return last
+}
+
+// The SID apply itself removes paths that lost their SID. Whatever
+// remains, including after a refusal, can now be advertised.
+func (p *PluginOps) finishSIDBatch() {
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	keys := p.deferredPaths
+	p.retainedSIDs, p.deferredPaths = nil, nil
+	if len(keys) == 0 || !p.advertiseDeclHeld.Load() || p.newerAdvertiseCommittedLocked() {
+		return
+	}
+	if p.index != nil {
+		_, _ = p.refreshKeysLocked(context.Background(), keys)
+	} else {
+		_, _ = p.reconcileBindingAdvertisedLocked(context.Background())
+	}
+}
+
+func (p *PluginOps) deferPathLocked(r AdvertisedRoute) bool {
+	if p.retainedSIDs == nil || r.SRv6SID == "" {
+		return false
+	}
+	sid, _ := netip.ParseAddr(r.SRv6SID)
+	if _, kept := p.retainedSIDs[sid]; kept {
+		return false
+	}
+	if p.deferredPaths == nil {
+		p.deferredPaths = map[string]bool{}
+	}
+	p.deferredPaths[r.key()] = true
+	return true
 }
 
 // holdForRetry keeps one failed declaration, replacing any older one of
@@ -1033,11 +1031,11 @@ func (p *PluginOps) RetryPending() {
 		p.mu.Unlock()
 	}()
 	held = applyOrder(held)
-	release := p.markReleasing(held)
+	release := p.prepareSIDBatch(held)
 	for _, txn := range held {
 		err := p.retryHeld(txn)
 		if txn == release {
-			p.endReleasing()
+			p.finishSIDBatch()
 		}
 		if err != nil {
 			// Said once at a level an operator watches, then quietly.
@@ -1680,11 +1678,6 @@ func (p *PluginOps) sidIsOwned(r AdvertisedRoute) error {
 	if err != nil {
 		// resolveAdvertised already parsed it; a failure here is defensive.
 		return fmt.Errorf("advertise: %s %s SRv6 SID %q: %w", r.Family, r.Prefix, r.SRv6SID, err)
-	}
-	if released := p.releasing.Load(); released != nil {
-		if _, going := (*released)[sid]; going {
-			return fmt.Errorf("advertise: %s %s SRv6 SID %s is given up by the local SID set applied next", r.Family, r.Prefix, r.SRv6SID)
-		}
 	}
 	if p.localSIDs == nil || !p.localSIDs.OwnsSID(p.owner, sid) {
 		return fmt.Errorf("advertise: %s %s SRv6 SID %s is not one this plugin was allocated; "+
@@ -2394,14 +2387,18 @@ func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []L
 	return p.withdrawSIDReferencesExceptLocked(ctx, desired, nil)
 }
 
+func (p *PluginOps) retainedAddressesLocked(desired []LocalSID) (map[netip.Addr]struct{}, error) {
+	if _, _, err := p.localSIDs.prepareDesired(p.owner, desired, p.quotas.MaxLocalSIDs); err != nil {
+		return nil, err
+	}
+	return p.localSIDs.unchangedAddresses(p.owner, desired)
+}
+
 // withdrawSIDReferencesExceptLocked is withdrawSIDReferencesLocked that also
 // withdraws the routes naming the draining SIDs in drop, which are about to
 // be removed. Called with applyMu held.
 func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}) (int, error) {
-	if _, _, err := p.localSIDs.prepareDesired(p.owner, desired, p.quotas.MaxLocalSIDs); err != nil {
-		return 0, err
-	}
-	addresses, err := p.localSIDs.unchangedAddresses(p.owner, desired)
+	addresses, err := p.retainedAddressesLocked(desired)
 	if err != nil {
 		return 0, err
 	}
@@ -2941,6 +2938,9 @@ func (p *PluginOps) applyReconciledLocked(ctx context.Context, keep, held []Adve
 		}
 		if h, ok := p.advertise.liveRoute(p.owner, r.key()); ok && reflect.DeepEqual(h, r) {
 			p.failedKeyLocked(r.key(), nil, false)
+			continue
+		}
+		if mode == standingRoutes && p.deferPathLocked(r) {
 			continue
 		}
 		if err := p.reconcileStopLocked(); err != nil {

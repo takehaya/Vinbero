@@ -983,24 +983,6 @@ func (l *LocalSIDSet) unchangedAddresses(owner bpf.OwnerTag, desired []LocalSID)
 	return addresses, nil
 }
 
-// releasedBy is the addresses the owner holds that applying desired gives
-// up: those unchangedAddresses does not keep.
-func (l *LocalSIDSet) releasedBy(owner bpf.OwnerTag, desired []LocalSID) (map[netip.Addr]struct{}, error) {
-	kept, err := l.unchangedAddresses(owner, desired)
-	if err != nil {
-		return nil, err
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	released := map[netip.Addr]struct{}{}
-	for _, got := range l.live[owner] {
-		if _, ok := kept[got.SID]; !ok {
-			released[got.SID] = struct{}{}
-		}
-	}
-	return released, nil
-}
-
 func (l *LocalSIDSet) LiveCount(owner bpf.OwnerTag) int {
 	l.mu.Lock()
 	defer l.mu.Unlock()

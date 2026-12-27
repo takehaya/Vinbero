@@ -70,3 +70,34 @@ func TestSIDReleaseCompletesARouteMove(t *testing.T) {
 		t.Fatalf("wire %v want %s via %s, waiting=%d retry=%v failed=%v calls=%+v", w.wireOf(), wireKey(mRDB, mP1), w.addr["s2"], w.p.waiting.Load(), w.p.retryRoutes.Load(), w.p.index.failed, w.log.take())
 	}
 }
+
+func TestRefusedStagedSIDSetKeepsTheLiveRoute(t *testing.T) {
+	w := newModelWorld(t, true)
+	a := advertiseDecl(mRoute{mP1, mVRFA, "s1"})
+	if err := w.commit(a); err != nil {
+		t.Fatal(err)
+	}
+	w.log.take()
+	w.p.beginInputReplay()
+	if err := w.commit(a); err != nil {
+		t.Fatal(err)
+	}
+	invalid := localSIDDecl([]LocalSID{mSIDsBoth[1], mSIDsBoth[1]})
+	if err := w.commit(invalid); err != nil {
+		t.Fatal(err)
+	}
+	w.m.publish(w.pl, nil)
+	if calls := w.log.take(); len(calls) != 0 {
+		t.Fatalf("refusal changed a live route: %+v", calls)
+	}
+	if w.p.pending[invalid.kind] == nil {
+		t.Fatal("invalid set was not held")
+	}
+	if err := w.commit(localSIDDecl(mSIDsBoth)); err != nil {
+		t.Fatal(err)
+	}
+	w.p.RetryPending()
+	if w.wireOf()[wireKey(mRDA, mP1)] != w.addr["s1"].String() {
+		t.Fatalf("wire %v, still owns s1=%v, declared=%d calls=%+v", w.wireOf(), w.p.localSIDs.OwnsSID(w.owner(), w.addr["s1"]), len(w.p.advertiseDecl), w.log.take())
+	}
+}
