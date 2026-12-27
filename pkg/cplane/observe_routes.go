@@ -63,6 +63,15 @@ func (a *routePass) missingReason(r AdvertisedRoute) reason {
 	return v1.PluginItemStatus_REASON_HOLD
 }
 
+// A new declaration can switch kinds while an earlier withdrawal is
+// still failing. Its failure keeps the key the guest already knows.
+func (o *observations) withdrawalItem(r AdvertisedRoute, composed bool) string {
+	if previous := routeItem(r, !composed); o.routes[previous] == v1.PluginItemStatus_REASON_WITHDRAW {
+		return previous
+	}
+	return routeItem(r, composed)
+}
+
 // A move can leave an earlier RD on the wire. Report the failed withdrawal
 // against the declaration identity, even after the route was omitted.
 func (a *routePass) noteWithdrawals() {
@@ -71,15 +80,14 @@ func (a *routePass) noteWithdrawals() {
 		return
 	}
 	for _, h := range a.held {
-		if a.stuck == nil {
-			// A recount after pruning made no BGP pass. Only live
-			// withdrawals and expired routes still on the wire failed.
-			key := routeItem(h, p.composed)
-			if p.observations.routes[key] == v1.PluginItemStatus_REASON_WITHDRAW || (len(a.expired) != 0 && a.expired[h.holdKey()]) {
-				a.problems[key] = v1.PluginItemStatus_REASON_WITHDRAW
-			}
-		} else if a.stuck[h.id()] {
-			a.problems[routeItem(h, p.composed)] = v1.PluginItemStatus_REASON_WITHDRAW
+		if a.stuck != nil && !a.stuck[h.id()] {
+			continue
+		}
+		key := p.observations.withdrawalItem(h, p.composed)
+		// A recount after pruning made no BGP pass. Only live
+		// withdrawals and expired routes still on the wire failed.
+		if a.stuck != nil || p.observations.routes[key] == v1.PluginItemStatus_REASON_WITHDRAW || (len(a.expired) != 0 && a.expired[h.holdKey()]) {
+			a.problems[key] = v1.PluginItemStatus_REASON_WITHDRAW
 		}
 	}
 }
@@ -93,11 +101,7 @@ func (p *PluginOps) withdrawOwnerLocked(ctx context.Context, composed bool) erro
 		next := issues{}
 		if err != nil {
 			for _, r := range p.advertise.routes(p.owner) {
-				key := routeItem(r, true)
-				if !composed && o.routes[key] != v1.PluginItemStatus_REASON_WITHDRAW {
-					key = routeItem(r, false)
-				}
-				next[key] = v1.PluginItemStatus_REASON_WITHDRAW
+				next[o.withdrawalItem(r, composed)] = v1.PluginItemStatus_REASON_WITHDRAW
 			}
 		}
 		p.observeRoutesLocked(next)
