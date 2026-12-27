@@ -157,8 +157,11 @@ static __always_inline const struct sr_policy_list *policy_list(const struct sr_
     __u64 hash = tctx ? tctx->flow_hash : 0;
     __u32 idx = 0;
     #pragma unroll
-    for (int i = 0; i < SR_POLICY_LISTS - 1; i++)
-        idx += ((__u64)set->cutoff[i] - hash) >> 63;
+    for (int i = 0; i < SR_POLICY_LISTS - 1; i++) {
+        __u64 diff = (__u64)set->cutoff[i] - hash;
+        barrier_var(diff); // keep clang from emitting 15 conditional jumps
+        idx += diff >> 63;
+    }
     barrier_var(idx);
     return &set->lists[idx & (SR_POLICY_LISTS - 1)];
 }
@@ -216,7 +219,7 @@ __noinline int compose_sr_policy(struct xdp_md *ctx, struct headend_entry *entry
     // do_h_encaps_* validates the original count and DROPs it.
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return 0;
-    __u32 pid = entry->policy_id;
+    struct sr_policy_key pid = { .prefixlen = 32, .id = entry->policy_id };
     const struct sr_policy_value *set = bpf_map_lookup_elem(&sr_policy_map, &pid);
     if (!set)
         return 0; // policy absent/withdrawn -> bare service SID

@@ -260,6 +260,11 @@ struct sr_policy_list {
     __u8 segs[MAX_SEGMENTS][IPV6_ADDR_LEN];
 } __attribute__((packed));
 
+struct sr_policy_key {
+    __u32 prefixlen;
+    __u32 id;
+};
+
 #define SR_POLICY_LISTS 16
 struct sr_policy_value {
     struct sr_policy_list lists[SR_POLICY_LISTS];
