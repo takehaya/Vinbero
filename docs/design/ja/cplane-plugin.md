@@ -1250,11 +1250,11 @@ host は登録時に 3 つの topic で許可する key を合計します。
 
 daemon は通知に対応する key を 100 ms に 1 回まで読み直し、その key を観測するすべての plugin で結果を共有します。
 Linux は経路の通知を出さずに経路を削除したり、next hop を再び使えるようにしたりすることがあります。
-link や IPv4 アドレスの変更時と next hop の削除時には、daemon が観測中の経路をすべて調べ、変更が落ち着いてからもう一度調べます。
+link、IPv4 アドレス、next hop object のいずれかが変わると、daemon が観測中の経路をすべて調べ、変更が落ち着いてからもう一度調べます。
 daemon は key を順に読み、guest の batch に収まる範囲で変化をまとめて渡します。
 次に読み取るまでに元に戻った変化は届かないことがあります。
 
-経路を検索するとき、kernel は dead 状態の next hop を飛ばします。
+kernel は宛先だけで経路を検索し、dead 状態の next hop を飛ばします。特定の IPv4 TOS や IPv6 送信元 prefix に限って使う経路は対象外です。
 `net.ipv4.nexthop_compat_mode=0` のとき、Linux は next hop object を使う経路の情報に gateway を含めません。IPv6 でも gateway の欄は空になります。
 観測中の prefix より長い prefix が検索に一致すると、検索結果だけでは経路の有無を判定できません。
 例えば、観測中の `192.0.2.0/24` があっても、`192.0.2.0` の検索では `192.0.2.0/25` が返ることがあります。

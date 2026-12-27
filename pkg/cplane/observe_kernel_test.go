@@ -391,3 +391,35 @@ func TestHostFeedDefaultAliases(t *testing.T) {
 		t.Errorf("hidden surviving default: %s", got)
 	}
 }
+
+func TestHostFeedRouteSelectors(t *testing.T) {
+	hostNetns(t)
+	hostIP(t, "link", "add", "obs0", "type", "dummy")
+	hostIP(t, "link", "set", "obs0", "up")
+	hostIP(t, "addr", "add", "10.55.0.1/24", "dev", "obs0")
+	hostIP(t, "route", "add", "192.0.2.0/24", "tos", "0x10", "via", "10.55.0.2")
+	hostIP(t, "-6", "route", "add", "2001:db8:13::/64", "from", "2001:db8:12::/64", "dev", "obs0")
+	const v4 = "global:192.0.2.0/24"
+	const v6 = "global:2001:db8:13::/64"
+	f := NewHostFeed(nil)
+	o := watchHost(t, f, "route:"+v4, "route:"+v6)
+	read := func() {
+		f.Resync()
+		f.refresh(t.Context(), time.Now(), map[uint32]time.Time{})
+		if !o.external[0].active {
+			t.Fatal("incomplete read")
+		}
+	}
+	read()
+	for _, k := range []string{v4, v6} {
+		if o.external[0].current[k] != nil {
+			t.Errorf("selector-only route %s present", k)
+		}
+	}
+	hostIP(t, "route", "add", "192.0.2.0/24", "via", "10.55.0.3", "metric", "20")
+	hostIP(t, "route", "add", "192.0.2.0/25", "via", "10.55.0.4")
+	read()
+	if got := routeGateway(t, o, v4); got != "10.55.0.3" {
+		t.Errorf("generic route hidden by TOS: %s", got)
+	}
+}

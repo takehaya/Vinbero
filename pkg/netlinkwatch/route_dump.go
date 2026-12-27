@@ -11,11 +11,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// WalkTableRoutes streams one table, including multipath routes too large
-// for an unprimed socket. Only decode routes of the requested prefix
-// lengths (nil for all). The route is valid only during the callback.
+// WalkTableRoutes streams routes for a destination-only lookup. Omit
+// TOS and source-specific routes and skip prefix lengths the caller
+// does not need (nil selects all). The route is valid only in visit.
 func WalkTableRoutes(family int, table uint32, lengths map[uint8]bool, visit func(*netlink.Route)) error {
-	err := dumpTableOnLinkEach(family, table, 0, true, lengths, visit)
+	match := func(msg *nl.RtMsg) bool {
+		return msg.Tos == 0 && msg.Src_len == 0 && (lengths == nil || lengths[msg.Dst_len])
+	}
+	err := dumpTableOnLinkEach(family, table, 0, true, match, visit)
 	if errors.Is(err, unix.ENOENT) {
 		return nil
 	}
@@ -59,7 +62,7 @@ func dumpTableEach(family int, table uint32, prime bool, fn func(*netlink.Route)
 }
 
 // A nonzero ifindex asks the kernel to filter the dump by output device.
-func dumpTableOnLinkEach(family int, table uint32, ifindex int, prime bool, lengths map[uint8]bool, fn func(*netlink.Route)) error {
+func dumpTableOnLinkEach(family int, table uint32, ifindex int, prime bool, match func(*nl.RtMsg) bool, fn func(*netlink.Route)) error {
 	s, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
 	if err != nil {
 		return fmt.Errorf("open a route socket: %w", err)
@@ -91,7 +94,7 @@ func dumpTableOnLinkEach(family int, table uint32, ifindex int, prime bool, leng
 	// One route read into, rather than one allocated per route.
 	var r netlink.Route
 	err = req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, func(m []byte) bool {
-		if lengths != nil && len(m) >= unix.SizeofRtMsg && !lengths[nl.DeserializeRtMsg(m).Dst_len] {
+		if match != nil && len(m) >= unix.SizeofRtMsg && !match(nl.DeserializeRtMsg(m)) {
 			return true
 		}
 		var ok bool

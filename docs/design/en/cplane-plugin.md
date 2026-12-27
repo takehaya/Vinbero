@@ -1283,11 +1283,11 @@ The [`max_observed_keys`](configuration.md#settingscplane_plugins) limit default
 
 The daemon reads each affected key at most once every 100 ms and shares the result with every plugin that observes it.
 Linux can remove a route or revive a next hop without sending a route notification.
-After a link change, an IPv4 address change or a next hop deletion, the daemon checks all observed routes and checks again once the changes have settled.
+After a change to a link, IPv4 address or next hop object, the daemon checks all observed routes and checks again once the changes have settled.
 It reads the keys in sequence and delivers changes together within the guest's batch limits.
 A brief change between reads can go unnoticed.
 
-For a route, the kernel lookup skips dead next hops.
+The lookup uses only the destination and skips dead next hops. Routes that require a particular IPv4 TOS or IPv6 source prefix do not count.
 If the route uses a next hop object and `net.ipv4.nexthop_compat_mode=0`, Linux omits the gateway from the route. The gateway field then stays empty even for IPv6.
 A more specific route can hide the requested prefix.
 For example, a lookup of `192.0.2.0` can return `192.0.2.0/25` even if the observed `192.0.2.0/24` is present.

@@ -333,13 +333,13 @@ func (w *LocalPrefixWatcher) record(typ, flags uint16, data []byte) error {
 		if _, ok := localRoutePrefix(&r); ok || replaces(u) {
 			w.enqueue(localQueued{update: u})
 		}
-	case unix.RTM_NEWADDR, unix.RTM_DELADDR, unix.RTM_DELNEXTHOP:
-		// An IPv4 address change can also revive a multipath leg.
-		// Notify before the local worker handles a missed batch.
+	case unix.RTM_NEWADDR, unix.RTM_DELADDR, unix.RTM_NEWNEXTHOP, unix.RTM_DELNEXTHOP:
+		// An IPv4 address can revive a multipath leg. A nexthop can
+		// turn into a blackhole without a route notification.
 		if o := w.observer.Load(); o != nil {
 			o.RoutesChanged()
 		}
-		if typ == unix.RTM_NEWADDR {
+		if typ == unix.RTM_NEWADDR || typ == unix.RTM_NEWNEXTHOP {
 			return nil
 		}
 		if typ == unix.RTM_DELADDR {

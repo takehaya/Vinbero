@@ -59,3 +59,14 @@ func TestObserveAddressRestoresRoutes(t *testing.T) {
 		t.Fatal("address recovery hint", changed, len(w.queue), err)
 	}
 }
+
+// With nexthop compatibility disabled the kernel sends the replacement
+// of a nexthop object without a route notification.
+func TestObserveNexthopReplacement(t *testing.T) {
+	var w LocalPrefixWatcher
+	changed := false
+	w.SetObserver(&KernelObserver{RoutesChanged: func() { changed = true }})
+	if err := w.record(unix.RTM_NEWNEXTHOP, unix.NLM_F_REPLACE, nil); err != nil || !changed || len(w.queue) != 0 {
+		t.Fatal("nexthop recovery hint", changed, len(w.queue), err)
+	}
+}
