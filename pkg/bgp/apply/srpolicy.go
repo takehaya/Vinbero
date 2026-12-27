@@ -616,6 +616,11 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 		delete(t.retainedMapIDs, st.id)
 		t.freed = true
 	}
+	t.releaseStateLocked(key, st)
+}
+
+// The ID has no references, installed entry or restart protection.
+func (t *srPolicyTable) releaseStateLocked(key policyKey, st *policyState) {
 	t.settledLocked(key, st)
 	delete(t.byKey, key)
 	delete(t.byID, st.id)

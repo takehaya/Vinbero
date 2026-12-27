@@ -26,6 +26,7 @@ func (t *srPolicyTable) pluginLocked(key policyKey, cp bgp.CandidatePath, pool i
 	cid := candidateID{origin: cp.Origin, distinguisher: cp.Distinguisher}
 	src := bgp.PathSource{}
 	st := t.byKey[key]
+	allocated := st == nil && t.retainedIDs[key] == 0
 	remove := cp.SegmentList == nil
 	if remove && (st == nil || st.candidates[cid] == nil) {
 		return nil
@@ -55,7 +56,10 @@ func (t *srPolicyTable) pluginLocked(key policyKey, cp bgp.CandidatePath, pool i
 		} else {
 			st.dropPath(cid, src)
 		}
-		if !failed {
+		if allocated {
+			// This ID never reached the map, even during restart retention.
+			t.releaseStateLocked(key, st)
+		} else if !failed {
 			t.settledLocked(key, st)
 			t.gc(key, st)
 		} else if waiting {

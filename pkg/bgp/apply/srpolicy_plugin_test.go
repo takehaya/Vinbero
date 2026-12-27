@@ -109,3 +109,31 @@ func TestPluginSRPolicyRetainedThroughSweep(t *testing.T) {
 		t.Fatalf("withdrawn policy survived: %v", dp.policies)
 	}
 }
+
+func TestPluginSRPolicyFailedFirstWriteDuringRestart(t *testing.T) {
+	table, dp := newTestTable()
+	a := &Applier{srPolicy: table}
+	ep := netip.MustParseAddr("2001:db8::1")
+	table.retaining = true
+	table.retainedIDs = map[policyKey]uint32{{1, ep}: 7}
+	table.retainedMapIDs = map[uint32]struct{}{7: {}}
+	table.nextID = 7
+	dp.current[7] = segs("fd00::7")
+	dp.upsertErr = unix.E2BIG
+	for color := uint32(1); color <= 20; color++ {
+		key := bgp.SRPolicyKey{Color: color, Endpoint: ep, Distinguisher: 1}
+		if err := a.ApplyPluginSRPolicy(key, 100, segs("fd00::1"), 1); !errors.Is(err, bgp.ErrSRPolicyCapacity) {
+			t.Fatal(err)
+		}
+	}
+	ids := table.snapshotIDs()
+	if len(table.byKey) != 1 || len(table.byID) != 1 || len(ids) != 1 || ids["1/2001:db8::1"] != 7 {
+		t.Fatalf("expected only retained policy 7, got %v", ids)
+	}
+	if !slices.Equal(dp.current[7], segs("fd00::7")) || !slices.Equal(table.freeIDs, []uint32{8}) {
+		t.Fatalf("retained map %v, reusable IDs %v", dp.current, table.freeIDs)
+	}
+	if len(table.failed)+len(table.waiting)+len(table.pluginKeys) != 0 {
+		t.Fatal("failed first write left work or a pool charge")
+	}
+}
