@@ -97,16 +97,17 @@ var ErrScopeDoesNotCoverCapabilities = errors.New("scope does not cover the gran
 // gone incoherent is refused rather than restored into the silently inert
 // state this is written to prevent.
 func ScopeCoversCapabilities(caps wasm.Capabilities, scope Scope) error {
-	// The empty scope is the deny-all case, and the wire contract
+	// A map writer must bind its tables before the guest starts.
+	if caps.Has(wasm.CapMap) != (len(scope.Maps) > 0) {
+		return fmt.Errorf("%w: grant map capability and named maps together", ErrScopeDoesNotCoverCapabilities)
+	}
+	// For other capabilities the empty scope is the deny-all case, and the wire contract
 	// (plugin.proto) is that a plugin with no scope still starts: it can
 	// observe and log whatever it was granted, and every write is refused at
 	// declaration time. So an unset scope with any capability is allowed. What
 	// this refuses is a *partial* scope: one that names something but not what
 	// a granted capability needs, which is a misconfiguration rather than an
 	// intentional deny-all.
-	if caps.Has(wasm.CapMap) != (len(scope.Maps) > 0) {
-		return fmt.Errorf("%w: grant map capability and named maps together", ErrScopeDoesNotCoverCapabilities)
-	}
 	if scope.Empty() {
 		return nil
 	}

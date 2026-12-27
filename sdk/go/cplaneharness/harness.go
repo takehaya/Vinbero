@@ -78,7 +78,7 @@ type Options struct {
 	// refuses it.
 	DenyCommits bool
 	// Capabilities defaults to headend, advertise and local_sid. Name
-	// sr_policy explicitly to test SR Policy declarations. Use the same
+	// map or sr_policy explicitly to test those declarations. Use the same
 	// capability list and scope that the operator will grant.
 	Capabilities []string
 	// Scope is where those capabilities may be exercised, as the
@@ -533,7 +533,7 @@ func (r *recorder) ApplyBegin(kind uint32) (uint64, error) {
 	return r.nextGen, nil
 }
 
-// A refused chunk must not turn an SR Policy replacement into a partial set.
+// A refused chunk must not turn a map or SR Policy replacement into a partial set.
 func (r *recorder) RefusePut(generation uint64, _ string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
