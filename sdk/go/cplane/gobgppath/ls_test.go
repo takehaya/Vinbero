@@ -140,6 +140,21 @@ func TestLSUnknownTLVsAndAttributeDiscard(t *testing.T) {
 	}
 }
 
+// GoBGP or the host may have discarded attribute 29 before delivery.
+// Only a malformed attribute seen by DecodeLS can set Discarded.
+func TestLSAttributeOmittedUpstream(t *testing.T) {
+	seeds, _ := lsSeeds(t)
+	route := lsRoute(seeds[0], nil)
+	route.BGPPath.Attributes = route.BGPPath.Attributes[:1] // origin only
+	p, err := DecodeLS(route)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Attributes.Discarded || p.Attributes.IGPMetric != nil || p.Key.Destination != string(seeds[0]) {
+		t.Fatalf("missing LS attribute: %+v", p)
+	}
+}
+
 func FuzzDecodeLS(f *testing.F) {
 	seeds, attr := lsSeeds(f)
 	for _, n := range seeds {

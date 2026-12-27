@@ -351,7 +351,8 @@ Node、Link、IPv4 Prefix、IPv6 Prefix、SRv6 SID の各 NLRI を読み、入�
 `Attributes` には IGP、TE、prefix の metric、SR algorithm、広告された SID の endpoint behavior と algorithm、End.X SID が入ります。
 metric の nil は値がないことを表し、0 は有効な cost です。
 未知の TLV があっても受け取った key を保ちます。
-LS 属性が壊れているときは NLRI を残し、`Attributes.Discarded` を true にして属性の各値を消します。
+`DecodeLS` が LS 属性の破損を検出すると、`Attributes.Discarded` を true にして属性の各値を消し、NLRI を残します。
+GoBGP または host がすでに属性を破棄していた場合、`DecodeLS` には LS 属性が届かないため、この値は false のままです。
 replay の後で経路を計算する方法は [srpce の例](../../examples/cplane-srpce/README.ja.md) を参照してください。
 
 ## GoBGP のパケットモデルを読む

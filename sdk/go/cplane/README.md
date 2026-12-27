@@ -366,7 +366,8 @@ It returns an owned `LSPath` for Node, Link, IPv4 Prefix, IPv6 Prefix and SRv6 S
 `Attributes` gives the IGP, TE and prefix metrics, SR algorithms, the endpoint behavior and algorithm of the advertised SID, and End.X SIDs.
 A nil metric is missing, while zero is a valid cost.
 An unknown TLV leaves the key intact.
-A malformed LS attribute sets `Attributes.Discarded` and clears its fields while preserving the NLRI.
+When `DecodeLS` detects a malformed LS attribute, it sets `Attributes.Discarded` to true, clears the attribute fields and keeps the NLRI.
+If GoBGP or the host already discarded the attribute, `DecodeLS` receives no LS attribute and leaves the flag false.
 Use the [srpce example](../../examples/cplane-srpce/README.md) to compute paths after replay.
 
 ## Reading the GoBGP packet model
