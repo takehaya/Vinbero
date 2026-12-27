@@ -150,7 +150,7 @@ func (o *observationTopic) note(k string, before, after []byte) {
 	switch {
 	case sameObservation(before, after):
 		delete(o.pending, k)
-	case !queued && len(o.pending) >= observationDepth:
+	case o.name == "" && !queued && len(o.pending) >= observationDepth: // Only self lacks a grant bound.
 		o.start, o.complete = true, false
 		clear(o.pending)
 	default:

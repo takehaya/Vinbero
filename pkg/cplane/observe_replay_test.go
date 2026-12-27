@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"slices"
 	"sync/atomic"
@@ -412,4 +413,57 @@ func TestHostFeedDeadMultipath(t *testing.T) {
 	check("10.55.0.2", &dead, &backup)
 	check("10.55.0.2", &backup, &dead)
 	check("absent", &dead)
+}
+
+func TestHostReplayUnderChurn(t *testing.T) {
+	f := NewHostFeed(nil)
+	keys := make([]string, 1024)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("route:global:10.0.%d.%d/32", i/256, i%256)
+	}
+	metric := 10
+	f.lookup = func(ip net.IP, _ *netlink.RouteGetOptions) ([]netlink.Route, error) {
+		return []netlink.Route{{Dst: &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)}, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, Priority: metric}}, nil
+	}
+	o := watchHost(t, f, keys...)
+	published := false
+	o.publish = func() { published = true }
+	refresh := func() {
+		f.RoutesChanged()
+		f.refresh(t.Context(), time.Now(), map[uint32]time.Time{})
+	}
+	refresh()
+	if batch := selfBatch(t, o); len(batch) != 1 || batch[0].Kind != sdk.EventStartOfReplay {
+		t.Fatal(batch)
+	}
+	for _, metric = range []int{11, 12} {
+		refresh()
+	}
+	snapshot, changes := 0, 0
+	for !o.worker.caughtUp() {
+		for _, e := range selfBatch(t, o) {
+			switch e.Kind {
+			case sdk.EventEndOfReplay:
+				if published || snapshot != len(keys) {
+					t.Fatalf("end after %d values, published=%t", snapshot, published)
+				}
+				o.completed("route")
+			case sdk.EventObservation:
+				route, err := hostview.DecodeRoute(e.Observation.Value)
+				if err != nil || !published && route.Metric != 10 || published && route.Metric != 12 {
+					t.Fatalf("published=%t, route=%v, err=%v", published, route, err)
+				}
+				if published {
+					changes++
+				} else {
+					snapshot++
+				}
+			default:
+				t.Fatalf("replay restarted with %v", e.Kind)
+			}
+		}
+	}
+	if !published || changes != len(keys) {
+		t.Fatalf("published=%t, changes=%d", published, changes)
+	}
 }

@@ -1334,7 +1334,7 @@ On each instance, wait for `END_OF_REPLAY` on each granted topic before treating
 The host stages declarations through the initial BGP and host observations, then publishes them and starts `self`.
 The existing deadlines for keeping earlier outputs still apply.
 The worker takes batches between BGP batches and keeps the last change per key.
-More than 256 pending keys restart just that topic's replay.
+During a link, route or peer replay, the worker finishes the snapshot and sends the latest change for each key after `END_OF_REPLAY`.
 After a netlink reconnect the host refreshes link and route observations from the kernel.
 Observation keys cannot serve as GROUPS source handles.
 

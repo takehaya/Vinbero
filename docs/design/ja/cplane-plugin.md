@@ -1302,7 +1302,7 @@ default 経路でも、同じ prefix に `throw` 経路があると unicast 経�
 host は BGP と観測対象の最初の replay がすべて終わるまで宣言を預かり、公開してから `self` の配信を始めます。
 前の出力を保持する期限は変わりません。
 worker は BGP の batch の合間に観測値を取り出し、同じ key には最後の変化だけを残します。
-配信待ちの key が 256 個を超えると、その topic だけを replay し直します。
+link、route、peer の replay 中に値が変わっても、worker は snapshot を最後まで送り、`END_OF_REPLAY` の後で key ごとに最新の変化を渡します。
 netlink の再接続時は kernel から link と経路を読み直します。
 観測の key は GROUPS の source handle には使えません。
 
