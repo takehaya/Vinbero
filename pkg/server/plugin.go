@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"connectrpc.com/connect"
@@ -99,7 +100,8 @@ type PluginServer struct {
 	// cplane runs the control-plane (WebAssembly) plugins. Nil when the
 	// daemon was built without them, in which case those RPCs answer
 	// Unimplemented rather than pretending to work.
-	cplane CplaneManager
+	cplane             CplaneManager
+	publicationStreams atomic.Int32
 	// cplaneStoreErr is why the configured plugin store could not be
 	// created; nil when there is one or none was configured.
 	cplaneStoreErr error

@@ -694,6 +694,12 @@ func (s *Server) serveRequest(w http.ResponseWriter, r *http.Request) {
 		}
 		s.lifecycleMu.Unlock()
 	}()
+	if r.URL.Path == vinberov1connect.PluginServiceCplanePluginPublicationsProcedure {
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(time.Minute)); err != nil {
+			http.Error(w, "cannot set publication write deadline", http.StatusInternalServerError)
+			return
+		}
+	}
 	s.mux.ServeHTTP(w, r)
 }
 

@@ -306,6 +306,7 @@ func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin
 	if err := m.takeMaps(p); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
+	m.publications.take(p)
 	if err := m.takePolicies(p); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}

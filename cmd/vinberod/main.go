@@ -686,6 +686,7 @@ func buildDaemonCplaneManager(
 		// back as though it were in force.
 		Quotas: cplane.Quotas{
 			MaxMapEntries:         cfg.Setting.CplanePlugins.Quotas.MaxMapEntries,
+			MaxPublications:       cfg.Setting.CplanePlugins.Quotas.MaxPublications,
 			MaxSRPolicyCandidates: cfg.Setting.CplanePlugins.Quotas.MaxSRPolicyCandidates,
 			MaxHeadendEntries:     cfg.Setting.CplanePlugins.Quotas.MaxHeadendEntries,
 			MaxAdvertisedRoutes:   cfg.Setting.CplanePlugins.Quotas.MaxAdvertisedRoutes,

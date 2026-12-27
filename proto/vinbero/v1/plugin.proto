@@ -3,6 +3,7 @@ syntax = "proto3";
 package vinbero.v1;
 
 import "google/protobuf/timestamp.proto";
+import "vinbero/v1/cplane_plugin.proto";
 
 option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 
@@ -60,6 +61,9 @@ service PluginService {
   // behind, one restarting in a loop and one with nothing to do all look
   // the same from outside. These counters are what tell them apart.
   rpc CplanePluginStats(CplanePluginStatsRequest) returns (CplanePluginStatsResponse);
+  // Read one immutable snapshot, including a message for an empty set.
+  rpc CplanePluginPublications(CplanePluginPublicationsRequest) returns (stream CplanePluginPublicationsResponse);
+
   // CplanePluginForget drops a plugin the store held that would not start:
   // it removes it from the store and releases the behaviors and the
   // delegated routes still held on its behalf. The state it left in the maps
@@ -210,7 +214,7 @@ message CplanePluginRegisterRequest {
   // ordinary service SID. Standardized codepoints cannot be claimed.
   repeated uint32 endpoint_behaviors = 5;
   // Capabilities are what this plugin is allowed to do, by name:
-  // "headend", "advertise", "local_sid", "mup", "evpn". Any write
+  // "headend", "advertise", "local_sid", "mup", "evpn", "sr_policy", "publish". Any write
   // capability links the shared apply functions; the host then checks each
   // operation against the capability it needs, and "mup" / "evpn" against
   // input delegations. An empty list leaves the plugin able to observe and to
@@ -224,8 +228,8 @@ message CplanePluginRegisterRequest {
   uint32 tick_interval_ms = 6;
   // Scope is the region of each key space this plugin may name. A
   // capability says what kind of thing it may declare; the scope says
-  // which ones. Both are required to write anything: an unset scope
-  // leaves a plugin that can observe and log, whatever it was granted.
+  // which ones. A publish grant already bounds publication keys to this
+  // name. Readers need a separate observe grant for each publisher.
   CplanePluginScope scope = 8;
   // Opt in to context-filtered inputs and the versioned configure envelope.
   CplaneInputPolicy input = 9;
@@ -242,7 +246,7 @@ message CplanePluginRegisterRequest {
 // CplanePluginScope bounds what a plugin may name.
 //
 // Owner tags and leases stop one writer from taking a key another holds,
-// but every surface here is one where a new key can outrank an existing
+// but on shared tables a new key can outrank an existing
 // one: a longer trigger prefix wins the LPM lookup, a more specific route
 // wins at the receiving PE. Ownership is per object and cannot express
 // that, so the region a plugin may write into is stated separately.
@@ -301,6 +305,7 @@ message CplanePluginScope {
   // write them too. See PluginGrants.maps for when a declaration
   // overwrites program updates.
   repeated string maps = 41;
+  repeated string observe = 51; // Exact plugin:<name> topics.
 }
 
 message CplanePluginRegisterResponse {
@@ -404,6 +409,9 @@ message CplanePluginStat {
   // Accepted routes left out by a VRF prefix cap or a shared wire key.
   // These do not delay restoration or count as pending declarations.
   uint32 suppressed_routes = 34;
+  uint32 publications = 51;
+  string publication_state = 52;
+  int64 max_publications = 53;
 }
 
 // UnrestoredCplanePlugin is a plugin the store held that would not start.
@@ -531,4 +539,14 @@ message CplaneInputGrant {
   // Up to 128 peer addresses or CIDR prefixes; required for non-RT families
   // (ipv6_unicast, sr_policy_ipv6, and non-RD opaque families).
   repeated string peers = 4;
+}
+
+message CplanePluginPublicationsRequest {
+  string name = 1;
+}
+
+message CplanePluginPublicationsResponse {
+  // absent (no publisher), pending (no declaration), current or stale.
+  string state = 1;
+  repeated PluginPublication publications = 2;
 }

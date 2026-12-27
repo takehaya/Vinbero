@@ -21,6 +21,7 @@ import (
 func EncodeGrants(caps wasm.Capabilities, families []bgp.Family, behaviors []uint16, scope Scope) ([]byte, error) {
 	msg := &v1.PluginGrants{
 		Maps:                  scope.Maps,
+		Observe:               scope.Observe,
 		SrPolicyColors:        scope.SRPolicyColors,
 		SrPolicyEndpoints:     scope.SRPolicyEndpoints,
 		SrPolicyMaxPreference: scope.SRPolicyMaxPreference,

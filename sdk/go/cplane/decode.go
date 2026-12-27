@@ -124,8 +124,10 @@ func decodeObservation(data []byte, o *Observation) bool {
 		switch d.Field {
 		case 1:
 			return decodeBytesString(d, &o.Topic)
-		case 2:
+		case 51, 2:
 			return decodeBytesString(d, &o.Key)
+		case 52:
+			return decodeBytesString(d, &o.PublicationState)
 		case 3:
 			return decodeBytesCopy(d, &o.Value)
 		case 4:

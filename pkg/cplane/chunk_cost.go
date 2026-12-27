@@ -17,8 +17,8 @@ const (
 	// costMaxDepth bounds how deep the walk follows nested messages.
 	costMaxDepth = 32
 	// countedFields is how many field numbers a message's repeated fields
-	// are counted for. No message a chunk carries has a field above it;
-	// a list above it is charged as the largest growth of each element.
+	// are counted for. For higher field numbers such as publications,
+	// charge a list for the largest growth of each element.
 	countedFields = 32
 	// maxGrowth is the most a slice grown one append at a time allocates
 	// over its life, per element of its final length.

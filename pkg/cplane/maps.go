@@ -140,8 +140,8 @@ func (p *PluginOps) chargeMapsLocked(t *applyTxn, s *mapOwner) {
 }
 
 func (p *PluginOps) checkMapsLocked(t *applyTxn) error {
-	if t.policyErr != nil {
-		return t.policyErr
+	if t.declarationErr != nil {
+		return t.declarationErr
 	}
 	d, err := decodeMaps(t.mapItems, &p.guard.scope, p.mapHandles)
 	if err != nil {

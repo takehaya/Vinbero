@@ -27,12 +27,11 @@ import (
 // route wins at the receiving PE. Owner tags and leases are per object and
 // cannot express that, so the region is stated separately.
 //
-// The zero value permits nothing. A plugin granted every capability and no
-// scope can observe and log, which is a real way to run one and the only
-// safe default for a plugin whose operator said nothing about where it may
-// write.
+// The zero value grants no shared keys or observation topics. Publication
+// keys are private to a name, so the publish capability alone suffices.
 type Scope struct {
 	Maps                  []string
+	Observe               []string
 	SRPolicyColors        []string
 	SRPolicyEndpoints     []string
 	SRPolicyMaxPreference uint32
@@ -89,7 +88,7 @@ var ErrScopeDoesNotCoverCapabilities = errors.New("scope does not cover the gran
 // ScopeCoversCapabilities refuses a registration whose scope has nothing
 // for one of its capabilities to be exercised on.
 //
-// Both are needed to write anything, so the combination is not a smaller
+// Both are needed to write shared state, so the combination is not a smaller
 // grant but an inert one: the plugin runs, declares, and has every
 // declaration refused. That looks like a broken plugin rather than an
 // incomplete registration. It lives here, and runs inside Manager.Register,
@@ -103,7 +102,7 @@ func ScopeCoversCapabilities(caps wasm.Capabilities, scope Scope) error {
 	}
 	// For other capabilities the empty scope is the deny-all case, and the wire contract
 	// (plugin.proto) is that a plugin with no scope still starts: it can
-	// observe and log whatever it was granted, and every write is refused at
+	// observe and log whatever it was granted, and every shared write is refused at
 	// declaration time. So an unset scope with any capability is allowed. What
 	// this refuses is a *partial* scope: one that names something but not what
 	// a granted capability needs, which is a misconfiguration rather than an
@@ -146,6 +145,7 @@ func ScopeCoversCapabilities(caps wasm.Capabilities, scope Scope) error {
 // plugin to a VRF named after a locator.
 type ScopeSpec struct {
 	Maps                  []string
+	Observe               []string
 	SRPolicyColors        []string
 	SRPolicyEndpoints     []string
 	SRPolicyMaxPreference uint32
@@ -163,8 +163,12 @@ type ScopeSpec struct {
 // ParseScope turns the operator-facing form into a Scope, in the canonical
 // shape the checks compare against.
 func ParseScope(spec ScopeSpec) (Scope, error) {
+	if err := validateTopics(spec.Observe); err != nil {
+		return Scope{}, err
+	}
 	s := Scope{
 		Maps:                  dedupeStrings(spec.Maps),
+		Observe:               dedupeStrings(spec.Observe),
 		SRPolicyColors:        dedupeStrings(spec.SRPolicyColors),
 		SRPolicyEndpoints:     dedupeStrings(spec.SRPolicyEndpoints),
 		SRPolicyMaxPreference: spec.SRPolicyMaxPreference,
@@ -260,7 +264,7 @@ func (s Scope) HeadendPrefixStrings() []string {
 func (s Scope) Empty() bool {
 	return len(s.Locators) == 0 && len(s.VRFs) == 0 && len(s.HeadendPrefixes) == 0 &&
 		len(s.HeadendV4Slots) == 0 && len(s.HeadendV6Slots) == 0 && len(s.EndpointSlots) == 0 &&
-		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0 && len(s.OpaqueFamilies) == 0 && !s.hasSRPolicyScope() && len(s.Maps) == 0
+		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0 && len(s.OpaqueFamilies) == 0 && !s.hasSRPolicyScope() && len(s.Maps) == 0 && len(s.Observe) == 0
 }
 
 // allowsLocator reports whether the plugin may name this locator.

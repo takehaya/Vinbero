@@ -164,6 +164,7 @@ func ownRegistrationAuthority(reg *Registration) {
 	reg.Scope.LargeCommunityAdmins = slices.Clone(reg.Scope.LargeCommunityAdmins)
 	reg.Scope.OpaqueFamilies = slices.Clone(reg.Scope.OpaqueFamilies)
 	reg.Scope.Maps = slices.Clone(reg.Scope.Maps)
+	reg.Scope.Observe = slices.Clone(reg.Scope.Observe)
 	reg.Scope.SRPolicyColors = slices.Clone(reg.Scope.SRPolicyColors)
 	reg.Scope.SRPolicyEndpoints = slices.Clone(reg.Scope.SRPolicyEndpoints)
 }
