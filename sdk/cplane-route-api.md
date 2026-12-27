@@ -136,7 +136,8 @@ The initial MUP builders support GTP4 ST1+ISD and ST2+DSD.
 The downlink requires an explicit IPv6 source and a compatible SID argument layout; the uplink leaves the DSD SID unchanged.
 The layout rule is `mup.ArgsOffset`, which the built-in MUP applier also uses to derive its downlink offset (7 when the ISD carries no SID Structure).
 ST2+ISD and GTP6 outputs are rejected by this profile.
-The EVPN helpers support single-homed RT2/RT3 with zero ESI, Ethernet tag zero, an IPv6 next hop, and a single DT2U/DT2M service SID.
+The EVPN helpers support single-homed RT2/RT3 with zero ESI, Ethernet tag zero, an IPv6 next hop, and a DT2U/DT2M service SID.
+On receipt, the SDK's SID reader (`gobgppath.ReadServiceSID`) uses the first SRv6 SID Information Sub-TLV of the first Service TLV and ignores the SID Flags, as RFC 9252 Section 3.1 says of a receiver; a later Information Sub-TLV does not replace a first one it refuses.
 Controlled EVPN MAC entries are static, and plugin peers do not create dynamic remote MAC entries.
 A remote PE has one unicast reverse mapping; a separate flood peer does not replace it.
 MAC mobility, aliasing, and multihoming are outside this profile.
@@ -145,6 +146,7 @@ MAC mobility, aliasing, and multihoming are outside this profile.
 The host currently admits IPv6 unicast and single-service SRv6 VPNv4/VPNv6 profiles: IGP origin, one matching MP_REACH, and one L3 Prefix-SID for VPN.
 VPN NLRI uses zero RD/label placeholders; the host derives RD and RTs from the authorized VRF binding.
 SID Structure is retained; label transposition and attributes the host cannot reproduce are rejected.
+An advertisement still carries exactly one SRv6 SID Information Sub-TLV, and the host refuses one with SID Flags set.
 Unknown received attributes remain available in the input packet model even when they are outside this output profile.
 
 The host withdraws advertisements before changing their forwarding dependencies and advertises only after all forwarding outputs succeed.

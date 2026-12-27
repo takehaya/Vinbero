@@ -140,7 +140,7 @@ func TestInputPolicyRefusedByName(t *testing.T) {
 
 func TestHeadendSurvivesUnusedMetadata(t *testing.T) {
 	data := strings.Replace(senderConfig, `"slot":32`, `"slot":32,"large_communities":["65000:1:1","65000:1:1"]`, 1)
-	g := cplane.Grants{Capabilities: []string{"headend", "local_sid"}, Behaviors: []uint32{0x8001}}
+	g := cplane.Grants{Capabilities: []string{"headend", "local_sid"}, Behaviors: []uint32{0x8001}, VRFs: []string{"blue"}}
 	var warnings []string
 	log := func(level cplane.LogLevel, msg string) {
 		if level == cplane.LogWarn {

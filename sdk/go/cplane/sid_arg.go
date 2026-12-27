@@ -10,6 +10,18 @@ import (
 // Sub-Sub-TLV, so the argument bit position cannot be derived safely.
 var ErrMissingSIDStructure = errors.New("cplane: route carries no SID Structure")
 
+// IsSRv6NodeAddr reports whether a can be the first segment of a
+// HeadendEntry, the outer destination of the packet: an IPv6 address that
+// can name a node, which the host requires of segment 0. It refuses an
+// IPv4-mapped address, one with a zone, ::, ::1, a multicast and a
+// link-local address. The host refuses a whole headend declaration with one
+// entry whose first segment is any of these, so a controller that builds an
+// entry from a SID a peer sent leaves such a route out instead.
+func IsSRv6NodeAddr(a netip.Addr) bool {
+	return a.Is6() && !a.Is4In6() && a.Zone() == "" && !a.IsUnspecified() &&
+		!a.IsMulticast() && !a.IsLoopback() && !a.IsLinkLocalUnicast()
+}
+
 // WithSIDArgument embeds a bit-width argLen (1..64) argument value into
 // baseSID immediately after LOC:FUNC (bit offset LBL+LNL+FL, MSB-first,
 // RFC 8986 Section 3.1).

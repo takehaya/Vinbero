@@ -37,9 +37,14 @@ func NewCustomSubSubTLV(typ uint8, value []byte) (*bgp.PrefixSIDUnknownTLV, erro
 }
 
 // ReadCustomSubSubTLVs returns custom SRv6 Information Sub-Sub-TLVs (types
-// 2..254) attached to the single SRv6 service SID of serviceType.
+// 2..254) attached to the SRv6 service SID of serviceType that
+// ReadServiceSID reads. It returns ReadServiceSID's error when that SID is
+// refused, so the metadata of an unusable SID is never returned.
 func ReadCustomSubSubTLVs(attrs []bgp.PathAttributeInterface, serviceType bgp.TLVType) ([]cplane.PrefixSIDSubSubTLV, error) {
-	info, err := singleSRv6InfoSubTLV(attrs, serviceType)
+	if _, err := ReadServiceSID(attrs, serviceType); err != nil {
+		return nil, err
+	}
+	info, err := firstSRv6InfoSubTLV(attrs, serviceType)
 	if err != nil {
 		return nil, err
 	}
@@ -61,29 +66,26 @@ func ReadCustomSubSubTLVs(attrs []bgp.PathAttributeInterface, serviceType bgp.TL
 	return out, nil
 }
 
-// singleSRv6InfoSubTLV returns the one Information Sub-TLV of the first SRv6
-// Service TLV of serviceType; RFC 9252 Sec. 7 says every later Service TLV of
-// the type MUST be ignored.
-func singleSRv6InfoSubTLV(attrs []bgp.PathAttributeInterface, serviceType bgp.TLVType) (*bgp.SRv6InformationSubTLV, error) {
+// firstSRv6InfoSubTLV returns the first Information Sub-TLV of the first
+// SRv6 Service TLV of serviceType, the one ReadServiceSID reads: RFC 9252
+// Sec. 7 says every later Service TLV of the type MUST be ignored, and
+// Sec. 3.1 that a receiver SHOULD use the first Information Sub-TLV.
+func firstSRv6InfoSubTLV(attrs []bgp.PathAttributeInterface, serviceType bgp.TLVType) (*bgp.SRv6InformationSubTLV, error) {
 	svc := firstServiceTLV(attrs, serviceType)
 	if svc == nil {
 		return nil, ErrMissingSID
 	}
-	var found *bgp.SRv6InformationSubTLV
 	for _, sub := range svc.SubTLVs {
 		info, ok := sub.(*bgp.SRv6InformationSubTLV)
 		if !ok {
 			continue
 		}
-		if found != nil {
-			return nil, ErrAmbiguousSID
+		if info == nil {
+			return nil, ErrInvalidSID
 		}
-		found = info
+		return info, nil
 	}
-	if found == nil {
-		return nil, ErrMissingSID
-	}
-	return found, nil
+	return nil, ErrMissingSID
 }
 
 // firstServiceTLV returns the first SRv6 Service TLV of serviceType, or nil.
