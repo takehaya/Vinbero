@@ -176,6 +176,7 @@ static __always_inline int usid_apply_shift(struct xdp_md *ctx, __u8 *da,
 
 static __always_inline enum usid_loop_result usid_relookup_and_dispatch(
     struct xdp_md *ctx,
+    struct ipv6hdr *ip6h,
     const __u8 *da,
     const struct sid_function_entry *entry,
     __u8 dispatch_type,
@@ -196,9 +197,11 @@ static __always_inline enum usid_loop_result usid_relookup_and_dispatch(
         return USID_LOOP_CONTINUE;
     // The no-SRH dispatcher's eligibility rule: a packet without an SRH
     // whose payload is not a tunnel's is the kernel's to deliver, unless
-    // the SID processes any upper-layer protocol.
+    // the SID processes any upper-layer protocol, or is an End.M.GTP6.D
+    // bound to a policy and the packet GTP-U.
     if (dispatch_type == DISPATCH_NOSRH &&
-        !nosrh_dispatchable(next, inner_proto))
+        !nosrh_dispatchable(next, inner_proto) &&
+        !nosrh_gtp6_d_bound(ctx, next, ip6h))
         return USID_LOOP_PASS_KERNEL;
     // A spent SRH an inserted policy left in front of the one next serves
     // (endpoint_pop_spent_srh). da is stale after a pop and not read again.
@@ -328,7 +331,7 @@ static __always_inline enum usid_loop_result usid_shift_loop(
         ip6h->hop_limit--;
 
         enum usid_loop_result next_r = usid_relookup_and_dispatch(
-            ctx, da, entry, dispatch_type, inner_proto, l3_offset);
+            ctx, ip6h, da, entry, dispatch_type, inner_proto, l3_offset);
         if (next_r != USID_LOOP_CONTINUE)
             return next_r;
     }
@@ -427,7 +430,7 @@ static __always_inline int process_end_un_core(
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))
             return USID_RET_USD_NOSRH;
-        return XDP_PASS;
+        return endpoint_nosrh_not_decapsulated(ctx, inner_proto, l3_offset);
     }
 
     void *srh_ptr = (void *)(ip6h + 1);
@@ -491,7 +494,7 @@ static __always_inline int process_end_ua_core(
         if (entry->flavor == SRV6_LOCAL_FLAVOR_USD &&
             (inner_proto == IPPROTO_IPIP || inner_proto == IPPROTO_IPV6))
             return USID_RET_USD_NOSRH;
-        return XDP_PASS;
+        return endpoint_nosrh_not_decapsulated(ctx, inner_proto, l3_offset);
     }
 
     void *srh_ptr = (void *)(ip6h + 1);
