@@ -1021,10 +1021,16 @@ Narrowing the scope removes entries outside it immediately, and unregistering re
 The quota counts the plugin's declaration, so the maps can temporarily hold more entries than the quota.
 
 Once synchronization settles, the host replays the routes.
-For each family, the host applies the latest declared values and removes omitted entries on the first complete declaration from a replay begun after settlement, or 5 seconds after settlement, whichever comes first.
+For each address family, the host ends the hold and applies the first complete declaration from a replay begun after settlement.
 A declaration made while routes are still queued is incomplete.
+If no complete declaration arrives within 5 seconds of settlement, the host applies the last accepted set for that family.
 A route withdrawn during the outage can therefore keep forwarding to its old destination for up to 5 seconds after settlement.
 With graceful restart disabled, the first declaration takes effect immediately.
+
+If a quota, map capacity limit, lease or ownership conflict prevents additions, the host still removes omitted entries outside the hold.
+Once the hold ends, this also applies to the restored entries.
+If the hold times out after such a refusal, the host removes the held entries and keeps the surviving entries outside the hold.
+Neither the deadline nor a declaration of the other family installs refused values.
 
 When restoring a plugin with an input policy, the host used to delete all of the owner's
 outputs before the replay. For a plugin that declared groups with keys in the previous run,

@@ -409,8 +409,7 @@ func (p *PluginOps) expireRestored() time.Duration {
 		return wait
 	}
 	if h != nil {
-		p.expireHeadendsLocked(h)
-		return 0
+		return p.expireHeadendsLocked(h)
 	}
 	// From here on a lost input keeps none of it (keepsLeftLocked).
 	p.groups.left = nil

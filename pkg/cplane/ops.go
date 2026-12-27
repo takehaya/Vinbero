@@ -1480,19 +1480,14 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	}
 	h := p.headendHolds[p.owner]
 	if h != nil && p.vrfs != nil && !namesVRF(txn.entries) {
-		// A full repair may also write a held key in another VRF.
+		// The hold can add keys in VRFs the declaration does not name.
 		defer p.vrfs.HoldIDs()()
 	}
 	resolved, release, err := holdDeclared(p.vrfs, txn.entries)
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
 	}
-	var res ApplyResult
-	if h != nil {
-		res, err = p.applyHeldHeadendsLocked(h, af, txn, resolved[0])
-	} else {
-		res, err = p.headend.ApplySet(p.owner, af, resolved[0], p.headendQuota())
-	}
+	res, err := p.applyHeadendSetLocked(h, af, txn, resolved[0])
 	release()
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)

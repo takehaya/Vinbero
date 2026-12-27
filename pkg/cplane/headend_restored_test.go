@@ -698,10 +698,8 @@ func TestRestoredHeadendsLocalSIDDropRemovesTargetingHeldEntry(t *testing.T) {
 	}
 }
 
-// An over-quota post-decision declaration ends the hold cleanly with existing
-// entries preserved rather than leaving stale startup waiting state to wipe the
-// data plane at the 5s bound, and a failed live update during the hold keeps
-// its lease and remains prunable on later applies.
+// A failed live update keeps its lease. A quota refusal at release still
+// prunes omitted keys and frees their leases.
 func TestRestoredHeadendsOverQuotaReleaseAndFailedLiveUpdateKeepInvariants(t *testing.T) {
 	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
 	r := newCustomRestartRig(t)
@@ -735,28 +733,26 @@ func TestRestoredHeadendsOverQuotaReleaseAndFailedLiveUpdateKeepInvariants(t *te
 
 	// Post-decision duplicate-key validation failure must neither queue an
 	// infinite retry nor wipe the held entry before a valid release.
-	script(t, plugin, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) { return nil, nil })
-	m.RestartDecided()
-	waitFor(t, "post-decision replay to finish", func() bool {
-		st, ok := m.StatsFor("custom-behavior")
-		return ok && st.Snapshots >= 2 && st.DeliveryIdle
-	})
+	quietHeadendReplay(t, m, plugin)
 	if err := declareV4(p, held, held); err == nil {
 		t.Fatal("expected duplicate key error")
 	}
 	if !installed(headendOps, "10.1.0.0/24") || p.PendingDeclarations() != 0 {
 		t.Fatal("duplicate-key commit disturbed the hold")
 	}
-	// Post-decision replay declares 3 entries > MaxHeadendEntries=2: must refuse with QuotaError,
-	// end the hold without queuing infinite retries, and keep 10.1.0.0/24 past
-	// expireRestored.
+	// Two additions exceed the quota. Only the named old entry survives.
 	var over *ownership.QuotaError
 	if err := declareV4(p, held, live, headendIn("", "10.1.4.0/24", "fd00:2::100")); !errors.As(err, &over) {
 		t.Fatalf("expected QuotaError at release, got %v", err)
 	}
 	setRestoredHold(plugin, time.Nanosecond)
-	if wait := p.expireRestored(); wait != 0 || !installed(headendOps, "10.1.0.0/24") || p.PendingDeclarations() != 0 {
+	if wait := p.expireRestored(); wait != 0 || !slices.Equal(sortedV4(headendOps), []string{held.TriggerPrefix}) || p.PendingDeclarations() != 0 {
 		t.Fatalf("expireRestored wait=%v installed=%v pending=%d", wait, sortedV4(headendOps), p.PendingDeclarations())
+	}
+	for _, key := range []string{"10.1.1.0/24", "10.1.9.0/24"} {
+		if _, ok := leases.HolderOf(ownership.LeaseHeadendV4, key); ok {
+			t.Fatalf("omitted key %s kept its lease", key)
+		}
 	}
 }
 
@@ -832,12 +828,7 @@ func TestRestoredHeadendsRefusedFamilyThenEmpty(t *testing.T) {
 		t.Fatal(err)
 	}
 	m, p := r.restore(t, true)
-	script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) { return nil, nil })
-	m.RestartDecided()
-	waitFor(t, "post-decision replay", func() bool {
-		st, ok := m.StatsFor("custom-behavior")
-		return ok && st.Snapshots >= 2 && st.DeliveryIdle
-	})
+	quietHeadendReplay(t, m, p)
 	var over *ownership.QuotaError
 	if err := declareV4(p.ops, headendIn("", "10.1.0.0/24", "fd00:2::100"), headendIn("", "10.1.1.0/24", "fd00:2::101"), headendIn("", "10.1.9.0/24", "fd00:2::109")); !errors.As(err, &over) {
 		t.Fatalf("want quota refusal, got %v", err)
@@ -860,12 +851,7 @@ func TestRestoredHeadendsConfigureAfterTrapCannotRelease(t *testing.T) {
 	r := newCustomRestartRig(t)
 	r.firstRun(t)
 	m, p := r.restore(t, true)
-	script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) { return nil, nil })
-	m.RestartDecided()
-	waitFor(t, "post-decision replay without a declaration", func() bool {
-		st, ok := m.StatsFor("custom-behavior")
-		return ok && st.Snapshots >= 2 && st.DeliveryIdle
-	})
+	quietHeadendReplay(t, m, p)
 	p.ops.BeginInstance()
 	gen, err := p.ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4))
 	if err != nil {
@@ -878,5 +864,168 @@ func TestRestoredHeadendsConfigureAfterTrapCannotRelease(t *testing.T) {
 	waitDelivered(t, m, "custom-behavior")
 	if !installed(r.ops, "10.1.1.0/24") {
 		t.Fatal("replacement configure inherited the previous instance's complete replay")
+	}
+}
+func quietHeadendReplay(t *testing.T, m *Manager, p *plugin) {
+	t.Helper()
+	script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) { return nil, nil })
+	m.RestartDecided()
+	waitFor(t, "post-decision replay without a declaration", func() bool {
+		st, ok := m.StatsFor(p.name)
+		return ok && st.Snapshots >= 2 && st.DeliveryIdle
+	})
+}
+
+// The quota stays the same across the restart. The replay replaces one
+// route with two. The withdrawal must stand even though the additions fail.
+func TestRestoredHeadendsReplayAboveQuota(t *testing.T) {
+	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+	r := newCustomRestartRig(t)
+	r.quota = 3
+	r.firstRun(t)
+	m, p := r.restore(t, true)
+	r.src.setRib(
+		customBehaviorRoute("10.1.0.0/24", "fd00:2::100"),
+		customBehaviorRoute("10.1.1.0/24", "fd00:2::101"),
+		customBehaviorRoute("10.1.2.0/24", "fd00:2::102"),
+		customBehaviorRoute("10.1.3.0/24", "fd00:2::103"),
+	)
+	m.RestartDecided()
+	waitFor(t, "the example to replay its RIB", func() bool {
+		st, ok := m.StatsFor(p.name)
+		return ok && st.Snapshots >= 2 && st.DeliveryIdle
+	})
+	if got := sortedV4(r.ops); !slices.Equal(got, []string{"10.1.0.0/24", "10.1.1.0/24"}) {
+		t.Fatalf("routes after over-quota replay: %v", got)
+	}
+}
+
+func (r *customRestartRig) reserveV4(t *testing.T) bpf.OwnerTag {
+	t.Helper()
+	other := bpf.OwnerPluginBundle("other")
+	old := r.ops.v4Entry(t, "10.1.0.0/24")
+	if err := r.ops.CreateHeadendV4("10.1.2.0/24", &old, other); err != nil {
+		t.Fatal(err)
+	}
+	return other
+}
+
+// The IPv4 release keeps one old entry. The refused addition must
+// neither count against IPv6 nor be written when IPv6 declares again.
+func TestRestoredHeadendsRefusedIPv4DoesNotAffectIPv6(t *testing.T) {
+	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+	for _, phase := range []string{"complete", "start of next replay"} {
+		t.Run(phase, func(t *testing.T) {
+			r := newCustomRestartRig(t)
+			r.firstRun(t)
+			r.quota = 2
+			other := r.reserveV4(t)
+			old := r.ops.v4Entry(t, "10.1.0.0/24")
+			const prefix = "fd00:10::/64"
+			if err := r.ops.CreateHeadendV6(prefix, &old, bpf.OwnerPluginBundle("custom-behavior")); err != nil {
+				t.Fatal(err)
+			}
+			m, p := r.restore(t, true)
+			quietHeadendReplay(t, m, p)
+			err := declareV4(p.ops, headendIn("", "10.1.0.0/24", "fd00:2::999"), headendIn("", "10.1.2.0/24", "fd00:2::102"))
+			if !errors.Is(err, bpf.ErrEntryOwnerMismatch) && !errors.Is(err, ownership.ErrLeaseHeld) {
+				t.Fatalf("expected ownership refusal: %v", err)
+			}
+			if err := m.headend.DeleteHeadendV4("10.1.2.0/24", other); err != nil {
+				t.Fatal(err)
+			}
+			const v6 = v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6
+			if phase == "complete" {
+				err := putChunk(p.ops, v6, &v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{headendIn("", prefix, "fd00:2::300")}})
+				if err != nil {
+					t.Fatalf("one IPv4 and one IPv6 entry should fit: %v", err)
+				}
+			} else {
+				result := make(chan error, 1)
+				script(t, p, func(b *v1.PluginEventBatch, _ func() ([]byte, error)) ([]byte, error) {
+					if hasEventKind(b, v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY) {
+						result <- putChunk(p.ops, v6, &v1.PluginApplyChunk{})
+					}
+					return nil, nil
+				})
+				m.snapshot(p)
+				waitDelivered(t, m, p.name)
+				select {
+				case err := <-result:
+					if err != nil {
+						t.Fatal(err)
+					}
+				default:
+					t.Fatal("no IPv6 declaration")
+				}
+			}
+			if got := sortedV4(r.ops); !slices.Equal(got, []string{"10.1.0.0/24"}) || r.ops.v4Entry(t, got[0]) != old {
+				t.Fatalf("IPv6 declaration changed IPv4: %v", got)
+			}
+		})
+	}
+}
+
+func TestRestoredHeadendsRefusalPrunesLiveKeys(t *testing.T) {
+	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+	r := newCustomRestartRig(t)
+	r.firstRun(t)
+	other := r.reserveV4(t)
+	m, p := r.restore(t, true)
+	if err := declareV4(p.ops,
+		headendIn("", "10.1.0.0/24", "fd00:2::200"),
+		headendIn("", "10.1.3.0/24", "fd00:2::103"),
+		headendIn("", "10.1.4.0/24", "fd00:2::104")); err != nil {
+		t.Fatal(err)
+	}
+	if !installed(r.ops, "10.1.3.0/24") {
+		t.Fatal("new live route was not installed")
+	}
+	err := declareV4(p.ops, headendIn("", "10.1.2.0/24", "fd00:2::102"), headendIn("", "10.1.4.0/24", "fd00:2::204"))
+	if !errors.Is(err, bpf.ErrEntryOwnerMismatch) && !errors.Is(err, ownership.ErrLeaseHeld) {
+		t.Fatalf("expected ownership refusal: %v", err)
+	}
+	if installed(r.ops, "10.1.3.0/24") || !installed(r.ops, "10.1.9.0/24") {
+		t.Fatalf("refusal should prune only unheld omissions: %v", sortedV4(r.ops))
+	}
+	if err := m.headend.DeleteHeadendV4("10.1.2.0/24", other); err != nil {
+		t.Fatal(err)
+	}
+	quietHeadendReplay(t, m, p)
+	setRestoredHold(p, time.Nanosecond)
+	p.ops.expireRestored()
+	if got := sortedV4(r.ops); !slices.Equal(got, []string{"10.1.4.0/24"}) || segmentOf(t, r.ops, got[0]) != "fd00:2::104" {
+		t.Fatalf("deadline should keep only the unchanged live entry: %v", got)
+	}
+}
+
+func TestRestoredHeadendsRetryReadingAfterRefusal(t *testing.T) {
+	t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+	r := newCustomRestartRig(t)
+	r.firstRun(t)
+	r.quota = 1
+	m, p := r.restore(t, true)
+	live := headendIn("", "10.1.3.0/24", "fd00:2::103")
+	if err := declareV4(p.ops, live); err != nil {
+		t.Fatal(err)
+	}
+	// A key named by both sets consumes quota even though its value waits.
+	var over *ownership.QuotaError
+	if err := declareV4(p.ops, live, headendIn("", "10.1.0.0/24", "fd00:2::200")); !errors.As(err, &over) {
+		t.Fatalf("expected quota refusal, got %v", err)
+	}
+	quietHeadendReplay(t, m, p)
+	r.ops.mu.Lock()
+	r.ops.listErr = errors.New("cannot read surviving entries")
+	r.ops.mu.Unlock()
+	setRestoredHold(p, time.Nanosecond)
+	if wait := p.ops.expireRestored(); wait != restoredRetryEvery || !installed(r.ops, live.TriggerPrefix) {
+		t.Fatalf("failed read at expiry: retry=%v routes=%v", wait, sortedV4(r.ops))
+	}
+	r.ops.mu.Lock()
+	r.ops.listErr = nil
+	r.ops.mu.Unlock()
+	if wait := p.ops.expireRestored(); wait != 0 || !slices.Equal(sortedV4(r.ops), []string{live.TriggerPrefix}) {
+		t.Fatalf("retry after refusal: retry=%v routes=%v", wait, sortedV4(r.ops))
 	}
 }

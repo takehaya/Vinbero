@@ -38,15 +38,13 @@ const maxDrainRounds = 8
 // delivery carries a guest batch and its completion, or a host-only barrier
 // when batch is nil. Both use the same queue to preserve processing order.
 type delivery struct {
-	batch     *v1.PluginEventBatch
-	replayEnd uint64 // snapshot epoch at the start of this replay
-	complete  func()
+	batch    *v1.PluginEventBatch
+	complete func()
 	// lost, when set, is called once a delivery with a batch will not be
 	// handed to the plugin after all: dropped from the hold, refused by its
 	// preparation or the guest, or left behind by a stopped worker.
-	lost    func()
-	live    bool
-	counted bool // live route queued during headend restoration
+	lost func()
+	live bool
 	// superseded marks a held live route a newer event of its path replaced
 	// in the hold. It is never sent.
 	superseded bool
@@ -54,6 +52,9 @@ type delivery struct {
 	// drains it from the queue, so sentToQueue only reports deliveries that
 	// landed in the queue after abandon() already ran.
 	claimed *atomic.Bool
+	// Only needed while the plugin holds restored headends.
+	replayEnd uint64 // snapshot epoch at the start of this replay
+	counted   bool   // queued live route
 }
 
 func (d delivery) claim() {
@@ -115,7 +116,7 @@ type worker struct {
 	// drained can replace the forwarding left by an earlier daemon.
 	replayEnd  atomic.Uint64
 	liveQueued atomic.Int64
-	trackLive  bool // guarded by mu
+	trackLive  atomic.Bool
 	// holding is set while a snapshot is being delivered, and pending
 	// holds the live events that arrived meanwhile.
 	//
@@ -243,7 +244,7 @@ func (w *worker) submitDelivery(next delivery) bool {
 		w.mu.Unlock()
 		return false
 	}
-	if w.trackLive && next.live {
+	if next.live && w.trackLive.Load() {
 		next.counted = true
 		w.liveQueued.Add(1)
 	}
