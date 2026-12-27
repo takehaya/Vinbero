@@ -131,6 +131,7 @@ type routePass struct {
 	mode       routeCheck
 	owned      sidLayouts
 	held, want []AdvertisedRoute
+	capped     map[string]bool
 	suppressed int
 	deferred   int // awaiting a dependency change or SID transaction
 	pruneOnly  bool
@@ -202,6 +203,12 @@ func (a *routePass) derive() error {
 		}
 	}
 	keep, capped, waits, errs := p.resolveDeclaredLocked(declared, a.owned, a.held, a.mode)
+	if len(capped) != 0 {
+		a.capped = make(map[string]bool, len(capped))
+		for _, r := range capped {
+			a.capped[r.id()] = true
+		}
+	}
 	a.want = onePerKey(keep, a.held)
 	a.restrictDuringHold()
 	a.suppressed = len(capped) + len(keep) - len(a.want)
@@ -279,12 +286,15 @@ func (a *routePass) canKeep(h, want AdvertisedRoute) bool {
 	// Even a later independent ADVERTISE may have failed to move the
 	// old path. Only an actual change in the ledger confirms that move.
 	if a.writesForwarding() && a.p.forward.destructive {
-		return false
+		// A binding edit alone cannot move an independent route to
+		// different forwarding. Compare everything except its targets.
+		want.RouteTargets = h.RouteTargets
+		return !a.p.composed && !a.pruneOnly && sameRoute(h, want)
 	}
 	// Two VRFs can share a wire key. Keep the old path through an
 	// in-place update only while its own grant and binding still hold.
 	if h.id() != want.id() {
-		if a.pruneOnly || a.suppressed != 0 {
+		if a.pruneOnly || a.capped[h.id()] {
 			return false
 		}
 		current, state, _ := a.p.routeEligibilityLocked(h, a.owned, a.p.advertiseGuard, a.p.composed)
