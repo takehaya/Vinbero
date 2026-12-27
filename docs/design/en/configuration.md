@@ -292,11 +292,16 @@ settings:
 
 ### `settings.cplane_plugins.*`
 
-Sets where control-plane plugins ([cplane-plugin.md](cplane-plugin.md)) are stored, how much one plugin can hold (quotas), and how much it can use to run (limits). `0` or omission gives the default.
+Start vinberod with `--bgp-enabled` to register and run [control-plane plugins](cplane-plugin.md).
+`enabled` controls whether vinberod saves and restores registrations.
+With BGP off and `enabled: true`, vinberod still reserves stored local SIDs but does not restore plugins.
+
+`quotas` caps the entries each plugin can hold and `limits` sets execution limits.
+Omit a quota or limit or set it to `0` to use its default.
 
 | Key | Default | Description |
 |---|---|---|
-| `enabled` | `true` | Save registrations to `path` and restore them after a daemon restart. Registration and execution work even with `false` |
+| `enabled` | `true` | Save registrations to `path` and restore them when BGP starts. With `false` and BGP running, plugins can still register and run. Registrations stay in memory only and are lost on restart |
 | `native_enabled` | `true` | Allow registering native controllers built into the daemon |
 | `path` | `/var/lib/vinbero/cplane-plugins` | Where registrations are stored. A directory that does not exist and cannot be created does not stop the start: the daemon runs without the store and refuses the plugin RPCs ([persistence.md](persistence.md)) |
 | `quotas.max_headend_entries` | `4096` | One plugin shares this limit across v4 and v6 headend keys (including groups), MUP uplinks, EVPN peers and MAC entries. Equivalent service declarations share a key. Reverse entries, shared MUP gates and EVPN peers and MAC entries kept only for graceful restart are exempt. A negative value means unlimited. One declaration can have up to 131072 entries. Whatever the quota, a declaration whose count in one family exceeds the capacity of its headend map (`headendv4.capacity` / `headendv6.capacity`, default 1024) cannot add or update entries |

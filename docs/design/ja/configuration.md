@@ -292,11 +292,16 @@ settings:
 
 ### `settings.cplane_plugins.*`
 
-control-plane plugin ([cplane-plugin.md](cplane-plugin.md)) の保存先と、1 つの plugin が持てる量 (quota) と実行に使える量 (limits) を決めます。`0` または省略で既定値になります。
+[control-plane plugin](cplane-plugin.md) を登録して実行するには、vinberod を `--bgp-enabled` で起動します。
+`enabled` は登録の保存と復元を切り替えます。
+BGP を無効にしても、`enabled: true` なら保存済みの local SID は予約されますが、plugin は復元されません。
+
+`quotas` は plugin ごとに保持できる件数、`limits` は実行時の上限を決めます。
+どちらも各項目を省略するか `0` にすると既定値を使います。
 
 | キー | デフォルト | 説明 |
 |---|---|---|
-| `enabled` | `true` | 登録を `path` に保存し、daemon の再起動後に戻す。`false` でも登録と実行はできる |
+| `enabled` | `true` | `true` なら登録を `path` に保存し、BGP の起動時に復元する。`false` でも BGP が動いていれば登録と実行ができるが、登録はメモリにしか残らず、再起動で失われる |
 | `native_enabled` | `true` | daemon に組み込んだ native controller の登録を許す |
 | `path` | `/var/lib/vinbero/cplane-plugins` | 登録の保存先。directory がなく作れないときも起動は止めず、store なしで動いて plugin の RPC を断る ([persistence.md](persistence.md)) |
 | `quotas.max_headend_entries` | `4096` | plugin ごとに、group を含む v4 と v6 の headend の key、MUP uplink、EVPN peer、MAC entry を合計する。同じ内容の service 宣言は 1 つの key を共有する。逆引きの entry、共有する MUP gate と graceful restart のためだけに残している EVPN peer と MAC entry は数えない。負の値で無制限。1 回の宣言は 131072 件まで。quota にかかわらず、family ごとの数が headend map の容量 (`headendv4.capacity` / `headendv6.capacity`、既定 1024) を超える宣言は、追加と更新を拒否する |
