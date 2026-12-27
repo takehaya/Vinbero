@@ -69,7 +69,10 @@ func TestWeightedPolicyMTU(t *testing.T) {
 	up := linkUp(t, "wp-up", "fd00:7::4/64")
 	neighAdd(t, up, "fd00:7::1")
 	neighAdd(t, up, "fd00:7::2")
-	ipCmd(t, "link", "set", "wp-up", "mtu", "1500")
+	// Both 1,500 and 1,516 bytes fit the device. The route metric
+	// must not send the longer encapsulation to the kernel.
+	ipCmd(t, "link", "set", "wp-up", "mtu", "2000")
+	ipCmd(t, "-6", "route", "add", "fd00:7::2/128", "dev", "wp-up", "mtu", "1500")
 	h := newXDPTestHelper(t)
 	pkt := weightedPacket(t, h, false)
 	pkt = append(pkt, make([]byte, 14+1420-len(pkt))...)
@@ -83,9 +86,6 @@ func TestWeightedPolicyMTU(t *testing.T) {
 		action, out := h.runOnIfindex(pkt, uint32(in))
 		sid := out[53]
 		want := uint32(XDP_REDIRECT)
-		if sid == 2 {
-			want = XDP_PASS
-		}
 		if (sid != 1 && sid != 2) || action != want || len(out) != 14+1500+16*(int(sid)-1) {
 			t.Fatalf("list %d action %d want %d, size %d", sid, action, want, len(out)-14)
 		}
@@ -295,51 +295,5 @@ func TestWeightedPolicyCutoffs(t *testing.T) {
 			}
 			prev = c
 		}
-	}
-}
-
-func TestWeightedPolicyTenantMTU(t *testing.T) {
-	h := newXDPTestHelper(t)
-	env := newEncapVrfEnv(t)
-	ipCmd(t, "link", "set", "evrf-up", "mtu", "1500")
-	// A kernel ingress lookup in the tenant table must not receive the
-	// outer header when the main-table lookup reports an MTU failure.
-	ipCmd(t, "-6", "route", "add", "table", "100", "fc00:e00::/32", "dev", "evrf-ten")
-	if err := h.mapOps.SetIngressPolicy(true, false, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.mapOps.SetIngressVrf(map[IngressACKey]uint32{{Ifindex: env.tenant}: 1}); err != nil {
-		t.Fatal(err)
-	}
-	entry := &HeadendEntry{PolicyId: 5, Mode: uint8(v1.Srv6HeadendBehavior_SRV6_HEADEND_BEHAVIOR_H_ENCAPS), NumSegments: 1}
-	entry.SrcAddr = netip.MustParseAddr("fc00:e01::1").As16()
-	entry.Segments[0] = netip.MustParseAddr("fc00:e00::3").As16()
-	if err := h.mapOps.CreateHeadendV4In(1, "192.0.2.0/24", entry, OwnerRPC); err != nil {
-		t.Fatal(err)
-	}
-	ls := weightedLists()
-	ls[0].Segments[0] = netip.MustParseAddr("fc00:e00::1")
-	ls[1].Segments[0] = netip.MustParseAddr("fc00:e00::2")
-	if err := h.mapOps.UpsertSRPolicyLists(5, ls); err != nil {
-		t.Fatal(err)
-	}
-	pkt, err := buildSimpleIPv4Packet(net.ParseIP("10.0.0.1").To4(), net.ParseIP("192.0.2.100").To4())
-	if err != nil {
-		t.Fatal(err)
-	}
-	pkt = append(pkt, make([]byte, 14+1420-len(pkt))...)
-	binary.BigEndian.PutUint16(pkt[16:], 1420)
-	seen := map[byte]bool{}
-	for i := 1; i < 128 && len(seen) < 2; i++ {
-		pkt[29] = byte(i)
-		action, out := h.runOnIfindex(pkt, env.tenant)
-		sid := out[53]
-		if (sid == 1 && !env.redirectedToGateway(action, out)) || (sid == 2 && action != XDP_DROP) || (sid != 1 && sid != 2) {
-			t.Fatalf("tenant list %d action %d, size %d", sid, action, len(out)-14)
-		}
-		seen[sid] = true
-	}
-	if len(seen) != 2 {
-		t.Fatal(seen)
 	}
 }

@@ -345,19 +345,7 @@ static __always_inline int do_h_encaps_impl(
 
     // FIB lookup and redirect
     __u32 ifindex;
-    // Give the FIB the selected list's actual length, including the
-    // service SID after folding. With tot_len zero XDP skips the MTU check.
-    struct bpf_fib_lookup params = {
-        .flowinfo = ipv6_flow_label(outer_ip6h),
-        .tot_len = inner_total_len + new_headers_len,
-    };
-    int ret = srv6_fib_lookup_v6_params(ctx, &params, &outer_ip6h->saddr, &outer_ip6h->daddr,
-                                        ctx->ingress_ifindex, vrf_id);
-    // The kernel would retry the outer lookup in the tenant table,
-    // which can have a route covering the underlay SID.
-    if (ret == BPF_FIB_LKUP_RET_FRAG_NEEDED && vrf_id && fib_lookup_tbid)
-        return xdp_drop_ctx(ctx, STATS_ENCAP_FIB_DROP);
-    int fib_result = srv6_fib_v6_result(ret, &params, new_eth, &ifindex);
+    int fib_result = srv6_fib_lookup_encap(ctx, outer_ip6h, new_eth, &ifindex, vrf_id);
     return fib_encap_result_to_xdp_action(ctx, fib_result, ifindex, allow_pass);
 }
 

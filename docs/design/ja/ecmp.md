@@ -193,9 +193,7 @@ list が複数あれば、weight に応じて区間を分け、計算済みの i
 採用した各 list には、0 以外の hash 値を少なくとも 1 つ割り当てます。
 古い kernel でも設定件数の上限で policy を差し替えられるよう、policy の trie には設定件数に加えて 1 件分の空きを確保します。
 採用した list と weight が同じなら、入力順を変えても各 flow は同じ list を通ります。
-FIB の検索時に、カプセル化後のパケット長と経路の MTU を照合します。
-tenant の port で main table を直接引いたときに MTU を超えていれば、XDP で破棄します。
-kernel に渡すと、外側の宛先を tenant の table で引き直してしまうためです。
+list の長さが異なる場合は、最も長い list でカプセル化したパケットが収まるように underlay の MTU を設定します。
 PE への probe は入力順で最初に使える list を通ります。
 ほかの list は個別に監視しません。
 
@@ -278,5 +276,4 @@ probe の宛先は PE の loopback であり、service SID (locator 配下) そ�
 ## 制約と今後
 
 - `mup_uplink_v4/v6_map` の値も `headend_entry` ですが、behavior プログラム内で lookup されるため group 解決を通りません。`CreateMupUplinkV4/V6` が書き込み時に `group_id` を 0 に強制します。
-
 - hash の seed は固定です。path 選択はノード内で per-flow に安定していればよく、固定 seed は BPF_PROG_TEST_RUN のテストを再現可能にします。

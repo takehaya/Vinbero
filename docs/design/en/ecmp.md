@@ -188,9 +188,7 @@ With multiple lists, XDP uses the existing inner flow hash to select a weighted 
 Each installed list gets at least one nonzero hash value.
 The policy trie reserves one extra slot so policies can be replaced at the configured capacity even on older kernels.
 Reordering the same installed lists and weights leaves flows in place.
-The FIB checks the resulting packet length against the route MTU.
-If the packet is too large after a direct lookup in the main table on a tenant port, XDP drops it.
-Passing it to the kernel would route the outer header in the tenant table.
+If the lists differ in length, size the underlay MTU for the longest encapsulation.
 The PE probe follows the first usable list in input order and does not measure the other lists separately.
 
 ## Decoding EVPN RT1
@@ -272,5 +270,4 @@ The probe destination is the PE's loopback, not the service SID (under the locat
 ## Limitations and future work
 
 - The values of `mup_uplink_v4/v6_map` are also `headend_entry`, but they are looked up inside the behavior program and do not go through group resolution. `CreateMupUplinkV4/V6` forces `group_id` to 0 when writing.
-
 - The hash seed is fixed. Path selection only needs to be stable per flow within a node, and a fixed seed makes BPF_PROG_TEST_RUN tests reproducible.
