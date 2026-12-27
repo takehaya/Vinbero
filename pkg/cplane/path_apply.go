@@ -11,7 +11,13 @@ import (
 	"github.com/takehaya/vinbero/pkg/headend"
 )
 
-type pathView map[headend.ID]*pathSet
+// Two keys can claim the same trigger before ownership is checked.
+// Keep both references when deciding the commit's quota.
+type pathView []pathReference
+type pathReference struct {
+	headend.ID
+	*pathSet
+}
 
 // pathUsage counts declarations under applyMu. A trigger kept only for
 // restart or awaiting deletion occupies a pool slot but spends no quota.
@@ -24,13 +30,9 @@ type pathUsage struct {
 }
 
 func (v *pathView) put(id headend.ID, s *pathSet) {
-	if s == nil {
-		return
+	if s != nil {
+		*v = append(*v, pathReference{id, s})
 	}
-	if *v == nil {
-		*v = pathView{}
-	}
-	(*v)[id] = s
 }
 
 func (u *pathUsage) add(s *pathSet, n int) {
@@ -59,10 +61,10 @@ func (u *pathUsage) add(s *pathSet, n int) {
 
 func (u *pathUsage) replace(old *pathView, next pathView) {
 	for _, s := range next {
-		u.add(s, 1)
+		u.add(s.pathSet, 1)
 	}
 	for _, s := range *old {
-		u.add(s, -1)
+		u.add(s.pathSet, -1)
 	}
 	*old = next
 }
@@ -212,7 +214,7 @@ func (p *PluginOps) pathViews() (u pathUsage) {
 	if goal := p.forward; goal != nil && !goal.abandoned {
 		u.composition.include(goal.desired.v4, goal.desired.v6)
 		for _, s := range u.composition {
-			u.add(s, 1)
+			u.add(s.pathSet, 1)
 		}
 	}
 	return u

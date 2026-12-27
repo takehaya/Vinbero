@@ -33,6 +33,7 @@ func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worke
 	old := p.headendHolds[p.owner]
 	h := &headendHold{}
 	for af, entries := range snapshot {
+		h.seq[af] = p.order.Load() // a failed expiry supersedes work from before adoption
 		h.held[af] = make(map[headend.ID]HeadendDesired)
 		h.view[af] = make(map[headend.ID]HeadendDesired)
 		for _, d := range entries {
@@ -260,11 +261,6 @@ func (p *PluginOps) dropSIDHeadendsLocked(overlay *headendHold, prefixes map[int
 		defer p.vrfs.HoldIDs()()
 	}
 	for _, af := range []AddressFamily{AFv4, AFv6} {
-		if t := p.usage.waiting[af]; t != nil {
-			t.entries = slices.DeleteFunc(t.entries, func(d declaredHeadend) bool {
-				return d.paths.targetsSID(prefixes) || targetsSID(*d.Entry, prefixes)
-			})
-		}
 		h := overlay
 		if h == nil || len(h.held[af]) == 0 {
 			if o := p.pathOwner(); o == nil || len(o.refs[af]) == 0 {
@@ -289,6 +285,15 @@ func (p *PluginOps) dropSIDHeadendsLocked(overlay *headendHold, prefixes map[int
 		}
 		if h == overlay && len(h.held[af]) == 0 {
 			p.endHoldLocked(h, af)
+		}
+	}
+	// Until both families are safe the SID is still owned. A failed
+	// withdrawal must not cancel an accepted replacement.
+	for af := range p.usage.waiting {
+		if t := p.usage.waiting[af]; t != nil {
+			t.entries = slices.DeleteFunc(t.entries, func(d declaredHeadend) bool {
+				return d.paths.targetsSID(prefixes) || targetsSID(*d.Entry, prefixes)
+			})
 		}
 	}
 	return nil

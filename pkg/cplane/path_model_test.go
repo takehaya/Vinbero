@@ -458,7 +458,7 @@ func (m *pathModel) check(final bool) {
 	}
 	if !p.strictInputs {
 		for i, v := range m.want {
-			set := p.usage.family[i/4][headend.ID{Prefix: modelPrefixes[i]}]
+			set := p.usage.family[i/4].at(headend.ID{Prefix: modelPrefixes[i]})
 			if (set == nil) != (v == 0) || set != nil && int(set.Members[0].Weight) != v {
 				m.t.Fatalf("family view %d want %d, installed %v held %v waiting %t", i, v, got, m.held, p.usage.waiting[i/4] != nil)
 			}
@@ -527,6 +527,8 @@ func TestHeadendPathTraces(t *testing.T) {
 		{"switch shared set", true, [][3]int{{17, 0, 0}, {10, 0, 0}, {6, 5, 3}, {5, 2, 7}}},
 		{"adopt IPv6", false, [][3]int{{1, 2, 1}, {18, 1, 0}, {10, 0, 0}, {2, 3, 0}}},
 		{"lost input", true, [][3]int{{3, 2, 6}, {12, probeDelete, 2}, {20, 1, 6}}},
+		{"failed expiry after adoption", false, [][3]int{{2, 2, 0}, {17, 0, 1}, {13, triggerDelete, 0}, {19, 0, 0}}},
+		{"interrupted SID release", false, [][3]int{{7, localPath, 2}, {12, triggerDelete, 1}, {3, localPath, 1}, {20, 0, 0}}},
 		{"live SID", false, [][3]int{{9, localPath, 2}, {20, 0, 0}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -566,4 +568,17 @@ func TestHeadendPathModel(t *testing.T) {
 			m.settle()
 		})
 	}
+}
+
+func TestHeadendPathOverlappingClaims(t *testing.T) {
+	m := newPathModel(t, true)
+	m.step(10, 0, 0)
+	m.strictEdit(1, 1)
+	b, c := grp("b"), grp("c")
+	b.Headends = []*v1.PluginHeadendEntry{m.entry(1, 2)}
+	c.Headends = []*v1.PluginHeadendEntry{m.entry(1, 1)}
+	if putGroupsKept(t, m.p, b, c) == "" || m.installed() != m.want {
+		t.Fatalf("competing claims spent an extra set: %v", m.installed())
+	}
+	m.settle()
 }

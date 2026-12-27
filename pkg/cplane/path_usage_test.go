@@ -162,7 +162,7 @@ func checkPathUsage(t *testing.T, p *PluginOps, family ...*v1.PluginHeadendEntry
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := p.usage.family[af][d.ID()]; got == nil || got.key != d.paths.key {
+		if got := p.usage.family[af].at(d.ID()); got == nil || got.key != d.paths.key {
 			t.Fatalf("wrong accepted path for %v", d.ID())
 		}
 		count(d.paths)
@@ -508,4 +508,13 @@ func checkPathCounters(t *testing.T, p *PluginOps) {
 	if !maps.Equal(want.sets, p.usage.sets) || !maps.Equal(want.targets, p.usage.targets) {
 		t.Fatalf("path counters differ from declarations: sets %v want %v, targets %v want %v", p.usage.sets, want.sets, p.usage.targets, want.targets)
 	}
+}
+
+func (v pathView) at(id headend.ID) *pathSet {
+	for _, r := range v {
+		if r.ID == id {
+			return r.pathSet
+		}
+	}
+	return nil
 }
