@@ -149,7 +149,7 @@ func TestDeliveryIdleTracksInputRecoveryBeforeProducerStarts(t *testing.T) {
 	p := m.plugins[reg.Name]
 	p.ops.mu.Lock()
 	p.ops.inputRecoveryReplay = true
-	p.ops.inputCleanupPending = true
+	p.ops.cleanup = cleanupFull
 	p.ops.mu.Unlock()
 	m.mu.Unlock()
 	st, _ := m.StatsFor(reg.Name)
@@ -164,7 +164,7 @@ func TestDeliveryIdleTracksInputRecoveryBeforeProducerStarts(t *testing.T) {
 	}
 	p.ops.mu.Lock()
 	pending := p.ops.inputRecoveryReplay
-	p.ops.inputCleanupPending = false
+	p.ops.cleanup = cleanupNone
 	p.ops.mu.Unlock()
 	m.repayInputRecoveryLocked(p)
 	queued, producing := p.pendingSnapshots, p.snapshotting

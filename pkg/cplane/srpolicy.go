@@ -331,8 +331,11 @@ func (p *PluginOps) retryPolicies() time.Duration {
 		return 0
 	}
 	p.mu.Lock()
-	state, gen := p.restoredState, p.gen
+	state, gen, clearing := p.restoredState, p.gen, p.cleanup == cleanupFull
 	p.mu.Unlock()
+	if clearing {
+		return 0
+	}
 	if !gen.followsBindings() {
 		switch gen {
 		case genHandingOver, genTakingOver, genDiedHandingOver, genDiedTakingOver:

@@ -35,23 +35,21 @@ type notifiedSID struct {
 // registered. A plugin cannot name an owner in a call, which is what keeps
 // one plugin from writing as another.
 type PluginOps struct {
-	mapBook                *mapBook
-	mapHandles             map[string]PluginMap
-	mapSweeper             *sweeper
-	mapReplay              *worker
-	mapEpoch               uint64
-	mapPending             bool
-	mapCounts              map[string]int // current registration only, under mu
-	publications           *publicationBook
-	keepPublicationsOnTrap bool // under mu
+	mapBook      *mapBook
+	mapHandles   map[string]PluginMap
+	mapSweeper   *sweeper
+	mapReplay    *worker
+	mapEpoch     uint64
+	mapPending   bool
+	mapCounts    map[string]int // current registration only, under mu
+	publications *publicationBook
 
-	policies           *policyBook
-	policyName         string
-	policySweeper      *sweeper
-	policyReplay       *worker
-	policyEpoch        uint64
-	policyPending      bool // derived at the end of the candidate pass, under mu
-	keepPoliciesOnTrap bool // cleanup is for a recoverable trap alone, under mu
+	policies      *policyBook
+	policyName    string
+	policySweeper *sweeper
+	policyReplay  *worker
+	policyEpoch   uint64
+	policyPending bool // derived at the end of the candidate pass, under mu
 
 	observations                     *observations
 	services                         *compositionMaps
@@ -80,10 +78,10 @@ type PluginOps struct {
 	strictInputs               bool
 	inputReady, inputReplaying bool
 	inputFault                 string
-	inputCleanupPending        bool
-	// inputCleanupStrict: the owed cleanup removes every headend, not only
-	// outputs without a source.
-	inputCleanupStrict bool
+	cleanup                    cleanupDebt
+	// Group selection is independent of standing sets. Both a trap and
+	// a loss can remove all groups or only those without a source.
+	removeAllGroups bool
 	// inputCleanedStrictly: a strict cleanup removed every output of the
 	// owner since the last replay began. Nothing writes one while the input
 	// is not ready, so a further input failure before the next replay owes
@@ -1044,7 +1042,7 @@ func (p *PluginOps) RetryPending() {
 		return
 	}
 	if p.strictInputs && !p.inputReady {
-		owed := p.inputCleanupPending
+		owed := p.gen == genHolds && p.cleanup != cleanupNone
 		p.mu.Unlock()
 		// Only a cleanup owed or failed runs again. One that succeeded
 		// removed what the failure left, and nothing is written while the
@@ -2026,7 +2024,7 @@ func (p *PluginOps) BeginInstance() {
 	p.published = false
 	if p.strictInputs {
 
-		if !p.inputCleanupPending {
+		if p.cleanup == cleanupNone {
 			p.dropRecoveryRequestLocked()
 		}
 		delete(p.lastApplied, v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION)
@@ -2095,7 +2093,7 @@ func (p *PluginOps) handoffCleanLocked() bool {
 // removed. What it was never handed is not counted. The caller holds applyMu
 // and p.mu.
 func (p *PluginOps) followedInputLocked() bool {
-	return p.strictInputs && !p.handoffUnclean && !p.trapPending && p.inputFault == "" && !p.inputCleanupPending &&
+	return p.strictInputs && !p.handoffUnclean && !p.trapPending && p.inputFault == "" && p.cleanup == cleanupNone &&
 		p.groups.sources.pendingRemovals() == 0 && !p.groups.sources.lossAffects(p.groups.groups)
 }
 
@@ -2248,8 +2246,17 @@ func (p *PluginOps) retire() {
 		// removed: a successor keeps none of it.
 		p.handoffUnclean = true
 	}
+	if p.strictInputs {
+		switch {
+		case p.handoffUnclean:
+			p.cleanup = cleanupFull
+		case p.trapPending:
+			// The replay has not published. Prune dispatch again at takeover.
+			p.cleanup = max(p.cleanup, cleanupSpare)
+		}
+	}
 	// A loss may still be waiting for the sweeper that teardown stopped.
-	if p.gen.removesOwnerState() && p.inputCleanupPending && !p.keepPublicationsOnTrap {
+	if p.gen.removesOwnerState() && p.cleanup == cleanupFull {
 		p.invalidatePublications(false)
 	}
 	p.saveRetiredSetsLocked()
@@ -2408,7 +2415,7 @@ func (p *PluginOps) pruneOutOfScope(ctx context.Context, restore bool, w *worker
 		if !p.pruneFlushesOwner() {
 			return p.pruneStrictPreservingPersistentLocalSIDs(ctx)
 		}
-		if err := p.flush(false); err != nil {
+		if err := p.flush(cleanupSpare); err != nil {
 			return 0, err
 		}
 		return 0, nil
@@ -2602,7 +2609,7 @@ func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr
 
 func (p *PluginOps) bindingEditWaitsLocked() bool {
 	return p.strictInputs && !p.inputReady &&
-		(p.inputFault != "" || p.inputCleanupPending)
+		(p.inputFault != "" || p.cleanup != cleanupNone)
 }
 
 // ReconcileAdvertised re-derives what this plugin originates and applies
@@ -2850,8 +2857,8 @@ func prefersRoute(r, cur AdvertisedRoute, live string, isLive bool) bool {
 // is what unregistering runs, and it is deliberately not what a trap runs:
 // a plugin that dies is restarted and re-declares, so flushing there would
 // blackhole traffic for the length of a restart.
-func (p *PluginOps) Flush() error { return p.flush(true) }
-func (p *PluginOps) flush(policies bool) error {
+func (p *PluginOps) Flush() error { return p.flush(cleanupFull) }
+func (p *PluginOps) flush(debt cleanupDebt) error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	delete(p.headendHolds, p.owner)
@@ -2859,6 +2866,10 @@ func (p *PluginOps) flush(policies bool) error {
 	p.keptRoutes, p.keptServices = nil, nil
 	// Nothing declared before the flush may come back after it.
 	p.mu.Lock()
+	debt = max(debt, p.cleanup)
+	if p.gen == genHandingOver { // unregister already owns the detached debt
+		p.cleanup = debt
+	}
 	p.clearGroupsLocked()
 	p.mu.Unlock()
 	var firstErr error
@@ -2877,7 +2888,7 @@ func (p *PluginOps) flush(policies bool) error {
 	}
 	// Service entries that cannot be removed do not keep the headends
 	// forwarding: the headends are removed even so.
-	if policies {
+	if debt == cleanupFull {
 		if err := p.flushPoliciesLocked(); err != nil {
 			return err
 		}
@@ -2896,7 +2907,7 @@ func (p *PluginOps) flush(policies bool) error {
 			firstErr = err
 		}
 	}
-	if firstErr == nil && policies {
+	if firstErr == nil && debt == cleanupFull {
 		firstErr = p.flushMapsLocked()
 	}
 	p.groups.reset()
@@ -2920,9 +2931,8 @@ func (p *PluginOps) flush(policies bool) error {
 		// plugin without showing a cleanup pending.
 		p.mu.Lock()
 		p.endGroupStateLocked()
-		if policies || !p.inputCleanupStrict {
-			p.inputCleanupPending = false
-			p.inputCleanupStrict = false
+		if p.cleanup <= debt {
+			p.cleanup, p.removeAllGroups = cleanupNone, false
 		}
 		p.mu.Unlock()
 	}

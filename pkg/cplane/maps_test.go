@@ -705,19 +705,20 @@ func TestMapTrapCleanupAcrossFailedTakeover(t *testing.T) {
 // A later strict loss, even during a flush that spares maps, must survive.
 func TestMapIncomingCleanupScope(t *testing.T) {
 	for _, loss := range []v1.CplaneInputLoss{v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE} {
-		ops, _, _ := lossOps(t, loss)
-		m := &Manager{flushPending: map[string]bool{}}
-		p := &plugin{name: "lb", ops: ops}
+		ops, f, _ := lossOps(t, loss)
 		ops.noteInputLoss()
-		m.rememberCleanup(p, false)
-		if m.isFlushPending(p.name) {
+		if ops.handoverCleanup() != cleanupNone {
 			t.Fatalf("%s: escalated an identified drop to owner removal", loss)
 		}
-		ops.noteStrictInputLoss()
-		if err := ops.flush(false); err != nil {
+		if err := ops.cleanupInput(); err != nil {
 			t.Fatal(err)
 		}
-		if !m.rememberCleanup(p, false) {
+		f.seedV4("10.0.0.1/32", ops.owner)
+		f.beforeDelete = func(string) { ops.noteStrictInputLoss() }
+		if err := ops.flush(cleanupSpare); err != nil {
+			t.Fatal(err)
+		}
+		if ops.handoverCleanup() != cleanupFull {
 			t.Fatalf("%s: a partial flush acknowledged strict cleanup", loss)
 		}
 	}

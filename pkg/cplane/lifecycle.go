@@ -17,9 +17,8 @@ var ErrStoppedBeforeTakeover = errors.New("plugin stopped before it took over")
 // generationState is a generation's life: one *plugin, one PluginOps, one
 // worker, from the registration that builds it until a successor or an
 // unregistration takes its owner over. Whether the generation is dead, is
-// fenced (applies nothing the plugin declares), holds the owner or owes the
-// removal of the owner's state is read from it; none of these is kept
-// anywhere else.
+// fenced (applies nothing the plugin declares), or holds the owner is read
+// from it. The cleanup the owner owes survives the generation.
 //
 // A registration makes its new generation current before it has retired
 // the one it replaces: events route to the new one while the old one may
@@ -221,7 +220,7 @@ func (p *PluginOps) oweRemovalLocked() bool {
 	if !p.moveLocked(genDeadRemoving) {
 		return false
 	}
-	p.inputCleanupPending = true
+	p.cleanup, p.removeAllGroups = cleanupFull, true
 	return true
 }
 
@@ -256,7 +255,7 @@ func (p *PluginOps) endHandover() deathOutcome {
 func (p *PluginOps) owesInputCleanup() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.strictInputs && p.inputCleanupPending
+	return p.strictInputs && p.cleanup != cleanupNone
 }
 
 // owesRemoval makes the removal of the owner's state owed by a generation
@@ -278,21 +277,42 @@ func (p *PluginOps) owesRemoval() bool {
 	return p.oweRemovalLocked()
 }
 
-// Retirement must not lose a cleanup when adoption fails and the next
-// registration has no predecessor. A recoverable trap keeps standing sets.
-func (m *Manager) rememberCleanup(p *plugin, predecessor bool) bool {
-	if p == nil {
-		return false
+// A cleanup belongs to the owner. While attached it is guarded by the
+// generation's mu. Only a successful removal can discharge it. A trap
+// spares the standing MAP, SR Policy and publication sets.
+type cleanupDebt uint8
+
+const (
+	cleanupNone cleanupDebt = iota
+	cleanupSpare
+	cleanupFull
+)
+
+// Take the debt before the first fallible adoption. An identified input
+// drop in the incoming generation can still spare unaffected groups at
+// endHandover. A predecessor's debt covers all of its groups.
+func (m *Manager) takeCleanup(p, old *plugin) {
+	debt := m.detachedCleanup[p.name]
+	delete(m.detachedCleanup, p.name)
+	if old != nil {
+		old.ops.mu.Lock()
+		debt = max(debt, old.ops.cleanup)
+		old.ops.mu.Unlock()
 	}
-	p.ops.mu.Lock()
-	policies := !(p.ops.trapPending && p.ops.keepPoliciesOnTrap)
-	// The successor can still spare unaffected groups at endHandover.
-	owed := p.ops.strictInputs && p.ops.inputCleanupPending && (predecessor || p.ops.inputCleanupStrict && policies)
-	p.ops.mu.Unlock()
-	if owed {
-		m.setFlushPending(p.name, policies)
+	if debt != cleanupNone {
+		p.ops.mu.Lock()
+		p.ops.cleanup, p.ops.removeAllGroups = max(p.ops.cleanup, debt), true
+		p.ops.mu.Unlock()
 	}
-	return owed && policies
+}
+
+func (p *PluginOps) handoverCleanup() cleanupDebt {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.removeAllGroups {
+		return cleanupNone
+	}
+	return p.cleanup
 }
 
 // handOver takes the owner over into p once its predecessor is retired:
@@ -301,8 +321,7 @@ func (m *Manager) rememberCleanup(p *plugin, predecessor bool) bool {
 // dies as the holder once it is done. A cleanup an input failure left owed
 // meanwhile runs once p holds the owner.
 func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
-	m.rememberCleanup(old, true)
-	m.rememberCleanup(p, false)
+	m.takeCleanup(p, old)
 	if err := m.takeMaps(p); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
@@ -313,10 +332,9 @@ func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin
 	if !p.ops.beginHandover() {
 		return m.diedTakingOver(ctx, reg, p)
 	}
-	m.rememberCleanup(p, false)
 	err := m.takeOverOwnerState(ctx, reg, p, old, preserveInput)
-	if err == nil && m.rememberCleanup(p, false) {
-		err = m.flushPendingOwner(ctx, reg, p, true)
+	if debt := p.ops.handoverCleanup(); err == nil && debt != cleanupNone {
+		err = m.flushPendingOwner(ctx, reg, p, debt)
 	}
 	if err == nil {
 		if pruneErr := m.pruneMaps(p); pruneErr != nil {

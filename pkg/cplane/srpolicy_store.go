@@ -144,7 +144,6 @@ func (m *Manager) takePolicies(p *plugin) error {
 	if !granted && m.policies.owners[p.name] == nil {
 		return nil
 	}
-	flushPolicies, _ := m.pendingFlush(p.name)
 	retain := p.firstStart && m.awaitsRestartDecision()
 	defer m.settleRestartDecision(p)
 	m.applyMu.Lock()
@@ -175,7 +174,7 @@ func (m *Manager) takePolicies(p *plugin) error {
 		ops.policyReplay = p.worker
 		p.worker.trackLive.Store(true)
 	}
-	flushPolicies = flushPolicies || ops.inputCleanupStrict && !(ops.trapPending && ops.keepPoliciesOnTrap)
+	flushPolicies := ops.cleanup == cleanupFull
 	ops.mu.Unlock()
 	if flushPolicies {
 		return nil // flushPendingOwner withdraws these before any retry

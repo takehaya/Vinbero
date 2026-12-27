@@ -197,9 +197,15 @@ func (m *Manager) pruneMaps(p *plugin) error {
 	defer m.applyMu.Unlock()
 	ops := p.ops
 	s := ops.mapOwner()
+	ops.mu.Lock()
+	clearing := ops.cleanup == cleanupFull
+	ops.mu.Unlock()
 	for id, t := range s.tables {
 		if ops.mapHandles[id] == nil {
 			t.declared, t.held, t.clean = nil, nil, false
+		} else if clearing {
+			// Leave surviving bindings to flushMapsLocked after dispatch.
+			t.clean = true
 		}
 	}
 	if err := ops.reconcileMapsLocked(s); err != nil && len(s.tables) != len(ops.mapHandles) {
@@ -217,7 +223,7 @@ func (p *PluginOps) sweepMaps() time.Time {
 	}
 	p.mu.Lock()
 	state, gen := p.restoredState, p.gen
-	clearing := p.inputCleanupPending && !p.keepPoliciesOnTrap
+	clearing := p.cleanup == cleanupFull
 	p.mu.Unlock()
 	if clearing {
 		// The input cleanup retries the removal after dispatch is gone.

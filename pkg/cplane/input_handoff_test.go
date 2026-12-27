@@ -209,7 +209,7 @@ func TestInputHandoffRevocationStillFlushes(t *testing.T) {
 			case "cleanup_pending":
 				p := m.plugins["handoff"].ops
 				p.mu.Lock()
-				p.inputCleanupPending = true
+				p.cleanup = cleanupFull
 				p.mu.Unlock()
 			}
 			if change == "policy" || change == "capability" {

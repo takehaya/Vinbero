@@ -440,7 +440,7 @@ func TestStoredUndeliveredFamilyKeepsItsDelegationUntilThePluginLeaves(t *testin
 			}
 
 			// A refused output and a flush it still owes are remembered by name.
-			r.m.setFlushPending(reg.Name, true)
+			r.m.detachedCleanup[reg.Name] = cleanupFull
 			seeded := &groupRefusal{reason: "refused before the plugin left"}
 			r.m.mu.Lock()
 			r.m.refusals = map[string]*groupRefusal{reg.Name: seeded}
@@ -563,6 +563,5 @@ func TestUnregisterEndsTheRecordOfAnUnsavedRegistration(t *testing.T) {
 }
 
 func (m *Manager) isFlushPending(name string) bool {
-	_, pending := m.pendingFlush(name)
-	return pending
+	return m.detachedCleanup[name] != cleanupNone
 }

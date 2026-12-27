@@ -36,6 +36,7 @@ func (m *Manager) unregisterUnrestored(name string) error {
 	if !held {
 		return fmt.Errorf("cplane: %w: %q", ErrPluginNotRegistered, name)
 	}
+	m.detachedCleanup[name] = cleanupFull
 	ops, err := NewPluginOps(PluginOpsConfig{
 		Owner: bpf.OwnerPluginBundle(name), HeadendReconciler: m.headend,
 		Advertise: m.advertise, LocalSIDs: m.localSIDs, Leases: m.leases,

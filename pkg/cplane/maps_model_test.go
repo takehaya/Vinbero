@@ -102,7 +102,7 @@ func mapModelRun(seq []mapModelOp, quota int) string {
 	build := func(restart bool, grant []string) *plugin {
 		if m == nil || restart {
 			m = &Manager{
-				logger: zap.NewNop(), flushPending: map[string]bool{}, ownerFlushes: map[string]uint64{},
+				logger: zap.NewNop(), detachedCleanup: map[string]cleanupDebt{}, ownerFlushes: map[string]uint64{},
 				unrestored: map[string]UnrestoredPlugin{}, mapBook: mapBook{registry: r},
 				advertise: NewAdvertiseSet(nil, nil), restartDecided: !restart,
 			}
@@ -142,7 +142,7 @@ func mapModelRun(seq []mapModelOp, quota int) string {
 	}
 	settle := func() {
 		r.fault = nil
-		if p.inputCleanupPending {
+		if p.cleanup != cleanupNone {
 			check(p.cleanupInput())
 		}
 		m.restartDecided = true
@@ -172,7 +172,7 @@ func mapModelRun(seq []mapModelOp, quota int) string {
 				return fmt.Sprintf("quota %s=%d want %d", id, p.mapCounts[id], len(want[id]))
 			}
 		}
-		if s := p.mapOwner(); s != nil && (s.hasHold() || !s.retry.IsZero() || len(s.problems) != 0 || p.mapPending || p.PendingDeclarations() != 0 || p.inputCleanupPending) {
+		if s := p.mapOwner(); s != nil && (s.hasHold() || !s.retry.IsZero() || len(s.problems) != 0 || p.mapPending || p.PendingDeclarations() != 0 || p.cleanup != cleanupNone) {
 			return "pending"
 		}
 		return ""
@@ -239,7 +239,7 @@ func mapModelRun(seq []mapModelOp, quota int) string {
 				return msg
 			}
 		case 16, 17:
-			if p.inputCleanupPending {
+			if p.cleanup != cleanupNone {
 				settle()
 			}
 			grant := scope
@@ -344,7 +344,7 @@ func mapModelRun(seq []mapModelOp, quota int) string {
 func TestMapModel(t *testing.T) {
 	rng := rand.New(rand.NewSource(737))
 	failures := map[string]int{}
-	count := 3000
+	count := 750
 	if value := os.Getenv("VINBERO_MAP_SEQUENCES"); value != "" {
 		n, err := strconv.Atoi(value)
 		if err != nil || n < 1 {

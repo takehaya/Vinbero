@@ -431,7 +431,10 @@ The `self` topic reports `APPLY` under `map/<grant>/<hex key>` for each outstand
 
 A recoverable trap keeps the declaration.
 A replacement controller must restate each inherited map before the takeover deadline.
-Strict input loss and unregister remove the declared and held rows after local SID cleanup.
+On strict input loss or unregister, the host removes declared and held rows after dispatch entries and local SIDs.
+If the plugin stops during trap recovery, the host also discards its pending writes.
+If removal fails, the host remembers what it must remove even if the next registration fails to read a map.
+A later registration must finish that removal before it can apply new declarations.
 If cleanup fails, retry unregister before removing the XDP program.
 
 ### Select a transport path by color
@@ -911,15 +914,17 @@ Even if the replay keeps failing, they disappear after T_stale under `KEEP` and 
 `REMOVE`. Even if deleting the outputs that name no sources fails temporarily, the instance
 restarts and retries the deletion before publication. When the restart count exceeds the limit
 and the plugin stops, all outputs are deleted as a strict loss, and the failure that caused the
-stop is recorded as an input fault. Under `STRICT`, the first trap removes all groups and other outputs.
-A recoverable trap spares SR Policies in all three modes because the accepted set belongs to the registration and survives an instance restart.
+stop is recorded as an input fault.
+Under `STRICT`, the first trap removes all groups.
+If cleanup fails, the host stops the plugin and retries removal of all its outputs.
+In all three modes, a recoverable trap preserves the registration's map declarations and SR Policies and marks published values stale.
 
 On a registration update, under any of `KEEP`, `REMOVE` and `STRICT`, the new instance takes
 over the previous instance's outputs, or the host keeps them until the new instance has declared
 its own ([registering a running plugin again](#registering-a-running-plugin-again)). If, at the
 time of the decision, the previous instance has an input loss that is not repaired, a trap, or a
 deletion that is still pending, the new instance deletes the previous outputs.
-If only a recoverable trap intervened, the host keeps the SR Policies until the new set or the takeover deadline because the trap did not invalidate the registration's declaration.
+After a recoverable trap alone, the host keeps each map and the SR Policies until the replacement declares them or the takeover deadline passes.
 When the new instance took the outputs over with their groups, a drop, trap or unexecuted
 delivery that reaches the previous instance after the decision is treated as a strict input loss
 of the generation running at that time, and deletes all outputs.
@@ -1100,12 +1105,10 @@ instance is applied that leaves it out:
   registration. It applies to what the new instance declares.
 - An input loss before the new instance has declared its outputs follows `on_input_loss`. Under
   `KEEP`, the advertisements are withdrawn, and the other outputs still wait for the declaration or
-  the limit. Under `REMOVE` and `STRICT`, they are deleted at once. Input cleanup withdraws
-  SR Policies in all three modes.
+  the limit. Under `REMOVE` and `STRICT`, they are deleted at once. Input cleanup removes map entries and withdraws SR Policies in all three modes.
 - If the previous instance stopped, had an input fault, lost input without recovering or still owed a deletion,
   the host deletes the owner's outputs at registration and the new instance writes them again during replay.
-  The same applies during recovery from a trap, except that SR Policies keep their takeover deadline
-  because they belong to the registration.
+  During recovery from a trap, map declarations and SR Policies retain their takeover deadline.
 - If the new instance stops before it has taken over, the host also keeps nothing: it deletes all of
   the owner's outputs before the registration returns its error, and retries a deletion that fails.
 
