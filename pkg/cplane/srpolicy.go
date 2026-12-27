@@ -17,6 +17,10 @@ import (
 
 const policyKind = v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY
 
+// A restart must be able to load the whole snapshot, including held keys
+// whose map writes are still pending.
+const maxPolicySnapshotKeys = 1024
+
 // SRPolicyWriter changes a single candidate, withdrawing it on nil segments.
 type SRPolicyWriter interface {
 	ApplyPluginSRPolicy(bgp.SRPolicyKey, uint32, []netip.Addr, int) error
@@ -224,6 +228,10 @@ func (p *PluginOps) reconcilePoliciesLocked(s *policyState) {
 			used++
 		}
 	}
+	limit := maxPolicySnapshotKeys - len(s.held)
+	if q := p.quotas.MaxSRPolicyCandidates; q >= 0 {
+		limit = min(limit, q)
+	}
 	for k, c := range want {
 		current, exists := s.installed[k]
 		if c.equal(current) {
@@ -231,7 +239,7 @@ func (p *PluginOps) reconcilePoliciesLocked(s *policyState) {
 		}
 		_, held := s.held[k]
 		addition := !exists && !held
-		if q := p.quotas.MaxSRPolicyCandidates; addition && q >= 0 && used >= q {
+		if addition && used >= limit {
 			next[k] = v1.PluginItemStatus_REASON_CAPACITY
 			continue
 		}
@@ -326,7 +334,8 @@ func (p *PluginOps) retryPolicies() time.Duration {
 	state, gen := p.restoredState, p.gen
 	p.mu.Unlock()
 	if !gen.followsBindings() {
-		if gen == genHandingOver || gen == genTakingOver {
+		switch gen {
+		case genHandingOver, genTakingOver, genDiedHandingOver, genDiedTakingOver:
 			return restoredRetryEvery
 		}
 		return 0

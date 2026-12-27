@@ -23,6 +23,7 @@ type testPolicyWriter struct {
 	calls        int
 	fail         error
 	refuseDelete bool
+	refuseColor  uint32
 	live         map[bgp.SRPolicyKey]netip.Addr
 }
 
@@ -30,6 +31,9 @@ func (w *testPolicyWriter) ApplyPluginSRPolicy(key bgp.SRPolicyKey, pref uint32,
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.calls++
+	if key.Color == w.refuseColor {
+		return bgp.ErrSRPolicyCapacity
+	}
 	if w.fail != nil {
 		return w.fail
 	}
@@ -539,6 +543,16 @@ func TestSRPolicyFailedSaveThenWithdrawal(t *testing.T) {
 }
 
 func TestSRPolicyTakeoverDeadline(t *testing.T) {
+	t.Run("death during handover", func(t *testing.T) {
+		for _, gen := range []generationState{genDiedTakingOver, genDiedHandingOver} {
+			s := &policyState{inherited: time.Now()}
+			p := &PluginOps{gen: gen, applyMu: new(sync.Mutex), policyName: "steer",
+				policies: &policyBook{owners: map[string]*policyState{"steer": s}}}
+			if p.retryPolicies() <= 0 {
+				t.Errorf("generation %v stopped checking before becoming a dead holder", gen)
+			}
+		}
+	})
 	for _, adopt := range []bool{false, true} {
 		t.Run(fmt.Sprintf("adopt=%t", adopt), func(t *testing.T) {
 			m, w := policyManager(t, nil, false, 1)
@@ -600,6 +614,40 @@ func TestSRPolicyTakeoverDeadline(t *testing.T) {
 }
 
 func TestSRPolicyFailedRestoreSurvivesRestart(t *testing.T) {
+	t.Run("snapshot capacity", func(t *testing.T) {
+		store, err := NewStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		m, w := policyManager(t, store, true, 1024)
+		m.policies.pool = 1024
+		w.refuseColor = 1
+		r := policyReg(t)
+		r.Scope.SRPolicyColors = []string{"1-1025"}
+		p := policyRegister(t, m, r)
+		m.applyMu.Lock()
+		defer m.applyMu.Unlock()
+		s := p.policyState()
+		s.held = make(srSet)
+		c := srCandidate{Endpoint: netip.MustParseAddr("2001:db8::1"), Preference: 100, Segments: []netip.Addr{netip.MustParseAddr("fd00::1")}}
+		for c.Color = 1; c.Color <= 1024; c.Color++ {
+			s.held[c.key()] = c
+		}
+		s.declared = srSet{c.key(): c}
+		p.reconcilePoliciesLocked(s)
+		var disk policyState
+		if err := p.loadPoliciesLocked(&disk, true); err != nil || len(disk.held) != 1024 {
+			t.Fatalf("unrestorable snapshot of %d keys: %v", len(disk.saved), err)
+		}
+		if s.issues[c.key()] != v1.PluginItemStatus_REASON_CAPACITY {
+			t.Fatal("new key did not wait for the hold to end")
+		}
+		p.endPolicyHoldLocked(s)
+		p.reconcilePoliciesLocked(s)
+		if !c.equal(s.installed[c.key()]) || len(s.installed) != 1 {
+			t.Fatal("new key did not take over after release")
+		}
+	})
 	store, err := NewStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

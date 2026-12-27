@@ -92,7 +92,7 @@ func (p *PluginOps) loadPoliciesLocked(s *policyState, retain bool) error {
 	if !retain {
 		return nil
 	}
-	if q := p.quotas.MaxSRPolicyCandidates; len(s.saved) > 1024 || (q >= 0 && len(s.saved) > q && (snap.HoldQuota <= 0 || snap.HoldQuota > q)) {
+	if q := p.quotas.MaxSRPolicyCandidates; len(s.saved) > maxPolicySnapshotKeys || (q >= 0 && len(s.saved) > q && (snap.HoldQuota <= 0 || snap.HoldQuota > q)) {
 		return fmt.Errorf("stored set exceeds candidate quota %d", q)
 	}
 	for k, c := range s.saved {

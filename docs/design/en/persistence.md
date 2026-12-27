@@ -581,7 +581,8 @@ The plugin can submit a new set.
 
 With graceful restart, the host puts valid candidates back into the SR Policy table before the sweep of old policy IDs.
 For each restored key it defers changes until the first complete replay begun after the restart decision or five seconds after the decision, whichever comes first.
-New keys can take effect immediately.
+New keys can take effect immediately if there is room in both the table and the snapshot.
+The snapshot holds up to 1,024 keys per plugin, including restored keys still awaiting a write. At that limit, new keys wait for capacity.
 While old and new keys coexist, the installed count can temporarily exceed the per-plugin quota.
 If the daemon restarts again during this hold, it can restore both sets under the same quota.
 Replacing the registration preserves this hold within the new scope.
