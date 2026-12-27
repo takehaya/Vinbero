@@ -488,6 +488,10 @@ func (s *groupStore) keepOnly(keep map[string]bool) {
 	s.settleAfter, s.settleErr, s.unsureCompositionSeq = time.Time{}, nil, 0
 }
 
+func (s *groupStore) hasKeyed() bool {
+	return len(s.groups) > 1 || len(s.groups) == 1 && s.groups[""] == nil
+}
+
 // keyed is the keys of the groups a GROUPS declaration made, sorted.
 func (s *groupStore) keyed() []string {
 	keys := make([]string, 0, len(s.groups))

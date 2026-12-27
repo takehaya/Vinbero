@@ -1083,3 +1083,133 @@ func pathEditCost(t *testing.T, n int, withPaths bool) (float64, int) {
 	}
 	return allocs, calls / (runs + 1)
 }
+
+func TestHeadendPathsPartialEditQuota(t *testing.T) {
+	for _, quota := range []string{"sets", "targets"} {
+		t.Run(quota, func(t *testing.T) {
+			p, s := compositionOps(t)
+			f := newPathFixture(t, s.fakeHeadendOps)
+			p.paths = &pathPool{maps: f, prober: f}
+			p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+			if quota == "sets" {
+				p.quotas.MaxECMPGroups = 1
+			} else {
+				p.quotas.MaxProbeTargets = 1
+			}
+			edit := func(key, via string, prefixes ...string) error {
+				g := grp(key)
+				for _, prefix := range prefixes {
+					g.Headends = append(g.Headends, pathDeclaration(prefix, via))
+				}
+				d, err := p.normalizeGroup(g)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return p.applyHeadendGroups([]groupDeclared{d})
+			}
+			const a, b, c = "10.0.0.1/32", "10.0.0.2/32", "10.0.0.3/32"
+			if err := edit("chain", "fd00:1::1", a); err != nil {
+				t.Fatal(err)
+			}
+			old := f.v4[a].GroupId
+			f.failOn = b
+			if err := edit("chain", "fd00:2::1", a, b); !headend.ChangedMaps(err) || f.v4[a].GroupId == old {
+				t.Fatal("expected a partial replacement", err)
+			}
+			f.failOn = ""
+			// The next edit must replay the original chain. Sharing the
+			// partially written group would leave two distinct sets.
+			if err := edit("other", "fd00:2::1", c); !errors.As(err, new(*QuotaError)) || f.v4[c] != nil {
+				t.Fatal("partial write bypassed the replay quota", err)
+			}
+			if err := edit("other", "fd00:1::1", c); err != nil || f.v4[a].GroupId != old || f.v4[c].GroupId != old || len(f.groups) != 1 {
+				t.Fatal("sharing the replayed group should fit", err)
+			}
+		})
+	}
+}
+
+func TestHeadendPathsProbeOnAbortedTakeover(t *testing.T) {
+	s := newServiceFake()
+	f := newPathFixture(t, s.fakeHeadendOps)
+	m, err := NewManager(ManagerConfig{Claims: newFakeClaims(), Headend: s, EncapSource: testEncapSource, ForwardingMaps: s, PathMaps: f, PathProber: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	defer m.Close(ctx)
+	p := f.plugin(m.paths, "chain")
+	if err := commitPaths(p, AFv4, pathDeclaration("10.0.0.1/32", "fd00:2::1")); err != nil || len(f.probes) != 1 {
+		t.Fatal(err)
+	}
+	next, err := NewPluginOps(PluginOpsConfig{Owner: p.owner, HeadendReconciler: m.headend, Guard: NewGuard(testScope(), nil, nil), Capabilities: p.caps, takingOver: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.paths = m.paths
+	succ := &plugin{ops: next, name: "chain", inst: fakeInstance{}}
+	if next.die("") != deathRecorded {
+		t.Fatal("successor did not die during takeover")
+	}
+	f.listErr = errors.New("cannot list triggers")
+	if err := m.handOver(ctx, Registration{Name: succ.name}, succ, nil, false); err == nil || len(f.probes) != 0 || len(f.v4) != 1 {
+		t.Fatal("aborted takeover did not revoke probes before inventory failure", err)
+	}
+}
+
+type failedOwnerRepair struct {
+	*pathFixture
+	failed bool
+}
+
+func (f *failedOwnerRepair) RestoreHeadendOwner(id bpf.HeadendID, group uint32, owner bpf.OwnerTag) error {
+	if !f.failed {
+		f.failed = true
+		return errors.New("owner map full")
+	}
+	return f.pathFixture.RestoreHeadendOwner(id, group, owner)
+}
+
+func TestHeadendPathsRepairBeforeScopePrune(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	store := newTestStore(t)
+	old := f.plugin(&pathPool{maps: f, store: store}, "chain")
+	a := pathDeclaration("10.0.0.1/32", "fd00:2::1")
+	if err := commitPaths(old, AFv4, a); err != nil {
+		t.Fatal(err)
+	}
+	delete(f.owner4, a.TriggerPrefix)
+	next := f.plugin(&pathPool{maps: &failedOwnerRepair{pathFixture: f}, store: store}, "chain")
+	next.guard.scope.ProbeDestinations = nil
+	if _, err := next.PruneOutOfScope(context.Background()); err != nil || len(f.v4)+len(f.owner4)+len(f.groups) != 0 {
+		t.Fatal("scope prune missed a trigger whose first repair failed", err)
+	}
+}
+
+func TestHeadendPathsReindexAfterRestart(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	p := f.plugin(&pathPool{maps: f}, "chain")
+	if err := p.paths.seed(); err != nil {
+		t.Fatal(err)
+	}
+	a := pathDeclaration("10.0.0.1/32", "fd00:2::1")
+	d, err := decodeHeadend(a, AFv4, netip.Addr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A crash before retrying a failed deletion leaves a second ID for
+	// the same set. The inventory can return the unused ID last.
+	o := p.paths.owner(p.owner)
+	live, err := p.paths.install(p.owner, d.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orphan, err := p.paths.install(p.owner, d.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.paths.seedTrigger(AFv4, d.ID(), live, p.owner)
+	if err := p.sweepPathsLocked(); err != nil || o.groups[orphan] != nil || o.ids[d.paths.key] != live || len(o.targets) != 1 {
+		t.Fatalf("live path set lost its quota or group ID: %v, %v", o.ids, err)
+	}
+}

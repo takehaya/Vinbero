@@ -1356,7 +1356,6 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	// What the source handoff kept for the adoption of the groups goes
 	// whether they were taken over or not.
 	defer p.ops.groups.sources.adopt(nil)
-	p.ops.revokeProbes()
 	if m.isFlushPending(reg.Name) {
 		return m.flushPendingOwner(ctx, reg, p)
 	}

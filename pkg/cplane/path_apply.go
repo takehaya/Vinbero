@@ -44,7 +44,19 @@ func (p *PluginOps) checkPathQuota(want map[string]*pathSet, family *AddressFami
 	o := p.paths.owner(p.owner)
 	replaced := p.replacedPaths(groups)
 	if family == nil {
-		return p.checkPathEdit(o, want, replaced)
+		if !p.groups.unsure {
+			return p.checkPathEdit(o, want, replaced)
+		}
+		// After a partial write the reconciler replays the whole store.
+		// Charge the entries that replay restores, even if a trigger
+		// already points to the replacement in the map.
+		for key := range p.groups.byOutput {
+			e, _ := p.groups.value(key)
+			if s := p.setFor(&e); s != nil && !replaced[key] {
+				want[s.key] = s
+			}
+		}
+		return p.checkPathLimits(want)
 	}
 	p.chargeHeldView(family, replaced, want)
 	other := 1 - *family
@@ -77,13 +89,6 @@ func (p *PluginOps) checkPathEdit(o *pathOwner, want map[string]*pathSet, replac
 	for key := range replaced {
 		if id := o.refs[key.af][key.id]; id != 0 {
 			removed[id]++
-		}
-	}
-	// A failed edit may keep an unreferenced set for replay. It has
-	// an ID, but consumes no quota unless this edit names it again.
-	for id, g := range o.dirty {
-		if g.refs == 0 && !g.retiring {
-			removed[id] = 0
 		}
 	}
 	n, targets := len(o.ids), len(o.targets)
@@ -187,16 +192,19 @@ func (p *PluginOps) writeFamilyLocked(af AddressFamily, entries []HeadendDesired
 	return res, err
 }
 
-func (p *PluginOps) pruneFamilyLocked(af AddressFamily) (int, error) {
-	if p.paths != nil {
-		if err := p.paths.seed(); err != nil {
-			return 0, err
-		}
+func (p *PluginOps) recoverPathsLocked() error {
+	if err := p.paths.seed(); err != nil {
+		return err
 	}
 	if o := p.pathOwner(); o != nil {
-		if err := p.refreshPathRefs(o); err != nil {
-			return 0, err
-		}
+		return p.refreshPathRefs(o)
+	}
+	return nil
+}
+
+func (p *PluginOps) pruneFamilyLocked(af AddressFamily) (int, error) {
+	if err := p.recoverPathsLocked(); err != nil {
+		return 0, err
 	}
 	n, err := p.headend.PruneOwner(p.owner, af)
 	if err == nil {

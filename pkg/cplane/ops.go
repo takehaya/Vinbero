@@ -2141,7 +2141,7 @@ func (p *PluginOps) fenceLocked() {
 // can be adopted as groups. AdoptHeld independently checks the maps and
 // leases under the reconciler's owner lock.
 func (p *PluginOps) pruneOutOfScopeHeadendsLocked(snapshot *[2][]HeadendDesired) (int, error) {
-	if err := p.paths.seed(); err != nil {
+	if err := p.recoverPathsLocked(); err != nil {
 		return 0, err
 	}
 	var (

@@ -172,6 +172,11 @@ func (pool *pathPool) seedTrigger(af AddressFamily, id headend.ID, group uint32,
 	}
 	if o := pool.owners[owner]; o != nil {
 		o.setRef(af, id, group)
+		// A crash can leave a second copy awaiting deletion. Prefer
+		// the ID the surviving trigger actually names.
+		if s := o.groups[group].set; s != nil {
+			o.ids[s.key] = group
+		}
 		if err := pool.maps.RestoreHeadendOwner(id, group, owner); err != nil {
 			o.repair = true
 		}
