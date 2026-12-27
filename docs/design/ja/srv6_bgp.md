@@ -375,7 +375,10 @@ RFC 9830 に従う受信側は、どちらも無い SR Policy を malformed と�
 ## color 紐付け (auto-steering) のメンタルモデル
 
 [srpce plugin](../../../sdk/examples/cplane-srpce/README.ja.md) は `ls` (SAFI 71) で受け取った topology から最短経路を求めます。
-結果を log に出すだけで、SR Policy の候補や選択結果は変えません。
+起点を 16 進数で渡すと、最短経路木を log に出すだけです。
+JSON で intent を渡し、`sr_policy` を許可すると、指定した administrative group の link を除いて IGP または TE の metric で経路を求め、color と endpoint の組ごとに候補を 1 つ宣言します。
+その経路を指定できる segment list がなければ候補を宣言から外します。
+ほかに有効な候補がなければ、パケットは service SID に直接向かいます。
 
 ### 経路と SR Policy を結ぶ
 
