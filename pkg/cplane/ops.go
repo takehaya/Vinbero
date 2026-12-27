@@ -1435,11 +1435,12 @@ func (p *PluginOps) applyAdvertiseTxnLocked(txn *applyTxn) error {
 	p.markApplied(txn)
 	return p.applyStandingRoutesLocked()
 }
+
 func (p *PluginOps) applyStandingRoutesLocked() error {
 	n, err := p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
 
 	waiting := int(p.waiting.Load())
-	p.logger.Debug("plugin advertisement reconciliation",
+	p.logger.Info("plugin advertisement set applied",
 		zap.Int("declared", len(p.advertiseDecl)),
 		zap.Int("waiting", waiting),
 		zap.Int64("suppressed", p.suppressed.Load()),
