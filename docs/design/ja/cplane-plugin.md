@@ -937,8 +937,10 @@ replay の間も出力を残せます。どの出力を残すかは、何が変�
   すぐに消したいときは、登録を解除してから登録します。
 - 期限は出力ごとに決まります。group が headend を引き継ぐのは、host が group 全体を適用したときです。
   一部しか書き込めなかった場合、再試行までに headend が最後に group 全体を適用したときの値に戻ることがあります。
-  host は再試行を待つ最新の宣言と、headend なら group の記録、MUP uplink や EVPN の peer と MAC なら
+  host は適用待ちの最新の宣言と、headend なら group の記録、MUP uplink や EVPN の peer と MAC なら
   map の値を比べます。期限が来ると、値が一致する出力だけを残し、1 秒後に再び確かめます。
+  replay 中に commit した composition も、host が適用するか、差し替えるか、破棄するまで比較の対象です。
+  snapshot の読み取りに失敗したり、host が公開を拒んだりすると、その replay での宣言は比較の対象から外れます。
   宣言から値を決められない場合は削除します。1 つの group だけで `max_headend_entries` を超える
   場合も、その宣言が適用されることはないので削除します。
   BGP の withdraw に失敗しても期限は延びないため、引き継いだ転送を削除した後も経路の広告が残ることがあります。

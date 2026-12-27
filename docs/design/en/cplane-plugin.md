@@ -964,8 +964,10 @@ instance is applied that leaves it out:
   the whole group. A partial write can revert to the last complete value before the retry.
   At the deadline the host removes a held headend, MUP uplink, EVPN peer or MAC unless the
   latest pending declaration specifies the same value, in which case it checks again one
-  second later. The host compares headends with the group record and service entries with
-  the maps. A declaration whose values cannot be resolved protects no entry. Nor does a group
+  second later. This includes a composition committed during replay until the host applies it,
+  replaces it or discards it. If the snapshot fails or the host refuses publication, the
+  declarations from that replay stop protecting entries. The host compares headends with the
+  group record and service entries with the maps. A declaration whose values cannot be resolved protects no entry. Nor does a group
   that alone exceeds `max_headend_entries`, because the host could never apply it.
   A failed BGP withdrawal does not extend this deadline, so a route can remain advertised after its inherited forwarding expires.
 - The host retries a failed withdrawal even if a replay replaces the pending declaration.

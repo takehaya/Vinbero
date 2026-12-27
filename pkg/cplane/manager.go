@@ -2654,6 +2654,13 @@ func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 			if replayOK && p.worker.snapshotCurrent(epoch) {
 				m.publish(p, inst)
 			}
+			// Even a replacement can have staged output from this replay.
+			// The next start marker cannot overtake this barrier.
+			if p.ops.strictInputs {
+				p.ops.mu.Lock()
+				p.ops.inputReplaying = false
+				p.ops.mu.Unlock()
+			}
 		})
 		// A replay whose hold overflowed is not published and owes the
 		// next one, which would otherwise start at once under the same

@@ -56,7 +56,8 @@ type PluginOps struct {
 	retrying map[v1.PluginApplyKind]*applyTxn
 	// The staged LOCAL_SID remains visible until applied or held for
 	// retry. The route pass checks the same set in either state.
-	publishingSIDs *applyTxn // guarded by mu
+	publishingSIDs        *applyTxn // guarded by mu
+	publishingComposition *applyTxn // for takeover expiry, guarded by mu
 
 	strictInputs               bool
 	inputReady, inputReplaying bool
@@ -791,6 +792,8 @@ func (p *PluginOps) Publish() error {
 			p.publishingAdvertise = max(p.publishingAdvertise, txn.seq)
 		} else if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
 			p.publishingSIDs = txn
+		} else if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
+			p.publishingComposition = txn
 		}
 	}
 	p.mu.Unlock()
@@ -798,6 +801,7 @@ func (p *PluginOps) Publish() error {
 		p.mu.Lock()
 		p.publishingAdvertise = 0
 		p.publishingSIDs = nil
+		p.publishingComposition = nil
 		p.mu.Unlock()
 	}()
 
@@ -1783,6 +1787,11 @@ func kindName(kind v1.PluginApplyKind) string {
 func (p *PluginOps) isStale(txn *applyTxn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.isStaleLocked(txn)
+}
+
+// The caller holds applyMu and mu.
+func (p *PluginOps) isStaleLocked(txn *applyTxn) bool {
 	return p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady)) || txn.seq < p.lastDesired[txn.kind] || (txn.seq != 0 && (txn.seq < p.lastApplied[txn.kind] || txn.seq < p.clearOrder.Load())) ||
 		(txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE && txn.seq != 0 && txn.seq < p.advertiseDeclSeq)
 }
