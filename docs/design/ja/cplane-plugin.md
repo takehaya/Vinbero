@@ -433,19 +433,31 @@ host は新しい group を設定してから headend を切り替え、最後�
 
 host は commit ごとに 1 回、`max_ecmp_groups` と `max_probe_targets` を確認します。
 両方の family、key 付き group、受け付けた composition を合わせて、異なる path 集合と probe 先の数を数えます。
+key ごとに、最後に受け付けた宣言を再試行待ちの間も数えます。
+設定済みの path を数えるのは、その key について新しい宣言をまだ受け付けていない場合だけです。
+差し替えを拒否した場合は、前に受け付けた宣言が引き続き有効です。
 graceful restart のためだけに保留している path は除きます。再登録時に残す path は新しい登録の分に数えます。
 quota を引き下げた後でも、新たな集合も probe 先も加えない宣言は受け付けます。
 
 たとえば 2 つの key が集合 A を共有し、quota が 1 のとき、両方の key を 1 回の commit で B に変更します。
 同じ commit の 3 つ目の key が別の owner と競合しても、最初の 2 つは B に切り替えられます。
 一方の書き込みだけが成功した場合、もう一方は再試行が成功するまで A を使います。
-この間は一時的に quota を超えても、A と B の両方を数えます。再試行には commit 時の判定を使います。
+host が変更を受け付けた時点で、両方の key を B の利用分として数えます。
+VRF の作成、別の owner による key の解放、group の空き待ちの間も同じです。
+古い group A は node の枠を使い続けますが、plugin の quota に数えるのは B だけです。
+この状態で別の commit で C を追加すると、集合数の上限 1 を超えます。
+再試行には commit 時の判定を使います。
 宣言がいずれかの上限を超えると、host は拒否の理由を表示します。内容を直して宣言し直してください。
 
 古い group は撤去が終わるまで、node 全体で 1,024 個ある plugin 用の枠を 1 つ使います。
 撤去に失敗しても、適用済みの宣言は成功扱いです。worker は撤去だけを間隔を延ばしながら再試行し、
 完了まで `pending_declarations` に数えます。明示的に flush または unregister を実行するとすぐに再試行します。
-local SID の解放前には、その SID に向かう単独宣言の headend を、設定済みのものも設定待ちのものも取り除きます。
+
+local SID の解放前に、host は両方の family で単独宣言の headend を確認します。
+書き込みが途中で止まって残った entry も対象です。
+単一の segment list または ECMP group 内の path がその SID を参照していれば、該当する headend を撤去するか差し替えます。
+再起動時に保留した宣言や再試行待ちの宣言も確認します。
+参照を取り除けない場合は SID を保持し、解放を再試行します。
 
 graceful restart では plugin store に保存した path の情報を、pin した group と現在の probe の許可範囲に照らして確認します。
 生死の bitmap は再起動で失われるので、残した group の probe を再開します。

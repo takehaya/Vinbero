@@ -443,19 +443,29 @@ It installs a replacement group before switching a headend and keeps the old gro
 
 The host checks `max_ecmp_groups` and `max_probe_targets` once per commit.
 It counts distinct sets and targets across both address families, keyed groups and the accepted composition.
+For each key the latest accepted declaration counts, even if it is waiting for a retry.
+The installed paths count only if the key has no newer accepted declaration.
+A rejected replacement leaves the previous declaration in force.
 Paths held solely for graceful restart are exempt. A new registration takes over the count for the paths it keeps.
 After a quota reduction, a declaration that adds no new set or target can still proceed.
 
 For example, two keys share set A and the quota allows one set. Change both keys to B in one commit.
 Even if a third key conflicts with another owner, the host can switch both keys to B.
 If only one write succeeds, the other key keeps A until its retry succeeds.
-Both sets count in the meantime, even above the quota. The retry keeps the original decision.
+Once the host accepts the change, both keys count toward B, even while a key waits for a VRF, another owner or a free group slot.
+The old group A still occupies a node slot, but only B counts toward the plugin's limits.
+A separate commit that adds C will exceed the one-set limit.
+The retry keeps the original decision.
 If the commit exceeds either path limit, the host reports the refusal. Submit a new declaration after correcting it.
 
 An old group occupies one of the node's 1,024 plugin group slots until removal succeeds.
 If removal fails, the applied declaration still succeeds. The worker retries cleanup separately
 with increasing delays and counts it in `pending_declarations`. An explicit flush or unregister retries immediately.
-Before releasing a local SID, the host removes standalone paths that target it from installed and waiting headends.
+
+Before releasing a local SID, the host checks standalone headends in both families, including entries left by an interrupted write.
+It removes references to the SID from plain segment lists and ECMP groups by withdrawing or replacing the affected headends.
+It also checks declarations held for restart or waiting for a retry.
+If the host cannot remove a reference, it retains the SID and retries the withdrawal.
 
 During graceful restart the host checks the saved path description in the plugin store against the pinned group and the current probe grants.
 It starts probes again for retained groups because the live bitmap is lost on restart.
