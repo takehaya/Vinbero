@@ -362,6 +362,7 @@ Unbound maps that an ELF declares on its own, such as `BPF_MAP_TYPE_HASH` / `PER
 Give a [controller](cplane-plugin.md) a private `HASH`, `ARRAY`, `PERCPU_HASH`, `PERCPU_ARRAY` or `LPM_TRIE` with no ELF initializers.
 Keep the map readable and writable from user space.
 LRU maps can evict declared keys and are ineligible.
+The selected program must use the map directly. A map named as an inner map by an outer map the program uses is ineligible, even if the program only reads it.
 Use `BPF_F_RDONLY_PROG` when possible.
 Registration rejects a binding if static analysis detects a program write, even in warn mode.
 This check is best effort.

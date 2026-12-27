@@ -35,6 +35,21 @@ func ControllerMaps(spec *ebpf.CollectionSpec, program string, owned []string) m
 			candidates[name] = struct{}{}
 		}
 	}
+	// A write through a map-in-map is attributed to the outer map.
+	// Exclude its inner maps even when no write was seen.
+	for _, in := range spec.Programs[program].Instructions {
+		outer := spec.Maps[in.Reference()]
+		if !in.IsLoadFromMap() || outer == nil || outer.Type != ebpf.ArrayOfMaps && outer.Type != ebpf.HashOfMaps {
+			continue
+		}
+		if outer.InnerMap != nil {
+			delete(candidates, outer.InnerMap.Name)
+		}
+		for _, kv := range outer.Contents {
+			name, _ := kv.Value.(string)
+			delete(candidates, name)
+		}
+	}
 	if len(candidates) == 0 {
 		return nil
 	}

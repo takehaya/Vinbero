@@ -363,6 +363,7 @@ ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言する�
 [controller](cplane-plugin.md) に割り当てられるのは、ELF で初期値を指定していない `HASH`、`ARRAY`、`PERCPU_HASH`、`PERCPU_ARRAY`、`LPM_TRIE` です。
 user space から読み書きできるようにします。
 LRU は宣言した key を追い出すことがあるため対象外です。
+対象は選択した program が直接使う map に限ります。program が参照する外側の map に内側の map として指定したものは、読み出すだけでも対象外です。
 可能なら `BPF_F_RDONLY_PROG` を付けてください。
 静的解析で program からの書き込みが見つかると、warn でも登録時に割り当てを断ります。
 この検査はすべての書き込みを検出できるわけではありません。

@@ -90,3 +90,29 @@ func TestControllerMapKeys(t *testing.T) {
 		t.Fatal("valid /9")
 	}
 }
+
+// Even a read-only lookup through an outer map rules out the inner map.
+// Keep a direct reference too, so filtering unused maps cannot hide it.
+func TestControllerMapInner(t *testing.T) {
+	inner := &ebpf.MapSpec{Name: "counter", Type: ebpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1}
+	outer := &ebpf.MapSpec{Name: "family", Type: ebpf.ArrayOfMaps, KeySize: 4, ValueSize: 4, MaxEntries: 1}
+	spec := collectionWithMaps(map[string]*ebpf.MapSpec{"family": outer, "counter": inner})
+	spec.Programs["xdp_entry"] = roSpec("xdp_entry", asm.Instructions{
+		asm.LoadMapPtr(asm.R1, 0).WithReference("counter"), asm.FnMapLookupElem.Call(),
+		asm.LoadMapPtr(asm.R1, 0).WithReference("family"), asm.FnMapLookupElem.Call(),
+	})
+	for _, initializer := range []bool{true, false} {
+		outer.InnerMap = inner.Copy()
+		outer.Contents = nil
+		if initializer {
+			outer.InnerMap.Name = "template"
+			outer.Contents = []ebpf.MapKV{{Key: uint32(0), Value: "counter"}}
+		}
+		if _, err := ValidatePluginForSlot(spec, "xdp_entry", MapTypeEndpoint, roSet()); err != nil {
+			t.Fatal(err)
+		}
+		if allowed := ControllerMaps(spec, "xdp_entry", []string{"counter"}); len(allowed) > 0 {
+			t.Fatalf("initializer=%t: inner map offered to controller: %v", initializer, allowed)
+		}
+	}
+}
