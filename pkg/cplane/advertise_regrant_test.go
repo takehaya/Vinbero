@@ -148,3 +148,24 @@ func TestAdvertiseLocatorRemovalDuringOrigin(t *testing.T) {
 		t.Errorf("grant accepted after failed withdrawal: %v", err)
 	}
 }
+
+func TestAdvertiseNestedLocator(t *testing.T) {
+	ops, set, bindings := advertiseOps(t, NewLeases())
+	locs := testLocators()
+	ops.guard = NewGuard(Scope{Locators: []string{"main", "child"}}, locs, bindings)
+	route := &v1.PluginAdvertisedRoute{Family: string(bgp.FamilyIPv6Unicast), Prefix: "fd00:1::/48", NextHop: "2001:db8::1"}
+	if err := declareAdvertise(t, ops, route); err != nil || set.LiveCount(ownerA) != 1 {
+		t.Fatalf("advertise parent: %v", err)
+	}
+	m := Manager{advertise: set, locatorInfo: locs}
+	add := func() error {
+		return m.WithLocator(netip.MustParsePrefix("fd00:1:0:1::/64"), func() error { return nil })
+	}
+	if err := add(); err != nil {
+		t.Fatalf("parent still registered: %v", err)
+	}
+	delete(locs.byName, "main")
+	if err := add(); !errors.Is(err, ErrGrantHeld) {
+		t.Fatalf("orphaned route should reserve its prefix: %v", err)
+	}
+}

@@ -8,6 +8,7 @@ import (
 
 	"github.com/gaissmai/bart"
 
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/locator"
 )
@@ -107,6 +108,9 @@ func (m *Manager) checkLivePrefixes(name string, grants []string) error {
 		}
 		for _, covers := range []iter.Seq2[netip.Prefix, bpf.OwnerTag]{a.prefixes.Supernets(p), a.prefixes.Subnets(p)} {
 			for q, owner := range covers {
+				if name == "" && m.locatorBackedLocked(owner, q) {
+					continue
+				}
 				if name == "" || owner != self {
 					return fmt.Errorf("cplane: %w: %s overlaps live %s of %q", ErrGrantHeld, p, q, owner)
 				}
@@ -114,4 +118,16 @@ func (m *Manager) checkLivePrefixes(name string, grants []string) error {
 		}
 	}
 	return nil
+}
+
+// A nested locator may overlap a path still covered by its original
+// locator. A reused name alone does not establish coverage.
+func (m *Manager) locatorBackedLocked(owner bpf.OwnerTag, prefix netip.Prefix) bool {
+	key := AdvertisedRoute{Family: bgp.FamilyIPv6Unicast, Prefix: prefix.String()}.key()
+	name := m.advertise.live[owner][key].locatorGrant
+	if name == "" || m.locatorInfo == nil {
+		return false
+	}
+	loc, ok := m.locatorInfo.Get(name)
+	return ok && prefixWithin(loc.Prefix, prefix)
 }

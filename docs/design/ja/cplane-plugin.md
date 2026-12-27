@@ -1312,6 +1312,7 @@ netlink の再接続時は kernel から link と経路を読み直します。
 登録済みの locator や別の plugin に個別に許可した prefix と重なると、daemon は登録を拒否します。
 復元に失敗した plugin が保持する grant も照合の対象です。
 新しく locator を登録するときも既存の grant と照合します。
+登録済みの locator の prefix を広告中でも、その配下に別の locator を登録できます。元の locator を削除すると、経路の撤回が済むまでその prefix は確保されたままです。
 再登録で scope を狭めると、許可を失った経路は撤回されます。
 撤回に失敗した場合は、plugin が停止、再起動しても、BGP speaker が撤回を確認するまで daemon はその prefix を確保しておきます。
 どちらの grant も `vinbero plugin cplane stats` で確認できます。

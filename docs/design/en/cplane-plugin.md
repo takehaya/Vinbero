@@ -1343,6 +1343,7 @@ Repeat `--advertise-prefix` to grant more exact IPv6 network prefixes.
 A grant never covers a longer prefix and confers no SID allocation rights.
 The daemon rejects overlaps with registered locators and other plugins' explicit grants, including grants held after a failed restore.
 It also checks new locators against existing grants.
+An advertisement under a registered locator still allows a nested locator. If the original locator disappears, the live route reserves its prefix until withdrawal.
 Re-registering with a smaller scope withdraws routes that have lost their grant.
 If withdrawal fails, the daemon reserves the prefix until the BGP speaker confirms removal, even if the plugin stops or restarts.
 Inspect both lists with `vinbero plugin cplane stats`.
