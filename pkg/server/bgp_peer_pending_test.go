@@ -227,3 +227,32 @@ func TestRangeCoverReason(t *testing.T) {
 		t.Error("nothing pending, yet a range waits")
 	}
 }
+
+// failingDeleteManager can neither delete a peer nor read one back.
+type failingDeleteManager struct{ bgp.PeerManager }
+
+func (failingDeleteManager) GetPeer(context.Context, string) (bgp.PeerStatus, error) {
+	return bgp.PeerStatus{}, errors.New("read failed")
+}
+func (failingDeleteManager) DeletePeer(context.Context, string) error {
+	return errors.New("delete failed")
+}
+
+// A failed delete of a pending peer whose address no neighbor holds keeps
+// the record and keeps refusing a range that covers the address.
+func TestFailedDeleteOfAnUnheldPendingPeerKeepsRangesOut(t *testing.T) {
+	const addr = "192.0.2.7"
+	ctx := context.Background()
+	srv := NewBgpPeerServer(failingDeleteManager{}, nil, zap.NewNop())
+	srv.SeedBootState(nil, []bgp.PeerConfig{{Neighbor: addr, PeerGroup: "gone"}}, nil, nil)
+	srv.SeedPeerGroupBootState([]bgp.PeerGroupConfig{{Name: "accept"}}, nil, nil, nil)
+	srv.SeedPendingBootState(map[string]string{addr: "missing group"}, nil, nil, nil, map[string]string{addr: "hold failed"})
+	if _, err := srv.PeerDelete(ctx, connect.NewRequest(&v1.PeerDeleteRequest{Neighbor: addr})); err == nil || srv.pendingPeers[addr] == "" {
+		t.Fatalf("PeerDelete = %v, pending %v; want it failed and the record kept", err, srv.pendingPeers)
+	}
+	if _, err := srv.DynamicNeighborAdd(ctx, connect.NewRequest(&v1.DynamicNeighborAddRequest{DynamicNeighbor: &v1.BgpDynamicNeighborConfig{
+		Prefix: "192.0.2.0/24", PeerGroup: "accept", AllowOpenImport: true,
+	}})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+		t.Errorf("a range over the unheld address after the failed delete = %v, want FailedPrecondition", err)
+	}
+}

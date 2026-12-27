@@ -470,10 +470,10 @@ func (s *BgpPeerServer) PeerDelete(ctx context.Context, req *connect.Request[v1.
 	// (the start's holdPendingPeers); deleting the record deletes it.
 	pendingReason, wasPending := s.pendingPeers[neighbor]
 	delete(s.pendingPeers, neighbor)
-	delete(s.unheldPeers, neighbor)
 	delCtx := context.WithoutCancel(ctx)
 	if err := s.mgr.DeletePeer(delCtx, neighbor); err != nil {
 		if _, getErr := s.mgr.GetPeer(delCtx, neighbor); errors.Is(getErr, bgp.ErrPeerNotFound) {
+			delete(s.unheldPeers, neighbor)
 			return connect.NewResponse(&v1.PeerDeleteResponse{}), nil
 		}
 		s.runtimePeers[neighbor] = prev
@@ -486,6 +486,7 @@ func (s *BgpPeerServer) PeerDelete(ctx context.Context, req *connect.Request[v1.
 		}
 		return nil, classifyPeerError(err)
 	}
+	delete(s.unheldPeers, neighbor)
 	return connect.NewResponse(&v1.PeerDeleteResponse{}), nil
 }
 
