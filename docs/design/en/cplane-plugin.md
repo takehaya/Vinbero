@@ -2694,6 +2694,8 @@ For example, `vinbero plugin cplane register --name bgp-observer` starts the bui
 Native is allowed by default in the daemon and can be disabled with `settings.cplane_plugins.native_enabled: false`.
 The daemon does not start every example automatically, and the capability, scope and claim checks at registration still apply.
 
+For either backend, `--input-policy` names a JSON file on the CLI host. If you see `read input policy`, check the file path and permissions. The CLI has yet to send the registration request.
+
 A WASM-only plugin can be added by stating `--wasm` explicitly, as follows.
 
 ```sh
