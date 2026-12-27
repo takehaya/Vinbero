@@ -267,6 +267,7 @@ func TestMapSilentReplacement(t *testing.T) {
 }
 
 func TestMapStageAndPoison(t *testing.T) {
+	t.Run("dependency order", testMapStageOrder)
 	m, f, r := mapManager(t, false)
 	p := policyRegister(t, m, r)
 	p.mu.Lock()
@@ -327,5 +328,25 @@ func TestMapManifest(t *testing.T) {
 	got, err := store.load(r.Name)
 	if err != nil || !slices.Equal(got.Scope.Maps, r.Scope.Maps) || !got.Capabilities.Has(wasm.CapMap) {
 		t.Fatalf("grants %v %v", got.Scope.Maps, err)
+	}
+}
+
+func testMapStageOrder(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	p := policyRegister(t, m, r)
+	p.mu.Lock()
+	p.published = false
+	p.mu.Unlock()
+	if err := declareMaps(p, entry(backends, "a", "1"), entry(buckets, "b", "2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := declareMaps(p, entry(backends, "a", "3")); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(f.log, []string{"+" + backends, "+" + buckets}) || f.tables[backends].live["a"] != "3" {
+		t.Fatalf("partial staged declaration changed dependency order: %v", f.log)
 	}
 }

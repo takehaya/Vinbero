@@ -85,17 +85,34 @@ func decodeMaps(items []*v1.PluginMapEntry, scope *Scope, handles map[string]Plu
 	return d, nil
 }
 
+// Keep the positions of maps omitted by a partial declaration. Restating
+// the backend table alone must not move it behind the lookup table.
+func (d mapDeclaration) reorder(order []string) {
+	i := 0
+	for j, id := range order {
+		if _, named := d.sets[id]; named {
+			order[j] = d.order[i]
+			i++
+		}
+	}
+}
+
 // Carry staged sets not mentioned by this commit through publication.
 func (d *mapDeclaration) carry(prev mapDeclaration) {
-	var before []string
+	order := slices.Clone(prev.order)
+	for _, id := range d.order {
+		if _, seen := prev.sets[id]; !seen {
+			order = append(order, id)
+		}
+	}
+	d.reorder(order)
 	for _, id := range prev.order {
 		if _, ok := d.sets[id]; !ok {
-			before = append(before, id)
 			d.sets[id] = prev.sets[id]
 			d.complete[id] = prev.complete[id]
 		}
 	}
-	d.order = append(before, d.order...)
+	d.order = order
 }
 
 func (p *PluginOps) checkMapsLocked(t *applyTxn) error {
@@ -163,13 +180,7 @@ func (p *PluginOps) declareMapsLocked(t *applyTxn) error {
 		return fmt.Errorf("map entry quota %d exceeded", q)
 	}
 	// Preserve dependency order across one-table replacements and later flushes.
-	i := 0
-	for j, id := range s.order {
-		if _, named := d.sets[id]; named {
-			s.order[j] = d.order[i]
-			i++
-		}
-	}
+	d.reorder(s.order)
 	for _, id := range d.order {
 		m := s.tables[id]
 		if t.seq < m.seq {
