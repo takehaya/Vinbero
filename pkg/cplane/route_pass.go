@@ -218,9 +218,10 @@ func (a *routePass) derive() error {
 // finish advertising the paths it stated. Include even successful paths
 // in this scope. An edit may narrow it but cannot add a replacement.
 func (a *routePass) restrictDuringHold() {
-	// During takeover the live value can predate a failed move. Only
-	// the accepted declaration can supply a replacement after pruning.
-	if a.mode == checkLiveScope {
+	// During takeover the live value can predate a failed move. Leave
+	// replacements to the accepted declaration. When no declaration
+	// exists, the live ledger itself supplies the routes to rebind.
+	if a.mode == checkLiveScope && a.p.advertiseDeclHeld.Load() {
 		a.pruneOnly = true
 		return
 	}
