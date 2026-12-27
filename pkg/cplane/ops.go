@@ -38,7 +38,6 @@ type PluginOps struct {
 	paths              *pathPool
 	usage              pathUsage // applyMu
 	unprobed           [2]bool
-	capacity           map[v1.PluginApplyKind]bool
 	groupCapacity      bool // mu
 	forwardCapacity    bool // applyMu
 	policies           *policyBook
@@ -277,8 +276,8 @@ type applyTxn struct {
 	// entries carry the VRF name each declares; it is resolved to an id
 	// when the set is applied, as locators are.
 	entries              []declaredHeadend
-	releasing            bool // retry a failed release even across a guest restart
-	pathsAccepted        bool // retains the path reservation while waiting for a pool slot or release
+	pathCapacity         bool // the current pending reason for a family
+	releasing            bool // retry a failed release or capacity wait across a guest restart
 	accepted             bool // passed the quota when the plugin declared it, before the restart deadline
 	routes               []AdvertisedRoute
 	sids                 []LocalSID
@@ -1364,6 +1363,15 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 		return nil
 	}
 
+	// recordCommitLocked canceled any earlier wait of this kind. Its
+	// reservation ends even when the new declaration is refused.
+	for af, old := range p.usage.waiting {
+		if old != nil && old.kind == txn.kind && old != txn {
+			p.usage.replace(&p.usage.family[af], nil)
+			p.usage.waiting[af] = nil
+		}
+	}
+
 	// The scope is checked here rather than where the chunk was decoded,
 	// because locators and VRF bindings can be registered after startup.
 	// An eligible advertisement waits for them. Other outputs, such as
@@ -1521,6 +1529,7 @@ func (p *PluginOps) applyStandingRoutesLocked() error {
 }
 
 func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
+	txn.pathCapacity = false
 	if err := p.countServicesLocked(); err != nil {
 		return err
 	}
@@ -1543,7 +1552,7 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	for i, d := range txn.entries {
 		next.put(resolved[0][i].ID(), d.paths)
 	}
-	if !txn.accepted && !txn.pathsAccepted {
+	if !txn.accepted && !txn.releasing {
 		err = p.checkPathQuota(p.usage.family[af], next)
 	}
 	if err == nil {
@@ -1558,14 +1567,16 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	// replacement awaiting pool space also owns its quota until superseded.
 	if err == nil || errors.Is(err, errPathCapacity) || txn.releasing {
 		p.usage.replace(&p.usage.family[af], next)
-		txn.pathsAccepted = true
+		if err == nil {
+			p.usage.waiting[af] = nil
+		}
 	} else if refusedForwardingAddition(err) {
 		p.retainFamilyPaths(h, af, resolved[0])
 	}
 	err = errors.Join(err, p.sweepPathsLocked())
-	p.pathStatus(txn.kind, err)
 	if errors.Is(err, errPathCapacity) {
-		p.holdRefused(txn)
+		txn.pathCapacity = true
+		p.waitForFamily(af, txn)
 	}
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
@@ -1951,7 +1962,7 @@ func (p *PluginOps) BeginInstance() {
 			p.edits.retry(1)
 		}
 		for kind, txn := range p.pending {
-			if !txn.releasing && !txn.pathsAccepted {
+			if !txn.releasing {
 				delete(p.pending, kind)
 			}
 		}

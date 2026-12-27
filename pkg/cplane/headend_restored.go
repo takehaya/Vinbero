@@ -38,11 +38,7 @@ func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worke
 				h.view[af][d.ID()] = d
 			}
 		}
-		var accepted pathView
-		for id, d := range h.view[af] {
-			accepted.put(id, p.setFor(d.Entry))
-		}
-		p.usage.replace(&p.usage.family[af], accepted)
+		p.adoptFamilyPaths(AddressFamily(af), h.view[af])
 		// A family with no remaining hold writes directly to the maps.
 		// Its snapshot can never be replayed by the overlay.
 		if len(h.held[af]) == 0 {
@@ -71,6 +67,17 @@ func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worke
 		p.headendSweeper = startSweeper(func() time.Time { return dueAt(p.expireRestored) })
 	}
 	return nil
+}
+
+func (p *PluginOps) adoptFamilyPaths(af AddressFamily, view map[headend.ID]HeadendDesired) {
+	if p.usage.waiting[af] != nil {
+		return
+	}
+	var accepted pathView
+	for id, d := range view {
+		accepted.put(id, p.setFor(d.Entry))
+	}
+	p.usage.replace(&p.usage.family[af], accepted)
 }
 
 // A failed prune can leave the trigger absent and its owner intact.
@@ -186,10 +193,17 @@ func (p *PluginOps) endHoldLocked(h *headendHold, af AddressFamily) {
 func (p *PluginOps) releaseHeadendsLocked(af AddressFamily, txn *applyTxn, entries []HeadendDesired, quota int) (ApplyResult, error) {
 	res, err := p.writeFamilyLocked(af, entries, quota)
 	if err != nil && !refusedForwardingAddition(err) {
+		p.waitForFamily(af, txn)
+	}
+	return res, err
+}
+
+func (p *PluginOps) waitForFamily(af AddressFamily, txn *applyTxn) {
+	if old := p.usage.waiting[af]; old == nil || old == txn {
+		p.usage.waiting[af] = txn
 		txn.releasing = true
 		p.holdRefused(txn)
 	}
-	return res, err
 }
 
 // Read back a refused family only if the host needs to apply it before
@@ -238,7 +252,9 @@ func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
 				txn.entries = append(txn.entries, declaredHeadend{HeadendDesired: d, VRFName: name, paths: p.setFor(d.Entry)})
 			}
 		}
-		p.retainFamilyPaths(h, af, entries)
+		if p.usage.waiting[af] == nil {
+			p.retainFamilyPaths(h, af, entries)
+		}
 		p.endHoldLocked(h, af)
 		// The plugin has been told that this set was accepted. What the
 		// hold kept in the other family must not refuse it now.
@@ -275,11 +291,7 @@ func (p *PluginOps) dropSIDHeadendsLocked(h *headendHold, prefixes map[int]map[n
 			h.held[af], h.view[af] = held, view
 			return err
 		}
-		var accepted pathView
-		for id, d := range h.view[af] {
-			accepted.put(id, p.setFor(d.Entry))
-		}
-		p.usage.replace(&p.usage.family[af], accepted)
+		p.adoptFamilyPaths(af, h.view[af])
 		if len(h.held[af]) == 0 {
 			p.endHoldLocked(h, af)
 		}

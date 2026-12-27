@@ -300,6 +300,7 @@ func (pool *pathPool) install(owner bpf.OwnerTag, s *pathSet) (uint32, error) {
 	g := pool.owner(owner).track(id, s)
 	pool.used++
 	if err := pool.maps.PutEcmpGroupPolicy(id, paths, owner, mask, s.FailClosed); err != nil {
+		delete(pool.owners[owner].ids, s.key)
 		g.retiring = true
 		if errors.Is(err, syscall.E2BIG) || errors.Is(err, syscall.ENOSPC) {
 			return 0, errors.Join(errPathCapacity, err)

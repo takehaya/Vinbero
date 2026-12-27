@@ -6,10 +6,12 @@ import (
 	"maps"
 	"net/netip"
 	"testing"
+	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
+	"google.golang.org/protobuf/proto"
 )
 
 type failingPathWrites struct {
@@ -23,6 +25,7 @@ func (m *failingPathWrites) CreateHeadendV4(k string, e *bpf.HeadendEntry, o bpf
 	}
 	return m.fakeHeadendOps.CreateHeadendV4(k, e, o)
 }
+
 func (m *failingPathWrites) CreateHeadendV6(k string, e *bpf.HeadendEntry, o bpf.OwnerTag) error {
 	if m.down {
 		return errors.New("temporary put failure")
@@ -277,4 +280,120 @@ func TestHeadendPathsCompositionCounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkPathUsage(t, next)
+}
+
+func TestHeadendPathsWaitingAcrossHold(t *testing.T) {
+	for _, filter := range []bool{false, true} {
+		t.Run(fmt.Sprint("SID=", filter), func(t *testing.T) {
+			p, f, _, _ := holdOnePath(t)
+			p.quotas.MaxECMPGroups = 1
+			p.paths.used = pluginGroupLimit
+			b := pathDeclaration("10.0.0.0/24", "fd00:5::1")
+			if err := commitPaths(p, AFv4, b); !errors.Is(err, errPathCapacity) {
+				t.Fatal(err)
+			}
+			checkPathUsage(t, p, b)
+			h := p.headendHolds[p.owner]
+			if filter {
+				if err := p.dropSIDHeadendsLocked(h, map[int]map[netip.Addr]bool{128: {netip.MustParseAddr("fd00:2::1"): true}}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				p.expireHeadendsLocked(h)
+			}
+			checkPathUsage(t, p, b)
+			p.paths.used = len(f.groups)
+			if err := commitPaths(p, AFv6, pathDeclaration("fd00:12::/64", "fd00:6::1")); !errors.As(err, new(*QuotaError)) {
+				t.Fatal("spent the waiting reservation", err)
+			}
+			p.RetryPending()
+			checkPathUsage(t, p, b)
+			if len(f.v4) != 1 || len(f.v6) != 0 || p.PendingDeclarations() != 0 {
+				t.Fatal("lost accepted retry")
+			}
+		})
+	}
+}
+
+func TestHeadendPathsHeldGrowth(t *testing.T) {
+	p, _, _, _ := holdOnePath(t)
+	p.quotas.MaxECMPGroups = 1
+	q := pathDeclaration("10.0.1.0/24", "fd00:3::1")
+	r := pathDeclaration("fd00:12::/64", "fd00:3::1")
+	if err := commitPaths(p, AFv4, q); err != nil {
+		t.Fatal(err)
+	}
+	if err := commitPaths(p, AFv6, r); err != nil {
+		t.Fatal(err)
+	}
+	checkPathUsage(t, p, q, r)
+	// Fewer triggers in the maps, but a second set in the declarations.
+	if err := commitPaths(p, AFv4, pathDeclaration("10.0.0.0/24", "fd00:2::1")); !errors.As(err, new(*QuotaError)) {
+		t.Fatal("accepted quota growth from a held-only key", err)
+	}
+	checkPathUsage(t, p, r)
+}
+
+func TestHeadendPathsSupersededWait(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	p := f.plugin(&pathPool{maps: f, used: pluginGroupLimit}, "chain")
+	p.quotas.MaxECMPGroups = 1
+	a := pathDeclaration("10.0.1.0/24", "fd00:3::1")
+	b := pathDeclaration("10.0.2.0/24", "fd00:5::1")
+	if err := commitPaths(p, AFv4, a); !errors.Is(err, errPathCapacity) {
+		t.Fatal(err)
+	}
+	checkPathUsage(t, p, a)
+	p.paths.used = 0
+	if err := commitPaths(p, AFv4, a, b); !errors.As(err, new(*QuotaError)) {
+		t.Fatal("accepted two sets", err)
+	}
+	if p.PendingDeclarations() != 0 {
+		t.Fatal("superseded wait still queued")
+	}
+	checkPathUsage(t, p)
+	c := pathDeclaration("fd00:12::/64", "fd00:6::1")
+	if err := commitPaths(p, AFv6, c); err != nil {
+		t.Fatal(err)
+	}
+	checkPathUsage(t, p, c)
+}
+
+func TestHeadendPathsKeyedCleanupBackoff(t *testing.T) {
+	p, s := compositionOps(t)
+	f := newPathFixture(t, s.fakeHeadendOps)
+	p.paths = &pathPool{maps: f, prober: f}
+	p.routeWake = make(chan struct{}, 1)
+	p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+	g := grp("chain")
+	g.Headends = []*v1.PluginHeadendEntry{pathDeclaration("10.0.0.1/32", "fd00:1::1")}
+	if err := putGroups(p, g); err != nil {
+		t.Fatal(err)
+	}
+	f.failRemove = true
+	if err := putGroups(p, grp("chain")); err != nil {
+		t.Fatal(err)
+	}
+	// Bound the clock independently of test load.
+	p.pathRetry.Store(time.Now().Add(time.Minute).UnixNano())
+	for range 3 {
+		p.RetryPending()
+	}
+	if f.deletes != 1 || p.PendingDeclarations() == 0 {
+		t.Fatal("retried the group before the worker deadline", f.deletes, p.PendingDeclarations())
+	}
+	f.failRemove = false
+	if err := p.Flush(); err != nil || len(f.groups) != 0 || p.PendingDeclarations() != 0 {
+		t.Fatal("explicit cleanup did not finish", err)
+	}
+}
+
+func TestHeadendPathsSharedCapacityStatus(t *testing.T) {
+	var s v1.PluginItemStatus
+	if err := proto.Unmarshal(selfValues[v1.PluginItemStatus_REASON_CAPACITY], &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Reason != 14 || s.State != v1.PluginItemStatus_STATE_WAITING || s.Text != "waiting for capacity" {
+		t.Fatalf("SR Policy and ECMP share this status: %v", &s)
+	}
 }

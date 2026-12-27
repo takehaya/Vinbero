@@ -29,7 +29,7 @@ var selfValues = func() map[reason][]byte {
 		fail = v1.PluginItemStatus_STATE_FAILED
 		hide = v1.PluginItemStatus_STATE_SUPPRESSED
 	)
-	add(wait, v1.PluginItemStatus_REASON_CAPACITY, "SR Policy capacity exhausted")
+	add(wait, v1.PluginItemStatus_REASON_CAPACITY, "waiting for capacity")
 	add(fail, v1.PluginItemStatus_REASON_NOT_INSTALLABLE, "cannot install SR Policy candidate")
 	add(wait, v1.PluginItemStatus_REASON_BINDING, "VRF binding unavailable")
 	add(wait, v1.PluginItemStatus_REASON_LOCATOR, "locator unavailable")
@@ -45,7 +45,6 @@ var selfValues = func() map[reason][]byte {
 	add(fail, v1.PluginItemStatus_REASON_APPLY, "declaration could not be applied")
 	add(hide, v1.PluginItemStatus_REASON_GROUP_SIZE, "group exceeds the size limit")
 	add(wait, v1.PluginItemStatus_REASON_UNPROBED, "unprobed: prober disabled")
-	add(wait, v1.PluginItemStatus_REASON_CAPACITY, "waiting for ECMP capacity")
 	return values
 }()
 
@@ -294,9 +293,9 @@ func (p *PluginOps) observeKinds(publish bool) {
 			next[kindName(k)] = v1.PluginItemStatus_REASON_UNPROBED
 		}
 	}
-	for k := range p.pending {
+	for k, txn := range p.pending {
 		next[kindName(k)] = v1.PluginItemStatus_REASON_APPLY
-		if p.capacity[k] {
+		if txn.pathCapacity {
 			next[kindName(k)] = v1.PluginItemStatus_REASON_CAPACITY
 		}
 	}

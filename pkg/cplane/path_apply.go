@@ -5,18 +5,18 @@ import (
 	"fmt"
 	"time"
 
-	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/headend"
 )
 
+type pathView map[headend.ID]*pathSet
+
 // pathUsage counts declarations under applyMu. A trigger kept only for
 // restart or awaiting deletion occupies a pool slot but spends no quota.
 // A set shared across declarations contributes its probe targets once.
-type pathView map[headend.ID]*pathSet
-
 type pathUsage struct {
 	family        [2]pathView
+	waiting       [2]*applyTxn // owns the family view even while taken out of the retry queue
 	composition   pathView
 	sets, targets map[string]int
 }
@@ -232,6 +232,10 @@ func (p *PluginOps) pruneFamilyLocked(af AddressFamily) (int, error) {
 	if err := p.recoverPathsLocked(); err != nil {
 		return 0, err
 	}
+	// A full teardown must attempt (and report) even a recent failure.
+	if p.pathRetry.Load() != 0 {
+		p.pathRetry.Store(1)
+	}
 	n, err := p.headend.PruneOwner(p.owner, af)
 	if err == nil {
 		p.recordFamily(af, nil)
@@ -328,7 +332,11 @@ func (p *PluginOps) sweepPathsLocked() (err error) {
 	if o == nil {
 		return nil
 	}
+	blocked := p.pathRetry.Load() != 0 && !p.pathCleanupDue()
 	defer func() {
+		if blocked {
+			return
+		}
 		if err != nil {
 			p.pathBackoff = nextBackoff(p.pathBackoff)
 			p.pathRetry.Store(time.Now().Add(p.pathBackoff).UnixNano())
@@ -351,7 +359,7 @@ func (p *PluginOps) sweepPathsLocked() (err error) {
 	var errs []error
 	for id, g := range dirty {
 		switch {
-		case g.refs == 0 && deferred[id]:
+		case g.refs == 0 && (deferred[id] || blocked && g.retiring):
 			o.dirty[id] = g
 		case g.refs == 0:
 			if err := p.paths.remove(p.owner, id, g); err != nil {
@@ -370,19 +378,6 @@ func (p *PluginOps) sweepPathsLocked() (err error) {
 	}
 	p.mu.Unlock()
 	return errors.Join(errs...)
-}
-
-func (p *PluginOps) pathStatus(kind v1.PluginApplyKind, err error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if errors.Is(err, errPathCapacity) {
-		if p.capacity == nil {
-			p.capacity = map[v1.PluginApplyKind]bool{}
-		}
-		p.capacity[kind] = true
-	} else {
-		delete(p.capacity, kind)
-	}
 }
 
 // A refusal can still remove omissions. Keep the old accepted values
@@ -429,7 +424,10 @@ func (p *PluginOps) prunePathRefusalLocked(h *headendHold, af AddressFamily, txn
 	matched := make(map[headend.ID]HeadendDesired, len(want))
 	for _, d := range installed {
 		declared, ok := want[d.ID()]
-		if ok && p.matchesHeadend(*d.Entry, declared) {
+		// A shrink above a lowered quota can keep only previously
+		// declared paths. Matching a held-only trigger would be growth.
+		prev := p.usage.family[af][d.ID()]
+		if ok && (declared.paths == nil || prev != nil && prev.key == declared.paths.key) && p.matchesHeadend(*d.Entry, declared) {
 			matched[d.ID()] = d
 		}
 		if ok || (h != nil && h.held[af][d.ID()].Entry != nil) {

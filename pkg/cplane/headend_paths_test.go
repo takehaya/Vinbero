@@ -870,7 +870,6 @@ func TestHeadendPathsAcceptedShrinkAtExpiry(t *testing.T) {
 	if err := commitPaths(p, AFv4, a, b); err != nil {
 		t.Fatal(err)
 	}
-	p.quotas.MaxECMPGroups = 1
 	var held [2][]HeadendDesired
 	if _, err := p.pruneOutOfScopeHeadendsLocked(&held); err != nil {
 		t.Fatal(err)
@@ -878,9 +877,10 @@ func TestHeadendPathsAcceptedShrinkAtExpiry(t *testing.T) {
 	if err := p.restoreHeadendsLocked(held, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := commitPaths(p, AFv4, c); err != nil {
+	if err := commitPaths(p, AFv4, a, b, c); err != nil {
 		t.Fatal(err)
 	}
+	p.quotas.MaxECMPGroups = 1 // a and b already belong to the accepted view
 	h := p.headendHolds[p.owner]
 	seq := h.seq[AFv4]
 	if err := commitPaths(p, AFv4, a, b); err != nil {
