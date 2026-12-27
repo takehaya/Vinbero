@@ -824,6 +824,7 @@ type SRPolicySnapshot struct {
 	Endpoint   netip.Addr
 	PolicyID   uint32
 	Candidates []CandidateSnapshot
+	Retained   []bgp.WeightedSegmentList // Packed lists still in use when no current candidate matches.
 }
 
 // CandidateSnapshot is one candidate path within an SRPolicySnapshot. One
@@ -858,6 +859,11 @@ func (t *srPolicyTable) list() []SRPolicySnapshot {
 	for key, st := range t.byKey {
 		snap := SRPolicySnapshot{Color: key.color, Endpoint: key.endpoint, PolicyID: st.id}
 		active, hasActive := st.written()
+		if !hasActive {
+			for _, l := range st.installed {
+				snap.Retained = append(snap.Retained, bgp.WeightedSegmentList{Weight: l.Weight, Segments: slices.Clone(l.Segments)})
+			}
+		}
 		for cid, paths := range st.candidates {
 			cp := paths.selected()
 			lists := snapshotLists(cp, hasActive && cid == active)

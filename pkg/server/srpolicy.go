@@ -715,11 +715,16 @@ func snapshotToProto(snap *apply.SRPolicySnapshot) *v1.SrPolicyEntry {
 			InvalidSegmentLists: invalidSegmentListStrings(c.InvalidSegmentLists),
 		})
 	}
+	var retained []*v1.SrPolicyTransport
+	for _, l := range snap.Retained {
+		retained = append(retained, &v1.SrPolicyTransport{Segments: addrStrings(l.Segments), Weight: l.Weight, Installed: true})
+	}
 	return &v1.SrPolicyEntry{
-		Color:      snap.Color,
-		Endpoint:   snap.Endpoint.String(),
-		PolicyId:   snap.PolicyID,
-		Candidates: cands,
+		RetainedLists: retained,
+		Color:         snap.Color,
+		Endpoint:      snap.Endpoint.String(),
+		PolicyId:      snap.PolicyID,
+		Candidates:    cands,
 	}
 }
 

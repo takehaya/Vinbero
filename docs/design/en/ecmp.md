@@ -179,6 +179,7 @@ vinbero sr-policy list
 Vinbero packs each transport separately, leaving room for the service SID after up to nine packed entries.
 It uses the first 16 usable lists, logging a warning for excess lists.
 A candidate with no usable list cannot win.
+If an update fails and no current candidate matches the policy still in use, rows marked `retained` show its packed transports and weights.
 The weighted form does not support `--advertise`.
 
 XDP selects a live VPN or headend group member first.
@@ -188,6 +189,8 @@ Each installed list gets at least one nonzero hash value.
 The policy trie reserves one extra slot so policies can be replaced at the configured capacity even on older kernels.
 Reordering the same installed lists and weights leaves flows in place.
 The FIB checks the resulting packet length against the route MTU.
+If the packet is too large after a direct lookup in the main table on a tenant port, XDP drops it.
+Passing it to the kernel would route the outer header in the tenant table.
 The PE probe follows the first usable list in input order and does not measure the other lists separately.
 
 ## Decoding EVPN RT1

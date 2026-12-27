@@ -339,6 +339,10 @@ func TestWeightedPolicyRecord(t *testing.T) {
 	if len(got) != 2 || got[0].Installed || got[0].Reason == "" || !got[1].Installed || got[1].Weight != 3 {
 		t.Fatal(got)
 	}
+	retained := snapshotToProto(&apply.SRPolicySnapshot{Retained: lists[1:]}).RetainedLists
+	if len(retained) != 1 || !retained[0].Installed || retained[0].Weight != 3 || !slices.Equal(retained[0].Segments, def.Lists[1].Segments) {
+		t.Fatal(retained)
+	}
 	def.Advertise = true
 	if _, err = protoToLocalSRPolicy(def); err == nil {
 		t.Fatal("advertised weighted policy")

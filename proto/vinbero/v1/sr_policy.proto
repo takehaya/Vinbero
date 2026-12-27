@@ -96,6 +96,8 @@ message SrPolicyEntry {
   string endpoint = 2;
   uint32 policy_id = 3; // Opaque data-plane handle (sr_policy_map key).
   repeated SrPolicyCandidate candidates = 4;
+  // Packed transports still forwarding while no current candidate matches the map.
+  repeated SrPolicyTransport retained_lists = 5;
 }
 
 message SrPolicyCreateRequest {

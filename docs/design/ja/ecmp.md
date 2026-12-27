@@ -184,6 +184,7 @@ BGP で受けた segment を解決できない場合など、list を使えな�
 transport は list ごとに最大 9 entry に詰め、末尾に service SID の分を空けます。
 使える list の先頭 16 本を採用し、上限を超えると警告を記録します。
 使える list が 1 本もない candidate は選びません。
+更新に失敗し、現在のどの candidate も転送中の内容と一致しないときは、`retained` の行に引き続き使っている転送列と weight を表示します。転送列は詰めた後の値です。
 `--list` と `--advertise` は併用できません。
 
 XDP はまず VPN や headend の group で生きている member を選びます。
@@ -193,6 +194,8 @@ list が複数あれば、weight に応じて区間を分け、計算済みの i
 古い kernel でも設定件数の上限で policy を差し替えられるよう、policy の trie には設定件数に加えて 1 件分の空きを確保します。
 採用した list と weight が同じなら、入力順を変えても各 flow は同じ list を通ります。
 FIB の検索時に、カプセル化後のパケット長と経路の MTU を照合します。
+tenant の port で main table を直接引いたときに MTU を超えていれば、XDP で破棄します。
+kernel に渡すと、外側の宛先を tenant の table で引き直してしまうためです。
 PE への probe は入力順で最初に使える list を通ります。
 ほかの list は個別に監視しません。
 

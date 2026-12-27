@@ -85,6 +85,10 @@ func TestWeightedPolicyList(t *testing.T) {
 	c := &v1.SrPolicyCandidate{Lists: []*v1.SrPolicyTransport{
 		{Segments: []string{"fd00::1"}, Weight: 1, Reason: "too long"},
 		{Segments: []string{"fd00::2"}, Weight: 3, Installed: true}}}
+	retained := retainedPolicyRows(&v1.SrPolicyEntry{RetainedLists: c.Lists[1:]})
+	if len(retained) != 1 || retained[0][5] != "retained" || retained[0][6] != "3" || retained[0][7] != "true" || retained[0][8] != "fd00::2" {
+		t.Fatal(retained)
+	}
 	rows := policyListRows(&v1.SrPolicyEntry{}, c, "*")
 	if len(rows) != 2 || rows[0][7] != "false" || rows[0][9] != "too long" || rows[1][6] != "3" || rows[1][7] != "true" {
 		t.Fatal(rows)

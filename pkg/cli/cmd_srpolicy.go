@@ -201,7 +201,8 @@ func srPolicyCommand() *cli.Command {
 					headers := []string{"COLOR", "ENDPOINT", "POLICY_ID", "ORIGIN", "PREF", "ACTIVE", "WEIGHT", "INSTALLED", "SEGMENTS", "INVALID_LISTS"}
 					var rows [][]string
 					for _, e := range resp.Msg.Entries {
-						if len(e.Candidates) == 0 {
+						rows = append(rows, retainedPolicyRows(e)...)
+						if len(e.Candidates) == 0 && len(e.RetainedLists) == 0 {
 							rows = append(rows, []string{
 								fmt.Sprintf("%d", e.Color), e.Endpoint, fmt.Sprintf("%d", e.PolicyId),
 								"-", "-", "-", "-", "-", "(awaiting candidate)", "-",
@@ -226,6 +227,14 @@ func srPolicyCommand() *cli.Command {
 
 func formatSRPolicyOrigin(o v1.SrPolicyOrigin) string {
 	return formatProtoEnum(o, "SR_POLICY_ORIGIN_")
+}
+
+func retainedPolicyRows(e *v1.SrPolicyEntry) [][]string {
+	var rows [][]string
+	for _, l := range e.RetainedLists {
+		rows = append(rows, []string{fmt.Sprint(e.Color), e.Endpoint, fmt.Sprint(e.PolicyId), "-", "-", "retained", fmt.Sprint(l.Weight), "true", strings.Join(l.Segments, ","), "-"})
+	}
+	return rows
 }
 
 func policyListRows(e *v1.SrPolicyEntry, c *v1.SrPolicyCandidate, active string) [][]string {

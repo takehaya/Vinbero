@@ -608,9 +608,16 @@ func TestWeightedPolicySources(t *testing.T) {
 		if tbl.list()[0].Candidates[0].Active != (origin == bgp.OriginPlugin) {
 			t.Fatal("incorrect active candidate after failed weight update")
 		}
+		retained := tbl.list()[0].Retained
+		if origin != bgp.OriginPlugin && (len(retained) != 2 || retained[1].Weight != 3 || !slices.Equal(retained[1].Segments, lists[2].Segments)) {
+			t.Fatalf("retained transports after failed publication: %v", retained)
+		}
 		fm.upsertErr = nil
 		if err = submit(changed); err != nil || tbl.byKey[key].installed[1].Weight != 7 {
 			t.Fatalf("retry: %v", err)
+		}
+		if len(tbl.list()[0].Retained) > 0 {
+			t.Fatal("old lists survived retry")
 		}
 	}
 }
