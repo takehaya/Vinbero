@@ -1,6 +1,9 @@
 package gobgp
 
 import (
+	"context"
+	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -169,5 +172,28 @@ func TestHostFeedPendingPeer(t *testing.T) {
 		}
 	case <-time.After(500 * time.Millisecond):
 		t.Fatal("missing notification for resolved peer")
+	}
+}
+
+func TestObservedPeerFilters(t *testing.T) {
+	for _, n := range []int{2, 8, 9} {
+		peers := map[string]*bgp.PeerStatus{}
+		want := map[string]int{}
+		for i := range n {
+			addr := fmt.Sprintf("2001:db8::%d", i+1)
+			peers[addr] = nil
+			want[addr] = 1
+		}
+		if n == 9 {
+			want = map[string]int{"": 1}
+		}
+		got := map[string]int{}
+		err := listObservedPeers(t.Context(), peers, func(_ context.Context, req *gobgpapi.ListPeerRequest, _ func(*gobgpapi.Peer)) error {
+			got[req.Address]++
+			return nil
+		})
+		if err != nil || !maps.Equal(got, want) {
+			t.Errorf("%d dirty peers: filters %v, want %v, err %v", n, got, want, err)
+		}
 	}
 }

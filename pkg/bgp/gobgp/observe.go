@@ -43,6 +43,10 @@ func (s *Session) ObservedPeers(ctx context.Context, peers map[string]*bgp.PeerS
 	if srv == nil {
 		return bgp.ErrSessionNotStarted
 	}
+	return listObservedPeers(ctx, peers, srv.ListPeer)
+}
+
+func listObservedPeers(ctx context.Context, peers map[string]*bgp.PeerStatus, list func(context.Context, *gobgpapi.ListPeerRequest, func(*gobgpapi.Peer)) error) error {
 	visit := func(p *gobgpapi.Peer) {
 		addr := canonicalPeerAddr(p.GetState().GetNeighborAddress())
 		if _, wanted := peers[addr]; wanted {
@@ -51,18 +55,18 @@ func (s *Session) ObservedPeers(ctx context.Context, peers map[string]*bgp.PeerS
 		}
 	}
 	if len(peers) > bgp.PeerFilterLimit {
-		return srv.ListPeer(ctx, &gobgpapi.ListPeerRequest{}, visit)
+		return list(ctx, &gobgpapi.ListPeerRequest{}, visit)
 	}
 	for addr := range peers {
 		req := &gobgpapi.ListPeerRequest{Address: addr}
-		if err := srv.ListPeer(ctx, req, visit); err != nil {
+		if err := list(ctx, req, visit); err != nil {
 			return err
 		}
 		// GoBGP compares the original spelling. A mapped IPv4 peer
 		// has a different filter even though it shares the grant.
 		if ip, err := netip.ParseAddr(addr); err == nil && ip.Is4() && peers[addr] == nil {
 			req.Address = netip.AddrFrom16(ip.As16()).String()
-			if err := srv.ListPeer(ctx, req, visit); err != nil {
+			if err := list(ctx, req, visit); err != nil {
 				return err
 			}
 		}
