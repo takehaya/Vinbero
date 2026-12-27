@@ -153,18 +153,19 @@ external writes after that are checked at the final map operation.
 
 ## Grants at a glance
 
-Registration is one statement: the capabilities, the scope and the behavior claims the plugin
-gets. This table lists them together; the sections below give each one in full.
+Registration asks for the capabilities, the scope, the behavior claims and the other grants the
+plugin gets. This table lists them together; a row whose first column is a capability is the value
+passed to `--capability`, and the sections below give each one in full.
 
 | capability or grant | CLI flag | what the plugin can then do | example | section |
 |---|---|---|---|---|
-| `headend` | `--capability headend`, `--headend-prefix`, `--headend-v4-slot` / `--headend-v6-slot`, `--vrf` | declare headend encap entries inside the granted prefixes and VRFs | `cplane-service-chain` | [Failover for a headend](#failover-for-a-headend) |
+| `headend` | `--capability headend`, `--headend-prefix`, `--headend-v4-slot` / `--headend-v6-slot`, `--vrf` | declare headend encap entries inside the granted prefixes and VRFs | `cplane-service-chain` | [Failover for a headend](#failover-for-a-headend), [Headend VRFs and prefixes](#headend-vrfs-and-prefixes) |
 | path failover | `--probe-dst` | declare one to eight probed paths per prefix and switch between them | `cplane-service-chain` | [Failover for a headend](#failover-for-a-headend) |
-| `advertise` | `--capability advertise`, `--vrf`, `--locator`, `--advertise-prefix`, `--behavior` | originate VPN and IPv6 unicast routes | `cplane-custom-behavior` | [How the host accepts an ADVERTISE declaration](#how-the-host-accepts-an-advertise-declaration) |
-| `local_sid` | `--capability local_sid`, `--locator`, `--endpoint-slot`, `--vrf` | allocate SIDs from a locator and point them at its own slot | `cplane-custom-behavior` | [Local SIDs and daemon restart](#local-sids-and-daemon-restart) |
-| `map` | `--capability map`, `--map <map>:<slot>/<name>`, `--endpoint-slot` or `--headend-v4-slot` | replace the entries of a private XDP map | `cplane-l4lb` | [Populate a private XDP map](#populate-a-private-xdp-map) |
+| `advertise` | `--capability advertise`, `--vrf`, `--locator`, `--advertise-prefix` | originate VPN and IPv6 unicast routes | `cplane-custom-behavior` | [How the host accepts an ADVERTISE declaration](#how-the-host-accepts-an-advertise-declaration) |
+| `local_sid` | `--capability local_sid`, `--locator`, `--endpoint-slot`, `--vrf` | allocate SIDs from a locator and point them at its own slot | `cplane-custom-behavior` | [Local SIDs and daemon restart](#local-sids-and-daemon-restart), [The data plane boundary and aux](#the-data-plane-boundary-and-aux) |
+| `map` | `--capability map`, `--map <map>:<slot>/<name>`, `--endpoint-slot`, `--headend-v4-slot` or `--headend-v6-slot` | replace the entries of a private XDP map | `cplane-l4lb` | [Populate a private XDP map](#populate-a-private-xdp-map) |
 | `sr_policy` | `--capability sr_policy`, `--sr-policy-color`, `--sr-policy-endpoint`, `--sr-policy-max-preference` | declare transport candidates per color and endpoint | `cplane-color-steer` | [Select a transport path by color](#select-a-transport-path-by-color) |
-| `mup` | `--capability mup` (with `headend`) | declare MUP uplinks in a composition | `cplane-route-composition` | [Per-group declarations](#per-group-declarations) |
+| `mup` | `--capability mup` (with `headend`) | declare MUP uplinks in a composition | `cplane-route-composition` | [MUP and EVPN forwarding and what stays in the daemon](#mup-and-evpn-forwarding-and-what-stays-in-the-daemon) |
 | `evpn` | `--capability evpn` | declare per-MAC forwarding and flood peers in a bridge domain | `cplane-evpn-imet` | [MUP and EVPN forwarding and what stays in the daemon](#mup-and-evpn-forwarding-and-what-stays-in-the-daemon) |
 | `publish` | `--capability publish` | replace the key and value pairs under its own name | `cplane-custom-behavior` | [Reading values published by a plugin](#reading-values-published-by-a-plugin) |
 | host state | `--observe link:`, `--observe route:`, `--observe peer:` | read a link, a kernel route or a BGP session | `cplane-anycast` | [Observing a local service](#observing-a-local-service) |
@@ -172,7 +173,7 @@ gets. This table lists them together; the sections below give each one in full.
 | behavior claim | `--behavior` | receive the routes that carry that codepoint, and advertise with it | `cplane-custom-behavior` | [Behavior claims](#behavior-claims) |
 | input policy | `--input-policy` | choose, per context, which routes arrive; required for groups and composition | `cplane-custom-behavior` | [Limits of the input policy](#limits-of-the-input-policy) |
 | `ls` input | `--family ls` and a grant naming peers | read the BGP-LS topology | `cplane-srpce` | [BGP-LS topology input](#bgp-ls-topology-input) |
-| other grants | `--prefix-sid-sub-sub-tlv`, `--large-community-admin`, `--opaque-family`, `--tick-ms` | attach sub-sub-TLVs, originate large communities or opaque families, receive ticks | `cplane-opaque-session` | [Scope](#scope) |
+| other grants | `--prefix-sid-sub-sub-tlv`, `--large-community-admin`, `--opaque-family`, `--tick-ms` | attach a sub-sub-TLV or a large community, originate an opaque family, receive ticks | `custom-bgp-opaque`, `cplane-anycast` | none |
 
 ## Operation
 
@@ -190,7 +191,7 @@ vinbero plugin cplane unregister --name route-audit
 This example builds in the repository root and registers with a daemon on which BGP peers and the EVPN family are configured separately.
 It grants no write capabilities, observes routes, and logs them.
 Registering a new module under the same name replaces it.
-The lifecycle section gives the conditions under which a writing plugin's existing state can be kept; a lossless switch is not guaranteed in every case.
+[Lifecycle](#lifecycle) gives the conditions under which a writing plugin's existing state can be kept; a lossless switch is not guaranteed in every case.
 
 The default backend for registration is native.
 Without `--wasm`, the native implementation ID is `--name` and the version is the daemon catalog's version.
@@ -434,8 +435,9 @@ SIDs, so this match is done in the apply path, which knows the owner's live SID 
 The host refuses a declaration naming a SID if the plugin lacks the `local_sid` capability
 or the daemon cannot allocate SIDs. It also refuses a declaration naming a VRF if the daemon
 has no source of VRF bindings. Otherwise a route naming a SID the plugin has yet to
-allocate waits for its next local SID declaration. Why the next hop and the segments within a grant are not constrained is summarized in the next
-section.
+allocate waits for its next local SID declaration. Why the next hop and the segments within a grant
+are not constrained is summarized in [What scope constrains and what is free within a
+grant](#what-scope-constrains-and-what-is-free-within-a-grant).
 
 ### How the host accepts an ADVERTISE declaration
 
@@ -663,9 +665,9 @@ set is lost on a session restart and is rebuilt from the plugin's declarations. 
 local SIDs with the store disabled or from before the inventory was introduced are described in
 the known limitations section.
 
-A manifest records a format version: 2 for a plain registration, 3 with an input policy, 4 for
-native, and up to 9 once the later fields (SR Policy, probes, host grants, maps, publications) are
-present. A daemon refuses a version it does not write, so such a plugin stays unrestored. Scope is
+A manifest records a format version: 2 for a plain registration, and the highest that applies of 3
+(input policy), 4 (native), 5 (SR Policy), 6 (probes), 7 (host grants), 8 (maps) and 9
+(publications). A daemon refuses a version it does not write, so such a plugin stays unrestored. Scope is
 authorization information, so restoring a version 1
 manifest without scope (written by a build before scope was introduced) with an empty scope
 would delete at boot the forwarding state that plugin wrote. So version 1 is refused at restore,
@@ -1195,20 +1197,22 @@ If GoBGP or the host discards a malformed LS attribute, the plugin still receive
 ### Limits of the input policy
 
 The host checks the input policy at registration, and a value outside these bounds refuses the
-whole registration as `INVALID_ARGUMENT`.
+whole registration as `INVALID_ARGUMENT`. A context is the unit that decides which routes the
+plugin sees, and each one carries input grants with its route targets, peers and prefixes.
 
 | item | bound |
 |---|---|
 | contexts | at most 64, each name unique and at most 63 bytes |
-| grants per context | 1 to 64 |
+| input grants per context | 1 to 64 |
 | families per grant | 1 to 8, each one the registration subscribes to |
 | route targets, peers and prefixes per grant | at most 128 each |
 | `max_paths` | default 4096, at most 65536 |
-| `max_batch_events` | 0 (the default), 1, or 2 to 16 |
+| `max_batch_events` | 0 (the default) or 1, each event in a batch of its own; 2 to 16 group that many |
 | `stale_seconds` | 0 (5 seconds) or 1 to 30; only 0 under `STRICT` |
 
 Which lists a grant needs follows its family. An RT-based family (vpnv4, vpnv6, evpn or an opaque
-family with an RD) needs route targets. A unicast family needs peers and prefixes. `ls` and a
+family with an RD) needs route targets. A unicast family needs peers and prefixes and no route
+targets. `ls` and a
 non-RD opaque family need peers and neither route targets nor prefixes.
 
 ### Source withdrawal
@@ -1797,7 +1801,8 @@ writes and no advertisements. Such a declaration does not become a full apply ev
 starts, after input loss, or after applying the output failed partway), it applies without
 this shortcut. Nor does it take the shortcut when an ADVERTISE declaration was applied after
 that composition: declaring the composition again takes the routes back from it (see the
-re-derivation for VRF bindings below).
+re-derivation for VRF bindings in [What scope constrains and what is free within a
+grant](#what-scope-constrains-and-what-is-free-within-a-grant)).
 
 A full apply is done in the following cases. It scans the owner map to find the entries the
 owner holds, prunes entries not in the declaration and keys in a form that does not appear
@@ -2480,19 +2485,20 @@ Partial failures each leave the following.
 ### What happens to each output
 
 One table for the five events an operator meets. A plugin without an input policy keeps every
-output through a recoverable trap, because the recreated instance converges from a replay; the trap
-column below is for a plugin with one, where an output that names no sources is deleted.
+output through a recoverable trap, because the recreated instance converges from a replay; its row
+is the first one. For a plugin with an input policy, a recoverable trap deletes the outputs that
+name no sources, except map declarations and SR Policies, and keeps the groups for the replay.
 
 | output | trap | input loss | re-registration | unregister | daemon restart |
 |---|---|---|---|---|---|
-| headend entry of a full set | kept; the new instance declares it again | not applicable | kept until the new declaration leaves it out, at most 5 seconds or T_stale | deleted after the advertisements and before the local SIDs | kept with `pin_maps` and graceful restart; the hold ends at settlement |
+| headend entry of a full set | kept; the new instance declares it again | none: a plugin without an input policy has no input loss, and a queue overflow is repaired by a snapshot replay | kept until the new declaration leaves it out, at most 5 seconds or T_stale | deleted after the advertisements and before the local SIDs | kept with `pin_maps` and graceful restart; the hold ends at settlement |
 | group with a key | kept; a group the replay has not reached goes after T_stale under `KEEP`, at once under `REMOVE` and `STRICT` | `KEEP`: affected groups forward for T_stale, then go; `REMOVE`: affected groups go at once; `STRICT`: every group goes at once | inherited with its sources if the registration is unchanged; otherwise kept until `groups_complete` or the deadline | deleted | kept as a restored group only for a plugin the store marks as having declared keyed groups |
 | composition: headend, MUP uplink, EVPN FDB entry and peer | deleted with the other outputs that name no sources, and declared again in the replay | deleted under all three modes; an EVPN entry kept from before a restart waits for its deadline under `KEEP` | kept until a composition declares it or the deadline | deleted | EVPN entries kept with graceful restart; the headend only as restored groups; MUP uplinks not restored |
 | advertisement | deleted | withdrawn under `KEEP`, deleted at once under `REMOVE` and `STRICT` | kept until a set or a composition declares it or the deadline; withdrawn at registration if the new scope or claim does not allow it | withdrawn first | not restored; the declarations advertise again |
 | SR Policy candidate | kept until the replacement declares its set or the deadline | removed by the input cleanup | kept until an accepted set or the deadline | removed | not restored |
 | local SID | deleted after the groups | released after every other deletion | kept in scope and taken over in place; removed if not declared within the hold | deleted last | restored from the inventory and taken over in place |
-| private map declaration | kept; a replacement must restate it before the deadline | declared and held rows removed after the dispatch entries and local SIDs | a replacement must restate each inherited map before the deadline | removed after the dispatch entries and local SIDs | not restored; the host reads the map and replaces differing rows |
-| published set | `stale` until the next declaration | cleared when the host stops the plugin | kept for at most 5 seconds or T_stale, then `pending` | `absent` | `pending`; only the registration survives |
+| private map declaration | kept; a replacement must restate it before the deadline | on strict input loss, declared and held rows removed after the dispatch entries and local SIDs | a replacement must restate each inherited map before the deadline | removed after the dispatch entries and local SIDs | not restored; when the plugin declares again, the host reads the map and writes only the difference |
+| published set | `stale` until the next declaration | `pending`: the cleanup clears the set | kept for at most 5 seconds or T_stale, then `pending` | `absent` | `pending`; only the registration survives |
 
 ### Registering a running plugin again
 
@@ -2899,10 +2905,10 @@ daemon run. With or without persistence, the data plane half's program has to be
 
 ## Quotas and limits
 
-A quota bounds the state one plugin may hold and a limit bounds what it may cost to run. Both are
-per plugin, a zero field takes the default, and a negative quota means no bound. The host refuses
-a declaration that would exceed a quota and reports the refusal; it does not evict what is already
-there.
+A quota bounds the state one plugin may hold and a limit bounds the resources it may use. Both are
+per plugin, a zero field takes the default, a negative quota means no bound, and a negative limit
+takes the default. The host refuses a declaration that would exceed a quota and reports the refusal;
+it does not evict what is already there.
 
 | setting | default | bounds |
 |---|---|---|
@@ -2922,12 +2928,15 @@ there.
 
 Some limits are not settings. One declaration holds 4,096 to 131,072 entries and is bounded in
 decoded size as described in [the registration as seen by a plugin](#the-registration-as-seen-by-a-plugin).
-All plugins together can hold 1,024 ECMP groups on the node. One publication topic holds 65,536
-keys. The input policy has its own bounds ([Limits of the input policy](#limits-of-the-input-policy)).
+All plugins together can hold 1,024 ECMP groups on the node, including groups pending removal.
+One publication topic holds 65,536 keys even with a higher quota. Entries kept only for graceful
+restart are exempt from `quotas.max_headend_entries`. The input policy has its own bounds
+([Limits of the input policy](#limits-of-the-input-policy)).
 
 ## Known limitations
 
-The full apply described above is where a drift between leases or the record and the entries is
+The full apply of [Incremental headend apply](#incremental-headend-apply) is where a drift
+between leases or the record and the entries is
 caught, so it has not been removed; in exchange, entries changed outside the host remain until the
 next one. Its interval can be changed with the reconciler's `SetFullApplyInterval`, but it is not a
 daemon setting. Even incrementally the host decodes every entry and checks scope, normalization,

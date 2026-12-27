@@ -4,7 +4,7 @@ Vinbero の control plane を、稼働中の daemon へ WASM module をロード
 経路の選択や合成などの処理を追加、更新するときに、daemon の再ビルドや再起動を必要としません。
 data plane plugin が packet の処理を eBPF で拡張し、control plane plugin は BGP event から必要な転送状態、local SID、広告を宣言します。
 登録時には ABI と権限を検査し、WASM の出力は host が capability と scope の範囲に制限します。
-eBPF 側は operator が review した semi-trusted な artifact が前提で、検査は best-effort です (data plane 境界の節)。
+eBPF 側は operator が review した semi-trusted な artifact を前提とし、検査は best-effort です ([data plane 境界と aux](#data-plane-境界と-aux))。
 
 同じ Go controller を daemon に静的リンクし、native backend から使うこともできます。
 CLI は `--wasm` を省略すると native を選びますが、新しい native の実装を追加するには daemon の再ビルドが必要です。
@@ -13,7 +13,7 @@ WASM と native の共通化は処理本体を二重に保守しないための�
 
 ## 何のためにあるか
 
-オペレータが独自の SRv6 endpoint behavior を持ち込み、ネットワークとして
+operator が独自の SRv6 endpoint behavior を持ち込み、ネットワークとして
 機能する状態までを plugin だけで完結させることが目標です。
 
 1. 転送は data plane plugin が endpoint slot に実装します。これは既存の
@@ -147,18 +147,18 @@ BPF owner 検査を使います。lease が無い pinned / RPC entry の owner �
 
 ## grant の一覧
 
-登録は 1 つの表明です。plugin が得る capability、scope、behavior claim をまとめて書きます。
-次の表にそれらを並べ、各節で詳しく述べます。
+登録では、plugin が得る capability、scope、behavior claim とその他の grant をまとめて指定します。
+次の表にそれらを並べます。1 列目が capability の行は `--capability` に渡す値で、各節で詳しく述べます。
 
 | capability または grant | CLI flag | plugin にできること | 例 | 節 |
 |---|---|---|---|---|
-| `headend` | `--capability headend`、`--headend-prefix`、`--headend-v4-slot` / `--headend-v6-slot`、`--vrf` | 許可された prefix と VRF の中で headend の encap entry を宣言する | `cplane-service-chain` | [headend の経路の切り替え](#headend-の経路の切り替え) |
+| `headend` | `--capability headend`、`--headend-prefix`、`--headend-v4-slot` / `--headend-v6-slot`、`--vrf` | 許可された prefix と VRF の中で headend の encap entry を宣言する | `cplane-service-chain` | [headend の経路の切り替え](#headend-の経路の切り替え)、[headend の VRF と prefix](#headend-の-vrf-と-prefix) |
 | path の切り替え | `--probe-dst` | prefix ごとに probe する 1 から 8 個の path を宣言し、切り替える | `cplane-service-chain` | [headend の経路の切り替え](#headend-の経路の切り替え) |
-| `advertise` | `--capability advertise`、`--vrf`、`--locator`、`--advertise-prefix`、`--behavior` | VPN と IPv6 unicast の経路を originate する | `cplane-custom-behavior` | [ADVERTISE の宣言を受け付ける単位](#advertise-の宣言を受け付ける単位) |
-| `local_sid` | `--capability local_sid`、`--locator`、`--endpoint-slot`、`--vrf` | locator から SID を確保し、自分の slot に向ける | `cplane-custom-behavior` | [local SID と daemon 再起動](#local-sid-と-daemon-再起動) |
-| `map` | `--capability map`、`--map <map>:<slot>/<名前>`、`--endpoint-slot` または `--headend-v4-slot` | 自分の XDP map の entry を入れ替える | `cplane-l4lb` | [XDP program の map に書き込む](#xdp-program-の-map-に書き込む) |
+| `advertise` | `--capability advertise`、`--vrf`、`--locator`、`--advertise-prefix` | VPN と IPv6 unicast の経路を originate する | `cplane-custom-behavior` | [ADVERTISE の宣言を受け付ける単位](#advertise-の宣言を受け付ける単位) |
+| `local_sid` | `--capability local_sid`、`--locator`、`--endpoint-slot`、`--vrf` | locator から SID を確保し、自分の slot に向ける | `cplane-custom-behavior` | [local SID と daemon 再起動](#local-sid-と-daemon-再起動)、[data plane 境界と aux](#data-plane-境界と-aux) |
+| `map` | `--capability map`、`--map <map>:<slot>/<名前>`、`--endpoint-slot`、`--headend-v4-slot` または `--headend-v6-slot` | 自分の XDP map の entry を入れ替える | `cplane-l4lb` | [XDP program の map に書き込む](#xdp-program-の-map-に書き込む) |
 | `sr_policy` | `--capability sr_policy`、`--sr-policy-color`、`--sr-policy-endpoint`、`--sr-policy-max-preference` | color と endpoint ごとに transport の candidate を宣言する | `cplane-color-steer` | [color で transport path を選ぶ](#color-で-transport-path-を選ぶ) |
-| `mup` | `--capability mup` (`headend` も要る) | composition の中で MUP の uplink を宣言する | `cplane-route-composition` | [group 単位の宣言](#group-単位の宣言) |
+| `mup` | `--capability mup` (`headend` も要る) | composition の中で MUP の uplink を宣言する | `cplane-route-composition` | [MUP と EVPN の転送と daemon に残るもの](#mup-と-evpn-の転送と-daemon-に残るもの) |
 | `evpn` | `--capability evpn` | bridge domain の中で MAC ごとの転送先と flood の相手を宣言する | `cplane-evpn-imet` | [MUP と EVPN の転送と daemon に残るもの](#mup-と-evpn-の転送と-daemon-に残るもの) |
 | `publish` | `--capability publish` | 自分の名前の下の key と値の組を入れ替える | `cplane-custom-behavior` | [plugin の公開値を読む](#plugin-の公開値を読む) |
 | host の状態 | `--observe link:`、`--observe route:`、`--observe peer:` | link、kernel の経路、BGP session を読む | `cplane-anycast` | [ローカルのサービスを観測する](#ローカルのサービスを観測する) |
@@ -166,7 +166,7 @@ BPF owner 検査を使います。lease が無い pinned / RPC entry の owner �
 | behavior claim | `--behavior` | その codepoint を載せた経路を受け取り、その codepoint で広告する | `cplane-custom-behavior` | [behavior の claim](#behavior-の-claim) |
 | input policy | `--input-policy` | context ごとに届く経路を選ぶ。group と composition には必須 | `cplane-custom-behavior` | [input policy の制限](#input-policy-の制限) |
 | `ls` の入力 | `--family ls` と peer を挙げた grant | BGP-LS の topology を読む | `cplane-srpce` | [BGP-LS の topology を受け取る](#bgp-ls-の-topology-を受け取る) |
-| その他の grant | `--prefix-sid-sub-sub-tlv`、`--large-community-admin`、`--opaque-family`、`--tick-ms` | sub-sub-TLV を付け、large community や opaque family を originate し、tick を受ける | `cplane-opaque-session` | [scope](#scope) |
+| その他の grant | `--prefix-sid-sub-sub-tlv`、`--large-community-admin`、`--opaque-family`、`--tick-ms` | sub-sub-TLV や large community を付け、opaque family を originate し、tick を受ける | `custom-bgp-opaque`、`cplane-anycast` | なし |
 
 ## 運用
 
@@ -184,7 +184,7 @@ vinbero plugin cplane unregister --name route-audit
 これは repository root で build し、BGP peer と EVPN family が別途設定された daemon に登録する例です。
 書き込み capability を与えず、経路を観測して log に出します。
 同じ名前で新しい module を登録すると置換になります。
-書き込みを行う plugin の既存状態を保持できる条件は lifecycle の節に従い、切替中の無損失を一律には保証しません。
+書き込みを行う plugin の既存状態を保持できる条件は [lifecycle](#lifecycle) に従い、切り替え中に転送が落ちないことは一律には保証しません。
 
 登録の既定 backend は native です。
 `--wasm` を指定しない場合、native の実装 ID は `--name`、version は daemon の catalog の版を使います。
@@ -427,7 +427,7 @@ auto-exporter や operator の service SID も同一 locator 内に確保され�
 plugin が `local_sid` capability を持たないか、daemon が SID を確保できない構成なら、
 host は SID を指定した宣言を拒否します。daemon に VRF の binding の参照先がない場合も、
 VRF を指定した宣言を拒否します。SID を確保できる構成と権限があれば、まだ確保していない SID については、
-plugin が次に local SID の宣言を適用した時点で照合し直します。next hop や grant 内の segment を縛らない理由は、次の節でまとめます。
+plugin が次に local SID の宣言を適用した時点で照合し直します。next hop や grant 内の segment を縛らない理由は [scope が縛る軸と grant 内の自由](#scope-が縛る軸と-grant-内の自由) にまとめます。
 
 ### ADVERTISE の宣言を受け付ける単位
 
@@ -652,9 +652,10 @@ store 有効時は SID inventory が guest より先に live 集合へ復元さ�
 session の再起動で失われ、plugin の宣言から作り直します。store 無効時や inventory
 導入前の local SID の制約は、既知の限界の節に記載しています。
 
-manifest の format version は、素の登録なら 2、input policy を持つ登録なら 3、native なら 4 で、
-SR Policy、probe、host grant、map、公開値の項目が加わると 9 まで上がります。daemon は自分が書かない
-version を拒否するので、その plugin は unrestored のまま残ります。scope は認可情報なので、scope を持たない
+manifest の format version は、当てはまる項目のうち最も高い値です。何も当てはまらなければ 2、
+input policy なら 3、native なら 4、SR Policy なら 5、probe なら 6、host grant なら 7、map なら 8、
+公開値なら 9 です。daemon は
+自分が書かない version を拒否するので、その plugin は unrestored のまま残ります。scope は認可情報なので、scope を持たない
 version 1 の manifest (scope 導入前の build が書いたもの) を空 scope で restore
 すると、その plugin が書いた転送状態を boot 時に消してしまいます。そこで version 1 は
 restore を拒否し、状態を pinned のまま残して plugin を unrestored に落とします。
@@ -968,7 +969,7 @@ service SID として自分の owner で install します。plugin が同じ pr
 
 ## 広告の所有権
 
-lease は plugin どうしの所有権を調停します。その下にもう 1 枚あり、gobgp
+lease は plugin どうしの所有権を調停します。その下にもう 1 つの仕組みがあり、gobgp
 session は 1 つの NLRI につき local path を 1 本しか持たないので、経路を
 出した producer を記録します。plugin ごとに別の producer 名を与えるので、
 lease と producer は失敗の仕方が違います。lease 衝突は何も送る前に拒否され、
@@ -1164,20 +1165,21 @@ GoBGP または host が壊れた LS 属性を破棄した場合も、plugin に
 ### input policy の制限
 
 host は登録時に input policy を検査し、次の範囲を外れた値があれば登録全体を
-`INVALID_ARGUMENT` で拒否します。
+`INVALID_ARGUMENT` で拒否します。context は plugin に届く経路を決める単位で、route target、
+peer、prefix の input grant を 1 つ以上持ちます。
 
 | 項目 | 範囲 |
 |---|---|
 | context | 64 個まで。名前は一意で 63 byte まで |
-| context ごとの grant | 1 から 64 |
+| context ごとの input grant | 1 から 64 |
 | grant ごとの family | 1 から 8。すべて登録が購読する family |
 | grant ごとの route target、peer、prefix | それぞれ 128 件まで |
 | `max_paths` | 既定 4096、最大 65536 |
-| `max_batch_events` | 0 (既定)、1、または 2 から 16 |
+| `max_batch_events` | 0 (既定) か 1。どちらも 1 件ずつ batch にする。2 から 16 でその件数ずつまとめる |
 | `stale_seconds` | 0 (5 秒) または 1 から 30。`STRICT` では 0 のみ |
 
 grant に必要な list は family で決まります。RT を使う family (vpnv4、vpnv6、evpn、RD を持つ
-opaque family) には route target が要ります。unicast の family には peer と prefix が要ります。
+opaque family) には route target が要ります。unicast の family には peer と prefix が要り、route target は指定できません。
 `ls` と RD を持たない opaque family には peer が要り、route target と prefix は指定できません。
 
 ### source の取り下げ
@@ -1771,7 +1773,8 @@ lease の検査も、map への書き込みも広告もしません。この宣�
 (instance の開始の後、入力を失った後、出力の適用が途中で失敗した後) は、
 この省略をせずに apply します。その composition の後に ADVERTISE の宣言を
 適用したときも省略しません。composition を宣言し直すと経路を ADVERTISE
-から取り戻すためです (後述の VRF binding による再導出を参照)。
+から取り戻すためです (VRF binding による再導出は
+[scope が縛る軸と grant 内の自由](#scope-が縛る軸と-grant-内の自由) にあります)。
 
 次の場合は全量 apply にします。owner map を走査して owner が持つ entry を
 求め、宣言に無い entry と、一覧に出ない形の key を prune し、宣言した全
@@ -2083,7 +2086,7 @@ unregister、宣言から名前を外す)、その address は locator に返り
 auto の範囲を一周したときと、daemon の再起動の後 (位置は範囲の先頭から始まります) には、
 外した address が別の VRF の SID になり、withdraw をまだ処理していない相手の packet がそこへ
 decap されることがあります。これは既知の制約です。`settings.sid_hold_time_sec` を設定すると、消した plugin の SID の
-address は、plugin 名、SID 名、decap VRF に対してその間だけ保持され、ほかの誰も確保できません。保持が再起動をまたぐのは
+address は、plugin 名、SID 名、decap VRF ごとにその秒数だけ保持され、ほかの誰も確保できません。保持が再起動をまたぐのは
 `settings.pin_maps` が有効なときだけです。store が有効なら、handover で SID を移せば
 避けられます。store が無効なときは、SID に別の名前を付けられる plugin なら避けられます。scope に
 新しい VRF を加えてから新しい名前で宣言し、経路が移ってから古い名前と古い VRF を外します。
@@ -2182,7 +2185,7 @@ aux の bytes か decap の VRF を持つ宣言への置き換えは、そのた
 超えると、足りない分の宣言は失敗し、古い組のまま
 残ります。再起動の直後に inventory から読んだまま、plugin がまだ宣言し直していない SID は、
 これまでどおり entry を消して作り直します。locator、argument の長さ、CSID flavor のいずれかを変える宣言は、store が
-有効なときは上の decap VRF と同じように名前を新しい address へ handover し、無効なときは entry を
+有効なときは [data plane 境界と aux](#data-plane-境界と-aux) で述べた decap VRF のときと同じように名前を新しい address へ handover し、無効なときは entry を
 消して作り直します。
 entry が見つからないか、entry に owner の記録が無いときも作り直します。このときは、参照広告を
 withdraw しないまま作り直します。作り直しに失敗しても、store の有無にかかわらず SID は address を保ちます。次の宣言は参照広告を withdraw してから、同じ address に作り直します。再登録で scope から古い slot が外れた場合も置き換えにはなりません。plugin が宣言し直す前に、
@@ -2445,20 +2448,21 @@ module の変更だけで同じ設定の意味が変わる場合まで、観測�
 
 ### 出力ごとの扱い
 
-operator が出会う 5 つの出来事を 1 つの表にまとめます。input policy を持たない plugin は、
-復旧できる trap でもどの出力も残します。作り直した instance が replay から収束するためです。
-表の trap の列は input policy を持つ plugin の場合で、source を挙げない出力は消えます。
+operator が出会う 5 つの出来事を 1 つの表にまとめます。input policy を持たない plugin の行は
+1 行目で、復旧できる trap でもどの出力も残します。作り直した instance が replay から収束するためです。
+input policy を持つ plugin では、復旧できる trap は map の宣言と SR Policy を残し、group を replay のために
+残し、source を挙げないその他の出力を消します。
 
 | 出力 | trap | 入力の喪失 | 再登録 | 登録の解除 | daemon の再起動 |
 |---|---|---|---|---|---|
-| 全量宣言の headend entry | 残る。新しい instance が宣言し直す | 該当しない | 新しい宣言が外すまで残る。最長 5 秒か T_stale | 広告の後、local SID の前に消える | `pin_maps` と graceful restart で残る。保留は同期が決まると終わる |
+| 全量宣言の headend entry | 残る。新しい instance が宣言し直す | 無い。input policy を持たない plugin なので入力の喪失がなく、queue の溢れは snapshot replay で直す | 新しい宣言が外すまで残る。最長 5 秒か T_stale | 広告の後、local SID の前に消える | `pin_maps` と graceful restart で残る。保留は同期が決まると終わる |
 | key を持つ group | 残る。replay が届いていない group は `KEEP` なら T_stale の後に、`REMOVE` と `STRICT` ならすぐに消える | `KEEP`: 影響を受けた group は T_stale の間転送し、その後消える。`REMOVE`: すぐ消える。`STRICT`: すべての group がすぐ消える | 登録が変わっていなければ source ごと引き継ぐ。それ以外は `groups_complete` か期限まで残る | 消える | 前回の run で key を持つ group を宣言した印がある plugin だけ、復元した group として残る |
 | composition: headend、MUP の uplink、EVPN の FDB entry と peer | source を挙げないほかの出力と一緒に消え、replay で宣言し直す | 3 つのどれでも消える。再起動の前から残した EVPN の entry は `KEEP` なら期限まで待つ | composition が宣言するか期限が来るまで残る | 消える | EVPN の entry は graceful restart で残る。headend は復元した group としてだけ残る。MUP の uplink は戻らない |
 | 広告 | 消える | `KEEP` なら withdraw、`REMOVE` と `STRICT` ならすぐ消える | 集合か composition が宣言するか期限が来るまで残る。新しい scope か claim が許さない経路は登録時に withdraw する | 最初に withdraw する | 戻らない。宣言で広告し直す |
 | SR Policy の candidate | 差し替えの instance が集合を宣言するか期限が来るまで残る | 入力の cleanup で消える | 受け付けた集合か期限まで残る | 消える | 戻らない |
 | local SID | group の後に消える | ほかのすべてを消した後に解放する | scope の中なら残し、その場で引き継ぐ。保留の間に宣言しなければ消える | 最後に消える | inventory から戻し、その場で引き継ぐ |
-| XDP map の宣言 | 残る。差し替えの controller は期限までに宣言し直す | 宣言した行と保留した行は、dispatch の entry と local SID の後に消える | 差し替えの instance は引き継いだ map を期限までに宣言し直す | dispatch の entry と local SID の後に消える | 戻らない。host は map を読み、宣言と違う行を置き換える |
-| 公開値 | 次の宣言まで `stale` | plugin を host が止めると消える | 最長 5 秒か T_stale 残り、`pending` になる | `absent` になる | `pending`。残るのは登録だけ |
+| XDP map の宣言 | 残る。差し替えの controller は期限までに宣言し直す | `STRICT` で入力を失うと、宣言した行と保留した行を dispatch の entry と local SID の後に消す | 差し替えの instance は引き継いだ map を期限までに宣言し直す | dispatch の entry と local SID の後に消える | 戻らない。plugin が宣言し直すと、host は map を読み、差分だけを書く |
+| 公開値 | 次の宣言まで `stale` | `pending`。cleanup で集合が消える | 最長 5 秒か T_stale 残り、`pending` になる | `absent` になる | `pending`。残るのは登録だけ |
 
 ### 動いている plugin の再登録
 
@@ -2575,7 +2579,7 @@ input policy を持つ plugin を restore するとき、host は replay の前�
   inventory に残っている local SID も、新しい登録の scope に入るものは消さずに
   残し、plugin が同じ内容で宣言し直したときにその場で引き継ぎます (`adoptPinned`)。
   scope の外の headend と local SID はすぐに消します。広告と service entry は、
-  次の EVPN の entry を除いて、これまでどおり消します。
+  後述の EVPN の entry を除いて、これまでどおり消します。
 - plugin が宣言した group が復元した group の出力を挙げると、その
   出力を引き取ります。entry が同じなら map には書きません。
 - 復元した group と未引き継ぎの local SID は、graceful restart の同期が決まるまで
@@ -2618,7 +2622,7 @@ plugin の EVPN の entry を毎回すべて述べるので、印は要りませ
 daemon が再起動すると、peer は経路をまとめて送り直します。plugin の queue があふれ
 やすいのは、このときです。前回の run が残した出力 (headend、local SID、graceful restart で
 残した EVPN の entry) がある間に、queue があふれるか instance が trap したときの扱いは、
-`on_input_loss` で決まります。`KEEP` (既定) は上の期限まで残し、`REMOVE` と `STRICT` は、
+`on_input_loss` で決まります。`KEEP` (既定) は graceful restart の同期が決まってから 5 秒か T_stale の長いほうまで残し、`REMOVE` と `STRICT` は、
 source を挙げないほかの出力と一緒に、あるいは plugin のすべての出力と一緒にすぐ消します。
 
 - `KEEP` で残すのは、経路を読み直すまで、前回の出力がまだ正しいかどうかを判断できない
@@ -2729,7 +2733,7 @@ stateDiagram-v2
   だけ失敗し、かつ manifest の unlink 前だった状態です。running だった plugin は
   dead として registry に残り、unrestored だった plugin は unrestored のまま
   残ります。どちらも unregister を retry できます。restart は残った manifest で
-  restore をやり直し、その結果は上の unregister の flush の項と同じです。
+  restore をやり直し、その結果は [lifecycle](#lifecycle) の unregister の flush と同じです。
   unlink 後の失敗なら manifest は無いので未登録と同じです。
 
 restore 中に publish 後の persist 失敗が起きたときの二重表示は、instance が
@@ -2838,9 +2842,9 @@ store 無効時の SID 名は memory のみで保持し、address の安定性�
 
 ## quota と制限
 
-quota は 1 つの plugin が持てる状態を、制限は plugin を動かす費用を縛ります。どちらも plugin ごとで、
-0 の項目は既定値をとり、負の quota は上限なしを意味します。host は quota を超える宣言を拒否して
-理由を返し、すでにある状態を追い出しはしません。
+quota は 1 つの plugin が持てる状態を、制限は plugin が使える資源を縛ります。どちらも plugin ごとで、
+0 の項目は既定値をとり、負の quota は上限なし、負の制限は既定値を意味します。host は quota を超える
+宣言を拒否して理由を返し、すでにある状態を追い出しはしません。
 
 | 設定 | 既定値 | 縛るもの |
 |---|---|---|
@@ -2860,12 +2864,14 @@ quota は 1 つの plugin が持てる状態を、制限は plugin を動かす�
 
 設定ではない上限もあります。1 つの宣言が持てるのは 4,096 から 131,072 entry で、decode 後の
 大きさは [plugin から見た登録内容](#plugin-から見た登録内容) のとおりに縛られます。node 全体で
-plugin が持てる ECMP group は 1,024 個です。1 つの topic が持てる key は 65,536 件です。
-input policy には別の制限があります ([input policy の制限](#input-policy-の制限))。
+plugin が持てる ECMP group は、撤去待ちを含めて 1,024 個です。1 つの topic が持てる key は、
+quota を上げても 65,536 件です。graceful restart のためだけに残す entry は
+`quotas.max_headend_entries` の対象外です。input policy には別の制限があります
+([input policy の制限](#input-policy-の制限))。
 
 ## 既知の限界
 
-上に述べた全量 apply は、lease や記録と entry がずれたときにそれを捕まえる場所なので
+[headend の差分適用](#headend-の差分適用) の全量 apply は、lease や記録と entry がずれたときにそれを検出する仕組みなので
 消してはいません。その代わり、host の外で変えられた entry は次の全量 apply
 まで残ります。間隔は reconciler の `SetFullApplyInterval` で変えられますが、
 daemon の設定項目にはしていません。差分でも、host は宣言の全 entry を decode し、
@@ -3036,7 +3042,6 @@ Go SDK は `Observe` を設定したときだけ `OBSERVATION` の bit (1024) �
 ABI を直接実装する plugin も、この任意の export で同じ bit を返せば通知を受け取れます。
 host は `input_features` で同じ bit を返します。
 観測の grant を指定しなければ、どちらかがこの bit を返さない場合も ABI 1 のまま動作します。その場合、観測の event は届きません。
-`self` には capability の追加や operator による設定は不要です。
 `self` の購読には capability の追加や operator による設定は不要です。
 
 `PluginEvent.observation` には `PluginObservation` が入ります。
@@ -3202,7 +3207,7 @@ daemon に残り、plugin からは宣言できません。DF election のよう
 
 ## 開発の進め方
 
-変更は通常の pull request で main に入れます。次に足す候補は次のとおりです。
+変更は通常の pull request で main に入れます。追加の候補は次のとおりです。
 
 - Rust の SDK shim。
 - inventory 導入前の local SID と、再起動を跨ぐ広告の追跡。
