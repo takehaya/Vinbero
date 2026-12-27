@@ -19,6 +19,7 @@ const (
 	CustomBehavior         = "custom-behavior"
 	CustomCDplaneBehavior  = "custom-cdplane-behavior"
 	BGPObserver            = "bgp-observer"
+	SRPCE                  = "srpce"
 	MUPComposition         = "mup-composition"
 	MUPCompositionObserver = "mup-composition-observer"
 	ImplementationVersion  = "1"
@@ -38,7 +39,7 @@ func Lookup(id string) (Descriptor, bool) {
 	switch id {
 	case Anycast, ColorSteer, MUPComposition, CustomBehavior, CustomCDplaneBehavior, EVPNIMET:
 		return Descriptor{ID: id, Version: ImplementationVersion, Identity: identity, Write: true}, true
-	case MUPCompositionObserver, BGPObserver:
+	case MUPCompositionObserver, BGPObserver, SRPCE:
 		return Descriptor{ID: id, Version: ImplementationVersion, Identity: identity}, true
 	}
 	if ext, ok := extensions[id]; ok {

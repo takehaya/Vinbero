@@ -65,7 +65,7 @@ The host enforces `FeatureLocalSIDArgument` (parameterized local SIDs and SID St
 Grants are information, not authority.
 The host checks every declaration against the registration whatever the plugin does with them, so a plugin that misreads its grants loses declarations but gains nothing.
 They are fixed for the instance; a new registration starts a new instance.
-In `Grants`, an empty list means nothing was granted on that axis, except `Families`, where it means every family.
+In `Grants`, an empty list means nothing was granted on that axis, except `Families`, where it means the default families plus `ls` if granted.
 Report a configured value that contradicts the grants from `Configure`: the registration then fails with that message instead of starting a plugin whose declarations are refused.
 
 The accessor imports the read-only `vinbero.grants` host function.
@@ -387,6 +387,20 @@ map to one forwarding key; selection belongs to the plugin and must be independe
 of map iteration order. See the example's
 [`headendEntries`](customcontroller/controller.go) in the shared controller for a deterministic
 selection policy and its handling of local SID and advertisement retries.
+
+## BGP-LS input
+
+Check `cplane.FeatureLS` (8192) and decode the input envelope in `Configure`.
+For each `ls` event use `Route.BGPKey()` to remove the prior path, including on a withdrawal or a failed replacement.
+Call `gobgppath.DecodeLS(route)` on announcements.
+It returns an owned `LSPath` for Node, Link, IPv4 Prefix, IPv6 Prefix and SRv6 SID NLRIs.
+
+`Attributes` gives the IGP, TE and prefix metrics, SR algorithms, the endpoint behavior and algorithm of the advertised SID, and End.X SIDs.
+A nil metric is missing, while zero is a valid cost.
+An unknown TLV leaves the key intact.
+When `DecodeLS` detects a malformed LS attribute, it sets `Attributes.Discarded` to true, clears the attribute fields and keeps the NLRI.
+If GoBGP or the host already discarded the attribute, `DecodeLS` receives no LS attribute and leaves the flag false.
+Use the [srpce example](../../examples/cplane-srpce/README.md) to compute paths after replay.
 
 ## Reading the GoBGP packet model
 

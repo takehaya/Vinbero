@@ -10,13 +10,13 @@ import (
 )
 
 // DeliverableFamilies is the one list of families whose routes reach route
-// consumers: the seven built-in families the session turns into route
+// consumers: the eight built-in families the session turns into route
 // events, then the registered opaque families by name. ipv4_unicast is
 // negotiated with peers only, so it is not in it.
 func TestDeliverableFamilies(t *testing.T) {
 	builtin := []bgp.Family{
 		bgp.FamilyVPNv4, bgp.FamilyVPNv6, bgp.FamilyIPv6Unicast, bgp.FamilySRPolicyIPv6,
-		bgp.FamilyEVPN, bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6,
+		bgp.FamilyEVPN, bgp.FamilyMUPIPv4, bgp.FamilyMUPIPv6, bgp.FamilyLS,
 	}
 	got := bgp.DeliverableFamilies()
 	if !slices.Equal(got, builtin) {

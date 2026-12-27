@@ -11,6 +11,8 @@ The policy defines named contexts and grants by family, route target, peer, and 
 VPN, EVPN, MUP and opaque families with an RD require explicit route targets.
 Opaque families without an RD require peers and forbid route targets and prefixes.
 Both `ipv6_unicast` and `sr_policy_ipv6` require peers and prefixes and forbid route targets.
+The `ls` family requires an explicit peer grant and forbids route targets and route prefixes, including for Prefix NLRIs.
+Use [`gobgppath.DecodeLS`](go/cplane/README.md#bgp-ls-input) for the topology.
 Plugins cannot subscribe to `ipv4_unicast`.
 
 A grant prefix must contain the whole route prefix. For SR Policy the host uses the endpoint as a /128.

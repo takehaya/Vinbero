@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/config"
 	"github.com/takehaya/vinbero/pkg/netresource"
 	"github.com/takehaya/vinbero/pkg/server"
@@ -375,7 +376,20 @@ func TestSavedBindings_RefusesBadRecords(t *testing.T) {
 // pending, a change of another family saves it again, and RemoveFamily
 // removes it.
 func TestBindingRestart_KeepsAFamilyTheConfigNoLongerHas(t *testing.T) {
-	const gone = "zz_gone_opaque"
+	testPendingBindingFamily(t, "zz_gone_opaque")
+}
+
+func TestLSLegacyOpaqueBinding(t *testing.T) {
+	// A daemon without BGP could save a binding for an opaque family
+	// named ls before that name was reserved for BGP-LS.
+	testPendingBindingFamily(t, "ls")
+	if err := vrfbgp.ValidateFamily("ls"); err == nil {
+		t.Fatal("accepted BGP-LS in a new VRF binding")
+	}
+}
+
+func testPendingBindingFamily(t *testing.T, gone string) {
+	t.Helper()
 	_, path := resourceManagerAt(t, `{"vrfs":[],"bridges":[],"runtime_vrf_bindings":[{"vrf_name":"a","rd":"65000:1","import_rts":["65000:7"],"export_rts":["65000:7"],`+
 		`"families":{"`+gone+`":{"route_targets":[{"rt":"65000:7","direction":"both"}]}}}]}`)
 	n, err := bootBindings(path, config.VRFsConfig{}, nil)
@@ -394,7 +408,7 @@ func TestBindingRestart_KeepsAFamilyTheConfigNoLongerHas(t *testing.T) {
 	if _, err := n.srv.AddFamily(ctx, connect.NewRequest(&v1.AddFamilyRequest{VrfName: "a", Family: "vpnv4"})); err != nil {
 		t.Fatalf("AddFamily vpnv4: %v", err)
 	}
-	if b, ok := mustBoot(t, path).mgr.Get("a"); !ok || len(b.Families[gone].RouteTargets) != 1 {
+	if b, ok := mustBoot(t, path).mgr.Get("a"); !ok || len(b.Families[bgp.Family(gone)].RouteTargets) != 1 {
 		t.Fatalf("after a change of another family the next start has %+v (exists %v), want %s kept", b, ok, gone)
 	}
 
