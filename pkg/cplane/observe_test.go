@@ -258,9 +258,13 @@ func TestObservationTrapLimit(t *testing.T) {
 	if err := m.Register(t.Context(), Registration{Name: "trapself", Module: fixtureModule(t, "trapself")}); err != nil {
 		t.Fatal(err)
 	}
-	waitDelivered(t, m, "trapself")
-	st, ok := m.StatsFor("trapself")
-	if !ok || !st.Dead || st.Restarts != maxRestarts+1 {
+	// WaitIdle does not cover the replay a trap starts.
+	waitFor(t, "the last allowed restart to trap", func() bool {
+		st, ok := m.StatsFor("trapself")
+		return ok && st.Dead
+	})
+	st, _ := m.StatsFor("trapself")
+	if st.Restarts != maxRestarts+1 {
 		t.Fatalf("dead=%v restarts=%d", st.Dead, st.Restarts)
 	}
 }

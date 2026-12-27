@@ -747,10 +747,11 @@ func (l CplanePluginLimits) Validate() error {
 // CLI `plugin validate` always runs in shift-left enforce regardless of
 // these values — they only adjust the behaviour of `PluginRegister`.
 type ValidateConfig struct {
-	// RoEnforce selects how plugin writes into vinbero shared read-only
-	// maps are handled at register time. "warn" (default during initial
-	// rollout) logs the violation but still loads the plugin; "enforce"
-	// hard-rejects the RPC. Empty string is treated as "warn".
+	// RoEnforce controls how PluginRegister handles writes to shared read-only
+	// maps. PluginRegister always rejects detected writes to integrity maps.
+	// For writes to other read-only maps, "enforce" rejects registration and
+	// "warn" (the default, also used for "") logs a warning and continues.
+	// The kernel still enforces BPF_F_RDONLY_PROG at load time.
 	RoEnforce string `yaml:"ro_enforce,omitempty" default:"warn"`
 }
 
