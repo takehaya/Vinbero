@@ -919,3 +919,25 @@ func TestStoreHostGrantVersion(t *testing.T) {
 		check(bad[0].Scope)
 	}
 }
+
+func TestStorePreservesSmallCallTimeout(t *testing.T) {
+	s := newTestStore(t)
+	reg := storedRegistration(t)
+	for _, d := range []time.Duration{0, time.Nanosecond, 2500 * time.Microsecond} {
+		reg.Limits.CallTimeout = d
+		if err := s.Save(reg); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.List()
+		if err != nil || len(got) != 1 {
+			t.Fatalf("read saved plugin: %v, count %d", err, len(got))
+		}
+		want := d.Truncate(time.Millisecond)
+		if d > 0 && want == 0 {
+			want = time.Millisecond
+		}
+		if got[0].Limits.CallTimeout != want {
+			t.Errorf("saved %v, restored %v, want %v", d, got[0].Limits.CallTimeout, want)
+		}
+	}
+}

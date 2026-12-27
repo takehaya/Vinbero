@@ -13,7 +13,6 @@ import (
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/tetratelabs/wazero"
 	"go.uber.org/zap"
-	"google.golang.org/protobuf/proto"
 )
 
 var errManagerClosed = errors.New("cplane: manager is closed")
@@ -143,7 +142,7 @@ func sameCompilationAuthority(old *plugin, reg Registration) bool {
 	return old != nil && !old.isDead() && old.reg.Backend == BackendWASM && reg.Backend == BackendWASM &&
 		bytes.Equal(old.reg.Module, reg.Module) &&
 		wasm.DefaultLimits().Merge(old.reg.Limits) == wasm.DefaultLimits().Merge(reg.Limits) &&
-		proto.Equal(old.reg.Input, reg.Input) &&
+		sameInputPolicy(old.reg.Input, reg.Input) &&
 		reflect.DeepEqual(old.reg.Families, reg.Families) &&
 		reflect.DeepEqual(old.reg.Behaviors, reg.Behaviors) &&
 		reflect.DeepEqual(old.reg.Capabilities, reg.Capabilities) && reflect.DeepEqual(old.reg.Scope, reg.Scope)

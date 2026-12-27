@@ -5104,9 +5104,8 @@ func FormatSegments(segments [MaxSegments][IPv6AddrLen]uint8, numSegments uint8)
 }
 
 // GetSharedReadOnlyMaps returns BPF maps that vinbero manages and plugins may
-// only read. Writes from a plugin into one of these maps will be flagged by the
-// validator escalates these into a load-time error when ro_enforce is on;
-// otherwise the violation is logged and the load proceeds.
+// only read. Writes to integrity maps always prevent loading the plugin.
+// In warn mode, writes to other read-only maps are logged and the load proceeds.
 func (m *MapOperations) GetSharedReadOnlyMaps() map[string]*ebpf.Map {
 	return map[string]*ebpf.Map{
 		"sid_function_map":    m.objs.SidFunctionMap,
