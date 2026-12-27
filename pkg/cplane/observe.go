@@ -211,6 +211,11 @@ func (p *PluginOps) observeKinds(publish bool) {
 	for k := range p.pending {
 		next[kindName(k)] = v1.PluginItemStatus_REASON_APPLY
 	}
+	// An external refresh can run between two retries. The worker
+	// samples again after it has finished the whole set.
+	for k := range p.retrying {
+		next[kindName(k)] = v1.PluginItemStatus_REASON_APPLY
+	}
 	if p.forwardPending.Load() {
 		next["composition"] = v1.PluginItemStatus_REASON_APPLY
 	}

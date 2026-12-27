@@ -308,3 +308,24 @@ func TestObservationTinyBuffer(t *testing.T) {
 		t.Fatal("oversized value damaged delivery")
 	}
 }
+
+// A host refresh can fail and recover between two worker ticks, without
+// any route change or guest call to carry the composition status.
+func TestObservationForwardingRefresh(t *testing.T) {
+	p, _ := compositionOps(t)
+	o := observeForTest(p)
+	if err := putComposition(p, desiredComposition(1)); err != nil {
+		t.Fatal(err)
+	}
+	resolve := p.resolveMUPInstance
+	p.resolveMUPInstance = func(string) (uint32, error) { return 0, fmt.Errorf("missing MUP instance") }
+	if _, err := p.ReconcileAdvertised(t.Context()); err == nil || !p.forwardPending.Load() {
+		t.Fatalf("expected failed refresh: %v", err)
+	}
+	expectItem(t, o, "composition", selfview.Failed, selfview.Apply)
+	p.resolveMUPInstance = resolve
+	if _, err := p.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	expectItem(t, o, "composition", 0, 0)
+}
