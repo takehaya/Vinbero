@@ -62,6 +62,7 @@ type Harness struct {
 	inst *wasm.Instance
 	ops  *recorder
 	seq  uint64
+	self map[string]*v1.PluginObservation
 }
 
 // Options configure a harness.
@@ -170,6 +171,10 @@ func New(tb testing.TB, module []byte, opts Options) *Harness {
 		tb.Fatalf("plugin was refused: %v", err)
 	}
 	h.inst = inst
+	h.self = make(map[string]*v1.PluginObservation)
+	if h.limits.MaxBufferBytes <= 0 {
+		h.limits.MaxBufferBytes = wasm.DefaultLimits().MaxBufferBytes
+	}
 	tb.Cleanup(func() { _ = inst.Close(context.Background()) })
 	// A plugin may declare local SIDs from configure. Answer those before
 	// the test does anything else, as the daemon does once the plugin is
@@ -177,7 +182,62 @@ func New(tb testing.TB, module []byte, opts Options) *Harness {
 	if err := h.flushAllocated(); err != nil {
 		tb.Fatalf("plugin declared local SIDs during configure: %v", err)
 	}
+	h.replaySelf()
 	return h
+}
+
+// Observe injects a self update and retains the latest values for Restart.
+// As in the daemon, a guest without the feature receives nothing.
+func (h *Harness) Observe(o *v1.PluginObservation) error {
+	h.tb.Helper()
+	if o.GetTopic() != "self" || o.Key == "" {
+		return fmt.Errorf("expected self observation with a key")
+	}
+	o = proto.Clone(o).(*v1.PluginObservation)
+	ev := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Observation: o}
+	if cplane.FitSelfEvent(ev, h.limits.MaxBufferBytes) == 0 {
+		return nil
+	}
+	h.mu.Lock()
+	if o.Removed {
+		delete(h.self, o.Key)
+	} else {
+		h.self[o.Key] = o
+	}
+	enabled := h.observesSelfLocked()
+	h.mu.Unlock()
+	if !enabled {
+		return nil
+	}
+	_, err := h.Deliver(ev)
+	return err
+}
+
+func selfMarker(kind v1.PluginEventKind) *v1.PluginEvent {
+	return &v1.PluginEvent{Kind: kind, ReplaySource: "self", Observation: &v1.PluginObservation{Topic: "self"}}
+}
+
+func (h *Harness) observesSelfLocked() bool {
+	start := selfMarker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY)
+	return h.inst.GuestFeatures()&wasm.FeatureObservation != 0 && cplane.FitSelfEvent(start, h.limits.MaxBufferBytes) != 0
+}
+
+func (h *Harness) replaySelf() {
+	h.mu.Lock()
+	if !h.observesSelfLocked() {
+		h.mu.Unlock()
+		return
+	}
+	events := []*v1.PluginEvent{selfMarker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY)}
+	for _, o := range h.self {
+		events = append(events, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Observation: o})
+	}
+	h.mu.Unlock()
+	for _, e := range append(events, selfMarker(v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY)) {
+		if _, err := h.Deliver(e); err != nil {
+			h.tb.Fatalf("self replay: %v", err)
+		}
+	}
 }
 
 // Deliver hands the plugin a batch of events and returns what it reported.
@@ -322,6 +382,7 @@ func (h *Harness) Restart() {
 	if err := h.flushAllocated(); err != nil {
 		h.tb.Fatalf("plugin declared local SIDs during configure: %v", err)
 	}
+	h.replaySelf()
 }
 
 // Reconfigure replaces the instance with new configuration while retaining its

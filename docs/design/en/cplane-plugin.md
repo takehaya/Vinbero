@@ -1160,6 +1160,7 @@ What the guest exports:
 | export | meaning |
 |---|---|
 | `vinbero_abi_version() -> i32` | Supported ABI version. A mismatch is refused at registration |
+| `vinbero_guest_features() -> i64` | Optional guest feature bitmap |
 | `alloc(size) -> ptr` | Reserves a region for the host to write |
 | `free(ptr, size)` | Frees a region |
 | `configure(ptr, len) -> i32` | Receives the operator configuration. Optional |
@@ -1205,6 +1206,62 @@ plugin chose is cut at 512 bytes where the host quotes it.
 In the daemon, `on_tick` and `now_monotonic` share the same clock from startup, and
 recreating an instance does not move its origin. In the harness, the time advanced with
 `Tick(elapsed)` is also read by the host function, and it carries over across a restart.
+
+### Tracking outstanding declarations
+
+A plugin can find out which route is waiting after a commit returns 4, and whether a later retry succeeds.
+The host sends changes on the `self` topic as `PLUGIN_EVENT_KIND_OBSERVATION` events.
+For example, if the binding for `vpn-a` disappears, the plugin receives `WAITING` with reason `BINDING` for `advertise/vpnv4/vpn-a/10.7.0.0/24`.
+When the route goes back on the wire, the host sends the same key with `removed = true` and an empty value.
+Removing a declaration also clears its status once any outstanding withdrawal succeeds.
+
+Rebuilding a Go plugin leaves its event stream unchanged until it sets `Observe`.
+For WASM, register `guest.Handlers.Observe` with a function of type `func([]cplane.Event)` in `init`.
+For native plugins, implement `Observe([]cplane.Event)` on the controller.
+Only `Observe` receives observations and their replay markers.
+The WASM `Events` callback and native `Update` method keep receiving the original inputs.
+
+The host calls `vinbero_guest_features() -> i64` after the WASM reactor's `_initialize`.
+The Go SDK returns the `OBSERVATION` bit (1024) only when `Observe` is set.
+A plugin that implements the ABI directly can return this bit from the same optional export.
+The host reports the same bit in `input_features`.
+ABI 1 still works if either side lacks the bit, in which case the guest receives no observations.
+No extra capability or operator setting is required.
+
+Read `PluginEvent.observation` as a `PluginObservation`.
+On `self`, use the entire `key` as the identity and decode a present `value` as `PluginItemStatus`.
+Route keys start with `advertise/` or `composition/` and include the family, VRF and prefix or opaque key.
+Changing a binding's RD preserves the key.
+For a problem affecting a declaration as a whole, the key is just the kind, such as `local_sid`, `headend_v4`, `headend_v6`, `groups`, `advertise` or `composition`.
+Branch on `state` and `reason` and log `text`.
+The table omits the enum prefixes `STATE_` and `REASON_`.
+
+| State | Reason | What happened |
+|---|---|---|
+| WAITING | BINDING | The host cannot resolve the VRF binding. |
+| WAITING | LOCATOR | The locator is unavailable. |
+| WAITING | SID | The local SID or its required layout is unavailable. |
+| WAITING | LEASE | Another owner holds the route key. |
+| WAITING | FORWARDING | The composition needs its forwarding entries in place first. |
+| WAITING | HOLD | Another transaction delays the update. |
+| FAILED | ENCODING | The host cannot encode the resolved route. |
+| FAILED | ADVERTISE | BGP refused the advertisement. |
+| FAILED | WITHDRAW | BGP refused the withdrawal, possibly under the previous RD. |
+| FAILED | APPLY | The host could not apply the declaration or finish its cleanup. |
+| SUPPRESSED | VRF_CAP | The binding's route limit excluded this route. |
+| SUPPRESSED | SHARED_KEY | Another VRF won the same wire key. |
+| SUPPRESSED | GROUP_SIZE | A group exceeded the size limit. |
+
+The worker delivers these batches separately from BGP.
+Each instance receives the current outstanding items between `START_OF_REPLAY` and `END_OF_REPLAY`, including any suppressed routes it inherited.
+Both markers carry the topic in `observation.topic` and `replay_source` (here, `"self"`).
+Input stream markers leave `observation` unset, so a guest can distinguish the two without knowing the topic names.
+Clear only the self table at the start and wait for the matching end before using the whole table.
+The host keeps the latest change per key, so a retry with the same outcome produces no event and intermediate states may disappear.
+More than 256 distinct pending changes trigger a fresh self replay without dropping BGP input.
+The host reserves room for the largest sequence number.
+If a replay marker cannot fit with that number, the host logs the problem and skips observations for the instance so the guest never waits for a missing end marker.
+If a single event would exceed the guest buffer limit, the host omits the text and sends the state and reason. It logs and skips an event that still cannot fit.
 
 ## Capabilities
 

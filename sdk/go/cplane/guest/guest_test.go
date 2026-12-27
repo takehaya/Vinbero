@@ -14,6 +14,7 @@ import (
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/tetratelabs/wazero"
+	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -94,6 +95,9 @@ func testObserver(t *testing.T, module []byte) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = inst.Close(context.Background()) })
+	if inst.GuestFeatures() != 0 {
+		t.Fatal("rebuilding a guest without Observe opted it in")
+	}
 	batch, err := proto.Marshal(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{
 		Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Sequence: 7,
 		Route: &v1.PluginRoute{Family: "vpnv4", Prefix: "10.0.0.0/24"},
@@ -327,4 +331,63 @@ func guestImports(t *testing.T, module []byte) map[string]bool {
 		}
 	}
 	return out
+}
+
+// Model an ABI 1 host with just the observer's old imports. It does not
+// even inspect the feature export before calling the guest.
+func TestObservationLegacyWASMHost(t *testing.T) {
+	ctx := t.Context()
+	rt := wazero.NewRuntime(ctx)
+	defer func() { _ = rt.Close(ctx) }()
+	wasi_snapshot_preview1.MustInstantiate(ctx, rt)
+	b := rt.NewHostModuleBuilder("vinbero")
+	b.NewFunctionBuilder().WithFunc(func(int32, int32, int32) {}).Export("log")
+	b.NewFunctionBuilder().WithFunc(func() int64 { return 123 }).Export("now_monotonic")
+	if _, err := b.Instantiate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m, err := rt.InstantiateWithConfig(ctx, buildGuest(t, "observer.go", false), wazero.NewModuleConfig().WithStartFunctions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ExportedFunction("_initialize").Call(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ExportedFunction("on_tick").Call(ctx, 123); err != nil {
+		t.Fatal(err)
+	}
+	if m.ExportedFunction("vinbero_guest_features") == nil {
+		t.Fatal("expected a new guest")
+	}
+}
+
+func TestObservationCallbacks(t *testing.T) {
+	host := &logHost{}
+	inst, err := wasm.Instantiate(t.Context(), wasm.Config{
+		Name: "observing", Module: buildGuest(t, "observe.go", false), Ops: host,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = inst.Close(t.Context()) }()
+	if inst.GuestFeatures() != wasm.FeatureObservation {
+		t.Fatal("host did not see Observe registered by the reactor initializer")
+	}
+	for _, event := range []*v1.PluginEvent{
+		{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY, ReplaySource: "self"},
+		{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY, ReplaySource: "future", Observation: &v1.PluginObservation{Topic: "future"}},
+		{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Observation: &v1.PluginObservation{Topic: "future", Key: "a"}},
+		{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY, ReplaySource: "future", Observation: &v1.PluginObservation{Topic: "future"}},
+	} {
+		raw, err := proto.Marshal(&v1.PluginEventBatch{Events: []*v1.PluginEvent{event}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inst.HandleEvents(t.Context(), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(host.messages, ","); got != "input self,observe future,observe future,observe future" {
+		t.Fatal(got)
+	}
 }

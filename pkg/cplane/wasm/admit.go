@@ -191,6 +191,7 @@ var optionalExports = map[string]struct {
 	params  []api.ValueType
 	results []api.ValueType
 }{
+	ExportGuestFeatures: {results: []api.ValueType{api.ValueTypeI64}},
 	ExportConfigure: {
 		params:  []api.ValueType{api.ValueTypeI32, api.ValueTypeI32},
 		results: []api.ValueType{api.ValueTypeI32},

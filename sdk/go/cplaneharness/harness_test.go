@@ -11,6 +11,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/cplane"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/sdk/go/cplaneharness"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestHarnessTickUsesTheHostClockAcrossRestart(t *testing.T) {
@@ -449,4 +450,60 @@ func TestHarnessReportsLinearMemory(t *testing.T) {
 	if after := h.MemoryStats(); after.Pages < before.Pages {
 		t.Fatalf("memory went from %d to %d pages; linear memory never shrinks", before.Pages, after.Pages)
 	}
+}
+
+func TestObservationHarness(t *testing.T) {
+	h := cplaneharness.New(t, exampleModule(t), cplaneharness.Options{})
+	value, err := proto.Marshal(&v1.PluginItemStatus{State: v1.PluginItemStatus_STATE_WAITING, Reason: v1.PluginItemStatus_REASON_BINDING, Text: "VRF binding unavailable"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := &v1.PluginObservation{Topic: "self", Key: "advertise/vpnv4/blue/10.7.0.0/24", Value: value}
+	if err := h.Observe(o); err != nil {
+		t.Fatal(err)
+	}
+	o.Removed, o.Value = true, nil
+	h.Restart()
+	if err := h.Observe(o); err != nil {
+		t.Fatal(err)
+	}
+	h.Restart()
+	if n := strings.Count(strings.Join(h.Logs(), "\n"), "waiting for "+o.Key+": VRF binding unavailable"); n != 2 {
+		t.Fatalf("expected live and replay only: %v", h.Logs())
+	}
+}
+
+func TestObservationHarnessSmallBuffer(t *testing.T) {
+	module, err := os.ReadFile("../../../pkg/cplane/wasm/testdata/features.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := cplaneharness.New(t, module, cplaneharness.Options{Limits: wasm.Limits{MaxBufferBytes: 19}})
+	if err := h.Observe(&v1.PluginObservation{Topic: "self", Key: "composition", Removed: true}); err != nil {
+		t.Fatal(err)
+	}
+	h.Restart()
+}
+
+func TestObservationHarnessSequenceGrowth(t *testing.T) {
+	module, err := os.ReadFile("../../../pkg/cplane/wasm/testdata/features.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := cplaneharness.New(t, module, cplaneharness.Options{Limits: wasm.Limits{MaxBufferBytes: 33}})
+	value, err := proto.Marshal(&v1.PluginItemStatus{State: v1.PluginItemStatus_STATE_FAILED, Reason: v1.PluginItemStatus_REASON_APPLY})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// At sequence 3 the event fits in 33 bytes. The next replay crosses
+	// sequence 127, so the same event would now need another byte.
+	if err := h.Observe(&v1.PluginObservation{Topic: "self", Key: "composition", Value: value}); err != nil {
+		t.Fatal(err)
+	}
+	for range 124 {
+		if _, err := h.Deliver(&v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_MAC}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.Restart()
 }

@@ -27,6 +27,20 @@ SID の名前は plugin が付け、値は daemon が選びます。
 locator を変えると SID は新しい address になります (plugin store が有効な既定の設定では、scope が古い locator を許可している間、古い address は drain する間使われ続けます。下の `decap_vrf` を参照してください)。daemon を再起動したときに対応を保つのは、plugin store が有効なときだけです。
 続けて、設定した prefix をその SID の背後にある prefix として広告し、SID TLV には自分の behavior codepoint を載せます。
 
+経路が広告を待っているときは、daemon のログで key と理由を確認できます。
+たとえば `vpn-a` の binding を外すと、WASM でも native でも次のように記録されます。
+
+```text
+waiting for advertise/vpnv4/vpn-a/10.7.0.0/24: VRF binding unavailable
+```
+
+WASM の例では、`init` で `guest.Handlers.Observe` を登録し、batch ごとに controller の `Observe` を呼びます。
+native では host がこの method を直接呼びます。
+`Observe` は `self` の通知から待機中の経路をログに記録し、再試行は host に任せます。
+既存の plugin をビルドし直しても、`Observe` を設定するまでは届く event は変わりません。
+binding を戻すと、host は再び経路を広告できます。
+古い host からはこの通知は届きません。
+
 受ける側では、event の batch ごとに次のことをします。
 
 - claim した behavior と SRv6 SID を持つ広告が受信 prefix の中にあれば、その SID へ誘導する headend entry を追加します。

@@ -612,50 +612,42 @@ func TestRestoredHeadendsBoundExpiryWriteFailureSurvivesTrapAndNewerCommit(t *te
 
 	// Silence the post-decision replay so the 150ms bound triggers release, and
 	// fail writing 10.1.0.0/24 at that bound.
-	var silence atomic.Bool
-	silence.Store(true)
 	var trapNext atomic.Bool
-	script(t, p, func(_ *v1.PluginEventBatch, call func() ([]byte, error)) ([]byte, error) {
+	script(t, p, func(*v1.PluginEventBatch, func() ([]byte, error)) ([]byte, error) {
 		if trapNext.CompareAndSwap(true, false) {
 			return nil, errors.New("simulated trap during release retry")
 		}
-		if silence.Load() {
-			return nil, nil
-		}
-		return call()
+		return nil, nil
 	})
 	r.ops.mu.Lock()
 	r.ops.failOn = maskKey("10.1.0.0/24")
 	r.ops.mu.Unlock()
 
+	resume := r.src.holdSnapshotsAfterNext(t)
 	m.RestartDecided()
 	waitFor(t, "bound expiry failure to mark release pending", func() bool {
 		return p.ops.PendingDeclarations() > 0
 	})
 
-	// Force a trap while the release retry is still failing: the pending
-	// release must survive BeginInstance, and once the guest recovers and
-	// declares a newer set ({10.1.0.0/24 -> ::300, 10.1.1.0/24 -> ::301}), that
-	// newer set must win and clear PendingDeclarations without being overwritten.
+	// Trap while the release retry is still failing. Once the new instance
+	// asks for its replay, which waits, only the release itself can be
+	// pending. Each retry takes it out of the queue for a moment.
+	replays := r.src.snapshotCount()
 	rNew0 := customBehaviorRoute("10.1.0.0/24", "fd00:2::300")
 	rNew1 := customBehaviorRoute("10.1.1.0/24", "fd00:2::301")
 	r.src.setRib(rNew0, rNew1)
-	silence.Store(false)
 	trapNext.Store(true)
 	r.src.emit("custom-behavior", rNew0)
-	waitFor(t, "trap to occur while release retry still fails", func() bool {
-		st, ok := m.StatsFor("custom-behavior")
-		return ok && st.Restarts >= 1
-	})
-	// Between a commit and the failure of its apply nothing is pending.
-	waitFor(t, "release retry to survive the guest trap", func() bool {
-		return p.ops.PendingDeclarations() > 0
+	waitFor(t, "the release retry to outlive a trap", func() bool {
+		return r.src.snapshotCount() > replays && p.ops.PendingDeclarations() > 0
 	})
 
+	// The set the new instance declares ({10.1.0.0/24 -> ::300,
+	// 10.1.1.0/24 -> ::301}) must win and clear PendingDeclarations.
 	r.ops.mu.Lock()
 	r.ops.failOn = ""
 	r.ops.mu.Unlock()
-	r.src.emit("custom-behavior", rNew1)
+	resume()
 
 	waitFor(t, "newer declaration to apply and clear pending release", func() bool {
 		e, ok := r.ops.getV4("10.1.0.0/24")

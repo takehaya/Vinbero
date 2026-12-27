@@ -10,7 +10,11 @@ import (
 // BenchmarkOwnerRoutes measures an entire refresh with the declaration
 // already accepted. Perturb the ledger outside the timer. Every difference
 // should cause exactly one update to the in-memory advertiser.
-func BenchmarkOwnerRoutes(b *testing.B) {
+func BenchmarkOwnerRoutes(b *testing.B) { benchmarkOwnerRoutes(b, false) }
+
+func BenchmarkObservedOwnerRoutes(b *testing.B) { benchmarkOwnerRoutes(b, true) }
+
+func benchmarkOwnerRoutes(b *testing.B, observed bool) {
 	for _, n := range []int{1000, 10000, 100000} {
 		for _, changes := range []int{0, 1, n} {
 			b.Run(fmt.Sprintf("routes=%d/changed=%d", n, changes), func(b *testing.B) {
@@ -23,6 +27,9 @@ func BenchmarkOwnerRoutes(b *testing.B) {
 				p, err := NewPluginOps(PluginOpsConfig{Owner: ownerA, Headend: newFakeHeadendOps(), Advertise: set, LocalSIDs: sids, Capabilities: testCaps(), Guard: NewGuard(testScope(), testLocators(), testBindings())})
 				if err != nil {
 					b.Fatal(err)
+				}
+				if observed {
+					observeForTest(p)
 				}
 				routes := make([]AdvertisedRoute, n)
 				for i := range routes {

@@ -2045,6 +2045,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 			m.mu.Unlock()
 		})
 
+	ops.observations = m.newObservations(p, inst)
 	// What is still queued when the plugin is stopped goes nowhere: a
 	// stopped plugin's instance is not called again.
 	ops.routeWake = p.worker.routeWake
@@ -2353,7 +2354,7 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	if errors.As(cause, new(tickFailure)) {
 		p.tickFailures++
 	}
-	restarts := max(p.restarts, p.tickFailures)
+	restarts := p.restartCountLocked()
 	reg := p.reg
 	m.mu.Unlock()
 
@@ -2414,6 +2415,7 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	p.replayed = false
 	p.worker.handler = inst.HandleEvents
 	m.mu.Unlock()
+	m.observeRestart(p, inst)
 	p.counters.restarted()
 
 	if err := old.Close(ctx); err != nil {
@@ -2767,6 +2769,7 @@ func (m *Manager) publish(p *plugin, inst pluginInstance) {
 		// the replay runs now that the groups reach the maps again.
 		p.input.sources.wake()
 	}
+	p.ops.observeKinds(true)
 	m.noteReplayPublished(p)
 }
 
@@ -2845,6 +2848,7 @@ func (m *Manager) tick(p *plugin) error {
 	}
 	m.mu.Unlock()
 	m.repairRefusedGroups(p)
+	p.ops.observeKinds(false)
 	return nil
 }
 
@@ -2946,6 +2950,7 @@ func (m *Manager) delivered(p *plugin, status *v1.PluginEventStatus) {
 	m.mu.Unlock()
 	m.reportStatus(p, status)
 	m.repairRefusedGroups(p)
+	p.ops.observeKinds(false)
 }
 
 // reportStatus records what a plugin said about the events it was given.

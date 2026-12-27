@@ -9,6 +9,7 @@ import (
 	"sort"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
+	"github.com/takehaya/vinbero/sdk/go/cplane/observe"
 )
 
 const localSIDName = "self"
@@ -165,6 +166,19 @@ func (c *Controller) Tick(int64) {
 // bulk bursts and RIB replays do not spend hostcall budget emitting lines the
 // host rate-limiter discards, while small live updates still log every prefix.
 const maxSteeringLogsPerBatch = 4
+
+// Observe logs waiting routes. The host retries them.
+func (c *Controller) Observe(events []cplane.Event) {
+	for _, ev := range events {
+		o := ev.Observation
+		if ev.Kind != cplane.EventObservation || o.Topic != observe.Self || o.Removed {
+			continue
+		}
+		if s, err := observe.Decode(o.Value); err == nil && s.State == observe.Waiting {
+			c.log(cplane.LogInfo, "waiting for "+o.Key+": "+s.Text)
+		}
+	}
+}
 
 func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
 	c.skipped = 0
