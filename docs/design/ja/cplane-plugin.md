@@ -377,6 +377,7 @@ controller に `--capability map` と対象の slot を許可し、書き込む 
 `PluginMapEntry` には許可された map の名前を slot も含めて書き、key と value を渡します。
 両方を空にした entry を一つ渡すと、その map を空にできます。
 key の重複、サイズの誤り、配列の範囲外の index、host 部が 0 でない LPM prefix、権限の不足、quota の超過があると、host は宣言全体を断ります。
+`MAP` の `apply_commit` は、quota を超えて宣言を断るときは 2 を、宣言を受け付けて書き込みの再試行を待つときは 4 を返します。
 
 backend の map は、それを参照する map より先に指定してください。
 host は map が初めて現れた順に entry を追加、更新し、逆順に古い key を削除します。

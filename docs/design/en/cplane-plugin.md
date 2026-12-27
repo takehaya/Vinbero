@@ -388,6 +388,7 @@ Omitted maps keep their declarations.
 A `PluginMapEntry` carries the full grant name, key and value.
 An entry with both byte strings empty clears that map.
 A duplicate key, an invalid size, an out-of-range array index, a noncanonical LPM prefix, a missing grant or a quota violation rejects the declaration.
+For `MAP`, `apply_commit` returns 2 if the quota prevents acceptance and 4 if the host accepted the declaration and is waiting to retry a write.
 
 List a backend map before a map that refers to it.
 The host writes additions and changes in order of first appearance and removes old keys in reverse order.

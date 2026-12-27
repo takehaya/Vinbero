@@ -606,3 +606,15 @@ func TestMapReplacementAfterFailedRollback(t *testing.T) {
 		t.Fatal("replacement left an unused reservation")
 	}
 }
+func TestMapQuotaDenial(t *testing.T) {
+	m, _, r := mapManager(t, false)
+	p := policyRegister(t, m, r)
+	if err := declareMaps(p, entry(backends, "a", "1"), entry(backends, "b", "2")); err != nil {
+		t.Fatal(err)
+	}
+	err := declareMaps(p, entry(buckets, "c", "3"))
+	var denied interface{ Denied() bool }
+	if !errors.As(err, &denied) || !denied.Denied() {
+		t.Errorf("quota error %T %v does not signal Denied", err, err)
+	}
+}

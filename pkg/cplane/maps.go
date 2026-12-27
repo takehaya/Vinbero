@@ -167,7 +167,7 @@ func (p *PluginOps) checkMapsLocked(t *applyTxn) error {
 		}
 	}
 	if q := p.quotas.MaxMapEntries; q >= 0 && n > q {
-		return fmt.Errorf("map entry quota %d exceeded", q)
+		return &pendingLimitError{fmt.Sprintf("map entry quota %d exceeded", q)}
 	}
 	t.maps, t.mapItems = d, nil
 	return nil
@@ -211,7 +211,7 @@ func (p *PluginOps) declareMapsLocked(t *applyTxn) error {
 		n += len(set)
 	}
 	if q := p.quotas.MaxMapEntries; q >= 0 && n > q {
-		return fmt.Errorf("map entry quota %d exceeded", q)
+		return &pendingLimitError{fmt.Sprintf("map entry quota %d exceeded", q)}
 	}
 	// Preserve dependency order across one-table replacements and later flushes.
 	wait := s.retry.After(time.Now())
