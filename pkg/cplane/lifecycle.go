@@ -280,16 +280,19 @@ func (p *PluginOps) owesRemoval() bool {
 
 // Retirement must not lose a cleanup when adoption fails and the next
 // registration has no predecessor. A recoverable trap keeps standing sets.
-func (m *Manager) rememberCleanup(p *plugin) {
+func (m *Manager) rememberCleanup(p *plugin, predecessor bool) bool {
 	if p == nil {
-		return
+		return false
 	}
 	p.ops.mu.Lock()
-	owed := p.ops.strictInputs && p.ops.inputCleanupPending && !p.ops.keepPoliciesOnTrap
+	policies := !(p.ops.trapPending && p.ops.keepPoliciesOnTrap)
+	// The successor can still spare unaffected groups at endHandover.
+	owed := p.ops.strictInputs && p.ops.inputCleanupPending && (predecessor || p.ops.inputCleanupStrict && policies)
 	p.ops.mu.Unlock()
 	if owed {
-		m.setFlushPending(p.name, true)
+		m.setFlushPending(p.name, policies)
 	}
+	return owed && policies
 }
 
 // handOver takes the owner over into p once its predecessor is retired:
@@ -298,18 +301,22 @@ func (m *Manager) rememberCleanup(p *plugin) {
 // dies as the holder once it is done. A cleanup an input failure left owed
 // meanwhile runs once p holds the owner.
 func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
-	m.rememberCleanup(old)
+	m.rememberCleanup(old, true)
+	m.rememberCleanup(p, false)
 	if err := m.takeMaps(p); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
-	m.rememberCleanup(p)
 	if err := m.takePolicies(p); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
 	if !p.ops.beginHandover() {
 		return m.diedTakingOver(ctx, reg, p)
 	}
+	m.rememberCleanup(p, false)
 	err := m.takeOverOwnerState(ctx, reg, p, old, preserveInput)
+	if err == nil && m.rememberCleanup(p, false) {
+		err = m.flushPendingOwner(ctx, reg, p, true)
+	}
 	if err == nil {
 		if pruneErr := m.pruneMaps(p); pruneErr != nil {
 			err = m.failPrune(ctx, reg, p, 0, pruneErr)

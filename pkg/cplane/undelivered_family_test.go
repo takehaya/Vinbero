@@ -561,3 +561,8 @@ func TestUnregisterEndsTheRecordOfAnUnsavedRegistration(t *testing.T) {
 		t.Fatalf("another plugin asking for what the first one held: %v", err)
 	}
 }
+
+func (m *Manager) isFlushPending(name string) bool {
+	_, pending := m.pendingFlush(name)
+	return pending
+}

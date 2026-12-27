@@ -677,3 +677,48 @@ func TestMapOmittedRows(t *testing.T) {
 		t.Fatalf("compared %d declared rows, want 1", compared)
 	}
 }
+
+func TestMapTrapCleanupAcrossFailedTakeover(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	r = strictMapRegistration(r)
+	p := policyRegister(t, m, r)
+	if err := declareMaps(p, entry(backends, "a", "1")); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "10.99.0.0/24"
+	f.dispatch.seedV4(prefix, p.owner)
+	f.dispatch.failDelete(prefix)
+	if err := p.failInputSparing("trap"); err == nil {
+		t.Fatal("expected incomplete cleanup")
+	}
+	if err := m.Register(t.Context(), r); err == nil || !m.isFlushPending(r.Name) {
+		t.Fatalf("lost the dispatch cleanup after a trap: %v", err)
+	}
+	clearDeleteFailure(f.dispatch)
+	policyRegister(t, m, r)
+	if m.isFlushPending(r.Name) || f.tables[backends].live["a"] != "1" {
+		t.Fatal("the retry must finish cleanup and keep the declaration")
+	}
+}
+
+// A drop of an identified route allows a successor to spare other groups.
+// A later strict loss, even during a flush that spares maps, must survive.
+func TestMapIncomingCleanupScope(t *testing.T) {
+	for _, loss := range []v1.CplaneInputLoss{v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE} {
+		ops, _, _ := lossOps(t, loss)
+		m := &Manager{flushPending: map[string]bool{}}
+		p := &plugin{name: "lb", ops: ops}
+		ops.noteInputLoss()
+		m.rememberCleanup(p, false)
+		if m.isFlushPending(p.name) {
+			t.Fatalf("%s: escalated an identified drop to owner removal", loss)
+		}
+		ops.noteStrictInputLoss()
+		if err := ops.flush(false); err != nil {
+			t.Fatal(err)
+		}
+		if !m.rememberCleanup(p, false) {
+			t.Fatalf("%s: a partial flush acknowledged strict cleanup", loss)
+		}
+	}
+}

@@ -228,10 +228,8 @@ type Manager struct {
 	// such a plugin may have routes naming its drains even after it
 	// stopped, so the drain loop never advances its drains without routes.
 	ran map[string]bool
-	// flushPending holds plugin names whose previous strict-input replacement
-	// owed a full Flush when adoption or cleanup failed (removing it from
-	// m.plugins). A retry with old == nil must finish Flush before entering
-	// any SID preservation path. Guarded by mu.
+	// Presence means the owner owes cleanup. A false value spares standing
+	// declarations after a recoverable trap. Guarded by mu.
 	flushPending map[string]bool
 	// ownerFlushes counts the successful flushes of each name's owner state,
 	// and the takeovers that kept its outputs only until a new declaration. A
@@ -1394,8 +1392,8 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	// What the source handoff kept for the adoption of the groups goes
 	// whether they were taken over or not.
 	defer p.ops.groups.sources.adopt(nil)
-	if m.isFlushPending(reg.Name) {
-		return m.flushPendingOwner(ctx, reg, p, true)
+	if policies, pending := m.pendingFlush(reg.Name); pending {
+		return m.flushPendingOwner(ctx, reg, p, policies)
 	}
 	restore := false
 	if old == nil && p.firstStart {
@@ -1499,19 +1497,22 @@ func (m *Manager) awaitsRestartDecision() bool {
 	return !m.restartDecided
 }
 
-func (m *Manager) isFlushPending(name string) bool {
+func (m *Manager) pendingFlush(name string) (policies, pending bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.flushPending[name]
+	policies, pending = m.flushPending[name]
+	return
 }
 
-func (m *Manager) setFlushPending(name string, pending bool) {
+func (m *Manager) setFlushPending(name string, policies bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if pending {
-		m.flushPending[name] = true
-		return
-	}
+	m.flushPending[name] = policies || m.flushPending[name]
+}
+
+func (m *Manager) clearFlushPending(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	delete(m.flushPending, name)
 }
 
@@ -1521,7 +1522,7 @@ func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *pl
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
 	m.ownerFlushed(reg.Name)
-	m.setFlushPending(reg.Name, false)
+	m.clearFlushPending(reg.Name)
 	return nil
 }
 
@@ -1547,7 +1548,7 @@ func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *pl
 //     on it.
 func (m *Manager) failPrune(ctx context.Context, reg Registration, p *plugin, removed int, cause error) error {
 	m.teardown(ctx, p)
-	m.rememberCleanup(p) // input may have failed during adoption
+	m.rememberCleanup(p, false) // input may have failed during adoption
 	m.mu.Lock()
 	// Only drop the entry this call installed; a concurrent re-register
 	// that already replaced it must win.
@@ -2277,7 +2278,7 @@ func (m *Manager) releaseReservations(name string, refresh bool) {
 		m.releaseToBuiltins(released)
 	}
 	m.dropRefusal(name)
-	m.setFlushPending(name, false)
+	m.clearFlushPending(name)
 	m.clearUnrestored(name)
 }
 

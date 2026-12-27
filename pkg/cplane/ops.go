@@ -2866,8 +2866,10 @@ func (p *PluginOps) flush(policies bool) error {
 		// plugin without showing a cleanup pending.
 		p.mu.Lock()
 		p.endGroupStateLocked()
-		p.inputCleanupPending = false
-		p.inputCleanupStrict = false
+		if policies || !p.inputCleanupStrict {
+			p.inputCleanupPending = false
+			p.inputCleanupStrict = false
+		}
 		p.mu.Unlock()
 	}
 	return firstErr
