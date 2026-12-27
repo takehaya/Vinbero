@@ -15,11 +15,12 @@ import (
 // The manager owns this index under applyMu. Only a handover or a completed
 // unregister changes the set of owners, also under registerMu.
 type policyBook struct {
-	writer SRPolicyWriter
-	pool   int
-	store  *Store
-	owners map[string]*policyState
-	ids    map[uint32]string
+	writer  SRPolicyWriter
+	pool    int
+	store   *Store
+	syncDir func(string) error
+	owners  map[string]*policyState
+	ids     map[uint32]string
 }
 
 func (p *PluginOps) policyState() *policyState {
@@ -32,22 +33,39 @@ func (p *PluginOps) policyState() *policyState {
 type policySnapshot struct {
 	Distinguisher uint32
 	Candidates    srSet
+	// A restart during a hold can leave the union of the earlier and
+	// current declarations. A smaller quota still invalidates that set.
+	HoldQuota int `json:",omitempty"`
 }
 
 func (s *Store) policyPath(name string) string { return filepath.Join(s.dir, name+".srpolicy") }
 
 func (p *PluginOps) savePoliciesLocked(s *policyState) error {
 	store := p.policies.store
-	if store == nil || maps.EqualFunc(s.installed, s.saved, srCandidate.equal) {
+	if store == nil || (s.uncertain == nil && maps.EqualFunc(s.installed, s.saved, srCandidate.equal)) {
 		return nil
 	}
-	body, err := json.Marshal(policySnapshot{s.id, s.installed})
+	snap := policySnapshot{Distinguisher: s.id, Candidates: s.installed}
+	if q := p.quotas.MaxSRPolicyCandidates; q > 0 && len(s.installed) > q {
+		snap.HoldQuota = q
+	}
+	body, err := json.Marshal(snap)
 	if err != nil {
 		return err
 	}
-	if err = writeFileAtomic(store.policyPath(p.policyName), body); err != nil {
+	if err = replaceFile(store.policyPath(p.policyName), body); err != nil {
 		return err
 	}
+	if err = p.policies.syncDir(store.dir); err != nil {
+		// A rename is visible even if the directory sync failed. Keep
+		// retrying even if a withdrawal restores the last confirmed set.
+		// Track only the latest replacement, never a history of changes.
+		if changed := s.unsavedKeys(); len(changed) != 0 {
+			s.uncertain = changed
+		}
+		return err
+	}
+	s.uncertain = nil
 	s.saved = maps.Clone(s.installed)
 	return nil
 }
@@ -73,7 +91,7 @@ func (p *PluginOps) loadPoliciesLocked(s *policyState, retain bool) error {
 	if !retain {
 		return nil
 	}
-	if q := p.quotas.MaxSRPolicyCandidates; q >= 0 && len(s.saved) > q {
+	if q := p.quotas.MaxSRPolicyCandidates; len(s.saved) > 1024 || (q >= 0 && len(s.saved) > q && (snap.HoldQuota <= 0 || snap.HoldQuota > q)) {
 		return fmt.Errorf("stored set exceeds candidate quota %d", q)
 	}
 	for k, c := range s.saved {

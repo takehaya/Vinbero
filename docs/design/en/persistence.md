@@ -575,12 +575,14 @@ Devices attached at runtime with `vinbero device attach` are recorded in `device
 
 A registration with SR Policy grants uses manifest version 5.
 The host saves the installed candidates when they change.
-If the stored set exceeds the current quota, fails validation or falls outside the grant, the host skips it and starts the plugin.
+If a reduced quota no longer covers the stored set, or the set is invalid or outside the grant, the host skips it and starts the plugin.
 The plugin can submit a new set.
 
 With graceful restart, the host puts valid candidates back into the SR Policy table before the sweep of old policy IDs.
 For each restored key it defers changes until the first complete replay begun after the restart decision or five seconds after the decision, whichever comes first.
 New keys can take effect immediately.
+While old and new keys coexist, the installed count can temporarily exceed the per-plugin quota.
+If the daemon restarts again during this hold, it can restore both sets under the same quota.
 Replacing the registration preserves this hold within the new scope.
 Revoking the grant or unregistering the plugin removes its candidates immediately and reports a failed removal.
 

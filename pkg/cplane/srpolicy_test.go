@@ -410,10 +410,122 @@ func TestSRPolicyInputTrapAndLoss(t *testing.T) {
 				t.Fatal(err)
 			}
 			w.check(t, 1, "fd00::1")
+			p = policyRegister(t, m, r)
+			w.check(t, 1, "fd00::1")
 			if err := p.failInput("incomplete"); err != nil {
 				t.Fatal(err)
 			}
 			w.check(t, 0, "")
 		})
+	}
+}
+
+func TestSRPolicyRestartHandover(t *testing.T) {
+	for _, tc := range []string{"add-input", "restart-again"} {
+		t.Run(tc, func(t *testing.T) {
+			store, err := NewStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := policyReg(t)
+			first, _ := policyManager(t, store, false, 1)
+			if err := declarePolicies(policyRegister(t, first, r), candidate(100)); err != nil {
+				t.Fatal(err)
+			}
+			first.Close(context.Background())
+			restore := func() (*Manager, *testPolicyWriter) {
+				m, w := policyManager(t, store, true, 1)
+				if err := m.Restore(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				waitDelivered(t, m, r.Name)
+				return m, w
+			}
+			m, w := restore()
+			w.check(t, 1, "fd00::1")
+			if tc == "add-input" {
+				r.Backend, r.NativeID, r.Module = BackendNative, "bgp-observer", nil
+				r.Families = []bgp.Family{bgp.FamilyVPNv4}
+				r.Input = customInputPolicy(1, 0)
+				if err := m.Register(context.Background(), r); !errors.Is(err, ErrInputPolicyHeld) {
+					t.Fatalf("expected input policy refusal, got %v", err)
+				}
+				w.check(t, 1, "fd00::1")
+				return
+			}
+			if err := declarePolicies(m.plugins[r.Name].ops, candidate(101)); err != nil {
+				t.Fatal(err)
+			}
+			w.check(t, 2, "fd00::1")
+			m.Close(context.Background())
+			_, restarted := restore()
+			restarted.check(t, 2, "fd00::1")
+		})
+	}
+}
+
+func TestSRPolicyReplayAfterLiveBatch(t *testing.T) {
+	calls := 0
+	w, release := pausedBatchWorker(t, 2, func(context.Context, []byte) ([]byte, error) {
+		calls++
+		return nil, nil
+	}, func(err error) { t.Error(err) }, func(*v1.PluginEventStatus) {})
+	w.trackLive.Store(true)
+	epoch := w.beginSnapshot()
+	w.endSnapshot()
+	w.submitLiveRoute(liveTestRoute(1))
+	w.submitLiveRoute(liveTestRoute(2))
+	if w.completeReplay(epoch) {
+		t.Fatal("complete while two routes are queued")
+	}
+	release()
+	batchWorkerIdle(t, w)
+	if calls != 1 || !w.completeReplay(epoch) {
+		t.Fatalf("after one batch: calls %d, pending %d", calls, w.liveQueued.Load())
+	}
+}
+
+func TestSRPolicyFailedSaveThenWithdrawal(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, w := policyManager(t, store, false, 0)
+	r := policyReg(t)
+	p := policyRegister(t, m, r)
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	s := p.policyState()
+	s.declared, err = decodePolicies([]*v1.PluginSrPolicyCandidate{candidate(100)}, &r.Scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Let the rename succeed but fail the following directory sync.
+	p.policies.syncDir = func(string) error { return errors.New("directory sync failed") }
+	p.reconcilePoliciesLocked(s)
+	w.check(t, 1, "fd00::1")
+	if p.PendingDeclarations() != 1 {
+		t.Fatal("failed save not reported")
+	}
+	var visible policyState
+	if err := p.loadPoliciesLocked(&visible, true); err != nil || len(visible.held) != 1 {
+		t.Fatalf("rename was not visible: %v, %v", visible.held, err)
+	}
+	// The withdrawal returns to the last confirmed snapshot. A failed
+	// retry must keep the issue, and a successful one must rewrite disk.
+	s.declared = nil
+	p.reconcilePoliciesLocked(s)
+	w.check(t, 0, "")
+	if p.PendingDeclarations() != 1 {
+		t.Fatal("forgot the unconfirmed save")
+	}
+	p.policies.syncDir = syncDir
+	p.reconcilePoliciesLocked(s)
+	var restored policyState
+	if err := p.loadPoliciesLocked(&restored, true); err != nil {
+		t.Fatal(err)
+	}
+	if len(restored.held) != 0 || p.PendingDeclarations() != 0 {
+		t.Fatalf("restored %v, pending %d", restored.held, p.PendingDeclarations())
 	}
 }

@@ -148,7 +148,7 @@ func (*policyWaiting) Accepted() bool { return true }
 type policyState struct {
 	id                               uint32
 	declared, installed, held, saved srSet
-	issues                           issues
+	issues, uncertain                issues
 	backoff                          time.Duration
 	next                             time.Time
 }
@@ -244,19 +244,26 @@ func (p *PluginOps) reconcilePoliciesLocked(s *policyState) {
 	p.finishPoliciesLocked(s, next)
 }
 
+func (s *policyState) unsavedKeys() issues {
+	changed := issues{}
+	for k, c := range s.saved {
+		if !c.equal(s.installed[k]) {
+			changed[k] = v1.PluginItemStatus_REASON_APPLY
+		}
+	}
+	for k, c := range s.installed {
+		if !c.equal(s.saved[k]) {
+			changed[k] = v1.PluginItemStatus_REASON_APPLY
+		}
+	}
+	return changed
+}
+
 func (p *PluginOps) finishPoliciesLocked(s *policyState, next issues) {
 	if err := p.savePoliciesLocked(s); err != nil {
 		p.logger.Warn("could not save SR Policy candidates", zap.Error(err))
-		for k, c := range s.saved {
-			if !c.equal(s.installed[k]) {
-				next[k] = v1.PluginItemStatus_REASON_APPLY
-			}
-		}
-		for k, c := range s.installed {
-			if !c.equal(s.saved[k]) {
-				next[k] = v1.PluginItemStatus_REASON_APPLY
-			}
-		}
+		maps.Copy(next, s.unsavedKeys())
+		maps.Copy(next, s.uncertain)
 	}
 	s.issues = next
 	p.mu.Lock()

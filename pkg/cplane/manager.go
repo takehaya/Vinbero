@@ -514,7 +514,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		snapshots:        snapshots,
 		claims:           cfg.Claims,
 		headend:          reconciler,
-		policies:         policyBook{writer: cfg.SRPolicies, pool: cfg.SRPolicyPool, store: cfg.Store},
+		policies:         policyBook{writer: cfg.SRPolicies, pool: cfg.SRPolicyPool, store: cfg.Store, syncDir: syncDir},
 		headendHolds:     make(map[bpf.OwnerTag]*headendHold),
 		quotas:           cfg.Quotas.withDefaults(),
 		limits:           cfg.DefaultLimits,
@@ -1359,7 +1359,7 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	// whether they were taken over or not.
 	defer p.ops.groups.sources.adopt(nil)
 	if m.isFlushPending(reg.Name) {
-		return m.flushPendingOwner(ctx, reg, p)
+		return m.flushPendingOwner(ctx, reg, p, true)
 	}
 	restore := false
 	if old == nil && p.firstStart {
@@ -1379,7 +1379,12 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		if m.inheritPredecessor(reg, p, old, preserveInput) || m.keepPredecessor(ctx, reg, p, old) {
 			return nil
 		}
-		return m.flushPendingOwner(ctx, reg, p)
+		// A recoverable trap bars inheritance of the input-dependent
+		// outputs. Its standing SR Policy declaration survives takeover.
+		old.ops.mu.Lock()
+		keepPolicies := old.ops.trapPending && old.ops.keepPoliciesOnTrap
+		old.ops.mu.Unlock()
+		return m.flushPendingOwner(ctx, reg, p, !keepPolicies)
 	}
 	if removed, err := p.ops.pruneOutOfScope(ctx, restore, p.worker); err != nil {
 		return m.failPrune(ctx, reg, p, removed, err)
@@ -1474,9 +1479,9 @@ func (m *Manager) setFlushPending(name string, pending bool) {
 	delete(m.flushPending, name)
 }
 
-func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *plugin) error {
+func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *plugin, policies bool) error {
 	m.setFlushPending(reg.Name, true)
-	if err := p.ops.Flush(); err != nil {
+	if err := p.ops.flush(policies); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
 	m.ownerFlushed(reg.Name)

@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/vrfbgp"
+	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 )
 
@@ -81,3 +83,29 @@ func TestPluginSRPolicySelection(t *testing.T) {
 }
 
 func keyWithID(k bgp.SRPolicyKey, id uint32) bgp.SRPolicyKey { k.Distinguisher = id; return k }
+
+func TestPluginSRPolicyRetainedThroughSweep(t *testing.T) {
+	dp := newSRPolicyGRDP()
+	dp.policies[7] = segs("fd00::7")
+	dp.policies[8] = segs("fd00::8")
+	store := &memSRPolicyStore{ids: map[string]uint32{"128/2001:db8::1": 7, "129/2001:db8::1": 8}}
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(),
+		WithGracefulRestart(), WithSRPolicyIDStore(store))
+	defer a.Close()
+	key := bgp.SRPolicyKey{Color: 128, Endpoint: netip.MustParseAddr("2001:db8::1"), Distinguisher: 42}
+	if err := a.ApplyPluginSRPolicy(key, 100, segs("fd00::7"), 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.SweepRetained(); err != nil {
+		t.Fatal(err)
+	}
+	if id := a.srPolicy.idOf(key.Color, key.Endpoint); id != 7 || len(dp.policies) != 1 || !slices.Equal(dp.policies[7], segs("fd00::7")) {
+		t.Fatalf("id=%d policies=%v, want only the restored path under id 7", id, dp.policies)
+	}
+	if err := a.ApplyPluginSRPolicy(key, 0, nil, 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(dp.policies) != 0 {
+		t.Fatalf("withdrawn policy survived: %v", dp.policies)
+	}
+}

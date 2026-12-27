@@ -342,6 +342,15 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 // can leave the rename durable and the bytes it points at not, which is
 // exactly the inconsistency the rename is there to prevent.
 func writeFileAtomic(path string, body []byte) error {
+	if err := replaceFile(path, body); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+// replaceFile makes the replacement visible. The caller must sync the
+// directory to make the rename durable across a crash.
+func replaceFile(path string, body []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp*")
 	if err != nil {
 		return err
@@ -366,14 +375,7 @@ func writeFileAtomic(path string, body []byte) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(name, path); err != nil {
-		return err
-	}
-	// The directory entry the rename created is itself buffered. Without
-	// this the rename can be lost on a crash even though the bytes it
-	// points at are safely on disk, which is the half of the guarantee
-	// that matters here: the manifest is what says the plugin exists.
-	return syncDir(filepath.Dir(path))
+	return os.Rename(name, path)
 }
 
 // modulePathFor resolves the module a manifest names, refusing anything

@@ -574,12 +574,14 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 
 SR Policy の権限を与えた登録には manifest version 5 を使います。
 host は設定済みの candidate が変わるたびに保存します。
-保存した集合が現在の quota を超える場合、形式が不正な場合、または scope の外にある場合、host はその集合の復元を見送り、plugin を起動します。
+quota を引き下げて保存した集合が収まらなくなった場合、形式が不正な場合、または scope の外にある場合、host はその集合の復元を見送り、plugin を起動します。
 plugin は新しい集合を宣言できます。
 
 graceful restart では、古い policy ID を掃除する前に、有効な candidate を SR Policy の table に戻します。
 復元した key の変更は、再起動の判定後に始めた replay で完全な宣言を受け取るか、判定から 5 秒が過ぎるまで保留します。
 新しい key はすぐに追加できます。
+新旧の key が同時に残る間は、設定済みの件数が plugin ごとの quota を一時的に超えることがあります。
+この間にもう一度再起動しても、quota が同じなら新旧の key をともに復元できます。
 登録し直しても新しい scope 内の key は保留を引き継ぎます。
 権限の取り消しや登録の解除では、すぐに candidate を撤去し、失敗すればエラーを返します。
 
