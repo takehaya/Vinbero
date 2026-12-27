@@ -24,6 +24,8 @@ working as a network with nothing but plugins.
    the address to the plugin in an event. The plugin chooses the name; the host
    chooses the value. A plugin that comes back with its memory lost and declares
    the same name gets the same address back.
+   With the plugin store enabled, the host reports a newly installed address even if
+   applying a later name in the same declaration fails.
    The host counts an address as told once the plugin has been handed the event. An event the full
    queue refused, or one dropped from the hold of a replay, is sent again before the next batch or on
    the worker's retry timer without a new declaration, so a plugin that declares its SIDs once still
@@ -409,10 +411,16 @@ declaration is still the full set, so from the plugin's side the result is the s
 full apply. This covers headend v4/v6 declarations and the composition headend. The
 composition's MUP uplink and EVPN service map are separate applies and do not use this
 record. They read the owner's entries from the maps on every apply. A MAC whose FDB entry
-already holds the declared value is not written again, and an endpoint gate is written once
-per apply however many uplinks it fronts; uplinks and peers are written again each time. So an
+already holds the declared value is not written again.
+The host acquires each endpoint gate once when writing the uplinks, however many share it.
+Uplinks and peers are written again each time. So an
 entry changed in a map behind the owner's back is put right by the next apply that reaches the
 maps.
+
+If a gate or uplink write returns `ENOSPC` or `E2BIG` because a map is full, the host stops writing MUP uplinks for this apply.
+For other errors, the host skips only the uplinks behind a failed gate or the individual uplink whose write failed.
+After a write failure, the host finishes the apply by releasing the owner's references to gates that none of its uplinks use.
+If an update fails, the existing uplink keeps its gate.
 
 For a composition, if the declaration (excluding the revision) is byte-for-byte identical
 to the last successfully applied one and the values derived from it are also the same, only
@@ -959,6 +967,8 @@ groups.
 
 When you register a running plugin with an input policy again under the same name, the host
 can keep its outputs in place during replay. Which outputs it keeps depends on what changed.
+The host compares route targets in input grants by their wire value. For example, `1.0:7`
+and `65536:7` are equivalent, while `0.65000:7` and `65000:7` encode different AS types.
 
 - If the configuration (byte for byte), input policy, families, behaviors, capabilities, scope
   and limits are the same and the previous instance has applied its declarations and kept up
@@ -995,8 +1005,10 @@ instance is applied that leaves it out:
   the whole group. A partial write can revert to the last complete value before the retry.
   At the deadline the host removes a held headend, MUP uplink, EVPN peer or MAC unless the
   latest pending declaration specifies the same value, in which case it checks again one
-  second later. The host compares headends with the group record and service entries with
-  the maps. A declaration whose values cannot be resolved protects no entry. Nor does a group
+  second later. This includes a composition committed during replay until the host applies it,
+  replaces it or discards it. If the snapshot fails or the host refuses publication, the
+  declarations from that replay stop protecting entries. The host compares headends with the
+  group record and service entries with the maps. A declaration whose values cannot be resolved protects no entry. Nor does a group
   that alone exceeds `max_headend_entries`, because the host could never apply it.
   A failed BGP withdrawal does not extend this deadline, so a route can remain advertised after its inherited forwarding expires.
 - The host retries a failed withdrawal even if a replay replaces the pending declaration.
@@ -1880,6 +1892,8 @@ The MUP and EVPN context input envelopes do not include grants. What an envelope
 context assignment by which the host narrows routes, the maximum number of paths the host passes
 at once (the input policy's `max_paths`; default 4096, maximum 65536), the call timeout of a WASM
 instance, and the operator's payload.
+The envelope and the plugin store express a positive call timeout in whole milliseconds,
+rounding down with a minimum of 1 ms. A zero timeout selects the host default.
 A plugin registered with contexts reads grants through the same function, so the envelope does
 not repeat them.
 Each context also states its MUP output scope (`PluginInputContext.mup_output`): the MUP route

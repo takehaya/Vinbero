@@ -829,6 +829,32 @@ func (m *Manager) checkDelegationFreeLocked(reg Registration, c inputContext) er
 	return nil
 }
 
+// sameInputPolicy ignores only differences in how the same route target
+// is written. The held policy may come from a manifest that failed to load.
+// Leave malformed targets intact and never edit either registration.
+func sameInputPolicy(a, b *v1.CplaneInputPolicy) bool {
+	if proto.Equal(a, b) {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	canonical := func(in *v1.CplaneInputPolicy) *v1.CplaneInputPolicy {
+		out := proto.Clone(in).(*v1.CplaneInputPolicy)
+		for _, c := range out.Contexts {
+			for _, g := range c.GetGrants() {
+				for i, raw := range g.GetRouteTargets() {
+					if rt, err := vpnid.Parse(raw); err == nil {
+						g.RouteTargets[i] = rt.String()
+					}
+				}
+			}
+		}
+		return out
+	}
+	return proto.Equal(canonical(a), canonical(b))
+}
+
 // ErrInputPolicyHeld is a registration that changes the input policy of a
 // plugin that is running or could not be restored. The request may be valid;
 // it has to wait until the plugin is unregistered.
@@ -837,12 +863,12 @@ var ErrInputPolicyHeld = errors.New("input policy cannot be changed while it is 
 func (m *Manager) checkInputRegistration(reg Registration, policy *inputPolicy) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if old := m.plugins[reg.Name]; old != nil && !proto.Equal(old.reg.Input, reg.Input) {
+	if old := m.plugins[reg.Name]; old != nil && !sameInputPolicy(old.reg.Input, reg.Input) {
 		return fmt.Errorf("cplane: plugin %q: %w: unregister the plugin and clean up before changing it", reg.Name, ErrInputPolicyHeld)
 	}
 	m.unrestoredMu.Lock()
 	defer m.unrestoredMu.Unlock()
-	if old, ok := m.unrestored[reg.Name]; ok && !proto.Equal(old.input, reg.Input) {
+	if old, ok := m.unrestored[reg.Name]; ok && !sameInputPolicy(old.input, reg.Input) {
 		return fmt.Errorf("cplane: plugin %q was not restored: %w: unregister the plugin to clean up before replacing it", reg.Name, ErrInputPolicyHeld)
 	}
 	if !policy.hasDelegation() {

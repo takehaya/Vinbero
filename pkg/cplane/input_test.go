@@ -587,3 +587,35 @@ func TestInputSRPolicyGrant(t *testing.T) {
 		}
 	}
 }
+
+func TestInputPolicyComparesRouteTargetsByWireValue(t *testing.T) {
+	reg := func(rt string) Registration {
+		in := &v1.CplaneInputPolicy{Version: 1, Contexts: []*v1.CplaneInputContext{{
+			Name: "vpn", Grants: []*v1.CplaneInputGrant{{Families: []string{"vpnv4"}, RouteTargets: []string{rt}}},
+		}}}
+		return Registration{Name: "vpn", Backend: BackendWASM, Input: in}
+	}
+	for _, pair := range [][2]string{{"065000:007", "65000:7"}, {"1.0:007", "65536:7"}} {
+		old, next := reg(pair[0]), reg(pair[1])
+		p := &plugin{reg: old}
+		m := &Manager{plugins: map[string]*plugin{old.Name: p}}
+		if !sameInputAuthority(p, next) || !sameCompilationAuthority(p, next) {
+			t.Errorf("authority changed for %v", pair)
+		}
+		for _, state := range []string{"running", "unrestored"} {
+			if state == "unrestored" {
+				m.plugins = nil
+				m.unrestored = map[string]UnrestoredPlugin{old.Name: {input: old.Input}}
+			}
+			if err := m.checkInputRegistration(next, nil); err != nil {
+				t.Errorf("%s, same wire value %v: %v", state, pair, err)
+			}
+			if err := m.checkInputRegistration(reg("0.65000:7"), nil); !errors.Is(err, ErrInputPolicyHeld) {
+				t.Errorf("%s, changed wire value: %v", state, err)
+			}
+		}
+		if old.Input.Contexts[0].Grants[0].RouteTargets[0] != pair[0] {
+			t.Fatal("comparison changed the held policy")
+		}
+	}
+}

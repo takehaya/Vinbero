@@ -433,7 +433,7 @@ func (p *PluginOps) expireKept() time.Duration {
 	// group to a composition between two reads, and neither would name it.
 	pending := sync.OnceValues(func() (compositionDesired, []*pendingGroup) {
 		p.mu.Lock()
-		txn, groups := p.waitingCompositionLocked(), slices.Collect(maps.Values(p.groupDecl))
+		txn, groups := p.expiryDeclarationsLocked()
 		p.mu.Unlock()
 		if txn != nil && txn.inherited.IsZero() {
 			if d, err := p.normalizeComposition(txn.composition); err == nil {
@@ -468,6 +468,26 @@ func (p *PluginOps) expireKept() time.Duration {
 	}
 	p.expireKeptSIDsLocked(&b, st)
 	return b.next
+}
+
+// expiryDeclarationsLocked includes the latest commit while Publish waits
+// for applyMu. A failed replay cannot protect entries with declarations
+// the next start marker will discard. The caller holds applyMu and mu.
+func (p *PluginOps) expiryDeclarationsLocked() (*applyTxn, []*pendingGroup) {
+	if !p.inputReplaying && !p.inputReady {
+		return p.waitingCompositionLocked(), nil
+	}
+	groups := slices.Collect(maps.Values(p.groupDecl))
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
+	for _, t := range p.staged {
+		if t.kind == kind && (t.seq == 0 || t.seq >= p.lastDesired[kind]) {
+			return t, groups
+		}
+	}
+	if t := p.publishingComposition; t != nil && !p.isStaleLocked(t) && t.seq > p.lastApplied[kind] {
+		return t, groups
+	}
+	return p.waitingCompositionLocked(), groups
 }
 
 // pendingGroupsLocked snapshots the declarations before resolving any

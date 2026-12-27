@@ -731,3 +731,56 @@ func TestOwnerRevokedLocalSIDDropsWaitingRoute(t *testing.T) {
 		t.Fatalf("still waiting without local_sid: %v", next.advertiseDecl)
 	}
 }
+
+func TestRouteWaitingForPartiallyAppliedLocalSIDs(t *testing.T) {
+	f := newHandoverFixture(t)
+	p, set := handoverOps(t, f)
+	early := declaredVPNRoute("10.6.0.0/24")
+	early.Srv6Sid = "fd00:1:1:1::"
+	if err := declareAdvertise(t, p, early); err != nil {
+		t.Fatal(err)
+	}
+	f.maps.failOn = "fd00:1:1:2::/128"
+	if err := commitLocalSIDs(t, p, &v1.PluginLocalSid{Name: "self", Locator: "main", Slot: 33},
+		&v1.PluginLocalSid{Name: "z", Locator: "main", Slot: 34}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); err == nil || !f.set.OwnsSID(ownerA, netip.MustParseAddr(early.Srv6Sid)) {
+		t.Fatalf("expected a partial local SID apply, got %v", err)
+	}
+	p.RetryPending()
+	if set.LiveCount(ownerA) != 1 {
+		t.Fatal("a route still waits for an installed SID while an unrelated name fails")
+	}
+}
+
+func TestRouteWaitingForAdoptedSIDAfterFailedMove(t *testing.T) {
+	f := newHandoverFixture(t)
+	self := f.apply([]LocalSID{selfDecl("main", 33, 0)})[0]
+	f.restart()
+	for i := 0; i < 16; i++ {
+		if _, _, err := f.allocator().AllocateReservedSID(fmt.Sprintf("held-%d", i), "second"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p, set := handoverOps(t, f)
+	p.onLocalSIDs = func(sids []AllocatedSID) bool {
+		t.Errorf("reported an address for a failed move: %v", sids)
+		return true
+	}
+	early := declaredVPNRoute("10.6.0.0/24")
+	early.Srv6Sid = self.SID.String()
+	if err := declareAdvertise(t, p, early); err != nil {
+		t.Fatal(err)
+	}
+	if err := commitLocalSIDs(t, p, &v1.PluginLocalSid{Name: "self", Locator: "second", Slot: 33}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); err == nil || !f.set.OwnsSID(ownerA, self.SID) {
+		t.Fatalf("expected adoption followed by a failed move, got %v", err)
+	}
+	p.RetryPending()
+	if set.LiveCount(ownerA) != 1 {
+		t.Fatal("a route still waits for the adopted SID")
+	}
+}

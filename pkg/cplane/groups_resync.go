@@ -2,7 +2,6 @@ package cplane
 
 import (
 	"fmt"
-	"slices"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -301,13 +300,12 @@ func (p *PluginOps) settleGroupEpochLocked() bool {
 	if !p.groupEpoch || p.groupComplete || !p.groupsLiveLocked() {
 		return false
 	}
-	keyed := p.groups.keyed()
-	if len(keyed) == 0 && len(p.groupDecl) == 0 {
+	if len(p.groupDecl) == 0 && !p.groups.hasKeyed() {
 		p.groupEpoch, p.groupEpochKeys = false, nil
 		p.endUnstatedLocked()
 		return false
 	}
-	if len(p.groupDecl) == 0 && !slices.ContainsFunc(keyed, func(key string) bool { return !isRestoredKey(key) }) {
+	if len(p.groupDecl) == 0 && !p.groups.hasDeclaredGroup() {
 		return false
 	}
 	began := !p.groupUnstated

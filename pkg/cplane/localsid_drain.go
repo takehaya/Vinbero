@@ -394,6 +394,7 @@ func (l *LocalSIDSet) setInstalled(owner bpf.OwnerTag, installed AllocatedSID) e
 	}
 	l.mu.Lock()
 	l.live[owner][installed.Name] = installed
+	l.installs.Add(1)
 	ended := l.applyDrainsLocked(owner, to)
 	l.mu.Unlock()
 	// The caller runs the hook for installed's own VRF.
@@ -558,6 +559,7 @@ func (l *LocalSIDSet) adoptRestoredDrain(owner bpf.OwnerTag, got AllocatedSID) e
 	l.updateDrain(owner, got.Name, got.generation, func(d *AllocatedSID) {
 		d.auxIndex = auxIndex
 		d.stranded, d.recoverOwnerless, d.fromInventory = false, false, false
+		l.installs.Add(1)
 	})
 	if got.drain.phase.answers() && got.decapVRF != "" {
 		// A held drain answers DecapSID again from here on.

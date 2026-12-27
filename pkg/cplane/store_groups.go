@@ -37,7 +37,7 @@ func (s *Store) MarkGroups(name string) error {
 
 // GroupsMarked reports whether the plugin declared a keyed group in an
 // earlier run. A mark that cannot be read, or reads as anything else, is
-// an error: the caller flushes.
+// an error. The caller skips adoption and prunes the owner.
 func (s *Store) GroupsMarked(name string) (bool, error) {
 	if s == nil {
 		return false, nil
