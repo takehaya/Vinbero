@@ -2,7 +2,10 @@ package cli
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -35,5 +38,30 @@ func TestPublishCLI(t *testing.T) {
 	}
 	if r.got.GetName() != "sample" || out != "current\n"+`"\xff\n" "\x1b[31m\r"`+"\n"+`"\t" "\x1b[31m\r"`+"\n" {
 		t.Fatalf("name %q, output %q", r.got.GetName(), out)
+	}
+}
+
+type failingExport struct{ writes int }
+
+func (w *failingExport) Write(p []byte) (int, error) {
+	if w.writes == 0 {
+		return 0, io.ErrClosedPipe
+	}
+	w.writes--
+	return len(p), nil
+}
+
+func TestPublishCLIOutputFailure(t *testing.T) {
+	mux := http.NewServeMux()
+	(&publicationRPC{}).route(mux)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	for i := range 3 { // state, first row, second row
+		app := NewApp()
+		app.Writer = &failingExport{writes: i}
+		err := app.Run([]string{"vinbero", "-s", srv.URL, "plugin", "cplane", "publications", "--name", "sample"})
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("write %d: got %v, want closed pipe", i, err)
+		}
 	}
 }

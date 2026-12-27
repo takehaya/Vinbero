@@ -624,11 +624,15 @@ func cplanePublications(c *cli.Context) error {
 	for stream.Receive() {
 		page := stream.Msg()
 		if first {
-			fmt.Println(page.State)
+			if _, err := fmt.Fprintln(c.App.Writer, page.State); err != nil {
+				return err
+			}
 			first = false
 		}
 		for _, pair := range page.Publications {
-			fmt.Printf("%+q %+q\n", pair.Key, pair.Value)
+			if _, err := fmt.Fprintf(c.App.Writer, "%+q %+q\n", pair.Key, pair.Value); err != nil {
+				return err
+			}
 		}
 	}
 	return stream.Err()
