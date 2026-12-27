@@ -71,7 +71,8 @@ type PluginOps struct {
 	retrying map[v1.PluginApplyKind]*applyTxn
 	// The staged LOCAL_SID remains visible until applied or held for
 	// retry. The route pass checks the same set in either state.
-	publishingSIDs *applyTxn // guarded by mu
+	publishingSIDs        *applyTxn // guarded by mu
+	publishingComposition *applyTxn // for takeover expiry, guarded by mu
 
 	strictInputs               bool
 	inputReady, inputReplaying bool
@@ -184,8 +185,8 @@ type PluginOps struct {
 	// The notices of this instance's local SIDs (localsid_notice.go),
 	// guarded by mu. notifiedSIDs is what the instance was handed,
 	// queuedSIDs what is on its way to it, both by name with the address
-	// and SID structure; liveSIDs is the set the last applied declaration
-	// resolved to. noticeOwed is set when a live allocation is in neither,
+	// and SID structure; liveSIDs tracks confirmed allocations,
+	// including partial installs. noticeOwed is set when a live allocation is in neither,
 	// because its notice could not be queued or was lost, and noticeEpoch
 	// changes with the instance, so a notice the previous one queued
 	// records nothing for the next.
@@ -838,6 +839,8 @@ func (p *PluginOps) Publish() error {
 			p.publishingAdvertise = max(p.publishingAdvertise, txn.seq)
 		} else if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
 			p.publishingSIDs = txn
+		} else if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
+			p.publishingComposition = txn
 		}
 	}
 	p.mu.Unlock()
@@ -845,6 +848,7 @@ func (p *PluginOps) Publish() error {
 		p.mu.Lock()
 		p.publishingAdvertise = 0
 		p.publishingSIDs = nil
+		p.publishingComposition = nil
 		p.mu.Unlock()
 	}()
 
@@ -1430,8 +1434,17 @@ func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
 	}
+	before := p.localSIDs.installs.Load()
 	allocated, res, err := p.localSIDs.Apply(p.owner, txn.sids, p.quotas.MaxLocalSIDs)
 	if err != nil {
+		if p.localSIDs.inventory != nil {
+			p.noticePartialLocalSIDs(txn.sids)
+			// SID waits have no timer. Recheck after queuing the refused set
+			// so routes through addresses being released stay off the wire.
+			if p.waiting.Load() > 0 && p.localSIDs.installs.Load() != before {
+				p.edits.markRoutes()
+			}
+		}
 		return fmt.Errorf("apply commit: %w", err)
 	}
 	p.logger.Info("plugin local SID set applied",
@@ -1889,6 +1902,11 @@ func kindName(kind v1.PluginApplyKind) string {
 func (p *PluginOps) isStale(txn *applyTxn) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.isStaleLocked(txn)
+}
+
+// The caller holds applyMu and mu.
+func (p *PluginOps) isStaleLocked(txn *applyTxn) bool {
 	if p.gen.fenced() || (p.strictInputs && (txn.inputEpoch != p.inputEpoch || !p.inputReady)) {
 		return true
 	}

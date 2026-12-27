@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -300,5 +301,24 @@ func TestCompositionPartialHeadendFailureRetriesInFull(t *testing.T) {
 	defer f.mu.Unlock()
 	if e := f.v4["10.0.0.2/32"]; e == nil || f.owner4["10.0.0.3/32"] != p.owner {
 		t.Errorf("after the retry: 10.0.0.2 = %v, owners %v", e, f.owner4)
+	}
+}
+
+func TestRepairScheduleChecksForKeysWithoutAllocating(t *testing.T) {
+	p, _ := compositionOps(t)
+	now := time.Now()
+	p.groups.groups = map[string]*outputGroup{"": {}}
+	p.groupsRepairAt = now.Add(time.Minute)
+	if wait := p.repairGroups(now); wait != 0 {
+		t.Fatalf("composition alone scheduled repair in %v", wait)
+	}
+	p.groups.groups["g"] = &outputGroup{}
+	p.groupsRepairAt = now.Add(time.Minute)
+	if allocs := testing.AllocsPerRun(10, func() {
+		if p.repairGroups(now) != time.Minute {
+			t.Fatal("missed the keyed group")
+		}
+	}); allocs != 0 {
+		t.Errorf("checking the repair deadline made %v allocations", allocs)
 	}
 }

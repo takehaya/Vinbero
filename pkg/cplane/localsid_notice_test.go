@@ -187,3 +187,31 @@ func TestLocalSIDNoticeIsToldOnceHanded(t *testing.T) {
 		t.Fatalf("the replacement was sent %d notices, want one of its own", len(sent)-2)
 	}
 }
+
+func TestLocalSIDNoticeAfterPartialMove(t *testing.T) {
+	f := newHandoverFixture(t)
+	p, _ := handoverOps(t, f)
+	var seen []AllocatedSID
+	p.onLocalSIDs = func(sids []AllocatedSID) bool {
+		seen = append(seen, sids...)
+		return true
+	}
+	sameAddress := LocalSID{Name: "zz", Locator: "main", Slot: 35}
+	applySIDs(t, p, 1, selfDecl("main", 33, 0), sameAddress)
+	sameAddress.Slot = 36 // still serving at its old slot until the retry
+	moved := selfDecl("second", 33, 0)
+	last := LocalSID{Name: "z", Locator: "second", Slot: 34}
+	f.maps.failOn = "fd00:1:2:2::/128"
+	err := p.applyTransaction(&applyTxn{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID, seq: 2, sids: []LocalSID{moved, last, sameAddress}})
+	if err == nil || len(seen) == 0 || !f.set.HoldsDraining(ownerA) {
+		t.Fatalf("expected a move followed by an install failure, got %v and %v", seen, err)
+	}
+	if len(seen) != 3 || seen[2].Name != moved.Name || seen[2].SID == seen[0].SID || !f.set.OwnsSID(ownerA, seen[2].SID) {
+		t.Fatalf("expected the moved address despite the later error, got %v", seen)
+	}
+	f.maps.failOn = ""
+	applySIDs(t, p, 3, moved, last, sameAddress)
+	if len(seen) != 4 || seen[3].Name != last.Name {
+		t.Fatalf("retry should only report the last name, got %v", seen)
+	}
+}

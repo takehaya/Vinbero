@@ -300,6 +300,11 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 	if reg.Capabilities.Has(wasm.CapMap) || reg.Capabilities.Has(wasm.CapSRPolicy) || reg.Scope.hasSRPolicyScope() {
 		version = srPolicyManifestVersion
 	}
+	// The manifest stores whole milliseconds. Zero selects the default.
+	timeout := reg.Limits.CallTimeout.Milliseconds()
+	if reg.Limits.CallTimeout > 0 && timeout == 0 {
+		timeout = 1
+	}
 	m := manifest{
 		Backend: reg.Backend, NativeID: reg.NativeID, NativeVersion: reg.NativeVersion, NativeIdentity: reg.NativeIdentity,
 		Version:      version,
@@ -326,7 +331,7 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 		TickMillis:     reg.TickInterval.Milliseconds(),
 		MaxModuleBytes: reg.Limits.MaxModuleBytes,
 		MaxMemoryPages: reg.Limits.MaxMemoryPages,
-		CallTimeoutMs:  reg.Limits.CallTimeout.Milliseconds(),
+		CallTimeoutMs:  timeout,
 		MaxBufferBytes: reg.Limits.MaxBufferBytes,
 		Module:         moduleFile,
 		SavedAt:        time.Now().UTC().Format(time.RFC3339),

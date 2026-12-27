@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/cplane/native"
 	"github.com/takehaya/vinbero/pkg/locator"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 // restartRig is one plugin across two runs of the daemon: the maps (the
@@ -1173,5 +1175,25 @@ func TestStaleSecondsLengthensTheRestoredEVPNBound(t *testing.T) {
 	}
 	if len(f.fdb) != 0 || len(f.peers) != 0 || p.services.holdsRestoredEVPN(p.owner) {
 		t.Fatalf("%d FDB entries and %d peers are left past the bound", len(f.fdb), len(f.peers))
+	}
+}
+
+// The fallback can keep persistent local SIDs. A damaged groups mark
+// should identify the failed read without claiming a full flush.
+func TestUnreadableGroupsMarkWarning(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	m := &Manager{store: newTestStore(t), logger: zap.New(core)}
+	reg := Registration{Name: "restore"}
+	if err := os.WriteFile(m.store.groupsMarkPath(reg.Name), []byte("bad mark"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ops, _ := compositionOps(t)
+	ops.groups.sources = newSourceTracker(ops.policy, ops.logger)
+	if m.adoptRestored(t.Context(), reg, &plugin{ops: ops, input: &inputDelivery{}}) {
+		t.Fatal("adopted despite an unreadable groups mark")
+	}
+	got := logs.All()
+	if len(got) != 1 || !strings.Contains(got[0].Message, "keyed groups") || strings.Contains(got[0].Message, "flushing its state") {
+		t.Fatalf("unexpected warning: %v", got)
 	}
 }

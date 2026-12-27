@@ -102,11 +102,12 @@ func (s *groupStore) restored() []string { return s.heldFor(0) }
 // kind ends them, or with zero the restored ones, sorted.
 func (s *groupStore) heldFor(kind v1.PluginApplyKind) []string {
 	var keys []string
-	for _, key := range s.keyed() {
-		if isRestoredKey(key) && s.groups[key].endedBy == kind {
+	for key, g := range s.groups {
+		if isRestoredKey(key) && g.endedBy == kind {
 			keys = append(keys, key)
 		}
 	}
+	slices.Sort(keys)
 	return keys
 }
 
@@ -571,7 +572,7 @@ func (m *Manager) adoptRestored(ctx context.Context, reg Registration, p *plugin
 	}
 	marked, err := m.store.GroupsMarked(reg.Name)
 	if err != nil {
-		m.logger.Warn("could not read whether a plugin declared keyed groups; flushing its state",
+		m.logger.Warn("could not read whether a plugin declared keyed groups",
 			zap.String("plugin", reg.Name), zap.Error(err))
 		return false
 	}
@@ -584,7 +585,7 @@ func (m *Manager) adoptRestored(ctx context.Context, reg Registration, p *plugin
 	m.mu.Unlock()
 	removed, err := p.ops.adoptRestored(ctx, decided, marked)
 	if err != nil {
-		m.logger.Warn("could not adopt the state of a plugin's earlier run; flushing its state",
+		m.logger.Warn("could not adopt the state of a plugin's earlier run",
 			zap.String("plugin", reg.Name), zap.Error(err))
 		return false
 	}
