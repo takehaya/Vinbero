@@ -22,6 +22,16 @@ func (a *Applier) ApplyPluginSRPolicy(key bgp.SRPolicyKey, preference uint32, se
 	return err
 }
 
+func (t *srPolicyTable) admitPluginLocked(key policyKey, cp bgp.CandidatePath, pool int) error {
+	if err := ValidateSRPolicyCandidate(cp); err != nil {
+		return err
+	}
+	if t.pluginKeys[key] == 0 && len(t.pluginKeys) >= pool {
+		return bgp.ErrSRPolicyCapacity
+	}
+	return nil
+}
+
 func (t *srPolicyTable) pluginLocked(key policyKey, cp bgp.CandidatePath, pool int) error {
 	cid := candidateID{origin: cp.Origin, distinguisher: cp.Distinguisher}
 	src := bgp.PathSource{}
@@ -32,13 +42,12 @@ func (t *srPolicyTable) pluginLocked(key policyKey, cp bgp.CandidatePath, pool i
 		return nil
 	}
 	if !remove {
-		if err := ValidateSRPolicyCandidate(cp); err != nil {
+		if err := t.admitPluginLocked(key, cp, pool); err != nil {
 			return err
 		}
-		if t.pluginKeys[key] == 0 && len(t.pluginKeys) >= pool {
-			return bgp.ErrSRPolicyCapacity
+		if st == nil {
+			st = t.newStateLocked(key)
 		}
-		st = t.ensureState(key)
 	}
 	old, had := st.candidates[cid][src]
 	failed := t.failedLocked(key)
@@ -71,6 +80,9 @@ func (t *srPolicyTable) pluginLocked(key policyKey, cp bgp.CandidatePath, pool i
 			return bgp.ErrSRPolicyCapacity
 		}
 		return fmt.Errorf("cannot write SR Policy %d/%s", key.color, key.endpoint)
+	}
+	if allocated {
+		t.markDirty()
 	}
 	if remove {
 		t.pluginKeys[key]--

@@ -118,6 +118,8 @@ func TestPluginSRPolicyFailedFirstWriteDuringRestart(t *testing.T) {
 	table.retainedIDs = map[policyKey]uint32{{1, ep}: 7}
 	table.retainedMapIDs = map[uint32]struct{}{7: {}}
 	table.nextID = 7
+	// A queued save would scan every policy even though no ID changed.
+	table.persister = &srPolicyPersister{notify: make(chan struct{}, 1)}
 	dp.current[7] = segs("fd00::7")
 	dp.upsertErr = unix.E2BIG
 	for color := uint32(1); color <= 20; color++ {
@@ -135,6 +137,14 @@ func TestPluginSRPolicyFailedFirstWriteDuringRestart(t *testing.T) {
 	}
 	if len(table.failed)+len(table.waiting)+len(table.pluginKeys) != 0 {
 		t.Fatal("failed first write left work or a pool charge")
+	}
+	if len(table.persister.notify) != 0 {
+		t.Fatal("failed first write queued a snapshot")
+	}
+	dp.upsertErr = nil
+	key := bgp.SRPolicyKey{Color: 2, Endpoint: ep, Distinguisher: 1}
+	if err := a.ApplyPluginSRPolicy(key, 100, segs("fd00::2"), 1); err != nil || len(table.persister.notify) != 1 {
+		t.Fatalf("new ID was not queued for persistence: %v", err)
 	}
 }
 

@@ -546,6 +546,13 @@ func (t *srPolicyTable) ensureState(key policyKey) *policyState {
 	if st := t.byKey[key]; st != nil {
 		return st
 	}
+	st := t.newStateLocked(key)
+	t.markDirty()
+	return st
+}
+
+// The caller queues persistence once the new state is accepted.
+func (t *srPolicyTable) newStateLocked(key policyKey) *policyState {
 	var id uint32
 	if savedID, ok := t.retainedIDs[key]; ok {
 		delete(t.retainedIDs, key)
@@ -561,7 +568,6 @@ func (t *srPolicyTable) ensureState(key policyKey) *policyState {
 	if id != 0 {
 		t.byID[id] = &st.probe
 	}
-	t.markDirty()
 	return st
 }
 
@@ -617,6 +623,7 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 		t.freed = true
 	}
 	t.releaseStateLocked(key, st)
+	t.markDirty()
 }
 
 // The ID has no references, installed entry or restart protection.
@@ -627,7 +634,6 @@ func (t *srPolicyTable) releaseStateLocked(key policyKey, st *policyState) {
 	if st.id != 0 {
 		t.freeIDs = append(t.freeIDs, st.id)
 	}
-	t.markDirty()
 }
 
 // reconcile publishes the probe path only after the traffic path is in
