@@ -20,10 +20,17 @@ type PluginMapShape struct {
 	KeyType, ValueType                    string
 }
 
+// PluginMapCandidate keeps the write diagnostic out of the layout used
+// for pin identity and compatibility across program replacements.
+type PluginMapCandidate struct {
+	PluginMapShape
+	ProgramWrites bool
+}
+
 // ValidatePluginWithMaps validates a slot and collects controller candidates
 // in the same pass, including writes beyond the diagnostic limit.
-func ValidatePluginWithMaps(spec *ebpf.CollectionSpec, program, mapType string) (map[string]PluginMapShape, error) {
-	check := &roCheck{coll: spec, roMaps: SharedReadOnlyMapNamesSet(), candidates: map[string]PluginMapShape{}}
+func ValidatePluginWithMaps(spec *ebpf.CollectionSpec, program, mapType string) (map[string]PluginMapCandidate, error) {
+	check := &roCheck{coll: spec, roMaps: SharedReadOnlyMapNamesSet(), candidates: map[string]PluginMapCandidate{}}
 	_, err := validatePluginForSlot(spec, program, mapType, check)
 	return check.candidates, err
 }
@@ -36,30 +43,15 @@ func (c *roCheck) controllerMaps() {
 		return t.TypeName()
 	}
 	excluded := sharedMapNamesSet()
-	inner := map[*ebpf.MapSpec]bool{}
-	// Writes through an inner map are attributed to the outer map.
 	for _, name := range c.flow.names {
 		m := c.coll.Maps[name]
-		if m == nil || m.Type != ebpf.ArrayOfMaps && m.Type != ebpf.HashOfMaps {
-			continue
-		}
-		if m.InnerMap != nil {
-			excluded[m.InnerMap.Name] = struct{}{}
-			inner[m.InnerMap] = true
-		}
-		for _, kv := range m.Contents {
-			ref, _ := kv.Value.(string)
-			excluded[ref] = struct{}{}
-		}
-	}
-	for _, name := range c.flow.names {
-		m := c.coll.Maps[name]
-		if _, skip := excluded[name]; skip || m == nil || inner[m] || len(m.Contents) > 0 || m.Flags&(unix.BPF_F_RDONLY|unix.BPF_F_WRONLY) != 0 {
+		if _, skip := excluded[name]; skip || m == nil || len(m.Contents) > 0 || m.Flags&(unix.BPF_F_RDONLY|unix.BPF_F_WRONLY) != 0 {
 			continue
 		}
 		switch m.Type {
 		case ebpf.Hash, ebpf.Array, ebpf.LPMTrie, ebpf.PerCPUHash, ebpf.PerCPUArray:
-			c.candidates[name] = PluginMapShape{m.Type, m.KeySize, m.ValueSize, m.MaxEntries, m.Flags, typeName(m.Key), typeName(m.Value)}
+			layout := PluginMapShape{m.Type, m.KeySize, m.ValueSize, m.MaxEntries, m.Flags, typeName(m.Key), typeName(m.Value)}
+			c.candidates[name] = PluginMapCandidate{PluginMapShape: layout}
 		}
 	}
 }
@@ -98,14 +90,19 @@ type ControllerMap struct {
 func (m *ControllerMap) Shape() PluginMapShape { return m.Layout }
 
 // Snapshot reads a newly adopted map or recovers after a partial syscall.
-// The only writer replicates the first value across all CPUs.
+// Per-CPU declarations have a single value. Use CPU 0 for comparison,
+// ignoring alignment padding and the other CPUs' private updates.
 func (m *ControllerMap) Snapshot() (map[string]string, error) {
 	out := map[string]string{}
 	var key any
-	for {
+	for n := uint32(0); ; n++ {
 		k, err := m.NextKeyBytes(key)
 		if err != nil || k == nil {
 			return out, err
+		}
+		// Deleting the cursor can restart iteration at the first key.
+		if n >= m.MaxEntries() {
+			return nil, ebpf.ErrIterationAborted
 		}
 		raw, err := m.LookupBytes(k)
 		if err != nil {

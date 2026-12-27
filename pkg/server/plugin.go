@@ -489,7 +489,7 @@ func (s *PluginServer) register(msg *v1.PluginRegisterRequest) error {
 
 type preparedPlugin struct {
 	*ebpf.CollectionSpec
-	layouts map[string]bpf.PluginMapShape
+	layouts map[string]bpf.PluginMapCandidate
 }
 
 // prepare checks msg and builds its collection spec without the kernel:

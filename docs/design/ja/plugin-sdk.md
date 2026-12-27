@@ -363,14 +363,18 @@ ELF 内で `BPF_MAP_TYPE_HASH` / `PERCPU_ARRAY` などを独自に宣言する�
 [controller](cplane-plugin.md) に割り当てられるのは、ELF で初期値を指定していない `HASH`、`ARRAY`、`PERCPU_HASH`、`PERCPU_ARRAY`、`LPM_TRIE` です。
 user space から読み書きできるようにします。
 LRU は宣言した key を追い出すことがあるため対象外です。
-対象は選択した program が直接使う map に限ります。program が参照する外側の map に内側の map として指定したものは、読み出すだけでも対象外です。
-可能なら `BPF_F_RDONLY_PROG` を付けてください。
-静的解析で program からの書き込みが見つかると、warn でも登録時に割り当てを断ります。
-この検査はすべての書き込みを検出できるわけではありません。
-ほかから書き込むと、host が前回の宣言と比較しても差分を正しく求められなくなります。
+選択した program が直接参照する map なら、別の map の内側でも使えます。
+XDP program もこの map に書き込めます。
+登録時の検査で書き込みが見つかると、host は controller に map を割り当てるときに一度だけ、map 名を添えて警告を出します。
+外側の map を経由した書き込みなど、検査で見つからない場合もあります。
+program が読むだけなら `BPF_F_RDONLY_PROG` を付けてください。
 
+[controller の宣言](cplane-plugin.md#xdp-program-の-map-に書き込む) で値が変わらない行はそのまま残ります。
+値が変わった行は packet 数なども含めて丸ごと書き換えます。
 差し替え先の program には slot に入れる前に同じ map を渡します。
-map の名前、種類、key や value のサイズ、BTF の型名、flag、容量を変えたり、その map に書き込んだりする program への差し替えと、program の登録解除は、controller 名を示して `FAILED_PRECONDITION` で断ります。
+map の名前、種類、flag、容量は変えられません。
+key と value のサイズや BTF の型名も同じにしてください。
+これらを変える差し替えや program の登録解除は、controller 名を示して `FAILED_PRECONDITION` で断ります。
 形を変えるときは先に controller の登録を解除してください。
 
 ### plugin aux (SID 単位の設定値)

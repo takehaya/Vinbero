@@ -377,9 +377,26 @@ controller に `--capability map` と対象の slot を許可し、書き込む 
 `Client.ApplyMaps` (kind `MAP`、8) は、名前を挙げた map の中身を入れ替えます。
 省略した map の宣言は残ります。
 `PluginMapEntry` には許可された map の名前を slot も含めて書き、key と value を渡します。
-両方を空にした entry を一つ渡すと、その map を空にできます。
+両方を空にした entry を一つ渡すと、その map で宣言した行をすべて取り下げられます。
 key の重複、サイズの誤り、配列の範囲外の index、host 部が 0 でない LPM prefix、権限の不足、quota の超過があると、host は宣言全体を断ります。
 `MAP` の `apply_commit` は、quota を超えて宣言を断るときは 2 を、宣言を受け付けて書き込みの再試行を待つときは 4 を返します。
+
+XDP program も同じ行に書き込めます。
+たとえば Maglev の各 bucket に MAC address と packet 数を並べ、program が packet を数えます。
+host は宣言した値を前回の宣言と byte 単位で比べます。
+同じ宣言を繰り返しても、ほかの bucket を変えても、packet 数は残ります。
+MAC address を変えると、その行は packet 数も含めて丸ごと書き換わります。
+guest を再起動したときや、前回の宣言を引き継いで controller を差し替えたときも同じです。
+
+host は初めて map を管理するときに中身を読みます。
+daemon の再起動後や、前回の宣言が残っていないときの引継ぎでも読み直します。
+書き込みが途中で失敗した場合も同じです。
+[再起動時に保留した key](persistence.md#controller-に割り当てた-xdp-program-の-map) には、保留を解いてから宣言を反映します。
+宣言と異なる行は丸ごと書き換え、宣言にない key は program が追加したものも消します。
+配列では削除する要素に 0 を書きます。
+次に読み直すまでは宣言の差分だけを反映するので、空の宣言を送っても program が追加した行は残ることがあります。
+per-CPU map には全 CPU に同じ値を書きます。読み直すときに比べるのは CPU 0 の値だけです。
+ほかの CPU の値だけが違っても書き換えません。
 
 backend の map は、それを参照する map より先に指定してください。
 host は map が初めて現れた順に entry を追加、更新し、逆順に古い key を削除します。
@@ -390,7 +407,7 @@ host は map が初めて現れた順に entry を追加、更新し、逆順に
 
 復旧できる trap では宣言が残ります。
 controller を差し替えたら、引き継いだ map ごとに引継ぎの期限までに宣言し直してください。
-STRICT で入力を失ったときと登録を解除するときは、local SID の撤去後に map を空にします。
+STRICT で入力を失ったときと登録を解除するときは、local SID の撤去後に宣言した行と保留中の行を消します。
 撤去に失敗したら、XDP program を外す前に登録の解除を再試行してください。
 
 ### color で transport path を選ぶ

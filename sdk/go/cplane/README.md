@@ -306,7 +306,8 @@ The following smaller declaration sets bucket 1 and zeroes the other buckets.
 ```go
 const table = "headend_v4:16/maglev"
 err := client.ApplyMaps(cplane.MapEntry{
-    Map: table, Key: []byte{1, 0, 0, 0}, Value: []byte{2, 0, 192, 0, 2, 7},
+    Map: table, Key: []byte{1, 0, 0, 0},
+    Value: []byte{2, 0, 192, 0, 2, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 })
 ```
 
@@ -314,7 +315,9 @@ Pass all desired entries for each named map in order of dependency.
 A map omitted from the call keeps its entries.
 Use `client.ApplyMaps(cplane.MapEntry{Map: table})` to clear it.
 Encode integer fields in little-endian order and include the padding the XDP layout expects.
-The host replicates a per-CPU value on all CPUs and zeroes omitted array slots.
+An unchanged row keeps the packet count the program recorded. A change replaces the whole value, including the count.
+The host replicates a per-CPU value on all CPUs and zeroes removed array slots.
+See [map declarations](../../../docs/design/en/cplane-plugin.md#populate-a-private-xdp-map) for read-back after restart or a failed write.
 The client returns `ErrNoMap` before opening a transaction if the host lacks `FeatureMap` (256).
 
 ### Declare SR Policy candidates

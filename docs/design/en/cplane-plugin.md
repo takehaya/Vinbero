@@ -388,9 +388,20 @@ The [XDP SDK](plugin-sdk.md) describes which maps qualify.
 Use `Client.ApplyMaps` (kind `MAP`, 8) to replace the entries of the named maps.
 Omitted maps keep their declarations.
 A `PluginMapEntry` carries the full grant name, key and value.
-An entry with both byte strings empty clears that map.
+An entry with both byte strings empty withdraws all declared rows of that map.
 A duplicate key, an invalid size, an out-of-range array index, a noncanonical LPM prefix, a missing grant or a quota violation rejects the declaration.
 For `MAP`, `apply_commit` returns 2 if the quota prevents acceptance and 4 if the host accepted the declaration and is waiting to retry a write.
+
+The XDP program can update the same rows. For example, it can count packets beside the MAC address in each Maglev bucket.
+The host compares each declared value byte for byte with the previous declaration.
+Repeating a declaration or changing another bucket preserves the count. Changing the MAC replaces the whole value, including the count.
+A guest restart or a controller takeover that retains the previous declaration uses the same comparison.
+
+The host reads the map when it first adopts it, including after a daemon restart or a takeover without cached state.
+It also reads back maps whose writes may have partially succeeded.
+Subject to the [restart hold](persistence.md#controller-owned-xdp-maps), the host replaces each differing row in full and removes undeclared keys, including keys the program added.
+It zeroes removed array slots. Between reads, the host only tracks declared changes, so a row added by the program can survive an empty declaration.
+For per-CPU maps the host writes the same value to every CPU. Read-back compares only CPU 0. A difference on another CPU alone does not trigger a rewrite.
 
 List a backend map before a map that refers to it.
 The host writes additions and changes in order of first appearance and removes old keys in reverse order.
@@ -401,7 +412,7 @@ The `self` topic reports `APPLY` under `map/<grant>/<hex key>` for each outstand
 
 A recoverable trap keeps the declaration.
 A replacement controller must restate each inherited map before the takeover deadline.
-Strict input loss and unregister clear the maps after local SID cleanup.
+Strict input loss and unregister remove the declared and held rows after local SID cleanup.
 If cleanup fails, retry unregister before removing the XDP program.
 
 ### Select a transport path by color

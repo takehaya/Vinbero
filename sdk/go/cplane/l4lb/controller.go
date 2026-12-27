@@ -64,14 +64,17 @@ func (c *Controller) Tick(_ int64) {
 func maglev(active [256]bool) []cplane.MapEntry {
 	type backend struct {
 		next, stride int
-		mac          []byte
+		value        []byte
 	}
 	var peers []backend
 	for i, ok := range active {
 		if ok {
 			mac := []byte{2, 0, 0, 0, 0, byte(i)}
 			h := crc32.ChecksumIEEE(mac)
-			peers = append(peers, backend{int(h % size), 1 + int(h>>16)%(size-1), mac})
+			// struct backend has two padding bytes and a 64-bit packet count.
+			value := make([]byte, 16)
+			copy(value, mac)
+			peers = append(peers, backend{int(h % size), 1 + int(h>>16)%(size-1), value})
 		}
 	}
 	if len(peers) == 0 {
@@ -83,7 +86,7 @@ func maglev(active [256]bool) []cplane.MapEntry {
 		for out[p.next].Map != "" {
 			p.next = (p.next + p.stride) % size
 		}
-		out[p.next] = cplane.MapEntry{Map: table, Key: binary.LittleEndian.AppendUint32(nil, uint32(p.next)), Value: p.mac}
+		out[p.next] = cplane.MapEntry{Map: table, Key: binary.LittleEndian.AppendUint32(nil, uint32(p.next)), Value: p.value}
 	}
 	return out
 }

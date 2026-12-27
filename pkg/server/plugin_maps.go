@@ -13,6 +13,8 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/cilium/ebpf"
+	"go.uber.org/zap"
+
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane"
 )
@@ -21,8 +23,9 @@ import (
 // remains open even when a replacement program takes over its slot.
 type slotMap struct {
 	*bpf.ControllerMap
-	kernelID         ebpf.MapID
-	owner, signature string
+	kernelID              ebpf.MapID
+	owner, signature      string
+	programWrites, warned bool
 }
 
 func mapSignature(layout bpf.PluginMapShape) string {
@@ -85,7 +88,7 @@ func (s *PluginServer) OpenMapPins(root string, enabled bool) error {
 			return err
 		}
 		layout := bpf.PluginMapShape{Type: m.Type(), KeySize: m.KeySize(), ValueSize: m.ValueSize(), MaxEntries: m.MaxEntries(), Flags: m.Flags()}
-		s.tables[id] = &slotMap{&bpf.ControllerMap{Map: m, Layout: layout}, 0, string(owner), parts[3]}
+		s.tables[id] = &slotMap{ControllerMap: &bpf.ControllerMap{Map: m, Layout: layout}, owner: string(owner), signature: parts[3]}
 	}
 	return nil
 }
@@ -102,17 +105,27 @@ func (s *PluginServer) CloseMaps() {
 	clear(s.tables)
 }
 
+// Reservation and adoption both call BindMap for the same binding.
+func (s *PluginServer) warnMapWriterLocked(id string, m *slotMap) {
+	if m.programWrites && !m.warned {
+		s.logger.Warn("XDP program writes this map. Rows rewritten by the controller lose data stored by the program",
+			zap.String("map", id), zap.String("controller", m.owner))
+		m.warned = true
+	}
+}
+
 func (s *PluginServer) BindMap(owner, id string) (cplane.PluginMap, bool, error) {
 	s.slotMu.Lock()
 	defer s.slotMu.Unlock()
 	m := s.tables[id]
 	if m == nil {
-		return nil, false, fmt.Errorf("%w: %s must be a private read-only program map of a supported type", cplane.ErrGrantHeld, id)
+		return nil, false, fmt.Errorf("%w: %s must be a private program map of a supported type", cplane.ErrGrantHeld, id)
 	}
 	if m.owner != "" {
 		if m.owner != owner {
 			return nil, false, fmt.Errorf("%w: %s belongs to %s", cplane.ErrGrantHeld, id, m.owner)
 		}
+		s.warnMapWriterLocked(id, m)
 		return m.ControllerMap, false, nil
 	}
 	handle, err := ebpf.NewMapFromID(m.kernelID)
@@ -131,6 +144,7 @@ func (s *PluginServer) BindMap(owner, id string) (cplane.PluginMap, bool, error)
 	}
 	m.Map = handle
 	m.owner = owner
+	s.warnMapWriterLocked(id, m)
 	return m.ControllerMap, true, nil
 }
 
@@ -152,6 +166,7 @@ func (s *PluginServer) ReleaseMap(owner, id string) error {
 	} else {
 		m.ControllerMap = &bpf.ControllerMap{Layout: m.Layout}
 		m.owner = ""
+		m.warned = false
 	}
 	return nil
 }
@@ -182,15 +197,15 @@ func (s *PluginServer) OwnerMaps(owner string) []string {
 
 // A nil layout set describes an unregister. Check this before modifying
 // the slot record, and reuse every bound kernel map in the new collection.
-func (s *PluginServer) reuseMapsLocked(prefix string, layouts map[string]bpf.PluginMapShape, replace map[string]*ebpf.Map) error {
+func (s *PluginServer) reuseMapsLocked(prefix string, layouts map[string]bpf.PluginMapCandidate, replace map[string]*ebpf.Map) error {
 	for id, m := range s.tables {
 		name, ok := strings.CutPrefix(id, prefix)
 		if !ok || m.owner == "" {
 			continue
 		}
 		layout, ok := layouts[name]
-		if !ok || mapSignature(layout) != m.signature {
-			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("map %s must remain compatible and read-only for controller %q", id, m.owner))
+		if !ok || mapSignature(layout.PluginMapShape) != m.signature {
+			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("map %s must remain compatible for controller %q", id, m.owner))
 		}
 		if replace != nil {
 			replace[name] = m.Map
@@ -201,7 +216,7 @@ func (s *PluginServer) reuseMapsLocked(prefix string, layouts map[string]bpf.Plu
 
 // Only maps referenced by the selected program qualify. Its kernel
 // reference keeps each ID live after the collection closes.
-func loadedMaps(prefix string, layouts map[string]bpf.PluginMapShape, coll *ebpf.Collection) (map[string]*slotMap, error) {
+func loadedMaps(prefix string, layouts map[string]bpf.PluginMapCandidate, coll *ebpf.Collection) (map[string]*slotMap, error) {
 	tables := make(map[string]*slotMap, len(layouts))
 	for name, layout := range layouts {
 		if !validPluginIdent(name) {
@@ -215,7 +230,10 @@ func loadedMaps(prefix string, layouts map[string]bpf.PluginMapShape, coll *ebpf
 		if !ok {
 			return nil, fmt.Errorf("no kernel ID for map %s", name)
 		}
-		tables[prefix+name] = &slotMap{&bpf.ControllerMap{Layout: layout}, id, "", mapSignature(layout)}
+		tables[prefix+name] = &slotMap{
+			ControllerMap: &bpf.ControllerMap{Layout: layout.PluginMapShape},
+			kernelID:      id, signature: mapSignature(layout.PluginMapShape), programWrites: layout.ProgramWrites,
+		}
 	}
 	return tables, nil
 }
@@ -228,6 +246,10 @@ func (s *PluginServer) installMapsLocked(prefix string, tables map[string]*slotM
 	}
 	for id, m := range tables {
 		if bound := s.tables[id]; bound != nil {
+			bound.programWrites = m.programWrites
+			if bound.kernelID != 0 { // replacement of a running program
+				s.warnMapWriterLocked(id, bound)
+			}
 			bound.kernelID = m.kernelID
 		} else {
 			s.tables[id] = m

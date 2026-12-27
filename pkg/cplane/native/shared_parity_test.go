@@ -438,7 +438,7 @@ func TestL4LBParity(t *testing.T) {
 	if len(calls) != 3 || calls[0].Value != 8 || proto.Unmarshal(calls[1].Data, &out) != nil || len(out.MapEntries) != 257 {
 		t.Fatalf("wrong table, %d calls", len(calls))
 	}
-	if !bytes.Equal(out.MapEntries[256].Key, []byte{0, 1, 0, 0}) || !bytes.Equal(out.MapEntries[256].Value, []byte{2, 0, 0, 0, 0, 7}) {
+	if !bytes.Equal(out.MapEntries[256].Key, []byte{0, 1, 0, 0}) || !bytes.Equal(out.MapEntries[256].Value, []byte{2, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}) {
 		t.Fatal(out.MapEntries[256])
 	}
 	route.Route.IsWithdraw = true

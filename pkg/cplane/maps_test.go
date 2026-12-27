@@ -722,3 +722,41 @@ func TestMapIncomingCleanupScope(t *testing.T) {
 		}
 	}
 }
+
+// Only adoption and an uncertain write need a new snapshot. A guest
+// restart and a same-owner takeover both have the previous declaration.
+func TestMapProgramUpdates(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	p := policyRegister(t, m, r)
+	row := entry(backends, "a", "1")
+	if err := declareMaps(p, row); err != nil {
+		t.Fatal(err)
+	}
+	live := f.tables[backends].live
+	live["a"], live["x"] = "2", "3"
+	f.failRead = backends
+	if err := p.failInputSparing("trap"); err != nil {
+		t.Fatal(err)
+	}
+	p.BeginInstance()
+	if err := p.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	if err := declareMaps(p, row); err != nil || live["a"] != "2" {
+		t.Fatalf("guest restart: %v, %v", live, err)
+	}
+	p = policyRegister(t, m, r)
+	if err := declareMaps(p, row); err != nil || live["a"] != "2" || live["x"] != "3" {
+		t.Fatalf("takeover: %v, %v", live, err)
+	}
+	f.failRead, f.fail = "", backends
+	if err := declareMaps(p, row, entry(backends, "b", "4")); !acceptedWaiting(err) {
+		t.Fatalf("expected failed write, got %v", err)
+	}
+	m.applyMu.Lock()
+	f.fail = ""
+	m.applyMu.Unlock()
+	if err := declareMaps(p, row); err != nil || !maps.Equal(live, rows{"a": "1"}) {
+		t.Fatalf("read-back: %v, %v", live, err)
+	}
+}

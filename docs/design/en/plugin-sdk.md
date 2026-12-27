@@ -362,14 +362,14 @@ Unbound maps that an ELF declares on its own, such as `BPF_MAP_TYPE_HASH` / `PER
 Give a [controller](cplane-plugin.md) a private `HASH`, `ARRAY`, `PERCPU_HASH`, `PERCPU_ARRAY` or `LPM_TRIE` with no ELF initializers.
 Keep the map readable and writable from user space.
 LRU maps can evict declared keys and are ineligible.
-The selected program must use the map directly. A map named as an inner map by an outer map the program uses is ineligible, even if the program only reads it.
-Use `BPF_F_RDONLY_PROG` when possible.
-Registration rejects a binding if static analysis detects a program write, even in warn mode.
-This check is best effort.
-Other writers can invalidate the host's comparison with the last declaration.
+The selected program must reference the map directly. It can also use it as an inner map.
+The XDP program may write to the map. If the registration check detects a write, the host logs one warning per binding with the map name.
+Indirect writes can escape detection, for example through an outer map.
+Use `BPF_F_RDONLY_PROG` if the program only reads the map.
 
+A [controller declaration](cplane-plugin.md#populate-a-private-xdp-map) leaves unchanged rows alone and replaces changed values in full, including any packet counters.
 A replacement program gets the same map before entering the slot.
-Changing the map name, type, key or value size, BTF type names, flags or capacity, writing to the map, or unloading the program fails with `FAILED_PRECONDITION` naming the controller.
+Changing the map name, type, key or value size, BTF type names, flags or capacity, or unloading the program fails with `FAILED_PRECONDITION` naming the controller.
 Unregister the controller first to change the layout.
 
 ### Plugin aux (per-SID configuration)

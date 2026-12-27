@@ -1535,7 +1535,10 @@ type CplanePluginScope struct {
 	SrPolicyColors        []string `protobuf:"bytes,10,rep,name=sr_policy_colors,json=srPolicyColors,proto3" json:"sr_policy_colors,omitempty"`
 	SrPolicyEndpoints     []string `protobuf:"bytes,11,rep,name=sr_policy_endpoints,json=srPolicyEndpoints,proto3" json:"sr_policy_endpoints,omitempty"`
 	SrPolicyMaxPreference uint32   `protobuf:"varint,12,opt,name=sr_policy_max_preference,json=srPolicyMaxPreference,proto3" json:"sr_policy_max_preference,omitempty"` // Zero selects the default of 100.
-	Maps                  []string `protobuf:"bytes,41,rep,name=maps,proto3" json:"maps,omitempty"`                                                                     // map_type:slot/name
+	// Private XDP maps granted by map_type:slot/name. The program can
+	// write them too. See PluginGrants.maps for when a declaration
+	// overwrites program updates.
+	Maps []string `protobuf:"bytes,41,rep,name=maps,proto3" json:"maps,omitempty"`
 }
 
 func (x *CplanePluginScope) Reset() {

@@ -23,8 +23,11 @@ func TestControllerMapWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(allowed) != 1 || allowed["pool"].Type != ebpf.Array {
+	if len(allowed) != 2 || allowed["pool"].Type != ebpf.Array || allowed["counter"].Type != ebpf.Hash {
 		t.Fatal(allowed)
+	}
+	if allowed["pool"].ProgramWrites || !allowed["counter"].ProgramWrites {
+		t.Fatalf("wrong write diagnostics: %v", allowed)
 	}
 }
 
@@ -76,6 +79,17 @@ func TestControllerMapKernel(t *testing.T) {
 						t.Fatal(v)
 					}
 				}
+				// Read-back compares CPU 0, even when other copies differ.
+				if len(values) > 1 {
+					values[1][0]++
+					if err := raw.Put([]byte(remove[0]), values); err != nil {
+						t.Fatal(err)
+					}
+					got, err := m.Snapshot()
+					if err != nil || !maps.Equal(got, add) {
+						t.Fatalf("per-CPU comparison %v %v", got, err)
+					}
+				}
 			}
 			if err = m.Write(nil, remove); err != nil {
 				t.Fatal(err)
@@ -99,8 +113,7 @@ func TestControllerMapKeys(t *testing.T) {
 	}
 }
 
-// Even a read-only lookup through an outer map rules out the inner map.
-// Keep a direct reference too, so filtering unused maps cannot hide it.
+// A directly referenced private map can also be an inner map.
 func TestControllerMapInner(t *testing.T) {
 	inner := &ebpf.MapSpec{Name: "counter", Type: ebpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1}
 	outer := &ebpf.MapSpec{Name: "family", Type: ebpf.ArrayOfMaps, KeySize: 4, ValueSize: 4, MaxEntries: 1}
@@ -120,8 +133,8 @@ func TestControllerMapInner(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(allowed) > 0 {
-			t.Fatalf("initializer=%t: inner map offered to controller: %v", initializer, allowed)
+		if len(allowed) != 1 || allowed["counter"].Type != ebpf.Array {
+			t.Fatalf("initializer=%t: want only the inner map: %v", initializer, allowed)
 		}
 	}
 }

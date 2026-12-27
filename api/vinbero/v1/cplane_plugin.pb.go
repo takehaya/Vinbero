@@ -2929,7 +2929,15 @@ type PluginGrants struct {
 	SrPolicyColors        []string `protobuf:"bytes,14,rep,name=sr_policy_colors,json=srPolicyColors,proto3" json:"sr_policy_colors,omitempty"`
 	SrPolicyEndpoints     []string `protobuf:"bytes,15,rep,name=sr_policy_endpoints,json=srPolicyEndpoints,proto3" json:"sr_policy_endpoints,omitempty"`
 	SrPolicyMaxPreference uint32   `protobuf:"varint,16,opt,name=sr_policy_max_preference,json=srPolicyMaxPreference,proto3" json:"sr_policy_max_preference,omitempty"`
-	Maps                  []string `protobuf:"bytes,41,rep,name=maps,proto3" json:"maps,omitempty"` // map_type:slot/name
+	// Each map_type:slot/name grants one controller a private XDP map.
+	// The program may write it too. An unchanged declaration leaves its
+	// updates intact. A changed row replaces the entire value.
+	// After daemon restart, takeover without cached state or a failed
+	// write, the host reads the map and reconciles it with the declaration
+	// once any restart hold ends. It rewrites differing rows and removes
+	// undeclared keys (zeroes array slots). Per-CPU writes replicate one
+	// value to all CPUs. Read-back compares only CPU 0.
+	Maps []string `protobuf:"bytes,41,rep,name=maps,proto3" json:"maps,omitempty"`
 }
 
 func (x *PluginGrants) Reset() {

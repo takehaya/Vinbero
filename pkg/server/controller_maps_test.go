@@ -14,6 +14,7 @@ import (
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/sys/unix"
 )
 
@@ -43,8 +44,9 @@ func TestControllerMapSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer objs.Close()
+	core, warnings := observer.New(zap.WarnLevel)
 	start := func() *PluginServer {
-		s := NewPluginServer(bpf.NewMapOperations(objs), nil, bpf.ROEnforceEnforce, zap.NewNop())
+		s := NewPluginServer(bpf.NewMapOperations(objs), nil, bpf.ROEnforceEnforce, zap.New(core))
 		s.SetRecordDir(records)
 		if err := s.OpenMapPins(root, true); err != nil {
 			t.Fatal(err)
@@ -65,6 +67,9 @@ func TestControllerMapSlot(t *testing.T) {
 	if table := s.tables[id]; table == nil || table.Map != nil || table.kernelID == 0 {
 		t.Fatalf("unbound map: %+v", table)
 	}
+	if warnings.Len() != 0 {
+		t.Fatal("warned before binding", warnings.All())
+	}
 	h, fresh, err := s.BindMap("lb", id)
 	if err != nil || !fresh {
 		t.Fatalf("bind: %v %v", fresh, err)
@@ -72,8 +77,21 @@ func TestControllerMapSlot(t *testing.T) {
 	if _, _, err := s.BindMap("second", id); err == nil {
 		t.Fatal("two owners")
 	}
+	checkWarning := func() {
+		t.Helper()
+		if _, fresh, err := s.BindMap("lb", id); err != nil || fresh {
+			t.Fatalf("repeat bind: %v %v", fresh, err)
+		}
+		logs := warnings.TakeAll()
+		if len(logs) != 1 || logs[0].ContextMap()["map"] != id || logs[0].ContextMap()["controller"] != "lb" ||
+			!strings.Contains(logs[0].Message, "lose data stored by the program") {
+			t.Fatalf("want one warning per binding, got %v", logs)
+		}
+	}
+	checkWarning()
 	key := "\x01\x00\x00\x00"
-	if err := h.Write(map[string]string{key: "123456"}, nil); err != nil {
+	value := "123456" + strings.Repeat("\x00", 10)
+	if err := h.Write(map[string]string{key: value}, nil); err != nil {
 		t.Fatal(err)
 	}
 	info, err := h.(*bpf.ControllerMap).Info()
@@ -99,13 +117,16 @@ func TestControllerMapSlot(t *testing.T) {
 			t.Fatalf("slot uses %v instead of %d", ids, mapID)
 		}
 		entries, err := h.Snapshot()
-		if err != nil || entries[key] != "123456" {
+		if err != nil || entries[key] != value {
 			t.Fatalf("lost contents: %v %v", entries, err)
 		}
 	}
 	check()
 	register()
 	check()
+	if warnings.Len() != 0 {
+		t.Fatal("duplicate warning on program replacement", warnings.All())
+	}
 	spec, err := s.prepare(req)
 	if err != nil {
 		t.Fatal(err)
@@ -138,6 +159,7 @@ func TestControllerMapSlot(t *testing.T) {
 	if err != nil || fresh {
 		t.Fatalf("reuse %v %v", fresh, err)
 	}
+	checkWarning()
 	check()
 	unregister := func() error {
 		_, err := s.PluginUnregister(ctx, connect.NewRequest(&v1.PluginUnregisterRequest{MapType: bpf.MapTypeHeadendV4, Index: 16}))
@@ -156,6 +178,7 @@ func TestControllerMapSlot(t *testing.T) {
 	if err != nil || !fresh {
 		t.Fatalf("rebind: %v %v", fresh, err)
 	}
+	checkWarning()
 	check()
 	if err := s.ReleaseMap("lb", id); err != nil {
 		t.Fatal(err)

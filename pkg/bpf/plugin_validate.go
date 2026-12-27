@@ -569,7 +569,10 @@ func (c *roCheck) addROMaps(at roViolation, target origin) {
 	names := c.flow.mapNames(target)
 	at.mixed = len(names) > 1 || target.stack != noStack || target.flags&originOther != 0
 	for _, name := range names {
-		delete(c.candidates, name)
+		if candidate, ok := c.candidates[name]; ok && !candidate.ProgramWrites {
+			candidate.ProgramWrites = true
+			c.candidates[name] = candidate
+		}
 		if _, ro := c.roMaps[name]; !ro {
 			continue
 		}
@@ -672,7 +675,7 @@ const maxListedViolations = 32
 
 // roCheck collects the violations of one program.
 type roCheck struct {
-	candidates map[string]PluginMapShape
+	candidates map[string]PluginMapCandidate
 	flow       *pluginFlow
 	coll       *ebpf.CollectionSpec // the ELF, or nil
 	roMaps     map[string]struct{}
@@ -683,9 +686,6 @@ type roCheck struct {
 }
 
 func (c *roCheck) add(v roViolation) {
-	if v.mapName == "" {
-		clear(c.candidates)
-	}
 	c.count++
 	c.fatal = c.fatal || v.fatal
 	if len(c.violations) < maxListedViolations {
