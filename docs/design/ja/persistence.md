@@ -4,13 +4,13 @@ daemon (`vinberod`) の再起動と host の再起動の後に何が残るかを
 
 ## 再起動の後に残るもの
 
-保存先は 3 つです。`state.json`、cplane store、XDP plugin の記録 (`xdp-plugins/`) で、どれも disk に残るので host の再起動でも戻ります。BPF map の entry は `settings.pin_maps.enabled: true` のときだけ kernel に残り、host の再起動では消えます。BGP で受けた経路は、session が上がって経路を受け直すと戻ります。
+保存先は 3 つです。`state.json`、cplane store (既定で有効)、XDP plugin の記録 (`xdp-plugins/`) で、どれも disk に残るので host の再起動でも戻ります。BPF map の entry は `settings.pin_maps.enabled: true` のときだけ kernel に残り、host の再起動では消えます。BGP で受けた経路は、session が上がって経路を受け直すと戻ります。
 
 表は、daemon を止めて起動し直したとき (pin の有無) と host の再起動の後に何が残るかを示します。`graceful_restart` を有効にすると、停止の間も転送を続けるために、さらに多くが残ります ([graceful restart](#graceful-restart))。
 
 | 作ったもの | `pin_maps` ありの再起動 | `pin_maps` なしの再起動 | host の再起動 |
 |---|---|---|---|
-| bridge (`vrf bridge-attach`、bridge member) | 残る (kernel の device)。`state.json` と照合して引き取る | 同じ | `state.json` から作り直す |
+| bridge と member (`vrf bridge-attach`、`vrf bridge-member-add`) | 残る (kernel の device)。`state.json` と照合して引き取る | 同じ | `state.json` から作り直す |
 | VRF device (`vrf create`)、vrf_id、実行時の AC (`vrf ac-add`)、ingress policy (`vrf policy`) | device は残る。vrf_id、AC、policy は `state.json` から戻す | 同じ | `state.json` から作り直す |
 | 実行時に attach した device (`device attach`、interface があるもの) | `state.json` から attach し直す | 同じ | attach し直す |
 | L2 headend の回線 (`hl2 create`) | `headend_l2_map` の entry が残る。`state.json` の記録と一致すればそのまま使い、一致しなければ消す | `state.json` から作り直す | `state.json` から作り直す |
@@ -23,7 +23,7 @@ daemon (`vinberod`) の再起動と host の再起動の後に何が残るかを
 | BGP で受けた経路 (VPN、EVPN、MUP、SR Policy) | 起動時に消す。経路を受け直すと戻る。`graceful_restart` では掃除 (sweep) まで残す | 同じ | 同じ |
 | XDP plugin の program (`plugin register`) | 記録した ELF を同じ slot に load し直す | 同じ | 同じ |
 | control-plane plugin の登録 (`--bgp-enabled` のとき) | cplane store から復元する | 同じ | 同じ |
-| control-plane plugin の local SID (`--bgp-enabled` のとき) | pin した entry を、宣言が一致すれば引き継ぐ | cplane store に記録した address で作り直す | cplane store に記録した address で作り直す |
+| control-plane plugin の local SID | pin した entry は残る。`--bgp-enabled` なら宣言が一致するとき引き継ぐ | 失う。`--bgp-enabled` なら cplane store に記録した address で作り直す | 失う |
 | control-plane plugin が書いた経路 (headend、EVPN、SR Policy candidate) | 残る。`--bgp-enabled` のときは宣言か replay で引き取る | 失う。`--bgp-enabled` のときは宣言と replay で作り直す | 失う |
 | controller に割り当てた XDP の map の entry (`MAP`) | 残る。`plugin_maps/` の pin を load の前に開き、`graceful_restart` は宣言が届くまで保留する | 失う。controller が入力から作り直す | 失う |
 | plugin の公開値 (`publish`) | 失う。読み手は `pending` を受け取り、公開元が宣言し直すと戻る | 同じ | 同じ |
@@ -34,7 +34,7 @@ daemon (`vinberod`) の再起動と host の再起動の後に何が残るかを
 
 API だけで組んだ L3 tenant (VRF device、AC、device attach、binding、locator、auto-advertise) と、EVPN auto-advertise で組んだ L2 segment (bridge、member、AC、回線、binding、locator) は、`pin_maps.enabled: false` でも何も入れ直さずに戻ります。`bgp advertise-*`、`mup create`、`sr-policy create` で登録した経路と policy も `state.json` に残り、`--bgp-enabled` の再起動で戻ります。
 
-BGP-LS から経路を計算する plugin (`srpce` など) は、store に残る登録内容 (input policy、起点、intent) から replay で経路を求め直します。store を作れない起動では plugin の行は戻らず、`state.json` を読めない起動は止まります ([永続化層](#永続化層-statejson))。
+BGP-LS から経路を計算する plugin (`srpce` など) は、store に残る登録内容 (input policy、起点、intent) から replay で経路を求め直します。store を作れない起動では plugin は復元されません。`state.json` を読めない起動は止まります ([永続化層](#永続化層-statejson))。
 
 既定は外部 controller が source of truth です (`pin_maps.enabled: false`)。`pin_maps.enabled: true` にすると data plane の entry も kernel に残り、daemon 単体でステートフルに運用できます。host の再起動では bpffs の pin が消えるので、pin に頼る行は「pin なし」と同じになります。`graceful_restart` は、停止の間に前回の program が前回の map で転送を続け、起動の最後に自分の program へ差し替えます。停止中に経路が変わった場合の扱いは [graceful restart](#graceful-restart) にあります。
 
@@ -43,7 +43,7 @@ BGP-LS から経路を計算する plugin (`srpce` など) は、store に残る
 `state.json` に保存するのは、Network Resource (Bridge / VRF)、実行時に attach した device、VRF オブジェクトの vrf_id と実行時に足した AC、API で作った VRF の BGP binding、L2 headend の回線、locator、Ethernet Segment、VRF の ingress policy、auto-advertise の service SID、operator の local SR Policy / MUP route / BGP 広告、runtime の BGP peer / policy / IRB です。保存先は `settings.state_path` (デフォルト `/var/lib/vinbero/state.json`) です。
 
 control-plane plugin の module と登録内容は別の [cplane store](cplane-plugin.md) に保存します。既定の directory は `settings.cplane_plugins.path` (`/var/lib/vinbero/cplane-plugins`) です。store 有効時は `local-sids/state.json` に local SID の名前と address、locator 定義、dispatch 宣言も保存し、`local-sids.version` で導入済みを記録します。
-`pin_maps` の有無にかかわらず、起動時に割り当てを予約します。plugin が同じ SID を宣言し直したときは、pin した entry が宣言どおりなら entry を残し、decap の grant だけを書きます (grant の map は pin しないためです)。locator、argument の長さ、decap VRF を変える宣言は、記録どおりに pin された古い SID を drain させながら新しい address へ移します。slot か aux を変える宣言は、entry を消さずに書き換えます (data plane が対応しないときは作り直します)。decap VRF が同じ VRF オブジェクトでなくなっている (VRF を消して同じ名前で作り直した) SID は、引き継ぎも同じ address への作り直しもしません。名前は新しい世代の address へ移り、古い entry は消します (「SID の保留」が設定されていれば保留します)。
+`pin_maps` の有無にかかわらず、起動時に割り当てを予約します。plugin が同じ SID を宣言し直したときは、pin した entry が宣言どおりなら entry を残し、decap の grant だけを書きます (grant の map は pin しないためです)。locator、argument の長さ、decap VRF を変える宣言は、記録どおりに pin された古い SID を drain させながら新しい address へ移します。slot か aux を変える宣言は、動いている間は entry を消さずに書き換えます。ただし、再起動の後の最初の宣言では entry を消してから作り直すので、その間その SID は止まります。decap VRF が同じ VRF オブジェクトでなくなっている (VRF を消して同じ名前で作り直した) SID は、引き継ぎも同じ address への作り直しもしません。名前は新しい世代の address へ移り、古い entry は消します (「SID の保留」が設定されていれば保留します)。
 aux index は pin した entry から読み、VRF ifindex はその時点で求め直します。inventory が欠落・破損している場合は起動を拒否します。store 無効時の SID 名は memory のみです。詳細は [local SID と daemon 再起動](cplane-plugin.md#local-sid-と-daemon-再起動) を参照してください。
 
 store の directory がなく、作ることもできないとき (read-only の file system、volume なしで起動した container)、vinberod は warning を出して store なしで動きます。何も復元せず、control-plane plugin の RPC は path を示す error で `failed_precondition` を返すので、再起動で失われる plugin は登録されません。directory があって開けないとき (読めない、または初めて使うときに書けない) は起動を止めます。そこにある plugin が失われるためです。参照先のない symbolic link を通る path (そこに mount されていない volume) でも起動を止めます。
@@ -578,7 +578,7 @@ cplane store の manifest は version 2〜9 で、daemon は登録内容に必�
 
 古い daemon は、自分が書かない version の manifest を復元せず、登録を unrestored として残します (`vinbero plugin cplane stats` に出ます)。pin した state はそのまま残り、disk 上の grant もそのまま残るので、新しい版に戻せば登録し直せます。古い daemon で動かす plugin は、その daemon が読める version で登録し直してください。
 
-local SID の inventory は version 1 と 2 があり、SID の drain 中か、名前が 2 世代目以降の address を持つときは version 2 になります。version 1 しか読まない daemon は version 2 の inventory を拒否するので、downgrade の前に drain が終わるのを待つか、その SID を削除してください。
+local SID の inventory は version 1 と 2 があり、drain 中の SID があるか、2 世代目以降の address を持つ名前 (またはその世代の記録を消した名前) があるときは version 2 になります。version 1 しか読まない daemon は version 2 の inventory を拒否するので、downgrade の前に drain が終わるのを待つか、その SID を削除してください。
 
 `state.json` は、この版が知らない field を持つ record があると起動を拒否します。その record 自体を知らない古い版は、それを読まずに起動し、次に `state.json` を書くときに消します。record は読むが field を知らない版は、その record で起動を拒否します。どちらの向きでも、入れ替えの前に `state.json` を控えてください。
 
@@ -587,18 +587,17 @@ local SID の inventory は version 1 と 2 があり、SID の drain 中か、�
 downgrade では、新しい版だけが知っている状態を先に片付けます。手順は次のとおりです。
 
 1. 今の daemon が動いているうちに、downgrade 先で使えない登録を解除します。headend の `paths` を宣言する plugin があり、pin した map を使い続ける場合は、plugin ごとに `vinbero plugin cplane unregister --name <name>` を実行して成功を確認します。古い data plane は予備の path を通常の path として扱い、主経路が正常でも予備経路にトラフィックを送ることがあります
-2. controller に XDP の map を割り当てた登録 (manifest version 8) も、今の daemon が entry と pin を消せるうちに同じコマンドで解除します。古い版は権限を復元できず、別の map で program を load します。pin が残っていると、再び新しい版にしたときに古い値を読み込むおそれがあります
+2. controller に XDP の map を割り当てた登録 (manifest version 8 以上) も、今の daemon が entry と pin を消せるうちに同じコマンドで解除します。古い版は権限を復元できず、別の map で program を load します。pin が残っていると、再び新しい版にしたときに古い値を読み込むおそれがあります
 3. drain 中の local SID があれば、終わるのを待つか、その SID を削除します。`local-sids/state.json` の `version` が 2 なら、drain 中の SID か、2 世代目以降の address を持つ名前があります。restore されなかった plugin の drain は `vinbero plugin cplane stats` に出ます。version 1 しか読まない daemon は version 2 の inventory を拒否します
 4. vinberod を止めます。`state.json` と cplane store を控えていないときは、ここで控えます
-5. downgrade 先の build が `BPF_F_RDONLY_PROG` 付きの pin を拒否する場合は、その build で [pin した map の作り直し](#pin-した-map-の作り直し) を行います。最後の起動をその build で行います
-6. `service_sids` の EVPN の記録 (`bd_id` 付き) と、`runtime_bgp_peers` の `passive_set` / `ebgp_multihop_set` / `add_paths_receive_set` は、それを知らない版で起動できません。upgrade の前に控えた `state.json` を戻すか、記録から取り除きます。控えた `state.json` を戻すときは、止めたまま次を実行します (既定の path)。
+5. `service_sids` の EVPN の記録 (`bd_id` 付き) と、`runtime_bgp_peers` の `passive_set` / `ebgp_multihop_set` / `add_paths_receive_set` は、それを知らない版で起動できません。upgrade の前に控えた `state.json` を戻すか、記録から取り除きます。控えた `state.json` を戻すときは、止めたまま次を実行します (既定の path)。
 
    ```bash
    cp -a /var/lib/vinbero/state.json.bak /var/lib/vinbero/state.json
    ```
 
-7. downgrade 先の build を配置し、`vinberod -c vinbero.yml` で起動します
-8. `vinbero plugin cplane stats` で unrestored の plugin が無いこと、`vinbero stats show` でカウンタが増えていることを確認します。古い daemon で plugin を動かすときは、その daemon が読める manifest version で `vinbero plugin cplane register` で登録し直します ([cplane-plugin.md](cplane-plugin.md#保存した登録が今の検査を通らないとき))
+6. downgrade 先の build が `BPF_F_RDONLY_PROG` 付きの pin を拒否する場合は、その build で [pin した map の作り直し](#pin-した-map-の作り直し) を行います。この手順の最後の起動が、downgrade 後の最初の起動になります。拒否しない場合は、downgrade 先の build を配置し、`vinberod -c vinbero.yml` で起動します
+7. `vinbero plugin cplane stats` で unrestored の plugin が無いこと、`vinbero stats show` でカウンタが増えていることを確認します。古い daemon で plugin を動かすときは、その daemon が読める manifest version で `vinbero plugin cplane register` で登録し直します ([cplane-plugin.md](cplane-plugin.md#保存した登録が今の検査を通らないとき))
 
 そのほかの record も、知らない field を持つと起動を拒否するか、古い版が次の保存で消します。各 record の規則はその節にあります。`state.json` を控えておけば、戻したときに元の記録を使えます。
 

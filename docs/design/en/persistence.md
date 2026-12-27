@@ -4,13 +4,13 @@ This page sums up what remains after a restart of the daemon (`vinberod`) and af
 
 ## What survives a restart
 
-State is kept in three places: `state.json`, the cplane store, and the XDP plugin records (`xdp-plugins/`). All three are on disk, so they come back after a host reboot too. Entries in BPF maps remain in the kernel only with `settings.pin_maps.enabled: true`, and a host reboot loses them. Routes received over BGP come back when the session comes up and the routes are received again.
+State is kept in three places: `state.json`, the cplane store (enabled by default), and the XDP plugin records (`xdp-plugins/`). All three are on disk, so they come back after a host reboot too. Entries in BPF maps remain in the kernel only with `settings.pin_maps.enabled: true`, and a host reboot loses them. Routes received over BGP come back when the session comes up and the routes are received again.
 
 The table shows what remains after a stop and start of the daemon (with and without pins) and after a host reboot. With `graceful_restart`, more survives, because forwarding continues during the stop ([Graceful restart](#graceful-restart)).
 
 | What was created | Restart with `pin_maps` | Restart without `pin_maps` | Host reboot |
 |---|---|---|---|
-| Bridges and members (`vrf bridge-attach`) | Kept (the kernel device); taken over after a check against `state.json` | The same | Rebuilt from `state.json` |
+| Bridges and members (`vrf bridge-attach`, `vrf bridge-member-add`) | Kept (the kernel device); taken over after a check against `state.json` | The same | Rebuilt from `state.json` |
 | VRF devices (`vrf create`), vrf_ids, runtime ACs (`vrf ac-add`), the ingress policy (`vrf policy`) | The device is kept; the vrf_id, ACs and policy come back from `state.json` | The same | Rebuilt from `state.json` |
 | Devices attached at runtime (`device attach`; those whose interface exists) | Attached again from `state.json` | The same | Attached again |
 | L2 headend circuits (`hl2 create`) | The `headend_l2_map` entry is kept and used as is when it matches the `state.json` record; a mismatch deletes it | Rebuilt from `state.json` | Rebuilt from `state.json` |
@@ -23,7 +23,7 @@ The table shows what remains after a stop and start of the daemon (with and with
 | Routes received over BGP (VPN, EVPN, MUP, SR Policy) | Deleted at startup and restored when the routes are received again; `graceful_restart` keeps them until the sweep | The same | The same |
 | XDP plugin programs (`plugin register`) | The recorded ELF is loaded into the same slot again | The same | The same |
 | Control-plane plugin registrations (with `--bgp-enabled`) | Restored from the cplane store | The same | The same |
-| Control-plane plugin local SIDs (with `--bgp-enabled`) | Pinned entries are taken over when the declaration matches | Rebuilt at the address recorded in the cplane store | Rebuilt at the address recorded in the cplane store |
+| Control-plane plugin local SIDs | Pinned entries remain; with `--bgp-enabled` they are taken over when the declaration matches | Lost; with `--bgp-enabled` rebuilt at the address recorded in the cplane store | Lost |
 | Routes written by control-plane plugins (headend, EVPN, SR Policy candidates) | Kept; with `--bgp-enabled` a declaration or replay takes them over | Lost; with `--bgp-enabled` rebuilt from declarations and replay | Lost |
 | Entries in XDP maps granted to a controller (`MAP`) | Kept; the pins under `plugin_maps/` are opened before the load, and `graceful_restart` holds them until the declaration arrives | Lost; the controller builds the table again from its input | Lost |
 | Plugin publications (`publish`) | Lost; readers receive `pending` until the publisher declares again | The same | The same |
@@ -34,7 +34,7 @@ The table shows what remains after a stop and start of the daemon (with and with
 
 An L3 tenant built only through the API (VRF devices, ACs, device attach, bindings, locators, auto-advertise) and an L2 segment built with EVPN auto-advertise (bridges, members, ACs, circuits, bindings, locators) come back without applying anything again, even with `pin_maps.enabled: false`. Routes and policies registered with `bgp advertise-*`, `mup create` and `sr-policy create` are also kept in `state.json` and come back on a restart with `--bgp-enabled`.
 
-A plugin that computes paths from BGP-LS (`srpce` and the like) computes them again from the replay and the registration the store keeps (its input policy, origin and intents). A start that cannot create the store restores no plugin row, and a start that cannot read `state.json` stops ([Persistence layer](#persistence-layer-statejson)).
+A plugin that computes paths from BGP-LS (`srpce` and the like) computes them again from the replay and the registration the store keeps (its input policy, origin and intents). A start that cannot create the store restores no plugin, and a start that cannot read `state.json` stops ([Persistence layer](#persistence-layer-statejson)).
 
 By default (`pin_maps.enabled: false`), an external controller is the source of truth. With `pin_maps.enabled: true`, data plane entries also remain in the kernel, so the daemon can run statefully on its own. A host reboot loses the pins in bpffs, so the rows that rely on pins behave as in the "without pinned maps" column. With `graceful_restart`, the earlier programs keep forwarding with the earlier maps during the stop, and the new daemon replaces them with its own at the end of startup. What happens when routes change during a stop is described in [Graceful restart](#graceful-restart).
 
@@ -43,7 +43,7 @@ By default (`pin_maps.enabled: false`), an external controller is the source of 
 `state.json` persists Network Resources (bridges / VRFs), devices attached at runtime, the vrf_ids of VRF objects and the ACs added at runtime, VRF BGP bindings created through the API, L2 headend circuits, locators, Ethernet Segments, the VRF ingress policy, auto-advertised service SIDs, the operator's local SR Policies / MUP routes / BGP advertisements, and the runtime BGP peers / policies / IRBs. It is stored at `settings.state_path` (default `/var/lib/vinbero/state.json`).
 
 Control-plane plugin modules and their registrations are saved in a separate [cplane store](cplane-plugin.md). Its default directory is `settings.cplane_plugins.path` (`/var/lib/vinbero/cplane-plugins`). With the store enabled, `local-sids/state.json` also holds local SID names and addresses, locator definitions and dispatch declarations, and `local-sids.version` records that this has been set up. 
-The allocations are reserved at startup with or without `pin_maps`. When a plugin declares the same SID again and the pinned entry matches the declaration, the entry is kept and only the decap grant is written (the grant map is not pinned). A declaration that changes the locator, the argument length or the decap VRF moves the SID to a new address while the old SID, pinned as recorded, drains. A declaration that changes only the slot or the aux rewrites the entry in place (and rebuilds it where the data plane cannot do that). A SID whose decap VRF is no longer the same VRF object (the VRF was deleted and created again under its name) is neither taken over nor installed again at its address; its name moves to a new generation's address, and the old entry is deleted (held when `sid_hold_time_sec` is set). 
+The allocations are reserved at startup with or without `pin_maps`. When a plugin declares the same SID again and the pinned entry matches the declaration, the entry is kept and only the decap grant is written (the grant map is not pinned). A declaration that changes the locator, the argument length or the decap VRF moves the SID to a new address while the old SID, pinned as recorded, drains. A declaration that changes only the slot or the aux rewrites the entry in place while the daemon runs, but the first declaration after a restart removes and reinstalls it, so the SID stops meanwhile. A SID whose decap VRF is no longer the same VRF object (the VRF was deleted and created again under its name) is neither taken over nor installed again at its address; its name moves to a new generation's address, and the old entry is deleted (held when `sid_hold_time_sec` is set). 
 The aux index is read from the pinned entry, and the VRF ifindex is resolved again at that point. If the inventory is missing or corrupt, startup is refused. With the store disabled, SID names live only in memory. For details, see [Local SIDs and daemon restart](cplane-plugin.md#local-sids-and-daemon-restart).
 
 If the store directory does not exist and cannot be created (a read-only file system, a container started without the volume), vinberod logs a warning and runs without the store. Nothing is restored, and the control-plane plugin RPCs answer `failed_precondition` with an error that names the path, so no plugin is registered that a restart would lose. A store directory that exists stops the start when it cannot be opened (read, or written on its first use), because the plugins in it would be lost. A path through a symbolic link whose target is missing (a volume that is not mounted there) stops the start too.
@@ -578,7 +578,7 @@ The cplane store's manifests are version 2 to 9, and the daemon writes the newes
 
 An older daemon does not restore a manifest whose version it does not write; it leaves the registration unrestored (`vinbero plugin cplane stats` shows it). Its pinned state stays in place and the grants stay on disk, so registering again with the newer version works. A plugin that should run on the older daemon must be registered again in a version that daemon reads.
 
-The local SID inventory has version 1 and 2, and is version 2 while a SID drains or a name holds an address of its second generation or later. A daemon that reads only version 1 refuses a version-2 inventory, so wait for the drain to end or delete that SID before the downgrade.
+The local SID inventory has version 1 and 2, and is version 2 while a SID drains, or while a name holds an address of its second generation or later (or its record of that generation was deleted). A daemon that reads only version 1 refuses a version-2 inventory, so wait for the drain to end or delete that SID before the downgrade.
 
 `state.json` is refused at startup when a record has a field this version does not know. An older version that does not know the record at all reads none of it and removes it on its next write of `state.json`; a version that reads the record but not a field in it refuses that record at startup. In either direction, copy `state.json` before the replacement.
 
@@ -587,18 +587,17 @@ The local SID inventory has version 1 and 2, and is version 2 while a SID drains
 A downgrade first removes state only the newer version knows. The steps are:
 
 1. While the current daemon still runs, unregister what the downgrade target cannot use. When plugins declare headend `paths` and the pinned maps are reused, run `vinbero plugin cplane unregister --name <name>` for each plugin and check that it succeeds. The older data plane treats a standby path as an ordinary path and can send traffic to it while the primary is healthy
-2. Unregister a controller granted XDP maps (manifest version 8) the same way, while the current daemon can still delete its entries and pins. The older version cannot restore the grant and loads the program on another map; a remaining pin can make a later upgrade read the old values
+2. Unregister a controller granted XDP maps (manifest version 8 or later) the same way, while the current daemon can still delete its entries and pins. The older version cannot restore the grant and loads the program on another map; a remaining pin can make a later upgrade read the old values
 3. If a local SID is draining, wait for it to finish or delete that SID. A `version` of 2 in `local-sids/state.json` means a draining SID, or a name holding an address of its second generation or later; `vinbero plugin cplane stats` lists the drains of unrestored plugins. A daemon that reads only inventory version 1 refuses a version-2 inventory
 4. Stop vinberod. If `state.json` and the cplane store have not been copied, copy them now
-5. When the target build refuses pins with `BPF_F_RDONLY_PROG`, run [Rebuilding pinned maps](#rebuilding-pinned-maps) with that build, and use that build for the final start
-6. An EVPN record in `service_sids` (with `bd_id`), and `passive_set` / `ebgp_multihop_set` / `add_paths_receive_set` in `runtime_bgp_peers`, cannot be started on a version that does not know them. Put back the `state.json` copied before the upgrade, or remove these records. To put the copy back, run this while the daemon is stopped (default path):
+5. An EVPN record in `service_sids` (with `bd_id`), and `passive_set` / `ebgp_multihop_set` / `add_paths_receive_set` in `runtime_bgp_peers`, cannot be started on a version that does not know them. Put back the `state.json` copied before the upgrade, or remove these records. To put the copy back, run this while the daemon is stopped (default path):
 
    ```bash
    cp -a /var/lib/vinbero/state.json.bak /var/lib/vinbero/state.json
    ```
 
-7. Install the target build and start it with `vinberod -c vinbero.yml`
-8. Check that `vinbero plugin cplane stats` lists no unrestored plugin and that the counters in `vinbero stats show` are increasing. To run a plugin on the older daemon, register it again with `vinbero plugin cplane register` in a manifest version that daemon reads ([cplane-plugin.md](cplane-plugin.md#when-a-stored-registration-fails-current-checks))
+6. When the target build refuses pins with `BPF_F_RDONLY_PROG`, run [Rebuilding pinned maps](#rebuilding-pinned-maps) with that build; the final start of that procedure is the first start after the downgrade. Otherwise install the target build and start it with `vinberod -c vinbero.yml`
+7. Check that `vinbero plugin cplane stats` lists no unrestored plugin and that the counters in `vinbero stats show` are increasing. To run a plugin on the older daemon, register it again with `vinbero plugin cplane register` in a manifest version that daemon reads ([cplane-plugin.md](cplane-plugin.md#when-a-stored-registration-fails-current-checks))
 
 For the other records, a field the older version does not know either stops the start or is removed on its next save. Each record's rule is in its section; with a copy of `state.json`, the original records can be used after going back.
 
