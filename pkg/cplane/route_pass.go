@@ -245,20 +245,13 @@ func (a *routePass) withdraw(ctx context.Context) (map[string]bool, error) {
 	}
 	keep := make(map[string]AdvertisedRoute, len(a.want))
 	for _, r := range a.want {
-		if a.barrier() {
-			var ok bool
-			r, ok = p.behindBarrier(r, a.owned)
-			if !ok {
-				continue
-			}
-		}
 		keep[r.key()] = r
 	}
 	var stale []string
 	for _, h := range a.held {
 		k := h.key()
 		r, ok := keep[k]
-		if !ok || r.id() != h.id() || (a.pruneOnly && !slices.Equal(r.RouteTargets, h.RouteTargets)) {
+		if !ok || r.id() != h.id() || !a.canKeep(h, r) {
 			stale = append(stale, k)
 		}
 	}
@@ -266,16 +259,44 @@ func (a *routePass) withdraw(ctx context.Context) (map[string]bool, error) {
 	return stuck, err
 }
 
+func (a *routePass) canKeep(h, want AdvertisedRoute) bool {
+	if sameRoute(h, want) {
+		return true
+	}
+	// Even a later independent ADVERTISE may have failed to move the
+	// old path. Only an actual change in the ledger confirms that move.
+	if a.writesForwarding() && a.p.forward.destructive {
+		return false
+	}
+	if (a.barrier() || a.pruneOnly) && !slices.Equal(h.RouteTargets, want.RouteTargets) {
+		return false
+	}
+	return !a.barrier() || a.owned.allows(h)
+}
+
+func (a *routePass) writesForwarding() bool {
+	return a.p.forwardPending.Load() && (a.mode == applyComposition || a.mode == retryOwner || a.mode == sidChange || a.mode == refreshHost)
+}
+
 func (a *routePass) apply(ctx context.Context, fwdErr error) (int, error) {
 	p := a.p
-	stuck, withdrawErr := a.withdraw(ctx)
-	if p.forwardPending.Load() && (a.mode == applyComposition || a.mode == retryOwner || a.mode == sidChange || a.mode == refreshHost) {
-		wasPruned := p.forward.pruned
-		fwdErr = p.applyForwardingLocked(errors.Join(withdrawErr, fwdErr))
-		if fwdErr != nil && !wasPruned && p.forward.pruned && a.barrier() {
-			// A partial prune can invalidate the old value of a changed route.
-			stuck, withdrawErr = a.withdraw(ctx)
+	// Preflight identified the forwarding that will be replaced. Withdraw
+	// obsolete paths and any old value that cannot survive those writes.
+	// Only after every withdrawal succeeds may we change forwarding, then
+	// advertise the new values. An addition alone allows an in-place move.
+	write := a.writesForwarding()
+	if write && fwdErr == nil && p.serviceEntries != 0 {
+		// Include map entries left by an earlier partial service write.
+		d := p.forward.desired
+		var count int
+		count, fwdErr = p.services.combinedCount(p.owner, d)
+		if count > d.serviceCount {
+			p.forward.destructive = true
 		}
+	}
+	stuck, withdrawErr := a.withdraw(ctx)
+	if write {
+		fwdErr = p.applyForwardingLocked(errors.Join(withdrawErr, fwdErr))
 	}
 	advErr := a.advertise(ctx, stuck)
 	n := 0

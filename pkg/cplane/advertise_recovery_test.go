@@ -212,3 +212,29 @@ func (p *PluginOps) withdrawalsPending() bool {
 	}
 	return false
 }
+
+func TestEarlierCompositionWaitsForAFailedIndependentMove(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	if err := w.commit(compositionDecl([]string{mP1}, mRoute{mP1, mVRFA, "s1"})); err != nil {
+		t.Fatal(err)
+	}
+	w.p.beginInputReplay()
+	for _, d := range []mDecl{compositionDecl([]string{mP2}), advertiseDecl(mRoute{mP1, mVRFA, "s2"})} {
+		if err := w.commit(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.wire.failAdv[mP1], w.wire.failWd[mP1] = true, true
+	w.m.publish(w.pl, nil)
+	key := wireKey(mRDA, mP1)
+	if w.wireOf()[key] != w.addr["s1"].String() || w.fwd.v4[mP1] == nil || w.fwd.v4[mP2] != nil {
+		t.Fatalf("lost forwarding behind failed move: wire=%v, forwarding=%v, calls=%v", w.wireOf(), w.forwarding(), w.log.take())
+	}
+	w.heal()
+	allowRouteRetry(w.p)
+	w.p.RetryPending()
+	if w.wireOf()[key] != w.addr["s2"].String() || w.fwd.v4[mP2] == nil || w.fwd.v4[mP1] != nil {
+		t.Fatalf("move incomplete: wire=%v forwarding=%v", w.wireOf(), w.forwarding())
+	}
+}
