@@ -1,0 +1,280 @@
+package cplane
+
+import (
+	"bytes"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/vishvananda/netlink"
+	"github.com/vishvananda/netns"
+	"go.uber.org/zap"
+	"golang.org/x/sys/unix"
+
+	"github.com/takehaya/vinbero/pkg/netlinkwatch"
+	"github.com/takehaya/vinbero/pkg/vrf"
+	hostview "github.com/takehaya/vinbero/sdk/go/cplane/observe"
+)
+
+func hostNetns(t *testing.T) {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("needs a private network namespace")
+	}
+	runtime.LockOSThread()
+	old, err := netns.Get()
+	if err != nil {
+		runtime.UnlockOSThread()
+		t.Fatal(err)
+	}
+	ns, err := netns.New()
+	if err != nil {
+		_ = old.Close()
+		runtime.UnlockOSThread()
+		t.Skip(err)
+	}
+	t.Cleanup(func() {
+		if err := netns.Set(old); err != nil {
+			t.Error(err)
+		}
+		_ = old.Close()
+		_ = ns.Close()
+		runtime.UnlockOSThread()
+	})
+}
+
+func hostIP(t *testing.T, args ...string) {
+	t.Helper()
+	if out, err := exec.Command("ip", args...).CombinedOutput(); err != nil {
+		t.Fatalf("ip %v: %s %v", args, out, err)
+	}
+}
+
+func routeGateway(t *testing.T, o *observations, key string) string {
+	t.Helper()
+	raw := o.external[0].current[key]
+	if raw == nil {
+		return "absent"
+	}
+	value, err := hostview.DecodeRoute(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return value.Nexthop
+}
+
+func TestHostFeedKernel(t *testing.T) {
+	hostNetns(t)
+	ip := func(args ...string) { t.Helper(); hostIP(t, args...) }
+	ip("link", "add", "obs0", "type", "dummy")
+	ip("link", "set", "obs0", "up")
+	ip("addr", "add", "10.55.0.1/24", "dev", "obs0")
+	f := NewHostFeed(nil)
+	watcher, stop, err := netlinkwatch.StartLocalPrefixWatcher(t.Context(), zap.NewNop(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	f.WatchKernel = watcher.SetObserver
+	const a, b, c = "192.0.2.0/24", "192.0.3.0/24", "192.0.4.0/24"
+	o := watchHost(t, f, "route:global:"+a, "route:global:"+b, "route:global:"+c)
+	next := map[uint32]time.Time{}
+	f.refresh(t.Context(), time.Now(), next)
+	check := func(key string) {
+		t.Helper()
+		want := "absent"
+		if err := netlinkwatch.WalkTableRoutes(unix.AF_INET, unix.RT_TABLE_MAIN, func(r *netlink.Route) {
+			if r.Dst.String() == key && r.Type == unix.RTN_UNICAST {
+				t.Logf("kernel %s via %s, metric %d", key, r.Gw, r.Priority)
+				if want == "absent" {
+					want = r.Gw.String()
+				}
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, key+" via "+want, func() bool {
+			f.refresh(t.Context(), time.Now(), next)
+			if routeGateway(t, o, "global:"+key) != want {
+				return false
+			}
+			t.Logf("observed %s via %s", key, want)
+			return true
+		})
+	}
+	ip("-6", "route", "add", "2001:db8:1234::/64", "table", "734", "dev", "obs0")
+	count := 0
+	if err := netlinkwatch.WalkTableRoutes(unix.AF_UNSPEC, 734, func(*netlink.Route) { count++ }); err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+	ip("route", "add", "blackhole", a)
+	ip("route", "append", a, "via", "10.55.0.2")
+	check(a)
+	ip("route", "replace", a, "via", "10.55.0.3")
+	check(a)
+	ip("route", "del", a, "via", "10.55.0.3")
+	check(a)
+	ip("nexthop", "add", "id", "734", "via", "10.55.0.4", "dev", "obs0")
+	ip("route", "add", b, "nhid", "734")
+	check(b)
+	ip("nexthop", "replace", "id", "734", "via", "10.55.0.5", "dev", "obs0")
+	check(b)
+	ip("route", "del", b)
+	check(b)
+	ip("route", "add", "blackhole", c)
+	check(c)
+	ip("route", "replace", c, "via", "10.55.0.6")
+	check(c)
+}
+
+func TestHostFeedFallback(t *testing.T) {
+	hostNetns(t)
+	ip := func(args ...string) { t.Helper(); hostIP(t, args...) }
+	ip("link", "add", "obs0", "type", "dummy")
+	ip("link", "set", "obs0", "up")
+	ip("addr", "add", "10.55.0.1/24", "dev", "obs0")
+	const a, b = "192.0.2.0/24", "192.0.3.0/24"
+	ip("route", "add", a, "via", "10.55.0.2")
+	ip("route", "add", "192.0.2.0/25", "via", "10.55.0.3")
+	ip("route", "add", "blackhole", b)
+	f := NewHostFeed(nil)
+	o := watchHost(t, f, "route:global:"+a, "route:global:"+b)
+	dumps := 0
+	f.dump = func(family int, table uint32, visit func(*netlink.Route)) error {
+		dumps++
+		if family != unix.AF_INET || table != unix.RT_TABLE_MAIN {
+			t.Fatalf("dump of %d %d", family, table)
+		}
+		return netlinkwatch.WalkTableRoutes(family, table, visit)
+	}
+	next := map[uint32]time.Time{}
+	now := time.Now()
+	f.refresh(t.Context(), now, next)
+	if !o.external[0].active || routeGateway(t, o, "global:"+a) != "10.55.0.2" || routeGateway(t, o, "global:"+b) != "absent" || dumps != 1 {
+		t.Fatalf("first read %v dumps=%d", o.external[0].current, dumps)
+	}
+	ip("route", "replace", b, "via", "10.55.0.4")
+	f.Resync()
+	f.refresh(t.Context(), now.Add(100*time.Millisecond), next)
+	if routeGateway(t, o, "global:"+b) != "10.55.0.4" || dumps != 1 || len(f.dirty) != 1 {
+		t.Fatal("did not defer just the ambiguous key", dumps, len(f.dirty))
+	}
+	f.refresh(t.Context(), now.Add(2*time.Second), next)
+	if dumps != 2 || len(f.dirty) != 0 {
+		t.Fatal("did not retry ambiguous lookup", dumps, len(f.dirty))
+	}
+}
+
+func TestHostFeedVRF(t *testing.T) {
+	hostNetns(t)
+	m := vrf.NewManager()
+	f := NewHostFeed(m)
+	m.SetNamedTableObserver(func(name string, _, _ uint32, _ bool) { f.TableChanged(name) })
+	const key = "blue:192.0.2.0/24"
+	o := watchHost(t, f, "route:"+key)
+	ip := func(args ...string) { t.Helper(); hostIP(t, args...) }
+	ip("link", "add", "svc0", "type", "dummy")
+	create := func(table uint32, gw string) {
+		ip("link", "add", "blue", "type", "vrf", "table", fmt.Sprint(table))
+		ip("link", "set", "blue", "up")
+		ip("link", "set", "svc0", "master", "blue")
+		ip("link", "set", "svc0", "up")
+		ip("addr", "replace", "10.55.0.1/24", "dev", "svc0")
+		ip("route", "add", "table", fmt.Sprint(table), "192.0.2.0/24", "via", gw, "dev", "svc0")
+		l, err := netlink.LinkByName("blue")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.SetDevice("blue", vrf.Device{TableID: table, Ifindex: uint32(l.Attrs().Index)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want string) {
+		t.Helper()
+		f.refresh(t.Context(), time.Now(), map[uint32]time.Time{})
+		if got := routeGateway(t, o, key); got != want {
+			t.Fatalf("VRF route %s, want %s", got, want)
+		}
+	}
+	create(100, "10.55.0.2")
+	check("10.55.0.2")
+	m.Delete("blue")
+	ip("link", "del", "blue")
+	check("absent")
+	create(200, "10.55.0.3")
+	check("10.55.0.3")
+	if len(f.routes) != 1 {
+		t.Fatal("stale table index")
+	}
+}
+
+func TestHostFeedSharedDefault(t *testing.T) {
+	hostNetns(t)
+	hostIP(t, "link", "add", "obs0", "type", "dummy")
+	hostIP(t, "link", "set", "obs0", "up")
+	var input bytes.Buffer
+	for i := range 100000 {
+		fmt.Fprintf(&input, "route add 10.%d.%d.%d/32 dev obs0\n", i>>16, (i>>8)&255, i&255)
+	}
+	cmd := exec.Command("ip", "-batch", "-")
+	cmd.Stdin = &input
+	if b, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("populate: %s %v", b, err)
+	}
+	hostIP(t, "route", "add", "default", "dev", "obs0")
+	const key = "global:0.0.0.0/0"
+	f := NewHostFeed(nil)
+	requests, dumps := 0, 0
+	f.lookup = func(ip net.IP, opt *netlink.RouteGetOptions) ([]netlink.Route, error) {
+		requests++
+		if !ip.Equal(net.IPv4(240, 0, 0, 1)) || !opt.FIBMatch {
+			t.Fatal(ip, opt)
+		}
+		return netlink.RouteGetWithOptions(ip, opt)
+	}
+	f.dump = func(int, uint32, func(*netlink.Route)) error { dumps++; return unix.EIO }
+	a, b := watchHost(t, f, "route:"+key), watchHost(t, f, "route:"+key)
+	next := map[uint32]time.Time{}
+	read := func(want bool) {
+		f.refresh(t.Context(), time.Now(), next)
+		for _, o := range []*observations{a, b} {
+			if !o.external[0].active || (o.external[0].current[key] != nil) != want {
+				t.Fatalf("want present=%t, requests=%d, dumps=%d", want, requests, dumps)
+			}
+			for !o.worker.caughtUp() {
+				selfBatch(t, o)
+			}
+		}
+	}
+	read(true)
+	if requests != 1 || dumps != 0 {
+		t.Fatal(requests, dumps)
+	}
+	l, err := netlink.LinkByName("obs0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dst, _ := net.ParseCIDR("0.0.0.0/0")
+	route := netlink.Route{Table: unix.RT_TABLE_MAIN, LinkIndex: l.Attrs().Index, Dst: dst, Scope: netlink.SCOPE_LINK}
+	flap := func() {
+		if err := netlink.RouteDel(&route); err != nil {
+			t.Fatal(err)
+		}
+		f.Route(netlink.RouteUpdate{Route: route, Type: unix.RTM_DELROUTE})
+		read(false)
+		if err := netlink.RouteAdd(&route); err != nil {
+			t.Fatal(err)
+		}
+		f.Route(netlink.RouteUpdate{Route: route, Type: unix.RTM_NEWROUTE})
+		read(true)
+	}
+	allocs := testing.AllocsPerRun(1, flap) // warmup plus one measured delete/add
+	if requests != 5 || dumps != 0 {
+		t.Fatal(requests, dumps)
+	}
+	t.Logf("100000 routes, two observers: %d requests/flap, %d dumps, %.0f allocations/flap including netlink writes and both deliveries", (requests-1)/2, dumps, allocs)
+}

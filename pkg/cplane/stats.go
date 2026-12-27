@@ -24,7 +24,7 @@ import (
 //
 // Zero means the default; a negative value means unbounded, which is a
 // deliberate escape hatch rather than a value anyone should reach for.
-// Observations always have a hard limit of 65,536 keys per topic.
+// Observations always have a hard limit of 1,024 host keys per registration.
 type Quotas struct {
 	// MaxHeadendEntries caps owned forwarding keys: v4/v6 headends, MUP
 	// uplinks, EVPN peers and EVPN MACs. Equivalent service declarations
@@ -48,7 +48,7 @@ func DefaultQuotas() Quotas {
 		MaxHeadendEntries:   4096,
 		MaxAdvertisedRoutes: 4096,
 		MaxLocalSIDs:        256,
-		MaxObservedKeys:     65536,
+		MaxObservedKeys:     1024,
 	}
 }
 

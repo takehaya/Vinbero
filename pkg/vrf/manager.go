@@ -231,7 +231,7 @@ type Manager struct {
 	symIRBL3 map[string]int
 	// tableObserver hears of the kernel table of each VRF with a device
 	// facet (SetTableObserver). Guarded by mu.
-	tableObserver func(table, vrfID uint32, present bool)
+	tableObserver func(name string, table, vrfID uint32, present bool)
 }
 
 type runtimeACKey struct {
@@ -482,6 +482,17 @@ func (m *Manager) ByID(id uint32) (VRF, bool) {
 		return VRF{}, false
 	}
 	return m.byName[name].clone(), true
+}
+
+// DeviceTable reads the two routing lookup arguments without copying
+// the VRF's membership. A missing device has table zero.
+func (m *Manager) DeviceTable(name string) (table uint32, ifindex int) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if v := m.byName[name]; v != nil && v.Device != nil {
+		return v.Device.TableID, int(v.Device.Ifindex)
+	}
+	return 0, 0
 }
 
 // Get returns the VRF for name without creating it. The delete flow uses it
@@ -1090,6 +1101,17 @@ func (m *Manager) SetDevice(name string, d Device) (VRF, error) {
 // none. f runs under the manager's lock: it must not block or call the
 // manager.
 func (m *Manager) SetTableObserver(f func(table, vrfID uint32, present bool)) map[uint32][]uint32 {
+	if f == nil {
+		return m.SetNamedTableObserver(nil)
+	}
+	return m.SetNamedTableObserver(func(_ string, table, id uint32, present bool) {
+		f(table, id, present)
+	})
+}
+
+// SetNamedTableObserver is SetTableObserver with the VRF name supplied
+// under the same lock, including on deletion.
+func (m *Manager) SetNamedTableObserver(f func(string, uint32, uint32, bool)) map[uint32][]uint32 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.tableObserver = f
@@ -1104,7 +1126,7 @@ func (m *Manager) SetTableObserver(f func(table, vrfID uint32, present bool)) ma
 
 func (m *Manager) noteTableLocked(table, vrfID uint32, present bool) {
 	if m.tableObserver != nil && table != 0 {
-		m.tableObserver(table, vrfID, present)
+		m.tableObserver(m.byID[vrfID], table, vrfID, present)
 	}
 }
 

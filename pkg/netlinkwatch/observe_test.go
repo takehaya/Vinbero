@@ -13,9 +13,7 @@ func TestObserveKernelBeforeLocalFilter(t *testing.T) {
 	var w LocalPrefixWatcher
 	var links []string
 	var routes []netlink.RouteUpdate
-	active := false
-	w.SetObserver(&KernelObserver{
-		Active: func() bool { return active },
+	observer := &KernelObserver{
 		Link: func(l netlink.LinkAttrs, removed bool) {
 			if l.Index != 32 || l.OperState != netlink.OperUp || removed {
 				t.Errorf("link %v removed=%v", l, removed)
@@ -23,13 +21,14 @@ func TestObserveKernelBeforeLocalFilter(t *testing.T) {
 			links = append(links, l.Name)
 		},
 		Route:  func(u netlink.RouteUpdate) { routes = append(routes, u) },
-		Resync: func(bool) { t.Fatal("unexpected resync") },
-	})
+		Resync: func() { t.Fatal("unexpected resync") },
+	}
 	l := nl.NewIfInfomsg(unix.AF_UNSPEC)
 	l.Index, l.Flags = 32, unix.IFF_UP|unix.IFF_RUNNING
 	r := nl.NewRtMsg()
 	r.Family, r.Dst_len, r.Table, r.Type, r.Protocol = unix.AF_INET, 24, 40, unix.RTN_UNICAST, unix.RTPROT_STATIC
-	for _, active = range []bool{false, true} {
+	for _, current := range []*KernelObserver{nil, observer, nil} {
+		w.SetObserver(current)
 		if err := w.record(unix.RTM_NEWLINK, 0, slices.Concat(l.Serialize(), rtAttr(unix.IFLA_IFNAME, []byte("svc0\x00")), rtAttr(unix.IFLA_OPERSTATE, []byte{byte(netlink.OperUp)}))); err != nil {
 			t.Fatal(err)
 		}
@@ -42,13 +41,11 @@ func TestObserveKernelBeforeLocalFilter(t *testing.T) {
 	}
 }
 
-func TestObserverChecksAddressLoss(t *testing.T) {
+func TestObservationLeavesLocalChecksAlone(t *testing.T) {
 	var w LocalPrefixWatcher
-	w.SetObserver(&KernelObserver{Active: func() bool { return true }})
+	w.SetObserver(&KernelObserver{})
 	w.apply([]localQueued{{addrGone: 8}, {checkLink: 6}}, false)
-	for _, index := range []int{8, 6} {
-		if _, ok := w.pendingLinks[index]; !ok {
-			t.Errorf("skipped device check for observer on link %d", index)
-		}
+	if len(w.pendingLinks) != 0 {
+		t.Errorf("observer triggered a local device check: %v", w.pendingLinks)
 	}
 }

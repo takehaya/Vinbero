@@ -951,7 +951,7 @@ func (s *Session) disconnectDynamicPeers(ctx context.Context, srv *gobgpsrv.BgpS
 			s.logger.Warn("failed to disconnect dynamic peer during range deletion",
 				zap.String("peer", addr), zap.String("prefix", rk.prefix), zap.Error(err))
 		} else {
-			s.forgetObservedPeer(addr)
+			s.notePeer(addr)
 		}
 	}
 }
@@ -1445,7 +1445,7 @@ func (s *Session) processDynamicEvict(ctx context.Context, srv *gobgpsrv.BgpServ
 			zap.String("peer", req.addr), zap.Bool("ghost_check", req.checkGhost), zap.Error(err))
 		return
 	}
-	s.forgetObservedPeer(req.addr)
+	s.notePeer(req.addr)
 	if req.checkGhost {
 		s.logger.Debug("evicted failed dynamic BGP handshake", zap.String("peer", req.addr))
 		return

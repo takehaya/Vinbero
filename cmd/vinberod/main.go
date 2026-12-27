@@ -919,8 +919,8 @@ func run(cliCtx *cli.Context) error {
 	defer bc.sweepRetry.Stop()
 	if bc.session != nil {
 		bc.hostFeed = feed
-		feed.Peers = bc.session.SnapshotPeers
-		bc.session.SetPeerObserver(feed.PeerActive, feed.Peer)
+		feed.ReadPeer = bc.session.ObservedPeer
+		feed.WatchPeers = bc.session.SetPeerObserver
 	}
 
 	var routeDemux *demux.Demux

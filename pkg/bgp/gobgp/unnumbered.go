@@ -189,7 +189,7 @@ func (s *Session) demoteLiveUnnumberedLocked(
 		delete(s.peerGroupMembers, iface)
 	}
 	s.dynMu.Unlock()
-	s.forgetObservedPeer(canonResolved)
+	s.notePeer(canonResolved)
 	s.setPeerDescription(iface, cp.Description)
 	s.wakePendingUnnumbered()
 	s.logger.Warn("BGP live unnumbered peer link unavailable; demoted to pending for retry",

@@ -14,66 +14,84 @@ import (
 
 func TestObservePeer(t *testing.T) {
 	var s Session
-	var seen []bgp.PeerStatus
-	active := false
-	s.SetPeerObserver(func() bool { return active }, func(addr string, state func() bgp.PeerStatus) {
-		if addr != "192.0.2.2" {
-			t.Fatalf("peer key %q", addr)
-		}
-		seen = append(seen, state())
-	})
-	ev := &apiutil.WatchEventMessage_PeerEvent{Type: apiutil.PEER_EVENT_STATE, Peer: apiutil.Peer{State: apiutil.PeerState{
-		NeighborAddress: netip.MustParseAddr("::ffff:192.0.2.2"),
-		SessionState:    gobgppkt.BGP_FSM_ESTABLISHED,
-		LocalCap:        mpCaps(gobgppkt.RF_IPv6_UC),
+	var seen []string
+	ev := &apiutil.WatchEventMessage_PeerEvent{Peer: apiutil.Peer{State: apiutil.PeerState{
+		NeighborAddress: netip.MustParseAddr("::ffff:192.0.2.2"), SessionState: gobgppkt.BGP_FSM_ESTABLISHED,
 	}}}
 	s.observePeer(ev)
-	active = true
+	s.SetPeerObserver(func(addr string) { seen = append(seen, addr) })
 	s.observePeer(ev)
-	s.forgetObservedPeer("192.0.2.2")
-	if len(seen) != 2 || seen[0].SessionState != "established" || !slices.Equal(seen[0].Families, []bgp.Family{bgp.FamilyIPv6Unicast}) ||
-		seen[1].Neighbor != "192.0.2.2" || seen[1].SessionState != "" {
-		t.Fatalf("peer updates: %+v", seen)
+	s.notePeer("192.0.2.2")
+	s.SetPeerObserver(nil)
+	s.observePeer(ev)
+	if !slices.Equal(seen, []string{"192.0.2.2", "192.0.2.2"}) {
+		t.Fatal(seen)
 	}
 }
 
-func TestObservedPeerDeletionAndIdle(t *testing.T) {
-	const addr = "192.0.2.2"
-	s := &Session{staticPeers: map[string]struct{}{addr: {}}}
-	var state string
-	s.SetPeerObserver(func() bool { return true }, func(_ string, status func() bgp.PeerStatus) { state = status().SessionState })
-	event := &apiutil.WatchEventMessage_PeerEvent{Type: apiutil.PEER_EVENT_STATE, Peer: apiutil.Peer{State: apiutil.PeerState{NeighborAddress: netip.MustParseAddr(addr), SessionState: gobgppkt.BGP_FSM_IDLE}}}
-	s.observePeer(event)
-	if state != "idle" {
-		t.Fatal("configured idle peer missing")
-	}
-	delete(s.staticPeers, addr)
-	s.forgetObservedPeer(addr)
-	s.observePeer(event)
-	if state != "" {
-		t.Fatal("late IDLE restored deleted peer")
-	}
-}
-
-func TestObserveAddedDownPeer(t *testing.T) {
+func TestHostFeedPeerReuse(t *testing.T) {
 	s := newTestSession(t)
 	startTestSession(t, s)
-	got := make(chan bgp.PeerStatus, 4)
-	s.SetPeerObserver(func() bool { return true }, func(_ string, state func() bgp.PeerStatus) {
+	const target, other = "192.0.2.4", "192.0.2.5"
+	// Delay the WatchPeer stream on a different peer while the synchronous
+	// add and delete notifications pass it.
+	entered, resume := make(chan struct{}, 1), make(chan struct{})
+	defer func() {
 		select {
-		case got <- state():
+		case <-resume:
 		default:
+			close(resume)
+		}
+	}()
+	got := make(chan struct{}, 16)
+	s.SetPeerObserver(func(addr string) {
+		switch addr {
+		case other:
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-resume
+		case target:
+			select {
+			case got <- struct{}{}:
+			default:
+			}
 		}
 	})
-	if err := s.AddPeer(t.Context(), bgp.PeerConfig{Neighbor: "192.0.2.4", PeerASN: 65001, AdminDown: true, Families: []bgp.Family{bgp.FamilyIPv6Unicast}}); err != nil {
+	defer s.SetPeerObserver(nil)
+	check := func(families ...bgp.Family) {
+		t.Helper()
+		select {
+		case <-got:
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing peer notification")
+		}
+		p, err := s.ObservedPeer(t.Context(), target)
+		if err != nil || !slices.Equal(p.Families, families) || len(families) == 0 && p.SessionState != "" || len(families) > 0 && p.SessionState != "idle" {
+			t.Fatalf("want families %v, got %+v, %v", families, p, err)
+		}
+	}
+	add := func(addr string, family bgp.Family, down bool) {
+		t.Helper()
+		if err := s.AddPeer(t.Context(), bgp.PeerConfig{Neighbor: addr, PeerASN: 65001, AdminDown: down, Passive: true, Families: []bgp.Family{family}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(target, bgp.FamilyIPv4Unicast, true)
+	check(bgp.FamilyIPv4Unicast)
+	add(other, bgp.FamilyIPv4Unicast, false)
+	select {
+	case <-entered:
+	case <-time.After(8 * time.Second):
+		t.Fatal("no live event")
+	}
+	if err := s.DeletePeer(t.Context(), target); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case p := <-got:
-		if p.Neighbor != "192.0.2.4" || p.SessionState != "idle" || !slices.Equal(p.Families, []bgp.Family{bgp.FamilyIPv6Unicast}) {
-			t.Fatal(p)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("no idle peer")
-	}
+	check()
+	add(target, bgp.FamilyIPv6Unicast, true)
+	check(bgp.FamilyIPv6Unicast)
+	close(resume)
+	check(bgp.FamilyIPv6Unicast) // delayed IDLE of the IPv4 peer
 }

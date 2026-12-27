@@ -1266,7 +1266,7 @@ Grant the link with `--observe link:svc0` and the exact address with `--advertis
 The [anycast example](../../../sdk/examples/cplane-anycast/README.md) shows how to register it and check the result.
 
 Repeat `--observe` for each input the plugin needs.
-The host filters notifications before queuing them.
+The host uses notifications to decide which keys to read again.
 Use the key to replace or remove one entry in the table for that topic.
 
 | Grant | Key | Value when present |
@@ -1278,7 +1278,19 @@ Use the key to replace or remove one entry in the table for that topic.
 Use a literal interface name or one `[0-9]` per decimal digit.
 Give prefixes and neighbor addresses in canonical form.
 An unbounded wildcard or a peer grant without an address cannot fit a fixed key budget.
-The host checks the possible keys against [`max_observed_keys`](configuration.md#settingscplane_plugins) at registration.
+At registration the host counts the distinct keys across all three topics, including keys that do not yet exist.
+The [`max_observed_keys`](configuration.md#settingscplane_plugins) limit defaults to 1,024 per registration and can only be lowered.
+
+The daemon reads each affected key at most once every 100 ms and shares the result with every plugin that observes it.
+If a link goes down or disappears, or an address is removed, Linux can remove routes silently, so the daemon checks all observed route keys.
+It reads the keys in sequence and delivers changes together within the guest's batch limits.
+A brief change between reads can go unnoticed.
+
+For a route, the kernel lookup skips dead next hops.
+A more specific route can hide the requested prefix.
+For example, a lookup of `192.0.2.0` can return `192.0.2.0/25` even if the observed `192.0.2.0/24` is present.
+When the lookup cannot settle the question, the daemon checks the unresolved prefixes together in one table dump, at most once per second per table.
+Only unicast routes count.
 
 On each instance, wait for `END_OF_REPLAY` on each granted topic before treating an absent key as a removal.
 The host stages declarations through the initial BGP and host observations, then publishes them and starts `self`.
@@ -1294,6 +1306,7 @@ A grant never covers a longer prefix and confers no SID allocation rights.
 The daemon rejects overlaps with registered locators and other plugins' explicit grants, including grants held after a failed restore.
 It also checks new locators against existing grants.
 Re-registering with a smaller scope withdraws routes that have lost their grant.
+If withdrawal fails, the daemon reserves the prefix until the BGP speaker confirms removal, even if the plugin stops or restarts.
 Inspect both lists with `vinbero plugin cplane stats`.
 
 ## Capabilities

@@ -3,6 +3,7 @@ package cplane
 import (
 	"bytes"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -232,6 +233,10 @@ func (o *observations) next() *v1.PluginEventBatch {
 		ev.Sequence = o.seq.Add(1)
 		return &v1.PluginEventBatch{Events: []*v1.PluginEvent{ev}}
 	}
+	return o.valuesLocked(t, topic)
+}
+
+func (o *observations) valuesLocked(t *observationTopic, topic string) *v1.PluginEventBatch {
 	var batch v1.PluginEventBatch
 	remaining, budget := o.limit, 64
 	add := func(key string, r []byte) bool {
@@ -263,11 +268,27 @@ func (o *observations) next() *v1.PluginEventBatch {
 			delete(t.replay, k)
 		}
 	} else {
-		for k, d := range t.pending {
-			if !add(k, d.after) {
-				break
+		drain := func(t *observationTopic) bool {
+			for k, d := range t.pending {
+				if !add(k, d.after) {
+					return false
+				}
+				delete(t.pending, k)
 			}
-			delete(t.pending, k)
+			return true
+		}
+		// Changes from one host read can span topics. Never cross a
+		// replay marker or include self in a host observation batch.
+		if drain(t) && t != &o.observationTopic {
+			for _, other := range o.external {
+				if other == t || other.start || other.replay != nil || !other.active {
+					continue
+				}
+				topic = other.name
+				if !drain(other) {
+					break
+				}
+			}
 		}
 	}
 	if len(batch.Events) == 0 {
@@ -409,5 +430,122 @@ func (w *worker) deliverObservation(o *observations) {
 	w.observing = false
 	if w.afterBatch != nil {
 		w.afterBatch()
+	}
+}
+
+// publishAfterObservations runs at the BGP publication barrier. A second
+// barrier can supersede one waiting for observations. Neither may publish
+// a replay invalidated by an input drop, a trap or a replacement.
+func (m *Manager) publishAfterObservations(p *plugin, inst pluginInstance, epoch uint64) {
+	publish := func() {
+		if epoch == 0 || p.worker.snapshotCurrent(epoch) {
+			m.publish(p, inst)
+		}
+	}
+	if len(p.reg.Scope.Observe) == 0 {
+		publish()
+		return
+	}
+	m.mu.Lock()
+	live := m.plugins[p.name] == p && p.inst == inst && !p.isDead()
+	m.mu.Unlock()
+	if !live {
+		return
+	}
+	p.ops.mu.Lock()
+	o := p.ops.observations
+	p.ops.mu.Unlock()
+	if o == nil {
+		publish()
+		return
+	}
+	o.mu.Lock()
+	if p.worker.stopped() {
+		o.mu.Unlock()
+		return
+	}
+	if len(o.external) == 0 {
+		filters, err := m.feed.filters(p.reg.Scope.Observe, m.quotas.MaxObservedKeys)
+		if err != nil {
+			o.mu.Unlock()
+			return
+		} // checked at registration
+		for name, keys := range filters {
+			m.feed.subscribe(o, name, keys)
+		}
+	}
+	if !o.allCompleteLocked() {
+		o.publish = publish
+		o.mu.Unlock()
+		return
+	}
+	o.mu.Unlock()
+	publish()
+}
+
+func (o *observations) allCompleteLocked() bool {
+	return !slices.ContainsFunc(o.external, func(t *observationTopic) bool { return !t.complete })
+}
+
+func (o *observations) completed(name string) {
+	o.mu.Lock()
+	for _, t := range o.external {
+		if t.name == name && t.active && !t.start {
+			t.complete = true
+		}
+	}
+	var publish func()
+	if o.allCompleteLocked() {
+		publish, o.publish = o.publish, nil
+	}
+	o.mu.Unlock()
+	if publish != nil {
+		publish()
+	}
+}
+
+func (o *observations) stopSourcesLocked() {
+	for _, t := range o.external {
+		t.source.stop()
+	}
+	o.external, o.publish, o.cursor = nil, nil, 0
+}
+
+type hostUpdate struct {
+	w     *hostWatch
+	key   string
+	value []byte
+	first bool
+}
+
+func (o *observations) applyHost(batch []hostUpdate) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var ready int
+	for _, u := range batch {
+		w := u.w
+		if w.stopped {
+			continue
+		}
+		t := w.t
+		if t.active {
+			t.note(u.key, t.current[u.key], u.value)
+		}
+		if u.value == nil {
+			delete(t.current, u.key)
+		} else {
+			t.current[u.key] = u.value
+		}
+		if u.first {
+			w.remaining--
+			if w.remaining == 0 {
+				t.reset()
+				ready++
+			}
+		}
+	}
+	o.signalLocked()
+	for range ready {
+		o.worker.settle()
 	}
 }

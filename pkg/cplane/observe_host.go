@@ -2,350 +2,250 @@ package cplane
 
 import (
 	"context"
-	"fmt"
+	"net"
 	"net/netip"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/vishvananda/netlink"
-	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 	"github.com/takehaya/vinbero/pkg/vrf"
 )
 
-// HostFeed receives notifications from the daemon's existing watchers.
-// Snapshots run only for topics with subscribers.
-type HostFeed struct {
-	kernel, peerCount    atomic.Int32
-	Links                func() ([]netlink.Link, error)
-	Routes               func(int, uint32) ([]netlink.Route, error)
-	LinkRoutes           func(uint32, int) ([]netlink.Route, error)
-	Table                func(string) uint32
-	Peers                func(context.Context, func(bgp.PeerStatus)) error
-	links, routes, peers sync.Map // *hostWatch -> struct{}
+type hostKey struct{ topic, key string }
+type routeKey struct {
+	table  uint32
+	prefix netip.Prefix
 }
 
-func (f *HostFeed) KernelActive() bool { return f.kernel.Load() > 0 }
+type hostEntry struct {
+	hostKey
+	vrf string
+	routeKey
+	index     int
+	value     []byte
+	observers map[*hostWatch]bool // true until this registration gets its first read
+}
 
-func (f *HostFeed) PeerActive() bool { return f.peerCount.Load() > 0 }
+type hostWatch struct {
+	feed      *HostFeed
+	o         *observations
+	t         *observationTopic
+	keys      hostFilter
+	seq       uint64
+	remaining int
+	stopped   bool
+}
+
+// HostFeed shares reads across registrations. Only the reader calls a
+// source or an observer, always outside mu. Hints take mu and return.
+type HostFeed struct {
+	WatchKernel func(*netlinkwatch.KernelObserver)
+	WatchPeers  func(func(string))
+	ReadPeer    func(context.Context, string) (bgp.PeerStatus, error)
+	link        func(string) (netlink.Link, error)
+	lookup      func(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error)
+	dump        func(int, uint32, func(*netlink.Route)) error
+	vrfs        *vrf.Manager
+
+	mu               sync.Mutex
+	entries          map[hostKey]*hostEntry
+	routes           map[routeKey]map[*hostEntry]bool
+	links            map[int]*hostEntry
+	dirty            map[*hostEntry]bool
+	all, allRoutes   bool
+	seq, linkVersion uint64
+	kernel           atomic.Int32
+	peers            int
+	cancel           context.CancelFunc
+	running          bool
+}
 
 func NewHostFeed(v *vrf.Manager) *HostFeed {
-	return &HostFeed{Links: netlink.LinkList, Routes: netlinkwatch.ObservedRoutes, LinkRoutes: netlinkwatch.ObservedLinkRoutes, Table: func(name string) uint32 {
-		if name == vrf.GlobalVRFName {
-			return unix.RT_TABLE_MAIN
-		}
-		if v == nil {
-			return 0
-		}
-		if x, ok := v.Get(name); ok && x.Device != nil {
-			return x.Device.TableID
-		}
-		return 0
-	}}
+	return &HostFeed{vrfs: v, link: netlink.LinkByName, lookup: netlink.RouteGetWithOptions, dump: netlinkwatch.WalkTableRoutes,
+		entries: map[hostKey]*hostEntry{}, routes: map[routeKey]map[*hostEntry]bool{}, links: map[int]*hostEntry{}, dirty: map[*hostEntry]bool{}}
 }
 
-type hostFilter struct {
-	keys      map[string]bool
-	routes    map[string]map[netip.Prefix]string
-	listeners *sync.Map
-	count     *atomic.Int32
-}
-
-func (f *HostFeed) filters(grants []string, limit int) (map[string]*hostFilter, error) {
-	if len(grants) == 0 {
-		return nil, nil
-	}
-	if f == nil {
-		return nil, fmt.Errorf("observe: no host observation feed")
-	}
-	filters := map[string]*hostFilter{}
-	for _, g := range grants {
-		topic, key, _ := strings.Cut(g, ":")
-		a := filters[topic]
-		if a == nil {
-			a = &hostFilter{keys: map[string]bool{}, routes: map[string]map[netip.Prefix]string{}}
-			filters[topic] = a
-		}
-		switch topic {
-		case "link":
-			a.listeners, a.count = &f.links, &f.kernel
-			if f.Links == nil || !a.expandLink(key, limit) {
-				return nil, fmt.Errorf("observe %q: use a link name or narrow [0-9] pattern within max_observed_keys (%d)", g, limit)
+// The caller holds o.mu. Reserve the initial replay through the first
+// successful read of every key, including absent ones.
+func (f *HostFeed) subscribe(o *observations, topic string, keys hostFilter) {
+	t := &observationTopic{name: topic, current: map[string][]byte{}}
+	o.external = append(o.external, t)
+	o.worker.reserve()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seq++
+	w := &hostWatch{feed: f, o: o, t: t, keys: keys, seq: f.seq, remaining: len(keys)}
+	t.source = w
+	for k := range keys {
+		id := hostKey{topic, k}
+		e := f.entries[id]
+		if e == nil {
+			e = &hostEntry{hostKey: id, observers: map[*hostWatch]bool{}}
+			if topic == "route" {
+				name, raw, _ := strings.Cut(k, ":")
+				e.vrf = name
+				e.prefix = netip.MustParsePrefix(raw)
 			}
-		case "peer":
-			a.listeners, a.count = &f.peers, &f.peerCount
-			addr, err := netip.ParseAddr(key)
-			if f.Peers == nil || err != nil || addr.Unmap().String() != key || len(key) > 64 {
-				return nil, fmt.Errorf("observe %q: narrow peer to peer:<neighbor-address> on a host with BGP", g)
-			}
-			a.keys[key] = true
-		case "route":
-			a.listeners, a.count = &f.routes, &f.kernel
-			name, raw, _ := strings.Cut(key, ":")
-			p, err := netip.ParsePrefix(raw)
-			if f.Routes == nil || f.Table == nil || name == "" || len(name) > 63 || err != nil || p.Addr().Is4In6() || p.Masked().String() != raw {
-				return nil, fmt.Errorf("observe %q: use route:<vrf>:<exact-prefix> (global for the main table)", g)
-			}
-			if a.routes[name] == nil {
-				a.routes[name] = map[netip.Prefix]string{}
-			}
-			a.routes[name][p] = key
-			a.keys[key] = true
-		default:
-			return nil, fmt.Errorf("observe %q: expected link, route or peer", g)
+			f.entries[id] = e
 		}
-		if len(a.keys) > limit {
-			return nil, fmt.Errorf("observe: narrow %s grants to max_observed_keys (%d)", topic, limit)
-		}
+		e.observers[w] = true
+		f.dirty[e] = true
 	}
-	return filters, nil
+	if topic == "peer" {
+		f.peers++
+		if f.peers == 1 && f.WatchPeers != nil {
+			f.WatchPeers(f.Peer)
+		}
+	} else if f.kernel.Add(1) == 1 && f.WatchKernel != nil {
+		f.WatchKernel(&netlinkwatch.KernelObserver{Link: f.Link, Route: f.Route, Resync: f.Resync, RoutesChanged: f.RoutesChanged})
+	}
+	f.startLocked()
 }
 
-// A digit class names exactly ten interfaces. A wildcard of unknown
-// cardinality cannot satisfy the registration-time bound.
-func (f *hostFilter) expandLink(name string, limit int) bool {
-	const digit = "[0-9]"
-	n := strings.Count(name, digit)
-	if name == "" || len(name)-4*n >= unix.IFNAMSIZ || strings.ContainsAny(strings.ReplaceAll(name, digit, ""), "[]*?/ :\x00") {
-		return false
+func (w *hostWatch) stop() {
+	w.stopped = true
+	if w.remaining > 0 {
+		w.o.worker.settle()
 	}
-	if n == 0 {
-		f.keys[name] = true
-		return len(f.keys) <= limit
-	}
-	for i := range 10 {
-		if !f.expandLink(strings.Replace(name, digit, string(rune('0'+i)), 1), limit) {
-			return false
+	f := w.feed
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for k := range w.keys {
+		e := f.entries[hostKey{w.t.name, k}]
+		delete(e.observers, w)
+		if len(e.observers) == 0 {
+			delete(f.entries, e.hostKey)
+			delete(f.dirty, e)
+			f.setIndexLocked(e, 0)
+			f.setTableLocked(e, 0)
 		}
 	}
-	return true
-}
-
-// The subscription is online before the first dump. Keep only matching
-// notifications during a dump and apply them to it in receive order.
-// No lock is held across kernel or GoBGP calls.
-type hostWatch struct {
-	*hostFilter
-	feed   *HostFeed
-	o      *observations
-	t      *observationTopic
-	ctx    context.Context
-	cancel context.CancelFunc
-
-	// Under o.mu. A new dump supersedes a partial or overrun one.
-	loading, again bool
-	touched        map[int]bool
-	journal        []func(*hostView)
-	view           *hostView
-	tables         map[uint32]map[netip.Prefix][]string
-}
-
-type hostView struct {
-	topic      *observationTopic // nil while building
-	values     map[string][]byte
-	links      map[int]string
-	candidates map[string]map[routeID]*netlink.Route
-	byLink     map[int]map[routeMetric]int
-	bySource   map[string]map[routeMetric]bool
-	owners     map[string]int
-	order      int
-}
-
-func newHostView() *hostView {
-	return &hostView{values: map[string][]byte{}, links: map[int]string{}, owners: map[string]int{},
-		candidates: map[string]map[routeID]*netlink.Route{}, byLink: map[int]map[routeMetric]int{}, bySource: map[string]map[routeMetric]bool{}}
-}
-
-func (v *hostView) set(key string, msg proto.Message) {
-	before := v.values[key]
-	var after []byte
-	if msg == nil {
-		delete(v.values, key)
-	} else {
-		after, _ = proto.Marshal(msg)
-		v.values[key] = after
+	if w.t.name == "peer" {
+		f.peers--
+		if f.peers == 0 && f.WatchPeers != nil {
+			f.WatchPeers(nil)
+		}
+	} else if f.kernel.Add(-1) == 0 && f.WatchKernel != nil {
+		f.WatchKernel(nil)
 	}
-	if v.topic != nil {
-		v.topic.note(key, before, after)
+	if len(f.entries) == 0 && f.cancel != nil {
+		f.cancel()
 	}
 }
 
-func (w *hostWatch) resyncLocked() {
-	if w.loading {
-		w.again = true
+func (f *HostFeed) startLocked() {
+	if f.running || len(f.entries) == 0 {
 		return
 	}
-	w.loading = true
-	w.t.active, w.t.complete = false, false
-	w.o.worker.reserve()
-	go w.reload()
+	ctx, cancel := context.WithCancel(context.Background())
+	f.running, f.cancel = true, cancel
+	go f.run(ctx)
 }
 
-func (w *hostWatch) reload() {
-	defer w.o.worker.settle()
-	for w.ctx.Err() == nil {
-		w.o.mu.Lock()
-		w.journal, w.tables, w.touched = nil, nil, nil
-		w.again = false
-		w.o.mu.Unlock()
-		v := newHostView()
-		err := w.snapshot(v)
-		w.o.mu.Lock()
-		if err == nil && !w.again && w.ctx.Err() == nil {
-			for _, apply := range w.journal {
-				apply(v)
-			}
-			for index := range w.touched {
-				w.link(v, &netlink.LinkAttrs{Index: index}, true)
-				w.again = w.again || len(v.byLink[index]) > 0
-			}
-		}
-		if err == nil && !w.again && w.ctx.Err() == nil {
-			w.loading, w.journal, w.touched = false, nil, nil
-			w.view, v.topic, w.t.current = v, w.t, v.values
-			w.t.reset()
-			w.o.signalLocked()
-			w.o.mu.Unlock()
-			return
-		}
-		w.o.mu.Unlock()
-		if err != nil {
-			w.o.worker.logger.Warn("retrying observation snapshot", zap.String("topic", w.t.name), zap.Error(err))
-		}
-		// Bound retry work even when updates keep outrunning a dump.
+func (f *HostFeed) run(ctx context.Context) {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	nextDump := map[uint32]time.Time{}
+	for {
 		select {
-		case <-w.ctx.Done():
+		case <-ctx.Done():
+			f.mu.Lock()
+			f.running, f.cancel = false, nil
+			f.startLocked() // a new observer may have arrived during cancellation
+			f.mu.Unlock()
 			return
-		case <-time.After(time.Second):
+		case now := <-tick.C:
+			f.refresh(ctx, now, nextDump)
 		}
 	}
 }
 
-func (w *hostWatch) applyLocked(change func(*hostView)) {
-	if w.loading {
-		if len(w.journal) >= observationDepth {
-			w.again = true
-			return
-		}
-		w.journal = append(w.journal, change)
-		return
+func (f *HostFeed) Peer(addr string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if e := f.entries[hostKey{"peer", addr}]; e != nil {
+		f.dirty[e] = true
 	}
-	change(w.view)
-	w.o.signalLocked()
 }
 
-// publishAfterObservations runs at the BGP publication barrier. A second
-// barrier can supersede one waiting for observations. Neither may publish
-// a replay invalidated by an input drop, a trap or a replacement.
-func (m *Manager) publishAfterObservations(p *plugin, inst pluginInstance, epoch uint64) {
-	publish := func() {
-		if epoch == 0 || p.worker.snapshotCurrent(epoch) {
-			m.publish(p, inst)
-		}
+func (f *HostFeed) Link(a netlink.LinkAttrs, removed bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.linkVersion++
+	if e := f.entries[hostKey{"link", a.Name}]; e != nil {
+		f.dirty[e] = true
 	}
-	if len(p.reg.Scope.Observe) == 0 {
-		publish()
+	if e := f.links[a.Index]; e != nil {
+		f.dirty[e] = true
+	}
+	if removed || a.RawFlags&unix.IFF_UP == 0 || a.RawFlags&unix.IFF_RUNNING == 0 {
+		f.allRoutes = true
+	}
+}
+
+func (f *HostFeed) Route(u netlink.RouteUpdate) {
+	id := routeKey{uint32(u.Table), routeNetwork(&u.Route)}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for e := range f.routes[id] {
+		f.dirty[e] = true
+	}
+}
+
+func (f *HostFeed) RoutesChanged() {
+	f.mu.Lock()
+	f.allRoutes = true
+	f.mu.Unlock()
+}
+
+func (f *HostFeed) Resync() {
+	f.mu.Lock()
+	f.all = true
+	f.mu.Unlock()
+}
+
+func (f *HostFeed) TableChanged(name string) {
+	if f.kernel.Load() == 0 {
 		return
 	}
-	m.mu.Lock()
-	live := m.plugins[p.name] == p && p.inst == inst && !p.isDead()
-	m.mu.Unlock()
-	if !live {
-		return
-	}
-	p.ops.mu.Lock()
-	o := p.ops.observations
-	p.ops.mu.Unlock()
-	if o == nil {
-		publish()
-		return
-	}
-	o.mu.Lock()
-	if p.worker.stopped() {
-		o.mu.Unlock()
-		return
-	}
-	if len(o.external) == 0 {
-		filters, err := m.feed.filters(p.reg.Scope.Observe, m.quotas.MaxObservedKeys)
-		if err != nil {
-			o.mu.Unlock()
-			return
-		} // checked at registration
-		for name, a := range filters {
-			t := &observationTopic{name: name}
-			ctx, cancel := context.WithCancel(context.Background())
-			w := &hostWatch{hostFilter: a, o: o, t: t, feed: m.feed, ctx: ctx, cancel: cancel}
-			t.source = w
-			o.external = append(o.external, t)
-			a.listeners.Store(w, struct{}{})
-			w.count.Add(1)
-			w.resyncLocked()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, e := range f.entries {
+		if e.vrf == name {
+			f.dirty[e] = true
 		}
 	}
-	if !o.allCompleteLocked() {
-		o.publish = publish
-		o.mu.Unlock()
+}
+
+func (f *HostFeed) setIndexLocked(e *hostEntry, index int) {
+	if f.links[e.index] == e {
+		delete(f.links, e.index)
+	}
+	e.index = index
+	if index != 0 {
+		f.links[index] = e
+	}
+}
+
+func (f *HostFeed) setTableLocked(e *hostEntry, table uint32) {
+	if e.table == table {
 		return
 	}
-	o.mu.Unlock()
-	publish()
-}
-
-func (o *observations) allCompleteLocked() bool {
-	return !slices.ContainsFunc(o.external, func(t *observationTopic) bool { return !t.complete })
-}
-
-func (o *observations) completed(name string) {
-	o.mu.Lock()
-	for _, t := range o.external {
-		if t.name == name && t.active && !t.start {
-			t.complete = true
+	delete(f.routes[e.routeKey], e)
+	if len(f.routes[e.routeKey]) == 0 {
+		delete(f.routes, e.routeKey)
+	}
+	e.table = table
+	if table != 0 {
+		if f.routes[e.routeKey] == nil {
+			f.routes[e.routeKey] = map[*hostEntry]bool{}
 		}
+		f.routes[e.routeKey][e] = true
 	}
-	var publish func()
-	if o.allCompleteLocked() {
-		publish, o.publish = o.publish, nil
-	}
-	o.mu.Unlock()
-	if publish != nil {
-		publish()
-	}
-}
-
-func (o *observations) stopSourcesLocked() {
-	for _, t := range o.external {
-		w := t.source
-		w.cancel()
-		w.listeners.Delete(w)
-		w.count.Add(-1)
-	}
-	o.external, o.publish, o.cursor = nil, nil, 0
-}
-
-func eachWatch(listeners *sync.Map, f func(*hostWatch)) {
-	listeners.Range(func(k, _ any) bool {
-		w := k.(*hostWatch)
-		w.o.mu.Lock()
-		if w.ctx.Err() == nil {
-			f(w)
-		}
-		w.o.mu.Unlock()
-		return true
-	})
-}
-
-// ResyncKernel follows resubscription. A VRF device change only invalidates routes.
-func (f *HostFeed) ResyncKernel(links bool) {
-	reload := func(w *hostWatch) { w.resyncLocked() }
-	if links {
-		eachWatch(&f.links, reload)
-	}
-	eachWatch(&f.routes, reload)
 }

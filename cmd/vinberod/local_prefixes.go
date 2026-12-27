@@ -32,13 +32,13 @@ func startLocalPrefixes(ctx context.Context, vrfs *vrf.Manager, maps netlinkwatc
 	if err != nil {
 		return nil, fmt.Errorf("watch the local prefixes of the VRFs: %w", err)
 	}
-	w.SetObserver(&netlinkwatch.KernelObserver{Active: feed.KernelActive, Route: feed.Route, Link: feed.Link, Resync: feed.ResyncKernel, Prune: feed.Prune, SourceLinks: feed.SourceLinks})
+	feed.WatchKernel = w.SetObserver
 	// A VRF device attached between the listing above and the observer is
 	// in the tables it returns (Track of a table already followed does
 	// nothing). None is detached in between: the RPC server, which deletes
 	// VRFs, starts later.
-	now := vrfs.SetTableObserver(func(table, vrfID uint32, present bool) {
-		feed.ResyncKernel(false)
+	now := vrfs.SetNamedTableObserver(func(name string, table, vrfID uint32, present bool) {
+		feed.TableChanged(name)
 		if present {
 			w.Track(table, vrfID)
 		} else {

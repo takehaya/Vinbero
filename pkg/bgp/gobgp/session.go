@@ -587,12 +587,8 @@ func (s *Session) addPeer(ctx context.Context, p bgp.PeerConfig, queueAmbiguous 
 		if err := s.waitPeerAdminState(ctx, srv, resolved, true); err != nil {
 			return s.removeHalfAddedPeerLocked(ctx, srv, key, fmt.Errorf("add peer %s admin state: %w", key, err))
 		}
-		// A peer added shut down starts in IDLE without a state transition.
-		if o := s.peerObserver.Load(); o != nil && o.active() {
-			o.deliver(resolved, func() bgp.PeerStatus {
-				return bgp.PeerStatus{Neighbor: resolved, SessionState: "idle", Families: effectivePeerFamilies(p, pgPtr)}
-			})
-		}
+		// An administratively down peer may never change state.
+		s.notePeer(resolved)
 	}
 	s.setPeerDescription(key, p.Description)
 	s.logger.Info("BGP peer added",
@@ -1015,7 +1011,7 @@ func (s *Session) deleteLivePeerLocked(ctx context.Context, srv *gobgpsrv.BgpSer
 	s.forgetDynamicPeerLocked(canonResolved)
 	s.dynMu.Unlock()
 	s.deletePeerDescription(neighbor)
-	s.forgetObservedPeer(canonResolved)
+	s.notePeer(canonResolved)
 	s.deletePeerDescription(canonResolved)
 	if iface != "" {
 		s.deletePeerDescription(iface)

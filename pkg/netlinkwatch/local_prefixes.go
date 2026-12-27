@@ -217,14 +217,13 @@ func StartLocalPrefixWatcher(ctx context.Context, logger *zap.Logger, maps Local
 	return w, stop, nil
 }
 
-// KernelObserver receives the stream before the local-prefix filter.
+// KernelObserver receives hints on the socket reader, even while the
+// local-prefix worker is recovering a missed batch.
 type KernelObserver struct {
-	Active      func() bool
-	Route       func(netlink.RouteUpdate)
-	Link        func(netlink.LinkAttrs, bool)
-	Resync      func(bool)
-	Prune       func(int)
-	SourceLinks func(netip.Addr, func(int))
+	Route         func(netlink.RouteUpdate)
+	Link          func(netlink.LinkAttrs, bool)
+	Resync        func()
+	RoutesChanged func()
 }
 
 func (w *LocalPrefixWatcher) SetObserver(o *KernelObserver) { w.observer.Store(o) }
@@ -291,8 +290,8 @@ func (w *LocalPrefixWatcher) follow(ctx context.Context, s *nl.NetlinkSocket) {
 		}) {
 			return
 		}
-		if o := w.observer.Load(); o != nil && o.Active() {
-			o.Resync(true)
+		if o := w.observer.Load(); o != nil {
+			o.Resync()
 		}
 		w.mu.Lock()
 		w.missed = true
@@ -327,7 +326,7 @@ func (w *LocalPrefixWatcher) record(typ, flags uint16, data []byte) error {
 			return err
 		}
 		u := netlink.RouteUpdate{Type: typ, NlFlags: flags, Route: r}
-		if o := w.observer.Load(); o != nil && o.Active() {
+		if o := w.observer.Load(); o != nil {
 			o.Route(u)
 		}
 		// A replace removes the old route without a separate notification.
@@ -335,6 +334,9 @@ func (w *LocalPrefixWatcher) record(typ, flags uint16, data []byte) error {
 			w.enqueue(localQueued{update: u})
 		}
 	case unix.RTM_DELADDR:
+		if o := w.observer.Load(); o != nil {
+			o.RoutesChanged()
+		}
 		return w.deletedAddress(data)
 	case unix.RTM_DELNEXTHOP:
 		return w.deletedNexthop(data)
@@ -346,11 +348,11 @@ func (w *LocalPrefixWatcher) record(typ, flags uint16, data []byte) error {
 		if link.Family == unix.AF_BRIDGE {
 			return nil // a port leaving its bridge, not a device deletion
 		}
-		if o := w.observer.Load(); o != nil && o.Active() {
+		if o := w.observer.Load(); o != nil {
 			if l, err := netlink.LinkDeserialize(nil, data); err == nil {
 				o.Link(*l.Attrs(), typ == unix.RTM_DELLINK)
 			} else {
-				o.Resync(true)
+				o.Resync()
 			}
 		}
 		if typ == unix.RTM_DELLINK {
@@ -447,7 +449,7 @@ func (w *LocalPrefixWatcher) run(ctx context.Context) {
 }
 
 func (w *LocalPrefixWatcher) scheduleLink(index int) {
-	if o := w.observer.Load(); len(w.byLink[index]) == 0 && (o == nil || !o.Active()) {
+	if len(w.byLink[index]) == 0 {
 		return
 	}
 	if w.pendingLinks == nil {
@@ -472,13 +474,10 @@ func (w *LocalPrefixWatcher) apply(q []localQueued, missed bool) {
 		case item.checkLink != 0:
 			w.scheduleLink(item.checkLink)
 		case item.addrGone != 0:
-			if o := w.observer.Load(); o != nil && o.Active() && o.SourceLinks != nil && item.source.IsValid() {
-				o.SourceLinks(item.source, w.scheduleLink)
-			}
 			for index := range w.bySource[item.source] {
 				w.scheduleLink(index)
 			}
-			if o := w.observer.Load(); w.connected4[item.addrGone] > 0 || o != nil && o.Active() {
+			if w.connected4[item.addrGone] > 0 {
 				w.scheduleLink(item.addrGone)
 			}
 		default:
@@ -564,9 +563,6 @@ func listTable(family int, table uint32) ([]netlink.Route, error) {
 // holds one, and drops the held ones the kernel no longer has. A device
 // deleted meanwhile, or a table gone with its VRF device, has none left.
 func (w *LocalPrefixWatcher) relistLink(ifindex int) {
-	if o := w.observer.Load(); o != nil && o.Active() && o.Prune != nil {
-		o.Prune(ifindex)
-	}
 	for table := range w.byLink[ifindex] {
 		present := make(map[heldRoute]struct{})
 		for _, family := range []int{unix.AF_INET, unix.AF_INET6} {

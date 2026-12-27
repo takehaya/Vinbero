@@ -1229,7 +1229,7 @@ plugin は、サービス用の link が down になったら anycast のアド�
 登録方法と結果の確認手順は [anycast の例](../../../sdk/examples/cplane-anycast/README.ja.md) を参照してください。
 
 観測対象ごとに `--observe` を指定します。
-host は配信待ちの buffer に入れる前に通知を絞り込みます。
+host は通知を受け取ると、どの key を読み直すかを決めます。
 plugin は topic ごとに表を持ち、key に対応する 1 件を更新または削除します。
 
 | grant | key | 値があるときの内容 |
@@ -1241,7 +1241,20 @@ plugin は topic ごとに表を持ち、key に対応する 1 件を更新ま�
 interface 名はそのまま指定するか、数字 1 桁ごとに `[0-9]` を使います。
 prefix と neighbor のアドレスは正規形で書きます。
 範囲の定まらない wildcard やアドレスを指定しない peer の grant では key 数に上限を設けられません。
-host は登録時に、許可する key の数が [`max_observed_keys`](configuration.md#settingscplane_plugins) に収まるかを調べます。
+host は登録時に 3 つの topic で許可する key を合計します。
+同じ topic 内の重複は除き、まだ存在しない key も数えます。
+[`max_observed_keys`](configuration.md#settingscplane_plugins) の既定値は 1 登録あたり 1,024 件で、これより少ない値に設定できます。
+
+daemon は通知に対応する key を 100 ms に 1 回まで読み直し、その key を観測するすべての plugin で結果を共有します。
+link が down になったときや、link またはアドレスが削除されたときは、Linux が通知せずに経路を消すことがあるので、観測中の経路をすべて調べます。
+daemon は key を順に読み、guest の batch に収まる範囲で変化をまとめて渡します。
+次に読み取るまでに元に戻った変化は届かないことがあります。
+
+経路を検索するとき、kernel は dead 状態の next hop を飛ばします。
+観測中の prefix より長い prefix が検索に一致すると、検索結果だけでは経路の有無を判定できません。
+例えば、観測中の `192.0.2.0/24` があっても、`192.0.2.0` の検索では `192.0.2.0/25` が返ることがあります。
+このように判定できなかった prefix は、daemon が table ごとに 1 秒に 1 回まで dump を取ってまとめて調べます。
+対象は unicast 経路だけです。
 
 新しい instance で key がないことを理由に撤回するときは、許可された topic ごとに `END_OF_REPLAY` を待ちます。
 host は BGP と観測対象の最初の replay がすべて終わるまで宣言を預かり、公開してから `self` の配信を始めます。
@@ -1258,6 +1271,7 @@ netlink の再接続時は kernel から link と経路を読み直します。
 復元に失敗した plugin が保持する grant も照合の対象です。
 新しく locator を登録するときも既存の grant と照合します。
 再登録で scope を狭めると、許可を失った経路は撤回されます。
+撤回に失敗した場合は、plugin が停止、再起動しても、BGP speaker が撤回を確認するまで daemon はその prefix を確保しておきます。
 どちらの grant も `vinbero plugin cplane stats` で確認できます。
 
 ## capability
