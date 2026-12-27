@@ -25,11 +25,15 @@ func (a *Applier) ApplyPluginSRPolicyLists(key bgp.SRPolicyKey, preference uint3
 	}
 	t := a.srPolicy
 	t.mu.Lock()
-	err := t.pluginLocked(policyKey{key.Color, key.Endpoint}, bgp.CandidatePath{
+	k := policyKey{key.Color, key.Endpoint}
+	was := t.failedLocked(k)
+	err := t.pluginLocked(k, bgp.CandidatePath{
 		Origin: bgp.OriginPlugin, Distinguisher: key.Distinguisher, Preference: preference, SegmentList: segments, SegmentLists: lists,
 	}, pool)
+	failed := !was && t.failedLocked(k)
 	freed := t.takeRoomFreedLocked()
 	t.mu.Unlock()
+	t.notifyWriteFailed(failed)
 	t.notifyRoomFreed(freed)
 	return err
 }
@@ -69,15 +73,17 @@ func (t *srPolicyTable) pluginLocked(key policyKey, cp bgp.CandidatePath, pool i
 	} else {
 		st.setPath(cid, src, cp)
 	}
-	t.reconcile(key, st)
-	if st.id == 0 || t.failedLocked(key) {
+	if !t.reconcile(key, st) {
 		_, full := t.waiting[key]
 		if had {
 			st.setPath(cid, src, old)
 		} else {
 			st.dropPath(cid, src)
 		}
-		if allocated {
+		if st.cleanup {
+			// Retry only the restored state or removal of the orphan.
+			delete(t.waiting, key)
+		} else if allocated {
 			// This ID never reached the map, even during restart retention.
 			t.releaseStateLocked(key, st)
 		} else if !failed {

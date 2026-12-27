@@ -483,6 +483,14 @@ func TestRestoreRecordedLoadsTheRegisteredProgramBPF(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Exercise registration and restore with the original SDK declaration.
+	spec, err := bpf.LoadPluginCollectionSpec(elf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := spec.Maps["sr_policy_map"]; m == nil || m.KeySize != 4 || m.ValueSize != 164 || spec.Maps["sr_policy_lists_map"] != nil {
+		t.Fatal("plugin fixture must retain the single-list ABI")
+	}
 	dir := t.TempDir()
 	start := func() (*PluginServer, *bpf.MapOperations, *bpf.BpfObjects) {
 		t.Helper()

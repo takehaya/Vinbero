@@ -14,7 +14,7 @@ import (
 
 const customCDPlaneProgram = "plugin_custom_cdplane_behavior"
 
-func rawCustomCDPlaneSpec(t *testing.T) *ebpf.CollectionSpec {
+func customCDPlaneSpec(t *testing.T) *ebpf.CollectionSpec {
 	t.Helper()
 	const object = "../../sdk/examples/plugin-custom-cdplane-behavior/plugin.o"
 	spec, err := ebpf.LoadCollectionSpec(object)
@@ -24,12 +24,6 @@ func rawCustomCDPlaneSpec(t *testing.T) *ebpf.CollectionSpec {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return spec
-}
-
-func customCDPlaneSpec(t *testing.T) *ebpf.CollectionSpec {
-	t.Helper()
-	spec := rawCustomCDPlaneSpec(t)
 	if _, err := ValidatePluginCollection(spec, customCDPlaneProgram, SharedReadOnlyMapNamesSet()); err != nil {
 		t.Fatalf("production plugin validation: %v", err)
 	}

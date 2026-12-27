@@ -1,7 +1,6 @@
 package bpf
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -80,10 +79,10 @@ func controlOnlyPinsToGrow(spec *ebpf.CollectionSpec, pinPath string) ([]pinnedM
 		if err != nil {
 			return nil, fmt.Errorf("opening the pinned %s: %w", name, err)
 		}
-		same, migratable := pinMatch(ms, old)
+		same, onlyFlag := pinMatch(ms, old)
 		growOnly := !same && slices.Contains(controlOnlyResizablePins, name) && pinGrowOnlyMatch(ms, old)
 		_ = old.Close()
-		if !same && !migratable && !growOnly {
+		if !same && !onlyFlag && !growOnly {
 			return nil, nil
 		}
 		if growOnly {
@@ -182,9 +181,9 @@ func dropIncompatiblePins(spec *ebpf.CollectionSpec, pinPath string, names []str
 // The maps only the control plane writes are created with
 // BPF_F_RDONLY_PROG, and a map's flags cannot change once it exists, so a
 // pin left by a build from before the flag would be refused as
-// incompatible. When a pinned control map differs only by that
-// flag or has the old policy layout, every pinned control map is recreated.
-// The old map's entries are copied into a map with this build's layout and
+// incompatible. When a pinned control map differs from this build only by
+// that flag, every pinned control map is recreated: a new map with this
+// build's flags is created, the old map's entries are copied into it, and
 // its pin replaces the old one in a single rename. ReadCollection then
 // adopts the new pins.
 //
@@ -199,7 +198,7 @@ func dropIncompatiblePins(spec *ebpf.CollectionSpec, pinPath string, names []str
 // process makes before the replacement reaches the data plane at the
 // replacement.
 //
-// When some pin is incompatible for another reason, nothing is recreated, and
+// When some pin differs in more than the flag, nothing is recreated, and
 // ReadCollection reports that pin. It returns the names of the maps it
 // recreated, none when no pin needed it.
 func MigrateReadOnlyPins(cfg *config.Config) ([]string, error) {
@@ -239,11 +238,11 @@ func migrateReadOnlyPins(spec *ebpf.CollectionSpec, pinPath string) ([]string, e
 }
 
 // pinsToRecreate returns every pinned control map when at least one of them
-// needs a flag or policy layout migration and all pins are compatible
-// or migratable.
+// differs from this build only by BPF_F_RDONLY_PROG and none differs in
+// anything else; otherwise none.
 func pinsToRecreate(spec *ebpf.CollectionSpec, pinPath string) ([]pinnedMap, error) {
 	var pins []pinnedMap
-	lastChange := -1
+	flagOnly := false
 	for _, name := range pinnedControlMaps {
 		ms, ok := spec.Maps[name]
 		if !ok {
@@ -257,44 +256,25 @@ func pinsToRecreate(spec *ebpf.CollectionSpec, pinPath string) ([]pinnedMap, err
 		if err != nil {
 			return nil, fmt.Errorf("opening the pinned %s: %w", name, err)
 		}
-		same, migratable := pinMatch(ms, old)
+		same, onlyFlag := pinMatch(ms, old)
 		_ = old.Close()
-		if !same && !migratable {
+		if !same && !onlyFlag {
 			return nil, nil
 		}
-		if migratable {
-			lastChange = len(pins)
-		}
+		flagOnly = flagOnly || onlyFlag
 		pins = append(pins, pinnedMap{name: name, spec: ms, path: path})
 	}
-	if lastChange < 0 {
+	if !flagOnly {
 		return nil, nil
 	}
-	// Leave a pin that triggers migration until the last rename. After
-	// an interruption the next start must still isolate all the maps
-	// from the programs attached by the earlier process.
-	last := len(pins) - 1
-	pins[lastChange], pins[last] = pins[last], pins[lastChange]
 	return pins, nil
 }
 
 // pinMatch reports whether old is what ms creates (same) or differs from it
-// in a way we can migrate (migratable).
-func pinMatch(ms *ebpf.MapSpec, old *ebpf.Map) (same, migratable bool) {
+// only by ms's BPF_F_RDONLY_PROG (onlyFlag).
+func pinMatch(ms *ebpf.MapSpec, old *ebpf.Map) (same, onlyFlag bool) {
 	if ms.Compatible(old) == nil {
 		return true, false
-	}
-	// A legacy policy occupies exactly the first list. The zero tail
-	// selects that list, including pins predating the read-only flag.
-	if ms.Name == "sr_policy_map" && old.ValueSize() == 164 {
-		legacy := ms.Copy()
-		legacy.Type = ebpf.Hash
-		legacy.MaxEntries-- // no spare slot in the old hash
-		legacy.KeySize = 4
-		legacy.ValueSize = 164
-		legacy.Flags &^= unix.BPF_F_NO_PREALLOC
-		legacy.Flags &^= unix.BPF_F_RDONLY_PROG &^ old.Flags()
-		return false, legacy.Compatible(old) == nil
 	}
 	if ms.Flags&unix.BPF_F_RDONLY_PROG == 0 || old.Flags()&unix.BPF_F_RDONLY_PROG != 0 {
 		return false, false
@@ -357,21 +337,14 @@ func recreatePinWithHook(ms *ebpf.MapSpec, path string, beforeRename func(tmpPat
 	return nil
 }
 
-// Legacy SR Policy rows grow a zero tail during migration.
+// copyMapEntries copies every entry of from into to, which has the same
+// key and value sizes.
 func copyMapEntries(from, to *ebpf.Map) error {
 	key := make([]byte, from.KeySize())
-	value := make([]byte, to.ValueSize())
-	if from.ValueSize() > to.ValueSize() {
-		return fmt.Errorf("cannot shrink pinned values")
-	}
-	prefix := value[:from.ValueSize()]
+	value := make([]byte, from.ValueSize())
 	it := from.Iterate()
-	for it.Next(&key, &prefix) {
-		var dst any = key
-		if from.Type() == ebpf.Hash && to.Type() == ebpf.LPMTrie {
-			dst = policyMapKey(binary.NativeEndian.Uint32(key))
-		}
-		if err := to.Put(dst, value); err != nil {
+	for it.Next(&key, &value) {
+		if err := to.Put(key, value); err != nil {
 			return fmt.Errorf("copying an entry: %w", err)
 		}
 	}

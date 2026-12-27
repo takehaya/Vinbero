@@ -45,10 +45,9 @@ var expectedMapKeyTypes = map[string]string{
 	"headend_v4_map": "headend_v4_key",
 	"headend_v6_map": "headend_v6_key",
 	"bd_irb_gw_map":  "bd_irb_gw_key",
-	"sr_policy_map":  "sr_policy_key",
 }
 
-// validatePluginMapTypes checks that every shared map referenced by the plugin
+// validatePluginMapTypes checks that every shared map declared by the plugin
 // ELF carries BTF key and value types whose names match the vinbero-side
 // structs. Stripped ELFs (no BTF) are allowed through — validation falls
 // back to the asm-level checks in ValidatePluginProgram, and the
@@ -80,19 +79,13 @@ func checkMapTypeName(mapName, what string, t btf.Type, expected string) error {
 		return nil
 	}
 	got := mapValueTypeName(t)
-	// The previous policy key was a typedef of an integer. It has no
-	// struct name, so the usual anonymous-type fallback would miss it.
-	if expected == "sr_policy_key" {
-		if _, ok := btf.UnderlyingType(t).(*btf.Int); ok {
-			got = "integer"
-		}
-	}
 	if got == "" || got == expected {
 		return nil
 	}
 	return fmt.Errorf(
 		"plugin map %q declares %s type %q but vinbero expects %q; "+
-			"rebuild with the current SDK headers (sdk/c/include/vinbero/)",
+			"update your SDK headers (sdk/c/include/vinbero/) or remove "+
+			"the map declaration to use the vinbero-provided map",
 		mapName, what, got, expected,
 	)
 }

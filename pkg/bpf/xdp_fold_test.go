@@ -252,11 +252,11 @@ func TestServiceFoldPinnedPolicy(t *testing.T) {
 	f := PolicyFold{Offset: 8, KindCSID: 2, BlockLen: 4}
 	installFold(t, h, e, f, "fd00:1:1:2::")
 	var pol BpfSrPolicyValue
-	if err := h.objs.SrPolicyMap.Lookup(policyMapKey(e.PolicyId), &pol); err != nil {
+	if err := h.objs.SrPolicyMap.Lookup(e.PolicyId, &pol); err != nil {
 		t.Fatal(err)
 	}
-	pol.Lists[0].Segs[MaxSegments-1] = [16]byte{}
-	if err := h.objs.SrPolicyMap.Put(policyMapKey(e.PolicyId), &pol); err != nil {
+	pol.Segs[MaxSegments-1] = [16]byte{}
+	if err := h.objs.SrPolicyMap.Put(e.PolicyId, &pol); err != nil {
 		t.Fatal(err)
 	}
 	_, got := h.run(foldPacket(t))

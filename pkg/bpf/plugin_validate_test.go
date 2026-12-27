@@ -300,7 +300,6 @@ func TestValidatePluginProgram_EpilogueInWrapperIsNotFollowed(t *testing.T) {
 // not match the core expectation. Must be caught at collection validation.
 func TestValidatePluginCollection_BTF_MapValueTypeMismatch(t *testing.T) {
 	prog := buildSpec("xdp_entry", ebpf.XDP, asm.Instructions{
-		asm.LoadMapPtr(asm.R1, 0).WithReference("sid_function_map"),
 		asm.Mov.Imm(asm.R0, 2),
 		callToSymbol(SymTailcallEpilogue),
 		asm.Return(),
@@ -330,6 +329,11 @@ func TestValidatePluginCollection_BTF_MapValueTypeMismatch(t *testing.T) {
 // It must be refused with a message that names the expected type; the
 // current key type and a key without a name pass.
 func TestValidatePluginCollection_BTF_HeadendKeyType(t *testing.T) {
+	prog := buildSpec("xdp_entry", ebpf.XDP, asm.Instructions{
+		asm.Mov.Imm(asm.R0, 2),
+		callToSymbol(SymTailcallEpilogue),
+		asm.Return(),
+	})
 	for _, tc := range []struct {
 		name    string
 		mapName string
@@ -337,8 +341,6 @@ func TestValidatePluginCollection_BTF_HeadendKeyType(t *testing.T) {
 		keySize uint32
 		want    string // substring of the error; "" = accepted
 	}{
-		{"policy integer key", "sr_policy_map", &btf.Typedef{Name: "__u32", Type: &btf.Int{Size: 4}}, 4, "sr_policy_key"},
-		{"policy prefix-only key", "sr_policy_map", &btf.Struct{Name: "lpm_key_v4"}, 8, "sr_policy_key"},
 		{"v4 prefix-only key", "headend_v4_map", &btf.Struct{Name: "lpm_key_v4"}, 8, "headend_v4_key"},
 		{"v6 SID key", "headend_v6_map", &btf.Struct{Name: "lpm_key_v6"}, 20, "headend_v6_key"},
 		{"v4 current key", "headend_v4_map", &btf.Struct{Name: "headend_v4_key"}, 12, ""},
@@ -346,7 +348,6 @@ func TestValidatePluginCollection_BTF_HeadendKeyType(t *testing.T) {
 		{"anonymous key", "headend_v4_map", &btf.Struct{}, 12, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			prog := plugin(asm.Instructions{asm.LoadMapPtr(asm.R1, 0).WithReference(tc.mapName)})
 			spec := &ebpf.CollectionSpec{
 				Programs: map[string]*ebpf.ProgramSpec{"xdp_entry": prog},
 				Maps: map[string]*ebpf.MapSpec{
@@ -1514,23 +1515,5 @@ func TestValidatePluginROWrites_SubprogramArgumentSurvivesBranchTarget(t *testin
 	err := ValidatePluginProgram(prog, roSet())
 	if err == nil || !strings.Contains(err.Error(), "sid_function_map") {
 		t.Fatalf("an RO argument must be followed past a branch target, got: %v", err)
-	}
-}
-
-// A byte array has no struct name to compare. Keep the load-time size
-// check for plugins that read a shared value as bytes.
-func TestPluginSharedMapByteArray(t *testing.T) {
-	const name = "irb_policy_map"
-	spec := &ebpf.CollectionSpec{
-		Programs: map[string]*ebpf.ProgramSpec{"flow": plugin(asm.Instructions{
-			asm.LoadMapPtr(asm.R1, 0).WithReference(name),
-		})},
-		Maps: map[string]*ebpf.MapSpec{name: {
-			Name: name, Type: ebpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1,
-			Value: &btf.Array{Nelems: 4, Type: &btf.Int{Size: 1}},
-		}},
-	}
-	if _, err := ValidatePluginCollection(spec, "flow", roSet()); err != nil {
-		t.Fatal(err)
 	}
 }

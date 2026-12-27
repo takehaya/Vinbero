@@ -72,24 +72,6 @@ func validateOwnedMapContents(name string, ms *ebpf.MapSpec, program string, sha
 	return nil
 }
 
-// SDK headers declare all shared maps. Keep the ones referenced by any
-// program in this object, including its linked subprograms. Check .values
-// before pruning so initializers cannot disappear with their declarations.
-func dropUnusedSharedMaps(spec *ebpf.CollectionSpec) {
-	unused := sharedMapNamesSet()
-	for _, prog := range spec.Programs {
-		for i := range prog.Instructions {
-			ins := &prog.Instructions[i]
-			if ins.IsLoadFromMap() {
-				delete(unused, ins.Reference())
-			}
-		}
-	}
-	for name := range unused {
-		delete(spec.Maps, name)
-	}
-}
-
 // sharedMapNamesSet returns the name of every map a plugin's declaration is
 // replaced with the live one for, read-only and read-write.
 func sharedMapNamesSet() map[string]struct{} {

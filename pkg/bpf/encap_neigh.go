@@ -74,8 +74,19 @@ func headendDst(e *HeadendEntry) []netip.Addr {
 	return nil
 }
 
-func policyListCount(p *BpfSrPolicyValue) int {
-	return int(min(max(1, p.Count), uint32(MaxPolicyLists)))
+// policyTransports uses the same marker and miss fallback as XDP.
+func (m *MapOperations) policyTransports(id uint32, row *BpfSrPolicyValue) ([]BpfSrPolicyValue, error) {
+	if row.Segs[MaxSegments-1][0] != 0 {
+		var set BpfSrPolicyLists
+		err := m.objs.SrPolicyListsMap.Lookup(policyMapKey(id), &set)
+		if err == nil {
+			return set.Lists[:min(set.Count, uint32(MaxPolicyLists))], nil
+		}
+		if !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil, err
+		}
+	}
+	return []BpfSrPolicyValue{*row}, nil
 }
 
 // Only a single NEXT container changes the outer destination. An on-link
@@ -91,8 +102,7 @@ type nextContainer struct {
 	off, kind, block uint8
 }
 
-func singleNext(set *BpfSrPolicyValue, i int) nextContainer {
-	pol := &set.Lists[i]
+func singleNext(pol *BpfSrPolicyValue) nextContainer {
 	if pol.Len != 1 || pol.FoldKindCsid&FoldReplace != 0 ||
 		[8]byte(pol.Segs[MaxSegments-1][4:12]) == [8]byte{} {
 		return nextContainer{}
@@ -127,11 +137,12 @@ func (m *MapOperations) headendDsts(e *HeadendEntry) []netip.Addr {
 		return out
 	}
 	var pol BpfSrPolicyValue
-	if m.objs.SrPolicyMap.Lookup(policyMapKey(e.PolicyId), &pol) != nil {
+	if m.objs.SrPolicyMap.Lookup(e.PolicyId, &pol) != nil {
 		return out
 	}
-	for i := range policyListCount(&pol) {
-		if a := singleNext(&pol, i).foldedDst(e); a.IsValid() {
+	lists, _ := m.policyTransports(e.PolicyId, &pol)
+	for _, l := range lists {
+		if a := singleNext(&l).foldedDst(e); a.IsValid() {
 			out = append(out, a)
 		}
 	}
@@ -180,19 +191,23 @@ func (m *MapOperations) policyDestinations(set map[netip.Addr]struct{}) (map[uin
 		return nil, nil
 	}
 	folds := make(map[uint32][]nextContainer)
-	var id BpfSrPolicyKey
+	var id uint32
 	var pol BpfSrPolicyValue
 	it := m.objs.SrPolicyMap.Iterate()
 	for it.Next(&id, &pol) {
-		for i := range policyListCount(&pol) {
-			if pol.Lists[i].Len == 0 {
+		lists, err := m.policyTransports(id, &pol)
+		if err != nil {
+			return folds, err
+		}
+		for _, l := range lists {
+			if l.Len == 0 {
 				continue
 			}
-			if a, ok := segmentDst(pol.Lists[i].Segs[0]); ok {
+			if a, ok := segmentDst(l.Segs[0]); ok {
 				set[a] = struct{}{}
 			}
-			if c := singleNext(&pol, i); c.off != 0 {
-				folds[id.Id] = append(folds[id.Id], c)
+			if c := singleNext(&l); c.off != 0 {
+				folds[id] = append(folds[id], c)
 			}
 		}
 	}
@@ -202,7 +217,7 @@ func (m *MapOperations) policyDestinations(set map[netip.Addr]struct{}) (map[uin
 // EncapDestinations returns every outer IPv6 destination an encapsulation
 // can be sent to: the first segment of each headend entry (IPv4 and IPv6
 // headends, the MUP sessions, the ECMP paths, the L2 headend circuits and the
-// BD peers), the first transport SID of each SR policy, the first segment of
+// BD peers), the first SID of each SR Policy transport, the first segment of
 // each End.B6 / End.B6.Encaps policy, the encapsulation of each service-return
 // circuit, and the destination of each End.AD cached header. End.AM's next
 // destination is not here: it comes from each packet's SRH and is in no map.

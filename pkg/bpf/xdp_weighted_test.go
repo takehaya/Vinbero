@@ -7,6 +7,7 @@ import (
 	"math/bits"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -119,6 +120,7 @@ func TestWeightedPolicyFlows(t *testing.T) {
 				count++
 			}
 			if i%50 == 0 {
+				lists[0], lists[1] = lists[1], lists[0]
 				if err := h.mapOps.UpsertSRPolicyLists(5, lists); err != nil {
 					t.Fatal(err)
 				}
@@ -138,7 +140,7 @@ func TestWeightedPolicyReplace(t *testing.T) {
 	h := newXDPTestHelper(t)
 	pkt := weightedPacket(t, h, false)
 	a, b := weightedLists(), weightedLists()
-	b[0].Weight = ^uint32(0)
+	b[0].Weight = 3
 	b[1].Weight = 1
 	b[0].Segments = []netip.Addr{netip.MustParseAddr("fd00:8::1"), netip.MustParseAddr("fd00:8::2")}
 	b[1].Segments = []netip.Addr{netip.MustParseAddr("fd00:8::3")}
@@ -153,7 +155,11 @@ func TestWeightedPolicyReplace(t *testing.T) {
 		}
 		return frames
 	}
-	old, next := oracle(a), oracle(b)
+	one := []PolicyList{{Segments: []netip.Addr{netip.MustParseAddr("fd00:9::4"), netip.MustParseAddr("fd00:9::5"), netip.MustParseAddr("fd00:9::6")}}}
+	// A reader of the old marker can miss the trie after a demotion.
+	// In that case it forwards the first list of the old hash row.
+	fallbackA, fallbackB := oracle(a[:1]), oracle(b[:1])
+	single, old, next := oracle(one), oracle(a), oracle(b)
 	stop := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
@@ -164,7 +170,7 @@ func TestWeightedPolicyReplace(t *testing.T) {
 				return
 			default:
 			}
-			if err := h.mapOps.UpsertSRPolicyLists(5, [][]PolicyList{a, b}[i%2]); err != nil {
+			if err := h.mapOps.UpsertSRPolicyLists(5, [][]PolicyList{one, a, b}[i%3]); err != nil {
 				done <- err
 				return
 			}
@@ -176,7 +182,7 @@ func TestWeightedPolicyReplace(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	var seen [2]int
+	var seen [3]int
 	for n := range 10000 {
 		i := n % len(old)
 		pkt[29] = byte(i + 1)
@@ -186,11 +192,14 @@ func TestWeightedPolicyReplace(t *testing.T) {
 			seen[0]++
 		case bytes.Equal(out, next[i]):
 			seen[1]++
+		case bytes.Equal(out, single[i]):
+			seen[2]++
+		case bytes.Equal(out, fallbackA[i]), bytes.Equal(out, fallbackB[i]):
 		default:
 			t.Fatalf("mixed policy %x", out)
 		}
 	}
-	if seen[0]*seen[1] == 0 {
+	if seen[0]*seen[1]*seen[2] == 0 {
 		t.Fatal(seen)
 	}
 }
@@ -250,6 +259,10 @@ func TestWeightedPolicyFold(t *testing.T) {
 	if err := h.mapOps.UpsertSRPolicyLists(e.PolicyId, lists); err != nil {
 		t.Fatal(err)
 	}
+	dsts, err := h.mapOps.EncapDestinations()
+	if err != nil || !slices.Contains(dsts, netip.MustParseAddr("fd00:1:1:2:3:4::")) || !slices.Contains(dsts, lists[0].Segments[0]) {
+		t.Fatal(dsts, err)
+	}
 	pkt := foldPacket(t)
 	seen := map[byte]bool{}
 	for i := 1; i < 100; i++ {
@@ -279,8 +292,8 @@ func TestWeightedPolicyCutoffs(t *testing.T) {
 		if err := h.mapOps.UpsertSRPolicyLists(5, lists); err != nil {
 			t.Fatal(err)
 		}
-		var set BpfSrPolicyValue
-		if err := h.objs.SrPolicyMap.Lookup(policyMapKey(5), &set); err != nil {
+		var set BpfSrPolicyLists
+		if err := h.objs.SrPolicyListsMap.Lookup(policyMapKey(5), &set); err != nil {
 			t.Fatal(err)
 		}
 		var prev uint32
@@ -295,5 +308,93 @@ func TestWeightedPolicyCutoffs(t *testing.T) {
 			}
 			prev = c
 		}
+	}
+}
+
+func TestWeightedPolicyLegacyHash(t *testing.T) {
+	h := newXDPTestHelper(t)
+	pkt := weightedPacket(t, h, false)
+	const id = uint32(5)
+	lists := weightedLists()
+	lists[0], lists[1] = lists[1], lists[0]
+	if err := h.mapOps.UpsertSRPolicyLists(id, lists); err != nil {
+		t.Fatal(err)
+	}
+	// Read exactly the pre-weighted ABI, including input order.
+	var old struct {
+		Len, Off, Kind, Block uint8
+		Segs                  [10][16]byte
+	}
+	if err := h.objs.SrPolicyMap.Lookup(id, &old); err != nil || old.Len != 2 || old.Segs[0] != lists[0].Segments[0].As16() {
+		t.Fatal(old, err)
+	}
+	if err := h.objs.SrPolicyListsMap.Delete(policyMapKey(id)); err != nil {
+		t.Fatal(err)
+	}
+	_, out := h.run(pkt)
+	if err := h.mapOps.UpsertSRPolicyLists(id, lists[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, want := h.run(pkt); !bytes.Equal(out, want) {
+		t.Fatalf("missing trie changed forwarding: %x", out)
+	}
+	if err := h.mapOps.UpsertSRPolicyLists(17, lists); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.objs.SrPolicyMap.Delete(uint32(17)); err != nil {
+		t.Fatal(err)
+	}
+	if high, err := h.mapOps.HighestSRPolicyIDInUse(); err != nil || high != 17 {
+		t.Fatal(high, err)
+	}
+	if err := h.mapOps.DeleteSRPolicy(17); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := h.mapOps.ListSRPolicyIDs(); err != nil || len(ids) != 1 || ids[0] != 5 {
+		t.Fatal(ids, err)
+	}
+}
+
+func TestWeightedPolicySweepReadFailure(t *testing.T) {
+	h := newXDPTestHelper(t)
+	if err := h.mapOps.UpsertSRPolicyLists(5, weightedLists()); err != nil {
+		t.Fatal(err)
+	}
+	o := *h.objs
+	mp, err := o.SrPolicyListsMap.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.SrPolicyListsMap = mp
+	if err := mp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (&MapOperations{objs: &o}).EncapDestinations(); err == nil {
+		t.Fatal("partial sweep reported as complete")
+	}
+}
+
+func TestWeightedPolicyHashReadFailure(t *testing.T) {
+	h := newXDPTestHelper(t)
+	if err := h.mapOps.UpsertSRPolicyLists(5, weightedLists()); err != nil {
+		t.Fatal(err)
+	}
+	o := *h.objs
+	mp, err := o.SrPolicyMap.Clone()
+	if err != nil {
+		t.Fatal(err)
+	}
+	o.SrPolicyMap = mp
+	if err := mp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	lists := weightedLists()
+	lists[0].Weight = 12
+	if err := (&MapOperations{objs: &o}).UpsertSRPolicyLists(5, lists); err == nil {
+		t.Fatal("expected hash error")
+	}
+	var set BpfSrPolicyLists
+	if err := o.SrPolicyListsMap.Lookup(policyMapKey(5), &set); err != nil || set.Cutoff[0] != ^uint32(0)/4 {
+		t.Fatal("lost previous trie set", err)
 	}
 }

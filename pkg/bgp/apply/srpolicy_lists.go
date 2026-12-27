@@ -1,7 +1,6 @@
 package apply
 
 import (
-	"cmp"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -25,8 +24,7 @@ type policySet struct {
 	overflow bool
 }
 
-// packLists admits lists in input order. Sort only the installed set so
-// reordering the same paths doesn't move flows to different intervals.
+// packLists preserves input order for the first transport and legacy readers.
 // A report callback can return false when it has all the lists it needs.
 func packLists(c bgp.CandidatePath, report func(bgp.WeightedSegmentList, string) bool) (policySet, error) {
 	var set policySet
@@ -62,11 +60,6 @@ func packLists(c bgp.CandidatePath, report func(bgp.WeightedSegmentList, string)
 		}
 		return set, last
 	}
-	slices.SortFunc(set.lists, func(a, b bpf.PolicyList) int {
-		return cmp.Or(slices.CompareFunc(a.Segments, b.Segments, netip.Addr.Compare),
-			cmp.Compare(a.Fold.Offset, b.Fold.Offset), cmp.Compare(a.Fold.KindCSID, b.Fold.KindCSID),
-			cmp.Compare(a.Fold.BlockLen, b.Fold.BlockLen), cmp.Compare(a.Fold.BlockIndex, b.Fold.BlockIndex), cmp.Compare(a.Weight, b.Weight))
-	})
 	return set, nil
 }
 
@@ -85,8 +78,8 @@ func (t *srPolicyTable) validateLists(color uint32, endpoint netip.Addr, c bgp.C
 }
 
 // installedCandidate returns the original SIDs in candidate order, before
-// packing and sorting. The caller has checked that this candidate is written.
-func installedCandidate(cp bgp.CandidatePath) bgp.CandidatePath {
+// packing. The caller has checked that this candidate is written.
+func installedCandidate(cp bgp.CandidatePath, count int) bgp.CandidatePath {
 	out := bgp.CandidatePath{Origin: cp.Origin, Distinguisher: cp.Distinguisher, Preference: cp.Preference}
 	_, _ = packLists(cp, func(l bgp.WeightedSegmentList, reason string) bool {
 		if reason != "" {
@@ -95,7 +88,7 @@ func installedCandidate(cp bgp.CandidatePath) bgp.CandidatePath {
 		l.Segments = slices.Clone(l.Segments)
 		l.SegmentMeta = slices.Clone(l.SegmentMeta)
 		out.SegmentLists = append(out.SegmentLists, l)
-		return len(out.SegmentLists) < bpf.MaxPolicyLists
+		return len(out.SegmentLists) < count
 	})
 	if len(out.SegmentLists) > 0 {
 		out.SegmentList = out.SegmentLists[0].Segments
@@ -104,11 +97,18 @@ func installedCandidate(cp bgp.CandidatePath) bgp.CandidatePath {
 	return out
 }
 
-func snapshotLists(c bgp.CandidatePath, active bool) []SegmentListSnapshot {
+func snapshotLists(c bgp.CandidatePath, active bool, fallback string) []SegmentListSnapshot {
 	var lists []SegmentListSnapshot
+	first := true
 	_, _ = packLists(c, func(l bgp.WeightedSegmentList, reason string) bool {
 		l.Segments = slices.Clone(l.Segments)
 		l.SegmentMeta = slices.Clone(l.SegmentMeta)
+		if active && reason == "" {
+			if !first {
+				reason = fallback
+			}
+			first = false
+		}
 		lists = append(lists, SegmentListSnapshot{l, active && reason == "", reason})
 		return true
 	})

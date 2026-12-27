@@ -120,7 +120,7 @@ func TestMigrateReadOnlyPins(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(recreated, []string{"sid_function_map", "bd_peer_owner_map", "sid_aux_map"}) {
+	if !slices.Equal(recreated, []string{"sid_function_map", "sid_aux_map", "bd_peer_owner_map"}) {
 		t.Fatalf("recreated %v, want every pinned map", recreated)
 	}
 	for _, c := range []struct {
@@ -224,60 +224,5 @@ func TestReadCollectionAdoptsMigratedPins(t *testing.T) {
 	got := make([]byte, len(value))
 	if err := objs.SidFunctionMap.Lookup(key, &got); err != nil || !bytes.Equal(got, value) {
 		t.Fatalf("the adopted map lost the entry: %x %v", got, err)
-	}
-}
-
-func TestWeightedPolicyPinUpgrade(t *testing.T) {
-	dir := requireBpffs(t)
-	spec, err := LoadBpf()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := overrideMapCapacities(spec, nil); err != nil {
-		t.Fatal(err)
-	}
-	const name = "sr_policy_map"
-	old, key, _ := pinOldBuildMap(t, spec, dir, name, func(ms *ebpf.MapSpec) {
-		ms.Type = ebpf.Hash
-		ms.Flags = unix.BPF_F_RDONLY_PROG
-		ms.KeySize = 4
-		ms.MaxEntries--
-		ms.ValueSize = 164
-		ms.Key = nil
-		ms.Value = nil
-	})
-	value := make([]byte, 164)
-	value[0], value[4] = 1, 0xfd
-	if err = old.Put(key, value); err != nil {
-		t.Fatal(err)
-	}
-	// The path pin already has the right layout. Interrupt migration
-	// after one rename. The next start must still detect the old layout
-	// and finish isolating all maps from the attached programs.
-	const paths = "ecmp_path_map"
-	pinOldBuildMap(t, spec, dir, paths, func(ms *ebpf.MapSpec) {
-		ms.Flags = spec.Maps[paths].Flags
-	})
-	pins, err := pinsToRecreate(spec, dir)
-	if err != nil || len(pins) != 2 {
-		t.Fatalf("migration plan: %v %v", pins, err)
-	}
-	if err = recreatePin(pins[0].spec, pins[0].path); err != nil {
-		t.Fatal(err)
-	}
-	for i := range 2 {
-		got, err := migrateReadOnlyPins(spec, dir)
-		if err != nil || len(got) != 2*(1-i) {
-			t.Fatalf("migration %d: %v %v", i, got, err)
-		}
-	}
-	m, err := ebpf.LoadPinnedMap(filepath.Join(dir, name), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = m.Close() }()
-	var set BpfSrPolicyValue
-	if err = m.Lookup(policyMapKey(binary.NativeEndian.Uint32(key)), &set); err != nil || policyListCount(&set) != 1 || set.Lists[0].Len != 1 || set.Lists[0].Segs[0][0] != 0xfd {
-		t.Fatalf("migrated transport: %+v %v", set.Lists[0], err)
 	}
 }
