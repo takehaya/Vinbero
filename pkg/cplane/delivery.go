@@ -52,6 +52,9 @@ type delivery struct {
 	// drains it from the queue, so sentToQueue only reports deliveries that
 	// landed in the queue after abandon() already ran.
 	claimed *atomic.Bool
+	// Only needed while the plugin holds restored headends.
+	replayEnd uint64 // snapshot epoch at the start of this replay
+	counted   bool   // queued live route
 }
 
 func (d delivery) claim() {
@@ -109,6 +112,11 @@ type worker struct {
 	// snapshotEpoch changes whenever replay starts or the view becomes
 	// incomplete. Consuming the debt flag cannot make an old EOR current.
 	snapshotEpoch uint64
+	// Only a replay whose end reached the guest and whose live backlog
+	// drained can replace the forwarding left by an earlier daemon.
+	replayEnd  atomic.Uint64
+	liveQueued atomic.Int64
+	trackLive  atomic.Bool
 	// holding is set while a snapshot is being delivered, and pending
 	// holds the live events that arrived meanwhile.
 	//
@@ -236,6 +244,10 @@ func (w *worker) submitDelivery(next delivery) bool {
 		w.mu.Unlock()
 		return false
 	}
+	if next.live && w.trackLive.Load() {
+		next.counted = true
+		w.liveQueued.Add(1)
+	}
 	if w.holding {
 		// A snapshot is in flight. Hold this until it finishes rather
 		// than letting it be overtaken by an older copy of the same NLRI.
@@ -295,6 +307,7 @@ func (w *worker) holdLocked(next delivery) (held bool, replaced *v1.PluginEventB
 	if keyed {
 		if i, ok := w.heldPaths[key]; ok && eventSeq(next) > eventSeq(w.pending[i]) && w.replaceableLocked(w.pending[i]) {
 			replaced = w.pending[i].batch
+			w.uncount(w.pending[i])
 			w.pending[i] = delivery{superseded: true}
 			// The replaced one will never be delivered.
 			w.processed++
@@ -446,7 +459,7 @@ func (w *worker) run() {
 				ok = false
 				w.reportUnrun(next)
 			default:
-				if ok = w.deliverBatch(next.batch); !ok && next.lost != nil {
+				if ok = w.deliverBatch(next); !ok && next.lost != nil {
 					next.lost()
 				}
 			}
@@ -474,11 +487,15 @@ func (w *worker) run() {
 
 // deliverBatch hands one batch to the guest between the work that runs
 // before and after each.
-func (w *worker) deliverBatch(batch *v1.PluginEventBatch) bool {
+func (w *worker) deliverBatch(next delivery) bool {
 	if w.beforeBatch != nil {
 		w.beforeBatch()
 	}
-	ok := w.deliver(batch)
+	w.uncount(next)
+	if next.replayEnd != 0 {
+		w.replayEnd.Store(next.replayEnd)
+	}
+	ok := w.deliver(next.batch)
 	if w.afterBatch != nil {
 		w.afterBatch()
 	}
@@ -795,7 +812,16 @@ func (w *worker) dropLocked(d delivery) bool {
 	}
 	w.dropped++
 	w.oweLocked()
+	w.uncount(d)
 	return true
+}
+
+// Only standalone headends use this count. Their worker delivers live
+// events one at a time (only an input policy enables coalescing).
+func (w *worker) uncount(d delivery) {
+	if d.counted {
+		w.liveQueued.Add(-1)
+	}
 }
 
 func (w *worker) oweLocked() {
@@ -818,6 +844,14 @@ func (w *worker) snapshotCurrent(epoch uint64) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.snapshotEpoch == epoch
+}
+
+// A drop invalidates the epoch before the dropped route leaves the
+// count. Observe both under mu so an old replay cannot end a hold.
+func (w *worker) completeReplay(epoch uint64) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.snapshotEpoch == epoch && w.liveQueued.Load() == 0
 }
 
 // endSnapshot releases the live events that arrived during the snapshot,

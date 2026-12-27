@@ -83,6 +83,16 @@ func (s *sweeper) close() {
 	<-s.done
 }
 
+// dueAt runs expire and returns when the wait it asks for ends, zero when it
+// asks for none. The time expire takes counts against the wait.
+func dueAt(expire func() time.Duration) time.Time {
+	start := time.Now()
+	if wait := expire(); wait > 0 {
+		return start.Add(wait)
+	}
+	return time.Time{}
+}
+
 // sweepCondemned removes the condemned groups that are due (all of them
 // with all), and the ones whose removal failed when their retry is due or
 // with retry. It returns when the next is due.

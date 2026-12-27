@@ -1,0 +1,246 @@
+package cplane
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"net/netip"
+	"time"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/headend"
+	"github.com/takehaya/vinbero/pkg/vrf"
+	"go.uber.org/zap"
+)
+
+// The manager owns the overlay across instances and registrations. Only
+// plugins without an input policy declare standalone headend sets. Each
+// family can finish its replay independently. Guarded by applyMu.
+type headendHold struct {
+	held [2]map[headend.ID]HeadendDesired
+	view [2]map[headend.ID]HeadendDesired
+	seq  [2]uint64
+}
+
+// Reuse the scope prune's snapshot. A replacement inherits only the
+// original keys still in scope. Later additions remain ordinary outputs.
+func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worker) error {
+	old := p.headendHolds[p.owner]
+	h := &headendHold{}
+	for af, entries := range snapshot {
+		h.held[af] = make(map[headend.ID]HeadendDesired)
+		h.view[af] = make(map[headend.ID]HeadendDesired)
+		for _, d := range entries {
+			if old == nil || old.held[af][d.ID()].Entry != nil {
+				h.held[af][d.ID()] = d
+			} else {
+				h.view[af][d.ID()] = d
+			}
+		}
+	}
+	if len(h.held[0])+len(h.held[1]) == 0 {
+		delete(p.headendHolds, p.owner)
+		return nil
+	}
+	// AdoptHeld verifies ownership and takes leases without writing.
+	_, err := p.headend.AdoptHeld(p.owner)
+	if errors.Is(err, headend.ErrUnsoundRecord) {
+		// Clear bare owner records, even in a family with no live keys.
+		_, err = p.headend.ApplySets(p.owner, snapshot[AFv4], snapshot[AFv6], -1)
+	}
+	if err != nil {
+		return err
+	}
+	p.headendHolds[p.owner] = h
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if w != nil {
+		p.headendReplay = w
+		w.trackLive.Store(true)
+		p.headendSweeper = startSweeper(func() time.Time { return dueAt(p.expireRestored) })
+	}
+	return nil
+}
+
+// Check deferred writes under HoldIDs. A VRF being deleted still has
+// a name, but LookupID no longer accepts it.
+func (p *PluginOps) activeHeadendVRF(id uint32) (string, bool) {
+	name, ok := heldVRFName(p.vrfs, id)
+	if !ok || id == vrf.GlobalVRFID {
+		return name, ok
+	}
+	current, err := p.vrfs.LookupID(name)
+	return name, err == nil && id == current
+}
+
+func (p *PluginOps) heldSetLocked(h *headendHold, af AddressFamily) []HeadendDesired {
+	out := make([]HeadendDesired, 0, len(h.held[af])+len(h.view[af]))
+	for id, d := range h.view[af] {
+		if _, ok := p.activeHeadendVRF(id.VRF); ok && h.held[af][id].Entry == nil {
+			out = append(out, d)
+		}
+	}
+	for _, d := range h.held[af] {
+		if _, ok := p.activeHeadendVRF(d.VRF); ok {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+// ApplySet counts the other family's installed keys too. Exempt just
+// those keys in either family that only the hold keeps installed.
+func (h *headendHold) quota(q int) int {
+	if h == nil || q < 0 {
+		return q
+	}
+	for af, held := range h.held {
+		for id := range held {
+			if h.view[af][id].Entry == nil {
+				q++
+			}
+		}
+	}
+	return q
+}
+
+func (p *PluginOps) applyHeadendSetLocked(h *headendHold, af AddressFamily, txn *applyTxn, entries []HeadendDesired) (ApplyResult, error) {
+	quota := h.quota(p.headendQuota())
+	if txn.accepted {
+		quota = -1
+	}
+	if h == nil || len(h.held[af]) == 0 {
+		return p.headend.ApplySet(p.owner, af, entries, quota)
+	}
+	// DecodeHeadendEntry has already canonicalized the prefixes. Check
+	// duplicates before merging keys or ending the hold.
+	next := make(map[headend.ID]HeadendDesired, len(entries))
+	for _, d := range entries {
+		if _, dup := next[d.ID()]; dup {
+			return ApplyResult{}, fmt.Errorf("apply %s set: %q declared twice", af, d.ID())
+		}
+		next[d.ID()] = d
+	}
+	if txn.complete {
+		p.endHoldLocked(h, af)
+		return p.releaseHeadendsLocked(af, txn, entries, h.quota(p.headendQuota()))
+	}
+	old := h.view[af]
+	h.view[af], h.seq[af] = next, txn.seq
+	quota = h.quota(p.headendQuota()) // the new view names other keys
+	res, err := p.headend.ApplySet(p.owner, af, p.heldSetLocked(h, af), quota)
+	if err != nil {
+		h.view[af] = old
+		if refusedForwardingAddition(err) {
+			h.view[af] = nil // read back what survived the prunes if needed
+		}
+	}
+	return res, err
+}
+
+func (p *PluginOps) endHoldLocked(h *headendHold, af AddressFamily) {
+	h.held[af], h.view[af] = nil, nil
+	if len(h.held[1-af]) == 0 {
+		delete(p.headendHolds, p.owner)
+		p.mu.Lock()
+		if p.headendReplay != nil {
+			p.headendReplay.trackLive.Store(false)
+			p.headendReplay = nil
+		}
+		p.mu.Unlock()
+	}
+}
+
+// A failed release is the same complete declaration on the ordinary
+// pending queue. A later commit of this family supersedes it as usual.
+func (p *PluginOps) releaseHeadendsLocked(af AddressFamily, txn *applyTxn, entries []HeadendDesired, quota int) (ApplyResult, error) {
+	res, err := p.headend.ApplySet(p.owner, af, entries, quota)
+	if err != nil && !refusedForwardingAddition(err) {
+		txn.releasing = true
+		p.holdRefused(txn)
+	}
+	return res, err
+}
+
+// Read back a refused family only if the host needs to apply it before
+// the next declaration. A refusal can prune some or all of its live keys.
+func (p *PluginOps) loadSurvivorsLocked(h *headendHold, af AddressFamily) error {
+	if h.view[af] != nil {
+		return nil
+	}
+	entries, err := p.headend.OwnedEntries(p.owner, af)
+	if err != nil {
+		return err
+	}
+	h.view[af] = make(map[headend.ID]HeadendDesired)
+	for _, d := range entries {
+		if h.held[af][d.ID()].Entry == nil {
+			h.view[af][d.ID()] = d
+		}
+	}
+	return nil
+}
+
+func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
+	if p.vrfs != nil {
+		defer p.vrfs.HoldIDs()()
+	}
+	for i, kind := range []v1.PluginApplyKind{v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6} {
+		af := AddressFamily(i)
+		if len(h.held[af]) == 0 {
+			continue
+		}
+		txn := &applyTxn{kind: kind, seq: h.seq[af], complete: true, accepted: true}
+		if err := p.loadSurvivorsLocked(h, af); err != nil {
+			p.logger.Warn("could not read surviving headends", zap.Error(err))
+			retry = restoredRetryEvery
+			continue
+		}
+		var entries []HeadendDesired
+		for _, d := range h.view[af] {
+			if name, ok := p.activeHeadendVRF(d.VRF); ok {
+				entries = append(entries, d)
+				txn.entries = append(txn.entries, declaredHeadend{d, name})
+			}
+		}
+		p.endHoldLocked(h, af)
+		// The plugin has been told that this set was accepted. What the
+		// hold kept in the other family must not refuse it now.
+		if _, err := p.releaseHeadendsLocked(af, txn, entries, -1); err != nil {
+			p.logger.Warn("could not apply the plugin's headends at the restart deadline", zap.Error(err))
+		}
+	}
+	return retry
+}
+
+// A local SID cannot leave dispatch while a held route targets it. Also
+// discard a waiting value that would point back to the departing SID.
+func (p *PluginOps) dropSIDHeadendsLocked(h *headendHold, prefixes map[int]map[netip.Addr]bool) error {
+	if p.vrfs != nil {
+		defer p.vrfs.HoldIDs()()
+	}
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		if len(h.held[af]) == 0 {
+			continue
+		}
+		if err := p.loadSurvivorsLocked(h, af); err != nil {
+			return err
+		}
+		held, view := h.held[af], h.view[af]
+		h.held[af], h.view[af] = maps.Clone(held), maps.Clone(view)
+		drop := func(_ headend.ID, d HeadendDesired) bool { return targetsSID(*d.Entry, prefixes) }
+		maps.DeleteFunc(h.held[af], drop)
+		maps.DeleteFunc(h.view[af], drop)
+		if len(held) == len(h.held[af]) && len(view) == len(h.view[af]) {
+			continue
+		}
+		if _, err := p.headend.ApplySet(p.owner, af, p.heldSetLocked(h, af), -1); err != nil {
+			h.held[af], h.view[af] = held, view
+			return err
+		}
+		if len(h.held[af]) == 0 {
+			p.endHoldLocked(h, af)
+		}
+	}
+	return nil
+}
