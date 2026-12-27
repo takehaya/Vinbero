@@ -112,7 +112,7 @@ func (p *PluginOps) routesMatchLocked(owned sidLayouts) bool {
 		if state != routeReady || raw.locatorGrant != r.locatorGrant {
 			return false
 		}
-		if h, ok := p.advertise.liveRoute(p.owner, r.key()); !ok || !sameRoute(h, r) {
+		if h, ok := p.advertise.liveRoute(p.owner, r.key()); !ok || h.locatorGrant != r.locatorGrant || !sameRoute(h, r) {
 			return false
 		}
 	}
@@ -387,6 +387,17 @@ func (p *PluginOps) applyForwardingLocked(err error) error {
 	return err
 }
 
+func (p *PluginOps) retainRoute(key string, live, want AdvertisedRoute) bool {
+	if !sameRoute(live, want) {
+		return false
+	}
+	if live.locatorGrant != want.locatorGrant {
+		live.locatorGrant = want.locatorGrant
+		p.advertise.recordLive(p.owner, key, live)
+	}
+	return true
+}
+
 func (a *routePass) advertise(ctx context.Context, stuck map[string]bool) error {
 	p := a.p
 	blocked := a.barrier()
@@ -397,7 +408,10 @@ func (a *routePass) advertise(ctx context.Context, stuck map[string]bool) error 
 	for _, r := range a.want {
 		k := r.key()
 		h, live := p.advertise.liveRoute(p.owner, k)
-		if (live && sameRoute(h, r)) || (len(stuck) > 0 && (stuck[r.id()] || live && stuck[h.id()])) {
+		if live && p.retainRoute(k, h, r) {
+			continue
+		}
+		if len(stuck) > 0 && (stuck[r.id()] || live && stuck[h.id()]) {
 			continue
 		}
 		// A hold postpones the update but does not cancel its delay.

@@ -229,7 +229,7 @@ func (a *AdvertiseSet) withdrawOne(ctx context.Context, owner bpf.OwnerTag, k st
 	}
 	a.mu.Lock()
 	delete(a.live[owner], k)
-	if r.Family == bgp.FamilyIPv6Unicast && r.locatorGrant == "" {
+	if r.Family == bgp.FamilyIPv6Unicast {
 		a.explicit.Delete(netip.MustParsePrefix(r.Prefix))
 	}
 	a.mu.Unlock()
@@ -283,13 +283,20 @@ func (a *AdvertiseSet) originateOne(ctx context.Context, adv Advertiser, owner b
 		a.releaseOneUnoriginated(k, current, owner)
 		return fmt.Errorf("advertise: %s %s: %w", route.Family, route.Prefix, err)
 	}
-	a.mu.Lock()
-	current[k] = route
-	if route.Family == bgp.FamilyIPv6Unicast && route.locatorGrant == "" {
-		a.explicit.Insert(netip.MustParsePrefix(route.Prefix), owner)
-	}
-	a.mu.Unlock()
+	a.recordLive(owner, k, route)
 	return nil
+}
+
+// The owner serializes writes under applyMu. A grant can change while
+// the wire path stays the same. Keep any explicit reservation until
+// withdrawOne confirms that the path is gone.
+func (a *AdvertiseSet) recordLive(owner bpf.OwnerTag, key string, r AdvertisedRoute) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.live[owner][key] = r
+	if r.Family == bgp.FamilyIPv6Unicast && r.locatorGrant == "" {
+		a.explicit.Insert(netip.MustParsePrefix(r.Prefix), owner)
+	}
 }
 
 // releaseOneUnoriginated frees the lease on key k unless owner originates
