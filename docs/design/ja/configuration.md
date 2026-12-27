@@ -311,8 +311,8 @@ BGP を無効にしても、`enabled: true` なら保存済みの local SID は�
 | `native_enabled` | `true` | daemon に組み込んだ native controller の登録を許す |
 | `path` | `/var/lib/vinbero/cplane-plugins` | 登録の保存先。directory がなく作れないときも起動は止めず、store なしで動いて plugin の RPC を断る ([persistence.md](persistence.md)) |
 | `quotas.max_headend_entries` | `4096` | plugin ごとに、group を含む v4 と v6 の headend の key、MUP uplink、EVPN peer、MAC entry を合計する。同じ内容の service 宣言は 1 つの key を共有する。逆引きの entry、共有する MUP gate と graceful restart のためだけに残している EVPN peer と MAC entry は数えない。負の値で無制限。1 回の宣言は 131072 件まで。quota にかかわらず、family ごとの数が headend map の容量 (`headendv4.capacity` / `headendv6.capacity`、既定 1024) を超える宣言は、追加と更新を拒否する |
-| `quotas.max_ecmp_groups` | `256` | 両 family を合わせた plugin ごとの headend の path 集合の数。撤去待ちを含め、全 plugin で 1024 group まで。差し替えには空きが 1 つ必要。BGP の group は追い出さない |
-| `quotas.max_probe_targets` | `256` | plugin ごとの probe の宛先と通過する segment 列の組み合わせの数。prober が無効でも数える。どちらの plugin ごとの上限も負の値で無制限 |
+| `quotas.max_ecmp_groups` | `256` | plugin ごとに [受け入れた宣言](cplane-plugin.md#headend-の経路の切り替え) に含まれる異なる path 集合の数。両 family の合計。撤去待ちを含め、全 plugin で 1024 group まで。差し替えには空きが 1 つ必要。BGP の group は追い出さない |
+| `quotas.max_probe_targets` | `256` | plugin ごとに受け入れた宣言に含まれる probe の宛先と通過する segment 列の組み合わせの数。prober が無効でも数える。どちらの plugin ごとの上限も負の値で無制限 |
 | `quotas.max_advertised_routes` | `4096` | 1 plugin が広告できる経路の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_local_sids` | `256` | 1 plugin が確保できる local SID の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_sr_policy_candidates` | `256` | plugin ごとの (color, endpoint) の組数の上限。負の値で quota を外しても、1 回の宣言は 131072 件まで |

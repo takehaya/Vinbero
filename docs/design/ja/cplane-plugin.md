@@ -410,6 +410,16 @@ probe のない path は常に生きているものとして扱います。
 同じ owner の prefix と address family の間で、同じ path の集合を共有します。
 宣言の順序は問いませんが、weight、tier、probe、全 path が停止したときの動作も一致する必要があります。
 host は新しい group を設定してから headend を切り替え、最後の参照がなくなるまで古い group を残します。
+
+host は宣言を受け入れるときに `max_ecmp_groups` と `max_probe_targets` を確認します。
+受け入れた IPv4 と IPv6 の集合、key 付きの group、composition に含まれる path は、設定を待っている間も数えます。
+たとえば graceful restart 中に両方の family が A から B に切り替えると、plugin の quota に数えるのは B だけです。
+書き込みに失敗しても、host はこの quota を再度確認せずに切り替えを続けます。
+
+古い group は撤去が終わるまで、node 全体で 1,024 個ある plugin 用の枠を 1 つ使います。
+撤去に失敗すると worker が再試行し、完了まで `pending_declarations` に数えます。
+plugin が撤去を宣言し直す必要はありません。
+
 graceful restart では plugin store に保存した path の情報を、pin した group と現在の probe の許可範囲に照らして確認します。
 生死の bitmap は再起動で失われるので、残した group の probe を再開します。
 

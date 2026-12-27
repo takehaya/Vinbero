@@ -47,6 +47,7 @@ XDP takes the flow hash modulo the total eligible weight and selects a path by c
 Changing the eligible set or its weights can move even a flow whose path is still up.
 VPN group IDs start at 1, plugin IDs at `0x40000000` and EVPN IDs at `0x80000000`.
 At startup the plugin allocator also skips IDs found in pinned groups, owner records and headends, including older VPN allocations.
+After `0x7fffffff`, the allocator searches again from `0x40000000`, skipping IDs still in use or reserved.
 
 Group resolution is centralized in `ecmp_resolve_headend`. When a group cannot be resolved (there is a group_id but no `ecmp_group_map` entry, or a path slot is missing), it falls back to the parent entry's own segment list. If the parent has no segments and is a pure group reference, it returns NULL and the caller drops the packet. Because the resolver owns this contract, later callers (such as EVPN aliasing) cannot forget to write the drop check.
 

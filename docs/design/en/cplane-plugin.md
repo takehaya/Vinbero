@@ -420,6 +420,16 @@ With the [prober](configuration.md#prober) off, the host installs the paths, tre
 The host shares equal path sets for one owner across prefixes and address families.
 Order does not affect identity, but weights, tiers, probes and the all-down policy do.
 It installs a replacement group before switching a headend and keeps the old group until the last reference goes away.
+
+The host checks `max_ecmp_groups` and `max_probe_targets` when it accepts a declaration.
+It counts the accepted IPv4 and IPv6 sets, keyed groups and composition, including paths waiting for installation.
+For example, if both families switch from A to B during graceful restart, only B counts against the plugin's quota.
+The host can finish the switch after a failed write without checking that quota again.
+
+An old group still occupies one of the node's 1,024 plugin group slots until removal succeeds.
+If removal fails, the worker retries it and includes the outstanding cleanup in `pending_declarations`.
+The plugin does not need to repeat the withdrawal.
+
 During graceful restart the host checks the saved path description in the plugin store against the pinned group and the current probe grants.
 It starts probes again for retained groups because the live bitmap is lost on restart.
 

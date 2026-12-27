@@ -47,6 +47,7 @@ XDP は flow の hash を候補の weight の合計で割った余りを求め�
 候補や weight が変わると、生きている path の flow も別の path に移ることがあります。
 group ID は VPN が 1、plugin が `0x40000000`、EVPN が `0x80000000` から始まります。
 plugin の採番では、以前の VPN が使った ID を含め、起動時に pin された group、owner の記録、headend に残る ID も避けます。
+`0x7fffffff` まで進むと、使用中と予約済みの ID を飛ばしながら、再び `0x40000000` から探します。
 
 group の解決は `ecmp_resolve_headend` に集約しています。group が解決できないとき (group_id はあるが `ecmp_group_map` に無い、または path slot が無い) は親エントリ自身の segment list に fallback し、親が segment を持たない純粋な group 参照であれば NULL を返して呼び出し元が drop します。この契約を resolver 側に持たせているので、後続の呼び出し元 (EVPN aliasing など) が drop 判定を書き忘れることはありません。
 
