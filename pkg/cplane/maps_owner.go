@@ -149,6 +149,11 @@ func (m *Manager) takeMaps(p *plugin) error {
 		if ops.mapHandles[id] == nil {
 			continue
 		}
+		// Without a restart hold, let the first declaration replace the
+		// pinned entries immediately. Until then bound silence as on upgrade.
+		if p.firstStart && !retain {
+			t.declared = t.current
+		}
 		if len(t.declared) > 0 && t.inherited.IsZero() {
 			t.inherited = time.Now()
 		}

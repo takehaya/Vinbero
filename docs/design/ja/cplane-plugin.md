@@ -383,7 +383,7 @@ host は map が初めて現れた順に entry を追加、更新し、逆順に
 新旧両方の key が入るだけの空きを確保してください。
 更新の途中も program から見えます。
 書き込みに失敗すると host は宣言を残し、該当する map を読み直して、1 秒から 1 分まで間隔を倍にしながら再試行します。
-`self` には失敗した batch の `map/<grant>/<hex key>`、読み取りに失敗した場合は `map/<grant>` の下に `APPLY` が出ます。
+`self` には差分が残る key ごとに `map/<grant>/<hex key>`、key を特定できない場合は `map/<grant>` の下に `APPLY` が出ます。
 
 復旧できる trap では宣言が残ります。
 controller を差し替えたら、引き継いだ map ごとに引継ぎの期限までに宣言し直してください。

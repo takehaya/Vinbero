@@ -206,6 +206,8 @@ func TestMapPartialFailure(t *testing.T) {
 }
 func TestMapRestartAndReplacement(t *testing.T) {
 	t.Run("restore order", testMapRestoreOrder)
+	t.Run("restart without graceful restart", testMapStart)
+	t.Run("restart during hold", testMapSecondRestart)
 	m, f, r := mapManager(t, true)
 	a := f.tables[backends]
 	a.live["a"] = "1"
@@ -463,5 +465,35 @@ func testMapRestoreOrder(t *testing.T) {
 	f.fail = backends
 	if _, err := s.apply(map[string]mapDiff{}); err == nil || !slices.Equal(f.log, []string{"-" + backends}) {
 		t.Fatalf("lost the declaration order on restart: %v %v", err, f.log)
+	}
+}
+
+func testMapStart(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	a := f.tables[backends]
+	a.owner, a.live["a"] = r.Name, "1"
+	p := policyRegister(t, m, r)
+	if len(f.log) != 0 || a.live["a"] != "1" {
+		t.Fatal("cleared the table before the first declaration")
+	}
+	if err := declareMaps(p, entry(backends, "a", "2")); err != nil || a.live["a"] != "2" {
+		t.Fatalf("did not replace immediately: %v", err)
+	}
+}
+
+func testMapSecondRestart(t *testing.T) {
+	for _, prior := range []int{2, 3} {
+		m, f, r := mapManager(t, true)
+		a := f.tables[backends]
+		a.owner = r.Name
+		a.live = rows{"a": "1", "b": "2", "c": "3"}
+		f.saved = MapOrder{Names: r.Scope.Maps, Quota: prior}
+		p := policyRegister(t, m, r)
+		if err := declareMaps(p, entry(backends, "", "")); err != nil {
+			t.Fatal(err)
+		}
+		if (len(a.live) == 3) != (prior == 2) {
+			t.Fatalf("prior limit %d: %v", prior, a.live)
+		}
 	}
 }

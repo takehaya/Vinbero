@@ -394,7 +394,7 @@ The host writes additions and changes in order of first appearance and removes o
 Leave room for both old and new keys during a change.
 The updates are visible individually.
 On a write error the host keeps the declaration, reads back the affected maps and retries with a delay that doubles from one second to one minute.
-The `self` topic reports `APPLY` under `map/<grant>/<hex key>` for a failed batch, or `map/<grant>` if reading the map failed.
+The `self` topic reports `APPLY` under `map/<grant>/<hex key>` for each outstanding difference, or `map/<grant>` when the host cannot identify a key.
 
 A recoverable trap keeps the declaration.
 A replacement controller must restate each inherited map before the takeover deadline.

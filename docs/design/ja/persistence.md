@@ -576,6 +576,7 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 daemon の再起動後も XDP program の map を使い続けるには `pin_maps` を有効にします。
 pin 名で slot、map、controller と map の形を識別します。
 登録時の権限は manifest version 5 に記録します。
+再起動後も宣言の逆順に entry を消せるように、`xdp-plugins/<controller>.map-order` に map の順序と quota を記録します。
 書き込んだ entry は kernel の map だけに残ります。
 pin しない場合は controller が入力から表を作り直します。
 
@@ -584,8 +585,10 @@ graceful restart の間、host は既存の key と値を保留します。
 再起動の判定後に始めた replay が完了してその map の宣言が届くか、判定から 5 秒たつか、早い方で保留を解きます。
 controller を差し替えても保留は引き継ぎます。
 権限を取り消したときや STRICT で入力を失ったときは保留した entry も消します。
-復元した件数が設定した quota を超えた場合も保留を解きます。
-graceful restart が無効なら新しい宣言から始めます。
+引継ぎや再起動の間は前の entry も残るため、書き込まれた件数が新しい宣言の quota を一時的に超えることがあります。
+この間にもう一度再起動しても保留は続きます。quota を引き下げて収まらなくなったときは保留を解きます。
+graceful restart が無効なら、map ごとに最初の宣言で直ちに entry を入れ替えます。
+宣言が届かない map の entry は引継ぎの期限に消します。
 
 `MAP` に対応していない版に戻すときや pin を無効にするときは、今の daemon が entry と pin を消せるうちに controller の登録を解除してください。
 古い版では権限を復元できず、別の map で program を load します。

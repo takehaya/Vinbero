@@ -577,6 +577,7 @@ Devices attached at runtime with `vinbero device attach` are recorded in `device
 Enable `pin_maps` to reuse private XDP maps after a daemon restart.
 The pin identifies the slot, map, controller and layout.
 The registration uses manifest version 5 and stores the grants.
+The file `xdp-plugins/<controller>.map-order` records the dependency order and quota so that cleanup after restart still follows the declaration.
 Only the kernel map holds the installed entries.
 Without pins, the controller rebuilds the tables from input.
 
@@ -584,8 +585,10 @@ During graceful restart, the host protects existing keys and their values, accep
 It releases a map's hold when a complete replay begun after the restart decision declares that map, or five seconds after the decision, whichever comes first.
 A replacement inherits the hold.
 Revoked grants and strict input cleanup remove held entries.
-A restored set above the configured quota loses its hold.
-Without graceful restart the controller starts with a fresh declaration.
+During a handover or restart, inherited keys may temporarily raise the installed count above the quota for new declarations.
+A second restart preserves this hold unless a reduced quota no longer covers the set.
+Without graceful restart, the first declaration for a map replaces the pinned entries immediately.
+If the controller stays silent, the entries expire at the takeover deadline.
 
 Before downgrading to a daemon without `MAP` or disabling pinning, unregister the controllers while the current daemon can still clear and unpin their maps.
 An older daemon cannot restore the grant and loads the program with a separate map.
