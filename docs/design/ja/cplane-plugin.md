@@ -655,7 +655,7 @@ session の再起動で失われ、plugin の宣言から作り直します。st
 manifest の format version は、当てはまる項目のうち最も高い値です。何も当てはまらなければ 2、
 input policy なら 3、native なら 4、SR Policy なら 5、probe なら 6、host grant なら 7、map なら 8、
 公開値なら 9 です。daemon は
-自分が書かない version を拒否するので、その plugin は unrestored のまま残ります。scope は認可情報なので、scope を持たない
+自分が知らない version を拒否するので、その plugin は unrestored のまま残ります。scope は認可情報なので、scope を持たない
 version 1 の manifest (scope 導入前の build が書いたもの) を空 scope で restore
 すると、その plugin が書いた転送状態を boot 時に消してしまいます。そこで version 1 は
 restore を拒否し、状態を pinned のまま残して plugin を unrestored に落とします。
@@ -812,6 +812,7 @@ plugin のように見えるので、operator の手元で断ります。scope �
 | `INVALID_ARGUMENT` | 登録の内容の誤り。名前、family、module、plugin が受け付けない config、input policy (route target の無い grant、未知の family、範囲外の値など)、委譲に要る capability や scope の不足が当たる。内容か、それが前提とする daemon の設定を直さない限り通らない。 |
 | `FAILED_PRECONDITION` | 要求したものを別の登録が持っている。behavior、slot、locator、委譲の衝突と、登録されている、または unrestored の plugin の input policy の変更が当たる。持っている側を `unregister` すれば、この理由では拒否されなくなる。起動時に plugin store の directory を作れなかったときも、plugin のすべての呼び出しがこれを返す。message は path を示し、使える path で再起動するまで続く ([persistence.md](persistence.md))。 |
 | `PERMISSION_DENIED` | native plugin が設定で無効になっている。 |
+| `UNIMPLEMENTED` | daemon の BGP が無効になっている。登録以外の control plane plugin の RPC も同じ code を返す。 |
 | `INTERNAL` | 上のどれでもない失敗。daemon 側の失敗のほか、module や native controller が panic や call の期限切れなどで初期化や configure を最後まで実行できなかった場合も含む。 |
 
 登録の検査は、要求の内容 (family、input policy、scope) を先に見て、backend を最後に

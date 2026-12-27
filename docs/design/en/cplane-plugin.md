@@ -667,7 +667,7 @@ the known limitations section.
 
 A manifest records a format version: 2 for a plain registration, and the highest that applies of 3
 (input policy), 4 (native), 5 (SR Policy), 6 (probes), 7 (host grants), 8 (maps) and 9
-(publications). A daemon refuses a version it does not write, so such a plugin stays unrestored. Scope is
+(publications). A daemon refuses a version it does not know, so such a plugin stays unrestored. Scope is
 authorization information, so restoring a version 1
 manifest without scope (written by a build before scope was introduced) with an empty scope
 would delete at boot the forwarding state that plugin wrote. So version 1 is refused at restore,
@@ -832,6 +832,7 @@ The code of an RPC that refused a registration depends on who should fix what.
 | `INVALID_ARGUMENT` | An error in the registration's content. This covers the name, family, module, a config the plugin does not accept, the input policy (a grant without route targets, an unknown family, out-of-range values and so on), and missing capabilities or scope needed for delegation. It will not pass until the content, or the daemon configuration it depends on, is fixed. |
 | `FAILED_PRECONDITION` | Another registration holds what was requested. This covers conflicts over behaviors, slots, locators and delegations, and changes to the input policy of a plugin that is registered or unrestored. Once the holder is `unregister`ed, it is no longer refused for this reason. Every plugin call also answers this when the plugin store directory could not be created at startup; the message names the path, and it lasts until a restart with a usable path ([persistence.md](persistence.md)). |
 | `PERMISSION_DENIED` | Native plugins are disabled by configuration. |
+| `UNIMPLEMENTED` | BGP is disabled in the daemon. Every other control plane plugin RPC returns the same code. |
 | `INTERNAL` | A failure that is none of the above. Besides daemon-side failures, this includes a module or a native controller that could not finish initialization or configure, for example by a panic or by overrunning the call deadline. |
 
 The registration checks look at the request's content (family, input policy, scope) first and the
