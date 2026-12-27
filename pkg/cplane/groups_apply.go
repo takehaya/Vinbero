@@ -35,7 +35,7 @@ const (
 // Retry removals until they succeed (groups_resync.go).
 type pendingGroup struct {
 	seq            uint64
-	paths          pathView // accepted paths, under applyMu
+	v4, v6         []declaredHeadend // admitted headends, under applyMu
 	g              *v1.PluginGroupReplace
 	entries, bytes int
 }

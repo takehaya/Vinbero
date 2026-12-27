@@ -124,9 +124,8 @@ func keyedPaths(key string) bool { return key != "" && !isRestoredKey(key) }
 // its VRF is missing or the old group still forwards.
 func (p *PluginOps) groupPaths(key string, g *outputGroup) (v pathView) {
 	if pg := p.admitted[key]; pg != nil {
-		return pg.paths
-	}
-	if g != nil && keyedPaths(key) {
+		v.include(pg.v4, pg.v6)
+	} else if g != nil && keyedPaths(key) {
 		for _, e := range g.headends {
 			v.put(p.setFor(&e))
 		}
@@ -171,7 +170,7 @@ func (p *PluginOps) admitPaths(items []groupDeclared, pending map[string]*pendin
 				p.admitted = map[string]*pendingGroup{}
 			}
 			pg := cmp.Or(pending[g.key], &pendingGroup{})
-			pg.paths.include(g.v4, g.v6)
+			pg.v4, pg.v6 = g.v4, g.v6
 			p.admitted[g.key] = pg
 		}
 		if err == nil {
@@ -186,8 +185,8 @@ func (p *PluginOps) admitPaths(items []groupDeclared, pending map[string]*pendin
 func (p *PluginOps) releaseGroupPathsLocked() {
 	for key, pg := range p.admitted {
 		if p.groupDecl[key] == nil && !(pg.g == nil && p.groupSweepDueLocked() && p.groups.groups[key] != nil) {
+			old := p.groupPaths(key, nil)
 			delete(p.admitted, key)
-			old := pg.paths
 			p.usage.replace(&old, p.groupPaths(key, p.groups.groups[key]))
 		}
 	}
@@ -228,9 +227,9 @@ func (p *PluginOps) pathViews() (u pathUsage) {
 	for key, g := range p.groups.groups {
 		u.replace(new(pathView), p.groupPaths(key, g))
 	}
-	for key, pg := range p.admitted {
+	for key := range p.admitted {
 		if p.groups.groups[key] == nil {
-			u.replace(new(pathView), pg.paths)
+			u.replace(new(pathView), p.groupPaths(key, nil))
 		}
 	}
 	if goal := p.forward; goal != nil && !goal.abandoned {
@@ -500,12 +499,9 @@ func (p *PluginOps) prunePathRefusalLocked(h *headendHold, af AddressFamily, txn
 			h.view[af] = nil
 		}
 	}
-	keep := make([]HeadendDesired, 0, len(installed))
-	for _, d := range installed {
-		if want[d.ID()] || (h != nil && h.held[af][d.ID()].Entry != nil) {
-			keep = append(keep, d)
-		}
-	}
+	keep := slices.DeleteFunc(installed, func(d HeadendDesired) bool {
+		return !want[d.ID()] && (h == nil || h.held[af][d.ID()].Entry == nil)
+	})
 	if len(keep) == len(installed) {
 		return ApplyResult{}, refusal
 	}

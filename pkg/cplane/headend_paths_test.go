@@ -1363,3 +1363,65 @@ func TestHeadendPathPartialSIDWithdrawal(t *testing.T) {
 		}
 	}
 }
+
+// A live atomic declaration cannot lose just the entry that names a
+// departing SID. Withdrawal must wait for its replacement, even when the
+// old declaration has yet to reach the maps.
+func TestHeadendPathGroupSIDWithdrawal(t *testing.T) {
+	for _, kind := range []string{"key", "composition", "missing VRF", "waiting composition"} {
+		t.Run(kind, func(t *testing.T) {
+			m := newPathModel(t, true)
+			p := m.p
+			p.caps[wasm.CapLocalSID] = struct{}{}
+			p.localSIDs = NewLocalSIDSet(&fakeAllocator{}, newFakeSIDOps(), nil, nil)
+			live, _, err := p.localSIDs.Apply(p.owner, []LocalSID{{Name: "self", Locator: "main", Slot: 33}}, unlimited)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.sid = live[0].SID
+			h := pathDeclaration(modelPrefixes[0], "fd00:2::1")
+			h.Paths[1].Segments[0] = m.sid.String()
+			switch kind {
+			case "missing VRF":
+				h = m.entry(0, localPlain)
+				h.Vrf, m.vrfs.ids = testVRF, nil
+			case "waiting composition":
+				m.step(14, 0, 0)
+			}
+			declare := func(add bool) {
+				t.Helper()
+				if kind == "key" || kind == "missing VRF" {
+					g := grp("chain")
+					if add {
+						g.Headends = []*v1.PluginHeadendEntry{h}
+					}
+					if err := putGroups(p, g); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				m.revision++
+				c := &v1.PluginApplyChunk{DesiredRevision: m.revision}
+				if add {
+					c.ForwardingHeadends = []*v1.PluginForwardingHeadend{{Context: "mobile", Entry: h}}
+				}
+				if err := putComposition(p, c); err != nil && !acceptedWaiting(err) {
+					t.Fatal(err)
+				}
+			}
+			declare(true)
+			waiting := kind == "missing VRF" || kind == "waiting composition"
+			if (m.v4[h.TriggerPrefix] == nil) != waiting || (p.PendingDeclarations() != 0) != waiting {
+				t.Fatal("unexpected setup", m.v4, p.PendingDeclarations())
+			}
+			if err := commitLocalSIDs(t, p); err == nil || !p.localSIDs.OwnsSID(p.owner, m.sid) {
+				t.Fatal("released SID while still referenced", err)
+			}
+			declare(false)
+			m.settle()
+			if p.localSIDs.OwnsSID(p.owner, m.sid) {
+				t.Fatal("withdrawal did not complete after replacement")
+			}
+		})
+	}
+}
