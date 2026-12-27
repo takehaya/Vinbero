@@ -53,9 +53,9 @@ type PluginOps struct {
 	// retrying is the held declarations a RetryPending is applying, nil
 	// outside one (newerAdvertiseCommittedLocked). Guarded by mu.
 	retrying map[v1.PluginApplyKind]*applyTxn
-	// Before a later LOCAL_SID in the same batch, defer new paths
-	// outside its retained addresses. This never changes ownership.
-	retainedSIDs map[netip.Addr]struct{} // guarded by applyMu
+	// The staged LOCAL_SID remains visible until applied or held for
+	// retry. The route pass checks the same set in either state.
+	publishingSIDs *applyTxn // guarded by mu
 
 	strictInputs               bool
 	inputReady, inputReplaying bool
@@ -778,12 +778,15 @@ func (p *PluginOps) Publish() error {
 	for _, txn := range staged {
 		if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
 			p.publishingAdvertise = max(p.publishingAdvertise, txn.seq)
+		} else if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
+			p.publishingSIDs = txn
 		}
 	}
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
 		p.publishingAdvertise = 0
+		p.publishingSIDs = nil
 		p.mu.Unlock()
 	}()
 
@@ -797,12 +800,8 @@ func (p *PluginOps) Publish() error {
 	// retrying the older one after the newer succeeded would put back the
 	// set the plugin had already replaced.
 	var firstErr error
-	release := p.prepareSIDBatch(staged)
 	for i, txn := range staged {
 		err := p.applySuperseding(txn)
-		if txn == release {
-			p.finishSIDBatch()
-		}
 		if err != nil {
 			if acceptedWaiting(err) {
 				// Accepted: its waiting routes go out on their own.
@@ -812,7 +811,6 @@ func (p *PluginOps) Publish() error {
 			if firstErr == nil {
 				firstErr = err
 			}
-			p.holdRefused(txn)
 			if statesRoutes(txn.kind) {
 				commitOrder(staged[i+1:])
 			}
@@ -844,7 +842,7 @@ func (p *PluginOps) Publish() error {
 // refused, the older one states the routes, as it would had the newer one
 // been committed later and refused, and the newer one replaces them at its
 // retry. The rest keep commit order: a route statement committed before a
-// local SID set is applied before it (prepareSIDBatch), so a route the plugin
+// local SID set is applied before it (retainedForRoutesLocked), so a route the plugin
 // moves off a SID it then gives up is updated in place.
 func applyOrder(txns []*applyTxn) []*applyTxn {
 	out := slices.Clone(txns)
@@ -883,58 +881,47 @@ func commitOrder(txns []*applyTxn) {
 	slices.SortFunc(txns, func(a, b *applyTxn) int { return cmp.Compare(a.seq, b.seq) })
 }
 
-// A route can move off a SID before a later set releases it. Do
-// that update in place, but avoid sending a new path that would be
-// withdrawn again in the same publication. Validate the whole set first.
-func (p *PluginOps) prepareSIDBatch(txns []*applyTxn) *applyTxn {
-	var last *applyTxn
-	routes := false
-	for _, txn := range txns {
-		routes = routes || statesRoutes(txn.kind)
-		if routes && txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
-			last = txn
+// Derive the addresses a validated LOCAL_SID statement will keep once
+// per pass. The same rule applies before publication reaches the release,
+// while a failed withdrawal holds it and during the retry. An invalid set
+// cannot defer any routes. The caller holds applyMu.
+func (p *PluginOps) retainedForRoutesLocked() map[netip.Addr]struct{} {
+	if p.localSIDs == nil {
+		return nil
+	}
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID
+	p.mu.Lock()
+	var release *applyTxn
+	for _, t := range []*applyTxn{p.publishingSIDs, p.pending[kind], p.retrying[kind]} {
+		if t != nil && t.seq > p.lastApplied[kind] && t.seq >= p.lastDesired[kind] {
+			release = t
+			break
 		}
 	}
-	if last == nil || p.localSIDs == nil {
+	p.mu.Unlock()
+	if release == nil || p.isStale(release) || p.checkScope(release) != nil {
 		return nil
 	}
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	if p.isStale(last) || p.checkScope(last) != nil {
-		return nil
-	}
-	kept, err := p.retainedAddressesLocked(last.sids)
+	retained, err := p.retainedAddressesLocked(release.sids)
 	if err != nil {
 		return nil
 	}
-	p.retainedSIDs = kept
-	return last
+	return retained
 }
 
-// The SID apply itself removes paths that lost their SID. Whatever
-// remains, including after a refusal, can now be advertised.
-func (p *PluginOps) finishSIDBatch() {
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	p.retainedSIDs = nil
-	if p.waiting.Load() > 0 && !p.newerAdvertiseCommittedLocked() {
-		p.afterSIDChangeLocked()
-	}
-}
-
-func (p *PluginOps) deferPathLocked(r AdvertisedRoute) bool {
-	if p.retainedSIDs == nil || r.SRv6SID == "" {
+func deferPath(r AdvertisedRoute, retained map[netip.Addr]struct{}) bool {
+	if retained == nil || r.SRv6SID == "" {
 		return false
 	}
 	sid, _ := netip.ParseAddr(r.SRv6SID)
-	_, ok := p.retainedSIDs[sid]
+	_, ok := retained[sid]
 	return !ok
 }
 
 // holdForRetry keeps one failed declaration, replacing any older one of
 // the same kind.
 func (p *PluginOps) holdForRetry(txn *applyTxn) {
-	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
+	if !p.strictInputs || txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
 		return
 	}
 	p.holdRefused(txn)
@@ -1022,12 +1009,8 @@ func (p *PluginOps) RetryPending() {
 		p.mu.Unlock()
 	}()
 	held = applyOrder(held)
-	release := p.prepareSIDBatch(held)
 	for i, txn := range held {
 		err := p.retryHeld(txn)
-		if txn == release {
-			p.finishSIDBatch()
-		}
 		if acceptedWaiting(err) {
 			p.logger.Warn("accepted a held declaration with work waiting", zap.String("kind", kindName(txn.kind)), zap.Error(err))
 			continue
@@ -1158,13 +1141,7 @@ func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func() bo
 	}
 	// This declaration supersedes anything of the same kind still waiting
 	// to be retried (applySuperseding).
-	if err := p.applySupersedingPausing(txn, pause); err != nil {
-		if p.strictInputs && !acceptedWaiting(err) && !errors.Is(err, errBudgetEnded) {
-			p.holdForRetry(txn)
-		}
-		return err
-	}
-	return nil
+	return p.applySupersedingPausing(txn, pause, p.holdForRetry)
 }
 
 // errBudgetEnded: the budget of the call committing ended while the commit
@@ -1179,6 +1156,9 @@ func (p *PluginOps) isStaleCompositionLocked(txn *applyTxn) bool {
 func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
 	// Only publication hands a staged declaration to the owner. A
 	// predecessor can still commit while its successor is being built.
+	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && (p.pending[txn.kind] != nil || p.retrying[txn.kind] != nil) {
+		p.edits.retry(1)
+	}
 	delete(p.pending, txn.kind)
 	if p.strictInputs && txn.composition != nil {
 		p.desiredRevision = txn.composition.DesiredRevision
@@ -1294,17 +1274,22 @@ func (p *PluginOps) applyTransaction(txn *applyTxn) error {
 // has since replaced. Both run under applyMu, so a retry a binding edit holds
 // after txn applied is not dropped with them.
 func (p *PluginOps) applySuperseding(txn *applyTxn) error {
-	return p.applySupersedingPausing(txn, nil)
+	return p.applySupersedingPausing(txn, nil, p.holdRefused)
 }
 
 // applySupersedingPausing is applySuperseding for a live commit; pause is
 // lockApply's.
-func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func() bool) error {
+func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func() bool, onRefusal func(*applyTxn)) error {
 	if !p.lockApply(pause) {
 		return errBudgetEnded
 	}
 	defer p.applyMu.Unlock()
 	if err := p.applyTransactionLocked(txn); err != nil {
+		// Publish a failed release before an intervening binding edit
+		// can restore a sibling that was already withdrawn.
+		if !acceptedWaiting(err) {
+			onRefusal(txn)
+		}
 		return err
 	}
 	p.dropPending(txn.kind, txn.seq)
@@ -1381,8 +1366,8 @@ func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
 	p.noticeLocalSIDs(allocated)
 	owned := p.sidSnapshot()
 	p.filterRoutesLocked(owned.allows)
-	p.afterSIDChangeLocked()
 	p.markApplied(txn)
+	p.afterSIDChangeLocked()
 	return nil
 }
 
@@ -1848,6 +1833,9 @@ func (p *PluginOps) BeginInstance() {
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
 	if !p.strictInputs {
+		if p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID] != nil {
+			p.edits.retry(1)
+		}
 		p.pending = nil
 	}
 	p.resetLocalSIDNoticesLocked()

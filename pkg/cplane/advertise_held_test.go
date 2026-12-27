@@ -267,3 +267,75 @@ func TestEarlierCompositionFinishesDuringAHold(t *testing.T) {
 		})
 	}
 }
+
+func TestOwnerPartialReleaseChurn(t *testing.T) {
+	for _, end := range []string{"retry", "replay", "replace", "refuse replacement"} {
+		t.Run(end, func(t *testing.T) {
+			w := newModelWorld(t, true)
+			w.p.routeWake = make(chan struct{}, 1)
+			if err := w.commit(advertiseDecl(mRoute{mP1, mVRFA, "s1"}, mRoute{mP2, mVRFA, "s1"})); err != nil {
+				t.Fatal(err)
+			}
+			w.wire.failWd[mP1] = true
+			if err := w.commit(localSIDDecl(mSIDsBoth[1:])); err == nil {
+				t.Fatal("missing withdrawal failure")
+			}
+			if got := w.wireOf(); len(got) != 1 || got[wireKey(mRDA, mP1)] == "" {
+				t.Fatalf("after partial withdrawal: %v", got)
+			}
+			w.log.take()
+			for range 5 {
+				w.p.RetryPending()
+			}
+			w.setRD(mVRFB, mRDB)
+			if calls := w.log.take(); len(calls) != 0 {
+				t.Fatalf("retried during backoff: %+v", calls)
+			}
+			w.heal()
+			switch end {
+			case "replay":
+				w.p.beginInputReplay()
+				w.m.publish(w.pl, nil)
+			case "replace":
+				if err := w.commit(localSIDDecl(mSIDsBoth)); err != nil {
+					t.Fatal(err)
+				}
+			case "refuse replacement":
+				if err := w.commit(localSIDDecl([]LocalSID{mSIDsBoth[0], mSIDsBoth[0]})); err == nil {
+					t.Fatal("accepted duplicate SID")
+				}
+			case "retry":
+				allowRouteRetry(w.p)
+				w.p.RetryPending()
+				if len(w.wireOf()) != 0 || w.fix.set.OwnsSID(w.owner(), w.addr["s1"]) {
+					t.Fatalf("release incomplete: %v", w.wireOf())
+				}
+				return
+			}
+			w.p.RetryPending()
+			if got := w.wireOf(); len(got) != 2 || got[wireKey(mRDA, mP2)] != w.addr["s1"].String() {
+				t.Fatalf("cancellation did not restore the route: %v", got)
+			}
+		})
+	}
+}
+
+func TestOwnerHeldReleaseDefersNewAddressesOnlyOnDepartingSIDs(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	a := mRoute{mP1, mVRFA, "s1"}
+	if err := w.commit(advertiseDecl(a)); err != nil {
+		t.Fatal(err)
+	}
+	w.wire.failWd[mP1] = true
+	if err := w.commit(localSIDDecl(mSIDsBoth[1:])); err == nil {
+		t.Fatal("missing withdrawal failure")
+	}
+	w.log.take()
+	if err := w.commit(advertiseDecl(a, mRoute{mP2, mVRFA, "s1"}, mRoute{mP3, mVRFA, "s2"})); !acceptedWaiting(err) {
+		t.Fatalf("expected a waiting route: %v", err)
+	}
+	if calls := w.log.take(); len(calls) != 1 || calls[0].op != "advertise" || calls[0].sid != w.addr["s2"].String() {
+		t.Fatalf("held release: %+v", calls)
+	}
+}

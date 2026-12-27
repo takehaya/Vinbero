@@ -132,6 +132,7 @@ type routePass struct {
 	owned      sidLayouts
 	held, want []AdvertisedRoute
 	suppressed int
+	deferred   int // waiting for the SID transaction, not a BGP retry
 	pruneOnly  bool
 	fallback   map[string]AdvertisedRoute
 }
@@ -180,7 +181,7 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeChe
 	if p.advertise != nil && mode != checkLiveScope {
 		p.recordRoutesLocked(pass.want, pass.suppressed)
 	}
-	p.scheduleLocked(err != nil || p.waiting.Load() > 0 || p.forwardPending.Load())
+	p.scheduleLocked(err != nil || int(p.waiting.Load()) > pass.deferred || p.forwardPending.Load())
 	return n, err
 }
 
@@ -335,6 +336,7 @@ func (p *PluginOps) applyForwardingLocked(err error) error {
 func (a *routePass) advertise(ctx context.Context, stuck map[string]bool) error {
 	p := a.p
 	blocked := a.barrier()
+	retained := p.retainedForRoutesLocked()
 	var errs []error
 	var changes []string
 	updates := map[string]AdvertisedRoute{}
@@ -349,7 +351,11 @@ func (a *routePass) advertise(ctx context.Context, stuck map[string]bool) error 
 		if !d.withdraw && d.err != nil {
 			p.keepDelayLocked(k, d)
 		}
-		if _, allowed := a.fallback[k]; blocked || a.pruneOnly && !allowed || p.deferPathLocked(r) {
+		if deferPath(r, retained) {
+			a.deferred++
+			continue
+		}
+		if _, allowed := a.fallback[k]; blocked || a.pruneOnly && !allowed {
 			continue
 		}
 		if !d.withdraw && (p.routeWake != nil || a.mode == sidChange) && time.Now().Before(d.next) {
