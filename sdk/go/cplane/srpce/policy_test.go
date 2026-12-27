@@ -297,3 +297,42 @@ func TestRandomForwarding(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedSIDs(t *testing.T) {
+	a := gobgppath.LSNode{IGPRouterID: "1", Descriptor: "a"}
+	b := gobgppath.LSNode{IGPRouterID: "2", Descriptor: "b"}
+	shared, unique := netip.MustParseAddr("fd00::1"), netip.MustParseAddr("fd00::2")
+	metric := uint32(1)
+	end := gobgppath.LSAttributes{End: &gobgppath.LSEndpoint{Behavior: 1}}
+	paths := map[cplane.BGPPathKey]*gobgppath.LSPath{
+		{Destination: "a"}: {Type: 1, Local: a}, {Destination: "b"}: {Type: 1, Local: b},
+		{Destination: "ab"}:    {Type: 2, Local: a, Remote: b, Attributes: gobgppath.LSAttributes{IGPMetric: &metric}},
+		{Destination: "sid-a"}: {Type: 6, Local: a, SID: shared, Attributes: end},
+		{Destination: "sid-b"}: {Type: 6, Local: b, SID: shared, Attributes: end},
+	}
+	check := func(want ...string) {
+		t.Helper()
+		nodes, _, _ := graph(paths, true)
+		i := intent{Metric: "igp", mask: 8}
+		got, _ := i.compute(nodes, nodes[0], nodes[1])
+		if !slices.Equal(got, want) {
+			t.Errorf("got %v want %v", got, want)
+		}
+	}
+	check()
+	paths[cplane.BGPPathKey{Destination: "unique-b"}] = &gobgppath.LSPath{Type: 6, Local: b, SID: unique, Attributes: end}
+	check(unique.String())
+	adj := gobgppath.LSEndX{LSEndpoint: gobgppath.LSEndpoint{Behavior: 5}, SID: netip.MustParseAddr("fd01::1")}
+	link := paths[cplane.BGPPathKey{Destination: "ab"}]
+	link.Attributes.EndX = []gobgppath.LSEndX{adj}
+	other := *link
+	other.Attributes.AdminGroup = 8
+	paths[cplane.BGPPathKey{Destination: "parallel"}] = &other
+	check()
+	adj.SID = netip.MustParseAddr("fd01::2")
+	adj.Flags = 0x40
+	link.Attributes.EndX = append(link.Attributes.EndX, adj)
+	check()
+	link.Attributes.EndX[1].Flags = 0
+	check(adj.SID.String())
+}

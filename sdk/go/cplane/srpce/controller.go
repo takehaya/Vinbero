@@ -192,8 +192,10 @@ func graph(paths map[cplane.BGPPathKey]*gobgppath.LSPath, policies bool) ([]*ver
 	}
 	links := 0
 	d := destinations{}
+	var owners map[netip.Addr]*gobgppath.LSPath
 	if policies {
 		paths = uniquePaths(paths)
+		owners = sidOwners(paths)
 	}
 	for key, p := range paths {
 		if len(p.Topologies) > 0 && !slices.Contains(p.Topologies, 0) {
@@ -210,11 +212,11 @@ func graph(paths map[cplane.BGPPathKey]*gobgppath.LSPath, policies bool) ([]*ver
 		if a == nil {
 			continue
 		}
-		if p.Type == bgp.LS_NLRI_TYPE_SRV6_SID && p.Attributes.End != nil {
+		if p.Type == bgp.LS_NLRI_TYPE_SRV6_SID && p.Attributes.End != nil && owners[p.SID] == p {
 			a.sid = choose(a.sid, p.SID, *p.Attributes.End, bgp.END)
 		}
 		b := byKey[nodeKey{p.ProtocolID, p.Identifier, p.Remote.Descriptor}]
-		if p.Type == bgp.LS_NLRI_TYPE_LINK && b != nil && a.link(b, p, key.Destination, policies) {
+		if p.Type == bgp.LS_NLRI_TYPE_LINK && b != nil && a.link(b, p, key.Destination, policies, owners) {
 			links++
 		}
 	}
@@ -239,9 +241,34 @@ func uniquePaths(paths map[cplane.BGPPathKey]*gobgppath.LSPath) map[cplane.BGPPa
 	return out
 }
 
+// Resolve ownership before choosing the lowest usable SID. Even a link
+// excluded from the desired path can share an adjacency SID with it.
+func sidOwners(paths map[cplane.BGPPathKey]*gobgppath.LSPath) map[netip.Addr]*gobgppath.LSPath {
+	owners := map[netip.Addr]*gobgppath.LSPath{}
+	claim := func(sid netip.Addr, p *gobgppath.LSPath) {
+		if prev, ok := owners[sid]; ok && prev != p {
+			p = nil
+		}
+		owners[sid] = p
+	}
+	for _, p := range paths {
+		switch p.Type {
+		case bgp.LS_NLRI_TYPE_SRV6_SID:
+			if e := p.Attributes.End; e != nil && choose(netip.Addr{}, p.SID, *e, bgp.END).IsValid() {
+				claim(p.SID, p)
+			}
+		case bgp.LS_NLRI_TYPE_LINK:
+			for _, x := range p.Attributes.EndX {
+				claim(x.SID, p)
+			}
+		}
+	}
+	return owners
+}
+
 const noMetric = ^uint64(0)
 
-func (a *vertex) link(b *vertex, p *gobgppath.LSPath, key string, policies bool) bool {
+func (a *vertex) link(b *vertex, p *gobgppath.LSPath, key string, policies bool, owners map[netip.Addr]*gobgppath.LSPath) bool {
 	e := edge{to: b, cost: noMetric, attr: &p.Attributes, key: key}
 	if e.attr.IGPMetric != nil {
 		e.cost = uint64(*e.attr.IGPMetric)
@@ -249,7 +276,10 @@ func (a *vertex) link(b *vertex, p *gobgppath.LSPath, key string, policies bool)
 		return false
 	}
 	for _, x := range e.attr.EndX {
-		e.adj = choose(e.adj, x.SID, x.LSEndpoint, bgp.ENDX)
+		// The S flag denotes a set of adjacencies (RFC 9352 section 8.1).
+		if x.Flags&0x40 == 0 && owners[x.SID] == p {
+			e.adj = choose(e.adj, x.SID, x.LSEndpoint, bgp.ENDX)
+		}
 	}
 	a.edges = append(a.edges, e)
 	return true

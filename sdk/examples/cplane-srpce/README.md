@@ -88,6 +88,7 @@ Use a complete default topology with a unique root, a single origin for that pre
 The controller uses algorithm 0 End SIDs from SRv6 SID NLRIs.
 At each waypoint it selects the farthest node with a SID whose unique IGP shortest path follows exactly the chosen links.
 If even the next hop cannot be forced by a node SID, for example because of parallel links, it uses the chosen link's algorithm 0 End.X SID.
+The controller skips SIDs shared by multiple nodes or links and End.X SIDs marked as adjacency sets.
 This calculation runs once per intent and once per waypoint, independently of the number of VPN routes.
 
 Check the candidate with preference 90 in `vinbero sr-policy list`.

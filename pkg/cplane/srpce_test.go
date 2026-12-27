@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -115,6 +116,21 @@ func testPolicyLoss(t *testing.T, backend string, loss v1.CplaneInputLoss) {
 			t.Fatal(err)
 		}
 	}
+	check := func(want ...netip.Addr) {
+		t.Helper()
+		w.check(t, 1, want[0].String())
+		m.applyMu.Lock()
+		defer m.applyMu.Unlock()
+		installed := p.ops.policyState().installed
+		if len(installed) != 1 {
+			t.Fatalf("installed %v", installed)
+		}
+		for _, c := range installed {
+			if c.Color != 100 || c.Preference != 90 || c.Endpoint != pceIP(3, false) || !slices.Equal(c.Segments, want) {
+				t.Fatalf("candidate %+v, want segments %v", c, want)
+			}
+		}
+	}
 	// Exercise repeated loss and recovery without recompiling WASM.
 	for round := range 50 {
 		if round != 0 {
@@ -124,12 +140,12 @@ func testPolicyLoss(t *testing.T, backend string, loss v1.CplaneInputLoss) {
 		}
 		// The direct link is excluded. Until it costs more than the
 		// detour, the path needs an explicit waypoint at router 2.
-		w.check(t, 1, pceIP(2, true).String())
+		check(pceIP(2, true), pceIP(3, true))
 		if !src.emit(r.Name, pceExcluded(5)) {
 			t.Fatal("no subscriber")
 		}
 		tick()
-		w.check(t, 1, pceIP(3, true).String())
+		check(pceIP(3, true))
 		// Losing the only peer withdraws every NLRI in its Adj-RIB-In.
 		src.setRib()
 		for _, ev := range rib {
