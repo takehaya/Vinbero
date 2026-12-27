@@ -142,6 +142,7 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
 ```
 
 The host links WASI preview 1 and calls `_initialize` before the ABI callbacks. The guest environment:
+
 - The Go runtime, garbage collector, reflection and WASI-compatible standard library packages are available.
 - WASI supplies real clocks and randomness, without inheriting the host environment, arguments, filesystem mounts or sockets.
 - Stdin is EOF and stdout is discarded.
@@ -197,9 +198,11 @@ cross-kind dependency status.
 
 On same-name replacement, the host prunes existing state excluded by the new
 capabilities or scope. A guest cannot clear a kind after its capability is
-revoked. Within one daemon run this covers headend entries, local SIDs and
-advertisements; daemon restore finds earlier headend entries and, with the
-store enabled, local SIDs from the inventory. Advertisements are not restored.
+revoked. Within one daemon run this covers every kind of declaration.
+After a daemon restart the host finds the headend entries and XDP map rows left
+in pinned maps and, with the store enabled, local SIDs from the inventory. In a
+graceful restart it also finds the SR Policy candidates saved in the store.
+Advertisements and published values are not restored.
 During authorization pruning, advertisements referencing a removed SID must be
 withdrawn before that SID is released. A failed withdrawal keeps the SID and
 fails the replacement so the operator can retry.
@@ -301,7 +304,7 @@ Changing the locator moves the SID to a new address; with the store on, the old 
 
 Run `make l4lb` to try the [BGP load balancer](../../examples/cplane-l4lb/README.md).
 Its controller uses `Grants.Maps` to check the grant and `ApplyMaps` to replace every bucket in one transaction.
-Register with `--capability map` and `--map <name>`, as that example does.
+Register with `--capability map` and name the slot and the map, as in `--headend-v4-slot 16 --map headend_v4:16/maglev`.
 The following smaller declaration sets bucket 1 and zeroes the other buckets.
 
 ```go

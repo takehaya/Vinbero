@@ -147,6 +147,7 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
 ```
 
 host は WASI preview 1 をリンクし、ABI の callback より前に `_initialize` を呼びます。guest の環境は次のとおりです。
+
 - Go の runtime、garbage collector、reflection、WASI と互換の標準 library の package を使えます。
 - WASI は実際の時計と乱数を提供しますが、host の環境変数、引数、filesystem の mount、socket は引き継ぎません。
 - stdin は EOF で、stdout は捨てられます。
@@ -203,9 +204,10 @@ ABI は、受理と適用を区別する世代も、種類をまたぐ依存の 
 
 同名で置き換えるとき、host は新しい capability か scope から外れた既存の状態を prune します。
 capability を取り消された後は、guest はその種類を消せません。
-1 つの daemon run の中では、これは headend の entry、local SID、広告を対象にします。
-daemon の restore で見つけられるのは、以前の headend の entry と、store が有効なら inventory にある local SID です。
-広告は復元しません。
+1 つの daemon run の中では、すべての種類の宣言が対象です。
+daemon の再起動の後に見つけられるのは、pin した map に残る headend の entry と XDP program の map の行、store が有効なら inventory にある local SID です。
+graceful restart では、store に保存した SR Policy の candidate も対象です。
+広告と公開値は復元しません。
 認可の prune の間は、消える SID を参照する広告を、その SID を解放する前に withdraw しなければなりません。
 withdraw に失敗すると、SID を残して置き換えを失敗させ、operator が再試行できるようにします。
 
@@ -291,7 +293,7 @@ locator を変えると SID は新しい address に移り、store が有効な�
 
 `make l4lb` で [BGP で転送先を受け取る負荷分散の例](../../examples/cplane-l4lb/README.ja.md) を試せます。
 controller は `Grants.Maps` で権限を確かめ、`ApplyMaps` で全 bucket を一度に宣言します。
-登録では、この例と同じく `--capability map` と `--map <name>` を指定します。
+登録では `--capability map` に加えて、`--headend-v4-slot 16 --map headend_v4:16/maglev` のように slot と map の名前を指定します。
 次の例では bucket 1 だけを指定するので、ほかの bucket は 0 になります。
 
 ```go

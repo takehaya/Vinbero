@@ -119,7 +119,8 @@ JSON の設定が不正なら、実行中の controller を置き換える前に
 daemon のログを調べ、必要なら正しく動く policy に戻します。
 endpoint の policy を変えると、SID の aux はその場で書き換わります。SID は address と経路を保ちます。
 `routing.decap_vrf` を変えると SID は新しい address に引き継がれ、store が無効なら拒否されます。`routing.locator` を変えると新しい address に移ります。
-それでも、更新中にパケットが失われないことは測ってもいませんし、保証もしていません (古い aux の index は 1 秒後に解放され、backend を切り替えると controller の instance が変わります)。
+更新中のパケットの損失は測っていないので、失われないことは保証しません。
+古い aux の index は 1 秒後に解放されます。backend を切り替えると controller の instance が変わります。
 
 ## 動いているものを確認する
 

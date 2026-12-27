@@ -44,7 +44,7 @@ A MUP controller with more than 4,096 sessions also needs `settings.cplane_plugi
 | --- | --- | --- | --- |
 | Paths delivered (`InputConfig.MaxPaths`) | 4,096 | 65,536 | the policy's `max_paths` |
 | `routes.Limits.MaxBytes` | 2 KiB per path, at least 8 MiB | — | a zero field follows `MaxPaths` |
-| `routes.Limits.MaxWork` | 2^18 units per second of the call timeout (2^19 for 2 s) | — | the envelope's `InputConfig.CallTimeoutMs`, or the field; a derived bound stops at 2^31 - 1 |
+| `resolve.Limits.MaxWork` | 2^18 units per second of the call timeout (2^19 for 2 s) | — | the envelope's `InputConfig.CallTimeoutMs`, or the field; a derived bound stops at 2^31 - 1 |
 | Entries in one declaration | 4,096 | 131,072 | the quota it is charged against |
 
 A unit is one path a rule selects, one index bucket it probes, one candidate it matches, or, when the envelope carries a call timeout, one supporting path it copies into a result.
@@ -57,7 +57,8 @@ A native controller, whose units cost much less, gets no call timeout, and like 
 With a call timeout, the MUP controller spends 4 units per path, and each session adds one per bucket it probes, one per candidate it matches and one per path supporting its result; with one prefix length, one matching candidate and one supporting path, a session costs 7 units, and a View of 65,536 paths fits the bound of the default timeout.
 
 One declaration (one transaction) may carry as many entries as the quota it is charged against: the headend quota for headend sets, the advertisement or local-SID quota for those, and the headend and advertisement quotas added for a composition.
-Its size is charged as decoded cost; the wire floor of 512 bytes per allowed entry, never below 16 MiB, still admits every form an encoder writes.
+Its size is limited too, counted as the memory that decoding it takes: `2 × max(16 MiB, N × 512 bytes) + N × 6 KiB` for a declaration that may carry N entries.
+With ordinary entries the entry limit is reached first.
 
 A host that does not send the number leaves the defaults of 4,096 paths and 8 MiB, and a guest built with an SDK that predates the field ignores it and keeps those defaults; both host and guest need this version for a View larger than 4,096 paths.
 The host also leaves the call timeout out when the field alone (2 to 6 bytes) would take the envelope past `max_buffer_bytes`, so a registration whose envelope fitted before still registers and restores; its guest then keeps the bound of a host that does not send the timeout, which near that limit can mean a raised timeout no longer raises the bound.
@@ -148,7 +149,7 @@ EVPN delegation similarly checks the bridge domain.
 Delegations stay reserved when a plugin fails or cannot restore, and cannot be taken by a different plugin while cleanup is outstanding.
 Changing input policy requires unregistering and finishing cleanup first.
 A registration writes the highest store manifest version its features need: 2 for a legacy registration, 3 with an input policy, 4 for a native backend, 5 for SR Policy, 6 for probe destinations, 7 for advertise prefixes or observe, 8 for maps and 9 for publish.
-An older daemon refuses a version it does not write, so it never restores a registration while ignoring what that version added.
+An older daemon refuses a version it does not know, so it never restores a registration while ignoring what that version added.
 
 The initial MUP builders support GTP4 ST1+ISD and ST2+DSD.
 The downlink requires an explicit IPv6 source and a compatible SID argument layout; the uplink leaves the DSD SID unchanged.

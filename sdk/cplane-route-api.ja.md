@@ -46,7 +46,7 @@ View が保持するのは policy の `max_paths` 個までで、host はその�
 | --- | --- | --- | --- |
 | 渡す path の数 (`InputConfig.MaxPaths`) | 4,096 | 65,536 | policy の `max_paths` |
 | `routes.Limits.MaxBytes` | path 1 つあたり 2 KiB、8 MiB を下回らない | — | 0 の field は `MaxPaths` に従う |
-| `routes.Limits.MaxWork` | call timeout 1 秒あたり 2^18 単位 (2 秒なら 2^19) | — | envelope の `InputConfig.CallTimeoutMs`、または field。導出した上限は 2^31 - 1 で止まる |
+| `resolve.Limits.MaxWork` | call timeout 1 秒あたり 2^18 単位 (2 秒なら 2^19) | — | envelope の `InputConfig.CallTimeoutMs`、または field。導出した上限は 2^31 - 1 で止まる |
 | 1 回の宣言の entry 数 | 4,096 | 131,072 | その宣言を数える quota |
 
 1 単位は、rule が選ぶ path 1 つ、引く index の bucket 1 つ、照合する候補 1 つ、それに envelope に call timeout があるときは結果に写す supporting path 1 つです。
@@ -65,8 +65,9 @@ prefix 長が 1 種類で、照合する候補が 1 つ、それを支える pat
 
 1 回の宣言 (1 つの transaction) には、その宣言を数える quota と同じ数の entry を入れられます。
 headend の集合なら headend の quota、広告と local SID ならそれぞれの quota、composition なら headend と広告の quota を足したものです。
-宣言の大きさは decode 後の cost で数えます。
-entry 1 件あたり 512 byte (wire の大きさ) で 16 MiB を下回らない下限であれば、encoder が書く形はすべて収まります。
+宣言の大きさにも上限があり、host は decode に使う memory の量で数えます。
+上限は、N 個の entry を許す宣言で `2 × max(16 MiB, N × 512 byte) + N × 6 KiB` です。
+通常の entry なら、これより先に entry 数の上限に達します。
 
 この数を送らない host では、4,096 path と 8 MiB という既定のままです。
 この field より古い SDK でビルドした guest は field を無視し、同じ既定を使い続けます。
@@ -185,7 +186,7 @@ plugin が失敗したときや restore できないときも委譲は予約さ�
 input policy を変えるには、先に登録解除してクリーンアップを終える必要があります。
 登録が書く store manifest の version は、その機能が必要とするもののうち最も高いものです。
 旧来の登録は 2、input policy 付きは 3、native は 4、SR Policy は 5、probe の宛先は 6、広告の prefix か observe は 7、map は 8、publish は 9 です。
-書かない version の manifest は古い daemon が拒否するので、その version が加えたものを無視して登録を復元することはありません。
+古い daemon は、自分が知らない version の manifest を拒否します。新しい機能の設定を無視したまま登録を復元することはありません。
 
 最初の MUP の builder は、GTP4 の ST1+ISD と ST2+DSD に対応します。
 downlink には、明示的な IPv6 の source と、互換な SID の argument の layout が必要です。
