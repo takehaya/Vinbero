@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -181,15 +182,15 @@ func (s *compositionMaps) releaseGates(owner bpf.OwnerTag, keep map[gateKey]bool
 func ownedUplink(k bpf.MupUplinkV4Key) uplinkDesired {
 	return uplinkDesired{instance: binary.BigEndian.Uint32(k.Instance[:]), endpoint: netip.AddrFrom4(k.Endpoint).String(), teid: binary.BigEndian.Uint32(k.Teid[:]), bits: uint8(k.Prefixlen - 64)}
 }
-func (s *compositionMaps) pruneUplinks(owner bpf.OwnerTag, want map[string]uplinkDesired) error {
+func (s *compositionMaps) pruneUplinks(owner bpf.OwnerTag, want map[string]uplinkDesired) (map[gateKey]bool, error) {
 	existing, err := s.maps.ListMupUplinkV4Owners()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	return s.pruneListedUplinks(owner, want, existing)
 }
 
-func (s *compositionMaps) pruneListedUplinks(owner bpf.OwnerTag, want map[string]uplinkDesired, existing map[bpf.MupUplinkV4Key]bpf.OwnerTag) error {
+func (s *compositionMaps) pruneListedUplinks(owner bpf.OwnerTag, want map[string]uplinkDesired, existing map[bpf.MupUplinkV4Key]bpf.OwnerTag) (map[gateKey]bool, error) {
 	keepGates := map[gateKey]bool{}
 	var errs []error
 	for k, o := range existing {
@@ -209,7 +210,7 @@ func (s *compositionMaps) pruneListedUplinks(owner bpf.OwnerTag, want map[string
 	// The initial output profile is GTP4. Old GTP6 ownership is still cleaned.
 	v6, err := s.maps.ListMupUplinkV6Owners()
 	if err != nil {
-		return errors.Join(append(errs, err)...)
+		return nil, errors.Join(append(errs, err)...)
 	}
 	for k, o := range v6 {
 		if o != owner {
@@ -225,7 +226,7 @@ func (s *compositionMaps) pruneListedUplinks(owner bpf.OwnerTag, want map[string
 	if err := s.releaseGates(owner, keepGates); err != nil {
 		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	return keepGates, errors.Join(errs...)
 }
 
 func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesired, write bool) error {
@@ -242,11 +243,9 @@ func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesir
 		}
 		want[u.key()] = u
 	}
-	if err := s.pruneUplinks(owner, want); err != nil {
+	used, err := s.pruneUplinks(owner, want)
+	if err != nil || !write {
 		return err
-	}
-	if !write {
-		return nil
 	}
 	keys := make([]string, 0, len(want))
 	for k := range want {
@@ -260,19 +259,27 @@ func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesir
 	for _, key := range keys {
 		u := want[key]
 		g := u.gate()
+		var err error
 		if _, tried := held[g]; !tried {
-			err := s.holdGate(owner, g)
+			err = s.holdGate(owner, g)
 			held[g] = err == nil
-			if err != nil {
-				errs = append(errs, err)
+		}
+		if held[g] {
+			err = s.maps.CreateMupUplinkV4Owned(u.instance, u.endpoint, u.teid, u.bits, &u.entry, owner)
+			if err == nil {
+				used[g] = true
 			}
 		}
-		if !held[g] {
-			continue
-		}
-		if err := s.maps.CreateMupUplinkV4Owned(u.instance, u.endpoint, u.teid, u.bits, &u.entry, owner); err != nil {
+		if err != nil {
 			errs = append(errs, err)
+			if errors.Is(err, syscall.ENOSPC) {
+				break
+			}
 		}
+	}
+	if len(errs) > 0 {
+		// A failed update still needs the gate of the existing uplink.
+		errs = append(errs, s.releaseGates(owner, used))
 	}
 	return errors.Join(errs...)
 }
@@ -811,7 +818,8 @@ func (s *compositionMaps) keepUplinks(owner bpf.OwnerTag, keep func(uplinkDesire
 			kept[u.key()] = u
 		}
 	}
-	return s.pruneListedUplinks(owner, kept, owners)
+	_, err = s.pruneListedUplinks(owner, kept, owners)
+	return err
 }
 
 // flushNotLeft removes what owner holds but the EVPN entries an earlier run
@@ -1091,7 +1099,8 @@ func (s *compositionMaps) selectUplinksLocked(owner bpf.OwnerTag, desired []upli
 	// A previous pass may have deleted the last uplink but failed
 	// to drop the corresponding gate reference.
 	if prune || len(s.gates[owner]) > 0 {
-		return s.pruneListedUplinks(owner, uplinks, v4)
+		_, err = s.pruneListedUplinks(owner, uplinks, v4)
+		return err
 	}
 	return nil
 }

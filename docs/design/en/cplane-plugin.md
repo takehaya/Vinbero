@@ -386,8 +386,12 @@ record. They read the owner's entries from the maps on every apply. A MAC whose 
 already holds the declared value is not written again, and an endpoint gate is written once
 per apply however many uplinks it fronts; uplinks and peers are written again each time. So an
 entry changed in a map behind the owner's back is put right by the next apply that reaches the
-maps. If a gate write fails, the host skips only the uplinks behind that gate. If an uplink
-write fails, the host still tries the other uplinks, including those behind the same gate.
+maps.
+
+If a gate or uplink write returns `ENOSPC`, the host stops writing MUP uplinks for this apply.
+For other errors, the host skips only the uplinks behind a failed gate or the individual uplink whose write failed.
+After a write failure, the host finishes the apply by releasing the owner's references to gates that none of its uplinks use.
+If an update fails, the existing uplink keeps its gate.
 
 For a composition, if the declaration (excluding the revision) is byte-for-byte identical
 to the last successfully applied one and the values derived from it are also the same, only

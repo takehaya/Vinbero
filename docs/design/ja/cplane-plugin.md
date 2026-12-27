@@ -374,8 +374,11 @@ apply で、この記録は使いません。これらの apply は毎回 map �
 の gate は、その後ろの uplink がいくつあっても 1 回の apply で 1 回だけ書きます。
 uplink と peer は毎回書き直します。そのため、owner の知らないところで map の
 entry が変わっても、map まで進む次の apply で元に戻ります。
-gate を書けなければ、その後ろの uplink だけを飛ばします。uplink を 1 つ書けなくても、
-同じ gate の後ろを含め、ほかの uplink は書き込みを試みます。
+
+gate または uplink の書き込みで `ENOSPC` が返ると、今回の apply ではそこで MUP uplink の書き込みを打ち切ります。
+それ以外のエラーなら、gate を書けなかったときはその後ろの uplink を、uplink を書けなかったときはその 1 件だけを飛ばして続けます。
+書き込みに失敗した場合は、apply の最後に、owner がどの uplink にも使っていない gate への参照を外します。
+既存の uplink の更新に失敗した場合は、その gate を残します。
 
 composition は、宣言 (revision を除く) が前回 apply に成功したものと byte
 単位で同じで、そこから導いた値も同じなら、composition としての正規化と検査
