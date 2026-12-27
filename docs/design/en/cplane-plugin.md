@@ -25,20 +25,15 @@ working as a network with nothing but plugins.
    chooses the value. A plugin that comes back with its memory lost and declares
    the same name gets the same address back.
    With the plugin store enabled, the host reports a newly installed address even if
-   applying a later name in the same declaration fails.
-   The host counts an address as told once the plugin has been handed the event. An event the full
-   queue refused, or one dropped from the hold of a replay, is sent again before the next batch or on
-   the worker's retry timer without a new declaration, so a plugin that declares its SIDs once still
-   learns their addresses; it may then get the same event twice.
+   applying a later name in the same declaration fails. An event the queue refuses is sent again
+   ([Route delivery](#route-delivery)).
    This stability holds only while the same name is declared again from the same locator.
    It survives recreating the instance and a same-name upgrade; a declaration with a
    different locator is assigned a new address. It survives a daemon restart only when
    the cplane store is enabled (see the local SIDs and daemon restart section).
 4. The plugin advertises that SID with its own codepoint in the SID TLV.
 5. On the remote node, a plugin that receives the route declares headend state.
-6. Vinbero's own applier does not see that route. It builds entries from the
-   service SID without looking at the codepoint, so it would misread an unknown
-   codepoint as a plain SID.
+6. Vinbero's own applier does not see that route ([Behavior claims](#behavior-claims)).
 
 With this, both nodes communicate using a behavior that neither Vinbero nor BGP
 knows. A worked example in `sdk/examples/cplane-custom-behavior` implements
@@ -2666,13 +2661,9 @@ states all of the plugin's EVPN entries each time.
 When the daemon restarts, the peers send their routes again all at once, and that is when a
 plugin's queue is most likely to overflow. What happens to the outputs the previous run left
 (headend, local SIDs, and the EVPN entries kept under graceful restart) when the queue overflows
-or an instance traps while they exist depends on `on_input_loss`.
-
-| `on_input_loss` | Outputs the previous run left |
-|---|---|
-| `KEEP` (default) | Kept. Only the limits after a restart described above delete them |
-| `REMOVE` | Deleted at once, together with the other outputs that name no sources |
-| `STRICT` | Deleted at once, together with all of the plugin's outputs |
+or an instance traps while they exist depends on `on_input_loss`: `KEEP` (the default) keeps them
+until the limits above, and `REMOVE` and `STRICT` delete them at once, together with the other
+outputs that name no sources or with all of the plugin's outputs.
 
 - `KEEP` keeps them because, until the routes have been read again, the host cannot tell whether
   an output of the previous run is still correct. What the dropped events said is settled by the
@@ -2936,19 +2927,12 @@ keys. The input policy has its own bounds ([Limits of the input policy](#limits-
 
 ## Known limitations
 
-Incremental headend apply (above) limits the full map scan that finds the owner's set to these
-times: when there is no record, after a failure, at instance start, and the full apply every 30
-seconds.
-The full scan is where a drift between leases or the record and the entries is caught, so it has
-not been removed. In exchange, entries changed outside the host remain until the next full apply.
-The interval can be changed with the reconciler's `SetFullApplyInterval`, but it is not a daemon
-setting.
-
-Even incrementally, the host decodes every entry in the declaration and checks scope,
-normalization, quota and leases. As long as declarations are full sets, this part is
-proportional to the number of entries, and even a declaration where one entry changed uses CPU
-proportional to the declaration's size. What can be skipped is the syscalls to BPF maps (scan,
-owner lookup, rewrite).
+The full apply described above is where a drift between leases or the record and the entries is
+caught, so it has not been removed; in exchange, entries changed outside the host remain until the
+next one. Its interval can be changed with the reconciler's `SetFullApplyInterval`, but it is not a
+daemon setting. Even incrementally the host decodes every entry and checks scope, normalization,
+quota and leases, so a declaration costs CPU in proportion to its size; only the syscalls to BPF
+maps are skipped.
 
 A full apply takes time proportional to the map size. Reconciles are serialized across plugins
 by applyMu. The time a plugin's commit waits for applyMu, while another plugin's reconcile or

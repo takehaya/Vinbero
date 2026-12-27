@@ -24,19 +24,15 @@ WASM と native の共通化は処理本体を二重に保守しないための�
    plugin に返します。名前は plugin が付け、値は host が選びます。記憶を
    失って戻ってきた plugin が同じ名前を宣言すると同じ address が返ります。
    plugin store が有効なら、同じ宣言で後の名前の適用に失敗しても、host は先に
-   dispatch entry を書き込んだ SID の新しい address を通知します。
-   host が address を伝えたと数えるのは、plugin に event を渡した時点です。満杯の queue が受け付けなかった
-   event や replay 中の hold から捨てた event は、宣言し直さなくても次の配送の前か worker の再試行 timer で
-   送り直すので、SID を一度だけ宣言する plugin も address を知ります。同じ event を二度受けることがあります。
+   dispatch entry を書き込んだ SID の新しい address を通知します。queue が受け付けなかった event は
+   送り直します ([経路の配送](#経路の配送))。
    この安定性は、同じ名前を同じ locator から宣言し直す限りの話です。
    instance の作り直しや同名 upgrade では保たれ、locator を変えた宣言は別の
    address を割り当て直します。daemon 再起動を跨いで保たれるのは cplane store が
    有効な場合です (local SID と daemon 再起動の節)。
 4. plugin がその SID を SID TLV に自分の codepoint を載せて広告します。
 5. 対向でその経路を受けた plugin が headend の状態を宣言します。
-6. Vinbero 自身の applier はその経路を見ません。codepoint を見ずに service
-   SID から entry を作るので、知らない codepoint を素の SID と誤読して
-   しまうためです。
+6. Vinbero 自身の applier はその経路を見ません ([behavior の claim](#behavior-の-claim))。
 
 これで両ノードは Vinbero も BGP も知らない behavior で通信します。実例は
 `sdk/examples/cplane-custom-behavior` にあり、この 6 段を実装しています。
@@ -2622,13 +2618,8 @@ plugin の EVPN の entry を毎回すべて述べるので、印は要りませ
 daemon が再起動すると、peer は経路をまとめて送り直します。plugin の queue があふれ
 やすいのは、このときです。前回の run が残した出力 (headend、local SID、graceful restart で
 残した EVPN の entry) がある間に、queue があふれるか instance が trap したときの扱いは、
-`on_input_loss` で決まります。
-
-| `on_input_loss` | 前回の run が残した出力 |
-|---|---|
-| `KEEP` (既定) | 残します。消えるのは、上に述べた再起動の期限だけです |
-| `REMOVE` | source を挙げないほかの出力と一緒に、すぐ消します |
-| `STRICT` | plugin のすべての出力と一緒に、すぐ消します |
+`on_input_loss` で決まります。`KEEP` (既定) は上の期限まで残し、`REMOVE` と `STRICT` は、
+source を挙げないほかの出力と一緒に、あるいは plugin のすべての出力と一緒にすぐ消します。
 
 - `KEEP` で残すのは、経路を読み直すまで、前回の出力がまだ正しいかどうかを判断できない
   からです。捨てた event の分は、入力を失っていないときの再起動と同じく、replay の
@@ -2874,17 +2865,12 @@ input policy には別の制限があります ([input policy の制限](#input-
 
 ## 既知の限界
 
-headend の差分適用 (上記) は、owner の集合を map の全走査で求める処理を、
-記録が無いとき、失敗の後、instance の開始と 30 秒ごとの全量 apply に限り
-ます。全走査は lease や記録と entry がずれたときにそれを捕まえる場所なので
+上に述べた全量 apply は、lease や記録と entry がずれたときにそれを捕まえる場所なので
 消してはいません。その代わり、host の外で変えられた entry は次の全量 apply
 まで残ります。間隔は reconciler の `SetFullApplyInterval` で変えられますが、
-daemon の設定項目にはしていません。
-
-差分でも、host は宣言の全 entry を decode し、scope、正規化、quota、lease を
-検査します。宣言が全量である以上この部分は entry 数に比例し、1 entry だけ
-変わった宣言でも宣言の大きさに比例する CPU を使います。省けるのは BPF map
-への syscall (走査、owner の lookup、書き直し) です。
+daemon の設定項目にはしていません。差分でも、host は宣言の全 entry を decode し、
+scope、正規化、quota、lease を検査するので、宣言の大きさに比例する CPU を使います。
+省けるのは BPF map への syscall (走査、owner の lookup、書き直し) だけです。
 
 全量 apply の時間は map の大きさに比例します。reconcile は plugin をまたいで
 applyMu で直列化されます。plugin の commit が applyMu を待つ時間、つまりほかの
