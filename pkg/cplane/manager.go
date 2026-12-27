@@ -1489,7 +1489,7 @@ func (m *Manager) setFlushPending(name string, pending bool) {
 
 func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *plugin, policies bool) error {
 	m.setFlushPending(reg.Name, true)
-	if err := p.ops.flush(policies); err != nil {
+	if err := p.ops.flush(policies, false); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
 	m.ownerFlushed(reg.Name)

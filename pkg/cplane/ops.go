@@ -2368,7 +2368,7 @@ func (p *PluginOps) pruneOutOfScope(ctx context.Context, restore bool, w *worker
 		if !p.pruneFlushesOwner() {
 			return p.pruneStrictPreservingPersistentLocalSIDs(ctx)
 		}
-		if err := p.flush(false); err != nil {
+		if err := p.flush(false, false); err != nil {
 			return 0, err
 		}
 		return 0, nil
@@ -2804,10 +2804,11 @@ func prefersRoute(r, cur AdvertisedRoute, live string, isLive bool) bool {
 // is what unregistering runs, and it is deliberately not what a trap runs:
 // a plugin that dies is restarted and re-declares, so flushing there would
 // blackhole traffic for the length of a restart.
-func (p *PluginOps) Flush() error { return p.flush(true) }
-func (p *PluginOps) flush(policies bool) error {
+func (p *PluginOps) Flush() error { return p.flush(true, true) }
+func (p *PluginOps) flush(policies, explicit bool) error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	defer p.rebuildPaths()
 	delete(p.headendHolds, p.owner)
 	p.discardForwardingLocked()
 	p.keptRoutes, p.keptServices = nil, nil
@@ -2841,13 +2842,15 @@ func (p *PluginOps) flush(policies bool) error {
 	// follows a flush, so release that protection before the sweeps.
 	p.groups.reset()
 	p.usage.waiting = [2]*applyTxn{}
-	defer p.rebuildPaths()
 	_, err := p.pruneFamiliesLocked()
-	// Flush owns the whole teardown and must report any remaining debt.
-	if p.pathRetry.Load() != 0 {
+	// An automatic takeover leaves retirement to the successor's worker.
+	if explicit && p.pathRetry.Load() != 0 {
 		p.pathRetry.Store(1)
 	}
-	firstErr = errors.Join(firstErr, err, p.sweepPathsLocked())
+	if retirement := p.sweepPathsLocked(); explicit {
+		err = errors.Join(err, retirement)
+	}
+	firstErr = errors.Join(firstErr, err)
 	// Local SIDs last, and only once everything before them was removed,
 	// as the death's and the input's cleanups release them.
 	if p.localSIDs != nil && firstErr == nil {

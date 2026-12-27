@@ -740,3 +740,76 @@ func TestHeadendPathUnresolvedExpiry(t *testing.T) {
 	m.want[1] = 2
 	m.settle()
 }
+
+func TestHeadendPathTakeoverRetirement(t *testing.T) {
+	m := newPathModel(t, true)
+	p := m.p
+	m.strictEdit(1, 1)
+	m.step(12, groupDelete, 2)
+	m.strictEdit(0, 1)
+	if m.left != 2 || p.PendingDeclarations() != 1 {
+		t.Fatal("expected one failed retirement", m.left, p.PendingDeclarations())
+	}
+	p.pathRetry.Store(time.Now().Add(time.Minute).UnixNano())
+	if _, err := p.PruneOutOfScope(context.Background()); err != nil || m.left != 2 || p.PendingDeclarations() != 1 {
+		t.Fatal("automatic takeover advanced the retirement deadline", err, m.left, p.PendingDeclarations())
+	}
+	checkPathCounters(t, p)
+	m.left = 0
+	if err := p.Flush(); err != nil || p.PendingDeclarations() != 0 || len(m.groups) != 0 {
+		t.Fatal("explicit flush did not retire the remaining group", err)
+	}
+	m.settle()
+}
+
+func TestHeadendPathFlushStopsBeforePrune(t *testing.T) {
+	m := newPathModel(t, false)
+	m.family(AFv4, 1, 1, false)
+	m.takeover(true, false)
+	p := m.p
+	p.localSIDs.inventory = &sidInventoryStore{write: scriptedInventoryWrites("fail")}
+	p.localSIDs.behind = true
+	if err := p.Flush(); err == nil || len(m.v4) != 1 {
+		t.Fatal("expected inventory failure before pruning", err)
+	}
+	checkPathCounters(t, p)
+	p.localSIDs.inventory = nil
+	m.step(22, 0, 0)
+	m.settle()
+}
+
+func TestHeadendPathStagedCommits(t *testing.T) {
+	m := newPathModel(t, true)
+	p := m.p
+	m.strictEdit(1, 3)
+	m.foreign(true)
+	m.step(10, 1, 1) // two sets and two targets
+	p.BeginInstance()
+	group := func(i, v int) *v1.PluginGroupReplace {
+		g := grp(modelPrefixes[i])
+		g.Headends = []*v1.PluginHeadendEntry{m.entry(i, v)}
+		return g
+	}
+	if err := putGroups(p, group(0, 2), group(1, 2), group(2, 3)); err != nil {
+		t.Fatal(err)
+	}
+	if err := putGroups(p, group(3, 4)); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.finishInputReplay(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); !errors.As(err, new(*QuotaError)) || m.installed() != (pathState{2, 2}) {
+		t.Fatal("only the second commit should exceed quota", err, m.installed())
+	}
+	checkPathCounters(t, p)
+	m.step(10, 0, 0)
+	m.foreign(false)
+	m.retry()
+	m.want = pathState{2, 2, 3}
+	if got := m.installed(); got != m.want {
+		t.Fatal("retry lost the first commit's quota decision", got)
+	}
+	m.step(11, 0, 0)
+	m.settle()
+}
