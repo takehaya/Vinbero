@@ -32,7 +32,7 @@ A backend above the mean increase gets half as many turns in the next table.
 Rewriting a bucket can reset its counter, so the deltas are approximate.
 For native execution omit `--wasm out/cplane-l4lb.wasm`.
 
-To remove the example, run the following commands.
+## Clean up
 
 ```sh
 vinbero headend-v4 delete --trigger-prefix 198.51.100.1/32

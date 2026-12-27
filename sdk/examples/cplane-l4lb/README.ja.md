@@ -33,7 +33,7 @@ vinbero plugin cplane register --name l4lb --wasm out/cplane-l4lb.wasm --family 
 bucket を書き直すと counter がリセットされることがあるので、増分は概算です。
 native では `--wasm out/cplane-l4lb.wasm` を省きます。
 
-撤去するときは次の順に実行します。
+## 後片付け
 
 ```sh
 vinbero headend-v4 delete --trigger-prefix 198.51.100.1/32

@@ -26,7 +26,12 @@ With no stronger candidate, a VPN route with that color and next hop uses `2001:
 Before comparing preference, Vinbero favors this fresh plugin candidate over a BGP candidate marked `LLGR_STALE`.
 At preference 100, a LOCAL candidate or a refreshed BGP candidate wins over the plugin.
 Withdrawing the locator or removing the community makes the plugin select again.
-Run `vinbero plugin cplane unregister --name color-steer` to withdraw the plugin's candidates.
+
+## Clean up
+
+```sh
+vinbero plugin cplane unregister --name color-steer
+```
 
 The [shared controller](../../go/cplane/colorsteer/controller.go) also runs in the native and WASM parity test.
 Keep this example while that test builds the module.

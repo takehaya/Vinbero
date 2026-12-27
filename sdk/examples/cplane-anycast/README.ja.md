@@ -30,3 +30,9 @@ controller は topic の replay が終わるまで、key がないことを理�
 
 両方の backend が同じ [controller](../../go/cplane/anycast/controller.go) を使います。
 WASM のビルドと parity test がこの例を参照する間は、このディレクトリを残してください。
+
+## 後片付け
+
+```sh
+vinbero plugin cplane unregister --name edge-service
+```

@@ -26,7 +26,12 @@ next hop が許可された endpoint の prefix に含まれない場合、そ�
 preference を比べる前に、`LLGR_STALE` が付いた BGP の candidate よりも、この plugin の fresh な candidate を優先します。
 preference が同じ 100 なら、LOCAL の candidate や再広告で fresh になった BGP の candidate が plugin に勝ちます。
 locator の広告を取り下げるか community を外すと、plugin が選び直します。
-`vinbero plugin cplane unregister --name color-steer` を実行すると、plugin の candidate をすべて取り下げます。
+
+## 後片付け
+
+```sh
+vinbero plugin cplane unregister --name color-steer
+```
 
 native と WASM の動作を比較するテストでも[共通の controller](../../go/cplane/colorsteer/controller.go) を使います。
 このテストで module をビルドする間は、この例を残してください。
