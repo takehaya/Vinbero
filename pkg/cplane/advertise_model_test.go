@@ -620,11 +620,12 @@ type modelLog struct {
 }
 
 type modelCall struct {
-	op   string // advertise, withdraw, create, delete
-	key  string // wire key, or headend trigger
-	vrf  string // the VRF a route's route target names
-	sid  string
-	fail bool
+	op       string // advertise, withdraw, create, update, delete
+	key      string // wire key, or headend trigger
+	vrf      string // the VRF a route's route target names
+	sid      string
+	behavior uint16 // actual endpoint behavior at withdrawal
+	fail     bool
 }
 
 func (l *modelLog) add(c modelCall) {
@@ -647,7 +648,7 @@ type wireRecorder struct {
 	fakeAdvertiser
 	log      *modelLog
 	mu       sync.Mutex
-	routes   map[string]string // key -> SID
+	routes   map[string]bgp.VPNRoute
 	failAdv  map[string]bool
 	failWd   map[string]bool
 	operator map[string]bool
@@ -655,7 +656,7 @@ type wireRecorder struct {
 }
 
 func newWireRecorder(log *modelLog) *wireRecorder {
-	return &wireRecorder{log: log, routes: map[string]string{}, failAdv: map[string]bool{}, failWd: map[string]bool{}, operator: map[string]bool{}}
+	return &wireRecorder{log: log, routes: map[string]bgp.VPNRoute{}, failAdv: map[string]bool{}, failWd: map[string]bool{}, operator: map[string]bool{}}
 }
 
 // rtVRF names the VRF of a route by its route target, which an RD edit keeps.
@@ -676,7 +677,7 @@ func (w *wireRecorder) Advertise(_ context.Context, r bgp.VPNRoute) error {
 	key := wireKey(r.RD, r.Prefix)
 	fail := w.failAdv[r.Prefix] || w.operator[key]
 	if !fail {
-		w.routes[key] = r.SRv6SID
+		w.routes[key] = r
 	}
 	hook := w.onAdv
 	w.onAdv = nil
@@ -694,12 +695,13 @@ func (w *wireRecorder) Advertise(_ context.Context, r bgp.VPNRoute) error {
 func (w *wireRecorder) Withdraw(_ context.Context, k bgp.RouteKey) error {
 	w.mu.Lock()
 	key := wireKey(k.RD, k.Prefix)
+	behavior := w.routes[key].EndpointBehavior
 	fail := w.failWd[k.Prefix]
 	if !fail {
 		delete(w.routes, key)
 	}
 	w.mu.Unlock()
-	w.log.add(modelCall{op: "withdraw", key: key, fail: fail})
+	w.log.add(modelCall{op: "withdraw", key: key, behavior: behavior, fail: fail})
 	if fail {
 		return fmt.Errorf("simulated withdraw failure of %s", key)
 	}
@@ -709,7 +711,11 @@ func (w *wireRecorder) Withdraw(_ context.Context, k bgp.RouteKey) error {
 func (w *wireRecorder) snapshot() map[string]string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return cloneMap(w.routes)
+	out := make(map[string]string, len(w.routes))
+	for k, r := range w.routes {
+		out[k] = r.SRv6SID
+	}
+	return out
 }
 
 // bSID is the SID ownerB's route carries, which tells it apart on the wire.
@@ -768,8 +774,20 @@ func newModelWorld(t testing.TB, strict bool) *modelWorld {
 	}
 	w.p.guard = NewGuard(w.scope, w.locators, w.bindings)
 	w.p.onLocalSIDs = w.told
-	w.fwd.beforeCreate = func(prefix string) { w.log.add(modelCall{op: "create", key: prefix}) }
-	w.fwd.beforeDelete = func(prefix string) { w.log.add(modelCall{op: "delete", key: prefix}) }
+	w.fwd.beforeCreate = func(prefix string) {
+		w.fwd.mu.Lock()
+		defer w.fwd.mu.Unlock()
+		op := "create"
+		if w.fwd.v4[prefix] != nil {
+			op = "update"
+		}
+		w.log.add(modelCall{op: op, key: prefix, fail: prefix == w.fwd.failOn})
+	}
+	w.fwd.beforeDelete = func(prefix string) {
+		w.fwd.mu.Lock()
+		defer w.fwd.mu.Unlock()
+		w.log.add(modelCall{op: "delete", key: prefix, fail: prefix == w.fwd.failDel})
+	}
 	w.pl = &plugin{name: "p", ops: w.p}
 	w.m = &Manager{logger: zap.NewNop(), plugins: map[string]*plugin{"p": w.pl}}
 	if err := w.commit(localSIDDecl(mSIDsBoth)); err != nil {
@@ -1361,6 +1379,7 @@ func traceReal(t *testing.T, strict bool, events []int) modelTrace {
 	}
 	// The failures stop and the retries run out: the worker's, the
 	// sweeper's, and the operator's of an unregistration.
+	beforeRetry := w.wireOf()
 	w.heal()
 	for range 5 {
 		allowRouteRetry(w.p)
@@ -1372,7 +1391,7 @@ func traceReal(t *testing.T, strict bool, events []int) modelTrace {
 			_ = w.p.Flush()
 		}
 	}
-	tr.settled = snap(nil)
+	tr.settled = snap(beforeRetry)
 	// Read back the actual allocation table and every installed segment.
 	// Notices can outlive a released SID.
 	tr.allocated = sidAddrs{}
@@ -1422,10 +1441,16 @@ func (tr modelTrace) check(events []int) []modelProblem {
 		}
 		left.fwd = s.failFwd || (left.fwd && !slices.Equal(step.fwd, sortedCopy(s.fwd)))
 	}
+	checkWrites := !s.cleanupOwed && !s.dead
 	s.heal()
 	for range 3 {
 		s.retry(tr.settled.obs.addr)
 		s.settle()
+	}
+	if checkWrites {
+		checkForwardingOrder(tr.settled.calls, tr.settled.prevWire, s.wire, func(rule, format string, args ...any) {
+			out = append(out, modelProblem{check: rule, step: -1, what: fmt.Sprintf(format, args...)})
+		})
 	}
 	return append(out, checkSettled(tr, s)...)
 }
@@ -1588,38 +1613,57 @@ func checkOrder(calls []modelCall, before, s *modelState, prevWire map[string]st
 			}
 		}
 	}
-	// A new route comes after the forwarding; forwarding goes after the
-	// routes that leave.
-	lastCreate, firstDelete := -1, len(calls)
-	for i, c := range calls {
-		if c.op == "create" && slices.Contains(s.fwd, c.key) {
-			lastCreate = i
-		}
-		if c.op == "delete" && i < firstDelete {
-			firstDelete = i
+	// Input cleanup deliberately removes stale forwarding even if BGP
+	// is down. A composition must protect the paths it is replacing.
+	if !s.cleanupOwed && !s.dead {
+		checkForwardingOrder(calls, prevWire, s.wire, add)
+	}
+	if s.fromComp {
+		written := false
+		for i := len(calls) - 1; i >= 0; i-- {
+			c := calls[i]
+			if (c.op == "create" || c.op == "update") && slices.Contains(s.fwd, c.key) {
+				written = true
+			}
+			if written && c.op == "advertise" && !c.fail && prevWire[c.key] != c.sid && s.wire[c.key] == c.sid {
+				add("forwarding first", "%s advertised before the forwarding", c.key)
+			}
 		}
 	}
-	for i, c := range calls {
-		if c.op == "advertise" && !c.fail && prevWire[c.key] == "" && s.fromComp && s.wire[c.key] != "" && i < lastCreate {
-			add("forwarding first", "%s advertised before the forwarding", c.key)
-		}
-		if c.op == "withdraw" && !c.fail && s.wire[c.key] == "" && i > firstDelete {
-			add("withdraw before forwarding goes", "%s withdrawn after the forwarding was removed", c.key)
-		}
+	// Only a composition carries an explicit endpoint behavior. A failed
+	// update can leave the earlier behavior live across several steps.
+	var behavior uint16
+	if s.fromComp {
+		behavior = uint16(gp.END_DT4)
 	}
-	// A route the step does not change stays on the wire. A composition's
-	// route carries the endpoint behavior of its forwarding and an
-	// ADVERTISE route none, so a route that moves between the two kinds of
-	// declaration changes even at the same key and SID; with the old
-	// forwarding pruned it cannot keep its old value while the new
-	// forwarding is incomplete (behindBarrier), which only a forwarding
-	// failure leaves.
 	for _, c := range calls {
-		if c.op != "withdraw" || c.fail || (before.fromComp != s.fromComp && s.failFwd) {
+		if c.op != "withdraw" || c.fail || c.behavior != behavior {
 			continue
 		}
 		if sid := prevWire[c.key]; sid != "" && before.wire[c.key] == sid && s.wire[c.key] == sid && !s.partialRelease(sid, calls) {
 			add("unchanged route withdrawn", "%s %s withdrawn though it stays", c.key, sid)
+		}
+	}
+}
+
+// Replay each operation, including failures. A failed withdrawal or BGP
+// update leaves the old value live until a later successful operation.
+// Check at the write itself, even if the step ends with the right paths.
+func checkForwardingOrder(calls []modelCall, previous, desired map[string]string, add func(string, string, ...any)) {
+	old := maps.Clone(previous)
+	for i, c := range calls {
+		if c.fail {
+			continue
+		}
+		switch c.op {
+		case "withdraw", "advertise":
+			delete(old, c.key)
+		case "delete", "update":
+			for key, sid := range old {
+				if desired[key] != sid {
+					add("withdraw before forwarding goes", "call %d (%s %s) while %s via %s is live: %+v", i, c.op, c.key, key, sid, calls)
+				}
+			}
 		}
 	}
 }
@@ -1720,6 +1764,62 @@ func TestAdvertiseModel(t *testing.T) {
 		report.run(t, seq.strict, parseSequence(t, seq.events))
 	}
 	report.finish(t)
+}
+
+// A moved path keeps its wire key. Even a transient gap between deleting
+// its forwarding and updating BGP is observable by the peer.
+func TestAdvertiseModelMoveAcrossForwardingWrites(t *testing.T) {
+	for _, test := range []struct {
+		fault     string
+		overwrite bool
+	}{
+		{"none", false}, {"create", false}, {"advertise", false}, {"withdraw", false},
+		{"update", true}, {"advertise", true}, {"withdraw", true},
+	} {
+		t.Run(fmt.Sprintf("%s/overwrite=%t", test.fault, test.overwrite), func(t *testing.T) {
+			w := newModelWorld(t, true)
+			w.p.routeWake = make(chan struct{}, 1)
+			if err := w.commit(compositionDecl([]string{mP1}, mRoute{mP1, mVRFA, "s1"})); err != nil {
+				t.Fatal(err)
+			}
+			w.log.take()
+			key := wireKey(mRDA, mP1)
+			desired := map[string]string{key: w.addr["s2"].String()}
+			check := func(old map[string]string) {
+				calls := w.log.take()
+				checkForwardingOrder(calls, old, desired, func(rule, format string, args ...any) { t.Errorf("%s: %s", rule, fmt.Sprintf(format, args...)) })
+				if got := w.wireOf()[key]; got == desired[key] && w.fwd.v4[mP2] == nil && !test.overwrite {
+					t.Fatalf("new path before creation: %+v", calls)
+				}
+			}
+			move := compositionDecl([]string{mP2}, mRoute{mP1, mVRFA, "s2"})
+			if test.overwrite {
+				move.fwd, move.target = []string{mP1}, "fd00:b::1"
+			}
+			switch test.fault {
+			case "advertise":
+				w.wire.failAdv[mP1] = true
+			case "create", "update":
+				w.fwd.failOn = move.fwd[0]
+			case "withdraw":
+				w.wire.failWd[mP1] = true
+			}
+			before := w.wireOf()
+			if err := w.commit(move); (test.fault == "none" && err != nil) || (test.fault != "none" && !acceptedWaiting(err)) {
+				t.Fatalf("commit: %v", err)
+			}
+			check(before)
+			before = w.wireOf()
+			w.heal()
+			allowRouteRetry(w.p)
+			w.p.RetryPending()
+			check(before)
+			h := w.fwd.v4[move.fwd[0]]
+			if !maps.Equal(w.wireOf(), desired) || h == nil || netip.AddrFrom16(h.Segments[0]).String() != move.target || w.p.PendingDeclarations() != 0 {
+				t.Fatalf("after recovery: wire=%v, forwarding=%v", w.wireOf(), w.forwarding())
+			}
+		})
+	}
 }
 
 // VINBERO_ADVERTISE_MODEL_SEED selects one seed or "time".
@@ -1826,6 +1926,12 @@ var modelSequences = []struct {
 	strict bool
 	events string
 }{
+	{"a retry after a failed creation can replace a path with a different endpoint behavior", true,
+		"forwarding fails -> compose C2 -> advertise A1 -> compose C1 forwarding only -> advertise A2 -> compose C1"},
+	{"a failed behavior update leaves the previous value until a forwarding replacement", true,
+		"advertise A1 -> advertise of 10.1 fails -> advertise out of scope -> compose C1 forwarding only -> compose out of scope -> drain deadline -> vpn-a old RD -> compose via a"},
+	{"takeover cannot move an old value to the new RD after a failed SID update", false,
+		"advertise A1 -> advertise of 10.1 fails -> advertise via s2 -> re-register, vpn-a new RD in the handover"},
 	{"a binding edit completes forwarding after the last withdrawal succeeds", true,
 		"compose C1 -> vpn-a old RD -> vpn-b shares vpn-a's RD -> withdraw of 10.1 fails -> compose C2 -> failures stop -> vpn-a new RD"},
 	{"a partial withdrawal retains the SID until the last reference leaves", true,

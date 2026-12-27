@@ -107,12 +107,8 @@ func (p *PluginOps) routesMatchLocked(owned sidLayouts) bool {
 		return false
 	}
 	for _, raw := range p.advertiseDecl {
-		r, err := p.guard.reconcileAdvertised(raw)
-		if err != nil {
-			return false
-		}
-		r, err = owned.bind(r, p.composed, p.behaviors)
-		if err != nil {
+		r, state, _ := p.routeEligibilityLocked(raw, owned, p.advertiseGuard)
+		if state != routeReady {
 			return false
 		}
 		if h, ok := p.advertise.liveRoute(p.owner, r.key()); !ok || !sameRoute(h, r) {
@@ -136,6 +132,7 @@ type routePass struct {
 	owned      sidLayouts
 	held, want []AdvertisedRoute
 	suppressed int
+	deferred   int // awaiting a dependency change or SID transaction
 	pruneOnly  bool
 	fallback   map[string]AdvertisedRoute
 }
@@ -184,7 +181,7 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeChe
 	if p.advertise != nil && mode != checkLiveScope {
 		p.recordRoutesLocked(pass.want, pass.suppressed)
 	}
-	p.scheduleLocked(err != nil || p.waiting.Load() > 0 || p.forwardPending.Load())
+	p.scheduleLocked(err != nil || int(p.waiting.Load()) > pass.deferred || p.forwardPending.Load())
 	return n, err
 }
 
@@ -204,10 +201,15 @@ func (a *routePass) derive() error {
 			declared = p.declaredLiveLocked(a.held)
 		}
 	}
-	keep, capped, waits, errs := p.resolveDeclaredLocked(declared, a.owned, a.held)
+	keep, capped, waits, errs := p.resolveDeclaredLocked(declared, a.owned, a.held, a.mode)
 	a.want = onePerKey(keep, a.held)
 	a.restrictDuringHold()
 	a.suppressed = len(capped) + len(keep) - len(a.want)
+	// Binding, locator and SID changes all notify the owner. These waits
+	// count as pending but need no timer. Actual errors still schedule one.
+	if a.mode != checkLiveScope {
+		a.deferred = len(p.advertiseDecl) - len(keep) - len(capped)
+	}
 	p.advertiseWaitReason = errors.Join(waits...)
 	return joinBounded(errs)
 }
@@ -216,6 +218,13 @@ func (a *routePass) derive() error {
 // finish advertising the paths it stated. Include even successful paths
 // in this scope. An edit may narrow it but cannot add a replacement.
 func (a *routePass) restrictDuringHold() {
+	// During takeover the live value can predate a failed move. Leave
+	// replacements to the accepted declaration. When no declaration
+	// exists, the live ledger itself supplies the routes to rebind.
+	if a.mode == checkLiveScope && a.p.advertiseDeclHeld.Load() {
+		a.pruneOnly = true
+		return
+	}
 	p := a.p
 	held := p.newerAdvertiseHeldLocked()
 	if held == nil {
@@ -249,20 +258,13 @@ func (a *routePass) withdraw(ctx context.Context) (map[string]bool, error) {
 	}
 	keep := make(map[string]AdvertisedRoute, len(a.want))
 	for _, r := range a.want {
-		if a.barrier() {
-			var ok bool
-			r, ok = p.behindBarrier(r, a.owned)
-			if !ok {
-				continue
-			}
-		}
 		keep[r.key()] = r
 	}
 	var stale []string
 	for _, h := range a.held {
 		k := h.key()
 		r, ok := keep[k]
-		if !ok || r.id() != h.id() || (a.pruneOnly && !slices.Equal(r.RouteTargets, h.RouteTargets)) {
+		if !ok || !a.canKeep(h, r) {
 			stale = append(stale, k)
 		}
 	}
@@ -270,16 +272,53 @@ func (a *routePass) withdraw(ctx context.Context) (map[string]bool, error) {
 	return stuck, err
 }
 
+func (a *routePass) canKeep(h, want AdvertisedRoute) bool {
+	if sameRoute(h, want) {
+		return true
+	}
+	// Even a later independent ADVERTISE may have failed to move the
+	// old path. Only an actual change in the ledger confirms that move.
+	if a.writesForwarding() && a.p.forward.destructive {
+		return false
+	}
+	// Two VRFs can share a wire key. Keep the old path through an
+	// in-place update only while its own grant and binding still hold.
+	if h.id() != want.id() {
+		if a.pruneOnly || a.suppressed != 0 {
+			return false
+		}
+		current, state, _ := a.p.routeEligibilityLocked(h, a.owned, a.p.advertiseGuard)
+		return state == routeReady && sameRoute(h, current)
+	}
+	if (a.barrier() || a.pruneOnly) && !slices.Equal(h.RouteTargets, want.RouteTargets) {
+		return false
+	}
+	return !a.barrier() || a.owned.allows(h)
+}
+
+func (a *routePass) writesForwarding() bool {
+	return a.p.forwardPending.Load() && (a.mode == applyComposition || a.mode == retryOwner || a.mode == sidChange || a.mode == refreshHost)
+}
+
 func (a *routePass) apply(ctx context.Context, fwdErr error) (int, error) {
 	p := a.p
-	stuck, withdrawErr := a.withdraw(ctx)
-	if p.forwardPending.Load() && (a.mode == applyComposition || a.mode == retryOwner || a.mode == sidChange || a.mode == refreshHost) {
-		wasPruned := p.forward.pruned
-		fwdErr = p.applyForwardingLocked(errors.Join(withdrawErr, fwdErr))
-		if fwdErr != nil && !wasPruned && p.forward.pruned && a.barrier() {
-			// A partial prune can invalidate the old value of a changed route.
-			stuck, withdrawErr = a.withdraw(ctx)
+	// Preflight identified the forwarding that will be replaced. Withdraw
+	// obsolete paths and any old value that cannot survive those writes.
+	// Only after every withdrawal succeeds may we change forwarding, then
+	// advertise the new values. An addition alone allows an in-place move.
+	write := a.writesForwarding()
+	if write && fwdErr == nil && p.serviceEntries != 0 {
+		// Include map entries left by an earlier partial service write.
+		d := p.forward.desired
+		var count int
+		count, fwdErr = p.services.combinedCount(p.owner, d)
+		if count > d.serviceCount {
+			p.forward.destructive = true
 		}
+	}
+	stuck, withdrawErr := a.withdraw(ctx)
+	if write {
+		fwdErr = p.applyForwardingLocked(errors.Join(withdrawErr, fwdErr))
 	}
 	advErr := a.advertise(ctx, stuck)
 	n := 0
@@ -318,6 +357,7 @@ func (p *PluginOps) applyForwardingLocked(err error) error {
 func (a *routePass) advertise(ctx context.Context, stuck map[string]bool) error {
 	p := a.p
 	blocked := a.barrier()
+	retained := p.retainedForRoutesLocked()
 	var errs []error
 	var changes []string
 	updates := map[string]AdvertisedRoute{}
@@ -332,7 +372,11 @@ func (a *routePass) advertise(ctx context.Context, stuck map[string]bool) error 
 		if !d.withdraw && d.err != nil {
 			p.keepDelayLocked(k, d)
 		}
-		if _, allowed := a.fallback[k]; blocked || a.pruneOnly && !allowed || p.deferPathLocked(r) {
+		if deferPath(r, retained) {
+			a.deferred++
+			continue
+		}
+		if _, allowed := a.fallback[k]; blocked || a.pruneOnly && !allowed {
 			continue
 		}
 		if !d.withdraw && (p.routeWake != nil || a.mode == sidChange) && time.Now().Before(d.next) {

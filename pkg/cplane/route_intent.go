@@ -31,6 +31,7 @@ type routeIntent struct {
 	unwatch             []func()
 	backoff             time.Duration
 	advertiseDecl       []AdvertisedRoute
+	advertiseGuard      *Guard // registration under which the declaration was last allowed
 	advertiseDeclSeq    uint64
 	advertiseSIDBound   map[string]struct{}
 	advertiseWaitReason error

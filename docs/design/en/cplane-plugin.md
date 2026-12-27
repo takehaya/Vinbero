@@ -968,6 +968,7 @@ instance is applied that leaves it out:
   second later. The host compares headends with the group record and service entries with
   the maps. A declaration whose values cannot be resolved protects no entry. Nor does a group
   that alone exceeds `max_headend_entries`, because the host could never apply it.
+  A failed BGP withdrawal does not extend this deadline, so a route can remain advertised after its inherited forwarding expires.
 - The host retries a failed withdrawal even if a replay replaces the pending declaration.
   A route omitted from the set cannot return on a binding edit.
 - A local SID allocation can stay in use while the host retries a change to its settings or
@@ -987,8 +988,8 @@ instance is applied that leaves it out:
   again, so the peers see nothing.
 - A composition also leaves unchanged advertisements on the wire. Once the host accepts the new
   instance's route set, even with status 4, the registration deadline no longer applies to its
-  routes. The host retries failed updates and withdrawals one key at a time. A failed update
-  leaves the old value in use until the replacement succeeds.
+  routes. The host retries failed updates and withdrawals one key at a time.
+  If the host can keep the old forwarding, it can leave the old route in place until the update succeeds.
 - During a timed takeover the host can retry unfinished forwarding and the previous instance's
   last refused ADVERTISE or COMPOSITION set. These retries cannot extend the original deadline.
   If the successor declares nothing, even the outputs installed by those retries expire.
@@ -1297,8 +1298,10 @@ the plugin does not hold the SID, another producer holds the key, BGP or the enc
 once the binding's values are filled in, and so on. A declaration staged before the plugin was
 published returned 0 at its commit, so when the host refuses it at the publication it holds it,
 retries it with the worker's timer and counts it in `pending_declarations` until it applies or a
-newer declaration replaces it. While it is held, a binding edit only withdraws routes of the
-declaration it replaces, and puts none back.
+newer declaration replaces it.
+While a refused ADVERTISE is held, a binding edit can withdraw paths but cannot originate replacements.
+A refused COMPOSITION leaves the accepted routes free to follow binding edits.
+For example, if a binding changes its RD, the host withdraws the old path and can advertise the route under the new RD.
 
 A live ADVERTISE or COMPOSITION commit returns 4 if the host accepts it with work still pending.
 This includes a failed withdrawal or a forwarding write even when every declared route is live.
@@ -1313,13 +1316,17 @@ A route waiting for a local SID leaves the declaration if the plugin still lacks
 
 The host leaves unchanged paths on the wire.
 It withdraws every live reference to a departing SID before releasing it.
+While a LOCAL_SID release awaits retry, the host originates no paths on the departing addresses, including those it has already withdrawn.
+If a replay cancels the release or a newer set replaces it, the next pass restores eligible paths.
 After a BGP failure the worker waits at least one second before retrying that operation and doubles the delay up to a minute.
 An unrelated SID change preserves that delay.
 A newly accepted route declaration starts its own attempts. A new registration enforces its scope immediately.
 Releasing a lease wakes the workers waiting for that key.
 A failure on one route allows unrelated routes to proceed.
 The host counts pending work on the accepted declaration once per owner in `pending_declarations`, regardless of the number of routes.
+A missing binding, locator or local SID counts as pending. The host checks the route again when the dependency changes.
 
+When a new declaration moves a path between VRFs that share a wire key, the host can update it in place if the previous binding and forwarding still apply.
 When two VRFs share a wire key, only one route is selected. The host counts the other routes
 and those excluded by a lowered VRF prefix cap in `suppressed_routes` (the `SUPPRESSED` column
 of `vinbero plugin cplane stats`). They remain declared. They do not cause status 4, count as
@@ -1374,7 +1381,9 @@ so a route an unbind took off the wire before the re-registration comes back whe
 again. Routes the new instance may not advertise (it lacks the capability, the route is outside its
 scope, it gave up the SID or it lacks the endpoint behavior claim) are withdrawn and removed
 from the declaration. Widening the scope later does not restore them. The owner retains a route
-waiting only for a binding, a missing locator or a SID it has yet to acquire. A withdrawal of every route of the plugin that failed is owed by the plugin rather than the instance. When a plugin without an
+waiting only for a binding, a missing locator or a SID it has yet to acquire.
+If the scope loses its last registered locator covering a route, an unregistered locator cannot keep that route in the declaration.
+A failed withdrawal of every route remains the plugin's responsibility across instances. When a plugin without an
 input policy is registered again, it is done before the new instance re-derives the routes it takes
 over, so those routes do not move to a new RD; if it fails, the re-registration fails as it does
 when other state outside the new grants cannot be removed, and the next registration does it
@@ -1395,12 +1404,13 @@ and the quota. The quota includes keyed groups, uplinks, peers and MAC entries. 
 composition leaves the previous declaration in effect. The host retries it until a later commit
 of that kind or the start of a replay drops it.
 
-The host withdraws routes that leave before removing their forwarding. A failed withdrawal keeps
-the old forwarding in place. The host retries each failed withdrawal after its delay and
-resumes the composition's writes once all withdrawals succeed. New or changed routes
-wait for the composition's forwarding writes. Routes that stay unchanged remain on the wire.
-The host retries unfinished writes even during replay. A later ADVERTISE declaration replaces
-only the routes. Retrying the earlier forwarding leaves those routes alone.
+Before writing a composition, the host withdraws routes that leave.
+If the writes can remove or overwrite existing forwarding, it also withdraws the old values of changed routes.
+For example, when a route moves to another SID and the composition removes the old headend, the old path must leave before the headend does.
+A failed withdrawal delays all forwarding writes for that composition until the withdrawal succeeds.
+The host advertises new or changed routes after writing their forwarding and leaves unchanged routes on the wire.
+The host retries unfinished writes even during replay.
+A later ADVERTISE replaces only the routes. A retry of the earlier composition cannot restore the routes it used to declare.
 
 During replay, binding changes apply immediately to the accepted routes, including routes
 inherited from a previous instance. An unbind withdraws the affected routes and a new binding
@@ -2296,14 +2306,16 @@ Refresh, for example from another plugin's `unregister`.
   still apply. A timed takeover can also carry a refused set through replay until its deadline.
   At publication the host applies staged sets in commit order. It checks a later local SID set
   before deferring new advertisements that name a SID the set would release. A refused set
-  leaves the live routes and their declaration intact. A route moved to a retained SID first
-  is updated in place. ADVERTISE and COMPOSITION both state the
+  leaves the live routes and their declaration intact. The host can move a route to a retained SID in place
+  if the old forwarding stays available. ADVERTISE and COMPOSITION both state the
   routes, so the later of the two staged sets applies first, and once it is applied the earlier one finds the routes taken:
   an earlier ADVERTISE is not applied, and an earlier composition writes only its forwarding. The
   routes that leave are thus withdrawn before that composition removes the forwarding they lead
   to. If the host refuses the later set, it applies the earlier one in its original commit order,
-  before any SID release that followed it. An earlier composition can finish advertising the
-  paths it declared at publication even if a withdrawal or a forwarding write needs a retry.
+  before any SID release that followed it. If the replay stages both declarations, the earlier
+  composition can finish advertising its paths even if a withdrawal or forwarding write needs a retry.
+  If the replay omits the composition and the host holds a refused ADVERTISE, the composition's
+  missing paths wait until the hold ends.
   The later set replaces those routes when its retry succeeds. Retries follow the same order.
 - Changes and deletions of a local SID happen after the withdraw of the advertisements that refer to
   it succeeds. Ordinary commits, publication, retries and narrowing of authorization use the same

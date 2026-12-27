@@ -53,9 +53,9 @@ type PluginOps struct {
 	// retrying is the held declarations a RetryPending is applying, nil
 	// outside one (newerAdvertiseCommittedLocked). Guarded by mu.
 	retrying map[v1.PluginApplyKind]*applyTxn
-	// Before a later LOCAL_SID in the same batch, defer new paths
-	// outside its retained addresses. This never changes ownership.
-	retainedSIDs map[netip.Addr]struct{} // guarded by applyMu
+	// The staged LOCAL_SID remains visible until applied or held for
+	// retry. The route pass checks the same set in either state.
+	publishingSIDs *applyTxn // guarded by mu
 
 	strictInputs               bool
 	inputReady, inputReplaying bool
@@ -778,12 +778,15 @@ func (p *PluginOps) Publish() error {
 	for _, txn := range staged {
 		if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
 			p.publishingAdvertise = max(p.publishingAdvertise, txn.seq)
+		} else if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
+			p.publishingSIDs = txn
 		}
 	}
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
 		p.publishingAdvertise = 0
+		p.publishingSIDs = nil
 		p.mu.Unlock()
 	}()
 
@@ -797,12 +800,8 @@ func (p *PluginOps) Publish() error {
 	// retrying the older one after the newer succeeded would put back the
 	// set the plugin had already replaced.
 	var firstErr error
-	release := p.prepareSIDBatch(staged)
 	for i, txn := range staged {
 		err := p.applySuperseding(txn)
-		if txn == release {
-			p.finishSIDBatch()
-		}
 		if err != nil {
 			if acceptedWaiting(err) {
 				// Accepted: its waiting routes go out on their own.
@@ -812,7 +811,6 @@ func (p *PluginOps) Publish() error {
 			if firstErr == nil {
 				firstErr = err
 			}
-			p.holdRefused(txn)
 			if statesRoutes(txn.kind) {
 				commitOrder(staged[i+1:])
 			}
@@ -844,7 +842,7 @@ func (p *PluginOps) Publish() error {
 // refused, the older one states the routes, as it would had the newer one
 // been committed later and refused, and the newer one replaces them at its
 // retry. The rest keep commit order: a route statement committed before a
-// local SID set is applied before it (prepareSIDBatch), so a route the plugin
+// local SID set is applied before it (retainedForRoutesLocked), so a route the plugin
 // moves off a SID it then gives up is updated in place.
 func applyOrder(txns []*applyTxn) []*applyTxn {
 	out := slices.Clone(txns)
@@ -883,58 +881,47 @@ func commitOrder(txns []*applyTxn) {
 	slices.SortFunc(txns, func(a, b *applyTxn) int { return cmp.Compare(a.seq, b.seq) })
 }
 
-// A route can move off a SID before a later set releases it. Do
-// that update in place, but avoid sending a new path that would be
-// withdrawn again in the same publication. Validate the whole set first.
-func (p *PluginOps) prepareSIDBatch(txns []*applyTxn) *applyTxn {
-	var last *applyTxn
-	routes := false
-	for _, txn := range txns {
-		routes = routes || statesRoutes(txn.kind)
-		if routes && txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
-			last = txn
+// Derive the addresses a validated LOCAL_SID statement will keep once
+// per pass. The same rule applies before publication reaches the release,
+// while a failed withdrawal holds it and during the retry. An invalid set
+// cannot defer any routes. The caller holds applyMu.
+func (p *PluginOps) retainedForRoutesLocked() map[netip.Addr]struct{} {
+	if p.localSIDs == nil {
+		return nil
+	}
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID
+	p.mu.Lock()
+	var release *applyTxn
+	for _, t := range []*applyTxn{p.publishingSIDs, p.pending[kind], p.retrying[kind]} {
+		if t != nil && t.seq > p.lastApplied[kind] && t.seq >= p.lastDesired[kind] {
+			release = t
+			break
 		}
 	}
-	if last == nil || p.localSIDs == nil {
+	p.mu.Unlock()
+	if release == nil || p.isStale(release) || p.checkScope(release) != nil {
 		return nil
 	}
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	if p.isStale(last) || p.checkScope(last) != nil {
-		return nil
-	}
-	kept, err := p.retainedAddressesLocked(last.sids)
+	retained, err := p.retainedAddressesLocked(release.sids)
 	if err != nil {
 		return nil
 	}
-	p.retainedSIDs = kept
-	return last
+	return retained
 }
 
-// The SID apply itself removes paths that lost their SID. Whatever
-// remains, including after a refusal, can now be advertised.
-func (p *PluginOps) finishSIDBatch() {
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	p.retainedSIDs = nil
-	if p.waiting.Load() > 0 && !p.newerAdvertiseCommittedLocked() {
-		p.afterSIDChangeLocked()
-	}
-}
-
-func (p *PluginOps) deferPathLocked(r AdvertisedRoute) bool {
-	if p.retainedSIDs == nil || r.SRv6SID == "" {
+func deferPath(r AdvertisedRoute, retained map[netip.Addr]struct{}) bool {
+	if retained == nil || r.SRv6SID == "" {
 		return false
 	}
 	sid, _ := netip.ParseAddr(r.SRv6SID)
-	_, ok := p.retainedSIDs[sid]
+	_, ok := retained[sid]
 	return !ok
 }
 
 // holdForRetry keeps one failed declaration, replacing any older one of
 // the same kind.
 func (p *PluginOps) holdForRetry(txn *applyTxn) {
-	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
+	if !p.strictInputs || txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
 		return
 	}
 	p.holdRefused(txn)
@@ -1022,12 +1009,8 @@ func (p *PluginOps) RetryPending() {
 		p.mu.Unlock()
 	}()
 	held = applyOrder(held)
-	release := p.prepareSIDBatch(held)
 	for i, txn := range held {
 		err := p.retryHeld(txn)
-		if txn == release {
-			p.finishSIDBatch()
-		}
 		if acceptedWaiting(err) {
 			p.logger.Warn("accepted a held declaration with work waiting", zap.String("kind", kindName(txn.kind)), zap.Error(err))
 			continue
@@ -1158,13 +1141,7 @@ func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func() bo
 	}
 	// This declaration supersedes anything of the same kind still waiting
 	// to be retried (applySuperseding).
-	if err := p.applySupersedingPausing(txn, pause); err != nil {
-		if p.strictInputs && !acceptedWaiting(err) && !errors.Is(err, errBudgetEnded) {
-			p.holdForRetry(txn)
-		}
-		return err
-	}
-	return nil
+	return p.applySupersedingPausing(txn, pause, p.holdForRetry)
 }
 
 // errBudgetEnded: the budget of the call committing ended while the commit
@@ -1179,6 +1156,9 @@ func (p *PluginOps) isStaleCompositionLocked(txn *applyTxn) bool {
 func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
 	// Only publication hands a staged declaration to the owner. A
 	// predecessor can still commit while its successor is being built.
+	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && p.advertiseDeclHeld.Load() && (p.pending[txn.kind] != nil || p.retrying[txn.kind] != nil) {
+		p.edits.retry(1)
+	}
 	delete(p.pending, txn.kind)
 	if p.strictInputs && txn.composition != nil {
 		p.desiredRevision = txn.composition.DesiredRevision
@@ -1294,17 +1274,22 @@ func (p *PluginOps) applyTransaction(txn *applyTxn) error {
 // has since replaced. Both run under applyMu, so a retry a binding edit holds
 // after txn applied is not dropped with them.
 func (p *PluginOps) applySuperseding(txn *applyTxn) error {
-	return p.applySupersedingPausing(txn, nil)
+	return p.applySupersedingPausing(txn, nil, p.holdRefused)
 }
 
 // applySupersedingPausing is applySuperseding for a live commit; pause is
 // lockApply's.
-func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func() bool) error {
+func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func() bool, onRefusal func(*applyTxn)) error {
 	if !p.lockApply(pause) {
 		return errBudgetEnded
 	}
 	defer p.applyMu.Unlock()
 	if err := p.applyTransactionLocked(txn); err != nil {
+		// Publish a failed release before an intervening binding edit
+		// can restore a sibling that was already withdrawn.
+		if !acceptedWaiting(err) {
+			onRefusal(txn)
+		}
 		return err
 	}
 	p.dropPending(txn.kind, txn.seq)
@@ -1319,11 +1304,9 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 	}
 
 	// The scope is checked here rather than where the chunk was decoded,
-	// because part of what it is stated in terms of is registered over RPC
-	// after the daemon starts. A restored plugin declaring before its
-	// locator or its VRF binding exists fails, and this is the point the
-	// retry machinery covers; failing at decode time would leave that
-	// declaration with nothing to repair it.
+	// because locators and VRF bindings can be registered after startup.
+	// An eligible advertisement waits for them. Other outputs, such as
+	// a local SID allocation, can fail and need a declaration retry.
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION {
 		return p.applyCompositionTxnLocked(txn)
 	}
@@ -1352,7 +1335,8 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 }
 
 func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
-	if _, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids); err != nil {
+	keep, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids)
+	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
 	}
 	allocated, res, err := p.localSIDs.Apply(p.owner, txn.sids, p.quotas.MaxLocalSIDs)
@@ -1379,10 +1363,12 @@ func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
 	// allocations, so a notice dropped on the way is sent again
 	// (RetryLocalSIDNotices) rather than suppressed for good.
 	p.noticeLocalSIDs(allocated)
+	// Only a completed release ends the old declaration. A replacement
+	// can reuse the same address for a different dispatch entry.
 	owned := p.sidSnapshot()
-	p.filterRoutesLocked(owned.allows)
-	p.afterSIDChangeLocked()
+	p.filterRoutesLocked(func(r AdvertisedRoute) bool { return keep(r) && owned.allows(r) })
 	p.markApplied(txn)
+	p.afterSIDChangeLocked()
 	return nil
 }
 
@@ -1554,7 +1540,10 @@ type sidLayout struct {
 	structure bgp.SIDStructure
 	flavor    v1.PluginCSIDFlavor
 }
-type sidLayouts map[netip.Addr]sidLayout
+
+// An unconfirmed entry still reserves its address but cannot serve a
+// path. Keep a nil layout for it until removal or repair is confirmed.
+type sidLayouts map[netip.Addr]*sidLayout
 
 // Snapshot under the SID lock once per pass. A draining address is
 // usable only in the phases in which the owner still serves it.
@@ -1568,13 +1557,15 @@ func (p *PluginOps) sidSnapshot() sidLayouts {
 	owned := make(sidLayouts, len(l.live[p.owner])+len(l.draining[p.owner]))
 	for _, s := range l.draining[p.owner] {
 		if !s.stranded && s.drain.phase.owned() {
-			owned[s.SID] = sidLayout{s.Structure, s.csidFlavor}
+			owned[s.SID] = &sidLayout{s.Structure, s.csidFlavor}
 		}
 	}
 	for _, s := range l.live[p.owner] {
-		if !s.stranded {
-			owned[s.SID] = sidLayout{s.Structure, s.csidFlavor}
+		if s.stranded {
+			owned[s.SID] = nil
+			continue
 		}
+		owned[s.SID] = &sidLayout{s.Structure, s.csidFlavor}
 	}
 	return owned
 }
@@ -1584,8 +1575,7 @@ func (owned sidLayouts) allows(r AdvertisedRoute) bool {
 		return true
 	}
 	sid, _ := netip.ParseAddr(r.SRv6SID)
-	_, ok := owned[sid]
-	return ok
+	return owned[sid] != nil
 }
 
 // bind enforces SID ownership and claimed behavior, then
@@ -1605,8 +1595,8 @@ func (owned sidLayouts) bind(r AdvertisedRoute, rawPacket bool, behaviors []uint
 	if err != nil {
 		return r, fmt.Errorf("advertise: %s %s SRv6 SID %q: %w", r.Family, r.Prefix, r.SRv6SID, err)
 	}
-	layout, ok := owned[sid]
-	if !ok {
+	layout := owned[sid]
+	if layout == nil {
 		return r, fmt.Errorf("advertise: %s %s SRv6 SID %s is not one this plugin was allocated; a plugin may advertise only its own SIDs, not another party's SID that shares its locator", r.Family, r.Prefix, r.SRv6SID)
 	}
 	st, flavor := layout.structure, layout.flavor
@@ -1848,6 +1838,9 @@ func (p *PluginOps) BeginInstance() {
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
 	if !p.strictInputs {
+		if p.advertiseDeclHeld.Load() && p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID] != nil {
+			p.edits.retry(1)
+		}
 		p.pending = nil
 	}
 	p.resetLocalSIDNoticesLocked()
@@ -2185,10 +2178,11 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 	if err := p.localSIDs.CatchUp(); err != nil {
 		return 0, true, err
 	}
-	removed, err := p.withdrawSIDReferencesExceptLocked(ctx, keep, drop, checkLiveScope)
+	removed, allowedRoute, err := p.withdrawSIDReferencesExceptLocked(ctx, keep, drop, checkLiveScope)
 	if err != nil {
 		return removed, true, err
 	}
+	p.filterRoutesLocked(allowedRoute)
 	res, err := p.localSIDs.PruneExcept(p.owner, keep)
 	removed += res.Pruned
 	if err != nil {
@@ -2336,8 +2330,9 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 // withdrawSIDReferencesLocked retires references before an allocation or dispatch
 // entry changes. It applies to live commits, publication retries and authorization
 // pruning. A failed withdrawal leaves every SID intact. Called with applyMu held.
-func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID) (int, error) {
-	return p.withdrawSIDReferencesExceptLocked(ctx, desired, nil, sidChange)
+func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID) (func(AdvertisedRoute) bool, error) {
+	_, keep, err := p.withdrawSIDReferencesExceptLocked(ctx, desired, nil, sidChange)
+	return keep, err
 }
 
 func (p *PluginOps) retainedAddressesLocked(desired []LocalSID) (map[netip.Addr]struct{}, error) {
@@ -2347,41 +2342,53 @@ func (p *PluginOps) retainedAddressesLocked(desired []LocalSID) (map[netip.Addr]
 	return p.localSIDs.unchangedAddresses(p.owner, desired)
 }
 
-// withdrawSIDReferencesExceptLocked is withdrawSIDReferencesLocked that also
-// withdraws the routes naming the draining SIDs in drop, which are about to
-// be removed. Called with applyMu held.
-func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}, mode routeCheck) (int, error) {
+// Return the filter to apply to the declaration once the release is
+// confirmed. Actions after the withdrawal can still fail. Revoking scope
+// is final as soon as the withdrawal succeeds. The caller holds applyMu.
+func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}, mode routeCheck) (int, func(AdvertisedRoute) bool, error) {
 	addresses, err := p.retainedAddressesLocked(desired)
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	for sid := range drop {
 		delete(addresses, sid)
 	}
-	removed, err := p.withdrawSIDsLocked(ctx, func(sid netip.Addr) bool {
+	leaves := func(sid netip.Addr) bool {
 		_, kept := addresses[sid]
 		return !kept
-	}, p.sidSnapshot(), mode)
-	if err != nil {
-		return removed, err
 	}
-	return removed, p.removeSIDHeadendsLocked(func(got AllocatedSID) bool {
-		_, kept := addresses[got.SID]
-		return !kept
-	})
+	removed, err := p.withdrawSIDsLocked(ctx, leaves, mode)
+	if err != nil {
+		return removed, nil, err
+	}
+	if err := p.removeSIDHeadendsLocked(func(got AllocatedSID) bool { return leaves(got.SID) }); err != nil {
+		return removed, nil, err
+	}
+	before := p.sidSnapshot()
+	return removed, func(r AdvertisedRoute) bool {
+		// A previously unallocated address may be supplied by this apply.
+		return !before.allows(r) || !deferPath(r, addresses)
+	}, nil
 }
 
 func (p *PluginOps) withdrawAddressesLocked(ctx context.Context, drop map[netip.Addr]struct{}) error {
 	if len(drop) == 0 {
 		return nil
 	}
-	_, err := p.withdrawSIDsLocked(ctx, func(sid netip.Addr) bool { _, gone := drop[sid]; return gone }, nil, sidChange)
-	return err
+	leaves := func(sid netip.Addr) bool { _, gone := drop[sid]; return gone }
+	if _, err := p.withdrawSIDsLocked(ctx, leaves, sidChange); err != nil {
+		return err
+	}
+	p.filterRoutesLocked(func(r AdvertisedRoute) bool {
+		sid, err := netip.ParseAddr(r.SRv6SID)
+		return err != nil || !leaves(sid)
+	})
+	return nil
 }
 
 // Check every live reference, including a previous value left by a
 // failed update. A departing address cannot wait for the worker.
-func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr) bool, owned sidLayouts, mode routeCheck) (int, error) {
+func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr) bool, mode routeCheck) (int, error) {
 	if p.advertise == nil {
 		return 0, nil
 	}
@@ -2392,21 +2399,10 @@ func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr
 		}
 	}
 	n, _, err := p.withdrawRoutesLocked(ctx, keys, mode)
-	if err != nil {
-		if n > 0 {
-			p.edits.retry(1)
-		}
-		return n, err
-	}
-	p.filterRoutesLocked(func(r AdvertisedRoute) bool {
-		sid, err := netip.ParseAddr(r.SRv6SID)
-		// An unallocated SID can be supplied by this very apply.
-		return err != nil || !drop(sid) || (owned != nil && !owned.allows(r))
-	})
 	if n > 0 {
 		p.edits.retry(1)
 	}
-	return n, nil
+	return n, err
 }
 
 func (p *PluginOps) bindingEditWaitsLocked() bool {
@@ -2496,34 +2492,37 @@ func (p *PluginOps) noteSIDsBoundLocked(live []AdvertisedRoute) {
 	}
 }
 
-// resolveDeclaredLocked resolves the declared routes against the scope, the
-// bindings, the owner's SIDs and the VRF caps, one route per key. It returns
-// what resolved, why the routes that wait for something that tells the
-// plugin when it changes wait (the first few), and the errors of the routes
-// only a retry brings. Called with applyMu held.
-func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, owned sidLayouts, held []AdvertisedRoute) ([]AdvertisedRoute, []AdvertisedRoute, []error, []error) {
+// Resolve the whole declaration. Only an actual loss of permission
+// removes a route. During a scope check the input is the old live values,
+// which can differ from the declaration that will be checked separately.
+func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, owned sidLayouts, held []AdvertisedRoute, mode routeCheck) ([]AdvertisedRoute, []AdvertisedRoute, []error, []error) {
 	var capped []AdvertisedRoute
 	keep := make([]AdvertisedRoute, 0, len(declared))
-	unowned := make(map[string]struct{})
-	liveSIDs := liveSIDKeysOf(held)
+	denied := make(map[string]struct{})
+	p.noteSIDsBoundLocked(held)
 	var waits, errs []error
-	for _, r := range declared {
-		if !p.caps.Has(wasm.CapAdvertise) {
+	for i, r := range declared {
+		resolved, state, err := p.routeEligibilityLocked(r, owned, p.advertiseGuard)
+		declared[i].locatorGrant = resolved.locatorGrant
+		switch state {
+		case routeDenied:
+			if mode != checkLiveScope {
+				denied[unownedKey(r)] = struct{}{}
+			}
 			continue
-		}
-		resolved, wait, err := p.resolveOneLocked(r, owned, liveSIDs)
-		switch {
-		case wait == waitSIDGone:
-			// Nor is it put back later: the SID is not the plugin's any
-			// more, and the declaration naming it is out of date.
-			unowned[unownedKey(r)] = struct{}{}
-			continue
-		case wait != waitNone:
+		case routeWaiting:
 			if len(waits) < maxWaitReasons {
 				waits = append(waits, err)
 			}
 			continue
-		case err != nil:
+		}
+		// Match the canonical keys in the ledger. A binding that makes
+		// a route unencodable cannot take a shared key from another VRF.
+		resolved, err = p.advertise.canonicalize(resolved)
+		if err == nil {
+			_, err = normalizeAdvertised(resolved)
+		}
+		if err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -2537,9 +2536,9 @@ func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, owned sidL
 	// (checkAdvertiseDeclLocked), which is where the plugin learns.
 	keep, capped = p.guard.trimToVRFCaps(keep)
 
-	if len(unowned) > 0 {
+	if len(denied) > 0 {
 		p.filterRoutesLocked(func(r AdvertisedRoute) bool {
-			_, gone := unowned[unownedKey(r)]
+			_, gone := denied[unownedKey(r)]
 			return !gone
 		})
 	}
@@ -2566,120 +2565,9 @@ func joinBounded(errs []error) error {
 	return errors.Join(append(kept[:maxWaitReasons:maxWaitReasons], fmt.Errorf("and %d more", len(kept)-maxWaitReasons))...)
 }
 
-// routeWait says why a declared route is not advertised now.
-type routeWait int
-
-const (
-	waitNone routeWait = iota
-	// waitBinding: its VRF has no binding it can be originated under, or
-	// the scope no longer allows it. A binding edit re-derives.
-	waitBinding
-	// waitSID: it names a SID the plugin does not hold, or one whose SID
-	// Structure it does not match. The plugin's next local SID apply
-	// re-derives.
-	waitSID
-	// waitSIDGone: it names a SID the plugin held when it was last
-	// advertised and holds no more; it leaves the declaration.
-	waitSIDGone
-)
-
-// resolveOneLocked resolves one declared route. A route that waits reports
-// why (routeWait), with the error that says it; otherwise an error is a
-// failure only a retry can bring back (a locator not registered yet, a route
-// its binding made invalid). Called with applyMu held.
-// liveSIDs is the owner's live routes by unownedKey (liveSIDKeys).
-func (p *PluginOps) resolveOneLocked(r AdvertisedRoute, owned sidLayouts, liveSIDs map[string]struct{}) (AdvertisedRoute, routeWait, error) {
-	// A route stays only if the VRF it names is still in scope and still
-	// has a binding, which is the same question the apply path asks. What
-	// comes back carries the binding's current RD and route targets.
-	resolved, err := p.guard.reconcileAdvertised(r)
-	if err != nil {
-		// Outside the scope -- it narrowed -- or without a binding, it
-		// waits; only a locator not registered yet is a retry's to notice.
-		if p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil || p.waitsForBinding(r) || !p.locatorMissing() {
-			return r, waitBinding, err
-		}
-		return r, waitNone, err
-	}
-	// The SID must still be one this plugin holds, and the behavior one it
-	// still claims: a plugin that released its local SID, or was
-	// re-registered without the claim, stops advertising the route on the
-	// next reconcile, the same bound the apply path applies.
-	resolved, err = owned.bind(resolved, p.composed, p.behaviors)
-	if err != nil {
-		if p.advertisedSIDOnce(r, liveSIDs) {
-			return r, waitSIDGone, err
-		}
-		return r, waitSID, err
-	}
-
-	// The RD comes off the binding verbatim, but the live keys were built
-	// from routes already canonicalized. An operator who spelled the
-	// binding's RD non-canonically (065000:0001 for 65000:1) would otherwise
-	// make every resolved key miss its live counterpart, so every route
-	// would look moved and flap on every reconcile. Canonicalize here so the
-	// keys agree and only a route that actually moved is treated as moved.
-	if resolved, err = p.advertise.canonicalize(resolved); err != nil {
-		return r, waitNone, err
-	}
-	// A route its binding made invalid (more route targets than a route
-	// carries) is left out before onePerKey, so it does not take a key from
-	// a valid route of another VRF, and fails, which is retried.
-	if _, err := normalizeAdvertised(resolved); err != nil {
-		return r, waitNone, err
-	}
-	return resolved, waitNone, nil
-}
-
-// waitsForBinding reports whether r names a VRF with no binding a route can
-// be originated under: none, a receive-only one, or one without an export
-// route target for r's family. A binding edit re-derives such a route.
-func (p *PluginOps) waitsForBinding(r AdvertisedRoute) bool {
-	if r.VRF == "" || p.guard == nil || p.guard.bindings == nil {
-		return false
-	}
-	b, ok := p.guard.bindings.Get(r.VRF)
-	return !ok || b.RD == "" || len(b.ExportRTsForFamily(r.Family)) == 0
-}
-
-// locatorMissing reports whether a locator the scope names is not
-// registered yet, which only a retry notices.
-func (p *PluginOps) locatorMissing() bool {
-	if p.guard == nil || p.guard.locators == nil {
-		return false
-	}
-	for _, name := range p.guard.scope.Locators {
-		if _, ok := p.guard.locators.Get(name); !ok {
-			return true
-		}
-	}
-	return false
-}
-
-// advertisedSIDOnce reports whether a route of r's prefix naming r's SID is
-// live (liveSIDs), or was advertised under the declaration and withdrawn for
-// its SID alone: a route whose SID left the plugin. A route that never went
-// out waits for the SID instead (the plugin's next local SID apply).
-func (p *PluginOps) advertisedSIDOnce(r AdvertisedRoute, liveSIDs map[string]struct{}) bool {
-	k := unownedKey(r)
-	if _, live := liveSIDs[k]; live {
-		return true
-	}
-	_, bound := p.advertiseSIDBound[k]
+func (p *PluginOps) advertisedSIDOnce(r AdvertisedRoute) bool {
+	_, bound := p.advertiseSIDBound[unownedKey(r)]
 	return bound
-}
-
-// liveSIDKeys is the owner's live routes by unownedKey: one
-// walk for a re-derivation, not one per route. Called with applyMu held.
-func (p *PluginOps) liveSIDKeys() map[string]struct{} {
-	return liveSIDKeysOf(p.advertise.routes(p.owner))
-}
-func liveSIDKeysOf(live []AdvertisedRoute) map[string]struct{} {
-	keys := make(map[string]struct{}, len(live))
-	for _, r := range live {
-		keys[unownedKey(r)] = struct{}{}
-	}
-	return keys
 }
 
 // withdrawnPrefixes counts what the plugin no longer originates at all, by

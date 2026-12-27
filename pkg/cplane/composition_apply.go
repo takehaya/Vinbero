@@ -18,7 +18,7 @@ type forwardingGoal struct {
 	skipWarning bool
 	txn         *applyTxn
 	desired     compositionDesired
-	pruned      bool
+	destructive bool
 	reserved    map[headendOutput]string
 }
 
@@ -47,6 +47,7 @@ func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
 	if err = p.checkForwardingQuotaLocked(g, d.serviceCount); err != nil {
 		return err
 	}
+	goal.destructive = goal.destructive || p.replacesForwardingLocked(g, d)
 	goal.reserved = g.claimed
 	for o := range g.claimed {
 		if err = p.headend.CheckReplacement(p.owner, o.af, o.id, false, true); err != nil {
@@ -159,21 +160,42 @@ func (p *PluginOps) finishForwardingLocked() error {
 	return &RoutesWaitingError{Declared: len(p.forward.desired.routes), Waiting: int(p.waiting.Load()), Err: err}
 }
 
-func (p *PluginOps) behindBarrier(r AdvertisedRoute, owned sidLayouts) (AdvertisedRoute, bool) {
-	h, ok := p.advertise.liveRoute(p.owner, r.key())
-	if !ok || h.id() != r.id() {
-		return r, false
+// A changed route can keep its old value across additions. A replacement
+// of an installed value is just as destructive as removing the key. Check
+// the ordinary group and the entries inherited from earlier registrations.
+func (p *PluginOps) replacesForwardingLocked(g *groupTxn, d compositionDesired) bool {
+	next := g.next[""]
+	for key := range g.next {
+		old := p.groups.groups[key]
+		if old == nil {
+			continue
+		}
+		for k, entry := range old.headends {
+			if next == nil {
+				return true
+			}
+			if replacement, ok := next.headends[k]; !ok || replacement != entry {
+				return true
+			}
+		}
 	}
-	if sameRoute(h, r) {
-		return r, true
+	// After a partial write the previous goal need not describe the maps.
+	if p.groups.unsure || p.serviceEntries < 0 {
+		return true
 	}
-	if p.forward.pruned || !reflect.DeepEqual(h.RouteTargets, r.RouteTargets) || !owned.allows(h) {
-		return r, false
+	if p.serviceEntries == 0 {
+		return false
 	}
-	return h, true
+	// A pending goal describes requested service values, not necessarily
+	// the ones installed. Even the same goal can still overwrite them.
+	if p.forward == nil || p.forwardPending.Load() || p.forward.abandoned {
+		return true
+	}
+	return !reflect.DeepEqual(p.forward.desired.uplinks, d.uplinks) || !reflect.DeepEqual(p.forward.desired.peers, d.peers)
 }
 
 func (p *PluginOps) forwardingAppliedLocked(goal *forwardingGoal) {
+	goal.destructive = false
 	if !p.inheritedGoal() {
 		p.keptServices = nil
 	} else {
@@ -203,32 +225,8 @@ func (p *PluginOps) forwardingAppliedLocked(goal *forwardingGoal) {
 	}
 }
 
-func (goal *forwardingGoal) notePrune(old *outputGroup) {
-	if old == nil || goal.pruned {
-		return
-	}
-	for key := range old.headends {
-		if kind, kept := goal.reserved[key]; !kept || kind == "gate" {
-			goal.pruned = true
-			return
-		}
-	}
-}
-
 func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
 	d := goal.desired
-	// A failed addition alone cannot invalidate the old route. A service
-	// prune or a group replacement that drops keys can remove forwarding
-	// even when a later write fails.
-	if p.serviceEntries != 0 {
-		n, err := p.services.combinedCount(p.owner, d)
-		if err != nil {
-			return err
-		}
-		if n > d.serviceCount {
-			goal.pruned = true
-		}
-	}
 	p.serviceEntries = -1
 	if err := p.services.prune(p.owner, d.uplinks, d.peers); err != nil {
 		return err
@@ -315,7 +313,7 @@ func (p *PluginOps) refreshForwardingLocked() error {
 	if reflect.DeepEqual(old, d) && (!p.forwardPending.Load() || !p.inheritedGoal()) {
 		return nil
 	}
-	next := &forwardingGoal{txn: goal.txn, desired: d, pruned: goal.pruned}
+	next := &forwardingGoal{txn: goal.txn, desired: d, destructive: goal.destructive}
 	if err = p.checkForwardingLocked(next); err != nil {
 		p.forwardPending.Store(true)
 		return err

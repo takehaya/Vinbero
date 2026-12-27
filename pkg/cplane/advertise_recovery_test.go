@@ -212,3 +212,62 @@ func (p *PluginOps) withdrawalsPending() bool {
 	}
 	return false
 }
+
+func TestEarlierCompositionWaitsForAFailedIndependentMove(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	if err := w.commit(compositionDecl([]string{mP1}, mRoute{mP1, mVRFA, "s1"})); err != nil {
+		t.Fatal(err)
+	}
+	w.p.beginInputReplay()
+	for _, d := range []mDecl{compositionDecl([]string{mP2}), advertiseDecl(mRoute{mP1, mVRFA, "s2"})} {
+		if err := w.commit(d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.wire.failAdv[mP1], w.wire.failWd[mP1] = true, true
+	w.m.publish(w.pl, nil)
+	key := wireKey(mRDA, mP1)
+	if w.wireOf()[key] != w.addr["s1"].String() || w.fwd.v4[mP1] == nil || w.fwd.v4[mP2] != nil {
+		t.Fatalf("lost forwarding behind failed move: wire=%v, forwarding=%v, calls=%v", w.wireOf(), w.forwarding(), w.log.take())
+	}
+	w.heal()
+	allowRouteRetry(w.p)
+	w.p.RetryPending()
+	if w.wireOf()[key] != w.addr["s2"].String() || w.fwd.v4[mP2] == nil || w.fwd.v4[mP1] != nil {
+		t.Fatalf("move incomplete: wire=%v forwarding=%v", w.wireOf(), w.forwarding())
+	}
+}
+
+func TestSupersedingPendingServiceReplacement(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	apply := func(rev uint64, sid, target string) error {
+		c := desiredComposition(rev)
+		c.ForwardingHeadends, c.MupUplinks = nil, nil
+		c.EvpnForwards[0].SrcAddr = target
+		c.BgpAdvertisements = append(c.BgpAdvertisements, w.rawRoute(mRoute{mP1, mVRFA, sid}))
+		return putComposition(w.p, c)
+	}
+	if err := apply(1, "s1", "fd00:c::1"); err != nil {
+		t.Fatal(err)
+	}
+	w.wire.failWd[mP1] = true
+	if err := apply(2, "s2", "fd00:c::3"); !acceptedWaiting(err) {
+		t.Fatalf("expected a blocked withdrawal: %v", err)
+	}
+	w.wire.failWd[mP1] = false
+	w.wire.failAdv[mP1] = true
+	if err := apply(3, "s2", "fd00:c::3"); !acceptedWaiting(err) {
+		t.Fatalf("expected a blocked update: %v", err)
+	}
+	if got := w.wireOf(); len(got) != 0 {
+		t.Fatalf("old route survived a service overwrite: %v", got)
+	}
+	w.heal()
+	allowRouteRetry(w.p)
+	w.p.RetryPending()
+	if got := w.wireOf(); got[wireKey(mRDA, mP1)] != w.addr["s2"].String() {
+		t.Fatalf("recovery: %v", got)
+	}
+}

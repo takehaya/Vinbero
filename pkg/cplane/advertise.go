@@ -90,6 +90,10 @@ type AdvertisedRoute struct {
 	LargeCommunities    []bgp.LargeCommunity
 	OpaqueNLRI          []byte
 	OpaqueRouteKey      string
+
+	// The grant last known to cover this declaration. The locator can
+	// leave the registry before the operator removes the grant.
+	locatorGrant string
 }
 
 // key identifies the route for leasing and for diffing one declaration

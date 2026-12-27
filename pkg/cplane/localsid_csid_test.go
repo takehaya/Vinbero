@@ -112,11 +112,11 @@ func TestLocalSIDNextAdvertisement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &PluginOps{owner: ownerA, localSIDs: set, behaviors: []uint16{0x8001, 0x002b}}
+	p := &PluginOps{owner: ownerA, caps: testCaps(), routeIntent: &routeIntent{}, localSIDs: set, behaviors: []uint16{0x8001, 0x002b}}
 	r := AdvertisedRoute{Family: bgp.FamilyVPNv4, SRv6SID: got[0].SID.String(), EndpointBehavior: 0x8001}
 	p.guard = NewGuard(Scope{Locators: []string{"usid"}, VRFs: []string{"vpn-a"}}, argumentTestLocators(t), testBindings())
 	r.VRF = "vpn-a"
-	if err := p.checkRouteLocked(r, p.sidSnapshot()); err != nil {
+	if _, state, err := p.routeEligibilityLocked(r, p.sidSnapshot(), nil); state == routeDenied {
 		t.Fatal(err)
 	}
 	if _, err := p.sidSnapshot().bind(r, true, p.behaviors); err == nil {
@@ -131,7 +131,7 @@ func TestLocalSIDNextAdvertisement(t *testing.T) {
 	}
 	for _, code := range []uint16{0, bgp.BehaviorEndDT4, 0x002b} {
 		r.EndpointBehavior = code
-		if err := p.checkRouteLocked(r, p.sidSnapshot()); err == nil {
+		if _, state, _ := p.routeEligibilityLocked(r, p.sidSnapshot(), nil); state != routeDenied {
 			t.Errorf("accepted NEXT declaration with behavior %#x", code)
 		}
 		if _, err := p.sidSnapshot().bind(r, false, p.behaviors); err == nil {
