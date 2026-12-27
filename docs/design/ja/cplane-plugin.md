@@ -1361,7 +1361,8 @@ host は WASM の `_initialize` が終わってから `vinbero_guest_features() 
 Go SDK は `Observe` を設定したときだけ `OBSERVATION` の bit (1024) を立てて返します。
 ABI を直接実装する plugin も、この任意の export で同じ bit を返せば通知を受け取れます。
 host は `input_features` で同じ bit を返します。
-どちらかがこの bit を返さない場合も ABI 1 のまま動作し、観測の event は届きません。
+観測の grant を指定しなければ、どちらかがこの bit を返さない場合も ABI 1 のまま動作します。その場合、観測の event は届きません。
+`self` には capability の追加や operator による設定は不要です。
 `self` の購読には capability の追加や operator による設定は不要です。
 
 `PluginEvent.observation` には `PluginObservation` が入ります。
@@ -1404,7 +1405,69 @@ host は sequence 番号の最大値が入るだけの領域を確保します�
 開始の印だけを受け取った guest が終了の印を待ち続けるのを防ぐためです。
 1 件の event が guest の buffer の上限を超える場合、host は text を省いて state と reason を送ります。それでも収まらない場合はログに記録してその 1 件を飛ばします。
 
-### plugin の公開値を読む
+## ローカルのサービスを観測する
+
+plugin は、サービス用の link が down になったら anycast のアドレスを撤回できます。
+`--observe link:svc0` で link の観測を、`--advertise-prefix 2001:db8:10::1/128` でそのアドレスの広告を許可します。
+登録方法と結果の確認手順は [anycast の例](../../../sdk/examples/cplane-anycast/README.ja.md) を参照してください。
+
+`--observe` を繰り返すと、1 つの plugin で host の状態とほかの plugin の公開値を同時に観測できます。
+いずれの grant にも観測に対応した guest が必要です。buffer は host の状態だけなら 1,024 byte 以上、公開値も読む場合は 4,608 byte 以上にします。
+host は通知を受け取ると、どの key を読み直すかを決めます。
+plugin は topic ごとに表を持ち、key に対応する 1 件を更新または削除します。
+
+| grant | key | 値があるときの内容 |
+|---|---|---|
+| `link:svc[0-9]` | `svc3` などの interface 名 | `PluginLinkState` に Linux の稼働状態と ifindex が入る。down でも値がある |
+| `route:blue:192.0.2.0/24` | `blue:192.0.2.0/24` | `PluginKernelRoute` に、prefix が完全一致する unicast 経路のうち metric が最小の経路の gateway、protocol 番号、metric が入る。main table には `global` を指定する |
+| `peer:2001:db8::2` | neighbor のアドレス | `PluginPeerState` に `established` などの session の状態が入る |
+| `plugin:edge` | `edge` が公開した key のバイト列 | その key に対応する値のバイト列。ローカルのサービスとは独立して変化する |
+
+interface 名はそのまま指定するか、数字 1 桁ごとに `[0-9]` を使います。
+prefix と neighbor のアドレスは正規形で書きます。
+範囲の定まらない wildcard やアドレスを指定しない peer の grant では key 数に上限を設けられません。
+host は登録時に `link`、`route`、`peer` で許可する key を合計します。
+同じ topic 内の重複は除き、まだ存在しない key も数えます。
+[`max_observed_keys`](configuration.md#settingscplane_plugins) の既定値は 1 登録あたり 1,024 件で、これより少ない値に設定できます。
+
+daemon は通知に対応する key を 100 ms に 1 回まで読み直し、その key を観測するすべての plugin で結果を共有します。
+Linux は経路の通知を出さずに経路を削除したり、next hop を再び使えるようにしたりすることがあります。
+link、IPv4 アドレス、next hop object のいずれかが変わると、daemon が観測中の経路をすべて調べ、変更が落ち着いてからもう一度調べます。
+daemon は key を順に読み、guest の batch に収まる範囲で変化をまとめて渡します。
+次に読み取るまでに元に戻った変化は届かないことがあります。
+読み直す peer が 8 件以下なら、daemon はアドレスごとに GoBGP に問い合わせます。IPv4 アドレスが見つからないときは IPv4 射影アドレスでも調べます。
+9 件以上なら、1 秒に 1 回まで peer の一覧を取得します。それまでの変化は次の読み取りでまとめて確認します。
+
+kernel は宛先だけで経路を検索し、dead 状態の next hop を飛ばします。特定の IPv4 TOS や IPv6 送信元 prefix に限って使う経路は対象外です。
+`net.ipv4.nexthop_compat_mode=0` のとき、Linux は next hop object を使う経路の情報に gateway を含めません。IPv6 でも gateway の欄は空になります。
+観測中の prefix より長い prefix が検索に一致すると、検索結果だけでは経路の有無を判定できません。
+例えば、観測中の `192.0.2.0/24` があっても、`192.0.2.0` の検索では `192.0.2.0/25` が返ることがあります。
+default 経路でも、同じ prefix に `throw` 経路があると unicast 経路が検索結果に出ないことがあります。
+このときはネットワークに到達できないというエラーが返ったり、別の table の経路が返ったりするので、どちらの場合も経路がないとは判断できません。
+このように判定できなかった prefix は、daemon が table ごとに 1 秒に 1 回まで dump を取ってまとめて調べます。
+対象は unicast 経路だけです。
+dump を待っている間は、その prefix の通知が新たに届いたときだけ検索し直します。
+
+新しい instance で key がないことを理由に撤回するときは、許可された topic ごとに `END_OF_REPLAY` を待ちます。
+host は BGP と host の各 topic の最初の replay が終わるまで宣言を預かります。宣言を公開してから `self` の配信とほかの plugin の公開値の購読を始めます。
+前の出力を保持する期限は変わりません。
+worker は BGP の batch の合間に観測値を取り出し、同じ key には最後の変化だけを残します。
+link、route、peer の replay 中に値が変わっても、worker は snapshot を最後まで送り、`END_OF_REPLAY` の後で key ごとに最新の変化を渡します。
+netlink の再接続時は kernel から link と経路を読み直します。
+観測の key は GROUPS の source handle には使えません。
+
+広告には `advertise` capability も必要です。
+複数の IPv6 prefix を許可するときは `--advertise-prefix` を繰り返します。
+許可は指定した prefix に限り、より長い prefix の広告や SID の確保には及びません。
+登録済みの locator や別の plugin に個別に許可した prefix と重なると、daemon は登録を拒否します。
+復元に失敗した plugin が保持する grant も照合の対象です。
+新しく locator を登録するときも既存の grant と照合します。
+登録済みの locator の prefix を広告中でも、その配下に別の locator を登録できます。元の locator を削除すると、経路の撤回が済むまでその prefix は確保されたままです。
+再登録で scope を狭めると、許可を失った経路は撤回されます。
+撤回に失敗した場合は、plugin が停止、再起動しても、BGP speaker が撤回を確認するまで daemon はその prefix を確保しておきます。
+どちらの grant も `vinbero plugin cplane stats` で確認できます。
+
+## plugin の公開値を読む
 
 `vinbero plugin cplane publications --name edge` で、`edge` が最後に宣言した公開値をまとめて読めます。
 たとえば native controller が有効なら、独自の behavior の例を登録して、その plugin が経路の view に持つ path の数を調べられます。
@@ -1458,7 +1521,7 @@ graceful restart を含め、daemon の再起動をまたいで残るのは登�
 起動時には、読み手を起動する前に、保存したすべての公開元を `pending` にします。
 登録に失敗した公開元は `absent` になります。
 
-各観測には `publication_state` が入ります。
+`plugin:` の各観測には `publication_state` が入ります。
 更新では `publication_key` と `value` を byte 列として読み、`removed` が true ならその key を消します。
 replay と replay の間に届くのは、購読を許した topic の変更分だけです。
 1 つの topic が持てる key は 65,536 件までです。
@@ -1518,7 +1581,7 @@ object 単位の性質なので、この形は表現できません。
 | `local_sid` | locator 名の集合 | 宣言が locator 名を持ち、割り当ては `pkg/locator` が管理する |
 | `local_sid` の decap_vrf | VRF 名の集合 | plugin dispatch の built-in decap を許可済み VRF へ縛る (advertise と同じ集合) |
 | advertise の vpnv4 と vpnv6 | VRF 名の集合 | RD と RT を binding から導出する |
-| advertise の ipv6_unicast | 許可された locator の配下 | plugin がここで広告する正当なものは自分の SID である |
+| advertise の ipv6_unicast | 許可された locator の配下、または `advertise_prefixes` のいずれかに完全一致 | 個別に許可すると locator の外のサービス用アドレスも広告できる |
 | `headend` | trigger prefix の list。global VRF 以外は VRF 名の集合 (advertise と同じ集合) | prefix には縛れる名前が存在しない。VRF は宣言が名前を持つ |
 
 加えて、plugin が所有する PROG_ARRAY slot を宣言します。headend は v4 と v6 の

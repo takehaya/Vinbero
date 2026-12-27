@@ -496,6 +496,14 @@ func TestHeadendPathsStoredGrant(t *testing.T) {
 	if err := validateManifestVersion(reg.Name, m); err == nil {
 		t.Fatal("accepted grant from a pre-probe manifest")
 	}
+	reg.Scope.Observe = []string{"link:svc0"}
+	if err := s.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.List()
+	if err != nil || len(got) != 1 || !slices.Equal(got[0].Scope.ProbeDestinations, scope.ProbeDestinations) || !slices.Equal(got[0].Scope.Observe, reg.Scope.Observe) {
+		t.Fatal("lost probe or host grant in a mixed registration", err)
+	}
 }
 
 func TestHeadendPathsUnregisteredInventory(t *testing.T) {

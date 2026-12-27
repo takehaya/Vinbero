@@ -44,7 +44,6 @@ func cplaneSubcommand() *cli.Command {
 					&cli.StringFlag{Name: "wasm", Usage: "Use a WebAssembly module instead of native (exclusive with --native and --native-version)"},
 					&cli.StringFlag{Name: "native", Usage: "Statically linked native implementation ID (defaults to --name)"},
 					&cli.StringFlag{Name: "native-version", Usage: "Exact native implementation version (defaults to the daemon's catalog version)"},
-					&cli.StringSliceFlag{Name: "observe", Usage: "Receive publications from plugin:<name> (repeatable)"},
 					&cli.StringFlag{Name: "input-policy", Usage: "JSON input context grants and explicit delegation (input API v1)"},
 					&cli.StringFlag{Name: "config", Usage: "Path to the operator config blob handed to the module (optional)"},
 					&cli.StringSliceFlag{Name: "family", Usage: "BGP family to deliver (repeatable). Omit for the default families plus ls if explicitly granted by peer. ipv4_unicast is negotiated with peers only and is refused"},
@@ -99,6 +98,12 @@ func cplaneSubcommand() *cli.Command {
 					&cli.StringSliceFlag{
 						Name:  "opaque-family",
 						Usage: "Operator-defined opaque BGP family name this plugin may originate (repeatable)",
+					},
+					&cli.StringSliceFlag{
+						Name: "advertise-prefix", Usage: "Exact IPv6 prefix outside locator space (repeatable)",
+					},
+					&cli.StringSliceFlag{
+						Name: "observe", Usage: "link:<pattern>, route:<vrf>:<prefix>, peer:<address> for BGP session state or plugin:<name> (repeatable)",
 					},
 					&cli.StringSliceFlag{Name: "map", Usage: "Private XDP map, e.g. headend_v4:16/backends (repeatable)"},
 					&cli.StringSliceFlag{Name: "sr-policy-color", Usage: "Node-wide color or inclusive range, e.g. 100-199 (repeatable)"},
@@ -288,7 +293,7 @@ func hasCplaneScope(s *v1.CplanePluginScope) bool {
 	return len(s.GetLocators()) > 0 || len(s.GetVrfs()) > 0 || len(s.GetHeadendPrefixes()) > 0 ||
 		len(s.GetHeadendV4Slots()) > 0 || len(s.GetHeadendV6Slots()) > 0 || len(s.GetEndpointSlots()) > 0 ||
 		len(s.GetPrefixSidSubSubTlvs()) > 0 || len(s.GetLargeCommunityAdmins()) > 0 ||
-		len(s.GetObserve()) > 0 || len(s.GetOpaqueFamilies()) > 0 || len(s.GetProbeDestinations()) > 0 ||
+		len(s.GetAdvertisePrefixes()) > 0 || len(s.GetObserve()) > 0 || len(s.GetOpaqueFamilies()) > 0 || len(s.GetProbeDestinations()) > 0 ||
 		len(s.GetSrPolicyColors()) > 0 || len(s.GetSrPolicyEndpoints()) > 0 || s.GetSrPolicyMaxPreference() != 0 || len(s.GetMaps()) > 0
 }
 
@@ -319,7 +324,6 @@ func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
 	}
 	return &v1.CplanePluginScope{
 		Maps:                  c.StringSlice("map"),
-		Observe:               c.StringSlice("observe"),
 		SrPolicyColors:        c.StringSlice("sr-policy-color"),
 		SrPolicyEndpoints:     c.StringSlice("sr-policy-endpoint"),
 		SrPolicyMaxPreference: uint32(pref),
@@ -333,6 +337,8 @@ func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
 		PrefixSidSubSubTlvs:   subSubTLVs,
 		LargeCommunityAdmins:  lcAdmins,
 		OpaqueFamilies:        c.StringSlice("opaque-family"),
+		AdvertisePrefixes:     c.StringSlice("advertise-prefix"),
+		Observe:               c.StringSlice("observe"),
 	}, nil
 }
 
@@ -351,12 +357,12 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 	fmt.Println()
 	fmt.Println("Scopes:")
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS\tOPAQUE FAMILIES\tSR COLORS\tSR ENDPOINTS\tSR MAX PREF\tPROBE DESTINATIONS\tMAPS\tOBSERVE"); err != nil {
+	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS\tOPAQUE FAMILIES\tADVERTISE PREFIXES\tOBSERVE\tSR COLORS\tSR ENDPOINTS\tSR MAX PREF\tPROBE DESTINATIONS\tMAPS"); err != nil {
 		return err
 	}
 	for _, p := range scoped {
 		s := p.GetScope()
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
 			p.GetName(),
 			joinOrDash(s.GetLocators()),
 			joinOrDash(s.GetVrfs()),
@@ -366,7 +372,7 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 			joinOrDash(formatSlots(s.GetEndpointSlots())),
 			joinOrDash(formatSlots(s.GetPrefixSidSubSubTlvs())),
 			joinOrDash(formatSlots(s.GetLargeCommunityAdmins())),
-			joinOrDash(s.GetOpaqueFamilies()), joinOrDash(s.GetSrPolicyColors()), joinOrDash(s.GetSrPolicyEndpoints()), s.GetSrPolicyMaxPreference(), joinOrDash(s.GetProbeDestinations()), joinOrDash(s.GetMaps()), joinOrDash(s.GetObserve())); err != nil {
+			joinOrDash(s.GetOpaqueFamilies()), joinOrDash(s.GetAdvertisePrefixes()), joinOrDash(s.GetObserve()), joinOrDash(s.GetSrPolicyColors()), joinOrDash(s.GetSrPolicyEndpoints()), s.GetSrPolicyMaxPreference(), joinOrDash(s.GetProbeDestinations()), joinOrDash(s.GetMaps())); err != nil {
 			return err
 		}
 	}

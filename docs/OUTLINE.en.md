@@ -63,6 +63,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [EVPN static MAC gated by IMET](sdk/examples/cplane-evpn-imet/README.md) | Permit an RT2 static MAC only while an RT3 IMET route is present
 - [MUP route composition](sdk/examples/cplane-route-composition/README.md) | The mupcontroller shared by the native and WASM backends
 - [Service chain failover](sdk/examples/cplane-service-chain/README.md) | Probe two paths for one IPv4 prefix
+- [Anycast](sdk/examples/cplane-anycast/README.md) | Announce a service address while a link is up or a kernel route exists
 
 ## Part 4: Kubernetes
 

@@ -3,7 +3,7 @@ package cplane
 import (
 	"maps"
 	"slices"
-	"strings"
+
 	"sync/atomic"
 	"time"
 
@@ -37,7 +37,7 @@ type publicationFeed struct {
 }
 
 func (m *Manager) subscribePublications(p *plugin) {
-	topics := p.reg.Scope.Observe
+	_, topics := p.reg.Scope.observationSources()
 	if len(topics) == 0 {
 		return
 	}
@@ -53,8 +53,7 @@ func (m *Manager) subscribePublications(p *plugin) {
 	if b.readers == nil {
 		b.readers = map[string]map[*publicationFeed]bool{}
 	}
-	for _, topic := range topics {
-		name := strings.TrimPrefix(topic, "plugin:")
+	for _, name := range topics {
 		if b.readers[name] == nil {
 			b.readers[name] = map[*publicationFeed]bool{}
 		}
@@ -73,8 +72,8 @@ func (b *publicationBook) unsubscribe(p *plugin) {
 	}
 	f.closed = true
 	p.feed = nil
-	for _, topic := range p.reg.Scope.Observe {
-		name := strings.TrimPrefix(topic, "plugin:")
+	_, topics := p.reg.Scope.observationSources()
+	for _, name := range topics {
 		delete(b.readers[name], f)
 		if len(b.readers[name]) == 0 {
 			delete(b.readers, name)

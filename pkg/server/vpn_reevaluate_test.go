@@ -204,3 +204,25 @@ func TestSourceLocatorHooksPassThrough(t *testing.T) {
 		}
 	}
 }
+
+func TestLocatorServiceRemovalGuard(t *testing.T) {
+	var calls []string
+	srv := NewLocatorServer(nil, nil, func(name string, force bool) error {
+		calls = append(calls, "delete "+name)
+		if name == "held" {
+			return errors.New("still in use")
+		}
+		return nil
+	})
+	srv.withRemoval = func(fn func() error) error {
+		calls = append(calls, "lock")
+		defer func() { calls = append(calls, "unlock") }()
+		return fn()
+	}
+	srv.changed = func(name string) { calls = append(calls, "reconcile "+name) }
+	_, err := srv.LocatorDelete(t.Context(), connect.NewRequest(&v1.LocatorDeleteRequest{Names: []string{"held", "free"}}))
+	want := []string{"lock", "delete held", "unlock", "lock", "delete free", "reconcile free", "unlock"}
+	if err != nil || !slices.Equal(calls, want) {
+		t.Fatalf("deletion order %v, error %v", calls, err)
+	}
+}

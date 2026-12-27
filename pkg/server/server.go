@@ -460,6 +460,15 @@ func (s *Server) Setup() {
 	addLocator, delLocator := s.sourceLocatorHooks(sidFunctionServer.AddLocatorAndClaim, sidFunctionServer.DeleteLocatorGuarded, requestReplay)
 	locatorServer := NewLocatorServer(s.locatorMgr, addLocator, delLocator)
 	if s.cplaneMgr != nil {
+		if guard, ok := s.cplaneMgr.(interface {
+			WithLocator(netip.Prefix, func() error) error
+			WithLocatorRemoval(func() error) error
+		}); ok {
+			locatorServer.withRemoval = guard.WithLocatorRemoval
+			locatorServer.add = func(l *locator.Locator) error {
+				return guard.WithLocator(l.Prefix, func() error { return addLocator(l) })
+			}
+		}
 		locatorServer.changed = func(name string) { s.cplaneMgr.ReconcileLocator(context.Background(), name) }
 	}
 	path, handler := vinberov1connect.NewLocatorServiceHandler(locatorServer, limit)

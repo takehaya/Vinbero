@@ -136,6 +136,7 @@ func statsAliasManager(t *testing.T, reader bool) (*Manager, *delegationRecorder
 	m, err := NewManager(ManagerConfig{
 		Maps:        registry,
 		AllowNative: true, Source: src, Headend: f, ForwardingMaps: f, Claims: newFakeClaims(),
+		HostFeed:           NewHostFeed(nil),
 		ResolveMUPInstance: func(string) (uint32, error) { return 7, nil },
 		ResolveInputTarget: func(bgp.RouteEvent) (string, uint16, bool) { return "tenant", 0, true },
 	})
@@ -160,13 +161,14 @@ func statsAliasManager(t *testing.T, reader bool) (*Manager, *delegationRecorder
 	reg.Scope.LargeCommunityAdmins = []uint32{65000}
 	reg.Scope.OpaqueFamilies = []string{"custom"}
 	reg.Scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+	reg.Scope.AdvertisePrefixes = []string{anycastPrefix}
 	reg.Scope.SRPolicyColors = []string{"128-130"}
 	reg.Scope.SRPolicyEndpoints = []string{"2001:db8::/64"}
 	reg.Scope.SRPolicyMaxPreference = 120
 	if reader {
 		reg.NativeID = "custom-behavior"
 		reg.Config = []byte(`{"schema_version":1,"routing":{"headend_source":"fd00:feed::1","behavior":32769}}`)
-		reg.Scope.Observe = []string{"plugin:edge"}
+		reg.Scope.Observe = []string{"link:svc0", "plugin:edge"}
 	}
 	if err := m.Register(context.Background(), reg); err != nil {
 		t.Fatal(err)

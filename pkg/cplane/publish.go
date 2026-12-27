@@ -40,12 +40,36 @@ func decodePublications(items []*v1.PluginPublication, limit int) (map[string]st
 	return values, nil
 }
 
+func (s Scope) observationSources() (host, publishers []string) {
+	for _, topic := range s.Observe {
+		if name, ok := strings.CutPrefix(topic, "plugin:"); ok {
+			publishers = append(publishers, name)
+		} else {
+			host = append(host, topic)
+		}
+	}
+	return
+}
+
+func (s Scope) hasPublications() bool {
+	return slices.ContainsFunc(s.Observe, func(t string) bool { return strings.HasPrefix(t, "plugin:") })
+}
+
 func validateTopics(topics []string) error {
 	for _, topic := range topics {
-		name, ok := strings.CutPrefix(topic, "plugin:")
-		if !ok || bpf.ValidatePluginBundleName(name) != nil {
-			return fmt.Errorf("invalid observation topic %q", topic)
+		kind, name, ok := strings.Cut(topic, ":")
+		if ok && name != "" {
+			switch kind {
+			case "link", "peer", "route":
+				continue // HostFeed.filters validates the selector against the host.
+			case "plugin":
+				if bpf.ValidatePluginBundleName(name) == nil {
+					continue
+				}
+			}
 		}
+
+		return fmt.Errorf("invalid observation topic %q", topic)
 	}
 	return nil
 }
@@ -57,8 +81,12 @@ func (s Scope) CheckObservationGuest(limits wasm.Limits, features uint64) error 
 		return nil
 	}
 	// Room for the largest key and value plus the event envelope.
-	if envelopeBufferLimit(Registration{Limits: limits}) < 4608 {
-		return fmt.Errorf("%w: plugin observations require a buffer of at least 4608 bytes", wasm.ErrAdmission)
+	minimum := 1024
+	if s.hasPublications() {
+		minimum = 4608
+	}
+	if envelopeBufferLimit(Registration{Limits: limits}) < minimum {
+		return fmt.Errorf("%w: observations require a buffer of at least %d bytes", wasm.ErrAdmission, minimum)
 	}
 	if features&wasm.FeatureObservation == 0 {
 		return fmt.Errorf("%w: observation grant requires guest observation support", wasm.ErrAdmission)

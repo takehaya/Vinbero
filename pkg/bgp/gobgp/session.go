@@ -45,7 +45,8 @@ import (
 // it while RPC handlers read it, so the pointer must not be touched
 // without the lock. Read it through bgpServer().
 type Session struct {
-	logger *zap.Logger
+	peerObserver atomic.Pointer[peerObserver]
+	logger       *zap.Logger
 
 	srvMu  sync.RWMutex
 	server *gobgpsrv.BgpServer
@@ -586,6 +587,8 @@ func (s *Session) addPeer(ctx context.Context, p bgp.PeerConfig, queueAmbiguous 
 		if err := s.waitPeerAdminState(ctx, srv, resolved, true); err != nil {
 			return s.removeHalfAddedPeerLocked(ctx, srv, key, fmt.Errorf("add peer %s admin state: %w", key, err))
 		}
+		// An administratively down peer may never change state.
+		s.notePeer(resolved)
 	}
 	s.setPeerDescription(key, p.Description)
 	s.logger.Info("BGP peer added",
@@ -751,6 +754,7 @@ func (s *Session) UpdatePeer(ctx context.Context, p bgp.PeerConfig, doSoftResetI
 	}
 	s.trackPeerGroupMember(key, p)
 	s.setPeerDescription(key, p.Description)
+	s.notePeer(afterAddr) // a family change on an idle session need not cause a transition
 	s.logger.Info("BGP peer updated",
 		zap.String("neighbor", afterAddr),
 		zap.String("neighbor_interface", p.NeighborInterface),
@@ -1008,6 +1012,7 @@ func (s *Session) deleteLivePeerLocked(ctx context.Context, srv *gobgpsrv.BgpSer
 	s.forgetDynamicPeerLocked(canonResolved)
 	s.dynMu.Unlock()
 	s.deletePeerDescription(neighbor)
+	s.notePeer(canonResolved)
 	s.deletePeerDescription(canonResolved)
 	if iface != "" {
 		s.deletePeerDescription(iface)

@@ -420,6 +420,15 @@ You can also decode one `self` value with `observe.Decode(ev.Observation.Value)`
 Use `Harness.Observe` to inject a `PluginObservation` in a test.
 `Restart` replays the values still present.
 
+## Reading link, route and peer observations
+
+Check `Grants.Observe` before waiting for a topic.
+For a present key, pass `ev.Observation.Value` to `observe.DecodeLink`, `observe.DecodeRoute` or `observe.DecodePeer` according to `ev.Observation.Topic`.
+`observe.DecodePeer` returns the BGP session state in `PeerState.State`.
+A removal has `Removed` set and no value.
+At a replay start clear only that topic and defer decisions about missing keys until its end.
+The [anycast example](../../examples/cplane-anycast/README.md) reads the exact /128 from `Grants.AdvertisePrefixes` and calls `ApplyAdvertise(nil)` to withdraw it.
+
 ## Maintaining a route view
 
 `RouteView` supports `vpnv4`, `vpnv6` and `ipv6_unicast` prefix routes. It also

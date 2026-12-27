@@ -21,7 +21,6 @@ import (
 func EncodeGrants(caps wasm.Capabilities, families []bgp.Family, behaviors []uint16, scope Scope) ([]byte, error) {
 	msg := &v1.PluginGrants{
 		Maps:                  scope.Maps,
-		Observe:               scope.Observe,
 		SrPolicyColors:        scope.SRPolicyColors,
 		SrPolicyEndpoints:     scope.SRPolicyEndpoints,
 		SrPolicyMaxPreference: scope.SRPolicyMaxPreference,
@@ -37,6 +36,8 @@ func EncodeGrants(caps wasm.Capabilities, families []bgp.Family, behaviors []uin
 		PrefixSidSubSubTlvs:   append([]uint32(nil), scope.PrefixSIDSubSubTLVs...),
 		LargeCommunityAdmins:  append([]uint32(nil), scope.LargeCommunityAdmins...),
 		OpaqueFamilies:        append([]string(nil), scope.OpaqueFamilies...),
+		AdvertisePrefixes:     append([]string(nil), scope.AdvertisePrefixes...),
+		Observe:               append([]string(nil), scope.Observe...),
 	}
 	if caps.Has(wasm.CapSRPolicy) {
 		msg.SrPolicyMaxPreference = scope.maxPreference()

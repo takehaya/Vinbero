@@ -89,6 +89,7 @@ func newApp() *cli.App {
 // BGP or auto-advertise is disabled.
 type bgpComponents struct {
 	pathProber   *prober.Prober
+	hostFeed     *cplane.HostFeed
 	session      *gobgp.Session
 	advertiser   bgp.RouteAdvertiser
 	srPolicyAdv  bgp.SRPolicyController
@@ -116,6 +117,15 @@ type bgpComponents struct {
 	// exporter SIDs are swept with the retained ones, or at start without
 	// graceful restart.
 	installedSIDs *export.InstalledSIDs
+}
+
+func (bc *bgpComponents) connectHostFeed(feed *cplane.HostFeed) {
+	if bc.session == nil {
+		return
+	}
+	bc.hostFeed = feed
+	feed.ReadPeers = bc.session.ObservedPeers
+	feed.WatchPeers = bc.session.SetPeerObserver
 }
 
 func wireBGPMetrics(srv *server.Server, bc *bgpComponents) {
@@ -575,6 +585,7 @@ func buildDaemonCplaneManager(
 	lg *zap.Logger,
 ) (*cplane.Manager, error) {
 	managerConfig := cplane.ManagerConfig{
+		HostFeed:   bc.hostFeed,
 		Maps:       pluginMaps,
 		SRPolicies: bc.applier, SRPolicyPool: cfg.Setting.CplanePlugins.SRPolicyPool,
 		AllowNative:          cfg.Setting.CplanePlugins.NativeEnabled,
@@ -695,6 +706,7 @@ func buildDaemonCplaneManager(
 			MaxLocalSIDs:          cfg.Setting.CplanePlugins.Quotas.MaxLocalSIDs,
 			MaxECMPGroups:         cfg.Setting.CplanePlugins.Quotas.MaxECMPGroups,
 			MaxProbeTargets:       cfg.Setting.CplanePlugins.Quotas.MaxProbeTargets,
+			MaxObservedKeys:       cfg.Setting.CplanePlugins.Quotas.MaxObservedKeys,
 		},
 		DefaultLimits: wasm.Limits{
 			MaxModuleBytes: cfg.Setting.CplanePlugins.Limits.MaxModuleBytes,
@@ -879,8 +891,9 @@ func run(cliCtx *cli.Context) error {
 	// Stopped before vin.Close above closes the maps it writes.
 	stopLocalPrefixes := func() {}
 	defer func() { stopLocalPrefixes() }()
+	feed := cplane.NewHostFeed(vrfBgpMgr.VRF())
 	startLocal := func() error {
-		stop, err := startLocalPrefixes(ctx, vrfBgpMgr.VRF(), vin.GetMapOperations(), lg)
+		stop, err := startLocalPrefixes(ctx, vrfBgpMgr.VRF(), vin.GetMapOperations(), feed, lg)
 		if err != nil {
 			return err
 		}
@@ -931,6 +944,7 @@ func run(cliCtx *cli.Context) error {
 	// bc.sweepRetry is still nil here: the BGP runtime builds and stops its
 	// own). It deletes SIDs, so it stops before the maps close.
 	defer bc.sweepRetry.Stop()
+	bc.connectHostFeed(feed)
 
 	var routeDemux *demux.Demux
 	vpnReplay := makeBGPReplayHook(bc, &routeDemux)

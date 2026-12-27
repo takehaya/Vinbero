@@ -62,6 +62,7 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [IMET で条件付ける EVPN static MAC](sdk/examples/cplane-evpn-imet/README.ja.md) | RT3 IMET がある間だけ RT2 の static MAC を許可する
 - [MUP の経路合成](sdk/examples/cplane-route-composition/README.ja.md) | native と WASM で共有する mupcontroller
 - [service chain の切り替え](sdk/examples/cplane-service-chain/README.ja.md) | 1 つの IPv4 prefix の 2 本の path を監視する
+- [Anycast](sdk/examples/cplane-anycast/README.ja.md) | link が up の間、または kernel に経路がある間だけサービスのアドレスを広告する
 
 ## Part 4: Kubernetes
 

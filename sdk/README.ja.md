@@ -404,6 +404,7 @@ TinyGo は、より小さい artifact を作る選択肢として残っていま
 | 例 | 目的 |
 | --- | --- |
 | [BGP observer](examples/cplane-bgp-observer/README.ja.md) | 書き込みの capability なしで、受信した GoBGP の path を読む |
+| [Anycast](examples/cplane-anycast/README.ja.md) | link または kernel の経路を見て、locator の外の IPv6 /128 を広告するかどうかを決める |
 | [独自 behavior](examples/cplane-custom-behavior/README.ja.md) | behavior を claim し、local SID を確保し、経路を広告し、headend の状態を宣言する |
 | [Color steering](examples/cplane-color-steer/README.ja.md) | IPv6 の locator 経路から SR Policy の candidate を選ぶ |
 | [JSON で設定する Cplane と Dplane](examples/cplane-custom-cdplane-behavior/README.ja.md) | 外側の source prefix の policy を設定し、その service SID を広告し、同じ JSON で native か WASM を使う |

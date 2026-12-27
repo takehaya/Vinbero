@@ -362,7 +362,14 @@ cplane-service-chain: ## Build the primary and backup service chain example
 # Every wasm module the controller and native parity tests of pkg/cplane/...
 # load; with VINBERO_CPLANE_PARITY=1 a missing one fails the test.
 .PHONY: cplane-parity-wasm
-cplane-parity-wasm: cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior cplane-opaque-session cplane-color-steer cplane-service-chain cplane-srpce cplane-l4lb ## build every wasm module the cplane parity tests load
+cplane-parity-wasm: cplane-anycast cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior cplane-opaque-session cplane-color-steer cplane-service-chain cplane-srpce cplane-l4lb ## build every wasm module the cplane parity tests load
+
+.PHONY: cplane-anycast
+cplane-anycast: ## Build the anycast WASM controller
+	mkdir -p out
+	cd sdk/examples/cplane-anycast && \
+		GOTOOLCHAIN=go$(CPLANE_ARTIFACT_GO) GOOS=wasip1 GOARCH=wasm $(GOCMD) build -mod=readonly -buildmode=c-shared -trimpath \
+			-buildvcs=false -ldflags="-s -w" -o ../../../out/cplane-anycast.wasm .
 
 .PHONY: cplane-l4lb l4lb
 cplane-l4lb: ## Build the L4 load balancer controller

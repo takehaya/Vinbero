@@ -7,6 +7,7 @@ import (
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
 
+	"github.com/takehaya/vinbero/pkg/cplane"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
 	"github.com/takehaya/vinbero/pkg/vrf"
 )
@@ -20,7 +21,7 @@ import (
 // calls this after the VRFs are restored and before its programs are
 // attached or take over the devices, so they are filled before a packet can
 // read them. stop ends it.
-func startLocalPrefixes(ctx context.Context, vrfs *vrf.Manager, maps netlinkwatch.LocalPrefixMaps, lg *zap.Logger) (stop func(), err error) {
+func startLocalPrefixes(ctx context.Context, vrfs *vrf.Manager, maps netlinkwatch.LocalPrefixMaps, feed *cplane.HostFeed, lg *zap.Logger) (stop func(), err error) {
 	tables := map[uint32][]uint32{unix.RT_TABLE_MAIN: {vrf.GlobalVRFID}, unix.RT_TABLE_LOCAL: {vrf.GlobalVRFID}}
 	for _, v := range vrfs.List() {
 		if v.Device != nil && v.Device.TableID != 0 {
@@ -31,11 +32,13 @@ func startLocalPrefixes(ctx context.Context, vrfs *vrf.Manager, maps netlinkwatc
 	if err != nil {
 		return nil, fmt.Errorf("watch the local prefixes of the VRFs: %w", err)
 	}
+	feed.WatchKernel = w.SetObserver
 	// A VRF device attached between the listing above and the observer is
 	// in the tables it returns (Track of a table already followed does
 	// nothing). None is detached in between: the RPC server, which deletes
 	// VRFs, starts later.
-	now := vrfs.SetTableObserver(func(table, vrfID uint32, present bool) {
+	now := vrfs.SetNamedTableObserver(func(name string, table, vrfID uint32, present bool) {
+		feed.TableChanged(name)
 		if present {
 			w.Track(table, vrfID)
 		} else {

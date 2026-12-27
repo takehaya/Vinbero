@@ -24,6 +24,7 @@ import (
 //
 // Zero means the default; a negative value means unbounded, which is a
 // deliberate escape hatch rather than a value anyone should reach for.
+// Observations always have a hard limit of 1,024 host keys per registration.
 type Quotas struct {
 	MaxMapEntries         int
 	MaxPublications       int
@@ -41,6 +42,7 @@ type Quotas struct {
 	MaxLocalSIDs    int
 	MaxECMPGroups   int
 	MaxProbeTargets int
+	MaxObservedKeys int
 }
 
 // DefaultQuotas are generous enough that an ordinary plugin never meets
@@ -55,6 +57,7 @@ func DefaultQuotas() Quotas {
 		MaxAdvertisedRoutes:   4096,
 		MaxLocalSIDs:          256,
 		MaxECMPGroups:         256, MaxProbeTargets: 256,
+		MaxObservedKeys: 1024,
 	}
 }
 
@@ -84,6 +87,9 @@ func (q Quotas) withDefaults() Quotas {
 	}
 	if q.MaxProbeTargets == 0 {
 		q.MaxProbeTargets = d.MaxProbeTargets
+	}
+	if q.MaxObservedKeys <= 0 || q.MaxObservedKeys > d.MaxObservedKeys {
+		q.MaxObservedKeys = d.MaxObservedKeys
 	}
 	return q
 }

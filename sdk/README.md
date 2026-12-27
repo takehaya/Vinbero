@@ -450,6 +450,7 @@ Choose a worked example by the policy being implemented:
 | Example | Purpose |
 | --- | --- |
 | [BGP observer](examples/cplane-bgp-observer/README.md) | Read received GoBGP paths without write capabilities |
+| [Anycast](examples/cplane-anycast/README.md) | Use a link or kernel route to decide when to advertise an IPv6 /128 outside the locators |
 | [Custom behavior](examples/cplane-custom-behavior/README.md) | Claim a behavior, allocate local SIDs, advertise routes, and declare headend state |
 | [Color steering](examples/cplane-color-steer/README.md) | Select SR Policy candidates from IPv6 locator routes |
 | [JSON-configured Cplane and Dplane](examples/cplane-custom-cdplane-behavior/README.md) | Configure an outer source-prefix policy, advertise its service SID, and use native or WASM with the same JSON |
