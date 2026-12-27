@@ -300,16 +300,13 @@ func TestSRPolicyRestart(t *testing.T) {
 				p.restoredHoldOverride = time.Millisecond
 				m.applyMu.Unlock()
 				m.RestartDecided()
-				until := time.Now().Add(3 * time.Second)
-				for time.Now().Before(until) {
+				// The withdrawal reduces the count before the new SID is written.
+				key := bgp.SRPolicyKey{Color: 100, Endpoint: netip.MustParseAddr(c.Endpoint), Distinguisher: id}
+				waitFor(t, "the deferred SID after the restart deadline", func() bool {
 					w.mu.Lock()
-					n := len(w.live)
-					w.mu.Unlock()
-					if n == 2 {
-						break
-					}
-					time.Sleep(time.Millisecond)
-				}
+					defer w.mu.Unlock()
+					return len(w.live) == 2 && w.live[key].String() == "fd00::2"
+				})
 			} else {
 				worker := m.plugins[r.Name].worker
 				worker.liveQueued.Add(1)
@@ -399,7 +396,7 @@ func TestSRPolicyFailedRemovalConsumesQuota(t *testing.T) {
 }
 
 func TestSRPolicyInputTrapAndLoss(t *testing.T) {
-	for _, loss := range []v1.CplaneInputLoss{v1.CplaneInputLoss_CPLANE_INPUT_LOSS_STRICT, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP} {
+	for _, loss := range []v1.CplaneInputLoss{v1.CplaneInputLoss_CPLANE_INPUT_LOSS_STRICT, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_REMOVE} {
 		t.Run(loss.String(), func(t *testing.T) {
 			m, w := policyManager(t, nil, false, 0)
 			r := policyReg(t)
@@ -414,6 +411,11 @@ func TestSRPolicyInputTrapAndLoss(t *testing.T) {
 			w.check(t, 1, "fd00::1")
 			if err := p.failInputSparing("trap"); err != nil {
 				t.Fatal(err)
+			}
+			w.check(t, 1, "fd00::1")
+			p.BeginInstance()
+			if wait := p.retryPolicies(); wait != 0 {
+				t.Fatalf("trap restart set a takeover deadline: %v", wait)
 			}
 			w.check(t, 1, "fd00::1")
 			p = policyRegister(t, m, r)

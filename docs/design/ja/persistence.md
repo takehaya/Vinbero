@@ -574,6 +574,7 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 
 SR Policy の権限を与えた登録には manifest version 5 を使います。
 host は設定済みの candidate が変わるたびに保存します。
+graceful restart で書き込みに失敗しても、保留が解けるか権限を取り消すまで、有効な candidate は保存したままにします。
 quota を引き下げて保存した集合が収まらなくなった場合、形式が不正な場合、または scope の外にある場合、host はその集合の復元を見送り、plugin を起動します。
 plugin は新しい集合を宣言できます。
 

@@ -163,7 +163,8 @@ func (p *PluginOps) failInput(reason string) error {
 // failInputSparing fails the input for a trap: under keep or remove the
 // outputs that name no source are removed, and the groups naming one are
 // affected from now (sourceTracker.affectAll) and restated by the restart's
-// replay. Under strict, every output is removed.
+// replay. Strict also removes those groups. A recoverable trap alone
+// leaves the registration's SR Policy set in place in all three modes.
 func (p *PluginOps) failInputSparing(reason string) error {
 	p.mu.Lock()
 	p.trapPending = p.strictInputs

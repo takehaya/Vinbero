@@ -574,7 +574,8 @@ Devices attached at runtime with `vinbero device attach` are recorded in `device
 ## Plugin SR Policy candidates
 
 A registration with SR Policy grants uses manifest version 5.
-The host saves the installed candidates when they change.
+The host saves installed candidates when they change.
+If a write fails during graceful restart, the host keeps the valid candidate on disk until the hold ends or the grant is revoked.
 If a reduced quota no longer covers the stored set, or the set is invalid or outside the grant, the host skips it and starts the plugin.
 The plugin can submit a new set.
 

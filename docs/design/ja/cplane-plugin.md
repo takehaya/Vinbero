@@ -378,7 +378,9 @@ apply kind 7 は、この plugin の candidate を一括で置き換えます。
 endpoint と SID には global scope の unicast address を使います。
 key の重複、list の形式の誤り、scope 外の値、plugin ごとの quota 超過があると、host は宣言全体を拒否します。
 空の集合で全件を撤去できます。
-trap の後は最後に受け入れた集合を残して replay します。
+trap からの復旧で instance を作り直すときは、最後に受け入れた集合を残して replay します。
+同じ名前で登録し直すと、新しい scope に収まる candidate は、新しい登録の宣言を初めて受け入れるか、引継ぎの期限が来るまで残します。
+同じ集合を宣言しても map は書き直しません。宣言を拒否した場合、期限は変わりません。
 入力の喪失に伴う掃除や登録の解除では candidate を撤去します。
 再起動時の保留は[永続化](persistence.md)を参照してください。
 
@@ -821,13 +823,15 @@ replay が届く前の group は trap の時点から影響を受けたものと
 挙げない出力の削除が一時的に失敗しても、instance は再起動し、公開の前に削除を
 再試行します。再起動回数が上限を超えて plugin が停止するときは、厳格な喪失として
 すべての出力を消し、停止の原因になった失敗を入力障害として記録します。`STRICT`
-では、最初の trap からすべての出力を消します。
+では、最初の trap で group を含むすべての出力を消します。
+ただし、どの設定でも SR Policy は登録ごとに宣言を保持するため、instance を作り直すだけなら残します。
 
 登録の更新では、`KEEP`、`REMOVE`、`STRICT` のいずれも、新しい instance が前の
 instance の出力を引き継ぐか、新しい instance が宣言し終えるまで host が前の出力を
 残します ([動いている plugin の再登録](#動いている-plugin-の再登録))。判定の時点で、
 前の instance に、回復していない入力の喪失、trap、終わっていない削除のどれかが
-あれば、新しい instance は出力を全部消します。
+あれば、新しい instance は前の出力を消します。
+ただし、復旧できる trap だけなら登録の宣言は有効なので、SR Policy は新しい宣言を受け入れるか引継ぎの期限が来るまで残します。
 出力を group ごと引き継いだときは、判定の後で前の instance に届いた drop や trap や
 未実行の配送を、その時点で稼働している世代の厳格な入力喪失として扱い、出力を
 全部消します。
@@ -935,7 +939,7 @@ replay の間も出力を残せます。どの出力を残すかは、何が変�
 
 - 設定 (byte 単位)、input policy、family、behavior、capability、scope、制限がすべて同じで、
   前の instance が入力の処理と宣言の適用を終えていれば、新しい instance は group とその
-  source を引き継ぎます。この場合、引き継いだ出力に期限はありません。
+  source を引き継ぎます。この group に期限はありません。
 - それ以外では、新しい登録が許す出力を host が残し、そのうちどれが残るかは新しい
   instance の宣言で決まります。設定、scope、capability、behavior、制限のどれかを変えた
   ときが、これに当たります。何も変えなくても、host が前の instance のために受けた event を
@@ -952,6 +956,7 @@ replay の間も出力を残せます。どの出力を残すかは、何が変�
 | key を持つ group の headend | すべての group を宣言し終えたという知らせ (`groups_complete`) |
 | composition の headend、MUP uplink、EVPN の entry | composition |
 | 広告 | 広告の集合か composition |
+| SR Policy の candidate | host が受け入れた SR Policy の集合。group を引き継ぐ場合も同じ |
 | local SID | local SID の集合 |
 
 - 新しい instance が宣言しない出力は、最初にそれを残した登録から数えた上限で消します。上限は
@@ -994,10 +999,10 @@ replay の間も出力を残せます。どの出力を残すかは、何が変�
   新しい quota は、新しい instance の宣言に適用します。
 - 新しい instance が出力を宣言する前に入力を失ったときは、`on_input_loss` に従います。`KEEP`
   では広告を withdraw し、ほかの出力は引き続き宣言か上限を待ちます。`REMOVE` と `STRICT` では、
-  すぐに消します。
-- 前の instance に、入力障害、回復していない入力の喪失、replay が終わっていない trap、終わって
-  いない削除のどれかがあるときと、前の instance が停止していたときは、何も残しません。登録の
-  時点で owner の出力をすべて消し、新しい instance の replay で書き直します。
+  すぐに消します。入力の喪失で掃除するときは、どの設定でも SR Policy を撤去します。
+- 前の instance が停止していたときや、入力障害、回復していない入力の喪失、終わっていない削除の
+  いずれかがあるときは、登録時に owner の出力を消し、新しい instance の replay で書き直します。
+  trap からの復旧中も同じですが、SR Policy は登録に属するため、引継ぎの期限まで残します。
 - 新しい instance が引き継ぎの前に停止したときも、何も残しません。登録がエラーを返す前に、その owner の
   出力をすべて消します。消せなかったものは、消えるまでやり直します。
 
@@ -2060,9 +2065,9 @@ guest 自身の code と、その plugin 自身の宣言に対する host の処
 apply を含む) は数え続けるので、map が大きい環境では call budget を map の
 規模に見合う値に上げてください。この停止が無かったときは、host での待ちで
 budget を使い切った plugin が instance を失い、input policy の下ではそれで
-転送も保たれませんでした。trap の後 (前述) と同じく、source を挙げない出力が、
-`STRICT` ではすべての出力が、restart の replay が公開するまで削除されるため
-です。budget が除くのは applyMu の待ちだけです。reconcile の中でほかの lock
+転送も保たれませんでした。trap からの復旧時と同じく、source を挙げない出力を消し、
+`STRICT` では group も消します。SR Policy は登録ごとに宣言を保持するため残ります。
+budget が除くのは applyMu の待ちだけです。reconcile の中でほかの lock
 (built-in の applier と共有する headend の writer など) を待つ時間は数えます。
 applyMu が空いたときに budget が尽きていた commit (待ち始めたちょうどそのときに
 時間が尽きたもの) は、自分では何も適用せず、retry のために保持もされません。
@@ -2238,8 +2243,8 @@ built-in に届きません。
 - 同名での再登録は in-place upgrade です。
   新しい instance は同じ owner tag で始め、保持できる既存状態に対して宣言を収束させます。
   権限を狭めると、対象外の状態を撤去します。input policy を持つ plugin で、登録内容が変わらず
-  group とその source を引き継ぐ場合、出力に期限はありません。それ以外では、引き継げる出力を
-  新しい宣言が適用されるまで残します。上限は 5 秒と T_stale の長いほうです。入力障害から
+  group とその source を引き継ぐ場合、group に期限はありません。SR Policy など、
+  ほかの引き継げる出力は新しい宣言を適用するまで残します。上限は 5 秒と T_stale の長いほうです。入力障害から
   回復していない場合は、replay の前にすべての出力を撤去します。
   条件と、何がいつ消えるかは、[動いている plugin の再登録](#動いている-plugin-の再登録) に述べます。
 - 同名の WASM を byte 単位で同じ module と入力 policy、family、behavior、capability、scope、制限で再登録すると、コンパイル結果を再利用します。
