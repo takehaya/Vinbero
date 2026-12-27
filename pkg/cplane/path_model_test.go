@@ -971,12 +971,12 @@ func (m *pathModel) boundary(r *rand.Rand) {
 			}
 		case 3:
 			if m.clock {
-				time.Sleep(time.Until(time.Unix(0, p.pathRetry.Load())) - 1)
+				time.Sleep(time.Until(time.Unix(0, p.pathRetry.Load())) - time.Nanosecond)
 				p.RetryPending()
 				if m.left != 2 {
 					m.t.Fatal("retry before deadline")
 				}
-				time.Sleep(1)
+				time.Sleep(time.Nanosecond)
 				p.RetryPending()
 				if m.left != 1 {
 					m.t.Fatal("missed deadline")
