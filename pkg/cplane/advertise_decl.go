@@ -139,6 +139,10 @@ func (p *PluginOps) checkRouteLocked(r AdvertisedRoute, owned sidLayouts) error 
 func (p *PluginOps) holdAdvertiseDeclLocked(routes []AdvertisedRoute, seq uint64) {
 	if seq != p.advertiseDeclSeq || !p.advertiseDeclHeld.Load() {
 		p.advertiseSIDBound = nil
+		// A new accepted statement starts its own attempts. A refusal
+		// never reaches here and cannot shorten the old statement's delay.
+		p.delays = nil
+		p.backoff = 0
 	}
 	p.stopWatchingLocked()
 	p.advertiseDecl = append([]AdvertisedRoute(nil), routes...)
@@ -311,6 +315,11 @@ func (p *PluginOps) countOwnerWaitsLocked() {
 	keep, capped, _, _ := p.resolveDeclaredLocked(p.advertiseDecl, p.sidSnapshot(), live)
 	winners := onePerKey(keep, live)
 	p.recordRoutesLocked(winners, len(capped)+len(keep)-len(winners))
+	// The scope change can remove the last waiting path. Equal counts
+	// alone would miss an obsolete live value or an outstanding move.
+	if len(live) == len(winners) && p.waiting.Load() == 0 && !p.forwardPending.Load() {
+		p.scheduleLocked(false)
+	}
 }
 
 func (p *PluginOps) prepareOwnerRoutes() {

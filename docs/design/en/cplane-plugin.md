@@ -1315,6 +1315,7 @@ The host leaves unchanged paths on the wire.
 It withdraws every live reference to a departing SID before releasing it.
 After a BGP failure the worker waits at least one second before retrying that operation and doubles the delay up to a minute.
 An unrelated SID change preserves that delay.
+A newly accepted route declaration starts its own attempts. A new registration enforces its scope immediately.
 Releasing a lease wakes the workers waiting for that key.
 A failure on one route allows unrelated routes to proceed.
 The host counts pending work on the accepted declaration once per owner in `pending_declarations`, regardless of the number of routes.

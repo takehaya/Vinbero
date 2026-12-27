@@ -59,10 +59,10 @@ func (p *PluginOps) scheduleLocked(incomplete bool) {
 	p.edits.retry(next)
 }
 
-// Every source, including a synchronous SID release, obeys the same
-// withdrawal deadline. Return the IDs still live so a move cannot create
-// a second path while its old path is stuck.
-func (p *PluginOps) withdrawRoutesLocked(ctx context.Context, keys []string) (int, map[string]bool, error) {
+// A new registration has to enforce its scope immediately. Worker
+// retries and SID releases obey the withdrawal deadline. Return the
+// IDs still live so a move cannot create a second path.
+func (p *PluginOps) withdrawRoutesLocked(ctx context.Context, keys []string, mode routeCheck) (int, map[string]bool, error) {
 	stuck := map[string]bool{}
 	sort.Strings(keys)
 	var errs []error
@@ -74,7 +74,7 @@ func (p *PluginOps) withdrawRoutesLocked(ctx context.Context, keys []string) (in
 		}
 		d := p.delays[key]
 		err := d.err
-		if !d.withdraw || p.routeWake == nil || !time.Now().Before(d.next) {
+		if mode == checkLiveScope || !d.withdraw || p.routeWake == nil || !time.Now().Before(d.next) {
 			err = p.advertise.withdrawOne(ctx, p.owner, key, r)
 			if err == nil {
 				delete(p.delays, key)
@@ -266,7 +266,7 @@ func (a *routePass) withdraw(ctx context.Context) (map[string]bool, error) {
 			stale = append(stale, k)
 		}
 	}
-	_, stuck, err := p.withdrawRoutesLocked(ctx, stale)
+	_, stuck, err := p.withdrawRoutesLocked(ctx, stale, a.mode)
 	return stuck, err
 }
 

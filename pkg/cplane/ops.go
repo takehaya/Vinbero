@@ -2185,7 +2185,7 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 	if err := p.localSIDs.CatchUp(); err != nil {
 		return 0, true, err
 	}
-	removed, err := p.withdrawSIDReferencesExceptLocked(ctx, keep, drop)
+	removed, err := p.withdrawSIDReferencesExceptLocked(ctx, keep, drop, checkLiveScope)
 	if err != nil {
 		return removed, true, err
 	}
@@ -2337,7 +2337,7 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 // entry changes. It applies to live commits, publication retries and authorization
 // pruning. A failed withdrawal leaves every SID intact. Called with applyMu held.
 func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID) (int, error) {
-	return p.withdrawSIDReferencesExceptLocked(ctx, desired, nil)
+	return p.withdrawSIDReferencesExceptLocked(ctx, desired, nil, sidChange)
 }
 
 func (p *PluginOps) retainedAddressesLocked(desired []LocalSID) (map[netip.Addr]struct{}, error) {
@@ -2350,7 +2350,7 @@ func (p *PluginOps) retainedAddressesLocked(desired []LocalSID) (map[netip.Addr]
 // withdrawSIDReferencesExceptLocked is withdrawSIDReferencesLocked that also
 // withdraws the routes naming the draining SIDs in drop, which are about to
 // be removed. Called with applyMu held.
-func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}) (int, error) {
+func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}, mode routeCheck) (int, error) {
 	addresses, err := p.retainedAddressesLocked(desired)
 	if err != nil {
 		return 0, err
@@ -2358,7 +2358,10 @@ func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desir
 	for sid := range drop {
 		delete(addresses, sid)
 	}
-	removed, err := p.withdrawSIDRoutesLocked(ctx, addresses)
+	removed, err := p.withdrawSIDsLocked(ctx, func(sid netip.Addr) bool {
+		_, kept := addresses[sid]
+		return !kept
+	}, p.sidSnapshot(), mode)
 	if err != nil {
 		return removed, err
 	}
@@ -2368,26 +2371,17 @@ func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desir
 	})
 }
 
-// A departing address is a synchronous barrier. Check every live
-// reference, including a previous value left by a failed update. Dropping
-// the corresponding declarations must never discard another key's delay.
-func (p *PluginOps) withdrawSIDRoutesLocked(ctx context.Context, retained map[netip.Addr]struct{}) (int, error) {
-	owned := p.sidSnapshot()
-	return p.withdrawSIDsLocked(ctx, func(sid netip.Addr) bool {
-		_, kept := retained[sid]
-		return !kept
-	}, owned)
-}
-
 func (p *PluginOps) withdrawAddressesLocked(ctx context.Context, drop map[netip.Addr]struct{}) error {
 	if len(drop) == 0 {
 		return nil
 	}
-	_, err := p.withdrawSIDsLocked(ctx, func(sid netip.Addr) bool { _, gone := drop[sid]; return gone }, nil)
+	_, err := p.withdrawSIDsLocked(ctx, func(sid netip.Addr) bool { _, gone := drop[sid]; return gone }, nil, sidChange)
 	return err
 }
 
-func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr) bool, owned sidLayouts) (int, error) {
+// Check every live reference, including a previous value left by a
+// failed update. A departing address cannot wait for the worker.
+func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr) bool, owned sidLayouts, mode routeCheck) (int, error) {
 	if p.advertise == nil {
 		return 0, nil
 	}
@@ -2397,7 +2391,7 @@ func (p *PluginOps) withdrawSIDsLocked(ctx context.Context, drop func(netip.Addr
 			keys = append(keys, r.key())
 		}
 	}
-	n, _, err := p.withdrawRoutesLocked(ctx, keys)
+	n, _, err := p.withdrawRoutesLocked(ctx, keys, mode)
 	if err != nil {
 		if n > 0 {
 			p.edits.retry(1)
