@@ -165,6 +165,7 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool
 			return removed, err
 		}
 	} else {
+		defer p.retirePathsLocked()
 		p.headend.ForgetApplied(p.owner)
 		for _, af := range []AddressFamily{AFv4, AFv6} {
 			pruned, perr := p.pruneFamilyLocked(af)

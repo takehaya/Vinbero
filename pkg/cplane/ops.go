@@ -1568,7 +1568,7 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	} else if refusedForwardingAddition(err) {
 		p.retainFamilyPaths(h, af, resolved[0])
 	}
-	err = errors.Join(err, p.sweepPathsLocked())
+	p.retirePathsLocked()
 	if errors.Is(err, errPathCapacity) {
 		txn.pathCapacity = true
 		p.waitForFamily(af, txn)
@@ -2130,7 +2130,8 @@ func (p *PluginOps) matchInheritedGroups() (int, error) {
 	}
 	// The successor's first apply still reads the maps in full.
 	p.headend.ForgetApplied(p.owner)
-	return removed, errors.Join(firstErr, p.sweepPathsLocked())
+	p.retirePathsLocked()
+	return removed, firstErr
 }
 
 // recordedHeadends is every headend the store's groups record, by family.
@@ -2274,7 +2275,8 @@ func (p *PluginOps) pruneOutOfScopeHeadendsLocked(snapshot *[2][]HeadendDesired)
 			firstErr = err
 		}
 	}
-	return removed, errors.Join(firstErr, p.sweepPathsLocked())
+	p.retirePathsLocked()
+	return removed, firstErr
 }
 
 func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bool, error) {
@@ -2431,6 +2433,7 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 			firstErr = err
 		}
 	}
+	p.retirePathsLocked()
 	if firstErr == nil {
 		sidRemoved, _, err := p.pruneOutOfScopeLocalSIDsLocked(ctx)
 		removed += sidRemoved
@@ -2835,6 +2838,11 @@ func (p *PluginOps) flush(policies bool) error {
 			firstErr = err
 		}
 	}
+	// Flush owns the whole teardown and must report any remaining debt.
+	if p.pathRetry.Load() != 0 {
+		p.pathRetry.Store(1)
+	}
+	firstErr = errors.Join(firstErr, p.sweepPathsLocked())
 	// Local SIDs last, and only once everything before them was removed,
 	// as the death's and the input's cleanups release them.
 	if p.localSIDs != nil && firstErr == nil {

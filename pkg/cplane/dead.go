@@ -45,6 +45,9 @@ func (p *PluginOps) cleanupDeadLocked() error {
 		}
 		return err
 	}
+	if p.pathRetry.Load() != 0 {
+		return nil // the worker still owns the retirement
+	}
 	p.finishDeadCleanupLocked()
 	return nil
 }

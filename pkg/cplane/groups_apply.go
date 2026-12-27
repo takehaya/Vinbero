@@ -755,7 +755,7 @@ func (p *PluginOps) applyProtectingLocked(groups []groupDeclared, named map[stri
 		return err
 	}
 	defer release()
-	defer func() { err = errors.Join(err, p.sweepPathsLocked()) }()
+	defer p.retirePathsLocked()
 	if err = p.checkGroupPaths(groups); err != nil {
 		return err
 	}

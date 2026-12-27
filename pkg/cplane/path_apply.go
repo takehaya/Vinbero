@@ -232,15 +232,11 @@ func (p *PluginOps) pruneFamilyLocked(af AddressFamily) (int, error) {
 	if err := p.recoverPathsLocked(); err != nil {
 		return 0, err
 	}
-	// A full teardown must attempt (and report) even a recent failure.
-	if p.pathRetry.Load() != 0 {
-		p.pathRetry.Store(1)
-	}
 	n, err := p.headend.PruneOwner(p.owner, af)
 	if err == nil {
 		p.recordFamily(af, nil)
 	}
-	return n, errors.Join(err, p.sweepPathsLocked())
+	return n, err
 }
 
 func (p *PluginOps) writeDeltaLocked(t *groupTxn, quota int) (ApplyResult, headend.Stamp, error) {
@@ -320,12 +316,14 @@ func (p *PluginOps) deferredPaths() map[uint32]bool {
 	return ids
 }
 
-// Like route retries, a worker observes the deadline before taking applyMu.
-// An owner without a worker can drive the retry directly.
+// Only an explicit flush can bring a retirement deadline forward.
 func (p *PluginOps) pathCleanupDue() bool {
 	next := p.pathRetry.Load()
-	return next != 0 && (p.routeWake == nil || next <= time.Now().UnixNano())
+	return next != 0 && next <= time.Now().UnixNano()
 }
+
+// Retirement is separate from the result of the triggering apply.
+func (p *PluginOps) retirePathsLocked() { _ = p.sweepPathsLocked() }
 
 func (p *PluginOps) sweepPathsLocked() (err error) {
 	o := p.pathOwner()

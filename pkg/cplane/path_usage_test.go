@@ -207,8 +207,8 @@ func TestHeadendPathsFamilyCounts(t *testing.T) {
 	p.expireHeadendsLocked(p.headendHolds[p.owner])
 	checkPathUsage(t, p, b)
 	f.failRemove = true
-	if err := commitPaths(p, AFv4); err == nil {
-		t.Fatal("expected deletion failure")
+	if err := commitPaths(p, AFv4); err != nil || p.PendingDeclarations() != 1 {
+		t.Fatal("retirement should be pending", err)
 	}
 	checkPathUsage(t, p)
 	f.failRemove = false

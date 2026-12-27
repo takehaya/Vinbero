@@ -28,7 +28,7 @@ type headendHold struct {
 // Reuse the scope prune's snapshot. A replacement inherits only the
 // original keys still in scope. Later additions remain ordinary outputs.
 func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worker) (err error) {
-	defer func() { err = errors.Join(err, p.sweepPathsLocked()) }()
+	defer p.retirePathsLocked()
 	old := p.headendHolds[p.owner]
 	h := &headendHold{}
 	for af, entries := range snapshot {
@@ -271,7 +271,7 @@ func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
 // A local SID cannot leave dispatch while a held route targets it. Also
 // discard a waiting value that would point back to the departing SID.
 func (p *PluginOps) dropSIDHeadendsLocked(h *headendHold, prefixes map[int]map[netip.Addr]bool) (err error) {
-	defer func() { err = errors.Join(err, p.sweepPathsLocked()) }()
+	defer p.retirePathsLocked()
 	if p.vrfs != nil {
 		defer p.vrfs.HoldIDs()()
 	}

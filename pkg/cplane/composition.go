@@ -707,7 +707,8 @@ func (p *PluginOps) applyServicesLocked(d compositionDesired) error {
 	if len(remove) == 0 {
 		return err
 	}
-	if err := errors.Join(p.replaceGroupsLocked(remove, nil), p.sweepPathsLocked()); err != nil {
+	defer p.retirePathsLocked()
+	if err := p.replaceGroupsLocked(remove, nil); err != nil {
 		return err
 	}
 	return apply()

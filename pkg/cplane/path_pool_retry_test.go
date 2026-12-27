@@ -24,17 +24,19 @@ func TestHeadendPathsIDWrap(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.failRemove = true
-	if err := commitPaths(p, AFv4, a); err == nil {
-		t.Fatal("expected failed removal")
+	if err := commitPaths(p, AFv4, a); err != nil || p.PendingDeclarations() != 1 {
+		t.Fatal("retirement should be pending", err)
 	}
 	pool.next = bpf.PluginGroupEnd - 1
-	if err := commitPaths(p, AFv4, a, c); err == nil || f.v4[c.TriggerPrefix].GroupId != bpf.PluginGroupEnd-1 {
+	if err := commitPaths(p, AFv4, a, c); err != nil || f.v4[c.TriggerPrefix].GroupId != bpf.PluginGroupEnd-1 {
 		t.Fatal("last ID was unavailable", err)
 	}
 	f.failRemove = false
 	if err := commitPaths(p, AFv4, a, b, c); err != nil || f.v4[b.TriggerPrefix].GroupId != base+3 {
 		t.Fatal("wrap must skip all three occupied IDs", err)
 	}
+	p.pathRetry.Store(1)
+	p.RetryPending()
 	pool.next = bpf.PluginGroupEnd
 	if err := commitPaths(p, AFv4, a, b, c, pathDeclaration("10.0.3.0/24", "fd00:6::1")); err != nil || f.v4["10.0.3.0/24"].GroupId != base+2 {
 		t.Fatal("retired ID was not reusable", err)
@@ -52,7 +54,7 @@ func TestHeadendPathsWorkerCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.failRemove = true
-	if err := commitPaths(p, AFv4); err == nil || len(f.v4) != 0 || p.PendingDeclarations() != 1 {
+	if err := commitPaths(p, AFv4); err != nil || len(f.v4) != 0 || p.PendingDeclarations() != 1 {
 		t.Fatal("missing debt for the last group", err, p.PendingDeclarations())
 	}
 	if err := commitPaths(q, AFv4, b); !errors.Is(err, errPathCapacity) {
@@ -63,12 +65,13 @@ func TestHeadendPathsWorkerCleanup(t *testing.T) {
 	if f.deletes != 1 {
 		t.Fatal("retried before the deadline")
 	}
-	p.routeWake = nil // drive the worker without waiting for each deadline
+	p.pathRetry.Store(1)
 	p.RetryPending()
 	if f.deletes != 2 || p.PendingDeclarations() != 1 {
 		t.Fatal("lost failed retry")
 	}
 	f.failRemove = false
+	p.pathRetry.Store(1)
 	p.RetryPending()
 	q.RetryPending()
 	if f.v4[b.TriggerPrefix] == nil || p.PendingDeclarations()+q.PendingDeclarations() != 0 || f.deletes != 3 || len(f.probes) != 1 {

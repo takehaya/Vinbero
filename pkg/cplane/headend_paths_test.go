@@ -592,6 +592,7 @@ func TestHeadendPathsExpireCleanup(t *testing.T) {
 		t.Fatalf("expected a failed delete after the last hold, retry %s", d)
 	}
 	f.failRemove = false
+	p.pathRetry.Store(1)
 	if d := p.expireRestored(); d != 0 || f.groups[id] != nil || p.paths.used != 0 {
 		t.Fatal("sweep ended without removing the group", d)
 	}
@@ -711,10 +712,11 @@ func TestHeadendPathsExpireStrict(t *testing.T) {
 	publishComposition(t, p)
 	p.restoredState.decided = true
 	f.failRemove = true
-	if wait := p.expireRestored(); wait != restoredRetryEvery || len(f.v4) != 0 || len(f.groups) != 1 {
+	if wait := p.expireRestored(); wait != 0 || p.PendingDeclarations() != 1 || len(f.v4) != 0 || len(f.groups) != 1 {
 		t.Fatal("missing strict expiry retry", wait, len(f.v4), len(f.groups))
 	}
 	f.failRemove = false
+	p.pathRetry.Store(1)
 	if wait := p.expireRestored(); wait != 0 || len(f.groups) != 0 {
 		t.Fatal("lost final strict cleanup", wait)
 	}
@@ -1264,7 +1266,7 @@ func TestHeadendPathsExpiryDuringCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.failRemove = true
-	if err := commitPaths(p, AFv4); err == nil || len(f.v4) != 1 || p.pathRetry.Load() == 0 {
+	if err := commitPaths(p, AFv4); err != nil || len(f.v4) != 1 || p.pathRetry.Load() == 0 {
 		t.Fatal("expected a pending group deletion", err)
 	}
 	p.restoredState.decided = true
@@ -1272,6 +1274,7 @@ func TestHeadendPathsExpiryDuringCleanup(t *testing.T) {
 		t.Fatalf("failed deletion extended an unrelated restart hold, triggers %v, retry %s", f.v4, wait)
 	}
 	f.failRemove = false
+	p.pathRetry.Store(1)
 	if wait := p.expireRestored(); wait != 0 || len(f.groups)+len(f.probes)+p.paths.used != 0 {
 		t.Fatalf("cleanup did not finish, retry %s", wait)
 	}

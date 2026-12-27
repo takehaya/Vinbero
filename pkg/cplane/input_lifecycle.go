@@ -467,6 +467,7 @@ var errStrictCleanupOwed = errors.New("a strict input loss arrived during the cl
 // and a full apply of the store must not write them back. The caller
 // holds applyMu.
 func (p *PluginOps) pruneHeadendsExceptLocked(strict, restored bool) []error {
+	defer p.retirePathsLocked()
 	var keep map[string]bool
 	if !strict {
 		if restored {
@@ -487,9 +488,6 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict, restored bool) []error {
 	}
 	if p.groups.stamp != 0 && p.trySparingDeltaLocked(keep) {
 		p.groups.unsure = false
-		if err := p.sweepPathsLocked(); err != nil {
-			return []error{err}
-		}
 		return nil
 	}
 	// Fallback when records are out of sync (stamp == 0 after a prior failure)
@@ -513,9 +511,6 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict, restored bool) []error {
 	}
 	p.headend.ForgetApplied(p.owner)
 	p.groups.keepOnly(keep)
-	if err := p.sweepPathsLocked(); err != nil {
-		errs = append(errs, err)
-	}
 	p.groups.unsure = len(errs) > 0
 	return errs
 }
