@@ -736,3 +736,48 @@ message PluginBgpAdvertisement {
   string vrf = 2;
   PluginBGPPath path = 3;
 }
+
+// vinbero.query is optional in ABI 1. A continuation repeats the request
+// with the cursor from the previous result.
+message PluginQuery {
+  oneof request {
+    PluginMapQuery map = 1;
+    PluginSlotQuery slot_stats = 2;
+    PluginPolicyQuery sr_policy = 3;
+  }
+}
+
+message PluginMapQuery {
+  string map = 1;
+  // Concatenated fixed-width keys. Leave both fields empty for a walk.
+  bytes keys = 2;
+  uint32 key_size = 3;
+  bytes cursor = 4;
+}
+
+message PluginSlotQuery {
+  string type = 1;
+  uint32 slot = 2;
+}
+
+message PluginPolicyQuery {
+  uint32 color = 1;
+  string endpoint = 2;
+}
+
+message PluginQueryResult {
+  repeated PluginMapRow rows = 1;
+  bytes cursor = 2;
+  uint64 packets = 3;
+  uint64 bytes = 4;
+  string origin = 5;
+  uint32 distinguisher = 6;
+  uint32 preference = 7;
+  repeated string segments = 8;
+}
+
+message PluginMapRow {
+  bytes key = 1;
+  // One per possible CPU in CPU order, or a single ordinary value.
+  repeated bytes values = 2;
+}

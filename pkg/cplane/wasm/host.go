@@ -61,6 +61,7 @@ func (i *Instance) linkHost(ctx context.Context) error {
 	b.NewFunctionBuilder().
 		WithFunc(i.hostGrants).
 		Export(HostGrants)
+	b.NewFunctionBuilder().WithFunc(i.hostQuery).Export(HostQuery)
 
 	// The desired-set surface exists only for a plugin allowed to declare
 	// something. A plugin granted nothing cannot import these at all,
@@ -358,3 +359,37 @@ func commitStatus(err error) int32 {
 
 // compile-time check that the runtime builder shape is what we expect.
 var _ = wazero.NewRuntimeConfig
+
+// Query runs inside the caller's budget, including time spent in the kernel.
+func Query(ctx context.Context, ops HostOps, request []byte, limit int) ([]byte, int64) {
+	if ctx == nil || ctx.Err() != nil {
+		return nil, -3
+	}
+	if len(request) > limit {
+		return nil, -1
+	}
+	q, ok := ops.(interface {
+		Query(context.Context, []byte, int) ([]byte, int64)
+	})
+	if !ok {
+		return nil, -2
+	}
+	ctx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	return q.Query(ctx, request, limit)
+}
+
+func (i *Instance) hostQuery(ctx context.Context, mod api.Module, ptr, n, out, capacity uint32) int64 {
+	req, ok := mod.Memory().Read(ptr, n)
+	if !ok {
+		return -1
+	}
+	data, status := Query(ctx, i.ops, req, i.limits.MaxBufferBytes)
+	if status < 0 {
+		return status
+	}
+	if len(data) > 0 && len(data) <= int(capacity) && !mod.Memory().Write(out, data) {
+		return -1
+	}
+	return int64(len(data))
+}

@@ -936,3 +936,23 @@ func (t *srPolicyTable) hasLocalCandidate(color uint32, endpoint netip.Addr) boo
 	defer t.mu.Unlock()
 	return t.hasLocalLocked(color, endpoint)
 }
+
+// ActiveSRPolicy applies the same installed-transport test as ListSRPolicies
+// to a single key. A busy writer makes the query retryable.
+func (a *Applier) ActiveSRPolicy(color uint32, endpoint netip.Addr) (bgp.CandidatePath, error) {
+	if a == nil || a.srPolicy == nil {
+		return bgp.CandidatePath{}, nil
+	}
+	t := a.srPolicy
+	if !t.mu.TryLock() {
+		return bgp.CandidatePath{}, errors.New("policy table busy")
+	}
+	defer t.mu.Unlock()
+	if st := t.byKey[policyKey{color, endpoint}]; st != nil {
+		if id, ok := st.written(); ok {
+			cp := st.candidates[id].selected()
+			return bgp.CandidatePath{Origin: cp.Origin, Distinguisher: cp.Distinguisher, Preference: cp.Preference, SegmentList: slices.Clone(cp.SegmentList)}, nil
+		}
+	}
+	return bgp.CandidatePath{}, nil
+}

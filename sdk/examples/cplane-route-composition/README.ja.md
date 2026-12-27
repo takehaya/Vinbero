@@ -170,3 +170,9 @@ VINBERO_CPLANE_PARITY=1 go test ./pkg/cplane/native
 parity テストは、GoBGP で encode した同じ path を両方の adapter に replay します。
 再試行と観測だけの動作も含めて、event の status と出力の transaction を比べます。
 これらは最終的な map の状態を見る manager のテストを補うもので、通っても性能の優位を示すことにはなりません。
+
+## 後片付け
+
+```sh
+vinbero plugin cplane unregister --name mup-composition
+```

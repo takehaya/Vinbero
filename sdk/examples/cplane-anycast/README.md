@@ -31,3 +31,9 @@ The periodic tick retries a refused declaration.
 
 The [controller](../../go/cplane/anycast/controller.go) is shared by both backends.
 Keep this directory while the WASM build and parity tests use it.
+
+## Clean up
+
+```sh
+vinbero plugin cplane unregister --name edge-service
+```

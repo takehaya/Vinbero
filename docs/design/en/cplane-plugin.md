@@ -170,6 +170,7 @@ passed to `--capability`, and the sections below give each one in full.
 | `publish` | `--capability publish` | replace the key and value pairs under its own name | `cplane-custom-behavior` | [Reading values published by a plugin](#reading-values-published-by-a-plugin) |
 | host state | `--observe link:`, `--observe route:`, `--observe peer:` | read a link, a kernel route or a BGP session | `cplane-anycast` | [Observing a local service](#observing-a-local-service) |
 | another plugin's values | `--observe plugin:<name>` | read the set another plugin published | `cplane-custom-behavior` | [Reading values published by a plugin](#reading-values-published-by-a-plugin) |
+| map contents | `--observe map:<slot type>:<slot>/<name>` | read the rows of that XDP map on demand; reading a granted slot's counters or an SR Policy in scope needs no extra grant | `cplane-l4lb` | [Reading live state on demand](#reading-live-state-on-demand) |
 | behavior claim | `--behavior` | receive the routes that carry that codepoint, and advertise with it | `cplane-custom-behavior` | [Behavior claims](#behavior-claims) |
 | input policy | `--input-policy` | choose, per context, which routes arrive; required for groups and composition | `cplane-custom-behavior` | [Limits of the input policy](#limits-of-the-input-policy) |
 | `ls` input | `--family ls` and a grant naming peers | read the BGP-LS topology | `cplane-srpce` | [BGP-LS topology input](#bgp-ls-topology-input) |
@@ -666,8 +667,8 @@ local SIDs with the store disabled or from before the inventory was introduced a
 the known limitations section.
 
 A manifest records a format version: 2 for a plain registration, and the highest that applies of 3
-(input policy), 4 (native), 5 (SR Policy), 6 (probes), 7 (host grants), 8 (maps) and 9
-(publications). A daemon refuses a version it does not know, so such a plugin stays unrestored. Scope is
+(input policy), 4 (native), 5 (SR Policy), 6 (probes), 7 (host grants), 8 (maps), 9
+(publications) and 10 (reading a map). A daemon refuses a version it does not know, so such a plugin stays unrestored. Scope is
 authorization information, so restoring a version 1
 manifest without scope (written by a build before scope was introduced) with an empty scope
 would delete at boot the forwarding state that plugin wrote. So version 1 is refused at restore,
@@ -1541,6 +1542,49 @@ An advertisement under a registered locator still allows a nested locator. If th
 Re-registering with a smaller scope withdraws routes that have lost their grant.
 If withdrawal fails, the daemon reserves the prefix until the BGP speaker confirms removal, even if the plugin stops or restarts.
 Inspect both lists with `vinbero plugin cplane stats`.
+
+## Reading live state on demand
+
+A controller can read counters on a tick without subscribing to updates.
+The optional ABI 1 import `vinbero.query` takes a `PluginQuery` and writes a `PluginQueryResult`.
+If the result exceeds `cap`, it returns the required length and leaves the output untouched.
+Older hosts reject the unknown import at registration.
+Existing guests need no changes.
+
+- `map` requires `--observe map:<slot type>:<slot>/<name>`, even for a table the controller writes with MAP.
+  This grant alone sends no events, needs no observation callback and uses manifest version 10 so an older daemon refuses the registration on restore.
+  Each row contains the raw key and value, or one unpadded value per possible CPU in CPU order.
+- `slot_stats` returns the packet and byte totals for one granted slot of the specified type.
+- `sr_policy` takes a color and IPv6 endpoint within the granted ranges and prefixes.
+  It returns the installed candidate's origin, distinguisher, preference and segments.
+  The preference ceiling applies to declarations.
+
+To look up specific keys, concatenate them in `keys` and set `key_size`.
+Missing keys are omitted and a trie uses longest prefix match.
+Leave both fields empty to walk a map.
+Repeat the same request with the returned cursor until it is empty, finishing one walk before starting another.
+Leave room for the cursor in the request buffer too. Split a key list into smaller requests if the host returns −1.
+Each page holds at most 4,096 rows and `max_buffer_bytes`.
+The host stops reading after 50 ms and returns the rows it has with a cursor, or a retry error if it has none.
+The guest's call budget keeps running.
+
+Pages sample live values at different times.
+A hash walk advances by bucket and visits keys present throughout the walk, even when another key disappears.
+Treat changed keys as possibly repeated or missing.
+If a bucket needs more than 4 MiB of scratch space, the host restarts the walk one key at a time, so deduplicate by key.
+This fallback and trie walks save the next key before returning a page.
+Repeated deletion of unread keys can restart these walks. After eight times the map capacity in steps the cursor expires with −4.
+Read a quiet table for a complete inventory.
+
+Each call holds its own reference to one map.
+A read grant follows the slot through replacement and restart without reserving it.
+An unregistered program leaves no readable map.
+A MAP writer keeps the same binding through compatible replacements and prevents incompatible replacement and removal until release.
+After restart that binding can come from a restored pin.
+A row lasts only as long as its declaration, and rewriting it can erase counters the XDP program updated.
+
+A negative result means malformed request or insufficient buffer limit (−1), missing grant (−2), retry (−3), or unavailable target or stale cursor (−4).
+Start a fresh walk if the map changed identity.
 
 ## Reading values published by a plugin
 
@@ -3042,6 +3086,7 @@ What the host provides. All are imported from the `vinbero` module.
 | `now_monotonic() -> i64` | Monotonically increasing ns on the same clock as `on_tick` |
 | `input_features() -> i64` | Bitmap of the input formats the host can pass and the features the host supports (such as headend VRF) |
 | `grants(ptr, cap) -> i32` | Writes the registration (`PluginGrants`) into the guest's buffer and returns its length |
+| `query(ptr, len, out, cap) -> i64` | Reads a page of host state and returns its encoded length |
 | `apply_begin(kind) -> i64` | Opens a desired-set transaction (headend v4/v6, advertise, local SID, composition, groups, SR Policy, MAP) |
 | `apply_put(gen, ptr, len) -> i32` | Stacks a declaration chunk |
 | `apply_commit(gen) -> i32` | Applies the difference |
@@ -3059,8 +3104,7 @@ declaration again does not change the wire.
 
 `log` and `now_monotonic` are holes that break determinism on purpose. The sandbox has
 neither stdout nor a filesystem, so without log a plugin author has no way to investigate.
-Without a clock, liveness logic cannot be written. No other nondeterministic input is added
-until it is needed.
+Without a clock, liveness logic cannot be written. A query also depends on when the guest reads the live state.
 
 A `log` line holds at most 4096 bytes, and lines past 64 a second are dropped, with one line the
 next second giving the number dropped. The warnings for an `apply_begin`, `apply_put` or

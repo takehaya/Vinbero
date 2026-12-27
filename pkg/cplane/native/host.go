@@ -127,3 +127,16 @@ func (h *host) logAllowed() bool {
 	h.logCount++
 	return true
 }
+
+// A page timeout is retryable. Once the outer call expires, unwind to
+// Instance.call even if the controller keeps retrying in a loop.
+type queryCanceled struct{ err error }
+
+func (h *host) Query(request []byte) ([]byte, int64) {
+	if h.active != nil {
+		if err := h.active.Err(); err != nil {
+			panic(queryCanceled{err})
+		}
+	}
+	return wasm.Query(h.active, h.ops, request, h.limit)
+}

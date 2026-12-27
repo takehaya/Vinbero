@@ -163,6 +163,7 @@ BPF owner 検査を使います。lease が無い pinned / RPC entry の owner �
 | `publish` | `--capability publish` | 自分の名前の下の key と値の組を入れ替える | `cplane-custom-behavior` | [plugin の公開値を読む](#plugin-の公開値を読む) |
 | host の状態 | `--observe link:`、`--observe route:`、`--observe peer:` | link、kernel の経路、BGP session を読む | `cplane-anycast` | [ローカルのサービスを観測する](#ローカルのサービスを観測する) |
 | ほかの plugin の公開値 | `--observe plugin:<名前>` | ほかの plugin が公開した集合を読む | `cplane-custom-behavior` | [plugin の公開値を読む](#plugin-の公開値を読む) |
+| map の中身 | `--observe map:<slot type>:<slot>/<名前>` | 指定した XDP map の行を必要なときに読む。許可された slot の counter と scope 内の SR Policy は、この grant が無くても読める | `cplane-l4lb` | [必要なときに host の状態を読む](#必要なときに-host-の状態を読む) |
 | behavior claim | `--behavior` | その codepoint を載せた経路を受け取り、その codepoint で広告する | `cplane-custom-behavior` | [behavior の claim](#behavior-の-claim) |
 | input policy | `--input-policy` | context ごとに届く経路を選ぶ。group と composition には必須 | `cplane-custom-behavior` | [input policy の制限](#input-policy-の制限) |
 | `ls` の入力 | `--family ls` と peer を挙げた grant | BGP-LS の topology を読む | `cplane-srpce` | [BGP-LS の topology を受け取る](#bgp-ls-の-topology-を受け取る) |
@@ -654,7 +655,7 @@ session の再起動で失われ、plugin の宣言から作り直します。st
 
 manifest の format version は、当てはまる項目のうち最も高い値です。何も当てはまらなければ 2、
 input policy なら 3、native なら 4、SR Policy なら 5、probe なら 6、host grant なら 7、map なら 8、
-公開値なら 9 です。daemon は
+公開値なら 9、map の読み取りなら 10 です。daemon は
 自分が知らない version を拒否するので、その plugin は unrestored のまま残ります。scope は認可情報なので、scope を持たない
 version 1 の manifest (scope 導入前の build が書いたもの) を空 scope で restore
 すると、その plugin が書いた転送状態を boot 時に消してしまいます。そこで version 1 は
@@ -1506,6 +1507,50 @@ netlink の再接続時は kernel から link と経路を読み直します。
 再登録で scope を狭めると、許可を失った経路は撤回されます。
 撤回に失敗した場合は、plugin が停止、再起動しても、BGP speaker が撤回を確認するまで daemon はその prefix を確保しておきます。
 どちらの grant も `vinbero plugin cplane stats` で確認できます。
+
+## 必要なときに host の状態を読む
+
+controller は更新通知を受け取らずに、tick のたびに counter を読めます。
+ABI 1 の任意の import `vinbero.query` は `PluginQuery` を受け取り、`PluginQueryResult` を書き込みます。
+結果が `cap` を超えると、出力先には何も書かずに必要な長さを返します。
+古い host は登録時に未知の import を拒否します。
+既存の guest はそのまま動きます。
+
+- `map` で読むには、自分が MAP で書く表にも `--observe map:<slot type>:<slot>/<name>` が必要です。
+  この grant だけなら event は届かず、観測用の callback も不要です。
+  古い daemon が復元時に登録を拒否できるように、manifest の版を 10 にします。
+  各行には key と値がそのまま入ります。per-CPU map では、取り得る CPU 番号の順に padding を除いた値が一つずつ入ります。
+- `slot_stats` は、指定した種類と番号の slot が許可されていれば、packet 数と byte 数の合計を返します。
+- `sr_policy` には、許可された範囲の color と、許可された prefix に含まれる IPv6 endpoint を渡します。
+  転送に使っている candidate の origin、distinguisher、preference と segment の列が返ります。
+  preference の上限は宣言に適用します。
+
+特定の key を調べるには、`keys` に key を連結し、`key_size` に一つの長さを指定します。
+見つからない key は結果から省きます。trie では最長一致で検索します。
+map を走査するときは両方とも空にします。
+返ってきた cursor を同じ要求に付け、cursor が空になるまで繰り返してから次の走査に移ります。
+要求の buffer にも cursor の分を空けてください。−1 が返ったら key の列を小分けにして要求します。
+1 ページの上限は 4,096 行かつ `max_buffer_bytes` です。
+host は 50 ms で読み取りを打ち切り、読めた行と cursor を返します。1 行も読めていなければ再試行を求めます。
+この間も guest の呼び出し時間に数えます。
+
+ページごとに値を読む時刻は異なります。
+hash map では bucket ごとに進むので、ほかの key が消えても、走査中ずっと存在した key は結果に含まれます。
+途中で変わった key は重複したり抜けたりすることがあります。
+一つの bucket を読む作業領域が 4 MiB を超える場合、host は先頭から 1 件ずつ読み直します。key を使って重複を除いてください。
+この場合と trie の走査では、ページを返す前に次の key を保存します。
+未読の key が繰り返し削除されると、走査が先頭に戻ることがあります。map の最大要素数の 8 倍に達すると、cursor は失効し、−4 が返ります。
+全件を確認するときは更新が止まってから読みます。
+
+1 回の呼び出しが終わるまで、host は一つの map への参照を保持します。
+読み取りだけなら slot を予約せず、差し替えや再起動の後はその slot の map を読みます。
+program の登録を解除すると map は読めなくなります。
+MAP で書く場合は、互換性のある差し替えでも同じ map を使い、解放するまで互換性のない差し替えと撤去を拒否します。
+再起動後は pin から復元した map を使うこともあります。
+行が残るのは宣言が有効な間だけで、書き直すと XDP program が更新した counter も消えることがあります。
+
+負の戻り値は、要求の形式が不正か buffer の上限が小さすぎる場合が −1、権限がない場合が −2、再試行できる場合が −3、対象がないか cursor が古い場合が −4 です。
+別の map に切り替わったら先頭から読み直します。
 
 ## plugin の公開値を読む
 
@@ -2981,6 +3026,7 @@ host が提供するもの。すべて `vinbero` module から import します�
 | `now_monotonic() -> i64` | `on_tick` と同じ clock による単調増加の ns |
 | `input_features() -> i64` | host が渡せる入力形式と、host が対応する機能 (headend の VRF など) の bitmap |
 | `grants(ptr, cap) -> i32` | 登録内容 (`PluginGrants`) を guest の buffer に書き、長さを返す |
+| `query(ptr, len, out, cap) -> i64` | host の状態を 1 ページ読み、符号化した長さを返す |
 | `apply_begin(kind) -> i64` | desired-set transaction を開く (headend v4/v6、advertise、local SID、composition、groups、SR Policy、MAP) |
 | `apply_put(gen, ptr, len) -> i32` | 宣言の chunk を積む |
 | `apply_commit(gen) -> i32` | 差分を適用する |
@@ -2997,8 +3043,8 @@ SDK はこれを失敗と見なして宣言し直しますが、同じ宣言を�
 
 `log` と `now_monotonic` は determinism をあえて壊す穴です。sandbox には
 stdout も filesystem も無いので log が無いと plugin 作者に調査手段があり
-ません。clock が無いと liveness 系のロジックが書けません。それ以外の
-非決定入力は必要になるまで足しません。
+ません。clock が無いと liveness 系のロジックが書けません。
+`query` の結果も、guest が状態を読んだ時点によって変わります。
 
 `log` は 1 行 4096 byte までで、1 秒に 64 行を超える分は捨て、捨てた数を次の秒に 1 行で出します。
 `apply_begin`、`apply_put`、`apply_commit` を host が拒否したときの warning も、種類ごとに

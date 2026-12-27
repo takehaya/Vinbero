@@ -64,10 +64,20 @@ const probeManifestVersion = 6
 const hostGrantManifestVersion = 7
 const mapManifestVersion = 8
 const publishManifestVersion = 9
+const queryManifestVersion = 10
+
+func observesMap(topics []string) bool {
+	for _, t := range topics {
+		if strings.HasPrefix(t, "map:") {
+			return true
+		}
+	}
+	return false
+}
 
 func knownManifestVersion(version int) bool {
 	switch version {
-	case storeManifestVersion, contextManifestVersion, nativeManifestVersion, srPolicyManifestVersion, probeManifestVersion, hostGrantManifestVersion, mapManifestVersion, publishManifestVersion:
+	case storeManifestVersion, contextManifestVersion, nativeManifestVersion, srPolicyManifestVersion, probeManifestVersion, hostGrantManifestVersion, mapManifestVersion, publishManifestVersion, queryManifestVersion:
 		return true
 	}
 	return false
@@ -326,6 +336,9 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 	}
 	if reg.Capabilities.Has(wasm.CapPublish) || reg.Scope.hasPublications() {
 		version = publishManifestVersion
+	}
+	if observesMap(reg.Scope.Observe) {
+		version = queryManifestVersion
 	}
 	// The manifest stores whole milliseconds. Zero selects the default.
 	timeout := reg.Limits.CallTimeout.Milliseconds()
@@ -734,7 +747,7 @@ func (s *Store) load(name string) (Registration, error) {
 // store-version manifest carrying an input policy, before the rest of the
 // manifest is trusted.
 func validateManifestVersion(name string, m manifest) error {
-	if !knownManifestVersion(m.Version) || (m.Input != nil && m.Version == storeManifestVersion) ||
+	if (m.Scope != nil && m.Version < queryManifestVersion && observesMap(m.Scope.Observe)) || !knownManifestVersion(m.Version) || (m.Input != nil && m.Version == storeManifestVersion) ||
 		(m.Scope != nil && len(m.Scope.ProbeDestinations) > 0 && m.Version < probeManifestVersion) {
 		// A version this daemon does not write is refused rather than
 		// coerced. For a version-1 manifest (pre-scope) that is deliberate:

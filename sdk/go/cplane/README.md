@@ -48,7 +48,11 @@ func main() {}
 `Configure func([]byte) error` receives the plugin's configuration bytes;
 copy any bytes retained after it returns. `Events` receives owned event data
 and can return per-event `Quarantine` results with a reason. Nil results mean
-all events were handled. `Tick func(int64)` receives monotonic nanoseconds;
+all events were handled. `Events` carries `EventRoute`, `EventMAC`,
+`EventLocalSID` and the `EventStartOfReplay`/`EventEndOfReplay` markers of a
+route replay; a batch of `EventObservation`, including a topic's replay markers,
+goes to `Observe` instead. `Tick func(int64)`
+receives monotonic nanoseconds;
 `guest.NowMonotonic` uses the same clock. Callbacks run serially. Register with
 `--tick-ms 1000` (or set `TickInterval` through the API) to drive periodic retries;
 omitting the interval leaves `Tick` undriven.
@@ -137,22 +141,18 @@ GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -trimpath \
     -buildvcs=false -ldflags="-s -w" -o plugin.wasm .
 ```
 
-The host links WASI preview 1 and calls `_initialize` before the ABI callbacks.
-The Go runtime, garbage collector, reflection and WASI-compatible standard library packages are available.
-WASI supplies real clocks and randomness, without inheriting the host environment, arguments, filesystem mounts or sockets.
-The existing hard memory cap and call timeout remain the resource boundaries.
-Stdin is EOF and stdout is discarded.
-The host retains at most the first 4 KiB of stderr per export call and attaches it only when WASM execution fails, such as a trap or timeout.
-Use `guest.Log` for normal diagnostics.
-`time.Now` uses real time; `guest.NowMonotonic` and `Tick` use the host's plugin clock, which a test harness can simulate.
-Timers and sleeps remain inside the call timeout.
-Guest work runs only while the host calls the module; use `Tick` for periodic
-work and finish any goroutines that access callback data before returning.
-Other goroutines get the CPU only while the goroutine serving a call blocks or
-yields, so the adapter yields once before each `configure`, `handle_events` and
-`on_tick` call returns. That is what lets the garbage collector's background
-mark worker and sweeper finish a collection when the callbacks never block;
-without it the heap can grow on every call until the memory limit.
+The host links WASI preview 1 and calls `_initialize` before the ABI callbacks. The guest environment:
+
+- The Go runtime, garbage collector, reflection and WASI-compatible standard library packages are available.
+- WASI supplies real clocks and randomness, without inheriting the host environment, arguments, filesystem mounts or sockets.
+- Stdin is EOF and stdout is discarded.
+- The host retains at most the first 4 KiB of stderr per export call and attaches it only when WASM execution fails, such as a trap or timeout. Use `guest.Log` for normal diagnostics.
+- `time.Now` uses real time; `guest.NowMonotonic` and `Tick` use the host's plugin clock, which a test harness can simulate.
+- The existing hard memory cap and call timeout remain the resource boundaries, and timers and sleeps stay inside the call timeout.
+
+Guest work runs only while the host calls the module; use `Tick` for periodic work and finish any goroutines that access callback data before returning.
+Other goroutines get the CPU only while the goroutine serving a call blocks or yields, so the adapter yields once before each `configure`, `handle_events` and `on_tick` call returns.
+That is what lets the garbage collector's background mark worker and sweeper finish a collection when the callbacks never block; without it the heap can grow on every call until the memory limit.
 
 `make cplane-example` builds the committed example with standard Go. The runtime
 limits are 64 MiB of linear memory and 2 seconds per call by default; the memory
@@ -178,9 +178,11 @@ still apply. Both compilers use the same SDK callbacks and ABI 1.
 ## Declaring state
 
 Construct `cplane.Client{Host: guest.Host{}}` and call `ApplyHeadendV4`,
-`ApplyHeadendV6`, `ApplyAdvertise`, `ApplySRPolicies`, `Publish`, or `ApplyLocalSIDs`. Each slice is the
-**complete desired set for that kind**. An empty slice removes that kind's
-entries belonging to this plugin. The client stages chunks of at most 32 KiB
+`ApplyHeadendV6`, `ApplyAdvertise`, `ApplyLocalSIDs`, `ApplySRPolicies` or
+`Publish`. Each slice is the **complete desired set for that kind**; an empty
+slice removes that kind's entries belonging to this plugin. `ApplyGroups`
+declares headends per group under an input policy, `ApplyMaps` replaces the rows
+of the maps it names, and `ApplyComposition` submits a complete composition. The client stages chunks of at most 32 KiB
 by default, aborts staging when a chunk fails, and commits once. Adjust
 `MaxChunkBytes` if the host uses a smaller buffer limit. An individual entry
 must fit within that limit.
@@ -196,8 +198,11 @@ cross-kind dependency status.
 
 On same-name replacement, the host prunes existing state excluded by the new
 capabilities or scope. A guest cannot clear a kind after its capability is
-revoked. Within one daemon run this covers headend entries, local SIDs and
-advertisements; daemon restore can only discover prior headend entries.
+revoked. Within one daemon run this covers every kind of declaration.
+After a daemon restart the host finds the headend entries and XDP map rows left
+in pinned maps and, with the store enabled, local SIDs from the inventory. In a
+graceful restart it also finds the SR Policy candidates saved in the store.
+Advertisements and published values are not restored.
 During authorization pruning, advertisements referencing a removed SID must be
 withdrawn before that SID is released. A failed withdrawal keeps the SID and
 fails the replacement so the operator can retry.
@@ -291,14 +296,15 @@ referencing it. A failed withdrawal refuses the SID change, including during
 publication and retries. The plugin must redeclare its desired advertisements
 after a successful SID change. The SDK does not automatically order declarations
 or restore those advertisements. The host derives VPN RD/RT from the declared VRF.
-Stable SID names retain their addresses across guest replacement with the same locator
-within one daemon run. Changing the locator reallocates the SID; daemon restarts
-do not guarantee the name/address mapping.
+Stable SID names retain their addresses across guest replacement with the same locator.
+With `settings.cplane_plugins.enabled` (the default), the same plugin name, SID name, locator and SID structure get the same address after a daemon restart; with the store disabled, the mapping lasts only one daemon run.
+Changing the locator moves the SID to a new address; with the store on, the old SID keeps serving its routes until 30 seconds after the last route naming it goes, or 10 minutes at most.
 
 ### Populate a private XDP map
 
 Run `make l4lb` to try the [BGP load balancer](../../examples/cplane-l4lb/README.md).
 Its controller uses `Grants.Maps` to check the grant and `ApplyMaps` to replace every bucket in one transaction.
+Register with `--capability map` and name the slot and the map, as in `--headend-v4-slot 16 --map headend_v4:16/maglev`.
 The following smaller declaration sets bucket 1 and zeroes the other buckets.
 
 ```go
@@ -318,9 +324,35 @@ The host replicates a per-CPU value on all CPUs and zeroes removed array slots.
 See [map declarations](../../../docs/design/en/cplane-plugin.md#populate-a-private-xdp-map) for read-back after restart or a failed write.
 The client returns `ErrNoMap` before opening a transaction if the host lacks `FeatureMap` (256).
 
+### Read host state
+
+Import `github.com/takehaya/vinbero/sdk/go/cplane/guest/query` in the WASM entry point to opt in.
+The native client already implements the same calls through the optional `cplane.Querier` host interface.
+Leave the import out of guests that need to run on older hosts.
+
+```go
+client := &cplane.Client{Host: query.Host{}}
+page, err := client.ReadMap("headend_v4:16/maglev", nil, nil)
+for err == nil {
+    consume(page.Rows)
+    if len(page.Cursor) == 0 {
+        break
+    }
+    page, err = client.ReadMap("headend_v4:16/maglev", nil, page.Cursor)
+}
+```
+
+Grant the map with `--observe map:headend_v4:16/maglev`.
+For a lookup, replace the second argument with the same list of raw keys on each page.
+Read `row.Values` in CPU order on per-CPU maps.
+Use `client.SlotStats("headend_v4", 16)` for the slot totals and `client.ActiveSRPolicy(10, "2001:db8::1")` for the installed candidate within scope.
+Handle `ErrQueryInvalid`, `ErrQueryDenied`, `ErrQueryRetry` and `ErrQueryAbsent` separately.
+In tests supply `cplaneharness.Options.Query` to answer authorized requests.
+
 ### Declare SR Policy candidates
 
 Call `ApplySRPolicies` with one candidate per color and endpoint.
+Register with `--capability sr_policy`, `--sr-policy-color` and `--sr-policy-endpoint`.
 The [color steering example](../../examples/cplane-color-steer/README.md) derives this set from BGP locator routes.
 
 ```go
@@ -346,6 +378,7 @@ When testing with `cplaneharness`, include `sr_policy` in `Options.Capabilities`
 ## Send traffic through a backup path
 
 Use `Paths` to give a prefix up to eight paths.
+Register with `--capability headend` and the prefix in `--headend-prefix`.
 The host uses the live paths in tier 0 first and turns to tier 1 when all primaries are down.
 Within one tier, `Weight` controls each path's share (zero defaults to one).
 Grant the echo destination with `--probe-dst 2001:db8:4::1/128` and enable the prober as in the [service chain example](../../examples/cplane-service-chain/README.md).
@@ -369,6 +402,7 @@ return client.ApplyHeadendV4([]cplane.HeadendEntry{entry})
 
 Grant `--capability publish` to let a plugin replace the values under its own name.
 For example, `edge` can publish the number of paths in its view.
+The [custom-behavior example](../../examples/cplane-custom-behavior/README.md#read-a-path-count-from-another-plugin) publishes that count and reads it from another plugin.
 
 ```go
 err := client.Publish([]cplane.Publication{
@@ -426,6 +460,7 @@ Use `Harness.Observe` to inject a `PluginObservation` in a test.
 ## Reading link, route and peer observations
 
 Check `Grants.Observe` before waiting for a topic.
+Register with `--observe link:<pattern>`, `route:<vrf>:<prefix>` or `peer:<address>` for the topics the plugin reads.
 For a present key, pass `ev.Observation.Value` to `observe.DecodeLink`, `observe.DecodeRoute` or `observe.DecodePeer` according to `ev.Observation.Topic`.
 `observe.DecodePeer` returns the BGP session state in `PeerState.State`.
 A removal has `Removed` set and no value.
@@ -476,6 +511,7 @@ selection policy and its handling of local SID and advertisement retries.
 ## BGP-LS input
 
 Check `cplane.FeatureLS` (8192) and decode the input envelope in `Configure`.
+Register with `--family ls` and an input policy whose grant names the peer and the `ls` family.
 For each `ls` event use `Route.BGPKey()` to remove the prior path, including on a withdrawal or a failed replacement.
 Call `gobgppath.DecodeLS(route)` on announcements.
 It returns an owned `LSPath` for Node, Link, IPv4 Prefix, IPv6 Prefix and SRv6 SID NLRIs.

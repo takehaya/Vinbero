@@ -163,6 +163,7 @@ const (
 	// it again with a larger buffer when the first was too small. It
 	// returns -1 when the buffer is outside guest memory.
 	HostGrants = "grants"
+	HostQuery  = "query"
 	// HostApplyBegin opens a desired-set transaction and returns its
 	// generation id.
 	HostApplyBegin = "apply_begin"

@@ -106,7 +106,9 @@ It does not interpret policy JSON, infer permissions or automatically roll back 
 A successful register means the configuration was accepted; check forwarding after convergence.
 An invalid JSON configuration is rejected before the running controller is replaced.
 Other runtime or resource failures can leave retries or partially applied state; inspect the daemon logs and restore the known-good policy if needed.
-Policy changes currently remove and reinstall the SID entry, so updates are not guaranteed to be loss-free.
+Changing the endpoint policy rewrites the SID's aux in place: the SID keeps its address and its route.
+Changing `routing.decap_vrf` hands the SID over, or is refused without the store, and changing `routing.locator` moves it to a new address.
+Loss-free switching is still not measured or promised (the old aux index is released 1 s later, and a backend switch replaces the controller instance).
 
 ## Check what is running
 

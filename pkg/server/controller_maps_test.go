@@ -103,6 +103,14 @@ func TestControllerMapSlot(t *testing.T) {
 		t.Fatal("no map ID")
 	}
 	check := func() {
+		query, err := s.OpenQueryMap(id)
+		if err != nil || query == nil {
+			t.Fatal(err)
+		}
+		defer query.Close()
+		if raw, err := query.LookupBytes([]byte(key)); err != nil || string(raw) != value {
+			t.Fatal("bound query", err, raw)
+		}
 		var prog *ebpf.Program
 		if err := objs.HeadendV4Progs.Lookup(uint32(16), &prog); err != nil {
 			t.Fatal(err)
@@ -231,5 +239,66 @@ func TestControllerMapDelayedWriter(t *testing.T) {
 	s.installMapsLocked("headend_v4:16/", map[string]*slotMap{id: {kernelID: 1, programWrites: true}})
 	if logs.Len() != 1 {
 		t.Fatalf("want warning on first writer, got %v", logs.All())
+	}
+}
+
+func TestQuerySlotChanges(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires BPF maps")
+	}
+	const id = "headend_v4:16/maglev"
+	const prefix = "headend_v4:16/"
+	s := NewPluginServer(nil, nil, bpf.ROEnforceEnforce, zap.NewNop())
+	replace := func(value uint32) *ebpf.Map {
+		t.Helper()
+		m, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := m.Put(uint32(0), value); err != nil {
+			t.Fatal(err)
+		}
+		info, err := m.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		kernelID, _ := info.ID()
+		s.slotMu.Lock()
+		s.installMapsLocked(prefix, map[string]*slotMap{id: {ControllerMap: &bpf.ControllerMap{}, kernelID: kernelID}})
+		s.slotMu.Unlock()
+		return m
+	}
+	read := func(want uint32) func() {
+		t.Helper()
+		fd, err := s.OpenQueryMap(id)
+		if err != nil || fd == nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		resume := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer fd.Close()
+			<-resume
+			var got uint32
+			if err := fd.Lookup(uint32(0), &got); err != nil || got != want {
+				t.Errorf("in-flight lookup %d: %v, want %d", got, err, want)
+			}
+		}()
+		return func() { close(resume); <-done }
+	}
+	old := replace(1)
+	finish := read(1)
+	next := replace(2)
+	_ = old.Close()
+	finish()
+	finish = read(2)
+	s.slotMu.Lock()
+	s.installMapsLocked(prefix, nil)
+	s.slotMu.Unlock()
+	_ = next.Close()
+	finish()
+	if m, err := s.OpenQueryMap(id); m != nil || err != nil {
+		t.Fatal(m, err)
 	}
 }

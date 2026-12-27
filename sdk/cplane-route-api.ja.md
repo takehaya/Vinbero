@@ -7,6 +7,7 @@ SDK は版を固定した GoBGP の packet model を公開しますが、GoBGP �
 ## 入力と View
 
 登録で `CplanePluginRegisterRequest.input.version = 1` か `vinbero plugin cplane register --input-policy policy.json` を指定すると、この API を使います。
+BGP を有効にしていない daemon は control-plane plugin を動かさず、control-plane plugin の RPC すべてに `UNIMPLEMENTED` を返します。
 policy は、名前を付けた context と、family、route target、peer、prefix による grant を定めます。
 VPN、EVPN、MUP、RD を持つ opaque family では、route target を指定します。
 RD を持たない opaque family では peer が必須で、route target と prefix は指定できません。
@@ -15,6 +16,10 @@ RD を持たない opaque family では peer が必須で、route target と pre
 Prefix NLRI も含めて、route target と経路の prefix は指定できません。
 topology は [`gobgppath.DecodeLS`](go/cplane/README.ja.md#bgp-ls-の入力) で読みます。
 plugin は `ipv4_unicast` を購読できません。
+input policy が持てる context は 64 個までで、1 つの context の grant は 1 から 64 個です。
+1 つの grant が名指す family は 1 から 8 個で、route target、peer、prefix はそれぞれ 128 個までです。
+grant が名指す family は、登録が購読する family でなければなりません。
+これらの上限を超える policy は、登録のときに拒否されます。
 
 prefix を指定すると、経路の prefix 全体がその範囲に収まるときに一致します。
 SR Policy では endpoint を /128 として照合します。ただし、color だけで選ぶ経路 (endpoint が `::`) に一致するのは `::/0` だけです。`::/128` には一致しません。
@@ -32,30 +37,48 @@ if err != nil { return err }
 view, err := routes.NewView(input, routes.Limits{})
 ```
 
-host が渡す path は policy の `max_paths` 個まで (既定は 4,096、最大 65,536) で、host はその数を envelope の `InputConfig.MaxPaths` として渡します。
-`routes.Limits` のうち 0 の field はこの数に従います。
-`MaxPaths` は host の数をとり、`MaxBytes` は path 1 つあたり 2 KiB で、8 MiB を下回りません。
-`MaxWork` が 0 の `resolve.NewEngine` は、host が envelope の `InputConfig.CallTimeoutMs` として渡す call timeout から 1 回の評価の work を決めます。`MaxPaths` によらず timeout 1 秒あたり 2^18 単位で、`call_timeout_ms` の既定の 2 秒なら 2^19 単位です。
-1 単位は、rule が選ぶ path 1 つ、引く index の bucket 1 つ、照合する候補 1 つ、それに envelope に call timeout があるときは結果に写す supporting path 1 つです。`Contains` の rule は、右側にある prefix 長のうち address と同じ family のものだけを見ます。index を読むのは 1 回の評価の中で address と prefix 長の組ごとに 1 度で、保持する bucket は 2^16 個までです (保持しきれなくなってから初めて現れた address は、見るたびに読みます)。ただし見るたびに 1 単位を数えます。
-host は View の path の数によらず、WASM の instance への呼び出しが `call_timeout_ms` を過ぎると止めます。WASM の guest では 2^18 単位におよそ 0.5 秒かかるので、timeout が許すより多くを要する評価は、止められる代わりに入力が不完全だと報告します。
-`call_timeout_ms` を上げると上限も同じ割合で 2^31 - 1 単位 (およそ 8,192 秒) まで上がり、下げると下がります。
-単位は時間の見積もりで、期限ではありません。遅い host や負荷の高い host では先に呼び出しが止められることがあり、評価の外で controller が行う、path の数とともに増える work は数えません。
-host が call timeout を渡すのは WASM の instance だけです。native の controller では 1 単位にかかる時間がずっと短いので、call timeout を受け取りません。call timeout を送らない host の guest と同じく、View が保持しうる path 1 つあたり 256 単位の work を許し、2^20 を下回りません。写す supporting path も数えないので、host が timeout を送る前に受け入れていたものは今も受け入れます。
-call timeout があるとき、MUP の controller は path 1 つあたり 4 単位を使い、session ごとに、引く bucket 1 つ、照合する候補 1 つ、結果を支える path 1 つにつき 1 単位を足します。ST1 は ISD の prefix 長の種類ごとに bucket を引き、endpoint を含む ISD ごとに照合します。ST2 は bucket を 1 回引き、同じ Direct Segment を持つ DSD ごとに照合します。prefix 長が 1 種類で、照合する候補が 1 つ、それを支える path が 1 つなら、session 1 つは 7 単位で、65,536 path の View も既定の timeout の上限に収まります。
-したがって、policy の `max_paths` を上げると、guest が保持する量も増えます。
-`max_paths` を上げても、WASM の memory の上限 (`settings.cplane_plugins.limits.max_memory_pages`) と、plugin が保持できる量の quota は上がりません。
+View が保持するのは policy の `max_paths` 個までで、host はその数を envelope の `InputConfig.MaxPaths` として渡します。
+これを上げると guest が保持する量も増えますが、WASM の memory の上限 (`settings.cplane_plugins.limits.max_memory_pages`) も plugin が保持できる量の quota も上がりません。
+`max_paths`、memory の上限、quota の 3 つは合わせて上げてください。
 4,096 を超える session を持つ MUP の controller では、`settings.cplane_plugins.quotas.max_headend_entries` も上げる必要があります。
+
+| 上限 | 既定 | 最大 | 決め方 |
+| --- | --- | --- | --- |
+| 渡す path の数 (`InputConfig.MaxPaths`) | 4,096 | 65,536 | policy の `max_paths` |
+| `routes.Limits.MaxBytes` | path 1 つあたり 2 KiB、8 MiB を下回らない | — | 0 の field は `MaxPaths` に従う |
+| `resolve.Limits.MaxWork` | call timeout 1 秒あたり 2^18 単位 (2 秒なら 2^19) | — | envelope の `InputConfig.CallTimeoutMs`、または field。導出した上限は 2^31 - 1 で止まる |
+| 1 回の宣言の entry 数 | 4,096 | 131,072 | その宣言を数える quota |
+
+1 単位は、rule が選ぶ path 1 つ、引く index の bucket 1 つ、照合する候補 1 つ、それに envelope に call timeout があるときは結果に写す supporting path 1 つです。
+`Contains` の rule は、右側にある prefix 長のうち address と同じ family のものだけを見ます。
+index を読むのは 1 回の評価の中で address と prefix 長の組ごとに 1 度で、保持する bucket は 2^16 個までです。保持しきれなくなってから初めて現れた address は、見るたびに読み、そのたびに 1 単位を数えます。
+host は View の path の数によらず、WASM の instance への呼び出しが `call_timeout_ms` を過ぎると止めます。
+WASM の guest では 2^18 単位におよそ 0.5 秒かかるので、timeout が許すより多くを要する評価は、止められる代わりに入力が不完全だと報告します。
+`call_timeout_ms` を上げると上限も同じ割合で 2^31 - 1 単位まで上がり、下げると下がります。
+単位は時間の見積もりで、期限ではありません。
+遅い host や負荷の高い host では先に呼び出しが止められることがあり、評価の外で controller が行う、path の数とともに増える work は数えません。
+native の controller では 1 単位にかかる時間がずっと短いので call timeout を受け取りません。
+call timeout を送らない host の guest と同じく、View が保持しうる path 1 つあたり 256 単位の work を許し、2^20 を下回りません。
+写す supporting path も数えないので、host が timeout を送る前に受け入れていたものは今も受け入れます。
+call timeout があるとき、MUP の controller は path 1 つあたり 4 単位を使い、session ごとに、引く bucket 1 つ、照合する候補 1 つ、結果を支える path 1 つにつき 1 単位を足します。
+prefix 長が 1 種類で、照合する候補が 1 つ、それを支える path が 1 つなら、session 1 つは 7 単位で、65,536 path の View も既定の timeout の上限に収まります。
+
 1 回の宣言 (1 つの transaction) には、その宣言を数える quota と同じ数の entry を入れられます。
 headend の集合なら headend の quota、広告と local SID ならそれぞれの quota、composition なら headend と広告の quota を足したものです。
-この上限は 4,096 以上 131,072 以下で、無制限の quota でも、1 回の宣言に入れられるのはこの上限までです。
-宣言の大きさは、許される entry 1 件あたり 512 byte (wire の大きさ) までに制限され、この上限は 16 MiB を下回りません。
+宣言の大きさにも上限があり、host は decode に使う memory の量で数えます。
+上限は、N 個の entry を許す宣言で `2 × max(16 MiB, N × 512 byte) + N × 6 KiB` です。
+通常の entry なら、これより先に entry 数の上限に達します。
+
 この数を送らない host では、4,096 path と 8 MiB という既定のままです。
 この field より古い SDK でビルドした guest は field を無視し、同じ既定を使い続けます。
 4,096 path より大きい View には、host と guest の両方がこの版である必要があります。
-call timeout の field (2 から 6 byte) だけで envelope が `max_buffer_bytes` を超えるときも、host は call timeout を入れません。以前に収まっていた envelope の登録は、そのまま登録でき、復元できます。その guest は call timeout を送らない host のときの上限を使うので、この上限の近くでは timeout を上げても上限が上がらないことがあります。
+call timeout の field (2 から 6 byte) だけで envelope が `max_buffer_bytes` を超えるときも、host は call timeout を入れません。
+以前に収まっていた envelope の登録は、そのまま登録でき、復元できます。
+その guest は call timeout を送らない host のときの上限を使うので、この上限の近くでは timeout を上げても上限が上がらないことがあります。
 同じように、call timeout を送らない host では work の上限は View に合わせて増えるままで、`CallTimeoutMs` より古い SDK でビルドした guest はこの field を無視してその上限を使い続けます。
 plugin が指定した field はそのまま使います。
-指定しなかった `MaxBytes` は、plugin が指定したか host から得たかによらず、有効な `MaxPaths` に合わせて決まります。指定した `MaxWork` は timeout によらずそのまま使います。
+指定しなかった `MaxBytes` は、plugin が指定したか host から得たかによらず、有効な `MaxPaths` に合わせて決まります。
+指定した `MaxWork` は timeout によらずそのまま使います。
 memory の上限がその path の数に対して小さすぎると、guest は入力が不完全だと報告する代わりに、memory を使い切って trap します。
 trap した guest は再起動され、失敗が繰り返されると止められます。
 このため、2 つは合わせて決めてください。
@@ -139,7 +162,7 @@ VPN の service SID から IPv6 unicast を最長一致で引く汎用の例は�
 新しく commit された desired set は、それが適用できない場合でも、古い再試行に取って代わります。
 失敗した desired set は、次の event か tick で、最新の ready な View から作り直してください。
 replay の間と入力が不完全な間は書き込みを止めます。
-空で完全な set は出力を取り下げます。
+entry の無い完全な set は出力を取り下げます。
 context guest の local SID の宣言は、replay の barrier の後に行ってください。
 
 | 出力 | host の権限 |
@@ -161,9 +184,9 @@ MUP の session が built-in から渡されるのは、context の grant と、
 EVPN の委譲も、同じように bridge domain を検査します。
 plugin が失敗したときや restore できないときも委譲は予約されたままで、クリーンアップが終わっていない間は、別の plugin がそれを取れません。
 input policy を変えるには、先に登録解除してクリーンアップを終える必要があります。
-context の登録は store manifest の version 3 を使います。
-古い daemon が認可の policy を黙って無視せず、登録を拒否するようにするためです。
-旧来の登録は引き続き version 2 を使います。
+登録が書く store manifest の version は、その機能が必要とするもののうち最も高いものです。
+旧来の登録は 2、input policy 付きは 3、native は 4、SR Policy は 5、probe の宛先は 6、広告の prefix か observe は 7、map は 8、publish は 9、map の読み取りは 10 です。
+古い daemon は、自分が知らない version の manifest を拒否します。新しい機能の設定を無視したまま登録を復元することはありません。
 
 最初の MUP の builder は、GTP4 の ST1+ISD と ST2+DSD に対応します。
 downlink には、明示的な IPv6 の source と、互換な SID の argument の layout が必要です。
@@ -190,16 +213,24 @@ label の transposition と、host が再現できない属性は拒否します
 広告に載せられる SRv6 SID Information Sub-TLV は今も 1 つだけで、SID Flags が立っているものは host が拒否します。
 受信した未知の属性は、この出力の profile の外にあっても、入力の packet model からは読めます。
 
+### 順序と失敗
+
 host は、広告が依存する転送を変える前にその広告を withdraw し、転送の出力がすべて成功してから広告します。
 apply は順序付きの収束で、複数の map にまたがる atomic な transaction ではありません。
 失敗すると、転送状態が途中まで書かれたまま、再試行のために所有権を予約して残ることがあります。
 入力を失うと、保留中の作業を無効にし、owner の範囲のクリーンアップを始めます。
+stats は、入力の ready と fault、クリーンアップの保留、desired と applied の revision、最後の出力の失敗を示します。
+
+### 再起動
+
 永続化した owner の inventory は、peer の companion と共有の MUP gate の依存を含め、失敗した削除を daemon の再起動を跨いで保持します。
 input policy 付きで登録した plugin は、key を持つ group を宣言するかどうかによらず、scope に入る local SID を daemon の再起動の後に持ち越し、replay の後に宣言し直したときに引き継ぎます。graceful restart の同期が決まってから 5 秒たっても宣言していない SID は消します。
 広告は持ち越しません。restore が登録の段階に達すると、restore は広告を消します。
 それ以後、plugin が宣言し直すまで、その SID を使う経路は広告されないままです。
 登録より前に失敗した restore は、状態をそのまま残し、経路は広告しないままにします。
-stats は、入力の ready と fault、クリーンアップの保留、desired と applied の revision、最後の出力の失敗を示します。
+
+### quota の単位
+
 転送の quota とその使用量は、所有する IPv4/IPv6 の headend の key、MUP の uplink の key、EVPN の peer の slot、EVPN の MAC の key を数えます。
 たとえば、MAC を 2 つ持つ EVPN の peer 1 つは 3 単位を使います。
 同じ内容の service の宣言を繰り返しても、同じ key を 1 回だけ使います。
@@ -213,4 +244,4 @@ inventory の読み取りの失敗は、完全な数のように黙って見せ�
 
 読み取り専用と書き込みのビルド全体、登録の policy、再試行の扱いは [composition の guest](examples/cplane-route-composition/README.ja.md) を参照してください。
 repository root で `make cplane-route-composition-observer` を実行すると書き込みの import の無い artifact を、`make cplane-route-composition` を実行すると書き込みを行う artifact をビルドします。
-`go test ./pkg/cplane -run TestCompositionWASMReplayAndWithdraw` は、書き込みを行う artifact をビルドしてから、実際の host で試験します。
+`make cplane-route-composition && go test ./pkg/cplane -run TestCompositionBackendReplayAndWithdraw` は、書き込みを行う controller を native と WASM の両方で実際の host で試験します。artifact が無ければ WASM の半分は skip されます。

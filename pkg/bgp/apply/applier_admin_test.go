@@ -400,3 +400,19 @@ func TestApplyLocalSRPolicyCapped(t *testing.T) {
 		}
 	})
 }
+
+func TestQueryActiveSRPolicy(t *testing.T) {
+	ep := netip.MustParseAddr("2001:db8::a")
+	a := NewApplier(newFakeHeadend(), testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	a.ApplyLocalSRPolicy(LocalSRPolicy(20, ep, segs("fd00:1::"), 123), false)
+	cp, err := a.ActiveSRPolicy(20, ep)
+	if err != nil || cp.Origin != bgp.OriginLocal || cp.Preference != 123 || !slices.Equal(cp.SegmentList, segs("fd00:1::")) {
+		t.Fatal(err, cp)
+	}
+	a.srPolicy.mu.Lock()
+	_, err = a.ActiveSRPolicy(20, ep)
+	a.srPolicy.mu.Unlock()
+	if err == nil {
+		t.Fatal("did not report contention")
+	}
+}

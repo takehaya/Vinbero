@@ -103,7 +103,7 @@ func cplaneSubcommand() *cli.Command {
 						Name: "advertise-prefix", Usage: "Exact IPv6 prefix outside locator space (repeatable)",
 					},
 					&cli.StringSliceFlag{
-						Name: "observe", Usage: "link:<pattern>, route:<vrf>:<prefix>, peer:<address> for BGP session state or plugin:<name> (repeatable)",
+						Name: "observe", Usage: "link:<pattern>, route:<vrf>:<prefix>, peer:<address> for BGP session state, map:<slot type>:<slot>/<name> or plugin:<name> (repeatable)",
 					},
 					&cli.StringSliceFlag{Name: "map", Usage: "Private XDP map, e.g. headend_v4:16/backends (repeatable)"},
 					&cli.StringSliceFlag{Name: "sr-policy-color", Usage: "Node-wide color or inclusive range, e.g. 100-199 (repeatable)"},

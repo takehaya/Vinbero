@@ -42,6 +42,9 @@ func decodePublications(items []*v1.PluginPublication, limit int) (map[string]st
 
 func (s Scope) observationSources() (host, publishers []string) {
 	for _, topic := range s.Observe {
+		if strings.HasPrefix(topic, "map:") {
+			continue
+		}
 		if name, ok := strings.CutPrefix(topic, "plugin:"); ok {
 			publishers = append(publishers, name)
 		} else {
@@ -62,6 +65,10 @@ func validateTopics(topics []string) error {
 			switch kind {
 			case "link", "peer", "route":
 				continue // HostFeed.filters validates the selector against the host.
+			case "map":
+				if mapID.MatchString(name) {
+					continue
+				}
 			case "plugin":
 				if bpf.ValidatePluginBundleName(name) == nil {
 					continue
@@ -77,7 +84,7 @@ func validateTopics(topics []string) error {
 // CheckObservationGuest checks a reader's negotiated features and buffer
 // in both the daemon and the conformance harness.
 func (s Scope) CheckObservationGuest(limits wasm.Limits, features uint64) error {
-	if len(s.Observe) == 0 {
+	if !slices.ContainsFunc(s.Observe, func(t string) bool { return !strings.HasPrefix(t, "map:") }) {
 		return nil
 	}
 	// Room for the largest key and value plus the event envelope.

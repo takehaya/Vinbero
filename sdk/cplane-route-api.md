@@ -7,6 +7,7 @@ The SDK exposes the pinned GoBGP **packet model**; it does not expose the GoBGP 
 ## Input and View
 
 Registration opts in with `CplanePluginRegisterRequest.input.version = 1` or `vinbero plugin cplane register --input-policy policy.json`.
+A daemon without BGP runs no control-plane plugins and answers every control-plane plugin RPC with `UNIMPLEMENTED`.
 The policy defines named contexts and grants by family, route target, peer, and prefix.
 VPN, EVPN, MUP and opaque families with an RD require explicit route targets.
 Opaque families without an RD require peers and forbid route targets and prefixes.
@@ -14,6 +15,10 @@ Both `ipv6_unicast` and `sr_policy_ipv6` require peers and prefixes and forbid r
 The `ls` family requires an explicit peer grant and forbids route targets and route prefixes, including for Prefix NLRIs.
 Use [`gobgppath.DecodeLS`](go/cplane/README.md#bgp-ls-input) for the topology.
 Plugins cannot subscribe to `ipv4_unicast`.
+An input policy holds at most 64 contexts, and each context 1 to 64 grants.
+A grant names 1 to 8 families, and at most 128 route targets, 128 peers and 128 prefixes.
+A grant family must be one the registration subscribes to.
+A policy that breaks these limits is refused at registration.
 
 A grant prefix must contain the whole route prefix. For SR Policy the host uses the endpoint as a /128.
 A color-only policy (endpoint `::`) matches only `::/0`, even if the grant lists `::/128`.
@@ -31,18 +36,30 @@ if err != nil { return err }
 view, err := routes.NewView(input, routes.Limits{})
 ```
 
-The host delivers at most the policy's `max_paths` paths (default 4,096, at most 65,536) and passes that number in the envelope as `InputConfig.MaxPaths`.
-Zero `routes.Limits` fields follow it: `MaxPaths` takes the host's number, and `MaxBytes` takes 2 KiB per path, never less than 8 MiB.
-`resolve.NewEngine` with a zero `MaxWork` sizes the work of one evaluation from the call timeout the host passes in the envelope as `InputConfig.CallTimeoutMs`: 2^18 units per second of it, 2^19 for the default `call_timeout_ms` of 2 seconds, whatever `MaxPaths` is.
-A unit is one path a rule selects, one index bucket it probes, one candidate it matches, or, when the envelope carries a call timeout, one supporting path it copies into a result. A `Contains` rule visits only the prefix lengths the right side holds for the address's family; it reads the index once per address and length in an evaluation, keeping at most 2^16 buckets (an address first met once they are kept is read at every visit), but charges every visit.
+The View holds at most the policy's `max_paths` paths and the host passes that number in the envelope as `InputConfig.MaxPaths`.
+Raising it raises what the guest keeps, but neither the WASM memory limit (`settings.cplane_plugins.limits.max_memory_pages`) nor the quota on what a plugin may hold, so raise `max_paths`, the memory limit and the quota together.
+A MUP controller with more than 4,096 sessions also needs `settings.cplane_plugins.quotas.max_headend_entries` raised.
+
+| Limit | Default | Maximum | Where it comes from |
+| --- | --- | --- | --- |
+| Paths delivered (`InputConfig.MaxPaths`) | 4,096 | 65,536 | the policy's `max_paths` |
+| `routes.Limits.MaxBytes` | 2 KiB per path, at least 8 MiB | — | a zero field follows `MaxPaths` |
+| `resolve.Limits.MaxWork` | 2^18 units per second of the call timeout (2^19 for 2 s) | — | the envelope's `InputConfig.CallTimeoutMs`, or the field; a derived bound stops at 2^31 - 1 |
+| Entries in one declaration | 4,096 | 131,072 | the quota it is charged against |
+
+A unit is one path a rule selects, one index bucket it probes, one candidate it matches, or, when the envelope carries a call timeout, one supporting path it copies into a result.
+A `Contains` rule visits only the prefix lengths the right side holds for the address's family.
+It reads the index once per address and length in an evaluation and keeps at most 2^16 buckets; an address first met once the cache is full is read at every visit, and every visit is charged.
 The host stops a call into a WASM instance that runs past `call_timeout_ms` however many paths the View holds, and in a WASM guest 2^18 units take roughly half a second, so an evaluation that needs more than its timeout allows reports its input incomplete instead of being stopped.
-Raising `call_timeout_ms` raises the bound in proportion, up to 2^31 - 1 units (about 8,192 seconds), and lowering it lowers the bound.
-The units estimate time and are no deadline: a slower or busier host can still stop the call first, and the controller's own work outside the evaluation, which grows with its paths, is not counted.
-The host sends the call timeout only to a WASM instance. A native controller, whose units cost much less, gets none, and like a guest whose host does not send one it allows 256 units of work per path the View may hold, never less than 2^20, and does not charge the supporting paths it copies, so it accepts what it accepted before the host sent the timeout.
-With a call timeout, the MUP controller spends 4 units per path, and each session adds one per bucket it probes, one per candidate it matches and one per path supporting its result. An ST1 probes each distinct ISD prefix length and matches each ISD containing its endpoint; an ST2 probes once and matches each DSD with its Direct Segment. With one prefix length and one matching candidate supported by one path, a session costs 7 units, and a View of 65,536 paths fits the bound of the default timeout.
-Raising `max_paths` in the policy therefore raises what the guest keeps.
-It raises neither the WASM memory limit (`settings.cplane_plugins.limits.max_memory_pages`) nor the quota on what a plugin may hold: a MUP controller with more than 4,096 sessions also needs `settings.cplane_plugins.quotas.max_headend_entries` raised.
-One declaration (one transaction) may carry as many entries as the quota it is charged against: the headend quota for headend sets, the advertisement or local-SID quota for those, and the headend and advertisement quotas added for a composition. The limit is at least 4,096 and at most 131,072, which is also what an unbounded quota allows in one declaration. The declaration's size is limited to 512 wire bytes per allowed entry, and at least 16 MiB.
+Raising `call_timeout_ms` raises the bound in proportion, up to 2^31 - 1 units, and lowering it lowers the bound.
+The units estimate time and are not a deadline: a slower or busier host can still stop the call first, and the controller's own work outside the evaluation, which grows with its paths, is not counted.
+A native controller, whose units cost much less, gets no call timeout, and like a guest whose host does not send one it allows 256 units of work per path the View may hold, never less than 2^20, and does not charge the supporting paths it copies, so it accepts what it accepted before the host sent the timeout.
+With a call timeout, the MUP controller spends 4 units per path, and each session adds one per bucket it probes, one per candidate it matches and one per path supporting its result; with one prefix length, one matching candidate and one supporting path, a session costs 7 units, and a View of 65,536 paths fits the bound of the default timeout.
+
+One declaration (one transaction) may carry as many entries as the quota it is charged against: the headend quota for headend sets, the advertisement or local-SID quota for those, and the headend and advertisement quotas added for a composition.
+Its size is limited too, counted as the memory that decoding it takes: `2 × max(16 MiB, N × 512 bytes) + N × 6 KiB` for a declaration that may carry N entries.
+With ordinary entries the entry limit is reached first.
+
 A host that does not send the number leaves the defaults of 4,096 paths and 8 MiB, and a guest built with an SDK that predates the field ignores it and keeps those defaults; both host and guest need this version for a View larger than 4,096 paths.
 The host also leaves the call timeout out when the field alone (2 to 6 bytes) would take the envelope past `max_buffer_bytes`, so a registration whose envelope fitted before still registers and restores; its guest then keeps the bound of a host that does not send the timeout, which near that limit can mean a raised timeout no longer raises the bound.
 Likewise a host that does not send the call timeout leaves the work bound that grows with the View, and a guest built with an SDK that predates `CallTimeoutMs` ignores the field and keeps that bound.
@@ -109,7 +126,7 @@ After `engine.Update(events)` reports Ready, builders consume resolved pairs and
 `Client.ApplyComposition` uses the existing bounded apply transaction transport.
 A newer committed desired set supersedes older retries even when the newer set cannot apply.
 Rebuild a failed desired set from the latest ready View on the next event or tick.
-Replay and incomplete input suspend writes; an empty complete set withdraws outputs.
+Replay and incomplete input suspend writes; a complete set with no entries withdraws outputs.
 Local SID declarations for a context guest should be made after the replay barrier.
 
 | Output | Host authority |
@@ -131,8 +148,8 @@ MUP sessions are handed away from built-ins only by explicit delegation matching
 EVPN delegation similarly checks the bridge domain.
 Delegations stay reserved when a plugin fails or cannot restore, and cannot be taken by a different plugin while cleanup is outstanding.
 Changing input policy requires unregistering and finishing cleanup first.
-Context registrations use store manifest version 3 so an older daemon refuses them rather than silently ignoring their authorization policy.
-Legacy registrations continue using version 2.
+A registration writes the highest store manifest version its features need: 2 for a legacy registration, 3 with an input policy, 4 for a native backend, 5 for SR Policy, 6 for probe destinations, 7 for advertise prefixes or observe, 8 for maps, 9 for publish and 10 for reading a map.
+An older daemon refuses a version it does not know, so it never restores a registration while ignoring what that version added.
 
 The initial MUP builders support GTP4 ST1+ISD and ST2+DSD.
 The downlink requires an explicit IPv6 source and a compatible SID argument layout; the uplink leaves the DSD SID unchanged.
@@ -151,12 +168,20 @@ SID Structure is retained; label transposition and attributes the host cannot re
 An advertisement still carries exactly one SRv6 SID Information Sub-TLV, and the host refuses one with SID Flags set.
 Unknown received attributes remain available in the input packet model even when they are outside this output profile.
 
+### Ordering and failure
+
 The host withdraws advertisements before changing their forwarding dependencies and advertises only after all forwarding outputs succeed.
 Apply is ordered convergence, not an atomic multi-map transaction; a failure can leave partial forwarding state with ownership reserved for retry.
 Input loss invalidates pending work and initiates owner-scoped cleanup.
+Stats expose input readiness/fault, cleanup pending, and desired/applied revisions with the last output failure.
+
+### Restart
+
 Persistent owner inventories preserve failed deletes across daemon restart, including peer companions and shared MUP gate dependencies.
 A plugin registered with an input policy keeps its local SIDs within its scope across a daemon restart, whether or not it declares keyed groups, and takes them over when it declares them again after its replay; one it has not declared 5 seconds after graceful restart synchronization is settled is removed. Its advertisements do not survive: once its restore reaches registration, the restore deletes them, and the routes that use its SIDs stay unadvertised until it declares them again. A restore that fails before registration leaves the state in place and the routes unadvertised.
-Stats expose input readiness/fault, cleanup pending, and desired/applied revisions with the last output failure.
+
+### Quota units
+
 The forwarding quota and its usage count owned IPv4/IPv6 headend keys, MUP uplink keys, EVPN peer slots, and EVPN MAC keys.
 For example, one EVPN peer with two MACs uses three units; repeated equivalent service declarations use the same keys once.
 Shared MUP gates and reverse peer companions are dependencies and do not consume additional per-plugin units.
@@ -167,4 +192,4 @@ The legacy standalone conformance validator lacks context policy and rejects com
 
 See [the composition guest](examples/cplane-route-composition/README.md) for complete read-only and writing builds, registration policies, and retry handling.
 From the repository root, `make cplane-route-composition-observer` builds an artifact without write imports, and `make cplane-route-composition` builds the writing artifact.
-`go test ./pkg/cplane -run TestCompositionWASMReplayAndWithdraw` exercises the writing artifact in the real host after building it.
+`make cplane-route-composition && go test ./pkg/cplane -run TestCompositionBackendReplayAndWithdraw` runs the writing controller natively and as WASM in the real host. Without the artifact, the WASM half is skipped.

@@ -5,8 +5,9 @@ package main
 
 import (
 	"github.com/takehaya/vinbero/sdk/go/cplane"
-	"github.com/takehaya/vinbero/sdk/go/cplane/l4lb"
 	"github.com/takehaya/vinbero/sdk/go/cplane/guest"
+	"github.com/takehaya/vinbero/sdk/go/cplane/guest/query"
+	"github.com/takehaya/vinbero/sdk/go/cplane/l4lb"
 )
 
 func init() {
@@ -17,7 +18,7 @@ func init() {
 			if err != nil {
 				return err
 			}
-			c, err = l4lb.New(grants, &cplane.Client{Host: guest.Host{}}, guest.Log)
+			c, err = l4lb.New(grants, &cplane.Client{Host: query.Host{}}, guest.Log)
 			return err
 		},
 		Events: func(events []cplane.Event) []cplane.EventResult { return c.Update(events) },
