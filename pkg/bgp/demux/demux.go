@@ -43,7 +43,7 @@ var ErrAlreadyStarted = errors.New("demux: already started")
 var ErrFamilyNotDelivered = bgp.ErrFamilyNotDelivered
 
 // consumer is one registered handler and the families it asked for. A nil
-// families map means every family.
+// families map means the default families (everything except LS for a built-in).
 type consumer struct {
 	name     string
 	families map[bgp.Family]struct{}
@@ -59,13 +59,13 @@ type consumer struct {
 
 // wants reports whether this consumer subscribed to fam. Non-builtin (plugin)
 // consumers never receive non-deliverable families (such as ipv4_unicast) even
-// when they subscribe to all families (c.families == nil).
+// with a wildcard subscription (c.families == nil).
 func (c *consumer) wants(fam bgp.Family) bool {
 	if !c.builtin && !bgp.IsDeliverableFamily(fam) {
 		return false
 	}
 	if c.families == nil {
-		return true
+		return fam != bgp.FamilyLS
 	}
 	_, ok := c.families[fam]
 	return ok
@@ -187,12 +187,12 @@ func (d *Demux) RegisterBuiltin(name string, families []bgp.Family, handler bgp.
 }
 
 // register adds a consumer. families restricts delivery; passing none
-// delivers every family. The returned cancel removes the consumer and is
+// excludes LS. The returned cancel removes the consumer and is
 // safe to call more than once. A family outside bgp.DeliverableFamilies is
 // refused before anything is kept.
 //
 // Registering after Start replays the loc-rib for the declared families
-// (every deliverable family, when none were declared) so the consumer
+// (the default families when none were declared) so the consumer
 // converges on routes that arrived before it existed.
 func (d *Demux) register(name string, families []bgp.Family, handler bgp.RouteHandler, builtin, wantReplay bool) (func(), error) {
 	if handler == nil {
@@ -377,7 +377,7 @@ func (d *Demux) dispatch(ev bgp.RouteEvent) {
 
 // SnapshotTo replays the loc-rib for the given families to h, applying the
 // same local-origin rule as live delivery. Passing no families replays
-// every deliverable family (bgp.DeliverableFamilies).
+// the default families (bgp.WildcardFamilies).
 //
 // A consumer needs this when its view has to be rebuilt rather than
 // updated: a plugin that was restarted has no memory of anything, and one
@@ -400,7 +400,7 @@ func (d *Demux) SnapshotTo(families []bgp.Family, h bgp.RouteHandler) error {
 	}
 	want := families
 	if len(want) == 0 {
-		want = bgp.DeliverableFamilies()
+		want = bgp.WildcardFamilies()
 	}
 	for _, fam := range want {
 		err := d.lister.ListRoutes(fam, func(ev bgp.RouteEvent) {
@@ -456,7 +456,7 @@ func (d *Demux) RetractClaimedFromBuiltins() {
 	}
 
 	var retracted int
-	for _, fam := range bgp.DeliverableFamilies() {
+	for _, fam := range bgp.WildcardFamilies() {
 		err := d.lister.ListRoutes(fam, func(ev bgp.RouteEvent) {
 			if ev.Source.IsLocal() || ev.IsWithdraw {
 				return
@@ -584,7 +584,7 @@ func (d *Demux) ReplayBuiltinScoped(name string, families []bgp.Family, scope fu
 	defer target.view.mu.Unlock()
 	want := families
 	if len(want) == 0 {
-		want = append(bgp.DeliverableFamilies(), bgp.FamilyIPv4Unicast)
+		want = append(bgp.WildcardFamilies(), bgp.FamilyIPv4Unicast)
 	}
 	deliver := func() error {
 		return d.SnapshotTo(want, func(ev bgp.RouteEvent) {
@@ -648,7 +648,7 @@ func (d *Demux) replay(c *consumer, families []bgp.Family) {
 	}
 	want := families
 	if len(want) == 0 {
-		want = bgp.DeliverableFamilies()
+		want = bgp.WildcardFamilies()
 		if c.builtin {
 			want = append(want, bgp.FamilyIPv4Unicast)
 		}

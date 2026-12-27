@@ -1309,6 +1309,8 @@ func familyFromAPI(f *gobgpapi.Family) (bgp.Family, bool) {
 		return bgp.FamilyMUPIPv4, true
 	case f.GetAfi() == gobgpapi.Family_AFI_IP6 && f.GetSafi() == gobgpapi.Family_SAFI_MUP:
 		return bgp.FamilyMUPIPv6, true
+	case f.GetAfi() == gobgpapi.Family_AFI_LS && f.GetSafi() == gobgpapi.Family_SAFI_LS:
+		return bgp.FamilyLS, true
 	default:
 		if spec, ok := bgp.LookupOpaqueFamilyCode(uint16(f.GetAfi()), uint8(f.GetSafi())); ok {
 			return spec.Name, true
@@ -1397,6 +1399,8 @@ func familyToAPI(f bgp.Family) (*gobgpapi.Family, error) {
 		return &gobgpapi.Family{Afi: gobgpapi.Family_AFI_L2VPN, Safi: gobgpapi.Family_SAFI_EVPN}, nil
 	case bgp.FamilyMUPIPv4:
 		return &gobgpapi.Family{Afi: gobgpapi.Family_AFI_IP, Safi: gobgpapi.Family_SAFI_MUP}, nil
+	case bgp.FamilyLS:
+		return &gobgpapi.Family{Afi: gobgpapi.Family_AFI_LS, Safi: gobgpapi.Family_SAFI_LS}, nil
 	case bgp.FamilyMUPIPv6:
 		return &gobgpapi.Family{Afi: gobgpapi.Family_AFI_IP6, Safi: gobgpapi.Family_SAFI_MUP}, nil
 	default:

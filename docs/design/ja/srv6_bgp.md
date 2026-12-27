@@ -367,6 +367,9 @@ RFC 9830 に従う受信側は、どちらも無い SR Policy を malformed と�
 
 ## color 紐付け (auto-steering) のメンタルモデル
 
+[srpce plugin](../../../sdk/examples/cplane-srpce/README.ja.md) は `ls` (SAFI 71) で受け取った topology から最短経路を求めます。
+結果を log に出すだけで、SR Policy の候補や選択結果は変えません。
+
 ### 経路と SR Policy を結ぶ
 
 受信した VPN 経路に color が付いていると、その color と経路の next hop から {color, endpoint} を作り、同じ鍵を持つ SR Policy を探します。endpoint は経路の next hop と一致する必要があります。SRv6 の transport は IPv6 なので、endpoint は IPv6 に限ります。next hop が IPv4 の経路は SR Policy に結び付けず、service SID へそのまま転送します。

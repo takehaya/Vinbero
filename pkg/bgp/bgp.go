@@ -142,6 +142,7 @@ const (
 	FamilyEVPN         Family = "evpn"     // AFI 25 (L2VPN) / SAFI 70 (EVPN)
 	FamilyMUPIPv4      Family = "mup_ipv4" // AFI 1 (IPv4) / SAFI 85 (BGP MUP, GTP4)
 	FamilyMUPIPv6      Family = "mup_ipv6" // AFI 2 (IPv6) / SAFI 85 (BGP MUP, GTP6)
+	FamilyLS           Family = "ls"       // AFI 16388 / SAFI 71, BGP-LS input only
 )
 
 func (f Family) String() string { return string(f) }
@@ -161,13 +162,12 @@ func (f Family) Valid() bool {
 func ParseFamily(s string) (Family, error) {
 	f := Family(s)
 	if !f.Valid() {
-		return "", fmt.Errorf("unknown BGP family %q (want vpnv4|vpnv6|ipv4_unicast|ipv6_unicast|sr_policy_ipv6|evpn|mup_ipv4|mup_ipv6)", s)
+		return "", fmt.Errorf("unknown BGP family %q (want vpnv4|vpnv6|ipv4_unicast|ipv6_unicast|sr_policy_ipv6|evpn|mup_ipv4|mup_ipv6|ls)", s)
 	}
 	return f, nil
 }
 
-// deliverableBuiltinFamilies are the built-in families whose received routes
-// reach route consumers, in the order a full snapshot replays them.
+// deliverableBuiltinFamilies lists the built-in families a plugin can request.
 var deliverableBuiltinFamilies = [...]Family{
 	FamilyVPNv4,
 	FamilyVPNv6,
@@ -176,12 +176,17 @@ var deliverableBuiltinFamilies = [...]Family{
 	FamilyEVPN,
 	FamilyMUPIPv4,
 	FamilyMUPIPv6,
+	FamilyLS,
 }
 
-// DeliverableFamilies lists the families whose received routes reach route
-// consumers: the built-in ones, then every registered opaque family sorted
-// by name. A family outside this list may be negotiated with peers, but no
-// consumer receives its routes, live or in a snapshot.
+// WildcardFamilies omits LS so a wildcard subscription never reads the
+// topology. Only a plugin with an LS input grant subscribes to it.
+func WildcardFamilies() []Family {
+	return slices.DeleteFunc(DeliverableFamilies(), func(f Family) bool { return f == FamilyLS })
+}
+
+// DeliverableFamilies lists the families a plugin can subscribe to, with
+// the built-in families followed by registered opaque families sorted by name.
 //
 // The opaque part is read when called, but a BGP session creates its table
 // for an opaque family only when it starts, and only for the families GoBGP
@@ -199,7 +204,7 @@ func DeliverableFamilies() []Family {
 	return out
 }
 
-// IsDeliverableFamily reports whether f is one of DeliverableFamilies.
+// IsDeliverableFamily reports whether a consumer may subscribe to f explicitly.
 func IsDeliverableFamily(f Family) bool {
 	if slices.Contains(deliverableBuiltinFamilies[:], f) {
 		return true

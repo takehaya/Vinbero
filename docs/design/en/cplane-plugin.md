@@ -259,6 +259,21 @@ sequenceDiagram
     Q->>G: discard the view at start, hold declarations until end, and rebuild
 ```
 
+### BGP-LS topology input
+
+A plugin can read the topology exported by a BGP-LS speaker ([RFC 9552](https://www.rfc-editor.org/rfc/rfc9552.html), [RFC 9514](https://www.rfc-editor.org/rfc/rfc9514.html)).
+Add `ls` to the [peer's families](configuration.md#bgppeers) and grant `ls` to an input context with explicit peers.
+The grant accepts peer addresses or prefixes and forbids route targets and route prefixes.
+A subscription that names `ls` without this grant fails registration.
+Omitting `--family` includes LS only with the grant.
+Registering a plugin leaves peer sessions unchanged.
+
+The host reports `FeatureLS` (8192) in `input_features` and delivers the topology in `bgp_path`.
+The [srpce example](../../../sdk/examples/cplane-srpce/README.md) reads Node and Link advertisements and computes a shortest-path tree without write capabilities.
+The live stream and snapshots use the same destination key, the complete NLRI serialized by GoBGP.
+The pinned GoBGP decoder drops some unknown NLRI descriptors before they reach its RIB, so paths distinguished only by such a descriptor can collapse.
+The SDK preserves every byte of the key it receives.
+
 ## Behavior claims
 
 A plugin declares the codepoints it claims at registration. Routes with a claimed
@@ -1816,7 +1831,7 @@ If the buffer is outside guest memory, it returns -1. The host function does not
 the guest's `alloc` because some language runtimes do not allow reentry while a host function
 runs. The contents are capabilities, families, claimed behaviors, locators, VRFs, headend
 prefixes and each slot. An empty list on any axis other than family means nothing was granted on
-that axis; an empty family list means all families.
+that axis; an empty family list means the default families plus `ls` if granted.
 The values do not change during an instance, and after re-registration the new instance reads
 the new values.
 
@@ -2248,7 +2263,7 @@ registration as is. When the cause is `ipv4_unicast`, do the following.
 
 - If it was written only in the subscribed families, register again under the same name without
   `--family ipv4_unicast`. If it was the only `--family`, specify the family that is needed instead.
-  A registration with no `--family` at all subscribes to all families.
+  Without `--family`, the subscription covers the default families and any granted `ls` input.
 - If it was written in an input policy grant, `unregister` first, because registering with a policy
   different from the remaining input policy is refused. `unregister` removes the plugin's forwarding
   state and advertisements and releases its claims and delegations. Until the grant is fixed and the

@@ -314,6 +314,13 @@ cplane-bgp-observer: ## build the read-only GoBGP packet model example
 		GOOS=wasip1 GOARCH=wasm go build -mod=readonly -buildmode=c-shared -trimpath \
 			-buildvcs=false -ldflags="-s -w" -o ../../../out/cplane-bgp-observer.wasm .
 
+.PHONY: cplane-srpce
+cplane-srpce: ## build the read-only BGP-LS shortest-path example
+	mkdir -p out
+	cd sdk/examples/cplane-srpce && \
+		GOOS=wasip1 GOARCH=wasm go build -mod=readonly -buildmode=c-shared -trimpath \
+			-buildvcs=false -ldflags="-s -w" -o ../../../out/cplane-srpce.wasm .
+
 .PHONY: cplane-route-composition
 cplane-route-composition: ## build the route composition example with write imports
 	mkdir -p out
@@ -345,7 +352,7 @@ cplane-custom-cdplane-behavior: ## Build the JSON-configured custom Cplane and D
 # Every wasm module the controller and native parity tests of pkg/cplane/...
 # load; with VINBERO_CPLANE_PARITY=1 a missing one fails the test.
 .PHONY: cplane-parity-wasm
-cplane-parity-wasm: cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior cplane-opaque-session ## build every wasm module the cplane parity tests load
+cplane-parity-wasm: cplane-example cplane-bgp-observer cplane-route-composition cplane-route-composition-observer cplane-evpn-imet cplane-custom-cdplane-behavior cplane-opaque-session cplane-srpce ## build every wasm module the cplane parity tests load
 
 .PHONY: cplane-opaque-session
 cplane-opaque-session: ## Build the bidirectional custom opaque BGP session WASM controller

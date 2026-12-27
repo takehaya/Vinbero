@@ -367,6 +367,9 @@ On receipt, a candidate path that carries Route Targets is meant for the headend
 
 ## Mental model of color binding (auto-steering)
 
+The [srpce plugin](../../../sdk/examples/cplane-srpce/README.md) can calculate shortest paths from the topology received on `ls` (SAFI 71).
+It logs the result and leaves the SR Policy candidates and their selection unchanged.
+
 ### Binding routes to SR Policies
 
 When a received VPN route carries a color, {color, endpoint} is built from that color and the route's next hop, and the SR Policy with the same key is looked up. The endpoint must equal the route's next hop. SRv6 transport is IPv6, so the endpoint is IPv6 only. A route with an IPv4 next hop is not bound to an SR Policy and is forwarded straight to its service SID.

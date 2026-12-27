@@ -167,7 +167,7 @@ vinberod を再起動しても (計画した停止でも crash でも)、転送�
 |---|---|---|---|
 | `enabled` | bool | `false` | graceful restart を有効にする |
 | `restart_time_sec` | uint | `120` | BGP の Graceful Restart Capability で相手に伝える Restart Time (1..4095 秒)。再起動した vinberod が、相手の End-of-RIB を待って前回の状態を保つ上限にも使います |
-| `families` | 文字列の list | すべて | Graceful Restart を negotiate する family。`vpnv4`、`vpnv6`、`evpn`、`sr_policy_ipv6`、`mup_ipv4`、`mup_ipv6`、`ipv4_unicast`、`ipv6_unicast` と `bgp.global.opaque_families` の名前を書けます。キーがなければ、そのすべてです。`enabled` のとき、知らない名前があると設定の読み込みで失敗します |
+| `families` | 文字列の list | すべて | Graceful Restart を negotiate する family。`vpnv4`、`vpnv6`、`evpn`、`sr_policy_ipv6`、`mup_ipv4`、`mup_ipv6`、`ipv4_unicast`、`ipv6_unicast` と `bgp.global.opaque_families` の名前を書けます。キーがなければ、そのすべてです。BGP-LS も含めるには `ls` を明示します。`enabled` のとき、知らない名前があると設定の読み込みで失敗します |
 | `long_lived.enabled` | bool | `false` | Long-Lived Graceful Restart (RFC 9494) も negotiate する。`enabled` が必要です |
 | `long_lived.restart_time_sec` | uint | `3600` | 相手に伝える Long-lived Stale Time (1..16777215 秒)。Restart Time が尽きたあと、相手がこの node の経路を LLGR_STALE として保つ長さです |
 | `long_lived.families` | 文字列の list | Graceful Restart の family | Long-Lived Graceful Restart を negotiate する family。`families` を書いたときは、そのどれかでなければなりません |
@@ -183,7 +183,7 @@ settings:
 
 相手の vinberod も有効にすると、互いの再起動の間、相手の経路を保ちます。
 
-`long_lived` を有効にすると、Restart Time が過ぎた相手の経路を Long-lived Stale Time の間保ち、LLGR_STALE を付けて届け直します。組み込みのすべての family (`vpnv4`、`vpnv6`、`ipv4_unicast`、`ipv6_unicast`、`sr_policy_ipv6`、`evpn`、`mup_ipv4`、`mup_ipv6`) で、applier は RFC 9494 §4.4 のとおり LLGR_STALE の付かない経路を付いた経路より優先し、NO_LLGR の付いた stale の経路は削除します。MUP では、複数の RD が共有するエントリをどの RD のセッションが持つかもこれで決まります ([srv6_bgp.md](srv6_bgp.md#srv6-mup-mobile-user-plane))。
+`long_lived` を有効にすると、Restart Time が過ぎた相手の経路を Long-lived Stale Time の間保ち、LLGR_STALE を付けて届け直します。転送に使う組み込みのすべての family (`vpnv4`、`vpnv6`、`ipv4_unicast`、`ipv6_unicast`、`sr_policy_ipv6`、`evpn`、`mup_ipv4`、`mup_ipv6`) で、applier は RFC 9494 §4.4 のとおり LLGR_STALE の付かない経路を付いた経路より優先し、NO_LLGR の付いた stale の経路は削除します。MUP では、複数の RD が共有するエントリをどの RD のセッションが持つかもこれで決まります ([srv6_bgp.md](srv6_bgp.md#srv6-mup-mobile-user-plane))。
 
 peer に `passive: true` を指定した場合や group からその設定を引き継いだ場合、再起動後は相手からの接続を待ちます。相手によっては Restart Time が過ぎるまで接続してこないので、[srv6_bgp.md の graceful restart](srv6_bgp.md#graceful-restart) を参照してください。
 
@@ -491,7 +491,7 @@ neighbor 1 つにつき 1 つの entry です。`neighbor` と `neighbor_interfa
 | `description` | string | — | peer の status に出す自由な文章 |
 | `local_address` | string | — | session の送信元 address |
 | `remote_port` | uint32 | `0` (179) | 相手の TCP port。0..65535 で、0 は 179 |
-| `families` | 文字列の list | 空 | negotiate する family。`vpnv4`、`vpnv6`、`ipv4_unicast`、`ipv6_unicast`、`sr_policy_ipv6`、`evpn`、`mup_ipv4`、`mup_ipv6` と `bgp.global.opaque_families` の名前。空なら peer group の list、それが無ければ相手の address の unicast family (unnumbered peer では両方) |
+| `families` | 文字列の list | 空 | negotiate する family。`vpnv4`、`vpnv6`、`ipv4_unicast`、`ipv6_unicast`、`sr_policy_ipv6`、`evpn`、`mup_ipv4`、`mup_ipv6`、`ls` と `bgp.global.opaque_families` の名前。空なら peer group の list、それが無ければ相手の address の unicast family (unnumbered peer では両方) |
 | `passive` | bool | `false` | 自分からは接続せず、相手の接続だけを受ける |
 | `connect_retry_sec` | uint32 | `5` | ConnectRetry の timer |
 | `add_paths_receive` | bool | `false` | ADD-PATH receive (RFC 7911) を negotiate し、1 つの prefix に複数の path を受け取れるようにする |
@@ -501,6 +501,13 @@ neighbor 1 つにつき 1 つの entry です。`neighbor` と `neighbor_interfa
 | `bfd.*` | block | — | BFD (下記) |
 
 link の準備ができていない unnumbered peer は、起動を止めずに pending として待ちます (timer の次の節)。
+
+BGP-LS (AFI 16388、SAFI 71) を受け取るには、専用の peer に `families: [ls]` を設定するか、既存の一覧に `ls` を加えます。
+peer group から `ls` を継承することもできます。
+デフォルトの unicast family だけでは LS は有効になりません。
+[plugin に渡す](cplane-plugin.md#bgp-ls-の-topology-を受け取る)には、input policy で受信元の peer と `max_paths` を指定します。
+1,000 node で約 8,000 path なら 16,384 以上を指定します。
+読み取り専用の例は SR Policy の entry を消費しません。
 
 ### `bgp.peers[]` の timer
 

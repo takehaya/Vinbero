@@ -193,11 +193,41 @@ func familySubscribed(families []bgp.Family, parsed bgp.Family) bool {
 	return false
 }
 
+// A source can replay more than requested, and during replacement an
+// earlier subscription can resolve a new plugin by name. Require a policy
+// for LS even in these cases. The policy checks the grant and peer.
+func (p *plugin) acceptsRoute(ev bgp.RouteEvent) bool {
+	return ev.Family != bgp.FamilyLS || p.input != nil
+}
+
+// A wildcard subscription includes LS only if a grant names it. Keep the
+// stored subscription unchanged so it still follows the default families.
+func (reg *Registration) subscribedFamilies() []bgp.Family {
+	if len(reg.Families) == 0 && reg.hasLSInput() {
+		return bgp.DeliverableFamilies()
+	}
+	return reg.Families
+}
+
+func (reg *Registration) hasLSInput() bool {
+	for _, ctx := range reg.Input.GetContexts() {
+		for _, grant := range ctx.GetGrants() {
+			if slices.Contains(grant.GetFamilies(), string(bgp.FamilyLS)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // checkDeliveredFamilies refuses a registration that names, in its
 // subscription or in an input grant, a family no plugin receives: it would
 // wait for routes that never come, and a replay of such a subscription fails.
 // The demux checks the subscription again; nothing else checks the grants.
 func checkDeliveredFamilies(reg *Registration) error {
+	if slices.Contains(reg.Families, bgp.FamilyLS) && !reg.hasLSInput() {
+		return fmt.Errorf("cplane: plugin %q: ls requires an input context granting ls", reg.Name)
+	}
 	for _, f := range reg.Families {
 		if err := bgp.CheckDeliverableFamily(f); err != nil {
 			return fmt.Errorf("cplane: plugin %q: %w", reg.Name, err)
@@ -238,6 +268,12 @@ func validateInputGrantFamily(ctxName, f string, g *v1.CplaneInputGrant, familie
 	if rtFamily(f) {
 		if len(g.RouteTargets) == 0 {
 			return fmt.Errorf("input %q: RT-based family %s needs route targets", ctxName, f)
+		}
+		return nil
+	}
+	if parsed == bgp.FamilyLS {
+		if len(g.RouteTargets) > 0 || len(g.Prefixes) > 0 || len(g.Peers) == 0 {
+			return fmt.Errorf("input %q: ls needs explicit peers without RTs or prefixes", ctxName)
 		}
 		return nil
 	}
@@ -523,9 +559,19 @@ func (c *inputContext) matches(family string, peer netip.Addr, path *gobgppath.P
 	return false
 }
 func (p *inputPolicy) memberships(r *v1.PluginRoute) ([]string, error) {
-	path, err := gobgppath.Decode(inputSDKRoute(r))
-	if err != nil {
-		return nil, err
+	// LS grants match the peer alone. A TLV the packet library cannot
+	// decode must not turn a valid LS update into a failed replay.
+	path := &gobgppath.Path{}
+	if r.Family == string(bgp.FamilyLS) {
+		if b := r.BgpPath; b == nil || b.Afi != gp.AFI_LS || b.Safi != gp.SAFI_LS || b.EncodingError != "" {
+			return nil, gobgppath.ErrMalformed
+		}
+	} else {
+		decoded, err := gobgppath.Decode(inputSDKRoute(r))
+		if err != nil {
+			return nil, err
+		}
+		path = decoded
 	}
 	peer, e := netip.ParseAddr(r.Peer)
 	if e != nil {
@@ -698,7 +744,7 @@ func (p *inputPolicy) hasDelegation() bool {
 	return false
 }
 func (p *inputPolicy) delegates(ev bgp.RouteEvent, target func(bgp.RouteEvent) (string, uint16, bool)) bool {
-	if p == nil {
+	if p == nil || ev.Family == bgp.FamilyLS {
 		return false
 	}
 	r := EncodeRouteEvent(ev)

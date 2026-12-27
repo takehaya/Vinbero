@@ -141,6 +141,8 @@ func pathToRouteEventWithMetadata(p *apiutil.Path, bestKnown bool) (bgp.RouteEve
 		NoLLGR:     noLLGR,
 	}
 	switch fam {
+	case bgp.FamilyLS:
+		return ev, true // Only the full path, never a flattened service route.
 	case bgp.FamilyVPNv4, bgp.FamilyVPNv6:
 		ev.VPN = decodeVPNRoute(p, fam)
 	case bgp.FamilyIPv4Unicast, bgp.FamilyIPv6Unicast:
@@ -255,6 +257,8 @@ func apiFamilyToVinbero(f gobgppkt.Family) (bgp.Family, bool) {
 		return bgp.FamilyMUPIPv4, true
 	case gobgppkt.RF_MUP_IPv6:
 		return bgp.FamilyMUPIPv6, true
+	case gobgppkt.RF_LS:
+		return bgp.FamilyLS, true
 	default:
 		if spec, ok := bgp.LookupOpaqueFamilyCode(f.Afi(), f.Safi()); ok {
 			return spec.Name, true

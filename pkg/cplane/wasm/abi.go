@@ -88,8 +88,11 @@ const FeatureLocalSIDCSID uint64 = 64
 // FeatureObservation is negotiated in both directions.
 const FeatureObservation uint64 = 1024
 
+// FeatureLS says an input context can request BGP-LS paths by peer.
+const FeatureLS uint64 = 8192
+
 // HostFeatures is the bitmap input_features reports.
-const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata | FeatureOpaqueFamilies | FeatureLocalSIDCSID | FeatureObservation
+const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata | FeatureOpaqueFamilies | FeatureLocalSIDCSID | FeatureObservation | FeatureLS
 
 // HostModule is the import module name for Vinbero's capability functions.
 // WASI runtime services are linked separately as wasi_snapshot_preview1.

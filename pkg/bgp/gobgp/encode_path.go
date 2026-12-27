@@ -170,6 +170,10 @@ func packetRouteKey(nlri gobgppkt.NLRI) ([]byte, error) {
 		}
 		key := append(rd, n.Prefix.Addr().AsSlice()...)
 		return append(key, byte(n.Prefix.Bits())), nil
+	case *gobgppkt.LsAddrPrefix:
+		// GoBGP keys the LS table on the full NLRI. String omits
+		// descriptors such as the OSPF area.
+		return n.Serialize()
 	case *gobgppkt.PluginOpaqueNLRI:
 		return n.RouteKey(), nil
 	default:

@@ -115,7 +115,7 @@ type Registration struct {
 	// Config is the operator's configuration blob, opaque to the host.
 	Config []byte
 	// Families restricts which BGP families the plugin is delivered.
-	// Empty means every family.
+	// Empty means the default families, plus LS if granted by Input.
 	Families []bgp.Family
 	// Behaviors are the SRv6 endpoint behavior codepoints the plugin
 	// claims. Routes naming one are withheld from the built-in appliers.
@@ -1054,7 +1054,7 @@ func (m *Manager) subscribePlugin(reg Registration) (func(), error) {
 	// swap in Register it still reaches the version that is running. The
 	// overlap costs a duplicate event, which a consumer declaring desired sets
 	// absorbs.
-	return subscribe(reg.Name, reg.Families, m.handlerFor(reg.Name))
+	return subscribe(reg.Name, reg.subscribedFamilies(), m.handlerFor(reg.Name))
 }
 
 func (m *Manager) prepareClaimsForSubscribe(ctx context.Context, reg Registration, p *plugin, previousClaims []uint16) error {
@@ -2703,8 +2703,10 @@ func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 		return
 	}
 	batcher := newSnapshotBatcher(p.worker)
-	err := m.snapshots.SnapshotTo(p.reg.Families, func(ev bgp.RouteEvent) {
-		batcher.add(m.routeBatch(ev))
+	err := m.snapshots.SnapshotTo(p.reg.subscribedFamilies(), func(ev bgp.RouteEvent) {
+		if p.acceptsRoute(ev) {
+			batcher.add(m.routeBatch(ev))
+		}
 	})
 	count := batcher.flush()
 	if err != nil {
@@ -2809,8 +2811,8 @@ func (m *Manager) snapshotFor(name string) error {
 		return fmt.Errorf("cplane: plugin %q stopped during replay submission", name)
 	}
 	stopped := false
-	if err := m.snapshots.SnapshotTo(p.reg.Families, func(ev bgp.RouteEvent) {
-		if !stopped && !p.worker.submitBlocking(m.routeBatch(ev)) {
+	if err := m.snapshots.SnapshotTo(p.reg.subscribedFamilies(), func(ev bgp.RouteEvent) {
+		if !stopped && p.acceptsRoute(ev) && !p.worker.submitBlocking(m.routeBatch(ev)) {
 			stopped = true
 		}
 	}); err != nil {
@@ -3044,7 +3046,7 @@ func (m *Manager) routeTo(name string, ev bgp.RouteEvent) (gone bool) {
 	p, ok := m.plugins[name]
 	dead := ok && p.isDead()
 	m.mu.Unlock()
-	if !ok || dead {
+	if !ok || dead || !p.acceptsRoute(ev) {
 		return false
 	}
 	batch := m.routeBatch(ev)
