@@ -72,10 +72,10 @@ static __always_inline int nosrh_dispatchable(const struct sid_function_entry *e
 
 // Whether a packet without an SRH runs the End.M.GTP6.D of entry: a UDP
 // packet to the GTP-U port (2152), and only when the SID has an SR policy
-// bound, which it encapsulates the packet into (RFC 9433 §6.3). Any other
-// packet goes on as before to the headend stage, where a covering entry may
-// take it, or to the kernel: the tail-called program could not hand it back.
-// ip6h is checked against data_end by the caller.
+// bound, which it encapsulates the packet into (RFC 9433 §6.3). At the front
+// door any other packet goes on to the headend stage, where a covering entry
+// may take it; after a local SID's advance it goes to the kernel. ip6h is
+// checked against data_end by the caller (the no-SRH dispatcher, re-dispatch).
 static __always_inline int nosrh_gtp6_d_bound(
     struct xdp_md *ctx, const struct sid_function_entry *entry, struct ipv6hdr *ip6h)
 {

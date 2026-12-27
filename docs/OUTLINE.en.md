@@ -144,6 +144,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [sr-policy-2site](examples/interop-clab/scenarios/sr-policy-2site/README.md) | Color-based SR Policy steering (Vinbero ⇄ FRR)
 - [sr-policy-bgp-2site](examples/interop-clab/scenarios/sr-policy-bgp-2site/README.md) | Edge-to-edge SR Policy exchange and TE (Vinbero ⇄ Vinbero)
 - [evpn-2site](examples/interop-clab/scenarios/evpn-2site/README.md) | SRv6 EVPN L2VPN over BGP (Vinbero ⇄ Vinbero)
+- [evpn-rt5-irb-2site](examples/interop-clab/scenarios/evpn-rt5-irb-2site/README.md) | Routing between subnets with EVPN RT5 and IRB (Vinbero ⇄ Vinbero)
 - [evpn-multihoming](examples/interop-clab/scenarios/evpn-multihoming/README.md) | SRv6 EVPN multi-homing
 - [mup-2site](examples/interop-clab/scenarios/mup-2site/README.md) | BGP MUP controller, GW/PE and gNB/DN data path
 - [mup-2site-multivrf](examples/interop-clab/scenarios/mup-2site-multivrf/README.md) | Two VRFs on one GW with overlapping F-TEIDs

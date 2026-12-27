@@ -143,6 +143,7 @@ docs/OUTLINE.en.md と同じ Part、章、項目を同じ順番で持ちます�
 - [sr-policy-2site](examples/interop-clab/scenarios/sr-policy-2site/README.ja.md) | color による SR Policy の steering（Vinbero ⇄ FRR）
 - [sr-policy-bgp-2site](examples/interop-clab/scenarios/sr-policy-bgp-2site/README.ja.md) | edge 同士の SR Policy の交換と TE（Vinbero ⇄ Vinbero）
 - [evpn-2site](examples/interop-clab/scenarios/evpn-2site/README.ja.md) | BGP EVPN による SRv6 L2VPN（Vinbero ⇄ Vinbero）
+- [evpn-rt5-irb-2site](examples/interop-clab/scenarios/evpn-rt5-irb-2site/README.ja.md) | EVPN RT5 と IRB による subnet 間のルーティング（Vinbero ⇄ Vinbero）
 - [evpn-multihoming](examples/interop-clab/scenarios/evpn-multihoming/README.ja.md) | SRv6 EVPN の multi-homing
 - [mup-2site](examples/interop-clab/scenarios/mup-2site/README.ja.md) | MUP controller、GW/PE、gNB/DN のデータ経路
 - [mup-2site-multivrf](examples/interop-clab/scenarios/mup-2site-multivrf/README.ja.md) | 1 台の GW に 2 つの VRF と重複する F-TEID

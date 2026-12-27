@@ -526,6 +526,8 @@ vinbero headend-v4 list --vrf blue
 
 最後に `10.1.0.10` から `10.2.0.20` への ping で往復を確認します。
 
+相互接続ラボの [evpn-rt5-irb-2site](../../../examples/interop-clab/scenarios/evpn-rt5-irb-2site/README.ja.md) は、これらのコマンドを 2 台の PE で実行し、上の一覧と ping を、host の学習前、`vinberod` の再起動の後、PE 1 の非対称 IRB でも確かめます。
+
 #### Prefix と host の広報
 
 `--evpn-rt5` ([`evpn_rt5.enabled`](configuration.md#bgpvrf_bindings)) を指定すると、`redistribute` で選んだ経路を RT5 で広報します。

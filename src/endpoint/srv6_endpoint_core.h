@@ -62,6 +62,23 @@ static __always_inline int l2_nosrh_not_a_frame(struct xdp_md *ctx, __u16 l3_off
     return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
 }
 
+// A packet without an SRH that an End, End.X, End.T or End.B6 family SID
+// (classic, NEXT-C-SID or REPLACE-CSID) or End.M.GTP6.D.Di does not
+// decapsulate, its IPv6 Next Header nh.
+// A tunnel payload (IPv4, IPv6, Ethernet) without the USD flavor, or an
+// Ethernet frame, which USD does not take, is treated as at an L2 SID
+// (l2_nosrh_not_a_frame): the kernel gets it when it is for this node, and
+// it is dropped as DECAP_PROTO_DROP when the kernel would forward it
+// unchanged towards the route covering the SID. Any other upper-layer header
+// goes to the kernel (RFC 8986 Sec.4.1.1).
+static __always_inline int endpoint_nosrh_not_decapsulated(struct xdp_md *ctx, __u8 nh,
+                                                           __u16 l3_offset)
+{
+    if (nh == IPPROTO_IPIP || nh == IPPROTO_IPV6 || nh == IPPROTO_ETHERNET)
+        return srv6_fib_kernel_verdict(ctx, l3_offset, 0, STATS_DECAP_PROTO_DROP);
+    return XDP_PASS;
+}
+
 // Initialize endpoint context and perform common SL checks
 // Returns:
 //   0: Success, context initialized
@@ -688,8 +705,8 @@ static __always_inline void endpoint_handoff(
 // packet: DISPATCH_LOCALSID while an SRH follows the IPv6 header (this one,
 // or after a pop another one that an End.B6.Insert upstream had put behind
 // it), DISPATCH_NOSRH with the packet's nexthdr otherwise, under the front
-// door's rule for such packets (nosrh_dispatchable). Pointers are
-// re-derived here because a pop moves the packet.
+// door's rule for such packets (nosrh_dispatchable, nosrh_gtp6_d_bound).
+// Pointers are re-derived here because a pop moves the packet.
 //
 // Each re-dispatch costs one tail call, so a chain of local SIDs longer
 // than the kernel's tail-call limit (33) fails closed partway, counted as
@@ -724,7 +741,7 @@ static __always_inline int endpoint_local_redispatch(
     if (!ipv6_srh_follows(ip6h, data_end)) {
         dispatch = DISPATCH_NOSRH;
         inner = ip6h->nexthdr;
-        if (!nosrh_dispatchable(next, inner)) {
+        if (!nosrh_dispatchable(next, inner) && !nosrh_gtp6_d_bound(ctx, next, ip6h)) {
             *out_action = XDP_PASS;
             return 1;
         }

@@ -68,7 +68,7 @@ flowchart TD
     TC -->|"other slots"| OTHER["existing End-family behaviors<br/>(outside this figure)"]
     AUX -->|"block_len_bytes / csid_len_bytes<br/>none of F3216 / F4816 / F3232"| DROP["XDP_DROP"]
     AUX --> ARG{"Argument = 0?"}
-    ARG -->|yes| TERM["fall through to classic End / End.X / End.T<br/>no SRH: decap with USD and an IPv4 / IPv6 payload,<br/>otherwise XDP_PASS"]
+    ARG -->|yes| TERM["fall through to classic End / End.X / End.T<br/>no SRH: decap with USD and an IPv4 / IPv6 payload,<br/>otherwise XDP_PASS (a tunnel payload the kernel would forward: DECAP_PROTO_DROP)"]
     ARG -->|no| ADV["shift the Argument past the locator block"]
     ADV --> HL{"hop limit ≤ 1?"}
     HL -->|yes| EXP{"untagged, nonlocal DA, ingress route,<br/>no VRF binding and token available?"}
@@ -131,7 +131,7 @@ A container may list several uSIDs of this node in a row. The DA after the shift
 
 - If the lookup hits the same entry again, it keeps shifting in a loop. The limit is 5 iterations, which follows from an F3216 container holding at most 6 uSIDs (4 iterations for F4816, 2 for F3232)
 - If it hits another local entry, it rewrites the tailcall context with that entry's action and aux and tail-calls the corresponding slot. Another uN and a terminal behavior are handled alike. If the slot is empty or writing the context fails, the packet is dropped (fail-closed)
-- Packets without an SRH are an exception. If the hit entry is none of uN / uA / uT / uB6 / REPLACE-C-SID and the inner protocol is none of IPIP / IPv6 / Ethernet, the packet goes to the kernel instead of being tail-called. This is the same condition the no-SRH dispatcher uses. The built-in slots reached by the tail call also never read the upper-layer header of a packet without an SRH as an SRH. End, End.AN and End.T decapsulate with the USD flavor when the inner is IPIP / IPv6, and hand anything else to the kernel. The other built-in slots either branch on whether there is an SRH, or drop the packet unless the IPv6 Next Header is a type 4 Routing header (SRH). Packets without an SRH reach plugin slots too, so a plugin has to tell them apart by the dispatch type (`DISPATCH_NOSRH`) or check both the Next Header and the Routing Type. The SDK's `TAILCALL_PARSE_SRH` drops anything that is not an SRH
+- Packets without an SRH are an exception. If the hit entry is none of uN / uA / uT / uB6 / REPLACE-C-SID, the inner protocol is none of IPIP / IPv6 / Ethernet, and the packet is not GTP-U for an End.M.GTP6.D with `segments`, the packet goes to the kernel instead of being tail-called. This is the same condition the no-SRH dispatcher uses. The built-in slots reached by the tail call also never read the upper-layer header of a packet without an SRH as an SRH. End, End.AN and End.T decapsulate with the USD flavor when the inner is IPIP / IPv6, and hand anything else to the kernel, a tunnel payload only when the kernel would not forward it (`DECAP_PROTO_DROP` otherwise). The other built-in slots either branch on whether there is an SRH, or drop the packet unless the IPv6 Next Header is a type 4 Routing header (SRH). Packets without an SRH reach plugin slots too, so a plugin has to tell them apart by the dispatch type (`DISPATCH_NOSRH`) or check both the Next Header and the Routing Type. The SDK's `TAILCALL_PARSE_SRH` drops anything that is not an SRH
 - If the DA is none of this node's SIDs, the packet is forwarded
 
 uA has no such loop. uA forwards to an adjacency, so, as RFC 9800 Sec.4.1.2 says, when the same uA appears twice in a container, passing through the adjacency twice is the correct behavior.
@@ -148,7 +148,7 @@ Only `BPF_FIB_LKUP_RET_NO_NEIGH`, which means the neighbour is not resolved, is 
 
 ### When the container ends at this node
 
-When the Argument becomes zero, processing falls through to the classic behavior. With an SRH, it calls `process_end` or `process_end_x`. Without an SRH, it is a classic End with no segment list, so per RFC 8986 Sec.4.1 the packet goes to the upper layer, that is, the kernel.
+When the Argument becomes zero, processing falls through to the classic behavior. With an SRH, it calls `process_end` or `process_end_x`. Without an SRH, it is a classic End with no segment list, so per RFC 8986 Sec.4.1 the packet goes to the upper layer, that is, the kernel. A tunnel payload (IPIP, IPv6 or Ethernet) that the SID does not decapsulate, because it has no USD flavor or because the payload is an Ethernet frame, goes to the kernel only when the kernel would not forward it, for an address of this node, say. The kernel would send it unchanged towards the route covering the SID, so then it is dropped as `DECAP_PROTO_DROP`. Classic End, End.T and End.X, the REPLACE-C-SID SIDs, End.B6, End.B6.Encaps, End.M.GTP6.D.Di and a uB6 with no C-SID left to advance do the same without an SRH.
 
 This path comes in two forms. In one, no shift happened at all and the DA is the uN SID itself. In the other, the container held only this node's uSIDs, and the DA has been shifted down to the uN SID. Either way the DA the kernel sees is this node's SID, so this is the only place where a rewritten packet may be handed over. This assumes the uN SID is configured as a local address of the node. Without that, the kernel tries to route the packet by the route for the locator prefix.
 
@@ -318,8 +318,8 @@ vinbero sid create --action END_B6_ENCAPS_REPLACE --trigger-prefix fd00:aaaa:b00
   --usid-block-len 32 --csid-len 32 --src-addr fc00:2::1 --segments fc00:4::1
 ```
 
-- `END_B6_ENCAPS_NEXT` (105) consumes the node and function just like uA. Use /64 for F3216, /80 for F4816 or /96 for F3232. In the first example, `fd00:aaaa:b002:d006:b003:d004::` becomes `fd00:aaaa:b003:d004::` even without an SRH or with Segments Left zero. An all-zero Argument falls back to classic End.B6.Encaps. Without another segment, the packet goes to the kernel unchanged.
-- `END_B6_ENCAPS_REPLACE` (106) uses a prefix of block length plus C-SID length. The index selects the next C-SID in the SRH. At a terminator followed by a full SID, the full SID becomes the inner DA. With no SRH or at the end of the list, the packet goes to the kernel unchanged.
+- `END_B6_ENCAPS_NEXT` (105) consumes the node and function just like uA. Use /64 for F3216, /80 for F4816 or /96 for F3232. In the first example, `fd00:aaaa:b002:d006:b003:d004::` becomes `fd00:aaaa:b003:d004::` even without an SRH or with Segments Left zero. An all-zero Argument falls back to classic End.B6.Encaps. Without another segment, the packet goes to the kernel unchanged. Without an SRH, a tunnel payload (IPv4, IPv6 or Ethernet) the kernel would forward is dropped as `DECAP_PROTO_DROP` instead, as at classic End.
+- `END_B6_ENCAPS_REPLACE` (106) uses a prefix of block length plus C-SID length. The index selects the next C-SID in the SRH. At a terminator followed by a full SID, the full SID becomes the inner DA. With no SRH or at the end of the list, the packet goes to the kernel unchanged. Without an SRH, a tunnel payload the kernel would forward is dropped as `DECAP_PROTO_DROP` instead.
 
 Both actions use the End.B6.Encaps policy fields. Supply an IPv6 source and 1 to 10 segments. The default mode is `H_ENCAPS`. With `H_ENCAPS_RED`, a one-segment policy has no outer SRH. Omit `--flavor`, `--nexthop`, `--oif` and `--vrf-name`.
 
