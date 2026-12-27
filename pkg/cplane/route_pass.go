@@ -108,7 +108,7 @@ func (p *PluginOps) routesMatchLocked(owned sidLayouts) bool {
 	}
 	for _, raw := range p.advertiseDecl {
 		r, state, _ := p.routeEligibilityLocked(raw, owned, p.advertiseGuard)
-		if state != routeReady {
+		if state != routeReady || raw.locatorGrant != r.locatorGrant {
 			return false
 		}
 		if h, ok := p.advertise.liveRoute(p.owner, r.key()); !ok || !sameRoute(h, r) {

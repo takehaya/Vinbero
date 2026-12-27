@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"net/netip"
 	"testing"
 	"time"
 
@@ -172,5 +173,28 @@ func TestOwnerDropsRouteOnceAllLocatorsExcludeItsSID(t *testing.T) {
 	}
 	if err := declareAdvertise(t, old, r); err == nil || acceptedWaiting(err) {
 		t.Fatal("accepted an out-of-scope SID")
+	}
+}
+
+func TestOwnerLastCoveringGrant(t *testing.T) {
+	old, set, bindings := advertiseOps(t, NewLeases())
+	locs := testLocators()
+	old.guard = NewGuard(testScope(), locs, bindings)
+	r := &v1.PluginAdvertisedRoute{Family: string(bgp.FamilyIPv6Unicast), Prefix: "fd00:1:0:1::/64", NextHop: "2001:db8::1"}
+	if err := declareAdvertise(t, old, r); err != nil {
+		t.Fatal(err)
+	}
+	// Only the covering grant changes. The live path stays the same.
+	second := locs.byName["second"]
+	second.Prefix = netip.MustParsePrefix("fd00:1::/56")
+	locs.byName["second"] = second
+	delete(locs.byName, "main")
+	if n, err := old.ReconcileAdvertised(t.Context()); err != nil || n != 0 || set.LiveCount(ownerA) != 1 {
+		t.Fatalf("switching locators withdrew %d routes: %v", n, err)
+	}
+	next := successorOps(t, old, NewGuard(narrowScope(t), locs, bindings))
+	takeOver(t, next, old)
+	if len(next.advertiseDecl) != 0 {
+		t.Fatal("revoking the last covering locator left the route declared")
 	}
 }
