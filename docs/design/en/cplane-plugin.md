@@ -421,14 +421,21 @@ The host shares equal path sets for one owner across prefixes and address famili
 Order does not affect identity, but weights, tiers, probes and the all-down policy do.
 It installs a replacement group before switching a headend and keeps the old group until the last reference goes away.
 
-The host checks `max_ecmp_groups` and `max_probe_targets` when it accepts a declaration.
-It counts the accepted IPv4 and IPv6 sets, keyed groups and composition, including paths waiting for installation.
-For example, if both families switch from A to B during graceful restart, only B counts against the plugin's quota.
-The host can finish the switch after a failed write without checking that quota again.
+The host checks `max_ecmp_groups` and `max_probe_targets` once per commit.
+It counts distinct sets and targets across both address families, keyed groups and the accepted composition.
+Paths held solely for graceful restart are exempt. A new registration takes over the count for the paths it keeps.
+After a quota reduction, a declaration that adds no new set or target can still proceed.
 
-An old group still occupies one of the node's 1,024 plugin group slots until removal succeeds.
-If removal fails, the worker retries it and includes the outstanding cleanup in `pending_declarations`.
-The plugin does not need to repeat the withdrawal.
+For example, two keys share set A and the quota allows one set. Change both keys to B in one commit.
+Even if a third key conflicts with another owner, the host can switch both keys to B.
+If only one write succeeds, the other key keeps A until its retry succeeds.
+Both sets count in the meantime, even above the quota. The retry keeps the original decision.
+If the commit exceeds either path limit, the host reports the refusal. Submit a new declaration after correcting it.
+
+An old group occupies one of the node's 1,024 plugin group slots until removal succeeds.
+If removal fails, the applied declaration still succeeds. The worker retries cleanup separately
+with increasing delays and counts it in `pending_declarations`. An explicit flush or unregister retries immediately.
+Before releasing a local SID, the host removes standalone paths that target it from installed and waiting headends.
 
 During graceful restart the host checks the saved path description in the plugin store against the pinned group and the current probe grants.
 It starts probes again for retained groups because the live bitmap is lost on restart.
@@ -579,8 +586,8 @@ group is refused.
 
 The host holds one not-yet-applied group declaration per key. A newer declaration for the
 same key replaces the older one. If the plugin is published, the declaration is applied at commit;
-before publication and during a replay, it is applied at publication. Groups refused by the checks
-and groups refused by the reconciler (another owner's key, quota and so on) are kept and
+before publication and during a replay, it is applied at publication. After the [path quota check](#failover-for-a-headend),
+groups refused by the remaining checks or by the reconciler (another owner's key or the entry limit) are kept and
 retried before the next event, while the other groups in the same declaration are applied.
 Groups that hand entries to each other (such as swapping two groups) are applied together.
 When the removal of a group a replay did not declare is refused together with such a group,
@@ -624,7 +631,7 @@ one GROUPS transaction. Keys are up to 512 bytes, and a group has up to 1,024 so
 
 Groups applied apart go in the order of the entries each set adds to what the plugin holds,
 fewest first (an entry a set takes over from a restored group adds none): removals and groups
-that shrink free their entries before a group that grows is checked against the quota. A replay
+that shrink free their entries before a group that grows is checked against the entry quota. A replay
 that replaces every group of a plugin at its quota then applies the new groups that fit,
 instead of having every addition refused while the old entries are still there and nothing left
 until the retry. If a refused set frees entries by shrinking old groups, the host retries
@@ -1548,8 +1555,8 @@ Clearing the owner invalidates older work, including a retry already taken from 
 The latest accepted ADVERTISE or COMPOSITION declaration decides the routes. Before accepting a
 composition the host checks the grants, duplicate keys, headend ownership and leases, MUP gates
 and the quota. The quota includes keyed groups, uplinks, peers and MAC entries. A refused
-composition leaves the previous declaration in effect. The host retries it until a later commit
-of that kind or the start of a replay drops it.
+composition leaves the previous declaration in effect. A refusal under either path limit requires a new declaration.
+For other refusals, the host retries until a later commit of that kind or the start of a replay drops it.
 
 Before writing a composition, the host withdraws routes that leave.
 If the writes can remove or overwrite existing forwarding, it also withdraws the old values of changed routes.

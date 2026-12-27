@@ -411,14 +411,21 @@ probe のない path は常に生きているものとして扱います。
 宣言の順序は問いませんが、weight、tier、probe、全 path が停止したときの動作も一致する必要があります。
 host は新しい group を設定してから headend を切り替え、最後の参照がなくなるまで古い group を残します。
 
-host は宣言を受け入れるときに `max_ecmp_groups` と `max_probe_targets` を確認します。
-受け入れた IPv4 と IPv6 の集合、key 付きの group、composition に含まれる path は、設定を待っている間も数えます。
-たとえば graceful restart 中に両方の family が A から B に切り替えると、plugin の quota に数えるのは B だけです。
-書き込みに失敗しても、host はこの quota を再度確認せずに切り替えを続けます。
+host は commit ごとに 1 回、`max_ecmp_groups` と `max_probe_targets` を確認します。
+両方の family、key 付き group、受け付けた composition を合わせて、異なる path 集合と probe 先の数を数えます。
+graceful restart のためだけに保留している path は除きます。再登録時に残す path は新しい登録の分に数えます。
+quota を引き下げた後でも、新たな集合も probe 先も加えない宣言は受け付けます。
+
+たとえば 2 つの key が集合 A を共有し、quota が 1 のとき、両方の key を 1 回の commit で B に変更します。
+同じ commit の 3 つ目の key が別の owner と競合しても、最初の 2 つは B に切り替えられます。
+一方の書き込みだけが成功した場合、もう一方は再試行が成功するまで A を使います。
+この間は一時的に quota を超えても、A と B の両方を数えます。再試行には commit 時の判定を使います。
+宣言がいずれかの上限を超えると、host は拒否の理由を表示します。内容を直して宣言し直してください。
 
 古い group は撤去が終わるまで、node 全体で 1,024 個ある plugin 用の枠を 1 つ使います。
-撤去に失敗すると worker が再試行し、完了まで `pending_declarations` に数えます。
-plugin が撤去を宣言し直す必要はありません。
+撤去に失敗しても、適用済みの宣言は成功扱いです。worker は撤去だけを間隔を延ばしながら再試行し、
+完了まで `pending_declarations` に数えます。明示的に flush または unregister を実行するとすぐに再試行します。
+local SID の解放前には、その SID に向かう単独宣言の headend を、設定済みのものも設定待ちのものも取り除きます。
 
 graceful restart では plugin store に保存した path の情報を、pin した group と現在の probe の許可範囲に照らして確認します。
 生死の bitmap は再起動で失われるので、残した group の probe を再開します。
@@ -565,8 +572,8 @@ group も含めて、宣言の後の状態で検査します。1 つの宣言で
 
 host は、まだ適用していない group の宣言を key ごとに 1 つ持ちます。同じ key
 の新しい宣言は古いものを置き換えます。plugin が公開されていれば commit の
-ときに適用し、公開前と replay の間は公開のときに適用します。検査で拒否した
-group と reconciler が拒否した group (他 owner の key、quota など) は残して
+ときに適用し、公開前と replay の間は公開のときに適用します。[path の quota](#headend-の経路の切り替え) を満たした後、
+ほかの検査や reconciler が拒否した group (他 owner の key、entry 数の上限など) は残して
 次の event の前に再試行し、同じ宣言のほかの group は適用します。entry を互いに
 渡し合う group (2 つの group の入れ替えなど) は一緒に適用します。replay で宣言
 されなかった group の削除が、拒否された group と一緒になったときは、ほかの group が
@@ -610,7 +617,7 @@ map で 1 件ずつ確かめ、owner の entry として残っていないもの
 
 分けて適用する group は、plugin が今持つ entry に足す数の少ない組から順に適用します
 (復元した group から引き継ぐ entry は数に入れません)。削除する group と entry の減る
-group が先に entry を空け、その後で増える group を quota と照らします。quota いっぱいの
+group が先に entry を空け、その後で増える group を entry 数の quota と照らします。quota いっぱいの
 plugin の group を replay ですべて入れ替えるときも、入る分の新しい group は適用されます。
 古い entry が残るうちにすべての追加を拒否し、再試行まで何も残らない、ということはありません。
 ある組が拒否されて古い group を縮めた結果、空きが増えたときは、
@@ -1515,8 +1522,8 @@ owner の状態を消すと、それより古い宣言は、再試行のため�
 ADVERTISE と COMPOSITION のうち、host が受け付けた最新の宣言が経路を決めます。
 composition を受け付ける前に、host は権限、key の重複、headend の所有者と lease、
 MUP gate、quota を検査します。quota には key 付き group の headend、uplink、peer、
-MAC entry も数えます。拒否したときは前の宣言が有効なままです。拒否した composition は、
-同じ種類の次の commit が届くか replay が始まるまで host が再試行します。
+MAC entry も数えます。拒否したときは前の宣言が有効なままです。path 集合または probe 先の上限で拒否された場合は宣言し直してください。
+それ以外の理由で拒否した composition は、同じ種類の次の commit が届くか replay が始まるまで host が再試行します。
 
 host は composition の転送を書き込む前に、宣言から外れた経路を withdraw します。
 既存の転送を削除したり上書きしたりする可能性がある場合は、値が変わる経路の古い広告も withdraw します。
