@@ -174,7 +174,7 @@ func (p *PluginOps) resolveRoutesLocked(ctx context.Context, vrfs []string, more
 	if len(declared) == 0 && len(keys) == 0 {
 		// Expiring an unresolved SID changes the wait count even when
 		// no wire key needs refreshing.
-		p.recordProgressLocked(nil, nil, nil)
+		p.recordProgressLocked(nil, nil)
 		return 0, nil
 	}
 	for _, r := range declared {
@@ -207,20 +207,15 @@ func (p *PluginOps) refreshKeysLocked(ctx context.Context, keys map[string]bool)
 			candidates = append(candidates, r)
 		}
 	}
-	keep := onePerKey(candidates, held)
+	keep := p.forwardableRoutes(candidates, held)
 	now, err := p.applyReconciledLocked(ctx, keep, held, standingRoutes, keys)
-	p.recordProgressLocked(keep, held, now)
+	p.recordProgressLocked(held, now)
 	p.retryRoutes.Store(p.index.pending() || err != nil)
 	return withdrawnPrefixes(held, now), err
 }
 
-func (p *PluginOps) recordProgressLocked(keep, held, now []AdvertisedRoute) {
+func (p *PluginOps) recordProgressLocked(held, now []AdvertisedRoute) {
 	x := p.index
-	desired := make(map[string]AdvertisedRoute, len(keep))
-	for _, r := range keep {
-		desired[r.key()] = r
-		delete(x.satisfied, r.id())
-	}
 	for _, r := range held {
 		indexSID(x.liveSID, r, livePath{r.key(), r.id()}, false)
 		delete(x.live, r.id())
@@ -229,7 +224,7 @@ func (p *PluginOps) recordProgressLocked(keep, held, now []AdvertisedRoute) {
 	for _, r := range now {
 		x.live[r.id()] = r.key()
 		indexSID(x.liveSID, r, livePath{r.key(), r.id()}, true)
-		if target, ok := desired[r.key()]; ok && reflect.DeepEqual(target, r) {
+		if target, ok := x.byKey[r.key()][r.id()]; ok && reflect.DeepEqual(target, r) {
 			x.satisfied[r.id()] = true
 		}
 	}

@@ -101,3 +101,26 @@ func TestRefusedStagedSIDSetKeepsTheLiveRoute(t *testing.T) {
 		t.Fatalf("wire %v, still owns s1=%v, declared=%d calls=%+v", w.wireOf(), w.p.localSIDs.OwnsSID(w.owner(), w.addr["s1"]), len(w.p.advertiseDecl), w.log.take())
 	}
 }
+
+func TestSIDReleaseDoesNotRestoreAnOldCompositionPath(t *testing.T) {
+	w := newModelWorld(t, true)
+	if err := w.commit(compositionDecl([]string{mP1}, mRoute{mP1, mVRFA, "s1"}, mRoute{mP2, mVRFA, "s2"})); err != nil {
+		t.Fatal(err)
+	}
+	w.wire.failWd[mP2] = true
+	if err := w.commit(compositionDecl([]string{mP1}, mRoute{mP1, mVRFA, "s2"})); !acceptedWaiting(err) {
+		t.Fatalf("expected blocked composition: %v", err)
+	}
+	w.log.take()
+	if err := w.commit(localSIDDecl(mSIDsBoth[1:])); err != nil {
+		t.Fatal(err)
+	}
+	if got := w.wireOf()[wireKey(mRDA, mP1)]; got != "" {
+		t.Fatalf("route via %s went out before forwarding: %+v", got, w.log.take())
+	}
+	w.heal()
+	w.p.RetryPending()
+	if got := w.wireOf(); len(got) != 1 || got[wireKey(mRDA, mP1)] != w.addr["s2"].String() {
+		t.Fatalf("after recovery: %v", got)
+	}
+}

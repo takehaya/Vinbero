@@ -163,12 +163,23 @@ func (p *PluginOps) retryForwarding() {
 	}
 }
 
-// While forwarding is incomplete leave old values under their original
-// keys. Once pruning has begun only unchanged values can stay.
-func (p *PluginOps) behindBarrier(r AdvertisedRoute) (AdvertisedRoute, bool) {
-	if p.forward == nil || p.forward.done || !p.composed || p.advertiseDeclSeq != p.forward.txn.seq {
-		return r, true
+// Index the resolved declaration. A path retained until forwarding
+// catches up is safe only while it is still live at the same key.
+func (p *PluginOps) forwardableRoutes(routes, held []AdvertisedRoute) []AdvertisedRoute {
+	if p.forward != nil && !p.forward.done && p.composed && p.advertiseDeclSeq == p.forward.txn.seq {
+		ready := routes[:0]
+		for _, r := range routes {
+			if h, ok := p.behindBarrier(r); ok {
+				ready = append(ready, h)
+			}
+		}
+		routes = ready
 	}
+	return onePerKey(routes, held)
+}
+
+// Once pruning has begun only unchanged values can stay.
+func (p *PluginOps) behindBarrier(r AdvertisedRoute) (AdvertisedRoute, bool) {
 	h, ok := p.advertise.liveRoute(p.owner, r.key())
 	if !ok || h.id() != r.id() {
 		return r, false

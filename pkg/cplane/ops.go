@@ -2642,13 +2642,13 @@ func (p *PluginOps) reconcileAdvertisedLocked(ctx context.Context, mode routeChe
 	if mode == standingRoutes && p.advertiseDeclHeld.Load() {
 		p.indexRoutesLocked(keep, capped, held)
 	}
-	keep = onePerKey(keep, held)
+	keep = p.forwardableRoutes(keep, held)
 	now, err := p.applyReconciledLocked(ctx, keep, held, mode, nil)
 	if err != nil {
 		errs = append(errs, err)
 	}
 	if mode == standingRoutes && p.advertiseDeclHeld.Load() {
-		p.recordProgressLocked(keep, held, now)
+		p.recordProgressLocked(held, now)
 		p.advertiseWaitReason = errors.Join(waits...)
 	}
 	return withdrawnPrefixes(held, now), joinBounded(errs)
@@ -2715,9 +2715,7 @@ func (p *PluginOps) resolveDeclaredLocked(declared []AdvertisedRoute, mode route
 			errs = append(errs, err)
 			continue
 		}
-		if candidate, ok := p.behindBarrier(resolved); ok {
-			keep = append(keep, candidate)
-		}
+		keep = append(keep, resolved)
 	}
 	// The cap is the binding's, so a binding that lowered it makes the set
 	// the plugin already holds too large. Refusing here would leave every

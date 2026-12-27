@@ -364,7 +364,7 @@ func (p *PluginOps) countOwnerWaitsLocked() {
 		live := p.advertise.LiveRoutes(p.owner)
 		keep, capped, _, _ := p.resolveDeclaredLocked(p.advertiseDecl, standingRoutes, live)
 		p.indexRoutesLocked(keep, capped, live)
-		p.recordProgressLocked(onePerKey(keep, live), live, live)
+		p.recordProgressLocked(live, live)
 		// A previous worker owned all lease watches. Recreate those on the
 		// next reconcile, even when the binding edit names only one VRF.
 		p.resetIndexLocked()
