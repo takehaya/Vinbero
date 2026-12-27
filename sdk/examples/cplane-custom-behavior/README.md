@@ -198,6 +198,25 @@ revocation, and failed puts/commits and missing SID notifications remain
 retryable; the next subsection says how a policy changes this. Periodic
 retries require `--tick-ms`; it defaults to disabled.
 
+### Read a path count from another plugin
+
+With `--capability publish`, the controller publishes the number of usable paths in its route view as decimal bytes under `paths`.
+Several paths to the same prefix count separately.
+Run these commands from the repository root with native controllers enabled.
+Both instances publish their own count, and the native reader logs changes from the WASM instance.
+
+```sh
+vinbero plugin cplane register --name reader --native custom-behavior \
+    --capability publish --observe plugin:edge
+vinbero plugin cplane register --name edge \
+    --wasm sdk/examples/cplane-custom-behavior/plugin.wasm --capability publish
+vinbero plugin cplane publications --name edge
+```
+
+With no matching paths, look for `plugin:edge paths="0"` in the daemon log.
+The example logs only current values.
+To see the count for an existing deployment, keep its routing options and add `--capability publish` when registering it again.
+
 ### Under an input policy
 
 With `--input-policy`, the host delivers only the routes the policy grants,

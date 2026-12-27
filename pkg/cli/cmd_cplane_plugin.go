@@ -44,13 +44,14 @@ func cplaneSubcommand() *cli.Command {
 					&cli.StringFlag{Name: "wasm", Usage: "Use a WebAssembly module instead of native (exclusive with --native and --native-version)"},
 					&cli.StringFlag{Name: "native", Usage: "Statically linked native implementation ID (defaults to --name)"},
 					&cli.StringFlag{Name: "native-version", Usage: "Exact native implementation version (defaults to the daemon's catalog version)"},
+					&cli.StringSliceFlag{Name: "observe", Usage: "Receive publications from plugin:<name> (repeatable)"},
 					&cli.StringFlag{Name: "input-policy", Usage: "JSON input context grants and explicit delegation (input API v1)"},
 					&cli.StringFlag{Name: "config", Usage: "Path to the operator config blob handed to the module (optional)"},
 					&cli.StringSliceFlag{Name: "family", Usage: "BGP family to deliver (repeatable). Omit for the default families plus ls if explicitly granted by peer. ipv4_unicast is negotiated with peers only and is refused"},
 					&cli.StringSliceFlag{
 						Name: "capability",
 						Usage: "What the plugin may do (repeatable): headend (declare headend encap entries), " +
-							"sr_policy (declare SR Policy candidates), advertise (originate BGP routes), local_sid (allocate SIDs from a locator), " +
+							"publish (replace this plugin's key/value pairs), sr_policy (declare SR Policy candidates), advertise (originate BGP routes), local_sid (allocate SIDs from a locator), " +
 							"mup (declare MUP uplinks, also needs headend), evpn (declare EVPN bridge-domain forwards). " +
 							"Omit to run it able only to observe and to log",
 					},
@@ -201,6 +202,12 @@ func cplaneSubcommand() *cli.Command {
 				},
 			},
 			{
+				Name:   "publications",
+				Usage:  "Read a snapshot of a plugin's published key/value pairs",
+				Flags:  []cli.Flag{&cli.StringFlag{Name: "name", Required: true, Usage: "Publisher name"}},
+				Action: cplanePublications,
+			},
+			{
 				Name:  "stats",
 				Usage: "Report what each plugin is doing and holding",
 				Description: "A sandboxed plugin is otherwise unobservable: one that has fallen\n" +
@@ -277,7 +284,7 @@ func hasCplaneScope(s *v1.CplanePluginScope) bool {
 	return len(s.GetLocators()) > 0 || len(s.GetVrfs()) > 0 || len(s.GetHeadendPrefixes()) > 0 ||
 		len(s.GetHeadendV4Slots()) > 0 || len(s.GetHeadendV6Slots()) > 0 || len(s.GetEndpointSlots()) > 0 ||
 		len(s.GetPrefixSidSubSubTlvs()) > 0 || len(s.GetLargeCommunityAdmins()) > 0 ||
-		len(s.GetOpaqueFamilies()) > 0 || len(s.GetSrPolicyColors()) > 0 || len(s.GetSrPolicyEndpoints()) > 0 || s.GetSrPolicyMaxPreference() != 0
+		len(s.GetObserve()) > 0 || len(s.GetOpaqueFamilies()) > 0 || len(s.GetSrPolicyColors()) > 0 || len(s.GetSrPolicyEndpoints()) > 0 || s.GetSrPolicyMaxPreference() != 0
 }
 
 func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
@@ -306,6 +313,7 @@ func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
 		return nil, fmt.Errorf("sr-policy-max-preference exceeds uint32")
 	}
 	return &v1.CplanePluginScope{
+		Observe:               c.StringSlice("observe"),
 		SrPolicyColors:        c.StringSlice("sr-policy-color"),
 		SrPolicyEndpoints:     c.StringSlice("sr-policy-endpoint"),
 		SrPolicyMaxPreference: uint32(pref),
@@ -336,12 +344,12 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 	fmt.Println()
 	fmt.Println("Scopes:")
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS\tOPAQUE FAMILIES\tSR COLORS\tSR ENDPOINTS\tSR MAX PREF"); err != nil {
+	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS\tOPAQUE FAMILIES\tSR COLORS\tSR ENDPOINTS\tSR MAX PREF\tOBSERVE"); err != nil {
 		return err
 	}
 	for _, p := range scoped {
 		s := p.GetScope()
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\n",
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
 			p.GetName(),
 			joinOrDash(s.GetLocators()),
 			joinOrDash(s.GetVrfs()),
@@ -351,7 +359,7 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 			joinOrDash(formatSlots(s.GetEndpointSlots())),
 			joinOrDash(formatSlots(s.GetPrefixSidSubSubTlvs())),
 			joinOrDash(formatSlots(s.GetLargeCommunityAdmins())),
-			joinOrDash(s.GetOpaqueFamilies()), joinOrDash(s.GetSrPolicyColors()), joinOrDash(s.GetSrPolicyEndpoints()), s.GetSrPolicyMaxPreference()); err != nil {
+			joinOrDash(s.GetOpaqueFamilies()), joinOrDash(s.GetSrPolicyColors()), joinOrDash(s.GetSrPolicyEndpoints()), s.GetSrPolicyMaxPreference(), joinOrDash(s.GetObserve())); err != nil {
 			return err
 		}
 	}
@@ -499,7 +507,7 @@ func printCplanePluginTable(plugins []*v1.CplanePluginStat) error {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	if len(plugins) > 0 {
 		if _, err := fmt.Fprintln(w,
-			"NAME\tBACKEND\tIMPLEMENTATION\tCAPABILITIES\tBEHAVIORS\tSTATE\tSINCE\tDROPPED\tRESTARTS\tQUARANTINED\tSNAPSHOTS\tPENDING\tHEADEND\tADVERTISED\tSIDS\tMEM_PAGES\tFAMILIES\tDELIVERY_IDLE\tSUPPRESSED"); err != nil {
+			"NAME\tBACKEND\tIMPLEMENTATION\tCAPABILITIES\tBEHAVIORS\tSTATE\tSINCE\tDROPPED\tRESTARTS\tQUARANTINED\tSNAPSHOTS\tPENDING\tHEADEND\tADVERTISED\tSIDS\tMEM_PAGES\tFAMILIES\tDELIVERY_IDLE\tSUPPRESSED\tPUBLICATIONS\tPUBLICATION_STATE"); err != nil {
 			return err
 		}
 	}
@@ -512,14 +520,14 @@ func printCplanePluginTable(plugins []*v1.CplanePluginStat) error {
 		if families == "" {
 			families = "all"
 		}
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d/%d\t%d/%d\t%d/%d\t%s\t%s\t%t\t%d\n",
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d/%d\t%d/%d\t%d/%d\t%s\t%s\t%t\t%d\t%d/%d\t%s\n",
 			p.GetName(), p.GetBackend(), nativeImplementationLabel(p), caps, formatBehaviors(p.GetEndpointBehaviors()), cplanePluginStateLabel(p),
 			formatSince(p.GetSince().AsTime(), p.GetSince() != nil),
 			p.GetDroppedEvents(), p.GetRestarts(), p.GetQuarantinedEvents(), p.GetSnapshots(),
 			p.GetPendingDeclarations(),
 			p.GetHeadendEntries(), p.GetMaxHeadendEntries(),
 			p.GetAdvertisedRoutes(), p.GetMaxAdvertisedRoutes(),
-			p.GetLocalSids(), p.GetMaxLocalSids(), formatMemoryPages(p), families, p.GetDeliveryIdle(), p.GetSuppressedRoutes()); err != nil {
+			p.GetLocalSids(), p.GetMaxLocalSids(), formatMemoryPages(p), families, p.GetDeliveryIdle(), p.GetSuppressedRoutes(), p.GetPublications(), p.GetMaxPublications(), p.GetPublicationState()); err != nil {
 			return err
 		}
 	}
@@ -604,4 +612,28 @@ func printWaitingDrains(unrestored []*v1.UnrestoredCplanePlugin) error {
 		}
 	}
 	return w.Flush()
+}
+
+func cplanePublications(c *cli.Context) error {
+	stream, err := clientsFromContext(c).Plugin.CplanePluginPublications(c.Context, connect.NewRequest(&v1.CplanePluginPublicationsRequest{Name: c.String("name")}))
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	first := true
+	for stream.Receive() {
+		page := stream.Msg()
+		if first {
+			if _, err := fmt.Fprintln(c.App.Writer, page.State); err != nil {
+				return err
+			}
+			first = false
+		}
+		for _, pair := range page.Publications {
+			if _, err := fmt.Fprintf(c.App.Writer, "%+q %+q\n", pair.Key, pair.Value); err != nil {
+				return err
+			}
+		}
+	}
+	return stream.Err()
 }

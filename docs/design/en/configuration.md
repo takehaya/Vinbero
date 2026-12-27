@@ -317,6 +317,7 @@ Omit a quota or limit or set it to `0` to use its default.
 | `quotas.max_advertised_routes` | `4096` | Number of routes one plugin can advertise. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `quotas.max_local_sids` | `256` | Number of local SIDs one plugin can allocate. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `quotas.max_sr_policy_candidates` | `256` | Maximum (color, endpoint) pairs per plugin. A negative value removes this quota. A transaction still has a limit of 131072 items. |
+| `quotas.max_publications` | `1024` | Pairs per plugin. A negative value removes this quota. Each key takes 1–256 bytes and each value up to 4096 bytes. One declaration can hold up to 65536 pairs and 4 MiB of values. |
 | `sr_policy_pool` | `256` | Maximum distinct keys with plugin candidates across the node (1–1024). Several plugins sharing a key count once. The 1024 map entries also serve LOCAL and BGP. The pool reserves no space. |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | Maximum size of a WASM module to load |
 | `limits.max_memory_pages` | `1024` (64 MiB) | Limit on WASM linear memory, in 64 KiB pages. The maximum is 65536 (4 GiB); larger values are rejected at startup |
@@ -914,7 +915,9 @@ Split independent entries across requests.
 `BgpDefinedSetPut` and `BgpPolicyPut` replace whole sets and policies, and `BatchModifyRouteTargets` applies all operations together, so each must fit in one request.
 
 These read deadlines include `/health` and `/metrics`.
-Handler execution and client reads have no time limit.
+For `CplanePluginPublications`, the server allows up to eight concurrent streams and sets a 60-second write deadline for the entire response.
+An additional stream gets `resource_exhausted`.
+Other RPCs have no time limit on handler execution or client reads.
 
 | Deadline | Applies to |
 |---|---|

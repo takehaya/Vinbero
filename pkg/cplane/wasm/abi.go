@@ -88,6 +88,9 @@ const FeatureLocalSIDCSID uint64 = 64
 // FeatureSRPolicy allows a guest to declare SR Policy candidates.
 const FeatureSRPolicy uint64 = 2048
 
+// FeaturePublish allows whole-set publication.
+const FeaturePublish uint64 = 512
+
 // FeatureObservation is negotiated in both directions.
 const FeatureObservation uint64 = 1024
 
@@ -95,7 +98,7 @@ const FeatureObservation uint64 = 1024
 const FeatureLS uint64 = 8192
 
 // HostFeatures is the bitmap input_features reports.
-const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata | FeatureOpaqueFamilies | FeatureLocalSIDCSID | FeatureObservation | FeatureSRPolicy | FeatureLS
+const HostFeatures = InputFeatureBGPPath | InputFeatureContexts | FeatureHeadendVRF | FeatureLocalSIDArgument | FeatureScopedBGPMetadata | FeatureOpaqueFamilies | FeatureLocalSIDCSID | FeatureObservation | FeatureSRPolicy | FeaturePublish | FeatureLS
 
 // HostModule is the import module name for Vinbero's capability functions.
 // WASI runtime services are linked separately as wasi_snapshot_preview1.

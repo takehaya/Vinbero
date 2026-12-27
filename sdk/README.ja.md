@@ -368,6 +368,11 @@ grant や import の追加は不要です。
 古い host はこの export を無視するので、self の replay が届かなくても BGP の処理は進めてください。
 key と理由は [適用が済んでいない宣言を調べる](../docs/design/ja/cplane-plugin.md#適用が済んでいない宣言を調べる) にあります。
 
+`edge` が公開した値を読むには、`vinbero plugin cplane publications --name edge` を実行します。
+別の plugin の `Observe` で更新を受け取るには、その plugin を `--observe plugin:edge` 付きで登録します。
+`--capability publish` が必要なのは公開する側だけです。
+[値をまとめて公開する](go/cplane/README.ja.md#値をまとめて公開する) に、公開する側と受け取る側の例があります。
+
 `configure` は、operator の設定の bytes をそのまま受け取ります。
 plugin は、読み取り専用の `grants` host function で、登録で与えられた内容も読めます。
 内容は capability、family、claim した behavior と scope です。

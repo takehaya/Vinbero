@@ -1248,7 +1248,7 @@ Go SDK は `Observe` を設定したときだけ `OBSERVATION` の bit (1024) �
 ABI を直接実装する plugin も、この任意の export で同じ bit を返せば通知を受け取れます。
 host は `input_features` で同じ bit を返します。
 どちらかがこの bit を返さない場合も ABI 1 のまま動作し、観測の event は届きません。
-capability の追加や operator による設定は不要です。
+`self` の購読には capability の追加や operator による設定は不要です。
 
 `PluginEvent.observation` には `PluginObservation` が入ります。
 `self` では `key` 全体で項目を識別し、値があれば `value` を `PluginItemStatus` として decode します。
@@ -1289,6 +1289,72 @@ host は sequence 番号の最大値が入るだけの領域を確保します�
 開始の印だけを受け取った guest が終了の印を待ち続けるのを防ぐためです。
 1 件の event が guest の buffer の上限を超える場合、host は text を省いて state と reason を送ります。それでも収まらない場合はログに記録してその 1 件を飛ばします。
 
+### plugin の公開値を読む
+
+`vinbero plugin cplane publications --name edge` で、`edge` が最後に宣言した公開値をまとめて読めます。
+たとえば native controller が有効なら、独自の behavior の例を登録して、その plugin が経路の view に持つ path の数を調べられます。
+
+```sh
+vinbero plugin cplane register --name edge --native custom-behavior --capability publish
+vinbero plugin cplane publications --name edge
+vinbero plugin cplane stats --name edge
+```
+
+該当する経路がなければ、状態に続いて key と値が 1 組表示されます。
+
+```text
+current
+"paths" "0"
+```
+
+CLI は key と値を引用符で囲み、制御文字などを escape します。
+stats の `PUBLICATIONS` 列には件数と quota、`PUBLICATION_STATE` 列には状態が出ます。
+外部の collector からは同じ名前を指定して `PluginService.CplanePluginPublications` を呼びます。
+1 回の呼び出しで 1 つの snapshot が届きます。
+host は key の byte 順に、1 message あたり最大 128 組ずつ送ります。
+空の集合でも 1 message 届きます。
+同時に読み出せるのは 8 本の stream までです。`resource_exhausted` が返ったら、少し待ってから読み直してください。
+応答全体の書き込み期限は 60 秒です。
+stream が正常に終了してから結果を使ってください。
+
+| 状態 | 読み手に分かること |
+|---|---|
+| `absent` | この名前で公開する plugin はありません。登録を解除するか `publish` を外すと、公開値はすべて消えます。 |
+| `pending` | まだ有効な宣言がありません。daemon の再起動直後や、input policy がある plugin が入力を失い、host が出力を撤去した後もこの状態です。 |
+| `current` | plugin が宣言した集合です。0 件なら、空の集合を明示的に宣言しています。 |
+| `stale` | trap の前の宣言が残っているか、登録し直した plugin がまだ宣言していません。 |
+
+trap だけなら、次の宣言まで以前の値が `stale` のまま残ります。
+input policy がある plugin を host が停止すると、出力の撤去時に公開値も消えます。
+登録し直した場合、前の集合が残るのは最長 5 秒です。
+group ごとに入力の喪失を扱い、`stale_seconds` が 5 秒を超える場合はその秒数まで残ります。
+再度登録しても期限は延びません。
+期限が来ると `pending` に戻ります。
+graceful restart を含め、daemon の再起動をまたいで残るのは登録だけです。
+
+別の plugin で同じ値を受け取るには、読み手の登録に `--observe plugin:edge` を付けます。
+公開元ごとにこの指定を繰り返せます。
+読み手には観測への対応と 4608 byte 以上の buffer が必要です。
+読み手を先に登録できます。公開元を登録し直しても同じ名前で購読が続きます。
+購読開始時と状態が変わるたびに、host はその topic を replay します。
+`START_OF_REPLAY` でその topic の表だけを空にし、`END_OF_REPLAY` で組み立て直した表を使います。
+`pending` の間は開始の印だけが届き、次の replay がそれを置き換えます。
+`absent` では空の表で replay が完了します。
+起動時には、読み手を起動する前に、保存したすべての公開元を `pending` にします。
+登録に失敗した公開元は `absent` になります。
+
+各観測には `publication_state` が入ります。
+更新では `publication_key` と `value` を byte 列として読み、`removed` が true ならその key を消します。
+replay と replay の間に届くのは、購読を許した topic の変更分だけです。
+1 つの topic が持てる key は 65,536 件までです。
+変更と削除を合わせてこれを超えると、host はその topic だけを replay します。
+しばらく変更がなければ、次の変更はすぐに届きます。
+読み手ごとに、購読するすべての plugin を合わせて、更新の配信を始めるのは 100 ms に 1 回までです。
+その間の変更は key ごとにまとめるため、途中の値は省かれることがあります。
+最初の replay と、同じ更新を分けて送るときの続きの page には、この待ち時間はありません。
+2 つの plugin が互いに応答し続けると、この頻度で更新が続きます。
+合計が必要なら累積値を公開してください。
+
 ## capability
 
 plugin は登録時に何をしてよいかを宣言し、host はそれが覆う host function
@@ -1305,6 +1371,7 @@ plugin は登録時に何をしてよいかを宣言し、host はそれが覆�
 | `local_sid` | locator から SID を確保し自分の slot に向ける |
 | `mup` | MUP の uplink を宣言する (headend も要る) |
 | `evpn` | EVPN の bridge-domain の転送を宣言する |
+| `publish` | `PUBLISH` (kind 9) で自分の名前の下にある公開値をすべて置き換える |
 
 `log` と `now_monotonic` は常に link します。どちらも状態を変えず、無いと
 plugin 作者が何も調べられなくなるためです。`input_features` と `grants` も
@@ -1321,9 +1388,8 @@ plugin は実際に有用で、それが capability を宣言しなかった plu
 
 ## scope
 
-capability は種類しか絞りません。どこに書いてよいかを決めるのが scope で、
-両方が揃わないと plugin は何も書けません。scope を宣言しなかった登録は、
-capability が何であれ観測と log だけをする plugin になります。
+capability は宣言の種類を、scope は共有 table のどの key に書けるかを決めます。
+公開値の key は plugin 名ごとに独立しているので、自分の名前の下に値を公開するには `publish` だけで足ります。
 
 scope が必要なのは、owner tag と lease が守るのが「他人が持っている鍵を
 上書きしないこと」だけだからです。この 3 面はどれも、他人の鍵に触れずに
@@ -1891,6 +1957,7 @@ WASM の memory 上限 (`settings.cplane_plugins.limits.max_memory_pages`) と�
 transaction) に入れられる entry の数は、その宣言が数えられる quota に合わせます。headend の
 宣言は headend の quota、広告と local SID はそれぞれの quota、composition は headend と広告の
 quota の合計です。下限は 4096、上限は 131072 で、無制限の quota でも 1 回の宣言はこの上限までです。
+公開値の宣言には、さらに topic ごとに 65536 件という上限があります。
 local SID の宣言には、plugin が持っている SID の数までも入れられます。quota を下げた後も、
 持っている集合を宣言し直せるようにするためです。
 宣言の大きさは、wire の byte 数ではなく、復号したときに host が確保する量で数えます (message
@@ -2190,9 +2257,8 @@ capability と scope の食い違いも登録時に弾きます。食い違い�
 欠いた組のことです。locator だけ並べて `headend` を granted した登録がそれで、
 plugin が動いて宣言し、その宣言が全部拒否されるという形で失敗します。壊れた
 plugin のように見えるので、operator の手元で断ります。scope を丸ごと宣言
-しない登録は食い違いではありません。空の scope は意図的な deny-all で、
-capability が何であれ観測と log だけをする plugin として起動します
-(scope の節)。弾くのは中途半端な scope だけです。
+しない登録は食い違いではありません。空の scope は共有 table への書き込みを許しません。
+`publish` があれば自分の名前の下に値を公開できます。
 
 購読する family と input policy の grant に `ipv4_unicast` を書いた登録も拒否します。
 受け付けると、plugin は届かない経路を待ち続けます。購読に書いた場合は snapshot も

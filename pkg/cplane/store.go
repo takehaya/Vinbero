@@ -60,10 +60,12 @@ const contextManifestVersion = 3
 // Native implementations persist an exact linked source/dependency identity.
 const nativeManifestVersion = 4
 const srPolicyManifestVersion = 5
+const publishManifestVersion = 9
 
 // manifestScope is the persisted form of a Scope: the five lists nested so
 // they travel as a unit.
 type manifestScope struct {
+	Observe               []string `json:"observe,omitempty"`
 	SRPolicyColors        []string `json:"sr_policy_colors,omitempty"`
 	SRPolicyEndpoints     []string `json:"sr_policy_endpoints,omitempty"`
 	SRPolicyMaxPreference uint32   `json:"sr_policy_max_preference,omitempty"`
@@ -299,6 +301,9 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 	if reg.Capabilities.Has(wasm.CapSRPolicy) || reg.Scope.hasSRPolicyScope() {
 		version = srPolicyManifestVersion
 	}
+	if reg.Capabilities.Has(wasm.CapPublish) || len(reg.Scope.Observe) != 0 {
+		version = publishManifestVersion
+	}
 	// The manifest stores whole milliseconds. Zero selects the default.
 	timeout := reg.Limits.CallTimeout.Milliseconds()
 	if reg.Limits.CallTimeout > 0 && timeout == 0 {
@@ -322,6 +327,7 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 			PrefixSIDSubSubTLVs:   reg.Scope.PrefixSIDSubSubTLVs,
 			LargeCommunityAdmins:  reg.Scope.LargeCommunityAdmins,
 			OpaqueFamilies:        reg.Scope.OpaqueFamilies,
+			Observe:               reg.Scope.Observe,
 			SRPolicyColors:        reg.Scope.SRPolicyColors,
 			SRPolicyEndpoints:     reg.Scope.SRPolicyEndpoints,
 			SRPolicyMaxPreference: reg.Scope.SRPolicyMaxPreference,
@@ -567,7 +573,7 @@ func (s *Store) Unloadable() []UnloadableManifest {
 				// be reserved. A version too old to have a scope leaves it
 				// zero. A malformed scope is left zero rather than failing the
 				// whole listing -- the plugin is unrestored either way.
-				if (m.Version == storeManifestVersion || m.Version == contextManifestVersion || m.Version == nativeManifestVersion || m.Version == srPolicyManifestVersion) && m.Scope != nil {
+				if (m.Version == storeManifestVersion || m.Version == contextManifestVersion || m.Version == nativeManifestVersion || m.Version == srPolicyManifestVersion || m.Version == publishManifestVersion) && m.Scope != nil {
 					if sc, sErr := ParseScope(ScopeSpec{
 						Locators:              m.Scope.Locators,
 						VRFs:                  m.Scope.VRFs,
@@ -578,6 +584,7 @@ func (s *Store) Unloadable() []UnloadableManifest {
 						PrefixSIDSubSubTLVs:   m.Scope.PrefixSIDSubSubTLVs,
 						LargeCommunityAdmins:  m.Scope.LargeCommunityAdmins,
 						OpaqueFamilies:        m.Scope.OpaqueFamilies,
+						Observe:               m.Scope.Observe,
 						SRPolicyColors:        m.Scope.SRPolicyColors,
 						SRPolicyEndpoints:     m.Scope.SRPolicyEndpoints,
 						SRPolicyMaxPreference: m.Scope.SRPolicyMaxPreference,
@@ -717,7 +724,7 @@ func (s *Store) load(name string) (Registration, error) {
 // store-version manifest carrying an input policy, before the rest of the
 // manifest is trusted.
 func validateManifestVersion(name string, m manifest) error {
-	if (m.Version != storeManifestVersion && m.Version != contextManifestVersion && m.Version != nativeManifestVersion && m.Version != srPolicyManifestVersion) || (m.Input != nil && m.Version == storeManifestVersion) {
+	if (m.Version != storeManifestVersion && m.Version != contextManifestVersion && m.Version != nativeManifestVersion && m.Version != srPolicyManifestVersion && m.Version != publishManifestVersion) || (m.Input != nil && m.Version == storeManifestVersion) {
 		// A version this daemon does not write is refused rather than
 		// coerced. For a version-1 manifest (pre-scope) that is deliberate:
 		// it has no scope, and restoring it under an empty one would prune
@@ -753,7 +760,7 @@ func (s *Store) resolveBackendModule(name string, m *manifest) ([]byte, error) {
 		}
 		return module, nil
 	case BackendNative:
-		if (m.Version != nativeManifestVersion && m.Version != srPolicyManifestVersion) || m.Module != "" || m.NativeID == "" || m.NativeVersion == "" || m.NativeIdentity == "" {
+		if (m.Version != nativeManifestVersion && m.Version != srPolicyManifestVersion && m.Version != publishManifestVersion) || m.Module != "" || m.NativeID == "" || m.NativeVersion == "" || m.NativeIdentity == "" {
 			return nil, fmt.Errorf("cplane store: invalid native manifest")
 		}
 		return nil, nil
@@ -801,6 +808,7 @@ func resolveManifestScope(name string, m manifest) (Scope, error) {
 		PrefixSIDSubSubTLVs:   sc.PrefixSIDSubSubTLVs,
 		LargeCommunityAdmins:  sc.LargeCommunityAdmins,
 		OpaqueFamilies:        sc.OpaqueFamilies,
+		Observe:               sc.Observe,
 		SRPolicyColors:        sc.SRPolicyColors,
 		SRPolicyEndpoints:     sc.SRPolicyEndpoints,
 		SRPolicyMaxPreference: sc.SRPolicyMaxPreference,
