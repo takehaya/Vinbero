@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"sort"
 	"sync"
 	"time"
@@ -29,6 +30,7 @@ type CplaneManager interface {
 	Unregister(ctx context.Context, name string) error
 	List() []string
 	Stats() []cplane.PluginStats
+	Publications(name string) (string, iter.Seq2[string, string])
 	StatsFor(name string) (cplane.PluginStats, bool)
 	// Unrestored and Forget cover the plugins the store held that would
 	// not start: they are not running, so nothing else here reports them,
@@ -127,6 +129,7 @@ func (s *PluginServer) CplanePluginRegister(
 		PrefixSIDSubSubTLVs:   msg.GetScope().GetPrefixSidSubSubTlvs(),
 		LargeCommunityAdmins:  msg.GetScope().GetLargeCommunityAdmins(),
 		OpaqueFamilies:        msg.GetScope().GetOpaqueFamilies(),
+		Observe:               msg.GetScope().GetObserve(),
 		SRPolicyColors:        msg.GetScope().GetSrPolicyColors(),
 		SRPolicyEndpoints:     msg.GetScope().GetSrPolicyEndpoints(),
 		SRPolicyMaxPreference: msg.GetScope().GetSrPolicyMaxPreference(),
@@ -217,19 +220,20 @@ func (s *PluginServer) CplanePluginStats(
 			Backend: st.Backend, NativeId: st.NativeID, NativeVersion: st.NativeVersion, NativeIdentity: st.NativeIdentity,
 			Name:  st.Name,
 			Input: st.Input, InputReady: st.InputReady, InputFault: st.InputFault, CleanupPending: st.CleanupPending, DesiredRevision: st.DesiredRevision, AppliedRevision: st.AppliedRevision, OutputFailure: st.OutputFailure,
-			Capabilities:        st.Capabilities,
-			EndpointBehaviors:   behaviors,
-			Families:            st.Families,
-			DeliveryIdle:        st.DeliveryIdle,
-			DroppedEvents:       st.DroppedEvents,
-			Restarts:            uint32(st.Restarts),
-			QuarantinedEvents:   st.Quarantined,
-			Snapshots:           st.Snapshots,
-			Dead:                st.Dead,
-			HeadendEntries:      uint32(st.HeadendEntries),
-			AdvertisedRoutes:    uint32(st.AdvertisedRoutes),
-			LocalSids:           uint32(st.LocalSIDs),
-			MaxHeadendEntries:   uint32(st.Quotas.MaxHeadendEntries),
+			Capabilities:      st.Capabilities,
+			EndpointBehaviors: behaviors,
+			Families:          st.Families,
+			DeliveryIdle:      st.DeliveryIdle,
+			DroppedEvents:     st.DroppedEvents,
+			Restarts:          uint32(st.Restarts),
+			QuarantinedEvents: st.Quarantined,
+			Snapshots:         st.Snapshots,
+			Dead:              st.Dead,
+			HeadendEntries:    uint32(st.HeadendEntries),
+			AdvertisedRoutes:  uint32(st.AdvertisedRoutes),
+			LocalSids:         uint32(st.LocalSIDs),
+			MaxHeadendEntries: uint32(st.Quotas.MaxHeadendEntries),
+			MaxPublications:   int64(st.Quotas.MaxPublications), PublicationState: st.PublicationState, Publications: uint32(st.Publications),
 			MaxAdvertisedRoutes: uint32(st.Quotas.MaxAdvertisedRoutes),
 			MaxLocalSids:        uint32(st.Quotas.MaxLocalSIDs),
 			Since:               timestamppb.New(st.Since),
@@ -249,6 +253,7 @@ func (s *PluginServer) CplanePluginStats(
 				PrefixSidSubSubTlvs:   st.Scope.PrefixSIDSubSubTLVs,
 				LargeCommunityAdmins:  st.Scope.LargeCommunityAdmins,
 				OpaqueFamilies:        st.Scope.OpaqueFamilies,
+				Observe:               st.Scope.Observe,
 				SrPolicyColors:        st.Scope.SRPolicyColors,
 				SrPolicyEndpoints:     st.Scope.SRPolicyEndpoints,
 				SrPolicyMaxPreference: st.Scope.SRPolicyMaxPreference,

@@ -72,6 +72,9 @@ const (
 	// PluginServiceCplanePluginStatsProcedure is the fully-qualified name of the PluginService's
 	// CplanePluginStats RPC.
 	PluginServiceCplanePluginStatsProcedure = "/vinbero.v1.PluginService/CplanePluginStats"
+	// PluginServiceCplanePluginPublicationsProcedure is the fully-qualified name of the PluginService's
+	// CplanePluginPublications RPC.
+	PluginServiceCplanePluginPublicationsProcedure = "/vinbero.v1.PluginService/CplanePluginPublications"
 	// PluginServiceCplanePluginForgetProcedure is the fully-qualified name of the PluginService's
 	// CplanePluginForget RPC.
 	PluginServiceCplanePluginForgetProcedure = "/vinbero.v1.PluginService/CplanePluginForget"
@@ -79,21 +82,22 @@ const (
 
 // These variables are the protoreflect.Descriptor objects for the RPCs defined in this package.
 var (
-	pluginServiceServiceDescriptor                      = v1.File_vinbero_v1_plugin_proto.Services().ByName("PluginService")
-	pluginServicePluginRegisterMethodDescriptor         = pluginServiceServiceDescriptor.Methods().ByName("PluginRegister")
-	pluginServicePluginUnregisterMethodDescriptor       = pluginServiceServiceDescriptor.Methods().ByName("PluginUnregister")
-	pluginServicePluginListMethodDescriptor             = pluginServiceServiceDescriptor.Methods().ByName("PluginList")
-	pluginServicePluginAuxAllocMethodDescriptor         = pluginServiceServiceDescriptor.Methods().ByName("PluginAuxAlloc")
-	pluginServicePluginAuxUpdateMethodDescriptor        = pluginServiceServiceDescriptor.Methods().ByName("PluginAuxUpdate")
-	pluginServicePluginAuxGetMethodDescriptor           = pluginServiceServiceDescriptor.Methods().ByName("PluginAuxGet")
-	pluginServicePluginAuxFreeMethodDescriptor          = pluginServiceServiceDescriptor.Methods().ByName("PluginAuxFree")
-	pluginServicePluginAuxPurgeMethodDescriptor         = pluginServiceServiceDescriptor.Methods().ByName("PluginAuxPurge")
-	pluginServicePluginAuxListMethodDescriptor          = pluginServiceServiceDescriptor.Methods().ByName("PluginAuxList")
-	pluginServiceCplanePluginRegisterMethodDescriptor   = pluginServiceServiceDescriptor.Methods().ByName("CplanePluginRegister")
-	pluginServiceCplanePluginUnregisterMethodDescriptor = pluginServiceServiceDescriptor.Methods().ByName("CplanePluginUnregister")
-	pluginServiceCplanePluginListMethodDescriptor       = pluginServiceServiceDescriptor.Methods().ByName("CplanePluginList")
-	pluginServiceCplanePluginStatsMethodDescriptor      = pluginServiceServiceDescriptor.Methods().ByName("CplanePluginStats")
-	pluginServiceCplanePluginForgetMethodDescriptor     = pluginServiceServiceDescriptor.Methods().ByName("CplanePluginForget")
+	pluginServiceServiceDescriptor                        = v1.File_vinbero_v1_plugin_proto.Services().ByName("PluginService")
+	pluginServicePluginRegisterMethodDescriptor           = pluginServiceServiceDescriptor.Methods().ByName("PluginRegister")
+	pluginServicePluginUnregisterMethodDescriptor         = pluginServiceServiceDescriptor.Methods().ByName("PluginUnregister")
+	pluginServicePluginListMethodDescriptor               = pluginServiceServiceDescriptor.Methods().ByName("PluginList")
+	pluginServicePluginAuxAllocMethodDescriptor           = pluginServiceServiceDescriptor.Methods().ByName("PluginAuxAlloc")
+	pluginServicePluginAuxUpdateMethodDescriptor          = pluginServiceServiceDescriptor.Methods().ByName("PluginAuxUpdate")
+	pluginServicePluginAuxGetMethodDescriptor             = pluginServiceServiceDescriptor.Methods().ByName("PluginAuxGet")
+	pluginServicePluginAuxFreeMethodDescriptor            = pluginServiceServiceDescriptor.Methods().ByName("PluginAuxFree")
+	pluginServicePluginAuxPurgeMethodDescriptor           = pluginServiceServiceDescriptor.Methods().ByName("PluginAuxPurge")
+	pluginServicePluginAuxListMethodDescriptor            = pluginServiceServiceDescriptor.Methods().ByName("PluginAuxList")
+	pluginServiceCplanePluginRegisterMethodDescriptor     = pluginServiceServiceDescriptor.Methods().ByName("CplanePluginRegister")
+	pluginServiceCplanePluginUnregisterMethodDescriptor   = pluginServiceServiceDescriptor.Methods().ByName("CplanePluginUnregister")
+	pluginServiceCplanePluginListMethodDescriptor         = pluginServiceServiceDescriptor.Methods().ByName("CplanePluginList")
+	pluginServiceCplanePluginStatsMethodDescriptor        = pluginServiceServiceDescriptor.Methods().ByName("CplanePluginStats")
+	pluginServiceCplanePluginPublicationsMethodDescriptor = pluginServiceServiceDescriptor.Methods().ByName("CplanePluginPublications")
+	pluginServiceCplanePluginForgetMethodDescriptor       = pluginServiceServiceDescriptor.Methods().ByName("CplanePluginForget")
 )
 
 // PluginServiceClient is a client for the vinbero.v1.PluginService service.
@@ -146,6 +150,8 @@ type PluginServiceClient interface {
 	// behind, one restarting in a loop and one with nothing to do all look
 	// the same from outside. These counters are what tell them apart.
 	CplanePluginStats(context.Context, *connect.Request[v1.CplanePluginStatsRequest]) (*connect.Response[v1.CplanePluginStatsResponse], error)
+	// Read one immutable snapshot, including a message for an empty set.
+	CplanePluginPublications(context.Context, *connect.Request[v1.CplanePluginPublicationsRequest]) (*connect.ServerStreamForClient[v1.CplanePluginPublicationsResponse], error)
 	// CplanePluginForget drops a plugin the store held that would not start:
 	// it removes it from the store and releases the behaviors and the
 	// delegated routes still held on its behalf. The state it left in the maps
@@ -241,6 +247,12 @@ func NewPluginServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 			connect.WithSchema(pluginServiceCplanePluginStatsMethodDescriptor),
 			connect.WithClientOptions(opts...),
 		),
+		cplanePluginPublications: connect.NewClient[v1.CplanePluginPublicationsRequest, v1.CplanePluginPublicationsResponse](
+			httpClient,
+			baseURL+PluginServiceCplanePluginPublicationsProcedure,
+			connect.WithSchema(pluginServiceCplanePluginPublicationsMethodDescriptor),
+			connect.WithClientOptions(opts...),
+		),
 		cplanePluginForget: connect.NewClient[v1.CplanePluginForgetRequest, v1.CplanePluginForgetResponse](
 			httpClient,
 			baseURL+PluginServiceCplanePluginForgetProcedure,
@@ -252,20 +264,21 @@ func NewPluginServiceClient(httpClient connect.HTTPClient, baseURL string, opts 
 
 // pluginServiceClient implements PluginServiceClient.
 type pluginServiceClient struct {
-	pluginRegister         *connect.Client[v1.PluginRegisterRequest, v1.PluginRegisterResponse]
-	pluginUnregister       *connect.Client[v1.PluginUnregisterRequest, v1.PluginUnregisterResponse]
-	pluginList             *connect.Client[v1.PluginListRequest, v1.PluginListResponse]
-	pluginAuxAlloc         *connect.Client[v1.PluginAuxAllocRequest, v1.PluginAuxAllocResponse]
-	pluginAuxUpdate        *connect.Client[v1.PluginAuxUpdateRequest, v1.PluginAuxUpdateResponse]
-	pluginAuxGet           *connect.Client[v1.PluginAuxGetRequest, v1.PluginAuxGetResponse]
-	pluginAuxFree          *connect.Client[v1.PluginAuxFreeRequest, v1.PluginAuxFreeResponse]
-	pluginAuxPurge         *connect.Client[v1.PluginAuxPurgeRequest, v1.PluginAuxPurgeResponse]
-	pluginAuxList          *connect.Client[v1.PluginAuxListRequest, v1.PluginAuxListResponse]
-	cplanePluginRegister   *connect.Client[v1.CplanePluginRegisterRequest, v1.CplanePluginRegisterResponse]
-	cplanePluginUnregister *connect.Client[v1.CplanePluginUnregisterRequest, v1.CplanePluginUnregisterResponse]
-	cplanePluginList       *connect.Client[v1.CplanePluginListRequest, v1.CplanePluginListResponse]
-	cplanePluginStats      *connect.Client[v1.CplanePluginStatsRequest, v1.CplanePluginStatsResponse]
-	cplanePluginForget     *connect.Client[v1.CplanePluginForgetRequest, v1.CplanePluginForgetResponse]
+	pluginRegister           *connect.Client[v1.PluginRegisterRequest, v1.PluginRegisterResponse]
+	pluginUnregister         *connect.Client[v1.PluginUnregisterRequest, v1.PluginUnregisterResponse]
+	pluginList               *connect.Client[v1.PluginListRequest, v1.PluginListResponse]
+	pluginAuxAlloc           *connect.Client[v1.PluginAuxAllocRequest, v1.PluginAuxAllocResponse]
+	pluginAuxUpdate          *connect.Client[v1.PluginAuxUpdateRequest, v1.PluginAuxUpdateResponse]
+	pluginAuxGet             *connect.Client[v1.PluginAuxGetRequest, v1.PluginAuxGetResponse]
+	pluginAuxFree            *connect.Client[v1.PluginAuxFreeRequest, v1.PluginAuxFreeResponse]
+	pluginAuxPurge           *connect.Client[v1.PluginAuxPurgeRequest, v1.PluginAuxPurgeResponse]
+	pluginAuxList            *connect.Client[v1.PluginAuxListRequest, v1.PluginAuxListResponse]
+	cplanePluginRegister     *connect.Client[v1.CplanePluginRegisterRequest, v1.CplanePluginRegisterResponse]
+	cplanePluginUnregister   *connect.Client[v1.CplanePluginUnregisterRequest, v1.CplanePluginUnregisterResponse]
+	cplanePluginList         *connect.Client[v1.CplanePluginListRequest, v1.CplanePluginListResponse]
+	cplanePluginStats        *connect.Client[v1.CplanePluginStatsRequest, v1.CplanePluginStatsResponse]
+	cplanePluginPublications *connect.Client[v1.CplanePluginPublicationsRequest, v1.CplanePluginPublicationsResponse]
+	cplanePluginForget       *connect.Client[v1.CplanePluginForgetRequest, v1.CplanePluginForgetResponse]
 }
 
 // PluginRegister calls vinbero.v1.PluginService.PluginRegister.
@@ -333,6 +346,11 @@ func (c *pluginServiceClient) CplanePluginStats(ctx context.Context, req *connec
 	return c.cplanePluginStats.CallUnary(ctx, req)
 }
 
+// CplanePluginPublications calls vinbero.v1.PluginService.CplanePluginPublications.
+func (c *pluginServiceClient) CplanePluginPublications(ctx context.Context, req *connect.Request[v1.CplanePluginPublicationsRequest]) (*connect.ServerStreamForClient[v1.CplanePluginPublicationsResponse], error) {
+	return c.cplanePluginPublications.CallServerStream(ctx, req)
+}
+
 // CplanePluginForget calls vinbero.v1.PluginService.CplanePluginForget.
 func (c *pluginServiceClient) CplanePluginForget(ctx context.Context, req *connect.Request[v1.CplanePluginForgetRequest]) (*connect.Response[v1.CplanePluginForgetResponse], error) {
 	return c.cplanePluginForget.CallUnary(ctx, req)
@@ -388,6 +406,8 @@ type PluginServiceHandler interface {
 	// behind, one restarting in a loop and one with nothing to do all look
 	// the same from outside. These counters are what tell them apart.
 	CplanePluginStats(context.Context, *connect.Request[v1.CplanePluginStatsRequest]) (*connect.Response[v1.CplanePluginStatsResponse], error)
+	// Read one immutable snapshot, including a message for an empty set.
+	CplanePluginPublications(context.Context, *connect.Request[v1.CplanePluginPublicationsRequest], *connect.ServerStream[v1.CplanePluginPublicationsResponse]) error
 	// CplanePluginForget drops a plugin the store held that would not start:
 	// it removes it from the store and releases the behaviors and the
 	// delegated routes still held on its behalf. The state it left in the maps
@@ -479,6 +499,12 @@ func NewPluginServiceHandler(svc PluginServiceHandler, opts ...connect.HandlerOp
 		connect.WithSchema(pluginServiceCplanePluginStatsMethodDescriptor),
 		connect.WithHandlerOptions(opts...),
 	)
+	pluginServiceCplanePluginPublicationsHandler := connect.NewServerStreamHandler(
+		PluginServiceCplanePluginPublicationsProcedure,
+		svc.CplanePluginPublications,
+		connect.WithSchema(pluginServiceCplanePluginPublicationsMethodDescriptor),
+		connect.WithHandlerOptions(opts...),
+	)
 	pluginServiceCplanePluginForgetHandler := connect.NewUnaryHandler(
 		PluginServiceCplanePluginForgetProcedure,
 		svc.CplanePluginForget,
@@ -513,6 +539,8 @@ func NewPluginServiceHandler(svc PluginServiceHandler, opts ...connect.HandlerOp
 			pluginServiceCplanePluginListHandler.ServeHTTP(w, r)
 		case PluginServiceCplanePluginStatsProcedure:
 			pluginServiceCplanePluginStatsHandler.ServeHTTP(w, r)
+		case PluginServiceCplanePluginPublicationsProcedure:
+			pluginServiceCplanePluginPublicationsHandler.ServeHTTP(w, r)
 		case PluginServiceCplanePluginForgetProcedure:
 			pluginServiceCplanePluginForgetHandler.ServeHTTP(w, r)
 		default:
@@ -574,6 +602,10 @@ func (UnimplementedPluginServiceHandler) CplanePluginList(context.Context, *conn
 
 func (UnimplementedPluginServiceHandler) CplanePluginStats(context.Context, *connect.Request[v1.CplanePluginStatsRequest]) (*connect.Response[v1.CplanePluginStatsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.PluginService.CplanePluginStats is not implemented"))
+}
+
+func (UnimplementedPluginServiceHandler) CplanePluginPublications(context.Context, *connect.Request[v1.CplanePluginPublicationsRequest], *connect.ServerStream[v1.CplanePluginPublicationsResponse]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("vinbero.v1.PluginService.CplanePluginPublications is not implemented"))
 }
 
 func (UnimplementedPluginServiceHandler) CplanePluginForget(context.Context, *connect.Request[v1.CplanePluginForgetRequest]) (*connect.Response[v1.CplanePluginForgetResponse], error) {

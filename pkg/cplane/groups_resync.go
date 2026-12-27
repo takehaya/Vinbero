@@ -65,8 +65,10 @@ func (p *PluginOps) RefusePut(generation uint64, reason string) {
 		return
 	}
 	switch txn.kind {
+	case publishKind:
+		txn.declarationErr = fmt.Errorf("publication chunk refused: %s", reason)
 	case policyKind:
-		txn.policyErr = fmt.Errorf("SR Policy chunk refused: %s", reason)
+		txn.declarationErr = fmt.Errorf("SR Policy chunk refused: %s", reason)
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS:
 		p.refuseGroupsLocked(reason)
 	}

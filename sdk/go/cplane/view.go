@@ -242,6 +242,9 @@ func (v *RouteView) Pending() bool {
 }
 func (v *RouteView) Replaying() bool { return v.replaying }
 
+// Len returns the number of paths currently in the view.
+func (v *RouteView) Len() int { return len(v.paths) }
+
 // Applied records that everything pending was declared: it clears Pending
 // and, with TrackPrefixes, the changed prefixes. It does nothing during a
 // replay.

@@ -243,5 +243,5 @@ func (i *Instance) call(ctx context.Context, fn func() error) (err error) {
 }
 
 func grantsWrite(caps wasm.Capabilities) bool {
-	return caps.Has(wasm.CapHeadend) || caps.Has(wasm.CapMUP) || caps.Has(wasm.CapEVPN) || caps.Has(wasm.CapSRPolicy) || caps.Has(wasm.CapAdvertise) || caps.Has(wasm.CapLocalSID)
+	return caps.Has(wasm.CapHeadend) || caps.Has(wasm.CapMUP) || caps.Has(wasm.CapEVPN) || caps.Has(wasm.CapSRPolicy) || caps.Has(wasm.CapPublish) || caps.Has(wasm.CapAdvertise) || caps.Has(wasm.CapLocalSID)
 }

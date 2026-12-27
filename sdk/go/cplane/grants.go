@@ -20,6 +20,7 @@ import (
 // An empty slice means nothing was granted on that axis, except Families,
 // where empty means every family.
 type Grants struct {
+	Observe               []string
 	SRPolicyColors        []string
 	SRPolicyEndpoints     []string
 	SRPolicyMaxPreference uint32
@@ -46,6 +47,7 @@ const (
 	CapabilityMUP       = "mup"
 	CapabilityEVPN      = "evpn"
 	CapabilitySRPolicy  = "sr_policy"
+	CapabilityPublish   = "publish"
 )
 
 // GrantsVersion is the PluginGrants layout DecodeGrants understands.
@@ -74,7 +76,7 @@ func DecodeGrants(data []byte) (Grants, error) {
 				return false
 			}
 			g.SRPolicyMaxPreference = uint32(d.Uint)
-		case 2, 3, 5, 6, 7, 13, 14, 15, 24:
+		case 2, 3, 5, 6, 7, 13, 14, 15, 24, 51:
 			if d.Type != wire.Bytes {
 				return false
 			}
@@ -90,6 +92,8 @@ func DecodeGrants(data []byte) (Grants, error) {
 				g.VRFs = append(g.VRFs, value)
 			case 7:
 				prefixes = append(prefixes, value)
+			case 51:
+				g.Observe = append(g.Observe, value)
 			case 14:
 				g.SRPolicyColors = append(g.SRPolicyColors, value)
 			case 15:

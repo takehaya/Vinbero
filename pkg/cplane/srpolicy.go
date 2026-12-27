@@ -128,8 +128,8 @@ func decodePolicies(items []*v1.PluginSrPolicyCandidate, scope *Scope) (srSet, e
 }
 
 func (p *PluginOps) checkPolicies(txn *applyTxn) error {
-	if txn.policyErr != nil {
-		return txn.policyErr
+	if txn.declarationErr != nil {
+		return txn.declarationErr
 	}
 	if n := p.quotas.MaxSRPolicyCandidates; n >= 0 && len(txn.policyItems) > n {
 		return fmt.Errorf("SR Policy candidate quota %d exceeded", n)

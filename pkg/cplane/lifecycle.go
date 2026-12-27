@@ -285,6 +285,7 @@ func (p *PluginOps) owesRemoval() bool {
 // meanwhile runs once p holds the owner.
 func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
 	p.ops.revokeProbes()
+	m.publications.take(p)
 	if err := m.takePolicies(p); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}

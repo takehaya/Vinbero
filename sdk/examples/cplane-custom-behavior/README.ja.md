@@ -178,6 +178,25 @@ input policy がなければ、宣言を始められない種類は、capability
 policy があるとこれがどう変わるかは次の小節で述べます。
 定期的な再試行には `--tick-ms` が必要で、既定では無効です。
 
+### 別の plugin から path の数を読む
+
+`--capability publish` を付けると、controller は経路の view にある使用可能な path の数を 10 進の文字列にして、`paths` という key で公開します。
+同じ prefix への path が複数あれば、別々に数えます。
+native controller を有効にして、リポジトリのルートで次のコマンドを実行します。
+両方の instance がそれぞれの件数を公開し、native の読み手は WASM の instance から届いた変更を log に残します。
+
+```sh
+vinbero plugin cplane register --name reader --native custom-behavior \
+    --capability publish --observe plugin:edge
+vinbero plugin cplane register --name edge \
+    --wasm sdk/examples/cplane-custom-behavior/plugin.wasm --capability publish
+vinbero plugin cplane publications --name edge
+```
+
+該当する path がないときは、daemon の log に `plugin:edge paths="0"` が出ます。
+この例では `current` の値だけを log に残します。
+運用中の plugin で件数を確認するには、経路の設定を保ったまま `--capability publish` を追加して登録し直します。
+
 ### input policy の下で動かす
 
 `--input-policy` を付けると、[route API](../../cplane-route-api.ja.md) で述べるとおり、host は policy が許す経路だけを配り、設定を input envelope に入れて渡します。
