@@ -674,3 +674,27 @@ func TestWeightedPolicyRejectedOrphan(t *testing.T) {
 		t.Fatal("retry must remove the orphan without installing the rejected candidate")
 	}
 }
+
+func TestWeightedPolicyGCPartialDelete(t *testing.T) {
+	tbl, dp := newTestTable()
+	c := bgpCand(2, 100, "fd00::3", "fd00::4")
+	c.SegmentLists = []bgp.WeightedSegmentList{{Segments: c.SegmentList}, {Segments: segs("fd00::5")}}
+	p := policy(2, "2001:db8::2", c)
+	tbl.apply(p, testSource, false)
+	id := tbl.ref(p.Color, p.Endpoint)
+	target := prober.Target{Policy: tbl.probePolicy(id)}
+	dp.deleteErr = errors.New("hash delete failed")
+	tbl.apply(p, testSource, true)
+	if len(target.Transport()) == 0 {
+		t.Fatal("lost probe before hash deletion")
+	}
+	dp.deleteErr = &bpf.PolicyWriteError{Err: errors.New("trie delete failed")}
+	tbl.unref(p.Color, p.Endpoint)
+	if tbl.idOf(p.Color, p.Endpoint) != id || len(tbl.list()[0].Retained) != 0 || len(target.Transport()) != 0 {
+		t.Fatal("partial GC must hold only the ID for cleanup")
+	}
+	dp.deleteErr = nil
+	if tbl.retryFailed() != 0 || tbl.idOf(p.Color, p.Endpoint) != 0 {
+		t.Fatal("cleanup did not release ID")
+	}
+}

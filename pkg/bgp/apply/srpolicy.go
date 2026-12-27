@@ -608,22 +608,10 @@ func (t *srPolicyTable) gc(key policyKey, st *policyState) {
 	}
 	_, hasRetained := t.retainedMapIDs[st.id]
 	if st.installed != nil || hasRetained {
-		if err := t.mapOps.DeleteSRPolicy(st.id); err != nil {
-			st.failure.log(t.logger, "delete sr_policy_map entry", err,
-				zap.Uint32("policy_id", st.id))
-			// Keep the state (and its id) so the stale map entry is never
-			// orphaned under a reused id. The tracked pass (retryFailed),
-			// or the graceful restart sweep for a retained id, retries.
-			if st.installed != nil {
-				t.failed[key] = struct{}{}
-				delete(t.waiting, key)
-			}
+		// A partial delete stopped forwarding but still needs the ID.
+		if !t.withdrawLocked(key, st) || st.cleanup {
 			return
 		}
-		st.installed = nil
-		st.probe.Publish(nil)
-		delete(t.retainedMapIDs, st.id)
-		t.freed = true
 	}
 	t.releaseStateLocked(key, st)
 	t.markDirty()
@@ -647,6 +635,10 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 	}
 	best, packed, ok := bestCandidate(st.candidates)
 	if !ok {
+		if st.installed == nil && !st.cleanup {
+			t.settledLocked(key, st)
+			return true
+		}
 		return t.withdrawLocked(key, st)
 	}
 	// Different lists can produce the same map entry but different probes
@@ -693,24 +685,22 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) bool {
 }
 
 func (t *srPolicyTable) withdrawLocked(key policyKey, st *policyState) bool {
-	if st.installed != nil || st.cleanup {
-		err := t.mapOps.DeleteSRPolicy(st.id)
-		if err != nil {
-			st.failure.log(t.logger, "delete sr_policy_map entry", err, zap.Uint32("policy_id", st.id))
-			t.failed[key] = struct{}{}
-			delete(t.waiting, key)
-			var partial *bpf.PolicyWriteError
-			if !errors.As(err, &partial) {
-				return false
-			}
+	err := t.mapOps.DeleteSRPolicy(st.id)
+	if err != nil {
+		st.failure.log(t.logger, "delete sr_policy_map entry", err, zap.Uint32("policy_id", st.id))
+		t.failed[key] = struct{}{}
+		delete(t.waiting, key)
+		var partial *bpf.PolicyWriteError
+		if !errors.As(err, &partial) {
+			return false
 		}
-		st.installed, st.fallback, st.cleanup = nil, "", err != nil
-		st.probe.Publish(nil)
-		delete(t.retainedMapIDs, st.id)
-		t.freed = true
-		if err != nil {
-			return true
-		}
+	}
+	st.installed, st.fallback, st.cleanup = nil, "", err != nil
+	st.probe.Publish(nil)
+	delete(t.retainedMapIDs, st.id)
+	t.freed = true
+	if err != nil {
+		return true
 	}
 	t.settledLocked(key, st)
 	return true
