@@ -185,7 +185,7 @@ EVPN の委譲も、同じように bridge domain を検査します。
 plugin が失敗したときや restore できないときも委譲は予約されたままで、クリーンアップが終わっていない間は、別の plugin がそれを取れません。
 input policy を変えるには、先に登録解除してクリーンアップを終える必要があります。
 登録が書く store manifest の version は、その機能が必要とするもののうち最も高いものです。
-旧来の登録は 2、input policy 付きは 3、native は 4、SR Policy は 5、probe の宛先は 6、広告の prefix か observe は 7、map は 8、publish は 9 です。
+旧来の登録は 2、input policy 付きは 3、native は 4、SR Policy は 5、probe の宛先は 6、広告の prefix か observe は 7、map は 8、publish は 9、map の読み取りは 10 です。
 古い daemon は、自分が知らない version の manifest を拒否します。新しい機能の設定を無視したまま登録を復元することはありません。
 
 最初の MUP の builder は、GTP4 の ST1+ISD と ST2+DSD に対応します。
