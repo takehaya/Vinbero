@@ -57,6 +57,8 @@ sudo ./out/bin/vinberod -c vinbero.yml
 
 `vinbero` CLI はサーバ URL を `--server` (短縮 `-s`) または `VINBERO_SERVER` 環境変数で指定します。以降の例は `http://localhost:8080` を前提とします。
 
+同じ flag の短縮形と長い名前はどちらか一方を使ってください。たとえば `-s` と `--server` を両方指定すると、Tab を押しても CLI は補完候補を返さず、実行時に指定の誤りを知らせます。
+
 ```bash
 export VINBERO_SERVER=http://localhost:8080
 # あるいは vinbero -s http://localhost:8080 ... と毎回指定

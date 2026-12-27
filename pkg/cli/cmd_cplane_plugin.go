@@ -157,7 +157,7 @@ func cplaneSubcommand() *cli.Command {
 					if path := c.String("input-policy"); path != "" {
 						data, err := os.ReadFile(path)
 						if err != nil {
-							return err
+							return fmt.Errorf("read input policy: %w", err)
 						}
 						input = &v1.CplaneInputPolicy{}
 						if err := protojson.Unmarshal(data, input); err != nil {
