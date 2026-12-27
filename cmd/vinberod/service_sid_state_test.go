@@ -10,6 +10,7 @@ import (
 	"go.uber.org/zap"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bgp/export"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/config"
@@ -173,5 +174,22 @@ func testOrdinaryRestart(t *testing.T, nested bool) {
 		if err != nil || bpf.SidAuxL3VrfData(aux) != device.ifindex {
 			t.Fatalf("%s did not follow the new device: %v", rec.SID, err)
 		}
+	}
+}
+
+func TestWaitingBindingReservesNoServiceSIDs(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.BGP.Global.AutoAdvertise = true
+	m := vrfbgp.NewManager()
+	b := vrfbgp.Binding{VRFName: "blue", DefaultLocator: "loc", Redistribute: []string{"connected"},
+		Families: map[bgp.Family]vrfbgp.FamilyPolicy{"gone_opaque": {}}}
+	if err := m.Restore([]vrfbgp.Binding{b}); err != nil {
+		t.Fatal(err)
+	}
+	if targets := collectServiceSIDTargets(cfg, m, nil); len(targets) != 0 {
+		t.Errorf("waiting binding reserves %+v", targets)
+	}
+	if targets := appendIRBL3SIDTargets(nil, m, "blue", "fallback", nil); len(targets) != 0 {
+		t.Errorf("IRB reserves %+v for waiting binding", targets)
 	}
 }
