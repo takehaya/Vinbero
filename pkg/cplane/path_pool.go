@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
@@ -53,22 +54,55 @@ type pathPool struct {
 
 type pathOwner struct {
 	groups  map[uint32]*installedPath
+	ids     map[string]uint32
+	targets targetCounts
+	refs    [2]map[headend.ID]uint32
+	probed  [2]int
+	dirty   map[uint32]*installedPath
 	repair  bool // a partial write needs a fresh inventory before any group can go
 	cleanup bool
 }
 
 type installedPath struct {
 	set      *pathSet
-	refs     [2]map[headend.ID]bool
+	refs     int
+	hasProbe bool
 	probing  bool
 	retiring bool
 }
 
-func (g *installedPath) add(af AddressFamily, id headend.ID) {
-	if g.refs[af] == nil {
-		g.refs[af] = map[headend.ID]bool{}
+// Index immutable sets once. A failed removal leaves the group in
+// dirty for retry, but a retiring group must not be used for a new put.
+func (o *pathOwner) track(id uint32, set *pathSet) *installedPath {
+	g := &installedPath{set: set}
+	o.groups[id], o.dirty[id] = g, g
+	if set != nil {
+		g.hasProbe = slices.ContainsFunc(set.Members, func(m pathMember) bool { return m.Dst.IsValid() })
+		if o.ids[set.key] == 0 {
+			o.targets.add(set, 1)
+		}
+		o.ids[set.key] = id
 	}
-	g.refs[af][id] = true
+	return g
+}
+
+func (o *pathOwner) setRef(af AddressFamily, key headend.ID, id uint32) {
+	if prev := o.refs[af][key]; prev != 0 {
+		g := o.groups[prev]
+		g.refs--
+		if g.hasProbe {
+			o.probed[af]--
+		}
+		o.dirty[prev] = g
+		delete(o.refs[af], key)
+	}
+	if g := o.groups[id]; g != nil {
+		g.refs++
+		if g.hasProbe {
+			o.probed[af]++
+		}
+		o.dirty[id], o.refs[af][key] = g, id
+	}
 }
 
 func (pool *pathPool) file(id uint32) string {
@@ -118,7 +152,7 @@ func (pool *pathPool) seed() error {
 			continue
 		}
 		o := pool.owner(owner)
-		o.groups[id] = &installedPath{set: pool.restore(id, owner)}
+		o.track(id, pool.restore(id, owner))
 		pool.used++
 	}
 	for af, entries := range triggers {
@@ -137,7 +171,7 @@ func (pool *pathPool) seedTrigger(af AddressFamily, id headend.ID, group uint32,
 		pool.logger.Warn("reserving headend group without an owner", zap.Stringer("trigger", id), zap.Uint32("group", group))
 	}
 	if o := pool.owners[owner]; o != nil {
-		o.groups[group].add(af, id)
+		o.setRef(af, id, group)
 		if err := pool.maps.RestoreHeadendOwner(id, group, owner); err != nil {
 			o.repair = true
 		}
@@ -188,7 +222,10 @@ func (pool *pathPool) restore(id uint32, owner bpf.OwnerTag) *pathSet {
 
 func (pool *pathPool) owner(owner bpf.OwnerTag) *pathOwner {
 	if pool.owners[owner] == nil {
-		pool.owners[owner] = &pathOwner{groups: map[uint32]*installedPath{}}
+		pool.owners[owner] = &pathOwner{
+			groups: map[uint32]*installedPath{}, ids: map[string]uint32{}, targets: targetCounts{},
+			refs: [2]map[headend.ID]uint32{{}, {}}, dirty: map[uint32]*installedPath{},
+		}
 	}
 	return pool.owners[owner]
 }
@@ -252,8 +289,7 @@ func (pool *pathPool) install(owner bpf.OwnerTag, s *pathSet) (uint32, error) {
 		}
 	}
 	paths, mask := s.policy()
-	g := &installedPath{set: s}
-	pool.owner(owner).groups[id] = g
+	g := pool.owner(owner).track(id, s)
 	pool.used++
 	if err := pool.maps.PutEcmpGroupPolicy(id, paths, owner, mask, s.FailClosed); err != nil {
 		g.retiring = true
@@ -302,8 +338,13 @@ func (p *PluginOps) revokeProbes() {
 // Retiring groups can have just some path slots left. They must never
 // satisfy a declaration, even one with exactly the same path set.
 func (pool *pathPool) remove(owner bpf.OwnerTag, id uint32, g *installedPath) error {
-	if len(g.refs[0])+len(g.refs[1]) != 0 {
+	if g.refs != 0 {
 		return fmt.Errorf("headend still references plugin group %d", id)
+	}
+	o := pool.owners[owner]
+	if g.set != nil && o.ids[g.set.key] == id {
+		delete(o.ids, g.set.key)
+		o.targets.add(g.set, -1)
 	}
 	g.retiring = true
 	pool.stop(id, g)
@@ -315,7 +356,7 @@ func (pool *pathPool) remove(owner bpf.OwnerTag, id uint32, g *installedPath) er
 			return err
 		}
 	}
-	delete(pool.owners[owner].groups, id)
+	delete(o.groups, id)
 	pool.used--
 	return nil
 }

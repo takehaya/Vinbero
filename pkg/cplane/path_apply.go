@@ -43,46 +43,90 @@ func (p *PluginOps) pathQuota(sets [][]declaredHeadend, family *AddressFamily, g
 func (p *PluginOps) checkPathQuota(want map[string]*pathSet, family *AddressFamily, groups []groupDeclared) error {
 	o := p.paths.owner(p.owner)
 	replaced := p.replacedPaths(groups)
+	if family == nil {
+		return p.checkPathEdit(o, want, replaced)
+	}
 	p.chargeHeldView(family, replaced, want)
-	for _, g := range o.groups {
-		if g.set != nil && g.survives(family, replaced) {
-			want[g.set.key] = g.set
+	other := 1 - *family
+	for key, id := range o.refs[other] {
+		if s := o.groups[id].set; s != nil && !replaced[headendOutput{af: other, id: key}] {
+			want[s.key] = s
 		}
 	}
 	return p.checkPathLimits(want)
 }
 
-func (p *PluginOps) checkPathLimits(want map[string]*pathSet) error {
-	if q := p.quotas.MaxECMPGroups; q >= 0 && len(want) > q {
-		return &QuotaError{What: "ECMP groups", Declared: len(want), Quota: q}
-	}
-	targets := map[string]bool{}
-	for _, s := range want {
-		for _, m := range s.Members {
-			if m.Dst.IsValid() {
-				targets[fmt.Sprint(m.Dst, m.Transit)] = true
+type targetCounts map[string]int
+
+func (t targetCounts) add(s *pathSet, n int) {
+	for _, m := range s.Members {
+		if m.Dst.IsValid() {
+			key := fmt.Sprint(m.Dst, m.Transit)
+			t[key] += n
+			if t[key] == 0 {
+				delete(t, key)
 			}
 		}
 	}
-	if q := p.quotas.MaxProbeTargets; q >= 0 && len(targets) > q {
-		return &QuotaError{What: "probe targets", Declared: len(targets), Quota: q}
-	}
-	return nil
 }
 
-func (g *installedPath) survives(family *AddressFamily, replaced map[headendOutput]bool) bool {
-	for i, refs := range g.refs {
-		af := AddressFamily(i)
-		if family != nil && *family == af {
-			continue
-		}
-		for id := range refs {
-			if !replaced[headendOutput{af: af, id: id}] {
-				return true
-			}
+// Count only sets gaining their first or losing their last reference.
+// Two different sets may share a target, even across address families.
+func (p *PluginOps) checkPathEdit(o *pathOwner, want map[string]*pathSet, replaced map[headendOutput]bool) error {
+	removed := map[uint32]int{}
+	for key := range replaced {
+		if id := o.refs[key.af][key.id]; id != 0 {
+			removed[id]++
 		}
 	}
-	return false
+	// A failed edit may keep an unreferenced set for replay. It has
+	// an ID, but consumes no quota unless this edit names it again.
+	for id, g := range o.dirty {
+		if g.refs == 0 && !g.retiring {
+			removed[id] = 0
+		}
+	}
+	n, targets := len(o.ids), len(o.targets)
+	diff := targetCounts{}
+	for id, refs := range removed {
+		g := o.groups[id]
+		if g.refs == refs && g.set != nil && o.ids[g.set.key] == id && want[g.set.key] == nil {
+			n--
+			diff.add(g.set, -1)
+		}
+	}
+	for key, s := range want {
+		if o.ids[key] == 0 {
+			n++
+			diff.add(s, 1)
+		}
+	}
+	for k, delta := range diff {
+		if o.targets[k] == 0 {
+			targets++
+		} else if o.targets[k]+delta == 0 {
+			targets--
+		}
+	}
+	return p.checkPathCounts(n, targets)
+}
+
+func (p *PluginOps) checkPathLimits(want map[string]*pathSet) error {
+	targets := targetCounts{}
+	for _, s := range want {
+		targets.add(s, 1)
+	}
+	return p.checkPathCounts(len(want), len(targets))
+}
+
+func (p *PluginOps) checkPathCounts(groups, targets int) error {
+	if q := p.quotas.MaxECMPGroups; q >= 0 && groups > q {
+		return &QuotaError{What: "ECMP groups", Declared: groups, Quota: q}
+	}
+	if q := p.quotas.MaxProbeTargets; q >= 0 && targets > q {
+		return &QuotaError{What: "probe targets", Declared: targets, Quota: q}
+	}
+	return nil
 }
 
 // Resolve into fresh entries. A held view, retry or forwarding goal may
@@ -95,25 +139,18 @@ func (p *PluginOps) preparePathsLocked(sets [][]declaredHeadend, resolved [][]He
 	if o == nil {
 		return nil
 	}
-	ids := make(map[string]uint32, len(o.groups))
-	for id, g := range o.groups {
-		if g.set != nil && !g.retiring {
-			ids[g.set.key] = id
-		}
-	}
 	for i, set := range sets {
 		for j, d := range set {
 			if d.paths == nil {
 				continue
 			}
-			id := ids[d.paths.key]
+			id := o.ids[d.paths.key]
 			if id == 0 {
 				next, err := p.paths.install(p.owner, d.paths)
 				if err != nil {
 					return err
 				}
 				id = next
-				ids[d.paths.key] = id
 			}
 			e := *d.Entry
 			e.GroupId = id
@@ -124,20 +161,18 @@ func (p *PluginOps) preparePathsLocked(sets [][]declaredHeadend, resolved [][]He
 }
 
 // Keep the reverse index from successfully applied outputs. The exceptional
-// repair pass uses the reconciler's full view, not the attempted delta.
+// repair pass rebuilds it from the surviving triggers.
 func (p *PluginOps) recordFamily(af AddressFamily, entries []HeadendDesired) {
 	o := p.pathOwner()
 	if o == nil {
 		return
 	}
-	for _, g := range o.groups {
-		g.refs[af] = nil
+	for key := range o.refs[af] {
+		o.setRef(af, key, 0)
 	}
 	for _, d := range entries {
 		if d.Entry != nil {
-			if g := o.groups[d.Entry.GroupId]; g != nil {
-				g.add(af, d.ID())
-			}
+			o.setRef(af, d.ID(), d.Entry.GroupId)
 		}
 	}
 }
@@ -193,16 +228,11 @@ func (p *PluginOps) writeDeltaLocked(t *groupTxn, quota int) (ApplyResult, heade
 		p.recordFamily(AFv6, v6)
 	} else {
 		for _, change := range t.changes {
-			af, id := change.Family, change.Desired.ID()
-			prev, _ := t.store.value(headendOutput{af: af, id: id})
-			if g := o.groups[prev.GroupId]; g != nil {
-				delete(g.refs[af], id)
-			}
+			var id uint32
 			if !change.Remove {
-				if g := o.groups[change.Desired.Entry.GroupId]; g != nil {
-					g.add(af, id)
-				}
+				id = change.Desired.Entry.GroupId
 			}
+			o.setRef(change.Family, change.Desired.ID(), id)
 		}
 	}
 	return res, stamp, nil
@@ -223,7 +253,7 @@ func (p *PluginOps) refreshPathRefs(o *pathOwner) error {
 		p.recordFamily(AddressFamily(af), nil)
 		for id, e := range entries {
 			if g := o.groups[e.GroupId]; g != nil {
-				g.add(AddressFamily(af), id)
+				o.setRef(AddressFamily(af), id, e.GroupId)
 				if err := p.paths.maps.RestoreHeadendOwner(id, e.GroupId, p.owner); err != nil {
 					return err
 				}
@@ -258,32 +288,35 @@ func (p *PluginOps) sweepPathsLocked() error {
 		o.cleanup = true
 		return err
 	}
+	if len(o.dirty) == 0 {
+		return nil
+	}
+	// A full replay can grow the map to the size of the inventory.
+	// Give the next edit a fresh map so iteration stays proportional.
+	dirty := o.dirty
+	o.dirty = make(map[uint32]*installedPath)
 	deferred := p.deferredPaths()
 	var errs []error
-	var missing [2]bool
-	for id, g := range o.groups {
-		if len(g.refs[0])+len(g.refs[1]) == 0 {
-			if !deferred[id] {
-				if err := p.paths.remove(p.owner, id, g); err != nil {
-					errs = append(errs, err)
-				}
+	for id, g := range dirty {
+		switch {
+		case g.refs == 0 && deferred[id]:
+			o.dirty[id] = g
+		case g.refs == 0:
+			if err := p.paths.remove(p.owner, id, g); err != nil {
+				errs = append(errs, err)
+				o.dirty[id] = g
 			}
-			continue
-		}
-		if !p.mayProbe(g) {
+		case p.mayProbe(g):
+			p.paths.start(id, g)
+		default:
 			p.paths.stop(id, g)
-			continue
-		}
-		p.paths.start(id, g)
-		if p.paths.prober == nil && slices.ContainsFunc(g.set.Members, func(m pathMember) bool { return m.Dst.IsValid() }) {
-			for af, refs := range g.refs {
-				missing[af] = missing[af] || len(refs) > 0
-			}
 		}
 	}
-	p.mu.Lock()
 	o.cleanup = len(errs) > 0
-	p.unprobed = missing
+	p.mu.Lock()
+	for af, count := range o.probed {
+		p.unprobed[af] = p.paths.prober == nil && count > 0
+	}
 	p.mu.Unlock()
 	return errors.Join(errs...)
 }

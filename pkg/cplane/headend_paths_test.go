@@ -21,13 +21,13 @@ import (
 
 type pathFixture struct {
 	*fakeHeadendOps
-	t                   *testing.T
-	groups              map[uint32]*bpf.EcmpGroupInfo
-	entries             map[uint32][]*bpf.HeadendEntry
-	owners              map[uint32]bpf.OwnerTag
-	probes              map[uint32][]prober.Target
-	puts, starts        int
-	failPut, failRemove bool
+	t                     *testing.T
+	groups                map[uint32]*bpf.EcmpGroupInfo
+	entries               map[uint32][]*bpf.HeadendEntry
+	owners                map[uint32]bpf.OwnerTag
+	probes                map[uint32][]prober.Target
+	puts, starts, deletes int
+	failPut, failRemove   bool
 }
 
 func newPathFixture(t *testing.T, f *fakeHeadendOps) *pathFixture {
@@ -84,6 +84,7 @@ func (f *pathFixture) PutEcmpGroupPolicy(id uint32, paths []bpf.EcmpPath, owner 
 	return nil
 }
 func (f *pathFixture) DeleteEcmpGroup(id uint32, owner bpf.OwnerTag) error {
+	f.deletes++
 	for _, family := range []map[string]*bpf.HeadendEntry{f.v4, f.v6} {
 		for prefix, e := range family {
 			if e.GroupId == id {
@@ -1009,4 +1010,76 @@ func TestHeadendPathsUnregisterAfterFailedEdit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHeadendPathsKeyedEditCost(t *testing.T) {
+	for _, withPaths := range []bool{true, false} {
+		t.Run(fmt.Sprint("paths=", withPaths), func(t *testing.T) {
+			small, calls := pathEditCost(t, 1, withPaths)
+			large, more := pathEditCost(t, 256, withPaths)
+			t.Logf("allocations per edit with 1 and 256 groups: %.0f, %.0f; map calls: %d, %d", small, large, calls, more)
+			if calls != more || large > small*1.2+8 {
+				t.Fatal("the cost of one edit grew with the owner's inventory")
+			}
+		})
+	}
+}
+
+func pathEditCost(t *testing.T, n int, withPaths bool) (float64, int) {
+	t.Helper()
+	p, s := compositionOps(t)
+	f := newPathFixture(t, s.fakeHeadendOps)
+	p.paths = &pathPool{maps: f, prober: f}
+	p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+	p.quotas.MaxECMPGroups, p.quotas.MaxProbeTargets, p.quotas.MaxHeadendEntries = n, n, 512
+	normalize := func(g *v1.PluginGroupReplace) groupDeclared {
+		d, err := p.normalizeGroup(g)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	chain := func(i int, weight uint32) groupDeclared {
+		g := grp(fmt.Sprint(i))
+		h := pathDeclaration(fmt.Sprintf("10.0.0.%d/32", i), fmt.Sprintf("fd00:2::%x", i+1))
+		h.Paths[0].Weight = weight
+		g.Headends = []*v1.PluginHeadendEntry{h}
+		return normalize(g)
+	}
+	var initial []groupDeclared
+	for i := range n {
+		initial = append(initial, chain(i, 1))
+	}
+	edits := []groupDeclared{initial[0], chain(0, 2)}
+	if !withPaths {
+		plain := func(seg byte) groupDeclared {
+			g := grp("plain", [2]byte{1, seg})
+			g.Headends[0].TriggerPrefix = "10.0.1.1/32"
+			return normalize(g)
+		}
+		edits = []groupDeclared{plain(1), plain(2)}
+		initial = append(initial, edits[0])
+	}
+	if err := p.applyHeadendGroups(initial); err != nil {
+		t.Fatal(err)
+	}
+	f.takeWrites()
+	f.resetLists()
+	f.puts, f.deletes = 0, 0
+	i := 0
+	const runs = 8
+	allocs := testing.AllocsPerRun(runs, func() {
+		i = 1 - i
+		if err := p.applyHeadendGroups(edits[i : i+1]); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if len(f.groups) != n || f.lists() != 0 || !withPaths && f.puts+f.deletes != 0 {
+		t.Fatalf("unexpected map work: groups=%d lists=%d puts=%d deletes=%d", len(f.groups), f.lists(), f.puts, f.deletes)
+	}
+	calls := len(f.takeWrites()) + f.puts + f.deletes
+	if calls%(runs+1) != 0 {
+		t.Fatalf("unexpected number of map calls: %d", calls)
+	}
+	return allocs, calls / (runs + 1)
 }
