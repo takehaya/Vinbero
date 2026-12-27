@@ -171,6 +171,10 @@ func New(tb testing.TB, module []byte, opts Options) *Harness {
 		tb.Fatalf("plugin was refused: %v", err)
 	}
 	h.inst = inst
+	h.self = make(map[string]*v1.PluginObservation)
+	if h.limits.MaxBufferBytes <= 0 {
+		h.limits.MaxBufferBytes = wasm.DefaultLimits().MaxBufferBytes
+	}
 	tb.Cleanup(func() { _ = inst.Close(context.Background()) })
 	// A plugin may declare local SIDs from configure. Answer those before
 	// the test does anything else, as the daemon does once the plugin is
@@ -189,21 +193,23 @@ func (h *Harness) Observe(o *v1.PluginObservation) error {
 	if o.GetTopic() != "self" || o.Key == "" {
 		return fmt.Errorf("expected self observation with a key")
 	}
-	h.mu.Lock()
-	if h.self == nil {
-		h.self = make(map[string]*v1.PluginObservation)
+	o = proto.Clone(o).(*v1.PluginObservation)
+	ev := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Observation: o}
+	if cplane.FitSelfEvent(ev, h.limits.MaxBufferBytes) == 0 {
+		return nil
 	}
+	h.mu.Lock()
 	if o.Removed {
 		delete(h.self, o.Key)
 	} else {
-		h.self[o.Key] = proto.Clone(o).(*v1.PluginObservation)
+		h.self[o.Key] = o
 	}
 	enabled := h.observesSelfLocked()
 	h.mu.Unlock()
 	if !enabled {
 		return nil
 	}
-	_, err := h.Deliver(&v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Observation: o})
+	_, err := h.Deliver(ev)
 	return err
 }
 
@@ -212,13 +218,8 @@ func selfMarker(kind v1.PluginEventKind) *v1.PluginEvent {
 }
 
 func (h *Harness) observesSelfLocked() bool {
-	if h.inst.GuestFeatures()&wasm.FeatureObservation == 0 {
-		return false
-	}
-	// The daemon reserves room for the largest sequence on both markers.
-	ev := selfMarker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY)
-	ev.Sequence = ^uint64(0)
-	return h.limits.MaxBufferBytes <= 0 || proto.Size(&v1.PluginEventBatch{Events: []*v1.PluginEvent{ev}}) <= h.limits.MaxBufferBytes
+	start := selfMarker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY)
+	return h.inst.GuestFeatures()&wasm.FeatureObservation != 0 && cplane.FitSelfEvent(start, h.limits.MaxBufferBytes) != 0
 }
 
 func (h *Harness) replaySelf() {

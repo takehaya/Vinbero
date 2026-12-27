@@ -18,16 +18,11 @@ type issues map[string]reason
 
 // Reasons determine both the state and the entire payload. An error's
 // wording (or an attempt number in it) cannot trigger another update.
-type selfValue struct{ full, compact []byte }
-
-var selfValues = func() map[reason]selfValue {
-	values := make(map[reason]selfValue)
+var selfValues = func() map[reason][]byte {
+	values := make(map[reason][]byte)
 	add := func(state v1.PluginItemStatus_State, r reason, text string) {
 		status := &v1.PluginItemStatus{State: state, Reason: r, Text: text}
-		full, _ := proto.Marshal(status)
-		status.Text = ""
-		compact, _ := proto.Marshal(status)
-		values[r] = selfValue{full, compact}
+		values[r], _ = proto.Marshal(status)
 	}
 	const (
 		wait = v1.PluginItemStatus_STATE_WAITING
@@ -49,6 +44,29 @@ var selfValues = func() map[reason]selfValue {
 	add(hide, v1.PluginItemStatus_REASON_GROUP_SIZE, "group exceeds the size limit")
 	return values
 }()
+
+// FitSelfEvent returns the space an event needs in a batch, reserving the
+// largest sequence number. It drops optional text if needed and returns zero
+// if the event still cannot fit. The caller owns ev and its observation.
+func FitSelfEvent(ev *v1.PluginEvent, limit int) int {
+	seq := ev.Sequence
+	ev.Sequence = ^uint64(0)
+	defer func() { ev.Sequence = seq }()
+	size := func() int { return 1 + protowire.SizeBytes(proto.Size(ev)) }
+	if n := size(); n <= limit {
+		return n
+	}
+	var status v1.PluginItemStatus
+	o := ev.Observation
+	if o != nil && proto.Unmarshal(o.Value, &status) == nil && status.Text != "" {
+		status.Text = ""
+		o.Value, _ = proto.Marshal(&status)
+		if n := size(); n <= limit {
+			return n
+		}
+	}
+	return 0
+}
 
 // The two parts of the self topic change independently. Only route
 // reconciliation compares the route part, never a tick or a group edit.
@@ -139,34 +157,25 @@ func (o *observations) next() *v1.PluginEventBatch {
 		return nil
 	}
 	defer o.signalLocked()
-	marker := func(kind v1.PluginEventKind) *v1.PluginEventBatch {
-		// Both markers must fit even if the sequence grows during replay.
-		ev := &v1.PluginEvent{Kind: kind, Sequence: ^uint64(0), ReplaySource: "self", Observation: &v1.PluginObservation{Topic: "self"}}
-		b := &v1.PluginEventBatch{Events: []*v1.PluginEvent{ev}}
-		if proto.Size(b) > o.limit {
-			o.worker.logOversizedObservation()
-			return nil
+	if o.start || o.replay != nil && len(o.replay) == 0 {
+		ev := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY,
+			ReplaySource: "self", Observation: &v1.PluginObservation{Topic: "self"}}
+		o.replay = nil
+		if o.start {
+			o.start = false
+			ev.Kind = v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY
+			if FitSelfEvent(ev, o.limit) == 0 {
+				o.worker.logOversizedObservation()
+				o.active = false
+				return nil
+			}
+			// Freeze at dequeue. Changes accumulate behind END.
+			o.replay = make(issues, len(o.routes)+len(o.kinds))
+			maps.Copy(o.replay, o.routes)
+			maps.Copy(o.replay, o.kinds)
 		}
 		ev.Sequence = o.seq.Add(1)
-		return b
-	}
-	// Freeze the snapshot only at dequeue. Changes during the replay
-	// accumulate behind END. A second overflow starts a newer snapshot.
-	if o.start {
-		o.start = false
-		start := marker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY)
-		if start == nil {
-			o.active, o.replay = false, nil
-			return nil
-		}
-		o.replay = make(issues, len(o.routes)+len(o.kinds))
-		maps.Copy(o.replay, o.routes)
-		maps.Copy(o.replay, o.kinds)
-		return start
-	}
-	if o.replay != nil && len(o.replay) == 0 {
-		o.replay = nil
-		return marker(v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY)
+		return &v1.PluginEventBatch{Events: []*v1.PluginEvent{ev}}
 	}
 	var batch v1.PluginEventBatch
 	remaining, budget := o.limit, 64
@@ -176,19 +185,12 @@ func (o *observations) next() *v1.PluginEventBatch {
 			return false
 		}
 		budget--
-		// Reserve the largest sequence field up front. A key that fits
-		// once must still fit when the reason or sequence grows.
-		value := selfValues[r]
-		ev := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Sequence: ^uint64(0),
-			Observation: &v1.PluginObservation{Topic: "self", Key: key, Removed: r == 0, Value: value.full}}
-		size := 1 + protowire.SizeBytes(proto.Size(ev))
-		if size > o.limit {
-			ev.Observation.Value = value.compact
-			size = 1 + protowire.SizeBytes(proto.Size(ev))
-			if size > o.limit {
-				o.worker.logOversizedObservation()
-				return true
-			}
+		ev := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION,
+			Observation: &v1.PluginObservation{Topic: "self", Key: key, Removed: r == 0, Value: selfValues[r]}}
+		size := FitSelfEvent(ev, o.limit)
+		if size == 0 {
+			o.worker.logOversizedObservation()
+			return true
 		}
 		if size > remaining {
 			return false
@@ -301,19 +303,16 @@ func (p *PluginOps) observeForwardingLocked() {
 	if o == nil {
 		return
 	}
-	failed := p.forwardPending.Load()
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.forwardingFailed == failed {
-		return
-	}
-	o.forwardingFailed = failed
-	if o.heldComposition {
+	previous := o.forwardingFailed
+	o.forwardingFailed = p.forwardPending.Load()
+	if o.heldComposition || previous == o.forwardingFailed {
 		return
 	}
 	next := issues{}
 	maps.Copy(next, o.kinds)
-	if failed {
+	if o.forwardingFailed {
 		next["composition"] = v1.PluginItemStatus_REASON_APPLY
 	} else {
 		delete(next, "composition")

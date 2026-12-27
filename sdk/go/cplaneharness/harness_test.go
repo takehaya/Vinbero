@@ -484,3 +484,26 @@ func TestObservationHarnessSmallBuffer(t *testing.T) {
 	}
 	h.Restart()
 }
+
+func TestObservationHarnessSequenceGrowth(t *testing.T) {
+	module, err := os.ReadFile("../../../pkg/cplane/wasm/testdata/features.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := cplaneharness.New(t, module, cplaneharness.Options{Limits: wasm.Limits{MaxBufferBytes: 33}})
+	value, err := proto.Marshal(&v1.PluginItemStatus{State: v1.PluginItemStatus_STATE_FAILED, Reason: v1.PluginItemStatus_REASON_APPLY})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// At sequence 3 the event fits in 33 bytes. The next replay crosses
+	// sequence 127, so the same event would now need another byte.
+	if err := h.Observe(&v1.PluginObservation{Topic: "self", Key: "composition", Value: value}); err != nil {
+		t.Fatal(err)
+	}
+	for range 124 {
+		if _, err := h.Deliver(&v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_MAC}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.Restart()
+}
