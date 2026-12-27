@@ -12,7 +12,15 @@ import (
 )
 
 func TestLSOpaqueFamilyAtStartup(t *testing.T) {
-	cfg, err := config.Load(`bgp:
+	cfg, err := config.Load(`settings:
+  pin_maps:
+    enabled: true
+  graceful_restart:
+    enabled: true
+    long_lived:
+      enabled: true
+      families: [ls]
+bgp:
   global:
     opaque_families:
       - {name: ls, afi: 65001, safi: 201, fixed_len: 8}

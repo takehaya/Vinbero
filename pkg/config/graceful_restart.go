@@ -32,8 +32,7 @@ type GracefulRestartConfig struct {
 	// peers before it removes the routes they did not deliver again.
 	RestartTimeSec uint32 `yaml:"restart_time_sec,omitempty" default:"120"`
 	// Families restricts Graceful Restart to a subset of built-in and
-	// configured opaque families. When omitted, all supported families
-	// negotiate Graceful Restart.
+	// configured opaque families. BGP-LS requires an explicit entry.
 	Families []string `yaml:"families,omitempty"`
 	// LongLived configures RFC 9494 Long-Lived Graceful Restart (LLGR).
 	LongLived LongLivedGRConfig `yaml:"long_lived,omitempty"`
@@ -85,9 +84,10 @@ func (g GracefulRestartConfig) ValidateWithOpaque(pin PinMapsConfig, opaqueNames
 		return err
 	}
 	for _, fam := range g.LongLived.Families {
-		// LS is opt-in even when GR uses its default family list. An
-		// empty LLGR intersection would enable LLGR for every GR family.
-		if len(g.Families) == 0 && fam != string(bgp.FamilyLS) {
+		// Default GR includes configured opaque families, even a legacy
+		// "ls" declaration on a daemon without BGP. Built-in BGP-LS
+		// requires explicit GR so LLGR cannot widen an empty intersection.
+		if len(g.Families) == 0 && (fam != string(bgp.FamilyLS) || slices.Contains(opaqueNames, fam)) {
 			continue
 		}
 		if !slices.Contains(g.Families, fam) {
