@@ -401,7 +401,8 @@ The host reads the map when it first adopts it, including after a daemon restart
 It also reads back maps whose writes may have partially succeeded.
 Subject to the [restart hold](persistence.md#controller-owned-xdp-maps), the host replaces each differing row in full and removes undeclared keys, including keys the program added.
 It zeroes removed array slots. Between reads, the host only tracks declared changes, so a row added by the program can survive an empty declaration.
-For per-CPU maps the host writes the same value to every CPU. Read-back compares only CPU 0. A difference on another CPU alone does not trigger a rewrite.
+For per-CPU maps the host writes the same value to every CPU. Read-back compares each declared value with CPU 0 alone.
+For an undeclared array slot, the host clears all copies if any CPU has a nonzero value.
 
 List a backend map before a map that refers to it.
 The host writes additions and changes in order of first appearance and removes old keys in reverse order.

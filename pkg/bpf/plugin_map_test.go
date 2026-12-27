@@ -3,12 +3,13 @@ package bpf
 import (
 	"encoding/binary"
 	"fmt"
-	"github.com/cilium/ebpf"
-	"github.com/cilium/ebpf/asm"
-	"golang.org/x/sys/unix"
 	"maps"
 	"os"
 	"testing"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"golang.org/x/sys/unix"
 )
 
 func TestControllerMapWrites(t *testing.T) {
@@ -148,4 +149,62 @@ func checkROWrites(spec *ebpf.ProgramSpec, coll *ebpf.CollectionSpec, roMaps map
 		return fmt.Errorf("plugin program %q cannot be checked: %w", spec.Name, err)
 	}
 	return (&roCheck{flow: flow, coll: coll, roMaps: roMaps}).checkROWrites(spec.Name)
+}
+
+// LPM compares only the prefix. Treating the host bits as part of the
+// key would remove the new entry immediately after updating it.
+func TestControllerMapProgramPrefix(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires BPF maps")
+	}
+	raw, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.LPMTrie, KeySize: 8, ValueSize: 1, MaxEntries: 8, Flags: unix.BPF_F_NO_PREALLOC})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	m := &ControllerMap{Map: raw, Layout: PluginMapShape{Type: ebpf.LPMTrie, KeySize: 8, ValueSize: 1, MaxEntries: 8}}
+	want := map[string]string{
+		"\x00\x00\x00\x00\x00\x00\x00\x00": "\x00",
+		"\x17\x00\x00\x00\x0a\x00\x00\x00": "\x17",
+		"\x18\x00\x00\x00\x0a\x00\x01\x00": "\x18",
+		"\x20\x00\x00\x00\x0a\x00\x01\x07": "\x20",
+	}
+	for _, bits := range []byte{0, 23, 24, 32} {
+		k := []byte{bits, 0, 0, 0, 10, 0, 1, 7}
+		if err := raw.Put(k, []byte{bits}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := m.Snapshot(); err != nil || !maps.Equal(got, want) {
+		t.Fatalf("read back %x, %v, want %x", got, err, want)
+	}
+}
+
+// A zero CPU 0 is still a populated array slot if another CPU wrote it.
+// Compare against zero for a declared key, but clear it on withdrawal.
+func TestControllerMapPerCPUZero(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires BPF maps")
+	}
+	raw, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.PerCPUArray, KeySize: 4, ValueSize: 4, MaxEntries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	var values []uint32
+	if err := raw.Lookup(uint32(0), &values); err != nil {
+		t.Fatal(err)
+	}
+	if len(values) < 2 {
+		t.Skip("requires two possible CPUs")
+	}
+	values[1] = 7
+	if err := raw.Put(uint32(0), values); err != nil {
+		t.Fatal(err)
+	}
+	m := &ControllerMap{Map: raw, Layout: PluginMapShape{Type: ebpf.PerCPUArray, KeySize: 4, ValueSize: 4, MaxEntries: 1}}
+	const zero = "\x00\x00\x00\x00"
+	if got, err := m.Snapshot(); err != nil || got[zero] != zero {
+		t.Fatalf("missing nonempty slot %x (%v)", got, err)
+	}
 }

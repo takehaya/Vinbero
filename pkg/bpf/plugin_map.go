@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -89,6 +90,35 @@ type ControllerMap struct {
 
 func (m *ControllerMap) Shape() PluginMapShape { return m.Layout }
 
+// The kernel can return host bits supplied by the XDP program. Compare
+// canonical prefixes without modifying the cursor passed to NextKeyBytes.
+func (s PluginMapShape) snapshotKey(k []byte) string {
+	if s.Type != ebpf.LPMTrie {
+		return string(k)
+	}
+	k = bytes.Clone(k)
+	bits := int(binary.LittleEndian.Uint32(k))
+	for i := range k[4:] {
+		k[4+i] &= byte(0xff) << min(8, max(0, 8*(i+1)-bits))
+	}
+	return string(k)
+}
+
+// A per-CPU array slot needs clearing on withdrawal if any copy is
+// nonzero. Ignore the padding between CPU values.
+func (s PluginMapShape) emptySlot(raw []byte) bool {
+	if !s.array() {
+		return false
+	}
+	n := int(s.ValueSize)
+	for cpu := range slices.Chunk(raw, (n+7)&^7) {
+		if len(bytes.Trim(cpu[:n], "\x00")) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // Snapshot reads a newly adopted map or recovers after a partial syscall.
 // Per-CPU declarations have a single value. Use CPU 0 for comparison,
 // ignoring alignment padding and the other CPUs' private updates.
@@ -111,9 +141,8 @@ func (m *ControllerMap) Snapshot() (map[string]string, error) {
 		if len(raw) < int(m.ValueSize()) {
 			return nil, errors.New("map changed during adoption")
 		}
-		v := string(raw[:m.ValueSize()])
-		if !m.Layout.array() || strings.Trim(v, "\x00") != "" {
-			out[string(k)] = v
+		if !m.Layout.emptySlot(raw) {
+			out[m.Layout.snapshotKey(k)] = string(raw[:m.ValueSize()])
 		}
 		key = k
 	}

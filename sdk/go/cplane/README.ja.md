@@ -301,7 +301,8 @@ err := client.ApplyMaps(cplane.MapEntry{
 
 指定する map ごとに必要な entry をすべて渡し、参照される map を先に書きます。
 省略した map の中身は変わりません。
-空にするときは `client.ApplyMaps(cplane.MapEntry{Map: table})` を呼びます。
+宣言した行をすべて取り下げるには `client.ApplyMaps(cplane.MapEntry{Map: table})` を呼びます。
+program が追加した行は、host が map を読み直すまで残ることがあります。
 整数は little-endian で書き、XDP 側の配置に合わせて padding も入れてください。
 宣言した値が変わらない行には program が数えた packet 数が残ります。値を変えた行は packet 数も含めて書き換わります。
 host は per-CPU の値を全 CPU に複製し、配列で削除する要素に 0 を書きます。

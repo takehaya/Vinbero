@@ -26,6 +26,7 @@ type slotMap struct {
 	kernelID              ebpf.MapID
 	owner, signature      string
 	programWrites, warned bool
+	bindSeen              bool // a restored pin can precede either half of the plugin
 }
 
 func mapSignature(layout bpf.PluginMapShape) string {
@@ -125,6 +126,7 @@ func (s *PluginServer) BindMap(owner, id string) (cplane.PluginMap, bool, error)
 		if m.owner != owner {
 			return nil, false, fmt.Errorf("%w: %s belongs to %s", cplane.ErrGrantHeld, id, m.owner)
 		}
+		m.bindSeen = true
 		s.warnMapWriterLocked(id, m)
 		return m.ControllerMap, false, nil
 	}
@@ -144,6 +146,7 @@ func (s *PluginServer) BindMap(owner, id string) (cplane.PluginMap, bool, error)
 	}
 	m.Map = handle
 	m.owner = owner
+	m.bindSeen = true
 	s.warnMapWriterLocked(id, m)
 	return m.ControllerMap, true, nil
 }
@@ -166,7 +169,7 @@ func (s *PluginServer) ReleaseMap(owner, id string) error {
 	} else {
 		m.ControllerMap = &bpf.ControllerMap{Layout: m.Layout}
 		m.owner = ""
-		m.warned = false
+		m.bindSeen, m.warned = false, false
 	}
 	return nil
 }
@@ -247,7 +250,7 @@ func (s *PluginServer) installMapsLocked(prefix string, tables map[string]*slotM
 	for id, m := range tables {
 		if bound := s.tables[id]; bound != nil {
 			bound.programWrites = m.programWrites
-			if bound.kernelID != 0 { // replacement of a running program
+			if bound.bindSeen {
 				s.warnMapWriterLocked(id, bound)
 			}
 			bound.kernelID = m.kernelID

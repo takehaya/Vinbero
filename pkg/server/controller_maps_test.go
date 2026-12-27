@@ -215,3 +215,21 @@ func TestDisabledControllerMapPins(t *testing.T) {
 		t.Fatalf("remaining pins: %v %v", files, err)
 	}
 }
+
+// A restored pin may already have a controller when an operator
+// repairs the program that failed to load at startup.
+func TestControllerMapDelayedWriter(t *testing.T) {
+	const id = "headend_v4:16/maglev"
+	core, logs := observer.New(zap.WarnLevel)
+	s := &PluginServer{logger: zap.New(core), tables: map[string]*slotMap{id: {owner: "lb", ControllerMap: &bpf.ControllerMap{}}}}
+	if _, _, err := s.BindMap("lb", id); err != nil {
+		t.Fatal(err)
+	}
+	if logs.Len() != 0 {
+		t.Fatal("warned without a program")
+	}
+	s.installMapsLocked("headend_v4:16/", map[string]*slotMap{id: {kernelID: 1, programWrites: true}})
+	if logs.Len() != 1 {
+		t.Fatalf("want warning on first writer, got %v", logs.All())
+	}
+}

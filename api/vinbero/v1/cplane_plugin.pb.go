@@ -2936,7 +2936,8 @@ type PluginGrants struct {
 	// write, the host reads the map and reconciles it with the declaration
 	// once any restart hold ends. It rewrites differing rows and removes
 	// undeclared keys (zeroes array slots). Per-CPU writes replicate one
-	// value to all CPUs. Read-back compares only CPU 0.
+	// value to all CPUs. Read-back compares declared values with CPU 0
+	// alone and clears undeclared array slots on every CPU.
 	Maps []string `protobuf:"bytes,41,rep,name=maps,proto3" json:"maps,omitempty"`
 }
 

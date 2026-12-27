@@ -313,7 +313,7 @@ err := client.ApplyMaps(cplane.MapEntry{
 
 Pass all desired entries for each named map in order of dependency.
 A map omitted from the call keeps its entries.
-Use `client.ApplyMaps(cplane.MapEntry{Map: table})` to clear it.
+Use `client.ApplyMaps(cplane.MapEntry{Map: table})` to withdraw all declared rows. Rows added by the program can remain until read-back.
 Encode integer fields in little-endian order and include the padding the XDP layout expects.
 An unchanged row keeps the packet count the program recorded. A change replaces the whole value, including the count.
 The host replicates a per-CPU value on all CPUs and zeroes removed array slots.
