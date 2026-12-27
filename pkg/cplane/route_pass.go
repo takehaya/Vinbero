@@ -128,6 +128,7 @@ func (p *PluginOps) keepDelayLocked(k string, d routeDelay) {
 type routePass struct {
 	problems   issues
 	stuck      map[string]bool
+	expired    map[string]bool
 	previous   map[string]routeDelay
 	p          *PluginOps
 	mode       routeCheck

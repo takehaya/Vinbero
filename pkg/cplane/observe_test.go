@@ -329,3 +329,53 @@ func TestObservationForwardingRefresh(t *testing.T) {
 	}
 	expectItem(t, o, "composition", 0, 0)
 }
+
+func TestObservationWithdrawCleanup(t *testing.T) {
+	const prefix = "10.7.0.0/24"
+	const key = "composition/vpnv4/vpn-a/" + prefix
+	p, adv, _, _ := compositionVPNFixture(t, prefix)
+	o := observeForTest(p)
+	adv.failWithdraw = prefix
+	p.guard.bindings.(*fakeBindingSource).remove(testVRF)
+	if _, err := p.ReconcileAdvertised(t.Context()); err == nil {
+		t.Fatal("missing withdrawal failure")
+	}
+	expectItem(t, o, key, selfview.Failed, selfview.Withdraw)
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	if err := p.expireRoutesLocked(map[string]bool{p.advertiseDecl[0].holdKey(): true}); err == nil || !o.worker.caughtUp() {
+		t.Fatalf("expiry changed a failed withdrawal: %v", err)
+	}
+	for range 2 {
+		if err := p.withdrawAllLocked(t.Context()); err == nil || !o.worker.caughtUp() {
+			t.Fatalf("cleanup changed a failed withdrawal: %v", err)
+		}
+	}
+	adv.failWithdraw = ""
+	if err := p.payRebuildWithdrawLocked(); err != nil {
+		t.Fatal(err)
+	}
+	expectItem(t, o, key, 0, 0)
+}
+
+func TestObservationWithdrawPartial(t *testing.T) {
+	const prefix = "10.7.0.0/24"
+	const key = "composition/vpnv4/vpn-a/" + prefix
+	p, adv, _, _ := compositionVPNFixture(t, prefix, "10.8.0.0/24")
+	o := observeForTest(p)
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	adv.failWithdraw = prefix
+	if err := p.withdrawAllLocked(t.Context()); err == nil {
+		t.Fatal("expected partial withdrawal")
+	}
+	expectItem(t, o, key, selfview.Failed, selfview.Withdraw)
+	if err := p.withdrawAllLocked(t.Context()); err == nil || !o.worker.caughtUp() {
+		t.Fatalf("repeat cleanup changed status: %v", err)
+	}
+	adv.failWithdraw = ""
+	if err := p.withdrawAllLocked(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	expectItem(t, o, key, 0, 0)
+}

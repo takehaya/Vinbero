@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"context"
 	"strings"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -66,12 +67,40 @@ func (a *routePass) missingReason(r AdvertisedRoute) reason {
 // against the declaration identity, even after the route was omitted.
 func (a *routePass) noteWithdrawals() {
 	p := a.p
-	if len(a.stuck) == 0 {
+	if a.stuck != nil && len(a.stuck) == 0 {
 		return
 	}
 	for _, h := range a.held {
-		if a.stuck[h.id()] {
+		if a.stuck == nil {
+			// A recount after pruning made no BGP pass. Only live
+			// withdrawals and expired routes still on the wire failed.
+			key := routeItem(h, p.composed)
+			if p.observations.routes[key] == v1.PluginItemStatus_REASON_WITHDRAW || (len(a.expired) != 0 && a.expired[h.holdKey()]) {
+				a.problems[key] = v1.PluginItemStatus_REASON_WITHDRAW
+			}
+		} else if a.stuck[h.id()] {
 			a.problems[routeItem(h, p.composed)] = v1.PluginItemStatus_REASON_WITHDRAW
 		}
 	}
+}
+
+// Cleanup forgets the declaration before trying BGP. Derive the failures
+// from what remains live. Retain each key's kind through subsequent retries.
+// applyMu serializes all replacements of the immutable route snapshot.
+func (p *PluginOps) withdrawOwnerLocked(ctx context.Context, composed bool) error {
+	err := p.advertise.WithdrawOwner(ctx, p.owner)
+	if o := p.observations; o != nil {
+		next := issues{}
+		if err != nil {
+			for _, r := range p.advertise.routes(p.owner) {
+				key := routeItem(r, true)
+				if !composed && o.routes[key] != v1.PluginItemStatus_REASON_WITHDRAW {
+					key = routeItem(r, false)
+				}
+				next[key] = v1.PluginItemStatus_REASON_WITHDRAW
+			}
+		}
+		p.observeRoutesLocked(next)
+	}
+	return err
 }

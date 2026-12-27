@@ -210,7 +210,6 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 	p.edits.retry(0)
 	p.waiting.Store(0)
 	p.suppressed.Store(0)
-	p.observeRoutesLocked(nil)
 }
 
 // withdrawAllLocked withdraws every route of the owner, which no longer
@@ -219,11 +218,13 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 // it, which a replay can discard; once it succeeds, nothing is owed. Called
 // with applyMu held.
 func (p *PluginOps) withdrawAllLocked(ctx context.Context) error {
+	composed := p.composed
 	p.forgetAdvertiseDeclLocked()
 	if p.advertise == nil {
+		p.observeRoutesLocked(nil)
 		return nil
 	}
-	if err := p.advertise.WithdrawOwner(ctx, p.owner); err != nil {
+	if err := p.withdrawOwnerLocked(ctx, composed); err != nil {
 		return err
 	}
 	p.keptRoutes = nil
@@ -300,19 +301,19 @@ func (p *PluginOps) restrictOwnerRoutesLocked() {
 	if !p.strictInputs {
 		p.discardForwardingLocked()
 	}
-	p.countOwnerWaitsLocked()
+	p.countOwnerWaitsLocked(nil)
 	p.advertiseGuard = p.guard
 	p.prepareOwnerRoutes()
 }
 
 // Recount after pruning. Takeover cannot advertise until it holds the
 // owner. Only the holder will run the pass and subscribe to lease wakeups.
-func (p *PluginOps) countOwnerWaitsLocked() {
+func (p *PluginOps) countOwnerWaitsLocked(expired map[string]bool) {
 	if !p.advertiseDeclHeld.Load() || p.advertise == nil {
 		return
 	}
 	live := p.advertise.routes(p.owner)
-	pass := routePass{p: p, held: live, owned: p.sidSnapshot(), mode: retryOwner}
+	pass := routePass{p: p, held: live, owned: p.sidSnapshot(), mode: retryOwner, expired: expired}
 	pass.resolve(p.advertiseDecl)
 	pass.recordRoutesLocked()
 	// The scope change can remove the last waiting path. Equal counts
