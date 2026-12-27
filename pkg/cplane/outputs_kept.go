@@ -179,15 +179,15 @@ func (p *PluginOps) removeForbiddenLocked(ctx context.Context, old *PluginOps, n
 // segment. The caller holds applyMu.
 func (p *PluginOps) removeSIDHeadendsLocked(drop func(AllocatedSID) bool) error {
 	h := p.headendHolds[p.owner]
-	waiting := p.usage.waiting != [2]*applyTxn{} || !p.strictInputs && p.pathOwner() != nil
-	if len(p.groups.groups) == 0 && h == nil && !waiting {
+	standalone := !p.strictInputs && p.headend != nil
+	if !standalone && len(p.groups.groups) == 0 && h == nil {
 		return nil
 	}
 	prefixes := p.localSIDs.dispatchPrefixes(p.owner, drop)
 	if len(prefixes) == 0 {
 		return nil
 	}
-	if h != nil || waiting {
+	if h != nil || standalone {
 		return p.dropSIDHeadendsLocked(h, prefixes)
 	}
 	var remove []string

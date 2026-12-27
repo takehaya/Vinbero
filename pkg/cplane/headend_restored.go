@@ -199,23 +199,28 @@ func (p *PluginOps) waitForFamily(af AddressFamily, txn *applyTxn) {
 	}
 }
 
-// Read back a refused family only if the host needs to apply it before
-// the next declaration. A refusal can prune some or all of its live keys.
-func (p *PluginOps) loadSurvivorsLocked(h *headendHold, af AddressFamily) error {
-	if h.view[af] != nil {
-		return nil
+// A partial write can leave a trigger outside both overlay views.
+// Check the actual survivors even when a previous view is still valid.
+func (p *PluginOps) loadSurvivorsLocked(h *headendHold, af AddressFamily, prefixes map[int]map[netip.Addr]bool) (bool, error) {
+	if prefixes == nil && h.view[af] != nil {
+		return false, nil
 	}
-	entries, err := p.headend.OwnedEntries(p.owner, af)
+	entries, err := p.headend.AppliedEntries(p.owner, af)
 	if err != nil {
-		return err
+		return false, err
 	}
-	h.view[af] = make(map[headend.ID]HeadendDesired)
+	read := h.view[af] == nil
+	if read {
+		h.view[af] = make(map[headend.ID]HeadendDesired)
+	}
+	matched := false
 	for _, d := range entries {
-		if h.held[af][d.ID()].Entry == nil {
+		if read && h.held[af][d.ID()].Entry == nil {
 			h.view[af][d.ID()] = d
 		}
+		matched = matched || prefixes != nil && p.pathTargetsSID(*d.Entry, prefixes)
 	}
-	return nil
+	return matched, nil
 }
 
 func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
@@ -230,7 +235,7 @@ func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
 			continue
 		}
 		txn := &applyTxn{kind: kind, seq: h.seq[af], complete: true, accepted: true}
-		if err := p.loadSurvivorsLocked(h, af); err != nil {
+		if _, err := p.loadSurvivorsLocked(h, af, nil); err != nil {
 			p.logger.Warn("could not read surviving headends", zap.Error(err))
 			retry = restoredRetryEvery
 			continue
@@ -268,12 +273,8 @@ func (p *PluginOps) dropSIDHeadendsLocked(overlay *headendHold, prefixes map[int
 		*h = *overlay
 	}
 	for _, af := range []AddressFamily{AFv4, AFv6} {
-		if len(h.held[af]) == 0 {
-			if o := p.pathOwner(); o == nil || len(o.refs[af]) == 0 {
-				continue
-			}
-		}
-		if err := p.loadSurvivorsLocked(h, af); err != nil {
+		installed, err := p.loadSurvivorsLocked(h, af, prefixes)
+		if err != nil {
 			return err
 		}
 		held, view := h.held[af], h.view[af]
@@ -281,7 +282,7 @@ func (p *PluginOps) dropSIDHeadendsLocked(overlay *headendHold, prefixes map[int
 		drop := func(_ headend.ID, d HeadendDesired) bool { return p.pathTargetsSID(*d.Entry, prefixes) }
 		maps.DeleteFunc(h.held[af], drop)
 		maps.DeleteFunc(h.view[af], drop)
-		if len(held) == len(h.held[af]) && len(view) == len(h.view[af]) {
+		if !installed && len(held) == len(h.held[af]) && len(view) == len(h.view[af]) {
 			continue
 		}
 		if _, err := p.writeFamilyLocked(af, p.heldSetLocked(h, af), -1); err != nil {

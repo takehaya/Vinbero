@@ -151,6 +151,29 @@ func (r *Reconciler) PruneOwner(owner bpf.OwnerTag, af Family) (int, error) {
 	return PruneOwner(r.maps, r.leases, owner, af)
 }
 
+// AppliedEntries reads just this owner's record. A partial write invalidates
+// it, so recover the surviving entries from the maps in that case.
+func (r *Reconciler) AppliedEntries(owner bpf.OwnerTag, af Family) ([]Desired, error) {
+	if owner == "" || (af != AFv4 && af != AFv6) {
+		return nil, fmt.Errorf("invalid headend owner or family")
+	}
+	unlock := r.lockOwner(owner)
+	defer unlock()
+	rec := r.record(owner, af)
+	if rec == nil || rec.entries == nil {
+		now, every := r.clock()
+		if n, err := r.heldFor(owner, now, every)(af); err != nil || n == 0 {
+			return nil, err
+		}
+		return OwnedEntries(r.maps, owner, af)
+	}
+	out := make([]Desired, 0, len(rec.entries))
+	for id, e := range rec.entries {
+		out = append(out, Desired{VRF: id.VRF, TriggerPrefix: id.Prefix, Entry: &e})
+	}
+	return out, nil
+}
+
 func (r *Reconciler) OwnedEntries(owner bpf.OwnerTag, af Family) ([]Desired, error) {
 	unlock := r.lockOwner(owner)
 	defer unlock()

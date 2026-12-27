@@ -1411,9 +1411,15 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 	}
 }
 
+var errSIDHeadends = errors.New("remove headends targeting departing SIDs")
+
 func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
-	keep, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids)
+	_, keep, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids, nil, sidChange)
 	if err != nil {
+		if errors.Is(err, errSIDHeadends) {
+			txn.releasing = true
+			p.holdRefused(txn)
+		}
 		return fmt.Errorf("apply commit: %w", err)
 	}
 	before := p.localSIDs.installs.Load()
@@ -2323,7 +2329,7 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 	if err := p.localSIDs.CatchUp(); err != nil {
 		return 0, true, err
 	}
-	removed, allowedRoute, err := p.withdrawSIDReferencesExceptLocked(ctx, keep, drop, checkLiveScope)
+	removed, allowedRoute, err := p.withdrawSIDReferencesLocked(ctx, keep, drop, checkLiveScope)
 	if err != nil {
 		return removed, true, err
 	}
@@ -2476,14 +2482,6 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 	return removed, firstErr
 }
 
-// withdrawSIDReferencesLocked retires references before an allocation or dispatch
-// entry changes. It applies to live commits, publication retries and authorization
-// pruning. A failed withdrawal leaves every SID intact. Called with applyMu held.
-func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID) (func(AdvertisedRoute) bool, error) {
-	_, keep, err := p.withdrawSIDReferencesExceptLocked(ctx, desired, nil, sidChange)
-	return keep, err
-}
-
 func (p *PluginOps) retainedAddressesLocked(desired []LocalSID) (map[netip.Addr]struct{}, error) {
 	if _, _, err := p.localSIDs.prepareDesired(p.owner, desired, p.quotas.MaxLocalSIDs); err != nil {
 		return nil, err
@@ -2494,7 +2492,7 @@ func (p *PluginOps) retainedAddressesLocked(desired []LocalSID) (map[netip.Addr]
 // Return the filter to apply to the declaration once the release is
 // confirmed. Actions after the withdrawal can still fail. Revoking scope
 // is final as soon as the withdrawal succeeds. The caller holds applyMu.
-func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}, mode routeCheck) (int, func(AdvertisedRoute) bool, error) {
+func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}, mode routeCheck) (int, func(AdvertisedRoute) bool, error) {
 	addresses, err := p.retainedAddressesLocked(desired)
 	if err != nil {
 		return 0, nil, err
@@ -2511,7 +2509,7 @@ func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desir
 		return removed, nil, err
 	}
 	if err := p.removeSIDHeadendsLocked(func(got AllocatedSID) bool { return leaves(got.SID) }); err != nil {
-		return removed, nil, err
+		return removed, nil, fmt.Errorf("%w: %w", errSIDHeadends, err)
 	}
 	before := p.sidSnapshot()
 	return removed, func(r AdvertisedRoute) bool {

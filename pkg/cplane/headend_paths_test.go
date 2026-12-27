@@ -1317,3 +1317,48 @@ func TestHeadendPathsExpiryDuringCleanup(t *testing.T) {
 		t.Fatalf("cleanup did not finish, retry %s", wait)
 	}
 }
+
+// The first put survives the second one's failure outside the held view.
+// Exercise the same withdrawal with an ECMP member and a plain segment.
+func TestHeadendPathPartialSIDWithdrawal(t *testing.T) {
+	for _, plain := range []bool{false, true} {
+		for _, staged := range []bool{false, true} {
+			t.Run(fmt.Sprintf("plain=%t/staged=%t", plain, staged), func(t *testing.T) {
+				m := newPathModel(t, false)
+				p := m.p
+				if err := commitPaths(p, AFv4, m.entry(2, 1)); err != nil {
+					t.Fatal(err)
+				}
+				m.takeover(true, false)
+				a, b := m.entry(0, localPath), m.entry(1, localPath)
+				if plain {
+					for _, d := range []*v1.PluginHeadendEntry{a, b} {
+						d.SrcAddr, d.Segments, d.Paths, d.FailClosed = d.Paths[0].SrcAddr, d.Paths[0].Segments, nil, false
+					}
+				}
+				if staged {
+					p.BeginInstance()
+				}
+				m.failOn = b.TriggerPrefix
+				err := commitPaths(p, AFv4, a, b)
+				if staged && err == nil {
+					err = p.Publish()
+				}
+				m.failOn = ""
+				if err == nil || m.v4[a.TriggerPrefix] == nil || m.v4[b.TriggerPrefix] != nil {
+					t.Fatal("second write did not fail", err)
+				}
+				m.failDel = a.TriggerPrefix
+				if err := commitLocalSIDs(t, p); err == nil || !p.localSIDs.OwnsSID(p.owner, m.sid) {
+					t.Fatal("released SID before trigger deletion", err)
+				}
+				m.failDel = ""
+				p.RetryPending()
+				if p.localSIDs.OwnsSID(p.owner, m.sid) || m.v4[a.TriggerPrefix] != nil || m.v4[b.TriggerPrefix] != nil {
+					t.Fatal("withdrawal did not finish on retry")
+				}
+				m.settle()
+			})
+		}
+	}
+}
