@@ -100,12 +100,14 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	d, err := p.normalizeComposition(txn.composition)
 	goal := &forwardingGoal{txn: txn, desired: d}
 	if err == nil {
-		err = p.checkForwardingLocked(goal)
-		if err == nil {
+		if !txn.accepted {
 			var next pathView
 			next.include(d.v4, d.v6)
 			err = p.checkPathQuota(p.usage.composition, next)
-			txn.pathDenied = err != nil
+			txn.pathDenied, txn.accepted = err != nil, err == nil
+		}
+		if err == nil {
+			err = p.checkForwardingLocked(goal)
 		}
 		if d.pruneMUP && refusedForwardingAddition(err) && !p.isStale(txn) {
 			if pruneErr := p.pruneMUPOmissionsLocked(txn.composition); pruneErr != nil {

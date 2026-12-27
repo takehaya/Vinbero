@@ -457,11 +457,19 @@ func (m *pathModel) check(final bool) {
 		}
 	}
 	if !p.strictInputs {
+		var views [2][6]int
 		for i, v := range m.want {
-			set := p.usage.family[i/4].at(headend.ID{Prefix: modelPrefixes[i]})
-			if (set == nil) != (v == 0) || set != nil && int(set.Members[0].Weight) != v {
-				m.t.Fatalf("family view %d want %d, installed %v held %v waiting %t", i, v, got, m.held, p.usage.waiting[i/4] != nil)
+			if v != 0 {
+				views[i/4][v]++
 			}
+		}
+		for af, sets := range p.usage.family {
+			for _, set := range sets {
+				views[af][set.Members[0].Weight]--
+			}
+		}
+		if views != [2][6]int{} {
+			m.t.Fatalf("family count differences %v, want %v installed %v held %v", views, m.want, got, m.held)
 		}
 	}
 	checkPathCounters(m.t, p)
@@ -529,6 +537,7 @@ func TestHeadendPathTraces(t *testing.T) {
 		{"lost input", true, [][3]int{{3, 2, 6}, {12, probeDelete, 2}, {20, 1, 6}}},
 		{"failed expiry after adoption", false, [][3]int{{2, 2, 0}, {17, 0, 1}, {13, triggerDelete, 0}, {19, 0, 0}}},
 		{"interrupted SID release", false, [][3]int{{7, localPath, 2}, {12, triggerDelete, 1}, {3, localPath, 1}, {20, 0, 0}}},
+		{"two-family SID release", false, [][3]int{{2, 4, 1}, {3, localPath, 1}, {17, 0, 1}, {2, localPath, 1}, {13, triggerDelete, 0}, {20, 0, 0}}},
 		{"live SID", false, [][3]int{{9, localPath, 2}, {20, 0, 0}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -580,5 +589,154 @@ func TestHeadendPathOverlappingClaims(t *testing.T) {
 	if putGroupsKept(t, m.p, b, c) == "" || m.installed() != m.want {
 		t.Fatalf("competing claims spent an extra set: %v", m.installed())
 	}
+	m.settle()
+}
+
+// A staged family waiting for a VRF already owns its path quota.
+// A SID release must also cover the interval when RetryPending owns it.
+func TestHeadendPathSIDBeforeVRF(t *testing.T) {
+	for _, retrying := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retrying=%t", retrying), func(t *testing.T) {
+			m := newPathModel(t, false)
+			p := m.p
+			vrfs := &fakeVRFs{}
+			p.vrfs = vrfs
+			p.BeginInstance()
+			e := m.entry(0, localPath)
+			e.Vrf = testVRF
+			if err := commitPaths(p, AFv4, e, m.entry(1, 2)); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Publish(); err == nil || p.pending[headendKinds[AFv4]] == nil || len(p.usage.sets) != 2 {
+				t.Fatal("expected an admitted family waiting for its VRF", err)
+			}
+			checkPathCounters(t, p)
+			if retrying {
+				p.retrying, p.pending = p.pending, nil
+			}
+			if err := commitLocalSIDs(t, p); err != nil || p.localSIDs.OwnsSID(p.owner, m.sid) {
+				t.Fatal("could not release SID", err)
+			}
+			vrfs.ids = map[string]uint32{testVRF: 0}
+			if retrying {
+				if err := p.retryHeld(p.retrying[headendKinds[AFv4]]); err != nil {
+					t.Fatal(err)
+				}
+				p.retrying = nil
+			}
+			m.want[1] = 2
+			m.settle()
+		})
+	}
+}
+
+func TestHeadendPathSIDOwnerRepair(t *testing.T) {
+	m := newPathModel(t, false)
+	p := m.p
+	p.paths.maps = &failedOwnerRepair{pathFixture: m.pathFixture}
+	r, err := headend.NewReconciler(interruptedTrigger{m.fakeHeadendOps}, p.leases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.headend = r
+	if err := commitPaths(p, AFv4, m.entry(0, localPath)); err == nil || len(m.v4) != 1 || len(m.owner4) != 0 || !p.pathOwner().repair {
+		t.Fatal("expected trigger with missing owner", err)
+	}
+	if err := commitLocalSIDs(t, p); err != nil || p.localSIDs.OwnsSID(p.owner, m.sid) {
+		t.Fatal("could not release SID", err)
+	}
+	m.settle()
+}
+
+func TestHeadendPathUnresolvedKey(t *testing.T) {
+	m := newPathModel(t, true)
+	p := m.p
+	p.guard.scope.VRFs = []string{testVRF}
+	vrfs := &fakeVRFs{}
+	p.vrfs = vrfs
+	m.step(10, 0, 0)
+	m.strictEdit(1, 3)
+	a, b := grp(modelPrefixes[0]), grp(modelPrefixes[1])
+	a.Headends = []*v1.PluginHeadendEntry{m.entry(0, 2)}
+	b.Headends = []*v1.PluginHeadendEntry{m.entry(1, 2)}
+	b.Headends[0].Vrf = testVRF
+	if err := putGroups(p, a, b); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.installed(); got[0] != 2 || got[1] != 1 {
+		t.Fatalf("missing VRF blocked another key in the same commit: %v", got)
+	}
+	checkPathCounters(t, p)
+	vrfs.ids = map[string]uint32{testVRF: 0}
+	m.want[0], m.want[1] = 2, 2
+	m.settle()
+}
+
+type interruptedPathScan struct {
+	*pathFaults
+	failScan bool
+}
+
+func (f *interruptedPathScan) ListHeadendV4IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error) {
+	if f.failScan {
+		f.failScan = false
+		return nil, syscall.EPERM
+	}
+	return f.pathFixture.ListHeadendV4IDs()
+}
+
+func TestHeadendPathRepairCounters(t *testing.T) {
+	m := newPathModel(t, false)
+	p := m.p
+	scan := &interruptedPathScan{pathFaults: m.pathFaults}
+	p.paths.maps = scan
+	m.family(AFv4, 1, 1, false)
+	scan.failScan = true
+	m.step(12, triggerPut, 0)
+	if err := commitPaths(p, AFv4, m.entry(1, 2)); err == nil || !p.pathOwner().repair {
+		t.Fatal("expected interrupted scan", err)
+	}
+	m.want = pathState{}
+	m.recover()
+	checkPathCounters(t, p)
+	m.settle()
+}
+
+func TestHeadendPathCompositionBeforeConflict(t *testing.T) {
+	m := newPathModel(t, true)
+	m.step(10, 0, 0)
+	m.foreign(true)
+	c := &v1.PluginApplyChunk{DesiredRevision: 1}
+	for i := range 2 {
+		c.ForwardingHeadends = append(c.ForwardingHeadends, &v1.PluginForwardingHeadend{Context: "mobile", Entry: m.entry(3-i, i+1)})
+	}
+	if err := putComposition(m.p, c); !errors.As(err, new(*QuotaError)) {
+		t.Errorf("conflict masked path refusal: %v", err)
+	}
+	m.step(11, 0, 0)
+	m.settle()
+}
+
+func TestHeadendPathUnresolvedExpiry(t *testing.T) {
+	m := newPathModel(t, false)
+	p := m.p
+	m.family(AFv4, 1, 1, false)
+	m.takeover(true, false)
+	vrfs := &fakeVRFs{}
+	p.vrfs = vrfs
+	p.BeginInstance()
+	e := m.entry(1, 2)
+	e.Vrf = testVRF
+	if err := commitPaths(p, AFv4, e); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Publish(); err == nil || p.pending[headendKinds[AFv4]] == nil {
+		t.Fatal("expected an unresolved declaration", err)
+	}
+	m.step(12, triggerDelete, 0)
+	m.expire()
+	checkPathCounters(t, p)
+	vrfs.ids = map[string]uint32{testVRF: 0}
+	m.want[1] = 2
 	m.settle()
 }

@@ -280,7 +280,7 @@ type applyTxn struct {
 	pathDenied, staged   bool
 	pathCapacity         bool // the current pending reason for a family
 	releasing            bool // retry a failed release or capacity wait across a guest restart
-	accepted             bool // passed the quota when the plugin declared it, before the restart deadline
+	accepted             bool // passed quota before restart expiry or a composition retry
 	routes               []AdvertisedRoute
 	sids                 []LocalSID
 	groups               []*v1.PluginGroupReplace
@@ -968,11 +968,8 @@ func (p *PluginOps) holdForRetry(txn *applyTxn) {
 	p.holdRefused(txn)
 }
 
-// holdRefused keeps txn for retry whatever its kind: a declaration the plugin
-// was told was taken -- staged before the publication, or held since -- and
-// that the host refused at its apply. The plugin never hears of the refusal,
-// so the host retries it, and counts it pending, until it applies or a newer
-// commit of its kind replaces it.
+// A path quota refusal ends this commit. Other staged or held declarations
+// remain pending until they apply or a newer commit replaces them.
 func (p *PluginOps) holdRefused(txn *applyTxn) {
 	if txn.pathDenied {
 		return
@@ -1532,12 +1529,28 @@ func (p *PluginOps) applyStandingRoutesLocked() error {
 	return nil
 }
 
-func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
-	txn.pathCapacity = false
-	if err := p.countServicesLocked(); err != nil {
-		return err
-	}
+func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) (err error) {
 	af := AddressFamily(slices.Index(headendKinds, txn.kind))
+	var quotaErr error
+	if !txn.accepted && !txn.releasing {
+		var next pathView
+		next.include(txn.entries)
+		quotaErr = p.checkPathQuota(p.usage.family[af], next)
+		txn.pathDenied = quotaErr != nil
+	}
+	// A staged set can wait for its VRF before the first map operation.
+	defer func() {
+		txn.pathCapacity = errors.Is(err, errPathCapacity)
+		if err == nil {
+			p.usage.waiting[af] = nil
+		} else if !txn.pathDenied && (txn.pathCapacity || txn.staged || txn.releasing) {
+			p.waitForFamily(af, txn)
+		}
+		p.usage.replace(&p.usage.family[af], p.familyPaths(af))
+	}()
+	if err := p.countServicesLocked(); err != nil {
+		return errors.Join(quotaErr, err)
+	}
 	h := p.headendHolds[p.owner]
 	if h != nil && p.vrfs != nil && !namesVRF(txn.entries) {
 		// The hold can add keys in VRFs the declaration does not name.
@@ -1545,19 +1558,11 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	}
 	resolved, release, err := holdDeclared(p.vrfs, txn.entries)
 	if err != nil {
-		return fmt.Errorf("apply commit: %w", err)
+		return fmt.Errorf("apply commit: %w", errors.Join(quotaErr, err))
 	}
 	defer release()
 	var res ApplyResult
-	var next pathView
-	for i, d := range txn.entries {
-		txn.entries[i].VRF = resolved[0][i].VRF
-		next.put(resolved[0][i].ID(), d.paths)
-	}
-	if !txn.accepted && !txn.releasing {
-		err = p.checkPathQuota(p.usage.family[af], next)
-		txn.pathDenied = err != nil
-	}
+	err = quotaErr
 	if err == nil {
 		err = p.preparePathsLocked([][]declaredHeadend{txn.entries}, resolved)
 	}
@@ -1566,14 +1571,7 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	} else if errors.Is(err, errPathCapacity) || errors.As(err, new(*QuotaError)) {
 		res, err = p.prunePathRefusalLocked(h, af, txn, resolved[0], err)
 	}
-	txn.pathCapacity = errors.Is(err, errPathCapacity)
-	if err == nil {
-		p.usage.waiting[af] = nil
-	} else if !txn.pathDenied && (txn.pathCapacity || txn.staged || txn.releasing) {
-		p.waitForFamily(af, txn)
-	}
 	p.retirePathsLocked()
-	p.usage.replace(&p.usage.family[af], p.familyPaths(af))
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
 	}

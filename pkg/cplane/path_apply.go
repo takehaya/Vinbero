@@ -13,11 +13,7 @@ import (
 
 // Two keys can claim the same trigger before ownership is checked.
 // Keep both references when deciding the commit's quota.
-type pathView []pathReference
-type pathReference struct {
-	headend.ID
-	*pathSet
-}
+type pathView []*pathSet
 
 // pathUsage counts declarations under applyMu. A trigger kept only for
 // restart or awaiting deletion occupies a pool slot but spends no quota.
@@ -29,9 +25,9 @@ type pathUsage struct {
 	sets, targets map[string]int
 }
 
-func (v *pathView) put(id headend.ID, s *pathSet) {
+func (v *pathView) put(s *pathSet) {
 	if s != nil {
-		*v = append(*v, pathReference{id, s})
+		*v = append(*v, s)
 	}
 }
 
@@ -61,10 +57,10 @@ func (u *pathUsage) add(s *pathSet, n int) {
 
 func (u *pathUsage) replace(old *pathView, next pathView) {
 	for _, s := range next {
-		u.add(s.pathSet, 1)
+		u.add(s, 1)
 	}
 	for _, s := range *old {
-		u.add(s.pathSet, -1)
+		u.add(s, -1)
 	}
 	*old = next
 }
@@ -102,10 +98,10 @@ func (u *pathUsage) check(quotas Quotas) error {
 	return nil
 }
 
-func (v *pathView) include(v4, v6 []declaredHeadend) {
-	for _, set := range [][]declaredHeadend{v4, v6} {
+func (v *pathView) include(sets ...[]declaredHeadend) {
+	for _, set := range sets {
 		for _, h := range set {
-			v.put(h.ID(), h.paths)
+			v.put(h.paths)
 		}
 	}
 }
@@ -132,7 +128,7 @@ func (p *PluginOps) groupPathDelta(groups []groupDeclared) (old, next pathView) 
 		if group := p.groups.groups[g.key]; group != nil {
 			for o, e := range group.headends {
 				if !g.keep[o] {
-					old.put(o.id, p.setFor(&e))
+					old.put(p.setFor(&e))
 				}
 			}
 		}
@@ -183,18 +179,18 @@ func (p *PluginOps) countGroupPaths(u *pathUsage, key string, g *outputGroup, n 
 // overlay replaces the installed family, excluding restart-only keys.
 func (p *PluginOps) familyPaths(af AddressFamily) (v pathView) {
 	if t := p.usage.waiting[af]; t != nil {
-		v.include(t.entries, nil)
+		v.include(t.entries)
 		return v
 	}
 	h := p.headendHolds[p.owner]
 	if h != nil && len(h.held[af]) != 0 && h.view[af] != nil {
-		for id, d := range h.view[af] {
-			v.put(id, p.setFor(d.Entry))
+		for _, d := range h.view[af] {
+			v.put(p.setFor(d.Entry))
 		}
 	} else if o := p.pathOwner(); o != nil && !p.strictInputs {
 		for id, g := range o.refs[af] {
 			if h == nil || h.held[af][id].Entry == nil {
-				v.put(id, o.groups[g].set)
+				v.put(o.groups[g].set)
 			}
 		}
 	}
@@ -214,7 +210,7 @@ func (p *PluginOps) pathViews() (u pathUsage) {
 	if goal := p.forward; goal != nil && !goal.abandoned {
 		u.composition.include(goal.desired.v4, goal.desired.v6)
 		for _, s := range u.composition {
-			u.add(s.pathSet, 1)
+			u.add(s, 1)
 		}
 	}
 	return u
@@ -354,6 +350,7 @@ func (p *PluginOps) refreshPathRefs(o *pathOwner) error {
 	if o == nil || !o.repair {
 		return nil
 	}
+	defer p.rebuildPaths()
 	for af, list := range []func() (map[bpf.HeadendID]*bpf.HeadendEntry, error){p.paths.maps.ListHeadendV4IDs, p.paths.maps.ListHeadendV6IDs} {
 		entries, err := list()
 		if err != nil {

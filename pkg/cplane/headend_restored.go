@@ -254,19 +254,24 @@ func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
 
 // A local SID cannot leave dispatch while a held route targets it. Also
 // discard a waiting value that would point back to the departing SID.
-func (p *PluginOps) dropSIDHeadendsLocked(overlay *headendHold, prefixes map[int]map[netip.Addr]bool) (err error) {
+func (p *PluginOps) dropSIDHeadendsLocked(overlay *headendHold, prefixes map[int]map[netip.Addr]bool) error {
 	defer p.rebuildPaths()
 	defer p.retirePathsLocked()
 	if p.vrfs != nil {
 		defer p.vrfs.HoldIDs()()
 	}
+	if err := p.refreshPathRefs(p.pathOwner()); err != nil {
+		return err
+	}
+	h := &headendHold{}
+	if overlay != nil {
+		*h = *overlay
+	}
 	for _, af := range []AddressFamily{AFv4, AFv6} {
-		h := overlay
-		if h == nil || len(h.held[af]) == 0 {
+		if len(h.held[af]) == 0 {
 			if o := p.pathOwner(); o == nil || len(o.refs[af]) == 0 {
 				continue
 			}
-			h = &headendHold{} // read this family without extending the other hold
 		}
 		if err := p.loadSurvivorsLocked(h, af); err != nil {
 			return err
@@ -280,16 +285,18 @@ func (p *PluginOps) dropSIDHeadendsLocked(overlay *headendHold, prefixes map[int
 			continue
 		}
 		if _, err := p.writeFamilyLocked(af, p.heldSetLocked(h, af), -1); err != nil {
-			h.held[af], h.view[af] = held, view
 			return err
-		}
-		if h == overlay && len(h.held[af]) == 0 {
-			p.endHoldLocked(h, af)
 		}
 	}
 	// Until both families are safe the SID is still owned. A failed
 	// withdrawal must not cancel an accepted replacement.
-	for af := range p.usage.waiting {
+	for _, af := range []AddressFamily{AFv4, AFv6} {
+		if overlay != nil && len(overlay.held[af]) != 0 {
+			overlay.held[af], overlay.view[af] = h.held[af], h.view[af]
+			if len(h.held[af]) == 0 {
+				p.endHoldLocked(overlay, af)
+			}
+		}
 		if t := p.usage.waiting[af]; t != nil {
 			t.entries = slices.DeleteFunc(t.entries, func(d declaredHeadend) bool {
 				return d.paths.targetsSID(prefixes) || targetsSID(*d.Entry, prefixes)

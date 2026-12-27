@@ -398,10 +398,10 @@ func (p *PluginOps) applyGroupsLocked(decl map[string]*pendingGroup, sweep, swee
 		if err != nil {
 			failed[key] = err
 			p.nameHeldGroups(decl[key].g, named)
-			continue
+		} else {
+			g.nameClaims(named)
 		}
 		g.gen = gen
-		g.nameClaims(named)
 		items = append(items, g)
 	}
 	// A composition may be between attempts (even while RetryPending
@@ -703,13 +703,14 @@ func groupOutputs(g groupDeclared) map[headendOutput]bool {
 func (p *PluginOps) normalizeGroup(g *v1.PluginGroupReplace) (groupDeclared, error) {
 	out := groupDeclared{key: g.Key, context: g.Context, sources: slices.Clone(g.Sources)}
 	var d compositionDesired
+	var firstErr error
 	for _, h := range g.Headends {
-		if err := p.normalizeForwardingHeadend(&v1.PluginForwardingHeadend{Context: g.Context, Entry: h}, &d); err != nil {
-			return out, fmt.Errorf("group %q: %w", g.Key, err)
+		if err := p.normalizeForwardingHeadend(&v1.PluginForwardingHeadend{Context: g.Context, Entry: h}, &d); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("group %q: %w", g.Key, err)
 		}
 	}
 	out.v4, out.v6 = d.v4, d.v6
-	return out, nil
+	return out, firstErr
 }
 
 // nameHeldGroups adds to named the host's groups (restoredKey) of the headends

@@ -444,7 +444,7 @@ func (p *PluginOps) expireKept() time.Duration {
 			if p.forward != nil && txn == p.forward.txn {
 				return p.forward.desired, groups
 			}
-			if d, err := p.normalizeComposition(txn.composition); err == nil && !txn.pathDenied {
+			if d, err := p.normalizeComposition(txn.composition); err == nil && txn.accepted {
 				return d, groups
 			}
 		}

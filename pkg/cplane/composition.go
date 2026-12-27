@@ -140,17 +140,18 @@ func (p *PluginOps) normalizeForwardingHeadend(h *v1.PluginForwardingHeadend, ou
 			}
 		}
 	}
+	// Retain the decoded paths for the commit's quota even if a VRF
+	// is missing. Only resolved declarations can reach a write.
 	resolved, err := resolveDeclared(p.vrfs, []declaredHeadend{d})
-	if err != nil {
-		return err
+	if err == nil {
+		d.HeadendDesired = resolved[0]
 	}
-	d.HeadendDesired = resolved[0]
 	if af == AFv4 {
 		out.v4 = append(out.v4, d)
 	} else {
 		out.v6 = append(out.v6, d)
 	}
-	return nil
+	return err
 }
 
 func teidAllowed(teid, bits uint32, scopes []teidScope) bool {
