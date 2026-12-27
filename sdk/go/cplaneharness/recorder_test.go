@@ -146,3 +146,39 @@ func TestSRPolicyRecorder(t *testing.T) {
 		t.Fatalf("recorded %v", r.committed)
 	}
 }
+
+func TestPublishRecorder(t *testing.T) {
+	r := &recorder{}
+	kind := uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_PUBLISH)
+	if _, err := r.ApplyBegin(kind); err == nil {
+		t.Fatal("no grant")
+	}
+	r.caps = wasm.Capabilities{wasm.CapPublish: {}}
+	data, err := proto.Marshal(&v1.PluginApplyChunk{Publications: []*v1.PluginPublication{{Key: []byte("a")}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"valid", "refused", "duplicate"} {
+		g, err := r.ApplyBegin(kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := r.ApplyPut(g, data); err != nil {
+			t.Fatal(err)
+		}
+		switch mode {
+		case "refused":
+			r.RefusePut(g, "too long")
+		case "duplicate":
+			if err := r.ApplyPut(g, data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.ApplyCommit(g); (err == nil) != (mode == "valid") {
+			t.Fatalf("%s commit: %v", mode, err)
+		}
+	}
+	if len(r.committed) != 1 || len(r.committed[0].Publications) != 1 {
+		t.Fatal(r.committed)
+	}
+}

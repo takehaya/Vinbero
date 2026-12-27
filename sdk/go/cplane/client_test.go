@@ -221,3 +221,19 @@ func TestSRPolicyFeatureAndWire(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestPublishFeatureAndWire(t *testing.T) {
+	h := &recordingHost{}
+	c := cplane.Client{Host: featureRecordingHost{h, cplane.FeatureObservation}}
+	if err := c.Publish(nil); !errors.Is(err, cplane.ErrNoPublish) || h.begins != 0 {
+		t.Fatal(err)
+	}
+	c.Host = featureRecordingHost{h, cplane.FeaturePublish}
+	if err := c.Publish([]cplane.Publication{{Key: []byte{0xff}, Value: []byte{0}}}); err != nil {
+		t.Fatal(err)
+	}
+	var chunk v1.PluginApplyChunk
+	if h.kind != 9 || len(h.chunks) != 1 || proto.Unmarshal(h.chunks[0], &chunk) != nil || len(chunk.Publications) != 1 || string(chunk.Publications[0].Key) != "\xff" || string(chunk.Publications[0].Value) != "\x00" {
+		t.Fatal(h)
+	}
+}

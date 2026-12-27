@@ -171,6 +171,9 @@ const maxSteeringLogsPerBatch = 4
 func (c *Controller) Observe(events []cplane.Event) {
 	for _, ev := range events {
 		o := ev.Observation
+		if ev.Kind == cplane.EventObservation && o.PublicationState == "current" && o.Key == "paths" && !o.Removed {
+			c.log(cplane.LogInfo, fmt.Sprintf("%s paths=%q", o.Topic, o.Value))
+		}
 		if ev.Kind != cplane.EventObservation || o.Topic != observe.Self || o.Removed {
 			continue
 		}
@@ -317,6 +320,12 @@ func (c *Controller) matchesMetadata(r cplane.Route) bool {
 // A BGP replay suspends headend declarations across event batches and ticks
 // until its end marker.
 func (c *Controller) reconcile() {
+	if c.config.publish && !c.routes.Replaying() && !c.inputWait {
+		paths := cplane.Publication{Key: []byte("paths"), Value: []byte(fmt.Sprint(c.routes.Len()))}
+		if err := c.client.Publish([]cplane.Publication{paths}); err != nil {
+			c.log(cplane.LogWarn, err.Error())
+		}
+	}
 	if c.advertisePending && !c.config.advertises() {
 		c.advertisePending = !c.optionalCleanup(c.client.ApplyAdvertise(nil))
 	}

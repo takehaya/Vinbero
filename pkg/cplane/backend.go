@@ -122,9 +122,22 @@ func (m *Manager) instantiate(ctx context.Context, reg Registration, config []by
 		return nil, err
 	}
 	cfg := wasm.Config{NowMonotonic: m.nowMonotonic, Name: reg.Name, Module: reg.Module, ConfigBlob: config, Grants: grants, Limits: reg.Limits, Ops: ops, Capabilities: reg.Capabilities, Logger: m.logger}
+	var inst pluginInstance
 	if reg.Backend == BackendNative {
-		return native.Instantiate(ctx, native.Config{Config: cfg, Implementation: reg.NativeID, Version: reg.NativeVersion})
+		inst, err = native.Instantiate(ctx, native.Config{Config: cfg, Implementation: reg.NativeID, Version: reg.NativeVersion})
+	} else {
+		cfg.CompilationCache = cache
+		inst, err = wasm.Instantiate(ctx, cfg)
 	}
-	cfg.CompilationCache = cache
-	return wasm.Instantiate(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if len(reg.Scope.Observe) > 0 {
+		f, ok := inst.(interface{ GuestFeatures() uint64 })
+		if !ok || f.GuestFeatures()&wasm.FeatureObservation == 0 {
+			_ = inst.Close(ctx)
+			return nil, fmt.Errorf("%w: observation grant requires guest observation support", wasm.ErrAdmission)
+		}
+	}
+	return inst, nil
 }

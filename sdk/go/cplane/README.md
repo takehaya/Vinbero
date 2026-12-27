@@ -178,15 +178,14 @@ still apply. Both compilers use the same SDK callbacks and ABI 1.
 ## Declaring state
 
 Construct `cplane.Client{Host: guest.Host{}}` and call `ApplyHeadendV4`,
-`ApplyHeadendV6`, `ApplyAdvertise`, `ApplySRPolicies`, or `ApplyLocalSIDs`. Each slice is the
+`ApplyHeadendV6`, `ApplyAdvertise`, `ApplySRPolicies`, `Publish`, or `ApplyLocalSIDs`. Each slice is the
 **complete desired set for that kind**. An empty slice removes that kind's
 entries belonging to this plugin. The client stages chunks of at most 32 KiB
 by default, aborts staging when a chunk fails, and commits once. Adjust
 `MaxChunkBytes` if the host uses a smaller buffer limit. An individual entry
 must fit within that limit.
 
-The host enforces capabilities, scope, ownership and quotas. Registration must
-grant both the capability and its scope. A refused begin is `ErrBeginRefused`;
+The host enforces capabilities, scope, ownership and quotas. Writes to shared tables require both the capability and its scope. A refused begin is `ErrBeginRefused`;
 the ABI does not identify its cause. Put/commit failures are `ApplyError` values
 with the stage and host status. Live commits are synchronous and may partially
 apply before returning an error. During initialization/replay before publication,
@@ -319,6 +318,46 @@ The client returns `ErrNoSRPolicy` before opening a transaction when the host la
 Use `ApplySRPolicies(nil)` to withdraw the entire set.
 When testing with `cplaneharness`, include `sr_policy` in `Options.Capabilities` and set the color and endpoint grants in `Options.Scope`.
 
+
+### Publish a set of values
+
+Grant `--capability publish` to let a plugin replace the values under its own name.
+For example, `edge` can publish the number of paths in its view.
+
+```go
+err := client.Publish([]cplane.Publication{
+    {Key: []byte("paths"), Value: []byte("3")},
+})
+```
+
+`Publish(nil)` declares an empty set.
+Keys are unique byte strings of 1–256 bytes.
+Values take up to 4096 bytes each and 4 MiB in total.
+The default quota is 1024 keys.
+The host rejects the entire set on error.
+The SDK returns `ErrNoPublish` before opening a transaction on a host without `FeaturePublish` (512).
+
+To log updates in another plugin, grant it `--observe plugin:edge` and set its `guest.Handlers.Observe` to `observePaths`.
+The granted topic names appear in `Grants.Observe`.
+
+```go
+func observePaths(events []cplane.Event) {
+    for _, ev := range events {
+        o := ev.Observation
+        if o.Topic == "plugin:edge" && o.PublicationState == "current" &&
+            ev.Kind == cplane.EventObservation && o.Key == "paths" && !o.Removed {
+            guest.Log(cplane.LogInfo, fmt.Sprintf("paths=%q", o.Value))
+        }
+    }
+}
+```
+
+The SDK preserves the key bytes in a Go string, including invalid UTF-8.
+For a complete view, start a new table for that topic at `EventStartOfReplay`, update it by key and delete keys with `Removed` set.
+Wait for `EventEndOfReplay` before using the whole table.
+A new start supersedes an unfinished replay.
+Check `PublicationState` on the markers to distinguish an empty declaration from a missing, pending or stale publisher.
+See [the publication states](../../../docs/design/en/cplane-plugin.md#reading-values-published-by-a-plugin).
 
 ## Tracking declarations after a commit
 

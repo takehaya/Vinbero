@@ -25,6 +25,7 @@ import (
 // Zero means the default; a negative value means unbounded, which is a
 // deliberate escape hatch rather than a value anyone should reach for.
 type Quotas struct {
+	MaxPublications       int
 	MaxSRPolicyCandidates int
 	// MaxHeadendEntries caps owned forwarding keys: v4/v6 headends, MUP
 	// uplinks, EVPN peers and EVPN MACs. Equivalent service declarations
@@ -44,6 +45,7 @@ type Quotas struct {
 // plane is still usable.
 func DefaultQuotas() Quotas {
 	return Quotas{
+		MaxPublications:       1024,
 		MaxSRPolicyCandidates: 256,
 		MaxHeadendEntries:     4096,
 		MaxAdvertisedRoutes:   4096,
@@ -54,6 +56,9 @@ func DefaultQuotas() Quotas {
 // withDefaults fills zero fields from DefaultQuotas.
 func (q Quotas) withDefaults() Quotas {
 	d := DefaultQuotas()
+	if q.MaxPublications == 0 {
+		q.MaxPublications = d.MaxPublications
+	}
 	if q.MaxSRPolicyCandidates == 0 {
 		q.MaxSRPolicyCandidates = d.MaxSRPolicyCandidates
 	}
@@ -91,6 +96,8 @@ func limitOf(n int) (int, bool) {
 // It is the caller's own copy: nothing in it shares memory with the running
 // registration, so editing it changes nothing about the plugin.
 type PluginStats struct {
+	Publications                            int
+	PublicationState                        string
 	Backend                                 string
 	NativeID, NativeVersion, NativeIdentity string
 	Input                                   *v1.CplaneInputPolicy
@@ -267,7 +274,7 @@ func (m *Manager) StatsFor(name string) (PluginStats, bool) {
 func (p *plugin) restartCountLocked() int {
 	n := max(p.restarts, p.tickFailures)
 	if p.worker != nil {
-		n = max(n, int(p.worker.observationFailures.Load()))
+		n = max(n, int(p.worker.observationFailures.Load()), int(p.worker.publicationFailures.Load()))
 	}
 	return n
 }
@@ -308,7 +315,9 @@ func (m *Manager) statsFor(p *plugin) PluginStats {
 		}
 		failure += fmt.Sprintf("forwarding inventory incomplete: %v", inventoryErr)
 	}
+	published := m.publications.get(p.name)
 	return PluginStats{
+		Publications: len(published.values), PublicationState: published.state,
 		Backend: reg.Backend, NativeID: reg.NativeID, NativeVersion: reg.NativeVersion, NativeIdentity: reg.NativeIdentity,
 		Name:  p.name,
 		Input: reg.Input, InputReady: ready, InputFault: fault, CleanupPending: cleanup, DesiredRevision: desired, AppliedRevision: applied, OutputFailure: failure,

@@ -152,6 +152,7 @@ func (p *PluginOps) markInputLost(strict bool) {
 	p.inputCleanupStrict = p.inputCleanupStrict || strict || !p.perGroup()
 	p.inputReady = false
 	p.inputReplaying = false
+	p.keepPublicationsOnTrap = false
 	p.keepPoliciesOnTrap = false
 	p.inputFault = "delivery queue lost input"
 	p.askRecoveryNowLocked()
@@ -240,6 +241,7 @@ func (p *PluginOps) failInputAs(reason string, strict bool, ask inputRecoveryAsk
 
 	// A trap restarts the guest with its standing policy declaration.
 	// A concurrent loss, or a loss whose cleanup is owed, takes precedence.
+	p.keepPublicationsOnTrap = p.publications != nil && ask != recoverAfterWait && !p.inputCleanupPending
 	p.keepPoliciesOnTrap = p.policySweeper != nil && ask != recoverAfterWait && !p.inputCleanupPending
 	p.inputFault = reason
 	switch ask {
@@ -330,6 +332,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 	removes := p.gen.removesOwnerState()
 	// A dead plugin's cleanup removes everything (cleanupDead).
 	strict := p.inputCleanupStrict || p.gen.fenced()
+	keepPublications := p.keepPublicationsOnTrap && !p.gen.fenced()
 	keepPolicies := p.keepPoliciesOnTrap && !p.gen.fenced()
 	// What an earlier run or the replaced instance left goes at the bounds
 	// of its own instead (groups_restored.go, outputs_kept.go).
@@ -341,6 +344,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 		p.groups.sources.noteCleanup(time.Now(), cleanupToken, nil)
 		return nil
 	}
+	p.invalidatePublications(keepPublications)
 	delete(p.headendHolds, p.owner)
 	var errs []error
 	// Forgotten even if the withdrawal fails part way: what it left is
@@ -368,11 +372,11 @@ func (p *PluginOps) cleanupInputLocked() error {
 	p.mu.Lock()
 	// A strict loss that arrived while a sparing cleanup ran is still
 	// owed: this cleanup kept the groups naming a source.
-	again := p.inputCleanupStrict && !strict || keepPolicies && !p.keepPoliciesOnTrap
+	again := p.inputCleanupStrict && !strict || keepPolicies && !p.keepPoliciesOnTrap || keepPublications && !p.keepPublicationsOnTrap
 	p.inputCleanupPending = err != nil || again
 	if err == nil && strict {
 		p.inputCleanupStrict = false
-		p.inputCleanedStrictly = !keepPolicies
+		p.inputCleanedStrictly = !keepPolicies && !keepPublications
 	}
 	p.mu.Unlock()
 	owed := err

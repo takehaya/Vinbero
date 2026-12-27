@@ -1254,7 +1254,7 @@ The Go SDK returns the `OBSERVATION` bit (1024) only when `Observe` is set.
 A plugin that implements the ABI directly can return this bit from the same optional export.
 The host reports the same bit in `input_features`.
 ABI 1 still works if either side lacks the bit, in which case the guest receives no observations.
-No extra capability or operator setting is required.
+The `self` topic requires no extra capability or operator setting.
 
 Read `PluginEvent.observation` as a `PluginObservation`.
 On `self`, use the entire `key` as the identity and decode a present `value` as `PluginItemStatus`.
@@ -1293,6 +1293,60 @@ The host reserves room for the largest sequence number.
 If a replay marker cannot fit with that number, the host logs the problem and skips observations for the instance so the guest never waits for a missing end marker.
 If a single event would exceed the guest buffer limit, the host omits the text and sends the state and reason. It logs and skips an event that still cannot fit.
 
+### Reading values published by a plugin
+
+Use `vinbero plugin cplane publications --name edge` to read the last complete set from `edge`.
+For example, with native controllers enabled, register the custom behavior example to count the paths in its route view.
+
+```sh
+vinbero plugin cplane register --name edge --native custom-behavior --capability publish
+vinbero plugin cplane publications --name edge
+vinbero plugin cplane stats --name edge
+```
+
+With no matching routes, the command prints the state and one key/value pair.
+
+```text
+current
+"paths" "0"
+```
+
+Both fields are quoted and escaped, including control bytes.
+The stats columns `PUBLICATIONS` and `PUBLICATION_STATE` show the count against the quota and the state.
+An external collector can call `PluginService.CplanePluginPublications` with the same name.
+Each call streams one snapshot in messages of at most 128 pairs, in byte order by key.
+Even an empty snapshot has one message.
+Use the result only after the stream ends successfully.
+
+| State | What the reader knows |
+|---|---|
+| `absent` | No publisher holds this name. Unregistering or dropping `publish` removes the set. |
+| `pending` | The publisher has no declaration in effect. This includes startup after a daemon restart and cleanup after input loss under an input policy. |
+| `current` | The plugin has declared this set. Zero pairs means it explicitly published an empty set. |
+| `stale` | A trap left the previous declaration in place, or a replacement registration has yet to declare. |
+
+A trap alone leaves the set stale until the next declaration.
+If the host stops a plugin with an input policy, cleanup clears the set.
+A replacement registration can keep the set only for 5 seconds, or longer if its per-group `stale_seconds` exceeds 5.
+Registering again does not extend that deadline.
+Expiry returns the publisher to `pending`.
+Only the registration survives a daemon restart, including graceful restart.
+
+To receive the same values in another plugin, register that reader with `--observe plugin:edge`.
+Repeat the flag for each publisher.
+The reader must support observations and have a buffer of at least 4608 bytes.
+It can register first and will follow the name across replacements.
+The host sends a replay on subscription and when the state changes.
+Clear this topic at `START_OF_REPLAY` and use the rebuilt set at `END_OF_REPLAY`.
+A pending publisher sends only the start marker until another replay supersedes it.
+An absent publisher completes an empty replay.
+
+Each observation carries `publication_state`.
+Read the raw `publication_key` and `value` bytes on updates and delete the key when `removed` is true.
+The host delivers only changes to the granted topic between replays.
+A slow reader can miss intermediate values.
+Use a cumulative counter for a collector that needs totals.
+
 ## Capabilities
 
 A plugin declares at registration what it may do, and the host links only the host
@@ -1310,6 +1364,7 @@ opened.
 | `local_sid` | Allocating SIDs from a locator and pointing them at its own slot |
 | `mup` | Declaring MUP uplinks (also needs headend) |
 | `evpn` | Declaring EVPN bridge-domain forwarding |
+| `publish` | Replacing the values under this plugin’s name with `PUBLISH` (kind 9) |
 
 `log` and `now_monotonic` are always linked. Neither changes state, and without them a
 plugin author could investigate nothing. `input_features` and `grants` are also read-only
@@ -1325,9 +1380,9 @@ useful in practice, and that is the safe default for a plugin that declared no c
 
 ## Scope
 
-A capability narrows only the kind. Where a plugin may write is decided by scope, and a
-plugin can write nothing unless both are present. A registration that declares no scope
-becomes a plugin that only observes and logs, whatever its capabilities.
+A capability selects the kind of declaration.
+Scope bounds the shared keys a plugin may write.
+The `publish` capability alone grants a private set of keys under the plugin's own name.
 
 Scope is needed because owner tags and leases protect only against "overwriting a key
 someone else holds". In each of these three surfaces, a stronger key can be newly created
@@ -2227,9 +2282,8 @@ combination that declares part of a scope but lacks a target that a granted capa
 decide where to write. A registration that lists only locators and is granted `headend` is one:
 it fails by having the plugin run and declare, and then having every declaration refused. That
 looks like a broken plugin, so it is turned down at the operator's end. A registration that
-declares no scope at all is not a mismatch. An empty scope is a deliberate deny-all, and the plugin
-starts as one that only observes and logs, whatever its capabilities (see the scope section). Only
-a half-declared scope is rejected.
+declares no scope at all is not a mismatch. An empty scope denies writes to shared tables.
+A plugin with `publish` can still publish its own values.
 
 A registration that writes `ipv4_unicast` in the subscribed families or in an input policy grant
 is also refused. If it were accepted, the plugin would keep waiting for routes that never arrive.

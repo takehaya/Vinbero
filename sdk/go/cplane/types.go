@@ -33,9 +33,10 @@ func (e *Event) IsObservation() bool {
 
 // Observation owns its value. A removed key carries no value.
 type Observation struct {
-	Topic, Key string
-	Value      []byte
-	Removed    bool
+	Topic, Key       string
+	PublicationState string // absent, pending, current or stale on plugin:<name>
+	Value            []byte
+	Removed          bool
 }
 
 // FeatureObservation says the host can send observations to a guest
