@@ -19,10 +19,11 @@ import (
 )
 
 type testPolicyWriter struct {
-	mu    sync.Mutex
-	calls int
-	fail  error
-	live  map[bgp.SRPolicyKey]netip.Addr
+	mu           sync.Mutex
+	calls        int
+	fail         error
+	refuseDelete bool
+	live         map[bgp.SRPolicyKey]netip.Addr
 }
 
 func (w *testPolicyWriter) ApplyPluginSRPolicy(key bgp.SRPolicyKey, pref uint32, segs []netip.Addr, pool int) error {
@@ -33,6 +34,9 @@ func (w *testPolicyWriter) ApplyPluginSRPolicy(key bgp.SRPolicyKey, pref uint32,
 		return w.fail
 	}
 	if segs == nil {
+		if w.refuseDelete {
+			return errors.New("cannot withdraw")
+		}
 		delete(w.live, key)
 		return nil
 	}
@@ -61,7 +65,7 @@ func (w *testPolicyWriter) check(t *testing.T, n int, sid string) uint32 {
 func policyManager(t *testing.T, store *Store, gr bool, q int) (*Manager, *testPolicyWriter) {
 	t.Helper()
 	w := &testPolicyWriter{live: make(map[bgp.SRPolicyKey]netip.Addr)}
-	m, err := NewManager(ManagerConfig{Source: newFakeSource(), Claims: newFakeClaims(), Headend: newFakeHeadendOps(), Store: store, SRPolicies: w, AwaitRestartDecision: gr, Quotas: Quotas{MaxSRPolicyCandidates: q}})
+	m, err := NewManager(ManagerConfig{AllowNative: true, Source: newFakeSource(), Claims: newFakeClaims(), Headend: newFakeHeadendOps(), Store: store, SRPolicies: w, AwaitRestartDecision: gr, Quotas: Quotas{MaxSRPolicyCandidates: q}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,6 +197,9 @@ func TestSRPolicyRetryAndRemoval(t *testing.T) {
 		t.Helper()
 		m.applyMu.Lock()
 		defer m.applyMu.Unlock()
+		if (p.PendingDeclarations() != 0) != (want != 0) {
+			t.Fatalf("pending declaration status disagrees with %v", want)
+		}
 		if got := p.policyState().issues[key]; got != want {
 			t.Fatalf("self %v want %v", got, want)
 		}
@@ -330,5 +337,83 @@ func TestSRPolicyScopeRanges(t *testing.T) {
 		if _, err := ParseScope(ScopeSpec{SRPolicyColors: []string{raw}}); err == nil {
 			t.Fatal(raw)
 		}
+	}
+}
+
+func TestSRPolicyRefusedChunk(t *testing.T) {
+	m, w := policyManager(t, nil, false, 0)
+	p := policyRegister(t, m, policyReg(t))
+	if err := declarePolicies(p, candidate(100)); err != nil {
+		t.Fatal(err)
+	}
+	gen, err := p.ApplyBegin(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := proto.Marshal(&v1.PluginApplyChunk{SrPolicies: []*v1.PluginSrPolicyCandidate{candidate(101)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ApplyPut(gen, raw); err != nil {
+		t.Fatal(err)
+	}
+	p.RefusePut(gen, "over buffer limit")
+	if err := p.ApplyCommit(gen); err == nil {
+		t.Fatal("committed a partial declaration")
+	}
+	if w.calls != 1 {
+		t.Fatal(w.calls)
+	}
+}
+
+func TestSRPolicyFailedRemovalConsumesQuota(t *testing.T) {
+	m, w := policyManager(t, nil, false, 1)
+	p := policyRegister(t, m, policyReg(t))
+	if err := declarePolicies(p, candidate(100)); err != nil {
+		t.Fatal(err)
+	}
+	w.mu.Lock()
+	w.refuseDelete = true
+	w.mu.Unlock()
+	if err := declarePolicies(p, candidate(101)); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	w.check(t, 1, "fd00::1")
+	w.mu.Lock()
+	w.refuseDelete = false
+	w.mu.Unlock()
+	m.applyMu.Lock()
+	p.policyState().next = time.Now()
+	m.applyMu.Unlock()
+	p.retryPolicies()
+	w.check(t, 1, "fd00::1")
+	if p.PendingDeclarations() != 0 {
+		t.Fatal("replacement never settled")
+	}
+}
+
+func TestSRPolicyInputTrapAndLoss(t *testing.T) {
+	for _, loss := range []v1.CplaneInputLoss{v1.CplaneInputLoss_CPLANE_INPUT_LOSS_STRICT, v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP} {
+		t.Run(loss.String(), func(t *testing.T) {
+			m, w := policyManager(t, nil, false, 0)
+			r := policyReg(t)
+			r.Backend, r.NativeID, r.Module = BackendNative, "bgp-observer", nil
+			r.Families = []bgp.Family{bgp.FamilyVPNv4}
+			r.Input = customInputPolicy(1, 0)
+			r.Input.OnInputLoss = loss
+			p := policyRegister(t, m, r)
+			if err := declarePolicies(p, candidate(100)); err != nil {
+				t.Fatal(err)
+			}
+			w.check(t, 1, "fd00::1")
+			if err := p.failInputSparing("trap"); err != nil {
+				t.Fatal(err)
+			}
+			w.check(t, 1, "fd00::1")
+			if err := p.failInput("incomplete"); err != nil {
+				t.Fatal(err)
+			}
+			w.check(t, 0, "")
+		})
 	}
 }

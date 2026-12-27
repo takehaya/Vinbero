@@ -35,11 +35,14 @@ type notifiedSID struct {
 // registered. A plugin cannot name an owner in a call, which is what keeps
 // one plugin from writing as another.
 type PluginOps struct {
-	policies                         *policyBook
-	policyName                       string
-	policySweeper                    *sweeper
-	policyReplay                     *worker
-	policyEpoch                      uint64
+	policies           *policyBook
+	policyName         string
+	policySweeper      *sweeper
+	policyReplay       *worker
+	policyEpoch        uint64
+	policyPending      bool // derived at the end of the candidate pass, under mu
+	keepPoliciesOnTrap bool // cleanup is for a recoverable trap alone, under mu
+
 	observations                     *observations
 	services                         *compositionMaps
 	policy                           *inputPolicy
@@ -661,12 +664,7 @@ func transactionEntryLimit(q Quotas, kind v1.PluginApplyKind) int {
 func (p *PluginOps) ApplyPut(generation uint64, chunk []byte) error {
 	err := p.applyPut(generation, chunk)
 	if err != nil {
-		p.mu.Lock()
-		if txn := p.open[generation]; txn != nil && txn.kind == policyKind {
-			txn.policyErr = err
-		}
-		p.mu.Unlock()
-		p.refuseGroupsOf(generation, err.Error())
+		p.RefusePut(generation, err.Error())
 	}
 	return err
 }
@@ -1123,6 +1121,9 @@ func (p *PluginOps) PendingDeclarations() int {
 	defer p.mu.Unlock()
 	// A condemned group still installed waits on its removal.
 	n := len(p.pending) + p.groups.sources.pendingRemovals()
+	if p.policyPending {
+		n++
+	}
 	// All waiting routes and outstanding forwarding share one owner.
 	if !p.gen.fenced() && (p.forwardPending.Load() || p.edits.scheduled() || p.waiting.Load() > 0 || p.withdrawalOwed()) {
 		n++

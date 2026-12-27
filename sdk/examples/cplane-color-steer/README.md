@@ -18,6 +18,7 @@ For the native controller, omit `--wasm out/cplane-color-steer.wasm` and use the
 Suppose the PE at `2001:db8:ffff::2` advertises `2001:db8:80::/64` with that next hop and Large Community `65000:128:1`.
 The example treats this community as algorithm 128 and assumes the PE assigns its End SID at offset 1 in that locator.
 It declares `2001:db8:80::1` for color 128 and endpoint `2001:db8:ffff::2` with preference 100.
+The plugin ignores locators whose next hop falls outside the granted endpoint prefixes.
 If several matching locators share a next hop, the lowest SID wins.
 
 Check `vinbero sr-policy list` for the plugin candidate.

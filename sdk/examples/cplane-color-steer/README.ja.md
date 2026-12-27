@@ -18,6 +18,7 @@ native で動かす場合は native の実行を有効にし、登録名はそ�
 たとえば PE が next hop を `2001:db8:ffff::2` とし、Large Community `65000:128:1` を付けて `2001:db8:80::/64` を広告します。
 この例では、この community が algorithm 128 を表し、PE が locator の先頭から 1 番目のアドレスを End SID に割り当てると仮定します。
 plugin は color 128、endpoint `2001:db8:ffff::2` に対し、`2001:db8:80::1` を preference 100 で宣言します。
+next hop が許可された endpoint の prefix に含まれない場合、その locator は使いません。
 条件に合う locator が同じ next hop に複数あれば、数値が最も小さい SID を選びます。
 
 `vinbero sr-policy list` で plugin の candidate を確認します。

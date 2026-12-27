@@ -107,7 +107,7 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 			}
 			i.controller, err = evpncontroller.New(input, h.client(), h.log)
 		case ColorSteer:
-			i.controller = colorsteer.New(h.client(), h.log)
+			i.controller, err = colorsteer.New(grants, h.client(), h.log)
 		case CustomBehavior:
 			i.controller, err = customcontroller.NewFromConfigure(cfg.ConfigBlob, inputFeatures, grants, h.client(), h.log)
 		case CustomCDplaneBehavior:

@@ -2,9 +2,12 @@
 package colorsteer
 
 import (
+	"errors"
 	"maps"
 	"net/netip"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/takehaya/vinbero/sdk/go/cplane"
 )
@@ -15,15 +18,37 @@ type Controller struct {
 	view   cplane.RouteView
 }
 
-func New(client *cplane.Client, log func(cplane.LogLevel, string)) *Controller {
+func grants128(raw string) bool {
+	lo, hi, span := strings.Cut(raw, "-")
+	if !span {
+		hi = lo
+	}
+	a, e1 := strconv.ParseUint(lo, 10, 32)
+	b, e2 := strconv.ParseUint(hi, 10, 32)
+	return e1 == nil && e2 == nil && a <= 128 && 128 <= b
+}
+
+func New(grants cplane.Grants, client *cplane.Client, log func(cplane.LogLevel, string)) (*Controller, error) {
+	if !slices.Contains(grants.Capabilities, cplane.CapabilitySRPolicy) || !slices.ContainsFunc(grants.SRPolicyColors, grants128) || grants.SRPolicyMaxPreference < 100 || len(grants.SRPolicyEndpoints) == 0 {
+		return nil, errors.New("color-steer requires sr_policy, color 128, endpoint prefixes and preference 100")
+	}
+	var endpoints []netip.Prefix
+	for _, raw := range grants.SRPolicyEndpoints {
+		p, err := netip.ParsePrefix(raw)
+		if err != nil {
+			return nil, err
+		}
+		endpoints = append(endpoints, p)
+	}
 	c := &Controller{client: client, log: log}
 	c.view.Accept = func(r cplane.Route) bool {
 		p, _ := netip.ParsePrefix(r.Prefix)
 		nh, _ := netip.ParseAddr(r.NextHop)
 		return r.Family == "ipv6_unicast" && p.Bits() == 64 && p.Addr().IsGlobalUnicast() && nh.Is6() && !nh.Is4In6() && nh.Zone() == "" && nh.IsGlobalUnicast() &&
+			slices.ContainsFunc(endpoints, func(p netip.Prefix) bool { return p.Contains(nh) }) &&
 			slices.Contains(r.LargeCommunities, cplane.LargeCommunity{GlobalAdmin: 65000, LocalData1: 128, LocalData2: 1})
 	}
-	return c
+	return c, nil
 }
 
 func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {

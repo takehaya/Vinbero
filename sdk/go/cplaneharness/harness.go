@@ -530,7 +530,22 @@ func (r *recorder) ApplyBegin(kind uint32) (uint64, error) {
 	return r.nextGen, nil
 }
 
-func (r *recorder) ApplyPut(generation uint64, chunk []byte) error {
+// A refused chunk must not turn an SR Policy replacement into a partial set.
+func (r *recorder) RefusePut(generation uint64, _ string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.openKinds[generation] == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
+		delete(r.open, generation)
+		delete(r.openKinds, generation)
+	}
+}
+
+func (r *recorder) ApplyPut(generation uint64, chunk []byte) (err error) {
+	defer func() {
+		if err != nil {
+			r.RefusePut(generation, err.Error())
+		}
+	}()
 	var msg v1.PluginApplyChunk
 	if err := proto.Unmarshal(chunk, &msg); err != nil {
 		return fmt.Errorf("undecodable chunk: %w", err)

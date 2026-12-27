@@ -378,7 +378,8 @@ func TestNewControllersAdmissionBeforeWrites(t *testing.T) {
 }
 
 func TestColorSteerParity(t *testing.T) {
-	instances, ops := sharedInstances(t, ColorSteer, nil)
+	grants := sharedGrants(t, &v1.PluginGrants{Capabilities: []string{"sr_policy"}, SrPolicyColors: []string{"120-130"}, SrPolicyEndpoints: []string{"2001:db8::/64"}, SrPolicyMaxPreference: 100})
+	instances, ops := sharedInstancesWithGrants(t, ColorSteer, nil, grants)
 	marker := func(kind v1.PluginEventKind) *v1.PluginEvent {
 		return &v1.PluginEvent{Kind: kind, ReplaySource: cplane.BGPSource}
 	}
@@ -400,8 +401,11 @@ func TestColorSteerParity(t *testing.T) {
 	if c.Endpoint != r.NextHop || c.Color != 128 || c.Preference != 100 || c.Lists[0].Segments[0] != "2001:db8:a::1" {
 		t.Fatal(c)
 	}
+	outside := proto.Clone(route).(*v1.PluginEvent)
+	outside.Route.NextHop = "2001:db8:1::2"
+	outside.Route.Prefix = "2001:db8:b::/64"
 	r.LargeCommunities = nil
-	sharedDeliver(t, instances, route)
+	sharedDeliver(t, instances, route, outside)
 	sharedCompare(t, ops)
 	if calls := ops[0].Calls; len(calls) != 5 || calls[3].Value != 7 || calls[4].Method != "commit" {
 		t.Fatalf("lost algorithm did not withdraw: %v", calls)

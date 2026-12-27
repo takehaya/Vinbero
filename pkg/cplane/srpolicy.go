@@ -211,11 +211,29 @@ func (p *PluginOps) reconcilePoliciesLocked(s *policyState) {
 			next[k] = v1.PluginItemStatus_REASON_NOT_INSTALLABLE
 		}
 	}
+	// A failed withdrawal still consumes quota. Only keys in the
+	// graceful restart hold may temporarily exceed it.
+	used := 0
+	for k := range s.installed {
+		if _, held := s.held[k]; !held {
+			used++
+		}
+	}
 	for k, c := range want {
-		if c.equal(s.installed[k]) {
+		current, exists := s.installed[k]
+		if c.equal(current) {
+			continue
+		}
+		_, held := s.held[k]
+		addition := !exists && !held
+		if q := p.quotas.MaxSRPolicyCandidates; addition && q >= 0 && used >= q {
+			next[k] = v1.PluginItemStatus_REASON_CAPACITY
 			continue
 		}
 		err := p.changePolicyLocked(s, c, false)
+		if err == nil && addition {
+			used++
+		}
 		switch {
 		case errors.Is(err, bgp.ErrSRPolicyCapacity):
 			next[k] = v1.PluginItemStatus_REASON_CAPACITY
@@ -223,6 +241,10 @@ func (p *PluginOps) reconcilePoliciesLocked(s *policyState) {
 			next[k] = v1.PluginItemStatus_REASON_NOT_INSTALLABLE
 		}
 	}
+	p.finishPoliciesLocked(s, next)
+}
+
+func (p *PluginOps) finishPoliciesLocked(s *policyState, next issues) {
 	if err := p.savePoliciesLocked(s); err != nil {
 		p.logger.Warn("could not save SR Policy candidates", zap.Error(err))
 		for k, c := range s.saved {
@@ -237,6 +259,9 @@ func (p *PluginOps) reconcilePoliciesLocked(s *policyState) {
 		}
 	}
 	s.issues = next
+	p.mu.Lock()
+	p.policyPending = len(next) > 0
+	p.mu.Unlock()
 	if o := p.observations; o != nil {
 		o.replace(&o.policies, next)
 	}

@@ -10,8 +10,19 @@ import (
 )
 
 func init() {
-	c := colorsteer.New(&cplane.Client{Host: guest.Host{}}, guest.Log)
-	guest.Register(guest.Handlers{Events: c.Update, Tick: c.Tick})
+	var c *colorsteer.Controller
+	guest.Register(guest.Handlers{
+		Configure: func([]byte) error {
+			grants, err := guest.Grants()
+			if err != nil {
+				return err
+			}
+			c, err = colorsteer.New(grants, &cplane.Client{Host: guest.Host{}}, guest.Log)
+			return err
+		},
+		Events: func(events []cplane.Event) []cplane.EventResult { return c.Update(events) },
+		Tick:   func(now int64) { c.Tick(now) },
+	})
 }
 
 func main() {}
