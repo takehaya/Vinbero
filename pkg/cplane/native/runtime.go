@@ -114,7 +114,7 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 		case CustomCDplaneBehavior:
 			i.controller, err = cdplanecontroller.New(cfg.ConfigBlob, grants, h.client(), h.log)
 		case SRPCE:
-			i.controller, err = srpce.New(cfg.ConfigBlob, h.Features(), h.log)
+			i.controller, err = srpce.NewWithClient(cfg.ConfigBlob, h.Features(), h.log, grants, h.client())
 		case BGPObserver:
 			i.controller, err = bgpobserver.New(wasm.InputFeatureBGPPath, h.log)
 		default:

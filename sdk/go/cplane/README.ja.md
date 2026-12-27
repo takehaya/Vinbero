@@ -411,7 +411,7 @@ view は path を選ばず、その SID を組み合わせることもしませ�
 広告には `gobgppath.DecodeLS(route)` を使います。
 Node、Link、IPv4 Prefix、IPv6 Prefix、SRv6 SID の各 NLRI を読み、入力の buffer から独立した `LSPath` を返します。
 
-`Attributes` には IGP、TE、prefix の metric、SR algorithm、広告された SID の endpoint behavior と algorithm、End.X SID が入ります。
+`Attributes` には IGP、TE、prefix の metric、administrative group の bitmask、SR algorithm、広告された SID の endpoint behavior と algorithm、End.X SID が入ります。
 metric の nil は値がないことを表し、0 は有効な cost です。
 未知の TLV があっても受け取った key を保ちます。
 `DecodeLS` が LS 属性の破損を検出すると、`Attributes.Discarded` を true にして属性の各値を消し、NLRI を残します。

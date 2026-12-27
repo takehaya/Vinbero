@@ -425,7 +425,7 @@ For each `ls` event use `Route.BGPKey()` to remove the prior path, including on 
 Call `gobgppath.DecodeLS(route)` on announcements.
 It returns an owned `LSPath` for Node, Link, IPv4 Prefix, IPv6 Prefix and SRv6 SID NLRIs.
 
-`Attributes` gives the IGP, TE and prefix metrics, SR algorithms, the endpoint behavior and algorithm of the advertised SID, and End.X SIDs.
+`Attributes` gives the IGP, TE and prefix metrics, the administrative group bitmask, SR algorithms, the endpoint behavior and algorithm of the advertised SID, and End.X SIDs.
 A nil metric is missing, while zero is a valid cost.
 An unknown TLV leaves the key intact.
 When `DecodeLS` detects a malformed LS attribute, it sets `Attributes.Discarded` to true, clears the attribute fields and keeps the NLRI.
