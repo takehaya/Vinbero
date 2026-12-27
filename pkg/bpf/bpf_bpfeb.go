@@ -368,13 +368,24 @@ type BpfSidFunctionEntry struct {
 	AuxIndex uint16
 }
 
+type BpfSrPolicyKey struct {
+	_         structs.HostLayout
+	Prefixlen uint32
+	Id        uint32
+}
+
 type BpfSrPolicyValue struct {
-	_            structs.HostLayout
-	Len          uint8
-	FoldOff      uint8
-	FoldKindCsid uint8
-	FoldBlockLen uint8
-	Segs         [10][16]uint8
+	_     structs.HostLayout
+	Lists [16]struct {
+		_            structs.HostLayout
+		Len          uint8
+		FoldOff      uint8
+		FoldKindCsid uint8
+		FoldBlockLen uint8
+		Segs         [10][16]uint8
+	}
+	Cutoff [15]uint32
+	Count  uint32
 }
 
 type BpfStatsEntry struct {
