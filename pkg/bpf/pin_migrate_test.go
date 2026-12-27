@@ -226,3 +226,40 @@ func TestReadCollectionAdoptsMigratedPins(t *testing.T) {
 		t.Fatalf("the adopted map lost the entry: %x %v", got, err)
 	}
 }
+
+func TestWeightedPolicyPinUpgrade(t *testing.T) {
+	dir := requireBpffs(t)
+	spec, err := LoadBpf()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "sr_policy_map"
+	old, key, _ := pinOldBuildMap(t, spec, dir, name, func(ms *ebpf.MapSpec) {
+		ms.Type = ebpf.Hash
+		ms.Flags = unix.BPF_F_RDONLY_PROG
+		ms.KeySize = 4
+		ms.ValueSize = 164
+		ms.Key = nil
+		ms.Value = nil
+	})
+	value := make([]byte, 164)
+	value[0], value[4] = 1, 0xfd
+	if err = old.Put(key, value); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		got, err := migrateReadOnlyPins(spec, dir)
+		if err != nil || len(got) != 1-i {
+			t.Fatalf("migration %d: %v %v", i, got, err)
+		}
+	}
+	m, err := ebpf.LoadPinnedMap(filepath.Join(dir, name), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = m.Close() }()
+	var set BpfSrPolicyValue
+	if err = m.Lookup(policyMapKey(binary.NativeEndian.Uint32(key)), &set); err != nil || policyListCount(&set) != 1 || set.Lists[0].Len != 1 || set.Lists[0].Segs[0][0] != 0xfd {
+		t.Fatalf("migrated transport: %+v %v", set.Lists[0], err)
+	}
+}

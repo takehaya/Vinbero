@@ -52,24 +52,24 @@ func TestXDPProgSRPolicyCompose(t *testing.T) {
 		if err := h.mapOps.UpsertSRPolicy(policyID, transport); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.mapOps.objs.SrPolicyMap.Lookup(uint32(policyID), &before); err != nil {
+		if err := h.mapOps.objs.SrPolicyMap.Lookup(policyMapKey(policyID), &before); err != nil {
 			t.Fatal(err)
 		}
-		if before.FoldOff|before.FoldKindCsid|before.FoldBlockLen != 0 {
+		if before.Lists[0].FoldOff|before.Lists[0].FoldKindCsid|before.Lists[0].FoldBlockLen != 0 {
 			t.Fatalf("old writer: %v", before)
 		}
 		fold := PolicyFold{Offset: 8, KindCSID: 2, BlockLen: 4}
 		if err := h.mapOps.UpsertSRPolicyWithFold(policyID, transport, fold); err != nil {
 			t.Fatal(err)
 		}
-		if err := h.mapOps.objs.SrPolicyMap.Lookup(uint32(policyID), &after); err != nil {
+		if err := h.mapOps.objs.SrPolicyMap.Lookup(policyMapKey(policyID), &after); err != nil {
 			t.Fatal(err)
 		}
-		if before.Segs[MaxSegments-1] != [16]byte{} || after.Segs[MaxSegments-1] == [16]byte{} {
+		if before.Lists[0].Segs[MaxSegments-1] != [16]byte{} || after.Lists[0].Segs[MaxSegments-1] == [16]byte{} {
 			t.Fatal("expected a serial only for the foldable policy")
 		}
-		before.Segs[MaxSegments-1] = after.Segs[MaxSegments-1]
-		before.FoldOff, before.FoldKindCsid, before.FoldBlockLen = 8, 2, 4
+		before.Lists[0].Segs[MaxSegments-1] = after.Lists[0].Segs[MaxSegments-1]
+		before.Lists[0].FoldOff, before.Lists[0].FoldKindCsid, before.Lists[0].FoldBlockLen = 8, 2, 4
 		if before != after {
 			t.Fatalf("policy changed beyond pad: %+v vs %+v", before, after)
 		}

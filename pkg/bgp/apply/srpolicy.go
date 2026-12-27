@@ -59,7 +59,7 @@ func LocalSRPolicyWithMeta(
 // the per-route service SID is composed onto the transport list in the
 // XDP program, not here.
 type policyMapOps interface {
-	UpsertSRPolicyWithFold(policyID uint32, transport []netip.Addr, fold bpf.PolicyFold) error
+	UpsertSRPolicyLists(policyID uint32, lists []bpf.PolicyList) error
 	DeleteSRPolicy(policyID uint32) error
 	// HighestSRPolicyIDInUse reports the largest policy_id the persisted
 	// data plane still refers to, so the allocator can start above it after
@@ -139,12 +139,11 @@ type policyState struct {
 	candidates map[candidateID]candidatePaths
 	// installed is the packed transport SID list last written to sr_policy_map,
 	// or nil when no map entry exists. Used to skip redundant writes.
-	installed []netip.Addr
+	installed []bpf.PolicyList
 	// installedFrom is the candidate whose transport installed holds. A write
 	// that failed leaves the earlier candidate's transport in the map, and
 	// list reports that candidate as the active one, not the one waiting.
 	installedFrom candidateID
-	fold          bpf.PolicyFold
 	probe         prober.Policy
 	// The last write or removal error, logged once while it persists.
 	failure failureNote
@@ -365,7 +364,7 @@ func (t *srPolicyTable) applyLocked(p bgp.SRPolicy, src bgp.PathSource, withdraw
 			// A path whose lists were all refused is logged, once per change,
 			// by logInvalidSegmentLists with the reasons instead.
 			allRefused := len(cp.SegmentLists) == 0 && len(cp.InvalidSegmentLists) > 0
-			if err := ValidateSRPolicyCandidate(cp); err != nil && !allRefused {
+			if err := t.validateLists(p.Color, p.Endpoint, cp); err != nil && !allRefused {
 				t.logger.Warn("SR Policy candidate path is not installable",
 					zap.Uint32("color", p.Color), zap.Stringer("endpoint", p.Endpoint),
 					zap.Uint32("distinguisher", cp.Distinguisher), zap.Stringer("origin", cp.Origin),
@@ -668,14 +667,14 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) {
 	}
 	// Different lists can produce the same map entry but different probes
 	// (a NEXT container may also be advertised as a single SID).
-	probe, err := packCandidateProbeTransport(best)
+	probe, err := packCandidateProbeTransport(packed.first)
 	if err != nil {
 		t.logger.Warn("cannot pack SR Policy probe transport, probing endpoint directly",
 			zap.Uint32("policy_id", st.id), zap.Error(err))
 	}
 	bestID := candidateID{origin: best.Origin, distinguisher: best.Distinguisher}
-	if !slices.Equal(st.installed, packed.Segments) || st.fold != packed.Fold {
-		if err := t.mapOps.UpsertSRPolicyWithFold(st.id, packed.Segments, packed.Fold); err != nil {
+	if !packed.matches(st.installed) {
+		if err := t.mapOps.UpsertSRPolicyLists(st.id, packed.lists); err != nil {
 			st.failure.log(t.logger, "upsert sr_policy_map entry", err,
 				zap.Uint32("policy_id", st.id))
 			// The map keeps what it held (the earlier transport, or no
@@ -685,12 +684,11 @@ func (t *srPolicyTable) reconcile(key policyKey, st *policyState) {
 			t.waiting.record(key, err)
 			return
 		}
-		st.installed = slices.Clone(packed.Segments)
-		st.fold = packed.Fold
+		st.installed = packed.lists
 		delete(t.retainedMapIDs, st.id)
 		t.logger.Info("SR Policy active path installed",
 			zap.Uint32("color", key.color), zap.Stringer("endpoint", key.endpoint),
-			zap.Uint32("policy_id", st.id), zap.Int("segments", len(packed.Segments)))
+			zap.Uint32("policy_id", st.id), zap.Int("lists", len(packed.lists)))
 	}
 	st.installedFrom = bestID
 	t.settledLocked(key, st)
@@ -721,8 +719,8 @@ func candidateSegmentSpecs(segs []netip.Addr, meta []bgp.SRPolicySegmentMeta) ([
 	return specs, nil
 }
 
-func packCandidateTransport(c bgp.CandidatePath) (headend.PackedSegments, error) {
-	specs, err := candidateSegmentSpecs(c.SegmentList, c.SegmentMeta)
+func packCandidateTransport(c bgp.WeightedSegmentList) (headend.PackedSegments, error) {
+	specs, err := candidateSegmentSpecs(c.Segments, c.SegmentMeta)
 	if err != nil {
 		return headend.PackedSegments{}, err
 	}
@@ -733,12 +731,12 @@ func packCandidateTransport(c bgp.CandidatePath) (headend.PackedSegments, error)
 // Linux End (including next-csid) cannot forward to its own loopback.
 // Drop the PE's SID before packing since it may share a container with a
 // waypoint. The PE address takes the place reserved for the service SID.
-func packCandidateProbeTransport(c bgp.CandidatePath) ([]netip.Addr, error) {
-	n := len(c.SegmentList) - 1
+func packCandidateProbeTransport(c bgp.WeightedSegmentList) ([]netip.Addr, error) {
+	n := len(c.Segments) - 1
 	if n <= 0 {
 		return nil, nil
 	}
-	specs, err := candidateSegmentSpecs(c.SegmentList, c.SegmentMeta)
+	specs, err := candidateSegmentSpecs(c.Segments, c.SegmentMeta)
 	if err != nil {
 		return nil, err
 	}
@@ -746,18 +744,11 @@ func packCandidateProbeTransport(c bgp.CandidatePath) ([]netip.Addr, error) {
 	return packed.Segments, err
 }
 
-// ValidateSRPolicyCandidate reports whether c's segment list and optional
-// metadata pack cleanly into 1..MaxSegments-1 128-bit entries (leaving room
-// for the route's service SID composed onto the tail).
+// ValidateSRPolicyCandidate succeeds if at least one transport fits
+// alongside the route's service SID.
 func ValidateSRPolicyCandidate(c bgp.CandidatePath) error {
-	packed, err := packCandidateTransport(c)
-	if err != nil {
-		return err
-	}
-	if len(packed.Segments) == 0 || len(packed.Segments) >= bpf.MaxSegments {
-		return fmt.Errorf("packed segment count %d out of range 1..%d", len(packed.Segments), bpf.MaxSegments-1)
-	}
-	return nil
+	_, err := packLists(c, nil)
+	return err
 }
 
 // bestCandidate selects the active candidate path (RFC 9256 §2.9 subset) and
@@ -765,17 +756,17 @@ func ValidateSRPolicyCandidate(c bgp.CandidatePath) error {
 // path its sources select for it; it is eligible only if that path is meant
 // for this headend and packs into an installable transport list. Among eligible candidates the winner is the
 // strict order in betterCandidate. ok is false when none is eligible.
-func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, headend.PackedSegments, bool) {
+func bestCandidate(cands map[candidateID]candidatePaths) (bgp.CandidatePath, policySet, bool) {
 	var best bgp.CandidatePath
-	var bestPacked headend.PackedSegments
+	var bestPacked policySet
 	found := false
 	for _, paths := range cands {
 		c := paths.selected()
 		if c.NotForThisHeadend {
 			continue
 		}
-		packed, err := packCandidateTransport(c)
-		if err != nil || len(packed.Segments) == 0 || len(packed.Segments) >= bpf.MaxSegments {
+		packed, err := packLists(c, nil)
+		if err != nil {
 			continue
 		}
 		if !found || betterCandidate(c, best) {
@@ -844,6 +835,7 @@ type CandidateSnapshot struct {
 	Origin        bgp.Origin
 	Distinguisher uint32
 	Preference    uint32
+	Lists         []SegmentListSnapshot
 	SegmentList   []netip.Addr
 	SegmentMeta   []bgp.SRPolicySegmentMeta
 	Active        bool
@@ -872,6 +864,7 @@ func (t *srPolicyTable) list() []SRPolicySnapshot {
 				Origin:              cp.Origin,
 				Distinguisher:       cp.Distinguisher,
 				Preference:          cp.Preference,
+				Lists:               snapshotLists(cp, hasActive && cid == active),
 				SegmentList:         slices.Clone(cp.SegmentList),
 				SegmentMeta:         slices.Clone(cp.SegmentMeta),
 				Active:              hasActive && cid == active,
@@ -900,8 +893,8 @@ func (st *policyState) written() (candidateID, bool) {
 		if cp.NotForThisHeadend {
 			return cp, false
 		}
-		packed, err := packCandidateTransport(cp)
-		return cp, err == nil && slices.Equal(packed.Segments, st.installed) && packed.Fold == st.fold
+		packed, err := packLists(cp, nil)
+		return cp, err == nil && packed.matches(st.installed)
 	}
 	if paths, ok := st.candidates[st.installedFrom]; ok {
 		if _, match := holds(paths); match {

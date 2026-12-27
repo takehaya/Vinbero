@@ -450,9 +450,10 @@ preference を比べる前に、`LLGR_STALE` が付いた BGP の candidate よ�
 fresh な candidate 同士で preference が同じなら、plugin よりも LOCAL や BGP を優先します。
 
 apply kind 7 は、この plugin の candidate を一括で置き換えます。
-`PluginSrPolicyCandidate` ごとに 0 以外の color、IPv6 の endpoint、1〜9 個の IPv6 SID からなる list を 1 本指定します。
+`PluginSrPolicyCandidate` ごとに 0 以外の color、IPv6 の endpoint、1〜9 個の IPv6 SID からなる list を 1 本以上指定します。
 endpoint と SID には global scope の unicast address を使います。
-key の重複、list の形式の誤り、scope 外の値、plugin ごとの quota 超過があると、host は宣言全体を拒否します。
+使える list の先頭 16 本に `weight` の比で flow を振り分けます (0 は既定値の 1)。
+key の重複、使える list のない candidate、scope 外の値、plugin ごとの quota 超過があると、host は宣言全体を拒否します。
 空の集合で全件を撤去できます。
 trap からの復旧で instance を作り直すときは、最後に受け入れた集合を残して replay します。
 同じ名前で登録し直すと、新しい scope に収まる candidate は、新しい登録の宣言を初めて受け入れるか、引継ぎの期限が来るまで残します。

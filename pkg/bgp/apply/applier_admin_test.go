@@ -292,8 +292,8 @@ type policyWrite struct {
 	transport []netip.Addr
 }
 
-func (d *policyRecordingDP) UpsertSRPolicyWithFold(id uint32, transport []netip.Addr, fold bpf.PolicyFold) error {
-	d.upserts = append(d.upserts, policyWrite{id: id, transport: slices.Clone(transport)})
+func (d *policyRecordingDP) UpsertSRPolicyLists(id uint32, lists []bpf.PolicyList) error {
+	d.upserts = append(d.upserts, policyWrite{id: id, transport: slices.Clone(lists[0].Segments)})
 	return nil
 }
 

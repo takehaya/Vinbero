@@ -362,3 +362,20 @@ func TestZeroCostReturn(t *testing.T) {
 		t.Fatalf("return link is not a second path: %v", got)
 	}
 }
+
+func TestWeightedPolicyMetrics(t *testing.T) {
+	nodes := routers(3)
+	a, b, d := nodes[0], nodes[1], nodes[2]
+	connect(a, b, 1, 1, 0, "")
+	connect(b, d, 1, 1, 0, "")
+	connect(a, d, 1, 5, 8, "")
+	c := Controller{log: func(cplane.LogLevel, string) {}, intents: []intent{{Metric: "igp", Weights: []uint32{1, 3}, Endpoint: d.sid}}}
+	c.compute(nodes, a, destinations{netip.PrefixFrom(d.sid, 128): d})
+	if len(c.wanted) != 1 || len(c.wanted[0].Lists) != 2 {
+		t.Fatal(c.wanted)
+	}
+	ls := c.wanted[0].Lists
+	if ls[0].Weight != 1 || ls[1].Weight != 3 || len(ls[0].Segments) != 1 || len(ls[1].Segments) != 2 {
+		t.Fatal(ls)
+	}
+}

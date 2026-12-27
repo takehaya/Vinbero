@@ -455,8 +455,9 @@ Before comparing preference, Vinbero favors a fresh candidate over a BGP candida
 Among fresh candidates at equal preference, LOCAL and BGP win over the plugin.
 
 Apply kind 7 replaces this plugin's complete set.
-Each `PluginSrPolicyCandidate` has one nonzero color, one global-scope IPv6 endpoint and exactly one list of 1–9 global-scope IPv6 SIDs.
-A duplicate key, invalid list, scope violation or excess over the per-plugin quota rejects the whole set.
+Each `PluginSrPolicyCandidate` has one nonzero color, one global-scope IPv6 endpoint and one or more lists of 1–9 global-scope IPv6 SIDs.
+The first 16 usable lists share flows according to `weight` (zero defaults to one).
+A duplicate key, a candidate with no usable list, a scope violation or excess over the per-plugin quota rejects the whole set.
 An empty set withdraws all its candidates.
 After a recoverable trap, the same registration keeps its last accepted set through replay.
 If you register a replacement, the host keeps the candidates still in scope until it accepts the replacement's first set or the takeover deadline expires, whichever comes first.

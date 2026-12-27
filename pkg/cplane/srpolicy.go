@@ -23,7 +23,7 @@ const maxPolicySnapshotKeys = 1024
 
 // SRPolicyWriter changes a single candidate, withdrawing it on nil segments.
 type SRPolicyWriter interface {
-	ApplyPluginSRPolicy(bgp.SRPolicyKey, uint32, []netip.Addr, int) error
+	ApplyPluginSRPolicyLists(bgp.SRPolicyKey, uint32, []bgp.WeightedSegmentList, int) error
 }
 
 func (s Scope) hasSRPolicyScope() bool {
@@ -69,7 +69,8 @@ type srCandidate struct {
 	Color      uint32
 	Endpoint   netip.Addr
 	Preference uint32
-	Segments   []netip.Addr
+	Segments   []netip.Addr              // snapshots from single-list hosts
+	Lists      []bgp.WeightedSegmentList `json:",omitempty"`
 }
 
 func (s Scope) allowsCandidate(c srCandidate) bool {
@@ -85,15 +86,41 @@ func (s Scope) allowsCandidate(c srCandidate) bool {
 func (c srCandidate) key() string { return fmt.Sprintf("sr_policy/%d/%s", c.Color, c.Endpoint) }
 
 func (c srCandidate) equal(b srCandidate) bool {
-	return c.Color == b.Color && c.Endpoint == b.Endpoint && c.Preference == b.Preference && slices.Equal(c.Segments, b.Segments)
+	return c.Color == b.Color && c.Endpoint == b.Endpoint && c.Preference == b.Preference && slices.EqualFunc(c.lists(), b.lists(), func(x, y bgp.WeightedSegmentList) bool {
+		return x.Weight == y.Weight && slices.Equal(x.Segments, y.Segments)
+	})
 }
 
 func policyIP(a netip.Addr) bool {
 	return a.Is6() && !a.Is4In6() && a.Zone() == "" && a.IsGlobalUnicast()
 }
 
+func (c srCandidate) lists() []bgp.WeightedSegmentList {
+	return bgp.CandidatePath{SegmentLists: c.Lists, SegmentList: c.Segments}.Lists()
+}
+
 func (c srCandidate) valid() bool {
-	return c.Color != 0 && policyIP(c.Endpoint) && c.Preference != 0 && len(c.Segments) > 0 && len(c.Segments) <= 9 && !slices.ContainsFunc(c.Segments, func(a netip.Addr) bool { return !policyIP(a) })
+	if c.Color == 0 || !policyIP(c.Endpoint) || c.Preference == 0 {
+		return false
+	}
+	usable := false
+	for _, l := range c.lists() {
+		if len(l.SegmentMeta) != 0 {
+			return false
+		}
+		valid := len(l.Segments) > 0 && len(l.Segments) <= 9
+		for _, sid := range l.Segments {
+			if !sid.IsValid() {
+				valid = false
+				continue
+			}
+			if !policyIP(sid) {
+				return false
+			}
+		}
+		usable = usable || valid
+	}
+	return usable
 }
 
 type srSet map[string]srCandidate
@@ -101,17 +128,28 @@ type srSet map[string]srCandidate
 func decodePolicies(items []*v1.PluginSrPolicyCandidate, scope *Scope) (srSet, error) {
 	set := make(srSet, len(items))
 	for _, item := range items {
-		if len(item.GetLists()) != 1 {
-			return nil, fmt.Errorf("SR Policy requires exactly one segment list, got %d", len(item.GetLists()))
+		if len(item.GetLists()) == 0 {
+			return nil, fmt.Errorf("SR Policy requires at least one segment list, got %d", len(item.GetLists()))
 		}
 		c := srCandidate{Color: item.Color, Preference: item.Preference}
 		if c.Preference == 0 {
 			c.Preference = bgp.SRPolicyDefaultPreference
 		}
 		c.Endpoint, _ = netip.ParseAddr(item.Endpoint)
-		for _, raw := range item.Lists[0].GetSegments() {
-			a, _ := netip.ParseAddr(raw)
-			c.Segments = append(c.Segments, a)
+		for _, l := range item.Lists {
+			list := bgp.WeightedSegmentList{Weight: max(1, l.GetWeight())}
+			for _, raw := range l.GetSegments() {
+				a, _ := netip.ParseAddr(raw)
+				if !policyIP(a) {
+					a = netip.Addr{}
+				}
+				list.Segments = append(list.Segments, a)
+			}
+			c.Lists = append(c.Lists, list)
+		}
+		// Preserve the original snapshot shape for single-list guests.
+		if len(c.Lists) == 1 && c.Lists[0].Weight == 1 {
+			c.Segments, c.Lists = c.Lists[0].Segments, nil
 		}
 		if !c.valid() {
 			return nil, fmt.Errorf("invalid SR Policy %d/%q: need a nonzero color, IPv6 endpoint and 1..9 IPv6 SIDs", item.Color, item.Endpoint)
@@ -195,11 +233,11 @@ func (p *PluginOps) declarePoliciesLocked(txn *applyTxn) error {
 
 func (p *PluginOps) changePolicyLocked(s *policyState, c srCandidate, remove bool) error {
 	key := bgp.SRPolicyKey{Color: c.Color, Endpoint: c.Endpoint, Distinguisher: s.id}
-	segs := c.Segments
+	segs := c.lists()
 	if remove {
 		segs = nil
 	}
-	if err := p.policies.writer.ApplyPluginSRPolicy(key, c.Preference, segs, p.policies.pool); err != nil {
+	if err := p.policies.writer.ApplyPluginSRPolicyLists(key, c.Preference, segs, p.policies.pool); err != nil {
 		return err
 	}
 	if remove {

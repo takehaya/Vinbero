@@ -41,7 +41,8 @@ func newFakePolicyMap() *fakePolicyMap {
 	return &fakePolicyMap{current: map[uint32][]netip.Addr{}}
 }
 
-func (f *fakePolicyMap) UpsertSRPolicyWithFold(id uint32, transport []netip.Addr, fold bpf.PolicyFold) error {
+func (f *fakePolicyMap) UpsertSRPolicyLists(id uint32, lists []bpf.PolicyList) error {
+	transport, fold := lists[0].Segments, lists[0].Fold
 	f.upserts = append(f.upserts, upsertCall{fold, id, transport})
 	if f.upsertErr != nil {
 		return f.upsertErr
@@ -557,5 +558,56 @@ func TestPolicyProbeChangesWithoutMapWrite(t *testing.T) {
 	tbl.apply(policy(100, "2001:db8::2", c), testSource, false)
 	if got := target.Transport(); len(got) != 0 || len(fm.upserts) != 1 {
 		t.Fatalf("want a plain echo without another map write, got %v, writes %v", got, fm.upserts)
+	}
+}
+
+func TestWeightedPolicySources(t *testing.T) {
+	for _, origin := range []bgp.Origin{bgp.OriginBGP, bgp.OriginLocal, bgp.OriginPlugin} {
+		tbl, fm := newTestTable()
+		ep := netip.MustParseAddr("2001:db8::1")
+		key := policyKey{7, ep}
+		meta := bgp.SRPolicySegmentMeta{EndpointBehavior: 0x2b, Structure: bgp.SIDStructure{LocatorBlockLen: 32, LocatorNodeLen: 16}}
+		lists := []bgp.WeightedSegmentList{
+			{Segments: slices.Repeat(segs("fd00::a"), 10)},
+			{Segments: segs("fc00:0:1::", "fc00:0:2::"), SegmentMeta: []bgp.SRPolicySegmentMeta{meta, meta}},
+			{Segments: segs("fd00::1"), Weight: 3},
+		}
+		submit := func(ls []bgp.WeightedSegmentList) error {
+			if origin == bgp.OriginPlugin {
+				return (&Applier{srPolicy: tbl}).ApplyPluginSRPolicyLists(bgp.SRPolicyKey{Color: 7, Endpoint: ep}, 100, ls, 1)
+			}
+			c := bgp.CandidatePath{Origin: origin, Preference: 100, SegmentLists: ls, SegmentList: ls[0].Segments}
+			tbl.apply(policy(7, ep.String(), c), testSource, false)
+			return nil
+		}
+		if err := submit(lists); err != nil {
+			t.Fatal(err)
+		}
+		state := tbl.list()[0].Candidates[0]
+		if !state.Active || len(state.Lists) != 3 || state.Lists[0].Installed || state.Lists[0].Reason == "" || !state.Lists[1].Installed || state.Lists[1].Weight != 1 || !state.Lists[2].Installed {
+			t.Fatal(state)
+		}
+		got := tbl.byKey[key].installed
+		if len(got) != 2 || !slices.Equal(got[0].Segments, segs("fc00:0:1:2::")) || got[0].Fold.Offset != 8 || got[1].Weight != 3 {
+			t.Fatal(got)
+		}
+		reordered := []bgp.WeightedSegmentList{lists[2], lists[1], lists[0]}
+		if err := submit(reordered); err != nil || len(fm.upserts) != 1 {
+			t.Fatalf("reorder: %v, writes: %d", err, len(fm.upserts))
+		}
+		changed := slices.Clone(lists)
+		changed[2].Weight = 7
+		fm.upsertErr = errors.New("write failed")
+		err := submit(changed)
+		if (err != nil) != (origin == bgp.OriginPlugin) || tbl.byKey[key].installed[1].Weight != 3 {
+			t.Fatalf("failed publication: %v", err)
+		}
+		if tbl.list()[0].Candidates[0].Active != (origin == bgp.OriginPlugin) {
+			t.Fatal("incorrect active candidate after failed weight update")
+		}
+		fm.upsertErr = nil
+		if err = submit(changed); err != nil || tbl.byKey[key].installed[1].Weight != 7 {
+			t.Fatalf("retry: %v", err)
+		}
 	}
 }

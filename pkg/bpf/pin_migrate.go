@@ -1,6 +1,7 @@
 package bpf
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -276,6 +277,17 @@ func pinMatch(ms *ebpf.MapSpec, old *ebpf.Map) (same, onlyFlag bool) {
 	if ms.Compatible(old) == nil {
 		return true, false
 	}
+	// A legacy policy occupies exactly the first list. The zero tail
+	// selects that list, including pins predating the read-only flag.
+	if ms.Name == "sr_policy_map" && old.ValueSize() == 164 {
+		legacy := ms.Copy()
+		legacy.Type = ebpf.Hash
+		legacy.KeySize = 4
+		legacy.ValueSize = 164
+		legacy.Flags &^= unix.BPF_F_NO_PREALLOC
+		legacy.Flags &^= unix.BPF_F_RDONLY_PROG &^ old.Flags()
+		return false, legacy.Compatible(old) == nil
+	}
 	if ms.Flags&unix.BPF_F_RDONLY_PROG == 0 || old.Flags()&unix.BPF_F_RDONLY_PROG != 0 {
 		return false, false
 	}
@@ -337,14 +349,21 @@ func recreatePinWithHook(ms *ebpf.MapSpec, path string, beforeRename func(tmpPat
 	return nil
 }
 
-// copyMapEntries copies every entry of from into to, which has the same
-// key and value sizes.
+// Legacy SR Policy rows grow a zero tail during migration.
 func copyMapEntries(from, to *ebpf.Map) error {
 	key := make([]byte, from.KeySize())
-	value := make([]byte, from.ValueSize())
+	value := make([]byte, to.ValueSize())
+	if from.ValueSize() > to.ValueSize() {
+		return fmt.Errorf("cannot shrink pinned values")
+	}
+	prefix := value[:from.ValueSize()]
 	it := from.Iterate()
-	for it.Next(&key, &value) {
-		if err := to.Put(key, value); err != nil {
+	for it.Next(&key, &prefix) {
+		var dst any = key
+		if from.Type() == ebpf.Hash && to.Type() == ebpf.LPMTrie {
+			dst = policyMapKey(binary.NativeEndian.Uint32(key))
+		}
+		if err := to.Put(dst, value); err != nil {
 			return fmt.Errorf("copying an entry: %w", err)
 		}
 	}

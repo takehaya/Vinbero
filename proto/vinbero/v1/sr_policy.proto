@@ -48,9 +48,19 @@ message SrPolicySegmentMeta {
   uint32 arg_len = 5; // Argument length in bits
 }
 
+// SrPolicyTransport carries one weighted list. Installed and reason are output only.
+message SrPolicyTransport {
+  repeated string segments = 1;
+  uint32 weight = 2;
+  repeated SrPolicySegmentMeta segment_meta = 3;
+  bool installed = 4;
+  string reason = 5;
+}
+
 // SrPolicyDef is an operator-defined SR Policy candidate path, keyed by
 // {color, endpoint}. Create and Update both upsert it.
 message SrPolicyDef {
+  repeated SrPolicyTransport lists = 8; // Local steering only, mutually exclusive with segments.
   uint32 color = 1; // Color matched by the Color Extended Community.
   string endpoint = 2; // SR Policy endpoint (IPv6), = the egress PE's BGP next hop.
   repeated string segments = 3; // Transport SRv6 SIDs (the route's service SID is appended in the data plane).
@@ -68,6 +78,7 @@ message SrPolicyKey {
 
 // SrPolicyCandidate is one candidate path of a policy as held in the table.
 message SrPolicyCandidate {
+  repeated SrPolicyTransport lists = 10;
   SrPolicyOrigin origin = 1;
   uint32 distinguisher = 2;
   uint32 preference = 3;

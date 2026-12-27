@@ -386,7 +386,7 @@ When a received VPN route carries a color, {color, endpoint} is built from that 
 
 ### policy_id as an indirection
 
-An opaque number called policy_id sits between routes and SR Policies, so neither points at the other directly. One policy_id is allocated per {color, endpoint} and written on the route side (in the encap entry). The list of transport segments lives in an eBPF hash keyed by policy_id (sr_policy_map). The mapping between {color, endpoint} and policy_id, and the set of candidates, are held by the in-process SR Policy table (an in-memory map keyed by {color, endpoint}).
+An opaque number called policy_id sits between routes and SR Policies, so neither points at the other directly. One policy_id is allocated per {color, endpoint} and written on the route side (in the encap entry). The transport lists share one entry in `sr_policy_map`, an LPM trie keyed by all 32 bits of policy_id. The mapping between {color, endpoint} and policy_id, and the set of candidates, are held by the in-process SR Policy table (an in-memory map keyed by {color, endpoint}).
 
 Thanks to this indirection, a change in an SR Policy's content only rewrites one table, and the change reaches every route pointing at that policy_id at once. Route-side entries are left alone.
 
@@ -415,18 +415,17 @@ When sr_policy_map refuses a write (when it is full, for example), the SR Policy
 At forwarding time the headend looks up the transport by policy_id and appends the route's service SID (RFC 9252 §8).
 When the service SID fits in the last [C-SID container](usid.md), they share that entry.
 Routes or policies retained in pinned maps without folding information still use separate entries.
-On downgrade the older headend ignores the extra information.
+On upgrade the daemon copies each old pinned hash entry into the first list of a new trie entry.
+Before downgrading, restore compatible pins and saved state or start cold without them.
 
-A policy with space for a service SID carries a serial number in bytes 4 through 11 of the unused tenth slot.
-Only a potential match needs two more lookups to check that serial around the copy.
-A classic End SID can have the same free bytes as a NEXT container, so the headend must pair the packing information with the right transport.
-If the serial is missing or changes, or the copied block or free space fails validation, XDP sends the service SID as a separate entry.
+XDP reads the [weighted lists](ecmp.md#weighted-segment-lists-in-sr-policy) and their packing information from one publication.
+The kernel retains the old trie node while packets using it finish.
+If a legacy list lacks a fold marker or the copied block or free space fails validation, XDP sends the service SID as a separate entry.
 A missing policy still sends the packet straight to the service SID.
 
 The policy list shown by `vinbero sr-policy list` keeps the original SIDs.
 On the wire, the [C-SID packer](usid.md) may fit more of them into one transport entry after an upgrade.
 A policy update writes the transport and the free space in its last container to `sr_policy_map` together, without rewriting routes.
-Older readers ignore the three reserved bytes, and older writers leave them zero.
 For the effect on liveness probes, see [ECMP](ecmp.md).
 
 ```mermaid

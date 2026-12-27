@@ -74,11 +74,8 @@ func headendDst(e *HeadendEntry) []netip.Addr {
 	return nil
 }
 
-func firstAddr(addrs []netip.Addr) []netip.Addr {
-	if len(addrs) == 0 || !addrs[0].Is6() {
-		return nil
-	}
-	return addrs[:1]
+func policyListCount(p *BpfSrPolicyValue) int {
+	return int(min(max(1, p.Count), uint32(MaxPolicyLists)))
 }
 
 // Only a single NEXT container changes the outer destination. An on-link
@@ -94,7 +91,8 @@ type nextContainer struct {
 	off, kind, block uint8
 }
 
-func singleNext(pol *BpfSrPolicyValue) nextContainer {
+func singleNext(set *BpfSrPolicyValue, i int) nextContainer {
+	pol := &set.Lists[i]
 	if pol.Len != 1 || pol.FoldKindCsid&FoldReplace != 0 ||
 		[8]byte(pol.Segs[MaxSegments-1][4:12]) == [8]byte{} {
 		return nextContainer{}
@@ -129,11 +127,13 @@ func (m *MapOperations) headendDsts(e *HeadendEntry) []netip.Addr {
 		return out
 	}
 	var pol BpfSrPolicyValue
-	if m.objs.SrPolicyMap.Lookup(e.PolicyId, &pol) != nil {
+	if m.objs.SrPolicyMap.Lookup(policyMapKey(e.PolicyId), &pol) != nil {
 		return out
 	}
-	if a := singleNext(&pol).foldedDst(e); a.IsValid() {
-		out = append(out, a)
+	for i := range policyListCount(&pol) {
+		if a := singleNext(&pol, i).foldedDst(e); a.IsValid() {
+			out = append(out, a)
+		}
 	}
 	return out
 }
@@ -175,23 +175,25 @@ func sidPolicyDst(entry *SidFunctionEntry, aux *SidAuxEntry) []netip.Addr {
 
 // Reuse the policy walk for every route and ECMP member in this sweep.
 // Cache just the single NEXT containers that could change the destination.
-func (m *MapOperations) policyDestinations(set map[netip.Addr]struct{}) (map[uint32]nextContainer, error) {
+func (m *MapOperations) policyDestinations(set map[netip.Addr]struct{}) (map[uint32][]nextContainer, error) {
 	if m.objs.SrPolicyMap == nil {
 		return nil, nil
 	}
-	folds := make(map[uint32]nextContainer)
-	var id uint32
+	folds := make(map[uint32][]nextContainer)
+	var id BpfSrPolicyKey
 	var pol BpfSrPolicyValue
 	it := m.objs.SrPolicyMap.Iterate()
 	for it.Next(&id, &pol) {
-		if pol.Len == 0 {
-			continue
-		}
-		if a, ok := segmentDst(pol.Segs[0]); ok {
-			set[a] = struct{}{}
-		}
-		if c := singleNext(&pol); c.off != 0 {
-			folds[id] = c
+		for i := range policyListCount(&pol) {
+			if pol.Lists[i].Len == 0 {
+				continue
+			}
+			if a, ok := segmentDst(pol.Lists[i].Segs[0]); ok {
+				set[a] = struct{}{}
+			}
+			if c := singleNext(&pol, i); c.off != 0 {
+				folds[id.Id] = append(folds[id.Id], c)
+			}
 		}
 	}
 	return folds, it.Err()
@@ -228,8 +230,10 @@ func (m *MapOperations) EncapDestinations() ([]netip.Addr, error) {
 			if !l3 || !canFoldDst(&e) {
 				return
 			}
-			if a := folds[e.PolicyId].foldedDst(&e); a.IsValid() {
-				set[a] = struct{}{}
+			for _, fold := range folds[e.PolicyId] {
+				if a := fold.foldedDst(&e); a.IsValid() {
+					set[a] = struct{}{}
+				}
 			}
 		}); err != nil {
 			errs = append(errs, err)

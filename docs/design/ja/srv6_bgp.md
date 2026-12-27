@@ -386,7 +386,7 @@ JSON で intent を渡し、`sr_policy` を許可すると、指定した admini
 
 ### policy_id という間接参照
 
-経路と SR Policy を直結させず、間に policy_id という不透明な番号を置きます。{color, endpoint} ごとに policy_id を 1 つ割り当て、それを経路側 (encap エントリ) に書きます。transport segment の並びは policy_id を鍵にした eBPF の hash (sr_policy_map) に置きます。{color, endpoint} と policy_id の対応や candidate の集合は、in-process の SR Policy table ({color, endpoint} を鍵にした in-memory の map) が持ちます。
+経路と SR Policy を直結させず、間に policy_id という不透明な番号を置きます。{color, endpoint} ごとに policy_id を 1 つ割り当て、それを経路側 (encap エントリ) に書きます。すべての転送列を、policy_id の 32 bit 全体を鍵とする LPM trie (`sr_policy_map`) の 1 entry に置きます。{color, endpoint} と policy_id の対応や candidate の集合は、in-process の SR Policy table ({color, endpoint} を鍵にした in-memory の map) が持ちます。
 
 この間接参照のおかげで、SR Policy の中身が変わってもテーブル 1 本を書き換えるだけで済み、その policy_id を指すすべての経路に一度に反映されます。経路側のエントリは触りません。
 
@@ -415,19 +415,18 @@ sr_policy_map が書き込みを拒んだとき (満杯のときなど) も、SR
 転送時に policy_id で transport を引き、その末尾に経路の service SID をつなげます (RFC 9252 §8)。
 最後の [C-SID container](usid.md) に service SID が収まる場合は、両者を 1 つの entry に詰めます。
 pin した map に畳み込みの情報がない経路や policy が残っていれば、従来どおり別々の entry を使います。
-旧版に戻すと、旧版は追加の情報を読み飛ばします。
+更新後の起動時に、旧版が pin した hash の各 entry を新しい trie の先頭の list に写します。
+旧版に戻すには、旧版が読める pin と保存済みの状態を復元するか、どちらも使わずに起動します。
 
-service SID を畳み込む余地のある policy には、未使用の 10 番目の slot の先頭から 4〜11 byte 目 (0 起点) に通し番号を記録します。
-畳み込める候補に限り、XDP はコピーの前後に計 2 回、同じ policy を引いて通し番号を確かめます。
-classic End の SID も NEXT の container と同じ位置が 0 になりうるので、詰め方の情報と転送列が同じ書き込みのものかを確かめるためです。
-通し番号がないか途中で変わった場合や、コピーした block や空き領域が条件を満たさない場合は、転送列の後ろに service SID を独立した entry として追加します。
+XDP は [weight 付きの list](ecmp.md#sr-policy-の-weighted-segment-list) とその詰め方を同じ entry から読み取ります。
+更新前の entry を使うパケットの処理が終わるまで、kernel は古い trie の node を残します。
+旧版の list に畳み込みの印がない場合や、コピーした block や空き領域が条件を満たさない場合は、service SID を独立した entry として追加します。
 policy 自体が見つからない場合は、従来どおり service SID に直接送ります。
 
 更新後も `vinbero sr-policy list` には元の SID が並びます。
 パケット上では [C-SID の詰め方](usid.md) が変わり、転送列の 1 entry に入る SID が増える場合があります。
 policy を変更すると、転送列と最後の container の空き位置をまとめて `sr_policy_map` に 1 回書き込みます。
 経路の書き直しはありません。
-予約済みの 3 byte は古い版では読み飛ばし、書くときは 0 を入れます。
 死活監視への影響は [ECMP](ecmp.md) を参照してください。
 
 ```mermaid

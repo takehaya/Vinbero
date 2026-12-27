@@ -89,12 +89,16 @@ The controller uses algorithm 0 End SIDs from SRv6 SID NLRIs.
 At each waypoint it selects the farthest node with a SID whose unique IGP shortest path follows exactly the chosen links.
 If even the next hop cannot be forced by a node SID, for example because of parallel links, it uses the chosen link's algorithm 0 End.X SID.
 The controller skips SIDs shared by multiple nodes or links and End.X SIDs marked as adjacency sets.
-The controller runs Dijkstra at most once per intent and at most once per waypoint, independently of the number of VPN routes.
+To compute a second path, add `"weights": [3, 1]` to the intent.
+The first weight applies to the selected metric and the second to the other metric (IGP or TE), with the same exclusions.
+If both produce the same list or only one path is available, the controller sends one list.
+
+The controller runs Dijkstra at most once per requested metric and at most once per waypoint, independently of the number of VPN routes.
 It reuses the first tree if the intent leaves every reachable IGP cost unchanged.
 
 Check the candidate with preference 90 in `vinbero sr-policy list`.
 If it wins, matching VPN routes use its transport segments before the service SID.
-The plugin logs changes in availability and omits the candidate when a node, path or required SID is missing or the list exceeds the host limit of nine transport segments.
+The plugin logs changes in availability and omits any path missing a node or required SID or exceeding nine transport segments.
 With no active candidate, traffic goes straight to the service SID.
 Replay ends with a full declaration, even for an empty set.
 Live changes are batched until the next tick, which also retries refused or waiting declarations.

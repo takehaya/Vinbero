@@ -555,13 +555,14 @@ enum PluginCSIDFlavor {
 
 message PluginSegmentList {
   repeated string segments = 1;
+  uint32 weight = 2;
 }
 
 message PluginSrPolicyCandidate {
   uint32 color = 1;
   string endpoint = 2;
   uint32 preference = 3;
-  // Exactly one list of 1..9 IPv6 SIDs.
+  // One or more weighted lists, each with 1..9 IPv6 SIDs.
   repeated PluginSegmentList lists = 4;
 }
 

@@ -159,17 +159,34 @@ Liveness distinguishes "the prober has not reported yet" from "all paths really 
 
 ## Weighted segment lists in SR Policy
 
-A candidate path can hold several Segment Lists, which together form a weighted ECMP set (RFC 9256 2.2). The receiver decodes all of them and puts them, each with its weight, into `CandidatePath.SegmentLists`. Previously only the first one was kept and the rest were discarded.
+The active candidate shares flows across its usable segment lists in proportion to their weights (RFC 9256 §2.11).
+For example, weights 1 and 3 give the first list about a quarter of the flows.
+An omitted BGP Weight sub-TLV defaults to 1 (RFC 9256 §2.2).
+RFC 9830 §2.4.4.1 makes the sub-TLV optional and rejects an explicit zero on the wire.
+For local and plugin input, zero means the default.
 
-When there is no Weight sub-TLV, the lists are treated as equal shares, because RFC 9256 sets the default value to 1.
+Use `--segments` for one list or repeat `--list` for weighted local steering.
+The following policy sends about three quarters of its flows through two transport SIDs.
 
-When there is a Weight sub-TLV with the value 0, that list is dropped. Leaving the weight out and an explicit 0 are different things, and treating them as the same would override the advertiser's intent. RFC 9256 defines a segment list with weight 0 as invalid, and an explicit 0 is the sender saying that it takes the list out of the ECMP set. Reading it as the default would bring back a list the sender disabled, and if that list came first it would become the list that actually gets programmed.
+```sh
+vinbero sr-policy create --color 100 --endpoint 2001:db8::7 \
+  --list 1@fd00::1 --list 3@fd00::2+fd00::3
+vinbero sr-policy list
+```
 
-A broken list causes only that list to be dropped. Under the assumption that there was only one list, making the whole candidate ineligible when it was broken was the right call: steering to a route built from a list that could not be read is more dangerous than steering to a lower-preference alternative. When there are several lists, the others are independent descriptions toward the same endpoint, so dropping all of them over one broken list would throw away a policy that is still usable. A candidate with no usable list becomes ineligible, as before.
+`WEIGHT` and `INSTALLED` show the effective share and installation status of each list.
+`INVALID_LISTS` explains exclusions, including BGP segments the host cannot resolve.
+Vinbero packs each transport separately, leaving room for the service SID after up to nine packed entries.
+It uses the first 16 usable lists, logging a warning for excess lists.
+A candidate with no usable list cannot win.
+The weighted form does not support `--advertise`.
 
-A list that points to no segment at all is also dropped as unusable. Treating an empty list as valid would install a policy that encapsulates toward nowhere.
-
-For now, only the first list is programmed. Weighted selection on the data plane side is a later change.
+XDP selects a live VPN or headend group member first.
+For a member with a policy, one lookup returns all its transports and fold boundaries.
+With multiple lists, XDP uses the existing inner flow hash to select a weighted interval in the full 32-bit range.
+Reordering the same installed lists and weights leaves flows in place.
+The FIB checks the resulting packet length against the route MTU.
+The PE probe follows the first usable list in input order and does not measure the other lists separately.
 
 ## Decoding EVPN RT1
 
@@ -250,5 +267,5 @@ The probe destination is the PE's loopback, not the service SID (under the locat
 ## Limitations and future work
 
 - The values of `mup_uplink_v4/v6_map` are also `headend_entry`, but they are looked up inside the behavior program and do not go through group resolution. `CreateMupUplinkV4/V6` forces `group_id` to 0 when writing.
-- For weighted segment lists in SR Policy, decoding on the receive side is done (see above). The data plane side will be extended by adding a group_id to `sr_policy_value` and selecting with `tailcall_ctx.flow_hash`. This is why flow_hash was put into tailcall_ctx ahead of time.
+
 - The hash seed is fixed. Path selection only needs to be stable per flow within a node, and a fixed seed makes BPF_PROG_TEST_RUN tests reproducible.

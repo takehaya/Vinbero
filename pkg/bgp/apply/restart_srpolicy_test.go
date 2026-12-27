@@ -32,10 +32,10 @@ func newSRPolicyGRDP() *srPolicyGRDP {
 	}
 }
 
-func (d *srPolicyGRDP) UpsertSRPolicyWithFold(id uint32, tr []netip.Addr, fold bpf.PolicyFold) error {
+func (d *srPolicyGRDP) UpsertSRPolicyLists(id uint32, lists []bpf.PolicyList) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.policies[id] = slices.Clone(tr)
+	d.policies[id] = slices.Clone(lists[0].Segments)
 	return nil
 }
 

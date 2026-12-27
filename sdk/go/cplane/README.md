@@ -335,7 +335,10 @@ if !cplane.Accepted(err) {
 
 Read `SRPolicyColors`, `SRPolicyEndpoints` and `SRPolicyMaxPreference` from `Grants`.
 A zero preference selects 100.
-Each candidate has one unweighted list of 1–9 SIDs.
+For multiple transports set `Lists` to a slice of `cplane.SegmentList` and leave `Segments` empty on the candidate.
+Each list takes 1–9 IPv6 SIDs in `Segments` and a relative `Weight` (zero defaults to one).
+The first 16 usable lists share flows by weight.
+Older hosts that accept only a single list reject multi-list declarations.
 The client returns `ErrNoSRPolicy` before opening a transaction when the host lacks `FeatureSRPolicy` (2048).
 Use `ApplySRPolicies(nil)` to withdraw the entire set.
 When testing with `cplaneharness`, include `sr_policy` in `Options.Capabilities` and set the color and endpoint grants in `Options.Scope`.

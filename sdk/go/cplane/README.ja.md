@@ -326,7 +326,10 @@ if !cplane.Accepted(err) {
 
 `Grants` から `SRPolicyColors`、`SRPolicyEndpoints`、`SRPolicyMaxPreference` を読み取れます。
 preference に 0 を指定すると 100 になります。
-candidate には重みを付けず、1〜9 個の SID からなる list を 1 本だけ指定します。
+複数の転送列を指定するには、candidate の `Segments` を空にして `Lists` に `cplane.SegmentList` の slice を渡します。
+各 list の `Segments` に 1〜9 個の IPv6 SID を、`Weight` に重みを指定します (0 は既定値の 1)。
+使える list の先頭 16 本に重みの比で flow を振り分けます。
+list を 1 本しか扱えない旧版の host は複数の list を含む宣言を拒否します。
 host が `FeatureSRPolicy` (2048) に対応していなければ、client は transaction を開く前に `ErrNoSRPolicy` を返します。
 `ApplySRPolicies(nil)` で全件を撤去できます。
 `cplaneharness` でテストするには、`Options.Capabilities` に `sr_policy` を加え、`Options.Scope` に許可する color と endpoint を指定します。

@@ -313,3 +313,34 @@ func TestSrPolicyServer_ListTranslatesSnapshot(t *testing.T) {
 		t.Errorf("invalid_segment_lists = %q, want %q", got, want)
 	}
 }
+
+func TestWeightedPolicyRecord(t *testing.T) {
+	def := &v1.SrPolicyDef{Endpoint: "2001:db8::1", Color: 7, Lists: []*v1.SrPolicyTransport{
+		{Segments: slices.Repeat([]string{"fd00::1"}, 10)},
+		{Segments: []string{"fd00::2"}, Weight: 3},
+	}}
+	p, err := protoToLocalSRPolicy(def)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := managedSrPolicyFromPolicy(p, 0, false)
+	restored, err := localSRPolicyFromRecord(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lists := restored.Candidates[0].Lists()
+	if len(lists) != 2 || len(lists[0].Segments) != 10 || lists[0].Weight != 1 || lists[1].Weight != 3 {
+		t.Fatal(lists)
+	}
+	out := snapshotToProto(&apply.SRPolicySnapshot{Candidates: []apply.CandidateSnapshot{{Active: true, Lists: []apply.SegmentListSnapshot{
+		{WeightedSegmentList: lists[0], Reason: "too long"}, {WeightedSegmentList: lists[1], Installed: true},
+	}}}})
+	got := out.Candidates[0].Lists
+	if len(got) != 2 || got[0].Installed || got[0].Reason == "" || !got[1].Installed || got[1].Weight != 3 {
+		t.Fatal(got)
+	}
+	def.Advertise = true
+	if _, err = protoToLocalSRPolicy(def); err == nil {
+		t.Fatal("advertised weighted policy")
+	}
+}
