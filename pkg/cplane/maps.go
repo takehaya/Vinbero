@@ -184,12 +184,13 @@ type mapState struct {
 // mapOwner belongs to the registration name, protected by applyMu. A
 // successful pass shares its immutable result with the declaration.
 type mapOwner struct {
-	saved    MapOrder
-	tables   map[string]*mapState
-	order    []string
-	retry    time.Time
-	backoff  time.Duration
-	problems issues
+	adopted, reducing bool
+	saved             MapOrder
+	tables            map[string]*mapState
+	order             []string
+	retry             time.Time
+	backoff           time.Duration
+	problems          issues
 }
 
 func (p *PluginOps) declareMapsLocked(t *applyTxn) error {
@@ -316,6 +317,11 @@ func (s *mapOwner) apply(changes map[string]mapDiff) (string, error) {
 
 func (p *PluginOps) applyMapsLocked(s *mapOwner, changes map[string]mapDiff) (string, error) {
 	q := p.quotas.MaxMapEntries
+	if s.reducing {
+		// Until the prune succeeds a restart must still recognize the
+		// lower quota, even if the dependency order has changed.
+		q = s.saved.Quota
+	}
 	if len(s.order) > 0 && (!slices.Equal(s.saved.Names, s.order) || s.saved.Quota != q) {
 		order := MapOrder{Names: slices.Clone(s.order), Quota: q}
 		if err := p.mapBook.registry.SaveMapOrder(p.policyName, order); err != nil {
@@ -356,6 +362,7 @@ func (p *PluginOps) reconcileMapsLocked(s *mapOwner) error {
 	s.problems = nil
 	s.retry = time.Time{}
 	if err == nil {
+		s.reducing = false
 		s.backoff = 0
 	} else {
 		s.problems = s.pendingIssues(id)

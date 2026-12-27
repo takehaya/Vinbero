@@ -136,7 +136,11 @@ func (m *Manager) takeMaps(p *plugin) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	retain := p.firstStart && m.awaitsRestartDecision()
+	// The registration may already have started when reading a pin
+	// failed. A retry is still the first adoption of the map contents.
+	previous := b.owners[p.name]
+	first := previous == nil || !previous.adopted
+	retain := first && m.awaitsRestartDecision()
 	defer m.settleRestartDecision(p)
 	m.applyMu.Lock()
 	defer m.applyMu.Unlock()
@@ -151,7 +155,7 @@ func (m *Manager) takeMaps(p *plugin) error {
 		}
 		// Without a restart hold, let the first declaration replace the
 		// pinned entries immediately. Until then bound silence as on upgrade.
-		if p.firstStart && !retain {
+		if first && !retain {
 			t.declared = t.current
 		}
 		if len(t.declared) > 0 && t.inherited.IsZero() {
@@ -164,7 +168,9 @@ func (m *Manager) takeMaps(p *plugin) error {
 			t.held = nil
 		}
 		held = 0
+		s.reducing = true
 	}
+	s.adopted = true
 	if len(ops.mapHandles) == 0 {
 		return nil
 	}

@@ -24,6 +24,7 @@ const (
 )
 
 type testMaps struct {
+	failRead    string
 	saved       MapOrder
 	failRelease string
 	dispatch    *fakeHeadendOps
@@ -81,7 +82,12 @@ func (f *testMaps) OwnerMaps(owner string) []string {
 func (f *testMap) Shape() bpf.PluginMapShape {
 	return bpf.PluginMapShape{Type: ebpf.Hash, KeySize: 1, ValueSize: 1, MaxEntries: 10}
 }
-func (f *testMap) Snapshot() (map[string]string, error) { return maps.Clone(f.live), nil }
+func (f *testMap) Snapshot() (map[string]string, error) {
+	if f.failRead == f.name {
+		return nil, errors.New("snapshot failure")
+	}
+	return maps.Clone(f.live), nil
+}
 func (f *testMap) Write(add map[string]string, del []string) error {
 	if len(add) != 0 {
 		f.log = append(f.log, "+"+f.name)
@@ -540,5 +546,43 @@ func TestMapRetryDuringStrictCleanup(t *testing.T) {
 	clearDeleteFailure(f.dispatch)
 	if err := p.cleanupInput(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMapRetryAdoption(t *testing.T) {
+	for _, gr := range []bool{false, true} {
+		m, f, r := mapManager(t, gr)
+		a := f.tables[backends]
+		a.owner, a.live["a"] = r.Name, "1"
+		f.failRead = backends
+		if m.Register(context.Background(), r) == nil {
+			t.Fatal("ignored failed read")
+		}
+		f.failRead = ""
+		p := policyRegister(t, m, r)
+		if len(f.log) != 0 || a.live["a"] != "1" {
+			t.Fatal("retry discarded pinned entries")
+		}
+		if err := declareMaps(p, entry(backends, "a", "2")); err != nil || (a.live["a"] == "1") != gr {
+			t.Fatalf("wrong hold after retry: %v %v", err, f.log)
+		}
+	}
+}
+
+func TestMapRetryReducedQuota(t *testing.T) {
+	m, f, r := mapManager(t, true)
+	a := f.tables[backends]
+	a.owner = r.Name
+	a.live = rows{"a": "1", "b": "2", "c": "3"}
+	f.saved = MapOrder{Names: r.Scope.Maps, Quota: 3}
+	f.fail = backends
+	policyRegister(t, m, r)
+	m.Close(context.Background())
+	next, f2, r2 := mapManager(t, true)
+	a2 := f2.tables[backends]
+	a2.owner, a2.live, f2.saved = a.owner, maps.Clone(a.live), f.saved
+	policyRegister(t, next, r2)
+	if len(a.live) != 3 || len(a2.live) != 0 {
+		t.Fatalf("restart protected an over-quota set: %v %v", a.live, a2.live)
 	}
 }
