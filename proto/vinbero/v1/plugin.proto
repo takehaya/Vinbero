@@ -293,6 +293,10 @@ message CplanePluginScope {
   // OpaqueFamilies are the operator-defined opaque BGP family names
   // (configured under bgp.global.opaque_families) this plugin may originate.
   repeated string opaque_families = 9;
+  // Node-wide decimal colors or inclusive ranges (e.g. 100-199).
+  repeated string sr_policy_colors = 10;
+  repeated string sr_policy_endpoints = 11;
+  uint32 sr_policy_max_preference = 12; // Zero selects the default of 100.
 }
 
 message CplanePluginRegisterResponse {

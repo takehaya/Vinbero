@@ -152,6 +152,9 @@ func statsAliasManager(t *testing.T) (*Manager, *delegationRecorder, *serviceFak
 	reg.Scope.PrefixSIDSubSubTLVs = []uint32{200}
 	reg.Scope.LargeCommunityAdmins = []uint32{65000}
 	reg.Scope.OpaqueFamilies = []string{"custom"}
+	reg.Scope.SRPolicyColors = []string{"128-130"}
+	reg.Scope.SRPolicyEndpoints = []string{"2001:db8::/64"}
+	reg.Scope.SRPolicyMaxPreference = 120
 	if err := m.Register(context.Background(), reg); err != nil {
 		t.Fatal(err)
 	}

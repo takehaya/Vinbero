@@ -18,19 +18,21 @@ const (
 )
 
 const (
-	Binding    Reason = 1
-	Locator    Reason = 2
-	SID        Reason = 3
-	Lease      Reason = 4
-	Forwarding Reason = 5
-	Hold       Reason = 6
-	Encoding   Reason = 7
-	Advertise  Reason = 8
-	Withdraw   Reason = 9
-	VRFCap     Reason = 10
-	SharedKey  Reason = 11
-	Apply      Reason = 12
-	GroupSize  Reason = 13
+	Binding        Reason = 1
+	Locator        Reason = 2
+	SID            Reason = 3
+	Lease          Reason = 4
+	Forwarding     Reason = 5
+	Hold           Reason = 6
+	Encoding       Reason = 7
+	Advertise      Reason = 8
+	Withdraw       Reason = 9
+	VRFCap         Reason = 10
+	SharedKey      Reason = 11
+	Apply          Reason = 12
+	GroupSize      Reason = 13
+	Capacity       Reason = 14
+	NotInstallable Reason = 15
 )
 
 type ItemStatus struct {

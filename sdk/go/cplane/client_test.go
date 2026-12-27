@@ -200,3 +200,24 @@ func TestOpaqueAdvertisementNeedsAndUsesTheHostFeature(t *testing.T) {
 		t.Fatalf("chunk = %v, want %v", &chunk, want)
 	}
 }
+
+func TestSRPolicyFeatureAndWire(t *testing.T) {
+	h := &recordingHost{}
+	c := cplane.Client{Host: featureRecordingHost{h, cplane.FeatureLocalSIDCSID}}
+	if err := c.ApplySRPolicies(nil); !errors.Is(err, cplane.ErrNoSRPolicy) || h.begins != 0 {
+		t.Fatalf("old host: %v, begins %d", err, h.begins)
+	}
+	c.Host = featureRecordingHost{h, cplane.FeatureSRPolicy}
+	e := cplane.SRPolicyCandidate{Color: 11, Endpoint: "2001:db8::1", Preference: 90, Segments: []string{"fd00::1", "fd00::2"}}
+	if err := c.ApplySRPolicies([]cplane.SRPolicyCandidate{e}); err != nil {
+		t.Fatal(err)
+	}
+	var chunk v1.PluginApplyChunk
+	if h.kind != 7 || len(h.chunks) != 1 || proto.Unmarshal(h.chunks[0], &chunk) != nil || len(chunk.SrPolicies) != 1 {
+		t.Fatal(h)
+	}
+	got := chunk.SrPolicies[0]
+	if got.Endpoint != e.Endpoint || got.Preference != 90 || got.Color != 11 || len(got.Lists) != 1 || got.Lists[0].Segments[1] != "fd00::2" {
+		t.Fatal(got)
+	}
+}

@@ -101,3 +101,48 @@ func TestRecorderNextLocalSIDBehavior(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSRPolicyRecorder(t *testing.T) {
+	r := &recorder{scope: cplane.Scope{SRPolicyColors: []string{"128"}, SRPolicyEndpoints: []string{"2001:db8::/64"}}}
+	kind := uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY)
+	if _, err := r.ApplyBegin(kind); err == nil {
+		t.Fatal("missing sr_policy accepted")
+	}
+	r.caps = wasm.Capabilities{wasm.CapSRPolicy: {}}
+	put := func(g uint64, color uint32) error {
+		chunk, err := proto.Marshal(&v1.PluginApplyChunk{SrPolicies: []*v1.PluginSrPolicyCandidate{{
+			Color: color, Endpoint: "2001:db8::1", Lists: []*v1.PluginSegmentList{{Segments: []string{"fd00::1"}}},
+		}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r.ApplyPut(g, chunk)
+	}
+	for _, action := range []string{"valid", "scope", "duplicate", "oversized"} {
+		g, err := r.ApplyBegin(kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := put(g, 128); err != nil {
+			t.Fatal(err)
+		}
+		switch action {
+		case "scope":
+			if err := put(g, 129); err == nil {
+				t.Fatal("out-of-scope color accepted")
+			}
+		case "duplicate":
+			if err := put(g, 128); err != nil {
+				t.Fatal(err)
+			}
+		case "oversized":
+			r.RefusePut(g, "over buffer limit")
+		}
+		if err := r.ApplyCommit(g); (err == nil) != (action == "valid") {
+			t.Fatalf("commit %s: %v", action, err)
+		}
+	}
+	if len(r.committed) != 1 || r.committed[0].SRPolicies[0].Color != 128 {
+		t.Fatalf("recorded %v", r.committed)
+	}
+}

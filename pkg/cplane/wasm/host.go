@@ -275,8 +275,14 @@ func (i *Instance) hostApplyPut(ctx context.Context, mod api.Module, generation 
 	if generation <= 0 || ctx.Err() != nil {
 		return StatusInvalid
 	}
-	if length < 0 {
+	invalid := func() int32 {
+		if r, ok := i.ops.(PutRefuser); ok {
+			r.RefusePut(uint64(generation), "invalid apply_put buffer")
+		}
 		return StatusInvalid
+	}
+	if length < 0 {
+		return invalid()
 	}
 	if int(length) > i.limits.MaxBufferBytes {
 		RefusePut(i.ops, &i.applyLog, i.logger, uint64(generation), int(length), i.limits.MaxBufferBytes)
@@ -286,7 +292,7 @@ func (i *Instance) hostApplyPut(ctx context.Context, mod api.Module, generation 
 	if length > 0 {
 		raw, ok := mod.Memory().Read(uint32(ptr), uint32(length))
 		if !ok {
-			return StatusInvalid
+			return invalid()
 		}
 		// Copy: the transaction outlives this call, and linear memory
 		// moves when the guest grows it.

@@ -18,6 +18,7 @@ The table below groups resources by what they come back from after a restart. Ro
 | L2 headend circuits (`hl2 create`) and ESIs | `state.json` | Restored before deciding whether to close VRF tables and before XDP attach ([L2 headend circuits](#l2-headend-circuits)) |
 | Ethernet Segments (`es create`, `es df-set` / `df-clear`) | `state.json` | Restored before the circuits and before XDP attach ([Ethernet Segment](#ethernet-segment)) |
 | cplane plugin modules, SID names and allocations | cplane store (when enabled) | Reservations are restored before locator registration. If a re-declaration matches the pinned entry, the entry is kept and only the grant is written; one that changes the locator, argument length or decap VRF moves the SID to a new address while the old one, if still pinned as recorded, drains; otherwise the entry is recreated |
+| Plugin SR Policy candidates | `<name>.srpolicy` in the cplane store | Graceful restart restores the segment lists, preferences and owner distinguisher before adding neighbors. A cold start uses fresh declarations. |
 | Auto-advertised service SIDs (End.DT4 / DT6 / DT2U / DT2M) and their advertisements | `state.json` + binding / locator | At startup, the SIDs saved in `service_sids` are reused for the same VRF / bridge domain and locator (with or without `pin_maps` or `graceful_restart`) ([Auto-advertise service SIDs](#auto-advertise-service-sids)) |
 | SID functions / aux (`sid create`), SID owners, SID holds | `pin_maps` | At startup and on `locator create` at runtime, the functions of the canonical SIDs of pinned / existing entries are marked in use again in the locator's allocator ([Locator](#locator)). Each held address is held again for the whole `sid_hold_time_sec` ([configuration.md](configuration.md#settingssid_hold_time_sec)) |
 | Headend v4 / v6 (`hv4` / `hv6 create`) | `pin_maps` | Entries written by the BGP applier are deleted from all VRFs at startup, with or without BGP ([vrf.md](vrf.md#removing-bgp-entries-at-startup)). In a `graceful_restart` start with BGP enabled, VPN entries of the same ASN are kept, and only those whose routes were not received again are deleted later ([Graceful restart](#graceful-restart)) |
@@ -571,6 +572,24 @@ XDP and TC (TCX) programs are attached with bpf_link.
 - If another process has XDP attached, the attach fails. Remove it with `ip link set dev <iface> xdp off` before starting
 
 Devices attached at runtime with `vinbero device attach` are recorded in `devices` in `state.json` and attached again at the next startup. Entries whose interface is gone are dropped without stopping startup. For details, see [device_attach.md](device_attach.md).
+
+## Plugin SR Policy candidates
+
+A registration with SR Policy grants uses manifest version 5.
+The host saves installed candidates when they change.
+If a write fails during graceful restart, the host keeps the valid candidate on disk until the hold ends or the grant is revoked.
+If a reduced quota no longer covers the stored set, or the set is invalid or outside the grant, the host skips it and starts the plugin.
+The plugin can submit a new set.
+
+With graceful restart, the host puts valid candidates back into the SR Policy table before the sweep of old policy IDs.
+For each restored key it defers changes until the first complete replay begun after the restart decision or five seconds after the decision, whichever comes first.
+New keys can take effect immediately if there is room in both the table and the snapshot.
+The snapshot holds up to 1,024 keys per plugin, including restored keys still awaiting a write. At that limit, new keys wait for capacity.
+While old and new keys coexist, the installed count can temporarily exceed the per-plugin quota.
+If the daemon restarts again during this hold, it can restore both sets under the same quota.
+Replacing the registration preserves this hold within the new scope.
+Revoking the grant or unregistering the plugin removes its candidates immediately and reports a failed removal.
+
 
 ## Plugin registration
 
