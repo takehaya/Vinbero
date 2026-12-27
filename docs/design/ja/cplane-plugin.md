@@ -361,6 +361,36 @@ apply は transaction ではありません。BPF map に複数 entry を atomic
 積むための staging の単位で、commit までは何も適用されないという意味です。
 map への適用が atomic だという意味ではありません。
 
+### color で transport path を選ぶ
+
+`SR_POLICY` を使うと、VPN 経路の処理を組み込みの applier に任せたまま、transport SID を選べます。
+たとえば [color-steer](../../../sdk/examples/cplane-color-steer/README.ja.md) は IPv6 の locator から color 128 の candidate を作ります。
+経路の next hop と candidate の endpoint が一致すると、その経路が選択の対象になります。
+全 VRF が同じ table を引くため、plugin に渡す color は node 全体で予約します。
+
+`sr_policy` を許可し、`--sr-policy-color` に 0 以外の数値か両端を含む範囲（例 `100-199`）、`--sr-policy-endpoint` に IPv6 prefix を指定します。
+どちらも複数指定できます。
+preference とその上限の既定値はともに 100 です。
+plugin を既定の LOCAL candidate より優先してよい場合に限り、`--sr-policy-max-preference` を 100 より大きくします。
+preference を比べる前に、`LLGR_STALE` が付いた BGP の candidate よりも fresh な candidate を優先します。
+fresh な candidate 同士で preference が同じなら、plugin よりも LOCAL や BGP を優先します。
+
+apply kind 7 は、この plugin の candidate を一括で置き換えます。
+`PluginSrPolicyCandidate` ごとに 0 以外の color、IPv6 の endpoint、1〜9 個の IPv6 SID からなる list を 1 本指定します。
+endpoint と SID には global scope の unicast address を使います。
+key の重複、list の形式の誤り、scope 外の値、plugin ごとの quota 超過があると、host は宣言全体を拒否します。
+空の集合で全件を撤去できます。
+trap からの復旧で instance を作り直すときは、最後に受け入れた集合を残して replay します。
+同じ名前で登録し直すと、新しい scope に収まる candidate は、新しい登録の宣言を初めて受け入れるか、引継ぎの期限が来るまで残します。
+同じ集合を宣言しても map は書き直しません。宣言を拒否した場合、期限は変わりません。
+入力の喪失に伴う掃除や登録の解除では candidate を撤去します。
+再起動時の保留は[永続化](persistence.md)を参照してください。
+
+host は撤去の失敗を含む未完了の変更を `sr_policy/128/2001:db8:ffff::2` のような key で `self` に通知します。
+最初は 1 秒後に再試行し、その後は 60 秒を上限に間隔を倍にします。
+選択に負けた candidate も table に入っているため、未完了の通知はありません。
+
+
 ### headend の差分適用
 
 headend の宣言は、共有の headend reconciler が owner と family ごとに持つ
@@ -803,13 +833,15 @@ replay が届く前の group は trap の時点から影響を受けたものと
 挙げない出力の削除が一時的に失敗しても、instance は再起動し、公開の前に削除を
 再試行します。再起動回数が上限を超えて plugin が停止するときは、厳格な喪失として
 すべての出力を消し、停止の原因になった失敗を入力障害として記録します。`STRICT`
-では、最初の trap からすべての出力を消します。
+では、最初の trap で group を含むすべての出力を消します。
+ただし、どの設定でも SR Policy は登録ごとに宣言を保持するため、instance を作り直すだけなら残します。
 
 登録の更新では、`KEEP`、`REMOVE`、`STRICT` のいずれも、新しい instance が前の
 instance の出力を引き継ぐか、新しい instance が宣言し終えるまで host が前の出力を
 残します ([動いている plugin の再登録](#動いている-plugin-の再登録))。判定の時点で、
 前の instance に、回復していない入力の喪失、trap、終わっていない削除のどれかが
-あれば、新しい instance は出力を全部消します。
+あれば、新しい instance は前の出力を消します。
+ただし、復旧できる trap だけなら登録の宣言は有効なので、SR Policy は新しい宣言を受け入れるか引継ぎの期限が来るまで残します。
 出力を group ごと引き継いだときは、判定の後で前の instance に届いた drop や trap や
 未実行の配送を、その時点で稼働している世代の厳格な入力喪失として扱い、出力を
 全部消します。
@@ -919,7 +951,7 @@ host は input grant の route target を wire 上の値で比べます。たと
 
 - 設定 (byte 単位)、input policy、family、behavior、capability、scope、制限がすべて同じで、
   前の instance が入力の処理と宣言の適用を終えていれば、新しい instance は group とその
-  source を引き継ぎます。この場合、引き継いだ出力に期限はありません。
+  source を引き継ぎます。この group に期限はありません。
 - それ以外では、新しい登録が許す出力を host が残し、そのうちどれが残るかは新しい
   instance の宣言で決まります。設定、scope、capability、behavior、制限のどれかを変えた
   ときが、これに当たります。何も変えなくても、host が前の instance のために受けた event を
@@ -936,6 +968,7 @@ host は input grant の route target を wire 上の値で比べます。たと
 | key を持つ group の headend | すべての group を宣言し終えたという知らせ (`groups_complete`) |
 | composition の headend、MUP uplink、EVPN の entry | composition |
 | 広告 | 広告の集合か composition |
+| SR Policy の candidate | host が受け入れた SR Policy の集合。group を引き継ぐ場合も同じ |
 | local SID | local SID の集合 |
 
 - 新しい instance が宣言しない出力は、最初にそれを残した登録から数えた上限で消します。上限は
@@ -980,10 +1013,10 @@ host は input grant の route target を wire 上の値で比べます。たと
   新しい quota は、新しい instance の宣言に適用します。
 - 新しい instance が出力を宣言する前に入力を失ったときは、`on_input_loss` に従います。`KEEP`
   では広告を withdraw し、ほかの出力は引き続き宣言か上限を待ちます。`REMOVE` と `STRICT` では、
-  すぐに消します。
-- 前の instance に、入力障害、回復していない入力の喪失、replay が終わっていない trap、終わって
-  いない削除のどれかがあるときと、前の instance が停止していたときは、何も残しません。登録の
-  時点で owner の出力をすべて消し、新しい instance の replay で書き直します。
+  すぐに消します。入力の喪失で掃除するときは、どの設定でも SR Policy を撤去します。
+- 前の instance が停止していたときや、入力障害、回復していない入力の喪失、終わっていない削除の
+  いずれかがあるときは、登録時に owner の出力を消し、新しい instance の replay で書き直します。
+  trap からの復旧中も同じですが、SR Policy は登録に属するため、引継ぎの期限まで残します。
 - 新しい instance が引き継ぎの前に停止したときも、何も残しません。登録がエラーを返す前に、その owner の
   出力をすべて消します。消せなかったものは、消えるまでやり直します。
 
@@ -1215,6 +1248,8 @@ binding の RD が変わっても key は変わりません。
 | WAITING | LEASE | 別の owner が経路の key を持っている |
 | WAITING | FORWARDING | composition の転送用 entry を先に書く必要がある |
 | WAITING | HOLD | 別の transaction が済むまで更新を待っている |
+| WAITING | CAPACITY | SR Policy の pool または map に空きがない |
+| FAILED | NOT_INSTALLABLE | SR Policy の書き込みか撤去に失敗した |
 | FAILED | ENCODING | 解決後の経路を encode できない |
 | FAILED | ADVERTISE | BGP が広告を拒否した |
 | FAILED | WITHDRAW | BGP が撤回を拒否した。以前の RD を持つ経路の場合もある |
@@ -1248,6 +1283,7 @@ plugin は登録時に何をしてよいかを宣言し、host はそれが覆�
 |---|---|
 | `headend` | headend の encap entry を宣言する |
 | `advertise` | BGP 経路を originate する |
+| `sr_policy` | (color, endpoint) ごとに candidate を宣言する |
 | `local_sid` | locator から SID を確保し自分の slot に向ける |
 | `mup` | MUP の uplink を宣言する (headend も要る) |
 | `evpn` | EVPN の bridge-domain の転送を宣言する |
@@ -2045,9 +2081,9 @@ guest 自身の code と、その plugin 自身の宣言に対する host の処
 apply を含む) は数え続けるので、map が大きい環境では call budget を map の
 規模に見合う値に上げてください。この停止が無かったときは、host での待ちで
 budget を使い切った plugin が instance を失い、input policy の下ではそれで
-転送も保たれませんでした。trap の後 (前述) と同じく、source を挙げない出力が、
-`STRICT` ではすべての出力が、restart の replay が公開するまで削除されるため
-です。budget が除くのは applyMu の待ちだけです。reconcile の中でほかの lock
+転送も保たれませんでした。trap からの復旧時と同じく、source を挙げない出力を消し、
+`STRICT` では group も消します。SR Policy は登録ごとに宣言を保持するため残ります。
+budget が除くのは applyMu の待ちだけです。reconcile の中でほかの lock
 (built-in の applier と共有する headend の writer など) を待つ時間は数えます。
 applyMu が空いたときに budget が尽きていた commit (待ち始めたちょうどそのときに
 時間が尽きたもの) は、自分では何も適用せず、retry のために保持もされません。
@@ -2223,8 +2259,8 @@ built-in に届きません。
 - 同名での再登録は in-place upgrade です。
   新しい instance は同じ owner tag で始め、保持できる既存状態に対して宣言を収束させます。
   権限を狭めると、対象外の状態を撤去します。input policy を持つ plugin で、登録内容が変わらず
-  group とその source を引き継ぐ場合、出力に期限はありません。それ以外では、引き継げる出力を
-  新しい宣言が適用されるまで残します。上限は 5 秒と T_stale の長いほうです。入力障害から
+  group とその source を引き継ぐ場合、group に期限はありません。SR Policy など、
+  ほかの引き継げる出力は新しい宣言を適用するまで残します。上限は 5 秒と T_stale の長いほうです。入力障害から
   回復していない場合は、replay の前にすべての出力を撤去します。
   条件と、何がいつ消えるかは、[動いている plugin の再登録](#動いている-plugin-の再登録) に述べます。
 - 同名の WASM を byte 単位で同じ module と入力 policy、family、behavior、capability、scope、制限で再登録すると、コンパイル結果を再利用します。

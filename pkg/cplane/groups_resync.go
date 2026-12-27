@@ -58,15 +58,16 @@ func (p *PluginOps) refuseGroupsLocked(reason string) {
 // RefusePut records a put the runtime refused before ApplyPut, as
 // ApplyPut records its own refusals.
 func (p *PluginOps) RefusePut(generation uint64, reason string) {
-	p.refuseGroupsOf(generation, reason)
-}
-
-// refuseGroupsOf records the refusal if generation is an open GROUPS
-// transaction.
-func (p *PluginOps) refuseGroupsOf(generation uint64, reason string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if txn := p.open[generation]; txn != nil && txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
+	txn := p.open[generation]
+	if txn == nil {
+		return
+	}
+	switch txn.kind {
+	case policyKind:
+		txn.policyErr = fmt.Errorf("SR Policy chunk refused: %s", reason)
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS:
 		p.refuseGroupsLocked(reason)
 	}
 }

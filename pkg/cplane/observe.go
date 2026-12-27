@@ -29,6 +29,8 @@ var selfValues = func() map[reason][]byte {
 		fail = v1.PluginItemStatus_STATE_FAILED
 		hide = v1.PluginItemStatus_STATE_SUPPRESSED
 	)
+	add(wait, v1.PluginItemStatus_REASON_CAPACITY, "SR Policy capacity exhausted")
+	add(fail, v1.PluginItemStatus_REASON_NOT_INSTALLABLE, "cannot install SR Policy candidate")
 	add(wait, v1.PluginItemStatus_REASON_BINDING, "VRF binding unavailable")
 	add(wait, v1.PluginItemStatus_REASON_LOCATOR, "locator unavailable")
 	add(wait, v1.PluginItemStatus_REASON_SID, "local SID or layout unavailable")
@@ -68,17 +70,17 @@ func FitSelfEvent(ev *v1.PluginEvent, limit int) int {
 	return 0
 }
 
-// The two parts of the self topic change independently. Only route
+// The parts of the self topic change independently. Only route
 // reconciliation compares the route part, never a tick or a group edit.
 type observations struct {
-	mu            sync.Mutex
-	worker        *worker
-	seq           *atomic.Uint64
-	limit         int
-	routes, kinds issues
-	active, start bool
-	replay        issues
-	pending       map[string]change
+	mu                      sync.Mutex
+	worker                  *worker
+	seq                     *atomic.Uint64
+	limit                   int
+	routes, kinds, policies issues
+	active, start           bool
+	replay                  issues
+	pending                 map[string]change
 
 	// The worker can hold a refused composition while a route pass is
 	// retrying an earlier one. Each reports only its own completed work.
@@ -173,6 +175,7 @@ func (o *observations) next() *v1.PluginEventBatch {
 			o.replay = make(issues, len(o.routes)+len(o.kinds))
 			maps.Copy(o.replay, o.routes)
 			maps.Copy(o.replay, o.kinds)
+			maps.Copy(o.replay, o.policies)
 		}
 		ev.Sequence = o.seq.Add(1)
 		return &v1.PluginEventBatch{Events: []*v1.PluginEvent{ev}}
@@ -261,6 +264,9 @@ func (m *Manager) observeRestart(p *plugin, inst pluginInstance) {
 	}
 	if ops.observations == nil {
 		ops.observations = next
+		if s := ops.policyState(); s != nil {
+			next.policies = s.issues
+		}
 		// An omitted route awaiting withdrawal has no declaration to
 		// count. Rebuild before replay, still honoring each BGP deadline.
 		if ops.gen == genHolds && (ops.edits.scheduled() || ops.waiting.Load()+ops.suppressed.Load() != 0 || ops.withdrawalOwed()) {
