@@ -64,13 +64,13 @@ type Server struct {
 	esWrite   func(esi [bpf.ESILen]byte, write func() error) error
 	esDFWrite func(esi [bpf.ESILen]byte, write func() error) error
 
-	// lifecycleMu makes starting to listen and Shutdown exclude each other:
-	// it guards the three fields below.
+	// lifecycleMu serializes listening and request admission with shutdown.
 	lifecycleMu sync.Mutex
 	server      *http.Server // nil until the server listens
 	listener    net.Listener
-	stopped     bool           // Shutdown was called; the server must not listen any more
-	handlers    sync.WaitGroup // Add under lifecycleMu, only until stopped
+	stopped     bool // no new listener or handler
+	handlers    int
+	drained     chan struct{} // closed by the last handler after shutdown starts
 
 	// replayer runs vpnReplay and the retries; nil when BGP is off.
 	// NewServer makes it, so a Shutdown that comes before or during Setup
@@ -681,9 +681,16 @@ func (s *Server) serveRequest(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}
-	s.handlers.Add(1)
+	s.handlers++
 	s.lifecycleMu.Unlock()
-	defer s.handlers.Done()
+	defer func() {
+		s.lifecycleMu.Lock()
+		s.handlers--
+		if s.handlers == 0 && s.drained != nil {
+			close(s.drained)
+		}
+		s.lifecycleMu.Unlock()
+	}()
 	s.mux.ServeHTTP(w, r)
 }
 
@@ -763,11 +770,17 @@ func closeSilentConns(srv *http.Server, afterFunc func(time.Duration, func()) *t
 // Shutdown gracefully shuts down the server, and ends the retries of failed
 // writes. Once it returns, also with an error, the server does not listen, and
 // a start that has not reached its listen yet fails with http.ErrServerClosed.
-// Connections still open when ctx ends are closed, so no new call arrives on
-// them. Use ShutdownAndWait before releasing resources a running call uses.
+// It waits for active replays even past the HTTP deadline set by ctx.
+// After closing connections it gives handlers up to 5 more seconds to
+// finish writing routes or maps, then warns and returns even if some
+// handlers are still running.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.lifecycleMu.Lock()
 	s.stopped = true
+	if s.handlers > 0 && s.drained == nil {
+		s.drained = make(chan struct{})
+	}
+	drained := s.drained
 	srv, ln := s.server, s.listener
 	s.lifecycleMu.Unlock()
 	for _, r := range []*vpnReplayer{s.replayer, s.unicastReplayer} {
@@ -786,15 +799,19 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if err != nil {
 		_ = srv.Close()
 	}
-	return err
-}
-
-// ShutdownAndWait shuts down the server and waits for every handler to
-// return. The deadline closes connections, but a handler may still be
-// writing routes or maps after its client has gone away.
-func (s *Server) ShutdownAndWait(ctx context.Context) error {
-	err := s.Shutdown(ctx)
-	s.handlers.Wait()
+	if drained != nil {
+		const handlerGracePeriod = 5 * time.Second
+		select {
+		case <-drained:
+		case <-time.After(handlerGracePeriod):
+			s.lifecycleMu.Lock()
+			running := s.handlers
+			s.lifecycleMu.Unlock()
+			if running > 0 {
+				s.logger.Warn("continuing shutdown with handlers still running", zap.Int("handlers", running))
+			}
+		}
+	}
 	return err
 }
 

@@ -968,10 +968,11 @@ func run(cliCtx *cli.Context) error {
 	// Start the RPC server only after the exporter is watching, so a
 	// VrfBgpBind that arrives drives an already-running auto-advertise path
 	// rather than registering a table the watcher has not started yet. The
-	// deferred shutdown runs first on teardown (LIFO), draining the RPCs
-	// before the exporter withdraws (under graceful restart: detaches) and
-	// the BGP session drops. A bind address that cannot be listened on ends
-	// the start: the daemon would otherwise run with no API to change it.
+	// deferred shutdown runs first on teardown (LIFO). After connections
+	// close, RPCs have up to 5 more seconds before the exporter withdraws
+	// (under graceful restart: detaches) and the BGP session drops.
+	// If the listener cannot bind, fail startup so the daemon cannot
+	// run without an API to change its configuration.
 	if err := srv.StartAsync(); err != nil {
 		return fmt.Errorf("start server: %w", err)
 	}
@@ -2710,7 +2711,7 @@ func shutdown(srv *server.Server, lg *zap.Logger) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	if err := srv.ShutdownAndWait(ctx); err != nil {
+	if err := srv.Shutdown(ctx); err != nil {
 		lg.Error("Shutdown error", zap.Error(err))
 		return err
 	}

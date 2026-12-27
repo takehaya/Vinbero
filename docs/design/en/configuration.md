@@ -917,7 +917,8 @@ An HTTP/2 body timeout fails only that request and leaves the connection open.
 
 At shutdown, `vinberod` stops accepting requests and gives HTTP connections up to 10 seconds to finish.
 It waits for any route replay in progress before closing the remaining connections, even if the deadline has passed.
-It then waits for running handlers to return before stopping BGP and closing the maps. A slow replay or handler can delay shutdown beyond 10 seconds.
+After the connections close, `vinberod` waits up to 5 more seconds for handlers to finish before stopping BGP and closing the maps.
+If any handlers are still running, it logs their count in a warning and continues shutdown. These handlers can still write routes or maps during teardown.
 
 `GET /metrics` collects these metrics on each scrape in Prometheus exposition format.
 

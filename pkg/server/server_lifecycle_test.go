@@ -222,11 +222,6 @@ func TestStartAsyncLogsServeFailure(t *testing.T) {
 // A Shutdown whose deadline passes still closes the listener, and closes the
 // connections: no further call arrives on them.
 func TestShutdownDeadlineClosesConnections(t *testing.T) {
-	t.Run("Shutdown", func(t *testing.T) { checkShutdownDeadline(t, false) })
-	t.Run("ShutdownAndWait", func(t *testing.T) { checkShutdownDeadline(t, true) })
-}
-
-func checkShutdownDeadline(t *testing.T, wait bool) {
 	s := newLifecycleServer(zap.NewNop())
 	inHandler, release := make(chan struct{}), make(chan struct{})
 	unblock := sync.OnceFunc(func() { close(release) })
@@ -249,25 +244,14 @@ func checkShutdownDeadline(t *testing.T, wait bool) {
 	waitClosed(t, inHandler)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	stop := s.Shutdown
-	if wait {
-		stop = s.ShutdownAndWait
-	}
 	done := make(chan error, 1)
-	go func() { done <- stop(ctx) }()
+	go func() { done <- s.Shutdown(ctx) }()
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("read on a connection left open at the deadline = %v, want it closed", err)
 	}
 	requireNotListening(t, "after the deadline")
-	if wait {
-		select {
-		case err := <-done:
-			t.Fatalf("ShutdownAndWait returned %v while a handler was still running", err)
-		case <-time.After(50 * time.Millisecond):
-		}
-		unblock()
-	}
+	unblock()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.DeadlineExceeded) {
@@ -298,7 +282,7 @@ func TestShutdownDrainsHandlersBeforeTeardown(t *testing.T) {
 		go srv.Handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/block", nil))
 		<-started
 		done := make(chan error, 1)
-		go func() { done <- s.ShutdownAndWait(t.Context()) }()
+		go func() { done <- s.Shutdown(t.Context()) }()
 		synctest.Wait()
 		if len(done) != 0 {
 			t.Error("teardown could start with a handler still running")
