@@ -289,7 +289,7 @@ func TestQueryPartialPage(t *testing.T) {
 	if _, err := c.ReadMap(backends, [][]byte{{1}}, nil); !errors.Is(err, sdk.ErrQueryInvalid) {
 		t.Fatal(err)
 	}
-	ops.mapBook.registry = querySource{m: newQueryMap(t, ebpf.Array, 16)}
+	ops.mapBook.registry = querySource{m: newQueryMap(t, ebpf.LPMTrie, 16)}
 	if _, err := c.ReadMap(backends, keys, first.Cursor); !errors.Is(err, sdk.ErrQueryAbsent) {
 		t.Fatal("mixed maps", err)
 	}
@@ -394,4 +394,41 @@ func TestQueryLargeBucket(t *testing.T) {
 		p.result.Reset()
 	}
 	t.Fatal("no colliding bucket")
+}
+
+func TestQueryTrieDeletePending(t *testing.T) {
+	m := newQueryMap(t, ebpf.LPMTrie, 3)
+	for i := range uint32(3) {
+		var prefix uint32
+		if i != 0 {
+			prefix = 32
+		}
+		key := binary.NativeEndian.AppendUint32(nil, prefix)
+		key = binary.BigEndian.AppendUint32(key, i)
+		if err := m.Put(key, [6]byte{byte(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ops := &PluginOps{}
+	r := &v1.PluginMapQuery{}
+	for step := 0; ; step++ {
+		page, status := ops.readMapPage(t.Context(), m, r, 40)
+		if status != 0 {
+			t.Fatal(status)
+		}
+		for _, row := range page.Rows {
+			if row.Key[7] != row.Values[0][0] {
+				t.Fatalf("key %x got covering prefix value %x", row.Key, row.Values)
+			}
+		}
+		r.Cursor = page.Cursor
+		if len(r.Cursor) == 0 {
+			break
+		}
+		if step == 0 {
+			if err := m.Delete(r.Cursor[8:]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 }

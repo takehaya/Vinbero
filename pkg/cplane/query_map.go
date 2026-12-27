@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"runtime"
@@ -29,6 +30,10 @@ func (ops *PluginOps) readMapPage(ctx context.Context, m *ebpf.Map, r *v1.Plugin
 	}
 	id, _ := info.ID()
 	p := mapPage{Map: m, id: uint32(id), width: int(m.KeySize()), cpus: 1, stride: int(m.ValueSize())}
+	// Replacement can change the key width and the cursor format.
+	if len(r.Cursor) >= 8 && binary.LittleEndian.Uint32(r.Cursor) != p.id {
+		return nil, QueryAbsent
+	}
 	if len(r.Keys) > 0 {
 		if r.KeySize != m.KeySize() || len(r.Keys)%p.width != 0 {
 			return nil, QueryInvalid
@@ -139,29 +144,58 @@ func (p *mapPage) lookupPage(ctx context.Context, keys []byte) (*v1.PluginQueryR
 		if n == p.capacity {
 			return p.more()
 		}
-		key := p.key(keys)
-		value, err := p.LookupBytes(key)
-		if err != nil {
+		if err := p.readRow(ctx, keys, walk); err != nil {
+			if ctx.Err() != nil {
+				return p.expired()
+			}
 			return nil, QueryRetry
 		}
-		if ctx.Err() != nil {
-			return p.expired()
-		}
-		if value != nil {
-			p.add(key, value)
-		}
 		p.offset++
-		if walk {
-			p.pending, err = p.NextKeyBytes(key)
-			if err != nil {
-				return nil, QueryRetry
-			}
-		}
 	}
 	if p.pending != nil {
 		return nil, QueryAbsent
 	}
 	return &p.result, 0
+}
+
+func (p *mapPage) readRow(ctx context.Context, keys []byte, walk bool) error {
+	key := p.key(keys)
+	value, err := p.LookupBytes(key)
+	if err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if walk {
+		next, present, err := p.advance(key)
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		p.pending = next
+		if !present {
+			value = nil
+		}
+	}
+	if value != nil {
+		p.add(key, value)
+	}
+	return nil
+}
+
+// A deleted trie key can still match a shorter prefix. NextKey restarts
+// at the first key in that case. Discard the covering value and resume
+// there. Explicit lookups keep the kernel's longest-prefix semantics.
+func (p *mapPage) advance(key []byte) ([]byte, bool, error) {
+	next, err := p.NextKeyBytes(key)
+	if err != nil || next == nil || p.Type() != ebpf.LPMTrie {
+		return next, true, err
+	}
+	first, err := p.NextKeyBytes(nil)
+	return next, !bytes.Equal(first, next), err
 }
 
 func (p *mapPage) key(keys []byte) []byte {
@@ -289,9 +323,6 @@ func (p *mapPage) resume(cursor []byte, size int, hash bool) int64 {
 	}
 	if len(cursor) != size {
 		return QueryInvalid
-	}
-	if binary.LittleEndian.Uint32(cursor) != p.id {
-		return QueryAbsent
 	}
 	p.offset = binary.LittleEndian.Uint32(cursor[4:])
 	if size > 8 && !hash {

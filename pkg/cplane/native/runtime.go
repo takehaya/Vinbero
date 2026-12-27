@@ -237,6 +237,10 @@ func (i *Instance) call(ctx context.Context, fn func() error) (err error) {
 		i.host.active = nil
 		if recovered := recover(); recovered != nil {
 			i.closed = true
+			if stopped, ok := recovered.(queryCanceled); ok {
+				err = fmt.Errorf("native: cooperative call deadline: %w", stopped.err)
+				return
+			}
 			err = fmt.Errorf("%w: %v", ErrPanic, recovered)
 		}
 	}()
