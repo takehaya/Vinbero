@@ -405,8 +405,9 @@ in the listing, and rewrites every declared entry. On success it rebuilds the re
 - When there is no record. This is the first declaration right after the daemon starts
   (including a restart that took over pinned maps) and after a plugin instance starts
   (registration, upgrade, restart from a trap, restore). However, for a plugin whose
-  headend was taken over as restored groups at restore, the entries in the map become the
-  record as they are
+  headend was taken over as restored groups at restore, and for a plugin without an input
+  policy holding restored headends under graceful restart, the apply diffs against the
+  entries in the map once the hold ends
   ([Daemon restart and restored groups](#daemon-restart-and-restored-groups)).
 - When 30 seconds or more have passed since the family's last full apply.
 - When the previous apply failed after it had started changing the map.
@@ -1119,6 +1120,43 @@ There are three limits an operator sees.
   that has restored groups or local SIDs not yet taken over is registered again while it runs,
   they stay restored under the new instance, with the limits above. The new registration deletes
   what it does not allow.
+
+For a plugin without an input policy as well, a start with `settings.graceful_restart.enabled`
+holds the `HEADEND_V4` and `HEADEND_V6` entries left in the pinned maps in the same way.
+Restore runs before BGP neighbors are added, so without the hold the plugin's first full
+declaration from its empty table would delete all of the previous entries. When graceful
+restart is disabled, synchronization is already settled at startup, so nothing is held and
+behavior is unchanged.
+
+- This applies to the first registration of a name that has not run in this daemon yet, while
+  graceful restart synchronization is not settled. The headend keys that the owner still has
+  in the pinned maps within the registration's scope become its held set, and entries outside
+  the scope are deleted at once. When there is nothing to hold, no extra map walk or lock is
+  taken. The manager keeps the held set as state of the owner rather than of an instance or a
+  `PluginOps`.
+- Until synchronization is settled, no declaration of any instance or generation deletes a
+  held key or overwrites its value, including after a trap or after the 30-second full-apply
+  interval. A new value declared for a held key waits beside it, while keys outside the held
+  set are written at once. Each held key keeps its lease and its owner map record.
+  Re-registering the plugin under the same name before the decision hands the held set on to
+  the new registration; narrowing the scope or dropping the `headend` capability deletes the
+  held keys outside the new grants at once, and `unregister` deletes all of them.
+- Once synchronization is settled, the host owes a RIB replay to each plugin holding restored
+  headends. Each family's held set ends with the first complete declaration of a replay
+  started after that decision, or 5 seconds after the decision, whichever comes first; a
+  partial declaration committed while route batches remain queued in the worker or while a
+  dropped route awaits another replay does not end it. When the hold ends, the waiting values
+  are written and the held keys that the declaration omits are deleted. A write or delete that
+  fails at that release stays pending and is retried like other failed headend writes.
+- What an operator sees is that existing entries in `vinbero hv4 list` / `hv6 list` and their
+  forwarding continue without a gap across the restart while new prefixes appear as soon as
+  they arrive. The cost is that an entry whose route went away or changed while vinberod was
+  down keeps forwarding with its previous value until that post-decision declaration, for up
+  to 5 seconds after the decision; if a guest rebuilding a very large table takes longer than
+  5 seconds, the hold ends first and undeclared entries disappear briefly until the
+  declaration finishes. During the hold, `HeadendEntries` in `vinbero plugin cplane stats`
+  counts both the held entries and newly added ones and can temporarily exceed
+  `quotas.max_headend_entries`, and no other owner can take the lease of a held key.
 
 ## ABI
 

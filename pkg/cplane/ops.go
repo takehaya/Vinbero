@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -83,6 +84,11 @@ type PluginOps struct {
 	handoffKept         bool
 	inputRecoveryReplay bool
 	inputEpoch          uint64
+	replayCompleteEpoch uint64
+	replayingNonStrict  atomic.Bool
+	restoredHeadends    *restoredHeadends
+	routesPending       func() bool
+	wakeRestored        func()
 	owner               bpf.OwnerTag
 	headend             *headend.Reconciler
 	caps                wasm.Capabilities
@@ -240,6 +246,7 @@ type applyTxn struct {
 	inherited   time.Time // first registration that kept this work
 	composition *v1.PluginApplyChunk
 	inputEpoch  uint64
+	afterReplay bool
 	kind        v1.PluginApplyKind
 	// The owner numbers live commits immediately and staged ones at
 	// publication, before a later live commit can overtake the batch.
@@ -267,8 +274,9 @@ type PluginOpsConfig struct {
 	ResolveMUPInstance func(string) (uint32, error)
 	// VRFs resolves the VRF a headend declaration names. Nil refuses every
 	// VRF but the global one.
-	VRFs         vrf.Directory
-	StrictInputs bool
+	VRFs             vrf.Directory
+	StrictInputs     bool
+	RestoredHeadends *restoredHeadends
 	// takingOver starts the ops as a generation a registration is replacing
 	// the owner's holder with, rather than as the holder.
 	takingOver bool
@@ -376,6 +384,7 @@ func NewPluginOps(cfg PluginOpsConfig) (*PluginOps, error) {
 		services:    cfg.Services, policy: cfg.Policy, resolveMUPInstance: cfg.ResolveMUPInstance,
 		vrfs:              cfg.VRFs,
 		strictInputs:      cfg.StrictInputs,
+		restoredHeadends:  cfg.RestoredHeadends,
 		groupsRepairEvery: headend.DefaultFullApplyInterval,
 		inputReplaying:    cfg.StrictInputs,
 		applyMu:           applyMu,
@@ -802,7 +811,9 @@ func (p *PluginOps) Publish() error {
 			if firstErr == nil {
 				firstErr = err
 			}
-			p.holdRefused(txn)
+			if !releaseRetryQueued(err) {
+				p.holdRefused(txn)
+			}
 		}
 	}
 	if err := p.applyPendingGroups(); err != nil && firstErr == nil {
@@ -945,7 +956,7 @@ func (p *PluginOps) retryHeld(txn *applyTxn) error {
 		return nil
 	}
 	err := p.applyTransactionLocked(txn)
-	if err != nil && !acceptedWaiting(err) {
+	if err != nil && !acceptedWaiting(err) && !releaseRetryQueued(err) {
 		p.holdRefused(txn)
 		return err
 	}
@@ -974,10 +985,11 @@ func (p *PluginOps) notePendingFailure(kind v1.PluginApplyKind) bool {
 // counters that describe delivery all look healthy while a declaration
 // naming a missing locator retries in the background forever.
 func (p *PluginOps) PendingDeclarations() int {
+	n := p.restoredReleasePending()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// A condemned group still installed waits on its removal.
-	n := len(p.pending) + p.groups.sources.pendingRemovals()
+	n += len(p.pending) + p.groups.sources.pendingRemovals()
 	// All waiting routes and outstanding forwarding share one owner.
 	if !p.gen.fenced() && (p.forwardPending.Load() || p.retryRoutes.Load() || p.waiting.Load() > 0 || p.withdrawalOwed()) {
 		n++
@@ -1028,6 +1040,7 @@ func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func() bo
 		p.mu.Unlock()
 		return fmt.Errorf("composition revision is missing or stale")
 	}
+	txn.afterReplay = p.replayCompleteEpoch > 0 && p.replayCompleteEpoch == txn.inputEpoch && !p.inputReplaying
 	published := p.recordCommitLocked(txn)
 	p.mu.Unlock()
 	if !published {
@@ -1403,16 +1416,32 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
 	}
-	res, err := p.headend.ApplySet(p.owner, af, resolved[0], p.headendQuota())
-	release()
-	if err != nil {
-		return fmt.Errorf("apply commit: %w", err)
+	var (
+		res ApplyResult
+		msg = "plugin desired set applied"
+	)
+	if fam := p.restoredHeadendFamilyLocked(af); fam != nil {
+		var released bool
+		res, released, err = p.applyRestoredHeadendTxnLocked(af, fam, txn, resolved[0])
+		release()
+		if err != nil {
+			return err
+		}
+		if !released {
+			msg = "plugin desired set applied with restored entries held"
+		}
+	} else {
+		res, err = p.headend.ApplySet(p.owner, af, resolved[0], p.headendQuota())
+		release()
+		if err != nil {
+			return fmt.Errorf("apply commit: %w", err)
+		}
 	}
 	if p.forward != nil {
 		p.forward.done = false
 		p.forwardPending.Store(true)
 	}
-	p.logger.Info("plugin desired set applied",
+	p.logger.Info(msg,
 		zap.String("family", af.String()),
 		zap.Int("declared", len(txn.entries)),
 		zap.Int("created", res.Created),
@@ -1754,6 +1783,11 @@ func (p *PluginOps) BeginInstance() {
 	}
 	p.resetLocalSIDNoticesLocked()
 	p.published = false
+	p.inputEpoch++
+	if !p.strictInputs {
+		p.inputReplaying = false
+		p.replayingNonStrict.Store(false)
+	}
 	if p.strictInputs {
 
 		if !p.inputCleanupPending {
@@ -1764,7 +1798,6 @@ func (p *PluginOps) BeginInstance() {
 		p.appliedRevision = 0
 		p.outputFailure = ""
 
-		p.inputEpoch++
 		p.resetReplayQueueLocked()
 		p.inputReady = false
 		p.inputReplaying = true
@@ -2014,6 +2047,27 @@ func (p *PluginOps) fenceLocked() {
 // can be adopted as groups. AdoptHeld independently checks the maps and
 // leases under the reconciler's owner lock.
 func (p *PluginOps) pruneOutOfScopeHeadendsLocked(snapshot *[2][]HeadendDesired) (int, error) {
+	return p.pruneOutOfScopeHeadendsWithKeptLocked(snapshot, nil)
+}
+
+func (p *PluginOps) filterAllowedHeadendsLocked(af AddressFamily, held []HeadendDesired) []HeadendDesired {
+	if !p.caps.Has(wasm.CapHeadend) {
+		return nil
+	}
+	keep := make([]HeadendDesired, 0, len(held))
+	for _, e := range held {
+		if e.Entry == nil {
+			continue
+		}
+		name, named := heldVRFName(p.vrfs, e.VRF)
+		if named && p.guard.checkHeadendIn(af, name, e.TriggerPrefix, e.Entry.Mode) == nil {
+			keep = append(keep, e)
+		}
+	}
+	return keep
+}
+
+func (p *PluginOps) pruneOutOfScopeHeadendsWithKeptLocked(snapshot, kept *[2][]HeadendDesired) (int, error) {
 	var (
 		removed  int
 		firstErr error
@@ -2030,19 +2084,15 @@ func (p *PluginOps) pruneOutOfScopeHeadendsLocked(snapshot *[2][]HeadendDesired)
 			}
 			continue
 		}
-		keep := make([]HeadendDesired, 0, len(held))
-		for _, e := range held {
-			if e.Entry == nil {
-				continue
-			}
-			name, named := heldVRFName(p.vrfs, e.VRF)
-			if named && p.caps.Has(wasm.CapHeadend) && p.guard.checkHeadendIn(af, name, e.TriggerPrefix, e.Entry.Mode) == nil {
-				keep = append(keep, e)
-			}
+		keep := p.filterAllowedHeadendsLocked(af, held)
+		if kept != nil {
+			kept[af] = keep
 		}
-		reserved := len(held)
 		if snapshot != nil {
 			snapshot[af] = keep
+		}
+		reserved := len(held)
+		if snapshot != nil || (kept != nil && len(held) > 0) {
 			reserved, err = p.headend.OwnedCount(p.owner, af)
 			if err != nil {
 				return removed, err
@@ -2123,14 +2173,20 @@ func (p *PluginOps) pruneFlushesOwner() bool {
 // because that is the operation the sets already implement: what is not
 // declared is pruned.
 func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
+	removed, _, err := p.pruneOutOfScope(ctx, false)
+	return removed, err
+}
+
+func (p *PluginOps) pruneOutOfScope(ctx context.Context, adoptHeadends bool) (int, int, error) {
 	if p.strictInputs {
 		if !p.pruneFlushesOwner() {
-			return p.pruneStrictPreservingPersistentLocalSIDs(ctx)
+			n, err := p.pruneStrictPreservingPersistentLocalSIDs(ctx)
+			return n, 0, err
 		}
 		if err := p.Flush(); err != nil {
-			return 0, err
+			return 0, 0, err
 		}
-		return 0, nil
+		return 0, 0, nil
 	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
@@ -2138,7 +2194,19 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 	// Service entries that cannot be removed do not keep the headends
 	// forwarding: both are removed, and the first failure is returned.
 	servicesErr := p.flushServicesLocked()
-	removed, firstErr := p.pruneOutOfScopeHeadendsLocked(nil)
+	var kept [2][]HeadendDesired
+	var out *[2][]HeadendDesired
+	if adoptHeadends {
+		out = &kept
+	}
+	removed, firstErr := p.pruneOutOfScopeHeadendsWithKeptLocked(nil, out)
+	if !adoptHeadends {
+		if firstErr == nil {
+			p.restrictRestoredHeadendsLocked()
+		} else {
+			p.markRestoredHeadendsDirtyLocked()
+		}
+	}
 	if servicesErr != nil {
 		firstErr = servicesErr
 	}
@@ -2149,7 +2217,7 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 		firstErr = err
 	}
 	if abort {
-		return removed, firstErr
+		return removed, 0, firstErr
 	}
 
 	if pruned, err := p.reconcileAdvertisedLocked(ctx, checkLiveScope); err != nil {
@@ -2161,10 +2229,15 @@ func (p *PluginOps) PruneOutOfScope(ctx context.Context) (int, error) {
 	}
 	// A failed registration can leave a declaration but no predecessor
 	// in the registry. Restrict that declaration on a successful retry.
-	if firstErr == nil {
-		p.restrictOwnerRoutesLocked()
+	if firstErr != nil {
+		return removed, 0, firstErr
 	}
-	return removed, firstErr
+	p.restrictOwnerRoutesLocked()
+	if !adoptHeadends {
+		return removed, 0, nil
+	}
+	held, err := p.recordRestoredHeadendsLocked(&kept)
+	return removed, held, err
 }
 
 // pruneStrictPreservingPersistentLocalSIDs flushes advertisements, services
@@ -2178,6 +2251,7 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.discardForwardingLocked()
+	p.clearRestoredHeadendsLocked()
 	p.mu.Lock()
 	p.clearGroupsLocked()
 	p.mu.Unlock()
@@ -2884,6 +2958,7 @@ func (p *PluginOps) Flush() error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.discardForwardingLocked()
+	p.clearRestoredHeadendsLocked()
 	p.keptRoutes, p.keptServices = nil, nil
 	// Nothing declared before the flush may come back after it.
 	p.mu.Lock()

@@ -391,7 +391,8 @@ entry を書き直します。成功したら記録を作り直します。
 - 記録が無いとき。daemon の起動直後 (pinned map を引き継いだ再起動を含む)
   と、plugin の instance の開始 (登録、upgrade、trap からの再起動、restore)
   の後の最初の宣言です。ただし、restore で headend を復元した group にした
-  plugin では、map にある entry をそのまま記録にします
+  plugin と、graceful restart で復元した headend を保留している input policy 無しの
+  plugin では、保留が終わる時点で map にある集合との差分として適用します
   ([daemon の再起動と復元した group](#daemon-の再起動と復元した-group))。
 - その family の最後の全量 apply から 30 秒以上たったとき。
 - 直前の apply が map を変え始めた後で失敗したとき。
@@ -1078,6 +1079,38 @@ operator から見える制限は次の 3 つです。
   未引き継ぎの local SID を持つ plugin を動いている間に登録し直すと、それらは復元した
   状態のまま、上に述べた期限で新しい instance の下に残ります。新しい登録が許さない分は、
   登録の時点で消します。
+
+input policy を持たない plugin でも、`settings.graceful_restart.enabled` の起動では、
+pin した map に残る `HEADEND_V4` と `HEADEND_V6` の entry を同じように保留します。
+起動時の restore は BGP の neighbor を足す前に行うため、保留しないと、空の表から作った
+最初の全量宣言が前回の entry をすべて消してしまいます。graceful restart が無効なら
+起動した時点で同期が決まっているので、何も保留せずこれまでどおりに動きます。
+
+- 対象は、この daemon でまだ動いていない名前の最初の登録で、graceful restart の同期が
+  決まる前のものです。owner が pin した map に持つ headend のうち、登録の scope に入る
+  key が保留集合になります。scope の外の entry はその場で消します。保留する entry が
+  無ければ、map を余分に走査せず、追加の lock も取りません。保留集合は instance や
+  `PluginOps` ではなく owner の状態として manager が持ちます。
+- 同期が決まるまでは、どの instance や世代の宣言も、保留集合の key を消さず、値も
+  書き換えません。trap の後の再構築や 30 秒ごとの全量 apply でも同じです。保留中の
+  key に宣言された新しい値は控えとして保持し、保留集合の外の新しい key はすぐに書きます。
+  保留中の key は lease と owner map の記録を持ち続けます。決まる前に同じ名前で
+  登録し直すと新しい登録が保留集合を引き継ぎ、scope の縮小や `headend` capability の
+  削除で外れた保留 key はその場で消えます。`unregister` はすべて消します。
+- 同期が決まると、host は保留を持つ plugin に RIB の replay を負わせます。各 family の
+  保留は、決まった後に始まった replay の最初の完全な宣言か、決まってから 5 秒の早い
+  ほうで終わります。worker の queue に経路の batch が残っている間や、取りこぼした経路の
+  replay が始まる前の部分的な宣言では終わりません。保留が終わるときに、控えていた値を
+  書き、宣言が挙げない保留 key を消します。その書き込みや削除が失敗した宣言は pending に
+  残り、ほかの headend の失敗と同じく再試行します。
+- operator からは、再起動の前後で `vinbero hv4 list` / `hv6 list` の既存の entry と
+  転送が途切れず、新しい prefix は受信し次第すぐ追加されて見えます。代わりに、
+  vinberod の停止中に消えた経路や値が変わった経路の entry も、同期が決まった後の完全な
+  宣言まで、最大で決まってから 5 秒まで古い値で転送を続けます。多くの経路を作り直す
+  guest が 5 秒を超えると、宣言の前に保留が解けて未宣言の entry がいったん消えます。
+  保留の間は `vinbero plugin cplane stats` の `HeadendEntries` が保留分と新規追加分の
+  合計になり、一時的に `quotas.max_headend_entries` を超えることがあります。ほかの
+  owner は保留中の key の lease を取れません。
 
 ## ABI
 

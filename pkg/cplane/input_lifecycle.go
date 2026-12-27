@@ -22,6 +22,13 @@ func (p *PluginOps) holdInputReplay() {
 // past a death the worker had not yet seen, changes nothing.
 func (p *PluginOps) beginInputReplay() {
 	if !p.strictInputs {
+		p.mu.Lock()
+		if !p.gen.dead() {
+			p.inputEpoch++
+			p.inputReplaying = true
+			p.replayingNonStrict.Store(true)
+		}
+		p.mu.Unlock()
 		return
 	}
 	p.applyMu.Lock()
@@ -53,6 +60,19 @@ func (p *PluginOps) beginInputReplay() {
 	p.resetReplayQueueLocked()
 
 	p.startGroupEpochLocked()
+}
+
+func (p *PluginOps) endInputReplay() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.gen.dead() {
+		return
+	}
+	p.replayCompleteEpoch = p.inputEpoch
+	if !p.strictInputs {
+		p.inputReplaying = false
+		p.replayingNonStrict.Store(false)
+	}
 }
 
 // finishInputReplay makes the input ready when a replay is published, and
@@ -314,6 +334,9 @@ func (p *PluginOps) cleanupInputLocked() error {
 		errs = append(errs, err)
 	}
 	p.discardForwardingLocked()
+	if strict || !left.restored {
+		p.clearRestoredHeadendsLocked()
+	}
 	// An incomplete input cannot keep forwarding stale traffic while withdrawal
 	// retries. Keep advertising failures and their leases visible independently.
 	strict, errs = p.pruneAndReleaseSIDsLocked(strict, left, errs)

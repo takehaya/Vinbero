@@ -39,7 +39,7 @@ func (m *Manager) unregisterUnrestored(name string) error {
 	ops, err := NewPluginOps(PluginOpsConfig{
 		Owner: bpf.OwnerPluginBundle(name), HeadendReconciler: m.headend,
 		Advertise: m.advertise, LocalSIDs: m.localSIDs, Leases: m.leases,
-		ApplyMutex: &m.applyMu, Services: m.services,
+		ApplyMutex: &m.applyMu, Services: m.services, RestoredHeadends: m.restoredHeadends,
 	})
 	if err != nil {
 		return err

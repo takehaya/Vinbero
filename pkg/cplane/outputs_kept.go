@@ -85,7 +85,7 @@ func (p *PluginOps) holdsLeft() bool {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	return p.keepsReplaced() || len(p.groups.restored()) > 0 || p.hasUnadoptedSIDs() ||
-		p.services.holdsRestoredEVPN(p.owner)
+		p.services.holdsRestoredEVPN(p.owner) || p.holdsRestoredHeadendsLocked()
 }
 
 // keepsReplaced reports whether p holds anything kept from the instance it
@@ -172,11 +172,17 @@ func (p *PluginOps) removeForbiddenLocked(ctx context.Context, old *PluginOps, n
 // prefix. Index by prefix length to avoid comparing every SID to every
 // segment. The caller holds applyMu.
 func (p *PluginOps) removeSIDHeadendsLocked(drop func(AllocatedSID) bool) error {
-	if len(p.groups.groups) == 0 {
+	if len(p.groups.groups) == 0 && !p.holdsRestoredHeadendsLocked() {
 		return nil
 	}
 	prefixes := p.localSIDs.dispatchPrefixes(p.owner, drop)
 	if len(prefixes) == 0 {
+		return nil
+	}
+	if err := p.removeSIDRestoredHeadendsLocked(prefixes); err != nil {
+		return err
+	}
+	if len(p.groups.groups) == 0 {
 		return nil
 	}
 	var remove []string

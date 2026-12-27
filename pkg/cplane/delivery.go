@@ -51,7 +51,10 @@ type delivery struct {
 	// claimed is marked once the worker dequeues the delivery or abandon()
 	// drains it from the queue, so sentToQueue only reports deliveries that
 	// landed in the queue after abandon() already ran.
-	claimed *atomic.Bool
+	claimed       *atomic.Bool
+	replayDebt    uint64
+	countedRoute  bool
+	hasReplayDebt bool
 }
 
 func (d delivery) claim() {
@@ -109,6 +112,9 @@ type worker struct {
 	// snapshotEpoch changes whenever replay starts or the view becomes
 	// incomplete. Consuming the debt flag cannot make an old EOR current.
 	snapshotEpoch uint64
+	queuedRoutes  atomic.Int64
+	debtEpoch     atomic.Uint64
+	replayedDebt  atomic.Uint64
 	// holding is set while a snapshot is being delivered, and pending
 	// holds the live events that arrived meanwhile.
 	//
@@ -256,12 +262,14 @@ func (w *worker) submitDelivery(next delivery) bool {
 		w.mu.Unlock()
 		return false
 	}
+	w.countRouteLocked(&next)
 	select {
 	case w.queue <- next:
 		w.mu.Unlock()
 		return true
 	default:
 		counted := w.dropLocked(next)
+		w.uncountRouteLocked(&next)
 		dropped := w.dropped
 		w.mu.Unlock()
 		// Logged at intervals rather than per drop: a plugin that has
@@ -295,9 +303,11 @@ func (w *worker) holdLocked(next delivery) (held bool, replaced *v1.PluginEventB
 	if keyed {
 		if i, ok := w.heldPaths[key]; ok && eventSeq(next) > eventSeq(w.pending[i]) && w.replaceableLocked(w.pending[i]) {
 			replaced = w.pending[i].batch
+			w.uncountRouteLocked(&w.pending[i])
 			w.pending[i] = delivery{superseded: true}
 			// The replaced one will never be delivered.
 			w.processed++
+			w.countRouteLocked(&next)
 			w.heldPaths[key] = len(w.pending)
 			w.pending = append(w.pending, next)
 			w.compactHoldLocked()
@@ -315,6 +325,7 @@ func (w *worker) holdLocked(next delivery) (held bool, replaced *v1.PluginEventB
 			w.heldPaths[key] = len(w.pending)
 		}
 	}
+	w.countRouteLocked(&next)
 	w.pending = append(w.pending, next)
 	w.heldCount++
 	w.compactHoldLocked()
@@ -446,10 +457,11 @@ func (w *worker) run() {
 				ok = false
 				w.reportUnrun(next)
 			default:
-				if ok = w.deliverBatch(next.batch); !ok && next.lost != nil {
+				if ok = w.deliverBatch(&next, count); !ok && next.lost != nil {
 					next.lost()
 				}
 			}
+			w.consumeQueuedRoutes(&next, count)
 			if ok && next.complete != nil {
 				next.complete()
 			}
@@ -474,11 +486,11 @@ func (w *worker) run() {
 
 // deliverBatch hands one batch to the guest between the work that runs
 // before and after each.
-func (w *worker) deliverBatch(batch *v1.PluginEventBatch) bool {
+func (w *worker) deliverBatch(d *delivery, count int) bool {
 	if w.beforeBatch != nil {
 		w.beforeBatch()
 	}
-	ok := w.deliver(batch)
+	ok := w.deliverPrepared(d.batch, func() { w.consumeQueuedRoutes(d, count) })
 	if w.afterBatch != nil {
 		w.afterBatch()
 	}
@@ -613,6 +625,10 @@ func (b *snapshotBatcher) flush() int {
 
 // deliver hands one batch to the guest and acts on what comes back.
 func (w *worker) deliver(batch *v1.PluginEventBatch) bool {
+	return w.deliverPrepared(batch, nil)
+}
+
+func (w *worker) deliverPrepared(batch *v1.PluginEventBatch, onPrepared func()) bool {
 	if w.prepare != nil {
 		prepared, err := w.prepare(batch)
 		if err != nil {
@@ -622,6 +638,9 @@ func (w *worker) deliver(batch *v1.PluginEventBatch) bool {
 			return false
 		}
 		batch = prepared
+	}
+	if onPrepared != nil {
+		onPrepared()
 	}
 	raw, err := proto.Marshal(batch)
 	if err != nil {
@@ -669,6 +688,7 @@ func (w *worker) sentToQueue(d delivery) {
 	w.mu.Lock()
 	late := w.abandoned && (d.claimed == nil || !d.claimed.Load())
 	if late {
+		w.uncountRouteLocked(&d)
 		w.processed++
 	}
 	w.mu.Unlock()
@@ -689,6 +709,7 @@ func (w *worker) abandon() (any bool) {
 		return false
 	}
 	w.abandoned = true
+	w.queuedRoutes.Store(0)
 	left := append(w.leftover, w.takeHoldLocked()...)
 	w.leftover = nil
 	for done := false; !done; {
@@ -801,6 +822,52 @@ func (w *worker) dropLocked(d delivery) bool {
 func (w *worker) oweLocked() {
 	w.owesSnapshot = true
 	w.snapshotEpoch++
+	w.debtEpoch.Add(1)
+}
+
+func batchHasRoutes(b *v1.PluginEventBatch) bool {
+	for _, ev := range b.GetEvents() {
+		if ev.GetKind() == v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *worker) countRouteLocked(d *delivery) {
+	if !d.countedRoute && batchHasRoutes(d.batch) {
+		d.countedRoute = true
+		w.queuedRoutes.Add(1)
+	}
+}
+
+func (w *worker) uncountRouteLocked(d *delivery) {
+	if d.countedRoute {
+		d.countedRoute = false
+		if !w.abandoned {
+			w.queuedRoutes.Add(-1)
+		}
+	}
+}
+
+func (w *worker) consumeQueuedRoutes(d *delivery, count int) {
+	if d.hasReplayDebt {
+		d.hasReplayDebt = false
+		if d.replayDebt > w.replayedDebt.Load() {
+			w.replayedDebt.Store(d.replayDebt)
+		}
+	}
+	if d.countedRoute {
+		d.countedRoute = false
+		w.queuedRoutes.Add(-int64(max(1, count)))
+	}
+}
+
+// routesPending reports whether accepted route batches are still queued ahead
+// of the guest or an owed replay (from a dropped route or RestartDecided) has
+// not yet started delivering.
+func (w *worker) routesPending() bool {
+	return w.queuedRoutes.Load() > 0 || w.replayedDebt.Load() < w.debtEpoch.Load()
 }
 
 // beginSnapshot starts holding live events, so a snapshot is delivered as
@@ -849,6 +916,7 @@ func (w *worker) endSnapshot() {
 				w.sentToQueue(next)
 			case <-w.stop:
 				w.mu.Lock()
+				w.uncountRouteLocked(&next)
 				w.processed++
 				w.mu.Unlock()
 				w.reportUnrun(next)
@@ -867,11 +935,13 @@ func (w *worker) endSnapshot() {
 		select {
 		case w.queue <- next:
 			if w.abandoned {
+				w.uncountRouteLocked(&next)
 				w.processed++
 				unrun = append(unrun, next)
 			}
 		default:
 			w.dropLocked(next)
+			w.uncountRouteLocked(&next)
 			if next.live {
 				w.holdOverflowed = true
 			}
@@ -930,6 +1000,10 @@ func (w *worker) submitBlocking(batch *v1.PluginEventBatch) bool {
 	return w.enqueueBlocking(delivery{batch: batch})
 }
 
+func (w *worker) submitReplayStart(batch *v1.PluginEventBatch) bool {
+	return w.enqueueBlocking(delivery{batch: batch, hasReplayDebt: true})
+}
+
 func (w *worker) enqueueBlocking(next delivery) bool {
 	if w.stopped() {
 		return false
@@ -940,6 +1014,10 @@ func (w *worker) enqueueBlocking(next delivery) bool {
 		return false
 	}
 	w.submitted++
+	if next.hasReplayDebt {
+		next.replayDebt = w.debtEpoch.Load()
+	}
+	w.countRouteLocked(&next)
 	w.mu.Unlock()
 	if w.beforeBlockingSend != nil {
 		w.beforeBlockingSend()
@@ -952,6 +1030,7 @@ func (w *worker) enqueueBlocking(next delivery) bool {
 		return true
 	case <-w.stop:
 		w.mu.Lock()
+		w.uncountRouteLocked(&next)
 		w.processed++ // nobody will deliver it
 		w.mu.Unlock()
 		return false

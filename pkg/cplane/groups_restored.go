@@ -301,16 +301,30 @@ func (p *PluginOps) undeclaredSIDs(kept bool) []AllocatedSID {
 // unadopted local SIDs and restored EVPN entries. It reports whether it
 // holds any, which then need a replay begun after the decision.
 func (p *PluginOps) decideRestored(now time.Time) bool {
+	return p.decideRestoredOwing(now, nil)
+}
+
+func (p *PluginOps) decideRestoredOwing(now time.Time, owe func()) bool {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	held := len(p.groups.restored()) > 0 || p.hasUnadoptedSIDs() || p.services.holdsRestoredEVPN(p.owner)
+	held := len(p.groups.restored()) > 0 || p.hasUnadoptedSIDs() ||
+		p.services.holdsRestoredEVPN(p.owner) || p.holdsRestoredHeadendsLocked()
+	p.decideOwnerHeadendsLocked(now)
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if !p.restoredState.decided {
 		p.decideRestoredLocked(now)
 	}
-	if (held || len(p.groups.left) > 0) && p.groups.sources != nil {
+	wakeGroups := (held || len(p.groups.left) > 0) && p.groups.sources != nil
+	wakeHeadends := held && p.wakeRestored != nil
+	p.mu.Unlock()
+	if held && owe != nil {
+		owe()
+	}
+	if wakeGroups {
 		p.groups.sources.wake()
+	}
+	if wakeHeadends {
+		p.wakeRestored()
 	}
 	return held
 }
@@ -376,35 +390,61 @@ func (s *groupStore) heldPastSweep(key string, sweepRestored, compositionPending
 // is read under applyMu: a wait for another plugin's apply must not move the
 // bound.
 func (p *PluginOps) expireRestored() time.Duration {
-	if p.groups.sources == nil {
+	if p.groups.sources == nil && !p.holdsRestoredHeadends() {
 		return 0
 	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	now := time.Now()
 	keys := p.groups.restored()
-	unadoptedSIDs := len(p.undeclaredSIDs(false)) > 0
+	unadoptedSIDs := p.groups.sources != nil && len(p.undeclaredSIDs(false)) > 0
 	evpn := p.services.holdsRestoredEVPN(p.owner)
+	headends := p.holdsRestoredHeadendsLocked()
 	p.mu.Lock()
-	st, removes := p.restoredState, p.gen.removesOwnerState()
+	st, gen := p.restoredState, p.gen
+	removes := gen.removesOwnerState()
 	p.mu.Unlock()
-	if (len(keys) == 0 && !unadoptedSIDs && !evpn && len(p.groups.left) == 0) || !st.decided {
+	if (len(keys) == 0 && !unadoptedSIDs && !evpn && !headends && len(p.groups.left) == 0) || !st.decided {
 		return 0
 	}
 	if !removes {
+		if gen == genDeadKept && headends && p.retryReleasingHeadendsLocked() {
+			return restoredRetryEvery
+		}
+		if gen.dead() || gen == genRetired {
+			return 0
+		}
 		// It does not hold the owner yet: the predecessor's headends may
 		// still lead to the SIDs.
 		return restoredRetryEvery
 	}
+	releasingRetry := headends && p.retryReleasingHeadendsLocked()
+	headends = p.holdsRestoredHeadendsLocked()
+	if len(keys) == 0 && !unadoptedSIDs && !evpn && !headends && len(p.groups.left) == 0 {
+		return 0
+	}
 	if wait := st.at.Add(p.restoredHold()).Sub(now); wait > 0 {
+		if releasingRetry {
+			return min(wait, restoredRetryEvery)
+		}
 		return wait
 	}
 	// From here on a lost input keeps none of it (keepsLeftLocked).
 	p.groups.left = nil
+	if p.sweepExpiredRestoredLocked(keys, unadoptedSIDs, evpn, headends) || releasingRetry {
+		return restoredRetryEvery
+	}
+	return 0
+}
+
+func (p *PluginOps) sweepExpiredRestoredLocked(keys []string, unadoptedSIDs, evpn, headends bool) bool {
 	retry := false
 	if err := p.removeHeldLocked(keys); err != nil {
 		p.logger.Warn("could not remove the restored headends at the bound after the restart was decided; retrying",
 			zap.Error(err))
+		retry = true
+	}
+	if headends && p.expireRestoredHeadendsLocked() {
 		retry = true
 	}
 	if !retry && unadoptedSIDs {
@@ -413,10 +453,7 @@ func (p *PluginOps) expireRestored() time.Duration {
 	if evpn && p.sweepRestoredEVPNLocked() != nil {
 		retry = true
 	}
-	if retry {
-		return restoredRetryEvery
-	}
-	return 0
+	return retry
 }
 
 // errRestoredEVPNLeft: restored entries could not all be removed.
@@ -586,11 +623,15 @@ func (m *Manager) RestartDecided() {
 	}
 	m.mu.Unlock()
 	now := time.Now()
+	if m.restoredHeadends.hasAny() {
+		m.applyMu.Lock()
+		m.restoredHeadends.decideAllLocked(now)
+		m.applyMu.Unlock()
+	}
 	for _, p := range plugins {
-		if p.isDead() || !p.ops.decideRestored(now) {
+		if p.isDead() || !p.ops.decideRestoredOwing(now, p.worker.owe) {
 			continue
 		}
-		p.worker.owe()
 		m.repaySnapshotDebt(p)
 	}
 }

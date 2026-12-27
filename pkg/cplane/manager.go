@@ -251,7 +251,8 @@ type Manager struct {
 	seq             atomic.Uint64
 	// restartDecided: graceful restart's synchronization decided, or it is
 	// off. Guarded by mu.
-	restartDecided bool
+	restartDecided   bool
+	restoredHeadends *restoredHeadends
 	// beforeLateLoss, when set, runs in the late escalation before the
 	// generation it read as current is marked lost. Tests only.
 	beforeLateLoss func(current *plugin)
@@ -282,6 +283,7 @@ type plugin struct {
 	cacheLease       *compilationCacheLease
 	ops              *PluginOps
 	worker           *worker
+	restoredSweeper  *sweeper
 	cancel           func()
 	restarts         int
 	// tickFailures counts the periodic callback's consecutive failures
@@ -506,6 +508,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		source:           cfg.Source,
 		sidHoldTime:      cfg.SIDHoldTime,
 		restartDecided:   !cfg.AwaitRestartDecision,
+		restoredHeadends: newRestoredHeadends(),
 		snapshots:        snapshots,
 		claims:           cfg.Claims,
 		headend:          reconciler,
@@ -1348,11 +1351,13 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 	if m.isFlushPending(reg.Name) {
 		return m.flushPendingOwner(ctx, reg, p)
 	}
+	awaits := false
 	if old == nil && p.firstStart {
 		// Until graceful restart's decision the EVPN entries the earlier
 		// run left stay, whichever way the rest of the owner's state is
 		// taken over below.
-		if m.awaitsRestartDecision() {
+		awaits = m.awaitsRestartDecision()
+		if awaits {
 			p.ops.keepRestoredEVPN(true)
 			defer m.endKeepRestoredEVPN(p)
 		}
@@ -1366,11 +1371,22 @@ func (m *Manager) takeOverOwnerState(ctx context.Context, reg Registration, p, o
 		}
 		return m.flushPendingOwner(ctx, reg, p)
 	}
-	if removed, err := p.ops.PruneOutOfScope(ctx); err != nil {
+	adoptHeadends := awaits && old == nil && p.firstStart && !p.ops.strictInputs
+	removed, held, err := p.ops.pruneOutOfScope(ctx, adoptHeadends)
+	if err != nil {
 		return m.failPrune(ctx, reg, p, removed, err)
-	} else if removed > 0 {
+	}
+	if removed > 0 {
 		m.logger.Info("removed the state outside a plugin's new capabilities or scope",
 			zap.String("plugin", reg.Name), zap.Int("removed", removed))
+	}
+	if held > 0 {
+		m.ensureRestoredSweeper(p)
+		m.logger.Info("holding a plugin's restored headends until its post-decision declaration",
+			zap.String("plugin", reg.Name), zap.Int("held", held))
+	} else if !adoptHeadends && !p.ops.strictInputs && p.ops.inheritOwnerHeadends() {
+		m.ensureRestoredSweeper(p)
+		m.settleRestartDecision(p)
 	}
 	if p.ops.pruneFlushesOwner() {
 		m.ownerFlushed(reg.Name)
@@ -1910,6 +1926,11 @@ func (m *Manager) Forget(name string) error {
 	if err := m.store.Remove(name); err != nil {
 		return fmt.Errorf("cplane: remove plugin %q from the store: %w", name, err)
 	}
+	if m.restoredHeadends.hasAny() {
+		m.applyMu.Lock()
+		m.restoredHeadends.setOwnerLocked(bpf.OwnerPluginBundle(name), nil)
+		m.applyMu.Unlock()
+	}
 	// A refresh sends routes that did not change again too, so there is none
 	// for a plugin that kept no route away from the built-in appliers.
 	m.releaseReservations(name, slices.ContainsFunc(record.input.GetContexts(), contextDelegates))
@@ -1977,6 +1998,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 		LocalSIDs:         m.localSIDs,
 		OnLocalSIDNotice:  onLocalSIDs,
 		StrictInputs:      policy != nil,
+		RestoredHeadends:  m.restoredHeadends,
 	})
 	if err != nil {
 		return nil, err
@@ -2030,6 +2052,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 	// What is still queued when the plugin is stopped goes nowhere: a
 	// stopped plugin's instance is not called again.
 	ops.routeWake = p.worker.routeWake
+	ops.routesPending = p.worker.routesPending
 	p.worker.halted = p.isDead
 	if policy != nil {
 		p.worker.maxBatchEvents = policy.maxBatchEvents
@@ -2056,13 +2079,23 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 	}
 	p.worker.prepare = func(batch *v1.PluginEventBatch) (*v1.PluginEventBatch, error) {
 		for _, ev := range batch.Events {
-			if ev.Kind == v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY && ev.ReplaySource == ReplaySourceBGP {
-				ops.beginInputReplay()
+			if ev.ReplaySource != ReplaySourceBGP {
+				continue
+			}
+			switch ev.Kind {
+			case v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY:
+				if ops.strictInputs || ops.restoredHeadends.hasAny() {
+					ops.beginInputReplay()
+				}
 				// A replay that began during a cleanup asked for another.
 				m.mu.Lock()
 				m.replayBegunLocked(p)
 				m.armInputRecoveryLocked(p)
 				m.mu.Unlock()
+			case v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY:
+				if ops.strictInputs || ops.replayingNonStrict.Load() {
+					ops.endInputReplay()
+				}
 			}
 		}
 		return p.input.prepare(batch)
@@ -2235,6 +2268,13 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 		// now, before a successor can take the groups over.
 		p.input.sweeper.close()
 		p.ops.settleCondemned()
+	}
+	m.mu.Lock()
+	rs := p.restoredSweeper
+	p.restoredSweeper = nil
+	m.mu.Unlock()
+	if rs != nil {
+		rs.close()
 	}
 	if err := p.inst.Close(ctx); err != nil {
 		m.logger.Warn("closing plugin instance", zap.String("plugin", p.name), zap.Error(err))
@@ -2668,7 +2708,7 @@ func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 	// or was withdrawn while it was not listening -- and a replay cannot
 	// tell it about the second kind.
 	p.input.tracker().replayQueued()
-	if !p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP)) {
+	if !p.worker.submitReplayStart(m.startOfReplayBatch(ReplaySourceBGP)) {
 		// The worker stopped: an unregistration, a replacement or Close
 		// came first, which for a registration's replay no longer waits
 		// for it. Nothing of the rib would reach the plugin, so none is
@@ -2779,7 +2819,7 @@ func (m *Manager) snapshotFor(name string) error {
 	p.replaysUnbegun++
 	m.mu.Unlock()
 	p.input.tracker().replayQueued()
-	if !p.worker.submitBlocking(m.startOfReplayBatch(ReplaySourceBGP)) {
+	if !p.worker.submitReplayStart(m.startOfReplayBatch(ReplaySourceBGP)) {
 		p.input.tracker().replayNotQueued()
 		m.mu.Lock()
 		m.replayBegunLocked(p)
