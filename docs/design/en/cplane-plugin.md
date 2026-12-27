@@ -468,6 +468,61 @@ The host reports pending changes on `self` under keys such as `sr_policy/128/200
 It retries after one second, doubling the delay up to 60 seconds.
 A candidate that loses selection is still installed in the candidate table and has no pending status.
 
+### Failover for a headend
+
+Declare one to eight paths for a prefix to let the host switch paths between plugin calls.
+The [service chain example](../../../sdk/examples/cplane-service-chain/README.md) forwards through a backup while the primary is down.
+Use the usual headend capability, trigger prefix and VRF grants.
+Give each path its own segments, built-in mode and source and leave those three fields empty on the parent.
+The host advertises `FeatureHeadendPaths` (bit value 4096) for sets, groups and compositions.
+
+Within the first live tier, traffic follows each path's weight (1 to 65535, with zero treated as 1).
+Tier 0 takes priority over tier 1.
+With every path down, set `fail_closed` to drop traffic or leave it clear to use all paths.
+See [ECMP selection](ecmp.md) for the effect on existing flows.
+
+For each path to monitor, grant the IPv6 echo destination with `--probe-dst` and set `probe.dst`.
+The probe visits the data path's segments in order, omitting the last SID, unless you supply a nonempty `probe.transit` list of up to nine segments.
+This tests reachability to the echo destination through those segments.
+A path without a probe stays eligible even when the others fail.
+With the [prober](configuration.md#prober) off, the host installs the paths, treats them as up and reports `UNPROBED` on the family's status in `self`.
+
+The host shares equal path sets for one owner across prefixes and address families.
+Order does not affect identity, but weights, tiers, probes and the all-down policy do.
+It installs a replacement group before switching a headend and keeps the old group until the last reference goes away.
+
+The host checks `max_ecmp_groups` and `max_probe_targets` once per commit.
+It counts distinct sets and targets across both address families, keyed groups and the accepted composition.
+For each key the latest accepted declaration counts, even if it is waiting for a retry.
+The installed paths count only if the key has no newer accepted declaration.
+A rejected replacement leaves the previous declaration in force.
+Paths held solely for graceful restart are exempt. A new registration takes over the count for the paths it keeps.
+After a quota reduction, a declaration that adds no new set or target can still proceed.
+
+For example, two keys share set A and the quota allows one set. Change both keys to B in one commit.
+Even if a third key conflicts with another owner, the host can switch both keys to B.
+If only one write succeeds, the other key keeps A until its retry succeeds.
+Once the host accepts the change, both keys count toward B, even while a key waits for a VRF, another owner or a free group slot.
+The old group A still occupies a node slot, but only B counts toward the plugin's limits.
+A separate commit that adds C will exceed the one-set limit.
+The retry keeps the original decision.
+If the commit exceeds either path limit, the host reports the refusal. Submit a new declaration after correcting it.
+
+An old group occupies one of the node's 1,024 plugin group slots until removal succeeds.
+If removal fails, the applied declaration still succeeds. The worker retries cleanup separately
+with increasing delays and counts it in `pending_declarations`. An explicit flush or unregister retries immediately.
+
+Before releasing a local SID, the host checks standalone headends in both families, including entries left by an interrupted write.
+It removes references to the SID from plain segment lists and ECMP groups by withdrawing or replacing the affected headends.
+It also checks declarations held for restart or waiting for a retry.
+If the host cannot remove a reference, it retains the SID and retries the withdrawal.
+
+If a keyed group or composition uses the SID, replace or withdraw that declaration first.
+The host keeps the group or composition intact and retries the SID withdrawal until neither the accepted declaration nor the installed headends reference the SID.
+This also applies while a group waits for a VRF or another owner.
+
+During graceful restart the host checks the saved path description in the plugin store against the pinned group and the current probe grants.
+It starts probes again for retained groups because the live bitmap is lost on restart.
 
 ### Incremental headend apply
 
@@ -621,8 +676,8 @@ group is refused.
 
 The host holds one not-yet-applied group declaration per key. A newer declaration for the
 same key replaces the older one. If the plugin is published, the declaration is applied at commit;
-before publication and during a replay, it is applied at publication. Groups refused by the checks
-and groups refused by the reconciler (another owner's key, quota and so on) are kept and
+before publication and during a replay, it is applied at publication. After the [path quota check](#failover-for-a-headend),
+groups refused by the remaining checks or by the reconciler (another owner's key or the entry limit) are kept and
 retried before the next event, while the other groups in the same declaration are applied.
 Groups that hand entries to each other (such as swapping two groups) are applied together.
 When the removal of a group a replay did not declare is refused together with such a group,
@@ -666,7 +721,7 @@ one GROUPS transaction. Keys are up to 512 bytes, and a group has up to 1,024 so
 
 Groups applied apart go in the order of the entries each set adds to what the plugin holds,
 fewest first (an entry a set takes over from a restored group adds none): removals and groups
-that shrink free their entries before a group that grows is checked against the quota. A replay
+that shrink free their entries before a group that grows is checked against the entry quota. A replay
 that replaces every group of a plugin at its quota then applies the new groups that fit,
 instead of having every addition refused while the old entries are still there and nothing left
 until the retry. If a refused set frees entries by shrinking old groups, the host retries
@@ -1352,7 +1407,8 @@ The table omits the enum prefixes `STATE_` and `REASON_`.
 | WAITING | LEASE | Another owner holds the route key. |
 | WAITING | FORWARDING | The composition needs its forwarding entries in place first. |
 | WAITING | HOLD | Another transaction delays the update. |
-| WAITING | CAPACITY | The SR Policy pool or map is full. |
+| WAITING | UNPROBED | The paths are installed with probing disabled. |
+| WAITING | CAPACITY | The plugin ECMP group pool, SR Policy pool or SR Policy map is full. |
 | FAILED | NOT_INSTALLABLE | The SR Policy write or removal failed. |
 | FAILED | ENCODING | The host cannot encode the resolved route. |
 | FAILED | ADVERTISE | BGP refused the advertisement. |
@@ -1719,8 +1775,8 @@ Clearing the owner invalidates older work, including a retry already taken from 
 The latest accepted ADVERTISE or COMPOSITION declaration decides the routes. Before accepting a
 composition the host checks the grants, duplicate keys, headend ownership and leases, MUP gates
 and the quota. The quota includes keyed groups, uplinks, peers and MAC entries. A refused
-composition leaves the previous declaration in effect. The host retries it until a later commit
-of that kind or the start of a replay drops it.
+composition leaves the previous declaration in effect. A refusal under either path limit requires a new declaration.
+For other refusals, the host retries until a later commit of that kind or the start of a replay drops it.
 
 Before writing a composition, the host withdraws routes that leave.
 If the writes can remove or overwrite existing forwarding, it also withdraws the old values of changed routes.

@@ -88,7 +88,7 @@ func TestCompositionSIDPartialWithdrawalReportsFailure(t *testing.T) {
 	f.advertiser.failWithdraw = "10.8.0.0/24"
 
 	f.ops.applyMu.Lock()
-	_, err := f.ops.withdrawSIDReferencesLocked(t.Context(), []LocalSID{{Name: "self", Locator: "main", Slot: 34}})
+	_, _, err := f.ops.withdrawSIDReferencesLocked(t.Context(), []LocalSID{{Name: "self", Locator: "main", Slot: 34}}, nil, sidChange)
 	f.ops.applyMu.Unlock()
 	if err == nil || f.advertisements.LiveCount(ownerA) != 1 {
 		t.Fatal("partial withdrawal lost the failure or left the wrong number of routes")

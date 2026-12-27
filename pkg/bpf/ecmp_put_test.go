@@ -114,6 +114,22 @@ func TestPutEcmpGroupFailures(t *testing.T) {
 		return NewMapOperations(&o), &o
 	}
 
+	t.Run("fresh, owner before any path", func(t *testing.T) {
+		m, _ := withMaps(func(o *BpfObjects) {
+			o.EcmpPathMap = smallHashLike(t, h.objs.EcmpPathMap, 1)
+			o.EcmpGroupOwnerMap = smallHashLike(t, h.objs.EcmpGroupOwnerMap, 1)
+			if err := newEntryOwnerMap(o.EcmpGroupOwnerMap).Put(uint32(1), OwnerRPC); err != nil {
+				t.Fatal(err)
+			}
+		})
+		// Neither map can fit the declaration. A crash during a path
+		// write must already have left an owner for the next sweep.
+		err := m.PutEcmpGroupPolicy(PluginGroupBase, three, OwnerPluginBundle("chain"), 1, true)
+		if err == nil || !strings.HasPrefix(err.Error(), "failed to put ecmp group owner: ") {
+			t.Fatalf("expected the owner write to fail first, got %v", err)
+		}
+	})
+
 	t.Run("fresh, path write fails", func(t *testing.T) {
 		m, o := withMaps(func(o *BpfObjects) { o.EcmpPathMap = smallHashLike(t, h.objs.EcmpPathMap, 2) })
 		err := m.PutEcmpGroup(id, three, OwnerRPC)

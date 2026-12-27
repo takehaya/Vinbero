@@ -44,9 +44,11 @@ type Host interface {
 }
 
 var (
-	ErrNoHost        = errors.New("cplane: no host configured")
-	ErrBeginRefused  = errors.New("cplane: host refused to open declaration")
-	ErrEntryTooLarge = errors.New("cplane: entry exceeds chunk size")
+	ErrNoHost         = errors.New("cplane: no host configured")
+	ErrBeginRefused   = errors.New("cplane: host refused to open declaration")
+	ErrEntryTooLarge  = errors.New("cplane: entry exceeds chunk size")
+	ErrNoHeadendPaths = errors.New("cplane: this host does not support headend paths")
+
 	// ErrNoHeadendVRF refuses a headend entry naming a VRF for a host that
 	// does not report FeatureHeadendVRF: it would write the entry into the
 	// global VRF. Nothing is sent.
@@ -110,14 +112,17 @@ type FeatureHost interface {
 // the entry into the global VRF. An entry naming no VRF, or "global",
 // needs nothing from the host.
 func (c *Client) checkHeadendVRFs(entries []HeadendEntry) error {
+	var features uint64
+	if fh, ok := c.Host.(FeatureHost); ok {
+		features = fh.Features()
+	}
 	for _, e := range entries {
-		if e.VRF == "" || e.VRF == "global" {
-			continue
+		if (len(e.Paths) > 0 || e.FailClosed) && features&FeatureHeadendPaths == 0 {
+			return ErrNoHeadendPaths
 		}
-		if fh, ok := c.Host.(FeatureHost); ok && fh.Features()&FeatureHeadendVRF != 0 {
-			return nil
+		if e.VRF != "" && e.VRF != "global" && features&FeatureHeadendVRF == 0 {
+			return ErrNoHeadendVRF
 		}
-		return ErrNoHeadendVRF
 	}
 	return nil
 }
@@ -258,6 +263,28 @@ func encodeHeadendBody(entry HeadendEntry) []byte {
 	body.String(3, entry.SrcAddr)
 	body.Uint(4, uint64(entry.Mode))
 	body.String(5, entry.VRF)
+	for _, p := range entry.Paths {
+		var path wire.Encoder
+		for _, seg := range p.Segments {
+			path.Message(1, []byte(seg))
+		}
+		path.String(2, p.SrcAddr)
+		path.Uint(3, uint64(p.Mode))
+		path.Uint(4, uint64(p.Weight))
+		path.Uint(5, uint64(p.Tier))
+		if p.Probe != nil {
+			var probe wire.Encoder
+			probe.String(1, p.Probe.Dst)
+			for _, seg := range p.Probe.Transit {
+				probe.Message(2, []byte(seg))
+			}
+			path.Message(6, probe)
+		}
+		body.Message(6, path)
+	}
+	if entry.FailClosed {
+		body.Uint(7, 1)
+	}
 	return body
 }
 

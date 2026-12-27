@@ -37,16 +37,20 @@ func (p *PluginOps) failedRouteLocked(k, route string, withdraw bool, err error)
 	}
 
 	f := p.delays[k]
-	f.delay = min(time.Minute, max(time.Second, 2*f.delay))
+	f.delay = nextBackoff(f.delay)
 	f.next = time.Now().Add(f.delay)
 	f.err, f.withdraw, f.route = err, withdraw, route
 	p.keepDelayLocked(k, f)
 }
 
+func nextBackoff(previous time.Duration) time.Duration {
+	return min(time.Minute, max(time.Second, 2*previous))
+}
+
 func (p *PluginOps) scheduleLocked(incomplete bool) {
 	var next int64
 	if incomplete {
-		p.backoff = min(time.Minute, max(time.Second, 2*p.backoff))
+		p.backoff = nextBackoff(p.backoff)
 		next = time.Now().Add(p.backoff).UnixNano()
 		now := time.Now()
 		for _, d := range p.delays {

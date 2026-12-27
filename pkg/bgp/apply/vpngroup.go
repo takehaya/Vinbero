@@ -454,7 +454,7 @@ func (t *vpnGroupTable) reset() bool {
 	// group but left its paths. Reserve that id individually in staleIDs
 	// so a single high id cannot exhaust the VPN range.
 	for _, id := range t.retainedIDs {
-		if id < esGroupIDBase {
+		if id < bpf.PluginGroupBase {
 			t.nextID = max(t.nextID, id)
 		}
 	}
@@ -464,10 +464,10 @@ func (t *vpnGroupTable) reset() bool {
 		return len(t.staleIDs) > 0
 	}
 	for id := range groups {
-		// The partition at esGroupIDBase belongs to the EVPN segment groups
+		// The partition at bpf.PluginGroupBase starts the plugin and EVPN ranges
 		// (see evpn_alias.go); a survivor there must not drag this
 		// allocator into it, or the two would collide on their next ids.
-		if id >= esGroupIDBase {
+		if id >= bpf.PluginGroupBase {
 			continue
 		}
 		// An id whose delete failed is reserved by itself (staleIDs).
@@ -535,9 +535,11 @@ func (a *Applier) retryStaleGroupsLocked() int {
 // reserveID keeps allocID off id, which a trigger left in place names. The
 // group itself may be gone (the restart sweep removes the earlier groups while
 // a prefix delivered again still waits for its write): given to another prefix,
-// the id would send the trigger's traffic there. id is below esGroupIDBase.
+// the id would send the trigger's traffic there. id is below bpf.PluginGroupBase.
 func (t *vpnGroupTable) reserveID(id uint32) {
-	t.nextID = max(t.nextID, id)
+	if id < bpf.PluginGroupBase {
+		t.nextID = max(t.nextID, id)
+	}
 }
 
 // holdID keeps allocID off id, which is above nextID, until allocID
@@ -556,8 +558,8 @@ func (t *vpnGroupTable) allocID() (uint32, error) {
 		return id, nil
 	}
 	// Only successfully deleted groups enter freeIDs. On the sequential
-	// path skip each pending deletion once, stopping before the EVPN range.
-	for t.nextID < esGroupIDBase-1 {
+	// path skip each pending deletion once, stopping before the plugin range.
+	for t.nextID < bpf.PluginGroupBase-1 {
 		t.nextID++
 		if _, held := t.heldIDs[t.nextID]; held {
 			delete(t.heldIDs, t.nextID)
@@ -686,6 +688,9 @@ func (t *vpnGroupTable) roomAfterMove(dk vpnDestKey) {
 // waiting for a destination to retire. Callers hold vpnMu.
 func (a *Applier) freeVPNGroupIDLocked(id uint32) {
 	t := a.vpnGroups
+	if id >= bpf.PluginGroupBase {
+		return
+	}
 	t.freeIDs = append(t.freeIDs, id)
 	if len(t.dests) < maxTrackedVPNDests && t.roomAfterRetire() {
 		a.armRefusedReplayLocked()

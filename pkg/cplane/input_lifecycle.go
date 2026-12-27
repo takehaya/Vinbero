@@ -54,6 +54,7 @@ func (p *PluginOps) beginInputReplay() {
 	p.resetReplayQueueLocked()
 
 	p.startGroupEpochLocked()
+	p.releaseGroupPathsLocked()
 }
 
 // finishInputReplay makes the input ready when a replay is published, and
@@ -320,6 +321,7 @@ func (p *PluginOps) cleanupInputLocked() error {
 	p.mu.Unlock()
 	p.invalidatePublications(debt == cleanupSpare)
 	delete(p.headendHolds, p.owner)
+	defer p.rebuildPaths()
 	var errs []error
 	// Forgotten even if the withdrawal fails part way: what it left is
 	// withdrawn by the retry, and nothing may advertise from the
@@ -448,6 +450,7 @@ var errStrictCleanupOwed = errors.New("a strict input loss arrived during the cl
 // and a full apply of the store must not write them back. The caller
 // holds applyMu.
 func (p *PluginOps) pruneHeadendsExceptLocked(strict, restored bool) []error {
+	defer p.retirePathsLocked()
 	var keep map[string]bool
 	if !strict {
 		if restored {
@@ -457,12 +460,10 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict, restored bool) []error {
 	}
 	var errs []error
 	if len(keep) == 0 {
-		for _, af := range []AddressFamily{AFv4, AFv6} {
-			if _, err := p.headend.PruneOwner(p.owner, af); err != nil {
-				errs = append(errs, err)
-			}
-		}
 		p.groups.reset()
+		if _, err := p.pruneFamiliesLocked(); err != nil {
+			errs = append(errs, err)
+		}
 		p.groups.unsure = len(errs) > 0
 		return errs
 	}
@@ -485,7 +486,7 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict, restored bool) []error {
 		if len(p.groups.unchecked[af]) > 0 {
 			continue
 		}
-		if _, err := p.headend.ApplySet(p.owner, af, desiredHeadends(want[af]), -1); err != nil {
+		if _, err := p.writeFamilyLocked(af, desiredHeadends(want[af]), -1); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -507,7 +508,7 @@ func (p *PluginOps) trySparingDeltaLocked(keep map[string]bool) bool {
 	if err != nil {
 		return false
 	}
-	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, -1, txn.full)
+	_, stamp, err := p.writeDeltaLocked(txn, -1)
 	if err != nil {
 		return false
 	}

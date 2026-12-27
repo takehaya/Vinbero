@@ -478,6 +478,8 @@ Typical causes of a mismatch:
 - Vinbero was replaced by a version with a different struct layout for a map's key or value. Versions in which the plugin SDK's `VINBERO_SDK_VERSION` is bumped as BREAKING are such versions
 - A map name changed (the old pin is left unused)
 
+Before downgrading to a version without support for headend `paths`, **unregister every plugin that declares them** if you plan to reuse pinned maps. Run `vinbero plugin cplane unregister --name <name>` for each plugin and check that it succeeds before stopping vinberod. The older data plane treats standby paths like any other path and can send traffic to them while primary paths are healthy.
+
 ### Rebuilding pinned maps
 
 If the capacity change was accidental, restore the old value first. A rebuild **interrupts forwarding** and discards all pinned control state, including SIDs, headends, owners, SR Policies and ECMP groups. Schedule an outage, drain traffic and prepare the entries and plugin declarations to reapply.
@@ -607,7 +609,8 @@ A later upgrade could reuse stale pins.
 
 ## Plugin SR Policy candidates
 
-SR Policy grants require manifest version 5 or later. The store uses the highest version required by the registration.
+SR Policy grants require manifest version 5 or later. Probe destinations require version 6 or later.
+The store uses the highest version required by the registration.
 The host saves installed candidates when they change.
 If a write fails during graceful restart, the host keeps the valid candidate on disk until the hold ends or the grant is revoked.
 If a reduced quota no longer covers the stored set, or the set is invalid or outside the grant, the host skips it and starts the plugin.

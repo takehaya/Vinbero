@@ -65,6 +65,9 @@ func cplaneSubcommand() *cli.Command {
 							"The route distinguisher and route targets come from that VRF's binding",
 					},
 					&cli.StringSliceFlag{
+						Name: "probe-dst", Usage: "IPv6 prefix the plugin may probe (repeatable, CIDR)",
+					},
+					&cli.StringSliceFlag{
 						Name: "headend-prefix",
 						Usage: "Prefix the plugin may install headend entries inside (repeatable, CIDR). " +
 							"The headend maps are keyed on the destination alone, so this is the only " +
@@ -290,7 +293,8 @@ func hasCplaneScope(s *v1.CplanePluginScope) bool {
 	return len(s.GetLocators()) > 0 || len(s.GetVrfs()) > 0 || len(s.GetHeadendPrefixes()) > 0 ||
 		len(s.GetHeadendV4Slots()) > 0 || len(s.GetHeadendV6Slots()) > 0 || len(s.GetEndpointSlots()) > 0 ||
 		len(s.GetPrefixSidSubSubTlvs()) > 0 || len(s.GetLargeCommunityAdmins()) > 0 ||
-		len(s.GetOpaqueFamilies()) > 0 || len(s.GetAdvertisePrefixes()) > 0 || len(s.GetObserve()) > 0 || len(s.GetSrPolicyColors()) > 0 || len(s.GetSrPolicyEndpoints()) > 0 || s.GetSrPolicyMaxPreference() != 0 || len(s.GetMaps()) > 0
+		len(s.GetAdvertisePrefixes()) > 0 || len(s.GetObserve()) > 0 || len(s.GetOpaqueFamilies()) > 0 || len(s.GetProbeDestinations()) > 0 ||
+		len(s.GetSrPolicyColors()) > 0 || len(s.GetSrPolicyEndpoints()) > 0 || s.GetSrPolicyMaxPreference() != 0 || len(s.GetMaps()) > 0
 }
 
 func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
@@ -326,6 +330,7 @@ func buildRegisterScope(c *cli.Context) (*v1.CplanePluginScope, error) {
 		Locators:              c.StringSlice("locator"),
 		Vrfs:                  c.StringSlice("vrf"),
 		HeadendPrefixes:       c.StringSlice("headend-prefix"),
+		ProbeDestinations:     c.StringSlice("probe-dst"),
 		HeadendV4Slots:        headendV4Slots,
 		HeadendV6Slots:        headendV6Slots,
 		EndpointSlots:         endpointSlots,
@@ -352,12 +357,12 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 	fmt.Println()
 	fmt.Println("Scopes:")
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS\tOPAQUE FAMILIES\tADVERTISE PREFIXES\tOBSERVE\tSR COLORS\tSR ENDPOINTS\tSR MAX PREF\tMAPS"); err != nil {
+	if _, err := fmt.Fprintln(w, "NAME\tLOCATORS\tVRFS\tHEADEND PREFIXES\tHEADEND V4 SLOTS\tHEADEND V6 SLOTS\tENDPOINT SLOTS\tPREFIX-SID SUB-SUB-TLVS\tLARGE COMMUNITY ADMINS\tOPAQUE FAMILIES\tADVERTISE PREFIXES\tOBSERVE\tSR COLORS\tSR ENDPOINTS\tSR MAX PREF\tPROBE DESTINATIONS\tMAPS"); err != nil {
 		return err
 	}
 	for _, p := range scoped {
 		s := p.GetScope()
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\n",
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
 			p.GetName(),
 			joinOrDash(s.GetLocators()),
 			joinOrDash(s.GetVrfs()),
@@ -367,7 +372,7 @@ func printCplaneScopes(plugins []*v1.CplanePluginStat) error {
 			joinOrDash(formatSlots(s.GetEndpointSlots())),
 			joinOrDash(formatSlots(s.GetPrefixSidSubSubTlvs())),
 			joinOrDash(formatSlots(s.GetLargeCommunityAdmins())),
-			joinOrDash(s.GetOpaqueFamilies()), joinOrDash(s.GetAdvertisePrefixes()), joinOrDash(s.GetObserve()), joinOrDash(s.GetSrPolicyColors()), joinOrDash(s.GetSrPolicyEndpoints()), s.GetSrPolicyMaxPreference(), joinOrDash(s.GetMaps())); err != nil {
+			joinOrDash(s.GetOpaqueFamilies()), joinOrDash(s.GetAdvertisePrefixes()), joinOrDash(s.GetObserve()), joinOrDash(s.GetSrPolicyColors()), joinOrDash(s.GetSrPolicyEndpoints()), s.GetSrPolicyMaxPreference(), joinOrDash(s.GetProbeDestinations()), joinOrDash(s.GetMaps())); err != nil {
 			return err
 		}
 	}

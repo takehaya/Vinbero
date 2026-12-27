@@ -123,6 +123,9 @@ const FeatureInputContexts uint64 = 2
 // which would ignore the field and write the entry into the global VRF.
 const FeatureHeadendVRF uint64 = 4
 
+// FeatureHeadendPaths enables weighted paths, standby paths and probes.
+const FeatureHeadendPaths uint64 = 4096
+
 // FeatureLocalSIDArgument says the host honors LocalSID.ArgumentLen, installs
 // parameterized local SIDs at /(LBL+LNL+FL) in sid_function_map, stamps
 // matching SID Structure on advertisements, and reports SIDStructure on
@@ -233,6 +236,22 @@ type HeadendEntry struct {
 	SrcAddr       string
 	Mode          uint32
 	VRF           string
+	Paths         []HeadendPath
+	FailClosed    bool
+}
+
+type HeadendPath struct {
+	Segments []string
+	SrcAddr  string
+	Mode     uint32
+	Weight   uint32
+	Tier     uint32
+	Probe    *Probe
+}
+
+type Probe struct {
+	Dst     string
+	Transit []string
 }
 
 // AdvertisedRoute names a VRF; the host derives RD and RT from its binding.

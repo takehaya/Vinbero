@@ -158,7 +158,8 @@ type BpfEcmpGroupInfo struct {
 	_        structs.HostLayout
 	NumPaths uint8
 	Flags    uint8
-	Pad      uint16
+	Primary  uint8
+	Pad      uint8
 	Weight   [8]uint16
 }
 

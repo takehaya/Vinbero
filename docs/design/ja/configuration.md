@@ -311,6 +311,8 @@ BGP を無効にしても、`enabled: true` なら保存済みの local SID は�
 | `native_enabled` | `true` | daemon に組み込んだ native controller の登録を許す |
 | `path` | `/var/lib/vinbero/cplane-plugins` | 登録の保存先。directory がなく作れないときも起動は止めず、store なしで動いて plugin の RPC を断る ([persistence.md](persistence.md)) |
 | `quotas.max_headend_entries` | `4096` | plugin ごとに、group を含む v4 と v6 の headend の key、MUP uplink、EVPN peer、MAC entry を合計する。同じ内容の service 宣言は 1 つの key を共有する。逆引きの entry、共有する MUP gate と graceful restart のためだけに残している EVPN peer と MAC entry は数えない。負の値で無制限。1 回の宣言は 131072 件まで。quota にかかわらず、family ごとの数が headend map の容量 (`headendv4.capacity` / `headendv6.capacity`、既定 1024) を超える宣言は、追加と更新を拒否する |
+| `quotas.max_ecmp_groups` | `256` | plugin ごとに [受け入れた宣言](cplane-plugin.md#headend-の経路の切り替え) に含まれる異なる path 集合の数。両 family の合計。撤去待ちを含め、全 plugin で 1024 group まで。差し替えには空きが 1 つ必要。BGP の group は追い出さない |
+| `quotas.max_probe_targets` | `256` | plugin ごとに受け入れた宣言に含まれる probe の宛先と通過する segment 列の組み合わせの数。prober が無効でも数える。どちらの plugin ごとの上限も負の値で無制限 |
 | `quotas.max_advertised_routes` | `4096` | 1 plugin が広告できる経路の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_local_sids` | `256` | 1 plugin が確保できる local SID の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_observed_keys` | `1024` | 1 回の登録で許可する `link`、`route`、`peer` の key 数の合計の上限。`self` は対象外。1〜1024 の範囲外は既定値を使う。まだ存在しない key も数えるので、登録を拒否されたら link のパターン、prefix、peer を絞る。この 3 つの topic には 1024 byte 以上の buffer が必要 |
@@ -833,6 +835,8 @@ vrfs:
 `irb` には同じ entry の `bridge` facet と、1..65535 の `bd_id` が要ります。`bd_id` と `anycast_mac` が同じ entry が 2 つあると拒否します。gateway は、すべての VRF device と bridge ができた後の起動時に attach するので、entry の順番は問いません。entry を消しても detach しません (`vinbero vrf irb-detach`)。gateway を持てない bridge (CNI の L2 の network が使っている、gateway が `anycast_ipv6` を持つのに IPv6 が切ってある、など) は log に出し、node の残りは起動します。IPv4 の address だけを持つ gateway は、IPv6 を切った bridge にも attach します。IRB の gateway を持つ bridge domain は、xdp を設定していても BUM を tc モードで複製します ([bum_mode.md](bum_mode.md#xdp-モードで失う-bridge-の機能))。
 
 ### `prober.*`
+
+[plugin の headend](cplane-plugin.md#headend-の経路の切り替え) では、宛先と通過する segment 列が同じ path は 1 つの probe を共有します。probe のない path は常に生きているものとして扱います。
 
 ECMP path group の SRv6 liveness prober を設定します。有効にすると group member ごとに ICMPv6 echo の self-probe を送り、応答が途絶えた path を `ecmp_live_map` でマスクします。BGP applier (`--bgp-enabled`) と、この node 自身が持つ probe の送信元が前提です。送信元は `bgp.global.next_hop` があればそれ、無ければ `bgp.global.source_locator` の base です。echo の応答は SRv6 を通らずにその address へ戻るので、address は interface に付いていなければなりません。満たせない場合は warning を出し、prober を無効のまま起動します。詳細は ecmp.md の prober 節を参照してください。
 

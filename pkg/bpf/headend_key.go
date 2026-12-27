@@ -298,6 +298,37 @@ func probeLPMNextKeyExact() bool {
 	return err == nil && next == stored
 }
 
+// RestoreHeadendOwner repairs an interrupted plugin trigger write. Only
+// the owner of the referenced group can have declared that trigger.
+func (m *MapOperations) RestoreHeadendOwner(id HeadendID, group uint32, owner OwnerTag) error {
+	prefix, err := netip.ParsePrefix(id.Prefix)
+	if err != nil {
+		return err
+	}
+	m.headendLifecycle.Lock()
+	defer m.headendLifecycle.Unlock()
+	if prefix.Addr().Is4() {
+		return restoreTriggerOwner(m.objs.HeadendV4Map, m.headendV4Owners, headendV4Key(id.VRF, prefix), group, owner)
+	}
+	return restoreTriggerOwner(m.objs.HeadendV6Map, m.headendV6Owners, headendV6Key(id.VRF, prefix), group, owner)
+}
+
+func restoreTriggerOwner[K comparable](main *ebpf.Map, owners *entryOwnerMap, key *K, group uint32, owner OwnerTag) error {
+	if owned, err := checkEntryOwner(owners, key, owner); err != nil || owned {
+		return err
+	}
+	// The inventory walk did not hold the lock across entries. Recheck
+	// only a missing owner, so a concurrent removal cannot leave a tag.
+	e, err := lookupHeadendExact(main, key, "plugin")
+	if err != nil {
+		return err
+	}
+	if e.GroupId != group {
+		return fmt.Errorf("headend no longer points to group %d", group)
+	}
+	return owners.Put(key, owner)
+}
+
 // GetHeadendV4Exact returns the entry of exactly triggerPrefix in VRF
 // vrfID, not one of a broader prefix that covers it (GetHeadendV4In).
 func (m *MapOperations) GetHeadendV4Exact(vrfID uint32, triggerPrefix string) (*HeadendEntry, error) {

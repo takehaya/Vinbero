@@ -715,7 +715,7 @@ func TestMapIncomingCleanupScope(t *testing.T) {
 		}
 		f.seedV4("10.0.0.1/32", ops.owner)
 		f.beforeDelete = func(string) { ops.noteStrictInputLoss() }
-		if err := ops.flush(cleanupSpare); err != nil {
+		if err := ops.flush(cleanupSpare, false); err != nil {
 			t.Fatal(err)
 		}
 		if ops.handoverCleanup() != cleanupFull {

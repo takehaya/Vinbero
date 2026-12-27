@@ -254,8 +254,7 @@ prefix (`RangePrefix`).
 Naming a VRF needs a host that reports `FeatureHeadendVRF` (the
 `input_features` bitmap). A host without it would ignore the field and write
 the entry into the global VRF, so the client refuses such a declaration with
-`ErrNoHeadendVRF` before sending anything. Entries that name no VRF work on any
-host.
+`ErrNoHeadendVRF` before sending anything. A single segment list without a named VRF needs no such feature.
 
 For local SIDs, declare a name, locator and endpoint slot. While its address is
 unknown, retry until the matching allocated SID event arrives: a successful
@@ -341,6 +340,27 @@ The client returns `ErrNoSRPolicy` before opening a transaction when the host la
 Use `ApplySRPolicies(nil)` to withdraw the entire set.
 When testing with `cplaneharness`, include `sr_policy` in `Options.Capabilities` and set the color and endpoint grants in `Options.Scope`.
 
+## Send traffic through a backup path
+
+Use `Paths` to give a prefix up to eight paths.
+The host uses the live paths in tier 0 first and turns to tier 1 when all primaries are down.
+Within one tier, `Weight` controls each path's share (zero defaults to one).
+Grant the echo destination with `--probe-dst 2001:db8:4::1/128` and enable the prober as in the [service chain example](../../examples/cplane-service-chain/README.md).
+Set `FailClosed` to drop packets when every path is down.
+A path without a probe always counts as up.
+The client returns `ErrNoHeadendPaths` before opening a transaction if the host lacks `FeatureHeadendPaths`.
+
+```go
+entry := cplane.HeadendEntry{
+    TriggerPrefix: "192.0.2.0/24",
+    FailClosed:    true,
+    Paths: []cplane.HeadendPath{
+        {Segments: []string{"2001:db8:2::1", "2001:db8:4::d4"}, SrcAddr: "2001:db8:1::1", Probe: &cplane.Probe{Dst: "2001:db8:4::1"}},
+        {Segments: []string{"2001:db8:3::1", "2001:db8:4::d4"}, SrcAddr: "2001:db8:1::1", Probe: &cplane.Probe{Dst: "2001:db8:4::1"}, Tier: 1},
+    },
+}
+return client.ApplyHeadendV4([]cplane.HeadendEntry{entry})
+```
 
 ### Publish a set of values
 

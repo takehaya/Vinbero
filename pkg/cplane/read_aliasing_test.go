@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -159,6 +160,7 @@ func statsAliasManager(t *testing.T, reader bool) (*Manager, *delegationRecorder
 	reg.Scope.PrefixSIDSubSubTLVs = []uint32{200}
 	reg.Scope.LargeCommunityAdmins = []uint32{65000}
 	reg.Scope.OpaqueFamilies = []string{"custom"}
+	reg.Scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
 	reg.Scope.AdvertisePrefixes = []string{anycastPrefix}
 	reg.Scope.SRPolicyColors = []string{"128-130"}
 	reg.Scope.SRPolicyEndpoints = []string{"2001:db8::/64"}

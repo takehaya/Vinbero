@@ -31,7 +31,7 @@ var selfValues = func() map[reason][]byte {
 		fail = v1.PluginItemStatus_STATE_FAILED
 		hide = v1.PluginItemStatus_STATE_SUPPRESSED
 	)
-	add(wait, v1.PluginItemStatus_REASON_CAPACITY, "SR Policy capacity exhausted")
+	add(wait, v1.PluginItemStatus_REASON_CAPACITY, "waiting for capacity")
 	add(fail, v1.PluginItemStatus_REASON_NOT_INSTALLABLE, "cannot install SR Policy candidate")
 	add(wait, v1.PluginItemStatus_REASON_BINDING, "VRF binding unavailable")
 	add(wait, v1.PluginItemStatus_REASON_LOCATOR, "locator unavailable")
@@ -46,6 +46,7 @@ var selfValues = func() map[reason][]byte {
 	add(hide, v1.PluginItemStatus_REASON_SHARED_KEY, "another VRF won the same route key")
 	add(fail, v1.PluginItemStatus_REASON_APPLY, "declaration could not be applied")
 	add(hide, v1.PluginItemStatus_REASON_GROUP_SIZE, "group exceeds the size limit")
+	add(wait, v1.PluginItemStatus_REASON_UNPROBED, "unprobed: prober disabled")
 	return values
 }()
 
@@ -87,7 +88,8 @@ type observations struct {
 
 	// The worker can hold a refused composition while a route pass is
 	// retrying an earlier one. Each reports only its own completed work.
-	heldComposition, forwardingFailed bool
+	heldComposition  bool
+	forwardingReason reason
 }
 
 type change struct{ before, after []byte }
@@ -365,13 +367,24 @@ func (p *PluginOps) observeKinds(publish bool) {
 		return
 	}
 	next := issues{}
-	for k := range p.pending {
+	for i, k := range headendKinds {
+		if p.unprobed[i] {
+			next[kindName(k)] = v1.PluginItemStatus_REASON_UNPROBED
+		}
+	}
+	for k, txn := range p.pending {
 		next[kindName(k)] = v1.PluginItemStatus_REASON_APPLY
+		if txn.pathCapacity {
+			next[kindName(k)] = v1.PluginItemStatus_REASON_CAPACITY
+		}
 	}
 	if p.groupsLiveLocked() {
 		switch {
 		case len(p.groupDecl) != 0 || p.groupSweepDueLocked() || p.groupRefused != "" || p.groupFailure != "" || p.groupCleanupFailure != "":
 			next["groups"] = v1.PluginItemStatus_REASON_APPLY
+			if p.groupFailure != "" && p.groupCapacity {
+				next["groups"] = v1.PluginItemStatus_REASON_CAPACITY
+			}
 		case len(p.oversized) != 0:
 			next["groups"] = v1.PluginItemStatus_REASON_GROUP_SIZE
 		}
@@ -379,8 +392,8 @@ func (p *PluginOps) observeKinds(publish bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.heldComposition = next["composition"] != 0
-	if o.forwardingFailed {
-		next["composition"] = v1.PluginItemStatus_REASON_APPLY
+	if o.forwardingReason != 0 {
+		next["composition"] = o.forwardingReason
 	}
 	o.replaceLocked(&o.kinds, next)
 	if publish && !o.active {
@@ -398,15 +411,21 @@ func (p *PluginOps) observeForwardingLocked() {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	previous := o.forwardingFailed
-	o.forwardingFailed = p.forwardPending.Load()
-	if o.heldComposition || previous == o.forwardingFailed {
+	previous := o.forwardingReason
+	o.forwardingReason = 0
+	if p.forwardPending.Load() {
+		o.forwardingReason = v1.PluginItemStatus_REASON_APPLY
+		if p.forwardCapacity {
+			o.forwardingReason = v1.PluginItemStatus_REASON_CAPACITY
+		}
+	}
+	if o.heldComposition || previous == o.forwardingReason {
 		return
 	}
 	next := issues{}
 	maps.Copy(next, o.kinds)
-	if o.forwardingFailed {
-		next["composition"] = v1.PluginItemStatus_REASON_APPLY
+	if o.forwardingReason != 0 {
+		next["composition"] = o.forwardingReason
 	} else {
 		delete(next, "composition")
 	}

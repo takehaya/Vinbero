@@ -542,3 +542,35 @@ func TestEcmpGroupCRUD(t *testing.T) {
 		}
 	})
 }
+
+func TestXDPProgECMPTier(t *testing.T) {
+	h := newXDPTestHelper(t)
+	f := newEcmpFixture(t, h, 75, "192.0.2.0/24", "192.0.2.100", []uint16{1, 3, 1})
+	_, entries, err := h.mapOps.GetEcmpGroup(75)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := []EcmpPath{{Entry: entries[0], Weight: 1}, {Entry: entries[1], Weight: 3}, {Entry: entries[2], Weight: 1}}
+	if err := h.mapOps.PutEcmpGroupPolicy(75, paths, OwnerRPC, 3, true); err != nil {
+		t.Fatal(err)
+	}
+	if hit := f.spread(t, 128); hit[0] == 0 || hit[1] <= hit[0] || hit[2] != 0 {
+		t.Fatalf("unexpected primary distribution %v", hit)
+	}
+	for _, tc := range []struct {
+		live uint64
+		want int
+	}{{5, 0}, {6, 1}, {4, 2}, {0, -1}, {7, 0}} {
+		if err := h.mapOps.SetEcmpLive(75, tc.live); err != nil {
+			t.Fatal(err)
+		}
+		pkt := f.flowPkt(t, 1234)
+		if tc.want < 0 {
+			if ret, _ := h.run(pkt); ret != XDP_DROP {
+				t.Fatalf("all paths dead: got %d", ret)
+			}
+		} else if got := f.classify(t, pkt); got != tc.want && !(tc.live == 7 && got == 1) {
+			t.Fatalf("live %b: got %d want %d", tc.live, got, tc.want)
+		}
+	}
+}

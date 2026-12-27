@@ -46,10 +46,8 @@ const (
 var maxTrackedESDest = 1024
 
 // esGroupIDBase partitions the ecmp group id space: EVPN segment groups
-// allocate at and above it, the VPN prefix table allocates below it, and the
-// two never have to share an allocator (they run on differently-locked
-// paths; see vpnGroupTable's no-lock comment vs evpnMu).
-const esGroupIDBase uint32 = 0x80000000
+// allocate at and above it, plugins and VPN prefixes below it.
+const esGroupIDBase = bpf.PluginGroupEnd
 
 // esDestKey identifies one aliasing target: a multi-homed segment as seen
 // from one bridge domain. The per-EVI A-D routes that feed it arrive under

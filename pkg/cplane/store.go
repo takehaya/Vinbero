@@ -60,13 +60,14 @@ const contextManifestVersion = 3
 // Native implementations persist an exact linked source/dependency identity.
 const nativeManifestVersion = 4
 const srPolicyManifestVersion = 5
+const probeManifestVersion = 6
 const hostGrantManifestVersion = 7
 const mapManifestVersion = 8
 const publishManifestVersion = 9
 
 func knownManifestVersion(version int) bool {
 	switch version {
-	case storeManifestVersion, contextManifestVersion, nativeManifestVersion, srPolicyManifestVersion, hostGrantManifestVersion, mapManifestVersion, publishManifestVersion:
+	case storeManifestVersion, contextManifestVersion, nativeManifestVersion, srPolicyManifestVersion, probeManifestVersion, hostGrantManifestVersion, mapManifestVersion, publishManifestVersion:
 		return true
 	}
 	return false
@@ -82,6 +83,7 @@ type manifestScope struct {
 	Locators              []string `json:"locators,omitempty"`
 	VRFs                  []string `json:"vrfs,omitempty"`
 	HeadendPrefixes       []string `json:"headend_prefixes,omitempty"`
+	ProbeDestinations     []string `json:"probe_destinations,omitempty"`
 	HeadendV4Slots        []uint32 `json:"headend_v4_slots,omitempty"`
 	HeadendV6Slots        []uint32 `json:"headend_v6_slots,omitempty"`
 	EndpointSlots         []uint32 `json:"endpoint_slots,omitempty"`
@@ -313,6 +315,9 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 	if reg.Capabilities.Has(wasm.CapSRPolicy) || reg.Scope.hasSRPolicyScope() {
 		version = srPolicyManifestVersion
 	}
+	if len(reg.Scope.ProbeDestinations) > 0 {
+		version = probeManifestVersion
+	}
 	if len(reg.Scope.AdvertisePrefixes)+len(reg.Scope.Observe) > 0 {
 		version = hostGrantManifestVersion
 	}
@@ -339,6 +344,7 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 			Locators:              reg.Scope.Locators,
 			VRFs:                  reg.Scope.VRFs,
 			HeadendPrefixes:       reg.Scope.HeadendPrefixStrings(),
+			ProbeDestinations:     reg.Scope.ProbePrefixes(),
 			HeadendV4Slots:        reg.Scope.HeadendV4Slots,
 			HeadendV6Slots:        reg.Scope.HeadendV6Slots,
 			EndpointSlots:         reg.Scope.EndpointSlots,
@@ -728,7 +734,8 @@ func (s *Store) load(name string) (Registration, error) {
 // store-version manifest carrying an input policy, before the rest of the
 // manifest is trusted.
 func validateManifestVersion(name string, m manifest) error {
-	if !knownManifestVersion(m.Version) || (m.Input != nil && m.Version == storeManifestVersion) {
+	if !knownManifestVersion(m.Version) || (m.Input != nil && m.Version == storeManifestVersion) ||
+		(m.Scope != nil && len(m.Scope.ProbeDestinations) > 0 && m.Version < probeManifestVersion) {
 		// A version this daemon does not write is refused rather than
 		// coerced. For a version-1 manifest (pre-scope) that is deliberate:
 		// it has no scope, and restoring it under an empty one would prune
@@ -806,6 +813,7 @@ func resolveManifestScope(name string, m manifest) (Scope, error) {
 		Locators:              sc.Locators,
 		VRFs:                  sc.VRFs,
 		HeadendPrefixes:       sc.HeadendPrefixes,
+		ProbeDestinations:     sc.ProbeDestinations,
 		HeadendV4Slots:        sc.HeadendV4Slots,
 		HeadendV6Slots:        sc.HeadendV6Slots,
 		EndpointSlots:         sc.EndpointSlots,

@@ -88,6 +88,7 @@ func newApp() *cli.App {
 // typed nil leaks into an interface and server handlers' nil checks hold when
 // BGP or auto-advertise is disabled.
 type bgpComponents struct {
+	pathProber   *prober.Prober
 	hostFeed     *cplane.HostFeed
 	session      *gobgp.Session
 	advertiser   bgp.RouteAdvertiser
@@ -583,7 +584,7 @@ func buildDaemonCplaneManager(
 	evpnEntriesRemoved func(),
 	lg *zap.Logger,
 ) (*cplane.Manager, error) {
-	return cplane.NewManager(cplane.ManagerConfig{
+	managerConfig := cplane.ManagerConfig{
 		HostFeed:   bc.hostFeed,
 		Maps:       pluginMaps,
 		SRPolicies: bc.applier, SRPolicyPool: cfg.Setting.CplanePlugins.SRPolicyPool,
@@ -633,6 +634,7 @@ func buildDaemonCplaneManager(
 		},
 		Claims:            claimRegistry,
 		HeadendReconciler: headendReconciler,
+		PathMaps:          vin.GetMapOperations(),
 		Advertiser:        bc.session,
 		// Each plugin originates under its own name, so the session can tell
 		// their routes apart -- from each other and from vinbero's own. gobgp
@@ -702,6 +704,8 @@ func buildDaemonCplaneManager(
 			MaxHeadendEntries:     cfg.Setting.CplanePlugins.Quotas.MaxHeadendEntries,
 			MaxAdvertisedRoutes:   cfg.Setting.CplanePlugins.Quotas.MaxAdvertisedRoutes,
 			MaxLocalSIDs:          cfg.Setting.CplanePlugins.Quotas.MaxLocalSIDs,
+			MaxECMPGroups:         cfg.Setting.CplanePlugins.Quotas.MaxECMPGroups,
+			MaxProbeTargets:       cfg.Setting.CplanePlugins.Quotas.MaxProbeTargets,
 			MaxObservedKeys:       cfg.Setting.CplanePlugins.Quotas.MaxObservedKeys,
 		},
 		DefaultLimits: wasm.Limits{
@@ -712,7 +716,11 @@ func buildDaemonCplaneManager(
 			MaxBufferBytes: cfg.Setting.CplanePlugins.Limits.MaxBufferBytes,
 		},
 		Logger: lg.Named("cplane"),
-	})
+	}
+	if bc.pathProber != nil {
+		managerConfig.PathProber = bc.pathProber
+	}
+	return cplane.NewManager(managerConfig)
 }
 
 // claimedSIDChangeHook is what the plugin manager calls when a plugin's local
@@ -942,6 +950,7 @@ func run(cliCtx *cli.Context) error {
 	vpnReplay := makeBGPReplayHook(bc, &routeDemux)
 
 	liveProber, proberIntervalMs, proberMultiplier := startOptionalProber(cfg, vin, bc.applier, lg)
+	bc.pathProber = liveProber
 	if liveProber != nil {
 		defer liveProber.Stop()
 	}

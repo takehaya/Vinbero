@@ -40,6 +40,8 @@ type Quotas struct {
 	// MaxLocalSIDs caps the SIDs one plugin may hold. A locator is finite
 	// and shared with vinbero's own allocations.
 	MaxLocalSIDs    int
+	MaxECMPGroups   int
+	MaxProbeTargets int
 	MaxObservedKeys int
 }
 
@@ -54,7 +56,8 @@ func DefaultQuotas() Quotas {
 		MaxHeadendEntries:     4096,
 		MaxAdvertisedRoutes:   4096,
 		MaxLocalSIDs:          256,
-		MaxObservedKeys:       1024,
+		MaxECMPGroups:         256, MaxProbeTargets: 256,
+		MaxObservedKeys: 1024,
 	}
 }
 
@@ -78,6 +81,12 @@ func (q Quotas) withDefaults() Quotas {
 	}
 	if q.MaxLocalSIDs == 0 {
 		q.MaxLocalSIDs = d.MaxLocalSIDs
+	}
+	if q.MaxECMPGroups == 0 {
+		q.MaxECMPGroups = d.MaxECMPGroups
+	}
+	if q.MaxProbeTargets == 0 {
+		q.MaxProbeTargets = d.MaxProbeTargets
 	}
 	if q.MaxObservedKeys <= 0 || q.MaxObservedKeys > d.MaxObservedKeys {
 		q.MaxObservedKeys = d.MaxObservedKeys

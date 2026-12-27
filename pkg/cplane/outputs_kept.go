@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -173,38 +174,48 @@ func (p *PluginOps) removeForbiddenLocked(ctx context.Context, old *PluginOps, n
 	return removed, err
 }
 
-// removeSIDHeadendsLocked removes held headends before releasing the SIDs
-// they target. The segment can include argument bits beyond the dispatch
-// prefix. Index by prefix length to avoid comparing every SID to every
-// segment. The caller holds applyMu.
+// Withdraw standalone and held headends first. A keyed group or composition
+// must change as a unit, so wait for its replacement. Caller holds applyMu.
 func (p *PluginOps) removeSIDHeadendsLocked(drop func(AllocatedSID) bool) error {
-	h := p.headendHolds[p.owner]
-	if len(p.groups.groups) == 0 && h == nil {
-		return nil
-	}
 	prefixes := p.localSIDs.dispatchPrefixes(p.owner, drop)
-	if len(prefixes) == 0 {
+	if len(prefixes) == 0 || p.headend == nil {
 		return nil
 	}
-	if h != nil {
+	if h := p.headendHolds[p.owner]; h != nil || !p.strictInputs {
 		return p.dropSIDHeadendsLocked(h, prefixes)
+	}
+	references := func(v4, v6 []declaredHeadend) bool {
+		match := func(d declaredHeadend) bool { return d.paths.targetsSID(prefixes) || targetsSID(*d.Entry, prefixes) }
+		return slices.ContainsFunc(v4, match) || slices.ContainsFunc(v6, match)
+	}
+	inUse := errors.New("a forwarding declaration still targets the local SID")
+	if f := p.forward; f != nil && !f.abandoned && references(f.desired.v4, f.desired.v6) {
+		return inUse
+	}
+	for _, pg := range p.admitted {
+		if references(pg.v4, pg.v6) {
+			return inUse
+		}
 	}
 	var remove []string
 	for key, g := range p.groups.groups {
-		// A registration can also inherit groups still waiting for
-		// the restart decision. They share the same SID dependency.
-		if !isRestoredKey(key) {
-			continue
-		}
 		for _, entry := range g.headends {
-			if targetsSID(entry, prefixes) {
+			if p.pathTargetsSID(entry, prefixes) {
+				if !isRestoredKey(key) {
+					return inUse
+				}
 				remove = append(remove, key)
+				break
 			}
 		}
+	}
+	if len(remove) == 0 && p.groups.unsure {
+		return errors.New("awaiting repair of an interrupted group write")
 	}
 	return p.removeHeldLocked(remove)
 }
 
+// Index by prefix length because a segment can carry SID argument bits.
 func (l *LocalSIDSet) dispatchPrefixes(owner bpf.OwnerTag, drop func(AllocatedSID) bool) map[int]map[netip.Addr]bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -213,10 +224,7 @@ func (l *LocalSIDSet) dispatchPrefixes(owner bpf.OwnerTag, drop func(AllocatedSI
 		if !drop(got) {
 			return
 		}
-		bits := int(got.prefixLen)
-		if bits == 0 {
-			bits = 128
-		}
+		bits := cmp.Or(int(got.prefixLen), 128)
 		if prefixes[bits] == nil {
 			prefixes[bits] = map[netip.Addr]bool{}
 		}
@@ -232,10 +240,7 @@ func (l *LocalSIDSet) dispatchPrefixes(owner bpf.OwnerTag, drop func(AllocatedSI
 }
 
 func targetsSID(entry bpf.HeadendEntry, prefixes map[int]map[netip.Addr]bool) bool {
-	for i, segment := range entry.Segments {
-		if i >= int(entry.NumSegments) {
-			break
-		}
+	for _, segment := range entry.Segments[:min(int(entry.NumSegments), len(entry.Segments))] {
 		for bits, addresses := range prefixes {
 			if addresses[netip.PrefixFrom(netip.AddrFrom16(segment), bits).Masked().Addr()] {
 				return true
@@ -294,6 +299,7 @@ func (p *PluginOps) unrecordedEndedBy() v1.PluginApplyKind {
 // waiting for the restart's decision (Manager.settleRestartDecision). A
 // decision already made for p stays. The caller holds applyMu.
 func (p *PluginOps) carryRestoredLocked(old *PluginOps) {
+	p.rebuildPaths()
 	p.groups.left, old.groups.left = old.groups.left, nil
 	old.mu.Lock()
 	st := old.restoredState
@@ -411,6 +417,9 @@ func (p *PluginOps) expireKept() time.Duration {
 		}
 	}
 	p.mu.Unlock()
+	if removes && p.pathCleanupDue() && p.sweepPathsLocked() != nil {
+		b.retry()
+	}
 	if !p.keepsReplaced() {
 		return b.next
 	}
@@ -436,7 +445,10 @@ func (p *PluginOps) expireKept() time.Duration {
 		txn, groups := p.expiryDeclarationsLocked()
 		p.mu.Unlock()
 		if txn != nil && txn.inherited.IsZero() {
-			if d, err := p.normalizeComposition(txn.composition); err == nil {
+			if p.forward != nil && txn == p.forward.txn {
+				return p.forward.desired, groups
+			}
+			if d, err := p.normalizeComposition(txn.composition); err == nil && !txn.pathDenied {
 				return d, groups
 			}
 		}
@@ -510,7 +522,7 @@ func (p *PluginOps) matchingHeadendsLocked(d compositionDesired, groups []*pendi
 		for af, set := range [][]declaredHeadend{v4, v6} {
 			for _, h := range set {
 				o := headendOutput{af: AddressFamily(af), id: h.ID()}
-				if e, ok := p.groups.value(o); ok && e == *h.Entry {
+				if e, ok := p.groups.value(o); ok && p.matchesHeadend(e, h) {
 					matches[restoredKey(o)] = true
 				}
 			}
@@ -523,6 +535,10 @@ func (p *PluginOps) matchingHeadendsLocked(d compositionDesired, groups []*pendi
 			continue
 		}
 		if ok, _ := p.groups.sources.declarable(pg.g); !ok {
+			continue
+		}
+		// A plain group needs no path decision while waiting for publication.
+		if p.admitted[pg.g.Key] != pg && slices.ContainsFunc(pg.g.Headends, func(h *v1.PluginHeadendEntry) bool { return len(h.GetPaths()) != 0 }) {
 			continue
 		}
 		if g, err := p.normalizeGroup(pg.g); err == nil {

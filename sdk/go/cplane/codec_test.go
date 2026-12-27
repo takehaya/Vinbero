@@ -329,6 +329,36 @@ func TestEncodeResultsKeepsAReasonTheHostCanDecode(t *testing.T) {
 	}
 }
 
+func TestHeadendPathsFeature(t *testing.T) {
+	h := &recordingHost{}
+	c := &cplane.Client{Host: featureRecordingHost{h, cplane.FeatureHeadendVRF}}
+	e := cplane.HeadendEntry{TriggerPrefix: "10.0.0.0/8", Paths: []cplane.HeadendPath{{Segments: []string{"fd00::1"}, Weight: 4, Probe: &cplane.Probe{Dst: "fd00::2", Transit: []string{"fd00::3"}}}}, FailClosed: true}
+	if err := c.ApplyHeadendV4([]cplane.HeadendEntry{{VRF: "blue"}, e}); !errors.Is(err, cplane.ErrNoHeadendPaths) {
+		t.Fatal(err)
+	}
+	if err := c.ApplyGroups([]cplane.GroupReplace{{Key: "a", Headends: []cplane.HeadendEntry{e}}}); err == nil {
+		t.Fatal("old host accepted group")
+	}
+	if err := c.ApplyComposition(cplane.Composition{Revision: 1, Headends: []cplane.ForwardingHeadend{{Entry: e}}}); !errors.Is(err, cplane.ErrNoHeadendPaths) {
+		t.Fatal(err)
+	}
+	if h.begins != 0 {
+		t.Fatal("wrote to old host")
+	}
+	c.Host = featureRecordingHost{h, cplane.FeatureHeadendPaths}
+	if err := c.ApplyHeadendV4([]cplane.HeadendEntry{e}); err != nil {
+		t.Fatal(err)
+	}
+	var chunk v1.PluginApplyChunk
+	if err := proto.Unmarshal(h.chunks[0], &chunk); err != nil {
+		t.Fatal(err)
+	}
+	path := chunk.HeadendEntries[0].Paths[0]
+	if path.Weight != 4 || path.Probe.Transit[0] != "fd00::3" || !chunk.HeadendEntries[0].FailClosed {
+		t.Fatal(path)
+	}
+}
+
 func TestMapHostFeature(t *testing.T) {
 	h := &recordingHost{}
 	c := &cplane.Client{Host: h}

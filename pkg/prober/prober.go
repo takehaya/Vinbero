@@ -116,10 +116,13 @@ type Config struct {
 }
 
 type pathState struct {
-	target Target
-	source Target
-	token  uint16
-	seq    uint16
+	// Shared probes are static. Member groups bind their own path indices.
+	members map[uint32]bool
+	epoch   uint64
+	target  Target
+	source  Target
+	token   uint16
+	seq     uint16
 	// rounds counts probes sent on this path; unlike seq it does not
 	// wrap, so "is there a previous round" stays answerable at the
 	// uint16 wrap boundary.
@@ -145,7 +148,8 @@ type pathState struct {
 }
 
 type groupState struct {
-	paths []*pathState
+	indices []uint8
+	paths   []*pathState
 	// dirty is set when the last bitmap write failed, so the next tick
 	// retries it: a lost down-transition would otherwise keep a dead path
 	// in the forwarding set until the next state flip.
@@ -161,6 +165,8 @@ type Prober struct {
 
 	mu     sync.Mutex
 	groups map[uint32]*groupState
+	shared map[string]*pathState
+	epoch  uint64
 	tokens map[uint16]*pathState // ICMPv6 identifier -> path
 	nextTk uint16
 	// rng feeds the reply-authentication cookies. Seeded from crypto/rand:
@@ -204,6 +210,7 @@ func newWithWire(live liveWriter, w wire, cfg Config, logger *zap.Logger) *Probe
 		cfg:    cfg,
 		logger: logger.Named("prober"),
 		groups: make(map[uint32]*groupState),
+		shared: make(map[string]*pathState),
 		tokens: make(map[uint16]*pathState),
 		rng:    rand.NewChaCha8(seed),
 	}
@@ -217,6 +224,20 @@ func (p *Prober) Register(groupID uint32, targets []Target) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	p.registerLocked(groupID, targets, false)
+}
+
+// RegisterShared is for immutable plugin groups. Static targets with the
+// same destination and transport share one probe and its loss history.
+func (p *Prober) RegisterShared(groupID uint32, targets []Target) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.groups[groupID] == nil {
+		p.registerLocked(groupID, targets, true)
+	}
+}
+
+func (p *Prober) registerLocked(groupID uint32, targets []Target, shared bool) {
 	// State carries over for a target that survives the re-registration
 	// (same destination and segments): a reconcile that merely re-writes
 	// the group -- or shuffles path indexes -- must not resurrect a path
@@ -236,6 +257,14 @@ func (p *Prober) Register(groupID uint32, targets []Target) {
 		source := t
 		t.Segments = t.Transport()
 		t.Policy = nil
+		if shared {
+			gs.indices = append(gs.indices, t.PathIndex)
+			if ps := p.shared[targetKey(t)]; ps != nil {
+				ps.members[groupID] = true
+				gs.paths = append(gs.paths, ps)
+				continue
+			}
+		}
 		if q := carried[targetKey(t)]; len(q) > 0 && q[0].probeable {
 			prev := q[0]
 			carried[targetKey(t)] = q[1:]
@@ -263,6 +292,10 @@ func (p *Prober) Register(groupID uint32, targets []Target) {
 				ps.probeable = false
 			} else {
 				ps.token = tk
+				if shared {
+					ps.members = map[uint32]bool{groupID: true}
+					p.shared[targetKey(t)] = ps
+				}
 			}
 		}
 		gs.paths = append(gs.paths, ps)
@@ -292,7 +325,7 @@ func (p *Prober) Unregister(groupID uint32) {
 	if !ok {
 		return
 	}
-	p.releaseLocked(gs)
+	p.releaseLocked(groupID, gs)
 	delete(p.groups, groupID)
 	if err := p.live.DeleteEcmpLive(groupID); err != nil {
 		p.logger.Error("delete liveness bitmap",
@@ -300,8 +333,15 @@ func (p *Prober) Unregister(groupID uint32) {
 	}
 }
 
-func (p *Prober) releaseLocked(gs *groupState) {
+func (p *Prober) releaseLocked(groupID uint32, gs *groupState) {
 	for _, ps := range gs.paths {
+		if ps.members != nil {
+			delete(ps.members, groupID)
+			if len(ps.members) > 0 {
+				continue
+			}
+			delete(p.shared, targetKey(ps.target))
+		}
 		if ps.probeable {
 			delete(p.tokens, ps.token)
 		}
@@ -398,24 +438,27 @@ func (p *Prober) tick(now time.Time) {
 	var toSend []outProbe
 
 	p.mu.Lock()
+	p.epoch++
 	for groupID, gs := range p.groups {
 		changed := false
-		for _, ps := range gs.paths {
-			if !ps.probeable {
+		for i, ps := range gs.paths {
+			if !ps.probeable || ps.epoch == p.epoch {
 				continue
 			}
+			ps.epoch = p.epoch
 			if ps.refreshTransportLocked() {
 				changed = true
 			}
-			if !ps.sentAt.IsZero() {
-				if ps.judgeLocked(p.cfg.Multiplier) {
-					changed = true
-					p.logger.Info("probe path state change",
-						zap.Uint32("group_id", groupID),
-						zap.Uint8("path", ps.target.PathIndex),
-						zap.Bool("up", ps.up),
-						zap.String("dst", ps.target.Dst.String()))
+			if !ps.sentAt.IsZero() && ps.judgeLocked(p.cfg.Multiplier) {
+				for id := range ps.members {
+					p.groups[id].dirty = true
 				}
+				changed = true
+				p.logger.Info("probe path state change",
+					zap.Uint32("group_id", groupID),
+					zap.Uint8("path", gs.index(i)),
+					zap.Bool("up", ps.up),
+					zap.String("dst", ps.target.Dst.String()))
 			}
 			ps.seq++
 			ps.rounds++
@@ -499,12 +542,19 @@ func (p *Prober) handleReply(token, seq uint16, cookie uint64, from netip.Addr, 
 // index.
 func bitmapOf(gs *groupState) uint64 {
 	var bm uint64
-	for _, ps := range gs.paths {
+	for i, ps := range gs.paths {
 		if ps.up {
-			bm |= 1 << ps.target.PathIndex
+			bm |= 1 << gs.index(i)
 		}
 	}
 	return bm
+}
+
+func (gs *groupState) index(i int) uint8 {
+	if gs.indices != nil {
+		return gs.indices[i]
+	}
+	return gs.paths[i].target.PathIndex
 }
 
 // PathStatus is one path's snapshot for the ProberService.
@@ -526,10 +576,10 @@ func (p *Prober) Status() []PathStatus {
 	defer p.mu.Unlock()
 	var out []PathStatus
 	for groupID, gs := range p.groups {
-		for _, ps := range gs.paths {
+		for i, ps := range gs.paths {
 			out = append(out, PathStatus{
 				GroupID:     groupID,
-				PathIndex:   ps.target.PathIndex,
+				PathIndex:   gs.index(i),
 				Dst:         ps.target.Dst,
 				Probeable:   ps.probeable,
 				Up:          ps.up,

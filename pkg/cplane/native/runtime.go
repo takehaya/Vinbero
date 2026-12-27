@@ -17,6 +17,7 @@ import (
 	"github.com/takehaya/vinbero/sdk/go/cplane/evpncontroller"
 	"github.com/takehaya/vinbero/sdk/go/cplane/l4lb"
 	"github.com/takehaya/vinbero/sdk/go/cplane/mupcontroller"
+	"github.com/takehaya/vinbero/sdk/go/cplane/servicechain"
 	"github.com/takehaya/vinbero/sdk/go/cplane/srpce"
 	"go.uber.org/zap"
 )
@@ -119,6 +120,8 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 			i.controller, err = customcontroller.NewFromConfigure(cfg.ConfigBlob, inputFeatures, grants, h.client(), h.log)
 		case CustomCDplaneBehavior:
 			i.controller, err = cdplanecontroller.New(cfg.ConfigBlob, grants, h.client(), h.log)
+		case ServiceChain:
+			i.controller, err = servicechain.New(cfg.ConfigBlob, h.client(), h.log)
 		case SRPCE:
 			i.controller, err = srpce.NewWithClient(cfg.ConfigBlob, h.Features(), h.log, grants, h.client())
 		case BGPObserver:

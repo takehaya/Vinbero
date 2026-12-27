@@ -71,6 +71,8 @@ func sharedModule(t *testing.T, id string) []byte {
 		path = filepath.Join("..", "..", "..", "out", "cplane-l4lb.wasm")
 	case ColorSteer:
 		path = filepath.Join("..", "..", "..", "out", "cplane-color-steer.wasm")
+	case ServiceChain:
+		path = filepath.Join("..", "..", "..", "out", "cplane-service-chain.wasm")
 	case CustomBehavior:
 		path = filepath.Join("..", "..", "..", "sdk", "examples", "cplane-custom-behavior", "plugin.wasm")
 	case CustomCDplaneBehavior:
@@ -115,7 +117,7 @@ func sharedInstancesWithGrants(t *testing.T, id string, config, grants []byte) (
 		if id == ColorSteer {
 			cfg.Capabilities = wasm.Capabilities{wasm.CapSRPolicy: {}}
 		}
-		if id == CustomBehavior || id == CustomCDplaneBehavior {
+		if id == CustomBehavior || id == CustomCDplaneBehavior || id == ServiceChain {
 			cfg.Capabilities = wasm.Capabilities{wasm.CapHeadend: {}}
 		}
 		var err error
@@ -416,6 +418,28 @@ func TestColorSteerParity(t *testing.T) {
 	if calls := ops[0].Calls; len(calls) != 5 || calls[3].Value != 7 || calls[4].Method != "commit" {
 		t.Fatalf("lost algorithm did not withdraw: %v", calls)
 	}
+}
+
+func TestServiceChainEncodedParity(t *testing.T) {
+	raw, err := os.ReadFile("../../../sdk/examples/cplane-service-chain/config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	instances, ops := sharedInstances(t, ServiceChain, raw)
+	sharedCompare(t, ops)
+	if len(ops[0].Calls) != 3 || ops[0].Calls[1].Method != "put" {
+		t.Fatal("missing headend declaration")
+	}
+	var chunk v1.PluginApplyChunk
+	if err := proto.Unmarshal(ops[0].Calls[1].Data, &chunk); err != nil {
+		t.Fatal(err)
+	}
+	h := chunk.HeadendEntries[0]
+	if !h.FailClosed || len(h.Segments) != 0 || len(h.Paths) != 2 || h.Paths[1].Tier != 1 || h.Paths[0].Probe == nil {
+		t.Fatal(h)
+	}
+	sharedDeliver(t, instances, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY, ReplaySource: "bgp"})
+	sharedCompare(t, ops)
 }
 
 func TestL4LBParity(t *testing.T) {

@@ -177,6 +177,9 @@ func DecodeHeadendEntry(in *v1.PluginHeadendEntry, af AddressFamily, defaultSrc 
 	if in == nil {
 		return "", nil, fmt.Errorf("nil headend entry")
 	}
+	if len(in.Paths) > 0 || in.FailClosed {
+		return "", nil, fmt.Errorf("single headend entry cannot carry paths or fail_closed")
+	}
 	if in.GetTriggerPrefix() == "" {
 		return "", nil, fmt.Errorf("headend entry has no trigger prefix")
 	}

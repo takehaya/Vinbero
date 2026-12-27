@@ -317,6 +317,7 @@ func (p *PluginOps) handoverCleanup() cleanupDebt {
 // meanwhile runs once p holds the owner.
 func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
 	m.takeCleanup(p, old)
+	p.ops.revokeProbes()
 	if err := m.takeMaps(p); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}

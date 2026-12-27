@@ -35,14 +35,20 @@ type notifiedSID struct {
 // registered. A plugin cannot name an owner in a call, which is what keeps
 // one plugin from writing as another.
 type PluginOps struct {
-	mapBook      *mapBook
-	mapHandles   map[string]PluginMap
-	mapSweeper   *sweeper
-	mapReplay    *worker
-	mapEpoch     uint64
-	mapPending   bool
-	mapCounts    map[string]int // current registration only, under mu
-	publications *publicationBook
+	paths           *pathPool
+	usage           pathUsage                // applyMu
+	admitted        map[string]*pendingGroup // accepted keys awaiting installation, applyMu
+	unprobed        [2]bool
+	groupCapacity   bool // mu
+	forwardCapacity bool // applyMu
+	mapBook         *mapBook
+	mapHandles      map[string]PluginMap
+	mapSweeper      *sweeper
+	mapReplay       *worker
+	mapEpoch        uint64
+	mapPending      bool
+	mapCounts       map[string]int // current registration only, under mu
+	publications    *publicationBook
 
 	policies      *policyBook
 	policyName    string
@@ -285,8 +291,10 @@ type applyTxn struct {
 	// entries carry the VRF name each declares; it is resolved to an id
 	// when the set is applied, as locators are.
 	entries              []declaredHeadend
-	releasing            bool // retry a failed release even across a guest restart
-	accepted             bool // passed the quota when the plugin declared it, before the restart deadline
+	pathDenied, staged   bool
+	pathCapacity         bool // the current pending reason for a family
+	releasing            bool // retry a failed release or capacity wait across a guest restart
+	accepted             bool // passed quota before restart expiry or a composition retry
 	routes               []AdvertisedRoute
 	sids                 []LocalSID
 	groups               []*v1.PluginGroupReplace
@@ -577,14 +585,11 @@ func (p *PluginOps) decodeChunkHeadends(kind v1.PluginApplyKind, raw []*v1.Plugi
 	}
 	entries := make([]declaredHeadend, 0, len(raw))
 	for _, e := range raw {
-		prefix, entry, err := DecodeHeadendEntry(e, af, src)
+		d, err := decodeHeadend(e, af, src)
 		if err != nil {
 			return nil, fmt.Errorf("apply put: %w", err)
 		}
-		entries = append(entries, declaredHeadend{
-			HeadendDesired: HeadendDesired{TriggerPrefix: prefix, Entry: entry},
-			VRFName:        e.GetVrf(),
-		})
+		entries = append(entries, d)
 	}
 	return entries, nil
 }
@@ -996,12 +1001,12 @@ func (p *PluginOps) holdForRetry(txn *applyTxn) {
 	p.holdRefused(txn)
 }
 
-// holdRefused keeps txn for retry whatever its kind: a declaration the plugin
-// was told was taken -- staged before the publication, or held since -- and
-// that the host refused at its apply. The plugin never hears of the refusal,
-// so the host retries it, and counts it pending, until it applies or a newer
-// commit of its kind replaces it.
+// A path quota refusal ends this commit. Other staged or held declarations
+// remain pending until they apply or a newer commit replaces them.
 func (p *PluginOps) holdRefused(txn *applyTxn) {
+	if txn.pathDenied {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.gen.fenced() {
@@ -1154,6 +1159,9 @@ func (p *PluginOps) PendingDeclarations() int {
 	defer p.mu.Unlock()
 	// A condemned group still installed waits on its removal.
 	n := len(p.pending) + p.groups.sources.pendingRemovals()
+	if p.pathRetry.Load() != 0 {
+		n++
+	}
 	if p.mapPending {
 		n++
 	}
@@ -1262,7 +1270,6 @@ func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
 		// this release. Its retry deadline must not erase the cancellation.
 		p.edits.markRoutes()
 	}
-	delete(p.pending, txn.kind)
 	if txn.kind != mapKind && txn.kind != policyKind && p.headendReplay != nil && p.restoredSweepDueLocked(txn.inputEpoch) {
 		txn.complete = p.headendReplay.completeReplay(txn.inputEpoch)
 	}
@@ -1279,6 +1286,8 @@ func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
 }
 
 func (p *PluginOps) numberCommitLocked(txn *applyTxn) {
+	// An instance that traps before publication never supersedes a retry.
+	delete(p.pending, txn.kind)
 	txn.seq = p.order.Add(1)
 	if p.lastDesired == nil {
 		p.lastDesired = map[v1.PluginApplyKind]uint64{}
@@ -1297,6 +1306,7 @@ func (p *PluginOps) numberStagedLocked() {
 }
 
 func (p *PluginOps) stageCommitLocked(txn *applyTxn) {
+	txn.staged = true
 	// Declared before the plugin is live: hold it rather than apply
 	// it, so an instantiation that fails leaves nothing behind.
 	// Each kind declares a complete set. Keeping its older commits
@@ -1343,10 +1353,8 @@ func (p *PluginOps) settleReleased(txn *applyTxn) error {
 	return nil
 }
 
-// lockApply takes applyMu. Held, it is the work of another plugin or of the
-// host, which pause, when not nil, leaves out of the budget of the call
-// waiting for it. It reports false, with applyMu not held, when that
-// budget ended by the time applyMu was free.
+// lockApply returns with applyMu held. Pause excludes the wait from the
+// call budget. The result says whether time remains to apply the declaration.
 func (p *PluginOps) lockApply(pause func() func() bool) bool {
 	if pause == nil {
 		p.applyMu.Lock()
@@ -1357,11 +1365,7 @@ func (p *PluginOps) lockApply(pause func() func() bool) bool {
 	}
 	resume := pause()
 	p.applyMu.Lock()
-	if !resume() {
-		p.applyMu.Unlock()
-		return false
-	}
-	return true
+	return resume()
 }
 
 // applyTransaction is the reconcile itself, shared by a live commit and by
@@ -1386,10 +1390,22 @@ func (p *PluginOps) applySuperseding(txn *applyTxn) error {
 // applySupersedingPausing is applySuperseding for a live commit; pause is
 // lockApply's.
 func (p *PluginOps) applySupersedingPausing(txn *applyTxn, pause func() func() bool, onRefusal func(*applyTxn)) error {
-	if !p.lockApply(pause) {
+	running := p.lockApply(pause)
+	defer p.applyMu.Unlock()
+	// Publication supersedes an older wait even if this call times out.
+	// A surviving overlay must still be able to retry its release.
+	if af := slices.Index(headendKinds, txn.kind); af >= 0 {
+		if h := p.headendHolds[p.owner]; h != nil {
+			h.seq[af] = max(h.seq[af], txn.seq)
+		}
+		if old := p.usage.waiting[af]; old != nil && old.seq < txn.seq {
+			p.usage.waiting[af] = nil
+			defer func() { p.usage.replace(&p.usage.family[af], p.familyPaths(AddressFamily(af))) }()
+		}
+	}
+	if !running {
 		return errBudgetEnded
 	}
-	defer p.applyMu.Unlock()
 	if err := p.applyTransactionLocked(txn); err != nil {
 		// Publish a failed release before an intervening binding edit
 		// can restore a sibling that was already withdrawn.
@@ -1450,9 +1466,15 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 	}
 }
 
+var errSIDHeadends = errors.New("remove headends targeting departing SIDs")
+
 func (p *PluginOps) applyLocalSIDTxnLocked(txn *applyTxn) error {
-	keep, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids)
+	_, keep, err := p.withdrawSIDReferencesLocked(context.Background(), txn.sids, nil, sidChange)
 	if err != nil {
+		if errors.Is(err, errSIDHeadends) {
+			txn.releasing = true
+			p.holdRefused(txn)
+		}
 		return fmt.Errorf("apply commit: %w", err)
 	}
 	before := p.localSIDs.installs.Load()
@@ -1581,13 +1603,27 @@ func (p *PluginOps) applyStandingRoutesLocked() error {
 	return nil
 }
 
-func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
-	if err := p.countServicesLocked(); err != nil {
-		return err
+func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) (err error) {
+	af := AddressFamily(slices.Index(headendKinds, txn.kind))
+	var quotaErr error
+	if !txn.accepted && !txn.releasing {
+		var next pathView
+		next.include(txn.entries)
+		quotaErr = p.checkPathQuota(p.usage.family[af], next)
+		txn.pathDenied = quotaErr != nil
 	}
-	af := AFv4
-	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6 {
-		af = AFv6
+	// A staged set can wait for its VRF before the first map operation.
+	defer func() {
+		txn.pathCapacity = errors.Is(err, errPathCapacity)
+		if err == nil {
+			p.usage.waiting[af] = nil
+		} else if !txn.pathDenied && (txn.pathCapacity || txn.staged || txn.releasing) {
+			p.waitForFamily(af, txn)
+		}
+		p.usage.replace(&p.usage.family[af], p.familyPaths(af))
+	}()
+	if err := p.countServicesLocked(); err != nil {
+		return errors.Join(quotaErr, err)
 	}
 	h := p.headendHolds[p.owner]
 	if h != nil && p.vrfs != nil && !namesVRF(txn.entries) {
@@ -1596,10 +1632,20 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	}
 	resolved, release, err := holdDeclared(p.vrfs, txn.entries)
 	if err != nil {
-		return fmt.Errorf("apply commit: %w", err)
+		return fmt.Errorf("apply commit: %w", errors.Join(quotaErr, err))
 	}
-	res, err := p.applyHeadendSetLocked(h, af, txn, resolved[0])
-	release()
+	defer release()
+	var res ApplyResult
+	err = quotaErr
+	if err == nil {
+		err = p.preparePathsLocked([][]declaredHeadend{txn.entries}, resolved)
+	}
+	if err == nil {
+		res, err = p.applyHeadendSetLocked(h, af, txn, resolved[0])
+	} else if errors.Is(err, errPathCapacity) || errors.As(err, new(*QuotaError)) {
+		res, err = p.prunePathRefusalLocked(h, af, txn, resolved[0], err)
+	}
+	p.retirePathsLocked()
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
 	}
@@ -1661,6 +1707,9 @@ func (p *PluginOps) checkScope(txn *applyTxn) error {
 			}
 			if err := p.guard.checkHeadendIn(af, e.VRFName, e.TriggerPrefix, e.Entry.Mode); err != nil {
 				return fmt.Errorf("apply commit: %w", err)
+			}
+			if err := e.paths.checkProbes(p.guard.scope); err != nil {
+				return err
 			}
 		}
 	}
@@ -1777,7 +1826,7 @@ func ValidateChunk(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 	// declaration that names none is valid either way.
 	lent := netip.MustParseAddr("fd00::1")
 	for _, e := range msg.GetHeadendEntries() {
-		if _, _, err := DecodeHeadendEntry(e, af, lent); err != nil {
+		if _, err := decodeHeadend(e, af, lent); err != nil {
 			return err
 		}
 	}
@@ -1826,11 +1875,14 @@ func ValidateChunkInScope(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk, sco
 	}
 	lent := netip.MustParseAddr("fd00::1")
 	for _, e := range msg.GetHeadendEntries() {
-		trigger, entry, err := DecodeHeadendEntry(e, af, lent)
+		d, err := decodeHeadend(e, af, lent)
 		if err != nil {
 			return err
 		}
-		if err := scope.CheckHeadendIn(af, e.GetVrf(), trigger, entry.Mode); err != nil {
+		if err := d.paths.checkProbes(scope); err != nil {
+			return err
+		}
+		if err := scope.CheckHeadendIn(af, e.GetVrf(), d.TriggerPrefix, d.Entry.Mode); err != nil {
 			return err
 		}
 	}
@@ -2039,6 +2091,7 @@ func (p *PluginOps) BeginInstance() {
 		p.inputFault = ""
 		p.inputCleanedStrictly = false
 		p.startGroupEpochLocked()
+		p.releaseGroupPathsLocked()
 	}
 }
 
@@ -2174,11 +2227,12 @@ func (p *PluginOps) matchInheritedGroups() (int, error) {
 			reserved, err = p.headend.OwnedCount(p.owner, af)
 		}
 		if err == nil && reserved == len(held) && headendsMatch(af, held, want[af]) {
+			p.recordFamily(af, held)
 			continue
 		}
 		if err == nil {
 			var res ApplyResult
-			res, err = p.headend.ApplySet(p.owner, af, desiredHeadends(want[af]), -1)
+			res, err = p.writeFamilyLocked(af, desiredHeadends(want[af]), -1)
 			removed += res.Pruned
 		}
 		if err != nil && firstErr == nil {
@@ -2187,6 +2241,7 @@ func (p *PluginOps) matchInheritedGroups() (int, error) {
 	}
 	// The successor's first apply still reads the maps in full.
 	p.headend.ForgetApplied(p.owner)
+	p.retirePathsLocked()
 	return removed, firstErr
 }
 
@@ -2297,6 +2352,9 @@ func (p *PluginOps) fenceLocked() {
 // can be adopted as groups. AdoptHeld independently checks the maps and
 // leases under the reconciler's owner lock.
 func (p *PluginOps) pruneOutOfScopeHeadendsLocked(snapshot *[2][]HeadendDesired) (int, error) {
+	if err := p.recoverPathsLocked(); err != nil {
+		return 0, err
+	}
 	var (
 		removed  int
 		firstErr error
@@ -2319,7 +2377,7 @@ func (p *PluginOps) pruneOutOfScopeHeadendsLocked(snapshot *[2][]HeadendDesired)
 				continue
 			}
 			name, named := heldVRFName(p.vrfs, e.VRF)
-			if named && p.caps.Has(wasm.CapHeadend) && p.guard.checkHeadendIn(af, name, e.TriggerPrefix, e.Entry.Mode) == nil {
+			if named && p.mayKeepHeadend(e, af, name) {
 				keep = append(keep, e)
 			}
 		}
@@ -2334,14 +2392,16 @@ func (p *PluginOps) pruneOutOfScopeHeadendsLocked(snapshot *[2][]HeadendDesired)
 			}
 		}
 		if len(keep) == reserved && len(keep) == len(held) {
+			p.recordFamily(af, held)
 			continue
 		}
-		res, err := p.headend.ApplySet(p.owner, af, keep, -1)
+		res, err := p.writeFamilyLocked(af, keep, -1)
 		removed += res.Pruned
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
+	p.retirePathsLocked()
 	return removed, firstErr
 }
 
@@ -2372,7 +2432,7 @@ func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bo
 	if err := p.localSIDs.CatchUp(); err != nil {
 		return 0, true, err
 	}
-	removed, allowedRoute, err := p.withdrawSIDReferencesExceptLocked(ctx, keep, drop, checkLiveScope)
+	removed, allowedRoute, err := p.withdrawSIDReferencesLocked(ctx, keep, drop, checkLiveScope)
 	if err != nil {
 		return removed, true, err
 	}
@@ -2417,7 +2477,7 @@ func (p *PluginOps) pruneOutOfScope(ctx context.Context, restore bool, w *worker
 		if !p.pruneFlushesOwner() {
 			return p.pruneStrictPreservingPersistentLocalSIDs(ctx)
 		}
-		if err := p.flush(cleanupSpare); err != nil {
+		if err := p.flush(cleanupSpare, false); err != nil {
 			return 0, err
 		}
 		return 0, nil
@@ -2439,6 +2499,8 @@ func (p *PluginOps) pruneOutOfScope(ctx context.Context, restore bool, w *worker
 	removed, firstErr := p.pruneOutOfScopeHeadendsLocked(snapshot)
 	if firstErr == nil && snapshot != nil {
 		firstErr = p.restoreHeadendsLocked(*snapshot, w)
+	} else {
+		p.rebuildPaths()
 	}
 	if servicesErr != nil {
 		firstErr = servicesErr
@@ -2483,21 +2545,13 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 	if err := p.withdrawAllLocked(ctx); err != nil {
 		return 0, err
 	}
-	var (
-		removed  int
-		firstErr = p.flushServicesLocked() // the headends go even so
-	)
+	firstErr := p.flushServicesLocked()
 	p.headend.ForgetApplied(p.owner)
-	for _, af := range []AddressFamily{AFv4, AFv6} {
-		n, err := p.headend.PruneOwner(p.owner, af)
-		removed += n
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	// Adoption may have built groups before it failed. The headends
-	// are gone now, so pruning SIDs must not apply those groups again.
 	p.groups.reset()
+	defer p.rebuildPaths()
+	removed, err := p.pruneFamiliesLocked()
+	firstErr = errors.Join(firstErr, err)
+	p.retirePathsLocked()
 	if firstErr == nil {
 		sidRemoved, _, err := p.pruneOutOfScopeLocalSIDsLocked(ctx)
 		removed += sidRemoved
@@ -2531,14 +2585,6 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 	return removed, firstErr
 }
 
-// withdrawSIDReferencesLocked retires references before an allocation or dispatch
-// entry changes. It applies to live commits, publication retries and authorization
-// pruning. A failed withdrawal leaves every SID intact. Called with applyMu held.
-func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID) (func(AdvertisedRoute) bool, error) {
-	_, keep, err := p.withdrawSIDReferencesExceptLocked(ctx, desired, nil, sidChange)
-	return keep, err
-}
-
 func (p *PluginOps) retainedAddressesLocked(desired []LocalSID) (map[netip.Addr]struct{}, error) {
 	if _, _, err := p.localSIDs.prepareDesired(p.owner, desired, p.quotas.MaxLocalSIDs); err != nil {
 		return nil, err
@@ -2549,7 +2595,7 @@ func (p *PluginOps) retainedAddressesLocked(desired []LocalSID) (map[netip.Addr]
 // Return the filter to apply to the declaration once the release is
 // confirmed. Actions after the withdrawal can still fail. Revoking scope
 // is final as soon as the withdrawal succeeds. The caller holds applyMu.
-func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}, mode routeCheck) (int, func(AdvertisedRoute) bool, error) {
+func (p *PluginOps) withdrawSIDReferencesLocked(ctx context.Context, desired []LocalSID, drop map[netip.Addr]struct{}, mode routeCheck) (int, func(AdvertisedRoute) bool, error) {
 	addresses, err := p.retainedAddressesLocked(desired)
 	if err != nil {
 		return 0, nil, err
@@ -2566,7 +2612,7 @@ func (p *PluginOps) withdrawSIDReferencesExceptLocked(ctx context.Context, desir
 		return removed, nil, err
 	}
 	if err := p.removeSIDHeadendsLocked(func(got AllocatedSID) bool { return leaves(got.SID) }); err != nil {
-		return removed, nil, err
+		return removed, nil, fmt.Errorf("%w: %w", errSIDHeadends, err)
 	}
 	before := p.sidSnapshot()
 	return removed, func(r AdvertisedRoute) bool {
@@ -2859,10 +2905,11 @@ func prefersRoute(r, cur AdvertisedRoute, live string, isLive bool) bool {
 // is what unregistering runs, and it is deliberately not what a trap runs:
 // a plugin that dies is restarted and re-declares, so flushing there would
 // blackhole traffic for the length of a restart.
-func (p *PluginOps) Flush() error { return p.flush(cleanupFull) }
-func (p *PluginOps) flush(debt cleanupDebt) error {
+func (p *PluginOps) Flush() error { return p.flush(cleanupFull, true) }
+func (p *PluginOps) flush(debt cleanupDebt, explicit bool) error {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
+	defer p.rebuildPaths()
 	delete(p.headendHolds, p.owner)
 	p.discardForwardingLocked()
 	p.keptRoutes, p.keptServices = nil, nil
@@ -2899,12 +2946,19 @@ func (p *PluginOps) flush(debt cleanupDebt) error {
 		}
 	}
 	firstErr = p.flushServicesLocked()
-
-	for _, af := range []AddressFamily{AFv4, AFv6} {
-		if _, err := p.headend.PruneOwner(p.owner, af); err != nil && firstErr == nil {
-			firstErr = err
-		}
+	// A failed edit may have kept old groups for replay. No replay
+	// follows a flush, so release that protection before the sweeps.
+	p.groups.reset()
+	p.usage.waiting = [2]*applyTxn{}
+	_, err := p.pruneFamiliesLocked()
+	// An automatic takeover leaves retirement to the successor's worker.
+	if explicit && p.pathRetry.Load() != 0 {
+		p.pathRetry.Store(1)
 	}
+	if retirement := p.sweepPathsLocked(); explicit {
+		err = errors.Join(err, retirement)
+	}
+	firstErr = errors.Join(firstErr, err)
 	// Local SIDs last, and only once everything before them was removed,
 	// as the death's and the input's cleanups release them.
 	if p.localSIDs != nil && firstErr == nil {
@@ -2915,7 +2969,6 @@ func (p *PluginOps) flush(debt cleanupDebt) error {
 	if firstErr == nil && debt == cleanupFull {
 		firstErr = p.flushMapsLocked()
 	}
-	p.groups.reset()
 	if p.leases != nil {
 		if firstErr != nil {
 			// Something is still installed. The steps above each keep the

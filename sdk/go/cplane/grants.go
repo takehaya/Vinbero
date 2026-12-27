@@ -30,6 +30,7 @@ type Grants struct {
 	Locators              []string
 	VRFs                  []string
 	HeadendPrefixes       []netip.Prefix
+	ProbeDestinations     []string
 	HeadendV4Slots        []uint32
 	HeadendV6Slots        []uint32
 	EndpointSlots         []uint32
@@ -78,7 +79,7 @@ func DecodeGrants(data []byte) (Grants, error) {
 				return false
 			}
 			g.SRPolicyMaxPreference = uint32(d.Uint)
-		case 2, 3, 5, 6, 7, 13, 14, 15, 34, 41, 51:
+		case 2, 3, 5, 6, 7, 13, 14, 15, 24, 34, 41, 51:
 			if d.Type != wire.Bytes {
 				return false
 			}
@@ -102,6 +103,8 @@ func DecodeGrants(data []byte) (Grants, error) {
 				g.SRPolicyColors = append(g.SRPolicyColors, value)
 			case 15:
 				g.SRPolicyEndpoints = append(g.SRPolicyEndpoints, value)
+			case 24:
+				g.ProbeDestinations = append(g.ProbeDestinations, value)
 			case 13:
 				g.OpaqueFamilies = append(g.OpaqueFamilies, value)
 			case 34:

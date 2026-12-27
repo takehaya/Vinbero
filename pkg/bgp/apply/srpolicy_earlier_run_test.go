@@ -339,7 +339,7 @@ func TestNewApplier_PartialGroupDeleteAcrossRestarts(t *testing.T) {
 // The last VPN id can be the only one left. If allocID passed it while
 // deletion was pending, only freeIDs can supply it after the retry.
 func TestVPNGroup_LastIDAfterPartialDelete(t *testing.T) {
-	const last = esGroupIDBase - 1
+	const last = bpf.PluginGroupBase - 1
 	for _, tc := range []struct {
 		name    string
 		trigger uint32
@@ -522,7 +522,7 @@ func applyVPNPrefixes(t *testing.T, a *Applier, dp *wholeGroupDeleteDP, prefixes
 // reserved by itself, so even the highest VPN id leaves the low ones to new
 // prefixes once the tracked pass has deleted it.
 func TestNewApplier_StillListedEarlierGroupKeepsLowIDs(t *testing.T) {
-	const last = esGroupIDBase - 1
+	const last = bpf.PluginGroupBase - 1
 	dp := newWholeGroupDeleteDP(last)
 	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
 	t.Cleanup(a.Close)

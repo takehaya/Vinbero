@@ -478,6 +478,8 @@ key のサイズも互換条件に含まれます。たとえば `headend_v4_map
 - map の key か value の struct layout が違う Vinbero に入れ替えた。plugin SDK の `VINBERO_SDK_VERSION` が BREAKING として上がる版がこれにあたります
 - map 名が変わった (古い pin は使われずに残ります)
 
+pin した map をそのまま使って、headend の `paths` に対応していない版に戻す場合は、**先に `paths` を宣言する plugin をすべて登録解除してください**。plugin ごとに `vinbero plugin cplane unregister --name <name>` を実行し、成功を確認してから vinberod を停止します。古い data plane は主経路と予備経路を区別しないため、主経路が正常でも予備経路にトラフィックを送ることがあります。
+
 ### pin した map の作り直し
 
 誤って capacity を変えた場合は、まず元の値に戻してください。map を作り直すと、**転送が中断し**、SID、headend、owner、SR Policy、ECMP group など、pin していた制御状態がすべて消えます。作業時間を確保してトラフィックをほかの経路に移し、入れ直す entry と plugin の宣言を用意してください。
@@ -608,7 +610,8 @@ pin が残っていると、再び新しい版にしたときに古い値を読�
 
 ## plugin の SR Policy candidate
 
-SR Policy の権限を与えた登録には manifest version 5 以上が必要です。store は登録内容に応じて、必要な version のうち最も新しいものを使います。
+SR Policy の権限を与えた登録には manifest version 5 以上、probe の宛先を許可した登録には version 6 以上が必要です。
+store は登録内容に応じて、必要な version のうち最も新しいものを使います。
 host は設定済みの candidate が変わるたびに保存します。
 graceful restart で書き込みに失敗しても、保留が解けるか権限を取り消すまで、有効な candidate は保存したままにします。
 quota を引き下げて保存した集合が収まらなくなった場合、形式が不正な場合、または scope の外にある場合、host はその集合の復元を見送り、plugin を起動します。

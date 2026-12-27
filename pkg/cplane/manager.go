@@ -163,6 +163,7 @@ type Manager struct {
 	snapshots              SnapshotSource
 	claims                 BehaviorClaims
 	headend                *headend.Reconciler
+	paths                  *pathPool
 	headendHolds           map[bpf.OwnerTag]*headendHold // guarded by applyMu
 	quotas                 Quotas
 	store                  *Store
@@ -359,6 +360,10 @@ type ManagerConfig struct {
 	RetryForwardingCleanup func()
 	ForwardingMaps         ForwardingMapOps
 	ResolveMUPInstance     func(string) (uint32, error)
+	// PathMaps uses the same trigger maps as HeadendReconciler.
+	// ForwardingMaps implementations need only supply service maps.
+	PathMaps   pathMaps
+	PathProber pathProber
 	// Source delivers route events. May be nil, in which case plugins run
 	// but receive nothing -- useful for a daemon started without BGP.
 	Source EventSource
@@ -560,6 +565,9 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if cfg.localSIDNow != nil {
 		m.localSIDs.now = cfg.localSIDNow
 	}
+	if cfg.PathMaps != nil {
+		m.paths = &pathPool{logger: logger, maps: cfg.PathMaps, store: cfg.Store, prober: cfg.PathProber}
+	}
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
 	}
@@ -605,7 +613,7 @@ func (m *Manager) recordInventoryOwners(slotsLeft func(string) headendSlotsRead)
 	for name, scope := range m.localSIDs.inventoryScopes() {
 		m.recordUnrestored(Registration{Name: name, Scope: scope}, fmt.Errorf("local SID inventory awaiting plugin registration"))
 	}
-	owners, err := m.services.inventoryOwners()
+	owners, err := m.forwardingOwners()
 	if err != nil {
 		return err
 	}
@@ -1521,7 +1529,7 @@ func (m *Manager) awaitsRestartDecision() bool {
 }
 
 func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *plugin, debt cleanupDebt) error {
-	if err := p.ops.flush(debt); err != nil {
+	if err := p.ops.flush(debt, false); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
 	m.ownerFlushed(reg.Name)
@@ -1976,7 +1984,7 @@ func (m *Manager) Forget(name string) error {
 		return fmt.Errorf("cplane: %w: %q is not one that failed to restore",
 			ErrPluginNotRegistered, name)
 	}
-	owners, err := m.services.inventoryOwners()
+	owners, err := m.forwardingOwners()
 	if err != nil {
 		return err
 	}
@@ -2072,6 +2080,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 		return nil, err
 	}
 	ops.headendHolds = m.headendHolds
+	ops.paths = m.paths
 	ops.mapBook, ops.mapHandles = &m.mapBook, reg.mapHandles
 	if reg.Capabilities.Has(wasm.CapPublish) {
 		ops.publications = &m.publications

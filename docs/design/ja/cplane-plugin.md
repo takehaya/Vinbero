@@ -464,6 +464,63 @@ host は撤去の失敗を含む未完了の変更を `sr_policy/128/2001:db8:ff
 最初は 1 秒後に再試行し、その後は 60 秒を上限に間隔を倍にします。
 選択に負けた candidate も table に入っているため、未完了の通知はありません。
 
+### headend の経路の切り替え
+
+1 つの prefix に 1〜8 本の path を宣言すると、host は次に plugin を呼ぶ前でも path を切り替えられます。
+[service chain の例](../../../sdk/examples/cplane-service-chain/README.ja.md) では primary の応答が途絶えた間、backup を経由します。
+headend の capability、trigger prefix、VRF の許可は従来と同じです。
+segments、組み込みの mode、送信元は path ごとに指定し、親では 3 つとも空にします。
+set、group、composition でこの宣言を使える host は `FeatureHeadendPaths` (bit の値は 4096) を通知します。
+
+生きている path がある最初の tier の中で、weight (1〜65535、0 は 1 として扱います) に応じて通信を振り分けます。
+tier 0 を tier 1 より優先します。
+全 path が停止したときに packet を捨てるには `fail_closed` を有効にします。既定では全 path を使います。
+既存の flow への影響は [ECMP の選択方法](ecmp.md) を参照してください。
+
+監視する path では、echo の宛先の IPv6 address を `--probe-dst` で許可し、`probe.dst` に指定します。
+probe は最後の SID を除いたデータ経路の segment を順に通ります。別の経路を通すには `probe.transit` に 1〜9 個の segment を指定します。
+これで、その経路を通って echo の宛先まで届くかどうかが分かります。
+probe のない path は常に生きているものとして扱います。
+[prober](configuration.md#prober) が無効でも host は path を設定し、すべて生きているものとして扱い、`self` の該当する family に `UNPROBED` を表示します。
+
+同じ owner の prefix と address family の間で、同じ path の集合を共有します。
+宣言の順序は問いませんが、weight、tier、probe、全 path が停止したときの動作も一致する必要があります。
+host は新しい group を設定してから headend を切り替え、最後の参照がなくなるまで古い group を残します。
+
+host は commit ごとに 1 回、`max_ecmp_groups` と `max_probe_targets` を確認します。
+両方の family、key 付き group、受け付けた composition を合わせて、異なる path 集合と probe 先の数を数えます。
+key ごとに、最後に受け付けた宣言を再試行待ちの間も数えます。
+設定済みの path を数えるのは、その key について新しい宣言をまだ受け付けていない場合だけです。
+差し替えを拒否した場合は、前に受け付けた宣言が引き続き有効です。
+graceful restart のためだけに保留している path は除きます。再登録時に残す path は新しい登録の分に数えます。
+quota を引き下げた後でも、新たな集合も probe 先も加えない宣言は受け付けます。
+
+たとえば 2 つの key が集合 A を共有し、quota が 1 のとき、両方の key を 1 回の commit で B に変更します。
+同じ commit の 3 つ目の key が別の owner と競合しても、最初の 2 つは B に切り替えられます。
+一方の書き込みだけが成功した場合、もう一方は再試行が成功するまで A を使います。
+host が変更を受け付けた時点で、両方の key を B の利用分として数えます。
+VRF の作成、別の owner による key の解放、group の空き待ちの間も同じです。
+古い group A は node の枠を使い続けますが、plugin の quota に数えるのは B だけです。
+この状態で別の commit で C を追加すると、集合数の上限 1 を超えます。
+再試行には commit 時の判定を使います。
+宣言がいずれかの上限を超えると、host は拒否の理由を表示します。内容を直して宣言し直してください。
+
+古い group は撤去が終わるまで、node 全体で 1,024 個ある plugin 用の枠を 1 つ使います。
+撤去に失敗しても、適用済みの宣言は成功扱いです。worker は撤去だけを間隔を延ばしながら再試行し、
+完了まで `pending_declarations` に数えます。明示的に flush または unregister を実行するとすぐに再試行します。
+
+local SID の解放前に、host は両方の family で単独宣言の headend を確認します。
+書き込みが途中で止まって残った entry も対象です。
+単一の segment list または ECMP group 内の path がその SID を参照していれば、該当する headend を撤去するか差し替えます。
+再起動時に保留した宣言や再試行待ちの宣言も確認します。
+参照を取り除けない場合は SID を保持し、解放を再試行します。
+
+key 付き group や composition がその SID を使っている場合は、先にその宣言を差し替えるか撤去してください。
+host は group や composition の一部だけを削除せず、受理した宣言と適用済みの headend の両方から参照がなくなるまで SID の解放を再試行します。
+group が VRF の作成や他の owner による key の解放を待っている間も同じです。
+
+graceful restart では plugin store に保存した path の情報を、pin した group と現在の probe の許可範囲に照らして確認します。
+生死の bitmap は再起動で失われるので、残した group の probe を再開します。
 
 ### headend の差分適用
 
@@ -612,8 +669,8 @@ group も含めて、宣言の後の状態で検査します。1 つの宣言で
 
 host は、まだ適用していない group の宣言を key ごとに 1 つ持ちます。同じ key
 の新しい宣言は古いものを置き換えます。plugin が公開されていれば commit の
-ときに適用し、公開前と replay の間は公開のときに適用します。検査で拒否した
-group と reconciler が拒否した group (他 owner の key、quota など) は残して
+ときに適用し、公開前と replay の間は公開のときに適用します。[path の quota](#headend-の経路の切り替え) を満たした後、
+ほかの検査や reconciler が拒否した group (他 owner の key、entry 数の上限など) は残して
 次の event の前に再試行し、同じ宣言のほかの group は適用します。entry を互いに
 渡し合う group (2 つの group の入れ替えなど) は一緒に適用します。replay で宣言
 されなかった group の削除が、拒否された group と一緒になったときは、ほかの group が
@@ -657,7 +714,7 @@ map で 1 件ずつ確かめ、owner の entry として残っていないもの
 
 分けて適用する group は、plugin が今持つ entry に足す数の少ない組から順に適用します
 (復元した group から引き継ぐ entry は数に入れません)。削除する group と entry の減る
-group が先に entry を空け、その後で増える group を quota と照らします。quota いっぱいの
+group が先に entry を空け、その後で増える group を entry 数の quota と照らします。quota いっぱいの
 plugin の group を replay ですべて入れ替えるときも、入る分の新しい group は適用されます。
 古い entry が残るうちにすべての追加を拒否し、再試行まで何も残らない、ということはありません。
 ある組が拒否されて古い group を縮めた結果、空きが増えたときは、
@@ -1324,7 +1381,8 @@ binding の RD が変わっても key は変わりません。
 | WAITING | LEASE | 別の owner が経路の key を持っている |
 | WAITING | FORWARDING | composition の転送用 entry を先に書く必要がある |
 | WAITING | HOLD | 別の transaction が済むまで更新を待っている |
-| WAITING | CAPACITY | SR Policy の pool または map に空きがない |
+| WAITING | UNPROBED | path を設定したが prober が無効 |
+| WAITING | CAPACITY | plugin 用の ECMP group、SR Policy の pool または map に空きがない |
 | FAILED | NOT_INSTALLABLE | SR Policy の書き込みか撤去に失敗した |
 | FAILED | ENCODING | 解決後の経路を encode できない |
 | FAILED | ADVERTISE | BGP が広告を拒否した |
@@ -1696,8 +1754,8 @@ owner の状態を消すと、それより古い宣言は、再試行のため�
 ADVERTISE と COMPOSITION のうち、host が受け付けた最新の宣言が経路を決めます。
 composition を受け付ける前に、host は権限、key の重複、headend の所有者と lease、
 MUP gate、quota を検査します。quota には key 付き group の headend、uplink、peer、
-MAC entry も数えます。拒否したときは前の宣言が有効なままです。拒否した composition は、
-同じ種類の次の commit が届くか replay が始まるまで host が再試行します。
+MAC entry も数えます。拒否したときは前の宣言が有効なままです。path 集合または probe 先の上限で拒否された場合は宣言し直してください。
+それ以外の理由で拒否した composition は、同じ種類の次の commit が届くか replay が始まるまで host が再試行します。
 
 host は composition の転送を書き込む前に、宣言から外れた経路を withdraw します。
 既存の転送を削除したり上書きしたりする可能性がある場合は、値が変わる経路の古い広告も withdraw します。

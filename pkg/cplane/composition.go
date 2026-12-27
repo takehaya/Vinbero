@@ -114,33 +114,44 @@ func (p *PluginOps) normalizeForwardingHeadend(h *v1.PluginForwardingHeadend, ou
 	if prefix.Addr().Is6() {
 		af = AFv6
 	}
-	trigger, e, err := DecodeHeadendEntry(h.Entry, af, netip.Addr{})
+	d, err := decodeHeadend(h.Entry, af, netip.Addr{})
 	if err != nil {
 		return err
 	}
-	if _, err = outputAddress(h.Entry.SrcAddr); err != nil {
+	if err = p.guard.checkHeadendIn(af, d.VRFName, d.TriggerPrefix, d.Entry.Mode); err != nil {
 		return err
 	}
-	for i, seg := range h.Entry.Segments {
-		if _, err = outputSegment(i, seg); err != nil {
+	if err = d.paths.checkProbes(p.guard.scope); err != nil {
+		return err
+	}
+	if len(h.Entry.Paths) > 0 {
+		for _, path := range h.Entry.Paths {
+			if _, err = outputAddress(path.SrcAddr); err != nil {
+				return err
+			}
+		}
+	} else {
+		if _, err = outputAddress(h.Entry.SrcAddr); err != nil {
 			return err
 		}
+		for i, seg := range h.Entry.Segments {
+			if _, err = outputSegment(i, seg); err != nil {
+				return err
+			}
+		}
 	}
-	if err = p.guard.checkHeadendIn(af, h.Entry.Vrf, trigger, e.Mode); err != nil {
-		return err
-	}
-	d := declaredHeadend{HeadendDesired: HeadendDesired{TriggerPrefix: trigger, Entry: e}, VRFName: h.Entry.Vrf}
+	// Retain the decoded paths for the commit's quota even if a VRF
+	// is missing. Only resolved declarations can reach a write.
 	resolved, err := resolveDeclared(p.vrfs, []declaredHeadend{d})
-	if err != nil {
-		return err
+	if err == nil {
+		d.HeadendDesired = resolved[0]
 	}
-	d.HeadendDesired = resolved[0]
 	if af == AFv4 {
 		out.v4 = append(out.v4, d)
 	} else {
 		out.v6 = append(out.v6, d)
 	}
-	return nil
+	return err
 }
 
 func teidAllowed(teid, bits uint32, scopes []teidScope) bool {
@@ -384,15 +395,19 @@ func (p *PluginOps) normalizeComposition(m *v1.PluginApplyChunk) (compositionDes
 // applyComposedHeadends writes the composition's headend sets, as the
 // plugin's group "", in place of what the host kept of the composition of the
 // instance this one replaced (outputs_kept.go).
-func (p *PluginOps) applyComposedHeadends(goal *forwardingGoal) error {
-	d := goal.desired
-	named := p.pendingClaimsLocked()
+func (p *PluginOps) compositionGroups(d compositionDesired, named map[string]bool) []groupDeclared {
 	groups := []groupDeclared{{v4: d.v4, v6: d.v6}}
 	for _, key := range p.groups.heldFor(v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION) {
 		if !named[key] {
 			groups = append(groups, groupDeclared{key: key, removal: true})
 		}
 	}
+	return groups
+}
+
+func (p *PluginOps) applyComposedHeadends(goal *forwardingGoal) error {
+	named := p.pendingClaimsLocked()
+	groups := p.compositionGroups(goal.desired, named)
 	if named != nil {
 		groups[0].nameClaims(named)
 	}
@@ -693,6 +708,7 @@ func (p *PluginOps) applyServicesLocked(d compositionDesired) error {
 	if len(remove) == 0 {
 		return err
 	}
+	defer p.retirePathsLocked()
 	if err := p.replaceGroupsLocked(remove, nil); err != nil {
 		return err
 	}

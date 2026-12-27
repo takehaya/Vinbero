@@ -33,6 +33,7 @@ const (
 	GroupSize      Reason = 13
 	Capacity       Reason = 14
 	NotInstallable Reason = 15
+	Unprobed       Reason = 24
 )
 
 type ItemStatus struct {

@@ -29,6 +29,26 @@ func (m *Manager) ownersThatHaveNotRun() map[bpf.OwnerTag]bool {
 	return out
 }
 
+// A crash can leave a group before the first headend or registration
+// manifest is published. Keep that name visible for Unregister, and do
+// not let Forget discard the last way to clean up its forwarding state.
+func (m *Manager) forwardingOwners() (map[bpf.OwnerTag]bool, error) {
+	owners, err := m.services.inventoryOwners()
+	if err != nil || m.paths == nil {
+		return owners, err
+	}
+	groups, err := m.paths.maps.ListEcmpGroupOwners()
+	if err != nil {
+		return nil, err
+	}
+	for id, owner := range groups {
+		if id >= bpf.PluginGroupBase && id < bpf.PluginGroupEnd {
+			owners[owner] = true
+		}
+	}
+	return owners, nil
+}
+
 func (m *Manager) unregisterUnrestored(name string) error {
 	m.unrestoredMu.Lock()
 	_, held := m.unrestored[name]
@@ -57,6 +77,7 @@ func (m *Manager) unregisterUnrestored(name string) error {
 		}
 	}
 	ops.headendHolds = m.headendHolds
+	ops.paths = m.paths
 	ops.policies, ops.policyName = &m.policies, name
 	// The flush removes the name's outputs, so it ends what the name
 	// shows about them, as a running instance's flush does.

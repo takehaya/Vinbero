@@ -33,6 +33,7 @@ func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
 		return err
 	}
 	defer release()
+	p.matchInstalledPaths(d, resolved)
 	g, err := p.groups.begin([]groupReplace{{v4: resolved[0], v6: resolved[1]}})
 	if err != nil {
 		return err
@@ -99,7 +100,15 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	d, err := p.normalizeComposition(txn.composition)
 	goal := &forwardingGoal{txn: txn, desired: d}
 	if err == nil {
-		err = p.checkForwardingLocked(goal)
+		if !txn.accepted {
+			var next pathView
+			next.include(d.v4, d.v6)
+			err = p.checkPathQuota(p.usage.composition, next)
+			txn.pathDenied, txn.accepted = err != nil, err == nil
+		}
+		if err == nil {
+			err = p.checkForwardingLocked(goal)
+		}
 		if d.pruneMUP && refusedForwardingAddition(err) && !p.isStale(txn) {
 			if pruneErr := p.pruneMUPOmissionsLocked(txn.composition); pruneErr != nil {
 				err = fmt.Errorf("%w (MUP removal: %v)", err, pruneErr)
@@ -109,11 +118,12 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	if err != nil {
 		p.mu.Lock()
 		if p.currentRevisionLocked(txn) {
-			// A later refused replacement ends the retry of an incomplete
-			// group write. Let the group store remove its unrecorded entries.
-			// Keep the route barrier until a replacement supplies forwarding.
-			if p.forward != nil && p.groups.unsure && p.groups.unsureCompositionSeq == p.forward.txn.seq && txn.seq > p.forward.txn.seq {
+			// A replacement held for retry supersedes a partial write.
+			// A path quota refusal is final, so keep retrying the
+			// accepted composition and retain its quota.
+			if !txn.pathDenied && p.forward != nil && p.groups.unsure && p.groups.unsureCompositionSeq == p.forward.txn.seq && txn.seq > p.forward.txn.seq {
 				p.forward.abandoned = true
+				p.setForwardLocked(p.forward)
 				p.forwardPending.Store(false)
 				p.observeForwardingLocked()
 			}
@@ -126,7 +136,7 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 		return nil
 	}
 	goal.skipWarning = p.forward != nil && !p.forwardPending.Load() && !p.forward.abandoned && reflect.DeepEqual(p.forward.desired.peers, d.peers)
-	p.forward = goal
+	p.setForwardLocked(goal)
 	p.forwardPending.Store(true)
 	if !p.advertiseDeclHeld.Load() || p.advertiseDeclSeq < txn.seq {
 		p.holdAdvertiseDeclLocked(d.routes, txn.seq)
@@ -261,6 +271,7 @@ func (p *PluginOps) forwardingAppliedLocked(goal *forwardingGoal) {
 }
 
 func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
+	p.forwardCapacity = false
 	d := goal.desired
 	p.serviceEntries = -1
 	if err := p.services.prune(p.owner, d.uplinks, d.peers); err != nil {
@@ -270,6 +281,7 @@ func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
 		p.serviceEntries = 0
 	}
 	if err := p.applyComposedHeadends(goal); err != nil {
+		p.forwardCapacity = errors.Is(err, errPathCapacity)
 		return err
 	}
 	if p.services == nil {
@@ -322,7 +334,7 @@ func (p *PluginOps) checkReservedLocked(g *groupTxn) error {
 	return p.checkForwardingQuotaLocked(g, n)
 }
 func (p *PluginOps) discardForwardingLocked() {
-	p.forward = nil
+	p.setForwardLocked(nil)
 	p.serviceEntries = 0
 	p.forwardPending.Store(false)
 	p.observeForwardingLocked()
@@ -354,7 +366,7 @@ func (p *PluginOps) refreshForwardingLocked() error {
 		p.forwardPending.Store(true)
 		return err
 	}
-	p.forward = next
+	p.setForwardLocked(next)
 	p.forwardPending.Store(true)
 	return nil
 }
@@ -370,4 +382,20 @@ func (p *PluginOps) countServicesLocked() error {
 		p.serviceEntries = n
 	}
 	return err
+}
+
+func (p *PluginOps) matchInstalledPaths(d compositionDesired, resolved [][]HeadendDesired) {
+	// Compare against installed ids without allocating a group before
+	// acceptance. An unchanged path set must not trigger withdrawals.
+	for af, set := range [][]declaredHeadend{d.v4, d.v6} {
+		for i, h := range set {
+			if h.paths == nil {
+				continue
+			}
+			out := headendOutput{af: AddressFamily(af), id: resolved[af][i].ID()}
+			if e, ok := p.groups.value(out); ok && p.matchesHeadend(e, h) {
+				resolved[af][i].Entry = &e
+			}
+		}
+	}
 }

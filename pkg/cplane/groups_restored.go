@@ -102,8 +102,12 @@ func (s *groupStore) restored() []string { return s.heldFor(0) }
 // kind ends them, or with zero the restored ones, sorted.
 func (s *groupStore) heldFor(kind v1.PluginApplyKind) []string {
 	var keys []string
-	for key, g := range s.groups {
-		if isRestoredKey(key) && g.endedBy == kind {
+	candidates := maps.Keys(s.groups)
+	if kind != 0 {
+		candidates = maps.Keys(s.keptKeys)
+	}
+	for key := range candidates {
+		if isRestoredKey(key) && s.groups[key].endedBy == kind {
 			keys = append(keys, key)
 		}
 	}
@@ -113,26 +117,9 @@ func (s *groupStore) heldFor(kind v1.PluginApplyKind) []string {
 
 // kept is the keys of the groups the host holds since a registration replaced
 // the instance that declared them, sorted.
-func (s *groupStore) kept() []string {
-	var keys []string
-	for key, g := range s.groups {
-		if g.endedBy != 0 {
-			keys = append(keys, key)
-		}
-	}
-	slices.Sort(keys)
-	return keys
-}
+func (s *groupStore) kept() []string { return slices.Sorted(maps.Keys(s.keptKeys)) }
 
-// keepsAny reports whether kept names any.
-func (s *groupStore) keepsAny() bool {
-	for _, g := range s.groups {
-		if g.endedBy != 0 {
-			return true
-		}
-	}
-	return false
-}
+func (s *groupStore) keepsAny() bool { return len(s.keptKeys) != 0 }
 
 // keptBy is how the host holds each of the store's outputs for a successor
 // registered now. One the store's instance declared starts to wait, for a
@@ -178,19 +165,18 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool
 			return removed, err
 		}
 	} else {
+		defer p.retirePathsLocked()
 		p.headend.ForgetApplied(p.owner)
-		for _, af := range []AddressFamily{AFv4, AFv6} {
-			pruned, perr := p.headend.PruneOwner(p.owner, af)
-			removed += pruned
-			if perr != nil {
-				return removed, perr
-			}
+		removed, err = p.pruneFamiliesLocked()
+		if err != nil {
+			return removed, err
 		}
 	}
 	// Load the restored groups before deciding which SIDs can go.
 	// A headend in scope can still point to a SID outside it.
 	p.headend.ForgetApplied(p.owner)
 	p.groups.reset()
+	defer p.rebuildPaths()
 	p.groups.groups, p.groups.byOutput, p.groups.left = map[string]*outputGroup{}, map[headendOutput]string{}, map[headendOutput]struct{}{}
 	if adoptGroups {
 		restored := func(headendOutput) keptGroup { return keptGroup{} }
@@ -233,7 +219,7 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool
 // map state into the reconciler. Nothing is written. The store has no groups
 // before. Caller holds applyMu.
 func (p *PluginOps) holdHeadendsLocked(kept func(headendOutput) keptGroup, snapshot *[2][]HeadendDesired) error {
-	p.groups.groups, p.groups.byOutput = map[string]*outputGroup{}, map[headendOutput]string{}
+	p.groups.groups, p.groups.byOutput, p.groups.keptKeys = map[string]*outputGroup{}, map[headendOutput]string{}, nil
 	for _, af := range []AddressFamily{AFv4, AFv6} {
 		var held []HeadendDesired
 		if snapshot != nil {
@@ -255,8 +241,7 @@ func (p *PluginOps) holdHeadendsLocked(kept func(headendOutput) keptGroup, snaps
 			}
 			o := headendOutput{af: af, id: id}
 			key := restoredKey(o)
-			p.groups.groups[key] = &outputGroup{headends: map[headendOutput]bpf.HeadendEntry{o: *e.Entry}, keptGroup: kept(o)}
-			p.groups.byOutput[o] = key
+			p.groups.install(key, &outputGroup{headends: map[headendOutput]bpf.HeadendEntry{o: *e.Entry}, keptGroup: kept(o)})
 		}
 	}
 	// The maps' entries become the reconciler's record, so the replay's
@@ -399,10 +384,24 @@ func (s *groupStore) heldPastSweep(key string, sweepRestored, compositionPending
 func (p *PluginOps) expireRestored() time.Duration {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	now := time.Now()
+	b := keptBounds{now: time.Now(), hold: p.restoredHold()}
 	h := p.headendHolds[p.owner]
+	if o := p.pathOwner(); o != nil && p.pathCleanupDue() {
+		// The last trigger may have gone before its group deletion
+		// failed. Finish the cleanup only while this generation owns it.
+		p.mu.Lock()
+		owns := p.gen.removesOwnerState() || p.gen == genDeadKept
+		p.mu.Unlock()
+		if owns && p.sweepPathsLocked() != nil {
+			// Failed group deletion must not extend unrelated holds.
+			if o.repair {
+				return restoredRetryEvery
+			}
+			b.retry()
+		}
+	}
 	if p.groups.sources == nil && h == nil {
-		return 0
+		return b.next
 	}
 	keys := p.groups.restored()
 	unadoptedSIDs := len(p.undeclaredSIDs(false)) > 0
@@ -411,15 +410,15 @@ func (p *PluginOps) expireRestored() time.Duration {
 	st, gen := p.restoredState, p.gen
 	p.mu.Unlock()
 	if (h == nil && len(keys) == 0 && !unadoptedSIDs && !evpn && len(p.groups.left) == 0) || !st.decided {
-		return 0
+		return b.next
 	}
 	if !gen.removesOwnerState() && !(h != nil && gen == genDeadKept) {
 		// It does not hold the owner yet: the predecessor's headends may
 		// still lead to the SIDs.
 		return restoredRetryEvery
 	}
-	if wait := st.at.Add(p.restoredHold()).Sub(now); wait > 0 {
-		return wait
+	if !b.passed(st.at) {
+		return b.next
 	}
 	if h != nil {
 		return p.expireHeadendsLocked(h)
@@ -441,7 +440,7 @@ func (p *PluginOps) expireRestored() time.Duration {
 	if retry {
 		return restoredRetryEvery
 	}
-	return 0
+	return b.next
 }
 
 // errRestoredEVPNLeft: restored entries could not all be removed.
@@ -550,7 +549,7 @@ func (p *PluginOps) expireUnadoptedSIDsLocked(due func(AllocatedSID) bool) bool 
 // before their first apply writes them: a start that finds the mark adopts
 // the owner's headends. A failed write is retried at the next apply; until
 // then a restart flushes, as without the mark. The caller holds applyMu.
-func (p *PluginOps) markGroupsLocked(decl map[string]*v1.PluginGroupReplace) {
+func (p *PluginOps) markGroupsLocked(decl map[string]*pendingGroup) {
 	if p.groupsMarked || p.markGroups == nil || len(decl) == 0 {
 		return
 	}

@@ -29,11 +29,13 @@ import (
 )
 
 const (
-	MaxSegments   = 10
-	IPv4AddrLen   = 4
-	IPv6AddrLen   = 16
-	EcmpMaxPaths  = 8 // Must match ECMP_MAX_PATHS in xdp_prog.h
-	EcmpGroupNone = 0 // headend_entry.group_id sentinel (ECMP_GROUP_NONE)
+	MaxSegments            = 10
+	IPv4AddrLen            = 4
+	IPv6AddrLen            = 16
+	EcmpMaxPaths           = 8 // Must match ECMP_MAX_PATHS in xdp_prog.h
+	PluginGroupBase uint32 = 0x40000000
+	PluginGroupEnd  uint32 = 0x80000000
+	EcmpGroupNone          = 0 // headend_entry.group_id sentinel (ECMP_GROUP_NONE)
 )
 
 // The bd_peer index layout of one bridge domain. It must match MAX_BUM_NEXTHOPS
@@ -3330,6 +3332,12 @@ type EcmpPath struct {
 // letting them mask freshly installed paths would starve those paths until
 // the prober's next write. The prober re-registers after a group change.
 func (m *MapOperations) PutEcmpGroup(groupID uint32, paths []EcmpPath, owner OwnerTag) error {
+	return m.PutEcmpGroupPolicy(groupID, paths, owner, 0, false)
+}
+
+// PutEcmpGroupPolicy installs a group with a primary path mask and the
+// all-dead action. A fail-closed trigger must have no fallback segments.
+func (m *MapOperations) PutEcmpGroupPolicy(groupID uint32, paths []EcmpPath, owner OwnerTag, primary uint8, failClosed bool) error {
 	defer m.encapWrote(m.ecmpPathDsts(paths)...)
 	if err := validateEcmpGroup(groupID, paths); err != nil {
 		return err
@@ -3345,27 +3353,36 @@ func (m *MapOperations) PutEcmpGroup(groupID uint32, paths []EcmpPath, owner Own
 	// deleting the just-written slots would leave a live group with missing
 	// paths. A failed replace instead leaves a mixed-generation path set
 	// that the next PutEcmpGroup or DeleteEcmpGroup converges.
-	var cleanup func()
+	// Publish ownership before even the first slot. A restart can then
+	// find and remove a partial group through the owner inventory.
 	if !alreadyOwned {
-		cleanup = m.deleteEcmpPathSlots(groupID, n)
+		if err := m.ecmpGroupOwners.Put(groupID, owner); err != nil {
+			return fmt.Errorf("failed to put ecmp group owner: %w", err)
+		}
 	}
 	var info EcmpGroupInfo
 	info.NumPaths = uint8(n)
+	info.Primary = primary
+	if failClosed {
+		info.Flags = 1
+	}
 	for i, p := range paths {
 		info.Weight[i] = p.Weight
 		pe := *p.Entry
 		pe.GroupId = EcmpGroupNone // a path is terminal; the dispatcher never re-resolves
 		pk := EcmpPathKey{GroupId: groupID, PathIndex: uint32(i)}
 		if err := m.objs.EcmpPathMap.Put(pk, &pe); err != nil {
-			if cleanup != nil {
-				cleanup()
+			if !alreadyOwned {
+				m.rollbackEcmpGroup(groupID, i)
 			}
 			return fmt.Errorf("put ecmp_path_map[%d,%d]: %w", groupID, i, err)
 		}
 	}
-	if err := putMainAndOwner(m.objs.EcmpGroupMap, m.ecmpGroupOwners, groupID, &info,
-		owner, alreadyOwned, "ecmp group", cleanup, m); err != nil {
-		return err
+	if err := m.objs.EcmpGroupMap.Put(groupID, &info); err != nil {
+		if !alreadyOwned {
+			m.rollbackEcmpGroup(groupID, n)
+		}
+		return fmt.Errorf("failed to put ecmp group entry: %w", err)
 	}
 	if alreadyOwned {
 		return m.trimReplacedEcmpGroup(groupID, n)
@@ -3399,14 +3416,14 @@ func validateEcmpGroup(groupID uint32, paths []EcmpPath) error {
 	return nil
 }
 
-// deleteEcmpPathSlots returns the rollback of a fresh PutEcmpGroup: it
-// deletes path slots 0..n-1 of the group, ignoring failures.
-func (m *MapOperations) deleteEcmpPathSlots(groupID uint32, n int) func() {
-	return func() {
-		for i := range n {
-			_ = deleteMapKey(m.objs.EcmpPathMap, EcmpPathKey{GroupId: groupID, PathIndex: uint32(i)})
+// Leave the owner visible to the next sweep if rollback is incomplete.
+func (m *MapOperations) rollbackEcmpGroup(groupID uint32, n int) {
+	for i := range n {
+		if deleteMapKey(m.objs.EcmpPathMap, EcmpPathKey{GroupId: groupID, PathIndex: uint32(i)}) != nil {
+			return
 		}
 	}
+	_ = m.ecmpGroupOwners.Delete(groupID)
 }
 
 // trimReplacedEcmpGroup finishes a replace that installed n paths: it
