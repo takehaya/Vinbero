@@ -683,3 +683,31 @@ func TestObservationBadSignature(t *testing.T) {
 		t.Fatalf("want guest feature signature error, got %v", err)
 	}
 }
+
+type queryOps struct {
+	recordingOps
+	calls int
+}
+
+func (o *queryOps) Query(ctx context.Context, _ []byte, _ int) ([]byte, int64) {
+	o.calls++
+	return []byte("answer"), 0
+}
+
+func TestQueryBudget(t *testing.T) {
+	ops := &queryOps{}
+	inst := mustInstantiate(t, "query", Config{Ops: ops, Limits: Limits{CallTimeout: 50 * time.Millisecond}})
+	ctx := t.Context()
+	if n := inst.hostQuery(ctx, inst.mod, 0, 1, 128, 2); n != 6 {
+		t.Fatal(n)
+	}
+	if b, ok := inst.mod.Memory().Read(128, 6); !ok || !bytes.Equal(b, make([]byte, 6)) {
+		t.Fatal("partial output", b)
+	}
+	if n := inst.hostQuery(ctx, inst.mod, 65535, 2, 128, 6); n != -1 {
+		t.Fatal(n)
+	}
+	if _, err := inst.HandleEvents(ctx, []byte("x")); !errors.Is(err, ErrCallTimeout) || ops.calls < 2 {
+		t.Fatal(err, ops.calls)
+	}
+}

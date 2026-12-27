@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/zap"
@@ -41,6 +42,7 @@ type PluginOps struct {
 	unprobed        [2]bool
 	groupCapacity   bool // mu
 	forwardCapacity bool // applyMu
+	queryTail       atomic.Pointer[hashTail]
 	mapBook         *mapBook
 	mapHandles      map[string]PluginMap
 	mapSweeper      *sweeper

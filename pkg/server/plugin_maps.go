@@ -309,3 +309,24 @@ func (s *PluginServer) SaveMapOrder(owner string, order cplane.MapOrder) error {
 	}
 	return s.records.syncDir(s.records.dir)
 }
+
+// OpenQueryMap takes a private reference before the slot can change.
+// Neither a read grant nor a cursor holds a writer reservation.
+func (s *PluginServer) OpenQueryMap(id string) (*ebpf.Map, error) {
+	if !s.slotMu.TryLock() {
+		return nil, errors.New("slot busy")
+	}
+	defer s.slotMu.Unlock()
+	m := s.tables[id]
+	if m == nil {
+		return nil, nil
+	}
+	if m.Map != nil {
+		return m.Map.Clone()
+	}
+	return ebpf.NewMapFromID(m.kernelID)
+}
+
+func (s *PluginServer) QuerySlot(kind string, slot uint32) (bpf.SlotStatsEntry, error) {
+	return s.mapOps.ReadSlot(kind, slot)
+}

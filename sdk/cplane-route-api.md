@@ -148,7 +148,7 @@ MUP sessions are handed away from built-ins only by explicit delegation matching
 EVPN delegation similarly checks the bridge domain.
 Delegations stay reserved when a plugin fails or cannot restore, and cannot be taken by a different plugin while cleanup is outstanding.
 Changing input policy requires unregistering and finishing cleanup first.
-A registration writes the highest store manifest version its features need: 2 for a legacy registration, 3 with an input policy, 4 for a native backend, 5 for SR Policy, 6 for probe destinations, 7 for advertise prefixes or observe, 8 for maps and 9 for publish.
+A registration writes the highest store manifest version its features need: 2 for a legacy registration, 3 with an input policy, 4 for a native backend, 5 for SR Policy, 6 for probe destinations, 7 for advertise prefixes or observe, 8 for maps, 9 for publish and 10 for reading a map.
 An older daemon refuses a version it does not know, so it never restores a registration while ignoring what that version added.
 
 The initial MUP builders support GTP4 ST1+ISD and ST2+DSD.

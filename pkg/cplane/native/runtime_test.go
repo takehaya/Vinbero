@@ -370,3 +370,21 @@ func TestInstantiateConfigureFailureIsNotAnAdmission(t *testing.T) {
 		})
 	}
 }
+
+func TestQueryOuterBudget(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	i := Instance{host: &host{ops: &recorder{}, limit: 256}, timeout: time.Second}
+	calls := 0
+	err := i.call(ctx, func() error {
+		cancel()
+		for range 10 {
+			calls++
+			_, _ = i.host.Query([]byte{1})
+		}
+		return nil
+	})
+	if calls != 1 || !errors.Is(err, context.Canceled) || !i.closed {
+		t.Fatalf("expired call allowed %d attempts, err=%v", calls, err)
+	}
+}

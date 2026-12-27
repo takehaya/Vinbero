@@ -21,6 +21,18 @@ controller は replay の終わりと、経路が変わった後の tick で、�
 最後の経路が取り消されると、その転送先は表から消えます。
 転送先が一つもなければ program は packet を破棄します。
 
+既定では各転送先に順番に一つずつ bucket を割り当てます。
+tick ごとに重みを調整するには、読み取りの grant を一つ加えて登録し直します。
+
+```sh
+vinbero plugin cplane register --name l4lb --wasm out/cplane-l4lb.wasm --family ipv6_unicast --tick-ms 1000 --capability map --headend-v4-slot 16 --map headend_v4:16/maglev --observe map:headend_v4:16/maglev
+```
+
+経路に変更がない tick で、controller は bucket ごとの packet 数を読みます。
+増分が転送先全体の平均を超えた転送先には、次の表では 2 回に 1 回だけ bucket を割り当てます。
+bucket を書き直すと counter がリセットされることがあるので、増分は概算です。
+native では `--wasm out/cplane-l4lb.wasm` を省きます。
+
 ## 後片付け
 
 ```sh
