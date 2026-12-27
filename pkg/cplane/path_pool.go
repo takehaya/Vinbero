@@ -215,8 +215,11 @@ func (p *PluginOps) allowsPaths(e *bpf.HeadendEntry) bool {
 	if e.GroupId == 0 {
 		return true
 	}
-	g := p.pathGroup(e.GroupId)
-	return g != nil && g.set != nil && !g.retiring && p.guard != nil && g.set.checkProbes(p.guard.scope) == nil
+	return p.mayProbe(p.pathGroup(e.GroupId))
+}
+
+func (p *PluginOps) mayProbe(g *installedPath) bool {
+	return g != nil && g.set != nil && !g.retiring && p.guard != nil && p.caps.Has(wasm.CapHeadend) && g.set.checkProbes(p.guard.scope) == nil
 }
 
 func (p *PluginOps) pathTargetsSID(e bpf.HeadendEntry, prefixes map[int]map[netip.Addr]bool) bool {
@@ -272,6 +275,30 @@ func (pool *pathPool) start(id uint32, g *installedPath) {
 	}
 }
 
+func (pool *pathPool) stop(id uint32, g *installedPath) {
+	if g.probing {
+		pool.prober.Unregister(id)
+		g.probing = false
+	}
+}
+
+// A narrower registration takes effect even if removing a trigger fails.
+// Stop just this owner's subscriptions before attempting any map cleanup.
+func (p *PluginOps) revokeProbes() {
+	if p.paths == nil || p.paths.prober == nil {
+		return
+	}
+	p.applyMu.Lock()
+	defer p.applyMu.Unlock()
+	if o := p.pathOwner(); o != nil {
+		for id, g := range o.groups {
+			if g.probing && !p.mayProbe(g) {
+				p.paths.stop(id, g)
+			}
+		}
+	}
+}
+
 // Retiring groups can have just some path slots left. They must never
 // satisfy a declaration, even one with exactly the same path set.
 func (pool *pathPool) remove(owner bpf.OwnerTag, id uint32, g *installedPath) error {
@@ -279,10 +306,7 @@ func (pool *pathPool) remove(owner bpf.OwnerTag, id uint32, g *installedPath) er
 		return fmt.Errorf("headend still references plugin group %d", id)
 	}
 	g.retiring = true
-	if g.probing {
-		pool.prober.Unregister(id)
-		g.probing = false
-	}
+	pool.stop(id, g)
 	if err := pool.maps.DeleteEcmpGroup(id, owner); err != nil {
 		return err
 	}

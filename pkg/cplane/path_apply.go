@@ -270,7 +270,8 @@ func (p *PluginOps) sweepPathsLocked() error {
 			}
 			continue
 		}
-		if g.set == nil || g.retiring || p.guard == nil || g.set.checkProbes(p.guard.scope) != nil {
+		if !p.mayProbe(g) {
+			p.paths.stop(id, g)
 			continue
 		}
 		p.paths.start(id, g)

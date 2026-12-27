@@ -927,3 +927,46 @@ func TestHeadendPathsRestartUnregister(t *testing.T) {
 		})
 	}
 }
+
+func TestHeadendPathsRevokeProbeOnFailedPrune(t *testing.T) {
+	s := newServiceFake()
+	f := newPathFixture(t, s.fakeHeadendOps)
+	m, err := NewManager(ManagerConfig{AllowNative: true, Claims: newFakeClaims(), Source: newFakeSource(),
+		EncapSource: testEncapSource, Headend: s, ForwardingMaps: s, PathMaps: f, PathProber: f, Store: newTestStore(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	defer m.Close(ctx)
+	raw, err := os.ReadFile("../../sdk/examples/cplane-service-chain/config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "192.0.2.0/24"
+	scope, err := ParseScope(ScopeSpec{HeadendPrefixes: []string{prefix}, ProbeDestinations: []string{"2001:db8:4::1/128"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := Registration{Name: native.ServiceChain, Backend: BackendNative, NativeID: native.ServiceChain,
+		NativeVersion: native.ImplementationVersion, Config: raw, Capabilities: wasm.Capabilities{wasm.CapHeadend: {}}, Scope: scope}
+	if err := m.Register(ctx, reg); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "service chain probe", func() bool {
+		m.applyMu.Lock()
+		defer m.applyMu.Unlock()
+		return len(f.probes) == 1 && f.v4[prefix] != nil
+	})
+	f.failDelete(prefix)
+	reg.Scope.ProbeDestinations = nil
+	if err := m.Register(ctx, reg); err == nil || !m.isUnrestored(reg.Name) {
+		t.Fatal("expected a stopped registration after the failed delete", err)
+	}
+	if len(f.probes) != 0 || f.v4[prefix] == nil {
+		t.Fatalf("probe grant was revoked while the trigger survived: %v", f.probes)
+	}
+	f.failDelete("")
+	if err := m.Unregister(ctx, reg.Name); err != nil {
+		t.Fatal(err)
+	}
+}
