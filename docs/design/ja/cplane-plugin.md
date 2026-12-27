@@ -1793,6 +1793,8 @@ MUP と EVPN の context input envelope には grants を入れていません�
 運ぶのは、host が経路を絞り込む context の割り当て、host が一度に渡す path の
 上限 (input policy の `max_paths`。既定 4096、最大 65536)、WASM の instance の call timeout と
 operator の payload です。
+正の call timeout は envelope にも plugin store にもミリ秒単位で記録します。
+1 ミリ秒未満の端数は切り捨て、最小値は 1 ミリ秒です。0 を指定すると host の既定値を使います。
 grants は context 登録の plugin も同じ関数で読めるので、envelope には
 繰り返し入れません。
 ただし context ごとに、MUP の出力の scope (`PluginInputContext.mup_output`) も入れます。context が

@@ -1850,6 +1850,8 @@ The MUP and EVPN context input envelopes do not include grants. What an envelope
 context assignment by which the host narrows routes, the maximum number of paths the host passes
 at once (the input policy's `max_paths`; default 4096, maximum 65536), the call timeout of a WASM
 instance, and the operator's payload.
+The envelope and the plugin store express a positive call timeout in whole milliseconds,
+rounding down with a minimum of 1 ms. A zero timeout selects the host default.
 A plugin registered with contexts reads grants through the same function, so the envelope does
 not repeat them.
 Each context also states its MUP output scope (`PluginInputContext.mup_output`): the MUP route
