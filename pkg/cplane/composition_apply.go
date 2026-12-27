@@ -118,10 +118,10 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	if err != nil {
 		p.mu.Lock()
 		if p.currentRevisionLocked(txn) {
-			// A later refused replacement ends the retry of an incomplete
-			// group write. Let the group store remove its unrecorded entries.
-			// Keep the route barrier until a replacement supplies forwarding.
-			if p.forward != nil && p.groups.unsure && p.groups.unsureCompositionSeq == p.forward.txn.seq && txn.seq > p.forward.txn.seq {
+			// A replacement held for retry supersedes a partial write.
+			// A path quota refusal is final, so keep retrying the
+			// accepted composition and retain its quota.
+			if !txn.pathDenied && p.forward != nil && p.groups.unsure && p.groups.unsureCompositionSeq == p.forward.txn.seq && txn.seq > p.forward.txn.seq {
 				p.forward.abandoned = true
 				p.setForwardLocked(p.forward)
 				p.forwardPending.Store(false)

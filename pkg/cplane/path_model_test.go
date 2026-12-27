@@ -311,6 +311,15 @@ func (m *pathModel) family(af AddressFamily, v, mask int, staged bool) {
 	if m.failedKey == "" {
 		return
 	}
+	m.interruptedFamily(af, next)
+}
+
+// Deletes precede puts within each family. An interrupted withdrawal can
+// also complete the first family before it stops in the second one.
+func (m *pathModel) interruptedFamily(af AddressFamily, next pathState) {
+	first := int(af) * 4
+	end := min(first+3, len(m.want))
+	done := int(af) < slices.Index(modelPrefixes[:], m.failedKey)/4
 	surviving := &m.want
 	if slices.ContainsFunc(m.held[first:end], func(v int) bool { return v != 0 }) {
 		if m.partial[af] == nil {
@@ -324,7 +333,7 @@ func (m *pathModel) family(af AddressFamily, v, mask int, staged bool) {
 			continue
 		}
 		before := modelPrefixes[i] < m.failedKey
-		if (m.kind == triggerPut && (next[i] == 0 || before)) || (m.kind == triggerDelete && next[i] == 0 && before) {
+		if done || (m.kind == triggerPut && (next[i] == 0 || before)) || (m.kind == triggerDelete && next[i] == 0 && before) {
 			surviving[i] = next[i]
 		}
 	}
@@ -489,6 +498,36 @@ func (m *pathModel) released() {
 		}
 	}
 }
+
+// A failed withdrawal keeps the declaration, but a later refusal can
+// expose successful prunes or puts from this attempt behind a hold.
+func (m *pathModel) interruptedWithdrawal() {
+	last := slices.Index(modelPrefixes[:], m.failedKey)
+	if last < 0 {
+		return
+	}
+	for af := 0; af <= last/4; af++ {
+		if m.p.pending[headendKinds[af]] != nil {
+			continue
+		}
+		next := m.want
+		affected := false
+		for i := af * 4; i < min(af*4+3, len(next)); i++ {
+			if next[i] >= localPath {
+				next[i] = 0
+				affected = true
+			}
+			partial := m.partial[af]
+			if m.held[i] >= localPath || partial != nil && partial[i] >= localPath {
+				affected = true
+			}
+		}
+		if affected {
+			m.interruptedFamily(AddressFamily(af), next)
+		}
+	}
+}
+
 func (m *pathModel) step(op, v, mask int) {
 	p := m.p
 	if op < 10 {
@@ -566,18 +605,7 @@ func (m *pathModel) step(op, v, mask int) {
 				if !p.localSIDs.OwnsSID(p.owner, m.sid) || p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID] == nil {
 					m.t.Fatalf("failed withdrawal lost SID or retry: %v", err)
 				}
-				// Without an overlay or pending declaration, a successful
-				// prune is final even when a later operation fails.
-				for i, v := range m.want {
-					af := i / 4
-					held := m.held[af*4 : min(af*4+4, len(m.held))]
-					if p.pending[headendKinds[af]] != nil || slices.ContainsFunc(held, func(x int) bool { return x != 0 }) {
-						continue
-					}
-					if (v == localPath || v == localPlain) && (modelPrefixes[i] < m.failedKey || m.kind == triggerPut && i/4 == slices.Index(modelPrefixes[:], m.failedKey)/4) {
-						m.want[i] = 0
-					}
-				}
+				m.interruptedWithdrawal()
 			}
 			m.released()
 		}
@@ -1357,4 +1385,70 @@ func TestHeadendPathInterruptedAfterRefusal(t *testing.T) {
 			m.settle()
 		})
 	}
+}
+
+// A path quota refusal cannot supersede an accepted composition, even
+// when the earlier write stopped between its two triggers.
+func TestHeadendPathPartialCompositionRefusal(t *testing.T) {
+	m := newPathModel(t, true)
+	m.step(10, 0, 0)
+	commit := func(a, b int) error {
+		m.revision++
+		c := &v1.PluginApplyChunk{DesiredRevision: m.revision}
+		for i, v := range []int{a, b} {
+			c.ForwardingHeadends = append(c.ForwardingHeadends, &v1.PluginForwardingHeadend{Context: "mobile", Entry: m.entry(i, v)})
+		}
+		return putComposition(m.p, c)
+	}
+	m.step(13, triggerPut, 1)
+	if err := commit(1, 1); !acceptedWaiting(err) || m.installed() != (pathState{1}) {
+		t.Fatalf("expected a partial composition, got %v, %v", m.installed(), err)
+	}
+	m.want = pathState{1, 1}
+	m.check(false)
+	if err := commit(2, 3); !errors.As(err, new(*QuotaError)) {
+		t.Fatalf("expected a quota refusal, got %v", err)
+	}
+	m.check(false)
+	m.settle()
+}
+
+// A retry may resolve a missing VRF but still be blocked by the pool.
+// Resolution belongs to the write, not to a new admission of this key.
+func TestHeadendPathRetryKeepsAdmission(t *testing.T) {
+	m := newPathModel(t, true)
+	m.step(23, 0, 0)
+	m.strictEdit(1, 2)
+	key := modelPrefixes[1]
+	pg := m.p.admitted[key]
+	if pg == nil || len(pg.v4) != 1 || pg.v4[0].VRF != 0 {
+		t.Fatal("missing admission while the VRF is unavailable")
+	}
+	m.vrfs.ids = map[string]uint32{testVRF: 7}
+	m.step(14, 0, 0)
+	m.retry()
+	if m.p.admitted[key] != pg || pg.v4[0].VRF != 0 {
+		t.Fatal("retry replaced the admitted declaration")
+	}
+	m.check(false)
+	m.settle()
+}
+
+// The failed withdrawal deleted an unheld addition before the rewrite
+// of the held key failed. A quota refusal must not revive that addition.
+func TestHeadendPathRefusalAfterSIDPrune(t *testing.T) {
+	m := newPathModel(t, false)
+	m.family(AFv4, 1, 4, false)
+	m.takeover(true, false)
+	m.step(13, triggerPut, 1)
+	m.family(AFv4, localPath, 3, false)
+	m.step(20, 0, 0)
+	if !m.releasing || m.failedKey != modelPrefixes[2] {
+		t.Fatal("expected a failed rewrite of the held key")
+	}
+	m.family(AFv6, localPath, 3, false)
+	m.step(10, 0, 0)
+	m.family(AFv4, 1, 1, false)
+	m.check(false)
+	m.settle()
 }
