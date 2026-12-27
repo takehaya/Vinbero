@@ -77,11 +77,11 @@ func TestReplayAndPathIdentity(t *testing.T) {
 
 func TestShortest(t *testing.T) {
 	a, b, c, d, e := &vertex{router: "a"}, &vertex{router: "b"}, &vertex{router: "c"}, &vertex{router: "d"}, &vertex{router: "e"}
-	a.edges = []edge{{c, 1}, {b, 8}, {b, 1}, {d, 9}}
-	b.edges = []edge{{c, 0}, {d, 2}}
-	c.edges = []edge{{b, 0}, {d, 2}}
-	e.edges = []edge{{a, 1}}
-	shortest(a)
+	a.edges = []edge{{to: c, cost: 1}, {to: b, cost: 8}, {to: b, cost: 1}, {to: d, cost: 9}}
+	b.edges = []edge{{to: c, cost: 0}, {to: d, cost: 2}}
+	c.edges = []edge{{to: b, cost: 0}, {to: d, cost: 2}}
+	e.edges = []edge{{to: a, cost: 1}}
+	shortest([]*vertex{a, b, c, d, e}, a, nil)
 	if b.cost != 1 || c.cost != 1 || d.cost != 3 || d.parent != b || e.parent != nil {
 		t.Fatalf("parallel links, tie, zero-cost cycle or reverse link: b=%+v c=%+v d=%+v e=%+v", b, c, d, e)
 	}
@@ -100,7 +100,7 @@ func TestTopologyAndDomain(t *testing.T) {
 		{Destination: "ba2"}: {Type: 2, Local: b, Remote: a, Attributes: attr, Identifier: 1},
 		{Destination: "ba3"}: {Type: 2, Local: b, Remote: a, Attributes: attr, ProtocolID: 1},
 	}
-	nodes, links := graph(paths)
+	nodes, links, _ := graph(paths, false)
 	if len(nodes) != 2 || links != 1 || len(nodes[0].edges) != 1 || nodes[0].edges[0].cost != 0 {
 		t.Fatalf("nodes=%v links=%d", nodes, links)
 	}

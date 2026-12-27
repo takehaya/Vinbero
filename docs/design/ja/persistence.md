@@ -24,7 +24,7 @@
 | Headend v4 / v6 (`hv4` / `hv6 create`) | `pin_maps` | BGP の applier が書いた entry は、BGP の有無にかかわらず起動時に全 VRF から消す ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。BGP を有効にした `graceful_restart` の起動では、同じ ASN の VPN の entry を残し、経路を受け直さなかった分だけを後で消す ([graceful restart](#graceful-restart)) |
 | BD peer / VLAN table / 静的 FDB (`peer`、`vt`、`fdb create`) | `pin_maps` | FDB は学習でも埋まる。BGP の applier が書いた EVPN の FDB と peer は、BGP の有無にかかわらず起動時に消す。`graceful_restart` を有効にして BGP を有効にした起動では、消さずに掃除まで残す ([graceful restart での EVPN の entry](#graceful-restart-での-evpn-の-entry))。peer の index の範囲に合わない entry が残っていれば起動を拒否する ([BD peer の index](#bd-peer-の-index)) |
 | BGP で受信した経路 (headend、EVPN の FDB と peer、ES の member と DF 選出、SR Policy) | BGP | session が上がって経路を受け直すと書き直す。`graceful_restart` では、graceful restart の family の転送を受け直すまで続ける |
-| `srpce` の BGP-LS topology と最短経路 | BGP | plugin store に残るのは登録内容、input policy、起点です。graceful restart の場合も、plugin は replay とその後の更新から最短経路木を組み立て直します |
+| `srpce` の BGP-LS topology と最短経路 | BGP | plugin store に残るのは登録内容、input policy、起点、設定した intent です。graceful restart の場合も、plugin は replay とその後の更新から経路を求め直します |
 | operator の BGP 広告 (`bgp advertise-*`)、MUP route (`mup create`)、local SR Policy (`sr-policy`) | `state.json` | `--bgp-enabled` で起動したとき、BGP neighbor への接続開始前に自動で再登録・再広告する (`pin_maps` の有無を問わない) ([operator の BGP 広告・MUP・local SR Policy](#operator-の-bgp-広告muplocal-sr-policy)) |
 | 登録済み XDP plugin (`PROG_ARRAY`) | 登録の記録 (state file と同じ directory の `xdp-plugins/`) | 起動の初めに、記録した ELF を同じ slot に load し直す ([Plugin 登録](#plugin-登録)) |
 | XDP プログラムの attach | 戻らない (fd とともに消える)。`graceful_restart` では pin した link が残る | 起動時に `internal.devices` と `state.json` の device に attach し直す。`graceful_restart` では残った link を引き継ぐ ([XDP program の attach](#xdp-program-の-attach)) |

@@ -6,11 +6,17 @@ import (
 	"github.com/takehaya/vinbero/sdk/go/cplane/srpce"
 )
 
+var client *cplane.Client
+
 func init() {
 	var current *srpce.Controller
 	guest.Register(guest.Handlers{
 		Configure: func(config []byte) error {
-			next, err := srpce.New(config, guest.InputFeatures(), guest.Log)
+			grants, err := guest.Grants()
+			if err != nil {
+				return err
+			}
+			next, err := srpce.NewWithClient(config, guest.InputFeatures(), guest.Log, grants, client)
 			if err == nil {
 				current = next
 			}

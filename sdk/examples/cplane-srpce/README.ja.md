@@ -2,7 +2,8 @@
 
 `srpce` を使うと、BGP-LS の peer が広告した link と、指定した起点から各 router までの cost を確認できます。
 この plugin は有向 link と最短経路木を log に出します。
-書き込みの権限は不要で、SR Policy は設定しません。
+起点を 16 進数で渡す場合は書き込み権限が要りません。
+同じ controller に JSON で intent を渡し、SR Policy の書き込みを許可すると、color の付いた VPN 経路に使う transport segment を求めます。
 
 ## 起動する
 
@@ -50,3 +51,60 @@ log で各 node を識別できるよう、router ID が重複しない 1 つの
 起点が見つからない場合や複数ある場合は、その回の計算を見送ります。
 Prefix と SID の広告も入力の上限に数えますが、辺は増えません。
 log の出力が daemon のレート制限を超えると、一部の行が省かれます。
+
+## color 100 の経路で group 3 を避ける
+
+この node のすべての VRF で color 100 をこの plugin 用に確保します。
+[intent の設定例](intents.json) では、administrative group の bit 3 が立った link を除き、`2001:db8::7` までの TE metric の合計が最小になる経路を求めます。
+peer と input policy は先ほどと同じです。
+読み取り専用の例が動いていれば、先に `vinbero plugin cplane unregister --name srpce` で登録を解除します。
+
+```json
+{
+  "root": "0a000001",
+  "intents": [
+    {"color": 100, "endpoint": "2001:db8::7", "metric": "te", "exclude": ["3"], "preference": 90}
+  ]
+}
+```
+
+```sh
+make cplane-srpce
+vinbero plugin cplane register --name srpce --family ls --tick-ms 1000 \
+  --input-policy sdk/examples/cplane-srpce/policy.json \
+  --config sdk/examples/cplane-srpce/intents.json --wasm out/cplane-srpce-policies.wasm \
+  --capability sr_policy --sr-policy-color 100 --sr-policy-endpoint 2001:db8::7/128
+vinbero sr-policy list
+```
+
+host は設定を読む前に WASM の import を検査するため、ビルド時に読み取り専用と書き込み用の module を分けています。
+native で動かす場合は `--wasm` とその引数を省きます。
+color と endpoint は許可した範囲から選び、同じ組を複数の intent に指定しないでください。
+color と preference には正の整数、endpoint には global scope の IPv6 unicast address、metric には `igp` か `te` を指定します。
+指定した metric のない link は使いません。
+省略可能な `exclude` には、最下位の `"0"` から `"31"` までの bit 番号を文字列の配列で指定します。
+
+endpoint に最長一致する IPv6 Prefix NLRI を広告した node が宛先です。
+起点とその prefix の広告元をそれぞれ一意に決められ、peer 間で広告内容が一致するように、デフォルトの topology 全体を受け取ってください。
+controller は SRv6 SID NLRI から algorithm 0 の End SID を取得します。
+各経由点から IGP の最短経路が 1 本に定まり、選んだ link をその順に通る範囲で、最も遠い node の SID を使います。
+並列 link などのために node SID では次の 1 hop も指定できないときは、選んだ link の algorithm 0 の End.X SID を使います。
+複数の node や link が共有する SID と、隣接関係の集合を示す S flag が立った End.X SID は使いません。
+最短経路の計算は intent ごとに最大 1 回、経由点ごとに最大 1 回で、VPN 経路の数には依存しません。
+到達できる範囲で各 link の cost が IGP の値と同じなら、最初の最短経路木を再利用します。
+
+`vinbero sr-policy list` で preference 90 の候補を確認します。
+この候補が選ばれると、該当する VPN 経路では service SID の前に候補の transport segment を通ります。
+node、経路、必要な SID が欠けた場合や、transport segment が host の上限の 9 個を超えた場合は、候補を宣言から外します。
+候補を作れるかどうかが変わると log に記録します。
+有効な候補がなければ、パケットは service SID に直接向かいます。
+replay の終了時には、候補が 0 件でも全体を宣言します。
+その後の変更は次の tick でまとめて処理し、拒否された宣言や待ち状態の宣言も tick で再試行します。
+
+`BenchmarkSRPCETick` で変更後の tick にかかった時間は、Intel Core i9-12900K で `-race` と `GOMAXPROCS=2` を指定して 5 回測った平均で、native が 22 ms、WASM が 285 ms でした。
+この条件では、どちらも 1 回の呼び出しの上限（デフォルトで 2 秒）に収まりました。
+node は 1,000、片方向の link は 4,000、intent は 50 件で、各候補の segment は 1 個です。
+除外条件に該当する link がなく、すべての intent で 1 つの IGP 最短経路木を再利用できました。
+metric を変更しても候補が変わらない場合を測りました。
+コンパイル、replay、event の配送にかかる時間は含みません。
+経由点が増えると、最短経路を求める回数も増えます。
