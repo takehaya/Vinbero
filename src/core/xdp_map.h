@@ -215,19 +215,17 @@ static __always_inline int resolve_ingress_vrf(struct xdp_md *ctx, __u16 vlan_id
 }
 
 // SR Policy map: policy_id (headend_entry.policy_id) -> transport SID list.
-// Full-width keys only. One update replaces the complete value
+// HASH so a policy update / withdraw is one O(1), atomic-per-value write
 // regardless of how many routes steer onto it; a missing entry is the
 // "fall back to bare service SID" signal for the XDP headend. This default
 // is overridable from config via settings.entries.sr_policy.capacity
 // (pkg/bpf/bpf.go), like the other control maps.
 struct {
-    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
-    __type(key, struct sr_policy_key);
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, __u32);
     __type(value, struct sr_policy_value);
     __uint(max_entries, 1024);
-    // Retire replaced elements through RCU. A packet keeps one immutable
-    // set of weights, fold boundaries and SIDs until it finishes.
-    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
+    __uint(map_flags, BPF_F_RDONLY_PROG);
 } sr_policy_map SEC(".maps");
 
 // ========== ECMP path groups ==========
