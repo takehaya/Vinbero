@@ -310,13 +310,18 @@ func NewApplier(dp dataPlane, locators *locator.Manager, vrfBindings *vrfbgp.Man
 	return a
 }
 
-// Close stops background workers owned by the applier (such as asynchronous
-// SR Policy ID persistence) and flushes any pending snapshot. Safe to call
-// multiple times.
+// Close stops background workers owned by the applier (such as the refused-route
+// replay timer and asynchronous SR Policy ID persistence) and flushes any
+// pending snapshot. Safe to call multiple times.
 func (a *Applier) Close() {
-	if a == nil || a.srPolicy == nil {
+	if a == nil {
 		return
 	}
+	a.vpnMu.Lock()
+	if a.vpnGroups != nil {
+		a.vpnGroups.stopRefusedReplay()
+	}
+	a.vpnMu.Unlock()
 	// Finish a failed walk even if shutdown cancelled the tracked retry.
 	// If it still fails, the next startup sweeps dangling learned MACs
 	// before reuse, including holds in a shared allocator on reload.
@@ -325,7 +330,9 @@ func (a *Applier) Close() {
 		a.removeLearnedBehind()
 	}
 	a.evpnMu.Unlock()
-	a.srPolicy.close()
+	if a.srPolicy != nil {
+		a.srPolicy.close()
+	}
 }
 
 // SetMUPDefaultAllow toggles the MUP receive-side default-allow escape hatch.

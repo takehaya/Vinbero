@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1756,5 +1757,79 @@ func TestVPNGroup_RefusedPathReplayedAfterTheTableFillsAgain(t *testing.T) {
 	case f := <-asked:
 		t.Fatalf("asked for %v again without a retirement, want nothing", f)
 	default:
+	}
+}
+
+// Close stops an armed refused-destination replay timer under vpnMu so no
+// replay callback runs after Close returns.
+func TestVPNGroup_CloseStopsRefusedReplayTimer(t *testing.T) {
+	old := refusedReplayDelay
+	refusedReplayDelay = 150 * time.Millisecond
+	t.Cleanup(func() { refusedReplayDelay = old })
+
+	fh := newFakeHeadend()
+	a := NewApplier(fh, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+	asked := make(chan []bgp.Family, 4)
+	a.SetCapacityRetry(func(f []bgp.Family) { asked <- f })
+
+	prefix := func(i int) string { return fmt.Sprintf("10.%d.%d.0/24", i/256, i%256) }
+	for i := range maxTrackedVPNDests {
+		a.Apply(vpnEvent(prefix(i), "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	}
+	for i := range refusedReplayBatch {
+		a.Apply(vpnEvent(fmt.Sprintf("11.0.%d.0/24", i), "65000:1", "fd00:1:1:a::", "fd00::1", false))
+	}
+	// Freeing fewer than refusedReplayBatch slots arms refusedTimer.
+	a.Apply(vpnEvent(prefix(0), "65000:1", "fd00:1:1:a::", "fd00::1", true))
+
+	a.vpnMu.Lock()
+	armed := a.vpnGroups.refusedTimer != nil
+	a.vpnMu.Unlock()
+	if !armed {
+		t.Fatal("refusedTimer was not armed after partial retirement")
+	}
+
+	a.Close()
+	a.Close() // idempotent
+
+	a.vpnMu.Lock()
+	cleared := a.vpnGroups.refusedTimer == nil
+	a.vpnMu.Unlock()
+	if !cleared {
+		t.Fatal("refusedTimer was not cleared by Close")
+	}
+
+	time.Sleep(3 * refusedReplayDelay)
+	select {
+	case f := <-asked:
+		t.Fatalf("refusedTimer fired after Close and asked for %v, want nothing", f)
+	default:
+	}
+
+	// Racing expiration at Close: even if AfterFunc fires as Close acquires
+	// vpnMu, no callback may run after Close returns.
+	refusedReplayDelay = 2 * time.Millisecond
+	for range 5 {
+		a2 := NewApplier(newFakeHeadend(), testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop())
+		var closed, afterClose atomic.Bool
+		a2.SetCapacityRetry(func([]bgp.Family) {
+			if closed.Load() {
+				afterClose.Store(true)
+			}
+		})
+		for i := range maxTrackedVPNDests {
+			a2.Apply(vpnEvent(prefix(i), "65000:1", "fd00:1:1:a::", "fd00::1", false))
+		}
+		for i := range 2 {
+			a2.Apply(vpnEvent(fmt.Sprintf("11.0.%d.0/24", i), "65000:1", "fd00:1:1:a::", "fd00::1", false))
+		}
+		a2.Apply(vpnEvent(prefix(0), "65000:1", "fd00:1:1:a::", "fd00::1", true))
+		time.Sleep(refusedReplayDelay)
+		a2.Close()
+		closed.Store(true)
+		time.Sleep(5 * refusedReplayDelay)
+		if afterClose.Load() {
+			t.Fatal("refusedTimer callback ran after Close returned")
+		}
 	}
 }
