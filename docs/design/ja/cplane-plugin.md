@@ -263,10 +263,10 @@ plugin を登録しても peer との session は変わりません。
 host は `input_features` の `FeatureLS` (8192) で対応を示し、`bgp_path` で topology を渡します。
 [srpce の例](../../../sdk/examples/cplane-srpce/README.ja.md) は Node と Link の広告を読み、書き込み権限なしで最短経路木を求めます。
 live の更新でも snapshot でも destination の key は GoBGP が serialize した NLRI 全体です。
-現在使っている GoBGP は未知の NLRI descriptor の一部を RIB に入れる前に落とすため、その部分だけが違う経路を 1 つにまとめることがあります。
-Node descriptor の中に未知の sub-TLV があると、GoBGP が NLRI をシリアライズできず、plugin に key が届かないこともあります。
+Node descriptor の中の sub-TLV も含め、未知の NLRI descriptor を保持する GoBGP を使ってください。
+その部分を読み飛ばす古い decoder では、別々の経路が 1 つにまとまったり、key を作れなかったりします。
 SDK は受け取った key の全 byte を保ちます。
-GoBGP が End.X の sub-TLV の一部を落とすと、host は LS 属性を検証できないため、属性を除いて NLRI を渡します。
+GoBGP または host が壊れた LS 属性を破棄した場合も、plugin には NLRI が届きます。
 
 ## behavior の claim
 

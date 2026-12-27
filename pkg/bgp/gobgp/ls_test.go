@@ -54,8 +54,7 @@ func TestLSWire(t *testing.T) {
 	testLSWire(t, lsNode)
 }
 
-// Run the same lifecycle with identical known descriptors when the
-// packet decoder can carry the distinguishing bytes into the RIB.
+// Unknown descriptors must distinguish destinations throughout their lifecycle.
 func TestLSWireUnknownDescriptor(t *testing.T) {
 	node := func(value byte) []byte {
 		b := lsNode(1)
@@ -70,8 +69,8 @@ func TestLSWireUnknownDescriptor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Equal(raw, lsNode(1)) {
-		t.Skip("the pinned GoBGP decoder drops unknown NLRI descriptors before RIB insertion")
+	if !bytes.Equal(raw, node(1)) {
+		t.Fatalf("GoBGP changed the LS destination before RIB insertion: got %x, want %x", raw, node(1))
 	}
 	t.Run("top level", func(t *testing.T) { testLSWire(t, node) })
 	t.Run("node descriptor", func(t *testing.T) {

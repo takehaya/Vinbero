@@ -272,10 +272,10 @@ Registering a plugin leaves peer sessions unchanged.
 The host reports `FeatureLS` (8192) in `input_features` and delivers the topology in `bgp_path`.
 The [srpce example](../../../sdk/examples/cplane-srpce/README.md) reads Node and Link advertisements and computes a shortest-path tree without write capabilities.
 The live stream and snapshots use the same destination key, the complete NLRI serialized by GoBGP.
-The pinned GoBGP decoder drops some unknown NLRI descriptors before they reach its RIB, so paths distinguished only by such a descriptor can collapse.
-An unknown sub-TLV inside a node descriptor can also prevent GoBGP from serializing the NLRI, leaving the plugin without a key.
-The SDK preserves every byte of the key it receives.
-If GoBGP loses part of an End.X sub-TLV, the host can no longer validate the LS attribute. It omits that attribute and keeps the NLRI.
+Use a GoBGP build that preserves unknown NLRI descriptors, including sub-TLVs of a node descriptor.
+Older decoders that drop these bytes can merge distinct destinations or fail to produce a key.
+The SDK keeps the full key it receives.
+If GoBGP or the host discards a malformed LS attribute, the plugin still receives the NLRI.
 
 ## Behavior claims
 
