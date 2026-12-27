@@ -913,8 +913,9 @@ Handler execution and client reads have no time limit.
 Incomplete HTTP/2 headers close the connection after two minutes with no other active request.
 An HTTP/2 body timeout fails only that request and leaves the connection open.
 
-At shutdown, `vinberod` stops accepting requests and closes any connections still open when the 10-second grace period expires.
-It waits for running handlers to return before stopping BGP and closing the maps. A slow handler can therefore delay shutdown beyond 10 seconds.
+At shutdown, `vinberod` stops accepting requests and gives HTTP connections up to 10 seconds to finish.
+It waits for any route replay in progress before closing the remaining connections, even if the deadline has passed.
+It then waits for running handlers to return before stopping BGP and closing the maps. A slow replay or handler can delay shutdown beyond 10 seconds.
 
 `GET /metrics` collects these metrics on each scrape in Prometheus exposition format.
 

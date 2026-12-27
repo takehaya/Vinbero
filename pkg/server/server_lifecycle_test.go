@@ -222,9 +222,15 @@ func TestStartAsyncLogsServeFailure(t *testing.T) {
 // A Shutdown whose deadline passes still closes the listener, and closes the
 // connections: no further call arrives on them.
 func TestShutdownDeadlineClosesConnections(t *testing.T) {
+	t.Run("Shutdown", func(t *testing.T) { checkShutdownDeadline(t, false) })
+	t.Run("ShutdownAndWait", func(t *testing.T) { checkShutdownDeadline(t, true) })
+}
+
+func checkShutdownDeadline(t *testing.T, wait bool) {
 	s := newLifecycleServer(zap.NewNop())
 	inHandler, release := make(chan struct{}), make(chan struct{})
-	defer close(release)
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	s.Mux().HandleFunc("/block", func(http.ResponseWriter, *http.Request) {
 		close(inHandler)
 		<-release
@@ -243,13 +249,32 @@ func TestShutdownDeadlineClosesConnections(t *testing.T) {
 	waitClosed(t, inHandler)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	if err := s.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("Shutdown with a call running = %v, want %v", err, context.DeadlineExceeded)
+	stop := s.Shutdown
+	if wait {
+		stop = s.ShutdownAndWait
 	}
-	requireNotListening(t, "after Shutdown")
+	done := make(chan error, 1)
+	go func() { done <- stop(ctx) }()
 	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Errorf("read on a connection left open at the deadline = %v, want it closed", err)
+		t.Fatalf("read on a connection left open at the deadline = %v, want it closed", err)
+	}
+	requireNotListening(t, "after the deadline")
+	if wait {
+		select {
+		case err := <-done:
+			t.Fatalf("ShutdownAndWait returned %v while a handler was still running", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		unblock()
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("shutdown error = %v, want %v", err, context.DeadlineExceeded)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("shutdown did not return")
 	}
 }
 
