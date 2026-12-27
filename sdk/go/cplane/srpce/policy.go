@@ -123,7 +123,7 @@ func (i *intent) compute(nodes []*vertex, root, dst *vertex) ([]string, string) 
 	if root == nil || dst == nil || root == dst {
 		return nil, "no distinct root and destination"
 	}
-	shortest(nodes, root, i)
+	ordinary := shortest(nodes, root, i)
 	if dst.parent == nil {
 		return nil, "unreachable"
 	}
@@ -137,7 +137,12 @@ func (i *intent) compute(nodes []*vertex, root, dst *vertex) ([]string, string) 
 		if len(list) == 9 {
 			return nil, "more than nine segments"
 		}
-		shortest(nodes, root, nil)
+		// Reuse the intent tree for the first waypoint when the
+		// constraints did not change any reachable edge.
+		if !ordinary {
+			shortest(nodes, root, nil)
+		}
+		ordinary = false
 		n, sid := waypoint(path)
 		if !sid.IsValid() {
 			return nil, "missing End or End.X SID"

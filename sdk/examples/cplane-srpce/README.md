@@ -89,7 +89,8 @@ The controller uses algorithm 0 End SIDs from SRv6 SID NLRIs.
 At each waypoint it selects the farthest node with a SID whose unique IGP shortest path follows exactly the chosen links.
 If even the next hop cannot be forced by a node SID, for example because of parallel links, it uses the chosen link's algorithm 0 End.X SID.
 The controller skips SIDs shared by multiple nodes or links and End.X SIDs marked as adjacency sets.
-This calculation runs once per intent and once per waypoint, independently of the number of VPN routes.
+The controller runs Dijkstra once per intent and at most once per waypoint, independently of the number of VPN routes.
+It reuses the first tree if the intent leaves every reachable IGP cost unchanged.
 
 Check the candidate with preference 90 in `vinbero sr-policy list`.
 If it wins, matching VPN routes use its transport segments before the service SID.

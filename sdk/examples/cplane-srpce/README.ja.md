@@ -90,7 +90,8 @@ controller は SRv6 SID NLRI から algorithm 0 の End SID を取得します�
 各経由点から IGP の最短経路が 1 本に定まり、選んだ link をその順に通る範囲で、最も遠い node の SID を使います。
 並列 link などのために node SID では次の 1 hop も指定できないときは、選んだ link の algorithm 0 の End.X SID を使います。
 複数の node や link が共有する SID と、隣接関係の集合を示す S flag が立った End.X SID は使いません。
-最短経路の計算は intent ごとに 1 回、経由点ごとに 1 回で、VPN 経路の数には依存しません。
+最短経路の計算は intent ごとに 1 回、経由点ごとに最大 1 回で、VPN 経路の数には依存しません。
+到達できる範囲で各 link の cost が IGP の値と同じなら、最初の最短経路木を再利用します。
 
 `vinbero sr-policy list` で preference 90 の候補を確認します。
 この候補が選ばれると、該当する VPN 経路では service SID の前に候補の transport segment を通ります。

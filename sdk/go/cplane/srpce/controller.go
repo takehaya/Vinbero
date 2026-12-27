@@ -306,7 +306,9 @@ func compare(a, b *vertex) int {
 
 // Keep one queue entry per unsettled vertex. A cheaper route moves it
 // up the heap without allocating another entry in the WASM guest.
-func shortest(nodes []*vertex, root *vertex, want *intent) {
+// Return whether all reachable edges had their ordinary IGP costs.
+func shortest(nodes []*vertex, root *vertex, want *intent) bool {
+	ordinary := true
 	for _, v := range nodes {
 		v.parent, v.via, v.tie, v.cost = nil, nil, false, noMetric
 	}
@@ -317,6 +319,7 @@ func shortest(nodes []*vertex, root *vertex, want *intent) {
 		for j := range u.edges {
 			e := &u.edges[j]
 			cost := e.metric(want)
+			ordinary = ordinary && cost == e.cost
 			if cost == noMetric {
 				continue
 			}
@@ -339,6 +342,7 @@ func shortest(nodes []*vertex, root *vertex, want *intent) {
 			}
 		}
 	}
+	return ordinary
 }
 
 func (e *edge) metric(want *intent) uint64 {
