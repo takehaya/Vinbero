@@ -789,7 +789,7 @@ Keep the original startup options on every start, including temporary starts. Fo
 
 ### Checking the target version
 
-The cplane store writes the highest manifest version required by each registration. Version 2 is the base, 3 adds input policy, 4 native plugins, 5 SR Policy, 6 probe destinations, 7 host observations or prefix grants, 8 controller maps and 9 publication or `plugin:` observations. A daemon that does not recognize the version leaves the registration unrestored. Check `vinbero plugin cplane stats` and register a compatible plugin on the target version if needed.
+The cplane store writes the highest manifest version required by each registration. Version 2 is the base, 3 adds input policy, 4 native plugins, 5 SR Policy, 6 probe destinations, 7 host observations or prefix grants, 8 controller maps, 9 publication or `plugin:` observations and 10 reading a map with `--observe map:`. A daemon that does not recognize the version leaves the registration unrestored. Check `vinbero plugin cplane stats` and register a compatible plugin on the target version if needed.
 
 Check each record in `state.json`. Strict readers reject unknown fields at startup. Check `bd_id` in `service_sids`, `passive_set`, `ebgp_multihop_set` and `add_paths_receive_set` in `runtime_bgp_peers`, and `route_targets_from` in MUP records. Unknown fields in `vrf_objects` can disappear silently on the next save.
 

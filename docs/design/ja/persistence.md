@@ -789,7 +789,7 @@ plugin の local SID と、それを使う VRF の経路には、次の限界が
 
 ### 戻す版で読めるか確認する
 
-cplane store は登録ごとに必要な manifest の version のうち最も新しいものを書きます。基本は 2、input policy は 3、native plugin は 4、SR Policy は 5、probe の宛先は 6、ホストの観測や prefix の grant は 7、controller の map は 8、公開や `plugin:` の観測は 9 です。旧版が知らない version の登録は復元されません。`vinbero plugin cplane stats` で確認し、必要なら旧版で使える plugin を登録し直します。
+cplane store は登録ごとに必要な manifest の version のうち最も新しいものを書きます。基本は 2、input policy は 3、native plugin は 4、SR Policy は 5、probe の宛先は 6、ホストの観測や prefix の grant は 7、controller の map は 8、公開や `plugin:` の観測は 9、`--observe map:` による map の読み取りは 10 です。旧版が知らない version の登録は復元されません。`vinbero plugin cplane stats` で確認し、必要なら旧版で使える plugin を登録し直します。
 
 `state.json` は記録ごとに確認します。厳密に読み取る記録に未知の項目があると起動できません。`service_sids` の `bd_id`、`runtime_bgp_peers` の `passive_set`、`ebgp_multihop_set`、`add_paths_receive_set`、MUP の `route_targets_from` を確認してください。`vrf_objects` では未知の項目が次の保存時に警告なく消えることがあります。
 
