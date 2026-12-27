@@ -593,11 +593,12 @@ func (t *srPolicyTable) allocID(key policyKey) uint32 {
 
 // gc drops a policy that has no steering references and no candidate paths,
 // returning its id to freeIDs for reuse. While graceful-restart retention is
-// active (t.retaining), gc waits for the first sweep. After that, only ids
-// still protected by the sweep (t.kept) stay out of reuse.
+// active (t.retaining), an id the earlier run may have used waits for the
+// first sweep. After that, only ids still protected by the sweep (t.kept)
+// stay out of reuse.
 // Caller holds t.mu.
 func (t *srPolicyTable) gc(key policyKey, st *policyState) {
-	if st.refs > 0 || len(st.candidates) > 0 || t.retaining {
+	if st.refs > 0 || len(st.candidates) > 0 || t.retaining && st.id <= t.earlierMaxID {
 		return
 	}
 	if _, kept := t.kept[st.id]; kept {

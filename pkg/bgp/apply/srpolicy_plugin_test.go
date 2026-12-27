@@ -115,6 +115,7 @@ func TestPluginSRPolicyFailedFirstWriteDuringRestart(t *testing.T) {
 	a := &Applier{srPolicy: table}
 	ep := netip.MustParseAddr("2001:db8::1")
 	table.retaining = true
+	table.earlierMaxID = 7
 	table.retainedIDs = map[policyKey]uint32{{1, ep}: 7}
 	table.retainedMapIDs = map[uint32]struct{}{7: {}}
 	table.nextID = 7
@@ -168,5 +169,31 @@ func TestPluginSRPolicyBGPRefresh(t *testing.T) {
 		if !slices.Equal(dp.current[id], segs("fd00::3")) {
 			t.Fatalf("fresh BGP preference %d: got %v, want BGP", pref, dp.current[id])
 		}
+	}
+}
+
+// Keys that come and go before the sweep leave neither records nor saved ids
+// behind. An id of the earlier run stays, because a surviving trigger can
+// name it.
+func TestPluginSRPolicyWithdrawnDuringRestart(t *testing.T) {
+	dp := newSRPolicyGRDP()
+	dp.policies[7] = segs("fd00::7")
+	store := &memSRPolicyStore{ids: map[string]uint32{"100/2001:db8::1": 7}}
+	a := NewApplier(dp, testLocatorManager(t), vrfbgp.NewManager(), &fakeFib{}, "LOC1", 65000, zap.NewNop(),
+		WithGracefulRestart(), WithSRPolicyIDStore(store))
+	for color := uint32(100); color < 120; color++ {
+		key := bgp.SRPolicyKey{Color: color, Endpoint: netip.MustParseAddr("2001:db8::1"), Distinguisher: 1}
+		for _, segments := range [][]netip.Addr{segs("fd00::1"), nil} {
+			if err := a.ApplyPluginSRPolicy(key, 100, segments, 1); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if n := len(a.srPolicy.list()); n != 1 {
+		t.Errorf("%d policies listed, want only the one of the earlier run", n)
+	}
+	a.Close()
+	if ids := store.SRPolicyIDs(); len(ids) != 1 || ids["100/2001:db8::1"] != 7 {
+		t.Errorf("saved ids %v, want only 7 of the earlier run", ids)
 	}
 }
