@@ -389,7 +389,7 @@ Everything crossing the boundary is protobuf, defined in
 language you write the plugin in.
 
 The module exports a small ABI -- `alloc`, `free`, `handle_events`,
-`vinbero_abi_version`, and optionally `configure`, `on_tick` and the
+`vinbero_abi_version`, and optionally `vinbero_guest_features`, `configure`, `on_tick` and the
 reactor initializer `_initialize` -- and imports host functions from the
 `vinbero` module. A module missing `vinbero_abi_version` is refused at
 registration: it is what lets the daemon turn away a plugin built against
@@ -400,6 +400,19 @@ call into a function whose signature moved. A headend entry can name its VRF
 ignores the field and writes the entry into the global VRF, so the Go SDK does
 not send a VRF to it, and a plugin that builds the wire itself checks the bit
 first.
+
+To learn which routes are waiting after a commit, set `guest.Handlers.Observe` in `init` or implement `Observe([]cplane.Event)` on a native controller.
+Rebuilding a Go plugin leaves its event stream unchanged until it sets `Observe`.
+Only this callback receives observations and their replay markers.
+
+For WASM, the host calls the optional `vinbero_guest_features() -> i64` export after `_initialize`.
+The Go guest SDK returns bit 1024 (`OBSERVATION`) only when `Observe` is set.
+On a topic's `START_OF_REPLAY` and `END_OF_REPLAY`, both `observation.topic` and `replay_source` carry the topic name.
+An input replay marker omits `observation`.
+The host reports support in `input_features` and sends `PluginObservation` events on `self` only when both sides support the feature.
+No extra grant or import is needed.
+Older hosts ignore the export, so keep processing BGP even if no self replay arrives.
+See [Tracking outstanding declarations](../docs/design/en/cplane-plugin.md#tracking-outstanding-declarations) for the keys and reasons.
 
 `configure` receives the operator's configuration bytes unchanged. The
 plugin can also read what its registration granted -- capabilities,

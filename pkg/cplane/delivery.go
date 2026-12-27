@@ -76,6 +76,11 @@ func (d delivery) claim() {
 // anyway: a WebAssembly instance has a single linear memory and a single
 // allocator behind it.
 type worker struct {
+	observe   chan *observations
+	observing bool // worker only
+	// Successful BGP batches cannot clear a trap on every self replay.
+	observationFailures atomic.Int32
+
 	routeWake    chan struct{}
 	prepare      func(*v1.PluginEventBatch) (*v1.PluginEventBatch, error)
 	onInputError func(error)
@@ -196,6 +201,7 @@ func newWorker(
 	beforeBatch func(),
 ) *worker {
 	w := &worker{
+		observe:     make(chan *observations, 1),
 		routeWake:   make(chan struct{}, 1),
 		name:        name,
 		logger:      logger,
@@ -469,6 +475,9 @@ func (w *worker) run() {
 			w.mu.Lock()
 			w.processed += uint64(count)
 			w.mu.Unlock()
+		case o := <-w.observe:
+			w.deliverObservation(o)
+			w.settle()
 		case <-w.routeWake:
 			w.beforeBatch()
 		case <-retries:
@@ -648,6 +657,9 @@ func (w *worker) deliver(batch *v1.PluginEventBatch) bool {
 	}
 	status, err := w.handler(context.Background(), raw)
 	if err != nil {
+		if w.observing {
+			w.observationFailures.Add(1)
+		}
 		w.onFail(err)
 		return false
 	}
@@ -706,6 +718,12 @@ func (w *worker) abandon() (any bool) {
 		return false
 	}
 	w.abandoned = true
+	// A wake counts toward WaitIdle but carries no input to lose.
+	select {
+	case <-w.observe:
+		w.processed++
+	default:
+	}
 	left := append(w.leftover, w.takeHoldLocked()...)
 	w.leftover = nil
 	for done := false; !done; {
@@ -725,11 +743,11 @@ func (w *worker) abandon() (any bool) {
 // caller that then closes the instance cannot pull it out from under a
 // call already inside the guest.
 func (w *worker) close() {
-	select {
-	case <-w.stop:
-	default:
+	w.mu.Lock()
+	if !w.stopped() {
 		close(w.stop)
 	}
+	w.mu.Unlock()
 	<-w.done
 }
 

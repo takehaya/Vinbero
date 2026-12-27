@@ -83,7 +83,10 @@ type AdvertisedRoute struct {
 	SRv6SID string
 	// EndpointBehavior is the codepoint to advertise in the SID TLV. Zero
 	// leaves the family's default.
-	EndpointBehavior    uint16
+	EndpointBehavior uint16
+	// The declaration that put this value on the wire. A replacement
+	// of another kind may fail to withdraw it.
+	fromComposition     bool
 	RouteTargets        []string
 	NextHop             string
 	PrefixSIDSubSubTLVs []bgp.PrefixSIDSubSubTLV

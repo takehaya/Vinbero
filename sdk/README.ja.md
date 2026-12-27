@@ -346,7 +346,7 @@ applier は service SID を behavior を確かめずに読むので、誤った�
 plugin を書く言語で、ここから binding を生成してください。
 
 module は小さな ABI を export します。
-`alloc`、`free`、`handle_events`、`vinbero_abi_version` と、省略できる `configure`、`on_tick`、reactor initializer の `_initialize` です。
+`alloc`、`free`、`handle_events`、`vinbero_abi_version` と、省略できる `vinbero_guest_features`、`configure`、`on_tick`、reactor initializer の `_initialize` です。
 host function は `vinbero` module から import します。
 `vinbero_abi_version` の無い module は登録時に拒否されます。
 この関数があるので、daemon は、もう実装していない ABI でビルドされた plugin を、signature の変わった関数の最初の呼び出しで trap させずに拒否できます。
@@ -354,6 +354,19 @@ headend の entry は `PluginHeadendEntry.vrf` で自分の VRF を指定でき�
 entry をその VRF に置く daemon は、`input_features` で `FeatureHeadendVRF` の bit (4) を報告します。
 この bit の無い daemon は field を無視して entry を global VRF に書くので、Go SDK はそうした daemon に VRF を送りません。
 wire を自分で組み立てる plugin は、先に bit を確認します。
+
+commit 後にどの経路が待っているかを知るには、`init` で `guest.Handlers.Observe` を指定するか、native controller に `Observe([]cplane.Event)` を実装します。
+Go の plugin をビルドし直しても、`Observe` を設定するまでは届く event は変わりません。
+観測の event とその replay の印は `Observe` だけに届きます。
+
+WASM では、host は `_initialize` の後で任意の export `vinbero_guest_features() -> i64` を呼びます。
+Go の guest SDK は `Observe` を設定したときだけ bit 1024 (`OBSERVATION`) を立てて返します。
+topic ごとの `START_OF_REPLAY` と `END_OF_REPLAY` には `observation.topic` と `replay_source` の両方に topic 名が入ります。
+入力の replay の印には `observation` がありません。
+host は `input_features` で対応を知らせ、両者が対応しているときだけ `self` の `PluginObservation` を送ります。
+grant や import の追加は不要です。
+古い host はこの export を無視するので、self の replay が届かなくても BGP の処理は進めてください。
+key と理由は [適用が済んでいない宣言を調べる](../docs/design/ja/cplane-plugin.md#適用が済んでいない宣言を調べる) にあります。
 
 `configure` は、operator の設定の bytes をそのまま受け取ります。
 plugin は、読み取り専用の `grants` host function で、登録で与えられた内容も読めます。

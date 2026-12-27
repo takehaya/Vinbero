@@ -34,6 +34,20 @@ store on. It then advertises
 the configured prefix behind
 that SID, naming its own behavior codepoint in the SID TLV.
 
+If a route has to wait, look for its key and reason in the daemon log.
+For example, removing the binding for `vpn-a` can produce this line on both WASM and native backends.
+
+```text
+waiting for advertise/vpnv4/vpn-a/10.7.0.0/24: VRF binding unavailable
+```
+
+The WASM example registers `guest.Handlers.Observe` in `init` and passes each batch to the controller's `Observe` method.
+The native host calls that method directly.
+It logs waiting routes on `self` and leaves retries to the host.
+Rebuilding an existing plugin leaves its event stream unchanged until it sets `Observe`.
+Restoring the binding lets the host advertise the route again.
+Older hosts send no observations.
+
 Receiving, on every batch of events:
 
 - an advertisement carrying the claimed behavior and an SRv6 SID, within the

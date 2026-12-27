@@ -115,6 +115,7 @@ func (p *PluginOps) expireWorkLocked(b *keptBounds) error {
 		return nil
 	}
 	p.forwardPending.Store(false)
+	p.observeForwardingLocked()
 	since := p.forward.txn.inherited
 	// Include writes that reached the maps after takeover. Expire them
 	// through the same per-entry match checks as the original inventory.
