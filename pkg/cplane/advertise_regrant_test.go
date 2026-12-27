@@ -157,7 +157,7 @@ func TestAdvertiseNestedLocator(t *testing.T) {
 	if err := declareAdvertise(t, ops, route); err != nil || set.LiveCount(ownerA) != 1 {
 		t.Fatalf("advertise parent: %v", err)
 	}
-	m := Manager{advertise: set, locatorInfo: locs}
+	m := Manager{advertise: set, locatorInfo: locs, localSIDs: ops.localSIDs}
 	add := func() error {
 		return m.WithLocator(netip.MustParsePrefix("fd00:1:0:1::/64"), func() error { return nil })
 	}
