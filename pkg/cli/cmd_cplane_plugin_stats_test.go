@@ -208,7 +208,7 @@ func TestCplaneRegisterRequest(t *testing.T) {
 	checkRejected(t, register, []rejectCase{
 		{name: "missing module", args: []string{"plugin", "cplane", "register", "--name", "p", "--wasm", wasm + ".missing"}, wantErr: "read module"},
 		{name: "missing config", args: []string{"plugin", "cplane", "register", "--name", "p", "--config", cfg + ".missing"}, wantErr: "read config"},
-		{name: "missing input policy", args: []string{"plugin", "cplane", "register", "--name", "p", "--input-policy", policy + ".missing"}, wantErr: policy + ".missing: no such file"},
+		{name: "missing input policy", args: []string{"plugin", "cplane", "register", "--name", "p", "--input-policy", policy + ".missing"}, wantErr: "read input policy: open " + policy + ".missing: no such file"},
 		{name: "unparsable input policy", args: []string{"plugin", "cplane", "register", "--name", "p", "--input-policy", writeTemp(t, "bad.json", "{")}, wantErr: "input policy"},
 		{name: "tick past 32 bits", args: []string{"plugin", "cplane", "register", "--name", "p", "--tick-ms", "4294967296"}, wantErr: "--tick-ms"},
 		// The flag parser itself refuses this one; the error names the flag.

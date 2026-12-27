@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
 import subprocess
 import sys
@@ -59,6 +60,14 @@ class TestWebsiteBuild(unittest.TestCase):
         missing = [page.repo_path for lang in ("ja", "en")
                    for page in build.parse_outline(ROOT, lang).pages() if not page.exists]
         self.assertEqual(missing, [])
+
+    def test_pin_maps_examples_use_the_enabled_field(self):
+        # settings.pin_maps is a mapping, even when only enabled is set.
+        scalar = re.compile(r"\bpin_maps:\s*(?:true|false)\b")
+        bad = [page.repo_path for lang in ("ja", "en")
+               for page in build.parse_outline(ROOT, lang).pages()
+               if scalar.search((ROOT / page.repo_path).read_text(encoding="utf-8"))]
+        self.assertEqual(bad, [])
 
     def test_code_and_config_links_go_to_github_at_the_book_ref(self):
         with tempfile.TemporaryDirectory() as tmp:
