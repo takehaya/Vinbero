@@ -229,7 +229,7 @@ type Manager struct {
 	// stopped, so the drain loop never advances its drains without routes.
 	ran map[string]bool
 	// flushPending holds plugin names whose previous strict-input replacement
-	// required a full Flush that failed partway (removing the plugin from
+	// owed a full Flush when adoption or cleanup failed (removing it from
 	// m.plugins). A retry with old == nil must finish Flush before entering
 	// any SID preservation path. Guarded by mu.
 	flushPending map[string]bool
@@ -1516,7 +1516,7 @@ func (m *Manager) setFlushPending(name string, pending bool) {
 }
 
 func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *plugin, policies bool) error {
-	m.setFlushPending(reg.Name, true)
+	m.setFlushPending(reg.Name, policies)
 	if err := p.ops.flush(policies); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
@@ -1547,6 +1547,7 @@ func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *pl
 //     on it.
 func (m *Manager) failPrune(ctx context.Context, reg Registration, p *plugin, removed int, cause error) error {
 	m.teardown(ctx, p)
+	m.rememberCleanup(p) // input may have failed during adoption
 	m.mu.Lock()
 	// Only drop the entry this call installed; a concurrent re-register
 	// that already replaced it must win.

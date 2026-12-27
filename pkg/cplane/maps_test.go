@@ -618,3 +618,34 @@ func TestMapQuotaDenial(t *testing.T) {
 		t.Errorf("quota error %T %v does not signal Denied", err, err)
 	}
 }
+
+// Lose input with dispatch still installed, then fail to read a newly
+// granted map. Neither installed nor pending entries may survive the retry.
+func TestMapStrictLossAcrossFailedTakeover(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	r = strictMapRegistration(r)
+	r.Scope.Maps = []string{backends}
+	p := policyRegister(t, m, r)
+	if err := declareMaps(p, entry(backends, "a", "1")); err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "10.99.0.0/24"
+	f.dispatch.seedV4(prefix, p.owner)
+	f.dispatch.failDelete(prefix)
+	if err := p.failInput("lost"); err == nil {
+		t.Fatal("expected incomplete cleanup")
+	}
+	r.Scope.Maps = []string{backends, buckets}
+	f.failRead = buckets
+	if err := m.Register(t.Context(), r); err == nil || !strings.Contains(err.Error(), "snapshot failure") {
+		t.Fatalf("expected failed adoption, got %v", err)
+	}
+	clearDeleteFailure(f.dispatch)
+	f.failRead = ""
+	policyRegister(t, m, r)
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	if len(f.tables[backends].live) != 0 || m.isFlushPending(r.Name) {
+		t.Fatalf("unfinished strict cleanup: %v", f.log)
+	}
+}

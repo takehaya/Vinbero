@@ -144,6 +144,7 @@ func (m *Manager) takePolicies(p *plugin) error {
 	if !granted && m.policies.owners[p.name] == nil {
 		return nil
 	}
+	pending := m.isFlushPending(p.name)
 	retain := p.firstStart && m.awaitsRestartDecision()
 	defer m.settleRestartDecision(p)
 	m.applyMu.Lock()
@@ -175,6 +176,9 @@ func (m *Manager) takePolicies(p *plugin) error {
 		p.worker.trackLive.Store(true)
 	}
 	ops.mu.Unlock()
+	if pending {
+		return nil // flushPendingOwner withdraws these before any retry
+	}
 	ops.reconcilePoliciesLocked(s)
 	for _, c := range s.installed {
 		if !ops.guard.scope.allowsCandidate(c) {

@@ -278,15 +278,31 @@ func (p *PluginOps) owesRemoval() bool {
 	return p.oweRemovalLocked()
 }
 
+// Retirement must not lose a cleanup when adoption fails and the next
+// registration has no predecessor. A recoverable trap keeps standing sets.
+func (m *Manager) rememberCleanup(p *plugin) {
+	if p == nil {
+		return
+	}
+	p.ops.mu.Lock()
+	owed := p.ops.strictInputs && p.ops.inputCleanupPending && !p.ops.keepPoliciesOnTrap
+	p.ops.mu.Unlock()
+	if owed {
+		m.setFlushPending(p.name, true)
+	}
+}
+
 // handOver takes the owner over into p once its predecessor is retired:
 // the old groups, or a prune of what p's grants no longer cover. A p that
 // died while taking over gets no handover; one that dies while it runs
 // dies as the holder once it is done. A cleanup an input failure left owed
 // meanwhile runs once p holds the owner.
 func (m *Manager) handOver(ctx context.Context, reg Registration, p, old *plugin, preserveInput bool) error {
+	m.rememberCleanup(old)
 	if err := m.takeMaps(p); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
+	m.rememberCleanup(p)
 	if err := m.takePolicies(p); err != nil {
 		return m.failPrune(ctx, reg, p, 0, err)
 	}
