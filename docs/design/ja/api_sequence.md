@@ -184,7 +184,7 @@ VPNv6 も同じフローで、`family` を vpnv6、service SID を End.DT6 に�
 
 ## SR Policy (color steering)
 
-color extended community (RFC 9012) が付いた VPN 経路を、SR Policy (RFC 9256 / RFC 9830) の transport segment list に乗せて転送する構成です。SR Policy は {color, endpoint} で識別し、operator がローカル定義するか BGP で学習します。本節は operator 定義の例です。BGP 学習は次節で扱います。
+color extended community (RFC 9012) が付いた VPN 経路を、SR Policy (RFC 9256 / RFC 9830) の transport segment list に乗せて転送する構成です。SR Policy は {color, endpoint} で識別し、operator の設定、BGP の学習経路、[control plane plugin](cplane-plugin.md) の宣言から candidate を選びます。本節は operator 定義の例です。BGP 学習は次節で扱います。
 
 applier は SR Policy ごとに opaque な policy_id を割り当て、headend エントリに stamp します。XDP は転送時に sr_policy_map を引いて transport SID を service SID の前に合成します (RFC 9252 §8 / RFC 9256 §8)。policy_id を介した間接参照なので、SR Policy の変更は map 1 本の書き換えで済み、経路エントリには触りません。
 

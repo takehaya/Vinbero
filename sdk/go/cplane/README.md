@@ -178,7 +178,7 @@ still apply. Both compilers use the same SDK callbacks and ABI 1.
 ## Declaring state
 
 Construct `cplane.Client{Host: guest.Host{}}` and call `ApplyHeadendV4`,
-`ApplyHeadendV6`, `ApplyAdvertise`, or `ApplyLocalSIDs`. Each slice is the
+`ApplyHeadendV6`, `ApplyAdvertise`, `ApplySRPolicies`, or `ApplyLocalSIDs`. Each slice is the
 **complete desired set for that kind**. An empty slice removes that kind's
 entries belonging to this plugin. The client stages chunks of at most 32 KiB
 by default, aborts staging when a chunk fails, and commits once. Adjust
@@ -296,6 +296,28 @@ or restore those advertisements. The host derives VPN RD/RT from the declared VR
 Stable SID names retain their addresses across guest replacement with the same locator
 within one daemon run. Changing the locator reallocates the SID; daemon restarts
 do not guarantee the name/address mapping.
+
+### Declare SR Policy candidates
+
+Call `ApplySRPolicies` with one candidate per color and endpoint.
+The [color steering example](../../examples/cplane-color-steer/README.md) derives this set from BGP locator routes.
+
+```go
+err := client.ApplySRPolicies([]cplane.SRPolicyCandidate{{
+    Color: 128, Endpoint: "2001:db8:ffff::2", Preference: 100,
+    Segments: []string{"2001:db8:80::1"},
+}})
+if !cplane.Accepted(err) {
+    return err
+}
+```
+
+Read `SRPolicyColors`, `SRPolicyEndpoints` and `SRPolicyMaxPreference` from `Grants`.
+A zero preference selects 100.
+Each candidate has one unweighted list of 1–9 SIDs.
+The client returns `ErrNoSRPolicy` before opening a transaction when the host lacks `FeatureSRPolicy` (2048).
+Use `ApplySRPolicies(nil)` to withdraw the entire set.
+
 
 ## Tracking declarations after a commit
 

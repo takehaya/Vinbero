@@ -302,6 +302,8 @@ control-plane plugin ([cplane-plugin.md](cplane-plugin.md)) の保存先と、1 
 | `quotas.max_headend_entries` | `4096` | plugin ごとに、group を含む v4 と v6 の headend の key、MUP uplink、EVPN peer、MAC entry を合計する。同じ内容の service 宣言は 1 つの key を共有する。逆引きの entry、共有する MUP gate と graceful restart のためだけに残している EVPN peer と MAC entry は数えない。負の値で無制限。1 回の宣言は 131072 件まで。quota にかかわらず、family ごとの数が headend map の容量 (`headendv4.capacity` / `headendv6.capacity`、既定 1024) を超える宣言は、追加と更新を拒否する |
 | `quotas.max_advertised_routes` | `4096` | 1 plugin が広告できる経路の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_local_sids` | `256` | 1 plugin が確保できる local SID の数。負の値で無制限。1 回の宣言は 131072 件まで |
+| `quotas.max_sr_policy_candidates` | `256` | plugin ごとの (color, endpoint) の組数の上限。負の値で quota を外しても、1 回の宣言は 131072 件まで |
+| `sr_policy_pool` | `256` | node 全体で plugin の candidate がある key の数の上限 (1〜1024)。複数の plugin が同じ key を使っても 1 件と数える。map の 1024 件を LOCAL と BGP とで共有し、plugin 用の枠は予約しない |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | 読み込む WASM module の大きさの上限 |
 | `limits.max_memory_pages` | `1024` (64 MiB) | WASM の linear memory の上限。単位は 64 KiB の page。最大 65536 (4 GiB) で、それを超える値は起動時に拒否する |
 | `limits.call_timeout_ms` | `2000` | guest を 1 回呼ぶときの時間の上限。guest の code とそのための host の処理を数え、commit がほかの plugin の reconcile を待つ時間は数えない。超えると instance を作り直す |

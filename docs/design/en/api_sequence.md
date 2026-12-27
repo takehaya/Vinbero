@@ -184,7 +184,7 @@ VPNv6 follows the same flow, with `family` set to vpnv6 and End.DT6 as the servi
 
 ## SR Policy (color steering)
 
-This setup forwards VPN routes that carry a color extended community (RFC 9012) over the transport segment list of an SR Policy (RFC 9256 / RFC 9830). An SR Policy is identified by {color, endpoint}; the operator either defines it locally or it is learned through BGP. This section shows an operator-defined policy, and the next section covers learning through BGP.
+This setup forwards VPN routes that carry a color extended community (RFC 9012) over the transport segment list of an SR Policy (RFC 9256 / RFC 9830). An SR Policy is identified by {color, endpoint}; candidates can come from the operator, BGP or a [control-plane plugin](cplane-plugin.md). This section shows an operator-defined policy, and the next section covers learning through BGP.
 
 The applier assigns an opaque policy_id to each SR Policy and stamps it on headend entries. When forwarding, XDP looks up sr_policy_map and puts the transport SIDs in front of the service SID (RFC 9252 §8 / RFC 9256 §8). Because the reference goes through policy_id, changing an SR Policy rewrites a single map and leaves the route entries alone.
 

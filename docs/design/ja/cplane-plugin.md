@@ -359,6 +359,33 @@ apply は transaction ではありません。BPF map に複数 entry を atomic
 積むための staging の単位で、commit までは何も適用されないという意味です。
 map への適用が atomic だという意味ではありません。
 
+### color で transport path を選ぶ
+
+`SR_POLICY` を使うと、VPN 経路の処理を組み込みの applier に任せたまま、transport SID を選べます。
+たとえば [color-steer](../../../sdk/examples/cplane-color-steer/README.ja.md) は IPv6 の locator から color 128 の candidate を作ります。
+経路の next hop と candidate の endpoint が一致すると、その経路が選択の対象になります。
+全 VRF が同じ table を引くため、plugin に渡す color は node 全体で予約します。
+
+`sr_policy` を許可し、`--sr-policy-color` に 0 以外の数値か両端を含む範囲（例 `100-199`）、`--sr-policy-endpoint` に IPv6 prefix を指定します。
+どちらも複数指定できます。
+preference とその上限の既定値はともに 100 です。
+plugin を既定の LOCAL candidate より優先してよい場合に限り、`--sr-policy-max-preference` を 100 より大きくします。
+preference が同じなら LOCAL や BGP の candidate を優先します。
+
+apply kind 7 は、この plugin の candidate を一括で置き換えます。
+`PluginSrPolicyCandidate` ごとに 0 以外の color、IPv6 の endpoint、1〜9 個の IPv6 SID からなる list を 1 本指定します。
+endpoint と SID には global scope の unicast address を使います。
+key の重複、list の形式の誤り、scope 外の値、plugin ごとの quota 超過があると、host は宣言全体を拒否します。
+空の集合で全件を撤去できます。
+trap の後は最後に受け入れた集合を残して replay します。
+入力の喪失に伴う掃除や登録の解除では candidate を撤去します。
+再起動時の保留は[永続化](persistence.md)を参照してください。
+
+host は撤去の失敗を含む未完了の変更を `sr_policy/128/2001:db8:ffff::2` のような key で `self` に通知します。
+最初は 1 秒後に再試行し、その後は 60 秒を上限に間隔を倍にします。
+選択に負けた candidate も table に入っているため、未完了の通知はありません。
+
+
 ### headend の差分適用
 
 headend の宣言は、共有の headend reconciler が owner と family ごとに持つ
@@ -1201,6 +1228,8 @@ binding の RD が変わっても key は変わりません。
 | WAITING | LEASE | 別の owner が経路の key を持っている |
 | WAITING | FORWARDING | composition の転送用 entry を先に書く必要がある |
 | WAITING | HOLD | 別の transaction が済むまで更新を待っている |
+| WAITING | CAPACITY | SR Policy の pool または map に空きがない |
+| FAILED | NOT_INSTALLABLE | SR Policy の書き込みか撤去に失敗した |
 | FAILED | ENCODING | 解決後の経路を encode できない |
 | FAILED | ADVERTISE | BGP が広告を拒否した |
 | FAILED | WITHDRAW | BGP が撤回を拒否した。以前の RD を持つ経路の場合もある |
@@ -1234,6 +1263,7 @@ plugin は登録時に何をしてよいかを宣言し、host はそれが覆�
 |---|---|
 | `headend` | headend の encap entry を宣言する |
 | `advertise` | BGP 経路を originate する |
+| `sr_policy` | (color, endpoint) ごとに candidate を宣言する |
 | `local_sid` | locator から SID を確保し自分の slot に向ける |
 | `mup` | MUP の uplink を宣言する (headend も要る) |
 | `evpn` | EVPN の bridge-domain の転送を宣言する |

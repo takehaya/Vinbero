@@ -334,7 +334,7 @@ An SR Policy is a path definition, identified by {color, endpoint} (RFC 9256). T
 One SR Policy groups several candidate paths and selects one of them as active. A candidate path has:
 
 - preference: higher is preferred (100 when not specified).
-- origin: where it came from (local, defined by the operator; learned over BGP; PCEP), in the order of strength local > BGP > PCEP.
+- Origin breaks preference ties in the order LOCAL, BGP, PCEP, PLUGIN.
 - segment list: the list of transport segments (SRv6 SIDs) to pass through.
 
 When carried over BGP, a candidate is expressed by the NLRI {distinguisher, color, endpoint} and the Tunnel Encapsulation attribute (RFC 9830, SAFI 73). The distinguisher tells apart several originators for the same {color, endpoint}.
@@ -347,7 +347,13 @@ When the same {color, endpoint} has several candidates, one is selected as activ
 
 The originator is the node that sent the candidate, a pair of an AS number and an address. The AS number is compared first, then the address. For a candidate learned over BGP, the AS number is the last AS in AS_PATH. If the last segment is an AS_SET, the lowest AS in it is used; if no AS remains once confederation segments are excluded, the peer's AS is used. For the address, the first one present among an IPv4-address-format Route Origin community, ORIGINATOR_ID and the peer's Router ID is used, in that order (RFC 9830 §2.1). With several Route Origin communities, the lowest address is used.
 
-SR Policies defined locally by the operator and SR Policies learned over BGP compete in the same {color, endpoint} table, and the same rules choose the active one.
+Operator, BGP and [plugin](cplane-plugin.md) candidates compete in the same node-wide table.
+A plugin can supply one candidate per {color, endpoint}.
+The host assigns each plugin a distinguisher and keeps it across restarts.
+Between plugin candidates at the same preference the higher distinguisher wins.
+When the active candidate is withdrawn the applier selects the next eligible candidate.
+The plugin host retries failed changes and reports them on `self`.
+Declaring a candidate does not advertise it over BGP.
 
 When several peers (redundant route reflectors, for example) advertise the same NLRI, there is still one candidate. Routes are remembered per peer (per path with ADD-PATH), and one of them is chosen to supply the candidate's preference and segment list.
 

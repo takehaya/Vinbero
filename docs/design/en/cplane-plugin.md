@@ -371,6 +371,31 @@ exists twice at any instant. The "transaction" that the ABI's `apply_begin` open
 staging unit for stacking declaration chunks: nothing is applied until commit. It does
 not mean the map update is atomic.
 
+### Select a transport path by color
+
+Use `SR_POLICY` to choose the transport SIDs for a VPN route while the built-in applier continues to handle the VPN.
+For example, [color-steer](../../../sdk/examples/cplane-color-steer/README.md) turns an IPv6 locator into a candidate for color 128.
+The route's next hop must match the candidate's endpoint.
+Reserve the granted colors across the node because the lookup spans all VRFs.
+
+Grant `sr_policy`, one or more `--sr-policy-color` values (a nonzero number or an inclusive range such as `100-199`) and `--sr-policy-endpoint` IPv6 prefixes.
+The default preference and the default ceiling are both 100.
+Set `--sr-policy-max-preference` above 100 only if the plugin may override a default LOCAL candidate.
+At equal preference a LOCAL or BGP candidate wins over the plugin.
+
+Apply kind 7 replaces this plugin's complete set.
+Each `PluginSrPolicyCandidate` has one nonzero color, one global-scope IPv6 endpoint and exactly one list of 1–9 global-scope IPv6 SIDs.
+A duplicate key, invalid list, scope violation or excess over the per-plugin quota rejects the whole set.
+An empty set withdraws all its candidates.
+A trap preserves the last accepted set for replay.
+An input cleanup removes the candidates, as does unregistering the plugin.
+See [persistence](persistence.md) for the restart hold.
+
+The host reports pending changes on `self` under keys such as `sr_policy/128/2001:db8:ffff::2`, including a failed withdrawal.
+It retries after one second, doubling the delay up to 60 seconds.
+A candidate that loses selection is still installed in the candidate table and has no pending status.
+
+
 ### Incremental headend apply
 
 A headend declaration is applied as the difference from "the set from the last successful
@@ -1240,6 +1265,8 @@ The table omits the enum prefixes `STATE_` and `REASON_`.
 | WAITING | LEASE | Another owner holds the route key. |
 | WAITING | FORWARDING | The composition needs its forwarding entries in place first. |
 | WAITING | HOLD | Another transaction delays the update. |
+| WAITING | CAPACITY | The SR Policy pool or map is full. |
+| FAILED | NOT_INSTALLABLE | The SR Policy write or removal failed. |
 | FAILED | ENCODING | The host cannot encode the resolved route. |
 | FAILED | ADVERTISE | BGP refused the advertisement. |
 | FAILED | WITHDRAW | BGP refused the withdrawal, possibly under the previous RD. |
@@ -1272,6 +1299,7 @@ opened.
 |---|---|
 | `headend` | Declaring headend encap entries |
 | `advertise` | Originating BGP routes |
+| `sr_policy` | Declare a candidate for each (color, endpoint) |
 | `local_sid` | Allocating SIDs from a locator and pointing them at its own slot |
 | `mup` | Declaring MUP uplinks (also needs headend) |
 | `evpn` | Declaring EVPN bridge-domain forwarding |

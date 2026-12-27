@@ -18,6 +18,7 @@
 | L2 headend の回線 (`hl2 create`) と ESI | `state.json` | VRF table を閉じるかの判断と XDP attach より前に復元 ([L2 headend の回線](#l2-headend-の回線)) |
 | Ethernet Segment (`es create`、`es df-set` / `df-clear`) | `state.json` | 回線より前、XDP attach より前に復元 ([Ethernet Segment](#ethernet-segment)) |
 | cplane plugin の module、SID 名と割り当て | cplane store (有効時) | locator 登録より前に予約を復元。再宣言が pin した entry と同じなら entry を残して grant だけ書き、locator、argument の長さ、decap VRF を変える再宣言は、記録どおりに pin された古い SID を drain させながら新しい address へ移し、それ以外の違いなら作り直す |
+| plugin の SR Policy candidate | cplane store の `<name>.srpolicy` | graceful restart では neighbor を追加する前に segment list、preference と owner の distinguisher を復元。通常起動では新しい宣言を使う |
 | auto-advertise の service SID (End.DT4 / DT6 / DT2U / DT2M) と広告 | `state.json` + binding / locator | 起動時に `service_sids` に保存された SID を同じ VRF / bridge domain と locator で再利用する (`pin_maps` や `graceful_restart` の有無を問わない) ([auto-advertise の service SID](#auto-advertise-の-service-sid)) |
 | SID function / aux (`sid create`)、SID owner、SID の保留 | `pin_maps` | 起動時および実行時の `locator create` で、pin 済み / 既存 entry の canonical な SID の function を locator の allocator で使用中に戻す ([locator](#locator))。保留中のアドレスは改めて `sid_hold_time_sec` いっぱい保留する ([configuration.md](configuration.md#settingssid_hold_time_sec)) |
 | Headend v4 / v6 (`hv4` / `hv6 create`) | `pin_maps` | BGP の applier が書いた entry は、BGP の有無にかかわらず起動時に全 VRF から消す ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。BGP を有効にした `graceful_restart` の起動では、同じ ASN の VPN の entry を残し、経路を受け直さなかった分だけを後で消す ([graceful restart](#graceful-restart)) |
@@ -568,6 +569,20 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 - 別のプロセスが XDP を attach していると、attach は失敗します。`ip link set dev <iface> xdp off` で外してから起動します
 
 `vinbero device attach` で実行時に attach した device は `state.json` の `devices` に記録され、次の起動で attach し直されます。interface が消えている entry は起動を止めずに捨てます。詳細は [device_attach.md](device_attach.md) を参照してください。
+
+## plugin の SR Policy candidate
+
+SR Policy の権限を与えた登録には manifest version 5 を使います。
+host は設定済みの candidate が変わるたびに保存します。
+保存した集合が現在の quota を超える場合、形式が不正な場合、または scope の外にある場合、host はその集合の復元を見送り、plugin を起動します。
+plugin は新しい集合を宣言できます。
+
+graceful restart では、古い policy ID を掃除する前に、有効な candidate を SR Policy の table に戻します。
+復元した key の変更は、再起動の判定後に始めた replay で完全な宣言を受け取るか、判定から 5 秒が過ぎるまで保留します。
+新しい key はすぐに追加できます。
+登録し直しても新しい scope 内の key は保留を引き継ぎます。
+権限の取り消しや登録の解除では、すぐに candidate を撤去し、失敗すればエラーを返します。
+
 
 ## Plugin 登録
 

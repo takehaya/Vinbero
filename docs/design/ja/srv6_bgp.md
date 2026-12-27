@@ -334,7 +334,7 @@ SR Policy は path の定義で、{color, endpoint} で識別します (RFC 9256
 1 つの SR Policy は複数の candidate path を束ね、active を 1 つ選びます。candidate path は次を持ちます。
 
 - preference: 大きいほど優先されます (未指定なら 100)。
-- origin: 由来 (operator 定義の local、BGP 学習、PCEP) を表し、local > BGP > PCEP の順に強くなります。
+- preference が同じときは origin が LOCAL、BGP、PCEP、PLUGIN の順に優先されます。
 - segment list: 通すべき transport segment (SRv6 SID) の並びです。
 
 candidate は BGP で運ぶときは NLRI {distinguisher, color, endpoint} と Tunnel Encapsulation 属性で表します (RFC 9830, SAFI 73)。distinguisher は同じ {color, endpoint} に対する複数の出し手を区別します。
@@ -347,7 +347,13 @@ BGP で受けた candidate は複数の Segment List を持てます。Vinbero �
 
 originator は candidate を出した node で、AS 番号とアドレスの組です。AS 番号、アドレスの順に比べます。BGP で学習した candidate では、AS 番号は AS_PATH の最後の AS です。最後が AS_SET ならその中の最小の AS、confederation の segment を除いて AS が無ければ peer の AS とします。アドレスは、IPv4 アドレス形式の Route Origin community、ORIGINATOR_ID、peer の Router ID の順に、最初にあるものを使います (RFC 9830 §2.1)。Route Origin community が複数あれば、最小のアドレスを使います。
 
-operator がローカル定義した SR Policy と BGP で学習した SR Policy は、同じ {color, endpoint} のテーブルで競合し、同じ規則で active を決めます。
+operator、BGP、[plugin](cplane-plugin.md) の candidate は node 全体で同じ table を使います。
+plugin は {color, endpoint} ごとに 1 つの candidate を宣言できます。
+host は plugin ごとに distinguisher を割り当て、再起動後も引き継ぎます。
+plugin 同士で preference が同じなら distinguisher が大きい方を選びます。
+active な candidate を撤去すると、applier は残った候補から次の経路を選びます。
+plugin の変更に失敗すると host が再試行し、`self` に通知します。
+candidate を宣言しても BGP では広告しません。
 
 同じ NLRI を複数の peer (冗長な route reflector など) が広告しても、candidate は 1 つです。経路は peer ごと (ADD-PATH では path ごと) に覚え、その中から 1 本を選んで candidate の preference と segment list にします。
 
