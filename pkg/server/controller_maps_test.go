@@ -107,9 +107,14 @@ func TestControllerMapSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	spec.Maps["maglev"].MaxEntries++
+	s.records.write = func(string, []byte) error {
+		t.Fatal("wrote an incompatible program to the slot record")
+		return nil
+	}
 	if err = s.registerRecorded(req, spec); connect.CodeOf(err) != connect.CodeFailedPrecondition || !strings.Contains(err.Error(), "lb") {
 		t.Fatalf("shape change %v", err)
 	}
+	s.records.write = nil
 	check()
 	s.CloseMaps()
 	s = start()

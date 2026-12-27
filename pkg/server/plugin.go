@@ -419,6 +419,19 @@ func (s *PluginServer) PluginRegister(
 // the slot's entry in the registry is dropped.
 // The caller holds slotMu.
 func (s *PluginServer) registerRecorded(msg *v1.PluginRegisterRequest, spec *ebpf.CollectionSpec) error {
+	prefix := mapPrefix(msg.MapType, msg.Index)
+	var bound []string
+	for id, t := range s.tables {
+		if name, ok := strings.CutPrefix(id, prefix); ok && t.owner != "" {
+			bound = append(bound, name)
+		}
+	}
+	if len(bound) > 0 {
+		layouts := bpf.ControllerMaps(spec, msg.Program, bound)
+		if err := s.reuseMapsLocked(prefix, layouts, nil); err != nil {
+			return err
+		}
+	}
 	previous, err := s.records.peek(msg.MapType, msg.Index)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("read the slot's record: %w", err))

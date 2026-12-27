@@ -149,7 +149,9 @@ func (s *PluginServer) reuseMapsLocked(prefix string, layouts map[string]bpf.Plu
 		if !ok || mapSignature(layout) != m.signature {
 			return connect.NewError(connect.CodeFailedPrecondition, fmt.Errorf("map %s must remain compatible and read-only for controller %q", id, m.owner))
 		}
-		replace[name] = m.Map
+		if replace != nil {
+			replace[name] = m.Map
+		}
 	}
 	return nil
 }
