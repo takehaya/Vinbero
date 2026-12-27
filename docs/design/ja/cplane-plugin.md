@@ -400,12 +400,12 @@ entry と値が変わった entry を書き、無くなった entry を消し、
 から見た結果は全量の apply と同じです。headend v4/v6 の宣言と composition の
 headend が対象です。composition の MUP uplink と EVPN の service map は別の
 apply で、この記録は使いません。これらの apply は毎回 map から owner の entry
-を読みます。宣言どおりの値をすでに持つ MAC の FDB entry は書き直さず、endpoint
-の gate は、その後ろの uplink がいくつあっても 1 回の apply で 1 回だけ書きます。
+を読みます。宣言どおりの値をすでに持つ MAC の FDB entry は書き直しません。
+同じ endpoint の gate をいくつの uplink が共有していても、書き込み時に gate を確保するのは 1 回です。
 uplink と peer は毎回書き直します。そのため、owner の知らないところで map の
 entry が変わっても、map まで進む次の apply で元に戻ります。
 
-gate または uplink の書き込みで `ENOSPC` が返ると、今回の apply ではそこで MUP uplink の書き込みを打ち切ります。
+map が満杯で gate または uplink の書き込みが `ENOSPC` か `E2BIG` を返すと、今回の apply ではそこで MUP uplink の書き込みを打ち切ります。
 それ以外のエラーなら、gate を書けなかったときはその後ろの uplink を、uplink を書けなかったときはその 1 件だけを飛ばして続けます。
 書き込みに失敗した場合は、apply の最後に、owner がどの uplink にも使っていない gate への参照を外します。
 既存の uplink の更新に失敗した場合は、その gate を残します。

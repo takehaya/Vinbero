@@ -411,12 +411,13 @@ declaration is still the full set, so from the plugin's side the result is the s
 full apply. This covers headend v4/v6 declarations and the composition headend. The
 composition's MUP uplink and EVPN service map are separate applies and do not use this
 record. They read the owner's entries from the maps on every apply. A MAC whose FDB entry
-already holds the declared value is not written again, and an endpoint gate is written once
-per apply however many uplinks it fronts; uplinks and peers are written again each time. So an
+already holds the declared value is not written again.
+The host acquires each endpoint gate once when writing the uplinks, however many share it.
+Uplinks and peers are written again each time. So an
 entry changed in a map behind the owner's back is put right by the next apply that reaches the
 maps.
 
-If a gate or uplink write returns `ENOSPC`, the host stops writing MUP uplinks for this apply.
+If a gate or uplink write returns `ENOSPC` or `E2BIG` because a map is full, the host stops writing MUP uplinks for this apply.
 For other errors, the host skips only the uplinks behind a failed gate or the individual uplink whose write failed.
 After a write failure, the host finishes the apply by releasing the owner's references to gates that none of its uplinks use.
 If an update fails, the existing uplink keeps its gate.

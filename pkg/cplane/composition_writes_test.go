@@ -286,10 +286,12 @@ func TestCompositionStopsAtFullMapAndReleasesEmptyGates(t *testing.T) {
 		name            string
 		slots, attempts int
 		failOn          string
+		full            error
 	}{
-		{"full headend map", 0, 1, ""},
-		{"full uplink map", 2, 1, ""},
-		{"first gate refused then full uplink map", 1, 2, "vrf 7 192.0.2.1/32"},
+		{"full headend map", 0, 1, "", syscall.ENOSPC},
+		{"full uplink map", 2, 1, "", syscall.ENOSPC},
+		{"full uplink owner map", 2, 1, "", syscall.E2BIG},
+		{"first gate refused then full uplink map", 1, 2, "vrf 7 192.0.2.1/32", syscall.ENOSPC},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, f := compositionOps(t)
@@ -299,7 +301,7 @@ func TestCompositionStopsAtFullMapAndReleasesEmptyGates(t *testing.T) {
 				t.Fatal(err)
 			}
 			p.headend, p.services.headend = h, h
-			p.services.maps = refusedUplinks{f, fmt.Errorf("uplink: %w", syscall.ENOSPC)}
+			p.services.maps = refusedUplinks{f, fmt.Errorf("uplink: %w", tc.full)}
 			f.failOn = tc.failOn
 			c := &v1.PluginApplyChunk{DesiredRevision: 1}
 			for _, ep := range []string{"192.0.2.1", "192.0.2.2"} {
@@ -307,8 +309,8 @@ func TestCompositionStopsAtFullMapAndReleasesEmptyGates(t *testing.T) {
 				u.Endpoint = ep
 				c.MupUplinks = append(c.MupUplinks, u)
 			}
-			if err := putComposition(p, c); !errors.Is(err, syscall.ENOSPC) {
-				t.Fatalf("apply = %v, want ENOSPC", err)
+			if err := putComposition(p, c); !errors.Is(err, tc.full) {
+				t.Fatalf("apply = %v, want %v", err, tc.full)
 			}
 			if len(f.v4) != 0 {
 				t.Errorf("empty gates after apply: %v", f.owner4)

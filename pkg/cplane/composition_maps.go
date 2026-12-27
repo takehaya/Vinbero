@@ -252,8 +252,7 @@ func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesir
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	// Each gate is held, and so written, once per apply, before the first
-	// uplink behind it: many uplinks share one endpoint.
+	// Acquire each gate once, before the first uplink behind it.
 	var errs []error
 	held := map[gateKey]bool{}
 	for _, key := range keys {
@@ -272,7 +271,8 @@ func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesir
 		}
 		if err != nil {
 			errs = append(errs, err)
-			if errors.Is(err, syscall.ENOSPC) {
+			// The owner hash can fill before the trie.
+			if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.E2BIG) {
 				break
 			}
 		}
