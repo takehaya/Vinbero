@@ -2,10 +2,13 @@ package gobgp
 
 import (
 	"net/netip"
+	"os"
+	"os/exec"
 	"slices"
 	"testing"
 	"time"
 
+	gobgpapi "github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 
@@ -107,5 +110,64 @@ func TestHostFeedPeerReuse(t *testing.T) {
 	peers := map[string]*bgp.PeerStatus{target: nil, "192.0.2.6": nil}
 	if err := s.ObservedPeers(t.Context(), peers); err != nil || len(peers) != 2 || peers[target] == nil || peers["192.0.2.6"] != nil {
 		t.Fatal(peers, err)
+	}
+}
+
+func TestHostFeedMappedPeer(t *testing.T) {
+	s := newTestSession(t)
+	startTestSession(t, s)
+	if err := s.bgpServer().AddPeer(t.Context(), &gobgpapi.AddPeerRequest{Peer: &gobgpapi.Peer{
+		Conf:      &gobgpapi.PeerConf{NeighborAddress: "::ffff:192.0.2.9", PeerAsn: 65010},
+		Transport: &gobgpapi.Transport{PassiveMode: true},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	const key = "192.0.2.9"
+	for _, peers := range []map[string]*bgp.PeerStatus{{key: nil}, {key: nil, "192.0.2.10": nil}} {
+		if err := s.ObservedPeers(t.Context(), peers); err != nil || peers[key] == nil {
+			t.Errorf("missing mapped peer %v: %v", peers, err)
+		}
+	}
+}
+
+// A peer configured down can become visible by address without changing state.
+func TestHostFeedPendingPeer(t *testing.T) {
+	iface := os.Getenv("VINBERO_OBSERVE_TEST_LINK")
+	if iface == "" {
+		ns, name := ambiguousNeighborLink(t, "op")
+		waitHelperLinkLocalAddress(t, ns, name)
+		cmd := exec.Command("ip", "netns", "exec", ns, os.Args[0], "-test.run=^TestHostFeedPendingPeer$")
+		cmd.Env = append(os.Environ(), "VINBERO_OBSERVE_TEST_LINK="+name)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("pending peer: %s %v", out, err)
+		}
+		return
+	}
+	s := newTestSession(t)
+	startTestSession(t, s)
+	got := make(chan string, 8)
+	s.SetPeerObserver(func(key string) {
+		select {
+		case got <- key:
+		default:
+		}
+	})
+	defer s.SetPeerObserver(nil)
+	if err := s.AddBootPeer(t.Context(), bgp.PeerConfig{NeighborInterface: iface, PeerASN: 65010, AdminDown: true, Passive: true}); err != nil {
+		t.Fatal(err)
+	}
+	runIP(t, "-6", "neigh", "del", "fe80::b", "dev", iface)
+	s.tryPromotePendingUnnumbered(t.Context(), s.bgpServer(), iface, time.Second)
+	target := "fe80::a%" + iface
+	if p, err := s.GetPeer(t.Context(), target); err != nil || p.SessionState != "idle" {
+		t.Fatalf("wanted resolved idle peer, got %+v, %v", p, err)
+	}
+	select {
+	case key := <-got:
+		if key != target {
+			t.Fatal(key)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("missing notification for resolved peer")
 	}
 }

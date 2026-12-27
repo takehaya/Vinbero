@@ -348,3 +348,38 @@ func TestHostFeedFailedDump(t *testing.T) {
 		t.Fatal("ignored retry")
 	}
 }
+
+// The kernel can still show the old route when it sends the link event.
+func TestHostFeedSettledRoute(t *testing.T) {
+	f := NewHostFeed(nil)
+	const key = "global:192.0.2.1/32"
+	o := watchHost(t, f, "route:"+key)
+	_, dst, _ := net.ParseCIDR("192.0.2.1/32")
+	present := true
+	f.lookup = func(net.IP, *netlink.RouteGetOptions) ([]netlink.Route, error) {
+		if !present {
+			return nil, unix.ENETUNREACH
+		}
+		return []netlink.Route{{Dst: dst, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST}}, nil
+	}
+	next := map[uint32]time.Time{}
+	now := time.Now()
+	pass := func(want bool) {
+		t.Helper()
+		f.refresh(t.Context(), now, next)
+		if (o.external[0].current[key] != nil) != want {
+			t.Errorf("want route present=%t", want)
+		}
+		now = now.Add(time.Second)
+	}
+	pass(true)
+	f.Link(netlink.LinkAttrs{Index: 1}, false)
+	pass(true)
+	present = false
+	pass(false)
+	present = true
+	f.Link(netlink.LinkAttrs{Index: 1, RawFlags: unix.IFF_UP | unix.IFF_RUNNING}, false)
+	pass(true)
+	present = false
+	pass(false)
+}

@@ -292,3 +292,34 @@ func TestHostFeedSharedDefault(t *testing.T) {
 	}
 	t.Logf("100000 routes, two observers: %d requests/flap, %d dumps, %.0f allocations/flap including netlink writes and both deliveries", (requests-1)/2, dumps, allocs)
 }
+
+// A throw covering the probe looks like a missing default in a FIB lookup.
+func TestHostFeedDefaultThrow(t *testing.T) {
+	hostNetns(t)
+	hostIP(t, "link", "add", "obs0", "type", "dummy")
+	hostIP(t, "link", "set", "obs0", "up")
+	hostIP(t, "route", "add", "default", "dev", "obs0")
+	hostIP(t, "route", "add", "throw", "240.0.0.0/8")
+	const key = "global:0.0.0.0/0"
+	f := NewHostFeed(nil)
+	o := watchHost(t, f, "route:"+key)
+	read := func(want bool) {
+		t.Helper()
+		f.refresh(t.Context(), time.Now(), map[uint32]time.Time{})
+		if (o.external[0].current[key] != nil) != want {
+			t.Errorf("want default present=%t", want)
+		}
+	}
+	read(true)
+	hostIP(t, "route", "del", "throw", "240.0.0.0/8")
+	f.Resync()
+	read(true)
+	hostIP(t, "route", "add", "throw", "240.0.0.0/8")
+	_, cover, _ := net.ParseCIDR("240.0.0.0/8")
+	f.Route(netlink.RouteUpdate{Route: netlink.Route{Table: unix.RT_TABLE_MAIN, Dst: cover, Type: unix.RTN_THROW}})
+	f.Route(netlink.RouteUpdate{Route: netlink.Route{Table: unix.RT_TABLE_MAIN, Dst: &net.IPNet{IP: net.IPv4zero, Mask: net.CIDRMask(0, 32)}}})
+	read(true)
+	hostIP(t, "route", "del", "default")
+	f.Resync()
+	read(false)
+}

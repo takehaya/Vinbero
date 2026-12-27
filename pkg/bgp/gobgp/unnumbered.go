@@ -485,6 +485,7 @@ func (s *Session) tryPromotePendingUnnumbered(ctx context.Context, srv *gobgpsrv
 			s.logger.Warn("pending unnumbered BGP peer admin_down wait failed",
 				zap.String("neighbor_interface", ifname), zap.Error(aerr))
 		}
+		s.notePeer(resolved)
 	}
 	s.setPeerDescription(ifname, p.Description)
 	s.logger.Info("BGP pending unnumbered peer resolved and added",

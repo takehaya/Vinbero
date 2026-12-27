@@ -2,6 +2,7 @@ package gobgp
 
 import (
 	"context"
+	"net/netip"
 
 	gobgpapi "github.com/osrg/gobgp/v4/api"
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
@@ -48,11 +49,21 @@ func (s *Session) ObservedPeers(ctx context.Context, peers map[string]*bgp.PeerS
 			req.Address = addr
 		}
 	}
-	return srv.ListPeer(ctx, req, func(p *gobgpapi.Peer) {
+	visit := func(p *gobgpapi.Peer) {
 		addr := canonicalPeerAddr(p.GetState().GetNeighborAddress())
 		if _, wanted := peers[addr]; wanted {
 			status := peerStatusFromAPI(p)
 			peers[addr] = &status
 		}
-	})
+	}
+	if err := srv.ListPeer(ctx, req, visit); err != nil {
+		return err
+	}
+	// The GoBGP filter compares the original spelling. Grants use the
+	// unmapped address even if the peer was added in mapped form.
+	if ip, err := netip.ParseAddr(req.Address); err == nil && ip.Is4() && peers[req.Address] == nil {
+		req.Address = netip.AddrFrom16(ip.As16()).String()
+		return srv.ListPeer(ctx, req, visit)
+	}
+	return nil
 }

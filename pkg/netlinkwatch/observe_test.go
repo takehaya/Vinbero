@@ -49,3 +49,13 @@ func TestObservationLeavesLocalChecksAlone(t *testing.T) {
 		t.Errorf("observer triggered a local device check: %v", w.pendingLinks)
 	}
 }
+
+func TestObserveAddressRestoresRoutes(t *testing.T) {
+	var w LocalPrefixWatcher
+	changed := false
+	w.SetObserver(&KernelObserver{RoutesChanged: func() { changed = true }})
+	a := nl.NewIfAddrmsg(unix.AF_INET)
+	if err := w.record(unix.RTM_NEWADDR, 0, a.Serialize()); err != nil || !changed || len(w.queue) != 0 {
+		t.Fatal("address recovery hint", changed, len(w.queue), err)
+	}
+}

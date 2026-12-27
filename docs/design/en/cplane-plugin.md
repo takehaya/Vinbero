@@ -1282,13 +1282,16 @@ At registration the host counts the distinct keys across all three topics, inclu
 The [`max_observed_keys`](configuration.md#settingscplane_plugins) limit defaults to 1,024 per registration and can only be lowered.
 
 The daemon reads each affected key at most once every 100 ms and shares the result with every plugin that observes it.
-Linux can remove routes silently when a link goes down or disappears or when an address or next hop is deleted. The daemon then checks all observed route keys.
+Linux can remove a route or revive a next hop without sending a route notification.
+After a link change, an IPv4 address change or a next hop deletion, the daemon checks all observed routes and checks again once the changes have settled.
 It reads the keys in sequence and delivers changes together within the guest's batch limits.
 A brief change between reads can go unnoticed.
 
 For a route, the kernel lookup skips dead next hops.
+If the route uses a next hop object and `net.ipv4.nexthop_compat_mode=0`, Linux omits the gateway from the route. The gateway field then stays empty even for IPv6.
 A more specific route can hide the requested prefix.
 For example, a lookup of `192.0.2.0` can return `192.0.2.0/25` even if the observed `192.0.2.0/24` is present.
+A `throw` route can even make the lookup report that the network is unreachable.
 When the lookup cannot settle the question, the daemon checks the unresolved prefixes together in one table dump, at most once per second per table.
 Only unicast routes count.
 

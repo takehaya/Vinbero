@@ -1249,13 +1249,16 @@ host は登録時に 3 つの topic で許可する key を合計します。
 [`max_observed_keys`](configuration.md#settingscplane_plugins) の既定値は 1 登録あたり 1,024 件で、これより少ない値に設定できます。
 
 daemon は通知に対応する key を 100 ms に 1 回まで読み直し、その key を観測するすべての plugin で結果を共有します。
-link が down になったり、link、アドレス、next hop のいずれかが削除されたりすると、Linux が通知せずに経路を消すことがあります。このときは観測中の経路をすべて調べます。
+Linux は経路の通知を出さずに経路を削除したり、next hop を再び使えるようにしたりすることがあります。
+link や IPv4 アドレスの変更時と next hop の削除時には、daemon が観測中の経路をすべて調べ、変更が落ち着いてからもう一度調べます。
 daemon は key を順に読み、guest の batch に収まる範囲で変化をまとめて渡します。
 次に読み取るまでに元に戻った変化は届かないことがあります。
 
 経路を検索するとき、kernel は dead 状態の next hop を飛ばします。
+`net.ipv4.nexthop_compat_mode=0` のとき、Linux は next hop object を使う経路の情報に gateway を含めません。IPv6 でも gateway の欄は空になります。
 観測中の prefix より長い prefix が検索に一致すると、検索結果だけでは経路の有無を判定できません。
 例えば、観測中の `192.0.2.0/24` があっても、`192.0.2.0` の検索では `192.0.2.0/25` が返ることがあります。
+`throw` 経路に一致すると、ネットワークに到達できないというエラーが返ることもあります。
 このように判定できなかった prefix は、daemon が table ごとに 1 秒に 1 回まで dump を取ってまとめて調べます。
 対象は unicast 経路だけです。
 

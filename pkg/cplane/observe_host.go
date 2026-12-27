@@ -2,7 +2,6 @@ package cplane
 
 import (
 	"context"
-	"maps"
 	"net"
 	"net/netip"
 	"strings"
@@ -11,7 +10,6 @@ import (
 	"time"
 
 	"github.com/vishvananda/netlink"
-	"golang.org/x/sys/unix"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/netlinkwatch"
@@ -26,7 +24,8 @@ type routeKey struct {
 
 type hostEntry struct {
 	hostKey
-	vrf string
+	vrf        string
+	clearProbe bool
 	routeKey
 	index     int
 	value     []byte
@@ -60,6 +59,7 @@ type HostFeed struct {
 	links            map[int]*hostEntry
 	dirty            map[*hostEntry]bool
 	all, allRoutes   bool
+	settle           time.Time
 	seq, linkVersion uint64
 	kernel           atomic.Int32
 	peers            int
@@ -175,7 +175,7 @@ func (f *HostFeed) Peer(addr string) {
 	}
 }
 
-func (f *HostFeed) Link(a netlink.LinkAttrs, removed bool) {
+func (f *HostFeed) Link(a netlink.LinkAttrs, _ bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.linkVersion++
@@ -185,16 +185,8 @@ func (f *HostFeed) Link(a netlink.LinkAttrs, removed bool) {
 	if e := f.links[a.Index]; e != nil {
 		f.dirty[e] = true
 	}
-	if removed || a.RawFlags&unix.IFF_UP == 0 || a.RawFlags&unix.IFF_RUNNING == 0 {
-		f.allRoutes = true
-	}
-}
-
-func (f *HostFeed) Route(u netlink.RouteUpdate) {
-	id := routeKey{uint32(u.Table), routeNetwork(&u.Route)}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	maps.Copy(f.dirty, f.routes[id])
+	// Carrier recovery can silently revive a multipath leg, too.
+	f.allRoutes = true
 }
 
 func (f *HostFeed) RoutesChanged() {
@@ -217,6 +209,7 @@ func (f *HostFeed) TableChanged(name string) {
 	defer f.mu.Unlock()
 	for _, e := range f.entries {
 		if e.vrf == name {
+			e.clearProbe = false
 			f.dirty[e] = true
 		}
 	}

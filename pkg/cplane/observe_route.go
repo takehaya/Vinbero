@@ -2,6 +2,7 @@ package cplane
 
 import (
 	"errors"
+	"maps"
 	"net"
 	"net/netip"
 
@@ -21,13 +22,21 @@ type unresolvedRoutes map[uint32]map[netip.Prefix][]*hostEntry
 func (f *HostFeed) readPrefix(e *hostEntry, values hostValues, pending unresolvedRoutes) {
 	table, index := f.device(e.vrf)
 	f.mu.Lock()
+	clear := e.clearProbe && e.table == table
 	if len(e.observers) > 0 {
 		f.setTableLocked(e, table)
+		// A concurrent hint can invalidate this before the read returns.
+		e.clearProbe = e.prefix.Bits() == 0
 	}
 	f.mu.Unlock()
-	if v, ok := f.readRoute(e.prefix, table, index); ok {
+	if v, ok := f.readRoute(e.prefix, table, index, clear); ok {
 		values[e] = v
 		return
+	}
+	if e.prefix.Bits() == 0 {
+		f.mu.Lock()
+		e.clearProbe = false
+		f.mu.Unlock()
 	}
 	if pending[table] == nil {
 		pending[table] = map[netip.Prefix][]*hostEntry{}
@@ -70,25 +79,54 @@ func routeNetwork(r *netlink.Route) netip.Prefix {
 	return p.Masked()
 }
 
+var defaultProbe4 = netip.MustParseAddr("240.0.0.1")
+var defaultProbe6 = netip.MustParseAddr("4000::1")
+
+func defaultProbe(p netip.Prefix) netip.Addr {
+	if p.Addr().Is4() {
+		return defaultProbe4
+	}
+	return defaultProbe6
+}
+
+// A more specific route can hide a default even behind ENETUNREACH.
+// A hint covering the probe invalidates the shortcut. Only a read can
+// establish the route or its absence.
+func (f *HostFeed) Route(u netlink.RouteUpdate) {
+	k := routeKey{uint32(u.Table), routeNetwork(&u.Route)}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	maps.Copy(f.dirty, f.routes[k])
+	if !k.prefix.IsValid() || !k.prefix.Contains(defaultProbe(k.prefix)) {
+		return
+	}
+	if k.prefix.Bits() == 0 && u.Route.Type != unix.RTN_THROW {
+		return
+	}
+	k.prefix = netip.PrefixFrom(k.prefix.Addr(), 0).Masked()
+	for e := range f.routes[k] {
+		e.clearProbe = false
+		f.dirty[e] = true
+	}
+}
+
 // A covering route proves absence. A more specific route can hide the
 // exact match, as can another policy table or a rejecting route.
-func (f *HostFeed) readRoute(p netip.Prefix, table uint32, index int) (proto.Message, bool) {
+func (f *HostFeed) readRoute(p netip.Prefix, table uint32, index int, clearProbe bool) (proto.Message, bool) {
 	if table == 0 {
 		return nil, true
 	}
-	dst := net.IP(p.Addr().AsSlice())
+	addr := p.Addr()
 	if p.Bits() == 0 {
-		dst = net.IPv4(240, 0, 0, 1)
-		if p.Addr().Is6() {
-			dst = net.ParseIP("4000::1")
-		}
+		addr = defaultProbe(p)
 	}
+	dst := net.IP(addr.AsSlice())
 	routes, err := f.lookup(dst, &netlink.RouteGetOptions{FIBMatch: true, OifIndex: index})
 	if errors.Is(err, unix.ENETUNREACH) {
-		// A more specific throw at the network address also returns
-		// ENETUNREACH. Keep the single lookup for the default probes
-		// and for host routes, which cannot have a longer prefix.
-		return nil, p.Bits() == 0 || p.Bits() == p.Addr().BitLen()
+		// A throw can produce the same error. For defaults the fast
+		// path is safe only after a direct match with no intervening
+		// change covering the probe.
+		return nil, clearProbe || p.Bits() == p.Addr().BitLen()
 	}
 	if err != nil || len(routes) != 1 {
 		return nil, false

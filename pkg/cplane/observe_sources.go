@@ -18,7 +18,7 @@ import (
 // Swap out the set before reading. Hints during a read belong to the
 // next pass, even when they concern a key being read right now.
 func (f *HostFeed) refresh(ctx context.Context, now time.Time, nextDump map[uint32]time.Time) {
-	dirty, seq := f.takeDirty(ctx)
+	dirty, seq := f.takeDirty(ctx, now)
 	if len(dirty) == 0 {
 		return
 	}
@@ -30,16 +30,25 @@ func (f *HostFeed) refresh(ctx context.Context, now time.Time, nextDump map[uint
 
 type hostValues map[*hostEntry]proto.Message
 
-func (f *HostFeed) takeDirty(ctx context.Context) (map[*hostEntry]bool, uint64) {
+func (f *HostFeed) takeDirty(ctx context.Context, now time.Time) (map[*hostEntry]bool, uint64) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	// A cancelled reader must leave a new registration's work for its successor.
 	if ctx.Err() != nil {
 		return nil, 0
 	}
-	if f.all || f.allRoutes {
+	// A dump can still see the old routes just after a device event.
+	// Coalesce a second read after the burst, as the local watcher does.
+	settled := !f.settle.IsZero() && !now.Before(f.settle)
+	if f.allRoutes {
+		f.settle = now.Add(200 * time.Millisecond)
+	} else if settled {
+		f.settle = time.Time{}
+	}
+	if f.all || f.allRoutes || settled {
 		for _, e := range f.entries {
 			if f.all || e.topic == "route" {
+				e.clearProbe = false
 				f.dirty[e] = true
 			}
 		}
