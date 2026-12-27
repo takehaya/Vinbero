@@ -123,9 +123,9 @@ func (s *delegationRecorder) delegates(ev bgp.RouteEvent) bool {
 	return s.delegated != nil && s.delegated(ev)
 }
 
-// statsAliasManager runs one plugin whose registration fills every list its
-// stats report.
-func statsAliasManager(t *testing.T) (*Manager, *delegationRecorder, *serviceFake, Registration) {
+// The reader fills every list in stats. The forwarding test needs the MUP
+// controller, which does not subscribe to publication topics.
+func statsAliasManager(t *testing.T, reader bool) (*Manager, *delegationRecorder, *serviceFake, Registration) {
 	t.Helper()
 	src := &delegationRecorder{compositionSource: &compositionSource{newFakeSource()}}
 	f := newServiceFake()
@@ -155,6 +155,11 @@ func statsAliasManager(t *testing.T) (*Manager, *delegationRecorder, *serviceFak
 	reg.Scope.SRPolicyColors = []string{"128-130"}
 	reg.Scope.SRPolicyEndpoints = []string{"2001:db8::/64"}
 	reg.Scope.SRPolicyMaxPreference = 120
+	if reader {
+		reg.NativeID = "custom-behavior"
+		reg.Config = []byte(`{"schema_version":1,"routing":{"headend_source":"fd00:feed::1","behavior":32769}}`)
+		reg.Scope.Observe = []string{"plugin:edge"}
+	}
 	if err := m.Register(context.Background(), reg); err != nil {
 		t.Fatal(err)
 	}
@@ -184,7 +189,7 @@ func TestEditingStatsLeavesTheRunningPluginAlone(t *testing.T) {
 	}
 	for name, read := range reads {
 		t.Run(name, func(t *testing.T) {
-			m, src, _, reg := statsAliasManager(t)
+			m, src, _, reg := statsAliasManager(t, true)
 			running := func() string {
 				m.mu.Lock()
 				defer m.mu.Unlock()
@@ -240,7 +245,7 @@ func TestEditingStatsLeavesTheRunningPluginAlone(t *testing.T) {
 // Two readers may each edit what they were handed while the plugin is
 // delivered routes and reports on them. The race detector is the check.
 func TestStatsReadersMayEditConcurrently(t *testing.T) {
-	m, src, f, reg := statsAliasManager(t)
+	m, src, f, reg := statsAliasManager(t, false)
 	routes := mupFixture(t)
 	routes[0].MUP.Type = bgp.MUPRouteTypeT1ST // as its NLRI says
 	var wg sync.WaitGroup
