@@ -1,0 +1,83 @@
+package apply
+
+import (
+	"errors"
+	"net/netip"
+	"slices"
+	"testing"
+
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"golang.org/x/sys/unix"
+)
+
+func TestPluginSRPolicySelection(t *testing.T) {
+	table, dp := newTestTable()
+	a := &Applier{srPolicy: table}
+	endpoint := "2001:db8::1"
+	key := bgp.SRPolicyKey{Color: 7, Endpoint: netip.MustParseAddr(endpoint), Distinguisher: 1}
+	plugin := func(id, pref uint32, sids ...string) {
+		t.Helper()
+		key.Distinguisher = id
+		var path []netip.Addr
+		if len(sids) != 0 {
+			path = segs(sids...)
+		}
+		if err := a.ApplyPluginSRPolicy(key, pref, path, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(sid string) {
+		t.Helper()
+		id := table.idOf(key.Color, key.Endpoint)
+		if !slices.Equal(dp.current[id], segs(sid)) {
+			t.Fatalf("active %v, want %s", dp.current[id], sid)
+		}
+	}
+	plugin(1, 100, "fd00::1")
+	plugin(2, 100, "fd00::2")
+	check("fd00::2")
+	other := key
+	other.Color++
+	if err := a.ApplyPluginSRPolicy(other, 100, segs("fd00::9"), 1); !errors.Is(err, bgp.ErrSRPolicyCapacity) {
+		t.Fatalf("pool: %v", err)
+	}
+	learned := policy(7, endpoint, bgpCand(1, 100, "fd00::3"))
+	table.apply(learned, bgp.PathSource{}, false)
+	check("fd00::3")
+	local := LocalSRPolicy(7, key.Endpoint, segs("fd00::4"), 0)
+	a.ApplyLocalSRPolicy(local, false)
+	check("fd00::4")
+	plugin(1, 101, "fd00::5")
+	check("fd00::5")
+	dp.upsertErr = errors.New("failed switch")
+	key.Distinguisher = 1
+	if err := a.ApplyPluginSRPolicy(key, 0, nil, 1); err == nil {
+		t.Fatal("failed fallback accepted")
+	}
+	check("fd00::5")
+	dp.upsertErr = nil
+	plugin(1, 0)
+	check("fd00::4")
+	a.ApplyLocalSRPolicy(local, true)
+	check("fd00::3")
+	table.apply(learned, bgp.PathSource{}, true)
+	check("fd00::2")
+	dp.deleteErr = errors.New("failed removal")
+	if err := a.ApplyPluginSRPolicy(keyWithID(key, 2), 0, nil, 1); err == nil {
+		t.Fatal("failed removal accepted")
+	}
+	dp.deleteErr = nil
+	plugin(2, 0)
+	if len(table.pluginKeys)+len(dp.current)+len(table.failed) != 0 {
+		t.Fatal("leaked state")
+	}
+	dp.upsertErr = unix.E2BIG
+	if err := a.ApplyPluginSRPolicy(other, 100, segs("fd00::9"), 1); !errors.Is(err, bgp.ErrSRPolicyCapacity) {
+		t.Fatalf("kernel capacity: %v", err)
+	}
+	if len(table.pluginKeys)+len(table.byKey)+len(table.failed) != 0 {
+		t.Fatal("rejected policy entered BGP retry")
+	}
+}
+
+func keyWithID(k bgp.SRPolicyKey, id uint32) bgp.SRPolicyKey { k.Distinguisher = id; return k }

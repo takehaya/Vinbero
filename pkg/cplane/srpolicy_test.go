@@ -1,0 +1,334 @@
+package cplane
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
+	"google.golang.org/protobuf/proto"
+)
+
+type testPolicyWriter struct {
+	mu    sync.Mutex
+	calls int
+	fail  error
+	live  map[bgp.SRPolicyKey]netip.Addr
+}
+
+func (w *testPolicyWriter) ApplyPluginSRPolicy(key bgp.SRPolicyKey, pref uint32, segs []netip.Addr, pool int) error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.calls++
+	if w.fail != nil {
+		return w.fail
+	}
+	if segs == nil {
+		delete(w.live, key)
+		return nil
+	}
+	w.live[key] = segs[0]
+	return nil
+}
+func (w *testPolicyWriter) failure(err error) { w.mu.Lock(); defer w.mu.Unlock(); w.fail = err }
+func (w *testPolicyWriter) check(t *testing.T, n int, sid string) uint32 {
+	t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.live) != n {
+		t.Fatalf("live %v, want %d", w.live, n)
+	}
+	for k, v := range w.live {
+		if v.String() == sid {
+			return k.Distinguisher
+		}
+	}
+	if sid != "" {
+		t.Fatalf("no %s in %v", sid, w.live)
+	}
+	return 0
+}
+
+func policyManager(t *testing.T, store *Store, gr bool, q int) (*Manager, *testPolicyWriter) {
+	t.Helper()
+	w := &testPolicyWriter{live: make(map[bgp.SRPolicyKey]netip.Addr)}
+	m, err := NewManager(ManagerConfig{Source: newFakeSource(), Claims: newFakeClaims(), Headend: newFakeHeadendOps(), Store: store, SRPolicies: w, AwaitRestartDecision: gr, Quotas: Quotas{MaxSRPolicyCandidates: q}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close(context.Background()) })
+	return m, w
+}
+
+func policyReg(t *testing.T) Registration {
+	return Registration{Name: "steer", Module: declareModule(t), Capabilities: wasm.Capabilities{wasm.CapSRPolicy: {}}, Scope: Scope{SRPolicyColors: []string{"100-400"}, SRPolicyEndpoints: []string{"2001:db8::/64"}}}
+}
+
+func policyRegister(t *testing.T, m *Manager, r Registration) *PluginOps {
+	t.Helper()
+	if err := m.Register(context.Background(), r); err != nil {
+		t.Fatal(err)
+	}
+	waitDelivered(t, m, r.Name)
+	return m.plugins[r.Name].ops
+}
+
+func candidate(n uint32) *v1.PluginSrPolicyCandidate {
+	return &v1.PluginSrPolicyCandidate{Color: n, Endpoint: "2001:db8::1", Lists: []*v1.PluginSegmentList{{Segments: []string{"fd00::1"}}}}
+}
+
+func declarePolicies(p *PluginOps, items ...*v1.PluginSrPolicyCandidate) error {
+	gen, err := p.ApplyBegin(uint32(policyKind))
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		data, err := proto.Marshal(&v1.PluginApplyChunk{SrPolicies: []*v1.PluginSrPolicyCandidate{item}})
+		if err != nil {
+			return err
+		}
+		if err = p.ApplyPut(gen, data); err != nil {
+			return err
+		}
+	}
+	return p.ApplyCommit(gen)
+}
+
+func TestSRPolicyDeclaration(t *testing.T) {
+	m, w := policyManager(t, nil, false, 2)
+	r := policyReg(t)
+	p := policyRegister(t, m, r)
+	if err := declarePolicies(p, candidate(100)); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []struct {
+		change func(*v1.PluginSrPolicyCandidate)
+		want   string
+	}{
+		{func(c *v1.PluginSrPolicyCandidate) { c.Color = 99 }, "scope"},
+		{func(c *v1.PluginSrPolicyCandidate) { c.Endpoint = "2001:db8:1::1" }, "scope"},
+		{func(c *v1.PluginSrPolicyCandidate) { c.Preference = 101 }, "scope"},
+		{func(c *v1.PluginSrPolicyCandidate) { c.Lists = append(c.Lists, c.Lists[0]) }, "exactly one"},
+		{func(c *v1.PluginSrPolicyCandidate) { c.Lists[0].Segments = make([]string, 10) }, "1..9"},
+		{func(c *v1.PluginSrPolicyCandidate) { c.Endpoint = "2001:db8::01"; c.Color = 101 }, "duplicate"},
+	} {
+		b := candidate(102)
+		bad.change(b)
+		if err := declarePolicies(p, candidate(101), b); err == nil || !strings.Contains(err.Error(), bad.want) {
+			t.Fatalf("want %s, got %v", bad.want, err)
+		}
+	}
+	if err := declarePolicies(p, candidate(100), candidate(101), candidate(102)); err == nil {
+		t.Fatal("quota ignored")
+	}
+	w.check(t, 1, "fd00::1")
+	if w.calls != 1 {
+		t.Fatalf("partial writes: %d", w.calls)
+	}
+	grant, err := EncodeGrants(r.Capabilities, nil, nil, r.Scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := sdk.DecodeGrants(grant)
+	if err != nil || g.SRPolicyMaxPreference != 100 || g.SRPolicyColors[0] != "100-400" || g.SRPolicyEndpoints[0] != "2001:db8::/64" {
+		t.Fatalf("grants %+v: %v", g, err)
+	}
+	r.Scope.SRPolicyMaxPreference = 120
+	p = policyRegister(t, m, r)
+	c := candidate(100)
+	c.Preference = 120
+	if err := declarePolicies(p, c); err != nil {
+		t.Fatal(err)
+	}
+	r.Scope.SRPolicyMaxPreference = 0
+	p = policyRegister(t, m, r)
+	w.check(t, 0, "")
+	if err := declarePolicies(p, candidate(100)); err != nil {
+		t.Fatal(err)
+	}
+	r.Capabilities = wasm.Capabilities{wasm.CapHeadend: {}}
+	r.Scope = Scope{}
+	p = policyRegister(t, m, r)
+	if _, err := p.ApplyBegin(7); err == nil {
+		t.Fatal("missing capability accepted")
+	}
+	w.check(t, 0, "")
+}
+
+func TestSRPolicyNoUnchangedWrites(t *testing.T) {
+	m, w := policyManager(t, nil, false, 0)
+	p := policyRegister(t, m, policyReg(t))
+	var all []*v1.PluginSrPolicyCandidate
+	for i := range 256 {
+		all = append(all, candidate(uint32(i+100)))
+	}
+	for range 2 {
+		if err := declarePolicies(p, all...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if w.calls != 256 {
+		t.Fatal(w.calls)
+	}
+}
+
+func TestSRPolicyRetryAndRemoval(t *testing.T) {
+	m, w := policyManager(t, nil, false, 0)
+	p := policyRegister(t, m, policyReg(t))
+	w.failure(bgp.ErrSRPolicyCapacity)
+	const key = "sr_policy/100/2001:db8::1"
+	if err := declarePolicies(p, candidate(100)); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	check := func(want reason) {
+		t.Helper()
+		m.applyMu.Lock()
+		defer m.applyMu.Unlock()
+		if got := p.policyState().issues[key]; got != want {
+			t.Fatalf("self %v want %v", got, want)
+		}
+	}
+	check(v1.PluginItemStatus_REASON_CAPACITY)
+	p.BeginInstance()
+	if err := p.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	w.failure(nil)
+	m.applyMu.Lock()
+	p.policyState().next = time.Now()
+	m.applyMu.Unlock()
+	p.retryPolicies()
+	w.check(t, 1, "fd00::1")
+	check(0)
+	w.failure(errors.New("map unavailable"))
+	if err := declarePolicies(p); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	check(v1.PluginItemStatus_REASON_NOT_INSTALLABLE)
+	if err := m.Unregister(context.Background(), "steer"); err == nil {
+		t.Fatal("unregister succeeded")
+	}
+	w.check(t, 1, "fd00::1")
+	w.failure(nil)
+	if err := m.Unregister(context.Background(), "steer"); err != nil {
+		t.Fatal(err)
+	}
+	w.check(t, 0, "")
+}
+
+func TestSRPolicyRestart(t *testing.T) {
+	for _, tc := range []string{"cold", "quota", "replay", "deadline", "narrow"} {
+		t.Run(tc, func(t *testing.T) {
+			store, err := NewStore(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := policyReg(t)
+			first, w := policyManager(t, store, false, 0)
+			old := policyRegister(t, first, r)
+			if err := declarePolicies(old, candidate(100), candidate(101)); err != nil {
+				t.Fatal(err)
+			}
+			id := w.check(t, 2, "fd00::1")
+			first.Close(context.Background())
+			info, err := os.Stat(store.policyPath(r.Name))
+			if err != nil || info.Size() == 0 {
+				t.Fatal(err)
+			}
+			q := 0
+			if tc == "quota" {
+				q = 1
+			}
+			m, w := policyManager(t, store, tc != "cold", q)
+			if err = m.Restore(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			waitDelivered(t, m, r.Name)
+			if tc == "cold" || tc == "quota" {
+				w.check(t, 0, "")
+				return
+			}
+			if got := w.check(t, 2, "fd00::1"); got != id {
+				t.Fatalf("ID %d want %d", got, id)
+			}
+			p := m.plugins[r.Name].ops
+			if err := declarePolicies(p); err != nil {
+				t.Fatal(err)
+			}
+			w.check(t, 2, "fd00::1")
+			if tc == "narrow" {
+				r.Scope.SRPolicyColors = []string{"101"}
+				policyRegister(t, m, r)
+				w.check(t, 1, "fd00::1")
+				return
+			}
+			p = policyRegister(t, m, r)
+			p.BeginInstance()
+			if err = p.Publish(); err != nil {
+				t.Fatal(err)
+			}
+			c := candidate(100)
+			c.Lists[0].Segments[0] = "fd00::2"
+			if err = declarePolicies(p, c, candidate(102)); err != nil {
+				t.Fatal(err)
+			}
+			w.check(t, 3, "fd00::1")
+			if tc == "deadline" {
+				m.applyMu.Lock()
+				p.restoredHoldOverride = time.Millisecond
+				m.applyMu.Unlock()
+				m.RestartDecided()
+				until := time.Now().Add(3 * time.Second)
+				for time.Now().Before(until) {
+					w.mu.Lock()
+					n := len(w.live)
+					w.mu.Unlock()
+					if n == 2 {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+			} else {
+				worker := m.plugins[r.Name].worker
+				worker.liveQueued.Add(1)
+				before := worker.replayEnd.Load()
+				m.RestartDecided()
+				until := time.Now().Add(3 * time.Second)
+				for worker.replayEnd.Load() <= before && time.Now().Before(until) {
+					time.Sleep(time.Millisecond)
+				}
+				waitDelivered(t, m, r.Name)
+				if worker.replayEnd.Load() <= before {
+					t.Fatal("no post-decision replay")
+				}
+				if err = declarePolicies(p, c); err != nil {
+					t.Fatal(err)
+				}
+				w.check(t, 2, "fd00::1")
+				worker.liveQueued.Add(-1)
+				if err = declarePolicies(p, c, candidate(102)); err != nil {
+					t.Fatal(err)
+				}
+
+			}
+			w.check(t, 2, "fd00::2")
+		})
+	}
+}
+
+func TestSRPolicyScopeRanges(t *testing.T) {
+	for _, raw := range []string{"0", "101-100", "-1", "1-2-3", fmt.Sprint(uint64(1) << 32)} {
+		if _, err := ParseScope(ScopeSpec{SRPolicyColors: []string{raw}}); err == nil {
+			t.Fatal(raw)
+		}
+	}
+}

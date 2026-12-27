@@ -39,7 +39,8 @@ type Declaration struct {
 	Kind v1.PluginApplyKind
 	// Entries are the headend entries the plugin asked for, in the order
 	// it declared them.
-	Entries []*v1.PluginHeadendEntry
+	Entries    []*v1.PluginHeadendEntry
+	SRPolicies []*v1.PluginSrPolicyCandidate
 	// Routes are the routes it asked to have originated.
 	Routes []*v1.PluginAdvertisedRoute
 	// LocalSIDs are the SIDs it asked the host to allocate.
@@ -497,6 +498,10 @@ func (r *recorder) ApplyBegin(kind uint32) (uint64, error) {
 	// declaring something it was not granted passes conformance and is
 	// refused in production.
 	switch applyKind {
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY:
+		if !r.caps.Has(wasm.CapSRPolicy) {
+			return 0, fmt.Errorf("apply begin: missing sr_policy capability")
+		}
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4,
 		v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6:
 		if !r.caps.Has(wasm.CapHeadend) {
@@ -555,6 +560,7 @@ func (r *recorder) ApplyPut(generation uint64, chunk []byte) error {
 	if err := validate(kind, &msg); err != nil {
 		return err
 	}
+	acc.SrPolicies = append(acc.SrPolicies, msg.SrPolicies...)
 	acc.HeadendEntries = append(acc.HeadendEntries, msg.GetHeadendEntries()...)
 	acc.AdvertisedRoutes = append(acc.AdvertisedRoutes, msg.GetAdvertisedRoutes()...)
 	acc.LocalSids = append(acc.LocalSids, msg.GetLocalSids()...)
@@ -590,6 +596,11 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 	delete(r.open, generation)
 	kind := r.openKinds[generation]
 	delete(r.openKinds, generation)
+	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
+		if err := cplane.ValidateChunk(kind, acc); err != nil {
+			return err
+		}
+	}
 	if r.denyCommits {
 		return deniedError{}
 	}
@@ -599,10 +610,11 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 		}
 	}
 	decl := Declaration{
-		Kind:      kind,
-		Entries:   acc.GetHeadendEntries(),
-		Routes:    acc.GetAdvertisedRoutes(),
-		LocalSIDs: acc.GetLocalSids(),
+		Kind:       kind,
+		SRPolicies: acc.SrPolicies,
+		Entries:    acc.GetHeadendEntries(),
+		Routes:     acc.GetAdvertisedRoutes(),
+		LocalSIDs:  acc.GetLocalSids(),
 	}
 	r.committed = append(r.committed, decl)
 

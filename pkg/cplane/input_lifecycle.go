@@ -311,6 +311,9 @@ func (p *PluginOps) cleanupInputLocked() error {
 	if err := p.withdrawAllLocked(context.Background()); err != nil {
 		errs = append(errs, err)
 	}
+	if err := p.flushPoliciesLocked(); err != nil {
+		errs = append(errs, err)
+	}
 	if err := p.flushServicesNotLeftLocked(left); err != nil {
 		errs = append(errs, err)
 	}

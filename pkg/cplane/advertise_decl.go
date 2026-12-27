@@ -45,7 +45,8 @@ func (e *RoutesWaitingError) Accepted() bool { return true }
 // waiting rather than a failure.
 func acceptedWaiting(err error) bool {
 	var waiting *RoutesWaitingError
-	return errors.As(err, &waiting)
+	var policy *policyWaiting
+	return errors.As(err, &waiting) || errors.As(err, &policy)
 }
 
 // checkAdvertiseDeclLocked checks a whole ADVERTISE or COMPOSITION route

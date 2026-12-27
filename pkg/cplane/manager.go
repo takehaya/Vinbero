@@ -147,6 +147,7 @@ const MinTickInterval = 100 * time.Millisecond
 
 // Manager owns the running control-plane plugins.
 type Manager struct {
+	policies               policyBook
 	allowNative            bool
 	resolveInputTarget     func(bgp.RouteEvent) (string, uint16, bool)
 	retryForwardingCleanup func()
@@ -345,6 +346,8 @@ type plugin struct {
 
 // ManagerConfig builds a Manager.
 type ManagerConfig struct {
+	SRPolicies   SRPolicyWriter
+	SRPolicyPool int
 	// AllowNative permits trusted controllers statically linked into this daemon.
 	AllowNative            bool
 	ResolveInputTarget     func(bgp.RouteEvent) (string, uint16, bool)
@@ -511,6 +514,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 		snapshots:        snapshots,
 		claims:           cfg.Claims,
 		headend:          reconciler,
+		policies:         policyBook{writer: cfg.SRPolicies, pool: cfg.SRPolicyPool, store: cfg.Store},
 		headendHolds:     make(map[bpf.OwnerTag]*headendHold),
 		quotas:           cfg.Quotas.withDefaults(),
 		limits:           cfg.DefaultLimits,
@@ -1004,6 +1008,12 @@ func (m *Manager) validateRegistration(reg *Registration) (*inputPolicy, error) 
 	// which reads as a broken plugin. Refused here rather than at the RPC
 	// so the restore path is held to it too -- a stored registration gone
 	// incoherent is refused instead of restored into that state.
+	if reg.Capabilities.Has(wasm.CapSRPolicy) && m.policies.writer == nil {
+		return nil, fmt.Errorf("SR Policy applier unavailable")
+	}
+	if err := reg.Scope.validateSRPolicyScope(); err != nil {
+		return nil, err
+	}
 	if err := ScopeCoversCapabilities(reg.Capabilities, reg.Scope); err != nil {
 		return nil, err
 	}
@@ -1914,6 +1924,9 @@ func (m *Manager) Forget(name string) error {
 	if err != nil {
 		return err
 	}
+	if s := m.policies.owners[name]; s != nil && len(s.installed) > 0 {
+		return fmt.Errorf("%w: unregister %q to remove SR Policies", ErrPluginInUse, name)
+	}
 	if owners[bpf.OwnerPluginBundle(name)] {
 		return fmt.Errorf("cplane: %w: %q holds forwarding inventory; Unregister it to clean up", ErrPluginInUse, name)
 	}
@@ -1925,6 +1938,7 @@ func (m *Manager) Forget(name string) error {
 		return fmt.Errorf("cplane: remove plugin %q from the store: %w", name, err)
 	}
 	m.applyMu.Lock()
+	m.policies.forget(name)
 	delete(m.headendHolds, bpf.OwnerPluginBundle(name))
 	m.applyMu.Unlock()
 	// A refresh sends routes that did not change again too, so there is none
@@ -1999,6 +2013,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 		return nil, err
 	}
 	ops.headendHolds = m.headendHolds
+	ops.policies, ops.policyName = &m.policies, reg.Name
 	var sources *sourceTracker
 	if policy != nil {
 		sources = newSourceTracker(policy, ops.logger)
@@ -2165,6 +2180,9 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 		return fmt.Errorf("cplane: flush plugin %q: %w", name, err)
 	}
 	m.ownerFlushed(name)
+	m.applyMu.Lock()
+	m.policies.forget(name)
+	m.applyMu.Unlock()
 
 	if err := m.store.Remove(name); err != nil {
 		// Keep a stopped registration and its claims until the durable
@@ -2254,6 +2272,9 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 		// now, before a successor can take the groups over.
 		p.input.sweeper.close()
 		p.ops.settleCondemned()
+	}
+	if p.ops.policySweeper != nil {
+		p.ops.policySweeper.close()
 	}
 	if p.ops.headendSweeper != nil {
 		p.ops.headendSweeper.close()
