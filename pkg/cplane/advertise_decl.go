@@ -218,13 +218,12 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 // it, which a replay can discard; once it succeeds, nothing is owed. Called
 // with applyMu held.
 func (p *PluginOps) withdrawAllLocked(ctx context.Context) error {
-	composed := p.composed
 	p.forgetAdvertiseDeclLocked()
 	if p.advertise == nil {
 		p.observeRoutesLocked(nil)
 		return nil
 	}
-	if err := p.withdrawOwnerLocked(ctx, composed); err != nil {
+	if err := p.withdrawOwnerLocked(ctx); err != nil {
 		return err
 	}
 	p.keptRoutes = nil

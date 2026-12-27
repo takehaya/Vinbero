@@ -449,3 +449,18 @@ func TestObservationRestartWhileQueued(t *testing.T) {
 		t.Fatal("unbalanced replay")
 	}
 }
+
+func TestObservationOmittedCompositionRoute(t *testing.T) {
+	const prefix = "10.7.0.0/24"
+	const key = "composition/vpnv4/vpn-a/" + prefix
+	p, adv, _, _ := compositionVPNFixture(t, prefix)
+	o := observeForTest(p)
+	adv.failWithdraw = prefix
+	if err := declareAdvertise(t, p); err == nil {
+		t.Fatal("missing withdrawal failure")
+	}
+	expectItem(t, o, key, selfview.Failed, selfview.Withdraw)
+	adv.failWithdraw = ""
+	p.RetryPending()
+	expectItem(t, o, key, 0, 0)
+}

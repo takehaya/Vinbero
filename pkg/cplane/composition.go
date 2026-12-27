@@ -656,7 +656,7 @@ func (p *PluginOps) payRebuildWithdrawLocked() error {
 	if !p.withdrawalOwed() {
 		return nil
 	}
-	return p.withdrawOwnerLocked(context.Background(), false)
+	return p.withdrawOwnerLocked(context.Background())
 }
 
 // withdrawalOwed reports whether a withdrawal of every route of the owner

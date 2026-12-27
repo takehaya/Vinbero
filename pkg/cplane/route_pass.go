@@ -418,6 +418,7 @@ func (a *routePass) advertise(ctx context.Context, stuck map[string]bool) error 
 			continue
 		}
 		changes = append(changes, k)
+		r.fromComposition = p.composed
 		updates[k] = r
 	}
 	sort.Strings(changes)

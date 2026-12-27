@@ -63,15 +63,6 @@ func (a *routePass) missingReason(r AdvertisedRoute) reason {
 	return v1.PluginItemStatus_REASON_HOLD
 }
 
-// A new declaration can switch kinds while an earlier withdrawal is
-// still failing. Its failure keeps the key the guest already knows.
-func (o *observations) withdrawalItem(r AdvertisedRoute, composed bool) string {
-	if previous := routeItem(r, !composed); o.routes[previous] == v1.PluginItemStatus_REASON_WITHDRAW {
-		return previous
-	}
-	return routeItem(r, composed)
-}
-
 // A move can leave an earlier RD on the wire. Report the failed withdrawal
 // against the declaration identity, even after the route was omitted.
 func (a *routePass) noteWithdrawals() {
@@ -83,7 +74,7 @@ func (a *routePass) noteWithdrawals() {
 		if a.stuck != nil && !a.stuck[h.id()] {
 			continue
 		}
-		key := p.observations.withdrawalItem(h, p.composed)
+		key := routeItem(h, h.fromComposition)
 		// A recount after pruning made no BGP pass. Only live
 		// withdrawals and expired routes still on the wire failed.
 		if a.stuck != nil || p.observations.routes[key] == v1.PluginItemStatus_REASON_WITHDRAW || (len(a.expired) != 0 && a.expired[h.holdKey()]) {
@@ -95,13 +86,13 @@ func (a *routePass) noteWithdrawals() {
 // Cleanup forgets the declaration before trying BGP. Derive the failures
 // from what remains live. Retain each key's kind through subsequent retries.
 // applyMu serializes all replacements of the immutable route snapshot.
-func (p *PluginOps) withdrawOwnerLocked(ctx context.Context, composed bool) error {
+func (p *PluginOps) withdrawOwnerLocked(ctx context.Context) error {
 	err := p.advertise.WithdrawOwner(ctx, p.owner)
 	if o := p.observations; o != nil {
 		next := issues{}
 		if err != nil {
 			for _, r := range p.advertise.routes(p.owner) {
-				next[o.withdrawalItem(r, composed)] = v1.PluginItemStatus_REASON_WITHDRAW
+				next[routeItem(r, r.fromComposition)] = v1.PluginItemStatus_REASON_WITHDRAW
 			}
 		}
 		p.observeRoutesLocked(next)
