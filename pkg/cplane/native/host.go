@@ -127,3 +127,7 @@ func (h *host) logAllowed() bool {
 	h.logCount++
 	return true
 }
+
+func (h *host) Query(request []byte) ([]byte, int64) {
+	return wasm.Query(h.active, h.ops, request, h.limit)
+}

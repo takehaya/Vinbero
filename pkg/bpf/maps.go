@@ -5737,3 +5737,21 @@ func (a *indexAllocator) countByOwner(ownerTag string) int {
 	}
 	return n
 }
+
+// ReadSlot aggregates only the requested slot.
+func (m *MapOperations) ReadSlot(kind string, slot uint32) (SlotStatsEntry, error) {
+	target, _, err := m.slotStatsTarget(kind)
+	if err != nil {
+		return SlotStatsEntry{}, err
+	}
+	var values []BpfStatsEntry
+	if err := target.Lookup(slot, &values); err != nil {
+		return SlotStatsEntry{}, err
+	}
+	var out SlotStatsEntry
+	for _, v := range values {
+		out.Packets += v.Packets
+		out.Bytes += v.Bytes
+	}
+	return out, nil
+}

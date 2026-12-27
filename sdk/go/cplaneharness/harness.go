@@ -68,8 +68,12 @@ type Harness struct {
 	self map[string]*v1.PluginObservation
 }
 
+// QueryFunc supplies test data after the harness has checked the grant.
+type QueryFunc func(context.Context, *v1.PluginQuery, int) (*v1.PluginQueryResult, int64)
+
 // Options configure a harness.
 type Options struct {
+	Query QueryFunc
 	// Config is the operator config blob handed to the plugin.
 	Config []byte
 	// Limits bound the instance; zero fields take the runtime's defaults.
@@ -156,7 +160,7 @@ func New(tb testing.TB, module []byte, opts Options) *Harness {
 	// transaction is opened. Without that here, a plugin granted only
 	// advertise could open a headend transaction, pass conformance, and
 	// be refused in production.
-	h.ops = &recorder{denyCommits: opts.DenyCommits, caps: caps, scope: scope,
+	h.ops = &recorder{query: opts.Query, denyCommits: opts.DenyCommits, caps: caps, scope: scope,
 		behaviors: append([]uint16(nil), opts.Behaviors...)}
 	h.inst = h.instantiate()
 	h.self = make(map[string]*v1.PluginObservation)
@@ -435,7 +439,12 @@ func capabilitiesFor(names []string) (wasm.Capabilities, error) {
 
 // recorder stands in for the daemon's capability surface, keeping what the
 // plugin asked for instead of applying it.
+func (r *recorder) Query(ctx context.Context, data []byte, limit int) ([]byte, int64) {
+	return r.scope.RunQuery(ctx, data, limit, r.query)
+}
+
 type recorder struct {
+	query       QueryFunc
 	denyCommits bool
 
 	mu        sync.Mutex

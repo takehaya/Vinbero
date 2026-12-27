@@ -95,6 +95,7 @@ func alwaysLinked() map[string]struct{} {
 		HostNowMonotonic:  {},
 		HostInputFeatures: {},
 		HostGrants:        {},
+		HostQuery:         {}, // Each read checks the registration scope.
 	}
 }
 

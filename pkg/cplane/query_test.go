@@ -1,0 +1,241 @@
+package cplane
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"math/rand/v2"
+	"net/netip"
+	"os"
+	"testing"
+
+	"github.com/cilium/ebpf"
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
+	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
+)
+
+type queryHost struct {
+	sdk.Host
+	ops *PluginOps
+}
+
+func (h queryHost) Query(data []byte) ([]byte, int64) {
+	return h.ops.Query(context.Background(), data, 4096)
+}
+
+type querySource struct {
+	MapRegistry
+	SRPolicyWriter
+	m *ebpf.Map
+}
+
+func (s querySource) OpenQueryMap(string) (*ebpf.Map, error) { return s.m.Clone() }
+func (querySource) QuerySlot(string, uint32) (bpf.SlotStatsEntry, error) {
+	return bpf.SlotStatsEntry{Packets: 42, Bytes: 901}, nil
+}
+func (querySource) ActiveSRPolicy(color uint32, ep netip.Addr) (bgp.CandidatePath, error) {
+	if color != 10 {
+		return bgp.CandidatePath{}, nil
+	}
+	return bgp.CandidatePath{Origin: bgp.OriginLocal, Preference: 300, Distinguisher: 7, SegmentList: []netip.Addr{ep}}, nil
+}
+
+func TestQueryScope(t *testing.T) {
+	if _, err := ParseScope(ScopeSpec{Observe: []string{"map:" + backends}}); err != nil {
+		t.Fatal(err)
+	}
+	s := mapScope([]string{backends})
+	s.SRPolicyColors = []string{"10-12"}
+	s.SRPolicyEndpoints = []string{"2001:db8::/64"}
+	p := &PluginOps{guard: NewGuard(s, nil, nil), mapBook: &mapBook{registry: querySource{}}, policies: &policyBook{writer: querySource{}}}
+	c := sdk.Client{Host: queryHost{ops: p}}
+	if _, err := c.ReadMap(backends, nil, nil); !errors.Is(err, sdk.ErrQueryDenied) {
+		t.Fatal("write grant alone", err)
+	}
+	s.Observe = []string{"map:" + backends}
+	p.guard = NewGuard(s, nil, nil)
+	if err := s.CheckObservationGuest(wasm.Limits{}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if host, pub := s.observationSources(); len(host)+len(pub) != 0 {
+		t.Fatal(host, pub)
+	}
+	m := manifestForSave(Registration{Scope: s}, "")
+	if m.Version != 10 || validateManifestVersion("q", m) != nil {
+		t.Fatal(m.Version)
+	}
+	m.Version = 9
+	if validateManifestVersion("q", m) == nil {
+		t.Fatal("accepted old manifest")
+	}
+	if _, err := c.ReadMap(backends, nil, nil); !errors.Is(err, sdk.ErrQueryAbsent) {
+		t.Fatal(err)
+	}
+	if _, err := c.ReadMap(buckets, nil, nil); !errors.Is(err, sdk.ErrQueryDenied) {
+		t.Fatal(err)
+	}
+	if _, err := c.SlotStats("headend_v6", 16); !errors.Is(err, sdk.ErrQueryDenied) {
+		t.Fatal(err)
+	}
+	if r, err := c.SlotStats("headend_v4", 16); err != nil || r.Packets != 42 || r.Bytes != 901 {
+		t.Fatal(r, err)
+	}
+	if _, err := c.ActiveSRPolicy(10, "bad"); !errors.Is(err, sdk.ErrQueryInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := c.ActiveSRPolicy(10, "2001:db8:1::1"); !errors.Is(err, sdk.ErrQueryDenied) {
+		t.Fatal(err)
+	}
+	if _, err := c.ActiveSRPolicy(9, "2001:db8::1"); !errors.Is(err, sdk.ErrQueryDenied) {
+		t.Fatal(err)
+	}
+	if _, err := c.ActiveSRPolicy(11, "2001:db8::1"); !errors.Is(err, sdk.ErrQueryAbsent) {
+		t.Fatal(err)
+	}
+	if r, err := c.ActiveSRPolicy(10, "2001:db8::1"); err != nil || r.Origin != "local" || r.Preference != 300 || r.Distinguisher != 7 || len(r.Segments) != 1 || r.Segments[0] != "2001:db8::1" {
+		t.Fatal(r, err)
+	}
+	for _, topic := range []string{"map:", "map:headend_v4:0/test", "map:headend_v4:16/../foo"} {
+		if _, err := ParseScope(ScopeSpec{Observe: []string{topic}}); err == nil {
+			t.Fatal(topic)
+		}
+	}
+}
+
+func newQueryMap(t *testing.T, typ ebpf.MapType, n uint32) *ebpf.Map {
+	t.Helper()
+	if os.Geteuid() != 0 {
+		t.Skip("requires BPF maps")
+	}
+	spec := &ebpf.MapSpec{Type: typ, KeySize: 4, ValueSize: 6, MaxEntries: n}
+	if typ == ebpf.LPMTrie {
+		spec.KeySize = 8
+		spec.Flags = unix.BPF_F_NO_PREALLOC
+	}
+	m, err := ebpf.NewMap(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	return m
+}
+
+func TestQueryKernel(t *testing.T) {
+	for _, typ := range []ebpf.MapType{ebpf.Hash, ebpf.Array, ebpf.LPMTrie, ebpf.PerCPUHash, ebpf.PerCPUArray} {
+		t.Run(typ.String(), func(t *testing.T) {
+			m := newQueryMap(t, typ, 16)
+			cpus := 1
+			if typ == ebpf.PerCPUHash || typ == ebpf.PerCPUArray {
+				cpus, _ = ebpf.PossibleCPU()
+			}
+			var key []byte
+			if typ == ebpf.LPMTrie {
+				key = binary.NativeEndian.AppendUint32(nil, 32)
+			}
+			key = binary.NativeEndian.AppendUint32(key, 3)
+			values := make([][6]byte, cpus)
+			for i := range values {
+				values[i][5] = byte(i + 1)
+			}
+			var value any = values
+			if typ != ebpf.PerCPUHash && typ != ebpf.PerCPUArray {
+				value = values[0]
+			}
+			if err := m.Put(key, value); err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range []*v1.PluginMapQuery{{Keys: key, KeySize: m.KeySize()}, {}} {
+				page, status := (&PluginOps{}).readMapPage(t.Context(), m, r, 4<<20)
+				if status != 0 {
+					t.Fatal(status)
+				}
+				found := false
+				for _, row := range page.Rows {
+					if string(row.Key) != string(key) {
+						continue
+					}
+					found = true
+					if len(row.Values) != cpus {
+						t.Fatal(len(row.Values))
+					}
+					for i, v := range row.Values {
+						if string(v) != string(values[i][:]) {
+							t.Fatal(i, v)
+						}
+					}
+				}
+				if !found {
+					t.Fatal("missing key")
+				}
+			}
+		})
+	}
+}
+
+func TestQueryHashChurn(t *testing.T) {
+	m := newQueryMap(t, ebpf.Hash, 256)
+	ops := &PluginOps{}
+	rng := rand.New(rand.NewPCG(77, 12))
+	stable := map[uint32]bool{}
+	for i := range uint32(200) {
+		if err := m.Put(i, [6]byte{}); err != nil {
+			t.Fatal(err)
+		}
+		stable[i] = true
+	}
+	r := &v1.PluginMapQuery{}
+	for pages := 0; ; pages++ {
+		if pages > 256 {
+			t.Fatal("non-terminating cursor")
+		}
+		page, status := ops.readMapPage(t.Context(), m, r, 42)
+		if status != 0 || proto.Size(page) > 42 {
+			t.Fatal(status, proto.Size(page))
+		}
+		for _, row := range page.Rows {
+			delete(stable, binary.NativeEndian.Uint32(row.Key))
+		}
+		if len(page.Cursor) == 0 {
+			break
+		}
+		r.Cursor = page.Cursor
+		for range 30 {
+			k := rng.Uint32N(256)
+			if rng.IntN(2) == 0 {
+				delete(stable, k)
+				if err := m.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+					t.Fatal(err)
+				}
+			} else if err := m.Put(k, [6]byte{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if len(stable) != 0 {
+		t.Fatal("missed unchanged keys", stable)
+	}
+}
+
+func TestQueryBound(t *testing.T) {
+	m := newQueryMap(t, ebpf.Array, 4200)
+	r := &v1.PluginMapQuery{}
+	page, status := (&PluginOps{}).readMapPage(t.Context(), m, r, 4<<20)
+	if status != 0 || len(page.Rows) != 4096 || len(page.Cursor) == 0 {
+		t.Fatal(status, len(page.Rows))
+	}
+	r.Cursor = page.Cursor
+	page, status = (&PluginOps{}).readMapPage(t.Context(), m, r, 4<<20)
+	if status != 0 || len(page.Rows) != 104 || len(page.Cursor) != 0 {
+		t.Fatal(status, len(page.Rows))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, status = (&PluginOps{}).readMapPage(ctx, m, r, 4<<20); status != QueryRetry {
+		t.Fatal(status)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -41,15 +42,25 @@ type MapRegistry interface {
 
 var mapID = regexp.MustCompile(`^(headend_v4|headend_v6|endpoint):([1-9][0-9]*)/[a-zA-Z_][a-zA-Z_0-9]{0,63}$`)
 
-func (s Scope) validateMaps() error {
+func (s Scope) allowsSlot(kind string, n uint32) bool {
 	slots := map[string][]uint32{bpf.MapTypeHeadendV4: s.HeadendV4Slots, bpf.MapTypeHeadendV6: s.HeadendV6Slots, bpf.MapTypeEndpoint: s.EndpointSlots}
-	for _, id := range s.Maps {
+	return slices.Contains(slots[kind], n)
+}
+
+func (s Scope) validateMaps() error {
+	ids := slices.Clip(s.Maps)
+	for _, t := range s.Observe {
+		if id, ok := strings.CutPrefix(t, "map:"); ok {
+			ids = append(ids, id)
+		}
+	}
+	for i, id := range ids {
 		fields := mapID.FindStringSubmatch(id)
 		if fields == nil {
 			return fmt.Errorf("invalid map %q", id)
 		}
 		n, err := strconv.ParseUint(fields[2], 10, 32)
-		if err != nil || bpf.ValidatePluginSlot(fields[1], uint32(n)) != nil || !slices.Contains(slots[fields[1]], uint32(n)) {
+		if err != nil || bpf.ValidatePluginSlot(fields[1], uint32(n)) != nil || (i < len(s.Maps) && !s.allowsSlot(fields[1], uint32(n))) {
 			return fmt.Errorf("map %q outside slot scope", id)
 		}
 	}

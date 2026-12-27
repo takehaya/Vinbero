@@ -318,6 +318,31 @@ The host replicates a per-CPU value on all CPUs and zeroes removed array slots.
 See [map declarations](../../../docs/design/en/cplane-plugin.md#populate-a-private-xdp-map) for read-back after restart or a failed write.
 The client returns `ErrNoMap` before opening a transaction if the host lacks `FeatureMap` (256).
 
+### Read host state
+
+Import `github.com/takehaya/vinbero/sdk/go/cplane/guest/query` in the WASM entry point to opt in.
+The native client already implements the same calls through the optional `cplane.Querier` host interface.
+Leave the import out of guests that need to run on older hosts.
+
+```go
+client := &cplane.Client{Host: query.Host{}}
+page, err := client.ReadMap("headend_v4:16/maglev", nil, nil)
+for err == nil {
+    consume(page.Rows)
+    if len(page.Cursor) == 0 {
+        break
+    }
+    page, err = client.ReadMap("headend_v4:16/maglev", nil, page.Cursor)
+}
+```
+
+Grant the map with `--observe map:headend_v4:16/maglev`.
+For a lookup, replace the second argument with the same list of raw keys on each page.
+Read `row.Values` in CPU order on per-CPU maps.
+Use `client.SlotStats("headend_v4", 16)` for the slot totals and `client.ActiveSRPolicy(10, "2001:db8::1")` for the installed candidate within scope.
+Handle `ErrQueryInvalid`, `ErrQueryDenied`, `ErrQueryRetry` and `ErrQueryAbsent` separately.
+In tests supply `cplaneharness.Options.Query` to answer authorized requests.
+
 ### Declare SR Policy candidates
 
 Call `ApplySRPolicies` with one candidate per color and endpoint.

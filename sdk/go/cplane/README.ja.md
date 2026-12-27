@@ -309,6 +309,31 @@ host は per-CPU の値を全 CPU に複製し、配列で削除する要素に 
 再起動後や書き込みに失敗した後の動作は [map の宣言](../../../docs/design/ja/cplane-plugin.md#xdp-program-の-map-に書き込む) を参照してください。
 host に `FeatureMap` (256) がなければ、client は transaction を開く前に `ErrNoMap` を返します。
 
+### host の状態を読む
+
+WASM の入口で `github.com/takehaya/vinbero/sdk/go/cplane/guest/query` を import します。
+native の client は任意の host interface `cplane.Querier` を通して同じ呼び出しができます。
+古い host でも動かす guest ではこの import を省きます。
+
+```go
+client := &cplane.Client{Host: query.Host{}}
+page, err := client.ReadMap("headend_v4:16/maglev", nil, nil)
+for err == nil {
+    consume(page.Rows)
+    if len(page.Cursor) == 0 {
+        break
+    }
+    page, err = client.ReadMap("headend_v4:16/maglev", nil, page.Cursor)
+}
+```
+
+`--observe map:headend_v4:16/maglev` で読み取りを許可します。
+key を指定して読む場合は、どのページでも第 2 引数に同じ key の列を渡します。
+per-CPU map の `row.Values` は CPU 番号順です。
+slot の合計は `client.SlotStats("headend_v4", 16)` で、scope 内の使用中の candidate は `client.ActiveSRPolicy(10, "2001:db8::1")` で読みます。
+エラーは `ErrQueryInvalid`、`ErrQueryDenied`、`ErrQueryRetry`、`ErrQueryAbsent` を区別して処理します。
+テストでは `cplaneharness.Options.Query` に関数を渡して、権限の確認を通った要求に応答します。
+
 ### SR Policy の candidate を宣言する
 
 `ApplySRPolicies` に color と endpoint の組ごとに 1 つの candidate を渡します。

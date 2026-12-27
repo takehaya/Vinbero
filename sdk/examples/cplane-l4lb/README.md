@@ -20,6 +20,20 @@ The backend replies directly to the client. The controller builds a 257-bucket M
 table from the distinct addresses at replay end and on ticks after changes.
 A withdrawal removes the backend once its last path disappears. With no backends the program drops packets.
 
+By default each backend gets an equal turn.
+To adjust weights on ticks, register again with one extra grant.
+
+```sh
+vinbero plugin cplane register --name l4lb --wasm out/cplane-l4lb.wasm --family ipv6_unicast --tick-ms 1000 --capability map --headend-v4-slot 16 --map headend_v4:16/maglev --observe map:headend_v4:16/maglev
+```
+
+On ticks without route changes the controller reads packet counts by bucket.
+A backend above the mean increase gets half as many turns in the next table.
+Rewriting a bucket can reset its counter, so the deltas are approximate.
+For native execution omit `--wasm out/cplane-l4lb.wasm`.
+
+To remove the example, run the following commands.
+
 ```sh
 vinbero headend-v4 delete --trigger-prefix 198.51.100.1/32
 vinbero plugin cplane unregister --name l4lb

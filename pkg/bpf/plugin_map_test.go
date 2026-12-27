@@ -208,3 +208,33 @@ func TestControllerMapPerCPUZero(t *testing.T) {
 		t.Fatalf("missing nonempty slot %x (%v)", got, err)
 	}
 }
+
+func TestQuerySlotCounters(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires BPF maps")
+	}
+	m, err := ebpf.NewMap(&ebpf.MapSpec{Type: ebpf.PerCPUArray, KeySize: 4, ValueSize: 16, MaxEntries: 32})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	n, err := ebpf.PossibleCPU()
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := make([]BpfStatsEntry, n)
+	for i := range counts {
+		counts[i].Packets = 1
+		counts[i].Bytes = 100
+	}
+	if err := m.Put(uint32(16), counts); err != nil {
+		t.Fatal(err)
+	}
+	objs := &BpfObjects{}
+	objs.SlotStatsHeadendV4 = m
+	ops := &MapOperations{objs: objs}
+	got, err := ops.ReadSlot(MapTypeHeadendV4, 16)
+	if err != nil || got.Packets != uint64(n) || got.Bytes != uint64(100*n) {
+		t.Fatal(got, err)
+	}
+}

@@ -473,3 +473,40 @@ func TestL4LBParity(t *testing.T) {
 		t.Fatal("last backend not cleared")
 	}
 }
+
+func (o *sharedOps) Query(_ context.Context, req []byte, _ int) ([]byte, int64) {
+	o.Calls = append(o.Calls, sharedCall{Method: "query", Data: bytes.Clone(req)})
+	var q v1.PluginQuery
+	if proto.Unmarshal(req, &q) != nil || q.GetMap().GetMap() != "headend_v4:16/maglev" {
+		return nil, -1
+	}
+	value := make([]byte, 16)
+	value[0], value[5], value[8] = 2, 7, 100
+	raw, _ := proto.Marshal(&v1.PluginQueryResult{Rows: []*v1.PluginMapRow{{Key: make([]byte, 4), Values: [][]byte{value}}}})
+	return raw, 0
+}
+
+func TestQueryL4LBParity(t *testing.T) {
+	const id = "headend_v4:16/maglev"
+	grants := sharedGrants(t, &v1.PluginGrants{Capabilities: []string{"map"}, HeadendV4Slots: []uint32{16}, Maps: []string{id}, Observe: []string{"map:" + id}})
+	instances, ops := sharedInstancesWithGrants(t, L4LB, nil, grants)
+	for _, addr := range []string{"7", "8"} {
+		sharedDeliver(t, instances, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Route: &v1.PluginRoute{Family: "ipv6_unicast", Prefix: "2001:db8:7::" + addr + "/128", Peer: "2001:db8::1"}})
+	}
+	sharedTick(t, instances, ops)
+	sharedTick(t, instances, ops)
+	calls := ops[0].Calls
+	var out v1.PluginApplyChunk
+	if len(calls) != 7 || calls[3].Method != "query" || proto.Unmarshal(calls[5].Data, &out) != nil || len(out.MapEntries) != 257 {
+		t.Fatalf("expected a query and second table, got %d calls", len(calls))
+	}
+	count := 0
+	for _, entry := range out.MapEntries {
+		if entry.Value[5] == 7 {
+			count++
+		}
+	}
+	if count != 86 {
+		t.Fatalf("busy backend got %d buckets", count)
+	}
+}
