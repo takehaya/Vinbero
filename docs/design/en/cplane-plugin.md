@@ -1324,7 +1324,9 @@ A newly accepted route declaration starts its own attempts. A new registration e
 Releasing a lease wakes the workers waiting for that key.
 A failure on one route allows unrelated routes to proceed.
 The host counts pending work on the accepted declaration once per owner in `pending_declarations`, regardless of the number of routes.
+A missing binding, locator or local SID counts as pending. The host checks the route again when the dependency changes.
 
+When a new declaration moves a path between VRFs that share a wire key, the host can update it in place if the previous binding and forwarding still apply.
 When two VRFs share a wire key, only one route is selected. The host counts the other routes
 and those excluded by a lowered VRF prefix cap in `suppressed_routes` (the `SUPPRESSED` column
 of `vinbero plugin cplane stats`). They remain declared. They do not cause status 4, count as
@@ -2310,8 +2312,10 @@ Refresh, for example from another plugin's `unregister`.
   an earlier ADVERTISE is not applied, and an earlier composition writes only its forwarding. The
   routes that leave are thus withdrawn before that composition removes the forwarding they lead
   to. If the host refuses the later set, it applies the earlier one in its original commit order,
-  before any SID release that followed it. An earlier composition can finish advertising the
-  paths it declared at publication even if a withdrawal or a forwarding write needs a retry.
+  before any SID release that followed it. If the replay stages both declarations, the earlier
+  composition can finish advertising its paths even if a withdrawal or forwarding write needs a retry.
+  If the replay omits the composition and the host holds a refused ADVERTISE, the composition's
+  missing paths wait until the hold ends.
   The later set replaces those routes when its retry succeeds. Retries follow the same order.
 - Changes and deletions of a local SID happen after the withdraw of the advertisements that refer to
   it succeeds. Ordinary commits, publication, retries and narrowing of authorization use the same

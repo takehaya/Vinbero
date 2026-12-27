@@ -132,7 +132,7 @@ type routePass struct {
 	owned      sidLayouts
 	held, want []AdvertisedRoute
 	suppressed int
-	deferred   int // waiting for the SID transaction, not a BGP retry
+	deferred   int // awaiting a dependency change or SID transaction
 	pruneOnly  bool
 	fallback   map[string]AdvertisedRoute
 }
@@ -205,6 +205,11 @@ func (a *routePass) derive() error {
 	a.want = onePerKey(keep, a.held)
 	a.restrictDuringHold()
 	a.suppressed = len(capped) + len(keep) - len(a.want)
+	// Binding, locator and SID changes all notify the owner. These waits
+	// count as pending but need no timer. Actual errors still schedule one.
+	if a.mode != checkLiveScope {
+		a.deferred = len(p.advertiseDecl) - len(keep) - len(capped)
+	}
 	p.advertiseWaitReason = errors.Join(waits...)
 	return joinBounded(errs)
 }
@@ -258,7 +263,7 @@ func (a *routePass) withdraw(ctx context.Context) (map[string]bool, error) {
 	for _, h := range a.held {
 		k := h.key()
 		r, ok := keep[k]
-		if !ok || r.id() != h.id() || !a.canKeep(h, r) {
+		if !ok || !a.canKeep(h, r) {
 			stale = append(stale, k)
 		}
 	}
@@ -274,6 +279,15 @@ func (a *routePass) canKeep(h, want AdvertisedRoute) bool {
 	// old path. Only an actual change in the ledger confirms that move.
 	if a.writesForwarding() && a.p.forward.destructive {
 		return false
+	}
+	// Two VRFs can share a wire key. Keep the old path through an
+	// in-place update only while its own grant and binding still hold.
+	if h.id() != want.id() {
+		if a.pruneOnly || a.suppressed != 0 {
+			return false
+		}
+		current, state, _ := a.p.routeEligibilityLocked(h, a.owned, a.p.advertiseGuard)
+		return state == routeReady && sameRoute(h, current)
 	}
 	if (a.barrier() || a.pruneOnly) && !slices.Equal(h.RouteTargets, want.RouteTargets) {
 		return false

@@ -363,3 +363,26 @@ func TestReplacingReleaseAfterFailedSIDDelete(t *testing.T) {
 		t.Fatalf("replacing release lost the accepted route: wire=%v declared=%v", got, w.p.advertiseDecl)
 	}
 }
+
+// A replay that omits the composition gives it no new opportunity to
+// advertise a missing path while a newer ADVERTISE is held.
+func TestUnrepeatedCompositionWaitsForTheHoldToEnd(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.wire.failAdv[mP1] = true
+	if err := w.commit(declC1); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	holdInvalidAdvertisement(t, w)
+	w.heal()
+	allowRouteRetry(w.p)
+	w.p.RetryPending()
+	if got := w.wireOf(); len(got) != 1 || got[wireKey(mRDA, mP3)] == "" {
+		t.Fatalf("during hold: %v", got)
+	}
+	w.p.beginInputReplay()
+	w.m.publish(w.pl, nil)
+	w.p.RetryPending()
+	if got := w.wireOf(); len(got) != 2 {
+		t.Fatalf("after cancellation: %v", got)
+	}
+}

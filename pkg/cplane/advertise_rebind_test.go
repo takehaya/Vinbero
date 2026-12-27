@@ -2658,3 +2658,45 @@ func TestAFailedAdvertiseUpdateCountsAsWaiting(t *testing.T) {
 		t.Fatalf("wanted one update waiting, got %v", err)
 	}
 }
+
+func TestChangingVRFAtTheSameKeyKeepsTheBoundPathUntilSuccess(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.setRD(mVRFB, mRDA)
+	if err := w.commit(advertiseDecl(mRoute{mP1, mVRFA, "s1"})); err != nil {
+		t.Fatal(err)
+	}
+	w.log.take()
+	w.wire.failAdv[mP1] = true
+	if err := w.commit(advertiseDecl(mRoute{mP1, mVRFB, "s2"})); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	if got := w.wireOf(); got[wireKey(mRDA, mP1)] != w.addr["s1"].String() {
+		t.Fatalf("lost the bound path: wire=%v calls=%+v", got, w.log.take())
+	}
+	w.heal()
+	allowRouteRetry(w.p)
+	w.p.RetryPending()
+	if got := w.wireOf(); got[wireKey(mRDA, mP1)] != w.addr["s2"].String() {
+		t.Fatalf("move did not finish: wire=%v", got)
+	}
+	for _, c := range w.log.take() {
+		if c.op == "withdraw" {
+			t.Fatalf("withdrew before replacing the same key: %+v", c)
+		}
+	}
+}
+
+func TestBindingWaitDoesNotScheduleATimer(t *testing.T) {
+	w := newModelWorld(t, true)
+	if err := w.commit(advertiseDecl(mRoute{mP1, mVRFA, "s1"})); err != nil {
+		t.Fatal(err)
+	}
+	w.setRD(mVRFA, "")
+	if w.p.waiting.Load() != 1 || w.p.edits.scheduled() || len(w.wireOf()) != 0 {
+		t.Fatalf("waiting=%d scheduled=%v wire=%v", w.p.waiting.Load(), w.p.edits.scheduled(), w.wireOf())
+	}
+	w.setRD(mVRFA, mRDA)
+	if len(w.wireOf()) != 1 || w.p.PendingDeclarations() != 0 {
+		t.Fatal("rebind did not restore the route")
+	}
+}

@@ -1156,7 +1156,7 @@ func (p *PluginOps) isStaleCompositionLocked(txn *applyTxn) bool {
 func (p *PluginOps) recordCommitLocked(txn *applyTxn) bool {
 	// Only publication hands a staged declaration to the owner. A
 	// predecessor can still commit while its successor is being built.
-	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && (p.pending[txn.kind] != nil || p.retrying[txn.kind] != nil) {
+	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && p.advertiseDeclHeld.Load() && (p.pending[txn.kind] != nil || p.retrying[txn.kind] != nil) {
 		p.edits.retry(1)
 	}
 	delete(p.pending, txn.kind)
@@ -1838,7 +1838,7 @@ func (p *PluginOps) BeginInstance() {
 	p.open = make(map[uint64]*applyTxn)
 	p.staged = nil
 	if !p.strictInputs {
-		if p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID] != nil {
+		if p.advertiseDeclHeld.Load() && p.pending[v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID] != nil {
 			p.edits.retry(1)
 		}
 		p.pending = nil

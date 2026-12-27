@@ -153,3 +153,24 @@ func TestOwnerRevokesAnUnregisteredCoveringLocator(t *testing.T) {
 		t.Fatal("an unrelated missing locator kept a revoked route")
 	}
 }
+
+func TestOwnerDropsRouteOnceAllLocatorsExcludeItsSID(t *testing.T) {
+	old, _, bindings := advertiseOps(t, NewLeases())
+	locs := old.guard.locators.(*fakeLocatorSource)
+	old.guard = NewGuard(testScope(), locs, bindings)
+	r := declaredVPNRoute("10.7.0.0/24")
+	r.Srv6Sid = "fd00:3::1"
+	if err := declareAdvertise(t, old, r); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	locs.byName["late"] = locs.byName["second"]
+	if _, err := old.ReconcileAdvertised(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(old.advertiseDecl) != 0 || old.PendingDeclarations() != 0 {
+		t.Fatal("kept a route outside all registered grants")
+	}
+	if err := declareAdvertise(t, old, r); err == nil || acceptedWaiting(err) {
+		t.Fatal("accepted an out-of-scope SID")
+	}
+}

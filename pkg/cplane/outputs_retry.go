@@ -68,7 +68,7 @@ func (p *PluginOps) resetReplayQueueLocked() {
 	for k, t := range p.pending {
 		if t.inherited.IsZero() {
 			delete(p.pending, k)
-			if statesRoutes(k) || k == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
+			if statesRoutes(k) || (k == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID && p.advertiseDeclHeld.Load()) {
 				p.edits.retry(1)
 			}
 			continue

@@ -1285,7 +1285,9 @@ BGP で失敗した処理は最初に 1 秒以上待ってから再試行し、�
 lease を解放すると、その key を待つ worker が起きます。
 1 経路の処理が失敗しても、無関係な経路の処理は続けます。
 受け付けた宣言に未完了の処理があれば、経路の数によらず owner ごとに 1 つとして stats の `pending_declarations` に数えます。
+binding、locator、local SID を待つ経路も対象です。host はそれらに変更があったときに経路を照合し直します。
 
+新しい宣言で経路を別の VRF に移しても、wire 上の key が変わらず、元の binding と転送が有効なら、その場で経路を更新できます。
 複数の VRF が wire 上の同じ key を使う場合、host は 1 経路だけを選びます。選ばれなかった経路と、
 VRF の prefix 数の上限を下げたために外れた経路は、宣言に残して `suppressed_routes`
 (`vinbero plugin cplane stats` の `SUPPRESSED` 列) に数えます。これらの経路だけで戻り値が
@@ -2230,9 +2232,12 @@ built-in に届きません。
   決まっています。先の ADVERTISE は適用せず、先の composition は転送だけを書き込みます。
   そのため、外れる経路は、その composition がその経路の行き先の転送を消す前に withdraw します。
   後の宣言を拒否した場合、host は先の宣言を元の commit 順に適用します。その後に
-  SID の解放を宣言していれば、経路を更新してから SID を解放します。先の宣言が
-  composition なら、withdraw や転送の書き込みに再試行が必要でも、成功すれば公開時に
-  宣言した経路を広告できます。後の宣言は再試行に成功したときにその経路を置き換えます。
+  SID の解放を宣言していれば、経路を更新してから SID を解放します。
+  同じ replay で composition、ADVERTISE の順に宣言した場合は、withdraw や転送の書き込みを
+  再試行して成功すると、先の composition で宣言した経路を広告できます。
+  replay で composition を宣言し直さなかった場合は、拒否した ADVERTISE の保留が終わるまで、
+  その composition でまだ広告できていない経路は広告しません。
+  後の宣言は再試行に成功したときにその経路を置き換えます。
   保留した宣言の再試行でも適用順は同じです。
 - local SID の変更・削除は、参照する広告の withdraw が成功してから行います。
   通常の commit、publication、retry、認可の縮小で同じ処理を使います。
