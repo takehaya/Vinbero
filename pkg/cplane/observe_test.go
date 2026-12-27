@@ -692,3 +692,39 @@ func TestObservationRebuiltGuestStream(t *testing.T) {
 		t.Fatalf("rebuild changed the BGP event stream: got %x, want %x", got, want)
 	}
 }
+
+// At sequence 127 the start marker fits in 20 bytes. The end marker at 128
+// needs one more. A guest that sees only the start would wait indefinitely.
+func TestObservationReplayMarkerGrowth(t *testing.T) {
+	for _, limit := range []int{20, 29} {
+		o := observeForTest(nil)
+		o.seq.Store(126)
+		o.limit, o.start = limit, true
+		w := o.worker
+		w.logger = zap.NewNop()
+		w.onStatus = func(*v1.PluginEventStatus) {}
+		var seen []sdk.EventKind
+		w.handler = func(_ context.Context, raw []byte) ([]byte, error) {
+			events, err := sdk.DecodeEvents(raw)
+			if err != nil || len(events) != 1 || len(raw) > limit {
+				t.Fatalf("limit %d: invalid marker %x: %v", limit, raw, err)
+			}
+			seen = append(seen, events[0].Kind)
+			return nil, nil
+		}
+		o.mu.Lock()
+		o.signalLocked()
+		o.mu.Unlock()
+		for len(w.observe) != 0 {
+			w.deliverObservation(<-w.observe)
+			w.settle()
+		}
+		var want []sdk.EventKind
+		if limit == 29 {
+			want = []sdk.EventKind{sdk.EventStartOfReplay, sdk.EventEndOfReplay}
+		}
+		if !slices.Equal(seen, want) || !w.caughtUp() {
+			t.Errorf("limit %d: markers %v, want %v", limit, seen, want)
+		}
+	}
+}

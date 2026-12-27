@@ -1237,7 +1237,9 @@ Input stream markers leave `observation` unset, so a guest can distinguish the t
 Clear only the self table at the start and wait for the matching end before using the whole table.
 The host keeps the latest change per key, so a retry with the same outcome produces no event and intermediate states may disappear.
 More than 256 distinct pending changes trigger a fresh self replay without dropping BGP input.
-The host reserves room for the largest sequence number. If a single event would exceed the guest buffer limit, the host omits the text and sends the state and reason. It logs and skips an event that still cannot fit.
+The host reserves room for the largest sequence number.
+If a replay marker cannot fit with that number, the host logs the problem and skips observations for the instance so the guest never waits for a missing end marker.
+If a single event would exceed the guest buffer limit, the host omits the text and sends the state and reason. It logs and skips an event that still cannot fit.
 
 ## Capabilities
 

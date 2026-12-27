@@ -140,17 +140,29 @@ func (o *observations) next() *v1.PluginEventBatch {
 	}
 	defer o.signalLocked()
 	marker := func(kind v1.PluginEventKind) *v1.PluginEventBatch {
-		return &v1.PluginEventBatch{Events: []*v1.PluginEvent{{Kind: kind, Sequence: o.seq.Add(1),
-			ReplaySource: "self", Observation: &v1.PluginObservation{Topic: "self"}}}}
+		// Both markers must fit even if the sequence grows during replay.
+		ev := &v1.PluginEvent{Kind: kind, Sequence: ^uint64(0), ReplaySource: "self", Observation: &v1.PluginObservation{Topic: "self"}}
+		b := &v1.PluginEventBatch{Events: []*v1.PluginEvent{ev}}
+		if proto.Size(b) > o.limit {
+			o.worker.logOversizedObservation()
+			return nil
+		}
+		ev.Sequence = o.seq.Add(1)
+		return b
 	}
 	// Freeze the snapshot only at dequeue. Changes during the replay
 	// accumulate behind END. A second overflow starts a newer snapshot.
 	if o.start {
 		o.start = false
+		start := marker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY)
+		if start == nil {
+			o.active, o.replay = false, nil
+			return nil
+		}
 		o.replay = make(issues, len(o.routes)+len(o.kinds))
 		maps.Copy(o.replay, o.routes)
 		maps.Copy(o.replay, o.kinds)
-		return marker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY)
+		return start
 	}
 	if o.replay != nil && len(o.replay) == 0 {
 		o.replay = nil
@@ -321,11 +333,6 @@ func (w *worker) deliverObservation(o *observations) {
 	}
 	b := o.next()
 	if b == nil {
-		return
-	}
-	// Even replay markers must fit the guest buffer.
-	if b.Events[0].Kind != v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION && proto.Size(b) > o.limit {
-		w.logOversizedObservation()
 		return
 	}
 	w.observing = true
