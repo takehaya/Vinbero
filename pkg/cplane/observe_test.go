@@ -425,3 +425,27 @@ func TestObservationLargerReason(t *testing.T) {
 	o.replace(&o.routes, nil)
 	expectItem(t, o, key, 0, 0)
 }
+
+func TestObservationRestartWhileQueued(t *testing.T) {
+	p, _, _ := advertiseOps(t, NewLeases())
+	old := observeForTest(p)
+	old.replace(&old.routes, issues{"route": v1.PluginItemStatus_REASON_BINDING})
+	w := old.worker
+	m, pl := &Manager{}, &plugin{ops: p, worker: w}
+	// Both instances fail before the worker takes the original wake.
+	m.observeInstance(pl, fakeInstance{})
+	m.observeInstance(pl, observingInstance{})
+	p.observeKinds(true)
+	select {
+	case next := <-w.observe:
+		if next != p.observations || next.next().Events[0].ReplaySource != "self" {
+			t.Fatal("the retired instance blocked the new self replay")
+		}
+		w.settle()
+	default:
+		t.Fatal("no self replay")
+	}
+	if e := selfBatch(t, p.observations)[0]; e.Kind != sdk.EventEndOfReplay || !w.caughtUp() {
+		t.Fatal("unbalanced replay")
+	}
+}

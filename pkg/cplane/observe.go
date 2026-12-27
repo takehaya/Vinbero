@@ -213,6 +213,13 @@ func (m *Manager) observeInstance(p *plugin, inst pluginInstance) {
 		o.mu.Unlock()
 	}
 	if !enabled {
+		// A second restart can opt back in before the worker takes
+		// the old wake. Leave its one slot free for the next replay.
+		select {
+		case <-p.worker.observe:
+			p.worker.settle()
+		default:
+		}
 		ops.observations = nil
 		return
 	}
