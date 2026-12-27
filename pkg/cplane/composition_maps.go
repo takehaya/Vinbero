@@ -229,9 +229,6 @@ func (s *compositionMaps) pruneListedUplinks(owner bpf.OwnerTag, want map[string
 }
 
 func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesired, write bool) error {
-	return s.updateUplinks(owner, desired, write, true)
-}
-func (s *compositionMaps) updateUplinks(owner bpf.OwnerTag, desired []uplinkDesired, write, prune bool) error {
 	if s.maps == nil {
 		if len(desired) > 0 {
 			return fmt.Errorf("MUP maps unavailable")
@@ -245,10 +242,8 @@ func (s *compositionMaps) updateUplinks(owner bpf.OwnerTag, desired []uplinkDesi
 		}
 		want[u.key()] = u
 	}
-	if prune {
-		if err := s.pruneUplinks(owner, want); err != nil {
-			return err
-		}
+	if err := s.pruneUplinks(owner, want); err != nil {
+		return err
 	}
 	if !write {
 		return nil
@@ -690,9 +685,6 @@ func (s *compositionMaps) writeDesiredPeer(
 }
 
 func (s *compositionMaps) applyEVPN(owner bpf.OwnerTag, desired []peerDesired, write bool) error {
-	return s.updateEVPN(owner, desired, write, true)
-}
-func (s *compositionMaps) updateEVPN(owner bpf.OwnerTag, desired []peerDesired, write, prune bool) error {
 	if s.maps == nil {
 		if len(desired) > 0 {
 			return fmt.Errorf("EVPN maps unavailable")
@@ -747,10 +739,8 @@ func (s *compositionMaps) updateEVPN(owner bpf.OwnerTag, desired []peerDesired, 
 	for _, oldKey := range updates {
 		keepPeers[current[oldKey]] = true
 	}
-	if prune {
-		if err := s.pruneStaleEVPN(owner, fdbs, peers, macWant, keepPeers, current, rs, len(want) == 0, nil); err != nil {
-			return err
-		}
+	if err := s.pruneStaleEVPN(owner, fdbs, peers, macWant, keepPeers, current, rs, len(want) == 0, nil); err != nil {
+		return err
 	}
 	if !write {
 		return nil
@@ -855,7 +845,7 @@ func (s *compositionMaps) forwardingCount(owner bpf.OwnerTag) (int, error) {
 	return s.countForwarding(owner, compositionDesired{}, true)
 }
 
-// combinedCount counts the union while failed withdrawals hold old keys.
+// combinedCount detects removals by counting current and desired keys together.
 // Several declarations can refer to the same peer, MAC or uplink.
 func (s *compositionMaps) combinedCount(owner bpf.OwnerTag, d compositionDesired) (int, error) {
 	return s.countForwarding(owner, d, false)

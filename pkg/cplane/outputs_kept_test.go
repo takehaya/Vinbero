@@ -2821,8 +2821,9 @@ func allowRouteRetry(p *PluginOps) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	if p.index != nil {
-		for key := range p.index.failed {
-			p.index.failed[key] = routeFailure{}
+		for key, f := range p.index.failed {
+			f.next = time.Time{}
+			p.index.failed[key] = f
 		}
 	}
 }

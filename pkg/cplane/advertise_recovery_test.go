@@ -1,0 +1,50 @@
+package cplane
+
+import (
+	"net/netip"
+	"testing"
+	"time"
+)
+
+func TestFailedWithdrawalDelaysForwardingAndRetries(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	if err := w.commit(compositionDecl([]string{mP1}, mRoute{mP1, mVRFA, "s1"})); err != nil {
+		t.Fatal(err)
+	}
+	prev := netip.AddrFrom16(w.fwd.v4[mP1].Segments[0])
+	w.log.take()
+	w.wire.failWd[mP1] = true
+	c := desiredComposition(2)
+	c.MupUplinks, c.EvpnForwards = nil, nil
+	c.ForwardingHeadends[0].Entry.TriggerPrefix = mP1
+	c.ForwardingHeadends[0].Entry.Segments = []string{"fd00:b::1"}
+	if err := putComposition(w.p, c); !acceptedWaiting(err) {
+		t.Fatalf("want blocked withdrawal, got %v", err)
+	}
+	if got := netip.AddrFrom16(w.fwd.v4[mP1].Segments[0]); got != prev {
+		t.Errorf("still advertising %v but %s changed from %s to %s, calls=%+v", w.wireOf(), mP1, prev, got, w.log.take())
+	}
+	if calls := w.log.take(); len(calls) != 1 || calls[0].op != "withdraw" || !calls[0].fail {
+		t.Fatalf("first attempt: %+v", calls)
+	}
+	var next time.Time
+	for _, f := range w.p.index.failed {
+		next = f.next
+	}
+	if next.IsZero() {
+		t.Fatal("no retry scheduled")
+	}
+	for range 3 {
+		w.p.RetryPending()
+	}
+	if calls := w.log.take(); time.Now().Before(next) && len(calls) > 0 {
+		t.Errorf("retried before deadline: %+v", calls)
+	}
+	w.heal()
+	allowRouteRetry(w.p)
+	w.p.RetryPending()
+	if got := netip.AddrFrom16(w.fwd.v4[mP1].Segments[0]); got.String() != "fd00:b::1" || len(w.wireOf()) != 0 || w.p.PendingDeclarations() != 0 {
+		t.Fatalf("after recovery: target %s, wire %v, pending %d", got, w.wireOf(), w.p.PendingDeclarations())
+	}
+}

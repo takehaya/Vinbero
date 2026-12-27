@@ -1001,8 +1001,8 @@ func (p *PluginOps) RetryPending() {
 		}
 		// A plugin whose routes come from ADVERTISE alone re-derives
 		// them during a replay too (bindingEditWaitsLocked).
-		p.retryForwarding()
 		p.retryOwnerRoutes()
+		p.retryForwarding()
 		return
 	}
 	p.mu.Unlock()
@@ -1012,8 +1012,8 @@ func (p *PluginOps) RetryPending() {
 		// A generation that stopped and keeps its state follows binding
 		// edits unpublished.
 		p.retryRebuildWithdraw()
-		p.retryForwarding()
 		p.retryOwnerRoutes()
+		p.retryForwarding()
 		return
 	}
 	pending := p.pending
@@ -1058,8 +1058,8 @@ func (p *PluginOps) RetryPending() {
 			zap.String("kind", kindName(txn.kind)))
 	}
 	p.retryRebuildWithdraw()
-	p.retryForwarding()
 	p.retryOwnerRoutes()
+	p.retryForwarding()
 	p.retryPendingGroups(nil)
 }
 
@@ -2959,7 +2959,7 @@ func (p *PluginOps) applyReconciledLocked(ctx context.Context, keep, held []Adve
 			continue
 		}
 		if h, ok := p.advertise.liveRoute(p.owner, r.key()); ok && reflect.DeepEqual(h, r) {
-			p.failedKeyLocked(r.key(), nil)
+			p.failedKeyLocked(r.key(), nil, false)
 			continue
 		}
 		if err := p.reconcileStopLocked(); err != nil {
@@ -2967,7 +2967,7 @@ func (p *PluginOps) applyReconciledLocked(ctx context.Context, keep, held []Adve
 		}
 		err := p.advertise.advertiseOne(ctx, p.owner, r)
 		if mode == standingRoutes {
-			p.failedKeyLocked(r.key(), err)
+			p.failedKeyLocked(r.key(), err, false)
 		}
 		if err != nil {
 			errs = append(errs, err)

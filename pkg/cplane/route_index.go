@@ -1,6 +1,7 @@
 package cplane
 
 import (
+	"container/list"
 	"context"
 	"errors"
 	"net/netip"
@@ -25,13 +26,16 @@ type routeIndex struct {
 	live        map[string]string // declaration id -> wire key
 	satisfied   map[string]bool
 	capped      map[string]bool
-	withdrawing map[string]bool
+	withdrawing int
+	retries     map[time.Duration]*list.List // FIFO per backoff, at most seven queues
 	failed      map[string]routeFailure
 }
 
 type routeFailure struct {
-	delay time.Duration
-	next  time.Time
+	entry    *list.Element
+	withdraw bool
+	delay    time.Duration
+	next     time.Time
 }
 
 func (p *PluginOps) resetIndexLocked() {
@@ -50,7 +54,7 @@ func (p *PluginOps) indexRoutesLocked(candidates, capped, live []AdvertisedRoute
 		byVRF: map[string]map[string]AdvertisedRoute{}, bySID: map[netip.Addr]map[string]bool{},
 		positions: map[string]int{}, liveSID: map[netip.Addr]map[string]bool{},
 		byKey: map[string]map[string]AdvertisedRoute{}, resolved: map[string]string{},
-		live: map[string]string{}, satisfied: map[string]bool{}, capped: map[string]bool{}, failed: map[string]routeFailure{}, withdrawing: map[string]bool{},
+		live: map[string]string{}, satisfied: map[string]bool{}, capped: map[string]bool{}, failed: map[string]routeFailure{}, retries: map[time.Duration]*list.List{},
 	}
 	for i, r := range p.advertiseDecl {
 		id := r.id()
@@ -197,7 +201,7 @@ func (p *PluginOps) refreshKeysLocked(ctx context.Context, keys map[string]bool)
 	var candidates []AdvertisedRoute
 	for k := range keys {
 		if _, live := p.advertise.liveRoute(p.owner, k); !live && len(p.index.byKey[k]) == 0 {
-			p.failedKeyLocked(k, nil)
+			p.failedKeyLocked(k, nil, false)
 		}
 		for _, r := range p.index.byKey[k] {
 			candidates = append(candidates, r)
@@ -238,7 +242,7 @@ func (p *PluginOps) recordProgressLocked(keep, held, now []AdvertisedRoute) {
 	p.waiting.Store(int64(len(p.advertiseDecl) - suppressed - len(x.satisfied)))
 }
 
-func (p *PluginOps) failedKeyLocked(k string, err error) {
+func (p *PluginOps) failedKeyLocked(k string, err error, withdraw bool) {
 	if p.index == nil {
 		return
 	}
@@ -247,18 +251,31 @@ func (p *PluginOps) failedKeyLocked(k string, err error) {
 		cancel()
 		delete(x.watching, k)
 	}
-	f := x.failed[k]
-	delete(x.failed, k)
+	f, failed := x.failed[k]
+	if failed {
+		x.retries[f.delay].Remove(f.entry)
+		if f.withdraw {
+			x.withdrawing--
+		}
+		delete(x.failed, k)
+	}
 	if err == nil {
-		delete(x.withdrawing, k)
 		return
 	}
-	if errors.Is(err, ErrLeaseHeld) && p.advertise.leases != nil {
+	if !withdraw && errors.Is(err, ErrLeaseHeld) && p.advertise.leases != nil {
 		x.watching[k] = p.advertise.leases.WatchRelease(LeaseAdvertise, k, p.owner, &x.releases)
 		return
 	}
 	f.delay = min(time.Minute, max(time.Second, 2*f.delay))
 	f.next = time.Now().Add(f.delay)
+	f.withdraw = withdraw
+	if withdraw {
+		x.withdrawing++
+	}
+	if x.retries[f.delay] == nil {
+		x.retries[f.delay] = list.New()
+	}
+	f.entry = x.retries[f.delay].PushBack(k)
 	x.failed[k] = f
 }
 
@@ -273,8 +290,14 @@ func (p *PluginOps) retryKeysLocked() error {
 		}
 	}
 	now := time.Now()
-	for k, f := range x.failed {
-		if p.routeWake == nil || !now.Before(f.next) {
+	// Within each delay, insertion order is deadline order. A batch
+	// with nothing due inspects only the front of each queue.
+	for _, q := range x.retries {
+		for item := q.Front(); item != nil; item = item.Next() {
+			k := item.Value.(string)
+			if p.routeWake != nil && now.Before(x.failed[k].next) {
+				break
+			}
 			keys[k] = true
 		}
 	}
@@ -288,12 +311,9 @@ func (p *PluginOps) retryKeysLocked() error {
 func (p *PluginOps) trackWithdrawalsLocked(stale []string, heldAt map[string]AdvertisedRoute, stuck map[string]struct{}, err error) {
 	for _, k := range stale {
 		if _, failed := stuck[heldAt[k].id()]; failed {
-			if p.index != nil {
-				p.index.withdrawing[k] = true
-			}
-			p.failedKeyLocked(k, err)
+			p.failedKeyLocked(k, err, true)
 		} else {
-			p.failedKeyLocked(k, nil)
+			p.failedKeyLocked(k, nil, false)
 		}
 	}
 }

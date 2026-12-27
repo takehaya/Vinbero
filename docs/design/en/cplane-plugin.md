@@ -1390,7 +1390,8 @@ composition leaves the previous declaration in effect. The host retries it until
 of that kind or the start of a replay drops it.
 
 The host withdraws routes that leave before removing their forwarding. A failed withdrawal keeps
-the old forwarding in place. Additions can proceed when both sets fit. New or changed routes
+the old forwarding in place. The host retries each failed withdrawal after its delay and
+resumes the composition's writes once all withdrawals succeed. New or changed routes
 wait for the composition's forwarding writes. Routes that stay unchanged remain on the wire.
 The host retries unfinished writes even during replay. A later ADVERTISE declaration replaces
 only the routes. Retrying the earlier forwarding leaves those routes alone.

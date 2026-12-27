@@ -77,7 +77,7 @@ func TestCompositionCountsServicesAgainstGroupsAndHeadends(t *testing.T) {
 	}
 }
 
-func TestCompositionWithdrawalHoldsOnlyThePrune(t *testing.T) {
+func TestCompositionWithdrawalHoldsAllForwarding(t *testing.T) {
 	p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24", "10.8.0.0/24")
 	f := p.services.maps.(*serviceFake)
 	routes := m.BgpAdvertisements
@@ -94,7 +94,7 @@ func TestCompositionWithdrawalHoldsOnlyThePrune(t *testing.T) {
 	if err := putComposition(p, m); !acceptedWaiting(err) {
 		t.Fatalf("withdrawal: %v", err)
 	}
-	if len(f.v4) != 2 || p.advertise.LiveCount(p.owner) != 2 {
+	if len(f.v4) != 1 || f.v4["10.0.0.2/32"] != nil || p.advertise.LiveCount(p.owner) != 1 {
 		t.Fatalf("while waiting: %d headends, %d advertisements", len(f.v4), p.advertise.LiveCount(p.owner))
 	}
 	adv.failWithdraw = ""
@@ -104,7 +104,7 @@ func TestCompositionWithdrawalHoldsOnlyThePrune(t *testing.T) {
 	}
 }
 
-func TestCompositionCountsRetainedMACsWhileWithdrawalFails(t *testing.T) {
+func TestCompositionKeepsTheOldMACWhileWithdrawalFails(t *testing.T) {
 	p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24", "10.8.0.0/24")
 	p.quotas.MaxHeadendEntries = 3
 	f := p.services.maps.(*serviceFake)
@@ -122,16 +122,16 @@ func TestCompositionCountsRetainedMACsWhileWithdrawalFails(t *testing.T) {
 	if err := putComposition(p, m); !acceptedWaiting(err) {
 		t.Fatalf("withdrawal: %v", err)
 	}
-	if len(f.fdb) != 2 || len(f.peers) != 1 {
-		t.Fatalf("got %d MACs and %d peers, want both MACs and one shared peer", len(f.fdb), len(f.peers))
+	if len(f.fdb) != 1 || len(f.peers) != 1 {
+		t.Fatalf("got %d MACs and %d peers, want the original MAC and peer", len(f.fdb), len(f.peers))
 	}
-	if putGroupsKept(t, p, grp("another", [2]byte{2, 1})) == "" {
-		t.Fatal("group used the retained MAC's quota")
+	if err := putGroups(p, grp("another", [2]byte{2, 1})); err != nil || f.v4["10.0.0.2/32"] == nil {
+		t.Fatal("group could not use the free quota", err, p.groupFailure)
 	}
 	adv.failWithdraw = ""
 	p.RetryPending()
 	if len(f.fdb) != 1 || len(f.v4) != 1 {
-		t.Fatal("group did not use the quota freed by pruning")
+		t.Fatal("lost the group during MAC replacement")
 	}
 }
 
