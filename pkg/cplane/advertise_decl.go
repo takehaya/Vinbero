@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 
 	"go.uber.org/zap"
 
@@ -91,6 +92,19 @@ func (p *PluginOps) checkAdvertisedRouteLocked(r AdvertisedRoute) error {
 	}
 	if err := CheckAdvertisedBehavior(r, p.behaviors); err != nil {
 		return err
+	}
+	// Refuse a bad NEXT claim before replacing the accepted declaration.
+	// A SID allocated later is checked again when the route is bound.
+	if r.SRv6SID != "" && p.localSIDs != nil {
+		sid, err := netip.ParseAddr(r.SRv6SID)
+		if err != nil {
+			return err
+		}
+		if _, flavor, ok := p.localSIDs.sidLayout(p.owner, sid); ok && flavor == CSIDFlavorNext {
+			if err := CheckNextSIDBehavior(r, p.behaviors); err != nil {
+				return err
+			}
+		}
 	}
 	if spec, ok := bgp.LookupOpaqueFamily(r.Family); ok && spec.HasRD {
 		if spec.RDOffset+8 > len(r.OpaqueNLRI) {
