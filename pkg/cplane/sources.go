@@ -191,6 +191,9 @@ type sourcePath struct {
 	// replay's start. The latter took it out of no context, so a record made
 	// while a replay is unpublished has none.
 	outGen uint64
+	// born is when the record was made, also during a replay: the path was
+	// gone before, and what a plugin declared from it then is void.
+	born uint64
 }
 
 type lossMark struct {
@@ -568,7 +571,7 @@ func (t *sourceTracker) pathLocked(h uint64, key sdk.BGPPathKey) (*sourcePath, b
 
 // newPathLocked makes the record of a path. The caller holds t.mu.
 func (t *sourceTracker) newPathLocked(h uint64, key sdk.BGPPathKey) *sourcePath {
-	path := &sourcePath{key: key}
+	path := &sourcePath{key: key, born: t.gen + 1} // handing it advances t.gen
 	if !t.unpublished {
 		path.outGen = t.gen
 	}
@@ -1272,8 +1275,7 @@ func (t *sourceTracker) declarable(g *v1.PluginGroupReplace) (ok bool, gen uint6
 // since commit. The stamp is as of now: a withdrawal since commit may have
 // condemned the old group for a source the replacement does not name. A
 // plugin need not declare again when a source changes and its group does
-// not, so such a declaration stands. It keeps its stamp from commit, as it
-// was built from the older value and a loss judges it by that.
+// not, so such a declaration stands.
 func (t *sourceTracker) applyStamp(pg *pendingGroup) (bool, uint64) {
 	g := pg.g
 	if t == nil || len(g.Headends) == 0 || len(g.Sources) == 0 {
@@ -1285,17 +1287,13 @@ func (t *sourceTracker) applyStamp(pg *pendingGroup) (bool, uint64) {
 	if !t.liveLocked(g.Sources, g.Context) || slices.ContainsFunc(t.traps, newer) {
 		return false, 0
 	}
-	stamp := t.gen
 	for _, h := range g.Sources {
 		path := t.paths[h]
-		if max(path.left[g.Context], path.outGen) > pg.gen || slices.ContainsFunc(path.losses, newer) {
+		if max(path.left[g.Context], path.born) > pg.gen || slices.ContainsFunc(path.losses, newer) {
 			return false, 0
 		}
-		if path.handedGen > pg.gen {
-			stamp = pg.gen
-		}
 	}
-	return true, stamp
+	return true, t.gen
 }
 
 // name records the sources of a group the store holds, or forgets them.
@@ -1312,9 +1310,7 @@ func (t *sourceTracker) name(key string, g *outputGroup, add bool) {
 	// During the write a withdrawal can still target the old group's
 	// key. Advance past it only after checking this group's own paths,
 	// including any loss or trap since the apply check.
-	if add && !t.closed && !stale && g.gen < t.gen && !slices.ContainsFunc(g.sources, func(h uint64) bool {
-		return t.paths[h].handedGen > g.gen
-	}) {
+	if add && !t.closed && !stale {
 		g.gen, t.stamps[key] = t.gen, t.gen
 	}
 	t.mu.Unlock()

@@ -678,10 +678,11 @@ A declaration that names an invalid source is not applied, not kept, and does no
 declaring that key, even within a replay. The commit succeeds. The event that made the source
 invalid reaches the plugin after this, so the plugin can declare again once it receives it.
 The host checks pending declarations again at apply time. It skips a group if any named source
-is invalid or was withdrawn or lost since commit, even if it is valid again. If the worker only
+is invalid. It also skips one if a source was withdrawn, left the group's context or was lost
+since commit, or if the plugin trapped, even if the source is valid again. If the worker only
 passed a different value for a source and the plugin did not declare the group again, the
-declaration stands. For input loss it counts as declared from the earlier value. These checks do
-not apply to a group with no headend (a deletion) or one that names no sources.
+declaration stands. These checks do not apply to a group with no headend (a deletion) or one that
+names no sources.
 
 When a replay is published, groups that name sources the replay did not pass in the group's
 context are deleted, whether or not the plugin stated that its declarations were complete.
@@ -748,8 +749,8 @@ handled the same way.
   was dropped, and then the host deletes them. Until a replay is published, a declaration
   changes no group, so the content is compared with what was passed before the replay
   started. A drop prevents that replay from being published. If the content matches, groups
-  declared since the plugin received that value are unaffected. A group declared earlier may
-  still reflect older content and counts as affected.
+  applied after it was passed are unaffected. A group last applied before that may still
+  reflect older content and counts as affected.
 - `REMOVE`: as with `KEEP`, only the paths the dropped event touched are examined, and the
   host deletes the affected groups at once.
 - `STRICT`: losing even one input deletes all groups and all outputs that name no sources at

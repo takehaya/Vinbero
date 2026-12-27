@@ -659,11 +659,11 @@ source で宣言し直していれば、その group は消しません。消す
 宣言したことになりません。commit は成功します。source を有効でなくした event
 はこの後 plugin に届くので、plugin はそれを受け取ってから宣言し直せます。
 まだ適用していない宣言は、適用時に host がもう一度検査します。挙げた source の
-どれかが無効な場合や、commit の後で取り下げられたか失われた場合は、その後で有効に
-戻っていても、その group を適用しません。worker が source の別の値を渡しただけで、
-plugin が group を宣言し直していなければ、元の宣言を適用します。入力を失ったときは、
-前の値から宣言した group として扱います。headend の無い group (key の削除) と
-source を挙げない group は検査しません。
+どれかが無効なら、その group を適用しません。commit の後で source が取り下げられた、
+group の context から外れた、または失われた場合と、plugin が trap した場合も、
+source がその後で有効に戻っていても適用しません。worker が source の別の値を
+渡しただけで、plugin が group を宣言し直していなければ、元の宣言を適用します。
+headend の無い group (key の削除) と source を挙げない group は検査しません。
 
 replay を公開するときは、その replay が group の context で渡さなかった source
 を挙げる group を消します。plugin が宣言の完了を述べたかどうかは関係しません。
@@ -732,7 +732,7 @@ queue があふれて live event を捨てたときは、`on_input_loss` の指�
   転送し、その後に host が消します。replay を公開するまでは、plugin が宣言しても
   group は変わりません。そこでこの間は、replay が始まる前に渡した内容と比べます。
   event を捨てると、その replay は公開できません。内容が同じなら、その値を渡した後に
-  宣言した group は影響を受けません。それより前に宣言した group は古い内容を
+  適用した group は影響を受けません。それより前に適用したままの group は古い内容を
   表しているおそれがあるため、影響を受けたものとして扱います。
 - `REMOVE`: `KEEP` と同じく捨てた event が触れた path だけを調べ、影響を受けた
   group を host がすぐに消します。

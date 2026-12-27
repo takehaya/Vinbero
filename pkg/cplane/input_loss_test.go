@@ -2576,7 +2576,8 @@ func TestPendingGroupWhoseSourceLeftAndReturned(t *testing.T) {
 }
 
 // A replay replaces the source of a key. A withdrawal for its old source
-// is still in the queue when the replay installs the replacement.
+// is still in the queue when the replay installs the replacement, whose own
+// source may have changed since.
 func TestPendingGroupOutlivesAWithdrawalForItsOldSource(t *testing.T) {
 	for _, when := range []string{"pending", "writing"} {
 		t.Run(when, func(t *testing.T) {
@@ -2594,14 +2595,20 @@ func TestPendingGroupOutlivesAWithdrawalForItsOldSource(t *testing.T) {
 			if err := putGroups(p, withSources(grp("g", [2]byte{1, 2}), two)); err != nil {
 				t.Fatal(err)
 			}
+			r, _ := pathKeyOf("two")
+			key, _ := inputSDKRoute(r).BGPKey()
+			events := func(string) {
+				tr.hand(key, 5, []string{"mobile"}, "k", [32]byte{1})
+				tr.see(w, 6)
+			}
 			if when == "pending" {
-				tr.see(w, 5)
+				events("")
 			} else {
-				f.beforeCreate = func(string) { tr.see(w, 5) }
+				f.beforeCreate = events
 			}
 			publishReplay(t, p)
 			wantOwned(t, p, f, "10.0.0.1/32/2")
-			handPath(tr, "one", 5)
+			handPath(tr, "one", 6)
 			p.sweepDelivered()
 			wantOwned(t, p, f, "10.0.0.1/32/2")
 		})
@@ -2628,40 +2635,32 @@ func TestPendingGroupStandsWhenItsSourceChanges(t *testing.T) {
 	wantOwned(t, p, f, "10.1.0.0/24/1", "10.1.9.0/24/1")
 }
 
-// Applied after B was handed, a group declared from A still counts as
-// built from A: a dropped copy of B takes it out.
-func TestPendingGroupDoesNotTakeALaterRoutesStamp(t *testing.T) {
+// A held withdrawal and reannouncement reach the plugin within the replay,
+// and the host refuses what it declares from the new route. The tracker has
+// forgotten the withdrawn path, but the old declaration is void.
+func TestPendingGroupWhoseSourceWasForgottenInTheReplay(t *testing.T) {
 	p, f, d := lossOps(t, lossRemove)
-	a, b := lossRoute(t, "fd00:2::1"), lossRoute(t, "fd00:2::2")
-	tr := d.sources
 	p.beginInputReplay()
-	tr.beginReplay(1)
-	p.maxEntries = 2
-	h := handVPNRoute(t, d, a, 2)
-	installVPNGroup(t, p, h)
-	if err := putGroups(p, vpnGroup("other", "vpn", "10.1.8.0/24", h)); err != nil {
+	d.sources.beginReplay(1)
+	h := handVPNRoute(t, d, lossRoute(t, "fd00:2::1"), 2)
+	other := handVPNRoute(t, d, EncodeRouteEvent(vpnPath(t, "10.1.8.0/24", "fd00:2::1")), 2)
+	if err := putGroups(p, vpnGroup("g", "vpn", "10.1.0.0/24", h), vpnGroup("other", "vpn", "10.1.8.0/24", other)); err != nil {
 		t.Fatal(err)
 	}
-	wantOwned(t, p, f)
-	// A live B was held behind the snapshot. The replacement fits a
-	// single transaction but would take the pending total over the limit.
-	tr.see(b, 3)
-	handVPNRoute(t, d, b, 3)
+	w := EncodeRouteEvent(vpnWithdraw(t, "10.1.0.0/24"))
+	d.sources.see(w, 3)
+	handVPNRoute(t, d, w, 3)
+	b := lossRoute(t, "fd00:2::2")
+	d.sources.see(b, 4)
+	handVPNRoute(t, d, b, 4)
+	p.maxEntries = 2
 	replacement := vpnGroup("g", "vpn", "10.1.0.0/24", h)
-	replacement.Headends[0].Segments = []string{"fd00:2::2"}
-	replacement.Headends = append(replacement.Headends, vpnGroup("", "vpn", "10.1.2.0/24").Headends[0])
+	replacement.Headends = append(replacement.Headends, vpnGroup("", "vpn", "10.1.2.0/24").Headends...)
 	if err := putGroups(p, replacement); err == nil {
 		t.Fatal("replacement should have been refused")
-	} else if !strings.Contains(err.Error(), "pending groups") {
-		t.Fatal(err)
 	}
 	publishReplay(t, p)
-	wantOwned(t, p, f, "10.1.0.0/24/1", "10.1.8.0/24/1")
-	tr.see(b, 4)
-	tr.dropped(b, 4)
-	p.noteInputLoss()
-	p.sweepCondemned(false, false)
-	wantOwned(t, p, f)
+	wantOwned(t, p, f, "10.1.8.0/24/1")
 }
 
 // The replay returns to the value from before it began, and the plugin
@@ -2737,6 +2736,7 @@ func TestReplayNotPublishedIsNotApplied(t *testing.T) {
 	tr := d.sources
 	tr.see(a, 1)
 	installVPNGroup(t, p, handVPNRoute(t, d, a, 1))
+	p.recovery.failures = 1
 	p.beginInputReplay()
 	tr.beginReplay(2)
 	hb := handVPNRoute(t, d, b, 3)
@@ -2752,6 +2752,9 @@ func TestReplayNotPublishedIsNotApplied(t *testing.T) {
 	tr.dropped(a2, 4)
 	if err := p.removeUnshownSources(epoch); err == nil || !tr.unpublished {
 		t.Fatalf("published the replay after a drop: err=%v unpublished=%v", err, tr.unpublished)
+	}
+	if p.recovery.recovered {
+		t.Fatal("a replay that was not published counts as a recovery")
 	}
 	p.RetryPending()
 	p.noteInputLoss()

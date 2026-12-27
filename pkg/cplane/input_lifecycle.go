@@ -89,7 +89,9 @@ func (p *PluginOps) markInputReady() (uint64, error) {
 	p.inputReady = true
 	p.inputReplaying = false
 	p.inputCleanedStrictly = false
-	p.noteRecoveredLocked(time.Now())
+	if p.groups.sources == nil {
+		p.noteRecoveredLocked(time.Now())
+	}
 	return p.inputEpoch, nil
 }
 
@@ -109,6 +111,7 @@ func (p *PluginOps) publishInputLocked(epoch uint64) (unshown []string, gen uint
 		p.inputReady = false
 		return nil, 0, false, errors.New("input replay invalidated before publication")
 	}
+	p.noteRecoveredLocked(time.Now())
 	unshown, gen, open = t.publishLocked(p.groups.groups)
 	return unshown, gen, open, nil
 }
