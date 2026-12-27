@@ -551,3 +551,27 @@ func TestObservationInheritedSuppression(t *testing.T) {
 		t.Fatalf("expected a complete replay with no retry, got %v", e)
 	}
 }
+
+func TestObservationStoppedWorker(t *testing.T) {
+	for _, buffered := range []bool{false, true} {
+		o := observeForTest(nil)
+		w := o.worker
+		w.stop = make(chan struct{})
+		if buffered {
+			o.replace(&o.routes, issues{"route": v1.PluginItemStatus_REASON_BINDING})
+		}
+		close(w.stop)
+		o.replace(&o.routes, issues{"route": v1.PluginItemStatus_REASON_ADVERTISE})
+		if !buffered && !w.caughtUp() {
+			t.Error("worker accepted a wake after stop")
+		}
+		if w.abandon() || !w.caughtUp() || len(w.observe) != 0 {
+			t.Error("abandon must settle a wake without reporting lost input")
+		}
+		// Unregister can fail to withdraw a route after teardown.
+		o.replace(&o.routes, issues{"route": v1.PluginItemStatus_REASON_WITHDRAW})
+		if !w.idle() || len(w.observe) != 0 || w.droppedCount() != 0 {
+			t.Fatalf("buffered=%v: submitted=%d processed=%d wakes=%d", buffered, w.submitted, w.processed, len(w.observe))
+		}
+	}
+}

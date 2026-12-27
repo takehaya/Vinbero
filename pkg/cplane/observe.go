@@ -112,11 +112,15 @@ func (o *observations) signalLocked() {
 		return
 	}
 	w := o.worker
-	w.reserve()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.abandoned || w.stopped() {
+		return
+	}
 	select {
 	case w.observe <- o:
+		w.submitted++
 	default:
-		w.settle()
 	}
 }
 

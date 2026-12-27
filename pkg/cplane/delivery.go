@@ -701,6 +701,12 @@ func (w *worker) abandon() (any bool) {
 		return false
 	}
 	w.abandoned = true
+	// A wake counts toward WaitIdle but carries no input to lose.
+	select {
+	case <-w.observe:
+		w.processed++
+	default:
+	}
 	left := append(w.leftover, w.takeHoldLocked()...)
 	w.leftover = nil
 	for done := false; !done; {
@@ -720,11 +726,11 @@ func (w *worker) abandon() (any bool) {
 // caller that then closes the instance cannot pull it out from under a
 // call already inside the guest.
 func (w *worker) close() {
-	select {
-	case <-w.stop:
-	default:
+	w.mu.Lock()
+	if !w.stopped() {
 		close(w.stop)
 	}
+	w.mu.Unlock()
 	<-w.done
 }
 
