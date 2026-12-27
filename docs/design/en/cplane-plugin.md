@@ -395,6 +395,52 @@ exists twice at any instant. The "transaction" that the ABI's `apply_begin` open
 staging unit for stacking declaration chunks: nothing is applied until commit. It does
 not mean the map update is atomic.
 
+### Populate a private XDP map
+
+Run `make l4lb` from the repository root to register both halves of the [IPv4 load balancer](../../../sdk/examples/cplane-l4lb/README.md).
+The controller builds a Maglev table from IPv6 /128 routes received over BGP.
+The program in `headend_v4` slot 16 uses the inner flow hash to look up the backend MAC address.
+
+For another program, register the XDP half first.
+Give its controller `--capability map`, the matching slot grant and one `--map` per private map, for example `--headend-v4-slot 16 --map headend_v4:16/maglev`.
+Use `endpoint`, `headend_v4` or `headend_v6`.
+Only one controller can own a map.
+The [XDP SDK](plugin-sdk.md) describes which maps qualify.
+
+Use `Client.ApplyMaps` (kind `MAP`, 8) to replace the entries of the named maps.
+Omitted maps keep their declarations.
+A `PluginMapEntry` carries the full grant name, key and value.
+An entry with both byte strings empty withdraws all declared rows of that map.
+A duplicate key, an invalid size, an out-of-range array index, a noncanonical LPM prefix, a missing grant or a quota violation rejects the declaration.
+For `MAP`, `apply_commit` returns 2 if the quota prevents acceptance and 4 if the host accepted the declaration and is waiting to retry a write.
+
+The XDP program can update the same rows. For example, it can count packets beside the MAC address in each Maglev bucket.
+The host compares each declared value byte for byte with the previous declaration.
+Repeating a declaration or changing another bucket preserves the count. Changing the MAC replaces the whole value, including the count.
+A guest restart or a controller takeover that retains the previous declaration uses the same comparison.
+
+The host reads the map when it first adopts it, including after a daemon restart or a takeover without cached state.
+It also reads back maps whose writes may have partially succeeded.
+Subject to the [restart hold](persistence.md#controller-owned-xdp-maps), the host replaces each differing row in full and removes undeclared keys, including keys the program added.
+It zeroes removed array slots. Between reads, the host only tracks declared changes, so a row added by the program can survive an empty declaration.
+For per-CPU maps the host writes the same value to every CPU. Read-back compares each declared value with CPU 0 alone.
+For an undeclared array slot, the host clears all copies if any CPU has a nonzero value.
+
+List a backend map before a map that refers to it.
+The host writes additions and changes in order of first appearance and removes old keys in reverse order.
+Leave room for both old and new keys during a change.
+The updates are visible individually.
+On a write error the host keeps the declaration, reads back the affected maps and retries with a delay that doubles from one second to one minute.
+The `self` topic reports `APPLY` under `map/<grant>/<hex key>` for each outstanding difference, or `map/<grant>` when the host cannot identify a key.
+
+A recoverable trap keeps the declaration.
+A replacement controller must restate each inherited map before the takeover deadline.
+On strict input loss or unregister, the host removes declared and held rows after dispatch entries and local SIDs.
+If a plugin with an input policy stops during trap recovery, the host also discards its pending writes.
+If removal fails, the host remembers what it must remove even if the next registration fails to read a map.
+A later registration must finish that removal before it can apply new declarations.
+If cleanup fails, retry unregister before removing the XDP program.
+
 ### Select a transport path by color
 
 Use `SR_POLICY` to choose the transport SIDs for a VPN route while the built-in applier continues to handle the VPN.
@@ -872,15 +918,17 @@ Even if the replay keeps failing, they disappear after T_stale under `KEEP` and 
 `REMOVE`. Even if deleting the outputs that name no sources fails temporarily, the instance
 restarts and retries the deletion before publication. When the restart count exceeds the limit
 and the plugin stops, all outputs are deleted as a strict loss, and the failure that caused the
-stop is recorded as an input fault. Under `STRICT`, the first trap removes all groups and other outputs.
-A recoverable trap spares SR Policies in all three modes because the accepted set belongs to the registration and survives an instance restart.
+stop is recorded as an input fault.
+Under `STRICT`, the first trap removes all groups.
+If cleanup fails, the host stops the plugin and retries removal of all its outputs.
+In all three modes, a recoverable trap preserves the registration's map declarations and SR Policies and marks published values stale.
 
 On a registration update, under any of `KEEP`, `REMOVE` and `STRICT`, the new instance takes
 over the previous instance's outputs, or the host keeps them until the new instance has declared
 its own ([registering a running plugin again](#registering-a-running-plugin-again)). If, at the
 time of the decision, the previous instance has an input loss that is not repaired, a trap, or a
 deletion that is still pending, the new instance deletes the previous outputs.
-If only a recoverable trap intervened, the host keeps the SR Policies until the new set or the takeover deadline because the trap did not invalidate the registration's declaration.
+After a recoverable trap alone, the host keeps each map and the SR Policies until the replacement declares them or the takeover deadline passes.
 When the new instance took the outputs over with their groups, a drop, trap or unexecuted
 delivery that reaches the previous instance after the decision is treated as a strict input loss
 of the generation running at that time, and deletes all outputs.
@@ -1061,12 +1109,10 @@ instance is applied that leaves it out:
   registration. It applies to what the new instance declares.
 - An input loss before the new instance has declared its outputs follows `on_input_loss`. Under
   `KEEP`, the advertisements are withdrawn, and the other outputs still wait for the declaration or
-  the limit. Under `REMOVE` and `STRICT`, they are deleted at once. Input cleanup withdraws
-  SR Policies in all three modes.
+  the limit. Under `REMOVE` and `STRICT`, they are deleted at once. Input cleanup removes map entries and withdraws SR Policies in all three modes.
 - If the previous instance stopped, had an input fault, lost input without recovering or still owed a deletion,
   the host deletes the owner's outputs at registration and the new instance writes them again during replay.
-  The same applies during recovery from a trap, except that SR Policies keep their takeover deadline
-  because they belong to the registration.
+  During recovery from a trap, map declarations and SR Policies retain their takeover deadline.
 - If the new instance stops before it has taken over, the host also keeps nothing: it deletes all of
   the owner's outputs before the registration returns its error, and retries a deletion that fails.
 
@@ -1238,7 +1284,7 @@ What the host provides. All are imported from the `vinbero` module.
 | `now_monotonic() -> i64` | Monotonically increasing ns on the same clock as `on_tick` |
 | `input_features() -> i64` | Bitmap of the input formats the host can pass and the features the host supports (such as headend VRF) |
 | `grants(ptr, cap) -> i32` | Writes the registration (`PluginGrants`) into the guest's buffer and returns its length |
-| `apply_begin(kind) -> i64` | Opens a desired-set transaction (headend v4/v6, advertise, local SID, composition, groups) |
+| `apply_begin(kind) -> i64` | Opens a desired-set transaction (headend v4/v6, advertise, local SID, composition, groups, SR Policy, MAP) |
 | `apply_put(gen, ptr, len) -> i32` | Stacks a declaration chunk |
 | `apply_commit(gen) -> i32` | Applies the difference |
 | `apply_abort(gen)` | Discards the transaction |
@@ -1404,6 +1450,7 @@ opened.
 |---|---|
 | `headend` | Declaring headend encap entries |
 | `advertise` | Originating BGP routes |
+| `map` | Declare entries of private XDP maps in granted slots |
 | `sr_policy` | Declare a candidate for each (color, endpoint) |
 | `local_sid` | Allocating SIDs from a locator and pointing them at its own slot |
 | `mup` | Declaring MUP uplinks (also needs headend) |

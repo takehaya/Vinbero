@@ -68,6 +68,8 @@ type PluginEntryInfo struct {
 }
 
 type PluginServer struct {
+	tables       map[string]*slotMap // slotMu
+	mapPins      string
 	mapOps       *bpf.MapOperations
 	bpfConstants map[string]any
 	roEnforce    bpf.ROEnforceMode
@@ -93,7 +95,7 @@ type PluginServer struct {
 	// is not held while the ELF is parsed.
 	registerMu sync.Mutex
 	// loadFn is load; tests replace it to fail or to stand in for the kernel.
-	loadFn func(*v1.PluginRegisterRequest, *ebpf.CollectionSpec) error
+	loadFn func(*v1.PluginRegisterRequest, *preparedPlugin) error
 
 	// cplane runs the control-plane (WebAssembly) plugins. Nil when the
 	// daemon was built without them, in which case those RPCs answer
@@ -112,6 +114,7 @@ func NewPluginServer(mapOps *bpf.MapOperations, bpfConstants map[string]any, roE
 		roEnforce:    roEnforce,
 		logger:       logger,
 		registry:     make(map[pluginSlotKey]*pluginEntry),
+		tables:       make(map[string]*slotMap),
 	}
 	s.loadFn = s.load
 	return s
@@ -417,7 +420,10 @@ func (s *PluginServer) PluginRegister(
 // slot on, the slot may hold either program: the record stays incomplete and
 // the slot's entry in the registry is dropped.
 // The caller holds slotMu.
-func (s *PluginServer) registerRecorded(msg *v1.PluginRegisterRequest, spec *ebpf.CollectionSpec) error {
+func (s *PluginServer) registerRecorded(msg *v1.PluginRegisterRequest, spec *preparedPlugin) error {
+	if err := s.reuseMapsLocked(mapPrefix(msg.MapType, msg.Index), spec.layouts, nil); err != nil {
+		return err
+	}
 	previous, err := s.records.peek(msg.MapType, msg.Index)
 	if err != nil {
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("read the slot's record: %w", err))
@@ -483,10 +489,14 @@ func (s *PluginServer) register(msg *v1.PluginRegisterRequest) error {
 	return s.loadFn(msg, spec)
 }
 
+type preparedPlugin struct {
+	*ebpf.CollectionSpec
+	layouts map[string]bpf.PluginMapCandidate
+}
+
 // prepare checks msg and builds its collection spec without the kernel:
 // request fields, ELF parse, plugin validation and the daemon's constants.
-func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionSpec, error) {
-
+func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*preparedPlugin, error) {
 	if err := validatePluginRegisterRequest(msg); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
@@ -496,8 +506,8 @@ func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionS
 		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("failed to parse BPF ELF: %w", err))
 	}
 
-	roSet := bpf.SharedReadOnlyMapNamesSet()
-	if _, err := bpf.ValidatePluginForSlot(spec, msg.Program, msg.MapType, roSet); err != nil {
+	layouts, err := bpf.ValidatePluginWithMaps(spec, msg.Program, msg.MapType)
+	if err != nil {
 		if s.roEnforce == bpf.ROEnforceWarn && errors.Is(err, bpf.ErrPluginROWrite) &&
 			!errors.Is(err, bpf.ErrPluginIntegrityMapWrite) {
 			s.logger.Warn("plugin RO write violation (warn-only)",
@@ -516,7 +526,7 @@ func (s *PluginServer) prepare(msg *v1.PluginRegisterRequest) (*ebpf.CollectionS
 	if err := setConstants(spec, s.bpfConstants); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	return spec, nil
+	return &preparedPlugin{spec, layouts}, nil
 }
 
 // setConstants gives the variables of spec that the daemon has constants for
@@ -543,17 +553,22 @@ func setConstants(spec *ebpf.CollectionSpec, constants map[string]any) error {
 // load links spec to the shared maps, loads it and puts the program into
 // its slot. It is the only step that changes the slot. Of the ELF's programs
 // it loads msg.Program alone: the validator checked no other.
-func (s *PluginServer) load(msg *v1.PluginRegisterRequest, spec *ebpf.CollectionSpec) error {
+func (s *PluginServer) load(msg *v1.PluginRegisterRequest, prepared *preparedPlugin) error {
+	spec, layouts := prepared.CollectionSpec, prepared.layouts
 	for name := range spec.Programs {
 		if name != msg.Program {
 			delete(spec.Programs, name)
 		}
 	}
 	replacements, usedRO, usedRW, ownedMaps := s.buildPluginMapReplacements(spec, msg)
+	prefix := mapPrefix(msg.MapType, msg.Index)
+	if err := s.reuseMapsLocked(prefix, layouts, replacements); err != nil {
+		return err
+	}
 
 	// Load the collection with shared map references from vinbero.
 	// This allows the plugin to access tailcall_ctx_map, stats_map, etc.
-	// Plugin-specific maps (e.g., plugin_counter_map) are created fresh.
+	// Unbound plugin maps are created fresh.
 	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
 		MapReplacements: replacements,
 	})
@@ -569,11 +584,16 @@ func (s *PluginServer) load(msg *v1.PluginRegisterRequest, spec *ebpf.Collection
 		return connect.NewError(connect.CodeInternal, fmt.Errorf("program %q disappeared after load", msg.Program))
 	}
 
+	tables, err := loadedMaps(prefix, layouts, coll)
+	if err != nil {
+		return connect.NewError(connect.CodeInternal, err)
+	}
 	s.slotWritten = true
 	if err := s.mapOps.RegisterPlugin(msg.MapType, msg.Index, prog.FD()); err != nil {
 		return connect.NewError(slotWriteCode(err), fmt.Errorf("failed to register plugin: %w", err))
 	}
 
+	s.installMapsLocked(prefix, tables)
 	// Capture the plugin's aux struct type, if it declared one via
 	// VINBERO_PLUGIN_AUX_TYPE. The struct lives on in the server after
 	// Collection.Close() because *btf.Struct is a pure Go value copied out
@@ -642,6 +662,10 @@ func (s *PluginServer) PluginUnregister(
 	}
 	s.slotMu.Lock()
 	defer s.slotMu.Unlock()
+	prefix := mapPrefix(msg.MapType, msg.Index)
+	if err := s.reuseMapsLocked(prefix, nil, nil); err != nil {
+		return nil, err
+	}
 	record, err := s.records.take(msg.MapType, msg.Index)
 	if err != nil {
 		// The slot keeps its program. The record may be gone too (its
@@ -663,6 +687,7 @@ func (s *PluginServer) PluginUnregister(
 	}
 
 	s.mu.Lock()
+	s.installMapsLocked(prefix, nil)
 	delete(s.registry, pluginSlotKey{MapType: msg.MapType, Slot: msg.Index})
 	s.mu.Unlock()
 

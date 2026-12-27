@@ -126,7 +126,7 @@ func TestLoadWritesNoDeclaredContentsIntoSharedMaps(t *testing.T) {
 			ebpf.MapKV{Key: uint32(1), Value: "other"}, ebpf.MapKV{Key: uint32(2), Value: "other"})},
 	}
 	msg := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: 32, Program: "good"}
-	if err := s.load(msg, spec); err != nil {
+	if err := s.load(msg, &preparedPlugin{CollectionSpec: spec}); err != nil {
 		t.Fatal(err)
 	}
 	if slotProgram(32) == 0 {
@@ -156,7 +156,7 @@ func TestLoadLoadsOnlyTheRegisteredProgram(t *testing.T) {
 		Maps:     map[string]*ebpf.MapSpec{bpf.MapNameSidEndpointProgs: endpointProgsDeclaration()},
 	}
 	msg := &v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: 32, Program: "good"}
-	if err := s.load(msg, spec); err != nil {
+	if err := s.load(msg, &preparedPlugin{CollectionSpec: spec}); err != nil {
 		t.Fatalf("a program that is not registered stopped the load: %v", err)
 	}
 	if slotProgram(32) == 0 {
@@ -173,7 +173,7 @@ func TestPluginListEncodesAMapNameThatIsNotUTF8(t *testing.T) {
 		Programs: map[string]*ebpf.ProgramSpec{"good": xdpReturn(2)},
 		Maps:     map[string]*ebpf.MapSpec{"m\xff": {Type: ebpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1}},
 	}
-	if err := s.load(&v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: 32, Program: "good"}, spec); err != nil {
+	if err := s.load(&v1.PluginRegisterRequest{MapType: bpf.MapTypeEndpoint, Index: 32, Program: "good"}, &preparedPlugin{CollectionSpec: spec}); err != nil {
 		t.Fatal(err)
 	}
 	resp, err := s.PluginList(context.Background(), connect.NewRequest(&v1.PluginListRequest{}))

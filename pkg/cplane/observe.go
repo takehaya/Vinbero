@@ -73,14 +73,14 @@ func FitSelfEvent(ev *v1.PluginEvent, limit int) int {
 // The parts of the self topic change independently. Only route
 // reconciliation compares the route part, never a tick or a group edit.
 type observations struct {
-	mu                      sync.Mutex
-	worker                  *worker
-	seq                     *atomic.Uint64
-	limit                   int
-	routes, kinds, policies issues
-	active, start           bool
-	replay                  issues
-	pending                 map[string]change
+	mu                                 sync.Mutex
+	worker                             *worker
+	seq                                *atomic.Uint64
+	limit                              int
+	routes, kinds, policies, mapIssues issues
+	active, start                      bool
+	replay                             issues
+	pending                            map[string]change
 
 	// The worker can hold a refused composition while a route pass is
 	// retrying an earlier one. Each reports only its own completed work.
@@ -176,6 +176,7 @@ func (o *observations) next() *v1.PluginEventBatch {
 			maps.Copy(o.replay, o.routes)
 			maps.Copy(o.replay, o.kinds)
 			maps.Copy(o.replay, o.policies)
+			maps.Copy(o.replay, o.mapIssues)
 		}
 		ev.Sequence = o.seq.Add(1)
 		return &v1.PluginEventBatch{Events: []*v1.PluginEvent{ev}}
@@ -266,6 +267,9 @@ func (m *Manager) observeRestart(p *plugin, inst pluginInstance) {
 		ops.observations = next
 		if s := ops.policyState(); s != nil {
 			next.policies = s.issues
+		}
+		if s := ops.mapOwner(); s != nil {
+			next.mapIssues = s.problems
 		}
 		// An omitted route awaiting withdrawal has no declaration to
 		// count. Rebuild before replay, still honoring each BGP deadline.

@@ -377,7 +377,7 @@ func TestStrictInputFailureWarningNamesAFailedRemoval(t *testing.T) {
 // state a cleanup owed to the end of a handover leaves.
 func oweCleanupAgain(p *PluginOps) {
 	p.mu.Lock()
-	p.inputCleanupPending = true
+	p.cleanup = cleanupFull
 	p.mu.Unlock()
 }
 

@@ -30,6 +30,7 @@ import (
 // The zero value grants no shared keys or observation topics. Publication
 // keys are private to a name, so the publish capability alone suffices.
 type Scope struct {
+	Maps                  []string
 	Observe               []string
 	SRPolicyColors        []string
 	SRPolicyEndpoints     []string
@@ -95,7 +96,11 @@ var ErrScopeDoesNotCoverCapabilities = errors.New("scope does not cover the gran
 // gone incoherent is refused rather than restored into the silently inert
 // state this is written to prevent.
 func ScopeCoversCapabilities(caps wasm.Capabilities, scope Scope) error {
-	// The empty scope is the deny-all case, and the wire contract
+	// A map writer must bind its tables before the guest starts.
+	if caps.Has(wasm.CapMap) != (len(scope.Maps) > 0) {
+		return fmt.Errorf("%w: grant map capability and named maps together", ErrScopeDoesNotCoverCapabilities)
+	}
+	// For other capabilities the empty scope is the deny-all case, and the wire contract
 	// (plugin.proto) is that a plugin with no scope still starts: it can
 	// observe and log whatever it was granted, and every shared write is refused at
 	// declaration time. So an unset scope with any capability is allowed. What
@@ -139,6 +144,7 @@ func ScopeCoversCapabilities(caps wasm.Capabilities, scope Scope) error {
 // transposition of locators and VRFs would otherwise compile and scope a
 // plugin to a VRF named after a locator.
 type ScopeSpec struct {
+	Maps                  []string
 	Observe               []string
 	SRPolicyColors        []string
 	SRPolicyEndpoints     []string
@@ -161,6 +167,7 @@ func ParseScope(spec ScopeSpec) (Scope, error) {
 		return Scope{}, err
 	}
 	s := Scope{
+		Maps:                  dedupeStrings(spec.Maps),
 		Observe:               dedupeStrings(spec.Observe),
 		SRPolicyColors:        dedupeStrings(spec.SRPolicyColors),
 		SRPolicyEndpoints:     dedupeStrings(spec.SRPolicyEndpoints),
@@ -208,6 +215,9 @@ func ParseScope(spec ScopeSpec) (Scope, error) {
 			return Scope{}, fmt.Errorf("cplane scope: endpoint slot: %w", err)
 		}
 	}
+	if err := s.validateMaps(); err != nil {
+		return Scope{}, err
+	}
 	if err := s.validateSRPolicyScope(); err != nil {
 		return Scope{}, err
 	}
@@ -254,7 +264,7 @@ func (s Scope) HeadendPrefixStrings() []string {
 func (s Scope) Empty() bool {
 	return len(s.Locators) == 0 && len(s.VRFs) == 0 && len(s.HeadendPrefixes) == 0 &&
 		len(s.HeadendV4Slots) == 0 && len(s.HeadendV6Slots) == 0 && len(s.EndpointSlots) == 0 &&
-		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0 && len(s.OpaqueFamilies) == 0 && !s.hasSRPolicyScope() && len(s.Observe) == 0
+		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0 && len(s.OpaqueFamilies) == 0 && !s.hasSRPolicyScope() && len(s.Maps) == 0 && len(s.Observe) == 0
 }
 
 // allowsLocator reports whether the plugin may name this locator.

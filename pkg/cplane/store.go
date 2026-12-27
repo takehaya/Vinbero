@@ -65,6 +65,7 @@ const publishManifestVersion = 9
 // manifestScope is the persisted form of a Scope: the five lists nested so
 // they travel as a unit.
 type manifestScope struct {
+	Maps                  []string `json:"maps,omitempty"`
 	Observe               []string `json:"observe,omitempty"`
 	SRPolicyColors        []string `json:"sr_policy_colors,omitempty"`
 	SRPolicyEndpoints     []string `json:"sr_policy_endpoints,omitempty"`
@@ -298,7 +299,7 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 	if reg.Backend == BackendNative {
 		version = nativeManifestVersion
 	}
-	if reg.Capabilities.Has(wasm.CapSRPolicy) || reg.Scope.hasSRPolicyScope() {
+	if reg.Capabilities.Has(wasm.CapMap) || reg.Capabilities.Has(wasm.CapSRPolicy) || reg.Scope.hasSRPolicyScope() {
 		version = srPolicyManifestVersion
 	}
 	if reg.Capabilities.Has(wasm.CapPublish) || len(reg.Scope.Observe) != 0 {
@@ -327,6 +328,7 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 			PrefixSIDSubSubTLVs:   reg.Scope.PrefixSIDSubSubTLVs,
 			LargeCommunityAdmins:  reg.Scope.LargeCommunityAdmins,
 			OpaqueFamilies:        reg.Scope.OpaqueFamilies,
+			Maps:                  reg.Scope.Maps,
 			Observe:               reg.Scope.Observe,
 			SRPolicyColors:        reg.Scope.SRPolicyColors,
 			SRPolicyEndpoints:     reg.Scope.SRPolicyEndpoints,
@@ -584,6 +586,7 @@ func (s *Store) Unloadable() []UnloadableManifest {
 						PrefixSIDSubSubTLVs:   m.Scope.PrefixSIDSubSubTLVs,
 						LargeCommunityAdmins:  m.Scope.LargeCommunityAdmins,
 						OpaqueFamilies:        m.Scope.OpaqueFamilies,
+						Maps:                  m.Scope.Maps,
 						Observe:               m.Scope.Observe,
 						SRPolicyColors:        m.Scope.SRPolicyColors,
 						SRPolicyEndpoints:     m.Scope.SRPolicyEndpoints,
@@ -808,6 +811,7 @@ func resolveManifestScope(name string, m manifest) (Scope, error) {
 		PrefixSIDSubSubTLVs:   sc.PrefixSIDSubSubTLVs,
 		LargeCommunityAdmins:  sc.LargeCommunityAdmins,
 		OpaqueFamilies:        sc.OpaqueFamilies,
+		Maps:                  sc.Maps,
 		Observe:               sc.Observe,
 		SRPolicyColors:        sc.SRPolicyColors,
 		SRPolicyEndpoints:     sc.SRPolicyEndpoints,

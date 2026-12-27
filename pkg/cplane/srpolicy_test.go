@@ -694,3 +694,51 @@ func TestSRPolicyFailedRestoreSurvivesRestart(t *testing.T) {
 		t.Fatalf("restored owner %d, want %d", got, id)
 	}
 }
+
+func TestSRPolicyStrictLossAcrossFailedTakeover(t *testing.T) {
+	m, w := policyManager(t, nil, false, 0)
+	r := strictMapRegistration(policyReg(t))
+	p := policyRegister(t, m, r)
+	if err := declarePolicies(p, candidate(100)); err != nil {
+		t.Fatal(err)
+	}
+	w.failure(errors.New("withdrawal unavailable"))
+	if err := p.failInput("lost"); err == nil {
+		t.Fatal("expected incomplete cleanup")
+	}
+	r.Capabilities, r.Scope = wasm.Capabilities{}, Scope{}
+	if err := m.Register(t.Context(), r); err == nil || !strings.Contains(err.Error(), "SR Policy removals pending") {
+		t.Fatalf("expected failed policy revocation, got %v", err)
+	}
+	if !m.isFlushPending(r.Name) {
+		t.Fatal("lost the owner's cleanup before taking over")
+	}
+	w.failure(nil)
+	policyRegister(t, m, r)
+	w.check(t, 0, "")
+	if m.isFlushPending(r.Name) {
+		t.Fatal("cleanup still pending")
+	}
+}
+
+func TestSRPolicyLossWhileNarrowing(t *testing.T) {
+	m, w := policyManager(t, nil, false, 0)
+	r := strictMapRegistration(policyReg(t))
+	r.Input.OnInputLoss = v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP
+	p := policyRegister(t, m, r)
+	if err := declarePolicies(p, candidate(100)); err != nil {
+		t.Fatal(err)
+	}
+	w.failure(errors.New("withdrawal refused"))
+	r.Scope.SRPolicyColors = []string{"200"}
+	ev := vpnPath(t, "10.1.1.0/24", "fd00:2::1")
+	succ, release, done := registeringInTheWindow(t, m, m.source.(*fakeSource), m.plugins[r.Name], ev, r)
+	succ.ops.noteInputLoss()
+	release()
+	if err := <-done; err == nil {
+		t.Fatal("narrower grant accepted while color 100 was still installed")
+	}
+	w.failure(nil)
+	policyRegister(t, m, r)
+	w.check(t, 0, "")
+}
