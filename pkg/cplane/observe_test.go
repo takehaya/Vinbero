@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
@@ -463,4 +464,42 @@ func TestObservationOmittedCompositionRoute(t *testing.T) {
 	adv.failWithdraw = ""
 	p.RetryPending()
 	expectItem(t, o, key, 0, 0)
+}
+
+func TestObservationOptInBeforeWithdrawalRetry(t *testing.T) {
+	p, set, _ := advertiseOps(t, NewLeases())
+	p.routeWake = make(chan struct{}, 1)
+	r := declaredVPNRoute("10.7.0.0/24")
+	if err := declareAdvertise(t, p, r); err != nil {
+		t.Fatal(err)
+	}
+	adv := set.adv.(*fakeAdvertiser)
+	adv.failWithdraw = r.Prefix
+	if err := declareAdvertise(t, p); err == nil {
+		t.Fatal("expected a failed withdrawal")
+	}
+	// Keep the deadline in the future even on slow test runners.
+	for k, d := range p.delays {
+		d.next = time.Now().Add(time.Hour)
+		p.delays[k] = d
+		p.edits.retry(d.next.UnixNano())
+	}
+	adv.failWithdraw = ""
+	p.BeginInstance()
+	m := &Manager{logger: zap.NewNop()}
+	pl := &plugin{ops: p, worker: observeForTest(nil).worker}
+	m.observeInstance(pl, observingInstance{})
+	if err := p.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	m.reconcileOwedBindings(t.Context(), pl)
+	p.observeKinds(true)
+	o := p.observations
+	if e := selfBatch(t, o)[0]; e.Kind != sdk.EventStartOfReplay {
+		t.Fatal(e)
+	}
+	expectItem(t, o, "advertise/vpnv4/vpn-a/10.7.0.0/24", selfview.Failed, selfview.Withdraw)
+	if e := selfBatch(t, o)[0]; e.Kind != sdk.EventEndOfReplay {
+		t.Fatal(e)
+	}
 }

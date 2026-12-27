@@ -225,7 +225,9 @@ func (m *Manager) observeInstance(p *plugin, inst pluginInstance) {
 	}
 	if ops.observations == nil {
 		ops.observations = &observations{worker: p.worker, seq: &m.seq, limit: envelopeBufferLimit(p.reg)}
-		if ops.gen == genHolds && ops.waiting.Load()+ops.suppressed.Load() != 0 {
+		// An omitted route awaiting withdrawal has no declaration to
+		// count. Rebuild before replay, still honoring each BGP deadline.
+		if ops.gen == genHolds && (ops.edits.scheduled() || ops.waiting.Load()+ops.suppressed.Load() != 0 || ops.withdrawalOwed()) {
 			ops.edits.markRoutes()
 		}
 	}
