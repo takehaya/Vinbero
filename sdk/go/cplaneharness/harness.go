@@ -198,7 +198,7 @@ func (h *Harness) Observe(o *v1.PluginObservation) error {
 	} else {
 		h.self[o.Key] = proto.Clone(o).(*v1.PluginObservation)
 	}
-	enabled := h.inst.GuestFeatures()&wasm.FeatureObservation != 0
+	enabled := h.observesSelfLocked()
 	h.mu.Unlock()
 	if !enabled {
 		return nil
@@ -207,21 +207,32 @@ func (h *Harness) Observe(o *v1.PluginObservation) error {
 	return err
 }
 
+func selfMarker(kind v1.PluginEventKind) *v1.PluginEvent {
+	return &v1.PluginEvent{Kind: kind, ReplaySource: "self", Observation: &v1.PluginObservation{Topic: "self"}}
+}
+
+func (h *Harness) observesSelfLocked() bool {
+	if h.inst.GuestFeatures()&wasm.FeatureObservation == 0 {
+		return false
+	}
+	// The daemon reserves room for the largest sequence on both markers.
+	ev := selfMarker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY)
+	ev.Sequence = ^uint64(0)
+	return h.limits.MaxBufferBytes <= 0 || proto.Size(&v1.PluginEventBatch{Events: []*v1.PluginEvent{ev}}) <= h.limits.MaxBufferBytes
+}
+
 func (h *Harness) replaySelf() {
 	h.mu.Lock()
-	if h.inst.GuestFeatures()&wasm.FeatureObservation == 0 {
+	if !h.observesSelfLocked() {
 		h.mu.Unlock()
 		return
 	}
-	marker := func(kind v1.PluginEventKind) *v1.PluginEvent {
-		return &v1.PluginEvent{Kind: kind, ReplaySource: "self", Observation: &v1.PluginObservation{Topic: "self"}}
-	}
-	events := []*v1.PluginEvent{marker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY)}
+	events := []*v1.PluginEvent{selfMarker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY)}
 	for _, o := range h.self {
 		events = append(events, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Observation: o})
 	}
 	h.mu.Unlock()
-	for _, e := range append(events, marker(v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY)) {
+	for _, e := range append(events, selfMarker(v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY)) {
 		if _, err := h.Deliver(e); err != nil {
 			h.tb.Fatalf("self replay: %v", err)
 		}

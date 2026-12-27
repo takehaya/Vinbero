@@ -472,3 +472,15 @@ func TestObservationHarness(t *testing.T) {
 		t.Fatalf("expected live and replay only: %v", h.Logs())
 	}
 }
+
+func TestObservationHarnessSmallBuffer(t *testing.T) {
+	module, err := os.ReadFile("../../../pkg/cplane/wasm/testdata/features.wasm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := cplaneharness.New(t, module, cplaneharness.Options{Limits: wasm.Limits{MaxBufferBytes: 19}})
+	if err := h.Observe(&v1.PluginObservation{Topic: "self", Key: "composition", Removed: true}); err != nil {
+		t.Fatal(err)
+	}
+	h.Restart()
+}
