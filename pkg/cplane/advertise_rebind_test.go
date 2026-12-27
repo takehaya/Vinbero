@@ -1023,7 +1023,7 @@ func TestAnOlderAdvertiseRetryDoesNotUndoAFailedNewerComposition(t *testing.T) {
 		t.Fatal("an advertisement onto a key another producer holds reported it advertised")
 	}
 	p.mu.Lock()
-	owed := p.retryRoutes.Load()
+	owed := p.edits.scheduled()
 	p.mu.Unlock()
 	if !owed {
 		t.Fatal("the ADVERTISE route the lease refused is not owed")

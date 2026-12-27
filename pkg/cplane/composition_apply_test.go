@@ -217,8 +217,8 @@ func TestCompositionPruneWaitsAcrossAPartialSIDWithdrawal(t *testing.T) {
 	if err := commitLocalSIDs(t, p); err == nil {
 		t.Fatal("expected a partial SID withdrawal")
 	}
-	if p.index != nil || p.advertise.LiveCount(p.owner) != 1 {
-		t.Fatal("expected one stale route after invalidation")
+	if p.advertise.LiveCount(p.owner) != 1 {
+		t.Fatal("expected one stale route after a partial withdrawal")
 	}
 	p.RetryPending()
 	if len(f.v4) != 1 {
@@ -280,7 +280,7 @@ func TestCompositionRetriesOnlyTheRefusedRoute(t *testing.T) {
 	}
 }
 
-func TestForwardingRetryKeepsRouteIndex(t *testing.T) {
+func TestForwardingRetryKeepsTheOldRouteUntilWithdrawalSucceeds(t *testing.T) {
 	p, adv, m, _ := compositionVPNFixture(t, "10.7.0.0/24", "10.8.0.0/24")
 	m.DesiredRevision++
 	m.BgpAdvertisements = m.BgpAdvertisements[:1]
@@ -289,11 +289,11 @@ func TestForwardingRetryKeepsRouteIndex(t *testing.T) {
 	if err := putComposition(p, m); !acceptedWaiting(err) {
 		t.Fatal(err)
 	}
-	idx := p.index
+
 	for range 3 {
 		p.RetryPending()
-		if idx == nil || p.index != idx {
-			t.Fatal("a single failed withdrawal rebuilt the route index")
+		if p.advertise.LiveCount(p.owner) != 2 {
+			t.Fatal("lost a route after a failed withdrawal")
 		}
 	}
 	adv.failWithdraw = ""

@@ -16,7 +16,7 @@ package cplane
 // call and fail on the keys a test names. A run drives the real side once and
 // records every step (traceReal); the model is then run over the record
 // (modelTrace.check). After every step the invariants hold (checkStep); once
-// the failures stop and the retries ran out, the wire and the forwarding are
+// the failures stop and the retries ran out, the wire, allocated SIDs and forwarding are
 // what the model says (checkSettled).
 
 //
@@ -30,6 +30,7 @@ package cplane
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math/rand"
 	"net/netip"
 	"os"
@@ -964,6 +965,26 @@ func bindingEvent(name, vrf, rd string) modelEvent {
 		model: func(s *modelState, _ modelObs) { s.editBinding(vrf, rd) }}
 }
 
+// These operations belong together. The staged set must fit before
+// the edit and be refused at publication. Its replay drops the refusal.
+var holdOverCap = modelEvent{name: "hold two vpn-b routes over a lowered cap", id: "E3/E5", strict: true,
+	real: func(w *modelWorld) {
+		w.p.beginInputReplay()
+		if err := w.commit(advertiseDecl(declA1.routes[1], mRoute{mP3, mVRFB, "s2"})); err != nil {
+			w.t.Fatal(err)
+		}
+		b, _ := w.bindings.Get(mVRFB)
+		b.MaxPrefixes = 1
+		w.bindings.set(mVRFB, b)
+		w.m.ReconcileAdvertised(context.Background(), mVRFB)
+		w.m.publish(w.pl, nil)
+		if w.p.pending[declA1.kind] == nil {
+			w.t.Fatal("missing held set")
+		}
+	},
+	model: func(s *modelState, _ modelObs) { s.heldAdvertise = true },
+}
+
 var modelEvents = []modelEvent{
 	commitEvent("compose via a", "E2", compositionDecl([]string{mP1}, mRoute{mP1, mVRFA, "s1"})),
 	commitEvent("redirect via b", "E2", mDecl{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION, fwd: []string{mP1}, target: "fd00:b::1"}),
@@ -1007,6 +1028,13 @@ var modelEvents = []modelEvent{
 		real: func(w *modelWorld) { w.p.beginInputReplay() },
 		model: func(s *modelState, _ modelObs) {
 			s.ready = false
+			if s.heldAdvertise {
+				s.heldAdvertise = false
+				desired, _ := s.expected()
+				for k := range desired {
+					s.awaitRetry[k] = true
+				}
+			}
 			s.dropHeld()
 
 			if !s.cleanupOwed {
@@ -1161,6 +1189,8 @@ var modelEvents = []modelEvent{
 	{name: "failures stop", id: "fault",
 		real:  func(w *modelWorld) { w.heal() },
 		model: func(s *modelState, _ modelObs) { s.heal() }},
+	holdOverCap,
+	commitEvent("advertise only vpn-b", "E1", advertiseDecl(declA1.routes[1])),
 }
 
 func (w *modelWorld) heal() {
@@ -1283,10 +1313,12 @@ type modelStep struct {
 // modelTrace is a run of the real side: every step, and the end once the
 // failures stopped and the retries ran out.
 type modelTrace struct {
-	strict  bool
-	addr    sidAddrs
-	steps   []modelStep
-	settled modelStep
+	strict    bool
+	addr      sidAddrs
+	steps     []modelStep
+	settled   modelStep
+	allocated sidAddrs
+	targets   map[string]string
 }
 
 func (w *modelWorld) observe() modelObs {
@@ -1328,7 +1360,8 @@ func traceReal(t *testing.T, strict bool, events []int) modelTrace {
 	// The failures stop and the retries run out: the worker's, the
 	// sweeper's, and the operator's of an unregistration.
 	w.heal()
-	for range 3 {
+	for range 5 {
+		allowRouteRetry(w.p)
 		w.p.RetryPending()
 		if w.strict {
 			w.p.retryInputCleanup()
@@ -1338,6 +1371,18 @@ func traceReal(t *testing.T, strict bool, events []int) modelTrace {
 		}
 	}
 	tr.settled = snap(nil)
+	// Read back the actual allocation table and every installed segment.
+	// Notices can outlive a released SID.
+	tr.allocated = sidAddrs{}
+	w.fix.set.mu.Lock()
+	for name, got := range w.fix.set.live[w.owner()] {
+		tr.allocated[name] = got.SID
+	}
+	w.fix.set.mu.Unlock()
+	tr.targets = map[string]string{}
+	for _, k := range tr.settled.fwd {
+		tr.targets[k] = netip.AddrFrom16(w.fwd.v4[k].Segments[0]).String()
+	}
 	return tr
 }
 
@@ -1385,12 +1430,18 @@ func (tr modelTrace) check(events []int) []modelProblem {
 
 func checkSettled(tr modelTrace, s *modelState) []modelProblem {
 	var out []modelProblem
-	if d := wireDiff(tr.settled.wire, s.wire); d != "" {
+	if !maps.Equal(tr.allocated, s.sids) {
+		out = append(out, modelProblem{check: "settled SIDs", step: -1, what: fmt.Sprintf("allocated %v, model %v", tr.allocated, s.sids)})
+	}
+	wantWire, _ := s.expected()
+	if d := wireDiff(tr.settled.wire, wantWire); d != "" {
 		out = append(out, modelProblem{check: "settled wire", step: -1, what: d})
 	}
 	if tr.strict {
-		if slices.Contains(s.fwd, mP1) && tr.settled.target != s.target {
-			out = append(out, modelProblem{check: "settled target", step: -1, what: fmt.Sprintf("target %s, model %s", tr.settled.target, s.target)})
+		for _, k := range s.fwd {
+			if tr.targets[k] != s.target {
+				out = append(out, modelProblem{check: "settled target", step: -1, what: fmt.Sprintf("%s target %s, model %s", k, tr.targets[k], s.target)})
+			}
 		}
 		if got, want := tr.settled.fwd, sortedCopy(s.fwd); !slices.Equal(sortedCopy(got), want) {
 			out = append(out, modelProblem{check: "settled forwarding", step: -1, what: fmt.Sprintf("forwarding %v, model %v", got, want)})
@@ -1598,6 +1649,9 @@ func routeVRF(key string, s *modelState) string {
 func modelAlphabet(strict bool) []int {
 	var out []int
 	for i, e := range modelEvents {
+		if e.name == holdOverCap.name || e.name == "advertise only vpn-b" {
+			continue
+		}
 		if (e.strict && !strict) || (e.plain && strict) {
 			continue
 		}
@@ -1668,6 +1722,10 @@ func TestAdvertiseModelRandom(t *testing.T) {
 	report := &modelReport{}
 	for _, seed := range seeds {
 		t.Logf("seed %d (VINBERO_ADVERTISE_MODEL_SEED=%d reruns it)", seed, seed)
+		holds := rand.New(rand.NewSource(seed))
+		for i := range 12 {
+			report.run(t, true, heldSequence(t, holds, i%3))
+		}
 		rng := rand.New(rand.NewSource(seed))
 		// Uniform draws rarely put a fault between an installed route and
 		// its replacement, then recover before the old SID is released.
@@ -1691,6 +1749,31 @@ func TestAdvertiseModelRandom(t *testing.T) {
 	}
 	report.finish(t)
 
+}
+
+func heldSequence(t *testing.T, rng *rand.Rand, kind int) []int {
+	var seq []string
+	switch kind {
+	case 0:
+		seq = []string{"advertise A1", holdOverCap.name, "vpn-a new RD"}
+	case 1:
+		seq = []string{"vpn-b shares vpn-a's RD", "advertise A2", "replay begins", "advertise out of scope", "publish", "local SIDs s2"}
+	case 2:
+		seq = []string{"advertise A1", "withdraw of 10.1 fails", "advertise only vpn-b", "replay begins", "advertise out of scope", "publish", "local SIDs s1", "failures stop"}
+	}
+	for range rng.Intn(3) {
+		seq = append(seq, "retry")
+	}
+	if kind != 2 {
+		seq = append(seq, "replay begins")
+		if rng.Intn(2) == 0 {
+			seq = append(seq, "publish")
+		}
+		if kind == 0 {
+			seq = append(seq, "vpn-b shares vpn-a's RD")
+		}
+	}
+	return parseSequence(t, strings.Join(seq, " -> "))
 }
 
 func recoverySequence(t *testing.T, rng *rand.Rand) []int {

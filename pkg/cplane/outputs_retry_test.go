@@ -332,7 +332,7 @@ func TestInheritedCompositionKeepsItsServicesToItsDeadline(t *testing.T) {
 		}
 		b := takeoverCompositionAt(t, a, t1)
 		b.RetryPending()
-		if b.forward == nil || !b.forward.done || b.forward.txn.inherited.IsZero() {
+		if b.forward == nil || b.forwardPending.Load() || b.forward.txn.inherited.IsZero() {
 			t.Fatal("B did not apply the inherited composition")
 		}
 		b.restoredHoldOverride = 30 * time.Second

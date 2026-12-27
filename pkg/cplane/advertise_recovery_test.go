@@ -29,7 +29,7 @@ func TestFailedWithdrawalDelaysForwardingAndRetries(t *testing.T) {
 		t.Fatalf("first attempt: %+v", calls)
 	}
 	var next time.Time
-	for _, f := range w.p.index.failed {
+	for _, f := range w.p.delays {
 		next = f.next
 	}
 	if next.IsZero() {
@@ -63,11 +63,11 @@ func TestSIDReleaseCompletesARouteMove(t *testing.T) {
 	if err := w.commit(localSIDDecl([]LocalSID{{Name: "s2", Locator: "main", Slot: 34}})); err != nil {
 		t.Fatal(err)
 	}
-	if w.p.waiting.Load() != 0 || w.p.retryRoutes.Load() {
+	if w.p.waiting.Load() != 0 || w.p.edits.scheduled() {
 		t.Fatal("SID release left the move pending")
 	}
 	if w.wireOf()[wireKey(mRDB, mP1)] != w.addr["s2"].String() {
-		t.Fatalf("wire %v want %s via %s, waiting=%d retry=%v failed=%v calls=%+v", w.wireOf(), wireKey(mRDB, mP1), w.addr["s2"], w.p.waiting.Load(), w.p.retryRoutes.Load(), w.p.index.failed, w.log.take())
+		t.Fatalf("wire %v want %s via %s, waiting=%d retry=%v failed=%v calls=%+v", w.wireOf(), wireKey(mRDB, mP1), w.addr["s2"], w.p.waiting.Load(), w.p.edits.scheduled(), w.p.delays, w.log.take())
 	}
 }
 
@@ -136,8 +136,8 @@ func TestBlockedMoveReplacesTheDestinationRetry(t *testing.T) {
 	w.wire.failWd[mP1] = true
 	w.setRD(mVRFA, mRDB)
 	w.log.take()
-	if len(w.p.index.failed) != 1 || w.p.index.withdrawing != 1 {
-		t.Fatalf("only the source withdrawal should be pending: %+v", w.p.index.failed)
+	if len(w.p.delays) != 1 || !w.p.withdrawalsPending() {
+		t.Fatalf("only the source withdrawal should be pending: %+v", w.p.delays)
 	}
 	w.p.RetryPending()
 	if calls := w.log.take(); len(calls) > 0 {
@@ -202,4 +202,13 @@ func TestHeldSetsRespectWithdrawalDelay(t *testing.T) {
 			}
 		})
 	}
+}
+
+func (p *PluginOps) withdrawalsPending() bool {
+	for _, d := range p.delays {
+		if d.withdraw {
+			return true
+		}
+	}
+	return false
 }

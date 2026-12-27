@@ -47,16 +47,11 @@ func (p *PluginOps) DrainLocalSIDs(ctx context.Context, now time.Time) error {
 		defer p.applyMu.Unlock()
 		return p.localSIDs.RetryRemovals(p.owner, now)
 	}
-	var named map[netip.Addr]struct{}
-	if p.index == nil {
-		named = p.routeSIDs()
-	}
+	named := p.routeSIDs()
 	checked := map[netip.Addr]struct{}{}
 	reresolve, err := p.localSIDs.drainWithHeadends(p.owner, now, func(sid netip.Addr) bool {
 		checked[sid] = struct{}{}
-		if p.index != nil {
-			return len(p.index.liveSID[sid]) > 0
-		}
+
 		_, ok := named[sid]
 		return ok
 	}, func(sid netip.Addr) error {
@@ -64,40 +59,28 @@ func (p *PluginOps) DrainLocalSIDs(ctx context.Context, now time.Time) error {
 	})
 	// A route waiting for a lease can name a SID with no live route.
 	// The allocator may finish that drain without requesting a withdrawal.
+	owned := p.sidSnapshot()
 	for sid := range checked {
-		if p.localSIDs.OwnsSID(p.owner, sid) || (p.index != nil && len(p.index.bySID[sid])+len(p.index.liveSID[sid]) == 0) {
+		if _, ok := owned[sid]; ok {
 			delete(checked, sid)
 		}
 	}
-	if !reresolve && len(checked) == 0 {
-		p.applyMu.Unlock()
-		return err
-	}
 	defer p.applyMu.Unlock()
-	p.mu.Lock()
-	waits := p.bindingEditWaitsLocked()
-	// A SID drain does not queue a binding edit for a
-	// generation still handing over: a drain is not one.
-	follows := p.gen.followsBindings()
-	p.mu.Unlock()
-	if p.index != nil && follows && !waits && !p.newerAdvertiseHeldLocked() {
-		return errors.Join(err, p.expireSIDsLocked(ctx, checked))
-	}
-	if len(checked) > 0 {
-		// Retirement or a partial withdrawal can invalidate the index.
-		// Drop hidden routes too, before another name can reuse the SID.
-		p.resetIndexLocked()
-		p.filterRoutesLocked(func(r AdvertisedRoute) bool {
-			sid, err := netip.ParseAddr(r.SRv6SID)
-			_, expired := checked[sid]
-			return err != nil || !expired
-		})
-		p.countOwnerWaitsLocked()
-	}
-	if p.advertise == nil {
+	if !reresolve && len(checked) == 0 {
 		return err
 	}
-	_, withdrawErr := p.reconcileAdvertisedLocked(ctx, drainLiveSIDs)
+	p.filterRoutesLocked(func(r AdvertisedRoute) bool {
+		sid, _ := netip.ParseAddr(r.SRv6SID)
+		_, expired := checked[sid]
+		return !expired
+	})
+	p.mu.Lock()
+	follows := p.gen.followsBindings() && !p.bindingEditWaitsLocked()
+	p.mu.Unlock()
+	if !follows {
+		return errors.Join(err, p.withdrawAddressesLocked(ctx, checked))
+	}
+	_, withdrawErr := p.reconcileAdvertisedLocked(ctx, sidChange)
 	return errors.Join(err, withdrawErr)
 }
 
@@ -108,7 +91,7 @@ func (p *PluginOps) routeSIDs() map[netip.Addr]struct{} {
 	if p.advertise == nil {
 		return named
 	}
-	for _, r := range p.advertise.LiveRoutes(p.owner) {
+	for _, r := range p.advertise.routes(p.owner) {
 		if sid, err := netip.ParseAddr(r.SRv6SID); err == nil {
 			named[sid] = struct{}{}
 		}

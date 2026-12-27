@@ -68,6 +68,9 @@ func (p *PluginOps) resetReplayQueueLocked() {
 	for k, t := range p.pending {
 		if t.inherited.IsZero() {
 			delete(p.pending, k)
+			if statesRoutes(k) {
+				p.edits.retry(1)
+			}
 			continue
 		}
 		next := *t

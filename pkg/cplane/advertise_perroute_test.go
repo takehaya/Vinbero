@@ -597,9 +597,8 @@ func (a *attemptCounter) Advertise(ctx context.Context, r bgp.VPNRoute) error {
 	return a.fakeAdvertiser.Advertise(ctx, r)
 }
 
-// A changed local SID set resolves again only the routes naming a SID that
-// arrived or left. A key BGP refused is not among them and keeps its retry
-// delay: it is not tried again at once.
+// Changing a SID can unblock its routes without retrying an unrelated
+// BGP operation before its deadline.
 func TestALocalSIDChangeKeepsTheRetryDelayOfARefusedKey(t *testing.T) {
 	ops, set, _ := advertiseOps(t, NewLeases())
 	adv := &attemptCounter{fakeAdvertiser: &fakeAdvertiser{failOn: "10.8.0.0/24"}, attempts: map[string]int{}}
@@ -642,7 +641,7 @@ func TestALocalSIDChangeKeepsTheRetryDelayOfARefusedKey(t *testing.T) {
 		t.Fatalf("10.7, whose SID stayed, was advertised %d times", n)
 	}
 	ops.applyMu.Lock()
-	failed := len(ops.index.failed)
+	failed := len(ops.delays)
 	ops.applyMu.Unlock()
 	if failed != 1 {
 		t.Fatalf("%d keys keep a retry delay, want 10.8's", failed)
@@ -678,7 +677,7 @@ func TestALocalSIDLeavingWithNoLiveRouteKeepsTheRetryDelay(t *testing.T) {
 		t.Errorf("10.7, whose SID stayed, was advertised %d times", n)
 	}
 	ops.applyMu.Lock()
-	failed := len(ops.index.failed)
+	failed := len(ops.delays)
 	ops.applyMu.Unlock()
 	if failed != 1 {
 		t.Errorf("%d keys keep a retry delay, want 10.8's", failed)

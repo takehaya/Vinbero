@@ -246,9 +246,10 @@ func (p *PluginOps) takeOverRoutesLocked(ctx context.Context, old *PluginOps) (i
 		return 0, err
 	}
 	p.restrictOwnerRoutesLocked()
+	owned := p.sidSnapshot()
 	keep := map[string]struct{}{}
 	for _, r := range p.advertise.LiveRoutes(p.owner) {
-		if p.mayAdvertise(r) {
+		if p.mayAdvertise(r, owned) {
 			keep[r.key()] = struct{}{}
 		}
 	}
@@ -369,11 +370,9 @@ func (p *PluginOps) startKeptLocked(old *PluginOps, now time.Time) error {
 func (p *PluginOps) expireRoutesLocked(due map[string]bool) error {
 	keep := func(r AdvertisedRoute) bool { return !due[r.holdKey()] }
 	p.filterRoutesLocked(keep)
-	p.resetIndexLocked()
+
 	defer p.countOwnerWaitsLocked()
-	if len(p.advertiseDecl) == 0 {
-		p.retryRoutes.Store(false)
-	}
+
 	return p.advertise.withdrawMatching(context.Background(), p.owner, func(r AdvertisedRoute) bool { return !keep(r) })
 }
 
@@ -395,6 +394,7 @@ func (p *PluginOps) expireKept() time.Duration {
 		if !t.inherited.IsZero() && b.passed(t.inherited) {
 			if removes {
 				delete(p.pending, k)
+				p.edits.retry(1)
 			} else {
 				b.retry()
 			}

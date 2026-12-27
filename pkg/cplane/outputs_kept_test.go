@@ -2820,10 +2820,11 @@ func TestKeptHeadendDuringPendingRebuild(t *testing.T) {
 func allowRouteRetry(p *PluginOps) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	if p.index != nil {
-		for key, f := range p.index.failed {
-			f.next = time.Time{}
-			p.index.failed[key] = f
-		}
+	if p.edits.scheduled() {
+		p.edits.retry(1)
+	}
+	for key, f := range p.delays {
+		f.next = time.Time{}
+		p.delays[key] = f
 	}
 }

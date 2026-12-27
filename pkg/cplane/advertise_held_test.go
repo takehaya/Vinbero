@@ -1,0 +1,199 @@
+package cplane
+
+import (
+	"strings"
+	"testing"
+
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
+)
+
+func holdInvalidAdvertisement(t *testing.T, w *modelWorld) {
+	w.p.beginInputReplay()
+	if err := w.commit(declAOut); err != nil {
+		t.Fatal(err)
+	}
+	w.m.publish(w.pl, nil)
+	if w.p.pending[declAOut.kind] == nil {
+		t.Fatal("missing held set")
+	}
+}
+
+func TestOwnerHeldRelease(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	if err := w.commit(declA1); err != nil {
+		t.Fatal(err)
+	}
+	w.wire.failWd[mP1] = true
+	if err := w.commit(advertiseDecl(declA1.routes[1])); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	holdInvalidAdvertisement(t, w)
+	if !w.p.withdrawalsPending() {
+		t.Fatal("missing withdrawal delay")
+	}
+	if err := w.commit(localSIDDecl(mSIDsOne)); err != nil {
+		t.Fatal(err)
+	}
+	w.heal()
+	w.log.take()
+	for range 5 {
+		allowRouteRetry(w.p)
+		w.p.RetryPending()
+	}
+	if len(w.wireOf()) != 0 {
+		t.Fatalf("stale wire=%v, retry=%v, withdrawals pending=%v, pending=%d calls=%v", w.wireOf(), w.p.edits.scheduled(), w.p.withdrawalsPending(), w.p.PendingDeclarations(), w.log.take())
+	}
+}
+
+func TestOwnerHeldReplay(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	if err := w.commit(declA1); err != nil {
+		t.Fatal(err)
+	}
+	holdInvalidAdvertisement(t, w)
+	w.setRD(mVRFA, mRDA2)
+	if len(w.wireOf()) != 1 {
+		t.Fatal(w.wireOf())
+	}
+	w.p.beginInputReplay()
+	w.m.publish(w.pl, nil)
+	if w.p.pending[declAOut.kind] != nil || !w.p.edits.scheduled() {
+		t.Fatal("expected a full reconcile owed")
+	}
+	w.setRD(mVRFB, mRDA)
+	for range 5 {
+		w.p.RetryPending()
+	}
+	if len(w.wireOf()) != 2 {
+		t.Fatalf("wire=%v, declared=%d waiting=%d retry=%v pending=%d calls=%v", w.wireOf(), len(w.p.advertiseDecl), w.p.waiting.Load(), w.p.edits.scheduled(), w.p.PendingDeclarations(), w.log.take())
+	}
+}
+
+func TestOwnerHeldWinnerLeaves(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	w.setRD(mVRFB, mRDA)
+	if err := w.commit(declA2); err != nil {
+		t.Fatal(err)
+	}
+	if w.wireOf()[bKey] != w.addr["s1"].String() || w.p.suppressed.Load() != 1 {
+		t.Fatal("wrong initial selection", w.wireOf())
+	}
+	holdInvalidAdvertisement(t, w)
+	if err := w.commit(localSIDDecl(mSIDsBoth[1:])); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.wireOf()) != 0 {
+		t.Fatal("still advertising before replay", w.wireOf())
+	}
+	w.p.beginInputReplay()
+	w.p.RetryPending()
+	w.m.publish(w.pl, nil)
+	for range 5 {
+		w.p.RetryPending()
+	}
+	if w.wireOf()[bKey] != w.addr["s2"].String() {
+		t.Fatalf("wire=%v declared=%d suppressed=%d waiting=%d pending=%d retry=%v calls=%v", w.wireOf(), len(w.p.advertiseDecl), w.p.suppressed.Load(), w.p.waiting.Load(), w.p.PendingDeclarations(), w.p.edits.scheduled(), w.log.take())
+	}
+}
+
+func TestOwnerReleaseOwnBackoff(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	if err := w.commit(declA1); err != nil {
+		t.Fatal(err)
+	}
+	w.log.take()
+	w.wire.failWd[mP1] = true
+	if err := w.commit(localSIDDecl(mSIDsBoth[1:])); err == nil {
+		t.Fatal("expected release failure")
+	}
+	for range 3 {
+		w.p.RetryPending()
+	}
+	if calls := w.log.take(); len(calls) != 1 {
+		t.Fatalf("withdrawals pending=%v batches=3 calls=%v", w.p.withdrawalsPending(), calls)
+	}
+	if !w.fix.set.OwnsSID(w.owner(), w.addr["s1"]) {
+		t.Fatal("released a SID while withdrawal failed")
+	}
+	w.heal()
+	allowRouteRetry(w.p)
+	w.p.RetryPending()
+	if w.fix.set.OwnsSID(w.owner(), w.addr["s1"]) || w.p.PendingDeclarations() != 0 {
+		t.Fatal("release did not finish after recovery")
+	}
+}
+
+func TestOwnerHeldWithdrawLog(t *testing.T) {
+	w := newModelWorld(t, true)
+	core, logs := observer.New(zap.DebugLevel)
+	w.p.logger = zap.New(core)
+	w.m.logger = w.p.logger
+	w.p.routeWake = make(chan struct{}, 1)
+	if err := w.commit(advertiseDecl(mRoute{mP1, mVRFA, "s1"})); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := w.bindings.Get(mVRFB)
+	b.MaxPrefixes = 1
+	w.bindings.set(mVRFB, b)
+	w.p.beginInputReplay()
+	d := advertiseDecl(mRoute{mP2, mVRFB, "s2"}, mRoute{mP3, mVRFB, "s2"})
+	if err := w.commit(d); err != nil {
+		t.Fatal(err)
+	}
+	w.m.publish(w.pl, nil)
+	if w.p.pending[d.kind] == nil {
+		t.Fatal("missing held set")
+	}
+	w.setRD(mVRFB, mRDB)
+	w.wire.failWd[mP1] = true
+	logs.TakeAll()
+	w.log.take()
+	for range 3 {
+		allowRouteRetry(w.p)
+		w.p.RetryPending()
+	}
+	if !w.p.withdrawalsPending() {
+		t.Fatal("missing withdrawal delay")
+	}
+	warnings := logs.FilterLevelExact(zap.WarnLevel).FilterFieldKey("error").All()
+	if len(warnings) != 1 || !strings.Contains(warnings[0].ContextMap()["error"].(string), mP1) || logs.FilterMessage("applied a declaration that was held from before the plugin was live").Len() != 0 {
+		t.Fatalf("pending=%v waiting=%v output=%q calls=%v", w.p.PendingDeclarations(), w.p.waiting.Load(), w.p.outputFailure, w.log.take())
+	}
+}
+
+func TestOwnerTwoBindingEdits(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	if err := w.commit(declA1); err != nil {
+		t.Fatal(err)
+	}
+	w.p.beginInputReplay()
+	if err := w.commit(advertiseDecl(declA1.routes[1], mRoute{mP3, mVRFB, "s2"})); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := w.bindings.Get(mVRFB)
+	b.MaxPrefixes = 1
+	w.bindings.set(mVRFB, b)
+	w.m.ReconcileAdvertised(t.Context(), mVRFB)
+	w.m.publish(w.pl, nil)
+	if w.p.pending[declAOut.kind] == nil {
+		t.Fatal("missing held set")
+	}
+	w.setRD(mVRFA, mRDA2)
+	w.p.RetryPending()
+	w.p.beginInputReplay()
+	w.setRD(mVRFB, mRDA)
+	w.p.RetryPending()
+	w.m.publish(w.pl, nil)
+	for range 5 {
+		w.p.RetryPending()
+	}
+	if len(w.wireOf()) != 2 {
+		t.Fatalf("wire=%v declared=%d waiting=%d pending=%d retry=%v calls=%v", w.wireOf(), len(w.p.advertiseDecl), w.p.waiting.Load(), w.p.PendingDeclarations(), w.p.edits.scheduled(), w.log.take())
+	}
+}

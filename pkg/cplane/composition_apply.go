@@ -18,7 +18,6 @@ type forwardingGoal struct {
 	skipWarning bool
 	txn         *applyTxn
 	desired     compositionDesired
-	done        bool
 	pruned      bool
 	reserved    map[headendOutput]string
 }
@@ -124,7 +123,7 @@ func (p *PluginOps) applyCompositionTxnLocked(txn *applyTxn) error {
 	if p.isStale(txn) {
 		return nil
 	}
-	goal.skipWarning = p.forward != nil && p.forward.done && reflect.DeepEqual(p.forward.desired.peers, d.peers)
+	goal.skipWarning = p.forward != nil && !p.forwardPending.Load() && !p.forward.abandoned && reflect.DeepEqual(p.forward.desired.peers, d.peers)
 	p.forward = goal
 	p.forwardPending.Store(true)
 	if !p.advertiseDeclHeld.Load() || p.advertiseDeclSeq < txn.seq {
@@ -143,104 +142,38 @@ func (p *PluginOps) currentRevisionLocked(txn *applyTxn) bool {
 	return txn.composition != nil && p.desiredRevision == txn.composition.DesiredRevision && p.lastDesired[txn.kind] == txn.seq
 }
 
-func (p *PluginOps) retryForwarding() {
-	if !p.forwardPending.Load() {
-		return
+// A composition commit, including a forwarding-only one, goes through
+// the same withdrawal barrier as a worker retry.
+func (p *PluginOps) finishForwardingLocked() error {
+	_, err := p.reconcileAdvertisedLocked(context.Background(), applyComposition)
+	if errors.Is(err, errInputLostDuringMove) {
+		return err
 	}
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	p.mu.Lock()
-	ready := p.gen.followsBindings() && !p.bindingEditWaitsLocked()
-	p.mu.Unlock()
-	if ready && !p.withdrawalsPending() && p.forward != nil && !p.forward.done && !p.inheritedExpired(p.forward.txn) {
-		if err := p.refreshForwardingLocked(); err != nil && !p.forward.done {
-			p.mu.Lock()
-			if p.currentRevisionLocked(p.forward.txn) {
-				p.outputFailure = err.Error()
-			}
-			p.mu.Unlock()
-		}
+	current := p.composed && p.advertiseDeclSeq == p.forward.txn.seq
+	if err == nil && (!current || p.waiting.Load() == 0) {
+		return nil
 	}
+	if current {
+		err = errors.Join(err, p.advertiseWaitReason)
+	}
+	return &RoutesWaitingError{Declared: len(p.forward.desired.routes), Waiting: int(p.waiting.Load()), Err: err}
 }
 
-// Index the resolved declaration. A path retained until forwarding
-// catches up is safe only while it is still live at the same key.
-func (p *PluginOps) forwardableRoutes(routes, held []AdvertisedRoute) []AdvertisedRoute {
-	if p.forward != nil && !p.forward.done && p.composed && p.advertiseDeclSeq == p.forward.txn.seq {
-		ready := routes[:0]
-		for _, r := range routes {
-			if h, ok := p.behindBarrier(r); ok {
-				ready = append(ready, h)
-			}
-		}
-		routes = ready
-	}
-	return onePerKey(routes, held)
-}
-
-// Once pruning has begun only unchanged values can stay.
-func (p *PluginOps) behindBarrier(r AdvertisedRoute) (AdvertisedRoute, bool) {
+func (p *PluginOps) behindBarrier(r AdvertisedRoute, owned sidLayouts) (AdvertisedRoute, bool) {
 	h, ok := p.advertise.liveRoute(p.owner, r.key())
 	if !ok || h.id() != r.id() {
 		return r, false
 	}
-	if reflect.DeepEqual(h, r) {
+	if sameRoute(h, r) {
 		return r, true
 	}
-	if p.forward.pruned || !reflect.DeepEqual(h.RouteTargets, r.RouteTargets) || p.sidIsOwned(h) != nil {
+	if p.forward.pruned || !reflect.DeepEqual(h.RouteTargets, r.RouteTargets) || !owned.allows(h) {
 		return r, false
 	}
 	return h, true
 }
 
-// Only the route retry queue repeats a failed withdrawal. The first
-// attempt, or a partial SID withdrawal that invalidated the index, needs
-// one pass over the declaration before forwarding can change.
-func (p *PluginOps) withdrawBeforePruneLocked() error {
-	if p.advertise == nil || !p.advertiseDeclHeld.Load() {
-		return p.payRebuildWithdrawLocked()
-	}
-	if p.index == nil || p.withdrawalOwed() {
-		_, err := p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
-		if p.withdrawalOwed() || p.withdrawalsPending() {
-			return err
-		}
-	}
-	if p.withdrawalsPending() {
-		return errors.New("composition waits for route withdrawals")
-	}
-	return nil
-}
-
-func (p *PluginOps) withdrawalsPending() bool {
-	return p.index != nil && p.index.withdrawing > 0
-}
-
-func (p *PluginOps) finishForwardingLocked() error {
-	goal := p.forward
-	current := p.composed && p.advertiseDeclSeq == goal.txn.seq
-	wasPruned := goal.pruned
-	err := p.withdrawBeforePruneLocked()
-	if err == nil && !p.inputLost() {
-		err = p.writeForwardingLocked(goal)
-	}
-	if p.inputLost() {
-		return errInputLostDuringMove
-	}
-	if err != nil {
-		if current && goal.pruned && !wasPruned && p.advertise != nil {
-			_, withdrawErr := p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
-			err = errors.Join(err, withdrawErr)
-		}
-		p.mu.Lock()
-		if p.currentRevisionLocked(goal.txn) {
-			p.outputFailure = err.Error()
-		}
-		waiting := int(p.waiting.Load())
-		p.mu.Unlock()
-		return &RoutesWaitingError{Declared: len(goal.desired.routes), Waiting: waiting, Err: err}
-	}
-	goal.done = true
+func (p *PluginOps) forwardingAppliedLocked(goal *forwardingGoal) {
 	if !p.inheritedGoal() {
 		p.keptServices = nil
 	} else {
@@ -265,11 +198,9 @@ func (p *PluginOps) finishForwardingLocked() error {
 		p.outputFailure = ""
 	}
 	p.mu.Unlock()
-	if !current || p.advertise == nil {
-		return nil
+	if p.composed && p.advertiseDeclSeq == goal.txn.seq {
+		p.markRoutesReplayed()
 	}
-	p.markRoutesReplayed()
-	return p.applyStandingRoutesLocked()
 }
 
 func (goal *forwardingGoal) notePrune(old *outputGroup) {
@@ -332,7 +263,7 @@ func (p *PluginOps) remainingQuota(services int) int {
 }
 func (p *PluginOps) headendQuota() int {
 	n := p.serviceEntries
-	if p.forward != nil && !p.forward.done && !p.forward.abandoned {
+	if p.forwardPending.Load() {
 		n = max(n, p.forward.desired.serviceCount)
 	}
 	return p.remainingQuota(n)
@@ -342,7 +273,7 @@ func (p *PluginOps) headendQuota() int {
 // part of its forwarding has reached the maps.
 func (p *PluginOps) checkReservedLocked(g *groupTxn) error {
 	goal := p.forward
-	if goal == nil || goal.done || goal.abandoned {
+	if !p.forwardPending.Load() {
 		return nil
 	}
 	for o := range g.claimed {
@@ -371,30 +302,27 @@ func (p *PluginOps) refreshForwardingLocked() error {
 		return nil
 	}
 	raw := goal.txn.composition
-	if goal.done && len(raw.MupUplinks)+len(raw.ForwardingHeadends) == 0 {
+	if !p.forwardPending.Load() && len(raw.MupUplinks)+len(raw.ForwardingHeadends) == 0 {
 		return nil
 	}
 	d, err := p.normalizeForwarding(raw)
 	if err != nil {
-		goal.done = false
 		p.forwardPending.Store(true)
 		return err
 	}
 	old := goal.desired
 	d.routes = old.routes
-	if reflect.DeepEqual(old, d) && (goal.done || !p.inheritedGoal()) {
-		if goal.done {
-			return nil
-		}
-		return p.finishForwardingLocked()
+	if reflect.DeepEqual(old, d) && (!p.forwardPending.Load() || !p.inheritedGoal()) {
+		return nil
 	}
 	next := &forwardingGoal{txn: goal.txn, desired: d, pruned: goal.pruned}
 	if err = p.checkForwardingLocked(next); err != nil {
+		p.forwardPending.Store(true)
 		return err
 	}
 	p.forward = next
 	p.forwardPending.Store(true)
-	return p.finishForwardingLocked()
+	return nil
 }
 
 // A partial service write or a restored inventory invalidates the count.

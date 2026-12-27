@@ -738,7 +738,7 @@ func (g *Guard) checkAdvertiseSet(routes []AdvertisedRoute) error {
 // the plugin asking for something it may not have.
 func (g *Guard) trimToVRFCaps(routes []AdvertisedRoute) ([]AdvertisedRoute, []AdvertisedRoute) {
 	var capped []AdvertisedRoute
-	if g == nil || g.bindings == nil || len(routes) == 0 {
+	if g == nil || g.bindings == nil || len(routes) == 0 || g.checkAdvertiseSet(routes) == nil {
 		return routes, nil
 	}
 	// Stable across calls so a repeated reconcile keeps the same routes

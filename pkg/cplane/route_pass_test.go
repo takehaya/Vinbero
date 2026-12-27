@@ -5,40 +5,26 @@ import (
 	"time"
 
 	"github.com/takehaya/vinbero/pkg/bgp"
-	"github.com/takehaya/vinbero/pkg/vrfbgp"
 )
 
-type bindingReads struct {
-	VRFBindingSource
-	reads map[string]int
-}
-
-func (b bindingReads) Get(name string) (vrfbgp.Binding, bool) {
-	b.reads[name]++
-	return b.VRFBindingSource.Get(name)
-}
-
-func TestBindingEditResolvesOnlyThatVRF(t *testing.T) {
+func TestBindingEditKeepsTheOtherVRF(t *testing.T) {
 	p, set, bindings := twoVRFOps(t)
-	reads := bindingReads{bindings, map[string]int{}}
-	p.guard.bindings = reads
+
 	if err := declareAdvertise(t, p, declaredVPNRoute("10.7.0.0/24"), routeInB("10.8.0.0/24")); err != nil {
 		t.Fatal(err)
 	}
-	clear(reads.reads)
+
 	bindings.remove(testVRF)
 	if _, err := p.ReconcileAdvertised(t.Context(), testVRF); err != nil {
 		t.Fatal(err)
 	}
-	if reads.reads["vpn-b"] != 0 || set.LiveCount(ownerA) != 1 {
-		t.Fatalf("reads %v, live %v", reads.reads, set.LiveRoutes(ownerA))
+	if set.LiveCount(ownerA) != 1 {
+		t.Fatalf("live %v", set.LiveRoutes(ownerA))
 	}
 }
 
-func TestLeaseReleaseWakesOnlyTheWaitingRoute(t *testing.T) {
-	p, set, bindings := twoVRFOps(t)
-	reads := bindingReads{bindings, map[string]int{}}
-	p.guard.bindings = reads
+func TestLeaseReleaseWakesTheOwner(t *testing.T) {
+	p, set, _ := twoVRFOps(t)
 	p.routeWake = make(chan struct{}, 1)
 	r := AdvertisedRoute{Family: bgp.FamilyVPNv4, RD: testRD, VRF: testVRF, Prefix: "10.7.0.0/24"}
 	if err := set.leases.Acquire(LeaseAdvertise, r.key(), ownerB); err != nil {
@@ -47,7 +33,7 @@ func TestLeaseReleaseWakesOnlyTheWaitingRoute(t *testing.T) {
 	if err := declareAdvertise(t, p, declaredVPNRoute(r.Prefix), routeInB("10.8.0.0/24")); !acceptedWaiting(err) {
 		t.Fatalf("commit: %v", err)
 	}
-	clear(reads.reads)
+
 	set.leases.ReleaseOwner(ownerB)
 	select {
 	case <-p.routeWake:
@@ -55,8 +41,8 @@ func TestLeaseReleaseWakesOnlyTheWaitingRoute(t *testing.T) {
 		t.Fatal("no lease notification")
 	}
 	p.RetryPending()
-	if reads.reads["vpn-b"] != 0 || set.LiveCount(ownerA) != 2 || p.PendingDeclarations() != 0 {
-		t.Fatalf("reads %v, live %v, pending %d", reads.reads, set.LiveRoutes(ownerA), p.PendingDeclarations())
+	if set.LiveCount(ownerA) != 2 || p.PendingDeclarations() != 0 {
+		t.Fatalf("live %v, pending %d", set.LiveRoutes(ownerA), p.PendingDeclarations())
 	}
 }
 

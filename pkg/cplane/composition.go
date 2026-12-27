@@ -704,7 +704,7 @@ func (p *PluginOps) waitingCompositionLocked() *applyTxn {
 			return t
 		}
 	}
-	if p.forward != nil && !p.forward.done && !p.forward.abandoned {
+	if p.forwardPending.Load() {
 		return p.forward.txn
 	}
 	return nil

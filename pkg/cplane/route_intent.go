@@ -1,10 +1,8 @@
 package cplane
 
 import (
-	"maps"
-	"slices"
-	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
@@ -14,10 +12,10 @@ import (
 // and status also run under different generations' own locks, so they
 // must not depend on any one PluginOps.mu.
 type routeIntent struct {
-	order          atomic.Uint64
-	clearOrder     atomic.Uint64
-	edits          routeEdits
-	retryRoutes    atomic.Bool
+	order      atomic.Uint64
+	clearOrder atomic.Uint64
+	edits      routeEdits
+
 	forwardPending atomic.Bool
 	waiting        atomic.Int64
 	suppressed     atomic.Int64
@@ -29,7 +27,9 @@ type routeIntent struct {
 
 	forward             *forwardingGoal
 	composed            bool
-	index               *routeIndex
+	delays              map[string]routeDelay
+	unwatch             []func()
+	backoff             time.Duration
 	advertiseDecl       []AdvertisedRoute
 	advertiseDeclSeq    uint64
 	advertiseSIDBound   map[string]struct{}
@@ -51,47 +51,32 @@ func (a *AdvertiseSet) intent(owner bpf.OwnerTag) *routeIntent {
 	return a.intents[owner]
 }
 
-// The manager records an edit while it still has the registration under
-// its lock. Whichever generation next holds the owner consumes the edit.
-// This lock is a leaf. No scope checks or session calls run under it.
-type routeEdits struct {
-	mu   sync.Mutex
-	all  bool
-	vrfs map[string]bool
-}
+// An immediate edit wins over a retry deadline. Consume an edit only
+// after taking applyMu. A new mark during a pass survives its completion.
+// Negative values distinguish binding edits from a full host refresh.
+type routeEdits struct{ next atomic.Int64 }
 
 func (e *routeEdits) mark(vrfs []string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	if len(vrfs) == 0 {
-		e.all = true
-	}
-	if e.all {
+		e.next.Store(-2)
 		return
 	}
-	if e.vrfs == nil {
-		e.vrfs = map[string]bool{}
-	}
-	for _, name := range vrfs {
-		e.vrfs[name] = true
+	for {
+		n := e.next.Load()
+		if n < 0 || e.next.CompareAndSwap(n, -1) {
+			return
+		}
 	}
 }
-
-func (e *routeEdits) pending() bool {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.all || len(e.vrfs) > 0
-}
-
-func (e *routeEdits) take() ([]string, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	vrfs, all := e.vrfs, e.all
-	e.vrfs, e.all = nil, false
-	if all {
-		return nil, true
+func (e *routeEdits) pending() bool   { return e.next.Load() < 0 }
+func (e *routeEdits) scheduled() bool { return e.next.Load() != 0 }
+func (e *routeEdits) retry(at int64) {
+	for {
+		n := e.next.Load()
+		if n < 0 || e.next.CompareAndSwap(n, at) {
+			return
+		}
 	}
-	return slices.Sorted(maps.Keys(vrfs)), len(vrfs) > 0
 }
 
 // The manager serializes registration and removal. After a failed build

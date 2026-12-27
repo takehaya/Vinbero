@@ -4,6 +4,7 @@ package ownership
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/takehaya/vinbero/pkg/bpf"
 )
@@ -196,40 +197,29 @@ func (l *Leases) KeysOf(kind LeaseKind, owner bpf.OwnerTag) []string {
 // Notifications coalesces releases for a single consumer. Release never
 // calls the consumer or waits for the consumer's worker.
 type Notifications struct {
-	mu   sync.Mutex
-	keys map[string]bool
-	Wake chan<- struct{}
+	released atomic.Bool
+	wake     chan<- struct{}
 }
 
-func (n *Notifications) add(key string) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.keys == nil {
-		n.keys = map[string]bool{}
-	}
-	n.keys[key] = true
+func (n *Notifications) add() {
+	n.released.Store(true)
 	select {
-	case n.Wake <- struct{}{}:
+	case n.wake <- struct{}{}:
 	default:
 	}
 }
 
-// Take returns the keys released since the previous call.
-func (n *Notifications) Take() map[string]bool {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	keys := n.keys
-	n.keys = nil
-	return keys
-}
+// Take consumes one or more releases.
+func (n *Notifications) Take() bool { return n.released.Swap(false) }
 
 // WatchRelease registers a one-shot watch. Checking the holder under
 // the release lock also covers a release just before registration.
-func (l *Leases) WatchRelease(kind LeaseKind, key string, owner bpf.OwnerTag, n *Notifications) func() {
+func (l *Leases) WatchRelease(kind LeaseKind, key string, owner bpf.OwnerTag, n *Notifications, wake chan<- struct{}) func() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	n.wake = wake
 	if held := l.held[kind][key]; held == "" || held == owner {
-		n.add(key)
+		n.add()
 		return func() {}
 	}
 	if l.waiters == nil {
@@ -255,7 +245,7 @@ func (l *Leases) WatchRelease(kind LeaseKind, key string, owner bpf.OwnerTag, n 
 
 func (l *Leases) wakeLocked(kind LeaseKind, key string) {
 	for n := range l.waiters[kind][key] {
-		n.add(key)
+		n.add()
 	}
 	delete(l.waiters[kind], key)
 }

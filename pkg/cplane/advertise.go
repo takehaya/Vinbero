@@ -194,37 +194,36 @@ func (a *AdvertiseSet) WithdrawExcept(ctx context.Context, owner bpf.OwnerTag, k
 }
 
 func (a *AdvertiseSet) withdrawKeys(ctx context.Context, owner bpf.OwnerTag, stale []string) (int, []AdvertisedRoute, error) {
-	a.mu.Lock()
-	current := a.live[owner]
-	a.mu.Unlock()
-	if len(stale) == 0 {
-		return 0, nil, nil
-	}
 	sort.Strings(stale)
-	adv := a.advertiserFor(owner)
-	withdrawn := 0
-	var (
-		left []AdvertisedRoute
-		errs []error
-	)
+	var left []AdvertisedRoute
+	var errs []error
 	for _, k := range stale {
-		a.mu.Lock()
-		route := current[k]
-		a.mu.Unlock()
-		if err := adv.Withdraw(ctx, route.routeKey()); err != nil {
-			left = append(left, route)
-			errs = append(errs, fmt.Errorf("advertise: withdraw %s %s: %w", route.Family, route.Prefix, err))
+		r, ok := a.liveRoute(owner, k)
+		if !ok {
 			continue
 		}
-		a.mu.Lock()
-		delete(current, k)
-		a.mu.Unlock()
-		if a.leases != nil {
-			a.leases.Release(LeaseAdvertise, k, owner)
+		if err := a.withdrawOne(ctx, owner, k, r); err != nil {
+			left = append(left, r)
+			errs = append(errs, err)
 		}
-		withdrawn++
 	}
-	return withdrawn, left, errors.Join(errs...)
+	return len(stale) - len(left), left, errors.Join(errs...)
+}
+
+// Keep the route and lease together until the speaker confirms removal.
+func (a *AdvertiseSet) withdrawOne(ctx context.Context, owner bpf.OwnerTag, k string, r AdvertisedRoute) error {
+	if adv := a.advertiserFor(owner); adv != nil {
+		if err := adv.Withdraw(ctx, r.routeKey()); err != nil {
+			return fmt.Errorf("advertise: withdraw %s %s (key %q): %w", r.Family, r.Prefix, k, err)
+		}
+	}
+	a.mu.Lock()
+	delete(a.live[owner], k)
+	a.mu.Unlock()
+	if a.leases != nil {
+		a.leases.Release(LeaseAdvertise, k, owner)
+	}
+	return nil
 }
 
 // advertiseOne leases and advertises one route of owner and records it,
@@ -309,42 +308,13 @@ func (a *AdvertiseSet) withdrawMatching(ctx context.Context, owner bpf.OwnerTag,
 		}
 	}
 	a.mu.Unlock()
-	sort.Strings(keys)
-
-	var firstErr error
-	for _, k := range keys {
-		a.mu.Lock()
-		route, ok := current[k]
-		a.mu.Unlock()
-		if !ok {
-			continue
-		}
-		if adv := a.advertiserFor(owner); adv != nil {
-			if err := adv.Withdraw(ctx, route.routeKey()); err != nil {
-				// Still advertised, so it is still this owner's. Forgetting
-				// it here would leave a route on the wire that nothing
-				// tracks, with the state behind it about to be removed --
-				// a blackhole -- and would free the lease for another
-				// plugin to originate the same NLRI over the top of it.
-				if firstErr == nil {
-					firstErr = fmt.Errorf("advertise: withdraw %s %s: %w", route.Family, route.Prefix, err)
-				}
-				continue
-			}
-		}
-		a.mu.Lock()
-		delete(current, k)
-		a.mu.Unlock()
-		if a.leases != nil {
-			a.leases.Release(LeaseAdvertise, k, owner)
-		}
-	}
+	_, _, err := a.withdrawKeys(ctx, owner, keys)
 	a.mu.Lock()
 	if len(current) == 0 {
 		delete(a.live, owner)
 	}
 	a.mu.Unlock()
-	return firstErr
+	return err
 }
 
 // WithdrawalOwed reports whether the cleared declaration still has live routes.
@@ -359,6 +329,12 @@ func (a *AdvertiseSet) WithdrawalOwed(owner bpf.OwnerTag) bool {
 // declaration has. It is what lets the host re-state an owner's own set
 // when its scope narrows.
 func (a *AdvertiseSet) LiveRoutes(owner bpf.OwnerTag) []AdvertisedRoute {
+	out := a.routes(owner)
+	sort.Slice(out, func(i, j int) bool { return out[i].key() < out[j].key() })
+	return out
+}
+
+func (a *AdvertiseSet) routes(owner bpf.OwnerTag) []AdvertisedRoute {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	current := a.live[owner]
@@ -366,7 +342,7 @@ func (a *AdvertiseSet) LiveRoutes(owner bpf.OwnerTag) []AdvertisedRoute {
 	for _, r := range current {
 		out = append(out, r)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].key() < out[j].key() })
+
 	return out
 }
 

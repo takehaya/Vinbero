@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"time"
 
 	"go.uber.org/zap"
 
@@ -70,9 +71,10 @@ func (p *PluginOps) checkAdvertiseDeclLocked(routes []AdvertisedRoute) error {
 	if p.guard == nil {
 		return errors.New("advertise: this plugin has no scope, so it may not originate routes")
 	}
+	owned := p.sidSnapshot()
 	seen := make(map[string]struct{}, len(routes))
 	for _, r := range routes {
-		if err := p.checkAdvertisedRouteLocked(r); err != nil {
+		if err := p.checkRouteLocked(r, owned); err != nil {
 			return err
 		}
 		id := r.id()
@@ -84,9 +86,8 @@ func (p *PluginOps) checkAdvertiseDeclLocked(routes []AdvertisedRoute) error {
 	return p.guard.checkAdvertiseSet(routes)
 }
 
-// checkAdvertisedRouteLocked is the part of checkAdvertiseDeclLocked for one
-// route. Called with applyMu held.
-func (p *PluginOps) checkAdvertisedRouteLocked(r AdvertisedRoute) error {
+// Check the plugin's claims against the SID snapshot for this declaration.
+func (p *PluginOps) checkRouteLocked(r AdvertisedRoute, owned sidLayouts) error {
 	if err := p.guard.scope.CheckAdvertised(r); err != nil {
 		return err
 	}
@@ -100,7 +101,7 @@ func (p *PluginOps) checkAdvertisedRouteLocked(r AdvertisedRoute) error {
 		if err != nil {
 			return err
 		}
-		if _, flavor, ok := p.localSIDs.sidLayout(p.owner, sid); ok && flavor == CSIDFlavorNext {
+		if owned[sid].flavor == CSIDFlavorNext {
 			if err := CheckNextSIDBehavior(r, p.behaviors); err != nil {
 				return err
 			}
@@ -139,18 +140,19 @@ func (p *PluginOps) holdAdvertiseDeclLocked(routes []AdvertisedRoute, seq uint64
 	if seq != p.advertiseDeclSeq || !p.advertiseDeclHeld.Load() {
 		p.advertiseSIDBound = nil
 	}
-	p.resetIndexLocked()
+	p.stopWatchingLocked()
 	p.advertiseDecl = append([]AdvertisedRoute(nil), routes...)
 	p.advertiseDeclHeld.Store(true)
 	p.advertiseDeclSeq = seq
-	p.retryRoutes.Store(false)
+	p.edits.retry(0)
 }
 
 // Clearing the owner invalidates even work already taken for retry.
 // Called with applyMu held before the first withdrawal.
 func (p *PluginOps) forgetAdvertiseDeclLocked() {
 	p.advertiseSIDBound = nil
-	p.resetIndexLocked()
+	p.stopWatchingLocked()
+	p.delays = nil
 	p.advertiseDecl = nil
 	p.advertiseDeclHeld.Store(false)
 	p.mu.Lock()
@@ -163,7 +165,7 @@ func (p *PluginOps) forgetAdvertiseDeclLocked() {
 	p.advertiseDeclSeq = clearAt
 	p.composed = false
 	p.advertiseWaitReason = nil
-	p.retryRoutes.Store(false)
+	p.edits.retry(0)
 	p.waiting.Store(0)
 	p.suppressed.Store(0)
 }
@@ -203,115 +205,50 @@ func (p *PluginOps) filterRoutesLocked(keep func(AdvertisedRoute) bool) {
 	if !p.advertiseDeclHeld.Load() {
 		return
 	}
-	kept := p.advertiseDecl[:0:0]
+	kept := p.advertiseDecl[:0]
 	for _, r := range p.advertiseDecl {
 		if keep(r) {
 			kept = append(kept, r)
 		}
 	}
 	if len(kept) != len(p.advertiseDecl) {
-		p.resetIndexLocked()
+		p.edits.retry(1)
 	}
+	clear(p.advertiseDecl[len(kept):])
 	p.advertiseDecl = kept
 }
 
-// reconcileBindingAdvertisedLocked is reconcileAdvertisedLocked for a
-// binding edit: a failure leaves the re-derivation owed to RetryPending, as
-// the routes a failed RD move withdrew would otherwise stay off the wire
-// until the plugin declared again. Routes still live and not declared in
-// this instance (one inherited from the generation it replaced) are taken as
-// the declaration, so they are re-derived the same way. Called with applyMu
-// held.
 func (p *PluginOps) reconcileBindingAdvertisedLocked(ctx context.Context) (int, error) {
-	if p.advertise == nil {
-		return 0, nil
-	}
-	if p.newerAdvertiseHeldLocked() {
-		// A newer ADVERTISE declaration is still to be applied -- held
-		// for retry after the host refused it at the publication -- and
-		// may leave out what the kept one declares: the edit only takes
-		// away what the bindings refuse or moved until it applies, which
-		// re-derives it.
-		// The edit stays owed, so the kept declaration is re-derived in
-		// full if the held one goes without applying (a newer commit or a
-		// restart drops it).
-		n, err := p.reconcileAdvertisedLocked(ctx, withdrawInvalid)
-		p.retryRoutes.Store(true)
-		return n, err
-	}
-	// Routes a rebuild still owes withdrawing are not the plugin's to keep,
-	// nor to take for a declaration: they go first.
-	if err := p.payRebuildWithdrawLocked(); err != nil {
-		p.retryRoutes.Store(p.advertiseDeclHeld.Load())
-		return 0, err
-	}
-	if !p.advertiseDeclHeld.Load() {
-		if live := p.advertise.LiveRoutes(p.owner); len(live) > 0 {
-			p.holdAdvertiseDeclLocked(live, 0)
-
-		}
-	}
-	n, err := p.reconcileAdvertisedLocked(ctx, standingRoutes)
-	p.retryRoutes.Store(err != nil && p.advertiseDeclHeld.Load())
-	return n, err
+	return p.reconcileAdvertisedLocked(ctx, standingRoutes)
 }
 
-// retryOwnerRoutes runs a binding edit's re-derivation that failed
-// (reconcileBindingAdvertisedLocked), once the generation follows bindings
-// and the edit would not wait for a replay (bindingEditWaitsLocked).
+// The worker checks one deadline before taking the shared lock. A lease
+// release can wake the owner earlier, without changing any BGP deadline.
 func (p *PluginOps) retryOwnerRoutes() {
-	if !p.retryRoutes.Load() {
+	released := p.releases.Take()
+	if !released && !p.retryDue() {
 		return
 	}
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
-	due := p.retryRoutes.Load() && p.gen.followsBindings() && !p.bindingEditWaitsLocked()
+	follows := p.gen.followsBindings() && !p.bindingEditWaitsLocked()
 	p.mu.Unlock()
-	if !due {
+	if !follows || (!released && !p.retryDue()) {
 		return
 	}
-	// A held replacement may omit any of the old routes. Only its
-	// predecessor's scheduled withdrawals can still make progress.
-	if p.newerAdvertiseHeldLocked() && !p.withdrawalsPending() {
-		return
+	mode := retryOwner
+	if p.edits.pending() && p.edits.next.Swap(0) == -2 {
+		mode = refreshHost
 	}
-	if p.index != nil && p.index.pending() && !p.withdrawalOwed() {
-		_ = p.retryKeysLocked()
-		return
+	if _, err := p.reconcileAdvertisedLocked(context.Background(), mode); err != nil {
+		p.logger.Debug("plugin outputs still waiting", zap.Error(err))
 	}
-	if _, err := p.reconcileBindingAdvertisedLocked(context.Background()); err != nil {
-		p.logger.Debug("re-deriving a plugin's advertisements after a VRF binding change still fails",
-			zap.Error(err))
-		return
-	}
-	p.logger.Info("re-derived a plugin's advertisements after a VRF binding change that had failed")
 }
 
-// retryRebuildWithdraw repeats a rebuild's withdrawal that failed when no
-// composition was there to apply again -- the replay restated none, or a newer
-// declaration made it stale -- so nothing else would.
-func (p *PluginOps) retryRebuildWithdraw() {
-	// Looked at before applyMu first: the worker runs this before each
-	// batch, and must not wait on applyMu for nothing (a takeover holds it).
-	if !p.withdrawalOwed() {
-		return
-	}
-	p.applyMu.Lock()
-	defer p.applyMu.Unlock()
-	// The withdrawal is the owner's, so only a generation that holds it
-	// does it: not one still taking it over, whose registration can fail.
-	p.mu.Lock()
-	holds := p.gen.followsBindings()
-	p.mu.Unlock()
-	if !holds {
-		return
-	}
-	if err := p.payRebuildWithdrawLocked(); err != nil {
-		p.logger.Debug("withdrawing a plugin's routes for a VRF binding change still fails", zap.Error(err))
-		return
-	}
-	p.logger.Info("withdrew a plugin's routes for a VRF binding change that had failed")
+func (p *PluginOps) retryDue() bool {
+	n := p.edits.next.Load()
+	return n != 0 && (p.routeWake == nil || n <= time.Now().UnixNano()) || p.withdrawalOwed()
 }
 
 // A change of scope permanently drops ineligible routes. A missing
@@ -324,12 +261,13 @@ func (p *PluginOps) restrictOwnerRoutesLocked() {
 	if !p.advertiseDeclHeld.Load() {
 		return
 	}
+	owned := p.sidSnapshot()
 	liveSIDs := p.liveSIDKeys()
 	p.filterRoutesLocked(func(r AdvertisedRoute) bool {
-		if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.checkAdvertisedRouteLocked(r) != nil {
+		if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.checkRouteLocked(r, owned) != nil {
 			return false
 		}
-		if _, err := p.bindOwnedAdvertisementSID(r, p.composed); err != nil {
+		if _, err := owned.bind(r, p.composed, p.behaviors); err != nil {
 			_, wasBound := bound[unownedKey(r)]
 			_, live := liveSIDs[unownedKey(r)]
 			return !wasBound && !live
@@ -345,7 +283,7 @@ func (p *PluginOps) restrictOwnerRoutesLocked() {
 // instance advertised or declared: with the capability, inside its scope and
 // naming a SID and a behavior that are p's. What only a binding refuses is
 // allowed: a binding edit decides that. Called with applyMu held.
-func (p *PluginOps) mayAdvertise(r AdvertisedRoute) bool {
+func (p *PluginOps) mayAdvertise(r AdvertisedRoute, owned sidLayouts) bool {
 	if !p.caps.Has(wasm.CapAdvertise) || p.guard == nil || p.guard.scope.CheckAdvertised(r) != nil {
 		return false
 	}
@@ -359,27 +297,24 @@ func (p *PluginOps) mayAdvertise(r AdvertisedRoute) bool {
 			return false
 		}
 	}
-	_, err := p.bindOwnedAdvertisementSID(r, false)
+	_, err := owned.bind(r, false, p.behaviors)
 	return err == nil
 }
 
-// Recount after pruning, since the new scope may have dropped a waiting route.
+// Recount after pruning. Takeover cannot advertise until it holds the
+// owner. Only the holder will run the pass and subscribe to lease wakeups.
 func (p *PluginOps) countOwnerWaitsLocked() {
-	if p.advertiseDeclHeld.Load() && p.advertise != nil {
-		live := p.advertise.LiveRoutes(p.owner)
-		keep, capped, _, _ := p.resolveDeclaredLocked(p.advertiseDecl, standingRoutes, live)
-		p.indexRoutesLocked(keep, capped, live)
-		p.recordProgressLocked(live, live)
-		// A previous worker owned all lease watches. Recreate those on the
-		// next reconcile, even when the binding edit names only one VRF.
-		p.resetIndexLocked()
+	if !p.advertiseDeclHeld.Load() || p.advertise == nil {
+		return
 	}
+	live := p.advertise.routes(p.owner)
+	keep, capped, _, _ := p.resolveDeclaredLocked(p.advertiseDecl, p.sidSnapshot(), live)
+	winners := onePerKey(keep, live)
+	p.recordRoutesLocked(winners, len(capped)+len(keep)-len(winners))
 }
 
-// Retirement releases the old worker's lease subscriptions. Rebuild
-// them through the holder if a change or a retry still needs attention.
 func (p *PluginOps) prepareOwnerRoutes() {
-	if p.retryRoutes.Load() || p.withdrawalOwed() {
+	if p.edits.scheduled() || p.waiting.Load() > 0 || p.forwardPending.Load() || p.withdrawalOwed() {
 		p.edits.mark(nil)
 	}
 }

@@ -206,7 +206,7 @@ func TestReviewFixDrainReconcilesIndependentAdvertiseWithCachedComposition(t *te
 		ops.applyMu.Unlock()
 		t.Fatalf("applyAdvertiseTxnLocked: %v", err)
 	}
-	ops.forward = &forwardingGoal{txn: &applyTxn{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION, composition: &v1.PluginApplyChunk{}}, done: true}
+	ops.forward = &forwardingGoal{txn: &applyTxn{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION, composition: &v1.PluginApplyChunk{}}}
 	ops.applyMu.Unlock()
 
 	if len(advSet.LiveRoutes(ownerA)) != 1 {
