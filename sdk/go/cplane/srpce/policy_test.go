@@ -199,7 +199,7 @@ func TestPolicyAreaAndPrefix(t *testing.T) {
 	}
 }
 
-// Enumerate simple paths. With positive costs each shortest path is simple.
+// Enumerate simple paths. Check only loop-free forwarding choices.
 // A nil intent asks for all ordinary IGP forwarding choices.
 func referencePaths(root, dst *vertex, want *intent) [][]*edge {
 	best := ^uint64(0)
@@ -276,7 +276,7 @@ func TestRandomForwarding(t *testing.T) {
 			if r.IntN(3) != 0 {
 				adj = fmt.Sprintf("fd01::%x", j+1)
 			}
-			connect(a, b, 1+r.Uint32N(4), r.Uint32N(5), r.Uint32N(4), adj)
+			connect(a, b, r.Uint32N(5), r.Uint32N(5), r.Uint32N(4), adj)
 		}
 		want := intent{Metric: []string{"igp", "te"}[round%2], mask: r.Uint32N(3)}
 		root, dst := nodes[0], nodes[n-1]
@@ -349,4 +349,16 @@ func TestSharedSIDs(t *testing.T) {
 	check(adj.SID.String())
 	also.Local = b
 	check()
+}
+
+func TestZeroCostReturn(t *testing.T) {
+	nodes := routers(3)
+	a, b, c := nodes[0], nodes[1], nodes[2]
+	connect(a, b, 1, 1, 0, "")
+	connect(b, c, 0, 1, 0, "")
+	connect(c, b, 0, 1, 0, "")
+	i := intent{Metric: "igp"}
+	if got, _ := i.compute(nodes, a, b); !slices.Equal(got, []string{b.sid.String()}) {
+		t.Fatalf("return link is not a second path: %v", got)
+	}
 }

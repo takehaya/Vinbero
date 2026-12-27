@@ -18,11 +18,12 @@ import (
 // Controller retains one record per received path. Only the host's
 // serialized event and tick callbacks touch it.
 type Controller struct {
-	root             string
-	log              func(cplane.LogLevel, string)
-	paths            map[cplane.BGPPathKey]*gobgppath.LSPath
-	limit            int
-	ready, dirty     bool
+	root         string
+	log          func(cplane.LogLevel, string)
+	paths        map[cplane.BGPPathKey]*gobgppath.LSPath
+	limit        int
+	ready, dirty bool
+
 	client           *cplane.Client
 	intents          []intent
 	wanted, accepted []cplane.SRPolicyCandidate
@@ -122,7 +123,13 @@ func (c *Controller) Tick(_ int64) {
 	if c.dirty {
 		c.rebuild()
 	}
-	c.declare()
+	if c.pending {
+		err := c.client.ApplySRPolicies(c.wanted)
+		if cplane.Accepted(err) {
+			c.accepted = c.wanted
+			c.force, c.pending = err != nil, err != nil
+		}
+	}
 }
 
 func (c *Controller) rebuild() {
@@ -163,15 +170,16 @@ type nodeKey struct {
 	descriptor string
 }
 type vertex struct {
-	key    nodeKey
-	router string
-	edges  []edge
-	sid    netip.Addr
-	via    *edge
-	tie    bool
-	index  int
-	parent *vertex
-	cost   uint64
+	key      nodeKey
+	router   string
+	edges    []edge
+	sid      netip.Addr
+	via      *edge
+	seen     *bool
+	ordinary *intent
+	index    int
+	parent   *vertex
+	cost     uint64
 }
 type edge struct {
 	to   *vertex
@@ -245,8 +253,8 @@ func uniquePaths(paths map[cplane.BGPPathKey]*gobgppath.LSPath) map[cplane.BGPPa
 // excluded from the desired path can share an adjacency SID with it.
 func sidOwners(paths map[cplane.BGPPathKey]*gobgppath.LSPath) map[netip.Addr]*gobgppath.LSPath {
 	owners := map[netip.Addr]*gobgppath.LSPath{}
-	claim := func(sid netip.Addr, p *gobgppath.LSPath) {
-		if prev, ok := owners[sid]; ok && prev != p {
+	claim := func(sid netip.Addr, p *gobgppath.LSPath, x gobgppath.LSEndX) {
+		if prev, ok := owners[sid]; ok && prev != p && !sameAdjacency(prev, p, x) {
 			p = nil
 		}
 		owners[sid] = p
@@ -255,7 +263,7 @@ func sidOwners(paths map[cplane.BGPPathKey]*gobgppath.LSPath) map[netip.Addr]*go
 	// or a different algorithm at a second node makes it ambiguous.
 	for _, p := range paths {
 		if p.Type == bgp.LS_NLRI_TYPE_SRV6_SID {
-			claim(p.SID, p)
+			claim(p.SID, p, gobgppath.LSEndX{})
 		}
 	}
 	for _, p := range paths {
@@ -263,11 +271,7 @@ func sidOwners(paths map[cplane.BGPPathKey]*gobgppath.LSPath) map[netip.Addr]*go
 			continue
 		}
 		for _, x := range p.Attributes.EndX {
-			if sameAdjacency(owners[x.SID], p, x) {
-				owners[x.SID] = p
-			} else {
-				claim(x.SID, p)
-			}
+			claim(x.SID, p, x)
 		}
 	}
 	return owners
@@ -275,7 +279,7 @@ func sidOwners(paths map[cplane.BGPPathKey]*gobgppath.LSPath) map[netip.Addr]*go
 
 // An End.X can appear in both the node's SID NLRI and its Link attribute.
 func sameAdjacency(sid, link *gobgppath.LSPath, x gobgppath.LSEndX) bool {
-	return sid != nil && sid.Type == bgp.LS_NLRI_TYPE_SRV6_SID &&
+	return link.Type == bgp.LS_NLRI_TYPE_LINK && sid != nil && sid.Type == bgp.LS_NLRI_TYPE_SRV6_SID &&
 		sid.ProtocolID == link.ProtocolID && sid.Identifier == link.Identifier &&
 		sid.Local.Descriptor == link.Local.Descriptor && sid.Attributes.End != nil &&
 		sid.Attributes.End.Behavior == x.Behavior && sid.Attributes.End.Algorithm == x.Algorithm
@@ -308,9 +312,12 @@ func compare(a, b *vertex) int {
 // up the heap without allocating another entry in the WASM guest.
 // Return whether all reachable edges had their ordinary IGP costs.
 func shortest(nodes []*vertex, root *vertex, want *intent) bool {
+	if prev := root.ordinary; prev != nil && want != nil && prev.mask == want.mask && prev.Metric == want.Metric {
+		return true
+	}
 	ordinary := true
 	for _, v := range nodes {
-		v.parent, v.via, v.tie, v.cost = nil, nil, false, noMetric
+		v.parent, v.via, v.ordinary, v.cost = nil, nil, nil, noMetric
 	}
 	root.parent, root.cost = root, 0
 	q := queue{root}
@@ -324,23 +331,23 @@ func shortest(nodes []*vertex, root *vertex, want *intent) bool {
 				continue
 			}
 			v, d := e.to, u.cost+cost
-			if d == v.cost {
-				v.tie = true
-				if v.parent == u && v.via != nil && e.key < v.via.key {
-					v.via = e
-				}
+			if d == v.cost && v.parent == u && v.via != nil && e.key < v.via.key {
+				v.via = e
 			}
 			if d >= v.cost {
 				continue
 			}
 			fresh := v.parent == nil
-			v.parent, v.via, v.tie, v.cost = u, e, false, d
+			v.parent, v.via, v.cost = u, e, d
 			if fresh {
 				heap.Push(&q, v)
 			} else {
 				heap.Fix(&q, v.index)
 			}
 		}
+	}
+	if ordinary {
+		root.ordinary = want
 	}
 	return ordinary
 }
@@ -352,13 +359,13 @@ func (e *edge) metric(want *intent) uint64 {
 	if e.attr.AdminGroup&want.mask != 0 {
 		return noMetric
 	}
-	if want.Metric == "igp" {
-		return e.cost
+	if want.Metric == "te" {
+		if e.attr.TEMetric == nil {
+			return noMetric
+		}
+		return uint64(*e.attr.TEMetric)
 	}
-	if e.attr.TEMetric == nil {
-		return noMetric
-	}
-	return uint64(*e.attr.TEMetric)
+	return e.cost
 }
 
 type queue []*vertex

@@ -1,9 +1,11 @@
 package srpce
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,12 +44,9 @@ func (i *intent) validate(g cplane.Grants) error {
 		i.mask |= 1 << bit
 	}
 	allowedColor := slices.ContainsFunc(g.SRPolicyColors, func(raw string) bool {
-		lo, hi, span := strings.Cut(raw, "-")
-		if !span {
-			hi = lo
-		}
+		lo, hi, _ := strings.Cut(raw, "-")
 		a, _ := strconv.ParseUint(lo, 10, 32)
-		b, _ := strconv.ParseUint(hi, 10, 32)
+		b, _ := strconv.ParseUint(cmp.Or(hi, lo), 10, 32)
 		return a <= uint64(i.Color) && uint64(i.Color) <= b
 	})
 	allowedEndpoint := slices.ContainsFunc(g.SRPolicyEndpoints, func(raw string) bool {
@@ -143,7 +142,7 @@ func (i *intent) compute(nodes []*vertex, root, dst *vertex) ([]string, string) 
 			shortest(nodes, root, nil)
 		}
 		ordinary = false
-		n, sid := waypoint(path)
+		n, sid := waypoint(root, path)
 		if !sid.IsValid() {
 			return nil, "missing End or End.X SID"
 		}
@@ -153,14 +152,27 @@ func (i *intent) compute(nodes []*vertex, root, dst *vertex) ([]string, string) 
 	return list, "available"
 }
 
-// An equal-cost incoming edge at any point makes the entire remaining
-// prefix ambiguous. Compare edge identities so parallel links count too.
-func waypoint(path []*edge) (int, netip.Addr) {
+// Explore shortest alternatives before taking the desired edge. Marking
+// the prefix first prevents a zero-cost cycle from counting as a detour.
+func (v *vertex) visit(skip *edge, mark *bool) {
+	v.seen = mark
+	for j := range v.edges {
+		e := &v.edges[j]
+		if e != skip && e.cost != noMetric && e.to.seen != mark && v.cost+e.cost == e.to.cost {
+			e.to.visit(nil, mark)
+		}
+	}
+}
+
+func waypoint(root *vertex, path []*edge) (int, netip.Addr) {
 	n, sid := 1, path[0].adj
+	mark := new(bool)
 	for j, e := range path {
-		if e.to.via != e || e.to.tie {
+		root.visit(e, mark)
+		if e.to.via != e || e.to.seen == mark {
 			break
 		}
+		root = e.to
 		if e.to.sid.IsValid() {
 			n, sid = j+1, e.to.sid
 		}
@@ -181,22 +193,5 @@ func (c *Controller) compute(nodes []*vertex, root *vertex, d destinations) {
 			c.wanted = append(c.wanted, cplane.SRPolicyCandidate{Color: i.Color, Endpoint: i.Endpoint.String(), Preference: i.Preference, Segments: list})
 		}
 	}
-	// Intent order and all fields except Segments are fixed at configure.
-	c.pending = c.force || !slices.EqualFunc(c.accepted, c.wanted, func(a, b cplane.SRPolicyCandidate) bool {
-		return a.Color == b.Color && a.Endpoint == b.Endpoint && slices.Equal(a.Segments, b.Segments)
-	})
-}
-
-func (c *Controller) declare() {
-	if !c.pending {
-		return
-	}
-	err := c.client.ApplySRPolicies(c.wanted)
-	if cplane.Accepted(err) {
-		c.accepted = c.wanted
-		c.force = err != nil
-	}
-	if err == nil {
-		c.pending = false
-	}
+	c.pending = c.force || !reflect.DeepEqual(c.wanted, c.accepted)
 }
