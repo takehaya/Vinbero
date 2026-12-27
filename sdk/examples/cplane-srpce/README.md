@@ -89,7 +89,7 @@ The controller uses algorithm 0 End SIDs from SRv6 SID NLRIs.
 At each waypoint it selects the farthest node with a SID whose unique IGP shortest path follows exactly the chosen links.
 If even the next hop cannot be forced by a node SID, for example because of parallel links, it uses the chosen link's algorithm 0 End.X SID.
 The controller skips SIDs shared by multiple nodes or links and End.X SIDs marked as adjacency sets.
-The controller runs Dijkstra once per intent and at most once per waypoint, independently of the number of VPN routes.
+The controller runs Dijkstra at most once per intent and at most once per waypoint, independently of the number of VPN routes.
 It reuses the first tree if the intent leaves every reachable IGP cost unchanged.
 
 Check the candidate with preference 90 in `vinbero sr-policy list`.
@@ -99,9 +99,10 @@ With no active candidate, traffic goes straight to the service SID.
 Replay ends with a full declaration, even for an empty set.
 Live changes are batched until the next tick, which also retries refused or waiting declarations.
 
-In `BenchmarkSRPCETick`, a dirty tick averaged 56 ms natively and 595 ms in WASM over five iterations with `-race` and `GOMAXPROCS=2` on an Intel Core i9-12900K.
+In `BenchmarkSRPCETick`, a dirty tick averaged 22 ms natively and 285 ms in WASM over five iterations with `-race` and `GOMAXPROCS=2` on an Intel Core i9-12900K.
 Both fit the default 2 s call limit for this case.
 The graph had 1,000 nodes, 4,000 directed links and 50 intents with one segment each.
+All intents shared one IGP tree because their exclusions matched no links.
 The metric change left the candidates unchanged.
 The timings exclude compilation, replay and event delivery.
 More waypoints require more shortest-path runs.
