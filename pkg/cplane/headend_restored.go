@@ -105,8 +105,12 @@ func (h *headendHold) quota(q int) int {
 }
 
 func (p *PluginOps) applyHeadendSetLocked(h *headendHold, af AddressFamily, txn *applyTxn, entries []HeadendDesired) (ApplyResult, error) {
+	quota := h.quota(p.headendQuota())
+	if txn.releasing {
+		quota = -1 // passed the quota before its write failed
+	}
 	if h == nil || len(h.held[af]) == 0 {
-		return p.headend.ApplySet(p.owner, af, entries, h.quota(p.headendQuota()))
+		return p.headend.ApplySet(p.owner, af, entries, quota)
 	}
 	// DecodeHeadendEntry has already canonicalized the prefixes. Check
 	// duplicates before merging keys or ending the hold.
@@ -118,11 +122,13 @@ func (p *PluginOps) applyHeadendSetLocked(h *headendHold, af AddressFamily, txn 
 		next[d.ID()] = d
 	}
 	if txn.complete {
-		return p.releaseHeadendsLocked(h, af, txn, entries)
+		p.endHoldLocked(h, af)
+		return p.releaseHeadendsLocked(af, txn, entries, h.quota(p.headendQuota()))
 	}
 	old := h.view[af]
 	h.view[af], h.seq[af] = next, txn.seq
-	res, err := p.headend.ApplySet(p.owner, af, p.heldSetLocked(h, af), h.quota(p.headendQuota()))
+	quota = h.quota(p.headendQuota()) // the new view names other keys
+	res, err := p.headend.ApplySet(p.owner, af, p.heldSetLocked(h, af), quota)
 	if err != nil {
 		h.view[af] = old
 		if refusedForwardingAddition(err) {
@@ -147,9 +153,8 @@ func (p *PluginOps) endHoldLocked(h *headendHold, af AddressFamily) {
 
 // A failed release is the same complete declaration on the ordinary
 // pending queue. A later commit of this family supersedes it as usual.
-func (p *PluginOps) releaseHeadendsLocked(h *headendHold, af AddressFamily, txn *applyTxn, entries []HeadendDesired) (ApplyResult, error) {
-	p.endHoldLocked(h, af)
-	res, err := p.headend.ApplySet(p.owner, af, entries, h.quota(p.headendQuota()))
+func (p *PluginOps) releaseHeadendsLocked(af AddressFamily, txn *applyTxn, entries []HeadendDesired, quota int) (ApplyResult, error) {
+	res, err := p.headend.ApplySet(p.owner, af, entries, quota)
 	if err != nil && !refusedForwardingAddition(err) {
 		txn.releasing = true
 		p.holdRefused(txn)
@@ -198,7 +203,10 @@ func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
 				txn.entries = append(txn.entries, declaredHeadend{d, name})
 			}
 		}
-		if _, err := p.releaseHeadendsLocked(h, af, txn, entries); err != nil {
+		p.endHoldLocked(h, af)
+		// The plugin has been told that this set was accepted. What the
+		// hold kept in the other family must not refuse it now.
+		if _, err := p.releaseHeadendsLocked(af, txn, entries, -1); err != nil {
 			p.logger.Warn("could not apply the plugin's headends at the restart deadline", zap.Error(err))
 		}
 	}

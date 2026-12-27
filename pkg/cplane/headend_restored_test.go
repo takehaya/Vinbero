@@ -1055,3 +1055,55 @@ func TestRestoredHeadendsStoppedSuccessorInheritsDeadline(t *testing.T) {
 		})
 	}
 }
+
+// An IPv6 set accepted during the hold applies at the deadline even if
+// what the hold kept of IPv4 still fills the quota.
+func TestRestoredHeadendsDeadlineKeepsAcceptedFamily(t *testing.T) {
+	const v6 = "fd00:10::/64"
+	for _, tc := range []struct {
+		name  string
+		block func(t *testing.T, r *customRestartRig, p *plugin)
+	}{
+		{"IPv4 refused", func(t *testing.T, r *customRestartRig, p *plugin) {
+			var over *ownership.QuotaError
+			err := declareV4(p.ops, headendIn("", "10.1.0.0/24", "fd00:2::100"), headendIn("", "10.1.1.0/24", "fd00:2::101"), headendIn("", "10.1.9.0/24", "fd00:2::109"))
+			if !errors.As(err, &over) {
+				t.Fatalf("IPv4 above the quota: %v", err)
+			}
+		}},
+		{"IPv4 delete fails", func(t *testing.T, r *customRestartRig, p *plugin) {
+			r.ops.failDelete("10.1.0.0/24")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("VINBERO_CPLANE_TEST_EXAMPLE_BACKEND", BackendNative)
+			r := newCustomRestartRig(t)
+			r.quota = 4
+			r.firstRun(t)
+			old := r.ops.v4Entry(t, "10.1.0.0/24")
+			if err := r.ops.CreateHeadendV6(v6, &old, bpf.OwnerPluginBundle("custom-behavior")); err != nil {
+				t.Fatal(err)
+			}
+			m, p := r.restore(t, true)
+			setRestoredHold(p, 30*time.Second)
+			if err := putChunk(p.ops, v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6, &v1.PluginApplyChunk{HeadendEntries: []*v1.PluginHeadendEntry{
+				headendIn("", v6, "fd00:2::300"), headendIn("", "fd00:11::/64", "fd00:2::301"),
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			quietHeadendReplay(t, m, p)
+			tc.block(t, r, p)
+			setRestoredHold(p, time.Nanosecond)
+			p.ops.expireRestored()
+			r.ops.failDelete("")
+			p.ops.RetryPending()
+			entries, err := r.ops.ListHeadendV6()
+			if err != nil || len(entries) != 2 {
+				t.Fatalf("IPv6 entries: %v, %v", entries, err)
+			}
+			if sid := netip.AddrFrom16(entries[v6].Segments[0]); sid != netip.MustParseAddr("fd00:2::300") {
+				t.Fatalf("the accepted IPv6 value is lost: still %s", sid)
+			}
+		})
+	}
+}
