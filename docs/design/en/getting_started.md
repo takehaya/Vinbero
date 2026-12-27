@@ -57,6 +57,8 @@ sudo ./out/bin/vinberod -c vinbero.yml
 
 The `vinbero` CLI takes the server URL from `--server` (short form `-s`) or from the `VINBERO_SERVER` environment variable. The examples below assume `http://localhost:8080`.
 
+Use one spelling of each flag. For example, if you supply both `-s` and `--server`, the CLI offers no completions on Tab and reports a usage error when you run the command.
+
 ```bash
 export VINBERO_SERVER=http://localhost:8080
 # or pass vinbero -s http://localhost:8080 ... on every command

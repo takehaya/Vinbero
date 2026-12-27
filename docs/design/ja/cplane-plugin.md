@@ -2620,6 +2620,8 @@ vinbero plugin cplane unregister --name route-audit
 native は daemon で既定で許可され、`settings.cplane_plugins.native_enabled: false` で無効化できます。
 全 example の自動起動は行わず、登録時の capability、scope と claim の検査も維持します。
 
+どちらの backend でも、`--input-policy` には CLI を実行するホスト上の JSON ファイルを指定します。`read input policy` と表示されたら、ファイルのパスと読み取り権限を確認してください。この時点では CLI はまだ登録要求を送っていません。
+
 WASM のみの plugin は次のように `--wasm` で明示して追加できます。
 
 ```sh
