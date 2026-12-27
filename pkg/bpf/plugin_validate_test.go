@@ -1516,3 +1516,21 @@ func TestValidatePluginROWrites_SubprogramArgumentSurvivesBranchTarget(t *testin
 		t.Fatalf("an RO argument must be followed past a branch target, got: %v", err)
 	}
 }
+
+// A byte array has no struct name to compare. Keep the load-time size
+// check for plugins that read a shared value as bytes.
+func TestPluginSharedMapByteArray(t *testing.T) {
+	const name = "irb_policy_map"
+	spec := &ebpf.CollectionSpec{
+		Programs: map[string]*ebpf.ProgramSpec{"flow": plugin(asm.Instructions{
+			asm.LoadMapPtr(asm.R1, 0).WithReference(name),
+		})},
+		Maps: map[string]*ebpf.MapSpec{name: {
+			Name: name, Type: ebpf.Array, KeySize: 4, ValueSize: 4, MaxEntries: 1,
+			Value: &btf.Array{Nelems: 4, Type: &btf.Int{Size: 1}},
+		}},
+	}
+	if _, err := ValidatePluginCollection(spec, "flow", roSet()); err != nil {
+		t.Fatal(err)
+	}
+}

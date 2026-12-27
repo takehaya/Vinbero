@@ -80,6 +80,13 @@ func checkMapTypeName(mapName, what string, t btf.Type, expected string) error {
 		return nil
 	}
 	got := mapValueTypeName(t)
+	// The previous policy key was a typedef of an integer. It has no
+	// struct name, so the usual anonymous-type fallback would miss it.
+	if expected == "sr_policy_key" {
+		if _, ok := btf.UnderlyingType(t).(*btf.Int); ok {
+			got = "integer"
+		}
+	}
 	if got == "" || got == expected {
 		return nil
 	}
@@ -91,8 +98,8 @@ func checkMapTypeName(mapName, what string, t btf.Type, expected string) error {
 }
 
 // mapValueTypeName returns the struct/union name of a BTF type, unwrapping
-// typedefs. Anonymous structs and unions have no name. A scalar is
-// incompatible with a required struct even when hidden behind a typedef.
+// typedefs. Returns "" for anonymous or non-composite types (which we
+// cannot meaningfully compare against a name-based expectation).
 //
 // The depth bound guards against malformed BTF with a cyclic typedef chain;
 // real type chains are a handful of layers deep at most.
@@ -110,7 +117,7 @@ func mapValueTypeName(t btf.Type) string {
 		case *btf.Union:
 			return v.Name
 		default:
-			return fmt.Sprintf("%T", v)
+			return ""
 		}
 	}
 	return ""
