@@ -2,8 +2,7 @@ package server
 
 import (
 	"context"
-	stdmaps "maps"
-	"slices"
+	"errors"
 
 	"connectrpc.com/connect"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
@@ -20,20 +19,21 @@ func (s *PluginServer) CplanePluginPublications(_ context.Context, req *connect.
 	if err := bpf.ValidatePluginBundleName(name); err != nil {
 		return connect.NewError(connect.CodeInvalidArgument, err)
 	}
-	state, values := s.cplane.Publications(name)
-	keys := slices.Sorted(stdmaps.Keys(values))
-	for {
-		page := &v1.CplanePluginPublicationsResponse{State: state}
-		n := min(len(keys), 128)
-		for _, k := range keys[:n] {
-			page.Publications = append(page.Publications, &v1.PluginPublication{Key: []byte(k), Value: []byte(values[k])})
-		}
-		if err := stream.Send(page); err != nil {
-			return err
-		}
-		keys = keys[n:]
-		if len(keys) == 0 {
-			return nil
-		}
+	active := s.publicationStreams.Add(1)
+	defer s.publicationStreams.Add(-1)
+	if active > 8 {
+		return connect.NewError(connect.CodeResourceExhausted, errors.New("too many publication streams"))
 	}
+	state, values := s.cplane.Publications(name)
+	page := &v1.CplanePluginPublicationsResponse{State: state}
+	for k, v := range values {
+		if len(page.Publications) == 128 {
+			if err := stream.Send(page); err != nil {
+				return err
+			}
+			page = &v1.CplanePluginPublicationsResponse{State: state}
+		}
+		page.Publications = append(page.Publications, &v1.PluginPublication{Key: []byte(k), Value: []byte(v)})
+	}
+	return stream.Send(page)
 }

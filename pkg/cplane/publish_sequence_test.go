@@ -215,7 +215,7 @@ func publicationSequence(t *testing.T, seed int) {
 		held = nil
 	}
 	check := func() {
-		got, values := m.Publications("w")
+		got, values := m.publicationMap("w")
 		if got != state || !maps.Equal(rows, values) {
 			fail("publisher %s %q want %s %q", got, values, state, rows)
 		}

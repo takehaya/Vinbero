@@ -904,7 +904,9 @@ Split independent entries across requests.
 `BgpDefinedSetPut` and `BgpPolicyPut` replace whole sets and policies, and `BatchModifyRouteTargets` applies all operations together, so each must fit in one request.
 
 These read deadlines include `/health` and `/metrics`.
-Handler execution and client reads have no time limit.
+For `CplanePluginPublications`, the server allows up to eight concurrent streams and sets a 60-second write deadline for the entire response.
+An additional stream gets `resource_exhausted`.
+Other RPCs have no time limit on handler execution or client reads.
 
 | Deadline | Applies to |
 |---|---|

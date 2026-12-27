@@ -3,6 +3,7 @@ package cplane
 import (
 	"context"
 	"fmt"
+	"maps"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -16,6 +17,11 @@ import (
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
 )
+
+func (m *Manager) publicationMap(name string) (string, map[string]string) {
+	state, pairs := m.Publications(name)
+	return state, maps.Collect(pairs)
+}
 
 func publicationReg(name string) Registration {
 	return Registration{Name: name, Backend: BackendNative, NativeID: "bgp-observer", Capabilities: wasm.Capabilities{wasm.CapPublish: {}}}
@@ -45,7 +51,7 @@ func TestPublishAtomic(t *testing.T) {
 	p := policyRegister(t, m, r)
 	check := func(state string, n int) {
 		t.Helper()
-		got, set := m.Publications(r.Name)
+		got, set := m.publicationMap(r.Name)
 		if got != state || len(set) != n {
 			t.Fatalf("got %s/%d, want %s/%d", got, len(set), state, n)
 		}
@@ -61,12 +67,18 @@ func TestPublishAtomic(t *testing.T) {
 		}
 		check("current", 1)
 	}
-	_, set := m.Publications(r.Name)
+	_, set := m.publicationMap(r.Name)
 	if set["\xff"] != "\x00\x1b" {
 		t.Fatal(set)
 	}
-	clear(set)
-	check("current", 1)
+	_, snapshot := m.Publications(r.Name)
+	if err := publishValues(p); err != nil {
+		t.Fatal(err)
+	}
+	if !maps.Equal(maps.Collect(snapshot), set) {
+		t.Fatal("replacement changed previous snapshot")
+	}
+	check("current", 0)
 	if err := ValidateChunk(policyKind, &v1.PluginApplyChunk{Publications: []*v1.PluginPublication{v}}); err == nil {
 		t.Fatal("mixed kinds")
 	}
@@ -130,7 +142,7 @@ func TestPublishTakeover(t *testing.T) {
 	if err := p.failInputSparing("trap"); err != nil {
 		t.Fatal(err)
 	}
-	if state, values := m.Publications(r.Name); state != "stale" || len(values) != 1 {
+	if state, values := m.publicationMap(r.Name); state != "stale" || len(values) != 1 {
 		t.Fatalf("trap: %s %v", state, values)
 	}
 	policyRegister(t, m, r)
@@ -146,19 +158,19 @@ func TestPublishTakeover(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.publications.expire(r.Name, inherited)
-	if state, _ := m.Publications(r.Name); state != "current" {
+	if state, _ := m.publicationMap(r.Name); state != "current" {
 		t.Fatal("late expiry removed new declaration")
 	}
 	if err := p.failInput("lost"); err != nil {
 		t.Fatal(err)
 	}
-	if state, values := m.Publications(r.Name); state != "pending" || len(values) != 0 {
+	if state, values := m.publicationMap(r.Name); state != "pending" || len(values) != 0 {
 		t.Fatal("input loss retained values")
 	}
 	if err := m.Unregister(t.Context(), r.Name); err != nil {
 		t.Fatal(err)
 	}
-	if state, _ := m.Publications(r.Name); state != "absent" {
+	if state, _ := m.publicationMap(r.Name); state != "absent" {
 		t.Fatal(state)
 	}
 }
@@ -182,7 +194,7 @@ func TestPublishExampleParity(t *testing.T) {
 			waitDelivered(t, m, "reader")
 			waitDelivered(t, m, "source")
 			for _, name := range []string{"reader", "source"} {
-				state, values := m.Publications(name)
+				state, values := m.publicationMap(name)
 				if state != "current" || values["paths"] != "0" {
 					t.Fatalf("%s: %s %+v", name, state, values)
 				}
@@ -240,7 +252,7 @@ func TestPublishInputLossAfterTrap(t *testing.T) {
 	if err := p.failInput("lost"); err != nil {
 		t.Fatal(err)
 	}
-	if state, v := m.Publications(r.Name); state != "pending" || len(v) > 0 {
+	if state, v := m.publicationMap(r.Name); state != "pending" || len(v) > 0 {
 		t.Fatal(state, v)
 	}
 }
@@ -254,7 +266,7 @@ type refuseRestoringWriter struct {
 func (r *refuseRestoringWriter) Replace(name string, behaviors []uint16) error {
 	if name == "writer" {
 		if r.during == "" {
-			r.during, _ = r.host.Publications(name)
+			r.during, _ = r.host.publicationMap(name)
 		}
 		return fmt.Errorf("writer cannot start")
 	}
@@ -309,7 +321,7 @@ func TestPublishRestartAndGrants(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitDelivered(t, host, reader.Name)
-		if after, _ := host.Publications(r.Name); claims.during != "pending" || after != "absent" {
+		if after, _ := host.publicationMap(r.Name); claims.during != "pending" || after != "absent" {
 			t.Fatalf("publisher during restore %q, after refusal %q", claims.during, after)
 		}
 	})
@@ -318,7 +330,7 @@ func TestPublishRestartAndGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitDelivered(t, fresh, reader.Name)
-	if got, values := fresh.Publications(r.Name); got != "pending" || len(values) > 0 {
+	if got, values := fresh.publicationMap(r.Name); got != "pending" || len(values) > 0 {
 		t.Fatal(got, values)
 	}
 	st, ok := fresh.StatsFor(reader.Name)

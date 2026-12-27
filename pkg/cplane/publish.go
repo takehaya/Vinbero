@@ -2,7 +2,9 @@ package cplane
 
 import (
 	"fmt"
+	"iter"
 	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -92,11 +94,16 @@ func (b *publicationBook) get(name string) *publicationSnapshot {
 	return absent
 }
 
-// Publications returns one snapshot. The caller owns the map. Both strings
-// in each pair contain arbitrary bytes.
-func (m *Manager) Publications(name string) (string, map[string]string) {
+// Publications iterates one immutable snapshot in byte order by key.
+func (m *Manager) Publications(name string) (string, iter.Seq2[string, string]) {
 	s := m.publications.get(name)
-	return s.state, maps.Clone(s.values)
+	return s.state, func(yield func(string, string) bool) {
+		for _, k := range slices.Sorted(maps.Keys(s.values)) {
+			if !yield(k, s.values[k]) {
+				return
+			}
+		}
+	}
 }
 
 func (b *publicationBook) replaceLocked(name string, next *publicationSnapshot) {

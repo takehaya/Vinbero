@@ -908,7 +908,9 @@ RPC の要求は圧縮時も展開後も 16 MiB までです。
 集合や policy 全体を置き換える `BgpDefinedSetPut` と `BgpPolicyPut`、操作をまとめて適用する `BatchModifyRouteTargets` は分割できません。
 
 受信の制限は `/health` と `/metrics` にも適用します。
-handler の実行と client の応答読み取りに時間制限はありません。
+ただし、`CplanePluginPublications` は同時に 8 本の stream まで受け付け、応答全体の書き込み期限を 60 秒に設定します。
+8 本とも使用中なら、新しい要求には `resource_exhausted` を返します。
+ほかの RPC では、handler の実行と client の応答読み取りに時間制限はありません。
 
 | 期限 | 対象 |
 |---|---|

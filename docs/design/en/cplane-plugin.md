@@ -1328,6 +1328,8 @@ The stats columns `PUBLICATIONS` and `PUBLICATION_STATE` show the count against 
 An external collector can call `PluginService.CplanePluginPublications` with the same name.
 Each call streams one snapshot in messages of at most 128 pairs, in byte order by key.
 Even an empty snapshot has one message.
+Up to eight collectors can stream concurrently. If all slots are in use, retry later on `resource_exhausted`.
+The server has 60 seconds to write the whole response.
 Use the result only after the stream ends successfully.
 
 | State | What the reader knows |

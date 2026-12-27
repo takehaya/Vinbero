@@ -1295,6 +1295,8 @@ stats の `PUBLICATIONS` 列には件数と quota、`PUBLICATION_STATE` 列に�
 1 回の呼び出しで 1 つの snapshot が届きます。
 host は key の byte 順に、1 message あたり最大 128 組ずつ送ります。
 空の集合でも 1 message 届きます。
+同時に読み出せるのは 8 本の stream までです。`resource_exhausted` が返ったら、少し待ってから読み直してください。
+応答全体の書き込み期限は 60 秒です。
 stream が正常に終了してから結果を使ってください。
 
 | 状態 | 読み手に分かること |

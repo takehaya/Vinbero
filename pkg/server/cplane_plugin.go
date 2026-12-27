@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"sort"
 	"sync"
 	"time"
@@ -29,7 +30,7 @@ type CplaneManager interface {
 	Unregister(ctx context.Context, name string) error
 	List() []string
 	Stats() []cplane.PluginStats
-	Publications(name string) (string, map[string]string)
+	Publications(name string) (string, iter.Seq2[string, string])
 	StatsFor(name string) (cplane.PluginStats, bool)
 	// Unrestored and Forget cover the plugins the store held that would
 	// not start: they are not running, so nothing else here reports them,
