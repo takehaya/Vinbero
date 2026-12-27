@@ -1171,7 +1171,7 @@ func TestASupersededDeclarationStillLosesUnboundRoutes(t *testing.T) {
 	adv.mu.Lock()
 	adv.failWithdraw = ""
 	adv.mu.Unlock()
-	// A newer composition is committed and cannot be applied yet.
+	// The newer composition declares no routes.
 	bad := desiredComposition(2)
 	bad.ForwardingHeadends[0].Context = "ungranted"
 	if err := putComposition(p, bad); err == nil {
@@ -1364,9 +1364,34 @@ func TestAPartlyFailedDeclarationDoesNotKeepRoutesOwedWithdrawing(t *testing.T) 
 	}
 }
 
-// A re-derivation retried after a newer composition was committed only takes
-// away: a route whose withdrawal failed as it moved RD is not originated under
-// the new RD, which the composition may not declare.
+func TestBindingEditFollowsAcceptedRoutesDuringAHeldComposition(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.routeWake = make(chan struct{}, 1)
+	if err := w.commit(advertiseDecl(mRoute{mP1, mVRFA, "s1"})); err != nil {
+		t.Fatal(err)
+	}
+	w.p.beginInputReplay()
+	if err := w.commit(declCOut); err != nil {
+		t.Fatal(err)
+	}
+	w.m.publish(w.pl, nil)
+	if w.p.pending[declCOut.kind] == nil {
+		t.Fatal("missing held composition")
+	}
+	w.log.take()
+	w.setRD(mVRFA, mRDA2)
+	calls := w.log.take()
+	if got := w.wireOf(); len(got) != 1 || got[mRDA2+" "+mP1] != w.addr["s1"].String() {
+		t.Fatalf("binding edit during a refused composition: wire=%v calls=%+v", got, calls)
+	}
+	if len(calls) != 2 || calls[0].op != "withdraw" || calls[0].key != mRDA+" "+mP1 ||
+		calls[1].op != "advertise" || w.p.pending[declCOut.kind] == nil {
+		t.Fatalf("expected the path to move while the composition stayed pending: %+v", calls)
+	}
+}
+
+// Once a newer composition has replaced the accepted routes, a retry
+// cannot put an omitted path back under the new RD.
 func TestASupersededRetryDoesNotMoveARoute(t *testing.T) {
 	p, adv, bindings := strictAdvertiseOps(t)
 	if err := declareAdvertise(t, p, strictRoute("10.9.0.0/24")); err != nil {
@@ -1384,7 +1409,7 @@ func TestASupersededRetryDoesNotMoveARoute(t *testing.T) {
 	adv.mu.Lock()
 	adv.failWithdraw = ""
 	adv.mu.Unlock()
-	// A newer composition is committed and cannot be applied yet.
+	// The newer composition declares no routes.
 	if err := putComposition(p, &v1.PluginApplyChunk{DesiredRevision: 2}); err != nil {
 		t.Fatal(err)
 	}
