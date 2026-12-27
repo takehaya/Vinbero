@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -54,6 +55,7 @@ type hostFilter struct {
 	keys      map[string]bool
 	routes    map[string]map[netip.Prefix]string
 	listeners *sync.Map
+	count     *atomic.Int32
 }
 
 func (f *HostFeed) filters(grants []string, limit int) (map[string]*hostFilter, error) {
@@ -73,19 +75,19 @@ func (f *HostFeed) filters(grants []string, limit int) (map[string]*hostFilter, 
 		}
 		switch topic {
 		case "link":
-			a.listeners = &f.links
+			a.listeners, a.count = &f.links, &f.kernel
 			if f.Links == nil || !a.expandLink(key, limit) {
 				return nil, fmt.Errorf("observe %q: use a link name or narrow [0-9] pattern within max_observed_keys (%d)", g, limit)
 			}
 		case "peer":
-			a.listeners = &f.peers
+			a.listeners, a.count = &f.peers, &f.peerCount
 			addr, err := netip.ParseAddr(key)
 			if f.Peers == nil || err != nil || addr.Unmap().String() != key || len(key) > 64 {
 				return nil, fmt.Errorf("observe %q: narrow peer to peer:<neighbor-address> on a host with BGP", g)
 			}
 			a.keys[key] = true
 		case "route":
-			a.listeners = &f.routes
+			a.listeners, a.count = &f.routes, &f.kernel
 			name, raw, _ := strings.Cut(key, ":")
 			p, err := netip.ParsePrefix(raw)
 			if f.Routes == nil || f.Table == nil || name == "" || len(name) > 63 || err != nil || p.Addr().Is4In6() || p.Masked().String() != raw {
@@ -150,7 +152,15 @@ type hostView struct {
 	values     map[string][]byte
 	links      map[int]string
 	candidates map[string]map[routeID]*netlink.Route
-	byLink     map[int]map[routeMetric]bool
+	byLink     map[int]map[routeMetric]int
+	bySource   map[string]map[routeMetric]bool
+	owners     map[string]int
+	order      int
+}
+
+func newHostView() *hostView {
+	return &hostView{values: map[string][]byte{}, links: map[int]string{}, owners: map[string]int{},
+		candidates: map[string]map[routeID]*netlink.Route{}, byLink: map[int]map[routeMetric]int{}, bySource: map[string]map[routeMetric]bool{}}
 }
 
 func (v *hostView) set(key string, msg proto.Message) {
@@ -185,7 +195,7 @@ func (w *hostWatch) reload() {
 		w.journal, w.tables, w.touched = nil, nil, nil
 		w.again = false
 		w.o.mu.Unlock()
-		v := &hostView{values: map[string][]byte{}, links: map[int]string{}, candidates: map[string]map[routeID]*netlink.Route{}, byLink: map[int]map[routeMetric]bool{}}
+		v := newHostView()
 		err := w.snapshot(v)
 		w.o.mu.Lock()
 		if err == nil && !w.again && w.ctx.Err() == nil {
@@ -193,13 +203,8 @@ func (w *hostWatch) reload() {
 				apply(v)
 			}
 			for index := range w.touched {
-				if name := v.links[index]; name != "" {
-					delete(v.links, index)
-					v.set(name, nil)
-				}
-				if len(v.byLink[index]) > 0 {
-					w.again = true
-				}
+				w.link(v, &netlink.LinkAttrs{Index: index}, true)
+				w.again = w.again || len(v.byLink[index]) > 0
 			}
 		}
 		if err == nil && !w.again && w.ctx.Err() == nil {
@@ -280,11 +285,7 @@ func (m *Manager) publishAfterObservations(p *plugin, inst pluginInstance, epoch
 			t.source = w
 			o.external = append(o.external, t)
 			a.listeners.Store(w, struct{}{})
-			if name != "peer" {
-				w.feed.kernel.Add(1)
-			} else {
-				w.feed.peerCount.Add(1)
-			}
+			w.count.Add(1)
 			w.resyncLocked()
 		}
 	}
@@ -298,12 +299,7 @@ func (m *Manager) publishAfterObservations(p *plugin, inst pluginInstance, epoch
 }
 
 func (o *observations) allCompleteLocked() bool {
-	for _, t := range o.external {
-		if !t.complete {
-			return false
-		}
-	}
-	return true
+	return !slices.ContainsFunc(o.external, func(t *observationTopic) bool { return !t.complete })
 }
 
 func (o *observations) completed(name string) {
@@ -328,11 +324,7 @@ func (o *observations) stopSourcesLocked() {
 		w := t.source
 		w.cancel()
 		w.listeners.Delete(w)
-		if t.name != "peer" {
-			w.feed.kernel.Add(-1)
-		} else {
-			w.feed.peerCount.Add(-1)
-		}
+		w.count.Add(-1)
 	}
 	o.external, o.publish, o.cursor = nil, nil, 0
 }

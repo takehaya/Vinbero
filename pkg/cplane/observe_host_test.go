@@ -485,16 +485,26 @@ func TestObservedLargeFirstRoute(t *testing.T) {
 	// gateway route. Exercise the actual socket and device check.
 	f := NewHostFeed(nil)
 	o := observeForTest(nil)
-	const key = "blue:200.0.0.0/24"
-	v := &hostView{values: map[string][]byte{}, candidates: map[string]map[routeID]*netlink.Route{}, byLink: map[int]map[routeMetric]bool{}}
-	w := &hostWatch{ctx: t.Context(), o: o, view: v, tables: map[uint32]map[netip.Prefix][]string{101: {netip.MustParsePrefix(small.String()): {key}}}}
+	const key = "global:200.0.0.0/24"
+	v := newHostView()
+	w := &hostWatch{ctx: t.Context(), o: o, view: v, tables: map[uint32]map[netip.Prefix][]string{unix.RT_TABLE_MAIN: {netip.MustParsePrefix(small.String()): {key}}}}
 	f.routes.Store(w, struct{}{})
 	watcher, stop, err := netlinkwatch.StartLocalPrefixWatcher(t.Context(), zap.NewNop(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer stop()
-	watcher.SetObserver(&netlinkwatch.KernelObserver{Active: func() bool { return true }, Route: f.Route, Link: f.Link, Prune: f.Prune, Resync: func(bool) { t.Error("unexpected resync") }})
+	// Some kernels send DELROUTE for a deleted preferred source.
+	// Suppress it here so only a device check can remove the route.
+	watcher.SetObserver(&netlinkwatch.KernelObserver{
+		Active: func() bool { return true }, Link: f.Link, Prune: f.Prune, SourceLinks: f.SourceLinks,
+		Resync: func(bool) { t.Error("unexpected resync") },
+		Route: func(u netlink.RouteUpdate) {
+			if u.Type != unix.RTM_DELROUTE {
+				f.Route(u)
+			}
+		},
+	})
 	wait := func(want bool) {
 		t.Helper()
 		until := time.Now().Add(5 * time.Second)
@@ -507,9 +517,39 @@ func TestObservedLargeFirstRoute(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		t.Fatalf("route presence did not reach %v", want)
+		listed, err := f.Routes(unix.AF_UNSPEC, unix.RT_TABLE_MAIN)
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		t.Fatalf("route presence did not reach %v, kernel=%v err=%v view=%v", want, listed, err, v.candidates[key])
 	}
-	gw := &netlink.Route{Table: 101, Dst: small, Gw: net.IPv4(10, 50, 0, 2), LinkIndex: l.Index, Protocol: unix.RTPROT_STATIC}
+	gw := &netlink.Route{Table: unix.RT_TABLE_MAIN, Dst: small, Gw: net.IPv4(10, 50, 0, 2), LinkIndex: l.Index, Protocol: unix.RTPROT_STATIC}
+	if err := netlink.RouteAdd(gw); err != nil {
+		t.Fatal(err)
+	}
+	wait(true)
+	other := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "obs1"}}
+	if err := netlink.LinkAdd(other); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetUp(other); err != nil {
+		t.Fatal(err)
+	}
+	preferred, err := netlink.ParseAddr("10.77.0.1/24")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.AddrAdd(other, preferred); err != nil {
+		t.Fatal(err)
+	}
+	gw.Src = preferred.IP
+	if err := netlink.RouteReplace(gw); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.AddrDel(other, preferred); err != nil {
+		t.Fatal(err)
+	}
+	wait(false)
+	gw.Src = nil
 	if err := netlink.RouteAdd(gw); err != nil {
 		t.Fatal(err)
 	}
@@ -525,8 +565,8 @@ func TestObservedSilentPrune(t *testing.T) {
 	_, dst, _ := net.ParseCIDR("192.0.2.0/24")
 	r := netlink.Route{Table: 100, Dst: dst, Family: unix.AF_INET, Type: unix.RTN_UNICAST, LinkIndex: 8}
 	const key = "blue:192.0.2.0/24"
-	view := &hostView{values: map[string][]byte{}, candidates: map[string]map[routeID]*netlink.Route{}, byLink: map[int]map[routeMetric]bool{}}
-	view.route(key, r, false)
+	view := newHostView()
+	view.route(key, r, false, 0)
 	p := netip.MustParsePrefix(dst.String())
 	w := &hostWatch{ctx: t.Context(), o: observeForTest(nil), view: view, tables: map[uint32]map[netip.Prefix][]string{100: {p: {key}}}}
 	f.routes.Store(w, struct{}{})
@@ -553,5 +593,59 @@ func TestObservedSilentPrune(t *testing.T) {
 	f.Prune(8)
 	if _, ok := view.values[key]; ok || checks != 3 {
 		t.Fatal("missed silent loss")
+	}
+}
+
+func TestObservedLinkOwnership(t *testing.T) {
+	f := NewHostFeed(nil)
+	o := observeForTest(nil)
+	w := &hostWatch{hostFilter: &hostFilter{keys: map[string]bool{"svc0": true}}, feed: f, t: &observationTopic{name: "link"}, ctx: t.Context(), o: o}
+	f.links.Store(w, struct{}{})
+	f.Links = func() ([]netlink.Link, error) {
+		f.Link(netlink.LinkAttrs{Index: 5, Name: "other"}, false)
+		f.Link(netlink.LinkAttrs{Index: 6, Name: "svc0"}, false)
+		return []netlink.Link{&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 5, Name: "svc0"}}}, nil
+	}
+	w.loading = true
+	w.o.worker.reserve()
+	w.reload()
+	state, err := hostview.DecodeLink(w.view.values["svc0"])
+	if err != nil || state.Ifindex != 6 {
+		t.Fatalf("lost replacement: %+v, %v", state, err)
+	}
+}
+
+func TestObservedRouteReplacementAndVia(t *testing.T) {
+	f := NewHostFeed(nil)
+	_, dst, _ := net.ParseCIDR("192.0.2.0/24")
+	const key = "blue:192.0.2.0/24"
+	v := newHostView()
+	w := &hostWatch{ctx: t.Context(), o: observeForTest(nil), view: v, tables: map[uint32]map[netip.Prefix][]string{101: {netip.MustParsePrefix(dst.String()): {key}}}}
+	f.routes.Store(w, struct{}{})
+	r := netlink.Route{Table: 101, Dst: dst, Type: unix.RTN_UNICAST, Family: unix.AF_INET, LinkIndex: 8, Protocol: unix.RTPROT_STATIC, Gw: net.IPv4(10, 0, 0, 1)}
+	f.Route(netlink.RouteUpdate{Route: r, Type: unix.RTM_NEWROUTE})
+	connected := r
+	connected.Protocol, connected.Gw = unix.RTPROT_KERNEL, nil
+	f.Route(netlink.RouteUpdate{Route: connected, Type: unix.RTM_NEWROUTE, NlFlags: unix.NLM_F_APPEND})
+	r.Gw = net.IPv4(10, 0, 0, 2)
+	f.Route(netlink.RouteUpdate{Route: r, Type: unix.RTM_NEWROUTE, NlFlags: unix.NLM_F_REPLACE})
+	f.Route(netlink.RouteUpdate{Route: r, Type: unix.RTM_DELROUTE})
+	state, err := hostview.DecodeRoute(v.values[key])
+	if err != nil || state.Protocol != unix.RTPROT_KERNEL {
+		t.Errorf("lost connected alias: %+v %v", state, err)
+	}
+	f.Route(netlink.RouteUpdate{Route: connected, Type: unix.RTM_DELROUTE})
+	if _, ok := v.values[key]; ok {
+		t.Fatal("left old gateway")
+	}
+	r.Gw = nil
+	r.Via = &netlink.Via{AddrFamily: unix.AF_INET6, Addr: net.ParseIP("fe80::1")}
+	f.Route(netlink.RouteUpdate{Route: r, Type: unix.RTM_NEWROUTE})
+	r.Via = &netlink.Via{AddrFamily: unix.AF_INET6, Addr: net.ParseIP("fe80::2")}
+	f.Route(netlink.RouteUpdate{Route: r, Type: unix.RTM_NEWROUTE, NlFlags: unix.NLM_F_APPEND})
+	f.Route(netlink.RouteUpdate{Route: r, Type: unix.RTM_DELROUTE})
+	state, err = hostview.DecodeRoute(v.values[key])
+	if err != nil || state.Nexthop != "fe80::1" {
+		t.Errorf("lost cross-family gateway: %+v %v", state, err)
 	}
 }

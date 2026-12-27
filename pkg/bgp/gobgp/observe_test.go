@@ -4,6 +4,7 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/osrg/gobgp/v4/pkg/apiutil"
 	gobgppkt "github.com/osrg/gobgp/v4/pkg/packet/bgp"
@@ -51,5 +52,28 @@ func TestObservedPeerDeletionAndIdle(t *testing.T) {
 	s.observePeer(event)
 	if state != "" {
 		t.Fatal("late IDLE restored deleted peer")
+	}
+}
+
+func TestObserveAddedDownPeer(t *testing.T) {
+	s := newTestSession(t)
+	startTestSession(t, s)
+	got := make(chan bgp.PeerStatus, 4)
+	s.SetPeerObserver(func() bool { return true }, func(_ string, state func() bgp.PeerStatus) {
+		select {
+		case got <- state():
+		default:
+		}
+	})
+	if err := s.AddPeer(t.Context(), bgp.PeerConfig{Neighbor: "192.0.2.4", PeerASN: 65001, AdminDown: true, Families: []bgp.Family{bgp.FamilyIPv6Unicast}}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case p := <-got:
+		if p.Neighbor != "192.0.2.4" || p.SessionState != "idle" || !slices.Equal(p.Families, []bgp.Family{bgp.FamilyIPv6Unicast}) {
+			t.Fatal(p)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no idle peer")
 	}
 }

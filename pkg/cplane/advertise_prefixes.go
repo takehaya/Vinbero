@@ -47,8 +47,6 @@ func (h heldGrants) conflictingPrefix(prefixes []string) error {
 	if len(h.prefixes) == 0 || len(prefixes) == 0 {
 		return nil
 	}
-	// A disjoint pair of large grants needs one pass through each list.
-	// Find the specific conflicting grant only when reporting a refusal.
 	var held bart.Table[struct{}]
 	for _, raw := range h.prefixes {
 		p, err := netip.ParsePrefix(raw)
@@ -62,14 +60,8 @@ func (h heldGrants) conflictingPrefix(prefixes []string) error {
 		if err != nil {
 			return err
 		}
-		if !held.OverlapsPrefix(p) {
-			continue
-		}
-		for _, taken := range h.prefixes {
-			q := netip.MustParsePrefix(taken)
-			if q.Overlaps(p) {
-				return fmt.Errorf("cplane: %w: %s overlaps %s held by %q", ErrGrantHeld, p, q, h.owner)
-			}
+		if held.OverlapsPrefix(p) {
+			return fmt.Errorf("cplane: %w: %s overlaps a grant held by %q", ErrGrantHeld, p, h.owner)
 		}
 	}
 	return nil

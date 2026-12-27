@@ -219,11 +219,12 @@ func StartLocalPrefixWatcher(ctx context.Context, logger *zap.Logger, maps Local
 
 // KernelObserver receives the stream before the local-prefix filter.
 type KernelObserver struct {
-	Active func() bool
-	Route  func(netlink.RouteUpdate)
-	Link   func(netlink.LinkAttrs, bool)
-	Resync func(bool)
-	Prune  func(int)
+	Active      func() bool
+	Route       func(netlink.RouteUpdate)
+	Link        func(netlink.LinkAttrs, bool)
+	Resync      func(bool)
+	Prune       func(int)
+	SourceLinks func(netip.Addr, func(int))
 }
 
 func (w *LocalPrefixWatcher) SetObserver(o *KernelObserver) { w.observer.Store(o) }
@@ -471,6 +472,9 @@ func (w *LocalPrefixWatcher) apply(q []localQueued, missed bool) {
 		case item.checkLink != 0:
 			w.scheduleLink(item.checkLink)
 		case item.addrGone != 0:
+			if o := w.observer.Load(); o != nil && o.Active() && o.SourceLinks != nil && item.source.IsValid() {
+				o.SourceLinks(item.source, w.scheduleLink)
+			}
 			for index := range w.bySource[item.source] {
 				w.scheduleLink(index)
 			}
