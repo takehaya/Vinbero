@@ -913,6 +913,9 @@ Handler execution and client reads have no time limit.
 Incomplete HTTP/2 headers close the connection after two minutes with no other active request.
 An HTTP/2 body timeout fails only that request and leaves the connection open.
 
+At shutdown, `vinberod` stops accepting requests and closes any connections still open when the 10-second grace period expires.
+It waits for running handlers to return before stopping BGP and closing the maps. A slow handler can therefore delay shutdown beyond 10 seconds.
+
 `GET /metrics` collects these metrics on each scrape in Prometheus exposition format.
 
 - Data plane: `vinbero_xdp_stats_enabled`, `vinbero_xdp_packets_total{counter}`, `vinbero_xdp_bytes_total{counter}`, `vinbero_xdp_slot_packets_total{map_type,slot,name}`, `vinbero_xdp_slot_bytes_total{map_type,slot,name}`

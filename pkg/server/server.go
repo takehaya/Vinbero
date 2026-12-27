@@ -69,7 +69,8 @@ type Server struct {
 	lifecycleMu sync.Mutex
 	server      *http.Server // nil until the server listens
 	listener    net.Listener
-	stopped     bool // Shutdown was called; the server must not listen any more
+	stopped     bool           // Shutdown was called; the server must not listen any more
+	handlers    sync.WaitGroup // Add under lifecycleMu, only until stopped
 
 	// replayer runs vpnReplay and the retries; nil when BGP is off.
 	// NewServer makes it, so a Shutdown that comes before or during Setup
@@ -667,8 +668,23 @@ func (s *Server) openListener() (*http.Server, net.Listener, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	s.server, s.listener = newHTTPServer(addr, s.mux), &onceCloseListener{Listener: ln}
+	s.server, s.listener = newHTTPServer(addr, http.HandlerFunc(s.serveRequest)), &onceCloseListener{Listener: ln}
 	return s.server, s.listener, nil
+}
+
+// A request can reach the handler after shutdown closed its connection.
+// Admit it under the same lock that stops admission before the wait.
+func (s *Server) serveRequest(w http.ResponseWriter, r *http.Request) {
+	s.lifecycleMu.Lock()
+	if s.stopped {
+		s.lifecycleMu.Unlock()
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	s.handlers.Add(1)
+	s.lifecycleMu.Unlock()
+	defer s.handlers.Done()
+	s.mux.ServeHTTP(w, r)
 }
 
 // onceCloseListener makes every Close wait until the socket is closed. A
@@ -748,17 +764,17 @@ func closeSilentConns(srv *http.Server, afterFunc func(time.Duration, func()) *t
 // writes. Once it returns, also with an error, the server does not listen, and
 // a start that has not reached its listen yet fails with http.ErrServerClosed.
 // Connections still open when ctx ends are closed, so no new call arrives on
-// them; a call already running is not waited for.
+// them. Use ShutdownAndWait before releasing resources a running call uses.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.lifecycleMu.Lock()
+	s.stopped = true
+	srv, ln := s.server, s.listener
+	s.lifecycleMu.Unlock()
 	for _, r := range []*vpnReplayer{s.replayer, s.unicastReplayer} {
 		if r != nil {
 			r.stop()
 		}
 	}
-	s.lifecycleMu.Lock()
-	s.stopped = true
-	srv, ln := s.server, s.listener
-	s.lifecycleMu.Unlock()
 	if srv == nil {
 		return nil
 	}
@@ -770,6 +786,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if err != nil {
 		_ = srv.Close()
 	}
+	return err
+}
+
+// ShutdownAndWait shuts down the server and waits for every handler to
+// return. The deadline closes connections, but a handler may still be
+// writing routes or maps after its client has gone away.
+func (s *Server) ShutdownAndWait(ctx context.Context) error {
+	err := s.Shutdown(ctx)
+	s.handlers.Wait()
 	return err
 }
 

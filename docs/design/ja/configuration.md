@@ -917,6 +917,9 @@ handler の実行と client の応答読み取りに時間制限はありませ�
 HTTP/2 で header が途切れると、ほかの要求がなくなって 2 分後に接続を閉じます。
 body の時間切れはその要求だけが失敗し、接続は残ります。
 
+停止時、`vinberod` は新しい要求の受け付けをやめ、10 秒の猶予を過ぎても残っている接続を閉じます。
+実行中の handler がすべて戻ってから BGP を停止し、map を閉じます。そのため、handler の処理が長引くと停止に 10 秒以上かかることがあります。
+
 `GET /metrics` は要求ごとに次の指標を集め、Prometheus 形式で返します。
 
 - データプレーン: `vinbero_xdp_stats_enabled`、`vinbero_xdp_packets_total{counter}`、`vinbero_xdp_bytes_total{counter}`、`vinbero_xdp_slot_packets_total{map_type,slot,name}`、`vinbero_xdp_slot_bytes_total{map_type,slot,name}`
