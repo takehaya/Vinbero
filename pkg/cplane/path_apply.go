@@ -183,6 +183,10 @@ func (p *PluginOps) recordFamily(af AddressFamily, entries []HeadendDesired) {
 }
 
 func (p *PluginOps) writeFamilyLocked(af AddressFamily, entries []HeadendDesired, quota int) (ApplyResult, error) {
+	// Even an empty set must be able to prune interrupted trigger writes.
+	if err := p.refreshPathRefs(p.pathOwner()); err != nil {
+		return ApplyResult{}, err
+	}
 	res, err := p.headend.ApplySet(p.owner, af, entries, quota)
 	if err == nil {
 		p.recordFamily(af, entries)
@@ -196,10 +200,7 @@ func (p *PluginOps) recoverPathsLocked() error {
 	if err := p.paths.seed(); err != nil {
 		return err
 	}
-	if o := p.pathOwner(); o != nil {
-		return p.refreshPathRefs(o)
-	}
-	return nil
+	return p.refreshPathRefs(p.pathOwner())
 }
 
 func (p *PluginOps) pruneFamilyLocked(af AddressFamily) (int, error) {
@@ -217,6 +218,9 @@ func (p *PluginOps) writeDeltaLocked(t *groupTxn, quota int) (ApplyResult, heade
 	o := p.pathOwner()
 	if o == nil {
 		return p.headend.ApplyDelta(p.owner, p.groups.stamp, t.changes, quota, t.full)
+	}
+	if err := p.refreshPathRefs(o); err != nil {
+		return ApplyResult{}, 0, err
 	}
 	var full bool
 	var v4, v6 []HeadendDesired
@@ -250,7 +254,7 @@ func (p *PluginOps) writeDeltaLocked(t *groupTxn, quota int) (ApplyResult, heade
 // trigger whose owner write and rollback both failed. Rebuild from the
 // triggers themselves before retiring groups or accepting another edit.
 func (p *PluginOps) refreshPathRefs(o *pathOwner) error {
-	if !o.repair {
+	if o == nil || !o.repair {
 		return nil
 	}
 	for af, list := range []func() (map[bpf.HeadendID]*bpf.HeadendEntry, error){p.paths.maps.ListHeadendV4IDs, p.paths.maps.ListHeadendV6IDs} {
@@ -369,14 +373,12 @@ func (p *PluginOps) chargeHeldView(family *AddressFamily, replaced map[headendOu
 		// Charge the other family's accepted view, exempting entries
 		// kept solely for restart, as headendHold.quota does for keys.
 		other := 1 - *family
-		if h.view[other] != nil {
-			for id := range h.held[other] {
-				replaced[headendOutput{af: other, id: id}] = true
-			}
-			for _, d := range h.view[other] {
-				if s := p.setFor(d.Entry); s != nil {
-					want[s.key] = s
-				}
+		for id := range h.held[other] {
+			replaced[headendOutput{af: other, id: id}] = true
+		}
+		for _, d := range h.view[other] {
+			if s := p.setFor(d.Entry); s != nil {
+				want[s.key] = s
 			}
 		}
 	}

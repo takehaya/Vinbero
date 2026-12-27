@@ -1213,3 +1213,66 @@ func TestHeadendPathsReindexAfterRestart(t *testing.T) {
 		t.Fatalf("live path set lost its quota or group ID: %v, %v", o.ids, err)
 	}
 }
+
+// A failed owner write can leave the trigger behind if rollback fails too.
+type interruptedTrigger struct{ *fakeHeadendOps }
+
+func (m interruptedTrigger) CreateHeadendV4(prefix string, e *bpf.HeadendEntry, _ bpf.OwnerTag) error {
+	m.v4[prefix] = e
+	return errors.New("owner write and rollback failed")
+}
+
+func TestHeadendPathsRepairBeforeEmptySet(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	p := f.plugin(&pathPool{maps: &failedOwnerRepair{pathFixture: f}}, "chain")
+	r, err := headend.NewReconciler(interruptedTrigger{f.fakeHeadendOps}, p.leases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.headend = r
+	a := pathDeclaration("10.0.0.1/32", "fd00:2::1")
+	if err := commitPaths(p, AFv4, a); err == nil || len(f.v4) != 1 || len(f.owner4) != 0 || !p.pathOwner().repair {
+		t.Fatal("expected a surviving trigger with its owner still missing", err)
+	}
+	if err := commitPaths(p, AFv4); err != nil || len(f.v4)+len(f.owner4)+len(f.groups) != 0 {
+		t.Fatal("empty declaration left the repaired trigger forwarding", err)
+	}
+}
+
+func TestHeadendPathsOtherFamilyAfterRefusal(t *testing.T) {
+	p, f, _, _ := holdOnePath(t)
+	p.quotas.MaxECMPGroups = 1
+	a := pathDeclaration("10.0.0.0/24", "fd00:2::1")
+	b := pathDeclaration("10.0.1.0/24", "fd00:3::1")
+	if err := commitPaths(p, AFv4, a, b); !errors.As(err, new(*QuotaError)) {
+		t.Fatal("expected growth to be refused", err)
+	}
+	c := pathDeclaration("fd00:12::/64", "fd00:5::1")
+	if err := commitPaths(p, AFv6, c); err != nil {
+		t.Fatal("a restart hold consumed the other family's quota", err)
+	}
+	p.restoredState.decided = true
+	if retry := p.expireRestored(); retry != 0 || len(f.v4) != 0 || f.v6[c.TriggerPrefix] == nil || len(f.groups) != 1 {
+		t.Fatalf("expected only the accepted IPv6 path after expiry, retry %s", retry)
+	}
+}
+
+func TestHeadendPathsExpiryDuringCleanup(t *testing.T) {
+	p, f, _, _ := holdOnePath(t)
+	b := pathDeclaration("10.0.1.0/24", "fd00:3::1")
+	if err := commitPaths(p, AFv4, b); err != nil {
+		t.Fatal(err)
+	}
+	f.failRemove = true
+	if err := commitPaths(p, AFv4); err == nil || len(f.v4) != 1 || !p.pathOwner().cleanup {
+		t.Fatal("expected a pending group deletion", err)
+	}
+	p.restoredState.decided = true
+	if wait := p.expireRestored(); wait != restoredRetryEvery || len(f.v4) != 0 {
+		t.Fatalf("failed deletion extended an unrelated restart hold, triggers %v, retry %s", f.v4, wait)
+	}
+	f.failRemove = false
+	if wait := p.expireRestored(); wait != 0 || len(f.groups)+len(f.probes)+p.paths.used != 0 {
+		t.Fatalf("cleanup did not finish, retry %s", wait)
+	}
+}

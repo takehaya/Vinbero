@@ -373,7 +373,7 @@ func (s *groupStore) heldPastSweep(key string, sweepRestored, compositionPending
 func (p *PluginOps) expireRestored() time.Duration {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
-	now := time.Now()
+	b := keptBounds{now: time.Now(), hold: p.restoredHold()}
 	h := p.headendHolds[p.owner]
 	if o := p.pathOwner(); o != nil && o.cleanup {
 		// The last trigger may have gone before its group deletion
@@ -382,11 +382,15 @@ func (p *PluginOps) expireRestored() time.Duration {
 		owns := p.gen.removesOwnerState() || p.gen == genDeadKept
 		p.mu.Unlock()
 		if owns && p.sweepPathsLocked() != nil {
-			return restoredRetryEvery
+			// Failed group deletion must not extend unrelated holds.
+			if o.repair {
+				return restoredRetryEvery
+			}
+			b.retry()
 		}
 	}
 	if p.groups.sources == nil && h == nil {
-		return 0
+		return b.next
 	}
 	keys := p.groups.restored()
 	unadoptedSIDs := len(p.undeclaredSIDs(false)) > 0
@@ -395,15 +399,15 @@ func (p *PluginOps) expireRestored() time.Duration {
 	st, gen := p.restoredState, p.gen
 	p.mu.Unlock()
 	if (h == nil && len(keys) == 0 && !unadoptedSIDs && !evpn && len(p.groups.left) == 0) || !st.decided {
-		return 0
+		return b.next
 	}
 	if !gen.removesOwnerState() && !(h != nil && gen == genDeadKept) {
 		// It does not hold the owner yet: the predecessor's headends may
 		// still lead to the SIDs.
 		return restoredRetryEvery
 	}
-	if wait := st.at.Add(p.restoredHold()).Sub(now); wait > 0 {
-		return wait
+	if !b.passed(st.at) {
+		return b.next
 	}
 	if h != nil {
 		return p.expireHeadendsLocked(h)
@@ -425,7 +429,7 @@ func (p *PluginOps) expireRestored() time.Duration {
 	if retry {
 		return restoredRetryEvery
 	}
-	return 0
+	return b.next
 }
 
 // errRestoredEVPNLeft: restored entries could not all be removed.
