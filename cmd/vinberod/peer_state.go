@@ -578,7 +578,7 @@ func applyBootBGPPeersThenListen(
 	var waiting map[string]string
 	for _, dn := range plan.allDynamicNeighbors {
 		if reason := server.RangeCoverReason(dn.Prefix, plan.pendingDynamicNeighbors, plan.unheldPeers); reason != "" {
-			reason += "; it waits for a start without that record"
+			reason += ". The range waits until a restart clears this condition"
 			markPending(&waiting, dn.Prefix, reason)
 			lg.Warn("BGP dynamic neighbor range waits, so that it does not admit what a pending record keeps closed",
 				zap.String("prefix", dn.Prefix), zap.String("reason", reason))

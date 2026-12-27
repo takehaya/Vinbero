@@ -231,7 +231,7 @@ func (s *BgpPeerServer) refusePendingPeerLocked(key string) error {
 		return s.refuseHeldPeerLocked(key)
 	}
 	return connect.NewError(connect.CodeFailedPrecondition,
-		fmt.Errorf("peer %s is pending (%s); give it back what it names, in the config or with the API, and restart; or stop the remote, or a dynamic neighbor range that covers the address, which would take the retrying remote in between, then delete the peer and add it again", key, reason))
+		fmt.Errorf("peer %s is pending (%s). Restore missing dependencies in the config or through the API and restart vinberod. To replace the peer instead, first stop the remote or remove every dynamic neighbor range covering the address. A range can admit a retrying remote between delete and add. Resolve any pending assignments, then delete and re-add the peer", key, reason))
 }
 
 // refusePendingGroupLocked refuses a new member or range of a pending group.

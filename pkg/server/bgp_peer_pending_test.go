@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect"
@@ -62,6 +63,8 @@ func TestBgpPeerServer_PendingBootRecords(t *testing.T) {
 	}
 	if _, err := srv.PeerDisable(ctx, connect.NewRequest(&v1.PeerDisableRequest{Neighbor: "198.51.100.7"})); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Fatalf("PeerDisable of a pending peer = %v, want FailedPrecondition", err)
+	} else if !strings.Contains(err.Error(), "every dynamic neighbor range") {
+		t.Errorf("missing warning about overlapping ranges: %v", err)
 	}
 	if _, err := srv.PeerAdd(ctx, connect.NewRequest(&v1.PeerAddRequest{
 		Peer: &v1.BgpPeerConfig{Neighbor: "198.51.100.8", PeerGroup: "waiting"},

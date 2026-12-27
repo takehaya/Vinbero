@@ -296,7 +296,7 @@ func (s *BgpPeerServer) refuseGroupOfWaitingRangeLocked(name string) error {
 	for prefix, reason := range s.pendingDynamicNeighbors {
 		if dn, ok := s.configDynamicNeighbors[prefix]; ok && dn.PeerGroup == name {
 			return connect.NewError(connect.CodeFailedPrecondition,
-				fmt.Errorf("peer group %q is named by the dynamic neighbor range %s of the config, which waits (%s); give the pending record it waits for back what it names, or delete that record, then restart before changing the group", name, prefix, reason))
+				fmt.Errorf("cannot change peer group %q while dynamic neighbor range %s of the config waits because %s. Restore the missing dependencies in the config or through the API, or delete the pending record, then restart vinberod", name, prefix, reason))
 		}
 	}
 	return nil
