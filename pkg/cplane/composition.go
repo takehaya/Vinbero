@@ -375,7 +375,7 @@ func (p *PluginOps) normalizeComposition(m *v1.PluginApplyChunk) (compositionDes
 	if len(out.routes) > p.quotas.MaxAdvertisedRoutes && p.quotas.MaxAdvertisedRoutes >= 0 {
 		return out, fmt.Errorf("advertisement quota exceeded")
 	}
-	if err := p.checkAdvertiseDeclLocked(out.routes); err != nil {
+	if err := p.checkAdvertiseDeclLocked(out.routes, true); err != nil {
 		return out, err
 	}
 	return out, nil

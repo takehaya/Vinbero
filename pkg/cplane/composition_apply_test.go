@@ -302,3 +302,79 @@ func TestForwardingRetryKeepsTheOldRouteUntilWithdrawalSucceeds(t *testing.T) {
 		t.Fatal("did not finish the withdrawal")
 	}
 }
+
+func TestCompositionServiceAdditionKeepsTheOldPath(t *testing.T) {
+	for _, add := range []string{"uplink", "peer", "MAC"} {
+		t.Run(add, func(t *testing.T) {
+			w := newModelWorld(t, true)
+			w.p.guard.scope.HeadendPrefixes = append(w.p.guard.scope.HeadendPrefixes, netip.MustParsePrefix("192.0.2.0/24"))
+			for rev, sid := range []string{"s1", "s2", "s1"} {
+				c := desiredComposition(uint64(rev + 1))
+				c.ForwardingHeadends = nil
+				switch add {
+				case "uplink":
+					if rev != 1 {
+						c.MupUplinks = nil
+					}
+				case "peer":
+					if rev != 1 {
+						c.EvpnForwards = nil
+					}
+				case "MAC":
+					if rev == 1 {
+						extra := desiredComposition(1).EvpnForwards[0]
+						extra.Mac = "02:00:00:00:00:02"
+						c.EvpnForwards = append(c.EvpnForwards, extra)
+					}
+				}
+				c.BgpAdvertisements = append(c.BgpAdvertisements, w.rawRoute(mRoute{mP1, mVRFA, sid}), w.rawRoute(mRoute{mP2, mVRFA, "s1"}))
+				if err := putComposition(w.p, c); err != nil {
+					t.Fatal(err)
+				}
+				var withdrawn []string
+				for _, call := range w.log.take() {
+					if call.op == "withdraw" {
+						withdrawn = append(withdrawn, call.key)
+					}
+				}
+				if rev < 2 && len(withdrawn) != 0 {
+					t.Fatalf("addition withdrew %v", withdrawn)
+				}
+				if rev == 2 && (len(withdrawn) != 1 || withdrawn[0] != wireKey(mRDA, mP1)) {
+					t.Fatalf("removal withdrew %v, want only the changed path", withdrawn)
+				}
+			}
+		})
+	}
+}
+
+func TestCompositionFailedRefreshWithdrawsOnlyOmissions(t *testing.T) {
+	w := newModelWorld(t, true)
+	w.p.guard.scope.HeadendPrefixes = append(w.p.guard.scope.HeadendPrefixes, netip.MustParsePrefix("192.0.2.0/24"))
+	if err := w.commit(compositionDecl([]string{mP1}, mRoute{mP1, mVRFA, "s1"}, mRoute{mP2, mVRFA, "s1"})); err != nil {
+		t.Fatal(err)
+	}
+	w.wire.failWd[mP1], w.wire.failWd[mP2] = true, true
+	c := desiredComposition(2)
+	c.EvpnForwards = nil
+	c.BgpAdvertisements = append(c.BgpAdvertisements, w.rawRoute(mRoute{mP1, mVRFA, "s2"}))
+	if err := putComposition(w.p, c); !acceptedWaiting(err) {
+		t.Fatalf("expected blocked withdrawals: %v", err)
+	}
+	w.heal()
+	w.log.take()
+	resolve := w.p.resolveMUPInstance
+	missing := errors.New("missing MUP instance")
+	w.p.resolveMUPInstance = func(string) (uint32, error) { return 0, missing }
+	if _, err := w.p.ReconcileAdvertised(t.Context()); !errors.Is(err, missing) {
+		t.Fatalf("expected refresh failure, got %v", err)
+	}
+	if got := w.wireOf(); len(got) != 1 || got[wireKey(mRDA, mP1)] != w.addr["s1"].String() || w.fwd.v4[mP1] == nil {
+		t.Fatalf("expected only the omitted route withdrawn: %v, calls %+v", got, w.log.take())
+	}
+	w.p.resolveMUPInstance = resolve
+	w.p.RetryPending()
+	if got := w.wireOf()[wireKey(mRDA, mP1)]; got != w.addr["s2"].String() || w.fwd.v4[mP1] != nil {
+		t.Fatalf("replacement did not finish: %+v", w.log.take())
+	}
+}

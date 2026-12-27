@@ -434,22 +434,27 @@ func TestLocalSIDArgumentAdvertisementCoBinding(t *testing.T) {
 		return &v1.PluginApplyChunk{DesiredRevision: rev, BgpAdvertisements: []*v1.PluginBgpAdvertisement{a}}
 	}
 
-	// Omitted SIDStructure in composition BGP advertisement must be refused.
-	if err := putComposition(compOps, buildCompChunk(1, nil)); err == nil || !strings.Contains(err.Error(), "must carry SID Structure 32/16/16/32") {
-		t.Fatalf("omitted SIDStructure error = %v, want SID Structure requirement refusal", err)
-	}
-
-	// Mismatched SIDStructure (AL=16 vs owned AL=32) must be refused.
-	if err := putComposition(compOps, buildCompChunk(2, gp.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 16, 0, 0))); err == nil || !strings.Contains(err.Error(), "does not match local SID") {
-		t.Fatalf("mismatched SIDStructure error = %v, want layout mismatch refusal", err)
-	}
-
 	// Matching SIDStructure (32/16/16/32) succeeds and exports SIDStructure.
-	if err := putComposition(compOps, buildCompChunk(3, gp.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 32, 0, 0))); err != nil {
+	if err := putComposition(compOps, buildCompChunk(1, gp.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 32, 0, 0))); err != nil {
 		t.Fatalf("composition advertisement with matching SIDStructure failed: %v", err)
 	}
 	if len(compAdv.advertise) != 1 || compAdv.advertise[0].SIDStructure != wantSt {
 		t.Fatalf("comp advertised = %+v, want SIDStructure %+v", compAdv.advertise, wantSt)
+	}
+
+	// Omitted SIDStructure in composition BGP advertisement must be refused.
+	if err := putComposition(compOps, buildCompChunk(2, nil)); err == nil || acceptedWaiting(err) || !strings.Contains(err.Error(), "must carry SID Structure 32/16/16/32") {
+		t.Fatalf("omitted SIDStructure error = %v, want SID Structure requirement refusal", err)
+	}
+
+	// Mismatched SIDStructure (AL=16 vs owned AL=32) must be refused.
+	if err := putComposition(compOps, buildCompChunk(3, gp.NewSRv6SIDStructureSubSubTLV(32, 16, 16, 16, 0, 0))); err == nil || acceptedWaiting(err) || !strings.Contains(err.Error(), "does not match local SID") {
+		t.Fatalf("mismatched SIDStructure error = %v, want layout mismatch refusal", err)
+	}
+
+	compOps.RetryPending()
+	if compOps.advertise.LiveCount(compOwner) != 1 || len(compAdv.withdrawn) != 0 {
+		t.Fatal("a malformed replacement withdrew the working route")
 	}
 }
 

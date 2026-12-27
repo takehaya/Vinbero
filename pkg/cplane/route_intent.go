@@ -54,7 +54,7 @@ func (a *AdvertiseSet) intent(owner bpf.OwnerTag) *routeIntent {
 
 // An immediate edit wins over a retry deadline. Consume an edit only
 // after taking applyMu. A new mark during a pass survives its completion.
-// Negative values distinguish binding edits from a full host refresh.
+// Negative values distinguish route edits from a full host refresh.
 type routeEdits struct{ next atomic.Int64 }
 
 func (e *routeEdits) mark(vrfs []string) {
@@ -62,13 +62,10 @@ func (e *routeEdits) mark(vrfs []string) {
 		e.next.Store(-2)
 		return
 	}
-	for {
-		n := e.next.Load()
-		if n < 0 || e.next.CompareAndSwap(n, -1) {
-			return
-		}
-	}
+	e.markRoutes()
 }
+
+func (e *routeEdits) markRoutes()     { e.retry(-1) }
 func (e *routeEdits) pending() bool   { return e.next.Load() < 0 }
 func (e *routeEdits) scheduled() bool { return e.next.Load() != 0 }
 func (e *routeEdits) retry(at int64) {

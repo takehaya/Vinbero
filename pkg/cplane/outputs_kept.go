@@ -249,7 +249,7 @@ func (p *PluginOps) takeOverRoutesLocked(ctx context.Context, old *PluginOps) (i
 	owned := p.sidSnapshot()
 	keep := map[string]struct{}{}
 	for _, r := range p.advertise.LiveRoutes(p.owner) {
-		if _, state, _ := p.routeEligibilityLocked(r, owned, p.advertiseGuard); state == routeReady {
+		if _, state, _ := p.routeEligibilityLocked(r, owned, p.advertiseGuard, p.composed); state == routeReady {
 			keep[r.key()] = struct{}{}
 		}
 	}

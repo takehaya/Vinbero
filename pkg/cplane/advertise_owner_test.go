@@ -193,3 +193,50 @@ func useAdvertiseSet(p *PluginOps, set *AdvertiseSet) {
 	p.advertise = set
 	p.routeIntent = set.intent(p.owner)
 }
+
+func TestOwnerTakeoverKeepsPathAcrossAdditions(t *testing.T) {
+	for _, inherited := range []bool{false, true} {
+		t.Run(map[bool]string{false: "new", true: "inherited"}[inherited], func(t *testing.T) {
+			w := newModelWorld(t, true)
+			if err := w.commit(compositionDecl([]string{mP1}, mRoute{mP1, mVRFA, "s1"})); err != nil {
+				t.Fatal(err)
+			}
+			add := compositionDecl([]string{mP1, mP2}, mRoute{mP1, mVRFA, "s2"})
+			if inherited {
+				w.fwd.failOn = mP2
+				if err := w.commit(add); !acceptedWaiting(err) {
+					t.Fatal(err)
+				}
+			}
+			old := w.p
+			old.retire()
+			next := compositionOpsWithRoutes(t, old.services.maps.(*serviceFake), old.advertise)
+			next.applyMu = old.applyMu
+			next.services, next.headend, next.localSIDs = old.services, old.headend, old.localSIDs
+			next.policy, next.caps, next.guard = old.policy, old.caps, old.guard
+			next.groups.sources = newSourceTracker(next.policy, next.logger)
+			if _, err := next.keepOutputs(t.Context(), old, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			next.beginInputReplay()
+			publishComposition(t, next)
+			w.p = next
+			if inherited {
+				_, _ = next.reconcileRouteEdits(t.Context())
+			} else {
+				w.wire.failAdv[mP1] = true
+				if err := w.commit(add); !acceptedWaiting(err) {
+					t.Fatal(err)
+				}
+			}
+			if got := w.wireOf()[wireKey(mRDA, mP1)]; got != w.addr["s1"].String() {
+				t.Fatalf("old path lost across addition: %+v", w.log.take())
+			}
+			w.heal()
+			next.RetryPending()
+			if got := w.wireOf()[wireKey(mRDA, mP1)]; got != w.addr["s2"].String() {
+				t.Fatalf("update did not recover: %+v", w.log.take())
+			}
+		})
+	}
+}

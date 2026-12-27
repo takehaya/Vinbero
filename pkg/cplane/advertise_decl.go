@@ -48,17 +48,11 @@ func acceptedWaiting(err error) bool {
 	return errors.As(err, &waiting)
 }
 
-// checkAdvertiseDeclLocked refuses an ADVERTISE declaration whole for what is
-// the plugin's to get right, before anything changes: a route outside its
-// scope (family, VRF, Prefix-SID Sub-Sub-TLV, large community, or an SRv6 SID
-// or unicast prefix outside the locators it holds), an endpoint behavior it
-// did not claim, an RD it spelled into an opaque NLRI, one route declared
-// twice, more routes than its quota or than a VRF's binding caps one writer
-// at. What depends on the daemon's state -- a binding, a registered locator,
-// a SID it holds, a lease, BGP -- does not refuse the declaration: such a
-// route waits on its own (reconcileAdvertisedLocked). Called with applyMu
-// held.
-func (p *PluginOps) checkAdvertiseDeclLocked(routes []AdvertisedRoute) error {
+// checkAdvertiseDeclLocked checks a whole ADVERTISE or COMPOSITION route
+// set under applyMu. A malformed route, an ungranted value, a duplicate
+// or a quota violation refuses the set. A missing binding, locator or SID
+// can leave a route waiting, but a known SID layout must match at commit.
+func (p *PluginOps) checkAdvertiseDeclLocked(routes []AdvertisedRoute, rawPacket bool) error {
 	if len(routes) == 0 {
 		return nil
 	}
@@ -77,7 +71,7 @@ func (p *PluginOps) checkAdvertiseDeclLocked(routes []AdvertisedRoute) error {
 		if err := checkDeclaredRD(r); err != nil {
 			return err
 		}
-		checked, state, err := p.routeEligibilityLocked(r, owned, nil)
+		checked, state, err := p.routeEligibilityLocked(r, owned, nil, rawPacket)
 		if state == routeDenied {
 			return err
 		}
@@ -115,14 +109,21 @@ const (
 // Decide whether this route may be live. Check every grant even when a
 // binding or SID is missing. A new statement has no previous registration.
 // A wait explains an accepted commit but never fails a scope prune.
-func (p *PluginOps) routeEligibilityLocked(r AdvertisedRoute, owned sidLayouts, previous *Guard) (AdvertisedRoute, routeEligibility, error) {
+func (p *PluginOps) routeEligibilityLocked(r AdvertisedRoute, owned sidLayouts, previous *Guard, rawPacket bool) (AdvertisedRoute, routeEligibility, error) {
 	if !p.caps.Has(wasm.CapAdvertise) {
 		return r, routeDenied, errors.New("advertise: missing advertise capability")
 	}
 	if err := CheckAdvertisedBehavior(r, p.behaviors); err != nil {
 		return r, routeDenied, err
 	}
+	var sidErr error
 	if r.SRv6SID != "" {
+		if !p.caps.Has(wasm.CapLocalSID) {
+			return r, routeDenied, errors.New("advertise: a route with a SID requires the local_sid capability")
+		}
+		if !p.localSIDs.canAllocate() {
+			return r, routeDenied, errors.New("advertise: this daemon cannot allocate SIDs")
+		}
 		sid, err := netip.ParseAddr(r.SRv6SID)
 		if err != nil {
 			return r, routeDenied, err
@@ -135,6 +136,12 @@ func (p *PluginOps) routeEligibilityLocked(r AdvertisedRoute, owned sidLayouts, 
 		}
 		if previous != nil && !allocated && p.advertisedSIDOnce(r) {
 			return r, routeDenied, fmt.Errorf("advertise: SID %s is no longer owned", sid)
+		}
+		// An installed layout constrains a new statement even if the VRF
+		// is unbound. A later layout change can only defer an accepted route.
+		r, sidErr = layout.bind(r, rawPacket)
+		if sidErr != nil && layout != nil && previous == nil {
+			return r, routeDenied, sidErr
 		}
 	}
 	if err := p.guard.checkRouteGrant(&r, previous); err != nil {
@@ -153,9 +160,8 @@ func (p *PluginOps) routeEligibilityLocked(r AdvertisedRoute, owned sidLayouts, 
 	if err != nil {
 		return r, routeWaiting, err
 	}
-	resolved, err = owned.bind(resolved, p.composed, p.behaviors)
-	if err != nil {
-		return r, routeWaiting, err
+	if sidErr != nil {
+		return r, routeWaiting, sidErr
 	}
 	return resolved, routeReady, nil
 }

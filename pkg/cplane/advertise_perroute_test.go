@@ -683,3 +683,51 @@ func TestALocalSIDLeavingWithNoLiveRouteKeepsTheRetryDelay(t *testing.T) {
 		t.Errorf("%d keys keep a retry delay, want 10.8's", failed)
 	}
 }
+
+func TestAdvertiseRequiresSIDAllocation(t *testing.T) {
+	for _, missing := range []string{"capability", "local SID set", "allocator", "binding source"} {
+		t.Run(missing, func(t *testing.T) {
+			p, set, _ := advertiseOps(t, NewLeases())
+			switch missing {
+			case "capability":
+				delete(p.caps, wasm.CapLocalSID)
+			case "local SID set":
+				p.localSIDs = nil
+			case "allocator":
+				p.localSIDs = NewLocalSIDSet(nil, nil, nil, nil)
+			case "binding source":
+				p.guard.bindings = nil
+			}
+			live := &v1.PluginAdvertisedRoute{Family: string(bgp.FamilyIPv6Unicast), Prefix: "fd00:1:0:1::/64", NextHop: "2001:db8::1"}
+			if err := declareAdvertise(t, p, live); err != nil {
+				t.Fatal(err)
+			}
+			r := declaredVPNRoute(mP1)
+			r.Srv6Sid = "fd00:1::99"
+			if err := declareAdvertise(t, p, r); err == nil || acceptedWaiting(err) {
+				t.Fatalf("expected refusal without %s, got %v", missing, err)
+			}
+			if got := set.LiveRoutes(ownerA); len(got) != 1 || got[0].Prefix != live.Prefix || p.PendingDeclarations() != 0 {
+				t.Fatalf("previous route changed: %v, pending %d", got, p.PendingDeclarations())
+			}
+		})
+	}
+}
+
+func TestOwnerRevokedLocalSIDDropsWaitingRoute(t *testing.T) {
+	p, _, _ := advertiseOps(t, NewLeases())
+	r := declaredVPNRoute(mP1)
+	r.Srv6Sid = "fd00:1::99"
+	if err := declareAdvertise(t, p, r); !acceptedWaiting(err) {
+		t.Fatal(err)
+	}
+	next := successorOps(t, p, p.guard)
+	delete(next.caps, wasm.CapLocalSID)
+	p.retire()
+	if _, err := next.PruneOutOfScope(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(next.advertiseDecl) != 0 || next.PendingDeclarations() != 0 {
+		t.Fatalf("still waiting without local_sid: %v", next.advertiseDecl)
+	}
+}
