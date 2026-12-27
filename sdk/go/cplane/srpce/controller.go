@@ -251,19 +251,34 @@ func sidOwners(paths map[cplane.BGPPathKey]*gobgppath.LSPath) map[netip.Addr]*go
 		}
 		owners[sid] = p
 	}
+	// The packet carries only the address. Even an unusable behavior
+	// or a different algorithm at a second node makes it ambiguous.
 	for _, p := range paths {
-		switch p.Type {
-		case bgp.LS_NLRI_TYPE_SRV6_SID:
-			if e := p.Attributes.End; e != nil && choose(netip.Addr{}, p.SID, *e, bgp.END).IsValid() {
-				claim(p.SID, p)
-			}
-		case bgp.LS_NLRI_TYPE_LINK:
-			for _, x := range p.Attributes.EndX {
+		if p.Type == bgp.LS_NLRI_TYPE_SRV6_SID {
+			claim(p.SID, p)
+		}
+	}
+	for _, p := range paths {
+		if p.Type != bgp.LS_NLRI_TYPE_LINK {
+			continue
+		}
+		for _, x := range p.Attributes.EndX {
+			if sameAdjacency(owners[x.SID], p, x) {
+				owners[x.SID] = p
+			} else {
 				claim(x.SID, p)
 			}
 		}
 	}
 	return owners
+}
+
+// An End.X can appear in both the node's SID NLRI and its Link attribute.
+func sameAdjacency(sid, link *gobgppath.LSPath, x gobgppath.LSEndX) bool {
+	return sid != nil && sid.Type == bgp.LS_NLRI_TYPE_SRV6_SID &&
+		sid.ProtocolID == link.ProtocolID && sid.Identifier == link.Identifier &&
+		sid.Local.Descriptor == link.Local.Descriptor && sid.Attributes.End != nil &&
+		*sid.Attributes.End == x.LSEndpoint
 }
 
 const noMetric = ^uint64(0)

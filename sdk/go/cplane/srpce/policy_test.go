@@ -320,6 +320,11 @@ func TestSharedSIDs(t *testing.T) {
 		}
 	}
 	check()
+	otherSID := paths[cplane.BGPPathKey{Destination: "sid-a"}]
+	otherSID.Attributes.End = &gobgppath.LSEndpoint{Behavior: 1, Algorithm: 128}
+	check()
+	otherSID.Attributes.End = nil
+	check()
 	paths[cplane.BGPPathKey{Destination: "unique-b"}] = &gobgppath.LSPath{Type: 6, Local: b, SID: unique, Attributes: end}
 	check(unique.String())
 	adj := gobgppath.LSEndX{LSEndpoint: gobgppath.LSEndpoint{Behavior: 5}, SID: netip.MustParseAddr("fd01::1")}
@@ -335,4 +340,11 @@ func TestSharedSIDs(t *testing.T) {
 	check()
 	link.Attributes.EndX[1].Flags = 0
 	check(adj.SID.String())
+	// A link's own End.X can also appear in an SRv6 SID NLRI.
+	also := &gobgppath.LSPath{Type: 6, Local: a, SID: adj.SID, Attributes: gobgppath.LSAttributes{End: &adj.LSEndpoint}}
+	also.Attributes.End.Flags = 0
+	paths[cplane.BGPPathKey{Destination: "also"}] = also
+	check(adj.SID.String())
+	also.Local = b
+	check()
 }
