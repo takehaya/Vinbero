@@ -95,6 +95,9 @@ func testObserver(t *testing.T, module []byte) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = inst.Close(context.Background()) })
+	if inst.GuestFeatures() != 0 {
+		t.Fatal("rebuilding a guest without Observe opted it in")
+	}
 	batch, err := proto.Marshal(&v1.PluginEventBatch{Events: []*v1.PluginEvent{{
 		Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_ROUTE, Sequence: 7,
 		Route: &v1.PluginRoute{Family: "vpnv4", Prefix: "10.0.0.0/24"},
@@ -355,5 +358,36 @@ func TestObservationLegacyWASMHost(t *testing.T) {
 	}
 	if m.ExportedFunction("vinbero_guest_features") == nil {
 		t.Fatal("expected a new guest")
+	}
+}
+
+func TestObservationCallbacks(t *testing.T) {
+	host := &logHost{}
+	inst, err := wasm.Instantiate(t.Context(), wasm.Config{
+		Name: "observing", Module: buildGuest(t, "observe.go", false), Ops: host,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = inst.Close(t.Context()) }()
+	if inst.GuestFeatures() != wasm.FeatureObservation {
+		t.Fatal("host did not see Observe registered by the reactor initializer")
+	}
+	for _, event := range []*v1.PluginEvent{
+		{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY, ReplaySource: "self"},
+		{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY, ReplaySource: "future", Observation: &v1.PluginObservation{Topic: "future"}},
+		{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Observation: &v1.PluginObservation{Topic: "future", Key: "a"}},
+		{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY, ReplaySource: "future", Observation: &v1.PluginObservation{Topic: "future"}},
+	} {
+		raw, err := proto.Marshal(&v1.PluginEventBatch{Events: []*v1.PluginEvent{event}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := inst.HandleEvents(t.Context(), raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := strings.Join(host.messages, ","); got != "input self,observe future,observe future,observe future" {
+		t.Fatal(got)
 	}
 }

@@ -79,7 +79,7 @@ func (v *View) Update(events []cplane.Event) error {
 	for _, e := range events {
 		switch e.Kind {
 		case cplane.EventStartOfReplay, cplane.EventEndOfReplay:
-			if e.ReplaySource == Self {
+			if e.Observation.Topic == Self {
 				v.Replaying = e.Kind == cplane.EventStartOfReplay
 				if v.Replaying {
 					clear(v.Items)

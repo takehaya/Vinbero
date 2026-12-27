@@ -1380,7 +1380,9 @@ func (x *PluginEvent) GetObservation() *PluginObservation {
 	return nil
 }
 
-// Each topic has its own replay markers, with replay_source set to topic.
+// On START_OF_REPLAY and END_OF_REPLAY for a topic the host sets both
+// observation.topic and replay_source to the topic. Input stream markers
+// leave observation unset. Observation batches are separate from input batches.
 // A removal has no value. For "self", key names the declaration kind and
 // optionally a route within it, and value encodes PluginItemStatus.
 type PluginObservation struct {

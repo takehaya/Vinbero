@@ -1153,8 +1153,15 @@ host は `self` という topic で、状態の変化を `PLUGIN_EVENT_KIND_OBSE
 再び広告できたら、同じ key で `removed = true`、値は空の event が届きます。
 宣言から経路を外した場合も、撤回が済むとその経路の状態は消えます。
 
-受け取るには、WASM の `vinbero_guest_features() -> i64` または native controller の `GuestFeatures() uint64` で `OBSERVATION` の bit (1024) を立てて返します。
-Go の guest SDK は自動でこの bit を返します。
+Go の plugin をビルドし直しても、`Observe` を設定するまでは届く event は変わりません。
+WASM では `init` で `guest.Handlers.Observe` に `func([]cplane.Event)` 型の関数を指定します。
+native では controller に `Observe([]cplane.Event)` を実装します。
+観測の event とその replay の印は `Observe` だけに届きます。
+WASM の `Events` と native の `Update` には、従来どおりの入力が届きます。
+
+host は WASM の `_initialize` が終わってから `vinbero_guest_features() -> i64` を呼びます。
+Go SDK は `Observe` を設定したときだけ `OBSERVATION` の bit (1024) を立てて返します。
+ABI を直接実装する plugin も、この任意の export で同じ bit を返せば通知を受け取れます。
 host は `input_features` で同じ bit を返します。
 どちらかがこの bit を返さない場合も ABI 1 のまま動作し、観測の event は届きません。
 capability の追加や operator による設定は不要です。
@@ -1184,7 +1191,10 @@ binding の RD が変わっても key は変わりません。
 | SUPPRESSED | GROUP_SIZE | group が大きさの上限を超えた |
 
 worker は BGP とは別の batch でこれらの event を渡します。
-instance ごとに、`replay_source = "self"` の `START_OF_REPLAY` と `END_OF_REPLAY` の間に、その時点で適用が済んでいない項目がすべて届きます。
+instance ごとに、`START_OF_REPLAY` と `END_OF_REPLAY` の間に、その時点で適用が済んでいない項目がすべて届きます。
+前の instance から引き継いだ経路のうち、広告を抑えているものも含みます。
+開始と終了の印には、`observation.topic` と `replay_source` の両方に topic 名 (ここでは `"self"`) が入ります。
+入力の replay の印には `observation` がないので、topic 名を知らなくても区別できます。
 開始時に消すのは self の表だけです。表全体を使う判断は対応する終了の印まで待ちます。
 host は key ごとに最新の変化だけを残すので、再試行で結果が変わらなければ event は届かず、途中の状態は省かれることがあります。
 配信待ちの key が 256 個を超えたら、BGP の入力を落とさずに self だけを replay し直します。

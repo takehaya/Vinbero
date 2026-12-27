@@ -401,9 +401,14 @@ ignores the field and writes the entry into the global VRF, so the Go SDK does
 not send a VRF to it, and a plugin that builds the wire itself checks the bit
 first.
 
-To learn which routes are waiting after a commit, export `vinbero_guest_features() -> i64` and return bit 1024 (`OBSERVATION`).
-Native controllers can provide `GuestFeatures() uint64`.
-The Go guest SDK exports the bit automatically.
+To learn which routes are waiting after a commit, set `guest.Handlers.Observe` in `init` or implement `Observe([]cplane.Event)` on a native controller.
+Rebuilding a Go plugin leaves its event stream unchanged until it sets `Observe`.
+Only this callback receives observations and their replay markers.
+
+For WASM, the host calls the optional `vinbero_guest_features() -> i64` export after `_initialize`.
+The Go guest SDK returns bit 1024 (`OBSERVATION`) only when `Observe` is set.
+On a topic's `START_OF_REPLAY` and `END_OF_REPLAY`, both `observation.topic` and `replay_source` carry the topic name.
+An input replay marker omits `observation`.
 The host reports support in `input_features` and sends `PluginObservation` events on `self` only when both sides support the feature.
 No extra grant or import is needed.
 Older hosts ignore the export, so keep processing BGP even if no self replay arrives.

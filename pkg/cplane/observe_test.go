@@ -3,6 +3,10 @@ package cplane
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bgp"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	sdk "github.com/takehaya/vinbero/sdk/go/cplane"
@@ -277,13 +282,13 @@ func TestObservationRestartAndLease(t *testing.T) {
 	pl := &plugin{ops: p, worker: o.worker}
 	m.observeInstance(pl, observingInstance{})
 	p.observeKinds(true)
-	if e := selfBatch(t, o)[0]; e.Kind != sdk.EventStartOfReplay || e.ReplaySource != "self" {
+	if e := selfBatch(t, o)[0]; e.Kind != sdk.EventStartOfReplay || e.ReplaySource != "self" || e.Observation.Topic != "self" {
 		t.Fatal(e)
 	}
 	leases.Release(LeaseAdvertise, k, ownerB)
 	p.RetryPending()
 	expectItem(t, o, key, selfview.Waiting, selfview.Lease)
-	if e := selfBatch(t, o)[0]; e.Kind != sdk.EventEndOfReplay || e.ReplaySource != "self" {
+	if e := selfBatch(t, o)[0]; e.Kind != sdk.EventEndOfReplay || e.ReplaySource != "self" || e.Observation.Topic != "self" {
 		t.Fatal(e)
 	}
 	expectItem(t, o, key, 0, 0)
@@ -640,5 +645,50 @@ func TestObservationRefreshLeavesWorkerResultsAlone(t *testing.T) {
 	p.observeKinds(false)
 	if !o.worker.caughtUp() {
 		t.Fatal("successful worker pass produced an observation")
+	}
+}
+
+// Compare a rebuilt SDK guest with an ABI 1 module without a feature export.
+// The sequence numbers in the next replay also expose any extra events that
+// the host sent on registration.
+func TestObservationRebuiltGuestStream(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "observer.wasm")
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-buildmode=c-shared", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o", path, "../../sdk/go/cplane/guest/testdata/observer.go")
+	cmd.Env = append(os.Environ(), "GOOS=wasip1", "GOARCH=wasm")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build guest: %v: %s", err, out)
+	}
+	rebuilt, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := func(module []byte) []string {
+		src := newFakeSource()
+		src.seedRib(bgp.RouteEvent{Family: bgp.FamilyVPNv4, VPN: &bgp.VPNRoute{
+			Family: bgp.FamilyVPNv4, Prefix: "10.99.200.0/24", RD: "65100:100", SRv6SID: "fd00:a::100", NextHop: "fd00:12::2",
+		}})
+		m, _ := newTestManager(t, src, nil)
+		if err := m.Register(t.Context(), Registration{Name: "p", Module: module}); err != nil {
+			t.Fatal(err)
+		}
+		waitDelivered(t, m, "p")
+		p := m.plugins["p"]
+		var batches []string
+		onWorker(t, p, func() {
+			handle := p.worker.handler
+			p.worker.handler = func(ctx context.Context, raw []byte) ([]byte, error) {
+				batches = append(batches, string(raw))
+				return handle(ctx, raw)
+			}
+		})
+		if err := m.snapshotFor("p"); err != nil {
+			t.Fatal(err)
+		}
+		waitDelivered(t, m, "p")
+		return batches
+	}
+	want, got := stream(fixtureModule(t, "clock")), stream(rebuilt)
+	if len(want) != 3 || !slices.Equal(want, got) {
+		t.Fatalf("rebuild changed the BGP event stream: got %x, want %x", got, want)
 	}
 }

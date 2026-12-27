@@ -213,12 +213,15 @@ func (h *Harness) replaySelf() {
 		h.mu.Unlock()
 		return
 	}
-	events := []*v1.PluginEvent{{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY, ReplaySource: "self"}}
+	marker := func(kind v1.PluginEventKind) *v1.PluginEvent {
+		return &v1.PluginEvent{Kind: kind, ReplaySource: "self", Observation: &v1.PluginObservation{Topic: "self"}}
+	}
+	events := []*v1.PluginEvent{marker(v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY)}
 	for _, o := range h.self {
 		events = append(events, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Observation: o})
 	}
 	h.mu.Unlock()
-	for _, e := range append(events, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY, ReplaySource: "self"}) {
+	for _, e := range append(events, marker(v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY)) {
 		if _, err := h.Deliver(e); err != nil {
 			h.tb.Fatalf("self replay: %v", err)
 		}

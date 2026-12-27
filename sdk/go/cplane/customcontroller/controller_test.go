@@ -276,9 +276,6 @@ func TestObservationLegacyNativeHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.GuestFeatures()&cplane.FeatureObservation == 0 {
-		t.Fatal("missing native feature")
-	}
 	c.Update([]cplane.Event{{Kind: cplane.EventLocalSID, LocalSID: cplane.LocalSIDAllocated{Name: "self", SID: "fd00::1"}}})
 	c.Tick(1)
 	for _, call := range host.calls {

@@ -41,7 +41,10 @@ For example, removing the binding for `vpn-a` can produce this line on both WASM
 waiting for advertise/vpnv4/vpn-a/10.7.0.0/24: VRF binding unavailable
 ```
 
-The controller reads the `self` observation and leaves the retry to the host.
+The WASM example registers `guest.Handlers.Observe` in `init` and passes each batch to the controller's `Observe` method.
+The native host calls that method directly.
+It logs waiting routes on `self` and leaves retries to the host.
+Rebuilding an existing plugin leaves its event stream unchanged until it sets `Observe`.
 Restoring the binding lets the host advertise the route again.
 Older hosts send no observations.
 

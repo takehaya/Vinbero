@@ -17,6 +17,9 @@ type Handlers struct {
 	Configure func([]byte) error
 	Events    func([]cplane.Event) []cplane.EventResult
 	Tick      func(int64)
+	// Observe opts in to separate batches of observations and their replay
+	// markers. Events receives only the original input streams.
+	Observe func([]cplane.Event)
 }
 
 var handlers Handlers
@@ -34,7 +37,12 @@ func Register(h Handlers) {
 func abiVersion() uint32 { return 1 }
 
 //go:wasmexport vinbero_guest_features
-func guestFeatures() uint64 { return cplane.FeatureObservation }
+func guestFeatures() uint64 {
+	if handlers.Observe == nil {
+		return 0
+	}
+	return cplane.FeatureObservation
+}
 
 //go:wasmexport alloc
 func alloc(size uint32) uint32 {
@@ -90,6 +98,12 @@ func handleEvents(ptr, length uint32) uint64 {
 	events, err := cplane.DecodeEvents(buffer(ptr, length))
 	if err != nil {
 		panic("cplane: malformed event batch")
+	}
+	if len(events) > 0 && events[0].IsObservation() {
+		if handlers.Observe != nil {
+			handlers.Observe(events)
+		}
+		return 0
 	}
 	if handlers.Events == nil {
 		return 0

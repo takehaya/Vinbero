@@ -2,7 +2,11 @@ package native
 
 import (
 	"testing"
+	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/sdk/go/cplane"
 )
@@ -35,5 +39,48 @@ func TestObservationLegacyNativeController(t *testing.T) {
 	}
 	if _, err := i.HandleEvents(t.Context(), replay()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type callbackController struct {
+	input, observations int
+}
+
+func (*callbackController) Tick(int64) {}
+func (c *callbackController) Update(events []cplane.Event) []cplane.EventResult {
+	c.input += len(events)
+	return nil
+}
+func (c *callbackController) Observe(events []cplane.Event) {
+	c.observations += len(events)
+}
+
+func TestObservationNativeCallbacks(t *testing.T) {
+	c := &callbackController{}
+	i := &Instance{controller: c, host: &host{}, timeout: time.Second, limit: 4096}
+	if i.GuestFeatures() != wasm.FeatureObservation {
+		t.Fatal("Observe did not opt in")
+	}
+	start := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_START_OF_REPLAY, ReplaySource: "self"}
+	marker := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY, ReplaySource: "future", Observation: &v1.PluginObservation{Topic: "future"}}
+	value := &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION, Observation: &v1.PluginObservation{Topic: "future", Key: "a"}}
+	deliver := func(events ...*v1.PluginEvent) error {
+		raw, err := proto.Marshal(&v1.PluginEventBatch{Events: events})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = i.HandleEvents(t.Context(), raw)
+		return err
+	}
+	for _, ev := range []*v1.PluginEvent{start, value, marker} {
+		if err := deliver(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := deliver(start, value); err == nil {
+		t.Fatal("accepted a mixed batch")
+	}
+	if c.input != 1 || c.observations != 2 {
+		t.Fatalf("Update got %d events, Observe got %d", c.input, c.observations)
 	}
 }

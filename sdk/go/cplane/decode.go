@@ -31,6 +31,11 @@ func DecodeEvents(data []byte) ([]Event, error) {
 		if err != nil {
 			return false
 		}
+		// Each batch goes to one callback. Reject a mixed batch before
+		// either handler can act on a partial input stream.
+		if len(events) > 0 && events[0].IsObservation() != ev.IsObservation() {
+			return false
+		}
 		events = append(events, ev)
 		return true
 	})

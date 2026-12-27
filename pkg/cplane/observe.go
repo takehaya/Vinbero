@@ -140,7 +140,8 @@ func (o *observations) next() *v1.PluginEventBatch {
 	}
 	defer o.signalLocked()
 	marker := func(kind v1.PluginEventKind) *v1.PluginEventBatch {
-		return &v1.PluginEventBatch{Events: []*v1.PluginEvent{{Kind: kind, Sequence: o.seq.Add(1), ReplaySource: "self"}}}
+		return &v1.PluginEventBatch{Events: []*v1.PluginEvent{{Kind: kind, Sequence: o.seq.Add(1),
+			ReplaySource: "self", Observation: &v1.PluginObservation{Topic: "self"}}}}
 	}
 	// Freeze the snapshot only at dequeue. Changes during the replay
 	// accumulate behind END. A second overflow starts a newer snapshot.
@@ -323,7 +324,7 @@ func (w *worker) deliverObservation(o *observations) {
 		return
 	}
 	// Even replay markers must fit the guest buffer.
-	if b.Events[0].Observation == nil && proto.Size(b) > o.limit {
+	if b.Events[0].Kind != v1.PluginEventKind_PLUGIN_EVENT_KIND_OBSERVATION && proto.Size(b) > o.limit {
 		w.logOversizedObservation()
 		return
 	}

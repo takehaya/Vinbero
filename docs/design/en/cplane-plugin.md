@@ -1193,8 +1193,15 @@ For example, if the binding for `vpn-a` disappears, the plugin receives `WAITING
 When the route goes back on the wire, the host sends the same key with `removed = true` and an empty value.
 Removing a declaration also clears its status once any outstanding withdrawal succeeds.
 
-To receive these events, return the `OBSERVATION` bit (1024) from `vinbero_guest_features() -> i64` in WASM or `GuestFeatures() uint64` in a native controller.
-The Go guest SDK exports it automatically.
+Rebuilding a Go plugin leaves its event stream unchanged until it sets `Observe`.
+For WASM, register `guest.Handlers.Observe` with a function of type `func([]cplane.Event)` in `init`.
+For native plugins, implement `Observe([]cplane.Event)` on the controller.
+Only `Observe` receives observations and their replay markers.
+The WASM `Events` callback and native `Update` method keep receiving the original inputs.
+
+The host calls `vinbero_guest_features() -> i64` after the WASM reactor's `_initialize`.
+The Go SDK returns the `OBSERVATION` bit (1024) only when `Observe` is set.
+A plugin that implements the ABI directly can return this bit from the same optional export.
 The host reports the same bit in `input_features`.
 ABI 1 still works if either side lacks the bit, in which case the guest receives no observations.
 No extra capability or operator setting is required.
@@ -1224,7 +1231,9 @@ The table omits the enum prefixes `STATE_` and `REASON_`.
 | SUPPRESSED | GROUP_SIZE | A group exceeded the size limit. |
 
 The worker delivers these batches separately from BGP.
-Each instance receives the current outstanding items between `START_OF_REPLAY` and `END_OF_REPLAY` with `replay_source = "self"`.
+Each instance receives the current outstanding items between `START_OF_REPLAY` and `END_OF_REPLAY`, including any suppressed routes it inherited.
+Both markers carry the topic in `observation.topic` and `replay_source` (here, `"self"`).
+Input stream markers leave `observation` unset, so a guest can distinguish the two without knowing the topic names.
 Clear only the self table at the start and wait for the matching end before using the whole table.
 The host keeps the latest change per key, so a retry with the same outcome produces no event and intermediate states may disappear.
 More than 256 distinct pending changes trigger a fresh self replay without dropping BGP input.

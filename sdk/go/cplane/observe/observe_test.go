@@ -37,11 +37,11 @@ func TestObservationView(t *testing.T) {
 	if v.Items["groups"] != (ItemStatus{Failed, Apply, "pending retry"}) || v.Replaying {
 		t.Fatalf("view %+v", v)
 	}
-	update(cplane.Event{Kind: cplane.EventStartOfReplay, ReplaySource: Self}, cplane.Event{Kind: cplane.EventEndOfReplay, ReplaySource: "bgp"})
+	update(cplane.Event{Kind: cplane.EventStartOfReplay, ReplaySource: Self, Observation: cplane.Observation{Topic: Self}}, cplane.Event{Kind: cplane.EventEndOfReplay, ReplaySource: "bgp"})
 	if len(v.Items) != 0 || !v.Replaying {
 		t.Fatal("did not isolate self replay")
 	}
-	update(events[0], cplane.Event{Kind: cplane.EventEndOfReplay, ReplaySource: Self})
+	update(events[0], cplane.Event{Kind: cplane.EventEndOfReplay, ReplaySource: Self, Observation: cplane.Observation{Topic: Self}})
 	if len(v.Items) != 1 || v.Replaying {
 		t.Fatal("missing self entry")
 	}

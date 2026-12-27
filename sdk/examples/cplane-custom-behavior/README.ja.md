@@ -34,7 +34,10 @@ locator を変えると SID は新しい address になります (plugin store �
 waiting for advertise/vpnv4/vpn-a/10.7.0.0/24: VRF binding unavailable
 ```
 
-controller は `self` の通知を読み、再試行は host に任せます。
+WASM の例では、`init` で `guest.Handlers.Observe` を登録し、batch ごとに controller の `Observe` を呼びます。
+native では host がこの method を直接呼びます。
+`Observe` は `self` の通知から待機中の経路をログに記録し、再試行は host に任せます。
+既存の plugin をビルドし直しても、`Observe` を設定するまでは届く event は変わりません。
 binding を戻すと、host は再び経路を広告できます。
 古い host からはこの通知は届きません。
 

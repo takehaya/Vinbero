@@ -26,6 +26,11 @@ type Event struct {
 	Observation  Observation
 }
 
+// IsObservation includes replay markers for any observation topic.
+func (e *Event) IsObservation() bool {
+	return e.Kind == EventObservation || e.Observation.Topic != ""
+}
+
 // Observation owns its value. A removed key carries no value.
 type Observation struct {
 	Topic, Key string

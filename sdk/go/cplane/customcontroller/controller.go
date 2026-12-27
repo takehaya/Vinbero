@@ -167,21 +167,20 @@ func (c *Controller) Tick(int64) {
 // host rate-limiter discards, while small live updates still log every prefix.
 const maxSteeringLogsPerBatch = 4
 
-// GuestFeatures opts the native controller into the same events as WASM.
-func (*Controller) GuestFeatures() uint64 { return cplane.FeatureObservation }
+// Observe logs waiting routes. The host retries them.
+func (c *Controller) Observe(events []cplane.Event) {
+	for _, ev := range events {
+		o := ev.Observation
+		if ev.Kind != cplane.EventObservation || o.Topic != observe.Self || o.Removed {
+			continue
+		}
+		if s, err := observe.Decode(o.Value); err == nil && s.State == observe.Waiting {
+			c.log(cplane.LogInfo, "waiting for "+o.Key+": "+s.Text)
+		}
+	}
+}
 
 func (c *Controller) Update(events []cplane.Event) []cplane.EventResult {
-	if len(events) > 0 && (events[0].Kind == cplane.EventObservation || events[0].ReplaySource == observe.Self) {
-		for _, ev := range events {
-			o := ev.Observation
-			if o.Topic == observe.Self && !o.Removed {
-				if s, err := observe.Decode(o.Value); err == nil && s.State == observe.Waiting {
-					c.log(cplane.LogInfo, "waiting for "+o.Key+": "+s.Text)
-				}
-			}
-		}
-		return nil
-	}
 	c.skipped = 0
 	c.routes.Update(events)
 	if c.skipped > maxSteeringLogsPerBatch {

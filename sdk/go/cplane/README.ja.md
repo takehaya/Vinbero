@@ -289,12 +289,15 @@ daemon の再起動では、名前と address の対応は保証されません�
 
 `cplane.Accepted(err)` が true なら、commit が `StatusWaiting` (4) を返しても宣言は有効です。
 適用が済んでいない項目を調べるには、`github.com/takehaya/vinbero/sdk/go/cplane/observe` の `observe.View` を instance ごとに 1 つ持ちます。
-batch ごとに `view.Update(events)` を呼び、error を確認します。
+`init` で `guest.Handlers.Observe` に `func([]cplane.Event)` 型の関数を指定するか、native controller に `Observe([]cplane.Event)` を実装します。
+`Observe` で batch ごとに `view.Update(events)` を呼び、error を確認します。
+従来の `Events` や `Update` には観測の event もその replay の印も届きません。
 `view.Replaying` が true の間は、表全体に基づく判断を待ちます。
 それ以外のときは、`view.Items` で未完了の項目の最新の状態を key ごとに引けます。
 問題が解消すると key は消えます。
 
-Go の guest SDK は `cplane.FeatureObservation` (1024) を自動で返します。
+Go の plugin をビルドし直しても、`Observe` を設定するまでは届く event は変わりません。
+guest SDK は `Observe` を設定したときだけ `cplane.FeatureObservation` (1024) を返します。
 古い host からは self の replay が届かないので、view は初期状態から空の表として使えます。
 topic が `self` で削除の通知でないことを確かめれば、`observe.Decode(ev.Observation.Value)` で 1 件だけ読むこともできます。
 テストでは `Harness.Observe` で `PluginObservation` を渡せます。

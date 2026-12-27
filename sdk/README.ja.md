@@ -355,9 +355,14 @@ entry をその VRF に置く daemon は、`input_features` で `FeatureHeadendV
 この bit の無い daemon は field を無視して entry を global VRF に書くので、Go SDK はそうした daemon に VRF を送りません。
 wire を自分で組み立てる plugin は、先に bit を確認します。
 
-commit 後にどの経路が待っているかを知るには、`vinbero_guest_features() -> i64` を export し、bit 1024 (`OBSERVATION`) を立てて返します。
-native controller には `GuestFeatures() uint64` を実装します。
-Go の guest SDK はこの bit を自動で返します。
+commit 後にどの経路が待っているかを知るには、`init` で `guest.Handlers.Observe` を指定するか、native controller に `Observe([]cplane.Event)` を実装します。
+Go の plugin をビルドし直しても、`Observe` を設定するまでは届く event は変わりません。
+観測の event とその replay の印は `Observe` だけに届きます。
+
+WASM では、host は `_initialize` の後で任意の export `vinbero_guest_features() -> i64` を呼びます。
+Go の guest SDK は `Observe` を設定したときだけ bit 1024 (`OBSERVATION`) を立てて返します。
+topic ごとの `START_OF_REPLAY` と `END_OF_REPLAY` には `observation.topic` と `replay_source` の両方に topic 名が入ります。
+入力の replay の印には `observation` がありません。
 host は `input_features` で対応を知らせ、両者が対応しているときだけ `self` の `PluginObservation` を送ります。
 grant や import の追加は不要です。
 古い host はこの export を無視するので、self の replay が届かなくても BGP の処理は進めてください。
