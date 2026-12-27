@@ -560,7 +560,7 @@ func (m *Manager) adoptRestored(ctx context.Context, reg Registration, p *plugin
 	}
 	marked, err := m.store.GroupsMarked(reg.Name)
 	if err != nil {
-		m.logger.Warn("could not read whether a plugin declared keyed groups; flushing its state",
+		m.logger.Warn("could not read whether a plugin declared keyed groups",
 			zap.String("plugin", reg.Name), zap.Error(err))
 		return false
 	}
@@ -573,7 +573,7 @@ func (m *Manager) adoptRestored(ctx context.Context, reg Registration, p *plugin
 	m.mu.Unlock()
 	removed, err := p.ops.adoptRestored(ctx, decided, marked)
 	if err != nil {
-		m.logger.Warn("could not adopt the state of a plugin's earlier run; flushing its state",
+		m.logger.Warn("could not adopt the state of a plugin's earlier run",
 			zap.String("plugin", reg.Name), zap.Error(err))
 		return false
 	}
