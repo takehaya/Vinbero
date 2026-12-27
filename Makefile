@@ -315,11 +315,14 @@ cplane-bgp-observer: ## build the read-only GoBGP packet model example
 			-buildvcs=false -ldflags="-s -w" -o ../../../out/cplane-bgp-observer.wasm .
 
 .PHONY: cplane-srpce
-cplane-srpce: ## build the read-only BGP-LS shortest-path example
+cplane-srpce: ## build the BGP-LS shortest-path and SR Policy example
 	mkdir -p out
 	cd sdk/examples/cplane-srpce && \
 		GOOS=wasip1 GOARCH=wasm go build -mod=readonly -buildmode=c-shared -trimpath \
 			-buildvcs=false -ldflags="-s -w" -o ../../../out/cplane-srpce.wasm .
+	cd sdk/examples/cplane-srpce && \
+		GOOS=wasip1 GOARCH=wasm go build -tags policies -mod=readonly -buildmode=c-shared -trimpath \
+			-buildvcs=false -ldflags="-s -w" -o ../../../out/cplane-srpce-policies.wasm .
 
 .PHONY: cplane-route-composition
 cplane-route-composition: ## build the route composition example with write imports

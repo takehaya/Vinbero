@@ -1,0 +1,6 @@
+{
+  "root": "0a000001",
+  "intents": [
+    {"color": 100, "endpoint": "2001:db8::7", "metric": "te", "exclude": ["3"], "preference": 90}
+  ]
+}

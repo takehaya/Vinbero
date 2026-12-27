@@ -273,6 +273,10 @@ Registering a plugin leaves peer sessions unchanged.
 
 The host reports `FeatureLS` (8192) in `input_features` and delivers the topology in `bgp_path`.
 The [srpce example](../../../sdk/examples/cplane-srpce/README.md) reads Node and Link advertisements and computes a shortest-path tree without write capabilities.
+For policy output, build the example with `make cplane-srpce` and register `cplane-srpce-policies.wasm` with JSON intents, `sr_policy`, and grants for the colors and endpoint prefixes.
+The host checks write imports before configuration, so use `cplane-srpce.wasm` for read-only access.
+The controller declares the complete set at the end of replay and checks for changes on each configured tick.
+
 The live stream and snapshots use the same destination key, the complete NLRI serialized by GoBGP.
 Use a GoBGP build that preserves unknown NLRI descriptors, including sub-TLVs of a node descriptor.
 Older decoders that drop these bytes can merge distinct destinations or fail to produce a key.

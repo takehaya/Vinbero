@@ -48,7 +48,7 @@ func lsSeeds(t testing.TB) ([][]byte, []byte) {
 	a := &bgp.PathAttributeLs{
 		PathAttribute: bgp.PathAttribute{Flags: bgp.BGP_ATTR_FLAG_OPTIONAL, Type: bgp.BGP_ATTR_TYPE_LS},
 		TLVs: []bgp.LsTLVInterface{
-			bgp.NewLsTLVSrAlgorithm(&[]byte{0, 128}), bgp.NewLsTLVIGPMetric(&metric),
+			bgp.NewLsTLVAdminGroup(&metric), bgp.NewLsTLVSrAlgorithm(&[]byte{0, 128}), bgp.NewLsTLVIGPMetric(&metric),
 			bgp.NewLsTLVTEDefaultMetric(&metric), bgp.NewLsTLVPrefixMetric(&metric),
 			bgp.NewLsTLVSrv6EndXSID(&bgp.LsSrv6EndXSID{EndpointBehavior: 5, Algorithm: 128, Weight: 2, SIDs: []netip.Addr{sid}, Srv6SIDStructure: bgp.LsSrv6SIDStructure{LocalBlock: 32}}),
 			bgp.NewLsTLVSrv6EndpointBehavior(&bgp.LsSrv6EndpointBehavior{EndpointBehavior: 1, Algorithm: 128}),
@@ -90,7 +90,7 @@ func TestDecodeLS(t *testing.T) {
 			}
 		}
 		a := p.Attributes
-		if a.Discarded || a.IGPMetric == nil || *a.IGPMetric != 0x12345 || a.TEMetric == nil || *a.TEMetric != 0x12345 || a.PrefixMetric == nil || *a.PrefixMetric != 0x12345 || !bytes.Equal(a.Algorithms, []byte{0, 128}) {
+		if a.Discarded || a.AdminGroup != 0x12345 || a.IGPMetric == nil || *a.IGPMetric != 0x12345 || a.TEMetric == nil || *a.TEMetric != 0x12345 || a.PrefixMetric == nil || *a.PrefixMetric != 0x12345 || !bytes.Equal(a.Algorithms, []byte{0, 128}) {
 			t.Fatalf("metrics %+v", a)
 		}
 		if a.End == nil || a.End.Behavior != 1 || a.End.Algorithm != 128 || len(a.EndX) != 1 || a.EndX[0].Behavior != 5 || a.EndX[0].Algorithm != 128 || a.EndX[0].Weight != 2 || a.EndX[0].SID.String() != "2001:db8::42" {

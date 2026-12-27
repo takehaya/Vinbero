@@ -375,7 +375,10 @@ On receipt, a candidate path that carries Route Targets is meant for the headend
 ## Mental model of color binding (auto-steering)
 
 The [srpce plugin](../../../sdk/examples/cplane-srpce/README.md) can calculate shortest paths from the topology received on `ls` (SAFI 71).
-It logs the result and leaves the SR Policy candidates and their selection unchanged.
+With a hex root ID it only logs the tree.
+With JSON intents and an `sr_policy` grant it declares one candidate per color and endpoint, using the requested IGP or TE metric and excluding the specified administrative groups.
+If no segment list can force the path, the plugin omits that candidate.
+Without another active candidate, traffic goes straight to the service SID.
 
 ### Binding routes to SR Policies
 

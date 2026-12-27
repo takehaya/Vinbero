@@ -41,6 +41,7 @@ type LSNode struct {
 // are distinct from zero. Discarded means the attribute was malformed.
 type LSAttributes struct {
 	IGPMetric, TEMetric, PrefixMetric *uint32
+	AdminGroup                        uint32
 	Algorithms                        []byte
 	End                               *LSEndpoint // behavior of LSPath.SID
 	EndX                              []LSEndX
@@ -248,14 +249,17 @@ func (a *LSAttributes) attribute(t uint16, v []byte) bool {
 			return false
 		}
 		a.IGPMetric = &n
-	case bgp.LS_TLV_TE_DEFAULT_METRIC, bgp.LS_TLV_PREFIX_METRIC:
+	case bgp.LS_TLV_TE_DEFAULT_METRIC, bgp.LS_TLV_PREFIX_METRIC, bgp.LS_TLV_ADMIN_GROUP:
 		if len(v) != 4 {
 			return false
 		}
 		n := binary.BigEndian.Uint32(v)
-		if t == bgp.LS_TLV_TE_DEFAULT_METRIC {
+		switch t {
+		case bgp.LS_TLV_ADMIN_GROUP:
+			a.AdminGroup = n
+		case bgp.LS_TLV_TE_DEFAULT_METRIC:
 			a.TEMetric = &n
-		} else {
+		default:
 			a.PrefixMetric = &n
 		}
 	case bgp.LS_TLV_SR_ALGORITHM:

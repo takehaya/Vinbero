@@ -264,6 +264,10 @@ plugin を登録しても peer との session は変わりません。
 
 host は `input_features` の `FeatureLS` (8192) で対応を示し、`bgp_path` で topology を渡します。
 [srpce の例](../../../sdk/examples/cplane-srpce/README.ja.md) は Node と Link の広告を読み、書き込み権限なしで最短経路木を求めます。
+SR Policy を宣言するには、`make cplane-srpce` でビルドした `cplane-srpce-policies.wasm` を登録し、JSON で intent を渡して `sr_policy` と対象の color と endpoint prefix を許可します。
+host は設定を読む前に書き込み用の import を検査するため、読み取り専用の場合は `cplane-srpce.wasm` を使います。
+controller は replay の終了時に全候補を宣言し、その後は設定した tick ごとに変更を確認します。
+
 live の更新でも snapshot でも destination の key は GoBGP が serialize した NLRI 全体です。
 Node descriptor の中の sub-TLV も含め、未知の NLRI descriptor を保持する GoBGP を使ってください。
 その部分を読み飛ばす古い decoder では、別々の経路が 1 つにまとまったり、key を作れなかったりします。
