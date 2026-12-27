@@ -28,6 +28,12 @@ func (m *Manager) bindMaps(r *Registration) (func(), error) {
 		for _, id := range fresh {
 			if err := m.mapBook.registry.ReleaseMap(r.Name, id); err != nil {
 				m.logger.Error("release unused map", zap.Error(err))
+				m.mu.Lock()
+				running := m.plugins[r.Name] != nil
+				m.mu.Unlock()
+				if !running && !m.isUnrestored(r.Name) {
+					m.recordUnrestored(Registration{Name: r.Name, Scope: mapScope(m.mapBook.registry.OwnerMaps(r.Name))}, err)
+				}
 			}
 		}
 	}
@@ -223,13 +229,23 @@ func (p *PluginOps) sweepMaps() time.Time {
 }
 
 func (m *Manager) releaseMaps(name string) error {
-	if m.mapBook.owners[name] == nil {
+	if m.mapBook.registry == nil {
 		return nil
 	}
-	m.applyMu.Lock()
-	defer m.applyMu.Unlock()
-	if err := m.mapBook.release(name, nil); err != nil {
-		return fmt.Errorf("release controller maps: %w", err)
+	if m.mapBook.owners[name] != nil {
+		m.applyMu.Lock()
+		err := m.mapBook.release(name, nil)
+		m.applyMu.Unlock()
+		if err != nil {
+			return fmt.Errorf("release controller maps: %w", err)
+		}
+	}
+	// An upgrade that failed before handover may have failed to undo
+	// a new reservation. No guest has written through that binding.
+	for _, id := range m.mapBook.registry.OwnerMaps(name) {
+		if err := m.mapBook.registry.ReleaseMap(name, id); err != nil {
+			return fmt.Errorf("release unused map: %w", err)
+		}
 	}
 	return nil
 }

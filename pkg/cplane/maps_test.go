@@ -24,10 +24,11 @@ const (
 )
 
 type testMaps struct {
-	dispatch *fakeHeadendOps
-	tables   map[string]*testMap
-	log      []string
-	fail     string
+	failRelease string
+	dispatch    *fakeHeadendOps
+	tables      map[string]*testMap
+	log         []string
+	fail        string
 }
 type testMap struct {
 	*testMaps
@@ -45,6 +46,9 @@ func (f *testMaps) BindMap(owner, id string) (PluginMap, bool, error) {
 	return t, fresh, nil
 }
 func (f *testMaps) ReleaseMap(owner, id string) error {
+	if f.failRelease == id {
+		return errors.New("unpin failure")
+	}
 	if f.tables[id].owner != owner {
 		return errors.New("wrong owner")
 	}
@@ -299,6 +303,7 @@ func TestMapStageAndPoison(t *testing.T) {
 }
 
 func TestMapFailedPrune(t *testing.T) {
+	t.Run("failed rollback", testMapFailedRollback)
 	t.Run("prune dispatch first", testMapPruneAfterDispatch)
 	m, f, r := mapManager(t, false)
 	if err := declareMaps(policyRegister(t, m, r), entry(backends, "a", "1")); err != nil {
@@ -373,5 +378,25 @@ func testMapPruneAfterDispatch(t *testing.T) {
 	clearDeleteFailure(f.dispatch)
 	if err := m.Unregister(context.Background(), r.Name); err != nil || a.owner != "" || len(a.live) != 0 {
 		t.Fatalf("failed to finish cleanup: %v", err)
+	}
+}
+
+func testMapFailedRollback(t *testing.T) {
+	for _, upgrade := range []bool{false, true} {
+		m, f, r := mapManager(t, false)
+		if upgrade {
+			old := r
+			old.Scope.Maps = []string{backends}
+			policyRegister(t, m, old)
+		}
+		r.Scope.Maps = append(r.Scope.Maps, "headend_v4:16/missing")
+		f.failRelease = buckets
+		if m.Register(context.Background(), r) == nil || f.tables[buckets].owner != r.Name {
+			t.Fatal("failed rollback did not leave a binding")
+		}
+		f.failRelease = ""
+		if err := m.Unregister(context.Background(), r.Name); err != nil || len(f.OwnerMaps(r.Name)) != 0 {
+			t.Errorf("unregister after failed rollback (upgrade=%t): %v, owners %v", upgrade, err, f.OwnerMaps(r.Name))
+		}
 	}
 }
