@@ -24,7 +24,8 @@ type headendHold struct {
 
 // Reuse the scope prune's snapshot. A replacement inherits only the
 // original keys still in scope. Later additions remain ordinary outputs.
-func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worker) error {
+func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worker) (err error) {
+	defer func() { err = errors.Join(err, p.sweepPathsLocked()) }()
 	old := p.headendHolds[p.owner]
 	h := &headendHold{}
 	for af, entries := range snapshot {
@@ -43,7 +44,7 @@ func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worke
 		return nil
 	}
 	// AdoptHeld verifies ownership and takes leases without writing.
-	_, err := p.headend.AdoptHeld(p.owner)
+	_, err = p.headend.AdoptHeld(p.owner)
 	if errors.Is(err, headend.ErrUnsoundRecord) {
 		// Clear bare owner records, even in a family with no live keys.
 		_, err = p.headend.ApplySets(p.owner, snapshot[AFv4], snapshot[AFv6], -1)
@@ -110,7 +111,7 @@ func (p *PluginOps) applyHeadendSetLocked(h *headendHold, af AddressFamily, txn 
 		quota = -1
 	}
 	if h == nil || len(h.held[af]) == 0 {
-		return p.headend.ApplySet(p.owner, af, entries, quota)
+		return p.writeFamilyLocked(af, entries, quota)
 	}
 	// DecodeHeadendEntry has already canonicalized the prefixes. Check
 	// duplicates before merging keys or ending the hold.
@@ -128,7 +129,7 @@ func (p *PluginOps) applyHeadendSetLocked(h *headendHold, af AddressFamily, txn 
 	old := h.view[af]
 	h.view[af], h.seq[af] = next, txn.seq
 	quota = h.quota(p.headendQuota()) // the new view names other keys
-	res, err := p.headend.ApplySet(p.owner, af, p.heldSetLocked(h, af), quota)
+	res, err := p.writeFamilyLocked(af, p.heldSetLocked(h, af), quota)
 	if err != nil {
 		h.view[af] = old
 		if refusedForwardingAddition(err) {
@@ -154,7 +155,7 @@ func (p *PluginOps) endHoldLocked(h *headendHold, af AddressFamily) {
 // A failed release is the same complete declaration on the ordinary
 // pending queue. A later commit of this family supersedes it as usual.
 func (p *PluginOps) releaseHeadendsLocked(af AddressFamily, txn *applyTxn, entries []HeadendDesired, quota int) (ApplyResult, error) {
-	res, err := p.headend.ApplySet(p.owner, af, entries, quota)
+	res, err := p.writeFamilyLocked(af, entries, quota)
 	if err != nil && !refusedForwardingAddition(err) {
 		txn.releasing = true
 		p.holdRefused(txn)
@@ -182,6 +183,11 @@ func (p *PluginOps) loadSurvivorsLocked(h *headendHold, af AddressFamily) error 
 }
 
 func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
+	defer func() {
+		if p.sweepPathsLocked() != nil {
+			retry = restoredRetryEvery
+		}
+	}()
 	if p.vrfs != nil {
 		defer p.vrfs.HoldIDs()()
 	}
@@ -200,7 +206,7 @@ func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
 		for _, d := range h.view[af] {
 			if name, ok := p.activeHeadendVRF(d.VRF); ok {
 				entries = append(entries, d)
-				txn.entries = append(txn.entries, declaredHeadend{d, name})
+				txn.entries = append(txn.entries, declaredHeadend{HeadendDesired: d, VRFName: name, paths: p.setFor(d.Entry)})
 			}
 		}
 		p.endHoldLocked(h, af)
@@ -215,7 +221,8 @@ func (p *PluginOps) expireHeadendsLocked(h *headendHold) (retry time.Duration) {
 
 // A local SID cannot leave dispatch while a held route targets it. Also
 // discard a waiting value that would point back to the departing SID.
-func (p *PluginOps) dropSIDHeadendsLocked(h *headendHold, prefixes map[int]map[netip.Addr]bool) error {
+func (p *PluginOps) dropSIDHeadendsLocked(h *headendHold, prefixes map[int]map[netip.Addr]bool) (err error) {
+	defer func() { err = errors.Join(err, p.sweepPathsLocked()) }()
 	if p.vrfs != nil {
 		defer p.vrfs.HoldIDs()()
 	}
@@ -228,13 +235,13 @@ func (p *PluginOps) dropSIDHeadendsLocked(h *headendHold, prefixes map[int]map[n
 		}
 		held, view := h.held[af], h.view[af]
 		h.held[af], h.view[af] = maps.Clone(held), maps.Clone(view)
-		drop := func(_ headend.ID, d HeadendDesired) bool { return targetsSID(*d.Entry, prefixes) }
+		drop := func(_ headend.ID, d HeadendDesired) bool { return p.pathTargetsSID(*d.Entry, prefixes) }
 		maps.DeleteFunc(h.held[af], drop)
 		maps.DeleteFunc(h.view[af], drop)
 		if len(held) == len(h.held[af]) && len(view) == len(h.view[af]) {
 			continue
 		}
-		if _, err := p.headend.ApplySet(p.owner, af, p.heldSetLocked(h, af), -1); err != nil {
+		if _, err := p.writeFamilyLocked(af, p.heldSetLocked(h, af), -1); err != nil {
 			h.held[af], h.view[af] = held, view
 			return err
 		}

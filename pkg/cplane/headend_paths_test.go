@@ -1,0 +1,459 @@
+package cplane
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+	"testing"
+
+	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
+	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	"github.com/takehaya/vinbero/pkg/prober"
+	"google.golang.org/protobuf/proto"
+)
+
+type pathFixture struct {
+	*fakeHeadendOps
+	t                   *testing.T
+	groups              map[uint32]*bpf.EcmpGroupInfo
+	entries             map[uint32][]*bpf.HeadendEntry
+	owners              map[uint32]bpf.OwnerTag
+	probes              map[uint32][]prober.Target
+	puts, starts        int
+	failPut, failRemove bool
+}
+
+func newPathFixture(t *testing.T, f *fakeHeadendOps) *pathFixture {
+	return &pathFixture{fakeHeadendOps: f, t: t, groups: map[uint32]*bpf.EcmpGroupInfo{}, entries: map[uint32][]*bpf.HeadendEntry{}, owners: map[uint32]bpf.OwnerTag{}, probes: map[uint32][]prober.Target{}}
+}
+func (f *pathFixture) ListEcmpGroupOwners() (map[uint32]bpf.OwnerTag, error)  { return f.owners, nil }
+func (f *pathFixture) ListEcmpGroups() (map[uint32]*bpf.EcmpGroupInfo, error) { return f.groups, nil }
+func (f *pathFixture) ListHeadendV4IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error) {
+	out := map[bpf.HeadendID]*bpf.HeadendEntry{}
+	for prefix, e := range f.v4 {
+		out[bpf.HeadendID{Prefix: prefix}] = e
+	}
+	return out, nil
+}
+func (f *pathFixture) ListHeadendV6IDs() (map[bpf.HeadendID]*bpf.HeadendEntry, error) {
+	return nil, nil
+}
+func (f *pathFixture) GetEcmpGroup(id uint32) (*bpf.EcmpGroupInfo, []*bpf.HeadendEntry, error) {
+	return f.groups[id], f.entries[id], nil
+}
+func (f *pathFixture) PutEcmpGroupPolicy(id uint32, paths []bpf.EcmpPath, owner bpf.OwnerTag, primary uint8, closed bool) error {
+	f.puts++
+	if f.groups[id] != nil || f.owners[id] != "" {
+		f.t.Fatalf("overwrote reserved id %x", id)
+	}
+	if f.failPut {
+		return errors.New("injected ECMP write failure")
+	}
+	f.owners[id] = owner
+	info := &bpf.EcmpGroupInfo{NumPaths: uint8(len(paths)), Primary: primary}
+	if closed {
+		info.Flags = 1
+	}
+	f.groups[id] = info
+	for i, m := range paths {
+		info.Weight[i] = m.Weight
+		f.entries[id] = append(f.entries[id], m.Entry)
+	}
+	return nil
+}
+func (f *pathFixture) DeleteEcmpGroup(id uint32, owner bpf.OwnerTag) error {
+	for _, family := range []map[string]*bpf.HeadendEntry{f.v4, f.v6} {
+		for prefix, e := range family {
+			if e.GroupId == id {
+				f.t.Fatalf("%s still references %x", prefix, id)
+			}
+		}
+	}
+	if f.failRemove {
+		return errors.New("injected group delete failure")
+	}
+	if got := f.owners[id]; got != "" && got != owner {
+		f.t.Fatal("foreign group")
+	}
+	delete(f.groups, id)
+	delete(f.entries, id)
+	delete(f.owners, id)
+	return nil
+}
+func (f *pathFixture) RegisterShared(id uint32, targets []prober.Target) {
+	if f.groups[id] == nil || f.probes[id] != nil {
+		f.t.Fatalf("unexpected register %x", id)
+	}
+	f.starts++
+	f.probes[id] = targets
+}
+func (f *pathFixture) Unregister(id uint32) { delete(f.probes, id) }
+func (f *pathFixture) plugin(pool *pathPool, name string) *PluginOps {
+	scope := testScope()
+	scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+	p, err := NewPluginOps(PluginOpsConfig{Headend: f.fakeHeadendOps, Owner: bpf.OwnerPluginBundle(name), Capabilities: wasm.Capabilities{wasm.CapHeadend: {}}, Guard: NewGuard(scope, nil, nil)})
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	p.paths = pool
+	p.headendHolds = map[bpf.OwnerTag]*headendHold{}
+	p.observations = &observations{}
+	if err := p.Publish(); err != nil {
+		f.t.Fatal(err)
+	}
+	return p
+}
+func pathDeclaration(prefix, via string) *v1.PluginHeadendEntry {
+	return &v1.PluginHeadendEntry{TriggerPrefix: prefix, FailClosed: true, Paths: []*v1.PluginHeadendPath{
+		{SrcAddr: "fd00::1", Segments: []string{via, "fd00:4::d4"}, Weight: 3, Probe: &v1.PluginProbe{Dst: "fd00:4::1"}},
+		{SrcAddr: "fd00::1", Segments: []string{"fd00:3::1"}, Tier: 1},
+	}}
+}
+func commitPaths(p *PluginOps, af AddressFamily, h ...*v1.PluginHeadendEntry) error {
+	kind := v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V4
+	if af == AFv6 {
+		kind = v1.PluginApplyKind_PLUGIN_APPLY_KIND_HEADEND_V6
+	}
+	gen, err := p.ApplyBegin(uint32(kind))
+	if err != nil {
+		return err
+	}
+	if len(h) > 0 {
+		data, err := proto.Marshal(&v1.PluginApplyChunk{HeadendEntries: h})
+		if err != nil {
+			return err
+		}
+		if err = p.ApplyPut(gen, data); err != nil {
+			p.ApplyAbort(gen)
+			return err
+		}
+	}
+	return p.ApplyCommit(gen)
+}
+
+func TestHeadendPathsSharing(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	base := bpf.PluginGroupBase
+	f.groups[base] = &bpf.EcmpGroupInfo{}
+	f.owners[base+1] = bpf.OwnerRPC
+	f.v4["192.0.2.0/24"] = &bpf.HeadendEntry{GroupId: base + 2}
+	pool := &pathPool{maps: f, prober: f}
+	p := f.plugin(pool, "chain")
+	a, b := pathDeclaration("10.0.0.0/24", "fd00:2::1"), pathDeclaration("10.0.1.0/24", "fd00:2::1")
+	slices.Reverse(b.Paths)
+	f.beforeCreate = func(string) {
+		if len(f.probes) == 0 {
+			t.Fatal("published trigger before group")
+		}
+	}
+	if err := commitPaths(p, AFv4, a, b); err != nil {
+		t.Fatal(err)
+	}
+	id := f.v4[a.TriggerPrefix].GroupId
+	if id != base+3 || f.v4[b.TriggerPrefix].GroupId != id || f.groups[id].Flags != 1 || f.groups[id].Primary == 0 {
+		t.Fatalf("invalid group %x", id)
+	}
+	if got := f.probes[id]; len(got) != 2 || !slices.ContainsFunc(got, func(t prober.Target) bool { return len(t.Segments) == 1 && t.Segments[0].String() == "fd00:2::1" }) {
+		t.Fatal(got)
+	}
+	f.takeWrites()
+	if err := commitPaths(p, AFv4, b, a); err != nil || f.puts != 1 || f.starts != 1 || len(f.takeWrites()) != 0 {
+		t.Fatalf("no-op wrote maps: %v", err)
+	}
+	v6 := pathDeclaration("fd00:12::/64", "fd00:2::1")
+	if err := commitPaths(p, AFv6, v6); err != nil || f.v6[v6.TriggerPrefix].GroupId != id {
+		t.Fatal(err)
+	}
+	other := f.plugin(pool, "second")
+	if err := commitPaths(other, AFv4, pathDeclaration("10.9.0.0/24", "fd00:2::1")); err != nil || pool.used != 2 {
+		t.Fatal("owners shared group", err)
+	}
+	if err := commitPaths(p, AFv4); err != nil || f.groups[id] == nil {
+		t.Fatal("v6 lost group", err)
+	}
+	if err := p.Flush(); err != nil || f.groups[id] != nil || pool.used != 1 || len(f.probes) != 1 {
+		t.Fatal(err)
+	}
+}
+
+func TestHeadendPathsPartialFailure(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	p := f.plugin(&pathPool{maps: f, prober: f}, "chain")
+	a, b := pathDeclaration("10.0.0.0/24", "fd00:2::1"), pathDeclaration("10.0.1.0/24", "fd00:2::1")
+	if err := commitPaths(p, AFv4, a, b); err != nil {
+		t.Fatal(err)
+	}
+	old := f.v4[a.TriggerPrefix].GroupId
+	a.Paths[0].Weight = 2
+	b.Paths[0].Weight = 2
+	f.failPut = true
+	if err := commitPaths(p, AFv4, a, b); err == nil || f.v4[a.TriggerPrefix].GroupId != old || len(f.groups) != 1 {
+		t.Fatal("failed put moved a key")
+	}
+	f.failPut = false
+	f.failOn = b.TriggerPrefix
+	if err := commitPaths(p, AFv4, a, b); err == nil || len(f.groups) != 2 || f.v4[b.TriggerPrefix].GroupId != old {
+		t.Fatal("lost a live group")
+	}
+	f.failOn = ""
+	if err := commitPaths(p, AFv4, a, b); err != nil || f.groups[old] != nil || len(f.groups) != 1 {
+		t.Fatal(err)
+	}
+	f.failDelete(b.TriggerPrefix)
+	if err := p.Flush(); err == nil || len(f.probes) != 1 {
+		t.Fatal("failed prune released group")
+	}
+	f.failDelete("")
+	f.failRemove = true
+	if err := p.Flush(); err == nil || p.paths.used != 1 {
+		t.Fatal("failed group delete lost its id")
+	}
+	f.failRemove = false
+	if err := p.Flush(); err != nil || p.paths.used != 0 {
+		t.Fatal("cleanup did not converge", err)
+	}
+}
+
+func TestHeadendPathsScopeQuotaStatus(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	p := f.plugin(&pathPool{maps: f}, "chain")
+	a := pathDeclaration("10.0.0.0/24", "fd00:2::1")
+	b := pathDeclaration("10.0.1.0/24", "fd00:3::1")
+	for i, breakIt := range []func(*v1.PluginHeadendEntry){
+		func(e *v1.PluginHeadendEntry) { e.Segments = []string{"fd00::1"} },
+		func(e *v1.PluginHeadendEntry) { e.Paths[0].Tier = 2 },
+		func(e *v1.PluginHeadendEntry) { e.Paths[0].Mode = 16 },
+		func(e *v1.PluginHeadendEntry) { e.Paths[0].Weight = 65536 },
+		func(e *v1.PluginHeadendEntry) { e.Paths[0].Probe.Dst = "fd00:5::1" },
+		func(e *v1.PluginHeadendEntry) { e.Paths[0].Probe.Transit = []string{"::1"} },
+		func(e *v1.PluginHeadendEntry) { e.Paths = make([]*v1.PluginHeadendPath, 9) },
+	} {
+		bad := proto.Clone(b).(*v1.PluginHeadendEntry)
+		breakIt(bad)
+		if err := commitPaths(p, AFv4, a, bad); err == nil || f.puts != 0 {
+			t.Errorf("bad declaration %d passed", i)
+		}
+	}
+	p.quotas.MaxECMPGroups = 1
+	if err := commitPaths(p, AFv4, a, b); err == nil || f.puts != 0 {
+		t.Fatal("group quota")
+	}
+	p.quotas.MaxECMPGroups = 2
+	p.quotas.MaxProbeTargets = 1
+	if err := commitPaths(p, AFv4, a, b); err == nil || f.puts != 0 {
+		t.Fatal("probe quota")
+	}
+	b.Paths[0].Probe.Transit = []string{"fd00:2::1"}
+	p.paths.used = pluginGroupLimit
+	if err := commitPaths(p, AFv4, a, b); !errors.Is(err, errPathCapacity) {
+		t.Fatal(err)
+	}
+	p.observeKinds(false)
+	if got := p.observations.kinds["headend_v4"]; got != v1.PluginItemStatus_REASON_CAPACITY {
+		t.Fatal(got)
+	}
+	p.paths.used = 0
+	p.RetryPending()
+	if got := p.observations.kinds["headend_v4"]; got != v1.PluginItemStatus_REASON_UNPROBED || len(f.groups) != 2 {
+		t.Fatal(got)
+	}
+	if err := commitPaths(p, AFv4); err != nil {
+		t.Fatal(err)
+	}
+	p.observeKinds(false)
+	if len(p.observations.kinds) != 0 {
+		t.Fatal("stale status")
+	}
+}
+
+func TestHeadendPathsRestartAndScope(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := f.plugin(&pathPool{maps: f, store: store}, "chain")
+	a := pathDeclaration("10.0.0.0/24", "fd00:2::1")
+	if err := commitPaths(first, AFv4, a); err != nil {
+		t.Fatal(err)
+	}
+	id := f.v4[a.TriggerPrefix].GroupId
+	p := f.plugin(&pathPool{maps: f, store: store, prober: f}, "chain")
+	var held [2][]HeadendDesired
+	if _, err := p.pruneOutOfScopeHeadendsLocked(&held); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.restoreHeadendsLocked(held, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.probes[id]) != 2 || f.puts != 1 {
+		t.Fatal("probe not restored")
+	}
+	a.Paths[0].Weight = 2
+	if err := commitPaths(p, AFv4, a); err != nil || f.v4[a.TriggerPrefix].GroupId != id || len(f.groups) != 2 {
+		t.Fatal("hold lost", err)
+	}
+	p.BeginInstance()
+	if err := p.Publish(); err != nil {
+		t.Fatal(err)
+	}
+	p.expireHeadendsLocked(p.headendHolds[p.owner])
+	if f.v4[a.TriggerPrefix].GroupId == id || f.groups[id] != nil || len(f.groups) != 1 {
+		t.Fatal("held view not released")
+	}
+	next := f.plugin(p.paths, "chain")
+	next.guard.scope.ProbeDestinations = nil
+	if _, err := next.PruneOutOfScope(context.Background()); err != nil || len(f.probes) != 0 || len(f.groups) != 0 || len(f.v4) != 0 {
+		t.Fatal("out of scope paths survived", err)
+	}
+}
+
+func TestHeadendPathsGroupsComposition(t *testing.T) {
+	p, services := compositionOps(t)
+	f := newPathFixture(t, services.fakeHeadendOps)
+	p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+	p.paths = &pathPool{maps: f, prober: f}
+	for i := 1; i <= 2; i++ {
+		g := grp(fmt.Sprint(i))
+		g.Headends = []*v1.PluginHeadendEntry{pathDeclaration(fmt.Sprintf("10.0.0.%d/32", i), "fd00:2::1")}
+		if err := putGroups(p, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := &v1.PluginApplyChunk{DesiredRevision: 1, ForwardingHeadends: []*v1.PluginForwardingHeadend{{Context: "mobile", Entry: pathDeclaration("10.0.0.3/32", "fd00:2::1")}}}
+	if err := putComposition(p, m); err != nil || len(f.v4) != 3 || f.puts != 1 {
+		t.Fatalf("composition: %v %+v", err, f.v4)
+	}
+	if err := putGroups(p, grp("1"), grp("2")); err != nil || len(f.groups) != 1 || len(f.v4) != 1 {
+		t.Fatal(err)
+	}
+	if err := putComposition(p, &v1.PluginApplyChunk{DesiredRevision: 2}); err != nil || len(f.groups) != 0 {
+		t.Fatal(err)
+	}
+}
+
+func TestHeadendPathsHeldQuotaAndTakeover(t *testing.T) {
+	f := newPathFixture(t, newFakeHeadendOps())
+	p := f.plugin(&pathPool{maps: f, prober: f}, "chain")
+	a := pathDeclaration("10.0.0.0/24", "fd00:2::1")
+	if err := commitPaths(p, AFv4, a); err != nil {
+		t.Fatal(err)
+	}
+	var held [2][]HeadendDesired
+	if _, err := p.pruneOutOfScopeHeadendsLocked(&held); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.restoreHeadendsLocked(held, nil); err != nil {
+		t.Fatal(err)
+	}
+	p.quotas.MaxECMPGroups = 1
+	// The map still names the original group. The deferred view is the
+	// one the other family's declaration must share.
+	a.Paths[0].Segments[0] = "fd00:5::1"
+	if err := commitPaths(p, AFv4, a); err != nil {
+		t.Fatal(err)
+	}
+	v6 := pathDeclaration("fd00:12::/64", "fd00:2::1")
+	if err := commitPaths(p, AFv6, v6); err == nil {
+		t.Fatal("held group counted instead of the accepted view")
+	}
+	v6.Paths[0].Segments[0] = "fd00:5::1"
+	if err := commitPaths(p, AFv6, v6); err != nil {
+		t.Fatal(err)
+	}
+	if err := commitPaths(p, AFv6); err != nil {
+		t.Fatal(err)
+	}
+	next := f.plugin(p.paths, "chain")
+	next.headendHolds = p.headendHolds
+	next.guard.scope.ProbeDestinations = nil
+	if _, err := next.PruneOutOfScope(context.Background()); err != nil || len(f.groups)+len(f.probes) != 0 {
+		t.Fatal("removed scope left a deferred group or a probe behind", err)
+	}
+}
+
+func TestHeadendPathsCompositionMatch(t *testing.T) {
+	p, services := compositionOps(t)
+	f := newPathFixture(t, services.fakeHeadendOps)
+	p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+	p.paths = &pathPool{maps: f, prober: f}
+	a := pathDeclaration("10.0.0.3/32", "fd00:2::1")
+	m := &v1.PluginApplyChunk{DesiredRevision: 1, ForwardingHeadends: []*v1.PluginForwardingHeadend{{Context: "mobile", Entry: a}}}
+	if err := putComposition(p, m); err != nil {
+		t.Fatal(err)
+	}
+	for _, changed := range []bool{false, true} {
+		if changed {
+			a.Paths[0].Weight++
+		}
+		d, err := p.normalizeComposition(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		goal := &forwardingGoal{desired: d}
+		if err := p.checkForwardingLocked(goal); err != nil || goal.destructive != changed {
+			t.Fatalf("changed %t, destructive %t: %v", changed, goal.destructive, err)
+		}
+		if matched := len(p.matchingHeadendsLocked(d, nil)) == 1; matched == changed {
+			t.Fatalf("changed %t, matched %t", changed, matched)
+		}
+	}
+}
+
+func TestHeadendPathsCapacityStatus(t *testing.T) {
+	for _, kind := range []string{"groups", "composition"} {
+		t.Run(kind, func(t *testing.T) {
+			p, services := compositionOps(t)
+			f := newPathFixture(t, services.fakeHeadendOps)
+			p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+			p.paths = &pathPool{maps: f, prober: f, used: pluginGroupLimit}
+			p.observations = &observations{}
+			a := pathDeclaration("10.0.0.3/32", "fd00:2::1")
+			if kind == "groups" {
+				g := grp("chains")
+				g.Headends = []*v1.PluginHeadendEntry{a}
+				putGroupsKept(t, p, g)
+			} else {
+				err := putComposition(p, &v1.PluginApplyChunk{DesiredRevision: 1, ForwardingHeadends: []*v1.PluginForwardingHeadend{{Context: "mobile", Entry: a}}})
+				if !errors.Is(err, errPathCapacity) {
+					t.Fatal(err)
+				}
+			}
+			p.observeKinds(false)
+			if got := p.observations.kinds[kind]; got != v1.PluginItemStatus_REASON_CAPACITY {
+				t.Fatalf("%s: %v", kind, got)
+			}
+		})
+	}
+}
+
+func TestHeadendPathsStoredGrant(t *testing.T) {
+	scope, err := ParseScope(ScopeSpec{ProbeDestinations: []string{"fd00:4::1/64"}})
+	if err != nil || !slices.Equal(scope.ProbePrefixes(), []string{"fd00:4::/64"}) {
+		t.Fatal(scope, err)
+	}
+	if _, err := ParseScope(ScopeSpec{ProbeDestinations: []string{"10.0.0.0/8"}}); err == nil {
+		t.Fatal("IPv4 probe grant")
+	}
+	s := newTestStore(t)
+	reg := storedRegistration(t)
+	reg.Scope.ProbeDestinations = scope.ProbeDestinations
+	if err := s.Save(reg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.List()
+	if err != nil || len(got) != 1 || !slices.Equal(got[0].Scope.ProbeDestinations, scope.ProbeDestinations) {
+		t.Fatal("lost probe grant", err)
+	}
+	m := manifestForSave(reg, "guest.wasm")
+	if m.Version != probeManifestVersion {
+		t.Fatal(m.Version)
+	}
+	m.Version = storeManifestVersion
+	if err := validateManifestVersion(reg.Name, m); err == nil {
+		t.Fatal("accepted grant from a pre-probe manifest")
+	}
+}

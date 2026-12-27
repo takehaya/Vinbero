@@ -31,6 +31,8 @@ const (
 	SharedKey  Reason = 11
 	Apply      Reason = 12
 	GroupSize  Reason = 13
+	Unprobed   Reason = 24
+	Capacity   Reason = 25
 )
 
 type ItemStatus struct {

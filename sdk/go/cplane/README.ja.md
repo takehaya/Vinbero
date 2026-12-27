@@ -253,7 +253,7 @@ replay はこの集合を最初から作り直すので、replay の終わりの
 
 VRF を指定するには、`input_features` の bitmap で `FeatureHeadendVRF` を報告する host が必要です。
 これを持たない host は field を無視して entry を global VRF に書いてしまうので、client はそのような宣言を、何も送る前に `ErrNoHeadendVRF` で拒否します。
-VRF を指定しない entry は、どの host でも動きます。
+VRF を指定せずに 1 つの segment 列を使う場合、この機能は不要です。
 
 local SID では、名前、locator、endpoint slot を宣言します。
 address が分からない間は、対応する SID 確保の event が届くまで再試行します。
@@ -284,6 +284,28 @@ host は VPN の RD/RT を、宣言された VRF から導きます。
 1 つの daemon run の中で同じ locator を使う限り、安定した SID の名前は guest を置き換えても address を保ちます。
 locator を変えると SID を割り当て直します。
 daemon の再起動では、名前と address の対応は保証されません。
+
+## backup の path に切り替える
+
+`Paths` で 1 つの prefix に最大 8 本の path を指定します。
+host は tier 0 で生きている path を優先し、すべて停止すると tier 1 に切り替えます。
+同じ tier 内では `Weight` で通信を振り分ける割合を決めます (0 は 1 として扱います)。
+[service chain の例](../../examples/cplane-service-chain/README.ja.md) のように `--probe-dst 2001:db8:4::1/128` で echo の宛先を許可し、prober を有効にします。
+全 path が停止したときに packet を捨てるには `FailClosed` を指定します。
+probe のない path は常に生きているものとして扱います。
+host が `FeatureHeadendPaths` を持たなければ、client は transaction を開く前に `ErrNoHeadendPaths` を返します。
+
+```go
+entry := cplane.HeadendEntry{
+    TriggerPrefix: "192.0.2.0/24",
+    FailClosed:    true,
+    Paths: []cplane.HeadendPath{
+        {Segments: []string{"2001:db8:2::1", "2001:db8:4::d4"}, SrcAddr: "2001:db8:1::1", Probe: &cplane.Probe{Dst: "2001:db8:4::1"}},
+        {Segments: []string{"2001:db8:3::1", "2001:db8:4::d4"}, SrcAddr: "2001:db8:1::1", Probe: &cplane.Probe{Dst: "2001:db8:4::1"}, Tier: 1},
+    },
+}
+return client.ApplyHeadendV4([]cplane.HeadendEntry{entry})
+```
 
 ## commit 後の宣言を追う
 

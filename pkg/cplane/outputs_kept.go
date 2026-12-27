@@ -191,7 +191,7 @@ func (p *PluginOps) removeSIDHeadendsLocked(drop func(AllocatedSID) bool) error 
 			continue
 		}
 		for _, entry := range g.headends {
-			if targetsSID(entry, prefixes) {
+			if p.pathTargetsSID(entry, prefixes) {
 				remove = append(remove, key)
 			}
 		}
@@ -484,7 +484,7 @@ func (p *PluginOps) matchingHeadendsLocked(d compositionDesired, groups []*pendi
 		for af, set := range [][]declaredHeadend{v4, v6} {
 			for _, h := range set {
 				o := headendOutput{af: AddressFamily(af), id: h.ID()}
-				if e, ok := p.groups.value(o); ok && e == *h.Entry {
+				if e, ok := p.groups.value(o); ok && p.matchesHeadend(e, h) {
 					matches[restoredKey(o)] = true
 				}
 			}

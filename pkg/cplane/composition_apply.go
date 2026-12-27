@@ -27,12 +27,16 @@ func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
 	if p.services == nil && (len(d.uplinks) > 0 || len(d.peers) > 0) {
 		return errors.New("service output unavailable")
 	}
+	if err := p.pathQuota([][]declaredHeadend{d.v4, d.v6}, nil, []groupDeclared{{key: "", v4: d.v4, v6: d.v6}}); err != nil {
+		return err
+	}
 	named := p.pendingClaimsLocked()
 	resolved, release, err := holdDeclared(p.vrfs, d.v4, d.v6)
 	if err != nil {
 		return err
 	}
 	defer release()
+	p.matchInstalledPaths(d, resolved)
 	g, err := p.groups.begin([]groupReplace{{v4: resolved[0], v6: resolved[1]}})
 	if err != nil {
 		return err
@@ -261,6 +265,7 @@ func (p *PluginOps) forwardingAppliedLocked(goal *forwardingGoal) {
 }
 
 func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
+	p.forwardCapacity = false
 	d := goal.desired
 	p.serviceEntries = -1
 	if err := p.services.prune(p.owner, d.uplinks, d.peers); err != nil {
@@ -270,6 +275,7 @@ func (p *PluginOps) writeForwardingLocked(goal *forwardingGoal) error {
 		p.serviceEntries = 0
 	}
 	if err := p.applyComposedHeadends(goal); err != nil {
+		p.forwardCapacity = errors.Is(err, errPathCapacity)
 		return err
 	}
 	if p.services == nil {
@@ -370,4 +376,20 @@ func (p *PluginOps) countServicesLocked() error {
 		p.serviceEntries = n
 	}
 	return err
+}
+
+func (p *PluginOps) matchInstalledPaths(d compositionDesired, resolved [][]HeadendDesired) {
+	// Compare against installed ids without allocating a group before
+	// acceptance. An unchanged path set must not trigger withdrawals.
+	for af, set := range [][]declaredHeadend{d.v4, d.v6} {
+		for i, h := range set {
+			if h.paths == nil {
+				continue
+			}
+			out := headendOutput{af: AddressFamily(af), id: resolved[af][i].ID()}
+			if e, ok := p.groups.value(out); ok && p.matchesHeadend(e, h) {
+				resolved[af][i].Entry = &e
+			}
+		}
+	}
 }

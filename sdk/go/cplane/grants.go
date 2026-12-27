@@ -26,6 +26,7 @@ type Grants struct {
 	Locators             []string
 	VRFs                 []string
 	HeadendPrefixes      []netip.Prefix
+	ProbeDestinations    []string
 	HeadendV4Slots       []uint32
 	HeadendV6Slots       []uint32
 	EndpointSlots        []uint32
@@ -64,7 +65,7 @@ func DecodeGrants(data []byte) (Grants, error) {
 				return false
 			}
 			version = d.Uint
-		case 2, 3, 5, 6, 7, 13:
+		case 2, 3, 5, 6, 7, 13, 24:
 			if d.Type != wire.Bytes {
 				return false
 			}
@@ -80,6 +81,8 @@ func DecodeGrants(data []byte) (Grants, error) {
 				g.VRFs = append(g.VRFs, value)
 			case 7:
 				prefixes = append(prefixes, value)
+			case 24:
+				g.ProbeDestinations = append(g.ProbeDestinations, value)
 			case 13:
 				g.OpaqueFamilies = append(g.OpaqueFamilies, value)
 			}

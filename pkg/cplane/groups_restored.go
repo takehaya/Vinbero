@@ -179,7 +179,7 @@ func (p *PluginOps) adoptRestored(ctx context.Context, decided, adoptGroups bool
 	} else {
 		p.headend.ForgetApplied(p.owner)
 		for _, af := range []AddressFamily{AFv4, AFv6} {
-			pruned, perr := p.headend.PruneOwner(p.owner, af)
+			pruned, perr := p.pruneFamilyLocked(af)
 			removed += pruned
 			if perr != nil {
 				return removed, perr

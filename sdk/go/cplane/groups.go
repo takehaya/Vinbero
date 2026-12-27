@@ -154,6 +154,11 @@ func nonUTF8Field(g GroupReplace) string {
 		case !utf8.ValidString(h.VRF):
 			return "a headend's VRF"
 		}
+		for _, p := range h.Paths {
+			if !utf8.ValidString(p.SrcAddr) || !validPathStrings(p.Segments) || (p.Probe != nil && (!utf8.ValidString(p.Probe.Dst) || !validPathStrings(p.Probe.Transit))) {
+				return "a headend path"
+			}
+		}
 		for _, segment := range h.Segments {
 			if !utf8.ValidString(segment) {
 				return "a headend's segment"
@@ -161,6 +166,15 @@ func nonUTF8Field(g GroupReplace) string {
 		}
 	}
 	return ""
+}
+
+func validPathStrings(values []string) bool {
+	for _, v := range values {
+		if !utf8.ValidString(v) {
+			return false
+		}
+	}
+	return true
 }
 
 func encodeGroup(g GroupReplace) []byte {

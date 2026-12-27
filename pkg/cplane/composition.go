@@ -114,22 +114,32 @@ func (p *PluginOps) normalizeForwardingHeadend(h *v1.PluginForwardingHeadend, ou
 	if prefix.Addr().Is6() {
 		af = AFv6
 	}
-	trigger, e, err := DecodeHeadendEntry(h.Entry, af, netip.Addr{})
+	d, err := decodeHeadend(h.Entry, af, netip.Addr{})
 	if err != nil {
 		return err
 	}
-	if _, err = outputAddress(h.Entry.SrcAddr); err != nil {
+	if err = p.guard.checkHeadendIn(af, d.VRFName, d.TriggerPrefix, d.Entry.Mode); err != nil {
 		return err
 	}
-	for i, seg := range h.Entry.Segments {
-		if _, err = outputSegment(i, seg); err != nil {
+	if err = d.paths.checkProbes(p.guard.scope); err != nil {
+		return err
+	}
+	if len(h.Entry.Paths) > 0 {
+		for _, path := range h.Entry.Paths {
+			if _, err = outputAddress(path.SrcAddr); err != nil {
+				return err
+			}
+		}
+	} else {
+		if _, err = outputAddress(h.Entry.SrcAddr); err != nil {
 			return err
 		}
+		for i, seg := range h.Entry.Segments {
+			if _, err = outputSegment(i, seg); err != nil {
+				return err
+			}
+		}
 	}
-	if err = p.guard.checkHeadendIn(af, h.Entry.Vrf, trigger, e.Mode); err != nil {
-		return err
-	}
-	d := declaredHeadend{HeadendDesired: HeadendDesired{TriggerPrefix: trigger, Entry: e}, VRFName: h.Entry.Vrf}
 	resolved, err := resolveDeclared(p.vrfs, []declaredHeadend{d})
 	if err != nil {
 		return err

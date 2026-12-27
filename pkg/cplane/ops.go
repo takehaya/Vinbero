@@ -35,6 +35,11 @@ type notifiedSID struct {
 // registered. A plugin cannot name an owner in a call, which is what keeps
 // one plugin from writing as another.
 type PluginOps struct {
+	paths                            *pathPool
+	unprobed                         [2]bool
+	capacity                         map[v1.PluginApplyKind]bool
+	groupCapacity                    bool // mu
+	forwardCapacity                  bool // applyMu
 	observations                     *observations
 	services                         *compositionMaps
 	policy                           *inputPolicy
@@ -534,14 +539,11 @@ func (p *PluginOps) decodeChunkHeadends(kind v1.PluginApplyKind, raw []*v1.Plugi
 	}
 	entries := make([]declaredHeadend, 0, len(raw))
 	for _, e := range raw {
-		prefix, entry, err := DecodeHeadendEntry(e, af, src)
+		d, err := decodeHeadend(e, af, src)
 		if err != nil {
 			return nil, fmt.Errorf("apply put: %w", err)
 		}
-		entries = append(entries, declaredHeadend{
-			HeadendDesired: HeadendDesired{TriggerPrefix: prefix, Entry: entry},
-			VRFName:        e.GetVrf(),
-		})
+		entries = append(entries, d)
 	}
 	return entries, nil
 }
@@ -1490,8 +1492,17 @@ func (p *PluginOps) applyHeadendTxnLocked(txn *applyTxn) error {
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
 	}
-	res, err := p.applyHeadendSetLocked(h, af, txn, resolved[0])
-	release()
+	defer release()
+	var res ApplyResult
+	err = p.preparePathsLocked([][]declaredHeadend{txn.entries}, resolved, &af, nil)
+	if err == nil {
+		res, err = p.applyHeadendSetLocked(h, af, txn, resolved[0])
+	}
+	err = errors.Join(err, p.sweepPathsLocked())
+	p.pathStatus(txn.kind, err)
+	if errors.Is(err, errPathCapacity) {
+		p.holdRefused(txn)
+	}
 	if err != nil {
 		return fmt.Errorf("apply commit: %w", err)
 	}
@@ -1553,6 +1564,9 @@ func (p *PluginOps) checkScope(txn *applyTxn) error {
 			}
 			if err := p.guard.checkHeadendIn(af, e.VRFName, e.TriggerPrefix, e.Entry.Mode); err != nil {
 				return fmt.Errorf("apply commit: %w", err)
+			}
+			if err := e.paths.checkProbes(p.guard.scope); err != nil {
+				return err
 			}
 		}
 	}
@@ -1657,7 +1671,7 @@ func ValidateChunk(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 	// declaration that names none is valid either way.
 	lent := netip.MustParseAddr("fd00::1")
 	for _, e := range msg.GetHeadendEntries() {
-		if _, _, err := DecodeHeadendEntry(e, af, lent); err != nil {
+		if _, err := decodeHeadend(e, af, lent); err != nil {
 			return err
 		}
 	}
@@ -1692,11 +1706,14 @@ func ValidateChunkInScope(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk, sco
 	}
 	lent := netip.MustParseAddr("fd00::1")
 	for _, e := range msg.GetHeadendEntries() {
-		trigger, entry, err := DecodeHeadendEntry(e, af, lent)
+		d, err := decodeHeadend(e, af, lent)
 		if err != nil {
 			return err
 		}
-		if err := scope.CheckHeadendIn(af, e.GetVrf(), trigger, entry.Mode); err != nil {
+		if err := d.paths.checkProbes(scope); err != nil {
+			return err
+		}
+		if err := scope.CheckHeadendIn(af, e.GetVrf(), d.TriggerPrefix, d.Entry.Mode); err != nil {
 			return err
 		}
 	}
@@ -2013,11 +2030,12 @@ func (p *PluginOps) matchInheritedGroups() (int, error) {
 			reserved, err = p.headend.OwnedCount(p.owner, af)
 		}
 		if err == nil && reserved == len(held) && headendsMatch(af, held, want[af]) {
+			p.recordFamily(af, held)
 			continue
 		}
 		if err == nil {
 			var res ApplyResult
-			res, err = p.headend.ApplySet(p.owner, af, desiredHeadends(want[af]), -1)
+			res, err = p.writeFamilyLocked(af, desiredHeadends(want[af]), -1)
 			removed += res.Pruned
 		}
 		if err != nil && firstErr == nil {
@@ -2026,7 +2044,7 @@ func (p *PluginOps) matchInheritedGroups() (int, error) {
 	}
 	// The successor's first apply still reads the maps in full.
 	p.headend.ForgetApplied(p.owner)
-	return removed, firstErr
+	return removed, errors.Join(firstErr, p.sweepPathsLocked())
 }
 
 // recordedHeadends is every headend the store's groups record, by family.
@@ -2121,6 +2139,9 @@ func (p *PluginOps) fenceLocked() {
 // can be adopted as groups. AdoptHeld independently checks the maps and
 // leases under the reconciler's owner lock.
 func (p *PluginOps) pruneOutOfScopeHeadendsLocked(snapshot *[2][]HeadendDesired) (int, error) {
+	if err := p.paths.seed(); err != nil {
+		return 0, err
+	}
 	var (
 		removed  int
 		firstErr error
@@ -2143,7 +2164,7 @@ func (p *PluginOps) pruneOutOfScopeHeadendsLocked(snapshot *[2][]HeadendDesired)
 				continue
 			}
 			name, named := heldVRFName(p.vrfs, e.VRF)
-			if named && p.caps.Has(wasm.CapHeadend) && p.guard.checkHeadendIn(af, name, e.TriggerPrefix, e.Entry.Mode) == nil {
+			if named && p.mayKeepHeadend(e, af, name) {
 				keep = append(keep, e)
 			}
 		}
@@ -2158,15 +2179,16 @@ func (p *PluginOps) pruneOutOfScopeHeadendsLocked(snapshot *[2][]HeadendDesired)
 			}
 		}
 		if len(keep) == reserved && len(keep) == len(held) {
+			p.recordFamily(af, held)
 			continue
 		}
-		res, err := p.headend.ApplySet(p.owner, af, keep, -1)
+		res, err := p.writeFamilyLocked(af, keep, -1)
 		removed += res.Pruned
 		if err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
-	return removed, firstErr
+	return removed, errors.Join(firstErr, p.sweepPathsLocked())
 }
 
 func (p *PluginOps) pruneOutOfScopeLocalSIDsLocked(ctx context.Context) (int, bool, error) {
@@ -2313,7 +2335,7 @@ func (p *PluginOps) pruneStrictPreservingPersistentLocalSIDs(ctx context.Context
 	)
 	p.headend.ForgetApplied(p.owner)
 	for _, af := range []AddressFamily{AFv4, AFv6} {
-		n, err := p.headend.PruneOwner(p.owner, af)
+		n, err := p.pruneFamilyLocked(af)
 		removed += n
 		if err != nil && firstErr == nil {
 			firstErr = err
@@ -2712,7 +2734,7 @@ func (p *PluginOps) Flush() error {
 	firstErr = p.flushServicesLocked()
 
 	for _, af := range []AddressFamily{AFv4, AFv6} {
-		if _, err := p.headend.PruneOwner(p.owner, af); err != nil && firstErr == nil {
+		if _, err := p.pruneFamilyLocked(af); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

@@ -433,7 +433,7 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict, restored bool) []error {
 	var errs []error
 	if len(keep) == 0 {
 		for _, af := range []AddressFamily{AFv4, AFv6} {
-			if _, err := p.headend.PruneOwner(p.owner, af); err != nil {
+			if _, err := p.pruneFamilyLocked(af); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -443,6 +443,9 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict, restored bool) []error {
 	}
 	if p.groups.stamp != 0 && p.trySparingDeltaLocked(keep) {
 		p.groups.unsure = false
+		if err := p.sweepPathsLocked(); err != nil {
+			return []error{err}
+		}
 		return nil
 	}
 	// Fallback when records are out of sync (stamp == 0 after a prior failure)
@@ -460,12 +463,15 @@ func (p *PluginOps) pruneHeadendsExceptLocked(strict, restored bool) []error {
 		if len(p.groups.unchecked[af]) > 0 {
 			continue
 		}
-		if _, err := p.headend.ApplySet(p.owner, af, desiredHeadends(want[af]), -1); err != nil {
+		if _, err := p.writeFamilyLocked(af, desiredHeadends(want[af]), -1); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	p.headend.ForgetApplied(p.owner)
 	p.groups.keepOnly(keep)
+	if err := p.sweepPathsLocked(); err != nil {
+		errs = append(errs, err)
+	}
 	p.groups.unsure = len(errs) > 0
 	return errs
 }
@@ -482,7 +488,7 @@ func (p *PluginOps) trySparingDeltaLocked(keep map[string]bool) bool {
 	if err != nil {
 		return false
 	}
-	_, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, -1, txn.full)
+	_, stamp, err := p.writeDeltaLocked(txn, -1)
 	if err != nil {
 		return false
 	}

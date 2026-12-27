@@ -45,6 +45,7 @@ func (m *Manager) unregisterUnrestored(name string) error {
 		return err
 	}
 	ops.headendHolds = m.headendHolds
+	ops.paths = m.paths
 	// The flush removes the name's outputs, so it ends what the name
 	// shows about them, as a running instance's flush does.
 	m.mu.Lock()

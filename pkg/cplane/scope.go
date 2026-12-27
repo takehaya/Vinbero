@@ -42,7 +42,8 @@ type Scope struct {
 	VRFs []string
 	// HeadendPrefixes bound the trigger prefixes headend entries may be
 	// installed for. A declared prefix must be contained in one of them.
-	HeadendPrefixes []netip.Prefix
+	HeadendPrefixes   []netip.Prefix
+	ProbeDestinations []netip.Prefix
 	// HeadendV4Slots, HeadendV6Slots and EndpointSlots are the plugin
 	// PROG_ARRAY slots this plugin's own data-plane half occupies.
 	//
@@ -137,6 +138,7 @@ type ScopeSpec struct {
 	Locators             []string
 	VRFs                 []string
 	HeadendPrefixes      []string
+	ProbeDestinations    []string
 	HeadendV4Slots       []uint32
 	HeadendV6Slots       []uint32
 	EndpointSlots        []uint32
@@ -157,6 +159,13 @@ func ParseScope(spec ScopeSpec) (Scope, error) {
 		PrefixSIDSubSubTLVs:  dedupeUint32(spec.PrefixSIDSubSubTLVs),
 		LargeCommunityAdmins: dedupeUint32(spec.LargeCommunityAdmins),
 		OpaqueFamilies:       dedupeStrings(spec.OpaqueFamilies),
+	}
+	for _, raw := range dedupeStrings(spec.ProbeDestinations) {
+		prefix, err := netip.ParsePrefix(raw)
+		if err != nil || !prefix.Addr().Is6() || prefix.Addr().Is4In6() {
+			return Scope{}, fmt.Errorf("cplane scope: invalid IPv6 probe destination prefix %q", raw)
+		}
+		s.ProbeDestinations = append(s.ProbeDestinations, prefix.Masked())
 	}
 	for _, raw := range spec.HeadendPrefixes {
 		pfx, err := netip.ParsePrefix(raw)
@@ -233,7 +242,7 @@ func (s Scope) HeadendPrefixStrings() []string {
 
 // Empty reports a scope that permits nothing.
 func (s Scope) Empty() bool {
-	return len(s.Locators) == 0 && len(s.VRFs) == 0 && len(s.HeadendPrefixes) == 0 &&
+	return len(s.Locators) == 0 && len(s.VRFs) == 0 && len(s.HeadendPrefixes) == 0 && len(s.ProbeDestinations) == 0 &&
 		len(s.HeadendV4Slots) == 0 && len(s.HeadendV6Slots) == 0 && len(s.EndpointSlots) == 0 &&
 		len(s.PrefixSIDSubSubTLVs) == 0 && len(s.LargeCommunityAdmins) == 0 && len(s.OpaqueFamilies) == 0
 }

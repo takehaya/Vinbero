@@ -529,3 +529,28 @@ func TestProbeRoundFollowsSharedTransport(t *testing.T) {
 		t.Fatalf("withdrawal: %+v", got)
 	}
 }
+
+func TestSharedTargets(t *testing.T) {
+	p, w, l := testProber(t)
+	p.RegisterShared(5, []Target{target(0, "fd00::1", "fd00::2"), target(1, "fd00::1", "fd00::2")})
+	p.RegisterShared(6, []Target{{PathIndex: 0}, target(1, "fd00::1", "fd00::2")})
+	for i := 0; i < 4; i++ {
+		p.tick(time.Unix(int64(i+1), 0))
+	}
+	if len(w.sent) != 4 || len(p.tokens) != 1 || l.bitmaps[5] != 0 || l.bitmaps[6] != 1 {
+		t.Fatalf("sent %d, tokens %d, live %v", len(w.sent), len(p.tokens), l.bitmaps)
+	}
+	p.Unregister(5)
+	if len(p.tokens) != 1 {
+		t.Fatal("shared target lost")
+	}
+	p.RegisterShared(7, []Target{target(0, "fd00::1", "fd00::2"), target(1, "fd00::1", "fd00::3")})
+	if l.bitmaps[7] != 2 || len(p.tokens) != 2 {
+		t.Fatal("wrong target identity or down state lost")
+	}
+	p.Unregister(6)
+	p.Unregister(7)
+	if len(p.tokens) != 0 || len(p.shared) != 0 {
+		t.Fatal("targets still registered")
+	}
+}

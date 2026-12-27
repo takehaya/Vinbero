@@ -260,6 +260,8 @@ message PluginItemStatus {
     REASON_SHARED_KEY = 11;
     REASON_APPLY = 12;
     REASON_GROUP_SIZE = 13;
+    REASON_UNPROBED = 24;
+    REASON_CAPACITY = 25;
   }
   State state = 1;
   Reason reason = 2;
@@ -392,6 +394,24 @@ message PluginHeadendEntry {
   // VRF; any other name must be an existing VRF that the plugin's scope
   // grants (the VRF list advertisements and decap VRFs use).
   string vrf = 5;
+  // Use 1..8 paths instead of segments, src_addr and mode.
+  repeated PluginHeadendPath paths = 6;
+  bool fail_closed = 7;
+}
+
+message PluginHeadendPath {
+  repeated string segments = 1;
+  string src_addr = 2;
+  uint32 mode = 3;
+  uint32 weight = 4; // Zero defaults to one.
+  uint32 tier = 5; // 0 primary, 1 backup.
+  PluginProbe probe = 6;
+}
+
+message PluginProbe {
+  string dst = 1;
+  // Defaults to all segments except the terminal service SID.
+  repeated string transit = 2;
 }
 
 // PluginAdvertisedRoute is one route the plugin wants originated.
@@ -615,6 +635,7 @@ message PluginGrants {
   repeated uint32 prefix_sid_sub_sub_tlvs = 11;
   repeated uint32 large_community_admins = 12;
   repeated string opaque_families = 13;
+  repeated string probe_destinations = 24;
 }
 
 message PluginForwardingHeadend {

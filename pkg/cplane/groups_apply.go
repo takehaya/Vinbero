@@ -332,6 +332,7 @@ func (p *PluginOps) applyPendingGroupsPausing(pause func() func() bool) error {
 		}
 	}
 	err := errors.Join(append(errs, sweepErr)...)
+	p.groupCapacity = errors.Is(err, errPathCapacity)
 	p.groupFailure, p.groupCleanupFailure = "", ""
 	if err != nil {
 		p.groupFailure = err.Error()
@@ -734,7 +735,7 @@ func (p *PluginOps) applyHeadendGroups(groups []groupDeclared) error {
 
 // Even on split retries, protect every claim in the declaration.
 // With nil claims the apply cannot evict any held headend.
-func (p *PluginOps) applyProtectingLocked(groups []groupDeclared, named map[string]bool) error {
+func (p *PluginOps) applyProtectingLocked(groups []groupDeclared, named map[string]bool) (err error) {
 	if err := p.recheckRemovedLocked(); err != nil {
 		return err
 	}
@@ -747,6 +748,10 @@ func (p *PluginOps) applyProtectingLocked(groups []groupDeclared, named map[stri
 		return err
 	}
 	defer release()
+	defer func() { err = errors.Join(err, p.sweepPathsLocked()) }()
+	if err = p.preparePathsLocked(sets, resolved, nil, groups); err != nil {
+		return err
+	}
 	replaces := make([]groupReplace, len(groups))
 	for i, g := range groups {
 		for j, set := range [][]declaredHeadend{g.v4, g.v6} {
@@ -840,7 +845,7 @@ func (p *PluginOps) replaceGroupsLocked(replaces []groupReplace, named map[strin
 		}
 		quota = p.headendQuota()
 	}
-	result, stamp, err := p.headend.ApplyDelta(p.owner, p.groups.stamp, txn.changes, quota, txn.full)
+	result, stamp, err := p.writeDeltaLocked(txn, quota)
 	if err != nil {
 		// The stamp survives a refusal that wrote nothing, so the next
 		// apply is still the store's difference: a retry of many

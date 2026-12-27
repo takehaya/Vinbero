@@ -157,6 +157,7 @@ func ownRegistrationAuthority(reg *Registration) {
 	reg.Behaviors = slices.Clone(reg.Behaviors)
 	reg.Scope.Locators = slices.Clone(reg.Scope.Locators)
 	reg.Scope.VRFs = slices.Clone(reg.Scope.VRFs)
+	reg.Scope.ProbeDestinations = slices.Clone(reg.Scope.ProbeDestinations)
 	reg.Scope.HeadendPrefixes = slices.Clone(reg.Scope.HeadendPrefixes)
 	reg.Scope.HeadendV4Slots = slices.Clone(reg.Scope.HeadendV4Slots)
 	reg.Scope.HeadendV6Slots = slices.Clone(reg.Scope.HeadendV6Slots)

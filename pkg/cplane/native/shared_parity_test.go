@@ -66,6 +66,8 @@ func sharedModule(t *testing.T, id string) []byte {
 	t.Helper()
 	path := filepath.Join("..", "..", "..", "out", "cplane-bgp-observer.wasm")
 	switch id {
+	case ServiceChain:
+		path = filepath.Join("..", "..", "..", "out", "cplane-service-chain.wasm")
 	case CustomBehavior:
 		path = filepath.Join("..", "..", "..", "sdk", "examples", "cplane-custom-behavior", "plugin.wasm")
 	case CustomCDplaneBehavior:
@@ -104,7 +106,7 @@ func sharedInstancesWithGrants(t *testing.T, id string, config, grants []byte) (
 	ops := []*sharedOps{{}, {}}
 	for index := range instances {
 		cfg := wasm.Config{Name: id, Ops: ops[index], ConfigBlob: config, Grants: grants}
-		if id == CustomBehavior || id == CustomCDplaneBehavior {
+		if id == CustomBehavior || id == CustomCDplaneBehavior || id == ServiceChain {
 			cfg.Capabilities = wasm.Capabilities{wasm.CapHeadend: {}}
 		}
 		var err error
@@ -370,4 +372,26 @@ func TestNewControllersAdmissionBeforeWrites(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestServiceChainEncodedParity(t *testing.T) {
+	raw, err := os.ReadFile("../../../sdk/examples/cplane-service-chain/config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	instances, ops := sharedInstances(t, ServiceChain, raw)
+	sharedCompare(t, ops)
+	if len(ops[0].Calls) != 3 || ops[0].Calls[1].Method != "put" {
+		t.Fatal("missing headend declaration")
+	}
+	var chunk v1.PluginApplyChunk
+	if err := proto.Unmarshal(ops[0].Calls[1].Data, &chunk); err != nil {
+		t.Fatal(err)
+	}
+	h := chunk.HeadendEntries[0]
+	if !h.FailClosed || len(h.Segments) != 0 || len(h.Paths) != 2 || h.Paths[1].Tier != 1 || h.Paths[0].Probe == nil {
+		t.Fatal(h)
+	}
+	sharedDeliver(t, instances, &v1.PluginEvent{Kind: v1.PluginEventKind_PLUGIN_EVENT_KIND_END_OF_REPLAY, ReplaySource: "bgp"})
+	sharedCompare(t, ops)
 }

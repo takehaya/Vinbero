@@ -359,6 +359,31 @@ apply は transaction ではありません。BPF map に複数 entry を atomic
 積むための staging の単位で、commit までは何も適用されないという意味です。
 map への適用が atomic だという意味ではありません。
 
+### headend の経路の切り替え
+
+1 つの prefix に 1〜8 本の path を宣言すると、host は次に plugin を呼ぶ前でも path を切り替えられます。
+[service chain の例](../../../sdk/examples/cplane-service-chain/README.ja.md) では primary の応答が途絶えた間、backup を経由します。
+headend の capability、trigger prefix、VRF の許可は従来と同じです。
+segments、組み込みの mode、送信元は path ごとに指定し、親では 3 つとも空にします。
+set、group、composition でこの宣言を使える host は `FeatureHeadendPaths` (bit の値は 4096) を通知します。
+
+生きている path がある最初の tier の中で、weight (1〜65535、0 は 1 として扱います) に応じて通信を振り分けます。
+tier 0 を tier 1 より優先します。
+全 path が停止したときに packet を捨てるには `fail_closed` を有効にします。既定では全 path を使います。
+既存の flow への影響は [ECMP の選択方法](ecmp.md) を参照してください。
+
+監視する path では、echo の宛先の IPv6 address を `--probe-dst` で許可し、`probe.dst` に指定します。
+probe は最後の SID を除いたデータ経路の segment を順に通ります。別の経路を通すには `probe.transit` に 1〜9 個の segment を指定します。
+これで、その経路を通って echo の宛先まで届くかどうかが分かります。
+probe のない path は常に生きているものとして扱います。
+[prober](configuration.md#prober) が無効でも host は path を設定し、すべて生きているものとして扱い、`self` の該当する family に `UNPROBED` を表示します。
+
+同じ owner の prefix と address family の間で、同じ path の集合を共有します。
+宣言の順序は問いませんが、weight、tier、probe、全 path が停止したときの動作も一致する必要があります。
+host は新しい group を設定してから headend を切り替え、最後の参照がなくなるまで古い group を残します。
+graceful restart では plugin store に保存した path の情報を、pin した group と現在の probe の許可範囲に照らして確認します。
+生死の bitmap は再起動で失われるので、残した group の probe を再開します。
+
 ### headend の差分適用
 
 headend の宣言は、共有の headend reconciler が owner と family ごとに持つ
@@ -1201,6 +1226,8 @@ binding の RD が変わっても key は変わりません。
 | WAITING | LEASE | 別の owner が経路の key を持っている |
 | WAITING | FORWARDING | composition の転送用 entry を先に書く必要がある |
 | WAITING | HOLD | 別の transaction が済むまで更新を待っている |
+| WAITING | UNPROBED | path を設定したが prober が無効 |
+| WAITING | CAPACITY | plugin 用の ECMP group に空きがない |
 | FAILED | ENCODING | 解決後の経路を encode できない |
 | FAILED | ADVERTISE | BGP が広告を拒否した |
 | FAILED | WITHDRAW | BGP が撤回を拒否した。以前の RD を持つ経路の場合もある |

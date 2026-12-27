@@ -12,7 +12,7 @@ A group is defined across three maps. Giving each writer its own map makes each 
 
 | Map | Key | Value | Writer |
 |------|------|------|------|
-| ecmp_group_map | group_id (u32) | num_paths + weight[8] | control plane |
+| ecmp_group_map | group_id (u32) | num_paths + weight[8] + primary + flags | control plane |
 | ecmp_path_map | {group_id, path_index} | headend_entry (the complete encap definition of one path) | control plane |
 | ecmp_live_map | group_id (u32) | u64 liveness bitmap (bit i = path i up) | prober |
 | ecmp_group_owner_map | group_id (u32) | owner tag | control plane (userspace only) |
@@ -36,7 +36,17 @@ The kernel resolves the neighbour and forwards the packet without waiting for th
 
 The dispatcher (`process_headend_v4/v6`) hashes the inner flow of a packet that hit the headend map with jhash. The input is the 5-tuple; for fragments, unknown protocols and IPv6 with extension headers it falls back to the 3-tuple {src, dst, proto}. For TCP, UDP, UDP-Lite, SCTP and DCCP, the first 4 bytes are {sport, dport}, so they are all read the same way.
 
-A path is chosen by hash % total over the cumulative weights, masked by the live bitmap. Changing the weights gives UCMP. A lookup miss in `ecmp_live_map` means there is no prober, and fails open to all paths live. When the bitmap is all down (the total live weight is 0), it also fails open to all paths. As long as BGP still holds that path set, spreading traffic over paths that may be degraded is judged better than dropping it. For cases where failing open is not allowed, such as single-active EVPN multihoming, bit 0 of `ecmp_group_info.flags` is reserved for fail-closed.
+For [plugin headends](cplane-plugin.md#failover-for-a-headend), XDP intersects the live bitmap with the tier 0 mask (`primary`).
+If any primary is up, only live primaries participate. Otherwise all live paths participate.
+A missing bitmap means all paths are up.
+If the bitmap marks every path down, bit 0 of `flags` makes a plugin headend drop the packet.
+With the bit clear, selection includes all paths in both tiers.
+Ordinary groups leave both fields clear.
+
+XDP takes the flow hash modulo the total eligible weight and selects a path by cumulative weight.
+Changing the eligible set or its weights can move even a flow whose path is still up.
+VPN group IDs start at 1, plugin IDs at `0x40000000` and EVPN IDs at `0x80000000`.
+At startup the plugin allocator also skips IDs found in pinned groups, owner records and headends, including older VPN allocations.
 
 Group resolution is centralized in `ecmp_resolve_headend`. When a group cannot be resolved (there is a group_id but no `ecmp_group_map` entry, or a path slot is missing), it falls back to the parent entry's own segment list. If the parent has no segments and is a pure group reference, it returns NULL and the caller drops the packet. Because the resolver owns this contract, later callers (such as EVPN aliasing) cannot forget to write the drop check.
 
@@ -123,7 +133,7 @@ Tracking is limited to 4096 destinations (`{VRF, family, prefix}`) across the no
 
 Besides the group_id, the trigger entry also holds the segments of the first member. When the data plane cannot resolve the group it falls back to the trigger's own segments, so in the window during a reconcile, forwarding degrades to a single path instead of dropping. Triggers from the previous run are deleted at startup even if they remain in a pinned map ([vrf.md](vrf.md#removing-bgp-entries-at-startup)).
 
-Group ids cannot survive a restart. The owner tag must fit in 64 bytes, and with the prefix in it an IPv6 tag would overflow, so there is no record of which group belonged to which prefix. Instead, at startup Vinbero sweeps the groups it owns, which keeps orphans from piling up generation after generation, and resumes numbering above the ids that remain, so as not to collide with groups held by other owners. The id of its own group whose delete failed and the id of a group that another owner took over before the retry are skipped one by one, so that one stale group at a high id does not use up the range. It also avoids the ids that triggers remaining in the map point to, whoever owns the trigger, and numbers above them. If such an id is in the range of the EVPN segment groups (`0x80000000` and above), segment group numbering resumes above it. A group can be gone while its trigger remains, for example after a graceful restart cleanup, and if that id were assigned to another prefix, the trigger's traffic would be sent to that prefix's SID.
+VPN group IDs are rebuilt on restart. The owner tag must fit in 64 bytes, and with the prefix in it an IPv6 tag would overflow, so there is no record of which group belonged to which prefix. Instead, at startup Vinbero sweeps the groups it owns, which keeps orphans from piling up generation after generation, and resumes numbering above the ids that remain, so as not to collide with groups held by other owners. The id of its own group whose delete failed and the id of a group that another owner took over before the retry are skipped one by one, so that one stale group at a high id does not use up the range. It also avoids the ids that triggers remaining in the map point to, whoever owns the trigger, and numbers above them. If such an id is in the range of the EVPN segment groups (`0x80000000` and above), segment group numbering resumes above it. A group can be gone while its trigger remains, for example after a graceful restart cleanup, and if that id were assigned to another prefix, the trigger's traffic would be sent to that prefix's SID.
 
 ## Multipath in the kernel FIB
 

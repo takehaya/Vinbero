@@ -293,6 +293,8 @@ message CplanePluginScope {
   // OpaqueFamilies are the operator-defined opaque BGP family names
   // (configured under bgp.global.opaque_families) this plugin may originate.
   repeated string opaque_families = 9;
+  // IPv6 prefixes a plugin may send path probes to. Empty grants none.
+  repeated string probe_destinations = 20;
 }
 
 message CplanePluginRegisterResponse {

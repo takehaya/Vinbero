@@ -371,6 +371,31 @@ exists twice at any instant. The "transaction" that the ABI's `apply_begin` open
 staging unit for stacking declaration chunks: nothing is applied until commit. It does
 not mean the map update is atomic.
 
+### Failover for a headend
+
+Declare one to eight paths for a prefix to let the host switch paths between plugin calls.
+The [service chain example](../../../sdk/examples/cplane-service-chain/README.md) forwards through a backup while the primary is down.
+Use the usual headend capability, trigger prefix and VRF grants.
+Give each path its own segments, built-in mode and source and leave those three fields empty on the parent.
+The host advertises `FeatureHeadendPaths` (bit value 4096) for sets, groups and compositions.
+
+Within the first live tier, traffic follows each path's weight (1 to 65535, with zero treated as 1).
+Tier 0 takes priority over tier 1.
+With every path down, set `fail_closed` to drop traffic or leave it clear to use all paths.
+See [ECMP selection](ecmp.md) for the effect on existing flows.
+
+For each path to monitor, grant the IPv6 echo destination with `--probe-dst` and set `probe.dst`.
+The probe visits the data path's segments in order, omitting the last SID, unless you supply a nonempty `probe.transit` list of up to nine segments.
+This tests reachability to the echo destination through those segments.
+A path without a probe stays eligible even when the others fail.
+With the [prober](configuration.md#prober) off, the host installs the paths, treats them as up and reports `UNPROBED` on the family's status in `self`.
+
+The host shares equal path sets for one owner across prefixes and address families.
+Order does not affect identity, but weights, tiers, probes and the all-down policy do.
+It installs a replacement group before switching a headend and keeps the old group until the last reference goes away.
+During graceful restart the host checks the saved path description in the plugin store against the pinned group and the current probe grants.
+It starts probes again for retained groups because the live bitmap is lost on restart.
+
 ### Incremental headend apply
 
 A headend declaration is applied as the difference from "the set from the last successful
@@ -1240,6 +1265,8 @@ The table omits the enum prefixes `STATE_` and `REASON_`.
 | WAITING | LEASE | Another owner holds the route key. |
 | WAITING | FORWARDING | The composition needs its forwarding entries in place first. |
 | WAITING | HOLD | Another transaction delays the update. |
+| WAITING | UNPROBED | The paths are installed with probing disabled. |
+| WAITING | CAPACITY | The plugin ECMP group pool is full. |
 | FAILED | ENCODING | The host cannot encode the resolved route. |
 | FAILED | ADVERTISE | BGP refused the advertisement. |
 | FAILED | WITHDRAW | BGP refused the withdrawal, possibly under the previous RD. |

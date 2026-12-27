@@ -300,6 +300,8 @@ Sets where control-plane plugins ([cplane-plugin.md](cplane-plugin.md)) are stor
 | `native_enabled` | `true` | Allow registering native controllers built into the daemon |
 | `path` | `/var/lib/vinbero/cplane-plugins` | Where registrations are stored. A directory that does not exist and cannot be created does not stop the start: the daemon runs without the store and refuses the plugin RPCs ([persistence.md](persistence.md)) |
 | `quotas.max_headend_entries` | `4096` | One plugin shares this limit across v4 and v6 headend keys (including groups), MUP uplinks, EVPN peers and MAC entries. Equivalent service declarations share a key. Reverse entries, shared MUP gates and EVPN peers and MAC entries kept only for graceful restart are exempt. A negative value means unlimited. One declaration can have up to 131072 entries. Whatever the quota, a declaration whose count in one family exceeds the capacity of its headend map (`headendv4.capacity` / `headendv6.capacity`, default 1024) cannot add or update entries |
+| `quotas.max_ecmp_groups` | `256` | Distinct headend path sets per plugin across both families. All plugins together can hold up to 1024 groups, including groups pending removal. Replacements need a free group. Plugins cannot evict BGP groups |
+| `quotas.max_probe_targets` | `256` | Distinct combinations of probe destination and ordered transit segments per plugin, even with the prober off. A negative value disables either per-plugin limit |
 | `quotas.max_advertised_routes` | `4096` | Number of routes one plugin can advertise. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `quotas.max_local_sids` | `256` | Number of local SIDs one plugin can allocate. A negative value means unlimited. One declaration can have up to 131072 entries |
 | `limits.max_module_bytes` | `16777216` (16 MiB) | Maximum size of a WASM module to load |
@@ -768,6 +770,8 @@ If you enable default_deny, be sure to map the interfaces that the underlay and 
 An `irb` needs a `bridge` facet on the same entry with a `bd_id` of 1..65535, and two entries with the same `bd_id` and `anycast_mac` are refused. The gateway is attached at start after every VRF device and bridge exists, so the order of the entries does not matter, and removing the entry does not detach it (`vinbero vrf irb-detach`). A bridge that cannot carry a gateway, such as a CNI L2 network's or one with IPv6 off when the gateway has an `anycast_ipv6`, is logged and the rest of the node still starts; a gateway with only an IPv4 address attaches to a bridge with IPv6 off. A bridge domain with an IRB gateway runs its BUM in tc mode even when it is set to xdp ([bum_mode.md](bum_mode.md#bridge-features-lost-in-xdp-mode)).
 
 ### `prober.*`
+
+For [plugin headends](cplane-plugin.md#failover-for-a-headend), one probe serves all paths with the same destination and transit segments. Paths without a probe stay up.
 
 Configures the SRv6 liveness prober for ECMP path groups. When enabled, it sends an ICMPv6 echo self-probe for each group member and masks paths that stop answering in `ecmp_live_map`. It requires the BGP applier (`--bgp-enabled`) and a probe source this node owns: `bgp.global.next_hop` when it is set, otherwise the base of `bgp.global.source_locator`. The address must be assigned to an interface, because the echo replies come back to it without SRv6. If a condition is not met, vinberod logs a warning and starts with the prober off. See the prober section of ecmp.md for details.
 

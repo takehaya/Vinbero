@@ -158,6 +158,7 @@ type Manager struct {
 	snapshots              SnapshotSource
 	claims                 BehaviorClaims
 	headend                *headend.Reconciler
+	paths                  *pathPool
 	headendHolds           map[bpf.OwnerTag]*headendHold // guarded by applyMu
 	quotas                 Quotas
 	store                  *Store
@@ -350,6 +351,7 @@ type ManagerConfig struct {
 	ResolveInputTarget     func(bgp.RouteEvent) (string, uint16, bool)
 	RetryForwardingCleanup func()
 	ForwardingMaps         ForwardingMapOps
+	PathProber             pathProber
 	ResolveMUPInstance     func(string) (uint32, error)
 	// Source delivers route events. May be nil, in which case plugins run
 	// but receive nothing -- useful for a daemon started without BGP.
@@ -548,6 +550,9 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	m.localSIDs.peerRoutesHeldUntil = cfg.PeerRoutesHeldUntil
 	if cfg.localSIDNow != nil {
 		m.localSIDs.now = cfg.localSIDNow
+	}
+	if pm, ok := cfg.ForwardingMaps.(pathMaps); ok {
+		m.paths = &pathPool{maps: pm, store: cfg.Store, prober: cfg.PathProber}
 	}
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
@@ -1999,6 +2004,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 		return nil, err
 	}
 	ops.headendHolds = m.headendHolds
+	ops.paths = m.paths
 	var sources *sourceTracker
 	if policy != nil {
 		sources = newSourceTracker(policy, ops.logger)

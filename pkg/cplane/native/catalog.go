@@ -17,6 +17,7 @@ const (
 	CustomBehavior         = "custom-behavior"
 	CustomCDplaneBehavior  = "custom-cdplane-behavior"
 	BGPObserver            = "bgp-observer"
+	ServiceChain           = "service-chain"
 	MUPComposition         = "mup-composition"
 	MUPCompositionObserver = "mup-composition-observer"
 	ImplementationVersion  = "1"
@@ -34,7 +35,7 @@ type Descriptor struct {
 func Lookup(id string) (Descriptor, bool) {
 	identity := fmt.Sprintf("%x", sha256.Sum256([]byte(id+"\x00"+ImplementationVersion+"\x00"+buildidentity.Source)))
 	switch id {
-	case MUPComposition, CustomBehavior, CustomCDplaneBehavior, EVPNIMET:
+	case MUPComposition, CustomBehavior, CustomCDplaneBehavior, EVPNIMET, ServiceChain:
 		return Descriptor{ID: id, Version: ImplementationVersion, Identity: identity, Write: true}, true
 	case MUPCompositionObserver, BGPObserver:
 		return Descriptor{ID: id, Version: ImplementationVersion, Identity: identity}, true

@@ -25,6 +25,7 @@ func EncodeGrants(caps wasm.Capabilities, families []bgp.Family, behaviors []uin
 		Locators:             append([]string(nil), scope.Locators...),
 		Vrfs:                 append([]string(nil), scope.VRFs...),
 		HeadendPrefixes:      scope.HeadendPrefixStrings(),
+		ProbeDestinations:    scope.ProbePrefixes(),
 		HeadendV4Slots:       append([]uint32(nil), scope.HeadendV4Slots...),
 		HeadendV6Slots:       append([]uint32(nil), scope.HeadendV6Slots...),
 		EndpointSlots:        append([]uint32(nil), scope.EndpointSlots...),

@@ -29,6 +29,7 @@ var errNoVRFDirectory = fmt.Errorf("this daemon resolves no VRF names for headen
 type declaredHeadend struct {
 	HeadendDesired
 	VRFName string
+	paths   *pathSet
 }
 
 // namesVRF reports whether any entry names a VRF other than the global one.

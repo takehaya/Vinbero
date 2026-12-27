@@ -12,7 +12,7 @@ group の定義は 3 つの map に分かれます。書き手ごとに map を�
 
 | map | キー | 値 | writer |
 |------|------|------|------|
-| ecmp_group_map | group_id (u32) | num_paths + weight[8] | control plane |
+| ecmp_group_map | group_id (u32) | num_paths + weight[8] + primary + flags | control plane |
 | ecmp_path_map | {group_id, path_index} | headend_entry (path 1 本の完全な encap 定義) | control plane |
 | ecmp_live_map | group_id (u32) | u64 liveness bitmap (bit i = path i up) | prober |
 | ecmp_group_owner_map | group_id (u32) | owner tag | control plane (userspace のみ) |
@@ -36,7 +36,17 @@ kernel は再同期を待たずに隣接解決して転送します。
 
 dispatcher (`process_headend_v4/v6`) は headend map に hit したパケットの inner flow を jhash で hash します。入力は 5-tuple で、fragment や未知の protocol、extension header 付きの IPv6 は {src, dst, proto} の 3-tuple に落とします。TCP、UDP、UDP-Lite、SCTP、DCCP は先頭 4 byte が {sport, dport} なので同じ読み方で済みます。
 
-path の選択は live bitmap でマスクした weight の累積に対する hash % total です。weight を変えれば UCMP になります。`ecmp_live_map` の lookup miss は prober がいないという意味で全 path live に fail open します。bitmap が全滅 (live な weight 合計が 0) の場合も全 path へ fail open します。BGP がまだその path 集合を保持している以上、劣化した可能性のある path に分散する方が drop より良い、という判断です。single-active な EVPN multihoming のように fail open が許されないケースのために、`ecmp_group_info.flags` の bit0 を fail-closed 用に予約してあります。
+[plugin の headend](cplane-plugin.md#headend-の経路の切り替え) では、XDP は生きている path の bitmap と tier 0 の mask (`primary`) の論理積を取ります。
+生きている primary があればその中から、なければ生きている全 path から選びます。
+bitmap がない場合は全 path が生きているものとします。
+全 path が停止した場合、`flags` の bit 0 が立っていれば plugin の headend は packet を捨てます。
+立っていなければ両 tier の全 path を候補にします。
+通常の group は両 field とも 0 です。
+
+XDP は flow の hash を候補の weight の合計で割った余りを求め、weight の累積値と比べて path を選びます。
+候補や weight が変わると、生きている path の flow も別の path に移ることがあります。
+group ID は VPN が 1、plugin が `0x40000000`、EVPN が `0x80000000` から始まります。
+plugin の採番では、以前の VPN が使った ID を含め、起動時に pin された group、owner の記録、headend に残る ID も避けます。
 
 group の解決は `ecmp_resolve_headend` に集約しています。group が解決できないとき (group_id はあるが `ecmp_group_map` に無い、または path slot が無い) は親エントリ自身の segment list に fallback し、親が segment を持たない純粋な group 参照であれば NULL を返して呼び出し元が drop します。この契約を resolver 側に持たせているので、後続の呼び出し元 (EVPN aliasing など) が drop 判定を書き忘れることはありません。
 
@@ -123,7 +133,7 @@ BGP の優先度で member を選ぶ機能はありません。
 
 trigger エントリには group_id に加えて先頭 member の segments も入れます。data plane は group を解決できないとき trigger 自身の segments に fallback するので、reconcile の途中の窓で drop でなく単一 path 転送に degrade します。前回の起動の trigger は、pin した map に残っていても起動時に消します ([vrf.md](vrf.md#起動時の-bgp-の-entry-の削除))。
 
-group id は再起動を跨げません。owner tag は 64 バイトに収まる必要があり、prefix を入れると IPv6 で溢れるため、どの group がどの prefix のものだったかを記録できないからです。そこで起動時に自分が owner の group を sweep して世代ごとの orphan が積み上がるのを防ぎ、他の owner が持つ group と衝突しないよう、残っている id の上から採番を再開します。削除に失敗した自分の group の id と、やり直しの前に他の owner が引き継いだ group の id は、その id だけを飛ばします。高い id に古い group が 1 つ残っても範囲を使い切らないためです。map に残っている trigger が指す id も、誰の trigger でも避けて、その上からにします。EVPN の segment group の範囲 (`0x80000000` 以上) の id なら、segment group の採番をその上からにします。graceful restart の掃除などで group が先に消え、trigger だけが残っていることがあり、その id を別の prefix に割り当てると、trigger の通信がその prefix の SID に送られるためです。
+VPN の group ID は再起動時に割り当て直します。owner tag は 64 バイトに収まる必要があり、prefix を入れると IPv6 で溢れるため、どの group がどの prefix のものだったかを記録できないからです。そこで起動時に自分が owner の group を sweep して世代ごとの orphan が積み上がるのを防ぎ、他の owner が持つ group と衝突しないよう、残っている id の上から採番を再開します。削除に失敗した自分の group の id と、やり直しの前に他の owner が引き継いだ group の id は、その id だけを飛ばします。高い id に古い group が 1 つ残っても範囲を使い切らないためです。map に残っている trigger が指す id も、誰の trigger でも避けて、その上からにします。EVPN の segment group の範囲 (`0x80000000` 以上) の id なら、segment group の採番をその上からにします。graceful restart の掃除などで group が先に消え、trigger だけが残っていることがあり、その id を別の prefix に割り当てると、trigger の通信がその prefix の SID に送られるためです。
 
 ## kernel FIB の multipath
 

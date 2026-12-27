@@ -88,6 +88,7 @@ func newApp() *cli.App {
 // typed nil leaks into an interface and server handlers' nil checks hold when
 // BGP or auto-advertise is disabled.
 type bgpComponents struct {
+	pathProber   *prober.Prober
 	session      *gobgp.Session
 	advertiser   bgp.RouteAdvertiser
 	srPolicyAdv  bgp.SRPolicyController
@@ -572,7 +573,7 @@ func buildDaemonCplaneManager(
 	evpnEntriesRemoved func(),
 	lg *zap.Logger,
 ) (*cplane.Manager, error) {
-	return cplane.NewManager(cplane.ManagerConfig{
+	managerConfig := cplane.ManagerConfig{
 		AllowNative:          cfg.Setting.CplanePlugins.NativeEnabled,
 		EVPNEntriesRemoved:   evpnEntriesRemoved,
 		PeerRoutesHeldUntil:  peerRoutesUntil,
@@ -683,6 +684,8 @@ func buildDaemonCplaneManager(
 		// back as though it were in force.
 		Quotas: cplane.Quotas{
 			MaxHeadendEntries:   cfg.Setting.CplanePlugins.Quotas.MaxHeadendEntries,
+			MaxECMPGroups:       cfg.Setting.CplanePlugins.Quotas.MaxECMPGroups,
+			MaxProbeTargets:     cfg.Setting.CplanePlugins.Quotas.MaxProbeTargets,
 			MaxAdvertisedRoutes: cfg.Setting.CplanePlugins.Quotas.MaxAdvertisedRoutes,
 			MaxLocalSIDs:        cfg.Setting.CplanePlugins.Quotas.MaxLocalSIDs,
 		},
@@ -694,7 +697,11 @@ func buildDaemonCplaneManager(
 			MaxBufferBytes: cfg.Setting.CplanePlugins.Limits.MaxBufferBytes,
 		},
 		Logger: lg.Named("cplane"),
-	})
+	}
+	if bc.pathProber != nil {
+		managerConfig.PathProber = bc.pathProber
+	}
+	return cplane.NewManager(managerConfig)
 }
 
 // claimedSIDChangeHook is what the plugin manager calls when a plugin's local
@@ -918,6 +925,7 @@ func run(cliCtx *cli.Context) error {
 	vpnReplay := makeBGPReplayHook(bc, &routeDemux)
 
 	liveProber, proberIntervalMs, proberMultiplier := startOptionalProber(cfg, vin, bc.applier, lg)
+	bc.pathProber = liveProber
 	if liveProber != nil {
 		defer liveProber.Stop()
 	}

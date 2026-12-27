@@ -251,7 +251,7 @@ static __noinline __u32 ecmp_flow_hash_l2(struct xdp_md *ctx)
 // paths. Returns 0..ECMP_MAX_PATHS-1, or -1 when the group is unresolvable
 // (missing info / zero total weight) and the caller should fall back to the
 // parent entry. When every live path has been marked dead by the prober the
-// selection fails open across the full set: BGP still holds these paths, so
+// default is to fail open across the full set: BGP still holds these paths, so
 // spreading over possibly-degraded paths beats dropping.
 //
 // __noinline caps verifier state growth in the already-large main program
@@ -270,6 +270,12 @@ static __noinline int ecmp_select_path(__u32 group_id, __u32 hash)
     if (lv)
         live = *lv;
 
+    // Every installed weight is positive. One live primary excludes
+    // every backup. Ordinary groups leave the primary mask clear.
+    __u64 primary = live & gi->primary;
+    if (primary)
+        live = primary;
+
     __u32 total_live = 0, total_all = 0;
 #pragma unroll
     for (int i = 0; i < ECMP_MAX_PATHS; i++) {
@@ -281,6 +287,8 @@ static __noinline int ecmp_select_path(__u32 group_id, __u32 hash)
     }
     __u32 total = total_live;
     if (total == 0) {
+        if (gi->flags & 1)
+            return -1; // fail-closed groups have no parent segments
         // All paths probed dead (or all live weights zero): fail open.
         live = ~0ULL;
         total = total_all;

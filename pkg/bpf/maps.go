@@ -29,11 +29,13 @@ import (
 )
 
 const (
-	MaxSegments   = 10
-	IPv4AddrLen   = 4
-	IPv6AddrLen   = 16
-	EcmpMaxPaths  = 8 // Must match ECMP_MAX_PATHS in xdp_prog.h
-	EcmpGroupNone = 0 // headend_entry.group_id sentinel (ECMP_GROUP_NONE)
+	MaxSegments            = 10
+	IPv4AddrLen            = 4
+	IPv6AddrLen            = 16
+	EcmpMaxPaths           = 8 // Must match ECMP_MAX_PATHS in xdp_prog.h
+	PluginGroupBase uint32 = 0x40000000
+	PluginGroupEnd  uint32 = 0x80000000
+	EcmpGroupNone          = 0 // headend_entry.group_id sentinel (ECMP_GROUP_NONE)
 )
 
 // The bd_peer index layout of one bridge domain. It must match MAX_BUM_NEXTHOPS
@@ -3330,6 +3332,12 @@ type EcmpPath struct {
 // letting them mask freshly installed paths would starve those paths until
 // the prober's next write. The prober re-registers after a group change.
 func (m *MapOperations) PutEcmpGroup(groupID uint32, paths []EcmpPath, owner OwnerTag) error {
+	return m.PutEcmpGroupPolicy(groupID, paths, owner, 0, false)
+}
+
+// PutEcmpGroupPolicy installs a group with a primary path mask and the
+// all-dead action. A fail-closed trigger must have no fallback segments.
+func (m *MapOperations) PutEcmpGroupPolicy(groupID uint32, paths []EcmpPath, owner OwnerTag, primary uint8, failClosed bool) error {
 	defer m.encapWrote(m.ecmpPathDsts(paths)...)
 	if err := validateEcmpGroup(groupID, paths); err != nil {
 		return err
@@ -3351,6 +3359,10 @@ func (m *MapOperations) PutEcmpGroup(groupID uint32, paths []EcmpPath, owner Own
 	}
 	var info EcmpGroupInfo
 	info.NumPaths = uint8(n)
+	info.Primary = primary
+	if failClosed {
+		info.Flags = 1
+	}
 	for i, p := range paths {
 		info.Weight[i] = p.Weight
 		pe := *p.Entry

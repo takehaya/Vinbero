@@ -60,6 +60,7 @@ exist yet; the site then shows a page that links to the Japanese page.
 - [Cplane and Dplane behavior configured in JSON](sdk/examples/cplane-custom-cdplane-behavior/README.md) | Advertise a service SID and filter outer IPv6 sources
 - [EVPN static MAC gated by IMET](sdk/examples/cplane-evpn-imet/README.md) | Permit an RT2 static MAC only while an RT3 IMET route is present
 - [MUP route composition](sdk/examples/cplane-route-composition/README.md) | The mupcontroller shared by the native and WASM backends
+- [Service chain failover](sdk/examples/cplane-service-chain/README.md) | Probe two paths for one IPv4 prefix
 
 ## Part 4: Kubernetes
 

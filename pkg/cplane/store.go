@@ -59,6 +59,7 @@ const contextManifestVersion = 3
 
 // Native implementations persist an exact linked source/dependency identity.
 const nativeManifestVersion = 4
+const probeManifestVersion = 5
 
 // manifestScope is the persisted form of a Scope: the five lists nested so
 // they travel as a unit.
@@ -66,6 +67,7 @@ type manifestScope struct {
 	Locators             []string `json:"locators,omitempty"`
 	VRFs                 []string `json:"vrfs,omitempty"`
 	HeadendPrefixes      []string `json:"headend_prefixes,omitempty"`
+	ProbeDestinations    []string `json:"probe_destinations,omitempty"`
 	HeadendV4Slots       []uint32 `json:"headend_v4_slots,omitempty"`
 	HeadendV6Slots       []uint32 `json:"headend_v6_slots,omitempty"`
 	EndpointSlots        []uint32 `json:"endpoint_slots,omitempty"`
@@ -292,6 +294,9 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 	if reg.Backend == BackendNative {
 		version = nativeManifestVersion
 	}
+	if len(reg.Scope.ProbeDestinations) > 0 {
+		version = probeManifestVersion
+	}
 	m := manifest{
 		Backend: reg.Backend, NativeID: reg.NativeID, NativeVersion: reg.NativeVersion, NativeIdentity: reg.NativeIdentity,
 		Version:      version,
@@ -304,6 +309,7 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 			Locators:             reg.Scope.Locators,
 			VRFs:                 reg.Scope.VRFs,
 			HeadendPrefixes:      reg.Scope.HeadendPrefixStrings(),
+			ProbeDestinations:    reg.Scope.ProbePrefixes(),
 			HeadendV4Slots:       reg.Scope.HeadendV4Slots,
 			HeadendV6Slots:       reg.Scope.HeadendV6Slots,
 			EndpointSlots:        reg.Scope.EndpointSlots,
@@ -547,11 +553,12 @@ func (s *Store) Unloadable() []UnloadableManifest {
 				// be reserved. A version too old to have a scope leaves it
 				// zero. A malformed scope is left zero rather than failing the
 				// whole listing -- the plugin is unrestored either way.
-				if (m.Version == storeManifestVersion || m.Version == contextManifestVersion || m.Version == nativeManifestVersion) && m.Scope != nil {
+				if (m.Version == storeManifestVersion || m.Version == contextManifestVersion || m.Version == nativeManifestVersion || m.Version == probeManifestVersion) && m.Scope != nil {
 					if sc, sErr := ParseScope(ScopeSpec{
 						Locators:             m.Scope.Locators,
 						VRFs:                 m.Scope.VRFs,
 						HeadendPrefixes:      m.Scope.HeadendPrefixes,
+						ProbeDestinations:    m.Scope.ProbeDestinations,
 						HeadendV4Slots:       m.Scope.HeadendV4Slots,
 						HeadendV6Slots:       m.Scope.HeadendV6Slots,
 						EndpointSlots:        m.Scope.EndpointSlots,
@@ -694,7 +701,7 @@ func (s *Store) load(name string) (Registration, error) {
 // store-version manifest carrying an input policy, before the rest of the
 // manifest is trusted.
 func validateManifestVersion(name string, m manifest) error {
-	if (m.Version != storeManifestVersion && m.Version != contextManifestVersion && m.Version != nativeManifestVersion) || (m.Input != nil && m.Version == storeManifestVersion) {
+	if (m.Version != storeManifestVersion && m.Version != contextManifestVersion && m.Version != nativeManifestVersion && m.Version != probeManifestVersion) || (m.Scope != nil && len(m.Scope.ProbeDestinations) > 0 && m.Version != probeManifestVersion) || (m.Input != nil && m.Version == storeManifestVersion) {
 		// A version this daemon does not write is refused rather than
 		// coerced. For a version-1 manifest (pre-scope) that is deliberate:
 		// it has no scope, and restoring it under an empty one would prune
@@ -730,7 +737,7 @@ func (s *Store) resolveBackendModule(name string, m *manifest) ([]byte, error) {
 		}
 		return module, nil
 	case BackendNative:
-		if m.Version != nativeManifestVersion || m.Module != "" || m.NativeID == "" || m.NativeVersion == "" || m.NativeIdentity == "" {
+		if (m.Version != nativeManifestVersion && m.Version != probeManifestVersion) || m.Module != "" || m.NativeID == "" || m.NativeVersion == "" || m.NativeIdentity == "" {
 			return nil, fmt.Errorf("cplane store: invalid native manifest")
 		}
 		return nil, nil
@@ -772,6 +779,7 @@ func resolveManifestScope(name string, m manifest) (Scope, error) {
 		Locators:             sc.Locators,
 		VRFs:                 sc.VRFs,
 		HeadendPrefixes:      sc.HeadendPrefixes,
+		ProbeDestinations:    sc.ProbeDestinations,
 		HeadendV4Slots:       sc.HeadendV4Slots,
 		HeadendV6Slots:       sc.HeadendV6Slots,
 		EndpointSlots:        sc.EndpointSlots,

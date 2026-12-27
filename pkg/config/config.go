@@ -708,6 +708,8 @@ type CplanePluginQuotas struct {
 	// unbounded, which is a deliberate escape hatch rather than a value
 	// anyone should reach for.
 	MaxHeadendEntries int `yaml:"max_headend_entries,omitempty"`
+	MaxECMPGroups     int `yaml:"max_ecmp_groups,omitempty"`
+	MaxProbeTargets   int `yaml:"max_probe_targets,omitempty"`
 	// MaxAdvertisedRoutes is the quota that reaches other routers: a
 	// plugin advertising without bound spends its peers' memory too.
 	MaxAdvertisedRoutes int `yaml:"max_advertised_routes,omitempty"`
