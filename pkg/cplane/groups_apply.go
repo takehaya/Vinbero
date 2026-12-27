@@ -866,9 +866,6 @@ func (p *PluginOps) replaceGroupsLocked(replaces []groupReplace, named map[strin
 			} else if result.Created+result.Updated+result.Pruned > 0 {
 				p.groups.unsureCompositionSeq = p.forward.txn.seq
 			}
-			// Before recheckRemovedLocked: it takes the removed outputs out of
-			// the record forgetLeft reads.
-			txn.forgetLeft()
 			p.groups.unchecked = txn.removing()
 			if readErr := p.recheckRemovedLocked(); readErr != nil {
 				return errors.Join(err, readErr)
