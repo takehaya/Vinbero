@@ -2608,9 +2608,9 @@ func TestPendingGroupOutlivesAWithdrawalForItsOldSource(t *testing.T) {
 	}
 }
 
-// A partial write of the first declaration leaves no committed group
-// to repair it. Discarding the stale retry must also remove that write.
-func TestStalePendingGroupLeavesNoPartialWrite(t *testing.T) {
+// A plugin need not declare a group again when a source changes and the
+// group does not: the retry of what it declared completes a partial write.
+func TestPendingGroupStandsWhenItsSourceChanges(t *testing.T) {
 	p, f, d := lossOps(t, lossRemove)
 	h := handVPNRoute(t, d, lossRoute(t, "fd00:2::1"), 1)
 	g := vpnGroup("g", "vpn", "10.1.0.0/24", h)
@@ -2625,9 +2625,11 @@ func TestStalePendingGroupLeavesNoPartialWrite(t *testing.T) {
 	handVPNRoute(t, d, b, 2)
 	f.failOn = ""
 	p.RetryPending()
-	wantOwned(t, p, f)
+	wantOwned(t, p, f, "10.1.0.0/24/1", "10.1.9.0/24/1")
 }
 
+// Applied after B was handed, a group declared from A still counts as
+// built from A: a dropped copy of B takes it out.
 func TestPendingGroupDoesNotTakeALaterRoutesStamp(t *testing.T) {
 	p, f, d := lossOps(t, lossRemove)
 	a, b := lossRoute(t, "fd00:2::1"), lossRoute(t, "fd00:2::2")
@@ -2654,7 +2656,7 @@ func TestPendingGroupDoesNotTakeALaterRoutesStamp(t *testing.T) {
 		t.Fatal(err)
 	}
 	publishReplay(t, p)
-	wantOwned(t, p, f)
+	wantOwned(t, p, f, "10.1.0.0/24/1", "10.1.8.0/24/1")
 	tr.see(b, 4)
 	tr.dropped(b, 4)
 	p.noteInputLoss()
@@ -2662,8 +2664,8 @@ func TestPendingGroupDoesNotTakeALaterRoutesStamp(t *testing.T) {
 	wantOwned(t, p, f)
 }
 
-// The replay returns to the value from before it began. An intervening
-// declaration of B must not be applied as a declaration of A.
+// The replay returns to the value from before it began, and the plugin
+// leaves its declaration from B as it is: the last one it made stands.
 func TestPendingGroupWhenAReplayReturnsToTheOldRoute(t *testing.T) {
 	p, f, d := lossOps(t, lossRemove)
 	a, b := lossRoute(t, "fd00:2::1"), lossRoute(t, "fd00:2::2")
@@ -2679,7 +2681,7 @@ func TestPendingGroupWhenAReplayReturnsToTheOldRoute(t *testing.T) {
 	d.sources.see(a, 4)
 	handVPNRoute(t, d, a, 4)
 	publishReplay(t, p)
-	wantOwned(t, p, f)
+	wantOwned(t, p, f, "10.1.0.0/24/2")
 }
 
 // The tracker sees a drop before the manager marks the input lost. Even

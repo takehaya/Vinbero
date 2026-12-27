@@ -678,8 +678,10 @@ A declaration that names an invalid source is not applied, not kept, and does no
 declaring that key, even within a replay. The commit succeeds. The event that made the source
 invalid reaches the plugin after this, so the plugin can declare again once it receives it.
 The host checks pending declarations again at apply time. It skips a group if any named source
-is invalid or the worker has passed a different value for it since commit. These checks do not
-apply to a group with no headend (a deletion) or one that names no sources.
+is invalid or was withdrawn or lost since commit, even if it is valid again. If the worker only
+passed a different value for a source and the plugin did not declare the group again, the
+declaration stands. For input loss it counts as declared from the earlier value. These checks do
+not apply to a group with no headend (a deletion) or one that names no sources.
 
 When a replay is published, groups that name sources the replay did not pass in the group's
 context are deleted, whether or not the plugin stated that its declarations were complete.

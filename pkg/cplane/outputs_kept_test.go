@@ -2829,7 +2829,10 @@ func allowRouteRetry(p *PluginOps) {
 	}
 }
 
-func TestStalePendingGroupCannotExtendAHeadendHold(t *testing.T) {
+// A pending group protects the headend it takes over past the hold's bound,
+// also after a source changed. Once a source left, even if it returned, the
+// declaration is void and protects nothing.
+func TestPendingGroupExtendsAHeadendHoldUntilItsSourceLeaves(t *testing.T) {
 	old, f := compositionOps(t)
 	if err := putGroups(old, grp("old", [2]byte{1, 1})); err != nil {
 		t.Fatal(err)
@@ -2838,17 +2841,20 @@ func TestStalePendingGroupCannotExtendAHeadendHold(t *testing.T) {
 	p.beginInputReplay()
 	tr := p.groups.sources
 	tr.beginReplay(1)
-	r, h := pathKeyOf("one")
+	w, h := pathKeyOf("one")
 	handPath(tr, "one", 2, "mobile")
 	if err := putGroups(p, withSources(grp("g", [2]byte{1, 1}), h)); err != nil {
 		t.Fatal(err)
 	}
 	p.restoredHoldOverride = time.Nanosecond
+	key, _ := inputSDKRoute(w).BGPKey()
+	tr.hand(key, 3, []string{"mobile"}, "k", [32]byte{1})
 	if p.expireKept() != restoredRetryEvery {
 		t.Fatal("the pending group should protect its headend")
 	}
-	key, _ := inputSDKRoute(r).BGPKey()
-	tr.hand(key, 3, []string{"mobile"}, "k", [32]byte{1})
+	wantOwned(t, p, f, "10.0.0.1/32/1")
+	tr.see(w, 4)
+	handPath(tr, "one", 5, "mobile")
 	p.expireKept()
 	wantOwned(t, p, f)
 }

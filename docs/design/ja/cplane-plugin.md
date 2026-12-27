@@ -659,9 +659,11 @@ source で宣言し直していれば、その group は消しません。消す
 宣言したことになりません。commit は成功します。source を有効でなくした event
 はこの後 plugin に届くので、plugin はそれを受け取ってから宣言し直せます。
 まだ適用していない宣言は、適用時に host がもう一度検査します。挙げた source の
-どれかが無効になった場合や、commit の後で worker がその source の別の値を渡した
-場合は、その group を適用しません。headend の無い group (key の削除) と source を
-挙げない group は検査しません。
+どれかが無効な場合や、commit の後で取り下げられたか失われた場合は、その後で有効に
+戻っていても、その group を適用しません。worker が source の別の値を渡しただけで、
+plugin が group を宣言し直していなければ、元の宣言を適用します。入力を失ったときは、
+前の値から宣言した group として扱います。headend の無い group (key の削除) と
+source を挙げない group は検査しません。
 
 replay を公開するときは、その replay が group の context で渡さなかった source
 を挙げる group を消します。plugin が宣言の完了を述べたかどうかは関係しません。
