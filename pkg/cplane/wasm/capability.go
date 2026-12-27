@@ -21,6 +21,7 @@ const (
 	CapMUP      Capability = "mup"
 	CapEVPN     Capability = "evpn"
 	CapSRPolicy Capability = "sr_policy"
+	CapPublish  Capability = "publish"
 	// CapHeadend lets a plugin declare headend encap entries: which
 	// traffic is steered into which SID list.
 	CapHeadend Capability = "headend"
@@ -67,7 +68,7 @@ func (c Capabilities) Names() []string {
 // valid reports whether a capability is one the host defines.
 func (c Capability) valid() bool {
 	switch c {
-	case CapHeadend, CapAdvertise, CapLocalSID, CapMUP, CapEVPN, CapSRPolicy:
+	case CapHeadend, CapAdvertise, CapLocalSID, CapMUP, CapEVPN, CapSRPolicy, CapPublish:
 		return true
 	default:
 		return false
@@ -76,7 +77,7 @@ func (c Capability) valid() bool {
 
 // capabilityNames lists every capability, for error messages.
 func capabilityNames() []string {
-	return []string{string(CapAdvertise), string(CapHeadend), string(CapLocalSID), string(CapMUP), string(CapEVPN), string(CapSRPolicy)}
+	return []string{string(CapAdvertise), string(CapHeadend), string(CapLocalSID), string(CapMUP), string(CapEVPN), string(CapSRPolicy), string(CapPublish)}
 }
 
 // alwaysLinked are the host functions every plugin gets.
@@ -104,7 +105,7 @@ func alwaysLinked() map[string]struct{} {
 // without the second check a plugin granted only advertise could open a
 // headend transaction through the same door.
 func (c Capabilities) grantsAnyWrite() bool {
-	return c.Has(CapHeadend) || c.Has(CapAdvertise) || c.Has(CapLocalSID) || c.Has(CapMUP) || c.Has(CapEVPN) || c.Has(CapSRPolicy)
+	return c.Has(CapHeadend) || c.Has(CapAdvertise) || c.Has(CapLocalSID) || c.Has(CapMUP) || c.Has(CapEVPN) || c.Has(CapSRPolicy) || c.Has(CapPublish)
 }
 
 // checkImports refuses a module that imports a host function its granted

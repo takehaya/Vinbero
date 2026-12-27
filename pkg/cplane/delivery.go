@@ -76,6 +76,11 @@ func (d delivery) claim() {
 // anyway: a WebAssembly instance has a single linear memory and a single
 // allocator behind it.
 type worker struct {
+	publications        chan *publicationFeed
+	publicationWork     atomic.Int32
+	publicationFailures atomic.Int32
+	publishing          bool // worker only
+
 	observe   chan *observations
 	observing bool // worker only
 	// Successful BGP batches cannot clear a trap on every self replay.
@@ -201,6 +206,8 @@ func newWorker(
 	beforeBatch func(),
 ) *worker {
 	w := &worker{
+		publications: make(chan *publicationFeed, 1),
+
 		observe:     make(chan *observations, 1),
 		routeWake:   make(chan struct{}, 1),
 		name:        name,
@@ -475,6 +482,8 @@ func (w *worker) run() {
 			w.mu.Lock()
 			w.processed += uint64(count)
 			w.mu.Unlock()
+		case f := <-w.publications:
+			f.deliver()
 		case o := <-w.observe:
 			w.deliverObservation(o)
 			w.settle()
@@ -658,6 +667,9 @@ func (w *worker) deliver(batch *v1.PluginEventBatch) bool {
 	}
 	status, err := w.handler(context.Background(), raw)
 	if err != nil {
+		if w.publishing {
+			w.publicationFailures.Add(1)
+		}
 		if w.observing {
 			w.observationFailures.Add(1)
 		}
@@ -764,7 +776,7 @@ func (w *worker) droppedCount() uint64 {
 func (w *worker) caughtUp() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.submitted == w.processed
+	return w.publicationWork.Load() == 0 && w.submitted == w.processed
 }
 
 // reserve counts a batch not submitted yet, so caughtUp stays false until
@@ -789,7 +801,7 @@ func (w *worker) settle() {
 func (w *worker) idle() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.submitted == w.processed && !w.holding && !w.owesSnapshot
+	return w.publicationWork.Load() == 0 && w.submitted == w.processed && !w.holding && !w.owesSnapshot
 }
 
 // takeSnapshotDebt reports whether a drop has left the plugin's view

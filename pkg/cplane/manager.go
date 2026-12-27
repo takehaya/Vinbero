@@ -148,6 +148,7 @@ const MinTickInterval = 100 * time.Millisecond
 // Manager owns the running control-plane plugins.
 type Manager struct {
 	feed                   *HostFeed
+	publications           publicationBook
 	policies               policyBook
 	allowNative            bool
 	resolveInputTarget     func(bgp.RouteEvent) (string, uint16, bool)
@@ -274,6 +275,7 @@ type Manager struct {
 // unregistration and a restart can all touch the same plugin from
 // different goroutines.
 type plugin struct {
+	feed       *publicationFeed // guarded by publications.mu
 	input      *inputDelivery
 	config     []byte
 	name       string
@@ -1026,12 +1028,11 @@ func (m *Manager) validateRegistration(reg *Registration) (*inputPolicy, error) 
 		return nil, err
 	}
 	reg.Scope.AdvertisePrefixes = dedupeStrings(reg.Scope.AdvertisePrefixes)
-	if _, err := m.feed.filters(reg.Scope.Observe, m.quotas.MaxObservedKeys); err != nil {
+	hostTopics, _ := reg.Scope.observationSources()
+	if _, err := m.feed.filters(hostTopics, m.quotas.MaxObservedKeys); err != nil {
 		return nil, err
 	}
-	if len(reg.Scope.Observe) != 0 && envelopeBufferLimit(Registration{Limits: m.limits.Merge(reg.Limits)}) < 1024 {
-		return nil, fmt.Errorf("observe: raise max_buffer_bytes to at least 1024")
-	}
+
 	if reg.Capabilities.Has(wasm.CapSRPolicy) && m.policies.writer == nil {
 		return nil, fmt.Errorf("SR Policy applier unavailable")
 	}
@@ -1152,6 +1153,9 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		return err
 	}
 	reg.Limits = m.limits.Merge(reg.Limits)
+	if err := validateTopics(reg.Scope.Observe); err != nil {
+		return &InvalidRegistrationError{err}
+	}
 	// The running generation must not borrow bytes an API caller can mutate
 	// after registration: every restart uses the same module and config.
 	reg.Module = bytes.Clone(reg.Module)
@@ -1535,6 +1539,7 @@ func (m *Manager) flushPendingOwner(ctx context.Context, reg Registration, p *pl
 //     on it.
 func (m *Manager) failPrune(ctx context.Context, reg Registration, p *plugin, removed int, cause error) error {
 	m.teardown(ctx, p)
+	m.publications.remove(reg.Name)
 	m.mu.Lock()
 	// Only drop the entry this call installed; a concurrent re-register
 	// that already replaced it must win.
@@ -1621,9 +1626,14 @@ func (m *Manager) Restore(ctx context.Context) error {
 	// the daemon holding their pinned state under owners nothing can
 	// reconcile.
 	regs, listErr := m.store.List()
+	restoring := m.publications.beginRestore(regs)
 	for _, reg := range regs {
 		delegates := m.reserveInputDelegation(reg)
-		m.restoreOne(reg, delegates, m.Register(ctx, reg))
+		err := m.Register(ctx, reg)
+		if err != nil {
+			m.publications.replaceIf(reg.Name, restoring, nil)
+		}
+		m.restoreOne(reg, delegates, err)
 	}
 
 	// A manifest that would not even load -- an older format, most often --
@@ -2042,6 +2052,9 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 		return nil, err
 	}
 	ops.headendHolds = m.headendHolds
+	if reg.Capabilities.Has(wasm.CapPublish) {
+		ops.publications = &m.publications
+	}
 	ops.policies, ops.policyName = &m.policies, reg.Name
 	var sources *sourceTracker
 	if policy != nil {
@@ -2184,6 +2197,7 @@ func (m *Manager) Unregister(ctx context.Context, name string) error {
 	// while the plugin can still write would race with a declaration
 	// already in flight.
 	m.teardown(ctx, p)
+	m.publications.remove(name)
 
 	// The flush comes before anything is given up, because a failed flush
 	// has to stay retryable. Releasing the claim first would hand the
@@ -2293,6 +2307,7 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 			o.stopSourcesLocked()
 			o.mu.Unlock()
 		}
+		m.publications.unsubscribe(p)
 		if p.worker.abandon() {
 			// Accepted and never delivered: a successor must not inherit
 			// what these ops installed.
@@ -2342,6 +2357,7 @@ func (m *Manager) Close(ctx context.Context) {
 
 	for _, p := range plugins {
 		m.teardown(ctx, p)
+		m.publications.remove(p.name)
 	}
 }
 
@@ -2414,6 +2430,10 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	m.mu.Unlock()
 
 	p.ops.DiscardTransactions()
+	m.publications.unsubscribe(p)
+	if p.reg.Input == nil {
+		p.ops.invalidatePublications(true)
+	}
 	if !m.handleTrapInput(p, restarts, cause) {
 		return
 	}
@@ -2834,6 +2854,7 @@ func (m *Manager) publish(p *plugin, inst pluginInstance) {
 		p.input.sources.wake()
 	}
 	p.ops.observeKinds(true)
+	m.subscribePublications(p)
 	m.noteReplayPublished(p)
 }
 

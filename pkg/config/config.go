@@ -705,6 +705,7 @@ type CplanePluginsConfig struct {
 
 // CplanePluginQuotas is how much state one plugin may hold.
 type CplanePluginQuotas struct {
+	MaxPublications       int `yaml:"max_publications,omitempty"`
 	MaxSRPolicyCandidates int `yaml:"max_sr_policy_candidates,omitempty"`
 	// MaxHeadendEntries counts v4 and v6 together. Negative means
 	// unbounded, which is a deliberate escape hatch rather than a value

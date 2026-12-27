@@ -39,8 +39,9 @@ type Declaration struct {
 	Kind v1.PluginApplyKind
 	// Entries are the headend entries the plugin asked for, in the order
 	// it declared them.
-	Entries    []*v1.PluginHeadendEntry
-	SRPolicies []*v1.PluginSrPolicyCandidate
+	Entries      []*v1.PluginHeadendEntry
+	Publications []*v1.PluginPublication
+	SRPolicies   []*v1.PluginSrPolicyCandidate
 	// Routes are the routes it asked to have originated.
 	Routes []*v1.PluginAdvertisedRoute
 	// LocalSIDs are the SIDs it asked the host to allocate.
@@ -77,7 +78,7 @@ type Options struct {
 	// refuses it.
 	DenyCommits bool
 	// Capabilities defaults to headend, advertise and local_sid. Name
-	// sr_policy explicitly to test SR Policy declarations. Use the same
+	// sr_policy or publish explicitly to test those declarations. Use the same
 	// capability list and scope that the operator will grant.
 	Capabilities []string
 	// Scope is where those capabilities may be exercised, as the
@@ -93,7 +94,7 @@ type Options struct {
 	// is the one place this harness is deliberately more forgiving than
 	// the daemon: the scope is the operator's decision and a plugin author
 	// writing a module does not always know it yet. A daemon registration
-	// with no scope refuses every declaration, so a plugin that is meant
+	// with no scope refuses shared writes, so a plugin that is meant
 	// to write anything should be exercised here with the scope it will be
 	// given.
 	//
@@ -156,26 +157,11 @@ func New(tb testing.TB, module []byte, opts Options) *Harness {
 	// be refused in production.
 	h.ops = &recorder{denyCommits: opts.DenyCommits, caps: caps, scope: scope,
 		behaviors: append([]uint16(nil), opts.Behaviors...)}
-	inst, err := wasm.Instantiate(context.Background(), wasm.Config{
-		NowMonotonic: h.now.Load,
-		Name:         "harness",
-		Module:       module,
-		ConfigBlob:   opts.Config,
-		Grants:       grants,
-		Limits:       opts.Limits,
-		Ops:          h.ops,
-		Capabilities: caps,
-		Logger:       zap.NewNop(),
-	})
-	if err != nil {
-		tb.Fatalf("plugin was refused: %v", err)
-	}
-	h.inst = inst
+	h.inst = h.instantiate()
 	h.self = make(map[string]*v1.PluginObservation)
 	if h.limits.MaxBufferBytes <= 0 {
 		h.limits.MaxBufferBytes = wasm.DefaultLimits().MaxBufferBytes
 	}
-	tb.Cleanup(func() { _ = inst.Close(context.Background()) })
 	// A plugin may declare local SIDs from configure. Answer those before
 	// the test does anything else, as the daemon does once the plugin is
 	// live.
@@ -184,6 +170,33 @@ func New(tb testing.TB, module []byte, opts Options) *Harness {
 	}
 	h.replaySelf()
 	return h
+}
+
+func (h *Harness) instantiate() *wasm.Instance {
+	h.tb.Helper()
+	inst, err := wasm.Instantiate(context.Background(), wasm.Config{
+		NowMonotonic: h.now.Load,
+		Name:         "harness",
+		Capabilities: h.caps,
+		Module:       h.module,
+		// The config goes back in: the daemon re-instantiates with it too,
+		// and a harness that dropped it would model a restart the daemon
+		// never performs -- a plugin coming back on defaults, or refusing
+		// an empty blob it never received the first time.
+		ConfigBlob: h.config,
+		Grants:     h.grants,
+		Limits:     h.limits,
+		Ops:        h.ops,
+		Logger:     zap.NewNop(),
+	})
+	if err != nil {
+		h.tb.Fatalf("plugin was refused: %v", err)
+	}
+	h.tb.Cleanup(func() { _ = inst.Close(context.Background()) })
+	if err := h.ops.scope.CheckObservationGuest(h.limits, inst.GuestFeatures()); err != nil {
+		h.tb.Fatalf("plugin was refused: %v", err)
+	}
+	return inst
 }
 
 // Observe injects a self update and retains the latest values for Restart.
@@ -355,30 +368,12 @@ func (h *Harness) Restart() {
 	// instance.
 	h.ops.beginInstance()
 
-	inst, err := wasm.Instantiate(context.Background(), wasm.Config{
-		NowMonotonic: h.now.Load,
-		Name:         "harness",
-		Capabilities: h.caps,
-		Module:       h.module,
-		// The config goes back in: the daemon re-instantiates with it too,
-		// and a harness that dropped it would model a restart the daemon
-		// never performs -- a plugin coming back on defaults, or refusing
-		// an empty blob it never received the first time.
-		ConfigBlob: h.config,
-		Grants:     h.grants,
-		Limits:     h.limits,
-		Ops:        h.ops,
-		Logger:     zap.NewNop(),
-	})
-	if err != nil {
-		h.tb.Fatalf("plugin could not be restarted: %v", err)
-	}
+	inst := h.instantiate()
 	_ = old.Close(context.Background())
 
 	h.mu.Lock()
 	h.inst = inst
 	h.mu.Unlock()
-	h.tb.Cleanup(func() { _ = inst.Close(context.Background()) })
 	if err := h.flushAllocated(); err != nil {
 		h.tb.Fatalf("plugin declared local SIDs during configure: %v", err)
 	}
@@ -496,6 +491,10 @@ func (r *recorder) ApplyBegin(kind uint32) (uint64, error) {
 	// declaring something it was not granted passes conformance and is
 	// refused in production.
 	switch applyKind {
+	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_PUBLISH:
+		if !r.caps.Has(wasm.CapPublish) {
+			return 0, fmt.Errorf("apply begin: missing publish capability")
+		}
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY:
 		if !r.caps.Has(wasm.CapSRPolicy) {
 			return 0, fmt.Errorf("apply begin: missing sr_policy capability")
@@ -528,11 +527,11 @@ func (r *recorder) ApplyBegin(kind uint32) (uint64, error) {
 	return r.nextGen, nil
 }
 
-// A refused chunk must not turn an SR Policy replacement into a partial set.
+// A refused chunk must not turn a replacement into a partial set.
 func (r *recorder) RefusePut(generation uint64, _ string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.openKinds[generation] == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
+	if kind := r.openKinds[generation]; kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_PUBLISH {
 		delete(r.open, generation)
 		delete(r.openKinds, generation)
 	}
@@ -573,6 +572,7 @@ func (r *recorder) ApplyPut(generation uint64, chunk []byte) (err error) {
 	if err := validate(kind, &msg); err != nil {
 		return err
 	}
+	acc.Publications = append(acc.Publications, msg.Publications...)
 	acc.SrPolicies = append(acc.SrPolicies, msg.SrPolicies...)
 	acc.HeadendEntries = append(acc.HeadendEntries, msg.GetHeadendEntries()...)
 	acc.AdvertisedRoutes = append(acc.AdvertisedRoutes, msg.GetAdvertisedRoutes()...)
@@ -609,7 +609,7 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 	delete(r.open, generation)
 	kind := r.openKinds[generation]
 	delete(r.openKinds, generation)
-	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
+	if kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_PUBLISH || kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_SR_POLICY {
 		if err := cplane.ValidateChunk(kind, acc); err != nil {
 			return err
 		}
@@ -623,11 +623,12 @@ func (r *recorder) ApplyCommit(generation uint64) error {
 		}
 	}
 	decl := Declaration{
-		Kind:       kind,
-		SRPolicies: acc.SrPolicies,
-		Entries:    acc.GetHeadendEntries(),
-		Routes:     acc.GetAdvertisedRoutes(),
-		LocalSIDs:  acc.GetLocalSids(),
+		Kind:         kind,
+		Publications: acc.Publications,
+		SRPolicies:   acc.SrPolicies,
+		Entries:      acc.GetHeadendEntries(),
+		Routes:       acc.GetAdvertisedRoutes(),
+		LocalSIDs:    acc.GetLocalSids(),
 	}
 	r.committed = append(r.committed, decl)
 

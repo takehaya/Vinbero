@@ -414,6 +414,11 @@ No extra grant or import is needed.
 Older hosts ignore the export, so keep processing BGP even if no self replay arrives.
 See [Tracking outstanding declarations](../docs/design/en/cplane-plugin.md#tracking-outstanding-declarations) for the keys and reasons.
 
+To read the values that `edge` publishes, run `vinbero plugin cplane publications --name edge`.
+To receive changes in another plugin's `Observe` callback, register the reader with `--observe plugin:edge`.
+Only the publisher needs `--capability publish`.
+See [Publish a set of values](go/cplane/README.md#publish-a-set-of-values) for both sides of the exchange.
+
 `configure` receives the operator's configuration bytes unchanged. The
 plugin can also read what its registration granted -- capabilities,
 families, claimed behaviors and scope -- through the read-only `grants`

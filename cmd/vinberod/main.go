@@ -685,6 +685,7 @@ func buildDaemonCplaneManager(
 		// defaults whatever the file said, and reported the configured value
 		// back as though it were in force.
 		Quotas: cplane.Quotas{
+			MaxPublications:       cfg.Setting.CplanePlugins.Quotas.MaxPublications,
 			MaxSRPolicyCandidates: cfg.Setting.CplanePlugins.Quotas.MaxSRPolicyCandidates,
 			MaxHeadendEntries:     cfg.Setting.CplanePlugins.Quotas.MaxHeadendEntries,
 			MaxAdvertisedRoutes:   cfg.Setting.CplanePlugins.Quotas.MaxAdvertisedRoutes,

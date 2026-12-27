@@ -1283,7 +1283,7 @@ The host calls `vinbero_guest_features() -> i64` after the WASM reactor's `_init
 The Go SDK returns the `OBSERVATION` bit (1024) only when `Observe` is set.
 A plugin that implements the ABI directly can return this bit from the same optional export.
 The host reports the same bit in `input_features`.
-ABI 1 still works if either side lacks the bit, in which case the guest receives no observations.
+Without an explicit observation grant, ABI 1 still works if either side lacks the bit. In that case the guest receives no observations.
 The `self` topic requires no extra capability or operator setting.
 
 Read `PluginEvent.observation` as a `PluginObservation`.
@@ -1329,7 +1329,8 @@ A plugin can withdraw an anycast address when its service link goes down.
 Grant the link with `--observe link:svc0` and the exact address with `--advertise-prefix 2001:db8:10::1/128`.
 The [anycast example](../../../sdk/examples/cplane-anycast/README.md) shows how to register it and check the result.
 
-Repeat `--observe` for each input the plugin needs.
+Repeat `--observe` to combine host topics and publications in one registration.
+All four grants require observation support. Allow at least 1,024 buffer bytes for host topics or 4,608 bytes if any grant names a publisher.
 The host uses notifications to decide which keys to read again.
 Use the key to replace or remove one entry in the table for that topic.
 
@@ -1338,11 +1339,12 @@ Use the key to replace or remove one entry in the table for that topic.
 | `link:svc[0-9]` | Interface name such as `svc3` | `PluginLinkState` with Linux operational state and interface index. A down link still has a value. |
 | `route:blue:192.0.2.0/24` | `blue:192.0.2.0/24` | `PluginKernelRoute` with gateway, protocol number and metric of the lowest-metric unicast route for the exact prefix. Use `global` for the main table. |
 | `peer:2001:db8::2` | Neighbor address | `PluginPeerState` with the session state, such as `established`. |
+| `plugin:edge` | Key bytes published by `edge` | Value bytes from the same publication. The publisher can change independently of the local service. |
 
 Use a literal interface name or one `[0-9]` per decimal digit.
 Give prefixes and neighbor addresses in canonical form.
 An unbounded wildcard or a peer grant without an address cannot fit a fixed key budget.
-At registration the host counts the distinct keys across all three topics, including keys that do not yet exist.
+At registration the host counts the distinct keys across `link`, `route` and `peer`, including keys that do not yet exist.
 The [`max_observed_keys`](configuration.md#settingscplane_plugins) limit defaults to 1,024 per registration and can only be lowered.
 
 The daemon reads each affected key at most once every 100 ms and shares the result with every plugin that observes it.
@@ -1364,7 +1366,7 @@ Only unicast routes count.
 While a prefix waits for that dump, the daemon skips further lookups unless it receives a new notification for that prefix.
 
 On each instance, wait for `END_OF_REPLAY` on each granted topic before treating an absent key as a removal.
-The host stages declarations through the initial BGP and host observations, then publishes them and starts `self`.
+The host waits for the initial BGP and host topic replays, publishes the staged declarations, then starts `self` and the publication subscriptions.
 The existing deadlines for keeping earlier outputs still apply.
 The worker takes batches between BGP batches and keeps the last change per key.
 During a link, route or peer replay, the worker finishes the snapshot and sends the latest change for each key after `END_OF_REPLAY`.
@@ -1380,6 +1382,70 @@ An advertisement under a registered locator still allows a nested locator. If th
 Re-registering with a smaller scope withdraws routes that have lost their grant.
 If withdrawal fails, the daemon reserves the prefix until the BGP speaker confirms removal, even if the plugin stops or restarts.
 Inspect both lists with `vinbero plugin cplane stats`.
+
+## Reading values published by a plugin
+
+Use `vinbero plugin cplane publications --name edge` to read the last complete set from `edge`.
+For example, with native controllers enabled, register the custom behavior example to count the paths in its route view.
+
+```sh
+vinbero plugin cplane register --name edge --native custom-behavior --capability publish
+vinbero plugin cplane publications --name edge
+vinbero plugin cplane stats --name edge
+```
+
+With no matching routes, the command prints the state and one key/value pair.
+
+```text
+current
+"paths" "0"
+```
+
+Both fields are quoted and escaped, including control bytes.
+The stats columns `PUBLICATIONS` and `PUBLICATION_STATE` show the count against the quota and the state.
+An external collector can call `PluginService.CplanePluginPublications` with the same name.
+Each call streams one snapshot in messages of at most 128 pairs, in byte order by key.
+Even an empty snapshot has one message.
+Up to eight collectors can stream concurrently. If all slots are in use, retry later on `resource_exhausted`.
+The server has 60 seconds to write the whole response.
+Use the result only after the stream ends successfully.
+
+| State | What the reader knows |
+|---|---|
+| `absent` | No publisher holds this name. Unregistering or dropping `publish` removes the set. |
+| `pending` | The publisher has no declaration in effect. This includes startup after a daemon restart and cleanup after input loss under an input policy. |
+| `current` | The plugin has declared this set. Zero pairs means it explicitly published an empty set. |
+| `stale` | A trap left the previous declaration in place, or a replacement registration has yet to declare. |
+
+A trap alone leaves the set stale until the next declaration.
+If the host stops a plugin with an input policy, cleanup clears the set.
+A replacement registration can keep the set only for 5 seconds, or longer if its per-group `stale_seconds` exceeds 5.
+Registering again does not extend that deadline.
+Expiry returns the publisher to `pending`.
+Only the registration survives a daemon restart, including graceful restart.
+
+To receive the same values in another plugin, register that reader with `--observe plugin:edge`.
+Repeat the flag for each publisher.
+The reader must support observations and have a buffer of at least 4608 bytes.
+It can register first and will follow the name across replacements.
+The host sends a replay on subscription and when the state changes.
+Clear this topic at `START_OF_REPLAY` and use the rebuilt set at `END_OF_REPLAY`.
+A pending publisher sends only the start marker until another replay supersedes it.
+An absent publisher completes an empty replay.
+During startup the host marks all stored publishers as pending before it starts any reader.
+A publisher that fails to register becomes absent.
+
+Each `plugin:` observation carries `publication_state`.
+Read the raw `publication_key` and `value` bytes on updates and delete the key when `removed` is true.
+The host delivers only changes to the granted topic between replays.
+A topic holds at most 65,536 keys.
+If the changes and removals together exceed that limit, the host replays just this topic.
+The first change after a quiet period reaches the reader immediately.
+Across all its publishers, the reader starts at most one update every 100 ms.
+The host combines intervening changes by key, so the reader can miss intermediate values.
+The initial replay and subsequent pages of the same update run without this delay.
+Two plugins that keep replying to each other can continue at this rate.
+Use a cumulative counter for a collector that needs totals.
 
 ## Capabilities
 
@@ -1398,6 +1464,7 @@ opened.
 | `local_sid` | Allocating SIDs from a locator and pointing them at its own slot |
 | `mup` | Declaring MUP uplinks (also needs headend) |
 | `evpn` | Declaring EVPN bridge-domain forwarding |
+| `publish` | Replacing the values under this plugin’s name with `PUBLISH` (kind 9) |
 
 `log` and `now_monotonic` are always linked. Neither changes state, and without them a
 plugin author could investigate nothing. `input_features` and `grants` are also read-only
@@ -1413,9 +1480,9 @@ useful in practice, and that is the safe default for a plugin that declared no c
 
 ## Scope
 
-A capability narrows only the kind. Where a plugin may write is decided by scope, and a
-plugin can write nothing unless both are present. A registration that declares no scope
-becomes a plugin that only observes and logs, whatever its capabilities.
+A capability selects the kind of declaration.
+Scope bounds the shared keys a plugin may write.
+The `publish` capability alone grants a private set of keys under the plugin's own name.
 
 Scope is needed because owner tags and leases protect only against "overwriting a key
 someone else holds". In each of these three surfaces, a stronger key can be newly created
@@ -2009,6 +2076,7 @@ entries that fit in one declaration (one transaction) follows the quota that dec
 against: headend declarations use the headend quota, advertisements and local SIDs use their own
 quotas, and composition uses the sum of the headend and advertisement quotas. The lower bound is
 4096 and the upper bound 131072; even with an unlimited quota, one declaration is capped there.
+Publication transactions have a lower ceiling of 65536 keys per topic.
 A local SID declaration can also hold up to the number of SIDs the plugin holds, so that the held
 set can be declared again after the quota is lowered.
 A declaration's size is not its wire size but what the host allocates to decode it (the struct of each
@@ -2317,9 +2385,8 @@ combination that declares part of a scope but lacks a target that a granted capa
 decide where to write. A registration that lists only locators and is granted `headend` is one:
 it fails by having the plugin run and declare, and then having every declaration refused. That
 looks like a broken plugin, so it is turned down at the operator's end. A registration that
-declares no scope at all is not a mismatch. An empty scope is a deliberate deny-all, and the plugin
-starts as one that only observes and logs, whatever its capabilities (see the scope section). Only
-a half-declared scope is rejected.
+declares no scope at all is not a mismatch. An empty scope denies writes to shared tables.
+A plugin with `publish` can still publish its own values.
 
 A registration that writes `ipv4_unicast` in the subscribed families or in an input policy grant
 is also refused. If it were accepted, the plugin would keep waiting for routes that never arrive.

@@ -47,6 +47,7 @@ const (
 	CapabilityMUP       = "mup"
 	CapabilityEVPN      = "evpn"
 	CapabilitySRPolicy  = "sr_policy"
+	CapabilityPublish   = "publish"
 )
 
 // GrantsVersion is the PluginGrants layout DecodeGrants understands.
@@ -75,7 +76,7 @@ func DecodeGrants(data []byte) (Grants, error) {
 				return false
 			}
 			g.SRPolicyMaxPreference = uint32(d.Uint)
-		case 2, 3, 5, 6, 7, 13, 14, 15, 34, 35:
+		case 2, 3, 5, 6, 7, 13, 14, 15, 34, 51:
 			if d.Type != wire.Bytes {
 				return false
 			}
@@ -91,6 +92,8 @@ func DecodeGrants(data []byte) (Grants, error) {
 				g.VRFs = append(g.VRFs, value)
 			case 7:
 				prefixes = append(prefixes, value)
+			case 51:
+				g.Observe = append(g.Observe, value)
 			case 14:
 				g.SRPolicyColors = append(g.SRPolicyColors, value)
 			case 15:
@@ -99,8 +102,6 @@ func DecodeGrants(data []byte) (Grants, error) {
 				g.OpaqueFamilies = append(g.OpaqueFamilies, value)
 			case 34:
 				g.AdvertisePrefixes = append(g.AdvertisePrefixes, value)
-			case 35:
-				g.Observe = append(g.Observe, value)
 			}
 		case 4, 8, 9, 10, 11, 12:
 			var target *[]uint32

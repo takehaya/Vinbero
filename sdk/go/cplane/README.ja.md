@@ -183,7 +183,7 @@ TinyGo の標準 library と scheduler の制約は、引き続き当てはま�
 
 ## 状態の宣言
 
-`cplane.Client{Host: guest.Host{}}` を作り、`ApplyHeadendV4`、`ApplyHeadendV6`、`ApplyAdvertise`、`ApplySRPolicies`、`ApplyLocalSIDs` のいずれかを呼びます。
+`cplane.Client{Host: guest.Host{}}` を作り、`ApplyHeadendV4`、`ApplyHeadendV6`、`ApplyAdvertise`、`ApplySRPolicies`、`Publish`、`ApplyLocalSIDs` のいずれかを呼びます。
 各 slice は、**その種類の desired set の全体**です。
 空の slice を渡すと、この plugin が持つその種類の entry を消します。
 client は既定で最大 32 KiB の chunk を積み、chunk が失敗すると staging を abort し、commit は 1 回だけ行います。
@@ -191,7 +191,7 @@ host の buffer の上限がそれより小さい場合は `MaxChunkBytes` を�
 個々の entry は、その上限に収まらなければなりません。
 
 host は capability、scope、所有権、quota を強制します。
-登録では、capability とその scope の両方を grant しなければなりません。
+共有 table に書くには、登録時に capability とその scope の両方を許します。
 begin が拒否されると `ErrBeginRefused` になり、ABI はその原因を示しません。
 put と commit の失敗は、失敗した段階と host の status を持つ `ApplyError` の値になります。
 live の commit は同期的で、error を返す前に一部が適用されていることがあります。
@@ -307,6 +307,46 @@ host が `FeatureSRPolicy` (2048) に対応していなければ、client は tr
 `ApplySRPolicies(nil)` で全件を撤去できます。
 `cplaneharness` でテストするには、`Options.Capabilities` に `sr_policy` を加え、`Options.Scope` に許可する color と endpoint を指定します。
 
+
+### 値をまとめて公開する
+
+`--capability publish` を許すと、plugin は自分の名前の下にある公開値をまとめて置き換えられます。
+たとえば `edge` が自身の view にある path の数を公開するには、次のように書きます。
+
+```go
+err := client.Publish([]cplane.Publication{
+    {Key: []byte("paths"), Value: []byte("3")},
+})
+```
+
+`Publish(nil)` は空の集合を宣言します。
+key には重複のない 1～256 byte の byte 列を使います。
+値の上限は 1 件あたり 4096 byte、合計 4 MiB です。
+key の数は既定で 1024 件、1 つの topic の上限は 65536 件です。
+誤りがあると host は宣言全体を拒否します。
+host が `FeaturePublish` (512) を返さない場合、SDK は transaction を開く前に `ErrNoPublish` を返します。
+
+別の plugin で更新を log に残すには、その plugin に `--observe plugin:edge` を許し、`guest.Handlers.Observe` に `observePaths` を設定します。
+許可された topic 名は `Grants.Observe` で読めます。
+
+```go
+func observePaths(events []cplane.Event) {
+    for _, ev := range events {
+        o := ev.Observation
+        if o.Topic == "plugin:edge" && o.PublicationState == "current" &&
+            ev.Kind == cplane.EventObservation && o.Key == "paths" && !o.Removed {
+            guest.Log(cplane.LogInfo, fmt.Sprintf("paths=%q", o.Value))
+        }
+    }
+}
+```
+
+SDK は UTF-8 として不正な byte も含めて、key をそのまま Go の文字列に入れます。
+集合全体を使うには、`EventStartOfReplay` でその topic の表を作り直し、key ごとに更新し、`Removed` が立った key は消します。
+表全体を使うのは `EventEndOfReplay` が届いてからです。
+途中で新しい開始の印が届いたら、そこから作り直します。
+印の `PublicationState` を見ると、空の集合の宣言と、公開元がいない場合、宣言待ちの場合、以前の値が残っている場合を区別できます。
+詳しくは[公開値の状態](../../../docs/design/ja/cplane-plugin.md#plugin-の公開値を読む)を参照してください。
 
 ## commit 後の宣言を追う
 

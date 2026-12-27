@@ -12,9 +12,8 @@ option go_package = "github.com/takehaya/vinbero/api/vinbero/v1;vinberov1";
 // generated type, and that adding a field does not silently reinterpret an
 // older plugin's memory.
 //
-// These are not RPC messages. Nothing here is served over the wire: the
-// host serializes an EventBatch into guest memory and the guest serializes
-// its reply back.
+// The host writes an EventBatch into guest memory and reads the reply.
+// The publications RPC also uses PluginPublication for the same bytes.
 
 // PluginEventKind says which source produced an event, so a plugin can
 // switch on it before looking at the payload.
@@ -234,6 +233,10 @@ message PluginObservation {
   string key = 2;
   bytes value = 3;
   bool removed = 4;
+  // plugin:<name> keys need not be UTF-8. State is absent, pending,
+  // current or stale, including on the topic's replay markers.
+  bytes publication_key = 51;
+  string publication_state = 52;
 }
 
 // The key is the interface name.
@@ -346,6 +349,7 @@ enum PluginApplyKind {
   PLUGIN_APPLY_KIND_COMPOSITION = 5;
   // One candidate per (color, endpoint) for this registration.
   PLUGIN_APPLY_KIND_SR_POLICY = 7;
+  PLUGIN_APPLY_KIND_PUBLISH = 9;
   // The plugin's headend_v4_map entries.
   PLUGIN_APPLY_KIND_HEADEND_V4 = 1;
   // The plugin's headend_v6_map entries.
@@ -568,6 +572,13 @@ message PluginApplyChunk {
   // sessions if the host refuses the additions for quota or ownership.
   bool prune_mup_on_refusal = 11;
   repeated PluginSrPolicyCandidate sr_policies = 12;
+  repeated PluginPublication publications = 51;
+}
+
+// A PUBLISH transaction replaces all of one plugin's publications.
+message PluginPublication {
+  bytes key = 1; // 1..256 bytes, unique in the transaction
+  bytes value = 2; // up to 4096 bytes
 }
 
 // PluginConfig is the operator's configuration for a plugin instance,
@@ -656,8 +667,8 @@ message PluginGrants {
   uint32 sr_policy_max_preference = 16;
   // Exact IPv6 unicast prefixes outside locator space.
   repeated string advertise_prefixes = 34;
-  // link:<pattern>, route:<vrf>:<prefix> or peer:<address>.
-  repeated string observe = 35;
+  // link:<pattern>, route:<vrf>:<prefix>, peer:<address> or plugin:<name>.
+  repeated string observe = 51;
 }
 
 message PluginForwardingHeadend {

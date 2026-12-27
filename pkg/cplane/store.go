@@ -61,10 +61,11 @@ const contextManifestVersion = 3
 const nativeManifestVersion = 4
 const srPolicyManifestVersion = 5
 const hostGrantManifestVersion = 7
+const publishManifestVersion = 9
 
 func knownManifestVersion(version int) bool {
 	switch version {
-	case storeManifestVersion, contextManifestVersion, nativeManifestVersion, srPolicyManifestVersion, hostGrantManifestVersion:
+	case storeManifestVersion, contextManifestVersion, nativeManifestVersion, srPolicyManifestVersion, hostGrantManifestVersion, publishManifestVersion:
 		return true
 	}
 	return false
@@ -312,6 +313,9 @@ func manifestForSave(reg Registration, moduleFile string) manifest {
 	}
 	if len(reg.Scope.AdvertisePrefixes)+len(reg.Scope.Observe) > 0 {
 		version = hostGrantManifestVersion
+	}
+	if reg.Capabilities.Has(wasm.CapPublish) || reg.Scope.hasPublications() {
+		version = publishManifestVersion
 	}
 	// The manifest stores whole milliseconds. Zero selects the default.
 	timeout := reg.Limits.CallTimeout.Milliseconds()

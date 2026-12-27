@@ -380,7 +380,8 @@ Behavior:
 When running several vinberod instances on one host, give each its own `settings.state_path`. Give each its own `settings.pin_maps.path` too: even with `pin_maps` disabled, startup removes the links left under `links/` in this path (when `graceful_restart` is disabled) and the control maps pinned there ([`pin_maps.enabled: false`](#pin_mapsenabled-false-default)). If they share the same file, one daemon matches another daemon's circuits against its own interfaces and deletes them, and restores the other daemon's locators, Ethernet Segments and policy as its own (the examples use a separate file per daemon). Keep the plugin records separate as well. XDP / TC plugin records are kept in `xdp-plugins/` in the same directory as the state file, so for daemons that register plugins, put each `settings.state_path` in its own directory. Control-plane plugin records are separated with `settings.cplane_plugins.path`. No lock is taken on these two directories.
 
 The control-plane plugin store saves `observe` and `advertise_prefixes` in the registration scope.
-Either grant requires manifest version 7. Older daemons that cannot read this version leave the registration unrestored and preserve the grants on disk.
+Host observations and `advertise_prefixes` use manifest version 7. The `publish` capability or any `plugin:` observation requires version 9, including in a mixed registration.
+Older daemons that cannot read the saved version leave the registration unrestored and preserve the grants on disk.
 On restart, vinberod checks the grants against the current quota, locators and other owners.
 A conflict leaves the plugin unrestored and visible in `vinbero plugin cplane stats`.
 With or without graceful restart, each new instance receives fresh observations from the host.

@@ -35,6 +35,9 @@ type notifiedSID struct {
 // registered. A plugin cannot name an owner in a call, which is what keeps
 // one plugin from writing as another.
 type PluginOps struct {
+	publications           *publicationBook
+	keepPublicationsOnTrap bool // under mu
+
 	policies           *policyBook
 	policyName         string
 	policySweeper      *sweeper
@@ -251,9 +254,12 @@ type PluginOps struct {
 
 // applyTxn is one open desired-set declaration.
 type applyTxn struct {
+	publicationItems []*v1.PluginPublication
+	values           map[string]string
+	declarationErr   error
+
 	policyItems []*v1.PluginSrPolicyCandidate
 	policies    srSet
-	policyErr   error
 	policyEpoch uint64
 	// A refused ADVERTISE can share publication with an earlier
 	// composition. Only the paths authorized then may finish during
@@ -480,7 +486,7 @@ func (p *PluginOps) validateApplyKind(applyKind v1.PluginApplyKind, raw uint32) 
 	// The kind is checked against the granted capabilities here because
 	// one apply_begin serves them all: a plugin granted only advertise
 	// would otherwise open a headend transaction through the same door.
-	if p.strictInputs && applyKind != policyKind &&
+	if p.strictInputs && applyKind != publishKind && applyKind != policyKind &&
 		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION &&
 		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID &&
 		applyKind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS &&
@@ -488,6 +494,10 @@ func (p *PluginOps) validateApplyKind(applyKind v1.PluginApplyKind, raw uint32) 
 		return fmt.Errorf("context input requires composition output")
 	}
 	switch applyKind {
+	case publishKind:
+		if !p.caps.Has(wasm.CapPublish) || p.publications == nil {
+			return fmt.Errorf("apply begin: publish capability unavailable")
+		}
 	case policyKind:
 		if !p.caps.Has(wasm.CapSRPolicy) {
 			return fmt.Errorf("apply begin: missing sr_policy capability")
@@ -653,6 +663,8 @@ func transactionEntryLimit(q Quotas, kind v1.PluginApplyKind) int {
 		n = quota(q.MaxLocalSIDs)
 	case policyKind:
 		n = quota(q.MaxSRPolicyCandidates)
+	case publishKind:
+		n = min(quota(q.MaxPublications), maxPublicationKeys)
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
 		n = quota(q.MaxHeadendEntries) + quota(q.MaxAdvertisedRoutes)
 	}
@@ -690,8 +702,8 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 	if !ok {
 		return fmt.Errorf("apply put: no open transaction %d", generation)
 	}
-	declared := len(msg.SrPolicies) + len(msg.GetHeadendEntries()) + len(msg.GetAdvertisedRoutes()) + len(msg.GetLocalSids()) + compositionCount(&msg) + groupsCount(msg.GetGroupReplaces())
-	held := len(txn.policyItems) + groupsCount(txn.groups)
+	declared := len(msg.Publications) + len(msg.SrPolicies) + len(msg.GetHeadendEntries()) + len(msg.GetAdvertisedRoutes()) + len(msg.GetLocalSids()) + compositionCount(&msg) + groupsCount(msg.GetGroupReplaces())
+	held := len(txn.publicationItems) + len(txn.policyItems) + groupsCount(txn.groups)
 	if txn.composition != nil {
 		held += compositionCount(txn.composition)
 	}
@@ -754,6 +766,7 @@ func (p *PluginOps) applyPut(generation uint64, chunk []byte) error {
 		sids = append(sids, sid)
 	}
 	txn.bytes += size
+	txn.publicationItems = append(txn.publicationItems, msg.Publications...)
 	txn.policyItems = append(txn.policyItems, msg.SrPolicies...)
 	txn.entries = append(txn.entries, entries...)
 	txn.routes = append(txn.routes, routes...)
@@ -1174,6 +1187,16 @@ func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func() bo
 	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_GROUPS {
 		return p.commitGroupsLocked(txn, pause)
 	}
+	if txn.kind == publishKind {
+		if txn.declarationErr == nil {
+			txn.values, txn.declarationErr = decodePublications(txn.publicationItems, p.quotas.MaxPublications)
+		}
+		if txn.declarationErr != nil {
+			p.mu.Unlock()
+			return txn.declarationErr
+		}
+		txn.publicationItems = nil
+	}
 	if txn.kind == policyKind {
 		if err := p.checkPolicies(txn); err != nil {
 			p.mu.Unlock()
@@ -1370,6 +1393,10 @@ func (p *PluginOps) applyTransactionLocked(txn *applyTxn) error {
 	}
 	if txn.kind == policyKind {
 		return p.declarePoliciesLocked(txn)
+	}
+	if txn.kind == publishKind {
+		p.declarePublications(txn)
+		return nil
 	}
 	settleErr := p.settleReleased(txn)
 	if err := p.checkScope(txn); err != nil {
@@ -1701,6 +1728,10 @@ func ValidateChunk(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 	if err := checkChunkKind(kind, msg); err != nil {
 		return err
 	}
+	if kind == publishKind {
+		_, err := decodePublications(msg.Publications, DefaultQuotas().MaxPublications)
+		return err
+	}
 	if kind == policyKind {
 		_, err := decodePolicies(msg.SrPolicies, nil)
 		return err
@@ -1789,6 +1820,9 @@ func ValidateChunkInScope(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk, sco
 // transaction was opened for.
 func checkChunkKind(kind v1.PluginApplyKind, msg *v1.PluginApplyChunk) error {
 	var unexpected []string
+	if len(msg.Publications) > 0 && kind != publishKind {
+		unexpected = append(unexpected, "publications")
+	}
 	if len(msg.SrPolicies) > 0 && kind != policyKind {
 		unexpected = append(unexpected, "SR Policy candidates")
 	}
@@ -1832,6 +1866,8 @@ func kindName(kind v1.PluginApplyKind) string {
 		return "composition"
 	case policyKind:
 		return "sr_policy"
+	case publishKind:
+		return "publish"
 	default:
 		return kind.String()
 	}
@@ -2158,6 +2194,10 @@ func (p *PluginOps) retire() {
 		// What a stopped plugin or a failed unregistration left was to be
 		// removed: a successor keeps none of it.
 		p.handoffUnclean = true
+	}
+	// A loss may still be waiting for the sweeper that teardown stopped.
+	if p.gen.removesOwnerState() && p.inputCleanupPending && !p.keepPublicationsOnTrap {
+		p.invalidatePublications(false)
 	}
 	p.saveRetiredSetsLocked()
 	p.fenceLocked()

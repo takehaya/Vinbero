@@ -20,20 +20,21 @@ import (
 const _ = grpc.SupportPackageIsVersion7
 
 const (
-	PluginService_PluginRegister_FullMethodName         = "/vinbero.v1.PluginService/PluginRegister"
-	PluginService_PluginUnregister_FullMethodName       = "/vinbero.v1.PluginService/PluginUnregister"
-	PluginService_PluginList_FullMethodName             = "/vinbero.v1.PluginService/PluginList"
-	PluginService_PluginAuxAlloc_FullMethodName         = "/vinbero.v1.PluginService/PluginAuxAlloc"
-	PluginService_PluginAuxUpdate_FullMethodName        = "/vinbero.v1.PluginService/PluginAuxUpdate"
-	PluginService_PluginAuxGet_FullMethodName           = "/vinbero.v1.PluginService/PluginAuxGet"
-	PluginService_PluginAuxFree_FullMethodName          = "/vinbero.v1.PluginService/PluginAuxFree"
-	PluginService_PluginAuxPurge_FullMethodName         = "/vinbero.v1.PluginService/PluginAuxPurge"
-	PluginService_PluginAuxList_FullMethodName          = "/vinbero.v1.PluginService/PluginAuxList"
-	PluginService_CplanePluginRegister_FullMethodName   = "/vinbero.v1.PluginService/CplanePluginRegister"
-	PluginService_CplanePluginUnregister_FullMethodName = "/vinbero.v1.PluginService/CplanePluginUnregister"
-	PluginService_CplanePluginList_FullMethodName       = "/vinbero.v1.PluginService/CplanePluginList"
-	PluginService_CplanePluginStats_FullMethodName      = "/vinbero.v1.PluginService/CplanePluginStats"
-	PluginService_CplanePluginForget_FullMethodName     = "/vinbero.v1.PluginService/CplanePluginForget"
+	PluginService_PluginRegister_FullMethodName           = "/vinbero.v1.PluginService/PluginRegister"
+	PluginService_PluginUnregister_FullMethodName         = "/vinbero.v1.PluginService/PluginUnregister"
+	PluginService_PluginList_FullMethodName               = "/vinbero.v1.PluginService/PluginList"
+	PluginService_PluginAuxAlloc_FullMethodName           = "/vinbero.v1.PluginService/PluginAuxAlloc"
+	PluginService_PluginAuxUpdate_FullMethodName          = "/vinbero.v1.PluginService/PluginAuxUpdate"
+	PluginService_PluginAuxGet_FullMethodName             = "/vinbero.v1.PluginService/PluginAuxGet"
+	PluginService_PluginAuxFree_FullMethodName            = "/vinbero.v1.PluginService/PluginAuxFree"
+	PluginService_PluginAuxPurge_FullMethodName           = "/vinbero.v1.PluginService/PluginAuxPurge"
+	PluginService_PluginAuxList_FullMethodName            = "/vinbero.v1.PluginService/PluginAuxList"
+	PluginService_CplanePluginRegister_FullMethodName     = "/vinbero.v1.PluginService/CplanePluginRegister"
+	PluginService_CplanePluginUnregister_FullMethodName   = "/vinbero.v1.PluginService/CplanePluginUnregister"
+	PluginService_CplanePluginList_FullMethodName         = "/vinbero.v1.PluginService/CplanePluginList"
+	PluginService_CplanePluginStats_FullMethodName        = "/vinbero.v1.PluginService/CplanePluginStats"
+	PluginService_CplanePluginPublications_FullMethodName = "/vinbero.v1.PluginService/CplanePluginPublications"
+	PluginService_CplanePluginForget_FullMethodName       = "/vinbero.v1.PluginService/CplanePluginForget"
 )
 
 // PluginServiceClient is the client API for PluginService service.
@@ -88,6 +89,8 @@ type PluginServiceClient interface {
 	// behind, one restarting in a loop and one with nothing to do all look
 	// the same from outside. These counters are what tell them apart.
 	CplanePluginStats(ctx context.Context, in *CplanePluginStatsRequest, opts ...grpc.CallOption) (*CplanePluginStatsResponse, error)
+	// Read one immutable snapshot, including a message for an empty set.
+	CplanePluginPublications(ctx context.Context, in *CplanePluginPublicationsRequest, opts ...grpc.CallOption) (PluginService_CplanePluginPublicationsClient, error)
 	// CplanePluginForget drops a plugin the store held that would not start:
 	// it removes it from the store and releases the behaviors and the
 	// delegated routes still held on its behalf. The state it left in the maps
@@ -220,6 +223,38 @@ func (c *pluginServiceClient) CplanePluginStats(ctx context.Context, in *CplaneP
 	return out, nil
 }
 
+func (c *pluginServiceClient) CplanePluginPublications(ctx context.Context, in *CplanePluginPublicationsRequest, opts ...grpc.CallOption) (PluginService_CplanePluginPublicationsClient, error) {
+	stream, err := c.cc.NewStream(ctx, &PluginService_ServiceDesc.Streams[0], PluginService_CplanePluginPublications_FullMethodName, opts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &pluginServiceCplanePluginPublicationsClient{stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+type PluginService_CplanePluginPublicationsClient interface {
+	Recv() (*CplanePluginPublicationsResponse, error)
+	grpc.ClientStream
+}
+
+type pluginServiceCplanePluginPublicationsClient struct {
+	grpc.ClientStream
+}
+
+func (x *pluginServiceCplanePluginPublicationsClient) Recv() (*CplanePluginPublicationsResponse, error) {
+	m := new(CplanePluginPublicationsResponse)
+	if err := x.ClientStream.RecvMsg(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
 func (c *pluginServiceClient) CplanePluginForget(ctx context.Context, in *CplanePluginForgetRequest, opts ...grpc.CallOption) (*CplanePluginForgetResponse, error) {
 	out := new(CplanePluginForgetResponse)
 	err := c.cc.Invoke(ctx, PluginService_CplanePluginForget_FullMethodName, in, out, opts...)
@@ -281,6 +316,8 @@ type PluginServiceServer interface {
 	// behind, one restarting in a loop and one with nothing to do all look
 	// the same from outside. These counters are what tell them apart.
 	CplanePluginStats(context.Context, *CplanePluginStatsRequest) (*CplanePluginStatsResponse, error)
+	// Read one immutable snapshot, including a message for an empty set.
+	CplanePluginPublications(*CplanePluginPublicationsRequest, PluginService_CplanePluginPublicationsServer) error
 	// CplanePluginForget drops a plugin the store held that would not start:
 	// it removes it from the store and releases the behaviors and the
 	// delegated routes still held on its behalf. The state it left in the maps
@@ -330,6 +367,9 @@ func (UnimplementedPluginServiceServer) CplanePluginList(context.Context, *Cplan
 }
 func (UnimplementedPluginServiceServer) CplanePluginStats(context.Context, *CplanePluginStatsRequest) (*CplanePluginStatsResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method CplanePluginStats not implemented")
+}
+func (UnimplementedPluginServiceServer) CplanePluginPublications(*CplanePluginPublicationsRequest, PluginService_CplanePluginPublicationsServer) error {
+	return status.Errorf(codes.Unimplemented, "method CplanePluginPublications not implemented")
 }
 func (UnimplementedPluginServiceServer) CplanePluginForget(context.Context, *CplanePluginForgetRequest) (*CplanePluginForgetResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method CplanePluginForget not implemented")
@@ -580,6 +620,27 @@ func _PluginService_CplanePluginStats_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _PluginService_CplanePluginPublications_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(CplanePluginPublicationsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(PluginServiceServer).CplanePluginPublications(m, &pluginServiceCplanePluginPublicationsServer{stream})
+}
+
+type PluginService_CplanePluginPublicationsServer interface {
+	Send(*CplanePluginPublicationsResponse) error
+	grpc.ServerStream
+}
+
+type pluginServiceCplanePluginPublicationsServer struct {
+	grpc.ServerStream
+}
+
+func (x *pluginServiceCplanePluginPublicationsServer) Send(m *CplanePluginPublicationsResponse) error {
+	return x.ServerStream.SendMsg(m)
+}
+
 func _PluginService_CplanePluginForget_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(CplanePluginForgetRequest)
 	if err := dec(in); err != nil {
@@ -662,6 +723,12 @@ var PluginService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _PluginService_CplanePluginForget_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "CplanePluginPublications",
+			Handler:       _PluginService_CplanePluginPublications_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "vinbero/v1/plugin.proto",
 }

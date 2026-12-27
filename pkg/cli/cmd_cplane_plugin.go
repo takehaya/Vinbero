@@ -50,7 +50,7 @@ func cplaneSubcommand() *cli.Command {
 					&cli.StringSliceFlag{
 						Name: "capability",
 						Usage: "What the plugin may do (repeatable): headend (declare headend encap entries), " +
-							"sr_policy (declare SR Policy candidates), advertise (originate BGP routes), local_sid (allocate SIDs from a locator), " +
+							"publish (replace this plugin's key/value pairs), sr_policy (declare SR Policy candidates), advertise (originate BGP routes), local_sid (allocate SIDs from a locator), " +
 							"mup (declare MUP uplinks, also needs headend), evpn (declare EVPN bridge-domain forwards). " +
 							"Omit to run it able only to observe and to log",
 					},
@@ -100,7 +100,7 @@ func cplaneSubcommand() *cli.Command {
 						Name: "advertise-prefix", Usage: "Exact IPv6 prefix outside locator space (repeatable)",
 					},
 					&cli.StringSliceFlag{
-						Name: "observe", Usage: "link:<pattern>, route:<vrf>:<prefix> or peer:<address> for BGP session state (repeatable)",
+						Name: "observe", Usage: "link:<pattern>, route:<vrf>:<prefix>, peer:<address> for BGP session state or plugin:<name> (repeatable)",
 					},
 					&cli.StringSliceFlag{Name: "sr-policy-color", Usage: "Node-wide color or inclusive range, e.g. 100-199 (repeatable)"},
 					&cli.StringSliceFlag{Name: "sr-policy-endpoint", Usage: "IPv6 endpoint prefix (repeatable)"},
@@ -205,6 +205,12 @@ func cplaneSubcommand() *cli.Command {
 					fmt.Printf("Unregistered control-plane plugin %q\n", c.String("name"))
 					return nil
 				},
+			},
+			{
+				Name:   "publications",
+				Usage:  "Read a snapshot of a plugin's published key/value pairs",
+				Flags:  []cli.Flag{&cli.StringFlag{Name: "name", Required: true, Usage: "Publisher name"}},
+				Action: cplanePublications,
 			},
 			{
 				Name:  "stats",
@@ -507,7 +513,7 @@ func printCplanePluginTable(plugins []*v1.CplanePluginStat) error {
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	if len(plugins) > 0 {
 		if _, err := fmt.Fprintln(w,
-			"NAME\tBACKEND\tIMPLEMENTATION\tCAPABILITIES\tBEHAVIORS\tSTATE\tSINCE\tDROPPED\tRESTARTS\tQUARANTINED\tSNAPSHOTS\tPENDING\tHEADEND\tADVERTISED\tSIDS\tMEM_PAGES\tFAMILIES\tDELIVERY_IDLE\tSUPPRESSED"); err != nil {
+			"NAME\tBACKEND\tIMPLEMENTATION\tCAPABILITIES\tBEHAVIORS\tSTATE\tSINCE\tDROPPED\tRESTARTS\tQUARANTINED\tSNAPSHOTS\tPENDING\tHEADEND\tADVERTISED\tSIDS\tMEM_PAGES\tFAMILIES\tDELIVERY_IDLE\tSUPPRESSED\tPUBLICATIONS\tPUBLICATION_STATE"); err != nil {
 			return err
 		}
 	}
@@ -520,14 +526,14 @@ func printCplanePluginTable(plugins []*v1.CplanePluginStat) error {
 		if families == "" {
 			families = "all"
 		}
-		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d/%d\t%d/%d\t%d/%d\t%s\t%s\t%t\t%d\n",
+		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%d/%d\t%d/%d\t%d/%d\t%s\t%s\t%t\t%d\t%d/%d\t%s\n",
 			p.GetName(), p.GetBackend(), nativeImplementationLabel(p), caps, formatBehaviors(p.GetEndpointBehaviors()), cplanePluginStateLabel(p),
 			formatSince(p.GetSince().AsTime(), p.GetSince() != nil),
 			p.GetDroppedEvents(), p.GetRestarts(), p.GetQuarantinedEvents(), p.GetSnapshots(),
 			p.GetPendingDeclarations(),
 			p.GetHeadendEntries(), p.GetMaxHeadendEntries(),
 			p.GetAdvertisedRoutes(), p.GetMaxAdvertisedRoutes(),
-			p.GetLocalSids(), p.GetMaxLocalSids(), formatMemoryPages(p), families, p.GetDeliveryIdle(), p.GetSuppressedRoutes()); err != nil {
+			p.GetLocalSids(), p.GetMaxLocalSids(), formatMemoryPages(p), families, p.GetDeliveryIdle(), p.GetSuppressedRoutes(), p.GetPublications(), p.GetMaxPublications(), p.GetPublicationState()); err != nil {
 			return err
 		}
 	}
@@ -612,4 +618,28 @@ func printWaitingDrains(unrestored []*v1.UnrestoredCplanePlugin) error {
 		}
 	}
 	return w.Flush()
+}
+
+func cplanePublications(c *cli.Context) error {
+	stream, err := clientsFromContext(c).Plugin.CplanePluginPublications(c.Context, connect.NewRequest(&v1.CplanePluginPublicationsRequest{Name: c.String("name")}))
+	if err != nil {
+		return err
+	}
+	defer stream.Close()
+	first := true
+	for stream.Receive() {
+		page := stream.Msg()
+		if first {
+			if _, err := fmt.Fprintln(c.App.Writer, page.State); err != nil {
+				return err
+			}
+			first = false
+		}
+		for _, pair := range page.Publications {
+			if _, err := fmt.Fprintf(c.App.Writer, "%+q %+q\n", pair.Key, pair.Value); err != nil {
+				return err
+			}
+		}
+	}
+	return stream.Err()
 }

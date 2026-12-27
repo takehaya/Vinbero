@@ -25,6 +25,7 @@ const endDT4 = 0x0013
 // Config describes routing and opaque endpoint data. Registration separately
 // grants capabilities and scope; AuxRaw has meaning only to the Dplane plugin.
 type Config struct {
+	publish  bool
 	Behavior uint32
 	Locator  string
 	Prefix   string
@@ -134,6 +135,7 @@ func DecodeConfig(data []byte, grants cplane.Grants) (Config, error) {
 		input.Routing = &Routing{}
 	}
 	cfg, err := input.Routing.Resolve(grants)
+	cfg.publish = slices.Contains(grants.Capabilities, cplane.CapabilityPublish)
 	if err != nil || input.NextCSIDFormat == nil {
 		return cfg, err
 	}

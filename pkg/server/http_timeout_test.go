@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// The timeouts are the ones the docs give, and nothing bounds the handler or
+// The timeouts are the ones the docs give, and there is no global limit on the handler or
 // a client that reads its answer slowly.
 func TestHTTPServerTimeouts(t *testing.T) {
 	srv := newHTTPServer("127.0.0.1:0", http.NotFoundHandler())

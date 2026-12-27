@@ -92,7 +92,7 @@ type observations struct {
 
 type change struct{ before, after []byte }
 
-// All topics of one instance share a lock and one wake, never a change map.
+// Self and host topics of one instance share a lock and one wake, never a change map.
 type observationTopic struct {
 	name                    string
 	active, start, complete bool
@@ -447,7 +447,8 @@ func (m *Manager) publishAfterObservations(p *plugin, inst pluginInstance, epoch
 			m.publish(p, inst)
 		}
 	}
-	if len(p.reg.Scope.Observe) == 0 {
+	hostTopics, _ := p.reg.Scope.observationSources()
+	if len(hostTopics) == 0 {
 		publish()
 		return
 	}
@@ -470,7 +471,7 @@ func (m *Manager) publishAfterObservations(p *plugin, inst pluginInstance, epoch
 		return
 	}
 	if len(o.external) == 0 {
-		filters, err := m.feed.filters(p.reg.Scope.Observe, m.quotas.MaxObservedKeys)
+		filters, err := m.feed.filters(hostTopics, m.quotas.MaxObservedKeys)
 		if err != nil {
 			o.mu.Unlock()
 			return
