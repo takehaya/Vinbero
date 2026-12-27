@@ -16,8 +16,9 @@ import (
 // thin adapter over locator.Manager; the manager owns lifecycle, the
 // handler owns proto translation and error mapping.
 type LocatorServer struct {
-	changed func(string)
-	mgr     *locator.Manager
+	changed     func(string)
+	withRemoval func(func() error) error
+	mgr         *locator.Manager
 	// add registers a locator. SidFunctionService supplies a version that
 	// also claims the CSIDs of uA entries already installed inside it,
 	// under its own lock so a concurrent SidFunctionCreate cannot take one
@@ -36,10 +37,23 @@ func NewLocatorServer(mgr *locator.Manager, add func(*locator.Locator) error, de
 }
 
 func (s *LocatorServer) deleteLocator(name string, force bool) error {
-	if s.del != nil {
-		return s.del(name, force)
+	remove := func() error {
+		del := s.del
+		if del == nil {
+			del = s.mgr.Delete
+		}
+		if err := del(name, force); err != nil {
+			return err
+		}
+		if s.changed != nil {
+			s.changed(name)
+		}
+		return nil
 	}
-	return s.mgr.Delete(name, force)
+	if s.withRemoval != nil {
+		return s.withRemoval(remove)
+	}
+	return remove()
 }
 
 func (s *LocatorServer) addLocator(loc *locator.Locator) error {
@@ -100,9 +114,6 @@ func (s *LocatorServer) LocatorDelete(
 				Reason:        err.Error(),
 			})
 			continue
-		}
-		if s.changed != nil {
-			s.changed(name)
 		}
 		resp.DeletedNames = append(resp.DeletedNames, name)
 	}

@@ -458,7 +458,9 @@ func (s *Server) Setup() {
 	if s.cplaneMgr != nil {
 		if guard, ok := s.cplaneMgr.(interface {
 			WithLocator(netip.Prefix, func() error) error
+			WithLocatorRemoval(func() error) error
 		}); ok {
+			locatorServer.withRemoval = guard.WithLocatorRemoval
 			locatorServer.add = func(l *locator.Locator) error {
 				return guard.WithLocator(l.Prefix, func() error { return addLocator(l) })
 			}

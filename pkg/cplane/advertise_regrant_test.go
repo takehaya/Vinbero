@@ -1,9 +1,14 @@
 package cplane
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"testing"
+	"time"
+
+	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -74,5 +79,72 @@ func TestAdvertiseGrantTransition(t *testing.T) {
 	}
 	if err := m.WithLocator(p, func() error { return nil }); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type blockedUnicast struct {
+	*fakeAdvertiser
+	started, resume chan struct{}
+}
+
+func (b *blockedUnicast) AdvertiseUnicast(ctx context.Context, r bgp.UnicastRoute) error {
+	close(b.started)
+	<-b.resume
+	return b.fakeAdvertiser.AdvertiseUnicast(ctx, r)
+}
+
+func TestAdvertiseLocatorRemovalDuringOrigin(t *testing.T) {
+	ops, set, bindings := advertiseOps(t, NewLeases())
+	locs := testLocators()
+	scope := narrowScope(t)
+	scope.Locators = []string{"main", "second"}
+	ops.guard = NewGuard(scope, locs, bindings)
+	const key = "fd00:2::7/128"
+	speaker := &blockedUnicast{&fakeAdvertiser{failWithdraw: key}, make(chan struct{}), make(chan struct{})}
+	set.adv = speaker
+	m := &Manager{logger: zap.NewNop(), localSIDs: &LocalSIDSet{}, advertise: set, locatorInfo: locs, plugins: map[string]*plugin{"a": {name: "a", ops: ops, reg: Registration{Name: "a", Scope: scope}}}}
+	route := &v1.PluginAdvertisedRoute{Family: string(bgp.FamilyIPv6Unicast), Prefix: key, NextHop: "2001:db8::1"}
+	gen, err := ops.ApplyBegin(uint32(v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := proto.Marshal(&v1.PluginApplyChunk{AdvertisedRoutes: []*v1.PluginAdvertisedRoute{route}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ops.ApplyPut(gen, data); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- ops.ApplyCommit(gen) }()
+	select {
+	case <-speaker.started:
+	case err := <-done:
+		t.Fatalf("did not originate: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("did not reach speaker")
+	}
+	overlap := Scope{AdvertisePrefixes: []string{"fd00:2::/64"}}
+	remove := func() error {
+		delete(locs.byName, "second")
+		// Registration must wait until reconciliation sees the first send.
+		if m.registerMu.TryLock() {
+			if err := m.checkGrantsExclusive("other", overlap); !errors.Is(err, ErrGrantHeld) {
+				t.Errorf("concurrent grant accepted: %v", err)
+			}
+			m.registerMu.Unlock()
+		}
+		close(speaker.resume)
+		m.ReconcileLocator(t.Context(), "second")
+		return nil
+	}
+	if err := m.WithLocatorRemoval(remove); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := m.checkGrantsExclusive("other", overlap); !errors.Is(err, ErrGrantHeld) {
+		t.Errorf("grant accepted after failed withdrawal: %v", err)
 	}
 }

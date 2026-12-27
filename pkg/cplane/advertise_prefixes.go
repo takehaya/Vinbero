@@ -83,6 +83,15 @@ func (m *Manager) WithLocator(prefix netip.Prefix, add func() error) error {
 	return add()
 }
 
+// WithLocatorRemoval keeps an overlapping registration out between
+// deleting the locator and finishing ReconcileLocator. A first send may
+// already be in the speaker but not yet in the live prefix index.
+func (m *Manager) WithLocatorRemoval(removeAndReconcile func() error) error {
+	m.registerMu.Lock()
+	defer m.registerMu.Unlock()
+	return removeAndReconcile()
+}
+
 func (m *Manager) checkLivePrefixes(name string, grants []string) error {
 	a := m.advertise
 	if a == nil || len(grants) == 0 {
