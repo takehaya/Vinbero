@@ -287,6 +287,21 @@ func (a *Applier) logEVPNIRBDiagnostic(r *bgp.EVPNRoute, prefix string, diag vpn
 	}
 }
 
+// installsEVPNIRBHostRoute reports whether applyEVPNMACIPL3 places the L3 part
+// of the non-withdrawn RT2 r as a host route in at least one VRF.
+func (a *Applier) installsEVPNIRBHostRoute(r *bgp.EVPNRoute, excluded []uint32) bool {
+	if r == nil || r.Type != bgp.EVPNRouteTypeMACIP || r.MAC == "" || r.IPAddr == "" || !isUsableSRv6SID(r.L3SRv6SID) {
+		return false
+	}
+	ip, err := netip.ParseAddr(r.IPAddr)
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap()
+	fam, _, ok := parseEVPNIRBHostIP(ip, ip.String())
+	return ok && len(a.evpnL3ImportVRFs(r.RTs, fam, excluded).vrfs) > 0
+}
+
 // applyEVPNMACIPL3 handles the L3 phases of an EVPN RT2 MAC+IP event under a
 // single vpnMu critical section, strictly AFTER evpnMu has been released:
 //  1. RT5 GW-IP overlay index resolution (reconcileRT5GWFromRT2Locked)

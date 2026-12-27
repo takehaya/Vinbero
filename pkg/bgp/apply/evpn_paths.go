@@ -214,16 +214,24 @@ func (a *Applier) applyEVPNPath(ev bgp.RouteEvent) {
 // logEVPNUnusable logs why the route of ev is dropped. Routes no bridge
 // domain imports are only counted while QuietVPNDenials runs: a loc-rib
 // replay delivers every route of the other EVIs a route reflector carries.
-// Caller holds evpnMu.
+// An RT2 whose bridge-domain part matches no local binding while an L3 VRF
+// here installs its IRB host route logs at Debug instead of warning that the
+// whole route is unusable. Caller holds evpnMu.
 func (a *Applier) logEVPNUnusable(ev bgp.RouteEvent, err error) {
 	if a.evpn.quiet && errors.Is(err, errEVPNNotImported) {
 		a.evpn.quietDenied++
 		return
 	}
 	r := ev.EVPN
-	a.logger.Warn("EVPN route is not usable; dropping it and the one its source sent before",
+	fields := []zap.Field{
 		zap.Uint8("route_type", uint8(r.Type)), zap.String("rd", r.RD), zap.String("mac", r.MAC),
-		zap.String("next_hop", r.NextHop), zap.Stringer("source", ev.Source), zap.Error(err))
+		zap.String("next_hop", r.NextHop), zap.Stringer("source", ev.Source), zap.Error(err),
+	}
+	if errors.Is(err, errEVPNNotImported) && a.installsEVPNIRBHostRoute(r, ev.ExcludedVRFs) {
+		a.logger.Debug("EVPN RT2 matches no bridge-domain binding; dropping only its bridge-domain part and the one its source sent before", fields...)
+		return
+	}
+	a.logger.Warn("EVPN route is not usable; dropping it and the one its source sent before", fields...)
 }
 
 // placeChange is what r, about to be recorded for the RT2 k, does to k's place
