@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"slices"
 	"testing"
 	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
+	"github.com/takehaya/vinbero/pkg/cplane/native"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/pkg/headend"
 	"github.com/takehaya/vinbero/pkg/prober"
@@ -480,10 +482,7 @@ func TestHeadendPathsUnregisteredInventory(t *testing.T) {
 	f.groups[id] = &bpf.EcmpGroupInfo{NumPaths: 1}
 	m, err := NewManager(ManagerConfig{
 		Claims: newFakeClaims(), Headend: s, EncapSource: testEncapSource,
-		Store: newTestStore(t), ForwardingMaps: struct {
-			ForwardingMapOps
-			pathMaps
-		}{s, f},
+		Store: newTestStore(t), ForwardingMaps: s, PathMaps: f,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -796,5 +795,60 @@ func TestHeadendPathsImpossibleGroupDoesNotExtendHold(t *testing.T) {
 	p.quotas.MaxProbeTargets = 1
 	if len(p.matchingHeadendsLocked(compositionDesired{}, pending)) != 0 {
 		t.Fatal("impossible group keeps path")
+	}
+}
+
+// Exercise the manager's actual map wiring with the same registration as
+// the example. The packet tests cover selection once the trigger exists.
+func TestHeadendPathsServiceChainBPF(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root to load the BPF maps")
+	}
+	objects, err := bpf.ReadCollection(nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer objects.Close()
+	maps := bpf.NewMapOperations(objects)
+	m, err := NewManager(ManagerConfig{
+		AllowNative: true, Source: newFakeSource(), Claims: newFakeClaims(), EncapSource: testEncapSource,
+		Headend: maps, ForwardingMaps: maps, PathMaps: maps, Store: newTestStore(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	defer m.Close(ctx)
+	raw, err := os.ReadFile("../../sdk/examples/cplane-service-chain/config.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const prefix = "192.0.2.0/24"
+	scope, err := ParseScope(ScopeSpec{HeadendPrefixes: []string{prefix}, ProbeDestinations: []string{"2001:db8:4::1/128"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Register(ctx, Registration{
+		Name: native.ServiceChain, Backend: BackendNative, NativeID: native.ServiceChain, NativeVersion: native.ImplementationVersion,
+		Config: raw, Capabilities: wasm.Capabilities{wasm.CapHeadend: {}}, Scope: scope,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !m.WaitIdle(native.ServiceChain, 5*time.Second) {
+		t.Fatal("service chain did not settle")
+	}
+	e, err := maps.GetHeadendV4Exact(0, prefix)
+	if err != nil || e == nil || e.GroupId < bpf.PluginGroupBase || e.GroupId >= bpf.PluginGroupEnd || e.NumSegments != 0 {
+		t.Fatal("missing group reference", err, e)
+	}
+	info, entries, err := maps.GetEcmpGroup(e.GroupId)
+	if err != nil || len(entries) != 2 || info.Flags != 1 || info.Primary == 0 || info.Primary == 3 {
+		t.Fatal("invalid service chain policy", err, info)
+	}
+	if err := m.Unregister(ctx, native.ServiceChain); err != nil {
+		t.Fatal(err)
+	}
+	if groups, err := maps.ListEcmpGroups(); err != nil || len(groups) != 0 {
+		t.Fatal("group survived unregister", err, groups)
 	}
 }

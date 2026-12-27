@@ -620,6 +620,7 @@ func buildDaemonCplaneManager(
 		},
 		Claims:            claimRegistry,
 		HeadendReconciler: headendReconciler,
+		PathMaps:          vin.GetMapOperations(),
 		Advertiser:        bc.session,
 		// Each plugin originates under its own name, so the session can tell
 		// their routes apart -- from each other and from vinbero's own. gobgp

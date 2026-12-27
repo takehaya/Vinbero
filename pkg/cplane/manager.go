@@ -351,8 +351,11 @@ type ManagerConfig struct {
 	ResolveInputTarget     func(bgp.RouteEvent) (string, uint16, bool)
 	RetryForwardingCleanup func()
 	ForwardingMaps         ForwardingMapOps
-	PathProber             pathProber
 	ResolveMUPInstance     func(string) (uint32, error)
+	// PathMaps uses the same trigger maps as HeadendReconciler.
+	// ForwardingMaps implementations need only supply service maps.
+	PathMaps   pathMaps
+	PathProber pathProber
 	// Source delivers route events. May be nil, in which case plugins run
 	// but receive nothing -- useful for a daemon started without BGP.
 	Source EventSource
@@ -551,8 +554,8 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	if cfg.localSIDNow != nil {
 		m.localSIDs.now = cfg.localSIDNow
 	}
-	if pm, ok := cfg.ForwardingMaps.(pathMaps); ok {
-		m.paths = &pathPool{maps: pm, store: cfg.Store, prober: cfg.PathProber}
+	if cfg.PathMaps != nil {
+		m.paths = &pathPool{maps: cfg.PathMaps, store: cfg.Store, prober: cfg.PathProber}
 	}
 	if err := m.localSIDs.enablePersistence(cfg.Store); err != nil {
 		return nil, fmt.Errorf("cplane manager: %w", err)
