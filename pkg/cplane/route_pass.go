@@ -258,7 +258,7 @@ func (a *routePass) barrier() bool {
 	return p.composed && p.forward != nil && (p.forwardPending.Load() || p.forward.abandoned) && p.advertiseDeclSeq == p.forward.txn.seq
 }
 
-func (a *routePass) withdraw(ctx context.Context) (map[string]bool, error) {
+func (a *routePass) withdraw(ctx context.Context, destructive bool) (map[string]bool, error) {
 	p := a.p
 	if p.advertise == nil {
 		return nil, nil
@@ -271,7 +271,7 @@ func (a *routePass) withdraw(ctx context.Context) (map[string]bool, error) {
 	for _, h := range a.held {
 		k := h.key()
 		r, ok := keep[k]
-		if !ok || !a.canKeep(h, r) {
+		if !ok || !a.canKeep(h, r, destructive) {
 			stale = append(stale, k)
 		}
 	}
@@ -279,13 +279,13 @@ func (a *routePass) withdraw(ctx context.Context) (map[string]bool, error) {
 	return stuck, err
 }
 
-func (a *routePass) canKeep(h, want AdvertisedRoute) bool {
+func (a *routePass) canKeep(h, want AdvertisedRoute, destructive bool) bool {
 	if sameRoute(h, want) {
 		return true
 	}
 	// Even a later independent ADVERTISE may have failed to move the
 	// old path. Only an actual change in the ledger confirms that move.
-	if a.writesForwarding() && a.p.forward.destructive {
+	if destructive {
 		// A binding edit alone cannot move an independent route to
 		// different forwarding. Compare everything except its targets.
 		want.RouteTargets = h.RouteTargets
@@ -326,7 +326,9 @@ func (a *routePass) apply(ctx context.Context, fwdErr error) (int, error) {
 			p.forward.destructive = true
 		}
 	}
-	stuck, withdrawErr := a.withdraw(ctx)
+	// A failed refresh rules out writes on this pass only. Keep the
+	// replacement check for the retry, but still withdraw obsolete paths.
+	stuck, withdrawErr := a.withdraw(ctx, write && fwdErr == nil && p.forward.destructive)
 	if write {
 		fwdErr = p.applyForwardingLocked(errors.Join(withdrawErr, fwdErr))
 	}
