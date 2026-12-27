@@ -761,3 +761,87 @@ func TestMapProgramUpdates(t *testing.T) {
 		t.Fatalf("read-back: %v, %v", live, err)
 	}
 }
+
+type stopDuringAdoption struct {
+	*testMaps
+	stop func()
+}
+
+func (f *stopDuringAdoption) OwnerMaps(owner string) []string {
+	if f.stop != nil {
+		f.stop()
+	}
+	return f.testMaps.OwnerMaps(owner)
+}
+
+// A stopped plugin without an input policy normally keeps its state for
+// inspection. It cannot keep what an earlier unregister already revoked.
+func TestMapStopDuringAdoptionAfterUnregister(t *testing.T) {
+	m, w := policyManager(t, nil, false, 0)
+	f := &stopDuringAdoption{testMaps: &testMaps{tables: map[string]*testMap{}}}
+	f.tables[backends] = &testMap{testMaps: f.testMaps, name: backends, live: rows{}}
+	m.mapBook.registry = f
+	r := policyReg(t)
+	r.Backend, r.NativeID, r.Module = BackendNative, "bgp-observer", nil
+	r.Capabilities[wasm.CapMap] = struct{}{}
+	r.Scope.HeadendV4Slots, r.Scope.Maps = []uint32{16}, []string{backends}
+	p := policyRegister(t, m, r)
+	if err := declareMaps(p, entry(backends, "a", "1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := declarePolicies(p, candidate(100)); err != nil {
+		t.Fatal(err)
+	}
+	w.failure(errors.New("failed withdrawal"))
+	if err := m.Unregister(t.Context(), r.Name); err == nil {
+		t.Fatal("expected failed withdrawal")
+	}
+	w.failure(nil)
+	r.Scope.SRPolicyColors = []string{"200"}
+	f.stop = func() { m.markPluginDead(m.plugins[r.Name]) }
+	stoppedBeforeTakeover(t, m.Register(t.Context(), r))
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	if len(f.tables[backends].live) != 0 || len(w.live) != 0 {
+		t.Fatalf("retained map %v candidates %v", f.tables[backends].live, w.live)
+	}
+}
+
+// When a replacement interrupts a recoverable restart, it must prune
+// dispatch while preserving the registration's standing declaration.
+func TestMapTrapInterruptedByTakeover(t *testing.T) {
+	m, f, r := mapManager(t, false)
+	r = strictMapRegistration(r)
+	r.Input.OnInputLoss = v1.CplaneInputLoss_CPLANE_INPUT_LOSS_STRICT
+	p := policyRegister(t, m, r)
+	if err := declareMaps(p, entry(backends, "a", "1")); err != nil {
+		t.Fatal(err)
+	}
+	old := m.plugins[r.Name]
+	f.dispatch.seedV4("10.1.0.0/24", p.owner)
+	entered, release := make(chan struct{}), make(chan struct{})
+	f.dispatch.beforeDelete = func(string) {
+		close(entered)
+		<-release
+	}
+	if !old.worker.submitBarrier(func() { old.worker.onFail(errors.New("trap")) }) {
+		t.Fatal("worker stopped")
+	}
+	waitEntered(t, entered)
+	done := make(chan error, 1)
+	go func() { done <- m.Register(t.Context(), r) }()
+	waitFor(t, "new controller", func() bool {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		return m.plugins[r.Name] != old
+	})
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	m.applyMu.Lock()
+	defer m.applyMu.Unlock()
+	if f.dispatch.countV4() != 0 || f.tables[backends].live["a"] != "1" {
+		t.Fatalf("dispatch after trap: %d, map %v", f.dispatch.countV4(), f.tables[backends].live)
+	}
+}

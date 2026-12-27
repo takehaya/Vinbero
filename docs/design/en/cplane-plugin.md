@@ -432,7 +432,7 @@ The `self` topic reports `APPLY` under `map/<grant>/<hex key>` for each outstand
 A recoverable trap keeps the declaration.
 A replacement controller must restate each inherited map before the takeover deadline.
 On strict input loss or unregister, the host removes declared and held rows after dispatch entries and local SIDs.
-If the plugin stops during trap recovery, the host also discards its pending writes.
+If a plugin with an input policy stops during trap recovery, the host also discards its pending writes.
 If removal fails, the host remembers what it must remove even if the next registration fails to read a map.
 A later registration must finish that removal before it can apply new declarations.
 If cleanup fails, retry unregister before removing the XDP program.

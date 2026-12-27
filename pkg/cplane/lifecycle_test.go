@@ -27,6 +27,9 @@ func forceGeneration(p *PluginOps, s generationState) {
 	p.mu.Lock()
 	p.genMu.Lock()
 	p.gen = s
+	if s == genDeadRemoving {
+		p.cleanup, p.removeAllGroups = cleanupFull, true
+	}
 	p.genMu.Unlock()
 	p.mu.Unlock()
 }

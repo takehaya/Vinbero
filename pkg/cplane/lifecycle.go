@@ -39,10 +39,8 @@ const (
 	// genHandingOver: the registration's handover writes through these ops.
 	genHandingOver
 	// genDiedTakingOver: died before the handover. Fenced; removes nothing.
-	// The registration decides, once the predecessor is retired, whether a
-	// removal is owed; without an input policy it is then all there is of
-	// the plugin and is kept dead as a holder is (genDeadKept), the
-	// predecessor's last outputs installed as far as its grants cover them.
+	// Once the predecessor retires, a generation without an input policy
+	// keeps what its grants cover unless the owner already owes removal.
 	genDiedTakingOver
 	// genDiedHandingOver: died while the handover ran. Not fenced, since the
 	// handover writes through these ops; it dies as the holder once the
@@ -51,8 +49,8 @@ const (
 	// genDeadKept: a holder without an input policy died. Its state stays
 	// for inspection and follows binding edits.
 	genDeadKept
-	// genDeadRemoving: a holder with an input policy died. Fenced, and the
-	// removal of the owner's state is owed until it succeeds.
+	// genDeadRemoving: a stopped holder owes full removal, either from
+	// its input policy or from a previous unregister. Fenced until removed.
 	genDeadRemoving
 	// genDeadRemoved: that removal succeeded.
 	genDeadRemoved
@@ -260,15 +258,14 @@ func (p *PluginOps) owesInputCleanup() bool {
 
 // owesRemoval makes the removal of the owner's state owed by a generation
 // that died while taking over, once its predecessor is retired: it is all
-// there is of the plugin. Only a plugin with an input policy removes its
-// state when it dies; without one it keeps it, dead as a holder without
-// one is (genDeadKept), and follows binding edits from then on.
+// there is of the plugin. Without an input policy the stopped plugin keeps
+// its state unless the owner already owes full removal.
 func (p *PluginOps) owesRemoval() bool {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !p.strictInputs {
+	if !p.strictInputs && p.cleanup != cleanupFull {
 		if p.gen == genDiedTakingOver {
 			p.moveLocked(genDeadKept)
 		}
@@ -392,8 +389,8 @@ func (m *Manager) endRegistration(ctx context.Context, p, unstopped *plugin) {
 
 // diedTakingOver ends a registration whose new generation died while it
 // took over. What the handover would have removed goes all the same: the
-// whole owner's state with an input policy (finishDiedTakingOver), and
-// without one what the new grants no longer cover, so that a narrowed
+// whole owner's state with an input policy or an unfinished unregister
+// (finishDiedTakingOver), otherwise what the new grants no longer cover, so that a narrowed
 // registration is in force although its plugin is stopped. The
 // registration is persisted, as a failed prune's is, so a restart restores
 // the grants asked for, and it reports the stop; the caller commits its
@@ -438,9 +435,9 @@ func (m *Manager) diedTakingOver(ctx context.Context, reg Registration, p *plugi
 
 // finishDiedTakingOver runs where the handover would have, once the
 // predecessor is retired, for a generation that died while taking over.
-// With an input policy it owes the removal of the owner's state, the
-// predecessor's last writes included, which the host runs now and retries
-// on the worker's timer. Without one, the predecessor's last outputs stay
+// An input policy or an unfinished unregister requires full removal,
+// including the predecessor's last writes. The host tries now and retries
+// on the worker's timer. Otherwise the predecessor's last outputs stay
 // installed, as far as the handover leaves them, as a dead plugin's do,
 // and the operator is told.
 func (m *Manager) finishDiedTakingOver(p *plugin) {

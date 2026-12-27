@@ -2246,13 +2246,15 @@ func (p *PluginOps) retire() {
 		// removed: a successor keeps none of it.
 		p.handoffUnclean = true
 	}
-	if p.strictInputs {
+	// Interrupting a recoverable restart prevents group inheritance, but
+	// the trap alone does not revoke standing sets. A completed death
+	// cleanup stays complete. Unregister has a record with the manager.
+	if p.strictInputs && p.gen != genDeadRemoved && p.gen != genRemovalFailed {
 		switch {
+		case p.trapPending && !p.gen.dead():
+			p.cleanup = max(p.cleanup, cleanupSpare)
 		case p.handoffUnclean:
 			p.cleanup = cleanupFull
-		case p.trapPending:
-			// The replay has not published. Prune dispatch again at takeover.
-			p.cleanup = max(p.cleanup, cleanupSpare)
 		}
 	}
 	// A loss may still be waiting for the sweeper that teardown stopped.
@@ -2872,6 +2874,9 @@ func (p *PluginOps) flush(debt cleanupDebt) error {
 	}
 	p.clearGroupsLocked()
 	p.mu.Unlock()
+	if debt == cleanupFull {
+		p.invalidatePublications(false)
+	}
 	var firstErr error
 	if p.localSIDs != nil {
 		// No route is withdrawn while the local SID inventory may be past

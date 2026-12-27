@@ -720,3 +720,25 @@ func TestSRPolicyStrictLossAcrossFailedTakeover(t *testing.T) {
 		t.Fatal("cleanup still pending")
 	}
 }
+
+func TestSRPolicyLossWhileNarrowing(t *testing.T) {
+	m, w := policyManager(t, nil, false, 0)
+	r := strictMapRegistration(policyReg(t))
+	r.Input.OnInputLoss = v1.CplaneInputLoss_CPLANE_INPUT_LOSS_KEEP
+	p := policyRegister(t, m, r)
+	if err := declarePolicies(p, candidate(100)); err != nil {
+		t.Fatal(err)
+	}
+	w.failure(errors.New("withdrawal refused"))
+	r.Scope.SRPolicyColors = []string{"200"}
+	ev := vpnPath(t, "10.1.1.0/24", "fd00:2::1")
+	succ, release, done := registeringInTheWindow(t, m, m.source.(*fakeSource), m.plugins[r.Name], ev, r)
+	succ.ops.noteInputLoss()
+	release()
+	if err := <-done; err == nil {
+		t.Fatal("narrower grant accepted while color 100 was still installed")
+	}
+	w.failure(nil)
+	policyRegister(t, m, r)
+	w.check(t, 0, "")
+}

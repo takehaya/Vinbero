@@ -35,6 +35,7 @@ type managerModel struct {
 	value, prefix string
 	color         uint32
 	remove, full  bool
+	healthy       bool
 }
 
 func (x *managerModel) start(t *testing.T, restart bool) {
@@ -48,6 +49,7 @@ func (x *managerModel) start(t *testing.T, restart bool) {
 }
 
 func (x *managerModel) faults(bits int) {
+	x.healthy = bits == 0
 	x.m.applyMu.Lock()
 	defer x.m.applyMu.Unlock()
 	x.head.mu.Lock()
@@ -127,6 +129,8 @@ func (x *managerModel) declare(t *testing.T, p *PluginOps, kind int) {
 }
 
 func (x *managerModel) check() string {
+	x.m.applyMu.Lock()
+	defer x.m.applyMu.Unlock()
 	live := x.maps.tables[backends].live
 	if len(live) > 1 || live["a"] != x.value || len(x.maps.tables[buckets].live) != 0 {
 		return fmt.Sprintf("map %v want %q", live, x.value)
@@ -147,8 +151,26 @@ func (x *managerModel) check() string {
 	return ""
 }
 
+// Check the installed part of the standing declarations before expiry.
+// Checking only at the end would also accept premature removal.
+func (x *managerModel) standing(value string, color uint32) bool {
+	x.m.applyMu.Lock()
+	defer x.m.applyMu.Unlock()
+	if value != "" && x.maps.tables[backends].live["a"] != value {
+		return false
+	}
+	for k := range x.sr.live {
+		if k.Color == color {
+			return true
+		}
+	}
+	return color == 0
+}
+
 func (x *managerModel) step(t *testing.T, op int) string {
 	p := x.m.plugins[x.r.Name]
+	value, color := x.value, x.color
+	checkHold := op >= 1 && op <= 3 && x.healthy && !x.full && x.standing(value, color)
 	switch {
 	case op == 0:
 		x.trace = append(x.trace, "unregister")
@@ -160,7 +182,10 @@ func (x *managerModel) step(t *testing.T, op int) string {
 	case op <= 2 || p == nil || p.isDead():
 		wide := op%2 == 0
 		x.trace = append(x.trace, fmt.Sprintf("register(%t)", wide))
-		if x.register(t, wide) == nil && x.full {
+		if x.register(t, wide) != nil {
+			return ""
+		}
+		if x.full {
 			if msg := x.check(); msg != "" {
 				return "takeover " + msg
 			}
@@ -214,6 +239,9 @@ func (x *managerModel) step(t *testing.T, op int) string {
 		}
 	}
 	synctest.Wait()
+	if checkHold && !x.full && !x.standing(value, color) {
+		return fmt.Sprintf("lost standing map value %q or candidate %d before expiry", value, color)
+	}
 	return ""
 }
 
@@ -300,6 +328,8 @@ func (x *managerModel) run(t *testing.T, seed uint64) string {
 		return "pending unregister"
 	}
 	if pl := x.m.plugins[x.r.Name]; pl != nil {
+		x.m.applyMu.Lock()
+		defer x.m.applyMu.Unlock()
 		p := pl.ops
 		if ready, _, owed := p.InputState(); owed || (!pl.isDead() && !ready) || p.PendingDeclarations() != 0 {
 			return "pending declarations"
