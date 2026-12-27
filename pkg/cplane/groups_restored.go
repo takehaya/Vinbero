@@ -389,6 +389,14 @@ func (p *PluginOps) expireRestored() time.Duration {
 	now := time.Now()
 	h := p.headendHolds[p.owner]
 	if p.groups.sources == nil && h == nil {
+		// The last trigger may have gone before its group deletion
+		// failed. Finish the cleanup only while this generation owns it.
+		p.mu.Lock()
+		owns := p.gen.removesOwnerState() || p.gen == genDeadKept
+		p.mu.Unlock()
+		if owns && p.sweepPathsLocked() != nil {
+			return restoredRetryEvery
+		}
 		return 0
 	}
 	keys := p.groups.restored()

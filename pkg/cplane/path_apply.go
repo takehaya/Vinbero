@@ -12,14 +12,7 @@ import (
 // A full family replaces all its references. A group edit only replaces
 // outputs of the named groups. Check the projected set before any map put.
 func (p *PluginOps) pathQuota(sets [][]declaredHeadend, family *AddressFamily, groups []groupDeclared) error {
-	want := map[string]*pathSet{}
-	for _, set := range sets {
-		for _, d := range set {
-			if d.paths != nil {
-				want[d.paths.key] = d.paths
-			}
-		}
-	}
+	want := declaredPathSets(sets)
 	if len(want) == 0 {
 		return nil
 	}
@@ -29,6 +22,21 @@ func (p *PluginOps) pathQuota(sets [][]declaredHeadend, family *AddressFamily, g
 	if err := p.paths.seed(); err != nil {
 		return err
 	}
+	// Check both the write about to happen and the state after an
+	// accepted composition finishes. Its missing outputs reserve quota.
+	if err := p.checkPathQuota(want, family, groups); err != nil {
+		return err
+	}
+	if family != nil || !p.forwardPending.Load() || slices.ContainsFunc(groups, func(g groupDeclared) bool { return g.key == "" }) {
+		return nil
+	}
+	d := p.forward.desired
+	next := p.compositionGroups(d, p.pendingClaimsLocked())
+	projected := declaredPathSets(slices.Concat(sets, [][]declaredHeadend{d.v4, d.v6}))
+	return p.checkPathQuota(projected, nil, slices.Concat(groups, next))
+}
+
+func (p *PluginOps) checkPathQuota(want map[string]*pathSet, family *AddressFamily, groups []groupDeclared) error {
 	o := p.paths.owner(p.owner)
 	replaced := p.replacedPaths(groups)
 	p.chargeHeldView(family, replaced, want)
@@ -200,15 +208,7 @@ func (p *PluginOps) sweepPathsLocked() error {
 	if o == nil || o.uncertain[0] || o.uncertain[1] {
 		return nil
 	}
-	// The restart overlay may still install a postponed replacement.
-	deferred := map[uint32]bool{}
-	if h := p.headendHolds[p.owner]; h != nil {
-		for _, view := range h.view {
-			for _, d := range view {
-				deferred[d.Entry.GroupId] = true
-			}
-		}
-	}
+	deferred := p.headendHolds[p.owner].pathIDs()
 	var errs []error
 	var missing [2]bool
 	for id, g := range o.groups {
@@ -287,4 +287,16 @@ func (p *PluginOps) chargeHeldView(family *AddressFamily, replaced map[headendOu
 			}
 		}
 	}
+}
+
+func declaredPathSets(sets [][]declaredHeadend) map[string]*pathSet {
+	want := map[string]*pathSet{}
+	for _, set := range sets {
+		for _, d := range set {
+			if d.paths != nil {
+				want[d.paths.key] = d.paths
+			}
+		}
+	}
+	return want
 }

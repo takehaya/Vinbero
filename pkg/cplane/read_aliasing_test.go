@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -152,6 +153,7 @@ func statsAliasManager(t *testing.T) (*Manager, *delegationRecorder, *serviceFak
 	reg.Scope.PrefixSIDSubSubTLVs = []uint32{200}
 	reg.Scope.LargeCommunityAdmins = []uint32{65000}
 	reg.Scope.OpaqueFamilies = []string{"custom"}
+	reg.Scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
 	if err := m.Register(context.Background(), reg); err != nil {
 		t.Fatal(err)
 	}

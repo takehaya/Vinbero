@@ -7,10 +7,12 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+	"time"
 
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bpf"
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
+	"github.com/takehaya/vinbero/pkg/headend"
 	"github.com/takehaya/vinbero/pkg/prober"
 	"google.golang.org/protobuf/proto"
 )
@@ -455,5 +457,199 @@ func TestHeadendPathsStoredGrant(t *testing.T) {
 	m.Version = storeManifestVersion
 	if err := validateManifestVersion(reg.Name, m); err == nil {
 		t.Fatal("accepted grant from a pre-probe manifest")
+	}
+}
+
+func TestHeadendPathsUnregisteredInventory(t *testing.T) {
+	// The daemon stopped after creating the group but before publishing
+	// the headend or the plugin's registration manifest.
+	s := newServiceFake()
+	f := newPathFixture(t, s.fakeHeadendOps)
+	id := bpf.PluginGroupBase
+	f.owners[id] = bpf.OwnerPluginBundle("chain")
+	f.groups[id] = &bpf.EcmpGroupInfo{NumPaths: 1}
+	m, err := NewManager(ManagerConfig{
+		Claims: newFakeClaims(), Headend: s, EncapSource: testEncapSource,
+		Store: newTestStore(t), ForwardingMaps: struct {
+			ForwardingMapOps
+			pathMaps
+		}{s, f},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close(context.Background())
+	if !m.isUnrestored("chain") {
+		t.Fatal("no way to clean up a group without a manifest")
+	}
+	if err := m.Forget("chain"); !errors.Is(err, ErrPluginInUse) {
+		t.Fatalf("forget: %v", err)
+	}
+	if err := m.Unregister(context.Background(), "chain"); err != nil || f.groups[id] != nil || len(f.owners) != 0 {
+		t.Fatal("leaked inventory", err)
+	}
+}
+
+func TestHeadendPathsPendingCompositionQuota(t *testing.T) {
+	for _, what := range []string{"groups", "probes"} {
+		t.Run(what, func(t *testing.T) {
+			p, services := compositionOps(t)
+			f := newPathFixture(t, services.fakeHeadendOps)
+			p.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+			p.paths = &pathPool{maps: f, prober: f, used: pluginGroupLimit}
+			if what == "groups" {
+				p.quotas.MaxECMPGroups = 1
+			} else {
+				p.quotas.MaxProbeTargets = 1
+			}
+			a := pathDeclaration("10.0.0.1/32", "fd00:2::1")
+			err := putComposition(p, &v1.PluginApplyChunk{DesiredRevision: 1, ForwardingHeadends: []*v1.PluginForwardingHeadend{{Context: "mobile", Entry: a}}})
+			if !errors.Is(err, errPathCapacity) || !p.forwardPending.Load() {
+				t.Fatal("composition must be pending", err)
+			}
+			p.paths.used = 0
+			g := grp("another")
+			b := pathDeclaration("10.0.0.2/32", "fd00:3::1")
+			g.Headends = []*v1.PluginHeadendEntry{b}
+			if failure := putGroupsKept(t, p, g); failure == "" || f.v4[b.TriggerPrefix] != nil {
+				t.Fatal("keyed group used the pending composition's quota")
+			}
+			p.RetryPending()
+			if f.v4[a.TriggerPrefix] == nil || p.forwardPending.Load() {
+				t.Fatal("pending composition cannot complete")
+			}
+			b.Paths[0].Segments[0] = "fd00:2::1"
+			if err := putGroups(p, g); err != nil || len(f.v4) != 2 || f.puts != 1 {
+				t.Fatal("equivalent paths should fit the quota", err)
+			}
+		})
+	}
+}
+
+func holdOnePath(t *testing.T) (*PluginOps, *pathFixture, *ownerDeleteFailureOps, uint32) {
+	t.Helper()
+	maps := &ownerDeleteFailureOps{serviceFake: newServiceFake()}
+	f := newPathFixture(t, maps.fakeHeadendOps)
+	p := f.plugin(&pathPool{maps: f, prober: f}, "chain")
+	r, err := headend.NewReconciler(maps, p.leases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.headend = r
+	a := pathDeclaration("10.0.0.0/24", "fd00:2::1")
+	if err := commitPaths(p, AFv4, a); err != nil {
+		t.Fatal(err)
+	}
+	var held [2][]HeadendDesired
+	if _, err := p.pruneOutOfScopeHeadendsLocked(&held); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.restoreHeadendsLocked(held, nil); err != nil {
+		t.Fatal(err)
+	}
+	return p, f, maps, f.v4[a.TriggerPrefix].GroupId
+}
+
+func TestHeadendPathsPartialSIDRemoval(t *testing.T) {
+	p, f, maps, id := holdOnePath(t)
+	prefixes := map[int]map[netip.Addr]bool{128: {netip.MustParseAddr("fd00:2::1"): true}}
+	maps.fail = true
+	if err := p.dropSIDHeadendsLocked(p.headendHolds[p.owner], prefixes); err == nil || len(f.v4) != 0 {
+		t.Fatal("expected trigger deletion with a surviving owner", err)
+	}
+	if f.groups[id] == nil {
+		t.Fatal("rollback lost the group still needed by the hold")
+	}
+	maps.fail = false
+	if err := commitPaths(p, AFv4); err != nil || len(f.v4) != 1 || f.groups[id] == nil {
+		t.Fatal("incomplete set did not preserve the held headend", err)
+	}
+	if err := p.dropSIDHeadendsLocked(p.headendHolds[p.owner], prefixes); err != nil || len(f.groups)+len(f.v4) != 0 {
+		t.Fatal("could not release the group after rollback", err)
+	}
+}
+
+func TestHeadendPathsExpireCleanup(t *testing.T) {
+	p, f, _, id := holdOnePath(t)
+	p.restoredState.decided = true
+	f.failRemove = true
+	if d := p.expireRestored(); d != restoredRetryEvery || f.groups[id] == nil || len(f.v4) != 0 || p.headendHolds[p.owner] != nil {
+		t.Fatalf("expected a failed delete after the last hold, retry %s", d)
+	}
+	f.failRemove = false
+	if d := p.expireRestored(); d != 0 || f.groups[id] != nil || p.paths.used != 0 {
+		t.Fatal("sweep ended without removing the group", d)
+	}
+}
+
+func TestHeadendPathsKeptReplacement(t *testing.T) {
+	for _, gate := range []bool{false, true} {
+		t.Run(fmt.Sprint("gate=", gate), func(t *testing.T) {
+			old, s := compositionOps(t)
+			f := newPathFixture(t, s.fakeHeadendOps)
+			old.paths = &pathPool{maps: f, prober: f}
+			old.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+			a := pathDeclaration("10.0.0.1/32", "fd00:2::1")
+			if gate {
+				h, err := headend.NewReconciler(fullGateMap{s}, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				old.headend = h
+				g := grp("old")
+				g.Headends = []*v1.PluginHeadendEntry{a}
+				if err := putGroups(old, g); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				m := &v1.PluginApplyChunk{DesiredRevision: 1, ForwardingHeadends: []*v1.PluginForwardingHeadend{{Context: "mobile", Entry: a}}}
+				if err := putComposition(old, m); err != nil {
+					t.Fatal(err)
+				}
+			}
+			id := f.v4[a.TriggerPrefix].GroupId
+			p := compositionOpsOn(t, s)
+			p.guard.scope.ProbeDestinations = old.guard.scope.ProbeDestinations
+			p.paths, p.headend, p.services.headend = old.paths, old.headend, old.headend
+			p.quotas.MaxECMPGroups, p.quotas.MaxProbeTargets = 1, 1
+			p.groups.sources = newSourceTracker(p.policy, p.logger)
+			if _, err := p.keepOutputs(context.Background(), old, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			publishComposition(t, p)
+			m := &v1.PluginApplyChunk{DesiredRevision: 1}
+			if gate {
+				m.MupUplinks = desiredComposition(1).MupUplinks
+			} else {
+				m.ForwardingHeadends = []*v1.PluginForwardingHeadend{{Context: "mobile", Entry: pathDeclaration("10.0.0.2/32", "fd00:3::1")}}
+			}
+			if err := putComposition(p, m); err != nil || len(f.v4) != 1 || f.groups[id] != nil || f.probes[id] != nil {
+				t.Fatalf("replacement failed or leaked a group: %v %v", err, f.groups)
+			}
+		})
+	}
+}
+
+func TestHeadendPathsUnprobedHandoff(t *testing.T) {
+	old, s := compositionOps(t)
+	f := newPathFixture(t, s.fakeHeadendOps)
+	old.paths = &pathPool{maps: f}
+	old.guard.scope.ProbeDestinations = []netip.Prefix{netip.MustParsePrefix("fd00:4::/64")}
+	g := grp("chain")
+	g.Headends = []*v1.PluginHeadendEntry{pathDeclaration("10.0.0.1/32", "fd00:2::1")}
+	if err := putGroups(old, g); err != nil || !old.unprobed[0] {
+		t.Fatal("missing initial status", err)
+	}
+	next := compositionOpsOn(t, s)
+	next.paths, next.headend = old.paths, old.headend
+	next.observations = &observations{}
+	next.guard.scope.ProbeDestinations = old.guard.scope.ProbeDestinations
+	if _, err := old.matchInheritedGroups(); err != nil {
+		t.Fatal(err)
+	}
+	next.inheritGroups(old)
+	next.observeKinds(false)
+	if got := next.observations.kinds["headend_v4"]; got != v1.PluginItemStatus_REASON_UNPROBED {
+		t.Fatal("lost status at handoff", got)
 	}
 }

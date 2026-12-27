@@ -27,10 +27,10 @@ func (p *PluginOps) checkForwardingLocked(goal *forwardingGoal) error {
 	if p.services == nil && (len(d.uplinks) > 0 || len(d.peers) > 0) {
 		return errors.New("service output unavailable")
 	}
-	if err := p.pathQuota([][]declaredHeadend{d.v4, d.v6}, nil, []groupDeclared{{key: "", v4: d.v4, v6: d.v6}}); err != nil {
+	named := p.pendingClaimsLocked()
+	if err := p.pathQuota([][]declaredHeadend{d.v4, d.v6}, nil, p.compositionGroups(d, named)); err != nil {
 		return err
 	}
-	named := p.pendingClaimsLocked()
 	resolved, release, err := holdDeclared(p.vrfs, d.v4, d.v6)
 	if err != nil {
 		return err

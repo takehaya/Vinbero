@@ -225,6 +225,11 @@ func (p *PluginOps) inheritGroups(old *PluginOps) {
 	p.applyMu.Lock()
 	defer p.applyMu.Unlock()
 	p.serviceEntries = old.serviceEntries
+	// Writers also hold applyMu. Publish the inherited status to self
+	// even if the successor declares only when something changes.
+	p.mu.Lock()
+	p.unprobed = old.unprobed
+	p.mu.Unlock()
 	p.groups.groups, p.groups.byOutput, p.groups.stamp, p.groups.condemned = old.groups.groups, old.groups.byOutput, 0, nil
 	old.groups.groups, old.groups.byOutput, old.groups.stamp, old.groups.condemned = nil, nil, 0, nil
 	// The doubt about the maps goes with the groups, and the next successful

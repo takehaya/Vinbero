@@ -594,7 +594,7 @@ func (m *Manager) recordInventoryOwners(slotsLeft func(string) headendSlotsRead)
 	for name, scope := range m.localSIDs.inventoryScopes() {
 		m.recordUnrestored(Registration{Name: name, Scope: scope}, fmt.Errorf("local SID inventory awaiting plugin registration"))
 	}
-	owners, err := m.services.inventoryOwners()
+	owners, err := m.forwardingOwners()
 	if err != nil {
 		return err
 	}
@@ -1915,7 +1915,7 @@ func (m *Manager) Forget(name string) error {
 		return fmt.Errorf("cplane: %w: %q is not one that failed to restore",
 			ErrPluginNotRegistered, name)
 	}
-	owners, err := m.services.inventoryOwners()
+	owners, err := m.forwardingOwners()
 	if err != nil {
 		return err
 	}

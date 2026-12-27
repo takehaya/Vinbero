@@ -63,6 +63,23 @@ func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worke
 	return nil
 }
 
+// A failed prune can leave the trigger absent and its owner intact.
+// The overlay may restore either the old value or a postponed replacement.
+func (h *headendHold) pathIDs() map[uint32]bool {
+	if h == nil {
+		return nil
+	}
+	ids := map[uint32]bool{}
+	for _, sets := range [][2]map[headend.ID]HeadendDesired{h.held, h.view} {
+		for _, family := range sets {
+			for _, d := range family {
+				ids[d.Entry.GroupId] = true
+			}
+		}
+	}
+	return ids
+}
+
 // Check deferred writes under HoldIDs. A VRF being deleted still has
 // a name, but LookupID no longer accepts it.
 func (p *PluginOps) activeHeadendVRF(id uint32) (string, bool) {
