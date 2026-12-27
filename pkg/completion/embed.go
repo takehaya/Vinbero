@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -51,6 +52,17 @@ func Run(app *cli.App) error {
 	}
 	if app.EnableBashCompletion && args[len(args)-1] == completionFlag {
 		defer listOnlyCandidates()()
+		// urfave/cli v2.27.7 returns a nil flag set for two spellings
+		// of one flag, then reads it in checkCompletions before checking
+		// the parse error. Treat a runtime fault during completion as
+		// no candidates. Never retry the line as a command.
+		defer func() {
+			if p := recover(); p != nil {
+				if _, ok := p.(runtime.Error); !ok {
+					panic(p)
+				}
+			}
+		}()
 	}
 	os.Args = args // urfave/cli reads the word being completed from os.Args
 	return app.Run(args)
