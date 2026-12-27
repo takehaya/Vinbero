@@ -265,14 +265,14 @@ func TestObservationFairReplay(t *testing.T) {
 		a.note(k, nil, a.current[k])
 	}
 	o.replace(&o.kinds, issues{"advertise": v1.PluginItemStatus_REASON_APPLY})
-	if e := selfBatch(t, o)[0]; e.ReplaySource != "link" {
+	if e := selfBatch(t, o)[0]; e.Observation.Topic != "link" || e.Kind != sdk.EventObservation {
 		t.Fatal(e)
 	}
 	if e := selfBatch(t, o)[0]; e.Observation.Topic != "self" || e.Kind != sdk.EventObservation {
 		t.Fatal(e)
 	}
 	if o.worker.owesReplay() {
-		t.Fatal("BGP loss on topic overflow")
+		t.Fatal("BGP loss while draining link changes")
 	}
 }
 
