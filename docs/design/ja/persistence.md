@@ -126,7 +126,7 @@ RPC は、`headend_l2_map` と `state.json` の両方を書けたときだけ成
 - 作成: map に書いてから保存します。保存に失敗したら map を元に戻し、エラーを返します
 - 削除: 記録に削除中の印 (`deleting`) を付けて保存し、map から消し、記録を消して保存します。map の削除か最後の保存に失敗したら、記録は削除中のままエラーを返します。同じ削除を繰り返すか次の起動で、削除が完了します。起動時は削除中の回線を戻さず、pin した map の entry を消します
 - `hl2 flush` も同じで、全回線に削除中の印を付けてから map を空にし、記録を消します
-- interface が消えた回線の削除: 名前がもう解決できなくても、その名前と VLAN の記録が残っていれば (link watcher が消す前など) 消して成功を返します。記録も entry も無ければ `not_found` です
+- interface が消えた回線の削除: 名前がもう解決できなくても、その名前と VLAN の記録が残っていて、その ifindex をほかの interface が使っていなければ (link watcher が消す前など) 消して成功を返します。ifindex をほかの interface が使っているとき、記録も entry も無いときは `not_found` です
 
 作成の map への書き込みと保存の間で daemon が強制終了すると、pin した map には記録の無い entry が残ります。RPC は成功を返していません。記録の無い entry は取り込まず、そのまま残します (作り直すと記録されます)。
 
@@ -136,7 +136,7 @@ RPC は、`headend_l2_map` と `state.json` の両方を書けたときだけ成
 
 ### locator
 
-`vinbero locator create` (`LocatorCreate`) で登録した locator は `runtime_locators` に登録した順で保存し、`locator delete` (`--force` を含む) で消えます。config の `bgp.locators` は保存しません。`prefix` は host bit を落とした形、`behavior` は `classic` か `usid` です。
+`vinbero locator create` (`LocatorCreate`) で登録した locator は `runtime_locators` に登録した順で保存し、`locator delete` (`--force` を含む) で消えます。config の `bgp.locators` は保存しません。`prefix` は host bit を落とした形、`behavior` は `classic`、`usid`、`replace_csid` のいずれかです。
 
 起動時は BGP の有無に関係なく、cplane plugin の SID 予約と (BGP を有効にした起動では) config の locator の登録の後、BGP の applier、exporter、plugin、session、RPC server の前に、登録した順で復元します。予約の後なので、plugin が持つ function は locator を戻した時点で使用中です。binding の適用と広告より前なので、auto-advertise の SID、受信した経路の encap source (`bgp.global.source_locator`)、plugin の locator 参照は、最初から戻した locator を使います。
 

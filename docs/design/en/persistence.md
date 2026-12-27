@@ -126,7 +126,7 @@ An RPC returns success only when it writes both `headend_l2_map` and `state.json
 - create: writes the map and then saves; a failed save restores the map and returns an error
 - delete: saves the record with a deleting mark (`deleting`), removes it from the map, deletes the record and saves again. A failed map delete or final save returns an error with the record still marked; repeating the delete or the next start completes it. Startup does not restore a circuit marked for deletion, and deletes its pinned map entry
 - `hl2 flush` does the same: it marks every circuit, empties the map and deletes the records
-- deleting a circuit whose interface is gone removes it and succeeds when the record with that name and VLAN is still there (before the link watcher removes it, say), even though the name no longer resolves. With neither a record nor an entry it returns `not_found`
+- deleting a circuit whose interface is gone removes it and succeeds when the record with that name and VLAN is still there and no other interface holds its ifindex (before the link watcher removes it, say), even though the name no longer resolves. When another interface holds the ifindex, or with neither a record nor an entry, it returns `not_found`
 
 If the daemon is killed between the map write and the save of a create, the pinned map keeps an entry with no record. The RPC did not return success. An entry with no record is not imported and is left as it is (creating it again records it).
 
@@ -136,7 +136,7 @@ If the daemon is killed between the map write and the save of a create, the pinn
 
 ### Locator
 
-A locator registered with `vinbero locator create` (`LocatorCreate`) is saved in `runtime_locators` in registration order, and `locator delete` (including `--force`) removes it. The config's `bgp.locators` are not saved. `prefix` is stored with its host bits cleared, and `behavior` is `classic` or `usid`.
+A locator registered with `vinbero locator create` (`LocatorCreate`) is saved in `runtime_locators` in registration order, and `locator delete` (including `--force`) removes it. The config's `bgp.locators` are not saved. `prefix` is stored with its host bits cleared, and `behavior` is `classic`, `usid` or `replace_csid`.
 
 At startup, with or without BGP, the locators are restored in registration order after the cplane plugin SID reservations and (in a start with BGP) the config locators, and before the BGP applier, the exporters, the plugins, the sessions and the RPC server. Because the reservations come first, a function a plugin holds is in use by the time the locator is back. Because this is before bindings are applied and advertised, auto-advertised SIDs, the encap source of received routes (`bgp.global.source_locator`) and plugins' locator references use the restored locators from the start.
 
