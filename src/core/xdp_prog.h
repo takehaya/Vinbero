@@ -250,7 +250,7 @@ struct mup_uplink_v6_key {
 // these transport SIDs to the route's own service SID (RFC 9252 §8); a
 // lookup miss means the policy is absent/withdrawn, so the route falls back
 // to its bare service SID. Written by the BGP applier, one entry per policy.
-struct sr_policy_value {
+struct sr_policy_list {
     __u8 len;                                  // transport SID count (1..MAX_SEGMENTS-1)
     __u8 fold_off;                             // end of NEXT prefix / start of REPLACE suffix
     __u8 fold_kind_csid;                       // same encoding as fold_csid_len
@@ -259,6 +259,13 @@ struct sr_policy_value {
     // hold the native-endian publication serial (0 for old writers).
     __u8 segs[MAX_SEGMENTS][IPV6_ADDR_LEN];
 } __attribute__((packed));
+
+#define SR_POLICY_LISTS 16
+struct sr_policy_value {
+    struct sr_policy_list lists[SR_POLICY_LISTS];
+    __u32 cutoff[SR_POLICY_LISTS - 1]; // inclusive upper hash bounds
+    __u32 count; // zero after migrating a single-list pin
+};
 
 // ========== Service programming (draft-ietf-spring-srv6-service-programming) ==========
 //

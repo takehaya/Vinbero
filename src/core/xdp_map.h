@@ -225,7 +225,9 @@ struct {
     __type(key, __u32);
     __type(value, struct sr_policy_value);
     __uint(max_entries, 1024);
-    __uint(map_flags, BPF_F_RDONLY_PROG);
+    // Retire replaced elements through RCU. A packet keeps one immutable
+    // set of weights, fold boundaries and SIDs until it finishes.
+    __uint(map_flags, BPF_F_RDONLY_PROG | BPF_F_NO_PREALLOC);
 } sr_policy_map SEC(".maps");
 
 // ========== ECMP path groups ==========

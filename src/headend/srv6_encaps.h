@@ -40,9 +40,9 @@ static __always_inline bool fold_same_block(const __u8 *a, const __u8 *b, __u64 
 }
 
 // This first comparison only rules out work. After the prepend we must
-// check the block again in the copy, since the map element can be reused.
+// check the block again in the copy, before writing the service bits.
 static __always_inline bool can_fold_service(const struct headend_entry *entry,
-                                             const struct sr_policy_value *pol,
+                                             const struct sr_policy_list *pol,
                                              __u8 n, __u8 off, __u8 kind, __u8 info)
 {
     if (entry->num_segments != 1 || !entry->fold_slots || !off ||
@@ -93,8 +93,8 @@ static __always_inline bool fold_adjacent(const __u8 *last, __u64 off,
 // The dispatcher has already selected the ECMP member. Both the
 // transport and the service now live in this packet's private copy,
 // including the full SID that supplies a REPLACE sequence's block.
-// Never check for space in the hash and then copy from it again: a
-// preallocated element can be recycled while we hold its address.
+// Never check for space in the hash and then copy from it again: the
+// final validation belongs on the bytes that will go on the wire.
 // A global subprogram lets the verifier check the fold just once across
 // the VLAN branches and the different lengths of the unrolled copy.
 __noinline int fold_service_sid(struct headend_entry *entry, __u64 idx,
@@ -146,15 +146,25 @@ __noinline int fold_service_sid(struct headend_entry *entry, __u64 idx,
     return 1;
 }
 
-// The last slot is outside the transport list. Its serial is aligned
-// at map offset 152. Read it once, even though the struct is packed.
-static __always_inline __u64 policy_serial(const struct sr_policy_value *pol)
+// Use the high and low bits together, independently of the VPN group's
+// hash modulo. Count crossed boundaries without branching at every list.
+// The writer pads unused boundaries with UINT32_MAX.
+static __always_inline const struct sr_policy_list *policy_list(const struct sr_policy_value *set)
 {
-    return *(const volatile __u64 *)&pol->segs[MAX_SEGMENTS - 1][4];
+    if (set->count <= 1)
+        return &set->lists[0];
+    struct tailcall_ctx *tctx = tailcall_ctx_read();
+    __u64 hash = tctx ? tctx->flow_hash : 0;
+    __u32 idx = 0;
+    #pragma unroll
+    for (int i = 0; i < SR_POLICY_LISTS - 1; i++)
+        idx += ((__u64)set->cutoff[i] - hash) >> 63;
+    barrier_var(idx);
+    return &set->lists[idx & (SR_POLICY_LISTS - 1)];
 }
 
 static __always_inline void prepend_transport(struct headend_entry *entry,
-                                               const struct sr_policy_value *pol,
+                                               const struct sr_policy_list *pol,
                                                __u8 tlen, __u16 total)
 {
     // Move the service SIDs up by tlen, highest index first, so each source
@@ -207,38 +217,24 @@ __noinline int compose_sr_policy(struct xdp_md *ctx, struct headend_entry *entry
     if (entry->num_segments < 1 || entry->num_segments > MAX_SEGMENTS)
         return 0;
     __u32 pid = entry->policy_id;
-    struct sr_policy_value *pol = bpf_map_lookup_elem(&sr_policy_map, &pid);
-    if (!pol)
+    const struct sr_policy_value *set = bpf_map_lookup_elem(&sr_policy_map, &pid);
+    if (!set)
         return 0; // policy absent/withdrawn -> bare service SID
+    const struct sr_policy_list *pol = policy_list(set);
     __u8 tlen = pol->len;
     __u16 total = (__u16)tlen + entry->num_segments;
     if (!tlen || total > MAX_SEGMENTS)
         return 0;
 
-    // A classic End can have exactly the block and free bytes of a NEXT
-    // container. Never apply an earlier publication's flavor to that SID.
-    // Only candidates pay for checking the publication around the copy.
-    __u64 serial = 0;
-    bool candidate = can_fold_service(entry, pol, tlen, pol->fold_off,
-                                      pol->fold_kind_csid, pol->fold_block_len);
-    if (candidate) {
-        serial = policy_serial(pol);
-        if (serial) {
-            struct sr_policy_value *src = bpf_map_lookup_elem(&sr_policy_map, &pid);
-            if (src && policy_serial(src) == serial && src->len == tlen)
-                pol = src;
-            else
-                serial = 0;
-        }
-    }
+    // The map keeps this publication alive. A migrated list without a
+    // serial still has no trusted fold boundary.
     __u8 off = pol->fold_off, kind = pol->fold_kind_csid, info = pol->fold_block_len;
+    bool candidate = can_fold_service(entry, pol, tlen, off, kind, info);
+    __u64 serial;
+    __builtin_memcpy(&serial, __builtin_assume_aligned(&pol->segs[MAX_SEGMENTS - 1][4], 4), 8);
     prepend_transport(entry, pol, tlen, total);
-    if (serial) {
-        const struct sr_policy_value *check = bpf_map_lookup_elem(&sr_policy_map, &pid);
-        if (check && policy_serial(check) == serial &&
-            fold_service_sid(entry, tlen - 1, off, kind, info))
-            total = tlen;
-    }
+    if (candidate && serial && fold_service_sid(entry, tlen - 1, off, kind, info))
+        total = tlen;
     if (enable_stats && candidate)
         STATS_INC(total == tlen ? STATS_CSID_FOLD : STATS_CSID_FOLD_FALLBACK,
                   ctx->data_end - ctx->data);
