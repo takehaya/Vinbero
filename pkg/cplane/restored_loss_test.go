@@ -866,3 +866,44 @@ func TestBurstAfterARestartKeepsEveryPluginsRows(t *testing.T) {
 		t.Fatalf("removed after the decision: %v", got)
 	}
 }
+
+// A partial removal ends restart protection only for the keys actually
+// removed. A later declaration of a freed key belongs to this run.
+func TestLossAfterPartialRemovalKeepsOnlyTheSurvivingRestoredHeadend(t *testing.T) {
+	p, f, _ := lossOps(t, lossKeep)
+	const gone, held = "10.1.0.0/24", "10.1.1.0/24"
+	g := vpnGroup("g", "vpn", gone)
+	g.Headends = append(g.Headends, vpnGroup("", "vpn", held).Headends...)
+	if err := putGroups(p, g); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.adoptRestored(context.Background(), false, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := putGroups(p, g); err != nil {
+		t.Fatal(err)
+	}
+	f.failDelete(held)
+	if putGroupsKept(t, p, vpnGroup("g", "vpn", "10.1.9.0/24")) == "" {
+		t.Fatal("expected the second removal to fail")
+	}
+	wantOwned(t, p, f, held+"/1")
+	f.failDelete("")
+	p.noteInputLoss()
+	if err := p.cleanupInput(); err != nil {
+		t.Fatal(err)
+	}
+	wantOwned(t, p, f, held+"/1")
+	p.beginInputReplay()
+	p.groups.sources.beginReplay(1)
+	if err := putGroups(p, vpnGroup("new", "vpn", gone)); err != nil {
+		t.Fatal(err)
+	}
+	publishReplay(t, p)
+	wantOwned(t, p, f, gone+"/1", held+"/1")
+	p.noteInputLoss()
+	if err := p.cleanupInput(); err != nil {
+		t.Fatal(err)
+	}
+	wantOwned(t, p, f, held+"/1")
+}

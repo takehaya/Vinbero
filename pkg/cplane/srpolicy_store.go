@@ -163,7 +163,7 @@ func (m *Manager) takePolicies(p *plugin) error {
 	maps.DeleteFunc(s.declared, outside)
 	maps.DeleteFunc(s.held, outside)
 	ops.mu.Lock()
-	ops.policySweeper = startSweeper(ops.retryPolicies)
+	ops.policySweeper = startSweeper(func() time.Time { return dueAt(ops.retryPolicies) })
 	if len(s.declared) > 0 {
 		if s.inherited.IsZero() {
 			s.inherited = time.Now()

@@ -57,7 +57,7 @@ func (p *PluginOps) restoreHeadendsLocked(snapshot [2][]HeadendDesired, w *worke
 	if w != nil {
 		p.headendReplay = w
 		w.trackLive.Store(true)
-		p.headendSweeper = startSweeper(p.expireRestored)
+		p.headendSweeper = startSweeper(func() time.Time { return dueAt(p.expireRestored) })
 	}
 	return nil
 }
