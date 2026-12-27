@@ -255,20 +255,26 @@ func (s *compositionMaps) applyUplinks(owner bpf.OwnerTag, desired []uplinkDesir
 	sort.Strings(keys)
 	// Each gate is held, and so written, once per apply, before the first
 	// uplink behind it: many uplinks share one endpoint.
+	var errs []error
 	held := map[gateKey]bool{}
 	for _, key := range keys {
 		u := want[key]
-		if g := u.gate(); !held[g] {
-			if err := s.holdGate(owner, g); err != nil {
-				return err
+		g := u.gate()
+		if _, tried := held[g]; !tried {
+			err := s.holdGate(owner, g)
+			held[g] = err == nil
+			if err != nil {
+				errs = append(errs, err)
 			}
-			held[g] = true
+		}
+		if !held[g] {
+			continue
 		}
 		if err := s.maps.CreateMupUplinkV4Owned(u.instance, u.endpoint, u.teid, u.bits, &u.entry, owner); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // Reuse a known slot only when the owner's BD has one old and one desired

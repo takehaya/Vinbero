@@ -218,3 +218,37 @@ func TestCompositionRemovesAnOrphanMACOnceWithStalePeers(t *testing.T) {
 		}
 	}
 }
+
+func TestCompositionWritesIndependentUplinksAfterRefusal(t *testing.T) {
+	for _, failure := range []string{"gate", "uplink"} {
+		t.Run(failure, func(t *testing.T) {
+			p, f := compositionOps(t)
+			c := desiredComposition(1)
+			for _, endpoint := range []string{"192.0.2.1", "192.0.2.2"} {
+				c.MupUplinks = append(c.MupUplinks, &v1.PluginMupUplink{
+					Context: "mobile", Endpoint: endpoint, Teid: 512, TeidBits: 32,
+					Segments: []string{"fd00:b::2"}, SrcAddr: "fd00:feed::1",
+				})
+			}
+			first := serviceKey(7, "192.0.2.1", 256, 32)
+			if failure == "gate" {
+				f.failOn = "vrf 7 192.0.2.1/32"
+			} else {
+				f.uplinks[first] = bpf.OwnerRPC
+			}
+			if err := putComposition(p, c); err == nil {
+				t.Fatal("refusal was not reported")
+			}
+			if f.uplinks[serviceKey(7, "192.0.2.2", 512, 32)] != p.owner ||
+				(f.uplinks[serviceKey(7, "192.0.2.1", 512, 32)] == p.owner) != (failure == "uplink") {
+				t.Fatalf("independent uplinks missing or failed gate used: %v", f.uplinks)
+			}
+			f.failOn = ""
+			delete(f.uplinks, first)
+			p.RetryPending()
+			if len(f.entries) != 3 {
+				t.Fatalf("retry wrote %d uplinks, want 3", len(f.entries))
+			}
+		})
+	}
+}

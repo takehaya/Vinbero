@@ -372,6 +372,8 @@ apply で、この記録は使いません。これらの apply は毎回 map �
 の gate は、その後ろの uplink がいくつあっても 1 回の apply で 1 回だけ書きます。
 uplink と peer は毎回書き直します。そのため、owner の知らないところで map の
 entry が変わっても、map まで進む次の apply で元に戻ります。
+gate を書けなければ、その後ろの uplink だけを飛ばします。uplink を 1 つ書けなくても、
+同じ gate の後ろを含め、ほかの uplink は書き込みを試みます。
 
 composition は、宣言 (revision を除く) が前回 apply に成功したものと byte
 単位で同じで、そこから導いた値も同じなら、composition としての正規化と検査

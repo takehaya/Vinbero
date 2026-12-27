@@ -384,7 +384,8 @@ record. They read the owner's entries from the maps on every apply. A MAC whose 
 already holds the declared value is not written again, and an endpoint gate is written once
 per apply however many uplinks it fronts; uplinks and peers are written again each time. So an
 entry changed in a map behind the owner's back is put right by the next apply that reaches the
-maps.
+maps. If a gate write fails, the host skips only the uplinks behind that gate. If an uplink
+write fails, the host still tries the other uplinks, including those behind the same gate.
 
 For a composition, if the declaration (excluding the revision) is byte-for-byte identical
 to the last successfully applied one and the values derived from it are also the same, only
