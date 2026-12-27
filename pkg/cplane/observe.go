@@ -221,13 +221,22 @@ func (o *observations) next() *v1.PluginEventBatch {
 	return &batch
 }
 
-// Set up each instance before publication. Writers hold applyMu for the
-// route snapshot and mu for kind summaries. A restart may change the bits.
-func (m *Manager) observeInstance(p *plugin, inst pluginInstance) {
+// newObservations is nil unless inst opted in.
+func (m *Manager) newObservations(p *plugin, inst pluginInstance) *observations {
 	f, ok := inst.(interface{ GuestFeatures() uint64 })
-	ops := p.ops
-	enabled := ok && f.GuestFeatures()&wasm.FeatureObservation != 0
-	if !enabled && ops.observations == nil {
+	if !ok || f.GuestFeatures()&wasm.FeatureObservation == 0 {
+		return nil
+	}
+	return &observations{worker: p.worker, seq: &m.seq, limit: envelopeBufferLimit(p.reg)}
+}
+
+// Set up a restarted instance before publication, which may have changed
+// the bits. Writers hold applyMu for the route snapshot and mu for kind
+// summaries. A new registration must not wait for them: its predecessor
+// can hold applyMu for as long as it publishes.
+func (m *Manager) observeRestart(p *plugin, inst pluginInstance) {
+	ops, next := p.ops, m.newObservations(p, inst)
+	if next == nil && ops.observations == nil {
 		return
 	}
 	ops.applyMu.Lock()
@@ -239,7 +248,7 @@ func (m *Manager) observeInstance(p *plugin, inst pluginInstance) {
 		o.active = false
 		o.mu.Unlock()
 	}
-	if !enabled {
+	if next == nil {
 		// A second restart can opt back in before the worker takes
 		// the old wake. Leave its one slot free for the next replay.
 		select {
@@ -251,7 +260,7 @@ func (m *Manager) observeInstance(p *plugin, inst pluginInstance) {
 		return
 	}
 	if ops.observations == nil {
-		ops.observations = &observations{worker: p.worker, seq: &m.seq, limit: envelopeBufferLimit(p.reg)}
+		ops.observations = next
 		// An omitted route awaiting withdrawal has no declaration to
 		// count. Rebuild before replay, still honoring each BGP deadline.
 		if ops.gen == genHolds && (ops.edits.scheduled() || ops.waiting.Load()+ops.suppressed.Load() != 0 || ops.withdrawalOwed()) {

@@ -307,7 +307,7 @@ func TestObservationRestartAndLease(t *testing.T) {
 	expectItem(t, o, key, selfview.Waiting, selfview.Lease)
 	m := &Manager{}
 	pl := &plugin{ops: p, worker: o.worker}
-	m.observeInstance(pl, observingInstance{})
+	m.observeRestart(pl, observingInstance{})
 	p.observeKinds(true)
 	if e := selfBatch(t, o)[0]; e.Kind != sdk.EventStartOfReplay || e.ReplaySource != "self" || e.Observation.Topic != "self" {
 		t.Fatal(e)
@@ -319,7 +319,7 @@ func TestObservationRestartAndLease(t *testing.T) {
 		t.Fatal(e)
 	}
 	expectItem(t, o, key, 0, 0)
-	m.observeInstance(pl, fakeInstance{})
+	m.observeRestart(pl, fakeInstance{})
 	if p.observations != nil {
 		t.Fatal("new guest did not opt in")
 	}
@@ -467,8 +467,8 @@ func TestObservationRestartWhileQueued(t *testing.T) {
 	w := old.worker
 	m, pl := &Manager{}, &plugin{ops: p, worker: w}
 	// Both instances fail before the worker takes the original wake.
-	m.observeInstance(pl, fakeInstance{})
-	m.observeInstance(pl, observingInstance{})
+	m.observeRestart(pl, fakeInstance{})
+	m.observeRestart(pl, observingInstance{})
 	p.observeKinds(true)
 	select {
 	case next := <-w.observe:
@@ -521,7 +521,7 @@ func TestObservationOptInBeforeWithdrawalRetry(t *testing.T) {
 	p.BeginInstance()
 	m := &Manager{logger: zap.NewNop()}
 	pl := &plugin{ops: p, worker: observeForTest(nil).worker}
-	m.observeInstance(pl, observingInstance{})
+	m.observeRestart(pl, observingInstance{})
 	if err := p.Publish(); err != nil {
 		t.Fatal(err)
 	}
@@ -563,7 +563,7 @@ func TestObservationInheritedSuppression(t *testing.T) {
 	next.groups.sources = newSourceTracker(next.policy, next.logger)
 	m := &Manager{logger: old.logger, ownerFlushes: map[string]uint64{}}
 	pl := &plugin{name: "p", ops: next, worker: observeForTest(nil).worker}
-	m.observeInstance(pl, observingInstance{})
+	m.observeRestart(pl, observingInstance{})
 	old.retire()
 	if err := m.handOver(t.Context(), Registration{Name: "p"}, pl, &plugin{name: "p", ops: old}, true); err != nil {
 		t.Fatal(err)

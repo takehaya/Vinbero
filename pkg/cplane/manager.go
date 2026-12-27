@@ -2045,6 +2045,7 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 			m.mu.Unlock()
 		})
 
+	ops.observations = m.newObservations(p, inst)
 	// What is still queued when the plugin is stopped goes nowhere: a
 	// stopped plugin's instance is not called again.
 	ops.routeWake = p.worker.routeWake
@@ -2090,7 +2091,6 @@ func (m *Manager) buildPlugin(ctx context.Context, reg Registration, cache wazer
 			m.logger.Error("input cleanup failed", zap.Error(cleanupErr))
 		}
 	}
-	m.observeInstance(p, inst)
 	built = p
 	return p, nil
 }
@@ -2415,7 +2415,7 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	p.replayed = false
 	p.worker.handler = inst.HandleEvents
 	m.mu.Unlock()
-	m.observeInstance(p, inst)
+	m.observeRestart(p, inst)
 	p.counters.restarted()
 
 	if err := old.Close(ctx); err != nil {
