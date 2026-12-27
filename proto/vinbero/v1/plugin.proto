@@ -252,9 +252,9 @@ message CplanePluginRegisterRequest {
 // that, so the region a plugin may write into is stated separately.
 message CplanePluginScope {
   // Locators are the SRv6 locators this plugin may allocate local SIDs
-  // from, by the name they were configured under. They also bound which
-  // IPv6 unicast prefixes it may advertise: what a plugin legitimately
-  // originates there is its own SID space.
+  // from, by the name they were configured under. The plugin may also
+  // advertise IPv6 unicast prefixes within these locators. Separate exact
+  // grants in advertise_prefixes cover addresses outside locator space.
   repeated string locators = 1;
   // Vrfs are the VRFs this plugin may originate VPN and RD-bearing
   // opaque-family routes into, decapsulate its local SIDs into
@@ -305,7 +305,10 @@ message CplanePluginScope {
   // write them too. See PluginGrants.maps for when a declaration
   // overwrites program updates.
   repeated string maps = 41;
-  repeated string observe = 51; // Exact plugin:<name> topics.
+  // Exact IPv6 unicast prefixes outside locator space.
+  repeated string advertise_prefixes = 30;
+  // link:<pattern>, route:<vrf>:<prefix>, peer:<address> or plugin:<name>.
+  repeated string observe = 51;
 }
 
 message CplanePluginRegisterResponse {
@@ -412,6 +415,7 @@ message CplanePluginStat {
   uint32 publications = 51;
   string publication_state = 52;
   int64 max_publications = 53;
+  uint32 max_observed_keys = 55;
 }
 
 // UnrestoredCplanePlugin is a plugin the store held that would not start.

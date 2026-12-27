@@ -313,6 +313,7 @@ BGP を無効にしても、`enabled: true` なら保存済みの local SID は�
 | `quotas.max_headend_entries` | `4096` | plugin ごとに、group を含む v4 と v6 の headend の key、MUP uplink、EVPN peer、MAC entry を合計する。同じ内容の service 宣言は 1 つの key を共有する。逆引きの entry、共有する MUP gate と graceful restart のためだけに残している EVPN peer と MAC entry は数えない。負の値で無制限。1 回の宣言は 131072 件まで。quota にかかわらず、family ごとの数が headend map の容量 (`headendv4.capacity` / `headendv6.capacity`、既定 1024) を超える宣言は、追加と更新を拒否する |
 | `quotas.max_advertised_routes` | `4096` | 1 plugin が広告できる経路の数。負の値で無制限。1 回の宣言は 131072 件まで |
 | `quotas.max_local_sids` | `256` | 1 plugin が確保できる local SID の数。負の値で無制限。1 回の宣言は 131072 件まで |
+| `quotas.max_observed_keys` | `1024` | 1 回の登録で許可する `link`、`route`、`peer` の key 数の合計の上限。`self` は対象外。1〜1024 の範囲外は既定値を使う。まだ存在しない key も数えるので、登録を拒否されたら link のパターン、prefix、peer を絞る。この 3 つの topic には 1024 byte 以上の buffer が必要 |
 | `quotas.max_map_entries` | `131072` | controller が全 map に宣言する key の合計。0 は既定値、負の値で quota を外す。1 回の宣言には byte 上限と 131072 件の上限が残る |
 | `quotas.max_sr_policy_candidates` | `256` | plugin ごとの (color, endpoint) の組数の上限。負の値で quota を外しても、1 回の宣言は 131072 件まで |
 | `quotas.max_publications` | `1024` | plugin ごとの公開値の件数。負の値でこの quota を外せます。key は 1～256 byte、値は 4096 byte までです。1 回の宣言は 65536 件までで、値の合計は 4 MiB までです。 |

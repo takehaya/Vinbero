@@ -300,6 +300,10 @@ type PeerFamilyCount struct {
 	Advertised uint64
 }
 
+// PeerFilterLimit is the largest observation batch read by address.
+// Larger batches share a rate-limited listing.
+const PeerFilterLimit = 8
+
 // PeerStatus is a rich read-only operational snapshot of one BGP neighbor.
 // It never carries raw authentication secrets.
 type PeerStatus struct {

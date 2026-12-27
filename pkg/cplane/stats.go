@@ -24,6 +24,7 @@ import (
 //
 // Zero means the default; a negative value means unbounded, which is a
 // deliberate escape hatch rather than a value anyone should reach for.
+// Observations always have a hard limit of 1,024 host keys per registration.
 type Quotas struct {
 	MaxMapEntries         int
 	MaxPublications       int
@@ -38,7 +39,8 @@ type Quotas struct {
 	MaxAdvertisedRoutes int
 	// MaxLocalSIDs caps the SIDs one plugin may hold. A locator is finite
 	// and shared with vinbero's own allocations.
-	MaxLocalSIDs int
+	MaxLocalSIDs    int
+	MaxObservedKeys int
 }
 
 // DefaultQuotas are generous enough that an ordinary plugin never meets
@@ -52,6 +54,7 @@ func DefaultQuotas() Quotas {
 		MaxHeadendEntries:     4096,
 		MaxAdvertisedRoutes:   4096,
 		MaxLocalSIDs:          256,
+		MaxObservedKeys:       1024,
 	}
 }
 
@@ -75,6 +78,9 @@ func (q Quotas) withDefaults() Quotas {
 	}
 	if q.MaxLocalSIDs == 0 {
 		q.MaxLocalSIDs = d.MaxLocalSIDs
+	}
+	if q.MaxObservedKeys <= 0 || q.MaxObservedKeys > d.MaxObservedKeys {
+		q.MaxObservedKeys = d.MaxObservedKeys
 	}
 	return q
 }

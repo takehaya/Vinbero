@@ -26,7 +26,7 @@ import (
 // Leave the worker stopped to control precisely when a batch is taken.
 func observeForTest(p *PluginOps) *observations {
 	w := &worker{observe: make(chan *observations, 1), queue: make(chan delivery, 1)}
-	o := &observations{worker: w, seq: new(atomic.Uint64), limit: 4096, active: true, pending: map[string]change{}}
+	o := &observations{worker: w, seq: new(atomic.Uint64), limit: 4096, observationTopic: observationTopic{active: true, pending: map[string]change{}}}
 	if p != nil {
 		p.observations = o
 	}

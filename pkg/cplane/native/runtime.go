@@ -9,6 +9,7 @@ import (
 
 	"github.com/takehaya/vinbero/pkg/cplane/wasm"
 	"github.com/takehaya/vinbero/sdk/go/cplane"
+	"github.com/takehaya/vinbero/sdk/go/cplane/anycast"
 	"github.com/takehaya/vinbero/sdk/go/cplane/bgpobserver"
 	"github.com/takehaya/vinbero/sdk/go/cplane/cdplanecontroller"
 	"github.com/takehaya/vinbero/sdk/go/cplane/colorsteer"
@@ -108,6 +109,8 @@ func Instantiate(ctx context.Context, cfg Config) (inst *Instance, err error) {
 				return decodeErr
 			}
 			i.controller, err = evpncontroller.New(input, h.client(), h.log)
+		case Anycast:
+			i.controller, err = anycast.New(cfg.ConfigBlob, grants, h.client(), h.log)
 		case L4LB:
 			i.controller, err = l4lb.New(grants, h.client(), h.log)
 		case ColorSteer:

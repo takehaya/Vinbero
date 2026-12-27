@@ -148,6 +148,7 @@ const MinTickInterval = 100 * time.Millisecond
 
 // Manager owns the running control-plane plugins.
 type Manager struct {
+	feed                   *HostFeed
 	mapBook                mapBook
 	publications           publicationBook
 	policies               policyBook
@@ -348,6 +349,7 @@ type plugin struct {
 
 // ManagerConfig builds a Manager.
 type ManagerConfig struct {
+	HostFeed     *HostFeed
 	Maps         MapRegistry
 	SRPolicies   SRPolicyWriter
 	SRPolicyPool int
@@ -505,6 +507,7 @@ func NewManager(cfg ManagerConfig) (*Manager, error) {
 	snapshots, _ := cfg.Source.(SnapshotSource)
 	m := &Manager{
 		compileSlot:        make(chan struct{}, 1),
+		feed:               cfg.HostFeed,
 		allowNative:        cfg.AllowNative,
 		resolveInputTarget: cfg.ResolveInputTarget, retryForwardingCleanup: cfg.RetryForwardingCleanup,
 		services: services, resolveMUPInstance: cfg.ResolveMUPInstance,
@@ -793,6 +796,12 @@ var ErrGrantHeld = errors.New("scope grant is held by another plugin")
 // name again is an upgrade and does not conflict with itself. Called with
 // registerMu held.
 func (m *Manager) checkGrantsExclusive(name string, scope Scope) error {
+	if err := m.checkLivePrefixes(name, scope.AdvertisePrefixes); err != nil {
+		return err
+	}
+	if err := m.checkAdvertisementSpace(scope.AdvertisePrefixes); err != nil {
+		return err
+	}
 	if r := m.mapBook.registry; r != nil {
 		for owner, ids := range r.MapOwners() {
 			if owner != name {
@@ -816,6 +825,7 @@ type heldGrants struct {
 	v4, v6   map[uint32]struct{}
 	ep       map[uint32]struct{}
 	locators map[string]struct{}
+	prefixes []string
 }
 
 func grantsOf(owner string, s Scope) heldGrants {
@@ -825,6 +835,7 @@ func grantsOf(owner string, s Scope) heldGrants {
 		v6:       slotSet(s.HeadendV6Slots),
 		ep:       slotSet(s.EndpointSlots),
 		locators: stringSet(s.Locators),
+		prefixes: s.AdvertisePrefixes,
 	}
 }
 
@@ -879,6 +890,9 @@ func (m *Manager) heldGrantsExcept(name string) []heldGrants {
 // conflictsWith returns the first grant in scope that h holds, checking v4
 // slots, then v6 slots, endpoint slots and locators in that order.
 func (h heldGrants) conflictsWith(scope Scope) error {
+	if err := h.conflictingPrefix(scope.AdvertisePrefixes); err != nil {
+		return err
+	}
 	if s, ok := firstSlotIn(scope.HeadendV4Slots, h.v4); ok {
 		return fmt.Errorf("cplane: %w: headend v4 slot %d is held by plugin %q", ErrGrantHeld, s, h.owner)
 	}
@@ -1026,6 +1040,15 @@ func (m *Manager) validateRegistration(reg *Registration) (*inputPolicy, error) 
 	// which reads as a broken plugin. Refused here rather than at the RPC
 	// so the restore path is held to it too -- a stored registration gone
 	// incoherent is refused instead of restored into that state.
+	if err := validateAdvertisements(reg.Scope.AdvertisePrefixes); err != nil {
+		return nil, err
+	}
+	reg.Scope.AdvertisePrefixes = dedupeStrings(reg.Scope.AdvertisePrefixes)
+	hostTopics, _ := reg.Scope.observationSources()
+	if _, err := m.feed.filters(hostTopics, m.quotas.MaxObservedKeys); err != nil {
+		return nil, err
+	}
+
 	if err := reg.Scope.validateMaps(); err != nil {
 		return nil, err
 	}
@@ -1305,7 +1328,7 @@ func (m *Manager) Register(ctx context.Context, reg Registration) error {
 		// behind it.
 		m.launchRegistrationReplay(p)
 	} else {
-		m.publish(p, inst)
+		m.publishAfterObservations(p, inst, 0)
 	}
 
 	if err := m.store.Save(reg); err != nil {
@@ -2305,6 +2328,11 @@ func (m *Manager) teardown(ctx context.Context, p *plugin) {
 		// Waits for the batch already inside the guest, so the instance is
 		// not closed out from under a running call.
 		p.worker.close()
+		if o := p.ops.observations; o != nil {
+			o.mu.Lock()
+			o.stopSourcesLocked()
+			o.mu.Unlock()
+		}
 		m.publications.unsubscribe(p)
 		if p.worker.abandon() {
 			// Accepted and never delivered: a successor must not inherit
@@ -2511,7 +2539,7 @@ func (m *Manager) instanceFailed(p *plugin, cause error) {
 	m.mu.Lock()
 	m.launchSnapshotLocked(p, func() {
 		if m.snapshots == nil {
-			m.publish(p, inst)
+			m.publishAfterObservations(p, inst, 0)
 		}
 	})
 	m.mu.Unlock()
@@ -2728,7 +2756,7 @@ func (m *Manager) replay(p *plugin, inst pluginInstance, epoch uint64) {
 		p.worker.endSnapshot()
 		p.worker.submitBarrier(func() {
 			if replayOK && p.worker.snapshotCurrent(epoch) {
-				m.publish(p, inst)
+				m.publishAfterObservations(p, inst, epoch)
 			}
 			// Even a replacement can have staged output from this replay.
 			// The next start marker cannot overtake this barrier.

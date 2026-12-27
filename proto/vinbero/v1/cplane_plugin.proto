@@ -239,6 +239,25 @@ message PluginObservation {
   string publication_state = 52;
 }
 
+// The key is the interface name.
+message PluginLinkState {
+  string oper = 1;
+  uint32 ifindex = 2;
+}
+
+// The key is <vrf>:<prefix>.
+message PluginKernelRoute {
+  string nexthop = 1;
+  uint32 protocol = 2;
+  uint32 metric = 3;
+}
+
+// The key is the neighbor address.
+message PluginPeerState {
+  reserved 2;
+  string state = 1;
+}
+
 // Only outstanding items have a status. Retry times and attempt counts
 // never change it. Use reason for decisions and text for logging.
 message PluginItemStatus {
@@ -665,6 +684,9 @@ message PluginGrants {
   // value to all CPUs. Read-back compares declared values with CPU 0
   // alone and clears undeclared array slots on every CPU.
   repeated string maps = 41;
+  // Exact IPv6 unicast prefixes outside locator space.
+  repeated string advertise_prefixes = 34;
+  // link:<pattern>, route:<vrf>:<prefix>, peer:<address> or plugin:<name>.
   repeated string observe = 51;
 }
 

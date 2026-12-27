@@ -129,10 +129,11 @@ func (s *PluginServer) CplanePluginRegister(
 		LargeCommunityAdmins:  msg.GetScope().GetLargeCommunityAdmins(),
 		OpaqueFamilies:        msg.GetScope().GetOpaqueFamilies(),
 		Maps:                  msg.GetScope().GetMaps(),
-		Observe:               msg.GetScope().GetObserve(),
 		SRPolicyColors:        msg.GetScope().GetSrPolicyColors(),
 		SRPolicyEndpoints:     msg.GetScope().GetSrPolicyEndpoints(),
 		SRPolicyMaxPreference: msg.GetScope().GetSrPolicyMaxPreference(),
+		AdvertisePrefixes:     msg.GetScope().GetAdvertisePrefixes(),
+		Observe:               msg.GetScope().GetObserve(),
 	})
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
@@ -236,6 +237,7 @@ func (s *PluginServer) CplanePluginStats(
 			MaxPublications:   int64(st.Quotas.MaxPublications), PublicationState: st.PublicationState, Publications: uint32(st.Publications),
 			MaxAdvertisedRoutes: uint32(st.Quotas.MaxAdvertisedRoutes),
 			MaxLocalSids:        uint32(st.Quotas.MaxLocalSIDs),
+			MaxObservedKeys:     uint32(st.Quotas.MaxObservedKeys),
 			Since:               timestamppb.New(st.Since),
 			PendingDeclarations: uint32(st.PendingDeclarations),
 			SuppressedRoutes:    uint32(st.SuppressedRoutes),
@@ -253,10 +255,11 @@ func (s *PluginServer) CplanePluginStats(
 				LargeCommunityAdmins:  st.Scope.LargeCommunityAdmins,
 				OpaqueFamilies:        st.Scope.OpaqueFamilies,
 				Maps:                  st.Scope.Maps,
-				Observe:               st.Scope.Observe,
 				SrPolicyColors:        st.Scope.SRPolicyColors,
 				SrPolicyEndpoints:     st.Scope.SRPolicyEndpoints,
 				SrPolicyMaxPreference: st.Scope.SRPolicyMaxPreference,
+				AdvertisePrefixes:     st.Scope.AdvertisePrefixes,
+				Observe:               st.Scope.Observe,
 			},
 		})
 	}

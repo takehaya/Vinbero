@@ -123,11 +123,12 @@ type localRouteIndex struct {
 // goes by the headend entries meanwhile; the first one of each such episode
 // is logged. It is written once a removal frees a place.
 type LocalPrefixWatcher struct {
-	maps   LocalPrefixMaps
-	logger *zap.Logger
-	ns     netns.NsHandle
-	sub    *netlinksub.State
-	wake   chan struct{}
+	observer atomic.Pointer[KernelObserver]
+	maps     LocalPrefixMaps
+	logger   *zap.Logger
+	ns       netns.NsHandle
+	sub      *netlinksub.State
+	wake     chan struct{}
 
 	mu     sync.Mutex
 	queue  []localQueued
@@ -216,6 +217,17 @@ func StartLocalPrefixWatcher(ctx context.Context, logger *zap.Logger, maps Local
 	return w, stop, nil
 }
 
+// KernelObserver receives hints on the socket reader, even while the
+// local-prefix worker is recovering a missed batch.
+type KernelObserver struct {
+	Route         func(netlink.RouteUpdate)
+	Link          func(netlink.LinkAttrs, bool)
+	Resync        func()
+	RoutesChanged func()
+}
+
+func (w *LocalPrefixWatcher) SetObserver(o *KernelObserver) { w.observer.Store(o) }
+
 // Track follows table as the kernel table of vrfID, from now on. Its routes
 // are listed then. Other VRFs sharing the table keep their prefixes.
 func (w *LocalPrefixWatcher) Track(table, vrfID uint32) {
@@ -278,6 +290,9 @@ func (w *LocalPrefixWatcher) follow(ctx context.Context, s *nl.NetlinkSocket) {
 		}) {
 			return
 		}
+		if o := w.observer.Load(); o != nil {
+			o.Resync()
+		}
 		w.mu.Lock()
 		w.missed = true
 		w.mu.Unlock()
@@ -311,13 +326,25 @@ func (w *LocalPrefixWatcher) record(typ, flags uint16, data []byte) error {
 			return err
 		}
 		u := netlink.RouteUpdate{Type: typ, NlFlags: flags, Route: r}
+		if o := w.observer.Load(); o != nil {
+			o.Route(u)
+		}
 		// A replace removes the old route without a separate notification.
 		if _, ok := localRoutePrefix(&r); ok || replaces(u) {
 			w.enqueue(localQueued{update: u})
 		}
-	case unix.RTM_DELADDR:
-		return w.deletedAddress(data)
-	case unix.RTM_DELNEXTHOP:
+	case unix.RTM_NEWADDR, unix.RTM_DELADDR, unix.RTM_NEWNEXTHOP, unix.RTM_DELNEXTHOP:
+		// An IPv4 address can revive a multipath leg. A nexthop can
+		// turn into a blackhole without a route notification.
+		if o := w.observer.Load(); o != nil {
+			o.RoutesChanged()
+		}
+		if typ == unix.RTM_NEWADDR || typ == unix.RTM_NEWNEXTHOP {
+			return nil
+		}
+		if typ == unix.RTM_DELADDR {
+			return w.deletedAddress(data)
+		}
 		return w.deletedNexthop(data)
 	case unix.RTM_NEWLINK, unix.RTM_DELLINK:
 		if len(data) < unix.SizeofIfInfomsg {
@@ -326,6 +353,13 @@ func (w *LocalPrefixWatcher) record(typ, flags uint16, data []byte) error {
 		link := nl.DeserializeIfInfomsg(data)
 		if link.Family == unix.AF_BRIDGE {
 			return nil // a port leaving its bridge, not a device deletion
+		}
+		if o := w.observer.Load(); o != nil {
+			if l, err := netlink.LinkDeserialize(nil, data); err == nil {
+				o.Link(*l.Attrs(), typ == unix.RTM_DELLINK)
+			} else {
+				o.Resync()
+			}
 		}
 		if typ == unix.RTM_DELLINK {
 			w.enqueue(localQueued{linkGone: int(link.Index)})
@@ -589,7 +623,7 @@ func (w *LocalPrefixWatcher) dropThrough(ifindex int, table uint32, keep map[hel
 // could otherwise make the kernel return an empty successful dump.
 func listLinkRoutes(family int, table uint32, ifindex int) ([]netlink.Route, error) {
 	var routes []netlink.Route
-	err := dumpTableOnLinkEach(family, table, ifindex, true, func(r *netlink.Route) { routes = append(routes, *r) })
+	err := dumpTableOnLinkEach(family, table, ifindex, true, nil, func(r *netlink.Route) { routes = append(routes, *r) })
 	return routes, err
 }
 

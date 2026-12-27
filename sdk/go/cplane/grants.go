@@ -21,7 +21,6 @@ import (
 // where empty means every family.
 type Grants struct {
 	Maps                  []string
-	Observe               []string
 	SRPolicyColors        []string
 	SRPolicyEndpoints     []string
 	SRPolicyMaxPreference uint32
@@ -37,6 +36,8 @@ type Grants struct {
 	PrefixSIDSubSubTLVs   []uint32
 	LargeCommunityAdmins  []uint32
 	OpaqueFamilies        []string
+	AdvertisePrefixes     []string
+	Observe               []string
 }
 
 // Capability names as the registration grants them.
@@ -77,7 +78,7 @@ func DecodeGrants(data []byte) (Grants, error) {
 				return false
 			}
 			g.SRPolicyMaxPreference = uint32(d.Uint)
-		case 2, 3, 5, 6, 7, 13, 14, 15, 41, 51:
+		case 2, 3, 5, 6, 7, 13, 14, 15, 34, 41, 51:
 			if d.Type != wire.Bytes {
 				return false
 			}
@@ -103,6 +104,8 @@ func DecodeGrants(data []byte) (Grants, error) {
 				g.SRPolicyEndpoints = append(g.SRPolicyEndpoints, value)
 			case 13:
 				g.OpaqueFamilies = append(g.OpaqueFamilies, value)
+			case 34:
+				g.AdvertisePrefixes = append(g.AdvertisePrefixes, value)
 			}
 		case 4, 8, 9, 10, 11, 12:
 			var target *[]uint32

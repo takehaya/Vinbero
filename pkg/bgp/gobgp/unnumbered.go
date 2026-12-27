@@ -189,6 +189,7 @@ func (s *Session) demoteLiveUnnumberedLocked(
 		delete(s.peerGroupMembers, iface)
 	}
 	s.dynMu.Unlock()
+	s.notePeer(canonResolved)
 	s.setPeerDescription(iface, cp.Description)
 	s.wakePendingUnnumbered()
 	s.logger.Warn("BGP live unnumbered peer link unavailable; demoted to pending for retry",
@@ -484,6 +485,7 @@ func (s *Session) tryPromotePendingUnnumbered(ctx context.Context, srv *gobgpsrv
 			s.logger.Warn("pending unnumbered BGP peer admin_down wait failed",
 				zap.String("neighbor_interface", ifname), zap.Error(aerr))
 		}
+		s.notePeer(resolved)
 	}
 	s.setPeerDescription(ifname, p.Description)
 	s.logger.Info("BGP pending unnumbered peer resolved and added",

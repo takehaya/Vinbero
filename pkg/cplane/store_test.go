@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -876,6 +877,46 @@ func TestUnloadableManifestCarriesItsScope(t *testing.T) {
 	}
 	if len(un[0].Scope.Locators) != 1 || un[0].Scope.Locators[0] != "main" {
 		t.Errorf("the unloadable manifest lost its locators: %v", un[0].Scope.Locators)
+	}
+}
+
+func TestStoreHostGrantVersion(t *testing.T) {
+	for _, scope := range []Scope{
+		{Observe: []string{"link:svc0"}},
+		{AdvertisePrefixes: []string{anycastPrefix}},
+		{Observe: []string{"link:svc0"}, AdvertisePrefixes: []string{anycastPrefix}, SRPolicyColors: []string{"42"}},
+	} {
+		s := newTestStore(t)
+		reg := storedRegistration(t)
+		reg.Scope = scope
+		if scope.hasSRPolicyScope() {
+			reg.Backend, reg.NativeID, reg.NativeVersion, reg.NativeIdentity, reg.Module = BackendNative, "native", "1", "id", nil
+		}
+		if err := s.Save(reg); err != nil {
+			t.Fatal(err)
+		}
+		m, err := s.readManifest(reg.Name)
+		if err != nil || m.Version != 7 {
+			t.Fatalf("scope %+v: version %d, err %v", scope, m.Version, err)
+		}
+		check := func(got Scope) {
+			t.Helper()
+			if !slices.Equal(got.Observe, scope.Observe) || !slices.Equal(got.AdvertisePrefixes, scope.AdvertisePrefixes) {
+				t.Fatalf("lost host grants: %+v", got)
+			}
+		}
+		got, err := s.load(reg.Name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(got.Scope)
+		m.Backend = "unsupported"
+		writeLoadManifest(t, s, reg.Name, m)
+		bad := s.Unloadable()
+		if len(bad) != 1 {
+			t.Fatal(bad)
+		}
+		check(bad[0].Scope)
 	}
 }
 

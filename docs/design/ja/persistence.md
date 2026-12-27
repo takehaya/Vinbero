@@ -379,6 +379,15 @@ API から登録した BGP の peer と policy の状態、および IRB も、`
 
 1 つの host で複数の vinberod を動かすときは、`settings.state_path` をそれぞれ別にします。`settings.pin_maps.path` も別にします。`pin_maps` を無効にしていても、起動時にこの path の下の `links/` に残った link を外し (`graceful_restart` が無効のとき)、そこに pin された制御 map を消すためです ([`pin_maps.enabled: false`](#pin_mapsenabled-false-default))。同じ file を共有すると、ほかの daemon の回線を自分の interface と照合して消し、ほかの daemon の locator、Ethernet Segment、policy を自分のものとして戻します (examples は daemon ごとに別の file を使います)。plugin の記録も別にします。XDP / TC plugin の記録は state file と同じ directory の `xdp-plugins/` に置くので、plugin を登録する daemon では `settings.state_path` を directory から分けます。control-plane plugin の記録は `settings.cplane_plugins.path` で分けます。この 2 つの directory には lock を取りません。
 
+control plane plugin の store は登録時の scope に `observe` と `advertise_prefixes` を保存します。
+host の観測か `advertise_prefixes` を指定すると manifest version 7 を使います。
+`publish` capability か `plugin:` の観測を指定した場合は、host の観測と併用していても version 9 が必要です。
+保存した version を読めない古い daemon は登録を復元せず、ディスク上の grant をそのまま残します。
+再起動時に vinberod はその時点の quota、locator、ほかの owner の grant と照合します。
+競合した plugin は復元せず、`vinbero plugin cplane stats` に理由を表示します。
+graceful restart の有無にかかわらず、新しい instance には host がその時点の観測値を渡します。
+link、kernel の経路、BGP session の snapshot は store に残しません。
+
 vinberod は起動の最初に、state file (隣の `<state_path>.lock` を使います) と pin の directory に排他 lock (`flock`) を取り、process が終わるまで持ちます。state file は directory の symbolic link をたどった先の directory にある entry、pin の directory は `..` などを整理した path で lock するので、同じ file や directory を別の書き方で指定しても同じ lock になります。state file そのものが symbolic link だと、最初の保存がその link を普通の file で置き換えるので、link の先ではなくその entry を lock します。ほかの vinberod がどちらかを使っていれば、何も読み書きせずに起動を止めます。共有したまま 2 つ目を起動すると、動いている daemon の pin した link を外し、pin した map から BGP の entry を消してから attach に失敗して終わり、動いている daemon は消えた entry を書き直さないためです。
 
 ```text
@@ -577,7 +586,7 @@ XDP と TC (TCX) の program は bpf_link で attach します。
 
 daemon の再起動後も XDP program の map を使い続けるには `pin_maps` を有効にします。
 pin 名で slot、map、controller と map の形を識別します。
-登録時の権限は manifest version 5 に記録します。
+map の権限を与えた登録には manifest version 8 以上が必要です。store は登録内容に応じて、必要な version のうち最も新しいものを使います。
 再起動後も宣言の逆順に entry を消せるように、`xdp-plugins/<controller>.map-order` に map の順序と quota を記録します。
 書き込んだ entry は kernel の map だけに残ります。
 pin しない場合は controller が入力から表を作り直します。
@@ -599,7 +608,7 @@ pin が残っていると、再び新しい版にしたときに古い値を読�
 
 ## plugin の SR Policy candidate
 
-SR Policy の権限を与えた登録には manifest version 5 を使います。
+SR Policy の権限を与えた登録には manifest version 5 以上が必要です。store は登録内容に応じて、必要な version のうち最も新しいものを使います。
 host は設定済みの candidate が変わるたびに保存します。
 graceful restart で書き込みに失敗しても、保留が解けるか権限を取り消すまで、有効な candidate は保存したままにします。
 quota を引き下げて保存した集合が収まらなくなった場合、形式が不正な場合、または scope の外にある場合、host はその集合の復元を見送り、plugin を起動します。

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/gaissmai/bart"
 	gp "github.com/osrg/gobgp/v4/pkg/packet/bgp"
 	v1 "github.com/takehaya/vinbero/api/vinbero/v1"
 	"github.com/takehaya/vinbero/pkg/bgp"
@@ -159,6 +160,8 @@ type AdvertiseSet struct {
 	// originated and not withdrawn.
 	live    map[bpf.OwnerTag]map[string]AdvertisedRoute
 	intents map[bpf.OwnerTag]*routeIntent
+	// A locator or an explicit grant can go before withdrawal succeeds.
+	prefixes bart.Table[bpf.OwnerTag]
 
 	// producerMu guards the per-owner advertiser views, which are built on
 	// first use and kept because the session tracks paths by the name they
@@ -226,6 +229,9 @@ func (a *AdvertiseSet) withdrawOne(ctx context.Context, owner bpf.OwnerTag, k st
 	}
 	a.mu.Lock()
 	delete(a.live[owner], k)
+	if r.Family == bgp.FamilyIPv6Unicast {
+		a.prefixes.Delete(netip.MustParsePrefix(r.Prefix))
+	}
 	a.mu.Unlock()
 	if a.leases != nil {
 		a.leases.Release(LeaseAdvertise, k, owner)
@@ -277,10 +283,20 @@ func (a *AdvertiseSet) originateOne(ctx context.Context, adv Advertiser, owner b
 		a.releaseOneUnoriginated(k, current, owner)
 		return fmt.Errorf("advertise: %s %s: %w", route.Family, route.Prefix, err)
 	}
-	a.mu.Lock()
-	current[k] = route
-	a.mu.Unlock()
+	a.recordLive(owner, k, route)
 	return nil
+}
+
+// The owner serializes writes under applyMu. A grant can change while
+// the wire path stays the same. Keep the prefix reserved until
+// withdrawOne confirms that the path is gone.
+func (a *AdvertiseSet) recordLive(owner bpf.OwnerTag, key string, r AdvertisedRoute) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.live[owner][key] = r
+	if r.Family == bgp.FamilyIPv6Unicast {
+		a.prefixes.Insert(netip.MustParsePrefix(r.Prefix), owner)
+	}
 }
 
 // releaseOneUnoriginated frees the lease on key k unless owner originates

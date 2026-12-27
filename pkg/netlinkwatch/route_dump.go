@@ -11,6 +11,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// WalkTableRoutes streams routes for a destination-only lookup. Omit
+// TOS and source-specific routes and skip prefix lengths the caller
+// does not need (nil selects all). The route is valid only in visit.
+func WalkTableRoutes(family int, table uint32, lengths map[uint8]bool, visit func(*netlink.Route)) error {
+	match := func(msg *nl.RtMsg) bool {
+		return msg.Tos == 0 && msg.Src_len == 0 && (lengths == nil || lengths[msg.Dst_len])
+	}
+	err := dumpTableOnLinkEach(family, table, 0, true, match, visit)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	}
+	return err
+}
+
 // dumpTableRoutes lists the routes of one routing table, of family
 // (AF_INET, AF_INET6, or AF_UNSPEC for both), as netlinksub.ListTableRoutes
 // does, but decodes the routes as netlinksub.DecodeRoute does, which passes
@@ -44,11 +58,11 @@ func dumpTable(family int, table uint32, prime bool) ([]netlink.Route, error) {
 // route fn gets is valid only during the call. On an error other than
 // netlink.ErrDumpInterrupted, fn may have had a part of the routes.
 func dumpTableEach(family int, table uint32, prime bool, fn func(*netlink.Route)) error {
-	return dumpTableOnLinkEach(family, table, 0, prime, fn)
+	return dumpTableOnLinkEach(family, table, 0, prime, nil, fn)
 }
 
 // A nonzero ifindex asks the kernel to filter the dump by output device.
-func dumpTableOnLinkEach(family int, table uint32, ifindex int, prime bool, fn func(*netlink.Route)) error {
+func dumpTableOnLinkEach(family int, table uint32, ifindex int, prime bool, match func(*nl.RtMsg) bool, fn func(*netlink.Route)) error {
 	s, err := nl.GetNetlinkSocketAt(netns.None(), netns.None(), unix.NETLINK_ROUTE)
 	if err != nil {
 		return fmt.Errorf("open a route socket: %w", err)
@@ -80,6 +94,9 @@ func dumpTableOnLinkEach(family int, table uint32, ifindex int, prime bool, fn f
 	// One route read into, rather than one allocated per route.
 	var r netlink.Route
 	err = req.ExecuteIter(unix.NETLINK_ROUTE, unix.RTM_NEWROUTE, func(m []byte) bool {
+		if match != nil && len(m) >= unix.SizeofRtMsg && !match(nl.DeserializeRtMsg(m)) {
+			return true
+		}
 		var ok bool
 		var err error
 		if r, ok, err = parseDumpedRoute(m, family, table); err != nil {

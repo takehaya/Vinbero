@@ -1333,7 +1333,7 @@ The host calls `vinbero_guest_features() -> i64` after the WASM reactor's `_init
 The Go SDK returns the `OBSERVATION` bit (1024) only when `Observe` is set.
 A plugin that implements the ABI directly can return this bit from the same optional export.
 The host reports the same bit in `input_features`.
-ABI 1 still works if either side lacks the bit, in which case the guest receives no observations.
+Without an explicit observation grant, ABI 1 still works if either side lacks the bit. In that case the guest receives no observations.
 The `self` topic requires no extra capability or operator setting.
 
 Read `PluginEvent.observation` as a `PluginObservation`.
@@ -1373,7 +1373,67 @@ The host reserves room for the largest sequence number.
 If a replay marker cannot fit with that number, the host logs the problem and skips observations for the instance so the guest never waits for a missing end marker.
 If a single event would exceed the guest buffer limit, the host omits the text and sends the state and reason. It logs and skips an event that still cannot fit.
 
-### Reading values published by a plugin
+## Observing a local service
+
+A plugin can withdraw an anycast address when its service link goes down.
+Grant the link with `--observe link:svc0` and the exact address with `--advertise-prefix 2001:db8:10::1/128`.
+The [anycast example](../../../sdk/examples/cplane-anycast/README.md) shows how to register it and check the result.
+
+Repeat `--observe` to combine host topics and publications in one registration.
+All four grants require observation support. Allow at least 1,024 buffer bytes for host topics or 4,608 bytes if any grant names a publisher.
+The host uses notifications to decide which keys to read again.
+Use the key to replace or remove one entry in the table for that topic.
+
+| Grant | Key | Value when present |
+|---|---|---|
+| `link:svc[0-9]` | Interface name such as `svc3` | `PluginLinkState` with Linux operational state and interface index. A down link still has a value. |
+| `route:blue:192.0.2.0/24` | `blue:192.0.2.0/24` | `PluginKernelRoute` with gateway, protocol number and metric of the lowest-metric unicast route for the exact prefix. Use `global` for the main table. |
+| `peer:2001:db8::2` | Neighbor address | `PluginPeerState` with the session state, such as `established`. |
+| `plugin:edge` | Key bytes published by `edge` | Value bytes from the same publication. The publisher can change independently of the local service. |
+
+Use a literal interface name or one `[0-9]` per decimal digit.
+Give prefixes and neighbor addresses in canonical form.
+An unbounded wildcard or a peer grant without an address cannot fit a fixed key budget.
+At registration the host counts the distinct keys across `link`, `route` and `peer`, including keys that do not yet exist.
+The [`max_observed_keys`](configuration.md#settingscplane_plugins) limit defaults to 1,024 per registration and can only be lowered.
+
+The daemon reads each affected key at most once every 100 ms and shares the result with every plugin that observes it.
+Linux can remove a route or revive a next hop without sending a route notification.
+After a change to a link, IPv4 address or next hop object, the daemon checks all observed routes and checks again once the changes have settled.
+It reads the keys in sequence and delivers changes together within the guest's batch limits.
+A brief change between reads can go unnoticed.
+For up to eight changed peers, the daemon asks GoBGP for each address. If an IPv4 address is missing, it also checks its IPv4-mapped form.
+For more than eight, it reads the peer list once per second at most. Changes wait for the next read.
+
+The lookup uses only the destination and skips dead next hops. Routes that require a particular IPv4 TOS or IPv6 source prefix do not count.
+If the route uses a next hop object and `net.ipv4.nexthop_compat_mode=0`, Linux omits the gateway from the route. The gateway field then stays empty even for IPv6.
+A more specific route can hide the requested prefix.
+For example, a lookup of `192.0.2.0` can return `192.0.2.0/25` even if the observed `192.0.2.0/24` is present.
+A `throw` route can hide a unicast route for the same prefix, even a default route.
+The lookup can then report an unreachable network or return a route from another table. Neither result proves absence.
+When the lookup cannot settle the question, the daemon checks the unresolved prefixes together in one table dump, at most once per second per table.
+Only unicast routes count.
+While a prefix waits for that dump, the daemon skips further lookups unless it receives a new notification for that prefix.
+
+On each instance, wait for `END_OF_REPLAY` on each granted topic before treating an absent key as a removal.
+The host waits for the initial BGP and host topic replays, publishes the staged declarations, then starts `self` and the publication subscriptions.
+The existing deadlines for keeping earlier outputs still apply.
+The worker takes batches between BGP batches and keeps the last change per key.
+During a link, route or peer replay, the worker finishes the snapshot and sends the latest change for each key after `END_OF_REPLAY`.
+After a netlink reconnect the host refreshes link and route observations from the kernel.
+Observation keys cannot serve as GROUPS source handles.
+
+Advertising also requires the `advertise` capability.
+Repeat `--advertise-prefix` to grant more exact IPv6 network prefixes.
+A grant never covers a longer prefix and confers no SID allocation rights.
+The daemon rejects overlaps with registered locators and other plugins' explicit grants, including grants held after a failed restore.
+It also checks new locators against existing grants.
+An advertisement under a registered locator still allows a nested locator. If the original locator disappears, the live route reserves its prefix until withdrawal.
+Re-registering with a smaller scope withdraws routes that have lost their grant.
+If withdrawal fails, the daemon reserves the prefix until the BGP speaker confirms removal, even if the plugin stops or restarts.
+Inspect both lists with `vinbero plugin cplane stats`.
+
+## Reading values published by a plugin
 
 Use `vinbero plugin cplane publications --name edge` to read the last complete set from `edge`.
 For example, with native controllers enabled, register the custom behavior example to count the paths in its route view.
@@ -1425,7 +1485,7 @@ An absent publisher completes an empty replay.
 During startup the host marks all stored publishers as pending before it starts any reader.
 A publisher that fails to register becomes absent.
 
-Each observation carries `publication_state`.
+Each `plugin:` observation carries `publication_state`.
 Read the raw `publication_key` and `value` bytes on updates and delete the key when `removed` is true.
 The host delivers only changes to the granted topic between replays.
 A topic holds at most 65,536 keys.
@@ -1486,7 +1546,7 @@ is a per-object property, so it cannot express this pattern.
 | `local_sid` | Set of locator names | The declaration carries a locator name, and allocation is managed by `pkg/locator` |
 | decap_vrf of `local_sid` | Set of VRF names | Binds plugin dispatch's built-in decap to permitted VRFs (the same set as advertise) |
 | vpnv4 and vpnv6 advertise | Set of VRF names | RD and RT are derived from the binding |
-| ipv6_unicast advertise | Under the permitted locators | What a plugin may legitimately advertise here is its own SIDs |
+| ipv6_unicast advertise | Inside a granted locator or exactly one of the `advertise_prefixes` | Explicit grants allow service addresses outside locator space |
 | `headend` | List of trigger prefixes. For VRFs other than the global VRF, a set of VRF names (the same set as advertise) | A prefix has no name to bind to. A VRF is named in the declaration |
 
 In addition, the registration declares the PROG_ARRAY slots the plugin owns. For the headend, the v4 and
