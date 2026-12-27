@@ -50,7 +50,7 @@ func (c *Controller) Tick(_ int64) {
 	}
 	var active [256]bool
 	c.view.Range(func(k cplane.PathKey, _ cplane.Route) { active[netip.MustParsePrefix(k.Prefix).Addr().As4()[3]] = true })
-	if err := c.client.ApplyMaps(maglev(active)...); err != nil {
+	if err := c.client.ApplyMaps(maglev(active)...); !cplane.Accepted(err) {
 		c.log(cplane.LogWarn, err.Error())
 		return
 	}

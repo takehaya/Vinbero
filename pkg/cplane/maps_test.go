@@ -178,6 +178,24 @@ func TestMapPartialFailure(t *testing.T) {
 	if len(f.tables[buckets].live) != 0 {
 		t.Fatal("wrote dependent map")
 	}
+	m.applyMu.Lock()
+	s := p.mapOwner()
+	_, wrong := s.problems["map/"+backends+"/61"]
+	_, pending := s.problems["map/"+buckets+"/61"]
+	deadline := s.retry
+	m.applyMu.Unlock()
+	if wrong || !pending {
+		t.Fatal("self did not reflect the partial write")
+	}
+	if err := declareMaps(p, entry(backends, "a", "1"), entry(buckets, "a", "2")); !acceptedWaiting(err) {
+		t.Fatalf("duplicate did not stay pending: %v", err)
+	}
+	m.applyMu.Lock()
+	same := deadline.Equal(s.retry) && len(f.log) == 1
+	m.applyMu.Unlock()
+	if !same {
+		t.Fatal("duplicate bypassed the retry deadline")
+	}
 	if err := m.Unregister(context.Background(), r.Name); err == nil || f.tables[backends].owner == "" {
 		t.Fatalf("lost failed cleanup %v", err)
 	}

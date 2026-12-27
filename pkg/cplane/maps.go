@@ -213,12 +213,16 @@ func (p *PluginOps) declareMapsLocked(t *applyTxn) error {
 		return fmt.Errorf("map entry quota %d exceeded", q)
 	}
 	// Preserve dependency order across one-table replacements and later flushes.
+	wait := s.retry.After(time.Now())
+	order := slices.Clone(s.order)
 	d.reorder(s.order)
+	wait = wait && slices.Equal(order, s.order)
 	for _, id := range d.order {
 		m := s.tables[id]
 		if t.seq < m.seq {
 			continue
 		}
+		wait = wait && maps.Equal(m.declared, d.sets[id]) && !(d.complete[id] && len(m.held) > 0)
 		m.declared, m.inherited, m.seq = d.sets[id], time.Time{}, t.seq
 		if d.complete[id] {
 			m.held = nil
@@ -228,6 +232,9 @@ func (p *PluginOps) declareMapsLocked(t *applyTxn) error {
 	p.chargeMapsLocked(t, s)
 	p.mu.Unlock()
 	p.markApplied(t)
+	if wait {
+		return &policyWaiting{fmt.Errorf("map write pending until %s", s.retry)}
+	}
 	if err := p.reconcileMapsLocked(s); err != nil {
 		return &policyWaiting{err}
 	}
@@ -320,6 +327,29 @@ func (p *PluginOps) applyMapsLocked(s *mapOwner, changes map[string]mapDiff) (st
 	return s.apply(changes)
 }
 
+// A failed syscall may have written a prefix. Report what still
+// differs, including dependent tables the pass never reached.
+func (s *mapOwner) pendingIssues(failed string) issues {
+	out := issues{}
+	for id, m := range s.tables {
+		d, err := m.diff()
+		if err != nil {
+			out["map/"+id] = v1.PluginItemStatus_REASON_APPLY
+			continue
+		}
+		for k := range d.put {
+			out[fmt.Sprintf("map/%s/%x", id, k)] = v1.PluginItemStatus_REASON_APPLY
+		}
+		for _, k := range d.remove {
+			out[fmt.Sprintf("map/%s/%x", id, k)] = v1.PluginItemStatus_REASON_APPLY
+		}
+	}
+	if len(out) == 0 {
+		out["map/"+failed] = v1.PluginItemStatus_REASON_APPLY
+	}
+	return out
+}
+
 func (p *PluginOps) reconcileMapsLocked(s *mapOwner) error {
 	changes := make(map[string]mapDiff, len(s.order))
 	id, err := p.applyMapsLocked(s, changes)
@@ -328,17 +358,7 @@ func (p *PluginOps) reconcileMapsLocked(s *mapOwner) error {
 	if err == nil {
 		s.backoff = 0
 	} else {
-		s.problems = issues{}
-		d := changes[id]
-		for k := range d.put {
-			s.problems[fmt.Sprintf("map/%s/%x", id, k)] = v1.PluginItemStatus_REASON_APPLY
-		}
-		for _, k := range d.remove {
-			s.problems[fmt.Sprintf("map/%s/%x", id, k)] = v1.PluginItemStatus_REASON_APPLY
-		}
-		if len(s.problems) == 0 {
-			s.problems["map/"+id] = v1.PluginItemStatus_REASON_APPLY
-		}
+		s.problems = s.pendingIssues(id)
 		s.backoff = min(time.Minute, max(time.Second, s.backoff*2))
 		s.retry = time.Now().Add(s.backoff)
 		if p.mapSweeper != nil {
