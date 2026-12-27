@@ -647,9 +647,10 @@ func TestRestoredHeadendsBoundExpiryWriteFailureSurvivesTrapAndNewerCommit(t *te
 		st, ok := m.StatsFor("custom-behavior")
 		return ok && st.Restarts >= 1
 	})
-	if p.ops.PendingDeclarations() == 0 {
-		t.Fatal("release retry lost across guest trap")
-	}
+	// Between a commit and the failure of its apply nothing is pending.
+	waitFor(t, "release retry to survive the guest trap", func() bool {
+		return p.ops.PendingDeclarations() > 0
+	})
 
 	r.ops.mu.Lock()
 	r.ops.failOn = ""
