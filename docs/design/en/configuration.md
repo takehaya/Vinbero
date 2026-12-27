@@ -219,9 +219,10 @@ Check holds with `vinbero sid hold list` and end one with `vinbero sid hold rele
 When allocating from a locator, BGP, EVPN, `vinbero sid create --locator-ref` and plugins skip addresses held for others and try the next function.
 Explicitly requesting a function held for someone else returns a hold error.
 
-A plugin can reclaim an address after a module change if the plugin name, SID name, generation and decap VRF object match.
-Recreating the VRF under the same name changes its identity.
-Moving the SID name while the old SID still serves creates a new generation.
+A module change still allows a plugin to reclaim a held address if the recorded plugin name, SID name, generation and decap VRF object match.
+If the decap VRF ID was unsaved at installation, the owner is unknown and nobody can reclaim the address during the hold.
+Recreating a VRF under the same name changes its identity.
+Moving a SID name while the old SID still serves creates a new generation.
 Both cases require another address.
 
 Set `settings.pin_maps.enabled: true` to keep holds across restarts.

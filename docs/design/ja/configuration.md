@@ -218,9 +218,9 @@ settings:
 BGP、EVPN、`vinbero sid create --locator-ref`、plugin が locator から自動で割り当てるときは、他者の保留を避けて次の function を試します。
 他者の保留中の function を明示すると保留中というエラーになります。
 
-plugin の所有者は plugin 名、SID 名とその世代、decap 先の VRF で決まります。
-module を差し替えてもこれらが同じなら再利用できます。
-同名でも作り直した VRF や、旧 SID の使用中に別のアドレスに移した新しい世代には別のアドレスが必要です。
+plugin の SID は、記録された plugin 名、SID 名とその世代、decap 先の VRF が一致すれば、module を差し替えても同じアドレスを使えます。
+SID の登録時に decap 先の VRF ID が未保存だと所有者を特定できず、保留が終わるまで誰も使えません。
+同名の VRF を作り直した場合も、旧 SID を使いながら同名の SID を別のアドレスに移して世代が変わった場合も、元のアドレスは取り戻せません。
 
 再起動後も保留するには `settings.pin_maps.enabled: true` を指定します。
 期限は保存しないため、起動時に pin した map で見つけた印から改めて指定秒数を数えます。
