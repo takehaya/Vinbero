@@ -83,7 +83,8 @@ type mRoute struct{ prefix, vrf, sid string }
 type mDecl struct {
 	kind   v1.PluginApplyKind
 	routes []mRoute
-	fwd    []string   // a composition's headend triggers
+	fwd    []string // a composition's headend triggers
+	target string
 	sids   []LocalSID // a LOCAL_SID set
 }
 
@@ -92,7 +93,7 @@ func advertiseDecl(routes ...mRoute) mDecl {
 }
 
 func compositionDecl(fwd []string, routes ...mRoute) mDecl {
-	return mDecl{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION, routes: routes, fwd: fwd}
+	return mDecl{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION, routes: routes, fwd: fwd, target: "fd00:a::1"}
 }
 
 func localSIDDecl(sids []LocalSID) mDecl {
@@ -144,12 +145,16 @@ type modelState struct {
 	// whether there is one; fwd is the forwarding target, the headends of
 	// the newest accepted composition; held is a refused composition an
 	// input policy keeps for retry.
-	standing    []mWant
-	hasStanding bool
-	fromComp    bool
-	heldNewer   bool // true until a later route declaration is accepted
+	standing      []mWant
+	hasStanding   bool
+	fromComp      bool
+	heldNewer     bool   // true until a later route declaration is accepted
+	heldAdvertise bool   // a staged ADVERTISE refused at publication
+	heldSIDs      *mDecl // withdrawal prevented the set from applying
+	partial       bool   // the previous composition removed entries before a write failed
 
 	fwd      []string
+	target   string
 	held     *mDecl
 	heldAddr map[string]netip.Addr
 
@@ -174,6 +179,9 @@ type modelState struct {
 	// way the ledger does: the route already on the wire keeps the key, even
 	// with another SID. wireVRF is the VRF of that route.
 	wire, wireVRF map[string]string
+	// A withdrawal can fail only for a path that was on the wire.
+	// A failed advertisement may have left the desired path absent.
+	liveBefore map[string]string
 }
 
 func newModelState(strict bool, addr map[string]netip.Addr) *modelState {
@@ -246,15 +254,49 @@ func (s *modelState) commit(d mDecl, addr map[string]netip.Addr) {
 		return
 	}
 	s.apply(d, addr)
+	if !s.strict && d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID {
+		// A live commit reported the refusal to this plugin.
+		s.heldSIDs = nil
+	}
 }
 
 func (s *modelState) apply(d mDecl, addr map[string]netip.Addr) {
 
 	switch d.kind {
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_LOCAL_SID:
+		s.heldSIDs = nil
+		seen := map[string]bool{}
+		for _, sid := range d.sids {
+			if seen[sid.Name] {
+				return
+			}
+			seen[sid.Name] = true
+		}
+		// A failed withdrawal leaves the SID allocated. Live plugins
+		// without an input policy must themselves repeat the commit.
+		for name, sid := range s.sids {
+			if seen[name] {
+				continue
+			}
+			for key, live := range s.liveBefore {
+				if live == sid.String() && s.failWd[keyPrefix(key)] {
+					s.heldSIDs = &d
+					return
+				}
+			}
+		}
 		s.applySIDs(d.sids, addr)
 	case v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION:
 		if s.refuses(d) {
+			// A superseded partial group write is swept, not
+			// completed. Its routes cannot go out without it.
+			if s.partial {
+				s.partial = false
+				s.fwd = nil
+				if s.fromComp {
+					s.standing = nil
+				}
+			}
 			if s.strict {
 				s.held, s.heldAddr, s.heldNewer = &d, cloneMap(addr), true
 			}
@@ -263,10 +305,12 @@ func (s *modelState) apply(d mDecl, addr map[string]netip.Addr) {
 		}
 		s.held = nil
 
+		s.partial = s.failFwd && slices.Contains(d.fwd, "10.0.0.2/32") && len(s.fwd) > 0 && !slices.Equal(s.fwd, d.fwd)
 		s.accept(d, addr)
-		s.fwd = slices.Clone(d.fwd)
+		s.fwd, s.target = slices.Clone(d.fwd), d.target
 
 	default:
+		s.heldAdvertise = false
 		// An ADVERTISE declaration is refused whole only for the plugin's
 		// own error; every route of an accepted one stands or waits on its
 		// own.
@@ -304,6 +348,7 @@ func (s *modelState) refusesForwarding(d mDecl) bool {
 }
 
 func (s *modelState) accept(d mDecl, addr map[string]netip.Addr) {
+	s.heldAdvertise = false
 	s.fromComp = d.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION
 	s.awaitRetry = map[string]bool{} // a new declaration tries every key
 
@@ -338,7 +383,7 @@ func (s *modelState) applyHeld() {
 	if s.heldNewer {
 		s.accept(d, addr)
 	}
-	s.fwd = slices.Clone(d.fwd)
+	s.fwd, s.target = slices.Clone(d.fwd), d.target
 
 }
 
@@ -358,6 +403,7 @@ func (s *modelState) clear() {
 // nothing staged or held for retry survives it.
 func (s *modelState) dropHeld() {
 	s.staged, s.stagedAddr, s.held = nil, nil, nil
+	s.heldSIDs, s.heldAdvertise = nil, false
 
 }
 
@@ -425,6 +471,11 @@ func (s *modelState) expected() (map[string]string, map[string]string) {
 			continue
 		}
 		key := wireKey(rd, w.prefix)
+		// A newer held ADVERTISE can omit this key. Until it applies,
+		// binding edits may withdraw but cannot originate from the old set.
+		if s.heldAdvertise && s.wireVRF[key] != w.vrf {
+			continue
+		}
 		if s.bLease[key] || s.operator[key] {
 			continue
 		}
@@ -490,6 +541,12 @@ func (s *modelState) publish(now sidAddrs) {
 		}
 		s.apply(d, addrs[i])
 	}
+	if refused && staged[newest].kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
+		// An earlier accepted composition gets to state its routes
+		// first. The restriction applies to later edits.
+		s.settle()
+		s.heldAdvertise = true
+	}
 }
 
 // applyForwarding is a composition that a newer route declaration
@@ -503,12 +560,12 @@ func (s *modelState) applyForwarding(d mDecl, addr map[string]netip.Addr) {
 		return
 	}
 	s.held = nil
-	s.fwd = slices.Clone(d.fwd)
+	s.fwd, s.target = slices.Clone(d.fwd), d.target
 }
 
 // retry is what RetryPending reaches: the held composition, and an input
 // cleanup owed.
-func (s *modelState) retry() {
+func (s *modelState) retry(addr sidAddrs) {
 	if s.dead {
 		return
 	}
@@ -516,6 +573,12 @@ func (s *modelState) retry() {
 		s.cleanupOwed = false
 	}
 
+	if s.heldSIDs != nil && s.live() {
+		s.apply(*s.heldSIDs, addr)
+	}
+	if s.live() && !s.failFwd {
+		s.partial = false
+	}
 	if s.held != nil && s.live() && s.acceptsHeld() {
 		s.applyHeld()
 	}
@@ -749,7 +812,7 @@ func (w *modelWorld) commit(d mDecl) error {
 		chunk.DesiredRevision = w.rev
 		for _, trigger := range d.fwd {
 			chunk.ForwardingHeadends = append(chunk.ForwardingHeadends, &v1.PluginForwardingHeadend{Context: "mobile",
-				Entry: &v1.PluginHeadendEntry{TriggerPrefix: trigger, Segments: []string{"fd00:a::1"}, SrcAddr: "fd00:feed::1"}})
+				Entry: &v1.PluginHeadendEntry{TriggerPrefix: trigger, Segments: []string{d.target}, SrcAddr: "fd00:feed::1"}})
 		}
 		for _, r := range d.routes {
 			chunk.BgpAdvertisements = append(chunk.BgpAdvertisements, w.rawRoute(r))
@@ -902,6 +965,11 @@ func bindingEvent(name, vrf, rd string) modelEvent {
 }
 
 var modelEvents = []modelEvent{
+	commitEvent("compose via a", "E2", compositionDecl([]string{mP1}, mRoute{mP1, mVRFA, "s1"})),
+	commitEvent("redirect via b", "E2", mDecl{kind: v1.PluginApplyKind_PLUGIN_APPLY_KIND_COMPOSITION, fwd: []string{mP1}, target: "fd00:b::1"}),
+	commitEvent("advertise via s2", "E1", advertiseDecl(mRoute{mP1, mVRFA, "s2"})),
+	commitEvent("local SIDs s2", "E10", localSIDDecl(mSIDsBoth[1:])),
+	commitEvent("duplicate s2", "E10", localSIDDecl([]LocalSID{mSIDsBoth[1], mSIDsBoth[1]})),
 	commitEvent("advertise A1", "E1", declA1),
 	commitEvent("advertise A2", "E1", declA2),
 	commitEvent("advertise none", "E1", declA0),
@@ -921,7 +989,7 @@ var modelEvents = []modelEvent{
 	bindingEvent("vpn-b shares vpn-a's RD", mVRFB, mRDA),
 	{name: "retry", id: "E4",
 		real:  func(w *modelWorld) { w.p.RetryPending() },
-		model: func(s *modelState, _ modelObs) { s.retry() }},
+		model: func(s *modelState, o modelObs) { s.retry(o.addr) }},
 	{name: "drain deadline", id: "E11",
 		real: func(w *modelWorld) {
 			w.fix.clock = w.fix.clock.Add(drainDeadline + time.Second)
@@ -1202,12 +1270,14 @@ type modelObs struct {
 // modelStep is what the real side did in one step, which every variant of the
 // model is checked against.
 type modelStep struct {
-	obs      modelObs
-	prevWire map[string]string // the plugin's routes before the step
-	wire     map[string]string // and after it
-	bHolds   string            // the SID on ownerB's key after it
-	fwd      []string
-	calls    []modelCall
+	obs        modelObs
+	prevWire   map[string]string // the plugin's routes before the step
+	wire       map[string]string // and after it
+	bHolds     string            // the SID on ownerB's key after it
+	fwd        []string
+	target     string // first segment of the headend for mP1
+	prevTarget string
+	calls      []modelCall
 }
 
 // modelTrace is a run of the real side: every step, and the end once the
@@ -1234,13 +1304,21 @@ func traceReal(t *testing.T, strict bool, events []int) modelTrace {
 	w := newModelWorld(t, strict)
 	tr := modelTrace{strict: strict, addr: cloneMap(w.addr)}
 	snap := func(prev map[string]string) modelStep {
+		target := ""
+		if h := w.fwd.v4[mP1]; h != nil {
+			target = netip.AddrFrom16(h.Segments[0]).String()
+		}
 		return modelStep{obs: w.observe(), prevWire: prev, wire: w.wireOf(), bHolds: w.wire.snapshot()[bKey],
-			fwd: w.forwarding(), calls: w.log.take()}
+			fwd: w.forwarding(), target: target, calls: w.log.take()}
 	}
 	for _, e := range events {
 		prev := w.wireOf()
 		modelEvents[e].real(w)
-		tr.steps = append(tr.steps, snap(prev))
+		step := snap(prev)
+		if n := len(tr.steps); n > 0 {
+			step.prevTarget = tr.steps[n-1].target
+		}
+		tr.steps = append(tr.steps, step)
 		// As production wires it: one route intent per owner, kept by
 		// the advertise set and shared by every registration.
 		if w.p.routeIntent != w.p.advertise.intent(w.p.owner) {
@@ -1277,6 +1355,7 @@ func (tr modelTrace) check(events []int) []modelProblem {
 		left.note(step.calls)
 		ev := modelEvents[e]
 
+		s.liveBefore = step.prevWire
 		ev.model(s, step.obs)
 
 		if ev.check != nil {
@@ -1298,7 +1377,7 @@ func (tr modelTrace) check(events []int) []modelProblem {
 	}
 	s.heal()
 	for range 3 {
-		s.retry()
+		s.retry(tr.settled.obs.addr)
 		s.settle()
 	}
 	return append(out, checkSettled(tr, s)...)
@@ -1310,6 +1389,9 @@ func checkSettled(tr modelTrace, s *modelState) []modelProblem {
 		out = append(out, modelProblem{check: "settled wire", step: -1, what: d})
 	}
 	if tr.strict {
+		if slices.Contains(s.fwd, mP1) && tr.settled.target != s.target {
+			out = append(out, modelProblem{check: "settled target", step: -1, what: fmt.Sprintf("target %s, model %s", tr.settled.target, s.target)})
+		}
 		if got, want := tr.settled.fwd, sortedCopy(s.fwd); !slices.Equal(sortedCopy(got), want) {
 			out = append(out, modelProblem{check: "settled forwarding", step: -1, what: fmt.Sprintf("forwarding %v, model %v", got, want)})
 		}
@@ -1375,6 +1457,15 @@ func checkStep(st modelStep, before, s *modelState, l modelLeft, step int, passi
 		out = append(out, modelProblem{check: check, step: step, what: fmt.Sprintf(f, args...)})
 	}
 	prevWire := st.prevWire
+	// Compare actual targets across the step. A preceding failed
+	// composition may never have installed its desired target.
+	if st.prevTarget != st.target && s.failWd[mP1] {
+		for key, sid := range prevWire {
+			if keyPrefix(key) == mP1 && s.wire[key] == "" && st.wire[key] == sid {
+				add("forwarding changed", "%s still live, target changed from %s to %s", key, st.prevTarget, st.target)
+			}
+		}
+	}
 	for _, key := range sortedKeys(st.wire) {
 		sid := st.wire[key]
 		if s.wire[key] == sid {
@@ -1573,6 +1664,11 @@ func TestAdvertiseModelRandom(t *testing.T) {
 	for _, seed := range seeds {
 		t.Logf("seed %d (VINBERO_ADVERTISE_MODEL_SEED=%d reruns it)", seed, seed)
 		rng := rand.New(rand.NewSource(seed))
+		// Uniform draws rarely put a fault between an installed route and
+		// its replacement, then recover before the old SID is released.
+		for range 12 {
+			report.run(t, true, recoverySequence(t, rng))
+		}
 		for range 2000 {
 			strict := rng.Intn(2) == 0
 			alphabet := modelAlphabet(strict)
@@ -1592,6 +1688,29 @@ func TestAdvertiseModelRandom(t *testing.T) {
 
 }
 
+func recoverySequence(t *testing.T, rng *rand.Rand) []int {
+	start := []string{"advertise A1", "compose via a"}[rng.Intn(2)]
+	seq := []string{start}
+	switch rng.Intn(3) {
+	case 0:
+		seq = append(seq, "withdraw of 10.1 fails", "redirect via b")
+	case 1:
+		seq = append(seq, "withdraw of 10.1 fails", "vpn-a new RD", "advertise via s2")
+	case 2:
+		seq = append(seq, "replay begins", start, "duplicate s2", "publish")
+	}
+	for n := rng.Intn(3); n > 0; n-- {
+		seq = append(seq, "retry")
+	}
+	seq = append(seq, "failures stop")
+	if slices.Contains(seq, "advertise via s2") {
+		seq = append(seq, "local SIDs s2")
+	} else if slices.Contains(seq, "duplicate s2") {
+		seq = append(seq, "local SIDs s1 s2")
+	}
+	return parseSequence(t, strings.Join(append(seq, "retry"), " -> "))
+}
+
 var modelSeeds = []int64{1, 2, 3}
 
 // modelSequences are run besides the exhaustive ones: longer sequences that
@@ -1601,6 +1720,8 @@ var modelSequences = []struct {
 	strict bool
 	events string
 }{
+	{"a withdrawal that fails after a partial forwarding write still has a retry", true,
+		"compose via a -> advertise A1 -> forwarding fails -> withdraw of 10.1 fails -> compose C1 forwarding only"},
 	{"a route at a SID that drained in the generation before goes at the deadline and stays off", false,
 		"advertise A1 -> local SIDs s2 moved -> re-register -> drain deadline -> unbind vpn-b -> bind vpn-b"},
 	{"what the new instance declares while it is built outlives the takeover", false,
@@ -1677,6 +1798,7 @@ func TestAdvertiseModelOne(t *testing.T) {
 	s.settle()
 	for i, e := range events {
 		st := tr.steps[i]
+		s.liveBefore = st.prevWire
 		modelEvents[e].model(s, st.obs)
 
 		s.settle()

@@ -192,7 +192,6 @@ func (p *PluginOps) withdrawBeforePruneLocked() error {
 	if p.index == nil || p.withdrawalOwed() {
 		_, err := p.reconcileAdvertisedLocked(context.Background(), standingRoutes)
 		if p.withdrawalOwed() || p.withdrawalsPending() {
-			p.retryRoutes.Store(true)
 			return err
 		}
 	}

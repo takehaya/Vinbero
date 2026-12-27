@@ -147,11 +147,7 @@ func (p *PluginOps) liveAtLocked(keys map[string]bool) []AdvertisedRoute {
 }
 
 func (p *PluginOps) refreshVRFsLocked(ctx context.Context, vrfs []string) (int, error) {
-	return p.resolveVRFsLocked(ctx, vrfs, map[string]bool{})
-}
-
-func (p *PluginOps) resolveVRFsLocked(ctx context.Context, vrfs []string, keys map[string]bool) (int, error) {
-	return p.resolveRoutesLocked(ctx, vrfs, nil, keys)
+	return p.resolveRoutesLocked(ctx, vrfs, nil, map[string]bool{})
 }
 
 // resolveRoutesLocked resolves again the declared routes of vrfs and those
@@ -266,6 +262,9 @@ func (p *PluginOps) failedKeyLocked(k string, err error, withdraw bool) {
 	if err == nil {
 		return
 	}
+	// A withdrawal can also fail while recovering from a partial
+	// forwarding write. Queue the key regardless of who reconciled it.
+	p.retryRoutes.Store(true)
 	if !withdraw && errors.Is(err, ErrLeaseHeld) && p.advertise.leases != nil {
 		x.watching[k] = p.advertise.leases.WatchRelease(LeaseAdvertise, k, p.owner, &x.releases)
 		return

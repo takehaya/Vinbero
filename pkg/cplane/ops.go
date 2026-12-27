@@ -937,7 +937,7 @@ func (p *PluginOps) deferPathLocked(r AdvertisedRoute) bool {
 // holdForRetry keeps one failed declaration, replacing any older one of
 // the same kind.
 func (p *PluginOps) holdForRetry(txn *applyTxn) {
-	if !retriedWhole(txn) {
+	if txn.kind == v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE {
 		return
 	}
 	p.holdRefused(txn)
@@ -1169,16 +1169,6 @@ func (p *PluginOps) ApplyCommitPausing(generation uint64, pause func() func() bo
 		return err
 	}
 	return nil
-}
-
-// retriedWhole reports whether a failed declaration of txn's kind is held and
-// retried whole (holdForRetry). An ADVERTISE declaration is not: the host
-// accepts it or refuses it, and an accepted one retries the routes it could
-// not advertise on its own (retryRoutes), while a refused one is
-// the plugin's to correct -- when the plugin is told. One staged before the
-// publication was not, and is held (holdRefused).
-func retriedWhole(txn *applyTxn) bool {
-	return txn.kind != v1.PluginApplyKind_PLUGIN_APPLY_KIND_ADVERTISE
 }
 
 // errBudgetEnded: the budget of the call committing ended while the commit
